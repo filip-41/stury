@@ -513,20 +513,14 @@ Tmp_Text :: struct {
 
 @(require_results)
 decode_token_text_tmp :: proc(doc: ^tape.Document, t: tape.Token, allocator: runtime.Allocator) -> (res: Tmp_Text, err: runtime.Allocator_Error) {
-	room := tape.text_room(doc, t)
-	if room == 0 {
-		return {text = string(tape.span_bytes(doc, t.lo, t.n))}, nil
+	s, owned, st := tape.decode_text(doc, t, nil, allocator)
+	if st == .Out_Of_Memory {
+		return {}, .Out_Of_Memory
 	}
-	buf := alloc_exact_uninit(u8, room, allocator) or_return
-	if ds, ok := tape.node_text(doc, t, buf); ok {
-		if raw_data(ds) == raw_data(buf) {
-			return {text = ds, buf = buf}, nil
-		}
-		delete(buf, allocator)
-		return {text = ds}, nil
+	if st != .Ok {
+		return {}, nil
 	}
-	delete(buf, allocator)
-	return {}, nil
+	return {text = s, buf = owned}, nil
 }
 
 @(require_results)

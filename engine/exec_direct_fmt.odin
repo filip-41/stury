@@ -78,22 +78,14 @@ append_quoted_raw :: #force_inline proc(buf: ^[dynamic]u8, raw: []u8) -> runtime
 // Decodes a `.String` or `.Plain` node into a stack buffer when small, or reusable `scratch`.
 @(private = "file")
 decode_scalar_text :: proc(doc: ^tape.Document, node: tape.Node_Index, stack_buf: []u8, scratch: ^[dynamic]u8) -> (text: string, ok: bool, aerr: runtime.Allocator_Error) {
-	t := doc.nodes[node]
-	room := tape.text_room(doc, node)
-	if room == 0 && (doc.format == nil || .Binary not_in doc.format.caps) {
-		return string(tape.span_bytes(doc, t.lo, t.n)), true, nil
+	if s, dok := tape.node_text(doc, node, stack_buf); dok {
+		return s, true, nil
 	}
-	need := max(room, int(t.n), 64)
-	if need <= len(stack_buf) {
-		s, dok := tape.node_text(doc, node, stack_buf)
-		return s, dok, nil
+	s, st := tape.decode_text_into(doc, node, scratch)
+	if st == .Out_Of_Memory {
+		return "", false, .Out_Of_Memory
 	}
-	if cap(scratch^) < need {
-		reserve(scratch, need) or_return
-	}
-	resize(scratch, need) or_return
-	s, dok := tape.node_text(doc, node, scratch[:need])
-	return s, dok, nil
+	return s, st == .Ok, nil
 }
 
 @(private = "file")

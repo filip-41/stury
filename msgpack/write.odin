@@ -199,7 +199,7 @@ preorder_copy :: #force_inline proc "contextless" (dst, src: [^]u8, n: int) #no_
 @(private = "file")
 preorder_put_span :: #force_inline proc(
 	out: ^write.Out, doc: ^tape.Document, src: [^]u8, j: tape.Node_Index, n: tape.Node,
-	clean, can_copy: bool, buf0, p0, limit0: [^]u8, scratch: ^[]u8, allocator: runtime.Allocator,
+	clean, can_copy: bool, buf0, p0, limit0: [^]u8, scratch: ^[dynamic]u8,
 	$IS_MSGPACK, $IS_BYTES: bool,
 ) -> (buf, p, limit: [^]u8, err: write.Error) #no_bounds_check {
 	buf, p, limit = buf0, p0, limit0
@@ -222,7 +222,7 @@ preorder_put_span :: #force_inline proc(
 		return buf, p[hl + int(n.n):], limit, nil
 	}
 	out.cursor = int(intrinsics.ptr_sub(p, buf))
-	if cerr := preorder_put_text_cold(out, doc, j, n, clean, IS_BYTES, scratch, allocator); cerr != nil {
+	if cerr := preorder_put_text_cold(out, doc, j, n, clean, IS_BYTES, scratch); cerr != nil {
 		return buf, p, limit, cerr
 	}
 	if out.err != nil {
@@ -242,9 +242,10 @@ write_preorder_plain :: proc(out: ^write.Out, doc: ^tape.Document, root: tape.No
 	end := tape.node_after(doc, root)
 	nodes := raw_data(doc.nodes)
 	src := raw_data(doc.src)
-	scratch: []u8
-	defer if len(scratch) > 0 {
-		delete(scratch, allocator)
+	scratch: [dynamic]u8
+	scratch.allocator = allocator
+	defer if cap(scratch) > 0 {
+		delete(scratch)
 	}
 	dropped := (doc.present - {.Tag, .Tag_Number}) if root == tape.ROOT else tape.Facts{}
 	can_copy := (!strict || doc.format == as(.Compact)) when IS_MSGPACK else false
@@ -306,14 +307,14 @@ write_preorder_plain :: proc(out: ^write.Out, doc: ^tape.Document, root: tape.No
 		case .String, .Plain:
 			clean := n.spelling & (tape.SPELLING_DECODE | tape.SPELLING_LAX) == 0 when IS_MSGPACK else n.spelling & tape.SPELLING_DECODE == 0
 			err: write.Error
-			buf, p, limit, err = preorder_put_span(out, doc, src, j, n, clean, can_copy, buf, p, limit, &scratch, allocator, IS_MSGPACK, false)
+			buf, p, limit, err = preorder_put_span(out, doc, src, j, n, clean, can_copy, buf, p, limit, &scratch, IS_MSGPACK, false)
 			if intrinsics.expect(err != nil, false) {
 				return dropped, err
 			}
 		case .Bytes:
 			clean := true when IS_MSGPACK else (n.role == .Key || n.spelling & tape.SPELLING_DECODE == 0)
 			err: write.Error
-			buf, p, limit, err = preorder_put_span(out, doc, src, j, n, clean, can_copy, buf, p, limit, &scratch, allocator, IS_MSGPACK, true)
+			buf, p, limit, err = preorder_put_span(out, doc, src, j, n, clean, can_copy, buf, p, limit, &scratch, IS_MSGPACK, true)
 			if intrinsics.expect(err != nil, false) {
 				return dropped, err
 			}
@@ -503,7 +504,7 @@ preorder_put_mp_facts :: #force_inline proc(
 }
 
 @(private = "file", cold)
-preorder_put_text_cold :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Document, at: tape.Node_Index, n: tape.Node, clean, is_bytes: bool, scratch: ^[]u8, allocator: runtime.Allocator) -> write.Error {
+preorder_put_text_cold :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Document, at: tape.Node_Index, n: tape.Node, clean, is_bytes: bool, scratch: ^[dynamic]u8) -> write.Error {
 	if clean {
 		if is_bytes {
 			put_bin_head(out, n.n)
@@ -513,17 +514,11 @@ preorder_put_text_cold :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Docu
 		write.put(out, doc.src[n.lo:][:n.n])
 		return nil
 	}
-	need := tape.text_room(doc, at)
-	if need < 0 {
-		return write.Refused{at, .No_Spelling}
+	s, st := tape.decode_text_into(doc, at, scratch)
+	if st == .Out_Of_Memory {
+		return .Out_Of_Memory
 	}
-	if need > len(scratch^) {
-		nbuf := tape.alloc_exact(max(need, len(scratch^) * 2, 256), 1, allocator) or_return
-		delete(scratch^, allocator)
-		scratch^ = nbuf
-	}
-	s, ok := tape.node_text(doc, at, scratch^)
-	if !ok || u64(len(s)) > u64(max(u32)) {
+	if st != .Ok || u64(len(s)) > u64(max(u32)) {
 		return write.Refused{at, .No_Spelling}
 	}
 	if is_bytes {

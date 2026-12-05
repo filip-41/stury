@@ -130,27 +130,9 @@ number_of :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 // Decodes the decimal text of a `.Binary` format number node into `buf` or an allocated buffer (never temp_allocator).
 @(private)
 binary_number_text :: proc(doc: ^tape.Document, at: tape.Node_Index, buf: []u8, alloc: runtime.Allocator) -> (s: string, owned: []u8, ok: bool) {
-	room := tape.text_room(doc, at)
-	if room <= 0 {
-		return "", nil, false
-	}
-	if room <= len(buf) {
-		s, ok = tape.node_text(doc, at, buf[:room])
-		return s, nil, ok
-	}
-	if alloc.procedure == nil {
-		return "", nil, false
-	}
-	tmp, aerr := make([]u8, room, alloc)
-	if aerr != nil {
-		return "", nil, false
-	}
-	s, ok = tape.node_text(doc, at, tmp)
-	if !ok {
-		delete(tmp, alloc)
-		return "", nil, false
-	}
-	return s, tmp, true
+	st: tape.Text_Decode_Status
+	s, owned, st = tape.decode_text(doc, at, buf, alloc)
+	return s, owned, st == .Ok
 }
 
 // The most bytes a binary number's text holds: the formats give no text for a number past it, and `text_room` says 0.

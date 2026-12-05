@@ -203,7 +203,7 @@ cbor_int_head :: #force_inline proc "contextless" (sp: [^]u8, n: u32) -> (major:
 @(private = "file")
 write_plain_scalar :: #force_inline proc(
 	out: ^write.Out, doc: ^tape.Document, src: [^]u8, j: tape.Node_Index, n: tape.Node,
-	buf0, p0, limit0: [^]u8, scratch: ^[]u8, allocator: runtime.Allocator,
+	buf0, p0, limit0: [^]u8, scratch: ^[dynamic]u8,
 	$STRICT, $IS_CBOR: bool,
 ) -> (buf, p, limit: [^]u8, err: write.Error) #no_bounds_check {
 	buf, p, limit = buf0, p0, limit0
@@ -226,7 +226,7 @@ write_plain_scalar :: #force_inline proc(
 			return buf, p[hl + int(n.n):], limit, nil
 		}
 		out.cursor = int(intrinsics.ptr_sub(p, buf))
-		if cerr := preorder_put_text_cold(out, doc, j, n, clean, scratch, allocator); cerr != nil {
+		if cerr := preorder_put_text_cold(out, doc, j, n, clean, scratch); cerr != nil {
 			return buf, p, limit, cerr
 		}
 		if out.err != nil {
@@ -280,7 +280,7 @@ write_plain_scalar :: #force_inline proc(
 					return buf, p[cbor_put_f64(p, transmute(f64)num.bits):], limit, nil
 				}
 				out.cursor = int(intrinsics.ptr_sub(p, buf))
-				if cerr := preorder_put_wide_number(out, doc, j, num, scratch, allocator); cerr != nil {
+				if cerr := preorder_put_wide_number(out, doc, j, num, scratch); cerr != nil {
 					return buf, p, limit, cerr
 				}
 				if out.err != nil {
@@ -291,7 +291,7 @@ write_plain_scalar :: #force_inline proc(
 				limit = buf[max(out.size - PREORDER_SLOP, 0):]
 			case .Wide:
 				out.cursor = int(intrinsics.ptr_sub(p, buf))
-				if cerr := preorder_put_wide_number(out, doc, j, num, scratch, allocator); cerr != nil {
+				if cerr := preorder_put_wide_number(out, doc, j, num, scratch); cerr != nil {
 					return buf, p, limit, cerr
 				}
 				if out.err != nil {
@@ -325,9 +325,10 @@ write_preorder_plain :: proc(out: ^write.Out, doc: ^tape.Document, root: tape.No
 	end := tape.node_after(doc, root)
 	nodes := raw_data(doc.nodes)
 	src := raw_data(doc.src)
-	scratch: []u8
-	defer if len(scratch) > 0 {
-		delete(scratch, allocator)
+	scratch: [dynamic]u8
+	scratch.allocator = allocator
+	defer if cap(scratch) > 0 {
+		delete(scratch)
 	}
 	dropped := doc.present if root == tape.ROOT else tape.Facts{}
 
@@ -368,7 +369,7 @@ write_preorder_plain :: proc(out: ^write.Out, doc: ^tape.Document, root: tape.No
 			p = p[cbor_put_head(p, 5 if n.kind == .Object else 4, u64(count)):]
 		case .String, .Plain, .Bytes, .Number, .Null, .False, .True:
 			err: write.Error
-			buf, p, limit, err = write_plain_scalar(out, doc, src, j, n, buf, p, limit, &scratch, allocator, STRICT, IS_CBOR)
+			buf, p, limit, err = write_plain_scalar(out, doc, src, j, n, buf, p, limit, &scratch, STRICT, IS_CBOR)
 			if intrinsics.expect(err != nil, false) {
 				return dropped, err
 			}
@@ -468,9 +469,10 @@ write_sorted_plain :: proc(out: ^write.Out, doc: ^tape.Document, root: tape.Node
 	src_len := u64(len(doc.src))
 	dropped := doc.present if root == tape.ROOT else tape.Facts{}
 
-	scratch: []u8
-	defer if len(scratch) > 0 {
-		delete(scratch, allocator)
+	scratch: [dynamic]u8
+	scratch.allocator = allocator
+	defer if cap(scratch) > 0 {
+		delete(scratch)
 	}
 	pair_buf: [dynamic]Node_Pair
 	pair_buf.allocator = allocator
@@ -531,7 +533,7 @@ write_sorted_plain :: proc(out: ^write.Out, doc: ^tape.Document, root: tape.Node
 				kn := nodes[pr.key]
 				if kn.kind < .Array {
 					err: write.Error
-					buf, p, limit, err = write_plain_scalar(out, doc, src, pr.key, kn, buf, p, limit, &scratch, allocator, STRICT, IS_CBOR)
+					buf, p, limit, err = write_plain_scalar(out, doc, src, pr.key, kn, buf, p, limit, &scratch, STRICT, IS_CBOR)
 					if intrinsics.expect(err != nil, false) {
 						return dropped, err
 					}
@@ -548,7 +550,7 @@ write_sorted_plain :: proc(out: ^write.Out, doc: ^tape.Document, root: tape.Node
 		n := nodes[cur_node]
 		if n.kind < .Array {
 			err: write.Error
-			buf, p, limit, err = write_plain_scalar(out, doc, src, cur_node, n, buf, p, limit, &scratch, allocator, STRICT, IS_CBOR)
+			buf, p, limit, err = write_plain_scalar(out, doc, src, cur_node, n, buf, p, limit, &scratch, STRICT, IS_CBOR)
 			if intrinsics.expect(err != nil, false) {
 				return dropped, err
 			}
@@ -645,7 +647,7 @@ write_sorted_plain :: proc(out: ^write.Out, doc: ^tape.Document, root: tape.Node
 						}
 						kn := nodes[pr.key]
 						err: write.Error
-						buf, p, limit, err = write_plain_scalar(out, doc, src, pr.key, kn, buf, p, limit, &scratch, allocator, STRICT, IS_CBOR)
+						buf, p, limit, err = write_plain_scalar(out, doc, src, pr.key, kn, buf, p, limit, &scratch, STRICT, IS_CBOR)
 						if intrinsics.expect(err != nil, false) {
 							return dropped, err
 						}
@@ -653,7 +655,7 @@ write_sorted_plain :: proc(out: ^write.Out, doc: ^tape.Document, root: tape.Node
 							return dropped, out.err
 						}
 						vn := nodes[pr.val]
-						buf, p, limit, err = write_plain_scalar(out, doc, src, pr.val, vn, buf, p, limit, &scratch, allocator, STRICT, IS_CBOR)
+						buf, p, limit, err = write_plain_scalar(out, doc, src, pr.val, vn, buf, p, limit, &scratch, STRICT, IS_CBOR)
 						if intrinsics.expect(err != nil, false) {
 							return dropped, err
 						}
@@ -775,33 +777,17 @@ write_sorted_object_cold :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Do
 	return w.err if w.err != nil else out.err
 }
 
-@(private = "file")
-ensure_scratch :: proc(scratch: ^[]u8, need: int, allocator: runtime.Allocator) -> runtime.Allocator_Error {
-	if need <= len(scratch^) {
-		return nil
-	}
-	nbuf := tape.alloc_exact(max(need, len(scratch^) * 2, 256), 1, allocator) or_return
-	delete(scratch^, allocator)
-	scratch^ = nbuf
-	return nil
-}
-
 @(private = "file", cold)
-preorder_put_text_cold :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Document, at: tape.Node_Index, n: tape.Node, clean: bool, scratch: ^[]u8, allocator: runtime.Allocator) -> write.Error {
+preorder_put_text_cold :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Document, at: tape.Node_Index, n: tape.Node, clean: bool, scratch: ^[dynamic]u8) -> write.Error {
 	major := u8(2) if n.kind == .Bytes else u8(3)
 	if clean {
 		put_head(out, major, u64(n.n))
 		write.put(out, doc.src[n.lo:][:n.n])
 		return nil
 	}
-	need := tape.text_room(doc, at)
-	if need < 0 {
-		return write.Refused{at, .No_Spelling}
-	}
-	ensure_scratch(scratch, need, allocator) or_return
-	s, ok := tape.node_text(doc, at, scratch^)
-	if !ok {
-		return write.Refused{at, .No_Spelling}
+	s, st := tape.decode_text_into(doc, at, scratch)
+	if st != .Ok {
+		return .Out_Of_Memory if st == .Out_Of_Memory else write.Refused{at, .No_Spelling}
 	}
 	put_head(out, major, u64(len(s)))
 	write.put(out, transmute([]u8)s)
@@ -809,16 +795,16 @@ preorder_put_text_cold :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Docu
 }
 
 @(private = "file", cold)
-preorder_put_wide_number :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Document, at: tape.Node_Index, num: Number, scratch: ^[]u8, allocator: runtime.Allocator) -> write.Error {
-	buf: [write.NUMBER_ROOM]u8
-	need := tape.text_room(doc, at)
-	text: string
-	spelled := false
-	if need >= 0 && need <= len(buf) {
-		text, spelled = tape.node_text(doc, at, buf[:])
-	} else if need > 0 {
-		ensure_scratch(scratch, need, allocator) or_return
-		text, spelled = tape.node_text(doc, at, scratch^)
+preorder_put_wide_number :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Document, at: tape.Node_Index, num: Number, scratch: ^[dynamic]u8) -> write.Error {
+	buf: [write.NUMBER_ROOM]u8 = ---
+	text, spelled := tape.node_text(doc, at, buf[:])
+	if !spelled {
+		st: tape.Text_Decode_Status
+		text, st = tape.decode_text_into(doc, at, scratch)
+		if st == .Out_Of_Memory {
+			return .Out_Of_Memory
+		}
+		spelled = st == .Ok
 	}
 	if spelled && is_integer_text(text) && put_bignum(out, text) {
 		return nil

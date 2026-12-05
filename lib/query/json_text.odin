@@ -470,27 +470,14 @@ write_node_scalar :: #force_inline proc(h: ^Heap, out: ^[dynamic]u8, d: ^Doc_Blo
 
 @(private = "file", cold)
 decode_node_text :: #force_no_inline proc(h: ^Heap, d: ^Doc_Block, t: tape.Node, buf: []u8) -> (s: string, owned: []u8, status: Status) {
-	room := tape.text_room(&d.doc, t)
-	if room == 0 {
-		return string(tape.span_bytes(&d.doc, t.lo, t.n)), nil, .Ok
+	st: tape.Text_Decode_Status
+	s, owned, st = tape.decode_text(&d.doc, t, buf, heap_allocator(h))
+	switch st {
+	case .Ok:            return s, owned, .Ok
+	case .Out_Of_Memory: return "", nil, fail_memory(h)
+	case .Undecodable:   return "", nil, fail(h, .Parse, .To_Text)
 	}
-	dst: []u8
-	if room <= len(buf) {
-		dst = buf[:room]
-	} else {
-		owned = make([]u8, room, heap_allocator(h))
-		if owned == nil {
-			return "", nil, fail_memory(h)
-		}
-		dst = owned
-	}
-	ok: bool
-	s, ok = tape.node_text(&d.doc, t, dst)
-	if !ok {
-		delete(owned, heap_allocator(h))
-		return "", nil, fail(h, .Parse, .To_Text)
-	}
-	return s, owned, .Ok
+	return "", nil, .Ok
 }
 
 @(private = "file", cold)

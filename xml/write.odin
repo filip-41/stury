@@ -918,14 +918,6 @@ put_xml_escaped :: #force_no_inline proc(out: ^write.Out, text: string, attr: bo
 }
 
 @(private = "file")
-decode_attr_token :: proc(doc: ^tape.Document, tok: tape.Token, dst: []u8) -> (string, bool) {
-	if !tape.text_decodes(tok) && .Held not_in doc.flags {
-		return string(doc.src[tok.lo:][:tok.n]), true
-	}
-	return tape.node_text(doc, tok, dst)
-}
-
-@(private = "file")
 is_attr_name :: proc "contextless" (s: string) -> bool {
 	if is_name(s) {
 		return true
@@ -967,20 +959,24 @@ put_open_and_attrs_escaped :: #force_no_inline proc(s: ^Writing, attr_buf: ^[dyn
 			continue
 		}
 		kt, vt := tape.attribute(doc, f)
-		nroom := max(tape.text_room(doc, kt), int(kt.n))
-		vroom := max(tape.text_room(doc, vt), int(vt.n))
-		if len(attr_buf^) < nroom + vroom {
-			if aerr := resize(attr_buf, max(nroom + vroom, 256)); aerr != nil {
-				s.w.err = aerr
-				return false
+		name_buf: [64]u8 = ---
+		aname, aname_own, nst := tape.decode_text(doc, kt, name_buf[:], s.w.allocator)
+		if nst != .Ok {
+			if nst == .Out_Of_Memory {
+				s.w.err = .Out_Of_Memory
 			}
+			return false
 		}
-		aname, nok := decode_attr_token(doc, kt, attr_buf[:nroom])
-		aval, vok := decode_attr_token(doc, vt, attr_buf[nroom:])
-		if !nok || !vok {
+		aval, vst := tape.decode_text_into(doc, vt, attr_buf)
+		if vst != .Ok {
+			delete(aname_own, s.w.allocator)
+			if vst == .Out_Of_Memory {
+				s.w.err = .Out_Of_Memory
+			}
 			return false
 		}
 		if !s.xml && !is_attr_name(aname) {
+			delete(aname_own, s.w.allocator)
 			return false
 		}
 		if aname == "xmlns" {
@@ -995,6 +991,7 @@ put_open_and_attrs_escaped :: #force_no_inline proc(s: ^Writing, attr_buf: ^[dyn
 		}
 		write.put_byte(out, ' ')
 		put_str(out, aname)
+		delete(aname_own, s.w.allocator)
 		put_str(out, `="`)
 		if !put_xml_escaped(out, aval, true, '"', ascii) {
 			return false

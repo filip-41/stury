@@ -194,7 +194,7 @@ leaf_of :: proc(n: ^Node, edge := Rules{}, allocator := context.allocator, progr
 	for v, i in n.enum_of {
 		k := value_kind(v)
 		held += kind_mask(k)
-		st: Read_Status
+		st: tape.Text_Decode_Status
 		if keys[i], st = operand_key(v, k, allocator, scratch); st != .Ok {
 			for s in keys[:i] { delete(s, allocator) }
 			delete(keys, allocator)
@@ -207,13 +207,13 @@ leaf_of :: proc(n: ^Node, edge := Rules{}, allocator := context.allocator, progr
 }
 
 @(private = "file")
-refusal :: proc "contextless" (st: Read_Status, keyword: string) -> (string, runtime.Allocator_Error) {
+refusal :: proc "contextless" (st: tape.Text_Decode_Status, keyword: string) -> (string, runtime.Allocator_Error) {
 	if st == .Out_Of_Memory { return "", .Out_Of_Memory }
 	return keyword, nil
 }
 
 @(private = "file", require_results)
-operand_in :: proc(want: string, k: Value_Kind, operands: []Value, scratch: runtime.Allocator) -> (matched: bool, st: Read_Status) {
+operand_in :: proc(want: string, k: Value_Kind, operands: []Value, scratch: runtime.Allocator) -> (matched: bool, st: tape.Text_Decode_Status) {
 	for v in operands {
 		if vk := value_kind(v); vk == k {
 			other: string
@@ -509,12 +509,12 @@ key_order :: proc(a, b: string) -> slice.Ordering {
 }
 
 @(private = "file", require_results)
-operand_key :: proc(v: Value, k: Value_Kind, allocator, scratch: runtime.Allocator) -> (string, Read_Status) {
+operand_key :: proc(v: Value, k: Value_Kind, allocator, scratch: runtime.Allocator) -> (string, tape.Text_Decode_Status) {
 	buf: [128]u8 = ---
 	text: string
 	held: []u8
 	owned := false
-	status := Read_Status.Ok
+	status := tape.Text_Decode_Status.Ok
 	#partial switch k {
 	case .String: text, held, status = string_text_ex(v, buf[:], scratch)
 	case .Bytes:

@@ -56,17 +56,6 @@ VALUE_TO_TAPE_KIND := [Value_Kind]tape.Kind {
 @(private, require_results)
 value_to_tape_kind :: proc "contextless" (k: Value_Kind) -> tape.Kind { return VALUE_TO_TAPE_KIND[k] }
 
-@(private = "file", require_results)
-aliases_buf :: #force_inline proc "contextless" (s: string, buf: []u8) -> bool {
-	if len(s) == 0 || len(buf) == 0 { return false }
-	p := uintptr(raw_data(s))
-	lo := uintptr(raw_data(buf))
-	return p >= lo && p < lo + uintptr(len(buf))
-}
-
-@(private)
-Read_Status :: enum u8 { Ok, Undecodable, Out_Of_Memory }
-
 @(private)
 Number_Status :: enum u8 { Ok, Not_Number, Out_Of_Memory }
 
@@ -107,20 +96,20 @@ value_bytes :: proc(v: Value, buf: []u8, allocator := context.allocator) -> (b: 
 }
 
 @(private, require_results)
-string_text_ex :: proc(v: Value, buf: []u8, allocator: runtime.Allocator) -> (s: string, owned: []u8, status: Read_Status) {
+string_text_ex :: proc(v: Value, buf: []u8, allocator: runtime.Allocator) -> (s: string, owned: []u8, status: tape.Text_Decode_Status) {
 	#partial switch x in v {
 	case string: return x, nil, .Ok
 	case Node_Ref:
 		if x.doc == nil || uint(x.node) >= uint(len(x.doc.nodes)) { return "", nil, .Undecodable }
 		t := x.doc.nodes[x.node]
 		if t.kind != .String && t.kind != .Plain { return "", nil, .Undecodable }
-		return read_token_text(x.doc, t, buf, allocator)
+		return tape.decode_text(x.doc, t, buf, allocator)
 	}
 	return "", nil, .Undecodable
 }
 
 @(private, require_results)
-bytes_ex :: proc(v: Value, buf: []u8, allocator: runtime.Allocator) -> (b: []u8, owned: []u8, status: Read_Status) {
+bytes_ex :: proc(v: Value, buf: []u8, allocator: runtime.Allocator) -> (b: []u8, owned: []u8, status: tape.Text_Decode_Status) {
 	#partial switch x in v {
 	case Bytes: return ([]u8)(x), nil, .Ok
 	case Node_Ref:
@@ -128,7 +117,7 @@ bytes_ex :: proc(v: Value, buf: []u8, allocator: runtime.Allocator) -> (b: []u8,
 		t := x.doc.nodes[x.node]
 		if t.kind != .Bytes { return nil, nil, .Undecodable }
 		t.role = .Value
-		s, own, st := read_token_text(x.doc, t, buf, allocator)
+		s, own, st := tape.decode_text(x.doc, t, buf, allocator)
 		if st != .Ok { return nil, nil, st }
 		return transmute([]u8)s, own, .Ok
 	}
@@ -193,7 +182,7 @@ own_decoded_bytes :: proc(decoded: string, mem_buf: []u8, allocator: runtime.All
 decode_decimal_node :: proc(doc: ^tape.Document, t: tape.Token, buf: []u8, allocator: runtime.Allocator) -> (s: string, owned: bool, status: Number_Status) {
 	tk := t
 	tk.role = .Key
-	raw_s, raw_buf, rstat := read_token_text(doc, tk, buf, allocator)
+	raw_s, raw_buf, rstat := tape.decode_text(doc, tk, buf, allocator)
 	if rstat != .Ok { return "", false, .Out_Of_Memory if rstat == .Out_Of_Memory else .Not_Number }
 	if valid_decimal_text(raw_s) {
 		if raw_buf == nil { return raw_s, false, .Ok }
@@ -202,7 +191,7 @@ decode_decimal_node :: proc(doc: ^tape.Document, t: tape.Token, buf: []u8, alloc
 		return out, own, .Ok
 	}
 	// Pass `nil` if `raw_s` aliases `buf` so `normalize_decimal_text_ex` never overwrites its own input.
-	ns, nown, nstat := spell.normalize_decimal_text_ex(raw_s, nil if aliases_buf(raw_s, buf) else buf, allocator)
+	ns, nown, nstat := spell.normalize_decimal_text_ex(raw_s, nil if tape.aliases_buf(raw_s, buf) else buf, allocator)
 	if raw_buf != nil { delete(raw_buf, allocator) }
 	switch nstat {
 	case .Ok:            return ns, nown, .Ok
@@ -298,38 +287,8 @@ number_special :: proc(v: Value) -> (nonfinite: Non_Finite, raw_bytes: []u8) {
 }
 
 @(private = "file", require_results)
-read_token_text :: #force_inline proc(doc: ^tape.Document, t: tape.Token, buf: []u8, allocator: runtime.Allocator) -> (s: string, owned: []u8, status: Read_Status) {
-	if decoded, ok := tape.node_text(doc, t, buf); ok { return decoded, nil, .Ok }
-	return read_token_text_alloc(doc, t, len(buf), allocator)
-}
-
-@(private = "file", cold, require_results)
-read_token_text_alloc :: #force_no_inline proc(doc: ^tape.Document, t: tape.Token, min_room: int, allocator: runtime.Allocator) -> (s: string, owned: []u8, status: Read_Status) {
-	room := tape.text_room(doc, t)
-	if room <= min_room { return "", nil, .Undecodable }
-	mem_buf, err := make([]u8, room, allocator)
-	if err != nil || len(mem_buf) < room { return "", nil, .Out_Of_Memory }
-	decoded, ok := tape.node_text(doc, t, mem_buf)
-	if !ok {
-		delete(mem_buf, allocator)
-		return "", nil, .Undecodable
-	}
-	if !aliases_buf(decoded, mem_buf) {
-		delete(mem_buf, allocator)
-		return decoded, nil, .Ok
-	}
-	return decoded, mem_buf, .Ok
-}
-
-@(private = "file", require_results)
 node_text_alloc :: #force_inline proc(doc: ^tape.Document, t: tape.Token, buf: []u8, allocator: runtime.Allocator) -> (s: string, owned, ok: bool) {
-	if decoded, dec_ok := tape.node_text(doc, t, buf); dec_ok { return decoded, false, true }
-	return node_text_alloc_slow(doc, t, len(buf), allocator)
-}
-
-@(private = "file", cold, require_results)
-node_text_alloc_slow :: #force_no_inline proc(doc: ^tape.Document, t: tape.Token, min_room: int, allocator: runtime.Allocator) -> (s: string, owned, ok: bool) {
-	decoded, mem_buf, status := read_token_text_alloc(doc, t, min_room, allocator)
+	decoded, mem_buf, status := tape.decode_text(doc, t, buf, allocator)
 	if status != .Ok { return "", false, false }
 	if mem_buf == nil { return decoded, false, true }
 	return own_decoded_bytes(decoded, mem_buf, allocator)
@@ -453,9 +412,9 @@ collect_object :: proc(v: Value, dups: tape.Duplicates, scratch: runtime.Allocat
 			} else {
 				continue
 			}
-			key_s, key_buf, kstat := read_token_text(x.doc, kt, buf[:], scratch)
+			key_s, key_buf, kstat := tape.decode_text(x.doc, kt, buf[:], scratch)
 			if kstat != .Ok { free_members(out[:], scratch); return nil, false }
-			if key_buf == nil && aliases_buf(key_s, buf[:]) {
+			if key_buf == nil && tape.aliases_buf(key_s, buf[:]) {
 				cloned, aerr := strings.clone(key_s, scratch)
 				if aerr != nil || len(cloned) < len(key_s) {
 					free_members(out[:], scratch)

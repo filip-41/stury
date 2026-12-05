@@ -87,6 +87,110 @@ node_text :: proc {
 	node_text_token,
 }
 
+// Whether `s`'s bytes lie within `buf` (handles right-aligned decoders such as `cbor.integer_text`).
+@(require_results)
+aliases_buf :: #force_inline proc "contextless" (s: string, buf: []u8) -> bool {
+	if len(s) == 0 || len(buf) == 0 {
+		return false
+	}
+	p := uintptr(raw_data(s))
+	lo := uintptr(raw_data(buf))
+	return p >= lo && p < lo + uintptr(len(buf))
+}
+
+Text_Decode_Status :: enum u8 {
+	Ok,
+	Undecodable,
+	Out_Of_Memory,
+}
+
+@(private = "file", require_results)
+decode_text_token :: #force_inline proc(doc: ^Document, t: Token, buf: []u8, allocator: runtime.Allocator) -> (s: string, owned: []u8, status: Text_Decode_Status) {
+	if decoded, ok := node_text_token(doc, t, buf); ok {
+		return decoded, nil, .Ok
+	}
+	return decode_text_alloc(doc, t, len(buf), allocator)
+}
+
+@(private = "file", require_results)
+decode_text_node :: #force_inline proc(doc: ^Document, at: Node_Index, buf: []u8, allocator: runtime.Allocator) -> (s: string, owned: []u8, status: Text_Decode_Status) #no_bounds_check {
+	if doc == nil || uint(at) >= uint(len(doc.nodes)) {
+		return "", nil, .Undecodable
+	}
+	return decode_text_token(doc, doc.nodes[at], buf, allocator)
+}
+
+@(private = "file", cold, require_results)
+decode_text_alloc :: #force_no_inline proc(doc: ^Document, t: Token, min_room: int, allocator: runtime.Allocator) -> (s: string, owned: []u8, status: Text_Decode_Status) {
+	room := text_room_token(doc, t)
+	if room <= min_room {
+		return "", nil, .Undecodable
+	}
+	if allocator.procedure == nil {
+		return "", nil, .Out_Of_Memory
+	}
+	mem_buf, err := make([]u8, room, allocator)
+	if err != nil || len(mem_buf) < room {
+		return "", nil, .Out_Of_Memory
+	}
+	decoded, ok := node_text_token(doc, t, mem_buf)
+	if !ok {
+		delete(mem_buf, allocator)
+		return "", nil, .Undecodable
+	}
+	if !aliases_buf(decoded, mem_buf) {
+		delete(mem_buf, allocator)
+		return decoded, nil, .Ok
+	}
+	return decoded, mem_buf, .Ok
+}
+
+// Decodes the text of a scalar node or token, using caller scratch `buf` when it fits or allocating in `allocator`.
+// When `owned != nil`, the caller owns `owned` and must free it with `delete(owned, allocator)`.
+decode_text :: proc {
+	decode_text_token,
+	decode_text_node,
+}
+
+@(private = "file", require_results)
+decode_text_into_token :: #force_inline proc(doc: ^Document, t: Token, scratch: ^[dynamic]u8) -> (s: string, status: Text_Decode_Status) {
+	if decoded, ok := node_text_token(doc, t, scratch[:]); ok {
+		return decoded, .Ok
+	}
+	return decode_text_into_grow(doc, t, scratch)
+}
+
+@(private = "file", require_results)
+decode_text_into_node :: #force_inline proc(doc: ^Document, at: Node_Index, scratch: ^[dynamic]u8) -> (s: string, status: Text_Decode_Status) #no_bounds_check {
+	if doc == nil || uint(at) >= uint(len(doc.nodes)) {
+		return "", .Undecodable
+	}
+	return decode_text_into_token(doc, doc.nodes[at], scratch)
+}
+
+@(private = "file", cold, require_results)
+decode_text_into_grow :: #force_no_inline proc(doc: ^Document, t: Token, scratch: ^[dynamic]u8) -> (s: string, status: Text_Decode_Status) {
+	room := text_room_token(doc, t)
+	if room <= len(scratch^) {
+		return "", .Undecodable
+	}
+	grown := max(room, len(scratch^) * 2, 256)
+	if resize(scratch, grown) != nil && resize(scratch, room) != nil {
+		return "", .Out_Of_Memory
+	}
+	if decoded, ok := node_text_token(doc, t, scratch[:]); ok {
+		return decoded, .Ok
+	}
+	return "", .Undecodable
+}
+
+// Decodes the text of a scalar node or token, borrowing directly when unescaped, else writing into `scratch`
+// (growing `scratch` only when needed).
+decode_text_into :: proc {
+	decode_text_into_token,
+	decode_text_into_node,
+}
+
 // Allocates and returns the decoded text of scalar token `t` in `src` (freed via `delete`).
 // Unlike `node_text`, this also loads standalone format state when needed (e.g. an XML DTD for entity references).
 @(require_results)

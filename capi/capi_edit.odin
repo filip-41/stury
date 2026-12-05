@@ -3,75 +3,11 @@ package capi
 import "base:runtime"
 import "core:c"
 import "stury:engine"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 
 // Format-preserving overlay editing C ABI entry points over RFC 6901 JSON Pointer paths.
-
-@(private = "file")
-parse_pointer_index :: proc "contextless" (seg: string) -> (idx: int, ok: bool) {
-	if len(seg) == 0 {
-		return 0, false
-	}
-	if len(seg) > 1 && seg[0] == '0' {
-		return 0, false
-	}
-	v: u64
-	for i in 0 ..< len(seg) {
-		ch := seg[i]
-		if ch < '0' || ch > '9' {
-			return 0, false
-		}
-		d := u64(ch - '0')
-		if v > (u64(max(int)) - d) / 10 {
-			return 0, false
-		}
-		v = v * 10 + d
-	}
-	return int(v), true
-}
-
-@(private = "file")
-unescape_pointer_seg :: proc(seg: string, alloc: runtime.Allocator) -> (out: string, owned: bool, err_code: Err_Code) {
-	has_tilde := false
-	for i in 0 ..< len(seg) {
-		if seg[i] == '~' {
-			has_tilde = true
-			break
-		}
-	}
-	if !has_tilde {
-		return seg, false, .Ok
-	}
-	buf, aerr := make([dynamic]u8, 0, len(seg), alloc)
-	if aerr != nil {
-		return "", false, .No_Memory
-	}
-	for i := 0; i < len(seg); i += 1 {
-		ch := seg[i]
-		if ch == '~' {
-			if i + 1 >= len(seg) {
-				delete(buf)
-				return "", false, .Invalid_Arg
-			}
-			next := seg[i + 1]
-			if next == '0' {
-				ch = '~'
-			} else if next == '1' {
-				ch = '/'
-			} else {
-				delete(buf)
-				return "", false, .Invalid_Arg
-			}
-			i += 1
-		}
-		if _, perr := append(&buf, ch); perr != nil {
-			delete(buf)
-			return "", false, .No_Memory
-		}
-	}
-	return string(buf[:]), true, .Ok
-}
 
 // Parses an RFC 6901 JSON Pointer (`""` for root, `"/a/0/b"`, `"/a/-"` for array append) into concrete
 // `tape.Step`s, resolving array indices, `-` append targets, and object keys against `ov`'s current structure.
@@ -83,52 +19,38 @@ resolve_pointer_steps :: proc(
 	alloc: runtime.Allocator,
 ) -> (
 	steps: []tape.Step,
-	owned_names: [dynamic]string,
+	parsed: spell.Pointer,
 	err_code: Err_Code,
 	err_msg: cstring,
 ) {
-	if len(pointer) == 0 {
-		return nil, {}, .Ok, nil
-	}
-	if pointer[0] != '/' {
+	perr: spell.Pointer_Error
+	parsed, perr = spell.pointer_split(pointer, alloc)
+	switch perr {
+	case .None:
+	case .Out_Of_Memory:
+		return nil, {}, .No_Memory, "out of memory"
+	case .Missing_Slash, .Bad_Escape:
 		return nil, {}, .Invalid_Arg, "invalid JSON Pointer"
 	}
-	out_steps, serr := make([dynamic]tape.Step, 0, 8, alloc)
+	if len(parsed.tokens) == 0 {
+		return nil, parsed, .Ok, nil
+	}
+	out_steps, serr := make([]tape.Step, len(parsed.tokens), alloc)
 	if serr != nil {
+		spell.pointer_destroy(parsed, alloc)
 		return nil, {}, .No_Memory, "out of memory"
 	}
-	owned_names = make([dynamic]string, 0, 4, alloc)
 	defer if err_code != .Ok {
-		delete(out_steps)
-		for s in owned_names {
-			delete(s, alloc)
-		}
-		delete(owned_names)
-		owned_names = {}
+		delete(out_steps, alloc)
+		spell.pointer_destroy(parsed, alloc)
+		parsed = {}
 	}
 
 	cur_h := ov.root
 	cur_base := tape.ROOT
 	have_cur := true
 
-	pos := 1
-	for {
-		end := pos
-		for end < len(pointer) && pointer[end] != '/' {
-			end += 1
-		}
-		raw_seg := pointer[pos:end]
-		seg, owned, uerr := unescape_pointer_seg(raw_seg, alloc)
-		if uerr != .Ok {
-			return nil, owned_names, uerr, "out of memory" if uerr == .No_Memory else "invalid JSON Pointer"
-		}
-		if owned {
-			if _, aerr := append(&owned_names, seg); aerr != nil {
-				delete(seg, alloc)
-				return nil, owned_names, .No_Memory, "out of memory"
-			}
-		}
-
+	for seg, i in parsed.tokens {
 		cur_kind := tape.Kind.Null
 		if have_cur {
 			if cur_h != edit.NO_HANDLE {
@@ -141,9 +63,10 @@ resolve_pointer_steps :: proc(
 		}
 
 		if have_cur && cur_kind == .Array {
-			if seg == "-" {
+			idx, append_end, is_idx := spell.array_index(seg)
+			if append_end {
 				if for_delete {
-					return nil, owned_names, .Edit_Refused, "cannot delete RFC 6901 '-' array append target"
+					return nil, parsed, .Edit_Refused, "cannot delete RFC 6901 '-' array append target"
 				}
 				arr_len := 0
 				if cur_h != edit.NO_HANDLE {
@@ -151,14 +74,10 @@ resolve_pointer_steps :: proc(
 				} else if cur_base != tape.NO_NODE && ov.base != nil && uint(cur_base) < uint(len(ov.base.nodes)) {
 					arr_len = max(0, tape.child_count(ov.base, cur_base, ov.base.nodes[cur_base]))
 				}
-				if _, aerr := append(&out_steps, tape.Step(tape.Index(arr_len))); aerr != nil {
-					return nil, owned_names, .No_Memory, "out of memory"
-				}
+				out_steps[i] = tape.Index(arr_len)
 				have_cur = false
-			} else if idx, is_idx := parse_pointer_index(seg); is_idx {
-				if _, aerr := append(&out_steps, tape.Step(tape.Index(idx))); aerr != nil {
-					return nil, owned_names, .No_Memory, "out of memory"
-				}
+			} else if is_idx {
+				out_steps[i] = tape.Index(idx)
 				if cur_h != edit.NO_HANDLE {
 					nh, nb, found := edit.lookup_element(ov, cur_h, idx)
 					cur_h, cur_base, have_cur = nh, nb, found
@@ -173,12 +92,10 @@ resolve_pointer_steps :: proc(
 					}
 				}
 			} else {
-				return nil, owned_names, .Edit_Refused, "array pointer segment must be a non-negative integer or '-'"
+				return nil, parsed, .Edit_Refused, "array pointer segment must be a non-negative integer or '-'"
 			}
 		} else if have_cur && cur_kind == .Object {
-			if _, aerr := append(&out_steps, tape.Step(tape.Name(seg))); aerr != nil {
-				return nil, owned_names, .No_Memory, "out of memory"
-			}
+			out_steps[i] = tape.Name(seg)
 			if cur_h != edit.NO_HANDLE {
 				nh, nb, found := edit.lookup_member(ov, cur_h, seg)
 				cur_h, cur_base, have_cur = nh, nb, found
@@ -195,39 +112,23 @@ resolve_pointer_steps :: proc(
 		} else if have_cur {
 			if seg == "-" {
 				if for_delete {
-					return nil, owned_names, .Edit_Refused, "cannot delete RFC 6901 '-' array append target"
+					return nil, parsed, .Edit_Refused, "cannot delete RFC 6901 '-' array append target"
 				}
-				return nil, owned_names, .Edit_Refused, "cannot append with '-' to non-array"
+				return nil, parsed, .Edit_Refused, "cannot append with '-' to non-array"
 			}
-			return nil, owned_names, .Edit_Refused, "cannot traverse or edit child of non-container"
+			return nil, parsed, .Edit_Refused, "cannot traverse or edit child of non-container"
 		} else {
-			if seg == "-" && !for_delete {
-				if _, aerr := append(&out_steps, tape.Step(tape.Index(0))); aerr != nil {
-					return nil, owned_names, .No_Memory, "out of memory"
-				}
-			} else {
-				if _, aerr := append(&out_steps, tape.Step(tape.Name(seg))); aerr != nil {
-					return nil, owned_names, .No_Memory, "out of memory"
-				}
-			}
+			out_steps[i] = tape.Index(0) if (seg == "-" && !for_delete) else tape.Name(seg)
 		}
-
-		if end >= len(pointer) {
-			break
-		}
-		pos = end + 1
 	}
 
-	return out_steps[:], owned_names, .Ok, nil
+	return out_steps, parsed, .Ok, nil
 }
 
 @(private = "file")
-free_pointer_steps :: proc(steps: []tape.Step, owned_names: ^[dynamic]string, alloc: runtime.Allocator) {
+free_pointer_steps :: proc(steps: []tape.Step, parsed: ^spell.Pointer, alloc: runtime.Allocator) {
 	delete(steps, alloc)
-	for s in owned_names^ {
-		delete(s, alloc)
-	}
-	delete(owned_names^)
+	spell.pointer_destroy(parsed^, alloc)
 }
 
 @(export)

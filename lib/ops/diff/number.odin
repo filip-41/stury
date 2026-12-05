@@ -38,25 +38,27 @@ Num_Val :: struct {
 // Clones `s` into `alloc` only if `s` aliases the caller's stack `buf` and falls through to `.Decimal`.
 @(private = "file", require_results)
 parse_decimal_val :: proc(s: string, owned: []u8, buf: []u8, alloc: runtime.Allocator) -> (Num_Val, bool) {
-	if !spell.valid_decimal_text(s) {
+	d, ok := spell.decimal_parse(s)
+	if !ok {
 		return {}, false
 	}
-	d := spell.decimal_of(s)
-	if iv, ok := spell.decimal_i64(d); ok {
-		return {kind = .Int, i = iv}, true
+	if d.head == "" {
+		return {kind = .Int, i = 0}, true
 	}
-	if uv, ok := spell.decimal_u64(d); ok {
-		return {kind = .Uint, u = uv}, true
-	}
-	if owned == nil && len(s) > 0 && len(buf) > 0 {
-		ptr, lo := uintptr(raw_data(s)), uintptr(raw_data(buf))
-		if ptr >= lo && ptr < lo + uintptr(len(buf)) {
-			cloned, err := strings.clone(s, alloc)
-			if err != nil {
-				return {kind = .Raw_Bytes}, false
-			}
-			d = spell.decimal_of(cloned)
+	if d.wide == "" && d.point <= 20 && d.point >= i128(len(d.head) + len(d.tail)) {
+		if iv, iok := spell.decimal_i64(d); iok {
+			return {kind = .Int, i = iv}, true
 		}
+		if uv, uok := spell.decimal_u64(d); uok {
+			return {kind = .Uint, u = uv}, true
+		}
+	}
+	if owned == nil && tape.aliases_buf(s, buf) {
+		cloned, err := strings.clone(s, alloc)
+		if err != nil {
+			return {kind = .Raw_Bytes}, false
+		}
+		d, _ = spell.decimal_parse(cloned)
 	}
 	return {kind = .Decimal, dec = d}, true
 }
@@ -142,11 +144,8 @@ node_num_wide :: #force_no_inline proc(doc: ^tape.Document, at: tape.Node_Index,
 	return {kind = .Raw_Bytes, raw = string(tape.span_bytes(doc, t.lo, t.n))}
 }
 
-// Extracts canonical mathematical representation of a number node. Any heap-decoded text lives in `alloc` (`d.scratch`).
-// Invariant: `at` is a valid index in `doc.nodes`.
-@(private = "file", require_results)
-node_num :: #force_inline proc(doc: ^tape.Document, at: tape.Node_Index, alloc: runtime.Allocator) -> Num_Val #no_bounds_check {
-	n, _ := tape.node_number(doc, at)
+@(private = "file", cold, require_results)
+node_num_from :: #force_inline proc(doc: ^tape.Document, at: tape.Node_Index, n: spell.Number, alloc: runtime.Allocator) -> Num_Val #no_bounds_check {
 	switch n.kind {
 	case .Int:
 		return {kind = .Int, i = i64(n.bits)}
@@ -177,13 +176,10 @@ same_digit_text :: #force_inline proc "contextless" (d: ^Differ, a, b: tape.Node
 	return len(xa) == len(xb) && len(xa) > 0 && xa[0] - '0' < 10 && string(xa) == string(xb)
 }
 
-@(private, require_results)
-numbers_equal :: proc(d: ^Differ, a, b: tape.Node_Index) -> bool {
-	if same_digit_text(d, a, b) {
-		return true
-	}
-	va := node_num(d.docs[0], a, d.scratch)
-	vb := node_num(d.docs[1], b, d.scratch)
+@(private = "file", cold, require_results)
+numbers_equal_slow :: #force_no_inline proc(d: ^Differ, a, b: tape.Node_Index, na, nb: spell.Number) -> bool {
+	va := node_num_from(d.docs[0], a, na, d.scratch)
+	vb := node_num_from(d.docs[1], b, nb, d.scratch)
 	if va.kind != vb.kind {
 		return false
 	}
@@ -204,10 +200,25 @@ numbers_equal :: proc(d: ^Differ, a, b: tape.Node_Index) -> bool {
 	return false
 }
 
-// Canonical hash matching `numbers_equal`: `numbers_equal(a, b) => hash_number(a) == hash_number(b)`.
 @(private, require_results)
-hash_number :: proc(d: ^Differ, doc: ^tape.Document, at: tape.Node_Index) -> u64 {
-	v := node_num(doc, at, d.scratch)
+numbers_equal :: proc(d: ^Differ, a, b: tape.Node_Index) -> bool {
+	if same_digit_text(d, a, b) {
+		return true
+	}
+	na, _ := tape.node_number(d.docs[0], a)
+	nb, _ := tape.node_number(d.docs[1], b)
+	if na.kind == .Int && nb.kind == .Int {
+		return na.bits == nb.bits
+	}
+	if na.kind == .Uint && nb.kind == .Uint {
+		return na.bits == nb.bits
+	}
+	return numbers_equal_slow(d, a, b, na, nb)
+}
+
+@(private = "file", cold, require_results)
+hash_number_slow :: #force_no_inline proc(d: ^Differ, doc: ^tape.Document, at: tape.Node_Index, n: spell.Number) -> u64 {
+	v := node_num_from(doc, at, n, d.scratch)
 	switch v.kind {
 	case .Int:
 		return spell.mix64(u64(v.i))
@@ -224,6 +235,24 @@ hash_number :: proc(d: ^Differ, doc: ^tape.Document, at: tape.Node_Index) -> u64
 		return spell.mix64(0x7FF8000000000000)
 	case .Raw_Bytes:
 		return hash_bytes(v.raw)
+	}
+	return 1
+}
+
+// Canonical hash matching `numbers_equal`: `numbers_equal(a, b) => hash_number(a) == hash_number(b)`.
+@(private, require_results)
+hash_number :: proc(d: ^Differ, doc: ^tape.Document, at: tape.Node_Index) -> u64 {
+	n, _ := tape.node_number(doc, at)
+	switch n.kind {
+	case .Int:
+		return spell.mix64(n.bits)
+	case .Uint:
+		if n.bits <= u64(max(i64)) {
+			return spell.mix64(n.bits)
+		}
+		return spell.residue_hash(false, spell.residue(u128(n.bits)))
+	case .Float, .Wide:
+		return hash_number_slow(d, doc, at, n)
 	}
 	return 1
 }
