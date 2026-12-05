@@ -659,15 +659,8 @@ run_follow_query :: proc(
 	}
 	tf, _ := engine.to_tape_framing(eff_fr)
 
-	if o.explain || o.plan_out != "" || o.plan_file != "" {
-		dec := engine.decide(plan, sp, eff_fr, {dups = o.dups, where_mode = o.where_mode})
-		dec.kind, dec.active_hint, dec.parallel, dec.demand_mode, dec.primary_why = .Records_Serial, .None, false, .Whole, .Records_Framing
-		dec.whys += {.Records_Framing}
-		dec.whys -= {.Projection_Direct_Hit, .Conditional_Whole_Hit}
-		if o.explain { explain_decision(stderr_w, plan, &dec, alloc) }
-		if pcode := plan_pin_apply(pin, &dec, stderr_w, alloc); pcode != EXIT_OK {
-			return flush_and_teardown(worker, osink, stderr_w, alloc, pcode, false)
-		}
+	if pcode := explain_and_pin_serial_records(o, plan, sp, eff_fr, false, pin, stderr_w, alloc); pcode != EXIT_OK {
+		return flush_and_teardown(worker, osink, stderr_w, alloc, pcode, false)
 	}
 
 	ro := read_opts_of(o, sp, nil)

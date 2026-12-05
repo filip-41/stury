@@ -595,6 +595,62 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 
 // ---- Streaming Stdin Pipe/Delimited Fast Path ----
 
+@(private)
+explain_and_pin_serial_records :: proc(
+	o: ^Options, plan: ^query.Plan, sp: engine.Spec, eff_fr: engine.Framing, use_partial: bool,
+	pin: ^Plan_Pin_State, stderr_w: io.Writer, alloc: runtime.Allocator,
+) -> int {
+	if !(o.explain || o.plan_out != "" || o.plan_file != "") { return EXIT_OK }
+	dec := engine.decide(plan, sp, eff_fr, {
+		dups = o.dups, where_mode = o.where_mode,
+		disable_projection_direct = true, disable_conditional_whole = true, disable_spine_parallel = true,
+	})
+	dec.kind, dec.active_hint, dec.parallel, dec.primary_why = .Records_Serial, .None, false, .Records_Framing
+	dec.demand_mode = .Partial if use_partial else .Whole
+	dec.whys += {.Records_Framing}
+	if o.explain { explain_decision(stderr_w, plan, &dec, alloc) }
+	return plan_pin_apply(pin, &dec, stderr_w, alloc)
+}
+
+// Evaluates one streamed record `raw` with optional partial `demand` (staging output so `.Tainted`
+// rebuilds whole without partial emission), or builds whole directly when `demand == nil`.
+@(private = "file")
+exec_record_staged :: proc(
+	raw: []u8, spec: engine.Spec, demand: ^tape.Demand, ro: tape.Options, meta: engine.Record_Meta,
+	eval: engine.Eval_Doc_Proc, eval_ctx: rawptr, emit: engine.Emitter, stage_buf: ^[dynamic]u8, alloc: runtime.Allocator,
+) -> (ee: engine.Exec_Error, read_err: tape.Error) {
+	if demand != nil {
+		pdoc, serr := engine.scan(raw, demand, spec, {}, ro, alloc)
+		if serr != nil {
+			_, is_oom := serr.(runtime.Allocator_Error)
+			return .No_Memory if is_oom else .Read_Error, serr
+		}
+		Stage_Sink :: struct { buf: ^[dynamic]u8, oom: bool }
+		sink := Stage_Sink{buf = stage_buf}
+		clear(stage_buf)
+		stage_emit :: proc(d: rawptr, b: []u8) -> bool {
+			s := (^Stage_Sink)(d)
+			if _, aerr := append(s.buf, ..b); aerr != nil { s.oom = true; return false }
+			return true
+		}
+		ee = eval(eval_ctx, &pdoc, meta, {fn = stage_emit, data = &sink})
+		tape.destroy(&pdoc)
+		if sink.oom { return .No_Memory, runtime.Allocator_Error.Out_Of_Memory }
+		if ee != .Tainted {
+			if len(stage_buf^) > 0 && !engine.emit_bytes(emit, stage_buf[:]) && ee == .None { ee = .Stopped }
+			return ee, nil
+		}
+		clear(stage_buf)
+	}
+	doc, berr := engine.build(raw, spec, ro, alloc)
+	if berr != nil {
+		_, is_oom := berr.(runtime.Allocator_Error)
+		return .No_Memory if is_oom else .Read_Error, berr
+	}
+	defer tape.destroy(&doc)
+	return eval(eval_ctx, &doc, meta, emit), nil
+}
+
 @(private = "file")
 stream_stdin_dsv :: proc(
 	o: ^Options,
@@ -615,10 +671,8 @@ stream_stdin_dsv :: proc(
 	defer byte_stream_close(&bs)
 	bs.flush_before_read = osink
 
-	if o.explain || o.plan_out != "" || o.plan_file != "" {
-		dec := engine.decide(plan, sp, .Lines, {dups = o.dups, where_mode = o.where_mode})
-		if o.explain { explain_decision(stderr_w, plan, &dec, alloc) }
-		if pcode := plan_pin_apply(pin, &dec, stderr_w, alloc); pcode != EXIT_OK { return true, false, pcode }
+	if pcode := explain_and_pin_serial_records(o, plan, sp, .Lines, false, pin, stderr_w, alloc); pcode != EXIT_OK {
+		return true, false, pcode
 	}
 
 	if dok, comp_err := byte_stream_decompress_if_needed(&bs, "<stdin>", o.budget.memory, stderr_w, false, "-"); !dok {
@@ -660,20 +714,7 @@ stream_stdin_dsv :: proc(
 				hdoc, hberr := engine.build(hdr_buf[:], sp, ro, alloc)
 				if hberr != nil {
 					_ = out_stream_flush(osink)
-					err_buf: [512]u8
-					note_buf: [1024]u8
-					at, msg, snip, has_place := tape_error_parts(hdr_buf[:], hberr, sp, &err_buf, &note_buf)
-					if has_place {
-						pl := tape.offset_place(hdr_buf[:], nil, min(at, u64(len(hdr_buf))))
-						line_no := hdr_start_line + i64(pl.line)
-						if snip != "" {
-							fmt.wprintf(stderr_w, "stury: parse error: <stdin>:%d:%d: %s\n%s", line_no, pl.col, msg, snip)
-						} else {
-							fmt.wprintf(stderr_w, "stury: parse error: <stdin>:%d:%d: %s\n", line_no, pl.col, msg)
-						}
-					} else {
-						_ = print_tape_error(stderr_w, "<stdin>", hberr, hdr_buf[:], sp)
-					}
+					_ = print_tape_error(stderr_w, "<stdin>", hberr, hdr_buf[:], sp, line_offset = hdr_start_line)
 					return true, false, EXIT_RUNTIME
 				}
 				tape.destroy_document(&hdoc)
@@ -702,22 +743,7 @@ stream_stdin_dsv :: proc(
 		if berr != nil {
 			_ = out_stream_flush(osink)
 			adj_err, in_row := adjust_dsv_hdr_err(berr, u64(len(hdr_buf)))
-			err_slice := row_buf[:] if in_row else hdr_buf[:]
-			err_start := start_line if in_row else hdr_start_line
-			err_buf: [512]u8
-			note_buf: [1024]u8
-			at, msg, snip, has_place := tape_error_parts(err_slice, adj_err, sp, &err_buf, &note_buf)
-			if has_place {
-				pl := tape.offset_place(err_slice, nil, min(at, u64(len(err_slice))))
-				line_no := err_start + i64(pl.line)
-				if snip != "" {
-					fmt.wprintf(stderr_w, "stury: parse error: <stdin>:%d:%d: %s\n%s", line_no, pl.col, msg, snip)
-				} else {
-					fmt.wprintf(stderr_w, "stury: parse error: <stdin>:%d:%d: %s\n", line_no, pl.col, msg)
-				}
-			} else {
-				_ = print_tape_error(stderr_w, "<stdin>", adj_err, err_slice, sp)
-			}
+			_ = print_tape_error(stderr_w, "<stdin>", adj_err, row_buf[:] if in_row else hdr_buf[:], sp, line_offset = start_line if in_row else hdr_start_line)
 			return true, false, EXIT_RUNTIME
 		}
 		rec_no += 1
@@ -798,14 +824,13 @@ stream_stdin_delim :: proc(
 		}
 	}
 
-	if o.explain || o.plan_out != "" || o.plan_file != "" {
-		eff_fr := engine.Framing.Concatenated if is_json_pipe else fr
-		dec := engine.decide(plan, sp, eff_fr, {dups = o.dups, where_mode = o.where_mode})
-		dec.kind, dec.active_hint, dec.parallel, dec.demand_mode, dec.primary_why = .Records_Serial, .None, false, .Whole, .Records_Framing
-		dec.whys += {.Records_Framing}
-		dec.whys -= {.Projection_Direct_Hit, .Conditional_Whole_Hit}
-		if o.explain { explain_decision(stderr_w, plan, &dec, alloc) }
-		if pcode := plan_pin_apply(pin, &dec, stderr_w, alloc); pcode != EXIT_OK { return true, false, pcode }
+	use_partial := (fr == .Lines || is_json_pipe) && plan != nil && plan.main.mode == .Partial && len(plan.main.demand.nodes) > 0 &&
+		!o.where_mode && o.dups != .All && o.dups != .Refuse && o.dups != .First && !worker.shared.needs_overlay &&
+		len(plan.serial_why) == 0 && !cfg.to_tabular && cfg.to_render == .None
+
+	eff_fr := engine.Framing.Concatenated if is_json_pipe else fr
+	if pcode := explain_and_pin_serial_records(o, plan, sp, eff_fr, use_partial, pin, stderr_w, alloc); pcode != EXIT_OK {
+		return true, false, pcode
 	}
 
 	// Strip a single leading UTF-8 BOM at byte 0 of the stream (for NDJSON, --seq, and JSON pipe).
@@ -822,23 +847,9 @@ stream_stdin_delim :: proc(
 	span_buf := make([dynamic]u8, 0, 1024, alloc)
 	defer delete(span_buf)
 
-	use_partial := (fr == .Lines || is_json_pipe) && plan != nil && plan.main.mode == .Partial && len(plan.main.demand.nodes) > 0 &&
-		!o.where_mode && o.dups != .All && o.dups != .Refuse && o.dups != .First && !worker.shared.needs_overlay &&
-		len(plan.serial_why) == 0 && !cfg.to_tabular && cfg.to_render == .None
-
-	Stage_Sink :: struct { buf: [dynamic]u8, oom: bool }
-	stage: Stage_Sink
-	if use_partial { stage.buf = make([dynamic]u8, 0, 1024, alloc) }
-	defer delete(stage.buf)
-	stage_emit_fn :: proc(d: rawptr, b: []u8) -> bool {
-		s := (^Stage_Sink)(d)
-		if _, aerr := append(&s.buf, ..b); aerr != nil {
-			s.oom = true
-			return false
-		}
-		return true
-	}
-	stage_emit := engine.Emitter{fn = stage_emit_fn, data = &stage}
+	stage_buf: [dynamic]u8
+	if use_partial { stage_buf = make([dynamic]u8, 0, 1024, alloc) }
+	defer delete(stage_buf)
 
 	rec_no, line_base, bad_cnt := i64(0), i64(1), 0
 	lines_before := i64(0)
@@ -889,16 +900,8 @@ stream_stdin_delim :: proc(
 		if has_utf8_bom(span) {
 			_ = out_stream_flush(osink)
 			f := tape.Fault{at = 0, kind = .Bad_Char}
-			ignoring := (fr == .Seq || o.skip_bad)
-			prefix := "stury: ignoring parse error" if ignoring else "stury: parse error"
-			err_line := (start_line + 1) if is_json_pipe else line_base
-			err_col := err_col_off + 1
-			snip_buf: [1024]u8
-			if snip, has_snip := tape.error_snippet(snip_buf[:], span, 0); has_snip {
-				fmt.wprintf(stderr_w, "%s: <stdin>:%d:%d: Expected a value\n%s", prefix, err_line, err_col, snip)
-			} else {
-				fmt.wprintf(stderr_w, "%s: <stdin>:%d:%d: Expected a value\n", prefix, err_line, err_col)
-			}
+			prefix := "stury: ignoring parse error" if (fr == .Seq || o.skip_bad) else "stury: parse error"
+			print_located_error(stderr_w, prefix, "<stdin>", span, 0, "Expected a value", line_offset = err_line_off, col_offset = err_col_off)
 			if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, "<stdin>", f, span, sp, alloc, line_offset = err_line_off, col_offset = err_col_off) }
 			if o.skip_bad { bad_cnt += 1; line_base += count_newlines(span) + nl_inc; continue }
 			if fr == .Seq { line_base += count_newlines(span); continue }
@@ -916,69 +919,36 @@ stream_stdin_delim :: proc(
 		meta := engine.Record_Meta{file_index = 0, file_path = "<stdin>", record_index = u64(rec_no - 1), raw_bytes = span}
 		worker.file_name, worker.hook_ctx.file_path, worker.hook_ctx.line_number = "<stdin>", "<stdin>", cur_line
 
-		ee: engine.Exec_Error
-		need_full := !use_partial
-		if use_partial {
-			pdoc, serr := engine.scan(span, &plan.main.demand, sp, {}, {budget = o.budget, dups = o.dups}, alloc)
-			if serr != nil {
-				_ = out_stream_flush(osink)
-				_ = print_tape_error(stderr_w, "<stdin>", serr, span, sp, ignoring = o.skip_bad, line_offset = err_line_off, col_offset = err_col_off)
-				if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, "<stdin>", serr, span, sp, alloc, line_offset = err_line_off, col_offset = err_col_off) }
-				if o.skip_bad { bad_cnt += 1; line_base += count_newlines(span) + nl_inc; continue }
-				return true, bad_cnt > 0, EXIT_RUNTIME
-			}
-			clear(&stage.buf)
-			stage.oom = false
-			ee = eval_jq_doc(worker, &pdoc, meta, stage_emit)
-			tape.destroy(&pdoc)
-			if stage.oom {
-				_ = out_stream_flush(osink)
-				fmt.wprintln(stderr_w, "stury: error: out of memory")
-				return true, bad_cnt > 0, EXIT_RUNTIME
-			}
-			if ee == .Tainted {
-				clear(&stage.buf)
-				need_full = true
-			} else if len(stage.buf) > 0 {
-				if !emit.fn(emit.data, stage.buf[:]) {
-					if osink.failed { return true, bad_cnt > 0, report_out_stream_error(osink, stderr_w) }
-					if ee == .None { ee = .Stopped }
-				}
-			}
-		}
-
-		if need_full {
-			doc, berr := engine.build(span, sp, {budget = o.budget, dups = o.dups}, alloc)
-			if berr != nil {
-				_ = out_stream_flush(osink)
-				_ = print_tape_error(stderr_w, "<stdin>", berr, span, sp, ignoring = (fr == .Seq || o.skip_bad), line_offset = err_line_off, col_offset = err_col_off)
-				if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, "<stdin>", berr, span, sp, alloc, line_offset = err_line_off, col_offset = err_col_off) }
-				if o.skip_bad { bad_cnt += 1; line_base += count_newlines(span) + nl_inc; continue }
-				if fr == .Seq { line_base += count_newlines(span); continue }
-				return true, bad_cnt > 0, EXIT_RUNTIME
-			}
-			if fr == .Seq && len(doc.nodes) > 0 && doc.nodes[0].kind == .Number && len(span) > 0 {
-				last_b := span[len(span) - 1]
-				if last_b != ' ' && last_b != '\t' && last_b != '\r' && last_b != '\n' {
-					tape.destroy_document(&doc)
+		if fr == .Seq && len(span) > 0 {
+			last_b := span[len(span) - 1]
+			if last_b != ' ' && last_b != '\t' && last_b != '\r' && last_b != '\n' {
+				trimmed := bytes.trim_left_space(span)
+				if len(trimmed) > 0 && (trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9')) &&
+				   engine.validate(span, sp, {budget = o.budget, dups = o.dups}, alloc) == nil {
 					_ = out_stream_flush(osink)
 					f := tape.Fault{at = u64(len(span)), kind = .Bad_Number}
-					if stderr_w.procedure != nil {
-						snip_buf: [1024]u8
-						if snip, has_snip := tape.error_snippet(snip_buf[:], span, u64(len(span))); has_snip {
-							fmt.wprintf(stderr_w, "stury: ignoring parse error: <stdin>:%d:%d: Number in a text sequence has no whitespace after it\n%s", line_base + count_newlines(span), len(span) + 1, snip)
-						} else {
-							fmt.wprintf(stderr_w, "stury: ignoring parse error: <stdin>:%d:%d: Number in a text sequence has no whitespace after it\n", line_base + count_newlines(span), len(span) + 1)
-						}
-					}
+					print_located_error(stderr_w, "stury: ignoring parse error", "<stdin>", span, u64(len(span)), "Number in a text sequence has no whitespace after it", line_offset = err_line_off, col_offset = err_col_off)
 					if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, "<stdin>", f, span, sp, alloc, line_offset = err_line_off) }
 					if o.skip_bad { bad_cnt += 1 }
 					line_base += count_newlines(span)
 					continue
 				}
 			}
-			ee = eval_jq_doc(worker, &doc, meta, emit)
-			tape.destroy_document(&doc)
+		}
+
+		dem_ptr := &plan.main.demand if use_partial else nil
+		ee, read_err := exec_record_staged(span, sp, dem_ptr, {budget = o.budget, dups = o.dups}, meta, eval_jq_doc, worker, emit, &stage_buf, alloc)
+		if read_err != nil {
+			_ = out_stream_flush(osink)
+			if ee == .No_Memory {
+				fmt.wprintln(stderr_w, "stury: error: out of memory")
+				return true, bad_cnt > 0, EXIT_RUNTIME
+			}
+			_ = print_tape_error(stderr_w, "<stdin>", read_err, span, sp, ignoring = (fr == .Seq || o.skip_bad), line_offset = err_line_off, col_offset = err_col_off)
+			if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, "<stdin>", read_err, span, sp, alloc, line_offset = err_line_off, col_offset = err_col_off) }
+			if o.skip_bad { bad_cnt += 1; line_base += count_newlines(span) + nl_inc; continue }
+			if fr == .Seq { line_base += count_newlines(span); continue }
+			return true, bad_cnt > 0, EXIT_RUNTIME
 		}
 		if ee == .Halted { return true, bad_cnt > 0, emit_halt_outcome(worker.shared, worker, osink, stderr_w) }
 		if osink.failed { return true, bad_cnt > 0, report_out_stream_error(osink, stderr_w) }
