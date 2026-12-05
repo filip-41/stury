@@ -6,6 +6,7 @@ import "core:compress/lz4"
 import "core:io"
 import "core:slice"
 import "core:strings"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
@@ -121,11 +122,126 @@ destroy_inferred_field :: proc(f: ^Inferred_Field, a: runtime.Allocator) {
 	free(f, a)
 }
 
+@(private = "file", require_results)
+is_standard_decimal_format :: #force_inline proc "contextless" (f: ^tape.Format) -> bool {
+	if f == nil || .Binary in f.caps || .Json_Numbers not_in f.caps {
+		return false
+	}
+	if f.number == tape.number_strict {
+		return true
+	}
+	id := f.id
+	return (id >= tape.FORMAT_ID_JSON && id <= tape.FORMAT_ID_JSON + 2) ||
+		(id >= tape.FORMAT_ID_DSV && id <= tape.FORMAT_ID_DSV + 2) ||
+		(id >= tape.FORMAT_ID_TOML && id <= tape.FORMAT_ID_TOML + 1) ||
+		(id >= tape.FORMAT_ID_YAML && id <= tape.FORMAT_ID_YAML + 1)
+}
+
+// Fast classification of short unheld ASCII decimal numbers (`1..18` bytes) during schema inference,
+// avoiding full float/int parsing when only `.Int`/`.Float` and sign matter.
+@(private = "file", require_results)
+classify_short_text_number :: #force_inline proc "contextless" (src: []u8, t: tape.Node) -> (kind: spell.Number_Kind, is_neg: bool, ok: bool) #no_bounds_check {
+	if t.spelling & (tape.NUMBER_KIND | tape.SPELLING_DECODE) != 0 {
+		return {}, false, false
+	}
+	n := int(t.n)
+	if n == 0 || n > 18 {
+		return {}, false, false
+	}
+	b := src[t.lo:][:n]
+	i := 0
+	neg := false
+	if b[0] == '-' {
+		if n < 2 {
+			return {}, false, false
+		}
+		neg = true
+		i = 1
+	}
+	first := b[i]
+	if first < '0' || first > '9' {
+		return {}, false, false
+	}
+	i += 1
+	if first == '0' {
+		if i == n {
+			// `"0"` or `"-0"` -> Int, non-negative (`i64(0) < 0` is false).
+			return .Int, false, true
+		}
+		if b[i] != '.' {
+			return {}, false, false
+		}
+	}
+	has_dot := false
+	for ; i < n; i += 1 {
+		c := b[i]
+		if c >= '0' && c <= '9' {
+			continue
+		}
+		if c == '.' && !has_dot && i + 1 < n {
+			has_dot = true
+			continue
+		}
+		return {}, false, false
+	}
+	if has_dot {
+		return .Float, neg, true
+	}
+	return .Int, neg, true
+}
+
+@(private, require_results)
+infer_merge_number_kind :: #force_inline proc(
+	at: tape.Node_Index,
+	nk: spell.Number_Kind,
+	is_neg: bool,
+	dst: ^Inferred_Field,
+) -> Write_Error {
+	switch nk {
+	case .Int:
+		if is_neg {
+			dst.has_neg_int = true
+		}
+		if !dst.seen || dst.kind == .Null {
+			dst.kind, dst.bit_width, dst.is_signed, dst.seen = .Int, 64, true, true
+		} else if dst.kind == .Int && !dst.is_signed {
+			if is_neg {
+				dst.kind, dst.precision = .Floating_Point, .Double
+			}
+		} else if dst.kind != .Int && dst.kind != .Floating_Point {
+			return ops_write.Refused{at, .No_Spelling}
+		}
+	case .Uint:
+		if !dst.seen || dst.kind == .Null {
+			dst.kind, dst.bit_width, dst.is_signed, dst.seen = .Int, 64, false, true
+		} else if dst.kind == .Int && dst.is_signed {
+			if !dst.has_neg_int {
+				dst.is_signed = false
+			} else {
+				dst.kind, dst.precision = .Floating_Point, .Double
+			}
+		} else if dst.kind != .Int && dst.kind != .Floating_Point {
+			return ops_write.Refused{at, .No_Spelling}
+		}
+	case .Float:
+		if !dst.seen || dst.kind == .Null || dst.kind == .Int {
+			dst.kind, dst.precision, dst.seen = .Floating_Point, .Double, true
+		} else if dst.kind != .Floating_Point {
+			return ops_write.Refused{at, .No_Spelling}
+		}
+	case .Wide:
+		return ops_write.Refused{at, .No_Spelling}
+	}
+	return nil
+}
+
 @(private, require_results)
 infer_merge_value :: proc(
 	doc: ^tape.Document,
 	at: tape.Node_Index,
 	dst: ^Inferred_Field,
+	fast_text_num: bool,
+	key_scratch: ^[dynamic]u8,
 	a: runtime.Allocator,
 	depth := 0,
 ) -> Write_Error {
@@ -145,48 +261,16 @@ infer_merge_value :: proc(
 		}
 		return nil
 	case .Number:
+		if fast_text_num {
+			if nk, is_neg, ok := classify_short_text_number(doc.src, t); ok {
+				return infer_merge_number_kind(at, nk, is_neg, dst)
+			}
+		}
 		num, ok := tape.node_number(doc, at)
 		if !ok {
 			return ops_write.Refused{at, .No_Spelling}
 		}
-		switch num.kind {
-		case .Int:
-			v := i64(num.bits)
-			if v < 0 {
-				dst.has_neg_int = true
-			}
-			if !dst.seen || dst.kind == .Null {
-				dst.kind, dst.bit_width, dst.is_signed, dst.seen = .Int, 64, true, true
-			} else if dst.kind == .Int && !dst.is_signed {
-				// Negative signed int mixed with unsigned int widens to f64; non-negative fits in uint64.
-				if v < 0 {
-					dst.kind, dst.precision = .Floating_Point, .Double
-				}
-			} else if dst.kind != .Int && dst.kind != .Floating_Point {
-				return ops_write.Refused{at, .No_Spelling}
-			}
-		case .Uint:
-			if !dst.seen || dst.kind == .Null {
-				dst.kind, dst.bit_width, dst.is_signed, dst.seen = .Int, 64, false, true
-			} else if dst.kind == .Int && dst.is_signed {
-				if !dst.has_neg_int {
-					dst.is_signed = false
-				} else {
-					dst.kind, dst.precision = .Floating_Point, .Double
-				}
-			} else if dst.kind != .Int && dst.kind != .Floating_Point {
-				return ops_write.Refused{at, .No_Spelling}
-			}
-		case .Float:
-			if !dst.seen || dst.kind == .Null || dst.kind == .Int {
-				dst.kind, dst.precision, dst.seen = .Floating_Point, .Double, true
-			} else if dst.kind != .Floating_Point {
-				return ops_write.Refused{at, .No_Spelling}
-			}
-		case .Wide:
-			return ops_write.Refused{at, .No_Spelling}
-		}
-		return nil
+		return infer_merge_number_kind(at, num.kind, num.kind == .Int && i64(num.bits) < 0, dst)
 	case .String, .Plain:
 		if !dst.seen || dst.kind == .Null {
 			dst.kind, dst.seen = .Utf8, true
@@ -229,7 +313,7 @@ infer_merge_value :: proc(
 			_, val, cp := tape.next_child(r, &c)
 			if cp == .Missing { break }
 			if cp != .Found { return ops_write.Refused{at, .Partial} }
-			infer_merge_value(doc, val, dst.elem, a, depth + 1) or_return
+			infer_merge_value(doc, val, dst.elem, fast_text_num, key_scratch, a, depth + 1) or_return
 		}
 		return nil
 	case .Object:
@@ -243,18 +327,23 @@ infer_merge_value :: proc(
 		if cerr != nil { return cerr }
 		if p != .Found { return ops_write.Refused{at, .Partial} }
 		defer tape.destroy_children(&c)
-		buf: [256]u8 = ---
+		hint := 0
 		for {
 			key, val, cp := tape.next_child(r, &c)
 			if cp == .Missing { break }
 			if cp != .Found { return ops_write.Refused{at, .Partial} }
-			kname, kheap := read_key_string(doc, r, c, key, buf[:], a) or_return
-			defer if kheap != nil { delete(kheap, a) }
+			kname := read_key_into(doc, r, c, key, key_scratch) or_return
 			child: ^Inferred_Field
-			for existing in dst.children {
-				if existing.name == kname {
-					child = existing
-					break
+			if hint < len(dst.children) && dst.children[hint].name == kname {
+				child = dst.children[hint]
+				hint += 1
+			} else {
+				for existing, j in dst.children {
+					if existing.name == kname {
+						child = existing
+						hint = j + 1
+						break
+					}
 				}
 			}
 			if child == nil {
@@ -274,8 +363,9 @@ infer_merge_value :: proc(
 					return perr
 				}
 				child = nf
+				hint = len(dst.children)
 			}
-			infer_merge_value(doc, val, child, a, depth + 1) or_return
+			infer_merge_value(doc, val, child, fast_text_num, key_scratch, a, depth + 1) or_return
 		}
 		return nil
 	}
@@ -283,32 +373,22 @@ infer_merge_value :: proc(
 }
 
 @(private, require_results)
-read_key_string :: proc(
+read_key_into :: #force_inline proc(
 	doc: ^tape.Document,
 	r: tape.Reader,
 	c: tape.Children,
 	key: tape.Node_Index,
-	stack_buf: []u8,
-	a: runtime.Allocator,
-) -> (s: string, heap_buf: []u8, err: Write_Error) {
+	scratch: ^[dynamic]u8,
+) -> (s: string, err: Write_Error) {
 	tok := tape.cell_key(r, c) if key == tape.NO_NODE else doc.nodes[key]
-	if text, ok := tape.node_text(doc, tok, stack_buf); ok {
-		return text, nil, nil
+	text, st := tape.decode_text_into(doc, tok, scratch)
+	if st == .Ok {
+		return text, nil
 	}
-	room := tape.text_room(doc, tok)
-	if room <= 0 {
-		return "", nil, ops_write.Refused{key if key != tape.NO_NODE else 0, .No_Spelling}
+	if st == .Out_Of_Memory {
+		return "", runtime.Allocator_Error.Out_Of_Memory
 	}
-	heap, aerr := make([]u8, room, a)
-	if aerr != nil {
-		return "", nil, aerr
-	}
-	text, ok := tape.node_text(doc, tok, heap)
-	if !ok {
-		delete(heap, a)
-		return "", nil, ops_write.Refused{key if key != tape.NO_NODE else 0, .No_Spelling}
-	}
-	return text, heap, nil
+	return "", ops_write.Refused{key if key != tape.NO_NODE else 0, .No_Spelling}
 }
 
 @(private)
@@ -364,10 +444,15 @@ infer_table_schema :: proc(
 	doc: ^tape.Document,
 	rows: []tape.Node_Index,
 	sort_keys: bool,
+	tab_tbl: ^tape.Table,
+	tab_keys: []tape.Node,
+	key_scratch: ^[dynamic]u8,
 	a: runtime.Allocator,
 ) -> (schema: Schema, err: Write_Error) {
 	schema.allocator = a
-	cols := make([dynamic]^Inferred_Field, a)
+	fast_text_num := .Held not_in doc.flags && is_standard_decimal_format(doc.format)
+
+	cols := make([dynamic]^Inferred_Field, 0, len(tab_keys) if tab_tbl != nil else 16, a)
 	defer {
 		for c in cols {
 			destroy_inferred_field(c, a)
@@ -375,66 +460,174 @@ infer_table_schema :: proc(
 		delete(cols)
 	}
 
-	seen_in_row := make([dynamic]bool, a)
-	defer delete(seen_in_row)
-
-	r := tape.Reader{doc = doc}
-	buf: [256]u8 = ---
-	for row_at, ri in rows {
-		if doc.nodes[row_at].kind != .Object {
-			return {}, ops_write.Refused{row_at, .Not_A_Table}
+	// Fast path for flat `Tabular_Ext` documents with unique header keys:
+	// read headers once and scan cells directly by positional offset without per-row key lookup.
+	if tab_tbl != nil && len(rows) > 0 {
+		ncols := len(tab_keys)
+		for htok in tab_keys {
+			hname, st := tape.decode_text_into(doc, htok, key_scratch)
+			if st == .Out_Of_Memory {
+				return {}, runtime.Allocator_Error.Out_Of_Memory
+			}
+			if st != .Ok {
+				return {}, ops_write.Refused{0, .No_Spelling}
+			}
+			nf, aerr := new(Inferred_Field, a)
+			if aerr != nil { return {}, aerr }
+			nname, nnerr := strings.clone(hname, a)
+			if nnerr != nil {
+				free(nf, a)
+				return {}, nnerr
+			}
+			nf.name = nname
+			nf.kind = .Null
+			nf.children.allocator = a
+			if _, perr := append(&cols, nf); perr != nil {
+				destroy_inferred_field(nf, a)
+				return {}, perr
+			}
 		}
-		c, p, cerr := tape.children(r, row_at, a)
-		if cerr != nil { return {}, cerr }
-		if p != .Found { return {}, ops_write.Refused{row_at, .Partial} }
-		defer tape.destroy_children(&c)
 
-		prev_cols := len(cols)
-		if rerr := resize(&seen_in_row, prev_cols); rerr != nil {
-			return {}, rerr
-		}
-		for j in 0 ..< prev_cols {
-			seen_in_row[j] = false
-		}
-
-		for {
-			key, val, cp := tape.next_child(r, &c)
-			if cp == .Missing { break }
-			if cp != .Found { return {}, ops_write.Refused{row_at, .Partial} }
-			kname, kheap := read_key_string(doc, r, c, key, buf[:], a) or_return
-			defer if kheap != nil { delete(kheap, a) }
-			ci := -1
-			for existing, j in cols {
-				if existing.name == kname {
-					ci = j
-					break
+		nodes := raw_data(doc.nodes)
+		src := doc.src
+		cols_p := raw_data(cols)
+		max_cells := 0
+		for row_at in rows {
+			rn := nodes[row_at]
+			if rn.kind != .Object {
+				return {}, ops_write.Refused{row_at, .Not_A_Table}
+			}
+			if rn.spelling & tape.CONTAINER_PARTIAL != 0 {
+				return {}, ops_write.Refused{row_at, .Partial}
+			}
+			cells := min(max(int(rn.n) - 1, 0), ncols)
+			if cells > max_cells {
+				max_cells = cells
+			}
+			for j in 0 ..< cells {
+				cell_at := row_at + 1 + tape.Node_Index(j)
+				t := nodes[cell_at]
+				dst := cols_p[j]
+				#partial switch t.kind {
+				case .Null:
+					dst.nullable = true
+				case .True, .False:
+					if !dst.seen || dst.kind == .Null {
+						dst.kind, dst.seen = .Bool, true
+					} else if dst.kind != .Bool {
+						return {}, ops_write.Refused{cell_at, .No_Spelling}
+					}
+				case .Number:
+					if fast_text_num {
+						if nk, is_neg, ok := classify_short_text_number(src, t); ok {
+							infer_merge_number_kind(cell_at, nk, is_neg, dst) or_return
+							continue
+						}
+					}
+					num, ok := tape.node_number(doc, cell_at)
+					if !ok {
+						return {}, ops_write.Refused{cell_at, .No_Spelling}
+					}
+					infer_merge_number_kind(cell_at, num.kind, num.kind == .Int && i64(num.bits) < 0, dst) or_return
+				case .String, .Plain:
+					if !dst.seen || dst.kind == .Null {
+						dst.kind, dst.seen = .Utf8, true
+					} else if dst.kind != .Utf8 {
+						return {}, ops_write.Refused{cell_at, .No_Spelling}
+					}
+				case .Bytes:
+					if !dst.seen || dst.kind == .Null {
+						dst.kind, dst.seen = .Binary, true
+					} else if dst.kind != .Binary {
+						return {}, ops_write.Refused{cell_at, .No_Spelling}
+					}
+				case:
+					infer_merge_value(doc, cell_at, dst, fast_text_num, key_scratch, a) or_return
 				}
 			}
-			if ci < 0 {
-				nf, aerr := new(Inferred_Field, a)
-				if aerr != nil { return {}, aerr }
-				nname, nnerr := strings.clone(kname, a)
-				if nnerr != nil {
-					free(nf, a)
-					return {}, nnerr
-				}
-				nf.name = nname
-				nf.kind = .Null
-				nf.nullable = ri > 0 // absent in earlier rows
-				nf.children.allocator = a
-				if _, perr := append(&cols, nf); perr != nil {
-					destroy_inferred_field(nf, a)
-					return {}, perr
-				}
-				ci = len(cols) - 1
-			} else if ci < prev_cols {
-				seen_in_row[ci] = true
+			for j in cells ..< ncols {
+				cols_p[j].nullable = true
 			}
-			infer_merge_value(doc, val, cols[ci], a) or_return
 		}
-		for j in 0 ..< prev_cols {
-			if !seen_in_row[j] {
-				cols[j].nullable = true
+		if max_cells < ncols {
+			for j in max_cells ..< ncols {
+				destroy_inferred_field(cols[j], a)
+			}
+			resize(&cols, max_cells)
+		}
+	} else {
+		seen_in_row := make([dynamic]bool, a)
+		defer delete(seen_in_row)
+
+		r := tape.Reader{doc = doc}
+		for row_at, ri in rows {
+			if doc.nodes[row_at].kind != .Object {
+				return {}, ops_write.Refused{row_at, .Not_A_Table}
+			}
+			c, p, cerr := tape.children(r, row_at, a)
+			if cerr != nil { return {}, cerr }
+			if p != .Found { return {}, ops_write.Refused{row_at, .Partial} }
+			defer tape.destroy_children(&c)
+
+			prev_cols := len(cols)
+			if prev_cols > cap(seen_in_row) {
+				if rerr := reserve(&seen_in_row, max(cap(seen_in_row) * 2, prev_cols, 16)); rerr != nil {
+					return {}, rerr
+				}
+			}
+			if rerr := resize(&seen_in_row, prev_cols); rerr != nil {
+				return {}, rerr
+			}
+			for j in 0 ..< prev_cols {
+				seen_in_row[j] = false
+			}
+
+			hint := 0
+			for {
+				key, val, cp := tape.next_child(r, &c)
+				if cp == .Missing { break }
+				if cp != .Found { return {}, ops_write.Refused{row_at, .Partial} }
+				kname := read_key_into(doc, r, c, key, key_scratch) or_return
+				ci := -1
+				if hint < len(cols) && cols[hint].name == kname {
+					ci = hint
+					hint += 1
+				} else {
+					for existing, j in cols {
+						if existing.name == kname {
+							ci = j
+							hint = j + 1
+							break
+						}
+					}
+				}
+				if ci < 0 {
+					nf, aerr := new(Inferred_Field, a)
+					if aerr != nil { return {}, aerr }
+					nname, nnerr := strings.clone(kname, a)
+					if nnerr != nil {
+						free(nf, a)
+						return {}, nnerr
+					}
+					nf.name = nname
+					nf.kind = .Null
+					nf.nullable = ri > 0 // absent in earlier rows
+					nf.children.allocator = a
+					if _, perr := append(&cols, nf); perr != nil {
+						destroy_inferred_field(nf, a)
+						return {}, perr
+					}
+					ci = len(cols) - 1
+					hint = len(cols)
+				} else if ci < prev_cols {
+					seen_in_row[ci] = true
+				}
+				infer_merge_value(doc, val, cols[ci], fast_text_num, key_scratch, a) or_return
+			}
+			for j in 0 ..< prev_cols {
+				if !seen_in_row[j] {
+					cols[j].nullable = true
+				}
 			}
 		}
 	}
@@ -472,6 +665,7 @@ Col_Builder :: struct {
 	field:      ^Field,
 	length:     i64,
 	null_count: i64,
+	row_hint:   int,
 	validity:   [dynamic]u8,
 	values:     [dynamic]u8, // fixed-width data, bit-packed bools, or 32-bit offsets
 	data:       [dynamic]u8, // UTF-8 / Binary payload bytes
@@ -479,11 +673,27 @@ Col_Builder :: struct {
 }
 
 @(private)
-init_col_builder :: proc(cb: ^Col_Builder, f: ^Field, a: runtime.Allocator) -> runtime.Allocator_Error {
-	cb^ = {field = f}
+init_col_builder :: proc(cb: ^Col_Builder, f: ^Field, row_hint: int, a: runtime.Allocator) -> runtime.Allocator_Error {
+	cb^ = {field = f, row_hint = row_hint}
 	cb.validity.allocator = a
 	cb.values.allocator = a
 	cb.data.allocator = a
+	if row_hint > 0 {
+		#partial switch f.kind {
+		case .Bool:
+			reserve(&cb.values, (row_hint + 7) >> 3) or_return
+		case .Int, .Floating_Point, .Date, .Time, .Timestamp, .Decimal, .Fixed_Size_Bin:
+			w := fixed_byte_width(f)
+			if w > 0 {
+				reserve(&cb.values, row_hint * w) or_return
+			}
+		case .Utf8, .Binary:
+			reserve(&cb.values, (row_hint + 1) * 4) or_return
+			reserve(&cb.data, row_hint * 8) or_return
+		case .List:
+			reserve(&cb.values, (row_hint + 1) * 4) or_return
+		}
+	}
 	if f.kind == .Utf8 || f.kind == .Binary || f.kind == .List {
 		// Arrow offsets start with leading 0 (`i32le`).
 		z := [4]u8{}
@@ -493,11 +703,28 @@ init_col_builder :: proc(cb: ^Col_Builder, f: ^Field, a: runtime.Allocator) -> r
 		ch := make([]Col_Builder, len(f.children), a) or_return
 		cb.children = ch
 		for &cf, i in f.children {
-			if err := init_col_builder(&cb.children[i], &cf, a); err != nil {
+			if err := init_col_builder(&cb.children[i], &cf, row_hint, a); err != nil {
 				destroy_col_builder(cb, a)
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+@(private)
+reset_col_builder :: proc(cb: ^Col_Builder) -> runtime.Allocator_Error {
+	cb.length = 0
+	cb.null_count = 0
+	clear(&cb.validity)
+	clear(&cb.values)
+	clear(&cb.data)
+	if cb.field.kind == .Utf8 || cb.field.kind == .Binary || cb.field.kind == .List {
+		z := [4]u8{}
+		append(&cb.values, ..z[:]) or_return
+	}
+	for &c in cb.children {
+		reset_col_builder(&c) or_return
 	}
 	return nil
 }
@@ -514,15 +741,12 @@ destroy_col_builder :: proc(cb: ^Col_Builder, a: runtime.Allocator) {
 	cb^ = {}
 }
 
+// Geometrically grows `buf` so bit `idx` fits, zero-filling any newly exposed bytes, and sets bit `idx` when `val` is true.
 @(private)
-set_bitmap_bit :: proc(buf: ^[dynamic]u8, idx: int, val: bool) -> runtime.Allocator_Error {
+set_bitmap_bit :: #force_inline proc(buf: ^[dynamic]u8, idx: int, val: bool, row_hint := 0) -> runtime.Allocator_Error #no_bounds_check {
 	byte_idx := idx >> 3
 	if byte_idx >= len(buf^) {
-		old := len(buf^)
-		resize(buf, byte_idx + 1) or_return
-		for k in old ..< len(buf^) {
-			buf[k] = 0
-		}
+		grow_bitmap_bytes(buf, byte_idx + 1, row_hint) or_return
 	}
 	if val {
 		buf[byte_idx] |= u8(1) << uint(idx & 7)
@@ -530,8 +754,44 @@ set_bitmap_bit :: proc(buf: ^[dynamic]u8, idx: int, val: bool) -> runtime.Alloca
 	return nil
 }
 
+@(private = "file")
+grow_bitmap_bytes :: proc(buf: ^[dynamic]u8, need: int, row_hint: int) -> runtime.Allocator_Error {
+	old := len(buf^)
+	if need > cap(buf^) {
+		hint_bytes := (row_hint + 7) >> 3
+		new_cap := max(cap(buf^) * 2, need, hint_bytes, 64)
+		reserve(buf, new_cap) or_return
+	}
+	non_zero_resize(buf, need) or_return
+	if need > old {
+		runtime.mem_zero(&buf[old], need - old)
+	}
+	return nil
+}
+
+// Lazily initializes `cb.validity` on the first null at `idx` (marking `0 ..< idx` valid and `idx` null),
+// or ensures byte `idx >> 3` exists (zeroed) for subsequent nulls.
 @(private)
-append_i32_le :: proc(buf: ^[dynamic]u8, v: i32) -> runtime.Allocator_Error {
+validity_mark_null :: proc(cb: ^Col_Builder, idx: int) -> runtime.Allocator_Error {
+	byte_idx := idx >> 3
+	need := byte_idx + 1
+	if len(cb.validity) == 0 {
+		hint_bytes := (cb.row_hint + 7) >> 3
+		if need > cap(cb.validity) {
+			reserve(&cb.validity, max(cap(cb.validity) * 2, need, hint_bytes, 64)) or_return
+		}
+		non_zero_resize(&cb.validity, need) or_return
+		for k in 0 ..< byte_idx {
+			cb.validity[k] = 0xFF
+		}
+		cb.validity[byte_idx] = u8((u32(1) << uint(idx & 7)) - 1)
+		return nil
+	}
+	return set_bitmap_bit(&cb.validity, idx, false, cb.row_hint)
+}
+
+@(private)
+append_i32_le :: #force_inline proc(buf: ^[dynamic]u8, v: i32) -> runtime.Allocator_Error {
 	raw: [4]u8 = ---
 	intrinsics.unaligned_store((^i32le)(&raw[0]), i32le(v))
 	_, err := append(buf, ..raw[:])
@@ -544,12 +804,12 @@ col_append_null :: proc(cb: ^Col_Builder) -> runtime.Allocator_Error {
 	cb.length += 1
 	cb.null_count += 1
 	if cb.field.kind != .Null {
-		set_bitmap_bit(&cb.validity, idx, false) or_return
+		validity_mark_null(cb, idx) or_return
 	}
 	#partial switch cb.field.kind {
 	case .Null:
 	case .Bool:
-		set_bitmap_bit(&cb.values, idx, false) or_return
+		set_bitmap_bit(&cb.values, idx, false, cb.row_hint) or_return
 	case .Int, .Floating_Point, .Date, .Time, .Timestamp, .Decimal, .Fixed_Size_Bin:
 		w := fixed_byte_width(cb.field)
 		zeros: [16]u8
@@ -602,6 +862,7 @@ col_append_node :: proc(
 	cb: ^Col_Builder,
 	doc: ^tape.Document,
 	at: tape.Node_Index,
+	text_scratch: ^[dynamic]u8,
 	a: runtime.Allocator,
 	depth := 0,
 ) -> Write_Error {
@@ -621,13 +882,15 @@ col_append_node :: proc(
 	t := doc.nodes[at]
 	idx := int(cb.length)
 	cb.length += 1
-	set_bitmap_bit(&cb.validity, idx, true) or_return
+	if cb.null_count > 0 {
+		set_bitmap_bit(&cb.validity, idx, true, cb.row_hint) or_return
+	}
 	#partial switch cb.field.kind {
 	case .Bool:
 		if t.kind != .True && t.kind != .False {
 			return ops_write.Refused{at, .No_Spelling}
 		}
-		set_bitmap_bit(&cb.values, idx, t.kind == .True) or_return
+		set_bitmap_bit(&cb.values, idx, t.kind == .True, cb.row_hint) or_return
 	case .Int:
 		if t.kind != .Number {
 			return ops_write.Refused{at, .No_Spelling}
@@ -716,20 +979,10 @@ col_append_node :: proc(
 			return ops_write.Refused{at, .No_Spelling}
 		}
 		w := fixed_byte_width(cb.field)
-		stack: [512]u8 = ---
-		s, ok := tape.node_text(doc, at, stack[:])
-		if ok {
-			if len(s) != w { return ops_write.Refused{at, .No_Spelling} }
-			append(&cb.values, ..transmute([]u8)s) or_return
-		} else {
-			room := tape.text_room(doc, at)
-			if room <= 0 { return ops_write.Refused{at, .No_Spelling} }
-			heap := make([]u8, room, a) or_return
-			defer delete(heap, a)
-			s2, ok2 := tape.node_text(doc, at, heap)
-			if !ok2 || len(s2) != w { return ops_write.Refused{at, .No_Spelling} }
-			append(&cb.values, ..transmute([]u8)s2) or_return
-		}
+		s, st := tape.decode_text_into(doc, at, text_scratch)
+		if st == .Out_Of_Memory { return runtime.Allocator_Error.Out_Of_Memory }
+		if st != .Ok || len(s) != w { return ops_write.Refused{at, .No_Spelling} }
+		append(&cb.values, ..transmute([]u8)s) or_return
 	case .Utf8, .Binary:
 		if cb.field.kind == .Utf8 {
 			if t.kind != .String && t.kind != .Plain {
@@ -740,26 +993,12 @@ col_append_node :: proc(
 				return ops_write.Refused{at, .No_Spelling}
 			}
 		}
-		stack: [512]u8 = ---
-		s, ok := tape.node_text(doc, at, stack[:])
-		if ok {
-			if u64(len(cb.data)) + u64(len(s)) > u64(max(i32)) {
-				return ops_write.Refused{at, .No_Spelling}
-			}
-			append(&cb.data, ..transmute([]u8)s) or_return
-		} else {
-			room := tape.text_room(doc, at)
-			if room <= 0 {
-				return ops_write.Refused{at, .No_Spelling}
-			}
-			heap := make([]u8, room, a) or_return
-			defer delete(heap, a)
-			s2, ok2 := tape.node_text(doc, at, heap)
-			if !ok2 || u64(len(cb.data)) + u64(len(s2)) > u64(max(i32)) {
-				return ops_write.Refused{at, .No_Spelling}
-			}
-			append(&cb.data, ..transmute([]u8)s2) or_return
+		s, st := tape.decode_text_into(doc, at, text_scratch)
+		if st == .Out_Of_Memory { return runtime.Allocator_Error.Out_Of_Memory }
+		if st != .Ok || u64(len(cb.data)) + u64(len(s)) > u64(max(i32)) {
+			return ops_write.Refused{at, .No_Spelling}
 		}
+		append(&cb.data, ..transmute([]u8)s) or_return
 		append_i32_le(&cb.values, i32(len(cb.data))) or_return
 	case .List:
 		if t.kind != .Array || len(cb.children) != 1 {
@@ -774,7 +1013,7 @@ col_append_node :: proc(
 			_, val, cp := tape.next_child(r, &c)
 			if cp == .Missing { break }
 			if cp != .Found { return ops_write.Refused{at, .Partial} }
-			col_append_node(&cb.children[0], doc, val, a, depth + 1) or_return
+			col_append_node(&cb.children[0], doc, val, text_scratch, a, depth + 1) or_return
 		}
 		if cb.children[0].length > i64(max(i32)) {
 			return ops_write.Refused{at, .No_Spelling}
@@ -785,10 +1024,49 @@ col_append_node :: proc(
 			return ops_write.Refused{at, .No_Spelling}
 		}
 		r := tape.Reader{doc = doc}
+		nch := len(cb.children)
+		if nch <= 16 {
+			svals: [16]tape.Node_Index = ---
+			for j in 0 ..< nch {
+				svals[j] = tape.NO_NODE
+			}
+			c, p, cerr := tape.children(r, at, a)
+			if cerr != nil { return cerr }
+			if p == .Found {
+				defer tape.destroy_children(&c)
+				hint := 0
+				for {
+					key, val, cp := tape.next_child(r, &c)
+					if cp == .Missing { break }
+					if cp != .Found { return ops_write.Refused{at, .Partial} }
+					kname := read_key_into(doc, r, c, key, text_scratch) or_return
+					if hint < nch && cb.children[hint].field.name == kname {
+						svals[hint] = val
+						hint += 1
+					} else {
+						for &ch, j in cb.children {
+							if ch.field.name == kname {
+								svals[j] = val
+								hint = j + 1
+								break
+							}
+						}
+					}
+				}
+				for &ch, j in cb.children {
+					if svals[j] != tape.NO_NODE {
+						col_append_node(&ch, doc, svals[j], text_scratch, a, depth + 1) or_return
+					} else {
+						col_append_null(&ch) or_return
+					}
+				}
+				return nil
+			}
+		}
 		for &ch in cb.children {
 			val, p := tape.member(r, at, ch.field.name)
 			if p == .Found {
-				col_append_node(&ch, doc, val, a, depth + 1) or_return
+				col_append_node(&ch, doc, val, text_scratch, a, depth + 1) or_return
 			} else {
 				col_append_null(&ch) or_return
 			}
@@ -799,18 +1077,268 @@ col_append_node :: proc(
 	return nil
 }
 
+// Column-major encoder for a contiguous uniform tabular batch (`row_at[k] = first_row + k * stride`).
+@(private = "file", require_results)
+append_tabular_column :: proc(
+	cb: ^Col_Builder,
+	doc: ^tape.Document,
+	first_cell: tape.Node_Index,
+	stride: tape.Node_Index,
+	batch_rows: int,
+	text_scratch: ^[dynamic]u8,
+	a: runtime.Allocator,
+) -> Write_Error #no_bounds_check {
+	if batch_rows == 0 {
+		return nil
+	}
+	nodes := raw_data(doc.nodes)
+	src := doc.src
+	not_held := .Held not_in doc.flags
+	strict_num := not_held && doc.format.number == tape.number_strict
+
+	#partial switch cb.field.kind {
+	case .Int:
+		if cb.field.bit_width == 64 {
+			non_zero_resize(&cb.values, batch_rows * 8) or_return
+			if cb.field.is_signed {
+				dst := ([^]i64le)(raw_data(cb.values))
+				at := first_cell
+				for k in 0 ..< batch_rows {
+					t := nodes[at]
+					if t.kind == .Null {
+						if !cb.field.nullable { return ops_write.Refused{at, .No_Spelling} }
+						cb.null_count += 1
+						validity_mark_null(cb, k) or_return
+						dst[k] = 0
+					} else {
+						if t.kind != .Number { return ops_write.Refused{at, .No_Spelling} }
+						num: spell.Number
+						if strict_num {
+							nok: bool
+							num, nok = spell.number_strict(src, t.lo, t.lo + u64(t.n))
+							if !nok { return ops_write.Refused{at, .No_Spelling} }
+						} else {
+							nok: bool
+							num, nok = tape.node_number(doc, at)
+							if !nok { return ops_write.Refused{at, .No_Spelling} }
+						}
+						if num.kind != .Int { return ops_write.Refused{at, .No_Spelling} }
+						if cb.null_count > 0 {
+							set_bitmap_bit(&cb.validity, k, true, batch_rows) or_return
+						}
+						dst[k] = i64le(i64(num.bits))
+					}
+					at += stride
+				}
+			} else {
+				dst := ([^]u64le)(raw_data(cb.values))
+				at := first_cell
+				for k in 0 ..< batch_rows {
+					t := nodes[at]
+					if t.kind == .Null {
+						if !cb.field.nullable { return ops_write.Refused{at, .No_Spelling} }
+						cb.null_count += 1
+						validity_mark_null(cb, k) or_return
+						dst[k] = 0
+					} else {
+						if t.kind != .Number { return ops_write.Refused{at, .No_Spelling} }
+						num: spell.Number
+						if strict_num {
+							nok: bool
+							num, nok = spell.number_strict(src, t.lo, t.lo + u64(t.n))
+							if !nok { return ops_write.Refused{at, .No_Spelling} }
+						} else {
+							nok: bool
+							num, nok = tape.node_number(doc, at)
+							if !nok { return ops_write.Refused{at, .No_Spelling} }
+						}
+						u: u64
+						#partial switch num.kind {
+						case .Int:
+							if i64(num.bits) < 0 { return ops_write.Refused{at, .No_Spelling} }
+							u = num.bits
+						case .Uint:
+							u = num.bits
+						case:
+							return ops_write.Refused{at, .No_Spelling}
+						}
+						if cb.null_count > 0 {
+							set_bitmap_bit(&cb.validity, k, true, batch_rows) or_return
+						}
+						dst[k] = u64le(u)
+					}
+					at += stride
+				}
+			}
+			cb.length = i64(batch_rows)
+			return nil
+		}
+
+	case .Floating_Point:
+		if cb.field.precision == .Double {
+			non_zero_resize(&cb.values, batch_rows * 8) or_return
+			dst := ([^]u64le)(raw_data(cb.values))
+			at := first_cell
+			for k in 0 ..< batch_rows {
+				t := nodes[at]
+				if t.kind == .Null {
+					if !cb.field.nullable { return ops_write.Refused{at, .No_Spelling} }
+					cb.null_count += 1
+					validity_mark_null(cb, k) or_return
+					dst[k] = 0
+				} else {
+					if t.kind != .Number { return ops_write.Refused{at, .No_Spelling} }
+					num: spell.Number
+					if strict_num {
+						nok: bool
+						num, nok = spell.number_strict(src, t.lo, t.lo + u64(t.n))
+						if !nok { return ops_write.Refused{at, .No_Spelling} }
+					} else {
+						nok: bool
+						num, nok = tape.node_number(doc, at)
+						if !nok { return ops_write.Refused{at, .No_Spelling} }
+					}
+					bits: u64
+					switch num.kind {
+					case .Int:   bits = transmute(u64)f64(i64(num.bits))
+					case .Uint:  bits = transmute(u64)f64(num.bits)
+					case .Float: bits = num.bits
+					case .Wide:  return ops_write.Refused{at, .No_Spelling}
+					}
+					if cb.null_count > 0 {
+						set_bitmap_bit(&cb.validity, k, true, batch_rows) or_return
+					}
+					dst[k] = u64le(bits)
+				}
+				at += stride
+			}
+			cb.length = i64(batch_rows)
+			return nil
+		}
+
+	case .Bool:
+		nbytes := (batch_rows + 7) >> 3
+		resize(&cb.values, nbytes) or_return
+		runtime.mem_zero(raw_data(cb.values), nbytes)
+		vals_p := raw_data(cb.values)
+		at := first_cell
+		for k in 0 ..< batch_rows {
+			t := nodes[at]
+			if t.kind == .Null {
+				if !cb.field.nullable { return ops_write.Refused{at, .No_Spelling} }
+				cb.null_count += 1
+				validity_mark_null(cb, k) or_return
+			} else {
+				if t.kind != .True && t.kind != .False { return ops_write.Refused{at, .No_Spelling} }
+				if cb.null_count > 0 {
+					set_bitmap_bit(&cb.validity, k, true, batch_rows) or_return
+				}
+				if t.kind == .True {
+					vals_p[k >> 3] |= u8(1) << uint(k & 7)
+				}
+			}
+			at += stride
+		}
+		cb.length = i64(batch_rows)
+		return nil
+
+	case .Utf8, .Binary:
+		is_utf8 := cb.field.kind == .Utf8
+		non_zero_resize(&cb.values, (batch_rows + 1) * 4) or_return
+		offs := ([^]i32le)(raw_data(cb.values))
+		offs[0] = 0
+		at := first_cell
+		for k in 0 ..< batch_rows {
+			t := nodes[at]
+			if t.kind == .Null {
+				if !cb.field.nullable { return ops_write.Refused{at, .No_Spelling} }
+				cb.null_count += 1
+				validity_mark_null(cb, k) or_return
+				offs[k + 1] = i32le(len(cb.data))
+			} else {
+				if is_utf8 {
+					if t.kind != .String && t.kind != .Plain { return ops_write.Refused{at, .No_Spelling} }
+				} else {
+					if t.kind != .Bytes && t.kind != .String && t.kind != .Plain { return ops_write.Refused{at, .No_Spelling} }
+				}
+				if cb.null_count > 0 {
+					set_bitmap_bit(&cb.validity, k, true, batch_rows) or_return
+				}
+				if not_held && t.spelling & tape.SPELLING_DECODE == 0 {
+					n := int(t.n)
+					cur_len := len(cb.data)
+					if u64(cur_len) + u64(n) > u64(max(i32)) {
+						return ops_write.Refused{at, .No_Spelling}
+					}
+					if n > 0 {
+						append(&cb.data, ..src[t.lo:][:n]) or_return
+					}
+				} else {
+					s, st := tape.decode_text_into(doc, at, text_scratch)
+					if st == .Out_Of_Memory { return runtime.Allocator_Error.Out_Of_Memory }
+					if st != .Ok || u64(len(cb.data)) + u64(len(s)) > u64(max(i32)) {
+						return ops_write.Refused{at, .No_Spelling}
+					}
+					if len(s) > 0 {
+						append(&cb.data, ..transmute([]u8)s) or_return
+					}
+				}
+				offs[k + 1] = i32le(len(cb.data))
+			}
+			at += stride
+		}
+		cb.length = i64(batch_rows)
+		return nil
+	}
+
+	at := first_cell
+	for _ in 0 ..< batch_rows {
+		col_append_node(cb, doc, at, text_scratch, a) or_return
+		at += stride
+	}
+	return nil
+}
+
+@(private = "file")
+estimate_builder_body_bytes :: proc(cb: ^Col_Builder) -> int {
+	pad8 :: #force_inline proc "contextless" (n: int) -> int {
+		return (n + 7) & ~int(7)
+	}
+	total := 0
+	val_len := len(cb.validity) if cb.null_count > 0 else 0
+	#partial switch cb.field.kind {
+	case .Null:
+	case .Struct:
+		total += pad8(val_len)
+		for &ch in cb.children {
+			total += estimate_builder_body_bytes(&ch)
+		}
+	case .List:
+		total += pad8(val_len) + pad8(len(cb.values))
+		for &ch in cb.children {
+			total += estimate_builder_body_bytes(&ch)
+		}
+	case .Utf8, .Binary:
+		total += pad8(val_len) + pad8(len(cb.values)) + pad8(len(cb.data))
+	case:
+		total += pad8(val_len) + pad8(len(cb.values))
+	}
+	return total
+}
+
 @(private)
 collect_builder_buffers :: proc(
 	cb: ^Col_Builder,
 	nodes_out: ^[dynamic]Field_Node,
 	bufs_out: ^[dynamic]Buffer_Desc,
 	body: ^[dynamic]u8,
+	comp_buf: ^[dynamic]u8,
 	compression: Compression_Codec,
 	a: runtime.Allocator,
 ) -> runtime.Allocator_Error {
 	append(nodes_out, Field_Node{length = cb.length, null_count = cb.null_count}) or_return
 
-	push_buf :: proc(raw: []u8, bufs_out: ^[dynamic]Buffer_Desc, body: ^[dynamic]u8, comp: Compression_Codec, a: runtime.Allocator) -> runtime.Allocator_Error {
+	push_buf :: proc(raw: []u8, bufs_out: ^[dynamic]Buffer_Desc, body: ^[dynamic]u8, comp_buf: ^[dynamic]u8, comp: Compression_Codec, a: runtime.Allocator) -> runtime.Allocator_Error {
 		// Align body offset to 8 bytes.
 		pad := (-len(body^)) & 7
 		if pad > 0 {
@@ -828,11 +1356,10 @@ collect_builder_buffers :: proc(
 			return nil
 		}
 		// Arrow IPC LZ4_FRAME: 8-byte i64le uncompressed length (or -1 if stored raw) + LZ4 frame.
-		comp_buf := make([dynamic]u8, a)
-		defer delete(comp_buf)
-		cerr := lz4.compress_frame(&comp_buf, raw, allocator = a)
+		clear(comp_buf)
+		cerr := lz4.compress_frame(comp_buf, raw, allocator = a)
 		hdr: [8]u8 = ---
-		if cerr != nil || len(comp_buf) >= len(raw) {
+		if cerr != nil || len(comp_buf^) >= len(raw) {
 			// Store uncompressed with -1 header when compression does not shrink.
 			intrinsics.unaligned_store((^i64le)(&hdr[0]), i64le(-1))
 			append(body, ..hdr[:]) or_return
@@ -843,7 +1370,7 @@ collect_builder_buffers :: proc(
 		intrinsics.unaligned_store((^i64le)(&hdr[0]), i64le(i64(len(raw))))
 		append(body, ..hdr[:]) or_return
 		append(body, ..comp_buf[:]) or_return
-		append(bufs_out, Buffer_Desc{offset = off, length = i64(8 + len(comp_buf))}) or_return
+		append(bufs_out, Buffer_Desc{offset = off, length = i64(8 + len(comp_buf^))}) or_return
 		return nil
 	}
 
@@ -852,23 +1379,23 @@ collect_builder_buffers :: proc(
 	case .Null:
 		// 0 buffers
 	case .Struct:
-		push_buf(val_slice, bufs_out, body, compression, a) or_return
+		push_buf(val_slice, bufs_out, body, comp_buf, compression, a) or_return
 		for &ch in cb.children {
-			collect_builder_buffers(&ch, nodes_out, bufs_out, body, compression, a) or_return
+			collect_builder_buffers(&ch, nodes_out, bufs_out, body, comp_buf, compression, a) or_return
 		}
 	case .List:
-		push_buf(val_slice, bufs_out, body, compression, a) or_return
-		push_buf(cb.values[:], bufs_out, body, compression, a) or_return
+		push_buf(val_slice, bufs_out, body, comp_buf, compression, a) or_return
+		push_buf(cb.values[:], bufs_out, body, comp_buf, compression, a) or_return
 		for &ch in cb.children {
-			collect_builder_buffers(&ch, nodes_out, bufs_out, body, compression, a) or_return
+			collect_builder_buffers(&ch, nodes_out, bufs_out, body, comp_buf, compression, a) or_return
 		}
 	case .Utf8, .Binary:
-		push_buf(val_slice, bufs_out, body, compression, a) or_return
-		push_buf(cb.values[:], bufs_out, body, compression, a) or_return
-		push_buf(cb.data[:], bufs_out, body, compression, a) or_return
+		push_buf(val_slice, bufs_out, body, comp_buf, compression, a) or_return
+		push_buf(cb.values[:], bufs_out, body, comp_buf, compression, a) or_return
+		push_buf(cb.data[:], bufs_out, body, comp_buf, compression, a) or_return
 	case:
-		push_buf(val_slice, bufs_out, body, compression, a) or_return
-		push_buf(cb.values[:], bufs_out, body, compression, a) or_return
+		push_buf(val_slice, bufs_out, body, comp_buf, compression, a) or_return
+		push_buf(cb.values[:], bufs_out, body, comp_buf, compression, a) or_return
 	}
 	return nil
 }
@@ -920,8 +1447,35 @@ write_doc_to_out :: proc(
 		return {}, ops_write.Refused{root, .Partial}
 	}
 
-	// Collect row node indices.
-	rows := make([dynamic]tape.Node_Index, allocator)
+	// Detect `Tabular_Ext` once upfront for row pre-sizing, schema inference, and column-major encoding.
+	tab_tbl_val: tape.Table
+	tab_tbl: ^tape.Table
+	tab_keys: []tape.Node
+	if doc.ext != nil {
+		if tab_ext, is_tab := &doc.ext.format.(tape.Tabular_Ext); is_tab {
+			for tbl in tab_ext.tables {
+				if tbl.node == root && tbl.width > 0 && tbl.keys_n == tbl.width && bool(tbl.unique_keys) &&
+					int(tbl.keys_lo) + int(tbl.keys_n) <= len(tab_ext.keys) {
+					tab_tbl_val = tbl
+					tab_tbl = &tab_tbl_val
+					tab_keys = tab_ext.keys[tbl.keys_lo:][:tbl.keys_n]
+					break
+				}
+			}
+		}
+	}
+
+	// Collect row node indices with upfront capacity reservation.
+	rows_hint := 1
+	if rn.kind == .Array {
+		if tab_tbl != nil {
+			rows_hint = max(int(rn.n) / (int(tab_tbl.width) + 1), 16)
+		} else {
+			c_cnt := int(rn.spelling & tape.MAX_CHILDREN)
+			rows_hint = c_cnt if c_cnt > 0 && c_cnt < int(tape.MAX_CHILDREN) else 64
+		}
+	}
+	rows := make([dynamic]tape.Node_Index, 0, rows_hint, allocator)
 	defer delete(rows)
 	r := tape.Reader{doc = doc}
 	if rn.kind == .Array {
@@ -944,11 +1498,14 @@ write_doc_to_out :: proc(
 		return {}, ops_write.Refused{root, .Not_A_Table}
 	}
 
+	text_scratch := make([dynamic]u8, 0, 256, allocator)
+	defer delete(text_scratch)
+
 	// Infer schema unless caller provided one.
 	inferred: Schema
 	schema := enc.schema
 	if schema == nil {
-		inferred = infer_table_schema(doc, rows[:], opts.sort_keys, allocator) or_return
+		inferred = infer_table_schema(doc, rows[:], opts.sort_keys, tab_tbl, tab_keys, &text_scratch, allocator) or_return
 		schema = &inferred
 	} else if schema.big_endian || !validate_write_fields(schema.fields, 0) {
 		return {}, tape.Bad_Option{"schema"}
@@ -976,84 +1533,171 @@ write_doc_to_out :: proc(
 	}
 
 	batch_size := enc.batch_rows if enc.batch_rows > 0 else DEFAULT_BATCH_ROWS
-	blocks := make([dynamic]Block_Desc, allocator)
+	nbatches := (len(rows) + batch_size - 1) / batch_size if len(rows) > 0 else 0
+	blocks := make([dynamic]Block_Desc, 0, nbatches, allocator)
 	defer delete(blocks)
 
 	// Fast O(1) positional cell index map when source document has `Tabular_Ext` with fixed-width flat rows.
 	tab_col_map: []int
-	tab_tbl: tape.Table
 	has_tab := false
-	if doc.ext != nil {
-		if tab_ext, is_tab := &doc.ext.format.(tape.Tabular_Ext); is_tab {
-			for tbl in tab_ext.tables {
-				if tbl.node == root && tbl.width > 0 && tbl.keys_n == tbl.width && bool(tbl.unique_keys) &&
-					int(tbl.keys_lo) + int(tbl.keys_n) <= len(tab_ext.keys) {
-					hdr_keys := tab_ext.keys[tbl.keys_lo:][:tbl.keys_n]
-					tmap, tmerr := make([]int, len(schema.fields), allocator)
-					if tmerr != nil { return {}, tmerr }
-					kbuf: [256]u8 = ---
-					all_fit := true
-					for &fld, ci in schema.fields {
-						tmap[ci] = -1
-						for htok, hi in hdr_keys {
-							hname, ok := tape.node_text(doc, htok, kbuf[:])
-							if !ok {
-								all_fit = false
-								break
-							}
-							if hname == fld.name {
-								tmap[ci] = hi
-								break
-							}
-						}
-						if !all_fit { break }
-					}
-					if all_fit {
-						tab_col_map = tmap
-						tab_tbl = tbl
-						has_tab = true
-					} else {
-						delete(tmap, allocator)
-					}
+	if tab_tbl != nil {
+		tmap, tmerr := make([]int, len(schema.fields), allocator)
+		if tmerr != nil { return {}, tmerr }
+		all_fit := true
+		for &fld, ci in schema.fields {
+			tmap[ci] = -1
+			for htok, hi in tab_keys {
+				hname, st := tape.decode_text_into(doc, htok, &text_scratch)
+				if st == .Out_Of_Memory {
+					delete(tmap, allocator)
+					return {}, runtime.Allocator_Error.Out_Of_Memory
+				}
+				if st != .Ok {
+					all_fit = false
+					break
+				}
+				if hname == fld.name {
+					tmap[ci] = hi
 					break
 				}
 			}
+			if !all_fit { break }
+		}
+		if all_fit {
+			tab_col_map = tmap
+			has_tab = true
+		} else {
+			delete(tmap, allocator)
 		}
 	}
 	defer delete(tab_col_map, allocator)
 
+	// Allocate reusable per-batch builders and scratch buffers ONCE outside the batch loop.
+	first_batch_rows := min(batch_size, len(rows))
+	builders := make([]Col_Builder, len(schema.fields), allocator) or_return
+	defer {
+		for &cb in builders {
+			destroy_col_builder(&cb, allocator)
+		}
+		delete(builders, allocator)
+	}
+	for &fld, ci in schema.fields {
+		init_col_builder(&builders[ci], &fld, first_batch_rows, allocator) or_return
+	}
+
+	fnodes := make([dynamic]Field_Node, 0, len(schema.fields) * 2, allocator)
+	defer delete(fnodes)
+	fbufs := make([dynamic]Buffer_Desc, 0, len(schema.fields) * 3, allocator)
+	defer delete(fbufs)
+	body := make([dynamic]u8, allocator)
+	defer delete(body)
+	comp_buf := make([dynamic]u8, allocator)
+	defer delete(comp_buf)
+	row_vals: []tape.Node_Index
+	if !has_tab && len(schema.fields) > 0 {
+		rv, rverr := make([]tape.Node_Index, len(schema.fields), allocator)
+		if rverr != nil { return {}, rverr }
+		row_vals = rv
+	}
+	defer delete(row_vals, allocator)
+
+	tab_stride := tape.Node_Index(tab_tbl.width + 1) if has_tab else 0
+	ncols := len(builders)
+
 	for start := 0; start < len(rows); start += batch_size {
 		end := min(start + batch_size, len(rows))
-		builders := make([]Col_Builder, len(schema.fields), allocator) or_return
-		defer {
+		batch_rows := end - start
+		if start > 0 {
 			for &cb in builders {
-				destroy_col_builder(&cb, allocator)
+				reset_col_builder(&cb) or_return
 			}
-			delete(builders, allocator)
-		}
-		for &fld, ci in schema.fields {
-			init_col_builder(&builders[ci], &fld, allocator) or_return
 		}
 
-		for ri in start ..< end {
-			row_at := rows[ri]
-			use_tab := has_tab &&
-				row_at == tab_tbl.first_row + tape.Node_Index(ri) * tape.Node_Index(tab_tbl.width + 1) &&
-				int(doc.nodes[row_at].n) == int(tab_tbl.width) + 1
-			if use_tab {
+		// Check if every row in this batch is a uniform fixed-stride tabular row.
+		uniform_tab := has_tab && batch_rows > 0
+		if uniform_tab {
+			expected := tab_tbl.first_row + tape.Node_Index(start) * tab_stride
+			nodes := raw_data(doc.nodes)
+			#no_bounds_check for ri in start ..< end {
+				row_at := rows[ri]
+				if row_at != expected || tape.Node_Index(nodes[row_at].n) != tab_stride {
+					uniform_tab = false
+					break
+				}
+				expected += tab_stride
+			}
+		}
+
+		if uniform_tab {
+			first_row := rows[start]
+			for &cb, ci in builders {
+				tci := tab_col_map[ci]
+				if tci >= 0 {
+					append_tabular_column(&cb, doc, first_row + 1 + tape.Node_Index(tci), tab_stride, batch_rows, &text_scratch, allocator) or_return
+				} else {
+					for _ in 0 ..< batch_rows {
+						col_append_null(&cb) or_return
+					}
+				}
+			}
+		} else if has_tab {
+			for ri in start ..< end {
+				row_at := rows[ri]
+				use_tab := row_at == tab_tbl.first_row + tape.Node_Index(ri) * tab_stride &&
+					int(doc.nodes[row_at].n) == int(tab_stride)
+				if use_tab {
+					for &cb, ci in builders {
+						tci := tab_col_map[ci]
+						if tci >= 0 {
+							col_append_node(&cb, doc, row_at + 1 + tape.Node_Index(tci), &text_scratch, allocator) or_return
+						} else {
+							col_append_null(&cb) or_return
+						}
+					}
+				} else {
+					for &cb in builders {
+						val, p := tape.member(r, row_at, cb.field.name)
+						if p == .Found {
+							col_append_node(&cb, doc, val, &text_scratch, allocator) or_return
+						} else {
+							col_append_null(&cb) or_return
+						}
+					}
+				}
+			}
+		} else {
+			// Single-pass child walk per row object with positional key hint.
+			for ri in start ..< end {
+				row_at := rows[ri]
+				for ci in 0 ..< ncols {
+					row_vals[ci] = tape.NO_NODE
+				}
+				c, p, cerr := tape.children(r, row_at, allocator)
+				if cerr != nil { return {}, cerr }
+				if p != .Found { return {}, ops_write.Refused{row_at, .Partial} }
+				defer tape.destroy_children(&c)
+				hint := 0
+				for {
+					key, val, cp := tape.next_child(r, &c)
+					if cp == .Missing { break }
+					if cp != .Found { return {}, ops_write.Refused{row_at, .Partial} }
+					kname := read_key_into(doc, r, c, key, &text_scratch) or_return
+					if hint < ncols && builders[hint].field.name == kname {
+						row_vals[hint] = val
+						hint += 1
+					} else {
+						for &cb, ci in builders {
+							if cb.field.name == kname {
+								row_vals[ci] = val
+								hint = ci + 1
+								break
+							}
+						}
+					}
+				}
 				for &cb, ci in builders {
-					tci := tab_col_map[ci]
-					if tci >= 0 {
-						col_append_node(&cb, doc, row_at + 1 + tape.Node_Index(tci), allocator) or_return
-					} else {
-						col_append_null(&cb) or_return
-					}
-				}
-			} else {
-				for &cb in builders {
-					val, p := tape.member(r, row_at, cb.field.name)
-					if p == .Found {
-						col_append_node(&cb, doc, val, allocator) or_return
+					if row_vals[ci] != tape.NO_NODE {
+						col_append_node(&cb, doc, row_vals[ci], &text_scratch, allocator) or_return
 					} else {
 						col_append_null(&cb) or_return
 					}
@@ -1061,15 +1705,21 @@ write_doc_to_out :: proc(
 			}
 		}
 
-		fnodes := make([dynamic]Field_Node, allocator)
-		defer delete(fnodes)
-		fbufs := make([dynamic]Buffer_Desc, allocator)
-		defer delete(fbufs)
-		body := make([dynamic]u8, allocator)
-		defer delete(body)
+		clear(&fnodes)
+		clear(&fbufs)
+		clear(&body)
+		if enc.compression == .None {
+			est_body := 0
+			for &cb in builders {
+				est_body += estimate_builder_body_bytes(&cb)
+			}
+			if est_body > cap(body) {
+				reserve(&body, est_body) or_return
+			}
+		}
 
 		for &cb in builders {
-			collect_builder_buffers(&cb, &fnodes, &fbufs, &body, enc.compression, allocator) or_return
+			collect_builder_buffers(&cb, &fnodes, &fbufs, &body, &comp_buf, enc.compression, allocator) or_return
 		}
 		// Pad body to 8 bytes so `bodyLength` matches padded payload.
 		if bpad := (-len(body)) & 7; bpad > 0 {
@@ -1077,9 +1727,8 @@ write_doc_to_out :: proc(
 			append(&body, ..zeros[:bpad]) or_return
 		}
 
-		fbb_destroy(&fbb)
-		fbb_init(&fbb, 512, allocator) or_return
-		encode_record_batch_message(&fbb, i64(end - start), fnodes[:], fbufs[:], i64(len(body)), enc.compression) or_return
+		fbb_reset(&fbb)
+		encode_record_batch_message(&fbb, i64(batch_rows), fnodes[:], fbufs[:], i64(len(body)), enc.compression) or_return
 		blk_off := written_offset
 		mlen, blen := write_encapsulated_message(out, fbb_bytes(&fbb), body[:])
 		written_offset += i64(mlen) + blen
@@ -1096,8 +1745,7 @@ write_doc_to_out :: proc(
 	written_offset += 8
 
 	if spec == .File {
-		fbb_destroy(&fbb)
-		fbb_init(&fbb, 512, allocator) or_return
+		fbb_reset(&fbb)
 		encode_footer(&fbb, schema, blocks[:], allocator) or_return
 		fbytes := fbb_bytes(&fbb)
 		ops_write.put(out, fbytes)

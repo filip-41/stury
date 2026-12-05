@@ -7,10 +7,12 @@ import "stury:dsv"
 import "stury:jq"
 import "stury:json"
 import "stury:jsonpath"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:lib/schema/rules"
 import "stury:testkit"
+import "stury:yaml"
 
 @(test)
 arrow_file_and_stream_flat_roundtrip :: proc(t: ^testing.T) {
@@ -484,4 +486,40 @@ arrow_rejects_malformed_inputs :: proc(t: ^testing.T) {
 	testing.expect(t, arrow.validate(transmute([]u8)string("not arrow"), .File) != nil)
 	testing.expect(t, arrow.validate(transmute([]u8)string("ARROW1\x00\x00ARROW1"), .File) != nil)
 	testing.expect(t, arrow.validate(transmute([]u8)string("\xff\xff\xff\xff\x00\x00\x00\x00"), .Stream) != nil)
+}
+
+@(test)
+arrow_write_yaml_forced_float_roundtrip :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src_yaml := `[{a: !!float 1}, {a: !!float -0}]`
+	ydoc, yerr := yaml.build(transmute([]u8)src_yaml)
+	testing.expect_value(t, yerr, nil)
+	defer tape.destroy(&ydoc)
+
+	ipc, _, werr := arrow.write(&ydoc, .File)
+	testing.expect_value(t, werr, nil)
+	defer delete(ipc)
+
+	adoc, berr := arrow.build(ipc, .File)
+	testing.expect_value(t, berr, nil)
+	defer tape.destroy(&adoc)
+
+	r := tape.Reader{doc = &adoc}
+	row0, p0 := tape.element(r, tape.ROOT, 0)
+	row1, p1 := tape.element(r, tape.ROOT, 1)
+	testing.expect_value(t, p0, tape.Presence.Found)
+	testing.expect_value(t, p1, tape.Presence.Found)
+
+	a0, pa0 := tape.member(r, row0, "a")
+	a1, pa1 := tape.member(r, row1, "a")
+	testing.expect_value(t, pa0, tape.Presence.Found)
+	testing.expect_value(t, pa1, tape.Presence.Found)
+
+	n0, ok0 := tape.node_number(&adoc, a0)
+	n1, ok1 := tape.node_number(&adoc, a1)
+	testing.expect(t, ok0 && ok1)
+	testing.expect_value(t, n0.kind, spell.Number_Kind.Float)
+	testing.expect_value(t, n1.kind, spell.Number_Kind.Float)
+	testing.expect_value(t, transmute(f64)n0.bits, f64(1.0))
+	testing.expect_value(t, n1.bits, u64(1) << 63) // -0.0 preserves sign bit
 }

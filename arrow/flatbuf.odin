@@ -280,6 +280,15 @@ fbb_init :: proc(b: ^Fb_Builder, cap_hint: int, allocator: runtime.Allocator) ->
 }
 
 @(private)
+fbb_reset :: proc "contextless" (b: ^Fb_Builder) {
+	b.head = len(b.buf)
+	b.min_align = 1
+	b.vtable_len = 0
+	b.obj_end = 0
+	b.err = nil
+}
+
+@(private)
 fbb_destroy :: proc(b: ^Fb_Builder) {
 	if b.buf != nil {
 		runtime.mem_free_with_size(raw_data(b.buf), len(b.buf), b.allocator)
