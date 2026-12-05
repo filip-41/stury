@@ -23,7 +23,7 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 			testing.expectf(t, strings.contains(r.stdout, e.name), "completions %s missing format %q", sh, e.name)
 		}
 		for tok in ([?]string{
-			"check", "validate", "fmt", "edit", "diff", "schema", "completions",
+			"check", "validate", "fmt", "edit", "diff", "schema", "config", "completions",
 			"infer", "sample", "odin", "gen",
 			"table", "markdown", "ndjson", "jsonl",
 			"sarif", "github", "gitlab", "junit",
@@ -32,8 +32,8 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 			"core", "failsafe", "1.1",
 			"refuse",
 			"2020-12",
-			"baseline", "update-baseline",
-			"jsonpath", "sql",
+			"baseline", "update-baseline", "no-baseline", "baseline-root",
+			"jsonpath", "sql", "no-config",
 			"arrow", "arrow:stream", "parquet",
 		}) {
 			testing.expectf(t, strings.contains(r.stdout, tok), "completions %s missing %q", sh, tok)

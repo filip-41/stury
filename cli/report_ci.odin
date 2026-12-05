@@ -236,7 +236,7 @@ ci_next_seg :: proc "contextless" (s: string, pos: ^int) -> (seg: string, ok: bo
 
 // Computes the clean forward-slash relative path from clean absolute `abs_base` to clean absolute `abs_target`.
 // Allocates strictly one result string on `dst_alloc` (zero scratch allocations).
-@(private = "file")
+@(private)
 ci_rel_path :: proc(abs_base, abs_target: string, dst_alloc: runtime.Allocator) -> (string, runtime.Allocator_Error) {
 	b_clean := ci_trim_trailing_slash(abs_base)
 	t_clean := ci_trim_trailing_slash(abs_target)
@@ -251,7 +251,15 @@ ci_rel_path :: proc(abs_base, abs_target: string, dst_alloc: runtime.Allocator) 
 		b_save, t_save := bi, ti
 		bs, bok := ci_next_seg(brest, &bi)
 		ts, tok := ci_next_seg(trest, &ti)
-		if !bok || !tok || bs != ts {
+		same := false
+		if bok && tok {
+			when ODIN_OS == .Windows {
+				same = strings.equal_fold(bs, ts)
+			} else {
+				same = bs == ts
+			}
+		}
+		if !same {
 			bi, ti = b_save, t_save
 			break
 		}

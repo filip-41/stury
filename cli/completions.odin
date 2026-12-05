@@ -18,6 +18,7 @@ Comp_Scope :: enum u8 {
 	Infer,
 	Sample,
 	Odin,
+	Config,
 }
 
 @(private = "file")
@@ -82,6 +83,7 @@ COMP_SUBCOMMANDS := [?]Comp_Cmd{
 	{"edit",        "Edit structured data files in place or via patch"},
 	{"diff",        "Compare structured documents or schemas"},
 	{"schema",      "Infer, sample, generate, check, or diff schemas"},
+	{"config",      "Print or validate the active project configuration"},
 	{"completions", "Generate shell completion scripts"},
 }
 
@@ -128,7 +130,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"each",            "",  "Run filter per file with filename labels", .None, {.Root}, false},
 	{"no-filename",     "",  "Omit filename labels with --each", .None, {.Root}, false},
 	{"where",           "",  "Annotate output with source locations", .None, {.Root}, false},
-	{"explain",         "",  "Print execution plan to stderr", .None, {.Root}, false},
+	{"explain",         "",  "Print execution plan or matched config rules to stderr", .None, {.Root, .Check, .Fmt}, false},
 	{"plan-out",        "",  "Write execution plan pin file", .File, {.Root}, false},
 	{"plan-file",       "",  "Verify execution against plan pin file", .File, {.Root}, false},
 	// Output layout & rendering
@@ -144,6 +146,9 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"raw-output0",     "",  "Raw output terminated by NUL byte", .None, {.Root}, false},
 	{"unbuffered",      "",  "Flush output after each value", .None, {.Root}, false},
 	{"binary",          "b", "No-op compatibility flag", .None, {.Root}, false},
+	// Project config
+	{"config",          "",  "Load explicit project configuration file", .File, SC_ALL + {.Config}, false},
+	{"no-config",       "",  "Disable project configuration discovery", .None, SC_ALL + {.Config}, false},
 	// Walking
 	{"glob",            "g", "Filter walked directory files by glob", .Any, SC_WALK, true},
 	{"files-from",      "",  "Read input file paths from file", .File, SC_WALK, false},
@@ -179,16 +184,18 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"redact",          "",  "Redact values at RFC 6901 JSON Pointer", .Any, {.Check}, true},
 	{"baseline",        "",  "Suppress findings recorded in baseline file", .File, {.Check}, false},
 	{"update-baseline", "",  "Write current findings to baseline file", .File, {.Check}, false},
+	{"no-baseline",     "",  "Ignore configured baseline for this run", .None, {.Check}, false},
+	{"baseline-root",   "",  "Root directory anchoring baseline and report paths", .Dir, {.Check, .Fmt, .Edit}, false},
 	// Format, edit, diff & schema subverbs
 	{"in-place",        "i", "Rewrite files in place atomically", .None, {.Fmt, .Edit}, false},
-	{"check",           "",  "Exit 1 if any file would change", .None, {.Fmt, .Edit}, false},
+	{"check",           "",  "Exit 1 if any file would change (or validate config)", .None, {.Fmt, .Edit, .Config}, false},
 	{"diff",            "d", "Preview changes without modifying files", .None, {.Fmt, .Edit}, false},
 	{"reflow",          "",  "Reflow layout on edit conflicts or alias unshare", .None, {.Edit}, false},
 	{"patch",           "",  "Apply RFC 6902 JSON Patch file", .File, {.Edit}, false},
 	{"merge-patch",     "",  "Apply RFC 7396 JSON Merge Patch file", .File, {.Edit}, false},
 	{"patch",           "",  "Emit RFC 6902 JSON Patch", .None, {.Diff}, false},
 	{"merge-patch",     "",  "Emit RFC 7396 JSON Merge Patch", .None, {.Diff}, false},
-	{"json",            "",  "Emit structured JSON diff lines", .None, {.Diff}, false},
+	{"json",            "",  "Emit structured JSON output", .None, {.Diff, .Config}, false},
 	{"facts",           "",  "Include comments/tags/anchors or report dropped facts", .None, {.Fmt, .Diff}, false},
 	{"set",             "",  "Compare arrays as unordered sets", .None, {.Diff}, false},
 	{"position",        "",  "Compare arrays strictly by index", .None, {.Diff}, false},
@@ -213,7 +220,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	// Meta
 	{"build-configuration", "", "Print build configuration", .None, {.Root}, false},
 	{"version",         "V", "Print version", .None, {.Root}, false},
-	{"help",            "h", "Show help", .None, SC_ALL, false},
+	{"help",            "h", "Show help", .None, SC_ALL + {.Config}, false},
 }
 
 @(private = "file")
@@ -347,7 +354,7 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	fmt.sbprintf(&sb, "  local dups=\"%s\"\n", dom.dups)
 	fmt.sbprintf(&sb, "  local drafts=\"%s\"\n", dom.drafts)
 	fmt.sbprintf(&sb, "  local shells=\"%s\"\n", dom.shells)
-	strings.write_string(&sb, "  local subcommands=\"check validate fmt edit diff schema completions\"\n")
+	strings.write_string(&sb, "  local subcommands=\"check validate fmt edit diff schema config completions\"\n")
 	strings.write_string(&sb, "  local schema_verbs=\"infer sample odin gen check diff\"\n\n")
 
 	// Detect subcommand while skipping option arguments so `--schema diff` is not mistaken for `diff`.
@@ -364,7 +371,7 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	strings.write_string(&sb, "    esac\n")
 	strings.write_string(&sb, "    if [ -z \"$subcmd\" ]; then\n")
 	strings.write_string(&sb, "      case \"$w\" in\n")
-	strings.write_string(&sb, "        check|validate|fmt|edit|diff|schema|completions) subcmd=\"$w\" ;;\n")
+	strings.write_string(&sb, "        check|validate|fmt|edit|diff|schema|config|completions) subcmd=\"$w\" ;;\n")
 	strings.write_string(&sb, "      esac\n")
 	strings.write_string(&sb, "    elif [ \"$subcmd\" = \"schema\" ] && [ -z \"$schema_verb\" ]; then\n")
 	strings.write_string(&sb, "      case \"$w\" in\n")
@@ -435,6 +442,7 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	fmt.sbprintf(&sb, "      fmt) opts=\"%s\" ;;\n", scope_w[.Fmt])
 	fmt.sbprintf(&sb, "      edit) opts=\"%s\" ;;\n", scope_w[.Edit])
 	fmt.sbprintf(&sb, "      diff) opts=\"%s\" ;;\n", scope_w[.Diff])
+	fmt.sbprintf(&sb, "      config) opts=\"%s\" ;;\n", scope_w[.Config])
 	strings.write_string(&sb, "      schema)\n        case \"$schema_verb\" in\n")
 	fmt.sbprintf(&sb, "          infer) opts=\"%s\" ;;\n", scope_w[.Infer])
 	fmt.sbprintf(&sb, "          sample) opts=\"%s\" ;;\n", scope_w[.Sample])
@@ -512,6 +520,7 @@ write_completions_zsh :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: runt
 	emit_fn(&sb, "_stury_fmt", .Fmt, dom)
 	emit_fn(&sb, "_stury_edit", .Edit, dom)
 	emit_fn(&sb, "_stury_diff", .Diff, dom)
+	emit_fn(&sb, "_stury_config", .Config, dom)
 	emit_fn(&sb, "_stury_schema_infer", .Infer, dom)
 	emit_fn(&sb, "_stury_schema_sample", .Sample, dom)
 	emit_fn(&sb, "_stury_schema_odin", .Odin, dom)
@@ -528,7 +537,7 @@ write_completions_zsh :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: runt
 	write_zsh_scope_specs(&sb, .Root, dom)
 	strings.write_string(&sb, "    '1:subcommand or filter:->cmd' \\\n    '*::arg:->args'\n")
 	strings.write_string(&sb, "  case \"$state\" in\n    cmd) _describe -t subcommands 'stury subcommand' subcmds ;;\n    args)\n      case \"$line[1]\" in\n")
-	strings.write_string(&sb, "        check|validate) _stury_check ;;\n        fmt) _stury_fmt ;;\n        edit) _stury_edit ;;\n        diff) _stury_diff ;;\n        schema) _stury_schema ;;\n")
+	strings.write_string(&sb, "        check|validate) _stury_check ;;\n        fmt) _stury_fmt ;;\n        edit) _stury_edit ;;\n        diff) _stury_diff ;;\n        schema) _stury_schema ;;\n        config) _stury_config ;;\n")
 	fmt.sbprintf(&sb, "        completions) _arguments -s '(-h --help)'{{-h,--help}}'[Show help]' '1:shell:(%s)' ;;\n", dom.shells)
 	strings.write_string(&sb, "        *) _files ;;\n      esac ;;\n  esac\n}\n\n")
 	strings.write_string(&sb, "if [[ \"$funcstack[1]\" == \"_stury\" ]]; then\n  _stury \"$@\"\nelse\n  compdef _stury stury\nfi\n")
@@ -564,7 +573,7 @@ write_fish_scope_flags :: proc(sb: ^strings.Builder, cond: string, scope: Comp_S
 
 @(private = "file")
 write_completions_fish :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: runtime.Allocator) -> bool {
-	SUBCMDS :: "check validate fmt edit diff schema completions"
+	SUBCMDS :: "check validate fmt edit diff schema config completions"
 	SVERBS :: "infer sample odin gen check diff"
 
 	sb := strings.builder_make(0, 8192, alloc)
@@ -593,6 +602,7 @@ write_completions_fish :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from schema; and __fish_seen_subcommand_from odin gen", .Odin, dom)
 	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from schema; and __fish_seen_subcommand_from check", .Check, dom)
 	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from schema; and __fish_seen_subcommand_from diff", .Diff, dom)
+	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from config", .Config, dom)
 
 	return out_stream_write(osink, transmute([]u8)strings.to_string(sb))
 }

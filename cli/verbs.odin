@@ -844,8 +844,9 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 
 	dir := o.schema_ref if o.schema_ref != "" else filepath.dir(path)
 	if dir == "" { dir = "." }
-	sp := o.from_spec if (o.command == .Schema && o.has_from) else engine.spec_of_id(.Json)
-	if !(o.command == .Schema && o.has_from) {
+	schema_from := o.command == .Schema && o.schema_verb != .Check && o.has_from
+	sp := o.from_spec if schema_from else engine.spec_of_id(.Json)
+	if !schema_from {
 		if dsp, _, ok := detect_path_format(path); ok { sp = dsp }
 	}
 	se, _ := engine.entry_of_spec(sp)
