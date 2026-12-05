@@ -19,11 +19,14 @@ Writer :: struct {
 @(require_results)
 writer_start :: proc(w: ^Writer, spec := Spec.Toml_1_1, opts := Write_Options{}, sink := io.Writer{}, allocator := context.allocator) -> Write_Error {
 	write_check(u8(spec), opts) or_return
-	return write.tape_writer_start(&w.tw, u8(spec), opts, sink, allocator, write_out)
+	write.tape_writer_start(&w.tw, u8(spec), opts, sink, allocator, write_out) or_return
+	w.tw.tokens.allow_nonfinite = true
+	return nil
 }
 
-// Writes `kind` with its `text`: the decoded text of a `.Key` or `.String`, which must be UTF-8, and the decimal text of a
-// `.Number`, which must be a JSON number. The other kinds take none. A token the sequence cannot take here is
+// Writes `kind` with its `text`: the decoded text of a `.Key` or `.String`, which must be UTF-8, and the text of a
+// `.Number`, which must be a JSON number or a non-finite float spelling (`"NaN"`, `"Inf"`, `"+Inf"`, `"-Inf"`,
+// `"Infinity"`, `"+Infinity"`, `"-Infinity"`). The other kinds take none. A token the sequence cannot take here is
 // `Refused{index, .Malformed}`, and a text with no spelling `Refused{index, .No_Spelling}`; neither is taken, and the
 // writer takes the next token.
 @(require_results)

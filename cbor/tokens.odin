@@ -93,8 +93,17 @@ token :: proc(w: ^Writer, kind: Token_Kind, text := "") -> Write_Error {
 		}
 	case .Number:
 		ok := false
-		if tape.is_json_number(transmute([]u8)text) {
-			number, ok = spell.number_strict(transmute([]u8)text, 0, u64(len(text)))
+		switch text {
+		case "NaN":
+			number, ok = {0x7FF8_0000_0000_0000, .Float}, true
+		case "Inf", "+Inf":
+			number, ok = {0x7FF0_0000_0000_0000, .Float}, true
+		case "-Inf":
+			number, ok = {0xFFF0_0000_0000_0000, .Float}, true
+		case:
+			if tape.is_json_number(transmute([]u8)text) {
+				number, ok = spell.number_strict(transmute([]u8)text, 0, u64(len(text)))
+			}
 		}
 		if !ok {
 			return write.Refused{index, .No_Spelling}

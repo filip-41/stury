@@ -1367,3 +1367,16 @@ records_concat_comment_and_ws_only_jsonc_json5 :: proc(t: ^testing.T) {
 		testing.expectf(t, n == 0 && r.err == nil, "spec=%v src=%q: n=%d err=%v", c.spec, c.src, n, r.err)
 	}
 }
+
+@(test)
+records_open_checks_options_before_path_and_frame_init :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Invalid format option (`Dsv_Options` on JSON) + long path (> 7 steps) must report `Bad_Option{"format"}` without allocating frame memory.
+	long_path := [?]tape.Step{
+		tape.Name("a"), tape.Name("b"), tape.Name("c"), tape.Name("d"),
+		tape.Name("e"), tape.Name("f"), tape.Name("g"), tape.Name("h"),
+	}
+	r := json.records_open(transmute([]u8)string(`{}`), .Elements, .Json, {format = tape.Dsv_Options{}}, long_path[:])
+	defer tape.destroy_records(&r)
+	testing.expect_value(t, r.err, tape.Error(tape.Bad_Option{"format"}))
+}

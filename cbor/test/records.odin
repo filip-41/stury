@@ -553,3 +553,29 @@ concat_records_parallel_decoys_and_nested_agree :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+cbor_records_frame_key_honors_step_budget :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Map {"a": [1], "b": [2]} under `.Members`: root map takes 1 step, `"a": [1]` takes 1 step, `"b": [2]` exceeds `steps = 2`.
+	src := []u8{0xa2, 0x61, 'a', 0x81, 0x01, 0x61, 'b', 0x81, 0x02}
+	r := cbor.records_open(src, .Members, .Cbor, {budget = {steps = 2}})
+	defer tape.destroy_records(&r)
+	out: [4]tape.Record
+	n := cbor.records_validate(&r, out[:])
+	testing.expect_value(t, n, 0)
+	testing.expect_value(t, r.index, u64(1))
+	ex, is_ex := r.err.(tape.Exceeded)
+	testing.expectf(t, is_ex && ex.kind == .Steps, "expected Steps exceeded, got %v", r.err)
+
+	// And once inside the map, if `r.steps == 0` before `frame_key`, `frame_key` refuses with `Steps` exceeded (matching `msgpack`).
+	r2 := cbor.records_open(src, .Members, .Cbor, {budget = {steps = 2}})
+	defer tape.destroy_records(&r2)
+	ans: [1]tape.Span_Answer
+	testing.expect_value(t, cbor.records_find(&r2, nil, out[:1], ans[:]), 1)
+	r2.steps = 0
+	n2 := cbor.records_validate(&r2, out[:])
+	testing.expect_value(t, n2, 0)
+	ex2, is_ex2 := r2.err.(tape.Exceeded)
+	testing.expectf(t, is_ex2 && ex2.kind == .Steps, "expected Steps exceeded in frame_key on r.steps == 0, got %v", r2.err)
+}

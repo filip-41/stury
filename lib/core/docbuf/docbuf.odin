@@ -232,9 +232,9 @@ extended_number :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number 
 		return n
 	}
 	switch string(src[t.lo:hi]) {
-	case "NaN":                   return {bits = 0x7FF8_0000_0000_0000, kind = .Float}
-	case "Infinity", "+Infinity": return {bits = 0x7FF0_0000_0000_0000, kind = .Float}
-	case "-Infinity":             return {bits = 0xFFF0_0000_0000_0000, kind = .Float}
+	case "NaN":                             return {bits = 0x7FF8_0000_0000_0000, kind = .Float}
+	case "Inf", "+Inf", "Infinity", "+Infinity": return {bits = 0x7FF0_0000_0000_0000, kind = .Float}
+	case "-Inf", "-Infinity":               return {bits = 0xFFF0_0000_0000_0000, kind = .Float}
 	}
 	return {kind = .Wide}
 }

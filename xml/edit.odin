@@ -216,44 +216,20 @@ xml_element_of :: proc "contextless" (doc: ^tape.Document, v: tape.Node_Index) -
 
 @(private = "file")
 xml_spell_attr_val :: proc(_: rawptr, val: string, quote: u8, out: ^[dynamic]u8) -> edit.Error {
-	if !xml_valid_chars(transmute([]u8)val) {
-		return edit.refuse(.Unspellable_Value, "XML 1.0 cannot encode control character or noncharacter")
+	alloc := out.allocator if out.allocator.procedure != nil else context.allocator
+	wo: ops_write.Out
+	ops_write.out_start(&wo, alloc, {}, len(val)) or_return
+	if !put_xml_escaped(&wo, val, true, quote, false) {
+		ops_write.out_drop(&wo)
+		return edit.refuse(.Unspellable_Value, "XML 1.0 cannot encode control character, invalid UTF-8, or noncharacter")
 	}
-	for c in transmute([]u8)val {
-		switch c {
-		case '&':  append(out, "&amp;")
-		case '<':  append(out, "&lt;")
-		case '>':  append(out, "&gt;")
-		case '\t': append(out, "&#9;")
-		case '\n': append(out, "&#10;")
-		case '\r': append(out, "&#13;")
-		case '"':  append(out, "&quot;" if quote == '"' else "\"")
-		case '\'': append(out, "&apos;" if quote == '\'' else "'")
-		case:      append(out, c)
-		}
+	text, werr := ops_write.out_finish(&wo)
+	if werr != nil {
+		return edit.convert_write_error(werr, Refused, "XML 1.0 cannot encode attribute value")
 	}
+	defer delete(text, alloc)
+	append(out, ..text) or_return
 	return nil
-}
-
-@(private = "file")
-xml_valid_chars :: proc "contextless" (b: []u8) -> bool {
-	p := raw_data(b)
-	end := intrinsics.ptr_offset(p, len(b))
-	for i := 0; i < len(b); {
-		c := b[i]
-		if c >= 0x80 {
-			if c == 0xef && non_char(p[i:], end) {
-				return false
-			}
-			i += 1
-			continue
-		}
-		if c < 0x20 && c != '\t' && c != '\n' && c != '\r' {
-			return false
-		}
-		i += 1
-	}
-	return true
 }
 
 @(private = "file")
@@ -271,7 +247,7 @@ xml_spell_content :: proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tape
 	}
 	if h != edit.NO_HANDLE {
 		if n, ok := edit.get_node(ov, h); ok && n.state == .Replaced && n.val.kind == .Raw {
-			append(out, n.val.text)
+			append(out, n.val.text) or_return
 			return nil
 		}
 		if edit.node_kind(ov, h) == .Null {
@@ -299,20 +275,14 @@ xml_spell_content :: proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tape
 
 	encoded, _, werr := write(&tmp_doc, .Xml, {}, ov.allocator)
 	if werr != nil {
-		#partial switch e in werr {
-		case runtime.Allocator_Error:
-			return e
-		case ops_write.Refused:
-			return edit.refuse(.Unspellable_Value, "value cannot be spelled in XML", e.node)
-		}
-		return edit.refuse(.Unspellable_Value, "XML write failed")
+		return edit.convert_write_error(werr, ops_write.Refused, "value cannot be spelled in XML", "XML write failed")
 	}
 	defer delete(encoded, ov.allocator)
 
 	// `xml.write` emits `<_ .../>` (empty) or `<_ ...>CONTENT</_>`. Strip the synthetic outer `<_>` / `</_>` wrapper.
 	if len(encoded) >= 4 && encoded[0] == '<' && encoded[1] == '_' && !(encoded[len(encoded) - 2] == '/' && encoded[len(encoded) - 1] == '>') {
 		if gt := kernel.index_byte(encoded[2:], '>'); gt >= 0 && len(encoded) >= gt + 7 && string(encoded[len(encoded) - 4:]) == "</_>" {
-			append(out, ..encoded[gt + 3 : len(encoded) - 4])
+			append(out, ..encoded[gt + 3 : len(encoded) - 4]) or_return
 		}
 	}
 	return nil
