@@ -304,7 +304,7 @@ lift_pattern :: proc(a: ^Analyzer, root: ^Pattern, slots: []Need, env: ^Var_Fram
 	return
 }
 
-@(private = "file")
+@(private)
 var_frame_up :: #force_inline proc "contextless" (env: ^Var_Frame, hops: u32) -> ^Var_Frame {
 	e := env
 	for _ in 0 ..< hops {
@@ -416,6 +416,8 @@ demand_builtin :: proc(a: ^Analyzer, n: ^Node, b: ^Builtin, out: Need, env: ^Var
 		return need_join(a, demand_node(a, n.args[0], whole_need(.Whole_Op), env), whole_need(.Whole_Op))
 	case .Css:
 		return need_join(a, demand_node(a, n.args[0], whole_need(.Whole_Op), env), whole_need(.Whole_Op, true))
+	case .Embed:
+		return demand_embed(a, n, out, env)
 	case .None:
 		args_need := demand_all_whole(a, n.args, env)
 		switch b.name {

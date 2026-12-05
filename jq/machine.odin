@@ -45,10 +45,13 @@ Machine :: struct {
 	regexes:      query.Regex_Cache, // the patterns this run compiled
 	css:          Selector_Cache, // the CSS selectors this run compiled
 	origin:       query.Value, // retained nearest document-origin value along active pipes (`track_origin` only)
-	track_origin: bool, // enabled only when the program calls `where` or `Hooks.place != nil`
-	keep_origins: bool, // preserve document-origin provenance on scalars (overlay edits)
-	count_mode:   bool, // when true, counts top-level outputs without retaining or materializing them
-	out_count:    u64,
+	track_origin:    bool, // enabled only when the program calls `where` or `Hooks.place != nil`
+	keep_origins:    bool, // preserve document-origin provenance on scalars (overlay edits)
+	count_mode:      bool, // when true, counts top-level outputs without retaining or materializing them
+	embed_depth:     u8,
+	max_embed_depth: u8,
+	out_count:       u64,
+	embed_vars:      []query.Embed_Var, // borrowed aux/URI bindings forwarded into nested `~<lang>(...)` embeds
 }
 
 // How `halt` or `halt_error` ended a run.

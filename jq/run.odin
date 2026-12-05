@@ -37,6 +37,8 @@ Hooks :: struct {
 	// Where a value came from in the run's input, for the `where` builtin (and `--where` callers).
 	// `ok` false for none. When nil, `where` falls back to `query.value_place` and `input_filename`.
 	place:             proc(data: rawptr, v: query.Value, h: ^query.Heap) -> (file: string, place: tape.Place, ok: bool),
+	// Optional host callbacks forwarded to embedded `~<lang>(...)` queries (`debug`/`stderr`/`now`/`random`/`parse_json`).
+	embed_host:        ^query.Embed_Host,
 }
 
 Run :: struct {
@@ -52,10 +54,13 @@ Run_End :: enum u8 {
 }
 
 Run_Options :: struct {
-	hooks:        ^Hooks, // optional host callbacks
-	steps:        int,    // evaluations each `run_value` may take, 0 for no bound
-	cancel:       ^u32,   // optional external cancellation flag; non-zero aborts uncatchably
-	keep_origins: bool,   // preserve document-origin provenance on scalars (overlay edits)
+	hooks:           ^Hooks, // optional host callbacks
+	steps:           int,    // evaluations each `run_value` may take, 0 for no bound
+	cancel:          ^u32,   // optional external cancellation flag; non-zero aborts uncatchably
+	keep_origins:    bool,              // preserve document-origin provenance on scalars (overlay edits)
+	embed_vars:      []query.Embed_Var, // borrowed aux/URI bindings forwarded into embedded `~<lang>(...)` queries
+	embed_depth:     u8,                // current cross-language nesting depth
+	max_embed_depth: u8,                // maximum nesting depth (0 = query.DEFAULT_MAX_EMBED_DEPTH)
 }
 
 // Prepares a run of `prog` over heap `h`, its variables `globals` by slot of `Program.globals`, a missing one null.
@@ -74,11 +79,17 @@ run_init_steps :: proc(run: ^Run, prog: ^Program, h: ^query.Heap, globals: []que
 @(private)
 run_init_opts :: proc(run: ^Run, prog: ^Program, h: ^query.Heap, globals: []query.Value, opts: Run_Options) {
 	run_init_steps(run, prog, h, globals, opts.hooks, opts.steps, opts.cancel, opts.keep_origins)
+	run.m.embed_vars = opts.embed_vars
+	run.m.embed_depth = opts.embed_depth
+	run.m.max_embed_depth = opts.max_embed_depth
 }
 
 @(private)
 run_init_hooks_opts :: proc(run: ^Run, prog: ^Program, h: ^query.Heap, globals: []query.Value, hooks: ^Hooks, opts: Run_Options) {
 	run_init_steps(run, prog, h, globals, hooks if hooks != nil else opts.hooks, opts.steps, opts.cancel, opts.keep_origins)
+	run.m.embed_vars = opts.embed_vars
+	run.m.embed_depth = opts.embed_depth
+	run.m.max_embed_depth = opts.max_embed_depth
 }
 
 run_init :: proc {

@@ -182,6 +182,7 @@ Frame_Kind :: enum u8 {
 	Update_Each,
 	Gen,
 	Css,
+	Embed,
 	Origin,
 }
 

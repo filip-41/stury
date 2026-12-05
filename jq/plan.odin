@@ -3,6 +3,7 @@ package jq
 import "base:runtime"
 import "core:mem"
 import "core:slice"
+import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
@@ -44,7 +45,7 @@ SOURCE_NAMES := [Source_Kind]string {
 	.Raw    = "raw",
 }
 
-@(private = "file", rodata)
+@(private, rodata)
 SERIAL_NAMES := [Serial]string {
 	.Inputs   = "inputs",
 	.Position = "position",
@@ -118,6 +119,8 @@ Analyzer :: struct {
 	active_fns:        [dynamic]^Func,
 	memo:              [dynamic]Memo_Entry,
 	call_depth:        int,
+	embeds:            [dynamic]query.Embed_Plan_Summary,
+	extra_aux:         [dynamic]query.Named_Demand,
 }
 
 analyze :: proc(prog: ^Program, opts := Analyze_Options{}, allocator := context.allocator) -> Plan {
@@ -189,6 +192,7 @@ analyze_plan_with_vars :: proc(prog: ^Program, ext_vars: []string, opts := Analy
 		plan.sources[.Inputs] = finalize_need(&a, a.inputs_need, allocator)
 	}
 	finalize_ext_aux(&a, &plan.contract, allocator)
+	finalize_embed_summaries(&a, &plan.contract, allocator)
 	if !opts.null_input && !opts.slurp && !opts.raw_input {
 		extract_hints(&a, prog.body, &plan, opts.materialize_each, allocator)
 	}
@@ -228,7 +232,7 @@ seal_listing :: proc(plan: ^Plan) -> bool {
 	return true
 }
 
-@(private = "file")
+@(private)
 init_ext_vars :: proc(a: ^Analyzer, ext_vars: []string) {
 	if len(ext_vars) == 0 {
 		return
@@ -252,19 +256,50 @@ init_ext_vars :: proc(a: ^Analyzer, ext_vars: []string) {
 	}
 }
 
-@(private = "file")
+@(private)
 finalize_ext_aux :: proc(a: ^Analyzer, contract: ^query.Plan, allocator: runtime.Allocator) {
-	if len(a.ext_names) == 0 {
+	if len(a.ext_names) == 0 && len(a.extra_aux) == 0 {
 		return
 	}
-	entries := make([]query.Named_Demand, len(a.ext_names), a.scratch)
+	entries := make([dynamic]query.Named_Demand, 0, len(a.ext_names) + len(a.extra_aux), a.scratch)
 	for name, i in a.ext_names {
-		entries[i] = {name = name, demand = finalize_need(a, a.ext_needs[i], allocator)}
+		append(&entries, query.Named_Demand{name = name, demand = finalize_need(a, a.ext_needs[i], allocator)})
 	}
-	if query.set_aux_demands(contract, entries) != nil {
+	for &ea in a.extra_aux {
+		dup := false
+		for &ex in entries {
+			if ex.name == ea.name {
+				ex.is_uri ||= ea.is_uri
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			cloned_name, nerr := strings.clone(ea.name, allocator)
+			if nerr == nil {
+				dem := query.clone_source_demand(ea.demand, allocator)
+				append(&entries, query.Named_Demand{name = cloned_name, is_uri = ea.is_uri, demand = dem})
+			}
+		}
+	}
+	if query.set_aux_demands(contract, entries[:]) != nil {
 		for &e in entries {
 			query.destroy_source_demand(&e.demand)
 		}
+	}
+	// `set_aux_demands` clones `name` itself, so free temporary cloned names from `extra_aux`.
+	for i := len(a.ext_names); i < len(entries); i += 1 {
+		delete(entries[i].name, allocator)
+	}
+}
+
+@(private)
+finalize_embed_summaries :: proc(a: ^Analyzer, contract: ^query.Plan, allocator: runtime.Allocator) {
+	if len(a.embeds) == 0 {
+		return
+	}
+	if out, err := query.clone_embed_summaries(a.embeds[:], allocator); err == nil {
+		contract.embeds = out
 	}
 }
 

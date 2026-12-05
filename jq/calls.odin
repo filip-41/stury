@@ -136,6 +136,8 @@ value_args :: proc(b: ^Builtin, arity: int) -> u8 {
 		return u8(1 << uint(arity)) - 1
 	case .Error, .Getpath, .Halt_Error, .Limit, .Skip, .Css:
 		return 1 if arity > 0 else 0
+	case .Embed:
+		return 2 if arity == 2 else 0
 	}
 	return 0
 }
@@ -433,6 +435,8 @@ start_builtin :: proc(m: ^Machine, r: ^Regs, n: ^Node, vals: []query.Value) {
 		finish(m, r, .Halt)
 	case .Css:
 		start_css(m, r, vals[0])
+	case .Embed:
+		start_embed(m, r, n, vals[1] if len(vals) >= 2 else query.ABSENT)
 	}
 }
 

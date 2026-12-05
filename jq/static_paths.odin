@@ -13,15 +13,16 @@ import "stury:lib/query"
 // (`?`) and `try`-guarded accesses so static checking has zero false positives.
 
 @(private = "file") MAX_STATIC_PATHS :: 2048
-@(private = "file") MAX_STATIC_DEPTH :: 32
+@(private)          MAX_STATIC_DEPTH :: 32
 @(private = "file") MAX_STATIC_VISITS :: 16384
 
-@(private = "file") Path_State :: struct { known: bool, steps: []tape.Step }
+@(private) Path_State :: struct { known: bool, steps: []tape.Step }
 @(private = "file") Static_Arg :: struct { node: ^Node, env: ^Static_Frame }
-@(private = "file") Static_Frame :: struct { parent: ^Static_Frame, slots: []Path_State, args: []Static_Arg }
+@(private) Static_Frame :: struct { parent: ^Static_Frame, slots: []Path_State, args: []Static_Arg }
 
-@(private = "file")
+@(private)
 Static_Collector :: struct {
+	prog:       ^Program,
 	scratch:    runtime.Allocator,
 	paths:      [dynamic]query.Demand_Path,
 	active_fns: [dynamic]^Func,
@@ -43,6 +44,7 @@ static_paths :: proc(prog: ^Program, allocator := context.allocator, truncated: 
 	scratch := mem.dynamic_arena_allocator(&arena)
 
 	c := Static_Collector {
+		prog       = prog,
 		scratch    = scratch,
 		paths      = make([dynamic]query.Demand_Path, 0, 16, scratch) or_return,
 		active_fns = make([dynamic]^Func, 0, 16, scratch) or_return,
@@ -65,7 +67,7 @@ static_paths :: proc(prog: ^Program, allocator := context.allocator, truncated: 
 	return out, nil
 }
 
-@(private = "file")
+@(private)
 record_path :: proc(c: ^Static_Collector, steps: []tape.Step, attr := "") {
 	if c.err != nil || (len(steps) == 0 && len(attr) == 0) { return }
 	for p in c.paths {
@@ -75,7 +77,7 @@ record_path :: proc(c: ^Static_Collector, steps: []tape.Step, attr := "") {
 	if _, err := append(&c.paths, query.Demand_Path{steps = steps, grain = .Whole, attr = attr}); err != nil { c.err = err }
 }
 
-@(private = "file")
+@(private)
 extend_state :: proc(c: ^Static_Collector, base: Path_State, step: tape.Step) -> Path_State {
 	if !base.known || c.err != nil { return {} }
 	if len(base.steps) >= MAX_STATIC_DEPTH { c.truncated = true; return {} }
@@ -97,7 +99,7 @@ frame_up :: #force_inline proc "contextless" (env: ^Static_Frame, hops: u32) -> 
 	return e
 }
 
-@(private = "file")
+@(private)
 literal_int :: proc(n: ^Node) -> (i64, bool) {
 	if n == nil { return 0, false }
 	if n.kind == .Literal {
@@ -116,7 +118,7 @@ walk_all :: proc(c: ^Static_Collector, nodes: []^Node, cur: Path_State, env: ^St
 	for arg in nodes { _ = walk_node(c, arg, cur, env) }
 }
 
-@(private = "file")
+@(private)
 walk_node :: proc(c: ^Static_Collector, n: ^Node, cur: Path_State, env: ^Static_Frame) -> Path_State {
 	if n == nil || c.err != nil { return {} }
 	if c.visits >= MAX_STATIC_VISITS || c.call_depth > MAX_CALL_DEPTH { c.truncated = true; return {} }
@@ -323,6 +325,8 @@ walk_call :: proc(c: ^Static_Collector, n: ^Node, cur: Path_State, env: ^Static_
 	case .Path:
 		walk_all(c, n.args, cur, env)
 		return {}
+	case .Embed:
+		return walk_embed_static(c, n, cur, env)
 	case .Isempty, .Range, .Error, .Halt_Error, .Css, .None:
 		if n.builtin.op == .None && n.builtin.name == "delpaths" {
 			// `del(f)` inlines to `delpaths([path(f)])`: deleting an absent key from a closed object is a valid no-op.

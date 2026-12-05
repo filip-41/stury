@@ -1,5 +1,6 @@
 package jq
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
 import "core:strings"
@@ -18,14 +19,32 @@ Program :: struct {
 	prelude:    ^Node, // the definitions of `PRELUDE`, chained by `a`
 	empty:      query.Value, // an empty array, frozen
 	modules:    Modules, // what `get_search_list`, `modulemeta` and the linker were given
+	embeds:     []Embed_Slot, // compiled embedded `~<lang>(...)` programs owned by `Program`
 	uses_where: bool, // true when any reachable node calls `where/0`
 	uses_facts: bool, // true when any reachable node may read/write document facts or dynamic path steps
 }
 
 Compile_Options :: struct {
-	max_depth: int, // 0 for `tape.DEFAULT_DEPTH`, jq's 10,000
-	variables: []string, // names beside `$ENV` and `$__prog_args`, without `$`, by slot
-	modules:   Modules,
+	max_depth:       int, // 0 for `tape.DEFAULT_DEPTH`, jq's 10,000
+	variables:       []string, // names beside `$ENV` and `$__prog_args`, without `$`, by slot
+	modules:         Modules,
+	embed:           ^query.Embed_Registry, // optional compile-time registry for ~sql(...), ~jsonpath(...), ~css(...), ~jq(...)
+	embed_depth:     u8,
+	max_embed_depth: u8,
+}
+
+@(private)
+Embed_Var_Binding :: struct {
+	name:  string,
+	ref:   Ref,         // .Var (lexical), .Global (`m.globals`), or .None (`value` constant from data import)
+	value: query.Value, // constant value when `ref.kind == .None`
+}
+
+@(private)
+Embed_Slot :: struct {
+	prog:     query.Embed_Program,
+	bindings: []Embed_Var_Binding,
+	has_arg2: bool,
 }
 
 @(private)
@@ -68,7 +87,7 @@ compile :: proc(src: string, opts: Compile_Options = {}, allocator := context.al
 	copy(globals[2:], opts.variables)
 	prog.globals, prog.prelude = globals, prelude.defs
 
-	r := Resolver{prog = prog, errors = &errs}
+	r := Resolver{prog = prog, errors = &errs, opts = opts, backing = allocator}
 	scope := prelude_scope(&r, prelude.defs)
 	for lib in libs {
 		bind_lib(&r, lib, scope)
@@ -88,6 +107,7 @@ compile :: proc(src: string, opts: Compile_Options = {}, allocator := context.al
 	}
 	prog.body = body
 	resolve(&r, body, scope, 0)
+	prog.embeds = r.embeds[:]
 	for &e in errs {
 		if e.src == "" {
 			e.src = text
@@ -123,6 +143,9 @@ destroy_program :: proc(prog: ^Program) {
 	if prog == nil {
 		return
 	}
+	for &es in prog.embeds {
+		query.destroy_embed_program(&es.prog)
+	}
 	allocator := prog.unit.arena.block_allocator
 	unit_destroy(&prog.unit)
 	free(prog, allocator)
@@ -152,6 +175,9 @@ Resolver :: struct {
 	prog:      ^Program,
 	errors:    ^[dynamic]Compile_Error,
 	stack:     [dynamic]Work,
+	embeds:    [dynamic]Embed_Slot,
+	opts:      Compile_Options,
+	backing:   runtime.Allocator,
 	file, src: string,
 }
 
@@ -308,6 +334,10 @@ resolve_var :: proc(r: ^Resolver, n: ^Node, w: Work) {
 
 @(private)
 resolve_call :: proc(r: ^Resolver, n: ^Node, w: Work) {
+	if intrinsics.expect(r.prog.unit.has_tilde, false) && len(n.name) > 0 && n.name[0] == '~' {
+		resolve_embed_call(r, n, w)
+		return
+	}
 	if e := lookup(w.scope, .Def, n.name, len(n.args)); e != nil {
 		n.callee = e.fn
 		if e.kind == .Param {
@@ -516,6 +546,17 @@ mark_reachable_usage :: proc(prog: ^Program) {
 		if n.kind == .Call && n.builtin != nil {
 			if n.builtin.fn == v_where {
 				prog.uses_where = true
+			}
+			if intrinsics.expect(len(prog.embeds) > 0, false) && n.builtin.op == .Embed {
+				if int(n.slots) < len(prog.embeds) {
+					ep := &prog.embeds[n.slots].prog
+					if ep.uses_where {
+						prog.uses_where = true
+					}
+					if ep.uses_facts {
+						prog.uses_facts = true
+					}
+				}
 			}
 			if n.builtin.fn == v_fact_step || n.builtin.fn == v_attribute_step ||
 			   n.builtin.op == .Getpath || n.builtin.op == .Css ||

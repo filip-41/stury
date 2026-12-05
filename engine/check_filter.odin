@@ -16,6 +16,7 @@ import "stury:lib/schema/rules"
 Filter_Lang :: enum u8 {
 	Jq,
 	Jsonpath,
+	Sql,
 }
 
 Filter_Check_Options :: struct {
@@ -222,6 +223,12 @@ build_root_state :: proc(fc: ^Filter_Checker) -> State {
 			st = unwrap_array_state(fc, st)
 		}
 		st.csv_row = !opts.infer
+	} else if opts.lang == .Sql {
+		// SQL queries operate over rows; unwrap a top-level array-of-rows schema to the element row schema.
+		rk := state_kinds(fc.desc, st)
+		if .Array in rk && .Object not_in rk {
+			st = unwrap_array_state(fc, st)
+		}
 	}
 	if opts.slurp { st.outer_array = true }
 	return st
@@ -836,7 +843,9 @@ format_path :: proc(fc: ^Filter_Checker, steps: []tape.Step) -> string {
 		switch s in step {
 		case tape.Name:
 			name := string(s)
-			if is_simple_ident(name) { fmt.sbprintf(&sb, ".%s", name) } else if fc.opts.lang == .Jq && i == 0 { fmt.sbprintf(&sb, ".[%q]", name) } else { fmt.sbprintf(&sb, "[%q]", name) }
+			if fc.opts.lang == .Sql && i == 0 {
+				if is_simple_ident(name) { strings.write_string(&sb, name) } else { fmt.sbprintf(&sb, "%q", name) }
+			} else if is_simple_ident(name) { fmt.sbprintf(&sb, ".%s", name) } else if fc.opts.lang == .Jq && i == 0 { fmt.sbprintf(&sb, ".[%q]", name) } else { fmt.sbprintf(&sb, "[%q]", name) }
 		case tape.Index:
 			if fc.opts.lang == .Jq && i == 0 { strings.write_byte(&sb, '.') }
 			fmt.sbprintf(&sb, "[%d]", int(s))
