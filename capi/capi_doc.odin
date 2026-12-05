@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:c"
 import "stury:engine"
 import "stury:lib/core/tape"
+import "stury:stury"
 
 // Document validation, building, inspection, writing, and cross-format conversion C ABI entry points.
 
@@ -21,9 +22,9 @@ stury_validate :: proc "c" (a: ^Arena, src: [^]u8, n: c.size_t, fmt_id: u32, bud
 	spec := engine.spec_of_id(id)
 	heap_alloc := runtime.default_allocator()
 	opts := tape.Options{budget = budget_from_c(budget), scratch = heap_alloc}
-	rerr := engine.validate(bytes, spec, opts, heap_alloc)
+	rerr := stury.validate(bytes, spec, opts, heap_alloc)
 	if rerr != nil {
-		return err_from_tape(a, rerr, bytes, engine.format_handle_of_id(id))
+		return err_from_tape(a, rerr, tape_error_src(bytes, id), engine.format_handle_of_id(id))
 	}
 	return err_ok()
 }
@@ -57,9 +58,9 @@ stury_build :: proc "c" (
 		budget  = budget_from_c(budget),
 		scratch = heap_alloc,
 	}
-	doc, rerr := engine.build(bytes, engine.spec_of_id(id), opts, heap_alloc)
+	doc, rerr := stury.build(bytes, engine.spec_of_id(id), opts, heap_alloc)
 	if rerr != nil {
-		return err_from_tape(a, rerr, bytes, engine.format_handle_of_id(id))
+		return err_from_tape(a, rerr, tape_error_src(bytes, id), engine.format_handle_of_id(id))
 	}
 	doc_ptr, aerr := new(tape.Document, heap_alloc)
 	if aerr != nil {
@@ -185,9 +186,9 @@ stury_convert :: proc "c" (
 		return err_static(.Invalid_Arg, "unknown target format id")
 	}
 	heap_alloc := runtime.default_allocator()
-	doc, rerr := engine.build(bytes, engine.spec_of_id(from_id), {budget = budget_from_c(budget), scratch = heap_alloc}, heap_alloc)
+	doc, rerr := stury.build(bytes, engine.spec_of_id(from_id), {budget = budget_from_c(budget), scratch = heap_alloc}, heap_alloc)
 	if rerr != nil {
-		return err_from_tape(a, rerr, bytes, engine.format_handle_of_id(from_id))
+		return err_from_tape(a, rerr, tape_error_src(bytes, from_id), engine.format_handle_of_id(from_id))
 	}
 	defer tape.destroy_document(&doc)
 

@@ -25,7 +25,6 @@ TOP_EDGES = {
     "capi": {"stury", "engine"},
 }
 CLI_ALLOWED_LIB = {
-    "lib/base/zstd",
     "lib/core/tape",
     "lib/query",
     "lib/schema/schema",

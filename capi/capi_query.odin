@@ -105,7 +105,7 @@ stury_schema_check :: proc "c" (
 		dups   = s.opts.dups,
 		budget = budget_from_c(budget) if budget != nil else s.opts.budget,
 	}
-	res := engine.check_schema(bytes, engine.spec_of_id(id), &s.plan, copts, nil, heap_alloc)
+	res := stury.check_schema(bytes, engine.spec_of_id(id), s, copts, nil, heap_alloc)
 	defer schema_check.result_destroy(&res)
 
 	if res.valid {
@@ -115,7 +115,7 @@ stury_schema_check :: proc "c" (
 		return err_ok()
 	}
 	if res.err.walk_err != nil {
-		return err_from_tape(a, res.err.walk_err, bytes, engine.format_handle_of_id(id))
+		return err_from_tape(a, res.err.walk_err, tape_error_src(bytes, id), engine.format_handle_of_id(id))
 	}
 	if res.err.kind == .No_Memory {
 		return err_static(.No_Memory, "out of memory")
@@ -244,10 +244,10 @@ err_from_query :: proc(
 	case .Stopped:
 		return err_static(.Stopped, "stopped by callback")
 	case .Read_Error:
-		return err_from_tape(a, read_err, bytes, engine.format_handle_of_id(id))
+		return err_from_tape(a, read_err, tape_error_src(bytes, id), engine.format_handle_of_id(id))
 	case .Exceeded:
 		if read_err != nil {
-			return err_from_tape(a, read_err, bytes, engine.format_handle_of_id(id))
+			return err_from_tape(a, read_err, tape_error_src(bytes, id), engine.format_handle_of_id(id))
 		}
 		return {code = .Budget, at = tape.NO_BYTE, message = arena_cstring(a, msg, "budget exceeded")}
 	case .No_Memory:

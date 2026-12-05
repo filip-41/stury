@@ -2,13 +2,10 @@ package cli
 
 import "base:runtime"
 import "core:bytes"
-import "core:compress"
-import "core:compress/deflate"
 import "core:fmt"
 import "core:io"
 import "core:os"
 import "stury:engine"
-import "stury:lib/base/zstd"
 import "stury:lib/core/tape"
 
 MMAP_MIN_BYTES :: 16 * 1024
@@ -636,106 +633,38 @@ read_path_or_stdin :: proc(path: string, allow_stdin: bool, stderr_w: io.Writer,
 }
 
 @(private = "file")
-compression_label :: proc "contextless" (k: engine.Compression_Kind) -> string {
-	switch k {
-	case .None:   return "none"
-	case .Gzip:   return "gzip"
-	case .Zstd:   return "zstd"
-	case .Zlib:   return "zlib"
-	case .Bzip2:  return "bzip2"
-	case .Xz:     return "xz"
-	case .Lz4:    return "lz4"
-	case .Brotli: return "brotli"
-	case .Lzma:   return "lzma"
-	case .Lzip:   return "lzip"
-	}
-	return "unknown"
-}
-
-@(private = "file")
-decompress_gzip_dyn :: proc(src: []u8, disp: string, max_memory: u64, stderr_w: io.Writer, alloc: runtime.Allocator) -> (buf: [dynamic]u8, ok: bool) {
-	buf = make([dynamic]u8, alloc)
-	copts: compress.Options
-	if max_memory > 0 {
-		lim := int(min(max_memory, u64(max(int))))
-		copts.max_output_size = lim
-		copts.max_memory = lim
-	}
-	derr := deflate.decompress_gzip_from_bytes(&buf, src, options = copts, allocator = alloc)
-	if derr != nil {
-		delete(buf)
-		if stderr_w.procedure != nil {
-			if ge, is_ge := derr.(compress.General_Error); is_ge && (ge == .Output_Too_Short || ge == .Memory_Limit_Exceeded) {
-				fmt.wprintf(stderr_w, "stury: error: %s: compressed input exceeds memory limit\n", disp)
-			} else if _, is_ae := derr.(runtime.Allocator_Error); is_ae {
-				fmt.wprintf(stderr_w, "stury: error: %s: out of memory decompressing gzip input\n", disp)
-			} else {
-				fmt.wprintf(stderr_w, "stury: error: %s: invalid gzip input (%v)\n", disp, derr)
-			}
-		}
-		return nil, false
-	}
-	return buf, true
-}
-
-@(private = "file")
-decompress_gzip_slice :: proc(src: []u8, disp: string, max_memory: u64, stderr_w: io.Writer, alloc: runtime.Allocator) -> (out: []u8, ok: bool) {
-	buf, dok := decompress_gzip_dyn(src, disp, max_memory, stderr_w, alloc)
-	if !dok {
-		return nil, false
-	}
-	shrink(&buf)
-	return buf[:], true
-}
-
-@(private = "file")
-decompress_zstd_dyn :: proc(src: []u8, disp: string, max_memory: u64, stderr_w: io.Writer, alloc: runtime.Allocator) -> (buf: [dynamic]u8, ok: bool) {
-	buf = make([dynamic]u8, alloc)
-	zopts := zstd.Options{
-		max_output_size = max_memory,
-		max_window_size = zstd.DEFAULT_MAX_WINDOW_SIZE,
-	}
-	zerr := zstd.decompress_into(&buf, src, zopts, alloc)
-	if zerr != .None {
-		delete(buf)
-		if stderr_w.procedure != nil {
-			if zerr == .Output_Limit_Exceeded || zerr == .Window_Too_Large {
-				fmt.wprintf(stderr_w, "stury: error: %s: compressed input exceeds memory limit\n", disp)
-			} else if zerr == .Out_Of_Memory {
-				fmt.wprintf(stderr_w, "stury: error: %s: out of memory decompressing zstd input\n", disp)
-			} else {
-				fmt.wprintf(stderr_w, "stury: error: %s: invalid zstd input (%v)\n", disp, zerr)
-			}
-		}
-		return nil, false
-	}
-	return buf, true
-}
-
-@(private = "file")
-decompress_zstd_slice :: proc(src: []u8, disp: string, max_memory: u64, stderr_w: io.Writer, alloc: runtime.Allocator) -> (out: []u8, ok: bool) {
-	buf, dok := decompress_zstd_dyn(src, disp, max_memory, stderr_w, alloc)
-	if !dok {
-		return nil, false
-	}
-	shrink(&buf)
-	return buf[:], true
-}
-
-@(private = "file")
 decompress_input_dyn :: proc(comp: engine.Compression_Kind, src: []u8, disp: string, max_memory: u64, stderr_w: io.Writer, alloc: runtime.Allocator) -> (buf: [dynamic]u8, ok: bool) {
-	if comp == .Zstd {
-		return decompress_zstd_dyn(src, disp, max_memory, stderr_w, alloc)
+	buf = make([dynamic]u8, alloc)
+	derr := engine.decompress_into(&buf, comp, src, {max_output = max_memory}, alloc)
+	if derr == .None {
+		return buf, true
 	}
-	return decompress_gzip_dyn(src, disp, max_memory, stderr_w, alloc)
+	delete(buf)
+	if stderr_w.procedure != nil {
+		cname := engine.compression_name(comp)
+		switch derr {
+		case .None:
+		case .Limit_Exceeded:
+			fmt.wprintf(stderr_w, "stury: error: %s: compressed input exceeds memory limit\n", disp)
+		case .Out_Of_Memory:
+			fmt.wprintf(stderr_w, "stury: error: %s: out of memory decompressing %s input\n", disp, cname)
+		case .Unsupported:
+			fmt.wprintf(stderr_w, "stury: error: %s: compressed input not supported (%s)\n", disp, cname)
+		case .Invalid:
+			fmt.wprintf(stderr_w, "stury: error: %s: invalid %s input\n", disp, cname)
+		}
+	}
+	return nil, false
 }
 
 @(private = "file")
 decompress_input_slice :: proc(comp: engine.Compression_Kind, src: []u8, disp: string, max_memory: u64, stderr_w: io.Writer, alloc: runtime.Allocator) -> (out: []u8, ok: bool) {
-	if comp == .Zstd {
-		return decompress_zstd_slice(src, disp, max_memory, stderr_w, alloc)
+	buf, dok := decompress_input_dyn(comp, src, disp, max_memory, stderr_w, alloc)
+	if !dok {
+		return nil, false
 	}
-	return decompress_gzip_slice(src, disp, max_memory, stderr_w, alloc)
+	shrink(&buf)
+	return buf[:], true
 }
 
 // Binary formats whose valid payloads can start with gzip (`1F 8B`) or zstd (`28 B5 2F FD`) bytes
@@ -766,7 +695,7 @@ byte_stream_decompress_if_needed :: proc(bs: ^Byte_Stream, disp: string, max_mem
 	}
 	if comp != .Gzip && comp != .Zstd {
 		if stderr_w.procedure != nil {
-			fmt.wprintf(stderr_w, "stury: error: %s: compressed input not supported (%s)\n", disp, compression_label(comp))
+			fmt.wprintf(stderr_w, "stury: error: %s: compressed input not supported (%s)\n", disp, engine.compression_name(comp))
 		}
 		return false, true
 	}
@@ -829,7 +758,7 @@ read_input_view :: proc(
 		disp := "<stdin>" if path == "-" else path
 		if comp != .Gzip && comp != .Zstd {
 			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: error: %s: compressed input not supported (%s)\n", disp, compression_label(comp))
+				fmt.wprintf(stderr_w, "stury: error: %s: compressed input not supported (%s)\n", disp, engine.compression_name(comp))
 			}
 			input_view_release(v)
 			v.data_err = true

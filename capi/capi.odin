@@ -298,6 +298,14 @@ err_static :: #force_inline proc "contextless" (code: Err_Code, msg: cstring, at
 }
 
 @(private)
+tape_error_src :: proc "contextless" (bytes: []u8, id: engine.Format_Id) -> []u8 {
+	if e, ok := engine.entry_of_id(id); ok && .Magic_Decomp_Collide not_in e.caps && engine.detect_compression(bytes) != .None {
+		return nil
+	}
+	return bytes
+}
+
+@(private)
 err_from_tape :: proc(a: ^Arena, e: tape.Error, src: []u8, fmt_handle: ^tape.Format) -> Err {
 	buf: [256]u8
 	msg := tape.error_message(buf[:], e, src, fmt_handle)

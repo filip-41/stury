@@ -168,13 +168,13 @@ patch_bytes_common :: proc(
 	if spec_a == nil {
 		return nil, tape.Error(tape.Bad_Option{spec_a_name})
 	}
-	doc_a, err_a := engine.build(src_a, spec_a, read_a, allocator)
+	doc_a, err_a := build(src_a, spec_a, read_a, allocator)
 	if err_a != nil {
 		return nil, err_a
 	}
 	defer tape.destroy_document(&doc_a)
 
-	doc_b, err_b := engine.build(src_b, eff_spec_b, read_b, allocator)
+	doc_b, err_b := build(src_b, eff_spec_b, read_b, allocator)
 	if err_b != nil {
 		return nil, err_b
 	}

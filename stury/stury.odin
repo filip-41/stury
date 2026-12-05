@@ -7,6 +7,7 @@ import "stury:lib/core/tape"
 import ops_css "stury:lib/ops/css"
 import ops_diff "stury:lib/ops/diff"
 import ops_edit "stury:lib/ops/edit"
+import ops_typed "stury:lib/ops/typed"
 import ops_write "stury:lib/ops/write"
 import "stury:lib/query"
 import schema_check "stury:lib/schema/check"
@@ -33,16 +34,133 @@ Write_Error :: ops_write.Error
 Overlay :: ops_edit.Overlay
 Edit_Error :: ops_edit.Error
 
-// Universal operations dispatched over `Spec`.
-validate :: engine.validate
-build :: engine.build
+@(private)
+decompress_tape_err :: proc "contextless" (err: engine.Decompress_Error) -> tape.Error {
+	switch err {
+	case .None:           return nil
+	case .Limit_Exceeded: return tape.Exceeded{at = 0, kind = .Memory}
+	case .Out_Of_Memory:  return runtime.Allocator_Error.Out_Of_Memory
+	case .Unsupported:    return tape.Bad_Option{"compression"}
+	case .Invalid:        return tape.Fault{at = 0, kind = .Bad_Char}
+	}
+	return tape.Fault{at = 0, kind = .Bad_Char}
+}
+
+@(private)
+maybe_decompress_input :: proc(src: []u8, spec: Spec, max_output: u64, allocator: runtime.Allocator) -> (out: []u8, owned: bool, err: tape.Error) {
+	dec, _, is_owned, derr := engine.maybe_decompress(src, spec, {max_output = max_output}, allocator)
+	if derr != .None {
+		return nil, false, decompress_tape_err(derr)
+	}
+	return dec, is_owned, nil
+}
+
+@(private = "file")
+adopt_decompressed_src :: proc(doc: ^Document, eff: []u8, owned: bool, allocator: runtime.Allocator) {
+	if !owned {
+		return
+	}
+	if len(eff) > 0 && .Owns_Src not_in doc.flags && raw_data(doc.src) == raw_data(eff) {
+		doc.flags -= {.Borrowed}
+		doc.flags += {.Owns_Src}
+	} else {
+		delete(eff, allocator)
+	}
+}
+
+// Universal operations dispatched over `Spec` (with transparent gzip/zstd decompression).
+@(require_results)
+validate :: proc(src: []u8, spec: Spec, opts := tape.Options{}, allocator := context.allocator) -> Error {
+	if opts.pieces != nil {
+		return engine.validate(src, spec, opts, allocator)
+	}
+	eff, owned, derr := maybe_decompress_input(src, spec, opts.budget.memory, allocator)
+	if derr != nil {
+		return derr
+	}
+	defer if owned { delete(eff, allocator) }
+	return engine.validate(eff, spec, opts, allocator)
+}
+
+@(require_results)
+build :: proc(src: []u8, spec: Spec, opts := tape.Options{}, allocator := context.allocator) -> (doc: Document, err: Error) {
+	if opts.pieces != nil {
+		return engine.build(src, spec, opts, allocator)
+	}
+	eff, owned, derr := maybe_decompress_input(src, spec, opts.budget.memory, allocator)
+	if derr != nil {
+		return {}, derr
+	}
+	doc, err = engine.build(eff, spec, opts, allocator)
+	if err != nil {
+		if owned { delete(eff, allocator) }
+		return {}, err
+	}
+	adopt_decompressed_src(&doc, eff, owned, allocator)
+	return doc, nil
+}
+
 find :: engine.find
-scan :: engine.scan
+
+@(require_results)
+scan :: proc(src: []u8, demand: ^tape.Demand, spec: Spec, read := tape.Read_Options{}, opts := tape.Options{}, allocator := context.allocator) -> (doc: Document, err: Error) {
+	if opts.pieces != nil {
+		return engine.scan(src, demand, spec, read, opts, allocator)
+	}
+	eff, owned, derr := maybe_decompress_input(src, spec, opts.budget.memory, allocator)
+	if derr != nil {
+		return {}, derr
+	}
+	doc, err = engine.scan(eff, demand, spec, read, opts, allocator)
+	if err != nil {
+		if owned { delete(eff, allocator) }
+		return {}, err
+	}
+	adopt_decompressed_src(&doc, eff, owned, allocator)
+	return doc, nil
+}
+
 write :: proc {
 	engine.write,
 	engine.write_to,
 }
-unmarshal :: engine.unmarshal
+
+@(require_results)
+unmarshal :: proc(
+	src: []u8,
+	target: ^$T,
+	spec: Spec,
+	read := ops_typed.Unmarshal_Options{},
+	opts := tape.Options{},
+	allocator := context.allocator,
+) -> Error {
+	if opts.pieces != nil {
+		return engine.unmarshal(src, target, spec, read, opts, allocator)
+	}
+	eff, owned, derr := maybe_decompress_input(src, spec, opts.budget.memory, allocator)
+	if derr != nil {
+		return derr
+	}
+	defer if owned { delete(eff, allocator) }
+	if owned && read.borrow_strings {
+		return tape.Bad_Option{"borrow_strings"}
+	}
+	err := engine.unmarshal(eff, target, spec, read, opts, allocator)
+	if err != nil && owned && read.path != nil && len(eff) > 0 {
+		eff_lo := uintptr(raw_data(eff))
+		eff_hi := eff_lo + uintptr(len(eff))
+		for &step in read.path^ {
+			if nm, is_name := step.(tape.Name); is_name && len(nm) > 0 {
+				p := uintptr(raw_data(string(nm)))
+				if p >= eff_lo && p < eff_hi {
+					step = tape.Name("")
+				}
+			}
+		}
+	}
+	return err
+}
+
 marshal :: proc {
 	engine.marshal,
 	engine.marshal_to,
@@ -50,9 +168,32 @@ marshal :: proc {
 write_table :: engine.write_table
 write_markdown :: engine.write_markdown
 diff :: proc {
-	engine.diff_bytes,
+	diff_bytes_auto,
 	engine.diff_documents,
 }
+
+@(private = "file", require_results)
+diff_bytes_auto :: proc(
+	src_a: []u8,
+	spec_a: Spec,
+	src_b: []u8,
+	spec_b: Spec,
+	read_a := tape.Options{},
+	read_b := tape.Options{},
+	opts := ops_diff.Options{},
+	allocator := context.allocator,
+) -> (res: ops_diff.Result, err: Diff_Error) {
+	doc_a, err_a := build(src_a, spec_a, read_a, allocator)
+	if err_a != nil { return {}, err_a }
+	defer tape.destroy_document(&doc_a)
+	doc_b, err_b := build(src_b, spec_b, read_b, allocator)
+	if err_b != nil { return {}, err_b }
+	defer tape.destroy_document(&doc_b)
+	dres, derr := engine.diff_documents(&doc_a, &doc_b, opts, allocator)
+	if derr != nil { return {}, derr }
+	return dres, nil
+}
+
 commit :: engine.edit_commit
 commit_document :: engine.edit_commit_document
 reconcile_edit_document :: engine.reconcile_edit_document
@@ -60,7 +201,7 @@ namespace :: tape.namespace
 
 // Streaming schema validation accepting `^schema_check.Plan` or compiled `^schema.Compiled`.
 check_schema :: proc {
-	engine.check_schema,
+	check_schema_plan,
 	check_schema_compiled,
 }
 
@@ -68,6 +209,32 @@ check_schema :: proc {
 check_document :: proc {
 	engine.check_document,
 	check_document_compiled,
+}
+
+@(private = "file", require_results)
+check_schema_plan :: proc(
+	src: []u8,
+	spec: Spec,
+	plan: ^schema_check.Plan,
+	opts := schema_check.Options{},
+	sink: ^schema_check.Sink = nil,
+	allocator := context.allocator,
+	dsv_opts := tape.Dsv_Options{},
+	yaml_opts := tape.Yaml_Options{},
+	xml_opts := tape.Xml_Options{},
+) -> schema_check.Result {
+	eff, _, owned, derr := engine.maybe_decompress(src, spec, {max_output = opts.budget.memory}, allocator)
+	if derr != .None {
+		switch derr {
+		case .None:
+		case .Limit_Exceeded: return {valid = false, err = {kind = .Exceeded, expected = "memory"}}
+		case .Out_Of_Memory:  return {valid = false, err = {kind = .No_Memory}}
+		case .Unsupported:    return {valid = false, err = {kind = .Bad_Option, keyword = "compression"}}
+		case .Invalid:        return {valid = false, err = {kind = .Walk, walk_err = tape.Fault{at = 0, kind = .Bad_Char}}}
+		}
+	}
+	defer if owned { delete(eff, allocator) }
+	return engine.check_schema(eff, spec, plan, opts, sink, allocator, dsv_opts, yaml_opts, xml_opts)
 }
 
 @(private = "file", require_results)
@@ -85,7 +252,7 @@ check_schema_compiled :: proc(
 	if compiled == nil {
 		return {valid = false, err = {kind = .Bad_Option, keyword = "schema"}}
 	}
-	return engine.check_schema(src, spec, &compiled.plan, opts, sink, allocator, dsv_opts, yaml_opts, xml_opts)
+	return check_schema_plan(src, spec, &compiled.plan, opts, sink, allocator, dsv_opts, yaml_opts, xml_opts)
 }
 
 @(private = "file", require_results)

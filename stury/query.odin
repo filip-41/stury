@@ -509,8 +509,14 @@ jq_run :: proc(
 	}
 
 	merged_budget := merge_budget(opts.read.budget, opts.budget)
+	eff_src, _, owned_src, derr := engine.maybe_decompress(src, spec, {max_output = merged_budget.memory}, allocator)
+	if derr != .None {
+		res.err, res.read_err = decompress_query_err(derr)
+		return res
+	}
+	defer if owned_src { delete(eff_src, allocator) }
 	serial_eval := merged_budget.memory > 0 || merged_budget.steps > 0
-	eff_read, dec := query_route(&prog.plan.contract, spec, opts.framing, opts.read, opts.budget, len(src), disable_direct_extra = opts.cancel != nil, serial_eval_ctx = serial_eval, disable_spine_parallel = true)
+	eff_read, dec := query_route(&prog.plan.contract, spec, opts.framing, opts.read, opts.budget, len(eff_src), disable_direct_extra = opts.cancel != nil, serial_eval_ctx = serial_eval, disable_spine_parallel = true)
 
 	st := Jq_Eval_State {
 		base           = {budget = eff_read.budget, alloc = allocator, buf = make([dynamic]u8, 0, 256, allocator)},
@@ -527,7 +533,7 @@ jq_run :: proc(
 	}
 
 	wh := engine.Worker_Hooks{init = jq_worker_init, fini = jq_worker_fini} if !serial_eval else engine.Worker_Hooks{}
-	eres := engine.execute(&prog.plan.contract, &dec, src, {
+	eres := engine.execute(&prog.plan.contract, &dec, eff_src, {
 		eval                 = jq_eval_doc_cb,
 		eval_ctx             = rawptr(&st),
 		workers              = wh,
@@ -672,8 +678,14 @@ jsonpath_eval :: proc(
 
 	// Direct projection does not compute RFC 9535 normalized paths or enforce evaluator step/heap budgets.
 	merged_budget := merge_budget(opts.read.budget, opts.budget)
+	eff_src, _, owned_src, derr := engine.maybe_decompress(src, spec, {max_output = merged_budget.memory}, allocator)
+	if derr != .None {
+		res.err, res.read_err = decompress_query_err(derr)
+		return res
+	}
+	defer if owned_src { delete(eff_src, allocator) }
 	serial_eval := opts.want_paths || merged_budget.memory > 0 || merged_budget.steps > 0
-	eff_read, dec := query_route(&prog.plan, spec, opts.framing, opts.read, opts.budget, len(src), disable_direct_extra = opts.want_paths, serial_eval_ctx = serial_eval, disable_spine_parallel = true)
+	eff_read, dec := query_route(&prog.plan, spec, opts.framing, opts.read, opts.budget, len(eff_src), disable_direct_extra = opts.want_paths, serial_eval_ctx = serial_eval, disable_spine_parallel = true)
 
 	st := Jsonpath_Eval_State {
 		base           = {budget = eff_read.budget, alloc = allocator, buf = make([dynamic]u8, 0, 256, allocator)},
@@ -691,7 +703,7 @@ jsonpath_eval :: proc(
 	}
 
 	wh := engine.Worker_Hooks{init = jsonpath_worker_init, fini = jsonpath_worker_fini} if !serial_eval else engine.Worker_Hooks{}
-	eres := engine.execute(&prog.plan, &dec, src, {
+	eres := engine.execute(&prog.plan, &dec, eff_src, {
 		eval                 = jsonpath_eval_doc_cb,
 		eval_ctx             = rawptr(&st),
 		workers              = wh,
@@ -999,8 +1011,14 @@ sql_eval :: proc(
 	}
 
 	merged_budget := merge_budget(opts.read.budget, opts.budget)
+	eff_src, _, owned_src, derr := engine.maybe_decompress(src, spec, {max_output = merged_budget.memory}, allocator)
+	if derr != .None {
+		res.err, res.read_err = decompress_query_err(derr)
+		return res
+	}
+	defer if owned_src { delete(eff_src, allocator) }
 	serial_eval := prog.exec_mode == .Pipeline || has_aux || opts.embed_host != nil || merged_budget.memory > 0 || merged_budget.steps > 0
-	eff_read, dec := query_route(plan, spec, opts.framing, opts.read, opts.budget, len(src), disable_direct_extra = opts.cancel != nil, has_pred_cb = true, serial_eval_ctx = serial_eval)
+	eff_read, dec := query_route(plan, spec, opts.framing, opts.read, opts.budget, len(eff_src), disable_direct_extra = opts.cancel != nil, has_pred_cb = true, serial_eval_ctx = serial_eval)
 
 	st := Sql_Eval_State{
 		base           = {budget = eff_read.budget, alloc = allocator, buf = make([dynamic]u8, 0, 256, allocator)},
@@ -1024,7 +1042,7 @@ sql_eval :: proc(
 	}
 
 	wh := engine.Worker_Hooks{init = sql_worker_init, fini = sql_worker_fini} if !serial_eval else engine.Worker_Hooks{}
-	eres := engine.execute(plan, &dec, src, {
+	eres := engine.execute(plan, &dec, eff_src, {
 		eval                 = sql_eval_doc_cb,
 		eval_ctx             = rawptr(&st),
 		eval_each            = sql_eval_each_cb,
@@ -1080,6 +1098,18 @@ sql_eval :: proc(
 		delete(st.err_msg, allocator)
 	}
 	return res
+}
+
+@(private = "file")
+decompress_query_err :: proc "contextless" (err: engine.Decompress_Error) -> (qerr: Query_Error, rerr: tape.Error) {
+	switch err {
+	case .None:           return .None, nil
+	case .Limit_Exceeded: return .Exceeded, tape.Exceeded{at = 0, kind = .Memory}
+	case .Out_Of_Memory:  return .No_Memory, runtime.Allocator_Error.Out_Of_Memory
+	case .Unsupported:    return .Bad_Option, tape.Bad_Option{"compression"}
+	case .Invalid:        return .Read_Error, tape.Fault{at = 0, kind = .Bad_Char}
+	}
+	return .Read_Error, tape.Fault{at = 0, kind = .Bad_Char}
 }
 
 @(private = "file")

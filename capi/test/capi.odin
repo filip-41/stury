@@ -1,7 +1,10 @@
 package capi_test
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:c"
+import "core:encoding/endian"
+import "core:hash"
 import "core:strings"
 import "core:testing"
 import "core:thread"
@@ -903,4 +906,135 @@ capi_concurrent_shared_handles_across_four_threads :: proc(t: ^testing.T) {
 		total_failures += ctxs[i].failures
 	}
 	testing.expect_value(t, total_failures, 0)
+}
+
+@(private = "file")
+capi_make_gzip :: proc(raw: []u8, alloc := context.allocator) -> []u8 {
+	out := make([dynamic]u8, 0, len(raw) + 32, alloc)
+	append(&out, 0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff)
+	pos := 0
+	for {
+		rem := len(raw) - pos
+		chunk := min(rem, 65535)
+		is_last := pos + chunk == len(raw)
+		append(&out, u8(1 if is_last else 0))
+		len16 := u16(chunk)
+		hdr: [4]u8
+		endian.unchecked_put_u16le(hdr[0:2], len16)
+		endian.unchecked_put_u16le(hdr[2:4], ~len16)
+		append(&out, ..hdr[:])
+		if chunk > 0 { append(&out, ..raw[pos:pos + chunk]) }
+		pos += chunk
+		if is_last { break }
+	}
+	trl: [8]u8
+	endian.unchecked_put_u32le(trl[0:4], hash.crc32(raw))
+	endian.unchecked_put_u32le(trl[4:8], u32(len(raw)))
+	append(&out, ..trl[:])
+	return out[:]
+}
+
+@(private = "file")
+capi_make_zstd :: proc(raw: []u8, alloc := context.allocator) -> []u8 {
+	out := make([dynamic]u8, alloc)
+	append(&out, 0x28, 0xB5, 0x2F, 0xFD, 0xA0)
+	fcs: [4]u8
+	intrinsics.unaligned_store((^u32le)(&fcs[0]), u32le(u32(len(raw))))
+	append(&out, ..fcs[:])
+	bh := u32(1) | (u32(len(raw)) << 3)
+	append(&out, u8(bh & 0xFF), u8((bh >> 8) & 0xFF), u8((bh >> 16) & 0xFF))
+	append(&out, ..raw)
+	return out[:]
+}
+
+@(test)
+capi_transparent_gzip_and_zstd_decompression :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	a := capi.stury_arena_new()
+	testing.expect(t, a != nil)
+	defer capi.stury_arena_free(a)
+
+	plain := `{"name":"bob","n":7}`
+	gz := capi_make_gzip(transmute([]u8)plain)
+	defer delete(gz)
+	zs := capi_make_zstd(transmute([]u8)plain)
+	defer delete(zs)
+
+	sp, sn := c_slice(`{"type":"object","required":["name","n"],"properties":{"name":{"type":"string"},"n":{"type":"integer"}}}`)
+	schema: ^schema_pkg.Compiled
+	testing.expect_value(t, capi.stury_schema_compile(a, sp, sn, &schema).code, capi.Err_Code.Ok)
+	defer capi.stury_schema_free(schema)
+
+	jqp: ^stury.Jq_Program
+	jp_src, jp_n := c_slice(`.name`)
+	testing.expect_value(t, capi.stury_jq_compile(a, jp_src, jp_n, &jqp).code, capi.Err_Code.Ok)
+	defer capi.stury_jq_free(jqp)
+
+	jpp: ^stury.Jsonpath_Program
+	path_src, path_n := c_slice(`$.n`)
+	testing.expect_value(t, capi.stury_jsonpath_compile(a, path_src, path_n, &jpp).code, capi.Err_Code.Ok)
+	defer capi.stury_jsonpath_free(jpp)
+
+	Cap :: struct {
+		sb: strings.Builder,
+	}
+	jq_cb :: proc "c" (ctx: rawptr, b: [^]u8, n: c.size_t) -> bool {
+		context = runtime.default_context()
+		strings.write_bytes(&(^Cap)(ctx).sb, b[:n])
+		return true
+	}
+	jp_cb :: proc "c" (ctx: rawptr, b: [^]u8, n: c.size_t, _: [^]u8, _: c.size_t) -> bool {
+		context = runtime.default_context()
+		strings.write_bytes(&(^Cap)(ctx).sb, b[:n])
+		return true
+	}
+
+	payloads := [2][]u8{gz, zs}
+	for data in payloads {
+		p := raw_data(data)
+		n := c.size_t(len(data))
+
+		testing.expect_value(t, capi.stury_validate(a, p, n, capi.STURY_FORMAT_JSON, nil).code, capi.Err_Code.Ok)
+
+		doc: ^tape.Document
+		testing.expect_value(t, capi.stury_build(a, p, n, capi.STURY_FORMAT_JSON, nil, &doc).code, capi.Err_Code.Ok)
+		testing.expect(t, doc != nil && capi.stury_doc_node_count(doc) > 0)
+		capi.stury_doc_free(doc)
+
+		out: [^]u8
+		out_len: c.size_t
+		testing.expect_value(t, capi.stury_convert(a, p, n, capi.STURY_FORMAT_JSON, capi.STURY_FORMAT_YAML, nil, &out, &out_len, nil).code, capi.Err_Code.Ok)
+		testing.expect(t, strings.contains(string(out[:out_len]), "bob"))
+
+		valid := false
+		testing.expect_value(t, capi.stury_schema_check(a, schema, p, n, capi.STURY_FORMAT_JSON, nil, &valid).code, capi.Err_Code.Ok)
+		testing.expect(t, valid)
+
+		c1 := Cap{sb = strings.builder_make()}
+		defer strings.builder_destroy(&c1.sb)
+		testing.expect_value(t, capi.stury_jq_eval(a, jqp, p, n, capi.STURY_FORMAT_JSON, nil, jq_cb, &c1).code, capi.Err_Code.Ok)
+		testing.expect_value(t, strings.to_string(c1.sb), `"bob"`)
+
+		c2 := Cap{sb = strings.builder_make()}
+		defer strings.builder_destroy(&c2.sb)
+		testing.expect_value(t, capi.stury_jsonpath_eval(a, jpp, p, n, capi.STURY_FORMAT_JSON, nil, false, jp_cb, &c2).code, capi.Err_Code.Ok)
+		testing.expect_value(t, strings.to_string(c2.sb), "7")
+
+		// Budget limit enforced on decompression.
+		tight := capi.Budget{memory = 8}
+		testing.expect_value(t, capi.stury_validate(a, p, n, capi.STURY_FORMAT_JSON, &tight).code, capi.Err_Code.Budget)
+		testing.expect_value(t, capi.stury_jq_eval(a, jqp, p, n, capi.STURY_FORMAT_JSON, &tight, jq_cb, &c1).code, capi.Err_Code.Budget)
+	}
+
+	// Corrupt compressed input and compressed invalid JSON report syntax errors cleanly without corrupt snippets.
+	bad_gz := capi_make_gzip(transmute([]u8)string(`{"bad":`))
+	defer delete(bad_gz)
+	ebad := capi.stury_jq_eval(a, jqp, raw_data(bad_gz), c.size_t(len(bad_gz)), capi.STURY_FORMAT_JSON, nil, jq_cb, nil)
+	testing.expect_value(t, ebad.code, capi.Err_Code.Syntax)
+	testing.expect(t, ebad.message != nil)
+
+	trunc_gz := gz[:len(gz) - 3]
+	etrunc := capi.stury_validate(a, raw_data(trunc_gz), c.size_t(len(trunc_gz)), capi.STURY_FORMAT_JSON, nil)
+	testing.expect_value(t, etrunc.code, capi.Err_Code.Syntax)
 }
