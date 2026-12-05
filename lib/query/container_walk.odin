@@ -297,8 +297,13 @@ token_text_value :: proc(h: ^Heap, d: ^Doc_Block, t: tape.Token, attach_doc := f
 		return NULL, fail(h, .Parse, .To_Text)
 	}
 	if raw_data(s) != p {
+		if tape.aliases_buf(s, p[:room]) {
+			copy(p[:len(s)], s)
+			v.n = u32(len(s))
+			return v, .Ok
+		}
 		release(h, v)
-		return copy_text_maybe_doc(h, d, origin, s, attach_doc)
+		return copy_text_maybe_doc(h, d, origin, s if len(s) > 0 else "", attach_doc)
 	}
 	v.n = u32(len(s))
 	return v, .Ok

@@ -140,7 +140,7 @@ decode_text_alloc :: #force_no_inline proc(doc: ^Document, t: Token, min_room: i
 	}
 	if !aliases_buf(decoded, mem_buf) {
 		delete(mem_buf, allocator)
-		return decoded, nil, .Ok
+		return decoded if len(decoded) > 0 else "", nil, .Ok
 	}
 	return decoded, mem_buf, .Ok
 }

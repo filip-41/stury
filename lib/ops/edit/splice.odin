@@ -863,7 +863,7 @@ collect_base_facts :: proc(doc: ^tape.Document, node: tape.Node_Index, kind: tap
 HEX_DIGITS := "0123456789abcdef"
 
 // Appends a quoted escaped string (JSON or TOML basic string) to `out`.
-append_quoted_escaped :: proc(out: ^[dynamic]u8, s: string, quote: u8, escape_del := false) -> runtime.Allocator_Error {
+append_quoted_escaped :: proc(out: ^[dynamic]u8, s: string, quote: u8, escape_del := true) -> runtime.Allocator_Error {
 	reserve(out, len(out) + len(s) + 2) or_return
 	append(out, quote) or_return
 	bytes := transmute([]u8)s
