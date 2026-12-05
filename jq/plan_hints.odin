@@ -99,13 +99,20 @@ used_globals_of :: proc(prog: ^Program, allocator := context.allocator) -> []boo
 	}
 	used := make([]bool, len(prog.globals), allocator)
 	visit :: proc(ctx: rawptr, n: ^Node) -> bool {
-		u := (^[]bool)(ctx)^
-		if n.kind == .Var && n.ref.kind == .Global && int(n.ref.slot) < len(u) {
-			u[n.ref.slot] = true
+		c := (^struct { prog: ^Program, used: []bool })(ctx)
+		if n.kind == .Var && n.ref.kind == .Global && int(n.ref.slot) < len(c.used) {
+			c.used[n.ref.slot] = true
+		} else if n.kind == .Call && n.builtin != nil && n.builtin.op == .Embed && int(n.slots) < len(c.prog.embeds) {
+			for b in c.prog.embeds[n.slots].bindings {
+				if b.ref.kind == .Global && int(b.ref.slot) < len(c.used) {
+					c.used[b.ref.slot] = true
+				}
+			}
 		}
 		return true
 	}
-	walk_reachable(prog, allocator, &used, visit)
+	vctx := struct { prog: ^Program, used: []bool }{prog = prog, used = used}
+	walk_reachable(prog, allocator, &vctx, visit)
 	return used
 }
 
@@ -117,6 +124,14 @@ collect_ext_reachable :: proc(a: ^Analyzer) {
 			if ext_i := an.global_to_ext[n.ref.slot]; ext_i >= 0 {
 				an.ext_reachable[ext_i], an.has_reachable_ext = true, true
 			}
+		} else if n.kind == .Call && n.builtin != nil && n.builtin.op == .Embed && int(n.slots) < len(an.prog.embeds) {
+			for b in an.prog.embeds[n.slots].bindings {
+				if b.ref.kind == .Global && int(b.ref.slot) < len(an.global_to_ext) {
+					if ext_i := an.global_to_ext[b.ref.slot]; ext_i >= 0 {
+						an.ext_reachable[ext_i], an.has_reachable_ext = true, true
+					}
+				}
+			}
 		}
 		return true
 	}
@@ -125,22 +140,28 @@ collect_ext_reachable :: proc(a: ^Analyzer) {
 
 @(private)
 needs_facts :: proc(prog: ^Program, alloc: runtime.Allocator) -> bool {
-	found := false
+	Ctx :: struct { prog: ^Program, found: bool }
+	vctx := Ctx{prog = prog}
 	visit :: proc(ctx: rawptr, n: ^Node) -> bool {
+		c := (^Ctx)(ctx)
 		if n.kind == .Index && n.b.kind == .Literal {
 			if _, _, is_fact := query.fact_step_literal(n.b.value); is_fact {
-				(^bool)(ctx)^ = true
+				c.found = true
 				return false
 			}
 		}
 		if n.kind == .Call && n.builtin != nil && (n.builtin.op == .Css || n.builtin.fn == v_fact_step || n.builtin.fn == v_attribute_step) {
-			(^bool)(ctx)^ = true
+			c.found = true
+			return false
+		}
+		if n.kind == .Call && n.builtin != nil && n.builtin.op == .Embed && int(n.slots) < len(c.prog.embeds) && c.prog.embeds[n.slots].prog.uses_facts {
+			c.found = true
 			return false
 		}
 		return true
 	}
-	walk_reachable(prog, alloc, &found, visit)
-	return found
+	walk_reachable(prog, alloc, &vctx, visit)
+	return vctx.found
 }
 
 // ---- Plan Hints extraction
@@ -311,7 +332,7 @@ mk_plan_node :: proc(a: ^Analyzer, owned: ^[dynamic]^Node, val: Node, allocator:
 	return x
 }
 
-@(private = "file")
+@(private)
 split_iterate_prefix :: proc(a: ^Analyzer, n: ^Node, steps: ^[dynamic]tape.Step, owned: ^[dynamic]^Node, allocator: runtime.Allocator) -> (each: ^Node, borrowed, ok: bool) {
 	at := len(steps)
 	stages := make([dynamic]^Node, 0, 4, a.scratch)

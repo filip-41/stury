@@ -259,7 +259,7 @@ step_emit :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 			query.release(h, vp)
 		}
 		r.v = query.ABSENT
-	case .Label, .Out, .Comma, .Iter, .Range, .Cut, .Gen, .Css, .Args, .Origin:
+	case .Label, .Out, .Comma, .Iter, .Range, .Cut, .Gen, .Css, .Embed, .Args, .Origin:
 		// These frames give their outputs straight to `k`: none is a `k` itself.
 		r.k = f.k
 	case .Limit:
@@ -451,6 +451,15 @@ step_ret :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 			steps^ -= 1
 		}
 		resume_css(m, r, (^Css_Frame)(f))
+	case .Embed:
+		if sig == .Go {
+			if steps^ == 0 && !step_refill(m, steps) {
+				over_budget(m, r)
+				return
+			}
+			steps^ -= 1
+		}
+		resume_embed(m, r, (^Embed_Frame)(f))
 	case .Cut:
 		c := (^Input_Frame)(f)
 		target := c.owner
@@ -525,6 +534,8 @@ drop_frame :: proc(m: ^Machine, f: ^Frame) {
 		drop_destruct(m, (^Destruct_Frame)(f))
 	case .Css:
 		drop_css(m, (^Css_Frame)(f))
+	case .Embed:
+		drop_embed(m, (^Embed_Frame)(f))
 	case .Origin:
 		of := (^Origin_Frame)(f)
 		query.release(h, of.prev)

@@ -14,9 +14,7 @@ MIN_UTC_FRAC :: i64(145_224_192) // min(i64) - MIN_UTC_SEC * 1e9
 MAX_UTC_SEC :: i64(9_223_372_036) // floor(max(i64) / 1e9), 2262-04-11T23:47:16Z
 @(private = "file")
 MAX_UTC_FRAC :: i64(854_775_807) // max(i64) - MAX_UTC_SEC * 1e9
-@(private = "file")
 MIN_YEAR0_SEC :: i64(-62_167_219_200) // 0000-01-01T00:00:00Z
-@(private = "file")
 MAX_YEAR9999_SEC :: i64(253_402_300_799) // 9999-12-31T23:59:59Z
 @(private = "file")
 RFC3339_UTC_MAX :: 30 // `YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ`
@@ -39,6 +37,15 @@ Date_Time :: struct {
 is_date_time :: proc "contextless" (s: string) -> bool {
 	_, ok := parse_date_time(s, false, false, false)
 	return ok
+}
+
+// Parses an RFC 3339 `full-date` (`YYYY-MM-DD`), validating calendar month lengths and leap years.
+@(require_results)
+parse_date_only :: proc "contextless" (s: string) -> (year, month, day: int, ok: bool) {
+	if len(s) != 10 {
+		return 0, 0, 0, false
+	}
+	return parse_full_date(s)
 }
 
 // Whether `s` is an RFC 3339 `full-date`.
@@ -497,7 +504,7 @@ digits4 :: #force_inline proc "contextless" (a, b, c, d: u8) -> (int, bool) {
 
 // Days since 1970-01-01 in the proleptic Gregorian calendar (Howard Hinnant's `days_from_civil`), shifted by +400
 // years so `year` in `0..=9999` stays strictly positive for unsigned division.
-@(private = "file", require_results)
+@(require_results)
 days_from_civil :: #force_inline proc "contextless" (year, month, day: int) -> i64 {
 	y := u32(year) + (399 if month <= 2 else 400)
 	era := y / 400
@@ -510,7 +517,7 @@ days_from_civil :: #force_inline proc "contextless" (year, month, day: int) -> i
 
 // Proleptic Gregorian `(year, month, day)` from `days0` days since `0000-01-01` (Howard Hinnant's `civil_from_days`,
 // shifted by +400 years so `year` in `0..=9999` stays strictly positive for unsigned division).
-@(private = "file", require_results)
+@(require_results)
 civil_from_days0 :: #force_inline proc "contextless" (days0: u32) -> (year, month, day: u32) {
 	z := days0 + 146037
 	era := z / 146097

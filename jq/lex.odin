@@ -151,6 +151,11 @@ lex_token :: proc(p: ^Parser) -> (Sym, Sem) {
 	case c == ')' || c == ']' || c == '}':
 		p.pos += 1
 		return close_bracket(p, c), {}
+	case c == '~' && ident_start(next):
+		p.pos += 1
+		_ = take_ident(p)
+		p.unit.has_tilde = true
+		return .Ident, {text = s[start:p.pos]}
 	}
 	for op in OPERATORS {
 		if strings.has_prefix(s[start:], op.text) {

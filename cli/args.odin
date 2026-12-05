@@ -68,6 +68,7 @@ Options :: struct {
 	command:           Command,
 	schema_verb:       Schema_Verb,
 	jsonpath:          bool,
+	sql:               bool,
 	compact:           bool,
 	indent_set:        bool,
 	tab:               bool,
@@ -382,6 +383,12 @@ validate_options :: proc(o: ^Options) -> string {
 		{is_diff && o.diff_json && is_ci_report(o.report), "--json cannot be combined with --report json, sarif, github, gitlab, or junit"},
 		{o.report_set && is_diff && o.compat != .None && !((cmd == .Schema && sv == .Diff) || o.diff_shape || (o.old_schema != "" && o.new_schema != "") || ((o.schema_file != "" || o.schema_flag_set) && len(o.files) == 2 && o.old_schema == "" && o.new_schema == "")), "--report on diff --compat requires two schemas (--schema, --old-schema/--new-schema, --shape, or schema diff)"},
 		{o.jsonpath && cmd != .Run && !(is_check && has_cf), "--jsonpath can only be used with query execution or check --filter"},
+		{o.sql && cmd != .Run && !(is_check && has_cf), "--sql can only be used with query execution or check --filter"},
+		{o.sql && o.jsonpath, "--sql and --jsonpath are mutually exclusive"},
+		{o.sql && (o.stream || o.stream_errors), "--sql cannot be combined with --stream"},
+		{o.sql && o.slurp, "--sql cannot be combined with --slurp"},
+		{o.sql && o.raw_input, "--sql cannot be combined with --raw-input"},
+		{o.sql && o.each, "--sql cannot be combined with --each"},
 		{len(o.with_sources) > 0 && cmd != .Run, "--with can only be used with query execution"},
 		{len(o.with_sources) > 0 && o.jsonpath, "--with cannot be combined with --jsonpath"},
 		{len(o.with_sources) > 0 && (o.stream || o.stream_errors), "--with cannot be combined with --stream"},
@@ -549,11 +556,11 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 
 @(private)
 HELP_MAIN :: "stury - JSON, JSONC, JSON5, TOML, XML, CSV/TSV, CBOR, YAML, HTML and MessagePack processor [version " + VERSION + "]\n" +
-`Usage:  stury [options] <jq filter> [file...] | stury --jsonpath [options] <jsonpath> [file...]
+`Usage:  stury [options] <jq filter> [file...] | stury --sql [options] <sql> [file...] | stury --jsonpath [options] <jsonpath> [file...]
         stury check|fmt|edit|diff|schema|completions [options] ...
 Options: -n -R -s -c -r -j --raw-output0 -a -S -C -M -b --unbuffered --tab --indent N -e -f -L dir
          --arg k v --argjson k v --rawfile k f --slurpfile k f --with k=[fmt:]f
-         --args --jsonargs --jsonpath/--path --seq --stream --stream-errors --follow --each --no-filename
+         --args --jsonargs --jsonpath/--path --sql --seq --stream --stream-errors --follow --each --no-filename
          -g/--glob pat --files-from f --no-ignore
          --from/--in fmt --to/--out fmt --xml-arrays auto|always|schema --unread-entities
          --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
@@ -568,8 +575,8 @@ Note: --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and 
 
 @(private = "file")
 HELP_CHECK :: `Usage: stury check [options] [file...]
-       stury check --filter <expr> [--jsonpath] --schema <file> [options]
-Options: --filter expr --jsonpath/--path -f -n -s -R -L dir --arg k v --argjson k v
+       stury check --filter <expr> [--jsonpath|--sql] --schema <file> [options]
+Options: --filter expr --jsonpath/--path --sql -f -n -s -R -L dir --arg k v --argjson k v
          --from/--in fmt --seq -g/--glob pat --files-from f --no-ignore
          --xml-arrays auto|always|schema --unread-entities
          --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
@@ -656,8 +663,8 @@ Options: --package name --from/--in fmt
 
 @(private = "file")
 HELP_SCHEMA_CHECK :: `Usage: stury schema check [options] [file...]
-       stury schema check --filter <expr> [--jsonpath] --schema <file> [options]
-Options: --filter expr --jsonpath/--path -f -n -s -R -L dir --arg k v --argjson k v
+       stury schema check --filter <expr> [--jsonpath|--sql] --schema <file> [options]
+Options: --filter expr --jsonpath/--path --sql -f -n -s -R -L dir --arg k v --argjson k v
          --from/--in fmt --seq -g/--glob pat --files-from f --no-ignore
          --xml-arrays auto|always|schema --unread-entities
          --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N

@@ -120,6 +120,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"jsonargs",        "",  "Remaining arguments as JSON array", .None, {.Root}, false},
 	{"jsonpath",        "",  "Evaluate filter as RFC 9535 JSONPath", .None, {.Root, .Check}, false},
 	{"path",            "",  "Alias for --jsonpath", .None, {.Root, .Check}, false},
+	{"sql",             "",  "Evaluate filter as stateless SQL", .None, {.Root, .Check}, false},
 	{"exit-status",     "e", "Set exit status based on last output", .None, {.Root, .Edit}, false},
 	{"stream",          "",  "Parse input in streaming mode", .None, {.Root}, false},
 	{"stream-errors",   "",  "Parse input in streaming mode with error events", .None, {.Root}, false},

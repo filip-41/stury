@@ -82,7 +82,7 @@ main :: proc() {
 
 | Package | Role |
 | --- | --- |
-| `stury:stury` | Unified facade over all formats: `validate`, `build`, `find`, `scan`, `write`, `format`, `unmarshal`, `marshal`, `diff`, `commit`, `check_schema`, `comments`, `attributes`, `namespace`, `css`, `write_table`, `write_markdown`, `jq_run`, `jsonpath_eval` |
+| `stury:stury` | Unified facade over all formats: `validate`, `build`, `find`, `scan`, `write`, `format`, `unmarshal`, `marshal`, `diff`, `commit`, `check_schema`, `comments`, `attributes`, `namespace`, `css`, `write_table`, `write_markdown`, `jq_run`, `jsonpath_eval`, `sql_eval`, `embed_registry` |
 | `stury:json` | JSON (RFC 8259), JSONC, and JSON5 |
 | `stury:dsv` | CSV (RFC 4180), TSV, and plain delimited text |
 | `stury:toml` | TOML 1.0 and TOML 1.1 |
@@ -91,8 +91,9 @@ main :: proc() {
 | `stury:html` | WHATWG HTML5 document and fragment parser/serializer with CSS selectors |
 | `stury:cbor` | CBOR (RFC 8949) with preferred, deterministic, and length-first specs |
 | `stury:msgpack` | MessagePack and compact shortest-encoding MessagePack |
-| `stury:jq` | jq 1.8.2 compiler, demand analyzer, VM, and relational join helpers |
+| `stury:jq` | jq 1.8.2 compiler, demand analyzer, VM, relational join helpers, and `~<lang>(...)` embedding |
 | `stury:jsonpath` | RFC 9535 JSONPath compiler, demand analyzer, and evaluator |
+| `stury:sql` | Stateless read-only SQL compiler (`SELECT`/`JOIN`/`UNNEST`/`LATERAL`/`GROUP BY`/`ORDER BY`), demand analyzer, frozen shared hash joins, and `~<lang>(...)` embedding |
 | `stury:engine` | Format registry, path/content detection, demand-driven execution routing, and `--explain` plan serialization |
 | `stury:host` | Adaptive worker thread pool (`host.Pool`) implementing `tape.Runner` |
 | `stury:render` | Aligned plain-text table and GFM Markdown pipe-table renderers |
@@ -315,11 +316,11 @@ Rules for `host.Pool`:
 - Do not move `pool` in memory between `pool_init` and `pool_destroy`.
 - A pool runs one parallel call at a time; pass `&pool.runner` in `Options.runner` to parallelize large single-document `validate`/`build`/`unmarshal` calls as well as record batches.
 
-## Query frontends (`stury:jq` and `stury:jsonpath`)
+## Query frontends (`stury:jq`, `stury:sql`, and `stury:jsonpath`)
 
 ### High-level execution via `stury:stury`
 
-`stury.jq_compile` + `stury.jq_run` and `stury.jsonpath_compile` + `stury.jsonpath_eval` route queries through `stury:engine` (automatically applying demand analysis, partial scanning, and fast paths) over any format spec:
+`stury.jq_compile` + `stury.jq_run`, `stury.sql_compile` + `stury.sql_eval`, and `stury.jsonpath_compile` + `stury.jsonpath_eval` route queries through `stury:engine` (automatically applying demand analysis, partial scanning, and fast paths) over any format spec, and wire `stury.embed_registry()` by default for cross-language `~sql(...)`, `~jq(...)`, `~jsonpath(...)`, and `~css(...)` calls:
 
 ```odin
 import "core:fmt"
@@ -354,12 +355,25 @@ emit_jp :: proc(ctx: rawptr, out_json: []u8, norm_path: string) -> bool {
 jres := stury.jsonpath_eval(jp, src, json.Spec.Json, emit_jp, opts = {want_paths = true})
 ```
 
+For stateless SQL over any format (with optional auxiliary sources for `JOIN`s):
+
+```odin
+sp, serr := stury.sql_compile("SELECT dept, SUM(amount) AS total FROM input GROUP BY dept ORDER BY total DESC")
+if serr.kind != .None { return }
+defer stury.sql_destroy(sp)
+
+sres := stury.sql_eval(sp, src, json.Spec.Json, emit)
+defer stury.sql_eval_result_destroy(&sres)
+```
+
 ### Direct low-level execution
 
-For zero-serialization `query.Value` evaluation, custom variables/hooks, cancellation flags, or reusing `jq.Run` / `jsonpath.Run` across inputs:
+For zero-serialization `query.Value` evaluation, custom variables/hooks, cancellation flags, or reusing `jq.Run` / `sql.Run` / `jsonpath.Run` across inputs:
 
 - Import `stury:jq` and `stury:lib/query`: compile once into an immutable `^jq.Program` (safe to share across threads), initialize a per-thread `query.Heap` and `jq.Run` with `jq.run_init`, and call `jq.run_value`.
+- Import `stury:sql` and `stury:lib/query`: compile once into an immutable `^sql.Program`, optionally prebuild a lock-free `sql.Shared_Join_Cache` for parallel joins, and evaluate via `sql.eval` or reusable `sql.Run` (`sql.run_init` / `sql.run_doc` / `sql.run_finish` / `sql.run_destroy`).
 - Import `stury:jsonpath` and `stury:lib/query`: compile once into an immutable `^jsonpath.Program`, then call `jsonpath.eval` or reuse `jsonpath.Run` via `jsonpath.run_init` / `jsonpath.run_value` / `jsonpath.run_destroy`.
+- To enable `~<lang>(...)` in direct low-level callers without importing all frontends, construct a stack `query.Embed_Registry` containing only the providers you want (`jq.embed_provider()`, `sql.embed_provider()`, `jsonpath.embed_provider()`, `engine.css_embed_provider()`) and pass it in `Compile_Options.embed`.
 
 ## Schemas and models
 

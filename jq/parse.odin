@@ -66,6 +66,7 @@ Unit :: struct {
 	allocator: runtime.Allocator,
 	heap:      query.Heap,
 	order:     [dynamic]^Node,
+	has_tilde: bool,
 }
 
 @(private)

@@ -16,6 +16,7 @@ import "stury:jsonpath"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:lib/schema/schema"
+import "stury:sql"
 
 @(private = "file")
 mod_read_hook :: proc(_: rawptr, path: string, alloc: runtime.Allocator) -> (string, bool) {
@@ -32,6 +33,29 @@ filter_needs_module_dirs :: proc(o: ^Options, filter_text: string) -> bool {
 		strings.contains(filter_text, "get_prog_origin") ||
 		strings.contains(filter_text, "get_jq_origin") ||
 		strings.contains(filter_text, "get_search_list")
+}
+
+@(private)
+cli_embed_registry :: proc "contextless" () -> query.Embed_Registry {
+	reg: query.Embed_Registry
+	reg.providers[.Jq] = jq.embed_provider()
+	reg.providers[.Sql] = sql.embed_provider()
+	reg.providers[.Jsonpath] = jsonpath.embed_provider()
+	reg.providers[.Css] = engine.css_embed_provider()
+	return reg
+}
+
+@(private = "file")
+plan_has_uri_aux :: proc "contextless" (plan: ^query.Plan) -> bool {
+	if plan == nil {
+		return false
+	}
+	for a in plan.aux {
+		if a.is_uri {
+			return true
+		}
+	}
+	return false
 }
 
 @(private = "file", rodata)
@@ -104,9 +128,10 @@ compile_jq_cmd :: proc(o: ^Options, stderr_w: io.Writer, alloc: runtime.Allocato
 
 	search_list := o.lib_dirs[:] if len(o.lib_dirs) > 0 else DEFAULT_MOD_SEARCH[:]
 	mods := jq.Modules{loader = {read = mod_read_hook, parse_json = parse_json_for_jq}, search = search_list, origin = origin_dir, jq_origin = exe_dir, home = home_dir}
+	embed_reg := cli_embed_registry()
 	with_joins := len(o.with_sources) > 0
 	p: ^jq.Program; errs: []jq.Compile_Error
-	if with_joins { p, errs = jq.compile_with_joins(filter_text, {variables = var_names[:], modules = mods}, alloc) } else { p, errs = jq.compile(filter_text, {variables = var_names[:], modules = mods}, alloc) }
+	if with_joins { p, errs = jq.compile_with_joins(filter_text, {variables = var_names[:], modules = mods, embed = &embed_reg}, alloc) } else { p, errs = jq.compile(filter_text, {variables = var_names[:], modules = mods, embed = &embed_reg}, alloc) }
 	if len(errs) > 0 {
 		defer jq.destroy_program(p)
 		for e in errs {
@@ -187,7 +212,7 @@ finalize_shared_status :: proc(o: ^Options, sh: ^Shared_Query_State, osink: ^Out
 			return EXIT_RUNTIME
 		case .Failed, .Tainted, .Read_Error, .Write_Error, .Unsupported:
 			if m.err_msg != "" && stderr_w.procedure != nil {
-				prefix := "stury" if (sh.is_jp || m.err_kind == .Write_Error || m.err_kind == .Read_Error) else "jq"
+				prefix := "stury" if (sh.is_jp || sh.is_sql || m.err_kind == .Write_Error || m.err_kind == .Read_Error) else "jq"
 				fmt.wprintf(stderr_w, "%s: error: %s\n", prefix, m.err_msg)
 			}
 			return EXIT_RUNTIME
@@ -226,7 +251,7 @@ handle_shared_result :: proc(o: ^Options, sh: ^Shared_Query_State, res: engine.E
 	case .Write_Error:
 		sync.mutex_guard(&sh.merge_lock)
 		if sh.merge.err_msg != "" {
-			if sh.is_jp { fmt.wprintf(stderr_w, "stury: error (%s): %s\n", file, sh.merge.err_msg) } else { fmt.wprintf(stderr_w, "stury: error: %s\n", sh.merge.err_msg) }
+			if sh.is_jp || sh.is_sql { fmt.wprintf(stderr_w, "stury: error (%s): %s\n", file, sh.merge.err_msg) } else { fmt.wprintf(stderr_w, "stury: error: %s\n", sh.merge.err_msg) }
 			return EXIT_RUNTIME
 		}
 		msg := write_error_string(res.write_err, alloc)
@@ -250,6 +275,8 @@ handle_shared_result :: proc(o: ^Options, sh: ^Shared_Query_State, res: engine.E
 		sync.mutex_guard(&sh.merge_lock)
 		if sh.is_jp {
 			if sh.merge.err_msg != "" { fmt.wprintf(stderr_w, "stury: error (%s): %s\n", file, sh.merge.err_msg) } else { fmt.wprintf(stderr_w, "stury: jsonpath runtime error (%s)\n", file) }
+		} else if sh.is_sql {
+			if sh.merge.err_msg != "" { fmt.wprintf(stderr_w, "stury: sql error (%s): %s\n", file, sh.merge.err_msg) } else { fmt.wprintf(stderr_w, "stury: sql runtime error (%s)\n", file) }
 		} else {
 			msg := sh.merge.err_msg if (sh.merge.has_err && sh.merge.err_msg != "") else "execution failed"
 			fmt.wprintf(stderr_w, "jq: error (at %s): %s\n", file, msg)
@@ -309,6 +336,7 @@ run_query :: proc(
 	jq_prog: ^jq.Program
 	jq_plan: jq.Plan
 	jp_prog: ^jsonpath.Program
+	sql_prog: ^sql.Program
 	plan_ptr: ^query.Plan
 	sh: ^Shared_Query_State
 
@@ -344,6 +372,64 @@ run_query :: proc(
 		plan_ptr = &jp_prog.plan
 		sh = shared_query_init_base(o, &cfg, &osink, stderr_w, alloc)
 		sh.is_jp, sh.jp_prog = true, jp_prog
+	} else if o.sql {
+		ft, has_f := o.filter.?
+		sql_raw, sql_owned := ft if has_f else "SELECT * FROM _", false
+		sql_src := sql_raw
+		sql_disp := "<sql>"
+		if o.from_file {
+			if !has_f {
+				if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: -f/--from-file requires a filename") }
+				return EXIT_USAGE
+			}
+			fb, rok := read_path_or_stdin(ft, false, stderr_w, alloc)
+			if !rok { return EXIT_USAGE }
+			if bytes.index_byte(fb, 0) >= 0 {
+				delete(fb, alloc)
+				if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: program file contains NUL bytes") }
+				return EXIT_USAGE
+			}
+			sql_raw, sql_owned = string(fb), true
+			sql_src = strings.trim_space(sql_raw)
+			sql_disp = ft
+		}
+		defer if sql_owned { delete(sql_raw, alloc) }
+		aux_names: []string
+		if len(o.with_sources) > 0 {
+			aux_names = make([]string, len(o.with_sources), alloc)
+			for ws, i in o.with_sources { aux_names[i] = ws.name }
+		}
+		defer delete(aux_names, alloc)
+		vis_vars: []string
+		if len(o.vars) > 0 {
+			vis_vars = make([]string, len(o.vars), alloc)
+			for vs, i in o.vars { vis_vars[i] = vs.name }
+		}
+		defer delete(vis_vars, alloc)
+		embed_reg := cli_embed_registry()
+		cerr: sql.Compile_Error
+		sql_prog, cerr = sql.compile(sql_src, {max_depth = int(o.budget.depth), aux_names = aux_names, visible_vars = vis_vars, embed = &embed_reg}, alloc)
+		defer sql.destroy_compile_error(&cerr)
+		if cerr.kind != .None {
+			print_located_error(stderr_w, "stury: sql error", sql_disp, transmute([]u8)sql_src, u64(max(cerr.offset, 0)), cerr.message)
+			sql.destroy_program(sql_prog)
+			return EXIT_COMPILE
+		}
+		plan_ptr = &sql_prog.plan
+		sh = shared_query_init_base(o, &cfg, &osink, stderr_w, alloc)
+		sh.is_sql, sh.sql_prog = true, sql_prog
+		if len(o.vars) > 0 {
+			if verr := preload_shared_vars(sh, o, alloc); verr != "" {
+				shared_query_destroy(sh)
+				sql.destroy_program(sql_prog)
+				fmt.wprintf(stderr_w, "stury: error: %s\n", verr)
+				delete(verr, alloc)
+				return EXIT_USAGE
+			}
+		}
+		if sql_prog.is_select_star && !o.raw && !o.skip_bad && o.budget == {} && (o.dups == .Default || o.dups == .Last) && is_plain_json_output(o, &cfg) {
+			sh.fast_json = .Compact if o.compact else (.Pretty2 if (!o.tab && o.indent == 2) else .None)
+		}
 	} else {
 		cok: bool
 		ccode: int
@@ -371,7 +457,7 @@ run_query :: proc(
 	}
 	defer if !fast_exit {
 		shared_query_destroy(sh)
-		if o.jsonpath { jsonpath.destroy_program(jp_prog) } else { jq.destroy_plan(&jq_plan); jq.destroy_program(jq_prog) }
+		if o.jsonpath { jsonpath.destroy_program(jp_prog) } else if o.sql { sql.destroy_program(sql_prog) } else { jq.destroy_plan(&jq_plan); jq.destroy_program(jq_prog) }
 	}
 
 	xml_sc: ^schema.Compiled
@@ -383,8 +469,17 @@ run_query :: proc(
 	}
 	defer if !fast_exit { schema.destroy(xml_sc) }
 
-	if !o.jsonpath && len(o.with_sources) > 0 {
-		if acode := load_shared_aux(sh, o, plan_ptr, stderr_w, alloc); acode != EXIT_OK { return acode }
+	if !o.jsonpath && (len(o.with_sources) > 0 || plan_has_uri_aux(plan_ptr) || (o.sql && plan_has_uri_aux(&sql_prog.doc_plan))) {
+		aux_plan := &sql_prog.doc_plan if (o.sql && plan_has_uri_aux(&sql_prog.doc_plan)) else plan_ptr
+		has_dash_file := false
+		for f in o.files {
+			if f == "-" { has_dash_file = true; break }
+		}
+		main_reads_stdin := has_dash_file || (len(o.files) == 0 && !o.walked && !o.null_input && (!o.sql || sql.uses_main_input(sql_prog)))
+		if acode := load_shared_aux(sh, o, aux_plan, stderr_w, alloc, stdin_override = stdin_override, main_reads_stdin = main_reads_stdin); acode != EXIT_OK { return acode }
+		if o.sql && sh.has_aux && sql_prog.exec_mode == .Row_Stream_With_Aux {
+			build_shared_sql_join_cache(sh, alloc)
+		}
 	}
 
 	worker, wok := new_query_worker(sh, sh.locked_alloc, true)
@@ -415,7 +510,46 @@ run_query :: proc(
 		return run_follow_query(o, &cfg, plan_ptr, sh, worker, &osink, emit, &qw, &pin, stderr_w, alloc)
 	}
 
-	if !o.jsonpath {
+	if o.sql && (o.null_input || (len(o.files) == 0 && !o.walked && !sql.uses_main_input(sql_prog))) {
+		if o.explain || o.plan_out != "" || o.plan_file != "" {
+			dec := engine.decide(&sql_prog.doc_plan, engine.spec_of_id(.Json), .Single, {})
+			if o.explain {
+				exp := engine.explain(&sql_prog.doc_plan, &dec, alloc)
+				defer delete(exp, alloc)
+				_, _ = io.write_string(stderr_w, exp)
+			}
+			if o.plan_out != "" || o.plan_file != "" {
+				if pcode := plan_pin_apply(&pin, &dec, stderr_w, alloc); pcode != EXIT_OK {
+					return flush_and_teardown(worker, &osink, stderr_w, alloc, pcode, false)
+				}
+			}
+			if o.explain {
+				return EXIT_OK
+			}
+		}
+		worker.file_name = "<null>"
+		meta := engine.Record_Meta{file_path = "<null>"}
+		if cfg.to_tabular && !ensure_tab_writer(o, &cfg, worker, &osink, alloc) {
+			return flush_and_teardown(worker, &osink, stderr_w, alloc, EXIT_RUNTIME, false)
+		}
+		ee := eval_sql_value(worker, query.NULL, false, meta, emit)
+		if ee == .None && sql_prog.exec_mode == .Pipeline {
+			ee = finish_sql_pipeline(worker, emit)
+		}
+		if ee != .None && ee != .Stopped {
+			_ = out_stream_flush(&osink)
+			fcode := handle_shared_result(o, sh, {err = ee}, "<null>", nil, engine.spec_of_id(.Json), stderr_w, alloc)
+			return flush_and_teardown(worker, &osink, stderr_w, alloc, fcode, false)
+		}
+		if tcode := finish_query_writers(worker, &osink, stderr_w, alloc, flush_render = true); tcode != EXIT_OK {
+			if osink.failed || !out_stream_flush(&osink) { return report_out_stream_error(&osink, stderr_w) }
+			return tcode
+		}
+		if !out_stream_flush(&osink) { return report_out_stream_error(&osink, stderr_w) }
+		return finalize_shared_status(o, sh, &osink, stderr_w)
+	}
+
+	if !o.jsonpath && !o.sql {
 		if o.each {
 			code := run_jq_each_files(o, &cfg, plan_ptr, sh, worker, &osink, emit, &qw, &pin, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, parallel_min_bytes, stderr_w, alloc)
 			if osink.failed || !out_stream_flush(&osink) { return report_out_stream_error(&osink, stderr_w) }
@@ -452,6 +586,25 @@ run_query :: proc(
 		// Check `.Files_Parallel` eligibility when multiple homogeneous regular files are passed.
 		if pcode, handled := try_run_files_parallel(o, &cfg, plan_ptr, sh, worker, &osink, emit, &pin, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, stderr_w, alloc, fast_exit = fast_exit); handled {
 			return pcode
+		}
+	} else if o.sql && sql_prog.exec_mode != .Pipeline && len(paths) > 1 {
+		_, base_fr := detect_file_spec(o, paths[0])
+		is_rec := base_fr == .Lines || base_fr == .Seq || base_fr == .Elements || base_fr == .Members
+		same_framing := true
+		for p in paths[1:] {
+			_, pfr := detect_file_spec(o, p)
+			p_rec := pfr == .Lines || pfr == .Seq || pfr == .Elements || pfr == .Members
+			if p_rec != is_rec {
+				same_framing = false
+				break
+			}
+		}
+		if same_framing {
+			worker.sql_framed = is_rec
+			fplan := sql.plan_for_framing(sql_prog, is_rec)
+			if pcode, handled := try_run_files_parallel(o, &cfg, fplan, sh, worker, &osink, emit, &pin, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, stderr_w, alloc, fast_exit = fast_exit); handled {
+				return pcode
+			}
 		}
 	}
 
@@ -516,6 +669,19 @@ run_query :: proc(
 			input_view_release(&v)
 		}
 		if osink.failed { return report_out_stream_error(&osink, stderr_w) }
+		if res.err == .Stopped && o.sql && worker.sql_run.limit_reached {
+			break
+		}
+	}
+
+	if o.sql && sql_prog.exec_mode == .Pipeline && !has_open_err && !has_exec_err && !osink.failed {
+		if cfg.to_tabular && !ensure_tab_writer(o, &cfg, worker, &osink, alloc) {
+			has_exec_err = true
+		} else if fee := finish_sql_pipeline(worker, emit); fee != .None && fee != .Stopped {
+			_ = out_stream_flush(&osink)
+			fcode := handle_shared_result(o, sh, {err = fee}, worker.file_name if worker.file_name != "" else "<sql>", nil, engine.spec_of_id(.Json), stderr_w, alloc)
+			return flush_and_teardown(worker, &osink, stderr_w, alloc, fcode, false)
+		}
 	}
 
 	had_bad := total_bad > 0

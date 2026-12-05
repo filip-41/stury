@@ -2,6 +2,7 @@ package jq
 
 // The rule actions of jq's parser.y, numbered as its rules, and the node builders they fold constants with.
 
+import "base:intrinsics"
 import "core:fmt"
 import "core:strings"
 import "stury:lib/base/kernel"
@@ -55,10 +56,18 @@ act :: proc(p: ^Parser, rule: int, v: []Sem, l: []Loc, at: Loc) -> (r: Sem) {
 		} else {
 			report(p, l[1], "Import path must be constant")
 		}
-	case 45: r = {fn = new_clone(Func{name = v[2].text, body = v[4].node, loc = at})}
-	case 46: r = {fn = new_clone(Func{name = v[2].text, params = v[4].names[:], body = v[7].node, loc = at})}
-	case 47: r = {names = list(v[1].text)}
-	case 48: append(&r.names, v[3].text)
+	case 45:
+		check_no_tilde_ident(p, v[2].text, l[2], "function")
+		r = {fn = new_clone(Func{name = v[2].text, body = v[4].node, loc = at})}
+	case 46:
+		check_no_tilde_ident(p, v[2].text, l[2], "function")
+		r = {fn = new_clone(Func{name = v[2].text, params = v[4].names[:], body = v[7].node, loc = at})}
+	case 47:
+		check_no_tilde_ident(p, v[1].text, l[1], "parameter")
+		r = {names = list(v[1].text)}
+	case 48:
+		check_no_tilde_ident(p, v[3].text, l[3], "parameter")
+		append(&r.names, v[3].text)
 	case 49: r = {text = strings.concatenate({"$", v[1].text})}
 	case 51: r = {text = v[1].text}
 	case 52: r = {text = "text"}
@@ -140,6 +149,9 @@ act :: proc(p: ^Parser, rule: int, v: []Sem, l: []Loc, at: Loc) -> (r: Sem) {
 	case 123: r = {pat = new_clone(Pattern{kind = .Object, members = v[2].members[:]})}
 	case 127: append(&r.members, ..v[3].members[:])
 	case 128, 129, 130, 131:
+		if rule >= 130 {
+			check_no_tilde_ident(p, v[1].text, l[1], "object key")
+		}
 		r = {members = list(Pattern_Member{
 			key     = literal(p, query.text_borrowed(v[1].text), l[1]),
 			var     = v[1].text if rule <= 129 else "",
@@ -153,7 +165,9 @@ act :: proc(p: ^Parser, rule: int, v: []Sem, l: []Loc, at: Loc) -> (r: Sem) {
 		report(p, at if rule == 134 else l[1], "May need parentheses around object key expression")
 		r = {}
 	case 155: append(&r.nodes, ..v[3].nodes[:])
-	case 156, 157: r = {nodes = list(literal(p, query.text_borrowed(v[1].text), l[1]), v[3].node)}
+	case 156, 157:
+		check_no_tilde_ident(p, v[1].text, l[1], "object key")
+		r = {nodes = list(literal(p, query.text_borrowed(v[1].text), l[1]), v[3].node)}
 	case 158: r = {nodes = list(v[1].node, v[3].node)}
 	case 159:
 		val := index(p, node(p, .Identity, at = at), v[1].node, false, at) if v[1].node.kind == .Literal else nil
@@ -161,6 +175,7 @@ act :: proc(p: ^Parser, rule: int, v: []Sem, l: []Loc, at: Loc) -> (r: Sem) {
 	case 160: r = {nodes = list(var_node(p, v[1].text, at), v[3].node)}
 	case 161: r = {nodes = list(literal(p, query.text_borrowed(v[1].text), l[1]), var_node(p, v[1].text, at))}
 	case 162, 164:
+		check_no_tilde_ident(p, v[1].text, l[1], "object key")
 		k := literal(p, query.text_borrowed(v[1].text), l[1])
 		r = {nodes = list(k, index(p, node(p, .Identity, at = at), literal(p, query.text_borrowed(v[1].text), l[1]), false, at))}
 	case 163: r = {nodes = list(literal(p, query.text_borrowed("__loc__"), at), loc_literal(p, at))}
@@ -176,6 +191,18 @@ UPDATE_OPS := [32]Op{17 = .Assign, 20 = .Alt, 21 = .Modify, 23 = .Add, 25 = .Sub
 
 @(private = "file", rodata)
 BINARY_OPS := [38]Op{22 = .Add, 24 = .Sub, 26 = .Mul, 28 = .Div, 29 = .Mod, 32 = .Eq, 33 = .Ne, 34 = .Lt, 35 = .Gt, 36 = .Le, 37 = .Ge}
+
+@(private = "file")
+check_no_tilde_ident :: #force_inline proc(p: ^Parser, name: string, at: Loc, role: string) {
+	if intrinsics.expect(p.unit.has_tilde, false) && len(name) > 0 && name[0] == '~' {
+		report_tilde_ident(p, name, at, role)
+	}
+}
+
+@(private = "file", cold)
+report_tilde_ident :: proc(p: ^Parser, name: string, at: Loc, role: string) {
+	report(p, at, fmt.aprintf("cannot use %s as %s: leading '~' is reserved for embedded query languages", name, role))
+}
 
 @(private = "file")
 list :: proc(first: $T, rest: ..T) -> [dynamic]T {

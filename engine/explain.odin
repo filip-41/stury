@@ -180,6 +180,7 @@ format_plan :: proc(b: ^strings.Builder, p: ^query.Plan) {
 		format_source_demand(b, &aux.demand)
 		strings.write_byte(b, '\n')
 	}
+	format_embed_summaries(b, p.embeds, 0)
 	if len(p.serial_why) > 0 {
 		strings.write_string(b, "serial:")
 		for why, i in p.serial_why {
@@ -223,6 +224,29 @@ format_plan :: proc(b: ^strings.Builder, p: ^query.Plan) {
 			fmt.sbprintf(b, " %s ...", CMP_NAMES[cw.cmp.op])
 		}
 		strings.write_byte(b, '\n')
+	}
+}
+
+@(private = "file")
+format_embed_summaries :: proc(b: ^strings.Builder, embeds: []query.Embed_Plan_Summary, indent: int) {
+	for &em in embeds {
+		for _ in 0 ..< indent {
+			strings.write_string(b, "  ")
+		}
+		tgt := em.target if len(em.target) > 0 else "_"
+		fmt.sbprintf(
+			b,
+			"embed [%s %s] ~%s(%q): ",
+			query.embed_role_name(em.role),
+			tgt,
+			query.embed_lang_name(em.lang),
+			em.src_brief,
+		)
+		format_source_demand(b, &em.demand)
+		strings.write_byte(b, '\n')
+		if len(em.children) > 0 {
+			format_embed_summaries(b, em.children, indent + 1)
+		}
 	}
 }
 

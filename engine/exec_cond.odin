@@ -1,5 +1,6 @@
 package engine
 
+import "base:intrinsics"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
@@ -231,11 +232,17 @@ eval_simple_compare_fast :: proc(
 
 	lit_type := query.type_of(cmp.literal)
 	if is_null || doc.nodes[cur].kind == .Null {
+		if intrinsics.expect(cmp.sql_nulls, false) {
+			return false, false, .None, true
+		}
 		if cmp.op == .Eq || cmp.op == .Ne {
 			eq := lit_type == .Null
 			return eq if cmp.op == .Eq else !eq, false, .None, true
 		}
 		return false, false, .None, false
+	}
+	if intrinsics.expect(cmp.sql_nulls, false) && lit_type == .Null {
+		return false, false, .None, true
 	}
 
 	t := doc.nodes[cur]
@@ -259,15 +266,16 @@ eval_simple_compare_fast :: proc(
 			if lit_type != .Number {
 				return cmp.op == .Ne, false, .None, true
 			}
-			if lit_i, ok_lit := query.as_i64(cmp.literal); ok_lit && doc.format.number != nil {
-				num := doc.format.number(doc.src, t)
-				if num.kind == .Int {
-					eq := i64(num.bits) == lit_i
-					return eq if cmp.op == .Eq else !eq, false, .None, true
-				}
-				if num.kind == .Uint {
-					eq := lit_i >= 0 && num.bits == u64(lit_i)
-					return eq if cmp.op == .Eq else !eq, false, .None, true
+			if lit_i, ok_lit := query.as_i64(cmp.literal); ok_lit {
+				if num, ok_num := tape.node_number(doc, cur); ok_num {
+					if num.kind == .Int {
+						eq := i64(num.bits) == lit_i
+						return eq if cmp.op == .Eq else !eq, false, .None, true
+					}
+					if num.kind == .Uint {
+						eq := lit_i >= 0 && num.bits == u64(lit_i)
+						return eq if cmp.op == .Eq else !eq, false, .None, true
+					}
 				}
 			}
 		}
@@ -275,25 +283,26 @@ eval_simple_compare_fast :: proc(
 	}
 
 	// Numeric ordering fast path (`<`, `<=`, `>`, `>=`) for signed/unsigned integers.
-	if t.kind == .Number && lit_type == .Number && doc.format.number != nil {
+	if t.kind == .Number && lit_type == .Number {
 		if lit_i, ok_lit := query.as_i64(cmp.literal); ok_lit {
-			num := doc.format.number(doc.src, t)
-			if num.kind == .Int {
-				v := i64(num.bits)
-				#partial switch cmp.op {
-				case .Lt: return v < lit_i, false, .None, true
-				case .Le: return v <= lit_i, false, .None, true
-				case .Gt: return v > lit_i, false, .None, true
-				case .Ge: return v >= lit_i, false, .None, true
+			if num, ok_num := tape.node_number(doc, cur); ok_num {
+				if num.kind == .Int {
+					v := i64(num.bits)
+					#partial switch cmp.op {
+					case .Lt: return v < lit_i, false, .None, true
+					case .Le: return v <= lit_i, false, .None, true
+					case .Gt: return v > lit_i, false, .None, true
+					case .Ge: return v >= lit_i, false, .None, true
+					}
 				}
-			}
-			if num.kind == .Uint && lit_i >= 0 {
-				v, lv := num.bits, u64(lit_i)
-				#partial switch cmp.op {
-				case .Lt: return v < lv, false, .None, true
-				case .Le: return v <= lv, false, .None, true
-				case .Gt: return v > lv, false, .None, true
-				case .Ge: return v >= lv, false, .None, true
+				if num.kind == .Uint && lit_i >= 0 {
+					v, lv := num.bits, u64(lit_i)
+					#partial switch cmp.op {
+					case .Lt: return v < lv, false, .None, true
+					case .Le: return v <= lv, false, .None, true
+					case .Gt: return v > lv, false, .None, true
+					case .Ge: return v >= lv, false, .None, true
+					}
 				}
 			}
 		}
@@ -355,6 +364,24 @@ eval_simple_compare :: proc(
 			query.release(h, cur)
 			cur = query.NULL
 			break
+		}
+	}
+
+	if intrinsics.expect(cmp.sql_nulls, false) {
+		ct, lt := query.type_of(cur), query.type_of(cmp.literal)
+		if ct == .Null || ct == .Absent || lt == .Null || lt == .Absent {
+			return false, false, .None
+		}
+		if cmp.op != .Eq && cmp.op != .Ne {
+			same_type := ct == lt || ((ct == .True || ct == .False) && (lt == .True || lt == .False))
+			if !same_type {
+				return false, false, .None
+			}
+		}
+		if ct == .Number && lt == .Number {
+			if query.is_nan_value(cur) || query.is_nan_value(cmp.literal) {
+				return cmp.op == .Ne, false, .None
+			}
 		}
 	}
 

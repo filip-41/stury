@@ -1524,11 +1524,17 @@ eval_dsv_cmp_cell :: proc(
 	lit_type := query.type_of(cmp.literal)
 	is_null := !has_col || (c.lo == c.hi && !c.quoted)
 	if is_null {
+		if intrinsics.expect(cmp.sql_nulls, false) {
+			return false, false, nil
+		}
 		if cmp.op == .Eq || cmp.op == .Ne {
 			eq := lit_type == .Null
 			return eq if cmp.op == .Eq else !eq, false, nil
 		}
 		return false, true, nil
+	}
+	if intrinsics.expect(cmp.sql_nulls, false) && lit_type == .Null {
+		return false, false, nil
 	}
 	if cmp.op == .Eq || cmp.op == .Ne {
 		if lit_type != .String {
@@ -1547,6 +1553,9 @@ eval_dsv_cmp_cell :: proc(
 			return false, false, derr
 		}
 		return compare_ord_op(text, query.text_of(cmp.literal), cmp.op), false, nil
+	}
+	if intrinsics.expect(cmp.sql_nulls, false) {
+		return false, false, nil
 	}
 	return false, true, nil
 }
@@ -1626,7 +1635,7 @@ exec_dsv_conditional_parallel :: proc(
 	pmode := Pred_Mode.None
 	pred_col_name := ""
 	num_pred := opts.direct_num_pred if opts.direct_num_pred.active else cw.num_pred
-	if num_pred.active && num_pred.op != .None && len(num_pred.field) > 0 {
+	if num_pred.active && !num_pred.sql_nulls && num_pred.op != .None && len(num_pred.field) > 0 {
 		pmode = .Numeric
 		pred_col_name = num_pred.field
 	} else if cw.cmp.op != .None && len(cw.cmp.path) == 1 {

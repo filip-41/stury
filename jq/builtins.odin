@@ -38,7 +38,14 @@ Builtin_Op :: enum u8 {
 	Halt,
 	Halt_Error,
 	Css,
+	Embed,
 }
+
+@(private, rodata)
+EMBED_BUILTIN_1 := Builtin{name = "~embed", arity = 1, kind = .Generator, op = .Embed}
+
+@(private, rodata)
+EMBED_BUILTIN_2 := Builtin{name = "~embed", arity = 2, kind = .Generator, op = .Embed}
 
 @(private)
 Value_Fn :: #type proc(x: ^Machine, b: ^Builtin, input: query.Value, args: []query.Value) -> (res: query.Value, status: query.Status)

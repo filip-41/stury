@@ -23,6 +23,25 @@ is_number :: #force_inline proc "contextless" (v: Value) -> bool {
 	return false
 }
 
+// True when `v` is a floating-point NaN, whether held inline as `.Double` or inside a `.Node`/`.Overlay`.
+is_nan_value :: #force_inline proc(v: Value) -> bool {
+	#partial switch v.kind {
+	case .Double:
+		return math.is_nan(v.f)
+	case .Node:
+		if node_token(v).kind != .Number {
+			return false
+		}
+		return math.is_nan(as_f64(v))
+	case .Overlay:
+		if overlay_type(v) != .Number {
+			return false
+		}
+		return math.is_nan(as_f64(v))
+	}
+	return false
+}
+
 @(private)
 is_integral_f64 :: #force_inline proc "contextless" (f: f64) -> bool {
 	return f == math.trunc(f) && !math.is_inf(f)
@@ -814,6 +833,9 @@ hash_number :: proc(v: Value) -> u64 {
 		return spell.decimal_hash(dec)
 	}
 	f := as_f64(v)
+	if math.is_nan(f) {
+		return spell.mix64(0x7ff8000000000000 ~ 0x9E3779B97F4A7C15)
+	}
 	if f == 0 {
 		return spell.mix64(0)
 	}

@@ -15,13 +15,13 @@ FORMAT_CODECS = {
     "xml": "lib/codec/markup",
     "html": "lib/codec/markup",
 }
-QUERY_FRONTENDS = {"jq", "jsonpath"}
+QUERY_FRONTENDS = {"jq", "jsonpath", "sql"}
 RENDER = "render"
 RENDER_ALLOWED_LIB = {"lib/core/tape", "lib/ops/write"}
 TOP_EDGES = {
-    "stury": {"engine", "jq", "jsonpath"},
+    "stury": {"engine", "jq", "jsonpath", "sql"},
     "engine": {RENDER},
-    "cli": {"engine", "host", "jq", "jsonpath"},
+    "cli": {"engine", "host", "jq", "jsonpath", "sql"},
     "capi": {"stury", "engine"},
 }
 CLI_ALLOWED_LIB = {
@@ -33,7 +33,7 @@ CLI_ALLOWED_LIB = {
     "lib/schema/model",
 }
 HOST = "host"
-STDLIB_CLEAN_TOP = frozenset({"stury", "render", "jq", "jsonpath", "engine", "capi"})
+STDLIB_CLEAN_TOP = frozenset({"stury", "render", "jq", "jsonpath", "sql", "engine", "capi"})
 TEMP_ALLOC_RE = re.compile(r"\bcontext\.temp_allocator\b")
 DEADLINE_RE = re.compile(r"\b(?:testkit|util)\.deadline\(t\)")
 

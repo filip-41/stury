@@ -1,6 +1,6 @@
 # stury command line
 
-`stury` runs jq 1.8.2 filters and RFC 9535 JSONPath queries over JSON, JSONC, JSON5, NDJSON, RFC 7464 JSON text sequences, CSV, TSV, plain DSV, TOML, YAML, XML, HTML, CBOR, and MessagePack. Messages start with `stury:` (filter errors use `jq:` where matching jq), and exit codes match jq ([Errors and exit codes](#errors-and-exit-codes)).
+`stury` runs jq 1.8.2 filters, stateless `--sql` queries, and RFC 9535 `--jsonpath` queries (with unified `~<lang>(...)` cross-language embedding) over JSON, JSONC, JSON5, NDJSON, RFC 7464 JSON text sequences, CSV, TSV, plain DSV, TOML, YAML, XML, HTML, CBOR, and MessagePack. Messages start with `stury:` (filter errors use `jq:` where matching jq), and exit codes match jq ([Errors and exit codes](#errors-and-exit-codes)).
 
 On top of filter execution, `stury` provides six subcommands:
 
@@ -16,7 +16,7 @@ The examples assume `stury` is on `PATH`. Otherwise build `build/stury` with `ma
 ```sh
 stury [-c] [-r] [-j] [--raw-output0] [-a] [-S] [-C|-M] [--tab|--indent N] [--unbuffered] [-b]
       [-n] [-R] [-s] [-e] [-f FILE] [-L DIR] [--seq] [--stream|--stream-errors]
-      [--jsonpath|--path] [--from FORMAT] [--to FORMAT] [--dups POLICY] [--where]
+      [--jsonpath|--path|--sql] [--from FORMAT] [--to FORMAT] [--dups POLICY] [--where]
       [--with NAME=[FORMAT:]PATH]... [--follow] [--each] [--no-filename]
       [-g|--glob GLOB]... [--files-from FILE] [--no-ignore]
       [--skip-bad] [--quarantine FILE] [--explain] [--plan-out FILE] [--plan-file FILE]
@@ -31,7 +31,7 @@ stury check [--from FORMAT|--seq] [--xml-arrays auto|always|schema] [--dups POLI
             [--baseline FILE | --update-baseline FILE]
             [-g|--glob GLOB]... [--files-from FILE] [--no-ignore]
             [--skip-bad] [--quarantine FILE] [--threads N] [BUDGET OPTIONS] [FILE...]
-stury check --filter EXPR [--jsonpath] --schema FILE [-f] [-n] [-s] [-R] [-L DIR]
+stury check --filter EXPR [--jsonpath|--sql] --schema FILE [-f] [-n] [-s] [-R] [-L DIR]
             [--from FORMAT] [--no-header] [--infer] [--schema-ref DIR] [--schema-draft D]
             [--format-assert] [--max-errors N]
             [--report lines|problem|json|sarif|github|gitlab|junit]
@@ -86,6 +86,10 @@ echo '{"a": {"b": [1, 2, 3]}}' | stury '.a.b[]'
 echo '{"items": [{"name": "a", "n": 2}, {"name": "b", "n": 8}]}' \
   | stury --jsonpath '$.items[?@.n > 5].name'
 
+# Query any format with stateless SQL (supports JOINs, UNNEST, LATERAL, quoted file paths, and ~jq/~jsonpath/~css embeds)
+stury --infer --sql "SELECT dept, SUM(salary) AS total FROM input GROUP BY dept ORDER BY total DESC" --to markdown employees.csv
+stury --sql "SELECT u.name, o.total FROM 'users.json' AS u JOIN 'orders.csv' AS o ON u.id = o.uid" --infer --to table
+
 # Validate strict RFC 8259 JSON
 printf '{"foo": 01}' | stury check
 # stury: parse error: <stdin>:1:10: Leading zero in a number
@@ -111,7 +115,7 @@ For filter execution:
 | Given | Behaviour |
 | --- | --- |
 | no `FILE` (or `-`) | reads standard input |
-| no `FILTER` | runs `.` (or `$` under `--jsonpath`) |
+| no `FILTER` | runs `.` (or `$` under `--jsonpath`, `SELECT * FROM _` under `--sql`) |
 | no `FILTER` and both stdin and stdout are terminals | prints short usage to stderr and exits `2` |
 
 `stury check` with no `FILE` and both stdin and stdout attached to a terminal prints `check` usage to stderr and exits `2`.
@@ -207,8 +211,9 @@ Passing `--xml-arrays`, `--yaml-schema`, `--merge-keys`, `--alias-limit`, or `--
 
 | Option | Behaviour |
 | --- | --- |
-| `--jsonpath`, `--path` | Evaluate an RFC 9535 JSONPath query instead of a jq filter (default query `$`). Supports `length`, `count`, `match`, `search`, `value`, I-Regexp patterns, and normalized paths under `--where`. Cannot combine with `--with`. |
-| `--with NAME=[FORMAT:]PATH` | Load an auxiliary data file into jq variable `$NAME` and bring the relational join library into scope ([Multi-source joins](#multi-source-joins)). Repeatable for multiple sources. |
+| `--jsonpath`, `--path` | Evaluate an RFC 9535 JSONPath query instead of a jq filter (default query `$`). Supports `length`, `count`, `match`, `search`, `value`, I-Regexp patterns, and normalized paths under `--where`. Cannot combine with `--with` or `--sql`. |
+| `--sql` | Evaluate a read-only stateless SQL query (`SELECT [DISTINCT]`, `FROM input`/`_`/`'file'`/`--with`/subqueries/`UNNEST(...) [WITH ORDINALITY]`/`LATERAL`, `INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS`/`SEMI`/`ANTI` `JOIN` with `ON`/`USING`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY [NULLS FIRST|LAST]`, `LIMIT`, `OFFSET`, strict types with SQL 3-valued `NULL`, scalar/math/string/ISO-8601 date/JSON functions, `--arg`/`--argjson` `$params`, and embedded `~jq`/`~jsonpath`/`~css`/`~sql`). Cannot combine with `--jsonpath`, `--stream`, `--slurp`, `--raw-input`, `--each`, or non-query subcommands other than `check --filter`. |
+| `--with NAME=[FORMAT:]PATH` | Load an auxiliary data file into jq variable `$NAME` (bringing join helpers into scope) or SQL table `NAME` ([Multi-source joins](#multi-source-joins)). Repeatable for multiple sources. |
 | `--where` | Prefix each output value with its source provenance (`file:line:col: ` for text formats, `file:byte N: ` for binary formats; under `--jsonpath`, also includes the RFC 9535 normalized path `$[...]`). |
 | `--follow` | Live-tail a single growing record-framed file (`ndjson`, `json`, `--seq`, `csv`, `tsv`, `plain`, `-R`, `yaml`, `cbor`, `msgpack`), holding incomplete trailing records until completed, handling truncation and log rotation, and flushing output before waiting. Implies `--unbuffered` and `--skip-bad`. |
 | `--each` | Run the query independently on each file and prefix each output line with `FILE:` (colored when color output is active). With `-e`, exits non-zero if any file fails. |
@@ -249,6 +254,14 @@ Passing one or more `--with NAME=[FORMAT:]PATH` flags binds each file to `$NAME`
 
 The format prefix in `NAME=[FORMAT:]PATH` is optional (e.g. `--with cfg=yaml:merge:config.yaml` or `--with users=users.csv`). Without a prefix, the extension selects the format. Single-value inputs load as their value; framed inputs (`ndjson`, `csv`, `tsv`, `cbor`, `msgpack`, etc.) load as an array of records. Demand analysis also scans `--with` sources partially when only specific fields are referenced.
 
+### Cross-language composition (`~<lang>(...)`)
+
+`jq` and `--sql` share a unified compile-time embedding sigil `~<lang>(...)` for query languages (`~sql`, `~jq`, `~jsonpath`, `~css` — data formats like `~json` are rejected):
+
+- **Inside `jq`**: `~sql("...")`, `~jsonpath("...")`, `~css("...")`, and `~jq("...")` run as streaming generators on `.`, with lexical `$var`/`--with` capture or an optional 2nd-arg bindings object (`~sql("SELECT o.id, u.name FROM orders o JOIN users u ON o.uid = u.id"; {orders: .orders, users: .users})`).
+- **Inside `--sql`**: `FROM ~jq('.orders[]')`, `JOIN ~jsonpath('$.users[*]', users)`, and `FROM ~css('table tr')` act as table sources; scalar `~<lang>('...' [, expr])`, `ARRAY(~<lang>(...))`, and `EXISTS(~<lang>(...))` work in expressions.
+- Demand analysis and `check --filter` propagate paths across language boundaries (visible under `--explain`). RFC 9535 `--jsonpath` remains pure with no `~` extension.
+
 ## Subcommands
 
 ### `check` (alias `validate`)
@@ -278,7 +291,7 @@ Validates every named file (or stdin) without running a filter. Prints nothing o
   - Fingerprints are deterministic 64-character lowercase SHA-256 hex digests over `(code, normalized_file, pointer, schema_path, detail)` — explicitly excluding `line`, `column`, binary byte offsets, and redacted instance values so inserting/removing blank lines or comments, shifting binary offsets, or toggling `--redact` never breaks baseline suppression or SARIF/GitLab tracking.
   - `--baseline FILE` and `--update-baseline FILE` allow gradual schema adoption: paths are normalized relative to the baseline file's directory so running from a subdirectory produces identical fingerprints, and duplicate identical fingerprints are collapsed with `"count": N` (`N > 1`). Commit the generated baseline file, pass `--baseline` in CI across any `--report` format (`lines`, `basic`, `problem`, `json`, `sarif`, `github`, `gitlab`, `junit`) to fail only on new findings (`--max-errors` applies after baseline suppression so baselined findings never mask new errors), and re-run `--update-baseline` to prune fixed issues (`--update-baseline` cannot be combined with `--report`).
   - Exits `1` when input parses cleanly but fails the schema, `5` on syntax error, `2` if the schema or baseline fails to load or compile.
-- With `--filter EXPR --schema FILE` (or `--jsonpath --filter EXPR --schema FILE`), statically checks a jq filter or RFC 9535 JSONPath query against a JSON Schema, SQL DDL, XSD, or DTD schema without reading any input files, reporting invalid property/index/attribute (`.&attr`) accesses with `"did you mean ...?"` suggestions (exits `0` if valid, `1` on filter errors, `2` on usage/schema/baseline error, `3` on filter syntax error; supports `-f`, `-s`, `-R`, `-n`, `--from csv|tsv|plain|xml`, `--no-header`, `--infer`, `--max-errors`, `--baseline`, `--update-baseline`, and `--report lines|problem|json|sarif|github|gitlab|junit`).
+- With `--filter EXPR --schema FILE` (or `--jsonpath` / `--sql` with `--filter EXPR --schema FILE`), statically checks a jq filter, stateless SQL query, or RFC 9535 JSONPath query against a JSON Schema, SQL DDL, XSD, or DTD schema without reading any input files, reporting invalid property/index/attribute (`.&attr`) accesses with `"did you mean ...?"` suggestions (exits `0` if valid, `1` on filter errors, `2` on usage/schema/baseline error, `3` on filter syntax error; supports `-f`, `-s`, `-R`, `-n`, `--from csv|tsv|plain|xml`, `--no-header`, `--infer`, `--max-errors`, `--baseline`, `--update-baseline`, and `--report lines|problem|json|sarif|github|gitlab|junit`).
 
 ### CI reporting, GitHub Action, and pre-commit hooks
 
