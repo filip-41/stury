@@ -96,7 +96,8 @@ build :: proc(src: []u8, spec := Spec.File, opts := Options{}, allocator := cont
 		return build_flat_parallel(src, f, &info, col_offs, opts, tolerated, allocator)
 	}
 
-	backing, owns_src, bdata, name_spans := prepare_batches(src, &info, col_offs, nil, 0, len(info.batches), opts.budget, allocator) or_return
+	steps := u64(0)
+	backing, owns_src, bdata, name_spans := prepare_batches(src, &info, col_offs, nil, 0, len(info.batches), opts.budget, allocator, nil, check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = opts.dups, steps = &steps) or_return
 	defer {
 		for bd in bdata {
 			delete(bd.bufs, allocator)
@@ -109,7 +110,6 @@ build :: proc(src: []u8, spec := Spec.File, opts := Options{}, allocator := cont
 	}
 
 	max_nodes := u64(opts.budget.nodes) if opts.budget.nodes != 0 else u64(tape.NO_NODE) - 1
-	steps := u64(0)
 
 	// Flat scalar table fast path: build compact `Tabular_Ext` (no per-row `.Key` nodes, single allocation).
 	if !info.schema.has_nested {
@@ -384,6 +384,7 @@ build_flat_parallel :: proc(
 		nodes:      []tape.Node,
 		results:    []Batch_Result,
 		budget:     tape.Budget,
+		dups:       tape.Duplicates,
 		lax_utf8:   bool,
 		need_slab:  bool,
 		allocator:  runtime.Allocator,
@@ -400,6 +401,7 @@ build_flat_parallel :: proc(
 		nodes      = nodes,
 		results    = results,
 		budget     = opts.budget,
+		dups       = opts.dups,
 		lax_utf8   = .Invalid_Utf8 in opts.tolerate,
 		need_slab  = need_slab,
 		allocator  = w_alloc,
@@ -428,7 +430,16 @@ build_flat_parallel :: proc(
 		zdec: zstd.Decoder
 		defer zstd.decoder_destroy(&zdec)
 
-		for ci in 0 ..< ncols {
+		bd := Batch_Data{
+			length       = rb.length,
+			body_offset  = rb.body_offset,
+			compression  = rb.compression,
+			utf8_checked = !c.lax_utf8,
+			nodes        = rb.nodes,
+			raw_bufs     = rb.buffers,
+			bufs         = bufs,
+		}
+		for &fld, ci in c.info.schema.fields {
 			co := c.col_offs[ci]
 			for k in co.buf_lo ..< co.buf_lo + co.buf_n {
 				bdesc := rb.buffers[k]
@@ -455,20 +466,13 @@ build_flat_parallel :: proc(
 					bufs[k] = {lo = lo, n = u64(len(raw))}
 				}
 			}
-		}
-
-		bd := Batch_Data{length = rb.length, nodes = rb.nodes, bufs = bufs}
-		pre_backing := slab[:] if c.need_slab else c.src
-		for &fld, ci in c.info.schema.fields {
-			if verr := validate_prepared_field(pre_backing, &fld, &bd, c.col_offs[ci].node_lo, c.col_offs[ci].buf_lo); verr != nil {
+			pre_backing := slab[:] if c.need_slab else c.src
+			if verr := validate_prepared_field(pre_backing, &fld, &bd, co.node_lo, co.buf_lo, check_utf8 = !c.lax_utf8, lax_utf8 = c.lax_utf8, dups = c.dups, budget = c.budget, allocator = c.allocator); verr != nil {
 				res.err = verr
 				return
 			}
-		}
-		if c.need_slab && c.info.schema.has_formatted {
-			for &fld, ci in c.info.schema.fields {
-				if !field_needs_format(&fld) { continue }
-				if ferr := format_field_into_slab(&slab, &fld, &bd, c.col_offs[ci].node_lo, c.col_offs[ci].buf_lo, c.budget); ferr != nil {
+			if c.need_slab && field_needs_format(&fld) {
+				if ferr := format_field_into_slab(&slab, &fld, &bd, co.node_lo, co.buf_lo, c.budget); ferr != nil {
 					res.err = ferr
 					return
 				}
@@ -750,8 +754,15 @@ find :: proc(
 			bufs[k] = {lo = rb.body_offset + u64(bdesc.offset), n = u64(bdesc.length)}
 		}
 	}
-	bd := Batch_Data{length = rb.length, nodes = rb.nodes, bufs = bufs}
-	validate_prepared_field(src, &info.schema.fields[col_idx], &bd, co.node_lo, co.buf_lo) or_return
+	bd := Batch_Data{
+		length      = rb.length,
+		body_offset = rb.body_offset,
+		compression = rb.compression,
+		nodes       = rb.nodes,
+		raw_bufs    = rb.buffers,
+		bufs        = bufs,
+	}
+	validate_prepared_field(src, &info.schema.fields[col_idx], &bd, co.node_lo, co.buf_lo, check_utf8 = !(.Invalid_Utf8 in opts.tolerate), lax_utf8 = .Invalid_Utf8 in opts.tolerate, dups = opts.dups, budget = opts.budget, allocator = allocator) or_return
 
 	return find_in_field(src, &info.schema.fields[col_idx], &bd, co.node_lo, co.buf_lo, local_row, path[2:], dups, .Invalid_Utf8 in opts.tolerate)
 }

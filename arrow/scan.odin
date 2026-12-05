@@ -234,7 +234,8 @@ scan_with_stats :: proc(
 		col_offs := compute_col_offsets(&info.schema, allocator) or_return
 		defer delete(col_offs, allocator)
 
-		backing, owns_src, bdata, name_spans := prepare_batches(src, &info, col_offs, keep_cols, batch_lo, batch_hi, opts.budget, allocator, stats) or_return
+		lax_utf8 := .Invalid_Utf8 in opts.tolerate
+		backing, owns_src, bdata, name_spans := prepare_batches(src, &info, col_offs, keep_cols, batch_lo, batch_hi, opts.budget, allocator, stats, check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = opts.dups) or_return
 		defer {
 			for bd in bdata {
 				delete(bd.bufs, allocator)
@@ -658,7 +659,8 @@ scan_via_read_scan :: proc(
 		}
 		defer delete(col_offs, a)
 
-		backing, owns_src, bdata, name_spans, berr := prepare_batches(src, &info, col_offs, keep_cols, 0, len(info.batches), opts.budget, a)
+		lax_utf8_prep := .Invalid_Utf8 in opts.tolerate
+		backing, owns_src, bdata, name_spans, berr := prepare_batches(src, &info, col_offs, keep_cols, 0, len(info.batches), opts.budget, a, nil, check_utf8 = !lax_utf8_prep, lax_utf8 = lax_utf8_prep, dups = opts.dups)
 		if berr != nil {
 			return 0, berr, false
 		}

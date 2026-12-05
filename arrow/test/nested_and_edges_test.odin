@@ -1885,3 +1885,211 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 		testing.expect(t, is_fl && fl.kind == .Bad_Char)
 	}
 }
+
+@(test)
+arrow_validate_build_parity_and_fault_offsets :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	expect_exact_parity :: proc(t: ^testing.T, src: []u8, spec: arrow.Spec, opts := arrow.Options{}, label := "") {
+		verr := arrow.validate(src, spec, opts)
+		doc, berr := arrow.build(src, spec, opts)
+		if berr == nil {
+			defer tape.destroy(&doc)
+		}
+		if verr == nil {
+			testing.expectf(t, berr == nil, "%s: validate ok but build failed: %v", label, berr)
+			return
+		}
+		testing.expectf(t, berr != nil, "%s: validate failed (%v) but build succeeded", label, verr)
+		vf, vok := verr.(tape.Fault)
+		bf, bok := berr.(tape.Fault)
+		if vok && bok {
+			testing.expectf(t, vf.at == bf.at && vf.kind == bf.kind && vf.detail == bf.detail && vf.rules == bf.rules,
+				"%s: fault mismatch validate=(at=%d kind=%v detail=%d) build=(at=%d kind=%v detail=%d)",
+				label, vf.at, vf.kind, vf.detail, bf.at, bf.kind, bf.detail)
+		} else {
+			testing.expectf(t, verr == berr, "%s: error mismatch validate=%v build=%v", label, verr, berr)
+		}
+	}
+
+	// 1. Struct with NULL row whose child Utf8 cell holds invalid UTF-8: both refuse at exact same byte offset.
+	{
+		st_children := [1]arrow.Field{{name = "k", kind = .Utf8, nullable = true}}
+		fields := [1]arrow.Field{{name = "meta", kind = .Struct, nullable = true, children = st_children[:]}}
+		st_val := [1]u8{0x00} // row 0 is NULL struct
+		k_offs := transmute([8]u8)[2]i32le{0, 2}
+		k_data := [2]u8{'a', 0xFF} // invalid UTF-8 inside NULL struct child
+		fns := [2]arrow.Field_Node{{length = 1, null_count = 1}, {length = 1, null_count = 0}}
+		bufs := [4][]u8{st_val[:], nil, k_offs[:], k_data[:]}
+		s := build_custom_ipc_stream(fields[:], []i64{1}, [][]arrow.Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
+		defer delete(s)
+		verr := arrow.validate(s, .Stream)
+		testing.expect(t, verr != nil)
+		expect_exact_parity(t, s, .Stream, {}, "null-struct-bad-utf8")
+	}
+
+	// 2. List<Utf8> with unreferenced child element holding invalid UTF-8, and List with non-monotonic offsets.
+	{
+		elem := [1]arrow.Field{{name = "item", kind = .Utf8, nullable = true}}
+		fields := [1]arrow.Field{{name = "tags", kind = .List, nullable = true, children = elem[:]}}
+
+		// 2a: Unreferenced child element at index 0 (`offsets = [0, 0]`, child length = 1 with invalid UTF-8).
+		l_offs := transmute([8]u8)[2]i32le{0, 0}
+		c_offs := transmute([8]u8)[2]i32le{0, 2}
+		c_data := [2]u8{'x', 0x80}
+		fns := [2]arrow.Field_Node{{length = 1}, {length = 1}}
+		bufs := [5][]u8{nil, l_offs[:], nil, c_offs[:], c_data[:]}
+		s_unref := build_custom_ipc_stream(fields[:], []i64{1}, [][]arrow.Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
+		defer delete(s_unref)
+		testing.expect(t, arrow.validate(s_unref, .Stream) != nil)
+		expect_exact_parity(t, s_unref, .Stream, {}, "list-unref-bad-utf8")
+
+		// 2b: Non-monotonic List offsets buffer reports exact buffer offset in both validate and build.
+		bad_loffs := transmute([12]u8)[3]i32le{0, 2, 1}
+		c_offs2 := transmute([12]u8)[3]i32le{0, 1, 2}
+		c_data2 := [2]u8{'a', 'b'}
+		fns2 := [2]arrow.Field_Node{{length = 2}, {length = 2}}
+		bufs2 := [5][]u8{nil, bad_loffs[:], nil, c_offs2[:], c_data2[:]}
+		s_off := build_custom_ipc_stream(fields[:], []i64{2}, [][]arrow.Field_Node{fns2[:]}, [][][]u8{bufs2[:]}, .None)
+		defer delete(s_off)
+		verr := arrow.validate(s_off, .Stream)
+		vf, vok := verr.(tape.Fault)
+		testing.expect(t, vok && vf.at > 0)
+		expect_exact_parity(t, s_off, .Stream, {}, "list-bad-offsets")
+	}
+
+	// 3. Map<Utf8, Int64> duplicate keys under `dups = .Refuse`: exact fault kind and byte offset match.
+	{
+		kv := [2]arrow.Field{
+			{name = "key", kind = .Utf8, nullable = false},
+			{name = "value", kind = .Int, bit_width = 64, is_signed = true, nullable = true},
+		}
+		entries := [1]arrow.Field{{name = "entries", kind = .Struct, nullable = false, children = kv[:]}}
+		fields := [1]arrow.Field{{name = "m", kind = .Map, nullable = true, children = entries[:]}}
+		m_offs := transmute([8]u8)[2]i32le{0, 2}
+		k_offs := transmute([12]u8)[3]i32le{0, 1, 2}
+		k_data := [2]u8{'a', 'a'}
+		v_data := transmute([16]u8)[2]i64le{1, 2}
+		fns := [4]arrow.Field_Node{{length = 1}, {length = 2}, {length = 2}, {length = 2}}
+		bufs := [8][]u8{nil, m_offs[:], nil, nil, k_offs[:], k_data[:], nil, v_data[:]}
+		s := build_custom_ipc_stream(fields[:], []i64{1}, [][]arrow.Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
+		defer delete(s)
+		verr := arrow.validate(s, .Stream, {dups = .Refuse})
+		vf, vok := verr.(tape.Fault)
+		testing.expect(t, vok && vf.kind == .Duplicate_Key)
+		expect_exact_parity(t, s, .Stream, {dups = .Refuse}, "map-dup-keys")
+	}
+
+	// 4. Time32 column with invalid time-of-day (-1): validate and build BOTH refuse at the true `src` buffer offset (not slab offset).
+	{
+		fields := [1]arrow.Field{{name = "t", kind = .Time, bit_width = 32, time_unit = .Second, nullable = false}}
+		bad_time := transmute([4]u8)i32le(-1)
+		fns := [1]arrow.Field_Node{{length = 1}}
+		bufs := [2][]u8{nil, bad_time[:]}
+		s := build_custom_ipc_stream(fields[:], []i64{1}, [][]arrow.Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
+		defer delete(s)
+		verr := arrow.validate(s, .Stream)
+		vf, vok := verr.(tape.Fault)
+		testing.expect(t, vok && vf.at > 0 && vf.at < u64(len(s)))
+		expect_exact_parity(t, s, .Stream, {}, "invalid-time-value")
+	}
+
+	// 5. ZSTD-compressed batch with truncated/invalid buffer reports matching true `src` offset.
+	{
+		fields := [2]arrow.Field{
+			{name = "id", kind = .Int, bit_width = 64, is_signed = true, nullable = false},
+			{name = "name", kind = .Utf8, nullable = false},
+		}
+		// Valid Z_INTS + valid Z_OFFS + corrupted Z_STRS (flip payload byte so zstd fails or decompressed data fails).
+		bad_zstrs := Z_STRS
+		bad_zstrs[10] ~= 0xFF
+		z_ints := wrap_ipc_compressed(512, Z_INTS[:])
+		defer delete(z_ints)
+		z_offs := wrap_ipc_compressed(260, Z_OFFS[:])
+		defer delete(z_offs)
+		z_strs := wrap_ipc_compressed(384, bad_zstrs[:])
+		defer delete(z_strs)
+		fns := [2]arrow.Field_Node{{length = 64}, {length = 64}}
+		bufs := [5][]u8{nil, z_ints, nil, z_offs, z_strs}
+		s := build_custom_ipc_stream(fields[:], []i64{64}, [][]arrow.Field_Node{fns[:]}, [][][]u8{bufs[:]}, .Zstd)
+		defer delete(s)
+		verr := arrow.validate(s, .Stream)
+		testing.expect(t, verr != nil)
+		expect_exact_parity(t, s, .Stream, {}, "zstd-corrupt-buf")
+	}
+
+	// 6. Parallel flat `build` (`host.Pool` runner) matches `validate` on multi-batch corruption.
+	{
+		pool: host.Pool
+		testing.expect(t, host.pool_init(&pool, 2) == nil)
+		defer host.pool_destroy(&pool)
+
+		fields := [1]arrow.Field{{name = "s", kind = .Utf8, nullable = false}}
+		ok_offs := transmute([8]u8)[2]i32le{0, 2}
+		ok_data := [2]u8{'o', 'k'}
+		bad_data := [2]u8{'x', 0xFF}
+		fn1 := [1]arrow.Field_Node{{length = 1}}
+		b1 := [3][]u8{nil, ok_offs[:], ok_data[:]}
+		b2 := [3][]u8{nil, ok_offs[:], bad_data[:]}
+		s := build_custom_ipc_stream(fields[:], []i64{1, 1}, [][]arrow.Field_Node{fn1[:], fn1[:]}, [][][]u8{b1[:], b2[:]}, .None)
+		defer delete(s)
+		verr := arrow.validate(s, .Stream)
+		testing.expect(t, verr != nil)
+		expect_exact_parity(t, s, .Stream, {}, "multi-batch-serial")
+		expect_exact_parity(t, s, .Stream, {runner = &pool.runner}, "multi-batch-parallel")
+	}
+
+	// 7. Deterministic mutation sweep over rich nested Arrow IPC File and Stream: 100% verdict + fault-offset parity.
+	{
+		src_json := transmute([]u8)string(`[
+			{"id":1,"name":"alice","tags":["a","bb"],"meta":{"k":"v1","n":10},"nested":[{"a":"x","b":[1,2]}]},
+			{"id":2,"name":null,"tags":null,"meta":null,"nested":[]},
+			{"id":3,"name":"carol","tags":["c"],"meta":{"k":"v3","n":30},"nested":[{"a":"y","b":[3,4,5]}]},
+			{"id":4,"name":"dave","tags":[],"meta":{"k":"v4","n":40},"nested":[{"a":"z","b":[]}]}
+		]`)
+		jdoc, jerr := json.build(src_json)
+		testing.expect_value(t, jerr, nil)
+		defer tape.destroy(&jdoc)
+
+		for spec in ([2]arrow.Spec{.File, .Stream}) {
+			base, _, werr := arrow.write(&jdoc, spec)
+			testing.expect_value(t, werr, nil)
+			defer delete(base)
+			testing.expect_value(t, arrow.validate(base, spec), nil)
+
+			mut := make([]u8, len(base))
+			defer delete(mut)
+			rng := u64(0x9E3779B97F4A7C15)
+			next_rng :: proc(s: ^u64) -> u64 {
+				x := s^
+				x ~= x >> 12
+				x ~= x << 25
+				x ~= x >> 27
+				s^ = x
+				return x * 2685821657736338717
+			}
+			for _ in 0 ..< 64 {
+				copy(mut, base)
+				n := len(base)
+				slice_mut := mut
+				mode := next_rng(&rng) % 5
+				switch mode {
+				case 0, 1: // bit flip
+					idx := int(next_rng(&rng) % u64(n))
+					bit := u8(1) << (next_rng(&rng) & 7)
+					mut[idx] ~= bit
+				case 2: // truncate
+					cut := 8 + int(next_rng(&rng) % u64(n - 8))
+					slice_mut = mut[:cut]
+				case 3: // zero 4 bytes
+					idx := int(next_rng(&rng) % u64(n - 4))
+					for k in 0 ..< 4 { mut[idx + k] = 0 }
+				case 4: // 0x7FFFFFFF overwrite
+					idx := int(next_rng(&rng) % u64(n - 4))
+					mut[idx], mut[idx + 1], mut[idx + 2], mut[idx + 3] = 0xFF, 0xFF, 0xFF, 0x7F
+				}
+				expect_exact_parity(t, slice_mut, spec, {}, "nested-mutation")
+			}
+		}
+	}
+}
