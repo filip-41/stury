@@ -80,6 +80,11 @@ format_ext :: #force_inline proc "contextless" (doc: ^Document) -> ^Format_Ext {
 	return &doc.ext.format if doc.ext != nil else nil
 }
 
+// Whether non-empty string `s` aliases memory inside `buf`.
+aliases_buf :: #force_inline proc "contextless" (s: string, buf: []u8) -> bool {
+	return len(s) > 0 && len(buf) > 0 && uintptr(raw_data(s)) - uintptr(raw_data(buf)) < uintptr(len(buf))
+}
+
 // The text of a scalar node or key, of a document or of a format and the text the node was read in.
 node_text :: proc {
 	node_text_of,

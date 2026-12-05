@@ -519,11 +519,11 @@ decode_token_text_tmp :: proc(doc: ^tape.Document, t: tape.Token, allocator: run
 	}
 	buf := alloc_exact_uninit(u8, room, allocator) or_return
 	if ds, ok := tape.node_text(doc, t, buf); ok {
-		if raw_data(ds) == raw_data(buf) {
+		if tape.aliases_buf(ds, buf) {
 			return {text = ds, buf = buf}, nil
 		}
 		delete(buf, allocator)
-		return {text = ds}, nil
+		return {text = ds if len(ds) > 0 else ""}, nil
 	}
 	delete(buf, allocator)
 	return {}, nil
@@ -869,7 +869,7 @@ collect_base_facts :: proc(doc: ^tape.Document, node: tape.Node_Index, kind: tap
 HEX_DIGITS := "0123456789abcdef"
 
 // Appends a quoted escaped string (JSON or TOML basic string) to `out`.
-append_quoted_escaped :: proc(out: ^[dynamic]u8, s: string, quote: u8, escape_del := false) -> runtime.Allocator_Error {
+append_quoted_escaped :: proc(out: ^[dynamic]u8, s: string, quote: u8, escape_del := true) -> runtime.Allocator_Error {
 	reserve(out, len(out) + len(s) + 2) or_return
 	append(out, quote) or_return
 	bytes := transmute([]u8)s

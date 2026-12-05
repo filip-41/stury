@@ -1156,3 +1156,36 @@ splice_document_cut_root_close_and_spanless_facts :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+decode_token_text_tmp_retains_right_aligned_buffer :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	// Mock format whose `decode` writes right-aligned inside `dst` (like `cbor.integer_text` writing `buf[16:21]`).
+	right_room :: proc "contextless" (src: []u8, tok: tape.Token, ext: ^tape.Format_Ext) -> int {
+		_ = src; _ = tok; _ = ext
+		return 64
+	}
+	right_decode :: proc "contextless" (src: []u8, tok: tape.Token, dst: []u8, ext: ^tape.Format_Ext) -> (string, bool) {
+		_ = src; _ = tok; _ = ext
+		val := "65535"
+		if len(dst) < len(val) { return "", false }
+		start := len(dst) - len(val)
+		copy(dst[start:], val)
+		return string(dst[start:]), true
+	}
+	fmt_right := MOCK_JSON_FMT
+	fmt_right.room = right_room
+	fmt_right.decode = right_decode
+
+	src := transmute([]u8)string("x")
+	nodes := [1]tape.Node{{lo = 0, n = 1, kind = .Number, role = .Key, spelling = tape.SPELLING_DECODE}}
+	doc := tape.Document{src = src, nodes = nodes[:], format = &fmt_right}
+
+	tk, err := edit.decode_node_text_tmp(&doc, 0, alloc)
+	testing.expect_value(t, err, nil)
+	defer edit.free_tmp_text(tk, alloc)
+	testing.expect(t, tk.buf != nil)
+	testing.expect_value(t, tk.text, "65535")
+}
