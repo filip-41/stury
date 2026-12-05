@@ -43,6 +43,8 @@ records_open :: proc(src: []u8, framing := tape.Framing.Concatenated, spec := Sp
 		r.err, r.at = tape.Bad_Option{"framing"}, .Done
 	} else if e = tape.records_path_refused(&FORMATS[spec], framing, path, opts); e != nil {
 		r.err, r.at = e, .Done
+	} else {
+		r.spec = effective_spec(spec, opts)
 	}
 	return
 }
@@ -106,7 +108,7 @@ records_find_one :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: [
 	walk :: #force_inline proc(br: ^tape.Records, lo, cut: u64, _: bool, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
 		return yaml_record_walk(container_of(br, Records, "records"), S, LAX, lo, cut, h, regs, a, ctx, build.finder_key_skip_hook)
 	}
-	return build.records_find(r, path, out, answers, &FORMATS[S], &RULES, read, caller, respell_number, nil, frame, walk)
+	return build.records_find(r, path, out, answers, &FORMATS[S], &RULES, read, caller, respell_of(r.opts), nil, frame, walk)
 }
 
 @(private)
@@ -128,8 +130,9 @@ records_scan_one :: #force_no_inline proc(
 		return yaml_record_walk(rec, S, LAX, lo, cut, h, regs, a, ctx, build.scanner_key_skip_hook)
 	}
 	n := build.records_scan(r, demand, out, docs, &FORMATS[S], &RULES, read, caller, nil, node_bound, frame, walk, doc_alloc, keep_block, lent_inout)
+	dated := dialect_of(r.opts) == .Yaml_1_1
 	for &doc in docs[:n] {
-		doc, _ = spelled_present(doc, nil)
+		doc, _ = spelled_present(doc, nil, dated)
 	}
 	return n
 }

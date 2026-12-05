@@ -4,6 +4,7 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:io"
 import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
@@ -845,8 +846,10 @@ write_steps :: proc(out: ^write.Out, w: ^write.Tree, strict, ordered, is_cbor: b
 				return
 			}
 		}
+		norm_buf: [128]u8 = ---
+		norm_n := 0
 		when FACTS {
-			put_node_tags(out, w, s, strict, is_cbor, lost)
+			norm_n = put_node_tags(out, w, s, strict, is_cbor, lost, norm_buf[:])
 		}
 		if s.kind == .Open {
 			node := w.nodes[s.node]
@@ -856,6 +859,9 @@ write_steps :: proc(out: ^write.Out, w: ^write.Tree, strict, ordered, is_cbor: b
 				return
 			}
 			put_head(out, 5 if node.kind == .Object else 4, u64(count))
+		} else if norm_n > 0 {
+			put_head(out, 3, u64(norm_n))
+			write.put(out, norm_buf[:norm_n])
 		} else if !put_scalar(out, w, s.node, strict) {
 			return
 		}
@@ -866,11 +872,11 @@ write_steps :: proc(out: ^write.Out, w: ^write.Tree, strict, ordered, is_cbor: b
 // facts CBOR spells. Under `strict` on a CBOR-read folded number (tags 2..5), the innermost `.Tag_Number` is skipped
 // because `put_cbor_folded` writes its preferred tag or collapses it to an integer. Records dropped kinds in `lost`.
 @(private)
-put_node_tags :: proc(out: ^write.Out, w: ^write.Tree, s: write.Step, strict, is_cbor: bool, lost: ^tape.Facts) {
+put_node_tags :: proc(out: ^write.Out, w: ^write.Tree, s: write.Step, strict, is_cbor: bool, lost: ^tape.Facts, norm_buf: []u8) -> (norm_n: int) {
 	doc := w.doc
 	d := tape.date_kind(doc, s.node)
 	if d == .None && len(s.facts) == 0 {
-		return
+		return 0
 	}
 	text: string
 	have_text := false
@@ -887,10 +893,15 @@ put_node_tags :: proc(out: ^write.Out, w: ^write.Tree, s: write.Step, strict, is
 	if d != .None {
 		if tt, ok := text_tag_of(tape.DATE_NAMES[d]); ok {
 			tarr := [1]Text_Tag{tt}
-			if put_text_tags(out, tarr[:], node_text_lazy(w, s.node, &text, &have_text)) < 1 {
-				lost^ += {.Tag}
-			} else {
+			txt := node_text_lazy(w, s.node, &text, &have_text)
+			if put_text_tags(out, tarr[:], txt) >= 1 {
 				date_emitted = true
+			} else if nn, ht, ho, nok := spell.normalize_yaml_timestamp(norm_buf, txt); nok && ((d == .Datetime && ht && ho) || (d == .Local_Date && !ht)) {
+				put_head(out, 6, 0 if d == .Datetime else FULL_DATE_TAG)
+				norm_n = nn
+				date_emitted = true
+			} else {
+				lost^ += {.Tag}
 			}
 		} else {
 			lost^ += {.Tag}
@@ -937,8 +948,19 @@ put_node_tags :: proc(out: ^write.Out, w: ^write.Tree, s: write.Step, strict, is
 				continue
 			}
 			if tt, ok := text_tag_of(string(tape.span_bytes(doc, f.lo, f.n))); ok {
+				if date_emitted && tt.kind == .Timestamp {
+					continue
+				}
 				tarr := [1]Text_Tag{tt}
-				if put_text_tags(out, tarr[:], node_text_lazy(w, s.node, &text, &have_text)) < 1 {
+				txt := node_text_lazy(w, s.node, &text, &have_text)
+				if put_text_tags(out, tarr[:], txt) < 1 {
+					if tt.kind == .Timestamp && norm_n == 0 {
+						if nn, ht, ho, nok := spell.normalize_yaml_timestamp(norm_buf, txt); nok && (!ht || ho) {
+							put_head(out, 6, 0 if ht else FULL_DATE_TAG)
+							norm_n = nn
+							continue
+						}
+					}
 					lost^ += {.Tag}
 				}
 			} else {
@@ -946,6 +968,7 @@ put_node_tags :: proc(out: ^write.Out, w: ^write.Tree, s: write.Step, strict, is
 			}
 		}
 	}
+	return norm_n
 }
 
 // Whether CBOR number node `t` is a tag-folded number (bignum, decimal fraction or bigfloat).

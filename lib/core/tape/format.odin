@@ -136,7 +136,7 @@ Xml_Options :: struct {
 	arrays: Xml_Arrays,
 }
 
-// Which YAML 1.2 standard schema resolves untagged plain scalars and validates explicit schema tags:
+// Which YAML standard schema resolves untagged plain scalars and validates explicit schema tags:
 // - `.Core` (default, YAML 1.2 §10.3): full Core Schema (`null`/`Null`/`NULL`/`~`/empty -> `.Null`;
 //   `true`/`True`/`TRUE`/`false`/`False`/`FALSE` -> `.True`/`.False`; decimal, `+`-prefixed, leading-zero,
 //   `.5`/`5.`, `0o` octal, `0x` hex, `.inf`/`.nan` -> `.Number`; everything else -> `.String`).
@@ -149,10 +149,15 @@ Xml_Options :: struct {
 // - `.Failsafe` (YAML 1.2 §10.1 Failsafe Schema): every untagged scalar (including `null`, `~`, `true`, `false`,
 //   numbers, and empty plain scalars) resolves to `.String`; explicit `!!str` is accepted and non-failsafe tags
 //   are kept as generic tags with `.String` values (zero implicit coercion).
+// - `.Yaml_1_1` (YAML 1.1 compatibility mode): adds `y`/`Y`/`yes`/`Yes`/`YES`/`on`/`On`/`ON` and
+//   `n`/`N`/`no`/`No`/`NO`/`off`/`Off`/`OFF` plain booleans, legacy `0[0-7_]+` octal (leaving `08`/`09` strings),
+//   `0b[0-1_]+` binary, numeric underscores (`1_000_000`, `0x1_F`, `1_234.56`), calendar/ISO timestamps as `.Dates`
+//   values, and automatic `<<` mapping merge keys (sexagesimal numbers are intentionally skipped).
 Yaml_Dialect :: enum u8 {
 	Core,
 	Json,
 	Failsafe,
+	Yaml_1_1,
 }
 
 // The options of a YAML text. They change how scalars resolve during reads, so a document records none of them.

@@ -23,6 +23,19 @@ dialect_of :: #force_inline proc "contextless" (opts: Options) -> tape.Yaml_Dial
 	return y.dialect
 }
 
+@(private)
+effective_spec_dialect :: #force_inline proc "contextless" (spec: Spec, dialect: tape.Yaml_Dialect) -> Spec {
+	if spec == .Yaml_1_2 && dialect == .Yaml_1_1 {
+		return .Yaml_Merge
+	}
+	return spec
+}
+
+@(private)
+effective_spec :: #force_inline proc "contextless" (spec: Spec, opts: Options) -> Spec {
+	return effective_spec_dialect(spec, dialect_of(opts))
+}
+
 // Central base Format_Id for YAML specs (14..15: Yaml_1_2, Yaml_Merge).
 @(private)
 ID :: tape.FORMAT_ID_YAML
@@ -90,22 +103,27 @@ BLOCK_INDENT_MASK :: u16((0x1F << 6) | (0x3 << 14))
 @(private)
 MAX_BLOCK_INDENT :: 127
 
+// Flag on `Number_Spelling.Block_Num` (bit 5, free of `SPELLING_SHARED`, `TEXT_STYLE`, `NUMBER_KIND`, and
+// `BLOCK_INDENT_MASK`) marking a YAML 1.1 legacy `0[0-7_]+` octal block scalar.
+@(private)
+BLOCK_NUM_OCTAL :: u16(1 << 5)
+
 // How a `.Number` node is written, stored in bits `0..3` (`tape.NUMBER_KIND`). Values with `tape.NUMBER_TEXT` (`>= 8`)
 // carry their scalar text style in `tape.TEXT_STYLE` (`bits 11..13`) and do not share digit-count bits; `Block_*` also
 // pack explicit block indentation (`1..127`) in `BLOCK_INDENT_MASK` (`bits 6..10` + `14..15`).
 @(private)
 Number_Spelling :: enum u16 {
 	Plain               = 0,  // unquoted RFC 8259 decimal
-	Decimal             = 1,  // non-strict YAML decimal (`007`, `+3`, `.5`, `5.`, `-00`)
-	Hex                 = 2,  // unquoted `0x...` (`tape.NUMBER_HEX`)
-	Octal               = 3,  // unquoted `0o...` (`tape.NUMBER_OCTAL`)
-	// 4 is reserved for `tape.NUMBER_BINARY`.
+	Decimal             = 1,  // non-strict YAML decimal (`007`, `+3`, `.5`, `5.`, `-00`, `1_000`, `1_234.56`)
+	Hex                 = 2,  // unquoted `0x...` / `±0x...` (`tape.NUMBER_HEX`)
+	Octal               = 3,  // unquoted `0o...` or YAML 1.1 `±0[0-7_]+` (`tape.NUMBER_OCTAL`)
+	Binary              = 4,  // unquoted YAML 1.1 `±0b[0-1_]+` (`tape.NUMBER_BINARY`)
 	Inf                 = 5,  // unquoted `.inf`, `+.Inf`, `-.INF`
 	Nan                 = 6,  // unquoted `.nan`, `.NaN`, `.NAN`
 	Forced_Float        = 7,  // unquoted decimal/radix coerced by `!!float`
 	Quoted_Decimal      = 8,  // single/double-quoted `!!int` or `!!float` decimal (`tape.NUMBER_TEXT`)
 	Quoted_Hex          = 9,  // single/double-quoted `0x...` under `!!int`/`!!float`
-	Quoted_Octal        = 10, // single/double-quoted `0o...` under `!!int`/`!!float`
+	Quoted_Octal        = 10, // single/double-quoted `0o...` or YAML 1.1 `±0[0-7_]+` under `!!int`/`!!float`
 	Quoted_Inf          = 11, // single/double-quoted `.inf` under `!!float`
 	Quoted_Nan          = 12, // single/double-quoted `.nan` under `!!float`
 	Quoted_Forced_Float = 13, // single/double-quoted decimal/radix coerced by `!!float`
@@ -115,14 +133,17 @@ Number_Spelling :: enum u16 {
 
 #assert(u16(Number_Spelling.Hex) == tape.NUMBER_HEX)
 #assert(u16(Number_Spelling.Octal) == tape.NUMBER_OCTAL)
+#assert(u16(Number_Spelling.Binary) == tape.NUMBER_BINARY)
 #assert(u16(Number_Spelling.Forced_Float) & tape.NUMBER_TEXT == 0)
 #assert(u16(Number_Spelling.Quoted_Decimal) & tape.NUMBER_TEXT != 0)
 #assert(u16(max(Number_Spelling)) <= tape.NUMBER_KIND)
-#assert(BLOCK_INDENT_MASK & (tape.SPELLING_SHARED | tape.TEXT_STYLE | tape.NUMBER_KIND) == 0)
+#assert(BLOCK_INDENT_MASK & (tape.SPELLING_SHARED | tape.TEXT_STYLE | tape.NUMBER_KIND | BLOCK_NUM_OCTAL) == 0)
+#assert(BLOCK_NUM_OCTAL & (tape.SPELLING_SHARED | tape.TEXT_STYLE | tape.NUMBER_KIND) == 0)
 
 @(private)
 text_style_of :: #force_inline proc "contextless" (spelling: u16) -> tape.Style {
-	return tape.Style(u16(tape.Style.Plain) + ((spelling & tape.TEXT_STYLE) >> tape.TEXT_STYLE_SHIFT))
+	k := (spelling & tape.TEXT_STYLE) >> tape.TEXT_STYLE_SHIFT
+	return tape.Style(u16(tape.Style.Plain) + (0 if k == 7 else k))
 }
 
 @(private)
@@ -382,14 +403,31 @@ flow_close_end :: proc "contextless" (src: []u8, lo: u64) -> u64 #no_bounds_chec
 	return min(at, u64(len(src)))
 }
 
-// Marks `.Styles` on a built or scanned YAML document and records `.Style` in `doc.present`.
+// Marks `.Styles` (and `.Dates` under YAML 1.1) on a built or scanned YAML document and records `.Style` (and `.Tag`
+// when any node spells a date) in `doc.present`.
 @(private)
-spelled_present :: #force_inline proc "contextless" (doc: tape.Document, err: tape.Error) -> (tape.Document, tape.Error) {
+spelled_present :: #force_inline proc "contextless" (doc: tape.Document, err: tape.Error, dated := false) -> (tape.Document, tape.Error) {
 	doc := doc
 	if err != nil || len(doc.nodes) == 0 {
 		return doc, err
 	}
 	doc.flags += {.Styles}
 	doc.present += {.Style}
+	if dated {
+		spelled_present_dates(&doc)
+	}
 	return doc, nil
+}
+
+@(private = "file", cold)
+spelled_present_dates :: proc "contextless" (doc: ^tape.Document) #no_bounds_check {
+	doc.flags += {.Dates}
+	if .Tag not_in doc.present {
+		for n in doc.nodes {
+			if n.kind == .String && n.role == .Value && n.spelling & tape.TEXT_STYLE == tape.STYLE_DATED {
+				doc.present += {.Tag}
+				break
+			}
+		}
+	}
 }

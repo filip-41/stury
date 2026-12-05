@@ -36,7 +36,7 @@ unmarshal :: #force_inline proc(src: []u8, target: ^$T, spec := Spec.Yaml_1_2, r
 
 @(private)
 unmarshal_type :: #force_inline proc(src: []u8, target: rawptr, T: typeid, spec: Spec, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> Error {
-	switch spec {
+	switch effective_spec(spec, opts) {
 	case .Yaml_1_2:
 		return unmarshal_spec(src, target, T, .Yaml_1_2, read, opts, allocator)
 	case .Yaml_Merge:

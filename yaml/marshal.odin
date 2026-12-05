@@ -9,8 +9,8 @@ import "stury:lib/ops/typed"
 import "stury:lib/ops/write"
 
 // Typed writes: an Odin value written as YAML by the plan `plan_make` makes, matching `unmarshal` tags (`yaml`, else
-// `stury`). Emits directly into the output buffer via `typed.marshal_direct` for Core and JSON dialects in both block
-// and compact flow styles, falling back to the token writer for `.Failsafe` or non-root `opts.node`.
+// `stury`). Emits directly into the output buffer via `typed.marshal_direct` for Core, JSON, and YAML 1.1 dialects in
+// both block and compact flow styles, falling back to the token writer for `.Failsafe` or non-root `opts.node`.
 
 marshal :: proc(value: ^$T, spec := Spec.Yaml_1_2, opts := Write_Options{}, plan: ^Plan = nil, allocator := context.allocator) -> (text: []u8, err: Write_Error) {
 	return marshal_run({}, value, T, spec, opts, plan, allocator)

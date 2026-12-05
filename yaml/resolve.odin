@@ -5,17 +5,20 @@ import "base:runtime"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
-// YAML 1.2 Core Schema resolution, tag handle matching, `!!binary` base64 validation, and number parsing.
+// YAML schema resolution (1.2 Core/JSON/Failsafe and 1.1), tag handle matching, `!!binary` base64 validation,
+// timestamp validation, and number parsing.
 
 @(private)
 Class :: enum u8 {
 	Text,
+	Timestamp,
 	Null,
 	False,
 	True,
 	Decimal,
 	Hex,
 	Octal,
+	Binary,
 	Inf,
 	Nan,
 }
@@ -223,11 +226,12 @@ classify_json_lexical :: proc "contextless" (text: []u8) -> (class: Class, integ
 	return .Decimal, !d.has_dot && !d.has_e, u64(d.int_digits), u64(d.frac_digits), d.has_e
 }
 
-@(private)
-yaml_decimal :: proc "contextless" (text: []u8) -> (num: spell.Number, integer, ok: bool) #no_bounds_check {
+@(private, cold)
+yaml_decimal :: #force_no_inline proc "contextless" (text: []u8) -> (num: spell.Number, integer, ok: bool) #no_bounds_check {
 	d := scan_decimal(text)
 	if !d.ok { return }
 	n := len(text)
+	norm: [4224]u8 = ---
 	if !d.has_dot && !d.has_e {
 		k := d.int_start
 		for k < n && text[k] == '0' { k += 1 }
@@ -240,7 +244,6 @@ yaml_decimal :: proc "contextless" (text: []u8) -> (num: spell.Number, integer, 
 			if d.neg && val <= u64(1) << 63 { return {u64(0) - val, .Int}, true, true }
 		}
 		if sig > 4096 { return {0, .Wide}, true, true }
-		norm: [4104]u8 = ---
 		m := 0
 		if d.neg { norm[0] = '-'; m = 1 }
 		copy(norm[m:], text[k:n]); m += sig
@@ -253,7 +256,6 @@ yaml_decimal :: proc "contextless" (text: []u8) -> (num: spell.Number, integer, 
 	clean_int := int_end - k
 	rest_start := int_end + int(d.has_dot) + d.frac_digits
 	if 1 + max(clean_int, 1) + 1 + max(d.frac_digits, 1) + (n - rest_start) > 4200 { return {0, .Wide}, false, true }
-	norm: [4224]u8 = ---
 	m := 0
 	if d.neg { norm[m] = '-'; m += 1 }
 	if clean_int == 0 { norm[m] = '0'; m += 1 } else { copy(norm[m:], text[k:int_end]); m += clean_int }
@@ -278,20 +280,187 @@ all_digits :: proc "contextless" (s: []u8, base: u8) -> bool {
 	return true
 }
 
+@(private = "file")
+all_digits_under :: proc "contextless" (s: []u8, base: u8) -> bool #no_bounds_check {
+	digits := 0
+	for b in s {
+		if b == '_' { continue }
+		if spell.HEX_NIBBLE[b] >= base { return false }
+		digits += 1
+	}
+	return digits > 0
+}
+
+@(private = "file")
+word_class_11 :: proc "contextless" (text: []u8) -> Class #no_bounds_check {
+	switch len(text) {
+	case 1:
+		switch text[0] {
+		case 'y', 'Y': return .True
+		case 'n', 'N': return .False
+		case '~':      return .Null
+		}
+	case 2:
+		switch string(text) {
+		case "on", "On", "ON": return .True
+		case "no", "No", "NO": return .False
+		}
+	case 3:
+		switch string(text) {
+		case "yes", "Yes", "YES": return .True
+		case "off", "Off", "OFF": return .False
+		}
+	case 4:
+		switch string(text) {
+		case "null", "Null", "NULL": return .Null
+		case "true", "True", "TRUE": return .True
+		}
+	case 5:
+		switch string(text) {
+		case "false", "False", "FALSE": return .False
+		}
+	}
+	return .Text
+}
+
+@(private = "file")
+Dec11_Scan :: struct {
+	int_digits, frac_digits, int_raw: int,
+	has_plus, has_dot, has_e, has_under, first_zero, ok: bool,
+}
+
+// Scanner for YAML 1.1 decimal integers and floats (supports `_` in mantissa; skips sexagesimal).
+@(private = "file")
+scan_decimal_11 :: proc "contextless" (text: []u8) -> (d: Dec11_Scan) #no_bounds_check {
+	scan_digits :: #force_inline proc "contextless" (text: []u8, i: ^int, under: ^bool) -> int #no_bounds_check {
+		cnt := 0
+		for i^ < len(text) {
+			c := text[i^]
+			if c >= '0' && c <= '9' { cnt += 1; i^ += 1 } else if c == '_' { under^ = true; i^ += 1 } else { break }
+		}
+		return cnt
+	}
+	n := len(text)
+	if n == 0 { return }
+	i := 0
+	if text[0] == '+' || text[0] == '-' {
+		d.has_plus, i = text[0] == '+', 1
+		if i >= n { return }
+	}
+	if text[i] == '_' { return }
+	int_start := i
+	d.first_zero = text[i] == '0'
+	d.int_digits = scan_digits(text, &i, &d.has_under)
+	d.int_raw = i - int_start
+	if i < n && text[i] == '.' {
+		d.has_dot = true
+		i += 1
+		if i < n && text[i] == '_' && d.int_digits == 0 { return }
+		d.frac_digits = scan_digits(text, &i, &d.has_under)
+	}
+	if d.int_digits + d.frac_digits == 0 { return }
+	if i < n && (text[i] == 'e' || text[i] == 'E') {
+		d.has_e = true
+		i += 1
+		if i < n && (text[i] == '+' || text[i] == '-') { i += 1 }
+		es := i
+		for i < n && text[i] >= '0' && text[i] <= '9' { i += 1 }
+		if i == es { return }
+	}
+	if i != n { return }
+	// In YAML 1.1, integers with leading `0` followed by non-octal digits (`08`, `09`) or `0_` stay strings.
+	if !d.has_dot && !d.has_e && d.first_zero && d.int_raw > 1 { return }
+	d.ok = true
+	return
+}
+
 @(private)
-Core_Type :: enum u8 { None, Str, Int, Float, Bool, Null, Binary, Seq, Map }
+classify_11_lexical :: proc "contextless" (text: []u8) -> (class: Class, dk: tape.Date_Kind, integer, strict: bool, int_d, frac_d: u64, has_exp, has_point: bool) #no_bounds_check {
+	n := len(text)
+	if n == 0 { return .Null, .None, false, false, 0, 0, false, false }
+	switch text[0] {
+	case '~':
+		return .Null if n == 1 else .Text, .None, false, false, 0, 0, false, false
+	case 'y', 'Y', 'n', 'N', 'o', 'O', 't', 'T', 'f', 'F':
+		return word_class_11(text), .None, false, false, 0, 0, false, false
+	case '0' ..= '9':
+		if n >= 10 && text[4] == '-' {
+			if tdk := timestamp_kind(string(text)); tdk != .None {
+				return .Timestamp, tdk, false, false, 0, 0, false, false
+			}
+		}
+	case '+', '-', '.':
+		if w := word_class_sign(text); w != .Text {
+			return w, .None, false, false, 0, 0, false, false
+		}
+	case:
+		return .Text, .None, false, false, 0, 0, false, false
+	}
+	if rest, _ := strip_sign(text); len(rest) > 1 && rest[0] == '0' {
+		if len(rest) > 2 && rest[1] == 'x' {
+			return .Hex if all_digits_under(rest[2:], 16) else .Text, .None, true, false, 0, 0, false, false
+		}
+		if len(rest) > 2 && rest[1] == 'b' {
+			return .Binary if all_digits_under(rest[2:], 2) else .Text, .None, true, false, 0, 0, false, false
+		}
+		if all_digits_under(rest[1:], 8) {
+			return .Octal, .None, true, false, 0, 0, false, false
+		}
+	}
+	d := scan_decimal_11(text)
+	if !d.ok { return .Text, .None, false, false, 0, 0, false, false }
+	integer = !d.has_dot && !d.has_e
+	has_point = d.has_dot && d.frac_digits == 0
+	strict = !d.has_plus && !d.has_under && d.int_digits > 0 && !(d.int_digits > 1 && d.first_zero) && !has_point
+	return .Decimal, .None, integer, strict, u64(d.int_digits), u64(d.frac_digits), d.has_e, has_point
+}
+
+@(private)
+resolve_plain_11 :: #force_no_inline proc "contextless" (t_in: tape.Token, text: []u8) -> tape.Token #no_bounds_check {
+	t := t_in
+	class, dk, _, strict, int_d, frac_d, has_exp, has_point := classify_11_lexical(text)
+	#partial switch class {
+	case .Null, .True, .False:
+		t.kind = .Null if class == .Null else (.True if class == .True else .False)
+		if t.role == .Key { t.spelling |= tape.SPELLING_DECODE }
+	case .Timestamp:
+		t.kind = .String
+		if t.role == .Value {
+			t.spelling = (t.spelling &~ (tape.TEXT_STYLE | (u16(3) << tape.DATE_SHIFT))) | tape.date_bits(dk)
+		}
+	case .Inf:     t.kind, t.spelling = .Number, u16(Number_Spelling.Inf)
+	case .Nan:     t.kind, t.spelling = .Number, u16(Number_Spelling.Nan)
+	case .Hex:     t.kind, t.spelling = .Number, u16(Number_Spelling.Hex)
+	case .Octal:   t.kind, t.spelling = .Number, u16(Number_Spelling.Octal)
+	case .Binary:  t.kind, t.spelling = .Number, u16(Number_Spelling.Binary)
+	case .Decimal:
+		t.kind = .Number
+		nk := Number_Spelling.Plain if strict else .Decimal
+		sp := tape.number_spelling(u16(nk), int_d, frac_d)
+		if has_exp { sp |= tape.NUMBER_EXP }
+		if has_point { sp |= tape.NUMBER_POINT }
+		t.spelling = sp
+	case .Text:
+		t.kind = .String
+	}
+	return t
+}
+
+@(private)
+Core_Type :: enum u8 { None, Str, Int, Float, Bool, Null, Binary, Seq, Map, Timestamp }
 
 @(private, rodata)
 CORE_TAGS := [Core_Type]string {
-	.None   = "",
-	.Str    = "tag:yaml.org,2002:str",
-	.Int    = "tag:yaml.org,2002:int",
-	.Float  = "tag:yaml.org,2002:float",
-	.Bool   = "tag:yaml.org,2002:bool",
-	.Null   = "tag:yaml.org,2002:null",
-	.Binary = "tag:yaml.org,2002:binary",
-	.Seq    = "tag:yaml.org,2002:seq",
-	.Map    = "tag:yaml.org,2002:map",
+	.None      = "",
+	.Str       = "tag:yaml.org,2002:str",
+	.Int       = "tag:yaml.org,2002:int",
+	.Float     = "tag:yaml.org,2002:float",
+	.Bool      = "tag:yaml.org,2002:bool",
+	.Null      = "tag:yaml.org,2002:null",
+	.Binary    = "tag:yaml.org,2002:binary",
+	.Seq       = "tag:yaml.org,2002:seq",
+	.Map       = "tag:yaml.org,2002:map",
+	.Timestamp = "tag:yaml.org,2002:timestamp",
 }
 
 @(private)
@@ -325,10 +494,11 @@ core_type :: proc "contextless" (head, suffix: string) -> Core_Type {
 holds :: proc "contextless" (ct: Core_Type, class: Class, integer: bool) -> bool {
 	switch ct {
 	case .None, .Str: return true
-	case .Int:        return class == .Hex || class == .Octal || class == .Decimal && integer
+	case .Int:        return class == .Hex || class == .Octal || class == .Binary || class == .Decimal && integer
 	case .Float:      return class == .Decimal || class == .Inf || class == .Nan
 	case .Bool:       return class == .True || class == .False
 	case .Null:       return class == .Null
+	case .Timestamp:  return class == .Timestamp
 	case .Binary, .Seq, .Map: return false
 	}
 	return false
@@ -363,10 +533,57 @@ check_container_tag :: proc(p: ^Parser, kind: tape.Kind, at: u64) -> bool #no_bo
 		return true
 	}
 	ct, _ := pending_core_type(p)
+	if p.dialect != .Yaml_1_1 && ct == .Timestamp {
+		ct = .None
+	}
 	if ct == .None || (kind == .Array && ct == .Seq) || (kind == .Object && ct == .Map) {
 		return true
 	}
 	return fault(p, at, .Bad_Char, .Tag_Mismatch)
+}
+
+@(private = "file")
+strip_sign :: #force_inline proc "contextless" (s: []u8) -> (rest: []u8, neg: bool) #no_bounds_check {
+	if len(s) > 0 && (s[0] == '+' || s[0] == '-') {
+		return s[1:], s[0] == '-'
+	}
+	return s, false
+}
+
+@(private)
+has_underscore :: #force_inline proc "contextless" (s: []u8) -> bool #no_bounds_check {
+	for b in s { if b == '_' { return true } }
+	return false
+}
+
+@(private)
+radix_parts :: proc "contextless" (text: []u8, nk: Number_Spelling, spelling: u16) -> (digits: []u8, base: u64, neg, ok: bool) #no_bounds_check {
+	rest, is_neg := strip_sign(text)
+	if nk == .Octal || nk == .Quoted_Octal || (nk == .Block_Num && (spelling & BLOCK_NUM_OCTAL != 0)) {
+		if len(rest) > 2 && rest[0] == '0' && rest[1] == 'o' { return rest[2:], 8, is_neg, true }
+		if len(rest) > 1 && rest[0] == '0' { return rest[1:], 8, is_neg, true }
+		return nil, 0, false, false
+	}
+	if len(rest) > 2 && rest[0] == '0' {
+		switch rest[1] {
+		case 'x': return rest[2:], 16, is_neg, true
+		case 'o': return rest[2:], 8, is_neg, true
+		case 'b': return rest[2:], 2, is_neg, true
+		}
+	}
+	return nil, 0, false, false
+}
+
+@(private = "file")
+strip_underscores :: proc "contextless" (s, dst: []u8) -> ([]u8, bool) #no_bounds_check {
+	n := 0
+	for b in s {
+		if b == '_' { continue }
+		if n >= len(dst) { return nil, false }
+		dst[n] = b
+		n += 1
+	}
+	return dst[:n], true
 }
 
 @(private)
@@ -381,36 +598,61 @@ number_value :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number #no
 	case .Nan, .Quoted_Nan:
 		return {0x7ff8_0000_0000_0001, .Float}
 	}
-	stack: [256]u8 = ---
-	text := src[t.lo:][:t.n]
+	return number_value_slow(src, t, nk)
+}
+
+@(private = "file", cold)
+number_value_slow :: #force_no_inline proc "contextless" (src: []u8, t: tape.Node, nk: Number_Spelling) -> spell.Number #no_bounds_check {
 	if scalar_needs_decode(t) {
 		if t.n <= 256 {
+			stack: [256]u8 = ---
 			s, ok := decode_number_scalar_bytes(src, t, stack[:])
 			if !ok { return {kind = .Wide} }
-			text = transmute([]u8)s
-		} else {
-			big: [4300]u8 = ---
-			s, ok := decode_number_scalar_bytes(src, t, big[:])
-			if !ok { return {kind = .Wide} }
-			text = transmute([]u8)s
+			return number_value_text(transmute([]u8)s, nk, t.spelling)
 		}
+		return decode_number_big(src, t, nk)
 	}
-	class, _, strict, _, _, _, _ := classify_number_lexical(text)
-	switch class {
-	case .Decimal:
-		num: spell.Number
-		if strict { num, _ = spell.number_strict(text, 0, u64(len(text))) } else { num, _, _ = yaml_decimal(text) }
-		return force_float(num, len(text) > 0 && text[0] == '-') if number_is_forced_float(nk) else num
-	case .Hex, .Octal:
-		r := radix_number(text[2:], 16 if class == .Hex else 8)
-		return force_float(r, false) if number_is_forced_float(nk) else r
-	case .Inf:
-		return {0x7ff0_0000_0000_0000 | u64(len(text) > 0 && text[0] == '-') << 63, .Float}
-	case .Nan:
+	return number_value_text(src[t.lo:][:t.n], nk, t.spelling)
+}
+
+@(private = "file", cold)
+decode_number_big :: #force_no_inline proc "contextless" (src: []u8, t: tape.Node, nk: Number_Spelling) -> spell.Number #no_bounds_check {
+	big: [4300]u8 = ---
+	s, ok := decode_number_scalar_bytes(src, t, big[:])
+	if !ok { return {kind = .Wide} }
+	return number_value_text(transmute([]u8)s, nk, t.spelling)
+}
+
+@(private = "file", cold)
+decimal_underscored :: #force_no_inline proc "contextless" (text: []u8) -> (spell.Number, bool) #no_bounds_check {
+	clean_buf: [4300]u8 = ---
+	cleaned, ok := strip_underscores(text, clean_buf[:])
+	if !ok { return {kind = .Wide}, true }
+	num, _, dok := yaml_decimal(cleaned)
+	return num, dok
+}
+
+@(private = "file")
+number_value_text :: #force_inline proc "contextless" (text: []u8, nk: Number_Spelling, spelling: u16) -> spell.Number #no_bounds_check {
+	if digits, base, neg, ok := radix_parts(text, nk, spelling); ok {
+		r := radix_number_signed(digits, base, neg)
+		return force_float(r, neg) if number_is_forced_float(nk) else r
+	}
+	if w := word_class_sign(text); w != .Text {
+		if w == .Inf {
+			return {0x7ff0_0000_0000_0000 | u64(len(text) > 0 && text[0] == '-') << 63, .Float}
+		}
 		return {0x7ff8_0000_0000_0001, .Float}
-	case .Text, .Null, .False, .True:
 	}
-	return {}
+	num: spell.Number
+	dok: bool
+	if has_underscore(text) {
+		num, dok = decimal_underscored(text)
+	} else {
+		num, _, dok = yaml_decimal(text)
+	}
+	if !dok { return {} }
+	return force_float(num, len(text) > 0 && text[0] == '-') if number_is_forced_float(nk) else num
 }
 
 @(private)
@@ -424,49 +666,35 @@ force_float :: #force_inline proc "contextless" (n: spell.Number, minus: bool) -
 }
 
 @(private)
-radix_number :: proc "contextless" (digits: []u8, base: u64) -> spell.Number #no_bounds_check {
+radix_number_signed :: proc "contextless" (digits: []u8, base: u64, neg: bool) -> spell.Number #no_bounds_check {
 	value, wide: u64
 	approx: f64
 	for b in digits {
+		if b == '_' { continue }
 		d := u64(spell.HEX_NIBBLE[b])
 		approx = approx * f64(base) + f64(d)
 		if value > (max(u64) - d) / base { wide = 1 }
 		value = value * base + d
 	}
-	if wide != 0 { return {transmute(u64)approx, .Float} }
+	if wide != 0 {
+		if transmute(u64)approx == 0x7ff0_0000_0000_0000 { return {0, .Wide} }
+		if neg { approx = -approx }
+		return {transmute(u64)approx, .Float}
+	}
+	if neg {
+		if value == 0 { return {0, .Int} }
+		if value <= u64(1) << 63 { return {u64(0) - value, .Int} }
+		return {transmute(u64)(-approx), .Float}
+	}
 	return {value, .Uint if value > u64(max(i64)) else .Int}
 }
 
 @(private)
 timestamp_kind :: proc "contextless" (s: string) -> tape.Date_Kind #no_bounds_check {
-	run :: proc "contextless" (s: string, at: ^int, lo, hi: int) -> bool #no_bounds_check {
-		n := 0
-		for at^ < len(s) && n < hi && s[at^] >= '0' && s[at^] <= '9' { at^ += 1; n += 1 }
-		return n >= lo
-	}
-	at_byte :: proc "contextless" (s: string, at: ^int, b: u8) -> bool #no_bounds_check {
-		if at^ < len(s) && s[at^] == b { at^ += 1; return true }
-		return false
-	}
-	blanks :: proc "contextless" (s: string, at: ^int) -> int #no_bounds_check {
-		from := at^
-		for at^ < len(s) && (s[at^] == ' ' || s[at^] == '\t') { at^ += 1 }
-		return at^ - from
-	}
-	at := 0
-	if !run(s, &at, 4, 4) || !at_byte(s, &at, '-') || !run(s, &at, 1, 2) || !at_byte(s, &at, '-') || !run(s, &at, 1, 2) { return .None }
-	if at == len(s) { return .Local_Date if at == 10 else .None }
-	if !at_byte(s, &at, 'T') && !at_byte(s, &at, 't') && blanks(s, &at) == 0 { return .None }
-	if !run(s, &at, 1, 2) || !at_byte(s, &at, ':') || !run(s, &at, 2, 2) || !at_byte(s, &at, ':') || !run(s, &at, 2, 2) { return .None }
-	if at_byte(s, &at, '.') { run(s, &at, 0, len(s)) }
-	if at == len(s) { return .Local_Datetime }
-	zone := at
-	blanks(s, &at)
-	if !at_byte(s, &at, 'Z') && !at_byte(s, &at, 'z') {
-		at = zone
-		if !at_byte(s, &at, '+') && !at_byte(s, &at, '-') || !run(s, &at, 1, 2) || at_byte(s, &at, ':') && !run(s, &at, 2, 2) { return .None }
-	}
-	return .Datetime if at == len(s) else .None
+	_, has_time, has_offset, ok := spell.normalize_yaml_timestamp(nil, s)
+	if !ok { return .None }
+	if !has_time { return .Local_Date }
+	return .Datetime if has_offset else .Local_Datetime
 }
 
 @(private)
@@ -526,6 +754,9 @@ resolve_emitted_scalar :: proc(p: ^Parser, t_in: tape.Token) -> (t: tape.Token, 
 		return t, true
 	}
 	ct, has_tag := pending_core_type(p)
+	if p.dialect != .Yaml_1_1 && ct == .Timestamp {
+		ct = .None
+	}
 	if t_in.kind == .String && (ct == .None || ct == .Str) {
 		t.kind = .String
 		return t, true
@@ -583,10 +814,13 @@ resolve_emitted_scalar :: proc(p: ^Parser, t_in: tape.Token) -> (t: tape.Token, 
 	}
 
 	class: Class
+	dk: tape.Date_Kind
 	integer, strict, has_exp, has_point: bool
 	int_d, frac_d: u64
 	if p.dialect == .Core {
 		class, integer, strict, int_d, frac_d, has_exp, has_point = classify_number_lexical(text)
+	} else if p.dialect == .Yaml_1_1 {
+		class, dk, integer, strict, int_d, frac_d, has_exp, has_point = classify_11_lexical(text)
 	} else {
 		class, integer, int_d, frac_d, has_exp = classify_json_lexical(text)
 		strict = true
@@ -615,24 +849,35 @@ resolve_emitted_scalar :: proc(p: ^Parser, t_in: tape.Token) -> (t: tape.Token, 
 			t.spelling &~= tape.SPELLING_DECODE
 		}
 		return t, true
+	// Plain `!!timestamp` sets `date_bits` alongside the `.Tag` fact so cross-format writers recognize
+	// the date kind directly; quoted/block `!!timestamp` keep their `TEXT_STYLE` bits and rely on `.Tag`.
+	case (ct == .Timestamp || (!has_tag && ct == .None)) && t_in.kind == .Plain && class == .Timestamp:
+		t.kind = .String
+		if t.role == .Value {
+			t.spelling = (t.spelling &~ (tape.TEXT_STYLE | (u16(3) << tape.DATE_SHIFT))) | tape.date_bits(dk)
+		}
+		return t, true
 	case ct == .Int || ct == .Float || (!has_tag && ct == .None && t_in.kind == .Plain && class >= .Decimal):
 		t.kind = .Number
-		forced := ct == .Float && (class == .Hex || class == .Octal || class == .Decimal && integer)
+		forced := ct == .Float && class == .Decimal && integer
 		#partial switch st {
 		case .Literal, .Folded:
 			nk := Number_Spelling.Block_Forced_Float if forced else .Block_Num
 			t.spelling = u16(nk) | (t_in.spelling & (tape.TEXT_STYLE | BLOCK_INDENT_MASK))
+			if p.dialect == .Yaml_1_1 && class == .Octal && !forced {
+				t.spelling |= BLOCK_NUM_OCTAL
+			}
 		case .Single, .Double:
 			nk: Number_Spelling
 			if forced {
 				nk = .Quoted_Forced_Float
 			} else {
 				#partial switch class {
-				case .Decimal: nk = .Quoted_Decimal
-				case .Hex:     nk = .Quoted_Hex
-				case .Octal:   nk = .Quoted_Octal
-				case .Inf:     nk = .Quoted_Inf
-				case .Nan:     nk = .Quoted_Nan
+				case .Decimal, .Binary: nk = .Quoted_Decimal
+				case .Hex:              nk = .Quoted_Hex
+				case .Octal:            nk = .Quoted_Octal
+				case .Inf:              nk = .Quoted_Inf
+				case .Nan:              nk = .Quoted_Nan
 				}
 			}
 			t.spelling = u16(nk) | (t_in.spelling & tape.TEXT_STYLE)
@@ -646,6 +891,8 @@ resolve_emitted_scalar :: proc(p: ^Parser, t_in: tape.Token) -> (t: tape.Token, 
 				t.spelling = u16(Number_Spelling.Forced_Float if forced else Number_Spelling.Hex)
 			case .Octal:
 				t.spelling = u16(Number_Spelling.Forced_Float if forced else Number_Spelling.Octal)
+			case .Binary:
+				t.spelling = u16(Number_Spelling.Forced_Float if forced else Number_Spelling.Binary)
 			case .Decimal:
 				nk := Number_Spelling.Forced_Float if forced else (.Plain if strict else .Decimal)
 				sp := tape.number_spelling(u16(nk), int_d, frac_d)

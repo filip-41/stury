@@ -454,6 +454,21 @@ emit_raw :: proc(p: ^Parser, tok_in: tape.Token) -> bool #no_bounds_check {
 	return emit_raw_slow(p, tok_in)
 }
 
+@(private = "file", cold)
+emit_raw_deliver_non_core :: #force_no_inline proc(p: ^Parser, tok_in: tape.Token) -> bool #no_bounds_check {
+	t := tok_in
+	switch p.dialect {
+	case .Json:
+		t.kind, t.spelling = resolve_plain_json(p.src[t.lo:][:t.n], t.spelling)
+		if t.role == .Key && t.kind <= .True { t.spelling |= tape.SPELLING_DECODE }
+	case .Yaml_1_1:
+		t = resolve_plain_11(t, p.src[t.lo:][:t.n])
+	case .Failsafe, .Core:
+		t.kind = .String
+	}
+	return sink_give(p, t)
+}
+
 @(private = "file")
 emit_raw_deliver :: #force_no_inline proc(p: ^Parser, tok_in: tape.Token) -> bool #no_bounds_check {
 	t := tok_in
@@ -461,38 +476,34 @@ emit_raw_deliver :: #force_no_inline proc(p: ^Parser, tok_in: tape.Token) -> boo
 		if t.spelling & tape.SPELLING_DECODE != 0 {
 			return emit_raw_slow(p, tok_in)
 		}
-		if p.dialect == .Core {
-			if t.n == 0 {
-				t.kind = .Null
-				if t.role == .Key { t.spelling |= tape.SPELLING_DECODE }
-			} else {
-				lead := RESOLVABLE_LEAD[p.src[t.lo]]
-				if lead == 0 {
-					t.kind = .String
-				} else if lead == 1 {
-					c := word_class_alpha(p.src[t.lo:][:t.n])
-					if c == .Text {
-						t.kind = .String
-					} else {
-						t.kind = .Null if c == .Null else (.True if c == .True else .False)
-						if t.role == .Key { t.spelling |= tape.SPELLING_DECODE }
-					}
-				} else if lead == 2 {
-					if t.n == 1 {
-						t.kind = .Null
-						if t.role == .Key { t.spelling |= tape.SPELLING_DECODE }
-					} else {
-						t.kind = .String
-					}
-				} else {
-					t.kind, t.spelling = resolve_plain_number(p.src[t.lo:][:t.n], t.spelling)
-				}
-			}
-		} else if p.dialect == .Json {
-			t.kind, t.spelling = resolve_plain_json(p.src[t.lo:][:t.n], t.spelling)
-			if t.role == .Key && t.kind <= .True { t.spelling |= tape.SPELLING_DECODE }
+		if p.dialect != .Core {
+			return emit_raw_deliver_non_core(p, t)
+		}
+		if t.n == 0 {
+			t.kind = .Null
+			if t.role == .Key { t.spelling |= tape.SPELLING_DECODE }
 		} else {
-			t.kind = .String
+			lead := RESOLVABLE_LEAD[p.src[t.lo]]
+			if lead == 0 {
+				t.kind = .String
+			} else if lead == 1 {
+				c := word_class_alpha(p.src[t.lo:][:t.n])
+				if c == .Text {
+					t.kind = .String
+				} else {
+					t.kind = .Null if c == .Null else (.True if c == .True else .False)
+					if t.role == .Key { t.spelling |= tape.SPELLING_DECODE }
+				}
+			} else if lead == 2 {
+				if t.n == 1 {
+					t.kind = .Null
+					if t.role == .Key { t.spelling |= tape.SPELLING_DECODE }
+				} else {
+					t.kind = .String
+				}
+			} else {
+				t.kind, t.spelling = resolve_plain_number(p.src[t.lo:][:t.n], t.spelling)
+			}
 		}
 	}
 	return sink_give(p, t)
@@ -535,6 +546,8 @@ emit_raw_slow :: #force_no_inline proc(p: ^Parser, tok_in: tape.Token) -> bool #
 						}
 					} else if p.dialect == .Json {
 						t = resolve_plain_json_fast(p, t)
+					} else if p.dialect == .Yaml_1_1 {
+						t = resolve_plain_11(t, p.src[t.lo:][:t.n])
 					} else {
 						t.kind = .String
 					}

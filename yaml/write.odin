@@ -2,6 +2,7 @@ package yaml
 
 import "base:intrinsics"
 import "base:runtime"
+import "core:bytes"
 import "core:io"
 import "core:slice"
 import "core:strings"
@@ -88,7 +89,7 @@ Layout :: struct {
 	out:       ^write.Out,
 	opts:      Write_Options,
 	dialect:   tape.Yaml_Dialect,
-	pretty, own, whole, commented, styled, tagged, sort, foreign_key_facts: bool,
+	pretty, own, plain_fast, fast_core, whole, commented, styled, tagged, sort, foreign_key_facts: bool,
 	step:      int,
 	skipped:   tape.Facts,
 	members:   [dynamic]Member,
@@ -128,6 +129,8 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 	l.styled = .Style in doc.present
 	l.tagged = doc.present & {.Tag, .Tag_Number, .Anchor, .Alias, .Directive} != {} || .Dates in doc.flags
 	l.foreign_key_facts = !l.own && l.commented
+	l.plain_fast = l.own && l.dialect != .Yaml_1_1
+	l.fast_core = l.own && l.dialect == .Core && .Dates not_in doc.flags
 
 	put_root(&l, opts.node)
 	l.w.fact = len(l.w.facts)
@@ -228,6 +231,13 @@ props_of :: #force_inline proc(l: ^Layout, node: tape.Node_Index) -> (pr: Proper
 	return props_read(l, node)
 }
 
+@(private = "file")
+bare_ts_11 :: #force_inline proc(l: ^Layout, node: tape.Node_Index, s: string) -> bool {
+	if l.dialect != .Yaml_1_1 || bytes.index_byte(transmute([]u8)s, '\t') >= 0 { return false }
+	st := kept_style(l, node)
+	return st == .None || st == .Plain
+}
+
 @(private)
 props_read :: proc(l: ^Layout, node: tape.Node_Index) -> (pr: Properties, ok: bool) {
 	doc := l.w.doc
@@ -236,7 +246,11 @@ props_read :: proc(l: ^Layout, node: tape.Node_Index) -> (pr: Properties, ok: bo
 		if l.w.nodes[node].kind == .String || l.w.nodes[node].kind == .Plain {
 			s := write.text_of(&l.w, node) or_return
 			if dt := timestamp_tag_kind(s, dk); dt != "" {
-				pr.tag, pr.spelled, dated = dt, true, true
+				if bare_ts_11(l, node, s) {
+					pr.spelled, dated = true, true
+				} else {
+					pr.tag, pr.spelled, dated = dt, true, true
+				}
 			}
 		}
 		if !dated { l.skipped += {.Tag} }
@@ -256,7 +270,11 @@ props_read :: proc(l: ^Layout, node: tape.Node_Index) -> (pr: Properties, ok: bo
 			if len(body) > 0 && (l.w.nodes[node].kind == .String || l.w.nodes[node].kind == .Plain) {
 				s := write.text_of(&l.w, node) or_return
 				if dt := timestamp_tag(s, string(body)); dt != "" {
-					pr.tag, pr.spelled = dt, true
+					if bare_ts_11(l, node, s) {
+						pr.spelled = true
+					} else {
+						pr.tag, pr.spelled = dt, true
+					}
 					continue
 				}
 			}
@@ -279,7 +297,11 @@ props_read :: proc(l: ^Layout, node: tape.Node_Index) -> (pr: Properties, ok: bo
 				if l.w.nodes[node].kind == .String || l.w.nodes[node].kind == .Plain {
 					s := write.text_of(&l.w, node) or_return
 					if _, _, dt_ok := spell.date_time_utc(s); dt_ok && timestamp_kind(s) == .Datetime {
-						pr.tag, pr.spelled = "!!timestamp", true
+						if bare_ts_11(l, node, s) {
+							pr.spelled = true
+						} else {
+							pr.tag, pr.spelled = "!!timestamp", true
+						}
 						continue
 					}
 				}
@@ -287,7 +309,11 @@ props_read :: proc(l: ^Layout, node: tape.Node_Index) -> (pr: Properties, ok: bo
 				if l.w.nodes[node].kind == .String || l.w.nodes[node].kind == .Plain {
 					s := write.text_of(&l.w, node) or_return
 					if timestamp_kind(s) == .Local_Date && spell.is_full_date(s) {
-						pr.tag, pr.spelled = "!!timestamp", true
+						if bare_ts_11(l, node, s) {
+							pr.spelled = true
+						} else {
+							pr.tag, pr.spelled = "!!timestamp", true
+						}
 						continue
 					}
 				}
@@ -296,7 +322,11 @@ props_read :: proc(l: ^Layout, node: tape.Node_Index) -> (pr: Properties, ok: bo
 					if nv, nok := tape.node_number(doc, node); nok {
 						if sec, nsec, eok := spell.epoch_to_sec_nsec(nv); eok {
 							if n, fok2 := spell.put_rfc3339_utc_sec(l.epoch_ts[:], sec, nsec); fok2 {
-								pr.tag, pr.spelled, pr.epoch_ts_len = "!!timestamp", true, u8(n)
+								if l.dialect == .Yaml_1_1 {
+									pr.spelled, pr.epoch_ts_len = true, u8(n)
+								} else {
+									pr.tag, pr.spelled, pr.epoch_ts_len = "!!timestamp", true, u8(n)
+								}
 								continue
 							}
 						}
@@ -579,7 +609,7 @@ put_node_start :: proc(l: ^Layout, node: tape.Node_Index, ctx: Context, ind: int
 		}
 		return put_flow_open(l, node, true)
 	case .Null:
-		if l.dialect == .Core && ctx != .Root && l.own && pr.tag == "" && pr.anchor == "" && n.n == 0 && text_style_of(n.spelling) == .Plain {
+		if (l.dialect == .Core || l.dialect == .Yaml_1_1) && ctx != .Root && l.own && pr.tag == "" && pr.anchor == "" && n.n == 0 && (n.spelling & tape.TEXT_STYLE) == 0 {
 			put_inline_comment(l, node)
 			put_line_end(l)
 			return true
@@ -589,7 +619,7 @@ put_node_start :: proc(l: ^Layout, node: tape.Node_Index, ctx: Context, ind: int
 	if space { write.put_byte(l.out, ' ') }
 	if intrinsics.expect(l.tagged && pr.epoch_ts_len > 0, false) {
 		put_str(l.out, string(l.epoch_ts[:pr.epoch_ts_len]))
-	} else if put_leaf(l, node, k, false, false, ind, pr.tag != "") or_return {
+	} else if put_leaf(l, node, k, false, false, ind, pr.tag != "" || pr.spelled) or_return {
 		return true
 	}
 	if ctx == .Root { put_flow_inline(l, node) }
@@ -747,7 +777,7 @@ put_flow_start :: proc(l: ^Layout, node: tape.Node_Index) -> bool {
 	if intrinsics.expect(l.tagged && pr.epoch_ts_len > 0, false) {
 		put_str(l.out, string(l.epoch_ts[:pr.epoch_ts_len]))
 	} else {
-		put_leaf(l, node, k, true, false, 0, pr.tag != "") or_return
+		put_leaf(l, node, k, true, false, 0, pr.tag != "" || pr.spelled) or_return
 	}
 	put_flow_inline(l, node)
 	return true
