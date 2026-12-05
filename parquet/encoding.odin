@@ -413,6 +413,11 @@ rle_encode :: proc(out: ^[dynamic]u8, vals: []u32, bit_width: u8) -> runtime.All
 	}
 	bw := uint(bit_width)
 	byte_width := int((bw + 7) >> 3)
+	// Pre-reserve estimated bit-packed output size to reduce reallocations.
+	est_bytes := ((len(vals) + 7) >> 3) * int(bw) + (len(vals) >> 6) + 16
+	if len(out^) + est_bytes > cap(out^) {
+		reserve(out, len(out^) + est_bytes) or_return
+	}
 
 	push_uvarint :: proc(out: ^[dynamic]u8, v: u64) -> runtime.Allocator_Error {
 		u := v

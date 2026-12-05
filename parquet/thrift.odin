@@ -1262,6 +1262,12 @@ tw_init :: proc(w: ^Thrift_Writer, a: runtime.Allocator) {
 }
 
 @(private)
+tw_reset :: proc "contextless" (w: ^Thrift_Writer) {
+	clear(&w.buf)
+	w.err = nil
+}
+
+@(private)
 tw_destroy :: proc(w: ^Thrift_Writer) {
 	delete(w.buf)
 	w^ = {}
