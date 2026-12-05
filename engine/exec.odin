@@ -141,6 +141,9 @@ execute :: proc(
 ) -> Exec_Result {
 	eff := opts
 	eff.allocator = opts.allocator if opts.allocator.procedure != nil else context.allocator
+	if eff.runner == nil {
+		eff.runner = eff.read.runner
+	}
 	if decision.kind != .Conditional_Whole && plan != nil && plan.hints.conditional.active {
 		eff.fast_json = .None
 	}
@@ -176,7 +179,7 @@ execute_files :: proc(
 	r_opts.file_count = len(files)
 	r_opts.serial_eval_ctx = r_opts.serial_eval_ctx || !parallel_eval_ok
 	if r_opts.runner == nil {
-		r_opts.runner = opts.runner
+		r_opts.runner = opts.runner if opts.runner != nil else opts.read.runner
 	}
 	runner := r_opts.runner
 	if len(files) > 1 && parallel_eval_ok && runner != nil && runner.threads > 0 {
@@ -234,7 +237,8 @@ merge_result :: proc "contextless" (dst: ^Exec_Result, src: Exec_Result) {
 @(private)
 build_tape_opts :: proc "contextless" (opts: ^Exec_Options, allow_parallel: bool) -> tape.Options {
 	ro := opts.read
-	ro.runner = opts.runner if (allow_parallel && opts.runner != nil && opts.runner.threads > 0) else nil
+	runner := opts.runner if opts.runner != nil else opts.read.runner
+	ro.runner = runner if (allow_parallel && runner != nil && runner.threads > 0) else nil
 	return ro
 }
 

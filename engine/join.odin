@@ -229,7 +229,7 @@ execute_with_sources :: proc(
 
 	r_opts := opts.route
 	if r_opts.runner == nil {
-		r_opts.runner = opts.exec.runner
+		r_opts.runner = opts.exec.runner if opts.exec.runner != nil else opts.exec.read.runner
 	}
 	r_opts.input_bytes = len(src)
 

@@ -134,7 +134,7 @@ execute_files_parallel :: proc(
 		dec := decide(j.plan, f.spec, f.framing, f_route)
 
 		f_opts := j.opts
-		f_opts.runner, f_opts.workers = nil, {}
+		f_opts.runner, f_opts.read.runner, f_opts.workers = nil, nil, {}
 		f_opts.eval_ctx, f_opts.file_index, f_opts.file_path, f_opts.allocator = wctx, k, f.path, lalloc
 		if j.locked_scratch.procedure != nil {
 			f_opts.read.scratch = j.locked_scratch

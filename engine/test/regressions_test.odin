@@ -2457,3 +2457,76 @@ cbor_integer_key_map_overlay_to_entries_yaml_and_deterministic_cbor :: proc(t: ^
 		testing.expect_value(t, cbor.validate(cbytes, .Deterministic), nil)
 	}
 }
+
+@(test)
+regression_exec_preserves_read_runner :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	pool: host.Pool
+	testing.expect(t, host.pool_init(&pool, 4) == nil)
+	defer host.pool_destroy(&pool)
+
+	Spy :: struct {
+		inner:  ^tape.Runner,
+		starts: int,
+	}
+	spy := Spy{inner = &pool.runner}
+	runner := tape.Runner{
+		data    = &spy,
+		threads = pool.runner.threads,
+		start   = proc(data: rawptr, n: int, task: proc(arg: rawptr), arg: rawptr) {
+			s := (^Spy)(data)
+			s.starts += 1
+			s.inner.start(s.inner.data, n, task, arg)
+		},
+		finish  = proc(data: rawptr) {
+			s := (^Spy)(data)
+			s.inner.finish(s.inner.data)
+		},
+	}
+
+	// Build an NDJSON payload above `RECORDS_PARALLEL_FROM`.
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	for i in 0 ..< 4500 {
+		fmt.sbprintf(&sb, "{{\"id\":%d,\"pad\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}\n", i)
+	}
+	ndjson := transmute([]u8)strings.to_string(sb)
+
+	prog, perrs := jq.compile(`.id`)
+	testing.expect_value(t, len(perrs), 0)
+	defer jq.destroy_program(prog)
+	plan := jq.analyze(prog)
+	defer jq.destroy_plan(&plan)
+
+	// Pass runner exclusively via `Exec_Options.read.runner` (leaving `Exec_Options.runner == nil`).
+	dec := engine.decide(&plan.contract, json.Spec.Json, .Lines, {runner = &runner, input_bytes = len(ndjson)})
+	testing.expect_value(t, dec.kind, engine.Route_Kind.Projection_Direct)
+	testing.expect(t, dec.parallel)
+
+	lb := Lines_Buf{alloc = context.allocator}
+	defer destroy_lines(&lb)
+	res := engine.execute(&plan.contract, &dec, ndjson, {
+		read = {runner = &runner},
+		emit = {fn = lines_emit, data = &lb},
+	})
+	testing.expect_value(t, res.err, engine.Exec_Error.None)
+	testing.expect_value(t, len(lb.lines), 4500)
+	testing.expect(t, spy.starts > 0, "engine.execute dropped read.runner when Exec_Options.runner was nil")
+
+	// Also verify `execute_files` inherits `opts.read.runner` without recursing inside workers.
+	spy.starts = 0
+	files := [2]engine.File_Input{
+		{path = "a.json", src = transmute([]u8)string(`{"id":1}`), spec = json.Spec.Json, framing = .Single},
+		{path = "b.json", src = transmute([]u8)string(`{"id":2}`), spec = json.Spec.Json, framing = .Single},
+	}
+	lb2 := Lines_Buf{alloc = context.allocator}
+	defer destroy_lines(&lb2)
+	fres := engine.execute_files(&plan.contract, files[:], {}, {
+		read = {runner = &runner},
+		emit = {fn = lines_emit, data = &lb2},
+	})
+	testing.expect_value(t, fres.err, engine.Exec_Error.None)
+	testing.expect_value(t, len(lb2.lines), 2)
+	testing.expect(t, spy.starts > 0, "engine.execute_files dropped read.runner")
+}
