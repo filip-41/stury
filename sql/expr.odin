@@ -32,6 +32,13 @@ Tri_Bool :: enum u8 {
 CANCEL_CHECK_CHUNK :: u64(256)
 
 @(private)
+Tab_Col_Cache :: struct {
+	name_ptr: rawptr,
+	name_len: int,
+	col_idx:  i32, // >= 0: header column offset, -1: missing, -2: slow fallback
+}
+
+@(private)
 Eval_Ctx :: struct {
 	prog:            ^Program,
 	h:               ^query.Heap,
@@ -42,6 +49,11 @@ Eval_Ctx :: struct {
 	agg_vals:        []query.Value,
 	select_vals:     []query.Value,
 	select_stmt:     ^Select_Stmt,
+	tab_doc:         ^query.Doc_Block,
+	tab_tbl:         tape.Table,
+	tab_end:         tape.Node_Index,
+	tab_cache:       [16]Tab_Col_Cache,
+	tab_cache_n:     int,
 	has_steps:       bool,
 	steps_left:      u64,
 	steps_rem:       u64,
@@ -248,6 +260,80 @@ tri_not :: #force_inline proc "contextless" (a: Tri_Bool) -> Tri_Bool {
 eval_predicate :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (tb: Tri_Bool, ok: bool) {
 	if e == nil {
 		return .True, true
+	}
+	if e.kind == .Binary {
+		#partial switch e.binary_op {
+		case .And, .Or, .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
+			if !tick_step(ec) {
+				return .False, false
+			}
+			ec.depth += 1
+			if ec.depth > ec.max_depth {
+				ec.depth -= 1
+				_, _ = ec_fail(ec, .Exceeded, "maximum evaluation depth exceeded")
+				return .False, false
+			}
+			defer ec.depth -= 1
+
+			#partial switch e.binary_op {
+			case .And:
+				la := eval_predicate(ec, e.a) or_return
+				if la == .False {
+					return .False, true
+				}
+				lb := eval_predicate(ec, e.b) or_return
+				if lb == .False {
+					return .False, true
+				}
+				return (.True if (la == .True && lb == .True) else .Unknown), true
+
+			case .Or:
+				la := eval_predicate(ec, e.a) or_return
+				if la == .True {
+					return .True, true
+				}
+				lb := eval_predicate(ec, e.b) or_return
+				if lb == .True {
+					return .True, true
+				}
+				return (.False if (la == .False && lb == .False) else .Unknown), true
+
+			case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
+				h := ec.h
+				lv := eval_expr(ec, e.a) or_return
+				defer query.release(h, lv)
+				rv := eval_expr(ec, e.b) or_return
+				defer query.release(h, rv)
+				if is_sql_null(lv) || is_sql_null(rv) {
+					return .Unknown, true
+				}
+				if e.binary_op == .Eq || e.binary_op == .Ne {
+					eq, est := sql_equal(h, lv, rv)
+					if est != .Ok {
+						_, _ = ec_fail_heap(ec)
+						return .False, false
+					}
+					matched := eq if e.binary_op == .Eq else !eq
+					return (.True if matched else .False), true
+				}
+				cmp, valid, cst := sql_compare_non_null(h, lv, rv)
+				if cst != .Ok {
+					_, _ = ec_fail_heap(ec)
+					return .False, false
+				}
+				if !valid {
+					return .Unknown, true
+				}
+				matched: bool
+				#partial switch e.binary_op {
+				case .Lt: matched = cmp < 0
+				case .Le: matched = cmp <= 0
+				case .Gt: matched = cmp > 0
+				case .Ge: matched = cmp >= 0
+				}
+				return (.True if matched else .False), true
+			}
+		}
 	}
 	v, vok := eval_expr(ec, e)
 	if !vok {
@@ -632,10 +718,128 @@ eval_embed_expr :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 	return query.NULL, true
 }
 
+@(private = "file")
+tab_resolve_col :: proc(doc: ^tape.Document, tbl: tape.Table, name: string) -> i32 {
+	if doc.ext == nil {
+		return -1
+	}
+	ext, is_tab := &doc.ext.format.(tape.Tabular_Ext)
+	if !is_tab || int(tbl.keys_lo) + int(tbl.keys_n) > len(ext.keys) {
+		return -1
+	}
+	keys := ext.keys[tbl.keys_lo:][:tbl.keys_n]
+	stack: [256]u8 = ---
+	for ktok, ci in keys {
+		if ks, ok := tape.node_text(doc, ktok, stack[:]); ok {
+			if ks == name {
+				return i32(ci)
+			}
+		} else {
+			return -2
+		}
+	}
+	return -1
+}
+
 // Walks `steps` over `row` (shared by expression evaluation and `FROM table.path` navigation).
 @(private)
 eval_path_on_row :: proc(ec: ^Eval_Ctx, row: query.Value, steps: []tape.Step) -> (val: query.Value, found: bool, ok: bool) {
 	h := ec.h
+	// Fast single-step member access without unnecessary retain/release of `row`.
+	if len(steps) == 1 {
+		if s, is_name := steps[0].(tape.Name); is_name {
+			name := string(s)
+			// O(1) cached column-offset lookup for unique-key `Tabular_Ext` rows (CSV/TSV/Arrow/Parquet).
+			if ec.tab_doc != nil && row.kind == .Node && row.p == rawptr(ec.tab_doc) {
+				d := ec.tab_doc
+				row_at := tape.Node_Index(row.n)
+				if row_at >= ec.tab_tbl.first_row && row_at < ec.tab_end {
+					rn := d.doc.nodes[row_at]
+					if rn.kind == .Object {
+						col := i32(-2)
+						nptr := rawptr(raw_data(name))
+						nlen := len(name)
+						#no_bounds_check for i in 0 ..< ec.tab_cache_n {
+							entry := ec.tab_cache[i]
+							if entry.name_ptr == nptr && entry.name_len == nlen {
+								col = entry.col_idx
+								break
+							}
+						}
+						if col == -2 && ec.tab_cache_n < len(ec.tab_cache) {
+							col = tab_resolve_col(&d.doc, ec.tab_tbl, name)
+							if col != -2 {
+								ec.tab_cache[ec.tab_cache_n] = {name_ptr = nptr, name_len = nlen, col_idx = col}
+								ec.tab_cache_n += 1
+							}
+						}
+						if col == -1 {
+							return query.NULL, false, true
+						}
+						if col >= 0 {
+							cells := min(int(rn.n) - 1, int(ec.tab_tbl.keys_n))
+							if int(col) >= cells {
+								return query.NULL, false, true
+							}
+							cell_at := row_at + 1 + tape.Node_Index(col)
+							if !h.detach_scalars {
+								t := d.doc.nodes[cell_at]
+								if t.kind == .Number || t.kind >= .Array ||
+									(u8(t.kind) - u8(tape.Kind.Bytes) <= 2 && t.role != .Key && t.spelling & tape.SPELLING_DECODE == 0) {
+									d.rc += 1
+									return {p = d, n = u32(cell_at), kind = .Node, held = true}, true, true
+								}
+								if !ec.keep_origins {
+									#partial switch t.kind {
+									case .Null:  return query.NULL, true, true
+									case .False: return query.FALSE, true, true
+									case .True:  return query.TRUE, true, true
+									}
+								}
+							}
+							v, vst := query.node_at(h, d, cell_at)
+							if vst != .Ok {
+								_, _ = ec_fail_heap(ec)
+								return query.ABSENT, false, false
+							}
+							return v, true, true
+						}
+					}
+				}
+			}
+
+			vt := query.type_of(row)
+			if h.tainted {
+				ec.end = .Tainted
+				return query.ABSENT, false, false
+			}
+			if vt == .Absent || vt == .Null {
+				return query.NULL, false, true
+			}
+			if vt != .Object {
+				if ascii_eq_fold(name, "value") {
+					return query.retain(row), true, true
+				}
+				return query.NULL, false, true
+			}
+			next, st := query.member(h, row, name)
+			if h.tainted {
+				query.release(h, next)
+				ec.end = .Tainted
+				return query.ABSENT, false, false
+			}
+			if st != .Ok {
+				query.release(h, next)
+				_, _ = ec_fail_heap(ec)
+				return query.ABSENT, false, false
+			}
+			if next.kind == .Absent {
+				return query.NULL, false, true
+			}
+			return next, true, true
+		}
+	}
+
 	cur := query.retain(row)
 	for step, si in steps {
 		vt := query.type_of(cur)
@@ -914,6 +1118,126 @@ eval_binary :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 	return query.NULL, true
 }
 
+// True when a non-binary `.Node` with `n.kind == .Float` is an actual floating-point literal (not a wide plain integer
+// `< min(i64)` or `> max(u64)` that lossily rounded into `f64`).
+@(private)
+node_float_is_exact :: #force_inline proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> bool {
+	if doc.format != nil && .Binary in doc.format.caps {
+		return false
+	}
+	form, _ := tape.number_form(doc, at)
+	return form.frac_digits != 0 || form.exponent || form.point || form.kind != 0
+}
+
+// Single-parse SQL numeric comparison (avoids parsing `.Node` numbers twice for NaN check + compare).
+// Returns `valid = false` when either operand is NaN.
+@(private = "file")
+sql_compare_node_int :: #force_inline proc(h: ^query.Heap, a: query.Value, bi: i64) -> (cmp: int, valid: bool, handled: bool) {
+	EXACT_INT_BOUND :: i64(1) << 53
+	d := (^query.Doc_Block)(a.p)
+	at := tape.Node_Index(a.n)
+	if n, nok := tape.node_number(&d.doc, at); nok {
+		if n.kind == .Int {
+			av := i64(n.bits)
+			return int(av > bi) - int(av < bi), true, true
+		}
+		if n.kind == .Float && node_float_is_exact(&d.doc, at) {
+			af := transmute(f64)n.bits
+			if math.is_nan(af) {
+				return 0, false, true
+			}
+			if bi > -EXACT_INT_BOUND && bi < EXACT_INT_BOUND {
+				bf := f64(bi)
+				return int(af > bf) - int(af < bf), true, true
+			}
+			return query.compare_numbers(h, query.double_value(af), query.int_value(bi)), true, true
+		}
+	}
+	return 0, false, false
+}
+
+@(private = "file")
+sql_compare_node_double :: #force_inline proc(h: ^query.Heap, a: query.Value, bf: f64) -> (cmp: int, valid: bool, handled: bool) {
+	EXACT_INT_BOUND :: i64(1) << 53
+	if math.is_nan(bf) {
+		return 0, false, true
+	}
+	d := (^query.Doc_Block)(a.p)
+	at := tape.Node_Index(a.n)
+	if n, nok := tape.node_number(&d.doc, at); nok {
+		if n.kind == .Float && node_float_is_exact(&d.doc, at) {
+			af := transmute(f64)n.bits
+			if math.is_nan(af) {
+				return 0, false, true
+			}
+			return int(af > bf) - int(af < bf), true, true
+		}
+		if n.kind == .Int {
+			av := i64(n.bits)
+			if av > -EXACT_INT_BOUND && av < EXACT_INT_BOUND {
+				af := f64(av)
+				return int(af > bf) - int(af < bf), true, true
+			}
+			return query.compare_numbers(h, query.int_value(av), query.double_value(bf)), true, true
+		}
+	}
+	return 0, false, false
+}
+
+@(private = "file")
+sql_compare_numbers :: #force_inline proc(h: ^query.Heap, a, b: query.Value) -> (cmp: int, valid: bool) {
+	if a.kind == .Int && b.kind == .Int {
+		return int(a.i > b.i) - int(a.i < b.i), true
+	}
+	if a.kind == .Double && b.kind == .Double {
+		if math.is_nan(a.f) || math.is_nan(b.f) {
+			return 0, false
+		}
+		return int(a.f > b.f) - int(a.f < b.f), true
+	}
+	if a.kind == .Node && b.kind == .Int {
+		if c, v, ok := sql_compare_node_int(h, a, b.i); ok {
+			return c, v
+		}
+	} else if a.kind == .Int && b.kind == .Node {
+		if c, v, ok := sql_compare_node_int(h, b, a.i); ok {
+			return -c, v
+		}
+	} else if a.kind == .Node && b.kind == .Double {
+		if c, v, ok := sql_compare_node_double(h, a, b.f); ok {
+			return c, v
+		}
+	} else if a.kind == .Double && b.kind == .Node {
+		if c, v, ok := sql_compare_node_double(h, b, a.f); ok {
+			return -c, v
+		}
+	} else if a.kind == .Node && b.kind == .Node {
+		da, db := (^query.Doc_Block)(a.p), (^query.Doc_Block)(b.p)
+		ata, atb := tape.Node_Index(a.n), tape.Node_Index(b.n)
+		na, oka := tape.node_number(&da.doc, ata)
+		nb, okb := tape.node_number(&db.doc, atb)
+		if oka && okb {
+			if na.kind == .Int && nb.kind == .Int {
+				av, bv := i64(na.bits), i64(nb.bits)
+				return int(av > bv) - int(av < bv), true
+			}
+			if na.kind == .Float && nb.kind == .Float &&
+				node_float_is_exact(&da.doc, ata) &&
+				node_float_is_exact(&db.doc, atb) {
+				af, bf := transmute(f64)na.bits, transmute(f64)nb.bits
+				if math.is_nan(af) || math.is_nan(bf) {
+					return 0, false
+				}
+				return int(af > bf) - int(af < bf), true
+			}
+		}
+	}
+	if query.is_nan_value(a) || query.is_nan_value(b) {
+		return 0, false
+	}
+	return query.compare_numbers(h, a, b), true
+}
+
 // SQL equality between two NON-NULL values (1 == 1.0 is true, NaN == NaN is false — covering `.Double`, `.Node`, `.Overlay`).
 @(private)
 sql_equal :: proc(h: ^query.Heap, a, b: query.Value) -> (eq: bool, st: query.Status) {
@@ -921,8 +1245,14 @@ sql_equal :: proc(h: ^query.Heap, a, b: query.Value) -> (eq: bool, st: query.Sta
 	if ta != tb {
 		return false, .Ok
 	}
-	if ta == .Number && (query.is_nan_value(a) || query.is_nan_value(b)) {
-		return false, .Ok
+	#partial switch ta {
+	case .False, .True:
+		return true, .Ok
+	case .Number:
+		cmp, valid := sql_compare_numbers(h, a, b)
+		return valid && cmp == 0, .Ok
+	case .String:
+		return query.text_of(a) == query.text_of(b), .Ok
 	}
 	return query.equal(h, a, b)
 }
@@ -1027,10 +1357,8 @@ sql_compare_non_null :: proc(h: ^query.Heap, a, b: query.Value) -> (cmp: int, va
 	case .False, .True:
 		return 0, true, .Ok
 	case .Number:
-		if query.is_nan_value(a) || query.is_nan_value(b) {
-			return 0, false, .Ok
-		}
-		return query.compare_numbers(h, a, b), true, .Ok
+		cmp, valid = sql_compare_numbers(h, a, b)
+		return cmp, valid, .Ok
 	case .String:
 		return query.compare_bytes(transmute([]u8)query.text_of(a), transmute([]u8)query.text_of(b)), true, .Ok
 	case .Bytes:

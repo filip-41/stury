@@ -287,6 +287,7 @@ expressions_functions_cast_and_like :: proc(t: ^testing.T) {
 		h: query.Heap
 		query.heap_init(&h, context.allocator)
 		defer {
+			query.clear_error(&h)
 			testing.expect_value(t, query.heap_live(&h), u64(0))
 			query.heap_destroy(&h)
 		}
@@ -485,5 +486,101 @@ cte_with_chained_queries :: proc(t: ^testing.T) {
 		SELECT dept, rev FROM totals WHERE rev >= 100 ORDER BY rev DESC`,
 		orders,
 		{`{"dept":"eng","rev":300}`},
+	)
+}
+
+@(test)
+order_by_limit_topk_ties_offset_and_error_parity :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Ties across the top-K heap cutoff must preserve exact stable input order.
+	rows := `[
+		{"id":1,"k":20,"x":1},
+		{"id":2,"k":30,"x":1},
+		{"id":3,"k":20,"x":1},
+		{"id":4,"k":null,"x":1},
+		{"id":5,"k":20,"x":1},
+		{"id":6,"k":10,"x":1},
+		{"id":7,"k":30,"x":0},
+		{"id":8,"k":20,"x":1}
+	]`
+	eval_json_sql(
+		t,
+		`SELECT id, k FROM _ ORDER BY k DESC NULLS LAST LIMIT 4`,
+		rows,
+		{`{"id":2,"k":30}`, `{"id":7,"k":30}`, `{"id":1,"k":20}`, `{"id":3,"k":20}`},
+	)
+	eval_json_sql(
+		t,
+		`SELECT id, k FROM _ ORDER BY k DESC NULLS LAST LIMIT 3 OFFSET 2`,
+		rows,
+		{`{"id":1,"k":20}`, `{"id":3,"k":20}`, `{"id":5,"k":20}`},
+	)
+	eval_json_sql(
+		t,
+		`SELECT id, k FROM _ ORDER BY k ASC NULLS FIRST LIMIT 3`,
+		rows,
+		{`{"id":4,"k":null}`, `{"id":6,"k":10}`, `{"id":1,"k":20}`},
+	)
+	// Non-pure SELECT expression (division by zero on a non-top-K row) must still fail rather than be silently skipped.
+	prog, cerr := sql.compile(`SELECT id, 10 / x AS r FROM _ ORDER BY k ASC NULLS LAST LIMIT 2`)
+	testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+	if cerr.kind == .None {
+		defer sql.destroy_program(prog)
+		h: query.Heap
+		query.heap_init(&h, context.allocator)
+		defer {
+			query.clear_error(&h)
+			testing.expect_value(t, query.heap_live(&h), u64(0))
+			query.heap_destroy(&h)
+		}
+		doc, err := json.build(transmute([]u8)rows, .Json)
+		testing.expect(t, err == nil)
+		root, st := query.document_value(&h, doc, true)
+		testing.expect_value(t, st, query.Status.Ok)
+		defer query.release(&h, root)
+		col := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}
+		defer destroy_collected(&col)
+		end := sql.eval(prog, &h, root, collect_cb, &col)
+		testing.expect_value(t, end, sql.Run_End.Failed)
+	}
+
+	// Wide plain integers `< min(i64)` and `> max(u64)` must never lose precision via `f64` rounding
+	// in `WHERE =`, `WHERE <`, or `ORDER BY ... LIMIT`.
+	wide_rows := `[
+		{"id":1,"n":18446744073709551617},
+		{"id":2,"n":18446744073709551616},
+		{"id":3,"n":-9223372036854775808},
+		{"id":4,"n":-9223372036854775809}
+	]`
+	eval_json_sql(
+		t,
+		`SELECT id FROM _ WHERE n = -9223372036854775808`,
+		wide_rows,
+		{`{"id":3}`},
+	)
+	eval_json_sql(
+		t,
+		`SELECT id FROM _ WHERE n < -9223372036854775808`,
+		wide_rows,
+		{`{"id":4}`},
+	)
+	eval_json_sql(
+		t,
+		`SELECT id FROM _ WHERE n = 18446744073709551616`,
+		wide_rows,
+		{`{"id":2}`},
+	)
+	eval_json_sql(
+		t,
+		`SELECT id FROM _ ORDER BY n ASC LIMIT 4`,
+		wide_rows,
+		{`{"id":4}`, `{"id":3}`, `{"id":2}`, `{"id":1}`},
+	)
+	eval_json_sql(
+		t,
+		`SELECT id FROM _ ORDER BY n DESC LIMIT 2`,
+		wide_rows,
+		{`{"id":1}`, `{"id":2}`},
 	)
 }
