@@ -417,7 +417,7 @@ toml_edit_aot_subtables_implicit_and_dotted_tables :: proc(t: ^testing.T) {
 		_, pok := tape.member(r, coth, "k")
 		testing.expect(t, pok != .Found)
 
-		// Mixed dotted key (`a.y = 1`) + implicit subtable (`[a.b]`) with inserted scalar + reorder requires reflow=true.
+		// Mixed dotted key (`a.y = 1`) + implicit subtable (`[a.b]`) with inserted scalar + reorder succeeds losslessly without reflow.
 		msrc := transmute([]u8)string("a.y = 1\n[a.b]\nx = 1\n")
 		mdoc, merr := toml.build(msrc, .Toml_1_0, {}, alloc)
 		testing.expect(t, merr == nil)
@@ -431,9 +431,10 @@ toml_edit_aot_subtables_implicit_and_dotted_tables :: proc(t: ^testing.T) {
 		testing.expect(t, mherr == nil)
 		_, _ = edit.set_member(&mov, mha, "k", edit.val_int(2))
 		testing.expect(t, edit.reorder(&mov, mha, {2, 1, 0}) == nil)
-		mres, mrcerr := toml.commit(&mov, .Toml_1_0, {reflow = true}, alloc)
-		testing.expect(t, mrcerr == nil)
+		mres, mrcerr := toml.commit(&mov, .Toml_1_0, {reflow = false}, alloc)
+		testing.expectf(t, mrcerr == nil, "mixed dotted+implicit reorder failed: %v", mrcerr)
 		defer edit.destroy_commit_result(&mres)
+		testing.expect_value(t, string(mres.bytes), "a.k = 2\na.y = 1\n[a.b]\nx = 1\n")
 		mparsed, mperr := toml.build(mres.bytes, .Toml_1_0, {}, alloc)
 		testing.expect(t, mperr == nil)
 		tape.destroy_document(&mparsed)
@@ -1109,5 +1110,336 @@ toml_edit_update_preserves_spelling_style :: proc(t: ^testing.T) {
 		testing.expectf(t, cerr == nil, "toml style clear failed: %v", cerr)
 		defer edit.destroy_commit_result(&res)
 		testing.expect_value(t, string(res.bytes), "lit = \"hello!\"\nhex = 17\n")
+	}
+}
+
+@(test)
+toml_edit_dotted_implicit_reorder_lossless :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// 1. Root dotted keys + implicit subtable + inserted scalar + reorder preserves comments & untargeted `[other]`.
+	{
+		src := transmute([]u8)string(
+			"# doc header\n" +
+			"top = 'keep'\n" +
+			"# about a\n" +
+			"a.y = 1 # inline y\n" +
+			"# about z\n" +
+			"a.z = 3\n" +
+			"# about b\n" +
+			"[a.b]\n" +
+			"x = 10\n" +
+			"\n" +
+			"# untouched section\n" +
+			"[other]\n" +
+			"z = 99\n",
+		)
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov)
+		an, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "a")
+		ha, _ := edit.handle_for_base(&ov, an)
+		_, _ = edit.set_member(&ov, ha, "k", edit.val_int(2))
+		testing.expect_value(t, edit.reorder(&ov, ha, {3, 1, 0, 2}), nil)
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {reflow = false}, alloc)
+		testing.expectf(t, cerr == nil, "dotted+implicit reorder failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, len(res.rewritten), 0)
+		want :=
+			"# doc header\n" +
+			"top = 'keep'\n" +
+			"# about a\n" +
+			"a.k = 2\n" +
+			"# about z\n" +
+			"a.z = 3\n" +
+			"a.y = 1 # inline y\n" +
+			"# about b\n" +
+			"[a.b]\n" +
+			"x = 10\n" +
+			"\n" +
+			"# untouched section\n" +
+			"[other]\n" +
+			"z = 99\n"
+		testing.expect_value(t, string(res.bytes), want)
+
+		chk, berr := toml.build(res.bytes, .Toml_1_0, {}, alloc)
+		testing.expectf(t, berr == nil, "invalid TOML:\n%s", string(res.bytes))
+		defer tape.destroy_document(&chk)
+		r := tape.Reader{doc = &chk}
+		ca, _ := tape.member(r, tape.ROOT, "a")
+		c, p, _ := tape.children(r, ca, alloc)
+		testing.expect_value(t, p, tape.Presence.Found)
+		defer tape.destroy_children(&c)
+		keys := make([dynamic]string, 0, 4, alloc)
+		defer delete(keys)
+		for {
+			kn, _, np := tape.next_child(r, &c)
+			if np != .Found { break }
+			append(&keys, string(tape.span_bytes(&chk, chk.nodes[kn].lo, chk.nodes[kn].n)))
+		}
+		testing.expectf(t, len(keys) == 4 && keys[0] == "k" && keys[1] == "z" && keys[2] == "y" && keys[3] == "b", "unexpected key order: %v", keys[:])
+		vk, _ := tape.member(r, ca, "k")
+		vz, _ := tape.member(r, ca, "z")
+		vy, _ := tape.member(r, ca, "y")
+		vb, _ := tape.member(r, ca, "b")
+		vx, _ := tape.member(r, vb, "x")
+		testing.expect_value(t, string(tape.span_bytes(&chk, chk.nodes[vk].lo, chk.nodes[vk].n)), "2")
+		testing.expect_value(t, string(tape.span_bytes(&chk, chk.nodes[vz].lo, chk.nodes[vz].n)), "3")
+		testing.expect_value(t, string(tape.span_bytes(&chk, chk.nodes[vy].lo, chk.nodes[vy].n)), "1")
+		testing.expect_value(t, string(tape.span_bytes(&chk, chk.nodes[vx].lo, chk.nodes[vx].n)), "10")
+	}
+
+	// 2. Dotted key + implicit subtable inside an enclosing `[sec]` emits relative dotted prefix `a.k = 2` (not `sec.a.k`).
+	{
+		src := transmute([]u8)string(
+			"[sec]\n" +
+			"keep = 'ok'\n" +
+			"a.y = 1\n" +
+			"[sec.a.b]\n" +
+			"x = 10\n",
+		)
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov)
+		sec_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "sec")
+		an, _ := tape.member(tape.Reader{doc = &doc}, sec_n, "a")
+		ha, _ := edit.handle_for_base(&ov, an)
+		_, _ = edit.set_member(&ov, ha, "k", edit.val_int(2))
+		testing.expect_value(t, edit.reorder(&ov, ha, {2, 0, 1}), nil)
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {reflow = false}, alloc)
+		testing.expectf(t, cerr == nil, "scoped dotted+implicit reorder failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "[sec]\nkeep = 'ok'\na.k = 2\na.y = 1\n[sec.a.b]\nx = 10\n")
+
+		chk, berr := toml.build(res.bytes, .Toml_1_0, {}, alloc)
+		testing.expectf(t, berr == nil, "invalid scoped TOML:\n%s", string(res.bytes))
+		defer tape.destroy_document(&chk)
+		r := tape.Reader{doc = &chk}
+		cs, _ := tape.member(r, tape.ROOT, "sec")
+		ca, _ := tape.member(r, cs, "a")
+		vk, pk := tape.member(r, ca, "k")
+		testing.expect_value(t, pk, tape.Presence.Found)
+		testing.expect_value(t, string(tape.span_bytes(&chk, chk.nodes[vk].lo, chk.nodes[vk].n)), "2")
+	}
+
+	// 3. Foreign-section table reorder, foreign-key dotted reorder, and foreign-section AoT reorder still refuse without reflow.
+	{
+		src := transmute([]u8)string("a.y = 1\n[other]\nz = 9\n[a.b]\nx = 1\n")
+		doc, _ := toml.build(src, .Toml_1_0, {}, alloc)
+		defer tape.destroy_document(&doc)
+		ov: toml.Overlay
+		_ = toml.edit_init(&ov, &doc, alloc)
+		defer toml.edit_destroy(&ov)
+		an, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "a")
+		ha, _ := edit.handle_for_base(&ov, an)
+		_, _ = edit.set_member(&ov, ha, "k", edit.val_int(2))
+		_ = edit.reorder(&ov, ha, {2, 1, 0})
+		_, cerr := toml.commit(&ov, .Toml_1_0, {reflow = false}, alloc)
+		ref, is_ref := cerr.(edit.Refusal)
+		testing.expectf(t, is_ref && ref.kind == .Layout_Reflow_Needed, "foreign section refusal: %v", cerr)
+	}
+	{
+		src := transmute([]u8)string("a.y = 1\nother = 9\n[a.b]\nx = 1\n")
+		doc, _ := toml.build(src, .Toml_1_0, {}, alloc)
+		defer tape.destroy_document(&doc)
+		ov: toml.Overlay
+		_ = toml.edit_init(&ov, &doc, alloc)
+		defer toml.edit_destroy(&ov)
+		an, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "a")
+		ha, _ := edit.handle_for_base(&ov, an)
+		_, _ = edit.set_member(&ov, ha, "k", edit.val_int(2))
+		_ = edit.reorder(&ov, ha, {2, 1, 0})
+		_, cerr := toml.commit(&ov, .Toml_1_0, {reflow = false}, alloc)
+		ref, is_ref := cerr.(edit.Refusal)
+		testing.expectf(t, is_ref && ref.kind == .Layout_Reflow_Needed, "foreign interleaved key refusal: %v", cerr)
+	}
+	{
+		src := transmute([]u8)string("[[items]]\nx = 1\n[other]\nz = 9\n[[items]]\nx = 2\n")
+		doc, _ := toml.build(src, .Toml_1_0, {}, alloc)
+		defer tape.destroy_document(&doc)
+		ov: toml.Overlay
+		_ = toml.edit_init(&ov, &doc, alloc)
+		defer toml.edit_destroy(&ov)
+		in_, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "items")
+		hi, _ := edit.handle_for_base(&ov, in_)
+		_ = edit.reorder(&ov, hi, {1, 0})
+		_, cerr := toml.commit(&ov, .Toml_1_0, {reflow = false}, alloc)
+		ref, is_ref := cerr.(edit.Refusal)
+		testing.expectf(t, is_ref && ref.kind == .Layout_Reflow_Needed, "foreign AoT section refusal: %v", cerr)
+	}
+
+	// 4. Mixed-range dotted members (`is_section = false` + `is_section = true` in the same member's ranges):
+	//    per-range two-pass filtering never emits `[subtable]` before sibling keys.
+	{
+		src := transmute([]u8)string("a.z = 2\na.b.y = 1\n[a.b.c]\nx = 10\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov)
+		an, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "a")
+		ha, _ := edit.handle_for_base(&ov, an)
+		testing.expect_value(t, edit.reorder(&ov, ha, {1, 0}), nil)
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {reflow = false}, alloc)
+		testing.expectf(t, cerr == nil, "mixed-range dotted reorder failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "a.b.y = 1\na.z = 2\n[a.b.c]\nx = 10\n")
+
+		chk, berr := toml.build(res.bytes, .Toml_1_0, {}, alloc)
+		testing.expectf(t, berr == nil, "invalid mixed-range TOML:\n%s", string(res.bytes))
+		defer tape.destroy_document(&chk)
+		r := tape.Reader{doc = &chk}
+		ca, _ := tape.member(r, tape.ROOT, "a")
+		vz, pz := tape.member(r, ca, "z")
+		vb, pb := tape.member(r, ca, "b")
+		vy, py := tape.member(r, vb, "y")
+		vc, pc := tape.member(r, vb, "c")
+		vx, px := tape.member(r, vc, "x")
+		testing.expect(t, pz == .Found && pb == .Found && py == .Found && pc == .Found && px == .Found)
+		testing.expect_value(t, string(tape.span_bytes(&chk, chk.nodes[vz].lo, chk.nodes[vz].n)), "2")
+		testing.expect_value(t, string(tape.span_bytes(&chk, chk.nodes[vy].lo, chk.nodes[vy].n)), "1")
+		testing.expect_value(t, string(tape.span_bytes(&chk, chk.nodes[vx].lo, chk.nodes[vx].n)), "10")
+	}
+	{
+		src := transmute([]u8)string("top = 1\na.y = 1\n[a.b]\nx = 10\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		testing.expect_value(t, edit.reorder(&ov, rh, {1, 0}), nil)
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {reflow = false}, alloc)
+		testing.expectf(t, cerr == nil, "root mixed-range dotted reorder failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "a.y = 1\ntop = 1\n[a.b]\nx = 10\n")
+
+		chk, berr := toml.build(res.bytes, .Toml_1_0, {}, alloc)
+		testing.expectf(t, berr == nil, "invalid root mixed-range TOML:\n%s", string(res.bytes))
+		defer tape.destroy_document(&chk)
+		r := tape.Reader{doc = &chk}
+		vt, pt := tape.member(r, tape.ROOT, "top")
+		ca, pa := tape.member(r, tape.ROOT, "a")
+		vy, py := tape.member(r, ca, "y")
+		vb, pb := tape.member(r, ca, "b")
+		vx, px := tape.member(r, vb, "x")
+		testing.expect(t, pt == .Found && pa == .Found && py == .Found && pb == .Found && px == .Found)
+		testing.expect_value(t, string(tape.span_bytes(&chk, chk.nodes[vt].lo, chk.nodes[vt].n)), "1")
+		testing.expect_value(t, string(tape.span_bytes(&chk, chk.nodes[vy].lo, chk.nodes[vy].n)), "1")
+		testing.expect_value(t, string(tape.span_bytes(&chk, chk.nodes[vx].lo, chk.nodes[vx].n)), "10")
+	}
+
+	// 5. Deleting all base non-section members while reordering across an interleaved foreign key still refuses (never deletes `other = 9`).
+	{
+		// Repro A: delete `a.y`, insert `a.k = 2`, reorder `{2, 1}` across `other = 9`.
+		src := transmute([]u8)string("a.y = 1\nother = 9\n[a.b]\nx = 1\n")
+		doc, _ := toml.build(src, .Toml_1_0, {}, alloc)
+		defer tape.destroy_document(&doc)
+		ov: toml.Overlay
+		_ = toml.edit_init(&ov, &doc, alloc)
+		defer toml.edit_destroy(&ov)
+		an, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "a")
+		ha, _ := edit.handle_for_base(&ov, an)
+		testing.expect_value(t, edit.del_member(&ov, ha, "y"), nil)
+		_, _ = edit.set_member(&ov, ha, "k", edit.val_int(2))
+		testing.expect_value(t, edit.reorder(&ov, ha, {2, 1}), nil)
+		_, cerr := toml.commit(&ov, .Toml_1_0, {reflow = false}, alloc)
+		ref, is_ref := cerr.(edit.Refusal)
+		testing.expectf(t, is_ref && ref.kind == .Layout_Reflow_Needed, "deleted dotted + insert foreign gap refusal: %v", cerr)
+	}
+	{
+		// Repro B: delete `a.y`, reorder surviving subtables `{2, 1}` across `other = 9`.
+		src := transmute([]u8)string("a.y = 1\nother = 9\n[a.b]\nx = 1\n[a.c]\nz = 2\n")
+		doc, _ := toml.build(src, .Toml_1_0, {}, alloc)
+		defer tape.destroy_document(&doc)
+		ov: toml.Overlay
+		_ = toml.edit_init(&ov, &doc, alloc)
+		defer toml.edit_destroy(&ov)
+		an, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "a")
+		ha, _ := edit.handle_for_base(&ov, an)
+		testing.expect_value(t, edit.del_member(&ov, ha, "y"), nil)
+		testing.expect_value(t, edit.reorder(&ov, ha, {2, 1}), nil)
+		_, cerr := toml.commit(&ov, .Toml_1_0, {reflow = false}, alloc)
+		ref, is_ref := cerr.(edit.Refusal)
+		testing.expectf(t, is_ref && ref.kind == .Layout_Reflow_Needed, "deleted dotted + subtable reorder foreign gap refusal: %v", cerr)
+	}
+	{
+		// Repro C: delete `a.y` and `a.z`, insert `a.k = 3`, reorder `{2}` across `other = 9`.
+		src := transmute([]u8)string("a.y = 1\nother = 9\na.z = 2\n")
+		doc, _ := toml.build(src, .Toml_1_0, {}, alloc)
+		defer tape.destroy_document(&doc)
+		ov: toml.Overlay
+		_ = toml.edit_init(&ov, &doc, alloc)
+		defer toml.edit_destroy(&ov)
+		an, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "a")
+		ha, _ := edit.handle_for_base(&ov, an)
+		testing.expect_value(t, edit.del_member(&ov, ha, "y"), nil)
+		testing.expect_value(t, edit.del_member(&ov, ha, "z"), nil)
+		_, _ = edit.set_member(&ov, ha, "k", edit.val_int(3))
+		testing.expect_value(t, edit.reorder(&ov, ha, {2}), nil)
+		_, cerr := toml.commit(&ov, .Toml_1_0, {reflow = false}, alloc)
+		ref, is_ref := cerr.(edit.Refusal)
+		testing.expectf(t, is_ref && ref.kind == .Layout_Reflow_Needed, "deleted all dotted + insert foreign gap refusal: %v", cerr)
+	}
+
+	// 6. Defensive `toml_implicit_dotted_prefix` path: exercises root & `[sec]`-scoped prefix derivation
+	//    when an implicit table has base dotted keys without `.Dotted` container style bits.
+	{
+		src := transmute([]u8)string("a.y = 1\n[a.b]\nx = 1\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+		an, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "a")
+		doc.nodes[an].spelling = (doc.nodes[an].spelling &~ tape.CONTAINER_STYLE) | tape.CONTAINER_STYLE // `.Implicit`
+
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov)
+		ha, _ := edit.handle_for_base(&ov, an)
+		_, _ = edit.set_member(&ov, ha, "k", edit.val_int(2))
+		testing.expect_value(t, edit.reorder(&ov, ha, {2, 1, 0}), nil)
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {reflow = false}, alloc)
+		testing.expectf(t, cerr == nil, "implicit dotted prefix root failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "a.k = 2\na.y = 1\n[a.b]\nx = 1\n")
+	}
+	{
+		src := transmute([]u8)string("[sec]\na.y = 1\n[sec.a.b]\nx = 1\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+		sec_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "sec")
+		an, _ := tape.member(tape.Reader{doc = &doc}, sec_n, "a")
+		doc.nodes[an].spelling = (doc.nodes[an].spelling &~ tape.CONTAINER_STYLE) | tape.CONTAINER_STYLE // `.Implicit`
+
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov)
+		ha, _ := edit.handle_for_base(&ov, an)
+		_, _ = edit.set_member(&ov, ha, "k", edit.val_int(2))
+		testing.expect_value(t, edit.reorder(&ov, ha, {2, 1, 0}), nil)
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {reflow = false}, alloc)
+		testing.expectf(t, cerr == nil, "implicit dotted prefix scoped failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "[sec]\na.k = 2\na.y = 1\n[sec.a.b]\nx = 1\n")
 	}
 }

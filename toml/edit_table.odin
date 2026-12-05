@@ -419,6 +419,81 @@ emit_toml_table_renames :: proc(cx: ^Section_Cx, base_c: tape.Node_Index, fr: Se
 }
 
 @(private = "file")
+toml_ranges_have_foreign_gap :: proc(cx: ^Section_Cx, members: []Toml_Table_Member) -> (has_gap: bool, err: runtime.Allocator_Error) {
+	total := 0
+	for m in members {
+		total += len(m.ranges)
+	}
+	if total <= 1 {
+		return false, nil
+	}
+	spans := make([][2]u64, total, cx.allocator) or_return
+	defer delete(spans, cx.allocator)
+	idx := 0
+	for m in members {
+		for r in m.ranges {
+			spans[idx] = {r.lo, r.hi}
+			idx += 1
+		}
+	}
+	slice.sort_by(spans, proc(a, b: [2]u64) -> bool { return a[0] < b[0] })
+	max_hi := spans[0][1]
+	for sp in spans[1:] {
+		if sp[0] > max_hi {
+			for b in cx.src[max_hi:sp[0]] {
+				if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+					return true, nil
+				}
+			}
+		}
+		max_hi = max(max_hi, sp[1])
+	}
+	return false, nil
+}
+
+@(private = "file")
+toml_implicit_dotted_prefix :: proc "contextless" (cx: ^Section_Cx, fr: Section_Frame, span_lo: u64) -> (rel: string, ok: bool) {
+	out_pref := fr.out_path_pref if len(fr.out_path_pref) > 0 else fr.path_pref
+	if len(out_pref) == 0 {
+		return "", false
+	}
+	idx := sections_from_lo(cx, span_lo)
+	if idx == 0 {
+		if len(cx.sections) > 0 && span_lo >= cx.sections[0].head_lo {
+			return "", false
+		}
+		return out_pref, true
+	}
+	prev_sec := cx.sections[idx - 1]
+	if span_lo < prev_sec.body_lo || span_lo >= prev_sec.body_hi {
+		return "", false
+	}
+	if !path_matches_or_child(fr.path_pref, prev_sec.path) || len(fr.path_pref) <= len(prev_sec.path) {
+		return "", false
+	}
+	depth := toml_dotted_depth(prev_sec.path)
+	b := transmute([]u8)out_pref
+	i, n := u64(0), u64(len(b))
+	for _ in 0 ..< depth {
+		if i >= n {
+			return "", false
+		}
+		if b[i] == '"' || b[i] == '\'' {
+			i = skip_toml_quoted(b, i, n)
+		} else {
+			for i < n && b[i] != '.' {
+				i += 1
+			}
+		}
+		if i >= n || b[i] != '.' {
+			return "", false
+		}
+		i += 1
+	}
+	return out_pref[i:], i < n
+}
+
+@(private = "file")
 emit_toml_table_reorder :: proc(
 	cx: ^Section_Cx,
 	base_c: tape.Node_Index,
@@ -459,48 +534,76 @@ emit_toml_table_reorder :: proc(
 	}
 	_, found_sec := toml_table_insert_pos_ex(cx, fr.path_pref, fr.span_lo, fr.span_hi, allow_array = allow_arr_owner)
 	need_implicit_hdr := len(fr.dot_pref) == 0 && len(fr.path_pref) > 0 && !found_sec
+	use_dotted_ins := false
+	ins_dot_pref := fr.dot_pref
+	if need_implicit_hdr || len(fr.dot_pref) > 0 {
+		if has_gap := toml_ranges_have_foreign_gap(cx, members) or_return; has_gap {
+			return true, reflow_or_refuse(cx, "TOML table reorder with dotted keys spans a foreign key; pass reflow=true", base_c)
+		}
+	}
 	if need_implicit_hdr {
 		has_base_nonsec, has_ins_scalar := false, false
 		for raw in d.order {
 			k := int(raw)
 			if k < len(members) {
-				if !members[k].is_section {
-					has_base_nonsec = true
+				for r in members[k].ranges {
+					if !r.is_section {
+						has_base_nonsec = true
+						break
+					}
 				}
 			} else if edit.node_kind(cx.ov, d.inserted_members[k - len(members)].value) != .Object {
 				has_ins_scalar = true
 			}
 		}
+		// Defensive path for implicit tables without `.Dotted` style bits (parsed TOML dotted+subtable
+		// tables enter with `len(fr.dot_pref) > 0`).
 		if has_base_nonsec && has_ins_scalar {
-			return true, reflow_or_refuse(cx, "TOML table reorder with dotted keys and implicit header requires reflow=true", base_c)
+			rel, ok := toml_implicit_dotted_prefix(cx, fr, span_lo)
+			if !ok {
+				return true, reflow_or_refuse(cx, "TOML table reorder with dotted keys and implicit header requires reflow=true", base_c)
+			}
+			use_dotted_ins = true
+			ins_dot_pref = rel
 		}
 	}
 	moves := make([dynamic]edit.Move, 0, len(d.order) * 2 + 1, cx.allocator) or_return
-	emitted_implicit_hdr := false
+	emitted_implicit_hdr, prev_no_nl := false, false
 	// Two-pass scoping invariant: `pass == 0` emits non-section keys before `pass == 1` emits
 	// `[section]` headers so TOML section scoping never swallows sibling keys into a preceding header.
-	for pass in 0 ..< (1 if len(fr.dot_pref) > 0 else 2) {
+	for pass in 0 ..< 2 {
 		want_sec := pass == 1
 		for raw in d.order {
 			k := int(raw)
 			if k < len(members) {
-				if members[k].is_section == want_sec {
-					for r in members[k].ranges {
-						append(&moves, edit.Move{lo = r.lo, hi = r.hi}) or_return
+				for r in members[k].ranges {
+					if r.is_section != want_sec {
+						continue
 					}
+					if prev_no_nl {
+						append(&moves, edit.Move{text = transmute([]u8)cx.eol, written = true}) or_return
+						prev_no_nl = false
+					}
+					append(&moves, edit.Move{lo = r.lo, hi = r.hi}) or_return
+					prev_no_nl = r.hi > r.lo && cx.src[r.hi - 1] != '\n'
 				}
 			} else {
 				ins := d.inserted_members[k - len(members)]
 				if (len(fr.dot_pref) == 0 && edit.node_kind(cx.ov, ins.value) == .Object) != want_sec {
 					continue
 				}
-				if !want_sec && need_implicit_hdr && !emitted_implicit_hdr {
+				if prev_no_nl {
+					append(&moves, edit.Move{text = transmute([]u8)cx.eol, written = true}) or_return
+					prev_no_nl = false
+				}
+				if !want_sec && need_implicit_hdr && !use_dotted_ins && !emitted_implicit_hdr {
 					emitted_implicit_hdr = true
 					hb := make([dynamic]u8, 0, len(fr.out_path_pref) + 4, cx.allocator) or_return
 					append_toml_header(&hb, fr.out_path_pref, false, cx.eol) or_return
 					append(&moves, edit.Move{text = hb[:], written = true}) or_return
 				}
-				line := spell_toml_member_line(cx, ins.key, ins.value, fr.out_path_pref, fr.dot_pref) or_return
+				dot_p := ins_dot_pref if !want_sec else fr.dot_pref
+				line := spell_toml_member_line(cx, ins.key, ins.value, fr.out_path_pref, dot_p) or_return
 				append(&moves, edit.Move{text = line, written = true}) or_return
 			}
 		}
