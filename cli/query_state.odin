@@ -12,6 +12,7 @@ import "stury:jq"
 import "stury:jsonpath"
 import "stury:lib/core/tape"
 import "stury:lib/query"
+import "stury:sql"
 
 MAX_FILES_PARALLEL_BYTES :: 128 * 1024 * 1024
 
@@ -91,12 +92,14 @@ Quarantine_Bad_Ctx :: struct {
 	alloc:       runtime.Allocator,
 }
 
-// Unified immutable per-run shared state for both jq and JSONPath queries.
+// Unified immutable per-run shared state for jq, JSONPath, and SQL queries.
 Shared_Query_State :: struct {
 	is_jp:             bool,
+	is_sql:            bool,
 	o:                 ^Options,
 	cfg:               ^Render_Config,
 	jp_prog:           ^jsonpath.Program,
+	sql_prog:          ^sql.Program,
 	main_prog:         ^jq.Program,
 	ident_prog:        ^jq.Program,
 	stream_prog:       ^jq.Program,
@@ -113,6 +116,7 @@ Shared_Query_State :: struct {
 	aux_views:         []Input_View,
 	aux_set:           engine.Aux_Set,
 	has_aux:           bool,
+	sql_shared_joins:  ^sql.Shared_Join_Cache,
 	zones:             Zone_Cache,
 	needs_overlay:     bool,
 	need_record_index: bool,
@@ -210,7 +214,15 @@ Jp_Bridge :: struct {
 	err:  engine.Exec_Error,
 }
 
-// Unified per-worker state for both jq and JSONPath execution.
+@(private)
+Sql_Bridge :: struct {
+	w:    ^Query_Worker,
+	meta: engine.Record_Meta,
+	emit: engine.Emitter,
+	err:  engine.Exec_Error,
+}
+
+// Unified per-worker state for jq, JSONPath, and SQL execution.
 Query_Worker :: struct {
 	shared:       ^Shared_Query_State,
 	hooks:        jq.Hooks,
@@ -220,8 +232,16 @@ Query_Worker :: struct {
 	each_run:     jq.Run,
 	pred_run:     jq.Run,
 	jp_run:       jsonpath.Run,
+	sql_run:      sql.Run,
+	sql_aux:            []sql.Aux_Table,
+	sql_params:         []query.Embed_Var,
+	jq_embed_aux:       []query.Embed_Var,
+	embed_host:         query.Embed_Host,
+	sql_framed:         bool,
+	sql_reset_on_taint: bool,
 	jq_bridge:    Jq_Bridge,
 	jp_bridge:    Jp_Bridge,
+	sql_bridge:   Sql_Bridge,
 	has_each_run: bool,
 	has_pred_run: bool,
 	globals:        []query.Value,
@@ -446,69 +466,9 @@ shared_query_init_jq :: proc(o: ^Options, cfg: ^Render_Config, prog: ^jq.Program
 		if ev, ev_err := os.environ(alloc); ev_err == nil { sh.env_entries = ev }
 	}
 
-	sh.vars = make([]Preloaded_Var, len(o.vars), alloc)
-	for vs, i in o.vars {
-		pv := Preloaded_Var{name = vs.name, kind = vs.kind}
-		switch vs.kind {
-		case .Arg:
-			pv.raw_text = vs.raw
-		case .Arg_Json:
-			raw_b := transmute([]u8)vs.raw
-			doc, derr := engine.build(raw_b, engine.spec_of_id(.Json), {budget = o.budget}, alloc)
-			if derr != nil {
-				sh.vars[i] = pv
-				shared_query_destroy(sh)
-				lbl := fmt.aprintf("invalid JSON text passed to --argjson: %s", vs.raw, allocator = alloc)
-				defer delete(lbl, alloc)
-				return nil, format_arg_parse_err(lbl, raw_b, derr, alloc)
-			}
-			pv.doc, pv.has_doc = doc, true
-		case .Raw_File, .Slurp_File:
-			f_var, ferr_var := open_input_path(vs.raw, alloc)
-			if ferr_var != nil {
-				sh.vars[i] = pv
-				shared_query_destroy(sh)
-				flag_s := "--rawfile" if vs.kind == .Raw_File else "--slurpfile"
-				return nil, fmt.aprintf("%s %s %s: Could not open %s: %s", flag_s, vs.name, vs.raw, vs.raw, format_os_error(ferr_var), allocator = alloc)
-			}
-			data, rok_var := read_open_file_heap(f_var, vs.raw, 0, io.Writer{}, alloc)
-			os.close(f_var)
-			if !rok_var {
-				sh.vars[i] = pv
-				shared_query_destroy(sh)
-				flag_s := "--rawfile" if vs.kind == .Raw_File else "--slurpfile"
-				return nil, fmt.aprintf("%s %s %s: Could not read %s", flag_s, vs.name, vs.raw, vs.raw, allocator = alloc)
-			}
-			pv.raw_text, pv.raw_owned = string(data), true
-			if vs.kind == .Slurp_File {
-				docs := make([dynamic]tape.Document, alloc)
-				it, ok := rec_loop_open(data, engine.spec_of_id(.Json), .Concatenated, {budget = o.budget}, false, vs.raw, io.Writer{}, alloc)
-				bad_err: tape.Error = it.open_err if !ok else nil
-				bad_src: []u8 = data
-				if ok {
-					for rec, _, rec_err in rec_loop_next(&it) {
-						if rec_err != nil { bad_err, bad_src = rec_err, data; break }
-						doc, berr := engine.build(rec, engine.spec_of_id(.Json), {budget = o.budget}, alloc)
-						if berr != nil { bad_err, bad_src = berr, rec; break }
-						append(&docs, doc)
-					}
-					if bad_err == nil && it.tail_err != nil { bad_err, bad_src = it.tail_err, data }
-					rec_loop_close(&it)
-				}
-				if bad_err != nil {
-					for &d in docs { tape.destroy_document(&d) }
-					delete(docs)
-					sh.vars[i] = pv
-					lbl := fmt.aprintf("parse error in --slurpfile %s", vs.raw, allocator = alloc)
-					defer delete(lbl, alloc)
-					msg := format_arg_parse_err(lbl, bad_src, bad_err, alloc)
-					shared_query_destroy(sh)
-					return nil, msg
-				}
-				pv.slurp_docs = docs[:]
-			}
-		}
-		sh.vars[i] = pv
+	if verr := preload_shared_vars(sh, o, alloc); verr != "" {
+		shared_query_destroy(sh)
+		return nil, verr
 	}
 
 	sh.pos = make([]Preloaded_Pos, len(o.positional), alloc)
@@ -536,6 +496,7 @@ shared_query_destroy :: proc(sh: ^Shared_Query_State) {
 	a := sh.alloc
 	for w in sh.free_workers { free_query_worker(w) }
 	delete(sh.free_workers)
+	if sh.sql_shared_joins != nil { sql.shared_join_cache_destroy(sh.sql_shared_joins) }
 	if sh.has_aux { engine.destroy_aux_set(&sh.aux_set) }
 	for &av in sh.aux_views { input_view_release(&av) }
 	delete(sh.aux_views, a)
@@ -569,43 +530,203 @@ shared_query_destroy :: proc(sh: ^Shared_Query_State) {
 }
 
 @(private)
-load_shared_aux :: proc(sh: ^Shared_Query_State, o: ^Options, plan: ^query.Plan, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
-	n := len(o.with_sources)
+preload_shared_vars :: proc(sh: ^Shared_Query_State, o: ^Options, alloc: runtime.Allocator) -> string {
+	sh.vars = make([]Preloaded_Var, len(o.vars), alloc)
+	for vs, i in o.vars {
+		pv := Preloaded_Var{name = vs.name, kind = vs.kind}
+		switch vs.kind {
+		case .Arg:
+			pv.raw_text = vs.raw
+		case .Arg_Json:
+			raw_b := transmute([]u8)vs.raw
+			doc, derr := engine.build(raw_b, engine.spec_of_id(.Json), {budget = o.budget}, alloc)
+			if derr != nil {
+				sh.vars[i] = pv
+				lbl := fmt.aprintf("invalid JSON text passed to --argjson: %s", vs.raw, allocator = alloc)
+				defer delete(lbl, alloc)
+				return format_arg_parse_err(lbl, raw_b, derr, alloc)
+			}
+			pv.doc, pv.has_doc = doc, true
+		case .Raw_File, .Slurp_File:
+			f_var, ferr_var := open_input_path(vs.raw, alloc)
+			if ferr_var != nil {
+				sh.vars[i] = pv
+				flag_s := "--rawfile" if vs.kind == .Raw_File else "--slurpfile"
+				return fmt.aprintf("%s %s %s: Could not open %s: %s", flag_s, vs.name, vs.raw, vs.raw, format_os_error(ferr_var), allocator = alloc)
+			}
+			data, rok_var := read_open_file_heap(f_var, vs.raw, 0, io.Writer{}, alloc)
+			os.close(f_var)
+			if !rok_var {
+				sh.vars[i] = pv
+				flag_s := "--rawfile" if vs.kind == .Raw_File else "--slurpfile"
+				return fmt.aprintf("%s %s %s: Could not read %s", flag_s, vs.name, vs.raw, vs.raw, allocator = alloc)
+			}
+			pv.raw_text, pv.raw_owned = string(data), true
+			if vs.kind == .Slurp_File {
+				docs := make([dynamic]tape.Document, alloc)
+				it, ok := rec_loop_open(data, engine.spec_of_id(.Json), .Concatenated, {budget = o.budget}, false, vs.raw, io.Writer{}, alloc)
+				bad_err: tape.Error = it.open_err if !ok else nil
+				bad_src: []u8 = data
+				if ok {
+					for rec, _, rec_err in rec_loop_next(&it) {
+						if rec_err != nil { bad_err, bad_src = rec_err, data; break }
+						doc, berr := engine.build(rec, engine.spec_of_id(.Json), {budget = o.budget}, alloc)
+						if berr != nil { bad_err, bad_src = berr, rec; break }
+						append(&docs, doc)
+					}
+					if bad_err == nil && it.tail_err != nil { bad_err, bad_src = it.tail_err, data }
+					rec_loop_close(&it)
+				}
+				if bad_err != nil {
+					for &d in docs { tape.destroy_document(&d) }
+					delete(docs)
+					sh.vars[i] = pv
+					lbl := fmt.aprintf("parse error in --slurpfile %s", vs.raw, allocator = alloc)
+					defer delete(lbl, alloc)
+					return format_arg_parse_err(lbl, bad_src, bad_err, alloc)
+				}
+				pv.slurp_docs = docs[:]
+			}
+		}
+		sh.vars[i] = pv
+	}
+	return ""
+}
+
+@(private)
+build_shared_sql_join_cache :: proc(sh: ^Shared_Query_State, alloc: runtime.Allocator) {
+	if sh == nil || !sh.is_sql || sh.sql_prog == nil || !sh.has_aux || len(sh.aux_set.bindings) == 0 {
+		return
+	}
+	load_aux :: proc(ctx: rawptr, h: ^query.Heap, a: runtime.Allocator) -> ([]sql.Aux_Table, bool) {
+		aset := (^engine.Aux_Set)(ctx)
+		tbls, terr := make([]sql.Aux_Table, len(aset.bindings), a)
+		if terr != nil {
+			return nil, false
+		}
+		for &b, i in aset.bindings {
+			v, vs := engine.aux_binding_to_value(&b, h)
+			if vs != .Ok {
+				for j in 0 ..< i { query.release(h, tbls[j].value) }
+				delete(tbls, a)
+				return nil, false
+			}
+			tbls[i] = {name = b.name, value = v}
+		}
+		return tbls, true
+	}
+	cache, cend := sql.shared_join_cache_build(sh.sql_prog, load_aux, &sh.aux_set, sh.budget, alloc)
+	if cend == .Done && cache != nil {
+		sh.sql_shared_joins = cache
+	}
+}
+
+@(private)
+load_shared_aux :: proc(
+	sh: ^Shared_Query_State,
+	o: ^Options,
+	plan: ^query.Plan,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+	stdin_override: Maybe([]u8) = nil,
+	main_reads_stdin := false,
+) -> int {
+	// Collect explicit `--with` sources plus any quoted URI sources (`is_uri == true`) from `plan.aux`.
+	Aux_Spec_Item :: struct {
+		name:    string,
+		path:    string,
+		has_fmt: bool,
+		spec:    engine.Spec,
+		framing: engine.Framing,
+		is_uri:  bool,
+	}
+	items := make([dynamic]Aux_Spec_Item, 0, len(o.with_sources) + (len(plan.aux) if plan != nil else 0), alloc)
+	defer delete(items)
+
+	for ws in o.with_sources {
+		append(&items, Aux_Spec_Item{
+			name    = ws.name,
+			path    = ws.path,
+			has_fmt = ws.has_fmt,
+			spec    = ws.spec,
+			framing = ws.framing,
+		})
+	}
+	if plan != nil {
+		for pa in plan.aux {
+			if !pa.is_uri || pa.name == "" {
+				continue
+			}
+			dup := false
+			for it in items {
+				if it.name == pa.name {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				append(&items, Aux_Spec_Item{
+					name   = pa.name,
+					path   = pa.name,
+					is_uri = true,
+				})
+			}
+		}
+	}
+	n := len(items)
 	if n == 0 { return EXIT_OK }
+
 	views := make([]Input_View, n, alloc)
 	aux_list := make([]engine.Aux_Source, n, alloc)
 	defer delete(aux_list, alloc)
 
-	for ws, i in o.with_sources {
+	for it, i in items {
+		if it.path == "-" && main_reads_stdin {
+			for k in 0 ..< i { input_view_release(&views[k]) }
+			delete(views, alloc)
+			if stderr_w.procedure != nil {
+				fmt.wprintln(stderr_w, "stury: error: cannot read stdin '-' as both main input and external source")
+			}
+			return EXIT_USAGE
+		}
 		sp, fr := engine.spec_of_id(.Json), engine.Framing.Single
-		if ws.has_fmt {
-			sp, fr = ws.spec, ws.framing
-		} else if dsp, ffr, ok := detect_path_format(ws.path); ok {
+		if it.has_fmt {
+			sp, fr = it.spec, it.framing
+		} else if dsp, ffr, ok := detect_path_format(it.path); ok {
 			sp, fr = dsp, ffr
+		} else if it.path == "-" && o.has_from {
+			sp = o.from_spec
+			if fe_in, ok_in := engine.entry_of_spec(sp); ok_in && fe_in.tabular {
+				fr = .Lines
+			}
 		}
 		sp = promote_yaml_spec(o, sp)
 		w_entry, _ := engine.entry_of_spec(sp)
-		v, rok := read_input_view(ws.path, nil, stderr_w, alloc, allow_mmap = true, max_memory = o.budget.memory, is_binary = w_entry.binary)
+		v, rok := read_input_view(it.path, stdin_override, stderr_w, alloc, allow_mmap = true, max_memory = o.budget.memory, is_binary = w_entry.binary)
 		if !rok {
 			for k in 0 ..< i { input_view_release(&views[k]) }
 			delete(views, alloc)
 			return EXIT_RUNTIME if v.data_err else EXIT_USAGE
 		}
 		views[i] = v
-		aux_list[i] = {name = ws.name, src = v.data, spec = sp, opts = read_opts_of(o, sp, nil), framing = fr}
+		aux_list[i] = {name = it.name, src = v.data, spec = sp, opts = read_opts_of(o, sp, nil), framing = fr}
 	}
 	sh.aux_views = views
 	aux_set, lres := engine.load_aux_sources(plan, aux_list, alloc)
 	if lres.err != .None {
 		fail_idx := 0
-		for ws, i in o.with_sources {
-			if ws.name == lres.failed { fail_idx = i; break }
+		for it, i in items {
+			if it.name == lres.failed { fail_idx = i; break }
 		}
-		fws := o.with_sources[fail_idx]
+		fit := items[fail_idx]
 		if lres.read_err != nil {
-			_ = print_tape_error(stderr_w, fws.path, lres.read_err, views[fail_idx].data, aux_list[fail_idx].spec)
+			_ = print_tape_error(stderr_w, fit.path, lres.read_err, views[fail_idx].data, aux_list[fail_idx].spec)
 		} else if stderr_w.procedure != nil {
-			fmt.wprintf(stderr_w, "stury: error: failed to load --with %s=%s\n", fws.name, fws.path)
+			if fit.is_uri {
+				fmt.wprintf(stderr_w, "stury: error: failed to load source '%s'\n", fit.path)
+			} else {
+				fmt.wprintf(stderr_w, "stury: error: failed to load --with %s=%s\n", fit.name, fit.path)
+			}
 		}
 		return EXIT_RUNTIME
 	}
@@ -789,6 +910,108 @@ new_query_worker :: proc(sh: ^Shared_Query_State, alloc: runtime.Allocator, excl
 		jsonpath.run_init(&w.jp_run, sh.jp_prog, &w.h, {want_paths = sh.where_mode, budget = sh.budget})
 		return w, true
 	}
+	if sh.is_sql {
+		w.embed_host = {
+			data       = w,
+			debug      = proc(d: rawptr, v: query.Value, h: ^query.Heap) { hook_msg((^Query_Worker)(d).shared, v, h, true) },
+			stderr     = proc(d: rawptr, v: query.Value, h: ^query.Heap) { hook_msg((^Query_Worker)(d).shared, v, h, false) },
+			now        = proc(_: rawptr) -> f64 { return f64(time.time_to_unix_nano(time.now())) / 1e9 },
+			random     = proc(_: rawptr, b: []u8) { runtime.rand_bytes(b) },
+			parse_json = parse_json_for_jq,
+		}
+		if len(sh.vars) > 0 {
+			params, perr := make([]query.Embed_Var, len(sh.vars), alloc)
+			if perr != nil {
+				strings.builder_destroy(&w.where_sb)
+				render_scratch_destroy(&w.render_scratch)
+				delete(w.scratch)
+				query.heap_destroy(&w.h)
+				free(w, alloc)
+				return nil, false
+			}
+			for pv, i in sh.vars {
+				val: query.Value
+				st := query.Status.Ok
+				switch pv.kind {
+				case .Arg, .Raw_File: val, st = query.text_value(&w.h, pv.raw_text)
+				case .Arg_Json:       val, st = query.document_value(&w.h, pv.doc, owned = false)
+				case .Slurp_File:
+					val, st = query.make_array(&w.h, len(pv.slurp_docs))
+					if st == .Ok {
+						for sd in pv.slurp_docs {
+							dv, dst := query.document_value(&w.h, sd, owned = false)
+							if dst != .Ok || query.append_owned(&w.h, &val, dv) != .Ok {
+								query.release(&w.h, val)
+								st = .Error
+								break
+							}
+						}
+					}
+				}
+				if st != .Ok {
+					for j in 0 ..< i { query.release(&w.h, params[j].value) }
+					delete(params, alloc)
+					strings.builder_destroy(&w.where_sb)
+					render_scratch_destroy(&w.render_scratch)
+					delete(w.scratch)
+					query.heap_destroy(&w.h)
+					free(w, alloc)
+					return nil, false
+				}
+				params[i] = {name = pv.name, value = val}
+			}
+			w.sql_params = params
+		}
+		if sh.has_aux && len(sh.aux_set.bindings) > 0 {
+			tbls, terr := make([]sql.Aux_Table, len(sh.aux_set.bindings), alloc)
+			if terr != nil {
+				for p in w.sql_params { query.release(&w.h, p.value) }
+				delete(w.sql_params, alloc)
+				strings.builder_destroy(&w.where_sb)
+				render_scratch_destroy(&w.render_scratch)
+				delete(w.scratch)
+				query.heap_destroy(&w.h)
+				free(w, alloc)
+				return nil, false
+			}
+			for &b, i in sh.aux_set.bindings {
+				v, vs := engine.aux_binding_to_value(&b, &w.h)
+				if vs != .Ok {
+					for j in 0 ..< i { query.release(&w.h, tbls[j].value) }
+					delete(tbls, alloc)
+					for p in w.sql_params { query.release(&w.h, p.value) }
+					delete(w.sql_params, alloc)
+					strings.builder_destroy(&w.where_sb)
+					render_scratch_destroy(&w.render_scratch)
+					delete(w.scratch)
+					query.heap_destroy(&w.h)
+					free(w, alloc)
+					return nil, false
+				}
+				tbls[i] = {name = b.name, value = v}
+			}
+			w.sql_aux = tbls
+		}
+		if sql.run_init(&w.sql_run, sh.sql_prog, &w.h, w.sql_aux, {
+			budget       = sh.budget,
+			params       = w.sql_params,
+			shared_joins = sh.sql_shared_joins,
+			embed_host   = &w.embed_host,
+		}) != .Done {
+			sql.run_destroy(&w.sql_run)
+			for a in w.sql_aux { query.release(&w.h, a.value) }
+			delete(w.sql_aux, alloc)
+			for p in w.sql_params { query.release(&w.h, p.value) }
+			delete(w.sql_params, alloc)
+			strings.builder_destroy(&w.where_sb)
+			render_scratch_destroy(&w.render_scratch)
+			delete(w.scratch)
+			query.heap_destroy(&w.h)
+			free(w, alloc)
+			return nil, false
+		}
+		return w, true
+	}
 	globs, gok := build_globals_from_shared(&w.h, sh.main_prog, sh, alloc)
 	if !gok {
 		strings.builder_destroy(&w.where_sb)
@@ -799,6 +1022,36 @@ new_query_worker :: proc(sh: ^Shared_Query_State, alloc: runtime.Allocator, excl
 		return nil, false
 	}
 	w.globals = globs
+	if sh.has_aux && len(sh.aux_set.bindings) > 0 && (len(sh.main_prog.embeds) > 0 || (sh.tail_prog != nil && len(sh.tail_prog.embeds) > 0)) {
+		eaux, earr_err := make([]query.Embed_Var, len(sh.aux_set.bindings), alloc)
+		if earr_err != nil {
+			for g in w.globals { query.release(&w.h, g) }
+			delete(w.globals, alloc)
+			strings.builder_destroy(&w.where_sb)
+			render_scratch_destroy(&w.render_scratch)
+			delete(w.scratch)
+			query.heap_destroy(&w.h)
+			free(w, alloc)
+			return nil, false
+		}
+		for &b, i in sh.aux_set.bindings {
+			v, vs := engine.aux_binding_to_value(&b, &w.h)
+			if vs != .Ok {
+				for j in 0 ..< i { query.release(&w.h, eaux[j].value) }
+				delete(eaux, alloc)
+				for g in w.globals { query.release(&w.h, g) }
+				delete(w.globals, alloc)
+				strings.builder_destroy(&w.where_sb)
+				render_scratch_destroy(&w.render_scratch)
+				delete(w.scratch)
+				query.heap_destroy(&w.h)
+				free(w, alloc)
+				return nil, false
+			}
+			eaux[i] = {name = b.name, value = v, is_aux = true}
+		}
+		w.jq_embed_aux = eaux
+	}
 	w.hook_ctx = {o = sh.o, stderr_w = sh.stderr_w, alloc = alloc}
 	w.hooks = {
 		data              = w,
@@ -817,9 +1070,10 @@ new_query_worker :: proc(sh: ^Shared_Query_State, alloc: runtime.Allocator, excl
 		input_line_number = proc(d: rawptr) -> i64 { return (^Query_Worker)(d).hook_ctx.line_number },
 		zone              = proc(d: rawptr, secs: i64) -> (jq.Zone, bool) { return local_zone_at(&(^Query_Worker)(d).shared.zones, secs) },
 	}
-	jq.run_init(&w.run, sh.main_prog, &w.h, globs, &w.hooks, steps = int(sh.budget.steps))
-	if sh.each_prog != nil { jq.run_init(&w.each_run, sh.each_prog, &w.h, globs, &w.hooks, steps = int(sh.budget.steps)); w.has_each_run = true }
-	if sh.pred_prog != nil { jq.run_init(&w.pred_run, sh.pred_prog, &w.h, globs, &w.hooks, steps = int(sh.budget.steps)); w.has_pred_run = true }
+	jq_ropts := jq.Run_Options{hooks = &w.hooks, steps = int(sh.budget.steps), embed_vars = w.jq_embed_aux}
+	jq.run_init(&w.run, sh.main_prog, &w.h, globs, jq_ropts)
+	if sh.each_prog != nil { jq.run_init(&w.each_run, sh.each_prog, &w.h, globs, jq_ropts); w.has_each_run = true }
+	if sh.pred_prog != nil { jq.run_init(&w.pred_run, sh.pred_prog, &w.h, globs, jq_ropts); w.has_pred_run = true }
 	return w, true
 }
 
@@ -828,11 +1082,19 @@ free_query_worker :: proc(w: ^Query_Worker) {
 	a := w.alloc
 	if w.shared != nil && w.shared.is_jp {
 		jsonpath.run_destroy(&w.jp_run)
+	} else if w.shared != nil && w.shared.is_sql {
+		sql.run_destroy(&w.sql_run)
+		for aux_t in w.sql_aux { query.release(&w.h, aux_t.value) }
+		delete(w.sql_aux, a)
+		for p in w.sql_params { query.release(&w.h, p.value) }
+		delete(w.sql_params, a)
 	} else {
 		hook_ctx_close(&w.hook_ctx)
 		if w.has_each_run { jq.run_destroy(&w.each_run) }
 		if w.has_pred_run { jq.run_destroy(&w.pred_run) }
 		jq.run_destroy(&w.run)
+		for ea in w.jq_embed_aux { query.release(&w.h, ea.value) }
+		delete(w.jq_embed_aux, a)
 		for g in w.globals { query.release(&w.h, g) }
 		delete(w.globals, a)
 	}

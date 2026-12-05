@@ -12,6 +12,7 @@ import "stury:jq"
 import "stury:jsonpath"
 import "stury:lib/core/tape"
 import "stury:lib/query"
+import "stury:sql"
 
 // Buffered `io.Writer` adapter writing directly into any `engine.Emitter` in 32 KiB stack chunks.
 @(private = "file")
@@ -155,6 +156,7 @@ worker_hook_init :: proc(pctx: rawptr, _: int, _: runtime.Allocator) -> rawptr {
 	c, ok := acquire_worker(p.shared)
 	if !ok { return nil }
 	c.file_name = p.file_name
+	c.sql_framed = p.sql_framed
 	return c
 }
 
@@ -465,7 +467,7 @@ emit_rendered_value :: proc(
 			w.err_msg = strings.clone("Cannot dump a string containing NUL with --raw-output0 option", w.alloc)
 			return .Failed
 		}
-		if !sh.is_jp {
+		if !sh.is_jp && !sh.is_sql {
 			e := query.take_error(&w.h)
 			w.err_msg = jq.error_message(&w.h, &e, w.alloc)
 			query.destroy_error(&w.h, &e)
@@ -700,7 +702,15 @@ eval_jp_value :: proc(cur_w: ^Query_Worker, inp: query.Value, meta: engine.Recor
 		}
 	}
 	finish_direct_tab_if_active(sh, cur_w, was_unwritten, &ret)
-	merge_worker_outcome(sh, cur_w, order_key_of(meta), ret, true)
+	if ret == .None {
+		ok_key := order_key_of(meta)
+		if !cur_w.has_ok_rec || !key_lt(ok_key, cur_w.max_ok_key) {
+			cur_w.has_ok_rec, cur_w.max_ok_key = true, ok_key
+		}
+	}
+	if !((ret == .None || ret == .Stopped) && !sh.o.exit_status && !cur_w.nul_err && sync.atomic_load(&sh.had_any_err) == 0) {
+		merge_worker_outcome(sh, cur_w, order_key_of(meta), ret, true)
+	}
 	return ret
 }
 
@@ -720,6 +730,204 @@ eval_jp_doc :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, 
 	if st != .Ok { return .Failed }
 	defer query.release(&cur_w.h, inp)
 	return eval_jp_value(cur_w, inp, meta, emit)
+}
+
+@(private = "file")
+sql_bridge_sink :: proc(d: rawptr, val: query.Value) -> bool {
+	b := (^Sql_Bridge)(d)
+	defer query.release(&b.w.h, val)
+	vt := query.type_of(val)
+	b.w.out_count += 1
+	b.w.last_falsy = (vt == .Null || vt == .False || vt == .Absent)
+	if err := emit_rendered_value(b.w, val, b.meta, b.emit, b.w.shared.cfg, "", true); err != .None {
+		b.err = err
+		return false
+	}
+	return true
+}
+
+@(private = "file")
+finish_sql_run_end :: proc(cur_w: ^Query_Worker, end: sql.Run_End, bridge_err: engine.Exec_Error) -> engine.Exec_Error {
+	if bridge_err != .None {
+		return bridge_err
+	}
+	switch end {
+	case .Done:
+		return .None
+	case .Stopped:
+		return .Stopped
+	case .Tainted:
+		// Only reset pipeline state on single-document whole-file reruns (`sql_reset_on_taint`);
+		// framed record reruns retry just the single tainted record without wiping prior rows.
+		if cur_w.sql_reset_on_taint && cur_w.shared != nil && cur_w.shared.sql_prog != nil && cur_w.shared.sql_prog.exec_mode == .Pipeline {
+			sql.run_destroy(&cur_w.sql_run)
+			if iend := sql.run_init(&cur_w.sql_run, cur_w.shared.sql_prog, &cur_w.h, cur_w.sql_aux, {
+				budget       = cur_w.shared.budget,
+				params       = cur_w.sql_params,
+				shared_joins = cur_w.shared.sql_shared_joins,
+				embed_host   = &cur_w.embed_host,
+			}); iend != .Done {
+				if cur_w.shared != nil && sync.atomic_load(&cur_w.shared.budget_guard.exceeded) != 0 {
+					return .No_Memory
+				}
+				if cur_w.err_msg != "" { delete(cur_w.err_msg, cur_w.alloc) }
+				msg := sql.run_error_message(&cur_w.sql_run)
+				cur_w.err_msg = strings.clone(msg if msg != "" else "SQL pipeline reset failed", cur_w.alloc)
+				sql.run_destroy(&cur_w.sql_run)
+				return .No_Memory if iend == .Exceeded else .Failed
+			}
+		}
+		return .Tainted
+	case .Exceeded:
+		if cur_w.shared != nil && sync.atomic_load(&cur_w.shared.budget_guard.exceeded) != 0 {
+			return .No_Memory
+		}
+		if cur_w.err_msg != "" { delete(cur_w.err_msg, cur_w.alloc) }
+		msg := sql.run_error_message(&cur_w.sql_run)
+		cur_w.err_msg = strings.clone(msg if msg != "" else "SQL budget exceeded", cur_w.alloc)
+		return .Failed
+	case .Failed:
+		if cur_w.err_msg != "" { delete(cur_w.err_msg, cur_w.alloc) }
+		msg := sql.run_error_message(&cur_w.sql_run)
+		cur_w.err_msg = strings.clone(msg if msg != "" else "SQL runtime error", cur_w.alloc)
+		return .Failed
+	}
+	return .None
+}
+
+@(private)
+eval_sql_value :: proc(cur_w: ^Query_Worker, inp: query.Value, is_framed: bool, meta: engine.Record_Meta, emit: engine.Emitter, as_row := false) -> engine.Exec_Error {
+	sh := cur_w.shared
+	was_unwritten := sh.direct_tab_active && cur_w == sh.serial_worker && sh.osink.total_written == sh.direct_tab_bytes
+	cur_w.sql_bridge = {w = cur_w, meta = meta, emit = emit}
+	defer cur_w.sql_bridge = {}
+	end := sql.run_row(&cur_w.sql_run, inp, sql_bridge_sink, &cur_w.sql_bridge) if as_row else sql.run_doc(&cur_w.sql_run, inp, is_framed, sql_bridge_sink, &cur_w.sql_bridge)
+	ret := finish_sql_run_end(cur_w, end, cur_w.sql_bridge.err)
+	finish_direct_tab_if_active(sh, cur_w, was_unwritten, &ret)
+	if ret == .None {
+		ok_key := order_key_of(meta)
+		if !cur_w.has_ok_rec || !key_lt(ok_key, cur_w.max_ok_key) {
+			cur_w.has_ok_rec, cur_w.max_ok_key = true, ok_key
+		}
+	}
+	if !((ret == .None || ret == .Stopped) && !sh.o.exit_status && !cur_w.nul_err && sync.atomic_load(&sh.had_any_err) == 0) {
+		merge_worker_outcome(sh, cur_w, order_key_of(meta), ret, true)
+	}
+	return ret
+}
+
+@(private = "file")
+sql_doc_input :: proc(h: ^query.Heap, doc: ^tape.Document, prog: ^sql.Program) -> (inp: query.Value, err: engine.Exec_Error) {
+	if doc == nil || len(doc.nodes) == 0 {
+		return query.NULL, .None
+	}
+	// Deferred markup/facts pipelines (e.g., `WITH x AS (SELECT * FROM ~css('li')) ...`)
+	// run `~css` during `run_finish`, after `engine.execute` frees `doc` and `Input_View`
+	// frees `src`, so clone the document with `.Owns_Src` into `h`.
+	if prog != nil && prog.exec_mode == .Pipeline && (prog.uses_facts || prog.plan.main.facts || prog.doc_plan.main.facts) {
+		tmp := doc^
+		tmp.flags -= {.Borrowed}
+		tmp.flags += {.Owns_Src}
+		cloned, cerr := tape.clone_document(&tmp, query.heap_allocator(h))
+		if cerr != nil {
+			return query.NULL, .No_Memory
+		}
+		v, st := query.document_value(h, cloned, owned = true)
+		if st != .Ok {
+			tape.destroy_document(&cloned)
+			return query.NULL, .No_Memory if h.err.kind == .Memory else .Failed
+		}
+		return v, .None
+	}
+	v, st := query.document_value(h, doc^, owned = false)
+	if st != .Ok {
+		return query.NULL, .No_Memory if h.err.kind == .Memory else .Failed
+	}
+	return v, .None
+}
+
+@(private)
+eval_sql_doc :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
+	w := (^Query_Worker)(ctx)
+	if w == nil { return .No_Memory }
+	sh := w.shared
+	cur_w, acquired, perr := prepare_worker_doc(w, doc, meta)
+	if cur_w == nil { return perr }
+	defer if acquired { release_worker(sh, cur_w) }
+	if perr != .None {
+		merge_worker_outcome(sh, cur_w, order_key_of(meta), perr, true)
+		return perr
+	}
+	inp, ierr := sql_doc_input(&cur_w.h, doc, sh.sql_prog)
+	if ierr != .None { return ierr }
+	defer query.release(&cur_w.h, inp)
+	return eval_sql_value(cur_w, inp, cur_w.sql_framed, meta, emit)
+}
+
+@(private)
+eval_sql_each :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
+	w := (^Query_Worker)(ctx)
+	if w == nil { return .No_Memory }
+	sh := w.shared
+	cur_w, acquired, perr := prepare_worker_doc(w, doc, meta)
+	if cur_w == nil { return perr }
+	defer if acquired { release_worker(sh, cur_w) }
+	if perr != .None {
+		merge_worker_outcome(sh, cur_w, order_key_of(meta), perr, true)
+		return perr
+	}
+	inp, ierr := sql_doc_input(&cur_w.h, doc, sh.sql_prog)
+	if ierr != .None { return ierr }
+	defer query.release(&cur_w.h, inp)
+	return eval_sql_value(cur_w, inp, true, meta, emit, as_row = true)
+}
+
+@(private)
+eval_sql_pred :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta) -> (matched: bool, err: engine.Exec_Error) {
+	sh := (^Shared_Query_State)(ctx)
+	if sh == nil || sh.sql_prog == nil { return false, .Unsupported }
+	w, ok := acquire_worker(sh)
+	if !ok { return false, .No_Memory }
+	defer release_worker(sh, w)
+	_, _, perr := prepare_worker_doc(w, doc, meta)
+	if perr != .None {
+		merge_worker_outcome(sh, w, order_key_of(meta), perr, false)
+		return false, perr
+	}
+	inp := query.NULL
+	if len(doc.nodes) > 0 {
+		st: query.Status
+		inp, st = query.document_value(&w.h, doc^, owned = false)
+		if st != .Ok { return false, .Failed }
+	}
+	defer query.release(&w.h, inp)
+	m, end := sql.eval_where(sh.sql_prog, &w.h, inp, {
+		budget     = sh.budget,
+		params     = w.sql_params,
+		embed_host = &w.embed_host,
+	})
+	if end == .Done {
+		return m, .None
+	}
+	ee := finish_sql_run_end(w, end, .None)
+	merge_worker_outcome(sh, w, order_key_of(meta), ee, false)
+	return false, ee
+}
+
+@(private)
+finish_sql_pipeline :: proc(w: ^Query_Worker, emit: engine.Emitter) -> engine.Exec_Error {
+	if w == nil || w.shared == nil || !w.shared.is_sql || w.shared.sql_prog.exec_mode != .Pipeline {
+		return .None
+	}
+	sh := w.shared
+	reset_worker_errs(w)
+	end_meta := engine.Record_Meta{file_index = max(int), lo = max(u64), record_index = max(u64), file_path = w.file_name}
+	w.sql_bridge = {w = w, meta = end_meta, emit = emit}
+	defer w.sql_bridge = {}
+	end := sql.run_finish(&w.sql_run, sql_bridge_sink, &w.sql_bridge)
+	ret := finish_sql_run_end(w, end, w.sql_bridge.err)
+	merge_worker_outcome(sh, w, order_key_of(end_meta), ret, true)
+	return ret
 }
 
 @(private)
@@ -844,7 +1052,10 @@ eval_spine_collect :: proc(ctx: rawptr, _: ^tape.Document, item_outputs: [][]u8,
 	w.tw, w.tw_alloc, w.tw_stage, w.rtw = pw.tw, pw.tw_alloc, pw.tw_stage, pw.rtw
 
 	tail_run: jq.Run
-	jq.run_init(&tail_run, sh.tail_prog, &w.h, w.globals, &w.hooks, steps = int(sh.budget.steps))
+	jq.run_init(&tail_run, sh.tail_prog, &w.h, w.globals, &w.hooks, jq.Run_Options{
+		steps      = int(sh.budget.steps),
+		embed_vars = w.jq_embed_aux,
+	})
 	defer jq.run_destroy(&tail_run)
 	inp, st := query.document_value(&w.h, adoc, owned = false)
 	if st != .Ok { return .Failed }

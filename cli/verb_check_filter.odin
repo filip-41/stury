@@ -10,6 +10,7 @@ import "stury:jq"
 import "stury:jsonpath"
 import "stury:lib/query"
 import "stury:lib/schema/schema"
+import "stury:sql"
 
 // ---- `stury check --filter` ----
 
@@ -71,6 +72,56 @@ run_check_filter :: proc(
 			fmt.wprintln(stderr_w, "stury: error: out of memory")
 			return EXIT_RUNTIME
 		}
+	} else if o.sql {
+		sql_raw, sql_owned := ft, false
+		sql_src, sql_disp := ft, "<sql>"
+		if o.from_file {
+			fb, rok := read_path_or_stdin(ft, false, stderr_w, alloc)
+			if !rok { return EXIT_USAGE }
+			if bytes.index_byte(fb, 0) >= 0 {
+				delete(fb, alloc)
+				fmt.wprintln(stderr_w, "stury: error: program file contains NUL bytes")
+				return EXIT_USAGE
+			}
+			sql_raw, sql_owned = string(fb), true
+			sql_src = strings.trim_space(sql_raw)
+			sql_disp = ft
+		}
+		defer if sql_owned { delete(sql_raw, alloc) }
+
+		aux_names: []string
+		if len(o.with_sources) > 0 {
+			aux_names = make([]string, len(o.with_sources), alloc)
+			for ws, i in o.with_sources { aux_names[i] = ws.name }
+		}
+		defer delete(aux_names, alloc)
+		vis_vars: []string
+		if len(o.vars) > 0 {
+			vis_vars = make([]string, len(o.vars), alloc)
+			for vs, i in o.vars { vis_vars[i] = vs.name }
+		}
+		defer delete(vis_vars, alloc)
+
+		embed_reg := cli_embed_registry()
+		sql_prog, cerr := sql.compile(sql_src, {
+			max_depth    = int(o.budget.depth),
+			aux_names    = aux_names,
+			visible_vars = vis_vars,
+			embed        = &embed_reg,
+		}, alloc)
+		defer sql.destroy_compile_error(&cerr)
+		if cerr.kind != .None {
+			print_located_error(stderr_w, "stury: sql error", sql_disp, transmute([]u8)sql_src, u64(max(cerr.offset, 0)), cerr.message)
+			sql.destroy_program(sql_prog)
+			return EXIT_COMPILE
+		}
+		defer if !fast_exit { sql.destroy_program(sql_prog) }
+
+		paths, perr = sql.static_paths(sql_prog, alloc)
+		if perr != nil {
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			return EXIT_RUNTIME
+		}
 	} else {
 		fo := o^
 		fo.filter = o.check_filter
@@ -91,7 +142,7 @@ run_check_filter :: proc(
 	fe, has_fe := engine.entry_of_spec(o.from_spec)
 	cells := (o.has_from && has_fe && fe.tabular) || (!o.has_from && o.dsv_in_set)
 	fopts := engine.Filter_Check_Options {
-		lang       = .Jsonpath if o.jsonpath else .Jq,
+		lang       = .Sql if o.sql else (.Jsonpath if o.jsonpath else .Jq),
 		null_input = o.null_input,
 		raw_input  = o.raw_input,
 		slurp      = o.slurp,

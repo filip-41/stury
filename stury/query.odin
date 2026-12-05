@@ -10,8 +10,9 @@ import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:lib/schema/rules"
 import schema_pkg "stury:lib/schema/schema"
+import "stury:sql"
 
-// Query frontend convenience wrappers (`jq` and RFC 9535 `jsonpath`) and native multi-source joins routed through `stury:engine`.
+// Query frontend convenience wrappers (`jq`, RFC 9535 `jsonpath`, and stateless `sql`) and native multi-source joins routed through `stury:engine`.
 
 // jq frontend compile/destroy entry points.
 // Caches the analyzed `jq.Plan` at compile time so `jq_run` avoids re-analyzing the AST per invocation
@@ -42,13 +43,39 @@ wrap_jq_program :: proc(inner: ^jq.Program, errors: []jq.Compile_Error, allocato
 	return w, errors
 }
 
+// Cross-language query embedding registry (`~jq`, `~sql`, `~jsonpath`, `~css`).
+Embed_Registry :: query.Embed_Registry
+Embed_Host :: query.Embed_Host
+
+// Builds the standard 4-language `query.Embed_Registry` (`~jq`, `~sql`, `~jsonpath`, `~css`).
+embed_registry :: proc "contextless" () -> query.Embed_Registry {
+	reg: query.Embed_Registry
+	reg.providers[.Jq] = jq.embed_provider()
+	reg.providers[.Sql] = sql.embed_provider()
+	reg.providers[.Jsonpath] = jsonpath.embed_provider()
+	reg.providers[.Css] = engine.css_embed_provider()
+	return reg
+}
+
 jq_compile :: proc(src: string, opts: jq.Compile_Options = {}, allocator := context.allocator) -> (prog: ^Jq_Program, errors: []jq.Compile_Error) {
-	inner, errs := jq.compile(src, opts, allocator)
+	eff := opts
+	reg: query.Embed_Registry
+	if eff.embed == nil {
+		reg = embed_registry()
+		eff.embed = &reg
+	}
+	inner, errs := jq.compile(src, eff, allocator)
 	return wrap_jq_program(inner, errs, allocator)
 }
 
 jq_compile_with_joins :: proc(src: string, opts: jq.Compile_Options = {}, allocator := context.allocator) -> (prog: ^Jq_Program, errors: []jq.Compile_Error) {
-	inner, errs := jq.compile_with_joins(src, opts, allocator)
+	eff := opts
+	reg: query.Embed_Registry
+	if eff.embed == nil {
+		reg = embed_registry()
+		eff.embed = &reg
+	}
+	inner, errs := jq.compile_with_joins(src, eff, allocator)
 	return wrap_jq_program(inner, errs, allocator)
 }
 
@@ -134,6 +161,23 @@ Jsonpath_Program :: jsonpath.Program
 jsonpath_compile :: jsonpath.compile
 jsonpath_destroy :: jsonpath.destroy_program
 
+// Stateless SQL frontend compile/destroy entry points.
+Sql_Program :: sql.Program
+Sql_Compile_Options :: sql.Compile_Options
+Sql_Compile_Error :: sql.Compile_Error
+sql_destroy :: sql.destroy_program
+sql_destroy_compile_error :: sql.destroy_compile_error
+
+sql_compile :: proc(src: string, opts := Sql_Compile_Options{}, allocator := context.allocator) -> (prog: ^Sql_Program, err: Sql_Compile_Error) {
+	eff := opts
+	reg: query.Embed_Registry
+	if eff.embed == nil {
+		reg = embed_registry()
+		eff.embed = &reg
+	}
+	return sql.compile(src, eff, allocator)
+}
+
 Query_Error :: enum u8 {
 	None,
 	Stopped,
@@ -190,6 +234,36 @@ Jsonpath_Eval_Result :: struct {
 Jq_Emit_Proc :: #type proc(ctx: rawptr, json_bytes: []u8) -> bool
 
 Jsonpath_Emit_Proc :: #type proc(ctx: rawptr, json_bytes: []u8, norm_path: string) -> bool
+
+Sql_Eval_Options :: struct {
+	read:       tape.Options,
+	budget:     tape.Budget,
+	framing:    engine.Framing,
+	aux:        []engine.Aux_Source,
+	cancel:     ^u32,
+	embed_host: ^query.Embed_Host,
+}
+
+Sql_Eval_Result :: struct {
+	err:           Query_Error,
+	emitted:       u64,
+	read_err:      tape.Error,
+	message:       string,
+	message_owned: bool,
+	allocator:     runtime.Allocator,
+}
+
+sql_eval_result_destroy :: proc(res: ^Sql_Eval_Result) {
+	if res == nil {
+		return
+	}
+	if res.message_owned && len(res.message) > 0 {
+		delete(res.message, res.allocator)
+	}
+	res^ = {}
+}
+
+Sql_Emit_Proc :: #type proc(ctx: rawptr, json_bytes: []u8) -> bool
 
 @(private)
 merge_budget :: proc "contextless" (base, override: tape.Budget) -> tape.Budget {
@@ -558,6 +632,314 @@ jsonpath_eval :: proc(
 }
 
 @(private = "file")
+Sql_Eval_State :: struct {
+	base:       Query_Eval_Base,
+	prog:       ^sql.Program,
+	h:          query.Heap,
+	run:        sql.Run,
+	aux_set:    ^engine.Aux_Set,
+	aux_tables: []sql.Aux_Table,
+	ready:          bool,
+	framed:         bool,
+	reset_on_taint: bool,
+	cancel:         ^u32,
+	embed_host: query.Embed_Host,
+	has_host:   bool,
+	err_msg:    string,
+	err_owned:  bool,
+}
+
+@(private = "file")
+sql_value_sink :: proc(data: rawptr, v: query.Value) -> bool {
+	st := (^Sql_Eval_State)(data)
+	return emit_query_value(&st.base, &st.h, v)
+}
+
+@(private = "file")
+sql_state_ensure_ready :: proc(st: ^Sql_Eval_State) -> engine.Exec_Error {
+	if st.ready {
+		return .None
+	}
+	query.heap_init(&st.h, st.base.alloc, st.base.budget.memory, clamp_depth(st.base.budget.depth))
+	if st.aux_set != nil && len(st.aux_set.bindings) > 0 {
+		tbls, terr := make([]sql.Aux_Table, len(st.aux_set.bindings), st.base.alloc)
+		if terr != nil {
+			query.heap_destroy(&st.h)
+			st.base.err_kind = memory_err_kind(st.base.budget)
+			return .Failed if st.base.err_kind == .Exceeded else .No_Memory
+		}
+		for &b, i in st.aux_set.bindings {
+			v, vs := engine.aux_binding_to_value(&b, &st.h)
+			if vs != .Ok {
+				for j in 0 ..< i { query.release(&st.h, tbls[j].value) }
+				delete(tbls, st.base.alloc)
+				query.heap_destroy(&st.h)
+				st.base.err_kind = memory_err_kind(st.base.budget)
+				return .Failed if st.base.err_kind == .Exceeded else .No_Memory
+			}
+			tbls[i] = {name = b.name, value = v}
+		}
+		st.aux_tables = tbls
+	}
+	host_ptr := &st.embed_host if st.has_host else nil
+	if end := sql.run_init(&st.run, st.prog, &st.h, st.aux_tables, {budget = st.base.budget, cancel = st.cancel, embed_host = host_ptr}); end != .Done {
+		sql_set_err_msg(st, sql.run_error_message(&st.run))
+		sql.run_destroy(&st.run)
+		for a in st.aux_tables { query.release(&st.h, a.value) }
+		delete(st.aux_tables, st.base.alloc)
+		st.aux_tables = nil
+		query.heap_destroy(&st.h)
+		st.base.err_kind = .Exceeded if end == .Exceeded else .Failed
+		return .Failed
+	}
+	st.ready = true
+	return .None
+}
+
+@(private = "file")
+sql_set_err_msg :: proc(st: ^Sql_Eval_State, msg: string) {
+	if msg == "" {
+		return
+	}
+	if st.err_owned && len(st.err_msg) > 0 {
+		delete(st.err_msg, st.base.alloc)
+	}
+	st.err_msg = ""
+	st.err_owned = false
+	if cl, cerr := strings.clone(msg, st.base.alloc); cerr == nil {
+		st.err_msg = cl
+		st.err_owned = true
+	}
+}
+
+@(private = "file")
+sql_finish_end :: proc(st: ^Sql_Eval_State, end: sql.Run_End) -> engine.Exec_Error {
+	switch end {
+	case .Done:
+		return .None
+	case .Stopped:
+		return finish_stopped(&st.base, &st.h)
+	case .Tainted:
+		// Only reset pipeline state on single-document whole-file reruns (`reset_on_taint`);
+		// framed record reruns retry just the single tainted record without wiping earlier rows.
+		if st.reset_on_taint && st.prog.exec_mode == .Pipeline {
+			sql.run_destroy(&st.run)
+			host_ptr := &st.embed_host if st.has_host else nil
+			if iend := sql.run_init(&st.run, st.prog, &st.h, st.aux_tables, {budget = st.base.budget, cancel = st.cancel, embed_host = host_ptr}); iend != .Done {
+				sql_set_err_msg(st, sql.run_error_message(&st.run))
+				sql.run_destroy(&st.run)
+				st.base.err_kind = .Exceeded if iend == .Exceeded else .Failed
+				return .No_Memory if iend == .Exceeded else .Failed
+			}
+		}
+		return .Tainted
+	case .Exceeded:
+		st.base.err_kind = .Exceeded
+		sql_set_err_msg(st, sql.run_error_message(&st.run))
+		return .Failed
+	case .Failed:
+		st.base.err_kind = .Failed
+		sql_set_err_msg(st, sql.run_error_message(&st.run))
+		return .Failed
+	}
+	return .None
+}
+
+@(private = "file")
+sql_open_eval_doc :: proc(st: ^Sql_Eval_State, doc: ^tape.Document, emit: engine.Emitter) -> (val: query.Value, err: engine.Exec_Error) {
+	if st.prog != nil && st.prog.exec_mode == .Pipeline && (st.prog.uses_facts || st.prog.plan.main.facts || st.prog.doc_plan.main.facts) {
+		st.base.emit, st.base.write_fail, st.base.err_kind = emit, false, .None
+		st.h.tainted = false
+		query.clear_error(&st.h)
+		tmp := doc^
+		tmp.flags -= {.Borrowed}
+		tmp.flags += {.Owns_Src}
+		cloned, cerr := tape.clone_document(&tmp, query.heap_allocator(&st.h))
+		if cerr != nil {
+			st.base.err_kind = memory_err_kind(st.base.budget)
+			return {}, .Failed if st.base.err_kind == .Exceeded else .No_Memory
+		}
+		v, status := query.document_value(&st.h, cloned, owned = true)
+		if status != .Ok {
+			tape.destroy_document(&cloned)
+			st.base.err_kind = memory_err_kind(st.base.budget)
+			return {}, .Failed if st.base.err_kind == .Exceeded else .No_Memory
+		}
+		return v, .None
+	}
+	return open_eval_doc(&st.base, &st.h, doc, emit)
+}
+
+@(private = "file")
+sql_eval_doc_cb :: proc(ctx: rawptr, doc: ^tape.Document, _: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
+	st := (^Sql_Eval_State)(ctx)
+	if rerr := sql_state_ensure_ready(st); rerr != .None {
+		return rerr
+	}
+	root, open_err := sql_open_eval_doc(st, doc, emit)
+	if open_err != .None {
+		return open_err
+	}
+	defer query.release(&st.h, root)
+	end := sql.run_doc(&st.run, root, st.framed, sql_value_sink, st)
+	return sql_finish_end(st, end)
+}
+
+@(private = "file")
+sql_eval_each_cb :: proc(ctx: rawptr, doc: ^tape.Document, _: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
+	st := (^Sql_Eval_State)(ctx)
+	if rerr := sql_state_ensure_ready(st); rerr != .None {
+		return rerr
+	}
+	row, open_err := sql_open_eval_doc(st, doc, emit)
+	if open_err != .None {
+		return open_err
+	}
+	defer query.release(&st.h, row)
+	end := sql.run_row(&st.run, row, sql_value_sink, st)
+	return sql_finish_end(st, end)
+}
+
+@(private = "file")
+sql_pred_doc_cb :: proc(ctx: rawptr, doc: ^tape.Document, _: engine.Record_Meta) -> (matched: bool, err: engine.Exec_Error) {
+	st := (^Sql_Eval_State)(ctx)
+	if rerr := sql_state_ensure_ready(st); rerr != .None {
+		return false, rerr
+	}
+	st.h.tainted = false
+	query.clear_error(&st.h)
+	row, status := query.document_value(&st.h, doc^, owned = false)
+	if status != .Ok {
+		st.base.err_kind = memory_err_kind(st.base.budget)
+		return false, .Failed if st.base.err_kind == .Exceeded else .No_Memory
+	}
+	defer query.release(&st.h, row)
+	host_ptr := &st.embed_host if st.has_host else nil
+	m, end := sql.eval_where(st.prog, &st.h, row, {budget = st.base.budget, cancel = st.cancel, embed_host = host_ptr})
+	if end != .Done {
+		return false, sql_finish_end(st, end)
+	}
+	return m, .None
+}
+
+// Evaluates compiled stateless SQL `prog` against `src` in `spec` using `engine` routing,
+// emitting compact JSON row objects to `emit`. Caller frees owned error text with `sql_eval_result_destroy(&res)`.
+@(require_results)
+sql_eval :: proc(
+	prog: ^Sql_Program,
+	src: []u8,
+	spec: Spec,
+	emit: Sql_Emit_Proc,
+	emit_ctx: rawptr = nil,
+	opts := Sql_Eval_Options{},
+	allocator := context.allocator,
+) -> (res: Sql_Eval_Result) {
+	res.allocator = allocator
+	if _, ok := engine.entry_of_spec(spec); prog == nil || !ok {
+		res.err, res.message = .Bad_Option, "invalid sql program or format spec"
+		return res
+	}
+	if opts.cancel != nil && intrinsics.atomic_load_explicit(opts.cancel, .Relaxed) != 0 {
+		res.err = .Stopped
+		return res
+	}
+
+	is_framed := opts.framing == .Lines || opts.framing == .Seq || opts.framing == .Elements || opts.framing == .Members
+	plan := sql.plan_for_framing(prog, is_framed)
+
+	aux_set: engine.Aux_Set
+	has_aux := false
+	if len(opts.aux) > 0 {
+		lres: engine.Aux_Load_Result
+		aux_set, lres = engine.load_aux_sources(plan, opts.aux, allocator)
+		if lres.err != .None {
+			res.err = map_exec_error({err = lres.err, read_err = lres.read_err}, .None)
+			res.read_err = lres.read_err
+			return res
+		}
+		has_aux = true
+	}
+	defer if has_aux {
+		engine.destroy_aux_set(&aux_set)
+	}
+
+	eff_read, dec := query_route(plan, spec, opts.framing, opts.read, opts.budget, len(src))
+	if eff_read.budget.steps > 0 || eff_read.budget.memory > 0 || opts.cancel != nil {
+		downgrade_projection_direct(&dec)
+	}
+
+	st := Sql_Eval_State{
+		base           = {budget = eff_read.budget, alloc = allocator, buf = make([dynamic]u8, 0, 256, allocator)},
+		prog           = prog,
+		aux_set        = &aux_set if has_aux else nil,
+		framed         = is_framed,
+		reset_on_taint = dec.framing == .Single,
+		cancel         = opts.cancel,
+		embed_host     = opts.embed_host^ if opts.embed_host != nil else {parse_json = jq_parse_json_hook},
+		has_host       = true,
+	}
+	defer {
+		if st.ready {
+			sql.run_destroy(&st.run)
+			for a in st.aux_tables { query.release(&st.h, a.value) }
+			delete(st.aux_tables, allocator)
+			query.heap_destroy(&st.h)
+		}
+		delete(st.base.buf)
+	}
+
+	eres := engine.execute(plan, &dec, src, {
+		eval                 = sql_eval_doc_cb,
+		eval_ctx             = rawptr(&st),
+		eval_each            = sql_eval_each_cb,
+		eval_each_ctx        = rawptr(&st),
+		pred_eval            = sql_pred_doc_cb,
+		pred_ctx             = rawptr(&st),
+		emit                 = {fn = emit, data = emit_ctx},
+		read                 = eff_read,
+		rerun_whole_on_taint = true,
+		allocator            = allocator,
+	})
+	emitted := eres.emitted
+	// Internal SQL LIMIT stops engine scanning early without representing a caller-initiated stop.
+	if eres.err == .Stopped && st.ready && st.run.limit_reached && !st.base.write_fail {
+		eres.err = .None
+	}
+	if (eres.err == .None || eres.err == .Stopped) && prog.exec_mode == .Pipeline {
+		if !st.ready {
+			if rerr := sql_state_ensure_ready(&st); rerr != .None {
+				eres.err = rerr
+			}
+		}
+		if st.ready && !st.run.finished && (eres.err == .None || eres.err == .Stopped) {
+			st.base.emit = {fn = emit, data = emit_ctx}
+			st.base.write_fail = false
+			Count_Ctx :: struct {
+				st:    ^Sql_Eval_State,
+				count: u64,
+			}
+			cctx := Count_Ctx{st = &st}
+			fend := sql.run_finish(&st.run, proc(d: rawptr, v: query.Value) -> bool {
+				c := (^Count_Ctx)(d)
+				ok := emit_query_value(&c.st.base, &c.st.h, v)
+				if ok { c.count += 1 }
+				return ok
+			}, &cctx)
+			emitted += cctx.count
+			if fend == .Stopped && st.run.limit_reached && !st.base.write_fail {
+				fend = .Done
+			}
+			if fee := sql_finish_end(&st, fend); fee != .None && fee != .Stopped {
+				eres.err = fee
+			}
+		}
+	}
+	res.emitted, res.read_err, res.message, res.message_owned = emitted, eres.read_err, st.err_msg, st.err_owned
+	res.err = map_exec_error(eres, st.base.err_kind)
+	return res
+}
+
+@(private = "file")
 map_exec_error :: proc "contextless" (eres: engine.Exec_Result, inner: Query_Error) -> Query_Error {
 	if eres.err == .None {
 		return .None
@@ -700,4 +1082,36 @@ check_jsonpath_filter_description :: proc(
 		res.truncated = true
 	}
 	return res, err
+}
+
+// Statically checks compiled SQL program `prog` against compiled schema `compiled`.
+@(require_results)
+check_sql_filter :: proc(
+	prog: ^Sql_Program,
+	compiled: ^schema_pkg.Compiled,
+	opts := Filter_Check_Options{},
+	allocator := context.allocator,
+) -> (res: Filter_Check_Result, err: runtime.Allocator_Error) {
+	if prog == nil || compiled == nil {
+		return {valid = true, allocator = allocator}, nil
+	}
+	return check_sql_filter_description(prog, compiled.description, opts, allocator)
+}
+
+// Statically checks compiled SQL program `prog` against a raw `rules.Description` (JSON Schema or SQL DDL).
+@(require_results)
+check_sql_filter_description :: proc(
+	prog: ^Sql_Program,
+	desc: ^rules.Description,
+	opts := Filter_Check_Options{},
+	allocator := context.allocator,
+) -> (res: Filter_Check_Result, err: runtime.Allocator_Error) {
+	if prog == nil {
+		return {valid = true, allocator = allocator}, nil
+	}
+	paths := sql.static_paths(prog, allocator) or_return
+	defer query.destroy_demand_paths(paths, allocator)
+	o := opts
+	o.lang = .Sql
+	return engine.check_filter_paths(paths, desc, o, allocator)
 }

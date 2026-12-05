@@ -201,6 +201,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "version":             o.show_version = true
 	case "build-configuration": o.show_build_config = true
 	case "jsonpath", "path":    o.jsonpath = true
+	case "sql":                 o.sql = true
 	case "compact-output":      o.compact = true
 	case "tab":                 o.compact, o.tab, o.indent, o.indent_set = false, true, -1, true
 	case "raw-output":          o.raw = true

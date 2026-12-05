@@ -410,6 +410,9 @@ follow_eval_raw_line :: proc(
 	if sh.is_jp {
 		ee = eval_jp_value(worker, sv, meta, emit)
 		query.release(&worker.h, sv)
+	} else if sh.is_sql {
+		ee = eval_sql_value(worker, sv, true, meta, emit)
+		query.release(&worker.h, sv)
 	} else {
 		ee = run_prog_on_value(worker, &worker.run, sv, meta, emit, cfg, true)
 		if ee == .Failed {
@@ -550,7 +553,7 @@ follow_eval_record_doc :: proc(
 	total_rec_idx^ += 1
 	meta := engine.Record_Meta{file_index = gen_idx, file_path = disp, lo = rinfo.lo, hi = rinfo.hi, record_index = rec_i, raw_bytes = raw}
 	worker.file_name, worker.hook_ctx.file_path, worker.hook_ctx.line_number = disp, disp, line_no
-	ee := eval_jp_doc(worker, doc, meta, emit) if sh.is_jp else eval_jq_doc(worker, doc, meta, emit)
+	ee := eval_jp_doc(worker, doc, meta, emit) if sh.is_jp else (eval_sql_doc(worker, doc, meta, emit) if sh.is_sql else eval_jq_doc(worker, doc, meta, emit))
 	if ee == .Halted {
 		return true, emit_halt_outcome(sh, worker, osink, stderr_w)
 	}
@@ -605,8 +608,21 @@ run_follow_query :: proc(
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 ) -> int {
+	if sh.is_sql && sh.sql_prog != nil && sh.sql_prog.exec_mode == .Pipeline {
+		if stderr_w.procedure != nil {
+			fmt.wprintln(stderr_w, "stury: error: --follow cannot be combined with blocking SQL clauses (GROUP BY, ORDER BY, DISTINCT, LIMIT, OFFSET, CTE, or RIGHT/FULL JOIN)")
+		}
+		return EXIT_USAGE
+	}
 	if !ensure_tab_writer(o, cfg, worker, osink, alloc) {
 		return EXIT_RUNTIME
+	}
+	if sh.is_sql {
+		worker.sql_framed = true
+		worker.sql_reset_on_taint = false
+	}
+	defer if sh.is_sql {
+		worker.sql_framed = false
 	}
 	sig_state := follow_install_stop_signals()
 	defer {
@@ -839,6 +855,9 @@ run_follow_query :: proc(
 							ee: engine.Exec_Error
 							if sh.is_jp {
 								ee = eval_jp_value(worker, row_val, meta, emit)
+								query.release(&worker.h, row_val)
+							} else if sh.is_sql {
+								ee = eval_sql_value(worker, row_val, true, meta, emit)
 								query.release(&worker.h, row_val)
 							} else {
 								ee = run_prog_on_value(worker, &worker.run, row_val, meta, emit, cfg, true)

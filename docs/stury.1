@@ -18,7 +18,7 @@ CSV/TSV, CBOR, and MessagePack
 .IR file ]
 [\-L
 .IR dir ]
-[\-\-seq] [\-\-stream|\-\-stream\-errors] [\-\-jsonpath|\-\-path]
+[\-\-seq] [\-\-stream|\-\-stream\-errors] [\-\-jsonpath|\-\-path|\-\-sql]
 [\-\-from
 .IR format ]
 [\-\-to
@@ -77,7 +77,7 @@ CSV/TSV, CBOR, and MessagePack
 .B stury check
 \-\-filter
 .I expr
-[\-\-jsonpath] \-\-schema
+[\-\-jsonpath|\-\-sql] \-\-schema
 .I file
 [\-f] [\-n] [\-s] [\-R] [\-L
 .IR dir ]
@@ -418,13 +418,15 @@ Duplicate object/map key handling: \fBdefault\fR, \fBlast\fR, \fBfirst\fR,
 .B \-\-jsonpath\fR, \fB\-\-path
 Evaluate an RFC 9535 JSONPath query (default \fB$\fR) instead of a jq
 filter.
-Cannot combine with \fB\-\-with\fR.
+Cannot combine with \fB\-\-with\fR or \fB\-\-sql\fR.
+.TP
+.B \-\-sql
+Evaluate a read\-only stateless SQL query (\fBSELECT\fR, \fBFROM input\fR/\fB_\fR/quoted file paths/\fB\-\-with\fR/subqueries/\fBUNNEST\fR/\fBLATERAL\fR, \fBINNER\fR/\fBLEFT\fR/\fBRIGHT\fR/\fBFULL\fR/\fBCROSS\fR/\fBSEMI\fR/\fBANTI JOIN\fR with \fBON\fR/\fBUSING\fR, \fBWHERE\fR, \fBGROUP BY\fR, \fBHAVING\fR, \fBORDER BY\fR, \fBLIMIT\fR/\fBOFFSET\fR, SQL 3\-valued \fBNULL\fR, and \fB~jq\fR/\fB~jsonpath\fR/\fB~css\fR/\fB~sql\fR embeds) over any supported format.
+Cannot combine with \fB\-\-jsonpath\fR, \fB\-\-stream\fR, \fB\-\-slurp\fR, \fB\-\-raw\-input\fR, \fB\-\-each\fR, or non\-query subcommands other than \fBcheck \-\-filter\fR.
 .TP
 .BI \-\-with " name=[format:]path"
-Load an auxiliary file into jq variable \fB$name\fR and bring relational
-join helpers (\fBindex_by\fR, \fBgroup_by_key\fR, \fBlookup\fR,
-\fBhash_join\fR, \fBleft_join\fR, \fBsemi_join\fR, \fBanti_join\fR) into
-scope.
+Load an auxiliary file into jq variable \fB$name\fR (bringing join helpers
+into scope) or SQL table \fBname\fR.
 May be repeated.
 .TP
 .B \-\-where
@@ -467,7 +469,8 @@ excludes when walking directories inside a git work tree.
 .TP
 .BI \-\-filter " expr"
 In \fBcheck\fR (and \fBschema check\fR) with \fB\-\-schema\fR, statically
-check a jq filter (or RFC 9535 JSONPath with \fB\-\-jsonpath\fR) against
+check a jq filter, stateless SQL query (\fB\-\-sql\fR), or RFC 9535 JSONPath
+(\fB\-\-jsonpath\fR) against
 the schema without reading input files.
 .TP
 .B \-\-explain

@@ -33,6 +33,7 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 			"refuse",
 			"2020-12",
 			"baseline", "update-baseline",
+			"jsonpath", "sql",
 		}) {
 			testing.expectf(t, strings.contains(r.stdout, tok), "completions %s missing %q", sh, tok)
 		}
@@ -40,12 +41,14 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 		switch sh {
 		case "bash":
 			testing.expect(t, strings.contains(r.stdout, "_stury_completions()"), r.stdout)
+			testing.expect(t, strings.contains(r.stdout, "--sql"), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, "__ltrim_colon_completions"), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, `--schema) if [ "$subcmd" != "diff" ]`), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, `--patch|--merge-patch) if [ "$subcmd" = "edit" ]`), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, "complete -o default -F _stury_completions stury"), r.stdout)
 		case "zsh":
 			testing.expect(t, strings.has_prefix(r.stdout, "#compdef stury\n"), r.stdout)
+			testing.expect(t, strings.contains(r.stdout, "--sql["), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, "_stury_from_formats()"), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, "_stury_to_formats()"), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, "compadd -a fmts"), r.stdout)
@@ -57,6 +60,7 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 			testing.expect(t, strings.contains(r.stdout, "_stury()"), r.stdout)
 		case "fish":
 			testing.expect(t, strings.contains(r.stdout, "complete -c stury"), r.stdout)
+			testing.expect(t, strings.contains(r.stdout, "-l sql"), r.stdout)
 			testing.expect(t, !strings.contains(r.stdout, "set -l "), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, "and not __fish_seen_subcommand_from bash zsh fish"), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, "check validate; and not __fish_seen_subcommand_from schema"), r.stdout)

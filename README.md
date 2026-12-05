@@ -7,7 +7,7 @@
 | Capability | Included |
 | --- | --- |
 | **Formats** | JSON, JSONC, JSON5, NDJSON, JSON-seq, CSV, TSV, TOML 1.0/1.1, YAML 1.2, XML 1.0, HTML5, CBOR, MessagePack · `--to table` / `markdown` |
-| **Query & edit** | jq 1.8.2 + RFC 9535 `--jsonpath`, CSS selectors, `--with` joins, `--where`, lossless byte-preserving `stury edit`, cross-format facts |
+| **Query & edit** | jq 1.8.2 + stateless `--sql` (`JOIN`, `UNNEST`, `LATERAL`) + RFC 9535 `--jsonpath`, CSS selectors, unified `~<lang>(...)` composition, `--with` joins, `--where`, lossless byte-preserving `stury edit`, cross-format facts |
 | **Schema & diff** | JSON Schema Drafts 4–2020-12, SQL DDL, and XML XSD 1.0/1.1 subset & DTD (`check`, `infer`, `sample`, `gen`, compatibility `diff` with counterexamples) · structural & RFC 6902 `--patch` diff |
 | **CI & workflow** | `--report json|sarif|github|gitlab|junit`, line-independent check `--baseline` / `--update-baseline`, `fmt --diff`, `completions bash|zsh|fish`, GitHub Action (`action.yml`), and `.pre-commit-hooks.yaml` |
 | **Embed** | Odin packages (`stury:stury` or per-format), zero-global-state C99/C11/C\+\+11 ABI (`libstury`), freestanding `wasm32` (SIMD128) |
@@ -44,7 +44,7 @@ git clone https://github.com/filip-41/stury vendor/stury
 odin build . -collection:stury=vendor/stury -o:speed
 ```
 
-Import `stury:stury` for dynamic dispatch across all formats, or individual packages for dead-stripping: `stury:json`, `stury:dsv`, `stury:toml`, `stury:yaml`, `stury:xml`, `stury:html`, `stury:cbor`, `stury:msgpack`, `stury:jq`, `stury:jsonpath`, `stury:lib/schema/model`, `stury:lib/schema/schema`, `stury:lib/schema/ddl`, and `stury:lib/schema/xsd`. Core and format packages also target freestanding `wasm32` (`make test-wasm`).
+Import `stury:stury` for dynamic dispatch across all formats, or individual packages for dead-stripping: `stury:json`, `stury:dsv`, `stury:toml`, `stury:yaml`, `stury:xml`, `stury:html`, `stury:cbor`, `stury:msgpack`, `stury:jq`, `stury:sql`, `stury:jsonpath`, `stury:lib/schema/model`, `stury:lib/schema/schema`, `stury:lib/schema/ddl`, and `stury:lib/schema/xsd`. Core and format packages also target freestanding `wasm32` (`make test-wasm`).
 
 #### C ABI (`libstury`)
 `capi/stury.h` exposes a C99/C11/C\+\+11 ABI with caller-owned arenas and zero global mutable state, usable from C, C\+\+, and Python `ctypes`. Run `make test-capi` to build and verify; see [docs/capi.md](docs/capi.md).
@@ -116,6 +116,12 @@ stury diff old.json new.json
 <summary><b>More: multi-source joins, redaction, binary formats, and pinned plans</b></summary>
 
 ```sh
+# Query CSV with stateless SQL and render as a Markdown table
+stury --infer --sql "SELECT country, COUNT(*) AS cities, SUM(population) AS pop FROM input GROUP BY country ORDER BY pop DESC" --to markdown cities.csv
+
+# Compose query languages: SQL over jq / JSONPath / CSS, or ~sql(...) inside jq
+stury --sql "SELECT u.name, o.total FROM 'users.json' AS u JOIN ~jq('.orders[]', 'events.json') AS o ON u.id = o.uid"
+
 # Multi-source join (--with NAME=[FORMAT:]PATH)
 stury --with owners=csv:owners.csv \
   '($owners | index_by(.team)) as $idx | .[] | . + {owner: lookup($idx; .team).owner}' services.yaml
