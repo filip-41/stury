@@ -22,14 +22,18 @@ import "stury:yaml"
 // Benchmark probe for `stury:engine`: direct leaf/column projection (JSON, CSV, raw),
 // parallel NDJSON record execution (1T & 6T, with and without record-index tracking),
 // parallel JSON array spine splitting (stream & compact collect, 1T & 6T), single-doc scan,
-// conditional-whole filtering, multi-source hash join, format conversion, diff, edit, and explain.
+// conditional-whole filtering, multi-source hash join, format conversion, diff, edit, explain,
+// and parallel multi-file dispatch (`execute_files`, 1T & 6T over JSON and CSV batches).
 
-PAR_THREADS :: 6
-NDJSON_ROWS :: 24_000
-SPINE_ROWS  :: 24_000
-DSV_ROWS    :: 12_000
-JOIN_ROWS   :: 6_000
-AUX_SVCS    :: 64
+PAR_THREADS      :: 6
+NDJSON_ROWS      :: 24_000
+SPINE_ROWS       :: 24_000
+DSV_ROWS         :: 12_000
+JOIN_ROWS        :: 6_000
+AUX_SVCS         :: 64
+MULTI_FILE_COUNT :: 48
+MULTI_JSON_ROWS  :: 400
+MULTI_CSV_ROWS   :: 800
 
 @(private = "file", cold)
 probe_fail :: proc(msg: string, args: ..any) -> ! {
@@ -694,6 +698,104 @@ parity_explain :: proc(c: ^Explain_Case) -> string {
 }
 
 // ---------------------------------------------------------------------------
+// Group 7: Multi-File Execution (`execute_files`, 1T & 6T)
+// ---------------------------------------------------------------------------
+
+Multi_Files_Case :: struct {
+	files:    []engine.File_Input,
+	pl:       jq.Plan,
+	parent:   Jq_Eval_Parent,
+	serial_w: ^Jq_Eval_Worker,
+	runner:   ^tape.Runner,
+}
+
+@(private = "file")
+build_multi_json_file :: proc(file_idx, rows: int) -> []u8 {
+	sb := strings.builder_make(0, rows * 124 + 48)
+	fmt.sbprintf(&sb, `{{"shard":%d,"env":"prod","items":[`, file_idx)
+	base_id := file_idx * rows
+	for i in 0 ..< rows {
+		if i > 0 {
+			strings.write_byte(&sb, ',')
+		}
+		g := base_id + i
+		svc := SERVICES[g & 7]
+		lvl := LEVELS[(g >> 3) & 3]
+		status := 200 if (g % 9) != 0 else (503 if (g % 18) == 0 else 500)
+		fmt.sbprintf(
+			&sb,
+			`{{"id":%d,"service":"%s","level":"%s","status":%d,"bytes":%d,"msg":"event %d shard %d"}}`,
+			g, svc, lvl, status, 256 + (g * 97) % 4096, g, file_idx,
+		)
+	}
+	strings.write_string(&sb, "]}\n")
+	return transmute([]u8)strings.to_string(sb)
+}
+
+@(private = "file")
+build_multi_csv_file :: proc(file_idx, rows: int) -> []u8 {
+	sb := strings.builder_make(0, rows * 56 + 32)
+	strings.write_string(&sb, "id,service,level,status,msg\n")
+	base_id := file_idx * rows
+	for i in 0 ..< rows {
+		g := base_id + i
+		svc := SERVICES[g & 7]
+		lvl := LEVELS[(g >> 3) & 3]
+		status := 200 if (g % 7) != 0 else 502
+		if (g % 5) == 0 {
+			fmt.sbprintf(&sb, "%d,%s,%s,%d,\"note, \"\"quoted\"\" #%d\"\n", g, svc, lvl, status, g)
+		} else {
+			fmt.sbprintf(&sb, "%d,%s,%s,%d,plain_msg_%d\n", g, svc, lvl, status, g)
+		}
+	}
+	return transmute([]u8)strings.to_string(sb)
+}
+
+@(private = "file")
+destroy_file_inputs :: proc(files: []engine.File_Input) {
+	for f in files {
+		delete(f.path)
+		delete(f.src)
+	}
+	delete(files)
+}
+
+@(private = "file")
+bench_multi_files :: proc(c: ^Multi_Files_Case) -> u64 {
+	sink := hash_sink_init()
+	r_opts := engine.Route_Options{runner = c.runner}
+	opts := engine.Exec_Options{
+		eval          = jq_eval_doc,
+		eval_ctx      = rawptr(&c.parent) if c.runner != nil else rawptr(c.serial_w),
+		workers       = {init = jq_worker_init, fini = jq_worker_fini} if c.runner != nil else {},
+		runner        = c.runner,
+		coalesce_emit = true,
+		emit          = {fn = hash_emit_fn, data = &sink},
+	}
+	res := engine.execute_files(&c.pl.contract, c.files, r_opts, opts)
+	if res.err != .None {
+		probe_fail("engine probe: execute_files failed: %v", res.err)
+	}
+	return sink.hash ~ (res.records * 31) ~ (res.emitted * 17)
+}
+
+@(private = "file")
+parity_multi_files :: proc(c: ^Multi_Files_Case) -> string {
+	sink := hash_sink_init()
+	r_opts := engine.Route_Options{runner = c.runner}
+	opts := engine.Exec_Options{
+		eval          = jq_eval_doc,
+		eval_ctx      = rawptr(&c.parent) if c.runner != nil else rawptr(c.serial_w),
+		workers       = {init = jq_worker_init, fini = jq_worker_fini} if c.runner != nil else {},
+		runner        = c.runner,
+		coalesce_emit = true,
+		emit          = {fn = hash_emit_fn, data = &sink},
+	}
+	res := engine.execute_files(&c.pl.contract, c.files, r_opts, opts)
+	return fmt.tprintf("err=%v recs=%d emit=%d bytes=%d hash=%x", res.err, res.records, res.emitted, sink.bytes, sink.hash)
+}
+
+// ---------------------------------------------------------------------------
 // Entry Point
 // ---------------------------------------------------------------------------
 
@@ -926,5 +1028,70 @@ main :: proc() {
 		defer jq.destroy_program(p3); defer jq.destroy_plan(&pl3)
 		c := Explain_Case{plans = {pl0, pl1, pl2, pl3}, runner = runner}
 		bench.run_with("route_and_explain", 4, &c, bench_explain, parity_explain)
+	}
+
+	// Group 7: Multi-file parallel dispatch (48 JSON / CSV files, 1T & 6T)
+	if any_selected({"multi_file_json_1t", "multi_file_json_6t"}) {
+		files := make([]engine.File_Input, MULTI_FILE_COUNT)
+		total_bytes := 0
+		for i in 0 ..< MULTI_FILE_COUNT {
+			src := build_multi_json_file(i, MULTI_JSON_ROWS)
+			total_bytes += len(src)
+			files[i] = {
+				path    = fmt.aprintf("shard_%02d.json", i),
+				src     = src,
+				spec    = json.Spec.Json,
+				framing = .Single,
+			}
+		}
+		defer destroy_file_inputs(files)
+
+		prog, pl := must_compile_plan(`.items[] | select(.status >= 500) | {id: .id, svc: .service, st: .status}`)
+		defer jq.destroy_program(prog)
+		defer jq.destroy_plan(&pl)
+		parent := Jq_Eval_Parent{prog = prog, append_nl = true}
+		sw := (^Jq_Eval_Worker)(jq_worker_init(&parent, 0, context.allocator))
+		defer jq_worker_fini(&parent, 0, sw)
+
+		if bench.selected("multi_file_json_1t") {
+			c := Multi_Files_Case{files = files, pl = pl, parent = parent, serial_w = sw}
+			bench.run_with("multi_file_json_1t", total_bytes, &c, bench_multi_files, parity_multi_files)
+		}
+		if bench.selected("multi_file_json_6t") {
+			c := Multi_Files_Case{files = files, pl = pl, parent = parent, runner = runner}
+			bench.run_with("multi_file_json_6t", total_bytes, &c, bench_multi_files, parity_multi_files)
+		}
+	}
+
+	if any_selected({"multi_file_csv_1t", "multi_file_csv_6t"}) {
+		files := make([]engine.File_Input, MULTI_FILE_COUNT)
+		total_bytes := 0
+		for i in 0 ..< MULTI_FILE_COUNT {
+			src := build_multi_csv_file(i, MULTI_CSV_ROWS)
+			total_bytes += len(src)
+			files[i] = {
+				path    = fmt.aprintf("table_%02d.csv", i),
+				src     = src,
+				spec    = dsv.Spec.Csv,
+				framing = .Lines,
+			}
+		}
+		defer destroy_file_inputs(files)
+
+		prog, pl := must_compile_plan(`select(.status == "502") | {id: .id, svc: .service}`)
+		defer jq.destroy_program(prog)
+		defer jq.destroy_plan(&pl)
+		parent := Jq_Eval_Parent{prog = prog, append_nl = true}
+		sw := (^Jq_Eval_Worker)(jq_worker_init(&parent, 0, context.allocator))
+		defer jq_worker_fini(&parent, 0, sw)
+
+		if bench.selected("multi_file_csv_1t") {
+			c := Multi_Files_Case{files = files, pl = pl, parent = parent, serial_w = sw}
+			bench.run_with("multi_file_csv_1t", total_bytes, &c, bench_multi_files, parity_multi_files)
+		}
+		if bench.selected("multi_file_csv_6t") {
+			c := Multi_Files_Case{files = files, pl = pl, parent = parent, runner = runner}
+			bench.run_with("multi_file_csv_6t", total_bytes, &c, bench_multi_files, parity_multi_files)
+		}
 	}
 }

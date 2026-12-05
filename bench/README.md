@@ -1,6 +1,6 @@
 # Benchmarks
 
-This directory holds stury's deterministic A/B benchmark harness (`stury-bench`) and its 29 committed Odin probes.
+This directory holds stury's deterministic A/B benchmark harness (`stury-bench`) and its 34 committed Odin probes.
 Published cross-tool figures are in [docs/benchmarks.md](../docs/benchmarks.md).
 
 Run all commands from the repository root. `bench/` is a [uv](https://docs.astral.sh/uv/) project (`bench/pyproject.toml`,
@@ -12,7 +12,7 @@ bench/
 ├── uv.lock          # pinned Python lockfile
 ├── harness/         # Odin timing, control-loop, parity, and hardware-counter harness
 ├── peer/            # Cross-tool CLI parity and benchmark suite (`run.py`, `cases.toml`)
-├── probes/          # 29 committed Odin A/B probes
+├── probes/          # 34 committed Odin A/B probes
 └── runner/          # `stury-bench ab` and `stury-bench check` Python runner
 ```
 
@@ -97,17 +97,17 @@ Each probe imports `bench "bench:harness"` (`bench/harness/harness.odin`):
 
 Every run writes `summary.md`, `result.json`, `a.asm`, `b.asm`, and `asm.diff` into `build/bench/runs/<timestamp>-<pid>/`.
 
-### Committed probes (29)
+### Committed probes (34)
 
-All 29 probes under `bench/probes/` are checked by `make lint` and `stury-bench check`:
+All 34 probes under `bench/probes/` are checked by `make lint` and `stury-bench check`:
 
 | Group | Probes |
 | --- | --- |
-| Core & primitives | `kernel_scan`, `spell`, `regex`, `tape`, `hook`, `build` |
+| Core & primitives | `kernel_scan`, `spell`, `regex`, `zstd`, `tape`, `hook`, `build` |
 | Operations & rendering | `write`, `edit`, `diff`, `css`, `typed`, `render` |
-| Query & engine | `query`, `jq`, `jsonpath`, `engine` |
-| Schema & models | `rules`, `check`, `schema`, `ddl`, `model` |
-| Formats | `json`, `dsv`, `toml`, `yaml`, `xml`, `html`, `cbor`, `msgpack` |
+| Query & engine | `query`, `jq`, `jsonpath`, `sql`, `engine` |
+| Schema & models | `rules`, `check`, `schema`, `ddl`, `model`, `xsd` |
+| Formats | `json`, `dsv`, `toml`, `yaml`, `xml`, `html`, `cbor`, `msgpack`, `arrow`, `parquet` |
 
 ### Adding a probe
 
