@@ -103,7 +103,7 @@ unmarshal_document :: proc(
 		} else {
 			for df in cx.deferred_frees { runtime.mem_free_with_size(df.ptr, df.size, df.alloc) }
 		}
-		for sp in cx.plans { delete(sp.fields, tmp); delete(sp.slots, tmp) }
+		for &sp in cx.plans { destroy_struct_plan(&sp, tmp) }
 		delete(cx.plans); delete(cx.occs); delete(cx.buckets); delete(cx.deferred_frees)
 		delete(cx.root_alloc.blocks); delete(cx.trials); delete(cx.path_nodes); delete(cx.group_pool); delete(cx.buf)
 	}
@@ -209,7 +209,8 @@ Field_Plan :: struct {
 @(private = "file")
 Struct_Plan :: struct {
 	tid:                                   typeid,
-	fields:                                []Field_Plan,
+	fields:                                [dynamic]Field_Plan,
+	owned_names:                           [dynamic]string,
 	slots:                                 []i32,
 	mask:                                  u32,
 	text_field:                            i32,
@@ -978,6 +979,14 @@ add_field_plan :: #force_inline proc "contextless" (sp: ^Struct_Plan, fields: []
 }
 
 @(private = "file")
+destroy_struct_plan :: proc(sp: ^Struct_Plan, tmp: runtime.Allocator) {
+	for s in sp.owned_names { delete(s, tmp) }
+	delete(sp.owned_names)
+	delete(sp.fields)
+	delete(sp.slots, tmp)
+}
+
+@(private = "file")
 get_struct_plan :: proc(cx: ^Doc_Cx, ti: ^runtime.Type_Info, info: ^runtime.Type_Info_Struct) -> (plan: ^Struct_Plan, err: runtime.Allocator_Error) {
 	if cx.last_plan_idx < len(cx.plans) && cx.plans[cx.last_plan_idx].tid == ti.id { return &cx.plans[cx.last_plan_idx], nil }
 	for &sp, idx in cx.plans {
@@ -985,29 +994,34 @@ get_struct_plan :: proc(cx: ^Doc_Cx, ti: ^runtime.Type_Info, info: ^runtime.Type
 	}
 
 	sp := Struct_Plan{tid = ti.id, text_field = -1}
-	fields: []Field_Plan
 	count := 0
 	if cursor, found := typed.plan_find_struct(cx.read.plan, ti.id); found {
-		fields = make([]Field_Plan, cursor.count, cx.tmp) or_return
+		fields_dyn, ferr := make([dynamic]Field_Plan, cursor.count, cursor.count, cx.tmp)
+		if ferr != nil { return nil, ferr }
 		for i in 0 ..< cursor.count {
 			f := typed.plan_struct_field(cursor, i)
-			add_field_plan(&sp, fields, &count, f.name, f.offset, type_info_of(f.type), f.required)
+			add_field_plan(&sp, fields_dyn[:], &count, f.name, f.offset, type_info_of(f.type), f.required)
 		}
+		sp.fields = fields_dyn
 	} else {
-		n := int(info.field_count)
-		fields = make([]Field_Plan, n, cx.tmp) or_return
-		for i in 0 ..< n {
-			name, req, skip := struct_field_name(info, i, cx.cfg.tag)
-			if !skip { add_field_plan(&sp, fields, &count, name, info.offsets[i], info.types[i], req) }
+		fields_dyn, ferr := make([dynamic]Field_Plan, 0, int(info.field_count), cx.tmp)
+		if ferr != nil { return nil, ferr }
+		sp.fields = fields_dyn
+		if gerr := gather_struct_fields(cx, &sp, &sp.fields, info, 0); gerr != nil {
+			destroy_struct_plan(&sp, cx.tmp)
+			return nil, gerr
 		}
+		count = len(sp.fields)
 	}
 
-	sp.fields = fields[:count]
 	if count > 8 {
 		cap_slots := 16
 		for cap_slots < count * 2 { cap_slots <<= 1 }
 		slots, serr := make([]i32, cap_slots, cx.tmp)
-		if serr != nil { delete(fields, cx.tmp); return nil, serr }
+		if serr != nil {
+			destroy_struct_plan(&sp, cx.tmp)
+			return nil, serr
+		}
 		mask := u32(cap_slots - 1)
 		for i in 0 ..< cap_slots { slots[i] = -1 }
 		for &fp, fi in sp.fields {
@@ -1022,7 +1036,7 @@ get_struct_plan :: proc(cx: ^Doc_Cx, ti: ^runtime.Type_Info, info: ^runtime.Type
 		sp.slots, sp.mask = slots, mask
 	}
 	if _, aerr := append(&cx.plans, sp); aerr != nil {
-		delete(sp.slots, cx.tmp); delete(fields, cx.tmp)
+		destroy_struct_plan(&sp, cx.tmp)
 		return nil, aerr
 	}
 	cx.last_plan_idx = len(cx.plans) - 1
@@ -1205,6 +1219,15 @@ fill_doc_bit_set :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, info: ^runtime.Type_Info_B
 			found := false
 			for ename, ei in einfo.names { if ename == s { val, found = i64(einfo.values[ei]), true; break } }
 			if !found { return doc_refuse(cx, fr, tok.lo, .Not_A_Member, step) }
+		} else if is_enum {
+			if tok.kind > .Plain { return doc_refuse(cx, fr, tok.lo, .Expected_Integer, step) }
+			s := read_token_tmp(cx, tok) or_return
+			n, ok := spell.number_strict(transmute([]u8)s, 0, u64(len(s)))
+			if !ok || n.kind == .Float { return doc_refuse(cx, fr, tok.lo, .Expected_Integer, step) }
+			bi, has_bi := runtime.type_info_base(einfo.base).variant.(^runtime.Type_Info_Integer)
+			ev, found := typed.enum_lookup_by_number(einfo, has_bi && bi.signed, n)
+			if !found { return doc_refuse(cx, fr, tok.lo, .Not_A_Member, step) }
+			val = i64(ev)
 		} else {
 			if tok.kind > .Plain { return doc_refuse(cx, fr, tok.lo, .Expected_Integer, step) }
 			s := read_token_tmp(cx, tok) or_return
@@ -1322,6 +1345,16 @@ fill_token_scalar :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, tok: tape.Token, dst: raw
 		switch base.size {
 		case 4:
 			v32 := f32(fv)
+			if n.kind == .Int && n.bits != 0 {
+				v32 = f32(i64(n.bits))
+			} else if n.kind == .Uint {
+				v32 = f32(n.bits)
+			}
+			if (n.kind == .Float || n.kind == .Wide) && typed.f32_double_rounds(fv) {
+				if parsed, pok := strconv.parse_f32(s); pok || abs(parsed) > max(f32) {
+					v32 = parsed
+				}
+			}
 			if math.is_inf(f64(v32)) { return doc_refuse(cx, fr, tok.lo, .Below_Minimum if v32 < 0 else .Above_Maximum) }
 			(^f32)(dst)^ = v32
 		case 8: (^f64)(dst)^ = fv
@@ -1331,7 +1364,16 @@ fill_token_scalar :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, tok: tape.Token, dst: raw
 	case ^runtime.Type_Info_Enum:
 		if cx.read.plan != nil && cx.read.plan.options.enums == .Int {
 			if bi, ok := runtime.type_info_base(info.base).variant.(^runtime.Type_Info_Integer); ok {
-				return fill_integer_token(cx, fr, tok, dst, bi, base.size)
+				if bi.endianness != .Platform && bi.endianness != (.Little if ODIN_ENDIAN == .Little else .Big) { return tape.Bad_Option{"type"} }
+				if tok.kind > .Plain { return doc_refuse(cx, fr, tok.lo, .Expected_Integer) }
+				s := read_token_tmp(cx, tok) or_return
+				n, nok := spell.number_strict(transmute([]u8)s, 0, u64(len(s)))
+				if !nok || n.kind == .Float { return doc_refuse(cx, fr, tok.lo, .Expected_Integer) }
+				ev, found := typed.enum_lookup_by_number(info, bi.signed, n)
+				if !found { return doc_refuse(cx, fr, tok.lo, .Not_A_Member) }
+				if base.size != 1 && base.size != 2 && base.size != 4 && base.size != 8 { return tape.Bad_Option{"type"} }
+				write_size(uintptr(dst), ev, base.size)
+				return nil
 			}
 		}
 		if tok.kind > .Plain { return doc_refuse(cx, fr, tok.lo, .Expected_Name) }
@@ -1500,11 +1542,46 @@ can_be_list :: proc "contextless" (ti: ^runtime.Type_Info) -> bool {
 }
 
 @(private = "file")
-struct_field_name :: proc "contextless" (info: ^runtime.Type_Info_Struct, idx: int, tag_key: string) -> (name: string, required: bool, skip: bool) {
+gather_struct_fields :: proc(cx: ^Doc_Cx, sp: ^Struct_Plan, out: ^[dynamic]Field_Plan, info: ^runtime.Type_Info_Struct, base: uintptr) -> runtime.Allocator_Error {
+	for i in 0 ..< int(info.field_count) {
+		fname, ftag, fti, foff := info.names[i], info.tags[i], info.types[i], base + info.offsets[i]
+		if inner, ok := typed.using_embedded_struct(info, i); ok {
+			if parsed, pok := typed.tag_parse(ftag, cx.cfg.tag); pok && parsed.skip { continue }
+			gather_struct_fields(cx, sp, out, inner, foff) or_return
+			continue
+		}
+		if fname == "_" { continue }
+		name, req, skip := struct_field_name(cx, sp, info, i, cx.cfg.tag) or_return
+		if !skip {
+			idx := len(out)
+			append(out, Field_Plan{}) or_return
+			cnt := idx
+			add_field_plan(sp, out[:], &cnt, name, foff, fti, req)
+		}
+	}
+	return nil
+}
+
+@(private = "file")
+struct_field_name :: proc(cx: ^Doc_Cx, sp: ^Struct_Plan, info: ^runtime.Type_Info_Struct, idx: int, tag_key: string) -> (name: string, required: bool, skip: bool, err: runtime.Allocator_Error) {
 	parsed, ok := typed.tag_parse(info.tags[idx], tag_key)
-	if !ok { return info.names[idx], false, false }
-	if parsed.skip || parsed.head == "-" { return "", false, true }
-	return parsed.head if len(parsed.head) > 0 else info.names[idx], parsed.required, false
+	if !ok { return info.names[idx], false, false, nil }
+	if parsed.skip { return "", false, true, nil }
+	if len(parsed.head) == 0 { return info.names[idx], parsed.required, false, nil }
+	if !parsed.escaped { return parsed.head, parsed.required, false, nil }
+	buf := make([]u8, len(parsed.head), cx.tmp) or_return
+	n := 0
+	for k := 0; k < len(parsed.head); k += 1 {
+		if parsed.head[k] == '\\' && k + 1 < len(parsed.head) { k += 1 }
+		buf[n] = parsed.head[k]
+		n += 1
+	}
+	if sp.owned_names.allocator.procedure == nil { sp.owned_names.allocator = cx.tmp }
+	if _, aerr := append(&sp.owned_names, string(buf)); aerr != nil {
+		delete(buf, cx.tmp)
+		return "", false, false, aerr
+	}
+	return string(buf[:n]), parsed.required, false, nil
 }
 
 @(private = "file")

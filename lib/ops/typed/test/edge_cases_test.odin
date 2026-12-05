@@ -612,3 +612,16 @@ rtti_adapter_helpers :: proc(t: ^testing.T) {
 	got := typed.raw_map_get(rm, mi, &k)
 	testing.expect(t, got != nil && (^i64)(got)^ == 99)
 }
+
+@(test)
+tag_parse_trims_flag_whitespace_and_refuses_unknown :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	i1, ok1 := typed.tag_parse(`stury:"name, required"`, "json")
+	testing.expect(t, ok1 && i1.head == "name" && i1.required && !i1.omit_empty && !i1.omit_unset)
+
+	i2, ok2 := typed.tag_parse("json:\"x, omitempty , \tomitunset \n\"", "json")
+	testing.expect(t, ok2 && i2.head == "x" && i2.omit_empty && i2.omit_unset && !i2.required)
+
+	_, ok3 := typed.tag_parse(`stury:"name, bogus"`, "json")
+	testing.expect(t, !ok3)
+}

@@ -18,6 +18,13 @@ is_plain_struct :: #force_inline proc "contextless" (v: ^runtime.Type_Info_Struc
 	return v.soa_kind == .None && .raw_union not_in v.flags
 }
 
+// Returns the embedded plain non-`time.Time` struct type if field `i` of `st` is a `using` struct embedding.
+using_embedded_struct :: #force_inline proc "contextless" (st: ^runtime.Type_Info_Struct, i: int) -> (^runtime.Type_Info_Struct, bool) {
+	if !struct_field_is_using(st, i) || st.types[i].id == time.Time { return nil, false }
+	inner, ok := runtime.type_info_base(st.types[i]).variant.(^runtime.Type_Info_Struct)
+	return inner, ok && is_plain_struct(inner)
+}
+
 // Whether `v` is a UTF-8 Odin `string` (not `cstring`, `string16`, or `cstring16`).
 is_utf8_string :: #force_inline proc "contextless" (v: ^runtime.Type_Info_String) -> bool {
 	return !v.is_cstring && v.encoding == .UTF_8

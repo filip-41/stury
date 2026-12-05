@@ -4,6 +4,7 @@ package xml_tests
 
 import "core:math"
 import "core:mem"
+import "core:strconv"
 import "core:testing"
 import "core:time"
 import "stury:lib/core/tape"
@@ -434,5 +435,64 @@ maps_maybe_pointers_unions_and_raw :: proc(t: ^testing.T) {
 	delete(string(got.r.raw_txt), alloc)
 	testing.expect_value(t, len(track.allocation_map), 0)
 	testing.expect_value(t, len(track.bad_free_array), 0)
+}
+
+@(test)
+markup_unmarshal_f32_double_round_enum_int_escaped_tag_and_using :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// 1. `f32` single-rounding on midpoint decimal (`1.0000001788139343` rounds differently if cast through `f64`).
+	F32_Doc :: struct {
+		r: struct {
+			v: f32,
+		},
+	}
+	f32_str := "1.0000001788139343"
+	want_f32, fok := strconv.parse_f32(f32_str)
+	testing.expect(t, fok)
+	f32_got: F32_Doc
+	testing.expect_value(t, xml.unmarshal(transmute([]u8)string("<r><v>1.0000001788139343</v></r>"), &f32_got, allocator = context.temp_allocator), nil)
+	testing.expect_value(t, transmute(u32)f32_got.r.v, transmute(u32)want_f32)
+
+	// 2. `enums = .Int` rejects non-member integers for both scalar enums and `bit_set[Enum]`.
+	Sparse_Enum :: enum u8 {
+		Two  = 2,
+		Five = 5,
+	}
+	Enum_Doc :: struct {
+		r: struct {
+			e:  Sparse_Enum,
+			bs: bit_set[Sparse_Enum],
+		},
+	}
+	eplan, eperr := xml.plan_make(Enum_Doc, {enums = .Int}, context.temp_allocator)
+	testing.expect_value(t, eperr, nil)
+	egot: Enum_Doc
+	testing.expect_value(t, xml.unmarshal(transmute([]u8)string("<r><e>2</e><bs>2</bs><bs>5</bs></r>"), &egot, read = {plan = &eplan}, allocator = context.temp_allocator), nil)
+	testing.expect_value(t, egot.r.e, Sparse_Enum.Two)
+	testing.expect_value(t, egot.r.bs, bit_set[Sparse_Enum]{.Two, .Five})
+	testkit.expect_typed_refusal(t, xml.unmarshal(transmute([]u8)string("<r><e>3</e></r>"), &egot, read = {plan = &eplan}, allocator = context.temp_allocator), .Not_A_Member, 6)
+	testkit.expect_typed_refusal(t, xml.unmarshal(transmute([]u8)string("<r><bs>3</bs></r>"), &egot, read = {plan = &eplan}, allocator = context.temp_allocator), .Not_A_Member, 7)
+
+	// 3. Without a prebuilt `Plan` (`plan == nil`), escaped tags (`xml:"a\-b"`) unescape cleanly and `using` structs flatten.
+	Embedded :: struct {
+		a: int,
+		b: string,
+	}
+	No_Plan_Doc :: struct {
+		r: struct {
+			using emb: Embedded,
+			dash:      string `xml:"a\-b"`,
+			ignored:   string `xml:"-"`,
+		},
+	}
+	np_got: No_Plan_Doc
+	np_src := `<r a-b="yes"><a>7</a><b>hi</b><ignored>skip</ignored></r>`
+	testing.expect_value(t, xml.unmarshal(transmute([]u8)np_src, &np_got, allocator = context.temp_allocator), nil)
+	testing.expect_value(t, np_got.r.a, 7)
+	testing.expect_value(t, np_got.r.b, "hi")
+	testing.expect_value(t, np_got.r.dash, "yes")
+	testing.expect_value(t, np_got.r.ignored, "")
 }
 

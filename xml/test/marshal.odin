@@ -98,3 +98,50 @@ marshal_direct_handles_slices_nulls_and_refusals :: proc(t: ^testing.T) {
 	cr, cok := cerr.(xml.Refused)
 	testing.expectf(t, cok && cr.why == .No_Spelling, "bad ctl: %v", cerr)
 }
+
+@(test)
+marshal_respects_using_and_plan_rename :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// 1. Root struct with `using` embedded multi-field struct has two roots -> must be refused (not emit invalid multi-root XML!).
+	Two_Fields :: struct {
+		a: int,
+		b: int,
+	}
+	Multi_Root :: struct {
+		using inner: Two_Fields,
+	}
+	mr := Multi_Root{inner = {a = 1, b = 2}}
+	_, merr := xml.marshal(&mr)
+	mref, mok := merr.(xml.Refused)
+	testing.expectf(t, mok && mref.why == .No_Spelling, "using multi-root: %v", merr)
+
+	// 2. Child struct with `using` flattens inner fields properly.
+	Child_Body :: struct {
+		using inner: Two_Fields,
+	}
+	Wrap_Using :: struct {
+		root: Child_Body,
+	}
+	wu := Wrap_Using{root = {inner = {a = 1, b = 2}}}
+	wout, werr := xml.marshal(&wu)
+	defer delete(wout)
+	testing.expectf(t, werr == nil && string(wout) == "<root><a>1</a><b>2</b></root>", "using child: err=%v out=%q", werr, string(wout))
+	testing.expect_value(t, xml.validate(wout), nil)
+
+	// 3. `plan.options.rename` must be honored even on compact structs eligible for `xml_can_direct`.
+	Rename_Inner :: struct {
+		first_name: string,
+		item_count: int,
+	}
+	Rename_Doc :: struct {
+		my_root: Rename_Inner,
+	}
+	rplan, rperr := xml.plan_make(Rename_Doc, {rename = .Camel})
+	testing.expect_value(t, rperr, nil)
+	defer xml.plan_destroy(&rplan)
+	rd := Rename_Doc{my_root = {first_name = "alice", item_count = 3}}
+	rout, rerr := xml.marshal(&rd, .Xml, {}, &rplan)
+	defer delete(rout)
+	testing.expectf(t, rerr == nil && string(rout) == "<myRoot><firstName>alice</firstName><itemCount>3</itemCount></myRoot>", "rename: err=%v out=%q", rerr, string(rout))
+	testing.expect_value(t, xml.validate(rout), nil)
+}
