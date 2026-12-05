@@ -555,12 +555,7 @@ spell_block_insert :: proc(cx: ^Cx, d: ^edit.Container_Delta, is_obj: bool, ins_
 
 @(private)
 reorder_block :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []Item, removed: []bool, d: ^edit.Container_Delta) -> Edit_Error {
-	for r in removed {
-		if r {
-			if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "combined block delete+reorder requires reflow", n.base, cx.lo[c]) }
-			return emit_yaml_reflow(cx, h, c)
-		}
-	}
+	if len(d.order) == 0 { return regroup_block(cx, c, items, removed, d) }
 	src, count_base, is_obj := cx.src, len(items), cx.doc.nodes[c].kind == .Object
 	if count_base == 0 {
 		if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "reordering empty YAML block container requires reflow", n.base, cx.lo[c]) }
@@ -587,13 +582,34 @@ reorder_block :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []I
 		if j + 1 < count_base { hi[j] = min(hi[j], lo[j + 1]) }
 	}
 
+	has_del := false
+	for r in removed {
+		if r { has_del = true; break }
+	}
+	surv: [dynamic]int
+	if has_del {
+		surv = make([dynamic]int, 0, count_base, cx.a) or_return
+		for r, j in removed {
+			if !r { append(&surv, j) or_return }
+		}
+	}
+
 	end := hi[count_base - 1]
 	open_end := end > 0 && src[end - 1] != '\n'
 	moves := make([dynamic]edit.Move, 0, 3 * len(d.order), cx.a) or_return
 
 	for raw, p in d.order {
-		if p > 0 && p < count_base && hi[p - 1] < lo[p] {
-			append(&moves, edit.Move{text = src[hi[p - 1]:lo[p]], written = true}) or_return
+		if p > 0 {
+			if !has_del {
+				if p < count_base && hi[p - 1] < lo[p] {
+					append(&moves, edit.Move{text = src[hi[p - 1]:lo[p]], written = true}) or_return
+				}
+			} else if p < len(surv) {
+				prev_s, cur_s := surv[p - 1], surv[p]
+				if cur_s == prev_s + 1 && hi[prev_s] < lo[cur_s] {
+					append(&moves, edit.Move{text = src[hi[prev_s]:lo[cur_s]], written = true}) or_return
+				}
+			}
 		}
 		last, k := p == len(d.order) - 1, int(raw)
 		if k >= count_base {
@@ -618,7 +634,7 @@ reorder_block :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []I
 			put_spaces_to(&b, col) or_return
 			append(&moves, edit.Move{text = b[:], written = true}) or_return
 		}
-		if open_end && last && k != count_base - 1 {
+		if open_end && last && k != count_base - 1 && to > from && src[to - 1] == '\n' {
 			to -= 1
 			if to > from && src[to - 1] == '\r' { to -= 1 }
 		}

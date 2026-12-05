@@ -366,3 +366,215 @@ group3_reflow_merge_key_override_and_expansion :: proc(t: ^testing.T) {
 		testing.expectf(t, sw.bad == 0 && sw.refused >= 1, "merge reflow OOM sweep: %v", sw)
 	}
 }
+
+@(test)
+block_delete_and_reorder_lossless :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// 1. Block mapping delete + reorder: deletes comments of removed key, preserves comments of surviving keys,
+	//    excludes deleted key's blank-line gap, and leaves untargeted sibling bytes untouched.
+	{
+		src := transmute([]u8)string(
+			"# header\n" +
+			"keep_before: 10 # stay\n" +
+			"cfg:\n" +
+			"  # drop a\n" +
+			"  a: 1 # inline a\n" +
+			"\n" +
+			"  # keep b\n" +
+			"  b: 2 # inline b\n" +
+			"  # keep c\n" +
+			"  c: 3\n" +
+			"keep_after: 20 # untouched\n",
+		)
+		doc, berr := yaml.build(src)
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+		defer yaml.edit_destroy(&ov)
+		ch, _ := edit.handle_for_base(&ov, base_at(&doc, "cfg"))
+		testing.expect_value(t, edit.del_member(&ov, ch, "a"), nil)
+		testing.expect_value(t, edit.reorder(&ov, ch, {2, 1}), nil)
+
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {reflow = false})
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, len(res.rewritten), 0)
+		want :=
+			"# header\n" +
+			"keep_before: 10 # stay\n" +
+			"cfg:\n" +
+			"  # keep c\n" +
+			"  c: 3\n" +
+			"  # keep b\n" +
+			"  b: 2 # inline b\n" +
+			"keep_after: 20 # untouched\n"
+		testing.expect_value(t, string(res.bytes), want)
+
+		rebuilt, rerr := yaml.build(res.bytes)
+		defer yaml.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		want_doc, _ := yaml.build(transmute([]u8)string("keep_before: 10\ncfg:\n  c: 3\n  b: 2\nkeep_after: 20\n"))
+		defer yaml.destroy(&want_doc)
+		testing.expect(t, testkit.values_agree(t, &rebuilt, yaml.ROOT, &want_doc, yaml.ROOT, {}, "block map del+reorder"))
+	}
+
+	// 2. Block sequence delete + reorder + insert: preserves surviving comments & adjacent blank lines, drops removed comment.
+	{
+		src := transmute([]u8)string(
+			"items:\n" +
+			"  # one\n" +
+			"  - first\n" +
+			"\n" +
+			"  # two\n" +
+			"  - second # inline two\n" +
+			"  # three\n" +
+			"  - third\n" +
+			"tail: ok # untouched\n",
+		)
+		doc, berr := yaml.build(src)
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+		defer yaml.edit_destroy(&ov)
+		ih, _ := edit.handle_for_base(&ov, base_at(&doc, "items"))
+		testing.expect_value(t, edit.del_element(&ov, ih, 2), nil)
+		_, ierr := edit.insert_element(&ov, ih, -1, edit.val_string("fourth"))
+		testing.expect_value(t, ierr, nil)
+		testing.expect_value(t, edit.reorder(&ov, ih, {1, 0, 3}), nil)
+
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {reflow = false})
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		want :=
+			"items:\n" +
+			"  # two\n" +
+			"  - second # inline two\n" +
+			"\n" +
+			"  # one\n" +
+			"  - first\n" +
+			"  - fourth\n" +
+			"tail: ok # untouched\n"
+		testing.expect_value(t, string(res.bytes), want)
+
+		rebuilt, rerr := yaml.build(res.bytes)
+		defer yaml.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		want_doc, _ := yaml.build(transmute([]u8)string("items: [second, first, fourth]\ntail: ok\n"))
+		defer yaml.destroy(&want_doc)
+		testing.expect(t, testkit.values_agree(t, &rebuilt, yaml.ROOT, &want_doc, yaml.ROOT, {}, "block seq del+reorder"))
+	}
+
+	// 3. Delete-all + reorder: empty order emits `{}` cleanly; delete-all + insert + reorder with open_end preserves no trailing newline.
+	{
+		src := transmute([]u8)string("m:\n  a: 1\n  b: 2\nkeep: 9\n")
+		doc, berr := yaml.build(src)
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+		defer yaml.edit_destroy(&ov)
+		mh, _ := edit.handle_for_base(&ov, base_at(&doc, "m"))
+		testing.expect_value(t, edit.reorder(&ov, mh, {1, 0}), nil)
+		testing.expect_value(t, edit.del_member(&ov, mh, "a"), nil)
+		testing.expect_value(t, edit.del_member(&ov, mh, "b"), nil)
+
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {reflow = false})
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, string(res.bytes), "m: {}\nkeep: 9\n")
+	}
+	{
+		src := transmute([]u8)string("a: 1\nb: 2")
+		doc, berr := yaml.build(src)
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+		defer yaml.edit_destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		testing.expect_value(t, edit.del_member(&ov, rh, "a"), nil)
+		testing.expect_value(t, edit.del_member(&ov, rh, "b"), nil)
+		_, _ = edit.insert_member(&ov, rh, -1, "c", edit.val_int(3))
+		_, _ = edit.insert_member(&ov, rh, -1, "d", edit.val_int(4))
+		testing.expect_value(t, edit.reorder(&ov, rh, {3, 2}), nil)
+
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {reflow = false})
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, string(res.bytes), "d: 4\nc: 3")
+	}
+
+	// 4. Compact mapping `- a: 1`: delete+reorder works without head comment, and still refuses head-comment move onto compact dash line.
+	{
+		src := transmute([]u8)string("- a: 1\n  b: 2\n  c: 3\n")
+		doc, _ := yaml.build(src)
+		defer yaml.destroy(&doc)
+		ov: yaml.Overlay
+		_ = yaml.edit_init(&ov, &doc)
+		defer yaml.edit_destroy(&ov)
+		mh, _ := edit.handle_for_base(&ov, base_at(&doc, "0"))
+		testing.expect_value(t, edit.del_member(&ov, mh, "a"), nil)
+		testing.expect_value(t, edit.reorder(&ov, mh, {2, 1}), nil)
+
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {reflow = false})
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, string(res.bytes), "- c: 3\n  b: 2\n")
+	}
+	{
+		src := transmute([]u8)string("- a: 1\n  b: 2\n  # head on c\n  c: 3\n")
+		doc, _ := yaml.build(src)
+		defer yaml.destroy(&doc)
+		ov: yaml.Overlay
+		_ = yaml.edit_init(&ov, &doc)
+		defer yaml.edit_destroy(&ov)
+		mh, _ := edit.handle_for_base(&ov, base_at(&doc, "0"))
+		testing.expect_value(t, edit.del_member(&ov, mh, "a"), nil)
+		testing.expect_value(t, edit.reorder(&ov, mh, {2, 1}), nil)
+
+		_, cerr := yaml.commit(&ov, .Yaml_1_2, {reflow = false})
+		ref, is_ref := cerr.(edit.Refusal)
+		testing.expectf(t, is_ref && ref.kind == .Layout_Reflow_Needed, "compact head comment refusal: %v", cerr)
+	}
+
+	// 5. Anchor/alias reorder + delete preserves anchor swap and duplicate-anchor shadowing refusal.
+	{
+		src := transmute([]u8)string("a: &x 1\nb: *x\nc: 2\n")
+		doc, _ := yaml.build(src)
+		defer yaml.destroy(&doc)
+		ov: yaml.Overlay
+		_ = yaml.edit_init(&ov, &doc)
+		defer yaml.edit_destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		testing.expect_value(t, edit.del_member(&ov, rh, "c"), nil)
+		testing.expect_value(t, edit.reorder(&ov, rh, {1, 0}), nil)
+
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {reflow = false})
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, string(res.bytes), "b: &x 1\na: *x\n")
+	}
+	{
+		src := transmute([]u8)string("l:\n  - &x 1\n  - &x 2\n  - 3\nb: *x\n")
+		doc, _ := yaml.build(src)
+		defer yaml.destroy(&doc)
+		ov: yaml.Overlay
+		_ = yaml.edit_init(&ov, &doc)
+		defer yaml.edit_destroy(&ov)
+		lh, _ := edit.handle_for_base(&ov, base_at(&doc, "l"))
+		testing.expect_value(t, edit.del_element(&ov, lh, 2), nil)
+		testing.expect_value(t, edit.reorder(&ov, lh, {1, 0}), nil)
+
+		_, cerr := yaml.commit(&ov, .Yaml_1_2, {reflow = false})
+		ref, is_ref := cerr.(edit.Refusal)
+		testing.expectf(t, is_ref && ref.kind == .Bad_Order, "dup anchor shadow refusal: %v", cerr)
+	}
+}
