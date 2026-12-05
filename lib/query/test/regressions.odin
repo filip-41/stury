@@ -899,3 +899,60 @@ flatten_enforces_depth_limit :: proc(t: ^testing.T) {
 	testing.expect_value(t, fs2, query.Status.Ok)
 	query.release(h, shallow)
 }
+
+@(test)
+token_text_value_right_aligned_decode_no_uaf :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	// Mock format whose `decode` writes right-aligned inside `dst` for both small (slab) and >64KiB (direct heap) buffers.
+	right_room :: proc "contextless" (src: []u8, tok: tape.Token, ext: ^tape.Format_Ext) -> int {
+		_ = src; _ = ext
+		return 70000 if tok.n == 2 else 32
+	}
+	right_decode :: proc "contextless" (src: []u8, tok: tape.Token, dst: []u8, ext: ^tape.Format_Ext) -> (string, bool) {
+		_ = src; _ = ext
+		val := "65535" if tok.n == 1 else "99999999999999999999"
+		if len(dst) < len(val) { return "", false }
+		start := len(dst) - len(val)
+		copy(dst[start:], val)
+		return string(dst[start:]), true
+	}
+	fmt_right := MOCK
+	fmt_right.name = "mock_right"
+	fmt_right.room = right_room
+	fmt_right.decode = right_decode
+
+	// Object with 2 right-aligned keys: small (32 B slab) and large (70000 B direct heap block).
+	nodes, nerr := make([]tape.Node, 5, h.allocator)
+	testing.expect_value(t, nerr, nil)
+	src, serr := make([]u8, 4, h.allocator)
+	testing.expect_value(t, serr, nil)
+	nodes[0] = {lo = 0, n = 5, kind = .Object, role = .Value, spelling = 2}
+	nodes[1] = {lo = 0, n = 1, kind = .Number, role = .Key, spelling = tape.SPELLING_DECODE}
+	nodes[2] = {lo = 0, n = 1, kind = .True, role = .Value}
+	nodes[3] = {lo = 1, n = 2, kind = .Number, role = .Key, spelling = tape.SPELLING_DECODE}
+	nodes[4] = {lo = 0, n = 1, kind = .False, role = .Value}
+	doc := tape.Document{src = src, nodes = nodes, format = &fmt_right, flags = {.Owns_Src}, allocator = h.allocator}
+
+	root, rs := query.document_value(h, doc, true)
+	testing.expect_value(t, rs, query.Status.Ok)
+	defer query.release(h, root)
+
+	c, cs := query.cursor_open(h, root)
+	testing.expect_value(t, cs, query.Status.Ok)
+	defer query.cursor_close(&c)
+
+	k0, v0, m0, s0 := query.cursor_next(h, &c)
+	testing.expect(t, s0 == .Ok && m0)
+	testing.expect_value(t, query.text_of(k0), "65535")
+	query.release(h, k0); query.release(h, v0)
+
+	k1, v1, m1, s1 := query.cursor_next(h, &c)
+	testing.expect(t, s1 == .Ok && m1)
+	testing.expect_value(t, query.text_of(k1), "99999999999999999999")
+	query.release(h, k1); query.release(h, v1)
+}

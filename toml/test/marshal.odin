@@ -218,16 +218,47 @@ direct_marshal_matches_write_parity_sort_keys_and_sinks :: proc(t: ^testing.T) {
 	defer delete(ea_out, heap)
 	testing.expectf(t, ea_err == nil && toml.validate(ea_out) == nil && strings.contains(string(ea_out), "logs = []\n"), "empty AoT: %v\n%s", ea_err, ea_out)
 
-	// Non-finite floats and invalid UTF-8 are refused with `.No_Spelling`.
-	Bad_Float :: struct {
+	// Non-finite floats marshal as `nan`/`inf`/`-inf` across direct and fallback paths, matching `toml.write`.
+	Direct_Float :: struct {
 		x: f64,
+		y: f32,
 	}
-	for f in ([?]f64{math.nan_f64(), math.inf_f64(1), math.inf_f64(-1)}) {
-		bf := Bad_Float{x = f}
-		_, berr := toml.marshal(&bf, .Toml_1_0, {}, nil, heap)
-		r, rok := berr.(toml.Refused)
-		testing.expectf(t, rok && r.why == .No_Spelling, "non-finite float %v: %v", f, berr)
+	Fallback_Float :: struct {
+		x: f64,
+		y: f32,
+		m: Maybe(int),
 	}
+	nf_cases := [?]struct {
+		f64v: f64,
+		f32v: f32,
+		want: string,
+	}{
+		{math.nan_f64(), math.nan_f32(), "x = nan\ny = nan\n"},
+		{math.inf_f64(1), math.inf_f32(1), "x = inf\ny = inf\n"},
+		{math.inf_f64(-1), math.inf_f32(-1), "x = -inf\ny = -inf\n"},
+	}
+	for c in nf_cases {
+		df := Direct_Float{x = c.f64v, y = c.f32v}
+		dout, derr := toml.marshal(&df, .Toml_1_0, {}, nil, heap)
+		defer delete(dout, heap)
+		testing.expectf(t, derr == nil && string(dout) == c.want && toml.validate(dout, .Toml_1_0) == nil, "direct non-finite %q: err=%v got=%q", c.want, derr, string(dout))
+
+		ff := Fallback_Float{x = c.f64v, y = c.f32v, m = 1}
+		fout, ferr := toml.marshal(&ff, .Toml_1_0, {}, nil, heap)
+		defer delete(fout, heap)
+		want_fb := strings.concatenate({c.want, "m = 1\n"}, heap)
+		defer delete(want_fb, heap)
+		testing.expectf(t, ferr == nil && string(fout) == want_fb && toml.validate(fout, .Toml_1_0) == nil, "fallback non-finite %q: err=%v got=%q", want_fb, ferr, string(fout))
+
+		// Parity with `toml.build` + `toml.write`.
+		pdoc, pberr := toml.build(dout, .Toml_1_0, {}, heap)
+		defer toml.destroy(&pdoc)
+		testing.expect_value(t, pberr, nil)
+		wout, _, werr := toml.write(&pdoc, .Toml_1_0, {}, heap)
+		defer delete(wout, heap)
+		testing.expectf(t, werr == nil && string(wout) == string(dout), "write parity %q vs %q: %v", string(wout), string(dout), werr)
+	}
+	// Invalid UTF-8 is still refused with `.No_Spelling`.
 	Bad_Str :: struct {
 		s: string,
 	}

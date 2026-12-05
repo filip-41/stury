@@ -34,6 +34,7 @@ commit :: proc(
 	same_family := ov != nil && ov.base != nil && ov.base.format != nil && read_as_cbor(ov.base)
 	ctx := Cbor_Edit_Ctx{
 		spec        = resolved,
+		budget      = opts.budget,
 		verbatim_ok = same_family && (resolved == .Cbor || ov.base.format == as(resolved)),
 		allocator   = allocator,
 	}
@@ -87,6 +88,7 @@ commit_document :: proc(
 @(private = "file")
 Cbor_Edit_Ctx :: struct {
 	spec:        Spec,
+	budget:      tape.Budget,
 	verbatim_ok: bool,
 	allocator:   runtime.Allocator,
 }
@@ -94,7 +96,7 @@ Cbor_Edit_Ctx :: struct {
 @(private = "file")
 cbor_edit_validate :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> tape.Error {
 	cc := (^Cbor_Edit_Ctx)(data)
-	return validate(src, cc.spec, {}, allocator)
+	return validate(src, cc.spec, {budget = cc.budget}, allocator)
 }
 
 @(private = "file")

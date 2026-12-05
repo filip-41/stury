@@ -264,6 +264,18 @@ marshal_and_unmarshal_round_trip :: proc(t: ^testing.T) {
 	_, refused := html.marshal(&bad_td)
 	r_td, is_r := refused.(html.Refused)
 	testing.expect(t, is_r && r_td.why == .No_Spelling)
+
+	// Escaped `html:"\-"` is NOT skipped when `plan == nil` (unlike `html:"-"`).
+	Dash_Doc :: struct {
+		div: struct {
+			dash:    string `html:"\-"`,
+			skipped: string `html:"-"`,
+		},
+	}
+	dv: Dash_Doc
+	testing.expect_value(t, html.unmarshal(transmute([]u8)string(`<div -="yes" skipped="no"></div>`), &dv, .Fragment, {}, {}, context.temp_allocator), nil)
+	testing.expect_value(t, dv.div.dash, "yes")
+	testing.expect_value(t, dv.div.skipped, "")
 }
 
 @(test)

@@ -346,7 +346,7 @@ integer_text :: proc "contextless" (text: string) -> bool {
 // Whether the binary64 `v` of a decimal may narrow to a different `f32` than the decimal rounds to: its low 29 bits are
 // a normal `f32`'s midpoint, or it is below the normal range, where an `f32` keeps fewer bits. Otherwise a cast rounds
 // once.
-@(private = "file")
+@(require_results)
 f32_double_rounds :: #force_inline proc "contextless" (v: f64) -> bool {
 	u := transmute(u64)v & 0x7FFF_FFFF_FFFF_FFFF
 	return u & (1 << 29 - 1) == 1 << 28 || u - 1 < F32_NORMAL_BITS - 1
@@ -388,7 +388,7 @@ store_float :: proc "contextless" (h: ^Reader, n: spell.Number, text: string, na
 	} else if n.kind == .Uint {
 		v = f32(n.bits)
 	}
-	if n.kind == .Float && .Binary not_in h.format.caps && f32_double_rounds(x) {
+	if (n.kind == .Float || n.kind == .Wide) && .Binary not_in h.format.caps && f32_double_rounds(x) {
 		// Rounds the decimal once; guard `ok || abs(parsed) > max(f32)` so non-decimal text keeps `f32(x)` while overflow still refuses.
 		if parsed, ok := strconv.parse_f32(text); ok || abs(parsed) > max(f32) {
 			v = parsed
@@ -411,7 +411,7 @@ enum_lookup_by_name :: proc "contextless" (info: ^runtime.Type_Info_Enum, text: 
 	return 0, false
 }
 
-@(private = "file", require_results)
+@(require_results)
 enum_lookup_by_number :: proc "contextless" (info: ^runtime.Type_Info_Enum, signed: bool, n: spell.Number) -> (u64, bool) {
 	if signed {
 		if n.kind != .Int {

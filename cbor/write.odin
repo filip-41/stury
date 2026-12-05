@@ -66,7 +66,7 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 	has_facts := doc.present & {.Tag_Number, .Tag} != {}
 	// Plain non-tabular, non-held writes with no tags to emit bypass `write.Tree` completely:
 	// unsorted writes stream `doc.nodes` linearly in preorder; sorted writes sort objects in-place on stack.
-	if !tabular && !has_facts && .Held not_in doc.flags && (opts.node == tape.ROOT || doc.present == {}) && (is_cbor || doc.format.number != nil) {
+	if !tabular && !has_facts && .Held not_in doc.flags && (opts.node == tape.ROOT || doc.present == {}) && (is_cbor || (doc.format != nil && doc.format.number != nil)) {
 		if !ordered && !opts.sort_keys {
 			switch {
 			case is_cbor && strict:  return write_preorder_plain(out, doc, opts.node, true, true, allocator)
@@ -1208,5 +1208,5 @@ is_integer_text :: proc "contextless" (text: string) -> bool {
 // Whether `doc` was read from CBOR, so its tag facts and number bytes are CBOR heads.
 @(private)
 read_as_cbor :: #force_inline proc "contextless" (doc: ^tape.Document) -> bool {
-	return doc.format.id >= ID && doc.format.id < ID + tape.Format_Id(len(Spec))
+	return doc.format != nil && doc.format.id >= ID && doc.format.id < ID + tape.Format_Id(len(Spec))
 }

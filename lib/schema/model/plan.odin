@@ -204,14 +204,35 @@ build_type_plan :: proc(reg: ^Registry, T: typeid, tag: string, defaults: []Defa
 	return p, nil
 }
 
+@(private = "file")
+is_bytes_type :: proc(ti: ^runtime.Type_Info) -> bool {
+	cur := ti
+	for cur != nil {
+		if builtin_carrier_kind(cur) != .Invalid { return false }
+		base := runtime.type_info_base(cur)
+		#partial switch v in base.variant {
+		case ^runtime.Type_Info_Pointer:
+			cur = v.elem
+		case ^runtime.Type_Info_Union:
+			if len(v.variants) == 1 && !v.no_nil { cur = v.variants[0] } else { return false }
+		case ^runtime.Type_Info_Slice:
+			return v.elem.id == u8 && base.id == []u8
+		case:
+			return false
+		}
+	}
+	return false
+}
+
 @(private)
 compile_rule_leaf :: proc(b: ^Plan_Builder, r: rules.Rules, ti: ^runtime.Type_Info) -> i32 {
 	if r == {} { return 0 }
+	want_kinds := rules.Kinds{.Bytes} if is_bytes_type(ti) else rules.EVERY_KIND
 	for existing, i in b.rule_sets {
-		if existing == r { return i32(i + 1) }
+		if existing == r && b.leaves[i].kinds == want_kinds { return i32(i + 1) }
 	}
 	cloned, cerr := clone_rules(r, b.arena); if cerr != nil { b.err = cerr; return 0 }
-	dummy := rules.Node{kinds = rules.EVERY_KIND, rules = cloned, array = -1, object = -1}
+	dummy := rules.Node{kinds = want_kinds, rules = cloned, array = -1, object = -1}
 	leaf, refused, lerr := rules.leaf_of(&dummy, {}, b.arena, &b.programs, b.scratch)
 	if lerr != nil { b.err = lerr; return 0 }
 	if refused != "" { b.err = Model_Error{kind = .Bad_Tag, want = {ti.id if ti != nil else nil, refused}}; return 0 }

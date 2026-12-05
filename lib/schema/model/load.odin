@@ -615,6 +615,13 @@ decode_scalar :: proc(l: ^Loader, tn: ^Type_Node, v: rules.Value, dest: rawptr, 
 		if vk == .Bytes {
 			raw, owned, ok := rules.value_bytes(v, buf[:], l.scratch); defer if owned { delete(raw, l.scratch) }
 			if !ok { l.oom = true; return }
+			if rule_idx > 0 {
+				leaf := &l.plan.leaves[rule_idx - 1]
+				fails: bit_set[rules.Error_Kind; u64]
+				if u64(len(raw)) < leaf.min_length { fails += {.Too_Short} }
+				if u64(len(raw)) > leaf.max_length { fails += {.Too_Long} }
+				if fails != {} { _ = scalar_emit_fails(&env, leaf, fails, at); return }
+			}
 			if len(raw) > 0 { cp, cerr := make([]u8, len(raw), l.allocator); if cerr != nil { l.oom = true; return }; copy(cp, raw); (^[]u8)(dest)^ = cp }
 			return
 		}

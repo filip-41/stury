@@ -673,3 +673,49 @@ deep_html_edit_verification_iterative_and_fast :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(string(res.bytes), "<extra>added</extra>"))
 }
 
+@(test)
+html_edit_refuses_invalid_utf8_in_text_and_attrs :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := transmute([]u8)string(`<div class="ok"><p>hello</p><script>x</script></div>`)
+	doc, berr := html.build(src, .Fragment)
+	defer html.destroy(&doc)
+	testing.expect_value(t, berr, nil)
+
+	// 1. Invalid UTF-8 in attribute value is refused.
+	{
+		ov: html.Overlay
+		testing.expect_value(t, html.edit_init(&ov, &doc), nil)
+		defer html.edit_destroy(&ov)
+		div_n, _ := html.member({&doc, nil}, html.ROOT, "div")
+		h_div, _ := edit.handle_for_base(&ov, div_n)
+		testing.expect_value(t, edit.set_fact(&ov, h_div, .Attribute, {"bad\xff"}, "class"), nil)
+		_, cerr := html.commit(&ov, .Fragment)
+		ref, is_ref := cerr.(edit.Refusal)
+		testing.expectf(t, is_ref && ref.kind == .Unspellable_Value, "html attr invalid utf8: %v", cerr)
+	}
+
+	// 2. Invalid UTF-8 in normal element text is refused.
+	{
+		ov: html.Overlay
+		testing.expect_value(t, html.edit_init(&ov, &doc), nil)
+		defer html.edit_destroy(&ov)
+		_, serr := edit.set_path(&ov, {tape.Name("div"), tape.Name("p")}, edit.val_string("bad\xfe"))
+		testing.expect_value(t, serr, nil)
+		_, cerr := html.commit(&ov, .Fragment)
+		ref, is_ref := cerr.(edit.Refusal)
+		testing.expectf(t, is_ref && ref.kind == .Unspellable_Value, "html text invalid utf8: %v", cerr)
+	}
+
+	// 3. Invalid UTF-8 in rawtext element (`<script>`) is also refused.
+	{
+		ov: html.Overlay
+		testing.expect_value(t, html.edit_init(&ov, &doc), nil)
+		defer html.edit_destroy(&ov)
+		_, serr := edit.set_path(&ov, {tape.Name("div"), tape.Name("script")}, edit.val_string("bad\x80"))
+		testing.expect_value(t, serr, nil)
+		_, cerr := html.commit(&ov, .Fragment)
+		ref, is_ref := cerr.(edit.Refusal)
+		testing.expectf(t, is_ref && ref.kind == .Unspellable_Value, "html rawtext invalid utf8: %v", cerr)
+	}
+}
+

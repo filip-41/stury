@@ -35,8 +35,9 @@ Token_Tape :: struct {
 	open:        [^]Open_Container,
 	open_depth:  int,
 	open_held:   int,
-	open_inline: [OPEN_INLINE]Open_Container,
-	ext:         ^tape.Doc_Ext, // the numbers of the `.Wide` tag numbers, made by `token_tape_document`
+	open_inline:     [OPEN_INLINE]Open_Container,
+	ext:             ^tape.Doc_Ext, // the numbers of the `.Wide` tag numbers, made by `token_tape_document`
+	allow_nonfinite: bool,
 }
 
 // Starts `t`; under `framed`, accepts any number of root values wrapped in a synthetic root array.
@@ -76,7 +77,7 @@ token_tape_drop :: proc(t: ^Token_Tape) {
 // Validates `text`, advances `seq`, and appends to `t` (unless `skip_root && place.root`), rolling back `seq` on OOM when `ROLLBACK` is true.
 @(require_results)
 token_tape_take_under :: #force_inline proc(t: ^Token_Tape, seq: ^Sequence, kind: Token_Kind, text: string, skip_root: bool, $ROLLBACK: bool) -> (place: Place, err: Error) {
-	spelling, ok := token_text_ok(kind, text)
+	spelling, ok := token_text_ok(kind, text, t.allow_nonfinite)
 	if !ok {
 		return {}, Refused{tape.Node_Index(min(u64(max(seq.taken, 0)), u64(max(u32)))), .No_Spelling}
 	}
@@ -200,13 +201,19 @@ token_tape_push :: #force_inline proc(t: ^Token_Tape, kind: Token_Kind, text: st
 }
 
 @(private = "file", require_results)
-token_text_ok :: #force_inline proc "contextless" (kind: Token_Kind, text: string) -> (spelling: u16, ok: bool) {
+token_text_ok :: #force_inline proc "contextless" (kind: Token_Kind, text: string, allow_nonfinite := false) -> (spelling: u16, ok: bool) {
 	if kind == .Key || kind == .String {
 		ascii, valid := kernel.utf8_valid_fast(transmute([]u8)text)
 		return tape.SPELLING_ASCII if ascii else 0, valid
 	}
 	if kind != .Number {
 		return 0, true
+	}
+	if allow_nonfinite {
+		switch text {
+		case "NaN", "Inf", "+Inf", "-Inf", "Infinity", "+Infinity", "-Infinity":
+			return 0, true
+		}
 	}
 	return tape.scan_json_number(transmute([]u8)text, true)
 }
@@ -246,6 +253,19 @@ TOKEN_FORMAT := tape.Format {
 	key_hash  = docbuf.plain_key_hash,
 }
 
+@(private = "file", rodata)
+TOKEN_FORMAT_EXTENDED := tape.Format {
+	name      = "tokens",
+	id        = 0,
+	options   = .None,
+	facts     = tape.COMMENTS + {.Tag, .Tag_Number, .Anchor, .Alias, .Instruction, .Instruction_Foot, .Doctype, .Directive, .Attribute},
+	caps      = {},
+	dups      = .Last,
+	number    = docbuf.extended_number,
+	same_text = docbuf.plain_same_text,
+	key_hash  = docbuf.plain_key_hash,
+}
+
 // Borrows a `tape.Document` over `t`'s buffered tokens (valid until `token_tape_drop`; caller does not destroy it).
 @(require_results)
 token_tape_document :: proc(t: ^Token_Tape) -> (doc: tape.Document, err: runtime.Allocator_Error) {
@@ -262,10 +282,11 @@ token_tape_document :: proc(t: ^Token_Tape) -> (doc: tape.Document, err: runtime
 	docbuf.sort_counts(t.counts[:])
 	// A fact given after the last token describes no node.
 	docbuf.trim_trailing_facts(&t.facts, &t.present, len(t.nodes))
+	fmt := &TOKEN_FORMAT_EXTENDED if t.allow_nonfinite else &TOKEN_FORMAT
 	if .Tag_Number in t.present {
-		docbuf.resolve_wide_tags(t.texts[:], &TOKEN_FORMAT, t.facts[:], &t.ext, t.seq.allocator) or_return
+		docbuf.resolve_wide_tags(t.texts[:], fmt, t.facts[:], &t.ext, t.seq.allocator) or_return
 	}
-	return {src = t.texts[:], nodes = t.nodes[:], counts = t.counts[:], facts = t.facts[:], present = t.present, format = &TOKEN_FORMAT, ext = t.ext, allocator = t.nodes.allocator}, nil
+	return {src = t.texts[:], nodes = t.nodes[:], counts = t.counts[:], facts = t.facts[:], present = t.present, format = fmt, ext = t.ext, allocator = t.nodes.allocator}, nil
 }
 
 // Moves `t`'s buffers into an owning `tape.Document`, freed by `tape.destroy_document`, and drops `t`. On error `t` is

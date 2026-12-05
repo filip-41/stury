@@ -273,3 +273,69 @@ test_check_value_parity :: proc(t: ^testing.T) {
 		tape.destroy(&doc)
 	}
 }
+
+@(test)
+test_check_value_names_honors_dups_policy :: proc(t: ^testing.T) {
+	util.deadline(t)
+	// Build BOTH a `.Names`-only schema (`kinds = EVERY_KIND`, held `propertyNames: anyOf[{minLength: 2}, {pattern: "^z"}]`)
+	// AND an `.Own + .Names` schema (`kinds = {.Object}` + same held `propertyNames`), verifying:
+	// 1. `.Refuse` rejects duplicates in `.Names`-only (no false PASS!) and emits exactly 1 `.Duplicate_Key` in `.Own + .Names` (no double emit!).
+	// 2. `.Last` and `.First` deduplicate keys so an invalid duplicate key `"x"` emits only 1 name error, not 2.
+	make_names_plan :: proc(t: ^testing.T, with_own: bool) -> check.Plan {
+		b := mock.db_init()
+		arm1 := mock.db_node(&b, mock.make_node({.String}, {min_length = 2}))
+		arm2 := mock.db_node(&b, mock.make_node({.String}, {pattern = "^z"}))
+		held_keys := mock.make_node(rules.EVERY_KIND)
+		held_keys.any_of = mock.db_ids(&b, arm1, arm2)
+		keys_n := mock.db_node(&b, held_keys)
+		root := mock.db_object(&b, {additional = rules.NONE, keys = keys_n}, kinds = {.Object} if with_own else rules.EVERY_KIND)
+		b.d.root = mock.db_node(&b, root)
+		return mock.db_compile(t, &b)
+	}
+
+	ok_members := [?]rules.Member_Value{
+		{key = "aa", value = i64(1)},
+		{key = "aa", value = i64(2)},
+	}
+	bad_members := [?]rules.Member_Value{
+		{key = "x", value = i64(1)},
+		{key = "x", value = i64(2)},
+	}
+
+	for with_own in ([?]bool{false, true}) {
+		plan := make_names_plan(t, with_own)
+		defer check.plan_destroy(&plan)
+
+		// `.Refuse` without Sink: MUST fail with `.Duplicate_Key` even when `.Names`-only!
+		r_ref := check.check_value(rules.Value(ok_members[:]), &plan, {dups = .Refuse})
+		defer check.result_destroy(&r_ref)
+		testing.expectf(t, !r_ref.valid && r_ref.err.kind == .Duplicate_Key, "with_own=%v refuse valid=%v err=%v", with_own, r_ref.valid, r_ref.err)
+
+		// `.Refuse` with Sink: MUST emit exactly 1 `.Duplicate_Key` (no double emission under `.Own + .Names`).
+		s_ref: check.Sink
+		check.sink_init(&s_ref)
+		defer check.sink_destroy(&s_ref)
+		r_ref_s := check.check_value(rules.Value(ok_members[:]), &plan, {dups = .Refuse}, &s_ref)
+		defer check.result_destroy(&r_ref_s)
+		testing.expectf(t, !r_ref_s.valid, "with_own=%v refuse+sink expected invalid", with_own)
+		dup_count := 0
+		for e in s_ref.entries {
+			if e.kind == .Duplicate_Key { dup_count += 1 }
+		}
+		testing.expectf(t, dup_count == 1, "with_own=%v expected 1 Duplicate_Key, got %d (%v)", with_own, dup_count, s_ref.entries)
+
+		// `.Last` and `.First`: valid duplicate passes; invalid duplicate `"x"` emits only 1 error (not 2).
+		for pol in ([?]tape.Duplicates{.Last, .First}) {
+			r_ok := check.check_value(rules.Value(ok_members[:]), &plan, {dups = pol})
+			defer check.result_destroy(&r_ok)
+			testing.expectf(t, r_ok.valid, "with_own=%v pol=%v expected valid", with_own, pol)
+
+			sv: check.Sink
+			check.sink_init(&sv)
+			defer check.sink_destroy(&sv)
+			r_bad := check.check_value(rules.Value(bad_members[:]), &plan, {dups = pol}, &sv)
+			defer check.result_destroy(&r_bad)
+			testing.expectf(t, !r_bad.valid && len(sv.entries) == 1, "with_own=%v pol=%v valid=%v entries=%d", with_own, pol, r_bad.valid, len(sv.entries))
+		}
+	}
+}

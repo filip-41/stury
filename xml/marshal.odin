@@ -113,7 +113,7 @@ marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts:
 	if opts.node != 0 {
 		return nil, tape.Bad_Option{"node"}
 	}
-	if xml_can_direct(T, opts) {
+	if xml_can_direct(T, opts, plan) {
 		fx: Fast_Xml
 		oom_buf: [XML_SLOP]u8 = ---
 		fx.oom_scratch = &oom_buf[0]
@@ -155,17 +155,23 @@ marshal_into :: proc(w: ^Writer, value: rawptr, T: typeid, plan: ^Plan, allocato
 // compact output, root struct with one non-omittable non-list member, every struct non-empty (at least one
 // non-omittable field), valid non-`#text` field names, and no maps, unions, or nested lists.
 @(private = "file")
-xml_can_direct :: proc(T: typeid, opts: Write_Options) -> bool {
-	if !write.compact(opts) || opts.ascii {
+xml_can_direct :: proc(T: typeid, opts: Write_Options, plan: ^Plan) -> bool {
+	if !write.compact(opts) || opts.ascii || (plan != nil && plan.options.rename != .None) {
 		return false
 	}
 	root := runtime.type_info_base(type_info_of(T))
 	st, is_st := root.variant.(^runtime.Type_Info_Struct)
-	if !is_st {
+	if !is_st || !typed.is_plain_struct(st) {
 		return false
 	}
 	root_field := -1
 	for i in 0 ..< int(st.field_count) {
+		if _, ok := typed.using_embedded_struct(st, i); ok {
+			return false
+		}
+		if st.names[i] == "_" {
+			continue
+		}
 		name, skip, omit := xml_tag_meta(st, i)
 		if skip {
 			continue
@@ -223,8 +229,17 @@ xml_type_direct_ok :: proc(ti: ^runtime.Type_Info, in_list: bool, depth: int) ->
 	case ^runtime.Type_Info_Bit_Set:
 		return !in_list
 	case ^runtime.Type_Info_Struct:
+		if !typed.is_plain_struct(v) {
+			return false
+		}
 		always := 0
 		for i in 0 ..< int(v.field_count) {
+			if _, ok := typed.using_embedded_struct(v, i); ok {
+				return false
+			}
+			if v.names[i] == "_" {
+				continue
+			}
 			name, skip, omit := xml_tag_meta(v, i)
 			if skip {
 				continue

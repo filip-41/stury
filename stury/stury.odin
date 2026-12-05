@@ -390,7 +390,7 @@ decode_token_text :: proc(doc: ^Document, tok: tape.Token, allocator: runtime.Al
 		if raw_data(s) == raw_data(buf) && len(s) == len(buf) {
 			return s, true, nil
 		}
-		if raw_data(s) == raw_data(buf) {
+		if tape.aliases_buf(s, buf) {
 			cloned, cerr := strings.clone(s, allocator)
 			delete(buf, allocator)
 			if cerr != nil {
@@ -399,7 +399,7 @@ decode_token_text :: proc(doc: ^Document, tok: tape.Token, allocator: runtime.Al
 			return cloned, true, nil
 		}
 		delete(buf, allocator)
-		return s, false, nil
+		return s if len(s) > 0 else "", false, nil
 	}
 	delete(buf, allocator)
 	return "", false, nil

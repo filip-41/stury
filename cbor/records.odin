@@ -568,6 +568,9 @@ key_hold :: proc(r: ^Records, lv: ^Path_Level, lo, hi: u64, $S: Spec) -> hook.Wa
 
 @(private)
 frame_key :: proc(r: ^Records, lv: ^Path_Level, $S: Spec) -> (u64, build.Frame_Step) {
+	if r.steps == 0 {
+		return 0, item_refused(r, hook.walk_result(r.pos, hook.WALK_STEPS))
+	}
 	h: binary.Member_Key
 	regs: hook.Regs
 	levels: [2]Level(S)

@@ -26,7 +26,7 @@ import "stury:lib/ops/write"
 // Writes `value`, of a type the plan takes, as a TOML text of `spec` under `opts` in a buffer from `allocator` that the
 // caller owns. `plan` is the plan of `T` that `plan_make` made, which a call that writes many values of one type makes
 // once, else nil. A `Raw` member or a `time.Time` outside years 0 to 9999 is `Bad_Option` naming it, and a value with no
-// TOML spelling, a null or a non-finite float, is `Refused`.
+// TOML spelling, such as a null or an unsigned integer past `max(i64)`, is `Refused`.
 marshal :: proc(value: ^$T, spec := Spec.Toml_1_1, opts := Write_Options{}, plan: ^Plan = nil, allocator := context.allocator) -> (text: []u8, err: Write_Error) {
 	return marshal_run({}, value, T, spec, opts, plan, allocator)
 }
@@ -577,7 +577,7 @@ toml_marshal_mode :: #force_no_inline proc(
 		value, T, TAG, plan, ft,
 		TOML_SLOP, ORDER, false, true, true, false,
 		toml_buf_state, toml_sync_cursor, toml_grow, toml_has_err,
-		toml_put_null, write.fast_put_bool, write.fast_put_i64, write.fast_put_f64, toml_put_rare,
+		toml_put_null, write.fast_put_bool, write.fast_put_i64, toml_put_f64, toml_put_rare,
 		toml_put_string_inline, toml_put_string_sync,
 		toml_open_container, close_container, put_sep, noop_lead, noop_after,
 		put_fast_key, put_member_key,
@@ -727,6 +727,29 @@ toml_put_null :: #force_inline proc "contextless" (p: [^]u8) -> [^]u8 {
 	return p
 }
 
+// Invariant: caller guarantees >= 32 writable bytes at `p`.
+@(private = "file")
+toml_put_f64 :: #force_inline proc "contextless" (p: [^]u8, f: f64) -> ([^]u8, bool) #no_bounds_check {
+	if n, ok := spell.put_f64(p, f); ok {
+		return p[n:], true
+	}
+	return toml_put_nonfinite(p, f), true
+}
+
+@(private = "file", cold)
+toml_put_nonfinite :: #force_no_inline proc "contextless" (p: [^]u8, f: f64) -> [^]u8 #no_bounds_check {
+	if f != f {
+		p[0], p[1], p[2] = 'n', 'a', 'n'
+		return p[3:]
+	}
+	if f < 0 {
+		p[0], p[1], p[2], p[3] = '-', 'i', 'n', 'f'
+		return p[4:]
+	}
+	p[0], p[1], p[2] = 'i', 'n', 'f'
+	return p[3:]
+}
+
 // Invariant: caller guarantees >= 64 writable bytes at `p`.
 @(private = "file")
 toml_put_rare :: #force_inline proc "contextless" (p: [^]u8, s: typed.Direct_Scalar) -> ([^]u8, bool) #no_bounds_check {
@@ -737,8 +760,11 @@ toml_put_rare :: #force_inline proc "contextless" (p: [^]u8, s: typed.Direct_Sca
 		}
 		return p[spell.put_u64(p, s.raw):], true
 	case .F32:
-		n, ok := spell.put_f32(p, transmute(f32)u32(s.raw))
-		return p[n:], ok
+		f := transmute(f32)u32(s.raw)
+		if n, ok := spell.put_f32(p, f); ok {
+			return p[n:], true
+		}
+		return toml_put_nonfinite(p, f64(f)), true
 	case .Time:
 		p[0] = '"'
 		intrinsics.mem_copy_non_overlapping(p[1:], raw_data(s.text), len(s.text))

@@ -7,6 +7,7 @@ import "core:mem"
 import "core:strings"
 import "core:sync"
 import "core:testing"
+import "stury:cbor"
 import "stury:dsv"
 import "stury:engine"
 import "stury:host"
@@ -17,6 +18,7 @@ import "stury:lib/ops/write"
 import "stury:lib/query"
 import "stury:testkit"
 import "stury:xml"
+import "stury:yaml"
 
 @(private = "file")
 Stateful_Eval_Ctx :: struct {
@@ -2380,5 +2382,78 @@ regression_dsv_1t_cond_infer_and_value_doc_facts :: proc(t: ^testing.T) {
 		testing.expect(t, jwerr == nil)
 		defer delete(j5_bytes)
 		testing.expectf(t, strings.contains(string(j5_bytes), "// hi"), "expected JSON5 comment, got %q", string(j5_bytes))
+	}
+}
+
+@(test)
+cbor_integer_key_map_overlay_to_entries_yaml_and_deterministic_cbor :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Right-aligned CBOR key decode for {"": 1, 65535: 2} through overlay (`to_entries` -> YAML and `.` -> CBOR deterministic).
+	src := []u8{0xa2, 0x60, 0x01, 0x19, 0xff, 0xff, 0x02}
+	cdoc, cerr := cbor.build(src, .Cbor)
+	testing.expect_value(t, cerr, nil)
+	defer cbor.destroy(&cdoc)
+
+	h: query.Heap
+	query.heap_init(&h, context.allocator)
+	defer query.heap_destroy(&h)
+
+	Cap_Val :: struct { v: query.Value }
+	cap_cb :: proc(data: rawptr, v: query.Value, hp: ^query.Heap) -> bool {
+		_ = hp
+		(^Cap_Val)(data).v = v
+		return true
+	}
+
+	// 1. `to_entries` over CBOR overlay -> YAML must emit key "65535" and value 2 (never NUL bytes).
+	{
+		prog, perr := jq.compile(`to_entries`)
+		testing.expect_value(t, len(perr), 0)
+		defer jq.destroy_program(prog)
+		r: jq.Run
+		jq.run_init(&r, prog, &h, nil)
+		defer jq.run_destroy(&r)
+
+		ov, _, os := query.overlay_from_doc(&h, cdoc, doc_owned = false)
+		testing.expect_value(t, os, query.Status.Ok)
+		cap_v: Cap_Val
+		testing.expect_value(t, jq.run_value(&r, ov, cap_cb, &cap_v), jq.Run_End.Done)
+		defer query.release(&h, cap_v.v)
+
+		mat, merr := engine.value_to_document(&h, cap_v.v, false, 0, nil, context.allocator)
+		testing.expect_value(t, merr, nil)
+		defer tape.destroy_document(&mat)
+		ybytes, _, ywerr := yaml.write(&mat, .Yaml_1_2, {indent = 2}, context.allocator)
+		testing.expect_value(t, ywerr, nil)
+		defer delete(ybytes)
+		ys := string(ybytes)
+		testing.expectf(t, !strings.contains_any(ys, "\x00"), "NUL corruption in YAML output: %q", ys)
+		testing.expectf(t, strings.contains(ys, "'65535'") && strings.contains(ys, "value: 2"), "unexpected YAML output: %q", ys)
+	}
+
+	// 2. Identity `.` over CBOR overlay -> `value_to_document` -> `cbor:deterministic` emits text key "65535" (`65 36 35 35 33 35`), never NULs.
+	{
+		prog, perr := jq.compile(`.`)
+		testing.expect_value(t, len(perr), 0)
+		defer jq.destroy_program(prog)
+		r: jq.Run
+		jq.run_init(&r, prog, &h, nil)
+		defer jq.run_destroy(&r)
+
+		ov, _, os := query.overlay_from_doc(&h, cdoc, doc_owned = false)
+		testing.expect_value(t, os, query.Status.Ok)
+		cap_v: Cap_Val
+		testing.expect_value(t, jq.run_value(&r, ov, cap_cb, &cap_v), jq.Run_End.Done)
+		defer query.release(&h, cap_v.v)
+
+		mat, merr := engine.value_to_document(&h, cap_v.v, false, 0, nil, context.allocator)
+		testing.expect_value(t, merr, nil)
+		defer tape.destroy_document(&mat)
+		cbytes, _, cwerr := cbor.write(&mat, .Deterministic, {}, context.allocator)
+		testing.expect_value(t, cwerr, nil)
+		defer delete(cbytes)
+		want := []u8{0xa2, 0x60, 0x01, 0x65, '6', '5', '5', '3', '5', 0x02}
+		testing.expectf(t, bytes.equal(cbytes, want), "got % x, want % x", cbytes, want)
+		testing.expect_value(t, cbor.validate(cbytes, .Deterministic), nil)
 	}
 }

@@ -204,5 +204,43 @@ cbor_edit_f16_subnormal_nested_sorted_upgrade_and_order :: proc(t: ^testing.T) {
 		edit.destroy_commit_result(&res2)
 		ex, is_ex := derr.(tape.Exceeded)
 		testing.expectf(t, is_ex && ex.kind == .Depth, "CBOR commit_document depth exceed expected, got %v", derr)
+
+		// `cbor.commit` itself must also honor `opts.budget` during validation (depth 4 > 3).
+		_, cerr_b := cbor.commit(&ov2, .Cbor, {budget = {depth = 3}}, alloc)
+		ex_b, is_ex_b := cerr_b.(tape.Exceeded)
+		testing.expectf(t, is_ex_b && ex_b.kind == .Depth, "CBOR commit depth exceed expected, got %v", cerr_b)
 	}
+}
+
+@(test)
+cbor_edit_integer_key_decode_and_materialize_no_uaf :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+	// CBOR map {"": 1, 65535: 2}: key 65535 decodes right-aligned into `buf[16:21]`.
+	src := []u8{0xa2, 0x60, 0x01, 0x19, 0xff, 0xff, 0x02}
+	doc, err := cbor.build(src, .Cbor, {}, alloc)
+	testing.expect_value(t, err, nil)
+	defer tape.destroy_document(&doc)
+
+	// Direct `edit.decode_node_text_tmp` must retain `buf` and return exact "65535" (never dangling/NULs).
+	tk, terr := edit.decode_node_text_tmp(&doc, 3, alloc)
+	testing.expect_value(t, terr, nil)
+	defer edit.free_tmp_text(tk, alloc)
+	testing.expect(t, tk.buf != nil)
+	testing.expect_value(t, tk.text, "65535")
+
+	// Overlay materialize & edit on the mixed-key CBOR map must preserve "65535" with zero ASan UAF.
+	ov: cbor.Overlay
+	testing.expect_value(t, cbor.edit_init(&ov, &doc, alloc), nil)
+	defer cbor.edit_destroy(&ov)
+	_, serr := edit.set_path(&ov, {tape.Name("")}, edit.val_int(9))
+	testing.expect_value(t, serr, nil)
+
+	mat, merr := edit.materialize_subtree(&ov, edit.NO_HANDLE, tape.ROOT, {}, alloc)
+	testing.expect_value(t, merr, nil)
+	defer tape.destroy_document(&mat)
+	vn, vp := tape.member(tape.Reader{doc = &mat}, tape.ROOT, "65535")
+	testing.expect_value(t, vp, tape.Presence.Found)
+	n, nok := tape.node_number(&mat, vn)
+	testing.expect(t, nok && n.kind == .Int && i64(n.bits) == 2)
 }
