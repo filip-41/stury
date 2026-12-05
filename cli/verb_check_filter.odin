@@ -13,70 +13,6 @@ import "stury:lib/schema/schema"
 
 // ---- `stury check --filter` ----
 
-@(private = "file")
-filter_error_code :: proc "contextless" (kind: engine.Filter_Error_Kind) -> string {
-	switch kind {
-	case .Unknown_Member:      return "unknown_property"
-	case .Wrong_Type:          return "wrong_type"
-	case .Index_Out_Of_Bounds: return "index_out_of_bounds"
-	}
-	return "filter_error"
-}
-
-@(private = "file")
-write_filter_problem_line :: proc(
-	osink: ^Out_Stream,
-	res: ^engine.Filter_Check_Result,
-	alloc: runtime.Allocator,
-) -> bool {
-	tt: engine.Write_Token_Tape
-	if engine.token_tape_start(&tt, false, 0, alloc) != nil { return false }
-	defer engine.token_tape_drop(&tt)
-
-	detail_buf: [64]u8
-	detail: string
-	if res.truncated {
-		detail = fmt.bprintf(detail_buf[:], "at least %d filter error%s", len(res.errors), "" if len(res.errors) == 1 else "s")
-	} else {
-		detail = fmt.bprintf(detail_buf[:], "%d filter error%s", len(res.errors), "" if len(res.errors) == 1 else "s")
-	}
-
-	ok := engine.token_tape_take(&tt, .Object, "") == nil &&
-		tt_kv(&tt, "type", .String, "about:blank") &&
-		tt_kv(&tt, "title", .String, "Invalid filter") &&
-		tt_kv(&tt, "status", .Number, "422") &&
-		tt_kv(&tt, "detail", .String, detail) &&
-		engine.token_tape_take(&tt, .Key, "errors") == nil &&
-		engine.token_tape_take(&tt, .Array, "") == nil
-
-	for fe in res.errors {
-		if !ok { break }
-		msg, merr := engine.check_filter_error_message(fe, alloc)
-		if merr != nil { return false }
-		ok = engine.token_tape_take(&tt, .Object, "") == nil &&
-			tt_kv(&tt, "path", .String, fe.path) &&
-			tt_kv(&tt, "code", .String, filter_error_code(fe.kind)) &&
-			tt_kv(&tt, "message", .String, msg)
-		if ok && fe.suggestion != "" {
-			ok = tt_kv(&tt, "suggestion", .String, fe.suggestion)
-		}
-		if ok {
-			ok = engine.token_tape_take(&tt, .Close, "") == nil
-		}
-		delete(msg, alloc)
-	}
-
-	ok = ok && engine.token_tape_take(&tt, .Close, "") == nil
-	if ok && res.truncated {
-		ok = tt_kv(&tt, "truncated", .True, "")
-	}
-	ok = ok && engine.token_tape_take(&tt, .Close, "") == nil
-	if !ok { return false }
-	doc, derr := engine.token_tape_document(&tt)
-	if derr != nil { return false }
-	return write_doc_line(osink, &doc, engine.spec_of_id(.Json), {}, alloc)
-}
-
 @(private)
 run_check_filter :: proc(
 	o: ^Options,
@@ -96,6 +32,11 @@ run_check_filter :: proc(
 		return EXIT_USAGE
 	}
 	defer if !fast_exit { schema.destroy(sc) }
+
+	bl, bl_base_dir, bl_existed, bl_mode, bl_ok := baseline_load_opts(o, stderr_w, alloc)
+	if !bl_ok { return EXIT_USAGE }
+	defer if bl_mode && !fast_exit { baseline_destroy(&bl) }
+	defer if bl_base_dir != "" && !fast_exit { delete(bl_base_dir, alloc) }
 
 	paths: []query.Demand_Path
 	perr: runtime.Allocator_Error
@@ -158,7 +99,7 @@ run_check_filter :: proc(
 		no_header  = o.dsv_in.no_header,
 		infer      = o.infer,
 		max_steps  = int(min(o.budget.steps, u64(max(int)))) if o.budget.steps > 0 else 0,
-		max_errors = o.max_errors,
+		max_errors = 0 if bl_mode else o.max_errors,
 	}
 
 	res, cerr := engine.check_filter_paths(paths, sc.description, fopts, alloc)
@@ -171,14 +112,42 @@ run_check_filter :: proc(
 		res.truncated = true
 	}
 
+	if is_ci_report(o.report) || bl_mode {
+		bguard: Locked_Allocator
+		balloc := locked_allocator_of(&bguard, alloc, o.budget.memory) if o.budget.memory > 0 else alloc
+		defer if o.budget.memory > 0 && !fast_exit { locked_allocator_destroy(&bguard) }
+
+		ci_rep: CI_Report
+		ci_report_init(&ci_rep, balloc, "stury check --filter", bl_base_dir)
+		defer if !fast_exit { ci_report_destroy(&ci_rep) }
+		file_path := ft if (o.from_file && ft != "-") else ""
+		_ = ci_report_add_target(&ci_rep, file_path, "<filter>")
+		if !res.valid && !ci_record_filter_errors(&ci_rep, file_path, res.errors, alloc) {
+			ci_rep.oom = true
+		}
+		osink: Out_Stream
+		out_stream_init(&osink, stdout_w, o.unbuffered, false, rctx_wrote_ptr(rctx))
+		if bl_mode {
+			return baseline_finish_check(o, &ci_rep, &bl, bl_existed, true, paths_truncated, EXIT_OK, &osink, stderr_w, alloc)
+		}
+		if ecode, eok := ci_report_finish_emit(&ci_rep, o.report, &osink, stderr_w, alloc); !eok { return ecode }
+		if !out_stream_flush(&osink) { return report_stdout_error(stderr_w, osink.io_err) }
+		return EXIT_OK if res.valid else EXIT_FALSY
+	}
+
 	if res.valid {
 		return EXIT_OK
 	}
 
 	if o.report == .Problem {
+		ci_rep: CI_Report
+		ci_report_init(&ci_rep, alloc)
+		defer ci_report_destroy(&ci_rep)
 		osink: Out_Stream
 		out_stream_init(&osink, stdout_w, o.unbuffered, false, rctx_wrote_ptr(rctx))
-		if !write_filter_problem_line(&osink, &res, alloc) || !out_stream_flush(&osink) {
+		if !ci_record_filter_errors(&ci_rep, "", res.errors, alloc) ||
+		   !emit_problem_object(&osink, "", ci_rep.findings[:], res.truncated, true, alloc) ||
+		   !out_stream_flush(&osink) {
 			if osink.failed { return report_stdout_error(stderr_w, osink.io_err) }
 			fmt.wprintln(stderr_w, "stury: error: out of memory")
 			return EXIT_RUNTIME

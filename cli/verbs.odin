@@ -6,6 +6,7 @@ import "core:fmt"
 import "core:io"
 import "core:os"
 import "core:path/filepath"
+import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
 import "stury:engine"
@@ -72,6 +73,61 @@ quarantine_close :: proc(qw: ^Quarantine_Writer, stderr_w: io.Writer) {
 @(private)
 tt_kv :: proc(tt: ^engine.Write_Token_Tape, k: string, kind: engine.Write_Token_Kind, v: string) -> bool {
 	return engine.token_tape_take(tt, .Key, k) == nil && engine.token_tape_take(tt, kind, v) == nil
+}
+
+@(private)
+tt_open :: proc(tt: ^engine.Write_Token_Tape, kind: engine.Write_Token_Kind) -> bool {
+	return engine.token_tape_take(tt, kind, "") == nil
+}
+
+@(private)
+tt_key_open :: proc(tt: ^engine.Write_Token_Tape, k: string, kind: engine.Write_Token_Kind) -> bool {
+	return engine.token_tape_take(tt, .Key, k) == nil && engine.token_tape_take(tt, kind, "") == nil
+}
+
+@(private)
+tt_close :: proc(tt: ^engine.Write_Token_Tape) -> bool {
+	return engine.token_tape_take(tt, .Close, "") == nil
+}
+
+@(private)
+tt_kv_safe :: proc(tt: ^engine.Write_Token_Tape, k, v: string, alloc: runtime.Allocator) -> bool {
+	s, owned := sanitize_utf8_text(transmute([]u8)v, alloc)
+	defer if owned { delete(s, alloc) }
+	return tt_kv(tt, k, .String, s)
+}
+
+@(private)
+tt_kv_int :: proc(tt: ^engine.Write_Token_Tape, k: string, v: int) -> bool {
+	num_buf: [24]u8
+	return tt_kv(tt, k, .Number, strconv.write_int(num_buf[:], i64(v), 10))
+}
+
+@(private)
+tt_finish_json :: proc(tt: ^engine.Write_Token_Tape, osink: ^Out_Stream, indent: u8, alloc: runtime.Allocator) -> bool {
+	doc, derr := engine.token_tape_document(tt)
+	if derr != nil { return false }
+	return write_doc_line(osink, &doc, engine.spec_of_id(.Json), {indent = indent}, alloc)
+}
+
+@(private)
+resolve_schema_error_msg :: proc(
+	e: model.Error_Entry,
+	entries: []engine.Check_Error,
+	idx: int,
+	redact_paths: []string,
+	alloc: runtime.Allocator,
+) -> string {
+	popts := model.Problem_Opts{redact_paths = redact_paths}
+	msg: string
+	if len(redact_paths) > 0 && pointer_matches_redact(e.pointer, redact_paths) {
+		msg, _ = model.entry_message(e, alloc, popts)
+	} else if idx < len(entries) {
+		msg, _ = schema.error_message(entries[idx], alloc)
+	} else {
+		msg, _ = model.entry_message(e, alloc, popts)
+	}
+	return msg
 }
 
 @(private)
@@ -468,7 +524,6 @@ quarantine_write_invalid :: proc(
 		return false
 	}
 	defer engine.token_tape_drop(&tt)
-	popts := model.Problem_Opts{redact_paths = redact_paths}
 	ok := engine.token_tape_take(&tt, .Object, "") == nil &&
 		tt_kv(&tt, "title", .String, "Invalid input") &&
 		tt_kv(&tt, "status", .Number, "422") &&
@@ -476,19 +531,12 @@ quarantine_write_invalid :: proc(
 		engine.token_tape_take(&tt, .Array, "") == nil
 	for e, idx in me {
 		if !ok { break }
-		msg: string
-		if len(redact_paths) > 0 && pointer_matches_redact(e.pointer, redact_paths) {
-			msg, _ = model.entry_message(e, alloc, popts)
-		} else if idx < len(entries) {
-			msg, _ = schema.error_message(entries[idx], alloc)
-		} else {
-			msg, _ = model.entry_message(e, alloc, popts)
-		}
-		ok = engine.token_tape_take(&tt, .Object, "") == nil &&
+		msg := resolve_schema_error_msg(e, entries, idx, redact_paths, alloc)
+		ok = tt_open(&tt, .Object) &&
 			tt_kv(&tt, "pointer", .String, e.pointer) &&
 			tt_kv(&tt, "code", .String, model.error_code(e.kind)) &&
 			tt_kv(&tt, "message", .String, msg) &&
-			engine.token_tape_take(&tt, .Close, "") == nil
+			tt_close(&tt)
 		delete(msg, alloc)
 	}
 	ok = ok &&
@@ -967,12 +1015,29 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 }
 
 @(private)
-commit_file_output :: proc(o: ^Options, path, display: string, orig, data: []u8, check_msg: string, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator, changed: ^bool = nil) -> int {
+commit_file_output :: proc(
+	o: ^Options,
+	path, display: string,
+	orig, data: []u8,
+	check_msg: string,
+	osink: ^Out_Stream,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+	changed: ^bool = nil,
+	ci_rep: ^CI_Report = nil,
+	ci_rule_id := "",
+	ci_rule_name := "",
+	is_binary := false,
+) -> int {
 	switch {
 	case o.check:
 		if !bytes.equal(data, orig) {
 			if changed != nil { changed^ = true }
-			fmt.wprintf(stderr_w, "stury: %s %s\n", display, check_msg)
+			if ci_rep != nil {
+				_ = ci_record_check_diff(ci_rep, ci_rule_id, ci_rule_name, path, display, check_msg, orig, data, is_binary, alloc)
+			} else {
+				fmt.wprintf(stderr_w, "stury: %s %s\n", display, check_msg)
+			}
 			return EXIT_FALSY
 		}
 	case o.in_place:
@@ -1002,9 +1067,14 @@ report_format_error :: proc(
 	place_off: u64 = 0,
 	to_sp: engine.Spec = nil,
 	ro: tape.Options = {},
+	ci_rep: ^CI_Report = nil,
 ) -> int {
 	switch err in ferr {
 	case tape.Error:
+		if ci_rep != nil {
+			_ = ci_record_tape_error(ci_rep, display, err, src, sp, place_src, place_off)
+			return EXIT_RUNTIME
+		}
 		return print_tape_error(stderr_w, display, err, src, sp, false, place_src, place_off)
 	case engine.Write_Error:
 		if ioe, is_io := err.(io.Error); is_io {
@@ -1021,7 +1091,19 @@ report_format_error :: proc(
 		if msg == "" {
 			msg = write_error_string_ctx(err, nil, to_sp, alloc)
 		}
-		fmt.wprintf(stderr_w, "stury: error (%s): %s\n", display, msg)
+		if ci_rep != nil {
+			_ = ci_report_push(ci_rep, {
+				code       = "fmt.error",
+				rule_name  = "Format write error",
+				level      = .Error,
+				file       = display,
+				detail_key = msg,
+				message    = msg,
+				exit_code  = EXIT_RUNTIME,
+			})
+		} else {
+			fmt.wprintf(stderr_w, "stury: error (%s): %s\n", display, msg)
+		}
 		delete(msg, alloc)
 		return EXIT_RUNTIME
 	}

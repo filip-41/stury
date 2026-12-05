@@ -234,6 +234,27 @@ fmt_docs_to_tabular :: proc(
 }
 
 @(private = "file")
+fmt_commit_output :: proc(
+	o: ^Options,
+	p, disp: string,
+	orig, formatted: []u8,
+	is_binary, diff_binary: bool,
+	osink: ^Out_Stream,
+	stderr_w: io.Writer,
+	alloc, diff_alloc: runtime.Allocator,
+	changed: ^bool,
+	ci_rep: ^CI_Report,
+) -> (code: int, open_err: bool, io_fatal: bool) {
+	if o.diff_preview && !write_unified_diff(osink, disp, orig, formatted, diff_binary, diff_alloc, o.budget.memory) {
+		if osink.failed { return EXIT_USAGE, false, true }
+		fmt.wprintln(stderr_w, "stury: error: out of memory")
+		return EXIT_RUNTIME, false, false
+	}
+	ccode := commit_file_output(o, p, disp, orig, formatted, "is not formatted", osink, stderr_w, alloc, changed, ci_rep, "fmt.unformatted", "File is not formatted", is_binary)
+	return ccode, false, ccode == EXIT_USAGE && osink.failed
+}
+
+@(private = "file")
 fmt_one_file :: proc(
 	o: ^Options,
 	sc: ^schema.Compiled,
@@ -247,18 +268,21 @@ fmt_one_file :: proc(
 	alloc: runtime.Allocator,
 	skip_release := false,
 	changed: ^bool = nil,
+	ci_rep: ^CI_Report = nil,
+	diff_alloc: runtime.Allocator = {},
 ) -> (code: int, open_err: bool, io_fatal: bool) {
 	if walk_report_unlisted(o, p, stderr_w) { return EXIT_OK, true, false }
 	disp := "<stdin>" if p == "-" else p
 	sp, fr := detect_file_spec(o, p)
 	e, _ := engine.entry_of_spec(sp)
-	v, rok := read_input_view(p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = e.binary)
+	v, rok := read_input_view_ci(ci_rep, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = e.binary)
 	if !rok { return EXIT_RUNTIME if v.data_err else EXIT_OK, !v.data_err, false }
 	defer if !skip_release { input_view_release(&v) }
 	src := v.data
 	ro := read_opts_of(o, sp, runner)
 	to_sp := o.to_spec if o.has_to else sp
 	to_e, _ := engine.entry_of_spec(to_sp)
+	dalloc := diff_alloc if diff_alloc.procedure != nil else alloc
 	want_compact_default := !o.indent_set && (o.to_framing == .Lines || (!o.has_to && fr == .Lines))
 	wopts := make_write_opts(o, to_sp, 0 if want_compact_default else o.indent)
 
@@ -271,31 +295,44 @@ fmt_one_file :: proc(
 		}
 	}
 
+	rec_err_w := io.Writer{} if ci_rep != nil else stderr_w
+
 	if !e.tabular && (eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated) {
 		// Validate all records against schema before writing anything (keeps `--in-place` untouched on failure).
 		if sc != nil {
-			vit, vok := rec_loop_open(src, sp, eff_fr, ro, false, disp, stderr_w, alloc)
-			if !vok { return EXIT_RUNTIME, false, false }
+			vit, vok := rec_loop_open(src, sp, eff_fr, ro, false, disp, rec_err_w, alloc)
+			if !vok {
+				if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, vit.open_err, src, sp) }
+				return EXIT_RUNTIME, false, false
+			}
 			defer rec_loop_close(&vit)
 			vworst := EXIT_OK
 			vrec_no := i64(0)
 			errs_shown := 0
 			max_errs_noted := false
 			for rec, rinfo, err in rec_loop_next(&vit) {
+				if ci_rep != nil && ci_rep.oom { return EXIT_RUNTIME, false, false }
 				vrec_no += 1
 				if err != nil {
-					_ = print_tape_error(stderr_w, disp, err, src, sp)
+					_ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp)
 					return EXIT_RUNTIME, false, false
 				}
-				rc := check_bytes_schema(o, sc, disp, rec, sp, vrec_no, nil, osink, stderr_w, alloc, src, rinfo.lo, &errs_shown, &max_errs_noted)
+				rc := check_bytes_schema(o, sc, disp, rec, sp, vrec_no, nil, osink, stderr_w, alloc, src, rinfo.lo, &errs_shown, &max_errs_noted, ci_rep = ci_rep)
+				if ci_rep != nil && ci_rep.oom { return EXIT_RUNTIME, false, false }
 				vworst = max(vworst, rc)
 			}
-			if vit.tail_err != nil { return EXIT_RUNTIME, false, false }
+			if vit.tail_err != nil {
+				if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, vit.tail_err, src, sp) }
+				return EXIT_RUNTIME, false, false
+			}
 			if vworst != EXIT_OK { return vworst, false, false }
 		}
 
-		it, ok := rec_loop_open(src, sp, eff_fr, ro, false, disp, stderr_w, alloc)
-		if !ok { return EXIT_RUNTIME, false, false }
+		it, ok := rec_loop_open(src, sp, eff_fr, ro, false, disp, rec_err_w, alloc)
+		if !ok {
+			if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.open_err, src, sp) }
+			return EXIT_RUNTIME, false, false
+		}
 		defer rec_loop_close(&it)
 
 		if o.to_render != .None || to_e.tabular {
@@ -309,16 +346,25 @@ fmt_one_file :: proc(
 				delete(docs)
 			}
 			for rec, rinfo, err in rec_loop_next(&it) {
-				if err != nil { _ = print_tape_error(stderr_w, disp, err, src, sp); return EXIT_RUNTIME, false, false }
+				if err != nil {
+					_ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp)
+					return EXIT_RUNTIME, false, false
+				}
 				d, berr := engine.build(rec, sp, ro, alloc)
-				if berr != nil { _ = print_tape_error(stderr_w, disp, berr, rec, sp, false, src, rinfo.lo); return EXIT_RUNTIME, false, false }
+				if berr != nil {
+					_ = report_tape_error(ci_rep, stderr_w, disp, berr, rec, sp, false, src, rinfo.lo)
+					return EXIT_RUNTIME, false, false
+				}
 				if _, aerr := append(&docs, d); aerr != nil {
 					tape.destroy_document(&d)
 					fmt.wprintln(stderr_w, "stury: error: out of memory")
 					return EXIT_RUNTIME, false, false
 				}
 			}
-			if it.tail_err != nil { return EXIT_RUNTIME, false, false }
+			if it.tail_err != nil {
+				if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.tail_err, src, sp) }
+				return EXIT_RUNTIME, false, false
+			}
 			wtxt: []u8
 			werr: engine.Write_Error
 			if to_e.tabular {
@@ -334,16 +380,15 @@ fmt_one_file :: proc(
 				}
 			}
 			if werr != nil {
-				fcode := report_format_error(werr, disp, src, sp, osink, stderr_w, alloc, to_sp = to_sp, ro = ro)
+				fcode := report_format_error(werr, disp, src, sp, osink, stderr_w, alloc, to_sp = to_sp, ro = ro, ci_rep = ci_rep)
 				return fcode, false, fcode == EXIT_USAGE
 			}
 			defer delete(wtxt, alloc)
-			ccode := commit_file_output(o, p, disp, src, wtxt, "is not formatted", osink, stderr_w, alloc, changed)
-			return ccode, false, ccode == EXIT_USAGE && osink.failed
+			return fmt_commit_output(o, p, disp, src, wtxt, e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep)
 		}
 
-		// Stream directly to stdout when not `--check`/`--in-place`, so partial output flushes before a later parse error (`cli.tsv:2003, 2005`).
-		stream_direct := !o.check && !o.in_place
+		// Stream directly to stdout when not `--check`/`--in-place`/`--diff`, so partial output flushes before a later parse error (`cli.tsv:2003, 2005`).
+		stream_direct := !o.check && !o.in_place && !o.diff_preview
 		fb_buf: bytes.Buffer
 		if !stream_direct { bytes.buffer_init_allocator(&fb_buf, 0, len(src), alloc) }
 		defer if !stream_direct { bytes.buffer_destroy(&fb_buf) }
@@ -353,7 +398,7 @@ fmt_one_file :: proc(
 		for rec, rinfo, err in rec_loop_next(&it) {
 			if err != nil {
 				if stream_direct { _ = out_stream_flush(osink) }
-				_ = print_tape_error(stderr_w, disp, err, src, sp)
+				_ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp)
 				return EXIT_RUNTIME, false, false
 			}
 			if to_one_doc && docs_written^ >= 1 {
@@ -380,7 +425,7 @@ fmt_one_file :: proc(
 			before_bytes := osink.total_written if stream_direct else u64(bytes.buffer_length(&fb_buf))
 			dr, ferr := format_single_doc_to(dst_w, o, sc, rec, sp, to_sp, ro, wopts, alloc)
 			if ferr != nil {
-				fcode := report_format_error(ferr, disp, rec, sp, osink, stderr_w, alloc, src, rinfo.lo, to_sp = to_sp, ro = ro)
+				fcode := report_format_error(ferr, disp, rec, sp, osink, stderr_w, alloc, src, rinfo.lo, to_sp = to_sp, ro = ro, ci_rep = ci_rep)
 				return fcode if stream_direct else EXIT_RUNTIME, false, stream_direct && fcode == EXIT_USAGE
 			}
 			dropped += dr
@@ -400,16 +445,16 @@ fmt_one_file :: proc(
 		}
 		if it.tail_err != nil {
 			if stream_direct { _ = out_stream_flush(osink) }
+			if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.tail_err, src, sp) }
 			return EXIT_RUNTIME, false, false
 		}
 		if o.diff_facts && dropped != {} { write_dropped_facts_note(stderr_w, disp, dropped) }
 		if stream_direct { return EXIT_OK, false, false }
-		ccode := commit_file_output(o, p, disp, src, bytes.buffer_to_bytes(&fb_buf), "is not formatted", osink, stderr_w, alloc, changed)
-		return ccode, false, ccode == EXIT_USAGE && osink.failed
+		return fmt_commit_output(o, p, disp, src, bytes.buffer_to_bytes(&fb_buf), e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep)
 	}
 
 	if sc != nil {
-		if chk := check_bytes_schema(o, sc, disp, src, sp, 1, nil, osink, stderr_w, alloc); chk != EXIT_OK {
+		if chk := check_bytes_schema(o, sc, disp, src, sp, 1, nil, osink, stderr_w, alloc, ci_rep = ci_rep); chk != EXIT_OK {
 			return chk, false, false
 		}
 	}
@@ -419,7 +464,7 @@ fmt_one_file :: proc(
 		return EXIT_RUNTIME, false, false
 	}
 
-	stream_direct := !o.check && !o.in_place
+	stream_direct := !o.check && !o.in_place && !o.diff_preview
 	buf: bytes.Buffer
 	if !stream_direct { bytes.buffer_init_allocator(&buf, 0, len(src), alloc) }
 	defer if !stream_direct { bytes.buffer_destroy(&buf) }
@@ -427,7 +472,7 @@ fmt_one_file :: proc(
 	before_bytes := osink.total_written if stream_direct else u64(0)
 	dropped, ferr := format_single_doc_to(dst_w, o, sc, src, sp, to_sp, ro, wopts, alloc)
 	if ferr != nil {
-		fcode := report_format_error(ferr, disp, src, sp, osink, stderr_w, alloc, to_sp = to_sp, ro = ro)
+		fcode := report_format_error(ferr, disp, src, sp, osink, stderr_w, alloc, to_sp = to_sp, ro = ro, ci_rep = ci_rep)
 		return fcode, false, fcode == EXIT_USAGE
 	}
 	after_bytes := osink.total_written if stream_direct else u64(bytes.buffer_length(&buf))
@@ -441,8 +486,7 @@ fmt_one_file :: proc(
 	if o.diff_facts && dropped != {} { write_dropped_facts_note(stderr_w, disp, dropped) }
 	docs_written^ += 1
 	if stream_direct { return EXIT_OK, false, false }
-	ccode := commit_file_output(o, p, disp, src, bytes.buffer_to_bytes(&buf), "is not formatted", osink, stderr_w, alloc, changed)
-	return ccode, false, ccode == EXIT_USAGE && osink.failed
+	return fmt_commit_output(o, p, disp, src, bytes.buffer_to_bytes(&buf), e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep)
 }
 
 run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io.Writer, runner: ^tape.Runner, alloc: runtime.Allocator, rctx: ^Run_Ctx = nil) -> int {
@@ -457,11 +501,21 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 	defer if !fast_exit { schema.destroy(sc) }
 
 	to_one_doc := false
-	if o.has_to && !o.in_place && !o.check && o.to_render == .None {
+	if o.has_to && !o.in_place && !o.check && !o.diff_preview && o.to_render == .None {
 		if te, ok := engine.entry_of_spec(o.to_spec); ok && (te.family == .Toml || te.family == .Xml || te.family == .Html) {
 			to_one_doc = true
 		}
 	}
+
+	bguard: Locked_Allocator
+	balloc := locked_allocator_of(&bguard, alloc, o.budget.memory) if o.budget.memory > 0 else alloc
+	defer if o.budget.memory > 0 && !fast_exit { locked_allocator_destroy(&bguard) }
+
+	use_ci := o.check && is_ci_report(o.report)
+	ci_rep: CI_Report
+	if use_ci { ci_report_init(&ci_rep, balloc, "stury fmt --check") }
+	defer if use_ci && !fast_exit { ci_report_destroy(&ci_rep) }
+	ci_ptr := &ci_rep if use_ci else nil
 
 	osink: Out_Stream
 	out_stream_init(&osink, stdout_w, o.unbuffered, false, rctx_wrote_ptr(rctx))
@@ -480,11 +534,16 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 	docs_written, changed_count := 0, 0
 
 	for p, pidx in paths {
+		if ci_ptr != nil && ci_ptr.oom { break }
 		file_changed := false
-		code, oerr, io_fatal := fmt_one_file(o, sc, p, stdin_override, target_osink, stderr_w, runner, to_one_doc, &docs_written, alloc, fast_exit && pidx == len(paths) - 1, &file_changed)
+		code, oerr, io_fatal := fmt_one_file(o, sc, p, stdin_override, target_osink, stderr_w, runner, to_one_doc, &docs_written, alloc, fast_exit && pidx == len(paths) - 1, &file_changed, ci_ptr, balloc)
 		if io_fatal { return report_stdout_error(stderr_w, target_osink.io_err) }
 		if file_changed { changed_count += 1 }
 		if oerr { has_open_err = true; continue }
+		if ci_ptr != nil {
+			_ = ci_report_add_target(ci_ptr, p, "<stdin>")
+			if ci_ptr.oom { break }
+		}
 		worst = max(worst, code)
 		if to_one_doc && code != EXIT_OK { break }
 	}
@@ -496,8 +555,11 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 			}
 		}
 	}
+	if use_ci && !has_open_err {
+		if ecode, eok := ci_report_finish_emit(&ci_rep, o.report, &osink, stderr_w, alloc); !eok { return ecode }
+	}
 	if !out_stream_flush(&osink) { return report_stdout_error(stderr_w, osink.io_err) }
-	if (o.check || o.in_place) && len(paths) > 1 && stderr_w.procedure != nil {
+	if !use_ci && (o.check || o.in_place) && len(paths) > 1 && stderr_w.procedure != nil {
 		fmt.wprintf(stderr_w, "stury: %d of %d files %s\n", changed_count, len(paths), "would change" if o.check else "changed")
 	}
 	return EXIT_USAGE if has_open_err else worst
@@ -538,6 +600,23 @@ edit_eval_ctx_destroy :: proc(ev: ^Edit_Eval_Ctx) {
 }
 
 @(private = "file")
+edit_fail_msg :: proc(ci_rep: ^CI_Report, stderr_w: io.Writer, display, prefix, msg: string) {
+	if ci_rep != nil {
+		_ = ci_report_push(ci_rep, {
+			code       = "edit.error",
+			rule_name  = "Edit execution error",
+			level      = .Error,
+			file       = display,
+			detail_key = msg,
+			message    = msg,
+			exit_code  = EXIT_RUNTIME,
+		})
+	} else {
+		fmt.wprintf(stderr_w, "%s (%s): %s\n", prefix, display, msg)
+	}
+}
+
+@(private = "file")
 edit_run_doc :: proc(
 	o: ^Options,
 	sh: ^Shared_Query_State,
@@ -551,6 +630,7 @@ edit_run_doc :: proc(
 	alloc: runtime.Allocator,
 	place_src: []u8 = nil,
 	place_off: u64 = 0,
+	ci_rep: ^CI_Report = nil,
 ) -> (parts: [dynamic][]u8, last_falsy, halted: bool, code: int) {
 	parts_err: runtime.Allocator_Error
 	parts, parts_err = make([dynamic][]u8, alloc)
@@ -566,7 +646,7 @@ edit_run_doc :: proc(
 
 	doc, berr := engine.build(src, sp, ro, alloc)
 	if berr != nil {
-		_ = print_tape_error(stderr_w, display, berr, src, sp, false, place_src, place_off)
+		_ = report_tape_error(ci_rep, stderr_w, display, berr, src, sp, false, place_src, place_off)
 		return parts, false, false, EXIT_RUNTIME
 	}
 	ev: Edit_Eval_Ctx
@@ -588,16 +668,18 @@ edit_run_doc :: proc(
 		for v in outs { query.release(&ev.h, v) }
 		delete(outs)
 	}
-	if hlt, ec := edit_run_jq_on_value(o, sh, &ev.h, ev.globs, &worker.hooks, inp, display, stderr_w, &outs, alloc); hlt || ec != EXIT_OK {
+	if hlt, ec := edit_run_jq_on_value(o, sh, &ev.h, ev.globs, &worker.hooks, inp, display, stderr_w, &outs, alloc, ci_rep); hlt || ec != EXIT_OK {
 		return parts, false, hlt, ec
 	}
 	if single_doc {
 		if len(outs) == 0 {
-			fmt.wprintf(stderr_w, "stury: edit (%s): filter produced no output\n", display)
+			edit_fail_msg(ci_rep, stderr_w, display, "stury: edit", "filter produced no output")
 			return parts, false, false, EXIT_RUNTIME
 		}
 		if len(outs) > 1 {
-			fmt.wprintf(stderr_w, "stury: edit (%s): filter must emit 1 output, got %d\n", display, len(outs))
+			msg := fmt.aprintf("filter must emit 1 output, got %d", len(outs), allocator = alloc)
+			edit_fail_msg(ci_rep, stderr_w, display, "stury: edit", msg)
+			delete(msg, alloc)
 			return parts, false, false, EXIT_RUNTIME
 		}
 	}
@@ -611,7 +693,7 @@ edit_run_doc :: proc(
 			if cerr != nil {
 				engine.destroy_commit_result(&cres)
 				msg := edit_error_text(cerr, alloc)
-				fmt.wprintf(stderr_w, "stury: edit refused (%s): %s\n", display, msg)
+				edit_fail_msg(ci_rep, stderr_w, display, "stury: edit refused", msg)
 				delete(msg, alloc)
 				return parts, false, false, EXIT_RUNTIME
 			}
@@ -637,7 +719,7 @@ edit_run_doc :: proc(
 			ok, emsg := write_value_as_format(&ev.h, v, sp, wopts, &buf, {}, int(o.budget.depth), alloc)
 			if !ok {
 				delete(buf)
-				fmt.wprintf(stderr_w, "stury: edit (%s): %s\n", display, emsg)
+				edit_fail_msg(ci_rep, stderr_w, display, "stury: edit", emsg)
 				delete(emsg, alloc)
 				return parts, false, false, EXIT_RUNTIME
 			}
@@ -707,6 +789,7 @@ edit_run_jq_on_value :: proc(
 	stderr_w: io.Writer,
 	out_vals: ^[dynamic]query.Value,
 	alloc: runtime.Allocator,
+	ci_rep: ^CI_Report = nil,
 ) -> (halted: bool, code: int) {
 	jrun: jq.Run
 	jq.run_init(&jrun, sh.main_prog, h, globs, hooks, steps = int(o.budget.steps), keep_origins = true)
@@ -739,7 +822,19 @@ edit_run_jq_on_value :: proc(
 		e := query.take_error(h)
 		msg := jq.error_message(h, &e, alloc)
 		query.destroy_error(h, &e)
-		fmt.wprintf(stderr_w, "jq: error (at %s): %s\n", display, msg)
+		if ci_rep != nil {
+			_ = ci_report_push(ci_rep, {
+				code       = "edit.error",
+				rule_name  = "Edit execution error",
+				level      = .Error,
+				file       = display,
+				detail_key = msg,
+				message    = msg,
+				exit_code  = EXIT_RUNTIME,
+			})
+		} else {
+			fmt.wprintf(stderr_w, "jq: error (at %s): %s\n", display, msg)
+		}
 		delete(msg, alloc)
 		return false, EXIT_RUNTIME
 	}
@@ -770,6 +865,7 @@ edit_raw_file :: proc(
 	stderr_w: io.Writer,
 	any_out, last_falsy: ^bool,
 	alloc: runtime.Allocator,
+	ci_rep: ^CI_Report = nil,
 ) -> (edited: []u8, halted: bool, code: int) {
 	ev: Edit_Eval_Ctx
 	if !edit_eval_ctx_init(&ev, o, sh, worker, disp, alloc) { return nil, false, EXIT_RUNTIME }
@@ -788,15 +884,19 @@ edit_raw_file :: proc(
 			for v in vals { query.release(&ev.h, v) }
 			delete(vals)
 		}
-		hlt, ec := edit_run_jq_on_value(o, sh, &ev.h, ev.globs, &worker.hooks, sv, disp, stderr_w, &vals, alloc)
+		hlt, ec := edit_run_jq_on_value(o, sh, &ev.h, ev.globs, &worker.hooks, sv, disp, stderr_w, &vals, alloc, ci_rep)
 		if hlt || ec != EXIT_OK { return nil, hlt, ec }
 		if len(vals) != 1 {
-			fmt.wprintf(stderr_w, "stury: edit (%s): filter must emit 1 output, got %d\n", disp, len(vals))
+			msg := fmt.aprintf("filter must emit 1 output, got %d", len(vals), allocator = alloc)
+			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", msg)
+			delete(msg, alloc)
 			return nil, false, EXIT_RUNTIME
 		}
 		v := vals[0]
 		if query.type_of(v) != .String {
-			fmt.wprintf(stderr_w, "stury: edit (%s): -R edit expects string output, got %s\n", disp, edit_val_type_name(query.type_of(v)))
+			msg := fmt.aprintf("-R edit expects string output, got %s", edit_val_type_name(query.type_of(v)), allocator = alloc)
+			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", msg)
+			delete(msg, alloc)
 			return nil, false, EXIT_RUNTIME
 		}
 		any_out^, last_falsy^ = true, false
@@ -818,7 +918,7 @@ edit_raw_file :: proc(
 		sv, sst := query.text_value(&ev.h, line_str)
 		if sst != .Ok { return nil, false, EXIT_RUNTIME }
 		vals := make([dynamic]query.Value, alloc)
-		hlt, ec := edit_run_jq_on_value(o, sh, &ev.h, ev.globs, &worker.hooks, sv, disp, stderr_w, &vals, alloc)
+		hlt, ec := edit_run_jq_on_value(o, sh, &ev.h, ev.globs, &worker.hooks, sv, disp, stderr_w, &vals, alloc, ci_rep)
 		query.release(&ev.h, sv)
 		if hlt || ec != EXIT_OK {
 			for v in vals { query.release(&ev.h, v) }
@@ -830,7 +930,9 @@ edit_raw_file :: proc(
 			if vt != .String {
 				for rem in vals { query.release(&ev.h, rem) }
 				delete(vals)
-				fmt.wprintf(stderr_w, "stury: edit (%s): -R edit expects string output, got %s\n", disp, edit_val_type_name(vt))
+				msg := fmt.aprintf("-R edit expects string output, got %s", edit_val_type_name(vt), allocator = alloc)
+				edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", msg)
+				delete(msg, alloc)
 				return nil, false, EXIT_RUNTIME
 			}
 			any_out^, last_falsy^ = true, false
@@ -860,10 +962,11 @@ edit_tabular_file :: proc(
 	stderr_w: io.Writer,
 	any_out, last_falsy: ^bool,
 	alloc: runtime.Allocator,
+	ci_rep: ^CI_Report = nil,
 ) -> (edited: []u8, halted: bool, code: int) {
 	doc, berr := engine.build(src, sp, ro, alloc)
 	if berr != nil {
-		_ = print_tape_error(stderr_w, disp, berr, src, sp)
+		_ = report_tape_error(ci_rep, stderr_w, disp, berr, src, sp)
 		return nil, false, EXIT_RUNTIME
 	}
 	ev: Edit_Eval_Ctx
@@ -896,16 +999,20 @@ edit_tabular_file :: proc(
 			delete(vals)
 		}
 		_ = query.retain(doc_inp)
-		hlt, ec := edit_run_jq_on_value(o, sh, h, globs, &worker.hooks, doc_inp, disp, stderr_w, &vals, alloc)
+		hlt, ec := edit_run_jq_on_value(o, sh, h, globs, &worker.hooks, doc_inp, disp, stderr_w, &vals, alloc, ci_rep)
 		if hlt || ec != EXIT_OK { return nil, hlt, ec }
 		if len(vals) != 1 {
-			fmt.wprintf(stderr_w, "stury: edit (%s): filter must emit 1 output, got %d\n", disp, len(vals))
+			msg := fmt.aprintf("filter must emit 1 output, got %d", len(vals), allocator = alloc)
+			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", msg)
+			delete(msg, alloc)
 			return nil, false, EXIT_RUNTIME
 		}
 		v := vals[0]
 		vt := query.type_of(v)
 		if vt != .Array {
-			fmt.wprintf(stderr_w, "stury: error: %s: under -s each output is an array of records, not %s\n", disp, edit_val_type_name(vt))
+			msg := fmt.aprintf("under -s each output is an array of records, not %s", edit_val_type_name(vt), allocator = alloc)
+			edit_fail_msg(ci_rep, stderr_w, disp, "stury: error", msg)
+			delete(msg, alloc)
 			return nil, false, EXIT_RUNTIME
 		}
 		any_out^, last_falsy^ = true, false
@@ -962,7 +1069,7 @@ edit_tabular_file :: proc(
 			rv := query.retain(in_rows[rc.idx])
 			rc.idx += 1
 			vals := make([dynamic]query.Value, alloc)
-			hlt, ec := edit_run_jq_on_value(o, sh, h, globs, &row_hooks, rv, disp, stderr_w, &vals, alloc)
+			hlt, ec := edit_run_jq_on_value(o, sh, h, globs, &row_hooks, rv, disp, stderr_w, &vals, alloc, ci_rep)
 			if hlt || ec != EXIT_OK {
 				for v in vals { query.release(h, v) }
 				delete(vals)
@@ -987,7 +1094,7 @@ edit_tabular_file :: proc(
 	if cerr != nil {
 		engine.destroy_commit_result(&cres)
 		msg := edit_error_text(cerr, alloc)
-		fmt.wprintf(stderr_w, "stury: edit refused (%s): %s\n", disp, msg)
+		edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit refused", msg)
 		delete(msg, alloc)
 		return nil, false, EXIT_RUNTIME
 	}
@@ -1013,6 +1120,7 @@ edit_slurp_records :: proc(
 	stderr_w: io.Writer,
 	any_out, last_falsy: ^bool,
 	alloc: runtime.Allocator,
+	ci_rep: ^CI_Report = nil,
 ) -> (edited: []u8, halted: bool, code: int) {
 	ev: Edit_Eval_Ctx
 	if !edit_eval_ctx_init(&ev, o, sh, worker, disp, alloc) { return nil, false, EXIT_RUNTIME }
@@ -1029,25 +1137,31 @@ edit_slurp_records :: proc(
 		eff_fr = .Concatenated
 	}
 	if eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated {
-		it, ok := rec_loop_open(src, sp, eff_fr, ro, false, disp, stderr_w, alloc)
-		if !ok { return nil, false, EXIT_RUNTIME }
+		it, ok := rec_loop_open(src, sp, eff_fr, ro, false, disp, io.Writer{} if ci_rep != nil else stderr_w, alloc)
+		if !ok {
+			if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.open_err, src, sp) }
+			return nil, false, EXIT_RUNTIME
+		}
 		defer rec_loop_close(&it)
 		for rec, rinfo, err in rec_loop_next(&it) {
-			if err != nil { _ = print_tape_error(stderr_w, disp, err, src, sp); return nil, false, EXIT_RUNTIME }
+			if err != nil { _ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp); return nil, false, EXIT_RUNTIME }
 			rec_copy := slice.clone(rec, alloc)
 			dv, berr, bok := build_doc_val(h, rec_copy, sp, ro, alloc, owns_src = true)
 			if berr != nil || !bok {
 				delete(rec_copy, alloc)
-				if berr != nil { _ = print_tape_error(stderr_w, disp, berr, rec, sp, false, src, rinfo.lo) }
+				if berr != nil { _ = report_tape_error(ci_rep, stderr_w, disp, berr, rec, sp, false, src, rinfo.lo) }
 				return nil, false, EXIT_RUNTIME
 			}
 			_ = query.append_owned(h, &arr, dv)
 		}
-		if it.tail_err != nil { return nil, false, EXIT_RUNTIME }
+		if it.tail_err != nil {
+			if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.tail_err, src, sp) }
+			return nil, false, EXIT_RUNTIME
+		}
 	} else {
 		dv, berr, bok := build_doc_val(h, src, sp, ro, alloc)
 		if berr != nil || !bok {
-			if berr != nil { _ = print_tape_error(stderr_w, disp, berr, src, sp) }
+			if berr != nil { _ = report_tape_error(ci_rep, stderr_w, disp, berr, src, sp) }
 			return nil, false, EXIT_RUNTIME
 		}
 		_ = query.append_owned(h, &arr, dv)
@@ -1058,16 +1172,20 @@ edit_slurp_records :: proc(
 		for v in vals { query.release(h, v) }
 		delete(vals)
 	}
-	hlt, ec := edit_run_jq_on_value(o, sh, h, ev.globs, &worker.hooks, arr, disp, stderr_w, &vals, alloc)
+	hlt, ec := edit_run_jq_on_value(o, sh, h, ev.globs, &worker.hooks, arr, disp, stderr_w, &vals, alloc, ci_rep)
 	if hlt || ec != EXIT_OK { return nil, hlt, ec }
 	if len(vals) != 1 {
-		fmt.wprintf(stderr_w, "stury: edit (%s): filter must emit 1 output, got %d\n", disp, len(vals))
+		msg := fmt.aprintf("filter must emit 1 output, got %d", len(vals), allocator = alloc)
+		edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", msg)
+		delete(msg, alloc)
 		return nil, false, EXIT_RUNTIME
 	}
 	v := vals[0]
 	vt := query.type_of(v)
 	if vt != .Array {
-		fmt.wprintf(stderr_w, "stury: error: %s: under -s each output is an array of records, not %s\n", disp, edit_val_type_name(vt))
+		msg := fmt.aprintf("under -s each output is an array of records, not %s", edit_val_type_name(vt), allocator = alloc)
+		edit_fail_msg(ci_rep, stderr_w, disp, "stury: error", msg)
+		delete(msg, alloc)
 		return nil, false, EXIT_RUNTIME
 	}
 	any_out^, last_falsy^ = true, false
@@ -1092,7 +1210,7 @@ edit_slurp_records :: proc(
 			query.release(h, elem)
 			if !ok {
 				delete(buf)
-				fmt.wprintf(stderr_w, "stury: edit (%s): %s\n", disp, emsg)
+				edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", emsg)
 				delete(emsg, alloc)
 				return nil, false, EXIT_RUNTIME
 			}
@@ -1122,12 +1240,13 @@ edit_one_file :: proc(
 	alloc: runtime.Allocator,
 	skip_release := false,
 	changed: ^bool = nil,
+	ci_rep: ^CI_Report = nil,
 ) -> (code: int, open_err, halted, io_fatal: bool) {
 	if walk_report_unlisted(o, p, stderr_w) { return EXIT_OK, true, false, false }
 	disp := "<stdin>" if p == "-" else p
 	sp, fr := detect_file_spec(o, p)
 	e, _ := engine.entry_of_spec(sp)
-	v, rok := read_input_view(p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = e.binary)
+	v, rok := read_input_view_ci(ci_rep, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = e.binary)
 	if !rok { return EXIT_RUNTIME if v.data_err else EXIT_OK, !v.data_err, false, false }
 	defer if !skip_release { input_view_release(&v) }
 	src := v.data
@@ -1141,11 +1260,11 @@ edit_one_file :: proc(
 		hlt: bool
 		ec: int
 		if o.raw_input {
-			ed, hlt, ec = edit_raw_file(o, sh, worker, src, disp, stderr_w, any_out, last_falsy, alloc)
+			ed, hlt, ec = edit_raw_file(o, sh, worker, src, disp, stderr_w, any_out, last_falsy, alloc, ci_rep)
 		} else if e.tabular {
-			ed, hlt, ec = edit_tabular_file(o, sh, worker, src, sp, ro, disp, stderr_w, any_out, last_falsy, alloc)
+			ed, hlt, ec = edit_tabular_file(o, sh, worker, src, sp, ro, disp, stderr_w, any_out, last_falsy, alloc, ci_rep)
 		} else {
-			ed, hlt, ec = edit_slurp_records(o, sh, worker, src, sp, fr, ro, disp, stderr_w, any_out, last_falsy, alloc)
+			ed, hlt, ec = edit_slurp_records(o, sh, worker, src, sp, fr, ro, disp, stderr_w, any_out, last_falsy, alloc, ci_rep)
 		}
 		if hlt { return ec, false, true, false }
 		if ec != EXIT_OK { return ec, false, false, false }
@@ -1160,11 +1279,14 @@ edit_one_file :: proc(
 			for pt in outs { delete(pt.bytes, alloc) }
 			delete(outs)
 		}
-		it, ok := rec_loop_open(src, sp, fr, ro, false, disp, stderr_w, alloc)
-		if !ok { return EXIT_RUNTIME, false, false, false }
+		it, ok := rec_loop_open(src, sp, fr, ro, false, disp, io.Writer{} if ci_rep != nil else stderr_w, alloc)
+		if !ok {
+			if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.open_err, src, sp) }
+			return EXIT_RUNTIME, false, false, false
+		}
 		defer rec_loop_close(&it)
 		for rec, rinfo, err in rec_loop_next(&it) {
-			if err != nil { _ = print_tape_error(stderr_w, disp, err, src, sp); return EXIT_RUNTIME, false, false, false }
+			if err != nil { _ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp); return EXIT_RUNTIME, false, false, false }
 			end_pos := rinfo.hi
 			for fr == .Seq && end_pos > rinfo.lo && (src[end_pos - 1] == ' ' || src[end_pos - 1] == '\t' || src[end_pos - 1] == '\r' || src[end_pos - 1] == '\n') {
 				end_pos -= 1
@@ -1176,7 +1298,10 @@ edit_one_file :: proc(
 			rec_trimmed := src[rinfo.lo:end_pos] if fr == .Seq else rec
 			append(&rec_slices, rec_trimmed)
 		}
-		if it.tail_err != nil { return EXIT_RUNTIME, false, false, false }
+		if it.tail_err != nil {
+			if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.tail_err, src, sp) }
+			return EXIT_RUNTIME, false, false, false
+		}
 
 		use_inputs := .Inputs in sh.serial_flags
 		Rec_Cursor :: struct {
@@ -1188,9 +1313,10 @@ edit_one_file :: proc(
 			disp:    string,
 			src:     []u8,
 			stderr:  io.Writer,
+			ci_rep:  ^CI_Report,
 			alloc:   runtime.Allocator,
 		}
-		rc := Rec_Cursor{recs = rec_slices[:], spans = spans[:], idx = 0, sp = sp, ro = ro, disp = disp, src = src, stderr = stderr_w, alloc = alloc}
+		rc := Rec_Cursor{recs = rec_slices[:], spans = spans[:], idx = 0, sp = sp, ro = ro, disp = disp, src = src, stderr = stderr_w, ci_rep = ci_rep, alloc = alloc}
 		saved_hooks := worker.hooks
 		if use_inputs {
 			worker.hooks.data = &rc
@@ -1204,7 +1330,7 @@ edit_one_file :: proc(
 				dv, berr, bok := build_doc_val(hp, rcopy, c.sp, c.ro, c.alloc, owns_src = true)
 				if berr != nil || !bok {
 					delete(rcopy, c.alloc)
-					if berr != nil { _ = print_tape_error(c.stderr, c.disp, berr, r, c.sp, false, c.src, s.lo) }
+					if berr != nil { _ = report_tape_error(c.ci_rep, c.stderr, c.disp, berr, r, c.sp, false, c.src, s.lo) }
 					return query.NULL, true, .Error
 				}
 				return dv, true, .Ok
@@ -1217,7 +1343,7 @@ edit_one_file :: proc(
 			rec := rec_slices[span_idx]
 			rlo := spans[span_idx].lo
 			rc.idx += 1
-			parts, lf, hlt, ec := edit_run_doc(o, sh, worker, rec, sp, ro, false, disp, stderr_w, alloc, src, rlo)
+			parts, lf, hlt, ec := edit_run_doc(o, sh, worker, rec, sp, ro, false, disp, stderr_w, alloc, src, rlo, ci_rep)
 			defer delete(parts)
 			if hlt { return ec, false, true, false }
 			if ec != EXIT_OK { return EXIT_RUNTIME, false, false, false }
@@ -1240,19 +1366,25 @@ edit_one_file :: proc(
 		// Support multi-doc YAML (`---`) and multi-item CBOR/Msgpack in `edit`.
 		recs := make([dynamic]Edit_Span, alloc)
 		defer delete(recs)
-		it, ok := rec_loop_open(src, sp, .Concatenated, ro, false, disp, stderr_w, alloc)
-		if !ok { return EXIT_RUNTIME, false, false, false }
+		it, ok := rec_loop_open(src, sp, .Concatenated, ro, false, disp, io.Writer{} if ci_rep != nil else stderr_w, alloc)
+		if !ok {
+			if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.open_err, src, sp) }
+			return EXIT_RUNTIME, false, false, false
+		}
 		for _, rinfo, err in rec_loop_next(&it) {
 			if err != nil {
 				rec_loop_close(&it)
-				_ = print_tape_error(stderr_w, disp, err, src, sp)
+				_ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp)
 				return EXIT_RUNTIME, false, false, false
 			}
 			append(&recs, Edit_Span{lo = rinfo.lo, end = rinfo.hi})
 		}
 		tail_err := it.tail_err
 		rec_loop_close(&it)
-		if tail_err != nil { return EXIT_RUNTIME, false, false, false }
+		if tail_err != nil {
+			if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, tail_err, src, sp) }
+			return EXIT_RUNTIME, false, false, false
+		}
 		if len(recs) <= 1 {
 			need_single_doc = true
 		} else {
@@ -1262,7 +1394,7 @@ edit_one_file :: proc(
 			emitted_docs := 0
 			for spn in recs {
 				rec := src[spn.lo:spn.end]
-				parts, lf, hlt, ec := edit_run_doc(o, sh, worker, rec, sp, ro, false, disp, stderr_w, alloc, src, spn.lo)
+				parts, lf, hlt, ec := edit_run_doc(o, sh, worker, rec, sp, ro, false, disp, stderr_w, alloc, src, spn.lo, ci_rep)
 				defer delete(parts)
 				if hlt { return ec, false, true, false }
 				if ec != EXIT_OK { return EXIT_RUNTIME, false, false, false }
@@ -1286,7 +1418,7 @@ edit_one_file :: proc(
 		need_single_doc = true
 	}
 	if need_single_doc {
-		parts, lf, hlt, ec := edit_run_doc(o, sh, worker, src, sp, ro, true, disp, stderr_w, alloc)
+		parts, lf, hlt, ec := edit_run_doc(o, sh, worker, src, sp, ro, true, disp, stderr_w, alloc, ci_rep = ci_rep)
 		defer delete(parts)
 		if hlt { return ec, false, true, false }
 		if ec != EXIT_OK || len(parts) == 0 {
@@ -1310,7 +1442,7 @@ edit_one_file :: proc(
 			}
 		}
 	}
-	out_code := commit_file_output(o, p, disp, src, edited, "would change", osink, stderr_w, alloc, changed)
+	out_code := commit_file_output(o, p, disp, src, edited, "would change", osink, stderr_w, alloc, changed, ci_rep, "edit.changed", "File would change under edit", e.binary)
 	return out_code, false, false, out_code == EXIT_USAGE && osink.failed
 }
 
@@ -1323,6 +1455,7 @@ serialize_patched_value :: proc(
 	disp: string,
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
+	ci_rep: ^CI_Report = nil,
 ) -> (out: []u8, ok: bool) {
 	if o.to_render != .None {
 		buf: bytes.Buffer
@@ -1330,17 +1463,17 @@ serialize_patched_value :: proc(
 		defer bytes.buffer_destroy(&buf)
 		rtw: Render_Table_Writer
 		if !render_table_writer_start(&rtw, o.to_render, o, bytes.buffer_to_stream(&buf), alloc) {
-			fmt.wprintf(stderr_w, "stury: edit (%s): cannot render output\n", disp)
+			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", "cannot render output")
 			return nil, false
 		}
 		if !render_table_writer_value(&rtw, h, val) {
 			render_table_writer_drop(&rtw)
-			fmt.wprintf(stderr_w, "stury: edit (%s): cannot render patched value\n", disp)
+			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", "cannot render patched value")
 			return nil, false
 		}
 		if rerr := render_table_writer_end(&rtw); rerr != nil {
 			msg := write_error_string(rerr, alloc)
-			fmt.wprintf(stderr_w, "stury: edit (%s): %s\n", disp, msg)
+			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", msg)
 			delete(msg, alloc)
 			return nil, false
 		}
@@ -1361,7 +1494,7 @@ serialize_patched_value :: proc(
 		tw: engine.Dsv_Writer
 		if serr := engine.dsv_writer_start(&tw, to_sp, wopts, bytes.buffer_to_stream(&buf), alloc); serr != nil {
 			msg := write_error_string(serr, alloc)
-			fmt.wprintf(stderr_w, "stury: edit (%s): %s\n", disp, msg)
+			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", msg)
 			delete(msg, alloc)
 			return nil, false
 		}
@@ -1377,7 +1510,7 @@ serialize_patched_value :: proc(
 					if !wok {
 						engine.dsv_writer_drop(&tw)
 						msg := write_error_string(werr if werr != nil else engine.Write_Refused{why = .No_Spelling}, alloc)
-						fmt.wprintf(stderr_w, "stury: edit (%s): %s\n", disp, msg)
+						edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", msg)
 						delete(msg, alloc)
 						return nil, false
 					}
@@ -1386,13 +1519,13 @@ serialize_patched_value :: proc(
 		} else if wok, werr := write_table_row(h, val, &tw); !wok {
 			engine.dsv_writer_drop(&tw)
 			msg := write_error_string(werr if werr != nil else engine.Write_Refused{why = .No_Spelling}, alloc)
-			fmt.wprintf(stderr_w, "stury: edit (%s): %s\n", disp, msg)
+			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", msg)
 			delete(msg, alloc)
 			return nil, false
 		}
 		if _, eerr := engine.dsv_writer_end(&tw); eerr != nil {
 			msg := write_error_string(eerr, alloc)
-			fmt.wprintf(stderr_w, "stury: edit (%s): %s\n", disp, msg)
+			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", msg)
 			delete(msg, alloc)
 			return nil, false
 		}
@@ -1412,7 +1545,7 @@ serialize_patched_value :: proc(
 	wok, emsg := write_value_as_format(h, val, to_sp, wopts, &buf, {}, int(o.budget.depth), alloc)
 	if !wok {
 		delete(buf)
-		fmt.wprintf(stderr_w, "stury: edit (%s): %s\n", disp, emsg)
+		edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", emsg)
 		delete(emsg, alloc)
 		return nil, false
 	}
@@ -1465,9 +1598,19 @@ run_edit_patch :: proc(
 	changed_count := 0
 	multi_files := len(paths) > 1
 	eopts := engine.Edit_Options{reflow = o.reflow, indent = 0 if o.compact else u8(max(o.indent, 0)), tab = o.tab && !o.compact}
+	bguard: Locked_Allocator
+	balloc := locked_allocator_of(&bguard, alloc, o.budget.memory) if o.budget.memory > 0 else alloc
+	defer if o.budget.memory > 0 && !fast_exit { locked_allocator_destroy(&bguard) }
+
 	yopts := tape.Yaml_Options{dialect = o.yaml_schema} if o.yaml_schema_set else {}
+	use_ci := o.check && is_ci_report(o.report)
+	ci_rep: CI_Report
+	if use_ci { ci_report_init(&ci_rep, balloc, "stury edit --check") }
+	defer if use_ci && !fast_exit { ci_report_destroy(&ci_rep) }
+	ci_ptr := &ci_rep if use_ci else nil
 
 	for p, pidx in paths {
+		if ci_ptr != nil && ci_ptr.oom { break }
 		if walk_report_unlisted(o, p, stderr_w) {
 			has_open_err = true
 			continue
@@ -1478,21 +1621,23 @@ run_edit_patch :: proc(
 		ro := read_opts_of(o, sp, runner)
 		skip_rel := fast_exit && pidx == len(paths) - 1
 
-		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = e.binary)
+		v, rok := read_input_view_ci(ci_ptr, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = e.binary)
 		if !rok {
 			if v.data_err {
+				if ci_ptr != nil { _ = ci_report_add_target(ci_ptr, p, "<stdin>") }
 				worst = max(worst, EXIT_RUNTIME)
 			} else {
 				has_open_err = true
 			}
 			continue
 		}
+		if ci_ptr != nil { _ = ci_report_add_target(ci_ptr, p, "<stdin>") }
 		defer if !skip_rel { input_view_release(&v) }
 		src := v.data
 
 		doc, berr := engine.build(src, sp, ro, alloc)
 		if berr != nil {
-			_ = print_tape_error(stderr_w, disp, berr, src, sp)
+			_ = report_tape_error(ci_ptr, stderr_w, disp, berr, src, sp)
 			worst = max(worst, EXIT_RUNTIME)
 			continue
 		}
@@ -1534,7 +1679,7 @@ run_edit_patch :: proc(
 			if pst != .Ok {
 				err := query.take_error(&h)
 				msg := err.detail if err.detail != "" else "patch failed"
-				fmt.wprintf(stderr_w, "stury: edit (%s): %s\n", disp, msg)
+				edit_fail_msg(ci_ptr, stderr_w, disp, "stury: edit", msg)
 				query.destroy_error(&h, &err)
 				worst = max(worst, EXIT_RUNTIME)
 				continue
@@ -1547,7 +1692,7 @@ run_edit_patch :: proc(
 			if cerr != nil {
 				engine.destroy_commit_result(&cres)
 				msg := edit_error_text(cerr, alloc)
-				fmt.wprintf(stderr_w, "stury: edit refused (%s): %s\n", disp, msg)
+				edit_fail_msg(ci_ptr, stderr_w, disp, "stury: edit refused", msg)
 				delete(msg, alloc)
 				worst = max(worst, EXIT_RUNTIME)
 				continue
@@ -1578,7 +1723,7 @@ run_edit_patch :: proc(
 			if pst != .Ok {
 				err := query.take_error(&h)
 				msg := err.detail if err.detail != "" else "patch failed"
-				fmt.wprintf(stderr_w, "stury: edit (%s): %s\n", disp, msg)
+				edit_fail_msg(ci_ptr, stderr_w, disp, "stury: edit", msg)
 				query.destroy_error(&h, &err)
 				worst = max(worst, EXIT_RUNTIME)
 				continue
@@ -1587,7 +1732,7 @@ run_edit_patch :: proc(
 			pt := query.type_of(patched)
 			any_out, last_falsy = true, (pt == .Null || pt == .False)
 
-			ser, sok := serialize_patched_value(o, &h, patched, o.to_spec, disp, stderr_w, alloc)
+			ser, sok := serialize_patched_value(o, &h, patched, o.to_spec, disp, stderr_w, alloc, ci_ptr)
 			if !sok {
 				worst = max(worst, EXIT_RUNTIME)
 				continue
@@ -1613,7 +1758,7 @@ run_edit_patch :: proc(
 		}
 
 		file_changed := false
-		out_code := commit_file_output(o, p, disp, src, edited, "would change", osink, stderr_w, alloc, &file_changed)
+		out_code := commit_file_output(o, p, disp, src, edited, "would change", osink, stderr_w, alloc, &file_changed, ci_ptr, "edit.changed", "File would change under edit", e.binary)
 		if file_changed { changed_count += 1 }
 		if out_code == EXIT_USAGE && osink.failed {
 			return report_stdout_error(stderr_w, osink.io_err)
@@ -1621,8 +1766,11 @@ run_edit_patch :: proc(
 		worst = max(worst, out_code)
 	}
 
+	if use_ci && !has_open_err {
+		if ecode, eok := ci_report_finish_emit(&ci_rep, o.report, osink, stderr_w, alloc); !eok { return ecode }
+	}
 	if !out_stream_flush(osink) { return report_stdout_error(stderr_w, osink.io_err) }
-	if (o.check || o.in_place) && len(paths) > 1 && stderr_w.procedure != nil {
+	if !use_ci && (o.check || o.in_place) && len(paths) > 1 && stderr_w.procedure != nil {
 		fmt.wprintf(stderr_w, "stury: %d of %d files %s\n", changed_count, len(paths), "would change" if o.check else "changed")
 	}
 	if has_open_err { return EXIT_USAGE }
@@ -1671,6 +1819,16 @@ run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	}
 	defer if !fast_exit { free_query_worker(worker) }
 
+	bguard: Locked_Allocator
+	balloc := locked_allocator_of(&bguard, alloc, o.budget.memory) if o.budget.memory > 0 else alloc
+	defer if o.budget.memory > 0 && !fast_exit { locked_allocator_destroy(&bguard) }
+
+	use_ci := o.check && is_ci_report(o.report)
+	ci_rep: CI_Report
+	if use_ci { ci_report_init(&ci_rep, balloc, "stury edit --check") }
+	defer if use_ci && !fast_exit { ci_report_destroy(&ci_rep) }
+	ci_ptr := &ci_rep if use_ci else nil
+
 	fb := [1]string{"-"}
 	paths := o.files[:] if (len(o.files) > 0 || o.walked) else fb[:]
 	has_open_err, any_out, last_falsy := false, false, false
@@ -1678,16 +1836,24 @@ run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	changed_count := 0
 
 	for p, pidx in paths {
+		if ci_ptr != nil && ci_ptr.oom { break }
 		file_changed := false
-		code, oerr, hlt, io_fatal := edit_one_file(o, sh, worker, p, len(paths) > 1, stdin_override, &osink, stderr_w, runner, &any_out, &last_falsy, alloc, fast_exit && pidx == len(paths) - 1, &file_changed)
+		code, oerr, hlt, io_fatal := edit_one_file(o, sh, worker, p, len(paths) > 1, stdin_override, &osink, stderr_w, runner, &any_out, &last_falsy, alloc, fast_exit && pidx == len(paths) - 1, &file_changed, ci_ptr)
 		if hlt { return code }
 		if io_fatal { return report_stdout_error(stderr_w, osink.io_err) }
 		if file_changed { changed_count += 1 }
 		if oerr { has_open_err = true; continue }
+		if ci_ptr != nil {
+			_ = ci_report_add_target(ci_ptr, p, "<stdin>")
+			if ci_ptr.oom { break }
+		}
 		worst = max(worst, code)
 	}
+	if use_ci && !has_open_err {
+		if ecode, eok := ci_report_finish_emit(&ci_rep, o.report, &osink, stderr_w, alloc); !eok { return ecode }
+	}
 	if !out_stream_flush(&osink) { return report_stdout_error(stderr_w, osink.io_err) }
-	if (o.check || o.in_place) && len(paths) > 1 && stderr_w.procedure != nil {
+	if !use_ci && (o.check || o.in_place) && len(paths) > 1 && stderr_w.procedure != nil {
 		fmt.wprintf(stderr_w, "stury: %d of %d files %s\n", changed_count, len(paths), "would change" if o.check else "changed")
 	}
 	if has_open_err { return EXIT_USAGE }
