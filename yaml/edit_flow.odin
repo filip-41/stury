@@ -146,14 +146,42 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 	if has_order {
 		item_lo := make([]u64, num_base, cx.a) or_return
 		item_hi := make([]u64, num_base, cx.a) or_return
-		allow_eol := multiline && item_lines
+		one_per_line := multiline && item_lines && edit.first_on_line(src, inner_hi)
+		if one_per_line {
+			for it in items[1:] {
+				if !edit.first_on_line(src, it.start) {
+					one_per_line = false
+					break
+				}
+			}
+		}
+		open_next := edit.next_line(src, c_lo)
 		for it, k in items {
-			ilo, ihi := it.start, it.end
-			next_bound := items[k + 1].start if k + 1 < num_base else inner_hi
+			if !one_per_line {
+				item_lo[k] = it.start
+				continue
+			}
+			bound := edit.next_line(src, items[k - 1].end) if k > 0 else open_next
+			item_ls := edit.line_start(src, it.start)
+			head_lo := item_ls
+			for head_lo > bound {
+				prev_ls := edit.line_start(src, head_lo - 1)
+				if prev_ls < bound { break }
+				if pq := edit.skip_hws(src, prev_ls, head_lo); pq < head_lo && src[pq] == '#' {
+					head_lo = prev_ls
+				} else {
+					break
+				}
+			}
+			item_lo[k] = head_lo
+		}
+		for it, k in items {
+			ilo, ihi := item_lo[k], it.end
+			next_bound := item_lo[k + 1] if k + 1 < num_base else inner_hi
 			comma_pos := scan_flow_comma(src, ihi, next_bound)
-			if comma_pos >= 0 || !removed[k] {
+			if comma_pos >= 0 || !removed[k] || one_per_line {
 				start_c := u64(comma_pos) + 1 if comma_pos >= 0 else ihi
-				if end_c, ref := flow_eol_comment_end(cx, h, n, c, start_c, next_bound, allow_eol) or_return; ref {
+				if end_c, ref := flow_eol_comment_end(cx, h, n, c, start_c, next_bound, one_per_line) or_return; ref {
 					return nil
 				} else if end_c > 0 {
 					ihi = end_c
@@ -164,7 +192,7 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 				if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "flow collection comment conflicts with reorder", n.base, ilo) }
 				return emit_yaml_reflow(cx, h, c)
 			}
-			item_lo[k], item_hi[k] = ilo, ihi
+			item_hi[k] = ihi
 		}
 
 		moves := make([dynamic]edit.Move, 0, len(d.order) * 3, cx.a) or_return
@@ -174,7 +202,9 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 			k := int(raw)
 			if pos > 0 {
 				sb := make([dynamic]u8, 0, 16, cx.a) or_return
-				if item_lines {
+				if one_per_line {
+					append(&sb, cx.eol) or_return
+				} else if item_lines {
 					append(&sb, cx.eol) or_return; append(&sb, item_indent) or_return
 				} else if ins_n == 0 && pos < num_base {
 					sp := scan_flow_comma(src, items[pos - 1].end, items[pos].start)
@@ -207,7 +237,8 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 				}
 			} else {
 				txt := ins_texts[k - num_base]
-				tb := make([dynamic]u8, 0, len(txt) + 1, cx.a) or_return
+				tb := make([dynamic]u8, 0, len(txt) + len(item_indent) + 1, cx.a) or_return
+				if one_per_line { append(&tb, item_indent) or_return }
 				append(&tb, ..txt) or_return
 				if want_comma { append(&tb, ',') or_return }
 				append(&moves, edit.Move{text = tb[:], written = true}) or_return

@@ -578,3 +578,157 @@ block_delete_and_reorder_lossless :: proc(t: ^testing.T) {
 		testing.expectf(t, is_ref && ref.kind == .Bad_Order, "dup anchor shadow refusal: %v", cerr)
 	}
 }
+
+@(test)
+multiline_flow_head_comments_on_reorder :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// 1. Multiline flow sequence with whole-line head comments + EOL comments + insert: comments move with their items.
+	{
+		src := transmute([]u8)string(
+			"before: 1 # keep\n" +
+			"f: [\n" +
+			"  # first head\n" +
+			"  1, # inline 1\n" +
+			"  # second head a\n" +
+			"  # second head b\n" +
+			"  2\n" +
+			"  ]\n" +
+			"after: 2 # untouched\n",
+		)
+		doc, berr := yaml.build(src)
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+		defer yaml.edit_destroy(&ov)
+		fh, _ := edit.handle_for_base(&ov, base_at(&doc, "f"))
+		_, ierr := edit.insert_element(&ov, fh, -1, edit.val_int(3))
+		testing.expect_value(t, ierr, nil)
+		testing.expect_value(t, edit.reorder(&ov, fh, {2, 1, 0}), nil)
+
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {reflow = false})
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, len(res.rewritten), 0)
+		want :=
+			"before: 1 # keep\n" +
+			"f: [\n" +
+			"  3,\n" +
+			"  # second head a\n" +
+			"  # second head b\n" +
+			"  2,\n" +
+			"  # first head\n" +
+			"  1 # inline 1\n" +
+			"  ]\n" +
+			"after: 2 # untouched\n"
+		testing.expect_value(t, string(res.bytes), want)
+
+		rebuilt, rerr := yaml.build(res.bytes)
+		defer yaml.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		want_doc, _ := yaml.build(transmute([]u8)string("before: 1\nf: [3, 2, 1]\nafter: 2\n"))
+		defer yaml.destroy(&want_doc)
+		testing.expect(t, testkit.values_agree(t, &rebuilt, yaml.ROOT, &want_doc, yaml.ROOT, {}, "multiline flow seq head comments"))
+	}
+
+	// 2. Multiline flow mapping reorder + delete with head comments: comments move with surviving entries, deleted comment removed.
+	{
+		src := transmute([]u8)string(
+			"m: {\n" +
+			"  # about a\n" +
+			"  a: 1,\n" +
+			"  # drop b\n" +
+			"  b: 2,\n" +
+			"  # about c\n" +
+			"  c: 3 # tail c\n" +
+			"  }\n",
+		)
+		doc, berr := yaml.build(src)
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+		defer yaml.edit_destroy(&ov)
+		mh, _ := edit.handle_for_base(&ov, base_at(&doc, "m"))
+		testing.expect_value(t, edit.del_member(&ov, mh, "b"), nil)
+		testing.expect_value(t, edit.reorder(&ov, mh, {2, 0}), nil)
+
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {reflow = false})
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		want :=
+			"m: {\n" +
+			"  # about c\n" +
+			"  c: 3, # tail c\n" +
+			"  # about a\n" +
+			"  a: 1\n" +
+			"  }\n"
+		testing.expect_value(t, string(res.bytes), want)
+
+		rebuilt, rerr := yaml.build(res.bytes)
+		defer yaml.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		want_doc, _ := yaml.build(transmute([]u8)string("m: {c: 3, a: 1}\n"))
+		defer yaml.destroy(&want_doc)
+		testing.expect(t, testkit.values_agree(t, &rebuilt, yaml.ROOT, &want_doc, yaml.ROOT, {}, "multiline flow map head comments"))
+	}
+
+	// 3. Deleting the last item with an inline EOL comment (and no trailing comma) while reordering drops its comment cleanly.
+	{
+		src := transmute([]u8)string(
+			"m: {\n" +
+			"  # about a\n" +
+			"  a: 1,\n" +
+			"  # about b\n" +
+			"  b: 2,\n" +
+			"  # drop c\n" +
+			"  c: 3 # tail c\n" +
+			"  }\n",
+		)
+		doc, berr := yaml.build(src)
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+		defer yaml.edit_destroy(&ov)
+		mh, _ := edit.handle_for_base(&ov, base_at(&doc, "m"))
+		testing.expect_value(t, edit.del_member(&ov, mh, "c"), nil)
+		testing.expect_value(t, edit.reorder(&ov, mh, {1, 0}), nil)
+
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {reflow = false})
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		want :=
+			"m: {\n" +
+			"  # about b\n" +
+			"  b: 2,\n" +
+			"  # about a\n" +
+			"  a: 1\n" +
+			"  }\n"
+		testing.expect_value(t, string(res.bytes), want)
+
+		rebuilt, rerr := yaml.build(res.bytes)
+		defer yaml.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		want_doc, _ := yaml.build(transmute([]u8)string("m: {b: 2, a: 1}\n"))
+		defer yaml.destroy(&want_doc)
+		testing.expect(t, testkit.values_agree(t, &rebuilt, yaml.ROOT, &want_doc, yaml.ROOT, {}, "multiline flow del last eol comment"))
+	}
+
+	// 4. Refusals stay intact: shared-line items, closing bracket sharing line with last item, opening-line comment,
+	//    detached comment, trailing footer comment, and clearing commented flow.
+	refuse_rules := []Edit_Rule {
+		{src = "f: [\n  # head\n  1, 2\n  ]\n", op = .Reorder, path = "f", text = "10", refused = .Layout_Reflow_Needed},
+		{src = "f: [\n  # head 1\n  1, # inline 1\n  # head 2\n  2]\n", op = .Reorder, path = "f", text = "10", refused = .Layout_Reflow_Needed},
+		{src = "f: [1, # one\n  2]\n", op = .Reorder, path = "f", text = "10", refused = .Layout_Reflow_Needed},
+		{src = "f: [\n  1,\n  # detached\n\n  2\n  ]\n", op = .Reorder, path = "f", text = "10", refused = .Layout_Reflow_Needed},
+		{src = "f: [\n  1,\n  2 # tail\n  # footer\n  ]\n", op = .Reorder, path = "f", text = "10", refused = .Layout_Reflow_Needed},
+		{src = "f: [\n  # keep\n  1\n  ]\n", op = .Remove, path = "f.0", refused = .Layout_Reflow_Needed},
+	}
+	expect_edit_rules(t, refuse_rules)
+}
