@@ -3,10 +3,10 @@
 The schema stack is split into six format-neutral packages layered over `lib/schema/rules`:
 
 1. **`lib/schema/rules`**: compiled schema IR (`Description`, including optional `Node.attributes` and `Xml_Schema_Ext`), format-neutral `Value` hashing/equality, arbitrary-precision `Decimal`, compiled `Leaf` rules, and all 19 JSON Schema string format/IDNA/URI validators.
-2. **`lib/schema/check`**: compiles `Description` into an immutable thread-shareable `Plan` and validates streams or documents in one pass (including XML attributes, schema-guided XML scalars, and prefixed `targetNamespace` matching when active, at zero cost on JSON plans).
+2. **`lib/schema/check`**: compiles `Description` into an immutable thread-shareable `Plan` and validates streams or documents in one pass (including typed XML attributes, Glushkov NFA / linear-sequence XML child-element ordering, schema-guided XML scalars, and prefixed `targetNamespace` matching when active, at zero cost on JSON plans).
 3. **`lib/schema/ddl`**: parses SQL `CREATE TABLE` dumps (PostgreSQL, MySQL, SQLite) into `rules.Description` + `Table_Meta`.
-4. **`lib/schema/xsd`**: compiles W3C XML Schema 1.0/1.1 (`.xsd` `tape.Document`) and XML DTD (`.dtd` or internal `<!DOCTYPE [...]>` subset) into `rules.Description` + `Schema_Meta`, with zero format imports and freestanding `wasm32` support.
-5. **`lib/schema/schema`**: reads JSON Schema Drafts 4/6/7/2019-09/2020-12 from any `tape.Document`, writes Draft 2020-12, generates reports/samples, infers schemas, and compares descriptions (including XML attributes) for inclusion.
+4. **`lib/schema/xsd`**: compiles W3C XML Schema 1.0/1.1 subset (`.xsd` `tape.Document`, failing closed on unsupported constructs) and XML DTD (`.dtd` or internal `<!DOCTYPE [...]>` subset) into `rules.Description` + `Schema_Meta`, with zero format imports and freestanding `wasm32` support.
+5. **`lib/schema/schema`**: reads JSON Schema Drafts 4/6/7/2019-09/2020-12 from any `tape.Document`, writes Draft 2020-12, generates reports/samples, infers schemas, and compares descriptions (including XML attributes and child-element order) for inclusion.
 6. **`lib/schema/model`**: compiles Odin types + struct tags + `Registry` into plans that load (document or stream), validate, dump (direct or document), patch, migrate, describe, and generate Odin source.
 
 **Shared boundaries:** Zero format imports (format semantics arrive via `tape.Format` and walks), zero global mutable state (tables reside in `@(rodata)`), explicit caller allocators, and iterative explicit-stack traversals throughout.

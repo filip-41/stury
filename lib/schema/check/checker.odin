@@ -182,7 +182,7 @@ checker_start :: #force_inline proc(h: ^Checker, plan: ^Plan, src: []u8, format:
 	h.is_binary = format != nil && .Binary in format.caps
 	h.is_xml = format != nil && format.id == tape.FORMAT_ID_XML
 	h.has_attr_facts = format != nil && .Attribute in format.facts
-	h.xml_active = h.has_attr_facts && (plan.has_attrs || (h.is_xml && len(plan.target_ns) > 0))
+	h.xml_active = h.has_attr_facts && (plan.has_attrs || (h.is_xml && plan.has_xml_rules))
 	h.direct = opts.budget.nodes == 0 && !h.xml_active
 	h.sink, h.sink_from = sink, len(sink.entries) if sink != nil else 0
 	h.allocator, h.scratch, h.mem_budget, h.budget = allocator, scratch, mem_budget, opts.budget

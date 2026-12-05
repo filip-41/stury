@@ -45,7 +45,7 @@ opt_arity :: proc(flag: string, cmd := Command.Run, schema_verb := Schema_Verb.N
 	case "--indent", "--max-depth", "--max-memory", "--max-steps", "--max-nodes", "--expansion-limit", "--alias-limit", "--threads",
 	     "--from", "--in", "--to", "--out", "--dups", "--quarantine", "--plan-out", "--plan-file", "-L", "--library-path",
 	     "-g", "--glob", "--files-from",
-	     "--schema", "--schema-ref", "--schema-draft", "--max-errors", "--report", "--package", "--redact",
+	     "--schema", "--schema-ref", "--schema-draft", "--max-errors", "--report", "--baseline", "--update-baseline", "--package", "--redact",
 	     "--filter", "--seed", "--count", "--old-schema", "--new-schema", "--compat", "--key", "--with",
 	     "--delimiter", "--comment", "--out-delimiter", "--out-comment", "--xml-arrays", "--yaml-schema":
 		return 1
@@ -100,6 +100,7 @@ detect_subcommand :: proc(args: []string) -> (Command, int) {
 		case "edit":              return .Edit, i
 		case "schema":            return .Schema, i
 		case "diff":              return .Diff, i
+		case "completions":       return .Completions, i
 		}
 		return .Run, -1
 	}
@@ -191,8 +192,12 @@ parse_args :: proc(args: []string, allocator := context.allocator) -> (o: Option
 @(private = "file")
 apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_Mode) -> string {
 	a := o.allocator
+	if flag == "--help" {
+		o.show_help = true
+		return ""
+	}
+	o.any_flag_seen = true
 	switch flag[2:] {
-	case "help":                o.show_help = true
 	case "version":             o.show_version = true
 	case "build-configuration": o.show_build_config = true
 	case "jsonpath", "path":    o.jsonpath = true
@@ -285,18 +290,17 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		}
 		if flag == "--plan-out" { o.plan_out = val } else { o.plan_file = val }
 	case "xml-arrays":
-		idx, ok := choice_idx(val, {"auto", "always", "schema"})
+		idx, ok := choice_idx(val, XML_ARRAYS_CHOICES[:])
 		if !ok { return fmt.aprintf("invalid --xml-arrays %s (expected auto, always, or schema)", val, allocator = a) }
 		o.xml_arrays, o.xml_arrays_set = tape.Xml_Arrays(idx), true
 	case "yaml-schema":
-		switch val {
-		case "core":           o.yaml_schema = .Core
-		case "json":           o.yaml_schema = .Json
-		case "failsafe":       o.yaml_schema = .Failsafe
-		case "1.1", "yaml1.1": o.yaml_schema = .Yaml_1_1
-		case:                  return fmt.aprintf("invalid --yaml-schema %s (expected core, json, failsafe, or 1.1)", val, allocator = a)
+		if val == "yaml1.1" {
+			o.yaml_schema, o.yaml_schema_set = .Yaml_1_1, true
+		} else {
+			idx, ok := choice_idx(val, YAML_SCHEMA_CHOICES[:])
+			if !ok { return fmt.aprintf("invalid --yaml-schema %s (expected core, json, failsafe, or 1.1)", val, allocator = a) }
+			o.yaml_schema, o.yaml_schema_set = tape.Yaml_Dialect(idx), true
 		}
-		o.yaml_schema_set = true
 	case "redact":
 		if val == "" || val[0] != '/' {
 			return strings.clone("--redact takes an RFC 6901 JSON Pointer starting with /", a)
@@ -342,7 +346,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 			o.has_from, o.from_spec, o.from_framing = true, sp, fr
 		}
 	case "dups":
-		idx, ok := choice_idx(val, {"default", "last", "first", "all", "refuse"})
+		idx, ok := choice_idx(val, DUPS_CHOICES[:])
 		if !ok { return fmt.aprintf("invalid --dups %s", val, allocator = a) }
 		o.dups = tape.Duplicates(idx)
 	case "threads", "max-errors", "count":
@@ -376,7 +380,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		case "--out-comment":   o.dsv_out.comment, o.dsv_out_set = b, true
 		}
 	case "schema-draft":
-		idx, ok := choice_idx(val, {"4", "6", "7", "2019-09", "2020-12"})
+		idx, ok := choice_idx(val, SCHEMA_DRAFT_CHOICES[:])
 		if !ok { return fmt.aprintf("invalid --schema-draft %s", val, allocator = a) }
 		o.schema_draft, o.schema_flag_set = schema.Draft(idx), true
 	case "seed":
@@ -384,9 +388,15 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		if !ok { return strings.clone("--seed takes a non-negative integer", a) }
 		o.seed, o.seed_set = n, true
 	case "report":
-		idx, ok := choice_idx(val, {"lines", "basic", "problem"})
+		idx, ok := choice_idx(val, REPORT_CHOICES[:])
 		if !ok { return fmt.aprintf("invalid --report %s", val, allocator = a) }
-		o.report = Report_Kind(idx)
+		o.report, o.report_set = Report_Kind(idx), true
+	case "baseline":
+		if val == "" { return strings.clone("--baseline takes a file path", a) }
+		o.baseline_file = val
+	case "update-baseline":
+		if val == "" { return strings.clone("--update-baseline takes a file path", a) }
+		o.update_baseline_file = val
 	case "set", "position":
 		want := engine.Diff_Arrays.Set if flag == "--set" else .Position
 		if o.diff_arrays != .Sequence && o.diff_arrays != want {
@@ -394,7 +404,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		}
 		o.diff_arrays = want
 	case "compat":
-		idx, ok := choice_idx(val, {"backward", "forward", "full"})
+		idx, ok := choice_idx(val, COMPAT_CHOICES[:])
 		if !ok { return fmt.aprintf("invalid --compat %s", val, allocator = a) }
 		o.compat = Compat(idx + 1)
 	case:
@@ -488,6 +498,7 @@ parse_with_spec :: proc(raw: string, a: runtime.Allocator) -> (ws: With_Spec, er
 parse_short :: proc(o: ^Options, args: []string, idx: ^int) -> string {
 	a := args[idx^]
 	for k := 1; k < len(a); k += 1 {
+		if a[k] != 'h' { o.any_flag_seen = true }
 		switch a[k] {
 		case 'h': o.show_help = true
 		case 'V': o.show_version = true
@@ -505,6 +516,7 @@ parse_short :: proc(o: ^Options, args: []string, idx: ^int) -> string {
 		case 'M': o.color_mode = .Never
 		case 'b':
 		case 'i': o.in_place = true
+		case 'd': o.diff_preview = true
 		case 'L':
 			if k + 1 < len(a) {
 				append(&o.lib_dirs, a[k + 1:])

@@ -96,8 +96,9 @@ validate_follow_options :: proc(o: ^Options) -> string {
 		case .Check:  cmd_name = "check"
 		case .Fmt:    cmd_name = "fmt"
 		case .Edit:   cmd_name = "edit"
-		case .Diff:   cmd_name = "diff"
-		case .Schema: cmd_name = "schema"
+		case .Diff:        cmd_name = "diff"
+		case .Schema:      cmd_name = "schema"
+		case .Completions: cmd_name = "completions"
 		}
 		return fmt.aprintf("--follow answers each record of a file as it is appended: it cannot be combined with %s", cmd_name, allocator = a)
 	}

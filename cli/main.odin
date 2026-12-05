@@ -56,7 +56,7 @@ check_stdout_write :: proc(ok: bool, w: io.Writer, stderr_w: io.Writer, wrote_fl
 
 @(private = "file")
 should_init_verb_pool :: proc(opts: ^Options, alloc: runtime.Allocator) -> (use_pool: bool, size_hint: i64) {
-	if opts.threads == 1 || opts.check_filter != nil {
+	if opts.threads == 1 || opts.check_filter != nil || opts.command == .Completions {
 		return false, 0
 	}
 	if opts.command == .Schema && (opts.schema_verb == .Sample || opts.schema_verb == .Odin) {
@@ -131,7 +131,7 @@ run_with_options :: proc(
 		return EXIT_USAGE
 	}
 	if opts.has_to {
-		if te, ok := engine.entry_of_spec(opts.to_spec); ok && te.binary && stdout_is_tty && !opts.in_place && !opts.check && opts.command != .Check {
+		if te, ok := engine.entry_of_spec(opts.to_spec); ok && te.binary && stdout_is_tty && !opts.in_place && !opts.check && !opts.diff_preview && opts.command != .Check {
 			label := "CBOR" if te.family == .Cbor else "MessagePack" if te.family == .Msgpack else te.name
 			fmt.wprintf(stderr_w, "stury: binary %s output will not be written to a terminal; redirect stdout or pipe to another program\n", label)
 			return EXIT_USAGE
@@ -190,6 +190,8 @@ run_with_options :: proc(
 		return run_diff(&eff, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
 	case .Schema:
 		return run_schema(&eff, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
+	case .Completions:
+		return run_completions(&eff, stdout_w, stderr_w, alloc, rctx)
 	case .Run:
 		code := run_query(&eff, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
 		if eff.walked_dir && !eff.each && !eff.jsonpath && (code == EXIT_RUNTIME || code == EXIT_USAGE) && stderr_w.procedure != nil {
@@ -267,7 +269,8 @@ run_process :: proc() -> int {
 		fmt.wprintf(stderr_w, "stury: %s\n", perr)
 		return EXIT_USAGE
 	}
-	check_closed := !(opts.show_help || (opts.command == .Check && opts.report == .Lines) || opts.in_place || opts.check) && !opts.show_build_config
+	is_check_cmd := opts.command == .Check || (opts.command == .Schema && opts.schema_verb == .Check)
+	check_closed := !(opts.show_help || ((is_check_cmd || opts.check) && opts.report == .Lines) || opts.update_baseline_file != "" || opts.in_place) && !opts.show_build_config
 	need_stdin_tty := !opts.show_help && !opts.show_version && !opts.show_build_config && ((opts.command == .Run && opts.filter == nil && !opts.from_file) || (opts.command == .Check && opts.check_filter == nil && len(opts.files) == 0 && opts.files_from == ""))
 	need_stdout_tty := !opts.show_help && !opts.show_version && !opts.show_build_config && (need_stdin_tty || opts.has_to || (opts.color_mode == .Auto && !opts.raw))
 	stdout_tty := os.is_tty(os.stdout) if need_stdout_tty else false

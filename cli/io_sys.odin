@@ -482,6 +482,21 @@ atomic_write_file :: proc(path: string, data: []u8, alloc: runtime.Allocator) ->
 	return atomic_write_impl(path, data, true, ".stury-", alloc)
 }
 
+@(private)
+write_atomic_artifact :: proc(path: string, data: []u8, tmp_prefix, label: string, stderr_w: io.Writer, alloc: runtime.Allocator) -> bool {
+	if err := atomic_write_impl(path, data, false, tmp_prefix, alloc); err != nil {
+		if stderr_w.procedure != nil {
+			if err == os.General_Error.Invalid_File {
+				fmt.wprintf(stderr_w, "stury: error: Could not write %s %s: not a regular file\n", label, path)
+			} else {
+				fmt.wprintf(stderr_w, "stury: error: Could not write %s %s: %s\n", label, path, os.error_string(err))
+			}
+		}
+		return false
+	}
+	return true
+}
+
 write_plan_pin_file :: proc(path: string, data: []u8, stderr_w: io.Writer, alloc: runtime.Allocator) -> bool {
 	if path == "/dev/stdout" || path == "/dev/stderr" {
 		target := os.stdout if path == "/dev/stdout" else os.stderr
@@ -494,17 +509,12 @@ write_plan_pin_file :: proc(path: string, data: []u8, stderr_w: io.Writer, alloc
 		}
 		return true
 	}
-	if err := atomic_write_impl(path, data, false, ".stury-plan-", alloc); err != nil {
-		if stderr_w.procedure != nil {
-			if err == os.General_Error.Invalid_File {
-				fmt.wprintf(stderr_w, "stury: error: Could not write plan file %s: not a regular file\n", path)
-			} else {
-				fmt.wprintf(stderr_w, "stury: error: Could not write plan file %s: %s\n", path, os.error_string(err))
-			}
-		}
-		return false
-	}
-	return true
+	return write_atomic_artifact(path, data, ".stury-plan-", "plan file", stderr_w, alloc)
+}
+
+@(private)
+write_baseline_file :: proc(path: string, data: []u8, stderr_w: io.Writer, alloc: runtime.Allocator) -> bool {
+	return write_atomic_artifact(path, data, ".stury-baseline-", "baseline file", stderr_w, alloc)
 }
 
 Plan_Pin_State :: struct {

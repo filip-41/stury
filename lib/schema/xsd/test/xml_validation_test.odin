@@ -1,9 +1,12 @@
 package xsd_test
 
+import "core:fmt"
 import "core:strings"
 import "core:testing"
 import "stury:lib/schema/check"
+import "stury:lib/schema/rules"
 import "stury:lib/schema/schema"
+import "stury:lib/schema/xsd"
 import "stury:test/util"
 import "stury:xml"
 
@@ -330,4 +333,426 @@ xsd_regex_dot_newlines_and_repeat_cap :: proc(t: ^testing.T) {
 	expect_pattern_error(t, `a{100000}`, .Bad_Facet)
 	expect_pattern_error(t, `a{1,100000}`, .Bad_Facet)
 	expect_pattern_error(t, `a{0,999999}`, .Bad_Facet)
+}
+
+@(test)
+xsd_xml_typed_attributes_all_datatypes_and_facets :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	// 1. Minimal required `xs:integer` attribute on an empty element (external repro).
+	{
+		c := must_compile_xsd(t, `
+		<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+			<xs:element name="note">
+				<xs:complexType>
+					<xs:attribute name="id" type="xs:integer" use="required"/>
+				</xs:complexType>
+			</xs:element>
+		</xs:schema>`)
+		defer destroy(c)
+
+		expect_xml(t, c, `<note id="1"/>`, true)
+		expect_xml(t, c, `<note id="+5"/>`, true)
+		expect_xml(t, c, `<note id="-7"/>`, true)
+		expect_xml(t, c, `<note id=" 42 "/>`, true)
+		expect_xml(t, c, `<note id="abc"/>`, false)
+		expect_xml(t, c, `<note id="1.5"/>`, false)
+		expect_xml(t, c, `<note/>`, false)
+
+		sink: check.Sink
+		check.sink_init(&sink)
+		defer check.sink_destroy(&sink)
+		rs := xml.check(transmute([]u8)string(`<note id="abc"/>`), &c.plan, sink = &sink)
+		defer check.result_destroy(&rs)
+		testing.expect(t, !rs.valid)
+		found := false
+		for e in sink.entries {
+			if strings.contains(e.instance_location, "@id") { found = true }
+		}
+		testing.expectf(t, found, "expected @id error location, got %v", sink.entries)
+	}
+
+	// 2. Full matrix of XSD attribute types and facets (`int`, `integer` range/enum/fixed, `decimal`, `double`, `float`, `boolean`, `date`, `dateTime`, `string` + `pattern`).
+	{
+		c := must_compile_xsd(t, `
+		<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+			<xs:element name="rec">
+				<xs:complexType>
+					<xs:attribute name="i32" type="xs:int"/>
+					<xs:attribute name="dec" type="xs:decimal"/>
+					<xs:attribute name="dbl" type="xs:double"/>
+					<xs:attribute name="flt" type="xs:float"/>
+					<xs:attribute name="ok" type="xs:boolean"/>
+					<xs:attribute name="d" type="xs:date"/>
+					<xs:attribute name="dt" type="xs:dateTime"/>
+					<xs:attribute name="s" type="xs:string"/>
+					<xs:attribute name="score">
+						<xs:simpleType>
+							<xs:restriction base="xs:integer">
+								<xs:minInclusive value="1"/>
+								<xs:maxInclusive value="100"/>
+							</xs:restriction>
+						</xs:simpleType>
+					</xs:attribute>
+					<xs:attribute name="tier">
+						<xs:simpleType>
+							<xs:restriction base="xs:integer">
+								<xs:enumeration value="10"/>
+								<xs:enumeration value="20"/>
+								<xs:enumeration value="30"/>
+							</xs:restriction>
+						</xs:simpleType>
+					</xs:attribute>
+					<xs:attribute name="code">
+						<xs:simpleType>
+							<xs:restriction base="xs:string">
+								<xs:pattern value="[A-Z]{2}-[0-9]+"/>
+							</xs:restriction>
+						</xs:simpleType>
+					</xs:attribute>
+					<xs:attribute name="ver" type="xs:integer" fixed="42"/>
+					<xs:attribute name="enabled" type="xs:boolean" fixed="true"/>
+				</xs:complexType>
+			</xs:element>
+		</xs:schema>`)
+		defer destroy(c)
+
+		// Valid lexical variants for every datatype and facet.
+		expect_xml(t, c, `<rec i32="-2147483648" dec="19.99" dbl="-1.5e-3" flt="2e4" ok="true" d="2026-12-04" dt="2026-12-04T10:20:30Z" s="" score="1" tier="10" code="AB-12" ver="42" enabled="true"/>`, true)
+		expect_xml(t, c, `<rec i32="2147483647" dec=".5" dbl="5." flt="+0.25" ok="1" d="2026-12-04Z" dt="2026-12-04T10:20:30+02:00" s="123" score="100" tier="+20" code="ZZ-0" ver="+42" enabled="1"/>`, true)
+		expect_xml(t, c, `<rec ok="0" dec="5."/>`, true)
+		expect_xml(t, c, `<rec ok="false"/>`, true)
+
+		// Invalid lexical values, out-of-range bounds, enum/pattern/fixed mismatches.
+		expect_xml(t, c, `<rec i32="2147483648"/>`, false)
+		expect_xml(t, c, `<rec i32="nope"/>`, false)
+		expect_xml(t, c, `<rec dec="not-a-dec"/>`, false)
+		expect_xml(t, c, `<rec dbl="xyz"/>`, false)
+		expect_xml(t, c, `<rec flt="xyz"/>`, false)
+		expect_xml(t, c, `<rec ok="yes"/>`, false)
+		expect_xml(t, c, `<rec ok="2"/>`, false)
+		expect_xml(t, c, `<rec ok="TRUE"/>`, false)
+		expect_xml(t, c, `<rec d="2026-13-45"/>`, false)
+		expect_xml(t, c, `<rec d="not-a-date"/>`, false)
+		expect_xml(t, c, `<rec dt="2026-12-04"/>`, false)
+		expect_xml(t, c, `<rec score="0"/>`, false)
+		expect_xml(t, c, `<rec score="999"/>`, false)
+		expect_xml(t, c, `<rec score="abc"/>`, false)
+		expect_xml(t, c, `<rec tier="15"/>`, false)
+		expect_xml(t, c, `<rec code="ab-12"/>`, false)
+		expect_xml(t, c, `<rec ver="43"/>`, false)
+		expect_xml(t, c, `<rec enabled="false"/>`, false)
+		expect_xml(t, c, `<rec enabled="0"/>`, false)
+	}
+}
+
+@(test)
+xsd_fail_closed_on_unsupported_constructs :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	cases := [?]string{
+		// `xs:assert` inside complexType
+		`<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:sequence><xs:element name="a" type="xs:integer"/></xs:sequence><xs:assert test="false()"/></xs:complexType></xs:element></xs:schema>`,
+		// `xs:assert` inside complexContent extension
+		`<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:complexType name="B"><xs:sequence><xs:element name="a" type="xs:string"/></xs:sequence></xs:complexType><xs:element name="r"><xs:complexType><xs:complexContent><xs:extension base="B"><xs:assert test="true()"/></xs:extension></xs:complexContent></xs:complexType></xs:element></xs:schema>`,
+		// `xs:assertion` inside simpleType restriction
+		`<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:simpleType><xs:restriction base="xs:integer"><xs:assertion test="$value > 0"/></xs:restriction></xs:simpleType></xs:element></xs:schema>`,
+		// `xs:assertion` inside simpleContent restriction
+		`<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:complexType name="B"><xs:simpleContent><xs:extension base="xs:integer"/></xs:simpleContent></xs:complexType><xs:element name="r"><xs:complexType><xs:simpleContent><xs:restriction base="B"><xs:assertion test="$value > 0"/></xs:restriction></xs:simpleContent></xs:complexType></xs:element></xs:schema>`,
+		// `xs:unique`, `xs:key`, `xs:keyref`, `xs:alternative` inside element
+		`<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r" type="xs:string"><xs:unique name="u"><xs:selector xpath="."/><xs:field xpath="@id"/></xs:unique></xs:element></xs:schema>`,
+		`<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r" type="xs:string"><xs:key name="k"><xs:selector xpath="."/><xs:field xpath="@id"/></xs:key></xs:element></xs:schema>`,
+		`<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r" type="xs:string"><xs:keyref name="kr" refer="k"><xs:selector xpath="."/><xs:field xpath="@id"/></xs:keyref></xs:element></xs:schema>`,
+		`<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r" type="xs:string"><xs:alternative test="@v = 1" type="xs:integer"/></xs:element></xs:schema>`,
+		// `substitutionGroup`, `openContent`, `defaultOpenContent`, `explicitTimezone`
+		`<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="base" type="xs:string"/><xs:element name="sub" type="xs:string" substitutionGroup="base"/></xs:schema>`,
+		`<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:openContent mode="interleave"><xs:any/></xs:openContent><xs:sequence><xs:element name="a" type="xs:string"/></xs:sequence></xs:complexType></xs:element></xs:schema>`,
+		`<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:defaultOpenContent mode="interleave"><xs:any/></xs:defaultOpenContent><xs:element name="r" type="xs:string"/></xs:schema>`,
+		`<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:simpleType><xs:restriction base="xs:dateTime"><xs:explicitTimezone value="required"/></xs:restriction></xs:simpleType></xs:element></xs:schema>`,
+		`<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:simpleContent><xs:restriction base="xs:dateTime"><xs:explicitTimezone value="required"/></xs:restriction></xs:simpleContent></xs:complexType></xs:element></xs:schema>`,
+		// Non-flat bounded repetition exceeding 64 Glushkov NFA states: `(a, b){1,40}` = 80 states
+		`<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:sequence maxOccurs="40"><xs:element name="a" type="xs:string"/><xs:element name="b" type="xs:string"/></xs:sequence></xs:complexType></xs:element></xs:schema>`,
+	}
+
+	for src in cases {
+		e := xsd_compile_error(t, src)
+		testing.expectf(t, e.kind == .Unsupported, "expected .Unsupported for %s, got %v (%q)", src, e.kind, e.message)
+		xsd.error_destroy(&e)
+	}
+}
+
+@(test)
+xsd_sequence_and_all_child_order_enforcement :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	// 1. Basic `<xs:sequence>` rejects swapped and interleaved elements.
+	{
+		c := must_compile_xsd(t, `
+		<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+			<xs:element name="root">
+				<xs:complexType>
+					<xs:sequence>
+						<xs:element name="a" type="xs:string" maxOccurs="unbounded"/>
+						<xs:element name="b" type="xs:string"/>
+					</xs:sequence>
+				</xs:complexType>
+			</xs:element>
+		</xs:schema>`)
+		defer destroy(c)
+
+		expect_xml(t, c, `<root><a/><b/></root>`, true)
+		expect_xml(t, c, `<root><a/><a/><b/></root>`, true)
+		expect_xml(t, c, `<root><b/><a/></root>`, false)
+		expect_xml(t, c, `<root><a/><b/><a/></root>`, false)
+
+		// Cloned description preserves content models and still rejects out-of-order XML.
+		cloned, cerr := rules.clone_description(&c.description)
+		testing.expect_value(t, cerr, nil)
+		defer rules.description_destroy(&cloned)
+		cplan, perr := check.compile(&cloned)
+		testing.expect_value(t, perr.kind, check.Error_Kind.None)
+		defer check.plan_destroy(&cplan)
+		ok_r := xml.check(transmute([]u8)string(`<root><a/><b/></root>`), &cplan)
+		testing.expect(t, ok_r.valid)
+		check.result_destroy(&ok_r)
+		bad_r := xml.check(transmute([]u8)string(`<root><b/><a/></root>`), &cplan)
+		testing.expect(t, !bad_r.valid)
+		check.result_destroy(&bad_r)
+	}
+
+	// 2. Repeatable sequence `(a, b)+` enforces alternating pairs.
+	{
+		c := must_compile_xsd(t, `
+		<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+			<xs:element name="root">
+				<xs:complexType>
+					<xs:sequence maxOccurs="unbounded">
+						<xs:element name="a" type="xs:string"/>
+						<xs:element name="b" type="xs:string"/>
+					</xs:sequence>
+				</xs:complexType>
+			</xs:element>
+		</xs:schema>`)
+		defer destroy(c)
+
+		expect_xml(t, c, `<root><a/><b/></root>`, true)
+		expect_xml(t, c, `<root><a/><b/><a/><b/></root>`, true)
+		expect_xml(t, c, `<root><b/><a/></root>`, false)
+		expect_xml(t, c, `<root><a/><a/><b/><b/></root>`, false)
+		expect_xml(t, c, `<root><a/><b/><a/></root>`, false)
+	}
+
+	// 3. Nested choice inside sequence `(a, (b | c)+, d?)` (factored object path!).
+	{
+		c := must_compile_xsd(t, `
+		<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+			<xs:element name="root">
+				<xs:complexType>
+					<xs:sequence>
+						<xs:element name="a" type="xs:string"/>
+						<xs:choice maxOccurs="unbounded">
+							<xs:element name="b" type="xs:string"/>
+							<xs:element name="c" type="xs:string"/>
+						</xs:choice>
+						<xs:element name="d" type="xs:string" minOccurs="0"/>
+					</xs:sequence>
+				</xs:complexType>
+			</xs:element>
+		</xs:schema>`)
+		defer destroy(c)
+
+		expect_xml(t, c, `<root><a/><b/></root>`, true)
+		expect_xml(t, c, `<root><a/><c/><b/><d/></root>`, true)
+		expect_xml(t, c, `<root><b/><a/></root>`, false)
+		expect_xml(t, c, `<root><a/><d/><b/></root>`, false)
+		expect_xml(t, c, `<root><a/><b/><d/><c/></root>`, false)
+	}
+
+	// 4. Mixed `xs:sequence` allows `#text` anywhere while enforcing element order.
+	{
+		c := must_compile_xsd(t, `
+		<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+			<xs:element name="root">
+				<xs:complexType mixed="true">
+					<xs:sequence>
+						<xs:element name="a" type="xs:string"/>
+						<xs:element name="b" type="xs:string"/>
+					</xs:sequence>
+				</xs:complexType>
+			</xs:element>
+		</xs:schema>`)
+		defer destroy(c)
+
+		expect_xml(t, c, `<root>hi<a>1</a>mid<b>2</b>end</root>`, true)
+		expect_xml(t, c, `<root>hi<b>2</b>mid<a>1</a>end</root>`, false)
+	}
+
+	// 5. `<xs:all>` remains unordered and accepts `<b/><a/>`.
+	{
+		c := must_compile_xsd(t, `
+		<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+			<xs:element name="root">
+				<xs:complexType>
+					<xs:all>
+						<xs:element name="a" type="xs:string"/>
+						<xs:element name="b" type="xs:string"/>
+					</xs:all>
+				</xs:complexType>
+			</xs:element>
+		</xs:schema>`)
+		defer destroy(c)
+
+		expect_xml(t, c, `<root><a/><b/></root>`, true)
+		expect_xml(t, c, `<root><b/><a/></root>`, true)
+	}
+
+	// 6. Wide flat `<xs:sequence>` (>64 elements -> O(N) linear sequence automaton) enforces order.
+	{
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, `<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="w"><xs:complexType><xs:sequence>`)
+		for i in 0 ..< 80 {
+			if i == 0 || i == 79 {
+				fmt.sbprintf(&sb, `<xs:element name="f%d" type="xs:string"/>`, i)
+			} else {
+				fmt.sbprintf(&sb, `<xs:element name="f%d" type="xs:string" minOccurs="0"/>`, i)
+			}
+		}
+		strings.write_string(&sb, `</xs:sequence></xs:complexType></xs:element></xs:schema>`)
+		c := must_compile_xsd(t, strings.to_string(sb))
+		defer destroy(c)
+
+		expect_xml(t, c, `<w><f0/><f10/><f50/><f79/></w>`, true)
+		expect_xml(t, c, `<w><f0/><f50/><f10/><f79/></w>`, false)
+		expect_xml(t, c, `<w><f79/><f0/></w>`, false)
+	}
+
+	// 7. Prefixed `targetNamespace` elements obey sequence order.
+	{
+		c := must_compile_xsd(t, `
+		<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:ex" elementFormDefault="qualified">
+			<xs:element name="r">
+				<xs:complexType>
+					<xs:sequence>
+						<xs:element name="a" type="xs:string"/>
+						<xs:element name="b" type="xs:string"/>
+					</xs:sequence>
+				</xs:complexType>
+			</xs:element>
+		</xs:schema>`)
+		defer destroy(c)
+
+		expect_xml(t, c, `<ns:r xmlns:ns="urn:ex"><ns:a/><ns:b/></ns:r>`, true)
+		expect_xml(t, c, `<ns:r xmlns:ns="urn:ex"><ns:b/><ns:a/></ns:r>`, false)
+	}
+
+	// 8. `schema.compare` does not falsely claim `.Yes` when sequence order changes or tightens.
+	{
+		s_ab := must_compile_xsd(t, `<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:sequence><xs:element name="a" type="xs:string"/><xs:element name="b" type="xs:string"/></xs:sequence></xs:complexType></xs:element></xs:schema>`)
+		s_ba := must_compile_xsd(t, `<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:sequence><xs:element name="b" type="xs:string"/><xs:element name="a" type="xs:string"/></xs:sequence></xs:complexType></xs:element></xs:schema>`)
+		s_all := must_compile_xsd(t, `<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:all><xs:element name="a" type="xs:string"/><xs:element name="b" type="xs:string"/></xs:all></xs:complexType></xs:element></xs:schema>`)
+		defer destroy(s_ab)
+		defer destroy(s_ba)
+		defer destroy(s_all)
+
+		c1, e1 := schema.compare(&s_ab.description, &s_ba.description)
+		testing.expect_value(t, e1, nil)
+		defer schema.comparison_destroy(&c1)
+		testing.expect(t, c1.old_in_new.verdict != .Yes)
+		testing.expect(t, c1.new_in_old.verdict != .Yes)
+
+		c2, e2 := schema.compare(&s_ab.description, &s_all.description)
+		testing.expect_value(t, e2, nil)
+		defer schema.comparison_destroy(&c2)
+		testing.expect_value(t, c2.old_in_new.verdict, schema.Verdict.Yes)
+		testing.expect(t, c2.new_in_old.verdict != .Yes)
+	}
+
+	// 9. `xs:any maxOccurs="1"` rejects repeated wildcard elements even after `apply_xml_arrays` + `dups = .All`.
+	{
+		c := must_compile_xsd(t, `
+		<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+			<xs:element name="root">
+				<xs:complexType>
+					<xs:sequence>
+						<xs:element name="a" type="xs:string"/>
+						<xs:any minOccurs="0" maxOccurs="1" processContents="lax"/>
+					</xs:sequence>
+				</xs:complexType>
+			</xs:element>
+		</xs:schema>`)
+		defer destroy(c)
+
+		expect_xml(t, c, `<root><a/><x/></root>`, true)
+		expect_xml(t, c, `<root><a/><x/></root>`, true, arrays_schema = true)
+		expect_xml(t, c, `<root><a/><x/><x/></root>`, false)
+		expect_xml(t, c, `<root><a/><x/><x/></root>`, false, arrays_schema = true)
+	}
+}
+
+@(test)
+dtd_ordered_content_models_and_mixed_unordered :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	// 1. Ordered DTD sequence `(to, from, body)` rejects out-of-order children.
+	{
+		c := must_compile_dtd(t, `
+		<!ELEMENT note (to, from, body)>
+		<!ELEMENT to (#PCDATA)>
+		<!ELEMENT from (#PCDATA)>
+		<!ELEMENT body (#PCDATA)>
+		`)
+		defer destroy(c)
+
+		expect_xml(t, c, `<note><to>Alice</to><from>Bob</from><body>Hi</body></note>`, true)
+		expect_xml(t, c, `<note><body>Hi</body><to>Alice</to><from>Bob</from></note>`, false)
+		expect_xml(t, c, `<note><from>Bob</from><to>Alice</to><body>Hi</body></note>`, false)
+	}
+
+	// 2. Complex DTD `(a, (b | c)+, d?)` enforces order across nested repeatable choice.
+	{
+		c := must_compile_dtd(t, `
+		<!ELEMENT doc (a, (b | c)+, d?)>
+		<!ELEMENT a (#PCDATA)>
+		<!ELEMENT b (#PCDATA)>
+		<!ELEMENT c (#PCDATA)>
+		<!ELEMENT d (#PCDATA)>
+		`)
+		defer destroy(c)
+
+		expect_xml(t, c, `<doc><a/><b/></doc>`, true)
+		expect_xml(t, c, `<doc><a/><c/><b/><c/><d/></doc>`, true)
+		expect_xml(t, c, `<doc><b/><a/></doc>`, false)
+		expect_xml(t, c, `<doc><a/><d/><b/></doc>`, false)
+		expect_xml(t, c, `<doc><a/><b/><d/><c/></doc>`, false)
+		expect_xml(t, c, `<doc><a/></doc>`, false)
+	}
+
+	// 3. Repeatable DTD sequence `(a, b)+` rejects grouped non-alternating order.
+	{
+		c := must_compile_dtd(t, `
+		<!ELEMENT pair (a, b)+>
+		<!ELEMENT a (#PCDATA)>
+		<!ELEMENT b (#PCDATA)>
+		`)
+		defer destroy(c)
+
+		expect_xml(t, c, `<pair><a/><b/></pair>`, true)
+		expect_xml(t, c, `<pair><a/><b/><a/><b/></pair>`, true)
+		expect_xml(t, c, `<pair><a/><a/><b/><b/></pair>`, false)
+		expect_xml(t, c, `<pair><a/><b/><a/></pair>`, false)
+	}
+
+	// 4. DTD mixed content `(#PCDATA | em | strong)*` remains unordered per XML 1.0 §3.2.2.
+	{
+		c := must_compile_dtd(t, `
+		<!ELEMENT para (#PCDATA | em | strong)*>
+		<!ELEMENT em (#PCDATA)>
+		<!ELEMENT strong (#PCDATA)>
+		`)
+		defer destroy(c)
+
+		expect_xml(t, c, `<para>hi<em>a</em><strong>b</strong><em>c</em></para>`, true)
+		expect_xml(t, c, `<para><strong>b</strong><em>a</em></para>`, true)
+	}
 }

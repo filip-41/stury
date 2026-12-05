@@ -105,7 +105,8 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		defer if !fast_exit { schema.destroy(sa) }
 		defer if !fast_exit { schema.destroy(sb) }
 		if !oka || !okb { return EXIT_USAGE }
-		code := report_schema_compare(o, sa.description, sb.description, &osink, stderr_w, alloc)
+		new_path := o.new_schema if two_named else o.files[1]
+		code := report_schema_compare(o, sa.description, sb.description, new_path, &osink, stderr_w, alloc)
 		return report_stdout_error(stderr_w, osink.io_err) if !out_stream_flush(&osink) else code
 	}
 
@@ -165,7 +166,7 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		db, code_b := infer_one_desc(o, o.files[1], stdin_override, runner, stderr_w, alloc)
 		defer if !fast_exit { engine.destroy_schema_description(&db) }
 		if code_b != EXIT_OK { return code_b }
-		code := report_schema_compare(o, &da, &db, &osink, stderr_w, alloc)
+		code := report_schema_compare(o, &da, &db, o.files[1], &osink, stderr_w, alloc)
 		return report_stdout_error(stderr_w, osink.io_err) if !out_stream_flush(&osink) else code
 	}
 
@@ -507,7 +508,7 @@ write_json_escaped_string :: proc(sb: ^strings.Builder, s: string) {
 	strings.write_byte(sb, '"')
 }
 
-@(private = "file")
+@(private)
 write_steps :: proc(sb: ^strings.Builder, steps: []tape.Step, as_json: bool) {
 	strings.write_byte(sb, '[' if as_json else '.')
 	for s, i in steps {
@@ -528,10 +529,36 @@ write_steps :: proc(sb: ^strings.Builder, steps: []tape.Step, as_json: bool) {
 }
 
 @(private = "file")
-report_schema_compare :: proc(o: ^Options, old, new: ^engine.Schema_Description, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
+report_schema_compare :: proc(o: ^Options, old, new: ^engine.Schema_Description, new_path: string, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
 	c, err := schema.compare(old, new, {format_assert = o.format_assert}, alloc)
 	if err != nil { fmt.wprintln(stderr_w, "stury: error: out of memory"); return EXIT_RUNTIME }
 	defer schema.comparison_destroy(&c)
+
+	proven := c.old_in_new.verdict == .Yes && c.new_in_old.verdict == .Yes
+	exit_code := EXIT_FALSY
+	switch o.compat {
+	case .None:     exit_code = EXIT_OK if (proven && len(c.changes) == 0) else EXIT_FALSY
+	case .Backward: exit_code = EXIT_OK if c.old_in_new.verdict == .Yes else EXIT_FALSY
+	case .Forward:  exit_code = EXIT_OK if c.new_in_old.verdict == .Yes else EXIT_FALSY
+	case .Full:     exit_code = EXIT_OK if proven else EXIT_FALSY
+	}
+
+	if is_ci_report(o.report) {
+		bguard: Locked_Allocator
+		balloc := locked_allocator_of(&bguard, alloc, o.budget.memory) if o.budget.memory > 0 else alloc
+		defer if o.budget.memory > 0 { locked_allocator_destroy(&bguard) }
+
+		ci_rep: CI_Report
+		ci_report_init(&ci_rep, balloc, "stury diff --compat")
+		defer ci_report_destroy(&ci_rep)
+		_ = ci_report_add_target(&ci_rep, new_path, "<schema>")
+		if exit_code != EXIT_OK && !ci_record_compat_findings(&ci_rep, o, new_path, &c, alloc) {
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			return EXIT_RUNTIME
+		}
+		if ecode, eok := ci_report_finish_emit(&ci_rep, o.report, osink, stderr_w, alloc); !eok { return ecode }
+		return exit_code
+	}
 
 	sb := strings.builder_make(alloc)
 	defer strings.builder_destroy(&sb)
@@ -565,18 +592,11 @@ report_schema_compare :: proc(o: ^Options, old, new: ^engine.Schema_Description,
 	   !print_inclusion(osink, &sb, o.diff_json, "forward", c.new_in_old, "new", "old", alloc) {
 		return EXIT_USAGE
 	}
-	proven := c.old_in_new.verdict == .Yes && c.new_in_old.verdict == .Yes
-	switch o.compat {
-	case .None:     return EXIT_OK if (proven && len(c.changes) == 0) else EXIT_FALSY
-	case .Backward: return EXIT_OK if c.old_in_new.verdict == .Yes else EXIT_FALSY
-	case .Forward:  return EXIT_OK if c.new_in_old.verdict == .Yes else EXIT_FALSY
-	case .Full:     return EXIT_OK if proven else EXIT_FALSY
-	}
-	return EXIT_FALSY
+	return exit_code
 }
 
 // The compact JSON text of `v`, owned by the caller. False when `v` has no JSON spelling.
-@(private = "file")
+@(private)
 value_json_text :: proc(v: engine.Schema_Value, alloc: runtime.Allocator) -> (string, bool) {
 	doc, ok := schema.value_document(v, alloc)
 	if !ok { return "", false }
@@ -584,7 +604,7 @@ value_json_text :: proc(v: engine.Schema_Value, alloc: runtime.Allocator) -> (st
 	return json_text(&doc, alloc)
 }
 
-@(private = "file")
+@(private)
 json_text :: proc(doc: ^tape.Document, alloc: runtime.Allocator) -> (string, bool) {
 	text, _, err := engine.write(doc, engine.spec_of_id(.Json), {}, alloc)
 	if err != nil {

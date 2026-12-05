@@ -119,7 +119,6 @@ Xsd_Complex_Type :: struct {
 	derivation:         Xsd_Derivation,
 	mixed:              bool,
 	any_attr:           bool,
-	open_content:       bool,
 }
 
 @(private)

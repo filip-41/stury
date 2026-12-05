@@ -1876,7 +1876,7 @@ cli_flag_validation_yaml_output_and_help_parity :: proc(t: ^testing.T) {
 		{"check", "--check", dummy},
 		{"--check", ".", dummy},
 		{"fmt", "--reflow", dummy},
-		{"fmt", "--diff", dummy},
+		{"check", "--diff", dummy},
 		{"fmt", "--patch", dummy},
 		{"fmt", "--set", dummy},
 		{"fmt", "--position", dummy},

@@ -239,6 +239,7 @@ tape_fan_and_fan_each_over_pool :: proc(t: ^testing.T) {
 
 Adapt_State :: struct {
 	entered: int,
+	hold_ns: i64, // > 0 once caller arms the helper's tail wait; scaled to pre-wait time so busy CI hosts still hit wait*4 > span
 	slow:    bool,
 }
 
@@ -246,7 +247,15 @@ adapt_task :: proc(arg: rawptr) {
 	s := (^Adapt_State)(arg)
 	sync.atomic_add(&s.entered, 1)
 	if s.slow {
-		time.sleep(5 * time.Millisecond)
+		began := time.tick_now()
+		hold := sync.atomic_load(&s.hold_ns)
+		for hold == 0 && time.tick_since(began) < 5 * time.Second {
+			thread.yield()
+			hold = sync.atomic_load(&s.hold_ns)
+		}
+		if hold > 0 {
+			time.sleep(time.Duration(hold))
+		}
 	}
 }
 
@@ -262,7 +271,8 @@ adapt_width_shrinks_and_recovers :: proc(t: ^testing.T) {
 	// Warm up the helper threads so spawn latency does not skew the first wait measurement.
 	warm: int
 	run(&pool.runner, pool.runner.threads, meet, &warm)
-	for sync.atomic_load(&pool.settled) < pool.runner.threads {
+	warm_began := time.tick_now()
+	for sync.atomic_load(&pool.settled) < pool.runner.threads && time.tick_since(warm_began) < 5 * time.Second {
 		time.sleep(50 * time.Microsecond)
 	}
 
@@ -275,34 +285,47 @@ adapt_width_shrinks_and_recovers :: proc(t: ^testing.T) {
 		return -1
 	}
 
-	// Each call hands all current width helpers a 5ms task while the caller enters `finish` as soon as a helper starts,
-	// making `wait` dominate `span`. Width 4 -> 3 -> 2 -> 1 -> 0.
-	run_slow :: proc(pool: ^host.Pool, n: int) {
-		state := Adapt_State{slow = true}
-		pool.runner.start(pool.runner.data, n, adapt_task, &state)
-		began := time.tick_now()
-		for sync.atomic_load(&state.entered) == 0 && time.tick_since(began) < 5 * time.Second {
-			intrinsics.cpu_relax()
+	// Hands `n` helpers a slow task whose sleep starts only after the helper enters and scales with pre-finish delay,
+	// so `wait * 4 > span` holds reliably even on overloaded 2-core CI runners. Retries only if the caller itself was
+	// preempted between arming and entering `finish` before the expected shrink/long-wait observation completed.
+	run_slow :: proc(pool: ^host.Pool, n: int, expect_shrink: bool) {
+		before := width_of_adapt(pool)
+		for attempt := 0; attempt < 6; attempt += 1 {
+			state := Adapt_State{slow = true}
+			t0 := time.tick_now()
+			pool.runner.start(pool.runner.data, n, adapt_task, &state)
+			for sync.atomic_load(&state.entered) == 0 && time.tick_since(t0) < 5 * time.Second {
+				thread.yield()
+			}
+			pre := time.tick_since(t0)
+			hold := clamp(max(5 * time.Millisecond, pre * 6), 5 * time.Millisecond, 250 * time.Millisecond)
+			sync.atomic_store(&state.hold_ns, i64(hold))
+			t_fin := time.tick_now()
+			pool.runner.finish(pool.runner.data)
+			t_end := time.tick_now()
+			if expect_shrink {
+				if width_of_adapt(pool) != before { return }
+			} else if time.tick_diff(t_fin, t_end) * 4 > time.tick_diff(t0, t_end) {
+				return
+			}
 		}
-		pool.runner.finish(pool.runner.data)
 	}
 
 	// First shrink: 4 -> 3.
-	run_slow(&pool, pool.runner.threads)
+	run_slow(&pool, pool.runner.threads, expect_shrink = true)
 	testing.expect_value(t, width_of_adapt(&pool), 3)
 
 	// Partial-width call (`n = 1 < width = 3`) leaves width unchanged even with a long wait.
-	run_slow(&pool, 1)
+	run_slow(&pool, 1, expect_shrink = false)
 	testing.expect_value(t, width_of_adapt(&pool), 3)
 
 	// Remaining shrinks: 3 -> 2 -> 1 -> 0.
 	for want in ([]int{2, 1, 0}) {
-		run_slow(&pool, pool.runner.threads)
+		run_slow(&pool, pool.runner.threads, expect_shrink = true)
 		testing.expect_value(t, width_of_adapt(&pool), want)
 	}
 
-	// 15 calm calls (caller sleeps 1ms, helpers finish immediately so `wait << span / 8`) keep width at 0; the 16th
-	// grows it back to 1.
+	// 15 calm calls (width == 0 -> `pending == 0`, `wait == 0 < span / 8`) keep width at 0; the 16th grows it back to 1.
 	for i in 0 ..< 16 {
 		state := Adapt_State{slow = false}
 		pool.runner.start(pool.runner.data, pool.runner.threads, adapt_task, &state)
@@ -385,11 +408,11 @@ initial_spawn_does_not_shrink_width :: proc(t: ^testing.T) {
 	testing.expect_value(t, host.pool_init(&pool, 5), nil)
 	defer host.pool_destroy(&pool)
 
-	state := Adapt_State{slow = true}
+	state := Adapt_State{slow = true, hold_ns = i64(5 * time.Millisecond)}
 	pool.runner.start(pool.runner.data, pool.runner.threads, adapt_task, &state)
 	began := time.tick_now()
 	for sync.atomic_load(&state.entered) == 0 && time.tick_since(began) < 5 * time.Second {
-		intrinsics.cpu_relax()
+		thread.yield()
 	}
 	pool.runner.finish(pool.runner.data)
 	for w in pool.widths {

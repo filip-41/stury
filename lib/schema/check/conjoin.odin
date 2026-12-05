@@ -184,6 +184,9 @@ conjoin_node :: proc(b: ^Builder, d: ^rules.Description, arena, tables: runtime.
 		if ao, has_a := rules.node_attributes(pn); has_a && !push_checked(b, &attr_parts, ao) { return rules.NONE }
 	}
 	if len(obj_parts) > 0 {
+		if len(b.obj_cms) > 0 && len(obj_parts) > 1 && any_obj_has_cm(b, obj_parts[:]) {
+			return refuse_conjoin(b, ck)
+		}
 		obj_idx, ok := conjoin_objects(b, d, tables, obj_parts[:])
 		if !ok { return refuse_conjoin(b, ck) }
 		merged.object = obj_idx
@@ -343,4 +346,12 @@ conjoin_pair :: proc(b: ^Builder, d: ^rules.Description, tables: runtime.Allocat
 	idx := rules.Node_Index(len(d.nodes))
 	if !push_checked(b, &d.nodes, rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1, all_of = all_of, resource = d.nodes[a].resource}) || !put_checked(b, &b.pairs, key, idx) { return rules.NONE, false }
 	return idx, true
+}
+
+@(private = "file", cold)
+any_obj_has_cm :: #force_no_inline proc(b: ^Builder, obj_parts: []i32) -> bool {
+	for oid in obj_parts {
+		if oid in b.obj_cms { return true }
+	}
+	return false
 }

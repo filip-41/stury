@@ -3,6 +3,7 @@
 // the places the witness search starts from.
 package schema
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:mem"
 import "core:slice"
@@ -25,6 +26,7 @@ Prover :: struct {
 	steps:         int,
 	exhausted:     bool,
 	has_bytes:     bool,
+	has_xml_order: bool,
 	why:           string,
 	running:       map[string]int,
 	patterns:      rules.Programs,
@@ -56,12 +58,20 @@ Attr_Focus :: struct {
 }
 
 @(private)
+desc_has_xml_order :: proc "contextless" (d: ^rules.Description) -> bool {
+	if d == nil { return false }
+	xext, ok := d.ext.(rules.Xml_Schema_Ext)
+	return ok && len(xext.content_models) > 0
+}
+
+@(private)
 prover_of :: proc(from, to: ^Side, scratch, backing: runtime.Allocator) -> Prover {
 	rs, rerr := regex.scratch_make(backing)
 	return {
 		from          = from,
 		to            = to,
 		has_bytes     = rules.description_uses_bytes(from.d) || rules.description_uses_bytes(to.d),
+		has_xml_order = desc_has_xml_order(from.d) || desc_has_xml_order(to.d),
 		running       = make(map[string]int, 32, scratch),
 		patterns      = make(rules.Programs, 8, scratch),
 		re_scratch    = rs,
@@ -645,10 +655,119 @@ object_included :: proc(p: ^Prover, an: []^rules.Node, have: ^rules.Rules, b: ^r
 	if b.object >= 0 && !members_included(p, blocks[:], &p.to.d.objects[b.object], depth) {
 		return false
 	}
+	if b.object >= 0 && p.has_xml_order && !xml_order_included(p, an, b.object) {
+		return false
+	}
 	if block, _, has := unevaluated_block(p.to.d, b, p.scratch); has && !members_included(p, blocks[:], &block, depth) {
 		return false
 	}
 	return true
+}
+
+@(private)
+xml_cm_included :: proc(have, want: ^rules.Xml_Content_Model, scratch: runtime.Allocator) -> bool {
+	if have.mixed && !want.mixed { return false }
+	if have.nullable && !want.nullable { return false }
+	if rules.xml_content_model_equal(have, want) { return true }
+	if have.linear && want.linear {
+		// Exact O(N) inclusion for two flat distinct-element linear sequences.
+		w_idx := make(map[string]int, len(want.particles), scratch)
+		for wp, j in want.particles {
+			if _, merr := map_insert(&w_idx, wp.name, j); merr != nil { return false }
+		}
+		prev_w := -1
+		for hp in have.particles {
+			wj, ok := w_idx[hp.name]
+			if !ok || wj <= prev_w { return false }
+			for k := prev_w + 1; k < wj; k += 1 {
+				if want.particles[k].min_occ > 0 { return false }
+			}
+			wp := want.particles[wj]
+			if hp.min_occ < wp.min_occ || hp.max_occ > wp.max_occ { return false }
+			prev_w = wj
+		}
+		for k := prev_w + 1; k < len(want.particles); k += 1 {
+			if want.particles[k].min_occ > 0 { return false }
+		}
+		return true
+	}
+	if have.linear || want.linear { return false }
+	if have.first_mask == 0 || have.accept_mask == 0 { return true }
+
+	// Exact Glushkov NFA language inclusion `L(have) ⊆ L(want)` via bounded product BFS on `(pos_a, mask_b)`.
+	MAX_PROD_STATES :: 2048
+	State :: struct {
+		pos_a:  i8, // -1 = start before first symbol; 0..63 = current position in `have`
+		mask_b: u64,
+	}
+	visited := make(map[State]struct{}, 32, scratch)
+	queue := make([dynamic]State, 0, 32, scratch)
+	start := State{pos_a = -1, mask_b = 0}
+	if _, merr := map_insert(&visited, start, struct{}{}); merr != nil { return false }
+	if _, aerr := append(&queue, start); aerr != nil { return false }
+
+	for head := 0; head < len(queue); head += 1 {
+		st := queue[head]
+		next_a := have.first_mask if st.pos_a < 0 else have.particles[st.pos_a].follow_mask
+		if next_a == 0 { continue }
+		next_b: u64
+		if st.pos_a < 0 {
+			next_b = want.first_mask
+		} else {
+			for mb := st.mask_b; mb != 0; mb &= mb - 1 {
+				next_b |= want.particles[intrinsics.count_trailing_zeros(mb)].follow_mask
+			}
+		}
+		for ma := next_a; ma != 0; ma &= ma - 1 {
+			ia := intrinsics.count_trailing_zeros(ma)
+			pa := &have.particles[ia]
+			sb_next := u64(0)
+			if pa.is_any {
+				for mb := next_b; mb != 0; mb &= mb - 1 {
+					ib := intrinsics.count_trailing_zeros(mb)
+					if want.particles[ib].is_any { sb_next |= u64(1) << uint(ib) }
+				}
+			} else {
+				for mb := next_b; mb != 0; mb &= mb - 1 {
+					ib := intrinsics.count_trailing_zeros(mb)
+					pb := &want.particles[ib]
+					if pb.is_any || pb.name == pa.name { sb_next |= u64(1) << uint(ib) }
+				}
+			}
+			if sb_next == 0 { return false }
+			if ((u64(1) << uint(ia)) & have.accept_mask) != 0 && (sb_next & want.accept_mask) == 0 {
+				return false
+			}
+			ns := State{pos_a = i8(ia), mask_b = sb_next}
+			if ns not_in visited {
+				if len(visited) >= MAX_PROD_STATES { return false }
+				if _, merr := map_insert(&visited, ns, struct{}{}); merr != nil { return false }
+				if _, aerr := append(&queue, ns); aerr != nil { return false }
+			}
+		}
+	}
+	return true
+}
+
+@(private = "file", cold)
+xml_order_included :: #force_no_inline proc(p: ^Prover, an: []^rules.Node, to_obj: i32) -> bool {
+	want, has_want := rules.xml_content_model_for(p.to.d, to_obj)
+	if !has_want { return true }
+	for a in an {
+		if a.object < 0 { continue }
+		if have, has_have := rules.xml_content_model_for(p.from.d, a.object); has_have {
+			if xml_cm_included(&have, &want, p.scratch) { return true }
+		}
+	}
+	return prover_refuse(p, "sequence")
+}
+
+@(private = "file", cold)
+xml_same_order :: #force_no_inline proc(p: ^Prover, x_obj, y_obj: i32) -> bool {
+	cm_x, has_x := rules.xml_content_model_for(p.from.d, x_obj)
+	cm_y, has_y := rules.xml_content_model_for(p.to.d, y_obj)
+	if has_x != has_y { return false }
+	return !has_x || rules.xml_content_model_equal(&cm_x, &cm_y)
 }
 
 @(private = "file")
@@ -964,8 +1083,9 @@ drain_same_work :: proc(p: ^Prover, work: ^[dynamic][2]rules.Node_Index, seen: ^
 		}
 		if x.object < 0 || y.object < 0 {
 			if x.object != y.object { return false }
-		} else if !queue_same_object(p, &p.from.d.objects[x.object], &p.to.d.objects[y.object], work) {
-			return false
+		} else {
+			if !queue_same_object(p, &p.from.d.objects[x.object], &p.to.d.objects[y.object], work) { return false }
+			if p.has_xml_order && !xml_same_order(p, x.object, y.object) { return false }
 		}
 		if (x.attributes | y.attributes) != 0 {
 			if x.attributes <= 0 || y.attributes <= 0 {

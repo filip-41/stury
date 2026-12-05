@@ -21,14 +21,29 @@ BUILD_CONFIG_LINE :: BUILD_CONFIG + "\n"
 @(private = "file")
 OPT_MODE :: "-o:speed" when ODIN_OPTIMIZATION_MODE == .Speed else "-o:aggressive" when ODIN_OPTIMIZATION_MODE == .Aggressive else "-o:size" when ODIN_OPTIMIZATION_MODE == .Size else "-o:minimal" when ODIN_OPTIMIZATION_MODE == .Minimal else "-o:none"
 
-Command :: enum u8 { Run, Check, Fmt, Edit, Schema, Diff }
+Command :: enum u8 { Run, Check, Fmt, Edit, Schema, Diff, Completions }
 Schema_Verb :: enum u8 { None, Infer, Sample, Odin, Check, Diff }
 Compat :: enum u8 { None, Backward, Forward, Full }
-Report_Kind :: enum u8 { Lines, Basic, Problem }
+Report_Kind :: enum u8 { Lines, Basic, Problem, Json, Sarif, Github, Gitlab, Junit }
 Color_Mode :: enum u8 { Auto, Always, Never }
 Output_Render :: enum u8 { None, Table, Markdown }
 Var_Kind :: enum u8 { Arg, Arg_Json, Raw_File, Slurp_File }
 Rest_Mode :: enum u8 { Files, Args, Json_Args }
+
+@(private, rodata)
+REPORT_CHOICES := [?]string{"lines", "basic", "problem", "json", "sarif", "github", "gitlab", "junit"}
+@(private, rodata)
+COMPAT_CHOICES := [?]string{"backward", "forward", "full"}
+@(private, rodata)
+XML_ARRAYS_CHOICES := [?]string{"auto", "always", "schema"}
+@(private, rodata)
+YAML_SCHEMA_CHOICES := [?]string{"core", "json", "failsafe", "1.1"}
+@(private, rodata)
+DUPS_CHOICES := [?]string{"default", "last", "first", "all", "refuse"}
+@(private, rodata)
+SCHEMA_DRAFT_CHOICES := [?]string{"4", "6", "7", "2019-09", "2020-12"}
+@(private, rodata)
+SHELL_CHOICES := [?]string{"bash", "zsh", "fish"}
 
 Var_Spec :: struct {
 	name: string,
@@ -102,6 +117,7 @@ Options :: struct {
 	show_help:         bool,
 	show_version:      bool,
 	show_build_config: bool,
+	any_flag_seen:     bool,
 	indent:            i8,
 	color_mode:        Color_Mode,
 	from_spec:         engine.Spec,
@@ -129,8 +145,11 @@ Options :: struct {
 	old_schema:        string,
 	new_schema:        string,
 	schema_draft:      Maybe(schema.Draft),
-	report:            Report_Kind,
-	compat:            Compat,
+	report:               Report_Kind,
+	report_set:           bool,
+	baseline_file:        string,
+	update_baseline_file: string,
+	compat:               Compat,
 	dsv_in:            tape.Dsv_Options,
 	dsv_out:           tape.Dsv_Options,
 	dsv_tolerate:      tape.Tolerances,
@@ -323,6 +342,17 @@ validate_options :: proc(o: ^Options) -> string {
 	is_sample := cmd == .Schema && sv == .Sample
 	is_diff := cmd == .Diff || (cmd == .Schema && sv == .Diff)
 	is_check := cmd == .Check || (cmd == .Schema && sv == .Check)
+	if cmd == .Completions {
+		if o.any_flag_seen {
+			return strings.clone("completions takes no options (only <bash|zsh|fish> or --help)", a)
+		}
+		if len(o.files) != 1 {
+			return strings.clone("usage: stury completions <bash|zsh|fish>", a)
+		}
+		if o.files[0] != "bash" && o.files[0] != "zsh" && o.files[0] != "fish" {
+			return fmt.aprintf("unknown shell %q (expected bash, zsh, or fish)", o.files[0], allocator = a)
+		}
+	}
 	has_cf := o.check_filter != nil
 	Rule :: struct { bad: bool, msg: string }
 	rules := [?]Rule{
@@ -335,7 +365,22 @@ validate_options :: proc(o: ^Options) -> string {
 		{has_cf && len(o.globs) > 0, "--glob cannot be combined with check --filter"},
 		{has_cf && o.files_from != "", "--files-from cannot be combined with check --filter"},
 		{has_cf && o.no_ignore, "--no-ignore cannot be combined with check --filter"},
-		{has_cf && o.report == .Basic, "--report basic does not apply to check --filter; use lines or problem"},
+		{has_cf && o.report == .Basic, "--report basic does not apply to check --filter; use lines, problem, json, sarif, github, gitlab, or junit"},
+		{is_check && o.quarantine != "" && is_ci_report(o.report), "--quarantine cannot be combined with --report json, sarif, github, gitlab, or junit"},
+		{(o.baseline_file != "" || o.update_baseline_file != "") && !is_check, "--baseline and --update-baseline only apply to check"},
+		{o.baseline_file != "" && o.update_baseline_file != "", "--baseline and --update-baseline are mutually exclusive"},
+		{(o.baseline_file != "" || o.update_baseline_file != "") && o.quarantine != "", "--quarantine cannot be combined with --baseline or --update-baseline"},
+		{o.update_baseline_file != "" && o.report_set, "--update-baseline cannot be combined with --report"},
+		{o.report_set && !is_check && cmd != .Fmt && cmd != .Edit && !is_diff, "--report only applies to check, diff --compat, fmt --check, and edit --check"},
+		{o.report_set && cmd == .Fmt && !o.check, "--report only applies to fmt --check"},
+		{o.report_set && cmd == .Fmt && (o.report == .Basic || o.report == .Problem), "--report basic and problem do not apply to fmt --check; use lines, json, sarif, github, gitlab, or junit"},
+		{o.report_set && cmd == .Edit && !o.check, "--report only applies to edit --check"},
+		{o.report_set && cmd == .Edit && (o.report == .Basic || o.report == .Problem), "--report basic and problem do not apply to edit --check; use lines, json, sarif, github, gitlab, or junit"},
+		{(cmd == .Edit || cmd == .Fmt) && o.diff_preview && is_ci_report(o.report), "--diff cannot be combined with --report json, sarif, github, gitlab, or junit"},
+		{o.report_set && is_diff && o.compat == .None, "--report only applies to diff --compat"},
+		{o.report_set && is_diff && (o.report == .Basic || o.report == .Problem), "--report basic and problem do not apply to diff --compat; use lines, json, sarif, github, gitlab, or junit"},
+		{is_diff && o.diff_json && is_ci_report(o.report), "--json cannot be combined with --report json, sarif, github, gitlab, or junit"},
+		{o.report_set && is_diff && o.compat != .None && !((cmd == .Schema && sv == .Diff) || o.diff_shape || (o.old_schema != "" && o.new_schema != "") || ((o.schema_file != "" || o.schema_flag_set) && len(o.files) == 2 && o.old_schema == "" && o.new_schema == "")), "--report on diff --compat requires two schemas (--schema, --old-schema/--new-schema, --shape, or schema diff)"},
 		{o.jsonpath && cmd != .Run && !(is_check && has_cf), "--jsonpath can only be used with query execution or check --filter"},
 		{len(o.with_sources) > 0 && cmd != .Run, "--with can only be used with query execution"},
 		{len(o.with_sources) > 0 && o.jsonpath, "--with cannot be combined with --jsonpath"},
@@ -349,11 +394,11 @@ validate_options :: proc(o: ^Options) -> string {
 	}
 	rules2 := [?]Rule{
 		{(o.plan_out != "" || o.plan_file != "") && cmd != .Run, "--plan-out/--plan-file can only be used with query execution"},
-		{len(o.redact_paths) > 0 && !(cmd == .Check || (cmd == .Schema && sv == .Check)), "--redact only applies to check (--report problem or --quarantine)"},
+		{len(o.redact_paths) > 0 && !(cmd == .Check || (cmd == .Schema && sv == .Check)), "--redact only applies to check (--report problem|json|sarif|github|gitlab|junit or --quarantine)"},
 		{o.in_place && cmd != .Fmt && cmd != .Edit, "--in-place only applies to fmt and edit"},
 		{o.check && cmd != .Fmt && cmd != .Edit, "--check only applies to fmt and edit"},
 		{o.reflow && cmd != .Edit, "--reflow only applies to edit"},
-		{o.diff_preview && cmd != .Edit, "--diff only applies to edit"},
+		{o.diff_preview && cmd != .Edit && cmd != .Fmt, "--diff only applies to fmt and edit"},
 		{o.diff_patch && cmd != .Diff, "--patch only applies to diff"},
 		{o.diff_merge_patch && cmd != .Diff, "--merge-patch only applies to diff"},
 		{o.diff_patch && o.diff_merge_patch, "--patch and --merge-patch are mutually exclusive"},
@@ -370,6 +415,7 @@ validate_options :: proc(o: ^Options) -> string {
 		{o.invalid && !is_sample, "--invalid only applies to schema sample"},
 		{o.schema_package_set && !(cmd == .Schema && sv == .Odin), "--package only applies to schema odin"},
 		{(cmd == .Edit || cmd == .Fmt) && o.in_place && o.check, "--in-place rewrites each file; --check only reads it"},
+		{(cmd == .Edit || cmd == .Fmt) && o.in_place && o.diff_preview, "--in-place and --diff are mutually exclusive"},
 		{o.in_place && len(o.files) == 0 && o.files_from == "", "--in-place requires at least one file"},
 		{len(o.globs) > 0 && !can_walk_command(cmd, sv), "--glob only applies to filter runs, check, fmt, edit, and schema infer"},
 		{o.no_ignore && !can_walk_command(cmd, sv), "--no-ignore only applies to filter runs, check, fmt, edit, and schema infer"},
@@ -484,7 +530,8 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 	case .Check:  _, err = io.write_string(w, HELP_CHECK)
 	case .Fmt:    _, err = io.write_string(w, HELP_FMT)
 	case .Edit:   _, err = io.write_string(w, HELP_EDIT)
-	case .Diff:   _, err = io.write_string(w, HELP_DIFF)
+	case .Diff:        _, err = io.write_string(w, HELP_DIFF)
+	case .Completions: _, err = io.write_string(w, HELP_COMPLETIONS)
 	case .Schema:
 		switch schema_verb {
 		case .None:   _, err = io.write_string(w, HELP_SCHEMA)
@@ -503,7 +550,7 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 @(private)
 HELP_MAIN :: "stury - JSON, JSONC, JSON5, TOML, XML, CSV/TSV, CBOR, YAML, HTML and MessagePack processor [version " + VERSION + "]\n" +
 `Usage:  stury [options] <jq filter> [file...] | stury --jsonpath [options] <jsonpath> [file...]
-        stury check|fmt|edit|diff|schema [options] ...
+        stury check|fmt|edit|diff|schema|completions [options] ...
 Options: -n -R -s -c -r -j --raw-output0 -a -S -C -M -b --unbuffered --tab --indent N -e -f -L dir
          --arg k v --argjson k v --rawfile k f --slurpfile k f --with k=[fmt:]f
          --args --jsonargs --jsonpath/--path --seq --stream --stream-errors --follow --each --no-filename
@@ -528,7 +575,8 @@ Options: --filter expr --jsonpath/--path -f -n -s -R -L dir --arg k v --argjson 
          --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
          --schema file --schema-ref dir --schema-draft 4|6|7|2019-09|2020-12 --format-assert
-         --max-errors N --report lines|basic|problem --redact /ptr
+         --max-errors N --report lines|basic|problem|json|sarif|github|gitlab|junit --redact /ptr
+         --baseline file --update-baseline file
          --dups policy --skip-bad --quarantine file --threads N
          --max-depth N --max-memory N --max-nodes N --expansion-limit N
 Note: --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and DTD (.dtd or .xml with internal DOCTYPE).
@@ -542,8 +590,8 @@ Options: --from/--in fmt --to/--out fmt --seq -g/--glob pat --files-from f --no-
          --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
          --out-delimiter c --out-comment c --out-no-header --crlf --grow-header
-         --indent N|--tab|-c|-S|-a|-C|-M -i|--in-place|--check
-         --schema file --schema-ref dir --schema-draft d --format-assert
+         --indent N|--tab|-c|-S|-a|-C|-M --facts -i|--in-place|--check|-d|--diff [--report lines|json|sarif|github|gitlab|junit]
+         --schema file --schema-ref dir --schema-draft d --format-assert --max-errors N
          --dups policy --skip-bad --quarantine file --threads N
          --max-depth N --max-memory N --max-nodes N --expansion-limit N
 `
@@ -551,12 +599,12 @@ Options: --from/--in fmt --to/--out fmt --seq -g/--glob pat --files-from f --no-
 @(private = "file")
 HELP_EDIT :: `Usage: stury edit [options] <jq filter> [file...]
        stury edit [options] --patch <file> | --merge-patch <file> [file...]
-Options: --from/--in fmt --to/--out fmt --patch f --merge-patch f --seq -R -s -f -L dir
+Options: --from/--in fmt --to/--out fmt --patch f --merge-patch f --seq -R -s -e -f -L dir
          -g/--glob pat --files-from f --no-ignore
          --arg k v --argjson k v --rawfile k f --slurpfile k f
          --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N --unread-entities
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
-         --indent N|--tab|-c|-S|-a --reflow -i|--in-place|--check|--diff
+         --indent N|--tab|-c|-S|-a --reflow -i|--in-place|--check|-d|--diff [--report lines|json|sarif|github|gitlab|junit]
          --dups policy --max-depth N --max-memory N --max-steps N --max-nodes N --expansion-limit N
 `
 
@@ -564,7 +612,7 @@ Options: --from/--in fmt --to/--out fmt --patch f --merge-patch f --seq -R -s -f
 HELP_DIFF :: `Usage: stury diff [options] <old> <new>
        stury diff --schema [--compat backward|forward|full] <old> <new> | --old-schema f --new-schema f
 Options: --patch --merge-patch --json --facts --set|--position --key [path=]member --shape --ranges
-         --schema --old-schema f --new-schema f --compat backward|forward|full
+         --schema --old-schema f --new-schema f --compat backward|forward|full --report lines|json|sarif|github|gitlab|junit
          --schema-ref dir --schema-draft d --format-assert --xml-arrays schema
          --from/--in fmt --seq --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
          --dups policy --max-depth N --max-memory N --max-nodes N --expansion-limit N
@@ -589,8 +637,7 @@ Options: --from/--in fmt --to/--out fmt --ranges --indent N|--tab|-c
          --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
          --dups policy --max-depth N --max-memory N --max-nodes N --expansion-limit N
-Note: --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and DTD (.dtd or .xml with internal DOCTYPE).
-      CSV/TSV cells are strings by default; pass --infer for numeric/boolean/null typing.
+Note: CSV/TSV cells are strings by default; pass --infer for numeric/boolean/null typing.
 `
 
 @(private = "file")
@@ -616,7 +663,8 @@ Options: --filter expr --jsonpath/--path -f -n -s -R -L dir --arg k v --argjson 
          --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
          --schema file --schema-ref dir --schema-draft 4|6|7|2019-09|2020-12 --format-assert
-         --max-errors N --report lines|basic|problem --redact /ptr
+         --max-errors N --report lines|basic|problem|json|sarif|github|gitlab|junit --redact /ptr
+         --baseline file --update-baseline file
          --dups policy --skip-bad --quarantine file --threads N
          --max-depth N --max-memory N --max-nodes N --expansion-limit N
 Note: --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and DTD (.dtd or .xml with internal DOCTYPE).
@@ -626,9 +674,18 @@ Note: --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and 
 @(private = "file")
 HELP_SCHEMA_DIFF :: `Usage: stury schema diff [options] <old> <new>
        stury schema diff [options] --old-schema f --new-schema f
-Options: --compat backward|forward|full --json --shape --ranges --schema
+Options: --compat backward|forward|full --report lines|json|sarif|github|gitlab|junit --json --shape --ranges --schema
          --old-schema f --new-schema f --schema-ref dir --schema-draft d --format-assert
          --from/--in fmt --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
          --max-depth N --max-memory N --max-nodes N --expansion-limit N
 Note: Accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and DTD (.dtd).
+`
+
+@(private = "file")
+HELP_COMPLETIONS :: `Usage: stury completions <bash|zsh|fish>
+Generate shell completion scripts to stdout.
+Examples:
+  stury completions bash > ~/.local/share/bash-completion/completions/stury
+  stury completions zsh  > "${fpath[1]}/_stury"
+  stury completions fish > ~/.config/fish/completions/stury.fish
 `

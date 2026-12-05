@@ -414,8 +414,8 @@ on_key_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t
 			if colon > 0 && key_str[colon + 1:] == h.frames[h.sp - 1].key_name { same = true }
 		}
 		if same {
-			if .Xml_Check in top_flags && (colon > 0 || len(h.plan.target_ns) > 0) {
-				if !xml_note_key_ns(h, key_str, owned, colon, t.lo, h.frames[h.sp - 1].owner) {
+			if .Xml_Check in top_flags {
+				if !on_key_group_xml(h, key_str, owned, colon, t.lo) {
 					if owned { delete(key_str, h.scratch) }
 					return s, .Stop
 				}
@@ -786,6 +786,15 @@ try_open_factored :: proc($XML: bool, h: ^Checker, s: hook.Regs, t: tape.Token, 
 				when XML {
 					has_ns := xml_take_has_ns_ctx(h)
 					f^ = {flags = flag_if(t.kind == .Object, .Is_Object) + {.Is_Factored} + flag_if(is_choice, .Is_Choice) + flag_if(t.kind == .Object, .Xml_Check) + flag_if(has_ns, .Has_Xml_Ns), owner = r, parent_b = s.b, open_at = t.lo, tracker_idx = -1}
+					if t.kind == .Object && fac.cm > 0 {
+						if !xml_cm_push(h, h.sp, fac.cm - 1) {
+							h.sp -= 1
+							h.nf -= 1
+							factored_cleanup(h, factored_at(h, h.nf))
+							if has_ns { xml_pop_ns(h) }
+							return s, .Stop, true
+						}
+					}
 				} else {
 					f^ = {flags = flag_if(t.kind == .Object, .Is_Object) + {.Is_Factored} + flag_if(is_choice, .Is_Choice), owner = r, parent_b = s.b, open_at = t.lo, tracker_idx = -1}
 				}
@@ -910,6 +919,16 @@ open_container_impl :: #force_inline proc "contextless" ($XML: bool, h: ^Checker
 			open_at = t.lo, tracker_idx = -1,
 			flags = flag_if(is_obj, .Is_Object) + flag_if(is_choice, .Is_Choice) + flag_if(can_seq, .In_Seq) + flag_if(count_keys && is_obj, .Count_Keys) + flag_if(saved_failed, .Saved_Failed) + flag_if(is_obj, .Xml_Check) + flag_if(has_ns, .Has_Xml_Ns),
 		}
+		if is_obj && len(h.plan.cm_blocks) > 0 {
+			if cm_ref := h.plan.cm_blocks[r.meta]; cm_ref > 0 {
+				if !xml_cm_push_ctx(h, h.sp, cm_ref - 1) {
+					h.sp -= 1
+					if is_choice { h.choice_depth -= 1 }
+					if has_ns { xml_pop_ns_ctx(h) }
+					return s, .Stop
+				}
+			}
+		}
 	} else {
 		f^ = {
 			owner = r, parent_b = s.b, block_start = r.first if is_obj else nil,
@@ -1032,7 +1051,11 @@ on_end_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t
 	h.sp -= 1
 	f := &h.frames[h.sp]
 	if .Has_Xml_Ns in f.flags { xml_pop_ns(h) }
-	if .Xml_Check in f.flags { xml_clear_pending_attrs(h) }
+	if .Xml_Check in f.flags {
+		if out_s, out_act, handled := on_end_xml_cold(h, f, s); handled {
+			return out_s, out_act
+		}
+	}
 	if .Key_Owned in f.flags {
 		delete(f.key_name, h.scratch)
 		f.flags -= {.Key_Owned}

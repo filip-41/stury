@@ -57,8 +57,12 @@ CSV/TSV, CBOR, and MessagePack
 .IR d ]
 [\-\-format\-assert] [\-\-max\-errors
 .IR n ]
-[\-\-report lines|basic|problem] [\-\-redact
+[\-\-redact
 .IR /ptr ]]
+[\-\-report lines|basic|problem|json|sarif|github|gitlab|junit]
+[\-\-baseline
+.IR file |\-\-update\-baseline
+.IR file ]
 [\-g|\-\-glob
 .IR pat ]...
 [\-\-files\-from
@@ -85,7 +89,10 @@ CSV/TSV, CBOR, and MessagePack
 .IR d ]
 [\-\-format\-assert] [\-\-max\-errors
 .IR n ]
-[\-\-report lines|problem]
+[\-\-report lines|problem|json|sarif|github|gitlab|junit]
+[\-\-baseline
+.IR file |\-\-update\-baseline
+.IR file ]
 .br
 .B stury fmt
 [\-\-from
@@ -96,7 +103,9 @@ CSV/TSV, CBOR, and MessagePack
 .IR policy ]
 [\-\-schema
 .IR file ]
-[\-i|\-\-in\-place|\-\-check] [\-c|\-\-indent
+[\-i|\-\-in\-place|\-\-check|\-d|\-\-diff]
+[\-\-report lines|json|sarif|github|gitlab|junit]
+[\-c|\-\-indent
 .IR n |\-\-tab]
 [\-S] [\-a] [\-\-facts] [\-g|\-\-glob
 .IR pat ]...
@@ -109,7 +118,8 @@ CSV/TSV, CBOR, and MessagePack
 .B stury edit
 [\-\-from
 .IR format |\-\-seq|\-R]
-[\-s] [\-\-reflow] [\-i|\-\-in\-place|\-\-check|\-\-diff]
+[\-s] [\-\-reflow] [\-i|\-\-in\-place|\-\-check|\-d|\-\-diff]
+[\-\-report lines|json|sarif|github|gitlab|junit]
 [\-c|\-\-indent
 .IR n |\-\-tab]
 [\-S] [\-a] [\-e] [\-f
@@ -136,11 +146,15 @@ CSV/TSV, CBOR, and MessagePack
 .B stury diff
 \-\-shape [\-\-from
 .IR format ]
-[\-\-compat backward|forward|full] [\-\-json] [\-\-ranges]
+[\-\-compat backward|forward|full]
+[\-\-report lines|json|sarif|github|gitlab|junit]
+[\-\-json] [\-\-ranges]
 .I old new
 .br
 .B stury diff
-\-\-schema [\-\-compat backward|forward|full] [\-\-schema\-ref
+\-\-schema [\-\-compat backward|forward|full]
+[\-\-report lines|json|sarif|github|gitlab|junit]
+[\-\-schema\-ref
 .IR dir ]
 [\-\-schema\-draft
 .IR d ]
@@ -152,7 +166,9 @@ CSV/TSV, CBOR, and MessagePack
 .I file
 \-\-new\-schema
 .I file
-[\-\-compat backward|forward|full] [\-\-schema\-ref
+[\-\-compat backward|forward|full]
+[\-\-report lines|json|sarif|github|gitlab|junit]
+[\-\-schema\-ref
 .IR dir ]
 [\-\-schema\-draft
 .IR d ]
@@ -226,6 +242,9 @@ CSV/TSV, CBOR, and MessagePack
 .B stury schema check|diff
 [\fIoptions\fR...]
 .br
+.B stury completions
+.I bash|zsh|fish
+.br
 .B stury
 \-h | \-V | \-\-build\-configuration
 .SH DESCRIPTION
@@ -244,7 +263,7 @@ This page covers stury's subcommands, options, formats, and differences
 from jq.
 .PP
 A subcommand (\fBcheck\fR, \fBvalidate\fR, \fBfmt\fR, \fBedit\fR,
-\fBdiff\fR, or \fBschema\fR) is recognized when it is the first non\-option
+\fBdiff\fR, \fBschema\fR, or \fBcompletions\fR) is recognized when it is the first non\-option
 argument before \-\- (unless \-f or \-\-from\-file appeared earlier).
 With no
 .I file
@@ -262,14 +281,18 @@ An empty or whitespace\-only JSON input exits 5 (\fBNo JSON text\fR),
 except under \-\-seq where zero records pass.
 With \fB\-\-schema\fR \fIfile\fR, checks each input against a JSON Schema
 (Drafts 4, 6, 7, 2019\-09, 2020\-12, authored in JSON, YAML, or TOML),
-SQL DDL (\fB.sql\fR/\fB.ddl\fR), W3C XML Schema 1.0/1.1 (\fB.xsd\fR or
+SQL DDL (\fB.sql\fR/\fB.ddl\fR), W3C XML Schema 1.0/1.1 subset (\fB.xsd\fR or
 \fB.xml\fR/stdin with \fB<xs:schema>\fR), or XML DTD (\fB.dtd\fR or
 \fB.xml\fR/stdin with an internal \fB<!DOCTYPE [...]>\fR subset).
-XML validation against XSD/DTD enforces XML attributes, XSD scalar types,
+XML validation against XSD/DTD enforces typed XML attributes, child\-element
+order for \fBxs:sequence\fR and DTD content models, XSD scalar types,
 single and repeated child elements, and prefixed \fBtargetNamespace\fR
-elements directly without extra flags (child order in \fBxs:sequence\fR is
-not enforced, and external \fBxs:include\fR/\fBxs:import\fR or DTD URI
-fetches are refused).
+elements directly without extra flags.
+Unsupported XSD constructs (\fBxs:assert\fR/\fBxs:assertion\fR,
+\fBxs:unique\fR/\fBxs:key\fR/\fBxs:keyref\fR, \fBxs:alternative\fR,
+\fBxs:openContent\fR/\fBxs:defaultOpenContent\fR, \fBsubstitutionGroup\fR,
+and external \fBxs:include\fR/\fBxs:import\fR or DTD URI fetches) fail closed
+at compile time.
 With \fB\-\-filter\fR \fIexpr\fR \fB\-\-schema\fR \fIfile\fR (or
 \fB\-\-jsonpath\fR), statically checks a jq filter (including XML
 \fB.&attr\fR attribute steps) or RFC 9535 JSONPath query against the
@@ -277,10 +300,14 @@ schema without reading input files, reporting invalid member, attribute,
 or index accesses with \fBdid you mean\fR suggestions (exits 0 if valid,
 1 on filter errors, 2 on usage/schema error, 3 on filter syntax error;
 supports \fB\-f\fR, \fB\-n\fR, \fB\-s\fR, \fB\-R\fR, \fB\-\-from\fR,
-\fB\-\-no\-header\fR, \fB\-\-infer\fR, \fB\-\-max\-errors\fR, and
-\fB\-\-report lines|problem\fR).
+\fB\-\-no\-header\fR, \fB\-\-infer\fR, \fB\-\-max\-errors\fR,
+\fB\-\-baseline\fR/\fB\-\-update\-baseline\fR, and
+\fB\-\-report lines|problem|json|sarif|github|gitlab|junit\fR).
+Pass \fB\-\-baseline\fR \fIfile\fR to suppress findings matching
+line\-independent SHA\-256 fingerprints recorded by
+\fB\-\-update\-baseline\fR \fIfile\fR.
 Syntax errors exit 5; valid syntax failing the schema exits 1; schema
-load/compile errors exit 2.
+or baseline load/compile errors exit 2.
 .TP
 .B fmt
 Reformats inputs or transcodes them with \fB\-\-to\fR.
@@ -301,7 +328,8 @@ edit record by record (\fBempty\fR drops a record, multiple outputs insert
 records, \fB\-s\fR passes the record array).
 Pass \fB\-\-reflow\fR to allow reformatting containers when an edit
 conflicts with the original layout.
-\fB\-\-to\fR cannot be combined with \fBedit\fR.
+\fB\-\-to\fR is supported with \fB\-\-patch\fR and \fB\-\-merge\-patch\fR
+(for jq filter edits, each file is written in its own format).
 .TP
 .B diff
 Compares two documents structurally (exiting 0 if identical, 1 if
@@ -339,6 +367,10 @@ types.
 \fBschema diff\fR is an alias for \fBstury diff \-\-schema\fR (implies
 \fB\-\-schema\fR, so \fBstury schema diff [\-\-compat ...] \fIold new\fR
 compares two schemas directly).
+.TP
+.B completions \fIbash|zsh|fish\fR
+Prints shell completion scripts for \fBbash\fR, \fBzsh\fR, or \fBfish\fR
+to standard output, dynamically including all formats and options.
 .SH OPTIONS
 Single\-argument long options accept both \fB\-\-opt value\fR and
 \fB\-\-opt=value\fR.
@@ -466,7 +498,15 @@ stdout.
 .TP
 .BI \-\-redact " /ptr"
 Repeatable RFC 6901 JSON Pointer redacting offending values at or below
-\fI/ptr\fR in \fB\-\-report problem\fR and \fB\-\-quarantine\fR messages.
+\fI/ptr\fR in \fB\-\-report problem\fR,
+\fB\-\-report json|sarif|github|gitlab|junit\fR, and
+\fB\-\-quarantine\fR messages.
+.TP
+.BI "\-\-baseline " file ", \-\-update\-baseline " file
+In \fBcheck\fR (and \fBschema check\fR), \fB\-\-update\-baseline\fR writes
+current findings with line\-independent SHA\-256 fingerprints to \fIfile\fR
+as sorted version\-1 JSON; \fB\-\-baseline\fR suppresses matching findings
+across all \fB\-\-report\fR formats and exits 0 if no new findings remain.
 .SS Format\-Specific Options
 .TP
 \fB\-\-delimiter\fR \fIc\fR, \fB\-\-comment\fR \fIc\fR, \fB\-\-no\-header\fR, \fB\-\-infer\fR, \fB\-\-ragged\fR, \fB\-\-lazy\-quotes\fR
@@ -501,20 +541,28 @@ Refuses symlinks, special files, stdin (\fB\-\fR), and cross\-format
 In \fBfmt\fR and \fBedit\fR, write nothing to stdout, name files that would
 change on stderr, and exit 1 if any would change.
 .TP
-.B \-\-reflow\fR, \fB\-\-diff
+.B \-\-reflow\fR, \fB\-d\fR, \fB\-\-diff
+In \fBfmt\fR: \fB\-d\fR/\fB\-\-diff\fR prints a POSIX unified diff to
+stdout without modifying files (exits 0 alone, or 1 when combined with
+\fB\-\-check\fR).
 In \fBedit\fR: \fB\-\-reflow\fR permits container reformatting on layout
 conflicts and unshares YAML anchors/aliases so only the edited path
-changes while other aliases keep the original value; \fB\-\-diff\fR
+changes while other aliases keep the original value; \fB\-d\fR/\fB\-\-diff\fR
 previews structural and fact changes without writing the edited document.
+Mutually exclusive with \fB\-i\fR/\fB\-\-in\-place\fR and structured CI
+\fB\-\-report\fR formats.
 .TP
 \fB\-\-patch\fR, \fB\-\-set\fR, \fB\-\-position\fR, \fB\-\-key\fR \fI[path=]member\fR, \fB\-\-facts\fR, \fB\-\-json\fR, \fB\-\-shape\fR, \fB\-\-compat\fR \fImode\fR
 Options for \fBdiff\fR (XML and HTML attributes are compared by default
 and render as \fB.&attr\fR; \fB\-\-facts\fR adds comments, tags, and
 anchors, and also reports dropped facts in \fBfmt\fR).
 .TP
-\fB\-\-schema\fR \fIfile\fR, \fB\-\-old\-schema\fR \fIfile\fR, \fB\-\-new\-schema\fR \fIfile\fR, \fB\-\-schema\-ref\fR \fIdir\fR, \fB\-\-schema\-draft\fR \fId\fR, \fB\-\-format\-assert\fR, \fB\-\-max\-errors\fR \fIn\fR, \fB\-\-report\fR \fIlines|basic|problem\fR
+\fB\-\-schema\fR \fIfile\fR, \fB\-\-old\-schema\fR \fIfile\fR, \fB\-\-new\-schema\fR \fIfile\fR, \fB\-\-schema\-ref\fR \fIdir\fR, \fB\-\-schema\-draft\fR \fId\fR, \fB\-\-format\-assert\fR, \fB\-\-max\-errors\fR \fIn\fR, \fB\-\-report\fR \fIlines|basic|problem|json|sarif|github|gitlab|junit\fR
 JSON Schema, SQL DDL, XML Schema (XSD), and DTD validation, comparison,
-and reporting options.
+and CI\-native reporting options (\fBjson\fR, SARIF v2.1.0 \fBsarif\fR,
+GitHub Actions \fBgithub\fR, GitLab Code Quality \fBgitlab\fR, and
+JUnit XML \fBjunit\fR across \fBcheck\fR, \fBdiff \-\-compat\fR,
+\fBfmt \-\-check\fR, and \fBedit \-\-check\fR).
 .TP
 \fB\-\-ranges\fR, \fB\-\-count\fR \fIn\fR, \fB\-\-seed\fR \fIn\fR, \fB\-\-invalid\fR, \fB\-\-comments\fR, \fB\-\-package\fR \fIname\fR
 Options for \fBschema infer\fR / \fBdiff \-\-shape\fR (\fB\-\-ranges\fR),
