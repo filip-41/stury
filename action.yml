@@ -26,6 +26,10 @@ inputs:
     description: 'Optional path to a stury check baseline file passed via --baseline'
     required: false
     default: ""
+  config:
+    description: 'Optional path to a project config file passed via --config'
+    required: false
+    default: ""
   sarif-file:
     description: 'Optional output path for a SARIF v2.1.0 report file (suitable for github/codeql-action/upload-sarif)'
     required: false
@@ -157,6 +161,7 @@ runs:
         INPUT_ARGS: ${{ inputs.args }}
         INPUT_REPORT: ${{ inputs.report }}
         INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_CONFIG: ${{ inputs.config }}
         INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
         INPUT_WORKDIR: ${{ inputs.working-directory }}
       run: |
@@ -239,12 +244,14 @@ runs:
 
         report=$(printf '%s' "${INPUT_REPORT:-github}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
         baseline="${INPUT_BASELINE:-}"
+        config_file="${INPUT_CONFIG:-}"
         sarif_file="${INPUT_SARIF_FILE:-}"
         workdir="${INPUT_WORKDIR:-.}"
 
         has_report=0
         arg_report=""
         has_baseline=0
+        has_config=0
         expect_report=0
         for tok in ${arg_tokens[@]+"${arg_tokens[@]}"}; do
           if [ "$expect_report" -eq 1 ]; then
@@ -262,8 +269,11 @@ runs:
               has_report=1
               arg_report="${tok#--report=}"
               ;;
-            --baseline|--baseline=*|--update-baseline|--update-baseline=*)
+            --baseline|--baseline=*|--update-baseline|--update-baseline=*|--no-baseline)
               has_baseline=1
+              ;;
+            --config|--config=*|--no-config)
+              has_config=1
               ;;
           esac
         done
@@ -283,6 +293,9 @@ runs:
         fi
 
         full_cmd=("$STURY_BIN" "${cmd_tokens[@]}")
+        if [ -n "$config_file" ] && [ "$has_config" -eq 0 ]; then
+          full_cmd+=(--config "$config_file")
+        fi
         if [ -n "$baseline" ] && [ "$has_baseline" -eq 0 ]; then
           full_cmd+=(--baseline "$baseline")
         fi
@@ -305,7 +318,7 @@ runs:
             mv "$tmp_sarif" "$sarif_file"
             sarif_created="$sarif_file"
             if [ "$report" = "github" ]; then
-              "$STURY_BIN" -r '
+              "$STURY_BIN" --no-config -r '
                 def uridecode: sub("^file:///(?=[A-Za-z]:/)"; "") | gsub("(?<h>(?:%[0-9A-Fa-f]{2})+)"; (.h | gsub("%"; "") | hex_decode));
                 def esc_data: gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A");
                 def esc_prop: esc_data | gsub(":"; "%3A") | gsub(","; "%2C");

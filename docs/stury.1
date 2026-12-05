@@ -242,6 +242,10 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, and Parquet
 .B stury schema check|diff
 [\fIoptions\fR...]
 .br
+.B stury config
+[\-\-check|\-\-json] [\-\-config
+.IR file |\-\-no\-config]
+.br
 .B stury completions
 .I bash|zsh|fish
 .br
@@ -263,7 +267,7 @@ This page covers stury's subcommands, options, formats, and differences
 from jq.
 .PP
 A subcommand (\fBcheck\fR, \fBvalidate\fR, \fBfmt\fR, \fBedit\fR,
-\fBdiff\fR, \fBschema\fR, or \fBcompletions\fR) is recognized when it is the first non\-option
+\fBdiff\fR, \fBschema\fR, \fBconfig\fR, or \fBcompletions\fR) is recognized when it is the first non\-option
 argument before \-\- (unless \-f or \-\-from\-file appeared earlier).
 With no
 .I file
@@ -587,6 +591,21 @@ runs; \fB\-\-threads 1\fR disables worker threads.
 Resource budgets for container nesting depth (default 10000), query heap
 bytes, evaluator steps, and document tape nodes (all three unlimited by
 default).
+.SH PROJECT CONFIGURATION
+.B stury
+automatically discovers a strict TOML 1.1 \fIstury.toml\fR (or
+\fI.stury.toml\fR) file by walking upward from the working directory and
+stopping at \fI.git\fR or the filesystem root (refusing when both files exist
+in the same directory).
+Use \fB\-\-config\fR \fIFILE\fR (or \fBSTURY_CONFIG\fR) to load an explicit
+path, \fB\-\-no\-config\fR to disable discovery, \fB\-\-no\-baseline\fR to
+bypass \fI[check].baseline\fR for one run, \fB\-\-baseline\-root\fR \fIDIR\fR
+to override the path root for baselines and CI reports, \fB\-\-explain\fR on
+\fBcheck\fR/\fBfmt\fR to inspect matched rules, and \fBstury config\fR
+[\fB\-\-check\fR|\fB\-\-json\fR] to inspect or validate the active config.
+When a config is loaded and stdin is a terminal or \fI/dev/null\fR,
+\fBstury check\fR, \fBstury fmt \-\-check\fR, and \fBstury fmt \-\-diff\fR
+walk \fI.\fR automatically while piped stdin still validates stdin.
 .SH EXIT STATUS
 .TP
 .B 0
@@ -668,6 +687,10 @@ stury schema diff \-\-compat backward v1.schema.json v2.schema.json
 .EE
 .RE
 .SH ENVIRONMENT
+.TP
+.B STURY_CONFIG
+Explicit path to a \fIstury.toml\fR project configuration file when neither
+\fB\-\-config\fR nor \fB\-\-no\-config\fR is passed.
 .TP
 .B HOME
 Home directory used to locate the user's default jq library file

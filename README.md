@@ -9,7 +9,7 @@
 | **Formats** | JSON, JSONC, JSON5, NDJSON, JSON-seq, CSV, TSV, TOML 1.0/1.1, YAML 1.2, XML 1.0, HTML5, CBOR, MessagePack, Apache Arrow IPC, Apache Parquet · `.gz`/`.zst` transparent decompression · `--to table` / `markdown` |
 | **Query & edit** | jq 1.8.2 + stateless `--sql` (`JOIN`, `UNNEST`, `LATERAL`) + RFC 9535 `--jsonpath`, CSS selectors, unified `~<lang>(...)` composition, `--with` joins, `--where`, lossless byte-preserving `stury edit`, cross-format facts |
 | **Schema & diff** | JSON Schema Drafts 4–2020-12, SQL DDL, and XML XSD 1.0/1.1 subset & DTD (`check`, `infer`, `sample`, `gen`, compatibility `diff` with counterexamples) · structural & RFC 6902 `--patch` diff |
-| **CI & workflow** | `--report json|sarif|github|gitlab|junit`, line-independent check `--baseline` / `--update-baseline`, `fmt --diff`, `completions bash|zsh|fish`, GitHub Action (`action.yml`), and `.pre-commit-hooks.yaml` |
+| **CI & workflow** | Project config (`stury.toml` / `.stury.toml` with ordered `[[rules]]` and `[[filters]]`), `--report json|sarif|github|gitlab|junit`, line-independent check `--baseline` / `--update-baseline`, `fmt --diff`, `completions bash|zsh|fish`, GitHub Action (`action.yml`), and `.pre-commit-hooks.yaml` |
 | **Embed** | Odin packages (`stury:stury` or per-format), zero-global-state C99/C11/C\+\+11 ABI (`libstury`), freestanding `wasm32` (SIMD128) |
 
 ---
@@ -125,6 +125,10 @@ stury --sql "SELECT u.name, o.total FROM 'users.json' AS u JOIN ~jq('.orders[]',
 # Multi-source join (--with NAME=[FORMAT:]PATH)
 stury --with owners=csv:owners.csv \
   '($owners | index_by(.team)) as $idx | .[] | . + {owner: lookup($idx; .team).owner}' services.yaml
+
+# Project configuration (`stury.toml` / `.stury.toml`): zero-arg repo validation & formatting checks
+stury config --check
+stury check --explain
 
 # RFC 9457 problem / SARIF / JSON / JUnit diagnostics, baselines, unified fmt diff, and shell completions
 stury check --schema schema.json --report problem --redact /auth/token config.json
