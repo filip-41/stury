@@ -70,9 +70,12 @@ Route_Options :: struct {
 	null_input:        bool,
 	serial_eval_ctx:   bool, // true when caller passes stateful `eval_ctx` without per-worker hooks
 	dups:              tape.Duplicates,
-	file_count:        int,
-	input_bytes:       int,
-	allow_rerun_whole: bool, // opt-in caller rerun if scan taints before any emit
+	file_count:                int,
+	input_bytes:               int,
+	allow_rerun_whole:         bool, // opt-in caller rerun if scan taints before any emit
+	disable_projection_direct: bool,
+	disable_spine_parallel:    bool,
+	disable_conditional_whole: bool,
 }
 
 Decision :: struct {
@@ -334,6 +337,9 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 
 @(private = "file")
 can_use_projection_direct :: proc "contextless" (plan: ^query.Plan, entry: Format_Entry, opts: Route_Options) -> bool {
+	if opts.disable_projection_direct {
+		return false
+	}
 	pr := &plan.hints.projection
 	if pr.shape == .None || len(pr.fields) == 0 {
 		return false
@@ -368,6 +374,9 @@ xml_demand_has_clark :: proc "contextless" (main: query.Source_Demand) -> bool {
 
 @(private = "file")
 can_use_conditional_whole :: proc "contextless" (plan: ^query.Plan, entry: Format_Entry, opts: Route_Options, serial_blocked: bool) -> bool {
+	if opts.disable_conditional_whole {
+		return false
+	}
 	cw := &plan.hints.conditional
 	if !cw.active || !entry.supports_scan || serial_blocked || opts.where_mode || opts.comments_out || opts.facts {
 		return false
@@ -377,7 +386,7 @@ can_use_conditional_whole :: proc "contextless" (plan: ^query.Plan, entry: Forma
 
 @(private = "file")
 can_use_spine_parallel :: proc "contextless" (plan: ^query.Plan, entry: Format_Entry, has_runner, parallel_blocked: bool, opts: Route_Options) -> bool {
-	if len(plan.serial_why) > 0 || opts.where_mode {
+	if opts.disable_spine_parallel || len(plan.serial_why) > 0 || opts.where_mode {
 		return false
 	}
 	sp := &plan.hints.split

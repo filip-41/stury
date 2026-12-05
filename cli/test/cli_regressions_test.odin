@@ -463,3 +463,78 @@ cli_update_preserves_spelling_style :: proc(t: ^testing.T) {
 	testing.expect_value(t, ry_flow.code, 0)
 	testing.expect(t, strings.contains(ry_flow.stdout, "arr: [3, 4]\n"), ry_flow.stdout)
 }
+
+@(test)
+explain_route_and_budget_message_accuracy :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Pretty output blocks projection_direct: `--explain` must report the real non-direct route (not projection_direct).
+	{
+		r := invoke_str({"--explain", "--from", "ndjson", `{a: .x}`}, "{\"x\":1}\n{\"x\":2}\n")
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect(t, !strings.contains(r.stderr, "route: projection_direct"), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, "route: records_serial") || strings.contains(r.stderr, "route: records_parallel"), r.stderr)
+	}
+	// 2. `--to yaml` with projection query stays serial (never `records_parallel`).
+	{
+		big := strings.builder_make()
+		defer strings.builder_destroy(&big)
+		for _ in 0 ..< 4000 {
+			strings.write_string(&big, "{\"x\":1}\n")
+		}
+		r := invoke_str({"--explain", "--threads", "4", "--from", "ndjson", "--to", "yaml", `{a: .x}`}, strings.to_string(big))
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect(t, strings.contains(r.stderr, "route: records_serial"), r.stderr)
+		testing.expect(t, !strings.contains(r.stderr, "route: records_parallel"), r.stderr)
+	}
+	// 3. CSV with `--dups all` routes to `.Whole` (never `records_serial`), even for projection queries.
+	{
+		r := invoke_str({"--explain", "--from", "csv", "--dups", "all", "-c", `.`}, "x,x\n1,2\n")
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect(t, strings.contains(r.stderr, "route: whole"), r.stderr)
+
+		rp := invoke_str({"--explain", "--from", "csv", "--dups", "all", `{a: .x}`}, "x,x\n1,2\n")
+		defer run_out_destroy(&rp)
+		testing.expect(t, strings.contains(rp.stderr, "route: whole"), rp.stderr)
+		testing.expect(t, !strings.contains(rp.stderr, "route: records_serial"), rp.stderr)
+	}
+	// 4. Budget exceeded messages match `tape.error_message`.
+	{
+		r := invoke_str({"--max-depth", "2", "."}, `[[[1]]]`)
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 5)
+		testing.expect(t, strings.contains(r.stderr, "Exceeds the depth limit"), r.stderr)
+	}
+	// 5. Compact (`-c`) query on multi-item CBOR and MessagePack sequences emits every item.
+	{
+		cbor_two := [?]u8{0xA1, 0x61, 'a', 0x01, 0xA1, 0x61, 'a', 0x02}
+		rc := invoke_str({"--from", "cbor", "-c", ".a"}, string(cbor_two[:]))
+		defer run_out_destroy(&rc)
+		testing.expect_value(t, rc.code, 0)
+		testing.expect_value(t, rc.stdout, "1\n2\n")
+
+		mp_two := [?]u8{0x81, 0xA1, 'a', 0x01, 0x81, 0xA1, 'a', 0x02}
+		rm := invoke_str({"--from", "msgpack", "-c", ".a"}, string(mp_two[:]))
+		defer run_out_destroy(&rm)
+		testing.expect_value(t, rm.code, 0)
+		testing.expect_value(t, rm.stdout, "1\n2\n")
+	}
+	// 6. `schema infer` handles concatenated JSONC input.
+	{
+		r := invoke_str({"schema", "infer", "--from", "jsonc", "-c"}, "// first\n{\"a\":1}\n// second\n{\"a\":2,\"b\":\"x\"}\n")
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect(t, strings.contains(r.stdout, `"a"`) && strings.contains(r.stdout, `"b"`), r.stdout)
+	}
+	// 7. Concatenated framing parse failure with zero emitted values does not replay side effects.
+	{
+		r := invoke_str({"debug | empty"}, "{\"a\":1}\nINVALID")
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 5)
+		testing.expect_value(t, r.stdout, "")
+		testing.expect_value(t, strings.count(r.stderr, `["DEBUG:",{"a":1}]`), 1)
+	}
+}

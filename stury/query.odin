@@ -297,28 +297,25 @@ memory_err_kind :: #force_inline proc "contextless" (budget: tape.Budget) -> Que
 }
 
 @(private = "file")
-downgrade_projection_direct :: proc "contextless" (dec: ^engine.Decision) {
-	if dec.kind != .Projection_Direct {
-		return
-	}
-	if dec.framing != .Single {
-		dec.kind = .Records_Serial
-	} else if dec.entry.supports_scan && dec.demand_mode == .Partial {
-		dec.kind = .Scan
-	} else {
-		dec.kind = .Whole
-	}
-}
-
-@(private = "file")
-query_route :: proc(plan: ^query.Plan, spec: Spec, framing: engine.Framing, read: tape.Options, budget: tape.Budget, src_len: int) -> (eff_read: tape.Options, dec: engine.Decision) {
+query_route :: proc(
+	plan: ^query.Plan,
+	spec: Spec,
+	framing: engine.Framing,
+	read: tape.Options,
+	budget: tape.Budget,
+	src_len: int,
+	disable_direct_extra := false,
+	has_pred_cb := false,
+) -> (eff_read: tape.Options, dec: engine.Decision) {
 	eff_read = read
 	eff_read.budget = merge_budget(read.budget, budget)
 	route_opts := engine.Route_Options {
-		dups              = eff_read.dups,
-		input_bytes       = src_len,
-		serial_eval_ctx   = true,
-		allow_rerun_whole = true,
+		dups                      = eff_read.dups,
+		input_bytes               = src_len,
+		serial_eval_ctx           = true,
+		allow_rerun_whole         = true,
+		disable_projection_direct = disable_direct_extra || eff_read.budget.steps > 0 || eff_read.budget.memory > 0,
+		disable_conditional_whole = !has_pred_cb && plan != nil && plan.hints.conditional.cmp.op == .None,
 	}
 	dec = engine.decide(plan, spec, framing, route_opts)
 	return
@@ -490,10 +487,7 @@ jq_run :: proc(
 		return res
 	}
 
-	eff_read, dec := query_route(&prog.plan.contract, spec, opts.framing, opts.read, opts.budget, len(src))
-	if eff_read.budget.steps > 0 || eff_read.budget.memory > 0 || opts.cancel != nil {
-		downgrade_projection_direct(&dec)
-	}
+	eff_read, dec := query_route(&prog.plan.contract, spec, opts.framing, opts.read, opts.budget, len(src), disable_direct_extra = opts.cancel != nil)
 
 	st := Jq_Eval_State {
 		base   = {budget = eff_read.budget, alloc = allocator, buf = make([dynamic]u8, 0, 256, allocator)},
@@ -600,11 +594,8 @@ jsonpath_eval :: proc(
 		return res
 	}
 
-	eff_read, dec := query_route(&prog.plan, spec, opts.framing, opts.read, opts.budget, len(src))
 	// Direct projection does not compute RFC 9535 normalized paths or enforce evaluator step/heap budgets.
-	if opts.want_paths || eff_read.budget.steps > 0 || eff_read.budget.memory > 0 {
-		downgrade_projection_direct(&dec)
-	}
+	eff_read, dec := query_route(&prog.plan, spec, opts.framing, opts.read, opts.budget, len(src), disable_direct_extra = opts.want_paths)
 
 	st := Jsonpath_Eval_State {
 		base       = {budget = eff_read.budget, alloc = allocator, buf = make([dynamic]u8, 0, 256, allocator)},
@@ -863,10 +854,7 @@ sql_eval :: proc(
 		engine.destroy_aux_set(&aux_set)
 	}
 
-	eff_read, dec := query_route(plan, spec, opts.framing, opts.read, opts.budget, len(src))
-	if eff_read.budget.steps > 0 || eff_read.budget.memory > 0 || opts.cancel != nil {
-		downgrade_projection_direct(&dec)
-	}
+	eff_read, dec := query_route(plan, spec, opts.framing, opts.read, opts.budget, len(src), disable_direct_extra = opts.cancel != nil, has_pred_cb = true)
 
 	st := Sql_Eval_State{
 		base           = {budget = eff_read.budget, alloc = allocator, buf = make([dynamic]u8, 0, 256, allocator)},

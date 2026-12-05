@@ -653,13 +653,9 @@ run_follow_query :: proc(
 
 	sp, fr := detect_file_spec(o, path)
 	fe, _ := engine.entry_of_spec(sp)
-	eff_fr := fr
-	if eff_fr == .Single {
-		if fe.id == .Json || fe.family == .Yaml || fe.family == .Cbor || fe.family == .Msgpack {
-			eff_fr = .Concatenated
-		} else if fe.tabular {
-			eff_fr = .Lines
-		}
+	eff_fr := promote_single_framing(fe, fr)
+	if eff_fr == .Single && fe.tabular {
+		eff_fr = .Lines
 	}
 	tf, _ := engine.to_tape_framing(eff_fr)
 

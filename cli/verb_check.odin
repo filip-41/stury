@@ -370,10 +370,8 @@ check_one_file :: proc(
 		}
 		return EXIT_RUNTIME, false
 	}
-	eff_fr := fr
-	if !e.tabular && fr == .Single && (e.id == .Json || e.family == .Yaml || e.family == .Cbor || e.family == .Msgpack) {
-		eff_fr = .Concatenated
-	} else if e.tabular && !(o.skip_bad && sc == nil) {
+	eff_fr := promote_single_framing(e, fr)
+	if e.tabular && !(o.skip_bad && sc == nil) {
 		eff_fr = .Single
 	}
 	note_unrecorded :: proc(ci_rep: ^CI_Report, cap_ci_errs: int, prev_f: int, rc: int, unrecorded_worst: ^int) {

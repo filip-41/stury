@@ -277,7 +277,7 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 		hc.file_view, hc.file_buf, hc.file_path, hc.line_number, hc.cur_spec, hc.cur_framing, hc.cur_tabular, hc.single_done = v, buf, disp, 0, sp, fr, e.tabular, false
 		hc.file_last_nl = bytes.last_index_byte(buf, '\n')
 		hc.file_scan_pos, hc.file_scan_nl = 0, 0
-		if (e.id == .Json || e.family == .Yaml || e.family == .Cbor) && fr == .Single { fr, hc.cur_framing = .Concatenated, .Concatenated }
+		if promoted := promote_single_framing(e, fr); promoted != fr { fr, hc.cur_framing = promoted, promoted }
 		if _, framed := engine.to_tape_framing(fr); framed {
 			serr_mode := hc.o.stream && hc.o.stream_errors
 			rec_err_w := io.Writer{} if (serr_mode || hc.quiet_parse_err) else hc.stderr_w
@@ -1455,7 +1455,7 @@ run_jq_special :: proc(
 			continue
 		}
 
-		single_doc_mode := e.tabular || (fr == .Single && e.id != .Json && e.family != .Yaml && e.family != .Cbor)
+		single_doc_mode := e.tabular || promote_single_framing(e, fr) == .Single
 		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, allow_mmap = !single_doc_mode, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e))
 		if !rok {
 			if v.data_err { return EXIT_RUNTIME }
@@ -1518,7 +1518,7 @@ run_jq_special :: proc(
 			continue
 		}
 
-		eff_fr := engine.Framing.Concatenated if ((e.id == .Json || e.family == .Yaml || e.family == .Cbor) && fr == .Single) else fr
+		eff_fr := promote_single_framing(e, fr)
 		it, iok := rec_loop_open(b, sp, eff_fr, ro, o.skip_bad || (eff_fr == .Seq && !serr_mode), disp, io.Writer{} if serr_mode else stderr_w, alloc)
 		if !iok {
 			if serr_mode { emit_stream_err(w, it.open_err, disp, b, e.format, emit, cfg, &arr if collect_slurp else nil); input_view_release(&v); continue }

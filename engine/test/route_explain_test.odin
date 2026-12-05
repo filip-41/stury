@@ -549,3 +549,80 @@ explain_prints_slice_limits_and_quotes_names :: proc(t: ^testing.T) {
 	defer delete(text)
 	testing.expectf(t, strings.contains(text, `[."a b"[1:9][:3]."q\"x"]`), "got %q", text)
 }
+
+@(test)
+route_hint_disable_options_preserve_explain_and_fallback :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	pool: host.Pool
+	testing.expect(t, host.pool_init(&pool, 4) == nil)
+	defer host.pool_destroy(&pool)
+	runner := &pool.runner
+
+	// 1. Disabling projection_direct on NDJSON respects `serial_eval_ctx` (e.g. `--to yaml`) and `dups == .All` on DSV.
+	{
+		prog, plan := plan_for(t, `{a: .x, b: .y}`)
+		defer jq.destroy_program(prog)
+		defer jq.destroy_plan(&plan)
+
+		d_serial := engine.decide(&plan.contract, json.Spec.Json, .Lines, {
+			runner                    = runner,
+			input_bytes               = 1 << 20,
+			serial_eval_ctx           = true,
+			disable_projection_direct = true,
+		})
+		testing.expect_value(t, d_serial.kind, engine.Route_Kind.Records_Serial)
+		testing.expect_value(t, d_serial.active_hint, engine.Active_Hint.None)
+		testing.expect(t, !d_serial.parallel)
+		testing.expect(t, .Projection_Direct_Hit not_in d_serial.whys)
+
+		d_dsv_all := engine.decide(&plan.contract, dsv.Spec.Csv, .Lines, {
+			runner                    = runner,
+			input_bytes               = 1 << 20,
+			dups                      = .All,
+			disable_projection_direct = true,
+		})
+		testing.expect_value(t, d_dsv_all.kind, engine.Route_Kind.Whole)
+		testing.expect_value(t, d_dsv_all.primary_why, engine.Route_Why.Dups_Need_Build)
+		testing.expect(t, !d_dsv_all.parallel)
+	}
+
+	// 2. Disabling spine_parallel falls back cleanly to `.Scan` with accurate explain fields.
+	{
+		prog, plan := plan_for(t, `.items[] | .id`)
+		defer jq.destroy_program(prog)
+		defer jq.destroy_plan(&plan)
+
+		d := engine.decide(&plan.contract, json.Spec.Json, .Single, {
+			runner                 = runner,
+			input_bytes            = 1 << 20,
+			disable_spine_parallel = true,
+		})
+		testing.expect_value(t, d.kind, engine.Route_Kind.Scan)
+		testing.expect_value(t, d.active_hint, engine.Active_Hint.None)
+		testing.expect(t, !d.parallel)
+		testing.expect(t, .Spine_Split_Hit not_in d.whys)
+	}
+
+	// 3. Disabling conditional_whole falls back cleanly to `.Records_Parallel` (or `.Whole` on `.Single`).
+	{
+		prog, plan := plan_for(t, `select(.x == 1)`)
+		defer jq.destroy_program(prog)
+		defer jq.destroy_plan(&plan)
+
+		d_lines := engine.decide(&plan.contract, json.Spec.Json, .Lines, {
+			runner                    = runner,
+			input_bytes               = 1 << 20,
+			disable_conditional_whole = true,
+		})
+		testing.expect_value(t, d_lines.kind, engine.Route_Kind.Records_Parallel)
+		testing.expect_value(t, d_lines.active_hint, engine.Active_Hint.None)
+		testing.expect(t, .Conditional_Whole_Hit not_in d_lines.whys)
+
+		d_single := engine.decide(&plan.contract, json.Spec.Json, .Single, {
+			disable_conditional_whole = true,
+		})
+		testing.expect_value(t, d_single.kind, engine.Route_Kind.Whole)
+		testing.expect_value(t, d_single.active_hint, engine.Active_Hint.None)
+	}
+}

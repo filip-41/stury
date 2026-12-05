@@ -50,19 +50,6 @@ projection_direct_blocked :: proc "contextless" (o: ^Options, cfg: ^Render_Confi
 }
 
 @(private = "file")
-fallback_non_direct_route :: proc(dec: ^engine.Decision, o: ^Options, cfg: ^Render_Config, plan: ^query.Plan, runner: ^tape.Runner, input_bytes: int) {
-	if dec.framing != .Single {
-		rec_par := (dec.framing == .Lines || dec.framing == .Seq) && (dec.entry.family == .Json || dec.entry.family == .Dsv) &&
-			runner != nil && runner.threads > 0 && (plan == nil || len(plan.serial_why) == 0) &&
-			!cfg.one_doc && !cfg.to_tabular && cfg.to_render == .None && (input_bytes == 0 || input_bytes >= engine.RECORDS_PARALLEL_FROM)
-		dec.kind, dec.parallel = .Records_Parallel if rec_par else .Records_Serial, rec_par
-		return
-	}
-	dec.kind = .Scan if (dec.entry.supports_scan && !o.where_mode) else .Whole
-	dec.parallel = false
-}
-
-@(private = "file")
 can_direct_tabular_route :: proc "contextless" (o: ^Options, cfg: ^Render_Config, plan: ^query.Plan, sp: engine.Spec, total_files: int) -> bool {
 	if !cfg.to_tabular || total_files > 1 || !can_direct_tabular(o, cfg, cfg.to_spec) || plan == nil || len(plan.serial_why) > 0 {
 		return false
@@ -77,21 +64,33 @@ can_direct_tabular_route :: proc "contextless" (o: ^Options, cfg: ^Render_Config
 }
 
 @(private = "file")
-route_opts_for :: proc "contextless" (o: ^Options, cfg: ^Render_Config, plan: ^query.Plan, sp: engine.Spec, runner: ^tape.Runner, file_count, input_bytes, total_files: int) -> engine.Route_Options {
+route_opts_for :: proc "contextless" (
+	o: ^Options,
+	cfg: ^Render_Config,
+	plan: ^query.Plan,
+	sp: engine.Spec,
+	runner: ^tape.Runner,
+	file_count, input_bytes, total_files: int,
+	has_each_cb, has_pred_cb: bool,
+	disable_direct_extra := false,
+) -> engine.Route_Options {
 	fe, ok := engine.entry_of_spec(sp)
 	to_is_yaml := false
 	if cfg.to_non_json {
 		if te, tok := engine.entry_of_spec(cfg.to_spec); tok && te.family == .Yaml { to_is_yaml = true }
 	}
 	return {
-		runner            = runner,
-		where_mode        = o.where_mode,
-		force_whole       = o.xml_arrays != .Auto && ok && fe.family == .Xml,
-		dups              = o.dups,
-		file_count        = file_count,
-		input_bytes       = input_bytes,
-		allow_rerun_whole = true,
-		serial_eval_ctx   = cfg.one_doc || to_is_yaml || cfg.to_render != .None || (cfg.to_tabular && !can_direct_tabular_route(o, cfg, plan, sp, total_files)),
+		runner                    = runner,
+		where_mode                = o.where_mode,
+		force_whole               = o.xml_arrays != .Auto && ok && fe.family == .Xml,
+		dups                      = o.dups,
+		file_count                = file_count,
+		input_bytes               = input_bytes,
+		allow_rerun_whole         = true,
+		serial_eval_ctx           = cfg.one_doc || to_is_yaml || cfg.to_render != .None || (cfg.to_tabular && !can_direct_tabular_route(o, cfg, plan, sp, total_files)),
+		disable_projection_direct = disable_direct_extra || projection_direct_blocked(o, cfg, plan, total_files),
+		disable_spine_parallel    = !has_each_cb,
+		disable_conditional_whole = plan != nil && plan.hints.conditional.cmp.op == .None && !has_pred_cb,
 	}
 }
 
@@ -109,25 +108,22 @@ decide_file_route :: proc(
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 	total_files := 1,
+	disable_direct_extra := false,
 ) -> (dec: engine.Decision, eff_fr: engine.Framing) {
 	eff_fr = fr
-	ropts := route_opts_for(o, cfg, plan, sp, runner, file_count, input_bytes, total_files)
+	ropts := route_opts_for(o, cfg, plan, sp, runner, file_count, input_bytes, total_files, has_each_cb, has_pred_cb, disable_direct_extra)
 	dec = engine.decide(plan, sp, eff_fr, ropts)
-	direct_blocked := projection_direct_blocked(o, cfg, plan, total_files)
-	if e, ok := engine.entry_of_spec(sp); ok && (e.id == .Json || e.family == .Yaml) && eff_fr == .Single && !o.seq {
-		keep_single := (dec.kind == .Spine_Parallel && has_each_cb) ||
-			(dec.kind == .Conditional_Whole && (has_pred_cb || (plan != nil && plan.hints.conditional.cmp.op != .None))) ||
-			(dec.kind == .Projection_Direct && !direct_blocked) ||
+	if e, ok := engine.entry_of_spec(sp); ok && eff_fr == .Single && !o.seq {
+		keep_single := dec.kind == .Spine_Parallel ||
+			dec.kind == .Conditional_Whole ||
+			dec.kind == .Projection_Direct ||
 			(dec.kind == .Whole && runner != nil && runner.threads > 0 && input_bytes >= max(engine.RECORDS_PARALLEL_FROM, 4096) && !o.skip_bad)
 		if !keep_single {
-			eff_fr = .Concatenated
-			dec = engine.decide(plan, sp, eff_fr, ropts)
+			if promoted := promote_single_framing(e, eff_fr); promoted != eff_fr {
+				eff_fr = promoted
+				dec = engine.decide(plan, sp, eff_fr, ropts)
+			}
 		}
-	}
-	if (dec.kind == .Projection_Direct && direct_blocked) ||
-	   (dec.kind == .Spine_Parallel && !has_each_cb) ||
-	   (dec.kind == .Conditional_Whole && plan != nil && plan.hints.conditional.cmp.op == .None && !has_pred_cb) {
-		fallback_non_direct_route(&dec, o, cfg, plan, runner, input_bytes)
 	}
 	if o.explain { explain_decision(stderr_w, plan, &dec, alloc) }
 	return dec, eff_fr
@@ -574,7 +570,8 @@ exec_query_on_bytes :: proc(
 		has_each_cb = sh.sql_prog.doc_plan.hints.split.kind == .Stream
 		has_pred_cb = eff_plan.hints.conditional.active && eff_plan.hints.conditional.cmp.op == .None
 	}
-	dec, eff_fr := decide_file_route(o, cfg, eff_plan, sp, fr, len(b), runner, 1, has_each_cb, has_pred_cb, stderr_w, alloc, total_files = total_files)
+	tab_headed := cfg.to_tabular && worker.tw != nil && engine.dsv_writer_headed(worker.tw)
+	dec, eff_fr := decide_file_route(o, cfg, eff_plan, sp, fr, len(b), runner, 1, has_each_cb, has_pred_cb, stderr_w, alloc, total_files = total_files, disable_direct_extra = tab_headed)
 	if sh.is_sql {
 		worker.sql_framed = eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Elements || eff_fr == .Members
 		worker.sql_reset_on_taint = eff_fr == .Single && fidx == 0
@@ -583,29 +580,22 @@ exec_query_on_bytes :: proc(
 			dec.demand_mode = .Whole
 		}
 	}
-	if dec.kind == .Projection_Direct && cfg.to_tabular && worker.tw != nil && engine.dsv_writer_headed(worker.tw) {
-		fallback_non_direct_route(&dec, o, cfg, eff_plan, runner, len(b))
-	}
-	if dec.kind == .Conditional_Whole && dec.parallel && cfg.to_tabular && worker.tw != nil && engine.dsv_writer_headed(worker.tw) {
+	if dec.kind == .Conditional_Whole && dec.parallel && tab_headed {
 		dec.parallel = false
 	}
 
-	decide_concat_fallback :: proc(o: ^Options, cfg: ^Render_Config, plan: ^query.Plan, sp: engine.Spec, runner: ^tape.Runner, nbytes, total_files: int, worker: ^Query_Worker) -> engine.Decision {
-		d := engine.decide(plan, sp, .Concatenated, route_opts_for(o, cfg, plan, sp, runner, 1, nbytes, total_files))
-		if d.kind == .Projection_Direct && (projection_direct_blocked(o, cfg, plan, total_files) || (cfg.to_tabular && worker.tw != nil && engine.dsv_writer_headed(worker.tw))) {
-			fallback_non_direct_route(&d, o, cfg, plan, runner, nbytes)
-		}
-		return d
+	decide_concat_fallback :: proc(o: ^Options, cfg: ^Render_Config, plan: ^query.Plan, sp: engine.Spec, runner: ^tape.Runner, nbytes, total_files: int, has_each_cb, has_pred_cb, tab_headed: bool) -> engine.Decision {
+		return engine.decide(plan, sp, .Concatenated, route_opts_for(o, cfg, plan, sp, runner, 1, nbytes, total_files, has_each_cb, has_pred_cb, tab_headed))
 	}
 
-	can_fallback_concat := eff_fr == .Single && (dec.entry.id == .Json || dec.entry.family == .Yaml)
+	can_fallback_concat := eff_fr == .Single && promote_single_framing(dec.entry, eff_fr) == .Concatenated
 	pin_active := pin != nil && (pin.has_expected || pin.out_path != "")
 	pin_applied := false
 	if pin_active && !can_fallback_concat {
 		if pcode := plan_pin_apply(pin, &dec, stderr_w, alloc); pcode != EXIT_OK { return {}, pcode }
 		pin_applied = true
 	} else if pin_active && pin.has_expected && !engine.compare_plan_pin(pin.expected, engine.plan_pin_of(&dec)) {
-		cand2 := decide_concat_fallback(o, cfg, eff_plan, sp, runner, len(b), total_files, worker)
+		cand2 := decide_concat_fallback(o, cfg, eff_plan, sp, runner, len(b), total_files, has_each_cb, has_pred_cb, tab_headed)
 		if !engine.compare_plan_pin(pin.expected, engine.plan_pin_of(&cand2)) || engine.validate(b, sp, ro, alloc) == nil {
 			if pcode := plan_pin_apply(pin, &dec, stderr_w, alloc); pcode != EXIT_OK { return {}, pcode }
 			pin_applied = true
@@ -670,7 +660,7 @@ exec_query_on_bytes :: proc(
 			if sh.is_sql {
 				worker.sql_reset_on_taint = false
 			}
-			dec2 := decide_concat_fallback(o, cfg, eff_plan, sp, runner, len(b), total_files, worker)
+			dec2 := decide_concat_fallback(o, cfg, eff_plan, sp, runner, len(b), total_files, has_each_cb, has_pred_cb, tab_headed)
 			if pin_active {
 				if pcode := plan_pin_apply(pin, &dec2, stderr_w, alloc); pcode != EXIT_OK { return {}, pcode }
 				pin_applied = true
@@ -823,7 +813,7 @@ try_run_files_parallel :: proc(
 			}
 			seen_non_empty_json = true
 		}
-		if e, ok_e := engine.entry_of_spec(sp); ok_e && (e.id == .Json || e.family == .Yaml) && fr == .Single { fr = .Concatenated }
+		fr = promote_single_framing(fe_p, fr)
 		fviews[idx] = v
 		finputs[idx] = {path = p, src = v.data, spec = sp, framing = fr}
 		loaded_n = idx + 1

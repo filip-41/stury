@@ -287,13 +287,9 @@ fmt_one_file :: proc(
 	want_compact_default := !o.indent_set && (o.to_framing == .Lines || (!o.has_to && fr == .Lines))
 	wopts := make_write_opts(o, to_sp, 0 if want_compact_default else o.indent)
 
-	eff_fr := fr
-	if !e.tabular && fr == .Single && (e.id == .Json || e.family == .Yaml || e.family == .Cbor || e.family == .Msgpack) {
-		if e.family == .Json && len(bytes.trim_space(src)) == 0 {
-			eff_fr = .Single
-		} else {
-			eff_fr = .Concatenated
-		}
+	eff_fr := promote_single_framing(e, fr)
+	if eff_fr == .Concatenated && fr == .Single && e.family == .Json && len(bytes.trim_space(src)) == 0 {
+		eff_fr = .Single
 	}
 
 	rec_err_w := io.Writer{} if ci_rep != nil else stderr_w
@@ -1167,10 +1163,7 @@ edit_slurp_records :: proc(
 	defer query.release(h, arr)
 
 	e, _ := engine.entry_of_spec(sp)
-	eff_fr := fr
-	if !e.tabular && fr == .Single && (e.id == .Json || e.family == .Yaml || e.family == .Cbor || e.family == .Msgpack) {
-		eff_fr = .Concatenated
-	}
+	eff_fr := promote_single_framing(e, fr)
 	if eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated {
 		it, ok := rec_loop_open(src, sp, eff_fr, ro, false, disp, io.Writer{} if ci_rep != nil else stderr_w, alloc)
 		if !ok {

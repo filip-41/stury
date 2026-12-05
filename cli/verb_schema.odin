@@ -59,7 +59,7 @@ build_diff_document :: proc(o: ^Options, src: []u8, display: string, sp: engine.
 		return {doc = bdoc}, true
 	}
 	// Multi-doc YAML, multi-item CBOR, or concatenated JSON fallback for diff.
-	if fr == .Single && (e.family == .Yaml || e.family == .Cbor || e.family == .Json) {
+	if promote_single_framing(e, fr) == .Concatenated || (fr == .Single && e.family == .Json) {
 		it, iok := rec_loop_open(src, sp, .Concatenated, ro, false, display, io.Writer{}, alloc)
 		if iok {
 			defer rec_loop_close(&it)
@@ -671,7 +671,10 @@ infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, path: string, stdin_
 	if !rok { return EXIT_RUNTIME if v.data_err else EXIT_USAGE }
 	defer input_view_release(&v)
 	src := v.data
-	eff_fr := engine.Framing.Concatenated if (ok_e && fr == .Single && (se.family == .Json || se.family == .Yaml || se.family == .Cbor || se.family == .Msgpack)) else fr
+	eff_fr := promote_single_framing(se, fr) if ok_e else fr
+	if ok_e && fr == .Single && se.family == .Json {
+		eff_fr = .Concatenated
+	}
 	if ok_e && !se.tabular && (eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated) {
 		it, ok := rec_loop_open(src, sp, eff_fr, ro, false, display, stderr_w, alloc)
 		if !ok { return EXIT_RUNTIME }

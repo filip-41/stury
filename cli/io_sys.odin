@@ -249,22 +249,24 @@ report_stdout_os_error :: proc(stderr_w: io.Writer, err: os.Error) -> int {
 }
 
 @(private)
-detect_path_format :: proc(path: string) -> (sp: engine.Spec, fr: engine.Framing, ok: bool) {
+detect_path_format :: proc "contextless" (path: string) -> (sp: engine.Spec, fr: engine.Framing, ok: bool) {
 	if e, ffr, found := engine.format_of_path(path); found {
 		return e.spec, ffr, true
 	}
-	base_path, _ := engine.strip_compression_suffix(path)
-	base := base_path
-	for i := len(base_path) - 1; i >= 0; i -= 1 {
-		if base_path[i] == '/' || base_path[i] == '\\' {
-			base = base_path[i + 1:]
-			break
-		}
-	}
-	if strings.equal_fold(base, "uv.lock") || strings.equal_fold(base, "Cargo.lock") {
-		return engine.spec_of_id(.Toml_1_1), .Single, true
-	}
 	return nil, .Single, false
+}
+
+// Promotes single-document framing to `.Concatenated` for streamable non-tabular formats
+// (strict JSON, YAML, CBOR, MessagePack).
+@(private)
+promote_single_framing :: proc "contextless" (e: engine.Format_Entry, fr: engine.Framing) -> engine.Framing {
+	if fr != .Single || e.tabular {
+		return fr
+	}
+	if e.id == .Json || e.family == .Yaml || e.family == .Cbor || e.family == .Msgpack {
+		return .Concatenated
+	}
+	return fr
 }
 
 // Promotes `.Yaml` to `.Yaml_Merge` when `--merge-keys` or `--yaml-schema 1.1` is active.
@@ -344,7 +346,7 @@ tape_error_parts :: proc(src: []u8, err: tape.Error, sp: engine.Spec, err_buf: ^
 		msg = fault_sentence(err_buf[:], f, src, e.format)
 	} else if ex, is_ex := err.(tape.Exceeded); is_ex {
 		at, has_place = ex.at, ex.at != tape.NO_BYTE
-		msg = exceeded_sentence(ex.kind)
+		msg = tape.error_message(err_buf[:], tape.Exceeded{at = tape.NO_BYTE, kind = ex.kind}, nil, nil)
 	} else if bo, is_bo := err.(tape.Bad_Option); is_bo {
 		msg = fmt.bprintf(err_buf[:], "invalid option: %s", bo.option)
 		return
@@ -361,18 +363,6 @@ tape_error_parts :: proc(src: []u8, err: tape.Error, sp: engine.Spec, err_buf: ^
 		}
 	}
 	return
-}
-
-@(private = "file")
-exceeded_sentence :: proc "contextless" (kind: tape.Budget_Kind) -> string {
-	#partial switch kind {
-	case .Depth:     return "Value nests deeper than limit"
-	case .Nodes:     return "Too many nodes"
-	case .Memory:    return "Exceeds the memory limit"
-	case .Steps:     return "Exceeds step limit"
-	case .Expansion: return "Exceeds the expansion limit"
-	}
-	return "Exceeds limit"
 }
 
 @(private = "file")
@@ -416,7 +406,7 @@ print_tape_error :: proc(
 	if f, is_f := err.(tape.Fault); is_f && f.at != tape.NO_BYTE {
 		at, sent = f.at, fault_sentence(err_buf[:], f, msg_src, e.format)
 	} else if ex, is_ex := err.(tape.Exceeded); is_ex && ex.at != tape.NO_BYTE {
-		at, sent = ex.at, exceeded_sentence(ex.kind)
+		at, sent = ex.at, tape.error_message(err_buf[:], tape.Exceeded{at = tape.NO_BYTE, kind = ex.kind}, nil, nil)
 	}
 	if at != tape.NO_BYTE && !e.binary && len(psrc) > 0 {
 		print_located_error(stderr_w, prefix, file, psrc, place_off + at, sent, line_offset = line_offset, col_offset = col_offset)
