@@ -103,11 +103,17 @@ BLOCK_GROUPS_NAMES :: u8(32) // `Doc_Block`'s format reads a repeated name as on
 @(private)
 BLOCK_CAN_DETACH :: u8(64) // `Doc_Block` has no partial/facts/ext/style/date metadata; scalars may detach inline
 
+@(private)
+BLOCK_HAS_FACT :: u8(128) // `Str_Block` carries a retained `^Doc_Block` at its tail and fact index in `node` (position only)
+
+@(private)
+BLOCK_HAS_ORIGIN :: BLOCK_HAS_DOC | BLOCK_HAS_FACT
+
 // The header of every block a value holds.
 Block :: struct {
 	rc:        u32,
 	class:     u8, // its size class in the heap, `DIRECT` for one allocated on its own
-	flags:     u8, // `BLOCK_HAS_HELD`, `BLOCK_HAS_CONTAINER`, `BLOCK_HAS_PARTIAL`, `BLOCK_HAS_DOC`
+	flags:     u8, // `BLOCK_HAS_HELD`, `BLOCK_HAS_CONTAINER`, `BLOCK_HAS_PARTIAL`, `BLOCK_HAS_DOC`, `BLOCK_HAS_FACT`
 	slot_log2: u8, // for `Object_Block`: log2(slot_count), 0 when no table
 	_:         u8,
 }
@@ -115,8 +121,8 @@ Block :: struct {
 @(private)
 Str_Block :: struct {
 	using block: Block,
-	cap:         u32, // the bytes after the header (including tail `^Doc_Block` when `BLOCK_HAS_DOC`)
-	node:        u32, // document node index when `BLOCK_HAS_DOC`
+	cap:         u32, // the bytes after the header (including tail `^Doc_Block` when `BLOCK_HAS_DOC` or `BLOCK_HAS_FACT`)
+	node:        u32, // document node index when `BLOCK_HAS_DOC`, or fact index when `BLOCK_HAS_FACT`
 }
 
 @(private)
@@ -609,7 +615,7 @@ free_one :: proc(h: ^Heap, kind: Kind, b: ^Block) {
 	#partial switch kind {
 	case .String, .Bytes:
 		s := (^Str_Block)(b)
-		if s.flags & BLOCK_HAS_DOC != 0 {
+		if s.flags & BLOCK_HAS_ORIGIN != 0 {
 			d := str_doc_slot(s)^
 			d.rc -= 1
 			if d.rc == 0 {
@@ -774,7 +780,7 @@ value_has_borrowed_doc :: proc "contextless" (v: Value, depth, limit: int) -> bo
 			return false
 		}
 		sb := (^Str_Block)(block_of(v))
-		if sb.flags & BLOCK_HAS_DOC == 0 {
+		if sb.flags & BLOCK_HAS_ORIGIN == 0 {
 			return false
 		}
 		return !str_doc_slot(sb)^.owned

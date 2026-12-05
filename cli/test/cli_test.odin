@@ -2008,3 +2008,47 @@ cli_yaml_1_1_mode :: proc(t: ^testing.T) {
 		testing.expect_value(t, rbad.code, 2)
 	}
 }
+
+@(test)
+cli_where_markup_attributes_and_jq_where :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	html_src := "<html>\n<body>\n  <a href=\"/about\" class=\"nav\">About</a>\n</body>\n</html>\n"
+	html_f := write_tmp_file(t, dir, "page.html", transmute([]u8)html_src); defer delete(html_f)
+
+	// CLI `--where` on CSS-selected HTML attribute via `.&href` and `.@attrs.href`.
+	{
+		r := invoke({"--where", "-c", `css("a") | .&href`, html_f}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect(t, strings.contains(r.stdout, ":3:12: \"/about\"\n"), r.stdout)
+	}
+	{
+		r := invoke({"--where", "-c", `css("a") | .@attrs.href`, html_f}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect(t, strings.contains(r.stdout, ":3:12: \"/about\"\n"), r.stdout)
+	}
+
+	// jq `where` builtin returns the exact attribute value position (not the parent `<a>` element).
+	{
+		r := invoke({"-c", `css("a") | .&href | where`, html_f}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect(t, strings.contains(r.stdout, `"line":3,"column":12`), r.stdout)
+	}
+
+	// Parent element facts do NOT leak onto the extracted attribute string.
+	{
+		r := invoke({"-c", `css("a") | .&href | [.@attrs, .@name]`, html_f}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "[null,null]\n")
+	}
+
+	// XML attribute provenance via `--where` and `where`.
+	xml_src := "<root>\n  <item id=\"x1\">hello</item>\n</root>\n"
+	xml_f := write_tmp_file(t, dir, "doc.xml", transmute([]u8)xml_src); defer delete(xml_f)
+	{
+		r := invoke({"--where", "-c", `.root.item.&id`, xml_f}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect(t, strings.contains(r.stdout, ":2:13: \"x1\"\n"), r.stdout)
+	}
+}

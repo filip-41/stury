@@ -309,6 +309,39 @@ token_text_value :: proc(h: ^Heap, d: ^Doc_Block, t: tape.Token, attach_doc := f
 	return v, .Ok
 }
 
+// Like `token_text_value`, attaching fact origin `(d, fact_idx)` via `BLOCK_HAS_FACT` for `where` provenance.
+@(private)
+fact_token_text_value :: proc(h: ^Heap, d: ^Doc_Block, t: tape.Token, fact_idx: u32) -> (res: Value, status: Status) {
+	copy_fact :: proc(h: ^Heap, d: ^Doc_Block, fact_idx: u32, s: string) -> (res: Value, status: Status) {
+		v, p := make_fact_text(h, d, fact_idx, len(s)) or_return
+		if len(s) > 0 {
+			runtime.mem_copy_non_overlapping(p, raw_data(s), len(s))
+		}
+		return v, .Ok
+	}
+	room := tape.text_room(&d.doc, t)
+	if room == 0 {
+		return copy_fact(h, d, fact_idx, string(tape.span_bytes(&d.doc, t.lo, t.n)))
+	}
+	v, p := make_fact_text(h, d, fact_idx, room) or_return
+	s, ok := tape.node_text(&d.doc, t, p[:room])
+	if !ok {
+		release(h, v)
+		return NULL, fail(h, .Parse, .To_Text)
+	}
+	if raw_data(s) != p {
+		if tape.aliases_buf(s, p[:room]) {
+			copy(p[:len(s)], s)
+			v.n = u32(len(s))
+			return v, .Ok
+		}
+		release(h, v)
+		return copy_fact(h, d, fact_idx, s if len(s) > 0 else "")
+	}
+	v.n = u32(len(s))
+	return v, .Ok
+}
+
 // The text of a key or a string node that holds an escape, decoded into a string of the heap.
 @(private, cold)
 decoded_text :: #force_no_inline proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index, attach_doc := false) -> (res: Value, status: Status) #no_bounds_check {

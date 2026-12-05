@@ -42,20 +42,50 @@ value_doc_origin :: #force_inline proc "contextless" (v: Value, allow_synthetic 
 	return nil, tape.NO_NODE, false
 }
 
+@(private = "file")
+value_fact_origin :: #force_inline proc "contextless" (v: Value) -> (d: ^Doc_Block, fact_idx: u32, ok: bool) {
+	if (v.kind == .String || v.kind == .Bytes) && v.held {
+		sb := (^Str_Block)(block_of(v))
+		if sb != nil && sb.flags & BLOCK_HAS_FACT != 0 {
+			d = str_doc_slot(sb)^
+			if d == nil || d.flags & BLOCK_SYNTHETIC != 0 {
+				return nil, 0, false
+			}
+			return d, sb.node, true
+		}
+	}
+	return nil, 0, false
+}
+
 // Whether `v` carries a source document origin (not synthesized or constructed).
 has_doc_origin :: #force_inline proc "contextless" (v: Value) -> bool {
-	_, _, ok := value_doc_origin(v)
-	return ok
+	if _, _, ok := value_doc_origin(v); ok {
+		return true
+	}
+	_, _, fok := value_fact_origin(v)
+	return fok
 }
 
 // Resolves `v`'s source position via its `Doc_Block.index` lazy line table.
 // Returns `ok = false` for synthesized, constructed, or `fromjson` values.
 @(require_results)
 value_place :: proc(h: ^Heap, v: Value) -> (place: tape.Place, ok: bool) {
-	d, at, from_doc := value_doc_origin(v)
-	if !from_doc {
-		return {}, false
+	if d, at, from_doc := value_doc_origin(v); from_doc {
+		place = tape.node_place(&d.doc, &d.index, at)
+		return place, place.ok
 	}
-	place = tape.node_place(&d.doc, &d.index, at)
-	return place, place.ok
+	if d, fi, from_fact := value_fact_origin(v); from_fact {
+		if u64(fi) >= u64(len(d.doc.facts)) {
+			return {}, false
+		}
+		f := d.doc.facts[fi]
+		off := f.lo
+		if f.kind == .Attribute {
+			_, vt := tape.attribute(&d.doc, f)
+			off = vt.lo
+		}
+		place = tape.place_at(&d.doc, &d.index, off)
+		return place, place.ok
+	}
+	return {}, false
 }

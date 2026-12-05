@@ -506,7 +506,12 @@ read_attributes :: proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index, name: stri
 	defer if status != .Ok {
 		release(h, out)
 	}
-	for f in tape.facts_of(doc, at) {
+	facts := tape.facts_of(doc, at)
+	if len(facts) == 0 {
+		return NULL, .Ok
+	}
+	base_idx := u32((uintptr(raw_data(facts)) - uintptr(raw_data(doc.facts))) / size_of(tape.Fact))
+	for f, fi in facts {
 		if f.kind != .Attribute {
 			continue
 		}
@@ -516,7 +521,7 @@ read_attributes :: proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index, name: stri
 			release(h, kv)
 			continue
 		}
-		val, vs := token_text_value(h, d, vt)
+		val, vs := fact_token_text_value(h, d, vt, base_idx + u32(fi))
 		if vs != .Ok {
 			release(h, kv)
 			return NULL, vs

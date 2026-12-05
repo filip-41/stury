@@ -583,3 +583,83 @@ value_place_columns_count_characters_after_multibyte_text_tabs_and_crlf :: proc(
 	testing.expect(t, ok)
 	testing.expect_value(t, place, tape.Place{byte = u64(strings.index(text, "2]")), line = 4, col = 3, ok = true})
 }
+
+@(test)
+value_place_attribute_fact_and_no_parent_fact_leak :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	alloc := h.allocator
+
+	src := "<root>\n  <!-- note -->\n  <a href=\"/about\" title=\"hi\">About</a>\n</root>\n"
+	doc, err := build_text(`{"a":"About"}`, allocator = alloc)
+	testing.expect(t, err == nil)
+	defer tape.destroy_document(&doc)
+
+	// Attach synthetic attribute and comment facts referencing spans in `src`.
+	doc.src = transmute([]u8)src
+	href_lo := u64(strings.index(src, `href="/about"`))
+	href_hi := href_lo + u64(len(`href="/about"`))
+	title_lo := u64(strings.index(src, `title="hi"`))
+	title_hi := title_lo + u64(len(`title="hi"`))
+	com_lo := u64(strings.index(src, `<!-- note -->`))
+
+	f_com := tape.Fact{kind = .Comment, node = tape.ROOT, lo = com_lo, n = u32(len(`<!-- note -->`))}
+	f_href, ok1 := tape.attribute_fact(tape.ROOT, href_lo, 4, href_hi)
+	f_title, ok2 := tape.attribute_fact(tape.ROOT, title_lo, 5, title_hi)
+	testing.expect(t, ok1 && ok2)
+	facts := make([]tape.Fact, 3, alloc)
+	facts[0], facts[1], facts[2] = f_com, f_href, f_title
+	doc.facts = facts
+	doc.present = {.Comment, .Attribute}
+
+	root, rs := query.document_value(h, doc, false)
+	testing.expect_value(t, rs, query.Status.Ok)
+	defer query.release(h, root)
+
+	// Single attribute read (`read_attributes` with `one = true`).
+	href_val, hs := query.fact_read(h, root, .Attribute, "href", is_attr = true)
+	testing.expect_value(t, hs, query.Status.Ok)
+	defer query.release(h, href_val)
+	testing.expect_value(t, query.text_of(href_val), "/about")
+	testing.expect(t, query.has_doc_origin(href_val))
+
+	hp, hok := query.value_place(h, href_val)
+	testing.expect(t, hok)
+	testing.expect_value(t, hp, tape.Place{byte = u64(strings.index(src, `/about`)), line = 3, col = 12, ok = true})
+
+	// Parent element facts must NOT leak onto the returned attribute string.
+	leaked_com, lcs := query.fact_read(h, href_val, .Comment)
+	testing.expect_value(t, lcs, query.Status.Ok)
+	testing.expect_value(t, leaked_com.kind, query.Kind.Null)
+	leaked_attrs, las := query.fact_read(h, href_val, .Attribute)
+	testing.expect_value(t, las, query.Status.Ok)
+	testing.expect_value(t, leaked_attrs.kind, query.Kind.Null)
+
+	// Full attributes object (`read_attributes` with `one = false`).
+	attrs_obj, as := query.fact_read(h, root, .Attribute)
+	testing.expect_value(t, as, query.Status.Ok)
+	defer query.release(h, attrs_obj)
+	title_val, ts := query.member(h, attrs_obj, "title")
+	testing.expect_value(t, ts, query.Status.Ok)
+	defer query.release(h, title_val)
+	tp, tok := query.value_place(h, title_val)
+	testing.expect(t, tok)
+	testing.expect_value(t, tp, tape.Place{byte = u64(strings.index(src, `hi"`)), line = 3, col = 27, ok = true})
+
+	// Detach borrowed doc cleanly drops the fact origin without leaking.
+	det, dts := query.detach_borrowed(h, href_val)
+	testing.expect_value(t, dts, query.Status.Ok)
+	defer query.release(h, det)
+	testing.expect_value(t, query.text_of(det), "/about")
+	_, dok := query.value_place(h, det)
+	testing.expect(t, !dok)
+
+	// In-place append on a `BLOCK_HAS_FACT` string must copy into a fresh block rather than overwriting the tail slot.
+	acc := query.retain(href_val)
+	defer query.release(h, acc)
+	testing.expect_value(t, query.text_append(h, &acc, "/more"), query.Status.Ok)
+	testing.expect_value(t, query.text_of(acc), "/about/more")
+}

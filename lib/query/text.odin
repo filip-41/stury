@@ -140,6 +140,23 @@ make_doc_text :: proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index, n: int) -> (
 	return v, p, .Ok
 }
 
+// Like `make_text`, attaching retained document fact origin `(d, fact_idx)` for `where` provenance
+// without exposing parent-node facts via `value_doc_origin`.
+@(private, require_results)
+make_fact_text :: proc(h: ^Heap, d: ^Doc_Block, fact_idx: u32, n: int) -> (Value, [^]u8, Status) {
+	room := ((n + 7) & ~int(7)) + size_of(^Doc_Block)
+	v, p, s := make_text(h, n, room)
+	if s != .Ok {
+		return NULL, nil, s
+	}
+	sb := (^Str_Block)(block_of(v))
+	sb.flags |= BLOCK_HAS_FACT
+	sb.node = fact_idx
+	d.rc += 1
+	str_doc_slot(sb)^ = d
+	return v, p, .Ok
+}
+
 // A copy of `s` the run owns.
 @(require_results)
 text_value :: proc(h: ^Heap, s: string) -> (res: Value, status: Status) {
@@ -224,7 +241,7 @@ text_append :: proc(h: ^Heap, acc: ^Value, b: string) -> Status {
 	n := int(v.n)
 	if v.kind == .String && unique(v) {
 		x := (^Str_Block)(block_of(v))
-		if x.flags & BLOCK_HAS_DOC == 0 && n + len(b) <= int(x.cap) {
+		if x.flags & BLOCK_HAS_ORIGIN == 0 && n + len(b) <= int(x.cap) {
 			runtime.mem_copy_non_overlapping(v.s[n:], raw_data(b), len(b))
 			acc.n = u32(n + len(b))
 			return .Ok
