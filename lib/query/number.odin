@@ -229,11 +229,18 @@ as_i64 :: proc(v: Value) -> (i64, bool) {
 			return i64(v.f), true
 		}
 	case .Node:
-		if n, nok := tape.node_number(&(^Doc_Block)(v.p).doc, tape.Node_Index(v.n)); nok {
+		d, at := (^Doc_Block)(v.p), tape.Node_Index(v.n)
+		if n, nok := tape.node_number(&d.doc, at); nok {
 			if n.kind == .Int {
 				return i64(n.bits), true
 			}
 			if n.kind == .Float {
+				if d.doc.format == nil || .Binary not_in d.doc.format.caps {
+					form, _ := tape.number_form(&d.doc, at)
+					if form.frac_digits == 0 && !form.exponent && !form.point && form.kind == 0 {
+						return 0, false
+					}
+				}
 				return as_i64(double_value(transmute(f64)n.bits))
 			}
 		}
@@ -795,8 +802,8 @@ settle :: proc(v: Value) -> Value {
 			}
 		}
 	}
-	if i, ok := as_i64(v); ok { return int_value(i) }
 	if _, _, _, is_big := node_big_int(v); is_big { return v }
+	if i, ok := as_i64(v); ok { return int_value(i) }
 	return double_value(as_f64(v))
 }
 
