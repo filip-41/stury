@@ -169,22 +169,14 @@ baseline_load :: proc(
 			}
 			return {}, true, false
 		}
-		room := max(tape.text_room(&doc, fn), 1)
-		heap_buf: []u8
-		buf := stack_buf[:]
-		if room > len(stack_buf) {
-			hb, herr := make([]u8, room, alloc)
-			if herr != nil {
-				baseline_destroy(&b)
-				if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-				return {}, true, false
-			}
-			heap_buf = hb
-			buf = hb
+		fstr, heap_buf, fstat := tape.decode_text(&doc, fn, stack_buf[:], alloc)
+		defer if heap_buf != nil { delete(heap_buf, alloc) }
+		if fstat == .Out_Of_Memory {
+			baseline_destroy(&b)
+			if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
+			return {}, true, false
 		}
-		fstr, fok := tape.node_text(&doc, fn, buf)
-		if !fok || fstr == "" {
-			if heap_buf != nil { delete(heap_buf, alloc) }
+		if fstat != .Ok || fstr == "" {
 			baseline_destroy(&b)
 			if stderr_w.procedure != nil {
 				fmt.wprintf(stderr_w, "stury: error: invalid baseline file %s: entry \"fingerprint\" must be a non-empty string\n", path)
@@ -194,7 +186,6 @@ baseline_load :: proc(
 		entry_count := 1
 		if cn, cnt_p := tape.member(r, elem, "count"); cnt_p == .Found {
 			if doc.nodes[cn].kind != .Number {
-				if heap_buf != nil { delete(heap_buf, alloc) }
 				baseline_destroy(&b)
 				if stderr_w.procedure != nil {
 					fmt.wprintf(stderr_w, "stury: error: invalid baseline file %s: entry \"count\" must be a positive integer\n", path)
@@ -203,7 +194,6 @@ baseline_load :: proc(
 			}
 			cv, _, cuns, cok := tape.number_exact(&doc, cn)
 			if !cok || cuns || cv < 1 || cv > i64(max(i32)) {
-				if heap_buf != nil { delete(heap_buf, alloc) }
 				baseline_destroy(&b)
 				if stderr_w.procedure != nil {
 					fmt.wprintf(stderr_w, "stury: error: invalid baseline file %s: entry \"count\" must be a positive integer\n", path)
@@ -216,21 +206,18 @@ baseline_load :: proc(
 			b.counts[fstr] = prev + entry_count
 		} else {
 			if rerr2 := reserve(&b.counts, len(b.counts) + 1); rerr2 != nil {
-				if heap_buf != nil { delete(heap_buf, alloc) }
 				baseline_destroy(&b)
 				if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
 				return {}, true, false
 			}
 			cloned, cl_err := strings.clone(fstr, alloc)
 			if cl_err != nil {
-				if heap_buf != nil { delete(heap_buf, alloc) }
 				baseline_destroy(&b)
 				if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
 				return {}, true, false
 			}
 			b.counts[cloned] = entry_count
 		}
-		if heap_buf != nil { delete(heap_buf, alloc) }
 	}
 	return b, true, true
 }

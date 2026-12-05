@@ -1,10 +1,8 @@
 package cli
 
 import "base:runtime"
-import "core:bytes"
 import "core:fmt"
 import "core:io"
-import "core:strings"
 import "stury:engine"
 import "stury:jq"
 import "stury:jsonpath"
@@ -61,30 +59,10 @@ run_check_filter :: proc(
 		if sql_prog != nil { sql.destroy_program(sql_prog) }
 	}
 	if o.jsonpath {
-		jp_raw, jp_owned := ft, false
-		jp_src, jp_disp := ft, "<jsonpath>"
-		if o.from_file {
-			fb, rok := read_path_or_stdin(ft, false, stderr_w, alloc)
-			if !rok { return EXIT_USAGE }
-			if bytes.index_byte(fb, 0) >= 0 {
-				delete(fb, alloc)
-				fmt.wprintln(stderr_w, "stury: error: program file contains NUL bytes")
-				return EXIT_USAGE
-			}
-			jp_raw, jp_owned = string(fb), true
-			jp_src = strings.trim_space(jp_raw)
-			jp_disp = ft
-		}
-		defer if jp_owned { delete(jp_raw, alloc) }
-
-		cerr: jsonpath.Compile_Error
-		jp_prog, cerr = jsonpath.compile(jp_src, {max_depth = int(o.budget.depth)}, alloc)
-		if cerr.kind != .None {
-			print_located_error(stderr_w, "stury: jsonpath error", jp_disp, transmute([]u8)jp_src, u64(max(cerr.offset, 0)), cerr.message)
-			jsonpath.destroy_program(jp_prog)
-			jp_prog = nil
-			return EXIT_COMPILE
-		}
+		jp_ok: bool
+		jp_code: int
+		jp_prog, jp_ok, jp_code = compile_jsonpath_cmd(o, ft, stderr_w, alloc, default_src = ft)
+		if !jp_ok { return jp_code }
 
 		paths, perr = jsonpath.static_paths(jp_prog, alloc, &paths_truncated)
 		if perr != nil {
@@ -92,50 +70,10 @@ run_check_filter :: proc(
 			return EXIT_RUNTIME
 		}
 	} else if o.sql {
-		sql_raw, sql_owned := ft, false
-		sql_src, sql_disp := ft, "<sql>"
-		if o.from_file {
-			fb, rok := read_path_or_stdin(ft, false, stderr_w, alloc)
-			if !rok { return EXIT_USAGE }
-			if bytes.index_byte(fb, 0) >= 0 {
-				delete(fb, alloc)
-				fmt.wprintln(stderr_w, "stury: error: program file contains NUL bytes")
-				return EXIT_USAGE
-			}
-			sql_raw, sql_owned = string(fb), true
-			sql_src = strings.trim_space(sql_raw)
-			sql_disp = ft
-		}
-		defer if sql_owned { delete(sql_raw, alloc) }
-
-		aux_names: []string
-		if len(o.with_sources) > 0 {
-			aux_names = make([]string, len(o.with_sources), alloc)
-			for ws, i in o.with_sources { aux_names[i] = ws.name }
-		}
-		defer delete(aux_names, alloc)
-		vis_vars: []string
-		if len(o.vars) > 0 {
-			vis_vars = make([]string, len(o.vars), alloc)
-			for vs, i in o.vars { vis_vars[i] = vs.name }
-		}
-		defer delete(vis_vars, alloc)
-
-		embed_reg := cli_embed_registry()
-		cerr: sql.Compile_Error
-		sql_prog, cerr = sql.compile(sql_src, {
-			max_depth    = int(o.budget.depth),
-			aux_names    = aux_names,
-			visible_vars = vis_vars,
-			embed        = &embed_reg,
-		}, alloc)
-		defer sql.destroy_compile_error(&cerr)
-		if cerr.kind != .None {
-			print_located_error(stderr_w, "stury: sql error", sql_disp, transmute([]u8)sql_src, u64(max(cerr.offset, 0)), cerr.message)
-			sql.destroy_program(sql_prog)
-			sql_prog = nil
-			return EXIT_COMPILE
-		}
+		sql_ok: bool
+		sql_code: int
+		sql_prog, sql_ok, sql_code = compile_sql_cmd(o, ft, stderr_w, alloc, default_src = ft)
+		if !sql_ok { return sql_code }
 
 		paths, perr = sql.static_paths(sql_prog, alloc)
 		if perr != nil {
@@ -304,36 +242,10 @@ check_config_filter_file :: proc(
 		if jq_prog != nil { jq.destroy_program(jq_prog) }
 	}
 	if fo.jsonpath {
-		fb, rok := read_path_or_stdin(hit.path, false, stderr_w, alloc)
-		if !rok { return EXIT_USAGE, true }
-		defer delete(fb, alloc)
-		if bytes.index_byte(fb, 0) >= 0 {
-			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: error: program file %s contains NUL bytes\n", hit.path)
-			}
-			return EXIT_USAGE, true
-		}
-		jp_src := strings.trim_space(string(fb))
-		cerr: jsonpath.Compile_Error
-		jp_prog, cerr = jsonpath.compile(jp_src, {max_depth = int(fo.budget.depth)}, alloc)
-		if cerr.kind != .None {
-			if ci_rep != nil {
-				_ = ci_report_push(ci_rep, {
-					code       = "filter.compile",
-					rule_name  = "Filter compile error",
-					level      = .Error,
-					file       = hit.path,
-					detail_key = cerr.message,
-					message    = cerr.message,
-					exit_code  = EXIT_COMPILE,
-				})
-			} else {
-				print_located_error(stderr_w, "stury: jsonpath error", hit.path, transmute([]u8)jp_src, u64(max(cerr.offset, 0)), cerr.message)
-			}
-			jsonpath.destroy_program(jp_prog)
-			jp_prog = nil
-			return EXIT_COMPILE, false
-		}
+		jp_ok: bool
+		jp_code: int
+		jp_prog, jp_ok, jp_code = compile_jsonpath_cmd(&fo, hit.path, stderr_w, alloc, ci_rep = ci_rep)
+		if !jp_ok { return jp_code, jp_code == EXIT_USAGE }
 		paths, perr = jsonpath.static_paths(jp_prog, alloc, &paths_truncated)
 		if perr != nil {
 			if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }

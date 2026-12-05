@@ -272,42 +272,33 @@ write_all_to :: proc(w: io.Writer, b: []u8) -> bool {
 	return true
 }
 
-@(private = "file")
-append_pointer_seg :: proc(sb: ^strings.Builder, seg: string) {
-	strings.write_byte(sb, '/')
+@(private)
+append_pointer_seg :: proc(sb: ^strings.Builder, seg: string) -> bool {
+	if _, err := strings.write_byte(sb, '/'); err != nil { return false }
 	for i := 0; i < len(seg); i += 1 {
 		switch seg[i] {
-		case '~': strings.write_string(sb, "~0")
-		case '/': strings.write_string(sb, "~1")
-		case:     strings.write_byte(sb, seg[i])
+		case '~': if _, err := strings.write_string(sb, "~0"); err != nil { return false }
+		case '/': if _, err := strings.write_string(sb, "~1"); err != nil { return false }
+		case:     if _, err := strings.write_byte(sb, seg[i]); err != nil { return false }
 		}
 	}
+	return true
 }
 
 @(private = "file")
 append_doc_key_seg :: proc(sb: ^strings.Builder, doc: ^tape.Document, r: tape.Reader, it: ^tape.Children, ck: tape.Node_Index, alloc: runtime.Allocator) -> bool {
+	tok: tape.Token
 	if ck != tape.NO_NODE {
-		room := max(tape.text_room(doc, ck), 1)
-		buf, aerr := make([]u8, room, alloc)
-		if aerr != nil { return false }
-		defer delete(buf, alloc)
-		txt, tok := tape.node_text(doc, ck, buf)
-		if !tok { return false }
-		append_pointer_seg(sb, txt)
-		return true
+		tok = doc.nodes[ck]
+	} else if it.keys_n != 0 {
+		tok = tape.cell_key(r, it^)
+	} else {
+		return false
 	}
-	if it.keys_n != 0 {
-		kt := tape.cell_key(r, it^)
-		room := max(tape.text_room(doc, kt), 1)
-		buf, aerr := make([]u8, room, alloc)
-		if aerr != nil { return false }
-		defer delete(buf, alloc)
-		txt, tok := tape.node_text(doc, kt, buf)
-		if !tok { return false }
-		append_pointer_seg(sb, txt)
-		return true
-	}
-	return false
+	stack: [128]u8
+	txt, owned, st := tape.decode_text(doc, tok, stack[:], alloc)
+	defer if owned != nil { delete(owned, alloc) }
+	return st == .Ok && append_pointer_seg(sb, txt)
 }
 
 @(private = "file")

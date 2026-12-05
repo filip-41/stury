@@ -108,6 +108,11 @@ markup_hook :: proc(_: rawptr, doc: ^tape.Document) -> (css.Options, bool) {
 	return {}, false
 }
 
+// Strict JSON parser hook for `jq.Hooks.parse_json` and `query.Embed_Host.parse_json`.
+parse_json_hook :: proc(_: rawptr, src: []u8, budget: tape.Budget, allocator: runtime.Allocator) -> (tape.Document, tape.Error) {
+	return build(src, spec_of_id(.Json), {budget = budget}, allocator)
+}
+
 // The reader of schema text, and of the vendored meta-schemas, in format `id`, for `schema.Options.reader`.
 schema_reader :: proc "contextless" (id: Format_Id) -> schema.Schema_Reader {
 	return {format = format_handle_of_id(id), reads = reads_of_id(id)}

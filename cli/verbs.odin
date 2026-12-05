@@ -254,17 +254,9 @@ quarantine_write_bad :: proc(
 @(private = "file")
 append_json_pointer_token :: proc(base, token: string, alloc: runtime.Allocator) -> (string, bool) {
 	sb := strings.builder_make(0, len(base) + len(token) + 4, alloc)
-	if _, err := strings.write_string(&sb, base); err != nil { strings.builder_destroy(&sb); return "", false }
-	if _, err := strings.write_byte(&sb, '/'); err != nil { strings.builder_destroy(&sb); return "", false }
-	for i := 0; i < len(token); i += 1 {
-		switch token[i] {
-		case '~':
-			if _, err := strings.write_string(&sb, "~0"); err != nil { strings.builder_destroy(&sb); return "", false }
-		case '/':
-			if _, err := strings.write_string(&sb, "~1"); err != nil { strings.builder_destroy(&sb); return "", false }
-		case:
-			if _, err := strings.write_byte(&sb, token[i]); err != nil { strings.builder_destroy(&sb); return "", false }
-		}
+	if _, err := strings.write_string(&sb, base); err != nil || !append_pointer_seg(&sb, token) {
+		strings.builder_destroy(&sb)
+		return "", false
 	}
 	return strings.to_string(sb), true
 }
@@ -349,18 +341,6 @@ pointer_matches_redact :: proc(pointer: string, patterns: []string) -> bool {
 }
 
 @(private = "file")
-append_escaped_ptr_seg :: proc(sb: ^strings.Builder, seg: string) {
-	strings.write_byte(sb, '/')
-	for i := 0; i < len(seg); i += 1 {
-		switch seg[i] {
-		case '~': strings.write_string(sb, "~0")
-		case '/': strings.write_string(sb, "~1")
-		case:     strings.write_byte(sb, seg[i])
-		}
-	}
-}
-
-@(private = "file")
 redact_record_bytes :: proc(src: []u8, sp: engine.Spec, ro: tape.Options, redact_paths: []string, alloc: runtime.Allocator) -> (out: []u8, owned: bool) {
 	if len(redact_paths) == 0 { return src, false }
 	doc, berr := engine.build(src, sp, ro, alloc)
@@ -431,32 +411,20 @@ redact_record_bytes :: proc(src: []u8, sp: engine.Spec, ro: tape.Options, redact
 		}
 		saved_len := strings.builder_len(ptr_sb)
 		if f.is_obj {
-			key_ok := false
+			tok: tape.Token
 			if ck != tape.NO_NODE {
-				room := max(tape.text_room(&doc, ck), 1)
-				kbuf, kerr := make([]u8, room, alloc)
-				if kerr != nil { return src, false }
-				if ks, tok := tape.node_text(&doc, ck, kbuf); tok {
-					if engine.token_tape_take(&tt, .Key, ks) == nil {
-						append_escaped_ptr_seg(&ptr_sb, ks)
-						key_ok = true
-					}
-				}
-				delete(kbuf, alloc)
+				tok = doc.nodes[ck]
 			} else if f.it.keys_n != 0 {
-				kt := tape.cell_key(r, f.it)
-				room := max(tape.text_room(&doc, kt), 1)
-				kbuf, kerr := make([]u8, room, alloc)
-				if kerr != nil { return src, false }
-				if ks, tok := tape.node_text(&doc, kt, kbuf); tok {
-					if engine.token_tape_take(&tt, .Key, ks) == nil {
-						append_escaped_ptr_seg(&ptr_sb, ks)
-						key_ok = true
-					}
-				}
-				delete(kbuf, alloc)
+				tok = tape.cell_key(r, f.it)
+			} else {
+				return src, false
 			}
-			if !key_ok { return src, false }
+			stack_k: [128]u8
+			ks, kowned, kst := tape.decode_text(&doc, tok, stack_k[:], alloc)
+			defer if kowned != nil { delete(kowned, alloc) }
+			if kst != .Ok || engine.token_tape_take(&tt, .Key, ks) != nil || !append_pointer_seg(&ptr_sb, ks) {
+				return src, false
+			}
 		} else {
 			fmt.sbprintf(&ptr_sb, "/%d", f.idx)
 		}

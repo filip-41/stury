@@ -127,7 +127,7 @@ compile_jq_cmd :: proc(o: ^Options, stderr_w: io.Writer, alloc: runtime.Allocato
 	for ws in o.with_sources { if !slice.contains(var_names[:], ws.name) { append(&var_names, ws.name) } }
 
 	search_list := o.lib_dirs[:] if len(o.lib_dirs) > 0 else DEFAULT_MOD_SEARCH[:]
-	mods := jq.Modules{loader = {read = mod_read_hook, parse_json = parse_json_for_jq}, search = search_list, origin = origin_dir, jq_origin = exe_dir, home = home_dir}
+	mods := jq.Modules{loader = {read = mod_read_hook, parse_json = engine.parse_json_hook}, search = search_list, origin = origin_dir, jq_origin = exe_dir, home = home_dir}
 	embed_reg := cli_embed_registry()
 	with_joins := len(o.with_sources) > 0
 	p: ^jq.Program; errs: []jq.Compile_Error
@@ -286,6 +286,106 @@ handle_shared_result :: proc(o: ^Options, sh: ^Shared_Query_State, res: engine.E
 	return EXIT_RUNTIME
 }
 
+@(private)
+load_program_source :: proc(
+	src_opt: Maybe(string),
+	from_file: bool,
+	default_src, default_disp: string,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+) -> (src, raw_owned, disp: string, owned, ok: bool) {
+	ft, has_f := src_opt.?
+	if !from_file {
+		s := ft if has_f else default_src
+		return s, "", default_disp, false, true
+	}
+	if !has_f {
+		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: -f/--from-file requires a filename") }
+		return "", "", "", false, false
+	}
+	fb, rok := read_path_or_stdin(ft, false, stderr_w, alloc)
+	if !rok { return "", "", "", false, false }
+	if bytes.index_byte(fb, 0) >= 0 {
+		delete(fb, alloc)
+		if stderr_w.procedure != nil { fmt.wprintf(stderr_w, "stury: error: program file %s contains NUL bytes\n", ft) }
+		return "", "", "", false, false
+	}
+	raw_owned = string(fb)
+	return strings.trim_space(raw_owned), raw_owned, ft, true, true
+}
+
+@(private)
+compile_jsonpath_cmd :: proc(
+	o: ^Options,
+	src_opt: Maybe(string),
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+	default_src := "$",
+	ci_rep: ^CI_Report = nil,
+) -> (prog: ^jsonpath.Program, ok: bool, code: int) {
+	jp_src, jp_raw, jp_disp, jp_owned, lok := load_program_source(src_opt, o.from_file, default_src, "<jsonpath>", stderr_w, alloc)
+	if !lok { return nil, false, EXIT_USAGE }
+	defer if jp_owned { delete(jp_raw, alloc) }
+
+	cerr: jsonpath.Compile_Error
+	prog, cerr = jsonpath.compile(jp_src, {max_depth = int(o.budget.depth)}, alloc)
+	if cerr.kind != .None {
+		if ci_rep != nil {
+			_ = ci_report_push(ci_rep, {
+				code       = "filter.compile",
+				rule_name  = "Filter compile error",
+				level      = .Error,
+				file       = jp_disp,
+				detail_key = cerr.message,
+				message    = cerr.message,
+				exit_code  = EXIT_COMPILE,
+			})
+		} else {
+			print_located_error(stderr_w, "stury: jsonpath error", jp_disp, transmute([]u8)jp_src, u64(max(cerr.offset, 0)), cerr.message)
+		}
+		jsonpath.destroy_program(prog)
+		return nil, false, EXIT_COMPILE
+	}
+	return prog, true, EXIT_OK
+}
+
+@(private)
+compile_sql_cmd :: proc(
+	o: ^Options,
+	src_opt: Maybe(string),
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+	default_src := "SELECT * FROM _",
+) -> (prog: ^sql.Program, ok: bool, code: int) {
+	sql_src, sql_raw, sql_disp, sql_owned, lok := load_program_source(src_opt, o.from_file, default_src, "<sql>", stderr_w, alloc)
+	if !lok { return nil, false, EXIT_USAGE }
+	defer if sql_owned { delete(sql_raw, alloc) }
+
+	aux_names: []string
+	if len(o.with_sources) > 0 {
+		aux_names = make([]string, len(o.with_sources), alloc)
+		for ws, i in o.with_sources { aux_names[i] = ws.name }
+	}
+	defer delete(aux_names, alloc)
+	vis_vars: []string
+	if len(o.vars) > 0 {
+		vis_vars = make([]string, len(o.vars), alloc)
+		for vs, i in o.vars { vis_vars[i] = vs.name }
+	}
+	defer delete(vis_vars, alloc)
+
+	embed_reg := cli_embed_registry()
+	cerr: sql.Compile_Error
+	prog, cerr = sql.compile(sql_src, {max_depth = int(o.budget.depth), aux_names = aux_names, visible_vars = vis_vars, embed = &embed_reg}, alloc)
+	defer sql.destroy_compile_error(&cerr)
+	if cerr.kind != .None {
+		print_located_error(stderr_w, "stury: sql error", sql_disp, transmute([]u8)sql_src, u64(max(cerr.offset, 0)), cerr.message)
+		sql.destroy_program(prog)
+		return nil, false, EXIT_COMPILE
+	}
+	return prog, true, EXIT_OK
+}
+
 // ---- Unified Top-Level Query Entrypoint (JQ & JSONPath) ----
 
 run_query :: proc(
@@ -341,80 +441,18 @@ run_query :: proc(
 	sh: ^Shared_Query_State
 
 	if o.jsonpath {
-		ft, has_f := o.filter.?
-		jp_raw, jp_owned := ft if has_f else "$", false
-		jp_src := jp_raw
-		jp_disp := "<jsonpath>"
-		if o.from_file {
-			if !has_f {
-				if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: -f/--from-file requires a filename") }
-				return EXIT_USAGE
-			}
-			fb, rok := read_path_or_stdin(ft, false, stderr_w, alloc)
-			if !rok { return EXIT_USAGE }
-			if bytes.index_byte(fb, 0) >= 0 {
-				delete(fb, alloc)
-				if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: program file contains NUL bytes") }
-				return EXIT_USAGE
-			}
-			jp_raw, jp_owned = string(fb), true
-			jp_src = strings.trim_space(jp_raw)
-			jp_disp = ft
-		}
-		defer if jp_owned { delete(jp_raw, alloc) }
-		cerr: jsonpath.Compile_Error
-		jp_prog, cerr = jsonpath.compile(jp_src, {max_depth = int(o.budget.depth)}, alloc)
-		if cerr.kind != .None {
-			print_located_error(stderr_w, "stury: jsonpath error", jp_disp, transmute([]u8)jp_src, u64(max(cerr.offset, 0)), cerr.message)
-			jsonpath.destroy_program(jp_prog)
-			return EXIT_COMPILE
-		}
+		jp_ok: bool
+		jp_code: int
+		jp_prog, jp_ok, jp_code = compile_jsonpath_cmd(o, o.filter, stderr_w, alloc)
+		if !jp_ok { return jp_code }
 		plan_ptr = &jp_prog.plan
 		sh = shared_query_init_base(o, &cfg, &osink, stderr_w, alloc)
 		sh.is_jp, sh.jp_prog = true, jp_prog
 	} else if o.sql {
-		ft, has_f := o.filter.?
-		sql_raw, sql_owned := ft if has_f else "SELECT * FROM _", false
-		sql_src := sql_raw
-		sql_disp := "<sql>"
-		if o.from_file {
-			if !has_f {
-				if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: -f/--from-file requires a filename") }
-				return EXIT_USAGE
-			}
-			fb, rok := read_path_or_stdin(ft, false, stderr_w, alloc)
-			if !rok { return EXIT_USAGE }
-			if bytes.index_byte(fb, 0) >= 0 {
-				delete(fb, alloc)
-				if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: program file contains NUL bytes") }
-				return EXIT_USAGE
-			}
-			sql_raw, sql_owned = string(fb), true
-			sql_src = strings.trim_space(sql_raw)
-			sql_disp = ft
-		}
-		defer if sql_owned { delete(sql_raw, alloc) }
-		aux_names: []string
-		if len(o.with_sources) > 0 {
-			aux_names = make([]string, len(o.with_sources), alloc)
-			for ws, i in o.with_sources { aux_names[i] = ws.name }
-		}
-		defer delete(aux_names, alloc)
-		vis_vars: []string
-		if len(o.vars) > 0 {
-			vis_vars = make([]string, len(o.vars), alloc)
-			for vs, i in o.vars { vis_vars[i] = vs.name }
-		}
-		defer delete(vis_vars, alloc)
-		embed_reg := cli_embed_registry()
-		cerr: sql.Compile_Error
-		sql_prog, cerr = sql.compile(sql_src, {max_depth = int(o.budget.depth), aux_names = aux_names, visible_vars = vis_vars, embed = &embed_reg}, alloc)
-		defer sql.destroy_compile_error(&cerr)
-		if cerr.kind != .None {
-			print_located_error(stderr_w, "stury: sql error", sql_disp, transmute([]u8)sql_src, u64(max(cerr.offset, 0)), cerr.message)
-			sql.destroy_program(sql_prog)
-			return EXIT_COMPILE
-		}
+		sql_ok: bool
+		sql_code: int
+		sql_prog, sql_ok, sql_code = compile_sql_cmd(o, o.filter, stderr_w, alloc)
+		if !sql_ok { return sql_code }
 		plan_ptr = &sql_prog.plan
 		sh = shared_query_init_base(o, &cfg, &osink, stderr_w, alloc)
 		sh.is_sql, sh.sql_prog = true, sql_prog

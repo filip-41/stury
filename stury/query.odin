@@ -336,11 +336,6 @@ classify_write_fail :: proc(h: ^query.Heap, budget: tape.Budget) -> (Query_Error
 }
 
 @(private = "file")
-jq_parse_json_hook :: proc(_: rawptr, src: []u8, budget: tape.Budget, allocator: runtime.Allocator) -> (tape.Document, tape.Error) {
-	return engine.build(src, engine.spec_of_id(.Json), {budget = budget}, allocator)
-}
-
-@(private = "file")
 Query_Eval_Base :: struct {
 	budget:     tape.Budget,
 	alloc:      runtime.Allocator,
@@ -408,7 +403,7 @@ jq_eval_doc_cb :: proc(ctx: rawptr, doc: ^tape.Document, _: engine.Record_Meta, 
 	st := (^Jq_Eval_State)(ctx)
 	if !st.ready {
 		query.heap_init(&st.h, st.base.alloc, st.base.budget.memory, clamp_depth(st.base.budget.depth))
-		st.hooks = jq.Hooks{markup = engine.markup_hook, parse_json = jq_parse_json_hook}
+		st.hooks = jq.Hooks{markup = engine.markup_hook, parse_json = engine.parse_json_hook}
 		steps := int(min(st.base.budget.steps, u64(max(int))))
 		if st.cancel != nil {
 			jq.run_init(&st.run, st.prog, &st.h, nil, &st.hooks, jq.Run_Options{steps = steps, cancel = st.cancel})
@@ -863,7 +858,7 @@ sql_eval :: proc(
 		framed         = is_framed,
 		reset_on_taint = dec.framing == .Single,
 		cancel         = opts.cancel,
-		embed_host     = opts.embed_host^ if opts.embed_host != nil else {parse_json = jq_parse_json_hook},
+		embed_host     = opts.embed_host^ if opts.embed_host != nil else {parse_json = engine.parse_json_hook},
 		has_host       = true,
 	}
 	defer {
@@ -980,7 +975,26 @@ check_filter_paths :: engine.check_filter_paths
 check_filter_error_message :: engine.check_filter_error_message
 filter_check_result_destroy :: engine.filter_check_result_destroy
 
-// Statically checks compiled jq program `prog` against compiled schema `compiled` (or `rules.Description`).
+@(private = "file", require_results)
+finish_check_filter_paths :: proc(
+	paths: []query.Demand_Path,
+	trunc: bool,
+	desc: ^rules.Description,
+	lang: Filter_Lang,
+	opts: Filter_Check_Options,
+	allocator: runtime.Allocator,
+) -> (res: Filter_Check_Result, err: runtime.Allocator_Error) {
+	defer query.destroy_demand_paths(paths, allocator)
+	o := opts
+	o.lang = lang
+	res, err = engine.check_filter_paths(paths, desc, o, allocator)
+	if err == nil && trunc {
+		res.truncated = true
+	}
+	return res, err
+}
+
+// Statically checks compiled jq program `prog` against compiled schema `compiled`.
 @(require_results)
 check_jq_filter :: proc(
 	prog: ^Jq_Program,
@@ -991,16 +1005,7 @@ check_jq_filter :: proc(
 	if prog == nil || prog.prog == nil || compiled == nil {
 		return {valid = true, allocator = allocator}, nil
 	}
-	trunc := false
-	paths := jq.static_paths(prog.prog, allocator, &trunc) or_return
-	defer query.destroy_demand_paths(paths, allocator)
-	o := opts
-	o.lang = .Jq
-	res, err = engine.check_filter_paths(paths, compiled.description, o, allocator)
-	if err == nil && trunc {
-		res.truncated = true
-	}
-	return res, err
+	return check_jq_filter_description(prog, compiled.description, opts, allocator)
 }
 
 // Statically checks compiled JSONPath program `prog` against compiled schema `compiled`.
@@ -1014,16 +1019,7 @@ check_jsonpath_filter :: proc(
 	if prog == nil || compiled == nil {
 		return {valid = true, allocator = allocator}, nil
 	}
-	trunc := false
-	paths := jsonpath.static_paths(prog, allocator, &trunc) or_return
-	defer query.destroy_demand_paths(paths, allocator)
-	o := opts
-	o.lang = .Jsonpath
-	res, err = engine.check_filter_paths(paths, compiled.description, o, allocator)
-	if err == nil && trunc {
-		res.truncated = true
-	}
-	return res, err
+	return check_jsonpath_filter_description(prog, compiled.description, opts, allocator)
 }
 
 // Statically checks compiled jq program `prog` against a raw `rules.Description`.
@@ -1039,14 +1035,7 @@ check_jq_filter_description :: proc(
 	}
 	trunc := false
 	paths := jq.static_paths(prog.prog, allocator, &trunc) or_return
-	defer query.destroy_demand_paths(paths, allocator)
-	o := opts
-	o.lang = .Jq
-	res, err = engine.check_filter_paths(paths, desc, o, allocator)
-	if err == nil && trunc {
-		res.truncated = true
-	}
-	return res, err
+	return finish_check_filter_paths(paths, trunc, desc, .Jq, opts, allocator)
 }
 
 // Statically checks compiled JSONPath program `prog` against a raw `rules.Description`.
@@ -1062,14 +1051,7 @@ check_jsonpath_filter_description :: proc(
 	}
 	trunc := false
 	paths := jsonpath.static_paths(prog, allocator, &trunc) or_return
-	defer query.destroy_demand_paths(paths, allocator)
-	o := opts
-	o.lang = .Jsonpath
-	res, err = engine.check_filter_paths(paths, desc, o, allocator)
-	if err == nil && trunc {
-		res.truncated = true
-	}
-	return res, err
+	return finish_check_filter_paths(paths, trunc, desc, .Jsonpath, opts, allocator)
 }
 
 // Statically checks compiled SQL program `prog` against compiled schema `compiled`.
@@ -1098,8 +1080,5 @@ check_sql_filter_description :: proc(
 		return {valid = true, allocator = allocator}, nil
 	}
 	paths := sql.static_paths(prog, allocator) or_return
-	defer query.destroy_demand_paths(paths, allocator)
-	o := opts
-	o.lang = .Sql
-	return engine.check_filter_paths(paths, desc, o, allocator)
+	return finish_check_filter_paths(paths, false, desc, .Sql, opts, allocator)
 }

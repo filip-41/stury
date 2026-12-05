@@ -378,31 +378,14 @@ comments :: proc(doc: ^Document, allocator := context.allocator) -> (out: []Comm
 
 @(private = "file", require_results)
 decode_token_text :: proc(doc: ^Document, tok: tape.Token, allocator: runtime.Allocator) -> (text: string, owned: bool, err: runtime.Allocator_Error) {
-	room := tape.text_room(doc, tok)
-	if room == 0 {
-		if s, ok := tape.node_text(doc, tok, nil); ok {
-			return s, false, nil
-		}
-		return "", false, nil
-	}
-	buf := make([]u8, room, allocator) or_return
-	if s, ok := tape.node_text(doc, tok, buf); ok {
-		if raw_data(s) == raw_data(buf) && len(s) == len(buf) {
-			return s, true, nil
-		}
-		if tape.aliases_buf(s, buf) {
-			cloned, cerr := strings.clone(s, allocator)
-			delete(buf, allocator)
-			if cerr != nil {
-				return "", false, cerr
-			}
-			return cloned, true, nil
-		}
-		delete(buf, allocator)
-		return s if len(s) > 0 else "", false, nil
-	}
+	s, buf, st := tape.decode_text(doc, tok, nil, allocator)
+	if st == .Out_Of_Memory { return "", false, .Out_Of_Memory }
+	if st != .Ok { return "", false, nil }
+	if buf == nil { return s if len(s) > 0 else "", false, nil }
+	if raw_data(s) == raw_data(buf) && len(s) == len(buf) { return s, true, nil }
+	cloned, cerr := strings.clone(s, allocator)
 	delete(buf, allocator)
-	return "", false, nil
+	return cloned if cerr == nil else "", cerr == nil, cerr
 }
 
 // Returns the decoded attributes on `node` in `doc` (empty when `doc` holds no attributes or `node` has none).

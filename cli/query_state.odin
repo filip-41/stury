@@ -275,11 +275,6 @@ Query_Worker :: struct {
 }
 
 @(private)
-parse_json_for_jq :: proc(_: rawptr, src: []u8, budget: tape.Budget, alloc: runtime.Allocator) -> (tape.Document, tape.Error) {
-	return engine.build(src, engine.spec_of_id(.Json), {budget = budget}, alloc)
-}
-
-@(private)
 Locked_Allocator :: struct {
 	lock:     sync.Mutex,
 	inner:    runtime.Allocator,
@@ -917,7 +912,7 @@ new_query_worker :: proc(sh: ^Shared_Query_State, alloc: runtime.Allocator, excl
 			stderr     = proc(d: rawptr, v: query.Value, h: ^query.Heap) { hook_msg((^Query_Worker)(d).shared, v, h, false) },
 			now        = proc(_: rawptr) -> f64 { return f64(time.time_to_unix_nano(time.now())) / 1e9 },
 			random     = proc(_: rawptr, b: []u8) { runtime.rand_bytes(b) },
-			parse_json = parse_json_for_jq,
+			parse_json = engine.parse_json_hook,
 		}
 		if len(sh.vars) > 0 {
 			params, perr := make([]query.Embed_Var, len(sh.vars), alloc)
@@ -1056,7 +1051,7 @@ new_query_worker :: proc(sh: ^Shared_Query_State, alloc: runtime.Allocator, excl
 	w.hooks = {
 		data              = w,
 		markup            = engine.markup_hook,
-		parse_json        = parse_json_for_jq,
+		parse_json        = engine.parse_json_hook,
 		now               = proc(_: rawptr) -> f64 { return f64(time.time_to_unix_nano(time.now())) / 1e9 },
 		random            = proc(_: rawptr, b: []u8) { runtime.rand_bytes(b) },
 		debug             = proc(d: rawptr, v: query.Value, h: ^query.Heap) { hook_msg((^Query_Worker)(d).shared, v, h, true) },

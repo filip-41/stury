@@ -347,18 +347,17 @@ free_attr_kvs :: proc(attrs: ^[dynamic]Attr_KV, alloc: runtime.Allocator) {
 collect_node_attrs :: proc(doc: ^tape.Document, node: tape.Node_Index, out: ^[dynamic]Attr_KV, alloc: runtime.Allocator) {
 	free_attr_kvs(out, alloc)
 	if doc == nil || node == tape.NO_NODE || len(doc.facts) == 0 { return }
+	kstack, vstack: [128]u8
 	for f in tape.facts_of(doc, node) {
 		if f.kind != .Attribute { continue }
 		kt, vt := tape.attribute(doc, f)
-		kbuf := make([]u8, max(tape.text_room(doc, kt), 1), alloc)
-		vbuf := make([]u8, max(tape.text_room(doc, vt), 1), alloc)
-		ks, okk := tape.node_text(doc, kt, kbuf)
-		vs, okv := tape.node_text(doc, vt, vbuf)
-		if okk && okv {
+		ks, kown, kst := tape.decode_text(doc, kt, kstack[:], alloc)
+		defer if kown != nil { delete(kown, alloc) }
+		vs, vown, vst := tape.decode_text(doc, vt, vstack[:], alloc)
+		defer if vown != nil { delete(vown, alloc) }
+		if kst == .Ok && vst == .Ok {
 			append(out, Attr_KV{k = strings.clone(ks, alloc), v = strings.clone(vs, alloc)})
 		}
-		delete(kbuf, alloc)
-		delete(vbuf, alloc)
 	}
 	slice.sort_by(out[:], proc(a, b: Attr_KV) -> bool {
 		return a.k < b.k if a.k != b.k else a.v < b.v
@@ -484,28 +483,8 @@ print_diff_changes :: proc(osink: ^Out_Stream, doc_a, doc_b: ^tape.Document, cha
 
 @(private)
 write_json_escaped_string :: proc(sb: ^strings.Builder, s: string) {
-	hex := "0123456789abcdef"
-	strings.write_byte(sb, '"')
-	for i := 0; i < len(s); i += 1 {
-		c := s[i]
-		switch c {
-		case '"':  strings.write_string(sb, `\"`)
-		case '\\': strings.write_string(sb, `\\`)
-		case '\b': strings.write_string(sb, `\b`)
-		case '\f': strings.write_string(sb, `\f`)
-		case '\n': strings.write_string(sb, `\n`)
-		case '\r': strings.write_string(sb, `\r`)
-		case '\t': strings.write_string(sb, `\t`)
-		case:
-			if c < 0x20 {
-				buf := [6]u8{'\\', 'u', '0', '0', hex[c >> 4], hex[c & 0x0f]}
-				strings.write_bytes(sb, buf[:])
-			} else {
-				strings.write_byte(sb, c)
-			}
-		}
-	}
-	strings.write_byte(sb, '"')
+	h: query.Heap
+	_ = query.write_text(&h, &sb.buf, s)
 }
 
 @(private)
