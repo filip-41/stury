@@ -164,11 +164,13 @@ drive :: proc(m: ^Machine, root: ^Node, input: query.Value, env: ^Env) -> Signal
 				taint_abort(m, &r)
 				continue
 			}
-			if steps == 0 && !step_refill(m, &steps) {
-				over_budget(m, &r)
-				continue
+			if intrinsics.expect(steps >= 0, false) {
+				if steps == 0 && !step_refill(m, &steps) {
+					over_budget(m, &r)
+					continue
+				}
+				steps -= 1
 			}
-			steps -= 1
 			step_eval(m, &r, &steps)
 		case .Emit:
 			if m.h.tainted {
@@ -338,11 +340,13 @@ step_eval :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 			taint_abort(m, r)
 			return
 		}
-		if steps^ == 0 && !step_refill(m, steps) {
-			over_budget(m, r)
-			return
+		if intrinsics.expect(steps^ >= 0, false) {
+			if steps^ == 0 && !step_refill(m, steps) {
+				over_budget(m, r)
+				return
+			}
+			steps^ -= 1
 		}
-		steps^ -= 1
 	}
 }
 

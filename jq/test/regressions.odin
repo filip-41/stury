@@ -953,3 +953,73 @@ embed_tilde_guardrails_and_split_purity :: proc(t: ^testing.T) {
 		testing.expect_value(t, end_ok, query.Embed_End.Stopped)
 	}
 }
+
+@(test)
+unlimited_steps_never_decrements_and_bounded_tail_recursion_stops :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. With no step budget (`steps = 0` -> unlimited `-1`), loops across tail recursion,
+	// `range`, `while`, and `foreach` must never decrement `m.steps` below `-1` (preventing
+	// 32-bit signed underflow on WASI).
+	Loop_Case :: struct {
+		expr:      string,
+		want_last: i64,
+	}
+	for lc in ([?]Loop_Case{
+		{`def loop: if . <= 0 then 0 else (. - 1) | loop end; 10000 | loop`, 0},
+		{`range(1000)`, 999},
+		{`0 | while(. < 1000; . + 1)`, 999},
+		{`foreach range(1000) as $x (0; . + $x)`, 499500},
+	}) {
+		prog, errs := jq.compile(lc.expr)
+		testing.expectf(t, len(errs) == 0, "%s: %v", lc.expr, errs)
+		defer jq.destroy_program(prog)
+
+		h: query.Heap
+		query.heap_init(&h, runtime.heap_allocator())
+		defer query.heap_destroy(&h)
+
+		run: jq.Run
+		jq.run_init(&run, prog, &h, nil)
+
+		got: i64 = -1
+		end := jq.run_value(&run, query.NULL, proc(data: rawptr, v: query.Value, hh: ^query.Heap) -> bool {
+			(^i64)(data)^ = v.i
+			query.release(hh, v)
+			return true
+		}, &got)
+		testing.expect_value(t, end, jq.Run_End.Done)
+		testing.expect_value(t, got, lc.want_last)
+		testing.expect_value(t, run.m.steps, -1)
+		jq.run_destroy(&run)
+		testing.expect_value(t, query.heap_live(&h), u64(0))
+	}
+
+	// 2. Infinite tail recursion with explicit `--max-steps 100` immediately halts with "Budget exceeded".
+	{
+		prog, errs := jq.compile(`def f: f; f`)
+		testing.expect_value(t, len(errs), 0)
+		defer jq.destroy_program(prog)
+
+		h: query.Heap
+		query.heap_init(&h, runtime.heap_allocator())
+		defer query.heap_destroy(&h)
+
+		run: jq.Run
+		jq.run_init(&run, prog, &h, nil, jq.Run_Options{steps = 100})
+
+		end := jq.run_value(&run, query.NULL, proc(_: rawptr, v: query.Value, hh: ^query.Heap) -> bool {
+			query.release(hh, v)
+			return true
+		}, nil)
+		testing.expect_value(t, end, jq.Run_End.Failed)
+		e := query.take_error(&h)
+		testing.expect_value(t, e.kind, query.Error_Kind.Budget)
+		msg := jq.error_message(&h, &e)
+		defer delete(msg)
+		testing.expect_value(t, msg, "Budget exceeded")
+		query.destroy_error(&h, &e)
+		jq.run_destroy(&run)
+		testing.expect_value(t, query.heap_live(&h), u64(0))
+	}
+}

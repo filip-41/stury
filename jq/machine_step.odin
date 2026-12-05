@@ -225,12 +225,12 @@ step_emit :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 		run.v, run.path, r.v, r.vpath = r.v, r.vpath, query.ABSENT, query.ABSENT
 		r.sig, r.mode = .Go, .Ret
 	case .Foreach:
-		if steps^ == 0 && !step_refill(m, steps) {
-			over_budget(m, r)
-			return
-		}
-		steps^ -= 1
-		if steps^ >= 0 {
+		if intrinsics.expect(steps^ >= 0, false) {
+			if steps^ == 0 && !step_refill(m, steps) {
+				over_budget(m, r)
+				return
+			}
+			steps^ -= 1
 			m.steps = steps^
 		}
 		emit_foreach_item(m, r, (^Input_Frame)(f))
@@ -373,7 +373,7 @@ step_ret :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 			r.v, r.k, r.mode = query.int_value(count), k, .Emit
 		}
 	case .Iter:
-		if sig == .Go {
+		if sig == .Go && intrinsics.expect(steps^ >= 0, false) {
 			if steps^ == 0 && !step_refill(m, steps) {
 				over_budget(m, r)
 				return
@@ -382,7 +382,7 @@ step_ret :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 		}
 		resume_iter(m, r, (^Iter_Frame)(f))
 	case .Range:
-		if sig == .Go {
+		if sig == .Go && intrinsics.expect(steps^ >= 0, false) {
 			if steps^ == 0 && !step_refill(m, steps) {
 				over_budget(m, r)
 				return
@@ -434,7 +434,7 @@ step_ret :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 		m.origin = of.prev
 		pop_frame(m)
 	case .Gen:
-		if sig == .Go {
+		if sig == .Go && intrinsics.expect(steps^ >= 0, false) {
 			if steps^ == 0 && !step_refill(m, steps) {
 				over_budget(m, r)
 				return
@@ -443,7 +443,7 @@ step_ret :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 		}
 		resume_gen(m, r, f)
 	case .Css:
-		if sig == .Go {
+		if sig == .Go && intrinsics.expect(steps^ >= 0, false) {
 			if steps^ == 0 && !step_refill(m, steps) {
 				over_budget(m, r)
 				return
@@ -452,7 +452,7 @@ step_ret :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 		}
 		resume_css(m, r, (^Css_Frame)(f))
 	case .Embed:
-		if sig == .Go {
+		if sig == .Go && intrinsics.expect(steps^ >= 0, false) {
 			if steps^ == 0 && !step_refill(m, steps) {
 				over_budget(m, r)
 				return

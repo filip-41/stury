@@ -823,7 +823,7 @@ edit_run_jq_on_value :: proc(
 	ci_rep: ^CI_Report = nil,
 ) -> (halted: bool, code: int) {
 	jrun: jq.Run
-	jq.run_init(&jrun, sh.main_prog, h, globs, hooks, steps = int(o.budget.steps), keep_origins = true)
+	jq.run_init(&jrun, sh.main_prog, h, globs, hooks, steps = int(min(o.budget.steps, u64(max(int)))), keep_origins = true)
 	defer jq.run_destroy(&jrun)
 
 	Outs :: struct { vals: ^[dynamic]query.Value, oom: bool }

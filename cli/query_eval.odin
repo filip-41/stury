@@ -1053,7 +1053,7 @@ eval_spine_collect :: proc(ctx: rawptr, _: ^tape.Document, item_outputs: [][]u8,
 
 	tail_run: jq.Run
 	jq.run_init(&tail_run, sh.tail_prog, &w.h, w.globals, &w.hooks, jq.Run_Options{
-		steps      = int(sh.budget.steps),
+		steps      = int(min(sh.budget.steps, u64(max(int)))),
 		embed_vars = w.jq_embed_aux,
 	})
 	defer jq.run_destroy(&tail_run)

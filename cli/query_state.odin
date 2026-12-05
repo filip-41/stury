@@ -1065,7 +1065,7 @@ new_query_worker :: proc(sh: ^Shared_Query_State, alloc: runtime.Allocator, excl
 		input_line_number = proc(d: rawptr) -> i64 { return (^Query_Worker)(d).hook_ctx.line_number },
 		zone              = proc(d: rawptr, secs: i64) -> (jq.Zone, bool) { return local_zone_at(&(^Query_Worker)(d).shared.zones, secs) },
 	}
-	jq_ropts := jq.Run_Options{hooks = &w.hooks, steps = int(sh.budget.steps), embed_vars = w.jq_embed_aux}
+	jq_ropts := jq.Run_Options{hooks = &w.hooks, steps = int(min(sh.budget.steps, u64(max(int)))), embed_vars = w.jq_embed_aux}
 	jq.run_init(&w.run, sh.main_prog, &w.h, globs, jq_ropts)
 	if sh.each_prog != nil { jq.run_init(&w.each_run, sh.each_prog, &w.h, globs, jq_ropts); w.has_each_run = true }
 	if sh.pred_prog != nil { jq.run_init(&w.pred_run, sh.pred_prog, &w.h, globs, jq_ropts); w.has_pred_run = true }
