@@ -2,13 +2,14 @@
 
 `stury` runs jq 1.8.2 filters and RFC 9535 JSONPath queries over JSON, JSONC, JSON5, NDJSON, RFC 7464 JSON text sequences, CSV, TSV, plain DSV, TOML, YAML, XML, HTML, CBOR, and MessagePack. Messages start with `stury:` (filter errors use `jq:` where matching jq), and exit codes match jq ([Errors and exit codes](#errors-and-exit-codes)).
 
-On top of filter execution, `stury` provides five subcommands:
+On top of filter execution, `stury` provides six subcommands:
 
-- **`stury check`** (alias `validate`): validates syntax, duplicate-key policy, and optional JSON Schema or SQL DDL schemas, with `lines`, `basic`, or RFC 9457 `problem` reports.
-- **`stury fmt`**: reformats or transcodes inputs across formats, optionally validating against a schema first, with `--in-place` and `--check`.
-- **`stury edit`**: applies a jq filter and splices changes back into the input's own bytes, preserving untouched formatting and comments.
-- **`stury diff`**: compares two documents (structural diff, RFC 6902 JSON Patch, or inferred `--shape`), compares two schemas for compatibility (`--compat`), or checks data drift against a schema.
+- **`stury check`** (alias `validate`): validates syntax, duplicate-key policy, and optional JSON Schema, SQL DDL, XSD, or DTD schemas, with `lines`, `basic`, RFC 9457 `problem`, structured `json`, SARIF v2.1.0 (`sarif`), GitHub Actions (`github`), GitLab Code Quality (`gitlab`), or JUnit XML (`junit`) reports, plus `--baseline` / `--update-baseline` suppression.
+- **`stury fmt`**: reformats or transcodes inputs across formats, optionally validating against a schema first, with `--in-place`, `--check`, and unified `--diff` (`-d`).
+- **`stury edit`**: applies a jq filter (or RFC 6902 / RFC 7396 patch) and splices changes back into the input's own bytes, preserving untouched formatting and comments.
+- **`stury diff`**: compares two documents (structural diff, RFC 6902 JSON Patch, RFC 7396 Merge Patch, or inferred `--shape`), compares two schemas for compatibility (`--compat`), or checks data drift against a schema.
 - **`stury schema`**: infers a JSON Schema from data (`infer`), generates valid or invalid samples (`sample`), generates Odin types (`odin` / `gen`), or runs `check` and `diff`.
+- **`stury completions`**: prints shell completion scripts for `bash`, `zsh`, or `fish` to stdout.
 
 The examples assume `stury` is on `PATH`. Otherwise build `build/stury` with `make build-cli`.
 
@@ -25,29 +26,37 @@ stury [-c] [-r] [-j] [--raw-output0] [-a] [-S] [-C|-M] [--tab|--indent N] [--unb
 
 stury check [--from FORMAT|--seq] [--xml-arrays auto|always|schema] [--dups POLICY]
             [--schema FILE [--schema-ref DIR] [--schema-draft D] [--format-assert]
-             [--max-errors N] [--report lines|basic|problem] [--redact /PTR]...]
+             [--max-errors N] [--redact /PTR]...]
+            [--report lines|basic|problem|json|sarif|github|gitlab|junit]
+            [--baseline FILE | --update-baseline FILE]
             [-g|--glob GLOB]... [--files-from FILE] [--no-ignore]
             [--skip-bad] [--quarantine FILE] [--threads N] [BUDGET OPTIONS] [FILE...]
 stury check --filter EXPR [--jsonpath] --schema FILE [-f] [-n] [-s] [-R] [-L DIR]
             [--from FORMAT] [--no-header] [--infer] [--schema-ref DIR] [--schema-draft D]
-            [--format-assert] [--max-errors N] [--report lines|problem]
+            [--format-assert] [--max-errors N]
+            [--report lines|problem|json|sarif|github|gitlab|junit]
+            [--baseline FILE | --update-baseline FILE]
 
 stury fmt [--from FORMAT] [--to FORMAT] [--xml-arrays auto|always|schema] [--dups POLICY]
           [--schema FILE [--schema-ref DIR] [--schema-draft D] [--format-assert] [--max-errors N]]
-          [-i|--in-place|--check] [-c|--indent N|--tab] [-S] [-a] [--facts]
+          [-i|--in-place|--check [--report lines|json|sarif|github|gitlab|junit]|-d|--diff]
+          [-c|--indent N|--tab] [-S] [-a] [--facts]
           [-g|--glob GLOB]... [--files-from FILE] [--no-ignore] [--threads N] [FILE...]
 
-stury edit [--from FORMAT|--seq|-R] [-s] [--reflow] [-i|--in-place|--check|--diff]
+stury edit [--from FORMAT|--seq|-R] [-s] [--reflow]
+           [-i|--in-place|--check [--report lines|json|sarif|github|gitlab|junit]|-d|--diff]
            [-c|--indent N|--tab] [-S] [-a] [-e] [-f FILE] [-L DIR] [--arg...]
            [-g|--glob GLOB]... [--files-from FILE] [--no-ignore]
            [--threads N] [BUDGET OPTIONS] FILTER [FILE...]
 
 stury diff [--from FORMAT] [--patch] [--set|--position] [--key [PATH=]MEMBER]...
            [--facts] [--json] OLD NEW
-stury diff --shape [--from FORMAT] [--compat backward|forward|full] [--json] [--ranges] OLD NEW
-stury diff --schema [--compat backward|forward|full] [--schema-ref DIR] [--schema-draft D]
-           [--format-assert] [--json] OLD NEW
-stury diff --old-schema FILE --new-schema FILE [--compat backward|forward|full]
+stury diff --shape [--from FORMAT] [--compat backward|forward|full [--report lines|json|sarif|github|gitlab|junit]]
+           [--json] [--ranges] OLD NEW
+stury diff --schema [--compat backward|forward|full [--report lines|json|sarif|github|gitlab|junit]]
+           [--schema-ref DIR] [--schema-draft D] [--format-assert] [--json] OLD NEW
+stury diff --old-schema FILE --new-schema FILE
+           [--compat backward|forward|full [--report lines|json|sarif|github|gitlab|junit]]
            [--schema-ref DIR] [--schema-draft D] [--format-assert] [--json]
 stury diff --old-schema FILE [--schema-ref DIR] [--schema-draft D] [--format-assert] DATA
 stury diff DATA --new-schema FILE [--schema-ref DIR] [--schema-draft D] [--format-assert]
@@ -61,6 +70,8 @@ stury schema odin|gen [--from FORMAT] [--package NAME] [--format-assert]
                       [--schema-ref DIR] [--schema-draft D] SCHEMA
 stury schema check [CHECK OPTIONS] [FILE...]
 stury schema diff [DIFF OPTIONS] ...
+
+stury completions <bash|zsh|fish>
 
 stury -h | -V | --build-configuration
 ```
@@ -93,7 +104,7 @@ stury --infer --with users=users.json 'left_join($users; .user_id; .id)' events.
 
 ## Positional arguments and subcommands
 
-Subcommands (`check`, `validate`, `fmt`, `edit`, `diff`, `schema`) are recognized when one is the first non-option argument before `--` (unless `-f` / `--from-file` appeared earlier, in which case that argument is the filter file).
+Subcommands (`check`, `validate`, `fmt`, `edit`, `diff`, `schema`, `completions`) are recognized when one is the first non-option argument before `--` (unless `-f` / `--from-file` appeared earlier, in which case that argument is the filter file).
 
 For filter execution:
 
@@ -210,7 +221,9 @@ Passing `--xml-arrays`, `--yaml-schema`, `--merge-keys`, `--alias-limit`, or `--
 | `--plan-file FILE` | Verify that the chosen execution plan matches the JSON pin in `FILE`; on mismatch, print the diff to stderr and exit `1` without running. |
 | `--skip-bad` | In filter runs and `check`: report bad records to stderr, skip them, continue processing, print a summary count to stderr, and exit `5` if any record was bad. Cannot combine with `--stream-errors`. |
 | `--quarantine FILE` | Implies `--skip-bad`. Write each rejected record (parse error or schema validation failure) as one JSONL object (`{"record":N,"at":"...","text":"...","problem":{...}}`) to `FILE`. In `check --schema --quarantine FILE`, valid records are passed through to stdout. |
-| `--redact /PTR` | Repeatable RFC 6901 JSON Pointer. Redacts offending values at or beneath `/PTR` in `--report problem` and `--quarantine` error messages. |
+| `--redact /PTR` | Repeatable RFC 6901 JSON Pointer. Redacts offending values at or beneath `/PTR` in `--report problem`, `--report json|sarif|github|gitlab|junit`, and `--quarantine` error messages. |
+| `--baseline FILE` | In `check` / `schema check` (and `check --filter`), suppress findings whose line-independent SHA-256 fingerprint matches an entry in `FILE` (count-aware). Exits `0` if no new findings remain, `1` on new schema/filter failures, `5` on new syntax errors, `2` if `FILE` is missing or invalid. |
+| `--update-baseline FILE` | In `check` / `schema check` (and `check --filter`), write all current findings to `FILE` atomically as deterministic sorted version-1 JSON, pruning resolved entries, and exit `0`. |
 
 ### Parallelism and resource budgets
 
@@ -252,12 +265,49 @@ Validates every named file (or stdin) without running a filter. Prints nothing o
   - `--schema-draft 4|6|7|2019-09|2020-12` sets the draft when `$schema` is omitted (default `2020-12`).
   - `--format-assert` enforces `format` annotations as assertions.
   - `--max-errors N` stops reporting after `N` validation errors per file.
-  - `--report lines|basic|problem` selects output format:
-    - `lines` (default): `file:line:col: message at /pointer` with source snippets on stderr.
+  - `--report lines|basic|problem|json|sarif|github|gitlab|junit` selects output format:
+    - `lines` (default): `file:line:col: message at /pointer` with source snippets on stderr (with `stury: N baselined, M new` when `--baseline` is active).
     - `basic`: strict JSON Schema 2020-12 Basic output JSON (`{"valid":...,"errors":[...]}`) on stdout (one JSON line per document/record). Omits `"file"` on single-file or stdin input; includes `"file"` when checking multiple files or under `--each`.
     - `problem`: RFC 9457 Problem Details JSON (`type`, `title`, `status: 422`, `detail`, `instance` when filename is known, `file`, `errors[]`) on stdout, respecting `--redact /PTR`.
-  - Exits `1` when input parses cleanly but fails the schema, `5` on syntax error, `2` if the schema itself fails to load or compile.
-- With `--filter EXPR --schema FILE` (or `--jsonpath --filter EXPR --schema FILE`), statically checks a jq filter or RFC 9535 JSONPath query against a JSON Schema, SQL DDL, XSD, or DTD schema without reading any input files, reporting invalid property/index/attribute (`.&attr`) accesses with `"did you mean ...?"` suggestions (exits `0` if valid, `1` on filter errors, `2` on usage/schema error, `3` on filter syntax error; supports `-f`, `-s`, `-R`, `-n`, `--from csv|tsv|plain|xml`, `--no-header`, `--infer`, `--max-errors`, and `--report lines|problem`).
+    - `json`: one unified structured JSON report (`version: 1`, `summary: {total, errors, warnings, baselined, new}`, and `diagnostics: [{code, severity, message, file, line, column, pointer, schema_path, fingerprint, suggestion?}]`) on stdout, respecting `--redact /PTR`. Zero findings emits an empty `diagnostics: []`.
+    - `sarif`: one unified **SARIF v2.1.0** JSON document on stdout across all checked files (`$schema`, `version`, `runs[0].tool.driver` with deduplicated `rules[]`, and `runs[0].results[]` with normalized URI locations, 1-based line/column regions, line-independent `partialFingerprints.{primaryLocationLineHash, "stury/v1"}`, and `properties.{pointer, schemaPath, suggestion}`), respecting `--redact /PTR`. Zero findings emits a valid SARIF document with `"results": []`.
+    - `github`: GitHub Actions workflow command annotations (`::error file=...,line=...,col=...,title=...::...`) on stdout with exact GitHub escaping (`%`, `\r`, `\n`, `:`, `,`), omitting `file`/`line`/`col` when absent or stdin. Zero findings emits nothing.
+    - `gitlab`: one unified **GitLab Code Quality** JSON array on stdout (`description`, `check_name`, line-independent SHA-256 `fingerprint`, `severity`, `location.{path,lines.begin}`). Zero findings emits `[]`.
+    - `junit`: one unified **JUnit XML** document (`<testsuites><testsuite><testcase>...</testcase></testsuite></testsuites>`) on stdout with 1 `<testcase>` per checked file (or `<filter>` / `<schema>`), passing `<testcase/>` on clean files and strictly 1 `<failure type="code" message="...">` per failing `<testcase>` (combining multiple findings for a file into the failure body), with strict XML 1.0 escaping.
+  - Stable diagnostic codes: `parse.*` (`parse.empty_input`, `parse.duplicate_key`, `parse.budget_exceeded`, `parse.<fault>`), `io.read_error` (decompression or input read errors), `schema.*` (`schema.type`, `schema.required`, `schema.additional_properties`, `schema.enum`, `schema.minimum`, `schema.maximum`, `schema.multiple_of`, `schema.min_length`, `schema.max_length`, `schema.pattern`, `schema.pattern_limit`, `schema.format`, `schema.min_items`, `schema.max_items`, `schema.unique_items`, `schema.any_of`, `schema.one_of`, `schema.one_of_many`, `schema.union`, `schema.number`, `schema.check_failed`), `filter.*` (`filter.unknown_property`, `filter.wrong_type`, `filter.index_out_of_bounds`), `compat.*` (`compat.breaking`, `compat.forward_breaking`, `compat.breaking_change`, `compat.forward_change`, `compat.unproven`, `compat.forward_unproven`, `compat.unproven_change`), `fmt.unformatted`, `fmt.error`, `edit.changed`, and `edit.error`.
+  - Fingerprints are deterministic 64-character lowercase SHA-256 hex digests over `(code, normalized_file, pointer, schema_path, detail)` — explicitly excluding `line`, `column`, binary byte offsets, and redacted instance values so inserting/removing blank lines or comments, shifting binary offsets, or toggling `--redact` never breaks baseline suppression or SARIF/GitLab tracking.
+  - `--baseline FILE` and `--update-baseline FILE` allow gradual schema adoption: paths are normalized relative to the baseline file's directory so running from a subdirectory produces identical fingerprints, and duplicate identical fingerprints are collapsed with `"count": N` (`N > 1`). Commit the generated baseline file, pass `--baseline` in CI across any `--report` format (`lines`, `basic`, `problem`, `json`, `sarif`, `github`, `gitlab`, `junit`) to fail only on new findings (`--max-errors` applies after baseline suppression so baselined findings never mask new errors), and re-run `--update-baseline` to prune fixed issues (`--update-baseline` cannot be combined with `--report`).
+  - Exits `1` when input parses cleanly but fails the schema, `5` on syntax error, `2` if the schema or baseline fails to load or compile.
+- With `--filter EXPR --schema FILE` (or `--jsonpath --filter EXPR --schema FILE`), statically checks a jq filter or RFC 9535 JSONPath query against a JSON Schema, SQL DDL, XSD, or DTD schema without reading any input files, reporting invalid property/index/attribute (`.&attr`) accesses with `"did you mean ...?"` suggestions (exits `0` if valid, `1` on filter errors, `2` on usage/schema/baseline error, `3` on filter syntax error; supports `-f`, `-s`, `-R`, `-n`, `--from csv|tsv|plain|xml`, `--no-header`, `--infer`, `--max-errors`, `--baseline`, `--update-baseline`, and `--report lines|problem|json|sarif|github|gitlab|junit`).
+
+### CI reporting, GitHub Action, and pre-commit hooks
+
+`--report json|sarif|github|gitlab|junit` is supported across `check`, `check --filter` (`schema check`), `diff --compat` (`schema diff --compat`, `diff --shape --compat`), `fmt --check`, and `edit --check`. Passing `--report` on unsupported combinations (such as `fmt` or `edit` without `--check`, `diff` without `--compat`, `--diff` with structured CI reports, or `basic`/`problem` on `fmt`/`edit`/`diff`) exits `2`.
+
+**GitHub Action (`action.yml`):**
+
+```yaml
+- uses: filip-41/stury@v0
+  with:
+    command: check                 # omit to only install stury on PATH
+    args: --schema schemas/config.json config/
+    report: github
+    baseline: .stury-baseline.json # optional: suppress baselined findings
+    sarif-file: stury.sarif        # optional: also write SARIF v2.1.0 for codeql-action/upload-sarif
+```
+
+**pre-commit (`.pre-commit-hooks.yaml`):**
+
+```yaml
+repos:
+  - repo: https://github.com/filip-41/stury
+    rev: v0.3.0
+    hooks:
+      - id: stury-check
+      - id: stury-fmt-check
+      - id: stury-edit-check
+        args: ['.version = "0.3.0"']
+```
 
 ### `fmt`
 
@@ -267,7 +317,8 @@ Reformats each input in canonical layout or transcodes to `--to FORMAT`.
 - TOML table keys are not indented by default; pass `--indent N` or `--tab` to indent keys under `[table]` headers.
 - YAML output preserves original plain keys during `fmt` and surgical `edit`, and quotes YAML 1.1 ambiguous words (such as `'y'`, `'yes'`, `'on'`) on synthesized or full-reflowed nodes for YAML 1.1 reader safety.
 - `-i` / `--in-place` rewrites each regular file atomically via a temporary file and rename (refuses symlinks, special files, stdin `-`, or a `--to` format differing from the file's format). When multiple files are processed, prints `stury: N of M files changed` to stderr.
-- `--check` writes nothing to stdout, reports each file that would change on stderr (plus `stury: N of M files would change` for multiple files), and exits `1` if any file is not formatted.
+- `--check` writes nothing to stdout (unless combined with `--diff`), reports each file that would change on stderr (plus `stury: N of M files would change` for multiple files, or emits structured CI reports under `--report json|sarif|github|gitlab|junit`), and exits `1` if any file is not formatted.
+- `-d` / `--diff` emits a standard POSIX unified diff (`--- <file>`, `+++ <file>`, `@@ ... @@` hunks with 3 lines of context) to stdout for every file that would change, without modifying any files (exits `0` alone, or `1` when combined with `--check`). Mutually exclusive with `--in-place` and structured CI `--report` formats.
 - `--schema FILE` validates every input (and every record in framed streams) before writing any output, leaving `--in-place` targets untouched on failure.
 - `--facts` prints a note on stderr if the target format had to drop source facts (for example, comments when converting JSONC to JSON).
 - Single-document target formats (`toml`, `xml`, `html`) refuse multiple documents on stdout (use `--in-place` to format multiple files independently).
@@ -280,8 +331,8 @@ Applies a jq filter to each input and reconciles the result back onto the origin
 - Single-document formats require the filter to emit exactly 1 output (exit `5` otherwise).
 - Record-framed formats (NDJSON, `--seq`, CSV/TSV, `-R` raw lines, multi-doc YAML, CBOR/MessagePack streams) edit record by record: `empty` drops a record, multiple outputs insert records, and `-s` runs the filter once on the array of all records (requiring an array output).
 - `--reflow` permits container reformatting on layout conflicts and unsharing YAML anchors, aliases, or `<<` merge keys (refused without `--reflow`); only the edited path changes while other aliases keep their original value.
-- `-i` / `--in-place` rewrites regular files atomically; `--check` exits `1` if any file would change; `--diff` previews structural and fact changes without modifying files. Both `--in-place` and `--check` print a `stury: N of M files ...` summary to stderr when processing multiple files.
-- `--to` cannot be combined with `edit` (each file is written in its own format).
+- `-i` / `--in-place` rewrites regular files atomically; `--check` exits `1` if any file would change (and accepts `--report lines|json|sarif|github|gitlab|junit`); `-d` / `--diff` previews structural and fact changes without modifying files. Both `--in-place` and `--check` print a `stury: N of M files ...` summary to stderr when processing multiple files.
+- `--to` is supported with `--patch` and `--merge-patch` (for jq filter edits, each file is written in its own format).
 
 ### `diff`
 
@@ -304,6 +355,16 @@ Four modes:
 - `stury schema odin SCHEMA` (alias `stury schema gen SCHEMA`): generates Odin struct definitions and a `stury:lib/schema/model` registration procedure. `--package NAME` sets the package name (default: snake_case stem of the schema filename). Exits `1` if the schema uses a keyword that cannot be represented in Odin types.
 - `stury schema check ...`: alias for `stury check`.
 - `stury schema diff ...`: alias for `stury diff --schema` (implies `--schema`, so `stury schema diff [--compat ...] OLD NEW` compares two schemas directly).
+
+### `completions`
+
+Generates shell completion scripts offline to stdout for `bash`, `zsh`, or `fish`, covering all subcommands, schema subverbs, flags, value domains (`--report`, `--compat`, `--dups`, `--xml-arrays`, `--yaml-schema`, `--schema-draft`), and every format registered in the engine (`--from`/`--to`, including `table` and `markdown`):
+
+```sh
+stury completions bash > ~/.local/share/bash-completion/completions/stury
+stury completions zsh  > "${fpath[1]}/_stury"
+stury completions fish > ~/.config/fish/completions/stury.fish
+```
 
 ## Builtins beyond jq 1.8.2
 
