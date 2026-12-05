@@ -38,6 +38,9 @@ validate :: proc(src: []u8, spec := Spec.Parquet, opts := Options{}, allocator :
 	steps := u64(0)
 
 	if tree.is_flat {
+		if opts.runner != nil && opts.runner.threads > 0 && len(meta.row_groups) >= 2 && opts.budget.steps == 0 {
+			return validate_flat_parallel(src, &meta, &tree, opts, lax_utf8, allocator)
+		}
 		slab := make([dynamic]u8, allocator)
 		defer delete(slab)
 		decomp_buf := make([dynamic]u8, allocator)
@@ -94,6 +97,9 @@ validate :: proc(src: []u8, spec := Spec.Parquet, opts := Options{}, allocator :
 	}
 
 	// Nested validation: decode leaves and verify Dremel assembly for every row group.
+	if opts.runner != nil && opts.runner.threads > 0 && len(meta.row_groups) >= 2 && opts.budget.steps == 0 {
+		return validate_nested_parallel(src, &meta, &tree, opts, max_depth, lax_utf8, allocator)
+	}
 	slab := make([dynamic]u8, allocator)
 	defer delete(slab)
 	nodes_tmp := make([dynamic]tape.Node, allocator)
@@ -557,6 +563,9 @@ build_nested :: proc(
 ) -> (doc: tape.Document, err: tape.Error) {
 	if meta.num_rows < 0 || meta.num_rows > i64(max(int)) {
 		return {}, tape.Exceeded{at = 0, kind = .Nodes}
+	}
+	if opts.runner != nil && opts.runner.threads > 0 && len(meta.row_groups) >= 2 && opts.budget.steps == 0 {
+		return build_nested_parallel(src, f, meta, tree, opts, max_depth, schema_tolerated, allocator)
 	}
 	nrows := int(meta.num_rows)
 	max_nodes := u64(opts.budget.nodes) if opts.budget.nodes != 0 else u64(tape.NO_NODE) - 1

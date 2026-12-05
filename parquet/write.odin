@@ -7,6 +7,7 @@ import "core:math"
 import "core:slice"
 import "core:strings"
 import "stury:lib/base/spell"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
@@ -21,6 +22,7 @@ Encode_Options :: struct {
 	row_group_rows: int, // rows per RowGroup (0 = default 65,536)
 	codec:          Compression_Codec, // .Uncompressed, .Gzip, or .Lz4_Raw
 	use_dictionary: bool, // enable RLE_DICTIONARY for BYTE_ARRAY columns when cardinality is modest
+	runner:         ^tape.Runner, // optional thread pool for parallel multi-RowGroup encoding
 }
 
 DEFAULT_ROW_GROUP_ROWS :: 65_536
@@ -702,6 +704,48 @@ write_doc_to_out :: proc(
 		delete(row_groups)
 	}
 
+	tab_stride := tape.Node_Index(tab_tbl.width + 1) if has_tab else 0
+
+	if enc.runner != nil && enc.runner.threads > 0 && n_rgs >= 2 {
+		write_row_groups_parallel(
+			out,
+			&file_pos,
+			&row_groups,
+			doc,
+			rows[:],
+			rg_size,
+			n_rgs,
+			schema,
+			inferred,
+			path_names,
+			enc,
+			has_tab,
+			tab_tbl,
+			tab_col_map,
+			tab_stride,
+			a,
+		) or_return
+		tw: Thrift_Writer
+		tw_init(&tw, a)
+		defer tw_destroy(&tw)
+		fmd := File_Meta_Data{
+			version    = 2,
+			schema     = schema,
+			num_rows   = i64(len(rows)),
+			row_groups = row_groups[:],
+			created_by = "stury",
+		}
+		encode_file_meta_data(&tw, &fmd)
+		if tw.err != nil { return {}, tw.err }
+		ops_write.put(out, tw.buf[:])
+		flen: [4]u8 = ---
+		intrinsics.unaligned_store((^u32le)(&flen[0]), u32le(u32(len(tw.buf))))
+		ops_write.put(out, flen[:])
+		ops_write.put(out, transmute([]u8)string(MAGIC))
+		if out.err != nil { return {}, out.err }
+		return doc.present, nil
+	}
+
 	first_rg_rows := min(rg_size, len(rows))
 	comp_scratch := make([dynamic]u8, a)
 	defer delete(comp_scratch)
@@ -719,8 +763,6 @@ write_doc_to_out :: proc(
 	tw: Thrift_Writer
 	tw_init(&tw, a)
 	defer tw_destroy(&tw)
-
-	tab_stride := tape.Node_Index(tab_tbl.width + 1) if has_tab else 0
 
 	for start := 0; start < len(rows); start += rg_size {
 		end := min(start + rg_size, len(rows))
@@ -766,7 +808,8 @@ write_doc_to_out :: proc(
 				se,
 				inf,
 				path_names[ci:ci + 1],
-				enc,
+				enc.codec,
+				enc.use_dictionary,
 				uniform_tab,
 				tci,
 				tab_stride,
@@ -808,6 +851,214 @@ write_doc_to_out :: proc(
 	return doc.present, nil
 }
 
+// Encodes and compresses each RowGroup in parallel into private buffers, then stitches sequentially
+// into `out` with rebased file offsets for byte-for-byte parity with serial `write_doc_to_out`.
+@(private, require_results)
+write_row_groups_parallel :: proc(
+	out: ^ops_write.Out,
+	file_pos: ^i64,
+	row_groups: ^[dynamic]Row_Group,
+	doc: ^tape.Document,
+	rows: []tape.Node_Index,
+	rg_size: int,
+	n_rgs: int,
+	schema: []Schema_Element,
+	inferred: []Col_Infer,
+	path_names: []string,
+	enc: Encode_Options,
+	has_tab: bool,
+	tab_tbl: ^tape.Table,
+	tab_col_map: []int,
+	tab_stride: tape.Node_Index,
+	a: runtime.Allocator,
+) -> Write_Error {
+	Par_Write_RG :: struct {
+		out: ops_write.Out,
+		rg:  Row_Group,
+		err: Write_Error,
+	}
+
+	locked: hook.Locked_Allocator
+	hook.locked_allocator_init(&locked, a)
+	w_alloc := hook.locked_allocator(&locked)
+
+	results, rerr := make([]Par_Write_RG, n_rgs, a)
+	if rerr != nil { return rerr }
+	defer {
+		for &rr in results {
+			ops_write.out_drop(&rr.out)
+			for cc in rr.rg.columns {
+				delete(cc.meta_data.statistics.min_value, a)
+				delete(cc.meta_data.statistics.max_value, a)
+			}
+			delete(rr.rg.columns, a)
+		}
+		delete(results, a)
+	}
+
+	Par_Write_Ctx :: struct {
+		doc:         ^tape.Document,
+		rows:        []tape.Node_Index,
+		rg_size:     int,
+		schema:      []Schema_Element,
+		inferred:    []Col_Infer,
+		path_names:  []string,
+		enc:         Encode_Options,
+		has_tab:     bool,
+		tab_tbl:     ^tape.Table,
+		tab_col_map: []int,
+		tab_stride:  tape.Node_Index,
+		results:     []Par_Write_RG,
+		allocator:   runtime.Allocator,
+	}
+
+	wctx := Par_Write_Ctx{
+		doc         = doc,
+		rows        = rows,
+		rg_size     = rg_size,
+		schema      = schema,
+		inferred    = inferred,
+		path_names  = path_names,
+		enc         = enc,
+		has_tab     = has_tab,
+		tab_tbl     = tab_tbl,
+		tab_col_map = tab_col_map,
+		tab_stride  = tab_stride,
+		results     = results,
+		allocator   = w_alloc,
+	}
+
+	worker :: proc(raw_ctx: rawptr, rgi: int) {
+		c := (^Par_Write_Ctx)(raw_ctx)
+		res := &c.results[rgi]
+		start := rgi * c.rg_size
+		end := min(start + c.rg_size, len(c.rows))
+		rg_rows := end - start
+		ncols := len(c.inferred)
+
+		if serr := ops_write.out_start(&res.out, c.allocator, {}, 4096); serr != nil {
+			res.err = serr
+			return
+		}
+		chunks, cerr := make([]Column_Chunk, ncols, c.allocator)
+		if cerr != nil {
+			res.err = cerr
+			return
+		}
+		res.rg = Row_Group{
+			columns  = chunks,
+			num_rows = i64(rg_rows),
+		}
+
+		comp_scratch := make([dynamic]u8, c.allocator)
+		defer delete(comp_scratch)
+		page_buf := make([dynamic]u8, 0, rg_rows * 8, c.allocator)
+		defer delete(page_buf)
+		def_levels := make([dynamic]u32, c.allocator)
+		defer delete(def_levels)
+		def_rle := make([dynamic]u8, c.allocator)
+		defer delete(def_rle)
+		vals_scratch := make([dynamic]tape.Node_Index, 0, rg_rows, c.allocator)
+		defer delete(vals_scratch)
+		text_scratch := make([dynamic]u8, 0, 256, c.allocator)
+		defer delete(text_scratch)
+		dict_scratch: Dict_Scratch
+		dict_scratch_init(&dict_scratch, c.allocator)
+		defer dict_scratch_destroy(&dict_scratch)
+		tw: Thrift_Writer
+		tw_init(&tw, c.allocator)
+		defer tw_destroy(&tw)
+
+		uniform_tab := c.has_tab && rg_rows > 0
+		if uniform_tab {
+			expected := c.tab_tbl.first_row + tape.Node_Index(start) * c.tab_stride
+			nodes := raw_data(c.doc.nodes)
+			#no_bounds_check for ri in start ..< end {
+				row_at := c.rows[ri]
+				if row_at != expected || tape.Node_Index(nodes[row_at].n) != c.tab_stride {
+					uniform_tab = false
+					break
+				}
+				expected += c.tab_stride
+			}
+		}
+
+		r := tape.Reader{doc = c.doc}
+		local_pos := i64(0)
+		for &inf, ci in c.inferred {
+			se := &c.schema[1 + ci]
+			tci := c.tab_col_map[ci] if c.has_tab else -1
+			cc, werr := write_column_chunk(
+				&res.out,
+				&local_pos,
+				c.doc,
+				r,
+				c.rows[start:end],
+				se,
+				inf,
+				c.path_names[ci:ci + 1],
+				c.enc.codec,
+				c.enc.use_dictionary,
+				uniform_tab,
+				tci,
+				c.tab_stride,
+				&vals_scratch,
+				&dict_scratch,
+				&text_scratch,
+				&tw,
+				&page_buf,
+				&comp_scratch,
+				&def_levels,
+				&def_rle,
+				c.allocator,
+			)
+			if werr != nil {
+				res.err = werr
+				return
+			}
+			res.rg.columns[ci] = cc
+			res.rg.total_byte_size += cc.meta_data.total_uncompressed_size
+			res.rg.total_compressed_size += cc.meta_data.total_compressed_size
+			if res.out.err != nil {
+				res.err = res.out.err
+				return
+			}
+		}
+	}
+
+	tape.fan_each(enc.runner, n_rgs, worker, &wctx)
+
+	for &rr in results {
+		if rr.err != nil {
+			return rr.err
+		}
+	}
+
+	for &rr in results {
+		rg_base := file_pos^
+		if rr.out.cursor > 0 {
+			ops_write.put(out, rr.out.buf[:rr.out.cursor])
+			if out.err != nil { return out.err }
+			file_pos^ += i64(rr.out.cursor)
+		}
+		ops_write.out_drop(&rr.out)
+
+		rr.rg.file_offset = rg_base
+		for &cc in rr.rg.columns {
+			cc.file_offset += rg_base
+			cc.meta_data.data_page_offset += rg_base
+			if cc.meta_data.has_dictionary_page {
+				cc.meta_data.dictionary_page_offset += rg_base
+			}
+		}
+		if _, aerr := append(row_groups, rr.rg); aerr != nil {
+			return aerr
+		}
+		rr.rg.columns = nil // ownership transferred to `row_groups`
+	}
+	return nil
+}
+
 @(private, require_results)
 write_column_chunk :: proc(
 	out: ^ops_write.Out,
@@ -818,7 +1069,8 @@ write_column_chunk :: proc(
 	se: ^Schema_Element,
 	inf: Col_Infer,
 	path_slice: []string,
-	enc: Encode_Options,
+	codec: Compression_Codec,
+	use_dictionary: bool,
 	uniform_tab: bool,
 	tab_col_idx: int,
 	tab_stride: tape.Node_Index,
@@ -907,7 +1159,7 @@ write_column_chunk :: proc(
 	data_enc := Encoding.Plain
 
 	// Optional RLE_DICTIONARY encoding for `BYTE_ARRAY` columns (contiguous arena, zero per-string allocs).
-	if enc.use_dictionary && se.phys_type == .Byte_Array && len(vals^) > 0 {
+	if use_dictionary && se.phys_type == .Byte_Array && len(vals^) > 0 {
 		clear(&ds.buf)
 		clear(&ds.offs)
 		clear(&ds.indices)
@@ -969,7 +1221,7 @@ write_column_chunk :: proc(
 		}
 
 		// `ds.buf` is already the PLAIN-encoded Dictionary Page.
-		dict_comp := compress_page(comp_scratch, enc.codec, ds.buf[:], a) or_return
+		dict_comp := compress_page(comp_scratch, codec, ds.buf[:], a) or_return
 		if len(ds.buf) > int(max(i32)) || len(dict_comp) > int(max(i32)) || ndict > int(max(i32)) {
 			return {}, ops_write.Refused{0, .No_Spelling}
 		}
@@ -1017,7 +1269,7 @@ write_column_chunk :: proc(
 		data_enc = .Plain
 	}
 
-	data_comp := compress_page(comp_scratch, enc.codec, page_buf[:], a) or_return
+	data_comp := compress_page(comp_scratch, codec, page_buf[:], a) or_return
 	if len(page_buf^) > int(max(i32)) || len(data_comp) > int(max(i32)) || nv > int(max(i32)) {
 		return {}, ops_write.Refused{0, .No_Spelling}
 	}
@@ -1052,7 +1304,7 @@ write_column_chunk :: proc(
 			phys_type               = se.phys_type,
 			encodings               = encs,
 			path_in_schema          = path_slice,
-			codec                   = enc.codec,
+			codec                   = codec,
 			num_values              = i64(nv),
 			total_uncompressed_size = total_uncomp,
 			total_compressed_size   = total_comp,

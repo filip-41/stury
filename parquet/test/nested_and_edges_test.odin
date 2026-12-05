@@ -2429,6 +2429,600 @@ parquet_byte_stream_split_v1_v2_and_corrupt :: proc(t: ^testing.T) {
 	}
 }
 
+// ============================================================================
+// Multi-RowGroup Fixture Helper & Parallel Validate / Build Nested / Scan Nested / Write Tests
+// ============================================================================
+
+@(private = "file")
+Raw_RG_Spec :: struct {
+	num_rows: i64,
+	chunks:   []Raw_Column_Spec,
+	min_i32:  []i32,  // optional per-chunk min_value for INT32 statistics (len == 0 if unused)
+	max_i32:  []i32,  // optional per-chunk max_value for INT32 statistics
+	has_stat: []bool, // optional per-chunk statistics toggle
+}
+
+@(private = "file")
+assemble_multi_rg_parquet_file :: proc(
+	schema: []parquet.Schema_Element,
+	rgs: []Raw_RG_Spec,
+	alloc := context.allocator,
+) -> []u8 {
+	out := make([dynamic]u8, alloc)
+	append(&out, 'P', 'A', 'R', '1')
+
+	rg_offsets := make([][]i64, len(rgs), alloc)
+	defer {
+		for o in rg_offsets { delete(o, alloc) }
+		delete(rg_offsets, alloc)
+	}
+	total_rows := i64(0)
+	for rg, rgi in rgs {
+		total_rows += rg.num_rows
+		offs := make([]i64, len(rg.chunks), alloc)
+		for c, ci in rg.chunks {
+			offs[ci] = i64(len(out))
+			append(&out, ..c.pages)
+		}
+		rg_offsets[rgi] = offs
+	}
+
+	footer := make([dynamic]u8, alloc)
+	defer delete(footer)
+	last := i16(0)
+	tw_i32(&footer, &last, 1, 2)
+	tw_fh(&footer, &last, 2, 9)
+	tw_list(&footer, 12, len(schema))
+	for se in schema { encode_schema_el(&footer, se) }
+	tw_i64(&footer, &last, 3, total_rows)
+
+	tw_fh(&footer, &last, 4, 9)
+	tw_list(&footer, 12, len(rgs))
+	for rg, rgi in rgs {
+		rgl := i16(0)
+		tw_fh(&footer, &rgl, 1, 9)
+		tw_list(&footer, 12, len(rg.chunks))
+		total_sz := i64(0)
+		for c, ci in rg.chunks {
+			off := rg_offsets[rgi][ci]
+			total_sz += i64(len(c.pages))
+			ccl := i16(0)
+			tw_i64(&footer, &ccl, 2, off)
+			tw_fh(&footer, &ccl, 3, 12)
+			cml := i16(0)
+			tw_i32(&footer, &cml, 1, i32(c.elem.phys_type))
+			tw_fh(&footer, &cml, 2, 9)
+			tw_list(&footer, 5, 1)
+			tw_zz32(&footer, i32(parquet.Encoding.Plain))
+			tw_fh(&footer, &cml, 3, 9)
+			tw_list(&footer, 8, len(c.path))
+			for p in c.path { tw_str(&footer, p) }
+			tw_i32(&footer, &cml, 4, i32(c.codec))
+			tw_i64(&footer, &cml, 5, c.num_values)
+			tw_i64(&footer, &cml, 6, i64(len(c.pages)))
+			tw_i64(&footer, &cml, 7, i64(len(c.pages)))
+			tw_i64(&footer, &cml, 9, off + c.data_rel)
+			if c.has_dict {
+				tw_i64(&footer, &cml, 11, off + c.dict_rel)
+			}
+			if len(rg.has_stat) > ci && rg.has_stat[ci] {
+				tw_fh(&footer, &cml, 12, 12) // Statistics
+				stl := i16(0)
+				tw_i64(&footer, &stl, 3, 0) // null_count = 0
+				mx_b: [4]u8
+				mn_b: [4]u8
+				intrinsics.unaligned_store((^i32le)(&mx_b[0]), i32le(rg.max_i32[ci]))
+				intrinsics.unaligned_store((^i32le)(&mn_b[0]), i32le(rg.min_i32[ci]))
+				tw_fstr(&footer, &stl, 5, string(mx_b[:])) // max_value
+				tw_fstr(&footer, &stl, 6, string(mn_b[:])) // min_value
+				append(&footer, 0)
+			}
+			append(&footer, 0, 0)
+		}
+		tw_i64(&footer, &rgl, 2, total_sz)
+		tw_i64(&footer, &rgl, 3, rg.num_rows)
+		append(&footer, 0)
+	}
+	append(&footer, 0)
+
+	append(&out, ..footer[:])
+	append_u32le(&out, u32(len(footer)))
+	append(&out, 'P', 'A', 'R', '1')
+	return out[:]
+}
+
+@(private = "file")
+build_multi_rg_nested_fixture :: proc(
+	corrupt_rg1 := false,
+	corrupt_rg2 := false,
+	dup_map_rg1 := false,
+	alloc := context.allocator,
+) -> []u8 {
+	// Schema:
+	//   required int32 id;
+	//   optional group user { required int32 uid; optional binary name (STRING); }
+	//   optional group tags (LIST) { repeated group list { optional int32 element; } }
+	//   optional group attrs (MAP) { repeated group key_value { required binary key (STRING); optional int32 value; } }
+	schema := []parquet.Schema_Element{
+		{name = "schema", repetition = .None, converted = .None, num_children = 4, has_children = true},
+		{name = "id",   has_type = true, phys_type = .Int32, repetition = .Required, converted = .None},
+		{name = "user", repetition = .Optional, converted = .None, num_children = 2, has_children = true},
+		{name = "uid",  has_type = true, phys_type = .Int32, repetition = .Required, converted = .None},
+		{name = "name", has_type = true, phys_type = .Byte_Array, repetition = .Optional, converted = .Utf8, logical = {kind = .String}},
+		{name = "tags", repetition = .Optional, converted = .List, logical = {kind = .List}, num_children = 1, has_children = true},
+		{name = "list", repetition = .Repeated, converted = .None, num_children = 1, has_children = true},
+		{name = "element", has_type = true, phys_type = .Int32, repetition = .Optional, converted = .None},
+		{name = "attrs", repetition = .Optional, converted = .Map, logical = {kind = .Map}, num_children = 1, has_children = true},
+		{name = "key_value", repetition = .Repeated, converted = .Map_Key_Value, num_children = 2, has_children = true},
+		{name = "key",   has_type = true, phys_type = .Byte_Array, repetition = .Required, converted = .Utf8, logical = {kind = .String}},
+		{name = "value", has_type = true, phys_type = .Int32, repetition = .Optional, converted = .None},
+	}
+
+	// Build 4 RowGroups, 3 rows each (12 rows total, id = 0..11).
+	// RG 0: id=[0,1,2], RG 1: id=[3,4,5], RG 2: id=[6,7,8], RG 3: id=[9,10,11].
+	owned_pages := make([dynamic][]u8, alloc)
+	defer {
+		for p in owned_pages { delete(p, alloc) }
+		delete(owned_pages)
+	}
+	rg_specs: [4]Raw_RG_Spec
+	chunk_bufs: [4][6]Raw_Column_Spec
+	min_bufs: [4][6]i32
+	max_bufs: [4][6]i32
+	stat_bufs: [4][6]bool
+
+	p_id   := [1]string{"id"}
+	p_uid  := [2]string{"user", "uid"}
+	p_name := [2]string{"user", "name"}
+	p_tags := [3]string{"tags", "list", "element"}
+	p_mk   := [3]string{"attrs", "key_value", "key"}
+	p_mv   := [3]string{"attrs", "key_value", "value"}
+
+	for rgi in 0 ..< 4 {
+		base_id := i32(rgi * 3)
+		codec := parquet.Compression_Codec.Zstd if rgi % 2 == 0 else .Snappy
+
+		// Leaf 0: id (required int32)
+		c0_raw: [dynamic]u8; defer delete(c0_raw)
+		append_i32le(&c0_raw, base_id + 0)
+		append_i32le(&c0_raw, base_id + 1)
+		append_i32le(&c0_raw, base_id + 2)
+		p0: []u8
+		if (rgi == 1 && corrupt_rg1) || (rgi == 2 && corrupt_rg2) {
+			// Truncate value bytes so decode fails with Bad_Data at this RG's page offset.
+			p0 = make_page_v1(c0_raw[:6], .Uncompressed, 3, .Plain, alloc = alloc)
+		} else {
+			p0 = make_page_v1(c0_raw[:], codec, 3, .Plain, alloc = alloc)
+		}
+		append(&owned_pages, p0)
+
+		// Leaf 1: user.uid (max_def=1): defs=[1, 0, 1], vals=[100+base_id, 200+base_id]
+		c1_raw: [dynamic]u8; defer delete(c1_raw)
+		c1_def := make_rle_u32({1, 0, 1}, 1); defer delete(c1_def)
+		append_u32le(&c1_raw, u32(len(c1_def))); append(&c1_raw, ..c1_def)
+		append_i32le(&c1_raw, 100 + base_id)
+		append_i32le(&c1_raw, 200 + base_id)
+		p1 := make_page_v1(c1_raw[:], codec, 3, .Plain, alloc = alloc)
+		append(&owned_pages, p1)
+
+		// Leaf 2: user.name (max_def=2): defs=[2, 0, 1], vals=["u<rgi>"]
+		c2_raw: [dynamic]u8; defer delete(c2_raw)
+		c2_def := make_rle_u32({2, 0, 1}, 2); defer delete(c2_def)
+		append_u32le(&c2_raw, u32(len(c2_def))); append(&c2_raw, ..c2_def)
+		uname := [3]u8{'u', '_', u8('0' + rgi)}
+		append_u32le(&c2_raw, 3); append(&c2_raw, ..uname[:])
+		p2 := make_page_v1(c2_raw[:], codec, 3, .Plain, alloc = alloc)
+		append(&owned_pages, p2)
+
+		// Leaf 3: tags.list.element (max_def=3, max_rep=1), 5 slots:
+		// Row 0: [10+rgi, null, 20+rgi], Row 1: [], Row 2: null
+		c3_raw: [dynamic]u8; defer delete(c3_raw)
+		c3_rep := make_rle_u32({0, 1, 1, 0, 0}, 1); defer delete(c3_rep)
+		c3_def := make_rle_u32({3, 2, 3, 1, 0}, 2); defer delete(c3_def)
+		append_u32le(&c3_raw, u32(len(c3_rep))); append(&c3_raw, ..c3_rep)
+		append_u32le(&c3_raw, u32(len(c3_def))); append(&c3_raw, ..c3_def)
+		append_i32le(&c3_raw, 10 + i32(rgi))
+		append_i32le(&c3_raw, 20 + i32(rgi))
+		p3 := make_page_v1(c3_raw[:], codec, 5, .Plain, alloc = alloc)
+		append(&owned_pages, p3)
+
+		// Leaf 4: attrs.key_value.key (max_def=2, max_rep=1), 4 slots:
+		// Row 0: {"k0": 1+rgi, "k1": null} (or duplicate "k0" if dup_map_rg1 && rgi == 1), Row 1: {}, Row 2: null
+		c4_raw: [dynamic]u8; defer delete(c4_raw)
+		c4_rep := make_rle_u32({0, 1, 0, 0}, 1); defer delete(c4_rep)
+		c4_def := make_rle_u32({2, 2, 1, 0}, 2); defer delete(c4_def)
+		append_u32le(&c4_raw, u32(len(c4_rep))); append(&c4_raw, ..c4_rep)
+		append_u32le(&c4_raw, u32(len(c4_def))); append(&c4_raw, ..c4_def)
+		k0 := [2]u8{'k', u8('0' + rgi)}
+		k1 := [2]u8{'k', u8('0' + rgi)} if (dup_map_rg1 && rgi == 1) else [2]u8{'m', u8('0' + rgi)}
+		append_u32le(&c4_raw, 2); append(&c4_raw, ..k0[:])
+		append_u32le(&c4_raw, 2); append(&c4_raw, ..k1[:])
+		p4 := make_page_v1(c4_raw[:], codec, 4, .Plain, alloc = alloc)
+		append(&owned_pages, p4)
+
+		// Leaf 5: attrs.key_value.value (max_def=3, max_rep=1), 4 slots
+		c5_raw: [dynamic]u8; defer delete(c5_raw)
+		c5_rep := make_rle_u32({0, 1, 0, 0}, 1); defer delete(c5_rep)
+		c5_def := make_rle_u32({3, 2, 1, 0}, 2); defer delete(c5_def)
+		append_u32le(&c5_raw, u32(len(c5_rep))); append(&c5_raw, ..c5_rep)
+		append_u32le(&c5_raw, u32(len(c5_def))); append(&c5_raw, ..c5_def)
+		append_i32le(&c5_raw, 1 + i32(rgi))
+		p5 := make_page_v1(c5_raw[:], codec, 4, .Plain, alloc = alloc)
+		append(&owned_pages, p5)
+
+		c0_codec := parquet.Compression_Codec.Uncompressed if ((rgi == 1 && corrupt_rg1) || (rgi == 2 && corrupt_rg2)) else codec
+		chunk_bufs[rgi] = {
+			{elem = schema[1],  path = p_id[:],   codec = c0_codec, num_values = 3, pages = p0},
+			{elem = schema[3],  path = p_uid[:],  codec = codec,    num_values = 3, pages = p1},
+			{elem = schema[4],  path = p_name[:], codec = codec,    num_values = 3, pages = p2},
+			{elem = schema[7],  path = p_tags[:], codec = codec,    num_values = 5, pages = p3},
+			{elem = schema[10], path = p_mk[:],   codec = codec,    num_values = 4, pages = p4},
+			{elem = schema[11], path = p_mv[:],   codec = codec,    num_values = 4, pages = p5},
+		}
+		min_bufs[rgi][0] = base_id
+		max_bufs[rgi][0] = base_id + 2
+		stat_bufs[rgi][0] = true
+		rg_specs[rgi] = {
+			num_rows = 3,
+			chunks   = chunk_bufs[rgi][:],
+			min_i32  = min_bufs[rgi][:],
+			max_i32  = max_bufs[rgi][:],
+			has_stat = stat_bufs[rgi][:],
+		}
+	}
+
+	return assemble_multi_rg_parquet_file(schema, rg_specs[:], alloc)
+}
+
+@(test)
+parquet_parallel_validate_parity_and_earliest_error :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	pool: host.Pool
+	host.pool_init(&pool, 4)
+	defer host.pool_destroy(&pool)
+
+	// 1. Valid flat multi-RowGroup parquet across codecs (counting_runner + host.Pool).
+	jbuf: [dynamic]u8; defer delete(jbuf)
+	append(&jbuf, '[')
+	for r in 0 ..< 240 {
+		if r > 0 { append(&jbuf, ',') }
+		append(&jbuf, ..transmute([]u8)string(`{"id":`))
+		append_int_p(&jbuf, r)
+		append(&jbuf, ..transmute([]u8)string(`,"cat":"c`))
+		append_int_p(&jbuf, r % 7)
+		append(&jbuf, ..transmute([]u8)string(`"}`))
+	}
+	append(&jbuf, ']')
+	jdoc, jerr := json.build(jbuf[:])
+	testing.expect_value(t, jerr, nil)
+	defer tape.destroy(&jdoc)
+
+	for codec in ([?]parquet.Compression_Codec{.Uncompressed, .Lz4_Raw, .Gzip}) {
+		pq, _, werr := parquet.write(&jdoc, .Parquet, {}, {row_group_rows = 40, codec = codec, use_dictionary = true})
+		testing.expect_value(t, werr, nil)
+		defer delete(pq)
+
+		starts := 0
+		cr := testkit.counting_runner(4, &starts)
+		testing.expect_value(t, parquet.validate(pq), nil)
+		testing.expect_value(t, parquet.validate(pq, .Parquet, {runner = &cr}), nil)
+		testing.expectf(t, starts > 0, "expected parallel validate to dispatch runner, codec=%v", codec)
+		testing.expect_value(t, parquet.validate(pq, .Parquet, {runner = &pool.runner}), nil)
+	}
+
+	// 2. Corrupt flat multi-RowGroup: faults in BOTH RG 1 and RG 3 -> earliest RG (RG 1) fault & offset match serial 100%!
+	flat_schema := []parquet.Schema_Element{
+		{name = "schema", repetition = .None, converted = .None, num_children = 1, has_children = true},
+		{name = "n", has_type = true, phys_type = .Int32, repetition = .Required, converted = .None},
+	}
+	ok_vals: [dynamic]u8; defer delete(ok_vals)
+	append_i32le(&ok_vals, 1); append_i32le(&ok_vals, 2)
+	pg_ok := make_page_v1(ok_vals[:], .Uncompressed, 2, .Plain); defer delete(pg_ok)
+	pg_bad1 := make_page_v1(ok_vals[:5], .Uncompressed, 2, .Plain); defer delete(pg_bad1)
+	pg_bad3 := make_page_v1(ok_vals[:3], .Uncompressed, 2, .Plain); defer delete(pg_bad3)
+	p_n := [1]string{"n"}
+	c_ok   := [1]Raw_Column_Spec{{elem = flat_schema[1], path = p_n[:], codec = .Uncompressed, num_values = 2, pages = pg_ok}}
+	c_bad1 := [1]Raw_Column_Spec{{elem = flat_schema[1], path = p_n[:], codec = .Uncompressed, num_values = 2, pages = pg_bad1}}
+	c_bad3 := [1]Raw_Column_Spec{{elem = flat_schema[1], path = p_n[:], codec = .Uncompressed, num_values = 2, pages = pg_bad3}}
+	pq_bad_flat := assemble_multi_rg_parquet_file(flat_schema, {
+		{num_rows = 2, chunks = c_ok[:]},
+		{num_rows = 2, chunks = c_bad1[:]},
+		{num_rows = 2, chunks = c_ok[:]},
+		{num_rows = 2, chunks = c_bad3[:]},
+	})
+	defer delete(pq_bad_flat)
+
+	ser_err := parquet.validate(pq_bad_flat)
+	par_err := parquet.validate(pq_bad_flat, .Parquet, {runner = &pool.runner})
+	testing.expect(t, ser_err != nil)
+	testing.expect_value(t, par_err, ser_err)
+
+	// 3. Valid & corrupt nested multi-RowGroup validate parity (earliest-RG fault & map duplicate key refusal).
+	pq_nested := build_multi_rg_nested_fixture()
+	defer delete(pq_nested)
+	n_starts := 0
+	n_cr := testkit.counting_runner(4, &n_starts)
+	testing.expect_value(t, parquet.validate(pq_nested), nil)
+	testing.expect_value(t, parquet.validate(pq_nested, .Parquet, {runner = &n_cr}), nil)
+	testing.expect(t, n_starts > 0)
+	testing.expect_value(t, parquet.validate(pq_nested, .Parquet, {runner = &pool.runner}), nil)
+
+	pq_nested_bad := build_multi_rg_nested_fixture(corrupt_rg1 = true, corrupt_rg2 = true)
+	defer delete(pq_nested_bad)
+	nser_err := parquet.validate(pq_nested_bad)
+	npar_err := parquet.validate(pq_nested_bad, .Parquet, {runner = &pool.runner})
+	testing.expect(t, nser_err != nil)
+	testing.expect_value(t, npar_err, nser_err)
+
+	pq_nested_dup := build_multi_rg_nested_fixture(dup_map_rg1 = true)
+	defer delete(pq_nested_dup)
+	dser_err := parquet.validate(pq_nested_dup, .Parquet, {dups = .Refuse})
+	dpar_err := parquet.validate(pq_nested_dup, .Parquet, {dups = .Refuse, runner = &pool.runner})
+	testing.expect(t, dser_err != nil)
+	testing.expect_value(t, dpar_err, dser_err)
+}
+
+@(test)
+parquet_parallel_build_nested_and_scan_nested_parity :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	pool: host.Pool
+	host.pool_init(&pool, 4)
+	defer host.pool_destroy(&pool)
+
+	pq := build_multi_rg_nested_fixture()
+	defer delete(pq)
+
+	// 1. Parallel vs serial `build` (build_nested) across 4 RowGroups: bit-for-bit src, nodes, counts, and JSON parity!
+	sdoc, serr := parquet.build(pq)
+	testing.expect_value(t, serr, nil)
+	defer tape.destroy(&sdoc)
+
+	b_starts := 0
+	b_cr := testkit.counting_runner(4, &b_starts)
+	cdoc, cerr := parquet.build(pq, .Parquet, {runner = &b_cr})
+	testing.expect_value(t, cerr, nil)
+	defer tape.destroy(&cdoc)
+	testing.expect(t, b_starts > 0)
+
+	pdoc, perr := parquet.build(pq, .Parquet, {runner = &pool.runner})
+	testing.expect_value(t, perr, nil)
+	defer tape.destroy(&pdoc)
+
+	testing.expect_value(t, string(pdoc.src), string(sdoc.src))
+	testing.expect_value(t, len(pdoc.nodes), len(sdoc.nodes))
+	for i in 0 ..< len(sdoc.nodes) {
+		testing.expect_value(t, pdoc.nodes[i], sdoc.nodes[i])
+	}
+	testing.expect_value(t, len(pdoc.counts), len(sdoc.counts))
+	for i in 0 ..< len(sdoc.counts) {
+		testing.expect_value(t, pdoc.counts[i], sdoc.counts[i])
+	}
+	sjson, _, _ := json.write(&sdoc); defer delete(sjson)
+	pjson, _, _ := json.write(&pdoc); defer delete(pjson)
+	testing.expect_value(t, string(pjson), string(sjson))
+
+	// Earliest-RG error parity for parallel `build_nested`.
+	pq_bad := build_multi_rg_nested_fixture(corrupt_rg1 = true, corrupt_rg2 = true)
+	defer delete(pq_bad)
+	_, bser_err := parquet.build(pq_bad)
+	_, bpar_err := parquet.build(pq_bad, .Parquet, {runner = &pool.runner})
+	testing.expect(t, bser_err != nil)
+	testing.expect_value(t, bpar_err, bser_err)
+
+	// 2. Parallel vs serial `scan_nested` with column pruning (only `user.name` out of 4 nested columns)!
+	dem_user, derr1 := tape.demand_of({{tape.All{}, tape.Name("user"), tape.Name("name")}})
+	testing.expect_value(t, derr1, nil)
+	defer tape.destroy(&dem_user)
+
+	st_ser1, st_par1, st_cnt1: parquet.Scan_Stats
+	d_ser1, e_ser1 := parquet.scan_with_stats(pq, &dem_user, .Parquet, {}, {}, &st_ser1)
+	testing.expect_value(t, e_ser1, nil)
+	defer tape.destroy(&d_ser1)
+
+	s1_starts := 0
+	s1_cr := testkit.counting_runner(4, &s1_starts)
+	d_cnt1, e_cnt1 := parquet.scan_with_stats(pq, &dem_user, .Parquet, {}, {runner = &s1_cr}, &st_cnt1)
+	testing.expect_value(t, e_cnt1, nil)
+	defer tape.destroy(&d_cnt1)
+	testing.expect(t, s1_starts > 0)
+
+	d_par1, e_par1 := parquet.scan_with_stats(pq, &dem_user, .Parquet, {}, {runner = &pool.runner}, &st_par1)
+	testing.expect_value(t, e_par1, nil)
+	defer tape.destroy(&d_par1)
+
+	testing.expect_value(t, st_par1, st_ser1)
+	testing.expect_value(t, st_par1.columns_total, 4)
+	testing.expect_value(t, st_par1.columns_read, 1)
+	testing.expect_value(t, st_par1.row_groups_read, 4)
+	testing.expect_value(t, st_par1.rows_returned, i64(12))
+	testing.expect_value(t, string(d_par1.src), string(d_ser1.src))
+	testing.expect_value(t, len(d_par1.nodes), len(d_ser1.nodes))
+	for i in 0 ..< len(d_ser1.nodes) {
+		testing.expect_value(t, d_par1.nodes[i], d_ser1.nodes[i])
+	}
+	// Verify pruned column returns `.Not_Loaded` on row object.
+	r_par1 := tape.Reader{doc = &d_par1}
+	row0, r0p := tape.element(r_par1, tape.ROOT, 0)
+	testing.expect_value(t, r0p, tape.Presence.Found)
+	_, tags_p := tape.member(r_par1, row0, "tags")
+	testing.expect_value(t, tags_p, tape.Presence.Not_Loaded)
+	// Verify demanded answers match serial 100%.
+	r_ser1 := tape.Reader{doc = &d_ser1}
+	for i in 0 ..< 12 {
+		as, ps, oks := tape.answer(r_ser1, 0, i)
+		ap, pp, okp := tape.answer(r_par1, 0, i)
+		testing.expect(t, oks == okp && ps == pp)
+		if oks && ps == .Found {
+			ts, _ := tape.node_text(&d_ser1, as, nil)
+			tp, _ := tape.node_text(&d_par1, ap, nil)
+			testing.expect_value(t, tp, ts)
+		}
+	}
+
+	// 3. Parallel vs serial `scan_nested` with RowGroup stats pushdown + row filter + column pruning!
+	// `id >= 4` skips RG 0 (max=2), reads RG 1..3 (3 RGs in parallel), returns 8 rows (id=4..11).
+	dem_tags, derr2 := tape.demand_of({{tape.All{}, tape.Name("tags")}})
+	testing.expect_value(t, derr2, nil)
+	defer tape.destroy(&dem_tags)
+	preds := []parquet.Stat_Pred{{column = "id", op = .Ge, value = i64(4)}}
+	flt := parquet.Stat_Filter{preds = preds, filter_rows = true}
+
+	st_ser2, st_par2: parquet.Scan_Stats
+	d_ser2, e_ser2 := parquet.scan_filtered(pq, &dem_tags, &flt, .Parquet, {}, {}, &st_ser2)
+	testing.expect_value(t, e_ser2, nil)
+	defer tape.destroy(&d_ser2)
+
+	s2_starts := 0
+	s2_cr := testkit.counting_runner(4, &s2_starts)
+	d_cnt2, e_cnt2 := parquet.scan_filtered(pq, &dem_tags, &flt, .Parquet, {}, {runner = &s2_cr})
+	testing.expect_value(t, e_cnt2, nil)
+	defer tape.destroy(&d_cnt2)
+	testing.expect(t, s2_starts > 0)
+
+	d_par2, e_par2 := parquet.scan_filtered(pq, &dem_tags, &flt, .Parquet, {}, {runner = &pool.runner}, &st_par2)
+	testing.expect_value(t, e_par2, nil)
+	defer tape.destroy(&d_par2)
+
+	testing.expect_value(t, st_par2, st_ser2)
+	testing.expect_value(t, st_par2.row_groups_skipped, 1)
+	testing.expect_value(t, st_par2.row_groups_read, 3)
+	testing.expect_value(t, st_par2.columns_read, 2) // `id` (filter) + `tags` (demanded)
+	testing.expect_value(t, st_par2.rows_scanned, i64(9))
+	testing.expect_value(t, st_par2.rows_returned, i64(8))
+	testing.expect_value(t, string(d_par2.src), string(d_ser2.src))
+	testing.expect_value(t, len(d_par2.nodes), len(d_ser2.nodes))
+	for i in 0 ..< len(d_ser2.nodes) {
+		testing.expect_value(t, d_par2.nodes[i], d_ser2.nodes[i])
+	}
+
+	// 4. Pruned nested scan demanding an existing column (`id`) AND an absent column (`no_such_col`):
+	//    verifies partial-document contract for BOTH serial and parallel scans:
+	//    - demanded absent column -> `.Missing`
+	//    - undemanded pruned column (`tags`) -> `.Not_Loaded`
+	//    - `tape.length(r, row_off)` -> `.Not_Loaded`
+	dem_miss, derr3 := tape.demand_of({
+		{tape.All{}, tape.Name("id")},
+		{tape.All{}, tape.Name("no_such_col")},
+	})
+	testing.expect_value(t, derr3, nil)
+	defer tape.destroy(&dem_miss)
+
+	d_ser3, e_ser3 := parquet.scan(pq, &dem_miss)
+	testing.expect_value(t, e_ser3, nil)
+	defer tape.destroy(&d_ser3)
+
+	d_par3, e_par3 := parquet.scan(pq, &dem_miss, .Parquet, {}, {runner = &pool.runner})
+	testing.expect_value(t, e_par3, nil)
+	defer tape.destroy(&d_par3)
+
+	check_pruned_missing :: proc(t: ^testing.T, doc: ^tape.Document) {
+		rd := tape.Reader{doc = doc}
+		for row_i in 0 ..< 12 {
+			row_off, rp := tape.element(rd, tape.ROOT, row_i)
+			testing.expect_value(t, rp, tape.Presence.Found)
+
+			id_n, id_p := tape.member(rd, row_off, "id")
+			testing.expect_value(t, id_p, tape.Presence.Found)
+			num, ok := tape.node_number(doc, id_n)
+			testing.expect(t, ok && num.kind == .Int && i64(num.bits) == i64(row_i))
+
+			_, miss_p := tape.member(rd, row_off, "no_such_col")
+			testing.expect_value(t, miss_p, tape.Presence.Missing)
+
+			_, pruned_p := tape.member(rd, row_off, "tags")
+			testing.expect_value(t, pruned_p, tape.Presence.Not_Loaded)
+
+			_, len_p, len_err := tape.length(rd, row_off, context.allocator)
+			testing.expect(t, len_err == nil && len_p == .Not_Loaded)
+
+			_, ans_miss_p, ans_miss_ok := tape.answer(rd, 1, row_i)
+			testing.expect(t, ans_miss_ok && ans_miss_p == .Missing)
+		}
+	}
+	check_pruned_missing(t, &d_ser3)
+	check_pruned_missing(t, &d_par3)
+}
+
+@(test)
+parquet_parallel_write_byte_for_byte_parity :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	pool: host.Pool
+	host.pool_init(&pool, 4)
+	defer host.pool_destroy(&pool)
+
+	jbuf: [dynamic]u8; defer delete(jbuf)
+	append(&jbuf, '[')
+	for r in 0 ..< 400 {
+		if r > 0 { append(&jbuf, ',') }
+		append(&jbuf, ..transmute([]u8)string(`{"id":`))
+		append_int_p(&jbuf, r)
+		append(&jbuf, ..transmute([]u8)string(`,"tag":"t`))
+		append_int_p(&jbuf, r % 13)
+		append(&jbuf, ..transmute([]u8)string(`","score":`))
+		append_int_p(&jbuf, r * 3)
+		append(&jbuf, ..transmute([]u8)string(`.5,"ok":`))
+		append(&jbuf, ..transmute([]u8)string("true" if r % 3 == 0 else "false"))
+		append(&jbuf, ..transmute([]u8)string(`,"note":`))
+		if r % 5 == 0 {
+			append(&jbuf, ..transmute([]u8)string(`null`))
+		} else {
+			append(&jbuf, ..transmute([]u8)string(`"row_`))
+			append_int_p(&jbuf, r)
+			append(&jbuf, '"')
+		}
+		append(&jbuf, '}')
+	}
+	append(&jbuf, ']')
+
+	jdoc, jerr := json.build(jbuf[:])
+	testing.expect_value(t, jerr, nil)
+	defer tape.destroy(&jdoc)
+
+	// Build a second doc WITH `Tabular_Ext` (from Parquet round-trip) to test BOTH tabular and non-tabular parallel write paths!
+	pq_seed, _, seed_err := parquet.write(&jdoc, .Parquet, {}, {row_group_rows = 100, codec = .Uncompressed})
+	testing.expect_value(t, seed_err, nil)
+	defer delete(pq_seed)
+	tdoc, terr := parquet.build(pq_seed)
+	testing.expect_value(t, terr, nil)
+	defer tape.destroy(&tdoc)
+
+	docs := [2]^tape.Document{&jdoc, &tdoc}
+	for src_doc in docs {
+		for codec in ([?]parquet.Compression_Codec{.Uncompressed, .Lz4_Raw, .Gzip}) {
+			for use_dict in ([?]bool{false, true}) {
+				enc_ser := parquet.Encode_Options{
+					row_group_rows = 50,
+					codec          = codec,
+					use_dictionary = use_dict,
+				}
+				pq_ser, _, werr_ser := parquet.write(src_doc, .Parquet, {}, enc_ser)
+				testing.expectf(t, werr_ser == nil, "serial write failed: codec=%v dict=%v err=%v", codec, use_dict, werr_ser)
+				defer delete(pq_ser)
+
+				// Counting runner confirms parallel fan_each dispatch.
+				starts := 0
+				cr := testkit.counting_runner(4, &starts)
+				enc_cnt := enc_ser
+				enc_cnt.runner = &cr
+				pq_cnt, _, werr_cnt := parquet.write(src_doc, .Parquet, {}, enc_cnt)
+				testing.expectf(t, werr_cnt == nil, "counting write failed: codec=%v dict=%v err=%v", codec, use_dict, werr_cnt)
+				defer delete(pq_cnt)
+				testing.expect(t, starts > 0)
+				testing.expect_value(t, string(pq_cnt), string(pq_ser))
+
+				// Real multi-threaded host.Pool write: byte-for-byte identical to serial!
+				enc_par := enc_ser
+				enc_par.runner = &pool.runner
+				pq_par, _, werr_par := parquet.write(src_doc, .Parquet, {}, enc_par)
+				testing.expectf(t, werr_par == nil, "parallel write failed: codec=%v dict=%v err=%v", codec, use_dict, werr_par)
+				defer delete(pq_par)
+				testing.expectf(t, len(pq_par) == len(pq_ser) && string(pq_par) == string(pq_ser), "byte mismatch codec=%v dict=%v", codec, use_dict)
+				testing.expect_value(t, parquet.validate(pq_par, .Parquet, {runner = &pool.runner}), nil)
+			}
+		}
+	}
+}
+
 @(private = "file")
 append_int_p :: proc(buf: ^[dynamic]u8, v: int) {
 	digits: [20]u8

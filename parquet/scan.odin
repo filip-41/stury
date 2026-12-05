@@ -1319,131 +1319,273 @@ scan_nested :: proc(
 	allocator: runtime.Allocator,
 ) -> (doc: tape.Document, err: tape.Error) {
 	has_filter := filter != nil && len(filter.preds) > 0
+	has_row_filter := has_filter && filter.filter_rows
+	root := &tree.nodes[tree.root]
+	ncols := len(root.children)
+
+	// Top-level nested column pruning when demand only references a strict subset of top-level columns.
+	rows_pruned := false
+	kept_indices: []int
+	decode_leaves: []bool
+	missing_names := make([dynamic]string, allocator)
+	defer delete(kept_indices, allocator)
+	defer delete(decode_leaves, allocator)
+	defer delete(missing_names)
+
+	if demand != nil && !demand.deep && !demand.facts && ncols > 0 && ncols < int(tape.MAX_CHILDREN) &&
+		!(opts.dups == .Refuse && tree_has_str_map(tree)) {
+		top_names, tnerr := make([]string, ncols, allocator)
+		if tnerr != nil { return {}, tnerr }
+		defer delete(top_names, allocator)
+		for cidx, ci in root.children {
+			top_names[ci] = tree.nodes[cidx].name
+		}
+		keep_cols, kcerr := make([]bool, ncols, allocator)
+		if kcerr != nil { return {}, kcerr }
+		defer delete(keep_cols, allocator)
+		_ = analyze_demand_names(demand, top_names, meta.num_rows, keep_cols)
+		for cidx, ci in root.children {
+			if tree.nodes[cidx].name_invalid_utf8 {
+				keep_cols[ci] = true
+			}
+		}
+		if has_row_filter {
+			for pred in filter.preds {
+				for cidx, ci in root.children {
+					if schema_node_name_equals(&tree.nodes[cidx], pred.column) {
+						keep_cols[ci] = true
+					}
+				}
+			}
+		}
+		kept_n := 0
+		for k in keep_cols {
+			if k { kept_n += 1 }
+		}
+		if kept_n < ncols {
+			rows_pruned = true
+			ki, kierr := make([]int, kept_n, allocator)
+			if kierr != nil { return {}, kierr }
+			kept_indices = ki
+			dl, dlerr := make([]bool, len(tree.leaves), allocator)
+			if dlerr != nil { return {}, dlerr }
+			decode_leaves = dl
+			pos := 0
+			for k, ci in keep_cols {
+				if !k { continue }
+				kept_indices[pos] = ci
+				pos += 1
+				cn := &tree.nodes[root.children[ci]]
+				for li in cn.leaf_lo ..< cn.leaf_hi {
+					decode_leaves[li] = true
+				}
+			}
+			// Record distinct demanded top-level column names absent from the schema so
+			// `tape.member` on partial row objects reports `.Missing` rather than `.Not_Loaded`.
+			if len(demand.nodes) > 0 {
+				droot := &demand.nodes[0]
+				for ei in droot.edges ..< droot.edges + droot.n_edges {
+					rn := &demand.nodes[demand.edges[ei].to]
+					if rn.n_ends > 0 || rn.descend != 0 { continue }
+					for cei in rn.edges ..< rn.edges + rn.n_edges {
+						name, is_name := demand.edges[cei].step.(tape.Name)
+						if !is_name { continue }
+						s := string(name)
+						matched := false
+						for cidx in root.children {
+							if schema_node_name_equals(&tree.nodes[cidx], s) {
+								matched = true
+								break
+							}
+						}
+						if matched { continue }
+						dup := false
+						for existing in missing_names {
+							if existing == s {
+								dup = true
+								break
+							}
+						}
+						if !dup {
+							if _, aerr := append(&missing_names, s); aerr != nil { return {}, aerr }
+						}
+					}
+				}
+			}
+		}
+	}
+
 	full_doc: tape.Document
-	if !has_filter {
+	if !has_filter && !rows_pruned {
 		full_doc = build_nested(src, f, meta, tree, opts, max_depth, schema_tolerated, allocator) or_return
 		if stats != nil {
 			stats.row_groups_total = len(meta.row_groups)
 			stats.row_groups_read = len(meta.row_groups)
-			stats.columns_total = len(tree.nodes[tree.root].children)
-			stats.columns_read = stats.columns_total
+			stats.columns_total = ncols
+			stats.columns_read = ncols
 			stats.rows_total = meta.num_rows
 			stats.rows_scanned = meta.num_rows
 			stats.rows_returned = meta.num_rows
 		}
 	} else {
 		dups := tape.read_dups(f, opts.dups)
-		max_nodes := u64(opts.budget.nodes) if opts.budget.nodes != 0 else u64(tape.NO_NODE) - 1
-		slab := make([dynamic]u8, allocator)
-		defer delete(slab)
-		name_spans := store_schema_node_names(tree, &slab, opts.budget, allocator) or_return
-		defer delete(name_spans, allocator)
-
-		nodes_dyn := make([dynamic]tape.Node, allocator)
-		defer delete(nodes_dyn)
-		counts_dyn := make([dynamic]tape.Child_Count, allocator)
-		defer delete(counts_dyn)
-		row_nodes := make([dynamic]tape.Node, allocator)
-		defer delete(row_nodes)
-		row_counts := make([dynamic]tape.Child_Count, allocator)
-		defer delete(row_counts)
-
-		if _, aerr := append(&nodes_dyn, tape.Node{kind = .Array, role = .Value}); aerr != nil { return {}, aerr }
-
-		lax_utf8 := .Invalid_Utf8 in opts.tolerate
-		tolerated := schema_tolerated
-		steps := u64(0)
-		rgs_read := 0
+		sel_rgs := make([dynamic]int, allocator)
+		defer delete(sel_rgs)
 		rgs_skipped := 0
-		rows_scanned := i64(0)
-		rows_returned := 0
-
-		for &rg in meta.row_groups {
-			if !nested_rg_may_match(&rg, tree, filter, dups) {
+		for &rg, rgi in meta.row_groups {
+			if has_filter && !nested_rg_may_match(&rg, tree, filter, dups) {
 				rgs_skipped += 1
 				continue
 			}
-			rgs_read += 1
-			rows_scanned += rg.num_rows
-			streams := decode_nested_row_group_leaves(src, tree, &rg, nil, &slab, lax_utf8, &tolerated, opts.budget, &steps, stats, allocator) or_return
-			defer destroy_leaf_streams(streams, allocator)
-			for _ in 0 ..< int(rg.num_rows) {
-				clear(&row_nodes)
-				clear(&row_counts)
-				emit_nested_row(tree, name_spans, streams, &row_nodes, &row_counts, max_nodes, max_depth, &steps, opts.budget.steps) or_return
-				if !nested_row_matches_filter(slab[:], row_nodes[:], filter, dups) {
-					continue
-				}
-				base := u32(len(nodes_dyn))
-				if u64(base) + u64(len(row_nodes)) > max_nodes {
-					return {}, tape.Exceeded{at = 0, kind = .Nodes}
-				}
-				if _, aerr := append(&nodes_dyn, ..row_nodes[:]); aerr != nil { return {}, aerr }
-				for rc in row_counts {
-					if _, aerr := append(&counts_dyn, tape.Child_Count{node = tape.Node_Index(base + u32(rc.node)), count = rc.count}); aerr != nil {
-						return {}, aerr
+			if _, aerr := append(&sel_rgs, rgi); aerr != nil { return {}, aerr }
+		}
+		rgs_read := len(sel_rgs)
+		max_nodes := u64(opts.budget.nodes) if opts.budget.nodes != 0 else u64(tape.NO_NODE) - 1
+		cols_read := len(kept_indices) if rows_pruned else ncols
+
+		if opts.runner != nil && opts.runner.threads > 0 && rgs_read >= 2 && opts.budget.steps == 0 {
+			par_stats: Scan_Stats
+			full_doc = scan_nested_parallel(
+				src,
+				f,
+				meta,
+				tree,
+				sel_rgs[:],
+				decode_leaves,
+				kept_indices,
+				rows_pruned,
+				filter,
+				has_row_filter,
+				dups,
+				opts,
+				max_nodes,
+				max_depth,
+				schema_tolerated,
+				&par_stats,
+				allocator,
+			) or_return
+			if stats != nil {
+				stats.row_groups_total = len(meta.row_groups)
+				stats.row_groups_read = rgs_read
+				stats.row_groups_skipped = rgs_skipped
+				stats.columns_total = ncols
+				stats.columns_read = cols_read
+				stats.rows_total = meta.num_rows
+				stats.rows_scanned = par_stats.rows_scanned
+				stats.rows_returned = par_stats.rows_returned
+				stats.compressed_bytes_read = par_stats.compressed_bytes_read
+				stats.uncompressed_bytes_decoded = par_stats.uncompressed_bytes_decoded
+			}
+		} else {
+			slab := make([dynamic]u8, allocator)
+			defer delete(slab)
+			name_spans := store_schema_node_names(tree, &slab, opts.budget, allocator) or_return
+			defer delete(name_spans, allocator)
+
+			nodes_dyn := make([dynamic]tape.Node, allocator)
+			defer delete(nodes_dyn)
+			counts_dyn := make([dynamic]tape.Child_Count, allocator)
+			defer delete(counts_dyn)
+			row_nodes := make([dynamic]tape.Node, allocator)
+			defer delete(row_nodes)
+			row_counts := make([dynamic]tape.Child_Count, allocator)
+			defer delete(row_counts)
+
+			if _, aerr := append(&nodes_dyn, tape.Node{kind = .Array, role = .Value}); aerr != nil { return {}, aerr }
+
+			lax_utf8 := .Invalid_Utf8 in opts.tolerate
+			tolerated := schema_tolerated
+			steps := u64(0)
+			rows_scanned := i64(0)
+			rows_returned := 0
+
+			for rgi in sel_rgs {
+				rg := &meta.row_groups[rgi]
+				rows_scanned += rg.num_rows
+				streams := decode_nested_row_group_leaves(src, tree, rg, decode_leaves, &slab, lax_utf8, &tolerated, opts.budget, &steps, stats, allocator) or_return
+				defer destroy_leaf_streams(streams, allocator)
+				for _ in 0 ..< int(rg.num_rows) {
+					if has_row_filter {
+						clear(&row_nodes)
+						clear(&row_counts)
+						emit_nested_row(tree, name_spans, streams, &row_nodes, &row_counts, max_nodes, max_depth, &steps, opts.budget.steps, kept_indices, rows_pruned) or_return
+						if !nested_row_matches_filter(slab[:], row_nodes[:], filter, dups) {
+							continue
+						}
+						base := u32(len(nodes_dyn))
+						if u64(base) + u64(len(row_nodes)) > max_nodes {
+							return {}, tape.Exceeded{at = 0, kind = .Nodes}
+						}
+						if _, aerr := append(&nodes_dyn, ..row_nodes[:]); aerr != nil { return {}, aerr }
+						for rc in row_counts {
+							if _, aerr := append(&counts_dyn, tape.Child_Count{node = tape.Node_Index(base + u32(rc.node)), count = rc.count}); aerr != nil {
+								return {}, aerr
+							}
+						}
+					} else {
+						emit_nested_row(tree, name_spans, streams, &nodes_dyn, &counts_dyn, max_nodes, max_depth, &steps, opts.budget.steps, kept_indices, rows_pruned) or_return
 					}
+					rows_returned += 1
 				}
-				rows_returned += 1
+				verify_streams_consumed(streams) or_return
 			}
-			verify_streams_consumed(streams) or_return
-		}
 
-		nodes_dyn[0].n = u32(len(nodes_dyn))
-		nodes_dyn[0].spelling = u16(min(rows_returned, int(tape.MAX_CHILDREN)))
-		if rows_returned >= int(tape.MAX_CHILDREN) {
-			if _, aerr := inject_at(&counts_dyn, 0, tape.Child_Count{node = tape.ROOT, count = u32(rows_returned)}); aerr != nil {
-				return {}, aerr
+			nodes_dyn[0].n = u32(len(nodes_dyn))
+			nodes_dyn[0].spelling = u16(min(rows_returned, int(tape.MAX_CHILDREN)))
+			if rows_returned >= int(tape.MAX_CHILDREN) {
+				if _, aerr := inject_at(&counts_dyn, 0, tape.Child_Count{node = tape.ROOT, count = u32(rows_returned)}); aerr != nil {
+					return {}, aerr
+				}
 			}
-		}
-		if opts.budget.memory > 0 && u64(len(slab)) + u64(len(nodes_dyn)) * size_of(tape.Node) > opts.budget.memory {
-			return {}, tape.Exceeded{at = 0, kind = .Memory}
-		}
-		doc_built := false
-		nodes_raw, nerr := tape.alloc_exact(len(nodes_dyn) * size_of(tape.Node), align_of(tape.Node), allocator)
-		if nerr != nil { return {}, nerr }
-		out_nodes := ([^]tape.Node)(raw_data(nodes_raw))[:len(nodes_dyn)]
-		copy(out_nodes, nodes_dyn[:])
-		defer if err != nil && !doc_built { free(raw_data(out_nodes), allocator) }
+			if opts.budget.memory > 0 && u64(len(slab)) + u64(len(nodes_dyn)) * size_of(tape.Node) > opts.budget.memory {
+				return {}, tape.Exceeded{at = 0, kind = .Memory}
+			}
+			doc_built := false
+			nodes_raw, nerr := tape.alloc_exact(len(nodes_dyn) * size_of(tape.Node), align_of(tape.Node), allocator)
+			if nerr != nil { return {}, nerr }
+			out_nodes := ([^]tape.Node)(raw_data(nodes_raw))[:len(nodes_dyn)]
+			copy(out_nodes, nodes_dyn[:])
+			defer if err != nil && !doc_built { free(raw_data(out_nodes), allocator) }
 
-		out_counts: []tape.Child_Count
-		if len(counts_dyn) > 0 {
-			craw, cerr := tape.alloc_exact(len(counts_dyn) * size_of(tape.Child_Count), align_of(tape.Child_Count), allocator)
-			if cerr != nil { return {}, cerr }
-			out_counts = ([^]tape.Child_Count)(raw_data(craw))[:len(counts_dyn)]
-			copy(out_counts, counts_dyn[:])
-		}
-		defer if err != nil && !doc_built && raw_data(out_counts) != nil { free(raw_data(out_counts), allocator) }
+			out_counts: []tape.Child_Count
+			if len(counts_dyn) > 0 {
+				craw, cerr := tape.alloc_exact(len(counts_dyn) * size_of(tape.Child_Count), align_of(tape.Child_Count), allocator)
+				if cerr != nil { return {}, cerr }
+				out_counts = ([^]tape.Child_Count)(raw_data(craw))[:len(counts_dyn)]
+				copy(out_counts, counts_dyn[:])
+			}
+			defer if err != nil && !doc_built && raw_data(out_counts) != nil { free(raw_data(out_counts), allocator) }
 
-		exact_src, serr := tape.alloc_exact(max(len(slab), 1), 8, allocator)
-		if serr != nil { return {}, serr }
-		if len(slab) > 0 { copy(exact_src, slab[:]) }
-		owned_src := exact_src[:len(slab)]
+			exact_src, serr := tape.alloc_exact(max(len(slab), 1), 8, allocator)
+			if serr != nil { return {}, serr }
+			if len(slab) > 0 { copy(exact_src, slab[:]) }
+			owned_src := exact_src[:len(slab)]
 
-		flags := tape.Doc_Flags{.Owns_Src}
-		if tolerated { flags += {.Tolerated} }
-		full_doc = {
-			src        = owned_src,
-			nodes      = out_nodes,
-			format     = f,
-			flags      = flags,
-			counts     = out_counts,
-			root_close = u64(len(owned_src)),
-			allocator  = allocator,
-		}
-		doc_built = true
-		if derr := build.builder_dups(&full_doc, opts.dups, nil); derr != nil {
-			return {}, derr
-		}
-		if stats != nil {
-			stats.row_groups_total = len(meta.row_groups)
-			stats.row_groups_read = rgs_read
-			stats.row_groups_skipped = rgs_skipped
-			stats.columns_total = len(tree.nodes[tree.root].children)
-			stats.columns_read = stats.columns_total
-			stats.rows_total = meta.num_rows
-			stats.rows_scanned = rows_scanned
-			stats.rows_returned = i64(rows_returned)
+			flags := tape.Doc_Flags{.Owns_Src}
+			if tolerated { flags += {.Tolerated} }
+			full_doc = {
+				src        = owned_src,
+				nodes      = out_nodes,
+				format     = f,
+				flags      = flags,
+				counts     = out_counts,
+				root_close = u64(len(owned_src)),
+				allocator  = allocator,
+			}
+			doc_built = true
+			if derr := build.builder_dups(&full_doc, opts.dups, nil); derr != nil {
+				return {}, derr
+			}
+			if stats != nil {
+				stats.row_groups_total = len(meta.row_groups)
+				stats.row_groups_read = rgs_read
+				stats.row_groups_skipped = rgs_skipped
+				stats.columns_total = ncols
+				stats.columns_read = cols_read
+				stats.rows_total = meta.num_rows
+				stats.rows_scanned = rows_scanned
+				stats.rows_returned = i64(rows_returned)
+			}
 		}
 	}
 	if demand == nil {
@@ -1454,10 +1596,121 @@ scan_nested :: proc(
 		tape.destroy(&full_doc)
 		return {}, qerr
 	}
-	full_doc.partial = qdoc.partial
-	qdoc.partial = nil
+	if rows_pruned {
+		if perr := attach_nested_pruned_partial(&full_doc, &qdoc, ncols, missing_names[:], tape.read_dups(f, opts.dups), allocator); perr != nil {
+			tape.destroy(&qdoc)
+			tape.destroy(&full_doc)
+			return {}, perr
+		}
+	} else {
+		full_doc.partial = qdoc.partial
+		qdoc.partial = nil
+	}
 	tape.destroy(&qdoc)
 	return full_doc, nil
+}
+
+@(private = "file", require_results)
+attach_nested_pruned_partial :: proc(
+	full_doc: ^tape.Document,
+	qdoc: ^tape.Document,
+	ncols: int,
+	missing_names: []string,
+	dups: tape.Duplicates,
+	allocator: runtime.Allocator,
+) -> tape.Error {
+	pruned_sp := u16(ncols) | tape.CONTAINER_PARTIAL
+	row_count := 0
+	for r_off := tape.Node_Index(1); int(r_off) < len(full_doc.nodes); r_off = tape.node_after(full_doc, r_off) {
+		full_doc.nodes[r_off].spelling = pruned_sp
+		row_count += 1
+	}
+	if len(missing_names) == 0 || row_count == 0 {
+		full_doc.partial = qdoc.partial
+		qdoc.partial = nil
+		return nil
+	}
+
+	old := qdoc.partial
+	paths := max(len(old.starts) - 1, 0) if old != nil else 0
+	old_answers := old.answers if old != nil else nil
+	old_kept := old.kept if old != nil else nil
+	old_missing := old.missing if old != nil else nil
+	old_names := old.names if old != nil else nil
+	use_dups := old.dups if old != nil else dups
+	facts := old.facts if old != nil else true
+
+	if u64(row_count) > u64(max(int)) / u64(len(missing_names)) {
+		return tape.Exceeded{at = 0, kind = .Memory}
+	}
+	add_missing := row_count * len(missing_names)
+	if add_missing > max(int) - len(old_missing) {
+		return tape.Exceeded{at = 0, kind = .Memory}
+	}
+	add_bytes := 0
+	for m in missing_names {
+		if len(m) > max(int) - add_bytes {
+			return tape.Exceeded{at = 0, kind = .Memory}
+		}
+		add_bytes += len(m)
+	}
+	if add_bytes > max(int) - len(old_names) || u64(add_bytes) + u64(len(old_names)) > u64(max(u32)) {
+		return tape.Exceeded{at = 0, kind = .Memory}
+	}
+
+	name_los, nlerr := make([]u32, len(missing_names), allocator)
+	if nlerr != nil { return nlerr }
+	defer delete(name_los, allocator)
+
+	p, perr := tape.partial_block(
+		paths,
+		len(old_answers),
+		len(old_kept),
+		add_missing + len(old_missing),
+		add_bytes + len(old_names),
+		use_dups,
+		allocator,
+	)
+	if perr != nil { return perr }
+	p.facts = facts
+	if old != nil {
+		copy(p.starts, old.starts)
+		copy(p.answers, old_answers)
+		copy(p.kept, old_kept)
+	}
+	nw := 0
+	for m, i in missing_names {
+		name_los[i] = u32(nw)
+		copy(p.names[nw:], m)
+		nw += len(m)
+	}
+	if len(old_names) > 0 {
+		copy(p.names[nw:], old_names)
+	}
+
+	oi := 0
+	mw := 0
+	for r_off := tape.Node_Index(1); int(r_off) < len(full_doc.nodes); r_off = tape.node_after(full_doc, r_off) {
+		for oi < len(old_missing) && old_missing[oi].node < r_off {
+			om := old_missing[oi]
+			p.missing[mw] = {node = om.node, lo = om.lo + u32(nw), n = om.n}
+			mw += 1
+			oi += 1
+		}
+		for m, i in missing_names {
+			p.missing[mw] = {node = r_off, lo = name_los[i], n = u32(len(m))}
+			mw += 1
+		}
+	}
+	for oi < len(old_missing) {
+		om := old_missing[oi]
+		p.missing[mw] = {node = om.node, lo = om.lo + u32(nw), n = om.n}
+		mw += 1
+		oi += 1
+	}
+
+	full_doc.partial = p
+	return nil
 }
 
 @(private, require_results)
