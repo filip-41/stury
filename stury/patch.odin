@@ -21,9 +21,7 @@ Patch_Error :: union {
 	Patch_Fault,
 }
 
-Diff_Patch :: ops_diff.Patch
 diff_to_patch :: ops_diff.diff_to_patch
-destroy_diff_patch :: ops_diff.destroy_patch
 
 // Applies an RFC 6902 JSON Patch atomically over formatted bytes, `Document`s, `ops_diff.Patch_Op` slices,
 // or `query.Value`s on a caller-managed `query.Heap`.

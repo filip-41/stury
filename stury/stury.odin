@@ -8,8 +8,10 @@ import ops_css "stury:lib/ops/css"
 import ops_diff "stury:lib/ops/diff"
 import ops_edit "stury:lib/ops/edit"
 import ops_write "stury:lib/ops/write"
+import "stury:lib/query"
 import schema_check "stury:lib/schema/check"
 import ddl_pkg "stury:lib/schema/ddl"
+import model_pkg "stury:lib/schema/model"
 import "stury:lib/schema/rules"
 import schema_pkg "stury:lib/schema/schema"
 import xsd_pkg "stury:lib/schema/xsd"
@@ -29,7 +31,6 @@ Document :: tape.Document
 Error :: tape.Error
 Write_Error :: ops_write.Error
 Overlay :: ops_edit.Overlay
-Edit_Handle :: ops_edit.Handle
 Edit_Error :: ops_edit.Error
 
 // Universal operations dispatched over `Spec`.
@@ -54,7 +55,6 @@ diff :: proc {
 }
 commit :: engine.edit_commit
 commit_document :: engine.edit_commit_document
-reconcile_edit :: engine.reconcile_edit
 reconcile_edit_document :: engine.reconcile_edit_document
 namespace :: tape.namespace
 
@@ -132,39 +132,35 @@ destroy :: proc {
 	ops_css.destroy_found,
 	destroy_attributes_impl,
 	destroy_diff,
-	destroy_diff_patch,
+	ops_diff.destroy_patch,
 	destroy_commit_result,
 	destroy_check_result,
 	filter_check_result_destroy,
-	destroy_plan_pin,
+	engine.destroy_plan_pin,
 	edit_destroy,
 	schema_destroy,
 	schema_error_destroy,
-	table_meta_destroy,
-	ddl_error_destroy,
-	xsd_meta_destroy,
-	xsd_error_destroy,
+	ddl_pkg.table_meta_destroy,
+	ddl_pkg.error_destroy,
+	xsd_pkg.schema_meta_destroy,
+	xsd_pkg.error_destroy,
 	jq_destroy,
 	jq_run_result_destroy,
 	jsonpath_destroy,
-	destroy_aux_set,
-	hash_index_destroy,
-	migration_plan_destroy,
-	schema_compat_destroy,
-	validator_registry_destroy,
-	schema_validators_destroy,
-	model_registry_destroy,
-	model_error_destroy,
+	engine.destroy_aux_set,
+	query.hash_index_destroy,
+	model_pkg.migration_plan_destroy,
+	model_pkg.schema_compat_destroy,
+	model_pkg.validator_registry_destroy,
+	model_pkg.schema_validators_destroy,
+	model_pkg.registry_destroy,
+	model_pkg.error_destroy,
 	destroy_model_impl,
 }
 destroy_diff :: ops_diff.destroy_result
 Table_Meta :: ddl_pkg.Table_Meta
-table_meta_destroy :: ddl_pkg.table_meta_destroy
-ddl_error_destroy :: ddl_pkg.error_destroy
 Xsd_Meta :: xsd_pkg.Schema_Meta
 Xml_Schema_Meta :: Xsd_Meta
-xsd_meta_destroy :: xsd_pkg.schema_meta_destroy
-xsd_error_destroy :: xsd_pkg.error_destroy
 
 // Compiles JSON Schema text, read as JSON unless `opts.reader` names another format.
 schema_compile :: proc(src: []u8, opts := schema_pkg.Options{}, allocator := context.allocator) -> (^schema_pkg.Compiled, schema_pkg.Error) {

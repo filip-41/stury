@@ -44,10 +44,6 @@ wrap_jq_program :: proc(inner: ^jq.Program, errors: []jq.Compile_Error, allocato
 	return w, errors
 }
 
-// Cross-language query embedding registry (`~jq`, `~sql`, `~jsonpath`, `~css`).
-Embed_Registry :: query.Embed_Registry
-Embed_Host :: query.Embed_Host
-
 // Builds the standard 4-language `query.Embed_Registry` (`~jq`, `~sql`, `~jsonpath`, `~css`).
 embed_registry :: proc "contextless" () -> query.Embed_Registry {
 	reg: query.Embed_Registry
@@ -94,17 +90,6 @@ jq_destroy :: proc(prog: ^Jq_Program) {
 // Native jq and query-heap relational hash-join helpers.
 Join_Index_Mode :: jq.Join_Index_Mode
 
-jq_join_index_build :: proc(
-	h: ^query.Heap,
-	right_collection: query.Value,
-	key_prog: ^Jq_Program,
-	hooks: ^jq.Hooks = nil,
-	globals: []query.Value = nil,
-	steps := 0,
-) -> (idx: query.Hash_Index, status: query.Status) {
-	return jq.join_index_build(h, right_collection, key_prog.prog if key_prog != nil else nil, hooks, globals, steps)
-}
-
 jq_join_lookup_object :: proc(
 	h: ^query.Heap,
 	right_collection: query.Value,
@@ -131,27 +116,12 @@ jq_join_hash_eval :: proc(
 	return jq.join_hash_eval(h, left_collection, right_idx, left_key_prog.prog if left_key_prog != nil else nil, kind, combine, hooks, globals, steps)
 }
 
-Join_Kind :: query.Join_Kind
-Join_Combine :: query.Join_Combine
-Hash_Index :: query.Hash_Index
-hash_index_destroy :: query.hash_index_destroy
-hash_join :: query.hash_join
 hash_join_fields :: query.hash_join_fields
-index_by :: query.index_by
-index_by_field :: query.index_by_field
 
 // Multi-source auxiliary loading and streaming join execution over any format spec.
 Aux_Source :: engine.Aux_Source
-Aux_Kind :: engine.Aux_Kind
-Aux_Member :: engine.Aux_Member
-Aux_Binding :: engine.Aux_Binding
 Aux_Set :: engine.Aux_Set
-Aux_Load_Result :: engine.Aux_Load_Result
-Join_Eval_Doc_Proc :: engine.Join_Eval_Doc_Proc
-Join_Pred_Doc_Proc :: engine.Join_Pred_Doc_Proc
-Join_Exec_Options :: engine.Join_Exec_Options
 load_aux_sources :: engine.load_aux_sources
-destroy_aux_set :: engine.destroy_aux_set
 aux_binding_for :: engine.aux_binding_for
 aux_binding_to_value :: engine.aux_binding_to_value
 aux_binding_hash_index :: engine.aux_binding_hash_index
@@ -1150,11 +1120,8 @@ jq_compile_error_message :: proc(errors: []jq.Compile_Error, allocator := contex
 // Static filter-against-schema checking (jq and RFC 9535 JSONPath over JSON Schema and SQL DDL).
 Filter_Lang :: engine.Filter_Lang
 Filter_Check_Options :: engine.Filter_Check_Options
-Filter_Error_Kind :: engine.Filter_Error_Kind
-Filter_Error :: engine.Filter_Error
 Filter_Check_Result :: engine.Filter_Check_Result
 
-check_filter_paths :: engine.check_filter_paths
 check_filter_error_message :: engine.check_filter_error_message
 filter_check_result_destroy :: engine.filter_check_result_destroy
 
