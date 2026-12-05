@@ -117,6 +117,9 @@ Sentinels: `STURY_NO_BYTE` (`UINT64_MAX`), `STURY_ROOT` (`0`), `STURY_NO_NODE` (
 | `STURY_FORMAT_HTML_FRAGMENT` | `16` | WHATWG HTML5 fragment |
 | `STURY_FORMAT_MSGPACK` | `17` | MessagePack |
 | `STURY_FORMAT_MSGPACK_COMPACT` | `18` | Compact shortest-encoding MessagePack |
+| `STURY_FORMAT_ARROW` | `19` | Apache Arrow IPC File (Feather v2) |
+| `STURY_FORMAT_ARROW_STREAM` | `20` | Apache Arrow IPC Stream |
+| `STURY_FORMAT_PARQUET` | `21` | Apache Parquet |
 | `STURY_FORMAT_UNKNOWN` | `255` | Sentinel returned on failed lookup/detection |
 
 ### Capabilities (`stury_caps_t`)
