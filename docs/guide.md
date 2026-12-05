@@ -208,7 +208,7 @@ For XML documents, `tape.member(r, node, "{urn:ns}local")` also resolves Clark-n
 When you only need a subset of fields from a large document, avoid building the entire tape:
 
 - **`find`**: extracts the first value reached by a single `[]tape.Step` path (`Name`, `Index`, `All`, `Slice`, `Descend`) with minimal or zero allocation.
-- **`scan`**: compiles multiple paths into a `tape.Demand` with per-path `tape.Grain` (`.Whole`, `.Keys`, `.Exists`) and builds a partial `tape.Document` containing only demanded subtrees while validating skipped regions.
+- **`scan`**: compiles multiple paths into a `tape.Demand` with per-path `tape.Grain` (`.Whole`, `.Keys`, `.Exists`) and builds a partial `tape.Document` containing only demanded subtrees while validating skipped regions on row-oriented formats. On columnar formats (`stury:parquet` and `stury:arrow`), a column-pruned `scan` (or projection query) skips unread column chunks without decoding or judging their contents; use `validate` or a full `build` to validate every column.
 
 ```odin
 import "stury:json"
