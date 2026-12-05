@@ -16,7 +16,7 @@ READ_STACK :: 48 * 1024
 validate :: #force_inline proc(src: []u8, spec := Spec.Yaml_1_2, opts := Options{}, allocator := context.allocator) -> tape.Error {
 	hook.probe_stack(READ_STACK)
 	lax := tape.read_lax(opts)
-	switch spec {
+	switch effective_spec(spec, opts) {
 	case .Yaml_1_2:   return validate_as(src, .Yaml_1_2, true, opts, allocator) if lax else validate_as(src, .Yaml_1_2, false, opts, allocator)
 	case .Yaml_Merge: return validate_as(src, .Yaml_Merge, true, opts, allocator) if lax else validate_as(src, .Yaml_Merge, false, opts, allocator)
 	}
@@ -27,7 +27,7 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Yaml_1_2, opts := Options
 build :: #force_inline proc(src: []u8, spec := Spec.Yaml_1_2, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
 	hook.probe_stack(READ_STACK)
 	lax := tape.read_lax(opts)
-	switch spec {
+	switch effective_spec(spec, opts) {
 	case .Yaml_1_2:
 		if lax { return build_as(src, .Yaml_1_2, true, opts, allocator) }
 		return build_as(src, .Yaml_1_2, false, opts, allocator)
@@ -42,7 +42,7 @@ build :: #force_inline proc(src: []u8, spec := Spec.Yaml_1_2, opts := Options{},
 find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Yaml_1_2, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Span_Answer, tape.Error) {
 	hook.probe_stack(READ_STACK)
 	lax := tape.read_lax(opts)
-	switch spec {
+	switch effective_spec(spec, opts) {
 	case .Yaml_1_2:
 		if lax { return find_as(src, path, .Yaml_1_2, true, read, opts, allocator) }
 		return find_as(src, path, .Yaml_1_2, false, read, opts, allocator)
@@ -57,7 +57,7 @@ find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Yaml_1_2, 
 scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Yaml_1_2, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
 	hook.probe_stack(READ_STACK)
 	lax := tape.read_lax(opts)
-	switch spec {
+	switch effective_spec(spec, opts) {
 	case .Yaml_1_2:
 		if lax { return scan_as(src, demand, .Yaml_1_2, true, read, opts, allocator) }
 		return scan_as(src, demand, .Yaml_1_2, false, read, opts, allocator)
@@ -71,6 +71,11 @@ scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Yaml_1_
 walk :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), allocator := context.allocator) -> (root_close: u64, err: tape.Error, tolerated: bool) {
 	#assert(.Walk not_in intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0))
 	if e := tape.options_refused(&FORMATS[S], opts); e != nil { return 0, e, false }
+	when S == .Yaml_1_2 {
+		if dialect_of(opts) == .Yaml_1_1 {
+			return walk(src, .Yaml_Merge, opts, h, regs, on, allocator)
+		}
+	}
 	hook.probe_stack(READ_STACK)
 	ctx := context
 	if opts.pieces != nil {
@@ -85,6 +90,11 @@ walk :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, $on: 
 walk_next :: proc(src: []u8, lo: u64, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), allocator := context.allocator) -> (next_lo: u64, err: tape.Error, found: bool) {
 	#assert(.Walk not_in intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0))
 	if e := tape.options_refused(&FORMATS[S], opts); e != nil { return lo, e, false }
+	when S == .Yaml_1_2 {
+		if dialect_of(opts) == .Yaml_1_1 {
+			return walk_next(src, lo, .Yaml_Merge, opts, h, regs, on, allocator)
+		}
+	}
 	hook.probe_stack(READ_STACK)
 	ctx := context
 	end_pos: u64
@@ -116,10 +126,13 @@ build_as :: #force_no_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Options
 		return walk_text(src, S, LAX, opts, h, regs, a, ctx, build.builder_hook_facts)
 	}
 	has_alias := bytes.index_byte(src, '*') >= 0
+	dated := dialect_of(opts) == .Yaml_1_1
 	if has_alias && (opts.budget.expansion > tape.default_expansion(u64(len(src))) || u64(opts.budget.nodes) > tape.default_expansion(u64(len(src)))) {
-		return spelled_present(build.read_build(src, &FORMATS[S], &RULES, opts, caller, node_bound_expanded, run, build.builder_finish_dups, 4, reserve = false))
+		doc, err := build.read_build(src, &FORMATS[S], &RULES, opts, caller, node_bound_expanded, run, build.builder_finish_dups, 4, reserve = false)
+		return spelled_present(doc, err, dated)
 	}
-	return spelled_present(build.read_build(src, &FORMATS[S], &RULES, opts, caller, node_bound, run, build.builder_finish_dups, 4, reserve = !has_alias))
+	doc, err := build.read_build(src, &FORMATS[S], &RULES, opts, caller, node_bound, run, build.builder_finish_dups, 4, reserve = !has_alias)
+	return spelled_present(doc, err, dated)
 }
 
 @(private)
@@ -128,7 +141,8 @@ scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $S: Spec, $LAX
 	run :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		return walk_text(src, S, LAX, opts, h, regs, a, ctx, build.scanner_key_skip_hook)
 	}
-	return spelled_present(build.read_scan(src, demand, &FORMATS[S], read, opts, caller, nil, node_bound, run))
+	doc, err := build.read_scan(src, demand, &FORMATS[S], read, opts, caller, nil, node_bound, run)
+	return spelled_present(doc, err, dialect_of(opts) == .Yaml_1_1)
 }
 
 @(private)
@@ -137,7 +151,12 @@ find_as :: #force_no_inline proc(src: []u8, path: []tape.Step, $S: Spec, $LAX: b
 	run :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		return walk_text(src, S, LAX, opts, h, regs, a, ctx, build.finder_key_skip_hook)
 	}
-	return build.read_find(src, path, &FORMATS[S], read, opts, caller, respell_number, nil, run)
+	return build.read_find(src, path, &FORMATS[S], read, opts, caller, respell_of(opts), nil, run)
+}
+
+@(private)
+respell_of :: #force_inline proc "contextless" (opts: Options) -> proc "contextless" (src: []u8, lo, hi: u64) -> u16 {
+	return respell_number_11 if dialect_of(opts) == .Yaml_1_1 else respell_number
 }
 
 @(private)
@@ -148,6 +167,20 @@ respell_number :: proc "contextless" (src: []u8, lo, hi: u64) -> u16 {
 	case .Nan:     return u16(Number_Spelling.Nan)
 	case .Hex:     return u16(Number_Spelling.Hex)
 	case .Octal:   return u16(Number_Spelling.Octal)
+	case .Decimal: return u16(Number_Spelling.Plain if strict else Number_Spelling.Decimal)
+	}
+	return 0
+}
+
+@(private)
+respell_number_11 :: proc "contextless" (src: []u8, lo, hi: u64) -> u16 {
+	class, _, _, strict, _, _, _, _ := classify_11_lexical(src[lo:hi])
+	#partial switch class {
+	case .Inf:     return u16(Number_Spelling.Inf)
+	case .Nan:     return u16(Number_Spelling.Nan)
+	case .Hex:     return u16(Number_Spelling.Hex)
+	case .Octal:   return u16(Number_Spelling.Octal)
+	case .Binary:  return u16(Number_Spelling.Binary)
 	case .Decimal: return u16(Number_Spelling.Plain if strict else Number_Spelling.Decimal)
 	}
 	return 0

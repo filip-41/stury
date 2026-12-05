@@ -361,6 +361,124 @@ days_in_month :: #force_inline proc "contextless" (y, m: int) -> int #no_bounds_
 	return int(MONTH_DAYS[m - 1])
 }
 
+// Validates and optionally normalizes a YAML 1.1 timestamp (`YYYY-MM-DD` or
+// `YYYY-M[M]-D[D](T|t|[ \t]+)H[H]:MM:SS(.frac)?([ \t]*(Z|z|[+-]H[H](:MM)?))?`) into canonical RFC 3339
+// (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS[.frac]`, or `YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`).
+// When `dst` is nil, validates without writing and returns `n = 0`.
+@(require_results)
+normalize_yaml_timestamp :: proc "contextless" (dst: []u8, s: string) -> (n: int, has_time, has_offset, ok: bool) #no_bounds_check {
+	parse_uint :: proc "contextless" (s: string, at: ^int, lo, hi: int) -> (val, cnt: int, ok: bool) #no_bounds_check {
+		for at^ < len(s) && cnt < hi && s[at^] >= '0' && s[at^] <= '9' {
+			val = val * 10 + int(s[at^] - '0')
+			at^ += 1
+			cnt += 1
+		}
+		return val, cnt, cnt >= lo
+	}
+	at_byte :: proc "contextless" (s: string, at: ^int, b: u8) -> bool #no_bounds_check {
+		if at^ < len(s) && s[at^] == b { at^ += 1; return true }
+		return false
+	}
+	put2 :: #force_inline proc "contextless" (dst: []u8, at: int, v: int) #no_bounds_check {
+		dst[at] = '0' + u8(v / 10)
+		dst[at + 1] = '0' + u8(v % 10)
+	}
+	at := 0
+	year, _, yok := parse_uint(s, &at, 4, 4)
+	if !yok || !at_byte(s, &at, '-') { return }
+	month, mn, mok := parse_uint(s, &at, 1, 2)
+	if !mok || month < 1 || month > 12 || !at_byte(s, &at, '-') { return }
+	day, dn, dok := parse_uint(s, &at, 1, 2)
+	if !dok || day < 1 || day > days_in_month(year, month) { return }
+	if at == len(s) {
+		if mn != 2 || dn != 2 { return }
+		if dst == nil { return 0, false, false, true }
+		if len(dst) < 10 { return }
+		copy(dst[:10], s[:10])
+		return 10, false, false, true
+	}
+	if !at_byte(s, &at, 'T') && !at_byte(s, &at, 't') {
+		ws := at
+		for at < len(s) && (s[at] == ' ' || s[at] == '\t') { at += 1 }
+		if at == ws { return }
+	}
+	hour, _, hok := parse_uint(s, &at, 1, 2)
+	if !hok || hour > 23 || !at_byte(s, &at, ':') { return }
+	minute, _, miok := parse_uint(s, &at, 2, 2)
+	if !miok || minute > 59 || !at_byte(s, &at, ':') { return }
+	second, _, sok := parse_uint(s, &at, 2, 2)
+	if !sok || second > 60 { return }
+	frac_lo, frac_hi := 0, 0
+	if at_byte(s, &at, '.') {
+		frac_lo = at - 1
+		for at < len(s) && s[at] >= '0' && s[at] <= '9' { at += 1 }
+		if at == frac_lo + 1 { return }
+		frac_hi = at
+	}
+	is_z, neg := false, false
+	oh, om := 0, 0
+	if at == len(s) {
+		if second > 59 { return }
+	} else {
+		for at < len(s) && (s[at] == ' ' || s[at] == '\t') { at += 1 }
+		if at >= len(s) { return }
+		has_offset = true
+		if at_byte(s, &at, 'Z') || at_byte(s, &at, 'z') {
+			is_z = true
+		} else {
+			if at_byte(s, &at, '-') {
+				neg = true
+			} else if !at_byte(s, &at, '+') {
+				return
+			}
+			ohok: bool
+			oh, _, ohok = parse_uint(s, &at, 1, 2)
+			if !ohok || oh > 23 { return }
+			if at_byte(s, &at, ':') {
+				omok: bool
+				om, _, omok = parse_uint(s, &at, 2, 2)
+				if !omok || om > 59 { return }
+			}
+		}
+		if at != len(s) { return }
+		if second == 60 {
+			offset := -(oh * 60 + om) if neg else (oh * 60 + om)
+			utc := hour * 60 + minute - offset
+			if utc != 1439 && utc != -1 { return }
+		}
+	}
+	if dst == nil { return 0, true, has_offset, true }
+	frac_n := frac_hi - frac_lo
+	zone_n := 0 if !has_offset else (1 if is_z else 6)
+	need := 19 + frac_n + zone_n
+	if len(dst) < need { return }
+	dst[0] = s[0]; dst[1] = s[1]; dst[2] = s[2]; dst[3] = s[3]
+	dst[4] = '-'; put2(dst, 5, month)
+	dst[7] = '-'; put2(dst, 8, day)
+	dst[10] = 'T'
+	put2(dst, 11, hour); dst[13] = ':'
+	put2(dst, 14, minute); dst[16] = ':'
+	put2(dst, 17, second)
+	o := 19
+	if frac_n > 0 {
+		copy(dst[o:o + frac_n], s[frac_lo:frac_hi])
+		o += frac_n
+	}
+	if has_offset {
+		if is_z {
+			dst[o] = 'Z'
+			o += 1
+		} else {
+			dst[o] = '-' if neg else '+'
+			put2(dst, o + 1, oh)
+			dst[o + 3] = ':'
+			put2(dst, o + 4, om)
+			o += 6
+		}
+	}
+	return o, true, has_offset, true
+}
+
 // Two ASCII digits as `0..=99`, false if either byte is not a digit.
 @(private = "file", require_results)
 digits2 :: #force_inline proc "contextless" (a, b: u8) -> (int, bool) {

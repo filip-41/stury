@@ -13,7 +13,7 @@ import "stury:lib/ops/edit"
 collect_merge_info :: proc(cx: ^Cx) -> Edit_Error {
 	if cx.doc.format != &FORMATS[.Yaml_Merge] || !bytes.contains(cx.src, transmute([]u8)string("<<")) { return nil }
 	depth := max(u32(tape.DEFAULT_DEPTH), u32(len(cx.doc.nodes) + 64))
-	raw_doc, berr := build(cx.src, .Yaml_1_2, {budget = {depth = depth}, format = cx.yaml_opts}, cx.a)
+	raw_doc, berr := build_as(cx.src, .Yaml_1_2, false, {budget = {depth = depth}, format = cx.yaml_opts}, cx.a)
 	if berr != nil { return nil }
 	defer tape.destroy_document(&raw_doc)
 

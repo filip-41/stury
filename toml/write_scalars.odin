@@ -269,22 +269,36 @@ put_scalar :: proc(t: ^Writing, at: tape.Node_Index) -> bool #no_bounds_check {
 				put_datetime(t, b, dk)
 				return t.w.err == nil
 			}
+			out_b := b
+			norm_buf: [128]u8 = ---
+			valid := false
 			if datetime_starts(b, 0) {
 				end, got, v := scan_datetime(b, 0, true)
-				if v == 0 && end == len(b) && got == dk {
-					if t.has_fact_tags {
-						for f in tape.facts_of(t.w.doc, at) {
-							if f.kind == .Tag_Number {
-								if num, nok := tape.fact_number(t.w.doc, f); nok && num.kind == .Int && i64(num.bits) == -1 {
-									t.tag_num_used += 1
-									break
-								}
+				valid = v == 0 && end == len(b) && got == dk
+			}
+			if !valid {
+				if nn, ht, ho, nok := spell.normalize_yaml_timestamp(norm_buf[:], s); nok {
+					got := tape.Date_Kind.Local_Date if !ht else (.Datetime if ho else .Local_Datetime)
+					if got == dk {
+						out_b = norm_buf[:nn]
+						valid = true
+					}
+				}
+			}
+			if valid {
+				if t.has_fact_tags {
+					for f in tape.facts_of(t.w.doc, at) {
+						if f.kind == .Tag_Number {
+							if num, nok := tape.fact_number(t.w.doc, f); nok && num.kind == .Int && i64(num.bits) == -1 {
+								t.tag_num_used += 1
 							}
+						} else if f.kind == .Tag && is_yaml_timestamp_tag(string(tape.span_bytes(t.w.doc, f.lo, f.n))) {
+							t.tag_used += 1
 						}
 					}
-					put_datetime(t, b, dk)
-					return t.w.err == nil
 				}
+				put_datetime(t, out_b, dk)
+				return t.w.err == nil
 			}
 			t.skipped += {.Tag}
 			return put_string(t, s, tape.style(t.w.doc, at) if t.styled else .None)
@@ -331,6 +345,17 @@ put_number :: proc(t: ^Writing, at: tape.Node_Index) -> bool {
 	}
 	if value.kind == .Float {
 		if f := transmute(f64)value.bits; math.is_nan(f) || math.is_inf(f) {
+			if !t.toml && math.is_inf(f, 0) {
+				if s, ok := write.number_text(&t.w, at, &buf); ok {
+					// A foreign integer whose f64 overflowed to +/-Inf (e.g. >308-digit YAML integer) must be refused
+					// rather than corrupted to `inf`/`-inf`; only float spellings (`1e400`) may write verbatim.
+					if !strings.contains_any(s, ".eE") {
+						return refuse(t, at)
+					}
+					put_str(t, s)
+					return true
+				}
+			}
 			put_str(t, "nan" if math.is_nan(f) else "inf" if f > 0 else "-inf")
 			return true
 		}

@@ -217,7 +217,8 @@ build_pieces :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocat
 	walk :: proc(src: []u8, opts: Options, h: ^build.Builder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		return piece_read(src, S, opts, h, regs, a, ctx, build.builder_hook_facts)
 	}
-	return spelled_present(build.read_build_pieces(src, &FORMATS[S], &RULES, opts, caller, Piece, walk, build.builder_finish_dups, build.builder_finish_dups))
+	doc, err := build.read_build_pieces(src, &FORMATS[S], &RULES, opts, caller, Piece, walk, build.builder_finish_dups, build.builder_finish_dups)
+	return spelled_present(doc, err, dialect_of(opts) == .Yaml_1_1)
 }
 
 @(private)
@@ -225,7 +226,7 @@ find_pieces :: proc(src: []u8, path: []tape.Step, $S: Spec, read: tape.Read_Opti
 	walk :: proc(src: []u8, opts: Options, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		return piece_read(src, S, opts, h, regs, a, ctx, build.finder_key_skip_hook)
 	}
-	return build.read_find_pieces(src, path, &FORMATS[S], read, opts, caller, respell_number, Piece, walk)
+	return build.read_find_pieces(src, path, &FORMATS[S], read, opts, caller, respell_of(opts), Piece, walk)
 }
 
 @(private)
@@ -234,5 +235,6 @@ scan_pieces :: proc(src: []u8, demand: ^tape.Demand, $S: Spec, read: tape.Read_O
 		h.scattered = true
 		return piece_read(src, S, opts, h, regs, a, ctx, build.scanner_key_skip_hook)
 	}
-	return spelled_present(build.read_scan_pieces(src, demand, &FORMATS[S], read, opts, caller, Piece, walk))
+	doc, err := build.read_scan_pieces(src, demand, &FORMATS[S], read, opts, caller, Piece, walk)
+	return spelled_present(doc, err, dialect_of(opts) == .Yaml_1_1)
 }

@@ -52,7 +52,7 @@ Format-neutral algorithms operating strictly over `tape.Document` and `hook` wal
 Each format imports only layers below `lib/query`, keeps no global state, builds freestanding on `wasm32`, and dead-strips cleanly when used directly.
 
 - **[JSON, JSONC, and JSON5 (`json.md`)](json.md)** — tail-call state machine, member-gap predictor, SIMD string/number blocks, parallel seam builds, NDJSON/RFC 7464 records, direct marshal/model dump, and byte-preserving edits.
-- **[YAML 1.2 (`yaml.md`)](yaml.md)** — Core/JSON/Failsafe dialects, `.Yaml_Merge` (`<<`), 64-byte SIMD line/block masks, bounded alias expansion, parallel `---` record chunks, direct marshal/dump, and layout-preserving edits.
+- **[YAML 1.2 & 1.1 (`yaml.md`)](yaml.md)** — Core/JSON/Failsafe/YAML 1.1 dialects, `.Yaml_Merge` (`<<`), 64-byte SIMD line/block masks, bounded alias expansion, parallel `---` record chunks, direct marshal/dump, and layout-preserving edits.
 - **[TOML 1.0 and 1.1 (`toml.md`)](toml.md)** — `Table_Tree` parser, SIMD/SWAR strings, single-pass numbers/dates, direct `typed.marshal_direct`, and section-preserving edits.
 - **[Delimited Text (`dsv.md`)](dsv.md)** — CSV, TSV, and plain delimited SIMD 64-byte scanning, `Tabular_Ext` O(1) lookup, two-phase quote-parity parallel builds/records, direct marshal, and O(edits) cell splicing.
 - **[XML 1.0 (`xml.md`)](xml.md)** — XML 1.0 + Namespaces, internal DTD subsets/entities, sparse namespace scopes, speculative parallel builds, direct marshal, and markup splicing.

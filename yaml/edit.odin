@@ -26,7 +26,7 @@ commit :: proc(
 	yaml_opts := tape.Yaml_Options{},
 ) -> (res: Commit_Result, err: Edit_Error) {
 	if yaml_opts.dialect > max(tape.Yaml_Dialect) { return {}, tape.Bad_Option{"format"} }
-	resolved := edit.resolve_spec(ov, spec, opts, ID) or_return
+	resolved := effective_spec_dialect(edit.resolve_spec(ov, spec, opts, ID) or_return, yaml_opts.dialect)
 	ctx := Yaml_Edit_Ctx{spec = resolved, budget = edit_budget(ov, opts.budget), yaml_opts = yaml_opts}
 	fast, target, fast_res, gerr := edit.commit_guard(ov, as(resolved), opts, true, yaml_edit_validate, &ctx, allocator)
 	if gerr != nil { return {}, gerr }
@@ -118,7 +118,7 @@ commit_document :: proc(
 	yaml_opts := tape.Yaml_Options{},
 ) -> (doc: tape.Document, res: Commit_Result, err: Edit_Error) {
 	if yaml_opts.dialect > max(tape.Yaml_Dialect) { return {}, {}, tape.Bad_Option{"format"} }
-	resolved := edit.resolve_spec(ov, spec, opts, ID) or_return
+	resolved := effective_spec_dialect(edit.resolve_spec(ov, spec, opts, ID) or_return, yaml_opts.dialect)
 	res = commit(ov, resolved, opts, allocator, yaml_opts) or_return
 	doc = edit.splice_commit(ov.base, &res, as(resolved), opts, resolved, build, allocator, {budget = edit_budget(ov, opts.budget), format = yaml_opts}, yaml_opts) or_return
 	return doc, res, nil

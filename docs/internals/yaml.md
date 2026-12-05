@@ -1,8 +1,9 @@
 # YAML 1.2 (`yaml`)
 
 `yaml` implements YAML 1.2 (`.Yaml_1_2`) and YAML 1.2 with `<<` mapping merge keys (`.Yaml_Merge`) on the shared
-`tape`/`hook` interface, with selectable Core (`.Core`), practical JSON (`.Json`), and Failsafe (`.Failsafe`) scalar
-resolution dialects via `tape.Yaml_Options`. It imports only layers below `lib/query`, keeps no global or thread state,
+`tape`/`hook` interface, with selectable Core (`.Core`), practical JSON (`.Json`), Failsafe (`.Failsafe`), and
+YAML 1.1 (`.Yaml_1_1`, with YAML 1.1 booleans, legacy octal, binary, numeric underscores, `.Dates` timestamps, and
+automatic `<<` merge keys) scalar-resolution dialects via `tape.Yaml_Options`. It imports only layers below `lib/query`, keeps no global or thread state,
 builds for freestanding `wasm32` (with `tail-call`), and provides scalar fallbacks whenever `kernel.NO_SIMD` is set.
 
 ## Parsing, Lexing, and Resolution (`parser.odin`, `block.odin`, `flow.odin`, `scalar.odin`, `lines.odin`, `runs.odin`, `props.odin`, `resolve.odin`, `merge.odin`, `keys.odin`)
@@ -28,10 +29,11 @@ allocation.
   `tape.text_style_bits` (`.Plain`, `.Single`, `.Double`, `.Literal`, `.Folded`). Explicit block scalar indentation
   (`1..127`; `0` = auto-detected) packs into `BLOCK_INDENT_MASK` (`bits 6..10` + `14..15`), staying clear of
   `tape.SPELLING_SHARED` (bits `0..4`) and `tape.TEXT_STYLE`. `Number_Spelling` aligns `Hex` (`2 == tape.NUMBER_HEX`),
-  `Octal` (`3 == tape.NUMBER_OCTAL`), skips `4` (`tape.NUMBER_BINARY`), keeps unquoted forms below `tape.NUMBER_TEXT`
+  `Octal` (`3 == tape.NUMBER_OCTAL`), `Binary` (`4 == tape.NUMBER_BINARY`), keeps unquoted forms below `tape.NUMBER_TEXT`
   (`8`), and places quoted/block tagged numbers at `8..15` (`& tape.NUMBER_TEXT != 0`) so `tape.style` reads their text
   style directly. `CAPS` advertises `.Json_Numbers` for `Number_Spelling.Plain` (`0`). Built and scanned documents set
-  `doc.flags += {.Styles}` and `doc.present += {.Style}`.
+  `doc.flags += {.Styles}` and `doc.present += {.Style}` (plus `.Dates` on `.Yaml_1_1` documents carrying plain timestamps,
+  and `.Tag` when `!!timestamp` or other tags are present).
 - **`props.odin`, `merge.odin`, `keys.odin`:** Handles `%YAML`/`%TAG` directives, node tags/anchors, bounded alias
   expansion (`Budget.expansion`) via `Parser.log`, and `.Yaml_Merge` `<<` merge keys using `Key_Table` to suppress
   overridden keys.
@@ -55,9 +57,9 @@ allocation.
 - **`write.odin` & `write_scalars.odin`:** Emits block YAML (when `opts.indent > 0`) or compact flow YAML iteratively
   using a stack-first `Put_Open` frame stack (`OPEN_INLINE = 64`). Checks `len(doc.facts) > 0` for comment/property
   presence, binary-searches `doc.facts` in `holds_inner_fact`, reads styles via `tape.style` and dates via
-  `tape.date_kind`, and preserves safe plain/single/double/literal/folded/hex/octal spellings.
-- **`marshal.odin` & `marshal_fast.odin`:** `marshal` and `marshal_to` emit Core and JSON dialect YAML directly into
-  the output buffer via `typed.marshal_direct` in both block and compact flow styles, using pre-encoded `<name>: `
+  `tape.date_kind`, and preserves safe plain/single/double/literal/folded/hex/octal/binary spellings.
+- **`marshal.odin` & `marshal_fast.odin`:** `marshal` and `marshal_to` emit Core, JSON, and YAML 1.1 dialect YAML directly
+  into the output buffer via `typed.marshal_direct` in both block and compact flow styles, using pre-encoded `<name>: `
   struct keys (`yaml_key`) and single-pass inline scalar formatting (`yaml_put_string_inline`), falling back to
   `token_writer.odin` for `.Failsafe` or non-root `opts.node`.
 - **`model.odin`:** `load` streams tokens directly over `walk_text` through `model.load_stream_raw` with no intermediate

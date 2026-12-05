@@ -27,7 +27,7 @@ writer_start :: proc(w: ^Writer, spec := Spec.Msgpack, opts := Write_Options{}, 
 // Stages a semantic tag (such as `"datetime"`) before a matching scalar token, clearing prior incompatible tags.
 @(require_results)
 tag :: proc(w: ^Writer, name: string) -> Write_Error {
-	w.pending_dt = name == "datetime" || name == "!!timestamp"
+	w.pending_dt = is_datetime_tag_name(name)
 	return nil
 }
 

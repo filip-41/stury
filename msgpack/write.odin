@@ -650,7 +650,7 @@ try_put_tagged_scalar :: proc(out: ^write.Out, w: ^write.Tree, s: write.Step, st
 				continue
 			}
 			name := string(tape.span_bytes(doc, f.lo, f.n))
-			if name == "datetime" || name == "!!timestamp" {
+			if is_datetime_tag_name(name) {
 				is_dt_tag = true
 			} else {
 				unknown += {.Tag}
@@ -672,7 +672,14 @@ try_put_tagged_scalar :: proc(out: ^write.Out, w: ^write.Tree, s: write.Step, st
 	}
 	if (is_dt_tag || is_dt_num) && (t.kind == .String || t.kind == .Plain) {
 		if text, tok := write.text_of(w, s.node); tok {
-			if sec, nsec, ts_ok := spell.date_time_utc(text); ts_ok {
+			sec, nsec, ts_ok := spell.date_time_utc(text)
+			if !ts_ok && is_dt_tag {
+				nbuf: [128]u8 = ---
+				if nn, ht, ho, nok := spell.normalize_yaml_timestamp(nbuf[:], text); nok && ht && ho {
+					sec, nsec, ts_ok = spell.date_time_utc(string(nbuf[:nn]))
+				}
+			}
+			if ts_ok {
 				if epoch_num {
 					unknown += {.Tag_Number}
 				}

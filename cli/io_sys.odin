@@ -267,6 +267,14 @@ detect_path_format :: proc(path: string) -> (sp: engine.Spec, fr: engine.Framing
 	return nil, .Single, false
 }
 
+// Promotes `.Yaml` to `.Yaml_Merge` when `--merge-keys` or `--yaml-schema 1.1` is active.
+promote_yaml_spec :: #force_inline proc "contextless" (o: ^Options, sp: engine.Spec) -> engine.Spec {
+	if (o.merge_keys || (o.yaml_schema_set && o.yaml_schema == .Yaml_1_1)) && sp == engine.spec_of_id(.Yaml) {
+		return engine.spec_of_id(.Yaml_Merge)
+	}
+	return sp
+}
+
 // Resolves input `(spec, framing)` without sniffing invalid JSON as CSV/JSON5.
 detect_file_spec :: proc(o: ^Options, path: string) -> (engine.Spec, engine.Framing) {
 	sp, fr := engine.spec_of_id(.Json), engine.Framing.Single
@@ -280,10 +288,7 @@ detect_file_spec :: proc(o: ^Options, path: string) -> (engine.Spec, engine.Fram
 			sp, fr = dsp, ffr
 		}
 	}
-	if o.merge_keys && sp == engine.spec_of_id(.Yaml) {
-		sp = engine.spec_of_id(.Yaml_Merge)
-	}
-	return sp, fr
+	return promote_yaml_spec(o, sp), fr
 }
 
 // Attaches format-specific read options strictly to matching format families.

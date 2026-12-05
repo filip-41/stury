@@ -289,9 +289,14 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		if !ok { return fmt.aprintf("invalid --xml-arrays %s (expected auto, always, or schema)", val, allocator = a) }
 		o.xml_arrays, o.xml_arrays_set = tape.Xml_Arrays(idx), true
 	case "yaml-schema":
-		idx, ok := choice_idx(val, {"core", "json", "failsafe"})
-		if !ok { return fmt.aprintf("invalid --yaml-schema %s (expected core, json, or failsafe)", val, allocator = a) }
-		o.yaml_schema, o.yaml_schema_set = tape.Yaml_Dialect(idx), true
+		switch val {
+		case "core":           o.yaml_schema = .Core
+		case "json":           o.yaml_schema = .Json
+		case "failsafe":       o.yaml_schema = .Failsafe
+		case "1.1", "yaml1.1": o.yaml_schema = .Yaml_1_1
+		case:                  return fmt.aprintf("invalid --yaml-schema %s (expected core, json, failsafe, or 1.1)", val, allocator = a)
+		}
+		o.yaml_schema_set = true
 	case "redact":
 		if val == "" || val[0] != '/' {
 			return strings.clone("--redact takes an RFC 6901 JSON Pointer starting with /", a)

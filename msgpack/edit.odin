@@ -262,6 +262,11 @@ msgpack_spell_value :: proc(
 	return emit_scalar_node(n, dropped, dst)
 }
 
+@(private)
+is_datetime_tag_name :: proc "contextless" (name: string) -> bool {
+	return name == "datetime" || name == "!!timestamp" || name == "!<tag:yaml.org,2002:timestamp>" || name == "tag:yaml.org,2002:timestamp"
+}
+
 @(private = "file")
 parse_tag_override :: proc(dropped: ^tape.Facts, n: ^edit.Edit_Node) -> (mode: Tag_Edit, ext_type: i8, err: Edit_Error) {
 	has_num, has_tag := false, false
@@ -294,7 +299,7 @@ parse_tag_override :: proc(dropped: ^tape.Facts, n: ^edit.Edit_Node) -> (mode: T
 			return .Keep, 0, edit.refuse(.Fact_No_Place, "MessagePack tag must be a single ext type (-128..127) or datetime", n.base)
 		}
 		v := tag_fo.values[0]
-		if v == "datetime" || v == "!!timestamp" {
+		if is_datetime_tag_name(v) {
 			return .Datetime, -1, nil
 		}
 		parsed, pok := strconv.parse_i64_maybe_prefixed(v)

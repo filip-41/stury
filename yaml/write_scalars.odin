@@ -176,12 +176,16 @@ looks_numeric_11 :: proc "contextless" (s: string) -> bool #no_bounds_check {
 		return at == len(s)
 	}
 	if at == len(s) { return true }
-	if s[at] != '.' { return false }
-	at = digit_run(s, at + 1)
-	if at == len(s) { return true }
-	if s[at] | 0x20 != 'e' || at + 2 >= len(s) || s[at + 1] != '-' && s[at + 1] != '+' { return false }
-	for c in transmute([]u8)s[at + 2:] { if c < '0' || c > '9' { return false } }
-	return true
+	if s[at] == '.' {
+		at = digit_run(s, at + 1)
+		if at == len(s) { return true }
+	}
+	if s[at] | 0x20 != 'e' { return false }
+	at += 1
+	if at < len(s) && (s[at] == '-' || s[at] == '+') { at += 1 }
+	if at >= len(s) || s[at] < '0' || s[at] > '9' { return false }
+	for at < len(s) && s[at] >= '0' && s[at] <= '9' { at += 1 }
+	return at == len(s)
 }
 
 @(private)
@@ -330,9 +334,9 @@ put_block :: proc(out: ^write.Out, s: string, shape: Shape, ind: int) {
 
 @(private)
 plain_direct_body :: #force_inline proc(l: ^Layout, node: tape.Node_Index, flow: bool) -> (span: []u8, ok: bool) #no_bounds_check {
-	if !l.own { return nil, false }
+	if !l.plain_fast { return nil, false }
 	n := l.w.nodes[node]
-	if n.kind != .String || text_style_of(n.spelling) != .Plain || (n.spelling & tape.SPELLING_DECODE != 0) || n.n == 0 { return nil, false }
+	if n.kind != .String || (n.spelling & tape.TEXT_STYLE) != 0 || (n.spelling & tape.SPELLING_DECODE != 0) || n.n == 0 { return nil, false }
 	ascii := (n.spelling & tape.SPELLING_ASCII) != 0
 	if l.opts.ascii && !ascii { return nil, false }
 	s := tape.span_bytes(l.w.doc, n.lo, n.n)
@@ -412,8 +416,8 @@ put_key :: proc(l: ^Layout, key: tape.Node_Index, flow: bool) -> (explicit, ok: 
 			if n.kind == .String && text_style_of(n.spelling) != .Plain { keeps = text_style_of(n.spelling) }
 		} else if n.kind == .Number {
 			keeps = text_style_of(n.spelling) if number_is_quoted(Number_Spelling(n.spelling & tape.NUMBER_KIND)) else .Plain
-		} else if n.kind == .String && text_style_of(n.spelling) == .Plain {
-			if l.dialect == .Failsafe || classify(transmute([]u8)text) == .Text { keeps = .Plain }
+		} else if n.kind == .String && (n.spelling & tape.TEXT_STYLE) == 0 {
+			if l.dialect == .Failsafe || (l.dialect != .Yaml_1_1 && classify(transmute([]u8)text) == .Text) { keeps = .Plain }
 		} else {
 			keeps = text_style_of(n.spelling)
 		}
@@ -477,6 +481,14 @@ kept_style :: proc(l: ^Layout, node: tape.Node_Index) -> tape.Style {
 	return .None
 }
 
+@(private = "file", cold)
+leaf_yaml11_adjust :: #force_no_inline proc "contextless" (text: string, keeps: tape.Style, tagged: bool) -> (tape.Style, bool) {
+	if !tagged && keeps == .Plain && reads_as_other(text) {
+		return .None, false
+	}
+	return keeps, tagged
+}
+
 @(private)
 put_leaf :: proc(l: ^Layout, node: tape.Node_Index, k: tape.Kind, flow, key: bool, ind: int, tagged: bool) -> (ended: bool, ok: bool) {
 	if l.dialect == .Failsafe && k != .String && k != .Plain { return false, refuse(l, node, .No_Spelling) }
@@ -489,7 +501,11 @@ put_leaf :: proc(l: ^Layout, node: tape.Node_Index, k: tape.Kind, flow, key: boo
 		text, tok := write.text_of(&l.w, node)
 		if !tok { return false, false }
 		keeps := kept_style(l, node)
-		shape, valid := shape_of(text, Place{flow = flow, key = key, block = l.pretty && !flow && !key, ascii = l.opts.ascii, keeps = keeps, tagged = tagged})
+		is_tagged := tagged
+		if intrinsics.expect(l.dialect == .Yaml_1_1, false) {
+			keeps, is_tagged = leaf_yaml11_adjust(text, keeps, is_tagged)
+		}
+		shape, valid := shape_of(text, Place{flow = flow, key = key, block = l.pretty && !flow && !key, ascii = l.opts.ascii, keeps = keeps, tagged = is_tagged})
 		if !valid { return false, refuse(l, node, .No_Spelling) }
 		if shape == .Literal || shape == .Folded { put_block(l.out, text, shape, ind if ind > 0 else l.step); return true, true }
 		put_scalar(l.out, text, shape, l.opts.ascii)
@@ -508,12 +524,50 @@ put_leaf :: proc(l: ^Layout, node: tape.Node_Index, k: tape.Kind, flow, key: boo
 	return false, true
 }
 
+@(private = "file", cold)
+verbatim_number_ok :: #force_no_inline proc "contextless" (dialect: tape.Yaml_Dialect, nk: Number_Spelling, span: []u8) -> bool #no_bounds_check {
+	if dialect == .Core {
+		#partial switch nk {
+		case .Inf, .Nan: return true
+		case .Hex:       return len(span) > 2 && span[0] == '0' && span[1] == 'x' && !has_underscore(span)
+		case .Octal:     return len(span) > 2 && span[0] == '0' && span[1] == 'o' && !has_underscore(span)
+		case .Binary:    return false
+		case .Decimal:   return !has_underscore(span)
+		}
+		return false
+	}
+	if dialect == .Yaml_1_1 {
+		#partial switch nk {
+		case .Inf, .Nan, .Hex, .Binary: return true
+		case .Octal:
+			s := span[1:] if len(span) > 0 && (span[0] == '+' || span[0] == '-') else span
+			return len(s) > 1 && s[0] == '0' && s[1] != 'o'
+		case .Decimal:
+			s := span[1:] if len(span) > 0 && (span[0] == '+' || span[0] == '-') else span
+			if len(s) > 1 && s[0] == '0' {
+				for b in s[1:] { if b == '.' || b == 'e' || b == 'E' { return true } }
+				return false
+			}
+			return true
+		}
+		return false
+	}
+	return false
+}
+
 @(private)
 yaml_radix_spec :: proc "contextless" (dialect: tape.Yaml_Dialect, st: tape.Style) -> (prefix: string, base: int, ok: bool) {
-	if dialect != .Core { return "", 0, false }
-	#partial switch st {
-	case .Hex:   return "0x", 16, true
-	case .Octal: return "0o", 8, true
+	if dialect == .Core {
+		#partial switch st {
+		case .Hex:   return "0x", 16, true
+		case .Octal: return "0o", 8, true
+		}
+	} else if dialect == .Yaml_1_1 {
+		#partial switch st {
+		case .Hex:    return "0x", 16, true
+		case .Octal:  return "0", 8, true
+		case .Binary: return "0b", 2, true
+		}
 	}
 	return "", 0, false
 }
@@ -524,15 +578,23 @@ put_number :: proc(l: ^Layout, at: tape.Node_Index, flow: bool, ind: int, tagged
 	n := l.w.nodes[at]
 	if l.own {
 		nk := Number_Spelling(n.spelling & tape.NUMBER_KIND)
-		if (l.dialect == .Core || nk == .Plain) && !number_is_quoted(nk) && !number_is_block(nk) && n.spelling & tape.SPELLING_DECODE == 0 {
+		if (l.fast_core || nk == .Plain) && !number_is_quoted(nk) && !number_is_block(nk) {
 			if span := tape.span_bytes(doc, n.lo, n.n); len(span) > 0 { write.put(l.out, span); return true }
 		}
-		if tagged && (l.dialect == .Core || nk == .Plain) {
-			text := write.text_of(&l.w, at) or_return
-			keeps := text_style_of(n.spelling) if (number_is_quoted(nk) || number_is_block(nk)) else .None
-			if shape, valid := shape_of(text, Place{flow = flow, block = l.pretty && !flow, ascii = l.opts.ascii, keeps = keeps, tagged = true}); valid {
-				if shape == .Literal || shape == .Folded { put_block(l.out, text, shape, ind if ind > 0 else l.step) } else { put_scalar(l.out, text, shape, l.opts.ascii) }
+		if !l.fast_core && !number_is_quoted(nk) && !number_is_block(nk) {
+			if span := tape.span_bytes(doc, n.lo, n.n); len(span) > 0 && verbatim_number_ok(l.dialect, nk, span) {
+				write.put(l.out, span)
 				return true
+			}
+		}
+		if tagged && (l.dialect == .Core || l.dialect == .Yaml_1_1 || nk == .Plain) {
+			text := write.text_of(&l.w, at) or_return
+			if l.fast_core || nk == .Plain || verbatim_number_ok(l.dialect, nk, transmute([]u8)text) {
+				keeps := text_style_of(n.spelling) if (number_is_quoted(nk) || number_is_block(nk)) else .None
+				if shape, valid := shape_of(text, Place{flow = flow, block = l.pretty && !flow, ascii = l.opts.ascii, keeps = keeps, tagged = true}); valid {
+					if shape == .Literal || shape == .Folded { put_block(l.out, text, shape, ind if ind > 0 else l.step) } else { put_scalar(l.out, text, shape, l.opts.ascii) }
+					return true
+				}
 			}
 		}
 	}
@@ -541,6 +603,11 @@ put_number :: proc(l: ^Layout, at: tape.Node_Index, flow: bool, ind: int, tagged
 	if nv.kind == .Float {
 		f := transmute(f64)nv.bits
 		if math.is_nan(f) || math.is_inf(f) {
+			if s, ok := write.number_text(&l.w, at, &buf); ok && tape.is_json_number(transmute([]u8)s) {
+				put_str(l.out, s)
+				return true
+			}
+			if l.w.err != nil { return false }
 			if l.dialect == .Json { return refuse(l, at, .No_Spelling) }
 			put_str(l.out, ".nan" if math.is_nan(f) else ("-.inf" if f < 0 else ".inf"))
 			return true
@@ -561,19 +628,38 @@ put_number :: proc(l: ^Layout, at: tape.Node_Index, flow: bool, ind: int, tagged
 single_quoted_body :: #force_inline proc(l: ^Layout, node: tape.Node_Index) -> (string, bool) {
 	if !l.own || l.opts.ascii { return "", false }
 	n := l.w.nodes[node]
-	if n.kind == .String && text_style_of(n.spelling) == .Single && n.spelling & tape.SPELLING_DECODE == 0 && n.spelling & tape.SPELLING_ASCII != 0 {
+	if n.kind == .String && (n.spelling & tape.TEXT_STYLE) == tape.text_style_bits(.Single) && n.spelling & tape.SPELLING_DECODE == 0 && n.spelling & tape.SPELLING_ASCII != 0 {
 		return string(tape.span_bytes(l.w.doc, n.lo, n.n)), true
 	}
 	return "", false
 }
 
+@(private = "file", cold)
+own_word_v11 :: #force_no_inline proc(l: ^Layout, node: tape.Node_Index, word: string) -> string #no_bounds_check {
+	n := l.w.nodes[node]
+	if (n.spelling & tape.TEXT_STYLE) == 0 && n.spelling & tape.SPELLING_DECODE == 0 {
+		if span := tape.span_bytes(l.w.doc, n.lo, n.n); len(span) > 0 {
+			if l.dialect == .Yaml_1_1 || n.kind == .Null ||
+				(n.kind == .True && (span[0] == 't' || span[0] == 'T')) ||
+				(n.kind == .False && (span[0] == 'f' || span[0] == 'F')) {
+				return string(span)
+			}
+		}
+	}
+	return word
+}
+
 @(private)
-own_word :: proc(l: ^Layout, node: tape.Node_Index, word: string) -> string {
-	if l.own && l.dialect == .Core {
+own_word :: proc(l: ^Layout, node: tape.Node_Index, word: string) -> string #no_bounds_check {
+	if l.fast_core {
 		n := l.w.nodes[node]
-		if text_style_of(n.spelling) == .Plain && n.spelling & tape.SPELLING_DECODE == 0 {
+		if (n.spelling & tape.TEXT_STYLE) == 0 && n.spelling & tape.SPELLING_DECODE == 0 {
 			if span := tape.span_bytes(l.w.doc, n.lo, n.n); len(span) > 0 { return string(span) }
 		}
+		return word
+	}
+	if intrinsics.expect(l.own && (l.dialect == .Core || l.dialect == .Yaml_1_1), false) {
+		return own_word_v11(l, node, word)
 	}
 	return word
 }

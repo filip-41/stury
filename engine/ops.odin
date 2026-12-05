@@ -479,6 +479,9 @@ commit_cross_format :: proc(ov: ^edit.Overlay, base_spec: Spec, has_base: bool, 
 	}
 
 	wopts := ops_write.Options{indent = eff_opts.indent, tab = eff_opts.tab}
+	if _, is_yaml := resolved.(yaml.Spec); is_yaml {
+		wopts.format = yaml_opts
+	}
 	bytes, wdropped, werr := write(src_doc, resolved, wopts, allocator)
 	if werr != nil {
 		return {}, edit.convert_write_error(werr, ops_write.Refused, "target format cannot spell edited document")
@@ -520,7 +523,11 @@ edit_commit_document :: proc(ov: ^edit.Overlay, target: Spec = nil, opts := edit
 		return commit_same_family_document(ov, resolved, eff_opts, allocator, yaml_opts)
 	}
 	res = commit_cross_format(ov, base_spec, has_base, resolved, eff_opts, allocator, yaml_opts) or_return
-	d, berr := build(res.bytes, resolved, {}, allocator)
+	bopts := tape.Options{}
+	if _, is_yaml := resolved.(yaml.Spec); is_yaml {
+		bopts.format = yaml_opts
+	}
+	d, berr := build(res.bytes, resolved, bopts, allocator)
 	if berr != nil {
 		edit.destroy_commit_result(&res)
 		return {}, {}, edit.convert_tape_error(berr)
