@@ -4,7 +4,6 @@ package engine
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:encoding/base64"
 import "core:simd"
 import "stury:json"
 import "stury:lib/base/kernel"
@@ -24,32 +23,6 @@ Dsv_Cell_Flag :: enum u8 {
 
 @(private)
 Dsv_Cell_Flags :: bit_set[Dsv_Cell_Flag; u8]
-
-@(private = "file")
-has_del_byte :: #force_inline proc "contextless" (b: []u8) -> bool #no_bounds_check {
-	n := len(b)
-	p := raw_data(b)
-	i := 0
-	when !kernel.NO_SIMD {
-		for ; i + 16 <= n; i += 16 {
-			if kernel.any_lane16(simd.lanes_eq(kernel.load16(p[i:]), V16(0x7f))) {
-				return true
-			}
-		}
-	}
-	for ; i + 8 <= n; i += 8 {
-		w := intrinsics.unaligned_load((^u64)(p[i:])) ~ 0x7f7f_7f7f_7f7f_7f7f
-		if ((w - 0x0101_0101_0101_0101) & ~w & 0x8080_8080_8080_8080) != 0 {
-			return true
-		}
-	}
-	for ; i < n; i += 1 {
-		if p[i] == 0x7f {
-			return true
-		}
-	}
-	return false
-}
 
 @(private = "file")
 is_toml_format_id :: #force_inline proc "contextless" (id: tape.Format_Id) -> bool {
@@ -78,22 +51,14 @@ append_quoted_raw :: #force_inline proc(buf: ^[dynamic]u8, raw: []u8) -> runtime
 // Decodes a `.String` or `.Plain` node into a stack buffer when small, or reusable `scratch`.
 @(private = "file")
 decode_scalar_text :: proc(doc: ^tape.Document, node: tape.Node_Index, stack_buf: []u8, scratch: ^[dynamic]u8) -> (text: string, ok: bool, aerr: runtime.Allocator_Error) {
-	t := doc.nodes[node]
-	room := tape.text_room(doc, node)
-	if room == 0 && (doc.format == nil || .Binary not_in doc.format.caps) {
-		return string(tape.span_bytes(doc, t.lo, t.n)), true, nil
+	if s, dok := tape.node_text(doc, node, stack_buf); dok {
+		return s, true, nil
 	}
-	need := max(room, int(t.n), 64)
-	if need <= len(stack_buf) {
-		s, dok := tape.node_text(doc, node, stack_buf)
-		return s, dok, nil
+	s, st := tape.decode_text_into(doc, node, scratch)
+	if st == .Out_Of_Memory {
+		return "", false, .Out_Of_Memory
 	}
-	if cap(scratch^) < need {
-		reserve(scratch, need) or_return
-	}
-	resize(scratch, need) or_return
-	s, dok := tape.node_text(doc, node, scratch[:need])
-	return s, dok, nil
+	return s, st == .Ok, nil
 }
 
 @(private = "file")
@@ -358,7 +323,7 @@ append_node_compact_json :: proc(buf: ^[dynamic]u8, doc: ^tape.Document, node: t
 			raw := tape.span_bytes(doc, t.lo, t.n)
 			if doc.format != nil && doc.format.id == tape.FORMAT_ID_JSON {
 				if t.spelling & tape.SPELLING_DECODE == 0 {
-					if intrinsics.expect(!has_del_byte(raw), true) {
+					if intrinsics.expect(kernel.index_byte(raw, 0x7f) < 0, true) {
 						append_quoted_raw(buf, raw) or_return
 						return nil
 					}
@@ -461,17 +426,16 @@ append_node_dsv_cell_slow :: #force_no_inline proc(buf: ^[dynamic]u8, doc: ^tape
 		} else {
 			raw = tape.span_bytes(doc, t.lo, t.n)
 		}
-		enc_len := base64.encoded_len(raw, base64.Encode_Options{})
+		enc_len, rok := spell.base64_room(len(raw))
+		if !rok { return runtime.Allocator_Error.Out_Of_Memory }
 		if enc_len == 0 {
 			return append_dsv_text_cell(buf, "", delim, flags, node)
 		}
 		b64, berr := make([]u8, enc_len, alloc)
 		if berr != nil { return berr }
 		defer delete(b64, alloc)
-		if _, eerr := base64.encode_into_buf(b64, raw, options = base64.Encode_Options{}); eerr != nil {
-			return write.Refused{node = node, why = .No_Spelling}
-		}
-		return append_dsv_text_cell(buf, string(b64), delim, flags, node)
+		encoded := spell.base64_encode(b64, raw)
+		return append_dsv_text_cell(buf, string(encoded), delim, flags, node)
 	}
 	return write.Refused{node = node, why = .Not_A_Table}
 }

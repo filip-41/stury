@@ -1,5 +1,6 @@
 package toml
 
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 // The date-times of a TOML text. A date-time is a `String` token whose span is its text and whose spelling holds
@@ -23,18 +24,6 @@ digits :: proc "contextless" (src: []u8, i, count: int) -> (v: int, ok: bool) #n
 		v = v * 10 + d
 	}
 	return v, true
-}
-
-@(private)
-days_in :: proc "contextless" (year, month: int) -> int {
-	switch month {
-	case 2:
-		leap := year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
-		return 29 if leap else 28
-	case 4, 6, 9, 11:
-		return 30
-	}
-	return 31
 }
 
 // Whether a date-time starts at `i`: four digits and a hyphen, or two digits and a colon.
@@ -119,7 +108,7 @@ scan_datetime :: proc "contextless" (src: []u8, i: int, v11: bool) -> (end: int,
 	}
 	day: int
 	day, ok = digits(src, i + 8, 2)
-	if !ok || day < 1 || day > days_in(year, month) {
+	if !ok || day < 1 || day > spell.days_in_month(year, month) {
 		return i + 8, .None, bad(i + 8, .Bad_Char, .Bad_Datetime)
 	}
 	k := i + 10

@@ -111,28 +111,8 @@ read_node_text :: #force_inline proc(doc: ^tape.Document, at: tape.Node_Index, b
 // Invariant: `t`'s span lies within `doc.src` (or `doc.ext.held`).
 @(private, require_results)
 read_token_text :: #force_inline proc(doc: ^tape.Document, t: tape.Token, buf: []u8, alloc: runtime.Allocator) -> (text: string, owned: []u8, ok: bool) {
-	if s, decoded := tape.node_text(doc, t, buf); decoded {
-		return s, nil, true
-	}
-	return read_token_text_alloc(doc, t, len(buf), alloc)
-}
-
-@(private = "file", cold, require_results)
-read_token_text_alloc :: #force_no_inline proc(doc: ^tape.Document, t: tape.Token, min_room: int, alloc: runtime.Allocator) -> (text: string, owned: []u8, ok: bool) {
-	room := tape.text_room(doc, t)
-	if room <= min_room {
-		return "", nil, false
-	}
-	tmp, err := make([]u8, room, alloc)
-	if err != nil || len(tmp) < room {
-		return "", nil, false
-	}
-	s, decoded := tape.node_text(doc, t, tmp)
-	if !decoded {
-		delete(tmp, alloc)
-		return "", nil, false
-	}
-	return s, tmp, true
+	s, own, st := tape.decode_text(doc, t, buf, alloc)
+	return s, own, st == .Ok
 }
 
 // Looks up member `name` of object `obj` on `side` (optionally requiring semantic key class `kind`). Under

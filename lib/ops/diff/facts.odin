@@ -109,14 +109,6 @@ diff_facts :: proc(d: ^Differ, a, b: tape.Node_Index) -> Error {
 }
 
 @(private = "file", require_results)
-fact_body :: #force_inline proc "contextless" (doc: ^tape.Document, f: tape.Fact) -> string {
-	raw := tape.span_bytes(doc, f.lo, f.n)
-	lead := min(int(tape.fact_lead(f.spelling)), len(raw))
-	tail := min(int(tape.fact_tail(f.spelling)), len(raw) - lead)
-	return string(raw[lead : len(raw) - tail])
-}
-
-@(private = "file", require_results)
 push_fact_text :: #force_inline proc(d: ^Differ, buf: []string, n: ^int, spill: ^[dynamic]string, s: string) -> Error {
 	if len(spill) > 0 {
 		append(spill, s) or_return
@@ -150,7 +142,7 @@ fact_texts :: proc(
 			if f.kind != kind {
 				continue
 			}
-			body := fact_body(doc, f)
+			body := string(tape.fact_body(doc, f))
 			// Strip one delimiter-adjacent space so `/* x */` and `# x` normalize to `"x"`.
 			if tape.fact_lead(f.spelling) > 0 && len(body) > 0 && body[0] == ' ' {
 				body = body[1:]
@@ -184,7 +176,7 @@ fact_texts :: proc(
 	case .Tag:
 		for f in facts {
 			if f.kind == .Tag {
-				push_fact_text(d, buf, &n, &spill, fact_body(doc, f)) or_return
+				push_fact_text(d, buf, &n, &spill, string(tape.fact_body(doc, f))) or_return
 			}
 		}
 		if n == 0 && len(spill) == 0 {
@@ -196,7 +188,7 @@ fact_texts :: proc(
 	case .Anchor:
 		for f in facts {
 			if f.kind == .Anchor {
-				push_fact_text(d, buf, &n, &spill, fact_body(doc, f)) or_return
+				push_fact_text(d, buf, &n, &spill, string(tape.fact_body(doc, f))) or_return
 			}
 		}
 		return spill[:] if len(spill) > 0 else buf[:n], nil

@@ -918,14 +918,6 @@ put_xml_escaped :: #force_no_inline proc(out: ^write.Out, text: string, attr: bo
 }
 
 @(private = "file")
-decode_attr_token :: proc(doc: ^tape.Document, tok: tape.Token, dst: []u8) -> (string, bool) {
-	if !tape.text_decodes(tok) && .Held not_in doc.flags {
-		return string(doc.src[tok.lo:][:tok.n]), true
-	}
-	return tape.node_text(doc, tok, dst)
-}
-
-@(private = "file")
 is_attr_name :: proc "contextless" (s: string) -> bool {
 	if is_name(s) {
 		return true
@@ -967,20 +959,24 @@ put_open_and_attrs_escaped :: #force_no_inline proc(s: ^Writing, attr_buf: ^[dyn
 			continue
 		}
 		kt, vt := tape.attribute(doc, f)
-		nroom := max(tape.text_room(doc, kt), int(kt.n))
-		vroom := max(tape.text_room(doc, vt), int(vt.n))
-		if len(attr_buf^) < nroom + vroom {
-			if aerr := resize(attr_buf, max(nroom + vroom, 256)); aerr != nil {
-				s.w.err = aerr
-				return false
+		name_buf: [64]u8 = ---
+		aname, aname_own, nst := tape.decode_text(doc, kt, name_buf[:], s.w.allocator)
+		if nst != .Ok {
+			if nst == .Out_Of_Memory {
+				s.w.err = .Out_Of_Memory
 			}
+			return false
 		}
-		aname, nok := decode_attr_token(doc, kt, attr_buf[:nroom])
-		aval, vok := decode_attr_token(doc, vt, attr_buf[nroom:])
-		if !nok || !vok {
+		aval, vst := tape.decode_text_into(doc, vt, attr_buf)
+		if vst != .Ok {
+			delete(aname_own, s.w.allocator)
+			if vst == .Out_Of_Memory {
+				s.w.err = .Out_Of_Memory
+			}
 			return false
 		}
 		if !s.xml && !is_attr_name(aname) {
+			delete(aname_own, s.w.allocator)
 			return false
 		}
 		if aname == "xmlns" {
@@ -995,6 +991,7 @@ put_open_and_attrs_escaped :: #force_no_inline proc(s: ^Writing, attr_buf: ^[dyn
 		}
 		write.put_byte(out, ' ')
 		put_str(out, aname)
+		delete(aname_own, s.w.allocator)
 		put_str(out, `="`)
 		if !put_xml_escaped(out, aval, true, '"', ascii) {
 			return false
@@ -1029,28 +1026,11 @@ put_text_escaped :: #force_no_inline proc(s: ^Writing, at: tape.Node_Index, asci
 		write.put(out, transmute([]u8)encoded)
 		return true
 	}
-	text, ok := scalar_text(w, at, &buf)
+	text, ok := write.scalar_text(w, at, &buf)
 	if !ok {
 		return false
 	}
 	return put_xml_escaped(out, text, false, 0, ascii)
-}
-
-// The text of the scalar at `at` as the walk reads it, in `buf` or the walk's scratch. False for a scalar that is not
-// written as text of its own, and with `w.err` set when memory is refused.
-@(private)
-scalar_text :: #force_inline proc(w: ^write.Tree, at: tape.Node_Index, buf: ^[write.NUMBER_ROOM]u8) -> (s: string, ok: bool) {
-	#partial switch w.nodes[at].kind {
-	case .True:
-		return "true", true
-	case .False:
-		return "false", true
-	case .Number:
-		return write.number_text(w, at, buf)
-	case .String, .Plain:
-		return write.text_of(w, at)
-	}
-	return "", false
 }
 
 // Whether node `at` is an XML text node whose source bytes already passed XML validation with no decoding needed, so
@@ -1066,7 +1046,7 @@ is_raw_xml_text :: #force_inline proc "contextless" (s: ^Writing, node: tape.Nod
 @(private)
 put_leaf :: #force_inline proc(s: ^Writing, name: string, at: tape.Node_Index) -> bool #no_bounds_check {
 	buf: [write.NUMBER_ROOM]u8 = ---
-	text, ok := scalar_text(s.w, at, &buf)
+	text, ok := write.scalar_text(s.w, at, &buf)
 	n := len(name)
 	total := 2 * n + len(text) + 5
 	raw := is_raw_xml_text(s, s.w.nodes[at])
@@ -1107,7 +1087,7 @@ put_text :: proc(s: ^Writing, at: tape.Node_Index) -> bool {
 		write.put(out, transmute([]u8)encoded)
 		return true
 	}
-	text, ok := scalar_text(w, at, &buf)
+	text, ok := write.scalar_text(w, at, &buf)
 	if !ok {
 		return false
 	}

@@ -2,6 +2,7 @@ package jq
 
 import "core:math"
 import "core:strings"
+import "stury:lib/base/spell"
 import "stury:lib/query"
 
 @(private, rodata)
@@ -86,29 +87,6 @@ Civil :: struct {
 	year, mon, mday, hour, min, sec, wday, yday: i64,
 }
 
-// Days from 1970-01-01 to year `y`, month `m` 1 to 12, day `d`.
-@(private)
-days_from_civil :: proc "contextless" (y, m, d: i64) -> i64 {
-	y := y - 1 if m <= 2 else y
-	era := math.floor_div(y, 400)
-	yoe := y - era * 400
-	doy := (153 * (m - 3 if m > 2 else m + 9) + 2) / 5 + d - 1
-	return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
-}
-
-// The year, month 1 to 12 and day of the month of `days` since 1970-01-01.
-@(private)
-civil_from_days :: proc "contextless" (days: i64) -> (y, m, d: i64) {
-	z := days + 719468
-	era := math.floor_div(z, 146097)
-	doe := z - era * 146097
-	yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
-	doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
-	mp := (5 * doy + 2) / 153
-	m = mp + 3 if mp < 10 else mp - 9
-	return yoe + era * 400 + (1 if m <= 2 else 0), m, doy - (153 * mp + 2) / 5 + 1
-}
-
 @(private)
 is_leap_year :: proc "contextless" (y: i64) -> bool {
 	return y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
@@ -122,7 +100,7 @@ civil_of_seconds :: proc "contextless" (t: i64) -> (c: Civil, ok: bool) {
 	}
 	days := math.floor_div(t, DAY)
 	rest := t - days * DAY
-	y, m, d := civil_from_days(days)
+	y, m, d := spell.civil_from_days_i64(days)
 	if y - 1900 > i64(max(i32)) || y - 1900 < i64(min(i32)) {
 		return {}, false
 	}
@@ -134,7 +112,7 @@ civil_of_seconds :: proc "contextless" (t: i64) -> (c: Civil, ok: bool) {
 			min = rest / 60 % 60,
 			sec = rest % 60,
 			wday = math.floor_mod(days + 4, 7),
-			yday = days - days_from_civil(y, 1, 1),
+			yday = days - spell.days_from_civil_i64(y, 1, 1),
 		},
 		true
 }
@@ -144,7 +122,7 @@ civil_of_seconds :: proc "contextless" (t: i64) -> (c: Civil, ok: bool) {
 @(private)
 civil_normalize :: proc "contextless" (c: ^Civil) -> (t: i64, ok: bool) {
 	y := c.year + math.floor_div(c.mon, 12)
-	days := days_from_civil(y, math.floor_mod(c.mon, 12) + 1, 1) + c.mday - 1
+	days := spell.days_from_civil_i64(y, math.floor_mod(c.mon, 12) + 1, 1) + c.mday - 1
 	t = days * DAY + c.hour * 3600 + c.min * 60 + c.sec
 	n := civil_of_seconds(t) or_return
 	c^ = n

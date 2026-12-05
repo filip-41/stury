@@ -199,38 +199,6 @@ fact_datetime :: proc(t: ^Writing, at: tape.Node_Index, s: string) -> (dk: tape.
 	return .None, false
 }
 
-// Converts a CBOR Tag 1 epoch number into UTC seconds and nanoseconds (`0..=999_999_999`).
-@(private = "file")
-epoch_to_timestamp :: proc "contextless" (n: spell.Number) -> (sec: i64, nsec: u32, ok: bool) {
-	#partial switch n.kind {
-	case .Int:
-		return i64(n.bits), 0, true
-	case .Uint:
-		if n.bits <= u64(max(i64)) {
-			return i64(n.bits), 0, true
-		}
-		return 0, 0, false
-	case .Float:
-		f := transmute(f64)n.bits
-		if math.is_nan(f) || math.is_inf(f) || f < -62_167_219_201.0 || f > 253_402_300_800.0 {
-			return 0, 0, false
-		}
-		whole := math.floor(f)
-		frac := f - whole
-		ns := i64(math.round(frac * 1e9))
-		s := i64(whole)
-		if ns >= 1_000_000_000 {
-			s += 1
-			ns -= 1_000_000_000
-		} else if ns < 0 {
-			s -= 1
-			ns += 1_000_000_000
-		}
-		return s, u32(ns), true
-	}
-	return 0, 0, false
-}
-
 // Emits a CBOR Tag 1 epoch number as a TOML UTC offset date-time (`YYYY-MM-DDTHH:MM:SS[.frac]Z`).
 @(private = "file")
 put_epoch_datetime :: proc(t: ^Writing, at: tape.Node_Index) -> bool {
@@ -246,7 +214,7 @@ put_epoch_datetime :: proc(t: ^Writing, at: tape.Node_Index) -> bool {
 		if !vok {
 			return false
 		}
-		sec, nsec, eok := epoch_to_timestamp(nv)
+		sec, nsec, eok := spell.epoch_to_sec_nsec(nv)
 		if !eok {
 			return false
 		}

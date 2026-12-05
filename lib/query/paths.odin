@@ -104,7 +104,8 @@ slice_key :: proc(h: ^Heap, key: Value) -> (from, to: Value, status: Status) {
 	return from, to, .Ok
 }
 
-@(private, require_results)
+// Returns an array of all starting indices where array `sub` occurs as a contiguous subarray of array `t`.
+@(require_results)
 places_of :: proc(h: ^Heap, t, sub: Value) -> (res: Value, status: Status) {
 	a := built(h, t) or_return
 	defer release(h, a)

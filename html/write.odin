@@ -7,6 +7,7 @@ import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
 import "stury:lib/base/spell"
+import "stury:lib/core/docbuf"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
@@ -185,16 +186,6 @@ Compare_Facts :: enum u8 {
 	All_Facts,
 }
 
-@(private = "file")
-facts_lower_bound :: proc "contextless" (facts: []tape.Fact, at: tape.Node_Index) -> int #no_bounds_check {
-	lo, hi := 0, len(facts)
-	for lo < hi {
-		mid := lo + (hi - lo) >> 1
-		if facts[mid].node < at { lo = mid + 1 } else { hi = mid }
-	}
-	return lo
-}
-
 @(private)
 same_facts_range :: proc "contextless" (x: ^tape.Document, a: tape.Node_Index, y: ^tape.Document, b: tape.Node_Index, count: tape.Node_Index, attrs_only: bool) -> bool #no_bounds_check {
 	if attrs_only && .Attribute not_in x.present && .Attribute not_in y.present { return true }
@@ -203,8 +194,8 @@ same_facts_range :: proc "contextless" (x: ^tape.Document, a: tape.Node_Index, y
 	fa_has := len(fa) > 0 && fa[0].node < end_a && fa[len(fa) - 1].node >= a
 	fb_has := len(fb) > 0 && fb[0].node < end_b && fb[len(fb) - 1].node >= b
 	if !fa_has && !fb_has { return true }
-	i := facts_lower_bound(fa, a) if fa_has else len(fa)
-	j := facts_lower_bound(fb, b) if fb_has else len(fb)
+	i := docbuf.facts_from(fa, a) if fa_has else len(fa)
+	j := docbuf.facts_from(fb, b) if fb_has else len(fb)
 	for {
 		if attrs_only {
 			for i < len(fa) && fa[i].node < end_a && fa[i].kind != .Attribute { i += 1 }
@@ -331,14 +322,14 @@ same_scalar_buf :: proc(x: ^tape.Document, ia: tape.Node_Index, y: ^tape.Documen
 	sa, ok_a := scalar_temp(x, ia, sa_buf[:])
 	sb, ok_b := scalar_temp(y, ib, sb_buf[:])
 	if !ok_a {
-		room := max(tape.text_room(x, ia), int(na.n), 64)
-		if len(buf_x^) < room && resize(buf_x, room) != nil { return false, true }
-		sa, _ = tape.node_text(x, ia, buf_x[:])
+		st: tape.Text_Decode_Status
+		sa, st = tape.decode_text_into(x, ia, buf_x)
+		if st == .Out_Of_Memory { return false, true }
 	}
 	if !ok_b {
-		room := max(tape.text_room(y, ib), int(nb.n), 64)
-		if len(buf_y^) < room && resize(buf_y, room) != nil { return false, true }
-		sb, _ = tape.node_text(y, ib, buf_y[:])
+		st: tape.Text_Decode_Status
+		sb, st = tape.decode_text_into(y, ib, buf_y)
+		if st == .Out_Of_Memory { return false, true }
 	}
 	return sa == sb, false
 }
@@ -346,10 +337,8 @@ same_scalar_buf :: proc(x: ^tape.Document, ia: tape.Node_Index, y: ^tape.Documen
 @(private)
 scalar_string :: proc(doc: ^tape.Document, at: tape.Node_Index, scratch: ^[dynamic]u8) -> string {
 	if s, ok := scalar_temp(doc, at); ok { return s }
-	room := max(tape.text_room(doc, at), int(doc.nodes[at].n), 64)
-	if len(scratch^) < room && resize(scratch, room) != nil { return "" }
-	s, ok := tape.node_text(doc, at, scratch[:])
-	return s if ok else ""
+	s, st := tape.decode_text_into(doc, at, scratch)
+	return s if st == .Ok else ""
 }
 
 @(private)
@@ -630,7 +619,7 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 		level := parent.level + 1
 		if name_raw == TEXT_KEY {
 			if step.kind == .Open { fail_node(w, step.node); return }
-			text, tok := scalar_text(w, step.node, &buf)
+			text, tok := ops_write.scalar_text(w, step.node, &buf)
 			if !tok { fail_node(w, step.node); return }
 			when FACTS { for f in step.facts { w.dropped += {f.kind} } }
 			if parent.ending == .Text && is_last { text = apply_end_text(s, text) }
@@ -717,7 +706,7 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 
 		if w.nodes[step.node].kind != .Null {
 			if void { fail_node(w, step.node); return }
-			text, tok := scalar_text(w, step.node, &buf)
+			text, tok := ops_write.scalar_text(w, step.node, &buf)
 			if !tok { fail_node(w, step.node); return }
 			if parent.ending == .Chain && is_last && name == "body" { text = apply_end_text(s, text) }
 			if keeps_space_name(name) && strings.has_prefix(text, "\n") { ops_write.put_byte(out, '\n') }
@@ -741,36 +730,19 @@ put_attributes :: proc(s: ^Writing, facts: []tape.Fact, is_foreign: bool) -> boo
 		if f.kind != .Attribute { continue }
 		if s.html && !s.ascii { ops_write.put_byte(out, ' '); ops_write.put(out, tape.span_bytes(doc, f.lo, f.n)); continue }
 		kt, vt := tape.attribute(doc, f)
-		nroom, vroom := max(tape.text_room(doc, kt), int(kt.n)), max(tape.text_room(doc, vt), int(vt.n))
-		if len(s.attr_buf) < nroom + vroom {
-			if aerr := resize(&s.attr_buf, max(nroom + vroom, 256)); aerr != nil { s.w.err = aerr; return false }
-		}
-		aname := decode_token_into(doc, kt, s.attr_buf[:nroom])
-		aval := decode_token_into(doc, vt, s.attr_buf[nroom:])
-		if !s.html && !is_attr_name(aname, is_foreign) { return false }
+		name_buf: [64]u8 = ---
+		aname, aname_own, nst := tape.decode_text(doc, kt, name_buf[:], s.w.allocator)
+		if nst == .Out_Of_Memory { s.w.err = .Out_Of_Memory; return false }
+		aval, vst := tape.decode_text_into(doc, vt, &s.attr_buf)
+		if vst == .Out_Of_Memory { delete(aname_own, s.w.allocator); s.w.err = .Out_Of_Memory; return false }
+		valid_name := s.html || is_attr_name(aname, is_foreign)
+		if !valid_name { delete(aname_own, s.w.allocator); return false }
 		ops_write.put_byte(out, ' '); ops_write.put(out, transmute([]u8)aname); ops_write.put(out, transmute([]u8)string(`="`))
+		delete(aname_own, s.w.allocator)
 		if !put_escaped(out, aval, true, s.ascii) { return false }
 		ops_write.put_byte(out, '"')
 	}
 	return true
-}
-
-@(private)
-decode_token_into :: proc(doc: ^tape.Document, tok: tape.Token, dst: []u8) -> string {
-	if !tape.text_decodes(tok) && .Held not_in doc.flags { return string(doc.src[tok.lo:][:tok.n]) }
-	s, ok := tape.node_text(doc, tok, dst)
-	return s if ok else ""
-}
-
-@(private)
-scalar_text :: #force_inline proc(w: ^ops_write.Tree, at: tape.Node_Index, buf: ^[ops_write.NUMBER_ROOM]u8) -> (string, bool) {
-	#partial switch w.nodes[at].kind {
-	case .True:           return "true", true
-	case .False:          return "false", true
-	case .Number:         return ops_write.number_text(w, at, buf)
-	case .String, .Plain: return ops_write.text_of(w, at)
-	}
-	return "", false
 }
 
 @(private)

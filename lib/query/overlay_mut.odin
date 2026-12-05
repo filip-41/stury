@@ -235,7 +235,7 @@ copy_base_node_facts :: proc(h: ^Heap, ov: ^edit.Overlay, dst: edit.Handle, d: ^
 			if f.kind != ck {
 				continue
 			}
-			body := string(fact_body(doc, f))
+			body := string(tape.fact_body(doc, f))
 			if tape.fact_lead(f.spelling) > 0 && len(body) > 0 && body[0] == ' ' {
 				body = body[1:]
 			}
@@ -271,7 +271,7 @@ copy_base_node_facts :: proc(h: ^Heap, ov: ^edit.Overlay, dst: edit.Handle, d: ^
 				edit.set_tag_number(ov, dst, i64(num.bits)) or_return
 			}
 		case .Tag, .Anchor, .Alias:
-			vals := [1]string{string(fact_body(doc, f))}
+			vals := [1]string{string(tape.fact_body(doc, f))}
 			edit.set_fact(ov, dst, f.kind, vals[:]) or_return
 		}
 	}

@@ -197,11 +197,20 @@ number_text_slow :: #force_no_inline proc(w: ^Tree, doc: ^tape.Document, at: tap
 	return "", false
 }
 
-// Body bytes of comment `f` (between its delimiters) and whether it is a line comment.
-// Invariant: `0 <= open <= max(open, len(span) - close) <= len(span)`.
+// Text spelling of scalar node `at` (booleans as `"true"`/`"false"`, numbers via `number_text`, strings via `text_of`).
 @(require_results)
-comment_body :: proc "contextless" (doc: ^tape.Document, f: tape.Fact) -> (body: []u8, line: bool) #no_bounds_check {
-	span := tape.span_bytes(doc, f.lo, f.n)
-	open, close := min(int(tape.fact_lead(f.spelling)), len(span)), int(tape.fact_tail(f.spelling))
-	return span[open:max(open, len(span) - close)], close == 0
+scalar_text :: #force_inline proc(w: ^Tree, at: tape.Node_Index, buf: ^[NUMBER_ROOM]u8) -> (string, bool) {
+	#partial switch w.nodes[at].kind {
+	case .True:           return "true", true
+	case .False:          return "false", true
+	case .Number:         return number_text(w, at, buf)
+	case .String, .Plain: return text_of(w, at)
+	}
+	return "", false
+}
+
+// Body bytes of comment `f` (between its delimiters) and whether it is a line comment.
+@(require_results)
+comment_body :: proc "contextless" (doc: ^tape.Document, f: tape.Fact) -> (body: []u8, line: bool) {
+	return tape.fact_body(doc, f), tape.fact_tail(f.spelling) == 0
 }

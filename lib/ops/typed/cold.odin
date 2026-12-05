@@ -209,31 +209,8 @@ free_frames :: #force_inline proc(frames: [^]$F, cap_frames: int, allocator: run
 // Doubles the frames the read holds through the read's scratch allocator, false when memory is refused.
 @(private, cold)
 frames_grow :: #force_no_inline proc "contextless" (h: ^Reader) -> bool {
-	if h.room > max(int) / (2 * size_of(Frame)) {
-		return false
-	}
 	context = h.ctx
-	wide := h.room * 2
-	need := wide * size_of(Frame)
-	grown := h.frames != h.home
-	block: []u8
-	err: runtime.Allocator_Error
-	if grown {
-		block, err = runtime.non_zero_mem_resize(h.frames, h.room * size_of(Frame), need, align_of(Frame), h.scratch)
-	} else {
-		block, err = runtime.mem_alloc_non_zeroed(need, align_of(Frame), h.scratch)
-	}
-	if hook.took(err, raw_data(block), need) != nil || len(block) < need {
-		if !grown && raw_data(block) != nil {
-			runtime.mem_free_with_size(raw_data(block), len(block), h.scratch)
-		}
-		return false
-	}
-	if !grown {
-		intrinsics.mem_copy_non_overlapping(raw_data(block), h.frames, h.room * size_of(Frame))
-	}
-	h.frames, h.room = ([^]Frame)(raw_data(block)), wide
-	return true
+	return hook.grow_stack(&h.frames, &h.room, FRAME_ROOM, h.scratch) == nil
 }
 
 // Pushes a container frame initialized with saved outer registers `s` and base pointer `data`. False on OOM.

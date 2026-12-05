@@ -79,76 +79,11 @@ jq_double :: proc(buf: []u8, f: f64) -> string {
 	if f != f {
 		return "null"
 	}
-	x := f
-	if x > max(f64) {
-		x = max(f64)
-	} else if x < -max(f64) {
-		x = -max(f64)
-	}
-	n := 0
-	if x < 0 || x == 0 && transmute(u64)x >> 63 != 0 {
-		buf[0] = '-'
-		n = 1
-		x = -x
-	}
-	if x == 0 {
-		buf[n] = '0'
-		return string(buf[:n + 1])
-	}
-	digits: [17]u8
-	count, point := spell.shortest_digits(x, &digits)
-	if point <= -4 || point > count + 15 {
-		buf[n] = digits[0]
-		n += 1
-		if count > 1 {
-			buf[n] = '.'
-			n += 1
-			copy(buf[n:], digits[1:count])
-			n += count - 1
-		}
-		e := point - 1
-		buf[n] = 'e'
-		buf[n + 1] = '-' if e < 0 else '+'
-		n += 2
-		e = abs(e)
-		if e < 10 {
-			buf[n] = '0'
-			n += 1
-		}
-		tmp: [4]u8
-		k := 0
-		for {
-			tmp[k] = u8('0' + e % 10)
-			k += 1
-			e /= 10
-			if e == 0 {
-				break
-			}
-		}
-		for k > 0 {
-			k -= 1
-			buf[n] = tmp[k]
-			n += 1
-		}
-		return string(buf[:n])
-	}
-	if point <= 0 {
-		buf[n], buf[n + 1] = '0', '.'
-		n += 2
-		for _ in 0 ..< -point {
-			buf[n] = '0'
-			n += 1
-		}
-		copy(buf[n:], digits[:count])
-		return string(buf[:n + count])
-	}
-	for i in 0 ..< max(count, point) {
-		if i == point {
-			buf[n] = '.'
-			n += 1
-		}
-		buf[n] = digits[i] if i < count else '0'
-		n += 1
-	}
-	return string(buf[:n])
+	s, _ := spell.format_f64_layout(clamp(f, -max(f64), max(f64)), buf, {
+		min_plain_point    = -3,
+		max_plain_trailing = 15,
+		min_exp_digits     = 2,
+		keep_neg_zero      = true,
+	})
+	return s
 }

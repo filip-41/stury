@@ -55,27 +55,13 @@ Attr_Focus :: struct {
 	to_attr:    i32,
 }
 
-@(private = "file")
-desc_uses_bytes :: proc "contextless" (d: ^rules.Description) -> bool {
-	for &n in d.nodes {
-		if .Bytes in n.kinds && n.kinds != rules.EVERY_KIND { return true }
-		if n.has_enum {
-			for v in n.enum_of {
-				if rules.value_kind(v) == .Bytes { return true }
-			}
-		}
-		if c, has := n.const_of.?; has && rules.value_kind(c) == .Bytes { return true }
-	}
-	return false
-}
-
 @(private)
 prover_of :: proc(from, to: ^Side, scratch, backing: runtime.Allocator) -> Prover {
 	rs, rerr := regex.scratch_make(backing)
 	return {
 		from          = from,
 		to            = to,
-		has_bytes     = desc_uses_bytes(from.d) || desc_uses_bytes(to.d),
+		has_bytes     = rules.description_uses_bytes(from.d) || rules.description_uses_bytes(to.d),
 		running       = make(map[string]int, 32, scratch),
 		patterns      = make(rules.Programs, 8, scratch),
 		re_scratch    = rs,

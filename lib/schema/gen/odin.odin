@@ -262,7 +262,7 @@ root_spelled :: proc(d: ^rules.Description, format_assert: bool, hint: string, a
 	s = Source {
 		d             = d,
 		format_assert = format_assert,
-		has_bytes     = desc_uses_bytes(d),
+		has_bytes     = rules.description_uses_bytes(d),
 		a             = a,
 		backing       = backing,
 		memory        = memory,
@@ -326,16 +326,6 @@ odin_target :: proc(s: ^Source, i: rules.Node_Index) -> rules.Node_Index {
 	end, _ := rules.ref_end(s.d, i)
 	if end == rules.NONE && i != rules.NONE { odin_refuse(s, "$ref") }
 	return end
-}
-
-@(private)
-desc_uses_bytes :: proc(d: ^rules.Description) -> bool {
-	for n in d.nodes {
-		if .Bytes in n.kinds && n.kinds != rules.EVERY_KIND { return true }
-		if n.has_enum { for v in n.enum_of { if rules.value_kind(v) == .Bytes { return true } } }
-		if c, ok := n.const_of.?; ok && rules.value_kind(c) == .Bytes { return true }
-	}
-	return false
 }
 
 @(private)

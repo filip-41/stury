@@ -497,8 +497,6 @@ collect_object_members :: proc(d: ^Differ, a, b: tape.Node_Index) -> (res: []Obj
 	seen := make(map[string]int, est, d.scratch) or_return
 	typed_seen: ^[Class]map[string]int
 	buf: [256]u8 = ---
-	buf_lo := uintptr(&buf[0])
-	buf_hi := buf_lo + uintptr(len(buf))
 	for side in 0 ..< 2 {
 		c, p := tape.children(d.readers[side], nodes[side], d.scratch) or_return
 		if p != .Found {
@@ -542,11 +540,8 @@ collect_object_members :: proc(d: ^Differ, a, b: tape.Node_Index) -> (res: []Obj
 			} else {
 				// `ks` already slices `owned` (`d.scratch`) or `doc.src`; clone only when decoded into stack `buf`.
 				kept := ks
-				if owned == nil && len(ks) > 0 {
-					ptr := uintptr(raw_data(ks))
-					if ptr >= buf_lo && ptr < buf_hi {
-						kept = strings.clone(ks, d.scratch) or_return
-					}
+				if owned == nil && tape.aliases_buf(ks, buf[:]) {
+					kept = strings.clone(ks, d.scratch) or_return
 				}
 				idx = len(members)
 				m := Object_Member{name = kept, kind = kk}

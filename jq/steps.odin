@@ -72,7 +72,7 @@ apply_step :: proc(m: ^Machine, n: ^Node, t, key, from, to: query.Value) -> (res
 		v, s = query.get(m.h, t, n.value)
 	case .Index:
 		if query.type_of(t) == .Array && query.type_of(key) == .Array {
-			v, s = jq_places_of(m.h, t, key)
+			v, s = query.places_of(m.h, t, key)
 		} else if query.type_of(t) == .Array {
 			k, _ := trunc_index_key(key)
 			v, s = query.get(m.h, t, k)
@@ -414,37 +414,8 @@ v_attribute_step :: proc(m: ^Machine, _: ^Builtin, _: query.Value, args: []query
 	return query.attribute_key(m.h, query.text_of(args[0]))
 }
 
-@(private, require_results)
-jq_places_of :: proc(h: ^query.Heap, t, sub: query.Value) -> (res: query.Value, status: query.Status) {
-	a := query.built(h, t) or_return
-	defer query.release(h, a)
-	b := query.built(h, sub) or_return
-	defer query.release(h, b)
-	xs, ys := query.items_of(a), query.items_of(b)
-	out := query.make_array(h, 0) or_return
-	defer if status != .Ok {
-		query.release(h, out)
-	}
-	if len(ys) == 0 {
-		return out, .Ok
-	}
-	for i in 0 ..= len(xs) - len(ys) {
-		same := true
-		for y, j in ys {
-			if !(query.equal(h, xs[i + j], y) or_return) {
-				same = false
-				break
-			}
-		}
-		if same {
-			query.append_owned(h, &out, query.int_value(i64(i))) or_return
-		}
-	}
-	return out, .Ok
-}
-
 // `getpath` matching jq 1.8.2: validates every step even when the current value is `null`
-// (so `null | getpath([["a"]])` errors instead of returning `null`), and uses `jq_places_of` for array[array].
+// (so `null | getpath([["a"]])` errors instead of returning `null`), and uses `query.places_of` for array[array].
 @(private, require_results)
 jq_get_path :: proc(h: ^query.Heap, v, path: query.Value) -> (res: query.Value, status: query.Status) {
 	if query.type_of(path) != .Array {
@@ -470,7 +441,7 @@ jq_get_path :: proc(h: ^query.Heap, v, path: query.Value) -> (res: query.Value, 
 	for k in ks {
 		next: query.Value
 		if query.type_of(cur) == .Array && query.type_of(k) == .Array {
-			next = jq_places_of(h, cur, k) or_return
+			next = query.places_of(h, cur, k) or_return
 		} else if query.type_of(cur) == .Array {
 			tk, _ := trunc_index_key(k)
 			next = query.get(h, cur, tk) or_return

@@ -115,13 +115,8 @@ stream_mark_seen_hi :: #force_no_inline proc "contextless" (h: ^Stream_Loader, f
 
 @(private, cold)
 stream_frames_grow :: #force_no_inline proc "contextless" (h: ^Stream_Loader) -> bool {
-	context = h.ctx; next_cap := h.room * 2
-	raw, err := runtime.mem_alloc_non_zeroed(next_cap * size_of(Stream_Frame), align_of(Stream_Frame), h.scratch)
-	if err != nil || raw_data(raw) == nil { return false }
-	grown := ([^]Stream_Frame)(raw_data(raw))
-	intrinsics.mem_copy_non_overlapping(grown, h.frames, h.room * size_of(Stream_Frame))
-	if h.frames != h.home { runtime.mem_free_with_size(h.frames, h.room * size_of(Stream_Frame), h.scratch) }
-	h.frames, h.room = grown, next_cap; return true
+	context = h.ctx
+	return hook.grow_stack(&h.frames, &h.room, STREAM_INLINE_FRAMES, h.scratch) == nil
 }
 
 @(private, cold)

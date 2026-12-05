@@ -319,7 +319,7 @@ read_base_node_fact :: proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index, kind: 
 		if kind in doc.present {
 			for f in tape.facts_of(doc, at) {
 				if f.kind == kind {
-					return text_value(h, string(fact_body(doc, f)))
+					return text_value(h, string(tape.fact_body(doc, f)))
 				}
 			}
 		}
@@ -425,14 +425,6 @@ valid_comment_value :: proc(h: ^Heap, v: Value) -> bool {
 	return false
 }
 
-@(private)
-fact_body :: #force_inline proc "contextless" (doc: ^tape.Document, f: tape.Fact) -> []u8 {
-	raw := tape.span_bytes(doc, f.lo, f.n)
-	lead := min(int(tape.fact_lead(f.spelling)), len(raw))
-	tail := min(int(tape.fact_tail(f.spelling)), len(raw) - lead)
-	return raw[lead : len(raw) - tail]
-}
-
 @(private = "file")
 read_fact_array :: proc(
 	h: ^Heap,
@@ -452,7 +444,7 @@ read_fact_array :: proc(
 		if f.kind not_in kinds {
 			continue
 		}
-		body := string(fact_body(doc, f))
+		body := string(tape.fact_body(doc, f))
 		if trim_comment {
 			if tape.fact_lead(f.spelling) > 0 && len(body) > 0 && body[0] == ' ' {
 				body = body[1:]
@@ -491,7 +483,7 @@ read_tag :: proc(h: ^Heap, doc: ^tape.Document, at: tape.Node_Index) -> (res: Va
 				}
 				return NULL, fail_fact_msg(h, "tag number out of range")
 			case .Tag:
-				return text_value(h, string(fact_body(doc, f)))
+				return text_value(h, string(tape.fact_body(doc, f)))
 			}
 		}
 	}

@@ -1,9 +1,7 @@
 package engine
 
 import "base:runtime"
-import "core:mem"
 import "core:slice"
-import "stury:lib/base/regex"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 import "stury:xml"
@@ -22,6 +20,14 @@ Schema_State :: [dynamic]rules.Node_Index
 // Zero `context.temp_allocator`, WASM-clean.
 @(require_results)
 schema_expects_array :: proc(desc: ^rules.Description, path: []string, allocator := context.allocator) -> bool {
+	cache: Regex_Cache
+	regex_cache_init(&cache, allocator)
+	defer regex_cache_destroy(&cache)
+	return schema_expects_array_cached(desc, path, &cache, allocator)
+}
+
+@(private = "file", require_results)
+schema_expects_array_cached :: proc(desc: ^rules.Description, path: []string, cache: ^Regex_Cache, allocator: runtime.Allocator) -> bool {
 	if desc == nil || desc.root < 0 || int(desc.root) >= len(desc.nodes) {
 		return false
 	}
@@ -48,12 +54,6 @@ schema_expects_array :: proc(desc: ^rules.Description, path: []string, allocator
 		return false
 	}
 
-	re_scratch: regex.Scratch
-	has_scratch := false
-	defer if has_scratch {
-		regex.scratch_destroy(&re_scratch)
-	}
-
 	for seg in path {
 		expand_states_for_step(desc, &states, visited, allocator)
 		if len(states) == 0 {
@@ -67,46 +67,11 @@ schema_expects_array :: proc(desc: ^rules.Description, path: []string, allocator
 			if .Object not_in rules.kinds_of(desc, st[:]) {
 				continue
 			}
-			slice.zero(visited)
 			child: Schema_State
 			child.allocator = allocator
-			any_evaluated := false
-
-			for nid in st {
-				if nid < 0 || int(nid) >= node_count {
-					continue
-				}
-				n := &desc.nodes[nid]
-				if n.object < 0 || int(n.object) >= len(desc.objects) {
-					continue
-				}
-				obj := &desc.objects[n.object]
-				local_matched := false
-				for m in obj.members {
-					if !m.only_required && m.name == seg {
-						local_matched, any_evaluated = true, true
-						add_unique_node(&child, visited, m.node, node_count)
-					}
-				}
-				for pat in obj.patterns {
-					if match_schema_pattern(pat.expression, seg, &re_scratch, &has_scratch, allocator) {
-						local_matched, any_evaluated = true, true
-						add_unique_node(&child, visited, pat.node, node_count)
-					}
-				}
-				if !local_matched && obj.additional != rules.NONE {
-					any_evaluated = true
-					add_unique_node(&child, visited, obj.additional, node_count)
-				}
-			}
-			if !any_evaluated {
-				for nid in st {
-					if nid >= 0 && int(nid) < node_count {
-						if up, has_up := desc.nodes[nid].unevaluated_properties.?; has_up && up != rules.NONE {
-							add_unique_node(&child, visited, up, node_count)
-						}
-					}
-				}
+			if resolve_branch_member(desc, st[:], seg, cache, &child, fail_open = false, strict_dependents = false) {
+				delete(child)
+				continue
 			}
 			append_unique_state(&next_states, child)
 		}
@@ -183,12 +148,15 @@ apply_xml_arrays :: proc(
 	}
 	Pred_Ctx :: struct {
 		desc:      ^rules.Description,
+		cache:     Regex_Cache,
 		allocator: runtime.Allocator,
 	}
 	ctx := Pred_Ctx{desc = desc, allocator = allocator}
+	regex_cache_init(&ctx.cache, allocator)
+	defer regex_cache_destroy(&ctx.cache)
 	return xml.normalize_arrays(doc, .Schema, proc(raw: rawptr, path: []string) -> bool {
 		c := (^Pred_Ctx)(raw)
-		return schema_expects_array(c.desc, path, c.allocator)
+		return schema_expects_array_cached(c.desc, path, &c.cache, c.allocator)
 	}, &ctx, allocator)
 }
 
@@ -435,24 +403,4 @@ expand_nodes_flat :: proc(desc: ^rules.Description, nodes: ^[dynamic]rules.Node_
 		if t, has := n.cond.then.?; has { add_unique_node(nodes, visited, t, node_count) }
 		if o, has := n.cond.other.?; has { add_unique_node(nodes, visited, o, node_count) }
 	}
-}
-
-@(private = "file")
-match_schema_pattern :: proc(expr, seg: string, scratch: ^regex.Scratch, has_scratch: ^bool, allocator: runtime.Allocator) -> bool {
-	if !has_scratch^ {
-		scr, serr := regex.scratch_make(allocator)
-		if serr.kind != .None {
-			return false
-		}
-		scratch^, has_scratch^ = scr, true
-	}
-	arena: mem.Dynamic_Arena
-	mem.dynamic_arena_init(&arena, allocator, allocator, block_size = 4096, out_band_size = 1024)
-	defer mem.dynamic_arena_destroy(&arena)
-	re, cerr := regex.compile(expr, .Ecma, {}, mem.dynamic_arena_allocator(&arena), allocator, automaton = false)
-	if cerr.kind != .None {
-		return false
-	}
-	found, serr := regex.search(&re, seg, 0, nil, scratch)
-	return serr.kind == .None && found
 }

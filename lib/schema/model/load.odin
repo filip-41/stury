@@ -165,30 +165,13 @@ emit_leaf_fails :: proc(leaf: ^rules.Leaf, fails: bit_set[rules.Error_Kind; u64]
 	}
 	op_buf: [64]u8 = ---
 	for fk in fails {
-		op, op_heap := "", false
-		#partial switch fk {
-		case .Too_Short: op = fmt_bound(op_buf[:], "at least ", i64(leaf.min_length), " character", true)
-		case .Too_Long:  op = fmt_bound(op_buf[:], "at most ", i64(leaf.max_length), " character", true)
-		case .Too_Few:   op = fmt_bound(op_buf[:], "at least ", i64(leaf.min_members if members else leaf.min_items), " member" if members else " element", true)
-		case .Too_Many:  op = fmt_bound(op_buf[:], "at most ", i64(leaf.max_members if members else leaf.max_items), " member" if members else " element", true)
-		case .Below_Minimum, .Above_Maximum:
-			low := fk == .Below_Minimum; x := leaf.minimum if low else leaf.maximum
-			if x.whole { op = fmt_bound(op_buf[:], ("greater than " if low else "less than ") if x.exclusive else ("at least " if low else "at most "), x.int, "", false) } else { op = rules.operand_text(leaf, fk, members, scratch); op_heap = true }
-		case .Wrong_Kind: op = rules.operand_text(leaf, fk, members, scratch); op_heap = true
-		}
+		op, owned := "", false
+		if !silent { op, owned = rules.operand_text_buf(leaf, fk, members, op_buf[:], scratch) }
 		ok := record_failure(sink, first, oom, allocator, map_rules_kind(fk), at, steps, op, {}, silent, secret)
-		if op_heap && len(op) > 0 { delete(op, scratch) }
+		if owned { delete(op, scratch) }
 		if !ok { return false }
 	}
 	return false
-}
-
-@(private)
-fmt_bound :: proc "contextless" (buf: []u8, pfx: string, v: i64, noun: string, unsigned: bool) -> string #no_bounds_check {
-	pos := len(pfx); copy(buf, pfx)
-	pos += spell.put_u64(raw_data(buf[pos:]), u64(v)) if unsigned else spell.put_i64(raw_data(buf[pos:]), v)
-	if len(noun) > 0 { copy(buf[pos:], noun); pos += len(noun); if v != 1 { buf[pos] = 's'; pos += 1 } }
-	return string(buf[:pos])
 }
 
 @(private)
@@ -679,7 +662,8 @@ parse_int_decimal :: proc(tn: ^Type_Node, text: string, dest: rawptr) -> (small:
 	if rules.decimal_compare(d, rules.decimal_of(lim[0])) < 0 { return nil, .Below_Minimum }
 	if rules.decimal_compare(d, rules.decimal_of(lim[1])) > 0 { return nil, .Above_Maximum }
 	if tn.kind <= .I64 { iv, _ := rules.decimal_i64(d); small = iv; stream_store_int(uintptr(dest), u64(iv), tn.kind) } else {
-		uv := u64(0); if iv, fits := rules.decimal_i64(d); fits && iv >= 0 { uv, small = u64(iv), iv } else { uv = decimal_u64(d) }
+		uv, _ := rules.decimal_u64(d)
+		if uv <= u64(max(i64)) { small = i64(uv) }
 		stream_store_int(uintptr(dest), uv, tn.kind)
 	}
 	return small, .None
@@ -694,8 +678,8 @@ parse_enum_text :: proc(ei: ^Enum_Info, size: int, text: string, dest: rawptr, a
 	if allow_decimal {
 		d := rules.decimal_of(text); if !rules.integral(d) { return .Wrong_Kind }
 		if ei.is_unsigned {
-			if !d.neg && rules.decimal_compare(d, rules.decimal_of("18446744073709551615")) <= 0 {
-				uv := decimal_u64(d); for ev in ei.values { if u64(ev) == uv { store_enum_value(dest, size, i64(uv)); return .None } }
+			if uv, fits := rules.decimal_u64(d); fits {
+				for ev in ei.values { if u64(ev) == uv { store_enum_value(dest, size, i64(uv)); return .None } }
 			}
 		} else if iv, fits := rules.decimal_i64(d); fits {
 			for ev in ei.values { if ev == iv { store_enum_value(dest, size, iv); return .None } }
@@ -733,14 +717,6 @@ decode_map_key :: proc(l: ^Loader, key_tn: ^Type_Node, text: string, dest: rawpt
 	if k == .None { return true }
 	if k == .No_Memory { l.oom = true; return false }
 	return loader_fail(l, k, at, "", {key_tn.type, type_name_short(key_tn.ti)} if (k == .Wrong_Kind && key_tn.kind >= .I8 && key_tn.kind <= .U64) else {})
-}
-
-@(private)
-decimal_u64 :: proc "contextless" (d: rules.Decimal) -> u64 {
-	if d.head == "" || d.neg { return 0 }
-	n := u64(0)
-	for i in 0 ..< int(d.point) { ch := d.head[i] if i < len(d.head) else (d.tail[i - len(d.head)] if i - len(d.head) < len(d.tail) else u8('0')); n = n * 10 + u64(ch - '0') }
-	return n
 }
 
 @(private)

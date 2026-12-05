@@ -81,7 +81,7 @@ rfc3339_text :: proc(h: ^query.Heap, v: query.Value) -> (res: query.Value, statu
 	}
 	days := math.floor_div(secs, DAY)
 	rest := secs - days * DAY
-	y, m, d := civil_from_days(days)
+	y, m, d := spell.civil_from_days_i64(days)
 	// 19 bytes of date and time, the fraction at most as long as `spelled`, and the `Z`.
 	room: [24 + len(spelled)]u8
 	out := strings.builder_from_bytes(room[:])

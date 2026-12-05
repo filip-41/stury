@@ -1,6 +1,7 @@
 package jq
 
 import "core:math"
+import "stury:lib/base/spell"
 import "stury:lib/query"
 
 // strptime in the C locale as glibc reads it.
@@ -112,14 +113,14 @@ finish :: proc(r: ^Reading) {
 			month_day_of_year(c, r.have_mon, r.have_mday)
 			r.have_mon, r.have_mday = true, true
 		}
-		c.wday = math.floor_mod(days_from_civil(c.year, c.mon + 1, c.mday) + 4, 7)
+		c.wday = math.floor_mod(spell.days_from_civil_i64(c.year, c.mon + 1, c.mday) + 4, 7)
 	}
 	if r.want_xday && !r.have_yday {
-		c.yday = days_from_civil(c.year, c.mon + 1, c.mday) - days_from_civil(c.year, 1, 1)
+		c.yday = spell.days_from_civil_i64(c.year, c.mon + 1, c.mday) - spell.days_from_civil_i64(c.year, 1, 1)
 	}
 	if r.week_no >= 0 && r.have_wday {
 		offset := i64(r.week_monday)
-		jan1 := math.floor_mod(days_from_civil(c.year, 1, 1) + 4, 7)
+		jan1 := math.floor_mod(spell.days_from_civil_i64(c.year, 1, 1) + 4, 7)
 		if !r.have_yday {
 			c.yday = (7 - (jan1 - offset)) % 7 + (r.week_no - 1) * 7 + (c.wday - offset + 7) % 7
 		}

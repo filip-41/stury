@@ -80,25 +80,6 @@ Verify_Item :: struct {
 	arr_elems:   []Handle,
 }
 
-@(private)
-ensure_html_parents :: proc(ov: ^Overlay) -> (err: runtime.Allocator_Error) {
-	if ov.parents != nil { return nil }
-	p := make([]tape.Node_Index, len(ov.base.nodes), ov.allocator) or_return
-	defer if err != nil { delete(p, ov.allocator) }
-	slice.fill(p, tape.NO_NODE)
-	Frame :: struct { node, end: tape.Node_Index }
-	st := make([dynamic]Frame, 0, 32, ov.allocator) or_return
-	defer delete(st)
-	for t, i in ov.base.nodes {
-		idx := tape.Node_Index(i)
-		for len(st) > 0 && idx >= st[len(st) - 1].end { _ = pop(&st) }
-		if len(st) > 0 { p[i] = st[len(st) - 1].node }
-		if t.kind >= .Array && t.n > 1 { append(&st, Frame{idx, idx + tape.Node_Index(t.n)}) or_return }
-	}
-	ov.parents = p
-	return nil
-}
-
 @(private = "file")
 Verify_Work_Kind :: enum u8 {
 	Pair,
@@ -602,18 +583,14 @@ verify_edited_attributes :: proc(orig: ^tape.Document, a: tape.Node_Index, cn: ^
 @(private = "file")
 scalar_sc :: proc(doc: ^tape.Document, at: tape.Node_Index, sc: runtime.Allocator) -> string {
 	if s, ok := scalar_temp(doc, at); ok { return s }
-	buf, err := make([]u8, max(tape.text_room(doc, at), int(doc.nodes[at].n), 64), sc)
-	if err != nil { return "" }
-	s, ok := tape.node_text(doc, at, buf)
-	return s if ok else ""
+	s, _, st := tape.decode_text(doc, at, nil, sc)
+	return s if st == .Ok else ""
 }
 
 @(private = "file")
 scalar_tok_sc :: proc(doc: ^tape.Document, tok: tape.Token, sc: runtime.Allocator) -> string {
-	buf, err := make([]u8, max(tape.text_room(doc, tok), int(tok.n), 16), sc)
-	if err != nil { return "" }
-	s, ok := tape.node_text(doc, tok, buf)
-	return s if ok else ""
+	s, _, st := tape.decode_text(doc, tok, nil, sc)
+	return s if st == .Ok else ""
 }
 
 @(private)
@@ -653,10 +630,8 @@ key_name_temp :: proc(doc: ^tape.Document, k: tape.Node_Index, buf: []u8, a: run
 
 @(private)
 scalar_name_of :: proc(doc: ^tape.Document, k: tape.Node_Index, a: runtime.Allocator) -> string {
-	buf, err := make([]u8, max(tape.text_room(doc, k), int(doc.nodes[k].n), 16), a)
-	if err != nil { return strings.clone("div", a) }
-	s, ok := tape.node_text(doc, k, buf)
-	out := strings.clone(s if ok else "div", a)
-	delete(buf, a)
+	s, owned, st := tape.decode_text(doc, k, nil, a)
+	out := strings.clone(s if st == .Ok else "div", a)
+	delete(owned, a)
 	return out
 }

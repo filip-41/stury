@@ -5,6 +5,7 @@ import "core:slice"
 import "core:strings"
 import "stury:lib/base/kernel"
 import "stury:lib/base/regex"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 Error_Kind :: enum u8 {
@@ -193,7 +194,7 @@ leaf_of :: proc(n: ^Node, edge := Rules{}, allocator := context.allocator, progr
 	for v, i in n.enum_of {
 		k := value_kind(v)
 		held += kind_mask(k)
-		st: Read_Status
+		st: tape.Text_Decode_Status
 		if keys[i], st = operand_key(v, k, allocator, scratch); st != .Ok {
 			for s in keys[:i] { delete(s, allocator) }
 			delete(keys, allocator)
@@ -206,13 +207,13 @@ leaf_of :: proc(n: ^Node, edge := Rules{}, allocator := context.allocator, progr
 }
 
 @(private = "file")
-refusal :: proc "contextless" (st: Read_Status, keyword: string) -> (string, runtime.Allocator_Error) {
+refusal :: proc "contextless" (st: tape.Text_Decode_Status, keyword: string) -> (string, runtime.Allocator_Error) {
 	if st == .Out_Of_Memory { return "", .Out_Of_Memory }
 	return keyword, nil
 }
 
 @(private = "file", require_results)
-operand_in :: proc(want: string, k: Value_Kind, operands: []Value, scratch: runtime.Allocator) -> (matched: bool, st: Read_Status) {
+operand_in :: proc(want: string, k: Value_Kind, operands: []Value, scratch: runtime.Allocator) -> (matched: bool, st: tape.Text_Decode_Status) {
 	for v in operands {
 		if vk := value_kind(v); vk == k {
 			other: string
@@ -239,7 +240,7 @@ kept_leaf :: proc(r: Rules, kinds: Kinds, allocator: runtime.Allocator, programs
 	if r.multiple_of != "" {
 		if !valid_decimal_text(r.multiple_of) { return l, "multipleOf", nil }
 		check_d := decimal_of(r.multiple_of)
-		if check_d.head == "" || check_d.neg || !divisor_judged(check_d) { return l, "multipleOf", nil }
+		if check_d.head == "" || check_d.neg || !spell.decimal_divisor_judged(check_d) { return l, "multipleOf", nil }
 		cloned := strings.clone(r.multiple_of, allocator) or_return
 		l.multiple_of = {exact = decimal_of(cloned), set = true}
 		if whole, ok := decimal_i64(l.multiple_of.exact); ok && whole > 0 { l.multiple_of.whole = whole }
@@ -329,6 +330,44 @@ judge_count ::#force_inline proc "contextless" (n, low, high: u64) -> (fails: Fa
 KIND_NAMES := [Kind]string {
 	.Null = "null", .Bool = "boolean", .Integer = "integer", .Number = "number",
 	.String = "string", .Bytes = "bytes", .Array = "array", .Object = "object",
+}
+
+// Formats the expected operand for a leaf failure, writing integer bounds directly into `buf` without allocating
+// when `buf` has enough room (>= 64 bytes). Sets `owned = true` when the result was allocated in `allocator`.
+@(require_results)
+operand_text_buf :: proc(l: ^Leaf, kind: Error_Kind, members: bool, buf: []u8, allocator: runtime.Allocator) -> (text: string, owned: bool) {
+	put_bound :: proc "contextless" (dst: []u8, pfx: string, v: u64, noun: string, signed: bool) -> (string, bool) {
+		if len(dst) < len(pfx) + 21 + len(noun) + 1 { return "", false }
+		pos := copy(dst, pfx)
+		pos += spell.put_i64(raw_data(dst[pos:]), i64(v)) if signed else spell.put_u64(raw_data(dst[pos:]), v)
+		if len(noun) > 0 {
+			pos += copy(dst[pos:], noun)
+			if v != 1 { dst[pos] = 's'; pos += 1 }
+		}
+		return string(dst[:pos]), true
+	}
+	#partial switch kind {
+	case .Too_Short:
+		if s, ok := put_bound(buf, "at least ", l.min_length, " byte" if l.kinds - {.Null} == {.Bytes} else " character", false); ok { return s, false }
+	case .Too_Long:
+		if s, ok := put_bound(buf, "at most ", l.max_length, " byte" if l.kinds - {.Null} == {.Bytes} else " character", false); ok { return s, false }
+	case .Too_Few:
+		if s, ok := put_bound(buf, "at least ", l.min_members if members else l.min_items, " member" if members else " element", false); ok { return s, false }
+	case .Too_Many:
+		if s, ok := put_bound(buf, "at most ", l.max_members if members else l.max_items, " member" if members else " element", false); ok { return s, false }
+	case .Below_Minimum, .Above_Maximum:
+		low := kind == .Below_Minimum
+		x := l.minimum if low else l.maximum
+		if x.whole {
+			pfx := ("greater than " if low else "less than ") if x.exclusive else ("at least " if low else "at most ")
+			if s, ok := put_bound(buf, pfx, u64(x.int), "", true); ok { return s, false }
+		}
+	case .Wrong_Kind:
+	case:
+		return "", false
+	}
+	s := operand_text(l, kind, members, allocator)
+	return s, len(s) > 0
 }
 
 @(require_results)
@@ -508,12 +547,12 @@ key_order :: proc(a, b: string) -> slice.Ordering {
 }
 
 @(private = "file", require_results)
-operand_key :: proc(v: Value, k: Value_Kind, allocator, scratch: runtime.Allocator) -> (string, Read_Status) {
+operand_key :: proc(v: Value, k: Value_Kind, allocator, scratch: runtime.Allocator) -> (string, tape.Text_Decode_Status) {
 	buf: [128]u8 = ---
 	text: string
 	held: []u8
 	owned := false
-	status := Read_Status.Ok
+	status := tape.Text_Decode_Status.Ok
 	#partial switch k {
 	case .String: text, held, status = string_text_ex(v, buf[:], scratch)
 	case .Bytes:

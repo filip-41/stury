@@ -202,12 +202,6 @@ table_key_text :: proc "contextless" (src: []u8, t: tape.Token) -> string {
 bounds :: proc "contextless" (src: []u8, t: tape.Token) -> (u8, u8) { return 0, 0 }
 
 @(private)
-number_value :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
-	num, _ := spell.number_strict(src, t.lo, t.lo + u64(t.n))
-	return num
-}
-
-@(private)
 decode_room_node :: proc "contextless" (src: []u8, t: tape.Node, ext: ^tape.Format_Ext) -> int {
 	if t.role == .Key {
 		if fx := table_key_text(src, t); len(fx) > 0 { return len(fx) }

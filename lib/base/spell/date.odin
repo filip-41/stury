@@ -1,5 +1,7 @@
 package spell
 
+import "base:intrinsics"
+
 // RFC 3339 date and time parsing, validation, and UTC formatting.
 
 @(private = "file")
@@ -164,6 +166,69 @@ put_rfc3339_utc :: proc "contextless" (dst: []u8, nsec: i64) -> (n: int, ok: boo
 	return put_rfc3339_utc_sec(dst, sec, u32(rem))
 }
 
+// Converts an epoch-seconds `Number` into UTC seconds and nanoseconds (`0..=999_999_999`).
+// Floating-point values are accepted only in `[lo, hi)` (defaulting to the RFC 3339 `0000..=9999` window).
+@(require_results)
+epoch_to_sec_nsec :: proc "contextless" (n: Number, lo := f64(MIN_YEAR0_SEC - 1), hi := f64(MAX_YEAR9999_SEC + 1)) -> (sec: i64, nsec: u32, ok: bool) {
+	#partial switch n.kind {
+	case .Int:
+		return i64(n.bits), 0, true
+	case .Uint:
+		if n.bits <= u64(max(i64)) {
+			return i64(n.bits), 0, true
+		}
+		return 0, 0, false
+	case .Float:
+		f := transmute(f64)n.bits
+		if !(f >= lo && f < hi) {
+			return 0, 0, false
+		}
+		s := i64(f)
+		if f < f64(s) {
+			s -= 1
+		}
+		x := (f - f64(s)) * 1e9
+		ns := i64(x)
+		if x - f64(ns) >= 0.5 {
+			ns += 1
+		}
+		if ns >= SECOND_NS {
+			s += 1
+			ns -= SECOND_NS
+		} else if ns < 0 {
+			s -= 1
+			ns += SECOND_NS
+		}
+		return s, u32(ns), true
+	}
+	return 0, 0, false
+}
+
+// Converts an epoch-seconds `Number` into signed UTC nanoseconds since the Unix epoch.
+// Returns `false` for non-finite values or values outside `[min(i64), max(i64)]`.
+@(require_results)
+epoch_to_nsec :: proc "contextless" (n: Number) -> (nsec: i64, ok: bool) {
+	#partial switch n.kind {
+	case .Int:
+		v, past := intrinsics.overflow_mul(i64(n.bits), SECOND_NS)
+		return v, !past
+	case .Uint:
+		if n.bits > u64(max(i64)) {
+			return 0, false
+		}
+		v, past := intrinsics.overflow_mul(i64(n.bits), SECOND_NS)
+		return v, !past
+	case .Float:
+		// Written so NaN fails it, and judged on the product, which may round up to 2^63, the float of `max(i64)`.
+		v := transmute(f64)n.bits * 1e9
+		if !(abs(v) < f64(max(i64))) {
+			return 0, false
+		}
+		return i64(v), true
+	}
+	return 0, false
+}
+
 // Parses an RFC 3339 `full-date` from `s[:10]`. Caller proves `len(s) >= 10`.
 @(private = "file", require_results)
 parse_full_date :: #force_inline proc "contextless" (s: string) -> (y, m, d: int, ok: bool) #no_bounds_check {
@@ -288,7 +353,7 @@ parse_date_time :: #force_inline proc "contextless" (s: string, $ALLOW_SPACE: bo
 }
 
 // Days in proleptic Gregorian month `m` of `y`. Caller proves `m` is in `1..=12`.
-@(private = "file", require_results)
+@(require_results)
 days_in_month :: #force_inline proc "contextless" (y, m: int) -> int #no_bounds_check {
 	if m == 2 {
 		return 29 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) else 28
@@ -339,4 +404,27 @@ civil_from_days0 :: #force_inline proc "contextless" (days0: u32) -> (year, mont
 	d := doy - (153 * mp + 2) / 5 + 1
 	m := mp + 3 if mp < 10 else mp - 9
 	return y - (399 if m <= 2 else 400), m, d
+}
+
+// Days since 1970-01-01 in the proleptic Gregorian calendar for signed `i64` years (`m` in `1..=12`).
+@(require_results)
+days_from_civil_i64 :: proc "contextless" (y, m, d: i64) -> i64 {
+	yy := y - 1 if m <= 2 else y
+	era := (yy if yy >= 0 else yy - 399) / 400
+	yoe := yy - era * 400
+	doy := (153 * (m - 3 if m > 2 else m + 9) + 2) / 5 + d - 1
+	return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+// Proleptic Gregorian `(year, month 1..=12, day)` from signed `days` since 1970-01-01.
+@(require_results)
+civil_from_days_i64 :: proc "contextless" (days: i64) -> (y, m, d: i64) {
+	z := days + 719468
+	era := (z if z >= 0 else z - 146096) / 146097
+	doe := z - era * 146097
+	yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+	doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+	mp := (5 * doy + 2) / 153
+	m = mp + 3 if mp < 10 else mp - 9
+	return yoe + era * 400 + (1 if m <= 2 else 0), m, doy - (153 * mp + 2) / 5 + 1
 }
