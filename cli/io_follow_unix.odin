@@ -123,3 +123,21 @@ follow_is_named_fifo :: proc(path: string, f: ^os.File) -> bool {
 	}
 	return posix.S_ISFIFO(st.st_mode) && st.st_nlink > 0
 }
+
+@(private)
+stdin_is_null_device :: proc(f: ^os.File) -> bool {
+	if f == nil {
+		return false
+	}
+	fst, nst: posix.stat_t
+	if posix.fstat(posix.FD(os.fd(f)), &fst) != .OK {
+		return false
+	}
+	if !posix.S_ISCHR(fst.st_mode) {
+		return false
+	}
+	if posix.stat("/dev/null", &nst) != .OK {
+		return false
+	}
+	return (fst.st_dev == nst.st_dev && fst.st_ino == nst.st_ino) || (posix.S_ISCHR(nst.st_mode) && fst.st_rdev == nst.st_rdev)
+}

@@ -482,7 +482,7 @@ print_diff_changes :: proc(osink: ^Out_Stream, doc_a, doc_b: ^tape.Document, cha
 	return true
 }
 
-@(private = "file")
+@(private)
 write_json_escaped_string :: proc(sb: ^strings.Builder, s: string) {
 	hex := "0123456789abcdef"
 	strings.write_byte(sb, '"')

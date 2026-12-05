@@ -41,12 +41,18 @@ Glob :: struct {
 	anchored: bool,
 }
 
+Walk_Filter_Hit :: struct {
+	path:       string,
+	filter_idx: int,
+}
+
 Walk_Result :: struct {
-	files:      [dynamic]string,
-	unlisted:   map[string]os.Error,
-	walked:     bool, // true when any directory was walked or `--files-from` was used
-	walked_dir: bool, // true when any directory argument was walked (controls `--each` hint)
-	alloc:      runtime.Allocator,
+	files:        [dynamic]string,
+	filter_files: [dynamic]Walk_Filter_Hit,
+	unlisted:     map[string]os.Error,
+	walked:       bool, // true when any directory was walked or `--files-from` was used
+	walked_dir:   bool, // true when any directory argument was walked (controls `--each` hint)
+	alloc:        runtime.Allocator,
 }
 
 @(private = "file", rodata)
@@ -66,21 +72,26 @@ Ignore_File :: struct {
 
 @(private = "file")
 Walker :: struct {
-	globs:        []Glob,
-	includes:     bool,
-	has_from:     bool,
-	from_spec:    engine.Spec,
-	from_framing: engine.Framing,
-	seq:          bool,
-	in_place:     bool,
-	use_ignore:   bool,
-	ignore_case:  bool,
-	in_work_tree: bool,
-	above:        string, // walk root relative to git work tree root (owned when non-empty)
-	ignores:      [dynamic]Ignore_Rule,
-	ignore_files: [dynamic]Ignore_File,
-	out:          ^Walk_Result,
-	alloc:        runtime.Allocator,
+	globs:         []Glob,
+	includes:      bool,
+	has_from:      bool,
+	from_spec:     engine.Spec,
+	from_framing:  engine.Framing,
+	seq:           bool,
+	in_place:      bool,
+	use_ignore:    bool,
+	ignore_case:   bool,
+	in_work_tree:  bool,
+	above:         string, // walk root relative to git work tree root (owned when non-empty)
+	cfg:           ^Project_Config,
+	use_cfg_excl:  bool,
+	collect_fltrs: bool,
+	in_cfg_root:   bool,
+	cfg_above:     string, // walk root relative to cfg.root_dir (owned when non-empty)
+	ignores:       [dynamic]Ignore_Rule,
+	ignore_files:  [dynamic]Ignore_File,
+	out:           ^Walk_Result,
+	alloc:         runtime.Allocator,
 }
 
 walk_result_destroy :: proc(wr: ^Walk_Result) {
@@ -90,7 +101,11 @@ walk_result_destroy :: proc(wr: ^Walk_Result) {
 	for p in wr.files {
 		delete(p, wr.alloc)
 	}
+	for fh in wr.filter_files {
+		delete(fh.path, wr.alloc)
+	}
 	delete(wr.files)
+	delete(wr.filter_files)
 	delete(wr.unlisted)
 	wr^ = {}
 }
@@ -367,7 +382,9 @@ resolve_input_files :: proc(
 		}
 	}
 
-	wr^ = walk_paths(named[:], o.globs[:], o.has_from, o.from_spec, o.from_framing, !o.no_ignore, alloc, o.seq, o.in_place)
+	is_check := o.command == .Check || (o.command == .Schema && o.schema_verb == .Check)
+	use_cfg_excl := .No_Ignore not_in o.cli_set
+	wr^ = walk_paths(named[:], o.globs[:], o.has_from, o.from_spec, o.from_framing, !o.no_ignore, alloc, o.seq, o.in_place, o.project_config, use_cfg_excl, is_check)
 	if has_list {
 		wr.walked = true
 	}
@@ -387,26 +404,34 @@ walk_paths :: proc(
 	alloc: runtime.Allocator,
 	seq := false,
 	in_place := false,
+	cfg: ^Project_Config = nil,
+	use_cfg_excl := true,
+	collect_filters := false,
 ) -> (wr: Walk_Result) {
 	wr = {
-		files    = make([dynamic]string, 0, len(named), alloc),
-		unlisted = make(map[string]os.Error, 0, alloc),
-		alloc    = alloc,
-	}
-	w := Walker{
-		globs        = globs,
-		includes     = has_positive_glob(globs),
-		has_from     = has_from,
-		from_spec    = from_spec,
-		from_framing = from_framing,
-		seq          = seq,
-		in_place     = in_place,
-		use_ignore   = use_ignore,
-		ignore_case  = DEFAULT_IGNORE_CASE,
-		ignores      = make([dynamic]Ignore_Rule, alloc),
-		ignore_files = make([dynamic]Ignore_File, alloc),
-		out          = &wr,
+		files        = make([dynamic]string, 0, len(named), alloc),
+		filter_files = make([dynamic]Walk_Filter_Hit, 0, 0, alloc),
+		unlisted     = make(map[string]os.Error, 0, alloc),
 		alloc        = alloc,
+	}
+	has_cfg := cfg != nil && cfg.loaded
+	w := Walker{
+		globs         = globs,
+		includes      = has_positive_glob(globs),
+		has_from      = has_from,
+		from_spec     = from_spec,
+		from_framing  = from_framing,
+		seq           = seq,
+		in_place      = in_place,
+		use_ignore    = use_ignore,
+		ignore_case   = DEFAULT_IGNORE_CASE,
+		cfg           = cfg if has_cfg else nil,
+		use_cfg_excl  = use_cfg_excl,
+		collect_fltrs = collect_filters && has_cfg && len(cfg.filters) > 0,
+		ignores       = make([dynamic]Ignore_Rule, alloc),
+		ignore_files  = make([dynamic]Ignore_File, alloc),
+		out           = &wr,
+		alloc         = alloc,
 	}
 	defer {
 		pop_ignores(&w, 0, 0)
@@ -414,6 +439,9 @@ walk_paths :: proc(
 		delete(w.ignore_files)
 		if w.above != "" {
 			delete(w.above, alloc)
+		}
+		if w.cfg_above != "" {
+			delete(w.cfg_above, alloc)
 		}
 	}
 
@@ -427,6 +455,25 @@ walk_paths :: proc(
 				delete(w.above, alloc)
 				w.above = ""
 			}
+			w.in_cfg_root = false
+			if w.cfg_above != "" {
+				delete(w.cfg_above, alloc)
+				w.cfg_above = ""
+			}
+			if w.cfg != nil {
+				if crel, outside, rok := config_path_rel(w.cfg, path, alloc); rok {
+					if !outside {
+						w.in_cfg_root = true
+						if crel != "." {
+							w.cfg_above = crel
+						} else {
+							delete(crel, alloc)
+						}
+					} else {
+						delete(crel, alloc)
+					}
+				}
+			}
 			skipped := open_work_tree(&w, path) if w.use_ignore else false
 			if !skipped {
 				walk_dir(&w, path, "", 0)
@@ -436,8 +483,19 @@ walk_paths :: proc(
 				delete(w.above, alloc)
 				w.above = ""
 			}
+			if w.cfg_above != "" {
+				delete(w.cfg_above, alloc)
+				w.cfg_above = ""
+			}
 			w.in_work_tree = false
+			w.in_cfg_root = false
 		} else {
+			if w.collect_fltrs && path != "-" {
+				if fidx, matched := walk_match_named_filter(w.cfg, path, alloc); matched {
+					append(&wr.filter_files, Walk_Filter_Hit{path = strings.clone(path, alloc), filter_idx = fidx})
+					continue
+				}
+			}
 			append(&wr.files, strings.clone(path, alloc))
 		}
 	}
@@ -583,6 +641,14 @@ walk_dir :: proc(w: ^Walker, dir, rel: string, depth: int) {
 			if last_negated(w.globs, sub, true, DEFAULT_IGNORE_CASE) {
 				continue
 			}
+			if w.in_cfg_root && w.use_cfg_excl && w.cfg != nil && len(w.cfg.files.exclude) > 0 {
+				cfg_sub, cfg_owned := join_rel(w.cfg_above, sub, w.alloc)
+				is_ex := cfg_dir_excluded(w.cfg.files.exclude, cfg_sub)
+				if cfg_owned { delete(cfg_sub, w.alloc) }
+				if is_ex {
+					continue
+				}
+			}
 			if depth >= MAX_WALK_DEPTH {
 				continue
 			}
@@ -600,7 +666,31 @@ walk_dir :: proc(w: ^Walker, dir, rel: string, depth: int) {
 					continue
 				}
 			}
-			if !walk_reads(w, sub, e.name) {
+			cfg_sub := ""
+			cfg_owned := false
+			if w.in_cfg_root {
+				cfg_sub, cfg_owned = join_rel(w.cfg_above, sub, w.alloc)
+			}
+			defer if cfg_owned { delete(cfg_sub, w.alloc) }
+			if w.in_cfg_root && w.use_cfg_excl && w.cfg != nil && len(w.cfg.files.exclude) > 0 {
+				if cfg_file_excluded(w.cfg.files.exclude, cfg_sub) {
+					continue
+				}
+			}
+			if w.collect_fltrs && w.in_cfg_root && w.cfg != nil {
+				_, _, is_rule_fmt := config_rule_format_for_rel(w.cfg, cfg_sub)
+				_, _, is_data_fmt := detect_path_format(e.name)
+				if !is_rule_fmt && !is_data_fmt && !last_negated(w.globs, sub, false, DEFAULT_IGNORE_CASE) && (!w.includes || walk_cli_globs_allow(w.globs, sub)) {
+					if fidx, matched := walk_match_filter_rel(w.cfg, cfg_sub); matched {
+						append(&w.out.filter_files, Walk_Filter_Hit{
+							path       = strings.concatenate({dir, sep, e.name}, w.alloc),
+							filter_idx = fidx,
+						})
+						continue
+					}
+				}
+			}
+			if !walk_reads(w, sub, e.name, cfg_sub) {
 				continue
 			}
 			append(&w.out.files, strings.concatenate({dir, sep, e.name}, w.alloc))
@@ -640,7 +730,7 @@ walk_before :: proc(a, b: Walk_Dir_Entry) -> bool {
 	return after(a, n) < after(b, n)
 }
 
-@(private = "file")
+@(private)
 glob_matches_dir_ancestor :: proc(g: Glob, rel: string, ignore_case: bool) -> bool {
 	for i := 0; i < len(rel); i += 1 {
 		if rel[i] == '/' && glob_matches(g, rel[:i], true, ignore_case) {
@@ -651,7 +741,100 @@ glob_matches_dir_ancestor :: proc(g: Glob, rel: string, ignore_case: bool) -> bo
 }
 
 @(private = "file")
-walk_reads :: proc(w: ^Walker, rel, name: string) -> bool {
+cfg_dir_excluded :: proc(excludes: []Glob, cfg_rel: string) -> bool {
+	for g in excludes {
+		if g.negated { return false }
+	}
+	for g in excludes {
+		if glob_matches(g, cfg_rel, true, DEFAULT_IGNORE_CASE) {
+			return true
+		}
+		if strings.has_suffix(g.pattern, "/**") {
+			prefix := g.pattern[:len(g.pattern) - 3]
+			pg := Glob{pattern = prefix, anchored = g.anchored}
+			if glob_matches(pg, cfg_rel, true, DEFAULT_IGNORE_CASE) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file")
+cfg_file_excluded :: proc(excludes: []Glob, cfg_rel: string) -> bool {
+	#reverse for g in excludes {
+		if glob_matches(g, cfg_rel, false, DEFAULT_IGNORE_CASE) || (g.dir_only && glob_matches_dir_ancestor(g, cfg_rel, DEFAULT_IGNORE_CASE)) {
+			return !g.negated
+		}
+	}
+	return false
+}
+
+@(private = "file")
+cfg_file_included :: proc(includes: []Glob, cfg_rel: string) -> bool {
+	for g in includes {
+		if g.negated { continue }
+		if glob_matches(g, cfg_rel, false, DEFAULT_IGNORE_CASE) || (g.dir_only && glob_matches_dir_ancestor(g, cfg_rel, DEFAULT_IGNORE_CASE)) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+walk_cli_globs_allow :: proc(globs: []Glob, rel: string) -> bool {
+	#reverse for g in globs {
+		if glob_matches(g, rel, false, DEFAULT_IGNORE_CASE) {
+			return !g.negated
+		}
+		if g.dir_only && !g.negated && glob_matches_dir_ancestor(g, rel, DEFAULT_IGNORE_CASE) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+walk_match_filter_rel :: proc(cfg: ^Project_Config, cfg_rel: string) -> (idx: int, ok: bool) {
+	if cfg == nil || !cfg.loaded || cfg_rel == "" { return -1, false }
+	#reverse for &fl, fi in cfg.filters {
+		matched := false
+		for g in fl.files {
+			if glob_matches(g, cfg_rel, false, DEFAULT_IGNORE_CASE) || (g.dir_only && glob_matches_dir_ancestor(g, cfg_rel, DEFAULT_IGNORE_CASE)) {
+				matched = true
+				break
+			}
+		}
+		if !matched { continue }
+		excluded := false
+		for g in fl.exclude {
+			if glob_matches(g, cfg_rel, false, DEFAULT_IGNORE_CASE) || (g.dir_only && glob_matches_dir_ancestor(g, cfg_rel, DEFAULT_IGNORE_CASE)) {
+				excluded = true
+				break
+			}
+		}
+		if !excluded {
+			return fi, true
+		}
+	}
+	return -1, false
+}
+
+@(private = "file")
+walk_match_named_filter :: proc(cfg: ^Project_Config, path: string, alloc: runtime.Allocator) -> (idx: int, ok: bool) {
+	if cfg == nil || !cfg.loaded || len(cfg.filters) == 0 { return -1, false }
+	// If path is already a recognized data format or bound by a rule's format, treat it as data.
+	if _, _, is_data := detect_path_format(path); is_data { return -1, false }
+	if _, _, is_rule_fmt := config_rule_format_for_path(cfg, path, alloc); is_rule_fmt { return -1, false }
+	rel, outside, rok := config_path_rel(cfg, path, alloc)
+	if !rok { return -1, false }
+	defer delete(rel, alloc)
+	if outside && !cfg.explicit { return -1, false }
+	return walk_match_filter_rel(cfg, rel)
+}
+
+@(private = "file")
+walk_reads :: proc(w: ^Walker, rel, name, cfg_rel: string) -> bool {
 	dir_matched := false
 	#reverse for g in w.globs {
 		if glob_matches(g, rel, false, DEFAULT_IGNORE_CASE) {
@@ -665,11 +848,24 @@ walk_reads :: proc(w: ^Walker, rel, name: string) -> bool {
 	if w.includes && !dir_matched {
 		return false
 	}
+	if !w.includes && w.in_cfg_root && w.cfg != nil && len(w.cfg.files.include) > 0 {
+		if !cfg_file_included(w.cfg.files.include, cfg_rel) {
+			return false
+		}
+	}
 	_, comp := engine.strip_compression_suffix(name)
 	if comp != .None && (w.in_place || comp != .Gzip) {
 		return false
 	}
-	sp, fr, ok := detect_path_format(name)
+	sp: engine.Spec
+	fr: engine.Framing
+	ok := false
+	if w.in_cfg_root && w.cfg != nil {
+		sp, fr, ok = config_rule_format_for_rel(w.cfg, cfg_rel)
+	}
+	if !ok {
+		sp, fr, ok = detect_path_format(name)
+	}
 	if !ok {
 		return false
 	}

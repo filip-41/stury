@@ -551,7 +551,7 @@ prepare_worker_doc :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.R
 	cur_w.h.tainted = false
 	query.clear_error(&cur_w.h)
 	reset_worker_errs(cur_w)
-	if doc != nil && len(doc.nodes) > 0 && sh.o.xml_arrays == .Schema && sh.xml_schema_desc != nil && doc.format != nil && doc.format.options == .Xml {
+	if doc != nil && len(doc.nodes) > 0 && sh.xml_schema_desc != nil && doc.format != nil && doc.format.options == .Xml {
 		if nerr := engine.apply_xml_arrays(doc, .Schema, sh.xml_schema_desc, cur_w.alloc); nerr != nil {
 			cur_w.err_msg = strings.clone("XML array normalization failed", cur_w.alloc)
 			return cur_w, acquired, .Failed

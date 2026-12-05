@@ -248,10 +248,9 @@ baseline_load_opts :: proc(
 	allow_missing := o.baseline_file == ""
 	b, existed, ok = baseline_load(bl_path, allow_missing, stderr_w, alloc)
 	if !ok { return {}, "", existed, true, false }
-	bd, berr := baseline_root_dir(bl_path, alloc)
-	if berr != nil {
+	bd, bd_ok := resolve_report_base_dir(o, bl_path, stderr_w, alloc)
+	if !bd_ok {
 		baseline_destroy(&b)
-		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
 		return {}, "", existed, true, false
 	}
 	return b, bd, existed, true, true
