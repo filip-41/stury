@@ -1532,3 +1532,215 @@ test_refused_repeat_is_named_at_the_root :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// Streaming `check` (with and without sink, `arm_errors`, and `.Walks_Alone`) and `check_document` agree on
+// repeated-key inputs across `.Last`, `.First`, `.All`, and `.Refuse`, including shared-`$ref` `if`/`then`/`else`
+// branches, nested factored objects, and `minProperties`.
+@(test)
+test_repeated_key_dups_parity_across_stream_and_doc :: proc(t: ^testing.T) {
+	util.deadline(t)
+	// Shared `$ref` under `then/if/$ref`, `then/else/$ref`, and `else/$ref`, plus a nested factored object.
+	sch_nested :: `{"root":0,"uri":"",
+"nodes":[
+{"k":"o","cond":[4,6,11],"object":3,"resource":0},
+{"k":"o","object":0,"resource":0},
+{"k":"i","resource":0},
+{"k":"b","resource":0},
+{"k":"nbifsao","object":1,"resource":0},
+{"k":"nbifsao","const":true,"resource":0},
+{"k":"nbifsao","cond":[7,9,10],"resource":0},
+{"k":"nbifsao","object":2,"resource":0},
+{"k":"nbifsao","const":1,"resource":0},
+{"k":"nbifsao","ref":1,"resource":0},
+{"k":"nbifsao","ref":1,"resource":0},
+{"k":"nbifsao","ref":1,"resource":0},
+{"k":"o","cond":[13,15,17],"resource":0},
+{"k":"nbifsao","object":4,"resource":0},
+{"k":"nbifsao","const":1,"resource":0},
+{"k":"nbifsao","object":5,"resource":0},
+{"k":"i","resource":0},
+{"k":"nbifsao","object":6,"resource":0},
+{"k":"s","resource":0}],
+"arrays":[],
+"objects":[
+{"additional":-1,"keys":-1,"members":[{"name":"val","node":2,"required":true},{"name":"sub","node":12}]},
+{"additional":-1,"keys":-1,"members":[{"name":"go","node":5,"required":true}]},
+{"additional":-1,"keys":-1,"members":[{"name":"mode","node":8,"required":true}]},
+{"additional":-1,"keys":-1,"members":[{"name":"go","node":3}]},
+{"additional":-1,"keys":-1,"members":[{"name":"k","node":14,"required":true}]},
+{"additional":-1,"keys":-1,"members":[{"name":"x","node":16,"required":true}]},
+{"additional":-1,"keys":-1,"members":[{"name":"x","node":18,"required":true}]}],
+"anchors":[],"names":[[1,"shared"]],"bases":[]}`
+
+	// Shared `$ref` directly on `then/if/$ref`, `then/else/$ref`, and `else/$ref`.
+	sch_if_else :: `{"root":0,"uri":"",
+"nodes":[
+{"k":"o","cond":[3,5,9],"resource":0},
+{"k":"o","object":0,"resource":0},
+{"k":"i","resource":0},
+{"k":"nbifsao","object":1,"resource":0},
+{"k":"nbifsao","const":true,"resource":0},
+{"k":"nbifsao","cond":[6,7,8],"resource":0},
+{"k":"nbifsao","ref":1,"resource":0},
+{"k":"nbifsao","object":2,"resource":0},
+{"k":"nbifsao","ref":1,"resource":0},
+{"k":"nbifsao","ref":1,"resource":0},
+{"k":"nbifsao","const":1,"resource":0}],
+"arrays":[],
+"objects":[
+{"additional":-1,"keys":-1,"members":[{"name":"val","node":2,"required":true}]},
+{"additional":-1,"keys":-1,"members":[{"name":"go","node":4,"required":true}]},
+{"additional":-1,"keys":-1,"members":[{"name":"ok","node":10,"required":true}]}],
+"anchors":[],"names":[[1,"shared"]],"bases":[]}`
+
+	// Plain `minProperties: 2` object.
+	sch_min :: `{"root":0,"uri":"",
+"nodes":[{"k":"o","object":0,"min_members":2,"resource":0},{"k":"i","resource":0}],
+"arrays":[],
+"objects":[{"additional":-1,"keys":-1,"members":[{"name":"a","node":1}]}],
+"anchors":[],"names":[],"bases":[]}`
+
+	Case :: struct {
+		plan:   ^check.Plan,
+		inputs: []string,
+	}
+	p1 := mock.ir_compile(t, sch_nested); defer check.plan_destroy(&p1)
+	p2 := mock.ir_compile(t, sch_if_else); defer check.plan_destroy(&p2)
+	p3 := mock.ir_compile(t, sch_min); defer check.plan_destroy(&p3)
+
+	no_alone := mock.FMT
+	no_alone.caps -= {.Walks_Alone}
+
+	cases := [?]Case{
+		{&p1, {
+			`{"go":true,"mo\u0064e":2,"mode":1,"val":"bad"}`,
+			`{"go":false,"go":true,"mode":1,"val":"bad"}`,
+			`{"go":true,"mode":1,"val":1,"sub":{"k":2,"k":1,"x":"bad"}}`,
+			`{"go":true,"mode":1,"val":"bad","val":1,"sub":{"k":1,"x":"bad","x":1}}`,
+		}},
+		{&p2, {
+			`{"go":true,"val":"bad","val":1,"ok":2}`,
+			`{"go":true,"val":1,"val":"bad","ok":1}`,
+			`{"go":false,"go":true,"val":"bad"}`,
+		}},
+		{&p3, {
+			`{"a":1,"a":2}`,
+			`{"a":"bad","a":1,"b":2}`,
+		}},
+	}
+	for c in cases {
+		for input in c.inputs {
+			for dups in ([?]tape.Duplicates{.Last, .First, .All}) {
+				doc, derr := mock.build_text(input, &mock.FMT, {dups = dups})
+				testing.expectf(t, derr == nil, "build %s (%v): %v", input, dups, derr)
+				defer tape.destroy(&doc)
+				for arm_errors in ([?]bool{false, true}) {
+					opts := check.Options{dups = dups, arm_errors = arm_errors}
+					s_doc: check.Sink
+					check.sink_init(&s_doc)
+					defer check.sink_destroy(&s_doc)
+					r_doc := check.check_document(&doc, c.plan, opts, &s_doc)
+					defer check.result_destroy(&r_doc)
+
+					for f in ([?]^tape.Format{&mock.FMT, &no_alone}) {
+						s_str: check.Sink
+						check.sink_init(&s_str)
+						defer check.sink_destroy(&s_str)
+						r_str := mock.check_text(input, c.plan, f, opts, &s_str)
+						defer check.result_destroy(&r_str)
+						r_ns := mock.check_text(input, c.plan, f, opts)
+						defer check.result_destroy(&r_ns)
+
+						testing.expectf(t, r_str.valid == r_doc.valid && r_ns.valid == r_doc.valid, "%s dups=%v arm=%v: stream=%v nosink=%v doc=%v", input, dups, arm_errors, r_str.valid, r_ns.valid, r_doc.valid)
+						defer free_all(context.temp_allocator)
+						expect_entries_equal(t, s_str.entries[:], s_doc.entries[:], fmt.tprintf("%s dups=%v arm=%v", input, dups, arm_errors), compare_at = true)
+					}
+				}
+			}
+			// `.Refuse` refuses every repeated-key input and records `.Duplicate_Key` at root.
+			s_ref: check.Sink
+			check.sink_init(&s_ref)
+			defer check.sink_destroy(&s_ref)
+			r_ref := mock.check_text(input, c.plan, &mock.FMT, {dups = .Refuse}, &s_ref)
+			defer check.result_destroy(&r_ref)
+			has_dup := false
+			for e in s_ref.entries {
+				if e.kind == .Duplicate_Key && e.instance_location == "" && e.keyword_location == "/duplicateKey" {
+					has_dup = true
+				}
+			}
+			testing.expectf(t, !r_ref.valid && has_dup, "%s .Refuse: valid=%v entries=%v", input, r_ref.valid, s_ref.entries[:])
+		}
+	}
+}
+
+// Wide `anyOf` and `oneOf` (thousands of failing arms) report `.No_Arm` cleanly (never `.No_Memory`),
+// pass matching arms, and enforce `budget.memory` / `budget.steps` cleanly.
+@(test)
+test_wide_anyof_oneof_no_oom :: proc(t: ^testing.T) {
+	util.deadline(t)
+	N :: 10_000
+	for is_one in ([?]bool{false, true}) {
+		b := mock.db_init()
+		defer rules.description_destroy(&b.d)
+		arms := make([]rules.Node_Index, N)
+		for i in 0 ..< N {
+			n := mock.make_node({.Integer})
+			n.has_enum = true
+			ev := make([]rules.Value, 1)
+			ev[0] = i64(i)
+			n.enum_of = ev
+			arms[i] = mock.db_node(&b, n)
+		}
+		root := mock.make_node()
+		if is_one {
+			root.one_of = arms
+		} else {
+			root.any_of = arms
+		}
+		b.d.root = mock.db_node(&b, root)
+		plan, cerr := check.compile(&b.d)
+		testing.expectf(t, cerr.kind == .None, "wide %s compile: %v", "oneOf" if is_one else "anyOf", cerr)
+		if cerr.kind != .None { continue }
+		defer check.plan_destroy(&plan)
+
+		want_kw := "oneOf" if is_one else "anyOf"
+		for inp in ([?]string{`-1`, `"nope"`, `{"a":1}`}) {
+			r_ns := mock.check_text(inp, &plan)
+			testing.expectf(t, !r_ns.valid && r_ns.err.kind == .No_Arm && r_ns.err.keyword == want_kw, "%s %s no-sink: valid=%v kind=%v kw=%q", want_kw, inp, r_ns.valid, r_ns.err.kind, r_ns.err.keyword)
+			check.result_destroy(&r_ns)
+
+			sink: check.Sink
+			check.sink_init(&sink)
+			r_s := mock.check_text(inp, &plan, sink = &sink)
+			testing.expectf(t, !r_s.valid && r_s.err.kind == .No_Arm && len(sink.entries) == 1 && sink.entries[0].keyword == want_kw, "%s %s sink: valid=%v kind=%v entries=%d", want_kw, inp, r_s.valid, r_s.err.kind, len(sink.entries))
+			check.result_destroy(&r_s)
+			check.sink_destroy(&sink)
+
+			doc, derr := mock.build_text(inp)
+			testing.expect(t, derr == nil)
+			r_doc := check.check_document(&doc, &plan)
+			testing.expectf(t, !r_doc.valid && r_doc.err.kind == .No_Arm && r_doc.err.keyword == want_kw, "%s %s doc: valid=%v kind=%v", want_kw, inp, r_doc.valid, r_doc.err.kind)
+			check.result_destroy(&r_doc)
+			tape.destroy(&doc)
+		}
+
+		// Last arm passes.
+		r_pass := mock.check_text(`9999`, &plan)
+		testing.expectf(t, r_pass.valid, "%s last arm should pass: %v", want_kw, r_pass.err)
+		check.result_destroy(&r_pass)
+
+		// Tight step budget refuses cleanly with `.Exceeded` (not `.No_Memory`).
+		r_steps := mock.check_text(`-1`, &plan, opts = {budget = {steps = 500}})
+		testing.expectf(t, !r_steps.valid && r_steps.err.kind == .Exceeded, "%s step budget: %v", want_kw, r_steps.err.kind)
+		check.result_destroy(&r_steps)
+
+		// Tight memory budget with `arm_errors = true` refuses cleanly with `.Exceeded` (not `.No_Memory`).
+		msink: check.Sink
+		check.sink_init(&msink)
+		r_mem := mock.check_text(`-1`, &plan, opts = {arm_errors = true, budget = {memory = 32 * 1024}}, sink = &msink)
+		testing.expectf(t, !r_mem.valid && r_mem.err.kind == .Exceeded, "%s mem budget: %v", want_kw, r_mem.err.kind)
+		check.result_destroy(&r_mem)
+		check.sink_destroy(&msink)
+	}
+}

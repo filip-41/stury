@@ -187,7 +187,8 @@ checker_start :: #force_inline proc(h: ^Checker, plan: ^Plan, src: []u8, format:
 	h.sink, h.sink_from = sink, len(sink.entries) if sink != nil else 0
 	h.allocator, h.scratch, h.mem_budget, h.budget = allocator, scratch, mem_budget, opts.budget
 	h.steps_used, h.nodes_seen = 0, 0
-	h.dups = opts.dups if opts.dups != .Default else (format.dups if format != nil else .Last)
+	dups := opts.dups if opts.dups != .Default else (format.dups if format != nil else .Last)
+	h.dups = .Last if dups == .All else dups
 	h.judge_dups, h.in_doc_group, h.on_doc, h.no_factor, h.quiet, h.failed = false, false, false, false, false, false
 	h.fatal, h.need_reread, h.reread_runs = .None, false, false
 	h.buffering_choice, h.choice_sink_fo, h.arm_errors = false, -1, opts.arm_errors
