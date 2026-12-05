@@ -1,5 +1,6 @@
 package cli_tests
 
+import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:testing"
@@ -536,5 +537,130 @@ explain_route_and_budget_message_accuracy :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.code, 5)
 		testing.expect_value(t, r.stdout, "")
 		testing.expect_value(t, strings.count(r.stderr, `["DEBUG:",{"a":1}]`), 1)
+	}
+}
+
+@(test)
+dsv_direct_projection_fallback_matches_ndjson :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	td := make_tmp_dir(t)
+	defer drop_tmp_dir(td)
+
+	csv_path := write_tmp_file(t, td, "m.csv", transmute([]u8)string("a,b\n,1\n5,2\n,3\n"))
+	defer delete(csv_path)
+	tsv_path := write_tmp_file(t, td, "m.tsv", transmute([]u8)string("a\tb\n\t1\n5\t2\n\t3\n"))
+	defer delete(tsv_path)
+	nd_path := write_tmp_file(t, td, "m.ndjson", transmute([]u8)string("{\"a\":null,\"b\":1}\n{\"a\":5,\"b\":2}\n{\"a\":null,\"b\":3}\n"))
+	defer delete(nd_path)
+
+	// 1. `-c --infer '.a.x' m.csv` matches NDJSON/jq 1.8.2: emits null, real error at line 3, null, exit 0.
+	{
+		r_nd := invoke({"-c", ".a.x", nd_path})
+		defer run_out_destroy(&r_nd)
+		testing.expect_value(t, r_nd.code, 0)
+		testing.expect_value(t, r_nd.stdout, "null\nnull\n")
+		testing.expect(t, strings.contains(r_nd.stderr, `Cannot index number with string ("x")`), r_nd.stderr)
+
+		r_csv := invoke({"-c", "--infer", ".a.x", csv_path})
+		defer run_out_destroy(&r_csv)
+		testing.expect_value(t, r_csv.code, 0)
+		testing.expect_value(t, r_csv.stdout, "null\nnull\n")
+		testing.expect(t, strings.contains(r_csv.stderr, `Cannot index number with string ("x")`), r_csv.stderr)
+		testing.expect(t, strings.contains(r_csv.stderr, ":3):"), r_csv.stderr)
+		testing.expect(t, !strings.contains(r_csv.stderr, "execution failed"), r_csv.stderr)
+
+		r_tsv := invoke({"-c", "--infer", ".a.x", tsv_path})
+		defer run_out_destroy(&r_tsv)
+		testing.expect_value(t, r_tsv.code, 0)
+		testing.expect_value(t, r_tsv.stdout, "null\nnull\n")
+		testing.expect(t, strings.contains(r_tsv.stderr, `Cannot index number with string ("x")`), r_tsv.stderr)
+		testing.expect(t, strings.contains(r_tsv.stderr, ":3):"), r_tsv.stderr)
+	}
+
+	// 2. Without `--infer`, direct route emits real per-row errors with line numbers (never generic `execution failed`).
+	{
+		r_m := invoke({"-c", ".a.x", csv_path})
+		defer run_out_destroy(&r_m)
+		testing.expect_value(t, r_m.code, 0)
+		testing.expect_value(t, r_m.stdout, "null\nnull\n")
+		testing.expect(t, strings.contains(r_m.stderr, `Cannot index string with string ("x")`), r_m.stderr)
+		testing.expect(t, strings.contains(r_m.stderr, ":3):"), r_m.stderr)
+		testing.expect(t, !strings.contains(r_m.stderr, "execution failed"), r_m.stderr)
+
+		all_str_path := write_tmp_file(t, td, "s.csv", transmute([]u8)string("a,b\nx,1\ny,2\nz,3\n"))
+		defer delete(all_str_path)
+		r := invoke({"-c", ".a.x", all_str_path})
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 5)
+		testing.expect_value(t, r.stdout, "")
+		testing.expect_value(t, strings.count(r.stderr, `Cannot index string with string ("x")`), 3)
+		testing.expect(t, strings.contains(r.stderr, ":2):"), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, ":3):"), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, ":4):"), r.stderr)
+		testing.expect(t, !strings.contains(r.stderr, "execution failed"), r.stderr)
+	}
+
+	// 3. `--sql 'select a.x from input'` matches NDJSON (3 rows, exit 0) on CSV and TSV, with and without `--infer`.
+	{
+		r_nd := invoke({"-c", "--sql", "select a.x from input", nd_path})
+		defer run_out_destroy(&r_nd)
+		testing.expect_value(t, r_nd.code, 0)
+
+		for args in ([?][]string{
+			{"-c", "--infer", "--sql", "select a.x from input", csv_path},
+			{"-c", "--sql", "select a.x from input", csv_path},
+			{"-c", "--infer", "--sql", "select a.x from input", tsv_path},
+			{"-c", "--sql", "select a.x from input", tsv_path},
+		}) {
+			r := invoke(args)
+			defer run_out_destroy(&r)
+			testing.expect_value(t, r.code, r_nd.code)
+			testing.expect_value(t, r.stdout, r_nd.stdout)
+			testing.expect_value(t, r.stderr, "")
+		}
+	}
+
+	// 4. `--jsonpath '$.a.x'` matches NDJSON (empty result, exit 0) on CSV and TSV, with and without `--infer`.
+	{
+		r_nd := invoke({"-c", "--jsonpath", "$.a.x", nd_path})
+		defer run_out_destroy(&r_nd)
+		testing.expect_value(t, r_nd.code, 0)
+
+		for args in ([?][]string{
+			{"-c", "--infer", "--jsonpath", "$.a.x", csv_path},
+			{"-c", "--jsonpath", "$.a.x", csv_path},
+			{"-c", "--infer", "--jsonpath", "$.a.x", tsv_path},
+			{"-c", "--jsonpath", "$.a.x", tsv_path},
+		}) {
+			r := invoke(args)
+			defer run_out_destroy(&r)
+			testing.expect_value(t, r.code, r_nd.code)
+			testing.expect_value(t, r.stdout, r_nd.stdout)
+			testing.expect_value(t, r.stderr, "")
+		}
+	}
+
+	// 5. Large CSV with `--threads 2` and a middle error row reports the exact line and keeps all trailing rows.
+	{
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, "a,b,pad\n")
+		for i in 0 ..< 6000 {
+			if i == 3000 {
+				fmt.sbprintf(&sb, "5,%d,xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n", i)
+			} else {
+				fmt.sbprintf(&sb, ",%d,xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n", i)
+			}
+		}
+		big_path := write_tmp_file(t, td, "big.csv", transmute([]u8)strings.to_string(sb))
+		defer delete(big_path)
+
+		r := invoke({"-c", "--threads", "2", "--infer", ".a.x", big_path})
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, strings.count(r.stdout, "null\n"), 5999)
+		testing.expect(t, strings.contains(r.stderr, `Cannot index number with string ("x")`), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, ":3002):"), r.stderr)
 	}
 }

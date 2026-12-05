@@ -133,9 +133,12 @@ exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 		return res
 	}
 	defer tape.destroy_records(recs)
+	dsv_header_end := dsv_header_end_of(dec, ro, recs)
 	if cur_start > recs.pos {
 		recs.pos, recs.at = cur_start, .Open
 	}
+	dsv_reb: Dsv_Row_Rebuilder
+	defer dsv_row_rebuilder_destroy(&dsv_reb)
 
 	out_recs: [RECORD_BATCH_SIZE]tape.Record
 	docs: [RECORD_BATCH_SIZE]tape.Document
@@ -156,13 +159,14 @@ exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 			res.records += 1
 			ok, wrong, werr := emit_projected_doc(&emit_state, &docs[i])
 			if !ok {
-				if wrong && opts.eval != nil && can_build_single_record(dec, raw) {
-					sub := exec_single_record_whole(dec, raw, make_record_meta(opts, res.records - 1, r_info, raw), opts)
-					merge_result(&res, sub)
-					if sub.err != .None {
-						return res
+				if wrong {
+					if sub, fb_ok := exec_direct_wrong_kind(dec, src, dsv_header_end, &dsv_reb, r_info, raw, res.records - 1, opts); fb_ok {
+						merge_result(&res, sub)
+						if sub.err != .None {
+							return res
+						}
+						continue
 					}
-					continue
 				}
 				finish_projected_error(&res, werr, wrong)
 				return res
@@ -174,6 +178,30 @@ exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 		res.read_err = recs.err
 	}
 	return res
+}
+
+@(private = "file")
+exec_direct_wrong_kind :: proc(
+	dec: ^Decision,
+	src: []u8,
+	dsv_header_end: u64,
+	dsv_reb: ^Dsv_Row_Rebuilder,
+	r_info: tape.Record,
+	raw: []u8,
+	rec_idx: u64,
+	opts: ^Exec_Options,
+) -> (sub: Exec_Result, handled: bool) {
+	if opts.eval == nil {
+		return {}, false
+	}
+	meta := make_record_meta(opts, rec_idx, r_info, raw)
+	if can_build_single_record(dec, raw) {
+		return exec_single_record_whole(dec, raw, meta, opts), true
+	}
+	if dec.entry.family == .Dsv && len(raw) > 0 && dsv_reb != nil {
+		return exec_single_dsv_row_reused(dsv_reb, dec, src, dsv_header_end, r_info, raw, meta, opts), true
+	}
+	return {}, false
 }
 
 @(private)

@@ -2530,3 +2530,188 @@ regression_exec_preserves_read_runner :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(lb2.lines), 2)
 	testing.expect(t, spy.starts > 0, "engine.execute_files dropped read.runner")
 }
+
+@(test)
+regression_dsv_projection_direct_fallback :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	Fallback_Spy :: struct {
+		calls:   int,
+		los:     [dynamic]u64,
+		keys_ok: bool,
+	}
+	fallback_eval :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
+		_ = emit
+		sp := (^Fallback_Spy)(ctx)
+		sp.calls += 1
+		append(&sp.los, meta.lo)
+		// Verify rebuilt DSV row document is a real object (or array for no_header) with valid root.
+		if len(doc.nodes) > 0 && (doc.nodes[0].kind == .Object || doc.nodes[0].kind == .Array) {
+			if doc.nodes[0].kind == .Object {
+				if _, pres := tape.member(tape.Reader{doc = doc}, tape.ROOT, "b"); pres == .Found {
+					sp.keys_ok = true
+				}
+			} else {
+				sp.keys_ok = true
+			}
+		}
+		return .None
+	}
+
+	prog, perrs := jq.compile(`.a.x`)
+	testing.expect_value(t, len(perrs), 0)
+	defer jq.destroy_program(prog)
+	plan := jq.analyze(prog)
+	defer jq.destroy_plan(&plan)
+
+	csv_src := transmute([]u8)string("a,b\n,1\n5,2\n,3\n")
+	tsv_src := transmute([]u8)string("a\tb\n\t1\n5\t2\n\t3\n")
+
+	// 1. CSV with `infer = true`: row 1 -> null, row 2 (`5,2` at offset 7) -> eval fallback, row 3 -> null.
+	{
+		dec := engine.decide(&plan.contract, dsv.Spec.Csv, .Lines, {input_bytes = len(csv_src)})
+		testing.expect_value(t, dec.kind, engine.Route_Kind.Projection_Direct)
+
+		spy: Fallback_Spy
+		defer delete(spy.los)
+		lb := Lines_Buf{alloc = context.allocator}
+		defer destroy_lines(&lb)
+
+		res := engine.execute(&plan.contract, &dec, csv_src, {
+			eval     = fallback_eval,
+			eval_ctx = &spy,
+			read     = {format = tape.Dsv_Options{infer = true}},
+			emit     = {fn = lines_emit, data = &lb},
+		})
+		testing.expect_value(t, res.err, engine.Exec_Error.None)
+		testing.expect_value(t, res.records, u64(3))
+		testing.expect_value(t, spy.calls, 1)
+		testing.expect(t, spy.keys_ok)
+		testing.expect_value(t, len(spy.los), 1)
+		testing.expect_value(t, spy.los[0], u64(7))
+		testing.expect_value(t, len(lb.lines), 2)
+		testing.expect_value(t, lb.lines[0], "null")
+		testing.expect_value(t, lb.lines[1], "null")
+	}
+
+	// 2. CSV without `infer`: empty cells are null, non-empty string cells fall back per row with exact offsets.
+	{
+		all_str := transmute([]u8)string("a,b\nx,1\ny,2\nz,3\n")
+		dec := engine.decide(&plan.contract, dsv.Spec.Csv, .Lines, {input_bytes = len(all_str)})
+		testing.expect_value(t, dec.kind, engine.Route_Kind.Projection_Direct)
+
+		spy: Fallback_Spy
+		defer delete(spy.los)
+		lb := Lines_Buf{alloc = context.allocator}
+		defer destroy_lines(&lb)
+
+		res := engine.execute(&plan.contract, &dec, all_str, {
+			eval     = fallback_eval,
+			eval_ctx = &spy,
+			emit     = {fn = lines_emit, data = &lb},
+		})
+		testing.expect_value(t, res.err, engine.Exec_Error.None)
+		testing.expect_value(t, res.records, u64(3))
+		testing.expect_value(t, spy.calls, 3)
+		testing.expect(t, spy.keys_ok)
+		testing.expect_value(t, len(spy.los), 3)
+		testing.expect_value(t, spy.los[0], u64(4))
+		testing.expect_value(t, spy.los[1], u64(8))
+		testing.expect_value(t, spy.los[2], u64(12))
+	}
+
+	// 3. TSV with `infer = true` matches CSV behavior.
+	{
+		dec := engine.decide(&plan.contract, dsv.Spec.Tsv, .Lines, {input_bytes = len(tsv_src)})
+		testing.expect_value(t, dec.kind, engine.Route_Kind.Projection_Direct)
+
+		spy: Fallback_Spy
+		defer delete(spy.los)
+		lb := Lines_Buf{alloc = context.allocator}
+		defer destroy_lines(&lb)
+
+		res := engine.execute(&plan.contract, &dec, tsv_src, {
+			eval     = fallback_eval,
+			eval_ctx = &spy,
+			read     = {format = tape.Dsv_Options{infer = true}},
+			emit     = {fn = lines_emit, data = &lb},
+		})
+		testing.expect_value(t, res.err, engine.Exec_Error.None)
+		testing.expect_value(t, res.records, u64(3))
+		testing.expect_value(t, spy.calls, 1)
+		testing.expect(t, spy.keys_ok)
+		testing.expect_value(t, len(lb.lines), 2)
+		testing.expect_value(t, lb.lines[0], "null")
+		testing.expect_value(t, lb.lines[1], "null")
+	}
+
+	// 4. CSV with `no_header = true`: rows are arrays, so `.a.x` falls back per row via raw buffer path.
+	{
+		nohdr := transmute([]u8)string("1,2\n3,4\n")
+		dec := engine.decide(&plan.contract, dsv.Spec.Csv, .Lines, {input_bytes = len(nohdr)})
+		testing.expect_value(t, dec.kind, engine.Route_Kind.Projection_Direct)
+
+		spy: Fallback_Spy
+		defer delete(spy.los)
+		lb := Lines_Buf{alloc = context.allocator}
+		defer destroy_lines(&lb)
+
+		res := engine.execute(&plan.contract, &dec, nohdr, {
+			eval     = fallback_eval,
+			eval_ctx = &spy,
+			read     = {format = tape.Dsv_Options{no_header = true}},
+			emit     = {fn = lines_emit, data = &lb},
+		})
+		testing.expect_value(t, res.err, engine.Exec_Error.None)
+		testing.expect_value(t, res.records, u64(2))
+		testing.expect_value(t, spy.calls, 2)
+		testing.expect(t, spy.keys_ok)
+	}
+
+	// 5. Large CSV with parallel runner (`dec.parallel = true`) and middle error row falls back cleanly without dropping tail rows.
+	{
+		pool: host.Pool
+		testing.expect(t, host.pool_init(&pool, 2) == nil)
+		defer host.pool_destroy(&pool)
+
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, "a,b,pad\n")
+		bad_row := 3000
+		bad_lo := u64(0)
+		for i in 0 ..< 6000 {
+			if i == bad_row {
+				bad_lo = u64(strings.builder_len(sb))
+				fmt.sbprintf(&sb, "5,%d,xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n", i)
+			} else {
+				fmt.sbprintf(&sb, ",%d,xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n", i)
+			}
+		}
+		big_csv := transmute([]u8)strings.to_string(sb)
+		testing.expect(t, len(big_csv) >= int(engine.RECORDS_PARALLEL_FROM))
+
+		dec := engine.decide(&plan.contract, dsv.Spec.Csv, .Lines, {runner = &pool.runner, input_bytes = len(big_csv)})
+		testing.expect_value(t, dec.kind, engine.Route_Kind.Projection_Direct)
+		testing.expect(t, dec.parallel)
+
+		spy: Fallback_Spy
+		defer delete(spy.los)
+		lb := Lines_Buf{alloc = context.allocator}
+		defer destroy_lines(&lb)
+
+		res := engine.execute(&plan.contract, &dec, big_csv, {
+			eval     = fallback_eval,
+			eval_ctx = &spy,
+			runner   = &pool.runner,
+			read     = {format = tape.Dsv_Options{infer = true}},
+			emit     = {fn = lines_emit, data = &lb},
+		})
+		testing.expect_value(t, res.err, engine.Exec_Error.None)
+		testing.expect_value(t, res.records, u64(6000))
+		testing.expect_value(t, spy.calls, 1)
+		testing.expect(t, spy.keys_ok)
+		testing.expect_value(t, len(spy.los), 1)
+		testing.expect_value(t, spy.los[0], bad_lo)
+		testing.expect_value(t, len(lb.lines), 5999)
+	}
+}
