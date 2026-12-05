@@ -178,10 +178,13 @@ copy_short :: #force_inline proc "contextless" (dst, src: [^]u8, n: int) {
 		b := intrinsics.unaligned_load((^u32)(src[n - 4:]))
 		intrinsics.unaligned_store((^u32)(dst), a)
 		intrinsics.unaligned_store((^u32)(dst[n - 4:]), b)
-	case:
-		for i in 0 ..< n {
-			dst[i] = src[i]
-		}
+	case n >= 2:
+		a := intrinsics.unaligned_load((^u16)(src))
+		b := src[n - 1]
+		intrinsics.unaligned_store((^u16)(dst), a)
+		dst[n - 1] = b
+	case n > 0:
+		dst[0] = src[0]
 	}
 }
 
