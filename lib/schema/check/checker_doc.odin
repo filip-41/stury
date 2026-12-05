@@ -321,6 +321,12 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 						}
 					}
 				}
+				if xml_cm_has_at(h, h.sp) {
+					rep := xml_cm_doc_array_count(cur_doc, vn) if cur_doc.nodes[vn].kind == .Array else 1
+					if rep > 0 && xml_cm_step(h, h.sp, group_key, kt.lo, is_doc_raw = true, repeats = rep) {
+						return nil, false
+					}
+				}
 			}
 			if si, exists := index[group_key]; exists {
 				if _, aerr := append(&slots[si].vals, vn); aerr != nil {
@@ -342,6 +348,9 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 					return nil, false
 				}
 			}
+		}
+		when XML {
+			xml_cm_mark_doc_checked(h, h.sp)
 		}
 		oerr: runtime.Allocator_Error
 		out, oerr = make([]Group_Bucket, len(slots), h.scratch)
@@ -658,6 +667,11 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 					regs, act = checker_step_plain(h, regs, {lo = kt.lo, n = kt.n, kind = kt.kind, role = .Key, spelling = kt.spelling})
 				}
 				if act == .Stop || h.fatal != .None { return false }
+				when XML {
+					if cur_doc.nodes[vn].kind == .Array && xml_cm_has_at(h, h.sp) {
+						if xml_cm_step_doc_array_rest(h, cur_doc, kt, vn) { return false }
+					}
+				}
 				if act == .Skip { continue }
 				if stopped, _ := start_node(h, cur_r, cur_doc, vn, &regs, &stack_slice, &stack_heap, &stack_n); stopped {
 					return false

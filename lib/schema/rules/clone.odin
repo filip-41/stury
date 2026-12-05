@@ -623,6 +623,43 @@ graft :: proc(into, from: ^Description, own := true, scratch := context.allocato
 		into.uri = keep_text(into, from.uri, own) or_return
 	}
 
+	clone_xml_cms :: proc(into: ^Description, src_cms: []Xml_Content_Model, existing: []Xml_Content_Model, ob: i32, own: bool, a: runtime.Allocator) -> (out: []Xml_Content_Model, err: runtime.Allocator_Error) {
+		if len(src_cms) == 0 { return existing, nil }
+		res := make([]Xml_Content_Model, len(existing) + len(src_cms), a) or_return
+		cloned_n := 0
+		defer if err != nil {
+			for k in 0 ..< cloned_n {
+				delete(res[len(existing) + k].particles, a)
+			}
+			delete(res, a)
+		}
+		if len(existing) > 0 { copy(res, existing) }
+		for cm, i in src_cms {
+			dst := cm
+			dst.object = cm.object + ob
+			dst.particles = nil
+			if len(cm.particles) > 0 {
+				ps := make([]Xml_Particle, len(cm.particles), a) or_return
+				dst.particles = ps
+				for pt, j in cm.particles {
+					ps[j] = pt
+					if !pt.is_any {
+						nm, nerr := keep_text(into, pt.name, own)
+						if nerr != nil {
+							delete(ps, a)
+							return nil, nerr
+						}
+						ps[j].name = nm
+					}
+				}
+			}
+			res[len(existing) + i] = dst
+			cloned_n += 1
+		}
+		if len(existing) > 0 { delete(existing, a) }
+		return res, nil
+	}
+
 	if into.ext == nil && from.ext != nil {
 		#partial switch e in from.ext {
 		case Json_Schema_Ext:
@@ -635,8 +672,19 @@ graft :: proc(into, from: ^Description, own := true, scratch := context.allocato
 				table_name  = keep_text(into, e.table_name, own) or_return,
 			}
 		case Xml_Schema_Ext:
+			tns := keep_text(into, e.target_namespace, own) or_return
+			cms := clone_xml_cms(into, e.content_models, nil, ob, own, a) or_return
 			into.ext = Xml_Schema_Ext{
-				target_namespace = keep_text(into, e.target_namespace, own) or_return,
+				target_namespace = tns,
+				content_models   = cms,
+			}
+		}
+	} else if fe, ok_f := from.ext.(Xml_Schema_Ext); ok_f && len(fe.content_models) > 0 {
+		if ie, ok_i := into.ext.(Xml_Schema_Ext); ok_i {
+			cms := clone_xml_cms(into, fe.content_models, ie.content_models, ob, own, a) or_return
+			into.ext = Xml_Schema_Ext{
+				target_namespace = ie.target_namespace,
+				content_models   = cms,
 			}
 		}
 	}

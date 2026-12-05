@@ -298,12 +298,6 @@ xp_parse_facet_child :: proc(p: ^Xsd_Parser, ch: Xsd_Child, facets: ^[dynamic]Xs
 	return true
 }
 
-@(private = "file")
-xp_open_content_enabled :: proc(p: ^Xsd_Parser, val_node: tape.Node_Index) -> bool {
-	mode, has := xp_attr_in(p, tape.facts_of(p.doc, val_node), "mode")
-	return !has || strings.trim_space(mode) != "none"
-}
-
 @(private)
 parse_xsd_document :: proc(
 	doc: ^tape.Document,
@@ -382,7 +376,9 @@ parse_xsd_document :: proc(
 			case "override": msg = "external xs:override is not supported"
 			}
 			xp_fail(&p, .Unsupported, msg, ch.val, loc)
-		case "annotation", "notation", "defaultOpenContent":
+		case "annotation", "notation":
+		case "defaultOpenContent":
+			xp_fail(&p, .Unsupported, "xs:defaultOpenContent is not supported", ch.val, ch.local)
 		case "element":
 			if el := xp_parse_element(&p, ch.val, true, 2); el != nil && xp_check_dup(&p, &p.schema.elem_map, el.name, len(p.schema.elements), ch.val, "duplicate global xs:element name") {
 				_ = xp_push(&p, &p.schema.elements, el)
@@ -445,6 +441,9 @@ xp_parse_element :: proc(p: ^Xsd_Parser, val_node: tape.Node_Index, is_global: b
 		case "type":     el.type_ref, _ = xp_resolve_qname(p, xp_token_text(p, vt), val_node)
 		case "nillable": el.nillable, _ = xp_parse_bool(p, xp_token_text(p, vt), val_node)
 		case "abstract": el.is_abstract, _ = xp_parse_bool(p, xp_token_text(p, vt), val_node)
+		case "substitutionGroup":
+			xp_fail(p, .Unsupported, "xs:element substitutionGroup is not supported", val_node, xp_token_text(p, vt))
+			return nil
 		}
 		if xp_failed(p) { return nil }
 	}
@@ -459,7 +458,10 @@ xp_parse_element :: proc(p: ^Xsd_Parser, val_node: tape.Node_Index, is_global: b
 		case "annotation":  if el.doc_text == "" { el.doc_text = xp_read_annotation(p, ch.val) }
 		case "complexType": el.inline_complex = xp_parse_complex_type(p, ch.val, false, depth + 1)
 		case "simpleType":  el.inline_simple = xp_parse_simple_type(p, ch.val, false, depth + 1)
-		case "unique", "key", "keyref", "alternative":
+		case "unique":      xp_fail(p, .Unsupported, "xs:unique identity constraint is not supported", ch.val, ch.local)
+		case "key":         xp_fail(p, .Unsupported, "xs:key identity constraint is not supported", ch.val, ch.local)
+		case "keyref":      xp_fail(p, .Unsupported, "xs:keyref identity constraint is not supported", ch.val, ch.local)
+		case "alternative": xp_fail(p, .Unsupported, "xs:alternative conditional type assignment is not supported", ch.val, ch.local)
 		case: xp_fail(p, .Syntax, "unexpected child element inside xs:element", ch.val, ch.local)
 		}
 		if xp_failed(p) { return nil }
@@ -529,8 +531,8 @@ xp_parse_complex_type :: proc(p: ^Xsd_Parser, val_node: tape.Node_Index, is_glob
 		case "annotation": if ct.doc_text == "" { ct.doc_text = xp_read_annotation(p, ch.val) }
 		case "sequence", "choice", "all", "group": ct.particle = xp_parse_particle(p, ch.local, ch.val, depth + 1)
 		case "complexContent", "simpleContent": xp_parse_derivation(p, ct, ch.val, ch.local == "simpleContent", &attrs, &ag_refs, depth + 1)
-		case "openContent": if xp_open_content_enabled(p, ch.val) { ct.open_content = true }
-		case "assert":
+		case "openContent": xp_fail(p, .Unsupported, "xs:openContent is not supported", ch.val, ch.local)
+		case "assert":      xp_fail(p, .Unsupported, "xs:assert is not supported", ch.val, ch.local)
 		case: xp_fail(p, .Syntax, "unexpected child element inside xs:complexType", ch.val, ch.local)
 		}
 		if xp_failed(p) { return nil }
@@ -579,11 +581,14 @@ xp_parse_derivation :: proc(
 					continue
 				}
 				switch dch.local {
-				case "annotation", "assert", "assertion":
+				case "annotation":
+				case "assert":           xp_fail(p, .Unsupported, "xs:assert is not supported", dch.val, dch.local)
+				case "assertion":        xp_fail(p, .Unsupported, "xs:assertion is not supported", dch.val, dch.local)
+				case "explicitTimezone": xp_fail(p, .Unsupported, "xs:explicitTimezone is not supported", dch.val, dch.local)
 				case "sequence", "choice", "all", "group":
 					if is_simple { xp_fail(p, .Syntax, "unexpected model group inside xs:simpleContent", dch.val, dch.local) } else { ct.particle = xp_parse_particle(p, dch.local, dch.val, depth + 2) }
 				case "openContent":
-					if is_simple { xp_fail(p, .Syntax, "unexpected openContent inside xs:simpleContent", dch.val, dch.local) } else if xp_open_content_enabled(p, dch.val) { ct.open_content = true }
+					if is_simple { xp_fail(p, .Syntax, "unexpected openContent inside xs:simpleContent", dch.val, dch.local) } else { xp_fail(p, .Unsupported, "xs:openContent is not supported", dch.val, dch.local) }
 				case "simpleType":
 					if is_simple && !is_ext { ct.inline_simple_base = xp_parse_simple_type(p, dch.val, false, depth + 2) } else { xp_fail(p, .Syntax, "unexpected simpleType inside XSD derivation", dch.val, dch.local) }
 				case:
@@ -632,8 +637,10 @@ xp_parse_simple_type :: proc(p: ^Xsd_Parser, val_node: tape.Node_Index, is_globa
 			for bch in xp_children(p, ch.val) {
 				switch bch.local {
 				case "annotation":
-				case "assertion", "explicitTimezone":
-					if is_list { xp_fail(p, .Syntax, "unexpected child inside xs:list", bch.val, bch.local) }
+				case "assertion":
+					if is_list { xp_fail(p, .Syntax, "unexpected child inside xs:list", bch.val, bch.local) } else { xp_fail(p, .Unsupported, "xs:assertion is not supported", bch.val, bch.local) }
+				case "explicitTimezone":
+					if is_list { xp_fail(p, .Syntax, "unexpected child inside xs:list", bch.val, bch.local) } else { xp_fail(p, .Unsupported, "xs:explicitTimezone is not supported", bch.val, bch.local) }
 				case "simpleType":
 					st.inline_base = xp_parse_simple_type(p, bch.val, false, depth + 2)
 				case:

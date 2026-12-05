@@ -33,9 +33,10 @@ Walk :: struct {
 	ops:       [dynamic]Walk_Op,
 	allocator: runtime.Allocator,
 	scratch:   runtime.Allocator,
-	steps:     int,
-	truncated: bool,
-	via:       [dynamic]string,
+	steps:         int,
+	truncated:     bool,
+	has_xml_order: bool,
+	via:           [dynamic]string,
 }
 
 @(private = "file")
@@ -63,9 +64,10 @@ changes_of :: proc(old, new: ^Side, allocator, scratch, backing: runtime.Allocat
 		visited   = make(map[[2]rules.Node_Index]struct{}, 32, scratch),
 		path      = make([dynamic]tape.Step, scratch),
 		via       = make([dynamic]string, scratch),
-		ops       = make([dynamic]Walk_Op, 0, 32, scratch),
-		allocator = allocator,
-		scratch   = scratch,
+		ops           = make([dynamic]Walk_Op, 0, 32, scratch),
+		allocator     = allocator,
+		scratch       = scratch,
+		has_xml_order = desc_has_xml_order(old.d) || desc_has_xml_order(new.d),
 	}
 	defer {
 		prover_destroy(&w.forward)
@@ -139,6 +141,7 @@ changes_of :: proc(old, new: ^Side, allocator, scratch, backing: runtime.Allocat
 					emit_numbers(&w, "dependentSchemas", strconv.write_int(ba[:], i64(a_sch), 10), strconv.write_int(bb[:], i64(b_sch), 10), eff)
 				}
 			}
+			if w.has_xml_order { xml_order_changed(&w, i32(op.x), i32(op.y)) }
 		case .Attr_Shared, .Attr_Removed, .Attr_Added:
 			walk_attr_op(&w, op)
 		}
@@ -556,4 +559,24 @@ attrs_changed :: #force_no_inline proc(w: ^Walk, x_ref, y_ref: i32) {
 		}
 	}
 	queue_step(w, tape.All{}, a.additional, b.additional, "additionalAttributes")
+}
+
+@(private = "file", cold)
+xml_order_changed :: #force_no_inline proc(w: ^Walk, x, y: i32) {
+	cm_a, has_a := rules.xml_content_model_for(w.old.d, x)
+	cm_b, has_b := rules.xml_content_model_for(w.new.d, y)
+	if !has_a && !has_b { return }
+	if has_a && has_b && rules.xml_content_model_equal(&cm_a, &cm_b) { return }
+	eff: Effect = .Unknown
+	if !has_a {
+		eff = .Narrows
+	} else if !has_b {
+		eff = .Widens
+	} else {
+		a_in_b := xml_cm_included(&cm_a, &cm_b, w.scratch)
+		b_in_a := xml_cm_included(&cm_b, &cm_a, w.scratch)
+		if a_in_b && b_in_a { return }
+		if a_in_b { eff = .Widens } else if b_in_a { eff = .Narrows }
+	}
+	emit(w, "sequence", "ordered" if has_a else "", "ordered" if has_b else "", eff)
 }

@@ -83,11 +83,12 @@ compile_xsd :: proc(
 
 	if schema.target_namespace != "" {
 		d.uri = db_keep(&c.b, schema.target_namespace)
-		d.ext = rules.Xml_Schema_Ext{target_namespace = d.uri}
 	}
 	root_el_name, root_idx := compile_xsd_root(&c)
 	if db_failed(&c.b) { return {}, db_final_error(&c.b) }
 	d.root = root_idx
+	db_finish_xml_ext(&c.b, d.uri)
+	if db_failed(&c.b) { return {}, db_final_error(&c.b) }
 
 	if meta != nil {
 		if !populate_schema_meta(schema.target_namespace, root_el_name, c.meta_attrs[:], allocator, meta) {
@@ -472,9 +473,8 @@ Attr_Bag :: struct {
 Flattened_Complex :: struct {
 	particles:    [dynamic]^Xsd_Particle,
 	attrs:        Attr_Bag,
-	mixed:        bool,
-	open_content: bool,
-	any_attr:     bool,
+	mixed:    bool,
+	any_attr: bool,
 }
 
 @(private = "file")
@@ -538,7 +538,6 @@ xc_flatten_complex :: proc(c: ^Xsd_Compiler, ct: ^Xsd_Complex_Type, out: ^Flatte
 		}
 	}
 	if ct.mixed { out.mixed = true }
-	if ct.open_content { out.open_content = true }
 	if ct.any_attr { out.any_attr = true }
 	if ct.particle != nil { _ = db_push(&c.b, &out.particles, ct.particle) }
 	xc_collect_attrs(c, ct.attrs, ct.attr_group_refs, &out.attrs, &out.any_attr, depth + 1)
@@ -623,7 +622,7 @@ xc_compile_complex_body :: proc(
 	}
 	title := ct.name if ct.name != "" else owner_name
 	desc_txt := doc_text if doc_text != "" else ct.doc_text
-	has_wc := flat.open_content || (flat.any_attr && c.attr_mode != .Xml_Facts)
+	has_wc := flat.any_attr && c.attr_mode != .Xml_Facts
 	obj_attrs := extra_members if c.attr_mode != .Xml_Facts else nil
 	_ = build_content_object(&c.b, &root_cp if has_root_cp else nil, flat.mixed, nillable, obj_attrs, has_wc, title, desc_txt, target_slot, c.attr_mode)
 	if c.attr_mode == .Xml_Facts && !db_failed(&c.b) {

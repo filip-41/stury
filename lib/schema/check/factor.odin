@@ -214,6 +214,7 @@ Factor :: struct {
 	eval_all:      u64,
 	no_emit_mask:  u64,
 	attrs:         i32, // 1 + record index of compiled XML attribute object block, 0 for none
+	cm:            i32, // 1 + content model index into `Plan.content_models`, 0 for none
 	arr:           ^Factor_Array,
 }
 
@@ -270,6 +271,7 @@ Factor_Build :: struct {
 	presence:     [dynamic]Presence_Build,
 	contains:     [dynamic]Contains_Build,
 	root_attrs:   i32,
+	root_cm:      i32,
 	spine_unique: bool,
 	ok:           bool,
 }
@@ -704,6 +706,9 @@ factored_key :: proc(h: ^Checker, fo: ^Factored_Open, key: string, key_owned: bo
 
 @(private, cold)
 factored_key_xml :: #force_no_inline proc(h: ^Checker, fo: ^Factored_Open, key: string, key_owned: bool, at: u64) -> (skip: bool, doomed: bool) #no_bounds_check {
+	if h.sp > 0 && .Is_Object in h.frames[h.sp - 1].flags {
+		if xml_cm_step(h, h.sp, key, at) { return false, true }
+	}
 	return factored_key_impl(true, h, fo, key, key_owned, at)
 }
 

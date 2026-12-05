@@ -386,11 +386,54 @@ fill_one :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, x
 				_ = put_checked(b, &b.attr_blocks, i32(at), ablk)
 			}
 		}
+		if len(b.obj_cms) > 0 && n.object >= 0 {
+			note_obj_cm(b, n.object, i32(at))
+		}
 	}
 
 	if m.block < 0 { m.block = b.p.nothing }
 	if u.items == 0 { u.items = b.p.nothing }
 	b.records[at], b.meta[at], b.uses[at] = f, m, u
+}
+
+@(private = "file", cold)
+note_obj_cm :: #force_no_inline proc(b: ^Builder, obj: i32, rec_at: i32) {
+	if cm_ref, has_cm := b.obj_cms[obj]; has_cm {
+		_ = put_checked(b, &b.cm_blocks, rec_at, cm_ref)
+	}
+}
+
+@(private, cold)
+init_plan_content_models :: #force_no_inline proc(b: ^Builder, arena: runtime.Allocator, src: []rules.Xml_Content_Model) {
+	b.obj_cms = make(map[i32]i32, len(src), b.tables)
+	b.cm_blocks = make(map[i32]i32, 0, b.tables)
+	cms, cerr := make([]rules.Xml_Content_Model, len(src), arena)
+	if cerr != nil {
+		refuse_plan(b, .No_Memory)
+		return
+	}
+	for cm, i in src {
+		dst := cm
+		dst.particles = nil
+		if len(cm.particles) > 0 {
+			ps, perr := make([]rules.Xml_Particle, len(cm.particles), arena)
+			if perr != nil {
+				refuse_plan(b, .No_Memory)
+				return
+			}
+			for pt, j in cm.particles {
+				ps[j] = pt
+				if !pt.is_any {
+					ps[j].name = clone_str(b, arena, pt.name)
+					if b.err.kind != .None { return }
+				}
+			}
+			dst.particles = ps
+		}
+		cms[i] = dst
+		if !put_checked(b, &b.obj_cms, cm.object, i32(i) + 1) { return }
+	}
+	b.p.content_models = cms
 }
 
 @(private = "file")

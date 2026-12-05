@@ -101,6 +101,8 @@ Desc_Builder :: struct {
 	singletons:         [Db_Singleton]rules.Node_Index,
 	text_node:          rules.Node_Index,
 	closed_empty_attrs: i32,
+	cm_buf:             []rules.Xml_Content_Model,
+	cm_len:             int,
 	oom:                bool,
 }
 
@@ -126,6 +128,53 @@ db_init :: proc(
 	}
 	for &slot in b.builtin_nodes { slot = rules.NONE }
 	for &slot in b.singletons { slot = rules.NONE }
+}
+
+@(private)
+db_push_cm :: proc(b: ^Desc_Builder, cm: rules.Xml_Content_Model) -> bool {
+	if db_failed(b) { return false }
+	if b.cm_len == len(b.cm_buf) {
+		new_cap := max(len(b.cm_buf) * 2, 4)
+		grown, err := make([]rules.Xml_Content_Model, new_cap, b.scratch)
+		if err != nil { db_note_alloc_fail(b); return false }
+		if b.cm_len > 0 { copy(grown, b.cm_buf[:b.cm_len]) }
+		b.cm_buf = grown
+	}
+	b.cm_buf[b.cm_len] = cm
+	b.cm_len += 1
+	return true
+}
+
+@(private)
+db_finish_xml_ext :: proc(b: ^Desc_Builder, target_ns: string) {
+	if db_failed(b) { return }
+	if b.cm_len == 0 {
+		if target_ns != "" {
+			b.d.ext = rules.Xml_Schema_Ext{target_namespace = target_ns}
+		}
+		return
+	}
+	cms, cerr := make([]rules.Xml_Content_Model, b.cm_len, b.allocator)
+	if cerr != nil {
+		db_note_alloc_fail(b)
+		return
+	}
+	// Attach immediately so `description_destroy` frees any cloned particles if OOM hits partway through.
+	b.d.ext = rules.Xml_Schema_Ext{target_namespace = target_ns, content_models = cms}
+	for cm, i in b.cm_buf[:b.cm_len] {
+		dst := cm
+		dst.particles = nil
+		if len(cm.particles) > 0 {
+			ps, perr := make([]rules.Xml_Particle, len(cm.particles), b.allocator)
+			if perr != nil {
+				db_note_alloc_fail(b)
+				return
+			}
+			copy(ps, cm.particles)
+			dst.particles = ps
+		}
+		cms[i] = dst
+	}
 }
 
 @(private)

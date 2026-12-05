@@ -41,7 +41,7 @@ new_factor_build :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allo
 	clear(&fb.presence)
 	clear(&fb.contains)
 	reset_member_lists(b)
-	fb.b, fb.d, fb.arena, fb.tables, fb.root_attrs, fb.spine_unique, fb.ok = b, d, arena, b.tables, 0, false, true
+	fb.b, fb.d, fb.arena, fb.tables, fb.root_attrs, fb.root_cm, fb.spine_unique, fb.ok = b, d, arena, b.tables, 0, 0, false, true
 	return fb
 }
 
@@ -206,6 +206,7 @@ factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, 
 		f.attrs = compile_attr_block(b, d, arena, fb.root_attrs - 1)
 		if b.err.kind != .None { return nil }
 	}
+	f.cm = fb.root_cm
 
 	req_masks, req_err := make([]u64, len(names), b.tables)
 	if req_err != nil {
@@ -382,6 +383,11 @@ gather_container :: proc(fb: ^Factor_Build, node: rules.Node_Index, depth: int, 
 			return -1
 		}
 		fb.root_attrs = n.attributes
+	}
+	when !is_array {
+		if len(b.obj_cms) > 0 && n.object >= 0 {
+			if !factor_check_obj_cm(fb, n.object, depth) { return -1 }
+		}
 	}
 	when is_array {
 		if n.array >= 0 && len(d.arrays[n.array].keys) > 0 {
@@ -599,6 +605,18 @@ gather_container :: proc(fb: ^Factor_Build, node: rules.Node_Index, depth: int, 
 		res = emit_group_op(fb, .All, pair[:], site)
 	}
 	return res
+}
+
+@(private = "file", cold)
+factor_check_obj_cm :: #force_no_inline proc(fb: ^Factor_Build, obj: i32, depth: int) -> bool {
+	if cm_ref, has_cm := fb.b.obj_cms[obj]; has_cm {
+		if depth > 0 || (fb.root_cm != 0 && fb.root_cm != cm_ref) {
+			fb.ok = false
+			return false
+		}
+		fb.root_cm = cm_ref
+	}
+	return true
 }
 
 // A failed allocation refuses the plan with `No_Memory`, so every later use of the list sees `fb.ok` clear.

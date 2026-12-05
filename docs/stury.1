@@ -281,14 +281,18 @@ An empty or whitespace\-only JSON input exits 5 (\fBNo JSON text\fR),
 except under \-\-seq where zero records pass.
 With \fB\-\-schema\fR \fIfile\fR, checks each input against a JSON Schema
 (Drafts 4, 6, 7, 2019\-09, 2020\-12, authored in JSON, YAML, or TOML),
-SQL DDL (\fB.sql\fR/\fB.ddl\fR), W3C XML Schema 1.0/1.1 (\fB.xsd\fR or
+SQL DDL (\fB.sql\fR/\fB.ddl\fR), W3C XML Schema 1.0/1.1 subset (\fB.xsd\fR or
 \fB.xml\fR/stdin with \fB<xs:schema>\fR), or XML DTD (\fB.dtd\fR or
 \fB.xml\fR/stdin with an internal \fB<!DOCTYPE [...]>\fR subset).
-XML validation against XSD/DTD enforces XML attributes, XSD scalar types,
+XML validation against XSD/DTD enforces typed XML attributes, child\-element
+order for \fBxs:sequence\fR and DTD content models, XSD scalar types,
 single and repeated child elements, and prefixed \fBtargetNamespace\fR
-elements directly without extra flags (child order in \fBxs:sequence\fR is
-not enforced, and external \fBxs:include\fR/\fBxs:import\fR or DTD URI
-fetches are refused).
+elements directly without extra flags.
+Unsupported XSD constructs (\fBxs:assert\fR/\fBxs:assertion\fR,
+\fBxs:unique\fR/\fBxs:key\fR/\fBxs:keyref\fR, \fBxs:alternative\fR,
+\fBxs:openContent\fR/\fBxs:defaultOpenContent\fR, \fBsubstitutionGroup\fR,
+and external \fBxs:include\fR/\fBxs:import\fR or DTD URI fetches) fail closed
+at compile time.
 With \fB\-\-filter\fR \fIexpr\fR \fB\-\-schema\fR \fIfile\fR (or
 \fB\-\-jsonpath\fR), statically checks a jq filter (including XML
 \fB.&attr\fR attribute steps) or RFC 9535 JSONPath query against the

@@ -144,8 +144,71 @@ Sql_Table_Ext :: struct {
 	table_name:  string,
 }
 
+// One symbol position in an ordered XML content model (Glushkov NFA or flat linear sequence).
+Xml_Particle :: struct {
+	name:        string, // child element local name (empty when `is_any` is true)
+	follow_mask: u64,    // Glushkov mode: bitmask of reachable next positions
+	min_occ:     u32,    // Linear mode: minimum consecutive occurrences of this element
+	max_occ:     u32,    // Linear mode: maximum consecutive occurrences (`max(u32)` = unbounded)
+	prev_req:    i32,    // Linear mode: index of last required element strictly before this slot (`-1` if none)
+	is_any:      bool,   // Glushkov mode: true for `xs:any` wildcard position
+}
+
+// Ordered child-element content model for one `Description.objects` index.
+// Uses a 64-state Glushkov NFA by default (`!linear`), or an O(N) linear sequence automaton (`linear == true`)
+// for flat distinct-element sequences that exceed 64 NFA positions (e.g., wide XSDs or large bounded repeats).
+Xml_Content_Model :: struct {
+	object:      i32,            // index into `Description.objects`
+	particles:   []Xml_Particle, // NFA positions (<= 64 when `!linear`) or flat sequence slots (`linear`)
+	first_mask:  u64,            // Glushkov mode: valid first-child positions
+	accept_mask: u64,            // Glushkov mode: valid last-child positions
+	last_req:    i32,            // Linear mode: index of last required slot (`-1` if all optional)
+	nullable:    bool,           // true if zero child elements satisfy the content model
+	mixed:       bool,           // true if `#text` interleaving is allowed (ignored by element-order NFA)
+	linear:      bool,           // true for O(N) flat distinct-element sequence mode
+}
+
 Xml_Schema_Ext :: struct {
 	target_namespace: string,
+	content_models:   []Xml_Content_Model,
+}
+
+// Returns the ordered `Xml_Content_Model` attached to `Description.objects[obj_idx]`, if any.
+@(require_results)
+xml_content_model_for :: proc "contextless" (d: ^Description, obj_idx: i32) -> (cm: Xml_Content_Model, found: bool) {
+	if d == nil || obj_idx < 0 { return {}, false }
+	xext, is_xml := d.ext.(Xml_Schema_Ext)
+	if !is_xml { return {}, false }
+	for m in xext.content_models {
+		if m.object == obj_idx { return m, true }
+	}
+	return {}, false
+}
+
+// Reports whether two `Xml_Content_Model`s define identical child-element ordering constraints (ignoring `object` index).
+@(require_results)
+xml_content_model_equal :: proc "contextless" (a, b: ^Xml_Content_Model) -> bool {
+	if a.linear != b.linear || a.nullable != b.nullable || a.mixed != b.mixed || len(a.particles) != len(b.particles) {
+		return false
+	}
+	if a.linear {
+		if a.last_req != b.last_req { return false }
+		for pa, i in a.particles {
+			pb := b.particles[i]
+			if pa.name != pb.name || pa.min_occ != pb.min_occ || pa.max_occ != pb.max_occ || pa.prev_req != pb.prev_req {
+				return false
+			}
+		}
+		return true
+	}
+	if a.first_mask != b.first_mask || a.accept_mask != b.accept_mask { return false }
+	for pa, i in a.particles {
+		pb := b.particles[i]
+		if pa.is_any != pb.is_any || pa.name != pb.name || pa.follow_mask != pb.follow_mask {
+			return false
+		}
+	}
+	return true
 }
 
 // Optional typed dialect extension attached to a `Description`.
@@ -256,6 +319,12 @@ description_destroy :: proc(d: ^Description) {
 		if raw_data(x.target) != nil { delete(x.target, a) }
 	}
 	for &v in d.owned_values { value_destroy(&v, a) }
+	if xext, is_xml := d.ext.(Xml_Schema_Ext); is_xml {
+		for cm in xext.content_models {
+			if raw_data(cm.particles) != nil { delete(cm.particles, a) }
+		}
+		if raw_data(xext.content_models) != nil { delete(xext.content_models, a) }
+	}
 	if cap(d.owned_values) > 0 { delete(d.owned_values) }
 	if cap(d.bases) > 0 { delete(d.bases) }
 	if cap(d.roots) > 0 { delete(d.roots) }

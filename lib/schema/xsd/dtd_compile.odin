@@ -76,6 +76,7 @@ compile_dtd :: proc(
 	}
 	db_add_root(&c.b, root_el.name, root_el_node)
 	d.root = root_el_node if opts.unwrap_root else db_wrap_root(&c.b, root_el.name, root_el_node)
+	db_finish_xml_ext(&c.b, "")
 	if db_failed(&c.b) {
 		return {}, db_final_error(&c.b)
 	}
@@ -205,7 +206,7 @@ dc_compile_element :: proc(c: ^Dtd_Compiler, idx: int, depth: int) -> rules.Node
 			if db_failed(&c.b) { return rules.NONE }
 			kids[i] = {kind = .Elem, name = cname, node = cn, min_occ = 0, max_occ = UNBOUNDED}
 		}
-		root_cp := Compiled_Particle{kind = .Seq, min_occ = 1, max_occ = 1, children = kids}
+		root_cp := Compiled_Particle{kind = .All, min_occ = 1, max_occ = 1, children = kids}
 		_ = build_content_object(&c.b, &root_cp, true, false, obj_attrs, false, el.name, "", slot, c.attr_mode)
 
 	case .Children:

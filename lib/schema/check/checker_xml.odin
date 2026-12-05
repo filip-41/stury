@@ -3,6 +3,7 @@
 // Zero allocations and zero instructions on JSON/YAML/TOML/DSV/CBOR/MsgPack checks.
 package check
 
+import "base:intrinsics"
 import "core:strings"
 import "stury:lib/base/spell"
 import "stury:lib/core/hook"
@@ -22,9 +23,26 @@ Xml_Ns_Binding :: struct {
 }
 
 @(private)
+Xml_Cm_Frame :: struct {
+	depth:       int,
+	cm_idx:      i32,
+	state_mask:  u64,
+	lin_pos:     i32,
+	lin_rep:     u32,
+	err_at:      u64,
+	err_exp:     string,
+	err_kind:    Error_Kind,
+	had_child:   bool,
+	failed:      bool,
+	emitted:     bool,
+	doc_checked: bool,
+}
+
+@(private)
 Xml_State :: struct {
 	pending_attrs:          [dynamic]tape.Token,
 	ns_bindings:            [dynamic]Xml_Ns_Binding,
+	cm_stack:               [dynamic]Xml_Cm_Frame,
 	pending_pfx:            string,
 	pending_pfx_owned:      bool,
 	pending_key_at:         u64,
@@ -45,6 +63,7 @@ xml_state_ensure :: #force_no_inline proc(h: ^Checker) -> ^Xml_State {
 	}
 	xs.pending_attrs.allocator = h.scratch
 	xs.ns_bindings.allocator = h.scratch
+	xs.cm_stack.allocator = h.scratch
 	h.xml_state = xs
 	return xs
 }
@@ -59,6 +78,7 @@ xml_state_destroy :: #force_no_inline proc(h: ^Checker) {
 		if b.uri_owned { delete(b.uri, h.scratch) }
 	}
 	delete(xs.ns_bindings)
+	delete(xs.cm_stack)
 	if xs.pending_pfx_owned { delete(xs.pending_pfx, h.scratch) }
 	free(xs, h.scratch)
 	h.xml_state = nil
@@ -354,6 +374,11 @@ validate_attr_value :: proc(
 		fails := eval_scalar_leaf(h, l, val_tok)
 		if h.fatal != .None { return false }
 		if fails == {} { return true }
+		if .Wrong_Kind in fails && h.is_xml && val_tok.kind == .String {
+			fails = eval_xml_scalar_leaf(h, l, val_tok, fails)
+			if h.fatal != .None { return false }
+			if fails == {} { return true }
+		}
 		if !quiet_only && !h.quiet {
 			for k in fails {
 				kw := keyword_of_kind(k, l, false)
@@ -365,8 +390,10 @@ validate_attr_value :: proc(
 		}
 		return false
 	}
-	// Held attribute type (e.g. `xs:union`): evaluate via 1-node synthetic document.
-	nodes := [1]tape.Node{tape.Node(val_tok)}
+	// Held attribute type (e.g. `xs:union` or multi-pattern `all_of`): evaluate via 1-node synthetic document.
+	val_node := tape.Node(val_tok)
+	val_node.role = .Value
+	nodes := [1]tape.Node{val_node}
 	attr_doc := tape.Document{src = doc.src, nodes = nodes[:], format = doc.format, ext = doc.ext}
 	step := [1]tape.Step{tape.Name(at_name)}
 	return subcheck_node(h, &attr_doc, 0, mem_rec_idx, step[:], owner, quiet = quiet_only || h.quiet)
@@ -721,7 +748,21 @@ eval_xml_scalar_leaf :: #force_no_inline proc(h: ^Checker, l: ^rules.Leaf, t: ta
 }
 
 @(private, cold)
+on_key_group_xml :: #force_no_inline proc(h: ^Checker, key_str: string, owned: bool, colon: int, at: u64) -> bool {
+	if !h.on_doc {
+		if xml_cm_step(h, h.sp - 1, h.frames[h.sp - 1].key_name, at) { return false }
+	}
+	if colon > 0 || len(h.plan.target_ns) > 0 {
+		if !xml_note_key_ns(h, key_str, owned, colon, at, h.frames[h.sp - 1].owner) { return false }
+	}
+	return true
+}
+
+@(private, cold)
 on_key_xml_resolve :: #force_no_inline proc(h: ^Checker, m: ^Meta, idx: i32, key_str: string, owned: bool, at: u64, owner: ^Record) -> (new_idx: i32, ok: bool) {
+	if h.sp > 0 && .Is_Object in h.frames[h.sp - 1].flags {
+		if xml_cm_step(h, h.sp, key_str, at) { return -1, false }
+	}
 	new_idx = idx
 	if idx < 0 {
 		if colon := strings.index_byte(key_str, ':'); colon > 0 {
@@ -774,4 +815,312 @@ eval_held_scalar_xml :: #force_no_inline proc(h: ^Checker, owner: ^Record, t: ta
 		doc.present = {.Attribute}
 	}
 	return eval_held_node(h, &doc, 0, owner, t.lo)
+}
+
+// ============================================================================
+// Ordered XML content-model enforcement (Glushkov NFA & O(N) linear sequence)
+// ============================================================================
+
+@(private)
+xml_cm_top :: #force_inline proc "contextless" (h: ^Checker, depth: int) -> ^Xml_Cm_Frame #no_bounds_check {
+	xs := h.xml_state
+	if xs == nil || len(xs.cm_stack) == 0 { return nil }
+	top := &xs.cm_stack[len(xs.cm_stack) - 1]
+	return top if top.depth == depth else nil
+}
+
+@(private)
+xml_cm_has_at :: #force_inline proc "contextless" (h: ^Checker, depth: int) -> bool {
+	return xml_cm_top(h, depth) != nil
+}
+
+@(private, cold)
+xml_cm_push :: #force_no_inline proc(h: ^Checker, depth: int, cm_idx: i32) -> bool {
+	xs := xml_state_ensure(h)
+	if xs == nil { return false }
+	if _, err := append(&xs.cm_stack, Xml_Cm_Frame{depth = depth, cm_idx = cm_idx, lin_pos = -1}); err != nil {
+		h.fatal = .No_Memory
+		return false
+	}
+	return true
+}
+
+@(private, cold)
+xml_cm_push_ctx :: #force_no_inline proc "contextless" (h: ^Checker, depth: int, cm_idx: i32) -> bool {
+	context = h.ctx^
+	return xml_cm_push(h, depth, cm_idx)
+}
+
+@(private, cold)
+xml_cm_mark_doc_checked :: #force_no_inline proc(h: ^Checker, depth: int) {
+	if cmf := xml_cm_top(h, depth); cmf != nil {
+		cmf.doc_checked = true
+	}
+}
+
+@(private = "file")
+xml_cm_first_req_after :: proc "contextless" (cm: ^rules.Xml_Content_Model, pos: i32) -> string {
+	for i := int(pos) + 1; i < len(cm.particles); i += 1 {
+		if cm.particles[i].min_occ > 0 { return cm.particles[i].name }
+	}
+	return ""
+}
+
+@(private = "file")
+xml_cm_next_linear_expected :: proc "contextless" (cm: ^rules.Xml_Content_Model, f: ^Xml_Cm_Frame) -> string {
+	if f.lin_pos >= 0 && f.lin_rep < cm.particles[f.lin_pos].min_occ {
+		return cm.particles[f.lin_pos].name
+	}
+	if req := xml_cm_first_req_after(cm, f.lin_pos); req != "" { return req }
+	next := int(f.lin_pos) + 1
+	if next < len(cm.particles) { return cm.particles[next].name }
+	return ""
+}
+
+@(private = "file")
+xml_cm_first_mask_name :: proc "contextless" (cm: ^rules.Xml_Content_Model, mask: u64) -> string {
+	for m := mask; m != 0; m &= m - 1 {
+		idx := intrinsics.count_trailing_zeros(m)
+		if !cm.particles[idx].is_any && cm.particles[idx].name != "" {
+			return cm.particles[idx].name
+		}
+	}
+	return ""
+}
+
+@(private = "file")
+xml_cm_advance :: proc "contextless" (cm: ^rules.Xml_Content_Model, f: ^Xml_Cm_Frame, key: string) -> (ok: bool, expected: string) #no_bounds_check {
+	if cm.mixed && key == "#text" { return true, "" }
+	if cm.linear {
+		start := int(f.lin_pos) if f.lin_pos >= 0 else 0
+		found := -1
+		for i := start; i < len(cm.particles); i += 1 {
+			if cm.particles[i].name == key { found = i; break }
+		}
+		if found < 0 {
+			return false, xml_cm_next_linear_expected(cm, f)
+		}
+		if i32(found) == f.lin_pos {
+			if cm.particles[found].max_occ != max(u32) && f.lin_rep >= cm.particles[found].max_occ {
+				return false, xml_cm_next_linear_expected(cm, f)
+			}
+			f.lin_rep += 1
+			f.had_child = true
+			return true, ""
+		}
+		if f.lin_pos >= 0 && f.lin_rep < cm.particles[f.lin_pos].min_occ {
+			return false, cm.particles[f.lin_pos].name
+		}
+		if cm.particles[found].prev_req > f.lin_pos {
+			return false, xml_cm_first_req_after(cm, f.lin_pos)
+		}
+		f.lin_pos = i32(found)
+		f.lin_rep = 1
+		f.had_child = true
+		return true, ""
+	}
+
+	candidates: u64
+	if !f.had_child {
+		candidates = cm.first_mask
+	} else {
+		for m := f.state_mask; m != 0; m &= m - 1 {
+			idx := intrinsics.count_trailing_zeros(m)
+			candidates |= cm.particles[idx].follow_mask
+		}
+	}
+	matched := u64(0)
+	for m := candidates; m != 0; m &= m - 1 {
+		idx := intrinsics.count_trailing_zeros(m)
+		pt := &cm.particles[idx]
+		if pt.is_any || pt.name == key {
+			matched |= u64(1) << uint(idx)
+		}
+	}
+	if matched == 0 {
+		return false, xml_cm_first_mask_name(cm, candidates)
+	}
+	f.state_mask = matched
+	f.had_child = true
+	return true, ""
+}
+
+// Steps the active XML content model at container depth `depth` on child element key `raw_key`.
+// Returns `stop = true` if validation should terminate early (fatal error or first-error stop).
+@(private, cold)
+xml_cm_step :: #force_no_inline proc(
+	h: ^Checker,
+	depth: int,
+	raw_key: string,
+	at: u64,
+	is_doc_raw := false,
+	repeats := 1,
+) -> bool #no_bounds_check {
+	cmf := xml_cm_top(h, depth)
+	if cmf == nil || cmf.failed { return false }
+	if !is_doc_raw && cmf.doc_checked { return false }
+
+	local_key := raw_key
+	if !is_doc_raw && len(h.plan.target_ns) > 0 {
+		if colon := strings.index_byte(raw_key, ':'); colon > 0 {
+			local_key = raw_key[colon + 1:]
+		}
+	}
+	cm := &h.plan.content_models[cmf.cm_idx]
+	for _ in 0 ..< repeats {
+		ok, exp := xml_cm_advance(cm, cmf, local_key)
+		if ok { continue }
+		cmf.failed = true
+		cmf.err_at = at
+		cmf.err_exp = exp
+		cmf.err_kind = .Not_Allowed
+		f := &h.frames[depth - 1]
+		if .Is_Factored in f.flags {
+			return false
+		}
+		if .Is_Choice not_in f.flags || (h.sink != nil && !h.quiet) {
+			err_owner, alt_site := resolve_err_owner(h, f.owner, f.parent_b, .Is_Choice in f.flags)
+			emit_or_first(h, .Not_Allowed, at, "sequence", exp, err_owner, alt_site = alt_site)
+			cmf.emitted = !h.quiet
+		}
+		h.failed = true
+		return h.fatal != .None || (.Is_Choice not_in f.flags && can_stop_early(h))
+	}
+	return false
+}
+
+// Counts elements in a document `.Array` node (e.g. produced by `apply_xml_arrays`) so non-grouped document
+// checks step the content model once per collapsed XML sibling element.
+@(private, cold)
+xml_cm_doc_array_count :: #force_no_inline proc(doc: ^tape.Document, node: tape.Node_Index) -> int {
+	n := doc.nodes[node]
+	if n.kind != .Array { return 1 }
+	if n.spelling < tape.MAX_CHILDREN { return int(n.spelling) }
+	for cc in doc.counts {
+		if cc.node == node { return int(cc.count) }
+	}
+	cnt := 0
+	end := min(node + tape.Node_Index(n.n), tape.Node_Index(len(doc.nodes)))
+	for c := node + 1; c < end; c = tape.node_after(doc, c) {
+		cnt += 1
+	}
+	return cnt
+}
+
+// Steps the remaining `count - 1` occurrences of an already-keyed `.Array` child node in non-grouped `check_document`.
+@(private, cold)
+xml_cm_step_doc_array_rest :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document, kt: tape.Token, vn: tape.Node_Index) -> bool {
+	cnt := xml_cm_doc_array_count(doc, vn)
+	if cnt <= 1 { return false }
+	ks, owned, ok := doc_token_text(doc, kt, h.scratch)
+	if !ok {
+		h.fatal = .No_Memory
+		return true
+	}
+	defer if owned { delete(ks, h.scratch) }
+	return xml_cm_step(h, h.sp, ks, kt.lo, is_doc_raw = false, repeats = cnt - 1)
+}
+
+// Pops and checks acceptance of the XML content model for the closing object frame at `depth` (`h.sp + 1` after pop).
+@(private, cold)
+xml_cm_close :: #force_no_inline proc(
+	h: ^Checker,
+	depth: int,
+	f: ^Frame,
+	emit: bool,
+) -> (
+	cm_ok: bool,
+	cm_emitted: bool,
+	err_kind: Error_Kind,
+	err_at: u64,
+	err_exp: string,
+) #no_bounds_check {
+	if xml_cm_top(h, depth) == nil { return true, false, {}, 0, "" }
+	cmf := pop(&h.xml_state.cm_stack)
+	if cmf.failed { return false, cmf.emitted, cmf.err_kind, cmf.err_at, cmf.err_exp }
+	cm := &h.plan.content_models[cmf.cm_idx]
+	accepted: bool
+	if cm.linear {
+		accepted = cm.nullable if cmf.lin_pos < 0 else (cmf.lin_rep >= cm.particles[cmf.lin_pos].min_occ && cm.last_req <= cmf.lin_pos)
+	} else {
+		accepted = cm.nullable if !cmf.had_child else ((cmf.state_mask & cm.accept_mask) != 0)
+	}
+	if accepted { return true, false, {}, 0, "" }
+	exp: string
+	if cm.linear {
+		exp = xml_cm_next_linear_expected(cm, &cmf)
+	} else if !cmf.had_child {
+		exp = xml_cm_first_mask_name(cm, cm.first_mask)
+	} else {
+		follow := u64(0)
+		for m := cmf.state_mask; m != 0; m &= m - 1 {
+			follow |= cm.particles[intrinsics.count_trailing_zeros(m)].follow_mask
+		}
+		exp = xml_cm_first_mask_name(cm, follow)
+	}
+	if emit && (.Is_Choice not_in f.flags || (h.sink != nil && !h.quiet)) {
+		err_owner, alt_site := resolve_err_owner(h, f.owner, f.parent_b, .Is_Choice in f.flags)
+		emit_or_first(h, .Missing_Field, f.open_at, "sequence", exp, err_owner, alt_site = alt_site)
+		return false, !h.quiet, .Missing_Field, f.open_at, exp
+	}
+	return false, false, .Missing_Field, f.open_at, exp
+}
+
+// Single cold XML close hook called from `on_end_cold` only when `.Xml_Check in f.flags`.
+// Keeps JSON/YAML/TOML/CBOR `on_end_cold` at zero extra registers and zero extra instructions.
+@(private, cold)
+on_end_xml_cold :: #force_no_inline proc(h: ^Checker, f: ^Frame, s: hook.Regs) -> (hook.Regs, hook.Action, bool) #no_bounds_check {
+	cleanup_frame :: #force_inline proc(h: ^Checker, f: ^Frame) {
+		if .Key_Owned in f.flags {
+			delete(f.key_name, h.scratch)
+			f.flags -= {.Key_Owned}
+		}
+		if len(f.seen_wide) > 0 {
+			delete(f.seen_wide, h.scratch)
+			f.seen_wide = nil
+		}
+		if .Has_Tracker in f.flags { close_tracker(h) }
+	}
+	xml_clear_pending_attrs(h)
+	if .Is_Object not_in f.flags || xml_cm_top(h, h.sp + 1) == nil {
+		return s, .Next, false
+	}
+	is_factored := .Is_Factored in f.flags
+	cm_ok, cm_emitted, cm_err_kind, cm_err_at, cm_err_exp := xml_cm_close(h, h.sp + 1, f, !is_factored)
+	if h.fatal != .None {
+		cleanup_frame(h, f)
+		return s, .Stop, true
+	}
+	if cm_ok { return s, .Next, false }
+	if !is_factored {
+		h.failed = true
+		if .Is_Choice not_in f.flags && can_stop_early(h) {
+			cleanup_frame(h, f)
+			return s, .Stop, true
+		}
+		return s, .Next, false
+	}
+	cleanup_frame(h, f)
+	if .Is_Choice in f.flags { h.choice_depth -= 1 }
+	h.nf -= 1
+	closing_fo := factored_at(h, h.nf)
+	inner_cnt := closing_fo.seen_count
+	owner, open_at := closing_fo.owner, closing_fo.open_at
+	choice_sink_restore_fo(h, closing_fo, closing_fo.saved_quiet)
+	h.no_factor, h.failed = closing_fo.saved_no_factor, closing_fo.saved_failed
+	factored_cleanup(h, closing_fo)
+	if !cm_emitted && (.Is_Choice not_in f.flags || (h.sink != nil && !h.quiet)) {
+		err_owner, alt_site := resolve_err_owner(h, owner, f.parent_b, .Is_Choice in f.flags)
+		emit_or_first(h, cm_err_kind, cm_err_at, "sequence", cm_err_exp, err_owner, alt_site = alt_site)
+		if h.fatal != .None { return s, .Stop, true }
+	}
+	if .Is_Choice in f.flags && h.nf > 0 {
+		outer_fo := factored_at(h, h.nf - 1)
+		finish_choice_leaf_counts(h, outer_fo, true, inner_cnt, open_at)
+		if settle_choice(h, outer_fo, true) { return s, .Stop, true }
+		return {s.a, f.parent_b, s.c}, .Next, true
+	}
+	h.failed = true
+	if can_stop_early(h) { return s, .Stop, true }
+	return after_value(h, {s.a, f.parent_b, s.c}), .Next, true
 }
