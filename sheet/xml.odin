@@ -1,13 +1,12 @@
 package sheet
 
 import "base:runtime"
-import "core:unicode/utf8"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
-// Minimal freestanding pull XML reader and escaping writer for spreadsheet entries.
-// Zero dependency on sibling `stury:xml`. Validates UTF-8, tag nesting, matching end tags,
-// comments, processing instructions, CDATA, and standard + numeric XML character entities.
+// Minimal freestanding pull XML reader for spreadsheet entries (zero dependency on `stury:xml`).
+// Validates UTF-8, illegal XML 1.0 control bytes, tag nesting, matching end tags, duplicate
+// attributes, comments, processing instructions, CDATA, and standard + numeric XML entities.
 
 @(private)
 Xml_Token_Kind :: enum u8 {
@@ -19,35 +18,66 @@ Xml_Token_Kind :: enum u8 {
 
 @(private)
 Xml_Attr :: struct {
-	name:    string,
-	raw_val: string,
-	has_amp: bool,
+	name:      string,
+	raw_val:   string,
+	local_off: u16,
+	has_amp:   bool,
+	has_cr:    bool,
 }
 
 @(private)
 Xml_Token :: struct {
 	kind:         Xml_Token_Kind,
-	name:         string,
-	text:         string,
 	self_closing: bool,
 	is_cdata:     bool,
 	has_amp:      bool,
+	has_cr:       bool,
+	local_off:    u16,
+	name:         string,
+	text:         string,
 }
+
+@(private = "file") XML_INLINE_STACK      :: 32
+@(private = "file") XML_INLINE_ATTRS      :: 16
+@(private = "file") XML_DUP_MAP_THRESHOLD :: 32
 
 @(private)
 Xml_Reader :: struct {
-	src:         []u8,
-	pos:         int,
-	max_depth:   int,
-	lax_utf8:    bool,
-	tolerated:   bool,
-	saw_root:    bool,
-	closed_root: bool,
-	stack:       [dynamic]string,
-	attrs:       [dynamic]Xml_Attr,
-	steps:       ^u64,
-	step_limit:  u64,
-	allocator:   runtime.Allocator,
+	src:            []u8,
+	pos:            int,
+	max_depth:      int,
+	depth:          int,
+	n_attrs:        int,
+	lax_utf8:       bool,
+	tolerated:      bool,
+	saw_root:       bool,
+	closed_root:    bool,
+	inline_stack:   [XML_INLINE_STACK]string,
+	overflow_stack: [dynamic]string,
+	inline_attrs:   [XML_INLINE_ATTRS]Xml_Attr,
+	overflow_attrs: [dynamic]Xml_Attr,
+	steps:          ^u64,
+	step_limit:     u64,
+	allocator:      runtime.Allocator,
+}
+
+@(private = "file") XML_CF_WS         :: u8(1 << 0)
+@(private = "file") XML_CF_NAME_START :: u8(1 << 1)
+@(private = "file") XML_CF_NAME_CHAR  :: u8(1 << 2)
+@(private = "file") XML_CF_TEXT_STOP  :: u8(1 << 3) // '<', '&', ']', '\r'
+
+@(private = "file") XML_CF_NS :: XML_CF_NAME_START | XML_CF_NAME_CHAR
+
+@(private = "file", rodata)
+XML_CHAR_FLAGS := [256]u8{
+	'\t' = XML_CF_WS, '\n' = XML_CF_WS, '\r' = XML_CF_WS | XML_CF_TEXT_STOP, ' ' = XML_CF_WS,
+	'&'  = XML_CF_TEXT_STOP, '<' = XML_CF_TEXT_STOP, ']' = XML_CF_TEXT_STOP,
+	'-'  = XML_CF_NAME_CHAR, '.' = XML_CF_NAME_CHAR,
+	'0' ..= '9' = XML_CF_NAME_CHAR,
+	':'  = XML_CF_NS, '_' = XML_CF_NS,
+	'A' ..= 'Z' = XML_CF_NS,
+	'a' ..= 'z' = XML_CF_NS,
+	0x80 ..= 0xFF = XML_CF_NS,
 }
 
 @(private, require_results)
@@ -62,39 +92,25 @@ xml_reader_init :: proc(
 ) -> tape.Error {
 	bom := spell.bom_length(src)
 	body := src[bom:]
-	tolerated := false
-	if !utf8.valid_string(string(body)) {
-		if !lax_utf8 {
-			return fault_at(u64(bom), .Invalid_Utf8)
-		}
-		tolerated = true
-	}
-	// Reject raw illegal XML 1.0 control bytes and forbidden non-characters (U+FFFE, U+FFFF).
-	for i := 0; i < len(body); i += 1 {
-		c := body[i]
-		if c < 0x20 && c != '\t' && c != '\n' && c != '\r' {
-			return fault_at(u64(bom + i), .Bad_Xml)
-		}
-		if c == 0xEF && i + 2 < len(body) && body[i + 1] == 0xBF && (body[i + 2] == 0xBE || body[i + 2] == 0xBF) {
-			return fault_at(u64(bom + i), .Bad_Xml)
-		}
-	}
+	tolerated := xml_validate_bytes(body, bom, lax_utf8) or_return
 	cap_d := int(min(max_depth, u64(max(int))))
 	if cap_d <= 0 {
 		cap_d = 10_000
 	}
-	r^ = {
-		src        = body,
-		pos        = 0,
-		max_depth  = cap_d,
-		lax_utf8   = lax_utf8,
-		tolerated  = tolerated,
-		stack      = make([dynamic]string, allocator),
-		attrs      = make([dynamic]Xml_Attr, allocator),
-		steps      = steps,
-		step_limit = step_limit,
-		allocator  = allocator,
-	}
+	r.src = body
+	r.pos = 0
+	r.max_depth = cap_d
+	r.depth = 0
+	r.n_attrs = 0
+	r.lax_utf8 = lax_utf8
+	r.tolerated = tolerated
+	r.saw_root = false
+	r.closed_root = false
+	r.overflow_stack = make([dynamic]string, allocator)
+	r.overflow_attrs = make([dynamic]Xml_Attr, allocator)
+	r.steps = steps
+	r.step_limit = step_limit
+	r.allocator = allocator
 	return nil
 }
 
@@ -103,24 +119,64 @@ xml_reader_destroy :: proc(r: ^Xml_Reader) {
 	if r == nil {
 		return
 	}
-	delete(r.stack)
-	delete(r.attrs)
-	r^ = {}
+	delete(r.overflow_stack)
+	delete(r.overflow_attrs)
+	r.overflow_stack = {}
+	r.overflow_attrs = {}
+	r.depth = 0
+	r.n_attrs = 0
 }
 
 @(private)
-xml_is_ws :: #force_inline proc "contextless" (c: u8) -> bool {
-	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+xml_attrs :: #force_inline proc "contextless" (r: ^Xml_Reader) -> []Xml_Attr #no_bounds_check {
+	if len(r.overflow_attrs) > 0 {
+		return r.overflow_attrs[:]
+	}
+	return r.inline_attrs[:r.n_attrs]
+}
+
+@(private = "file")
+xml_stack_push :: #force_inline proc(r: ^Xml_Reader, name: string) -> runtime.Allocator_Error #no_bounds_check {
+	if r.depth < XML_INLINE_STACK {
+		r.inline_stack[r.depth] = name
+		r.depth += 1
+		return nil
+	}
+	append(&r.overflow_stack, name) or_return
+	r.depth += 1
+	return nil
+}
+
+@(private = "file")
+xml_stack_top :: #force_inline proc "contextless" (r: ^Xml_Reader) -> string #no_bounds_check {
+	if r.depth <= XML_INLINE_STACK {
+		return r.inline_stack[r.depth - 1]
+	}
+	return r.overflow_stack[r.depth - XML_INLINE_STACK - 1]
+}
+
+@(private = "file")
+xml_stack_pop :: #force_inline proc(r: ^Xml_Reader) {
+	if r.depth > XML_INLINE_STACK {
+		pop(&r.overflow_stack)
+	}
+	r.depth -= 1
 }
 
 @(private)
-xml_is_name_start :: #force_inline proc "contextless" (c: u8) -> bool {
-	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == ':' || c >= 0x80
-}
-
-@(private)
-xml_is_name_char :: #force_inline proc "contextless" (c: u8) -> bool {
-	return xml_is_name_start(c) || (c >= '0' && c <= '9') || c == '-' || c == '.'
+xml_attr_push :: #force_inline proc(r: ^Xml_Reader, a: Xml_Attr) -> runtime.Allocator_Error #no_bounds_check {
+	if len(r.overflow_attrs) == 0 {
+		if r.n_attrs < XML_INLINE_ATTRS {
+			r.inline_attrs[r.n_attrs] = a
+			r.n_attrs += 1
+			return nil
+		}
+		reserve(&r.overflow_attrs, XML_INLINE_ATTRS * 2) or_return
+		append(&r.overflow_attrs, ..r.inline_attrs[:]) or_return
+	}
+	append(&r.overflow_attrs, a) or_return
+	r.n_attrs += 1
+	return nil
 }
 
 // Returns the local part of a possibly namespace-prefixed XML name (`"r:id"` -> `"id"`).
@@ -135,6 +191,16 @@ xml_local_name :: #force_inline proc "contextless" (name: string) -> string #no_
 }
 
 @(private)
+xml_tok_local :: #force_inline proc "contextless" (tok: Xml_Token) -> string #no_bounds_check {
+	return tok.name[tok.local_off:]
+}
+
+@(private)
+xml_attr_local :: #force_inline proc "contextless" (a: Xml_Attr) -> string #no_bounds_check {
+	return a.name[a.local_off:]
+}
+
+@(private)
 xml_find_attr :: proc "contextless" (attrs: []Xml_Attr, exact_name: string) -> (Xml_Attr, bool) {
 	for a in attrs {
 		if a.name == exact_name {
@@ -144,46 +210,57 @@ xml_find_attr :: proc "contextless" (attrs: []Xml_Attr, exact_name: string) -> (
 	return {}, false
 }
 
-@(private)
-xml_find_attr_local :: proc "contextless" (attrs: []Xml_Attr, local_name: string) -> (Xml_Attr, bool) {
-	for a in attrs {
-		if xml_local_name(a.name) == local_name {
-			return a, true
-		}
-	}
-	return {}, false
-}
-
+// Reads an XML Name and computes `local_off` (byte offset after the last `:`, or 0 if unprefixed).
 @(private, require_results)
-xml_read_name :: proc "contextless" (src: []u8, pos: ^int) -> (name: string, ok: bool) #no_bounds_check {
+xml_read_name :: #force_inline proc "contextless" (src: []u8, pos: ^int) -> (name: string, local_off: u16, ok: bool) #no_bounds_check {
 	p := pos^
-	if p >= len(src) || !xml_is_name_start(src[p]) {
-		return "", false
+	n := len(src)
+	if p >= n || XML_CHAR_FLAGS[src[p]] & XML_CF_NAME_START == 0 {
+		return "", 0, false
 	}
 	start := p
+	last_colon := -1
+	if src[p] == ':' {
+		last_colon = p
+	}
 	p += 1
-	for p < len(src) && xml_is_name_char(src[p]) {
+	for p < n {
+		c := src[p]
+		if XML_CHAR_FLAGS[c] & XML_CF_NAME_CHAR == 0 {
+			break
+		}
+		if c == ':' {
+			last_colon = p
+		}
 		p += 1
 	}
 	pos^ = p
-	return string(src[start:p]), true
+	if last_colon >= 0 && last_colon + 1 - start <= int(max(u16)) {
+		local_off = u16(last_colon + 1 - start)
+	}
+	return string(src[start:p]), local_off, true
 }
 
 @(private)
 xml_skip_ws :: #force_inline proc "contextless" (src: []u8, pos: ^int) #no_bounds_check {
 	p := pos^
-	for p < len(src) && xml_is_ws(src[p]) {
+	n := len(src)
+	for p < n && XML_CHAR_FLAGS[src[p]] & XML_CF_WS != 0 {
 		p += 1
 	}
 	pos^ = p
 }
 
-@(private)
+@(private = "file")
 xml_skip_doctype :: proc "contextless" (src: []u8, pos: ^int) -> bool #no_bounds_check {
 	p := pos^
+	n := len(src)
+	if p >= n || XML_CHAR_FLAGS[src[p]] & XML_CF_WS == 0 {
+		return false
+	}
 	depth := 1
 	in_quote: u8 = 0
-	for p < len(src) && depth > 0 {
+	for p < n && depth > 0 {
 		c := src[p]
 		if in_quote != 0 {
 			if c == in_quote {
@@ -208,12 +285,66 @@ xml_skip_doctype :: proc "contextless" (src: []u8, pos: ^int) -> bool #no_bounds
 	return true
 }
 
-// Advances to the next XML token (`Start_Elem`, `End_Elem`, `Text`, or `Eof`).
-// When returning `Start_Elem`, attributes are available in `r.attrs[:]`.
-// Self-closing elements (`<tag/>`) set `tok.self_closing = true` and do NOT push onto `r.stack`.
+// Parses `= "value"` (or `'value'`) starting at `q^`, validates entities, and pushes the attribute onto `r`.
 @(private, require_results)
-xml_next :: proc(r: ^Xml_Reader) -> (tok: Xml_Token, err: tape.Error) {
-	clear(&r.attrs)
+xml_read_attr_rhs :: #force_inline proc(
+	r: ^Xml_Reader,
+	q_in: int,
+	aname: string,
+	aloc: u16,
+) -> (q_out: int, err: tape.Error) #no_bounds_check {
+	src := r.src
+	n := len(src)
+	q := q_in
+	xml_skip_ws(src, &q)
+	if q >= n || src[q] != '=' {
+		return 0, fault_at(u64(q), .Bad_Xml)
+	}
+	q += 1
+	xml_skip_ws(src, &q)
+	if q >= n || (src[q] != '"' && src[q] != '\'') {
+		return 0, fault_at(u64(q), .Bad_Xml)
+	}
+	quote := src[q]
+	q += 1
+	vstart := q
+	has_amp := false
+	has_cr_v := false
+	for q < n {
+		vc := src[q]
+		if vc == quote {
+			break
+		}
+		if vc == '&' {
+			has_amp = true
+		} else if vc == '\r' {
+			has_cr_v = true
+		} else if vc == '<' {
+			return 0, fault_at(u64(q), .Bad_Xml)
+		}
+		q += 1
+	}
+	if q >= n {
+		return 0, fault_at(u64(vstart), .Truncated)
+	}
+	raw_val := string(src[vstart:q])
+	if has_amp {
+		xml_validate_entities(raw_val, vstart) or_return
+	}
+	q += 1
+	xml_attr_push(r, Xml_Attr{name = aname, raw_val = raw_val, local_off = aloc, has_amp = has_amp, has_cr = has_cr_v}) or_return
+	return q, nil
+}
+
+// Advances to the next XML token (`Start_Elem`, `End_Elem`, `Text`, or `Eof`).
+// When returning `Start_Elem`, attributes are available via `xml_attrs(r)`.
+// Self-closing elements (`<tag/>`) set `tok.self_closing = true` and do NOT push onto the stack.
+@(private, require_results)
+xml_next :: proc(r: ^Xml_Reader) -> (tok: Xml_Token, err: tape.Error) #no_bounds_check {
+	r.n_attrs = 0
+	if len(r.overflow_attrs) > 0 {
+		clear(&r.overflow_attrs)
+	}
 	src := r.src
 	n := len(src)
 
@@ -221,23 +352,33 @@ xml_next :: proc(r: ^Xml_Reader) -> (tok: Xml_Token, err: tape.Error) {
 		if r.steps != nil && r.step_limit > 0 {
 			bump_steps(r.steps, r.step_limit) or_return
 		}
-		if src[r.pos] != '<' {
-			start := r.pos
+		p := r.pos
+		if src[p] != '<' {
+			start := p
 			has_amp := false
-			for r.pos < n && src[r.pos] != '<' {
-				c := src[r.pos]
-				if c == '&' {
-					has_amp = true
-				} else if c == ']' && r.pos + 2 < n && src[r.pos + 1] == ']' && src[r.pos + 2] == '>' {
-					return {}, fault_at(u64(r.pos), .Bad_Xml)
+			has_cr_v := false
+			for p < n {
+				c := src[p]
+				if XML_CHAR_FLAGS[c] & XML_CF_TEXT_STOP != 0 {
+					if c == '<' {
+						break
+					}
+					if c == '&' {
+						has_amp = true
+					} else if c == '\r' {
+						has_cr_v = true
+					} else if p + 2 < n && src[p + 1] == ']' && src[p + 2] == '>' {
+						r.pos = p
+						return {}, fault_at(u64(p), .Bad_Xml)
+					}
 				}
-				r.pos += 1
+				p += 1
 			}
-			raw := string(src[start:r.pos])
-			if len(r.stack) == 0 {
-				// Outside root element, only whitespace is permitted.
-				for b in transmute([]u8)raw {
-					if !xml_is_ws(b) {
+			r.pos = p
+			raw := string(src[start:p])
+			if r.depth == 0 {
+				for k := start; k < p; k += 1 {
+					if XML_CHAR_FLAGS[src[k]] & XML_CF_WS == 0 {
 						return {}, fault_at(u64(start), .Bad_Xml)
 					}
 				}
@@ -246,27 +387,56 @@ xml_next :: proc(r: ^Xml_Reader) -> (tok: Xml_Token, err: tape.Error) {
 			if has_amp {
 				xml_validate_entities(raw, start) or_return
 			}
-			return {kind = .Text, text = raw, has_amp = has_amp}, nil
+			return {kind = .Text, text = raw, has_amp = has_amp, has_cr = has_cr_v}, nil
 		}
 
 		// Starts with '<'.
-		lt := r.pos
+		lt := p
 		if lt + 1 >= n {
 			return {}, fault_at(u64(lt), .Truncated)
 		}
 		next := src[lt + 1]
 
-		// Processing instruction or XML declaration `<? ... ?>`.
+		// End tag `</name>`.
+		if next == '/' {
+			q := lt + 2
+			name, loc_off, ok := xml_read_name(src, &q)
+			if !ok {
+				return {}, fault_at(u64(lt), .Bad_Xml)
+			}
+			xml_skip_ws(src, &q)
+			if q >= n || src[q] != '>' {
+				return {}, fault_at(u64(q), .Bad_Xml)
+			}
+			r.pos = q + 1
+			if r.depth == 0 || xml_stack_top(r) != name {
+				return {}, fault_at(u64(lt), .Bad_Xml)
+			}
+			xml_stack_pop(r)
+			if r.depth == 0 {
+				r.closed_root = true
+			}
+			return {kind = .End_Elem, name = name, local_off = loc_off}, nil
+		}
+
+		// Processing instruction or XML declaration `<?target ...?>`.
 		if next == '?' {
-			p := lt + 2
+			q := lt + 2
+			_, _, tok_ok := xml_read_name(src, &q)
+			if !tok_ok {
+				return {}, fault_at(u64(lt), .Bad_Xml)
+			}
+			if q < n && XML_CHAR_FLAGS[src[q]] & XML_CF_WS == 0 && !(q + 1 < n && src[q] == '?' && src[q + 1] == '>') {
+				return {}, fault_at(u64(q), .Bad_Xml)
+			}
 			found := false
-			for p + 1 < n {
-				if src[p] == '?' && src[p + 1] == '>' {
-					r.pos = p + 2
+			for q + 1 < n {
+				if src[q] == '?' && src[q + 1] == '>' {
+					r.pos = q + 2
 					found = true
 					break
 				}
-				p += 1
+				q += 1
 			}
 			if !found {
 				return {}, fault_at(u64(lt), .Bad_Xml)
@@ -277,19 +447,18 @@ xml_next :: proc(r: ^Xml_Reader) -> (tok: Xml_Token, err: tape.Error) {
 		// Comment `<!-- ... -->`, CDATA `<![CDATA[ ... ]]>`, or DOCTYPE `<!DOCTYPE ...>`.
 		if next == '!' {
 			if lt + 3 < n && src[lt + 2] == '-' && src[lt + 3] == '-' {
-				p := lt + 4
+				q := lt + 4
 				found := false
-				for p + 2 < n {
-					if src[p] == '-' && src[p + 1] == '-' {
-						if src[p + 2] == '>' {
-							r.pos = p + 3
+				for q + 2 < n {
+					if src[q] == '-' && src[q + 1] == '-' {
+						if src[q + 2] == '>' {
+							r.pos = q + 3
 							found = true
 							break
 						}
-						// `--` is forbidden inside XML comments.
-						return {}, fault_at(u64(p), .Bad_Xml)
+						return {}, fault_at(u64(q), .Bad_Xml)
 					}
-					p += 1
+					q += 1
 				}
 				if !found {
 					return {}, fault_at(u64(lt), .Bad_Xml)
@@ -297,66 +466,44 @@ xml_next :: proc(r: ^Xml_Reader) -> (tok: Xml_Token, err: tape.Error) {
 				continue
 			}
 			if lt + 8 < n && string(src[lt + 2:lt + 9]) == "[CDATA[" {
-				if len(r.stack) == 0 {
+				if r.depth == 0 {
 					return {}, fault_at(u64(lt), .Bad_Xml)
 				}
-				p := lt + 9
-				start := p
-				found := false
-				for p + 2 < n {
-					if src[p] == ']' && src[p + 1] == ']' && src[p + 2] == '>' {
-						r.pos = p + 3
-						found = true
-						return {kind = .Text, text = string(src[start:p]), is_cdata = true}, nil
+				q := lt + 9
+				start := q
+				has_cr_v := false
+				for q + 2 < n {
+					if src[q] == ']' && src[q + 1] == ']' && src[q + 2] == '>' {
+						r.pos = q + 3
+						return {kind = .Text, text = string(src[start:q]), is_cdata = true, has_cr = has_cr_v}, nil
 					}
-					p += 1
+					if src[q] == '\r' {
+						has_cr_v = true
+					}
+					q += 1
 				}
-				if !found {
-					return {}, fault_at(u64(lt), .Bad_Xml)
-				}
+				return {}, fault_at(u64(lt), .Bad_Xml)
 			}
 			if lt + 8 < n && string(src[lt + 2:lt + 9]) == "DOCTYPE" {
 				if r.saw_root {
 					return {}, fault_at(u64(lt), .Bad_Xml)
 				}
-				p := lt + 9
-				if !xml_skip_doctype(src, &p) {
+				q := lt + 9
+				if !xml_skip_doctype(src, &q) {
 					return {}, fault_at(u64(lt), .Bad_Xml)
 				}
-				r.pos = p
+				r.pos = q
 				continue
 			}
 			return {}, fault_at(u64(lt), .Bad_Xml)
-		}
-
-		// End tag `</name>`.
-		if next == '/' {
-			p := lt + 2
-			name, ok := xml_read_name(src, &p)
-			if !ok {
-				return {}, fault_at(u64(lt), .Bad_Xml)
-			}
-			xml_skip_ws(src, &p)
-			if p >= n || src[p] != '>' {
-				return {}, fault_at(u64(p), .Bad_Xml)
-			}
-			r.pos = p + 1
-			if len(r.stack) == 0 || r.stack[len(r.stack) - 1] != name {
-				return {}, fault_at(u64(lt), .Bad_Xml)
-			}
-			pop(&r.stack)
-			if len(r.stack) == 0 {
-				r.closed_root = true
-			}
-			return {kind = .End_Elem, name = name}, nil
 		}
 
 		// Start tag `<name ...>` or `<name .../>`.
 		if r.closed_root {
 			return {}, fault_at(u64(lt), .Bad_Xml)
 		}
-		p := lt + 1
-		name, ok := xml_read_name(src, &p)
+		q := lt + 1
+		name, loc_off, ok := xml_read_name(src, &q)
 		if !ok {
 			return {}, fault_at(u64(lt), .Bad_Xml)
 		}
@@ -365,372 +512,64 @@ xml_next :: proc(r: ^Xml_Reader) -> (tok: Xml_Token, err: tape.Error) {
 		self_closing := false
 		for {
 			had_ws := false
-			for p < n && xml_is_ws(src[p]) {
+			for q < n && XML_CHAR_FLAGS[src[q]] & XML_CF_WS != 0 {
 				had_ws = true
-				p += 1
+				q += 1
 			}
-			if p >= n {
+			if q >= n {
 				return {}, fault_at(u64(lt), .Truncated)
 			}
-			if src[p] == '>' {
-				p += 1
+			c := src[q]
+			if c == '>' {
+				q += 1
 				break
 			}
-			if src[p] == '/' {
-				if p + 1 >= n || src[p + 1] != '>' {
-					return {}, fault_at(u64(p), .Bad_Xml)
+			if c == '/' {
+				if q + 1 >= n || src[q + 1] != '>' {
+					return {}, fault_at(u64(q), .Bad_Xml)
 				}
 				self_closing = true
-				p += 2
+				q += 2
 				break
 			}
 			if !had_ws {
-				return {}, fault_at(u64(p), .Bad_Xml)
+				return {}, fault_at(u64(q), .Bad_Xml)
 			}
-			attr_pos := p
-			aname, aok := xml_read_name(src, &p)
+			if r.steps != nil && r.step_limit > 0 {
+				bump_steps(r.steps, r.step_limit) or_return
+			}
+			attr_pos := q
+			aname, aloc, aok := xml_read_name(src, &q)
 			if !aok {
-				return {}, fault_at(u64(p), .Bad_Xml)
+				return {}, fault_at(u64(q), .Bad_Xml)
 			}
-			for prev in r.attrs {
+			if r.n_attrs >= XML_DUP_MAP_THRESHOLD {
+				q, self_closing = xml_read_many_attrs(r, q, lt, aname, aloc, attr_pos) or_return
+				break
+			}
+			for prev in xml_attrs(r) {
 				if prev.name == aname {
 					return {}, fault_at(u64(attr_pos), .Bad_Xml)
 				}
 			}
-			xml_skip_ws(src, &p)
-			if p >= n || src[p] != '=' {
-				return {}, fault_at(u64(p), .Bad_Xml)
-			}
-			p += 1
-			xml_skip_ws(src, &p)
-			if p >= n || (src[p] != '"' && src[p] != '\'') {
-				return {}, fault_at(u64(p), .Bad_Xml)
-			}
-			quote := src[p]
-			p += 1
-			vstart := p
-			has_amp := false
-			for p < n && src[p] != quote {
-				if src[p] == '&' {
-					has_amp = true
-				} else if src[p] == '<' {
-					return {}, fault_at(u64(p), .Bad_Xml)
-				}
-				p += 1
-			}
-			if p >= n {
-				return {}, fault_at(u64(vstart), .Truncated)
-			}
-			raw_val := string(src[vstart:p])
-			if has_amp {
-				xml_validate_entities(raw_val, vstart) or_return
-			}
-			p += 1
-			if _, aerr := append(&r.attrs, Xml_Attr{name = aname, raw_val = raw_val, has_amp = has_amp}); aerr != nil {
-				return {}, aerr
-			}
+
+			q = xml_read_attr_rhs(r, q, aname, aloc) or_return
 		}
 
-		r.pos = p
+		r.pos = q
 		if !self_closing {
-			if len(r.stack) >= r.max_depth {
+			if r.depth >= r.max_depth {
 				return {}, tape.Exceeded{at = u64(lt), kind = .Depth}
 			}
-			if _, aerr := append(&r.stack, name); aerr != nil {
-				return {}, aerr
-			}
-		} else if len(r.stack) == 0 {
+			xml_stack_push(r, name) or_return
+		} else if r.depth == 0 {
 			r.closed_root = true
 		}
-		return {kind = .Start_Elem, name = name, self_closing = self_closing}, nil
+		return {kind = .Start_Elem, name = name, local_off = loc_off, self_closing = self_closing}, nil
 	}
 
-	if !r.saw_root || len(r.stack) != 0 {
+	if !r.saw_root || r.depth != 0 {
 		return {}, fault_at(u64(r.pos), .Truncated)
 	}
 	return {kind = .Eof}, nil
-}
-
-// Appends decoded XML text (expanding standard & numeric character references) to `dst`.
-@(private, require_results)
-xml_unescape_append :: proc(dst: ^[dynamic]u8, raw: string, is_cdata: bool, has_amp: bool) -> tape.Error {
-	if len(raw) == 0 {
-		return nil
-	}
-	if is_cdata || !has_amp {
-		// Still normalize CR / CRLF -> LF per XML 1.0 §2.11 if needed, or copy directly when no '\r'.
-		if !has_cr(raw) {
-			if _, aerr := append(dst, ..transmute([]u8)raw); aerr != nil {
-				return aerr
-			}
-			return nil
-		}
-		b := transmute([]u8)raw
-		for i := 0; i < len(b); i += 1 {
-			c := b[i]
-			if c == '\r' {
-				if i + 1 < len(b) && b[i + 1] == '\n' {
-					i += 1
-				}
-				if _, aerr := append(dst, '\n'); aerr != nil {
-					return aerr
-				}
-			} else {
-				if _, aerr := append(dst, c); aerr != nil {
-					return aerr
-				}
-			}
-		}
-		return nil
-	}
-
-	b := transmute([]u8)raw
-	i := 0
-	for i < len(b) {
-		c := b[i]
-		if c == '\r' {
-			if i + 1 < len(b) && b[i + 1] == '\n' {
-				i += 1
-			}
-			if _, aerr := append(dst, '\n'); aerr != nil {
-				return aerr
-			}
-			i += 1
-			continue
-		}
-		if c != '&' {
-			start := i
-			for i < len(b) && b[i] != '&' && b[i] != '\r' {
-				i += 1
-			}
-			if _, aerr := append(dst, ..b[start:i]); aerr != nil {
-				return aerr
-			}
-			continue
-		}
-
-		// Entity reference `&...;`.
-		semi := -1
-		lim := min(len(b), i + 16)
-		for j in i + 1 ..< lim {
-			if b[j] == ';' {
-				semi = j
-				break
-			}
-		}
-		if semi < 0 {
-			return fault_at(u64(i), .Bad_Xml)
-		}
-		ent := string(b[i + 1:semi])
-		switch ent {
-		case "amp":
-			if _, aerr := append(dst, '&'); aerr != nil { return aerr }
-		case "lt":
-			if _, aerr := append(dst, '<'); aerr != nil { return aerr }
-		case "gt":
-			if _, aerr := append(dst, '>'); aerr != nil { return aerr }
-		case "quot":
-			if _, aerr := append(dst, '"'); aerr != nil { return aerr }
-		case "apos":
-			if _, aerr := append(dst, '\''); aerr != nil { return aerr }
-		case:
-			if len(ent) < 2 || ent[0] != '#' {
-				return fault_at(u64(i), .Bad_Xml)
-			}
-			cp, cp_ok := parse_xml_char_ref(ent[1:])
-			if !cp_ok {
-				return fault_at(u64(i), .Bad_Xml)
-			}
-			enc, enc_n := utf8.encode_rune(cp)
-			if _, aerr := append(dst, ..enc[:enc_n]); aerr != nil {
-				return aerr
-			}
-		}
-		i = semi + 1
-	}
-	return nil
-}
-
-@(private)
-has_cr :: #force_inline proc "contextless" (s: string) -> bool {
-	for c in transmute([]u8)s {
-		if c == '\r' {
-			return true
-		}
-	}
-	return false
-}
-
-// Validates every `&...;` entity or character reference in `raw` without allocating.
-@(private, require_results)
-xml_validate_entities :: proc "contextless" (raw: string, base_pos: int) -> tape.Error {
-	b := transmute([]u8)raw
-	i := 0
-	for i < len(b) {
-		if b[i] != '&' {
-			i += 1
-			continue
-		}
-		semi := -1
-		lim := min(len(b), i + 16)
-		for j in i + 1 ..< lim {
-			if b[j] == ';' {
-				semi = j
-				break
-			}
-		}
-		if semi < 0 {
-			return fault_at(u64(base_pos + i), .Bad_Xml)
-		}
-		ent := string(b[i + 1:semi])
-		switch ent {
-		case "amp", "lt", "gt", "quot", "apos":
-		case:
-			if len(ent) < 2 || ent[0] != '#' {
-				return fault_at(u64(base_pos + i), .Bad_Xml)
-			}
-			if _, ok := parse_xml_char_ref(ent[1:]); !ok {
-				return fault_at(u64(base_pos + i), .Bad_Xml)
-			}
-		}
-		i = semi + 1
-	}
-	return nil
-}
-
-@(private)
-parse_xml_char_ref :: proc "contextless" (body: string) -> (r: rune, ok: bool) {
-	if len(body) == 0 {
-		return 0, false
-	}
-	v := u32(0)
-	// XML 1.0 §4.1 requires lowercase `x` in hex character references (`&#x...;`).
-	if body[0] == 'x' {
-		if len(body) < 2 {
-			return 0, false
-		}
-		for c in transmute([]u8)body[1:] {
-			d: u32
-			switch {
-			case c >= '0' && c <= '9': d = u32(c - '0')
-			case c >= 'a' && c <= 'f': d = u32(c - 'a' + 10)
-			case c >= 'A' && c <= 'F': d = u32(c - 'A' + 10)
-			case: return 0, false
-			}
-			if v > 0x10FFFF {
-				return 0, false
-			}
-			v = v * 16 + d
-		}
-	} else {
-		for c in transmute([]u8)body {
-			if c < '0' || c > '9' {
-				return 0, false
-			}
-			if v > 0x10FFFF {
-				return 0, false
-			}
-			v = v * 10 + u32(c - '0')
-		}
-	}
-	// XML 1.0 valid Char production: #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF].
-	valid := v == 0x09 || v == 0x0A || v == 0x0D ||
-		(v >= 0x20 && v <= 0xD7FF) ||
-		(v >= 0xE000 && v <= 0xFFFD) ||
-		(v >= 0x10000 && v <= 0x10FFFF)
-	if !valid {
-		return 0, false
-	}
-	return rune(v), true
-}
-
-// Decodes an attribute value, returning `attr.raw_val` directly when no entities exist.
-@(private, require_results)
-xml_attr_value :: proc(attr: Xml_Attr, scratch: ^[dynamic]u8) -> (val: string, err: tape.Error) {
-	if !attr.has_amp && !has_cr(attr.raw_val) {
-		return attr.raw_val, nil
-	}
-	clear(scratch)
-	xml_unescape_append(scratch, attr.raw_val, false, attr.has_amp) or_return
-	return string(scratch[:]), nil
-}
-
-// Validates that `xml_bytes` is well-formed XML to EOF.
-@(private, require_results)
-xml_validate_well_formed :: proc(
-	xml_bytes: []u8,
-	max_depth: u64,
-	lax_utf8: bool,
-	steps: ^u64,
-	step_limit: u64,
-	allocator: runtime.Allocator,
-) -> (tolerated: bool, err: tape.Error) {
-	xr: Xml_Reader
-	xml_reader_init(&xr, xml_bytes, max_depth, lax_utf8, steps, step_limit, allocator) or_return
-	defer xml_reader_destroy(&xr)
-	scratch := make([dynamic]u8, allocator)
-	defer delete(scratch)
-	for {
-		tok := xml_next(&xr) or_return
-		if tok.kind == .Eof {
-			return xr.tolerated, nil
-		}
-		if tok.kind == .Start_Elem {
-			for a in xr.attrs {
-				if a.has_amp {
-					clear(&scratch)
-					xml_unescape_append(&scratch, a.raw_val, false, true) or_return
-				}
-			}
-		} else if tok.kind == .Text && tok.has_amp && !tok.is_cdata {
-			clear(&scratch)
-			xml_unescape_append(&scratch, tok.text, false, true) or_return
-		}
-	}
-}
-
-// ============================================================================
-// XML Escaping Writer Helpers
-// ============================================================================
-
-@(private)
-xml_has_illegal_ctrl :: proc "contextless" (s: string) -> bool {
-	b := transmute([]u8)s
-	for i := 0; i < len(b); i += 1 {
-		c := b[i]
-		if c < 0x20 && c != '\t' && c != '\n' && c != '\r' {
-			return true
-		}
-		if c == 0xEF && i + 2 < len(b) && b[i + 1] == 0xBF && (b[i + 2] == 0xBE || b[i + 2] == 0xBF) {
-			return true
-		}
-	}
-	return false
-}
-
-@(private, require_results)
-xml_append_escaped :: proc(dst: ^[dynamic]u8, s: string) -> runtime.Allocator_Error {
-	b := transmute([]u8)s
-	start := 0
-	for i := 0; i < len(b); i += 1 {
-		esc: string
-		switch b[i] {
-		case '&':  esc = "&amp;"
-		case '<':  esc = "&lt;"
-		case '>':  esc = "&gt;"
-		case '"':  esc = "&quot;"
-		case '\'': esc = "&apos;"
-		case '\r': esc = "&#13;"
-		case:      continue
-		}
-		if i > start {
-			append(dst, ..b[start:i]) or_return
-		}
-		append(dst, ..transmute([]u8)esc) or_return
-		start = i + 1
-	}
-	if start < len(b) {
-		append(dst, ..b[start:]) or_return
-	}
-	return nil
 }

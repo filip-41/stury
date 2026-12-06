@@ -10,7 +10,7 @@ import "stury:lib/core/hook"
 NO_FAULT :: max(u64)
 
 // A number folded from a tag: where it ends, its spelling, or the fault.
-@(private)
+@(private = "file")
 Folded :: struct {
 	end:      u64,
 	spelling: u16,
@@ -31,7 +31,7 @@ folded :: proc "contextless" (src: []u8, i: u64, tag: u64, strict: bool) -> (r: 
 			r.fault = s.fault
 			return
 		}
-		if strict && (s.spelling & STR_INDEF != 0 || s.n <= 8 || src[s.lo] == 0) {
+		if strict && (s.spelling & STR_INDEF != 0 || s.n <= 8 || src[s.lo] == 0 || !shortest(src[i] & 31, s.n)) {
 			r.fault = fault(i, .Bad_Char, .Not_Preferred)
 			return
 		}
@@ -40,11 +40,14 @@ folded :: proc "contextless" (src: []u8, i: u64, tag: u64, strict: bool) -> (r: 
 		r.end, r.fault = decimal_item(src, i, strict)
 		r.spelling = NUMBER_BIGFLOAT if tag == 5 else NUMBER_DECIMAL
 	}
+	if r.fault == 0 && r.end - i > u64(max(u32)) {
+		r.fault = fault(i, .Too_Wide)
+	}
 	return
 }
 
 // Reads the array of an exponent and a mantissa at `i` for tags 4 and 5.
-@(private)
+@(private = "file")
 decimal_item :: proc "contextless" (src: []u8, i: u64, strict: bool) -> (end: u64, f: hook.Walk_Result) {
 	n := u64(len(src))
 	b := src[i]
@@ -60,6 +63,9 @@ decimal_item :: proc "contextless" (src: []u8, i: u64, strict: bool) -> (end: u6
 		}
 		if arg != 2 {
 			return 0, fault(i, .Bad_Char, .Bad_Tag_Content)
+		}
+		if strict && !shortest(b & 31, arg) {
+			return 0, fault(i, .Bad_Char, .Not_Preferred)
 		}
 		pos = i + hl
 	} else if strict {
@@ -88,6 +94,9 @@ decimal_item :: proc "contextless" (src: []u8, i: u64, strict: bool) -> (end: u6
 			}
 			if tag != 2 && tag != 3 {
 				return 0, fault(pos, .Bad_Char, .Bad_Tag_Content)
+			}
+			if strict && !shortest(c & 31, tag) {
+				return 0, fault(pos, .Bad_Char, .Not_Preferred)
 			}
 			if pos + hl >= n {
 				return 0, fault(n, .Truncated)
@@ -135,7 +144,7 @@ tag_content_fault :: #force_inline proc "contextless" (src: []u8, i: u64, tag: u
 }
 
 // `tag_content_fault` for tag 0, which holds a date-time text.
-@(private)
+@(private = "file")
 date_fault :: #force_no_inline proc "contextless" (src: []u8, i: u64) -> u64 {
 	b := src[i]
 	if b >> 5 != 3 {
@@ -159,14 +168,14 @@ date_fault :: #force_no_inline proc "contextless" (src: []u8, i: u64) -> u64 {
 
 // What `date_chunks_fault` keeps of the text of a date in chunks: its first bytes, and its last. A date-time text of
 // more than `DATE_HEAD + DATE_TAIL` bytes holds a fraction, whose digits between them need no byte kept.
-@(private)
+@(private = "file")
 DATE_HEAD :: 32
-@(private)
+@(private = "file")
 DATE_TAIL :: 8
 
 // `tag_content_fault` for tag 0 over the indefinite text at `i`: the chunks joined are judged as a definite text is,
 // whatever their length. A chunk the item reader refuses, or a text that runs past the bytes, gives no fault here.
-@(private)
+@(private = "file")
 date_chunks_fault :: proc "contextless" (src: []u8, i: u64) -> u64 {
 	head: [DATE_HEAD]u8 = ---
 	tail: [DATE_TAIL]u8 = ---

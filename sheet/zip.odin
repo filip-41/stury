@@ -13,12 +13,12 @@ import ops_write "stury:lib/ops/write"
 // strict EOCD / central-directory / local-header / overlap validation, CRC32 verification,
 // and bounded inflation against ZIP-bomb expansion attacks.
 
-@(private) ZIP_SIG_LFH  :: u32(0x04034b50)
-@(private) ZIP_SIG_CDFH :: u32(0x02014b50)
-@(private) ZIP_SIG_EOCD :: u32(0x06054b50)
+@(private = "file") ZIP_SIG_LFH  :: u32(0x04034b50)
+@(private = "file") ZIP_SIG_CDFH :: u32(0x02014b50)
+@(private = "file") ZIP_SIG_EOCD :: u32(0x06054b50)
 
-@(private) ZIP_METHOD_STORE   :: u16(0)
-@(private) ZIP_METHOD_DEFLATE :: u16(8)
+@(private = "file") ZIP_METHOD_STORE   :: u16(0)
+@(private = "file") ZIP_METHOD_DEFLATE :: u16(8)
 
 @(private)
 Zip_Entry :: struct {
@@ -39,18 +39,23 @@ Zip_Archive :: struct {
 	allocator: runtime.Allocator,
 }
 
-@(private)
+@(private = "file")
 rd_u16le :: #force_inline proc "contextless" (b: []u8, off: int) -> u16 #no_bounds_check {
 	return u16(intrinsics.unaligned_load((^u16le)(raw_data(b)[off:])))
 }
 
-@(private)
+@(private = "file")
 rd_u32le :: #force_inline proc "contextless" (b: []u8, off: int) -> u32 #no_bounds_check {
 	return u32(intrinsics.unaligned_load((^u32le)(raw_data(b)[off:])))
 }
 
 @(private, require_results)
-zip_open :: proc(src: []u8, budget: tape.Budget, allocator: runtime.Allocator) -> (z: Zip_Archive, err: tape.Error) {
+zip_open :: proc(
+	src: []u8,
+	budget: tape.Budget,
+	allocator: runtime.Allocator,
+	steps: ^u64 = nil,
+) -> (z: Zip_Archive, err: tape.Error) {
 	if len(src) < 22 {
 		return {}, fault_at(0, .Truncated)
 	}
@@ -59,24 +64,34 @@ zip_open :: proc(src: []u8, budget: tape.Budget, allocator: runtime.Allocator) -
 	}
 
 	// Locate End of Central Directory (EOCD) scanning backwards up to max 65535-byte comment.
-	// Verify central directory bounds and signature before accepting an EOCD candidate so a
-	// `PK\x05\x06` sequence inside a comment cannot shadow the real EOCD.
+	// Verify disk counts, central directory bounds, and signature before accepting an EOCD
+	// candidate so a `PK\x05\x06` sequence inside a comment cannot shadow the real EOCD.
 	min_pos := max(0, len(src) - 22 - 65535)
 	eocd_pos := -1
 	for p := len(src) - 22; p >= min_pos; p -= 1 {
-		if rd_u32le(src, p) == ZIP_SIG_EOCD {
-			comment_len := u64(rd_u16le(src, p + 20))
-			if comment_len == u64(len(src) - p - 22) {
-				cand_entries := rd_u16le(src, p + 10)
-				cand_cd_size := rd_u32le(src, p + 12)
-				cand_cd_off := rd_u32le(src, p + 16)
-				if cand_entries != 0xFFFF && cand_cd_size != 0xFFFFFFFF && cand_cd_off != 0xFFFFFFFF &&
-					u64(cand_cd_off) <= u64(p) && u64(cand_cd_size) <= u64(p) - u64(cand_cd_off) {
-					if cand_entries == 0 || (u64(cand_cd_size) >= 46 && rd_u32le(src, int(cand_cd_off)) == ZIP_SIG_CDFH) {
-						eocd_pos = p
-						break
-					}
-				}
+		if rd_u32le(src, p) != ZIP_SIG_EOCD {
+			continue
+		}
+		comment_len := u64(rd_u16le(src, p + 20))
+		if comment_len != u64(len(src) - p - 22) {
+			continue
+		}
+		disk_num := rd_u16le(src, p + 4)
+		cd_disk := rd_u16le(src, p + 6)
+		entries_disk := rd_u16le(src, p + 8)
+		cand_entries := rd_u16le(src, p + 10)
+		cand_cd_size := rd_u32le(src, p + 12)
+		cand_cd_off := rd_u32le(src, p + 16)
+		if disk_num != 0 || cd_disk != 0 || entries_disk != cand_entries {
+			continue
+		}
+		if cand_entries == 0xFFFF || cand_cd_size == 0xFFFFFFFF || cand_cd_off == 0xFFFFFFFF {
+			continue
+		}
+		if u64(cand_cd_off) <= u64(p) && u64(cand_cd_size) <= u64(p) - u64(cand_cd_off) {
+			if cand_entries == 0 || (u64(cand_cd_size) >= 46 && rd_u32le(src, int(cand_cd_off)) == ZIP_SIG_CDFH) {
+				eocd_pos = p
+				break
 			}
 		}
 	}
@@ -84,22 +99,9 @@ zip_open :: proc(src: []u8, budget: tape.Budget, allocator: runtime.Allocator) -
 		return {}, fault_at(0, .Bad_Zip)
 	}
 
-	disk_num := rd_u16le(src, eocd_pos + 4)
-	cd_disk := rd_u16le(src, eocd_pos + 6)
-	entries_disk := rd_u16le(src, eocd_pos + 8)
 	entries_total := rd_u16le(src, eocd_pos + 10)
 	cd_size := rd_u32le(src, eocd_pos + 12)
 	cd_offset := rd_u32le(src, eocd_pos + 16)
-
-	if disk_num != 0 || cd_disk != 0 || entries_disk != entries_total {
-		return {}, fault_at(u64(eocd_pos), .Bad_Zip)
-	}
-	if entries_total == 0xFFFF || cd_size == 0xFFFFFFFF || cd_offset == 0xFFFFFFFF {
-		return {}, fault_at(u64(eocd_pos), .Bad_Zip)
-	}
-	if u64(cd_offset) > u64(eocd_pos) || u64(cd_size) > u64(eocd_pos) - u64(cd_offset) {
-		return {}, fault_at(u64(eocd_pos), .Bad_Zip)
-	}
 	n_entries := int(entries_total)
 	if u64(n_entries) * 46 > u64(cd_size) {
 		return {}, fault_at(u64(cd_offset), .Bad_Zip)
@@ -123,6 +125,9 @@ zip_open :: proc(src: []u8, budget: tape.Budget, allocator: runtime.Allocator) -
 	cd_pos := u64(cd_offset)
 	cd_end := u64(cd_offset) + u64(cd_size)
 	for i in 0 ..< n_entries {
+		if steps != nil && budget.steps > 0 {
+			bump_steps(steps, budget.steps) or_return
+		}
 		if cd_end - cd_pos < 46 {
 			return {}, fault_at(cd_pos, .Truncated)
 		}
@@ -341,7 +346,7 @@ zip_extract :: proc(
 // Freestanding ZIP Writer
 // ============================================================================
 
-@(private)
+@(private = "file")
 Zip_Write_Rec :: struct {
 	name:         string,
 	method:       u16,
@@ -401,19 +406,18 @@ zip_writer_add :: proc(zw: ^Zip_Writer, name: string, payload: []u8, compress_en
 	}
 
 	local_off := u32(zw.offset)
-	// Local File Header (30 bytes + name).
 	hdr: [30]u8
 	intrinsics.unaligned_store((^u32le)(&hdr[0]), u32le(ZIP_SIG_LFH))
-	intrinsics.unaligned_store((^u16le)(&hdr[4]), u16le(20)) // version needed: 2.0
-	intrinsics.unaligned_store((^u16le)(&hdr[6]), u16le(0))  // flags
+	intrinsics.unaligned_store((^u16le)(&hdr[4]), u16le(20))
+	intrinsics.unaligned_store((^u16le)(&hdr[6]), u16le(0))
 	intrinsics.unaligned_store((^u16le)(&hdr[8]), u16le(method))
-	intrinsics.unaligned_store((^u16le)(&hdr[10]), u16le(0)) // mod time
-	intrinsics.unaligned_store((^u16le)(&hdr[12]), u16le(0)) // mod date
+	intrinsics.unaligned_store((^u16le)(&hdr[10]), u16le(0))
+	intrinsics.unaligned_store((^u16le)(&hdr[12]), u16le(0))
 	intrinsics.unaligned_store((^u32le)(&hdr[14]), u32le(crc))
 	intrinsics.unaligned_store((^u32le)(&hdr[18]), u32le(u32(len(body))))
 	intrinsics.unaligned_store((^u32le)(&hdr[22]), u32le(u32(len(payload))))
 	intrinsics.unaligned_store((^u16le)(&hdr[26]), u16le(u16(len(name))))
-	intrinsics.unaligned_store((^u16le)(&hdr[28]), u16le(0)) // extra len
+	intrinsics.unaligned_store((^u16le)(&hdr[28]), u16le(0))
 
 	ops_write.put(zw.out, hdr[:])
 	ops_write.put(zw.out, transmute([]u8)name)
@@ -445,21 +449,21 @@ zip_writer_finish :: proc(zw: ^Zip_Writer) -> ops_write.Error {
 	for rec in zw.records {
 		hdr: [46]u8
 		intrinsics.unaligned_store((^u32le)(&hdr[0]), u32le(ZIP_SIG_CDFH))
-		intrinsics.unaligned_store((^u16le)(&hdr[4]), u16le(20)) // version made by
-		intrinsics.unaligned_store((^u16le)(&hdr[6]), u16le(20)) // version needed
-		intrinsics.unaligned_store((^u16le)(&hdr[8]), u16le(0))  // flags
+		intrinsics.unaligned_store((^u16le)(&hdr[4]), u16le(20))
+		intrinsics.unaligned_store((^u16le)(&hdr[6]), u16le(20))
+		intrinsics.unaligned_store((^u16le)(&hdr[8]), u16le(0))
 		intrinsics.unaligned_store((^u16le)(&hdr[10]), u16le(rec.method))
-		intrinsics.unaligned_store((^u16le)(&hdr[12]), u16le(0)) // mod time
-		intrinsics.unaligned_store((^u16le)(&hdr[14]), u16le(0)) // mod date
+		intrinsics.unaligned_store((^u16le)(&hdr[12]), u16le(0))
+		intrinsics.unaligned_store((^u16le)(&hdr[14]), u16le(0))
 		intrinsics.unaligned_store((^u32le)(&hdr[16]), u32le(rec.crc32))
 		intrinsics.unaligned_store((^u32le)(&hdr[20]), u32le(rec.comp_size))
 		intrinsics.unaligned_store((^u32le)(&hdr[24]), u32le(rec.uncomp_size))
 		intrinsics.unaligned_store((^u16le)(&hdr[28]), u16le(u16(len(rec.name))))
-		intrinsics.unaligned_store((^u16le)(&hdr[30]), u16le(0)) // extra len
-		intrinsics.unaligned_store((^u16le)(&hdr[32]), u16le(0)) // comment len
-		intrinsics.unaligned_store((^u16le)(&hdr[34]), u16le(0)) // disk start
-		intrinsics.unaligned_store((^u16le)(&hdr[36]), u16le(0)) // internal attr
-		intrinsics.unaligned_store((^u32le)(&hdr[38]), u32le(0)) // external attr
+		intrinsics.unaligned_store((^u16le)(&hdr[30]), u16le(0))
+		intrinsics.unaligned_store((^u16le)(&hdr[32]), u16le(0))
+		intrinsics.unaligned_store((^u16le)(&hdr[34]), u16le(0))
+		intrinsics.unaligned_store((^u16le)(&hdr[36]), u16le(0))
+		intrinsics.unaligned_store((^u32le)(&hdr[38]), u32le(0))
 		intrinsics.unaligned_store((^u32le)(&hdr[42]), u32le(rec.local_offset))
 
 		ops_write.put(zw.out, hdr[:])

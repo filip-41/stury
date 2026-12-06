@@ -9,7 +9,7 @@ import "stury:lib/core/tape"
 // the shortest float, and the order of the keys of a map.
 
 // The least argument each additional information can carry in preferred serialization.
-@(private, rodata)
+@(private = "file", rodata)
 SHORTEST_FROM := [32]u64{24 = 24, 25 = 0x100, 26 = 0x1_0000, 27 = 0x1_0000_0000}
 
 // Whether `arg` is the shortest argument additional information `ai` can carry.
@@ -56,18 +56,18 @@ float_fault :: proc "contextless" (payload: []u8, S: Spec) -> Detail {
 
 // A NaN or infinity fits when the bits its narrower float lacks are zero, which is the rule of RFC 8949 section 4.1 for
 // NaN payloads.
-@(private)
+@(private = "file")
 single_fits_half :: proc "contextless" (bits: u32) -> bool {
 	if bits >> 23 & 0xff == 0xff {
-		return bits & 0x7f_ffff == 0 || bits & 0x1fff == 0
+		return bits & 0x1fff == 0
 	}
 	return transmute(u32)f32(f16(transmute(f32)bits)) == bits
 }
 
-@(private)
+@(private = "file")
 double_fits_single :: proc "contextless" (bits: u64) -> bool {
 	if bits >> 52 & 0x7ff == 0x7ff {
-		return bits & 0xf_ffff_ffff_ffff == 0 || bits & 0x1fff_ffff == 0
+		return bits & 0x1fff_ffff == 0
 	}
 	return transmute(u64)f64(f32(transmute(f64)bits)) == bits
 }
@@ -111,7 +111,7 @@ key_before :: #force_inline proc "contextless" (src: []u8, before, key: [2]u64, 
 	return key_before_bytes(src, before, key)
 }
 
-@(private)
+@(private = "file")
 key_before_bytes :: #force_no_inline proc "contextless" (src: []u8, before, key: [2]u64) -> bool #no_bounds_check {
 	la, lb := before[1] - before[0], key[1] - key[0]
 	c := runtime.memory_compare(raw_data(src)[before[0]:], raw_data(src)[key[0]:], int(min(la, lb)))

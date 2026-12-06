@@ -4,13 +4,10 @@ import "base:runtime"
 import "core:strings"
 import "stury:lib/core/tape"
 
-// OpenDocument Spreadsheet (`.ods`) parser:
-// validates `mimetype` (when present) and parses `content.xml` (`office:spreadsheet` -> `table:table`),
-// handling `table:number-rows-repeated` and `table:number-columns-repeated` with O(1) trailing
-// empty row/cell trimming and strict expansion-attack guards, typed `office:value-type` cells,
-// and multi-paragraph `<text:p>` text assembly.
+// OpenDocument Spreadsheet (`.ods`) archive & `content.xml` structural parser.
+// Cell attribute decoding, cell materialization, and row flushing live in `ods_cells.odin`.
 
-@(private) ODS_MIMETYPE :: "application/vnd.oasis.opendocument.spreadsheet"
+@(private) ODS_MIMETYPE     :: "application/vnd.oasis.opendocument.spreadsheet"
 @(private) MAX_SPACE_REPEAT :: u64(65_536)
 
 @(private, require_results)
@@ -27,7 +24,7 @@ ods_parse :: proc(
 	step_limit := opts.budget.steps
 	inflated_total := u64(0)
 
-	z := zip_open(src, opts.budget, allocator) or_return
+	z := zip_open(src, opts.budget, allocator, &steps) or_return
 	defer zip_destroy(&z)
 
 	entry_buf := make([dynamic]u8, allocator)
@@ -118,15 +115,15 @@ ods_collect_table_names :: proc(
 		}
 		#partial switch tok.kind {
 		case .Start_Elem:
-			loc := xml_local_name(tok.name)
+			loc := xml_tok_local(tok)
 			if !in_spreadsheet && loc == "spreadsheet" && !tok.self_closing {
 				in_spreadsheet = true
-				ss_depth = len(xr.stack)
+				ss_depth = xr.depth
 			} else if in_spreadsheet && loc == "table" {
-				cur_depth := len(xr.stack) + (1 if tok.self_closing else 0)
+				cur_depth := xr.depth + (1 if tok.self_closing else 0)
 				if cur_depth == ss_depth + 1 {
 					nm := ""
-					if a, ok := ods_find_attr(xr.attrs[:], "table:name", "name"); ok {
+					if a, ok := ods_find_attr(xml_attrs(&xr), "table:name", "name"); ok {
 						nm = xml_attr_value(a, &scratch) or_return
 					}
 					cloned, cerr := strings.clone(nm, allocator)
@@ -138,19 +135,11 @@ ods_collect_table_names :: proc(
 				}
 			}
 		case .End_Elem:
-			if in_spreadsheet && len(xr.stack) < ss_depth {
+			if in_spreadsheet && xr.depth < ss_depth {
 				in_spreadsheet = false
 			}
 		}
 	}
-}
-
-@(private = "file")
-ods_find_attr :: proc "contextless" (attrs: []Xml_Attr, exact: string, local: string) -> (Xml_Attr, bool) {
-	if a, ok := xml_find_attr(attrs, exact); ok {
-		return a, true
-	}
-	return xml_find_attr_local(attrs, local)
 }
 
 @(private = "file", require_results)
@@ -178,8 +167,6 @@ ods_parse_content_xml :: proc(
 	defer delete(row_cells)
 	text_buf := make([dynamic]u8, allocator)
 	defer delete(text_buf)
-	vtype_buf := make([dynamic]u8, allocator)
-	defer delete(vtype_buf)
 	val_attr_buf := make([dynamic]u8, allocator)
 	defer delete(val_attr_buf)
 
@@ -207,9 +194,14 @@ ods_parse_content_xml :: proc(
 	pending_empty_cols := u64(0)
 
 	in_cell := false
+	cell_is_covered := false
 	cell_depth := 0
 	cell_rep := u64(1)
+	cell_vtype := Ods_Value_Type.None
+	val_attr_raw := ""
 	has_val_attr := false
+	text_raw := ""
+	text_has_raw := false
 	p_count := 0
 	in_p := false
 	p_depth := 0
@@ -225,28 +217,30 @@ ods_parse_content_xml :: proc(
 
 		#partial switch tok.kind {
 		case .Start_Elem:
-			loc := xml_local_name(tok.name)
+			if in_cell && (cell_is_covered || has_val_attr) {
+				continue
+			}
+			loc := xml_tok_local(tok)
 			if !in_spreadsheet {
 				if loc == "spreadsheet" {
 					saw_spreadsheet = true
 					if !tok.self_closing {
 						in_spreadsheet = true
-						ss_depth = len(xr.stack)
+						ss_depth = xr.depth
 					}
 				}
 				continue
 			}
 
 			if !in_selected_table {
-				cur_depth := len(xr.stack) + (1 if tok.self_closing else 0)
+				cur_depth := xr.depth + (1 if tok.self_closing else 0)
 				if loc == "table" && cur_depth == ss_depth + 1 {
 					idx := table_idx
 					table_idx += 1
 					found_tables^ = table_idx
-					want := all_sheets || idx == target_idx
-					if want {
+					if all_sheets || idx == target_idx {
 						nm := ""
-						if a, ok := ods_find_attr(xr.attrs[:], "table:name", "name"); ok {
+						if a, ok := ods_find_attr(xml_attrs(&xr), "table:name", "name"); ok {
 							nm = xml_attr_value(a, &scratch) or_return
 						}
 						nlo, nn := wb_intern(wb, nm, budget) or_return
@@ -265,7 +259,7 @@ ods_parse_content_xml :: proc(
 						pending_empty_rows = 0
 						if !tok.self_closing {
 							in_selected_table = true
-							table_depth = len(xr.stack)
+							table_depth = xr.depth
 						}
 					}
 				}
@@ -275,9 +269,9 @@ ods_parse_content_xml :: proc(
 			if !in_row {
 				if loc == "table-row" {
 					rep := u64(1)
-					if a, ok := ods_find_attr(xr.attrs[:], "table:number-rows-repeated", "number-rows-repeated"); ok {
+					if a, ok := ods_find_attr(xml_attrs(&xr), "table:number-rows-repeated", "number-rows-repeated"); ok {
 						rs := xml_attr_value(a, &scratch) or_return
-						r_u64, rok := parse_pos_u64(rs)
+						r_u64, rok := parse_uint_range(rs, 1, max(u64))
 						if !rok {
 							return false, fault_at(0, .Bad_Attribute)
 						}
@@ -286,17 +280,11 @@ ods_parse_content_xml :: proc(
 					if tok.self_closing {
 						ps := &wb.sheets[cur_sheet_idx]
 						if len(ps.rows) > 0 || no_header {
-							cap_rows := u64(MAX_SHEET_ROWS) + 1
-							add := min(rep, cap_rows)
-							if pending_empty_rows > cap_rows - add {
-								pending_empty_rows = cap_rows
-							} else {
-								pending_empty_rows += add
-							}
+							ods_saturate_add_empty_rows(&pending_empty_rows, rep)
 						}
 					} else {
 						in_row = true
-						row_depth = len(xr.stack)
+						row_depth = xr.depth
 						row_rep = rep
 						pending_empty_cols = 0
 						clear(&row_cells)
@@ -306,59 +294,27 @@ ods_parse_content_xml :: proc(
 			}
 
 			if !in_cell {
-				if loc == "table-cell" || loc == "covered-table-cell" {
-					rep := u64(1)
-					if a, ok := ods_find_attr(xr.attrs[:], "table:number-columns-repeated", "number-columns-repeated"); ok {
-						cs := xml_attr_value(a, &scratch) or_return
-						c_u64, cok := parse_pos_u64(cs)
-						if !cok {
-							return false, fault_at(0, .Bad_Attribute)
-						}
-						rep = c_u64
-					}
-
-					clear(&vtype_buf)
-					clear(&val_attr_buf)
-					clear(&text_buf)
-					has_val_attr = false
-					p_count = 0
-					in_p = false
-
-					if loc == "table-cell" {
-						if vt, ok := ods_find_attr(xr.attrs[:], "office:value-type", "value-type"); ok {
-							vs := xml_attr_value(vt, &scratch) or_return
-							append(&vtype_buf, ..transmute([]u8)vs) or_return
-						}
-						vtype := string(vtype_buf[:])
-						exact_name, local_name := "", ""
-						switch vtype {
-						case "float", "currency", "percentage":
-							exact_name, local_name = "office:value", "value"
-						case "boolean":
-							exact_name, local_name = "office:boolean-value", "boolean-value"
-						case "date":
-							exact_name, local_name = "office:date-value", "date-value"
-						case "time":
-							exact_name, local_name = "office:time-value", "time-value"
-						case "string":
-							exact_name, local_name = "office:string-value", "string-value"
-						}
-						if local_name != "" {
-							if va, ok := ods_find_attr(xr.attrs[:], exact_name, local_name); ok {
-								vas := xml_attr_value(va, &scratch) or_return
-								append(&val_attr_buf, ..transmute([]u8)vas) or_return
-								has_val_attr = true
-							}
-						}
-					}
-
+				is_cov := loc == "covered-table-cell"
+				if loc == "table-cell" || is_cov {
+					ca := ods_read_cell_attrs(xml_attrs(&xr), is_cov, &scratch, &val_attr_buf) or_return
 					if tok.self_closing {
-						cell := ods_finish_cell(wb, string(vtype_buf[:]), string(val_attr_buf[:]), has_val_attr, "", false, budget) or_return
-						ods_append_cell(&row_cells, &pending_empty_cols, cell, rep, node_cell_cap, total_cells, budget) or_return
+						cell := Cell{kind = .Empty}
+						if !is_cov {
+							cell = ods_finish_cell(wb, ca.vtype, ca.val_attr_raw, ca.has_val_attr, "", false, budget) or_return
+						}
+						ods_append_cell(&row_cells, &pending_empty_cols, cell, ca.rep, node_cell_cap, total_cells, budget) or_return
 					} else {
 						in_cell = true
-						cell_depth = len(xr.stack)
-						cell_rep = rep
+						cell_is_covered = is_cov
+						cell_depth = xr.depth
+						cell_rep = ca.rep
+						cell_vtype = ca.vtype
+						val_attr_raw = ca.val_attr_raw
+						has_val_attr = ca.has_val_attr
+						clear(&text_buf)
+						text_raw, text_has_raw = "", false
+						p_count = 0
+						in_p = false
 					}
 				}
 				continue
@@ -368,265 +324,58 @@ ods_parse_content_xml :: proc(
 			if !in_p {
 				if loc == "p" || loc == "h" {
 					if p_count > 0 {
+						if text_has_raw {
+							append(&text_buf, ..transmute([]u8)text_raw) or_return
+							text_raw, text_has_raw = "", false
+						}
 						append(&text_buf, '\n') or_return
 					}
 					p_count += 1
 					if !tok.self_closing {
 						in_p = true
-						p_depth = len(xr.stack)
+						p_depth = xr.depth
 					}
 				}
-			} else {
-				// Inline whitespace elements inside `<text:p>`.
-				if loc == "s" {
-					cnt := u64(1)
-					if ca, ok := ods_find_attr(xr.attrs[:], "text:c", "c"); ok {
-						cs := xml_attr_value(ca, &scratch) or_return
-						parsed, cok := parse_pos_u64(cs)
-						if !cok {
-							return false, fault_at(0, .Bad_Attribute)
-						}
-						cnt = parsed
-					}
-					if budget.expansion > 0 && (cnt > budget.expansion || text_expanded > budget.expansion - cnt) {
-						return false, tape.Exceeded{at = 0, kind = .Expansion}
-					}
-					if cnt > MAX_SPACE_REPEAT || u64(len(text_buf)) + cnt > mem_limit {
-						return false, tape.Exceeded{at = 0, kind = .Memory}
-					}
-					text_expanded += cnt
-					for _ in 0 ..< int(cnt) {
-						append(&text_buf, ' ') or_return
-					}
-				} else if loc == "tab" {
-					append(&text_buf, '\t') or_return
-				} else if loc == "line-break" {
-					append(&text_buf, '\n') or_return
+			} else if loc == "s" {
+				ods_append_space_run(xml_attrs(&xr), &text_raw, &text_has_raw, &text_buf, &scratch, &text_expanded, mem_limit, budget) or_return
+			} else if loc == "tab" || loc == "line-break" {
+				if text_has_raw {
+					append(&text_buf, ..transmute([]u8)text_raw) or_return
+					text_raw, text_has_raw = "", false
 				}
+				append(&text_buf, '\t' if loc == "tab" else '\n') or_return
 			}
 
 		case .End_Elem:
-			if in_p && len(xr.stack) < p_depth {
+			if in_p && xr.depth < p_depth {
 				in_p = false
 			}
-			if in_cell && len(xr.stack) < cell_depth {
+			if in_cell && xr.depth < cell_depth {
 				in_cell = false
-				cell := ods_finish_cell(wb, string(vtype_buf[:]), string(val_attr_buf[:]), has_val_attr, string(text_buf[:]), p_count > 0, budget) or_return
+				cell := Cell{kind = .Empty}
+				if !cell_is_covered {
+					text_val := text_raw if text_has_raw else string(text_buf[:])
+					cell = ods_finish_cell(wb, cell_vtype, val_attr_raw, has_val_attr, text_val, p_count > 0, budget) or_return
+				}
 				ods_append_cell(&row_cells, &pending_empty_cols, cell, cell_rep, node_cell_cap, total_cells, budget) or_return
 			}
-			if in_row && len(xr.stack) < row_depth {
+			if in_row && xr.depth < row_depth {
 				in_row = false
-				// Trailing `pending_empty_cols` are discarded in O(1).
-				trim_n := len(row_cells)
-				for trim_n > 0 && row_cells[trim_n - 1].kind == .Empty {
-					trim_n -= 1
-				}
 				ps := &wb.sheets[cur_sheet_idx]
-				if trim_n == 0 {
-					if len(ps.rows) > 0 || no_header {
-						cap_rows := u64(MAX_SHEET_ROWS) + 1
-						add := min(row_rep, cap_rows)
-						if pending_empty_rows > cap_rows - add {
-							pending_empty_rows = cap_rows
-						} else {
-							pending_empty_rows += add
-						}
-					}
-				} else {
-					if pending_empty_rows > 0 {
-						if pending_empty_rows > u64(MAX_SHEET_ROWS) || u64(len(ps.rows)) + pending_empty_rows >= u64(MAX_SHEET_ROWS) {
-							return false, tape.Exceeded{at = 0, kind = .Nodes}
-						}
-						eff_cols := u64(1) if no_header else max(u64(ps.max_cols), u64(trim_n), u64(1))
-						if total_cells > node_cell_cap || pending_empty_rows > (node_cell_cap - total_cells) / eff_cols {
-							return false, tape.Exceeded{at = 0, kind = .Nodes}
-						}
-						if budget.nodes > 0 && (pending_empty_rows > u64(budget.nodes) + 1 || u64(len(ps.rows)) + pending_empty_rows > u64(budget.nodes) + 1) {
-							return false, tape.Exceeded{at = 0, kind = .Nodes}
-						}
-						if budget.memory > 0 && pending_empty_rows * size_of(Parsed_Row) > budget.memory {
-							return false, tape.Exceeded{at = 0, kind = .Memory}
-						}
-						if step_limit > 0 {
-							bump_steps(steps, step_limit, pending_empty_rows) or_return
-						}
-						empty_lo := u32(len(ps.cells))
-						for _ in 0 ..< int(pending_empty_rows) {
-							append(&ps.rows, Parsed_Row{cell_lo = empty_lo, cell_n = 0}) or_return
-						}
-						total_cells += pending_empty_rows * eff_cols
-						pending_empty_rows = 0
-					}
-					// Guard against huge repeat counts on non-empty rows before materializing.
-					if row_rep > u64(MAX_SHEET_ROWS) || u64(len(ps.rows)) + row_rep > u64(MAX_SHEET_ROWS) {
-						return false, tape.Exceeded{at = 0, kind = .Nodes}
-					}
-					if total_cells > node_cell_cap || row_rep > (node_cell_cap - total_cells) / u64(trim_n) {
-						return false, tape.Exceeded{at = 0, kind = .Nodes}
-					}
-					if budget.memory > 0 {
-						need_bytes := row_rep * (size_of(Parsed_Row) + u64(trim_n) * size_of(Cell))
-						if need_bytes > budget.memory {
-							return false, tape.Exceeded{at = 0, kind = .Memory}
-						}
-					}
-					if step_limit > 0 {
-						bump_steps(steps, step_limit, row_rep) or_return
-					}
-					for _ in 0 ..< int(row_rep) {
-						cell_lo := u32(len(ps.cells))
-						append(&ps.cells, ..row_cells[:trim_n]) or_return
-						append(&ps.rows, Parsed_Row{cell_lo = cell_lo, cell_n = u32(trim_n)}) or_return
-						total_cells += u64(trim_n)
-					}
-					if trim_n > ps.max_cols {
-						ps.max_cols = trim_n
-					}
-				}
+				ods_flush_row(ps, row_cells[:], row_rep, &pending_empty_rows, no_header, node_cell_cap, mem_limit, &total_cells, budget, steps, step_limit) or_return
 			}
-			if in_selected_table && len(xr.stack) < table_depth {
+			if in_selected_table && xr.depth < table_depth {
 				in_selected_table = false
 				pending_empty_rows = 0
 			}
-			if in_spreadsheet && len(xr.stack) < ss_depth {
+			if in_spreadsheet && xr.depth < ss_depth {
 				in_spreadsheet = false
 			}
 
 		case .Text:
-			if in_cell && in_p {
-				if u64(len(text_buf)) + u64(len(tok.text)) > mem_limit {
-					return false, tape.Exceeded{at = 0, kind = .Memory}
-				}
-				xml_unescape_append(&text_buf, tok.text, tok.is_cdata, tok.has_amp) or_return
+			if in_cell && in_p && !cell_is_covered && !has_val_attr {
+				text_accum_push(&text_raw, &text_has_raw, &text_buf, tok, mem_limit) or_return
 			}
 		}
 	}
-}
-
-@(private = "file", require_results)
-ods_append_cell :: proc(
-	row_cells: ^[dynamic]Cell,
-	pending_empty: ^u64,
-	cell: Cell,
-	rep: u64,
-	node_cell_cap: u64,
-	total_cells: u64,
-	budget: tape.Budget,
-) -> tape.Error {
-	if cell.kind == .Empty {
-		// Saturate pending empty columns so trailing repeats cost O(1) time and 0 memory.
-		if pending_empty^ > u64(MAX_SHEET_COLS) + 1 - min(rep, u64(MAX_SHEET_COLS) + 1) {
-			pending_empty^ = u64(MAX_SHEET_COLS) + 1
-		} else {
-			pending_empty^ += rep
-		}
-		return nil
-	}
-	// Non-empty cell: verify pending empty gap + repeat count fits within MAX_SHEET_COLS and budgets.
-	if pending_empty^ > u64(MAX_SHEET_COLS) || rep > u64(MAX_SHEET_COLS) || u64(len(row_cells)) + pending_empty^ + rep > u64(MAX_SHEET_COLS) {
-		return tape.Exceeded{at = 0, kind = .Memory}
-	}
-	need_cols := u64(len(row_cells)) + pending_empty^ + rep
-	if budget.memory > 0 && need_cols * size_of(Cell) > budget.memory {
-		return tape.Exceeded{at = 0, kind = .Memory}
-	}
-	if need_cols > node_cell_cap || total_cells > node_cell_cap || need_cols > node_cell_cap - total_cells {
-		return tape.Exceeded{at = 0, kind = .Nodes}
-	}
-	if pending_empty^ > 0 {
-		old_n := len(row_cells)
-		new_n := old_n + int(pending_empty^)
-		resize(row_cells, new_n) or_return
-		for k in old_n ..< new_n {
-			row_cells[k] = {kind = .Empty}
-		}
-		pending_empty^ = 0
-	}
-	for _ in 0 ..< int(rep) {
-		append(row_cells, cell) or_return
-	}
-	return nil
-}
-
-@(private = "file", require_results)
-ods_finish_cell :: proc(
-	wb: ^Parsed_Workbook,
-	vtype: string,
-	val_attr: string,
-	has_val_attr: bool,
-	text_val: string,
-	has_p: bool,
-	budget: tape.Budget,
-) -> (cell: Cell, err: tape.Error) {
-	switch vtype {
-	case "", "void":
-		if has_p && len(text_val) > 0 {
-			lo, n := wb_intern(wb, text_val, budget) or_return
-			return {kind = .String, lo = lo, n = n}, nil
-		}
-		return {kind = .Empty}, nil
-
-	case "float", "currency", "percentage":
-		raw := val_attr if has_val_attr else text_val
-		if len(raw) == 0 {
-			return {kind = .Empty}, nil
-		}
-		c, ok := parse_sheet_number(raw)
-		if !ok {
-			return {}, fault_at(0, .Bad_Cell)
-		}
-		return c, nil
-
-	case "boolean":
-		raw := val_attr if has_val_attr else text_val
-		if len(raw) == 0 {
-			return {kind = .Empty}, nil
-		}
-		if raw == "true" || raw == "TRUE" || raw == "1" {
-			return {kind = .Bool, b = true}, nil
-		}
-		if raw == "false" || raw == "FALSE" || raw == "0" {
-			return {kind = .Bool, b = false}, nil
-		}
-		return {}, fault_at(0, .Bad_Cell)
-
-	case "date", "time":
-		raw := val_attr if has_val_attr else text_val
-		if len(raw) == 0 && !has_val_attr && !has_p {
-			return {kind = .Empty}, nil
-		}
-		lo, n := wb_intern(wb, raw, budget) or_return
-		return {kind = .String, lo = lo, n = n}, nil
-
-	case "string":
-		raw := val_attr if has_val_attr else text_val
-		if !has_val_attr && !has_p {
-			return {kind = .Empty}, nil
-		}
-		lo, n := wb_intern(wb, raw, budget) or_return
-		return {kind = .String, lo = lo, n = n}, nil
-	}
-	return {}, fault_at(0, .Bad_Cell)
-}
-
-@(private = "file")
-parse_pos_u64 :: proc "contextless" (s: string) -> (val: u64, ok: bool) {
-	if len(s) == 0 {
-		return 0, false
-	}
-	acc := u64(0)
-	for c in transmute([]u8)s {
-		if c < '0' || c > '9' {
-			return 0, false
-		}
-		d := u64(c - '0')
-		if acc > (max(u64) - d) / 10 {
-			return 0, false
-		}
-		acc = acc * 10 + d
-	}
-	if acc == 0 {
-		return 0, false
-	}
-	return acc, true
 }

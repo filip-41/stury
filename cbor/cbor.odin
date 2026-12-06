@@ -4,7 +4,8 @@ import "base:intrinsics"
 import "base:runtime"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
-import "stury:lib/ops/build"
+import ops_build "stury:lib/ops/build"
+import schema_check "stury:lib/schema/check"
 
 // CBOR as RFC 8949, and the stricter specs `Spec` names. A text is one data item. A sequence of items (RFC 8742) is a
 // framing of the records, not a spec.
@@ -204,7 +205,7 @@ validate_as :: #force_no_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Opti
 	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		return walk_text(src, S, LAX, opts, h, regs, a, ctx, hook.no_hook)
 	}
-	return build.read_validate(src, &FORMATS[S], opts, allocator, WALK_LEVELS, walk)
+	return ops_build.read_validate(src, &FORMATS[S], opts, allocator, WALK_LEVELS, walk)
 }
 
 @(private)
@@ -214,10 +215,10 @@ build_as :: #force_no_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Options
 			return build_pieces(src, S, opts, caller)
 		}
 	}
-	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^build.Builder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return walk_text(src, S, LAX, opts, h, regs, a, ctx, build.builder_hook_facts)
+	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^ops_build.Builder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
+		return walk_text(src, S, LAX, opts, h, regs, a, ctx, ops_build.builder_hook_facts)
 	}
-	return build.read_build(src, &FORMATS[S], &RULES, opts, caller, node_bound, walk, build.builder_finish_dups)
+	return ops_build.read_build(src, &FORMATS[S], &RULES, opts, caller, node_bound, walk, ops_build.builder_finish_dups)
 }
 
 @(private)
@@ -227,13 +228,13 @@ scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $S: Spec, $LAX
 			return scan_pieces(src, demand, S, read, opts, caller)
 		}
 	}
-	rewalk :: proc "contextless" (h: ^build.Scanner, regs: ^hook.Regs, lo: u64) -> hook.Walk_Result {
-		return walk_again((^Walk(S, build.Scanner, LAX, build.SCANNER_CAPS))(h.walk), h.b.doc.src, lo, regs, build.scanner_hook)
+	rewalk :: proc "contextless" (h: ^ops_build.Scanner, regs: ^hook.Regs, lo: u64) -> hook.Walk_Result {
+		return walk_again((^Walk(S, ops_build.Scanner, LAX, ops_build.SCANNER_CAPS))(h.walk), h.b.doc.src, lo, regs, ops_build.scanner_hook)
 	}
-	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return walk_text(src, S, LAX, opts, h, regs, a, ctx, build.scanner_hook)
+	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^ops_build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
+		return walk_text(src, S, LAX, opts, h, regs, a, ctx, ops_build.scanner_hook)
 	}
-	return build.read_scan(src, demand, &FORMATS[S], read, opts, caller, rewalk, node_bound, walk)
+	return ops_build.read_scan(src, demand, &FORMATS[S], read, opts, caller, rewalk, node_bound, walk)
 }
 
 @(private)
@@ -243,12 +244,59 @@ find_as :: #force_no_inline proc(src: []u8, path: []tape.Step, $S: Spec, $LAX: b
 			return find_pieces(src, path, S, read, opts, caller)
 		}
 	}
-	rewalk :: proc "contextless" (h: ^build.Finder, lo: u64) -> hook.Walk_Result {
+	rewalk :: proc "contextless" (h: ^ops_build.Finder, lo: u64) -> hook.Walk_Result {
 		regs: hook.Regs
-		return walk_again((^Walk(S, build.Finder, LAX, build.FINDER_CAPS))(h.walk), h.src, lo, &regs, build.finder_hook)
+		return walk_again((^Walk(S, ops_build.Finder, LAX, ops_build.FINDER_CAPS))(h.walk), h.src, lo, &regs, ops_build.finder_hook)
 	}
-	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return walk_text(src, S, LAX, opts, h, regs, a, ctx, build.finder_hook)
+	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^ops_build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
+		return walk_text(src, S, LAX, opts, h, regs, a, ctx, ops_build.finder_hook)
 	}
-	return build.read_find(src, path, &FORMATS[S], read, opts, caller, respell, rewalk, walk)
+	return ops_build.read_find(src, path, &FORMATS[S], read, opts, caller, respell, rewalk, walk)
+}
+
+// Validates `src`, a CBOR item of `spec`, against compiled schema `plan` by streaming tokens
+// directly into `schema_check.Checker` with zero intermediate `tape.Document` allocation.
+// Preserves per-spec dead-stripping.
+@(require_results)
+check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Cbor, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
+	hook.probe_stack(READ_STACK)
+	switch spec {
+	case .Cbor:
+		return check_spec(src, plan, .Cbor, opts, sink, allocator)
+	case .Preferred:
+		return check_spec(src, plan, .Preferred, opts, sink, allocator)
+	case .Deterministic:
+		return check_spec(src, plan, .Deterministic, opts, sink, allocator)
+	case .Length_First:
+		return check_spec(src, plan, .Length_First, opts, sink, allocator)
+	}
+	return {valid = false, err = {kind = .Bad_Option, keyword = "spec"}}
+}
+
+@(private = "file")
+check_spec :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, opts: schema_check.Options, sink: ^schema_check.Sink, allocator: runtime.Allocator) -> schema_check.Result {
+	lax := opts.budget.steps != 0
+	if opts.dups == .Refuse {
+		return check_as(src, plan, S, true, true, opts, sink, allocator) if lax else check_as(src, plan, S, false, true, opts, sink, allocator)
+	}
+	return check_as(src, plan, S, true, false, opts, sink, allocator) if lax else check_as(src, plan, S, false, false, opts, sink, allocator)
+}
+
+@(private = "file")
+check_as :: #force_no_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, $LAX, $REFUSE: bool, opts: schema_check.Options, sink: ^schema_check.Sink, allocator: runtime.Allocator) -> schema_check.Result {
+	walk_opts := Options{dups = opts.dups, budget = opts.budget, scratch = opts.scratch}
+	when REFUSE {
+		walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^schema_check.Refusing_Checker, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
+			return walk_text(src, S, LAX, opts, h, regs, a, ctx, schema_check.refusing_hook)
+		}
+		return schema_check.check_stream(src, plan, &FORMATS[S], opts, walk_opts, sink, allocator, schema_check.Refusing_Checker, walk)
+	} else {
+		walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^schema_check.Checker, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
+			return walk_text(src, S, LAX, opts, h, regs, a, ctx, schema_check.checker_hook)
+		}
+		build_last :: proc(src: []u8, opts: Options, a: runtime.Allocator) -> (tape.Document, tape.Error) {
+			return build(src, S, opts, a)
+		}
+		return schema_check.check_stream(src, plan, &FORMATS[S], opts, walk_opts, sink, allocator, schema_check.Checker, walk, build_last)
+	}
 }

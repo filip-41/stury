@@ -15,7 +15,6 @@ import ops_write "stury:lib/ops/write"
 
 Overlay :: edit.Overlay
 Handle :: edit.Handle
-Edit_Value :: edit.Edit_Value
 Edit_Options :: edit.Options
 Edit_Error :: edit.Error
 Commit_Result :: edit.Commit_Result
@@ -192,6 +191,16 @@ msgpack_put_base_key :: proc(data: rawptr, doc: ^tape.Document, base_key: tape.N
 }
 
 @(private = "file")
+spell_base_or_verbatim :: proc(doc: ^tape.Document, spec: Spec, at: tape.Node_Index, verbatim_ok: bool, dropped: ^tape.Facts, allocator: runtime.Allocator, dst: ^[dynamic]u8) -> Edit_Error {
+	if verbatim_ok {
+		tlo, _, ihi := binary.item_span(doc, at)
+		append(dst, ..doc.src[tlo:ihi]) or_return
+		return nil
+	}
+	return write_base_subtree(doc, spec, at, dropped, allocator, dst)
+}
+
+@(private = "file")
 msgpack_spell_value :: proc(
 	data: rawptr,
 	ov: ^Overlay,
@@ -204,35 +213,21 @@ msgpack_spell_value :: proc(
 	cc := (^Edit_Ctx)(data)
 	doc := ov.base
 	if h == edit.NO_HANDLE {
-		if verbatim_ok {
-			tlo, _, ihi := binary.item_span(doc, base_node)
-			append(dst, ..doc.src[tlo:ihi]) or_return
-			return nil
-		}
-		return write_base_subtree(doc, cc.spec, base_node, dropped, cc.allocator, dst)
+		return spell_base_or_verbatim(doc, cc.spec, base_node, verbatim_ok, dropped, cc.allocator, dst)
 	}
 	n, ok := edit.get_node(ov, h)
 	if !ok {
 		return edit.refuse(.Bad_Handle, "invalid overlay handle")
 	}
 	if !n.has_edits && n.base != tape.NO_NODE && n.base_ref == tape.NO_NODE {
-		if verbatim_ok {
-			tlo, _, ihi := binary.item_span(doc, n.base)
-			append(dst, ..doc.src[tlo:ihi]) or_return
-			return nil
-		}
-		return write_base_subtree(doc, cc.spec, n.base, dropped, cc.allocator, dst)
+		return spell_base_or_verbatim(doc, cc.spec, n.base, verbatim_ok, dropped, cc.allocator, dst)
 	}
 	if base_node != tape.NO_NODE && n.state != .Replaced {
 		// Fact-only edit on a base leaf.
 		tag_mode, ext_type := parse_tag_override(dropped, n) or_return
 		if tag_mode == .Keep {
-			if verbatim_ok && n.base != tape.NO_NODE {
-				tlo, _, ihi := binary.item_span(doc, n.base)
-				append(dst, ..doc.src[tlo:ihi]) or_return
-				return nil
-			}
-			return write_base_subtree(doc, cc.spec, base_node, dropped, cc.allocator, dst)
+			target := n.base if verbatim_ok && n.base != tape.NO_NODE else base_node
+			return spell_base_or_verbatim(doc, cc.spec, target, verbatim_ok && n.base != tape.NO_NODE, dropped, cc.allocator, dst)
 		}
 		if !read_as_msgpack(doc) {
 			for f in tape.facts_of(doc, base_node) {
@@ -246,14 +241,9 @@ msgpack_spell_value :: proc(
 	if n.val.kind == .Base_Ref {
 		tag_mode, ext_type := parse_tag_override(dropped, n) or_return
 		if tag_mode == .Keep {
-			if verbatim_ok {
-				rlo, _, rhi := binary.item_span(doc, n.val.base_ref)
-				append(dst, ..doc.src[rlo:rhi]) or_return
-				return nil
-			}
-			return write_base_subtree(doc, cc.spec, n.val.base_ref, dropped, cc.allocator, dst)
+			return spell_base_or_verbatim(doc, cc.spec, n.val.base_ref, verbatim_ok, dropped, cc.allocator, dst)
 		}
-		if doc.nodes[n.val.base_ref].kind >= .Array {
+		if (tag_mode == .Ext_Int || tag_mode == .Datetime) && doc.nodes[n.val.base_ref].kind >= .Array {
 			return edit.refuse(.Fact_No_Place, "MessagePack ext tag cannot wrap containers", n.base)
 		}
 		return apply_tag_on_base_leaf(doc, cc.spec, n.val.base_ref, tag_mode, ext_type, dropped, cc.allocator, dst)
@@ -315,7 +305,7 @@ parse_tag_override :: proc(dropped: ^tape.Facts, n: ^edit.Edit_Node) -> (mode: T
 
 @(private = "file")
 write_base_subtree :: proc(doc: ^tape.Document, spec: Spec, at: tape.Node_Index, dropped: ^tape.Facts, allocator: runtime.Allocator, dst: ^[dynamic]u8) -> Edit_Error {
-	if bnode := doc.nodes[at]; bnode.kind <= .Plain && (doc.present == {} || (len(tape.facts_of(doc, at)) == 0 && tape.date_kind(doc, at) == .None)) {
+	if bnode := doc.nodes[at]; bnode.kind <= .Plain && (doc.present == {} || len(tape.facts_of(doc, at)) == 0) && tape.date_kind(doc, at) == .None {
 		#partial switch bnode.kind {
 		case .Null:
 			append(dst, u8(0xc0)) or_return
@@ -338,12 +328,9 @@ write_base_subtree :: proc(doc: ^tape.Document, spec: Spec, at: tape.Node_Index,
 			put_compact_number_bytes(dst, num) or_return
 			return nil
 		case .Bytes:
-			if !read_as_msgpack(doc) && bnode.role == .Value && bnode.spelling & tape.SPELLING_DECODE != 0 {
-				tk := edit.decode_node_text_tmp(doc, at, allocator) or_return
-				defer edit.free_tmp_text(tk, allocator)
-				return append_msgpack_bin(dst, transmute([]u8)tk.text, at)
-			}
-			return append_msgpack_bin(dst, tape.span_bytes(doc, bnode.lo, bnode.n), at)
+			tk := base_bytes_tmp(doc, at, allocator) or_return
+			defer edit.free_tmp_text(tk, allocator)
+			return append_msgpack_bin(dst, transmute([]u8)tk.text, at)
 		case .String, .Plain:
 			if bnode.spelling & (tape.SPELLING_DECODE | tape.SPELLING_LAX) == 0 {
 				raw := tape.span_bytes(doc, bnode.lo, bnode.n)
@@ -405,7 +392,9 @@ append_msgpack_ext :: proc(dst: ^[dynamic]u8, ext_type: i8, raw: []u8, node: tap
 			return edit.refuse(.Fact_No_Place, "MessagePack timestamp ext -1 requires valid 4/8/12-byte payload", node)
 		}
 	}
-	append_ext_head_bytes(dst, ext_type, u32(len(raw))) or_return
+	buf: [6]u8 = ---
+	k := encode_ext_head(&buf[0], ext_type, u32(len(raw)))
+	append(dst, ..buf[:k]) or_return
 	append(dst, ..raw) or_return
 	return nil
 }
@@ -460,7 +449,7 @@ emit_scalar_node :: proc(n: ^edit.Edit_Node, dropped: ^tape.Facts, dst: ^[dynami
 		}
 		append_msgpack_str(dst, n.val.text, n.base) or_return
 	case .Bytes:
-		if tag_mode == .Datetime {
+		if tag_mode == .Datetime || (tag_mode == .Ext_Int && ext_type == -1) {
 			sec, nsec, tok := timestamp_decode(n.val.raw)
 			if !tok {
 				return edit.refuse(.Fact_No_Place, "MessagePack timestamp requires 4/8/12-byte payload", n.base)

@@ -13,7 +13,6 @@ import ops_write "stury:lib/ops/write"
 
 Overlay :: edit.Overlay
 Handle :: edit.Handle
-Edit_Value :: edit.Edit_Value
 Edit_Options :: edit.Options
 Edit_Error :: edit.Error
 Commit_Result :: edit.Commit_Result
@@ -99,16 +98,7 @@ cbor_edit_validate :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator
 
 @(private = "file")
 cbor_head_len :: proc "contextless" (src: []u8, at: u64) -> u64 {
-	if at >= u64(len(src)) {
-		return 0
-	}
-	switch src[at] & 31 {
-	case 24: return 2
-	case 25: return 3
-	case 26: return 5
-	case 27: return 9
-	}
-	return 1
+	return max(u64(HEAD_LEN[src[at] & 31]), 1) if at < u64(len(src)) else 0
 }
 
 @(private = "file")
@@ -144,7 +134,9 @@ cbor_put_container_head :: proc(_: rawptr, is_obj: bool, count: u64, out: ^[dyna
 
 @(private = "file")
 cbor_put_key_dyn :: proc(_: rawptr, key: string, node: tape.Node_Index, out: ^[dynamic]u8) -> edit.Error {
-	_ = node
+	if _, vok := kernel.utf8_valid_fast(transmute([]u8)key); !vok {
+		return edit.refuse(.Unspellable_Value, "invalid UTF-8 in CBOR map key", node)
+	}
 	cbor_put_head_raw(3, u64(len(key)), out) or_return
 	append(out, key) or_return
 	return nil
@@ -176,6 +168,19 @@ cbor_put_base_key :: proc(data: rawptr, doc: ^tape.Document, base_key: tape.Node
 		append(out, 0xF5) or_return
 		return nil
 	case .Bytes:
+		if read_as_cbor(doc) && .Held not_in doc.flags && bnode.spelling & STR_INDEF != 0 {
+			r := Text_Run{src = doc.src, next = bnode.lo, last = bnode.lo + u64(bnode.n)}
+			total: u64
+			for chunk in text_next(&r) {
+				total += u64(len(chunk))
+			}
+			cbor_put_head_raw(2, total, out) or_return
+			r2 := Text_Run{src = doc.src, next = bnode.lo, last = bnode.lo + u64(bnode.n)}
+			for chunk in text_next(&r2) {
+				append(out, ..chunk) or_return
+			}
+			return nil
+		}
 		span := tape.span_bytes(doc, bnode.lo, bnode.n)
 		cbor_put_head_raw(2, u64(len(span)), out) or_return
 		append(out, ..span) or_return
@@ -187,6 +192,11 @@ cbor_put_base_key :: proc(data: rawptr, doc: ^tape.Document, base_key: tape.Node
 		append(out, tk.text) or_return
 		return nil
 	case .Number:
+		if read_as_cbor(doc) && bnode.n > 0 && bnode.spelling & tape.NUMBER_KIND == NUMBER_INT {
+			span := tape.span_bytes(doc, bnode.lo, bnode.n)
+			major, arg := cbor_int_head(raw_data(span), u32(len(span)))
+			return cbor_put_head_raw(major, arg, out)
+		}
 		if num, ok := tape.node_number(doc, base_key); ok {
 			switch num.kind {
 			case .Int:

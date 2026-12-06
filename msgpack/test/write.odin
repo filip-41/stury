@@ -415,4 +415,29 @@ write_refuses_foreign_bad_keys_and_reports_exact_tag_drop :: proc(t: ^testing.T)
 	testing.expect_value(t, msgpack.validate(mp_out, .Compact), nil)
 	testing.expect(t, .Comment in dropped)
 	testing.expect(t, .Tag not_in dropped)
+
+	// Foreign `.Dates` document with empty `present == {}` must still convert `.Datetime` to Timestamp `ext -1`
+	// and report `.Tag` dropped for non-datetime dates (e.g. `.Local_Date`), rather than bypassing via preorder plain.
+	dsrc := transmute([]u8)string("2013-03-21T20:04:00Z2013-03-21")
+	dnodes := [3]tape.Node {
+		{lo = 0, n = 3, kind = .Array, role = .Value, spelling = 2},
+		{lo = 0, n = 20, kind = .String, role = .Value, spelling = tape.date_bits(.Datetime)},
+		{lo = 20, n = 10, kind = .String, role = .Value, spelling = tape.date_bits(.Local_Date)},
+	}
+	ddoc := tape.Document {
+		src        = dsrc,
+		nodes      = dnodes[:],
+		flags      = {.Dates},
+		format     = &SYNTH_FORMAT,
+		root_close = u64(len(dsrc)),
+	}
+	dmp, ddrop, dwerr := msgpack.write(&ddoc, .Compact, allocator = context.temp_allocator)
+	testing.expect_value(t, dwerr, nil)
+	testing.expect(t, .Tag in ddrop)
+	dback, dberr := msgpack.build(dmp, .Compact, allocator = context.temp_allocator)
+	testing.expect_value(t, dberr, nil)
+	testing.expect_value(t, msgpack.date_kind(&dback, 1), msgpack.Date_Kind.Datetime)
+	ts_val, ts_ok := text_of(&dback, 1)
+	testing.expect(t, ts_ok && ts_val == "2013-03-21T20:04:00Z")
+	testing.expect_value(t, msgpack.date_kind(&dback, 2), msgpack.Date_Kind.None)
 }

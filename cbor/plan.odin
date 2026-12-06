@@ -1,12 +1,13 @@
 package cbor
 
+import "stury:lib/base/spell"
 import "stury:lib/codec/binary"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 
 // Parallel work-partition planning over CBOR headers (`plan_parts`) for multi-threaded `validate`, `build`, and `unmarshal`.
 
-@(private)
+@(private = "file")
 SEAM_LEVELS :: WALK_LEVELS - 1
 
 @(private)
@@ -32,7 +33,7 @@ Pass :: struct($S: Spec, $RELATIVE: bool, $VALIDATE: bool = false) {
 
 #assert(size_of(Pass(.Length_First, false)) <= 32 * 1024)
 
-@(private)
+@(private = "file")
 VIRTUAL :: FLAG_INDEF | INDEF_COUNT
 
 @(private)
@@ -52,7 +53,7 @@ pass_start :: proc "contextless" (st: ^Pass($S, $RELATIVE, $VALIDATE), i: u64) {
 	}
 }
 
-@(private = "file")
+@(private)
 pass_head :: #force_inline proc "contextless" (src: []u8, i: u64, ai: u8, $CHECK_SHORT: bool) -> (arg, hl: u64, ok: bool) #no_bounds_check {
 	if ai < 24 {
 		return u64(ai), 1, true
@@ -136,8 +137,8 @@ pass_run :: proc(
 			}
 			q := i + hl
 			when VALIDATE {
-				if !ascii_16(src, q, arg) {
-					if bad, _ := text_scan(src, q, arg, lax_utf8); bad >= 0 {
+				if !spell.ascii_16(src, q, arg) {
+					if bad, _ := spell.text_scan(src, q, arg, lax_utf8); bad >= 0 {
 						return .Ended
 					}
 				}
@@ -329,7 +330,7 @@ pass_run :: proc(
 	return .Stopped
 }
 
-@(private)
+@(private = "file")
 plan_carry :: proc($S: Spec, st: ^Pass(S, false), sm: ^Pass(S, true)) -> bool {
 	virtual := sm.top if sm.d == 0 else sm.stack[0].frame
 	breaks := sm.breaks[0]

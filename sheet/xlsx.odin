@@ -4,21 +4,22 @@ import "base:runtime"
 import "core:strings"
 import "stury:lib/core/tape"
 
-// Office Open XML (`.xlsx`) workbook parser:
+// Office Open XML (`.xlsx`) container & metadata parser:
 // validates `[Content_Types].xml`, resolves `xl/workbook.xml` + `xl/_rels/workbook.xml.rels`,
-// loads optional `xl/sharedStrings.xml`, and parses selected worksheet XML(s) into `Parsed_Workbook`.
+// loads optional `sharedStrings.xml`, and dispatches selected worksheets to `xlsx_parse_worksheet`.
 
-@(private)
+@(private = "file")
 Xlsx_Sheet_Ref :: struct {
 	name:   string,
 	rel_id: string,
 	target: string,
 }
 
-@(private)
+@(private = "file")
 Xlsx_Rel :: struct {
-	id:     string,
-	target: string,
+	id:                string,
+	target:            string,
+	is_shared_strings: bool,
 }
 
 @(private)
@@ -35,7 +36,7 @@ Shared_Strings :: struct {
 	allocator: runtime.Allocator,
 }
 
-@(private)
+@(private = "file")
 shared_strings_destroy :: proc(ss: ^Shared_Strings) {
 	if ss == nil {
 		return
@@ -59,7 +60,7 @@ xlsx_parse :: proc(
 	step_limit := opts.budget.steps
 	inflated_total := u64(0)
 
-	z := zip_open(src, opts.budget, allocator) or_return
+	z := zip_open(src, opts.budget, allocator, &steps) or_return
 	defer zip_destroy(&z)
 
 	ct_entry, has_ct := zip_find(&z, "[Content_Types].xml")
@@ -97,7 +98,7 @@ xlsx_parse :: proc(
 	wb_tol := xlsx_parse_workbook_xml(wb_bytes, &refs, max_depth, lax_utf8, &steps, step_limit, allocator) or_return
 	if wb_tol { wb.tolerated = true }
 
-	// 3. Parse `xl/_rels/workbook.xml.rels` and resolve sheet target paths.
+	// 3. Parse `xl/_rels/workbook.xml.rels` and resolve sheet + sharedStrings target paths.
 	rels_bytes := zip_extract(&z, rels_entry, &entry_buf, opts.budget, &inflated_total, allocator) or_return
 	rels := make([dynamic]Xlsx_Rel, allocator)
 	defer {
@@ -110,15 +111,23 @@ xlsx_parse :: proc(
 	rels_tol := xlsx_parse_rels_xml(rels_bytes, &rels, max_depth, lax_utf8, &steps, step_limit, allocator) or_return
 	if rels_tol { wb.tolerated = true }
 
+	ss_target := ""
+	defer delete(ss_target, allocator)
+	for rel in rels {
+		if rel.is_shared_strings && len(ss_target) == 0 {
+			if resolved, rerr := xlsx_resolve_target(rel.target, allocator); rerr == nil {
+				ss_target = resolved
+			} else if ae, is_ae := rerr.(runtime.Allocator_Error); is_ae {
+				return ae
+			}
+		}
+	}
+
 	for &ref in refs {
 		found := false
 		for rel in rels {
 			if rel.id == ref.rel_id {
-				resolved, rok := xlsx_resolve_target(rel.target, allocator)
-				if !rok {
-					return fault_at(0, .Bad_Workbook)
-				}
-				ref.target = resolved
+				ref.target = xlsx_resolve_target(rel.target, allocator) or_return
 				found = true
 				break
 			}
@@ -152,14 +161,22 @@ xlsx_parse :: proc(
 		append(&selected, idx) or_return
 	}
 
-	// 5. Load optional `xl/sharedStrings.xml`.
+	// 5. Load optional shared strings table (from rels target if present, falling back to default path).
 	ss := Shared_Strings{
 		bytes     = make([dynamic]u8, allocator),
 		spans     = make([dynamic]Str_Span, allocator),
 		allocator = allocator,
 	}
 	defer shared_strings_destroy(&ss)
-	if ss_entry, has_ss := zip_find(&z, "xl/sharedStrings.xml"); has_ss {
+	ss_entry: ^Zip_Entry
+	has_ss: bool
+	if len(ss_target) > 0 {
+		ss_entry, has_ss = zip_find(&z, ss_target)
+	}
+	if !has_ss {
+		ss_entry, has_ss = zip_find(&z, "xl/sharedStrings.xml")
+	}
+	if has_ss {
 		ss_bytes := zip_extract(&z, ss_entry, &entry_buf, opts.budget, &inflated_total, allocator) or_return
 		ss_tol := xlsx_parse_shared_strings(ss_bytes, &ss, opts.budget, max_depth, lax_utf8, &steps, step_limit, allocator) or_return
 		ss.present = true
@@ -227,6 +244,7 @@ xlsx_parse_workbook_xml :: proc(
 
 	saw_workbook := false
 	in_sheets := false
+	sheets_depth := 0
 	for {
 		tok := xml_next(&xr) or_return
 		if tok.kind == .Eof {
@@ -238,22 +256,27 @@ xlsx_parse_workbook_xml :: proc(
 		#partial switch tok.kind {
 		case .Start_Elem:
 			loc := xml_local_name(tok.name)
-			if !saw_workbook && len(xr.stack) <= 1 {
+			if !saw_workbook && xr.depth <= 1 {
 				if loc != "workbook" {
 					return false, fault_at(0, .Bad_Workbook)
 				}
 				saw_workbook = true
-			} else if loc == "sheets" && !tok.self_closing {
+			} else if !in_sheets && loc == "sheets" && !tok.self_closing && xr.depth == 2 {
 				in_sheets = true
+				sheets_depth = xr.depth
 			} else if in_sheets && loc == "sheet" {
-				name_attr, has_name := xml_find_attr(xr.attrs[:], "name")
+				cur_depth := xr.depth + (1 if tok.self_closing else 0)
+				if cur_depth != sheets_depth + 1 {
+					continue
+				}
+				attrs := xml_attrs(&xr)
+				name_attr, has_name := xml_find_attr(attrs, "name")
 				if !has_name {
 					return false, fault_at(0, .Bad_Workbook)
 				}
-				rid_attr, has_rid := xml_find_attr(xr.attrs[:], "r:id")
+				rid_attr, has_rid := xml_find_attr(attrs, "r:id")
 				if !has_rid {
-					// Accept any namespace-prefixed `:id` attribute (excluding `sheetId`).
-					for a in xr.attrs {
+					for a in attrs {
 						if xml_local_name(a.name) == "id" {
 							rid_attr = a
 							has_rid = true
@@ -284,7 +307,7 @@ xlsx_parse_workbook_xml :: proc(
 				}
 			}
 		case .End_Elem:
-			if xml_local_name(tok.name) == "sheets" {
+			if in_sheets && xr.depth < sheets_depth {
 				in_sheets = false
 			}
 		}
@@ -314,10 +337,16 @@ xlsx_parse_rels_xml :: proc(
 			return xr.tolerated, nil
 		}
 		if tok.kind == .Start_Elem && xml_local_name(tok.name) == "Relationship" {
-			id_attr, has_id := xml_find_attr(xr.attrs[:], "Id")
-			tgt_attr, has_tgt := xml_find_attr(xr.attrs[:], "Target")
+			attrs := xml_attrs(&xr)
+			id_attr, has_id := xml_find_attr(attrs, "Id")
+			tgt_attr, has_tgt := xml_find_attr(attrs, "Target")
 			if !has_id || !has_tgt {
 				continue
+			}
+			is_ss := false
+			if type_attr, has_type := xml_find_attr(attrs, "Type"); has_type {
+				ts := xml_attr_value(type_attr, &scratch) or_return
+				is_ss = strings.has_suffix(ts, "/sharedStrings")
 			}
 			id_s := xml_attr_value(id_attr, &scratch) or_return
 			id_copy, ierr := strings.clone(id_s, allocator)
@@ -332,7 +361,7 @@ xlsx_parse_rels_xml :: proc(
 				delete(id_copy, allocator)
 				return false, tcerr
 			}
-			if _, aerr := append(rels, Xlsx_Rel{id = id_copy, target = tgt_copy}); aerr != nil {
+			if _, aerr := append(rels, Xlsx_Rel{id = id_copy, target = tgt_copy, is_shared_strings = is_ss}); aerr != nil {
 				delete(id_copy, allocator)
 				delete(tgt_copy, allocator)
 				return false, aerr
@@ -343,9 +372,9 @@ xlsx_parse_rels_xml :: proc(
 
 // Resolves a relationship target relative to `xl/` and normalizes `/` + `..` segments.
 @(private = "file", require_results)
-xlsx_resolve_target :: proc(raw_target: string, allocator: runtime.Allocator) -> (resolved: string, ok: bool) {
+xlsx_resolve_target :: proc(raw_target: string, allocator: runtime.Allocator) -> (resolved: string, err: tape.Error) {
 	if len(raw_target) == 0 {
-		return "", false
+		return "", fault_at(0, .Bad_Workbook)
 	}
 	parts := make([dynamic]string, allocator)
 	defer delete(parts)
@@ -353,7 +382,7 @@ xlsx_resolve_target :: proc(raw_target: string, allocator: runtime.Allocator) ->
 	t := raw_target
 	is_abs := t[0] == '/' || t[0] == '\\'
 	if !is_abs {
-		if _, aerr := append(&parts, "xl"); aerr != nil { return "", false }
+		append(&parts, "xl") or_return
 	}
 	i := 0
 	for i < len(t) {
@@ -373,22 +402,24 @@ xlsx_resolve_target :: proc(raw_target: string, allocator: runtime.Allocator) ->
 		}
 		if seg == ".." {
 			if len(parts) == 0 {
-				return "", false
+				return "", fault_at(0, .Bad_Workbook)
 			}
 			pop(&parts)
 			continue
 		}
-		if _, aerr := append(&parts, seg); aerr != nil { return "", false }
+		append(&parts, seg) or_return
 	}
 	if len(parts) == 0 {
-		return "", false
+		return "", fault_at(0, .Bad_Workbook)
 	}
 	total := len(parts) - 1
 	for p in parts {
 		total += len(p)
 	}
 	out, aerr := make([]u8, total, allocator)
-	if aerr != nil { return "", false }
+	if aerr != nil {
+		return "", aerr
+	}
 	w := 0
 	for p, pi in parts {
 		if pi > 0 {
@@ -398,7 +429,7 @@ xlsx_resolve_target :: proc(raw_target: string, allocator: runtime.Allocator) ->
 		copy(out[w:], p)
 		w += len(p)
 	}
-	return string(out), true
+	return string(out), nil
 }
 
 @(private = "file", require_results)
@@ -418,7 +449,11 @@ xlsx_parse_shared_strings :: proc(
 
 	mem_limit := budget.memory if budget.memory > 0 else DEFAULT_MAX_INFLATE
 	in_si := false
+	si_depth := 0
 	in_t := false
+	t_depth := 0
+	in_r := false
+	r_depth := 0
 	phonetic_depth := 0
 	si_start := u32(0)
 
@@ -430,395 +465,64 @@ xlsx_parse_shared_strings :: proc(
 		#partial switch tok.kind {
 		case .Start_Elem:
 			loc := xml_local_name(tok.name)
-			if loc == "si" {
-				si_start = u32(len(ss.bytes))
-				if tok.self_closing {
-					append(&ss.spans, Str_Span{lo = si_start, n = 0}) or_return
-				} else {
-					in_si = true
+			if !in_si {
+				cur_depth := xr.depth + (1 if tok.self_closing else 0)
+				if loc == "si" && cur_depth == 2 {
+					if (u64(len(ss.spans)) + 1) * size_of(Str_Span) + u64(len(ss.bytes)) > mem_limit {
+						return false, tape.Exceeded{at = 0, kind = .Memory}
+					}
+					si_start = u32(len(ss.bytes))
+					if tok.self_closing {
+						append(&ss.spans, Str_Span{lo = si_start, n = 0}) or_return
+					} else {
+						in_si = true
+						si_depth = xr.depth
+					}
 				}
-			} else if in_si {
+			} else {
 				if loc == "rPh" && !tok.self_closing {
 					phonetic_depth += 1
-				} else if phonetic_depth == 0 && loc == "t" && !tok.self_closing {
-					in_t = true
+				} else if phonetic_depth == 0 {
+					if !in_r && loc == "r" && !tok.self_closing && xr.depth == si_depth + 1 {
+						in_r = true
+						r_depth = xr.depth
+					} else if !in_t && loc == "t" && !tok.self_closing {
+						valid_parent := (in_r && xr.depth == r_depth + 1) || (!in_r && xr.depth == si_depth + 1)
+						if valid_parent {
+							in_t = true
+							t_depth = xr.depth
+						}
+					}
 				}
 			}
 		case .End_Elem:
-			loc := xml_local_name(tok.name)
-			if loc == "si" && in_si {
-				in_si = false
-				in_t = false
-				phonetic_depth = 0
-				n := u32(len(ss.bytes)) - si_start
-				append(&ss.spans, Str_Span{lo = si_start, n = n}) or_return
-			} else if in_si {
-				if loc == "rPh" && phonetic_depth > 0 {
-					phonetic_depth -= 1
-				} else if loc == "t" {
+			if in_si {
+				if in_t && xr.depth < t_depth {
 					in_t = false
+				}
+				if in_r && xr.depth < r_depth {
+					in_r = false
+				}
+				if phonetic_depth > 0 && xml_local_name(tok.name) == "rPh" {
+					phonetic_depth -= 1
+				}
+				if xr.depth < si_depth {
+					in_si = false
+					in_t = false
+					in_r = false
+					phonetic_depth = 0
+					n := u32(len(ss.bytes)) - si_start
+					append(&ss.spans, Str_Span{lo = si_start, n = n}) or_return
 				}
 			}
 		case .Text:
 			if in_si && in_t && phonetic_depth == 0 {
-				if u64(len(ss.bytes)) + u64(len(tok.text)) > mem_limit || u64(len(ss.bytes)) + u64(len(tok.text)) > u64(max(u32)) {
+				need_bytes := u64(len(ss.bytes)) + u64(len(tok.text))
+				if need_bytes > u64(max(u32)) || u64(len(ss.spans)) * size_of(Str_Span) + need_bytes > mem_limit {
 					return false, tape.Exceeded{at = 0, kind = .Memory}
 				}
 				xml_unescape_append(&ss.bytes, tok.text, tok.is_cdata, tok.has_amp) or_return
 			}
 		}
 	}
-}
-
-@(private = "file")
-xlsx_valid_cell_type :: proc "contextless" (t: string) -> bool {
-	switch t {
-	case "", "n", "s", "inlineStr", "str", "e", "d", "b":
-		return true
-	}
-	return false
-}
-
-@(private = "file", require_results)
-xlsx_parse_worksheet :: proc(
-	xml_bytes: []u8,
-	ss: ^Shared_Strings,
-	wb: ^Parsed_Workbook,
-	ps: ^Parsed_Sheet,
-	no_header: bool,
-	budget: tape.Budget,
-	max_depth: u64,
-	lax_utf8: bool,
-	steps: ^u64,
-	step_limit: u64,
-	total_cells: ^u64,
-	allocator: runtime.Allocator,
-) -> (tolerated: bool, err: tape.Error) {
-	xr: Xml_Reader
-	xml_reader_init(&xr, xml_bytes, max_depth, lax_utf8, steps, step_limit, allocator) or_return
-	defer xml_reader_destroy(&xr)
-
-	scratch := make([dynamic]u8, allocator)
-	defer delete(scratch)
-	v_buf := make([dynamic]u8, allocator)
-	defer delete(v_buf)
-	is_buf := make([dynamic]u8, allocator)
-	defer delete(is_buf)
-	row_cells := make([dynamic]Cell, allocator)
-	defer delete(row_cells)
-
-	node_cell_cap := DEFAULT_MAX_CELLS
-	if budget.nodes > 0 {
-		node_cell_cap = min(node_cell_cap, u64(budget.nodes))
-	}
-
-	saw_worksheet := false
-	in_sheet_data := false
-	in_row := false
-	in_cell := false
-	in_v := false
-	in_is := false
-	in_is_t := false
-	is_phonetic := 0
-	saw_v := false
-	saw_is := false
-	pending_empty_rows := u64(0)
-
-	cell_col := 0
-	next_col := 0
-	cell_type := ""
-	cell_type_buf := make([dynamic]u8, allocator)
-	defer delete(cell_type_buf)
-
-	for {
-		tok := xml_next(&xr) or_return
-		if tok.kind == .Eof {
-			if !saw_worksheet {
-				return false, fault_at(0, .Bad_Workbook)
-			}
-			return xr.tolerated, nil
-		}
-		#partial switch tok.kind {
-		case .Start_Elem:
-			loc := xml_local_name(tok.name)
-			if !saw_worksheet {
-				if len(xr.stack) <= 1 {
-					if loc != "worksheet" {
-						return false, fault_at(0, .Bad_Workbook)
-					}
-					saw_worksheet = true
-				}
-				continue
-			}
-			if !in_sheet_data {
-				if loc == "sheetData" && !tok.self_closing {
-					in_sheet_data = true
-					pending_empty_rows = 0
-				}
-				continue
-			}
-			if !in_row {
-				if loc == "row" {
-					if tok.self_closing {
-						if len(ps.rows) > 0 || no_header {
-							pending_empty_rows += 1
-						}
-					} else {
-						in_row = true
-						clear(&row_cells)
-						next_col = 0
-					}
-				}
-				continue
-			}
-			if !in_cell {
-				if loc == "c" {
-					col := next_col
-					if r_attr, has_r := xml_find_attr(xr.attrs[:], "r"); has_r {
-						rs := xml_attr_value(r_attr, &scratch) or_return
-						parsed_col, rok := parse_col_ref(rs)
-						if !rok {
-							return false, fault_at(0, .Bad_Cell)
-						}
-						col = parsed_col
-					} else if col >= MAX_SHEET_COLS {
-						return false, tape.Exceeded{at = 0, kind = .Memory}
-					}
-					next_col = col + 1
-
-					clear(&cell_type_buf)
-					if t_attr, has_t := xml_find_attr(xr.attrs[:], "t"); has_t {
-						ts := xml_attr_value(t_attr, &scratch) or_return
-						append(&cell_type_buf, ..transmute([]u8)ts) or_return
-					}
-					cell_type = string(cell_type_buf[:])
-					if !xlsx_valid_cell_type(cell_type) {
-						return false, fault_at(0, .Bad_Cell)
-					}
-					cell_col = col
-					clear(&v_buf)
-					clear(&is_buf)
-					saw_v = false
-					saw_is = false
-					in_v = false
-					in_is = false
-					in_is_t = false
-					is_phonetic = 0
-					if !tok.self_closing {
-						in_cell = true
-					}
-				}
-				continue
-			}
-			// Inside `<c>`.
-			if loc == "v" {
-				saw_v = true
-				if !tok.self_closing {
-					in_v = true
-				}
-			} else if loc == "is" {
-				saw_is = true
-				if !tok.self_closing {
-					in_is = true
-				}
-			} else if in_is {
-				if loc == "rPh" && !tok.self_closing {
-					is_phonetic += 1
-				} else if is_phonetic == 0 && loc == "t" && !tok.self_closing {
-					in_is_t = true
-				}
-			}
-
-		case .End_Elem:
-			loc := xml_local_name(tok.name)
-			if in_cell {
-				if loc == "c" {
-					in_cell = false
-					in_v = false
-					in_is = false
-					in_is_t = false
-					is_phonetic = 0
-					cell := xlsx_finish_cell(wb, ss, cell_type, string(v_buf[:]), string(is_buf[:]), saw_v, saw_is, budget) or_return
-					if cell.kind != .Empty {
-						if cell_col >= MAX_SHEET_COLS {
-							return false, tape.Exceeded{at = 0, kind = .Memory}
-						}
-						need_cols := u64(cell_col + 1)
-						if budget.memory > 0 && need_cols * size_of(Cell) > budget.memory {
-							return false, tape.Exceeded{at = 0, kind = .Memory}
-						}
-						if need_cols > node_cell_cap || total_cells^ > node_cell_cap || need_cols > node_cell_cap - total_cells^ {
-							return false, tape.Exceeded{at = 0, kind = .Nodes}
-						}
-						if cell_col >= len(row_cells) {
-							old_n := len(row_cells)
-							resize(&row_cells, cell_col + 1) or_return
-							for k in old_n ..< cell_col {
-								row_cells[k] = {kind = .Empty}
-							}
-						}
-						row_cells[cell_col] = cell
-					}
-				} else if loc == "v" {
-					in_v = false
-				} else if loc == "is" {
-					in_is = false
-					in_is_t = false
-					is_phonetic = 0
-				} else if in_is && loc == "rPh" && is_phonetic > 0 {
-					is_phonetic -= 1
-				} else if in_is && loc == "t" {
-					in_is_t = false
-				}
-			} else if in_row && loc == "row" {
-				in_row = false
-				// Trim trailing empty cells.
-				trim_n := len(row_cells)
-				for trim_n > 0 && row_cells[trim_n - 1].kind == .Empty {
-					trim_n -= 1
-				}
-				if trim_n == 0 {
-					if len(ps.rows) > 0 || no_header {
-						pending_empty_rows += 1
-					}
-				} else {
-					if pending_empty_rows > 0 {
-						if pending_empty_rows > u64(MAX_SHEET_ROWS) || u64(len(ps.rows)) + pending_empty_rows >= u64(MAX_SHEET_ROWS) {
-							return false, tape.Exceeded{at = 0, kind = .Nodes}
-						}
-						eff_cols := u64(1) if no_header else max(u64(ps.max_cols), u64(trim_n), u64(1))
-						if total_cells^ > node_cell_cap || pending_empty_rows > (node_cell_cap - total_cells^) / eff_cols {
-							return false, tape.Exceeded{at = 0, kind = .Nodes}
-						}
-						if budget.nodes > 0 && (pending_empty_rows > u64(budget.nodes) + 1 || u64(len(ps.rows)) + pending_empty_rows > u64(budget.nodes) + 1) {
-							return false, tape.Exceeded{at = 0, kind = .Nodes}
-						}
-						if budget.memory > 0 && pending_empty_rows * size_of(Parsed_Row) > budget.memory {
-							return false, tape.Exceeded{at = 0, kind = .Memory}
-						}
-						if step_limit > 0 {
-							bump_steps(steps, step_limit, pending_empty_rows) or_return
-						}
-						empty_lo := u32(len(ps.cells))
-						for _ in 0 ..< int(pending_empty_rows) {
-							append(&ps.rows, Parsed_Row{cell_lo = empty_lo, cell_n = 0}) or_return
-						}
-						total_cells^ += pending_empty_rows * eff_cols
-						pending_empty_rows = 0
-					}
-					if len(ps.rows) >= MAX_SHEET_ROWS {
-						return false, tape.Exceeded{at = 0, kind = .Nodes}
-					}
-					if u64(trim_n) > node_cell_cap || total_cells^ > node_cell_cap || u64(trim_n) > node_cell_cap - total_cells^ {
-						return false, tape.Exceeded{at = 0, kind = .Nodes}
-					}
-					cell_lo := u32(len(ps.cells))
-					append(&ps.cells, ..row_cells[:trim_n]) or_return
-					append(&ps.rows, Parsed_Row{cell_lo = cell_lo, cell_n = u32(trim_n)}) or_return
-					if trim_n > ps.max_cols {
-						ps.max_cols = trim_n
-					}
-					total_cells^ += u64(trim_n)
-				}
-			} else if in_sheet_data && loc == "sheetData" {
-				in_sheet_data = false
-				pending_empty_rows = 0
-			}
-
-		case .Text:
-			if in_cell {
-				if in_v {
-					xml_unescape_append(&v_buf, tok.text, tok.is_cdata, tok.has_amp) or_return
-				} else if in_is && in_is_t && is_phonetic == 0 {
-					xml_unescape_append(&is_buf, tok.text, tok.is_cdata, tok.has_amp) or_return
-				}
-			}
-		}
-	}
-}
-
-@(private = "file", require_results)
-xlsx_finish_cell :: proc(
-	wb: ^Parsed_Workbook,
-	ss: ^Shared_Strings,
-	cell_type: string,
-	v_text: string,
-	is_text: string,
-	saw_v: bool,
-	saw_is: bool,
-	budget: tape.Budget,
-) -> (cell: Cell, err: tape.Error) {
-	switch cell_type {
-	case "", "n":
-		if !saw_v || len(v_text) == 0 {
-			return {kind = .Empty}, nil
-		}
-		c, ok := parse_sheet_number(v_text)
-		if !ok {
-			return {}, fault_at(0, .Bad_Cell)
-		}
-		return c, nil
-
-	case "s":
-		if !saw_v || len(v_text) == 0 {
-			return {kind = .Empty}, nil
-		}
-		if !ss.present {
-			return {}, fault_at(0, .Bad_Shared_String)
-		}
-		idx, ok := parse_nonneg_int(v_text)
-		if !ok || idx < 0 || idx >= len(ss.spans) {
-			return {}, fault_at(0, .Bad_Shared_String)
-		}
-		sp := ss.spans[idx]
-		s := string(ss.bytes[sp.lo:][:sp.n])
-		lo, n := wb_intern(wb, s, budget) or_return
-		return {kind = .String, lo = lo, n = n}, nil
-
-	case "inlineStr":
-		if !saw_is {
-			return {kind = .Empty}, nil
-		}
-		lo, n := wb_intern(wb, is_text, budget) or_return
-		return {kind = .String, lo = lo, n = n}, nil
-
-	case "str", "e", "d":
-		if !saw_v {
-			return {kind = .Empty}, nil
-		}
-		lo, n := wb_intern(wb, v_text, budget) or_return
-		return {kind = .String, lo = lo, n = n}, nil
-
-	case "b":
-		if !saw_v || len(v_text) == 0 {
-			return {kind = .Empty}, nil
-		}
-		if v_text == "1" || v_text == "true" || v_text == "TRUE" {
-			return {kind = .Bool, b = true}, nil
-		}
-		if v_text == "0" || v_text == "false" || v_text == "FALSE" {
-			return {kind = .Bool, b = false}, nil
-		}
-		return {}, fault_at(0, .Bad_Cell)
-	}
-	return {}, fault_at(0, .Bad_Cell)
-}
-
-@(private)
-parse_nonneg_int :: proc "contextless" (s: string) -> (val: int, ok: bool) {
-	if len(s) == 0 {
-		return 0, false
-	}
-	acc := 0
-	for c in transmute([]u8)s {
-		if c < '0' || c > '9' {
-			return 0, false
-		}
-		d := int(c - '0')
-		if acc > (max(int) - d) / 10 {
-			return 0, false
-		}
-		acc = acc * 10 + d
-	}
-	return acc, true
 }

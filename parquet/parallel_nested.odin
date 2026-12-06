@@ -1,125 +1,12 @@
 package parquet
 
 import "base:runtime"
-import "stury:lib/base/zstd"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 
-// Multi-threaded RowGroup workers for `validate`, `build_nested`, and `scan_nested`
+// Multi-threaded nested-schema RowGroup workers for `validate`, `build_nested`, and `scan_nested`
 // using `opts.runner` (`tape.fan_each`) and `hook.Locked_Allocator`.
-
-@(private, require_results)
-validate_flat_parallel :: proc(
-	src: []u8,
-	meta: ^File_Meta_Data,
-	tree: ^Schema_Tree,
-	opts: Options,
-	lax_utf8: bool,
-	allocator: runtime.Allocator,
-) -> tape.Error {
-	nrg := len(meta.row_groups)
-	errs, eerr := make([]tape.Error, nrg, allocator)
-	if eerr != nil { return eerr }
-	defer delete(errs, allocator)
-
-	Val_Flat_Ctx :: struct {
-		src:       []u8,
-		meta:      ^File_Meta_Data,
-		tree:      ^Schema_Tree,
-		errs:      []tape.Error,
-		budget:    tape.Budget,
-		lax_utf8:  bool,
-		allocator: runtime.Allocator,
-	}
-	locked: hook.Locked_Allocator
-	hook.locked_allocator_init(&locked, allocator)
-	w_alloc := hook.locked_allocator(&locked)
-
-	vctx := Val_Flat_Ctx{
-		src       = src,
-		meta      = meta,
-		tree      = tree,
-		errs      = errs,
-		budget    = opts.budget,
-		lax_utf8  = lax_utf8,
-		allocator = w_alloc,
-	}
-
-	worker :: proc(raw_ctx: rawptr, idx: int) {
-		c := (^Val_Flat_Ctx)(raw_ctx)
-		rg := &c.meta.row_groups[idx]
-		if rg.num_rows < 0 || rg.num_rows > i64(max(int)) {
-			c.errs[idx] = tape.Exceeded{at = 0, kind = .Memory}
-			return
-		}
-		nrows := int(rg.num_rows)
-		mem_limit := effective_decomp_limit(c.budget)
-		if u64(nrows) > mem_limit / size_of(tape.Node) {
-			c.errs[idx] = tape.Exceeded{at = 0, kind = .Memory}
-			return
-		}
-		slab := make([dynamic]u8, c.allocator)
-		defer delete(slab)
-		decomp_buf := make([dynamic]u8, c.allocator)
-		defer delete(decomp_buf)
-		def_buf := make([dynamic]u32, c.allocator)
-		defer delete(def_buf)
-		rep_buf := make([dynamic]u32, c.allocator)
-		defer delete(rep_buf)
-		idx_buf := make([dynamic]u32, c.allocator)
-		defer delete(idx_buf)
-		col_nodes, cnerr := make([]tape.Node, nrows, c.allocator)
-		if cnerr != nil {
-			c.errs[idx] = cnerr
-			return
-		}
-		defer delete(col_nodes, c.allocator)
-		zdec: zstd.Decoder
-		defer zstd.decoder_destroy(&zdec)
-
-		tol := false
-		steps := u64(0)
-		for &lf, ci in c.tree.leaves {
-			clear(&slab)
-			if derr := decode_chunk_pages(
-				c.src,
-				lf.elem,
-				&rg.columns[ci],
-				lf.max_def,
-				lf.max_rep,
-				nrows,
-				&slab,
-				col_nodes,
-				nil,
-				nil,
-				c.lax_utf8,
-				&tol,
-				c.budget,
-				&steps,
-				&decomp_buf,
-				&def_buf,
-				&rep_buf,
-				&idx_buf,
-				nil,
-				c.allocator,
-				&zdec,
-			); derr != nil {
-				c.errs[idx] = derr
-				return
-			}
-		}
-	}
-
-	tape.fan_each(opts.runner, nrg, worker, &vctx)
-
-	for e in errs {
-		if e != nil {
-			return e
-		}
-	}
-	return nil
-}
 
 @(private, require_results)
 validate_nested_parallel :: proc(
@@ -232,7 +119,7 @@ validate_nested_parallel :: proc(
 	return nil
 }
 
-@(private)
+@(private = "file")
 Nested_RG_Result :: struct {
 	slab:          []u8,
 	nodes:         [dynamic]tape.Node,
@@ -243,7 +130,19 @@ Nested_RG_Result :: struct {
 	err:           tape.Error,
 }
 
-@(private, require_results)
+@(private = "file")
+destroy_nested_rg_results :: proc(results: []Nested_RG_Result, allocator: runtime.Allocator) {
+	for &rr in results {
+		if raw_data(rr.slab) != nil {
+			free(raw_data(rr.slab), allocator)
+		}
+		delete(rr.nodes)
+		delete(rr.counts)
+	}
+	delete(results, allocator)
+}
+
+@(private = "file", require_results)
 merge_nested_rg_results :: proc(
 	results: []Nested_RG_Result,
 	base_slab: []u8,
@@ -381,16 +280,7 @@ build_nested_parallel :: proc(
 
 	results, rerr := make([]Nested_RG_Result, nrg, allocator)
 	if rerr != nil { return {}, rerr }
-	defer {
-		for &rr in results {
-			if raw_data(rr.slab) != nil {
-				free(raw_data(rr.slab), allocator)
-			}
-			delete(rr.nodes)
-			delete(rr.counts)
-		}
-		delete(results, allocator)
-	}
+	defer destroy_nested_rg_results(results, allocator)
 
 	Par_Nested_Ctx :: struct {
 		src:        []u8,
@@ -445,17 +335,18 @@ build_nested_parallel :: proc(
 
 		nodes_dyn := make([dynamic]tape.Node, c.allocator)
 		counts_dyn := make([dynamic]tape.Child_Count, c.allocator)
+		ok := false
+		defer if !ok {
+			delete(nodes_dyn)
+			delete(counts_dyn)
+		}
 		for _ in 0 ..< int(rg.num_rows) {
 			if eerr := emit_nested_row(c.tree, c.name_spans, streams, &nodes_dyn, &counts_dyn, c.max_nodes, c.max_depth, &steps, 0); eerr != nil {
-				delete(nodes_dyn)
-				delete(counts_dyn)
 				res.err = eerr
 				return
 			}
 		}
 		if verr := verify_streams_consumed(streams); verr != nil {
-			delete(nodes_dyn)
-			delete(counts_dyn)
 			res.err = verr
 			return
 		}
@@ -463,8 +354,6 @@ build_nested_parallel :: proc(
 		if rg_slab_len > 0 {
 			exact, eerr := tape.alloc_exact(rg_slab_len, 8, c.allocator)
 			if eerr != nil {
-				delete(nodes_dyn)
-				delete(counts_dyn)
 				res.err = eerr
 				return
 			}
@@ -474,6 +363,7 @@ build_nested_parallel :: proc(
 		res.nodes = nodes_dyn
 		res.counts = counts_dyn
 		res.tolerated = tol
+		ok = true
 	}
 
 	tape.fan_each(opts.runner, nrg, worker, &pctx)
@@ -513,16 +403,7 @@ scan_nested_parallel :: proc(
 
 	results, rerr := make([]Nested_RG_Result, nrg, allocator)
 	if rerr != nil { return {}, rerr }
-	defer {
-		for &rr in results {
-			if raw_data(rr.slab) != nil {
-				free(raw_data(rr.slab), allocator)
-			}
-			delete(rr.nodes)
-			delete(rr.counts)
-		}
-		delete(results, allocator)
-	}
+	defer destroy_nested_rg_results(results, allocator)
 
 	Scan_Nested_Ctx :: struct {
 		src:             []u8,
@@ -594,6 +475,11 @@ scan_nested_parallel :: proc(
 
 		nodes_dyn := make([dynamic]tape.Node, c.allocator)
 		counts_dyn := make([dynamic]tape.Child_Count, c.allocator)
+		ok := false
+		defer if !ok {
+			delete(nodes_dyn)
+			delete(counts_dyn)
+		}
 		row_nodes := make([dynamic]tape.Node, c.allocator)
 		defer delete(row_nodes)
 		row_counts := make([dynamic]tape.Child_Count, c.allocator)
@@ -605,8 +491,6 @@ scan_nested_parallel :: proc(
 				clear(&row_nodes)
 				clear(&row_counts)
 				if eerr := emit_nested_row(c.tree, c.name_spans, streams, &row_nodes, &row_counts, c.max_row_nodes, c.max_depth, &steps, 0, c.kept_indices, c.rows_pruned); eerr != nil {
-					delete(nodes_dyn)
-					delete(counts_dyn)
 					res.err = eerr
 					return
 				}
@@ -615,29 +499,21 @@ scan_nested_parallel :: proc(
 				}
 				base := u32(len(nodes_dyn))
 				if u64(base) + u64(len(row_nodes)) > c.max_accum_nodes {
-					delete(nodes_dyn)
-					delete(counts_dyn)
 					res.err = tape.Exceeded{at = 0, kind = .Nodes}
 					return
 				}
 				if _, aerr := append(&nodes_dyn, ..row_nodes[:]); aerr != nil {
-					delete(nodes_dyn)
-					delete(counts_dyn)
 					res.err = aerr
 					return
 				}
 				for rc in row_counts {
 					if _, aerr := append(&counts_dyn, tape.Child_Count{node = tape.Node_Index(base + u32(rc.node)), count = rc.count}); aerr != nil {
-						delete(nodes_dyn)
-						delete(counts_dyn)
 						res.err = aerr
 						return
 					}
 				}
 			} else {
 				if eerr := emit_nested_row(c.tree, c.name_spans, streams, &nodes_dyn, &counts_dyn, c.max_accum_nodes, c.max_depth, &steps, 0, c.kept_indices, c.rows_pruned); eerr != nil {
-					delete(nodes_dyn)
-					delete(counts_dyn)
 					res.err = eerr
 					return
 				}
@@ -645,8 +521,6 @@ scan_nested_parallel :: proc(
 			rows_ret += 1
 		}
 		if verr := verify_streams_consumed(streams); verr != nil {
-			delete(nodes_dyn)
-			delete(counts_dyn)
 			res.err = verr
 			return
 		}
@@ -654,8 +528,6 @@ scan_nested_parallel :: proc(
 		if rg_slab_len > 0 {
 			exact, eerr := tape.alloc_exact(rg_slab_len, 8, c.allocator)
 			if eerr != nil {
-				delete(nodes_dyn)
-				delete(counts_dyn)
 				res.err = eerr
 				return
 			}
@@ -666,6 +538,7 @@ scan_nested_parallel :: proc(
 		res.counts = counts_dyn
 		res.rows_returned = rows_ret
 		res.tolerated = tol
+		ok = true
 	}
 
 	tape.fan_each(opts.runner, nrg, worker, &sctx)

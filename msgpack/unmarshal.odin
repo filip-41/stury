@@ -11,7 +11,6 @@ import "stury:lib/ops/typed"
 Plan :: typed.Plan
 Unmarshal_Options :: typed.Unmarshal_Options
 Raw :: typed.Raw
-Typed_Refusal :: typed.Typed_Refusal
 plan_destroy :: typed.plan_destroy
 
 @(private)
@@ -33,7 +32,7 @@ unmarshal :: #force_inline proc(src: []u8, target: ^$T, spec := Spec.Msgpack, re
 	return unmarshal_type(src, target, T, spec, read, opts, allocator)
 }
 
-@(private)
+@(private = "file")
 unmarshal_type :: #force_inline proc(src: []u8, target: rawptr, T: typeid, spec: Spec, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> tape.Error {
 	hook.probe_stack(READ_STACK)
 	switch spec {
@@ -45,7 +44,7 @@ unmarshal_type :: #force_inline proc(src: []u8, target: rawptr, T: typeid, spec:
 	return tape.Bad_Option{"spec"}
 }
 
-@(private)
+@(private = "file")
 unmarshal_spec :: #force_inline proc(src: []u8, target: rawptr, T: typeid, $S: Spec, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> tape.Error {
 	lax := opts.budget.steps != 0
 	if !lax && opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && len(src) >= tape.PARALLEL_FROM {
@@ -65,7 +64,7 @@ unmarshal_spec :: #force_inline proc(src: []u8, target: rawptr, T: typeid, $S: S
 	return unmarshal_as(src, target, T, S, true, false, read, opts, allocator) if lax else unmarshal_as(src, target, T, S, false, false, read, opts, allocator)
 }
 
-@(private)
+@(private = "file")
 unmarshal_as :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid, $S: Spec, $LAX, $REFUSE: bool, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> tape.Error {
 	when REFUSE {
 		refusing :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^typed.Refusing_Reader, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {

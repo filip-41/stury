@@ -311,11 +311,32 @@ encode_test_field :: proc(b: ^Test_Fbb, f: ^arrow.Field) -> u32 {
 	return tfbb_end(b)
 }
 
+@(private)
+Test_Field_Node :: struct {
+	length:     i64,
+	null_count: i64,
+}
+
 @(private = "file")
+Test_Buffer_Desc :: struct {
+	offset: i64,
+	length: i64,
+}
+
+@(private = "file")
+TEST_METADATA_VERSION_V5 :: i16(4)
+
+@(private = "file")
+TEST_HDR_SCHEMA :: u8(1)
+
+@(private = "file")
+TEST_HDR_RECORD_BATCH :: u8(3)
+
+@(private)
 build_custom_ipc_stream :: proc(
 	fields: []arrow.Field,
 	batches_rows: []i64,
-	batches_nodes: [][]arrow.Field_Node,
+	batches_nodes: [][]Test_Field_Node,
 	batches_raw_bufs: [][][]u8,
 	codec: arrow.Compression_Codec,
 ) -> []u8 {
@@ -332,8 +353,8 @@ build_custom_ipc_stream :: proc(
 	tfbb_slot_off(&b, 1, fv)
 	sch := tfbb_end(&b)
 	tfbb_start(&b, 5)
-	tfbb_slot_i16(&b, 0, arrow.METADATA_VERSION_V5, 0)
-	tfbb_slot_u8(&b, 1, u8(arrow.Message_Header.Schema), 0)
+	tfbb_slot_i16(&b, 0, TEST_METADATA_VERSION_V5, 0)
+	tfbb_slot_u8(&b, 1, TEST_HDR_SCHEMA, 0)
 	tfbb_slot_off(&b, 2, sch)
 	msg := tfbb_end(&b)
 	append_encapsulated_msg(&out, tfbb_finish(&b, msg), nil)
@@ -342,7 +363,7 @@ build_custom_ipc_stream :: proc(
 	for bi in 0 ..< len(batches_rows) {
 		body := make([dynamic]u8)
 		defer delete(body)
-		bdescs := make([]arrow.Buffer_Desc, len(batches_raw_bufs[bi]))
+		bdescs := make([]Test_Buffer_Desc, len(batches_raw_bufs[bi]))
 		defer delete(bdescs)
 		for raw, k in batches_raw_bufs[bi] {
 			for len(body) & 7 != 0 { append(&body, 0) }
@@ -388,8 +409,8 @@ build_custom_ipc_stream :: proc(
 		rboff := tfbb_end(&b)
 
 		tfbb_start(&b, 5)
-		tfbb_slot_i16(&b, 0, arrow.METADATA_VERSION_V5, 0)
-		tfbb_slot_u8(&b, 1, u8(arrow.Message_Header.Record_Batch), 0)
+		tfbb_slot_i16(&b, 0, TEST_METADATA_VERSION_V5, 0)
+		tfbb_slot_u8(&b, 1, TEST_HDR_RECORD_BATCH, 0)
 		tfbb_slot_off(&b, 2, rboff)
 		tfbb_slot_i64(&b, 3, i64(len(body)), 0)
 		rm := tfbb_end(&b)
@@ -425,12 +446,12 @@ arrow_zstd_ipc_real_vectors_and_parallel_parity :: proc(t: ^testing.T) {
 	defer delete(z_strs_buf)
 
 	// Two ZSTD batches (128 rows total) to also exercise parallel RecordBatch ZSTD decode!
-	fn0 := [2]arrow.Field_Node{{length = 64, null_count = 0}, {length = 64, null_count = 0}}
+	fn0 := [2]Test_Field_Node{{length = 64, null_count = 0}, {length = 64, null_count = 0}}
 	fb0 := [5][]u8{nil, z_ints_buf, nil, z_offs_buf, z_strs_buf}
 	stream := build_custom_ipc_stream(
 		fields[:],
 		[]i64{64, 64},
-		[][]arrow.Field_Node{fn0[:], fn0[:]},
+		[][]Test_Field_Node{fn0[:], fn0[:]},
 		[][][]u8{fb0[:], fb0[:]},
 		.Zstd,
 	)
@@ -581,7 +602,7 @@ arrow_temporal_decimal_fixed_and_nested_types :: proc(t: ^testing.T) {
 	intrinsics.unaligned_store((^i64le)(&mv_vals[8]), 22)
 	intrinsics.unaligned_store((^i64le)(&mv_vals[16]), 99)
 
-	fnodes := [?]arrow.Field_Node{
+	fnodes := [?]Test_Field_Node{
 		{2, 0}, {2, 0}, {2, 0}, {2, 0}, {2, 0}, {2, 0}, {2, 0}, // 7 flat cols
 		{2, 0}, {4, 0}, // pair + item
 		{2, 0}, {2, 0}, // llist + item
@@ -603,7 +624,7 @@ arrow_temporal_decimal_fixed_and_nested_types :: proc(t: ^testing.T) {
 	stream := build_custom_ipc_stream(
 		fields[:],
 		[]i64{2},
-		[][]arrow.Field_Node{fnodes[:]},
+		[][]Test_Field_Node{fnodes[:]},
 		[][][]u8{fbufs[:]},
 		.None,
 	)
@@ -840,12 +861,12 @@ arrow_adversarial_truncation_bombs_and_budgets :: proc(t: ^testing.T) {
 	bomb_fields := [1]arrow.Field{{name = "z", kind = .Int, bit_width = 64, is_signed = true}}
 	bomb_buf := wrap_ipc_compressed(1024 * 1024, Z_BOMB[:])
 	defer delete(bomb_buf)
-	bfn := [1]arrow.Field_Node{{length = 131_072, null_count = 0}}
+	bfn := [1]Test_Field_Node{{length = 131_072, null_count = 0}}
 	bfb := [2][]u8{nil, bomb_buf}
 	bomb_stream := build_custom_ipc_stream(
 		bomb_fields[:],
 		[]i64{131_072},
-		[][]arrow.Field_Node{bfn[:]},
+		[][]Test_Field_Node{bfn[:]},
 		[][][]u8{bfb[:]},
 		.Zstd,
 	)
@@ -895,12 +916,12 @@ arrow_adversarial_truncation_bombs_and_budgets :: proc(t: ^testing.T) {
 	bad_z := [8]u8{0x28, 0xb5, 0x2f, 0xfd, 0xFF, 0xFF, 0xFF, 0xFF}
 	bad_z_buf := wrap_ipc_compressed(64, bad_z[:])
 	defer delete(bad_z_buf)
-	cfn := [1]arrow.Field_Node{{length = 8, null_count = 0}}
+	cfn := [1]Test_Field_Node{{length = 8, null_count = 0}}
 	cfb := [2][]u8{nil, bad_z_buf}
 	corrupt_stream := build_custom_ipc_stream(
 		bomb_fields[:],
 		[]i64{8},
-		[][]arrow.Field_Node{cfn[:]},
+		[][]Test_Field_Node{cfn[:]},
 		[][][]u8{cfb[:]},
 		.Zstd,
 	)
@@ -985,9 +1006,9 @@ arrow_safety_decimal256_empty_key_and_nested_multibatch :: proc(t: ^testing.T) {
 		intrinsics.unaligned_store((^i32le)(&dt_raw[0]), i32le(2932897)) // 10000-01-01
 		intrinsics.unaligned_store((^i32le)(&dt_raw[4]), i32le(-719529)) // -0001-12-31
 
-		fns := [?]arrow.Field_Node{{length = 2}, {length = 2}, {length = 2}}
+		fns := [?]Test_Field_Node{{length = 2}, {length = 2}, {length = 2}}
 		bufs := [?][]u8{nil, d256_raw[:], nil, d0_raw[:], nil, dt_raw[:]}
-		stream := build_custom_ipc_stream(fields[:], []i64{2}, [][]arrow.Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
+		stream := build_custom_ipc_stream(fields[:], []i64{2}, [][]Test_Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
 		defer delete(stream)
 
 		doc, berr := arrow.build(stream, .Stream)
@@ -1004,15 +1025,15 @@ arrow_safety_decimal256_empty_key_and_nested_multibatch :: proc(t: ^testing.T) {
 	{
 		fields := [1]arrow.Field{{name = "x", kind = .Date, date_unit = .Day}}
 		dt_raw: [4]u8
-		bad_fn := [1]arrow.Field_Node{{length = -1, null_count = 0}}
+		bad_fn := [1]Test_Field_Node{{length = -1, null_count = 0}}
 		bufs := [2][]u8{nil, dt_raw[:]}
-		s1 := build_custom_ipc_stream(fields[:], []i64{1}, [][]arrow.Field_Node{bad_fn[:]}, [][][]u8{bufs[:]}, .None)
+		s1 := build_custom_ipc_stream(fields[:], []i64{1}, [][]Test_Field_Node{bad_fn[:]}, [][][]u8{bufs[:]}, .None)
 		defer delete(s1)
 		_, e1 := arrow.build(s1, .Stream)
 		testing.expect(t, e1 != nil)
 
-		mismatch_fn := [1]arrow.Field_Node{{length = 5, null_count = 0}}
-		s2 := build_custom_ipc_stream(fields[:], []i64{1}, [][]arrow.Field_Node{mismatch_fn[:]}, [][][]u8{bufs[:]}, .None)
+		mismatch_fn := [1]Test_Field_Node{{length = 5, null_count = 0}}
+		s2 := build_custom_ipc_stream(fields[:], []i64{1}, [][]Test_Field_Node{mismatch_fn[:]}, [][][]u8{bufs[:]}, .None)
 		defer delete(s2)
 		_, e2 := arrow.build(s2, .Stream)
 		testing.expect(t, e2 != nil)
@@ -1031,9 +1052,9 @@ arrow_safety_decimal256_empty_key_and_nested_multibatch :: proc(t: ^testing.T) {
 		}
 		wrapped := wrap_ipc_compressed(0, lz4_8[:])
 		defer delete(wrapped)
-		fns := [1]arrow.Field_Node{{length = 0, null_count = 0}}
+		fns := [1]Test_Field_Node{{length = 0, null_count = 0}}
 		bufs := [2][]u8{nil, wrapped}
-		s := build_custom_ipc_stream(fields[:], []i64{0}, [][]arrow.Field_Node{fns[:]}, [][][]u8{bufs[:]}, .LZ4_Frame)
+		s := build_custom_ipc_stream(fields[:], []i64{0}, [][]Test_Field_Node{fns[:]}, [][][]u8{bufs[:]}, .LZ4_Frame)
 		defer delete(s)
 		_, berr := arrow.build(s, .Stream)
 		testing.expect(t, berr != nil)
@@ -1045,9 +1066,9 @@ arrow_safety_decimal256_empty_key_and_nested_multibatch :: proc(t: ^testing.T) {
 		val_b := [1]u8{0b0000_0010} // row 0 is NULL, row 1 is valid
 		offs_b := [12]u8{0, 0, 0, 0, 2, 0, 0, 0, 4, 0, 0, 0} // row 0: [0..2) invalid UTF-8, row 1: [2..4) "ok"
 		data_b := [4]u8{0xFF, 0xFE, 'o', 'k'}
-		fns := [1]arrow.Field_Node{{length = 2, null_count = 1}}
+		fns := [1]Test_Field_Node{{length = 2, null_count = 1}}
 		bufs := [3][]u8{val_b[:], offs_b[:], data_b[:]}
-		s := build_custom_ipc_stream(fields[:], []i64{2}, [][]arrow.Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
+		s := build_custom_ipc_stream(fields[:], []i64{2}, [][]Test_Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
 		defer delete(s)
 		testing.expect_value(t, arrow.validate(s, .Stream), nil)
 		doc, berr := arrow.build(s, .Stream)
@@ -1091,9 +1112,9 @@ arrow_safety_decimal256_empty_key_and_nested_multibatch :: proc(t: ^testing.T) {
 		child := [1]arrow.Field{{name = "c", kind = .Int, bit_width = 32, is_signed = true}}
 		bad_fields := [1]arrow.Field{{name = "x", kind = .Int, bit_width = 32, is_signed = true, children = child[:]}}
 		raw4: [4]u8
-		fns := [1]arrow.Field_Node{{length = 1, null_count = 0}}
+		fns := [1]Test_Field_Node{{length = 1, null_count = 0}}
 		bufs := [2][]u8{nil, raw4[:]}
-		s := build_custom_ipc_stream(bad_fields[:], []i64{1}, [][]arrow.Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
+		s := build_custom_ipc_stream(bad_fields[:], []i64{1}, [][]Test_Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
 		defer delete(s)
 		testing.expect(t, arrow.validate(s, .Stream) != nil)
 		_, berr := arrow.build(s, .Stream)
@@ -1104,9 +1125,9 @@ arrow_safety_decimal256_empty_key_and_nested_multibatch :: proc(t: ^testing.T) {
 	{
 		fields := [1]arrow.Field{{name = "x", kind = .Int, bit_width = 8, is_signed = true, nullable = true}}
 		one_b: [1]u8
-		fns := [1]arrow.Field_Node{{length = max(i64), null_count = 0}}
+		fns := [1]Test_Field_Node{{length = max(i64), null_count = 0}}
 		bufs := [2][]u8{one_b[:], one_b[:]}
-		s := build_custom_ipc_stream(fields[:], []i64{max(i64)}, [][]arrow.Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
+		s := build_custom_ipc_stream(fields[:], []i64{max(i64)}, [][]Test_Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
 		defer delete(s)
 		testing.expect(t, arrow.validate(s, .Stream) != nil)
 		_, berr := arrow.build(s, .Stream)
@@ -1118,9 +1139,9 @@ arrow_safety_decimal256_empty_key_and_nested_multibatch :: proc(t: ^testing.T) {
 		bad_name_bytes := [4]u8{0xFF, 'b', 'a', 'd'}
 		bad_fields := [1]arrow.Field{{name = string(bad_name_bytes[:]), kind = .Int, bit_width = 32, is_signed = true}}
 		raw4 := [4]u8{7, 0, 0, 0}
-		fns := [1]arrow.Field_Node{{length = 1, null_count = 0}}
+		fns := [1]Test_Field_Node{{length = 1, null_count = 0}}
 		bufs := [2][]u8{nil, raw4[:]}
-		s := build_custom_ipc_stream(bad_fields[:], []i64{1}, [][]arrow.Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
+		s := build_custom_ipc_stream(bad_fields[:], []i64{1}, [][]Test_Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
 		defer delete(s)
 
 		verr := arrow.validate(s, .Stream)
@@ -1338,9 +1359,9 @@ arrow_safety_decimal256_empty_key_and_nested_multibatch :: proc(t: ^testing.T) {
 		good_z := wrap_ipc_compressed(512, Z_INTS[:]); defer delete(good_z)
 		bad_z_raw := [8]u8{0x28, 0xb5, 0x2f, 0xfd, 0xFF, 0xFF, 0xFF, 0xFF}
 		bad_z := wrap_ipc_compressed(512, bad_z_raw[:]); defer delete(bad_z)
-		fns := [2]arrow.Field_Node{{length = 64, null_count = 0}, {length = 64, null_count = 0}}
+		fns := [2]Test_Field_Node{{length = 64, null_count = 0}, {length = 64, null_count = 0}}
 		bufs := [4][]u8{nil, good_z, nil, bad_z}
-		s := build_custom_ipc_stream(fields[:], []i64{64}, [][]arrow.Field_Node{fns[:]}, [][][]u8{bufs[:]}, .Zstd)
+		s := build_custom_ipc_stream(fields[:], []i64{64}, [][]Test_Field_Node{fns[:]}, [][][]u8{bufs[:]}, .Zstd)
 		defer delete(s)
 		_, berr := arrow.build(s, .Stream)
 		testing.expect(t, berr != nil)
@@ -1357,9 +1378,9 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 		fields64 := [1]arrow.Field{{name = "d", kind = .Date, date_unit = .Millisecond, nullable = false}}
 		ms_val := i64le(86_400_000) // 1970-01-02T00:00:00Z
 		ms_bytes := transmute([8]u8)ms_val
-		fns := [1]arrow.Field_Node{{length = 1, null_count = 0}}
+		fns := [1]Test_Field_Node{{length = 1, null_count = 0}}
 		bufs64 := [2][]u8{nil, ms_bytes[:]}
-		s64 := build_custom_ipc_stream(fields64[:], []i64{1}, [][]arrow.Field_Node{fns[:]}, [][][]u8{bufs64[:]}, .None)
+		s64 := build_custom_ipc_stream(fields64[:], []i64{1}, [][]Test_Field_Node{fns[:]}, [][][]u8{bufs64[:]}, .None)
 		defer delete(s64)
 		doc64, err64 := arrow.build(s64, .Stream)
 		testing.expect_value(t, err64, nil)
@@ -1371,13 +1392,13 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 		day_val := i32le(1)
 		day_bytes := transmute([4]u8)day_val
 		bufs4 := [2][]u8{nil, day_bytes[:]}
-		s64_short := build_custom_ipc_stream(fields64[:], []i64{1}, [][]arrow.Field_Node{fns[:]}, [][][]u8{bufs4[:]}, .None)
+		s64_short := build_custom_ipc_stream(fields64[:], []i64{1}, [][]Test_Field_Node{fns[:]}, [][][]u8{bufs4[:]}, .None)
 		defer delete(s64_short)
 		testing.expect(t, arrow.validate(s64_short, .Stream) != nil)
 
 		// 1c: Date32 (.Day = 0) explicitly writes slot 0 = 0 and decodes 4-byte days.
 		fields32 := [1]arrow.Field{{name = "d", kind = .Date, date_unit = .Day, nullable = false}}
-		s32 := build_custom_ipc_stream(fields32[:], []i64{1}, [][]arrow.Field_Node{fns[:]}, [][][]u8{bufs4[:]}, .None)
+		s32 := build_custom_ipc_stream(fields32[:], []i64{1}, [][]Test_Field_Node{fns[:]}, [][][]u8{bufs4[:]}, .None)
 		defer delete(s32)
 		doc32, err32 := arrow.build(s32, .Stream)
 		testing.expect_value(t, err32, nil)
@@ -1398,10 +1419,10 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 		o1 := [2]i32le{0, 8}
 		o0b := transmute([8]u8)o0
 		o1b := transmute([8]u8)o1
-		fn := [2]arrow.Field_Node{{length = 1, null_count = 0}, {length = 1, null_count = 0}}
+		fn := [2]Test_Field_Node{{length = 1, null_count = 0}, {length = 1, null_count = 0}}
 		b0 := [5][]u8{nil, d0[:], nil, o0b[:], transmute([]u8)string("alpha")}
 		b1 := [5][]u8{nil, d1[:], nil, o1b[:], transmute([]u8)string("beta_two")}
-		ipc := build_custom_ipc_stream(fields[:], []i64{1, 1}, [][]arrow.Field_Node{fn[:], fn[:]}, [][][]u8{b0[:], b1[:]}, .None)
+		ipc := build_custom_ipc_stream(fields[:], []i64{1, 1}, [][]Test_Field_Node{fn[:], fn[:]}, [][][]u8{b0[:], b1[:]}, .None)
 		defer delete(ipc)
 
 		rec := arrow.records_open(ipc, .Elements, .Stream)
@@ -1470,10 +1491,10 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 	{
 		huge_n := i64(1) << 33
 		fields := [1]arrow.Field{{name = "x", kind = .Int, bit_width = 64, is_signed = true, nullable = false}}
-		fns := [1]arrow.Field_Node{{length = huge_n, null_count = 0}}
+		fns := [1]Test_Field_Node{{length = huge_n, null_count = 0}}
 		dummy := [8]u8{}
 		bufs := [2][]u8{nil, dummy[:]}
-		s := build_custom_ipc_stream(fields[:], []i64{huge_n}, [][]arrow.Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
+		s := build_custom_ipc_stream(fields[:], []i64{huge_n}, [][]Test_Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
 		defer delete(s)
 		testing.expect(t, arrow.validate(s, .Stream) != nil)
 		_, berr := arrow.build(s, .Stream)
@@ -1484,10 +1505,10 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 		// Fixed_Size_List with huge listSize * rows.
 		fsl_ch := [1]arrow.Field{{name = "item", kind = .Int, bit_width = 32, is_signed = true}}
 		fsl_fields := [1]arrow.Field{{name = "a", kind = .Fixed_Size_List, bit_width = 1_000_000, children = fsl_ch[:]}}
-		fsl_fns := [2]arrow.Field_Node{{length = 5000, null_count = 0}, {length = 1, null_count = 0}}
+		fsl_fns := [2]Test_Field_Node{{length = 5000, null_count = 0}, {length = 1, null_count = 0}}
 		fsl_bufs := [3][]u8{nil, nil, make([]u8, 4)}
 		defer delete(fsl_bufs[2])
-		sfsl := build_custom_ipc_stream(fsl_fields[:], []i64{5000}, [][]arrow.Field_Node{fsl_fns[:]}, [][][]u8{fsl_bufs[:]}, .None)
+		sfsl := build_custom_ipc_stream(fsl_fields[:], []i64{5000}, [][]Test_Field_Node{fsl_fns[:]}, [][][]u8{fsl_bufs[:]}, .None)
 		defer delete(sfsl)
 		testing.expect(t, arrow.validate(sfsl, .Stream) != nil)
 		_, bfsl := arrow.build(sfsl, .Stream)
@@ -1498,8 +1519,8 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 	{
 		nrows := i64(70_000)
 		fields := [1]arrow.Field{{name = "n", kind = .Null, nullable = true}}
-		fns := [1]arrow.Field_Node{{length = nrows, null_count = nrows}}
-		s := build_custom_ipc_stream(fields[:], []i64{nrows}, [][]arrow.Field_Node{fns[:]}, [][][]u8{nil}, .None)
+		fns := [1]Test_Field_Node{{length = nrows, null_count = nrows}}
+		s := build_custom_ipc_stream(fields[:], []i64{nrows}, [][]Test_Field_Node{fns[:]}, [][][]u8{nil}, .None)
 		defer delete(s)
 
 		// Single-step `[*]` routes through scan_via_read_scan (exceeding 65,536 nodes and len(s)*8).
@@ -1530,7 +1551,7 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 			fo := [1]u32{encode_test_field(&b, &fields[0])}
 			fv := tfbb_off_vec(&b, fo[:])
 			tfbb_start(&b, 4); tfbb_slot_off(&b, 1, fv); sch := tfbb_end(&b)
-			tfbb_start(&b, 5); tfbb_slot_i16(&b, 0, arrow.METADATA_VERSION_V5, 0); tfbb_slot_u8(&b, 1, u8(arrow.Message_Header.Schema), 0); tfbb_slot_off(&b, 2, sch)
+			tfbb_start(&b, 5); tfbb_slot_i16(&b, 0, TEST_METADATA_VERSION_V5, 0); tfbb_slot_u8(&b, 1, TEST_HDR_SCHEMA, 0); tfbb_slot_off(&b, 2, sch)
 			append_encapsulated_msg(&out, tfbb_finish(&b, tfbb_end(&b)), nil)
 
 			// Craft RecordBatch with compression slot pointing to a valid dummy table first, then corrupt its uoffset to 0x7FFF_0000.
@@ -1556,8 +1577,8 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 			slot3_foff := int(intrinsics.unaligned_load((^u16le)(&b.buf[vt + 4 + 3 * 2])))
 			intrinsics.unaligned_store((^u32le)(&b.buf[rb_tbl + slot3_foff]), u32le(0x7FFF_0000))
 			tfbb_start(&b, 5)
-			tfbb_slot_i16(&b, 0, arrow.METADATA_VERSION_V5, 0)
-			tfbb_slot_u8(&b, 1, u8(arrow.Message_Header.Record_Batch), 0)
+			tfbb_slot_i16(&b, 0, TEST_METADATA_VERSION_V5, 0)
+			tfbb_slot_u8(&b, 1, TEST_HDR_RECORD_BATCH, 0)
 			tfbb_slot_off(&b, 2, rboff)
 			tfbb_slot_i64(&b, 3, 8, 0)
 			raw_body := [8]u8{1, 0, 0, 0, 0, 0, 0, 0}
@@ -1580,7 +1601,7 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 			tfbb_start(&b, 4); tfbb_slot_off(&b, 1, fv); sch := tfbb_end(&b)
 			tfbb_prep(&b, 4, 0); tfbb_u32(&b, 0); empty_vec := tfbb_offset(&b)
 			tfbb_start(&b, 4)
-			tfbb_slot_i16(&b, 0, arrow.METADATA_VERSION_V5, 0)
+			tfbb_slot_i16(&b, 0, TEST_METADATA_VERSION_V5, 0)
 			tfbb_slot_off(&b, 1, sch)
 			tfbb_slot_off(&b, 2, empty_vec)
 			tfbb_slot_off(&b, 3, empty_vec)
@@ -1607,9 +1628,9 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 		fields := [1]arrow.Field{{name = "x", kind = .Int, bit_width = 64, is_signed = true, nullable = true}}
 		vals := make([]u8, 16 * 8); defer delete(vals)
 		short_bm := [1]u8{0xFF}
-		fns := [1]arrow.Field_Node{{length = 16, null_count = 0}}
+		fns := [1]Test_Field_Node{{length = 16, null_count = 0}}
 		bufs := [2][]u8{short_bm[:], vals}
-		s := build_custom_ipc_stream(fields[:], []i64{16}, [][]arrow.Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
+		s := build_custom_ipc_stream(fields[:], []i64{16}, [][]Test_Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
 		defer delete(s)
 		testing.expect(t, arrow.validate(s, .Stream) != nil)
 		_, berr := arrow.build(s, .Stream)
@@ -1622,9 +1643,9 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 		testing.expect(t, serr != nil)
 
 		// 7b: null_count > 0 with empty validity buffer.
-		fns_nc := [1]arrow.Field_Node{{length = 4, null_count = 1}}
+		fns_nc := [1]Test_Field_Node{{length = 4, null_count = 1}}
 		bufs_nc := [2][]u8{nil, vals[:32]}
-		s_nc := build_custom_ipc_stream(fields[:], []i64{4}, [][]arrow.Field_Node{fns_nc[:]}, [][][]u8{bufs_nc[:]}, .None)
+		s_nc := build_custom_ipc_stream(fields[:], []i64{4}, [][]Test_Field_Node{fns_nc[:]}, [][][]u8{bufs_nc[:]}, .None)
 		defer delete(s_nc)
 		testing.expect(t, arrow.validate(s_nc, .Stream) != nil)
 		_, bnc := arrow.build(s_nc, .Stream)
@@ -1636,9 +1657,9 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 		bad_offs := [3]i32le{5, 2, 2}
 		bad_offs_b := transmute([12]u8)bad_offs
 		data := [5]u8{'a', 'b', 'c', 'd', 'e'}
-		ufns := [1]arrow.Field_Node{{length = 2, null_count = 1}}
+		ufns := [1]Test_Field_Node{{length = 2, null_count = 1}}
 		ubufs := [3][]u8{bm[:], bad_offs_b[:], data[:]}
-		s_off := build_custom_ipc_stream(uf[:], []i64{2}, [][]arrow.Field_Node{ufns[:]}, [][][]u8{ubufs[:]}, .None)
+		s_off := build_custom_ipc_stream(uf[:], []i64{2}, [][]Test_Field_Node{ufns[:]}, [][][]u8{ubufs[:]}, .None)
 		defer delete(s_off)
 		testing.expect(t, arrow.validate(s_off, .Stream) != nil)
 		_, boff := arrow.build(s_off, .Stream)
@@ -1657,9 +1678,9 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 		v1 := transmute([8]u8)i64le(11)
 		va := transmute([8]u8)i64le(99)
 		v2 := transmute([8]u8)i64le(22)
-		fns := [4]arrow.Field_Node{{length = 1}, {length = 1}, {length = 1}, {length = 1}}
+		fns := [4]Test_Field_Node{{length = 1}, {length = 1}, {length = 1}, {length = 1}}
 		bufs := [7][]u8{nil, v1[:], nil, nil, va[:], nil, v2[:]}
-		s := build_custom_ipc_stream(dup_fields[:], []i64{1}, [][]arrow.Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
+		s := build_custom_ipc_stream(dup_fields[:], []i64{1}, [][]Test_Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
 		defer delete(s)
 
 		testing.expect(t, arrow.validate(s, .Stream, {dups = .Refuse}) != nil)
@@ -1703,9 +1724,9 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 			{name = "k", kind = .Int, bit_width = 64, is_signed = true},
 		}
 		st_fields := [1]arrow.Field{{name = "st", kind = .Struct, children = dup_ch[:]}}
-		st_fns := [3]arrow.Field_Node{{length = 1}, {length = 1}, {length = 1}}
+		st_fns := [3]Test_Field_Node{{length = 1}, {length = 1}, {length = 1}}
 		st_bufs := [5][]u8{nil, nil, v1[:], nil, v2[:]}
-		sst := build_custom_ipc_stream(st_fields[:], []i64{1}, [][]arrow.Field_Node{st_fns[:]}, [][][]u8{st_bufs[:]}, .None)
+		sst := build_custom_ipc_stream(st_fields[:], []i64{1}, [][]Test_Field_Node{st_fns[:]}, [][][]u8{st_bufs[:]}, .None)
 		defer delete(sst)
 		testing.expect(t, arrow.validate(sst, .Stream, {dups = .Refuse}) != nil)
 		_, bst := arrow.build(sst, .Stream, {dups = .Refuse})
@@ -1722,9 +1743,9 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 		k_offs := transmute([12]u8)[3]i32le{0, 3, 6}
 		k_data := transmute([]u8)string("dupdup")
 		v_pair := transmute([16]u8)[2]i64le{101, 202}
-		m_fns := [4]arrow.Field_Node{{length = 1}, {length = 2}, {length = 2}, {length = 2}}
+		m_fns := [4]Test_Field_Node{{length = 1}, {length = 2}, {length = 2}, {length = 2}}
 		m_bufs := [8][]u8{nil, m_offs[:], nil, nil, k_offs[:], k_data, nil, v_pair[:]}
-		smap := build_custom_ipc_stream(map_fields[:], []i64{1}, [][]arrow.Field_Node{m_fns[:]}, [][][]u8{m_bufs[:]}, .None)
+		smap := build_custom_ipc_stream(map_fields[:], []i64{1}, [][]Test_Field_Node{m_fns[:]}, [][][]u8{m_bufs[:]}, .None)
 		defer delete(smap)
 		testing.expect(t, arrow.validate(smap, .Stream, {dups = .Refuse}) != nil)
 		_, bmref := arrow.build(smap, .Stream, {dups = .Refuse})
@@ -1746,7 +1767,7 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 		bad_name_bytes := [3]u8{'k', 0xFF, '7'}
 		bad_name := string(bad_name_bytes[:])
 		fields: [10]arrow.Field
-		fns: [10]arrow.Field_Node
+		fns: [10]Test_Field_Node
 		bufs: [20][]u8
 		vals: [10][8]u8
 		col_names := [10]string{"c0", "c1", "c2", "c3", "c4", "c5", "c6", bad_name, "c8", "c9"}
@@ -1757,7 +1778,7 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 			bufs[2 * i] = nil
 			bufs[2 * i + 1] = vals[i][:]
 		}
-		s := build_custom_ipc_stream(fields[:], []i64{1}, [][]arrow.Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
+		s := build_custom_ipc_stream(fields[:], []i64{1}, [][]Test_Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
 		defer delete(s)
 
 		testing.expect(t, arrow.validate(s, .Stream) != nil)
@@ -1792,9 +1813,9 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 		m_offs := transmute([8]u8)[2]i32le{0, 1}
 		v_val := transmute([4]u8)i32le(7)
 		for bad_klen in ([2]i64{0x3FFF_FFFF_FFFF_FFFF, max(i64)}) {
-			m_fns := [4]arrow.Field_Node{{length = 1}, {length = 1}, {length = bad_klen}, {length = 1}}
+			m_fns := [4]Test_Field_Node{{length = 1}, {length = 1}, {length = bad_klen}, {length = 1}}
 			m_bufs := [8][]u8{nil, m_offs[:], nil, nil, nil, nil, nil, v_val[:]}
-			s := build_custom_ipc_stream(map_fields[:], []i64{1}, [][]arrow.Field_Node{m_fns[:]}, [][][]u8{m_bufs[:]}, .None)
+			s := build_custom_ipc_stream(map_fields[:], []i64{1}, [][]Test_Field_Node{m_fns[:]}, [][][]u8{m_bufs[:]}, .None)
 			defer delete(s)
 			testing.expect(t, arrow.validate(s, .Stream, {dups = .Refuse}) != nil)
 			_, berr := arrow.build(s, .Stream, {dups = .Refuse})
@@ -1814,9 +1835,9 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 		m_offs := transmute([8]u8)[2]i32le{0, 1}
 		k_val := transmute([4]u8)i32le(1)
 		v_val := transmute([8]u8)i64le(42)
-		m_fns := [4]arrow.Field_Node{{length = 1}, {length = 1}, {length = 1}, {length = 1}}
+		m_fns := [4]Test_Field_Node{{length = 1}, {length = 1}, {length = 1}, {length = 1}}
 		m_bufs := [7][]u8{nil, m_offs[:], nil, nil, k_val[:], nil, v_val[:]}
-		s_ns := build_custom_ipc_stream(mf_dup[:], []i64{1}, [][]arrow.Field_Node{m_fns[:]}, [][][]u8{m_bufs[:]}, .None)
+		s_ns := build_custom_ipc_stream(mf_dup[:], []i64{1}, [][]Test_Field_Node{m_fns[:]}, [][][]u8{m_bufs[:]}, .None)
 		defer delete(s_ns)
 		testing.expect(t, arrow.validate(s_ns, .Stream, {dups = .Refuse}) != nil)
 		_, b_ns := arrow.build(s_ns, .Stream, {dups = .Refuse})
@@ -1833,9 +1854,9 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 		k_bm := [1]u8{0b0000_0010} // entry 0 key is null (-> ""), entry 1 key is ""
 		k_offs2 := transmute([12]u8)[3]i32le{0, 0, 0}
 		v_pair := transmute([16]u8)[2]i64le{10, 20}
-		m_fns2 := [4]arrow.Field_Node{{length = 1}, {length = 2}, {length = 2, null_count = 1}, {length = 2}}
+		m_fns2 := [4]Test_Field_Node{{length = 1}, {length = 2}, {length = 2, null_count = 1}, {length = 2}}
 		m_bufs2 := [8][]u8{nil, m_offs2[:], nil, k_bm[:], k_offs2[:], nil, nil, v_pair[:]}
-		s_nk := build_custom_ipc_stream(mf_str[:], []i64{1}, [][]arrow.Field_Node{m_fns2[:]}, [][][]u8{m_bufs2[:]}, .None)
+		s_nk := build_custom_ipc_stream(mf_str[:], []i64{1}, [][]Test_Field_Node{m_fns2[:]}, [][][]u8{m_bufs2[:]}, .None)
 		defer delete(s_nk)
 		testing.expect(t, arrow.validate(s_nk, .Stream, {dups = .Refuse}) != nil)
 		_, b_nk := arrow.build(s_nk, .Stream, {dups = .Refuse})
@@ -1860,9 +1881,9 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 		m_offs20 := transmute([8]u8)[2]i32le{0, 20}
 		k_offs20_b := transmute([84]u8)k_offs20
 		v_data20_b := transmute([160]u8)v_data20
-		m_fns20 := [4]arrow.Field_Node{{length = 1}, {length = 20}, {length = 20}, {length = 20}}
+		m_fns20 := [4]Test_Field_Node{{length = 1}, {length = 20}, {length = 20}, {length = 20}}
 		m_bufs20 := [8][]u8{nil, m_offs20[:], nil, nil, k_offs20_b[:], k_data20[:], nil, v_data20_b[:]}
-		s_20 := build_custom_ipc_stream(mf_str[:], []i64{1}, [][]arrow.Field_Node{m_fns20[:]}, [][][]u8{m_bufs20[:]}, .None)
+		s_20 := build_custom_ipc_stream(mf_str[:], []i64{1}, [][]Test_Field_Node{m_fns20[:]}, [][][]u8{m_bufs20[:]}, .None)
 		defer delete(s_20)
 		testing.expect_value(t, arrow.validate(s_20, .Stream, {dups = .Refuse}), nil)
 		step_err := arrow.validate(s_20, .Stream, {dups = .Refuse, budget = {steps = 5}})
@@ -1876,9 +1897,9 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 			{name = bad_nm, kind = .Int, bit_width = 64, is_signed = true},
 			{name = bad_nm, kind = .Int, bit_width = 64, is_signed = true},
 		}
-		uf_fns := [2]arrow.Field_Node{{length = 1}, {length = 1}}
+		uf_fns := [2]Test_Field_Node{{length = 1}, {length = 1}}
 		uf_bufs := [4][]u8{nil, v_val[:], nil, v_val[:]}
-		s_uf := build_custom_ipc_stream(uf_fields[:], []i64{1}, [][]arrow.Field_Node{uf_fns[:]}, [][][]u8{uf_bufs[:]}, .None)
+		s_uf := build_custom_ipc_stream(uf_fields[:], []i64{1}, [][]Test_Field_Node{uf_fns[:]}, [][][]u8{uf_bufs[:]}, .None)
 		defer delete(s_uf)
 		_, f_err := arrow.find(s_uf, {tape.Index(0), tape.Name("x\uFFFD")}, .Stream, {}, {dups = .Refuse})
 		fl, is_fl := f_err.(tape.Fault)
@@ -1919,9 +1940,9 @@ arrow_validate_build_parity_and_fault_offsets :: proc(t: ^testing.T) {
 		st_val := [1]u8{0x00} // row 0 is NULL struct
 		k_offs := transmute([8]u8)[2]i32le{0, 2}
 		k_data := [2]u8{'a', 0xFF} // invalid UTF-8 inside NULL struct child
-		fns := [2]arrow.Field_Node{{length = 1, null_count = 1}, {length = 1, null_count = 0}}
+		fns := [2]Test_Field_Node{{length = 1, null_count = 1}, {length = 1, null_count = 0}}
 		bufs := [4][]u8{st_val[:], nil, k_offs[:], k_data[:]}
-		s := build_custom_ipc_stream(fields[:], []i64{1}, [][]arrow.Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
+		s := build_custom_ipc_stream(fields[:], []i64{1}, [][]Test_Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
 		defer delete(s)
 		verr := arrow.validate(s, .Stream)
 		testing.expect(t, verr != nil)
@@ -1937,9 +1958,9 @@ arrow_validate_build_parity_and_fault_offsets :: proc(t: ^testing.T) {
 		l_offs := transmute([8]u8)[2]i32le{0, 0}
 		c_offs := transmute([8]u8)[2]i32le{0, 2}
 		c_data := [2]u8{'x', 0x80}
-		fns := [2]arrow.Field_Node{{length = 1}, {length = 1}}
+		fns := [2]Test_Field_Node{{length = 1}, {length = 1}}
 		bufs := [5][]u8{nil, l_offs[:], nil, c_offs[:], c_data[:]}
-		s_unref := build_custom_ipc_stream(fields[:], []i64{1}, [][]arrow.Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
+		s_unref := build_custom_ipc_stream(fields[:], []i64{1}, [][]Test_Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
 		defer delete(s_unref)
 		testing.expect(t, arrow.validate(s_unref, .Stream) != nil)
 		expect_exact_parity(t, s_unref, .Stream, {}, "list-unref-bad-utf8")
@@ -1948,9 +1969,9 @@ arrow_validate_build_parity_and_fault_offsets :: proc(t: ^testing.T) {
 		bad_loffs := transmute([12]u8)[3]i32le{0, 2, 1}
 		c_offs2 := transmute([12]u8)[3]i32le{0, 1, 2}
 		c_data2 := [2]u8{'a', 'b'}
-		fns2 := [2]arrow.Field_Node{{length = 2}, {length = 2}}
+		fns2 := [2]Test_Field_Node{{length = 2}, {length = 2}}
 		bufs2 := [5][]u8{nil, bad_loffs[:], nil, c_offs2[:], c_data2[:]}
-		s_off := build_custom_ipc_stream(fields[:], []i64{2}, [][]arrow.Field_Node{fns2[:]}, [][][]u8{bufs2[:]}, .None)
+		s_off := build_custom_ipc_stream(fields[:], []i64{2}, [][]Test_Field_Node{fns2[:]}, [][][]u8{bufs2[:]}, .None)
 		defer delete(s_off)
 		verr := arrow.validate(s_off, .Stream)
 		vf, vok := verr.(tape.Fault)
@@ -1970,9 +1991,9 @@ arrow_validate_build_parity_and_fault_offsets :: proc(t: ^testing.T) {
 		k_offs := transmute([12]u8)[3]i32le{0, 1, 2}
 		k_data := [2]u8{'a', 'a'}
 		v_data := transmute([16]u8)[2]i64le{1, 2}
-		fns := [4]arrow.Field_Node{{length = 1}, {length = 2}, {length = 2}, {length = 2}}
+		fns := [4]Test_Field_Node{{length = 1}, {length = 2}, {length = 2}, {length = 2}}
 		bufs := [8][]u8{nil, m_offs[:], nil, nil, k_offs[:], k_data[:], nil, v_data[:]}
-		s := build_custom_ipc_stream(fields[:], []i64{1}, [][]arrow.Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
+		s := build_custom_ipc_stream(fields[:], []i64{1}, [][]Test_Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
 		defer delete(s)
 		verr := arrow.validate(s, .Stream, {dups = .Refuse})
 		vf, vok := verr.(tape.Fault)
@@ -1984,9 +2005,9 @@ arrow_validate_build_parity_and_fault_offsets :: proc(t: ^testing.T) {
 	{
 		fields := [1]arrow.Field{{name = "t", kind = .Time, bit_width = 32, time_unit = .Second, nullable = false}}
 		bad_time := transmute([4]u8)i32le(-1)
-		fns := [1]arrow.Field_Node{{length = 1}}
+		fns := [1]Test_Field_Node{{length = 1}}
 		bufs := [2][]u8{nil, bad_time[:]}
-		s := build_custom_ipc_stream(fields[:], []i64{1}, [][]arrow.Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
+		s := build_custom_ipc_stream(fields[:], []i64{1}, [][]Test_Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
 		defer delete(s)
 		verr := arrow.validate(s, .Stream)
 		vf, vok := verr.(tape.Fault)
@@ -2009,9 +2030,9 @@ arrow_validate_build_parity_and_fault_offsets :: proc(t: ^testing.T) {
 		defer delete(z_offs)
 		z_strs := wrap_ipc_compressed(384, bad_zstrs[:])
 		defer delete(z_strs)
-		fns := [2]arrow.Field_Node{{length = 64}, {length = 64}}
+		fns := [2]Test_Field_Node{{length = 64}, {length = 64}}
 		bufs := [5][]u8{nil, z_ints, nil, z_offs, z_strs}
-		s := build_custom_ipc_stream(fields[:], []i64{64}, [][]arrow.Field_Node{fns[:]}, [][][]u8{bufs[:]}, .Zstd)
+		s := build_custom_ipc_stream(fields[:], []i64{64}, [][]Test_Field_Node{fns[:]}, [][][]u8{bufs[:]}, .Zstd)
 		defer delete(s)
 		verr := arrow.validate(s, .Stream)
 		testing.expect(t, verr != nil)
@@ -2028,10 +2049,10 @@ arrow_validate_build_parity_and_fault_offsets :: proc(t: ^testing.T) {
 		ok_offs := transmute([8]u8)[2]i32le{0, 2}
 		ok_data := [2]u8{'o', 'k'}
 		bad_data := [2]u8{'x', 0xFF}
-		fn1 := [1]arrow.Field_Node{{length = 1}}
+		fn1 := [1]Test_Field_Node{{length = 1}}
 		b1 := [3][]u8{nil, ok_offs[:], ok_data[:]}
 		b2 := [3][]u8{nil, ok_offs[:], bad_data[:]}
-		s := build_custom_ipc_stream(fields[:], []i64{1, 1}, [][]arrow.Field_Node{fn1[:], fn1[:]}, [][][]u8{b1[:], b2[:]}, .None)
+		s := build_custom_ipc_stream(fields[:], []i64{1, 1}, [][]Test_Field_Node{fn1[:], fn1[:]}, [][][]u8{b1[:], b2[:]}, .None)
 		defer delete(s)
 		verr := arrow.validate(s, .Stream)
 		testing.expect(t, verr != nil)

@@ -364,4 +364,64 @@ msgpack_edit_base_ref_structural_shrunk_header_and_foreign_docs :: proc(t: ^test
 		testing.expect(t, chp == .Found && cspliced.nodes[chn].kind == .Bytes)
 		testing.expect_value(t, string(msgpack.span_bytes(&cspliced, cspliced.nodes[chn].lo, cspliced.nodes[chn].n)), "ab")
 	}
+
+	// Regression tests:
+	// 1) `.Delete` tag override on a `.Base_Ref` container succeeds (does not fail as "ext tag cannot wrap containers").
+	// 2) `.Bytes` edit with numeric tag `-1` and a 12-byte non-compact timestamp payload canonicalizes under `.Compact`.
+	{
+		base_bytes := testkit.hex("82 a1 61 92 01 02 a1 62 00") // {"a":[1,2],"b":0}
+		bdoc, berr := msgpack.build(base_bytes, .Compact, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&bdoc)
+
+		ov: msgpack.Overlay
+		testing.expect_value(t, msgpack.edit_init(&ov, &bdoc, alloc), nil)
+		defer msgpack.edit_destroy(&ov)
+
+		a_node, ap := msgpack.member({&bdoc, nil}, msgpack.ROOT, "a")
+		testing.expect_value(t, ap, msgpack.Presence.Found)
+		// Copy container "a" as a Base_Ref onto "c" and attach a `.Delete` tag override.
+		ch, cerr := edit.set_path(&ov, {tape.Name("c")}, edit.val_base_ref(a_node))
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, edit.del_fact(&ov, ch, .Tag_Number), nil)
+
+		// Set "b" to a 12-byte non-compact timestamp payload (sec=0, nsec=0) with ext type -1.
+		non_compact_ts := [12]u8{}
+		bh, bserr := edit.set_path(&ov, {tape.Name("b")}, edit.val_bytes(non_compact_ts[:]))
+		testing.expect_value(t, bserr, nil)
+		testing.expect_value(t, edit.set_tag_number(&ov, bh, -1), nil)
+
+		sdoc, res, rerr := msgpack.commit_document(&ov, .Compact, {}, alloc)
+		testing.expectf(t, rerr == nil, "regression edit commit: %v", rerr)
+		defer tape.destroy_document(&sdoc)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, msgpack.validate(res.bytes, .Compact), nil)
+		bn, bp := msgpack.member({&sdoc, nil}, msgpack.ROOT, "b")
+		testing.expect(t, bp == .Found && msgpack.date_kind(&sdoc, bn) == .Datetime)
+		btxt, bok := text_of(&sdoc, bn)
+		testing.expect(t, bok && btxt == "1970-01-01T00:00:00Z")
+		cn, cp := msgpack.member({&sdoc, nil}, msgpack.ROOT, "c")
+		testing.expect(t, cp == .Found && sdoc.nodes[cn].kind == .Array)
+	}
+
+	// 3) Foreign `.Dates` document with empty `present == {}` preserves `.Datetime` conversion in `edit.commit`.
+	{
+		dsrc := transmute([]u8)string("2013-03-21T20:04:00Z")
+		dnodes := [2]tape.Node{
+			{lo = 0, n = 2, kind = .Array, role = .Value, spelling = 1},
+			{lo = 0, n = 20, kind = .String, role = .Value, spelling = tape.date_bits(.Datetime)},
+		}
+		ddoc := tape.Document{src = dsrc, nodes = dnodes[:], flags = {.Dates}, format = &SYNTH_FORMAT, root_close = u64(len(dsrc))}
+		ov: msgpack.Overlay
+		testing.expect_value(t, msgpack.edit_init(&ov, &ddoc, alloc), nil)
+		defer msgpack.edit_destroy(&ov)
+		root_h, _ := edit.ensure_root(&ov)
+		_, aerr := edit.insert_element(&ov, root_h, -1, edit.val_int(7))
+		testing.expect_value(t, aerr, nil)
+		sdoc, res, rerr := msgpack.commit_document(&ov, .Compact, {}, alloc)
+		testing.expectf(t, rerr == nil, "foreign dates edit commit: %v", rerr)
+		defer tape.destroy_document(&sdoc)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, msgpack.date_kind(&sdoc, 1), msgpack.Date_Kind.Datetime)
+	}
 }

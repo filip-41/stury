@@ -22,7 +22,7 @@ load :: #force_inline proc(
 	return load_raw(model.model_view(m), src, rawptr(out), spec, sink, opts, allocator)
 }
 
-@(private)
+@(private = "file")
 load_raw :: #force_inline proc(
 	mv: model.Model_View, src: []u8, out: rawptr,
 	spec: Spec, sink: ^model.Sink, opts: model.Load_Opts, allocator: runtime.Allocator,
@@ -39,7 +39,7 @@ load_raw :: #force_inline proc(
 	return model.Model_Error{kind = .Bad_Option, want = {text = "spec"}}
 }
 
-@(private)
+@(private = "file")
 load_as :: #force_inline proc(
 	mv: model.Model_View, src: []u8, out: rawptr,
 	$S: Spec, lax, refuse: bool, sink: ^model.Sink, opts: model.Load_Opts, allocator: runtime.Allocator,
@@ -50,7 +50,7 @@ load_as :: #force_inline proc(
 	return load_run(mv, src, out, S, true, model.Stream_Loader, sink, opts, allocator) if lax else load_run(mv, src, out, S, false, model.Stream_Loader, sink, opts, allocator)
 }
 
-@(private)
+@(private = "file")
 load_run :: #force_no_inline proc(
 	mv: model.Model_View, src: []u8, out: rawptr,
 	$S: Spec, $LAX: bool, $H: typeid, sink: ^model.Sink, opts: model.Load_Opts, allocator: runtime.Allocator,
@@ -118,7 +118,7 @@ DUMP_SINK_WRITERS := [Spec]model.Format_Write_To_Proc{
 @(private = "file")
 DUMP_STACK_BYTES :: write.ROOM_MAX
 
-@(private, require_results)
+@(private = "file", require_results)
 dump_raw :: proc(
 	mv: model.Model_View, v: rawptr, dst: io.Writer, spec: Spec,
 	opts: model.Dump_Opts, sink: ^model.Sink, allocator: runtime.Allocator,
@@ -128,54 +128,41 @@ dump_raw :: proc(
 	}
 	stack_buf: [DUMP_STACK_BYTES]u8 = ---
 	oom_buf: [CBOR_SLOP]u8 = ---
-	fc: Fast_Cbor
+	fc: write.Fast_Out
 	fc.oom_scratch = &oom_buf[0]
 	defer fc.oom_scratch = nil
-	if oerr := write.fast_start_stack(&fc.fast, &stack_buf[0], DUMP_STACK_BYTES, dst, allocator); oerr != nil {
+	if oerr := write.fast_start_stack(&fc, &stack_buf[0], DUMP_STACK_BYTES, dst, allocator); oerr != nil {
 		return nil, oerr
 	}
 
 	err_slot: model.Error
 	ok := dump_mode(&fc, mv, v, opts, sink, allocator, &err_slot, true) if spec == .Cbor else dump_mode(&fc, mv, v, opts, sink, allocator, &err_slot, false)
-	return model.dump_finish_fast(&fc.fast, ok, err_slot)
+	return model.dump_finish_fast(&fc, ok, err_slot)
 }
 
 @(private = "file", require_results)
 dump_mode :: #force_no_inline proc(
-	fc: ^Fast_Cbor, mv: model.Model_View, v: rawptr,
+	fc: ^write.Fast_Out, mv: model.Model_View, v: rawptr,
 	opts: model.Dump_Opts, sink: ^model.Sink, allocator: runtime.Allocator,
 	err_out: ^model.Error, $INDEFINITE: bool,
 ) -> bool {
 	NEEDS_COUNT :: !INDEFINITE
 
 	open_container :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> ([^]u8, u32) #no_bounds_check {
-		major := u8(5) if is_obj else u8(4)
-		if empty {
-			return cbor_put_empty(p, major, INDEFINITE), 0
-		}
-		return cbor_put_open(p, major, count, INDEFINITE), 0
+		return cbor_open_container(p, is_obj, count, empty, INDEFINITE)
 	}
-	close_container :: #force_inline proc(fc: ^Fast_Cbor, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+	close_container :: #force_inline proc(fc: ^write.Fast_Out, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
 		_, _, _ = is_obj, aux, depth
-		when INDEFINITE {
-			buf, p, limit := buf, p, limit
-			if uintptr(p) > uintptr(limit) {
-				buf, p, limit = cbor_grow(fc, buf, p, CBOR_SLOP, CBOR_SLOP)
-			}
-			p[0] = 0xFF
-			return buf, p[1:], limit
-		} else {
-			return buf, p, limit
-		}
+		return cbor_close_container(fc, buf, p, limit, INDEFINITE)
 	}
 
 	return model.dump_direct_raw(
 		mv, v, opts, sink, allocator, fc, err_out,
 		CBOR_SLOP, .Wire, true, NEEDS_COUNT,
-		cbor_buf_state, cbor_sync_cursor, cbor_grow, cbor_has_err,
+		write.fast_buf_state, write.fast_sync_cursor, write.fast_grow, write.fast_has_err,
 		cbor_put_null, cbor_put_bool, cbor_put_i64_ptr, dump_put_u64, dump_put_f64, dump_put_f32, dump_put_raw_number,
 		cbor_put_text_inline, cbor_put_string_sync,
-		open_container, close_container, dump_noop_sep, dump_put_fast_key, dump_put_member_key,
+		open_container, close_container, cbor_noop_sep, dump_put_fast_key, dump_put_member_key,
 	)
 }
 
@@ -201,15 +188,9 @@ dump_put_f32 :: #force_inline proc "contextless" (p: [^]u8, f: f32) -> ([^]u8, b
 	return p[cbor_put_f32(p, f):], true
 }
 
-@(private = "file")
-dump_noop_sep :: #force_inline proc(fc: ^Fast_Cbor, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool) {
-	_, _, _ = fc, aux, depth
-	return buf, p, limit, false
-}
-
 // Emits a pre-validated ASCII struct field key from `plan.wire_keys` (`1 <= size <= 252`, padded by 16 trailing bytes).
 @(private = "file")
-dump_put_fast_key :: #force_inline proc(fc: ^Fast_Cbor, buf, p, limit: [^]u8, aux: ^u32, depth: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+dump_put_fast_key :: #force_inline proc(fc: ^write.Fast_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
 	_, _, _ = fc, aux, depth
 	if intrinsics.expect(size < 24, true) {
 		p[0] = 0x60 | u8(size)
@@ -220,7 +201,7 @@ dump_put_fast_key :: #force_inline proc(fc: ^Fast_Cbor, buf, p, limit: [^]u8, au
 }
 
 @(private = "file")
-dump_put_member_key :: #force_inline proc(fc: ^Fast_Cbor, buf, p, limit: [^]u8, aux: ^u32, depth: int, name: string) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+dump_put_member_key :: #force_inline proc(fc: ^write.Fast_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int, name: string) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 	_, _ = aux, depth
 	if wrote := cbor_put_text_inline(p, name); wrote > 0 {
 		return buf, p[wrote:], limit, true
@@ -229,7 +210,7 @@ dump_put_member_key :: #force_inline proc(fc: ^Fast_Cbor, buf, p, limit: [^]u8, 
 }
 
 @(private = "file", cold)
-dump_put_raw_number :: #force_no_inline proc(fc: ^Fast_Cbor, buf, p, limit: [^]u8, text: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+dump_put_raw_number :: #force_no_inline proc(fc: ^write.Fast_Out, buf, p, limit: [^]u8, text: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 	if intrinsics.expect(fc.out.err != nil, false) {
 		sc := fc.oom_scratch
 		return sc, sc, sc, true
@@ -242,21 +223,21 @@ dump_put_raw_number :: #force_no_inline proc(fc: ^Fast_Cbor, buf, p, limit: [^]u
 	if !ok {
 		return buf, p, limit, false
 	}
-	if number.kind == .Wide || (number.kind == .Float && is_integer_text(text)) {
+	if number.kind == .Wide || (number.kind == .Float && number.bits != 0x8000_0000_0000_0000 && is_integer_text(text)) {
 		digits := text[1:] if len(text) > 0 && text[0] == '-' else text
-		if !is_integer_text(text) || len(digits) == 0 || len(digits) > 4096 {
+		if !is_integer_text(text) || len(digits) > 4096 {
 			return buf, p, limit, false
 		}
 		fc.out.cursor = int(intrinsics.ptr_sub(p, buf))
 		// Bignum of <= 4096 decimal digits takes at most 1 + 3 + 1792 = 1796 bytes.
-		if !write.fast_ensure_heap(&fc.fast, 1800 + slop) {
+		if !write.fast_ensure_heap(fc, 1800 + slop) {
 			sc := fc.oom_scratch
 			return sc, sc, sc, true
 		}
 		if !put_bignum(&fc.out, text) {
-			return write.fast_resync_fail(&fc.fast)
+			return write.fast_resync_fail(fc)
 		}
-		return write.fast_resync_room(&fc.fast, slop)
+		return write.fast_resync_room(fc, slop)
 	}
 	switch number.kind {
 	case .Int:

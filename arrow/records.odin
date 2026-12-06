@@ -10,18 +10,18 @@ import "stury:lib/ops/build"
 // in `r.block` (reused across batch calls, bounded peak memory).
 
 Records :: struct {
-	using records: tape.Records,
-	spec:          Spec,
-	alloc:         runtime.Allocator,
-	inited:        bool,
-	info:          File_Info,
-	col_offs:      []Col_Offsets,
-	batch_idx:     int,
-	row_in_batch:  int,
+	using records:      tape.Records,
+	spec:               Spec,
+	alloc:              runtime.Allocator,
+	inited:             bool,
+	info:               File_Info,
+	col_offs:           []Col_Offsets,
+	batch_idx:          int,
+	row_in_batch:       int,
 	// Currently loaded single RecordBatch state (valid while iterating rows within `loaded_batch`).
-	loaded_batch:  int,
-	cur_backing:   []u8,
-	cur_owns_src:  bool,
+	loaded_batch:       int,
+	cur_backing:        []u8,
+	cur_owns_src:       bool,
 	cur_bdata:          []Batch_Data,
 	cur_names:          []Buf_Span,
 	cur_keep_cols:      []bool, // nil when all top-level columns are loaded for `loaded_batch`
@@ -157,157 +157,7 @@ records_ensure_init :: proc(r: ^Records, allocator: runtime.Allocator) -> bool {
 	return true
 }
 
-@(private = "file", require_results)
-analyze_row_demand :: proc(demand: ^tape.Demand, schema: ^Schema, keep_cols: []bool, missing_names: ^[dynamic]string) -> (all_cols: bool, err: tape.Error) {
-	clear(missing_names)
-	ncols := len(keep_cols)
-	if demand == nil || len(demand.nodes) == 0 || demand.deep {
-		for i in 0 ..< ncols { keep_cols[i] = true }
-		return true, nil
-	}
-	root := &demand.nodes[0]
-	if root.n_ends > 0 || root.descend != 0 {
-		for i in 0 ..< ncols { keep_cols[i] = true }
-		return true, nil
-	}
-	for &fld, ci in schema.fields {
-		if fld.name_invalid_utf8 {
-			keep_cols[ci] = true
-		}
-	}
-	if root.n_edges == 0 {
-		for k in keep_cols {
-			if !k {
-				return false, nil
-			}
-		}
-		return true, nil
-	}
-	for ei in root.edges ..< root.edges + root.n_edges {
-		e := demand.edges[ei]
-		if name, is_name := e.step.(tape.Name); is_name {
-			sname := string(name)
-			matched := false
-			for &fld, ci in schema.fields {
-				if field_name_equals(&fld, sname) {
-					keep_cols[ci] = true
-					matched = true
-				}
-			}
-			if !matched {
-				seen := false
-				for prev in missing_names^ {
-					if prev == sname {
-						seen = true
-						break
-					}
-				}
-				if !seen {
-					if _, aerr := append(missing_names, sname); aerr != nil {
-						return false, aerr
-					}
-				}
-			}
-		} else {
-			for i in 0 ..< ncols { keep_cols[i] = true }
-			clear(missing_names)
-			return true, nil
-		}
-	}
-	for k in keep_cols {
-		if !k {
-			return false, nil
-		}
-	}
-	clear(missing_names)
-	return true, nil
-}
-
-@(private = "file", require_results)
-finalize_pruned_row_doc :: proc(
-	qdoc: ^tape.Document,
-	ncols_total: int,
-	missing_names: []string,
-	dups: tape.Duplicates,
-	balloc: runtime.Allocator,
-) -> tape.Error {
-	qdoc.nodes[0].spelling = (qdoc.nodes[0].spelling & tape.CONTAINER_STYLE) | tape.CONTAINER_PARTIAL | u16(min(ncols_total, int(tape.MAX_CHILDREN)))
-	if ncols_total >= int(tape.MAX_CHILDREN) {
-		if len(qdoc.counts) > 0 && qdoc.counts[0].node == tape.ROOT {
-			qdoc.counts[0].count = u32(ncols_total)
-		} else {
-			need_n := len(qdoc.counts) + 1
-			craw, cerr := tape.alloc_exact(need_n * size_of(tape.Child_Count), align_of(tape.Child_Count), balloc)
-			if cerr != nil { return cerr }
-			new_counts := ([^]tape.Child_Count)(raw_data(craw))[:need_n]
-			new_counts[0] = {node = tape.ROOT, count = u32(ncols_total)}
-			copy(new_counts[1:], qdoc.counts)
-			qdoc.counts = new_counts
-		}
-	}
-	if len(missing_names) > 0 {
-		old := qdoc.partial
-		paths := max(len(old.starts) - 1, 0) if old != nil else 0
-		old_answers := old.answers if old != nil else nil
-		old_kept := old.kept if old != nil else nil
-		old_missing := old.missing if old != nil else nil
-		old_names := old.names if old != nil else nil
-		use_dups := old.dups if old != nil else dups
-		facts := old.facts if old != nil else true
-		add_bytes := 0
-		for m in missing_names {
-			add_bytes += len(m)
-		}
-		p, perr := tape.partial_block(
-			paths,
-			len(old_answers),
-			len(old_kept),
-			len(missing_names) + len(old_missing),
-			add_bytes + len(old_names),
-			use_dups,
-			balloc,
-		)
-		if perr != nil { return perr }
-		p.facts = facts
-		if old != nil {
-			copy(p.starts, old.starts)
-			copy(p.answers, old_answers)
-			copy(p.kept, old_kept)
-		}
-		nw := 0
-		for m, i in missing_names {
-			copy(p.names[nw:], m)
-			p.missing[i] = {node = tape.ROOT, lo = u32(nw), n = u32(len(m))}
-			nw += len(m)
-		}
-		if len(old_missing) > 0 {
-			copy(p.names[nw:], old_names)
-			for om, i in old_missing {
-				p.missing[len(missing_names) + i] = {node = om.node, lo = om.lo + u32(nw), n = om.n}
-			}
-		}
-		qdoc.partial = p
-	}
-	return nil
-}
-
-@(private = "file")
-keep_cols_covered :: proc "contextless" (loaded: []bool, want: []bool, want_all: bool) -> bool {
-	if loaded == nil {
-		return true
-	}
-	if want_all || len(loaded) != len(want) {
-		return false
-	}
-	for w, i in want {
-		if w && !loaded[i] {
-			return false
-		}
-	}
-	return true
-}
-
-@(private = "file")
+@(private)
 records_load_batch :: proc(r: ^Records, bi: int, retire_prev: bool, keep_cols: []bool = nil, all_cols := true) -> bool {
 	if r.loaded_batch == bi && keep_cols_covered(r.cur_keep_cols, keep_cols, all_cols) {
 		return true
@@ -320,7 +170,7 @@ records_load_batch :: proc(r: ^Records, bi: int, retire_prev: bool, keep_cols: [
 	saved_kept_indices: []int
 	kept_n := ncols
 	if !all_cols && len(keep_cols) > 0 {
-		sk, skerr := make([]bool, len(keep_cols), r.alloc)
+		sk, skerr := alloc_slice(bool, len(keep_cols), r.alloc)
 		if skerr != nil {
 			r.err, r.at = skerr, .Done
 			return false
@@ -332,7 +182,7 @@ records_load_batch :: proc(r: ^Records, bi: int, retire_prev: bool, keep_cols: [
 			if k { kept_n += 1 }
 		}
 		if kept_n > 0 {
-			ki, kierr := make([]int, kept_n, r.alloc)
+			ki, kierr := alloc_slice(int, kept_n, r.alloc)
 			if kierr != nil {
 				delete(saved_keep, r.alloc)
 				r.err, r.at = kierr, .Done
@@ -348,7 +198,12 @@ records_load_batch :: proc(r: ^Records, bi: int, retire_prev: bool, keep_cols: [
 			saved_kept_indices = ki
 		}
 	}
-	backing, owns_src, bdata, names, err := prepare_batches(r.src, &r.info, r.col_offs, saved_keep, bi, bi + 1, r.opts.budget, r.alloc)
+	lax_utf8 := .Invalid_Utf8 in r.opts.tolerate
+	steps := u64(0)
+	backing, owns_src, bdata, names, err := prepare_batches(
+		r.src, &r.info, r.col_offs, saved_keep, bi, bi + 1, r.opts.budget, r.alloc,
+		check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = r.opts.dups, steps = &steps,
+	)
 	if err != nil {
 		delete(saved_keep, r.alloc)
 		delete(saved_kept_indices, r.alloc)
@@ -421,6 +276,26 @@ records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers
 	lax_utf8 := .Invalid_Utf8 in r.opts.tolerate
 	filled := 0
 
+	// Resolve column index once per `records_find` call when `path` starts with `tape.Name`.
+	col_idx := -1
+	is_name := false
+	if len(path) > 0 {
+		if cname, ok := path[0].(tape.Name); ok {
+			is_name = true
+			for &fld, ci in r.info.schema.fields {
+				if field_name_equals(&fld, string(cname)) {
+					col_idx = ci
+					if dups == .First { break }
+				}
+			}
+		}
+	}
+
+	validated_bi := -1
+	bufs: []Buf_Span
+	defer delete(bufs, allocator)
+	bd: Batch_Data
+
 	for filled < limit && r.batch_idx < len(r.info.batches) {
 		rb := &r.info.batches[r.batch_idx]
 		if r.row_in_batch >= int(rb.length) {
@@ -440,7 +315,6 @@ records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers
 			r.err, r.at = fault_at(rb.body_offset, .Unsupported_Compression), .Done
 			return filled
 		}
-		cname, is_name := path[0].(tape.Name)
 		if !is_name {
 			out[filled] = {lo = rb.body_offset, hi = rb.body_offset + rb.body_length}
 			answers[filled] = {kind = .Object, outcome = .Wrong_Kind}
@@ -448,13 +322,6 @@ records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers
 			r.row_in_batch += 1
 			r.index += 1
 			continue
-		}
-		col_idx := -1
-		for &fld, ci in r.info.schema.fields {
-			if field_name_equals(&fld, string(cname)) {
-				col_idx = ci
-				if dups == .First { break }
-			}
 		}
 		if col_idx < 0 {
 			out[filled] = {lo = rb.body_offset, hi = rb.body_offset + rb.body_length}
@@ -464,28 +331,43 @@ records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers
 			r.index += 1
 			continue
 		}
-		// Map column buffers directly onto `r.src` (never a private slab) so `Span_Answer{lo, hi}` always indexes `r.src`.
+
 		co := r.col_offs[col_idx]
-		bufs, berr := make([]Buf_Span, len(rb.buffers), allocator)
-		if berr != nil {
-			r.err, r.at = berr, .Done
-			return filled
-		}
-		for k in co.buf_lo ..< co.buf_lo + co.buf_n {
-			bdesc := rb.buffers[k]
-			if bdesc.length > 0 {
-				bufs[k] = {lo = rb.body_offset + u64(bdesc.offset), n = u64(bdesc.length)}
+		if validated_bi != r.batch_idx {
+			// Map column buffers directly onto `r.src` (never a private slab) so `Span_Answer{lo, hi}` always indexes `r.src`.
+			if len(bufs) < len(rb.buffers) {
+				delete(bufs, allocator)
+				nbufs, berr := alloc_slice(Buf_Span, len(rb.buffers), allocator)
+				if berr != nil {
+					r.err, r.at = berr, .Done
+					return filled
+				}
+				bufs = nbufs
 			}
+			for k in co.buf_lo ..< co.buf_lo + co.buf_n {
+				bdesc := rb.buffers[k]
+				bufs[k] = {lo = rb.body_offset + u64(bdesc.offset), n = u64(bdesc.length)} if bdesc.length > 0 else {}
+			}
+			bd = Batch_Data{
+				length      = rb.length,
+				body_offset = rb.body_offset,
+				compression = rb.compression,
+				nodes       = rb.nodes,
+				raw_bufs    = rb.buffers,
+				bufs        = bufs[:len(rb.buffers)],
+			}
+			if verr := validate_prepared_field(
+				r.src, &r.info.schema.fields[col_idx], &bd, co.node_lo, co.buf_lo,
+				check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = r.opts.dups, budget = r.opts.budget, allocator = allocator,
+			); verr != nil {
+				r.err, r.at = verr, .Done
+				return filled
+			}
+			bd.utf8_checked = !lax_utf8
+			validated_bi = r.batch_idx
 		}
-		bd := Batch_Data{length = rb.length, nodes = rb.nodes, bufs = bufs}
-		verr := validate_prepared_field(r.src, &r.info.schema.fields[col_idx], &bd, co.node_lo, co.buf_lo)
-		if verr != nil {
-			delete(bufs, allocator)
-			r.err, r.at = verr, .Done
-			return filled
-		}
+
 		ans, ferr := find_in_field(r.src, &r.info.schema.fields[col_idx], &bd, co.node_lo, co.buf_lo, r.row_in_batch, path[1:], dups, lax_utf8)
-		delete(bufs, allocator)
 		if ferr != nil {
 			r.err, r.at = ferr, .Done
 			return filled
@@ -558,6 +440,11 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 	dups := tape.read_dups(f, r.opts.dups)
 	lax_utf8 := .Invalid_Utf8 in r.opts.tolerate
 	max_nodes := u64(r.opts.budget.nodes) if r.opts.budget.nodes != 0 else u64(tape.NO_NODE) - 1
+
+	if !r.info.schema.has_nested && demand != nil && !demand.deep && !demand.limited && !demand.facts && dups != .All && r.opts.budget.steps == 0 && is_fast_row_demand(demand) {
+		return records_scan_fast_flat(r, f, demand, out[:limit], docs[:limit], keep_cols, all_cols, dups, lax_utf8, max_nodes, balloc)
+	}
+
 	max_depth := tape.read_depth(r.opts)
 	filled := 0
 
@@ -607,146 +494,4 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 		r.at = .Done
 	}
 	return filled
-}
-
-@(private = "file", require_results)
-build_row_doc :: proc(
-	r: ^Records,
-	f: ^tape.Format,
-	row: int,
-	lax_utf8: bool,
-	max_nodes: u64,
-	max_depth: u64,
-	balloc: runtime.Allocator,
-) -> (doc: tape.Document, err: tape.Error) {
-	bd := &r.cur_bdata[0]
-	backing := r.cur_backing
-	tolerated := r.schema_tolerated
-	steps := u64(0)
-	pruned := r.cur_keep_cols != nil
-	kept := r.cur_kept_count
-
-	if !r.info.schema.has_nested {
-		total := 1 + 2 * kept
-		if u64(total) > max_nodes {
-			return {}, tape.Exceeded{at = 0, kind = .Nodes}
-		}
-		nodes_raw, nerr := tape.alloc_exact(total * size_of(tape.Node), align_of(tape.Node), balloc)
-		if nerr != nil { return {}, nerr }
-		nodes := ([^]tape.Node)(raw_data(nodes_raw))[:total]
-		row_sp := u16(min(kept, int(tape.MAX_CHILDREN)))
-		nodes[0] = {n = u32(total), kind = .Object, role = .Value, spelling = row_sp}
-		counts: []tape.Child_Count
-		if kept >= int(tape.MAX_CHILDREN) {
-			craw, cerr := tape.alloc_exact(size_of(tape.Child_Count), align_of(tape.Child_Count), balloc)
-			if cerr != nil { return {}, cerr }
-			counts = ([^]tape.Child_Count)(raw_data(craw))[:1]
-			counts[0] = {node = tape.ROOT, count = u32(kept)}
-		}
-		w := 1
-		if pruned {
-			#no_bounds_check for ci in r.cur_kept_indices {
-				fld := &r.info.schema.fields[ci]
-				if r.opts.budget.steps > 0 {
-					steps += 1
-					if steps > r.opts.budget.steps {
-						return {}, tape.Exceeded{at = 0, kind = .Steps}
-					}
-				}
-				klo, kn := field_name_span(fld, r.cur_names, r.col_offs[ci].node_lo)
-				nodes[w] = {lo = klo, n = kn, kind = .String, role = .Key, spelling = field_key_spelling(fld)}
-				w += 1
-				n, tol, serr := scalar_node_for_cell(backing, fld, bd, r.col_offs[ci].node_lo, r.col_offs[ci].buf_lo, row, lax_utf8)
-				if serr != nil { return {}, serr }
-				tolerated ||= tol
-				nodes[w] = n
-				w += 1
-			}
-		} else {
-			#no_bounds_check for &fld, ci in r.info.schema.fields {
-				if r.opts.budget.steps > 0 {
-					steps += 1
-					if steps > r.opts.budget.steps {
-						return {}, tape.Exceeded{at = 0, kind = .Steps}
-					}
-				}
-				klo, kn := field_name_span(&fld, r.cur_names, r.col_offs[ci].node_lo)
-				nodes[w] = {lo = klo, n = kn, kind = .String, role = .Key, spelling = field_key_spelling(&fld)}
-				w += 1
-				n, tol, serr := scalar_node_for_cell(backing, &fld, bd, r.col_offs[ci].node_lo, r.col_offs[ci].buf_lo, row, lax_utf8)
-				if serr != nil { return {}, serr }
-				tolerated ||= tol
-				nodes[w] = n
-				w += 1
-			}
-		}
-		flags: tape.Doc_Flags
-		if tolerated { flags += {.Tolerated} }
-		doc = {
-			src        = backing,
-			nodes      = nodes,
-			format     = f,
-			flags      = flags,
-			counts     = counts,
-			root_close = u64(len(backing)),
-			allocator  = balloc,
-		}
-		if derr := build.builder_dups(&doc, r.opts.dups, nil); derr != nil {
-			return {}, derr
-		}
-		return doc, nil
-	}
-
-	nodes_dyn := make([dynamic]tape.Node, 0, 1 + 2 * kept, r.alloc)
-	defer delete(nodes_dyn)
-	counts_dyn := make([dynamic]tape.Child_Count, r.alloc)
-	defer delete(counts_dyn)
-	row_sp := u16(min(kept, int(tape.MAX_CHILDREN)))
-	if _, aerr := append(&nodes_dyn, tape.Node{kind = .Object, role = .Value, spelling = row_sp}); aerr != nil { return {}, aerr }
-	if kept >= int(tape.MAX_CHILDREN) {
-		if _, aerr := append(&counts_dyn, tape.Child_Count{node = tape.ROOT, count = u32(kept)}); aerr != nil { return {}, aerr }
-	}
-	if pruned {
-		for ci in r.cur_kept_indices {
-			fld := &r.info.schema.fields[ci]
-			klo, kn := field_name_span(fld, r.cur_names, r.col_offs[ci].node_lo)
-			if _, aerr := append(&nodes_dyn, tape.Node{lo = klo, n = kn, kind = .String, role = .Key, spelling = field_key_spelling(fld)}); aerr != nil { return {}, aerr }
-			emit_value_nodes(&nodes_dyn, &counts_dyn, backing, r.cur_names, fld, bd, r.col_offs[ci].node_lo, r.col_offs[ci].buf_lo, row, lax_utf8, &tolerated, max_nodes, 2, max_depth, &steps, r.opts.budget.steps) or_return
-		}
-	} else {
-		for &fld, ci in r.info.schema.fields {
-			klo, kn := field_name_span(&fld, r.cur_names, r.col_offs[ci].node_lo)
-			if _, aerr := append(&nodes_dyn, tape.Node{lo = klo, n = kn, kind = .String, role = .Key, spelling = field_key_spelling(&fld)}); aerr != nil { return {}, aerr }
-			emit_value_nodes(&nodes_dyn, &counts_dyn, backing, r.cur_names, &fld, bd, r.col_offs[ci].node_lo, r.col_offs[ci].buf_lo, row, lax_utf8, &tolerated, max_nodes, 2, max_depth, &steps, r.opts.budget.steps) or_return
-		}
-	}
-	nodes_dyn[0].n = u32(len(nodes_dyn))
-
-	nodes_raw, nerr := tape.alloc_exact(len(nodes_dyn) * size_of(tape.Node), align_of(tape.Node), balloc)
-	if nerr != nil { return {}, nerr }
-	out_nodes := ([^]tape.Node)(raw_data(nodes_raw))[:len(nodes_dyn)]
-	copy(out_nodes, nodes_dyn[:])
-
-	out_counts: []tape.Child_Count
-	if len(counts_dyn) > 0 {
-		craw, cerr := tape.alloc_exact(len(counts_dyn) * size_of(tape.Child_Count), align_of(tape.Child_Count), balloc)
-		if cerr != nil { return {}, cerr }
-		out_counts = ([^]tape.Child_Count)(raw_data(craw))[:len(counts_dyn)]
-		copy(out_counts, counts_dyn[:])
-	}
-	flags: tape.Doc_Flags
-	if tolerated { flags += {.Tolerated} }
-	doc = {
-		src        = backing,
-		nodes      = out_nodes,
-		format     = f,
-		flags      = flags,
-		counts     = out_counts,
-		root_close = u64(len(backing)),
-		allocator  = balloc,
-	}
-	if derr := build.builder_dups(&doc, r.opts.dups, nil); derr != nil {
-		return {}, derr
-	}
-	return doc, nil
 }

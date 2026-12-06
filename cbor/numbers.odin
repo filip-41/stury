@@ -110,7 +110,7 @@ negative_wide :: #force_no_inline proc "contextless" (arg: u64) -> spell.Number 
 	return {transmute(u64)(-f64(arg + 1)), .Float} if holds_exactly(u128(arg) + 1) else {0, .Wide}
 }
 
-@(private)
+@(private = "file")
 integer :: #force_inline proc "contextless" (span: []u8) -> spell.Number #no_bounds_check {
 	sp := raw_data(span)
 	b := sp[0]
@@ -132,7 +132,7 @@ integer :: #force_inline proc "contextless" (span: []u8) -> spell.Number #no_bou
 }
 
 // Whether binary64 holds the integer `m` exactly: its bits from the highest set to the lowest set fit its 53.
-@(private)
+@(private = "file")
 holds_exactly :: #force_inline proc "contextless" (m: u128) -> bool {
 	return m == 0 || 128 - intrinsics.count_leading_zeros(m) - intrinsics.count_trailing_zeros(m) <= 53
 }
@@ -151,7 +151,7 @@ float_bits :: #force_inline proc "contextless" (span: []u8) -> u64 #no_bounds_ch
 }
 
 // The value of the bignum whose byte string `span` is, `-1 - n` for a negative one of payload `n`.
-@(private)
+@(private = "file")
 bignum :: proc "contextless" (span: []u8, negative: bool) -> spell.Number {
 	// A magnitude of more significant bytes than this is past binary64's range.
 	MOST :: 129
@@ -213,7 +213,7 @@ bignum :: proc "contextless" (span: []u8, negative: bool) -> spell.Number {
 }
 
 // The value of a bigfloat, when its mantissa is an integer binary64 holds and its exponent is in range.
-@(private)
+@(private = "file")
 bigfloat :: proc "contextless" (span: []u8) -> spell.Number {
 	pos := array_body(span)
 	emajor, earg, ehl := head_of(span[pos:])
@@ -234,7 +234,7 @@ bigfloat :: proc "contextless" (span: []u8) -> spell.Number {
 // Whether binary64 holds the decimal fraction whose array is `span` exactly: a mantissa and an exponent that a few
 // digits spell, `m * 10^e` for an `e` of at most 27 either way, whose integer or whose quotient by `5^-e` has 53 bits.
 // A longer one, and a bignum mantissa, read as `Wide` though binary64 may hold them.
-@(private)
+@(private = "file")
 decimal_exact :: proc "contextless" (span: []u8) -> bool {
 	pos := array_body(span)
 	emajor, earg, ehl := head_of(span[pos:])

@@ -62,7 +62,7 @@ to_rules_description :: proc(
 		rules.description_destroy(&d)
 	}
 
-	row_idx := build_struct_rules(&d, schema.fields, false, allocator) or_return
+	row_idx := build_struct_rules(&d, schema.fields, false, 0, allocator) or_return
 	if !as_array {
 		d.root = row_idx
 		return d, nil
@@ -75,12 +75,16 @@ to_rules_description :: proc(
 	return d, nil
 }
 
-@(private, require_results)
+@(private = "file", require_results)
 keep_text :: proc(d: ^rules.Description, s: string, a: runtime.Allocator) -> (out: string, err: runtime.Allocator_Error) {
 	if len(s) == 0 {
 		return "", nil
 	}
-	cp := strings.clone(s, a) or_return
+	cp, cerr := strings.clone(s, a)
+	if cerr != nil || len(cp) != len(s) || raw_data(cp) == nil {
+		delete(cp, a)
+		return "", cerr if cerr != nil else .Out_Of_Memory
+	}
 	if _, aerr := append(&d.texts, cp); aerr != nil {
 		delete(cp, a)
 		return "", aerr
@@ -88,15 +92,20 @@ keep_text :: proc(d: ^rules.Description, s: string, a: runtime.Allocator) -> (ou
 	return cp, nil
 }
 
-@(private, require_results)
-build_struct_rules :: proc(d: ^rules.Description, fields: []Field, nullable: bool, a: runtime.Allocator) -> (idx: rules.Node_Index, err: runtime.Allocator_Error) {
-	members := make([]rules.Member, len(fields), a) or_return
+@(private = "file", require_results)
+build_struct_rules :: proc(d: ^rules.Description, fields: []Field, nullable: bool, depth: int, a: runtime.Allocator) -> (idx: rules.Node_Index, err: runtime.Allocator_Error) {
+	if depth > 64 {
+		idx = rules.Node_Index(len(d.nodes))
+		append(&d.nodes, rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1}) or_return
+		return idx, nil
+	}
+	members := alloc_slice(rules.Member, len(fields), a) or_return
 	ok := false
 	defer if !ok {
 		delete(members, a)
 	}
 	for &f, i in fields {
-		cn := build_field_rules(d, &f, a) or_return
+		cn := build_field_rules(d, &f, depth + 1, a) or_return
 		name := keep_text(d, f.name, a) or_return
 		members[i] = {name = name, node = cn, required = !f.nullable}
 	}
@@ -114,8 +123,13 @@ build_struct_rules :: proc(d: ^rules.Description, fields: []Field, nullable: boo
 	return node_idx, nil
 }
 
-@(private, require_results)
-build_field_rules :: proc(d: ^rules.Description, f: ^Field, a: runtime.Allocator) -> (idx: rules.Node_Index, err: runtime.Allocator_Error) {
+@(private = "file", require_results)
+build_field_rules :: proc(d: ^rules.Description, f: ^Field, depth: int, a: runtime.Allocator) -> (idx: rules.Node_Index, err: runtime.Allocator_Error) {
+	if depth > 64 {
+		idx = rules.Node_Index(len(d.nodes))
+		append(&d.nodes, rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1}) or_return
+		return idx, nil
+	}
 	n := rules.Node{array = -1, object = -1}
 	if f.nullable {
 		n.kinds += {.Null}
@@ -178,7 +192,7 @@ build_field_rules :: proc(d: ^rules.Description, f: ^Field, a: runtime.Allocator
 	case .List, .Large_List:
 		item_idx := rules.NONE
 		if len(f.children) > 0 {
-			item_idx = build_field_rules(d, &f.children[0], a) or_return
+			item_idx = build_field_rules(d, &f.children[0], depth + 1, a) or_return
 		}
 		arr_idx := i32(len(d.arrays))
 		append(&d.arrays, rules.Array{items = item_idx}) or_return
@@ -187,7 +201,7 @@ build_field_rules :: proc(d: ^rules.Description, f: ^Field, a: runtime.Allocator
 	case .Fixed_Size_List:
 		item_idx := rules.NONE
 		if len(f.children) > 0 {
-			item_idx = build_field_rules(d, &f.children[0], a) or_return
+			item_idx = build_field_rules(d, &f.children[0], depth + 1, a) or_return
 		}
 		arr_idx := i32(len(d.arrays))
 		append(&d.arrays, rules.Array{items = item_idx}) or_return
@@ -202,13 +216,13 @@ build_field_rules :: proc(d: ^rules.Description, f: ^Field, a: runtime.Allocator
 			kf := &f.children[0].children[0]
 			vf := &f.children[0].children[1]
 			if kf.kind == .Utf8 || kf.kind == .Large_Utf8 {
-				val_idx := build_field_rules(d, vf, a) or_return
+				val_idx := build_field_rules(d, vf, depth + 1, a) or_return
 				obj_idx := i32(len(d.objects))
 				append(&d.objects, rules.Object{additional = val_idx, keys = rules.NONE}) or_return
 				n.kinds += {.Object}
 				n.object = obj_idx
 			} else {
-				entry_idx := build_struct_rules(d, f.children[0].children, false, a) or_return
+				entry_idx := build_struct_rules(d, f.children[0].children, false, depth + 1, a) or_return
 				arr_idx := i32(len(d.arrays))
 				append(&d.arrays, rules.Array{items = entry_idx}) or_return
 				n.kinds += {.Array}
@@ -218,7 +232,7 @@ build_field_rules :: proc(d: ^rules.Description, f: ^Field, a: runtime.Allocator
 			n.kinds += {.Object}
 		}
 	case .Struct:
-		return build_struct_rules(d, f.children, f.nullable, a)
+		return build_struct_rules(d, f.children, f.nullable, depth + 1, a)
 	case:
 		n.kinds = rules.EVERY_KIND
 	}
@@ -239,7 +253,7 @@ from_rules_description :: proc(d: ^rules.Description, allocator := context.alloc
 	}
 	row_idx := root_idx
 	rn := &d.nodes[root_idx]
-	if .Array in rn.kinds && rn.array >= 0 {
+	if .Array in rn.kinds && rn.array >= 0 && int(rn.array) < len(d.arrays) {
 		arr := &d.arrays[rn.array]
 		if arr.items == rules.NONE {
 			return {}, .Not_A_Table
@@ -250,12 +264,12 @@ from_rules_description :: proc(d: ^rules.Description, allocator := context.alloc
 		return {}, .Not_A_Table
 	}
 	row_node := &d.nodes[row_idx]
-	if row_node.object < 0 {
+	if row_node.object < 0 || int(row_node.object) >= len(d.objects) {
 		return {}, .Not_A_Table
 	}
 	obj := &d.objects[row_node.object]
 	s := Schema{allocator = allocator}
-	fields, aerr := make([]Field, len(obj.members), allocator)
+	fields, aerr := alloc_slice(Field, len(obj.members), allocator)
 	if aerr != nil {
 		return {}, .Out_Of_Memory
 	}
@@ -264,7 +278,7 @@ from_rules_description :: proc(d: ^rules.Description, allocator := context.alloc
 	defer if !ok_ret {
 		destroy_schema(&s)
 	}
-	visited, verr := make([]bool, len(d.nodes), allocator)
+	visited, verr := alloc_slice(bool, len(d.nodes), allocator)
 	if verr != nil {
 		return {}, .Out_Of_Memory
 	}
@@ -284,7 +298,7 @@ from_rules_description :: proc(d: ^rules.Description, allocator := context.alloc
 	return s, .None
 }
 
-@(private, require_results)
+@(private = "file", require_results)
 field_from_rule :: proc(d: ^rules.Description, name: string, node_idx: rules.Node_Index, optional: bool, visited: []bool, depth: int, a: runtime.Allocator) -> (Field, Schema_Map_Error) {
 	if depth > 64 {
 		return {}, .Unsupported_Rule
@@ -299,9 +313,14 @@ field_from_rule :: proc(d: ^rules.Description, name: string, node_idx: rules.Nod
 	visited[id] = true
 	defer visited[id] = false
 	n := &d.nodes[id]
-	name_copy, aerr := strings.clone(name, a)
-	if aerr != nil {
-		return {}, .Out_Of_Memory
+	name_copy: string
+	if len(name) > 0 {
+		nc, aerr := strings.clone(name, a)
+		if aerr != nil || len(nc) != len(name) || raw_data(nc) == nil {
+			delete(nc, a)
+			return {}, .Out_Of_Memory
+		}
+		name_copy = nc
 	}
 	f := Field{name = name_copy, name_owned = len(name_copy) > 0, nullable = optional || (.Null in n.kinds)}
 	ok_ret := false
@@ -349,7 +368,10 @@ field_from_rule :: proc(d: ^rules.Description, name: string, node_idx: rules.Nod
 			f.time_unit = .Microsecond
 			if n.scalar.with_tz {
 				tz, terr := strings.clone("UTC", a)
-				if terr != nil { return {}, .Out_Of_Memory }
+				if terr != nil || len(tz) != 3 || raw_data(tz) == nil {
+					delete(tz, a)
+					return {}, .Out_Of_Memory
+				}
 				f.timezone = tz
 			}
 			ok_ret = true
@@ -376,22 +398,22 @@ field_from_rule :: proc(d: ^rules.Description, name: string, node_idx: rules.Nod
 		} else {
 			f.kind = .Binary
 		}
-	case non_null == {.Array} && n.array >= 0:
+	case non_null == {.Array} && n.array >= 0 && int(n.array) < len(d.arrays):
 		f.kind = .List
 		arr := &d.arrays[n.array]
 		if arr.items == rules.NONE {
 			return {}, .Unsupported_Rule
 		}
-		children, cerr := make([]Field, 1, a)
+		children, cerr := alloc_slice(Field, 1, a)
 		if cerr != nil { return {}, .Out_Of_Memory }
 		f.children = children
 		cf, cferr := field_from_rule(d, "item", arr.items, false, visited, depth + 1, a)
 		if cferr != .None { return {}, cferr }
 		f.children[0] = cf
-	case non_null == {.Object} && n.object >= 0:
+	case non_null == {.Object} && n.object >= 0 && int(n.object) < len(d.objects):
 		f.kind = .Struct
 		obj := &d.objects[n.object]
-		children, cerr := make([]Field, len(obj.members), a)
+		children, cerr := alloc_slice(Field, len(obj.members), a)
 		if cerr != nil { return {}, .Out_Of_Memory }
 		f.children = children
 		for cm, ci in obj.members {

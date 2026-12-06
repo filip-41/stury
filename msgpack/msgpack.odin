@@ -4,7 +4,7 @@ import "base:intrinsics"
 import "base:runtime"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
-import "stury:lib/ops/build"
+import ops_build "stury:lib/ops/build"
 
 // Wire-format rules a MessagePack item is read by:
 // - `.Msgpack`: standard MessagePack (rejecting never-used `0xc1`, invalid UTF-8 unless `.Invalid_Utf8` tolerated,
@@ -19,6 +19,34 @@ Spec :: enum u8 {
 Options :: tape.Options
 
 CAPS :: tape.Caps{.Rewalk, .Walks_Alone, .Binary}
+
+// MessagePack's detail of a fault's kind, in `tape.Fault.detail`.
+@(private)
+Detail :: enum u8 {
+	None,
+	Reserved_Type,   // `Bad_Char`: never-used format byte 0xc1
+	Invalid_Utf8,    // `Bad_Char`: a string that is not valid UTF-8
+	Bad_Key,         // `Bad_Char`: a map key that is not an integer, text string, or byte string
+	Bad_Timestamp,   // `Bad_Char`: a timestamp ext (-1) with invalid payload length or nanoseconds >= 10^9
+	Count_Too_Large, // `Truncated`: a container count that the remaining bytes cannot hold, at its head
+	Trailing,        // `Bad_Char`: trailing bytes after the item
+	No_Item,         // `Truncated`: empty input with no item
+	Not_Preferred,   // `Bad_Char`: an item not in compact (shortest) representation
+}
+
+// MessagePack's `tape.Rules`, one rule per `Detail` in its order.
+@(private, rodata)
+RULES := tape.Rules{"msgpack", {
+	{},
+	{"reserved_type", "Never-used MessagePack format byte 0xc1"},
+	{"invalid_utf8", "String is not valid UTF-8"},
+	{"bad_key", "Map key is not an integer, string, or binary"},
+	{"bad_timestamp", "Invalid MessagePack timestamp payload"},
+	{"count_too_large", "Container count larger than remaining bytes"},
+	{"trailing", "Trailing bytes after the item"},
+	{"no_item", "No data item"},
+	{"not_preferred", "Item is not in compact encoding"},
+}}
 
 @(private, rodata)
 FORMATS := [Spec]tape.Format {
@@ -74,6 +102,40 @@ ID :: tape.FORMAT_ID_MSGPACK
 // Returns the `tape.Format` handle of `spec`, or nil when out of range.
 as :: proc "contextless" (spec: Spec) -> ^tape.Format {
 	return &FORMATS[spec] if spec <= max(Spec) else nil
+}
+
+// Returns the `tape.Reads` dispatch table for `spec`, or nil when out of range.
+reads :: proc "contextless" (spec: Spec) -> ^tape.Reads {
+	return tape.format_reads(Spec, ID, validate, build, find, scan, Records, records_open, records_validate, records_find, records_scan) if spec <= max(Spec) else nil
+}
+
+// Returns `(head, tail)` authored bytes around scalar token `t`'s payload.
+// Never reads `src` (`hold.odin` calls `bounds(nil, t)`). General `ext` (`STR_EXT` has bits 11..13 = 0) and
+// Timestamp (`is_timestamp`) return `(0, 0)` because their `ext` head is already held as a `.Tag_Number` fact.
+@(private = "file")
+bounds :: proc "contextless" (src: []u8, t: tape.Token) -> (head, tail: u8) {
+	_ = src
+	if (t.kind != .String && t.kind != .Bytes) || is_timestamp(t) {
+		return 0, 0
+	}
+	return head_of_spelling(t.spelling), 0
+}
+
+// Returns the byte offset just past container node `at` of `doc`, or false when `at` is non-root in a `.Held` document.
+@(private = "file")
+close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u64, bool) #no_bounds_check {
+	if at == tape.ROOT {
+		return doc.root_close, true
+	}
+	if .Held in doc.flags {
+		return 0, false
+	}
+	last := at + tape.Node_Index(doc.nodes[at].n) - 1
+	t := doc.nodes[last]
+	if t.kind > .Plain {
+		return t.lo + u64(container_head_len(doc.src[t.lo])), true
+	}
+	return t.lo + u64(t.n), true
 }
 
 // Validates that `src` is a single well-formed MessagePack item under `spec`.
@@ -181,7 +243,7 @@ validate_as :: #force_no_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Opti
 	walk_fn :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		return walk_text(src, S, LAX, opts, h, regs, a, ctx, hook.no_hook)
 	}
-	return build.read_validate(src, &FORMATS[S], opts, allocator, WALK_LEVELS, walk_fn)
+	return ops_build.read_validate(src, &FORMATS[S], opts, allocator, WALK_LEVELS, walk_fn)
 }
 
 @(private)
@@ -195,10 +257,10 @@ build_as :: #force_no_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Options
 			return doc, err
 		}
 	}
-	walk_fn :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^build.Builder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return walk_text(src, S, LAX, opts, h, regs, a, ctx, build.builder_hook_facts)
+	walk_fn :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^ops_build.Builder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
+		return walk_text(src, S, LAX, opts, h, regs, a, ctx, ops_build.builder_hook_facts)
 	}
-	doc, err := build.read_build(src, &FORMATS[S], &RULES, opts, caller, node_bound, walk_fn, build.builder_finish_dups)
+	doc, err := ops_build.read_build(src, &FORMATS[S], &RULES, opts, caller, node_bound, walk_fn, ops_build.builder_finish_dups)
 	if err == nil && doc.format != nil {
 		mark_dates(&doc)
 	}
@@ -216,13 +278,13 @@ scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $S: Spec, $LAX
 			return doc, err
 		}
 	}
-	rewalk :: proc "contextless" (h: ^build.Scanner, regs: ^hook.Regs, lo: u64) -> hook.Walk_Result {
-		return walk_again((^Walk(S, build.Scanner, LAX, build.SCANNER_CAPS))(h.walk), h.b.doc.src, lo, regs, build.scanner_hook)
+	rewalk :: proc "contextless" (h: ^ops_build.Scanner, regs: ^hook.Regs, lo: u64) -> hook.Walk_Result {
+		return walk_again((^Walk(S, ops_build.Scanner, LAX, ops_build.SCANNER_CAPS))(h.walk), h.b.doc.src, lo, regs, ops_build.scanner_hook)
 	}
-	walk_fn :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return walk_text(src, S, LAX, opts, h, regs, a, ctx, build.scanner_hook)
+	walk_fn :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^ops_build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
+		return walk_text(src, S, LAX, opts, h, regs, a, ctx, ops_build.scanner_hook)
 	}
-	doc, err := build.read_scan(src, demand, &FORMATS[S], read, opts, caller, rewalk, node_bound, walk_fn)
+	doc, err := ops_build.read_scan(src, demand, &FORMATS[S], read, opts, caller, rewalk, node_bound, walk_fn)
 	if err == nil && doc.format != nil {
 		mark_dates(&doc)
 	}
@@ -236,30 +298,30 @@ find_as :: #force_no_inline proc(src: []u8, path: []tape.Step, $S: Spec, $LAX: b
 			return find_pieces(src, path, S, read, opts, caller)
 		}
 	}
-	rewalk :: proc "contextless" (h: ^build.Finder, lo: u64) -> hook.Walk_Result {
+	rewalk :: proc "contextless" (h: ^ops_build.Finder, lo: u64) -> hook.Walk_Result {
 		return finder_rewalk(h, lo, S, LAX)
 	}
-	walk_fn :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return walk_text(src, S, LAX, opts, h, regs, a, ctx, build.finder_hook)
+	walk_fn :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^ops_build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
+		return walk_text(src, S, LAX, opts, h, regs, a, ctx, ops_build.finder_hook)
 	}
-	return build.read_find(src, path, &FORMATS[S], read, opts, caller, respell, rewalk, walk_fn)
+	return ops_build.read_find(src, path, &FORMATS[S], read, opts, caller, respell, rewalk, walk_fn)
 }
 
 @(private)
-finder_rewalk :: #force_inline proc "contextless" (h: ^build.Finder, lo: u64, $S: Spec, $LAX: bool) -> hook.Walk_Result {
-	w := (^Walk(S, build.Finder, LAX, build.FINDER_CAPS))(h.walk)
+finder_rewalk :: #force_inline proc "contextless" (h: ^ops_build.Finder, lo: u64, $S: Spec, $LAX: bool) -> hook.Walk_Result {
+	w := (^Walk(S, ops_build.Finder, LAX, ops_build.FINDER_CAPS))(h.walk)
 	at := lo
 	if intrinsics.expect(w.has_ext, false) {
 		at = finder_resolve_ext_lo(h, lo)
 	}
 	regs: hook.Regs
-	return walk_again(w, h.src, at, &regs, build.finder_hook)
+	return walk_again(w, h.src, at, &regs, ops_build.finder_hook)
 }
 
 // Resolves the true MessagePack item start offset when `Finder` replays an element of an array that may contain
 // `ext`/Timestamp items (whose `Span_Answer.lo` points to their payload rather than their `ext` head).
-@(private, cold)
-finder_resolve_ext_lo :: #force_no_inline proc "contextless" (h: ^build.Finder, lo: u64) -> u64 #no_bounds_check {
+@(private = "file", cold)
+finder_resolve_ext_lo :: #force_no_inline proc "contextless" (h: ^ops_build.Finder, lo: u64) -> u64 #no_bounds_check {
 	if h.entered <= 0 {
 		return lo
 	}
@@ -289,7 +351,7 @@ finder_resolve_ext_lo :: #force_no_inline proc "contextless" (h: ^build.Finder, 
 		if s >= 0 {
 			return lo
 		}
-		from_end := u64(-i64(s))
+		from_end := u64(0) - u64(i64(s))
 		if from_end > total {
 			return lo
 		}

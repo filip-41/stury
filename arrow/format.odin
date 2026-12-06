@@ -28,7 +28,7 @@ Options :: tape.Options
 @(private) NUM_F64  :: u16(10)
 @(private) NUM_TEXT :: u16(11) // ASCII decimal number stored in decoded slab (used for Decimal128/256)
 
-@(private)
+@(private = "file")
 Detail :: enum u8 {
 	None                    = 0,
 	Bad_Magic               = 1,
@@ -47,7 +47,7 @@ Detail :: enum u8 {
 	Duplicate_Column        = 14,
 }
 
-@(rodata)
+@(private, rodata)
 RULES := tape.Rules{"arrow", {
 	{},
 	{"bad_magic", "Invalid Arrow IPC file magic header or trailer"},
@@ -74,7 +74,7 @@ fault_at :: #force_inline proc "contextless" (at: u64, d: Detail) -> tape.Fault 
 
 CAPS :: tape.Caps{.Names_Ahead, .Binary}
 
-@(private)
+@(private = "file")
 ID :: tape.FORMAT_ID_ARROW
 
 @(private, rodata)

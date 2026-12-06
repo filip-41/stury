@@ -1,11 +1,12 @@
 package msgpack
 
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 // Streaming piece-by-piece decoder of MessagePack scalar text: tolerated UTF-8 replacement (`U+FFFD`),
 // binary keys in base64, integer keys in decimal digits, and Timestamp (`ext -1`) payloads in RFC 3339.
 
-@(private)
+@(private = "file")
 Text_Mode :: enum u8 {
 	Bytes,
 	Lax,
@@ -14,7 +15,7 @@ Text_Mode :: enum u8 {
 	Timestamp,
 }
 
-@(private)
+@(private = "file")
 Text_Run :: struct {
 	src:      []u8,
 	pos, end: u64,
@@ -64,14 +65,10 @@ text_next :: proc "contextless" (r: ^Text_Run) -> ([]u8, bool) #no_bounds_check 
 		if r.pos >= r.end {
 			return nil, false
 		}
-		group: [3]u8
-		k := 0
-		for k < 3 && r.pos < r.end {
-			group[k] = r.src[r.pos]
-			r.pos += 1
-			k += 1
-		}
-		return tape.base64_encode_group(group, k, r.scratch[:]), true
+		k := min(r.end - r.pos, 36)
+		out := spell.base64_encode(r.scratch[:], r.src[r.pos:r.pos + k])
+		r.pos += k
+		return out, true
 	case .Bytes:
 		if r.pos >= r.end {
 			return nil, false

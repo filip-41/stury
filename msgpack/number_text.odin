@@ -17,12 +17,6 @@ integer_text :: proc "contextless" (span: []u8, buf: []u8) -> string {
 	return string(buf[:k])
 }
 
-// The shortest decimal text of a `float32` or `float64` node, with `.0` for whole numbers and empty text for NaN/Inf.
-@(private, cold)
-float_text :: proc "contextless" (span: []u8, buf: []u8) -> (string, bool) {
-	return spell.float64_text(transmute(f64)float_bits(span), buf)
-}
-
 // The decimal text of number node `t` of `src` into `buf`.
 @(private)
 number_text :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -> (string, bool) {
@@ -32,7 +26,7 @@ number_text :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -> (strin
 		return "", false
 	}
 	if t.spelling & tape.NUMBER_KIND == NUMBER_FLOAT {
-		return float_text(span, buf)
+		return spell.float64_text(transmute(f64)float_bits(span), buf)
 	}
 	return integer_text(span, buf), true
 }

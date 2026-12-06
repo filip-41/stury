@@ -71,16 +71,13 @@ date_short :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), q: u
 	return false
 }
 
-@(private, cold)
+@(private = "file", cold)
 piece_cut :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), i, d, top: u64, passing: bool) -> hook.Walk_Result {
 	when .Windows in C {
 		return binary.piece_cut(&w.piece[0].base, w.stack, i, d, top, passing)
 	}
 	return hook.walk_result(i, hook.WALK_MORE)
 }
-
-@(private)
-nest_of :: #force_inline proc "contextless" (a: hook.Action) -> hook.Nest { return hook.nest_of(a) }
 
 @(private)
 nested :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), r: hook.Walk_Result, nest: hook.Nest, start, d, top: u64) -> hook.Walk_Result {
@@ -92,7 +89,7 @@ nested :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), r: hook.
 	return r
 }
 
-@(private, cold)
+@(private = "file", cold)
 piece_nest :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), r: hook.Walk_Result, nest: hook.Nest, start, d, top: u64) -> hook.Walk_Result {
 	when .Windows in C {
 		s := w.piece[0]
@@ -149,7 +146,7 @@ piece_walk :: proc "contextless" (src: []u8, $S: Spec, opts: Options, h: ^$H, re
 	return binary.piece_walk(W, Level(S), WALK_LEVELS, MAX_LEVELS, src, opts, h, regs, allocator, ctx, s, walk_init, run_fn, rest_fn, judge_fn, keep_fn, give_end, cd_fn)
 }
 
-@(private)
+@(private = "file")
 piece_keep :: proc "contextless" (s: ^Piece, $S: Spec, to: u64) -> u64 {
 	if s.holding || s.ended {
 		return to

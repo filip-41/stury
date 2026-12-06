@@ -42,16 +42,13 @@ count_short :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), 
 	return binary.count_short(piece, w.whole, i, hl, arg, pair, DETAILS)
 }
 
-@(private, cold)
+@(private = "file", cold)
 piece_cut :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), i, d, top: u64, passing: bool) -> hook.Walk_Result {
 	when .Windows in C {
 		return binary.piece_cut(&w.piece[0].base, w.stack, i, d, top, passing)
 	}
 	return hook.walk_result(i, hook.WALK_MORE)
 }
-
-@(private)
-nest_of :: #force_inline proc "contextless" (a: hook.Action) -> hook.Nest { return hook.nest_of(a) }
 
 @(private)
 nested :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), r: hook.Walk_Result, nest: hook.Nest, start, d, top: u64) -> hook.Walk_Result {
@@ -63,7 +60,7 @@ nested :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), r: hook.
 	return r
 }
 
-@(private, cold)
+@(private = "file", cold)
 piece_nest :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), r: hook.Walk_Result, nest: hook.Nest, start, d, top: u64) -> hook.Walk_Result {
 	when .Windows in C {
 		return binary.piece_nest(&w.piece[0].base, w.stack, r, nest, start, d, top)

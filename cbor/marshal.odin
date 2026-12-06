@@ -31,15 +31,15 @@ marshal_to :: proc(sink: io.Writer, value: ^$T, spec := Spec.Cbor, opts := Write
 	return err
 }
 
-@(private)
+@(private = "file")
 marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts: Write_Options, plan: ^Plan, allocator: runtime.Allocator) -> (item: []u8, err: Write_Error) {
 	if err = write.check_options(u8(spec), u8(max(Spec)), opts, {.Sort_Keys}); err != nil {
 		return nil, err
 	}
-	fc: Fast_Cbor
+	fc: write.Fast_Out
 	oom_buf: [CBOR_SLOP]u8 = ---
-	scratch := write.fast_start(&fc.fast, &oom_buf[0], allocator, sink) or_return
-	return write.fast_end(&fc.fast, marshal_out(&fc, value, T, spec, opts, plan, scratch))
+	scratch := write.fast_start(&fc, &oom_buf[0], allocator, sink) or_return
+	return write.fast_end(&fc, marshal_out(&fc, value, T, spec, opts, plan, scratch))
 }
 
 // Guaranteed free bytes ahead of `p` when `uintptr(p) <= uintptr(limit)` (covers pre-encoded keys <= 255 B + 16 B copy pad + leaf).
@@ -87,13 +87,8 @@ Cbor_Text_Sort_Key :: struct {
 	is_text:  bool,
 }
 
-@(private)
-Fast_Cbor :: struct {
-	using fast: write.Fast_Out,
-}
-
-@(private)
-marshal_out :: proc(fc: ^Fast_Cbor, value: rawptr, T: typeid, spec: Spec, opts: Write_Options, plan: ^Plan, allocator: runtime.Allocator) -> Write_Error {
+@(private = "file")
+marshal_out :: proc(fc: ^write.Fast_Out, value: rawptr, T: typeid, spec: Spec, opts: Write_Options, plan: ^Plan, allocator: runtime.Allocator) -> Write_Error {
 	refusal: typed.Marshal_Refusal
 	err: tape.Error
 	switch {
@@ -108,12 +103,41 @@ marshal_out :: proc(fc: ^Fast_Cbor, value: rawptr, T: typeid, spec: Spec, opts: 
 	case:
 		refusal, err = cbor_marshal_mode(fc, value, T, plan, false, .Text, allocator)
 	}
-	return write.fast_marshal_err(&fc.fast, err, refusal, typed.Marshal_Refusal.No_Spelling)
+	return write.fast_marshal_err(fc, err, refusal, typed.Marshal_Refusal.No_Spelling)
 }
 
 @(private)
+cbor_open_container :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool, $INDEFINITE: bool) -> ([^]u8, u32) #no_bounds_check {
+	major := u8(5) if is_obj else u8(4)
+	if empty {
+		return cbor_put_empty(p, major, INDEFINITE), 0
+	}
+	return cbor_put_open(p, major, count, INDEFINITE), 0
+}
+
+@(private)
+cbor_close_container :: #force_inline proc(fc: ^write.Fast_Out, buf, p, limit: [^]u8, $INDEFINITE: bool) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+	when INDEFINITE {
+		buf, p, limit := buf, p, limit
+		if uintptr(p) > uintptr(limit) {
+			buf, p, limit = write.fast_grow(fc, buf, p, CBOR_SLOP, CBOR_SLOP)
+		}
+		p[0] = 0xFF
+		return buf, p[1:], limit
+	} else {
+		return buf, p, limit
+	}
+}
+
+@(private)
+cbor_noop_sep :: #force_inline proc(fc: ^write.Fast_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool) {
+	_, _, _ = fc, aux, depth
+	return buf, p, limit, false
+}
+
+@(private = "file")
 cbor_marshal_mode :: #force_no_inline proc(
-	fc: ^Fast_Cbor,
+	fc: ^write.Fast_Out,
 	value: rawptr,
 	T: typeid,
 	plan: ^Plan,
@@ -124,38 +148,20 @@ cbor_marshal_mode :: #force_no_inline proc(
 	NEEDS_COUNT :: !INDEFINITE
 
 	open_container :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> ([^]u8, u32) #no_bounds_check {
-		major := u8(5) if is_obj else u8(4)
-		if empty {
-			return cbor_put_empty(p, major, INDEFINITE), 0
-		}
-		return cbor_put_open(p, major, count, INDEFINITE), 0
+		return cbor_open_container(p, is_obj, count, empty, INDEFINITE)
 	}
-	close_container :: #force_inline proc(fc: ^Fast_Cbor, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
-		_ = is_obj
-		_ = aux
-		_ = depth
-		when INDEFINITE {
-			buf, p, limit := buf, p, limit
-			if uintptr(p) > uintptr(limit) {
-				buf, p, limit = cbor_grow(fc, buf, p, CBOR_SLOP, CBOR_SLOP)
-			}
-			p[0] = 0xFF
-			return buf, p[1:], limit
-		} else {
-			return buf, p, limit
-		}
-	}
-	noop_sep :: #force_inline proc(fc: ^Fast_Cbor, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool) {
-		return buf, p, limit, false
+	close_container :: #force_inline proc(fc: ^write.Fast_Out, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+		_, _, _ = is_obj, aux, depth
+		return cbor_close_container(fc, buf, p, limit, INDEFINITE)
 	}
 	noop_after :: #force_inline proc "contextless" (p: [^]u8) -> [^]u8 {
 		return p
 	}
-	put_fast_key :: #force_inline proc(fc: ^Fast_Cbor, buf, p, limit: [^]u8, aux: ^u32, depth: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+	put_fast_key :: #force_inline proc(fc: ^write.Fast_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
 		_, _, _ = fc, aux, depth
 		return buf, p[typed.put_fast_bytes(p, src, size):], limit
 	}
-	put_member_key :: #force_inline proc(fc: ^Fast_Cbor, pv: struct{}, buf, p, limit: [^]u8, aux: ^u32, depth: int, name: string, member_id: u32) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+	put_member_key :: #force_inline proc(fc: ^write.Fast_Out, pv: struct{}, buf, p, limit: [^]u8, aux: ^u32, depth: int, name: string, member_id: u32) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 		_, _, _, _ = pv, aux, depth, member_id
 		if wrote := cbor_put_text_inline(p, name); wrote > 0 {
 			return buf, p[wrote:], limit, true
@@ -165,14 +171,14 @@ cbor_marshal_mode :: #force_no_inline proc(
 			return nbuf, np, nlimit, false
 		}
 		if uintptr(np) > uintptr(nlimit) {
-			nbuf, np, nlimit = cbor_grow(fc, nbuf, np, CBOR_SLOP, CBOR_SLOP)
+			nbuf, np, nlimit = write.fast_grow(fc, nbuf, np, CBOR_SLOP, CBOR_SLOP)
 		}
 		return nbuf, np, nlimit, true
 	}
-	noop_prep :: #force_inline proc(_: ^Fast_Cbor, _: ^Plan, _: runtime.Allocator) -> (struct{}, [^]u32, runtime.Allocator_Error) {
+	noop_prep :: #force_inline proc(_: ^write.Fast_Out, _: ^Plan, _: runtime.Allocator) -> (struct{}, [^]u32, runtime.Allocator_Error) {
 		return {}, nil, nil
 	}
-	noop_unprep :: #force_inline proc(_: ^Fast_Cbor) {}
+	noop_unprep :: #force_inline proc(_: ^write.Fast_Out) {}
 	noop_order :: #force_inline proc "contextless" (_: struct{}, _: u32) -> u32 {
 		return 0
 	}
@@ -194,7 +200,7 @@ cbor_marshal_mode :: #force_no_inline proc(
 			return cbor_key_less_bytes(a, b, false)
 		}
 	}
-	put_sort_key :: #force_inline proc(fc: ^Fast_Cbor, buf, p, limit: [^]u8, aux: ^u32, depth: int, k: ^Sort_Key) -> ([^]u8, [^]u8, [^]u8, bool) {
+	put_sort_key :: #force_inline proc(fc: ^write.Fast_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int, k: ^Sort_Key) -> ([^]u8, [^]u8, [^]u8, bool) {
 		_ = aux
 		_ = depth
 		return cbor_put_head_and_text(fc, buf, p, limit, &k.head[0], int(k.head_len), k.text)
@@ -203,10 +209,10 @@ cbor_marshal_mode :: #force_no_inline proc(
 	return typed.marshal_direct(
 		value, T, TAG, plan, fc,
 		CBOR_SLOP, KEY_ORDER, NEEDS_COUNT, true, false, false,
-		cbor_buf_state, cbor_sync_cursor, cbor_grow, cbor_has_err,
+		write.fast_buf_state, write.fast_sync_cursor, write.fast_grow, write.fast_has_err,
 		cbor_put_null, cbor_put_bool, cbor_put_i64_ptr, cbor_put_f64_ptr, cbor_put_rare,
 		cbor_put_text_inline, cbor_put_string_sync,
-		open_container, close_container, noop_sep, noop_sep, noop_after,
+		open_container, close_container, cbor_noop_sep, cbor_noop_sep, noop_after,
 		put_fast_key, put_member_key,
 		noop_prep, noop_unprep, noop_order,
 		make_sort_key, sort_key_less, put_sort_key,
@@ -460,7 +466,7 @@ cbor_text_sort_key_less :: proc "contextless" (a, b: ^Cbor_Text_Sort_Key) -> boo
 }
 
 @(private = "file")
-cbor_put_head_and_text :: #force_inline proc(fc: ^Fast_Cbor, buf0, p0, limit0: [^]u8, head: [^]u8, head_len: int, text: string) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+cbor_put_head_and_text :: #force_inline proc(fc: ^write.Fast_Out, buf0, p0, limit0: [^]u8, head: [^]u8, head_len: int, text: string) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 	buf, p, limit := buf0, p0, limit0
 	if intrinsics.expect(head_len == 1, true) {
 		p[0] = head[0]
@@ -480,8 +486,8 @@ cbor_put_head_and_text :: #force_inline proc(fc: ^Fast_Cbor, buf0, p0, limit0: [
 		} else {
 			for at := 0; at < n; {
 				chunk := min(4096, n - at)
-				buf, p, limit = cbor_grow(fc, buf, p, chunk, CBOR_SLOP)
-				if cbor_has_err(fc) {
+				buf, p, limit = write.fast_grow(fc, buf, p, chunk, CBOR_SLOP)
+				if write.fast_has_err(fc) {
 					break
 				}
 				intrinsics.mem_copy_non_overlapping(p, raw_data(text)[at:], chunk)
@@ -489,7 +495,7 @@ cbor_put_head_and_text :: #force_inline proc(fc: ^Fast_Cbor, buf0, p0, limit0: [
 				at += chunk
 			}
 			if uintptr(p) > uintptr(limit) {
-				buf, p, limit = cbor_grow(fc, buf, p, CBOR_SLOP, CBOR_SLOP)
+				buf, p, limit = write.fast_grow(fc, buf, p, CBOR_SLOP, CBOR_SLOP)
 			}
 		}
 	}
@@ -497,27 +503,7 @@ cbor_put_head_and_text :: #force_inline proc(fc: ^Fast_Cbor, buf0, p0, limit0: [
 }
 
 @(private)
-cbor_buf_state :: #force_inline proc "contextless" (fc: ^Fast_Cbor, slop: int) -> (buf, p, limit: [^]u8) #no_bounds_check {
-	return write.fast_buf_state(&fc.fast, slop)
-}
-
-@(private)
-cbor_sync_cursor :: #force_inline proc "contextless" (fc: ^Fast_Cbor, buf, p: [^]u8) {
-	write.fast_sync_cursor(&fc.fast, buf, p)
-}
-
-@(private, cold)
-cbor_grow :: #force_inline proc(fc: ^Fast_Cbor, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
-	return write.fast_grow(&fc.fast, buf, p, need, slop)
-}
-
-@(private)
-cbor_has_err :: #force_inline proc "contextless" (fc: ^Fast_Cbor) -> bool {
-	return write.fast_has_err(&fc.fast)
-}
-
-@(private)
-cbor_put_string_sync :: #force_no_inline proc(fc: ^Fast_Cbor, buf, p, limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+cbor_put_string_sync :: #force_no_inline proc(fc: ^write.Fast_Out, buf, p, limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 	if intrinsics.expect(fc.out.err != nil, false) {
 		sc := fc.oom_scratch
 		return sc, sc, sc, true
@@ -561,7 +547,7 @@ cbor_put_string_sync :: #force_no_inline proc(fc: ^Fast_Cbor, buf, p, limit: [^]
 		avail := fc.out.size - fc.out.cursor
 		if n > max(int) - 9 - slop || 9 + n + slop > avail {
 			need := max(n + 9 + slop, write.ROOM_MAX) if n <= max(int) - 9 - slop else max(int)
-			if !write.fast_spill_to_heap(&fc.fast, need) {
+			if !write.fast_spill_to_heap(fc, need) {
 				sc := fc.oom_scratch
 				return sc, sc, sc, true
 			}
@@ -578,5 +564,5 @@ cbor_put_string_sync :: #force_no_inline proc(fc: ^Fast_Cbor, buf, p, limit: [^]
 	}
 	put_head(&fc.out, 3, u64(n))
 	write.put(&fc.out, transmute([]u8)s)
-	return write.fast_resync_room(&fc.fast, slop)
+	return write.fast_resync_room(fc, slop)
 }

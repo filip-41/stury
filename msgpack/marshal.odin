@@ -37,7 +37,7 @@ marshal_to :: proc(sink: io.Writer, value: ^$T, spec := Spec.Msgpack, opts := Wr
 @(private)
 MP_SLOP :: 512
 // Maximum byte length written inline by `mp_put_string_inline` (2-byte `str 8` head + 192 B = 194 B).
-@(private)
+@(private = "file")
 MP_INLINE_STR_MAX :: 192
 // Maximum byte length pre-encoded by `msgpack_key` (2-byte `str 8` head + 248 B = 250 B <= max(u8)).
 @(private = "file")

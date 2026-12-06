@@ -1,9 +1,11 @@
 package sheet_tests
 
 import "base:intrinsics"
+import "base:runtime"
 import "core:bytes"
 import "core:compress/deflate"
 import "core:hash"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import "core:unicode/utf8"
@@ -1162,4 +1164,208 @@ ods_long_space_run_chunks_cleanly :: proc(t: ^testing.T) {
 	got := doc_to_json(t, &doc)
 	defer delete(got)
 	testing.expect_value(t, got, src)
+}
+
+@(test)
+audit_bug_fixes_numbers_xml_eocd_depth_and_ods_covered :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// B1: Double signs like `+-5`, `+-3.14`, `++1` must be rejected cleanly in XLSX and ODS.
+	for bad_num in ([?]string{"+-5", "+-3.14", "++1", "--1"}) {
+		ws := strings.concatenate({
+			`<?xml version="1.0"?><worksheet><sheetData>`,
+			`<row r="1"><c r="A1" t="inlineStr"><is><t>v</t></is></c></row>`,
+			`<row r="2"><c r="A2"><v>`, bad_num, `</v></c></row>`,
+			`</sheetData></worksheet>`,
+		})
+		defer delete(ws)
+		zb := make_xlsx_raw(transmute([]u8)ws)
+		defer delete(zb)
+		_, xf := sheet.validate(zb, .Xlsx).(tape.Fault)
+		testing.expectf(t, xf, "xlsx %q must fault", bad_num)
+
+		ods_xml := strings.concatenate({
+			`<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">`,
+			`<office:body><office:spreadsheet><table:table table:name="S">`,
+			`<table:table-row><table:table-cell office:value-type="string"><text:p>v</text:p></table:table-cell></table:table-row>`,
+			`<table:table-row><table:table-cell office:value-type="float" office:value="`, bad_num, `"/></table:table-row>`,
+			`</table:table></office:spreadsheet></office:body></office:document-content>`,
+		})
+		defer delete(ods_xml)
+		ob := make_ods_raw(transmute([]u8)ods_xml)
+		defer delete(ob)
+		_, of := sheet.validate(ob, .Ods).(tape.Fault)
+		testing.expectf(t, of, "ods %q must fault", bad_num)
+	}
+
+	// B2: Fake EOCD inside ZIP comment with non-zero disk number must not shadow the real EOCD.
+	good_ws := `<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>k</t></is></c></row><row r="2"><c r="A2"><v>7</v></c></row></sheetData></worksheet>`
+	fake_eocd_disk := "PK\x05\x06\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+	comm_z := make_xlsx_raw(transmute([]u8)good_ws, nil, fake_eocd_disk)
+	defer delete(comm_z)
+	doc_comm, err_comm := sheet.build(comm_z, .Xlsx)
+	testing.expectf(t, err_comm == nil, "fake non-zero-disk EOCD in comment failed: %v", err_comm)
+	defer tape.destroy(&doc_comm)
+	got_comm := doc_to_json(t, &doc_comm)
+	defer delete(got_comm)
+	testing.expect_value(t, got_comm, `[{"k":7}]`)
+
+	// B3: `budget.steps` is enforced during ZIP central directory parsing.
+	step_err := sheet.validate(comm_z, .Xlsx, {budget = {steps = 1}})
+	ex_st, is_st := step_err.(tape.Exceeded)
+	testing.expectf(t, is_st && ex_st.kind == .Steps, "zip_open tight steps expected .Steps, got %v", step_err)
+
+	// B4: >32 attributes triggers O(A) hash-set duplicate check; unique succeeds, duplicate faults, steps enforced.
+	attr_b: strings.Builder
+	strings.builder_init(&attr_b)
+	defer strings.builder_destroy(&attr_b)
+	strings.write_string(&attr_b, `<?xml version="1.0"?><worksheet `)
+	for i in 0 ..< 48 {
+		strings.write_string(&attr_b, `a`)
+		strings.write_int(&attr_b, i)
+		strings.write_string(&attr_b, `="1" `)
+	}
+	strings.write_string(&attr_b, `><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>k</t></is></c></row></sheetData></worksheet>`)
+	many_z := make_xlsx_raw(transmute([]u8)strings.to_string(attr_b))
+	defer delete(many_z)
+	testing.expect(t, sheet.validate(many_z, .Xlsx) == nil, "48 unique attributes must succeed")
+
+	strings.builder_reset(&attr_b)
+	strings.write_string(&attr_b, `<?xml version="1.0"?><worksheet `)
+	for i in 0 ..< 40 {
+		strings.write_string(&attr_b, `a`)
+		strings.write_int(&attr_b, i)
+		strings.write_string(&attr_b, `="1" `)
+	}
+	strings.write_string(&attr_b, `a5="dup"><sheetData/></worksheet>`)
+	dup_many_z := make_xlsx_raw(transmute([]u8)strings.to_string(attr_b))
+	defer delete(dup_many_z)
+	_, dup_many_f := sheet.validate(dup_many_z, .Xlsx).(tape.Fault)
+	testing.expect(t, dup_many_f, "duplicate attribute past 32-attr threshold must fault")
+
+	// B5: Malformed PI targets and DOCTYPE without whitespace must fault.
+	for bad_xml in ([?]string{
+		`<??><worksheet><sheetData/></worksheet>`,
+		`<? 123 ?><worksheet><sheetData/></worksheet>`,
+		`<!DOCTYPEworksheet><worksheet><sheetData/></worksheet>`,
+	}) {
+		bz := make_xlsx_raw(transmute([]u8)bad_xml)
+		defer delete(bz)
+		_, bf := sheet.validate(bz, .Xlsx).(tape.Fault)
+		testing.expectf(t, bf, "malformed XML %q must fault", bad_xml)
+	}
+
+	// B8 + B9: Nested `<extLst><v>/<t>` ignored; custom `sharedStrings` rel target resolved.
+	ct := `<?xml version="1.0"?><Types/>`
+	wb := `<?xml version="1.0"?><workbook><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>`
+	rels := `<?xml version="1.0"?><Relationships>` +
+		`<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>` +
+		`<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="custom/Strings.xml"/>` +
+		`</Relationships>`
+	ss := `<?xml version="1.0"?><sst><si><t>k</t><extLst><t>BAD</t></extLst></si><si><r><t>ok</t></r><extLst><t>NOPE</t></extLst></si></sst>`
+	ws_ext := `<?xml version="1.0"?><worksheet><sheetData>` +
+		`<row r="1"><c r="A1" t="s"><v>0</v><extLst><v>99</v></extLst></c></row>` +
+		`<row r="2"><c r="A2" t="s"><v>1</v><extLst><v>99</v></extLst></c></row>` +
+		`</sheetData></worksheet>`
+	custom_ss_z := build_raw_zip({
+		{name = "[Content_Types].xml", data = transmute([]u8)ct},
+		{name = "xl/workbook.xml", data = transmute([]u8)wb},
+		{name = "xl/_rels/workbook.xml.rels", data = transmute([]u8)rels},
+		{name = "xl/custom/Strings.xml", data = transmute([]u8)ss},
+		{name = "xl/worksheets/sheet1.xml", data = transmute([]u8)ws_ext},
+	})
+	defer delete(custom_ss_z)
+	doc_ext, err_ext := sheet.build(custom_ss_z, .Xlsx)
+	testing.expectf(t, err_ext == nil, "custom sharedStrings + extLst build failed: %v", err_ext)
+	defer tape.destroy(&doc_ext)
+	got_ext := doc_to_json(t, &doc_ext)
+	defer delete(got_ext)
+	testing.expect_value(t, got_ext, `[{"k":"ok"}]`)
+
+	// B10: ODS `<table:covered-table-cell>` with cached `<text:p>` must still read as null/empty.
+	ods_cov := `<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">` +
+		`<office:body><office:spreadsheet><table:table table:name="S">` +
+		`<table:table-row><table:table-cell office:value-type="string"><text:p>a</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>b</text:p></table:table-cell></table:table-row>` +
+		`<table:table-row><table:table-cell office:value-type="float" office:value="1"/><table:covered-table-cell><text:p>hidden</text:p></table:covered-table-cell></table:table-row>` +
+		`</table:table></office:spreadsheet></office:body></office:document-content>`
+	cov_z := make_ods_raw(transmute([]u8)ods_cov)
+	defer delete(cov_z)
+	doc_cov, err_cov := sheet.build(cov_z, .Ods)
+	testing.expectf(t, err_cov == nil, "ods covered-table-cell build failed: %v", err_cov)
+	defer tape.destroy(&doc_cov)
+	got_cov := doc_to_json(t, &doc_cov)
+	defer delete(got_cov)
+	testing.expect_value(t, got_cov, `[{"a":1,"b":null}]`)
+}
+
+@(test)
+audit_nil_allocator_oom_and_atomic_write_to :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src_json := `[{"id":1,"name":"Ada"},{"id":2,"name":"Bob"}]`
+	jdoc, je := json.build(transmute([]u8)src_json)
+	testing.expect(t, je == nil)
+	defer tape.destroy(&jdoc)
+
+	Row :: struct {
+		id:   i64    `sheet:"id"`,
+		name: string `sheet:"name"`,
+	}
+	rows := []Row{{id = 1, name = "Ada"}}
+	nil_alloc := mem.nil_allocator()
+
+	for sp in ([2]sheet.Spec{.Xlsx, .Ods}) {
+		bin, _, we := sheet.write(&jdoc, sp)
+		testing.expect(t, we == nil)
+		defer delete(bin)
+
+		_, v_oom := sheet.validate(bin, sp, {}, nil_alloc).(runtime.Allocator_Error)
+		testing.expectf(t, v_oom, "%v validate under nil_allocator must return Allocator_Error", sp)
+
+		_, berr := sheet.build(bin, sp, {}, nil_alloc)
+		_, b_oom := berr.(runtime.Allocator_Error)
+		testing.expectf(t, b_oom, "%v build under nil_allocator must return Allocator_Error", sp)
+
+		_, serr := sheet.scan(bin, nil, sp, {}, {}, nil_alloc)
+		_, s_oom := serr.(runtime.Allocator_Error)
+		testing.expectf(t, s_oom, "%v scan under nil_allocator must return Allocator_Error", sp)
+
+		_, ferr := sheet.find(bin, nil, sp, {}, {}, nil_alloc)
+		_, f_oom := ferr.(runtime.Allocator_Error)
+		testing.expectf(t, f_oom, "%v find under nil_allocator must return Allocator_Error", sp)
+
+		_, _, werr := sheet.write(&jdoc, sp, {}, nil_alloc)
+		_, w_oom := werr.(runtime.Allocator_Error)
+		testing.expectf(t, w_oom, "%v write under nil_allocator must return Allocator_Error", sp)
+
+		_, merr := sheet.marshal(&rows, sp, {}, nil, nil_alloc)
+		_, m_oom := merr.(runtime.Allocator_Error)
+		testing.expectf(t, m_oom, "%v marshal under nil_allocator must return Allocator_Error", sp)
+
+		back: []Row
+		uerr := sheet.unmarshal(bin, &back, sp, {}, {}, nil_alloc)
+		_, u_oom := uerr.(runtime.Allocator_Error)
+		testing.expectf(t, u_oom, "%v unmarshal under nil_allocator must return Allocator_Error", sp)
+
+		rec := sheet.records_open(bin, .Elements, sp)
+		defer tape.destroy_records(&rec)
+		r_out: [2]tape.Record
+		_ = sheet.records_validate(&rec, r_out[:], nil_alloc)
+		_, r_oom := rec.err.(runtime.Allocator_Error)
+		testing.expectf(t, r_oom, "%v records_validate under nil_allocator must return Allocator_Error", sp)
+	}
+
+	// Verify `write_to` emits 0 bytes to sink when a cell fails validation on tabular fast path.
+	bad_csv := "a,b\n1,ok\x01bad\n"
+	cdoc, ce := dsv.build(transmute([]u8)bad_csv, .Csv, {format = dsv.Dsv_Options{infer = true}})
+	testing.expect(t, ce == nil)
+	defer tape.destroy(&cdoc)
+	for sp in ([2]sheet.Spec{.Xlsx, .Ods}) {
+		buf: bytes.Buffer
+		bytes.buffer_init_allocator(&buf, 0, 64, context.allocator)
+		defer bytes.buffer_destroy(&buf)
+		_, werr := sheet.write_to(bytes.buffer_to_stream(&buf), &cdoc, sp)
+		_, is_ref := werr.(ops_write.Refused)
+		testing.expectf(t, is_ref, "%v write_to illegal ctrl must refuse, got %v", sp, werr)
+		testing.expectf(t, len(bytes.buffer_to_bytes(&buf)) == 0, "%v write_to on error must write 0 bytes, wrote %d", sp, len(bytes.buffer_to_bytes(&buf)))
+	}
 }

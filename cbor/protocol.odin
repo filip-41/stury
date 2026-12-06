@@ -38,7 +38,7 @@ opened :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), hs: ^hook.Regs, a: hoo
 	}
 }
 
-@(private, cold)
+@(private = "file", cold)
 pass_over :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), start, d: u64) -> hook.Walk_Result {
 	step_again(w)
 	return judge_item(w, start, d, 0, 0)
@@ -71,7 +71,7 @@ keep_through :: #force_no_inline proc "contextless" ($Inner: typeid, $of: proc "
 	return binary.keep_through(w, (^IW)(w), Inner, LAX, C, IC, of, go, start, d, hs, d0, top0, again)
 }
 
-@(private)
+@(private = "file")
 step_again :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C)) {
 	when LAX {
 		w.steps[0] += 1

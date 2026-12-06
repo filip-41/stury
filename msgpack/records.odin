@@ -20,7 +20,7 @@ Records :: struct {
 	next:          Path_Level,
 }
 
-@(private)
+@(private = "file")
 Path_Level :: struct {
 	using level: build.Frame_Level,
 	left:        u64,
@@ -34,7 +34,7 @@ records_open :: proc(src: []u8, framing := tape.Framing.Concatenated, spec := Sp
 	return
 }
 
-@(private)
+@(private = "file")
 records_release :: proc(r: ^tape.Records) {
 	build.frame_free(&container_of(r, Records, "records").frame)
 }
@@ -78,7 +78,7 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 	return 0
 }
 
-@(private)
+@(private = "file")
 records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> int {
 	n := 0
 	if r.framing == .Concatenated && !r.skip_bad && r.opts.budget.memory == 0 && build.can_parallel_records(r, len(out), 1) && tape.validate_dups(&FORMATS[S], r.opts) {
@@ -148,7 +148,7 @@ records_validate_concat :: #force_no_inline proc(r: ^Records, out: []tape.Record
 	return 0
 }
 
-@(private)
+@(private = "file")
 records_find_as :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> int {
 	cap := min(len(out), len(answers))
 	if can_parallel_concat(r, cap) && tape.path_dups(&FORMATS[S], r.opts) {
@@ -179,7 +179,7 @@ records_find_one :: #force_inline proc(r: ^Records, path: []tape.Step, out: []ta
 	return build.records_find(r, path, out, answers, &FORMATS[S], &RULES, read, caller, respell, rewalk, frame, walk_fn)
 }
 
-@(private)
+@(private = "file")
 records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> int {
 	cap := min(len(out), len(docs))
 	if can_parallel_concat(r, cap) {
@@ -236,7 +236,7 @@ record_frame :: #force_inline proc(r: ^Records, $S: Spec, allocator: runtime.All
 	return binary.record_frame(r, &FORMATS[S], allocator, get_rules, get_codes, open, child, walk_fn)
 }
 
-@(private)
+@(private = "file")
 frame_open :: proc "contextless" (r: ^Records, lv: ^Path_Level, object: bool, depth: u64, $S: Spec) -> build.Frame_Step {
 	n := u64(len(r.src))
 	at := r.pos
@@ -274,7 +274,7 @@ frame_open :: proc "contextless" (r: ^Records, lv: ^Path_Level, object: bool, de
 	return .Done
 }
 
-@(private)
+@(private = "file")
 frame_child :: #force_inline proc(r: ^Records, lv: ^Path_Level, object: bool, $S: Spec) -> (u64, build.Frame_Step) {
 	if lv.left == 0 {
 		return r.pos, .End
@@ -296,15 +296,10 @@ frame_child :: #force_inline proc(r: ^Records, lv: ^Path_Level, object: bool, $S
 	return at, .Done
 }
 
-@(private, cold)
-item_refused :: proc "contextless" (r: ^Records, res: hook.Walk_Result) -> build.Frame_Step {
-	return binary.item_refused(&r.records, &r.frame, res, &RULES, DETAILS)
-}
-
-@(private)
+@(private = "file")
 frame_key :: proc(r: ^Records, $S: Spec) -> (u64, build.Frame_Step) {
 	if r.steps == 0 {
-		return 0, item_refused(r, hook.walk_result(r.pos, hook.WALK_STEPS))
+		return 0, binary.item_refused(&r.records, &r.frame, hook.walk_result(r.pos, hook.WALK_STEPS), &RULES, DETAILS)
 	}
 	h: binary.Member_Key
 	regs: hook.Regs
@@ -314,7 +309,7 @@ frame_key :: proc(r: ^Records, $S: Spec) -> (u64, build.Frame_Step) {
 	w.depth = 2
 	res := run(&w, r.pos, 1, FLAG_OBJECT | 2, &regs, binary.member_key_hook)
 	if u8(res) != hook.WALK_STOPPED {
-		return 0, item_refused(r, res if u8(res) != 0 else fault(u64(res) >> 16, .Truncated))
+		return 0, binary.item_refused(&r.records, &r.frame, res if u8(res) != 0 else fault(u64(res) >> 16, .Truncated), &RULES, DETAILS)
 	}
 	end := u64(res) >> 16
 	r.key, r.took = h.key, w.tolerated

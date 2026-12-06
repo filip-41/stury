@@ -206,7 +206,7 @@ validate_single_pass :: #force_no_inline proc(src: []u8, $S: Spec, opts: Options
 	} else {
 		terr, eerr: runtime.Allocator_Error
 		heap_starts, terr = make([]u64, want, alloc)
-		if terr != nil {
+		if terr != nil || len(heap_starts) < want {
 			return false
 		}
 		heap_ends, eerr = runtime.mem_alloc_non_zeroed(want * size_of(Pass_End), align_of(Pass_End), alloc)

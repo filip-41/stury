@@ -37,7 +37,7 @@ writer_start :: proc(w: ^Writer, opts := Write_Options{}, sink := io.Writer{}, a
 }
 
 // The tags of one value `tag` is called for.
-@(private)
+@(private = "file")
 MAX_PENDING_TAGS :: 4
 
 // Tags the next value, which may be a key, with CBOR tag `number`. The tag is written with the value, and dropped when
@@ -53,7 +53,7 @@ tag :: proc(w: ^Writer, number: u64) -> Write_Error {
 }
 
 // String-tag adapter for `write.tokens_of` and `typed.marshal`: accepts decimal tag numbers and named date-time tags.
-@(private)
+@(private = "file")
 tag_text :: proc(w: ^Writer, name: string) -> Write_Error {
 	t, ok := text_tag_of(name)
 	if !ok {
@@ -108,9 +108,9 @@ token :: proc(w: ^Writer, kind: Token_Kind, text := "") -> Write_Error {
 		if !ok {
 			return write.Refused{index, .No_Spelling}
 		}
-		if number.kind == .Wide || number.kind == .Float && is_integer_text(text) {
+		if number.kind == .Wide || (number.kind == .Float && number.bits != 0x8000_0000_0000_0000 && is_integer_text(text)) {
 			digits := text[1:] if len(text) > 0 && text[0] == '-' else text
-			if !is_integer_text(text) || len(digits) == 0 || len(digits) > 4096 {
+			if !is_integer_text(text) || len(digits) > 4096 {
 				return write.Refused{index, .No_Spelling}
 			}
 			is_bignum = true

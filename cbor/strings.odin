@@ -7,7 +7,7 @@ import "stury:lib/core/tape"
 // The strings of an item: byte and text strings, whole or in chunks, and the UTF-8 of their text.
 
 // A string item read: where it ends, its span, spelling and fault.
-@(private)
+@(private = "file")
 Str :: struct {
 	end:      u64,
 	lo, n:    u64,
@@ -47,7 +47,7 @@ string_item :: proc "contextless" (src: []u8, i: u64, major: u8, tolerate: bool,
 				return
 			}
 			if major == 3 {
-				bad, tolerated := text_fault(src, pos + hl, arg, tolerate)
+				bad, tolerated := spell.text_fault(src, pos + hl, arg, tolerate)
 				if bad >= 0 {
 					s.fault = fault(pos + hl + u64(bad), .Bad_Char, .Invalid_Utf8)
 					return
@@ -82,7 +82,7 @@ string_item :: proc "contextless" (src: []u8, i: u64, major: u8, tolerate: bool,
 	}
 	s.lo, s.n, s.end, s.spelling = i + hl, arg, i + hl + arg, head_spelling(hl)
 	if major == 3 {
-		bad, lax := text_fault(src, s.lo, arg, tolerate)
+		bad, lax := spell.text_fault(src, s.lo, arg, tolerate)
 		if bad >= 0 {
 			s.fault = fault(i + hl + u64(bad), .Bad_Char, .Invalid_Utf8)
 		} else if lax {
@@ -105,17 +105,8 @@ one_chunk :: #force_no_inline proc "contextless" (src: []u8, i: u64, major: u8) 
 	if h >> 5 != major || arg > 23 || src[head + 1 + arg] != 0xff {
 		return 0
 	}
-	if major == 3 && !ascii_16(src, head + 1, arg) {
+	if major == 3 && !spell.ascii_16(src, head + 1, arg) {
 		return 0
 	}
 	return head + arg + 2
 }
-
-@(private)
-ascii_16 :: #force_inline proc "contextless" (src: []u8, q, n: u64) -> bool { return spell.ascii_16(src, q, n) }
-
-@(private)
-text_scan :: #force_inline proc "contextless" (src: []u8, q, n: u64, tolerate: bool) -> (int, bool) { return spell.text_scan(src, q, n, tolerate) }
-
-@(private)
-text_fault :: #force_inline proc "contextless" (src: []u8, q, n: u64, tolerate: bool) -> (int, bool) { return spell.text_fault(src, q, n, tolerate) }

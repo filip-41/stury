@@ -103,7 +103,7 @@ Raw :: typed.Raw
 Typed_Refusal :: typed.Typed_Refusal
 plan_destroy :: typed.plan_destroy
 
-@(private)
+@(private = "file")
 TAG :: "arrow"
 
 // Precompiles a typed plan for `T` reusing it across `unmarshal` and `marshal` calls.
@@ -263,7 +263,7 @@ marshal_to :: proc(
 	return err
 }
 
-@(private)
+@(private = "file")
 marshal_run :: proc(
 	sink: io.Writer,
 	value: rawptr,
@@ -273,8 +273,8 @@ marshal_run :: proc(
 	plan: ^Plan,
 	allocator: runtime.Allocator,
 ) -> (out: []u8, err: Write_Error) {
-	if spec > max(Spec) {
-		return nil, tape.Bad_Option{"spec"}
+	if cerr := ops_write.check_options(u8(spec), u8(max(Spec)), opts, {.Sort_Keys}); cerr != nil {
+		return nil, cerr
 	}
 	tt: ops_write.Token_Tape
 	if serr := ops_write.token_tape_start(&tt, false, 0, allocator); serr != nil {

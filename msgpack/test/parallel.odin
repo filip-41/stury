@@ -176,4 +176,35 @@ builds_on_long_texts_and_pools_agree :: proc(t: ^testing.T) {
 	msgpack.destroy(&dp)
 	testing.expect_value(t, ep, nil)
 	testing.expect(t, track_par.total_memory_allocated > 0 && track_par.total_memory_allocated * 10 < track_one.total_memory_allocated * 18)
+
+	// Single-pass parallel `validate` agrees with serial across valid, straddling-map, compact, depth-budget,
+	// tolerated invalid UTF-8, and fault-mutated >256 KiB payloads.
+	par_buf := make([dynamic]u8, context.temp_allocator)
+	N_OBJS :: 12_000
+	append(&par_buf, 0x81, 0xa4, 'l', 'o', 'g', 's', 0xdc, u8(N_OBJS >> 8), u8(N_OBJS & 0xff))
+	for i in 0 ..< N_OBJS {
+		append(&par_buf, 0x83, 0xa2, 'i', 'd', 0xcd, u8(i >> 8), u8(i & 0xff))
+		append(&par_buf, 0xa3, 'm', 's', 'g', 0xac, 'h', 'e', 'l', 'l', 'o', '-', 0xc3, 0xa9, '-', '0', '1', '2')
+		append(&par_buf, 0xa2, 't', 's', 0xd6, 0xff, 0x65, 0x53, 0xf1, u8(i & 0xff))
+	}
+	testing.expect(t, len(par_buf) > 256 * 1024)
+	for spec in msgpack.Spec {
+		serial_err := msgpack.validate(par_buf[:], spec)
+		par_err := msgpack.validate(par_buf[:], spec, {runner = &pool.runner})
+		testing.expect_value(t, par_err, serial_err)
+		// Depth limit exceeded (needs depth 3: root map -> logs array -> entry map) must match serial.
+		testing.expect_value(t, msgpack.validate(par_buf[:], spec, {budget = {depth = 2}, runner = &pool.runner}), msgpack.validate(par_buf[:], spec, {budget = {depth = 2}}))
+	}
+	// Mutate mid-payload UTF-8 byte -> rejected in strict mode, accepted with `.Invalid_Utf8` tolerance.
+	bad_utf8 := make([]u8, len(par_buf), context.temp_allocator)
+	copy(bad_utf8, par_buf[:])
+	mid := len(bad_utf8) / 2
+	for k := mid; k < len(bad_utf8) - 2; k += 1 {
+		if bad_utf8[k] == 0xc3 && bad_utf8[k + 1] == 0xa9 {
+			bad_utf8[k] = 0xff
+			break
+		}
+	}
+	testing.expect_value(t, msgpack.validate(bad_utf8, .Msgpack, {runner = &pool.runner}), msgpack.validate(bad_utf8, .Msgpack))
+	testing.expect_value(t, msgpack.validate(bad_utf8, .Msgpack, {tolerate = {.Invalid_Utf8}, runner = &pool.runner}), nil)
 }

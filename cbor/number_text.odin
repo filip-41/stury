@@ -8,23 +8,23 @@ import "stury:lib/core/tape"
 
 // The magnitude of a number being spelled, as limbs of nine decimal digits, least significant first, in a scratch that
 // holds `len(limbs)` of them.
-@(private)
+@(private = "file")
 Digits :: struct {
 	limbs: []u32,
 	n:     int,
 }
 
-@(private)
+@(private = "file")
 LIMB :: 1_000_000_000
 
 // The limbs that hold the largest magnitude a number spells: a bignum of `BIGNUM_BYTES_MAX` bytes times five to the
 // `EXPONENT_MAX`, under 23,300 digits.
-@(private)
+@(private = "file")
 LIMBS_MAX :: 2600
 
 // Sets `d` to `d * mul + add`, for `mul` of at most 32 bits and `add` below 2^63. Returns false when the limbs fill
 // `d.limbs`.
-@(private)
+@(private = "file")
 mul_add :: proc "contextless" (d: ^Digits, mul: u64, add: u64) -> bool #no_bounds_check {
 	carry := add
 	for k in 0 ..< d.n {
@@ -43,7 +43,7 @@ mul_add :: proc "contextless" (d: ^Digits, mul: u64, add: u64) -> bool #no_bound
 }
 
 // Sets `d` to `v`.
-@(private)
+@(private = "file")
 digits_set :: proc "contextless" (d: ^Digits, v: u64) -> bool {
 	d.n = 0
 	return mul_add(d, 1, v)
@@ -51,7 +51,7 @@ digits_set :: proc "contextless" (d: ^Digits, v: u64) -> bool {
 
 // The decimal digits of `d`, most significant first, after the byte of `buf` that holds the sign, which `negative`
 // writes. False when `buf` is too short.
-@(private)
+@(private = "file")
 digits_text :: proc "contextless" (d: ^Digits, buf: []u8, negative: bool) -> (s: string, ok: bool) #no_bounds_check {
 	if d.n == 0 {
 		if len(buf) < 2 {
@@ -118,12 +118,12 @@ integer_text :: proc "contextless" (span: []u8, buf: []u8) -> string {
 }
 
 // The magnitude of the integer item whose argument is the largest `u64`, as -2^64.
-@(private)
+@(private = "file")
 MAGNITUDE_2_64 :: "18446744073709551616"
 
 // The magnitude of the integer item at the start of `item`, or of the bignum tag 2 or 3 it starts with, into `d`, and
 // whether the value is negative. False when `d` is too short or a bignum's payload passes `BIGNUM_BYTES_MAX`.
-@(private)
+@(private = "file")
 mantissa_digits :: proc "contextless" (item: []u8, d: ^Digits) -> (negative, ok: bool) {
 	if item[0] >> 5 != 6 {
 		m, marg, _ := head_of(item)
@@ -142,7 +142,7 @@ mantissa_digits :: proc "contextless" (item: []u8, d: ^Digits) -> (negative, ok:
 
 // The magnitude of the payload of the byte string item that starts `span`, read as a big-endian number, into `d`, four
 // bytes to each pass over the limbs. False when `d` is too short or the payload passes `BIGNUM_BYTES_MAX`.
-@(private)
+@(private = "file")
 payload_digits :: proc "contextless" (span: []u8, d: ^Digits) -> bool {
 	r := string_run(span)
 	read := 0
@@ -170,7 +170,7 @@ payload_digits :: proc "contextless" (span: []u8, d: ^Digits) -> bool {
 }
 
 // The bytes of the payload of the byte string item that starts `span`, or `BIGNUM_BYTES_MAX + 1` for any more.
-@(private)
+@(private = "file")
 payload_size :: proc "contextless" (span: []u8) -> int {
 	r := string_run(span)
 	read := 0
@@ -219,7 +219,7 @@ number_text :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -> (s: st
 }
 
 // Whether the integer or bignum mantissa at `item` is identically zero (bounded by `BIGNUM_BYTES_MAX`).
-@(private)
+@(private = "file")
 mantissa_is_zero :: proc "contextless" (item: []u8) -> bool {
 	if item[0] >> 5 != 6 {
 		m, marg, _ := head_of(item)
@@ -296,7 +296,7 @@ number_room :: proc "contextless" (src: []u8, t: tape.Node) -> int {
 // The shortest text of the float whose item is `span` that reads back as its value as binary64, whatever its width, in
 // jq's layout: plain for a decimal point of 0.0001 to 10^15 past the digits and an exponent of two digits at least
 // otherwise, with `.0` on a value that is a whole number. A NaN and an infinity have no text, which is empty.
-@(private, cold)
+@(private = "file", cold)
 float_text :: proc "contextless" (span: []u8, buf: []u8) -> (string, bool) {
 	return spell.float64_text(transmute(f64)float_bits(span), buf)
 }

@@ -1,5 +1,6 @@
 package cbor
 
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 // The text of a scalar token as a format's readers read it: a text string's characters, the chunks of an indefinite
@@ -18,7 +19,7 @@ Text_Run :: struct {
 	given:    bool, // with `.Digits`, the digits were given
 }
 
-@(private)
+@(private = "file")
 Text_Mode :: enum u8 {
 	Bytes,
 	Lax, // the bytes, with each maximal subpart of an ill-formed sequence as U+FFFD
@@ -51,7 +52,7 @@ text_run :: proc "contextless" (src: []u8, t: tape.Token) -> (r: Text_Run) {
 }
 
 // Moves `r` to its next chunk with bytes left, false once there is none.
-@(private)
+@(private = "file")
 chunk_next :: proc "contextless" (r: ^Text_Run) -> bool {
 	for r.pos == r.end {
 		if r.next >= r.last {
@@ -85,7 +86,8 @@ text_next :: proc "contextless" (r: ^Text_Run) -> ([]u8, bool) #no_bounds_check 
 		if k == 0 {
 			return nil, false
 		}
-		return tape.base64_encode_group(group, k, r.scratch[:]), true
+		spell.base64_encode_tail(&r.scratch[0], &group[0], k)
+		return r.scratch[:4], true
 	case .Bytes:
 		if !chunk_next(r) {
 			return nil, false

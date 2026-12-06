@@ -35,7 +35,7 @@ unmarshal :: #force_inline proc(src: []u8, target: ^$T, spec := Spec.Cbor, read 
 	return unmarshal_type(src, target, T, spec, read, opts, allocator)
 }
 
-@(private)
+@(private = "file")
 unmarshal_type :: #force_inline proc(src: []u8, target: rawptr, T: typeid, spec: Spec, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> tape.Error {
 	hook.probe_stack(READ_STACK)
 	switch spec {
@@ -52,7 +52,7 @@ unmarshal_type :: #force_inline proc(src: []u8, target: rawptr, T: typeid, spec:
 }
 
 // A text in pieces is refused by the read, so only a step budget needs the lax walk.
-@(private)
+@(private = "file")
 unmarshal_spec :: #force_inline proc(src: []u8, target: rawptr, T: typeid, $S: Spec, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> tape.Error {
 	lax := opts.budget.steps != 0
 	if !lax && opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && len(src) >= tape.PARALLEL_FROM {

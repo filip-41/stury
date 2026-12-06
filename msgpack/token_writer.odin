@@ -146,7 +146,6 @@ writer_end :: proc(w: ^Writer) -> (item: []u8, err: Write_Error) {
 	}
 	doc := ops_write.token_tape_document(&w.tw.tokens) or_return
 	doc.format = as(Spec(w.tw.spec))
-	doc.flags += {.Dates}
 	mark_dates(&doc)
 	if w.tw.sink.procedure != nil {
 		_, err = write_to(w.tw.sink, &doc, Spec(w.tw.spec), w.tw.opts, w.tw.allocator)
@@ -222,26 +221,4 @@ parse_token_number :: proc "contextless" (text: string) -> (spell.Number, bool) 
 		}
 	}
 	return num, true
-}
-
-@(private)
-append_ext_head_bytes :: proc(dst: ^[dynamic]u8, ext_type: i8, n: u32) -> runtime.Allocator_Error {
-	buf: [6]u8 = ---
-	k := encode_ext_head(&buf[0], ext_type, n)
-	_, err := append(dst, ..buf[:k])
-	return err
-}
-
-@(private)
-put_compact_number_bytes :: proc(dst: ^[dynamic]u8, n: spell.Number) -> runtime.Allocator_Error {
-	buf: [9]u8 = ---
-	k: int
-	#partial switch n.kind {
-	case .Int:   k = encode_i64(&buf[0], i64(n.bits))
-	case .Uint:  k = encode_u64(&buf[0], n.bits)
-	case .Float: k = encode_float_bits(&buf[0], n.bits)
-	case:        return nil
-	}
-	_, err := append(dst, ..buf[:k])
-	return err
 }

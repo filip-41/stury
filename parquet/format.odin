@@ -42,7 +42,7 @@ Detail :: enum u8 {
 	Truncated               = 15,
 }
 
-@(rodata)
+@(private, rodata)
 RULES := tape.Rules{"parquet", {
 	{},
 	{"bad_magic", "Invalid Parquet PAR1 magic header or trailer"},
@@ -70,7 +70,7 @@ fault_at :: #force_inline proc "contextless" (at: u64, d: Detail) -> tape.Fault 
 
 CAPS :: tape.Caps{.Names_Ahead, .Binary}
 
-@(private)
+@(private = "file")
 ID :: tape.FORMAT_ID_PARQUET
 
 @(private, rodata)
@@ -148,11 +148,11 @@ number_value :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number #no
 
 @(private)
 text_decoded :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (s: string, ok: bool) #no_bounds_check {
+	if t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo {
+		return "", false
+	}
 	if t.kind == .Number {
 		if (t.spelling & tape.NUMBER_KIND) == NUM_TEXT {
-			if t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo {
-				return "", false
-			}
 			return string(src[t.lo:][:t.n]), true
 		}
 		n := number_value(src, t)
@@ -171,9 +171,6 @@ text_decoded :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape
 		case .Wide:
 			return "", false
 		}
-	}
-	if t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo {
-		return "", false
 	}
 	if t.spelling & tape.SPELLING_LAX != 0 {
 		pos := t.lo

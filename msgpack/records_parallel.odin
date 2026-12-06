@@ -27,7 +27,7 @@ is_arr_lead :: #force_inline proc "contextless" (b: u8) -> bool {
 	return (b >= 0x90 && b <= 0x9f) || b == 0xdc || b == 0xdd
 }
 
-@(private)
+@(private = "file")
 Concat_Chunk_Context :: struct {
 	src:       []u8,
 	opts:      Options,

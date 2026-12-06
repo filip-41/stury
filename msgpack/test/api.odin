@@ -131,3 +131,50 @@ msgpack_alone_tells_a_fault_from_an_answer :: proc(t: ^testing.T) {
 	option, is_option := refused.(msgpack.Bad_Option)
 	testing.expect(t, is_option && option.option == "dups")
 }
+
+@(test)
+find_slice_after_zero_len_ext_and_long_bin_key :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// Array of 10 elements (> FIND_WALK_IN = 8 so negative Slice replays):
+	// elements 0..7 = 0, element 8 = 0-length ext (c7 00 05), element 9 = {"x": 42}.
+	// `[Slice{-1}, Name("x")]` must resolve element 9 (42) even though element 8's empty payload ends at element 9's start;
+	// `[Slice{-2}, Name("x")]` hits element 8 first (`.Wrong_Kind` `.Bytes`).
+	arr := make([dynamic]u8, context.temp_allocator)
+	append(&arr, 0x9a) // fixarray of 10
+	for _ in 0 ..< 8 {
+		append(&arr, 0x00)
+	}
+	append(&arr, 0xc7, 0x00, 0x05) // 0-length ext type 5
+	append(&arr, 0x81, 0xa1, 'x', 42) // {"x": 42}
+	ans, err := msgpack.find(arr[:], []msgpack.Step{msgpack.Slice{lo = -1}, msgpack.Name("x")}, .Compact, {}, {}, context.temp_allocator)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, ans.outcome, msgpack.Presence.Found)
+	num, nok := msgpack.node_number(msgpack.as(.Compact), arr[:], msgpack.answer_node(ans))
+	testing.expect(t, nok && num.kind == .Int && num.bits == 42)
+
+	ans2, err2 := msgpack.find(arr[:], []msgpack.Step{msgpack.Slice{lo = -2}, msgpack.Name("x")}, .Compact, {}, {}, context.temp_allocator)
+	testing.expect_value(t, err2, nil)
+	testing.expect_value(t, ans2.outcome, msgpack.Presence.Wrong_Kind)
+	testing.expect_value(t, ans2.kind, msgpack.Kind.Bytes)
+
+	// Long binary map key (> 36 bytes) exercises multi-chunk base64 decoding in `text_next`.
+	raw_key: [50]u8
+	for i in 0 ..< len(raw_key) {
+		raw_key[i] = u8(i * 5 + 3)
+	}
+	mp := make([dynamic]u8, context.temp_allocator)
+	append(&mp, 0x81, 0xc4, u8(len(raw_key)))
+	append(&mp, ..raw_key[:])
+	append(&mp, 0x07)
+	doc, berr := msgpack.build(mp[:], .Compact, {}, context.temp_allocator)
+	testing.expect_value(t, berr, nil)
+	buf: [128]u8
+	ktxt, kok := msgpack.node_text(&doc, 1, buf[:])
+	testing.expect(t, kok && len(ktxt) == ((len(raw_key) + 2) / 3) * 4)
+	val, vp := msgpack.member({&doc, nil}, msgpack.ROOT, ktxt)
+	testing.expect_value(t, vp, msgpack.Presence.Found)
+	vn, vnok := msgpack.node_number(&doc, val)
+	testing.expect(t, vnok && vn.bits == 7)
+}

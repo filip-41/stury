@@ -2,9 +2,25 @@ package arrow
 
 import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/core/tape"
 
 // Minimal pure-Odin Flatbuffers reader and builder for Apache Arrow IPC (`Schema.fbs`, `Message.fbs`, `File.fbs`).
 // All reads are explicitly bounds-checked; zero `core:os`, zero `context.temp_allocator`.
+
+// Allocates a zeroed slice of `n` elements of `T` in `allocator`, treating a nil or short allocation
+// (e.g. `runtime.nil_allocator()`) as `.Out_Of_Memory`.
+@(private, require_results)
+alloc_slice :: proc($T: typeid, n: int, allocator: runtime.Allocator) -> ([]T, runtime.Allocator_Error) {
+	if n <= 0 {
+		return nil, nil
+	}
+	s, err := make([]T, n, allocator)
+	if err != nil || len(s) < n || raw_data(s) == nil {
+		delete(s, allocator)
+		return nil, err if err != nil else .Out_Of_Memory
+	}
+	return s, nil
+}
 
 @(private)
 Fb_Table :: struct {
@@ -15,7 +31,7 @@ Fb_Table :: struct {
 	object_len: u16,
 }
 
-@(private, require_results)
+@(private = "file", require_results)
 fb_u8 :: #force_inline proc "contextless" (buf: []u8, pos: u64) -> (u8, bool) #no_bounds_check {
 	if pos >= u64(len(buf)) {
 		return 0, false
@@ -23,13 +39,13 @@ fb_u8 :: #force_inline proc "contextless" (buf: []u8, pos: u64) -> (u8, bool) #n
 	return buf[pos], true
 }
 
-@(private, require_results)
+@(private = "file", require_results)
 fb_i8 :: #force_inline proc "contextless" (buf: []u8, pos: u64) -> (i8, bool) {
 	v, ok := fb_u8(buf, pos)
 	return i8(v), ok
 }
 
-@(private, require_results)
+@(private = "file", require_results)
 fb_u16 :: #force_inline proc "contextless" (buf: []u8, pos: u64) -> (u16, bool) #no_bounds_check {
 	if pos > u64(len(buf)) || u64(len(buf)) - pos < 2 {
 		return 0, false
@@ -37,7 +53,7 @@ fb_u16 :: #force_inline proc "contextless" (buf: []u8, pos: u64) -> (u16, bool) 
 	return u16(intrinsics.unaligned_load((^u16le)(raw_data(buf)[pos:]))), true
 }
 
-@(private, require_results)
+@(private = "file", require_results)
 fb_i16 :: #force_inline proc "contextless" (buf: []u8, pos: u64) -> (i16, bool) {
 	v, ok := fb_u16(buf, pos)
 	return i16(v), ok
@@ -73,7 +89,7 @@ fb_root :: proc "contextless" (buf: []u8) -> (t: Fb_Table, ok: bool) {
 }
 
 // Opens a Flatbuffers table at byte offset `pos` in `buf`.
-@(private, require_results)
+@(private = "file", require_results)
 fb_table :: proc "contextless" (buf: []u8, pos: u64) -> (t: Fb_Table, ok: bool) {
 	soff := fb_i32(buf, pos) or_return
 	vt_i := i64(pos) - i64(soff)
@@ -96,9 +112,10 @@ Fb_Field_State :: enum u8 {
 	Corrupt,
 }
 
-// Returns the absolute byte offset in `t.buf` of field `slot` (0-based), plus whether it is absent, present, or corrupt.
+// Returns the absolute byte offset in `t.buf` of field `slot` (0-based) with at least `min_size` bytes
+// inside `t.object_len` (and past the 4-byte vtable soffset), plus absent/present/corrupt status.
 @(private, require_results)
-fb_field_pos :: proc "contextless" (t: Fb_Table, slot: u16) -> (u64, Fb_Field_State) {
+fb_field_pos :: proc "contextless" (t: Fb_Table, slot: u16, min_size: u16 = 1) -> (u64, Fb_Field_State) {
 	vt_off := u64(4) + u64(slot) * 2
 	if vt_off + 2 > u64(t.vtable_len) {
 		return 0, .Absent
@@ -110,7 +127,7 @@ fb_field_pos :: proc "contextless" (t: Fb_Table, slot: u16) -> (u64, Fb_Field_St
 	if foff == 0 {
 		return 0, .Absent
 	}
-	if foff >= t.object_len {
+	if foff < 4 || u64(foff) + u64(min_size) > u64(t.object_len) {
 		return 0, .Corrupt
 	}
 	return t.pos + u64(foff), .Present
@@ -118,7 +135,7 @@ fb_field_pos :: proc "contextless" (t: Fb_Table, slot: u16) -> (u64, Fb_Field_St
 
 @(private, require_results)
 fb_field_bool :: proc "contextless" (t: Fb_Table, slot: u16, def := false) -> bool {
-	p, st := fb_field_pos(t, slot)
+	p, st := fb_field_pos(t, slot, 1)
 	if st != .Present {
 		return def
 	}
@@ -128,7 +145,7 @@ fb_field_bool :: proc "contextless" (t: Fb_Table, slot: u16, def := false) -> bo
 
 @(private, require_results)
 fb_field_u8 :: proc "contextless" (t: Fb_Table, slot: u16, def := u8(0)) -> u8 {
-	p, st := fb_field_pos(t, slot)
+	p, st := fb_field_pos(t, slot, 1)
 	if st != .Present {
 		return def
 	}
@@ -138,7 +155,7 @@ fb_field_u8 :: proc "contextless" (t: Fb_Table, slot: u16, def := u8(0)) -> u8 {
 
 @(private, require_results)
 fb_field_i8 :: proc "contextless" (t: Fb_Table, slot: u16, def := i8(0)) -> i8 {
-	p, st := fb_field_pos(t, slot)
+	p, st := fb_field_pos(t, slot, 1)
 	if st != .Present {
 		return def
 	}
@@ -148,7 +165,7 @@ fb_field_i8 :: proc "contextless" (t: Fb_Table, slot: u16, def := i8(0)) -> i8 {
 
 @(private, require_results)
 fb_field_i16 :: proc "contextless" (t: Fb_Table, slot: u16, def := i16(0)) -> i16 {
-	p, st := fb_field_pos(t, slot)
+	p, st := fb_field_pos(t, slot, 2)
 	if st != .Present {
 		return def
 	}
@@ -158,7 +175,7 @@ fb_field_i16 :: proc "contextless" (t: Fb_Table, slot: u16, def := i16(0)) -> i1
 
 @(private, require_results)
 fb_field_i32 :: proc "contextless" (t: Fb_Table, slot: u16, def := i32(0)) -> i32 {
-	p, st := fb_field_pos(t, slot)
+	p, st := fb_field_pos(t, slot, 4)
 	if st != .Present {
 		return def
 	}
@@ -168,7 +185,7 @@ fb_field_i32 :: proc "contextless" (t: Fb_Table, slot: u16, def := i32(0)) -> i3
 
 @(private, require_results)
 fb_field_i64 :: proc "contextless" (t: Fb_Table, slot: u16, def := i64(0)) -> i64 {
-	p, st := fb_field_pos(t, slot)
+	p, st := fb_field_pos(t, slot, 8)
 	if st != .Present {
 		return def
 	}
@@ -179,7 +196,7 @@ fb_field_i64 :: proc "contextless" (t: Fb_Table, slot: u16, def := i64(0)) -> i6
 // Follows a UOffset field `slot` to a child table.
 @(private, require_results)
 fb_field_table :: proc "contextless" (t: Fb_Table, slot: u16) -> (out: Fb_Table, state: Fb_Field_State) {
-	p, st := fb_field_pos(t, slot)
+	p, st := fb_field_pos(t, slot, 4)
 	if st != .Present {
 		return {}, st
 	}
@@ -197,7 +214,7 @@ fb_field_table :: proc "contextless" (t: Fb_Table, slot: u16) -> (out: Fb_Table,
 // Reads a Flatbuffers string at `slot`, returning its byte offset in `t.buf`, its length, and its string slice.
 @(private, require_results)
 fb_field_string :: proc "contextless" (t: Fb_Table, slot: u16) -> (lo: u64, n: u32, s: string, state: Fb_Field_State) #no_bounds_check {
-	p, st := fb_field_pos(t, slot)
+	p, st := fb_field_pos(t, slot, 4)
 	if st != .Present {
 		return 0, 0, "", st
 	}
@@ -220,7 +237,7 @@ fb_field_string :: proc "contextless" (t: Fb_Table, slot: u16) -> (lo: u64, n: u
 // Reads a Flatbuffers vector header at `slot`, returning element data start offset and element count.
 @(private, require_results)
 fb_field_vector :: proc "contextless" (t: Fb_Table, slot: u16) -> (data_pos: u64, count: u32, state: Fb_Field_State) {
-	p, st := fb_field_pos(t, slot)
+	p, st := fb_field_pos(t, slot, 4)
 	if st != .Present {
 		return 0, 0, st
 	}
@@ -266,7 +283,7 @@ Fb_Builder :: struct {
 @(private)
 fbb_init :: proc(b: ^Fb_Builder, cap_hint: int, allocator: runtime.Allocator) -> runtime.Allocator_Error {
 	n := max(cap_hint, 256)
-	raw, err := runtime.mem_alloc(n, 8, allocator)
+	raw, err := tape.alloc_exact(n, 8, allocator)
 	if err != nil {
 		return err
 	}
@@ -306,14 +323,19 @@ fbb_bytes :: #force_inline proc "contextless" (b: ^Fb_Builder) -> []u8 #no_bound
 	return b.buf[b.head:]
 }
 
-@(private)
+@(private = "file")
 fbb_grow :: proc(b: ^Fb_Builder, need: int) {
 	if b.err != nil {
 		return
 	}
 	used := len(b.buf) - b.head
-	new_cap := max(len(b.buf) * 2, used + need + 64)
-	raw, err := runtime.mem_alloc(new_cap, 8, b.allocator)
+	if need > max(int) - used - 64 {
+		b.err = .Out_Of_Memory
+		return
+	}
+	doubled := len(b.buf) * 2 if len(b.buf) <= max(int) / 2 else max(int)
+	new_cap := max(doubled, used + need + 64)
+	raw, err := tape.alloc_exact(new_cap, 8, b.allocator)
 	if err != nil {
 		b.err = err
 		return
@@ -327,9 +349,12 @@ fbb_grow :: proc(b: ^Fb_Builder, need: int) {
 	b.head = new_head
 }
 
-// Ensures room for `size` bytes followed by `additional` bytes, aligned to `align`.
+// Ensures room for `additional` bytes preceded by alignment padding to `align`.
 @(private)
 fbb_prep :: proc(b: ^Fb_Builder, align, additional: int) {
+	if b.err != nil {
+		return
+	}
 	if align > b.min_align {
 		b.min_align = align
 	}
@@ -348,7 +373,7 @@ fbb_prep :: proc(b: ^Fb_Builder, align, additional: int) {
 	}
 }
 
-@(private)
+@(private = "file")
 fbb_put_u8 :: proc(b: ^Fb_Builder, v: u8) {
 	fbb_prep(b, 1, 1)
 	if b.err != nil { return }
@@ -356,7 +381,7 @@ fbb_put_u8 :: proc(b: ^Fb_Builder, v: u8) {
 	b.buf[b.head] = v
 }
 
-@(private)
+@(private = "file")
 fbb_put_u16 :: proc(b: ^Fb_Builder, v: u16) {
 	fbb_prep(b, 2, 2)
 	if b.err != nil { return }
@@ -364,7 +389,7 @@ fbb_put_u16 :: proc(b: ^Fb_Builder, v: u16) {
 	intrinsics.unaligned_store((^u16le)(&b.buf[b.head]), u16le(v))
 }
 
-@(private)
+@(private = "file")
 fbb_put_i16 :: proc(b: ^Fb_Builder, v: i16) {
 	fbb_put_u16(b, u16(v))
 }
@@ -390,7 +415,7 @@ fbb_put_i64 :: proc(b: ^Fb_Builder, v: i64) {
 	intrinsics.unaligned_store((^i64le)(&b.buf[b.head]), i64le(v))
 }
 
-@(private)
+@(private = "file")
 fbb_put_uoffset :: proc(b: ^Fb_Builder, target: Fb_Offset) {
 	fbb_prep(b, 4, 4)
 	if b.err != nil { return }
