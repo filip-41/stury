@@ -9,7 +9,7 @@ import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/schema/schema"
 
-// ---- `stury check` ----
+// Parallel check execution (`stury check`).
 
 @(private)
 CHECK_PARALLEL_MIN_BYTES :: 64 * 1024
@@ -65,7 +65,7 @@ check_lines_parallel :: proc(
 	lalloc := locked_allocator_of(&guard, alloc)
 	defer if !skip_release { locked_allocator_destroy(&guard) }
 	// When `ci_rep != nil && o.budget.memory > 0`, `ci_rep.alloc` is already the caller's thread-safe
-	// budgeted allocator — reuse it so parallel chunks share ONE `--max-memory` cap instead of 2x.
+	// budgeted allocator; reuse it so parallel chunks share one `--max-memory` cap instead of 2x.
 	own_bguard := o.budget.memory > 0 && ci_rep == nil
 	bguard: Locked_Allocator
 	balloc := ci_rep.alloc if (ci_rep != nil && o.budget.memory > 0) else (locked_allocator_of(&bguard, alloc, o.budget.memory) if own_bguard else lalloc)

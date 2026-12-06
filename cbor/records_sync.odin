@@ -25,7 +25,7 @@ is_cbor_container :: #force_inline proc "contextless" (b: u8, $S: Spec) -> bool 
 }
 
 // Header-only single-item skipper for `.Concatenated` boundary synchronization and record counting, bounded by `lim`.
-// Returns `(end, true)` only when a complete top-level item starting at `pos` closes cleanly within `src[:lim]`.
+// Returns `(end, true)` only when a complete top-level item starting at `pos` closes within `src[:lim]`.
 @(private = "file")
 skip_one_item :: proc "contextless" (src: []u8, pos, lim: u64, $S: Spec) -> (u64, bool) #no_bounds_check {
 	STRICT :: S != .Cbor

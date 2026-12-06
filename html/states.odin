@@ -1,7 +1,7 @@
 package html
 
 // The tokenizer's states (HTML5 §13.2.5): hot loops share `#force_inline` templates inside thin `#force_no_inline`
-// state wrappers (preserving identical `#must_tail` signatures and zero-overhead codegen); cold multi-state chains
+// state wrappers to keep `#must_tail` signatures identical; cold multi-state chains
 // (script-escaped, comments, doctypes, CDATA, PIs) run iteratively and `#must_tail` back to hot states.
 
 @(private, enable_target_feature = STATE_FEATURES)

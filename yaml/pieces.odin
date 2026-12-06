@@ -11,7 +11,7 @@ import "stury:lib/ops/build"
 // In multi-document YAML streams (separated by column-0 `...` / `---` document boundaries outside quotes and block
 // scalars), completed documents are validated/processed and released immediately as windows arrive (`p.keep` advances
 // past each sealed document), keeping only the currently open document buffered so memory stays bounded while results,
-// faults, budgets, and partial trees agree identically with whole-text reads.
+// faults, budgets, and partial trees match whole-text reads.
 
 @(private)
 Piece :: struct {
@@ -34,8 +34,8 @@ last_line_start_in :: proc "contextless" (text: []u8, lo, to: u64) -> u64 #no_bo
 	return lo
 }
 
-// Fast O(new bytes) scan checking whether `text[max(doc_lo, scan_from):to]` contains a candidate column-0 `...` line
-// (terminated by `\n`) or a `---` + whitespace/break marker strictly past `doc_lo`.
+// Checks whether `text[max(doc_lo, scan_from):to]` contains a candidate column-0 `...` line
+// (terminated by `\n`) or a `---` + whitespace/break marker past `doc_lo`.
 @(private = "file")
 has_doc_boundary :: proc "contextless" (text: []u8, doc_lo, scan_from, to: u64) -> bool #no_bounds_check {
 	if to <= doc_lo + 3 { return false }
@@ -59,8 +59,8 @@ has_doc_boundary :: proc "contextless" (text: []u8, doc_lo, scan_from, to: u64) 
 	return false
 }
 
-// Advances `pos` past complete, valid ASCII blank, `# comment`, or `...` lines in a single-document tail so trailing
-// comments/markers across many windows stay O(1) memory while preserving exact UTF-8/control-char fault parity.
+// Advances `pos` past complete ASCII blank, `# comment`, or `...` lines in a single-document tail so trailing
+// comments and markers across windows stay O(1) memory while keeping UTF-8 and control-char fault behavior.
 @(private = "file")
 skip_tail_safe :: proc "contextless" (text: []u8, pos, to: u64) -> u64 #no_bounds_check {
 	cur := pos
@@ -70,7 +70,7 @@ skip_tail_safe :: proc "contextless" (text: []u8, pos, to: u64) -> u64 #no_bound
 		line_end := cur + u64(nl)
 		end := line_end
 		if end > cur && text[end - 1] == '\r' { end -= 1 }
-		// Reject lone CR or non-ASCII/control bytes so the real parser validates them identically.
+		// Reject lone CR or non-ASCII/control bytes so the parser validates them.
 		ok := true
 		for p := cur; p < end; p += 1 {
 			c := text[p]

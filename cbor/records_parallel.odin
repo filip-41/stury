@@ -7,7 +7,7 @@ import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 
 // Parallel speculative execution for `.Concatenated` CBOR sequences (RFC 8742) across `Options.runner`.
-// Guarantees identical records, errors, order, `Records.index`, `Records.pos`, and `Budget` behavior to serial runs.
+// Matches serial records, errors, order, `Records.index`, `Records.pos`, and `Budget` behavior.
 
 @(private = "file")
 CONCAT_VALIDATE_CHUNKS_PER_WORKER :: 6

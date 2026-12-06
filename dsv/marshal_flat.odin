@@ -50,8 +50,8 @@ when !kernel.NO_SIMD {
 	}
 }
 
-// Copies clean ASCII `s` (`1 <= len(s) <= MAX_LEN`) directly at `p` using 16-byte SIMD chunks; returns bytes written
-// (> 0) or 0 to delegate. Caller guarantees `>= max(len(s), 16)` writable bytes at `p`.
+// Copies clean ASCII `s` (`1 <= len(s) <= MAX_LEN`) at `p` using 16-byte SIMD chunks (needs `>= max(len(s), 16)`
+// writable bytes); returns bytes written or 0 to delegate.
 @(private = "file")
 put_dsv_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string, $MODE: Inline_Mode, $MAX_LEN: int) -> int #no_bounds_check {
 	when MODE == .None {

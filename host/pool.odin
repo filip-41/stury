@@ -16,7 +16,7 @@ CACHE_LINE :: 128 when ODIN_ARCH == .arm64 else 64
 //	- Helpers spin briefly after a call, when the calls come close together, then sleep.
 //	- The caller owns the pool. The first call starts the threads, so a pool that runs no call starts none, and
 //	  `pool_destroy` joins them. The pool must not move between `pool_init` and `pool_destroy`; if another call
-//	  arrives while one is already active (nested or concurrent), it falls back cleanly to running serially on the
+//	  arrives while one is already active (nested or concurrent), it falls back to running serially on the
 //	  calling thread without touching pool state.
 Pool :: struct {
 	runner:       tape.Runner,

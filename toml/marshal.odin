@@ -13,9 +13,9 @@ import "stury:lib/ops/write"
 
 // Direct TOML marshaler: writes structs of scalars, inline scalar arrays, sub-structs, and non-empty arrays-of-tables
 // directly into the output buffer via `typed.marshal_direct` with pre-encoded `\nkey = ` prefixes and single-pass SIMD
-// string emission. Struct-plan prep lives in `marshal_prep.odin` and public entrypoints in `typed.odin`.
+// string emission.
 
-// Guaranteed free bytes ahead of `p` when `uintptr(p) <= uintptr(limit)`.
+// Free bytes ahead of `p` when `uintptr(p) <= uintptr(limit)`.
 // Covers pre-encoded key (`\n` + <= 248 B + ` = ` = 252 B) + inline string value (2 + 192 B = 194 B) + 16 B pad = 462 B <= 512 B.
 @(private)
 TOML_SLOP :: 512
@@ -256,7 +256,7 @@ toml_put_section_key :: #force_no_inline proc(ft: ^Fast_Toml, buf, p, limit: [^]
 	node := &ft.nodes[ft.node_stack[depth]]
 	sec := &ft.secs[node.sec_lo + (idx - node.inline_count)]
 	if sec.is_aot {
-		// Ensure `open_container`'s 1-byte `'['` cannot trigger `grow` (or flush to a sink) before `put_sep` rewinds it.
+		// Keep `open_container`'s 1-byte `'['` from triggering `grow` or flushing to a sink before `put_sep` rewinds it.
 		if uintptr(p) >= uintptr(limit) {
 			buf, p, limit = toml_grow(ft, buf, p, TOML_SLOP + 16, TOML_SLOP)
 		}
@@ -334,7 +334,7 @@ toml_put_slow_inline_key :: #force_no_inline proc(ft: ^Fast_Toml, buf, p, limit:
 	return buf, p[3:], limit, true
 }
 
-// Invariant: caller guarantees >= 2 writable bytes at `p`.
+// Caller provides >= 2 writable bytes at `p`.
 @(private = "file")
 toml_open_container :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> ([^]u8, u32) #no_bounds_check {
 	_ = count
@@ -354,7 +354,7 @@ toml_put_null :: #force_inline proc "contextless" (p: [^]u8) -> [^]u8 {
 	return p
 }
 
-// Invariant: caller guarantees >= 32 writable bytes at `p`.
+// Caller provides >= 32 writable bytes at `p`.
 @(private = "file")
 toml_put_f64 :: #force_inline proc "contextless" (p: [^]u8, f: f64) -> ([^]u8, bool) #no_bounds_check {
 	if n, ok := spell.put_f64(p, f); ok {
@@ -377,7 +377,7 @@ toml_put_nonfinite :: #force_no_inline proc "contextless" (p: [^]u8, f: f64) -> 
 	return p[3:]
 }
 
-// Invariant: caller guarantees >= 64 writable bytes at `p`.
+// Caller provides >= 64 writable bytes at `p`.
 @(private = "file")
 toml_put_rare :: #force_inline proc "contextless" (p: [^]u8, s: typed.Direct_Scalar) -> ([^]u8, bool) #no_bounds_check {
 	#partial switch s.kind {
@@ -402,7 +402,7 @@ toml_put_rare :: #force_inline proc "contextless" (p: [^]u8, s: typed.Direct_Sca
 }
 
 // Writes a clean printable-ASCII TOML basic string (`<= TOML_INLINE_STR_MAX` B) directly into `p` in one pass
-// (caller guarantees `>= 2 + TOML_INLINE_STR_MAX + 16` writable bytes). Returns bytes written (`n + 2`) or `0` to delegate.
+// (caller provides `>= 2 + TOML_INLINE_STR_MAX + 16` writable bytes). Returns bytes written (`n + 2`) or `0` to delegate.
 @(private = "file", require_results)
 toml_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string) -> int #no_bounds_check {
 	n := len(s)

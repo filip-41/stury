@@ -1,6 +1,5 @@
 // Compiles SQL `CREATE TABLE` DDL into a `stury:lib/schema/rules.Description`, keeping table metadata
 // (primary key, unique column groups, foreign keys, uncompiled cross-column checks).
-// Zero `core:os`, zero `core:mem/virtual`, zero `context.temp_allocator`, WASM-clean, OOM-safe.
 package ddl
 
 import "base:runtime"

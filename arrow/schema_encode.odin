@@ -147,7 +147,7 @@ encode_record_batch_message :: proc(
 	comp_off: Fb_Offset
 	if compression == .LZ4_Frame {
 		fbb_start_table(b, 2)
-		// codec = 0 (LZ4_FRAME, default 0), method = 0 (BUFFER, default 0) -> empty table marks LZ4_FRAME present!
+		// codec = 0 (LZ4_FRAME, default 0), method = 0 (BUFFER, default 0): empty table marks LZ4_FRAME present.
 		comp_off = fbb_end_table(b)
 	} else if compression == .Zstd {
 		fbb_start_table(b, 2)

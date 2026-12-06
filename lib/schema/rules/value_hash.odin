@@ -1,4 +1,4 @@
-// Canonical value hashing and container collection for `rules.Value`.
+// Value hashing and container collection for `rules.Value`.
 package rules
 
 import "base:runtime"
@@ -273,7 +273,7 @@ hash_scalar :: proc(v: Value, k: Value_Kind, buf: []u8, scratch: runtime.Allocat
 	return 0, nil
 }
 
-// Computes a canonical hash consistent with `value_equal`: `value_equal(a, b) => value_hash(a) == value_hash(b)`.
+// Computes a hash consistent with `value_equal`: `value_equal(a, b) => value_hash(a) == value_hash(b)`.
 // `dups == .Default` honors each `Node_Ref` document's `format.dups` (`.Group`/`.First`, else `.Last`).
 @(require_results)
 value_hash :: proc(v: Value, dups := tape.Duplicates.Default, scratch := context.allocator) -> (hash: u64, err: runtime.Allocator_Error) {

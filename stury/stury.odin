@@ -22,7 +22,6 @@ import xsd_pkg "stury:lib/schema/xsd"
 // - Facts belong to the document, not its format: `doc_facts`, `comments`, `attributes`, and `namespace` inspect any document.
 // - Per-spec dead-stripping works via direct format packages (e.g. `json.build`, `cbor.unmarshal`), whereas `stury.*`
 //   routes dynamically through the `engine` registry across all registered formats.
-// - Zero global mutable state, zero `core:os`, zero `core:mem/virtual`, zero `context.temp_allocator`, WASM-clean.
 
 // Core document, overlay, and error types.
 Document :: tape.Document
@@ -383,7 +382,7 @@ destroy_attributes_impl :: proc(attrs: []Attribute, allocator := context.allocat
 }
 
 // Selects markup elements matching CSS `selector` below `from` (default `ROOT`) in `doc`.
-// Returns `ok = false` cleanly when `doc` is nil, does not support CSS selection (non-markup format),
+// Returns `ok = false` when `doc` is nil, does not support CSS selection (non-markup format),
 // is partial, or `selector` fails to compile. Caller frees `hits` with `destroy(&hits)` when `ok` is true.
 @(require_results)
 css :: proc(

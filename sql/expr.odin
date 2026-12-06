@@ -7,8 +7,6 @@ import "stury:lib/query"
 
 // Core expression evaluator: `Eval_Ctx`, step/cancel budget, 3-valued Kleene logic (`eval_predicate`),
 // `eval_expr` dispatch, and binary operators (`eval_binary`).
-// Paths & embeds live in `expr_path.odin`; comparisons live in `expr_compare.odin`;
-// IN/BETWEEN/LIKE/CASE/CAST live in `expr_ops.odin`; scalar functions live in `funcs*.odin`.
 
 Run_End :: enum u8 {
 	Done,     // completed normally

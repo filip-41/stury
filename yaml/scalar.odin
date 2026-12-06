@@ -4,7 +4,7 @@ import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 // YAML scalar lexers: plain, single-quoted, double-quoted, and block (`|`, `>`).
-// Quoted scalars compute zero-copy `SPELLING_DECODE` / `SPELLING_ASCII` precisely so single-line strings without escapes
+// Quoted scalars set `SPELLING_DECODE` and `SPELLING_ASCII` so single-line strings without escapes
 // or folded breaks need no decoding.
 
 // Reads exactly `digits` hexadecimal characters from `s[at:]`, returning the codepoint and `true` iff all digits are valid.

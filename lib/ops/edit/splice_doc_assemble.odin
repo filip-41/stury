@@ -197,7 +197,7 @@ shift_node_offsets :: proc "contextless" (nodes: []tape.Node, prev_metas: []Spli
 	}
 }
 
-// Caller invariant: `metas` is sorted ascending by `old_start`/`new_start`, every splice stays strictly within
+// Caller invariant: `metas` is sorted ascending by `old_start`/`new_start`, every splice stays within
 // `new_nodes`, and every container `nd.n` in `new_nodes` bounds a well-formed subtree.
 @(private = "file")
 patch_ancestor_counts :: proc "contextless" (new_nodes: []tape.Node, metas: []Splice_Meta) #no_bounds_check {

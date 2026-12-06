@@ -10,7 +10,7 @@ import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/schema/schema"
 
-// ---- Glob & Rule Matching Helpers ----
+// Glob and rule matching helpers.
 
 @(private = "file")
 cfg_glob_matches_path :: proc(g: Glob, rel: string, outside_explicit: bool) -> bool {
@@ -91,7 +91,7 @@ config_rule_format_for_rel :: proc(cfg: ^Project_Config, rel_from_root: string) 
 	return sp, fr, ok
 }
 
-// ---- Invocation-Level Config Application ----
+// ---- Invocation-level config application
 
 // Applies invocation-wide `[defaults]`, `[files]`, `[check]`, `[fmt]` settings onto `o`
 // for any option not explicitly set via CLI flags (`o.cli_set`).
@@ -183,7 +183,7 @@ apply_config_to_options :: proc(o: ^Options, cfg: ^Project_Config) {
 		}
 	}
 
-	// [fmt] — applies to `fmt` and newly inserted values in `edit`, never plain `run` queries.
+	// [fmt]: applies to `fmt` and newly inserted values in `edit`, never plain `run` queries.
 	if is_fmt || is_edit {
 		fm := &cfg.fmt
 		cli_layout := (o.cli_set & {.Indent, .Tab, .Compact}) != {}
@@ -215,7 +215,7 @@ apply_config_to_options :: proc(o: ^Options, cfg: ^Project_Config) {
 	}
 }
 
-// ---- Per-File Policy Resolution (CLI > matching [[rules]] > section defaults > built-in defaults) ----
+// ---- Per-file policy resolution (CLI > matching [[rules]] > section defaults > built-in defaults)
 
 @(private = "file")
 append_unique_str :: proc(list: ^[dynamic]string, val: string) {
@@ -392,7 +392,7 @@ options_with_policy :: proc(o: ^Options, fp: ^File_Policy) -> Options {
 	return eff
 }
 
-// ---- Lazy Multi-Schema Cache ----
+// ---- Lazy multi-schema cache
 
 @(private = "file")
 Schema_Cache_Key :: struct {
@@ -487,7 +487,7 @@ schema_cache_get :: proc(
 	return compiled, true
 }
 
-// ---- `base_dir` Resolution (CLI `--baseline-root` > `config_dir` > `baseline_root_dir`) ----
+// ---- `base_dir` resolution (CLI `--baseline-root` > `config_dir` > `baseline_root_dir`)
 
 @(private)
 resolve_report_base_dir :: proc(

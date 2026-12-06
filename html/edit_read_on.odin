@@ -143,8 +143,6 @@ end_tag_matches_key :: proc "contextless" (doc: ^tape.Document, k: tape.Token, a
 	return false
 }
 
-// ---------- Read-on detection and two-pass trimming / excision ----------
-
 @(private)
 Read_On_Edit :: struct {
 	node:       ^edit.Edit_Node,

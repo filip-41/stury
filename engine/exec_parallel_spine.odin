@@ -7,7 +7,7 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
-// Hint 1 (`.Spine_Parallel`) execution: per-element array splitting across worker threads
+// `.Spine_Parallel` execution: per-element array splitting across worker threads
 // for `.Stream`, `.Collect`, `.Reduce`, and `.Length`.
 
 @(private)
@@ -80,8 +80,8 @@ finish_spine_gather :: proc(dec: ^Decision, src: []u8, item_outputs: [][]u8, cb:
 	res.err = cerr
 }
 
-// Hint 1: `.Spine_Parallel` splits array elements reached by `prefix` across `opts.runner`,
-// preserving strict element order cleanly (`.Stream`, `.Collect`, `.Reduce`, `.Length`).
+// Splits array elements reached by `prefix` across `opts.runner` in element order
+// (`.Stream`, `.Collect`, `.Reduce`, `.Length`).
 @(private)
 exec_spine_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec_Options) -> Exec_Result {
 	if plan == nil {

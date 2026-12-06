@@ -161,7 +161,7 @@ val_carry_safe :: proc(src: []u8, st: ^Pass($S, false, true), sm: ^Pass(S, true,
 }
 
 // Single-pass speculative parallel validator: validates all chunks in one pass (including UTF-8, floats, shortest
-// heads, tags, and inner map keys) and returns `true` only when every chunk reconciles cleanly to a valid whole item.
+// heads, tags, and inner map keys) and returns `true` only when every chunk reconciles to a valid whole item.
 // Any fault, depth-limit hit, or unverified map/tag seam returns `false` so the caller runs exact fault reporting.
 @(private = "file")
 validate_single_pass :: #force_no_inline proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocator) -> bool {

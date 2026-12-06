@@ -116,7 +116,7 @@ emit_levels_grow :: #force_no_inline proc(
 	return true
 }
 
-// Delivers `tok` to `h`'s inner keep hook after ensuring its room capacity; returns `(action, no_memory)`.
+// Delivers `tok` to `h`'s inner keep hook after growing its room if needed; returns `(action, no_memory)`.
 @(private)
 keeps_deliver :: #force_inline proc(
 	h: ^$H,

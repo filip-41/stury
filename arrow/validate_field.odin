@@ -6,9 +6,8 @@ import "stury:lib/base/kernel"
 import "stury:lib/base/zstd"
 import "stury:lib/core/tape"
 
-// Unified Arrow IPC field validation shared across `validate`, `build`, `scan`, `find`, and `records`:
-// validates depth, validity bitmap lengths, `null_count`, fixed widths, monotonic in-bounds offsets,
-// UTF-8 validity across valid cells, temporal/decimal cell formatting, and `.Refuse` Map duplicate keys.
+// Arrow IPC field validation: depth, validity bitmaps, `null_count`, fixed widths,
+// monotonic in-bounds offsets, UTF-8 validity, temporal/decimal formatting, and `.Refuse` Map duplicate keys.
 
 @(private, require_results)
 batch_buf_src_off :: #force_inline proc "contextless" (bd: ^Batch_Data, bi: int) -> u64 {
@@ -30,8 +29,7 @@ batch_utf8_src_off :: #force_inline proc "contextless" (bd: ^Batch_Data, data_bi
 	return base + elem_lo if bd.compression == .None else base
 }
 
-// Validates one top-level or nested column directly from `src` and `rb`, delegating to the same
-// `validate_prepared_field` + `validate_field_format` pipeline used by `build` so verdicts and fault offsets match.
+// Validates one column directly from `src` and `rb`, using the same checks as `build`.
 @(private, require_results)
 validate_field_data :: proc(
 	src: []u8,
@@ -258,7 +256,6 @@ validate_map_no_dup_keys_prepared :: proc(
 	return nil
 }
 
-// Unified field validator shared by `validate`, `build`, `scan`, `find`, and `records`.
 @(private, require_results)
 validate_prepared_field :: proc(
 	backing: []u8,
@@ -506,7 +503,7 @@ validate_prepared_field :: proc(
 	}
 }
 
-// Validates temporal/decimal values without allocating a slab (exact parity with `format_field_into_slab`).
+// Validates temporal/decimal values without allocating a slab (matching `format_field_into_slab`).
 @(private = "file", require_results)
 validate_field_format :: proc "contextless" (
 	backing: []u8,

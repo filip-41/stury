@@ -97,7 +97,7 @@ offset_place :: proc(
 		return make_place(base_byte, offset, base_line, lines.line, lines.col)
 	}
 
-	// Out-of-order jump: ensure block checkpoints exist.
+	// Out-of-order jump: build block checkpoints if missing.
 	if intrinsics.expect(len(lines.blocks) == 0, false) {
 		return place_cold(src, lines, offset, base_byte, base_line, allocator)
 	}
@@ -205,7 +205,7 @@ count_nl :: #force_inline proc "contextless" (span: []u8) -> (total: u64) #no_bo
 
 when !kernel.NO_SIMD {
 	// Given 16-byte `\n` and UTF-8 continuation masks (with at least one `\n`), returns the `\n` count, the last
-	// `\n` lane index, and the number of continuation bytes strictly after that lane.
+	// `\n` lane index, and the number of continuation bytes after that lane.
 	@(private = "file")
 	hit_tail16 :: #force_inline proc "contextless" (eq, cont: #simd[16]u8) -> (nl, last_bit, cont_after: u64) {
 		when ODIN_ARCH == .arm64 {
@@ -227,7 +227,7 @@ when !kernel.NO_SIMD {
 	}
 }
 
-// Backward fused scan finding the last `\n` in `span` (`-1` if none), the UTF-8 continuation byte count strictly after
+// Backward fused scan finding the last `\n` in `span` (`-1` if none), the UTF-8 continuation byte count after
 // it (or across all of `span` when none), and when `COUNT_NL` is set the total `\n` count in `span`.
 @(private = "file")
 scan_tail :: #force_inline proc "contextless" (span: []u8, $COUNT_NL: bool) -> (nl: u64, last_nl: int, tail_conts: u64) #no_bounds_check {

@@ -360,9 +360,7 @@ charge_step_one :: #force_inline proc "contextless" (h: ^Checker) -> bool {
 	return true
 }
 
-// ============================================================================
-// Frame stack, seen bitmasks, trackers
-// ============================================================================
+// Frame stack, seen bitmasks, and trackers.
 
 @(private)
 frame_push_slot :: #force_inline proc "contextless" (h: ^Checker) -> ^Frame #no_bounds_check {

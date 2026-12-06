@@ -7,8 +7,7 @@ import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
-// Schema branch expansion, Damerau-Levenshtein typo suggestions, and error formatting helpers
-// for `check_filter.odin` (and shared `is_simple_ident` for `explain.odin`).
+// Schema branch expansion, Damerau-Levenshtein typo suggestions, and error formatting.
 
 @(private = "file")
 EDIT_DIST_MAX_LEN :: 64
@@ -145,7 +144,7 @@ filter_collect_branch_object_values :: proc(fc: ^Filter_Checker, br: Filter_Bran
 	return false
 }
 
-// ---- Schema Helpers ----
+// ---- Schema helpers
 
 @(private)
 filter_expand_nodes :: proc(fc: ^Filter_Checker, ids: []rules.Node_Index) -> (out: []Filter_Branch, complete: bool) {
@@ -232,7 +231,7 @@ filter_collect_branch_member_candidates :: proc(d: ^rules.Description, br: Filte
 	}
 }
 
-// ---- "Did You Mean?" Bounded Damerau-Levenshtein ----
+// ---- Typo suggestions (bounded Damerau-Levenshtein)
 
 @(private = "file")
 ascii_lower :: #force_inline proc "contextless" (c: u8) -> u8 {
@@ -265,7 +264,7 @@ damerau_levenshtein :: proc "contextless" (a, b: string, fold_case: bool) -> int
 	return prev1[nb]
 }
 
-// Returns the closest candidate to `key` under Damerau-Levenshtein distance, or `""` if none is close.
+// Closest candidate to `key` under Damerau-Levenshtein distance, or `""` if none is close.
 did_you_mean :: proc "contextless" (key: string, candidates: []string) -> string {
 	if len(key) == 0 || len(candidates) == 0 || len(key) > EDIT_DIST_MAX_LEN { return "" }
 	max_dist := 1 if len(key) <= 2 else (2 if len(key) <= 5 else min(3, len(key) / 2))
@@ -282,7 +281,7 @@ did_you_mean :: proc "contextless" (key: string, candidates: []string) -> string
 	return best
 }
 
-// ---- Formatting & Deduplicated Error Emission ----
+// ---- Error formatting and deduplication
 
 // Whether `s` reads back as a bare `.name` identifier: ASCII letter or `_` first, then letters, digits, or `_`.
 @(private)

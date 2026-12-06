@@ -5,8 +5,8 @@ import "base:runtime"
 import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 
-// `find`: Zero-copy Span Lookup for UNCOMPRESSED PLAIN unformatted Parquet pages;
-// explicitly refuses compressed/dictionary/formatted pages where no raw source span exists.
+// Zero-copy span lookup for uncompressed PLAIN unformatted Parquet pages;
+// refuses compressed, dictionary, or formatted pages where no raw source span exists.
 
 @(require_results)
 find :: proc(

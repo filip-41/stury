@@ -53,7 +53,7 @@ Stat_Filter :: struct {
 	filter_rows: bool,
 }
 
-// Returns false iff `rg`'s column statistics mathematically prove NO row in `rg` can satisfy `filter`.
+// Returns false iff `rg`'s column statistics prove no row in `rg` can satisfy `filter`.
 @(require_results)
 row_group_may_match :: proc "contextless" (rg: ^Row_Group, cols: []Schema_Element, filter: ^Stat_Filter, dups := tape.Duplicates.First) -> bool {
 	if filter == nil || len(filter.preds) == 0 {

@@ -250,7 +250,7 @@ number_text_ex :: proc(v: Value, buf: []u8, allocator: runtime.Allocator) -> (s:
 	return "", false, .Not_Number
 }
 
-// Returns canonical decimal text for numeric `v`. `buf` is caller scratch; when `owned == true` the caller must
+// Returns normalized decimal text for numeric `v`. `buf` is caller scratch; when `owned == true` the caller must
 // `delete(s, allocator)`, and when `owned == false` `s` may borrow `doc.src`, `v`, or `buf`.
 @(require_results)
 value_number_text :: proc(v: Value, buf: []u8, allocator := context.allocator) -> (s: string, owned, ok: bool) {

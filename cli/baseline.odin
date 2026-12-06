@@ -10,7 +10,7 @@ import "core:strings"
 import "stury:engine"
 import "stury:lib/core/tape"
 
-// ---- Check Baselines (`--baseline FILE`, `--update-baseline FILE`) ----
+// Check baselines (`--baseline FILE`, `--update-baseline FILE`).
 
 @(private = "file")
 BASELINE_VERSION :: 1

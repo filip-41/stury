@@ -6,7 +6,7 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
 // Hash-bucketed parallel duplicate-key resolution for joined `Segment`s: objects wholly inside one segment are checked
-// locally per worker (zero heap allocs for <= 32 keys), while keys of objects crossing segment seams scatter into
+// locally per worker (stack-backed for <= 32 keys), while keys of objects crossing segment seams scatter into
 // `DUP_BUCKETS` node-ordered buckets probed in parallel without sorting.
 
 @(private = "file")

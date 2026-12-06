@@ -1,5 +1,4 @@
 // JSON Schema `x-stury-validators` metadata export, import, annotation, and schema-driven document validation.
-// Iterative explicit heap stacks (zero unbounded native recursion), OOM-safe, WASM-clean.
 package model
 
 import "base:runtime"
@@ -193,9 +192,7 @@ ref_def_name :: proc(tail: string, scratch: runtime.Allocator) -> string {
 	return parts.tokens[0]
 }
 
-// ============================================================================
-// Exporting `"x-stury-validators"` into JSON Schema documents and JSON text
-// ============================================================================
+// Exporting `"x-stury-validators"` into JSON Schema documents and JSON text.
 
 @(private)
 annotate_schema_document_raw :: proc(plan: ^Type_Plan, schema_doc: ^tape.Document, direction: Direction, allocator: runtime.Allocator, limit: int) -> (doc: tape.Document, err: Error) {

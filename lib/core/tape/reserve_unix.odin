@@ -8,7 +8,7 @@ import "core:sys/posix"
 // OS virtual memory reservation for large `Document.nodes` buffers on Unix platforms.
 //
 // `nodes_reserve` reserves a contiguous virtual address range (`MAP_PRIVATE | MAP_ANON`, plus Linux `MAP_NORESERVE`)
-// so `Builder` can grow its node buffer in place with zero copying, then `nodes_trim_tail` unmaps the unused
+// so `Builder` can grow its node buffer in place without copying, then `nodes_trim_tail` unmaps the unused
 // page-aligned tail and `nodes_unmap` releases the kept pages when `destroy_document` runs.
 
 // Linux `MAP_NORESERVE` bit (`1 << 14`), matching `core:sys/linux.Map_Flags_Bits.NORESERVE` on amd64, arm64, riscv64.
@@ -70,9 +70,9 @@ nodes_reserve :: proc "contextless" (max_nodes: int) -> (buf: []Node, reserved_b
 	}
 }
 
-// Ensures at least `need_nodes` of a reserved `buf` are readable and writable. On Unix the mapping is already
+// Checks that at least `need_nodes` of a reserved `buf` are readable and writable. On Unix the mapping is already
 // `PROT_READ | PROT_WRITE` (demand-paged by the kernel), so this only validates bounds and updates `committed_bytes`
-// with zero syscalls.
+// without syscalls.
 nodes_commit :: proc "contextless" (buf: []Node, committed_bytes: ^int, need_nodes: int) -> bool {
 	if need_nodes <= 0 {
 		return true

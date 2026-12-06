@@ -117,7 +117,7 @@ write_doc_line :: proc(osink: ^Out_Stream, doc: ^tape.Document, sp: engine.Spec,
 	return out_stream_write(osink, nl[:])
 }
 
-// ---- Shared Multi-File Parallel Wave Helpers ----
+// ---- Multi-file parallel wave helpers
 
 @(private)
 paths_contain_stdin :: proc "contextless" (paths: []string) -> bool {

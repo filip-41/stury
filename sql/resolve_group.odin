@@ -202,7 +202,7 @@ validate_grouped_expr :: proc(a: ^Analyzer, stmt: ^Select_Stmt, e: ^Expr, depth:
 	}
 }
 
-// ---- Equi-Join Key Extraction ----
+// ---- Equi-join key extraction
 
 @(private = "file")
 Table_Ref_Info :: struct {
@@ -471,7 +471,7 @@ desugar_using_join :: proc(a: ^Analyzer, j: ^Join_Clause, right_idx: int) {
 	j.residual = nil
 }
 
-// ---- Program Mode Classification & Main-Input Detection ----
+// ---- Execution mode and main-input detection
 
 @(private)
 table_embed_uses_main :: proc "contextless" (tbl: Table_Ref) -> bool {
@@ -558,7 +558,7 @@ classify_program :: proc(prog: ^Program) {
 			case .Aux:
 				has_aux_join = true
 			case .Unnest:
-				// Per-row correlated UNNEST streams cleanly.
+				// Per-row correlated UNNEST streams directly.
 			case .Subquery:
 				if !j.table.is_lateral || stmt_reads_main(j.table.subquery, prog) {
 					needs_pipeline = true

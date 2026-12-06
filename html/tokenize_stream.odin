@@ -69,8 +69,8 @@ tokenize_run_chunk :: #force_inline proc(
 	return r
 }
 
-// Feeds `[st.pos, to)` of window `src` into `tree`, pausing cleanly at `st.pos` when `!eof` without premature EOF
-// or split tokens/entities/UTF-8 sequences. When `eof` is true, runs to completion identically to whole-text `tokenize`.
+// Feeds `[st.pos, to)` of window `src` into `tree`, pausing at `st.pos` when `!eof` without premature EOF
+// or split tokens/entities/UTF-8 sequences. When `eof` is true, runs to completion like whole-text `tokenize`.
 @(private)
 tokenize_chunk :: proc(
 	src: []u8,

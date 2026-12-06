@@ -48,7 +48,7 @@ cell_token :: #force_inline proc "contextless" ($S: Spec, base: [^]u8, field_lo,
 }
 
 // Out-of-line wrapper around `tape.number_scan` so `pass_with` does not inline it into every `put_value` copy.
-// Invariant: `n > 0` and `base[lo]` is `'-'` or `'0'..'9'`.
+// Requires `n > 0` and `base[lo]` in `'-'`, `'0'..'9'`.
 @(private)
 infer_cell :: #force_no_inline proc "contextless" (base: [^]u8, lo: u64, n: u32) -> tape.Token #no_bounds_check {
 	p := base[lo:]
@@ -218,7 +218,7 @@ read_no_header :: #force_no_inline proc "contextless" (plain, quoted: bool, w: ^
 values_run :: #force_inline proc "contextless" ($ESC, $KEYS, $PAST, $QUOTES: bool, w: ^Pass($S, $H, $LAX, $C), opts: Pass_Options, hs: ^hook.Regs, run: Cell_Run, field_lo, cells: int, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (next_lo, count: int, r: hook.Walk_Result, done: bool) {
 	dm := run.d
 	next_lo, count = field_lo, cells
-	// Batched upfront room check for `build.Rows_Builder`: guarantees all cells in `dm` fit without per-cell room tests.
+	// Batched upfront room check for `build.Rows_Builder` so all cells in `dm` fit without per-cell room tests.
 	when H == build.Rows_Builder && !LAX && .Keeps not_in C && .Columns not_in C {
 		need := u64(intrinsics.count_ones(dm)) * size_of(tape.Node)
 		if intrinsics.expect(u64(w.rooms) - hs.a >= need, true) {

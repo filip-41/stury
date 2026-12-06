@@ -4,7 +4,7 @@ import "base:intrinsics"
 import "stury:lib/base/kernel"
 
 // SIMD quote/depth/comma/comment scanning kernels and x86-64 `.V3` / base tier dispatch
-// for coarse 3-wave JSON/JSONC spine parallelization (`exec_parallel_spine_coarse.odin`).
+// for coarse 3-wave JSON/JSONC spine parallelization.
 
 @(private)
 Spine_Quotes :: struct {

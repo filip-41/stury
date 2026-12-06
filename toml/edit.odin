@@ -155,7 +155,6 @@ toml_spell_value :: proc(
 		return nil
 	}
 
-	// Validate explicit `.Style` overrides against the target node's kind and value.
 	if style != .None {
 		#partial switch style {
 		case .Single, .Double, .Multiline_Double, .Multiline_Single, .Literal, .Folded:
@@ -187,10 +186,9 @@ toml_spell_value :: proc(
 		}
 	}
 
-	// Effective style: explicit override if set, else compatible base style inherited on replacement.
 	eff_style := style if style != .None else edit.inherited_style(ov, n)
 
-	// Direct scalar fast path for replaced scalars (avoids `materialize_subtree` + `toml.write`), preserving style.
+	// Fast path for replaced scalars, preserving style without materializing a temporary document.
 	if n != nil && n.state == .Replaced {
 		nbuf: [72]u8 = ---
 		#partial switch n.val.kind {
@@ -236,7 +234,6 @@ toml_spell_value :: proc(
 		}
 	}
 
-	// Explicit string style overrides (`.Single`, `.Multiline_Double`, `.Multiline_Single`).
 	if style != .None && kind == .String {
 		txt, tmp_tk := edit_node_string(ov, n, base_node, scratch) or_return
 		defer edit.free_tmp_text(tmp_tk, scratch)
@@ -269,7 +266,6 @@ toml_spell_value :: proc(
 	}
 	defer delete(encoded, scratch)
 
-	// Strip `v = ` prefix and trailing `\n`.
 	val_bytes := encoded
 	if len(val_bytes) >= 4 && string(val_bytes[:4]) == "v = " {
 		val_bytes = val_bytes[4:]

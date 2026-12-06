@@ -29,7 +29,7 @@ ensure_path_room :: #force_inline proc(b: ^strings.Builder, extra: int) -> runti
 	return nil
 }
 
-// Appends a normalized index segment (`[0]`) to `b`. Caller guarantees `idx >= 0`.
+// Caller guarantees `idx >= 0`.
 @(private, require_results)
 append_norm_index :: #force_inline proc(b: ^strings.Builder, idx: i64) -> runtime.Allocator_Error {
 	num_buf: [24]u8 = ---
@@ -56,7 +56,6 @@ append_norm_index :: #force_inline proc(b: ^strings.Builder, idx: i64) -> runtim
 	return nil
 }
 
-// Appends a normalized name segment (`['name']`) to `b`.
 @(private, require_results)
 append_norm_name :: #force_inline proc(b: ^strings.Builder, name: string) -> runtime.Allocator_Error {
 	plain := true

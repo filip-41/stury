@@ -5,9 +5,7 @@ import "base:runtime"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
-// ============================================================================
-// Subcheck helpers & explicit-stack `walk_document_node`
-// ============================================================================
+// Subcheck helpers and explicit-stack `walk_document_node`.
 
 @(private)
 sub_checker_begin :: proc(
@@ -545,9 +543,7 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 	return !h.failed && h.fatal == .None && !h.need_reread
 }
 
-// ============================================================================
-// Public `check_document`, `check_document_node`, and `check_stream`
-// ============================================================================
+// Public `check_document`, `check_document_node`, and `check_stream`.
 
 @(require_results)
 check_document :: proc(doc: ^tape.Document, plan: ^Plan, opts := Options{}, sink: ^Sink = nil, allocator := context.allocator) -> Result {

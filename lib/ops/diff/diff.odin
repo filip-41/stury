@@ -8,7 +8,7 @@ import "stury:lib/core/tape"
 
 // Structural diff over `tape.Document` values of any format. Objects match by decoded member key, arrays by Myers LCS
 // sequence, keyed member, unordered set (`Arrays.Set`), or position. All tree traversals, hashing, equality, and
-// sequence LCS use explicit stacks (zero native recursion) and `mem.Dynamic_Arena` (no virtual mem).
+// sequence LCS use explicit stacks and `mem.Dynamic_Arena`.
 
 Op :: enum u8 {
 	Added,
@@ -169,7 +169,7 @@ when size_of(int) == 8 {
 	#assert(size_of(Walk_Task) == 104)
 }
 
-// Reports whether `doc` is cut or holds only a partial subset of its values (matching `lib/ops/css`).
+// Whether `doc` is cut or holds only a partial subset of its values (matching `lib/ops/css`).
 @(private, require_results)
 is_partial_doc :: proc "contextless" (doc: ^tape.Document) -> bool #no_bounds_check {
 	if .Cut in doc.flags {

@@ -2,10 +2,10 @@ package spell
 
 import "base:runtime"
 
-// Exact arbitrary-exponent decimal parsing, normalization, comparison, divisibility, and canonical hashing.
+// Exact arbitrary-exponent decimal parsing, comparison, divisibility, and hashing.
 
 // Non-zero value: (-1)^neg * 0.<head><tail> * 10^(point + ±wide), with `head`/`tail` stripped of leading/trailing zeros.
-// Zero is canonically `head == ""`, `tail == ""`, `neg == false`, `wide == ""`.
+// Zero is represented as `head == ""`, `tail == ""`, `neg == false`, `wide == ""`.
 Decimal :: struct {
 	point:            i128,
 	head, tail, wide: string,
@@ -76,7 +76,7 @@ normalize_decimal_text :: proc(s: string, buf: []u8, allocator: runtime.Allocato
 }
 
 // Normalizes non-JSON decimal spellings (leading `+`, leading/trailing `.`, digit-separator `_`).
-// Underscores are accepted only strictly between two ASCII digits, and leading `.` requires a following digit.
+// Underscores are accepted only between two ASCII digits, and leading `.` requires a following digit.
 @(require_results)
 normalize_decimal_text_ex :: proc(s: string, buf: []u8, allocator: runtime.Allocator) -> (out: string, owned: bool, status: Decimal_Normalize_Status) {
 	if len(s) == 0 { return "", false, .Invalid }
@@ -134,7 +134,7 @@ normalize_decimal_text_ex :: proc(s: string, buf: []u8, allocator: runtime.Alloc
 	return res, heap, .Ok
 }
 
-// Validates and parses exact decimal text into `Decimal` in a single pass (zero-allocation slices into `text`).
+// Validates and parses exact decimal text into `Decimal` in a single pass (slices borrow `text`).
 // Returns `({}, false)` when `text` is not a valid decimal spelling (`valid_decimal_text(text)`).
 @(require_results)
 decimal_parse :: proc "contextless" (text: string) -> (d: Decimal, ok: bool) #no_bounds_check {
@@ -198,7 +198,7 @@ decimal_parse :: proc "contextless" (text: string) -> (d: Decimal, ok: bool) #no
 	return d, true
 }
 
-// Parses exact decimal text into `Decimal` (zero-allocation slices into `text`).
+// Parses exact decimal text into `Decimal` (slices borrow `text`).
 // Precondition: `text` is empty or satisfies `valid_decimal_text(text)`.
 @(require_results)
 decimal_of :: proc "contextless" (text: string) -> (d: Decimal) {
@@ -313,8 +313,8 @@ decimal_multiple_of :: proc "contextless" (x, y: Decimal) -> (multiple, exact: b
 	return remainder * power % divisor == 0, true
 }
 
-// Canonical hash matching `decimal_compare`: hashes effective exponent `(±d.wide) + d.point` on the `i128` path
-// whenever `|E| < LOW_SCALE` (`10^36`) and as canonical `(neg, base-10 digits)` otherwise.
+// Hash matching `decimal_compare`: hashes effective exponent `(±d.wide) + d.point` on the `i128` path
+// whenever `|E| < LOW_SCALE` (`10^36`) and `(neg, base-10 digits)` otherwise.
 @(require_results)
 hash_decimal :: proc "contextless" (d: Decimal) -> u64 {
 	if d.head == "" { return dec_hash_mix(DECIMAL_HASH_SEED, DECIMAL_HASH_TAG) }

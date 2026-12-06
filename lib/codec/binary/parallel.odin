@@ -6,7 +6,7 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 
-// Shared parallel planning and multi-threaded validate/build/unmarshal-seam helpers for binary formats (CBOR and MessagePack).
+// Parallel chunk planning and multi-threaded validate, build, and unmarshal for binary formats.
 
 WARM_BYTES  :: 256
 WARM_TRIES  :: 8

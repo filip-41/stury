@@ -4,9 +4,8 @@ import "base:intrinsics"
 import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 
-// Column-major strided flat-table `tape.Node` emitter used by `build`, `build_flat_parallel`, and `scan_fast_flat`.
-// Hoists per-column type dispatch, buffer bounds, validity presence, and offset stepping out of per-cell loops,
-// and blocks by `FLAT_CHUNK_ROWS` so strided node writes stay L1/L2 cache-resident.
+// Column-major strided flat-table `tape.Node` emitter.
+// Hoists column dispatch, bounds, and offset stepping out of per-cell loops, blocked by `FLAT_CHUNK_ROWS`.
 
 @(private)
 FLAT_CHUNK_ROWS :: 1024

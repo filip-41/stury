@@ -1,6 +1,6 @@
 // Model dumping: iteratively marshals an Odin value respecting model tags, roles, defaults,
 // carriers, tagged union discriminators, and omit options into a `tape.Document`, `write.Token_Tape`,
-// or any format's `write` / `write_to`. Backed by `mem.Dynamic_Arena` (WASM-clean, O(1) native stack).
+// or any format's `write` / `write_to`. Backed by `mem.Dynamic_Arena`.
 package model
 
 import "base:runtime"

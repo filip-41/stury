@@ -5,7 +5,7 @@ import "core:slice"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 
-// Iterative container emission, reorder validation, and map-key sorting for `binary.commit`.
+// Container emission, reorder validation, and map-key sorting for binary commit.
 
 // Slice bounds into `Compose_Frame.sort_buf`: `buf[lo:mid]` is the encoded key, `buf[lo:hi]` is key + value.
 @(private = "file")

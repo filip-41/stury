@@ -7,8 +7,7 @@ import "stury:lib/ops/edit"
 
 // Duplicate-key detection shared by the fast scalar-replace path and the structural walk.
 
-// Preconditions: `obj < end <= len(doc.nodes)`, `obj < kn < end`, `doc.nodes[obj]` is a well-formed
-// object with valid key/value pairing, and every key node's `lo + n <= len(doc.src)`.
+// Requires `obj < kn < end <= len(doc.nodes)` on a well-formed object whose key spans fit `doc.src`.
 @(private = "file")
 key_has_duplicate :: #force_inline proc "contextless" (doc: ^tape.Document, obj, end, kn: tape.Node_Index) -> bool #no_bounds_check {
 	src, knode := doc.src, doc.nodes[kn]
@@ -30,11 +29,9 @@ key_has_duplicate :: #force_inline proc "contextless" (doc: ^tape.Document, obj,
 	return false
 }
 
-// Preconditions: `obj < end <= len(doc.nodes)`, `doc.nodes[obj]` is a well-formed object with valid
-// key/value pairing, and every key node's `lo + n <= len(doc.src)`.
-// Invariants: `prev == 0` is the empty-slot sentinel (valid because node `0` is the root and never
-// a key), and `max_seen := int(mask >> 1) + 1` caps load factor at <= 50% so linear probing always
-// terminates.
+// Uses `prev == 0` as the empty-slot sentinel (node 0 is always the root, never a key) and caps
+// load factor at <= 50% (`max_seen := int(mask >> 1) + 1`) so linear probing terminates.
+// Requires `obj < end <= len(doc.nodes)` on a well-formed object whose key spans fit `doc.src`.
 @(private = "file")
 object_keys_all_unique :: proc "contextless" (doc: ^tape.Document, obj, end: tape.Node_Index, n_keys: int) -> bool #no_bounds_check {
 	nodes, src := doc.nodes, doc.src
@@ -70,8 +67,8 @@ object_keys_all_unique :: proc "contextless" (doc: ^tape.Document, obj, end: tap
 	return true
 }
 
-// O(N) open-addressing duplicate-key probe shared by structural (`FAST == false`) and fast scalar-replace (`FAST == true`)
-// edit paths. Returns `(has_dup, ok)` where `ok == false` on OOM or capacity overflow so the caller can fall back safely.
+// Open-addressing duplicate-key probe shared by structural (`FAST == false`) and fast scalar-replace (`FAST == true`)
+// edit paths. Returns `ok == false` on OOM or capacity overflow so the caller can fall back.
 @(private = "file", cold)
 object_probe_edited_dup :: #force_no_inline proc(
 	doc: ^tape.Document,
@@ -182,9 +179,8 @@ Fast_Dup_Ctx :: struct {
 	sorted:     bool,
 }
 
-// Cold out-of-line duplicate check for `json_fast_has_duplicate_key` when an edited object exceeds 64 keys, has
-// escaped keys, or has duplicates. Kept out of line with a compact pointer argument so the hot array-skip loop stays
-// free of register spills.
+// Out-of-line duplicate check for `json_fast_has_duplicate_key` when an edited object exceeds 64 keys, has
+// escaped keys, or has duplicates. Kept out of line with one pointer arg so the array-skip loop avoids spills.
 @(private = "file", cold)
 fast_obj_dup_slow :: #force_no_inline proc(ctx: ^Fast_Dup_Ctx, fr: ^Skip_Frame, cur: tape.Node_Index, si: int) -> bool #no_bounds_check {
 	doc := ctx.doc
@@ -210,7 +206,7 @@ Skip_Frame :: struct {
 	is_obj, dup_free, has_dups: bool,
 }
 
-// Preconditions: `node < end <= len(doc.nodes)`.
+// Requires `node < end <= len(doc.nodes)`.
 @(private = "file")
 make_skip_frame :: #force_inline proc "contextless" (doc: ^tape.Document, node, end: tape.Node_Index) -> Skip_Frame #no_bounds_check {
 	is_obj := doc.nodes[node].kind == .Object
@@ -218,10 +214,9 @@ make_skip_frame :: #force_inline proc "contextless" (doc: ^tape.Document, node, 
 	return {node, end, node + 1, tape.NO_NODE, nk, is_obj, !is_obj || (nk >= 0 && nk <= 1), false}
 }
 
-// Returns `true` when an edited node may sit under a duplicated object key — or conservatively on
-// depth >= 64, OOM, or unexpected structure — so `json_fast_emit` falls back to `json_struct_emit`.
-// Preconditions: `doc` is a well-formed tape with all node spans inside `doc.src`, and every splice's
-// `base_node` is a valid index in `doc.nodes`.
+// Reports whether an edited node may sit under a duplicated object key (or conservatively on
+// depth >= 64, OOM, or unexpected structure) so `json_fast_emit` falls back to `json_struct_emit`.
+// Requires valid node spans in `doc.src` and valid `base_node` indices in `doc.nodes`.
 @(private)
 json_fast_has_duplicate_key :: proc(doc: ^tape.Document, splices: []edit.Splice, sorted: bool, scratch: runtime.Allocator) -> bool #no_bounds_check {
 	if len(splices) == 0 || len(doc.nodes) == 0 || doc.nodes[0].kind < .Array {

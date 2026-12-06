@@ -11,8 +11,8 @@ import "stury:lib/ops/typed"
 import "stury:lib/ops/write"
 import "stury:lib/schema/model"
 
-// Loads `src`, a CBOR item of `spec`, directly into `out` according to compiled model `m`
-// by streaming tokens over the format walk with zero intermediate `tape.Document` allocation.
+// Loads `src`, a CBOR item of `spec`, into `out` according to compiled model `m`
+// by streaming tokens over the format walk without building a `tape.Document`.
 @(require_results)
 load :: #force_inline proc(
 	m: ^model.Model($T), src: []u8, out: ^T, spec := Spec.Cbor,

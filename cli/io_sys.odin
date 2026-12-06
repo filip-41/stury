@@ -304,7 +304,7 @@ detect_file_spec :: proc(o: ^Options, path: string, alloc := context.allocator) 
 	return sp, fr
 }
 
-// Attaches format-specific read options strictly to matching format families.
+// Attaches format-specific read options only to matching format families.
 read_opts_of :: proc(o: ^Options, sp: engine.Spec, runner: ^tape.Runner) -> tape.Options {
 	ro := tape.Options{budget = o.budget, dups = o.dups, runner = runner}
 	e, ok := engine.entry_of_spec(sp)

@@ -13,7 +13,7 @@ import "stury:lib/query"
 import "stury:lib/schema/schema"
 import "stury:stury"
 
-// ---- Finalization & Error Reporting ----
+// Finalization and error reporting.
 
 @(private)
 finalize_shared_status :: proc(o: ^Options, sh: ^Shared_Query_State, osink: ^Out_Stream, stderr_w: io.Writer) -> int {
@@ -134,7 +134,7 @@ handle_shared_result :: proc(o: ^Options, sh: ^Shared_Query_State, res: engine.E
 	return EXIT_RUNTIME
 }
 
-// ---- Unified Top-Level Query Entrypoint (JQ & JSONPath) ----
+// ---- Top-level query entry point (jq, JSONPath, and SQL)
 
 run_query :: proc(
 	o: ^Options,

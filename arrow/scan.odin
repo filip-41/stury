@@ -23,7 +23,6 @@ Demand_Plan :: struct {
 	row_hi:   i64,
 }
 
-// Analyzes `demand` against `schema` to determine which columns and row ranges can be skipped completely.
 @(private)
 analyze_demand :: proc(
 	demand: ^tape.Demand,

@@ -136,7 +136,7 @@ reclaim_children :: proc "contextless" (t: ^Html_Tree, root: u32, root_node: ^Tr
 }
 
 // Releases `n`'s attribute range once emitted, popping LIFO from `t.attrs` when at the tail.
-// Caller guarantees `node.b > 0`.
+// Requires `node.b > 0`.
 @(private)
 stream_release_attrs :: #force_inline proc "contextless" (t: ^Html_Tree, n: u32, node: ^Tree_Node, open: bool) {
 	if open && ((len(t.stack) > 0 && n == t.stack[0]) || (len(t.stack) > 1 && n == t.stack[1])) {
@@ -268,7 +268,7 @@ reclaim_stack_from :: proc "contextless" (t: ^Html_Tree, start: int) {
 	}
 }
 
-// Reclaims closed non-barrier children strictly inside an open `<table>` (`tbl`) while waiting for `</table>`
+// Reclaims closed non-barrier children inside an open `<table>` (`tbl`) while waiting for `</table>`
 // after a speculative step-budget hit. Never touches `tbl`'s parent (preserving fostered siblings before `tbl`).
 @(private, cold)
 reclaim_open_table_subtree :: #force_no_inline proc "contextless" (t: ^Html_Tree, tbl: u32) {

@@ -145,8 +145,7 @@ emit_toml_table_reorder :: proc(
 				has_ins_scalar = true
 			}
 		}
-		// Defensive path for implicit tables without `.Dotted` style bits (parsed TOML dotted+subtable
-		// tables enter with `len(fr.dot_pref) > 0`).
+		// Fallback for implicit tables without `.Dotted` style bits (parsed dotted+subtable entries have `len(fr.dot_pref) > 0`).
 		if has_base_nonsec && has_ins_scalar {
 			rel, ok := toml_implicit_dotted_prefix(cx, fr, span_lo)
 			if !ok {
@@ -158,8 +157,7 @@ emit_toml_table_reorder :: proc(
 	}
 	moves := make([dynamic]edit.Move, 0, len(d.order) * 2 + 1, cx.allocator) or_return
 	emitted_implicit_hdr, prev_no_nl := false, false
-	// Two-pass scoping invariant: `pass == 0` emits non-section keys before `pass == 1` emits
-	// `[section]` headers so TOML section scoping never swallows sibling keys into a preceding header.
+	// Emit non-section keys (pass 0) before `[section]` headers (pass 1) so section scoping never swallows sibling keys.
 	for pass in 0 ..< 2 {
 		want_sec := pass == 1
 		for raw in d.order {

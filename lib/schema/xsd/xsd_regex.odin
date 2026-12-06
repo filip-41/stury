@@ -11,8 +11,8 @@ import "core:unicode/utf8"
 @(private = "file") MAX_CLASS_SUB_DEPTH  :: 32
 // Keeps translated group nesting safely under `lib/base/regex`'s `MAX_PARSE_DEPTH` (128 on wasm32 at 2/group).
 @(private = "file") MAX_REGEX_PAREN_DEPTH :: 56
-// Strictly below `lib/base/regex`'s `MAX_REPEAT` (100_000) so oversized quantifiers fail early in `compile_xsd`
-// without importing `lib/base/regex` (preserving Wasm DCE).
+// Below `lib/base/regex`'s `MAX_REPEAT` (100_000) so oversized quantifiers fail early in `compile_xsd`
+// without importing `lib/base/regex`.
 @(private = "file") MAX_REGEX_REPEAT :: 99_999
 
 @(private)
@@ -490,7 +490,7 @@ skip_xsd_class :: proc "contextless" (pat: string, start: int) -> int {
 	return j
 }
 
-// Reports whether a valid W3C XSD regular expression matches the empty string `""`.
+// Whether a valid W3C XSD regular expression matches the empty string `""`.
 @(private)
 xsd_pattern_matches_empty :: proc(pat: string, depth := 0) -> bool {
 	if depth > MAX_REGEX_PAREN_DEPTH { return false }

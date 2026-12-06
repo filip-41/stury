@@ -14,7 +14,7 @@ STATEMENT_BYTES :: [4]u64{
 	0,
 }
 
-// Nibble classes for 64-byte statement skipping (zero false positives across all 256 byte values):
+// Nibble classes for 64-byte statement skipping (no false positives across all 256 byte values):
 // 0x01 = `'`, 0x02 = `(`, 0x04 = `)`, 0x08 = `\`, 0x70 = rare (`"`, `$`, `-`, `/`, `;`, `[`, `` ` ``).
 @(private = "file") SKIP_SQ   :: u8(0x01)
 @(private = "file") SKIP_LP   :: u8(0x02)
@@ -88,7 +88,7 @@ lexer_skip_statement :: proc "contextless" (l: ^Lexer, depth: int) {
 	depth := depth
 	src := l.src
 	n := len(src)
-	// Delay the 64-byte SIMD loop until a statement exceeds 64 bytes so short statements (like `CREATE INDEX`) pay zero setup.
+	// Delay the 64-byte SIMD loop until a statement exceeds 64 bytes so short statements (like `CREATE INDEX`) skip setup.
 	next_bulk := l.pos + 64
 	for l.pos < n {
 		if l.pos >= next_bulk && n - l.pos >= 64 {

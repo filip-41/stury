@@ -9,7 +9,7 @@ import "stury:lib/ops/write"
 // explicit `.Tag` facts. Handles plain scalar lines, flat inline containers, and AoT headers via direct memory copies,
 // delegating commented nodes, complex scalars, and nested inline/dotted containers to the general helpers.
 
-// Guaranteed writable bytes ahead of `p` on the register-hoisted `write_tables_fast` path.
+// Writable bytes ahead of `p` on the `write_tables_fast` path.
 @(private)
 WRITE_SLOP :: 512
 #assert(WRITE_SLOP <= write.ROOM_MAX)

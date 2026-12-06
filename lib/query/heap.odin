@@ -289,8 +289,8 @@ heap_live :: proc(h: ^Heap) -> u64 {
 
 // Returns an owned `Value` detached from any unowned (`owned == false`) `Doc_Block` so it can safely
 // outlive a caller's temporary `tape.Document` (e.g., across streaming pipeline batches).
-// When `v` holds no unowned document references, returns `retain(v)` with zero allocations.
-// Uses explicit heap stacks (zero native recursion).
+// When `v` holds no unowned document references, returns `retain(v)` without allocating.
+// Uses explicit heap stacks.
 @(require_results)
 detach_borrowed :: proc(h: ^Heap, v: Value) -> (out: Value, status: Status) {
 	if h == nil {
@@ -403,7 +403,7 @@ detach_scalar :: proc(h: ^Heap, v: Value) -> (Value, Status) {
 	return NULL, .Ok
 }
 
-// Iterative deep detachment of any container holding borrowed document references (zero native recursion).
+// Iterative deep detachment of any container holding borrowed document references (explicit stack).
 @(private = "file")
 detach_borrowed_walk :: proc(h: ^Heap, root: Value, limit: int) -> (out: Value, status: Status) {
 	t := type_of(root)

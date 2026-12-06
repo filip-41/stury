@@ -236,7 +236,7 @@ emit_markup_array_group :: proc(
 		}
 	}
 
-	// Longest strictly increasing subsequence of `(ej, occ_idx)` keeps surviving base occurrences in place.
+	// Longest increasing subsequence of `(ej, occ_idx)` keeps surviving base occurrences in place.
 	Match_Pair :: struct { ej, oi: int }
 	tails_val := make([dynamic]int, 0, min(len(cn.elems), len(occ)), cx.allocator) or_return
 	tails_j := make([dynamic]int, 0, min(len(cn.elems), len(occ)), cx.allocator) or_return

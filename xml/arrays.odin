@@ -8,8 +8,7 @@ import ops_write "stury:lib/ops/write"
 // `["root", "item"]`) should be wrapped in a 1-element array under `Xml_Arrays.Schema`.
 Array_Predicate :: ops_write.Group_Predicate
 
-// Normalizes `doc` in place according to `mode`, using a strictly iterative pass (explicit heap stack; safe at
-// arbitrary nesting depths without recursion, zero `context.temp_allocator`, WASM-clean).
+// Normalizes `doc` in place according to `mode` using an iterative pass (no recursion or `context.temp_allocator`).
 //
 // - `.Auto` (or empty document): immediate no-op (`nil`).
 // - `.Always`: every non-`#text` child element at depth >= 1 becomes an `.Array` node (even when single).
@@ -19,7 +18,7 @@ Array_Predicate :: ops_write.Group_Predicate
 //   in document order; a single non-`#text` element is wrapped in a 1-element `.Array` when `pred != nil` and
 //   `pred(pred_ctx, path)` returns `true`.
 //
-// All `tape.Document` invariants are preserved. On any error (including OOM), `doc` is left untouched and leak-free.
+// On error, `doc` is left untouched.
 @(require_results)
 normalize_arrays :: proc(
 	doc: ^tape.Document,

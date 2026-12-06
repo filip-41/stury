@@ -4,7 +4,7 @@ import "base:intrinsics"
 import "stury:lib/core/tape"
 
 // Iterative Myers longest-common-subsequence algorithm in linear space: finds the middle snake of the edit graph and
-// splits each subproblem onto a fixed stack (zero native recursion). Elements are compared by memoized hash first and
+// splits each subproblem onto a fixed stack. Elements are compared by memoized hash first and
 // by exact equality on hash match. Bounded by `max_edits` and `Differ.work`.
 
 @(private = "file")

@@ -28,7 +28,7 @@ MAX_LEVELS :: u64(max(int) / size_of(Level))
 
 #assert(size_of(Walk(.Msgpack, hook.No_Hooks, true, hook.NO_HOOKS_CAPS)) + WALK_LEVELS * size_of(Level) <= 32 * 1024)
 
-// Guaranteed stack budget below caller frame.
+// Stack budget required below the caller's frame.
 READ_STACK :: 48 * 1024
 
 // Open container frame holding remaining item slots in bits 0..55 and `FLAG_OBJECT` in bit 62.
@@ -74,25 +74,21 @@ STR_EXT :: u16(1 << 14)
 #assert(STR_EXT & tape.SPELLING_SHARED == 0)
 #assert(tape.STYLE_DATED & (tape.SPELLING_SHARED | STR_EXT) == 0)
 
-// Reports whether token `t` is a MessagePack Timestamp (`ext -1`) `.String` value.
 @(private)
 is_timestamp :: #force_inline proc "contextless" (t: tape.Token) -> bool {
 	return t.kind == .String && t.role == .Value && t.spelling & tape.TEXT_STYLE == tape.STYLE_DATED
 }
 
-// The spelling of a string/bin/ext token with head length `hl`.
 @(private)
 head_spelling :: #force_inline proc "contextless" (hl: u64) -> u16 {
 	return u16(hl & 7) << HEAD_SHIFT
 }
 
-// The length of the header before the token's payload.
 @(private)
 head_of_spelling :: #force_inline proc "contextless" (spelling: u16) -> u8 {
 	return u8(spelling >> HEAD_SHIFT & HEAD_MASK)
 }
 
-// The `End` token of a MessagePack container ending at `end` (all MessagePack containers have definite length).
 @(private)
 end_token :: #force_inline proc "contextless" (end: u64) -> tape.Token {
 	return {lo = end, kind = .End}

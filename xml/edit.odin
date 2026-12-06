@@ -60,9 +60,9 @@ commit_document :: proc(
 	return doc, res, nil
 }
 
-// Walks ONLY `src[range.lo:range.hi]` (element content) inside a minimal `<_>...</_>` wrapper, rebases
-// all node/fact/count offsets cleanly via `shift_fragment_tape`, and preserves the enclosing element's `Node.lo`
-// when replacing an `.Object` container's children!
+// Walks `src[range.lo:range.hi]` (element content) inside a `<_>...</_>` wrapper, rebases
+// node, fact, and count offsets via `shift_fragment_tape`, and preserves the enclosing element's `Node.lo`
+// when replacing an `.Object` container's children.
 @(private = "file")
 walk_fragment :: proc(
 	src: []u8,
@@ -74,7 +74,7 @@ walk_fragment :: proc(
 	err: tape.Error,
 ) {
 	b := edit.fragment_budget(ctx, range.lo, 2) or_return
-	// If the edited bytes themselves declare a namespace (`xmlns`), fall back so `Markup_Ext.scopes` updates cleanly.
+	// If the edited bytes declare a namespace (`xmlns`), fall back so `Markup_Ext.scopes` updates.
 	sub := src[range.lo:range.hi]
 	if len(sub) >= 5 {
 		for i := 0; i + 5 <= len(sub); i += 1 {
@@ -101,7 +101,7 @@ walk_fragment :: proc(
 		return {}, aerr
 	}
 	// When `<_>` parsed as an `.Object` (element with child elements), its `nodes[0].lo` points to the wrapper `<_>`
-	// at offset 0 -> restore the original element's start tag `lo` from `ctx.base`!
+	// at offset 0; restore the original element's start tag `lo` from `ctx.base`.
 	if len(ft.nodes) > 0 && ft.nodes[0].kind == .Object && ctx.base != nil && int(ctx.base_node) < len(ctx.base.nodes) {
 		el := xml_element_of(ctx.base, ctx.base_node)
 		ft.nodes[0].lo = el.lo
@@ -209,8 +209,8 @@ xml_comment_valid_cb :: proc(body: string, _: bool) -> bool {
 	return comment_holds(transmute([]u8)body)
 }
 
-// Reuses `xml.write` via `edit.materialize_subtree` wrapped in `<_>...</_>` (stripping outer wrapper tags) —
-// automatically handles `\r -> &#13;`, nonchar validation, iterative child elements, attributes, `#text`, and arrays!
+// Reuses `xml.write` via `edit.materialize_subtree` wrapped in `<_>...</_>` (stripping outer wrapper tags),
+// handling `\r -> &#13;`, nonchar validation, child elements, attributes, `#text`, and arrays.
 @(private = "file")
 xml_spell_content :: proc(data: rawptr, ov: ^Overlay, h: edit.Handle, base_node: tape.Node_Index, out: ^[dynamic]u8) -> edit.Error {
 	_ = data

@@ -4,8 +4,7 @@ import "core:strings"
 import "stury:lib/base/spell"
 import "stury:lib/query"
 
-// Streaming O(|groups|) hash aggregation (`GROUP BY`, `HAVING`, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`/
-// `ARRAY_AGG`/`STRING_AGG`). Cross-heap merge lives in `group_merge.odin`; `Value_Set` lives in `value_set.odin`.
+// Streaming O(|groups|) hash aggregation (`GROUP BY`, `HAVING`, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`/`ARRAY_AGG`/`STRING_AGG`).
 
 @(private)
 Agg_Acc :: struct {
@@ -164,9 +163,9 @@ group_table_feed :: proc(run: ^Run, s: ^Select_Stmt, gt: ^Group_Table, tuple: []
 		kh = spell.mix64(kh ~ vh)
 	}
 
-	// Pre-evaluate, type-check, and check partial taints on ALL aggregate arguments
-	// BEFORE mutating `gt` or any `Agg_Acc` so a single-record `.Tainted` or runtime error leaves
-	// accumulated group state 100% intact.
+	// Pre-evaluate, type-check, and check partial taints on all aggregate arguments
+	// before mutating `gt` or any `Agg_Acc` so a single-record `.Tainted` or runtime error leaves
+	// accumulated group state intact.
 	n_aggs := len(s.aggregates)
 	arg_stack: [16]query.Value = ---
 	del_stack: [16]query.Value = ---
@@ -330,7 +329,7 @@ group_table_feed :: proc(run: ^Run, s: ^Select_Stmt, gt: ^Group_Table, tuple: []
 	}
 
 	if gi < 0 {
-		// Construct the new group entry (including detaching `sample_rows`) BEFORE mutating `gt`!
+		// Construct the new group entry (including detaching `sample_rows`) before mutating `gt`.
 		entry, eend := make_group_entry(h, s, kh, keys, tuple)
 		if eend != .Done {
 			if eend == .Exceeded {

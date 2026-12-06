@@ -1,6 +1,5 @@
-// Cold XML-only runtime helpers for `Checker`: XML attribute validation (`rules.Node.attributes`)
+// XML runtime helpers for `Checker`: XML attribute validation (`rules.Node.attributes`)
 // and streaming/document prefixed `targetNamespace` scope tracking.
-// Zero allocations and zero instructions on JSON/YAML/TOML/DSV/CBOR/MsgPack checks.
 package check
 
 import "core:strings"

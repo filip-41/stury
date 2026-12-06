@@ -415,7 +415,7 @@ trailing_foot_pos :: proc "contextless" (cx: ^Dsv_Compose_Cx, rows: []Row_Item, 
 	return trailing_foot_pos_from(cx, data_end, bom)
 }
 
-// Reports whether the surviving text immediately before `eof_pos` (after trailing row deletions) is empty or ends in `\n`.
+// Whether the surviving text before `eof_pos` (after trailing row deletions) is empty or ends in `\n`.
 @(private = "file", require_results)
 tail_ends_with_nl :: proc "contextless" (cx: ^Dsv_Compose_Cx, rows: []Row_Item, bom, eof_pos: u64) -> bool {
 	tail_pos := eof_pos

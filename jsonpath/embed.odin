@@ -5,8 +5,7 @@ import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
-// `query.Embed_Provider` adapter for `~jsonpath(...)` cross-language invocation.
-// Pure RFC 9535: zero syntax extensions to JSONPath and zero cross-imports of `jq/`, `sql/`, or `engine/`.
+// `query.Embed_Provider` adapter for `~jsonpath(...)`.
 
 embed_provider :: proc "contextless" () -> query.Embed_Provider {
 	return {

@@ -21,7 +21,7 @@ eval_dsv_num_pred_cell :: #force_inline proc "contextless" (
 	if n == 0 {
 		return false, true
 	}
-	// Ultra-fast exact integer parse for canonical JSON integers (e.g. "9402", "-12", "0").
+	// Fast exact integer parse for canonical JSON integers (e.g. "9402", "-12", "0").
 	if pred.rhs_is_int && n <= 18 {
 		i := 0
 		neg := false
@@ -145,7 +145,7 @@ append_dsv_full_row_as_tabular :: #force_inline proc(
 	stack: []u8,
 	scratch: ^[dynamic]u8,
 ) -> runtime.Allocator_Error #no_bounds_check {
-	// Zero-copy raw row shortcut: strict unquoted CSV->CSV or TSV->TSV row is already canonical!
+	// Zero-copy raw row shortcut: strict unquoted CSV->CSV or TSV->TSV row is already canonical.
 	if !row.had_quoted && ((dspec == .Csv && out_mode == .Csv && in_delim == ',') || (dspec == .Tsv && out_mode == .Tsv && in_delim == '\t')) {
 		row_len := row.hi - row.lo
 		buf_ensure(buf, row_len + 1) or_return

@@ -134,7 +134,7 @@ put_verbatim_cells :: proc(t: ^Table_Write, first: tape.Node_Index, cells: int) 
 // scalars, multi-cell nulls, verbatim quoted CSV cells, and verbatim escaped TSV cells) and follow one another a
 // delimiter byte apart. Under `translate`, copies plain spans and replaces delimiters in place. Returns how many cells
 // were written, 0 for none, or -1 under `translate` when the run contains a target-special byte.
-// Invariant: `left >= 1` and `first + tape.Node_Index(left) <= tape.Node_Index(len(doc.nodes))`.
+// Requires `left >= 1` and `first + left <= len(doc.nodes)`.
 @(private = "file")
 put_verbatim_run :: proc(t: ^Table_Write, first: tape.Node_Index, left, row_cells, j_start: int) -> int #no_bounds_check {
 	when ODIN_ENDIAN != .Little {
@@ -276,7 +276,6 @@ put_verbatim_run :: proc(t: ^Table_Write, first: tape.Node_Index, left, row_cell
 }
 
 // Writes the cell at `at`, the `j`th of its record, as its kind spells it.
-// Invariant: `at` is a valid index in `t.w.doc.nodes`.
 @(private)
 put_cell_of :: proc(t: ^Table_Write, at: tape.Node_Index, j: int) -> bool #no_bounds_check {
 	w := t.w
@@ -344,7 +343,7 @@ put_cell_of :: proc(t: ^Table_Write, at: tape.Node_Index, j: int) -> bool #no_bo
 // Writes `s` as cell `j` of its record, the text of node `at`, which reads back as a string, or with `typed` as the
 // number or boolean it spells. A cell must not read as another value: empty as null, an untyped `true` or number as
 // typed under `infer`, a first cell as a comment line, the text's first bytes as a byte order mark. False with `w.err`
-// set when the spec cannot hold it. Invariant: `len(b) > 0` dominates `b[0]`, and `t.tables.lead` is `[256]bool`.
+// set when the spec cannot hold it.
 @(private)
 write_cell :: #force_inline proc(t: ^Table_Write, at: tape.Node_Index, s: string, j: int, typed: bool) -> bool #no_bounds_check {
 	b := transmute([]u8)s
@@ -362,7 +361,7 @@ write_cell :: #force_inline proc(t: ^Table_Write, at: tape.Node_Index, s: string
 }
 
 // `write_cell` for a cell that is empty, holds a byte its spec must quote, escape or refuse, or starts with a byte that
-// may make it read as another value. Invariant: every `b[...]` index is dominated by `len(b) > 0`.
+// may make it read as another value.
 @(private = "file", cold)
 write_cell_spelled :: #force_no_inline proc(t: ^Table_Write, at: tape.Node_Index, b: []u8, j: int, typed, known_special: bool) -> bool #no_bounds_check {
 	if write_cell_spelled_body(t.out, t.cells, t.d, b, j, t.started, t.keys, typed, known_special) {
@@ -372,7 +371,7 @@ write_cell_spelled :: #force_no_inline proc(t: ^Table_Write, at: tape.Node_Index
 }
 
 // Writes cell `b` to `out` under `(cells, d)` when `b` is empty, holds a special byte, or starts with a leading trigger
-// byte. Returns `false` if `b` has no spelling under `cells`/`d`. Invariant: every `b[...]` index is dominated by `len(b) > 0`.
+// byte. Returns `false` if `b` has no spelling under `cells`/`d`.
 @(private, cold)
 write_cell_spelled_out :: #force_no_inline proc(out: ^write.Out, cells: Cells, d: tape.Dsv_Options, b: []u8, j: int, started: bool, keys: int, typed, known_special: bool) -> bool #no_bounds_check {
 	return write_cell_spelled_body(out, cells, d, b, j, started, keys, typed, known_special)
@@ -457,7 +456,7 @@ write_cell_spelled_body :: #force_inline proc(out: ^write.Out, cells: Cells, d: 
 }
 
 // Whether `b` holds a byte of `tb.special`. A cell of 16 bytes or more is searched a block at a time out of line,
-// so a short cell, the common one, takes no call. Invariant: `tb.special` is `[256]bool` indexed by `u8`.
+// so a short cell, the common one, takes no call.
 @(private)
 has_special_tables :: #force_inline proc "contextless" (tb: ^Cell_Tables, cells: Cells, b: []u8) -> bool #no_bounds_check {
 	when !kernel.NO_SIMD {
@@ -491,7 +490,7 @@ when !kernel.NO_SIMD {
 		return kernel.any_lane16(hit)
 	}
 
-	// Invariant: `len(b) >= 16` so `len(b) - 16 >= 0` and every 16-byte load stays within `b`.
+	// Requires `len(b) >= 16` so every 16-byte load stays within `b`.
 	@(private = "file")
 	has_special_long_lanes :: #force_inline proc "contextless" (probe: ^[SPECIAL_MAX]Lanes16, b: []u8, $N: int) -> bool #no_bounds_check {
 		p := raw_data(b)
@@ -504,7 +503,7 @@ when !kernel.NO_SIMD {
 		return i < len(b) && has_special16(kernel.load16(p[len(b) - 16:]), probe, N)
 	}
 
-	// Invariant: `len(b) >= 16`, satisfying `has_special_long_lanes`.
+	// Requires `len(b) >= 16`.
 	@(private = "file")
 	has_special_tables_long :: #force_no_inline proc "contextless" (tb: ^Cell_Tables, cells: Cells, b: []u8) -> bool #no_bounds_check {
 		if cells == .Escaped {
@@ -516,8 +515,8 @@ when !kernel.NO_SIMD {
 		return has_special_long_lanes(&tb.probe, b, 4)
 	}
 
-	// Single-pass 16-byte SIMD check + copy for `put_verbatim_run`'s translate path; returns false if any byte is special.
-	// Invariant: `n >= 16` and `dst`/`src` each cover at least `n` non-overlapping bytes.
+	// Single-pass 16-byte SIMD check and copy for `put_verbatim_run`'s translate path; returns false if any byte is special.
+	// Requires `n >= 16` and non-overlapping `dst`/`src` of at least `n` bytes.
 	@(private = "file")
 	copy_no_special_lanes :: #force_inline proc "contextless" (dst, src: [^]u8, n: int, probe: ^[SPECIAL_MAX]Lanes16, $N: int) -> bool #no_bounds_check {
 		step :: #force_inline proc "contextless" (dst, src: [^]u8, probe: ^[SPECIAL_MAX]Lanes16, $N: int) -> bool #no_bounds_check {
@@ -539,7 +538,7 @@ when !kernel.NO_SIMD {
 }
 
 // Copies `src[:n]` to `dst[:n]` in one pass if no byte is in `tb.special`; returns false on a special byte (leaving
-// caller cursor unchanged). Invariant: `dst` and `src` do not overlap and each holds at least `n` bytes.
+// caller cursor unchanged). `dst` and `src` must not overlap.
 @(private = "file")
 copy_if_no_special :: #force_inline proc "contextless" (tb: ^Cell_Tables, cells: Cells, dst, src: [^]u8, n: int) -> bool #no_bounds_check {
 	when !kernel.NO_SIMD {

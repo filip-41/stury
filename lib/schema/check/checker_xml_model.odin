@@ -7,9 +7,7 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
-// ============================================================================
-// Schema-guided XML scalar lexical parsing (XSD whitespace collapse + `+5`, `1`/`0`)
-// ============================================================================
+// Schema-guided XML scalar lexical parsing (XSD whitespace collapse, `+5`, `1`/`0`).
 
 @(private = "file")
 is_xml_ws :: #force_inline proc "contextless" (b: u8) -> bool {
@@ -181,9 +179,7 @@ eval_xml_scalar_leaf :: #force_no_inline proc(h: ^Checker, l: ^rules.Leaf, t: ta
 	return eval_scalar_leaf(h, l, {lo = 0, n = u32(len(text)), kind = .Number, role = .Value, spelling = 0})
 }
 
-// ============================================================================
-// Ordered XML content-model enforcement (Glushkov NFA & O(N) linear sequence)
-// ============================================================================
+// Ordered XML content-model enforcement (Glushkov NFA and linear sequence).
 
 @(private = "file")
 xml_cm_top :: #force_inline proc "contextless" (h: ^Checker, depth: int) -> ^Xml_Cm_Frame #no_bounds_check {
@@ -431,7 +427,6 @@ xml_cm_close :: #force_no_inline proc(
 }
 
 // Single cold XML close hook called from `on_end_cold` only when `.Xml_Check in f.flags`.
-// Keeps JSON/YAML/TOML/CBOR `on_end_cold` at zero extra registers and zero extra instructions.
 @(private, cold)
 on_end_xml_cold :: #force_no_inline proc(h: ^Checker, f: ^Frame, s: hook.Regs) -> (hook.Regs, hook.Action, bool) #no_bounds_check {
 	cleanup_frame :: #force_inline proc(h: ^Checker, f: ^Frame) {

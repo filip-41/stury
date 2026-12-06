@@ -9,7 +9,7 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/model"
 import "stury:lib/schema/schema"
 
-// ---- Rule Mapping & Finding Recorders ----
+// Rule mapping and finding recorders.
 
 @(private)
 ci_schema_rule :: proc(kind: model.Error_Kind, keyword: string) -> (code, rule_name: string) {

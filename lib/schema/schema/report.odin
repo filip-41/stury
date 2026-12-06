@@ -1,5 +1,4 @@
 // The JSON Schema 2020-12 Basic Output (§12.4.2) of a check's errors, as a document any format's writer spells.
-// Zero `context.temp_allocator`, zero `core:os`, WASM-clean.
 package schema
 
 import "base:runtime"

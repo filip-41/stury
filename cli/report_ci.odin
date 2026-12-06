@@ -7,7 +7,7 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 
-// ---- CI-Native Reporting (`--report json|sarif|github|gitlab|junit`) ----
+// CI reporting (`--report json|sarif|github|gitlab|junit`).
 
 SARIF_SCHEMA_URI :: "https://json.schemastore.org/sarif-2.1.0.json"
 SARIF_VERSION :: "2.1.0"
@@ -210,8 +210,8 @@ ci_next_seg :: proc "contextless" (s: string, pos: ^int) -> (seg: string, ok: bo
 	return s[start:i], true
 }
 
-// Computes the clean forward-slash relative path from clean absolute `abs_base` to clean absolute `abs_target`.
-// Allocates strictly one result string on `dst_alloc` (zero scratch allocations).
+// Clean forward-slash relative path from clean absolute `abs_base` to clean absolute `abs_target`.
+// Allocates a single result string on `dst_alloc` with no scratch allocations.
 @(private)
 ci_rel_path :: proc(abs_base, abs_target: string, dst_alloc: runtime.Allocator) -> (string, runtime.Allocator_Error) {
 	b_clean := ci_trim_trailing_slash(abs_base)

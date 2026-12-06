@@ -4,8 +4,8 @@ import "base:intrinsics"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
-// Freestanding Excel (`.xlsx`) and OpenDocument Spreadsheet (`.ods`) format descriptors,
-// fault rules, and zero-copy numeric/text readers.
+// Excel (`.xlsx`) and OpenDocument Spreadsheet (`.ods`) format descriptors,
+// fault rules, and numeric/text readers.
 
 Spec :: enum u8 {
 	Xlsx, // Office Open XML Workbook (`.xlsx`)

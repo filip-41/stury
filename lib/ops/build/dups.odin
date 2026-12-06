@@ -100,7 +100,7 @@ dup_table_spill :: #force_no_inline proc(room: []Dup_Slot, spill: ^[dynamic]Dup_
 }
 
 // Scans one complete object `obj` at index `at` for repeated keys, through a pre-zeroed table in `room` or, for more
-// members than it holds, in `spill`. Objects must be scanned in strictly ascending pre-order `at` so that any stale
+// members than it holds, in `spill`. Objects must be scanned in ascending pre-order `at` so that any stale
 // slot from an earlier object falls outside `(at, at + obj.n)` and is treated as empty without re-zeroing the table.
 // `.Refuse` ends at the first repeat, which is the smallest since the keys are read in node order.
 // `#no_bounds_check` invariant: `at + Node_Index(obj.n) <= Node_Index(len(doc.nodes))` and every key at `m` has a value

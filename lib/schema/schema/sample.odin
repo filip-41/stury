@@ -1,5 +1,4 @@
 // Seeded deterministic sample documents of a `rules.Description`, each verified against `check.check_document`.
-// Zero `core:mem/virtual`, zero `context.temp_allocator`, explicit depth bound.
 package schema
 
 import "base:intrinsics"

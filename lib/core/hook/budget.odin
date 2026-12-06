@@ -21,7 +21,7 @@ took :: #force_inline proc "contextless" (err: runtime.Allocator_Error, p: rawpt
 	return nil
 }
 
-// Reports whether `a` is the runtime's thread-safe heap allocator (always false on freestanding/Wasm).
+// Whether `a` is the runtime's thread-safe heap allocator (always false on freestanding/Wasm).
 @(require_results)
 is_thread_safe_heap :: proc "contextless" (a: runtime.Allocator) -> bool {
 	when ODIN_OS == .Freestanding || ODIN_ARCH == .wasm32 || ODIN_ARCH == .wasm64p32 {
@@ -39,7 +39,7 @@ is_thread_safe_heap :: proc "contextless" (a: runtime.Allocator) -> bool {
 	}
 }
 
-// Reports whether `a` supports freeing individual blocks so sibling allocations do not pin a growing buffer.
+// Whether `a` supports freeing individual blocks so sibling allocations do not pin a growing buffer.
 @(require_results)
 allocator_has_free :: proc(a: runtime.Allocator) -> bool {
 	when !ODIN_DEFAULT_TO_NIL_ALLOCATOR && !ODIN_DEFAULT_TO_PANIC_ALLOCATOR {
@@ -55,7 +55,7 @@ allocator_has_free :: proc(a: runtime.Allocator) -> bool {
 	return err == nil && .Free in set
 }
 
-// Reports whether `a` and `c` are identical or the direct symmetric `Memory_Budget` pair `(budget, budget.peer)`
+// Whether `a` and `c` are identical or the direct symmetric `Memory_Budget` pair `(budget, budget.peer)`
 // over the same backing (for `doc.counts` ownership transfer; does not unwrap arbitrary wrapper chains).
 @(require_results)
 same_backing :: proc "contextless" (budget: ^Memory_Budget, a, c: runtime.Allocator) -> bool {
@@ -132,7 +132,7 @@ Memory_Budget :: struct {
 // Returns an allocator over `m.backing` that caps live allocations at `m.limit` bytes. Thread-safe backings
 // (runtime heap or `Locked_Allocator`) use atomic RMW accounting so concurrent workers share `m` without races;
 // non-thread-safe backings (single-threaded or externally mutex-guarded) use relaxed atomic loads/stores so peered
-// reads remain race-free with zero LL/SC or lock-prefix overhead.
+// reads remain race-free without LL/SC or lock-prefix RMWs.
 @(require_results)
 memory_budget :: proc "contextless" (m: ^Memory_Budget) -> runtime.Allocator {
 	when SINGLE_THREADED_WASM {

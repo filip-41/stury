@@ -8,7 +8,7 @@ import "stury:lib/core/tape"
 // Direct-marshaler plan inspection helpers, sort-key utilities, fast key-byte copies, and out-of-line
 // emitters for primitive lists, maps, bit sets, and rare scalars.
 
-// Number of metadata slots in `plan` (strict upper bound on `struct_id` and `member_id` indices).
+// Number of metadata slots in `plan` (upper bound on `struct_id` and `member_id` indices).
 @(require_results)
 plan_meta_count :: proc "contextless" (plan: ^Plan) -> int {
 	return len(plan.meta)
@@ -212,7 +212,7 @@ direct_put_prim_list :: #force_no_inline proc(
 // Tight loop for `map[string]i64` and `map[string]string` (unsorted, lexicographic when `SORTED && !LEN_FIRST`,
 // or length-first canonical CBOR order `(len(s), lex)` when `SORTED && LEN_FIRST`).
 // Invariant: `size_of(string)` (16/8) and `size_of(i64)` (8) both divide Odin's `runtime.MAP_CACHE_LINE_SIZE` (64),
-// so Odin map cells have zero inter-cell padding and `ks`/`vs` can be indexed directly as contiguous arrays.
+// so Odin map cells have no inter-cell padding and `ks`/`vs` can be indexed directly as contiguous arrays.
 #assert(runtime.MAP_CACHE_LINE_SIZE % size_of(string) == 0 && runtime.MAP_CACHE_LINE_SIZE % size_of(i64) == 0)
 @(private, require_results)
 direct_put_flat_string_map :: #force_no_inline proc(

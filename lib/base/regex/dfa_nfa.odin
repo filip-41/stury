@@ -1,7 +1,7 @@
 #+private
 package regex
 
-// Program-to-item lowering and epsilon-closure engine for the automaton builder in dfa_build.odin.
+// Program-to-item lowering and epsilon-closure for the automaton builder.
 
 import "base:intrinsics"
 import "core:slice"

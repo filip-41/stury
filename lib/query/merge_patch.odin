@@ -1,6 +1,6 @@
 package query
 
-// RFC 7396 JSON Merge Patch (`apply_merge_patch`, `diff_merge_patch`), using explicit heap stacks (zero native recursion).
+// RFC 7396 JSON Merge Patch (`apply_merge_patch`, `diff_merge_patch`), using explicit heap stacks.
 
 @(private = "file")
 Merge_Patch_Frame :: struct {

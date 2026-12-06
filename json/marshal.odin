@@ -59,7 +59,7 @@ JSON_MEMBER_ROOM :: 1 + 256 + 16 + JSON_LEAF_ROOM
 // Room reserved in pretty mode: covers close indent + `}` + `,` + next-struct indent during list-of-structs frame reuse.
 @(private = "file")
 JSON_PRETTY_CLOSE_ROOM :: 2 * (1 + JSON_LINE_MAX) + 32
-// Guaranteed free bytes ahead of `p` when `uintptr(p) <= uintptr(limit)`.
+// Free bytes ahead of `p` when `uintptr(p) <= uintptr(limit)`.
 @(private)
 JSON_COMPACT_SLOP :: JSON_MEMBER_ROOM
 @(private)
@@ -287,7 +287,7 @@ json_put_key_after :: #force_inline proc "contextless" (p: [^]u8, $PRETTY: bool)
 	}
 }
 
-// Invariant: caller guarantees >= JSON_LEAF_ROOM (64) writable bytes at `p`.
+// Needs >= `JSON_LEAF_ROOM` (64) writable bytes at `p`.
 @(private = "file")
 json_put_rare :: #force_inline proc "contextless" (p: [^]u8, s: typed.Direct_Scalar) -> ([^]u8, bool) #no_bounds_check {
 	switch s.kind {
@@ -315,7 +315,7 @@ json_put_rare :: #force_inline proc "contextless" (p: [^]u8, s: typed.Direct_Sca
 	return p, false
 }
 
-// Invariant: caller guarantees >= 2 writable bytes at `p`. Objects defer `{` in `init_aux` so empty/all-omitted structs close as `{}`.
+// Needs >= 2 writable bytes at `p`. Objects defer `{` in `init_aux` so empty or all-omitted structs close as `{}`.
 @(private)
 json_open_container :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> ([^]u8, u32) #no_bounds_check {
 	_ = count

@@ -2,7 +2,7 @@
 // honouring inside git work trees, and `--files-from` list expansion.
 //
 // All state lives in explicit structs (`Walker`, `Walk_Result`) backed by an explicit
-// `runtime.Allocator` — no package-global mutable state and no leaks.
+// `runtime.Allocator`, with no package-global mutable state.
 
 package cli
 

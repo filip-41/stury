@@ -8,9 +8,8 @@ import "core:compress/lz4"
 import "stury:lib/base/zstd"
 import "stury:lib/core/tape"
 
-// Pure-Odin Parquet page decompression (UNCOMPRESSED, SNAPPY, GZIP, LZ4_RAW, ZSTD)
+// Parquet page decompression (UNCOMPRESSED, SNAPPY, GZIP, LZ4_RAW, ZSTD)
 // and compression (UNCOMPRESSED, GZIP, LZ4_RAW).
-// Zero `core:os`, zero `context.temp_allocator`, freestanding WASM-clean.
 
 // Default per-page decompressed cap when `Budget.memory == 0` (256 MiB against malformed length bombs).
 @(private = "file")
@@ -24,8 +23,7 @@ effective_decomp_limit :: #force_inline proc "contextless" (budget: tape.Budget)
 	return DEFAULT_MAX_DECOMP_BYTES
 }
 
-// Decompresses a Parquet page payload into `out` (reusing its capacity), validating exact uncompressed length
-// and enforcing `max_decomp` against decompression bombs.
+// Decompresses a Parquet page payload into `out`, checking `uncomp_size` against `max_decomp`.
 @(private, require_results)
 decompress_page :: proc(
 	out: ^[dynamic]u8,
@@ -122,7 +120,6 @@ decompress_page :: proc(
 	}
 }
 
-// Compresses a Parquet page payload into `out`.
 @(private, require_results)
 compress_page :: proc(
 	out: ^[dynamic]u8,
@@ -152,7 +149,7 @@ compress_page :: proc(
 	return src, nil
 }
 
-// Pure-Odin Snappy raw block decompressor with strict output cap and overflow-safe bounds checks.
+// Snappy raw block decompressor with output cap and bounds checks.
 @(private = "file", require_results)
 snappy_decompress :: proc(out: ^[dynamic]u8, src: []u8, expected_len: int, max_decomp: u64, at: u64) -> tape.Error {
 	pos := 0

@@ -233,7 +233,7 @@ number_spelling :: proc(w: ^write.Tree, at: tape.Node_Index, buf: ^[write.NUMBER
 }
 
 // Iterative compact JSON for nested containers inside cells; non-finite floats spell as `NaN`/`Infinity`/`-Infinity`,
-// and nested container keys collapse to `"[...]"` / `"{...}"` to remain strictly non-recursive.
+// and nested container keys collapse to `"[...]"` / `"{...}"` to avoid recursion.
 @(private = "file", require_results)
 append_compact_json :: proc(dst: ^[dynamic]u8, doc: ^tape.Document, root: tape.Node_Index, sort_keys: bool, allocator: runtime.Allocator) -> write.Error {
 	w: write.Tree

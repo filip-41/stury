@@ -105,7 +105,7 @@ eval_value_record :: proc(h: ^Checker, start_rec: i32, v: rules.Value, depth: in
 	max_d := int(h.budget.depth) if h.budget.depth > 0 else int(tape.DEFAULT_DEPTH)
 	if depth_exceeded(h, depth > max_d) { return false }
 
-	// Delegate borrowed tape `Node_Ref`s directly to the document checker (zero copying).
+	// Delegate borrowed tape `Node_Ref`s directly to the document checker.
 	if ref, is_ref := v.(rules.Node_Ref); is_ref {
 		if ref.doc != nil && uint(ref.node) < uint(len(ref.doc.nodes)) {
 			return subcheck_node(h, ref.doc, ref.node, start_rec, nil, &h.plan.records[start_rec], quiet = h.quiet)

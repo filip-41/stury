@@ -91,7 +91,7 @@ append_dsv_cell_bytes :: proc(cx: ^Dsv_Compose_Cx, b: []u8, col: int, typed: boo
 		return nil
 	}
 	if len(b) <= 1024 {
-		// Worst-case escaped/quoted expansion of <= 1024 B fits in ROOM_MAX (4096 B) with zero heap allocations.
+		// Worst-case escaped/quoted expansion of <= 1024 B fits in ROOM_MAX (4096 B) without heap allocation.
 		stack_buf: [ops_write.ROOM_MAX]u8 = ---
 		wout := ops_write.Out{buf = &stack_buf[0], size = ops_write.ROOM_MAX}
 		if !write_cell_spelled_out(&wout, cx.cells, cx.dopts, b, col, false, 0, typed, known_special) {

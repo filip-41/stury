@@ -4,8 +4,7 @@ import "base:runtime"
 import "core:strings"
 import "stury:lib/core/tape"
 
-// OpenDocument Spreadsheet (`.ods`) archive & `content.xml` structural parser.
-// Cell attribute decoding, cell materialization, and row flushing live in `ods_cells.odin`.
+// OpenDocument Spreadsheet (`.ods`) archive and `content.xml` parser.
 
 @(private) ODS_MIMETYPE     :: "application/vnd.oasis.opendocument.spreadsheet"
 @(private) MAX_SPACE_REPEAT :: u64(65_536)

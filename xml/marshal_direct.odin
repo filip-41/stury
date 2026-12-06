@@ -21,7 +21,7 @@ XML_INLINE_STR_MAX :: 192
 // Maximum nesting depth for the direct marshaler (fits `[64]` `tag_stack` with `depth + 1`).
 @(private = "file")
 XML_MAX_DIRECT_DEPTH :: 28
-// Guaranteed writable bytes ahead of `p` when `uintptr(p) <= uintptr(limit)`:
+// Writable bytes ahead of `p` when `uintptr(p) <= uintptr(limit)`:
 // `</prev>` (<= 243 B) + `<next>` (<= 242 B) + inline string (<= 192 B) + 16 B copy pad = 693 B <= 768 B.
 @(private)
 XML_SLOP :: 768
@@ -193,8 +193,7 @@ xml_write_close :: #force_inline proc "contextless" (p: [^]u8, tag: Xml_Tag) -> 
 	return p[3 + n:]
 }
 
-// Ensures `need` bytes plus `XML_SLOP` trailing headroom remain ahead of `p`, preserving `marshal_direct`'s
-// `p <= limit` invariant for subsequent inline writes.
+// Reserves `need` bytes plus `XML_SLOP` headroom ahead of `p` to keep `p <= limit` for subsequent inline writes.
 @(private = "file")
 xml_ensure :: #force_inline proc(fx: ^Fast_Xml, buf, p, limit: [^]u8, need: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
 	if uintptr(p) + uintptr(need) <= uintptr(limit) {

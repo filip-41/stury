@@ -4,9 +4,8 @@ import "stury:lib/base/kernel"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
-// Tier-aware tail-call dispatchers for the walk's hot states. On `amd64` when `!LAX && T != STATE_TIER`, each jumps to
-// the AVX2 `.V3` specialization in `states_v3_amd64.odin`; on all other targets and tiers, each jumps straight to the
-// floor-tier state with zero extra codegen.
+// Tier-aware tail-call dispatchers for the walk's hot states: AVX2 `.V3` on `amd64` when `!LAX && T != STATE_TIER`,
+// otherwise the floor-tier state directly.
 
 @(private)
 go_value :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {

@@ -10,7 +10,7 @@ import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/schema/model"
 
-// ---- Project Configuration Loading, Validation & Diagnostics ----
+// Project configuration loading, validation, and diagnostics.
 
 @(private = "file", rodata)
 ROOT_KEYS := [?]string{"version", "defaults", "files", "check", "fmt", "rules", "filters"}
@@ -218,7 +218,7 @@ print_config_error_field :: proc(lc: ^Config_Load_Ctx, base_ptr, field, msg: str
 	print_config_error_at(lc, ptr, msg)
 }
 
-// ---- Reusable Semantic Field Validators ----
+// ---- Semantic field validators
 
 @(private)
 validate_char_field :: proc(lc: ^Config_Load_Ctx, base_ptr, field, val: string) -> (u8, bool) {
@@ -352,7 +352,7 @@ compile_glob_list :: proc(lc: ^Config_Load_Ctx, patterns: []string, ptr_prefix: 
 	return gl, rc, true
 }
 
-// ---- Model Diagnostics ----
+// ---- Model diagnostics
 
 @(private = "file")
 valid_keys_for_parent :: proc(parent_ptr: string) -> []string {

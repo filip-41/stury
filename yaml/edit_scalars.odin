@@ -8,7 +8,7 @@ import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import ops_write "stury:lib/ops/write"
 
-// YAML edit value validation, overlay scalar spelling, zero-allocation scalar classification, and key formatting.
+// YAML edit value validation, overlay scalar spelling, scalar classification, and key formatting.
 
 @(private)
 validate_raw_value :: proc(raw: []u8, spec: Spec, yaml_opts: tape.Yaml_Options, a: runtime.Allocator) -> Edit_Error {
@@ -261,7 +261,7 @@ may_be_block :: proc "contextless" (t: []u8) -> bool {
 	return false
 }
 
-// Zero-allocation classifier for single-line YAML scalars guaranteed to be inline (plain, single-quoted, or double-quoted).
+// Classifies single-line inline YAML scalars (plain, single-quoted, or double-quoted) without allocating.
 @(private)
 is_simple_yaml_scalar :: proc "contextless" (t: []u8) -> bool #no_bounds_check {
 	n := len(t)
@@ -314,7 +314,7 @@ is_simple_yaml_scalar :: proc "contextless" (t: []u8) -> bool #no_bounds_check {
 	return false
 }
 
-// Zero-allocation validator for simple single-line ASCII Core YAML scalar fragments produced by scalar edits.
+// Validates single-line ASCII Core YAML scalar fragments without allocating.
 @(private)
 is_valid_simple_core_scalar :: proc "contextless" (t: []u8) -> bool #no_bounds_check {
 	n := len(t)

@@ -9,8 +9,8 @@ import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 import "stury:lib/schema/model"
 
-// Loads `src`, a JSON/JSONC/JSON5 text of `spec`, directly into `out` according to compiled model `m`
-// by streaming tokens over the format walk with zero intermediate `tape.Document` allocation.
+// Loads `src`, a JSON, JSONC, or JSON5 text of `spec`, into `out` under compiled model `m`
+// by streaming tokens over the format walk without building a `tape.Document`.
 @(require_results)
 load :: #force_inline proc(
 	m: ^model.Model($T), src: []u8, out: ^T, spec := Spec.Json,
@@ -61,9 +61,9 @@ load_run :: #force_no_inline proc(
 	return model.load_stream_one(mv, src, &FORMATS[S], out, sink, opts, walk_opts, allocator, H, walk, build_fb)
 }
 
-// One-shot partial decode of JSON/JSONC/JSON5 prefix `src` into `out` under compiled model `m`.
+// One-shot partial decode of JSON, JSONC, or JSON5 prefix `src` into `out` under compiled model `m`.
 // Open containers defer close-only checks while closed containers and scalars validate eagerly;
-// if the root value closed, trailing bytes are validated strictly before returning `.Complete`.
+// if the root value closed, trailing bytes are validated before returning `.Complete`.
 // `Partial_Result.complete` is caller-owned (free via `model.destroy(&res.complete, allocator)` when the root struct has >128 fields).
 @(require_results)
 load_partial :: #force_inline proc(

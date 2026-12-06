@@ -21,7 +21,7 @@ Decimal :: distinct Number_Text
 @(private)
 Carrier :: struct { type: typeid, tag: string, subject: Value_Kinds, kinds: rules.Kinds, encoding: string }
 
-// Canonical padded base64 text.
+// Padded base64 text.
 @(private)
 BASE64_PATTERN :: `^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$`
 
@@ -57,7 +57,7 @@ builtin_carrier_kind :: proc(ti: ^runtime.Type_Info) -> Type_Kind {
 		cur = named.base
 	}
 	// In Odin RTTI, `distinct T` over a named struct/union points directly to `type_info_base(T)`.
-	// Match unique structural bases (`time.Time`, `Number_Text`, `rules.Value`) — never primitives (`string`, `[]u8`).
+	// Match unique structural bases (`time.Time`, `Number_Text`, `rules.Value`), never primitives (`string`, `[]u8`).
 	if ti != nil {
 		switch runtime.type_info_base(ti).id {
 		case runtime.type_info_base(type_info_of(time.Time)).id:   return .Time

@@ -13,7 +13,7 @@ import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:stury"
 
-// ---- Null Input, Each-Files, Special Modes (`-R`, `-s`, `--stream`) ----
+// Null input, `--each`, and special modes (`-R`, `-s`, `--stream`).
 
 @(private)
 run_null_input :: proc(

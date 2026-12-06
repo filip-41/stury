@@ -8,8 +8,6 @@ import "core:strings"
 import "stury:lib/core/tape"
 
 // Sparse, handle-addressed delta tree over an immutable `base: ^tape.Document`.
-// Value/fact mutations live in `overlay_value.odin`, container mutations in `overlay_container.odin`,
-// concrete path edits in `overlay_path.odin`, and effective container views in `overlay_view.odin`.
 
 Handle :: struct {
 	idx, gen: u32,

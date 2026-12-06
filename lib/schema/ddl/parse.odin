@@ -1,5 +1,4 @@
 // SQL DDL core parser state, statement dispatch, `ALTER TABLE`, `CREATE TYPE ... AS ENUM`, and statement skipping.
-// Zero `core:os`, zero `core:mem/virtual`, zero `context.temp_allocator`, WASM-clean.
 package ddl
 
 import "base:runtime"

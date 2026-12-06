@@ -130,7 +130,7 @@ print_inclusion :: proc(osink: ^Out_Stream, sb: ^strings.Builder, as_json: bool,
 	return out_stream_write(osink, transmute([]u8)strings.to_string(sb^))
 }
 
-// ---- `stury schema` ----
+// ---- `stury schema`
 
 @(private)
 infer_one_desc :: proc(o: ^Options, path: string, stdin_override: Maybe([]u8), runner: ^tape.Runner, stderr_w: io.Writer, alloc: runtime.Allocator, xml_desc: ^engine.Schema_Description = nil) -> (engine.Schema_Description, int) {

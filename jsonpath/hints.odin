@@ -5,8 +5,7 @@ import "core:slice"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
-// Plan hint extraction (Hint 1 `Per_Element_Split`, Hint 2 `Projection_Template`)
-// and cross-language `~jsonpath(...)` composition (`compose_plan`, `output_prefix`).
+// Plan hints (`Per_Element_Split`, `Projection_Template`) and `~jsonpath(...)` plan composition.
 
 @(private = "file")
 static_selector_step :: proc "contextless" (sel: Selector) -> (tape.Step, bool) {
@@ -154,8 +153,8 @@ uses_root_ref :: proc(segs: []Segment, expr: ^Expr, scratch: runtime.Allocator) 
 	return false, nil
 }
 
-// Composes `prog` with a downstream `out_need` for cross-language `~jsonpath(...)` embedding:
-// pushes downstream `Demand_Path` suffixes through `prog`'s segments and inherits Hint 1 `Per_Element_Split`.
+// Composes `prog` with a downstream `out_need` for `~jsonpath(...)` embedding:
+// pushes downstream `Demand_Path` suffixes through `prog`'s segments and inherits `Per_Element_Split`.
 @(private)
 compose_plan :: proc(prog: ^Program, out_need: query.Source_Demand, allocator: runtime.Allocator) -> (plan: query.Plan, ok: bool) {
 	if prog == nil {
@@ -177,7 +176,7 @@ compose_plan :: proc(prog: ^Program, out_need: query.Source_Demand, allocator: r
 	}
 	plan.main = main_d
 
-	// Extract Hint 1 (`Per_Element_Split`) with composed `each_demand` so e.g. `SELECT id FROM ~jsonpath('$.orders[*]')`
+	// Propagate `Per_Element_Split` with composed `each_demand` so e.g. `SELECT id FROM ~jsonpath('$.orders[*]')`
 	// inherits `Spine_Parallel` with `each=partial [.id]`.
 	segs := prog.root.segments
 	if len(segs) > 0 {
@@ -185,7 +184,7 @@ compose_plan :: proc(prog: ^Program, out_need: query.Source_Demand, allocator: r
 		if perr == nil && split_idx >= 0 && segs[split_idx].kind == .Child && len(segs[split_idx].selectors) == 1 {
 			split_sel := segs[split_idx].selectors[0]
 			rest := segs[split_idx + 1:]
-			// Inherit Hint 1 `Per_Element_Split` ONLY for pure `$.prefix[*]` (no filter, no trailing segments)
+			// Inherit `Per_Element_Split` only for pure `$.prefix[*]` (no filter, no trailing segments)
 			// so outer `Spine_Parallel` never bypasses JSONPath filters or nested steps.
 			if split_sel.kind == .Wildcard && len(rest) == 0 {
 				each_d, eerr := collect_demand(nil, nil, .Whole, scratch, allocator, out_need)
@@ -210,8 +209,8 @@ compose_plan :: proc(prog: ^Program, out_need: query.Source_Demand, allocator: r
 	return plan, true
 }
 
-// Returns the exact static output prefix of `prog` when every segment is a single-selector child step
-// (name, index, wildcard, or filter), enabling `check --filter` composition across `~jsonpath(...)`.
+// Exact static output prefix of `prog` when every segment is a single-selector child step
+// (name, index, wildcard, or filter), for `check --filter` composition across `~jsonpath(...)`.
 @(private)
 output_prefix :: proc(prog: ^Program, allocator: runtime.Allocator) -> (steps: []tape.Step, exact: bool, err: runtime.Allocator_Error) {
 	if prog == nil {

@@ -5,7 +5,6 @@ import "stury:lib/core/docbuf"
 import "stury:lib/core/tape"
 
 // `walk_fragment` incremental tape splice (`splice_document`) and fragment shifting (`shift_fragment_tape`).
-// Document assembly, offset/count/fact/ext splicing live in `splice_doc_assemble.odin`.
 
 @(private)
 is_placed_key :: #force_inline proc "contextless" (nd: tape.Node) -> bool {
@@ -15,7 +14,7 @@ is_placed_key :: #force_inline proc "contextless" (nd: tape.Node) -> bool {
 // Consumes and zeroes `d`, shifting its offsets by `base_lo - strip_bytes` and dropping `strip_nodes`
 // wrapper prefix nodes. When `strip_nodes == 0 && strip_bytes == 0` and `d` owns heap slices from
 // `allocator` (neither `.Mapped_Nodes` nor `.Borrowed`), transfers `d`'s buffers directly.
-// Offsets strictly below `strip_bytes` are intentionally left unshifted for synthetic wrapper nodes.
+// Offsets below `strip_bytes` are left unshifted for synthetic wrapper nodes.
 @(require_results)
 shift_fragment_tape :: proc(
 	d: ^tape.Document,

@@ -7,7 +7,6 @@ import "stury:lib/core/docbuf"
 import "stury:lib/core/tape"
 
 // Standalone `tape.Document` materialization of an overlay subtree (`materialize_subtree`).
-// Fact emission lives in `materialize_facts.odin`.
 
 Materialize_Flag :: enum u8 {
 	Dedup_Keys,

@@ -200,14 +200,14 @@ exec_dsv_records_coarse_parallel :: proc(
 		return {}, 0, false
 	}
 
-	// Fast path 2a: direct CSV/TSV -> compact/pretty2 JSON for identity `.` (`to_json`), with or without `--infer`.
+	// Direct CSV/TSV -> compact/pretty2 JSON for identity `.` (`to_json`), with or without `--infer`.
 	if opts.fast_json != .None && !dec.keep_facts && !dec.keep_origins && opts.coalesce_emit && dsv_fast_eligible(dspec, ro, opts, allow_infer = true) {
 		if fres, ftail, ok := exec_dsv_fast_json_parallel(src, dspec, ro, opts); ok {
 			return fres, ftail, true
 		}
 	}
 
-	// General path 2b: coarse parallel DSV chunks with per-chunk `dsv.records_scan` + per-chunk worker.
+	// General coarse parallel DSV chunks with per-chunk `dsv.records_scan` and per-chunk worker.
 	if !dsv_fast_eligible(dspec, ro, opts, allow_infer = true) || opts.need_record_index {
 		return {}, 0, false
 	}

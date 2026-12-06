@@ -7,8 +7,7 @@ import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
-// Freestanding XLSX and ODS writer entry points (`write`, `write_to`),
-// cell text/number formatting helpers, and shared row/column helpers.
+// XLSX and ODS writer entry points (`write`, `write_to`) and cell formatting helpers.
 
 Write_Options :: ops_write.Options
 Write_Error :: ops_write.Error

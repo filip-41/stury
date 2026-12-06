@@ -143,7 +143,7 @@ scanner_take :: #force_inline proc "contextless" (h: ^Scanner, s: hook.Regs, t: 
 	return scanner_value(h, s, t, false)
 }
 
-// Inline equality check for an undecoded key token `t` of at most 16 bytes against `name`, with zero calls.
+// Inline equality check for an undecoded key token `t` of at most 16 bytes against `name`.
 // Caller guarantees `!tape.text_decodes(t) && t.n <= 16 && t.lo + u64(t.n) <= u64(len(src))`.
 @(private = "file", require_results)
 scan_key_short_eq :: #force_inline proc "contextless" (src: []u8, t: tape.Token, name: string) -> bool #no_bounds_check {

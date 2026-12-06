@@ -5,7 +5,7 @@ import "stury:lib/base/spell"
 import "stury:lib/core/docbuf"
 import "stury:lib/core/tape"
 
-// Fact emission and scalar float formatting helpers for `materialize_subtree`.
+// Fact emission and scalar float formatting for `materialize_subtree`.
 
 // Generic rodata `tape.Format` attached to materialized documents when no format-specific `target_format` is passed.
 @(private, rodata)

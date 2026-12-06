@@ -5,8 +5,8 @@ import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
-// Canonical bottom-up hashing over `tape.Document` nodes and virtual XML/HTML `.Group` arrays.
-// Uses an explicit heap stack (`Differ.hash_stack`, zero native recursion) and memoizes node hashes in `Differ.hashes`.
+// Bottom-up hashing over `tape.Document` nodes and virtual XML/HTML `.Group` arrays.
+// Uses an explicit stack (`Differ.hash_stack`) and memoizes node hashes in `Differ.hashes`.
 
 // Hashes eight bytes a step, the last step reading the final eight bytes again when `s` is longer than eight, and a
 // shorter `s` as up to three overlapping loads.

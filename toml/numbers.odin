@@ -97,7 +97,7 @@ digit_group :: proc "contextless" (src: []u8, i, end: int, base: u64, value: ^u6
 
 // Judges a number (or, when `ALLOW_DT` is true, a date-time) starting at `i` (sign, digit, `i`, or `n`). Scans digits
 // once before dispatching to `scan_datetime` only when `ALLOW_DT && !neg` and digits stop on `'-'` at 4 digits or `':'`
-// at 2 digits (including leading-zero dates/times such as `0001-01-01` or `07:32:00`). Guarantees
+// at 2 digits (including leading-zero dates/times such as `0001-01-01` or `07:32:00`). Holds
 // `end == len(src) || terminator(src[end])` for numbers. Common base-10 integers and floats (no `+`, no `_`, <= 18
 // integer digits) finish in one pass; prefixed bases, underscores, `+`, `inf`/`nan`, 19+ digit integers, and faults fall
 // back to `scan_number_slow`.

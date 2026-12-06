@@ -6,7 +6,6 @@ import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 
 // Structural table and dotted-key editing for TOML 1.0 and 1.1.
-// Section scanning and array-of-tables (`[[aot]]`) editing live in `edit_sections.odin`.
 
 @(private = "file")
 leaf_line_range :: proc(cx: ^Section_Cx, kn, vn: tape.Node_Index) -> (Member_Range, bool) {

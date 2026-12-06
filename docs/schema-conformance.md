@@ -8,7 +8,7 @@ stury vendors the official [JSON-Schema-Test-Suite](https://github.com/json-sche
 
 Every compiled schema is verified across all three validation entry points on every test instance:
 
-1. **Streaming verdict** (`json.check` without a sink, zero intermediate DOM)
+1. **Streaming verdict** (`json.check` without a sink, no intermediate DOM)
 2. **Streaming all-errors** (`json.check` with a `check.Sink`)
 3. **Built-document check** (`schema.check_document`)
 

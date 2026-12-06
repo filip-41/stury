@@ -6,7 +6,7 @@ import "core:strings"
 import "core:unicode/utf8"
 import "stury:engine"
 
-// Writes XML 1.0–safe UTF-8 text or attribute value, sanitizing invalid UTF-8 bytes,
+// Writes XML 1.0-safe UTF-8 text or attribute value, sanitizing invalid UTF-8 bytes,
 // illegal XML 1.0 codepoints (`< 0x20` except `\t\n\r`, plus `U+FFFE`/`U+FFFF`), and
 // escaping `\n`/`\r`/`\t` as character references inside attributes.
 @(private = "file")
@@ -142,7 +142,7 @@ emit_junit_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.Allo
 			continue
 		}
 		strings.write_string(&sb, "\">\n")
-		// Strictly 1 `<failure>` per `<testcase>` (JUnit XSD `maxOccurs="1"`).
+		// At most 1 `<failure>` per `<testcase>` (JUnit XSD `maxOccurs="1"`).
 		first := r.findings[head[ci]]
 		primary_code := first.code
 		if counts[ci] > 1 {
@@ -195,7 +195,7 @@ emit_junit_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.Allo
 	return out_stream_write(osink, transmute([]u8)string("  </testsuite>\n</testsuites>\n"))
 }
 
-// ---- Unified RFC 9457 Problem Details Emitter (normal & baselined) ----
+// ---- RFC 9457 Problem Details emitter (normal and baselined)
 
 @(private)
 emit_problem_object :: proc(

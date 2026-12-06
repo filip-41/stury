@@ -70,7 +70,7 @@ scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Yaml_1_
 }
 
 // Validates `src`, a YAML text of `spec`, against compiled schema `plan` by streaming tokens directly into
-// `schema_check.Checker` with zero intermediate `tape.Document` allocation.
+// `schema_check.Checker` without building a `tape.Document`.
 @(require_results)
 check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Yaml_1_2, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator, yaml_opts := tape.Yaml_Options{}) -> schema_check.Result {
 	hook.probe_stack(READ_STACK)

@@ -2,7 +2,7 @@ package parquet
 
 import "base:runtime"
 
-// Pure-Odin Thrift Compact Protocol writer for Parquet page headers and `FileMetaData` footers.
+// Thrift Compact Protocol writer for Parquet page headers and `FileMetaData` footers.
 
 @(private)
 Thrift_Writer :: struct {

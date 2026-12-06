@@ -1,4 +1,4 @@
-// Reachability counting, `$defs` naming, URI ref formatting, and canonical number output for `write.odin`.
+// Reachability counting, `$defs` naming, URI ref formatting, and number output for schema writing.
 package schema
 
 import "base:runtime"

@@ -111,7 +111,7 @@ do_string_escaped_utf8 :: #force_inline proc "preserve/none" (p, end: [^]u8, d: 
 }
 
 // The state at a value string whose first byte past printable ASCII is no backslash, within 32 bytes.
-// Caller guarantees `ptr_sub(end, p) > 32` so `string_utf8` may load 32 bytes unchecked from `p[1:]`.
+// Requires `ptr_sub(end, p) > 32` so `string_utf8` may load 32 bytes unchecked from `p[1:]`.
 @(private, enable_target_feature = STATE_FEATURES)
 st_string_utf8 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	return #must_tail do_string_utf8(p, end, d, ind, w, s0, s1, s2, m, on, T)
@@ -235,7 +235,7 @@ do_key_string_escaped :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u
 }
 
 // The state at a key whose first byte past printable ASCII is no backslash, within `PROBE_MAX` bytes.
-// Caller guarantees `ptr_sub(end, p) > 32` (enforced by `string_probe` since `PROBE_MAX >= 32`) so `string_utf8` may
+// Requires `ptr_sub(end, p) > 32` (enforced by `string_probe` since `PROBE_MAX >= 32`) so `string_utf8` may
 // load 32 bytes unchecked from `p[1:]`.
 #assert(PROBE_MAX >= 32)
 @(private, enable_target_feature = STATE_FEATURES)

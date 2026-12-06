@@ -3,7 +3,7 @@ package yaml
 import "stury:lib/core/tape"
 
 // YAML block collection parser (`-` sequences, `k: v` mappings, `?` explicit keys, `:` empty keys) with iterative
-// state transitions (`read_blocks`), zero native recursion across nesting levels.
+// state transitions (`read_blocks`), no recursion across nesting levels.
 
 @(private)
 Entry :: enum u8 {

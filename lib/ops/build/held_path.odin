@@ -18,7 +18,7 @@ Held_Target :: struct {
 }
 
 // Cursor over the containers or solo leaves reached by `path` in an already-built `tape.Document`.
-// Holds up to four matched targets inline with zero heap allocation, spilling to `extra_targets` only beyond that.
+// Holds up to four matched targets inline, spilling to `extra_targets` beyond that.
 Held_Path :: struct {
 	inline_targets: [4]Held_Target,
 	extra_targets:  [dynamic]Held_Target,

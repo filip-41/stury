@@ -5,8 +5,7 @@ import "stury:lib/core/tape"
 
 // Apache Arrow IPC File & Stream framing, footer/message parsing, and RecordBatch layout validation.
 
-// Parses an Arrow IPC File (`Spec.File`) or Stream (`Spec.Stream`) header/footer and batch descriptors
-// WITHOUT reading any column data buffers.
+// Parses an Arrow IPC File or Stream header/footer and batch descriptors without reading column buffers.
 @(private, require_results)
 parse_metadata :: proc(src: []u8, spec: Spec, allocator := context.allocator, max_depth := u64(0), budget := tape.Budget{}) -> (info: File_Info, err: tape.Error) {
 	info.allocator = allocator
@@ -19,7 +18,6 @@ parse_metadata :: proc(src: []u8, spec: Spec, allocator := context.allocator, ma
 	return {}, tape.Bad_Option{"spec"}
 }
 
-// Opens and validates an Arrow IPC File magic header/trailer and Footer root table.
 @(private = "file", require_results)
 open_file_footer :: proc "contextless" (src: []u8) -> (ft: Fb_Table, footer_buf: []u8, footer_off: u64, err: tape.Error) {
 	if len(src) < FILE_HEADER_LEN + FILE_FOOTER_TAIL {
@@ -46,7 +44,7 @@ open_file_footer :: proc "contextless" (src: []u8) -> (ft: Fb_Table, footer_buf:
 	return ft, footer_buf, footer_off, nil
 }
 
-// Parses ONLY the Arrow `Schema` from a File footer or Stream initial Schema message without scanning RecordBatches.
+// Parses only the Arrow `Schema` from a File footer or Stream header without scanning RecordBatches.
 @(private, require_results)
 parse_schema_only :: proc(src: []u8, spec: Spec, allocator := context.allocator, budget := tape.Budget{}) -> (s: Schema, err: tape.Error) {
 	mem_used := u64(0)
@@ -221,7 +219,7 @@ parse_file_metadata :: proc(src: []u8, max_depth: u64, budget: tape.Budget, allo
 	}
 	info.schema = sch
 
-	// Dictionaries (slot 2) are rejected cleanly.
+	// Dictionaries (slot 2) are unsupported.
 	_, dcount, dicts_st := fb_field_vector(ft, 2)
 	if dicts_st == .Corrupt {
 		return {}, fault_at(footer_off, .Bad_Footer)

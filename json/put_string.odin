@@ -92,7 +92,7 @@ u_escape :: #force_inline proc "contextless" (p: [^]u8, unit: u32) -> int #no_bo
 	return 6
 }
 
-// Writes byte `c` with its shortest JSON escape at `p` (caller guarantees >= 8 writable bytes) and returns its length.
+// Writes byte `c` with its shortest JSON escape at `p` (needs >= 8 writable bytes) and returns its length.
 @(private)
 escape_into :: #force_inline proc "contextless" (p: [^]u8, c: u8) -> int #no_bounds_check {
 	seq := JSON_ESC_SEQ[c]
@@ -171,7 +171,7 @@ json_dirty16 :: #force_inline proc "contextless" (v: JSON_V) -> bool {
 	}
 }
 
-// Writes `s` directly at `p` (caller guarantees >= 64 B free) when clean ASCII <= 32 B; returns bytes written (> 0) or 0 to delegate.
+// Writes `s` at `p` (needs >= 64 writable bytes) when clean ASCII <= 32 B; returns bytes written or 0 to delegate.
 @(private)
 fast_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string) -> int #no_bounds_check {
 	when NO_SIMD || ODIN_ENDIAN != .Little {
@@ -239,7 +239,7 @@ put_string :: #force_inline proc(out: ^write.Out, ascii: bool, s: string) {
 	}
 }
 
-// Copies clean ASCII `s` (`len(s) >= 16`) with quotes into `p` (caller guarantees `>= len(s) + 18` writable bytes).
+// Copies clean ASCII `s` (`len(s) >= 16`) with quotes into `p` (needs >= `len(s) + 18` writable bytes).
 // Returns `(true, len(s))` on full copy, or `(false, prefix)` with `s[:prefix]` already copied at `p[1:]`.
 @(private, require_results)
 put_clean_ascii_mid :: #force_inline proc "contextless" (p: [^]u8, s: string) -> (clean: bool, prefix: int) #no_bounds_check {
@@ -364,7 +364,7 @@ when !NO_SIMD && ODIN_ENDIAN == .Little {
 		return true
 	}
 
-	// Loads `n` (`0 < n < 16`) bytes from `src` strictly within `[0, n)` and pads remaining lanes with `'a'`.
+	// Loads `n` (`0 < n < 16`) bytes from `src` within `[0, n)` and pads remaining lanes with `'a'`.
 	@(private)
 	json_short_block :: #force_inline proc "contextless" (src: [^]u8, n: int) -> JSON_V #no_bounds_check {
 		low, high := JSON_PAD_WORD, JSON_PAD_WORD

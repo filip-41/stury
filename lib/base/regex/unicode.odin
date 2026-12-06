@@ -42,7 +42,7 @@ TABLE_CLASS_WORD :: 0xFFFE
 @(private)
 TABLE_GCB_EXTEND :: 0xFFFF
 
-// Reports whether `r` belongs to generated property table `table` (or one of the derived `TABLE_*` constants).
+// Whether `r` belongs to generated property table `table` (or one of the derived `TABLE_*` constants).
 // `table` must be a valid index into `PROPERTY_TABLES`.
 @(private, require_results)
 in_table :: #force_inline proc "contextless" (table: int, r: rune) -> bool {

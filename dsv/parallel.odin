@@ -7,7 +7,7 @@ import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 import "stury:lib/ops/typed"
 
-// Parallel execution for `validate`, `build`, and typed `unmarshal` over seam-planned parts (`parallel_plan.odin`).
+// Parallel execution for `validate`, `build`, and typed `unmarshal` over seam-planned parts.
 // Each part walks between record seams on worker threads, and segments are joined into the same document/error as a
 // single-threaded walk; any part that ends astray falls back to one thread.
 

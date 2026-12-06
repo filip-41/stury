@@ -5,9 +5,9 @@ import "core:mem"
 import "stury:lib/base/regex"
 import "stury:lib/query"
 
-// Filter expression evaluation, RFC 9535 §2.3.5.2.2 comparisons, and I-Regexp execution/cache.
+// Filter expression evaluation, RFC 9535 §2.3.5.2.2 comparisons, and I-Regexp cache.
 
-// ---- Non-Recursive Fast Path for Simple Filter Expressions ----
+// ---- Simple filter fast path
 
 @(private = "file")
 is_wildcard_prefix_query :: proc "contextless" (segs: []Segment) -> bool {
@@ -248,7 +248,7 @@ eval_simple_bool :: proc(m: ^Machine, e: ^Expr, cur: query.Value) -> (res: bool,
 	return eval_simple_atom_bool(m, e, cur)
 }
 
-// ---- Explicit-Stack Filter Expression Evaluation ----
+// ---- General filter expression evaluation
 
 @(private = "file")
 push_expr :: #force_inline proc(m: ^Machine, expr: ^Expr, cur: query.Value, dest: Query_Dest) {
@@ -405,7 +405,7 @@ step_func_expr :: proc(m: ^Machine, f: ^Eval_Frame, e: ^Expr) {
 	}
 }
 
-// ---- RFC 9535 §2.3.5.2.2 Comparison Semantics ----
+// ---- RFC 9535 §2.3.5.2.2 comparisons
 
 @(private = "file")
 eval_compare :: proc(m: ^Machine, a, b: query.Value, op: Compare_Op) -> (res: bool, ok: bool) {
@@ -485,7 +485,7 @@ eval_compare :: proc(m: ^Machine, a, b: query.Value, op: Compare_Op) -> (res: bo
 	return false, true
 }
 
-// ---- I-Regexp Execution & Dynamic Cache ----
+// ---- I-Regexp execution and cache
 
 @(private = "file")
 run_regex :: proc(m: ^Machine, re: ^regex.Regex, str_val: query.Value) -> (bool, bool) {

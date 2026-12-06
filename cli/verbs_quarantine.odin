@@ -12,7 +12,7 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/model"
 import "stury:lib/schema/schema"
 
-// ---- `--quarantine` JSONL Writer ----
+// `--quarantine` JSONL writer.
 
 Quarantine_Writer :: struct {
 	file:         ^os.File,

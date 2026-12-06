@@ -13,10 +13,8 @@ import "stury:lib/query"
 import "stury:lib/schema/rules"
 import "stury:sql"
 
-// Unified parallel-capable query session types, lifecycle (`session_init_*`, `session_destroy`),
-// deterministic `Order_Key` merge/fallback state, and top-level `session_eval_doc` dispatch.
-// Worker pool/globals live in `session_worker.odin`; per-language evaluators live in `session_eval.odin`.
-// Zero `core:os`, zero `context.temp_allocator`, freestanding-Wasm clean.
+// Parallel-capable query session types, lifecycle (`session_init_*`, `session_destroy`),
+// deterministic `Order_Key` merge/fallback state, and `session_eval_doc` dispatch.
 
 @(private)
 Query_Lang :: enum u8 {

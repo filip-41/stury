@@ -379,8 +379,8 @@ emit_json_replace :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit_Node) -
 		json_spell_value(cx.spec, cx.ov, h, &buf, edit.line_indent(cx.src, lo) if use_indent else "", edit.default_indent_unit(cx.opts) if use_indent else "", eol, style) or_return
 		text = buf[:]
 	}
-	// Drop any pre-emitted comment-strip splices strictly inside the replaced span while preserving
-	// parent prefix/tail insertions anchored at `lo` or `hi`.
+	// Drop pre-emitted comment-strip splices inside the replaced span while keeping
+	// parent prefix and tail insertions anchored at `lo` or `hi`.
 	if cx.has_comment_strips && hi > lo + 1 {
 		edit.drop_splices_in_range(cx.splices, lo + 1, hi - 1)
 	}

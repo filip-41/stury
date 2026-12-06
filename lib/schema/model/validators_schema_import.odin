@@ -1,5 +1,4 @@
 // Importing `"x-stury-validators"` from JSON Schema documents, registering onto a `Registry`, and validating documents.
-// Iterative explicit heap stacks (zero unbounded native recursion), OOM-safe, WASM-clean.
 package model
 
 import "base:runtime"

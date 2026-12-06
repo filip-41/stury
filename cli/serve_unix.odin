@@ -405,7 +405,7 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 	serve_state_init(&srv, o, alloc)
 	defer serve_state_destroy(&srv)
 
-	// Run thread creation/destruction under `srv.lalloc` so non-thread-safe test allocators stay TSan-clean.
+	// Run thread creation/destruction under `srv.lalloc` so non-thread-safe allocators do not race.
 	old_alloc := context.allocator
 	context.allocator = srv.lalloc
 	defer context.allocator = old_alloc

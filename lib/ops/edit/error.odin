@@ -6,8 +6,8 @@ import "stury:lib/core/tape"
 // Errors, refusal groups, commit options, and splice descriptors for `lib/ops/edit`.
 //
 // Refusals fall into three groups:
-// 1. `Format_Impossible`: impossible in the target format — always refused, even under `Options.reflow = true`.
-// 2. `Layout_Conflict`: layout the local splicer cannot preserve byte-locally — accepted by default wherever the
+// 1. `Format_Impossible`: impossible in the target format; always refused, even under `Options.reflow = true`.
+// 2. `Layout_Conflict`: layout the local splicer cannot preserve byte-locally; accepted by default wherever the
 //    composers can express it (multi-range members, TOML sections before top-level lines, comments in multi-item
 //    flow lines, neighbour style inheritance); any remaining case is refused unless `Options.reflow` is enabled,
 //    in which case the smallest enclosing container is rewritten and reported in `Commit_Result.rewritten`.
@@ -81,7 +81,7 @@ refusal_group :: proc "contextless" (kind: Refusal_Kind) -> Refusal_Group {
 	return .Format_Impossible
 }
 
-// Constructs a `Refusal` error with its canonical group.
+// Constructs a `Refusal` error with its group.
 @(require_results)
 refuse :: proc "contextless" (kind: Refusal_Kind, detail := "", node := tape.NO_NODE, at := tape.NO_BYTE) -> Error {
 	return Refusal{detail = detail, at = at, node = node, kind = kind, group = refusal_group(kind)}
@@ -155,7 +155,7 @@ destroy_commit_result :: proc(res: ^Commit_Result) {
 Fragment_Context :: struct {
 	base:       ^tape.Document, // original immutable document (for DTD, scopes, header keys, format options)
 	base_node:  tape.Node_Index, // node being replaced (or enclosing container)
-	base_depth: u32,             // open container depth strictly above `base_node`
+	base_depth: u32,             // open container depth above `base_node`
 	budget:     tape.Budget,     // effective budget propagated from `Options.budget`
 }
 

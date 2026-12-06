@@ -394,7 +394,6 @@ before_row :: #force_inline proc "contextless" (c: ^Rows($PRETTY), i: tape.Node_
 
 // Writes row `i` with what is owed before it, with no limit on the room, the depth or the spelling. False with
 // `w.err` set when it cannot.
-// Invariant: `i` lies within `[w.i, w.end) <= len(w.nodes)` and `1 <= r.top + 1 <= held^` (growing via `grow_stack`).
 @(private, cold)
 rows_rare :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, r: ^Rows($PRETTY), held: ^int, i: tape.Node_Index, $SPEC: Spec) -> bool #no_bounds_check {
 	t := w.nodes[i]
@@ -447,7 +446,6 @@ rows_scalar :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout
 }
 
 // Writes the close of the innermost container, with the line before it.
-// Invariant: `write_rows` loops only while `r.top > 0` (`1 <= r.top < held`).
 @(private = "file", cold)
 rows_close :: #force_no_inline proc(out: ^write.Out, l: ^Layout, r: ^Rows($PRETTY)) #no_bounds_check {
 	when PRETTY {

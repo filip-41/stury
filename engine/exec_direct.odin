@@ -7,9 +7,9 @@ import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 import "stury:lib/query"
 
-// Hint 2: `.Projection_Direct` directly scans demanded leaf fields and writes compact JSON,
-// raw strings (`-r`), CSV, or TSV rows straight to `opts.emit` with zero evaluator invocation.
-// Defers CSV/TSV header emission until after the first valid record/document succeeds formatting.
+// `.Projection_Direct`: scans demanded leaf fields and writes compact JSON, raw strings (`-r`),
+// CSV, or TSV rows directly to `opts.emit` without invoking the evaluator.
+// Defers CSV/TSV header emission until after the first valid record/document formats.
 @(private)
 exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec_Options, start_pos: u64 = 0) -> Exec_Result {
 	if plan == nil {

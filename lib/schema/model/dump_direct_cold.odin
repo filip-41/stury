@@ -1,4 +1,4 @@
-// Cold out-of-line helpers for the direct model dumper: validation pre-check, lazy scratch arena,
+// Cold paths for the direct model dumper: validation pre-check, lazy scratch arena,
 // map entry collection, omission, path redaction, error pointer reconstruction, and wrapper unwrapping.
 package model
 
@@ -22,9 +22,7 @@ dump_check_cold :: #force_no_inline proc(plan: ^Type_Plan, judging: ^Applied, v:
 	return dump_check_with_omit(plan, judging, v, sink, &omit_hook, opts.validators, allocator, scr)
 }
 
-// ---------------------------------------------------------------------------
-// Lazy scratch arena & map entry helpers
-// ---------------------------------------------------------------------------
+// Lazy scratch arena and map entry helpers.
 
 @(private, cold, require_results)
 dump_scratch_ensure :: #force_no_inline proc(scr: ^^Dump_Scratch, plan: ^Type_Plan, opts: Dump_Opts, allocator: runtime.Allocator) -> (^Dump_Scratch, runtime.Allocator_Error) {
@@ -103,9 +101,7 @@ dump_open_map_entries :: #force_no_inline proc(
 	return collected, nil
 }
 
-// ---------------------------------------------------------------------------
-// Fast omit, path redaction, and error pointer reconstruction
-// ---------------------------------------------------------------------------
+// Fast omit, path redaction, and error pointer reconstruction.
 
 @(private, cold, require_results)
 dump_field_omitted_fast :: #force_no_inline proc(
@@ -247,9 +243,7 @@ dump_fail :: #force_no_inline proc(
 	return first
 }
 
-// ---------------------------------------------------------------------------
-// Cold wrappers, scalars, bit_set, and rules.Value
-// ---------------------------------------------------------------------------
+// Cold wrappers, scalars, bit_set, and rules.Value.
 
 @(private, cold, require_results)
 dump_unwrap_wrappers :: #force_no_inline proc(

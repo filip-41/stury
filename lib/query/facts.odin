@@ -20,7 +20,7 @@ Fact_Info :: struct {
 	class:     Fact_Class,
 }
 
-// Canonical fact catalogue; order determines the error-message listing.
+// Fact catalogue; order determines the error-message listing.
 @(rodata)
 FACT_CATALOG := [?]Fact_Info {
 	{"comment",        .Comment,        false, .Comment},
@@ -84,7 +84,7 @@ fact_info :: proc "contextless" (kind: tape.Fact_Kind) -> (Fact_Info, bool) {
 	return {}, false
 }
 
-// Canonical path-step name for `kind`.
+// Path-step name for `kind`.
 fact_step_name :: proc "contextless" (kind: tape.Fact_Kind) -> string {
 	if info, ok := fact_info(kind); ok {
 		return info.name

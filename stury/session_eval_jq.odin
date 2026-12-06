@@ -37,7 +37,7 @@ record_eval_outcome :: #force_inline proc(
 	}
 }
 
-// ---- jq Evaluation ----
+// ---- jq evaluation
 
 @(private = "file")
 finish_jq_end :: proc(w: ^Query_Worker, run_ptr: ^jq.Run, end: jq.Run_End) -> engine.Exec_Error {
@@ -345,7 +345,7 @@ session_eval_spine_collect :: proc(ctx: rawptr, _: ^tape.Document, item_outputs:
 	return ee
 }
 
-// ---- JSONPath Evaluation ----
+// ---- JSONPath evaluation
 
 session_eval_jp_value :: proc(cur_w: ^Query_Worker, inp: query.Value, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
 	s := cur_w.session

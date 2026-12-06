@@ -7,8 +7,7 @@ import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 import "stury:lib/schema/model"
 
-// Loads `src`, a delimited text of `spec`, into `out` according to compiled model `m` with full
-// header/positional row decoding, cell coercion, defaults, and model validation.
+// Loads `src`, a delimited text of `spec`, into `out` under compiled model `m`.
 @(require_results)
 load :: #force_inline proc(
 	m: ^model.Model($T), src: []u8, out: ^T, spec := Spec.Csv,

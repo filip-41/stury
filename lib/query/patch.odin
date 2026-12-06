@@ -6,7 +6,7 @@ import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/diff"
 
-// RFC 6902 JSON Patch (`apply_patch`). All traversals use explicit heap stacks (zero native recursion).
+// RFC 6902 JSON Patch (`apply_patch`). All traversals use explicit heap stacks.
 // `apply_patch` is atomic: any failing op leaves the caller's `target` untouched.
 
 apply_patch :: proc {
@@ -547,7 +547,7 @@ array_remove :: proc(h: ^Heap, a: ^Value, idx: int) -> Status #no_bounds_check {
 	return .Ok
 }
 
-// ---- Materialization of a `diff.Patch_Op`'s `(doc, node / nodes)` via `built_deep`
+// Materializes a `diff.Patch_Op`'s `(doc, node / nodes)` via `built_deep`.
 
 @(private = "file", require_results)
 materialize_op_val :: proc(h: ^Heap, op: diff.Patch_Op) -> (res: Value, status: Status) {

@@ -6,8 +6,8 @@
 #+build !windows
 package tape
 
-// Fallback for targets without OS virtual memory reservation (WebAssembly, freestanding): zero OS imports,
-// `nodes_reserve` reports unavailable so callers fall back cleanly to `runtime.Allocator`.
+// Fallback for targets without OS virtual memory reservation: `nodes_reserve` reports unavailable
+// so callers use `runtime.Allocator`.
 
 @(private)
 nodes_page_size :: proc "contextless" () -> int {

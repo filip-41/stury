@@ -1,4 +1,4 @@
-// Cold out-of-line helpers for the streaming loader: container close, duplicate handling, error reporting, and fallback scalars.
+// Cold paths for the streaming loader: container close, duplicate handling, error reporting, and fallback scalars.
 package model
 
 import "base:intrinsics"

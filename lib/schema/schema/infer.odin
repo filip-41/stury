@@ -1,6 +1,4 @@
 // Explicit-stack schema inference from `tape.Document`s into `rules.Description`.
-// Zero native stack recursion (handles 10,000+ level nesting in 1 MiB stack),
-// zero `core:mem/virtual`, zero `context.temp_allocator`.
 package schema
 
 import "base:runtime"
@@ -297,7 +295,7 @@ infer_leaf :: #force_inline proc(inf: ^Inferred, a: runtime.Allocator, p: ^Summa
 @(private = "file")
 Plain_Number :: enum u8 { Slow, Int, Float }
 
-// Single-pass classifier for canonical decimal numbers (`^-?(0|[1-9][0-9]*)(\.[0-9]+)?$`).
+// Single-pass classifier for plain decimal numbers (`^-?(0|[1-9][0-9]*)(\.[0-9]+)?$`).
 // Non-zero fractional digits yield `.Float`; all-integer yields `.Int`; exponents/trailing-zero fractions/other forms fall back to `.Slow`.
 @(private = "file")
 classify_plain_number :: #force_inline proc "contextless" (s: string) -> Plain_Number {

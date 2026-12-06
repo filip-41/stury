@@ -4,8 +4,7 @@ import "base:runtime"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 
-// Iterative direct-to-output markup element and content speller (zero native recursion,
-// zero intermediate child buffers).
+// Direct-to-output markup element and content speller (explicit stack, no child buffers).
 
 @(private)
 Spell_Op :: enum u8 {

@@ -5,7 +5,7 @@ import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
-// Zero-recursion explicit-stack RFC 9535 evaluator API, `Run`, `Machine`, and frame lifecycle.
+// Explicit-stack RFC 9535 evaluator, `Run`, and frame lifecycle.
 
 Run_End :: enum u8 {
 	Done,     // all matching nodes emitted
@@ -147,7 +147,7 @@ run_value :: proc(run: ^Run, root: query.Value, emit: Emit_Proc, data: rawptr) -
 	return .Tainted if h.tainted else .Done
 }
 
-// ---- Internal Explicit-Stack VM ----
+// ---- Explicit-stack VM
 
 @(private)
 Eval_Frame_Kind :: enum u8 {

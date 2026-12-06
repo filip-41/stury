@@ -6,7 +6,6 @@ import "stury:lib/core/tape"
 
 // Overlay container mutations (`set_member`, `insert_member`, `del_member`, `rename_member`,
 // `set_element`, `insert_element`, `del_element`, `reorder`).
-// Concrete path edits live in `overlay_path.odin` and read-only views in `overlay_view.odin`.
 
 @(private = "file")
 base_child_count :: proc "contextless" (ov: ^Overlay, n: ^Edit_Node) -> int {

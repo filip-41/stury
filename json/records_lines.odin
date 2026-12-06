@@ -15,8 +15,6 @@ Lines_Walk_Ctx :: struct {
 	base_depth: u64,
 }
 
-// Fast path for non-LAX `.Lines` validation without memory budget, `max_bytes`, or quarantine: keeps `stack` and `Walk`
-// attached across the line loop instead of re-attaching and detaching per record.
 @(private)
 records_validate_lines :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, caller: runtime.Allocator) -> (n: int) {
 	if !tape.validate_dups(&FORMATS[S], r.opts) {
@@ -68,7 +66,7 @@ records_validate_lines :: #force_no_inline proc(r: ^Records, out: []tape.Record,
 	return n
 }
 
-// Re-walks a line that did not read cleanly against the whole text, keeping `w` attached to `stack`.
+// Re-walks a line alone when the whole-text pass did not finish on its span, keeping `w` attached to `stack`.
 @(private = "file", cold)
 validate_line_alone :: #force_no_inline proc "contextless" (w: ^Walk($S, hook.No_Hooks, false, hook.NO_HOOKS_CAPS), base: [^]u8, lo, cut: u64, stack: [^]u32, base_depth: u64) -> hook.Walk_Result {
 	w.ind, w.tolerated = INDENT_START, false
@@ -114,8 +112,6 @@ lines_walk_step :: #force_inline proc(jr: ^Records, wc: ^Lines_Walk_Ctx, lo, cut
 	return {res = res, hi = cut, again = !alone && !line_read(jr.src, res, cut, false), tolerated = jw.tolerated, ok = true}
 }
 
-// Fast path for non-LAX `.Lines` find without memory budget, `max_bytes`, or quarantine: keeps `stack` and `Walk`
-// attached across the line loop.
 @(private)
 records_find_lines :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, $S: Spec, read: tape.Read_Options, caller: runtime.Allocator) -> int {
 	w := (^Walk(S, build.Finder, false, build.FINDER_CAPS))(&r.walk)
@@ -140,9 +136,8 @@ records_find_lines :: #force_no_inline proc(r: ^Records, path: []tape.Step, out:
 	return build.records_find_lines(r, path, out, answers, &FORMATS[S], &RULES, read, caller, &wctx, tape.number_respell, rewalk, frame, walk)
 }
 
-// Fast path for non-LAX `.Lines` whole-root `Builder` scan without memory budget, `max_bytes`, quarantine, or
-// `stop_early`: keeps `stack`, `Walk`, and `Builder` alive across the line loop, writes nodes directly into the unused
-// tail of `r.block.chunk`, and shares one immutable `Partial` block across the batch.
+// Whole-root `Builder` scan for non-LAX `.Lines`: writes nodes into the unused tail of `r.block.chunk`
+// and shares one immutable `Partial` block across the batch.
 @(private)
 records_scan_whole_lines :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, $S: Spec, caller: runtime.Allocator, doc_alloc: runtime.Allocator, $KEEP_BLOCK: bool) -> (n: int) #no_bounds_check {
 	if refused := build.lines_scan_refused(&FORMATS[S], r.opts, demand); refused != nil {
@@ -234,7 +229,7 @@ records_scan_whole_lines :: #force_no_inline proc(r: ^Records, demand: ^tape.Dem
 	return n
 }
 
-// Re-walks a whole-root line alone after the whole-text pass did not read it cleanly, keeping `w` attached to `stack`.
+// Re-walks a whole-root line alone when the whole-text pass did not finish on its span, keeping `w` attached to `stack`.
 @(private = "file", cold)
 scan_whole_line_alone :: #force_no_inline proc "contextless" (w: ^Walk($S, build.Builder, false, build.BUILDER_CAPS), b: ^build.Builder, regs: ^hook.Regs, base: [^]u8, lo, cut: u64, stack: [^]u32, base_depth: u64, $on: proc "contextless" (h: ^build.Builder, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
 	w.rooms = uintptr(b.end)
@@ -253,8 +248,6 @@ scan_whole_line_alone :: #force_no_inline proc "contextless" (w: ^Walk($S, build
 	return res
 }
 
-// Fast path for selective non-LAX `.Lines` scan without memory budget, `max_bytes`, or quarantine: keeps `stack` and
-// `Walk` attached across the line loop.
 @(private)
 records_scan_lines :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, $S: Spec, read: tape.Read_Options, caller: runtime.Allocator, doc_alloc: runtime.Allocator, $KEEP_BLOCK: bool, lent_inout: ^[]tape.Node) -> int {
 	w := (^Walk(S, build.Scanner, false, build.SCANNER_CAPS))(&r.walk)

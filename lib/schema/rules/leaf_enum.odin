@@ -1,4 +1,4 @@
-// Canonical scalar enum key encoding, sorting, and zero-copy lookup for `rules.Leaf`.
+// Scalar enum key encoding, sorting, and lookup for `rules.Leaf`.
 package rules
 
 import "base:runtime"
@@ -26,7 +26,7 @@ operand_in :: proc(want: string, k: Value_Kind, operands: []Value, scratch: runt
 	return false, .Ok
 }
 
-// Canonical enum key wire format (sorted by `key_order`: length-first, then lexicographic):
+// Enum key wire format (sorted by `key_order`: length-first, then lexicographic):
 // `'s' + text` (string), `'b' + bytes` (bytes), `'n' / "n-" + <digits> + 'e' + <point>` (number), `"t"` / `"f"` (bool), `"z"` (null).
 // External factor dispatch inspects `k[0]` directly.
 @(private = "file", require_results)

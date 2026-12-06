@@ -5,8 +5,7 @@ import "core:mem"
 import "core:strconv"
 import "stury:lib/query"
 
-// Bounded-depth recursive-descent SQL parser and compiler entry point (`compile`, `parse_query`, `parse_select`).
-// Table/JOIN/embed source parsing lives in `parse_table.odin`; expression parsing lives in `parse_expr.odin` and `parse_call.odin`.
+// Bounded-depth recursive-descent SQL parser and compiler entry point (`compile`).
 
 // Compiles a SQL `SELECT` (optionally prefixed with `WITH ...`) query into an immutable `^Program`,
 // including `query.Plan` demand analysis and engine hints. Caller frees with `destroy_program(prog)`.
@@ -243,7 +242,7 @@ p_parse_optional_alias :: proc(p: ^Parser) -> (alias: string, has_alias: bool) {
 	return "", false
 }
 
-// ---- Query / Clause Parsing ----
+// ---- Query and clause parsing
 
 @(private = "file")
 is_dml_or_ddl_kw :: proc "contextless" (s: string) -> bool {

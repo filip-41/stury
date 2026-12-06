@@ -347,7 +347,7 @@ open_json_chunk_records :: proc(
 	return
 }
 
-// Opens framed records cleanly with `skip_bad`, `max_bytes`, and initial `r.err` validation.
+// Opens framed records with `skip_bad`, `max_bytes`, and initial `r.err` validation.
 @(private)
 open_framed_records :: proc(
 	src: []u8,
@@ -384,7 +384,7 @@ is_alloc_err :: proc "contextless" (e: tape.Error) -> bool {
 	return is_a
 }
 
-// Handles per-record error cleanly: only skips syntax faults (`tape.Fault`), never budget/OOM/option errors.
+// Per-record error handling: skips syntax faults (`tape.Fault`) under `skip_bad`, never budget/OOM/option errors.
 @(private)
 handle_bad_record :: proc(opts: ^Exec_Options, src: []u8, r_info: tape.Record, res: ^Exec_Result) -> bool {
 	raw := record_slice(src, r_info)

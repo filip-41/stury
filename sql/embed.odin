@@ -5,8 +5,7 @@ import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
-// `query.Embed_Provider` adapter for `~sql(...)` cross-language invocation.
-// Zero cross-imports of `jq/`, `jsonpath/`, or `engine/`.
+// `query.Embed_Provider` adapter for `~sql(...)`.
 
 embed_provider :: proc "contextless" () -> query.Embed_Provider {
 	return {

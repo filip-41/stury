@@ -320,7 +320,7 @@ write_doc_to_out :: proc(
 	}
 	defer delete(tab_col_map, allocator)
 
-	// Allocate reusable per-batch builders and scratch buffers ONCE outside the batch loop.
+	// Allocate reusable per-batch builders and scratch buffers once outside the batch loop.
 	first_batch_rows := min(batch_size, total_rows)
 	builders := alloc_slice(Col_Builder, len(schema.fields), allocator) or_return
 	defer {

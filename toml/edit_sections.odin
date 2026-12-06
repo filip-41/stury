@@ -47,7 +47,6 @@ skip_toml_quoted :: proc "contextless" (src: []u8, start, hi: u64, allow_multili
 	return p
 }
 
-// Zero-alloc fast check for already-normalized bare or dotted-bare header paths (`a`, `a.b.c`).
 @(private = "file")
 is_normalized_bare_path :: #force_inline proc "contextless" (raw: []u8) -> bool #no_bounds_check {
 	n := len(raw)
@@ -205,7 +204,7 @@ scan_toml_sections :: proc(cx: ^Section_Cx) -> edit.Error {
 	return nil
 }
 
-// Binary-searches `cx.sections` (strictly ascending by `head_lo`) for the first section with `head_lo >= span_lo`.
+// Binary-searches `cx.sections` (sorted by `head_lo`) for the first section with `head_lo >= span_lo`.
 @(private)
 sections_from_lo :: #force_inline proc "contextless" (cx: ^Section_Cx, span_lo: u64) -> int #no_bounds_check {
 	lo, hi := 0, len(cx.sections)

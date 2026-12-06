@@ -3,11 +3,7 @@ package zstd
 import "base:intrinsics"
 import "base:runtime"
 
-// Pure-Odin, freestanding, allocation-bounded RFC 8878 Zstandard decoder.
-// Zero `core:os`, zero `context.temp_allocator`, zero global mutable state, zero RTTI.
-// Supports concatenated multi-frame streams, skippable frames, Raw/RLE/Compressed blocks,
-// 1-stream & 4-stream Huffman literals, Treeless Huffman reuse, Predefined/RLE/FSE/Repeat sequence tables,
-// Content_Checksum (XXH64 low 32 bits), and strict decompression-bomb bounds.
+// RFC 8878 Zstandard decoder with configurable output, window, and expansion limits.
 
 @(private = "file")
 MAGIC :: u32(0xFD2FB528)
@@ -372,7 +368,7 @@ decoder_decompress_into :: proc(d: ^Decoder, out: ^[dynamic]u8, src: []u8, opts 
 	return .None
 }
 
-// Convenience helper for Parquet/Arrow pages where the exact uncompressed size is known from page metadata.
+// Decompresses a frame whose exact uncompressed size is known up front (e.g. a Parquet or Arrow page).
 @(require_results)
 decompress_exact :: proc(src: []u8, expected_size: int, dst: ^[dynamic]u8, scratch_allocator := context.allocator, opts := Options{}) -> Error {
 	d, derr := decoder_init(scratch_allocator)

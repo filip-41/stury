@@ -56,7 +56,7 @@ Builtin_Type :: enum u8 {
 	Any_Type,
 }
 
-// Patterns shared with `dtd_parse.odin` (`DTD_ATTR_INFO`).
+// Patterns shared with DTD attribute parsing (`DTD_ATTR_INFO`).
 @(private) PAT_NCNAME             :: `^[A-Za-z_][A-Za-z0-9._-]*$`
 @(private) PAT_NCNAME_LIST        :: `^[A-Za-z_][A-Za-z0-9._-]*(?:[ \t\r\n]+[A-Za-z_][A-Za-z0-9._-]*)*$`
 @(private) PAT_NMTOKEN            :: `^[A-Za-z0-9._:-]+$`

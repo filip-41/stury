@@ -5,9 +5,8 @@ import "stury:lib/base/zstd"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
-// Multi-threaded RecordBatch build for flat tables using `opts.runner` (`tape.fan_each`).
-// Each worker independently decompresses & decodes its RecordBatch into disjoint `nodes` ranges
-// and per-batch slabs (merged deterministically), guaranteeing exact parity with serial `build`.
+// Multi-threaded RecordBatch build for flat tables via `opts.runner` (`tape.fan_each`).
+// Workers decode disjoint `nodes` ranges and per-batch slabs, then merge slabs in document order.
 @(private, require_results)
 build_flat_parallel :: proc(
 	src: []u8,

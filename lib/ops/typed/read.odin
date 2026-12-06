@@ -139,7 +139,7 @@ Text_Reader :: struct {
 }
 
 // The hook of a read under `.Refuse`: a `Reader` given every token of the text, which judges the keys of each object as
-// it closes via `hook.Open_Keys`, so a key repeated in any object — including skipped subtrees or past a refusal —
+// it closes via `hook.Open_Keys`, so a key repeated in any object (including skipped subtrees or past a refusal)
 // ends the read with `.Duplicate_Key` at its first byte. The walk skips nothing, so the hook tracks skipped values.
 Refusing_Reader :: struct {
 	using reader: Reader,
@@ -256,7 +256,7 @@ dead_regs :: #force_inline proc "contextless" () -> hook.Regs {
 // decode is a span of `src`.
 //
 // Error ownership: on any non-nil error, internal reader scratch is freed before return, while `target` is NOT rolled
-// back — any fields, strings, slices, maps, or pointers already written into `target` remain structurally valid and are
+// back. Any fields, strings, slices, maps, or pointers already written into `target` remain structurally valid and are
 // owned by `caller`. Callers using a general-purpose allocator must free partial allocations in `target` on error, or
 // pass an arena that can be reset or destroyed wholesale.
 @(require_results)

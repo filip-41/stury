@@ -10,9 +10,7 @@ import "stury:stury"
 
 // JSON Schema 2020-12, jq, RFC 9535 JSONPath, and stateless SQL C ABI entry points.
 
-// =========================================================================
-// JSON Schema 2020-12 compile & streaming check
-// =========================================================================
+// ---- JSON Schema 2020-12 compile and streaming check
 
 @(export)
 stury_schema_compile :: proc "c" (
@@ -155,9 +153,7 @@ schema_check_error_cstring :: proc(a: ^Arena, e: schema_check.Check_Error, heap_
 	return arena_cstring_parts(a, parts[:n], "schema validation failed")
 }
 
-// =========================================================================
-// jq compile & callback-based evaluation
-// =========================================================================
+// ---- jq compile and callback evaluation
 
 @(export)
 stury_jq_compile :: proc "c" (
@@ -295,9 +291,7 @@ stury_jq_eval :: proc "c" (
 	return err_from_query(a, res.err, res.read_err, res.message, bytes, id, "jq program halted", "jq runtime error")
 }
 
-// =========================================================================
-// RFC 9535 JSONPath compile & callback-based evaluation
-// =========================================================================
+// ---- RFC 9535 JSONPath compile and callback evaluation
 
 @(export)
 stury_jsonpath_compile :: proc "c" (
@@ -427,9 +421,7 @@ stury_jsonpath_eval :: proc "c" (
 	return err_from_query(a, res.err, res.read_err, detail, bytes, id, "evaluation halted", "JSONPath evaluation error")
 }
 
-// =========================================================================
-// Stateless SQL compile & callback-based evaluation
-// =========================================================================
+// ---- Stateless SQL compile and callback evaluation
 
 @(export)
 stury_sql_compile :: proc "c" (

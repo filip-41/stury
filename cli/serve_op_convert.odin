@@ -8,7 +8,7 @@ import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:stury"
 
-// ---- Convert / Format (`convert` | `fmt`) ----
+// Convert and format (`convert` | `fmt`) for `stury serve`.
 
 @(private)
 handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, is_fmt: bool, alloc: runtime.Allocator) {

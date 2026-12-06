@@ -6,8 +6,7 @@ import "core:simd"
 import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 
-// Parallel chunk cutting, dual-state CSV quote scanning, seam planning, and SIMD record counting shared by
-// `parallel.odin`, `records_parallel.odin`, and `engine`'s parallel DSV scans (`plan_chunks`).
+// Parallel chunk cutting, dual-state CSV quote scanning, seam planning, and SIMD record counting.
 
 // The places the first byte of a chunk, one past an LF, can lie in.
 @(private)
@@ -92,7 +91,7 @@ scan_csv_chunks_into :: proc(src: []u8, start: int, $S: Spec, p: Pass_Options, r
 // Plans record-boundary chunks over `src[lo:]` on `runner` without splitting multi-line quoted CSV cells.
 // Returns the number of chunks written into `chunks` (< 2 means caller should process serially).
 // When `partial` is true (`src` is a prefix window of a larger input) and CSV ends inside a quoted cell,
-// omits the trailing open chunk so the next wave resumes cleanly from the last verified seam.
+// omits the trailing open chunk so the next pass resumes from the last verified seam.
 @(require_results)
 plan_chunks :: proc(src: []u8, lo: u64, spec: Spec, runner: ^tape.Runner, chunks: []tape.Record_Chunk, partial := false, opts := Options{}, allocator := context.allocator) -> int {
 	if spec > max(Spec) || runner == nil || runner.threads <= 0 || lo >= u64(len(src)) || len(chunks) < 2 {

@@ -8,7 +8,7 @@ import "stury:lib/ops/build"
 
 // Parallel chunked execution for `.Concatenated` MessagePack record streams over `Options.runner`.
 // Uses speculative seam probing verified by exact structural counting / end-offset matching,
-// falling back to serial cleanly on any `astray` chunk.
+// falling back to serial on any `astray` chunk.
 
 @(private = "file")
 SYNC_SEARCH_MAX :: 8192

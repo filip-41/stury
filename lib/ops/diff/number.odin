@@ -7,11 +7,11 @@ import "core:strings"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
-// Exact mathematical number normalization, equality, and canonical hashing across all `tape.Document` formats.
-// All finite numbers normalize into three mutually disjoint canonical forms:
+// Exact number normalization, equality, and hashing across all `tape.Document` formats.
+// Finite numbers normalize into three disjoint forms:
 //   - `.Int`     for exact integers in `[-2^63, 2^63 - 1]` (including `-0.0`, `1.0`, `1e2`)
 //   - `.Uint`    for exact integers in `[2^63, 2^64 - 1]`
-//   - `.Decimal` for all other finite values, represented as a canonical `spell.Decimal`
+//   - `.Decimal` for all other finite values, represented as a `spell.Decimal`
 
 @(private = "file")
 Num_Kind :: enum u8 {
@@ -35,7 +35,7 @@ Num_Val :: struct {
 	kind: Num_Kind,
 }
 
-// Parses a finite decimal spelling into its canonical `Num_Val`, promoting exact `i64`/`u64` integers.
+// Parses a finite decimal spelling into `Num_Val`, promoting exact `i64`/`u64` integers.
 // Clones `s` into `alloc` only if `s` aliases the caller's stack `buf` and falls through to `.Decimal`.
 @(private = "file", require_results)
 parse_decimal_val :: proc(s: string, owned: []u8, buf: []u8, alloc: runtime.Allocator) -> (Num_Val, bool) {
@@ -64,7 +64,7 @@ parse_decimal_val :: proc(s: string, owned: []u8, buf: []u8, alloc: runtime.Allo
 	return {kind = .Decimal, dec = d}, true
 }
 
-// Decodes a `.Number` node through the format's canonical number decoder (forcing `role = .Key` so `tape.node_text`
+// Decodes a `.Number` node through the format's number decoder (forcing `role = .Key` so `tape.node_text`
 // invokes `doc.format.decode` uniformly across text and binary formats without gating on `.Binary in caps`).
 // Invariant: `at` is a valid index in `doc.nodes`.
 @(private = "file", require_results)
@@ -115,7 +115,7 @@ node_num_float :: #force_no_inline proc(doc: ^tape.Document, at: tape.Node_Index
 	return {kind = .Raw_Bytes, raw = string(tape.span_bytes(doc, t.lo, t.n))}
 }
 
-// Decodes a `.Wide` number node uniformly into its canonical decimal (or `±Inf`/`NaN`/`.Raw_Bytes`) value.
+// Decodes a `.Wide` number node into a decimal (or `±Inf`/`NaN`/`.Raw_Bytes`) value.
 // Invariant: `at` is a valid index in `doc.nodes`.
 @(private = "file", cold, require_results)
 node_num_wide :: #force_no_inline proc(doc: ^tape.Document, at: tape.Node_Index, alloc: runtime.Allocator) -> Num_Val #no_bounds_check {
@@ -259,7 +259,7 @@ hash_plain_decimal :: #force_no_inline proc(d: ^Differ, doc: ^tape.Document, at:
 	return 0, false
 }
 
-// Canonical hash matching `numbers_equal`: `numbers_equal(a, b) => hash_number(a) == hash_number(b)`.
+// Hash matching `numbers_equal`: `numbers_equal(a, b) => hash_number(a) == hash_number(b)`.
 @(private, require_results)
 hash_number :: proc(d: ^Differ, doc: ^tape.Document, at: tape.Node_Index) -> u64 #no_bounds_check {
 	// Plain decimal floats/exponents bypass `tape.node_number` (which would parse f64 only to discard it and re-parse decimal).

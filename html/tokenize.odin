@@ -8,8 +8,8 @@ import "stury:lib/base/kernel"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
-// HTML5 tokenizer: the states of section 13.2.5 (`states.odin`) and character references (`refs.odin`).
-// Reads UTF-8 from byte `from`, returning a `hook.Walk_Result` offset/fault. Allocates zero memory until an element
+// HTML5 tokenizer (section 13.2.5 and character references).
+// Reads UTF-8 from byte `from`, returning a `hook.Walk_Result` offset/fault. Allocates nothing until an element
 // exceeds `ATTRS_INLINE` (16) attributes, then uses the passed `allocator` via `ctx` (never `default_context`).
 
 @(private)

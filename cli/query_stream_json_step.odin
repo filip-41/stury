@@ -94,7 +94,7 @@ json_streamer_next :: proc(
 				js.col = 0
 				js_reset_line_buf(js)
 			} else {
-				// Malformed BOM!
+				// Malformed BOM.
 				if osink != nil { _ = out_stream_flush(osink) }
 				if js.seq && js.stream_errors {
 					// `--stream-errors --seq`: skip malformed BOM prefix up to first valid token.
@@ -141,7 +141,7 @@ json_streamer_next :: proc(
 				continue
 			}
 			if js.seq && !js.in_seq_rec {
-				// Text before first RS!
+				// Text before first RS.
 				js.seq_need_rs = true
 				for {
 					nx, nok := js_next_byte(js)

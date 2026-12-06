@@ -3,7 +3,7 @@ package build
 import "base:runtime"
 import "stury:lib/core/tape"
 
-// Build-internal path-step matching and failure emission helpers shared by `find`, `scan`, `query`, and `framing`.
+// Path-step matching and failure emission shared by `find`, `scan`, `query`, and `framing`.
 
 // Result when a path stops on null or a missing child after `taken` steps. Past the path's last `All`, jq propagates
 // null so the outcome is `.Missing`; before an `All`, iterating null fails with `.Wrong_Kind`.

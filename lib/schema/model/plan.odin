@@ -1,6 +1,6 @@
 // Compiled type plan (`Type_Plan`) for Odin reflection: structs (including `using` flattening),
 // unions, enums, carriers, tags, leaf rules, defaults, coercions, and validators.
-// Backed by `mem.Dynamic_Arena` (WASM-clean).
+// Backed by `mem.Dynamic_Arena`.
 package model
 
 import "base:runtime"

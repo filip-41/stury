@@ -6,11 +6,11 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 
-// Batched `records_scan` and `records_find` fast paths powered by `Row_Cursor` (`dsv/row_cursor.odin`).
+// Batched `records_scan` and `records_find` fast paths powered by `Row_Cursor`.
 // Avoids per-row `Pass`/`Scanner`/`Finder` restarts, resolves demanded header columns once per batch,
-// bump-writes record nodes directly into `r.block`, and shares one immutable `tape.Partial` per batch.
-// Any strict syntax/width/UTF-8 fault falls back seamlessly to `build.records_scan` / `build.records_find`
-// so exact fault byte placement, detail codes, and recovery match row-by-row walks.
+// bump-writes record nodes into `r.block`, and shares one immutable `tape.Partial` per batch.
+// Any syntax, width, or UTF-8 fault falls back to `build.records_scan` / `build.records_find`
+// so fault byte placement, detail codes, and recovery match row-by-row walks.
 
 @(private = "file")
 FAST_STACK_COLS :: 64
@@ -34,7 +34,7 @@ can_fast_records :: #force_inline proc "contextless" (r: ^Records, read: tape.Re
 		r.at != .Done
 }
 
-// Builds a scalar value `tape.Node` from a `Row_Cursor` `Cell`, matching `cell_token` in `cells.odin`.
+// Builds a scalar value `tape.Node` from a `Row_Cursor` `Cell`, matching `cell_token`.
 @(private = "file")
 cell_node :: #force_inline proc "contextless" ($S: Spec, base: [^]u8, c: Cell, infer: bool) -> tape.Node #no_bounds_check {
 	n := c.hi - c.lo

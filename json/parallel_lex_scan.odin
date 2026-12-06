@@ -3,8 +3,7 @@ package json
 import "base:intrinsics"
 import "stury:lib/base/kernel"
 
-// Block/comment/seam scanning and stretch-open reconstruction for parallel JSON/JSONC/JSON5 lexing.
-// Chunk cutting, paired fast-path lexing, and deferred open-bracket replay live in `parallel_lex.odin`.
+// Block, comment, and seam scanning and open-bracket replay for parallel JSON, JSONC, and JSON5 lexing.
 
 // The comment markers, and in JSON5 the `'`, of block `b`.
 @(private)

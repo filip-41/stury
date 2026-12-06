@@ -1,15 +1,15 @@
 # stury
 
-**One query engine, schema validator, and lossless editor across 12+ data formats** — CLI, Odin library, C ABI, and freestanding WebAssembly.
+**One query engine, schema validator, and lossless editor across 14+ data formats:** CLI, Odin library, C ABI, and freestanding WebAssembly.
 
 ![stury editing YAML, selecting from HTML, and diffing two JSON Schemas](docs/demo/intro.gif)
 
 | Capability | Included |
 | --- | --- |
-| **Formats** | JSON, JSONC, JSON5, NDJSON, JSON-seq, CSV, TSV, TOML 1.0/1.1, YAML 1.2, XML 1.0, HTML5, CBOR, MessagePack, Apache Arrow IPC, Apache Parquet · `.gz`/`.zst` transparent decompression · `--to table` / `markdown` |
+| **Formats** | JSON, JSONC, JSON5, NDJSON, JSON-seq, CSV, TSV, TOML 1.0/1.1, YAML 1.2, XML 1.0, HTML5, CBOR, MessagePack, Apache Arrow IPC, Apache Parquet, Excel (XLSX), OpenDocument (ODS) · `.gz`/`.zst` transparent decompression · `--to table` / `markdown` |
 | **Query & edit** | jq 1.8.2 + stateless `--sql` (`JOIN`, `UNNEST`, `LATERAL`) + RFC 9535 `--jsonpath`, CSS selectors, unified `~<lang>(...)` composition, `--with` joins, `--where`, lossless byte-preserving `stury edit`, cross-format facts |
 | **Schema & diff** | JSON Schema Drafts 4–2020-12, SQL DDL, and XML XSD 1.0/1.1 subset & DTD (`check`, `infer`, `sample`, `gen`, compatibility `diff` with counterexamples) · structural & RFC 6902 `--patch` diff |
-| **CI & workflow** | Project config (`stury.toml` / `.stury.toml` with ordered `[[rules]]` and `[[filters]]`), `--report json|sarif|github|gitlab|junit`, line-independent check `--baseline` / `--update-baseline`, `fmt --diff`, `completions bash|zsh|fish`, GitHub Action (`action.yml`), and `.pre-commit-hooks.yaml` |
+| **CI & workflow** | Project config (`stury.toml` / `.stury.toml` with ordered `[[rules]]` and `[[filters]]`), `--report json|sarif|github|gitlab|junit`, line-independent check `--baseline` / `--update-baseline`, `fmt --diff`, `stury serve` (local Unix-socket NDJSON server), `completions bash|zsh|fish`, GitHub Action (`action.yml`), and `.pre-commit-hooks.yaml` |
 | **Embed** | Odin packages (`stury:stury` or per-format), zero-global-state C99/C11/C\+\+11 ABI (`libstury`), freestanding `wasm32` (SIMD128) |
 
 ---
@@ -44,7 +44,7 @@ git clone https://github.com/filip-41/stury vendor/stury
 odin build . -collection:stury=vendor/stury -o:speed
 ```
 
-Import `stury:stury` for dynamic dispatch across all formats, or individual packages for dead-stripping: `stury:json`, `stury:dsv`, `stury:toml`, `stury:yaml`, `stury:xml`, `stury:html`, `stury:cbor`, `stury:msgpack`, `stury:arrow`, `stury:parquet`, `stury:lib/base/zstd`, `stury:jq`, `stury:sql`, `stury:jsonpath`, `stury:lib/schema/model`, `stury:lib/schema/schema`, `stury:lib/schema/ddl`, and `stury:lib/schema/xsd`. Core and format packages also target freestanding `wasm32` (`make test-wasm`).
+Import `stury:stury` for dynamic dispatch across all formats, or individual packages for dead-stripping: `stury:json`, `stury:dsv`, `stury:toml`, `stury:yaml`, `stury:xml`, `stury:html`, `stury:cbor`, `stury:msgpack`, `stury:arrow`, `stury:parquet`, `stury:sheet`, `stury:lib/base/zstd`, `stury:jq`, `stury:sql`, `stury:jsonpath`, `stury:lib/schema/model`, `stury:lib/schema/schema`, `stury:lib/schema/ddl`, and `stury:lib/schema/xsd`. Core and format packages also target freestanding `wasm32` (`make test-wasm`).
 
 #### C ABI (`libstury`)
 `capi/stury.h` exposes a C99/C11/C\+\+11 ABI with caller-owned arenas and zero global mutable state, usable from C, C\+\+, and Python `ctypes`. Run `make test-capi` to build and verify; see [docs/capi.md](docs/capi.md).
@@ -80,7 +80,7 @@ stury --jsonpath -r '$.feed.entry.title' feed.xml
 
 ### Lossless editing
 
-`stury edit` rewrites only the values your filter changes and copies every untargeted byte verbatim — comments, spacing, key order, quoting, and number spellings survive. Use `-i` to edit in place, `--check` in CI, or `--diff` to preview.
+`stury edit` rewrites only the values your filter changes and copies every untargeted byte verbatim, keeping comments, spacing, key order, quoting, and number spellings intact. Use `-i` to edit in place, `--check` in CI, or `--diff` to preview.
 
 ![stury editing JSONC, HTML, and YAML while preserving comments and formatting](docs/demo/edit.gif)
 
@@ -149,7 +149,7 @@ stury --plan-file query.plan 'select(.status >= 500) | .id' logs.ndjson
 
 ## Performance
 
-Built to touch only the bytes a query needs — single-pass SIMD scans, lazy string decoding, byte-preserving edits, and multi-core pipelines — with `1.4 ms` `--version` startup on macOS (`hyperfine --warmup 2`, warm cache).
+Queries touch only the bytes they need, using single-pass SIMD scans, lazy string decoding, byte-preserving edits, and multi-core pipelines. Warmed `--version` startup is `1.4 ms` on macOS (`hyperfine --warmup 2`).
 
 Measured on an Apple M5 Max (18 cores, `arm64` NEON, Odin `dev-2026-12:709b1cf` / LLVM 22 `-o:speed`, strict validation, 0 parity diffs across all tools; CLI rows show explicit `1T` / `6T` / `18T` wall times via `--threads`, while library rows are `1T` unless marked `6T`):
 
@@ -166,7 +166,7 @@ Measured on an Apple M5 Max (18 cores, `arm64` NEON, Odin `dev-2026-12:709b1cf` 
 | Lossless config / HTML edit (library, `1T`) | **13–36 GB/s** (`1T`) | `43×` faster than `toml_edit` · `52×` faster than `lol_html` |
 
 > [!NOTE]
-> By default, the CLI auto-scales threads on eligible multi-record inputs (`clamp(MiB + 3, 2, effective_cores)` up to 24 MiB and all effective cores above 24 MiB, respecting Linux cgroup v2/v1 CPU quotas; pass `--threads 1` for single-threaded runs). Single-document YAML, TOML, XML, and HTML queries run `1T`. Platform & methodology caveats: the JSON DOM ratio above is on Apple Silicon (`arm64` NEON) with lazy string decoding — on x86-64, stury dispatches specialized 256-bit AVX2 walk kernels and does not yet ship an AVX-512 (`zmm`) tier, so `simdjson`'s AVX-512 kernel leads on AVX-512 CPUs. stury also isn't fastest on every workload: `html5ever` and `lexbor` serialize HTML faster, and non-validating `pugixml` builds some XML trees faster. Full results, methodology, and trade-offs are in [docs/benchmarks.md](docs/benchmarks.md).
+> By default, the CLI auto-scales threads on eligible multi-record inputs (`clamp(MiB + 3, 2, effective_cores)` up to 24 MiB and all effective cores above 24 MiB, respecting Linux cgroup v2/v1 CPU quotas; pass `--threads 1` for single-threaded runs). Single-document YAML, TOML, XML, and HTML queries run `1T`. Platform and methodology caveats: the JSON DOM ratio above is measured on Apple Silicon (`arm64` NEON) with lazy string decoding. On x86-64, stury dispatches 256-bit AVX2 walk kernels and does not yet ship an AVX-512 (`zmm`) tier, so `simdjson`'s AVX-512 kernel leads on AVX-512 CPUs. stury also isn't fastest on every workload: `html5ever` and `lexbor` serialize HTML faster, and non-validating `pugixml` builds some XML trees faster. Full results, methodology, and trade-offs are in [docs/benchmarks.md](docs/benchmarks.md).
 
 ---
 
@@ -284,4 +284,4 @@ make bench-ab               # A/B affected probes across HEAD vs worktree
 
 ## License
 
-MIT — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
+MIT. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).

@@ -109,7 +109,7 @@ stream_driver_result :: #force_inline proc "contextless" (d: ^Stream_Driver($H, 
 	return hook.walk_result(u64(len(d.t.src)), 0)
 }
 
-// Emits an already-finished `Html_Tree` in a single EOF pass (used by `pieces.odin` and reference builds).
+// Emits a finished `Html_Tree` in one EOF pass.
 @(private)
 stream_emit_eof :: #force_no_inline proc(
 	t: ^Html_Tree,

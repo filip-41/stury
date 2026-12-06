@@ -7,7 +7,7 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 
-// Shared hook-protocol wrappers, count-short deferral, SIMD leaf helpers, and record framing/walking helpers for binary formats (CBOR and MessagePack).
+// Hook-protocol wrappers, count-short deferral, SIMD leaf scans, and record framing for binary formats.
 
 // Format-specific fault detail codes shared across streaming pieces, records, and parallel binary walks.
 Detail_Codes :: struct {
@@ -30,7 +30,7 @@ expected_text :: #force_inline proc "contextless" (b: u64, src: []u8, q, n: u64)
 	return n <= 16 && kernel.load8(p) == e.head && kernel.load8(p[n - 8:]) == e.tail
 }
 
-// Loads `n` (`0 < n < 16`) bytes strictly within `src[:n]` and zero-pads remaining lanes. Little-endian only.
+// Loads `n` (`0 < n < 16`) bytes within `src[:n]` and zero-pads remaining lanes. Little-endian only.
 @(require_results)
 short_block :: #force_inline proc "contextless" (src: [^]u8, n: int) -> #simd[16]u8 #no_bounds_check {
 	when ODIN_ENDIAN != .Little {

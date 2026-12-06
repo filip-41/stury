@@ -125,7 +125,7 @@ jq_embed_compose_plan :: proc(_: rawptr, handle: rawptr, out_need: query.Source_
 		plan.serial_why = why
 	}
 
-	// Inherit Hint 1 `Per_Element_Split` only for pure prefix iterations (`.items[]`) with no post-iteration
+	// Inherit `Per_Element_Split` only for pure prefix iterations (`.items[]`) with no post-iteration
 	// filter or transform (`each == nil`) so outer `Spine_Parallel` never bypasses inner jq transforms.
 	root := prog.body
 	for root != nil && root.kind == .Def {
@@ -154,8 +154,8 @@ jq_embed_static_paths :: proc(_: rawptr, handle: rawptr, allocator: runtime.Allo
 	return static_paths((^Program)(handle), allocator)
 }
 
-// Extracts an exact deterministic output path prefix for chains like `.items[]`, `.a.b`, `.a | .b[0]`
-// so `check --filter` validates downstream SQL/jq accesses against the schema. Iterative (zero native recursion).
+// Exact static output path prefix for chains like `.items[]`, `.a.b`, `.a | .b[0]`,
+// so `check --filter` can validate downstream SQL/jq accesses against the schema.
 @(private = "file")
 jq_embed_output_prefix :: proc(_: rawptr, handle: rawptr, allocator: runtime.Allocator) -> (steps: []tape.Step, exact: bool, err: runtime.Allocator_Error) {
 	prog := (^Program)(handle)
@@ -243,7 +243,6 @@ jq_embed_run :: proc(_: rawptr, req: query.Embed_Run_Request, emit: query.Embed_
 	h := req.h
 	alloc := query.heap_allocator(h)
 
-	// Map `req.vars` into `prog.globals` slots.
 	globals, gerr := make([]query.Value, len(prog.globals), alloc)
 	if gerr != nil {
 		return .Exceeded
@@ -269,7 +268,6 @@ jq_embed_run :: proc(_: rawptr, req: query.Embed_Run_Request, emit: query.Embed_
 		}
 	}
 
-	// Bridge `Embed_Host` into `jq.Hooks`.
 	hooks_val: Hooks
 	hooks_ptr: ^Hooks
 	if req.host != nil {

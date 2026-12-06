@@ -14,7 +14,7 @@ import ops_write "stury:lib/ops/write"
 import schema_check "stury:lib/schema/check"
 import "stury:lib/schema/model"
 
-// Streaming schema validation directly over the MessagePack walk (zero intermediate `tape.Document`).
+// Validates `src` against compiled schema `plan` by streaming tokens without building a `tape.Document`.
 @(require_results)
 check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Msgpack, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
 	hook.probe_stack(READ_STACK)
@@ -55,8 +55,8 @@ check_as :: #force_no_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec,
 	}
 }
 
-// Loads `src`, a MessagePack item of `spec`, directly into `out` according to compiled model `m`
-// by streaming tokens over the format walk with zero intermediate `tape.Document` allocation.
+// Loads `src`, a MessagePack item of `spec`, into `out` according to compiled model `m`
+// by streaming tokens over the format walk without building a `tape.Document`.
 @(require_results)
 load :: #force_inline proc(
 	m: ^model.Model($T), src: []u8, out: ^T, spec := Spec.Msgpack,

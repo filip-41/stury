@@ -98,7 +98,7 @@ check_bytes_schema :: proc(
 	}
 
 	// `--baseline --report basic`: filter `Check_Error` entries by line-independent fingerprint
-	// BEFORE applying `--max-errors` and delegating straight to `schema.write_basic_report`.
+	// before applying `--max-errors` and delegating to `schema.write_basic_report`.
 	if bl_filter != nil {
 		me, owned_ptrs, me_ok := make_problem_entries(sink.entries[:], alloc)
 		if !me_ok {

@@ -5,9 +5,9 @@ import "base:runtime"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 
-// Scalar readers over parsed nodes and source spans (zero-copy when unescaped, caller-buffered on decode).
+// Scalar readers over parsed nodes and source spans (borrows `src` when unescaped, decodes into caller buffer otherwise).
 
-// Returns the text of scalar token `t` in `src` (zero-copy when unescaped, decoded into `buf` otherwise).
+// Returns the text of scalar token `t` in `src` (borrows `src` when unescaped, decodes into `buf` otherwise).
 // Supported on string, plain, number, byte-string, and key tokens; null and boolean values return `ok = false`.
 // Also returns `ok = false` if `buf` is smaller than `text_room`, a binary number overflows spelling, or decoding
 // needs document state such as an XML DTD (use `node_text_read` in that case). Never allocates.

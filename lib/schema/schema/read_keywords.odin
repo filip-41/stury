@@ -1,4 +1,4 @@
-// Schema keyword handlers, resource/anchor registration, and value decoders for `read.odin`.
+// Schema keyword handlers, resource/anchor registration, and value decoders.
 package schema
 
 import "base:runtime"

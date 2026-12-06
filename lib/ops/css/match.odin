@@ -3,7 +3,7 @@ package css
 import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 
-// Selector evaluation over the open-chain frame stack maintained by `select.odin`. Each complex selector is evaluated
+// Selector evaluation over the open-element frame stack. Each complex selector is evaluated
 // iteratively from its last compound leftward using `m.choices` for `.Descendant`/`.Subsequent` backtracking, so
 // native recursion is bounded by selector nesting (`MAX_NESTING`), never by compound count or document depth.
 

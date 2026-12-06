@@ -119,7 +119,7 @@ when ODIN_TEST || INTERNALS {
 		return decoded(t, s, 0)
 	}
 
-	// Whole-tree reference build (`build_tree` + `stream_emit_eof`) for bit-for-bit streaming parity and peak-memory tests.
+	// Whole-tree reference build (`build_tree` + `stream_emit_eof`) for streaming equivalence and peak-memory tests.
 	internal_build_doc_whole :: proc(
 		src: []u8,
 		spec := Spec.Html,

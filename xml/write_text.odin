@@ -163,7 +163,7 @@ is_raw_xml_text :: #force_inline proc "contextless" (s: ^Writing, node: tape.Nod
 
 // Writes the element `<name>text</name>` whole when the scalar at `at` has a text with nothing to escape that fits one
 // room of the output, with one copy per part. Returns false, having written nothing, for any other.
-// Invariant: `total + 16 <= write.ROOM_MAX` guarantees `p` has room for `total` bytes.
+// `total + 16 <= write.ROOM_MAX` gives `p` room for `total` bytes.
 @(private)
 put_leaf :: #force_inline proc(s: ^Writing, name: string, at: tape.Node_Index) -> bool #no_bounds_check {
 	node := s.w.nodes[at]

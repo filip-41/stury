@@ -8,7 +8,6 @@ import "stury:lib/query"
 import "stury:sql"
 
 // Shared query execution driver (`session_execute_bytes`, `session_execute_files`).
-// Zero `core:os`, zero `context.temp_allocator`, freestanding-Wasm clean.
 
 Session_Exec_Options :: struct {
 	read:                  tape.Options,

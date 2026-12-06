@@ -7,7 +7,7 @@ import "core:os"
 import "core:strings"
 import "stury:engine"
 
-// ---- Explain & `stury config` Introspection ----
+// Explain and `stury config` introspection.
 
 @(private)
 explain_print_config_header :: proc(stderr_w: io.Writer, cfg: ^Project_Config) {

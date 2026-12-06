@@ -125,8 +125,6 @@ commit_document :: proc(
 	return doc, res, nil
 }
 
-// ---------- Internal Types & Helpers ----------
-
 @(private = "file")
 Yaml_Edit_Ctx :: struct {
 	spec:      Spec,
@@ -295,8 +293,6 @@ add_splice :: proc(cx: ^Cx, lo, hi: u64, text: []u8, base_node: tape.Node_Index,
 	edit.push_splice(cx.splices, lo, hi, text, base_node, subtree_only = subtree_only, end_insert = end_insert) or_return
 	return nil
 }
-
-// ---------- Facts (Comments, Tags, Anchors, Aliases, Styles) ----------
 
 @(private)
 apply_facts :: proc(cx: ^Cx, v: u32, n: ^edit.Edit_Node, h: Handle) -> Edit_Error {

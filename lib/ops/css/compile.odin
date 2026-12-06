@@ -5,7 +5,7 @@ import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 
 // Recursive-descent parser for the static subset of Selectors Level 4 (`compile`), lowering selector text into the
-// flat-run IR defined in `ir.odin`. Lexical primitives live in `lex.odin` and `An+B` parsing in `nth.odin`.
+// flat-run IR.
 
 // Small stack-backed staging buffer for nested parser runs; spills to `heap` only past `N` live entries.
 @(private = "file")

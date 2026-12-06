@@ -14,8 +14,8 @@ Emit_Frame :: struct {
 	keyed: bool,
 }
 
-// Dedicated zero-overhead tree emitter for `build.Builder` when the entire text is parsed (`p.done && !LAX`),
-// room and levels are pre-grown to hold the entire tree, and `has_notes` is hoisted out of the hot loop.
+// Direct tree emitter for `build.Builder` when the entire text is parsed (`p.done && !LAX`),
+// with room and levels pre-grown to hold the tree.
 @(private)
 emit_builder :: proc(
 	w: ^Walk(build.Builder, false, build.BUILDER_CAPS),

@@ -201,7 +201,7 @@ decode_literals :: proc(
 	return nil, 0, .Malformed_Literals
 }
 
-// Cold growth helper: syncs `out.len = dst_pos` before reserving so all bytes written via the raw cursor survive realloc.
+// Syncs `out.len` to `dst_pos` before growing so bytes written through the raw pointer survive realloc.
 @(private = "file")
 grow_out :: #force_no_inline proc(
 	out: ^[dynamic]u8,
@@ -454,7 +454,7 @@ decode_compressed_block :: #force_no_inline proc(
 			}
 		}
 
-		// Bounds check literals, block/global output limits, and ensure destination capacity.
+		// Check literal, block, and total output limits and grow `dst` if needed.
 		if ll > u64(lit_rem) {
 			return .Malformed_Sequences
 		}
@@ -474,7 +474,6 @@ decode_compressed_block :: #force_no_inline proc(
 			}
 		}
 
-		// Copy literals.
 		ll_i := int(ll)
 		if ll_i > 0 {
 			if ll_i <= 16 && lit_rem >= 16 && dst_cap - dst_pos >= 16 {
@@ -500,7 +499,7 @@ decode_compressed_block :: #force_no_inline proc(
 
 		if off_i >= 16 && dst_cap - dst_pos >= ml_i + 16 {
 			// Safe for both non-overlapping and overlapping (`off_i >= 16`) matches:
-			// each 16-byte load reads strictly before `dst + k`, and writes stay within `dst_cap`.
+			// each 16-byte load reads before `dst + k`, and writes stay within `dst_cap`.
 			if ml_i <= 16 {
 				v := intrinsics.unaligned_load((^#simd[16]u8)(src))
 				intrinsics.unaligned_store((^#simd[16]u8)(dst), v)
@@ -535,7 +534,6 @@ decode_compressed_block :: #force_no_inline proc(
 		return .Malformed_Sequences
 	}
 
-	// Copy any remaining trailing literals.
 	if lit_rem > 0 {
 		rem_u := u64(lit_rem)
 		if rem_u > eff_end || u64(dst_pos) > eff_end - rem_u {

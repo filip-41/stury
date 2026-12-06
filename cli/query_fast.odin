@@ -9,7 +9,7 @@ import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:stury"
 
-// ---- Routing, Direct Projection, Writer Lifecycle & Parallel File Dispatch ----
+// Routing, direct projection, writer lifecycle, and parallel file dispatch.
 
 @(private)
 explain_decision :: proc(w: io.Writer, plan: ^query.Plan, dec: ^engine.Decision, alloc: runtime.Allocator) {
@@ -125,7 +125,7 @@ decide_file_route :: proc(
 	return dec, eff_fr
 }
 
-// ---- Unified Engine Execution Helper (JQ, JSONPath & SQL via `stury.Query_Session`) ----
+// ---- Engine execution via `stury.Query_Session`
 
 @(private)
 make_session_exec_opts :: proc(
@@ -365,7 +365,7 @@ exec_query_on_bytes :: proc(
 	if sh.lang == .Sql {
 		worker.sql_framed = eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Elements || eff_fr == .Members
 		worker.sql_reset_on_taint = eff_fr == .Single && fidx == 0
-		// Avoid partial-scan taint on 2nd+ single-doc files in a multi-file SQL pipeline (never wipe file 0 rows!).
+		// Avoid partial-scan taint on 2nd+ single-doc files in a multi-file SQL pipeline (never wipe file 0 rows).
 		if sh.sql_prog.exec_mode == .Pipeline && eff_fr == .Single && fidx > 0 && dec.demand_mode == .Partial {
 			dec.demand_mode = .Whole
 		}

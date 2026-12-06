@@ -4,9 +4,8 @@ import "base:runtime"
 import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 
-// Parquet schema tree builder supporting flat tables AND nested Struct / List (2-level & 3-level) /
-// Map / Repeated groups with exact Dremel `max_def` and `max_rep` levels and strict depth enforcement.
-// Uses an explicit heap-backed stack (zero native recursion).
+// Parquet schema tree builder for flat and nested Struct / List (2- and 3-level) / Map / Repeated groups.
+// Computes Dremel `max_def` and `max_rep` levels using an explicit heap-backed stack.
 
 @(private)
 Node_Kind :: enum u8 {
@@ -72,7 +71,6 @@ destroy_schema_tree :: proc(t: ^Schema_Tree) {
 	t^ = {}
 }
 
-// Validates row-group row count totals and column chunk counts against `tree`.
 @(private = "file", require_results)
 validate_meta_rows :: proc "contextless" (meta: ^File_Meta_Data, n_leaves: int) -> tape.Error {
 	sum := i64(0)
@@ -91,7 +89,6 @@ validate_meta_rows :: proc "contextless" (meta: ^File_Meta_Data, n_leaves: int) 
 	return nil
 }
 
-// Parses `meta.schema` preorder element list into a validated `Schema_Tree` with Dremel levels.
 @(private, require_results)
 build_schema_tree :: proc(
 	meta: ^File_Meta_Data,
@@ -489,7 +486,6 @@ build_schema_tree :: proc(
 	return tree, nil
 }
 
-// Validates UTF-8 across all Parquet schema element names.
 @(private, require_results)
 check_schema_utf8 :: proc(elems: []Schema_Element, lax_utf8: bool, tolerated: ^bool) -> tape.Error {
 	for &se in elems {

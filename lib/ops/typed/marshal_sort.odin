@@ -388,7 +388,7 @@ direct_heapsort :: #force_no_inline proc "contextless" (s: []$E, ctx: $C, $less:
 }
 
 // In-place O(n log n) worst-case iterative introsort (median-of-3 Hoare partition, insertion sort for <= 16,
-// heapsort fallback when depth exceeds 2 * log2(n)). Zero allocation, zero recursion (`freestanding_wasm32` safe).
+// heapsort fallback when depth exceeds 2 * log2(n)). No allocation or recursion.
 @(private = "file")
 direct_introsort :: proc "contextless" (s: []$E, ctx: $C, $less: proc "contextless" (ctx: C, a, b: ^E) -> bool) #no_bounds_check {
 	n := len(s)

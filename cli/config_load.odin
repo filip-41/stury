@@ -25,7 +25,7 @@ map_fmt_report :: proc "contextless" (r: Config_Fmt_Report) -> Report_Kind {
 	return .Lines
 }
 
-// Loads and strictly validates a project config file into `cfg`.
+// Loads and validates a project config file into `cfg`.
 // Returns `ok = false` on read, syntax, schema, or semantic errors (already printed to `stderr_w`).
 @(private)
 project_config_load :: proc(

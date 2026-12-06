@@ -41,7 +41,6 @@ Col_Offsets :: struct {
 	buf_n:   int,
 }
 
-// Computes the preorder node and buffer offset of every top-level column in `schema`.
 @(private, require_results)
 compute_col_offsets :: proc(schema: ^Schema, allocator: runtime.Allocator) -> (offs: []Col_Offsets, err: runtime.Allocator_Error) {
 	offs = alloc_slice(Col_Offsets, len(schema.fields), allocator) or_return
@@ -142,8 +141,7 @@ effective_decomp_limit :: #force_inline proc "contextless" (budget: tape.Budget)
 	return DEFAULT_MAX_DECOMP_BYTES
 }
 
-// Loads buffer `bi` from RecordBatch `rb` into `scratch` (if compressed) or returns a zero-copy slice of `src`.
-// Supports `.None`, `.LZ4_Frame`, and `.Zstd` with strict bomb/memory budget enforcement.
+// Loads buffer `bi` from `rb` into `scratch` when compressed or returns a slice of `src`, capping output at `max_decomp`.
 @(private, require_results)
 load_buffer_raw :: proc(
 	src: []u8,
@@ -268,10 +266,6 @@ bit_is_valid :: #force_inline proc "contextless" (backing: []u8, span: Buf_Span,
 	b := backing[span.lo + byte_idx]
 	return (b >> uint(idx & 7)) & 1 != 0
 }
-
-// ============================================================================
-// Buffer Materialization (zero-copy uncompressed; owned slab for LZ4/ZSTD/formatted)
-// ============================================================================
 
 @(private, require_results)
 prepare_batches :: proc(

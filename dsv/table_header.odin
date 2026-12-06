@@ -70,8 +70,7 @@ delimited_may_drop :: proc "contextless" (doc: ^tape.Document, h: Header) -> boo
 	return true
 }
 
-// Inserts `names` into open-addressing `slots` (power-of-two length > len(names), zero-initialized).
-// Invariant: `len(slots)` is a power of two strictly greater than `len(names)`.
+// Inserts `names` into open-addressing `slots` (zero-initialized, power-of-two length > `len(names)`).
 @(private)
 slots_insert_strings :: proc "contextless" (slots: []u32, names: []string) #no_bounds_check {
 	mask := u32(len(slots) - 1)
@@ -100,8 +99,7 @@ slots_grow :: proc(slots: ^[]u32, names: []string, allocator: runtime.Allocator)
 	return nil
 }
 
-// Finds `s` in `names`, probing `slots` when non-empty.
-// Invariant: every non-zero `slots[i]` satisfies `1 <= slots[i] <= len(names)` and `len(slots)` is a power of two.
+// Finds `s` in `names`, probing `slots` when non-empty (1-based indices in power-of-two `slots`).
 @(private, require_results)
 find_in_strings :: #force_inline proc "contextless" (names: []string, slots: []u32, s: string) -> int #no_bounds_check {
 	if len(slots) != 0 {
@@ -334,7 +332,6 @@ key_union :: #force_no_inline proc(t: ^Table_Write, h: ^Header, root: tape.Node_
 }
 
 // Whether string/plain keys `a` and `b` of `doc` are spelled with the same bytes and no escape, so they have one text.
-// Invariant: `a` and `b` are valid indices in `doc.nodes`, and when `.Held not_in doc.flags` their spans lie in `doc.src`.
 @(private = "file")
 same_key :: #force_inline proc "contextless" (doc: ^tape.Document, a, b: tape.Node_Index) -> bool #no_bounds_check {
 	#assert(u8(tape.Kind.Plain) - u8(tape.Kind.String) == 1)
@@ -343,7 +340,6 @@ same_key :: #force_inline proc "contextless" (doc: ^tape.Document, a, b: tape.No
 }
 
 // Whether string/plain key `k` of `doc` matches column `j` of the header with no escape.
-// Invariant: `k` is a valid index in `doc.nodes`, `0 <= j < len(header)`, and when `t.whole` `k`'s span lies in `doc.src`.
 @(private)
 same_header_key :: #force_inline proc "contextless" (t: ^Table_Write, doc: ^tape.Document, k: tape.Node_Index, j: int) -> bool #no_bounds_check {
 	#assert(u8(tape.Kind.Plain) - u8(tape.Kind.String) == 1)

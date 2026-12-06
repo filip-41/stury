@@ -10,7 +10,7 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/model"
 import "stury:lib/schema/schema"
 
-// ---- Model compilation & JSON Schema export ----
+// Model compilation and JSON Schema export for `stury.toml`.
 
 @(private)
 compile_config_model :: proc(alloc: runtime.Allocator) -> (m: model.Model(Config_File), ok: bool) {
@@ -74,7 +74,7 @@ config_schema_json :: proc(alloc := context.allocator) -> ([]u8, bool) {
 	return out, true
 }
 
-// ---- Zero-cost Discovery ----
+// ---- Discovery
 
 @(private = "file")
 path_join_sep_cfg :: proc "contextless" (dir: string) -> string {

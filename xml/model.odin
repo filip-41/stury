@@ -10,7 +10,7 @@ import schema_check "stury:lib/schema/check"
 import "stury:lib/schema/model"
 
 // Validates `src`, an XML 1.0 text of `spec`, against compiled schema `plan` by streaming tokens
-// directly into `schema_check.Checker` with zero intermediate `tape.Document` allocation.
+// directly into `schema_check.Checker` without building a `tape.Document`.
 // Loads lazy DTD entity definitions via `FORMATS[.Xml].text_ext` when needed.
 @(require_results)
 check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Xml, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator, xml_opts := tape.Xml_Options{}) -> schema_check.Result {
@@ -48,7 +48,7 @@ check_as :: #force_no_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec,
 	}
 }
 
-// Loads `src`, an XML text of `spec`, into `out` according to compiled model `m` with full
+// Loads `src`, an XML text of `spec`, into `out` according to compiled model `m` with
 // markup `.Group` repeated-element grouping, attributes, `#text`, DTD entities, and model validation.
 @(require_results)
 load :: #force_inline proc(

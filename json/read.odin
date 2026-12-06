@@ -128,7 +128,7 @@ decode_escape :: #force_inline proc "contextless" (base: [^]u8, p, end: u64, out
 }
 
 // Decodes a 16..63-byte JSON string into `buf`, scanning 16 bytes at a time for `\`.
-// Caller guarantees `len(buf) >= int(t.n)` and `t.lo + u64(t.n) <= u64(len(src))`.
+// Requires `len(buf) >= int(t.n)` and `t.lo + u64(t.n) <= u64(len(src))`.
 // Every JSON escape writes no more bytes than it reads, so `w <= int(p - t.lo)` and whenever
 // `p + 16 <= end` at least 16 bytes remain at `out[w:]`.
 @(private = "file")
@@ -376,7 +376,7 @@ same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.
 }
 
 // `tape.text_hash` of the text that string `t` of `src` reads as, decoding escapes as needed.
-// Invariant for `#no_bounds_check`: the walk gives a key token's span inside the text, `t.lo + u64(t.n) <= len(src)`.
+// Walk tokens stay inside `src`: `t.lo + u64(t.n) <= len(src)`.
 @(private)
 key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 #no_bounds_check {
 	if t.spelling & tape.SPELLING_DECODE == 0 {

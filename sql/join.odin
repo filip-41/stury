@@ -3,7 +3,6 @@ package sql
 import "stury:lib/query"
 
 // Relational hash joins, ISO SQL `UNNEST`, and correlated `LATERAL` subqueries / table-valued embeds.
-// Frozen shared read-only `Shared_Join_Cache` lives in `join_cache.odin`.
 
 @(private)
 Prepared_Join :: struct {
@@ -190,7 +189,7 @@ prepare_stmt_joins :: proc(
 			matched_bits = mb
 		}
 
-		// Reuse frozen shared read-only Hash_Index if available for this join slot!
+		// Reuse frozen shared read-only Hash_Index if available for this join slot.
 		if shared != nil && s == run.prog.stmt && ji < len(shared.slots) && shared.slots[ji].ready {
 			pjoins[ji] = {
 				has_index     = true,
@@ -206,7 +205,7 @@ prepare_stmt_joins :: proc(
 			continue
 		}
 
-		// Build worker-local `query.Hash_Index` with 0-based row ordinals!
+		// Build worker-local `query.Hash_Index` with 0-based row ordinals.
 		query.hash_index_init(&pjoins[ji].index, h)
 		pjoins[ji].has_index = true
 		pjoins[ji].rows = rows
@@ -284,7 +283,7 @@ expand_joins :: proc(
 	pj := &pjoins[ji]
 	right_idx := ji + 1
 
-	// Correlated per-tuple UNNEST / LATERAL subquery / LATERAL embed expansion!
+	// Correlated per-tuple UNNEST / LATERAL subquery / LATERAL embed expansion.
 	if pj.is_correlated {
 		corr_rows := make([dynamic]query.Value, 0, 8, alloc)
 		defer {

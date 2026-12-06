@@ -350,7 +350,7 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	_ = serve_writer_send(w, transmute([]u8)strings.to_string(sb))
 }
 
-// ---- Query Execution ----
+// ---- Query execution
 
 @(private)
 Serve_Query_Emit :: struct {

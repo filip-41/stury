@@ -132,7 +132,7 @@ hash_join_fields :: proc(
 }
 
 // Builds a key-indexed lookup object `{key_text: row}` (or `{key_text: [rows]}` when `group_dups`
-// is true) in a single O(N) pass over `collection`. Scalar keys use canonical text (`"1"` for `1` and `1.0`), and a NaN
+// is true) in a single O(N) pass over `collection`. Scalar keys use normalized text (`"1"` for `1` and `1.0`), and a NaN
 // key is null.
 @(require_results)
 index_by :: proc(
@@ -263,7 +263,7 @@ index_by_field :: proc(h: ^Heap, collection: Value, key_field: string, group_dup
 	return index_by(h, collection, index_field_extractor, &ctx, group_dups)
 }
 
-// Converts a scalar/value join key to canonical string form without touching `context.temp_allocator`,
+// Converts a scalar/value join key to normalized string form,
 // ensuring numeric equivalence (`1` and `1.0` both format to `"1"`), sorted keys on compound objects,
 // and distinct markers for `+Inf`/`-Inf`. The result is an object member name, as jq's `INDEX` takes `tostring`, so
 // `"1"` and `1`, `"null"` and `null`, `"Infinity"` and `+Inf` share one key, unlike `Hash_Index`, which keeps types apart.

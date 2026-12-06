@@ -8,7 +8,6 @@ import "core:time"
 
 #assert(size_of(time.Time) == size_of(i64) && offset_of(time.Time, _nsec) == 0)
 
-// Returns whether field `i` of struct `st` is marked `using`.
 struct_field_is_using :: #force_inline proc "contextless" (st: ^runtime.Type_Info_Struct, i: int) -> bool {
 	return .Using in st.field_flags[i]
 }
@@ -45,18 +44,15 @@ is_platform_float :: #force_inline proc "contextless" (v: ^runtime.Type_Info_Flo
 	return v.endianness == .Platform || v.endianness == (.Little if ODIN_ENDIAN == .Little else .Big)
 }
 
-// Returns the internal nanosecond timestamp of `time.Time`.
 time_nsec :: #force_inline proc "contextless" (t: time.Time) -> i64 {
 	return t._nsec
 }
 
-// Returns the internal nanosecond timestamp of a `time.Time` stored at `at`.
 @(private)
 time_nsec_ptr :: #force_inline proc "contextless" (at: uintptr) -> i64 {
 	return (^time.Time)(at)^._nsec
 }
 
-// Constructs a `time.Time` from an internal nanosecond timestamp.
 make_time_from_nsec :: #force_inline proc "contextless" (nsec: i64) -> time.Time {
 	return time.Time{_nsec = nsec}
 }

@@ -12,7 +12,7 @@ import "stury:lib/core/hook"
 // What a record reads a value as. The kinds up to `F64` are the ones the hook's hot compares take, and every other kind
 // fails them and reaches the cold paths, so a type that holds none of them pays nothing for them.
 // The numeric kinds (`.I8..=.I64`, `.U8..=.U64`, `.F32`, `.F64`) must remain contiguous in this exact order; range
-// checks in `read.odin`, `stores.odin`, and `cold.odin` rely on it.
+// checks across the reader rely on it.
 @(private)
 Read_Kind :: enum u8 {
 	End, // the end of a block: no key matches it and no value is read by it

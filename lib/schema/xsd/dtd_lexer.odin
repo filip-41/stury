@@ -85,7 +85,7 @@ Dtd_Frame :: struct {
 	pe_name:    string,
 	origin_off: u64,
 	pos:        int,
-	pad_lead:   bool, // emit one leading space before `data[0]` (zero-copy PE padding per XML 1.0 §4.4.8)
+	pad_lead:   bool, // emit one leading space before `data[0]` (PE padding per XML 1.0 §4.4.8)
 	pad_trail:  bool, // emit one trailing space when `data` ends
 }
 
@@ -236,7 +236,7 @@ dp_peek :: proc(p: ^Dtd_Parser) -> (b: u8, ok: bool) {
 	return 0, false
 }
 
-// Reads a `Name;` reference after `%` or `&` has already been consumed; zero-copy within current frame.
+// Reads a `Name;` reference after `%` or `&` has already been consumed; borrows current frame when contiguous.
 @(private = "file")
 dp_read_ref_name :: proc(p: ^Dtd_Parser, off: u64, msg_unterm, msg_invalid: string) -> (name: string, ok: bool) {
 	if len(p.frames) > 0 {
@@ -318,7 +318,7 @@ dp_req_ws :: proc(p: ^Dtd_Parser, off: u64, msg: string, name := "") -> bool {
 	return false
 }
 
-// Zero-copy identifier reader (`require_start = true` for Name, `false` for Nmtoken); falls back to builder on frame edge.
+// Identifier reader (`require_start = true` for Name, `false` for Nmtoken); borrows current frame and falls back to builder on frame edge.
 @(private)
 dp_read_ident :: proc(p: ^Dtd_Parser, require_start: bool) -> (ident: string, ok: bool) {
 	ch, has := dp_peek(p)

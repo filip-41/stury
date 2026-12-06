@@ -1,6 +1,6 @@
 # Library guide
 
-This guide covers using `stury` as an Odin library. Every format builds into one concrete, non-generic `tape.Document` with zero global mutable state, zero `context.temp_allocator` usage, and explicit allocator control.
+This guide covers using `stury` as an Odin library. Every format builds into one concrete, non-generic `tape.Document` with no global mutable state, no `context.temp_allocator` use, and explicit allocator parameters.
 
 ## Setup
 
@@ -134,11 +134,11 @@ Format-specific options pass through `tape.Options.format` (`tape.Dsv_Options`, 
 
 Read operations return `tape.Error`, a union of:
 
-- `tape.Fault` — syntax or grammar failure (`at` byte offset, `kind`, format-specific `code`).
-- `runtime.Allocator_Error` — allocation failure.
-- `tape.Exceeded` — budget limit reached (`depth`, `nodes`, `memory`, `steps`, or `expansion`).
-- `tape.Piece_Gap` — streaming piece window could not advance.
-- `tape.Bad_Option` — invalid or incompatible option name.
+- `tape.Fault`: syntax or grammar failure (`at` byte offset, `kind`, format-specific `code`).
+- `runtime.Allocator_Error`: allocation failure.
+- `tape.Exceeded`: budget limit reached (`depth`, `nodes`, `memory`, `steps`, or `expansion`).
+- `tape.Piece_Gap`: streaming piece window could not advance.
+- `tape.Bad_Option`: invalid or incompatible option name.
 
 Format any `tape.Error` into a human-readable message with `tape.error_message(buf[:], err, src, format_handle)` (re-exported by each format package, e.g. `json.error_message`). Write operations return `write.Error` (`stury.Write_Error`), and overlay edits return `edit.Error` (`stury.Edit_Error`).
 
@@ -172,9 +172,9 @@ if user, p := tape.member(r, tape.ROOT, "user"); p == .Found {
 
 ### Document facts
 
-Metadata that belongs to source syntax — comments (`.Comment`, `.Comment_Inline`, `.Comment_Foot`), YAML/TOML/CBOR/MessagePack tags (`.Tag`, `.Tag_Number`), anchors/aliases (`.Anchor`, `.Alias`), XML/HTML attributes (`.Attribute`), namespaces (`.Namespace`), processing instructions, doctypes, directives, and scalar/container styles (`.Style`) — is stored as `tape.Fact` records attached to document nodes.
+Syntax-level metadata is stored as `tape.Fact` records attached to document nodes: comments (`.Comment`, `.Comment_Inline`, `.Comment_Foot`), YAML/TOML/CBOR/MessagePack tags (`.Tag`, `.Tag_Number`), anchors and aliases (`.Anchor`, `.Alias`), XML/HTML attributes (`.Attribute`), namespaces (`.Namespace`), processing instructions, doctypes, directives, and scalar or container styles (`.Style`).
 
-The `stury:stury` facade provides uniform fact inspection across any format:
+`stury:stury` exposes fact inspection across all formats:
 
 ```odin
 import "stury:stury"
@@ -240,7 +240,7 @@ for k := 0; ; k += 1 {
 
 ## Lossless edits
 
-`stury:lib/ops/edit` (forwarded through `stury:stury` and every format package's `commit`/`commit_document`) edits a built `Document` through an `Overlay` and splices only modified regions back into the original byte slice — keeping comments, key ordering, number spellings, and untouched formatting intact:
+`stury:lib/ops/edit` (forwarded through `stury:stury` and every format package's `commit`/`commit_document`) edits a built `Document` through an `Overlay` and splices only the changed regions back into the original byte slice, keeping comments, key order, number spellings, and untouched formatting intact:
 
 ```odin
 import "stury:json"
@@ -268,7 +268,7 @@ Use `stury.commit_document(&ov)` when you also want an incrementally spliced `ta
 
 ## Typed `unmarshal` and `marshal`
 
-Every format package provides streaming typed `unmarshal` (reading directly into Odin structs, slices, maps, unions, enums, pointers, `bit_set`, `time.Time`, and `typed.Raw` during the walk without building a `Document`) and `marshal` / `marshal_to`:
+Every format package includes streaming typed `unmarshal` (reading directly into Odin structs, slices, maps, unions, enums, pointers, `bit_set`, `time.Time`, and `typed.Raw` during the walk without building a `Document`) along with `marshal` and `marshal_to`:
 
 ```odin
 import "stury:json"
@@ -327,7 +327,7 @@ Rules for `host.Pool`:
 
 ### High-level execution via `stury:stury`
 
-`stury.jq_compile` + `stury.jq_run`, `stury.sql_compile` + `stury.sql_eval`, and `stury.jsonpath_compile` + `stury.jsonpath_eval` route queries through `stury:engine` (automatically applying demand analysis, partial scanning, and fast paths) over any format spec, and wire `stury.embed_registry()` by default for cross-language `~sql(...)`, `~jq(...)`, `~jsonpath(...)`, and `~css(...)` calls:
+`stury.jq_compile` + `stury.jq_run`, `stury.sql_compile` + `stury.sql_eval`, and `stury.jsonpath_compile` + `stury.jsonpath_eval` route queries through `stury:engine` over any format spec, applying demand analysis, partial scanning, and fast paths automatically. They also wire `stury.embed_registry()` by default for cross-language `~sql(...)`, `~jq(...)`, `~jsonpath(...)`, and `~css(...)` calls:
 
 ```odin
 import "core:fmt"
@@ -411,7 +411,11 @@ r3 := stury.check_schema(cbor_bytes, cbor.Spec.Cbor, sc)
 defer stury.destroy_check_result(&r3)
 ```
 
-For SQL DDL schemas, use `stury.schema_compile_ddl(ddl_bytes)`. For W3C XSD 1.0/1.1 subset and DTD schemas (including XML documents with internal `<!DOCTYPE [...]>` subsets), use `stury.schema_compile_xsd(xsd_bytes_or_doc)` and `stury.schema_compile_dtd(dtd_bytes)` (with optional `stury.Xsd_Meta` / `stury.Xml_Schema_Meta`); streaming `stury.check_schema(xml_bytes, xml.Spec.Xml, sc)` validates XML attributes (including typed attributes), XSD `xs:sequence` and DTD child-element order, XSD scalar types, repeated elements, and prefixed `targetNamespace` elements directly with zero extra flags (and accepts optional `xml_opts = {infer = true}`), while unsupported XSD constructs (`xs:assert`/`xs:assertion`, `xs:unique`/`xs:key`/`xs:keyref`, `xs:alternative`, `xs:openContent`, `substitutionGroup`, external `xs:include`/`xs:import`) fail closed with `.Unsupported`. For schema inference (`schema.Inferred`, `schema.infer_document`, `schema.inferred`, `schema.write_schema`), sample generation (`schema.sample_each`), schema comparison (`schema.compare`), and Basic output reports (`schema.write_basic_report`), import `stury:lib/schema/schema` directly.
+For SQL DDL schemas, use `stury.schema_compile_ddl(ddl_bytes)`. For W3C XSD 1.0/1.1 subset and DTD schemas (including XML documents with internal `<!DOCTYPE [...]>` subsets), use `stury.schema_compile_xsd(xsd_bytes_or_doc)` and `stury.schema_compile_dtd(dtd_bytes)` (with optional `stury.Xsd_Meta` / `stury.Xml_Schema_Meta`).
+
+Streaming `stury.check_schema(xml_bytes, xml.Spec.Xml, sc)` validates XML attributes (including typed attributes), XSD `xs:sequence` and DTD child-element order, XSD scalar types, repeated elements, and prefixed `targetNamespace` elements directly without extra flags, and accepts optional `xml_opts = {infer = true}`. Unsupported XSD constructs (`xs:assert`/`xs:assertion`, `xs:unique`/`xs:key`/`xs:keyref`, `xs:alternative`, `xs:openContent`, `substitutionGroup`, external `xs:include`/`xs:import`) fail closed with `.Unsupported`.
+
+For schema inference (`schema.Inferred`, `schema.infer_document`, `schema.inferred`, `schema.write_schema`), sample generation (`schema.sample_each`), schema comparison (`schema.compare`), and Basic output reports (`schema.write_basic_report`), import `stury:lib/schema/schema` directly.
 
 ### Typed models (`stury:lib/schema/model`)
 
@@ -444,7 +448,7 @@ Use `model.Registry` to register naming conventions, default values, factories, 
 
 ## Table and Markdown rendering (`stury:render`)
 
-`stury:render` (also forwarded as `stury.write_table` / `stury.write_markdown`) renders any `tape.Document` — or a slice of documents via `render.write_table_docs` / `render.write_markdown_docs` — into aligned plain-text columns or GitHub-Flavored Markdown pipe tables, automatically right-aligning numeric columns:
+`stury:render` (also forwarded as `stury.write_table` / `stury.write_markdown`) renders a `tape.Document` (or a slice of documents via `render.write_table_docs` / `render.write_markdown_docs`) into aligned plain-text columns or GitHub-Flavored Markdown pipe tables, right-aligning numeric columns automatically:
 
 ```odin
 import "core:fmt"
@@ -471,7 +475,7 @@ if merr == nil {
 
 ## See also
 
-- [CLI reference](cli.md) — `stury` command-line reference
-- [C API](capi.md) — `libstury` C99/C\+\+11/Python embedding guide
-- [Benchmarks](benchmarks.md) — throughput and memory measurements
+- [CLI reference](cli.md): `stury` command-line reference
+- [C API](capi.md): `libstury` C99/C\+\+11/Python embedding guide
+- [Benchmarks](benchmarks.md): throughput and memory measurements
 - Internal architecture notes: [tape and build](internals/tape-and-build.md), [typed I/O](internals/typed.md), [output](internals/output.md), [engine](internals/engine.md), [schema](internals/schema.md)

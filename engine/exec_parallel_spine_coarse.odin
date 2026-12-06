@@ -27,7 +27,7 @@ Spine_Part :: struct {
 	base_idx: u64,
 }
 
-// Coarse 3-wave Hint 1 execution for strict JSON and JSONC arrays.
+// Coarse 3-wave `.Spine_Parallel` execution for strict JSON and JSONC arrays.
 @(private)
 exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec_Options) -> (res: Exec_Result, handled: bool) {
 	if plan == nil || .Coarse_Spine_Json not_in dec.entry.caps || opts.read.pieces != nil || opts.read.tolerate != {} || opts.read.budget != {} || opts.max_bytes != 0 || dec.keep_origins {

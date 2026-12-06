@@ -216,7 +216,7 @@ object_has_key :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, 
 @(private = "file")
 check_unique_items :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, owner: ^Record, at: u64) -> bool #no_bounds_check {
 	r := tape.Reader{doc = doc}
-	// Fast zero-alloc path for <= 32 plain unescaped strings.
+	// Stack-backed fast path for <= 32 plain unescaped strings.
 	if h.budget.steps == 0 && doc.format != nil && .Binary not_in doc.format.caps {
 		it0, p0, cerr0 := tape.children(r, node, h.scratch)
 		if cerr0 != nil {

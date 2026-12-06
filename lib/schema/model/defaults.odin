@@ -1,4 +1,4 @@
-// Default constant storage and factory defaults (backed by `mem.Dynamic_Arena`, WASM-clean).
+// Default constant storage and factory defaults (backed by `mem.Dynamic_Arena`).
 package model
 
 import "base:intrinsics"

@@ -310,7 +310,7 @@ serve_cache_destroy :: proc(c: ^Serve_Cache) {
 	}
 }
 
-// ---- Contained File & Module Loading ----
+// ---- Contained file and module loading
 
 @(private)
 Serve_Mod_Compile_Ctx :: struct {
@@ -357,7 +357,7 @@ serve_jq_mod_read_compile :: proc(data: rawptr, path: string, alloc: runtime.All
 }
 
 // Runtime jq module loader attached to cached `^jq.Program` when `--allow-files` is enabled.
-// Reads strictly from immutable `Serve_State` fields with zero shared mutable state (TSan-safe).
+// Reads only immutable `Serve_State` fields with no shared mutable state.
 @(private)
 serve_jq_mod_read_runtime :: proc(data: rawptr, path: string, alloc: runtime.Allocator) -> (string, bool) {
 	srv := (^Serve_State)(data)

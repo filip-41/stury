@@ -3,9 +3,7 @@ package parquet
 import "base:intrinsics"
 import "base:runtime"
 
-// Pure-Odin Parquet RLE/Bit-Packed hybrid decoder & encoder, deprecated BIT_PACKED decoder,
-// DELTA_BINARY_PACKED decoder, and BYTE_STREAM_SPLIT decoder.
-// Zero `core:os`, zero `context.temp_allocator`, freestanding WASM-clean.
+// Parquet RLE/Bit-Packed hybrid, deprecated BIT_PACKED, DELTA_BINARY_PACKED, and BYTE_STREAM_SPLIT codecs.
 
 // Decodes `count` unsigned integers of `bit_width` bits (`0..=32`) from an RLE/Bit-Packed stream in `src` into `dst`.
 @(private, require_results)
@@ -145,8 +143,8 @@ rle_encode :: proc(out: ^[dynamic]u8, vals: []u32, bit_width: u8) -> runtime.All
 	}
 	bw := uint(bit_width)
 	byte_width := int((bw + 7) >> 3)
-	// Reserve a strict mathematical upper bound once so the hot loop writes directly with zero `append` calls.
-	// Per 8-value group: bit-packed emits at most `1 + bw` bytes (`groups <= 63` => 1-byte header), RLE emits at most 14 bytes.
+	// Reserve an upper bound once so the loop writes directly without `append`.
+	// Per 8-value group: bit-packed emits at most `1 + bw` bytes (`groups <= 63` => 1-byte header), RLE at most 14 bytes.
 	groups_max := (n + 7) >> 3
 	max_per_group := max(1 + int(bw), 14)
 	if groups_max > (max(int) - 16 - len(out^)) / max_per_group {
@@ -243,7 +241,6 @@ rle_encode :: proc(out: ^[dynamic]u8, vals: []u32, bit_width: u8) -> runtime.All
 	return nil
 }
 
-// Minimum bit width required to represent values `0 ..= max_val`.
 @(private, require_results)
 bit_width_for :: proc "contextless" (max_val: u32) -> u8 {
 	if max_val == 0 {
@@ -251,10 +248,6 @@ bit_width_for :: proc "contextless" (max_val: u32) -> u8 {
 	}
 	return u8(32 - intrinsics.count_leading_zeros(max_val))
 }
-
-// ============================================================================
-// Parquet DELTA_BINARY_PACKED Decoder (INT32 / INT64)
-// ============================================================================
 
 @(private = "file", require_results)
 read_uleb128 :: proc "contextless" (src: []u8, pos: ^int) -> (v: u64, ok: bool) {
@@ -395,10 +388,6 @@ delta_binary_packed_decode :: proc "contextless" (
 	}
 	return pos, true
 }
-
-// ============================================================================
-// Parquet BYTE_STREAM_SPLIT Decoder (FLOAT / DOUBLE / INT32 / INT64 / FLBA)
-// ============================================================================
 
 // Untangles `width` contiguous byte streams of length `count` from `src` into `count`
 // contiguous `width`-byte little-endian values in `dst`.

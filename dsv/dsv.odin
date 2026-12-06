@@ -295,8 +295,7 @@ build_walk :: #force_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Options,
 }
 
 // Validates `src`, a delimited text of `spec`, against compiled schema `plan` by streaming tokens
-// directly into `schema_check.Checker` with zero intermediate `tape.Document` allocation.
-// Preserves per-spec dead-stripping and optional `tape.Dsv_Options`.
+// into `schema_check.Checker` without building a `tape.Document`. Constant `spec` links only that spec's walk.
 @(require_results)
 check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Csv, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator, dsv_opts := tape.Dsv_Options{}) -> schema_check.Result {
 	switch spec {

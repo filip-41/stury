@@ -4,7 +4,7 @@ import "base:intrinsics"
 
 // Tree navigation over full and partial documents (`root`, `answer`, `member`, `element`).
 // Partial containers return `.Not_Loaded` whenever omitted data prevents a definitive answer.
-// All steps follow `step.odin` rules: stepping into null returns `.Missing`, other scalars return `.Wrong_Kind`,
+// Steps follow the shared path rules: stepping into null returns `.Missing`, other scalars return `.Wrong_Kind`,
 // `.Default` resolves via `Format.dups`, and `Name` matches keys of any scalar kind by decoded text.
 
 // Document paired with an optional lazy `Doc_Index` (nil = unindexed linear scans).

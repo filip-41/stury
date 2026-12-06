@@ -4,7 +4,7 @@ import "base:runtime"
 import "core:bytes"
 import "core:fmt"
 
-// ---- Unified Diff Emitter (`stury fmt --diff`) ----
+// Unified diff emitter (`stury fmt --diff`).
 
 @(private = "file")
 UNIFIED_CONTEXT :: 3
@@ -314,7 +314,7 @@ write_unified_diff :: proc(
 		return true
 	}
 
-	// Stream hunks directly from middle `ops` plus prefix/suffix context — zero `old_idx`/`new_idx`/`hunks` arrays.
+	// Stream hunks directly from middle `ops` plus prefix/suffix context; no `old_idx`/`new_idx`/`hunks` arrays.
 	// Virtual ops space: `[0..prefix)` Equal, `[prefix..prefix+len(ops))` middle `ops`, `[prefix+len(ops)..total)` Equal.
 	total_ops := prefix + len(ops) + suffix
 	op_at :: proc "contextless" (idx, prefix: int, mid: []Diff_Edit_Op) -> Diff_Edit_Op {

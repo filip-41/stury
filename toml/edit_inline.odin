@@ -266,7 +266,6 @@ emit_toml_inline_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_
 	}
 	defer delete(order)
 
-	// Hoist constant separator slices out of the item loop (all live in `cx.allocator` scratch arena).
 	nl_only, comma_nl, nl_indent, comma_nl_indent, inline_sep, comma_tok: []u8
 	if multiline {
 		nl_only = make_sep_bytes({cx.eol}, cx.allocator) or_return

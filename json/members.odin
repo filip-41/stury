@@ -245,10 +245,9 @@ expected_at :: #force_inline proc "contextless" (b: u64, p, end: [^]u8) -> [^]u8
 
 // One past the `n`-byte gap at `p` matching `e` followed by a value-start byte, or nil on mismatch. Both `p` and `e`
 // have over `GAP_MAX + 8` readable bytes ahead (`gap_match`).
-// On AMD64 `.V3` (AVX2), a single 32-byte masked compare covers all 3..32-byte gaps with zero length-bucket branches
-// and zero `%rcx` variable-shift clobber, and two overlapping 32-byte loads cover 33..64-byte gaps. On AMD64 `.V2`,
-// a 4-bucket overlap compare keeps L1I small (~6 KB vs ~31 KB). On ARM64 (192 KB L1I) and WASM32, exact-width
-// jump-table dispatch avoids data-dependent bucket branch mispredictions on mixed-length schemas (`citm`, `logs`, `pretty`).
+// On AMD64 `.V3` (AVX2), one 32-byte masked compare covers 3..32-byte gaps without length branches or `%rcx` shifts,
+// and two overlapping 32-byte loads cover 33..64 bytes. On AMD64 `.V2`, a 4-bucket overlap compare keeps code size
+// small; on ARM64 and WASM32, an exact-width jump table avoids bucket branch mispredictions on mixed-length keys.
 @(private)
 gap_match_len :: #force_inline proc "contextless" ($T: kernel.Tier, p, e: [^]u8, n: int) -> [^]u8 #no_bounds_check {
 	when ODIN_ARCH == .amd64 && T != STATE_TIER {

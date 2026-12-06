@@ -23,7 +23,7 @@ Atom :: struct {
 	runs:  [][2]rune,
 }
 
-// Atom interning state and shared build budget for `dfa_alphabet.odin`, embedded in `Builder`.
+// Atom interning state and shared build budget, embedded in `Builder`.
 Atoms :: struct {
 	re:       ^Regex,
 	atoms:    [dynamic]Atom,

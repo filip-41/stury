@@ -12,7 +12,7 @@ import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:stury"
 
-// ---- `stury edit` ----
+// Format-preserving document editing (`stury edit`).
 
 @(private = "file")
 Edit_Span :: struct { lo, end: u64 }

@@ -376,7 +376,7 @@ merge_demanded_path :: proc(h: ^query.Heap, dst: ^query.Value, src: query.Value,
 		}
 
 	case tape.Descend:
-		// Recursive descent: detach whole subtree (taints cleanly on unkept partial nodes for whole-doc fallback).
+		// Recursive descent: detach whole subtree (taints on unkept partial nodes for whole-doc fallback).
 		dv := query.detach_borrowed(h, src) or_return
 		query.release(h, dst^)
 		dst^ = dv

@@ -134,7 +134,7 @@ is_canonical_json_double :: proc "contextless" (b: []u8, f: f64) -> bool #no_bou
 	return true
 }
 
-// Materializes a plain scalar node (`null`, `bool`, canonical `i64`/`f64`) into an inline `Value` when
+// Materializes a plain scalar node (`null`, `bool`, `i64`, `f64`) into an inline `Value` when
 // `h.detach_scalars` is enabled and `d` has no partial/facts/ext metadata, dropping `Doc_Block` retention.
 detach_scalar_node :: #force_inline proc "contextless" (h: ^Heap, d: ^Doc_Block, at: tape.Node_Index) -> (res: Value, ok: bool) #no_bounds_check {
 	if !h.detach_scalars || !doc_can_detach(d) {
@@ -185,7 +185,7 @@ detach_number_node :: proc "contextless" (d: ^Doc_Block, at: tape.Node_Index, t:
 }
 
 // If `x` is a sole-owner `.Node` string keeping an owned `Doc_Block` alive, copies it to a compact `Str_Block`
-// and frees the `Doc_Block` immediately. Leaves shared documents (`d.rc > 1`) zero-copy.
+// and frees the `Doc_Block` immediately. Leaves shared documents (`d.rc > 1`) borrowed.
 @(private)
 detach_sole_node_text :: #force_inline proc(h: ^Heap, x: Value) -> Value {
 	if intrinsics.expect(h.detach_scalars && x.kind == .Node && x.held, false) {

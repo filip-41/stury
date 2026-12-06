@@ -6,8 +6,8 @@ import "core:slice"
 import "stury:lib/base/regex"
 import "stury:lib/schema/rules"
 
-// Shared schema description stepping helpers for `check_filter.odin` and `xml_arrays.odin`:
-// cached ECMA pattern matching with a step cap, false-node detection, and branch member lookup.
+// Shared schema description stepping helpers: cached ECMA pattern matching with a step cap,
+// false-node detection, and branch member lookup.
 
 @(private = "file")
 REGEX_STEP_LIMIT :: 10_000

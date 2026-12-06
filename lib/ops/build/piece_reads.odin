@@ -194,7 +194,7 @@ read_find_pieces :: proc(src: []u8, path: []tape.Step, format: ^tape.Format, rea
 }
 
 // Copies the bytes of the finder's answer out of the window `text` once the answer is complete and not yet copied,
-// or clears a previously copied answer when overwritten by an empty span.
+// or clears an earlier copied answer when overwritten by an empty span.
 @(private = "file", require_results)
 find_piece_copy :: proc(p: ^tape.Pieces, s: ^hook.Piece_State, f: ^Finder, text: []u8) -> runtime.Allocator_Error {
 	a := f.answer

@@ -5,10 +5,8 @@ import "core:strings"
 import "stury:lib/core/tape"
 
 // Cross-language query composition contract (`~sql(...)`, `~jq(...)`, `~jsonpath(...)`, `~css(...)`).
-// Zero cross-imports between query frontends (`jq/`, `sql/`, `jsonpath/`, `lib/ops/css`) and zero
-// global mutable state: callers assemble a stack-allocated `Embed_Registry` at compile time, and
-// each compiled `Embed_Program` copies its `Embed_Provider` by value. Unlinked languages contribute
-// 0 bytes under freestanding `wasm32` dead-code elimination.
+// Callers assemble a stack-allocated `Embed_Registry` at compile time, and each compiled `Embed_Program`
+// copies its `Embed_Provider` by value so query frontends stay decoupled with no global state.
 
 @(private = "file")
 DEFAULT_MAX_EMBED_DEPTH :: u8(8)
@@ -141,7 +139,7 @@ Embed_Provider :: struct {
 	run:           proc(ctx: rawptr, req: Embed_Run_Request, emit: Embed_Emit_Proc, emit_data: rawptr) -> Embed_End,
 }
 
-// Stack-allocated compile-time dispatch table (zero global mutable state).
+// Stack-allocated compile-time dispatch table (no global state).
 Embed_Registry :: struct {
 	providers: [Embed_Lang]Embed_Provider,
 }
@@ -170,7 +168,7 @@ Embed_Plan_Summary :: struct {
 	children:   []Embed_Plan_Summary, // nested embeds, owned by `Plan.allocator`
 }
 
-// Canonical lowercase name of `lang`.
+// Lowercase name of `lang`.
 embed_lang_name :: proc "contextless" (lang: Embed_Lang) -> string {
 	switch lang {
 	case .Jq:       return "jq"
@@ -181,7 +179,7 @@ embed_lang_name :: proc "contextless" (lang: Embed_Lang) -> string {
 	return "unknown"
 }
 
-// Canonical lowercase name of `role` for `--explain`.
+// Lowercase name of `role` for `--explain`.
 embed_role_name :: proc "contextless" (role: Embed_Role) -> string {
 	switch role {
 	case .Transform: return "transform"

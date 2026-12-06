@@ -19,7 +19,7 @@ odin build capi -build-mode:shared -no-entry-point -collection:stury=. -o:speed 
 
 For static linking, replace `-build-mode:shared` with `-build-mode:static` (`build/libstury.a` / `build/stury.lib`).
 
-Verify the full C99, C11, C\+\+11, Python `ctypes`, and Clang ASan FFI suite end to end:
+Run the C99, C11, C\+\+11, Python `ctypes`, and Clang ASan FFI tests:
 
 ```sh
 make test-capi
@@ -29,15 +29,16 @@ python3 tools/test_capi.py
 
 ### Version
 
-`capi/stury.h` defines `STURY_VERSION_MAJOR` (`0`), `STURY_VERSION_MINOR` (`3`), `STURY_VERSION_PATCH` (`0`), and `STURY_VERSION_STRING` (`"0.3.0"`), and exports:
+`capi/stury.h` defines `STURY_ABI_VERSION` (`1u`), `STURY_VERSION_MAJOR` (`0`), `STURY_VERSION_MINOR` (`3`), `STURY_VERSION_PATCH` (`0`), and `STURY_VERSION_STRING` (`"0.3.0"`), and exports:
 
 ```c
-const char *stury_version(void); /* returns static NUL-terminated "0.3.0" */
+const char *stury_version(void);     /* returns static NUL-terminated "0.3.0" */
+uint32_t    stury_abi_version(void); /* returns STURY_ABI_VERSION (1) */
 ```
 
 ## Ownership, lifetimes, and thread safety
 
-`libstury` holds **zero global mutable state** and never panics across FFI boundaries (every entry point checks `NULL` pointers, format IDs, and length overflow).
+`libstury` holds no global mutable state and never panics across FFI boundaries; every entry point checks `NULL` pointers, format IDs, and length overflow.
 
 - **Caller arena (`stury_arena_t`)**: Created with `stury_arena_new()`, reused with `stury_arena_reset(a)`, and destroyed with `stury_arena_free(a)`.
   - Output byte buffers returned by `stury_write`, `stury_convert`, and `stury_overlay_commit` are allocated inside `a` and remain valid until `stury_arena_reset(a)` or `stury_arena_free(a)`. These three calls require a non-`NULL` arena.
@@ -132,9 +133,10 @@ Returned by `stury_format_caps(fmt)`:
 | --- | --- | --- |
 | `STURY_CAP_REWALK` | `1u << 0` | Format supports re-walking sub-spans from their start offset |
 | `STURY_CAP_NAMES_AHEAD` | `1u << 1` | Keys precede values (e.g. DSV header / inline keys) |
-| `STURY_CAP_BINARY` | `1u << 2` | Binary wire format (CBOR, MessagePack) |
+| `STURY_CAP_BINARY` | `1u << 2` | Binary wire format (CBOR, MessagePack, Arrow, Parquet, XLSX, ODS) |
 | `STURY_CAP_JSON_NUMBERS` | `1u << 3` | Numbers match RFC 8259 JSON grammar |
 | `STURY_CAP_WALKS_ALONE` | `1u << 4` | Independent walk with no document-wide table state |
+| `STURY_CAP_FOLD_CSS` | `1u << 5` | ASCII element and attribute names fold case in CSS selector matching (HTML5) |
 
 ### Fact bitmasks (`stury_facts_t`)
 
@@ -163,6 +165,7 @@ Returned by `stury_format_facts(fmt)`, `stury_doc_facts(doc)`, and the optional 
 
 ## API summary
 
+- **Version**: `stury_version`, `stury_abi_version`
 - **Arena**: `stury_arena_new`, `stury_arena_reset`, `stury_arena_free`
 - **Formats**: `stury_format_by_name`, `stury_format_of_path`, `stury_format_detect`, `stury_format_caps`, `stury_format_facts`
 - **Documents & conversion**: `stury_validate`, `stury_build`, `stury_doc_free`, `stury_doc_facts`, `stury_doc_node_count`, `stury_write`, `stury_convert`
@@ -319,6 +322,6 @@ For full C and Python bindings covering every exported symbol, see [c_consumer_t
 
 ## See also
 
-- [Library guide](guide.md) — native Odin API
-- [CLI reference](cli.md) — `stury` command-line tool
-- [C API internals](internals/capi.md) — internal FFI layout assertions and memory design
+- [Library guide](guide.md): native Odin API
+- [CLI reference](cli.md): `stury` command-line tool
+- [C API internals](internals/capi.md): internal FFI layout assertions and memory design

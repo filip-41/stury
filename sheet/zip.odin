@@ -9,9 +9,8 @@ import "core:slice"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
-// Freestanding ZIP reader and writer supporting STORE (0) and DEFLATE (8) entries,
-// strict EOCD / central-directory / local-header / overlap validation, CRC32 verification,
-// and bounded inflation against ZIP-bomb expansion attacks.
+// ZIP reader and writer for STORE (0) and DEFLATE (8) entries, with EOCD, central-directory,
+// local-header, and overlap validation, CRC32 verification, and bounded inflation.
 
 @(private = "file") ZIP_SIG_LFH  :: u32(0x04034b50)
 @(private = "file") ZIP_SIG_CDFH :: u32(0x02014b50)
@@ -259,8 +258,7 @@ zip_find :: proc "contextless" (z: ^Zip_Archive, name: string) -> (^Zip_Entry, b
 	return nil, false
 }
 
-// Extracts `entry` into caller-provided `dst` (or returns a borrowed slice when STORE) with
-// strict size, budget, and CRC32 verification.
+// Extracts `entry` into `dst` (or returns a borrowed slice when STORE), checking size, budget, and CRC32.
 @(private, require_results)
 zip_extract :: proc(
 	z: ^Zip_Archive,
@@ -341,10 +339,6 @@ zip_extract :: proc(
 	inflated_total^ += u64(len(dst))
 	return dst[:], nil
 }
-
-// ============================================================================
-// Freestanding ZIP Writer
-// ============================================================================
 
 @(private = "file")
 Zip_Write_Rec :: struct {

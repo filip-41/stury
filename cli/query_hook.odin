@@ -10,7 +10,7 @@ import "stury:jq"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
-// ---- `input` / `inputs` Hook Cursor ----
+// `input` / `inputs` hook cursor.
 
 @(private = "file")
 hook_ctx_close_file :: proc(hc: ^Hook_Ctx) {

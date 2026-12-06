@@ -4,8 +4,7 @@ import "core:mem"
 import "core:slice"
 import "stury:lib/core/tape"
 
-// RFC 6902 JSON Patch generation from two `tape.Document`s.
-// Explicit heap stack throughout (zero native recursion).
+// RFC 6902 JSON Patch generation from two `tape.Document`s (explicit stack).
 
 Patch_Op_Kind :: enum u8 {
 	Add,

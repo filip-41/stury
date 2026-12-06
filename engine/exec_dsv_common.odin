@@ -8,8 +8,7 @@ import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
-// Shared DSV chunk slot, header parser, chunk planner, and direct cell/row formatters
-// for `exec_dsv_proj.odin`, `exec_dsv_records.odin`, and `exec_dsv_cond.odin`.
+// Shared DSV chunk slot, header parser, chunk planner, and direct cell/row formatters.
 
 @(private)
 DSV_WAVE_BYTES :: 16 << 20
@@ -119,7 +118,7 @@ plan_dsv_coarse_chunks :: proc(
 	return dsv.plan_chunks(src[:hi_end], lo_start, dspec, runner, chunks[:want], partial, {}, alloc)
 }
 
-// Ensures `buf` has room for `extra` more bytes without zeroing the tail (safe under `nil_allocator`).
+// Reserves room in `buf` for `extra` more bytes without zeroing the tail (safe under `nil_allocator`).
 @(private)
 buf_ensure :: #force_inline proc(buf: ^[dynamic]u8, extra: int) -> runtime.Allocator_Error {
 	if intrinsics.expect(extra <= cap(buf^) - len(buf^), true) {
@@ -155,7 +154,7 @@ decode_dsv_cell_into :: #force_inline proc(src: []u8, dspec: dsv.Spec, c: dsv.Ce
 	return s, nil
 }
 
-// ---- Header parsing & validation via `dsv.records_open` ----
+// ---- Header parsing and validation
 
 @(private)
 parse_dsv_header :: proc(
@@ -267,7 +266,7 @@ destroy_dsv_header :: proc(hdr: ^Dsv_Header_Info, alloc: runtime.Allocator) {
 	hdr^ = {}
 }
 
-// ---- Direct cell formatting into chunk buffers ----
+// ---- Direct cell formatting
 
 @(private)
 append_dsv_cell_as_csv :: #force_inline proc(
@@ -403,7 +402,7 @@ append_dsv_cell_as_raw :: #force_inline proc(
 	return nil
 }
 
-// ---- Shared parallel DSV worker and JSON-row helpers ----
+// ---- Parallel DSV worker and JSON-row helpers
 
 @(private)
 dsv_prepare_chunk_slot :: #force_inline proc(

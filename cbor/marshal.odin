@@ -42,7 +42,7 @@ marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts:
 	return write.fast_end(&fc, marshal_out(&fc, value, T, spec, opts, plan, scratch))
 }
 
-// Guaranteed free bytes ahead of `p` when `uintptr(p) <= uintptr(limit)` (covers pre-encoded keys <= 255 B + 16 B copy pad + leaf).
+// Free bytes ahead of `p` when `uintptr(p) <= uintptr(limit)` (covers pre-encoded keys <= 255 B + 16 B copy pad + leaf).
 @(private)
 CBOR_SLOP :: 512
 
@@ -221,7 +221,7 @@ cbor_marshal_mode :: #force_no_inline proc(
 	)
 }
 
-// Writes CBOR head of major type `major` and argument `arg` at `p` (caller guarantees >= 9 writable bytes).
+// Writes CBOR head of major type `major` and argument `arg` at `p`. Requires >= 9 writable bytes at `p`.
 @(private, require_results)
 cbor_put_head :: #force_inline proc "contextless" (p: [^]u8, major: u8, arg: u64) -> int #no_bounds_check {
 	m := major << 5
@@ -247,7 +247,7 @@ cbor_put_head :: #force_inline proc "contextless" (p: [^]u8, major: u8, arg: u64
 	}
 }
 
-// Invariant: caller guarantees >= 9 writable bytes at `p`.
+// Requires >= 9 writable bytes at `p`.
 @(private, require_results)
 cbor_put_open :: #force_inline proc "contextless" (p: [^]u8, major: u8, n: u64, $INDEFINITE: bool) -> [^]u8 #no_bounds_check {
 	when INDEFINITE {
@@ -258,7 +258,7 @@ cbor_put_open :: #force_inline proc "contextless" (p: [^]u8, major: u8, n: u64, 
 	}
 }
 
-// Invariant: caller guarantees >= 2 writable bytes at `p`.
+// Requires >= 2 writable bytes at `p`.
 @(private, require_results)
 cbor_put_empty :: #force_inline proc "contextless" (p: [^]u8, major: u8, $INDEFINITE: bool) -> [^]u8 #no_bounds_check {
 	when INDEFINITE {
@@ -270,13 +270,13 @@ cbor_put_empty :: #force_inline proc "contextless" (p: [^]u8, major: u8, $INDEFI
 	}
 }
 
-// Invariant: caller guarantees >= 9 writable bytes at `p`.
+// Requires >= 9 writable bytes at `p`.
 @(private, require_results)
 cbor_put_i64 :: #force_inline proc "contextless" (p: [^]u8, v: i64) -> int #no_bounds_check {
 	return cbor_put_head(p, 0, u64(v)) if v >= 0 else cbor_put_head(p, 1, ~u64(v))
 }
 
-// Writes `s` in shortest CBOR float encoding (binary16 or binary32; NaN as `f97e00`). Caller guarantees >= 5 writable bytes at `p`.
+// Writes `s` in shortest CBOR float encoding (binary16 or binary32; NaN as `f97e00`). Requires >= 5 writable bytes at `p`.
 @(private, require_results)
 cbor_put_f32 :: #force_inline proc "contextless" (p: [^]u8, s: f32) -> int #no_bounds_check {
 	if s != s {
@@ -295,7 +295,7 @@ cbor_put_f32 :: #force_inline proc "contextless" (p: [^]u8, s: f32) -> int #no_b
 }
 
 // Writes `f` in shortest CBOR float encoding (binary16, binary32, binary64; NaN as `f97e00`, `-0.0` preserved).
-// Caller guarantees >= 9 writable bytes at `p`.
+// Requires >= 9 writable bytes at `p`.
 @(private, require_results)
 cbor_put_f64 :: #force_inline proc "contextless" (p: [^]u8, f: f64) -> int #no_bounds_check {
 	if f != f {
@@ -333,7 +333,7 @@ cbor_put_f64_ptr :: #force_inline proc "contextless" (p: [^]u8, f: f64) -> ([^]u
 	return p[cbor_put_f64(p, f):], true
 }
 
-// Invariant: caller guarantees >= 40 writable bytes at `p` (covers tag 0 + 2 B head + 30 B RFC 3339).
+// Requires >= 40 writable bytes at `p` (tag 0 + 2 B head + 30 B RFC 3339).
 @(private = "file")
 cbor_put_rare :: #force_inline proc "contextless" (p: [^]u8, s: typed.Direct_Scalar) -> ([^]u8, bool) #no_bounds_check {
 	switch s.kind {
@@ -353,7 +353,7 @@ cbor_put_rare :: #force_inline proc "contextless" (p: [^]u8, s: typed.Direct_Sca
 }
 
 // Writes `s` directly at `p` when clean ASCII <= 32 B; returns bytes written (> 0) or 0 to delegate.
-// Invariant: caller guarantees >= 48 writable bytes at `p`.
+// Requires >= 48 writable bytes at `p`.
 @(private, require_results)
 cbor_put_text_inline :: #force_inline proc "contextless" (p: [^]u8, s: string) -> int #no_bounds_check {
 	when kernel.NO_SIMD || ODIN_ENDIAN != .Little {

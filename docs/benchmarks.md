@@ -10,11 +10,7 @@ To run CLI peer benchmarks locally or on Linux x86-64 / ARM64 CI runners, see [b
 
 ## At a Glance
 
-Measured on an Apple M5 Max (18 cores, macOS `arm64`, NEON). Every tool ran with strict output/checksum parity checked
-before timing. CLI rows ran `stury` with its default automatic thread scaling (no `--threads 1` flag — scaling across
-cores on large parallelizable inputs `>= 4 MiB`, or `>= 128 KiB` for `check` NDJSON, and running `1T` on smaller or
-single-document serial workloads) against each peer's default CLI invocation; library rows are strictly single-threaded
-(`1T`) unless marked `6T`.
+Measured on an Apple M5 Max (18 cores, macOS `arm64`, NEON). Every tool ran with strict output and checksum parity checked before timing. Detailed CLI tables run `stury` with its default automatic thread scaling (scaling across cores on large parallelizable inputs `>= 4 MiB`, or `>= 128 KiB` for `check` NDJSON, and running `1T` on smaller or single-document serial workloads) against each peer's default CLI invocation; the summary table below also lists explicit `1T`, `6T`, and `18T` wall times. Library rows are single-threaded (`1T`) unless marked `6T`.
 
 ### Real-World CLI Workloads (`hyperfine --warmup 2 --min-runs 5`, median wall time)
 
@@ -67,7 +63,7 @@ stury enforces strict validation and round-trip fidelity by default, and isn't f
 
 - **Machine:** Apple M5 Max (18 cores, 128 GiB RAM), macOS 27.2 (Darwin 27.2.0, `arm64` NEON). Tables below are Apple Silicon only; run `make bench-peer` or `.github/workflows/bench-peer.yml` for Linux x86-64 or ARM64 CLI numbers.
 - **Compiler:** Odin `dev-2026-12:709b1cf` (LLVM 22), `-o:speed` (linked only against `libSystem.B.dylib`).
-- **CLI protocol:** `hyperfine 1.20.0` (`--warmup 2 --min-runs 5`, `-N` / `shell=none`) across 66 cases (62 canonical across `jq`, `csv`, `xml`, `yaml`, `html`, `toml` + 4 `showcase` cases). Because every case runs with `--warmup 2`, all CLI timings — including `--version` process startup — are **warm-cache (post-warmup)** wall times rather than cold-disk launches. `stury` ran with its default automatic thread scaling (not `--threads 1`), parallelizing eligible inputs `>= 4 MiB` (`>= 128 KiB` for `check` NDJSON) while small inputs and single-document YAML, TOML, and HTML run `1T`; peers ran with their default CLI flags (`jq`, `jaq`, `gojq`, `mlr`, `dasel`, `xmllint`, and `htmlq` are `1T`; `qsv` uses its default threading). Every case exited 0 with **0 parity diffs** across all 8 reported peer tools. Typical single-threaded NDJSON/JSON filter speedups are 5–12× (and 9–20× on sparse wide/nested selective queries); tail ratios such as 174× vs `jq` on `filter_string_raw` or 155× on `regex_gsub_raw` reflect string/regex-engine and threading gains compounding on one case.
+- **CLI protocol:** `hyperfine 1.20.0` (`--warmup 2 --min-runs 5`, `-N` / `shell=none`) across 66 cases (62 canonical across `jq`, `csv`, `xml`, `yaml`, `html`, `toml` plus 4 `showcase` cases). Because every case runs with `--warmup 2`, all CLI timings (including `--version` process startup) are warm-cache wall times rather than cold-disk launches. `stury` ran with its default automatic thread scaling (not `--threads 1`), parallelizing eligible inputs `>= 4 MiB` (`>= 128 KiB` for `check` NDJSON) while small inputs and single-document YAML, TOML, and HTML run `1T`. Peers ran with their default CLI flags (`jq`, `jaq`, `gojq`, `mlr`, `dasel`, `xmllint`, and `htmlq` are `1T`; `qsv` uses its default threading). Every case exited 0 with **0 parity diffs** across all 8 reported peer tools. Typical single-threaded NDJSON/JSON filter speedups are 5–12× (and 9–20× on sparse wide/nested selective queries); tail ratios such as 174× vs `jq` on `filter_string_raw` or 155× on `regex_gsub_raw` reflect string/regex-engine and threading gains compounding on one case.
 - **Library protocol:** Best of 3 interleaved rounds of each binary's built-in median of 10 timed calls after 2 warm-ups (edits: best of 3 commits × 3 interleaved rounds). Strict 64-bit FNV-1a checksum parity unless noted.
 - **Harnesses:** CLI peer benchmarks live in [bench/peer/](../bench/peer/run.py) and the Odin A/B harness (`stury-bench`) lives in [bench/](../bench/README.md). In-process C/C++/Rust library peer drivers remain external.
 

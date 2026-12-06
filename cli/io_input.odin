@@ -36,7 +36,7 @@ input_view_release :: proc(v: ^Input_View) {
 	v^ = {}
 }
 
-// Persistent record-iterator wrapping `tape.records_find` cleanly across a buffer slice.
+// Persistent record iterator wrapping `tape.records_find` across a buffer slice.
 Rec_Loop :: struct {
 	recs:     ^tape.Records,
 	src:      []u8,
@@ -256,7 +256,7 @@ decompress_input_slice :: proc(comp: engine.Compression_Kind, src: []u8, disp: s
 }
 
 // Reads `path` (or stdin for `"-"`) into an `Input_View`. Regular files >= `MMAP_MIN_BYTES` are
-// memory-mapped read-only when `allow_mmap` is true, falling back cleanly to heap reads for stdin,
+// memory-mapped read-only when `allow_mmap` is true, falling back to heap reads for stdin,
 // pipes, small/empty files, `--in-place` targets, compressed files, or non-mappable descriptors.
 read_input_view :: proc(
 	path: string,

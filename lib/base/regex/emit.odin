@@ -1,7 +1,7 @@
 #+private
 package regex
 
-// Lowers a pattern's tree into the bytecode program compiled by compile.odin.
+// Lowers a parsed pattern tree into bytecode instructions.
 
 import "core:slice"
 import "core:unicode/utf8"

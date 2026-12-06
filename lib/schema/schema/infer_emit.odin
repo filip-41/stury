@@ -1,4 +1,4 @@
-// Summary collapse and iterative `rules.Description` emission for `infer.odin`.
+// Summary collapse and iterative `rules.Description` emission for schema inference.
 package schema
 
 import "base:runtime"

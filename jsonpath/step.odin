@@ -183,7 +183,7 @@ deliver_node :: proc(m: ^Machine, f: ^Eval_Frame) {
 	}
 }
 
-// ---- Segment & Descendant Evaluation ----
+// ---- Segment and descendant evaluation
 
 @(private)
 step_seg :: proc(m: ^Machine, f: ^Eval_Frame) {

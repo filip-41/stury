@@ -4,7 +4,7 @@ import "base:runtime"
 import "core:mem"
 import "core:slice"
 
-// Explicit-stack RFC 9535 parser (zero native recursion) for queries and bracketed segments.
+// Explicit-stack RFC 9535 parser for queries and bracketed segments.
 
 // Stack-first bump scratch allocator with lazy `Dynamic_Arena` spill for large/deep queries.
 @(private)
@@ -245,7 +245,7 @@ parse_root :: proc(p: ^Parser) -> (Query, Compile_Error) {
 	return p.result_query, {}
 }
 
-// ---- Query & Segment Parsing ----
+// ---- Query and segment parsing
 
 @(private = "file")
 append_single_seg :: proc(p: ^Parser, f: ^Parse_Frame, seg_kind: Segment_Kind, sel: Selector, shorthand: bool) -> bool {

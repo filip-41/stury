@@ -135,8 +135,8 @@ scan_with_stats :: proc(
 	return scan_filtered(src, demand, nil, spec, read, opts, stats, allocator)
 }
 
-// Demand-driven column-pruned scan WITH RowGroup min/max/null_count statistics pushdown
-// and automatic multi-threaded RowGroup decoding when `opts.runner` is supplied.
+// Demand-driven column-pruned scan with RowGroup min/max/null_count statistics pushdown
+// and multi-threaded RowGroup decoding when `opts.runner` is supplied.
 @(require_results)
 scan_filtered :: proc(
 	src: []u8,
@@ -286,7 +286,7 @@ scan_filtered :: proc(
 	tolerated := schema_tolerated
 	total_surviving_rows := 0
 
-	// Enforce cumulative memory and node budgets across ALL selected RowGroups & columns BEFORE allocating decode buffers.
+	// Check cumulative memory and node budgets across all selected RowGroups and columns before allocating decode buffers.
 	mem_limit := effective_decomp_limit(opts.budget)
 	total_sel_rows := u64(0)
 	sel_rows_in_range := u64(0)

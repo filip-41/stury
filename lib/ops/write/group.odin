@@ -7,7 +7,6 @@ import "stury:lib/core/tape"
 
 // Groups repeated sibling keys of `.Group` documents (XML, HTML) into synthetic `.Array` nodes in document order
 // when writing to non-grouping targets (JSON, YAML, TOML, CBOR, MessagePack, DSV), and backs `xml.normalize_arrays`.
-// Strictly iterative, zero `temp_allocator`.
 
 // Predicate deciding whether a single non-`#text` element at `path` (decoded element names from the grouping root,
 // e.g. `["root", "item"]`) should be wrapped in a 1-element synthetic `.Array`.

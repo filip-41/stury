@@ -10,7 +10,6 @@ import "stury:lib/ops/write"
 
 // Typed reads (`unmarshal`) and typed writes (`marshal`, `marshal_to`) for TOML 1.0 and 1.1.
 // A struct's members are named by their tags under `toml`, or else under `stury`.
-// The direct TOML marshaler lives in `marshal.odin` and its struct-plan prep in `marshal_prep.odin`.
 
 Plan :: typed.Plan
 Unmarshal_Options :: typed.Unmarshal_Options
@@ -101,7 +100,6 @@ marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts:
 	return write.marshal_via_writer(Writer, spec, opts, sink, allocator, writer_start, writer_drop, writer_end, emit, value, T, plan)
 }
 
-// Whether `ti` is a scalar type supported directly by `marshal_direct` in TOML.
 @(private = "file")
 is_direct_scalar :: proc "contextless" (ti: ^runtime.Type_Info) -> bool {
 	if ti.id == time.Time {
@@ -135,7 +133,7 @@ is_direct_scalar :: proc "contextless" (ti: ^runtime.Type_Info) -> bool {
 	return false
 }
 
-// Whether `ti` is a plain non-SOA, non-raw_union struct (excluding `time.Time` and `Raw`).
+// Plain struct excluding `time.Time` and `Raw`.
 @(private)
 as_direct_struct :: proc "contextless" (ti: ^runtime.Type_Info) -> (^runtime.Type_Info_Struct, bool) {
 	if ti.id == time.Time || ti.id == Raw {
@@ -148,7 +146,6 @@ as_direct_struct :: proc "contextless" (ti: ^runtime.Type_Info) -> (^runtime.Typ
 	return nil, false
 }
 
-// Whether `ti` is an inline array/slice/dynamic/bit_set whose elements are scalars or nested inline arrays of scalars.
 @(private = "file")
 is_direct_inline_array :: proc "contextless" (ti: ^runtime.Type_Info, depth: int) -> bool {
 	if depth >= TOML_MAX_DIRECT_DEPTH {
@@ -174,8 +171,6 @@ is_direct_inline_array :: proc "contextless" (ti: ^runtime.Type_Info, depth: int
 	return false
 }
 
-// Classifies a direct struct field as inline, sub-struct, or array-of-tables.
-// Returns `elem_ti` for `.Sub_Struct` or `.Aot`, and `ok = false` for any unsupported field type.
 @(private = "file")
 classify_field :: proc "contextless" (ti: ^runtime.Type_Info, field_ptr: rawptr, in_aot: bool, depth: int) -> (cls: Field_Class, elem_ti: ^runtime.Type_Info, ok: bool) {
 	if is_direct_scalar(ti) || is_direct_inline_array(ti, depth) {
@@ -226,7 +221,6 @@ classify_field :: proc "contextless" (ti: ^runtime.Type_Info, field_ptr: rawptr,
 	return .Inline, nil, false
 }
 
-// Inspects `T` and `value` in O(struct fields) time to decide if direct TOML marshaling applies.
 @(private = "file")
 can_direct_marshal :: proc(T: typeid, value: rawptr, opts: Write_Options, plan: ^Plan, needs_reorder: ^bool) -> bool {
 	if value == nil || opts.indent != 0 || opts.tab {

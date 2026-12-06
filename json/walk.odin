@@ -97,7 +97,7 @@ WALK_TAIL_BYTES :: 3 * size_of(bool) + size_of(kernel.Tier) + size_of(tape.Toler
 
 // On AMD64, `ind` lives in `Walk.ind` so `preserve/none` states take 8 register arguments instead of 9, avoiding
 // register exhaustion and red-zone spills. On ARM64 and WASM32, registers/locals are plentiful so `ind` stays a live
-// state argument with zero memory traffic.
+// state argument without spilling to memory.
 @(private)
 IND_IN_WALK :: ODIN_ARCH == .amd64
 

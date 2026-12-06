@@ -8,7 +8,7 @@ import ops_write "stury:lib/ops/write"
 // Parallel RowGroup encoding & compression for `parquet.write` / `parquet.write_to`.
 
 // Encodes and compresses each RowGroup in parallel into private buffers, then stitches sequentially
-// into `out` with rebased file offsets for byte-for-byte parity with serial `write_doc_to_out`.
+// into `out` with rebased file offsets so output matches serial `write_doc_to_out`.
 @(private, require_results)
 write_row_groups_parallel :: proc(
 	out: ^ops_write.Out,

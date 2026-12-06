@@ -31,7 +31,7 @@ marshal_to :: proc(sink: io.Writer, value: ^$T, spec := Spec.Msgpack, opts := Wr
 	return err
 }
 
-// Guaranteed free bytes ahead of `p` when `uintptr(p) <= uintptr(limit)`.
+// Free bytes ahead of `p` when `uintptr(p) <= uintptr(limit)`.
 // Covers pre-encoded key (<= 254 B) + inline string value (<= 194 B) = 448 B,
 // or flat `map[string]string` inline key + value (2 * 194 = 388 B).
 @(private)
@@ -149,39 +149,39 @@ marshal_mode :: #force_no_inline proc(
 	)
 }
 
-// Invariant: caller guarantees >= 1 writable byte at `p`.
+// Requires >= 1 writable byte at `p`.
 @(private)
 mp_put_null :: #force_inline proc "contextless" (p: [^]u8) -> [^]u8 #no_bounds_check {
 	p[0] = 0xc0
 	return p[1:]
 }
 
-// Invariant: caller guarantees >= 1 writable byte at `p`.
+// Requires >= 1 writable byte at `p`.
 @(private)
 mp_put_bool :: #force_inline proc "contextless" (p: [^]u8, b: bool) -> [^]u8 #no_bounds_check {
 	p[0] = 0xc3 if b else 0xc2
 	return p[1:]
 }
 
-// Invariant: caller guarantees >= 9 writable bytes at `p`.
+// Requires >= 9 writable bytes at `p`.
 @(private)
 mp_put_i64 :: #force_inline proc "contextless" (p: [^]u8, v: i64) -> [^]u8 #no_bounds_check {
 	return p[encode_i64(p, v):]
 }
 
-// Invariant: caller guarantees >= 9 writable bytes at `p`.
+// Requires >= 9 writable bytes at `p`.
 @(private)
 mp_put_u64 :: #force_inline proc "contextless" (p: [^]u8, v: u64) -> [^]u8 #no_bounds_check {
 	return p[encode_u64(p, v):]
 }
 
-// Invariant: caller guarantees >= 9 writable bytes at `p`.
+// Requires >= 9 writable bytes at `p`.
 @(private = "file")
 mp_put_f64 :: #force_inline proc "contextless" (p: [^]u8, f: f64) -> ([^]u8, bool) #no_bounds_check {
 	return p[encode_float_bits(p, transmute(u64)f):], true
 }
 
-// Invariant: caller guarantees >= 32 writable bytes at `p`.
+// Requires >= 32 writable bytes at `p`.
 @(private = "file")
 mp_put_rare :: #force_inline proc "contextless" (p: [^]u8, s: typed.Direct_Scalar) -> ([^]u8, bool) #no_bounds_check {
 	switch s.kind {
@@ -213,15 +213,15 @@ mp_put_rare :: #force_inline proc "contextless" (p: [^]u8, s: typed.Direct_Scala
 	return p, false
 }
 
-// Invariant: caller guarantees >= 5 writable bytes at `p`.
+// Requires >= 5 writable bytes at `p`.
 @(private = "file")
 mp_open_container :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> ([^]u8, u32) #no_bounds_check {
 	_ = empty
 	return p[encode_container_head(p, is_obj, u32(count)):], 0
 }
 
-// Writes a valid UTF-8 string `<= MP_INLINE_STR_MAX` B directly into `p` (caller guarantees >= 194 writable bytes)
-// with single-pass copy + ASCII validation (zero over-read/over-write), returning total bytes written or 0 to delegate.
+// Writes a valid UTF-8 string `<= MP_INLINE_STR_MAX` B directly into `p` (requires >= 194 writable bytes)
+// with single-pass copy and ASCII validation (no over-read or over-write), returning bytes written or 0 to delegate.
 @(private, require_results)
 mp_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string) -> int #no_bounds_check {
 	n := len(s)

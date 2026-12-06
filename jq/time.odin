@@ -31,7 +31,7 @@ v_time :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) ->
 			}
 		}
 	case "strftime":
-		// Use UTC zone (local = true with empty Zones -> "UTC") matching macOS jq 1.8.2 and pinned suite tests
+		// Use UTC zone (local = true with empty Zones -> "UTC") matching macOS jq 1.8.2
 		// (glibc's C-locale `gmtime` renders "GMT"; broken-down arrays that fail UTC zone resolution fall back to local = false).
 		res, status = format_time(h, x, args[0], {}, true)
 		if status == .Error && h.err.op == .Time && Time_Fault(h.err.sub) == .Datetime && query.type_of(x) == .Array {

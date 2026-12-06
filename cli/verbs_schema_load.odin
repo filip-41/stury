@@ -12,7 +12,7 @@ import "stury:lib/schema/ddl"
 import "stury:lib/schema/schema"
 import "stury:lib/schema/xsd"
 
-// ---- Schema Compilation & Path-Contained Ref Loader ----
+// Schema compilation and path-contained `$ref` loader.
 
 @(private)
 Ref_Ctx :: struct {

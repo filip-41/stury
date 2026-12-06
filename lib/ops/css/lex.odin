@@ -4,7 +4,7 @@ import "core:unicode/utf8"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 
-// CSS Syntax Level 3 lexical primitives used by the selector compiler (`compile.odin`): identifiers, quoted strings,
+// CSS Syntax Level 3 lexical primitives for the selector compiler: identifiers, quoted strings,
 // and hex/character escape decoding.
 
 @(private)

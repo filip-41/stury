@@ -11,9 +11,6 @@ import "stury:lib/ops/write"
 // document holds. Keys are bare where TOML allows it. A string is a basic string, a date-time its own text, a byte
 // string a string of its base64, and a number its text. TOML has no null, so that is refused, as is a number with no
 // decimal text.
-//
-// The register-hoisted fast emitter lives in `write_fast.odin`, inline/dotted value writing in `write_inline.odin`,
-// scalars/numbers/datetimes in `write_scalars.odin`, and string/key/comment spelling in `write_strings.odin`.
 
 Write_Options :: write.Options
 Write_Error :: write.Error
@@ -105,7 +102,7 @@ Writing :: struct {
 	key:           []u8, // the spelling `spell_key` made, the key's own bytes or `tmp`
 	pending:       [dynamic]Pending,
 	members:       [dynamic]Member,
-	inline_stack:  [dynamic]Inline_Frame, // hoisted across `put_inline` calls (zero per-call heap alloc)
+	inline_stack:  [dynamic]Inline_Frame, // reused across `put_inline` calls
 	reader:        tape.Reader,
 	skipped:       tape.Facts, // the kinds of fact on values that stand where no comment or tag can
 	unit:          []u8, // what one level of indent is

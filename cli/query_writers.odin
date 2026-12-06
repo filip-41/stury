@@ -183,7 +183,7 @@ flush_and_teardown :: proc(w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.Wr
 	return code
 }
 
-// ---- Multi-File & Pool Helpers ----
+// ---- Multi-file and pool helpers
 
 @(private)
 ensure_lazy_pool :: proc(base_runner: ^tape.Runner, lazy: ^host.Pool, has_lazy: ^bool, o: ^Options, input_bytes := i64(0)) -> ^tape.Runner {

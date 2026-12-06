@@ -1,4 +1,4 @@
-// Scalar sample generation (numbers, strings, formats), invalid sample mutation, and description comments for `sample.odin`.
+// Scalar sample generation (numbers, strings, formats), invalid sample mutation, and description comments.
 package schema
 
 import "base:runtime"

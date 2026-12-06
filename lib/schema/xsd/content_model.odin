@@ -262,7 +262,7 @@ try_build_linear_sequence :: proc(
 	if root.kind != .Seq || root.min_occ > 1 || root.max_occ != 1 { return {}, false }
 
 	// Fast path: flat top-level sequence whose children match `sum.members` 1:1 with `supply_count == 1`.
-	// Reuses already-interned `interned_members[i].name` with zero hash maps and zero `db_keep` lookups.
+	// Reuses already-interned `interned_members[i].name` without hash maps or `db_keep` lookups.
 	if sum != nil && len(root.children) >= min_slots && len(root.children) == len(sum.members) && len(interned_members) == len(sum.members) {
 		flat_distinct := true
 		for i in 0 ..< len(root.children) {

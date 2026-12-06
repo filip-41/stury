@@ -10,9 +10,7 @@ import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
 // Scalar, number, datetime, and duplicate-key validation for `toml.write`.
-// Key quoting, string spelling, indentation, and comment emission live in `write_strings.odin`.
 
-// Refuses duplicate keys among `t.members[lo:hi]` of a non-TOML object at `at`.
 @(private)
 check_no_dups :: proc(t: ^Writing, at: tape.Node_Index, lo, hi: int) -> bool {
 	Key_Entry :: struct {

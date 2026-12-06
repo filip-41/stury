@@ -6,11 +6,10 @@ import "core:slice"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
-// Lightweight static root-access path extractor for `check --filter`.
-// Walks a compiled jq AST forward from the root input `.` (through local `as $x` bindings and
-// non-recursive user `def`s), collecting unguarded static root-relative access paths without
-// collapsing on whole-value operations (`select`, `+`, `{a: .x, b: .}`), while skipping optional
-// (`?`) and `try`-guarded accesses so static checking has zero false positives.
+// Static root-access path extractor for `check --filter`.
+// Walks a compiled jq AST forward from `.` (through local `as $x` bindings and non-recursive user `def`s),
+// collecting unguarded static root-relative paths without collapsing on whole-value ops (`select`, `+`, `{a: .x, b: .}`).
+// Optional (`?`) and `try`-guarded accesses are skipped to avoid false positives.
 
 @(private = "file") MAX_STATIC_PATHS :: 2048
 @(private)          MAX_STATIC_DEPTH :: 32
@@ -416,8 +415,8 @@ is_type_call :: proc "contextless" (n: ^Node) -> bool {
 	return cur != nil && cur.kind == .Call && cur.ref.kind == .None && cur.builtin != nil && cur.builtin.name == "type" && len(cur.args) == 0
 }
 
-// Reports whether a condition narrows the value's runtime type or checks key presence (`type == "..."`,
-// `has("k")`, `arrays`, etc.), so guarded branches don't emit false-positive errors against another type.
+// True when `n` narrows the value's type or checks key presence (`type == "..."`, `has("k")`, `arrays`, etc.),
+// so guarded branches do not emit false positives against another type.
 @(private = "file")
 is_type_guard :: proc "contextless" (n: ^Node, depth := 0) -> bool {
 	if n == nil || depth > 8 { return false }

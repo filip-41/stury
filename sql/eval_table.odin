@@ -335,7 +335,7 @@ collect_table_rows :: proc(
 	return .Done
 }
 
-// ---- Deferred CTE / FROM-aux / Self-Join Execution ----
+// ---- Deferred CTE, aux, and self-join execution
 
 @(private)
 exec_deferred_query :: proc(run: ^Run, emit: Emit_Proc, data: rawptr) -> Run_End {
@@ -391,7 +391,7 @@ exec_materialized_stmt :: proc(
 	run.ec.outer_rows = outer_rows
 	defer run.ec.outer_rows = prev_outer
 
-	// Support CTEs local to a derived subquery, extending outer `ctes` (matching `resolve.odin`).
+	// Support CTEs local to a derived subquery, extending outer `ctes`.
 	local_ctes := ctes
 	owned_ctes: []Cte_Table
 	combined_ctes: []Cte_Table
@@ -517,7 +517,7 @@ exec_materialized_stmt :: proc(
 	}
 
 	need_buf := !sub.use_groups && !sub.stream_limit && (s.is_distinct || len(s.order_by) > 0)
-	// Phase 1: expand every left row through all joins (recording `right_matched` for RIGHT/FULL joins).
+	// Expand every left row through all joins (recording `right_matched` for RIGHT/FULL joins).
 	for row in left_rows {
 		if !tick_step(&sub.ec) {
 			return sub.ec.end
@@ -548,7 +548,7 @@ exec_materialized_stmt :: proc(
 		}
 	}
 
-	// Phase 2: emit unmatched right rows for any `RIGHT [OUTER]` or `FULL [OUTER]` join.
+	// Emit unmatched right rows for any `RIGHT [OUTER]` or `FULL [OUTER]` join.
 	for j, ji in s.joins {
 		if j.kind != .Right && j.kind != .Full {
 			continue

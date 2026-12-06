@@ -149,7 +149,7 @@ Xml_Particle :: struct {
 	follow_mask: u64,    // Glushkov mode: bitmask of reachable next positions
 	min_occ:     u32,    // Linear mode: minimum consecutive occurrences of this element
 	max_occ:     u32,    // Linear mode: maximum consecutive occurrences (`max(u32)` = unbounded)
-	prev_req:    i32,    // Linear mode: index of last required element strictly before this slot (`-1` if none)
+	prev_req:    i32,    // Linear mode: index of last required element before this slot (`-1` if none)
 	is_any:      bool,   // Glushkov mode: true for `xs:any` wildcard position
 }
 
@@ -184,7 +184,7 @@ xml_content_model_for :: proc "contextless" (d: ^Description, obj_idx: i32) -> (
 	return {}, false
 }
 
-// Reports whether two `Xml_Content_Model`s define identical child-element ordering constraints (ignoring `object` index).
+// Whether two `Xml_Content_Model`s define identical child-element ordering constraints (ignoring `object` index).
 @(require_results)
 xml_content_model_equal :: proc "contextless" (a, b: ^Xml_Content_Model) -> bool {
 	if a.linear != b.linear || a.nullable != b.nullable || a.mixed != b.mixed || len(a.particles) != len(b.particles) {

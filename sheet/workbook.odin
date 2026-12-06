@@ -200,7 +200,6 @@ parse_col_ref :: proc "contextless" (ref: string) -> (col: int, ok: bool) #no_bo
 	return col, true
 }
 
-// Parses a base-10 unsigned integer in `[min_val, max_val]`.
 @(private)
 parse_uint_range :: proc "contextless" (s: string, min_val: u64, max_val: u64) -> (val: u64, ok: bool) #no_bounds_check {
 	if len(s) == 0 {
@@ -370,7 +369,6 @@ parse_float_text :: proc(s: string) -> (val: f64, ok: bool) {
 	return decode_strict_float(buf[:w])
 }
 
-// Step budget helper.
 @(private, require_results)
 bump_steps :: #force_inline proc "contextless" (steps: ^u64, limit: u64, delta: u64 = 1) -> tape.Error {
 	if limit == 0 {
@@ -383,8 +381,8 @@ bump_steps :: #force_inline proc "contextless" (steps: ^u64, limit: u64, delta: 
 	return nil
 }
 
-// Materializes deferred non-trailing empty rows into `ps` with full node/memory/step guards.
-// Shared by XLSX and ODS worksheet parsers so trailing blank rows cost O(1) while interior blanks preserve row order.
+// Materializes deferred non-trailing empty rows into `ps` under node, memory, and step budgets.
+// Trailing blank rows stay O(1) while interior blanks preserve row order.
 @(private, require_results)
 flush_pending_empty_rows :: proc(
 	ps: ^Parsed_Sheet,
@@ -430,8 +428,7 @@ flush_pending_empty_rows :: proc(
 	return nil
 }
 
-// Formats a cell value to a string (for header row cells that are numbers or booleans).
-// Invariant: `len(scratch) >= 40`.
+// Formats a header cell to text. Requires `len(scratch) >= 40`.
 @(private)
 cell_header_text :: proc "contextless" (wb: ^Parsed_Workbook, cell: Cell, col: int, scratch: []u8) -> string {
 	switch cell.kind {

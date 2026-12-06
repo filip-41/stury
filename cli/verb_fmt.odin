@@ -10,7 +10,7 @@ import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/schema/schema"
 
-// ---- `stury fmt` ----
+// Formatting and format conversion (`stury fmt`).
 
 @(private = "file")
 Zero_Indent_Writer :: struct {
@@ -416,7 +416,7 @@ fmt_one_file :: proc(
 			return fmt_commit_output(o, p, disp, src, wtxt, e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep)
 		}
 
-		// Stream directly to stdout when not `--check`/`--in-place`/`--diff`, so partial output flushes before a later parse error (`cli.tsv:2003, 2005`).
+		// Stream directly to stdout when not `--check`/`--in-place`/`--diff`, so partial output flushes before a later parse error.
 		stream_direct := !o.check && !o.in_place && !o.diff_preview
 		fb_buf: bytes.Buffer
 		if !stream_direct { bytes.buffer_init_allocator(&fb_buf, 0, len(src), alloc) }

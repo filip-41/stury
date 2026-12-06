@@ -6,7 +6,6 @@ import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 
 // Container delta emission (insert, delete, rename) for JSON, JSONC, and JSON5 editing.
-// Layout detection, reorder, and reflow live in `edit_reorder.odin`.
 
 @(private)
 Json_Item :: struct {
@@ -307,7 +306,7 @@ append_json_tail_multiline :: proc(b: ^[dynamic]u8, src: []u8, anchor, tail_boun
 		return nl, nil
 	}
 	// Closing delimiter shares the last item's line (e.g. `{\n  a: 1, }`):
-	// stay strictly before `c_hi - 1` by inserting on new line(s) right after the anchor.
+	// insert on new lines after the anchor, before `c_hi - 1`.
 	for ins_i, idx in tail_slots {
 		if idx > 0 {
 			append(b, ',') or_return

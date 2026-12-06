@@ -1,23 +1,9 @@
-// Package regex is stury's freestanding regular expression engine. It supports Oniguruma syntax for jq, ECMA-262
-// (`u` flag) for JSON Schema (`Syntax.Ecma`), and RFC 9485 I-Regexp for JSONPath (`Syntax.I_Regexp` and
-// `Syntax.I_Regexp_Anchored`), plus direct Unicode property queries via `in_property`.
+// Regular expression engine supporting Oniguruma syntax (jq), ECMA-262 with the `u` flag (JSON Schema),
+// RFC 9485 I-Regexp (JSONPath), and Unicode property queries (`in_property`).
 //
-// A pattern passes through these stages in order:
-// - iregexp.odin (`translate_iregexp`): validates RFC 9485 I-Regexp and rewrites it to Oniguruma syntax.
-// - parse.odin (`parse`): parses source into a tree of Nodes (tree.odin) using escape.odin, class.odin, group.odin,
-//   callout.odin, and refs.odin, reproducing Oniguruma's error messages.
-// - call.odin (`check_calls`): checks `\g<...>` subroutine calls for endless recursion.
-// - look_behind.odin: tunes look-behinds to fixed character lengths.
-// - compile.odin (`compile`) and emit.odin: lowers the tree to bytecode (program.odin), catching OOM via gate.odin.
-// - optimize.odin and skip.odin: finds literal/byte-set start hints and runs SIMD prefiltering.
-// - dfa.odin, dfa_alphabet.odin, dfa_nfa.odin, and dfa_build.odin: builds and runs one-pass automata for matching
-//   and span extraction.
-// - search.odin (`search`), scratch.odin (`Scratch`, `Spill_Arena`), match.odin, and match_ops.odin: dispatches
-//   searches across the DFAs, the ECMA counting automaton (counting.odin), the linear visited-set matcher
-//   (visited.odin), and the full backtracking VM (with `\X` clusters in grapheme.odin).
-//
-// sample.odin generates matching strings for ECMA patterns. unicode.odin and fold.odin supply character properties
-// and case folds backed by the generated tables in unicode_tables.odin.
+// Patterns pass through parsing, call/look-behind tuning, bytecode lowering, search optimization,
+// optional DFA/counting-automaton construction, and execution (DFA, visited-set linear search, or
+// bounded backtracking VM).
 //
 // The package reaches no OS and keeps no state of its own: every allocation comes from an allocator the caller passes
 // (`compile`, `refusal`, `sample`, `scratch_make`), and a failed allocation comes back as an `Error` of kind `.Memory`.

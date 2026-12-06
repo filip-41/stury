@@ -6,7 +6,7 @@ import "core:slice"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
-// Engine Hints 1/2/3 (`Per_Element_Split`, `Projection_Template`, `Conditional_Whole` with `sql_nulls`)
+// Engine hints (`Per_Element_Split`, `Projection_Template`, `Conditional_Whole` with `sql_nulls`)
 // and `static_paths` extraction for `stury check --filter`.
 
 @(private)
@@ -31,7 +31,7 @@ extract_record_hints :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_all
 		return nil
 	}
 
-	// Hint 2: `Projection_Template` for `SELECT col1, nested.col2 AS alias FROM _` with no WHERE.
+	// `Projection_Template` for `SELECT col1, nested.col2 AS alias FROM _` with no WHERE.
 	if s.where_expr == nil && len(s.items) > 0 {
 		all_static := true
 		for item in s.items {
@@ -58,7 +58,7 @@ extract_record_hints :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_all
 		}
 	}
 
-	// Hint 3: `Conditional_Whole` for `SELECT * FROM _ WHERE <pred>`.
+	// `Conditional_Whole` for `SELECT * FROM _ WHERE <pred>`.
 	if prog.is_select_star && s.where_expr != nil {
 		pds := Demand_Set{prog = prog, scratch = scratch, max_depth = DEFAULT_MAX_DEPTH}
 		pds.main.paths.allocator = scratch
@@ -166,7 +166,7 @@ extract_doc_hints :: proc(prog: ^Program, ds: ^Demand_Set, doc_plan: ^query.Plan
 	if s.from.source != .Main {
 		return nil
 	}
-	// Hint 1: `Per_Element_Split` over root array (or `FROM input.prefix` array) for single-document JSON/CBOR!
+	// `Per_Element_Split` over root array (or `FROM input.prefix` array) for single-document JSON/CBOR.
 	prefix: []tape.Step
 	if len(s.from.path) > 0 {
 		prefix = slice.clone(s.from.path, out_alloc) or_return

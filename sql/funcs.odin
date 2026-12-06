@@ -3,8 +3,7 @@ package sql
 import "core:math"
 import "stury:lib/query"
 
-// Built-in SQL scalar function dispatch + null/conditional, math, and JSON functions.
-// String functions live in `funcs_string.odin`; ISO-8601 UTC date/time functions live in `funcs_date.odin`.
+// Built-in SQL scalar function dispatch: null/conditional, math, and JSON functions.
 
 @(private)
 eval_scalar_call :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {

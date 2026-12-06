@@ -141,7 +141,7 @@ build_as :: #force_no_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Options
 		return walk_text(src, S, LAX, opts, h, regs, a, ctx, build.builder_hook_facts)
 	}
 	// The walk sizes the document's room once the text is read, so it starts with the least.
-	// TOML natively forbids duplicate keys in `Table_Tree`, so no post-build duplicate scan is needed.
+	// Table_Tree rejects duplicate keys during parsing, so no post-build duplicate scan is needed.
 	return build.read_build(src, &FORMATS[S], &RULES, opts, caller, node_bound, walk, builder_finish_noop, max(int))
 }
 

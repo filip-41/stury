@@ -218,7 +218,7 @@ writer_drop :: proc(wr: ^Writer) {
 	w^ = {}
 }
 
-// Reports whether `w` has already emitted its header line (at least one streaming batch has been written).
+// Whether `w` has already written its header line.
 @(require_results)
 writer_headed :: proc "contextless" (w: ^Writer) -> bool {
 	return w.tw.stream.headed

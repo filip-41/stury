@@ -255,8 +255,8 @@ find_as :: #force_no_inline proc(src: []u8, path: []tape.Step, $S: Spec, $LAX: b
 }
 
 // Validates `src`, a CBOR item of `spec`, against compiled schema `plan` by streaming tokens
-// directly into `schema_check.Checker` with zero intermediate `tape.Document` allocation.
-// Preserves per-spec dead-stripping.
+// into `schema_check.Checker` without building a `tape.Document`. An optimized build with
+// a constant `spec` links only that spec's walk.
 @(require_results)
 check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Cbor, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
 	hook.probe_stack(READ_STACK)

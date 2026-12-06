@@ -20,12 +20,12 @@ BLOCK_MAX :: 4 << 20
 SINGLE_THREADED_WASM :: (ODIN_ARCH == .wasm32 || ODIN_ARCH == .wasm64p32) && !intrinsics.has_target_feature("atomics")
 
 // How parallel workers allocate persistent result data from `caller`:
-// - `.Serial`: unknown, tracking, stack, scratch, freestanding/wasm heap, or heap under `Budget.memory != 0` — falls
-//   back to serial with zero data races.
-// - `.Blocks`: `.Free_All` without `.Free` (growing arenas, temp allocator) — per-worker doubling bump blocks under
+// - `.Serial`: unknown, tracking, stack, scratch, freestanding/wasm heap, or heap under `Budget.memory != 0`. Falls
+//   back to serial without data races.
+// - `.Blocks`: `.Free_All` without `.Free` (growing arenas, temp allocator). Per-worker doubling bump blocks under
 //   `Block_Pool.lock`; frees on repeats are no-ops. Callers passing a tightly bounded fixed `mem.Arena` should either
 //   set `opts.budget.memory` or omit `opts.runner`.
-// - `.Direct`: thread-safe runtime heap (`hook.is_thread_safe_heap`) with `Budget.memory == 0` — workers call `caller`
+// - `.Direct`: thread-safe runtime heap (`hook.is_thread_safe_heap`) with `Budget.memory == 0`. Workers call `caller`
 //   directly (exact 1 allocation per string/list as serial).
 Alloc_Class :: enum u8 {
 	Serial,

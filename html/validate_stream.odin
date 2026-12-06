@@ -520,7 +520,7 @@ validate_steps_flush :: proc(s: ^Validate_State, $EOF: bool) {
 					continue outer
 				}
 
-				// Leaf element (no element children, guaranteed closed by `elem_barrier`).
+				// Leaf element (no element children; closed by `elem_barrier`).
 				when !EOF {
 					if end_node.first != 0 {
 						first := tree_node(t, end_node.first)

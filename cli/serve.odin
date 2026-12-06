@@ -10,14 +10,13 @@ import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/schema/schema"
 
-// Persistent NDJSON protocol helpers, stop hooks, and top-level request dispatcher for `stury serve`.
-// Zero OS socket imports: transport lives in `serve_unix.odin` / `serve_stub.odin`.
+// Persistent NDJSON protocol helpers, stop hooks, and request dispatcher for `stury serve`.
 
 // Process-wide atomic stop flag set by OS signal handlers (or tests via `serve_request_stop`).
 @(private)
 serve_stop_flag: i32
 
-// Signals an active `stury serve` loop to stop cleanly (primarily for deterministic tests).
+// Signals an active `stury serve` loop to stop (primarily for tests).
 serve_request_stop :: proc() {
 	sync.atomic_store(&serve_stop_flag, 1)
 }
@@ -32,7 +31,7 @@ serve_is_stopped :: #force_inline proc() -> bool {
 	return sync.atomic_load(&serve_stop_flag) != 0
 }
 
-// ---- NDJSON Response Writer ----
+// ---- NDJSON response writer
 
 @(private)
 Serve_Write_Fn :: #type proc(ctx: rawptr, data: []u8) -> bool
@@ -85,7 +84,7 @@ serve_write_error :: proc(w: ^Serve_Writer, id_raw, code, msg: string, line := u
 	_ = serve_writer_send(w, transmute([]u8)strings.to_string(sb))
 }
 
-// ---- Tape Decode & Validation Helpers ----
+// ---- Request decode and validation
 
 @(private)
 is_tape_exceeded :: proc "contextless" (err: tape.Error) -> bool {
@@ -421,7 +420,7 @@ format_tape_err_for_serve :: proc(src: []u8, err: tape.Error, sp: engine.Spec, a
 	return "PARSE_ERROR", strings.clone(m if m != "" else "parse error", alloc), line, col
 }
 
-// ---- Top-Level Request Dispatch ----
+// ---- Request dispatch
 
 @(private)
 serve_handle_request :: proc(srv: ^Serve_State, line: []u8, w: ^Serve_Writer) {

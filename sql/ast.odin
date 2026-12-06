@@ -77,7 +77,7 @@ Table_Ref :: struct {
 	has_alias:       bool,        // explicit alias given
 	path:            []tape.Step, // optional nested path inside the source document (e.g. `FROM input.items`)
 	cte_idx:         int,         // index into `Select_Stmt.ctes` when `source == .Cte`, else -1
-	is_uri:          bool,        // true for quoted file paths (`FROM 'users.json'`), resolved by Layer 7 CLI/host
+	is_uri:          bool,        // true for quoted file paths (`FROM 'users.json'`), resolved by CLI/host
 	is_param:        bool,        // true for `$var` table references (`FROM $orders`)
 	is_lateral:      bool,        // true for `LATERAL (...)` or `LATERAL UNNEST(...)`
 	subquery:        ^Select_Stmt, // for `.Subquery`
@@ -368,7 +368,7 @@ Program :: struct {
 	backing:         runtime.Allocator,     // caller allocator for freeing `Program`, `embeds`, and plans
 	stmt:            ^Select_Stmt,
 	plan:            query.Plan,            // record-level plan (framed NDJSON, CSV, TSV, single-object rows)
-	doc_plan:        query.Plan,            // document-level plan (single JSON/YAML/CBOR array, with Hint 1 Spine_Parallel)
+	doc_plan:        query.Plan,            // document-level plan (single JSON/YAML/CBOR array, with Spine_Parallel)
 	embeds:          []query.Embed_Program, // compiled embedded `~<lang>(...)` programs owned by `backing`
 	referenced_vars: []string,              // distinct `$var` param/table names (slices into arena)
 	exec_mode:       Exec_Mode,
@@ -394,7 +394,7 @@ destroy_program :: proc(prog: ^Program) {
 	free(prog, backing)
 }
 
-// Reports whether `prog` reads from the primary main input (`_`/`input`/omitted FROM, including inside CTEs/subqueries/joins/embeds).
+// True when `prog` reads from the primary main input (`_`/`input`/omitted FROM, including inside CTEs, subqueries, joins, or embeds).
 uses_main_input :: proc "contextless" (prog: ^Program) -> bool {
 	if prog == nil {
 		return false
@@ -402,9 +402,8 @@ uses_main_input :: proc "contextless" (prog: ^Program) -> bool {
 	return prog.reads_main
 }
 
-// Returns the appropriate `query.Plan` for a given framing:
-// framed streams (`.Lines`, `.Seq`, `.Elements`, `.Members`) use row-level `prog.plan`,
-// while unframed single documents (e.g. a JSON array `[{...}, ...]`) use `prog.doc_plan`.
+// Query plan for the given framing: framed streams (`.Lines`, `.Seq`, `.Elements`, `.Members`) use
+// row-level `prog.plan`, while unframed single documents (e.g. a JSON array) use `prog.doc_plan`.
 plan_for_framing :: proc "contextless" (prog: ^Program, is_framed: bool) -> ^query.Plan {
 	if prog == nil {
 		return nil

@@ -5,8 +5,7 @@ import "core:mem"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
-// `query.Plan` demand extraction (main + aux + URIs) and plan assembly.
-// Embedded demand composition lives in `plan_embed.odin`; engine hints and `static_paths` live in `plan_hints.odin`.
+// `query.Plan` demand extraction (main, aux, and URIs) and plan assembly.
 
 @(private)
 MAX_PLAN_RAW_PATHS :: query.MAX_DEMAND_PATHS * 4
@@ -31,7 +30,7 @@ Demand_Set :: struct {
 	aux:            [dynamic]Source_Collector,
 	embeds:         [dynamic]query.Embed_Plan_Summary,
 	extra_serial:   [dynamic]string,
-	from_embed_sp:  query.Per_Element_Split, // inherited Hint 1 split from `FROM ~jq(...)`/`FROM ~jsonpath(...)`
+	from_embed_sp:  query.Per_Element_Split, // inherited split from `FROM ~jq(...)` / `FROM ~jsonpath(...)`
 	has_from_split: bool,
 	capture_slots:  bool,
 	err:            runtime.Allocator_Error,
@@ -154,7 +153,7 @@ outer_slot_at :: proc(tmap: ^Table_Need_Map, outer_idx: int) -> ^Source_Collecto
 		cur = cur.outer_map
 	}
 	if cur != nil {
-		// Depth exceeded static chain capacity; caller falls back cleanly.
+		// Depth exceeded static chain capacity; caller falls back.
 		return nil
 	}
 	rem := outer_idx
@@ -294,7 +293,7 @@ flush_main_table_slot :: proc(ds: ^Demand_Set, tbl: Table_Ref, slot: ^Source_Col
 	}
 	if len(slot.paths) == 0 {
 		// An explicit `FROM`/`JOIN` table with no column references (e.g. `SELECT COUNT(*)`, `SELECT 1`)
-		// still needs the document/nested spine to count rows! Framed `ds.main` with empty `tbl.path`
+		// still needs the document/nested spine to count rows. Framed `ds.main` with empty `tbl.path`
 		// stays `.None` so NDJSON/CSV counts record frames without parsing columns.
 		if has_from {
 			if len(tbl.path) > 0 {
@@ -329,7 +328,7 @@ collect_stmt_demands :: proc(ds: ^Demand_Set, stmt: ^Select_Stmt, outer_map: ^Ta
 	}
 	tmap := Table_Need_Map{stmt = stmt, outer_map = outer_map, slots = slots}
 
-	// Ensure every referenced aux / URI source has an entry even if only COUNT(*) touches it.
+	// Register every referenced aux / URI source even if only COUNT(*) touches it.
 	for i in 0 ..< stmt.table_count {
 		tbl := stmt_table_at(stmt, i)
 		if tbl.source == .Aux {
@@ -366,7 +365,7 @@ collect_stmt_demands :: proc(ds: ^Demand_Set, stmt: ^Select_Stmt, outer_map: ^Ta
 	}
 
 	// Propagate each table slot's demand backward into its backing source (reverse order so UNNEST/LATERAL
-	// slots feed back into preceding tables in `tmap.slots` before those tables flush into `ds`!).
+	// slots feed back into preceding tables in `tmap.slots` before those tables flush into `ds`).
 	if ds.capture_slots && ds.prog != nil && stmt.table_count > 0 {
 		sd, sd_err := make([]query.Source_Demand, stmt.table_count, ds.prog.allocator)
 		if sd_err != nil {

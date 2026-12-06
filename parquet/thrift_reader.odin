@@ -2,7 +2,7 @@ package parquet
 
 import "stury:lib/core/tape"
 
-// Pure-Odin Thrift Compact Protocol reader primitives and Parquet `PageHeader` decoders.
+// Thrift Compact Protocol reader primitives and Parquet `PageHeader` decoders.
 
 @(private)
 Thrift_Reader :: struct {
@@ -118,7 +118,7 @@ tr_list_header :: proc "contextless" (r: ^Thrift_Reader) -> (elem_type: u8, coun
 	return elem_type, count, true
 }
 
-// Skips one unknown Thrift Compact value iteratively (max nesting 64, zero native recursion).
+// Skips one unknown Thrift Compact value iteratively (max nesting 64).
 @(private, require_results)
 tr_skip :: proc "contextless" (r: ^Thrift_Reader, root_ftype: u8) -> bool {
 	Skip_Kind :: enum u8 {

@@ -9,7 +9,7 @@ import "stury:lib/core/tape"
 @(private)
 TIMESTAMP_TEXT_ROOM :: 48
 
-// The decimal digits of the MessagePack integer whose bytes start `span`, in `buf` (at least 24 bytes).
+// Decimal digits of the MessagePack integer starting `span`, in `buf` (requires >= 24 bytes).
 @(private)
 integer_text :: proc "contextless" (span: []u8, buf: []u8) -> string {
 	n := integer_value(span)
@@ -17,7 +17,6 @@ integer_text :: proc "contextless" (span: []u8, buf: []u8) -> string {
 	return string(buf[:k])
 }
 
-// The decimal text of number node `t` of `src` into `buf`.
 @(private)
 number_text :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -> (string, bool) {
 	span := src[t.lo:t.lo + u64(t.n)]
@@ -31,7 +30,6 @@ number_text :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -> (strin
 	return integer_text(span, buf), true
 }
 
-// The bytes required for `number_text` of number node `t`.
 @(private)
 number_room :: proc "contextless" (src: []u8, t: tape.Node) -> int {
 	_ = src
@@ -41,7 +39,6 @@ number_room :: proc "contextless" (src: []u8, t: tape.Node) -> int {
 	return 24
 }
 
-// Decodes a MessagePack Timestamp payload (4, 8, or 12 bytes) into `(sec, nsec)`, returning false if malformed.
 @(private)
 timestamp_decode :: #force_inline proc "contextless" (payload: []u8) -> (sec: i64, nsec: u32, ok: bool) #no_bounds_check {
 	switch len(payload) {

@@ -153,7 +153,6 @@ resume_alternative :: proc(m: ^Machine, r: ^Regs, g: ^Input_Frame) {
 	pop_frame(m)
 }
 
-// Validates object-pattern key and target and looks up `obj[key]`.
 @(private = "file")
 destruct_lookup_member :: proc(h: ^query.Heap, obj, key: query.Value) -> (query.Value, query.Status) {
 	t := query.type_of(obj)

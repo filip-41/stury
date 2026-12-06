@@ -6,7 +6,7 @@ import "core:io"
 import "core:strings"
 import "stury:engine"
 
-// ---- Shell Completions (`stury completions bash|zsh|fish`) ----
+// Shell completions (`stury completions bash|zsh|fish`).
 
 @(private)
 Comp_Scope :: enum u8 {

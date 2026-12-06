@@ -3,9 +3,9 @@ package engine
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
-// Query contract router: combines frontend `query.Plan` (source demand, serial flags, hints 1/2/3),
-// format capabilities from the engine registry, input framing, and runtime options to choose
-// the deterministic execution route and record exact reasons for `--explain`.
+// Query contract router: combines frontend `query.Plan` (source demand, serial flags, hints),
+// format capabilities from the engine registry, input framing, and runtime options to pick
+// the execution route and record reasons for `--explain`.
 
 SPINE_PARALLEL_FROM :: tape.PARALLEL_FROM
 RECORDS_PARALLEL_FROM :: tape.PARALLEL_RECORDS_FROM
@@ -94,13 +94,13 @@ Decision :: struct {
 	rerun_safe:    bool,
 }
 
-// Reports whether `dups` requires full container builds instead of partial scan / path reads.
+// True when `dups` requires full container builds instead of partial scan / path reads.
 @(private)
 dups_needs_build :: proc "contextless" (entry: Format_Entry, dups: tape.Duplicates) -> bool {
 	return !tape.path_dups(entry.format, {dups = dups})
 }
 
-// Selects the optimal execution `Route_Kind` and records structured reasons for `--explain`.
+// Picks the execution `Route_Kind` and records reasons for `--explain`.
 decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts := Route_Options{}) -> Decision {
 	entry, ok := entry_of_spec(spec)
 	if !ok {
@@ -217,7 +217,7 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 
 	// 5. Evaluate hints from `query.Plan` when available and whole builds are not forced.
 	if plan != nil && !opts.force_whole && !dups_build {
-		// Hint 2: Direct leaf/column projection with zero evaluator overhead.
+		// Direct leaf/column projection without invoking the evaluator.
 		if can_use_projection_direct(plan, entry, opts) && !(.Clark_Namespaces in entry.caps && xml_demand_has_clark(main)) {
 			d.kind = .Projection_Direct
 			d.active_hint = .Projection_Direct
@@ -233,7 +233,7 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 			return d
 		}
 
-		// Hint 3: Conditional whole — scan predicate demand first, build whole only on match.
+		// Conditional whole: scan predicate demand first, build whole only on match.
 		if can_use_conditional_whole(plan, entry, framing, opts, serial_blocked) {
 			d.kind = .Conditional_Whole
 			d.active_hint = .Conditional_Whole
@@ -252,7 +252,7 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 	}
 
 	// 6. Framed record streams (Lines / Seq / Elements / Members / Concatenated).
-	// Note: DSV `records_scan` refuses `dups == .All`, so DSV + `.All` builds the whole table via `.Whole`.
+	// DSV `records_scan` refuses `dups == .All`, so DSV + `.All` builds the whole table via `.Whole`.
 	if framing != .Single {
 		if .Tabular_Header in entry.caps && opts.dups == .All {
 			d.kind = .Whole
@@ -294,7 +294,7 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 		return d
 	}
 
-	// 7. Hint 1: Per-element spine split over array elements in a single JSON/CBOR document.
+	// 7. Per-element spine split over array elements in a single JSON/CBOR document.
 	if plan != nil && !opts.force_whole && !dups_build && can_use_spine_parallel(plan, entry, has_runner, parallel_eval_blocked, opts) {
 		d.kind = .Spine_Parallel
 		d.active_hint = .Spine_Split
@@ -357,7 +357,7 @@ can_use_projection_direct :: proc "contextless" (plan: ^query.Plan, entry: Forma
 	return true
 }
 
-// Reports whether any XML demand path uses Clark notation (`{uri}local`), which requires a built document for namespace resolution.
+// True when any XML demand path uses Clark notation (`{uri}local`), which requires a built document for namespace resolution.
 @(private = "file")
 xml_demand_has_clark :: proc "contextless" (main: query.Source_Demand) -> bool {
 	for p in main.paths {

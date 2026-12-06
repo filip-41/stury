@@ -7,7 +7,7 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/model"
 import "stury:lib/schema/schema"
 
-// ---- Project Configuration Types (`stury.toml` / `.stury.toml`) ----
+// Project configuration types (`stury.toml` / `.stury.toml`).
 
 @(private)
 CONFIG_BUDGET :: tape.Budget{
@@ -211,7 +211,7 @@ Config_File :: struct {
 	set:      model.Fields_Set,
 }
 
-// ---- Compiled Runtime Config Types ----
+// ---- Compiled runtime config
 
 @(private)
 Compiled_Defaults :: struct {

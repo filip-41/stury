@@ -10,7 +10,7 @@ import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:lib/schema/schema"
 
-// ---- `stury diff` ----
+// Structural and schema diffing (`stury diff`).
 
 @(private = "file", rodata)
 DIFF_OP_NAMES := [engine.Diff_Op]string{.Added = "added", .Removed = "removed", .Changed = "changed", .Fact = "fact"}

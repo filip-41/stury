@@ -6,8 +6,7 @@ import "core:slice"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
-// Shared `tape.Document` and `tape.Doc_Ext` assembly primitives (`lib/ops/{build,write,edit}`).
-// Zero `core:os`, zero `context.temp_allocator`, `freestanding_wasm32`-clean.
+// Shared `tape.Document` and `tape.Doc_Ext` assembly primitives.
 
 // Dynamic accumulator for assembling a standalone owned `tape.Document`.
 Buffer :: struct {

@@ -1,7 +1,7 @@
 .TH STURY 1 "2026-12-02" "stury 0.3.0" "General Commands Manual"
 .SH NAME
 stury \- multi\-format data processor for JSON, YAML, TOML, XML, HTML,
-CSV/TSV, CBOR, MessagePack, Arrow IPC, and Parquet
+CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .SH SYNOPSIS
 .B stury
 [\-bcCMnRrsSaej] [\-\-raw\-output0] [\-\-tab|\-\-indent
@@ -278,10 +278,11 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, and Parquet
 \-h | \-V | \-\-build\-configuration
 .SH DESCRIPTION
 .B stury
-evaluates jq 1.8.2 filters and RFC 9535 JSONPath queries over JSON, JSONC,
-JSON5, NDJSON, RFC 7464 JSON text sequences, CSV, TSV, plain DSV, TOML
-(1.0 and 1.1, defaulting to 1.1), YAML 1.2, XML 1.0, HTML5, CBOR, and
-MessagePack.
+evaluates jq 1.8.2 filters, stateless SQL queries, and RFC 9535 JSONPath
+queries over JSON, JSONC, JSON5, NDJSON, RFC 7464 JSON text sequences,
+CSV, TSV, plain DSV, TOML (1.0 and 1.1, defaulting to 1.1), YAML 1.2,
+XML 1.0, HTML5, CBOR, MessagePack, Apache Arrow IPC, Apache Parquet,
+Excel (XLSX), and OpenDocument (ODS).
 It accepts jq 1.8.2's standard command\-line options (excluding
 \-\-argfile, \-\-run\-tests, \-\-debug\-dump\-disasm, and \-\-debug\-trace)
 and follows jq's exit codes (with \-\-indent defaulting to 2, or \-1 for
@@ -401,21 +402,22 @@ compares two schemas directly).
 Runs a persistent line\-delimited JSON (NDJSON) server over a local Unix
 domain socket with a shared refcounted LRU cache for compiled jq, JSONPath,
 SQL, and schema programs (\fB\-\-max\-cache\fR, default 128; 0 disables).
-Binds owner\-only (\fB0600\fR), refuses to clobber non\-socket paths or
-active listeners, unlinks cleanly on \fBSIGINT\fR/\fBSIGTERM\fR or
-\fB\-\-idle\-timeout\fR, enforces \fB\-\-max\-request\-bytes\fR (default
-16 MiB), \fB\-\-conn\-timeout\fR (default 30000 ms for reads and writes),
-\fB\-\-max\-conns\fR (default 16, max 4096), and clamps per\-request budgets
-to server caps.
-Inline\-data\-only by default; pass \fB\-\-allow\-files\fR to enable
-non\-blocking, memory\-budgeted, path\-contained regular\-file reads, jq
-module imports (anchored to \fB\-\-schema\-ref\fR / \fB\-L\fR), and external
-schema \fB$ref\fR loading (SQL file URI sources are always rejected with
-\fBFORBIDDEN_IO\fR).
-Supports \fBping\fR, \fBstats\fR, \fBcompile\fR, \fBquery\fR (including
-streaming \fB"stream":true\fR emitting \fB"value"\fR for JSON or
-\fB"output"\fR for non\-tabular text formats), \fBcheck\fR, \fBconvert\fR,
-and \fBfmt\fR operations.
+It binds owner\-only (\fB0600\fR), refuses to clobber non\-socket paths or
+active listeners, and unlinks cleanly on \fBSIGINT\fR/\fBSIGTERM\fR or
+\fB\-\-idle\-timeout\fR.
+Server limits default to \fB\-\-max\-request\-bytes\fR 16 MiB,
+\fB\-\-conn\-timeout\fR 30000 ms (reads and writes), and
+\fB\-\-max\-conns\fR 16 (max 4096); per\-request budgets are clamped to
+server caps.
+Requests are inline\-data\-only by default; pass \fB\-\-allow\-files\fR to
+allow non\-blocking, memory\-budgeted, path\-contained regular\-file reads,
+jq module imports (anchored to \fB\-\-schema\-ref\fR / \fB\-L\fR), and
+external schema \fB$ref\fR loading (SQL file URI sources are always
+rejected with \fBFORBIDDEN_IO\fR).
+Supported operations are \fBping\fR, \fBstats\fR, \fBcompile\fR,
+\fBquery\fR (including streaming \fB"stream":true\fR emitting \fB"value"\fR
+for JSON or \fB"output"\fR for non\-tabular text formats), \fBcheck\fR,
+\fBconvert\fR, and \fBfmt\fR.
 .TP
 .B completions \fIbash|zsh|fish\fR
 Prints shell completion scripts for \fBbash\fR, \fBzsh\fR, or \fBfish\fR
@@ -457,7 +459,8 @@ Accepts all \fB\-\-from\fR formats plus two output\-only renderers:
 \fBtable\fR (aligned plain\-text columns with automatic right\-alignment
 for numeric columns) and \fBmarkdown\fR (alias \fBmd\fR,
 GitHub\-Flavored Markdown pipe tables).
-Binary output (\fBcbor*\fR, \fBmsgpack*\fR, \fBarrow*\fR, \fBparquet\fR, \fBxlsx\fR, \fBods\fR) is refused with exit 2 when
+Binary output (\fBcbor*\fR, \fBmsgpack*\fR, \fBarrow*\fR, \fBparquet\fR,
+\fBxlsx\fR, \fBods\fR) is refused with exit 2 when
 stdout is a terminal, and \fB\-\-to ndjson\fR refuses \fB\-\-tab\fR or
 \fB\-\-indent\fR values greater than 0.
 .TP
@@ -476,8 +479,16 @@ filter.
 Cannot combine with \fB\-\-with\fR or \fB\-\-sql\fR.
 .TP
 .B \-\-sql
-Evaluate a read\-only stateless SQL query (\fBSELECT\fR, \fBFROM input\fR/\fB_\fR/quoted file paths/\fB\-\-with\fR/subqueries/\fBUNNEST\fR/\fBLATERAL\fR, \fBINNER\fR/\fBLEFT\fR/\fBRIGHT\fR/\fBFULL\fR/\fBCROSS\fR/\fBSEMI\fR/\fBANTI JOIN\fR with \fBON\fR/\fBUSING\fR, \fBWHERE\fR, \fBGROUP BY\fR, \fBHAVING\fR, \fBORDER BY\fR, \fBLIMIT\fR/\fBOFFSET\fR, SQL 3\-valued \fBNULL\fR, and \fB~jq\fR/\fB~jsonpath\fR/\fB~css\fR/\fB~sql\fR embeds) over any supported format.
-Cannot combine with \fB\-\-jsonpath\fR, \fB\-\-stream\fR, \fB\-\-slurp\fR, \fB\-\-raw\-input\fR, \fB\-\-each\fR, or non\-query subcommands other than \fBcheck \-\-filter\fR.
+Evaluate a read\-only stateless SQL query over any supported format
+(\fBSELECT\fR, \fBFROM input\fR/\fB_\fR/quoted file paths,
+\fB\-\-with\fR/subqueries/\fBUNNEST\fR/\fBLATERAL\fR,
+\fBINNER\fR/\fBLEFT\fR/\fBRIGHT\fR/\fBFULL\fR/\fBCROSS\fR/\fBSEMI\fR/\fBANTI JOIN\fR
+with \fBON\fR/\fBUSING\fR, \fBWHERE\fR, \fBGROUP BY\fR, \fBHAVING\fR,
+\fBORDER BY\fR, \fBLIMIT\fR/\fBOFFSET\fR, SQL 3\-valued \fBNULL\fR, and
+\fB~jq\fR/\fB~jsonpath\fR/\fB~css\fR/\fB~sql\fR embeds).
+Cannot combine with \fB\-\-jsonpath\fR, \fB\-\-stream\fR,
+\fB\-\-raw\-input\fR, \fB\-\-each\fR, or non\-query subcommands other than
+\fBcheck \-\-filter\fR.
 .TP
 .BI \-\-with " name=[format:]path"
 Load an auxiliary file into jq variable \fB$name\fR (bringing join helpers
@@ -578,10 +589,10 @@ suppresses the header row of \fB\-\-to table\fR).
 \fB\-\-yaml\-schema\fR \fIcore|json|failsafe|1.1\fR, \fB\-\-merge\-keys\fR, \fB\-\-alias\-limit\fR \fIn\fR
 YAML schema dialect for YAML input or output (\fB\-\-to yaml\fR,
 default \fBcore\fR; \fB1.1\fR/\fByaml1.1\fR enables YAML 1.1 booleans,
-legacy octal, \fB0b\fR binary, numeric underscores, timestamps, and automatic \fB<<\fR
-merge keys, skipping sexagesimal), explicit \fB<<\fR merge key
-expansion, and alias byte\-expansion cap (default max(8 MiB, 100 *
-input_bytes)).
+legacy octal, \fB0b\fR binary, numeric underscores, timestamps,
+and automatic \fB<<\fR merge keys, skipping sexagesimal), explicit
+\fB<<\fR merge key expansion, and alias byte\-expansion cap (default
+max(8 MiB, 100 * input_bytes)).
 .TP
 \fB\-\-xml\-arrays\fR \fIauto|always|schema\fR, \fB\-\-expansion\-limit\fR \fIn\fR, \fB\-\-unread\-entities\fR
 XML repeated\-element array normalization (\fBschema\fR requires
@@ -677,7 +688,7 @@ Usage error, invalid option combination, unreadable file, schema compile
 failure, binary output to a terminal, or I/O write error.
 .TP
 .B 3
-jq or JSONPath compile error.
+jq, JSONPath, or SQL compile error.
 .TP
 .B 4
 No output produced under \fB\-e\fR.

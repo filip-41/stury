@@ -5,10 +5,9 @@ import "core:slice"
 import "core:strings"
 import "stury:lib/query"
 
-// Cross-language `~<lang>(...)` compile-time resolution and trampoline execution (`Embed_Frame`).
-// Zero cross-imports of `sql/`, `jsonpath/`, or `engine/`.
+// Embedded `~<lang>(...)` compile-time resolution and trampoline execution (`Embed_Frame`).
 
-// ---- Compile-time resolution of `~<lang>(...)` inside `jq` ----
+// ---- Compile-time resolution
 
 @(private)
 resolve_embed_call :: proc(r: ^Resolver, n: ^Node, w: Work) {
@@ -160,7 +159,7 @@ resolve_embed_call :: proc(r: ^Resolver, n: ^Node, w: Work) {
 	n.builtin = &EMBED_BUILTIN_2 if has_arg2 else &EMBED_BUILTIN_1
 }
 
-// ---- Runtime trampoline (`Embed_Frame`) ----
+// ---- Runtime trampoline (`Embed_Frame`)
 
 @(private)
 Embed_Frame :: struct {
@@ -364,7 +363,6 @@ start_embed :: proc(m: ^Machine, r: ^Regs, n: ^Node, bindings_val: query.Value) 
 		}
 	}
 
-	// Build `Embed_Host` forwarding host callbacks when available.
 	host_val: query.Embed_Host
 	host_ptr: ^query.Embed_Host
 	if m.hooks != nil {

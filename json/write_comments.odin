@@ -4,8 +4,7 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
-// Comment layout for JSONC/JSON5 writes (`lead_comments`, `key_comments`, `foot_comments`, `end_comments`)
-// and the rows writer's cold facts path (`rows_row`, `rows_fact_close`, `rows_fact_end`).
+// Comment layout for JSONC and JSON5 writes, and the rows writer's cold facts path.
 
 // Whether `s` holds U+2028 or U+2029.
 @(private)
@@ -118,7 +117,6 @@ end_comments :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, $T: Spec, $PRE
 
 // The inline comments of the value written last, on its line. A line comment ends the line, so one that another
 // follows is written as a block comment where its body allows.
-// Invariant: `k` is a valid index in `pending`, so `k + 1 <= len(pending)`.
 @(private = "file")
 inline_comments :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, $T: Spec, $PRETTY: bool) #no_bounds_check {
 	pending := l.pending
@@ -241,7 +239,7 @@ has_fact_kind :: proc "contextless" (facts: []tape.Fact, kinds: tape.Facts) -> b
 }
 
 // The step of value `at`, as `tree_next` gives it, for the rows route's facts path. `first` is whether the value is
-// the first of its container, `key` its member's key or `NO_NODE`. Invariant: `at` is a valid index in `w.doc.nodes`.
+// the first of its container, `key` its member's key or `NO_NODE`.
 @(private = "file", require_results)
 value_step :: proc "contextless" (w: ^write.Tree, at, key: tape.Node_Index, depth: int, first: bool) -> write.Step #no_bounds_check {
 	lo := write.node_facts(w, at)
@@ -250,7 +248,6 @@ value_step :: proc "contextless" (w: ^write.Tree, at, key: tape.Node_Index, dept
 
 // The first row from `i` of a walk by rows whose value holds facts, a member's row being its key's, else the largest
 // index. Facts on a key are no step's, and are dropped as the facts before a value are.
-// Invariant: `0 <= w.fact <= len(w.facts)`, every fact node `< w.end` is in `w.doc.nodes`, and object keys occupy 1 node.
 @(private, require_results)
 fact_row :: proc "contextless" (w: ^write.Tree, i: tape.Node_Index) -> tape.Node_Index #no_bounds_check {
 	for w.fact < len(w.facts) {
@@ -291,7 +288,6 @@ rows_fact_value :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, l: ^La
 
 // Writes the value of row `i`, or the member whose key it is, as the layout loop of `write_tree` does, with the comments
 // on it, and opens its container. Returns the row after, and false with `w.err` set when it cannot.
-// Invariant: `i` (and `i + 1` for a key) lies in `w.nodes`, and `r.stack[r.top + 1]` is valid after `grow_stack`.
 @(private = "file")
 rows_fact_value_as :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, r: ^Rows($PRETTY), held: ^int, f: ^Rows_Facts, i: tape.Node_Index, $T: Spec) -> (tape.Node_Index, bool) #no_bounds_check {
 	at, key := i, tape.NO_NODE
@@ -348,7 +344,6 @@ rows_fact_close :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, l: ^La
 
 // Writes the close of the innermost container as the layout loop of `write_tree` does, with the comments before it, and
 // its own after.
-// Invariant: `1 <= r.top < held` and `len(f.frames) > 0` when `fact_container_closes(f, r.top)` holds.
 @(private = "file")
 rows_fact_close_as :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, r: ^Rows($PRETTY), f: ^Rows_Facts, $T: Spec) #no_bounds_check {
 	s := write.Step{depth = r.top - 1, kind = .Close, first = r.after == 1}

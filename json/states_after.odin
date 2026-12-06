@@ -8,7 +8,6 @@ import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 
 // Post-value, close, and scalar/member run states of JSON's walk.
-// Value, key, colon, and open states live in `states.odin`.
 
 // The state right after a value, which reads a comma and the next member, the container's close, or the root's end.
 @(private, enable_target_feature = STATE_FEATURES)
@@ -226,7 +225,7 @@ do_after_number :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u64, in
 }
 
 // The state at a number after a comma in an array, which reads numbers while each is followed by a comma and, after at
-// most one space, another number. Caller guarantees `d >= 2 && d & 1 == 0` (inside an array), relied on when entering
+// most one space, another number. Requires `d >= 2 && d & 1 == 0` (inside an array), relied on when entering
 // `st_number_blocks` on `q[0] == ']'`.
 @(private, enable_target_feature = STATE_FEATURES)
 st_number_run :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {

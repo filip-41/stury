@@ -81,7 +81,6 @@ Toml_Prep :: struct {
 	allocator:    runtime.Allocator,
 }
 
-// Returns the `Field_Class` of the `fi`-th non-skipped field in `st`.
 @(private = "file")
 struct_field_class :: proc "contextless" (st: ^runtime.Type_Info_Struct, target_fi: int) -> (cls: Field_Class, elem_ti: ^runtime.Type_Info) {
 	fi := 0
@@ -151,7 +150,6 @@ toml_prep_init :: proc(ft: ^Fast_Toml, prep: ^Toml_Prep, plan: ^Plan, allocator:
 		return nil, nil, err
 	}
 
-	// Build path-specific `Toml_Node`s, `Toml_Sec`s, and pre-built `\n\n[path]` / `\n\n[[path]]` headers.
 	path_tmp: [dynamic]u8
 	path_tmp.allocator = allocator
 	defer delete(path_tmp)
@@ -191,7 +189,7 @@ toml_prep_struct :: proc(prep: ^Toml_Prep, plan: ^Plan, st: typed.Plan_Struct, s
 	sub := prep.sidx_slice[lo:lo + scount]
 	prep.sidx_len += scount
 
-	// Stable partition: inline fields first, section/AoT fields second.
+	// Inline fields first, section/AoT fields second.
 	inline_n := 0
 	for fi in 0 ..< scount {
 		cls, _ := struct_field_class(st_info, fi)
@@ -209,7 +207,6 @@ toml_prep_struct :: proc(prep: ^Toml_Prep, plan: ^Plan, st: typed.Plan_Struct, s
 		}
 	}
 	if prep.sort_keys {
-		// Insertion-sort inline group and section group independently by serialized key name.
 		sort_group :: proc(plan: ^Plan, st: typed.Plan_Struct, g: []u32) #no_bounds_check {
 			for a in 1 ..< len(g) {
 				cur_idx := g[a]
@@ -245,7 +242,6 @@ toml_prep_struct :: proc(prep: ^Toml_Prep, plan: ^Plan, st: typed.Plan_Struct, s
 	return nil
 }
 
-// Appends a TOML-spelled header key segment (bare or basic-quoted) to `dst`.
 @(private = "file", require_results)
 append_header_segment :: proc(dst: ^[dynamic]u8, name: string, ascii: bool, bad_key: ^bool) -> runtime.Allocator_Error {
 	if is_bare_key(name) {
@@ -291,7 +287,6 @@ toml_build_node :: proc(prep: ^Toml_Prep, plan: ^Plan, u_idx: u32, path_tmp: ^[d
 		}
 		append_header_segment(path_tmp, name, prep.ascii, &prep.bad_key) or_return
 
-		// Emit `\n\n[path]` or `\n\n[[path]]` into `prep.hdr_slice`.
 		brackets := 2 if is_aot else 1
 		hlen := 2 + brackets + len(path_tmp^) + brackets
 		hoff := prep.hdr_len
@@ -314,7 +309,6 @@ toml_build_node :: proc(prep: ^Toml_Prep, plan: ^Plan, u_idx: u32, path_tmp: ^[d
 			hp[pos] = ']'
 		}
 
-		// Locate child `Trace_Struct` by `elem_ti.id` and recurse.
 		child_u := u32(0)
 		for &cand, ci in prep.uniq_structs {
 			if cand.ti.id == elem_ti.id {

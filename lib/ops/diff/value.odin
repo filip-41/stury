@@ -6,7 +6,7 @@ import "core:strings"
 import "stury:lib/core/tape"
 
 // Semantic value classification, member/element collection, and iterative exact equality over `tape.Document` nodes
-// (including virtual grouped arrays for XML/HTML `.Group` repeated elements). Zero native recursion throughout.
+// (including virtual grouped arrays for XML/HTML `.Group` repeated elements).
 
 @(private)
 Class :: enum u8 {
@@ -191,7 +191,7 @@ member_val_by_kind :: #force_no_inline proc "contextless" (d: ^Differ, side: int
 	return {node = best}, best != tape.NO_NODE
 }
 
-// ---- Scalar exact equality
+// Scalar exact equality.
 
 @(private = "file", cold, require_results)
 strings_equal_slow :: #force_no_inline proc(d: ^Differ, ta, tb: tape.Token) -> bool {
@@ -224,7 +224,7 @@ scalars_equal :: proc(d: ^Differ, a, b: tape.Node_Index, kind: Class) -> bool #n
 	return false
 }
 
-// ---- Container member & element collection
+// Container member and element collection.
 
 @(private)
 Object_Member :: struct {
@@ -343,7 +343,7 @@ val_elements :: proc(d: ^Differ, side: int, v: Val) -> (res: []tape.Node_Index, 
 	return items[:], nil
 }
 
-// ---- Iterative deep equality (zero native recursion)
+// Iterative deep equality.
 
 @(private)
 Eq_Frame :: struct {

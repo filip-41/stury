@@ -6,22 +6,8 @@ import "stury:lib/base/regex"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
-// Package jsonpath implements RFC 9535 JSONPath over `stury:lib/query`:
-// - `ast.odin`: immutable compiled `Program`, AST nodes, error types, and arena ownership.
-// - `parse.odin`: `compile`, explicit-stack parser frame machine, and query/bracket segment parsing.
-// - `parse_expr.odin`: filter expression parsing and RFC 9535 §2.4 well-typedness checking.
-// - `lex.odin`: strict RFC 9535 lexical helpers for literals, strings, numbers, and indices.
-// - `plan.odin`: `query.Plan` demand analysis and `static_paths` extraction.
-// - `hints.odin`: Hint 1/2 extraction and cross-language `compose_plan` / `output_prefix`.
-// - `norm_path.odin`: RFC 9535 §2.7 normalized path formatting.
-// - `eval.odin`: public evaluator API, `Run`, `Machine`, and explicit-stack frame lifecycle.
-// - `step.odin`: segment, slice, wildcard, filter, and descendant stepping.
-// - `fast.odin`: direct zero-frame fast paths for static chains, wildcards, slices, and simple filters.
-// - `fast_descend.odin`: preorder flat-tape descendant scan for `$.prefix..name.suffix`.
-// - `expr.odin`: filter expression evaluation, RFC 9535 comparisons, and I-Regexp execution/cache.
-// - `embed.odin`: `query.Embed_Provider` adapter for `~jsonpath(...)`.
+// RFC 9535 JSONPath compiler, AST, and planner over `stury:lib/query`.
 
-// Compile-time options.
 Compile_Options :: struct {
 	// Maximum nesting depth for parser/planner frames: 0 defaults to `tape.DEFAULT_DEPTH` (10,000).
 	max_depth: int,
@@ -50,7 +36,6 @@ Expr_Type :: enum u8 {
 	Nodes,
 }
 
-// Segment kinds (child vs descendant).
 @(private)
 Segment_Kind :: enum u8 {
 	Child,
@@ -188,7 +173,6 @@ destroy_program :: proc(prog: ^Program) {
 @(private)
 MAX_SAFE_INT :: i64(9007199254740991)
 
-// Returns the effective max depth for compilation.
 @(private)
 compile_depth_limit :: #force_inline proc "contextless" (opts: Compile_Options) -> int {
 	return opts.max_depth if opts.max_depth > 0 else tape.DEFAULT_DEPTH

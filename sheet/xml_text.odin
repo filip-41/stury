@@ -50,7 +50,6 @@ xml_scan_ctrl_and_high :: #force_inline proc "contextless" (b: []u8) -> (bad_pos
 	return -1, has_high
 }
 
-// Single-pass scan validating XML 1.0 control bytes, U+FFFE/U+FFFF non-characters, and UTF-8.
 @(private, require_results)
 xml_validate_bytes :: proc(body: []u8, bom: int, lax_utf8: bool) -> (tolerated: bool, err: tape.Error) {
 	bad_pos, has_high := xml_scan_ctrl_and_high(body)
@@ -214,7 +213,6 @@ xml_unescape_append :: proc(dst: ^[dynamic]u8, raw: string, is_cdata: bool, has_
 	return nil
 }
 
-// Validates every `&...;` entity or character reference in `raw` without allocating.
 @(private, require_results)
 xml_validate_entities :: proc "contextless" (raw: string, base_pos: int) -> tape.Error {
 	b := transmute([]u8)raw
@@ -308,8 +306,7 @@ xml_attr_value :: #force_inline proc(attr: Xml_Attr, scratch: ^[dynamic]u8) -> (
 	return string(scratch[:]), nil
 }
 
-// Validates that `xml_bytes` is well-formed XML to EOF.
-// Entities in text and attributes are already validated by `xml_next`.
+// Validates well-formed XML to EOF (entities are already checked by `xml_next`).
 @(private, require_results)
 xml_validate_well_formed :: proc(
 	xml_bytes: []u8,
@@ -329,10 +326,6 @@ xml_validate_well_formed :: proc(
 		}
 	}
 }
-
-// ============================================================================
-// XML Escaping Writer Helpers
-// ============================================================================
 
 @(private)
 xml_has_illegal_ctrl :: proc "contextless" (s: string) -> bool {

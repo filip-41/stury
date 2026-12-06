@@ -37,7 +37,7 @@ run_doc :: proc(run: ^Run, root: query.Value, is_framed_row: bool, emit: Emit_Pr
 	s := run.prog.stmt
 
 	// Deferred CTE / self-join / FROM-aux / RIGHT-FULL join mode:
-	// store detached raw root docs so every CTE/table-ref can navigate its own `tbl.path` cleanly.
+	// store detached raw root docs so every CTE/table-ref can navigate its own `tbl.path`.
 	if run.deferred_main {
 		if !tick_step(&run.ec) {
 			return run.ec.end
@@ -434,7 +434,7 @@ run_finish :: proc(run: ^Run, emit: Emit_Proc, data: rawptr) -> Run_End {
 	return finalize_output_rows(run, s, &run.out_rows, emit, data)
 }
 
-// ---- Row / Pipeline Processing ----
+// ---- Row and pipeline processing
 
 @(private)
 process_joined_tuple :: proc(run: ^Run, s: ^Select_Stmt, tuple: []query.Value, need_buf: bool, emit: Emit_Proc, data: rawptr) -> Run_End {

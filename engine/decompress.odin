@@ -6,7 +6,6 @@ import "core:compress/deflate"
 import "stury:lib/base/zstd"
 
 // Transparent gzip (RFC 1952) and Zstandard (RFC 8878) decompression over byte buffers.
-// Zero `core:os`, zero `context.temp_allocator`, freestanding-Wasm clean.
 
 Decompress_Error :: enum u8 {
 	None,

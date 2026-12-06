@@ -67,7 +67,7 @@ base64_encode :: proc "contextless" (dst: []u8, src: []u8) -> []u8 #no_bounds_ch
 	return dst[:o]
 }
 
-// Reports whether `b` is valid standard RFC 4648 base64, skipping ASCII whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`) and
+// Whether `b` is valid standard RFC 4648 base64, skipping ASCII whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`) and
 // requiring complete 4-character quanta with at most two trailing `'='` pad bytes in the final quantum.
 @(require_results)
 base64_valid :: proc "contextless" (b: []u8) -> bool {

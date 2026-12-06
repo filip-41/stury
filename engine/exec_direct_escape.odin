@@ -10,7 +10,7 @@ import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
-// SIMD-accelerated JSON and DSV string escaping helpers for `exec_direct_fmt.odin` and `exec_dsv_*.odin`.
+// SIMD-accelerated JSON and DSV string escaping helpers.
 
 @(private = "file")
 V16 :: #simd[16]u8

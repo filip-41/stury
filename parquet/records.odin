@@ -5,7 +5,7 @@ import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 
 // Streaming row-by-row `Records` reader over Apache Parquet files.
-// Decodes at most ONE `RowGroup` into memory at a time, yielding row `tape.Document`s allocated
+// Decodes at most one `RowGroup` into memory at a time, yielding row `tape.Document`s allocated
 // in `r.block` (reused across batch calls, bounded peak memory). Supports both flat and nested schemas.
 
 Records :: struct {

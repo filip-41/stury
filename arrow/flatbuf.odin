@@ -4,8 +4,7 @@ import "base:intrinsics"
 import "base:runtime"
 import "stury:lib/core/tape"
 
-// Minimal pure-Odin Flatbuffers reader and builder for Apache Arrow IPC (`Schema.fbs`, `Message.fbs`, `File.fbs`).
-// All reads are explicitly bounds-checked; zero `core:os`, zero `context.temp_allocator`.
+// Minimal Flatbuffers reader and builder for Apache Arrow IPC (`Schema.fbs`, `Message.fbs`, `File.fbs`).
 
 // Allocates a zeroed slice of `n` elements of `T` in `allocator`, treating a nil or short allocation
 // (e.g. `runtime.nil_allocator()`) as `.Out_Of_Memory`.
@@ -81,14 +80,12 @@ fb_i64 :: #force_inline proc "contextless" (buf: []u8, pos: u64) -> (i64, bool) 
 	return i64(intrinsics.unaligned_load((^i64le)(raw_data(buf)[pos:]))), true
 }
 
-// Opens the root table of a Flatbuffer stored in `buf`.
 @(private, require_results)
 fb_root :: proc "contextless" (buf: []u8) -> (t: Fb_Table, ok: bool) {
 	root_off := fb_u32(buf, 0) or_return
 	return fb_table(buf, u64(root_off))
 }
 
-// Opens a Flatbuffers table at byte offset `pos` in `buf`.
 @(private = "file", require_results)
 fb_table :: proc "contextless" (buf: []u8, pos: u64) -> (t: Fb_Table, ok: bool) {
 	soff := fb_i32(buf, pos) or_return
@@ -193,7 +190,6 @@ fb_field_i64 :: proc "contextless" (t: Fb_Table, slot: u16, def := i64(0)) -> i6
 	return v if rok else def
 }
 
-// Follows a UOffset field `slot` to a child table.
 @(private, require_results)
 fb_field_table :: proc "contextless" (t: Fb_Table, slot: u16) -> (out: Fb_Table, state: Fb_Field_State) {
 	p, st := fb_field_pos(t, slot, 4)
@@ -211,7 +207,6 @@ fb_field_table :: proc "contextless" (t: Fb_Table, slot: u16) -> (out: Fb_Table,
 	return tbl, .Present
 }
 
-// Reads a Flatbuffers string at `slot`, returning its byte offset in `t.buf`, its length, and its string slice.
 @(private, require_results)
 fb_field_string :: proc "contextless" (t: Fb_Table, slot: u16) -> (lo: u64, n: u32, s: string, state: Fb_Field_State) #no_bounds_check {
 	p, st := fb_field_pos(t, slot, 4)
@@ -234,7 +229,6 @@ fb_field_string :: proc "contextless" (t: Fb_Table, slot: u16) -> (lo: u64, n: u
 	return data_lo, length, string(t.buf[data_lo:][:length]), .Present
 }
 
-// Reads a Flatbuffers vector header at `slot`, returning element data start offset and element count.
 @(private, require_results)
 fb_field_vector :: proc "contextless" (t: Fb_Table, slot: u16) -> (data_pos: u64, count: u32, state: Fb_Field_State) {
 	p, st := fb_field_pos(t, slot, 4)
@@ -253,7 +247,6 @@ fb_field_vector :: proc "contextless" (t: Fb_Table, slot: u16) -> (data_pos: u64
 	return vp + 4, n, .Present
 }
 
-// Reads the `i`-th table element from a vector of table offsets starting at `data_pos`.
 @(private, require_results)
 fb_vec_table :: proc "contextless" (buf: []u8, data_pos: u64, i: u32) -> (out: Fb_Table, ok: bool) {
 	elem_pos := data_pos + u64(i) * 4
@@ -261,9 +254,7 @@ fb_vec_table :: proc "contextless" (buf: []u8, data_pos: u64, i: u32) -> (out: F
 	return fb_table(buf, elem_pos + u64(rel))
 }
 
-// ============================================================================
-// Backwards-growing Flatbuffers builder
-// ============================================================================
+// Backwards-growing Flatbuffers builder.
 
 @(private)
 Fb_Offset :: distinct u32 // offset measured backward from the end of `Fb_Builder.buf`
@@ -349,7 +340,7 @@ fbb_grow :: proc(b: ^Fb_Builder, need: int) {
 	b.head = new_head
 }
 
-// Ensures room for `additional` bytes preceded by alignment padding to `align`.
+// Reserves room for `additional` bytes preceded by alignment padding to `align`.
 @(private)
 fbb_prep :: proc(b: ^Fb_Builder, align, additional: int) {
 	if b.err != nil {

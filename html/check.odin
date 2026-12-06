@@ -1,4 +1,4 @@
-// Streaming HTML5 schema validation directly over the format walk (zero intermediate Document).
+// Streaming HTML5 schema validation over the format walk.
 package html
 
 import "base:runtime"
@@ -7,7 +7,7 @@ import "stury:lib/core/tape"
 import schema_check "stury:lib/schema/check"
 
 // Validates `src`, an HTML5 text of `spec`, against compiled schema `plan` by streaming tokens
-// directly into `schema_check.Checker` with zero intermediate `tape.Document` allocation.
+// into `schema_check.Checker` without building a `tape.Document`.
 // As with `walk`, late attributes merged onto an already-open `<html>`/`<body>` by a second tag
 // are not retroactively spliced into earlier streamed tokens.
 @(require_results)

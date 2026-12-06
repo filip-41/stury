@@ -18,7 +18,7 @@ held_depth :: #force_inline proc "contextless" (h: ^$H, regs: ^Regs, room: u64) 
 }
 
 // Doubles the level capacity of walk `w` and its hook (capped at `w.limit`), passing registers `hs` and byte offset
-// `at`. Ensures the hook holds at least `held + new_depth` levels: walks with a 1:1 level mapping pass `open - depth`,
+// `at`. Grows the hook to hold at least `held + new_depth` levels: walks with a 1:1 level mapping pass `open - depth`,
 // while walks with extra non-hook levels (such as CBOR tags) pass `open`. Moves `w.stack` to `w.allocator` only once
 // `want` exceeds `w.room`. Returns 0 on success, `WALK_TOO_DEEP` at `w.limit`, or `WALK_NO_MEMORY` on OOM.
 @(cold)
@@ -34,7 +34,7 @@ deepen :: #force_no_inline proc "contextless" (w: ^$W, hs: ^Regs, held: int, at:
 	return 0
 }
 
-// Ensures `w.hooks` can hold at least `want` open levels at offset `at` and refreshes `w.rooms` in case growing the
+// Grows `w.hooks` to hold at least `want` open levels at offset `at` and refreshes `w.rooms` in case growing the
 // level stack relocated a shared node buffer. Returns false on allocation failure.
 levels_need :: #force_inline proc "contextless" (w: ^$W, want: int, hs: ^Regs, at: u64) -> bool {
 	H :: intrinsics.type_elem_type(intrinsics.type_field_type(W, "hooks"))

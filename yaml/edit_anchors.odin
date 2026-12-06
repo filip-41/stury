@@ -7,9 +7,9 @@ import "stury:lib/ops/edit"
 
 // YAML edit anchor reorder, anchor unsharing, and merge-key (`<<`) mapping composer.
 
-// Group 2 Anchor Reorder (default-enabled): when reordering moves an alias `*a` before its anchor `&a`,
+// Anchor reorder: when reordering moves an alias `*a` before its anchor `&a`,
 // moves `&a` (with its anchored value) to the new first use and turns the old anchor site into `*a`.
-// Still refuses with `.Bad_Order` on shadowing conflicts (duplicate anchor names) or cyclic/nested conflicts.
+// Refuses with `.Bad_Order` on shadowing conflicts (duplicate anchor names) or cyclic/nested conflicts.
 @(private)
 plan_anchor_reorder :: proc(cx: ^Cx, c: u32, items: []Item, removed: []bool, order: []u32) -> Edit_Error {
 	doc := cx.doc
@@ -136,8 +136,8 @@ plan_anchor_reorder :: proc(cx: ^Cx, c: u32, items: []Item, removed: []bool, ord
 	return nil
 }
 
-// Group 3 Anchor Unsharing (`opts.reflow == true`): strips `&name` from `a`, moves `&name` + original value to
-// the first unedited surviving alias (so all other aliases retain their original value), and unfreezes `a`.
+// Anchor unsharing (`opts.reflow == true`): strips `&name` from `a`, moves `&name` and the original value to
+// the first unedited surviving alias (so other aliases keep their original value), and unfreezes `a`.
 @(private)
 unshare_anchor :: proc(cx: ^Cx, a: u32) -> Edit_Error {
 	if a in cx.unshared { return nil }
@@ -188,7 +188,6 @@ unshare_anchor :: proc(cx: ^Cx, a: u32) -> Edit_Error {
 		if ma.alias_lo < first_lo { first_lo, first_u, first_ma = ma.alias_lo, NIL, midx }
 	}
 
-	// Strip `&anch_name` from `root_a`.
 	strip_anchor_fact(cx, root_a, af) or_return
 
 	// Move original value (with `&anch_name` if >= 2 unedited aliases or raw alias writes exist) to first surviving alias.
@@ -297,9 +296,9 @@ place_merge_alias :: proc(cx: ^Cx, ma: Merge_Alias, t: []u8, sh: Text_Shape) -> 
 	return add_splice(cx, le, ma.alias_hi, b[:], tape.ROOT, false)
 }
 
-// Group 3 Merge-Key (`<<`) composer (`opts.reflow == true`):
+// Merge-key (`<<`) composer (`opts.reflow == true`):
 // - Modifying a merged member writes an explicit override key into the mapping (preserving `<<:`).
-// - Deleting/renaming a merged (or source-provided) member, reordering, or restyling expands `<<:` cleanly.
+// - Deleting/renaming a merged (or source-provided) member, reordering, or restyling expands `<<:`.
 @(private)
 apply_merge_mapping :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, stack: ^[dynamic]Handle) -> Edit_Error {
 	items := items_of(cx, c) or_return
@@ -384,7 +383,7 @@ apply_merge_mapping :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, stac
 			}
 			continue
 		}
-		// Explicit member: unfreeze (keeping nested anchors/aliases/merge-maps frozen) and edit in place!
+		// Explicit member: unfreeze (keeping nested anchors, aliases, and merge maps frozen) and edit in place.
 		cx.frozen[it.key] = .None
 		end := it.value + subtree_len(cx.doc, tape.Node_Index(it.value))
 		for j := it.value; j < end; {

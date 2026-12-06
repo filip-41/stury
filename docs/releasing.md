@@ -1,23 +1,23 @@
 # Releasing stury
 
-This runbook covers cutting a versioned release of `stury` across GitHub Releases, PyPI, and Homebrew.
+Steps to cut a versioned `stury` release on GitHub Releases, PyPI, and Homebrew.
 
 ## 1. Bump versions and changelog
 
 Update the version `X.Y.Z` in all canonical locations:
 
-1. `Makefile` — default `STURY_VERSION ?= X.Y.Z`.
-2. `cli/args.odin` — `#config(STURY_VERSION, "X.Y.Z")`.
-3. `capi/capi.odin` — `#config(STURY_VERSION, "X.Y.Z")`.
-4. `capi/stury.h` — `STURY_VERSION_MAJOR`, `STURY_VERSION_MINOR`, `STURY_VERSION_PATCH`, and `STURY_VERSION_STRING`.
-5. `capi/test/capi.odin`, `tools/capi_smoke/c_consumer_test.c`, and `tools/capi_smoke/test_pystury.py` — expected version assertions.
+1. `Makefile`: default `STURY_VERSION ?= X.Y.Z`.
+2. `cli/args.odin`: `#config(STURY_VERSION, "X.Y.Z")`.
+3. `capi/capi.odin`: `#config(STURY_VERSION, "X.Y.Z")`.
+4. `capi/stury.h`: `STURY_VERSION_MAJOR`, `STURY_VERSION_MINOR`, `STURY_VERSION_PATCH`, and `STURY_VERSION_STRING`.
+5. `capi/test/capi.odin`, `tools/capi_smoke/c_consumer_test.c`, and `tools/capi_smoke/test_pystury.py`: expected version assertions.
 6. `test/pyproject.toml`, `bench/pyproject.toml`, `tools/pyproject.toml` and their `uv.lock` files (`uv lock --project <dir>` if needed).
-7. `docs/stury.1` — `.TH STURY 1 "<YYYY-MM-DD>" "stury X.Y.Z" ...`.
-8. `CHANGELOG.md` — add a non-empty `## X.Y.Z` section (`.github/workflows/release.yml` extracts release notes from this heading and fails if it is missing or empty).
+7. `docs/capi.md` and `docs/stury.1`: `STURY_VERSION_STRING` / `stury_version(void)` and `.TH STURY 1 "<YYYY-MM-DD>" "stury X.Y.Z" ...`.
+8. `CHANGELOG.md`: add a non-empty `## X.Y.Z` section (`.github/workflows/release.yml` extracts release notes from this heading and fails if it is missing or empty).
 
 ## 2. Run local release checks
 
-Verify version consistency and run the local verification suite before merging to `main`:
+Check version consistency and run the local suite before merging to `main`:
 
 ```sh
 make release-check
@@ -75,7 +75,7 @@ Publishing the release triggers `.github/workflows/publish.yml`:
 
 ## 5. Post-release checks
 
-Once `publish.yml` finishes green:
+After `publish.yml` passes:
 
 - Confirm the new version appears on PyPI and `uvx stury --version` prints `stury-X.Y.Z`.
 - Confirm `brew upgrade stury && stury --version` prints `stury-X.Y.Z`.

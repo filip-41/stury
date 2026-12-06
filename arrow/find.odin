@@ -3,7 +3,7 @@ package arrow
 import "base:intrinsics"
 import "stury:lib/core/tape"
 
-// O(1) random-access zero-copy `find` over Apache Arrow IPC File & Stream buffers.
+// Random-access zero-copy `find` over Apache Arrow IPC File & Stream buffers.
 
 @(require_results)
 find :: proc(
@@ -157,7 +157,7 @@ field_name_equals :: proc "contextless" (fld: ^Field, name: string) -> bool {
 	return same_text(transmute([]u8)fld.name, t, transmute([]u8)name, o)
 }
 
-// Iterative zero-recursion descent into nested Arrow fields for `find` and `records_find`.
+// Iterative descent into nested Arrow fields.
 @(private, require_results)
 find_in_field :: proc "contextless" (
 	src: []u8,

@@ -4,9 +4,8 @@ import "base:runtime"
 import "core:strconv"
 import "stury:lib/core/tape"
 
-// Semantic analysis entry point for stateless SQL: table/CTE/LATERAL/UNNEST resolution,
-// USING desugaring, statement-level analysis, and execution-mode classification.
-// Expression resolution lives in `resolve_expr.odin`; GROUP BY & equi-join extraction live in `resolve_group.odin`.
+// Semantic analysis for stateless SQL: table, CTE, LATERAL, UNNEST, and USING resolution,
+// statement analysis, and execution-mode classification.
 
 @(private = "file")
 is_main_placeholder :: proc "contextless" (name: string) -> bool {
@@ -25,7 +24,7 @@ in_name_list :: proc "contextless" (list: []string, target: string) -> bool {
 
 @(private = "file")
 find_cte :: proc "contextless" (ctes: []Cte, name: string) -> int {
-	// Search newest-first so inner CTEs shadow outer CTEs cleanly.
+	// Search newest-first so inner CTEs shadow outer CTEs.
 	for i := len(ctes) - 1; i >= 0; i -= 1 {
 		if ascii_eq_fold(ctes[i].name, name) {
 			return i
@@ -191,7 +190,6 @@ build_outer_tables :: proc(
 	return out, nil
 }
 
-// Concatenates two `Table_Ref` slices cleanly in `alloc`.
 @(private = "file")
 concat_table_refs :: proc(a_list, b_list: []Table_Ref, alloc: runtime.Allocator) -> ([]Table_Ref, runtime.Allocator_Error) {
 	if len(a_list) == 0 {
@@ -325,7 +323,6 @@ analyze_stmt :: proc(a: ^Analyzer, stmt: ^Select_Stmt, visible_ctes: []Cte, oute
 		sub_ctes = combined
 	}
 
-	// Resolve FROM table.
 	resolve_table_ref(a, &stmt.from, sub_ctes, is_join = false)
 	if a.err.kind != .None {
 		return
@@ -352,7 +349,7 @@ analyze_stmt :: proc(a: ^Analyzer, stmt: ^Select_Stmt, visible_ctes: []Cte, oute
 		}
 	}
 
-	// Resolve JOIN tables in order (supporting correlated LATERAL & UNNEST referencing preceding tables!).
+	// Resolve JOIN tables in order (correlated LATERAL and UNNEST may reference preceding tables).
 	stmt.table_count = 1 + len(stmt.joins)
 	for &j, ji in stmt.joins {
 		resolve_table_ref(a, &j.table, sub_ctes, is_join = true)
@@ -380,7 +377,7 @@ analyze_stmt :: proc(a: ^Analyzer, stmt: ^Select_Stmt, visible_ctes: []Cte, oute
 				if m := match_table_qualifier(stmt, j.table.embed_src.name, ji + 1); m >= 0 {
 					j.table.embed_src_table = m
 				} else if ji + 1 == 1 {
-					// `JOIN LATERAL ~jq('.x', items)` — unqualified column `items` on table 0!
+					// `JOIN LATERAL ~jq('.x', items)`: unqualified column `items` on table 0.
 					j.table.embed_src_table = 0
 					new_path, perr := make([]tape.Step, 1 + len(j.table.embed_src.path), a.prog.allocator)
 					if perr != nil {

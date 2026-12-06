@@ -34,7 +34,6 @@ number_in_place :: #force_inline proc "contextless" (src: []u8, t: tape.Node) ->
 	return number_value(src, t)
 }
 
-// The number kind spelling for a token starting at `lo`.
 @(private)
 respell :: proc "contextless" (src: []u8, lo, hi: u64) -> u16 {
 	_ = hi
@@ -42,7 +41,6 @@ respell :: proc "contextless" (src: []u8, lo, hi: u64) -> u16 {
 	return NUMBER_FLOAT if b == 0xca || b == 0xcb else NUMBER_INT
 }
 
-// Decodes a MessagePack integer token span into a `spell.Number`.
 @(private)
 integer_value :: #force_inline proc "contextless" (span: []u8) -> spell.Number #no_bounds_check {
 	b := span[0]
@@ -74,7 +72,6 @@ integer_value :: #force_inline proc "contextless" (span: []u8) -> spell.Number #
 	return {0, .Int}
 }
 
-// Decodes the binary64 bit pattern of a `float32` (`0xca`, 5 bytes) or `float64` (`0xcb`, 9 bytes).
 @(private)
 float_bits :: #force_inline proc "contextless" (span: []u8) -> u64 #no_bounds_check {
 	if len(span) == 5 {

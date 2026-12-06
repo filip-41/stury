@@ -9,9 +9,8 @@ import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:lib/schema/rules"
 
-// Sound-first static filter-against-schema checker shared by `jq` and RFC 9535 `jsonpath`,
+// Sound-first static filter-against-schema checker for `jq`, `jsonpath`, and `sql`,
 // over both JSON Schema and SQL DDL (`rules.Description`).
-// Zero `core:os`, zero `context.temp_allocator`, zero global mutable state, WASM-clean.
 
 Filter_Lang :: enum u8 {
 	Jq,
@@ -74,7 +73,7 @@ filter_check_result_destroy :: proc(res: ^Filter_Check_Result) {
 	res^ = {}
 }
 
-// Formats a human-readable diagnostic message for `e`, owned by `allocator`.
+// Diagnostic message for `e`, owned by `allocator`.
 @(require_results)
 check_filter_error_message :: proc(e: Filter_Error, allocator := context.allocator) -> (msg: string, err: runtime.Allocator_Error) {
 	sb := strings.builder_make(0, 96, allocator) or_return

@@ -9,7 +9,7 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/model"
 import "stury:stury"
 
-// ---- Schema / Syntax Validation (`check`) ----
+// Schema and syntax validation (`check`) for `stury serve`.
 
 @(private)
 handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) {

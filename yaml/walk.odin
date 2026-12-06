@@ -6,7 +6,7 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
 // Streaming YAML 1.2 walk driving `hook.Protocol` hooks (`Rooms`, `Levels`, `Skips`, `Keeps`, `Budget.{depth, steps,
-// expansion, memory}`) cleanly in a single pass with explicit heap parser stacks.
+// expansion, memory}`) in a single pass with heap parser stacks.
 
 @(private)
 Walk_Hook :: struct($H: typeid, $LAX: bool, $C: hook.Capabilities) {
@@ -148,8 +148,8 @@ validate_stream_from :: proc "contextless" (src: []u8, lo, steps: u64, $S: Spec,
 	return u64(len(src)), nil, false
 }
 
-// Checks whether one YAML document starting at `lo` in `src[:to]` is completely sealed before `to` (ended by an
-// explicit `...\n` line or a following `---` + whitespace/break marker strictly inside `< to`).
+// Checks whether one YAML document starting at `lo` in `src[:to]` is sealed before `to` (ended by an
+// explicit `...\n` line or a following `---` + whitespace/break marker before `to`).
 @(private)
 probe_sealed_doc :: proc(
 	src: []u8,

@@ -6,8 +6,7 @@ import "stury:lib/core/docbuf"
 import "stury:lib/core/tape"
 
 // Byte-level splice engine: sorts and applies non-overlapping replacements and move-blocks
-// iteratively (zero recursion), recording exact `Splice_Record` and `rewritten` output ranges.
-// Shared format-agnostic composer primitives live in `composer_helpers.odin`.
+// iteratively, recording exact `Splice_Record` and `rewritten` output ranges.
 
 Splice_Flag :: enum u8 {
 	Subtree_Only,
@@ -195,7 +194,7 @@ lower_bound_splice_lo :: proc "contextless" (inner: []Splice, lo: u64) -> int {
 	return a
 }
 
-// Iterative move-splice applicator (explicit heap stack, zero native recursion).
+// Iterative move-splice applicator (explicit heap stack).
 // Boundary ownership invariant: a zero-length inner insertion at `m.hi` belongs to another non-written
 // move starting at `m.hi` if one exists anywhere in `f.moves` (`k != cur_idx`), preventing duplicate
 // emission when adjacent moves are reordered in reverse.
@@ -384,7 +383,7 @@ apply_move_splices :: proc(src: []u8, splices: []Splice, allocator: runtime.Allo
 			continue
 		}
 
-		// Absorb only splices strictly starting inside `[s.lo, s.hi)` so sibling insertions at `s.hi` stay outside.
+		// Absorb only splices starting inside `[s.lo, s.hi)` so sibling insertions at `s.hi` stay outside.
 		j := f.i
 		for j < len(f.splices) && f.splices[j].lo < s.hi {
 			if f.splices[j].hi > s.hi {

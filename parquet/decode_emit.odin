@@ -5,8 +5,7 @@ import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
-// Parquet logical scalar formatters (`emit_int32_node`, `emit_int64_node`, `emit_byte_array_node`,
-// `emit_flba_node`) and budget-checked slab append helpers.
+// Parquet logical scalar formatters and budget-checked slab append helpers.
 
 @(private)
 Buf_Span :: struct {

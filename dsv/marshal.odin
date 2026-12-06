@@ -12,8 +12,8 @@ import "stury:lib/ops/write"
 
 // Typed writes: an Odin value written as a delimited text by the plan a typed read of its type is made by, so the names,
 // enums and `-` of the tags are the ones a read takes and `unmarshal` returns the value. Flat struct tables stream
-// directly into `write.Out` through `Flat_Spec` + `Cell_Tables` (`marshal_flat.odin`); dynamic, nullable, or
-// heterogeneous shapes fall back to `Table_Writer`.
+// directly into `write.Out` through `Flat_Spec` + `Cell_Tables`; dynamic, nullable, or heterogeneous shapes fall back
+// to `Table_Writer`.
 
 // Writes `value`, of a type the plan takes, as a delimited text of `spec` under `opts` in a buffer from `allocator` that the
 // caller owns. `plan` is the plan of `T` that `plan_make` made, which a call that writes many values of one type makes
@@ -270,7 +270,7 @@ build_flat_spec :: proc(T: typeid, value: rawptr, plan: ^Plan, opts: Write_Optio
 		return false, nil
 	}
 	if plan != nil {
-		// Copy the plan's resolved/renamed header names so `Plan_Options.rename` and escaped tags match identically.
+		// Copy the plan's resolved header names so `Plan_Options.rename` and escaped tags match.
 		Name_Ctx :: struct {
 			cols:  []Col_Desc,
 			done:  bool,

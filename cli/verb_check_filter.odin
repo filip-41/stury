@@ -8,7 +8,7 @@ import "stury:jq"
 import "stury:lib/schema/schema"
 import "stury:stury"
 
-// ---- `stury check --filter` ----
+// Static filter checking (`stury check --filter`).
 
 @(private)
 run_check_filter :: proc(

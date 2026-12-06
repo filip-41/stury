@@ -7,8 +7,8 @@ import "stury:lib/core/tape"
 import "stury:lib/ops/css"
 import "stury:lib/query"
 
-// `query.Embed_Provider` adapter for `~css(...)` cross-language invocation over XML/HTML documents.
-// Lives in `engine/` (Layer 5) so `jq/`, `sql/`, and `jsonpath/` stay decoupled from markup hooks.
+// `query.Embed_Provider` adapter for `~css(...)` over XML/HTML documents.
+// Lives in `engine/` so query frontends stay decoupled from markup hooks.
 
 css_embed_provider :: proc "contextless" () -> query.Embed_Provider {
 	return {

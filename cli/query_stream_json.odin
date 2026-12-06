@@ -524,7 +524,7 @@ js_read_string :: proc(js: ^Json_Streamer) -> (err_msg: string, at_eof: bool) {
 			continue
 		}
 		if c >= 0x80 {
-			// Strictly validate UTF-8 sequences (matching the non-stream JSON reader).
+			// Validate UTF-8 sequences (matching the non-stream JSON reader).
 			need := 0
 			switch {
 			case c >= 0xC2 && c <= 0xDF: need = 1

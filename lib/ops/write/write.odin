@@ -232,13 +232,13 @@ to_sink :: proc(sink: io.Writer, doc: ^tape.Document, spec: u8, opts: Options, a
 	return
 }
 
-// Like `to_buffer`, without grouping `.Group` documents — for markup targets (XML, HTML) that preserve sibling order natively.
+// Like `to_buffer`, without grouping `.Group` documents (for markup targets like XML and HTML that preserve sibling order).
 @(require_results)
 to_buffer_raw :: proc(doc: ^tape.Document, spec: u8, opts: Options, allocator: runtime.Allocator, write_out: Write_Out) -> (text: []u8, dropped: tape.Facts, err: Error) {
 	return run_out({}, doc, spec, opts, allocator, write_out)
 }
 
-// Like `to_sink`, without grouping `.Group` documents — for markup targets (XML, HTML) that preserve sibling order natively.
+// Like `to_sink`, without grouping `.Group` documents (for markup targets like XML and HTML that preserve sibling order).
 @(require_results)
 to_sink_raw :: proc(sink: io.Writer, doc: ^tape.Document, spec: u8, opts: Options, allocator: runtime.Allocator, write_out: Write_Out) -> (dropped: tape.Facts, err: Error) {
 	if sink.procedure == nil {

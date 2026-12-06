@@ -3,7 +3,7 @@ package sheet
 import "stury:lib/core/tape"
 
 // OpenDocument Spreadsheet (`.ods`) cell attribute decoding, value parsing,
-// space-repeat expansion, and row/column repeat-bomb-safe flushing.
+// space-repeat expansion, and bounded row/column repeat flushing.
 
 @(private)
 Ods_Value_Type :: enum u8 {

@@ -122,7 +122,7 @@ grow_bitmap_bytes :: proc(buf: ^[dynamic]u8, need: int, row_hint: int) -> runtim
 }
 
 // Lazily initializes `cb.validity` on the first null at `idx` (marking `0 ..< idx` valid and `idx` null),
-// or ensures byte `idx >> 3` exists (zeroed) for subsequent nulls.
+// or grows it so byte `idx >> 3` exists (zeroed) for subsequent nulls.
 @(private)
 validity_mark_null :: proc(cb: ^Col_Builder, idx: int) -> runtime.Allocator_Error {
 	byte_idx := idx >> 3

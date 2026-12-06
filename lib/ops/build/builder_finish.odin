@@ -7,7 +7,7 @@ import "stury:lib/core/docbuf"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
-// Cold allocation, growth, budget backoff, and finalization helpers for `Builder` and `build`.
+// Allocation, growth, budget backoff, and finalization for `Builder`.
 
 // The unused bytes up to which a document keeps its room whole rather than move its nodes to an exact block.
 @(private = "file")

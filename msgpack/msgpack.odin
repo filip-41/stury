@@ -109,9 +109,8 @@ reads :: proc "contextless" (spec: Spec) -> ^tape.Reads {
 	return tape.format_reads(Spec, ID, validate, build, find, scan, Records, records_open, records_validate, records_find, records_scan) if spec <= max(Spec) else nil
 }
 
-// Returns `(head, tail)` authored bytes around scalar token `t`'s payload.
-// Never reads `src` (`hold.odin` calls `bounds(nil, t)`). General `ext` (`STR_EXT` has bits 11..13 = 0) and
-// Timestamp (`is_timestamp`) return `(0, 0)` because their `ext` head is already held as a `.Tag_Number` fact.
+// Authored `(head, tail)` bytes around scalar token `t`'s payload. Never reads `src` (callers may pass `nil`).
+// General `ext` (`STR_EXT` has bits 11..13 = 0) and Timestamp (`is_timestamp`) return `(0, 0)` because their `ext` head is held as a `.Tag_Number` fact.
 @(private = "file")
 bounds :: proc "contextless" (src: []u8, t: tape.Token) -> (head, tail: u8) {
 	_ = src
@@ -121,7 +120,7 @@ bounds :: proc "contextless" (src: []u8, t: tape.Token) -> (head, tail: u8) {
 	return head_of_spelling(t.spelling), 0
 }
 
-// Returns the byte offset just past container node `at` of `doc`, or false when `at` is non-root in a `.Held` document.
+// Byte offset just past container node `at` of `doc`, or false when `at` is non-root in a `.Held` document.
 @(private = "file")
 close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u64, bool) #no_bounds_check {
 	if at == tape.ROOT {

@@ -1,5 +1,4 @@
 // Deep cloning, grafting, and shallow table cloning for `rules.Description`.
-// Zero recursion, zero `core:os`, zero `context.temp_allocator`, WASM-clean, OOM-safe.
 package rules
 
 import "base:runtime"

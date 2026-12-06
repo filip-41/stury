@@ -5,7 +5,7 @@ import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
-// Auxiliary source loading, demand narrowing, and hash-index extraction helpers for `join.odin`.
+// Auxiliary source loading, demand narrowing, and hash-index extraction helpers.
 
 @(private)
 destroy_aux_binding :: proc(b: ^Aux_Binding) {

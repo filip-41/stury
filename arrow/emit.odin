@@ -108,8 +108,8 @@ format_temporal_decimal_cell :: proc "contextless" (
 	return fl, fok
 }
 
-// Formats temporal/decimal buffers in-place into Arrow Utf8-style `(offsets, text)` buffers inside `slab`,
-// replacing `bd.bufs[buf_lo + 1]` so `scalar_node_for_cell` reads formatted strings/decimals in O(1) without allocating!
+// Formats temporal/decimal buffers into `(offsets, text)` tables in `slab` and replaces
+// `bd.bufs[buf_lo + 1]` so `scalar_node_for_cell` reads them in O(1).
 @(private, require_results)
 format_field_into_slab :: proc(
 	slab: ^[dynamic]u8,
@@ -194,10 +194,6 @@ format_field_into_slab :: proc(
 	}
 	return nil
 }
-
-// ============================================================================
-// Scalar / Nested Tape Node Emission
-// ============================================================================
 
 @(private, require_results)
 scalar_node_for_cell :: #force_inline proc "contextless" (

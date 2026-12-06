@@ -109,7 +109,7 @@ write_rows_of_text :: #force_inline proc(out: ^write.Out, w: ^write.Tree, l: ^La
 
 @(private = "file")
 write_as :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Document, $T: Spec, opts: Write_Options, allocator: runtime.Allocator) -> (tape.Facts, write.Error) {
-	// NDJSON lines cannot hold raw line breaks, so comments are dropped cleanly under `.Lines`.
+	// NDJSON lines cannot hold raw line breaks, so comments are dropped under `.Lines`.
 	holds := tape.Facts{} if opts.framing == .Lines else FORMATS[T].facts
 	// Bypass `write.Tree` stack zeroing when a strict whole JSON document routes to `write_dense`.
 	if doc.present & holds == {} && doc.ext == nil && len(doc.nodes) > 0 && doc.nodes[0].role == .Value {

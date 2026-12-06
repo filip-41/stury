@@ -18,7 +18,6 @@ import "stury:lib/ops/typed"
 // is an `Object` and an array an `Array`, each with its `tape.CONTAINER_STYLE`. A string's or quoted key's span leaves
 // its quotes out, a date-time is a `String` of its text whose spelling names its type, a number a `Number` of its text,
 // and a comment a `Plain` fact of its span from its `#`.
-// The main emission loops (`emit_builder`, `run`, `enter`, `nested`, `skip_whole`, `keep_in`) live in `walk_run.odin`.
 
 // An open container of a walk: its node, the member it gave last, `NIL` before its first, and where the value of that
 // member ends, the container's own offset before its first, and `max(u64)` once a member passed unread left the end

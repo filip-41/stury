@@ -6,7 +6,7 @@ import "core:io"
 import "core:strings"
 import "stury:engine"
 
-// ---- Output Serializers ----
+// CI report output serializers.
 
 @(private = "file", rodata)
 CI_LEVEL_NAMES := [CI_Level]string{

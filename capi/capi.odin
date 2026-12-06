@@ -373,9 +373,7 @@ err_from_tape :: proc(a: ^Arena, e: tape.Error, src: []u8, fmt_handle: ^tape.For
 	return err_static(.Syntax, "read error")
 }
 
-// =========================================================================
-// Version
-// =========================================================================
+// ---- Version
 
 @(export)
 stury_version :: proc "c" () -> cstring {
@@ -387,9 +385,7 @@ stury_abi_version :: proc "c" () -> u32 {
 	return STURY_ABI_VERSION
 }
 
-// =========================================================================
-// Arena lifecycle
-// =========================================================================
+// ---- Arena lifecycle
 
 @(export)
 stury_arena_new :: proc "c" () -> ^Arena {
@@ -424,9 +420,7 @@ stury_arena_free :: proc "c" (a: ^Arena) {
 	free(a, backing)
 }
 
-// =========================================================================
-// Format lookup, detection, and capabilities
-// =========================================================================
+// ---- Format lookup, detection, and capabilities
 
 @(export)
 stury_format_by_name :: proc "c" (name: [^]u8, n: c.size_t) -> u32 {

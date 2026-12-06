@@ -9,7 +9,7 @@ import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 import "stury:lib/query"
 
-// Leaf and subtree value serialization (compact JSON, raw, DSV cells) for `exec_direct.odin`.
+// Leaf and subtree value serialization (compact JSON, raw, DSV cells) for direct projection.
 
 @(private)
 Dsv_Cell_Flag :: enum u8 {

@@ -9,7 +9,7 @@ import "stury:lib/ops/write"
 // Canonical shortest-form MessagePack wire encoders shared across document writing, marshaling,
 // model dumping, overlay editing, and the streaming token writer.
 
-// Encodes `i64` in canonical shortest MessagePack encoding into `p` (at least 9 bytes) and returns bytes written.
+// Requires >= 9 writable bytes at `p`.
 @(private)
 encode_i64 :: #force_inline proc "contextless" (p: [^]u8, v: i64) -> int #no_bounds_check {
 	if v >= 0 {
@@ -38,7 +38,7 @@ encode_i64 :: #force_inline proc "contextless" (p: [^]u8, v: i64) -> int #no_bou
 	}
 }
 
-// Encodes `u64` in canonical shortest MessagePack encoding into `p` (at least 9 bytes) and returns bytes written.
+// Requires >= 9 writable bytes at `p`.
 @(private)
 encode_u64 :: #force_inline proc "contextless" (p: [^]u8, v: u64) -> int #no_bounds_check {
 	switch {
@@ -63,7 +63,7 @@ encode_u64 :: #force_inline proc "contextless" (p: [^]u8, v: u64) -> int #no_bou
 	}
 }
 
-// Encodes IEEE binary64 bits in canonical shortest float32 (`0xca`) or float64 (`0xcb`) into `p` (at least 9 bytes).
+// Writes binary64 bits as shortest float32 (`0xca`) or float64 (`0xcb`). Requires >= 9 writable bytes at `p`.
 @(private)
 encode_float_bits :: #force_inline proc "contextless" (p: [^]u8, bits: u64) -> int #no_bounds_check {
 	s := f32(transmute(f64)bits)

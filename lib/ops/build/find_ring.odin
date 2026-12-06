@@ -4,7 +4,7 @@ import "base:runtime"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
-// Cold negative-index / from-end `Slice` ring buffer, element replay, and streaming hold helpers for `Finder`.
+// Negative-index and from-end `Slice` ring buffer, element replay, and streaming holds for `Finder`.
 
 // Returns the lowest offset of a span the finder holds that may still be its answer, or `max(u64)` for none. The spans
 // are the answer whose `End` is to come, the element whose span a ring keeps at its `End`, the spans written to its

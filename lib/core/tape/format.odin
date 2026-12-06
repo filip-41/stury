@@ -154,14 +154,14 @@ Xml_Options :: struct {
 //   `true`/`True`/`TRUE`/`false`/`False`/`FALSE` -> `.True`/`.False`; decimal, `+`-prefixed, leading-zero,
 //   `.5`/`5.`, `0o` octal, `0x` hex, `.inf`/`.nan` -> `.Number`; everything else -> `.String`).
 // - `.Json` (YAML 1.2 §10.2 practical JSON Schema): only lowercase `null`, lowercase `true`/`false`, and strict
-//   RFC 8259 JSON numbers (`-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?` — no leading `+`, no leading zeros,
+//   RFC 8259 JSON numbers (`-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`; no leading `+`, no leading zeros,
 //   no `0x`/`0o`, no `.inf`/`.nan`, no `.5` or `5.`) resolve to non-string scalars; `~`, `Null`, `NULL`, `True`,
 //   `False`, `0x10`, `0o10`, `+1`, `.5`, `.inf`, `.nan`, empty plain scalars, and any other plain scalar stay
-//   `.String`. Explicit `!!null`, `!!bool`, `!!int`, and `!!float` tags validate strictly against JSON Schema
+//   `.String`. Explicit `!!null`, `!!bool`, `!!int`, and `!!float` tags validate against JSON Schema
 //   lexical rules.
 // - `.Failsafe` (YAML 1.2 §10.1 Failsafe Schema): every untagged scalar (including `null`, `~`, `true`, `false`,
 //   numbers, and empty plain scalars) resolves to `.String`; explicit `!!str` is accepted and non-failsafe tags
-//   are kept as generic tags with `.String` values (zero implicit coercion).
+//   are kept as generic tags with `.String` values (no implicit coercion).
 // - `.Yaml_1_1` (YAML 1.1 compatibility mode): adds `y`/`Y`/`yes`/`Yes`/`YES`/`on`/`On`/`ON` and
 //   `n`/`N`/`no`/`No`/`NO`/`off`/`Off`/`OFF` plain booleans, legacy `0[0-7_]+` octal (leaving `08`/`09` strings),
 //   `0b[0-1_]+` binary, numeric underscores (`1_000_000`, `0x1_F`, `1_234.56`), calendar/ISO timestamps as `.Dates`

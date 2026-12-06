@@ -7,8 +7,7 @@ import "core:simd"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 
-// Fast short, probed, and single/multi-block ASCII/escaped string scanners.
-// Multi-block UTF-8 validation (`string_span`) and exact byte fallback (`string_exact`) live in `strings_long.odin`.
+// Short, probed, and single/multi-block ASCII and escaped string scanners.
 
 @(private)
 V :: #simd[16]u8
@@ -178,8 +177,8 @@ PROBE_MAX :: 32
 
 // One past the closing quote of the key at `p` when it closes within `PROBE_MAX` bytes as printable ASCII
 // (`ok == true`). Otherwise `escaped` and `stop` match `string_short`. Reads byte by byte on 16-byte tiers (where a
-// vector mask waits on reduction), and uses a single 32-byte AVX2 probe on amd64 `.V3` (eliminating length-dependent
-// branch mispredictions and shrinking `st_key_v3` / `st_member_run_v3` for x86's 32 KB L1I).
+// vector mask waits on reduction), and uses a 32-byte AVX2 probe on amd64 `.V3` to avoid length-dependent branch
+// mispredictions and keep `st_key_v3` and `st_member_run_v3` compact.
 @(private, require_results)
 string_probe :: #force_inline proc "contextless" ($T: kernel.Tier, p, end: [^]u8) -> (q, stop: [^]u8, ok, escaped: bool) #no_bounds_check {
 	when ODIN_ARCH == .amd64 && T != STATE_TIER {

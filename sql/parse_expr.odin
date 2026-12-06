@@ -303,8 +303,8 @@ parse_unary :: proc(p: ^Parser) -> ^Expr {
 		if p.err.kind != .None {
 			return nil
 		}
-		// Fold unary sign directly into numeric literal constants so `WHERE x > -5` exposes a constant literal for hints,
-		// and `-9223372036854775808` folds cleanly to exact `min(i64)`.
+		// Fold unary sign into numeric literal constants so `WHERE x > -5` exposes a constant literal for hints,
+		// and `-9223372036854775808` folds to exact `min(i64)`.
 		if rhs != nil && rhs.kind == .Literal {
 			if op == .Pos && (rhs.literal.kind == .Int || rhs.literal.kind == .Double || rhs.lit_num_raw != "") {
 				return rhs
@@ -380,7 +380,7 @@ parse_cast_type :: proc(p: ^Parser) -> (Cast_Type, bool) {
 	case ascii_eq_fold(raw, "FLOAT"), ascii_eq_fold(raw, "DOUBLE"), ascii_eq_fold(raw, "REAL"), ascii_eq_fold(raw, "NUMERIC"), ascii_eq_fold(raw, "DECIMAL"):
 		return .Float, true
 	case ascii_eq_fold(raw, "TEXT"), ascii_eq_fold(raw, "VARCHAR"), ascii_eq_fold(raw, "CHAR"), ascii_eq_fold(raw, "STRING"):
-		// Consume optional VARCHAR(N) length specifier gracefully.
+		// Skip optional VARCHAR(N) length specifier.
 		if p.cur.kind == .LParen {
 			p_advance(p)
 			if p.cur.kind == .Int {

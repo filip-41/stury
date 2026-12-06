@@ -329,9 +329,7 @@ rebind_allocators :: proc(v: rawptr, ti: ^runtime.Type_Info, from, to: runtime.A
 	_, _ = values(.Rebind, v, v, ti, from, context.allocator, to)
 }
 
-// ---------------------------------------------------------------------------
-// Shared RTTI scalar/container readers and sorted map entry collector
-// ---------------------------------------------------------------------------
+// Shared RTTI scalar/container readers and sorted map entry collector.
 
 @(private)
 list_span :: proc "contextless" (tn: ^Type_Node, ptr: rawptr) -> (uintptr, int) {

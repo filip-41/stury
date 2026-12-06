@@ -230,7 +230,7 @@ step_comparable :: proc(p: ^Parser, f: ^Parse_Frame) {
 	}
 }
 
-// ---- Function Call Parsing & RFC 9535 §2.4 Type Checking ----
+// ---- Function calls and RFC 9535 §2.4 type checking
 
 @(private = "file")
 Func_Sig :: struct {

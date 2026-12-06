@@ -8,7 +8,7 @@ import ops_build "stury:lib/ops/build"
 // Top-level readers for XLSX and ODS (`detect`, `validate`, `build`, `scan`, `find`)
 // and workbook constraint validation + footprint estimation.
 
-// Inspects a ZIP payload's entries to distinguish `.xlsx` vs `.ods` without false-positiving arbitrary ZIPs.
+// Inspects a ZIP archive's entries to distinguish `.xlsx` from `.ods`.
 @(require_results)
 detect :: proc(src: []u8, allocator := context.allocator) -> (spec: Spec, ok: bool) {
 	if len(src) < 22 || src[0] != 'P' || src[1] != 'K' || src[2] != 0x03 || src[3] != 0x04 {
@@ -217,7 +217,7 @@ validate_workbook_constraints :: proc(
 		return 0, 0, tape.Exceeded{at = 0, kind = .Depth}
 	}
 
-	// Enforce duplicate-key refusal identically in `validate` and `build`.
+	// Reject duplicate sheet names and header keys when `opts.dups == .Refuse`.
 	if opts.dups == .Refuse {
 		steps := u64(0)
 		step_limit := opts.budget.steps
@@ -243,7 +243,7 @@ validate_workbook_constraints :: proc(
 		}
 	}
 
-	// Verify node-count and slab memory budgets match `build` identically.
+	// Check node-count and slab memory budgets.
 	total_nodes, total_slab = estimate_document_footprint(wb, sopts)
 	max_nodes := u64(opts.budget.nodes) if opts.budget.nodes != 0 else u64(tape.NO_NODE) - 1
 	if total_nodes > max_nodes || total_nodes > u64(max(int)) / size_of(tape.Node) {
@@ -260,7 +260,7 @@ validate_workbook_constraints :: proc(
 	return total_nodes, total_slab, nil
 }
 
-// Validates an XLSX or ODS archive with full parity against `build`.
+// Validates an XLSX or ODS archive without allocating a `tape.Document`.
 @(require_results)
 validate :: proc(src: []u8, spec := Spec.Xlsx, opts := Options{}, allocator := context.allocator) -> tape.Error {
 	if spec > max(Spec) { return tape.Bad_Option{"spec"} }
@@ -294,7 +294,7 @@ build :: proc(src: []u8, spec := Spec.Xlsx, opts := Options{}, allocator := cont
 	return build_from_workbook(&wb, f, opts, allocator)
 }
 
-// Demand-driven scan returning a `tape.Document` with `Partial` answers and full Goal 1 validation parity.
+// Demand-driven scan returning a `tape.Document` with `Partial` answers.
 @(require_results)
 scan :: proc(
 	src: []u8,

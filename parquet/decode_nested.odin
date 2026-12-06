@@ -4,8 +4,7 @@ import "base:runtime"
 import "stury:lib/base/zstd"
 import "stury:lib/core/tape"
 
-// Dremel nested RowGroup leaf decoding, iterative row assembly (Struct / List / Map / Repeated,
-// zero native recursion), and nested object duplicate-key validation.
+// Dremel nested RowGroup leaf decoding, iterative row assembly, and nested duplicate-key validation.
 
 @(private)
 Leaf_Stream :: struct {
@@ -96,7 +95,7 @@ decode_nested_row_group_leaves :: proc(
 			return nil, tape.Exceeded{at = 0, kind = .Memory}
 		}
 		nv := int(nv_i64)
-		// Guard against absurd num_values claims relative to budget (and safe default cap when budget.memory == 0).
+		// Guard against oversized `num_values` relative to budget (and default cap when `budget.memory == 0`).
 		if budget.nodes > 0 && u64(nv) > u64(budget.nodes) {
 			return nil, tape.Exceeded{at = 0, kind = .Nodes}
 		}
@@ -152,7 +151,6 @@ decode_nested_row_group_leaves :: proc(
 	return out_streams, nil
 }
 
-// Verifies every decoded leaf stream was fully consumed at the end of a RowGroup.
 @(private, require_results)
 verify_streams_consumed :: proc "contextless" (streams: []Leaf_Stream) -> tape.Error {
 	for &ls in streams {
@@ -196,7 +194,7 @@ advance_subtree_null :: proc "contextless" (streams: []Leaf_Stream, leaf_lo, lea
 
 // Emits a single top-level row object from `streams` into `nodes` / `counts`, advancing leaf cursors by one row.
 // When `pruned` is true, only the top-level columns listed in `kept_indices` are emitted.
-// Iterative state machine (stack-local up to 64 levels, spills to `nodes.allocator` above; zero native recursion).
+// Iterative state machine (stack-local up to 64 levels, spills to `nodes.allocator` above).
 @(private, require_results)
 emit_nested_row :: proc(
 	tree: ^Schema_Tree,
@@ -211,7 +209,7 @@ emit_nested_row :: proc(
 	kept_indices: []int = nil,
 	pruned := false,
 ) -> tape.Error {
-	// Every decoded repeated leaf MUST begin a top-level record with repetition level 0.
+	// Every decoded repeated leaf must begin a top-level record with repetition level 0.
 	for &ls in streams {
 		if ls.vals != nil {
 			if ls.cursor >= len(ls.vals) {

@@ -8,7 +8,6 @@ import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 
 // Section-tree composer core for TOML 1.0 and TOML 1.1: orchestration, value/fact splicing, and shared helpers.
-// Inline containers and header scanning live in `edit_inline.odin`; table/AoT structural deltas live in `edit_table.odin`.
 
 @(private)
 Toml_Section :: struct {

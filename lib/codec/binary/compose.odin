@@ -11,7 +11,7 @@ import "stury:lib/ops/edit"
 // Preserves untouched sub-item byte spans verbatim when target compatibility allows it, delegates modified
 // or upgraded subtrees to format callbacks, supports container/leaf tags, sorts modified maps when
 // `.Sorted_Maps` is set, validates reorder permutations, handles `.Base_Ref` containers, and uses an
-// explicit heap stack (zero native recursion; iterative container emission lives in `compose_emit.odin`).
+// explicit heap stack instead of native recursion.
 
 Compose_Flag :: enum u8 {
 	Same_Family,      // `ov.base.format` belongs to the target binary format family
@@ -30,7 +30,7 @@ Compose_Spec :: struct {
 	// Optional: returns original container head byte length at `src[at]` for head-shrink detection.
 	// When nil, `head_changed` is conservatively treated as true.
 	head_len:       proc "contextless" (src: []u8, at: u64) -> u64,
-	// Optional: reports whether the container at `src[at]` uses indefinite-length framing (nil if unsupported).
+	// Optional: whether the container at `src[at]` uses indefinite-length framing (nil if unsupported).
 	is_indefinite:  proc "contextless" (src: []u8, at: u64) -> bool,
 	// Optional: writes an indefinite-length container open marker (required when `is_indefinite != nil`).
 	put_indefinite: proc(data: rawptr, is_obj: bool, out: ^[dynamic]u8) -> edit.Error,

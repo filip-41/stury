@@ -3,8 +3,7 @@ package yaml
 import "base:intrinsics"
 import "stury:lib/ops/write"
 
-// Shared direct-buffer YAML emitter state and scalar/container/indentation helpers used by `yaml/marshal.odin`
-// and `yaml/model.odin`.
+// Direct-buffer YAML emitter state and scalar, container, and indentation helpers.
 
 @(private = "file")
 YAML_INLINE_STR_MAX :: 192
@@ -60,7 +59,7 @@ fast_yaml_init :: #force_inline proc "contextless" (fy: ^Fast_Yaml, opts: Write_
 }
 
 // Inline single-pass emitter for short ASCII single-line YAML strings (`<= YAML_INLINE_STR_MAX` B, no `'`).
-// Matches `shape_of` identically for both values and keys in `FLOW` or block mode.
+// Matches `shape_of` for both values and keys in `FLOW` or block mode.
 @(private)
 yaml_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string, $FLOW: bool) -> int #no_bounds_check {
 	n := len(s)
@@ -378,7 +377,7 @@ fast_put_string_sync :: #force_no_inline proc(
 		return write.fast_resync_fail(&fy.fast)
 	}
 	if fy.on_stack {
-		// Spill conservatively whenever the encoded scalar or block indentation could exceed the stack buffer.
+		// Spill whenever the encoded scalar or block indentation could exceed the stack buffer.
 		if shape == .Literal || shape == .Folded || len(s) > 512 || 6 * len(s) + 32 + slop > fy.out.size - fy.out.cursor {
 			if !write.fast_spill_to_heap(&fy.fast, max(len(s) + 64 + slop, write.ROOM_MAX)) {
 				sc := fy.oom_scratch

@@ -4,8 +4,8 @@ import "base:intrinsics"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
-// Hint 3: `.Conditional_Whole` scans only predicate demand first, building/emitting the whole
-// record/document only when the predicate matches.
+// `.Conditional_Whole`: scans only predicate demand first, building and emitting the whole
+// record or document only when the predicate matches.
 @(private)
 exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec_Options, start_pos: u64 = 0) -> Exec_Result {
 	if plan == nil {

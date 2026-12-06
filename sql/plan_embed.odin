@@ -56,8 +56,8 @@ collect_scalar_embed_demand :: proc(ds: ^Demand_Set, tmap: ^Table_Need_Map, e: ^
 	}
 	ep := &ds.prog.embeds[e.embed_idx]
 	// For `.Exists_Embed` (`EXISTS(~...)`) or `~... IS [NOT] NULL` (`grain == .Exists`),
-	// pass `Partial [{steps = nil, grain = .Exists}]` (NEVER `.None`!) so `~jq('.', payload) IS NOT NULL`
-	// still demands `payload` with `.Exists` grain instead of dropping it!
+	// pass `Partial [{steps = nil, grain = .Exists}]` (not `.None`) so `~jq('.', payload) IS NOT NULL`
+	// still demands `payload` with `.Exists` grain instead of dropping it.
 	exists_path := [1]query.Demand_Path{{steps = nil, grain = .Exists}}
 	out_need := query.Source_Demand{mode = .Whole, reason = .Identity}
 	if e.kind == .Exists_Embed || grain == .Exists {
@@ -210,7 +210,7 @@ flush_table_embed_demand :: proc(
 		query.destroy_plan(&inner_plan)
 	}
 
-	// Correlated `JOIN LATERAL ~<lang>('...', alias[.path])` feeds back into preceding slot `tbl.embed_src_table`!
+	// Correlated `JOIN LATERAL ~<lang>('...', alias[.path])` feeds back into preceding slot `tbl.embed_src_table`.
 	if tbl.is_lateral && tbl.embed_src_table >= 0 && tmap != nil && tbl.embed_src_table < len(tmap.slots) {
 		target_prefix := tbl.embed_src.path if tbl.embed_src != nil else nil
 		target_sc := &tmap.slots[tbl.embed_src_table]
@@ -267,8 +267,8 @@ flush_table_embed_demand :: proc(
 	}
 	record_embed_summary(ds, ep, .Table, target_label, &inner_plan)
 
-	// Inherit Hint 1 `Per_Element_Split` for top-level `FROM ~jq('.items[]')` / `FROM ~jsonpath('$.orders[*]')`
-	// ONLY when there is no 1-column wrapping alias and the inner split is pure (`has_each == true`, no post-filter).
+	// Inherit `Per_Element_Split` for top-level `FROM ~jq('.items[]')` / `FROM ~jsonpath('$.orders[*]')`
+	// only when there is no 1-column wrapping alias and the inner split is pure (`has_each == true`, no post-filter).
 	if stmt == ds.prog.stmt && slot_idx == 0 && is_main_src && len(target_prefix) == 0 && len(tbl.col_aliases) == 0 &&
 	   inner_plan.hints.split.kind == .Stream && inner_plan.hints.split.has_each {
 		sp := inner_plan.hints.split
@@ -284,7 +284,7 @@ flush_table_embed_demand :: proc(
 	}
 }
 
-// Helper for `sql.embed_provider().compose_plan`: builds a demand-narrowed plan for `prog`.
+// Builds a demand-narrowed plan for `sql.embed_provider().compose_plan`.
 @(private)
 compose_sql_plan :: proc(prog: ^Program, out_need: query.Source_Demand, allocator: runtime.Allocator) -> (plan: query.Plan, ok: bool) {
 	if prog == nil || prog.stmt == nil {

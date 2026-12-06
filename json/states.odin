@@ -10,8 +10,7 @@ import "stury:lib/ops/build"
 // cursor `p`, `end` one past the text, `d` the depth shifted left once with the open container's kind in bit 0 (1 for
 // an object), `ind` the predicted indent (in `Walk.ind` on AMD64 via zero-sized `Indent_Arg`, live register elsewhere),
 // `w` the rest of the walk, `s0`, `s1` and `s2` the hook's registers, `m` the open object's gap slot, dormant or past
-// the table where it matches no gaps (members.odin), and `$T` the kernel tier. Post-value, string, gap, skip/keep, and
-// cold states live in `states_after.odin`, `states_string.odin`, `states_gap.odin`, `states_skip.odin`, and `states_cold.odin`.
+// the table where it matches no gaps, and `$T` the kernel tier.
 
 // The state at the start of a value, past white space.
 @(private, enable_target_feature = STATE_FEATURES)
@@ -384,7 +383,7 @@ past_key :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), key: t
 }
 
 // The state at an array's first element when it is an array, which reads the run of open brackets.
-// Caller guarantees `d & 1 == 0` (enclosing container is an array), so `level(0, m)` records an array level.
+// Requires `d & 1 == 0` (enclosing container is an array), so `level(0, m)` records an array level.
 @(private, enable_target_feature = STATE_FEATURES)
 st_open_run :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}

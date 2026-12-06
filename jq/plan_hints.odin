@@ -6,7 +6,7 @@ import "core:slice"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
-// Plan Hints extraction: per-element splits, projection templates, and conditional predicates.
+// Plan hints: per-element splits, projection templates, and conditional predicates.
 
 @(private)
 extract_hints :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, materialize: bool, allocator: runtime.Allocator) {

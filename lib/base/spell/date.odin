@@ -525,7 +525,7 @@ digits2 :: #force_inline proc "contextless" (a, b: u8) -> (int, bool) {
 }
 
 // Days since 1970-01-01 in the proleptic Gregorian calendar (Howard Hinnant's `days_from_civil`), shifted by +400
-// years so `year` in `0..=9999` stays strictly positive for unsigned division.
+// years so `year` in `0..=9999` stays positive for unsigned division.
 @(require_results)
 days_from_civil :: #force_inline proc "contextless" (year, month, day: int) -> i64 {
 	y := u32(year) + (399 if month <= 2 else 400)
@@ -538,7 +538,7 @@ days_from_civil :: #force_inline proc "contextless" (year, month, day: int) -> i
 }
 
 // Proleptic Gregorian `(year, month, day)` from `days0` days since `0000-01-01` (Howard Hinnant's `civil_from_days`,
-// shifted by +400 years so `year` in `0..=9999` stays strictly positive for unsigned division).
+// shifted by +400 years so `year` in `0..=9999` stays positive for unsigned division).
 @(require_results)
 civil_from_days0 :: #force_inline proc "contextless" (days0: u32) -> (year, month, day: u32) {
 	z := days0 + 146037

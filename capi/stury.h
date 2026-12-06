@@ -1,5 +1,5 @@
 /*
- * stury.h — C99/C11 ABI for the stury multi-format data engine.
+ * stury.h: C99/C11 ABI for the stury multi-format data engine.
  *
  * Ownership and threading contract:
  * - Zero global mutable state. Every operation is thread-safe when operating on
@@ -46,21 +46,21 @@ extern "C" {
 #define STURY_VERSION_PATCH  0
 #define STURY_VERSION_STRING "0.3.0"
 
-/* Sentinel values matching stury's tape constants. */
+/* Sentinel values. */
 #define STURY_NO_BYTE UINT64_MAX
 #define STURY_ROOT    ((uint32_t)0)
 #define STURY_NO_NODE UINT32_MAX
 
 /* Opaque handles. */
 typedef struct stury_arena    stury_arena_t;    /* Caller-owned dynamic arena */
-typedef struct stury_doc      stury_doc_t;      /* Concrete tape.Document (freed by stury_doc_free) */
+typedef struct stury_doc      stury_doc_t;      /* Parsed document (freed by stury_doc_free) */
 typedef struct stury_overlay  stury_overlay_t;  /* Sparse format-preserving edit overlay */
 typedef struct stury_schema   stury_schema_t;   /* Compiled JSON Schema 2020-12 plan */
 typedef struct stury_jq       stury_jq_t;       /* Compiled jq program */
 typedef struct stury_jsonpath stury_jsonpath_t; /* Compiled RFC 9535 JSONPath program */
 typedef struct stury_sql      stury_sql_t;      /* Compiled stateless SQL program */
 
-/* Format + specification identifier (stable ABI constants mapped explicitly to engine.Format_Id). */
+/* Format and specification identifier. */
 typedef uint32_t stury_format_t;
 enum {
     STURY_FORMAT_JSON               = 0,
@@ -90,7 +90,7 @@ enum {
     STURY_FORMAT_UNKNOWN            = 255
 };
 
-/* Format capability bitmask (stable ABI bits mapped explicitly from tape.Caps). */
+/* Format capability bitmask. */
 typedef uint32_t stury_caps_t;
 enum {
     STURY_CAP_REWALK       = 1u << 0,
@@ -101,7 +101,7 @@ enum {
     STURY_CAP_FOLD_CSS     = 1u << 5
 };
 
-/* Document/format fact bitmask (stable ABI bits mapped explicitly from tape.Facts). */
+/* Document/format fact bitmask. */
 typedef uint32_t stury_facts_t;
 enum {
     STURY_FACT_COMMENT          = 1u << 0,

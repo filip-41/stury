@@ -133,7 +133,6 @@ index_bytes_loop :: #force_inline proc "contextless" (haystack, needle: []u8, $B
 	}
 }
 
-// Returns true if the `n` bytes at `a` and `b` are equal (`n >= 0`).
 @(private = "file", require_results)
 bytes_equal :: #force_inline proc "contextless" (a, b: [^]u8, n: int) -> bool {
 	k := 0

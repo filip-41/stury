@@ -6,10 +6,10 @@ import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 
 // Incremental streaming reads for HTML5 texts arriving in windows (`Options.pieces != nil`).
-// Incoming windows feed chunks incrementally into the HTML5 tokenizer and tree builder at safe UTF-8,
+// Incoming windows feed chunks into the tokenizer and tree builder at safe UTF-8,
 // entity, and markup boundaries. `validate` reclaims finalized subtrees via `Validate_State`, detaches
 // open-stack metadata, and advances `p.keep` past consumed raw bytes so both raw window retention and
-// tree memory stay O(depth) while preserving exact HTML5 parity.
+// tree memory stay O(depth).
 
 @(private = "file")
 Piece :: struct {

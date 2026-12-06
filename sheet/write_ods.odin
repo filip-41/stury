@@ -46,7 +46,7 @@ write_ods_zip :: proc(
 	zip_writer_init(&zw, out, allocator)
 	defer zip_writer_destroy(&zw)
 
-	// 1. `mimetype` MUST be the first entry, STORED uncompressed (ODF 1.2 §3.3).
+	// 1. `mimetype` must be the first entry, stored uncompressed (ODF 1.2 §3.3).
 	zip_writer_add(&zw, "mimetype", transmute([]u8)string(ODS_MIMETYPE), false) or_return
 
 	// 2. `META-INF/manifest.xml`

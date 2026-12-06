@@ -12,7 +12,7 @@ import "stury:lib/schema/schema"
 import "stury:lib/schema/xsd"
 import "stury:stury"
 
-// ---- Compile & Cache Acquisition ----
+// Compile and cache acquisition for `stury serve`.
 
 @(private = "file")
 build_jq_opts_key :: proc(var_names: []string, allow_files: bool, root_dir: string, alloc: runtime.Allocator) -> string {

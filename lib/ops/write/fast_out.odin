@@ -8,7 +8,7 @@ import "stury:lib/core/tape"
 
 // Shared direct-buffer output state and inline scalar/growth helpers used by format direct marshalers
 // and model dumpers. Hot cursor/error/scalar primitives are `#force_inline`; growth, stack-spill, and
-// resync paths are `@(cold)` so zero hot-path instructions are added.
+// resync paths are `@(cold)` to keep hot paths small.
 
 // Direct-buffer output wrapper over `Out` with an OOM scratch fallback and optional stack-first storage.
 // Formats that need extra per-writer fields embed `using fast: write.Fast_Out`.
@@ -133,7 +133,7 @@ fast_sync_cursor :: #force_inline proc "contextless" (f: ^Fast_Out, buf, p: [^]u
 	}
 }
 
-// Reports whether `f.out` has recorded a sticky allocator or sink I/O error.
+// Whether `f.out` has recorded a sticky allocator or sink I/O error.
 @(require_results)
 fast_has_err :: #force_inline proc "contextless" (f: ^Fast_Out) -> bool {
 	return f.out.err != nil
@@ -181,7 +181,7 @@ fast_ensure_heap :: #force_inline proc(f: ^Fast_Out, need: int) -> bool #no_boun
 	return fast_spill_to_heap(f, max(need, ROOM_MAX))
 }
 
-// Syncs `p`, ensures at least `need` writable bytes (spilling stack storage if active), and returns refreshed `(buf, p, limit)`.
+// Syncs `p`, reserves at least `need` writable bytes (spilling stack storage if active), and returns refreshed `(buf, p, limit)`.
 // On sticky error or OOM returns `(oom_scratch, oom_scratch, oom_scratch)`.
 @(cold, require_results)
 fast_grow :: #force_no_inline proc(f: ^Fast_Out, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {

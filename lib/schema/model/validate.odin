@@ -112,7 +112,7 @@ walk_stopped :: #force_inline proc "contextless" (w: ^Walk_State) -> bool {
 	return w.oom || w.write_err != nil || w.budget.exceeded.kind != .None || ((w.mode == .Emit || w.sink == nil) && w.first.kind != .None)
 }
 
-// Shared after-validator runner used by both `validate.odin` and `load.odin`.
+// Shared after-validator runner used by validation and document loading.
 @(private)
 run_after_validators :: proc(
 	afters: []Validator, named: []Named_Validator_Ref, val_ptr: rawptr, ti: ^runtime.Type_Info, si: ^Struct_Info,

@@ -407,8 +407,6 @@ place_value :: proc(cx: ^Cx, b: ^[dynamic]u8, v: u32, t: []u8, sh: Text_Shape) -
 	return from, false, true, nil
 }
 
-// ---------- Container Delta Composer (Block & Flow) ----------
-
 @(private)
 anchor_name_of :: proc "contextless" (doc: ^tape.Document, node: u32) -> (name: string, fact: tape.Fact, ok: bool) {
 	for f in tape.facts_of(doc, tape.Node_Index(node)) {
@@ -498,7 +496,3 @@ emit_anchor_as_alias :: proc(cx: ^Cx, a: u32, name: string) -> Edit_Error {
 	}
 	return add_splice(cx, old_lo, old_hi, b[:], tape.Node_Index(a), false)
 }
-
-// Group 2 Anchor Reorder (default-enabled): when reordering moves an alias `*a` before its anchor `&a`,
-// moves `&a` (with its anchored value) to the new first use and turns the old anchor site into `*a`.
-// Still refuses with `.Bad_Order` on shadowing conflicts (duplicate anchor names) or cyclic/nested conflicts.

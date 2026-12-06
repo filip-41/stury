@@ -7,12 +7,11 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
 // Reads the statements of a text into a `Table_Tree`: keys, headers, comments, and statement framing.
-// Scalar and inline container value parsing lives in `parse_value.odin`.
 
 @(private)
 Open_Container :: struct {
 	id:        u32,
-	side_used: int, // `t.indexed + t.owned_len` when opened, for safe `$VALIDATE` subtree reclaim
+	side_used: int, // `t.indexed + t.owned_len` when opened, for `$VALIDATE` subtree reclaim
 }
 
 @(private)
@@ -201,7 +200,7 @@ root_heads_of_blank_line :: #force_no_inline proc(p: ^Parser) #no_bounds_check {
 	}
 }
 
-// Judges (and under `CONSUME_NL`, consumes) the end of a statement: fast-paths immediate `\n` without calling `blanks`.
+// Judges (and under `CONSUME_NL`, consumes) the end of a statement.
 @(private = "file")
 end_of_line :: #force_inline proc(p: ^Parser, $VALIDATE, $CONSUME_NL: bool) -> bool #no_bounds_check {
 	src := p.src
@@ -422,7 +421,6 @@ key_value :: proc(p: ^Parser, $VALIDATE: bool) -> bool #no_bounds_check {
 		equals(p) or_return
 		slot = add_member(p, p.cur, VALIDATE) or_return
 	}
-	// Inline scalar value fast path: call `value_tree` ONLY for `[` or `{`.
 	src := p.src
 	lo := p.pos
 	if intrinsics.expect(lo < len(src), true) {

@@ -163,7 +163,7 @@ lex_fast_brackets :: #force_inline proc "contextless" (f: ^Lex_Fast, opens, clos
 }
 
 // Populates `p.opens[:min(p.n, SEAM_OPENS)]` by scanning `[from:to]` from `(in_carry, odd)`.
-// Invariant: `from` lies at or before the last position in the stretch where depth reached its minimum `low`.
+// `from` must lie at or before the last position in the stretch where depth reached its minimum `low`.
 @(private = "file")
 lex_fill_opens :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, from, to: int, in_carry, odd: u64, p: ^Lex_Profile) {
 	when ODIN_ARCH == .amd64 {

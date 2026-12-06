@@ -8,7 +8,7 @@ import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 import "stury:lib/schema/model"
 
-// Loads `src`, an HTML5 text of `spec`, into `out` according to compiled model `m` with full
+// Loads `src`, an HTML5 text of `spec`, into `out` according to compiled model `m` with
 // markup `.Group` repeated-element grouping, attributes, `#text`, and model validation.
 @(require_results)
 load :: #force_inline proc(

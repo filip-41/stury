@@ -27,7 +27,7 @@ mailbox_valid :: proc "contextless" (s: string, idn: bool) -> bool {
 		i := 1
 		for ; i < len(s) && s[i] != '"'; i += 1 {
 			if s[i] == '\\' {
-				// RFC 5321 §4.1.2 / RFC 6531 §3.3: `quoted-pairSMTP` is strictly ASCII `0x20..=0x7E`.
+				// RFC 5321 §4.1.2 / RFC 6531 §3.3: `quoted-pairSMTP` is ASCII `0x20..=0x7E`.
 				i += 1
 				if i >= len(s) || s[i] < 0x20 || s[i] >= 0x7F { return false }
 			} else if !(s[i] >= 0x20 && s[i] < 0x7F || idn && s[i] >= 0x80) {
@@ -57,7 +57,7 @@ mailbox_valid :: proc "contextless" (s: string, idn: bool) -> bool {
 	return domain_valid(domain, idn)
 }
 
-// Fast byte-level validator for pure-ASCII non-`xn--` hostnames (zero rune decoding or `[63]rune` buffer).
+// Fast byte-level validator for pure-ASCII non-`xn--` hostnames (no rune decoding or `[63]rune` buffer).
 // Returns `(valid, handled)`; when `handled == false`, caller falls back to full IDNA/Punycode `domain_pass`.
 @(private = "file", require_results)
 domain_ascii_fast :: proc "contextless" (s: string, idn: bool) -> (valid, handled: bool) {

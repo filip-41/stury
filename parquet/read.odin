@@ -5,9 +5,7 @@ import "stury:lib/base/zstd"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 
-// Apache Parquet top-level readers: `validate`, serial `build` (flat & nested),
-// and `alloc_flat_counts`. Parallel RowGroup workers live in `parallel_flat.odin`
-// and `parallel_nested.odin`; zero-copy `find` lives in `find.odin`.
+// Apache Parquet top-level `validate` and serial `build`.
 
 // Validates a Parquet buffer (`validate`) without allocating a `tape.Document`.
 @(require_results)
@@ -152,10 +150,7 @@ alloc_flat_counts :: proc(nrows, ncols: int, allocator: runtime.Allocator) -> (c
 	return counts, nil
 }
 
-// ============================================================================
-// Full Build (`parquet.build`) -> `tape.Document` (Flat Serial, Flat Parallel, Nested)
-// ============================================================================
-
+// Builds a `tape.Document` from a Parquet buffer.
 @(require_results)
 build :: proc(src: []u8, spec := Spec.Parquet, opts := Options{}, allocator := context.allocator) -> (doc: tape.Document, err: tape.Error) {
 	if spec > max(Spec) { return {}, tape.Bad_Option{"spec"} }

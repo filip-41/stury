@@ -253,7 +253,7 @@ SMALL_POOL_CHUNKS :: 6
 @(private = "file")
 VALIDATE_CHUNKS_PER_THREAD :: 12
 
-// Maximum byte chunks per parallel record batch call (stack-allocated, zero heap planning).
+// Maximum byte chunks per parallel record batch call (stack-allocated).
 MAX_RECORD_CHUNKS :: 128
 
 // Returns how many chunks to split an `n`-byte input into across `runner`'s threads (< 2 stays single-threaded).

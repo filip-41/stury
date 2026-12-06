@@ -1,5 +1,4 @@
 // Iterative deep cloning and destruction for `rules.Value`.
-// Zero recursion, zero `core:os`, zero `context.temp_allocator`, WASM-clean, OOM-safe.
 package rules
 
 import "base:runtime"

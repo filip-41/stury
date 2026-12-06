@@ -18,7 +18,7 @@ Emit_Frame :: struct {
 	is_obj: bool,
 }
 
-// Replays a built `tape.Document` subtree into `text_hook` iteratively (zero native recursion).
+// Replays a built `tape.Document` subtree into `text_hook` iteratively.
 emit_doc_subtree :: proc(
 	doc: ^tape.Document,
 	at: tape.Node_Index,

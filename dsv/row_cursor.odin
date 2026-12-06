@@ -122,8 +122,8 @@ when !kernel.NO_SIMD {
 		}
 	}
 
-	// Loads up to 64 bytes at `p` (`p < end`) into `cur`, computing structural separator mask, ASCII tracking, and
-	// optional control/`"`/`\` detection. Invariant: `0 <= p < end <= len(src)`.
+	// Loads up to 64 bytes at `p` (`0 <= p < end <= len(src)`) into `cur`, computing separator mask, ASCII tracking,
+	// and optional control/`"`/`\` detection.
 	@(private = "file")
 	row_cur_load :: #force_inline proc "contextless" (
 		cur: ^Row_Cursor,
@@ -171,8 +171,8 @@ when !kernel.NO_SIMD {
 	}
 }
 
-// Out-of-line RFC 4180 quoted CSV cell scanner so `kernel.index_byte`'s NEON loop does not spill registers in
-// `scan_row_as`'s unquoted fast loop. Invariant: `0 <= quote_at < end <= len(src)` and `src[quote_at] == '"'`.
+// Out-of-line RFC 4180 quoted CSV cell scanner (`src[quote_at] == '"'`) so `kernel.index_byte`'s NEON loop
+// does not spill registers in `scan_row_as`'s unquoted fast loop.
 @(private = "file", cold)
 scan_quoted_csv_cell :: #force_no_inline proc "contextless" (
 	src: []u8, quote_at, end: int, delim: u8,
@@ -216,8 +216,7 @@ scan_quoted_csv_cell :: #force_no_inline proc "contextless" (
 	return {}, 0, 0, false, false
 }
 
-// Compile-time specialized row scan for spec `S` and optional `CHECK_PLAIN` tracking.
-// Invariant: `0 <= pos^ <= end <= len(src)`; `width > 0` dominates all `cells[col]` stores.
+// Compile-time specialized row scan for spec `S` and optional `CHECK_PLAIN` tracking (`0 <= pos^ <= end <= len(src)`).
 @(private)
 scan_row_as :: #force_inline proc "contextless" (
 	cur: ^Row_Cursor,

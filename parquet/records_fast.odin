@@ -153,7 +153,7 @@ records_scan_flat_fast :: proc(
 		return 0
 	}
 
-	// Build ONE shared `tape.Partial` template in `balloc` for all rows in this batch (all offsets are schema-constant).
+	// Build one shared `tape.Partial` template in `balloc` for all rows in this batch (offsets are schema-constant).
 	n_paths := len(demand.paths)
 	partial_tmpl, pberr := tape.partial_block(n_paths, total_answers, 0, missing_picks, missing_name_bytes, dups, balloc)
 	if pberr != nil {

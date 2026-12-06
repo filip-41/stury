@@ -71,7 +71,7 @@ take_first_row :: proc(h: ^query.Heap, arr: query.Value) -> (elem: query.Value, 
 	return v, true
 }
 
-// ---- Streaming Stdin Pipe/Delimited Fast Path ----
+// ---- Streaming stdin pipe/delimited fast path
 
 @(private)
 explain_and_pin_serial_records :: proc(

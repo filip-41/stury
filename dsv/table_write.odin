@@ -94,8 +94,7 @@ when size_of(int) == 8 {
 	#assert(size_of(Header) == 32)
 }
 
-// Advances `w.fact` forward through `w.facts` past node `at`, dropping skipped facts of kinds in `w.holds`, and
-// returns the slice of facts belonging to `at`. Invariant: `0 <= w.fact <= len(w.facts)`.
+// Advances `w.fact` past node `at`, dropping skipped facts of kinds in `w.holds`, and returns the facts on `at`.
 @(private = "file")
 row_facts :: #force_inline proc "contextless" (w: ^write.Tree, at: tape.Node_Index) -> []tape.Fact #no_bounds_check {
 	lo := write.node_facts(w, at)

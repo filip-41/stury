@@ -157,9 +157,7 @@ checker_step_xml :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Re
 	return on_value_xml(h, s, t)
 }
 
-// ============================================================================
-// Key handling (`on_key`)
-// ============================================================================
+// Key handling (`on_key`).
 
 @(private)
 on_key_named :: #force_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token, f: ^Frame, owner: ^Record, m: ^Meta, idx: i32, key_str: string) -> (hook.Regs, hook.Action) #no_bounds_check {
@@ -320,9 +318,7 @@ after_value :: #force_inline proc "contextless" (h: ^Checker, s: hook.Regs) -> h
 	return {s.a, s.b + size_of(Record), s.c} if .Step in r.flags else s
 }
 
-// ============================================================================
-// Hot value, container open, and container close (`on_value`, `open_container`, `on_end`)
-// ============================================================================
+// Hot value, container open, and container close (`on_value`, `open_container`, `on_end`).
 
 @(private)
 on_value :: proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) #no_bounds_check {

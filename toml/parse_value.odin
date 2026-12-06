@@ -158,7 +158,6 @@ scan_scalar_into :: #force_inline proc(p: ^Parser, id: u32, c: u8, $VALIDATE, $W
 	return fault(p, lo, .Bad_Char, .Expected_Value)
 }
 
-// Opens an array (`[`) or inline table (`{`) on node `id` and pushes it onto `p.stack`.
 @(private = "file")
 open_inline_container :: #force_inline proc(p: ^Parser, id: u32, c: u8, $VALIDATE: bool) -> bool #no_bounds_check {
 	lo := p.pos
@@ -181,7 +180,7 @@ open_inline_container :: #force_inline proc(p: ^Parser, id: u32, c: u8, $VALIDAT
 	return true
 }
 
-// Reads the value of node `id` and the arrays and inline tables in it. Inlines `next_member` and comma skipping.
+// Reads the value of node `id` and the arrays and inline tables in it.
 @(private)
 value_tree :: #force_no_inline proc(p: ^Parser, id: u32, $VALIDATE: bool) -> bool #no_bounds_check {
 	src := p.src
@@ -207,7 +206,6 @@ value_tree :: #force_no_inline proc(p: ^Parser, id: u32, $VALIDATE: bool) -> boo
 		if opened {
 			top := p.stack[len(p.stack) - 1].id
 			array := p.tree.nodes[top].meta.kind == .Array
-			// Fast skip whitespace/newlines before first element.
 			blanks(p, array || p.v11, VALIDATE) or_return
 			if p.pos >= len(src) {
 				return fault(p, len(src), .Truncated, .Expected_Close)
@@ -255,7 +253,6 @@ value_tree :: #force_no_inline proc(p: ^Parser, id: u32, $VALIDATE: bool) -> boo
 			}
 			top := p.stack[len(p.stack) - 1].id
 			array := p.tree.nodes[top].meta.kind == .Array
-			// Fast path: immediate `,` or `]`/`}` skips `blanks`.
 			if p.pos < len(src) {
 				c0 := src[p.pos]
 				if c0 != ',' && c0 != ']' && c0 != '}' {
@@ -274,7 +271,6 @@ value_tree :: #force_no_inline proc(p: ^Parser, id: u32, $VALIDATE: bool) -> boo
 				return fault(p, p.pos, .Bad_Char, .Expected_Comma)
 			}
 			p.pos += 1
-			// Skip single space after `,` directly when next byte starts a value/key.
 			if p.pos < len(src) && src[p.pos] == ' ' {
 				p.pos += 1
 			}

@@ -78,7 +78,7 @@ cbor_int_head :: #force_inline proc "contextless" (sp: [^]u8, n: u32) -> (major:
 	}
 }
 
-// Writes one scalar node `n` at `j` into register-cached `(buf, p, limit)` (caller guarantees `uintptr(p) <= uintptr(limit)`).
+// Writes one scalar node `n` at `j` into register-cached `(buf, p, limit)`. Requires `uintptr(p) <= uintptr(limit)`.
 @(private)
 write_plain_scalar :: #force_inline proc(
 	out: ^write.Out, doc: ^tape.Document, src: [^]u8, src_len: u64, j: tape.Node_Index, n: tape.Node,

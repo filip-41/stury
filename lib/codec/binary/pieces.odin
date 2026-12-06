@@ -6,7 +6,7 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 
-// Shared streaming piece-window state and frame save/load helpers for binary formats (CBOR and MessagePack).
+// Streaming piece-window state and frame save/load for binary formats.
 
 // Where a binary walk of a text in pieces resumes: at byte `i`, `d` levels deep with innermost frame `top`,
 // and `passing` true when skipping the value of a skipped key.

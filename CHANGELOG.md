@@ -4,22 +4,22 @@
 
 ### Library & Architecture
 
-- Unified tape representation (`stury:lib/core/tape`): every format builds one concrete, non-generic `Document`,
-  sharing uniform readers, demand-driven partial scans (`find` and `scan`), sparse format-preserving edit overlays
+- Single tape representation (`stury:lib/core/tape`): every format builds one concrete, non-generic `Document` that
+  shares readers, demand-driven partial scans (`find` and `scan`), sparse byte-preserving edit overlays
   (`stury:lib/ops/edit`), structural and fact diffs (`stury:lib/ops/diff`), CSS selection (`stury:lib/ops/css`), and
   streaming typed `unmarshal`/`marshal` (`stury:lib/ops/typed`).
-- Unified `stury:stury` facade and `stury:engine` format registry for dynamic dispatch across formats, path and content
-  auto-detection, and streaming cross-format conversion (`stury.format`, `stury.write`, `stury.commit`). Direct format
-  packages (`stury:json`, `stury:dsv`, `stury:toml`, `stury:yaml`, `stury:xml`, `stury:html`, `stury:cbor`,
-  `stury:msgpack`) remain individually dead-strippable.
-- Expanded `stury:stury` facade surface: versioned model migrations (`Migration_Plan`, `migrate_document`,
-  `versioned_load_document`, `check_schema_compat`), declarative named schema validators (`x-stury-validators`,
+- `stury:stury` facade and `stury:engine` format registry for dynamic dispatch across formats, path and content
+  detection, and streaming cross-format conversion (`stury.format`, `stury.write`, `stury.commit`). Per-format packages
+  (`stury:json`, `stury:dsv`, `stury:toml`, `stury:yaml`, `stury:xml`, `stury:html`, `stury:cbor`, `stury:msgpack`)
+  stay individually dead-strippable.
+- Additional `stury:stury` entry points: versioned model migrations (`Migration_Plan`, `migrate_document`,
+  `versioned_load_document`, `check_schema_compat`), named schema validators (`x-stury-validators`,
   `Validator_Registry`), RFC 6902 JSON Patch (`patch_apply`) and RFC 7396 JSON Merge Patch (`merge_patch_apply`,
   `merge_patch_diff`), SQL DDL `Table_Meta` extraction (`schema_compile_ddl_with_meta`), overlay `rename_member` and
   `reconcile_edit_document`, query routing `explain` and plan pins, cooperative jq cancellation
   (`Jq_Run_Options.cancel`), and multi-source joins (`load_aux_sources`, `execute_with_sources`, `hash_join`).
-- Exact integer number model past 2^53: integers preserve exact precision in arithmetic while retaining verbatim input
-  number spellings across formats (non-integer decimals use IEEE 754 `f64`).
+- Exact integers past 2^53: integer arithmetic stays exact while preserving verbatim input number spellings across
+  formats (non-integer decimals use IEEE 754 `f64`).
 - New `stury:msgpack` package for MessagePack (`msgpack` and `msgpack:compact`), with concatenated record streams,
   demand-driven scans, typed `unmarshal`/`marshal`, streaming schema checks, and byte-preserving edits.
 - New query packages `stury:jq`, `stury:jsonpath` (RFC 9535 JSONPath with normalized paths and filter expressions), and
@@ -27,15 +27,15 @@
 - New `stury:lib/schema/ddl` compiler (`stury.schema_compile_ddl`) turning SQL `CREATE TABLE` definitions into compiled
   schema plans, alongside `stury:lib/schema/{rules,check,model,schema}`.
 - New `stury:render` package for aligned plain-text tables and GitHub-Flavored Markdown tables.
-- Zero-global-state C99/C11/C++11 ABI (`capi/stury.h`, `libstury`): 32-symbol versioned SONAME / `install_name` export
-  surface (`stury_*` only), caller-owned arenas, resource budgets, multi-format validation, build, write, conversion,
-  JSON Schema checks, RFC 6901 overlay edits (including `/a/-` array append), and callback-based jq and JSONPath
-  evaluation, verified from C, C++, Python `ctypes`, and Clang ASan.
-- Freestanding `wasm32` (SIMD128 and tail-call) support across core, format, query, and schema packages, with zero
-  global mutable state, zero `core:os`, zero `core:mem/virtual`, and zero `context.temp_allocator`.
-- Uniform resource budgets (`tape.Budget`: depth, nodes, memory, steps, and entity/alias expansion) enforced across
-  walks, builds, queries, and schema checks.
-- Package reorganization: core primitives move under `stury:lib/base/{kernel,spell,regex}`,
+- C99/C11/C++11 ABI (`capi/stury.h`, `libstury`) with no global mutable state: 32-symbol versioned SONAME /
+  `install_name` export surface (`stury_*` only), caller-owned arenas, resource budgets, multi-format validation,
+  build, write, conversion, JSON Schema checks, RFC 6901 overlay edits (including `/a/-` array append), and
+  callback-based jq and JSONPath evaluation, tested from C, C++, Python `ctypes`, and Clang ASan.
+- Freestanding `wasm32` (SIMD128 and tail-call) support across core, format, query, and schema packages, with no global
+  mutable state, no `core:os`, no `core:mem/virtual`, and no `context.temp_allocator`.
+- Resource budgets (`tape.Budget`: depth, nodes, memory, steps, and entity/alias expansion) enforced across walks,
+  builds, queries, and schema checks.
+- Package reorganization: core packages move under `stury:lib/base/{kernel,spell,regex}`,
   `stury:lib/core/{tape,hook}`, `stury:lib/ops/{build,write,edit,diff,css,typed}`, `stury:lib/query`, and
   `stury:lib/schema/{rules,check,model,schema,ddl}`.
 
@@ -67,7 +67,7 @@
   MessagePack.
 - Parallel multi-threaded execution for DSV, NDJSON, JSONC, XML, and CBOR/MessagePack pipelines, and 1.5 ms `--version`
   startup (warmed).
-- Note: the v1 AVX-512 VBMI2 `vpcompressb` compact-write path introduced in 0.2.0 is not included in 0.3.0.
+- The v1 AVX-512 VBMI2 `vpcompressb` compact-write path from 0.2.0 is not included in 0.3.0.
 
 ## 0.2.1 (2026-11-18)
 

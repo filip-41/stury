@@ -279,7 +279,7 @@ rooms_grow :: #force_inline proc "contextless" (h: ^$H, s: ^Regs, at: u64) -> bo
 }
 
 // Descriptor for `.Keeps`: when a hook returns `.Keep` or `.Keep_Stubs`, the walk switches to inner hook `Inner`
-// (obtained via `Of`) using `Whole` or `Stubs` respectively, then delivers the closing `.End` back to the outer hook.
+// (obtained via `Of`) using `Whole` or `Stubs`, then delivers the closing `.End` back to the outer hook.
 Keeps :: struct($Inner: typeid, $Of: proc "contextless" (h: rawptr) -> rawptr, $Whole, $Stubs: proc "contextless" (h: rawptr, s: Regs, t: tape.Token) -> (Regs, Action)) {}
 
 // Delivers token `t` to a `.Keeps` hook's inner hook, dispatching to `Stubs` when `STUBS` is true and `Whole` otherwise.

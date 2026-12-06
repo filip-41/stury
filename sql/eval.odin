@@ -3,12 +3,7 @@ package sql
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
-// Relational SQL evaluator core over `query.Heap` and `query.Value`:
-// - Public entry points (`eval`, `eval_where`, `Run` lifecycle, parallel capability queries).
-// - Streaming execution & projection live in `eval_stream.odin`;
-// - Materialized CTE/aux/subquery/embed execution lives in `eval_table.odin`;
-// - Top-K heap, DISTINCT, and ORDER BY live in `eval_order.odin`;
-// - Partial-document pipeline detachment lives in `eval_detach.odin`.
+// Relational SQL evaluator over `query.Heap` and `query.Value`.
 
 Eval_Options :: struct {
 	budget:          tape.Budget,
@@ -59,8 +54,8 @@ eval :: proc(
 	return fin_end
 }
 
-// Evaluates ONLY `prog.stmt.where_expr` against a partial or whole row `row`.
-// Used by `engine`'s Hint 3 (`.Conditional_Whole` `pred_eval`) callback.
+// Evaluates only `prog.stmt.where_expr` against a partial or whole row `row`.
+// Used by `engine`'s `.Conditional_Whole` predicate callback.
 eval_where :: proc(
 	prog: ^Program,
 	h: ^query.Heap,
@@ -91,7 +86,7 @@ eval_where :: proc(
 	return tb == .True, .Done
 }
 
-// ---- Reusable Streaming / Pipeline Runner ----
+// ---- Streaming / pipeline runner
 
 Run :: struct {
 	prog:                    ^Program,
@@ -302,7 +297,7 @@ run_merge_groups :: proc(dst, src: ^Run) -> Run_End {
 	return end
 }
 
-// Clears accumulated `Group_Table` and transient counters on `run` so a pooled worker can be reused cleanly.
+// Clears accumulated `Group_Table` and transient counters on `run` so a pooled worker can be reused.
 run_reset_groups :: proc(run: ^Run) {
 	if run == nil || run.h == nil {
 		return

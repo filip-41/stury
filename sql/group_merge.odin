@@ -4,8 +4,7 @@ import "base:runtime"
 import "stury:lib/query"
 
 // Parallel algebraic `Group_Table` cross-heap reduction (`group_table_merge`).
-// Uses an explicit heap stack in `copy_value_to_heap` (zero native recursion over data depth)
-// and propagates `src_h` taint / budget / depth errors cleanly onto `dst_h`.
+// Uses an explicit heap stack in `copy_value_to_heap` and propagates `src_h` taint, budget, and depth errors onto `dst_h`.
 
 @(private = "file")
 propagate_src_err :: proc(dst_h, src_h: ^query.Heap) {
@@ -45,7 +44,7 @@ copy_scalar_to_heap :: proc(dst_h: ^query.Heap, v: query.Value) -> (out: query.V
 	return query.NULL, .Ok
 }
 
-// Iterative deep copy of `v` from `src_h` onto `dst_h` (zero native recursion).
+// Iterative deep copy of `v` from `src_h` onto `dst_h`.
 @(private = "file")
 copy_value_to_heap :: proc(dst_h, src_h: ^query.Heap, v: query.Value) -> (out: query.Value, st: query.Status) {
 	if dst_h == src_h {

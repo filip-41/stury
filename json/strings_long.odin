@@ -8,8 +8,8 @@ import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
-// Multi-block SIMD string validation (`string_span`) and exact byte-at-a-time string/escape fallback
-// (`string_exact`, `escape_exact`). Short/probed/escaped-block string scans live in `strings.odin`.
+// Multi-block SIMD string validation (`string_span`) and exact byte-at-a-time string and escape fallback
+// (`string_exact`, `escape_exact`).
 
 // One past the closing quote of the string at `p` and its spelling, or the fault. The CPU's block reader tries first,
 // and `string_exact` settles what it refuses. A string the block reader accepts is a JSON5 string of the same span.
@@ -132,7 +132,7 @@ when !NO_SIMD {
 						return nil, 0, false
 					}
 					// Safe to over-read 64 bytes within `bs`'s 4 KiB page. Zeroing lanes `live ..< 64` does double
-					// duty: zeros are ASCII to the UTF-8 state, and `0x00 < 0x20` guarantees a stop past `live` (since
+					// duty: zeros are ASCII to the UTF-8 state, and `0x00 < 0x20` forces a stop past `live` (since
 					// `escape_len` bounds `k + n <= live`), so `k >= live` always terminates before `bs = bs[64:]` can
 					// advance past `end`.
 					W :: #simd[64]u8

@@ -23,7 +23,7 @@ FOLLOW_POLL_MS :: i32(25)
 @(private)
 follow_stop_flag: i32
 
-// Signals an active `--follow` loop to stop cleanly (primarily for deterministic tests).
+// Signals an active `--follow` loop to stop (primarily for tests).
 follow_request_stop :: proc() {
 	sync.atomic_store(&follow_stop_flag, 1)
 }
@@ -33,7 +33,7 @@ follow_reset_stop :: proc() {
 	sync.atomic_store(&follow_stop_flag, 0)
 }
 
-// Reports whether a stop signal has been received for `--follow`.
+// True when a stop signal has been received for `--follow`.
 follow_is_stopped :: #force_inline proc() -> bool {
 	return sync.atomic_load(&follow_stop_flag) != 0
 }
@@ -370,7 +370,7 @@ follow_source_fill :: proc(
 		got, eof, st := follow_try_read_chunk(fs, buf, read_buf)
 		if got { return .Got_Bytes, EXIT_OK }
 		if !eof { return st, EXIT_OK }
-		// Non-FIFO stream (anonymous pipe, socket) reached permanent EOF: stop cleanly instead of spinning.
+		// Non-FIFO stream (anonymous pipe, socket) reached permanent EOF: stop instead of spinning.
 		if !fs.is_named_fifo {
 			return .Stopped, EXIT_OK
 		}

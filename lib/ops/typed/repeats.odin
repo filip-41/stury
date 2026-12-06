@@ -235,7 +235,7 @@ release_into :: proc(h: ^Reader, st: ^Release_Stack, rec: ^Record, at, was: uint
 			intrinsics.mem_copy_non_overlapping(rawptr(r.at), rawptr(r.was), r.size)
 		case .Value:
 			if err := release_value(h, st, r); err != nil {
-				// Drain queued `.Back` steps (zero allocations) so caller-held pointees never keep dangling pointers.
+				// Drain queued `.Back` steps (no allocations) so caller-held pointees never keep dangling pointers.
 				for st.len > base {
 					st.len -= 1
 					rem := st.data[st.len]

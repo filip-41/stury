@@ -5,10 +5,7 @@ import "core:strings"
 import "stury:lib/base/kernel"
 import "stury:lib/query"
 
-// Relational join helpers for jq:
-// 1. Pure-jq join helper library (`JOIN_STDLIB` + `compile_with_joins`) adding `index_by(f)`,
-//    `group_by_key(f)`, `lookup($idx; $key)`, `hash_join`, `left_join`, `semi_join`, and `anti_join`.
-// 2. Native `query.Hash_Index` / key-object builders backed by compiled jq key filters (`Program`).
+// Relational join helpers: pure-jq `JOIN_STDLIB` definitions and native `query.Hash_Index` builders.
 
 JOIN_STDLIB :: `def _join_canon:
   if type == "object" then . as $o | reduce (keys[]) as $k ({}; .[$k] = ($o[$k] | _join_canon))
@@ -238,7 +235,7 @@ join_lookup_object :: proc(h: ^query.Heap, right_collection: query.Value, key_pr
 	return obj, .Ok
 }
 
-// Performs an O(1)-per-row hash join probe over `left_collection` using pre-built `right_idx`.
+// Hash-join probe over `left_collection` using pre-built `right_idx`.
 @(require_results)
 join_hash_eval :: proc(h: ^query.Heap, left_collection: query.Value, right_idx: ^query.Hash_Index, left_key_prog: ^Program, kind := query.Join_Kind.Inner, combine := query.Join_Combine.Pair, hooks: ^Hooks = nil, globals: []query.Value = nil, steps := 0) -> (res: query.Value, status: query.Status) {
 	if h == nil || right_idx == nil || left_key_prog == nil {
@@ -298,7 +295,7 @@ join_hash_eval :: proc(h: ^query.Heap, left_collection: query.Value, right_idx: 
 	return out, .Ok
 }
 
-// Finds byte offset right after any leading `module ...;`, `import ...;`, `include ...;` headers.
+// Byte offset after any leading `module ...;`, `import ...;`, or `include ...;` headers.
 @(private = "file")
 find_preamble_end :: proc(src: string) -> int #no_bounds_check {
 	i, n := 0, len(src)

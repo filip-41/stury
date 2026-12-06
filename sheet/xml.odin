@@ -4,9 +4,9 @@ import "base:runtime"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
-// Minimal freestanding pull XML reader for spreadsheet entries (zero dependency on `stury:xml`).
-// Validates UTF-8, illegal XML 1.0 control bytes, tag nesting, matching end tags, duplicate
-// attributes, comments, processing instructions, CDATA, and standard + numeric XML entities.
+// Pull XML reader for spreadsheet entries.
+// Validates UTF-8, XML 1.0 control bytes, tag nesting, matching end tags, duplicate
+// attributes, comments, processing instructions, CDATA, and standard + numeric entities.
 
 @(private)
 Xml_Token_Kind :: enum u8 {
@@ -179,7 +179,6 @@ xml_attr_push :: #force_inline proc(r: ^Xml_Reader, a: Xml_Attr) -> runtime.Allo
 	return nil
 }
 
-// Returns the local part of a possibly namespace-prefixed XML name (`"r:id"` -> `"id"`).
 @(private)
 xml_local_name :: #force_inline proc "contextless" (name: string) -> string #no_bounds_check {
 	for i := len(name) - 1; i >= 0; i -= 1 {
@@ -338,7 +337,7 @@ xml_read_attr_rhs :: #force_inline proc(
 
 // Advances to the next XML token (`Start_Elem`, `End_Elem`, `Text`, or `Eof`).
 // When returning `Start_Elem`, attributes are available via `xml_attrs(r)`.
-// Self-closing elements (`<tag/>`) set `tok.self_closing = true` and do NOT push onto the stack.
+// Self-closing elements (`<tag/>`) set `tok.self_closing = true` and do not push onto the stack.
 @(private, require_results)
 xml_next :: proc(r: ^Xml_Reader) -> (tok: Xml_Token, err: tape.Error) #no_bounds_check {
 	r.n_attrs = 0

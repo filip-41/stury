@@ -6,8 +6,8 @@ import "stury:lib/core/tape"
 
 // Format-agnostic direct marshaler specialized at compile time on format emitter callbacks.
 // Keeps `Plan`, `Record`, and `Meta` private to `package typed` while allowing formats (JSON, CBOR, etc.)
-// to emit wire bytes straight into their output buffer with zero runtime format branching, zero token-sequence
-// overhead, and format-owned punctuation, quoting, numeric encoding, and key sorting.
+// to emit wire bytes straight into their output buffer without runtime format branching or token-sequence
+// buffering.
 
 // Why `marshal_direct` refused a value (matches `write.Refusal` without importing `lib/ops/write`).
 Marshal_Refusal :: enum u8 {
@@ -110,14 +110,14 @@ Step_Result :: enum u8 {
 //   uninterrupted inline write (open/close container, fast key, lead/indent, or leaf scalar).
 // - `buf_state(w, slop)`: returns `(buf, p, limit)` with `limit = buf + max(size - slop, 0)`.
 // - `sync_cursor(w, buf, p)`: writes `ptr_sub(p, buf)` back to `w`'s cursor.
-// - `grow(w, buf, p, need, slop)`: syncs cursor, ensures `>= need` writable bytes (on sticky error returns scratch
+// - `grow(w, buf, p, need, slop)`: syncs cursor, reserves `>= need` writable bytes (on sticky error returns scratch
 //   with `p <= limit`), and returns refreshed `(buf, p, limit)`.
 // - `has_err(w)`: whether `w` recorded a sticky I/O or allocator error.
 // - `put_string_inline(p, s)`: writes short clean `s` at `p` and returns bytes written (`> 0`), or `0` to delegate.
 // - `put_string_sync(w, buf, p, limit, s, slop)`: syncs cursor, writes `s`, refreshes `(buf, p, limit)` (including on `!ok`,
 //   never returning stale freed pointers), and returns `ok = false` on unspellable text (e.g. invalid UTF-8).
 // - `put_sep`/`put_key_lead`: emit separator/lead (and optional pretty indent); return `grew = true` only if `grow`
-//   or an out-of-line writer path ran so loops can break on sticky `has_err(w)` with zero cost on the inline path.
+//   or an out-of-line writer path ran so loops can break on sticky `has_err(w)` without checking on the inline path.
 // - `put_null`, `put_bool`, `put_i64`, `put_f64`, `put_rare`, `open_container`, `put_key_after`: write inline at `p`
 //   within `SLOP` bytes. `put_f64` and `put_rare` return `ok = false` on `.No_Spelling` (e.g. non-finite JSON float).
 // - `USE_PREENCODED_KEYS`: when true, struct members with `r.key_size != 0` call `put_fast_key` with `plan.strings`

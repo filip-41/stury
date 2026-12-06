@@ -169,7 +169,7 @@ hash_index_insert :: proc(idx: ^Hash_Index, key, row: Value, has_ordinal: bool, 
 }
 
 // Materializes contiguous per-group slices into `idx.packed` (and `idx.extra.packed_indices` when ordinals were recorded)
-// so lookups return direct slices with zero allocations. Calling `hash_index_seal` on an already sealed index is a no-op.
+// so lookups return direct slices without allocating. Calling `hash_index_seal` on an already sealed index is a no-op.
 hash_index_seal :: proc(idx: ^Hash_Index) -> Status {
 	if idx == nil || idx.h == nil || idx.sealed {
 		return .Ok
@@ -358,7 +358,7 @@ hash_index_lookup :: proc(idx: ^Hash_Index, key: Value) -> (matches: []Value, st
 }
 
 // Looks up all matching 0-based row ordinals for `key` using `probe_h` for hashing/equality.
-// When `idx.frozen == true`, this performs zero writes to `idx` or `idx.h` and is safe for
+// When `idx.frozen == true`, this does not write to `idx` or `idx.h` and is safe for
 // lock-free concurrent probing from any number of worker threads.
 @(require_results)
 hash_index_lookup_indices :: proc(idx: ^Hash_Index, probe_h: ^Heap, key: Value) -> (indices: []u32, status: Status) {
@@ -377,7 +377,7 @@ hash_index_lookup_indices :: proc(idx: ^Hash_Index, probe_h: ^Heap, key: Value) 
 	return ex.packed_indices[g.lo:g.lo + g.count], .Ok
 }
 
-// ---- Shared and internal index helpers
+// Shared and internal index helpers.
 
 @(private = "file")
 field_key_extractor :: proc(ctx: rawptr, h: ^Heap, row: Value) -> (Value, bool, Status) {
@@ -503,7 +503,7 @@ hash_index_unseal :: proc(idx: ^Hash_Index) -> Status {
 // Detaches `v` from any `tape.Document` / `Overlay` and returns an unheld (`held = false`) immutable copy
 // whose backing blocks live in `owned` (freed on `hash_index_destroy`). Because every `Value` in the
 // returned tree has `held == false`, concurrent `equal(probe_h, frozen_key, probe_key)` calls perform
-// zero writes to any refcount or block header. Iterative (zero native recursion) with atomic OOM rollback.
+// without touching refcounts or block headers. Iterative with atomic OOM rollback.
 @(private = "file")
 freeze_key_value :: proc(h: ^Heap, v: Value, owned: ^[dynamic]Value) -> (out: Value, status: Status) {
 	if v.kind == .Absent || v.kind == .Null || v.kind == .False || v.kind == .True || v.kind == .Int || v.kind == .Double {

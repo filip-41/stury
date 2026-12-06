@@ -8,7 +8,7 @@ import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
-// ---- TTY-Gated Plain-Filter "Did You Mean" Suggestions ----
+// TTY-gated "did you mean" suggestions for plain filters.
 
 @(private = "file")
 TTY_HINT_MAX_BYTES :: 256 * 1024

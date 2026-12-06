@@ -86,7 +86,7 @@ number5_text :: #force_no_inline proc "contextless" (src: []u8, t: tape.Node, bu
 	return "", false
 }
 
-// Writes JSON5 decimal `b` (`+1`, `.5`, `5.`, `+.5e3`) as RFC 8259 decimal at `dst`. Invariant: `len(dst) >= len(b) + 2`.
+// Writes JSON5 decimal `b` (`+1`, `.5`, `5.`, `+.5e3`) as RFC 8259 decimal at `dst` (`len(dst) >= len(b) + 2`).
 @(private = "file")
 respell_decimal5 :: proc "contextless" (dst, b: []u8) -> int #no_bounds_check {
 	n, i := 0, 0
@@ -112,7 +112,7 @@ respell_decimal5 :: proc "contextless" (dst, b: []u8) -> int #no_bounds_check {
 	return n
 }
 
-// Formats hex integer `b[at:]` (<= 16 digits) into `dst`. Invariant: `len(dst) >= 24`, `at < len(b)`.
+// Formats hex integer `b[at:]` (<= 16 digits) into `dst` (`len(dst) >= 24`, `at < len(b)`).
 @(private = "file")
 hex5_u64_text :: proc "contextless" (dst, b: []u8, at: int) -> string #no_bounds_check {
 	v: u64
@@ -126,7 +126,7 @@ hex5_u64_text :: proc "contextless" (dst, b: []u8, at: int) -> string #no_bounds
 	return string(dst[:spell.put_u64(&dst[0], v)])
 }
 
-// Converts hex integer `b[at:]` (<= `MAX_HEX_DIGITS`) to decimal limbs in `dst`. Invariant: `len(dst) >= (len(b) - at) * 5 / 4 + 4`.
+// Converts hex integer `b[at:]` (<= `MAX_HEX_DIGITS`) to decimal limbs in `dst` (`len(dst) >= (len(b) - at) * 5 / 4 + 4`).
 @(private = "file")
 decimal_of_hex5 :: proc "contextless" (dst, b: []u8, at: int) -> int #no_bounds_check {
 	LIMB :: 1_000_000_000
@@ -186,8 +186,7 @@ number5_value :: #force_no_inline proc "contextless" (src: []u8, lo, hi: u64, sp
 }
 
 // The value of the hex digits `digits`, negated when `neg`: an integer while one holds it, else the correctly rounded
-// binary64, `Wide` past its range.
-// Caller guarantees every byte of `digits` is an ASCII hex digit (`0-9`, `a-f`, `A-F`), so `spell.HEX_NIBBLE[b] < 16`.
+// binary64, `Wide` past its range. Every byte of `digits` must be ASCII hex so `spell.HEX_NIBBLE[b] < 16`.
 @(private = "file", require_results)
 number_hex :: proc "contextless" (digits: []u8, neg: bool) -> spell.Number #no_bounds_check {
 	i := 0

@@ -456,7 +456,7 @@ parallel_list_workers :: proc(
 		if err == nil {
 			err = hk.err
 		}
-		// Ensure the worker's list header is published into `j.outs[k].list` (handles both open non-final parts and
+		// Publish the worker's list header into `j.outs[k].list` (handles both open non-final parts and
 		// error paths cleanly).
 		if hk.sp >= 2 && .Dead not_in hk.flags {
 			settle_open(&hk.reader, regs, hk.sp)
@@ -525,7 +525,7 @@ parallel_list_workers :: proc(
 		}
 	}
 	if !ok {
-		// Release every element allocated on the heap in `.Direct` mode so zero memory leaks before serial retry.
+		// Release every element allocated on the heap in `.Direct` mode so nothing leaks before serial retry.
 		// `.Direct` only runs with `caller == runtime.heap_allocator()` and `opts.budget.memory == 0`, so using
 		// `caller` for `rel.scratch` avoids partial `release` failure (and retry double-free) under tight `opts.scratch`.
 		if class == .Direct && .Frees in elem_meta.flags {

@@ -247,9 +247,7 @@ stream_cleanup :: proc(h: ^Stream_Loader) {
 	if h.rep_ready { report_destroy(&h.rep) }
 }
 
-// ============================================================================
-// Refusing hook (dups == .Refuse) + Open_Keys duplicate checker
-// ============================================================================
+// Refusing hook (`dups == .Refuse`) and `Open_Keys` duplicate checker.
 
 @(private)
 stream_sentinel_b :: #force_inline proc "contextless" () -> u64 { return u64(uintptr(&STREAM_SENTINEL)) }
@@ -387,9 +385,7 @@ refusing_done_key :: #force_no_inline proc "contextless" (h: ^Refusing_Loader, t
 	hook.open_keys_token(&h.open_keys, t)
 }
 
-// ============================================================================
-// Hot streaming hook (`Stream_Loader`)
-// ============================================================================
+// Hot streaming hook (`Stream_Loader`).
 
 // Registers: `a` is `STREAM_NO_LIMIT` in a struct and the end of the element buffer in a list (0 in a map and before
 // a list's first element), `b` is one `Stream_Field` past the expected one, and `c` is the struct's base or the next
@@ -574,7 +570,5 @@ stream_copy_string :: #force_inline proc "contextless" (h: ^Stream_Loader, dest:
 	return stream_alloc_str(h, dest, h.base[lo:], int(n))
 }
 
-// ============================================================================
-// Cold paths: key miss, container open/close, rare scalars, errors, validators
-// ============================================================================
+// Cold paths: key miss, container open/close, rare scalars, errors, validators.
 

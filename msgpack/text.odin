@@ -24,7 +24,6 @@ Text_Run :: struct {
 	given:    bool,
 }
 
-// Initializes a streaming text reader for token `t` of `src`.
 @(private)
 text_run :: proc "contextless" (src: []u8, t: tape.Token) -> (r: Text_Run) {
 	r.src = src
@@ -51,7 +50,6 @@ text_run :: proc "contextless" (src: []u8, t: tape.Token) -> (r: Text_Run) {
 	return
 }
 
-// Returns the next decoded byte chunk from `r`, or false when exhausted.
 @(private)
 text_next :: proc "contextless" (r: ^Text_Run) -> ([]u8, bool) #no_bounds_check {
 	switch r.mode {
@@ -85,7 +83,6 @@ text_next :: proc "contextless" (r: ^Text_Run) -> ([]u8, bool) #no_bounds_check 
 	return nil, false
 }
 
-// Decodes scalar node `t` into `buf`.
 @(private)
 text_decoded :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (string, bool) {
 	if t.kind == .Number {
@@ -98,7 +95,6 @@ text_decoded :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape
 	return tape.stream_text_decoded(&r, buf, text_next)
 }
 
-// Buffer size guaranteed to hold `text_decoded` of scalar `t`.
 @(private)
 decode_room :: proc "contextless" (src: []u8, t: tape.Node, _: ^tape.Format_Ext) -> int {
 	switch {
@@ -114,13 +110,11 @@ decode_room :: proc "contextless" (src: []u8, t: tape.Node, _: ^tape.Format_Ext)
 	return int(min(u64(t.n), u64(max(int))))
 }
 
-// Compares the decoded text of scalar `t` of `src` and scalar `o` of `other`.
 @(private)
 same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.Token) -> bool {
 	return tape.stream_same_text(src, t, other, o, text_run, text_next)
 }
 
-// Computes `tape.text_hash` of the decoded text of key `t` in `src`.
 @(private)
 key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
 	return tape.stream_key_hash(src, t, text_run, text_next)

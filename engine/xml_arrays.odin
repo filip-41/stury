@@ -17,7 +17,6 @@ MAX_SCHEMA_STATES :: 64
 Schema_State :: [dynamic]rules.Node_Index
 
 // Decides whether the JSON Schema `desc` expects an `.Array` at `path` (decoded element names from root).
-// Zero `context.temp_allocator`, WASM-clean.
 @(require_results)
 schema_expects_array :: proc(desc: ^rules.Description, path: []string, allocator := context.allocator) -> bool {
 	cache: Regex_Cache

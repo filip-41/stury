@@ -167,7 +167,6 @@ lexer_next :: proc "contextless" (l: ^Lexer) -> Token {
 	case '%': return {kind = .Percent, lo = u32(pos), hi = u32(l.pos)}
 	case '~': return {kind = .Tilde, lo = u32(pos), hi = u32(l.pos)}
 	case '=':
-		// Accept `==` gently as `=`? No, stick to SQL `=`, or accept `=` only.
 		return {kind = .Eq, lo = u32(pos), hi = u32(l.pos)}
 	case '<':
 		if l.pos < len(l.src) && l.src[l.pos] == '=' {

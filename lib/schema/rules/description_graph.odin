@@ -259,7 +259,7 @@ kinds_of :: proc "contextless" (d: ^Description, ids: []Node_Index) -> Kinds {
 	return k
 }
 
-// Reports whether any node in `d` explicitly constrains or enumerates binary `.Bytes` values.
+// Whether any node in `d` constrains or enumerates binary `.Bytes` values.
 @(require_results)
 description_uses_bytes :: proc "contextless" (d: ^Description) -> bool {
 	for &n in d.nodes {

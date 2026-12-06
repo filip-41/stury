@@ -1,5 +1,4 @@
 // Writes a `rules.Description` as a Draft 2020-12 JSON Schema document, which any format's writer spells.
-// Iterative frame stack (bounded call stack), zero `core:mem/virtual`, zero `context.temp_allocator`.
 package schema
 
 import "base:runtime"

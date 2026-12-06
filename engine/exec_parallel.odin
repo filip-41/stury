@@ -7,7 +7,7 @@ import "stury:lib/ops/write"
 import "stury:lib/query"
 
 // Parallel execution slot buffers and `.Files_Parallel` worker dispatch.
-// Preserves strict deterministic output order, per-worker allocator/scratch locking, and OOM checking.
+// Preserves deterministic output order, per-worker allocator/scratch locking, and OOM checks.
 
 @(private)
 Slot_Buffer :: struct {

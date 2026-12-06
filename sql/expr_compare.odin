@@ -127,7 +127,7 @@ sql_compare_numbers :: #force_inline proc(h: ^query.Heap, a, b: query.Value) -> 
 	return query.compare_numbers(h, a, b), true
 }
 
-// SQL equality between two NON-NULL values (1 == 1.0 is true, NaN == NaN is false — covering `.Double`, `.Node`, `.Overlay`).
+// SQL equality between two non-null values (1 == 1.0 is true; NaN == NaN is false across `.Double`, `.Node`, and `.Overlay`).
 @(private)
 sql_equal :: proc(h: ^query.Heap, a, b: query.Value) -> (eq: bool, st: query.Status) {
 	ta, tb := query.type_of(a), query.type_of(b)
@@ -177,7 +177,7 @@ group_equal_head :: #force_inline proc(h: ^query.Heap, a, b: query.Value) -> (sa
 }
 
 // Iterative deep equality for SQL `GROUP BY` / `DISTINCT` / `COUNT(DISTINCT)` where `NaN` equals `NaN`
-// (including inside nested arrays/objects) with zero native recursion over untrusted data depth.
+// (including inside nested arrays and objects).
 @(private)
 sql_group_equal :: proc(h: ^query.Heap, a, b: query.Value) -> (eq: bool, st: query.Status) {
 	same, open := group_equal_head(h, a, b)

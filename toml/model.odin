@@ -14,8 +14,8 @@ import "stury:lib/schema/model"
 READ_STACK :: 48 * 1024
 
 // Validates `src`, a TOML text of `spec`, against compiled schema `plan` by streaming tokens
-// directly into `schema_check.Checker` with zero intermediate `tape.Document` allocation.
-// Preserves per-spec dead-stripping. Duplicate keys are natively refused by the TOML walk.
+// directly into `schema_check.Checker` without building a `tape.Document`.
+// Duplicate keys are refused by the TOML walk.
 @(require_results)
 check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Toml_1_1, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
 	hook.probe_stack(READ_STACK)
@@ -45,8 +45,8 @@ check_as :: #force_no_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec,
 	return schema_check.check_stream(src, plan, &FORMATS[S], opts, walk_opts, sink, allocator, schema_check.Checker, walk, build_last)
 }
 
-// Loads `src`, a TOML text of `spec`, directly into `out` according to compiled model `m`
-// by streaming tokens over the format walk with zero intermediate `tape.Document` allocation.
+// Loads `src`, a TOML text of `spec`, into `out` according to compiled model `m`
+// by streaming tokens over the format walk without building a `tape.Document`.
 @(require_results)
 load :: #force_inline proc(
 	m: ^model.Model($T), src: []u8, out: ^T, spec := Spec.Toml_1_1,

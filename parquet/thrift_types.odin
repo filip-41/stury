@@ -288,7 +288,6 @@ destroy_file_meta :: proc(m: ^File_Meta_Data) {
 	m^ = {}
 }
 
-// Reports whether leaf column `se` should be interpreted as UTF-8 text (as opposed to raw binary).
 @(private, require_results)
 schema_element_is_utf8 :: proc "contextless" (se: ^Schema_Element) -> bool {
 	return se.phys_type == .Byte_Array && (se.logical.kind == .String || se.logical.kind == .Json || se.logical.kind == .Enum || se.converted == .Utf8 || se.converted == .Json || se.converted == .Enum)

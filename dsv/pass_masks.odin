@@ -5,8 +5,7 @@ import "stury:lib/base/kernel"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
-// Pass state, capability flags, layout invariants, and 64-byte block mask helpers shared by `pass` (`pass.odin`),
-// token emission (`tokens.odin`/`cells.odin`), and parallel chunk scanning (`parallel_plan.odin`).
+// Pass state, capability flags, layout assertions, and 64-byte block mask helpers.
 
 // The state a pass carries from one block to the next, including the open record's. `rec_lo` is the first byte
 // of the record that holds the cursor, `field_lo` the first byte of its open cell, `cells` the number of cells it has

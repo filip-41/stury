@@ -12,7 +12,7 @@ Direction :: enum u8 { Load, Dump }
 
 Fragment_Token :: gen.Fragment_Token
 
-// Delegates to `gen.write_odin`, converting `gen.Gen_Error` into `Model_Error` with zero extra allocations.
+// Delegates to `gen.write_odin`, converting `gen.Gen_Error` into `Model_Error`.
 @(require_results)
 write_odin :: proc(d: ^rules.Description, package_name: string, format_assert := false, allocator := context.allocator) -> (string, Error) {
 	src, err := gen.write_odin(d, package_name, format_assert, allocator)

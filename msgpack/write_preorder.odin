@@ -18,7 +18,7 @@ PREORDER_SLOP :: 512
 
 #assert(PREORDER_SLOP <= write.ROOM_MAX)
 
-// Copies `n` (`0 < n <= 64`) bytes from `src` to `dst` inline. Caller guarantees `>= max(n, 16)` writable bytes at `dst`.
+// Copies `n` (`0 < n <= 64`) bytes from `src` to `dst` inline. Requires `>= max(n, 16)` writable bytes at `dst`.
 @(private = "file")
 preorder_copy_short :: #force_inline proc "contextless" (dst, src: [^]u8, n: int) #no_bounds_check {
 	when !kernel.NO_SIMD && ODIN_ENDIAN == .Little {

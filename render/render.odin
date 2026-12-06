@@ -8,7 +8,6 @@ import "stury:lib/ops/write"
 
 // Plain-text aligned table and GitHub-Flavored Markdown pipe-table renderers over `tape.Document`.
 
-// Options controlling table and Markdown rendering.
 Options :: struct {
 	node:      tape.Node_Index,
 	sort_keys: bool,
@@ -475,7 +474,7 @@ put_repeat_fill :: proc(out: ^write.Out, fill: u64, n: int) #no_bounds_check {
 	}
 }
 
-// Bytewise `a < b` eight bytes at a time. Invariant: `a` and `b` are valid strings.
+// Bytewise `a < b` eight bytes at a time.
 @(private = "file", require_results)
 str_less :: #force_inline proc "contextless" (a, b: string) -> bool #no_bounds_check {
 	n := min(len(a), len(b))

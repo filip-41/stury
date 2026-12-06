@@ -148,7 +148,7 @@ make_builtin_simple_result :: proc "contextless" (bt: Builtin_Type, assert_forma
 	return {node = n, frac_digits = frac, origin = bt, empty_capable = builtin_is_empty_capable(bt)}
 }
 
-// Shared local QName lookup helper (eliminates repeated namespace/unresolved ladders).
+// Resolves a local QName against a namespace-keyed or unresolved list.
 @(private)
 xc_resolve_local :: proc(
 	c: ^Xsd_Compiler,

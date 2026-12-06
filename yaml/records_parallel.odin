@@ -288,7 +288,7 @@ records_validate_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Reco
 			buf: [1]tape.Record = ---
 			got := records_validate_one(&lr, buf[:], S, LAX, w.alloc)
 			if got > 0 || lr.err != nil || (lr.pos < chunk.hi && has_more_yaml_content(ctx.src, lr.pos, chunk.hi)) {
-				// Any fault or misaligned chunk falls back to serial from `chunk.lo` for exact error parity.
+				// Any fault or misaligned chunk falls back to serial from `chunk.lo` so errors match the serial walk.
 				chunk.astray = true
 				return
 			}

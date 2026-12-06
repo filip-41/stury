@@ -7,10 +7,9 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/typed"
 
-// Iterative zero-recursion typed unmarshaler for document-backed markup formats (XML, HTML5).
-// WASM32-clean, zero `context.temp_allocator`, OOM-safe full destination/allocation rollback,
-// and full `Budget` + `Options.scratch` support. Reuses prebuilt `typed.Unmarshal_Options.plan`
-// (honoring `rename`, `using`, `Enum_Spelling.Int`) and falls back to struct tags (`cfg.tag`, `"stury"`).
+// Typed unmarshaler for document-backed markup formats (XML, HTML5), using an explicit stack
+// and rolling back destination writes on error. Reuses prebuilt `typed.Unmarshal_Options.plan`
+// when given, otherwise reads struct tags (`cfg.tag`, `"stury"`).
 
 @(private = "file")
 BEFORE_ROOM :: 128

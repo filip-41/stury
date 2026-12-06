@@ -5,7 +5,7 @@ import "base:runtime"
 import "stury:lib/core/tape"
 
 // Preorder document walk, step-budget/cancellation accounting, partial-document guards, path-step recording, and
-// token-text helpers for CSS selector matching. Selector evaluation lives in `match.odin`.
+// token-text helpers for CSS selector matching.
 
 // Default step cap when `Options.budget.steps` is 0, preventing exponential backtracking on adversarial selectors.
 DEFAULT_MAX_STEPS :: u64(10_000_000)
@@ -354,7 +354,7 @@ subtree_has_partial :: proc "contextless" (doc: ^tape.Document, from: tape.Node_
 	return false
 }
 
-// Whether any container strictly enclosing `from` was kept only in part by a path read.
+// Whether any container enclosing `from` was kept only in part by a path read.
 // Invariant: `doc.nodes` is a valid preorder tape where every container's `node_after` is `<= len(doc.nodes)`.
 @(private = "file")
 ancestors_have_partial :: proc "contextless" (doc: ^tape.Document, from: tape.Node_Index) -> bool #no_bounds_check {
@@ -440,7 +440,7 @@ children_at :: #force_inline proc "contextless" (doc: ^tape.Document, at: tape.N
 	return {next = at + 1, end = at + tape.Node_Index(doc.nodes[at].n)}
 }
 
-// The members of `parent` strictly following the direct child whose value sits at `after_value`.
+// The members of `parent` following the direct child whose value sits at `after_value`.
 // Invariant: `parent < len(doc.nodes)`, `doc.nodes[parent].kind == .Object`, and `after_value` lies inside it.
 @(private)
 children_from :: #force_inline proc "contextless" (doc: ^tape.Document, parent, after_value: tape.Node_Index) -> Child_Range #no_bounds_check {

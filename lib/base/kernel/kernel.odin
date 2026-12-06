@@ -31,7 +31,7 @@ eq :: #force_inline proc "contextless" (b: Block, c: u8) -> Block {
 	}
 }
 
-// Returns 0xFF in each lane of `b` strictly below `c`.
+// Returns 0xFF in each lane of `b` below `c`.
 @(require_results)
 below :: #force_inline proc "contextless" (b: Block, c: u8) -> Block {
 	// Per-register on Wasm so i8x16.lt_u folds straight into i8x16.bitmask without i8x16.lt_s.
@@ -82,7 +82,7 @@ live16 :: #force_inline proc "contextless" (n: int) -> V #no_bounds_check {
 	return load16(raw_data(LIVE_LANES[64 - n:]))
 }
 
-// Reports whether reading `size` bytes at `p` stays within `p`'s 4 KiB page (always false under sanitizers).
+// True when reading `size` bytes at `p` stays within `p`'s 4 KiB page (always false under sanitizers).
 @(private = "file", require_results)
 over_read :: #force_inline proc "contextless" (p: [^]u8, $size: uintptr) -> bool where size > 0, size <= 4096 {
 	when ODIN_SANITIZER_FLAGS != {} {

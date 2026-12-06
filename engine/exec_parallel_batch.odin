@@ -5,7 +5,7 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
 // Per-batch parallel record evaluation (per-record fan-out and slice-partitioned map-reduce merge).
-// Preserves strict deterministic output order, cumulative taint guards (`prior_emitted + res.emitted == 0`),
+// Preserves deterministic output order, cumulative taint guards (`prior_emitted + res.emitted == 0`),
 // and exact serial replay on per-slice errors/taints under `workers.merge`.
 
 // Evaluates a batch of records across worker threads (either pre-scanned `docs` or built whole when `docs == nil`).

@@ -1,4 +1,4 @@
-// Streaming JSON/JSONC/JSON5 schema validation directly over the format walk (zero intermediate Document).
+// Streaming JSON, JSONC, and JSON5 schema validation over the format walk.
 package json
 
 import "base:runtime"
@@ -6,9 +6,9 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import schema_check "stury:lib/schema/check"
 
-// Validates `src`, a JSON/JSONC/JSON5 text of `spec`, against compiled schema `plan` by streaming tokens
-// directly into `schema_check.Checker` with zero intermediate `tape.Document` allocation.
-// Preserves per-spec dead-stripping.
+// Validates `src`, a JSON, JSONC, or JSON5 text of `spec`, against compiled schema `plan`
+// by streaming tokens into `schema_check.Checker` without building a `tape.Document`.
+// Constant `spec` links only that spec's walk.
 @(require_results)
 check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Json, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
 	hook.probe_stack(READ_STACK)

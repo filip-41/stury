@@ -462,7 +462,7 @@ stream_emit_element :: #force_inline proc(
 		return true, true
 	}
 
-	// Leaf element (guaranteed closed by `elem_barrier`).
+	// Leaf element (`elem_barrier` only passes closed leaves).
 	if node.first == 0 {
 		when .Skips in C {
 			if e.skip_value {

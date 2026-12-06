@@ -7,7 +7,6 @@ import "stury:lib/core/tape"
 // The tables of a text, in the order the text defines them. A TOML text names a member where it is written, and a
 // table's members may be written apart (`[a.b]` before `[a]`), so the walk reads statements into this tree and gives
 // the hook its nodes in document order. Node 0 is the root table.
-// Node insertion and TOML table/dotted/AoT rules live in `tree_insert.odin`.
 
 @(private)
 NIL :: u32(max(u32))
@@ -98,7 +97,6 @@ Table_Node :: struct {
 }
 #assert(size_of(Table_Node) == 64)
 
-// Reconstructs the `.Key` token for a keyed member node `n`.
 @(private)
 key_token :: #force_inline proc "contextless" (n: ^Table_Node) -> tape.Token {
 	return {lo = n.key_lo, n = n.key_n, kind = .String, role = .Key, spelling = n.key_spelling}

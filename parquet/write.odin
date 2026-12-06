@@ -7,7 +7,7 @@ import "core:slice"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
-// Pure-Odin Apache Parquet writer from any flat `tape.Document`.
+// Apache Parquet writer from any flat `tape.Document`.
 // Supports UNCOMPRESSED, GZIP, and LZ4_RAW compression, configurable row groups, optional RLE_DICTIONARY encoding
 // for string/binary columns, parallel multi-RowGroup encoding, and per-row-group `Statistics`.
 
