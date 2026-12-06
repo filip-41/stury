@@ -175,6 +175,7 @@ Options :: struct {
 	no_config:            bool,
 	no_baseline:          bool,
 	config_affected:      bool,
+	stderr_is_tty:        bool,
 	serve_allow_files:    bool,
 	serve_socket:         string,
 	serve_max_cache:      int,

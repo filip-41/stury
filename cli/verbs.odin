@@ -1105,3 +1105,71 @@ write_doc_line :: proc(osink: ^Out_Stream, doc: ^tape.Document, sp: engine.Spec,
 	nl := [1]u8{'\n'}
 	return out_stream_write(osink, nl[:])
 }
+
+// ---- Shared Multi-File Parallel Wave Helpers ----
+
+@(private)
+paths_contain_stdin :: proc "contextless" (paths: []string) -> bool {
+	for p in paths {
+		if p == "-" { return true }
+	}
+	return false
+}
+
+@(private)
+Par_File_Buffers :: struct {
+	out_buf: bytes.Buffer,
+	err_sb:  strings.Builder,
+	ci:      CI_Report,
+	has_ci:  bool,
+}
+
+@(private)
+par_file_buffers_init :: proc(b: ^Par_File_Buffers, lalloc: runtime.Allocator, ci_proto: ^CI_Report, suite_name, base_dir: string) {
+	bytes.buffer_init_allocator(&b.out_buf, 0, 0, lalloc)
+	b.err_sb = strings.builder_make(lalloc)
+	if ci_proto != nil {
+		b.has_ci = true
+		ci_report_init(&b.ci, lalloc, suite_name, base_dir)
+		b.ci.keep_snippets = ci_proto.keep_snippets
+	}
+}
+
+@(private)
+par_file_buffers_reset :: proc(b: ^Par_File_Buffers) {
+	bytes.buffer_reset(&b.out_buf)
+	strings.builder_reset(&b.err_sb)
+	if b.has_ci { ci_report_reset(&b.ci) }
+}
+
+@(private)
+par_file_buffers_destroy :: proc(b: ^Par_File_Buffers) {
+	bytes.buffer_destroy(&b.out_buf)
+	strings.builder_destroy(&b.err_sb)
+	if b.has_ci { ci_report_destroy(&b.ci) }
+}
+
+// Flushes one wave slot's buffered stdout and stderr in order on the coordinator thread.
+// Returns `false` if writing to `osink` failed.
+@(private)
+par_file_buffers_flush_io :: proc(b: ^Par_File_Buffers, osink: ^Out_Stream, stderr_w: io.Writer) -> bool {
+	if bytes.buffer_length(&b.out_buf) > 0 {
+		if !out_stream_write(osink, bytes.buffer_to_bytes(&b.out_buf)) {
+			return false
+		}
+	}
+	if strings.builder_len(b.err_sb) > 0 && stderr_w.procedure != nil {
+		_, _ = io.write_string(stderr_w, strings.to_string(b.err_sb))
+	}
+	return true
+}
+
+@(private)
+par_file_buffers_merge_ci :: proc(b: ^Par_File_Buffers, ci_ptr: ^CI_Report, path: string) -> bool {
+	if ci_ptr == nil { return true }
+	if len(b.ci.findings) > 0 || b.ci.oom {
+		_ = ci_report_merge(ci_ptr, &b.ci)
+	}
+	_ = ci_report_add_target(ci_ptr, path, "<stdin>")
+	return !ci_ptr.oom
+}

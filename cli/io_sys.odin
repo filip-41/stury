@@ -382,6 +382,45 @@ fault_sentence :: proc(buf: []u8, f: tape.Fault, src: []u8, fmt_ptr: ^tape.Forma
 	return full
 }
 
+@(private = "file")
+tape_error_hint :: proc "contextless" (err: tape.Error, src: []u8, sp: engine.Spec) -> string {
+	f, is_f := err.(tape.Fault)
+	if !is_f {
+		return ""
+	}
+	e, ok := engine.entry_of_spec(sp)
+	if f.kind == .Duplicate_Key {
+		if ok && (e.id == .Cbor_Deterministic || e.id == .Cbor_Length_First) {
+			return ""
+		}
+		return "hint: pass --dups last or --dups first to allow duplicate keys"
+	}
+	if !ok {
+		return ""
+	}
+	r := tape.fault_rule(f)
+	if e.id == .Json {
+		if r.code == "trailing_comma" {
+			return "hint: pass --from jsonc or --from json5 for comments and trailing commas"
+		}
+		if f.at != tape.NO_BYTE && f.at + 1 < u64(len(src)) && src[f.at] == '/' && (src[f.at + 1] == '/' || src[f.at + 1] == '*') {
+			return "hint: pass --from jsonc or --from json5 for comments and trailing commas"
+		}
+	} else if e.family == .Dsv {
+		if f.kind == .Bad_Width {
+			return "hint: pass --ragged to allow rows with varying column counts"
+		}
+		if r.code == "bare_quote" {
+			return "hint: pass --lazy-quotes to allow bare quotes inside unquoted fields"
+		}
+	} else if e.family == .Xml {
+		if r.code == "unread_entity" {
+			return "hint: pass --unread-entities to keep references to unread entities as text"
+		}
+	}
+	return ""
+}
+
 print_tape_error :: proc(
 	stderr_w: io.Writer,
 	file: string,
@@ -402,6 +441,7 @@ print_tape_error :: proc(
 	prefix := "stury: ignoring parse error" if ignoring else "stury: parse error"
 	psrc := place_src if len(place_src) > 0 else src
 	msg_src := src if len(src) > 0 else psrc
+	hint := tape_error_hint(err, msg_src, sp) if !ignoring else ""
 	at, sent := tape.NO_BYTE, ""
 	if f, is_f := err.(tape.Fault); is_f && f.at != tape.NO_BYTE {
 		at, sent = f.at, fault_sentence(err_buf[:], f, msg_src, e.format)
@@ -410,10 +450,16 @@ print_tape_error :: proc(
 	}
 	if at != tape.NO_BYTE && !e.binary && len(psrc) > 0 {
 		print_located_error(stderr_w, prefix, file, psrc, place_off + at, sent, line_offset = line_offset, col_offset = col_offset)
+		if hint != "" {
+			fmt.wprintf(stderr_w, "stury: %s\n", hint)
+		}
 		return EXIT_RUNTIME
 	}
 	msg := tape.error_message(err_buf[:], err, msg_src, e.format)
 	fmt.wprintf(stderr_w, "%s (%s): %s\n", prefix, file, msg if msg != "" else "parse error")
+	if hint != "" {
+		fmt.wprintf(stderr_w, "stury: %s\n", hint)
+	}
 	return EXIT_RUNTIME
 }
 

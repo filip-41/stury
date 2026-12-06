@@ -185,10 +185,11 @@ Shared_Query_State :: struct {
 	o:                 ^Options,
 	cfg:               ^Render_Config,
 	compact_cfg:       Render_Config,
-	cli_vars:          []stury.Session_Var,
-	cli_var_owned:     []bool,
-	cli_pos:           []stury.Session_Pos,
-	cli_env:           []string,
+	cli_vars:           []stury.Session_Var,
+	cli_var_owned:      []bool,
+	cli_pos:            []stury.Session_Pos,
+	cli_env:            []string,
+	preloaded_borrowed: bool,
 	aux_views:         []Input_View,
 	zones:             Zone_Cache,
 	osink:             ^Out_Stream,
@@ -537,8 +538,62 @@ shared_query_init_jq :: proc(o: ^Options, cfg: ^Render_Config, prog: ^jq.Program
 	return sh, ""
 }
 
+// Creates a per-worker jq session borrowing `parent`'s preloaded `--arg`/`--argjson`/`--rawfile`/
+// `--slurpfile`/`--args`/`--jsonargs`/environment slices without re-opening files or re-parsing args.
+@(private)
+shared_query_init_jq_borrowed :: proc(
+	parent: ^Shared_Query_State,
+	o: ^Options,
+	cfg: ^Render_Config,
+	plan: ^jq.Plan,
+	osink: ^Out_Stream,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+) -> ^Shared_Query_State {
+	sh, balloc := shared_query_alloc_base(o, cfg, osink, stderr_w, alloc)
+	sh.preloaded_borrowed = true
+	sh.cli_vars = parent.cli_vars
+	sh.cli_pos = parent.cli_pos
+	sh.cli_env = parent.cli_env
+	sh.xml_schema_desc = parent.xml_schema_desc
+
+	to_needs_overlay := false
+	if o.has_to && o.to_render == .None {
+		if te, tok := engine.entry_of_spec(o.to_spec); tok && !te.tabular && te.format != nil && te.format.facts != {} {
+			to_needs_overlay = true
+		}
+	}
+	fast_json := engine.Fast_Json_Mode.None
+	if !o.raw && !o.skip_bad && o.budget == {} && (o.dups == .Default || o.dups == .Last) && is_plain_json_output(o, cfg) {
+		fast_json = .Compact if o.compact else (.Pretty2 if (!o.tab && o.indent == 2) else .None)
+	}
+	stury.session_init_jq(&sh.session, parent.main_prog, plan, {
+		budget            = o.budget,
+		budget_alloc      = balloc,
+		budget_exceeded   = &sh.budget_guard.exceeded if o.budget.memory > 0 else nil,
+		want_paths        = o.where_mode,
+		track_exit_status = o.exit_status,
+		needs_overlay     = to_needs_overlay,
+		need_stream_prog  = o.stream,
+		fast_json         = fast_json,
+		build_config      = BUILD_CONFIG,
+		env_entries       = sh.cli_env,
+		vars              = sh.cli_vars,
+		pos               = sh.cli_pos,
+		hooks             = cli_session_hooks(sh),
+	}, alloc)
+	zone_cache_init(&sh.zones, sh.locked_alloc)
+	return sh
+}
+
 @(private = "file")
 destroy_cli_preloaded :: proc(sh: ^Shared_Query_State, a: runtime.Allocator) {
+	if sh.preloaded_borrowed {
+		sh.cli_vars = nil
+		sh.cli_pos = nil
+		sh.cli_env = nil
+		return
+	}
 	for &pv, i in sh.cli_vars {
 		if pv.has_doc { tape.destroy_document(&pv.doc) }
 		for &sd in pv.doc_list { tape.destroy_document(&sd) }

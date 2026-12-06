@@ -710,3 +710,95 @@ follow_max_memory_enforced_on_unterminated_line :: proc(t: ^testing.T) {
 	testing.expect_value(t, rcode, 5)
 	testing.expect(t, strings.contains(rerr, "memory limit"), rerr)
 }
+
+@(test)
+follow_sql_stream_limit_and_offset :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 1. Streaming SQL `WHERE ... LIMIT 2` stops `--follow` cleanly once 2 matching rows arrive (no stop signal needed).
+	{
+		path := write_tmp_file(t, dir, "events.ndjson", transmute([]u8)string(
+			"{\"id\":1,\"level\":\"info\"}\n{\"id\":2,\"level\":\"err\"}\n",
+		)); defer delete(path)
+
+		code, out, err := run_follow_live(
+			t,
+			{"--follow", "-c", "--from", "ndjson", "--sql", `SELECT id, level FROM _ WHERE level = 'err' LIMIT 2`, path},
+			path,
+			proc(c: ^Follow_Driver_Ctx) {
+				if !sync_buf_wait_contains(c.out, `{"id":2,"level":"err"}` + "\n") {
+					driver_fail(c, "missing first matching SQL row")
+					return
+				}
+				if !append_bytes(c.path, transmute([]u8)string(
+					"{\"id\":3,\"level\":\"info\"}\n{\"id\":4,\"level\":\"err\"}\n{\"id\":5,\"level\":\"err\"}\n",
+				)) {
+					driver_fail(c, "append failed")
+					return
+				}
+			},
+		)
+		defer { delete(out); delete(err) }
+		testing.expect_value(t, code, 0)
+		testing.expect_value(t, out, "{\"id\":2,\"level\":\"err\"}\n{\"id\":4,\"level\":\"err\"}\n")
+		testing.expect_value(t, err, "")
+	}
+
+	// 2. Streaming SQL `OFFSET 1 LIMIT 2` skips the first matching row, emits the next 2, and exits cleanly.
+	{
+		path := write_tmp_file(t, dir, "off.ndjson", transmute([]u8)string(
+			"{\"id\":10}\n{\"id\":20}\n",
+		)); defer delete(path)
+
+		code, out, err := run_follow_live(
+			t,
+			{"--follow", "-c", "--from", "ndjson", "--sql", `SELECT id FROM _ WHERE id >= 10 OFFSET 1 LIMIT 2`, path},
+			path,
+			proc(c: ^Follow_Driver_Ctx) {
+				if !sync_buf_wait_contains(c.out, "{\"id\":20}\n") {
+					driver_fail(c, "missing post-offset row 20")
+					return
+				}
+				if !append_bytes(c.path, transmute([]u8)string("{\"id\":30}\n{\"id\":40}\n")) {
+					driver_fail(c, "append failed")
+					return
+				}
+			},
+		)
+		defer { delete(out); delete(err) }
+		testing.expect_value(t, code, 0)
+		testing.expect_value(t, out, "{\"id\":20}\n{\"id\":30}\n")
+		testing.expect_value(t, err, "")
+	}
+
+	// 3. `LIMIT 0` exits immediately on an empty followed file without hanging.
+	{
+		empty_p := write_tmp_file(t, dir, "empty.ndjson", nil); defer delete(empty_p)
+		code, out, err := run_follow_live(
+			t,
+			{"--follow", "-c", "--from", "ndjson", "--sql", `SELECT id FROM _ LIMIT 0`, empty_p},
+			empty_p,
+			proc(_: ^Follow_Driver_Ctx) {},
+		)
+		defer { delete(out); delete(err) }
+		testing.expect_value(t, code, 0)
+		testing.expect_value(t, out, "")
+		testing.expect_value(t, err, "")
+	}
+
+	// 4. Blocking SQL clauses combined with `LIMIT` (`ORDER BY`, `GROUP BY`, `DISTINCT`) remain rejected with exit 2.
+	{
+		path := write_tmp_file(t, dir, "blk.ndjson", transmute([]u8)string("{\"id\":1}\n")); defer delete(path)
+		for q in ([]string{
+			`SELECT id FROM _ ORDER BY id LIMIT 2`,
+			`SELECT id, COUNT(*) FROM _ GROUP BY id LIMIT 2`,
+			`SELECT DISTINCT id FROM _ LIMIT 2`,
+		}) {
+			r := invoke({"--follow", "--from", "ndjson", "--sql", q, path})
+			defer run_out_destroy(&r)
+			testing.expectf(t, r.code == 2, "expected exit 2 for %q, got %d (stderr=%q)", q, r.code, r.stderr)
+			testing.expect(t, strings.contains(r.stderr, "blocking SQL"), r.stderr)
+		}
+	}
+}

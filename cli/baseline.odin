@@ -468,6 +468,9 @@ emit_baselined_lines :: proc(r: ^CI_Report, stderr_w: io.Writer, is_filter: bool
 				fmt.wprintf(stderr_w, "%s: %s\n", disp, f.message)
 			}
 		}
+		if f.snippet != "" {
+			_, _ = io.write_string(stderr_w, f.snippet)
+		}
 	}
 	if truncated && max_errors > 0 {
 		if is_filter {

@@ -611,9 +611,9 @@ run_follow_query :: proc(
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 ) -> int {
-	if sh.lang == .Sql && sh.sql_prog != nil && sh.sql_prog.exec_mode == .Pipeline {
+	if sh.lang == .Sql && sh.sql_prog != nil && sh.sql_prog.exec_mode == .Pipeline && !worker.sql_run.stream_limit {
 		if stderr_w.procedure != nil {
-			fmt.wprintln(stderr_w, "stury: error: --follow cannot be combined with blocking SQL clauses (GROUP BY, ORDER BY, DISTINCT, LIMIT, OFFSET, CTE, or RIGHT/FULL JOIN)")
+			fmt.wprintln(stderr_w, "stury: error: --follow cannot be combined with blocking SQL clauses (GROUP BY, ORDER BY, DISTINCT, CTE, or RIGHT/FULL JOIN)")
 		}
 		return EXIT_USAGE
 	}
@@ -664,6 +664,14 @@ run_follow_query :: proc(
 
 	if pcode := explain_and_pin_serial_records(o, plan, sp, eff_fr, false, pin, stderr_w, alloc); pcode != EXIT_OK {
 		return flush_and_teardown(worker, osink, stderr_w, alloc, pcode, false)
+	}
+	if sh.lang == .Sql && worker.sql_run.stream_limit && sh.sql_prog != nil && sh.sql_prog.stmt != nil && sh.sql_prog.stmt.has_limit && sh.sql_prog.stmt.limit == 0 {
+		worker.sql_run.limit_reached = true
+		code := flush_and_teardown(worker, osink, stderr_w, alloc, EXIT_OK, true)
+		quarantine_close(qw, stderr_w)
+		if qw != nil && qw.write_failed { return EXIT_USAGE }
+		if code != EXIT_OK { return code }
+		return finalize_shared_status(o, sh, osink, stderr_w)
 	}
 
 	ro := read_opts_of(o, sp, nil)

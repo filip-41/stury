@@ -275,7 +275,7 @@ fmt_one_file :: proc(
 ) -> (code: int, open_err: bool, io_fatal: bool) {
 	if walk_report_unlisted(o, p, stderr_w) { return EXIT_OK, true, false }
 	disp := "<stdin>" if p == "-" else p
-	sp, fr := detect_file_spec(o, p)
+	sp, fr := detect_file_spec(o, p, alloc)
 	e, _ := engine.entry_of_spec(sp)
 	v, rok := read_input_view_ci(ci_rep, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e))
 	if !rok { return EXIT_RUNTIME if v.data_err else EXIT_OK, !v.data_err, false }
@@ -520,8 +520,12 @@ fmt_one_file :: proc(
 run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io.Writer, runner: ^tape.Runner, alloc: runtime.Allocator, rctx: ^Run_Ctx = nil) -> int {
 	if !preflight_in_place(o, true, stderr_w, alloc) { return EXIT_USAGE }
 	fast_exit := rctx_fast_exit(rctx)
+	par_guard: Locked_Allocator
+	lalloc := locked_allocator_of(&par_guard, alloc)
+	defer if !fast_exit { locked_allocator_destroy(&par_guard) }
+
 	sc_cache: Schema_Cache
-	schema_cache_init(&sc_cache, alloc)
+	schema_cache_init(&sc_cache, lalloc)
 	defer if !fast_exit { schema_cache_destroy(&sc_cache) }
 	if o.schema_file != "" {
 		if _, ok := schema_cache_get(&sc_cache, o, o.schema_file, stderr_w, stdin_override); !ok {
@@ -571,6 +575,28 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 	docs_written, changed_count := 0, 0
 	has_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
 
+	can_par_files := runner != nil && runner.threads > 0 && len(paths) >= 2 &&
+		!to_one_doc && !o.unbuffered && !o.explain &&
+		o.budget.memory == 0 && o.budget.steps == 0 && !paths_contain_stdin(paths)
+	if can_par_files && o.in_place && fmt_has_duplicate_targets(paths, alloc) {
+		can_par_files = false
+	}
+	handled_par := false
+	if can_par_files {
+		pcode, popen, pworst, pchanged, handled, fatal_ret := fmt_files_parallel(
+			o, &sc_cache, paths, stdin_override, target_osink, stderr_w, runner, alloc, lalloc,
+			ci_ptr, report_base_dir, has_rules, fast_exit,
+		)
+		if fatal_ret { return pcode }
+		if handled {
+			handled_par = true
+			has_open_err = popen
+			worst = pworst
+			changed_count = pchanged
+		}
+	}
+
+	if !handled_par {
 	for p, pidx in paths {
 		if ci_ptr != nil && ci_ptr.oom { break }
 		fp: File_Policy
@@ -609,6 +635,7 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 		worst = max(worst, code)
 		if to_one_doc && code != EXIT_OK { break }
 	}
+	}
 	if to_one_doc {
 		if worst == EXIT_OK && !has_open_err {
 			if !out_stream_flush(&one_doc_osink) { return report_stdout_error(stderr_w, one_doc_osink.io_err) }
@@ -625,6 +652,208 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 		fmt.wprintf(stderr_w, "stury: %d of %d files %s\n", changed_count, len(paths), "would change" if o.check else "changed")
 	}
 	return EXIT_USAGE if has_open_err else worst
+}
+
+@(private = "file")
+fmt_has_duplicate_targets :: proc(paths: []string, alloc: runtime.Allocator) -> bool {
+	seen, serr := make(map[string]struct{}, len(paths), alloc)
+	if serr != nil { return true }
+	defer {
+		for k in seen { delete(k, alloc) }
+		delete(seen)
+	}
+	for p in paths {
+		raw, ok := canonical_path_of(p, alloc)
+		if !ok {
+			cerr: runtime.Allocator_Error
+			raw, cerr = ci_resolve_abs_clean(p, alloc)
+			if cerr != nil { return true }
+		}
+		clean, clerr := ci_clean_slashes(raw, alloc)
+		delete(raw, alloc)
+		if clerr != nil { return true }
+		key := clean
+		when ODIN_OS == .Windows {
+			lower, lerr := strings.to_lower(clean, alloc)
+			delete(clean, alloc)
+			if lerr != nil { return true }
+			key = lower
+		}
+		if key in seen {
+			delete(key, alloc)
+			return true
+		}
+		seen[key] = {}
+	}
+	return false
+}
+
+@(private = "file")
+Fmt_File_Slot :: struct {
+	bufs:     Par_File_Buffers,
+	file_o:   Options,
+	fp:       File_Policy,
+	has_fp:   bool,
+	sc:       ^schema.Compiled,
+	path:     string,
+	code:     int,
+	open_err: bool,
+	io_fatal: bool,
+	io_err:   io.Error,
+	changed:  bool,
+}
+
+@(private = "file")
+fmt_files_parallel :: proc(
+	o: ^Options,
+	sc_cache: ^Schema_Cache,
+	paths: []string,
+	stdin_override: Maybe([]u8),
+	osink: ^Out_Stream,
+	stderr_w: io.Writer,
+	runner: ^tape.Runner,
+	alloc, lalloc: runtime.Allocator,
+	ci_ptr: ^CI_Report,
+	report_base_dir: string,
+	has_rules: bool,
+	fast_exit: bool,
+) -> (fatal_code: int, has_open_err: bool, worst, changed_count: int, handled, fatal_ret: bool) {
+	wave_cap := min(len(paths), (runner.threads + 1) * 4)
+	if wave_cap < 2 { return EXIT_OK, false, EXIT_OK, 0, false, false }
+
+	slots, serr := make([]Fmt_File_Slot, wave_cap, lalloc)
+	if serr != nil { return EXIT_OK, false, EXIT_OK, 0, false, false }
+	for &s in slots {
+		par_file_buffers_init(&s.bufs, lalloc, ci_ptr, "stury fmt --check", report_base_dir)
+	}
+	defer if !fast_exit {
+		for &s in slots {
+			if s.has_fp { file_policy_destroy(&s.fp) }
+			par_file_buffers_destroy(&s.bufs)
+		}
+		delete(slots, lalloc)
+	}
+
+	cli_schema := .Schema in o.cli_set
+	base_sc: ^schema.Compiled
+	if !has_rules && o.schema_file != "" && cli_schema {
+		sc_ok: bool
+		base_sc, sc_ok = schema_cache_get(sc_cache, o, o.schema_file, stderr_w, stdin_override)
+		if !sc_ok { return EXIT_USAGE, false, EXIT_OK, 0, true, true }
+	}
+
+	Fmt_Files_Job :: struct {
+		slots:          []Fmt_File_Slot,
+		stdin_override: Maybe([]u8),
+		lalloc:         runtime.Allocator,
+		use_ci:         bool,
+		cli_schema:     bool,
+	}
+
+	run_slot :: proc(arg: rawptr, k: int) {
+		j := (^Fmt_Files_Job)(arg)
+		s := &j.slots[k]
+		slot_osink: Out_Stream
+		out_stream_init(&slot_osink, bytes.buffer_to_stream(&s.bufs.out_buf), false, false)
+		slot_ci := &s.bufs.ci if j.use_ci else nil
+		local_docs := 0
+		s.code, s.open_err, s.io_fatal = fmt_one_file(
+			&s.file_o, s.sc, s.path, j.stdin_override,
+			&slot_osink, strings.to_writer(&s.bufs.err_sb),
+			nil, false, &local_docs, j.lalloc,
+			skip_release = false, changed = &s.changed, ci_rep = slot_ci,
+			diff_alloc = j.lalloc, validate_schema = j.cli_schema,
+		)
+		if !out_stream_flush(&slot_osink) {
+			s.io_fatal = true
+		}
+		s.io_err = slot_osink.io_err
+	}
+
+	job := Fmt_Files_Job{
+		slots          = slots,
+		stdin_override = stdin_override,
+		lalloc         = lalloc,
+		use_ci         = ci_ptr != nil,
+		cli_schema     = cli_schema,
+	}
+
+	usage_sb := strings.builder_make(alloc)
+	defer strings.builder_destroy(&usage_sb)
+	usage_w := strings.to_writer(&usage_sb)
+
+	for base := 0; base < len(paths); base += wave_cap {
+		if ci_ptr != nil && ci_ptr.oom { break }
+		wave_n := min(len(paths) - base, wave_cap)
+		run_n := wave_n
+		usage_failed := false
+		strings.builder_reset(&usage_sb)
+
+		for k in 0 ..< wave_n {
+			s := &slots[k]
+			if s.has_fp { file_policy_destroy(&s.fp); s.has_fp = false }
+			par_file_buffers_reset(&s.bufs)
+			s.code, s.open_err, s.io_fatal, s.io_err, s.changed = EXIT_OK, false, false, .None, false
+			p := paths[base + k]
+			s.path = p
+			s.file_o = o^
+			s.sc = base_sc
+
+			if has_rules {
+				s.fp = resolve_file_policy(o, p, alloc, track_rules = false)
+				s.has_fp = true
+				s.file_o = options_with_policy(o, &s.fp)
+				s.sc = nil
+			}
+			need_xml_schema := false
+			if !cli_schema && s.file_o.schema_file != "" && s.file_o.xml_arrays == .Schema {
+				fsp, _ := detect_file_spec(&s.file_o, p, alloc)
+				if fe, fok := engine.entry_of_spec(fsp); fok && .Xml_Arrays in fe.caps {
+					need_xml_schema = true
+				}
+			}
+			if s.file_o.schema_file != "" && (cli_schema || need_xml_schema) && s.sc == nil {
+				sc_ok: bool
+				s.sc, sc_ok = schema_cache_get(sc_cache, &s.file_o, s.file_o.schema_file, usage_w, stdin_override)
+				if !sc_ok {
+					run_n = k
+					usage_failed = true
+					break
+				}
+			}
+			// Disable nested thread pools inside each per-file worker.
+			s.file_o.threads = 1
+		}
+
+		if run_n > 0 {
+			tape.fan_each(runner, run_n, run_slot, &job)
+		}
+
+		for k in 0 ..< run_n {
+			s := &slots[k]
+			if !par_file_buffers_flush_io(&s.bufs, osink, stderr_w) {
+				return report_stdout_error(stderr_w, osink.io_err), has_open_err, worst, changed_count, true, true
+			}
+			if s.io_fatal {
+				return report_stdout_error(stderr_w, s.io_err if s.io_err != .None else osink.io_err), has_open_err, worst, changed_count, true, true
+			}
+			if s.changed { changed_count += 1 }
+			if s.open_err {
+				has_open_err = true
+				continue
+			}
+			if !par_file_buffers_merge_ci(&s.bufs, ci_ptr, s.path) { break }
+			worst = max(worst, s.code)
+		}
+
+		if usage_failed {
+			if strings.builder_len(usage_sb) > 0 && stderr_w.procedure != nil {
+				_, _ = io.write_string(stderr_w, strings.to_string(usage_sb))
+			}
+			return EXIT_USAGE, has_open_err, worst, changed_count, true, true
+		}
+	}
+	return EXIT_OK, has_open_err, worst, changed_count, true, false
 }
 
 // ---- `stury edit` ----

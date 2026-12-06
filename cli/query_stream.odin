@@ -212,7 +212,7 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 			continue
 		}
 		disp := "<stdin>" if p == "-" else p
-		sp, fr := detect_file_spec(hc.o, p)
+		sp, fr := detect_file_spec(hc.o, p, hc.alloc)
 		e, _ := engine.entry_of_spec(sp)
 		if hc.raw_lines {
 			bs, ok := open_query_byte_stream(p, hc.stdin_override, hc.osink, hc.stderr_w, hc.alloc)
@@ -837,6 +837,7 @@ stream_stdin_delim :: proc(
 	pin: ^Plan_Pin_State,
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
+	first_rec_out: ^[dynamic]u8 = nil,
 ) -> (handled, had_bad: bool, exit_code: int) {
 	if o.each || o.null_input || o.raw_input || o.slurp || o.stream { return false, false, EXIT_OK }
 	sh := sh_of(worker)
@@ -940,6 +941,9 @@ stream_stdin_delim :: proc(
 			continue
 		}
 		rec_no += 1
+		if first_rec_out != nil && len(first_rec_out^) == 0 && len(span) > 0 && len(span) <= 65536 {
+			_, _ = append(first_rec_out, ..span)
+		}
 		err_line_off := start_line if is_json_pipe else (line_base - 1)
 		err_col_off := start_col if is_json_pipe else i64(0)
 		if fr == .Seq && !had_delim {
@@ -1074,11 +1078,277 @@ run_null_input :: proc(
 	return ee, finalize_shared_status(o, sh, osink, stderr_w), wex.hook_ctx.has_open_err, false
 }
 
+@(private = "file")
+Each_File_Slot :: struct {
+	file_o:   Options,
+	path:     string,
+	out_buf:  bytes.Buffer,
+	err_sb:   strings.Builder,
+	osink:    Out_Stream,
+	sh:       ^Shared_Query_State,
+	worker:   ^Query_Worker,
+	fcode:    int,
+	open_err: bool,
+	halted:   bool,
+	io_fatal: bool,
+}
+
+@(private = "file")
+run_jq_each_one_file :: proc(
+	o: ^Options,
+	cfg: ^Render_Config,
+	plan: ^query.Plan,
+	sh: ^Shared_Query_State,
+	worker: ^Query_Worker,
+	osink: ^Out_Stream,
+	emit: engine.Emitter,
+	qw: ^Quarantine_Writer,
+	pin: ^Plan_Pin_State,
+	p: string,
+	show_labels: bool,
+	stdin_override: Maybe([]u8),
+	runner: ^tape.Runner,
+	base_runner: ^tape.Runner,
+	lazy_pool: ^host.Pool,
+	has_lazy_pool: ^bool,
+	parallel_allowed: bool,
+	parallel_min_bytes: int,
+	single_total_paths: bool,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+) -> (fcode: int, file_open_err, halted, pin_failed: bool) {
+	single_path := [1]string{p}
+	if show_labels && o.join {
+		sh.each_join_label = p
+		osink.file_label, osink.open_line = "", false
+	} else {
+		sh.each_join_label = ""
+		osink.file_label, osink.open_line = p if show_labels else "", false
+	}
+
+	sync.mutex_lock(&sh.merge_lock)
+	if sh.merge.err_msg != "" { delete(sh.merge.err_msg, sh.locked_alloc) }
+	if sh.merge.halt_msg != "" { delete(sh.merge.halt_msg, sh.locked_alloc) }
+	for d in sh.deferred_errs { delete(d.msg, sh.locked_alloc) }
+	clear(&sh.deferred_errs)
+	sh.merge = {}
+	sync.atomic_store(&sh.had_any_err, 0)
+	sync.mutex_unlock(&sh.merge_lock)
+	worker.has_ok_rec = false
+
+	fcode = EXIT_OK
+	if o.null_input {
+		ee, ncode, oerr, pfail := run_null_input(o, cfg, plan, sh, worker, osink, emit, pin, single_path[:], stdin_override, runner, stderr_w, alloc)
+		if pfail {
+			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
+			return ncode, false, false, true
+		}
+		file_open_err = oerr
+		fcode = ncode
+		if ee == .Halted {
+			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = (fcode == EXIT_OK && !oerr))
+			return fcode, file_open_err, true, false
+		}
+	} else if !o.slurp && (.Inputs in sh.serial_flags) {
+		fcode = run_jq_inputs_loop(o, cfg, plan, sh, worker, osink, emit, pin, single_path[:], stdin_override, runner, stderr_w, alloc)
+		if sh.merge.has_err && sh.merge.err_kind == .Halted {
+			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = (fcode == EXIT_OK))
+			return fcode, false, true, false
+		}
+		if fcode == EXIT_USAGE { file_open_err = true }
+	} else if o.raw_input || o.slurp || o.stream {
+		fcode = run_jq_special(o, cfg, plan, sh, worker, osink, emit, qw, pin, single_path[:], stdin_override, runner, stderr_w, alloc)
+		if sh.merge.has_err && sh.merge.err_kind == .Halted {
+			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = (fcode == EXIT_OK))
+			return fcode, false, true, false
+		}
+		if fcode == EXIT_USAGE { file_open_err = true }
+	} else {
+		if walk_report_unlisted(o, p, stderr_w) {
+			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
+			return EXIT_OK, true, false, false
+		}
+		disp := "<stdin>" if p == "-" else p
+		sp, fr := detect_file_spec(o, p, alloc)
+		fe, _ := engine.entry_of_spec(sp)
+		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(fe))
+		if !rok {
+			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
+			return EXIT_RUNTIME if v.data_err else EXIT_OK, !v.data_err, false, false
+		}
+		b := v.data
+		size_hint := i64(len(b)) if single_total_paths else i64(0)
+		cur_runner := ensure_lazy_pool(base_runner, lazy_pool, has_lazy_pool, o, size_hint) if (runner == nil && parallel_allowed && lazy_pool != nil && len(b) >= parallel_min_bytes) else runner
+		bad_ctx: Quarantine_Bad_Ctx
+		res, pcode := exec_query_on_bytes(o, cfg, plan, sh, worker, osink, emit, qw, cur_runner, b, disp, sp, fr, 0, 1, &bad_ctx, pin, stderr_w, alloc)
+		if pcode != EXIT_OK {
+			input_view_release(&v)
+			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
+			return pcode, false, false, true
+		}
+		fcode = handle_shared_result(o, sh, res, disp, b, sp, stderr_w, alloc)
+		input_view_release(&v)
+		if res.err == .Halted {
+			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = (fcode == EXIT_OK))
+			return fcode, false, true, false
+		}
+		if res.bad_records > 0 && o.skip_bad {
+			if stderr_w.procedure != nil {
+				fmt.wprintf(stderr_w, "stury: %s: %d bad record%s skipped\n", disp, res.bad_records, "" if res.bad_records == 1 else "s")
+			}
+			if fcode < EXIT_RUNTIME { fcode = EXIT_RUNTIME }
+		}
+	}
+
+	flush_file := (fcode == EXIT_OK || (o.exit_status && fcode == EXIT_FALSY)) && !file_open_err
+	if tcode := finish_query_writers(worker, osink, stderr_w, alloc, flush_render = flush_file); tcode != EXIT_OK && fcode == EXIT_OK {
+		fcode = tcode
+	}
+	return fcode, file_open_err, false, false
+}
+
+@(private = "file")
+run_jq_each_files_parallel :: proc(
+	o: ^Options,
+	cfg: ^Render_Config,
+	plan: ^query.Plan,
+	jq_plan: ^jq.Plan,
+	sh: ^Shared_Query_State,
+	osink: ^Out_Stream,
+	paths: []string,
+	stdin_override: Maybe([]u8),
+	runner: ^tape.Runner,
+	show_labels: bool,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+) -> (code: int, handled: bool) {
+	wave_cap := min(len(paths), (runner.threads + 1) * 4)
+	if wave_cap < 2 { return EXIT_OK, false }
+
+	guard: Locked_Allocator
+	lalloc := locked_allocator_of(&guard, alloc)
+	defer locked_allocator_destroy(&guard)
+
+	slots, serr := make([]Each_File_Slot, wave_cap, lalloc)
+	if serr != nil { return EXIT_OK, false }
+	inited := 0
+	cleanup_slots :: proc(slots: []Each_File_Slot, count: int, lalloc: runtime.Allocator) {
+		for i in 0 ..< count {
+			s := &slots[i]
+			if s.worker != nil { free_query_worker(s.worker) }
+			if s.sh != nil { shared_query_destroy(s.sh) }
+			bytes.buffer_destroy(&s.out_buf)
+			strings.builder_destroy(&s.err_sb)
+		}
+		delete(slots, lalloc)
+	}
+	for k in 0 ..< wave_cap {
+		s := &slots[k]
+		s.file_o = o^
+		s.file_o.threads = 1
+		bytes.buffer_init_allocator(&s.out_buf, 0, 0, lalloc)
+		s.err_sb = strings.builder_make(lalloc)
+		out_stream_init(&s.osink, bytes.buffer_to_stream(&s.out_buf), false, cfg.color)
+		slot_sh := shared_query_init_jq_borrowed(sh, &s.file_o, cfg, jq_plan, &s.osink, strings.to_writer(&s.err_sb), lalloc)
+		if slot_sh == nil || slot_sh.init_oom {
+			if slot_sh != nil { shared_query_destroy(slot_sh) }
+			bytes.buffer_destroy(&s.out_buf)
+			strings.builder_destroy(&s.err_sb)
+			cleanup_slots(slots, inited, lalloc)
+			return EXIT_OK, false
+		}
+		slot_w, wok := new_query_worker(slot_sh, slot_sh.locked_alloc, true)
+		if !wok || slot_w == nil {
+			shared_query_destroy(slot_sh)
+			bytes.buffer_destroy(&s.out_buf)
+			strings.builder_destroy(&s.err_sb)
+			cleanup_slots(slots, inited, lalloc)
+			return EXIT_OK, false
+		}
+		slot_sh.serial_worker = slot_w
+		s.sh = slot_sh
+		s.worker = slot_w
+		inited += 1
+	}
+	defer cleanup_slots(slots, inited, lalloc)
+
+	Each_Files_Job :: struct {
+		cfg:            ^Render_Config,
+		plan:           ^query.Plan,
+		slots:          []Each_File_Slot,
+		stdin_override: Maybe([]u8),
+		show_labels:    bool,
+		lalloc:         runtime.Allocator,
+	}
+
+	run_slot :: proc(arg: rawptr, k: int) {
+		j := (^Each_Files_Job)(arg)
+		s := &j.slots[k]
+		err_w := strings.to_writer(&s.err_sb)
+		emit := engine.Emitter{fn = out_sink_emit, data = &s.osink}
+		dummy_qw: Quarantine_Writer
+		dummy_pin: Plan_Pin_State
+		s.fcode, s.open_err, s.halted, _ = run_jq_each_one_file(
+			&s.file_o, j.cfg, j.plan, s.sh, s.worker, &s.osink, emit, &dummy_qw, &dummy_pin,
+			s.path, j.show_labels, j.stdin_override, nil, nil, nil, nil, false, 0, false, err_w, j.lalloc,
+		)
+		if !out_stream_flush(&s.osink) || s.osink.failed {
+			s.io_fatal = true
+		}
+	}
+
+	job := Each_Files_Job{
+		cfg            = cfg,
+		plan           = plan,
+		slots          = slots,
+		stdin_override = stdin_override,
+		show_labels    = show_labels,
+		lalloc         = lalloc,
+	}
+
+	has_open_err, worst := false, EXIT_OK
+	for base := 0; base < len(paths); base += wave_cap {
+		wave_n := min(len(paths) - base, wave_cap)
+		for k in 0 ..< wave_n {
+			s := &slots[k]
+			bytes.buffer_reset(&s.out_buf)
+			strings.builder_reset(&s.err_sb)
+			s.osink.failed, s.osink.io_err, s.osink.cursor, s.osink.total_written, s.osink.open_line, s.osink.last_byte = false, .None, 0, 0, false, 0
+			s.path = paths[base + k]
+			s.fcode, s.open_err, s.halted, s.io_fatal = EXIT_OK, false, false, false
+		}
+
+		tape.fan_each(runner, wave_n, run_slot, &job)
+
+		for k in 0 ..< wave_n {
+			s := &slots[k]
+			if bytes.buffer_length(&s.out_buf) > 0 {
+				if !out_stream_write(osink, bytes.buffer_to_bytes(&s.out_buf)) {
+					return report_out_stream_error(osink, stderr_w), true
+				}
+			}
+			if strings.builder_len(s.err_sb) > 0 && stderr_w.procedure != nil {
+				_, _ = io.write_string(stderr_w, strings.to_string(s.err_sb))
+			}
+			if s.io_fatal || osink.failed {
+				return report_out_stream_error(osink, stderr_w), true
+			}
+			if s.halted {
+				return s.fcode, true
+			}
+			if s.open_err { has_open_err = true }
+			worst = max(worst, s.fcode)
+		}
+	}
+	return EXIT_USAGE if has_open_err else worst, true
+}
+
 @(private)
 run_jq_each_files :: proc(
 	o: ^Options,
 	cfg: ^Render_Config,
 	plan: ^query.Plan,
+	jq_plan: ^jq.Plan,
 	sh: ^Shared_Query_State,
 	worker: ^Query_Worker,
 	osink: ^Out_Stream,
@@ -1096,105 +1366,37 @@ run_jq_each_files :: proc(
 	alloc: runtime.Allocator,
 ) -> int {
 	show_labels := !o.no_filename && (len(paths) > 1 || o.walked)
+	can_par_each := jq_plan != nil && len(paths) >= 2 && o.threads != 1 &&
+		!o.unbuffered && !o.explain && o.plan_out == "" && o.plan_file == "" &&
+		o.budget.memory == 0 && o.budget.steps == 0 &&
+		!sh.has_aux && len(o.with_sources) == 0 && !plan_has_uri_aux(plan) &&
+		(qw == nil || !qw.active) && !paths_contain_stdin(paths) &&
+		(base_runner != nil || o.threads > 1 || len(paths) >= 4)
+	if can_par_each {
+		par_runner := ensure_lazy_pool(base_runner, lazy_pool, has_lazy_pool, o)
+		if par_runner != nil && par_runner.threads > 0 {
+			if pcode, handled := run_jq_each_files_parallel(o, cfg, plan, jq_plan, sh, osink, paths, stdin_override, par_runner, show_labels, stderr_w, alloc); handled {
+				return pcode
+			}
+		}
+	}
+
 	has_open_err, worst := false, EXIT_OK
 	runner := ensure_lazy_pool(base_runner, lazy_pool, has_lazy_pool, o) if (parallel_allowed && (base_runner != nil || (o.threads > 1 && (o.explain || o.plan_out != "" || o.plan_file != "")))) else nil
 
 	for p in paths {
-		single_path := [1]string{p}
-		if show_labels && o.join {
-			sh.each_join_label = p
-			osink.file_label, osink.open_line = "", false
-		} else {
-			sh.each_join_label = ""
-			osink.file_label, osink.open_line = p if show_labels else "", false
+		fcode, file_open_err, halted, pin_failed := run_jq_each_one_file(
+			o, cfg, plan, sh, worker, osink, emit, qw, pin,
+			p, show_labels, stdin_override, runner, base_runner, lazy_pool, has_lazy_pool,
+			parallel_allowed, parallel_min_bytes, len(paths) == 1, stderr_w, alloc,
+		)
+		if pin_failed {
+			return EXIT_USAGE if has_open_err else fcode
 		}
-
-		sync.mutex_lock(&sh.merge_lock)
-		if sh.merge.err_msg != "" { delete(sh.merge.err_msg, sh.locked_alloc) }
-		if sh.merge.halt_msg != "" { delete(sh.merge.halt_msg, sh.locked_alloc) }
-		for d in sh.deferred_errs { delete(d.msg, sh.locked_alloc) }
-		clear(&sh.deferred_errs)
-		sh.merge = {}
-		sync.atomic_store(&sh.had_any_err, 0)
-		sync.mutex_unlock(&sh.merge_lock)
-		worker.has_ok_rec = false
-
-		fcode := EXIT_OK
-		file_open_err := false
-		if o.null_input {
-			ee, ncode, oerr, pfail := run_null_input(o, cfg, plan, sh, worker, osink, emit, pin, single_path[:], stdin_override, runner, stderr_w, alloc)
-			if pfail {
-				_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
-				return EXIT_USAGE if has_open_err else ncode
-			}
-			file_open_err = oerr
-			if oerr { has_open_err = true }
-			fcode = ncode
-			if ee == .Halted {
-				_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = (fcode == EXIT_OK && !oerr))
-				return fcode
-			}
-		} else if !o.slurp && (.Inputs in sh.serial_flags) {
-			fcode = run_jq_inputs_loop(o, cfg, plan, sh, worker, osink, emit, pin, single_path[:], stdin_override, runner, stderr_w, alloc)
-			if sh.merge.has_err && sh.merge.err_kind == .Halted {
-				_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = (fcode == EXIT_OK))
-				return fcode
-			}
-			if fcode == EXIT_USAGE { has_open_err = true }
-		} else if o.raw_input || o.slurp || o.stream {
-			fcode = run_jq_special(o, cfg, plan, sh, worker, osink, emit, qw, pin, single_path[:], stdin_override, runner, stderr_w, alloc)
-			if sh.merge.has_err && sh.merge.err_kind == .Halted {
-				_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = (fcode == EXIT_OK))
-				return fcode
-			}
-			if fcode == EXIT_USAGE { has_open_err = true }
-		} else {
-			if walk_report_unlisted(o, p, stderr_w) {
-				has_open_err = true
-				_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
-				continue
-			}
-			disp := "<stdin>" if p == "-" else p
-			sp, fr := detect_file_spec(o, p)
-			fe, _ := engine.entry_of_spec(sp)
-			v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(fe))
-			if !rok {
-				if v.data_err {
-					worst = max(worst, EXIT_RUNTIME)
-				} else {
-					has_open_err = true
-				}
-				_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
-				continue
-			}
-			b := v.data
-			size_hint := i64(len(b)) if len(paths) == 1 else i64(0)
-			cur_runner := ensure_lazy_pool(base_runner, lazy_pool, has_lazy_pool, o, size_hint) if (runner == nil && parallel_allowed && len(b) >= parallel_min_bytes) else runner
-			bad_ctx: Quarantine_Bad_Ctx
-			res, pcode := exec_query_on_bytes(o, cfg, plan, sh, worker, osink, emit, qw, cur_runner, b, disp, sp, fr, 0, 1, &bad_ctx, pin, stderr_w, alloc)
-			if pcode != EXIT_OK {
-				input_view_release(&v)
-				_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
-				return EXIT_USAGE if has_open_err else pcode
-			}
-			fcode = handle_shared_result(o, sh, res, disp, b, sp, stderr_w, alloc)
-			input_view_release(&v)
-			if res.err == .Halted {
-				_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = (fcode == EXIT_OK))
-				return fcode
-			}
-			if res.bad_records > 0 && o.skip_bad {
-				if stderr_w.procedure != nil {
-					fmt.wprintf(stderr_w, "stury: %s: %d bad record%s skipped\n", disp, res.bad_records, "" if res.bad_records == 1 else "s")
-				}
-				if fcode < EXIT_RUNTIME { fcode = EXIT_RUNTIME }
-			}
+		if halted {
+			return fcode
 		}
-
-		flush_file := (fcode == EXIT_OK || (o.exit_status && fcode == EXIT_FALSY)) && !file_open_err
-		if tcode := finish_query_writers(worker, osink, stderr_w, alloc, flush_render = flush_file); tcode != EXIT_OK && fcode == EXIT_OK {
-			fcode = tcode
-		}
+		if file_open_err { has_open_err = true }
 		worst = max(worst, fcode)
 		if osink.failed { return report_out_stream_error(osink, stderr_w) }
 	}
@@ -1299,7 +1501,7 @@ run_jq_inputs_loop :: proc(
 	}
 	defer { hook_ctx_close(&wex.hook_ctx); wex.hook_ctx.paths = nil }
 	if o.explain || o.plan_out != "" || o.plan_file != "" {
-		sp, fr := detect_file_spec(o, paths[0] if len(paths) > 0 else "-")
+		sp, fr := detect_file_spec(o, paths[0] if len(paths) > 0 else "-", alloc)
 		dec := engine.decide(plan, sp, fr, {runner = runner, raw_input = o.raw_input, dups = o.dups, where_mode = o.where_mode})
 		if o.explain { explain_decision(stderr_w, plan, &dec, alloc) }
 		if pcode := plan_pin_apply(pin, &dec, stderr_w, alloc); pcode != EXIT_OK { return pcode }
@@ -1343,7 +1545,7 @@ run_jq_special :: proc(
 ) -> int {
 	if !ensure_tab_writer(o, cfg, w, osink, alloc) { return EXIT_RUNTIME }
 	if o.explain || o.plan_out != "" || o.plan_file != "" {
-		sp, fr := detect_file_spec(o, paths[0] if len(paths) > 0 else "-")
+		sp, fr := detect_file_spec(o, paths[0] if len(paths) > 0 else "-", alloc)
 		dec := engine.decide(plan, sp, fr, {runner = runner, slurp = o.slurp, raw_input = o.raw_input, dups = o.dups, where_mode = o.where_mode})
 		if o.explain { explain_decision(stderr_w, plan, &dec, alloc) }
 		if pcode := plan_pin_apply(pin, &dec, stderr_w, alloc); pcode != EXIT_OK { return pcode }
@@ -1459,7 +1661,7 @@ run_jq_special :: proc(
 			continue
 		}
 		disp := "<stdin>" if p == "-" else p
-		sp, fr := detect_file_spec(o, p)
+		sp, fr := detect_file_spec(o, p, alloc)
 		e, _ := engine.entry_of_spec(sp)
 		ro := read_opts_of(o, sp, nil)
 

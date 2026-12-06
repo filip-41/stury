@@ -47,9 +47,14 @@ Json_Streamer :: struct {
 	stack:         [dynamic]Stream_Frame,
 	str_buf:       [dynamic]u8,
 	tok_buf:       [dynamic]u8,
-	line:          i64, // 1-based physical line number
-	col:           i64, // 1-based column on current line
-	started:       bool,
+	line:            i64, // 1-based physical line number
+	col:             i64, // 1-based column on current line
+	line_buf:        [256]u8, // bounded ring buffer holding the last <=256 bytes of the current line
+	line_head:       int,
+	line_len:        int,
+	line_dropped:    i64,
+	line_reset_next: bool,
+	started:         bool,
 	in_seq_rec:    bool,
 	seq_need_rs:   bool,
 	has_pending:   bool,
@@ -119,6 +124,38 @@ json_streamer_destroy :: proc(js: ^Json_Streamer) {
 }
 
 @(private = "file")
+js_reset_line_buf :: proc "contextless" (js: ^Json_Streamer) {
+	js.line_head = 0
+	js.line_len = 0
+	js.line_dropped = 0
+	js.line_reset_next = false
+}
+
+@(private = "file")
+js_record_line_byte :: proc "contextless" (js: ^Json_Streamer, b: u8) {
+	if b == '\n' {
+		if js.line_reset_next {
+			js.line_head = 0
+			js.line_len = 0
+			js.line_dropped = 0
+		}
+		js.line_reset_next = true
+		return
+	}
+	if js.line_reset_next {
+		js_reset_line_buf(js)
+	}
+	if js.line_len < len(js.line_buf) {
+		js.line_buf[(js.line_head + js.line_len) % len(js.line_buf)] = b
+		js.line_len += 1
+	} else {
+		js.line_buf[js.line_head] = b
+		js.line_head = (js.line_head + 1) % len(js.line_buf)
+		js.line_dropped += 1
+	}
+}
+
+@(private = "file")
 js_next_byte :: proc(js: ^Json_Streamer) -> (b: u8, ok: bool) {
 	if js.has_pending {
 		js.has_pending = false
@@ -137,7 +174,73 @@ js_next_byte :: proc(js: ^Json_Streamer) -> (b: u8, ok: bool) {
 	} else {
 		js.col += 1
 	}
+	js_record_line_byte(js, b)
 	return b, true
+}
+
+@(private = "file")
+js_format_snippet :: proc(js: ^Json_Streamer, snip_buf: []u8, at_eof: bool, caret_back := -1) -> (string, bool) {
+	if js.line_len == 0 {
+		return "", false
+	}
+	work: [384]u8
+	prefix_len := 0
+	for i in 0 ..< js.line_len {
+		work[prefix_len] = js.line_buf[(js.line_head + i) % len(js.line_buf)]
+		prefix_len += 1
+	}
+	start := 0
+	if js.line_dropped > 0 {
+		// Trim any split leading UTF-8 continuation bytes after ring wrap so `tape.error_snippet` sees valid UTF-8.
+		for start < prefix_len && start < 3 && (work[start] & 0xC0) == 0x80 {
+			start += 1
+		}
+	}
+	body := work[start:prefix_len]
+	if len(body) == 0 {
+		return "", false
+	}
+	cback := caret_back
+	if cback < 0 {
+		cback = 0 if (at_eof || js.line_reset_next) else 1
+	}
+	caret_at := max(len(body) - cback, 0)
+	total_len := prefix_len
+	if !at_eof && !js.line_reset_next {
+		rem := byte_stream_unread(&js.bs)
+		avail := len(work) - total_len
+		take := 0
+		hit_eol := false
+		for take < len(rem) && take < avail {
+			rb := rem[take]
+			if rb == '\n' || rb == '\r' {
+				hit_eol = true
+				break
+			}
+			work[total_len + take] = rb
+			take += 1
+		}
+		tail_end := total_len + take
+		if !hit_eol && take > 0 {
+			// Avoid cutting a multi-byte UTF-8 sequence in the peeked tail.
+			k := tail_end
+			back := 0
+			for k > prefix_len && back < 4 {
+				k -= 1
+				back += 1
+				tb := work[k]
+				if (tb & 0xC0) != 0x80 {
+					need := 2 if (tb >= 0xC2 && tb <= 0xDF) else (3 if (tb >= 0xE0 && tb <= 0xEF) else (4 if (tb >= 0xF0 && tb <= 0xF4) else 0))
+					if need > 0 && k + need > tail_end {
+						tail_end = k
+					}
+					break
+				}
+			}
+		}
+		total_len = tail_end
+	}
+	return tape.error_snippet(snip_buf, work[start:total_len], u64(caret_at))
 }
 
 @(private = "file")
@@ -229,7 +332,7 @@ js_make_error_event :: proc(js: ^Json_Streamer, h: ^query.Heap, msg: string) -> 
 }
 
 @(private = "file")
-js_fail :: proc(js: ^Json_Streamer, h: ^query.Heap, raw_msg: string, stderr_w: io.Writer, osink: ^Out_Stream, at_eof := false) -> (ev: query.Value, has: bool, fatal: bool) {
+js_fail :: proc(js: ^Json_Streamer, h: ^query.Heap, raw_msg: string, stderr_w: io.Writer, osink: ^Out_Stream, at_eof := false, caret_back := -1) -> (ev: query.Value, has: bool, fatal: bool) {
 	l := js.line
 	c := js.col
 	if js.err_msg != "" { delete(js.err_msg, js.alloc); js.err_msg = "" }
@@ -259,7 +362,12 @@ js_fail :: proc(js: ^Json_Streamer, h: ^query.Heap, raw_msg: string, stderr_w: i
 	if js.seq || js.skip_bad {
 		if osink != nil { _ = out_stream_flush(osink) }
 		if stderr_w.procedure != nil {
-			fmt.wprintf(stderr_w, "stury: ignoring parse error: %s:%d:%d: %s\n", js.display, l, c, raw_msg)
+			snip_buf: [1024]u8
+			if snip, has_snip := js_format_snippet(js, snip_buf[:], at_eof, caret_back); has_snip {
+				fmt.wprintf(stderr_w, "stury: ignoring parse error: %s:%d:%d: %s\n%s", js.display, l, c, raw_msg, snip)
+			} else {
+				fmt.wprintf(stderr_w, "stury: ignoring parse error: %s:%d:%d: %s\n", js.display, l, c, raw_msg)
+			}
 		}
 		delete(full_msg, js.alloc)
 		json_streamer_clear_stack(js)
@@ -269,7 +377,12 @@ js_fail :: proc(js: ^Json_Streamer, h: ^query.Heap, raw_msg: string, stderr_w: i
 	}
 	if osink != nil { _ = out_stream_flush(osink) }
 	if stderr_w.procedure != nil {
-		fmt.wprintf(stderr_w, "stury: parse error: %s:%d:%d: %s\n", js.display, l, c, raw_msg)
+		snip_buf: [1024]u8
+		if snip, has_snip := js_format_snippet(js, snip_buf[:], at_eof, caret_back); has_snip {
+			fmt.wprintf(stderr_w, "stury: parse error: %s:%d:%d: %s\n%s", js.display, l, c, raw_msg, snip)
+		} else {
+			fmt.wprintf(stderr_w, "stury: parse error: %s:%d:%d: %s\n", js.display, l, c, raw_msg)
+		}
 	}
 	js.err_msg, js.err_line, js.err_col, js.had_err = full_msg, l, c, true
 	json_streamer_clear_stack(js)
@@ -481,6 +594,7 @@ json_streamer_next :: proc(
 			b2, ok2 := js_next_byte(js)
 			if ok1 && ok2 && b1 == 0xBB && b2 == 0xBF {
 				js.col = 0
+				js_reset_line_buf(js)
 			} else {
 				// Malformed BOM!
 				if osink != nil { _ = out_stream_flush(osink) }
@@ -794,13 +908,15 @@ json_streamer_next :: proc(
 			}
 			if !valid {
 				msg := "Invalid literal" if (c == 't' || c == 'f' || c == 'n') else "Invalid numeric literal"
-				e, eh, ef := js_fail(js, h, msg, stderr_w, osink, hit_eof)
+				tok_back := len(js.tok_buf) + (0 if (hit_eof || js.line_reset_next) else 1)
+				e, eh, ef := js_fail(js, h, msg, stderr_w, osink, hit_eof, caret_back = tok_back)
 				if ef { js.eof = true; return query.NULL, false, true }
 				if eh { return e, true, false }
 				continue
 			}
 			if js.seq && is_num && len(js.stack) == 0 && !ended_ws {
-				e, eh, ef := js_fail(js, h, "Potentially truncated top-level numeric value", stderr_w, osink, hit_eof)
+				tok_back := len(js.tok_buf) + (0 if (hit_eof || js.line_reset_next) else 1)
+				e, eh, ef := js_fail(js, h, "Potentially truncated top-level numeric value", stderr_w, osink, hit_eof, caret_back = tok_back)
 				if ef { js.eof = true; return query.NULL, false, true }
 				if eh { return e, true, false }
 				continue
@@ -815,7 +931,7 @@ json_streamer_next :: proc(
 					js_unread_byte(js, nx)
 					if nx != ',' && nx != ']' && nx != '}' {
 						query.release(h, val)
-						e, eh, ef := js_fail(js, h, "Expected separator between values", stderr_w, osink, false)
+						e, eh, ef := js_fail(js, h, "Expected separator between values", stderr_w, osink, false, caret_back = 1)
 						if ef { js.eof = true; return query.NULL, false, true }
 						if eh { return e, true, false }
 						continue loop

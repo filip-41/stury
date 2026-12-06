@@ -92,6 +92,7 @@ check_lines_parallel :: proc(
 		s.err_sb = strings.builder_make(lalloc)
 		if ci_rep != nil {
 			ci_report_init(&ci_slots[si], balloc, "stury check", ci_rep.base_dir)
+			ci_slots[si].keep_snippets = ci_rep.keep_snippets
 		}
 	}
 	defer if !skip_release {
@@ -293,7 +294,7 @@ check_one_file :: proc(
 	unrecorded_worst: ^int = nil,
 ) -> (code: int, open_err: bool) {
 	if walk_report_unlisted(o, p, stderr_w) { return EXIT_OK, true }
-	sp, fr := detect_file_spec(o, p)
+	sp, fr := detect_file_spec(o, p, alloc)
 	e, _ := engine.entry_of_spec(sp)
 	disp := "<stdin>" if p == "-" else p
 	read_suppressed := false
@@ -474,8 +475,12 @@ run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: 
 	fb := [1]string{"-"}
 	paths := o.files[:] if (len(o.files) > 0 || o.walked || len(o.filter_files) > 0) else fb[:]
 
+	par_guard: Locked_Allocator
+	lalloc := locked_allocator_of(&par_guard, alloc)
+	defer if !fast_exit { locked_allocator_destroy(&par_guard) }
+
 	sc_cache: Schema_Cache
-	schema_cache_init(&sc_cache, alloc)
+	schema_cache_init(&sc_cache, lalloc)
 	defer if !fast_exit { schema_cache_destroy(&sc_cache) }
 	if o.schema_file != "" {
 		if _, ok := schema_cache_get(&sc_cache, o, o.schema_file, stderr_w, stdin_override); !ok {
@@ -529,7 +534,10 @@ run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: 
 	use_ci := is_ci_report(o.report)
 	collect_ci := use_ci || (use_baseline && !basic_bl) || update_baseline
 	ci_rep: CI_Report
-	if collect_ci { ci_report_init(&ci_rep, balloc, "stury check", report_base_dir) }
+	if collect_ci {
+		ci_report_init(&ci_rep, balloc, "stury check", report_base_dir)
+		ci_rep.keep_snippets = use_baseline && o.report == .Lines
+	}
 	defer if collect_ci && !fast_exit { ci_report_destroy(&ci_rep) }
 	ci_ptr := &ci_rep if collect_ci else nil
 
@@ -543,6 +551,26 @@ run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: 
 	total_bad := i64(0)
 	has_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
 
+	can_par_files := runner != nil && runner.threads > 0 && len(paths) >= 2 &&
+		!o.unbuffered && !o.explain && !qw.active && !basic_bl &&
+		o.budget.memory == 0 && o.budget.steps == 0 && !paths_contain_stdin(paths)
+	handled_par := false
+	if can_par_files {
+		pcode, popen, pworst, punrec, pbad, handled, fatal_ret := check_files_parallel(
+			o, &sc_cache, paths, stdin_override, &osink, stderr_w, runner, alloc, lalloc,
+			ci_ptr, report_base_dir, has_rules, fast_exit,
+		)
+		if fatal_ret { return pcode }
+		if handled {
+			handled_par = true
+			has_open_err = popen
+			worst = pworst
+			unrecorded_worst = punrec
+			total_bad = pbad
+		}
+	}
+
+	if !handled_par {
 	for p, pidx in paths {
 		if ci_ptr != nil && ci_ptr.oom { break }
 		fp: File_Policy
@@ -589,6 +617,7 @@ run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: 
 		}
 		worst = max(worst, code)
 		if osink.failed { return report_stdout_error(stderr_w, osink.io_err) }
+	}
 	}
 
 	if o.project_config != nil && o.project_config.loaded && len(o.filter_files) > 0 {
@@ -822,6 +851,175 @@ check_bytes_schema :: proc(
 	case .Json, .Sarif, .Github, .Gitlab, .Junit:
 	}
 	return EXIT_FALSY
+}
+
+@(private = "file")
+Check_File_Slot :: struct {
+	bufs:             Par_File_Buffers,
+	file_o:           Options,
+	fp:               File_Policy,
+	has_fp:           bool,
+	sc:               ^schema.Compiled,
+	path:             string,
+	code:             int,
+	open_err:         bool,
+	bad_cnt:          i64,
+	unrecorded_worst: int,
+}
+
+@(private = "file")
+check_files_parallel :: proc(
+	o: ^Options,
+	sc_cache: ^Schema_Cache,
+	paths: []string,
+	stdin_override: Maybe([]u8),
+	osink: ^Out_Stream,
+	stderr_w: io.Writer,
+	runner: ^tape.Runner,
+	alloc, lalloc: runtime.Allocator,
+	ci_ptr: ^CI_Report,
+	report_base_dir: string,
+	has_rules: bool,
+	fast_exit: bool,
+) -> (fatal_code: int, has_open_err: bool, worst, unrecorded_worst: int, total_bad: i64, handled, fatal_ret: bool) {
+	wave_cap := min(len(paths), (runner.threads + 1) * 4)
+	if wave_cap < 2 { return EXIT_OK, false, EXIT_OK, EXIT_OK, 0, false, false }
+
+	slots, serr := make([]Check_File_Slot, wave_cap, lalloc)
+	if serr != nil { return EXIT_OK, false, EXIT_OK, EXIT_OK, 0, false, false }
+	for &s in slots {
+		par_file_buffers_init(&s.bufs, lalloc, ci_ptr, "stury check", report_base_dir)
+	}
+	defer if !fast_exit {
+		for &s in slots {
+			if s.has_fp { file_policy_destroy(&s.fp) }
+			par_file_buffers_destroy(&s.bufs)
+		}
+		delete(slots, lalloc)
+	}
+
+	base_sc: ^schema.Compiled
+	if !has_rules && o.schema_file != "" {
+		sc_ok: bool
+		base_sc, sc_ok = schema_cache_get(sc_cache, o, o.schema_file, stderr_w, stdin_override)
+		if !sc_ok { return EXIT_USAGE, false, EXIT_OK, EXIT_OK, 0, true, true }
+	}
+
+	Check_Files_Job :: struct {
+		slots:          []Check_File_Slot,
+		stdin_override: Maybe([]u8),
+		lalloc:         runtime.Allocator,
+		use_ci:         bool,
+	}
+
+	run_slot :: proc(arg: rawptr, k: int) {
+		j := (^Check_Files_Job)(arg)
+		s := &j.slots[k]
+		slot_osink: Out_Stream
+		out_stream_init(&slot_osink, bytes.buffer_to_stream(&s.bufs.out_buf), false, false)
+		dummy_qw: Quarantine_Writer
+		slot_ci := &s.bufs.ci if j.use_ci else nil
+		s.code, s.open_err = check_one_file(
+			&s.file_o, s.sc, s.path, j.stdin_override, &dummy_qw,
+			&slot_osink, strings.to_writer(&s.bufs.err_sb),
+			nil, nil, nil, &s.bad_cnt, j.lalloc,
+			single_file = false, skip_release = false,
+			ci_rep = slot_ci, bl_filter = nil, unrecorded_worst = &s.unrecorded_worst,
+		)
+		_ = out_stream_flush(&slot_osink)
+	}
+
+	job := Check_Files_Job{
+		slots          = slots,
+		stdin_override = stdin_override,
+		lalloc         = lalloc,
+		use_ci         = ci_ptr != nil,
+	}
+
+	usage_sb := strings.builder_make(alloc)
+	defer strings.builder_destroy(&usage_sb)
+	usage_w := strings.to_writer(&usage_sb)
+
+	for base := 0; base < len(paths); base += wave_cap {
+		if ci_ptr != nil && ci_ptr.oom { break }
+		wave_n := min(len(paths) - base, wave_cap)
+		run_n := wave_n
+		usage_failed := false
+		strings.builder_reset(&usage_sb)
+
+		for k in 0 ..< wave_n {
+			s := &slots[k]
+			if s.has_fp { file_policy_destroy(&s.fp); s.has_fp = false }
+			par_file_buffers_reset(&s.bufs)
+			s.code, s.open_err, s.bad_cnt, s.unrecorded_worst = EXIT_OK, false, 0, EXIT_OK
+			p := paths[base + k]
+			s.path = p
+			s.file_o = o^
+			s.sc = base_sc
+
+			if has_rules {
+				s.fp = resolve_file_policy(o, p, alloc, track_rules = false)
+				s.has_fp = true
+				s.file_o = options_with_policy(o, &s.fp)
+				if e, eok := engine.entry_of_spec(s.fp.spec); eok {
+					if .Xml_Arrays in e.caps && s.file_o.xml_arrays == .Schema && s.file_o.schema_file == "" {
+						fmt.wprintf(usage_w, "stury: %s: xml_arrays=schema requires a schema binding\n", p)
+						run_n = k
+						usage_failed = true
+						break
+					}
+					if s.file_o.quarantine != "" && s.file_o.schema_file != "" && e.tabular {
+						fmt.wprintln(usage_w, "stury: --quarantine splits an input into records, and a CSV or TSV table is judged as one whole against a schema")
+						run_n = k
+						usage_failed = true
+						break
+					}
+				}
+				s.sc = nil
+				if s.file_o.schema_file != "" {
+					sc_ok: bool
+					s.sc, sc_ok = schema_cache_get(sc_cache, &s.file_o, s.file_o.schema_file, usage_w, stdin_override)
+					if !sc_ok {
+						run_n = k
+						usage_failed = true
+						break
+					}
+				}
+			}
+			// Disable nested thread pools inside each per-file worker.
+			s.file_o.threads = 1
+		}
+
+		if run_n > 0 {
+			tape.fan_each(runner, run_n, run_slot, &job)
+		}
+
+		for k in 0 ..< run_n {
+			s := &slots[k]
+			if !par_file_buffers_flush_io(&s.bufs, osink, stderr_w) {
+				return report_stdout_error(stderr_w, osink.io_err), has_open_err, worst, unrecorded_worst, total_bad, true, true
+			}
+			total_bad += s.bad_cnt
+			unrecorded_worst = max(unrecorded_worst, s.unrecorded_worst)
+			if s.open_err {
+				has_open_err = true
+				continue
+			}
+			if !par_file_buffers_merge_ci(&s.bufs, ci_ptr, s.path) { break }
+			worst = max(worst, s.code)
+			if osink.failed {
+				return report_stdout_error(stderr_w, osink.io_err), has_open_err, worst, unrecorded_worst, total_bad, true, true
+			}
+		}
+
+		if usage_failed {
+			if strings.builder_len(usage_sb) > 0 && stderr_w.procedure != nil {
+				_, _ = io.write_string(stderr_w, strings.to_string(usage_sb))
+			}
+			return EXIT_USAGE, has_open_err, worst, unrecorded_worst, total_bad, true, true
+		}
+	}
+	return EXIT_OK, has_open_err, worst, unrecorded_worst, total_bad, true, false
 }
 
 // Writes the Basic report of `entries` against `sc` as a line of JSON. A report that cannot be made writes nothing.

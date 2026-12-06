@@ -65,6 +65,7 @@ CI_Finding :: struct {
 	message:       string, // full display message (may include " at <pointer>")
 	raw_message:   string, // raw message without " at <pointer>" (for RFC 9457 Problem Details)
 	suggestion:    string, // optional ("did you mean" for check --filter)
+	snippet:       string, // optional formatted source snippet (excluded from baseline fingerprint)
 	fingerprint:   string, // line-independent 64-char lowercase SHA-256 hex digest
 	record_id:     i64,    // 1-based record number in framed streams (0 for single-doc/file-level)
 	exit_code:     int,    // EXIT_FALSY (1) for validation/diff/fmt findings, EXIT_RUNTIME (5) for parse/runtime errors
@@ -79,6 +80,7 @@ CI_Report :: struct {
 	target_idx:      map[string]int,
 	findings:        [dynamic]CI_Finding,
 	baselined_count: int,
+	keep_snippets:   bool,
 	arena:           mem.Dynamic_Arena,
 	arena_ready:     bool,
 	oom:             bool,
@@ -166,7 +168,7 @@ ci_trim_trailing_slash :: proc "contextless" (s: string) -> string {
 	return s[:n]
 }
 
-@(private = "file")
+@(private)
 ci_clean_slashes :: proc(raw: string, dst_alloc: runtime.Allocator, scratch_alloc := runtime.Allocator{}) -> (string, runtime.Allocator_Error) {
 	if raw == "" { return "", nil }
 	salloc := scratch_alloc if scratch_alloc.procedure != nil else dst_alloc
@@ -457,7 +459,8 @@ ci_report_push :: proc(r: ^CI_Report, f: CI_Finding, pre_normalized := false) ->
 	message, e7 := ci_clone_opt(f.message, aa)
 	raw_msg, e7b := ci_clone_opt(f.raw_message, aa)
 	suggestion, e8 := ci_clone_opt(f.suggestion, aa)
-	if e1 != nil || e1b != nil || e2 != nil || e3 != nil || e4 != nil || e4b != nil || e5 != nil || e6 != nil || e7 != nil || e7b != nil || e8 != nil {
+	snippet, e8b := ci_clone_opt(f.snippet, aa)
+	if e1 != nil || e1b != nil || e2 != nil || e3 != nil || e4 != nil || e4b != nil || e5 != nil || e6 != nil || e7 != nil || e7b != nil || e8 != nil || e8b != nil {
 		r.oom = true
 		return false
 	}
@@ -477,6 +480,7 @@ ci_report_push :: proc(r: ^CI_Report, f: CI_Finding, pre_normalized := false) ->
 		message       = message,
 		raw_message   = raw_msg if raw_msg != "" else message,
 		suggestion    = suggestion,
+		snippet       = snippet,
 		record_id     = f.record_id,
 		exit_code     = f.exit_code if f.exit_code != 0 else EXIT_FALSY,
 		baselined     = f.baselined,
@@ -657,10 +661,17 @@ ci_record_tape_error :: proc(
 	at, has_place, code, rule_name, final_msg, detail_key := ci_tape_finding_parts(err, src, sp, place_src, &err_buf, &note_buf, &id_buf)
 
 	line, col := 0, 0
+	snip_buf: [1024]u8
+	snippet := ""
 	if has_place && at != tape.NO_BYTE && !e.binary && len(psrc) > 0 {
 		off := min(place_off + at, u64(len(psrc)))
 		pl := tape.offset_place(psrc, lidx, off, 0, 1, r.alloc if lidx != nil else context.allocator)
 		line, col = int(pl.line), int(pl.col)
+		if r.keep_snippets {
+			if s, sok := tape.error_snippet(snip_buf[:], psrc, off); sok {
+				snippet = s
+			}
+		}
 	}
 
 	return ci_report_push(r, {
@@ -672,6 +683,7 @@ ci_record_tape_error :: proc(
 		col        = col,
 		detail_key = detail_key,
 		message    = final_msg,
+		snippet    = snippet,
 		exit_code  = EXIT_RUNTIME,
 	})
 }
@@ -790,9 +802,11 @@ ci_record_schema_errors :: proc(
 	}
 	defer if lidx == nil { tape.destroy_line_index(&local_lidx) }
 
+	snip_buf: [1024]u8
 	for e, idx in me {
 		line, col := 0, 0
 		keyword, schema_path, expected := "", "", ""
+		snippet := ""
 		inst_loc := e.pointer
 		if idx < len(entries) {
 			ce := entries[idx]
@@ -804,6 +818,11 @@ ci_record_schema_errors :: proc(
 				off := min(place_off + ce.at, u64(len(psrc)))
 				pl := tape.offset_place(psrc, use_lidx, off, 0, 1, alloc)
 				line, col = int(pl.line), int(pl.col)
+				if r.keep_snippets {
+					if s, sok := tape.error_snippet(snip_buf[:], psrc, off); sok {
+						snippet = s
+					}
+				}
 			}
 		}
 		base_msg := resolve_schema_error_msg(e, entries, idx, redact_paths, alloc)
@@ -836,6 +855,7 @@ ci_record_schema_errors :: proc(
 			detail_key          = detail_key,
 			message             = full_msg,
 			raw_message         = base_msg,
+			snippet             = snippet,
 			record_id           = record_id,
 			exit_code           = EXIT_FALSY,
 		})

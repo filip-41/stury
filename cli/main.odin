@@ -73,6 +73,9 @@ should_init_verb_pool :: proc(opts: ^Options, alloc: runtime.Allocator) -> (use_
 		return true, 0
 	}
 	is_check := opts.command == .Check || (opts.command == .Schema && opts.schema_verb == .Check)
+	if (is_check || opts.command == .Fmt) && len(opts.files) >= 4 && !opts.unbuffered && !opts.explain && opts.budget.memory == 0 && opts.budget.steps == 0 && !paths_contain_stdin(opts.files[:]) {
+		return true, 0
+	}
 	max_sz := i64(0)
 	limit := min(len(opts.files), 64)
 	for p in opts.files[:limit] {
@@ -115,6 +118,7 @@ run_with_options :: proc(
 	rctx: ^Run_Ctx = nil,
 	config_cwd := "",
 	env_config: Maybe(string) = nil,
+	stderr_is_tty := false,
 ) -> int {
 	wrote_ptr := rctx_wrote_ptr(rctx)
 	if opts.show_help {
@@ -196,6 +200,7 @@ run_with_options :: proc(
 	defer if !fast_exit { walk_result_destroy(&wr) }
 	eff := opts^
 	eff.project_config = &cfg if cfg.loaded else nil
+	eff.stderr_is_tty = stderr_is_tty
 	if can_walk_command(eff.command, eff.schema_verb) && !eff.follow && eff.check_filter == nil {
 		if !resolve_input_files(&eff, &wr, stdin_override, stderr_w, alloc) {
 			return EXIT_USAGE
@@ -262,6 +267,7 @@ run_cli :: proc(
 	stdin_is_null := false,
 	config_cwd := "",
 	env_config: Maybe(string) = nil,
+	stderr_is_tty := false,
 ) -> int {
 	opts, perr := parse_args(args, alloc)
 	defer options_destroy(&opts)
@@ -271,7 +277,7 @@ run_cli :: proc(
 		return EXIT_USAGE
 	}
 	stdin_kind := Stdin_Kind.Tty if stdin_is_tty else (Stdin_Kind.Null if stdin_is_null else Stdin_Kind.Stream)
-	return run_with_options(&opts, stdin_override, stdout_w, stderr_w, stdout_is_tty, stdin_kind, discover_config, alloc, nil, config_cwd, env_config)
+	return run_with_options(&opts, stdin_override, stdout_w, stderr_w, stdout_is_tty, stdin_kind, discover_config, alloc, nil, config_cwd, env_config, stderr_is_tty)
 }
 
 // Write-only `io.Writer` over an `*os.File` that does not advertise `.Flush`,
@@ -331,6 +337,8 @@ run_process :: proc() -> int {
 	need_stdout_tty := !opts.show_help && !opts.show_version && !opts.show_build_config && opts.command != .Completions && opts.command != .Config && opts.command != .Serve &&
 		(need_stdin_kind || opts.has_to || (opts.color_mode == .Auto && !opts.raw))
 	stdout_tty := os.is_tty(os.stdout) if need_stdout_tty else false
+	need_stderr_tty := opts.command == .Run && !opts.show_help && !opts.show_version && !opts.show_build_config && !opts.jsonpath && !opts.sql && !opts.raw && !opts.exit_status
+	stderr_tty := os.is_tty(os.stderr) if need_stderr_tty else false
 	stdin_kind := Stdin_Kind.Stream
 	if need_stdin_kind {
 		if os.is_tty(os.stdin) {
@@ -340,7 +348,7 @@ run_process :: proc() -> int {
 		}
 	}
 	rctx := Run_Ctx{fast_exit = true}
-	code := run_with_options(&opts, nil, stdout_w, stderr_w, stdout_tty, stdin_kind, true, alloc, &rctx)
+	code := run_with_options(&opts, nil, stdout_w, stderr_w, stdout_tty, stdin_kind, true, alloc, &rctx, stderr_is_tty = stderr_tty)
 	check_closed := !(opts.show_help || ((is_check_cmd || opts.check) && opts.report == .Lines) || opts.update_baseline_file != "" || opts.in_place || (opts.command == .Config && opts.check) || opts.command == .Serve) && !opts.show_build_config
 	if check_closed && !rctx.stdout_wrote && code != EXIT_USAGE {
 		if _, serr := os.fstat(os.stdout, alloc); serr != nil {
