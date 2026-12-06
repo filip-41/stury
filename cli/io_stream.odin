@@ -591,10 +591,18 @@ byte_stream_next_delim_span :: proc(bs: ^Byte_Stream, delim: u8, span_out: ^[]u8
 }
 
 @(private)
-read_open_file_heap :: proc(f: ^os.File, path: string, size_hint: int, stderr_w: io.Writer, alloc: runtime.Allocator) -> ([]u8, bool) {
+read_open_file_heap :: proc(f: ^os.File, path: string, size_hint: int, stderr_w: io.Writer, alloc: runtime.Allocator, max_bytes: u64 = 0, budget_exceeded: ^bool = nil) -> ([]u8, bool) {
+	if max_bytes > 0 && size_hint > 0 && u64(size_hint) > max_bytes {
+		if budget_exceeded != nil { budget_exceeded^ = true }
+		return nil, false
+	}
 	cap_hint := min(size_hint, 1 << 30) if size_hint > 0 else 4096
+	if max_bytes > 0 && u64(cap_hint) > max_bytes {
+		cap_hint = int(max_bytes)
+	}
 	buf, berr := make([dynamic]u8, 0, cap_hint, alloc)
 	if berr != nil {
+		if budget_exceeded != nil && max_bytes > 0 { budget_exceeded^ = true }
 		if stderr_w.procedure != nil {
 			fmt.wprintf(stderr_w, "stury: error: Could not read %s: out of memory\n", path)
 		}
@@ -604,7 +612,13 @@ read_open_file_heap :: proc(f: ^os.File, path: string, size_hint: int, stderr_w:
 	for {
 		n, err := os.read(f, chunk[:])
 		if n > 0 {
+			if max_bytes > 0 && (u64(len(buf)) > max_bytes || u64(n) > max_bytes - u64(len(buf))) {
+				if budget_exceeded != nil { budget_exceeded^ = true }
+				delete(buf)
+				return nil, false
+			}
 			if _, aerr := append(&buf, ..chunk[:n]); aerr != nil {
+				if budget_exceeded != nil && max_bytes > 0 { budget_exceeded^ = true }
 				if stderr_w.procedure != nil {
 					fmt.wprintf(stderr_w, "stury: error: Could not read %s: out of memory\n", path)
 				}

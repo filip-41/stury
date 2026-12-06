@@ -154,9 +154,9 @@ apply_config_to_options :: proc(o: ^Options, cfg: ^Project_Config) {
 	}
 
 	// Schema compiler options in [check] (`schema_ref`, `schema_draft`, `format_assert`) also apply
-	// when compiling schemas for `fmt` or `run` (`xml_arrays = "schema"`).
+	// when compiling schemas for `fmt`, `run` (`xml_arrays = "schema"`), or `serve`.
 	ck := &cfg.check
-	if is_check || is_fmt || o.command == .Run {
+	if is_check || is_fmt || o.command == .Run || o.command == .Serve {
 		if ck.has_schema_ref && .Schema_Ref not_in o.cli_set { o.schema_ref = ck.schema_ref; o.config_affected = true }
 		if ck.has_schema_draft && .Schema_Draft not_in o.cli_set { o.schema_draft = ck.schema_draft; o.config_affected = true }
 		if ck.has_format_assert && .Format_Assert not_in o.cli_set { o.format_assert = ck.format_assert; o.config_affected = true }

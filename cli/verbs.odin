@@ -530,7 +530,7 @@ Ref_Ctx :: struct {
 	alloc:           runtime.Allocator,
 }
 
-@(private = "file")
+@(private)
 path_to_file_uri :: proc(ap: string, alloc: runtime.Allocator) -> string {
 	norm, was_alloc := strings.replace_all(ap, "\\", "/", alloc)
 	defer if was_alloc { delete(norm, alloc) }
@@ -540,7 +540,7 @@ path_to_file_uri :: proc(ap: string, alloc: runtime.Allocator) -> string {
 	return strings.concatenate({"file:///", norm}, alloc)
 }
 
-@(private = "file")
+@(private)
 file_uri_to_path :: proc(uri: string) -> string {
 	path := uri[len("file://"):] if strings.has_prefix(uri, "file://") else uri
 	when ODIN_OS == .Windows {
@@ -551,7 +551,7 @@ file_uri_to_path :: proc(uri: string) -> string {
 	return path
 }
 
-@(private = "file")
+@(private)
 canonical_path_of :: proc(path: string, alloc: runtime.Allocator) -> (real: string, ok: bool) {
 	// Opening and fstat'ing resolves symlinks on macOS (`F_GETPATH`), Linux (`/proc/self/fd`),
 	// and Windows (`GetFinalPathNameByHandleW`), avoiding `os.get_absolute_path`'s lexical-only
@@ -592,41 +592,34 @@ path_is_within :: proc(base_raw, target_raw: string) -> bool {
 	}
 }
 
-@(private = "file")
-schema_vfs_read_contained :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allocator) -> (raw: []u8, ok: bool) {
+@(private)
+schema_vfs_read_contained :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allocator, budget_exceeded: ^bool = nil) -> (raw: []u8, ok: bool) {
 	if !strings.has_prefix(uri, "file://") && strings.contains(uri, "://") {
 		return nil, false
 	}
+	meta_alloc := rc.alloc if rc.alloc.procedure != nil else alloc
 	path := file_uri_to_path(uri)
 	cand, joined := path, ""
 	if !filepath.is_abs(path) && rc.dir != "" {
-		j, je := filepath.join({rc.dir, path}, alloc)
+		j, je := filepath.join({rc.dir, path}, meta_alloc)
 		if je != nil { return nil, false }
 		joined, cand = j, j
 	}
-	defer if joined != "" { delete(joined, alloc) }
+	defer if joined != "" { delete(joined, meta_alloc) }
 
-	// Open once, verify regular file + canonical symlink-resolved containment on the open fd,
-	// then read directly from the open fd so symlinks cannot escape or be swapped (TOCTOU).
-	tf, terr := os.open(cand, os.O_RDONLY)
-	if terr != nil { return nil, false }
-	defer os.close(tf)
-	tfi, tferr := os.fstat(tf, alloc)
-	if tferr != nil { return nil, false }
-	defer os.file_info_delete(tfi, alloc)
-	if tfi.type != .Regular {
-		return nil, false
-	}
+	base := ""
 	if rc.dir != "" {
-		base, bok := canonical_path_of(rc.dir, alloc)
+		b, bok := canonical_path_of(rc.dir, meta_alloc)
 		if !bok { return nil, false }
-		defer delete(base, alloc)
-		if tfi.fullpath == "" || !path_is_within(base, tfi.fullpath) {
-			return nil, false
-		}
-		when ODIN_OS != .Windows {
-			if ap, aerr := os.get_absolute_path(cand, alloc); aerr == nil {
-				defer delete(ap, alloc)
+		base = b
+	}
+	defer if base != "" { delete(base, meta_alloc) }
+
+	// Pre-check canonical containment on Unix before opening so paths outside `base` (including FIFOs/devices) are never opened.
+	when ODIN_OS != .Windows {
+		if base != "" {
+			if ap, aerr := os.get_absolute_path(cand, meta_alloc); aerr == nil {
+				defer delete(ap, meta_alloc)
 				if !path_is_within(base, ap) {
 					return nil, false
 				}
@@ -635,10 +628,32 @@ schema_vfs_read_contained :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allo
 			}
 		}
 	}
-	return read_open_file_heap(tf, cand, int(tfi.size), {}, alloc)
+
+	// Open once non-blockingly (`O_NONBLOCK | O_CLOEXEC` on Unix so FIFOs/devices cannot block),
+	// then verify regular file + canonical symlink-resolved containment on the open fd (TOCTOU-safe).
+	open_flags := os.File_Flags{.Read, .Non_Blocking} when ODIN_OS != .Windows else os.O_RDONLY
+	tf, terr := os.open(cand, open_flags)
+	if terr != nil { return nil, false }
+	defer os.close(tf)
+	tfi, tferr := os.fstat(tf, meta_alloc)
+	if tferr != nil { return nil, false }
+	defer os.file_info_delete(tfi, meta_alloc)
+	if tfi.type != .Regular {
+		return nil, false
+	}
+	if base != "" {
+		if tfi.fullpath == "" || !path_is_within(base, tfi.fullpath) {
+			return nil, false
+		}
+	}
+	if rc.budget.memory > 0 && tfi.size > 0 && u64(tfi.size) > rc.budget.memory {
+		if budget_exceeded != nil { budget_exceeded^ = true }
+		return nil, false
+	}
+	return read_open_file_heap(tf, cand, int(tfi.size), {}, alloc, rc.budget.memory, budget_exceeded)
 }
 
-@(private = "file")
+@(private)
 schema_vfs_load_doc :: proc(data: rawptr, uri: string, alloc: runtime.Allocator) -> (doc: tape.Document, owned: bool, found: bool, err: schema.Error) {
 	rc := (^Ref_Ctx)(data)
 	if !strings.has_prefix(uri, "file://") && strings.contains(uri, "://") {
@@ -678,7 +693,7 @@ schema_vfs_load_doc :: proc(data: rawptr, uri: string, alloc: runtime.Allocator)
 	return built, true, true, {}
 }
 
-@(private = "file")
+@(private)
 schema_vfs_load_bytes :: proc(data: rawptr, uri: string, alloc: runtime.Allocator) -> ([]u8, bool, bool) {
 	rc := (^Ref_Ctx)(data)
 	raw, ok := schema_vfs_read_contained(rc, uri, alloc)

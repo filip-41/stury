@@ -162,10 +162,14 @@ Query_Error :: enum u8 {
 }
 
 Jq_Run_Options :: struct {
-	read:    tape.Options,
-	budget:  tape.Budget,
-	framing: engine.Framing,
-	cancel:  ^u32, // optional external cancellation flag; non-zero aborts uncatchably (`err = .Stopped, cancelled = true`)
+	read:            tape.Options,
+	budget:          tape.Budget,
+	framing:         engine.Framing,
+	cancel:          ^u32, // optional external cancellation flag; non-zero aborts uncatchably (`err = .Stopped, cancelled = true`)
+	budget_exceeded: ^i32,
+	vars:            []Session_Var,
+	build_config:    string,
+	hooks:           Session_Hooks,
 }
 
 Jq_Run_Result :: struct {
@@ -324,11 +328,15 @@ jq_run :: proc(
 	}
 	defer if owned_src { delete(eff_src, allocator) }
 
-	serial_eval := merged_budget.memory > 0 || merged_budget.steps > 0
+	serial_eval := merged_budget.memory > 0 || merged_budget.steps > 0 || len(opts.vars) > 0
 	s: Query_Session
 	session_init_jq(&s, prog.prog, &prog.plan, {
-		budget = merged_budget,
-		cancel = opts.cancel,
+		budget          = merged_budget,
+		budget_exceeded = opts.budget_exceeded,
+		cancel          = opts.cancel,
+		vars            = opts.vars,
+		build_config    = opts.build_config,
+		hooks           = opts.hooks,
 	}, allocator)
 	defer session_destroy(&s)
 
@@ -339,7 +347,7 @@ jq_run :: proc(
 		opts.read,
 		opts.budget,
 		len(eff_src),
-		disable_direct_extra = opts.cancel != nil,
+		disable_direct_extra = opts.cancel != nil || len(opts.vars) > 0,
 		has_pred_cb = s.pred_prog != nil,
 		serial_eval_ctx = serial_eval,
 		disable_spine_parallel = s.each_prog == nil,

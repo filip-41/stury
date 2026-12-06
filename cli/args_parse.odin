@@ -9,7 +9,7 @@ import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/schema/schema"
 
-@(private = "file")
+@(private)
 choice_idx :: proc(val: string, choices: []string) -> (int, bool) {
 	for c, i in choices {
 		if val == c { return i, true }
@@ -47,7 +47,8 @@ opt_arity :: proc(flag: string, cmd := Command.Run, schema_verb := Schema_Verb.N
 	     "-g", "--glob", "--files-from", "--config", "--baseline-root",
 	     "--schema", "--schema-ref", "--schema-draft", "--max-errors", "--report", "--baseline", "--update-baseline", "--package", "--redact",
 	     "--filter", "--seed", "--count", "--old-schema", "--new-schema", "--compat", "--key", "--with",
-	     "--delimiter", "--comment", "--out-delimiter", "--out-comment", "--xml-arrays", "--yaml-schema":
+	     "--delimiter", "--comment", "--out-delimiter", "--out-comment", "--xml-arrays", "--yaml-schema",
+	     "--socket", "--max-cache", "--max-request-bytes", "--idle-timeout", "--conn-timeout", "--max-conns":
 		return 1
 	case "--arg", "--argjson", "--rawfile", "--slurpfile":
 		return 2
@@ -102,6 +103,7 @@ detect_subcommand :: proc(args: []string) -> (Command, int) {
 		case "diff":              return .Diff, i
 		case "completions":       return .Completions, i
 		case "config":            return .Config, i
+		case "serve":             return .Serve, i
 		}
 		return .Run, -1
 	}
@@ -116,6 +118,11 @@ parse_args :: proc(args: []string, allocator := context.allocator) -> (o: Option
 		from_framing  = .Single,
 		to_framing    = .Single,
 		to_name       = "json",
+		serve_max_cache         = 128,
+		serve_max_request_bytes = 16 << 20,
+		serve_idle_timeout_ms   = 0,
+		serve_conn_timeout_ms   = 30000,
+		serve_max_conns         = 16,
 		files         = make([dynamic]string, allocator),
 		globs         = make([dynamic]Glob, allocator),
 		vars          = make([dynamic]Var_Spec, allocator),
@@ -202,6 +209,15 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	if name != "check" && name != "json" && name != "config" && name != "no-config" {
 		o.non_config_flag_seen = true
 	}
+	if name != "socket" && name != "max-cache" && name != "max-request-bytes" &&
+	   name != "idle-timeout" && name != "conn-timeout" && name != "max-conns" &&
+	   name != "allow-files" && name != "dups" &&
+	   name != "max-steps" && name != "max-memory" && name != "max-depth" &&
+	   name != "max-nodes" && name != "expansion-limit" && name != "config" &&
+	   name != "no-config" && name != "schema-ref" && name != "schema-draft" &&
+	   name != "format-assert" && name != "library-path" {
+		o.non_serve_flag_seen = true
+	}
 	switch name {
 	case "version":             o.show_version = true
 	case "build-configuration": o.show_build_config = true
@@ -251,7 +267,9 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		o.files_from = val
 	case "skip-bad":            o.skip_bad = true; o.cli_set += {.Skip_Bad}
 	case "quarantine":          o.quarantine, o.skip_bad = val, true; o.cli_set += {.Skip_Bad}
-	case "library-path":        append(&o.lib_dirs, val)
+	case "library-path":
+		if val == "" { return strings.clone("--library-path takes a non-empty directory", a) }
+		append(&o.lib_dirs, val)
 	case "args":                rest_mode^ = .Args
 	case "jsonargs":            rest_mode^ = .Json_Args
 	case "no-header":           o.dsv_in.no_header, o.dsv_in_set = true, true; o.cli_set += {.No_Header}
@@ -428,6 +446,41 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 			return strings.clone("--set and --position are mutually exclusive", a)
 		}
 		o.diff_arrays = want
+	case "socket":
+		if val == "" { return strings.clone("--socket takes a non-empty path", a) }
+		o.serve_socket = val
+		o.serve_flag_seen = true
+	case "allow-files":
+		o.serve_allow_files = true
+		o.serve_flag_seen = true
+	case "max-cache", "idle-timeout", "conn-timeout":
+		n, ok := strconv.parse_u64_of_base(val, 10)
+		if !ok || (flag == "--max-cache" && n > u64(max(int))) {
+			return fmt.aprintf("%s takes a non-negative integer", flag, allocator = a)
+		}
+		if (flag == "--idle-timeout" || flag == "--conn-timeout") && n > SERVE_MAX_TIMEOUT_MS {
+			return fmt.aprintf("%s exceeds maximum supported timeout (%d ms)", flag, SERVE_MAX_TIMEOUT_MS, allocator = a)
+		}
+		o.serve_flag_seen = true
+		switch flag {
+		case "--max-cache":    o.serve_max_cache = int(n)
+		case "--idle-timeout": o.serve_idle_timeout_ms = n
+		case "--conn-timeout": o.serve_conn_timeout_ms = n
+		}
+	case "max-request-bytes", "max-conns":
+		n, ok := strconv.parse_u64_of_base(val, 10)
+		if !ok || n == 0 || (flag == "--max-conns" && n > u64(SERVE_MAX_CONNS_CAP)) {
+			if flag == "--max-conns" {
+				return fmt.aprintf("%s takes an integer in 1..%d", flag, SERVE_MAX_CONNS_CAP, allocator = a)
+			}
+			return fmt.aprintf("%s takes a positive integer", flag, allocator = a)
+		}
+		o.serve_flag_seen = true
+		if flag == "--max-request-bytes" {
+			o.serve_max_request_bytes = n
+		} else {
+			o.serve_max_conns = int(n)
+		}
 	case "compat":
 		idx, ok := choice_idx(val, COMPAT_CHOICES[:])
 		if !ok { return fmt.aprintf("invalid --compat %s", val, allocator = a) }
@@ -454,7 +507,7 @@ has_with_source :: proc(sources: []With_Spec, name: string) -> bool {
 	return false
 }
 
-@(private = "file")
+@(private)
 is_jq_ident :: proc "contextless" (s: string) -> bool {
 	if len(s) == 0 { return false }
 	c0 := s[0]
@@ -524,6 +577,7 @@ parse_short :: proc(o: ^Options, args: []string, idx: ^int) -> string {
 	a := args[idx^]
 	for k := 1; k < len(a); k += 1 {
 		if a[k] != 'h' { o.any_flag_seen = true; o.non_config_flag_seen = true }
+		if a[k] != 'h' && a[k] != 'L' { o.non_serve_flag_seen = true }
 		switch a[k] {
 		case 'h': o.show_help = true
 		case 'V': o.show_version = true
@@ -551,6 +605,9 @@ parse_short :: proc(o: ^Options, args: []string, idx: ^int) -> string {
 				return strings.clone("-L takes a directory", o.allocator)
 			}
 			idx^ += 1
+			if args[idx^] == "" {
+				return strings.clone("-L takes a non-empty directory", o.allocator)
+			}
 			append(&o.lib_dirs, args[idx^])
 			return ""
 		case 'g':

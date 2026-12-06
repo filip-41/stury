@@ -19,6 +19,7 @@ Comp_Scope :: enum u8 {
 	Sample,
 	Odin,
 	Config,
+	Serve,
 }
 
 @(private = "file")
@@ -84,6 +85,7 @@ COMP_SUBCOMMANDS := [?]Comp_Cmd{
 	{"diff",        "Compare structured documents or schemas"},
 	{"schema",      "Infer, sample, generate, check, or diff schemas"},
 	{"config",      "Print or validate the active project configuration"},
+	{"serve",       "Run persistent NDJSON server over a Unix domain socket"},
 	{"completions", "Generate shell completion scripts"},
 }
 
@@ -106,13 +108,13 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"to",              "",  "Output format", .Format_Out, {.Root, .Fmt, .Edit, .Infer, .Sample}, false},
 	{"out",             "",  "Alias for --to", .Format_Out, {.Root, .Fmt, .Edit, .Infer, .Sample}, false},
 	{"seq",             "",  "Use RFC 7464 JSON text sequences", .None, {.Root, .Check, .Fmt, .Edit, .Diff}, false},
-	{"dups",            "",  "Duplicate object key policy", .Dups, SC_BUDGET, false},
+	{"dups",            "",  "Duplicate object key policy", .Dups, SC_BUDGET + {.Serve}, false},
 	// Query & input modes
 	{"null-input",      "n", "Use null as single input", .None, {.Root, .Check}, false},
 	{"raw-input",       "R", "Read lines as raw strings", .None, {.Root, .Check, .Edit}, false},
 	{"slurp",           "s", "Read all inputs into an array", .None, {.Root, .Check, .Edit}, false},
 	{"from-file",       "f", "Read filter from file", .None, {.Root, .Check, .Edit}, false},
-	{"library-path",    "L", "Search directory for jq modules", .Dir, {.Root, .Check, .Edit}, true},
+	{"library-path",    "L", "Search directory for jq modules", .Dir, {.Root, .Check, .Edit, .Serve}, true},
 	{"arg",             "",  "Bind string variable", .Pair_Any, {.Root, .Check, .Edit}, true},
 	{"argjson",         "",  "Bind JSON value variable", .Pair_Any, {.Root, .Check, .Edit}, true},
 	{"rawfile",         "",  "Bind file contents as string variable", .Pair_File, {.Root, .Edit}, true},
@@ -147,8 +149,8 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"unbuffered",      "",  "Flush output after each value", .None, {.Root}, false},
 	{"binary",          "b", "No-op compatibility flag", .None, {.Root}, false},
 	// Project config
-	{"config",          "",  "Load explicit project configuration file", .File, SC_ALL + {.Config}, false},
-	{"no-config",       "",  "Disable project configuration discovery", .None, SC_ALL + {.Config}, false},
+	{"config",          "",  "Load explicit project configuration file", .File, SC_ALL + {.Config, .Serve}, false},
+	{"no-config",       "",  "Disable project configuration discovery", .None, SC_ALL + {.Config, .Serve}, false},
 	// Walking
 	{"glob",            "g", "Filter walked directory files by glob", .Any, SC_WALK, true},
 	{"files-from",      "",  "Read input file paths from file", .File, SC_WALK, false},
@@ -176,9 +178,9 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"schema",          "",  "Compare two schema files", .None, {.Diff}, false},
 	{"old-schema",      "",  "Old schema file for comparison", .File, {.Diff}, false},
 	{"new-schema",      "",  "New schema file for comparison", .File, {.Diff}, false},
-	{"schema-ref",      "",  "Base directory for external schema references", .Dir, SC_SCHEMA_OPTS, false},
-	{"schema-draft",    "",  "JSON Schema draft version", .Schema_Draft, SC_SCHEMA_OPTS, false},
-	{"format-assert",   "",  "Enforce JSON Schema format assertions", .None, SC_SCHEMA_OPTS, false},
+	{"schema-ref",      "",  "Base directory for external schema references", .Dir, SC_SCHEMA_OPTS + {.Serve}, false},
+	{"schema-draft",    "",  "JSON Schema draft version", .Schema_Draft, SC_SCHEMA_OPTS + {.Serve}, false},
+	{"format-assert",   "",  "Enforce JSON Schema format assertions", .None, SC_SCHEMA_OPTS + {.Serve}, false},
 	{"max-errors",      "",  "Maximum validation errors to report", .Any, {.Check, .Fmt}, false},
 	{"report",          "",  "Diagnostic report format", .Report, {.Check, .Fmt, .Edit, .Diff}, false},
 	{"redact",          "",  "Redact values at RFC 6901 JSON Pointer", .Any, {.Check}, true},
@@ -208,19 +210,27 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"invalid",         "",  "Generate schema-violating samples", .None, {.Sample}, false},
 	{"comments",        "",  "Emit schema descriptions as comments", .None, {.Sample}, false},
 	{"package",         "",  "Generated Odin package name", .Any, {.Odin}, false},
+	// Persistent socket server (`serve`)
+	{"socket",            "",  "Unix domain socket path to listen on", .File, {.Serve}, false},
+	{"max-cache",         "",  "Maximum cached compiled filters and schemas (0 disables)", .Any, {.Serve}, false},
+	{"max-request-bytes", "",  "Maximum NDJSON request line size in bytes", .Any, {.Serve}, false},
+	{"idle-timeout",      "",  "Exit after milliseconds with no active connections (0 disables)", .Any, {.Serve}, false},
+	{"conn-timeout",      "",  "Per-connection read idle timeout in milliseconds (0 disables)", .Any, {.Serve}, false},
+	{"max-conns",         "",  "Maximum concurrent client connections", .Any, {.Serve}, false},
+	{"allow-files",       "",  "Allow contained file paths, jq imports, and external $ref loads", .None, {.Serve}, false},
 	// Resilience & resource budgets
 	{"skip-bad",        "",  "Skip malformed records", .None, {.Root, .Check, .Fmt}, false},
 	{"quarantine",      "",  "Write bad or invalid records to JSONL file", .File, {.Root, .Check, .Fmt}, false},
 	{"threads",         "",  "Number of worker threads", .Any, {.Root, .Check, .Fmt}, false},
-	{"max-depth",       "",  "Maximum container nesting depth", .Any, SC_BUDGET, false},
-	{"max-memory",      "",  "Maximum memory budget in bytes", .Any, SC_BUDGET, false},
-	{"max-steps",       "",  "Maximum jq execution steps", .Any, {.Root, .Edit}, false},
-	{"max-nodes",       "",  "Maximum tape node budget", .Any, SC_BUDGET, false},
-	{"expansion-limit", "",  "Maximum alias or entity expansion budget", .Any, SC_BUDGET, false},
+	{"max-depth",       "",  "Maximum container nesting depth", .Any, SC_BUDGET + {.Serve}, false},
+	{"max-memory",      "",  "Maximum memory budget in bytes", .Any, SC_BUDGET + {.Serve}, false},
+	{"max-steps",       "",  "Maximum jq execution steps", .Any, {.Root, .Edit, .Serve}, false},
+	{"max-nodes",       "",  "Maximum tape node budget", .Any, SC_BUDGET + {.Serve}, false},
+	{"expansion-limit", "",  "Maximum alias or entity expansion budget", .Any, SC_BUDGET + {.Serve}, false},
 	// Meta
 	{"build-configuration", "", "Print build configuration", .None, {.Root}, false},
 	{"version",         "V", "Print version", .None, {.Root}, false},
-	{"help",            "h", "Show help", .None, SC_ALL + {.Config}, false},
+	{"help",            "h", "Show help", .None, SC_ALL + {.Config, .Serve}, false},
 }
 
 @(private = "file")
@@ -354,7 +364,7 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	fmt.sbprintf(&sb, "  local dups=\"%s\"\n", dom.dups)
 	fmt.sbprintf(&sb, "  local drafts=\"%s\"\n", dom.drafts)
 	fmt.sbprintf(&sb, "  local shells=\"%s\"\n", dom.shells)
-	strings.write_string(&sb, "  local subcommands=\"check validate fmt edit diff schema config completions\"\n")
+	strings.write_string(&sb, "  local subcommands=\"check validate fmt edit diff schema config serve completions\"\n")
 	strings.write_string(&sb, "  local schema_verbs=\"infer sample odin gen check diff\"\n\n")
 
 	// Detect subcommand while skipping option arguments so `--schema diff` is not mistaken for `diff`.
@@ -371,7 +381,7 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	strings.write_string(&sb, "    esac\n")
 	strings.write_string(&sb, "    if [ -z \"$subcmd\" ]; then\n")
 	strings.write_string(&sb, "      case \"$w\" in\n")
-	strings.write_string(&sb, "        check|validate|fmt|edit|diff|schema|config|completions) subcmd=\"$w\" ;;\n")
+	strings.write_string(&sb, "        check|validate|fmt|edit|diff|schema|config|serve|completions) subcmd=\"$w\" ;;\n")
 	strings.write_string(&sb, "      esac\n")
 	strings.write_string(&sb, "    elif [ \"$subcmd\" = \"schema\" ] && [ -z \"$schema_verb\" ]; then\n")
 	strings.write_string(&sb, "      case \"$w\" in\n")
@@ -443,6 +453,7 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	fmt.sbprintf(&sb, "      edit) opts=\"%s\" ;;\n", scope_w[.Edit])
 	fmt.sbprintf(&sb, "      diff) opts=\"%s\" ;;\n", scope_w[.Diff])
 	fmt.sbprintf(&sb, "      config) opts=\"%s\" ;;\n", scope_w[.Config])
+	fmt.sbprintf(&sb, "      serve) opts=\"%s\" ;;\n", scope_w[.Serve])
 	strings.write_string(&sb, "      schema)\n        case \"$schema_verb\" in\n")
 	fmt.sbprintf(&sb, "          infer) opts=\"%s\" ;;\n", scope_w[.Infer])
 	fmt.sbprintf(&sb, "          sample) opts=\"%s\" ;;\n", scope_w[.Sample])
@@ -521,6 +532,7 @@ write_completions_zsh :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: runt
 	emit_fn(&sb, "_stury_edit", .Edit, dom)
 	emit_fn(&sb, "_stury_diff", .Diff, dom)
 	emit_fn(&sb, "_stury_config", .Config, dom)
+	emit_fn(&sb, "_stury_serve", .Serve, dom)
 	emit_fn(&sb, "_stury_schema_infer", .Infer, dom)
 	emit_fn(&sb, "_stury_schema_sample", .Sample, dom)
 	emit_fn(&sb, "_stury_schema_odin", .Odin, dom)
@@ -537,7 +549,7 @@ write_completions_zsh :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: runt
 	write_zsh_scope_specs(&sb, .Root, dom)
 	strings.write_string(&sb, "    '1:subcommand or filter:->cmd' \\\n    '*::arg:->args'\n")
 	strings.write_string(&sb, "  case \"$state\" in\n    cmd) _describe -t subcommands 'stury subcommand' subcmds ;;\n    args)\n      case \"$line[1]\" in\n")
-	strings.write_string(&sb, "        check|validate) _stury_check ;;\n        fmt) _stury_fmt ;;\n        edit) _stury_edit ;;\n        diff) _stury_diff ;;\n        schema) _stury_schema ;;\n        config) _stury_config ;;\n")
+	strings.write_string(&sb, "        check|validate) _stury_check ;;\n        fmt) _stury_fmt ;;\n        edit) _stury_edit ;;\n        diff) _stury_diff ;;\n        schema) _stury_schema ;;\n        config) _stury_config ;;\n        serve) _stury_serve ;;\n")
 	fmt.sbprintf(&sb, "        completions) _arguments -s '(-h --help)'{{-h,--help}}'[Show help]' '1:shell:(%s)' ;;\n", dom.shells)
 	strings.write_string(&sb, "        *) _files ;;\n      esac ;;\n  esac\n}\n\n")
 	strings.write_string(&sb, "if [[ \"$funcstack[1]\" == \"_stury\" ]]; then\n  _stury \"$@\"\nelse\n  compdef _stury stury\nfi\n")
@@ -573,7 +585,7 @@ write_fish_scope_flags :: proc(sb: ^strings.Builder, cond: string, scope: Comp_S
 
 @(private = "file")
 write_completions_fish :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: runtime.Allocator) -> bool {
-	SUBCMDS :: "check validate fmt edit diff schema config completions"
+	SUBCMDS :: "check validate fmt edit diff schema config serve completions"
 	SVERBS :: "infer sample odin gen check diff"
 
 	sb := strings.builder_make(0, 8192, alloc)
@@ -603,6 +615,7 @@ write_completions_fish :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from schema; and __fish_seen_subcommand_from check", .Check, dom)
 	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from schema; and __fish_seen_subcommand_from diff", .Diff, dom)
 	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from config", .Config, dom)
+	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from serve", .Serve, dom)
 
 	return out_stream_write(osink, transmute([]u8)strings.to_string(sb))
 }

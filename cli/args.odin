@@ -18,10 +18,15 @@ VERSION_LINE :: "stury-" + VERSION + "\n"
 @(private)
 BUILD_CONFIG_LINE :: BUILD_CONFIG + "\n"
 
+@(private)
+SERVE_MAX_TIMEOUT_MS :: u64(max(i64)) / 1_000_000
+@(private)
+SERVE_MAX_CONNS_CAP :: 4096
+
 @(private = "file")
 OPT_MODE :: "-o:speed" when ODIN_OPTIMIZATION_MODE == .Speed else "-o:aggressive" when ODIN_OPTIMIZATION_MODE == .Aggressive else "-o:size" when ODIN_OPTIMIZATION_MODE == .Size else "-o:minimal" when ODIN_OPTIMIZATION_MODE == .Minimal else "-o:none"
 
-Command :: enum u8 { Run, Check, Fmt, Edit, Schema, Diff, Completions, Config }
+Command :: enum u8 { Run, Check, Fmt, Edit, Schema, Diff, Completions, Config, Serve }
 Schema_Verb :: enum u8 { None, Infer, Sample, Odin, Check, Diff }
 Compat :: enum u8 { None, Backward, Forward, Full }
 Report_Kind :: enum u8 { Lines, Basic, Problem, Json, Sarif, Github, Gitlab, Junit }
@@ -165,9 +170,18 @@ Options :: struct {
 	show_build_config:    bool,
 	any_flag_seen:        bool,
 	non_config_flag_seen: bool,
+	serve_flag_seen:      bool,
+	non_serve_flag_seen:  bool,
 	no_config:            bool,
 	no_baseline:          bool,
 	config_affected:      bool,
+	serve_allow_files:    bool,
+	serve_socket:         string,
+	serve_max_cache:      int,
+	serve_max_request_bytes: u64,
+	serve_idle_timeout_ms:   u64,
+	serve_conn_timeout_ms:   u64,
+	serve_max_conns:      int,
 	cli_set:              bit_set[Cli_Flag; u64],
 	config_file:          string,
 	baseline_root:        string,
@@ -419,6 +433,32 @@ validate_options :: proc(o: ^Options) -> string {
 			return strings.clone("config takes no positional arguments", a)
 		}
 	}
+	if o.serve_flag_seen && cmd != .Serve {
+		return strings.clone("--socket, --max-cache, --max-request-bytes, --idle-timeout, --conn-timeout, --max-conns, and --allow-files only apply to serve", a)
+	}
+	if cmd == .Serve {
+		if !serve_platform_supported() {
+			return strings.clone("serve is only supported on Unix platforms (Unix domain sockets)", a)
+		}
+		if o.non_serve_flag_seen {
+			return strings.clone("serve only accepts --socket, --max-cache, --max-request-bytes, --idle-timeout, --conn-timeout, --max-conns, --allow-files, --dups, --max-steps, --max-memory, --max-depth, --max-nodes, --expansion-limit, --schema-ref, --schema-draft, --format-assert, -L/--library-path, --config, --no-config, and --help", a)
+		}
+		if len(o.files) > 0 || o.filter != nil {
+			return strings.clone("serve takes no positional arguments", a)
+		}
+		if o.serve_socket == "" {
+			return strings.clone("serve requires --socket <path>", a)
+		}
+		for b in transmute([]u8)o.serve_socket {
+			if b == 0 {
+				return strings.clone("--socket path must not contain NUL bytes", a)
+			}
+		}
+		max_len := serve_max_socket_path_len()
+		if len(o.serve_socket) > max_len {
+			return fmt.aprintf("--socket path exceeds maximum Unix socket path length (%d bytes)", max_len, allocator = a)
+		}
+	}
 	has_cf := o.check_filter != nil
 	Rule :: struct { bad: bool, msg: string }
 	rules := [?]Rule{
@@ -609,6 +649,7 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 	case .Diff:        _, err = io.write_string(w, HELP_DIFF)
 	case .Completions: _, err = io.write_string(w, HELP_COMPLETIONS)
 	case .Config:      _, err = io.write_string(w, HELP_CONFIG)
+	case .Serve:       _, err = io.write_string(w, HELP_SERVE)
 	case .Schema:
 		switch schema_verb {
 		case .None:   _, err = io.write_string(w, HELP_SCHEMA)
@@ -627,7 +668,7 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 @(private)
 HELP_MAIN :: "stury - JSON, JSONC, JSON5, TOML, XML, CSV/TSV, CBOR, YAML, HTML and MessagePack processor [version " + VERSION + "]\n" +
 `Usage:  stury [options] <jq filter> [file...] | stury --sql [options] <sql> [file...] | stury --jsonpath [options] <jsonpath> [file...]
-        stury check|fmt|edit|diff|schema|config|completions [options] ...
+        stury check|fmt|edit|diff|schema|config|serve|completions [options] ...
 Options: -n -R -s -c -r -j --raw-output0 -a -S -C -M -b --unbuffered --tab --indent N -e -f -L dir
          --arg k v --argjson k v --rawfile k f --slurpfile k f --with k=[fmt:]f
          --args --jsonargs --jsonpath/--path --sql --seq --stream --stream-errors --follow --each --no-filename
@@ -771,4 +812,17 @@ Examples:
 HELP_CONFIG :: `Usage: stury config [--check|--json] [options]
 Print or validate the active project configuration (stury.toml / .stury.toml).
 Options: --check --json --config file --no-config -h/--help
+`
+
+@(private = "file")
+HELP_SERVE :: `Usage: stury serve --socket <path> [options]
+Run a persistent line-delimited JSON (NDJSON) server over a local Unix domain socket.
+Options: --socket path --max-cache N --max-request-bytes N
+         --idle-timeout MS --conn-timeout MS --max-conns N --allow-files
+         --dups policy --max-steps N --max-memory N
+         --max-depth N --max-nodes N --expansion-limit N
+         --schema-ref dir --schema-draft 4|6|7|2019-09|2020-12 --format-assert
+         -L/--library-path dir --config file --no-config -h/--help
+Note: Binds owner-only (0600) and denies file paths, jq imports, and external $ref loads
+      unless --allow-files is passed.
 `

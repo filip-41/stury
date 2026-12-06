@@ -246,6 +246,31 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, and Parquet
 [\-\-check|\-\-json] [\-\-config
 .IR file |\-\-no\-config]
 .br
+.B stury serve
+\-\-socket
+.I path
+[\-\-max\-cache
+.IR n ]
+[\-\-max\-request\-bytes
+.IR n ]
+[\-\-idle\-timeout
+.IR ms ]
+[\-\-conn\-timeout
+.IR ms ]
+[\-\-max\-conns
+.IR n ]
+[\-\-allow\-files] [\-\-dups
+.IR policy ]
+[\-\-schema\-ref
+.IR dir ]
+[\-\-schema\-draft
+.IR d ]
+[\-\-format\-assert] [\-L
+.IR dir ]...
+[\-\-config
+.IR file |\-\-no\-config]
+[\fIbudget options\fR]
+.br
 .B stury completions
 .I bash|zsh|fish
 .br
@@ -267,7 +292,7 @@ This page covers stury's subcommands, options, formats, and differences
 from jq.
 .PP
 A subcommand (\fBcheck\fR, \fBvalidate\fR, \fBfmt\fR, \fBedit\fR,
-\fBdiff\fR, \fBschema\fR, \fBconfig\fR, or \fBcompletions\fR) is recognized when it is the first non\-option
+\fBdiff\fR, \fBschema\fR, \fBconfig\fR, \fBserve\fR, or \fBcompletions\fR) is recognized when it is the first non\-option
 argument before \-\- (unless \-f or \-\-from\-file appeared earlier).
 With no
 .I file
@@ -371,6 +396,26 @@ types.
 \fBschema diff\fR is an alias for \fBstury diff \-\-schema\fR (implies
 \fB\-\-schema\fR, so \fBstury schema diff [\-\-compat ...] \fIold new\fR
 compares two schemas directly).
+.TP
+.B serve \fR\-\-socket \fIpath\fR
+Runs a persistent line\-delimited JSON (NDJSON) server over a local Unix
+domain socket with a shared refcounted LRU cache for compiled jq, JSONPath,
+SQL, and schema programs (\fB\-\-max\-cache\fR, default 128; 0 disables).
+Binds owner\-only (\fB0600\fR), refuses to clobber non\-socket paths or
+active listeners, unlinks cleanly on \fBSIGINT\fR/\fBSIGTERM\fR or
+\fB\-\-idle\-timeout\fR, enforces \fB\-\-max\-request\-bytes\fR (default
+16 MiB), \fB\-\-conn\-timeout\fR (default 30000 ms for reads and writes),
+\fB\-\-max\-conns\fR (default 16, max 4096), and clamps per\-request budgets
+to server caps.
+Inline\-data\-only by default; pass \fB\-\-allow\-files\fR to enable
+non\-blocking, memory\-budgeted, path\-contained regular\-file reads, jq
+module imports (anchored to \fB\-\-schema\-ref\fR / \fB\-L\fR), and external
+schema \fB$ref\fR loading (SQL file URI sources are always rejected with
+\fBFORBIDDEN_IO\fR).
+Supports \fBping\fR, \fBstats\fR, \fBcompile\fR, \fBquery\fR (including
+streaming \fB"stream":true\fR emitting \fB"value"\fR for JSON or
+\fB"output"\fR for non\-tabular text formats), \fBcheck\fR, \fBconvert\fR,
+and \fBfmt\fR operations.
 .TP
 .B completions \fIbash|zsh|fish\fR
 Prints shell completion scripts for \fBbash\fR, \fBzsh\fR, or \fBfish\fR

@@ -169,6 +169,7 @@ Query_Session :: struct {
 	merge_lock:        sync.Mutex,
 	merge:             Session_Merge,
 	had_any_err:       i32,
+	init_oom:          bool,
 }
 
 @(private = "file")
@@ -281,7 +282,13 @@ session_init_common :: proc(s: ^Query_Session, lang: Query_Lang, cfg: Session_Co
 session_init_jq :: proc(s: ^Query_Session, prog: ^jq.Program, plan: ^jq.Plan, cfg: Session_Config, alloc: runtime.Allocator) {
 	session_init_common(s, .Jq, cfg, alloc)
 	s.main_prog = prog
-	s.used_globals = jq.used_globals_of(prog, alloc)
+	if len(prog.globals) > 0 {
+		s.used_globals = jq.used_globals_of(prog, alloc)
+		if len(s.used_globals) == 0 {
+			s.init_oom = true
+			return
+		}
+	}
 	s.ident_main = jq.is_identity(prog)
 	if plan != nil {
 		s.needs_overlay = cfg.needs_overlay || plan.main.facts
@@ -289,43 +296,57 @@ session_init_jq :: proc(s: ^Query_Session, prog: ^jq.Program, plan: ^jq.Plan, cf
 		s.serial_flags = plan.serial
 		s.collect_each = plan.hints.split.kind == .Collect
 	}
-	clone_body :: proc(base: ^jq.Program, body: $T, a: runtime.Allocator) -> ^jq.Program {
-		p := new_clone(base^, a)
+	clone_body :: proc(s: ^Query_Session, base: ^jq.Program, body: $T, a: runtime.Allocator) -> ^jq.Program {
+		p, err := new_clone(base^, a)
+		if err != nil || p == nil {
+			s.init_oom = true
+			return nil
+		}
 		p.body = body
 		return p
 	}
 	if cfg.need_stream_prog {
-		if sp, serrs := jq.compile("tostream", {}, alloc); len(serrs) == 0 {
+		if sp, serrs := jq.compile("tostream", {}, alloc); len(serrs) == 0 && sp != nil {
 			s.stream_prog = sp
 		} else {
+			if sp == nil { s.init_oom = true }
 			jq.destroy_program(sp)
 		}
 	}
 	if plan != nil {
 		sp_h := &plan.hints.split
 		if ((sp_h.kind == .Stream || sp_h.kind == .Collect) && !sp_h.has_each) || (sp_h.kind == .Collect && (!sp_h.has_tail || plan.tail_body == nil)) {
-			if ip, ierrs := jq.compile(".", {}, alloc); len(ierrs) == 0 {
+			if ip, ierrs := jq.compile(".", {}, alloc); len(ierrs) == 0 && ip != nil {
 				s.ident_prog = ip
 			} else {
+				if ip == nil { s.init_oom = true }
 				jq.destroy_program(ip)
 			}
 		}
 		if (sp_h.kind == .Stream || sp_h.kind == .Collect || (sp_h.kind == .Length && sp_h.has_each)) && (!sp_h.has_each || plan.each_body != nil) {
 			if sp_h.has_each {
-				s.each_prog = clone_body(prog, plan.each_body, alloc)
+				s.each_prog = clone_body(s, prog, plan.each_body, alloc)
 			} else if s.ident_prog != nil {
-				s.each_prog = new_clone(s.ident_prog^, alloc)
+				if ep, eerr := new_clone(s.ident_prog^, alloc); eerr == nil && ep != nil {
+					s.each_prog = ep
+				} else {
+					s.init_oom = true
+				}
 			}
 		}
 		if sp_h.kind == .Collect {
 			if sp_h.has_tail && plan.tail_body != nil {
-				s.tail_prog = clone_body(prog, plan.tail_body, alloc)
+				s.tail_prog = clone_body(s, prog, plan.tail_body, alloc)
 			} else if s.ident_prog != nil {
-				s.tail_prog = new_clone(s.ident_prog^, alloc)
+				if tp, terr := new_clone(s.ident_prog^, alloc); terr == nil && tp != nil {
+					s.tail_prog = tp
+				} else {
+					s.init_oom = true
+				}
 			}
 		}
 		if plan.hints.conditional.active && plan.hints.conditional.cmp.op == .None && plan.pred_body != nil {
-			s.pred_prog = clone_body(prog, plan.pred_body, alloc)
+			s.pred_prog = clone_body(s, prog, plan.pred_body, alloc)
 		}
 	}
 }
@@ -563,11 +584,17 @@ session_build_globals :: proc(h: ^query.Heap, prog: ^jq.Program, s: ^Query_Sessi
 }
 
 session_new_worker :: proc(s: ^Query_Session, alloc: runtime.Allocator, exclusive: bool) -> (^Query_Worker, bool) {
+	if s == nil || s.init_oom || is_budget_exceeded(s) { return nil, false }
 	w, werr := new(Query_Worker, alloc)
 	if werr != nil || w == nil { return nil, false }
+	buf, berr := make([dynamic]u8, 0, 256, alloc)
+	if berr != nil {
+		free(w, alloc)
+		return nil, false
+	}
 	w^ = {
 		session      = s,
-		buf          = make([dynamic]u8, 0, 256, alloc),
+		buf          = buf,
 		is_exclusive = exclusive,
 		alloc        = alloc,
 	}

@@ -23,7 +23,8 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 			testing.expectf(t, strings.contains(r.stdout, e.name), "completions %s missing format %q", sh, e.name)
 		}
 		for tok in ([?]string{
-			"check", "validate", "fmt", "edit", "diff", "schema", "config", "completions",
+			"check", "validate", "fmt", "edit", "diff", "schema", "config", "serve", "completions",
+			"socket", "max-cache", "allow-files",
 			"infer", "sample", "odin", "gen",
 			"table", "markdown", "ndjson", "jsonl",
 			"sarif", "github", "gitlab", "junit",

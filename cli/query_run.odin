@@ -34,7 +34,7 @@ filter_needs_module_dirs :: proc(o: ^Options, filter_text: string) -> bool {
 		strings.contains(filter_text, "get_search_list")
 }
 
-@(private = "file")
+@(private)
 plan_has_uri_aux :: proc "contextless" (plan: ^query.Plan) -> bool {
 	if plan == nil {
 		return false

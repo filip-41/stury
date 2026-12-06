@@ -2,13 +2,15 @@
 
 `stury` runs jq 1.8.2 filters, stateless `--sql` queries, and RFC 9535 `--jsonpath` queries (with unified `~<lang>(...)` cross-language embedding) over JSON, JSONC, JSON5, NDJSON, RFC 7464 JSON text sequences, CSV, TSV, plain DSV, TOML, YAML, XML, HTML, CBOR, MessagePack, Apache Arrow IPC, and Apache Parquet (with transparent `.gz` and `.zst` decompression). Messages start with `stury:` (filter errors use `jq:` where matching jq), and exit codes match jq ([Errors and exit codes](#errors-and-exit-codes)).
 
-On top of filter execution, `stury` provides six subcommands:
+On top of filter execution, `stury` provides eight subcommands:
 
 - **`stury check`** (alias `validate`): validates syntax, duplicate-key policy, and optional JSON Schema, SQL DDL, XSD, or DTD schemas, with `lines`, `basic`, RFC 9457 `problem`, structured `json`, SARIF v2.1.0 (`sarif`), GitHub Actions (`github`), GitLab Code Quality (`gitlab`), or JUnit XML (`junit`) reports, plus `--baseline` / `--update-baseline` suppression.
 - **`stury fmt`**: reformats or transcodes inputs across formats, optionally validating against a schema first, with `--in-place`, `--check`, and unified `--diff` (`-d`).
 - **`stury edit`**: applies a jq filter (or RFC 6902 / RFC 7396 patch) and splices changes back into the input's own bytes, preserving untouched formatting and comments.
 - **`stury diff`**: compares two documents (structural diff, RFC 6902 JSON Patch, RFC 7396 Merge Patch, or inferred `--shape`), compares two schemas for compatibility (`--compat`), or checks data drift against a schema.
 - **`stury schema`**: infers a JSON Schema from data (`infer`), generates valid or invalid samples (`sample`), generates Odin types (`odin` / `gen`), or runs `check` and `diff`.
+- **`stury config`**: prints or validates the active project configuration (`stury.toml` / `.stury.toml`).
+- **`stury serve`**: runs a persistent line-delimited JSON (NDJSON) server over a local Unix domain socket with LRU caching for compiled filters and schemas.
 - **`stury completions`**: prints shell completion scripts for `bash`, `zsh`, or `fish` to stdout.
 
 The examples assume `stury` is on `PATH`. Otherwise build `build/stury` with `make build-cli`.
@@ -71,6 +73,11 @@ stury schema odin|gen [--from FORMAT] [--package NAME] [--format-assert]
 stury schema check [CHECK OPTIONS] [FILE...]
 stury schema diff [DIFF OPTIONS] ...
 
+stury serve --socket PATH [--max-cache N] [--max-request-bytes N]
+            [--idle-timeout MS] [--conn-timeout MS] [--max-conns N] [--allow-files]
+            [--dups POLICY] [--schema-ref DIR] [--schema-draft D]
+            [--format-assert] [-L DIR]... [BUDGET OPTIONS] [--config FILE|--no-config]
+
 stury completions <bash|zsh|fish>
 
 stury -h | -V | --build-configuration
@@ -108,7 +115,7 @@ stury --infer --with users=users.json 'left_join($users; .user_id; .id)' events.
 
 ## Positional arguments and subcommands
 
-Subcommands (`check`, `validate`, `fmt`, `edit`, `diff`, `schema`, `completions`) are recognized when one is the first non-option argument before `--` (unless `-f` / `--from-file` appeared earlier, in which case that argument is the filter file).
+Subcommands (`check`, `validate`, `fmt`, `edit`, `diff`, `schema`, `config`, `serve`, `completions`) are recognized when one is the first non-option argument before `--` (unless `-f` / `--from-file` appeared earlier, in which case that argument is the filter file).
 
 For filter execution:
 
@@ -429,6 +436,35 @@ lang = "jq"
 - **Root anchoring:** All relative paths and globs inside `stury.toml` anchor to the config file's directory (`config_dir`), which also anchors baseline fingerprints and CI report paths (`sarif`, `json`, `github`, `gitlab`, `junit`). Pass `--baseline-root DIR` to override the report/baseline root explicitly.
 - **No-arg project walk:** When a config is loaded and stdin is a terminal or `/dev/null` (CI runners), `stury check`, `stury fmt --check`, and `stury fmt --diff` walk `.` automatically; piped stdin (`echo '{}' | stury check`) continues validating stdin, and `stury fmt -i` still requires an explicit path.
 - **Strict validation:** Unknown keys are refused with `"did you mean"` suggestions and `file:line:col` snippets; remote schema URIs (`http://`, `https://`, `schemastore:`) are refused in favor of local paths.
+
+### `serve`
+
+Runs a persistent, local-IPC line-delimited JSON (NDJSON) server over a Unix domain socket (`stury serve --socket PATH`). Ideal for avoiding process startup and filter/schema compilation latency across repeated calls from scripts, editors, and local tools.
+
+**Options:**
+
+- `--socket PATH` (required): Unix domain socket path. Binds with owner-only permissions (`0600`). Refuses to unlink an existing path unless it is a stale socket (`S_ISSOCK` with `ECONNREFUSED`), never clobbering regular files or active listeners. Unlinks cleanly on `SIGINT`/`SIGTERM` or `--idle-timeout`.
+- `--max-cache N` (default `128`): total refcounted LRU cache entries shared across compiled jq, JSONPath, SQL, and schema programs (`0` disables caching).
+- `--max-request-bytes N` (default `16777216`, 16 MiB): maximum NDJSON request line length before returning `REQUEST_TOO_LARGE` and closing the connection.
+- `--idle-timeout MS` (default `0`, disabled): exit cleanly after `MS` milliseconds with zero active connections.
+- `--conn-timeout MS` (default `30000`, `0` disables): per-connection read/write idle timeout in milliseconds.
+- `--max-conns N` (default `16`, max `4096`): maximum concurrent client connections.
+- `--allow-files` (default `false`): strict inline-data-only by default — denies `"file"` / `"schema_file"` fields, jq `import`/`include` module reads, and external schema `$ref` file loads with `FORBIDDEN_IO`. When enabled, file reads are non-blocking, regular-file-only, memory-budgeted, and strictly contained within `--schema-ref` (or the working directory) and `-L` directories. SQL file URI sources (`FROM 'path'`) are always rejected with `FORBIDDEN_IO`.
+- Reuses `--max-steps`, `--max-memory`, `--max-depth`, `--max-nodes`, `--expansion-limit`, `--dups`, `--schema-ref`, `--schema-draft`, `--format-assert`, `-L`/`--library-path`, `--config`, and `--no-config` (project config `[defaults]` budgets/`dups` and `[check]` `schema_ref`/`schema_draft`/`format_assert` apply unless overridden on the command line). Per-request `"budget"` overrides (`max_steps`, `max_memory`, `max_depth`, `max_nodes`, `expansion_limit`) may only tighten limits and are clamped to server caps.
+
+**NDJSON protocol** (1 UTF-8 JSON object per `\n`-terminated line; unknown or duplicate request fields are rejected with `INVALID_REQUEST`; optional string/integer `"id"` is echoed on all response lines):
+
+- `{"id":..., "op":"ping"}` -> `{"id":..., "ok":true, "version":"..."}`
+- `{"id":..., "op":"stats"}` -> `{"id":..., "ok":true, "cache":{"entries":N,"max":M,"hits":H,"misses":K,"evictions":E},"requests":R,"active_conns":C}`
+- `{"id":..., "op":"compile", "kind":"jq"|"jsonpath"|"sql"|"schema", "source":..., "opts":{...}?}` -> `{"id":..., "ok":true, "key":"<hex>", "cached":bool}`
+  - `opts` for `jq`: `{"vars":["name", ...]}`. `opts` for `schema`: `{"schema_format":"json"|"yaml"|"ddl"|"xsd"|"dtd", "draft":"4"|"6"|"7"|"2019-09"|"2020-12", "format_assert":bool, "dups":"..."}`. `jsonpath` and `sql` accept no compile options.
+- `{"id":..., "op":"query", "lang":"jq"|"jsonpath"|"sql", "filter":"...", "data":<val|str>|"file":"...", "from":"json"?, "to":"json"?, "vars":{...}?, "dups":"default"?, "stream":false?, "budget":{...}?}`
+  - Non-streaming (`"stream":false`): `{"id":..., "ok":true, "results":[...], "cached":bool}` (or `"output":"..."` when `to != "json"`).
+  - Streaming (`"stream":true`): emits `{"id":..., "event":"item", "value":...}` for JSON output (or `{"id":..., "event":"item", "output":"..."}` for non-JSON text formats; tabular/`table`/`markdown` output is refused with `INVALID_REQUEST`), ending with `{"id":..., "ok":true, "done":true, "count":N, "cached":bool}`.
+- `{"id":..., "op":"check", "schema":<obj|str>?|"schema_file":"..."?, "schema_format":"json"|"yaml"|"ddl"|"xsd"|"dtd"?, "draft":"..."?, "format_assert":bool?, "data":<val|str>|"file":"...", "from":"json"?, "dups":"default"?, "max_errors":N?, "budget":{...}?}` -> `{"id":..., "ok":true, "valid":bool, "errors":[...], "cached":bool}` (single-document `from` formats only; framed formats return `UNSUPPORTED_FORMAT`).
+- `{"id":..., "op":"convert"|"fmt", "data":<val|str>|"file":"...", "from":"json"?, "to":"..." (required for convert; defaults to from for fmt), "indent":N?, "compact":bool?, "sort_keys":bool?, "ascii":bool?, "tab":bool?, "dups":"default"?, "budget":{...}?}` -> `{"id":..., "ok":true, "output":"..."}` (single-document `from` formats only).
+
+Errors return `{"id":..., "ok":false, "error":{"code":"<CODE>","message":"...","line":L?,"col":C?}}` with stable codes `INVALID_JSON`, `INVALID_REQUEST`, `UNKNOWN_OP`, `REQUEST_TOO_LARGE`, `COMPILE_ERROR`, `PARSE_ERROR`, `RUNTIME_ERROR`, `BUDGET_EXCEEDED`, `FORBIDDEN_IO`, `UNSUPPORTED_FORMAT`, and `INTERNAL_ERROR`. Non-framing errors keep the persistent connection open.
 
 ### `completions`
 

@@ -1,0 +1,540 @@
+package cli
+
+import "base:runtime"
+import "core:bytes"
+import "core:fmt"
+import "core:strconv"
+import "core:strings"
+import "core:sync"
+import "stury:engine"
+import "stury:lib/core/tape"
+import "stury:lib/schema/schema"
+
+// Persistent NDJSON protocol helpers, stop hooks, and top-level request dispatcher for `stury serve`.
+// Zero OS socket imports: transport lives in `serve_unix.odin` / `serve_stub.odin`.
+
+// Process-wide atomic stop flag set by OS signal handlers (or tests via `serve_request_stop`).
+@(private)
+serve_stop_flag: i32
+
+// Signals an active `stury serve` loop to stop cleanly (primarily for deterministic tests).
+serve_request_stop :: proc() {
+	sync.atomic_store(&serve_stop_flag, 1)
+}
+
+// Clears the `stury serve` stop flag.
+serve_reset_stop :: proc() {
+	sync.atomic_store(&serve_stop_flag, 0)
+}
+
+@(private)
+serve_is_stopped :: #force_inline proc() -> bool {
+	return sync.atomic_load(&serve_stop_flag) != 0
+}
+
+// ---- NDJSON Response Writer ----
+
+@(private)
+Serve_Write_Fn :: #type proc(ctx: rawptr, data: []u8) -> bool
+
+@(private)
+Serve_Writer :: struct {
+	fn:     Serve_Write_Fn,
+	ctx:    rawptr,
+	failed: bool,
+}
+
+@(private)
+serve_writer_send :: proc(w: ^Serve_Writer, data: []u8) -> bool {
+	if w == nil || w.failed {
+		return false
+	}
+	if len(data) == 0 {
+		return true
+	}
+	if w.fn == nil || !w.fn(w.ctx, data) {
+		w.failed = true
+		return false
+	}
+	return true
+}
+
+@(private)
+serve_write_id_prefix :: proc(sb: ^strings.Builder, id_raw: string) {
+	if len(id_raw) > 0 {
+		strings.write_string(sb, `"id":`)
+		strings.write_string(sb, id_raw)
+		strings.write_byte(sb, ',')
+	}
+}
+
+@(private)
+serve_write_error :: proc(w: ^Serve_Writer, id_raw, code, msg: string, line := u64(0), col := u64(0), alloc := context.allocator) {
+	sb := strings.builder_make(0, 128 + len(msg), alloc)
+	defer strings.builder_destroy(&sb)
+	strings.write_byte(&sb, '{')
+	serve_write_id_prefix(&sb, id_raw)
+	strings.write_string(&sb, `"ok":false,"error":{"code":`)
+	write_json_escaped_string(&sb, code)
+	strings.write_string(&sb, `,"message":`)
+	write_json_escaped_string(&sb, msg)
+	if line > 0 {
+		fmt.sbprintf(&sb, `,"line":%d,"col":%d`, line, col)
+	}
+	strings.write_string(&sb, "}}\n")
+	_ = serve_writer_send(w, transmute([]u8)strings.to_string(sb))
+}
+
+// ---- Tape Decode & Validation Helpers ----
+
+@(private)
+is_tape_exceeded :: proc "contextless" (err: tape.Error) -> bool {
+	if err == nil { return false }
+	_, is_ex := err.(tape.Exceeded)
+	return is_ex
+}
+
+@(private)
+decode_node_str :: proc(doc: ^tape.Document, node: tape.Node_Index, alloc: runtime.Allocator) -> (s: string, ok: bool) {
+	if int(node) < 0 || int(node) >= len(doc.nodes) || doc.nodes[node].kind != .String {
+		return "", false
+	}
+	txt, owned, st := tape.decode_text(doc, doc.nodes[node], nil, alloc)
+	if st != .Ok {
+		if owned != nil { delete(owned, alloc) }
+		return "", false
+	}
+	if owned != nil {
+		if raw_data(txt) == raw_data(owned) && len(txt) == len(owned) {
+			return txt, true
+		}
+		cl, cerr := strings.clone(txt, alloc)
+		delete(owned, alloc)
+		return cl, cerr == nil
+	}
+	cl, cerr := strings.clone(txt, alloc)
+	return cl, cerr == nil
+}
+
+@(private)
+decode_node_u64 :: proc(doc: ^tape.Document, node: tape.Node_Index) -> (val: u64, ok: bool) {
+	if int(node) < 0 || int(node) >= len(doc.nodes) || doc.nodes[node].kind != .Number {
+		return 0, false
+	}
+	buf: [64]u8
+	txt, fits := tape.node_text(doc, node, buf[:])
+	if !fits || len(txt) == 0 {
+		return 0, false
+	}
+	for b in transmute([]u8)txt {
+		if b < '0' || b > '9' {
+			return 0, false
+		}
+	}
+	return strconv.parse_u64_of_base(txt, 10)
+}
+
+@(private)
+decode_node_i64 :: proc(doc: ^tape.Document, node: tape.Node_Index) -> (val: i64, ok: bool) {
+	if int(node) < 0 || int(node) >= len(doc.nodes) || doc.nodes[node].kind != .Number {
+		return 0, false
+	}
+	buf: [64]u8
+	txt, fits := tape.node_text(doc, node, buf[:])
+	if !fits || len(txt) == 0 {
+		return 0, false
+	}
+	start := 1 if txt[0] == '-' else 0
+	if start >= len(txt) {
+		return 0, false
+	}
+	for b in transmute([]u8)txt[start:] {
+		if b < '0' || b > '9' {
+			return 0, false
+		}
+	}
+	return strconv.parse_i64_of_base(txt, 10)
+}
+
+@(private)
+decode_node_bool :: proc(doc: ^tape.Document, node: tape.Node_Index) -> (val: bool, ok: bool) {
+	if int(node) < 0 || int(node) >= len(doc.nodes) {
+		return false, false
+	}
+	#partial switch doc.nodes[node].kind {
+	case .True:  return true, true
+	case .False: return false, true
+	}
+	return false, false
+}
+
+@(private)
+encode_node_json :: proc(doc: ^tape.Document, node: tape.Node_Index, alloc: runtime.Allocator) -> (raw: []u8, ok: bool) {
+	out, _, werr := engine.write(doc, engine.spec_of_id(.Json), {node = node}, alloc)
+	if werr != nil {
+		delete(out, alloc)
+		return nil, false
+	}
+	return out, true
+}
+
+@(private = "file")
+extract_id_raw :: proc(doc: ^tape.Document, node: tape.Node_Index, alloc: runtime.Allocator) -> (raw: string, ok: bool) {
+	if int(node) < 0 || int(node) >= len(doc.nodes) {
+		return "", false
+	}
+	k := doc.nodes[node].kind
+	if k == .String {
+		b, bok := encode_node_json(doc, node, alloc)
+		if !bok { return "", false }
+		return string(b), true
+	}
+	if k == .Number {
+		if _, iok := decode_node_i64(doc, node); !iok {
+			if _, uok := decode_node_u64(doc, node); !uok {
+				return "", false
+			}
+		}
+		b, bok := encode_node_json(doc, node, alloc)
+		if !bok { return "", false }
+		return string(b), true
+	}
+	return "", false
+}
+
+@(private = "file")
+clamp_u64_cap :: proc "contextless" (server_cap, req_val: u64) -> u64 {
+	if server_cap > 0 && req_val > 0 { return min(server_cap, req_val) }
+	if server_cap > 0 { return server_cap }
+	return req_val
+}
+
+@(private = "file")
+clamp_u32_cap :: proc "contextless" (server_cap, req_val: u32) -> u32 {
+	if server_cap > 0 && req_val > 0 { return min(server_cap, req_val) }
+	if server_cap > 0 { return server_cap }
+	return req_val
+}
+
+@(private)
+parse_budget_obj :: proc(doc: ^tape.Document, node: tape.Node_Index, server_cap: tape.Budget, alloc: runtime.Allocator) -> (eff: tape.Budget, err_msg: string) {
+	if doc.nodes[node].kind != .Object {
+		return {}, strings.clone(`"budget" must be a JSON object`, alloc)
+	}
+	r := tape.Reader{doc = doc}
+	ch, _, cerr := tape.children(r, node, alloc, .All)
+	if cerr != nil {
+		return {}, strings.clone(`failed to read "budget" object`, alloc)
+	}
+	defer tape.destroy_children(&ch)
+
+	req: tape.Budget
+	seen: u32
+	for {
+		ck, cv, p := tape.next_child(r, &ch, .All)
+		if p != .Found { break }
+		kname, kok := decode_node_str(doc, ck, alloc)
+		if !kok {
+			return {}, strings.clone(`invalid key in "budget"`, alloc)
+		}
+		defer delete(kname, alloc)
+
+		bit: u32
+		switch kname {
+		case "max_steps":       bit = 1 << 0
+		case "max_memory":      bit = 1 << 1
+		case "max_depth":       bit = 1 << 2
+		case "max_nodes":       bit = 1 << 3
+		case "expansion_limit": bit = 1 << 4
+		case:
+			return {}, fmt.aprintf(`unknown budget field %q`, kname, allocator = alloc)
+		}
+		if (seen & bit) != 0 {
+			return {}, fmt.aprintf(`duplicate budget field %q`, kname, allocator = alloc)
+		}
+		seen |= bit
+
+		v, vok := decode_node_u64(doc, cv)
+		if !vok || v == 0 || ((kname == "max_depth" || kname == "max_nodes") && v > u64(max(u32))) {
+			return {}, fmt.aprintf(`budget field %q must be a positive integer`, kname, allocator = alloc)
+		}
+		switch kname {
+		case "max_steps":       req.steps = v
+		case "max_memory":      req.memory = v
+		case "max_depth":       req.depth = u32(v)
+		case "max_nodes":       req.nodes = u32(v)
+		case "expansion_limit": req.expansion = v
+		}
+	}
+	return {
+		depth     = clamp_u32_cap(server_cap.depth, req.depth),
+		nodes     = clamp_u32_cap(server_cap.nodes, req.nodes),
+		memory    = clamp_u64_cap(server_cap.memory, req.memory),
+		steps     = clamp_u64_cap(server_cap.steps, req.steps),
+		expansion = clamp_u64_cap(server_cap.expansion, req.expansion),
+	}, ""
+}
+
+@(private)
+parse_dups_str :: proc(s: string) -> (tape.Duplicates, bool) {
+	if idx, ok := choice_idx(s, DUPS_CHOICES[:]); ok {
+		return tape.Duplicates(idx), true
+	}
+	return .Default, false
+}
+
+@(private)
+parse_draft_str :: proc(s: string) -> (schema.Draft, bool) {
+	if idx, ok := choice_idx(s, SCHEMA_DRAFT_CHOICES[:]); ok {
+		return schema.Draft(idx), true
+	}
+	return .D2020_12, false
+}
+
+@(private)
+parse_schema_fmt :: proc(s: string) -> (Serve_Schema_Fmt, bool) {
+	switch s {
+	case "json": return .Json, true
+	case "yaml": return .Yaml, true
+	case "ddl":  return .Ddl, true
+	case "xsd":  return .Xsd, true
+	case "dtd":  return .Dtd, true
+	}
+	return .Json, false
+}
+
+@(private)
+extract_schema_source_str :: proc(
+	doc: ^tape.Document,
+	node: tape.Node_Index,
+	sfmt: Serve_Schema_Fmt,
+	field_name: string,
+	alloc: runtime.Allocator,
+) -> (src: string, err_code, err_msg: string) {
+	sk := doc.nodes[node].kind
+	if sk == .String {
+		s, sok := decode_node_str(doc, node, alloc)
+		if !sok {
+			return "", "INVALID_REQUEST", fmt.aprintf("failed to decode %q", field_name, allocator = alloc)
+		}
+		return s, "", ""
+	}
+	if sk == .Object || sk == .True || sk == .False {
+		if sfmt != .Json {
+			return "", "INVALID_REQUEST", fmt.aprintf("non-JSON schema_format requires string %q", field_name, allocator = alloc)
+		}
+		raw, rok := encode_node_json(doc, node, alloc)
+		if !rok {
+			return "", "INTERNAL_ERROR", fmt.aprintf("failed to encode %q", field_name, allocator = alloc)
+		}
+		return string(raw), "", ""
+	}
+	return "", "INVALID_REQUEST", fmt.aprintf("%q must be a string, object, or boolean", field_name, allocator = alloc)
+}
+
+@(private)
+resolve_input_data :: proc(
+	srv: ^Serve_State,
+	doc: ^tape.Document,
+	has_data: bool,
+	data_node: tape.Node_Index,
+	has_file: bool,
+	file_path: string,
+	has_from: bool,
+	from_spec: engine.Spec,
+	string_is_raw_when_no_from: bool,
+	budget: tape.Budget,
+	read_alloc, err_alloc: runtime.Allocator,
+) -> (
+	raw: []u8,
+	err_code, err_msg: string,
+) {
+	if has_data && has_file {
+		return nil, "INVALID_REQUEST", strings.clone(`"data" and "file" are mutually exclusive`, err_alloc)
+	}
+	if !has_data && !has_file {
+		return nil, "INVALID_REQUEST", strings.clone(`missing required "data" field`, err_alloc)
+	}
+	if has_file {
+		return serve_read_contained_file(srv, file_path, budget, read_alloc, err_alloc)
+	}
+
+	fe, _ := engine.entry_of_spec(from_spec)
+	if fe.binary {
+		return nil, "UNSUPPORTED_FORMAT", strings.clone(`binary input format requires --allow-files and "file"`, err_alloc)
+	}
+	dk := doc.nodes[data_node].kind
+	if dk == .String {
+		if has_from || string_is_raw_when_no_from {
+			s, sok := decode_node_str(doc, data_node, read_alloc)
+			if !sok {
+				return nil, "BUDGET_EXCEEDED" if budget.memory > 0 else "INVALID_REQUEST", strings.clone(`failed to decode "data" string`, err_alloc)
+			}
+			return transmute([]u8)s, "", ""
+		}
+		b, bok := encode_node_json(doc, data_node, read_alloc)
+		if !bok {
+			return nil, "BUDGET_EXCEEDED" if budget.memory > 0 else "INTERNAL_ERROR", strings.clone(`failed to encode "data"`, err_alloc)
+		}
+		return b, "", ""
+	}
+	if has_from && fe.id != .Json {
+		return nil, "INVALID_REQUEST", fmt.aprintf(`"data" must be a string when "from" is %q`, fe.name, allocator = err_alloc)
+	}
+	b, bok := encode_node_json(doc, data_node, read_alloc)
+	if !bok {
+		return nil, "BUDGET_EXCEEDED" if budget.memory > 0 else "INTERNAL_ERROR", strings.clone(`failed to encode inline "data"`, err_alloc)
+	}
+	return b, "", ""
+}
+
+@(private)
+format_tape_err_for_serve :: proc(src: []u8, err: tape.Error, sp: engine.Spec, alloc: runtime.Allocator) -> (code, msg: string, line, col: u64) {
+	if err == nil {
+		return "PARSE_ERROR", strings.clone("parse error", alloc), 0, 0
+	}
+	if _, is_ex := err.(tape.Exceeded); is_ex {
+		err_buf: [512]u8
+		note_buf: [1024]u8
+		_, m, _, _ := tape_error_parts(src, err, sp, &err_buf, &note_buf)
+		return "BUDGET_EXCEEDED", strings.clone(m if m != "" else "budget exceeded", alloc), 0, 0
+	}
+	if _, is_oom := err.(runtime.Allocator_Error); is_oom {
+		return "BUDGET_EXCEEDED", strings.clone("memory limit exceeded", alloc), 0, 0
+	}
+	err_buf: [512]u8
+	note_buf: [1024]u8
+	at, m, _, has_place := tape_error_parts(src, err, sp, &err_buf, &note_buf)
+	if has_place && len(src) > 0 {
+		pl := tape.offset_place(src, nil, min(at, u64(len(src))))
+		line, col = pl.line, pl.col
+	}
+	return "PARSE_ERROR", strings.clone(m if m != "" else "parse error", alloc), line, col
+}
+
+// ---- Top-Level Request Dispatch ----
+
+@(private)
+serve_handle_request :: proc(srv: ^Serve_State, line: []u8, w: ^Serve_Writer) {
+	alloc := srv.lalloc
+	sync.atomic_add(&srv.total_requests, 1)
+
+	if len(bytes.trim_space(line)) == 0 {
+		serve_write_error(w, "", "INVALID_JSON", "empty request line", 1, 1, alloc)
+		return
+	}
+
+	// Parse outer NDJSON frame with `.All` so inline `data` preserves duplicate keys if requested.
+	parse_budget := tape.Budget{
+		depth  = max(srv.o.budget.depth, 128) if srv.o.budget.depth > 0 else 0,
+		memory = srv.o.budget.memory,
+	}
+	doc, berr := engine.build(line, engine.spec_of_id(.Json), {dups = .All, budget = parse_budget}, alloc)
+	if berr != nil {
+		tc, tm, tl, tcol := format_tape_err_for_serve(line, berr, engine.spec_of_id(.Json), alloc)
+		defer delete(tm, alloc)
+		code := "BUDGET_EXCEEDED" if tc == "BUDGET_EXCEEDED" else "INVALID_JSON"
+		serve_write_error(w, "", code, tm, tl, tcol, alloc)
+		return
+	}
+	defer tape.destroy_document(&doc)
+
+	if len(doc.nodes) == 0 || doc.nodes[tape.ROOT].kind != .Object {
+		serve_write_error(w, "", "INVALID_REQUEST", "request must be a JSON object", alloc = alloc)
+		return
+	}
+
+	r := tape.Reader{doc = &doc}
+	ch, _, cerr := tape.children(r, tape.ROOT, alloc, .All)
+	if cerr != nil {
+		serve_write_error(w, "", "INVALID_REQUEST", "failed to inspect request object", alloc = alloc)
+		return
+	}
+	id_raw := ""
+	op_str := ""
+	has_id, has_op := false, false
+	extra_fields := false
+	id_invalid, op_invalid := false, false
+	dup_id, dup_op := false, false
+	for {
+		ck, cv, p := tape.next_child(r, &ch, .All)
+		if p != .Found { break }
+		k, kok := decode_node_str(&doc, ck, alloc)
+		if !kok { continue }
+		if k == "id" {
+			if has_id {
+				dup_id = true
+			} else {
+				has_id = true
+				raw, iok := extract_id_raw(&doc, cv, alloc)
+				if iok { id_raw = raw } else { id_invalid = true }
+			}
+		} else if k == "op" {
+			if has_op {
+				dup_op = true
+			} else {
+				has_op = true
+				s, sok := decode_node_str(&doc, cv, alloc)
+				if sok { op_str = s } else { op_invalid = true }
+			}
+		} else {
+			extra_fields = true
+		}
+		delete(k, alloc)
+	}
+	tape.destroy_children(&ch)
+	defer {
+		delete(id_raw, alloc)
+		delete(op_str, alloc)
+	}
+
+	if dup_id {
+		serve_write_error(w, id_raw, "INVALID_REQUEST", `duplicate field "id"`, alloc = alloc)
+		return
+	}
+	if id_invalid {
+		serve_write_error(w, "", "INVALID_REQUEST", `"id" must be a string or integer`, alloc = alloc)
+		return
+	}
+	if dup_op {
+		serve_write_error(w, id_raw, "INVALID_REQUEST", `duplicate field "op"`, alloc = alloc)
+		return
+	}
+	if !has_op {
+		serve_write_error(w, id_raw, "INVALID_REQUEST", `missing required "op" field`, alloc = alloc)
+		return
+	}
+	if op_invalid {
+		serve_write_error(w, id_raw, "INVALID_REQUEST", `"op" must be a string`, alloc = alloc)
+		return
+	}
+
+	switch op_str {
+	case "ping":
+		if extra_fields {
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `unknown field for op "ping"`, alloc = alloc)
+			return
+		}
+		handle_ping(w, id_raw, alloc)
+	case "stats":
+		if extra_fields {
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `unknown field for op "stats"`, alloc = alloc)
+			return
+		}
+		handle_stats(srv, w, id_raw, alloc)
+	case "compile":
+		handle_compile(srv, &doc, w, id_raw, alloc)
+	case "query":
+		handle_query(srv, &doc, w, id_raw, alloc)
+	case "check":
+		handle_check(srv, &doc, w, id_raw, alloc)
+	case "convert":
+		handle_convert(srv, &doc, w, id_raw, false, alloc)
+	case "fmt":
+		handle_convert(srv, &doc, w, id_raw, true, alloc)
+	case:
+		msg := fmt.aprintf("unknown op %q", op_str, allocator = alloc)
+		defer delete(msg, alloc)
+		serve_write_error(w, id_raw, "UNKNOWN_OP", msg, alloc = alloc)
+	}
+}
