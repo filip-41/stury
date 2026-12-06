@@ -201,12 +201,12 @@ stream_close :: #force_no_inline proc "contextless" (h: ^Stream_Loader, f: ^Stre
 		if si.has_req_hi || si.has_def_hi {
 			for fi in 64 ..< len(si.fields) {
 				fld := &si.fields[fi]; if fields_set_has(f.seen, fi) || .Read_Only in fld.flags { continue }
-				if .Has_Default in fld.flags {
+				if .Nonzero_Default in fld.flags {
 					if h.first.kind == .None || h.has_val {
 						if fld.make_default(rawptr(uintptr(f.target) + fld.offset), fld.default_data, h.allocator) != nil { h.oom = true; return ret, .Stop }
 						h.wrote_alloc = true
 					}
-				} else if .Required in fld.flags {
+				} else if .Has_Default not_in fld.flags && .Required in fld.flags {
 					_ = stream_fail_at_depth(h, h.sp + 1, .Missing_Field, close_at, "", {}, extra_step = tape.Step(tape.Name(fld.name)))
 					if stream_stopped(h) { return ret, .Stop }
 				}
@@ -365,7 +365,7 @@ stream_check_string_report :: #force_no_inline proc "contextless" (h: ^Stream_Lo
 
 @(private, cold)
 stream_scalar_env :: proc(h: ^Stream_Loader, sf: ^Stream_Field) -> Scalar_Env {
-	return {plan = h.plan, re_scratch = &h.re_scratch, stream = h, stream_sf = sf, sink = h.sink, first = &h.first, oom = &h.oom, fail_count = &h.fail_count, allocator = h.allocator, scratch = h.scratch, has_val = h.has_val}
+	return {plan = h.plan, re_scratch = &h.re_scratch, stream = h, stream_sf = sf, sink = h.sink, first = &h.first, oom = &h.oom, fail_count = &h.fail_count, allocator = h.allocator, err_alloc = h.allocator, scratch = h.scratch, has_val = h.has_val}
 }
 
 @(private, cold)
@@ -472,7 +472,7 @@ stream_indirect :: #force_no_inline proc "contextless" (h: ^Stream_Loader, s: ho
 			return stream_finish_scalar(h, s, orig_sf, orig_dest, t.lo, !not_null)
 		}
 		if tn.kind == .Maybe {
-			if !tn.pure_maybe && tn.tag_size > 0 { one := u64(1); mem.copy(rawptr(dest + tn.tag_offset), &one, tn.tag_size) }
+			if !tn.pure_maybe && tn.tag_size > 0 { typed.write_size(dest + tn.tag_offset, 1, tn.tag_size) }
 		} else {
 			if ptr_depth >= 31 { h.fallback = true; return s, .Stop }
 			if h.budget.depth + 1 > h.budget.max_depth { h.budget.exceeded = {at = t.lo, kind = .Depth}; return s, .Stop }

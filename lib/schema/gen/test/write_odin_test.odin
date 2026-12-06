@@ -637,3 +637,188 @@ model_write_odin_compat_reexport :: proc(t: ^testing.T) {
 	testing.expectf(t, bad_src == "" && is_me && me.kind == .Bad_Option && me.operand == "struct", "got %v", berr)
 	model.error_destroy(berr)
 }
+
+@(private = "file")
+Hyphen_Obj :: struct {
+	user_id: Maybe(string)     `stury:"user-id,omitempty" model:"optional,not_null"`,
+	set:     model.Fields_Set,
+	extra:   map[string]string `stury:",unknown"`,
+}
+
+// `names_node` must not emit `\-` outside a character class, which is invalid in ECMA `/u` regexes.
+@(test)
+odin_names_node_ecma_hyphen_escape :: proc(t: ^testing.T) {
+	util.deadline(t)
+	src := generated(t, `{
+		"type": "object",
+		"properties": {"user-id": {"type": "string"}},
+		"patternProperties": {"^x-": {"type": "string"}},
+		"additionalProperties": false
+	}`, "hyphen_pkg")
+	defer delete(src)
+	expect_contains(t, src, `^(?:user-id)$|(?:^x-)`)
+	testing.expect(t, !strings.contains(src, `\-`))
+
+	reg: model.Registry
+	defer model.registry_destroy(&reg)
+	if !fragment_registered(t, &reg, Hyphen_Obj, src, "Root") { return }
+	m, cerr := model.compile(&reg, Hyphen_Obj)
+	testing.expect_value(t, cerr, nil)
+	defer model.destroy(&m)
+
+	ok_val: Hyphen_Obj
+	defer model.free_value(&ok_val, type_info_of(Hyphen_Obj), context.allocator)
+	lerr := model.load(&m, transmute([]u8)string(`{"user-id": "u1", "x-tag": "v"}`), &mock.FMT, &mock.READS, &ok_val)
+	testing.expectf(t, lerr == nil, "valid hyphenated object failed: %v", lerr)
+	model.error_destroy(lerr)
+
+	bad_val: Hyphen_Obj
+	defer model.free_value(&bad_val, type_info_of(Hyphen_Obj), context.allocator)
+	berr := model.load(&m, transmute([]u8)string(`{"other": "v"}`), &mock.FMT, &mock.READS, &bad_val)
+	testing.expectf(t, berr != nil, "disallowed extra key passed")
+	model.error_destroy(berr)
+}
+
+// `step_arms` preserves `not`/`if` arms and judges arm nullability with `takes_null` instead of `.Null in arm.kinds`.
+@(test)
+odin_step_arms_not_and_enum_nullability :: proc(t: ^testing.T) {
+	util.deadline(t)
+	{
+		src := generated(t, `{"anyOf": [{"not": {"const": 0}}, {"type": "string"}]}`, "not_arm_pkg")
+		defer delete(src)
+		testing.expectf(t, !strings.contains(src, "Root :: rules.Value"), "anyOf with not collapsed to rules.Value:\n%s", src)
+		expect_contains(t, src, "model.register_fragment(reg, Root_1,")
+	}
+	{
+		src := generated(t, `{"anyOf": [{"enum": ["a", "b"]}, {"type": "integer"}]}`, "enum_any_pkg")
+		defer delete(src)
+		expect_contains(t, src, "Root :: union #no_nil {Root_1, i64}")
+	}
+	{
+		src := generated(t, `{"oneOf": [{"enum": ["a"]}, {"enum": ["b"]}]}`, "enum_one_pkg")
+		defer delete(src)
+		expect_contains(t, src, "Root :: union #no_nil {Root_1, Root_2}", "model.register_union(reg, {Root, .One_Match, \"\"})")
+	}
+	{
+		err := refusal(t, `{"oneOf": [{"enum": ["a", null]}, {"enum": ["b", null]}]}`, "null_one_pkg")
+		testing.expect_value(t, err.kind, gen.Error_Kind.Unsupported)
+		testing.expect_value(t, err.operand, "oneOf")
+		gen.error_destroy(err)
+	}
+	{
+		src := generated(t, `{"type": "object", "properties": {"x": {"enum": ["a", null], "const": "a"}}}`, "enum_const_pkg")
+		defer delete(src)
+		expect_contains(t, src, `model:"optional,not_null"`)
+		testing.expect(t, !strings.contains(src, "omitunset"))
+	}
+}
+
+// `allOf` merges `propertyNames`, `patternProperties`, and `dependentRequired` across branches instead of overwriting.
+@(test)
+odin_allof_merges_object_keys_patterns_and_dependents :: proc(t: ^testing.T) {
+	util.deadline(t)
+	{
+		src := generated(t, `{
+			"allOf": [
+				{"type": "object", "propertyNames": {"minLength": 2}, "patternProperties": {"^a_": {"type": "string"}}, "dependentRequired": {"a": ["b"]}},
+				{"type": "object", "propertyNames": {"maxLength": 8}, "patternProperties": {"^b_": {"type": "integer"}}, "dependentRequired": {"c": ["d"]}}
+			]
+		}`, "allof_obj_pkg")
+		defer delete(src)
+		expect_contains(t, src, `"^a_"`, `"^b_"`, `"minLength"`, `"maxLength"`, `"dependentRequired"`, `"b"`, `"d"`)
+	}
+	{
+		err := refusal(t, `{
+			"allOf": [
+				{"type": "object", "patternProperties": {"^x_": {"type": "string"}}},
+				{"type": "object", "additionalProperties": false}
+			]
+		}`, "allof_add_pkg")
+		testing.expect_value(t, err.kind, gen.Error_Kind.Unsupported)
+		testing.expect_value(t, err.operand, "additionalProperties")
+		gen.error_destroy(err)
+	}
+}
+
+@(private = "file")
+Ws_Pattern :: distinct string
+
+// Patterns with leading or trailing whitespace route through `register_fragment` so `model`'s tag trimmer keeps them exact.
+@(test)
+odin_whitespace_pattern_uses_fragment :: proc(t: ^testing.T) {
+	util.deadline(t)
+	src := generated(t, `{"type": "string", "pattern": " a "}`, "ws_pat_pkg")
+	defer delete(src)
+	expect_contains(t, src, "Root :: distinct string", `model.register_fragment(reg, Root,`, `" a "`)
+	testing.expect(t, !strings.contains(src, `pattern= a `))
+
+	reg: model.Registry
+	defer model.registry_destroy(&reg)
+	if !fragment_registered(t, &reg, Ws_Pattern, src, "Root") { return }
+	m, cerr := model.compile(&reg, Ws_Pattern)
+	testing.expect_value(t, cerr, nil)
+	defer model.destroy(&m)
+
+	good, bad := Ws_Pattern(" a "), Ws_Pattern("a")
+	gerr := model.validate(&m, &good)
+	testing.expectf(t, gerr == nil, `" a " failed pattern " a ": %v`, gerr)
+	model.error_destroy(gerr)
+	berr := model.validate(&m, &bad)
+	testing.expectf(t, berr != nil, `"a" passed pattern " a "`)
+	model.error_destroy(berr)
+}
+
+// Reusing a judged `$defs` scalar across struct fields and arrays preserves its tag rules on every use.
+@(test)
+odin_ref_judged_preserves_scalar_rules_on_reuse :: proc(t: ^testing.T) {
+	util.deadline(t)
+	src := generated(t, `{
+		"$defs": {
+			"tag": {"type": "string", "minLength": 2, "not": {"const": "xx"}}
+		},
+		"type": "object",
+		"properties": {
+			"first": {"$ref": "#/$defs/tag"},
+			"second": {"$ref": "#/$defs/tag"},
+			"list": {"type": "array", "items": {"$ref": "#/$defs/tag"}}
+		}
+	}`, "ref_judged_pkg")
+	defer delete(src)
+	expect_contains(t, src,
+		"first: Maybe(Tag) `stury:\",omitempty\" model:\"optional,not_null,len>=2\"`,",
+		"second: Maybe(Tag) `stury:\",omitempty\" model:\"optional,not_null,len>=2\"`,",
+		"model.register_type(reg, {Tag, \"len>=2\"}) or_return",
+	)
+}
+
+// `mem.nil_allocator()` and failing-allocator sweeps over `$dynamicRef` + colliding names report OOM without hanging or truncating.
+@(test)
+odin_nil_allocator_and_dynamic_ref_oom :: proc(t: ^testing.T) {
+	util.deadline(t)
+	c := schema_of(t, `{
+		"$defs": {
+			"item": {"$dynamicAnchor": "t", "type": "object", "properties": {"a-b": {"type": "string"}, "a_b": {"type": "string"}, "a b": {"type": "string"}}}
+		},
+		"$dynamicRef": "#t"
+	}`)
+	if c == nil { return }
+	defer schema.destroy(c)
+
+	src, nerr := gen.write_odin(c.description, "nil_pkg", allocator = mem.nil_allocator())
+	_, is_oom := nerr.(runtime.Allocator_Error)
+	testing.expectf(t, src == "" && is_oom, "nil_allocator expected OOM, got src=%q err=%v", src, nerr)
+
+	for fail_at in 0 ..< 250 {
+		f := util.Failing{backing = context.allocator, fail_at = fail_at}
+		fa := util.failing_allocator(&f)
+		out, err := gen.write_odin(c.description, "dyn_oom", allocator = fa)
+		if err == nil {
+			expect_contains(t, out, "package dyn_oom", "return nil\n}\n")
+			delete(out, fa)
+			break
+		}
+		_, oom := err.(runtime.Allocator_Error)
+		testing.expectf(t, oom, "fail_at=%d expected OOM, got %v", fail_at, err)
+		gen.error_destroy(err, fa)
+	}
+}

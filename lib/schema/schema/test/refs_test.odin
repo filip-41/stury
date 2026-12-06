@@ -360,3 +360,32 @@ ref_parse_and_schema_errors_preserve_referenced_file_and_offset :: proc(t: ^test
 	testing.expect_value(t, rerr.file, "")
 	testing.expect_value(t, rerr.at, u64(strings.index(root_bad, "bogus")))
 }
+
+@(test)
+load_doc_empty_and_partial_documents_are_refused :: proc(t: ^testing.T) {
+	util.deadline(t)
+	empty_loader :: proc(_: rawptr, uri: string, _: runtime.Allocator) -> (tape.Document, bool, bool, schema.Error) {
+		if uri == "vfs://empty.json" { return tape.Document{}, false, true, {} }
+		return {}, false, false, {}
+	}
+	_, eerr := schema.compile_text(transmute([]u8)string(`{"$ref": "vfs://empty.json"}`), {
+		reader = reader(),
+		loader = {load_doc = empty_loader},
+	})
+	defer schema.error_destroy(&eerr)
+	testing.expect_value(t, eerr.kind, schema.Error_Kind.Bad_Schema)
+
+	partial_loader :: proc(_: rawptr, uri: string, allocator: runtime.Allocator) -> (tape.Document, bool, bool, schema.Error) {
+		if uri != "vfs://partial.json" { return {}, false, false, {} }
+		built, berr := mock.build_text(`{"type": "string"}`, nil, {}, allocator)
+		if berr != nil { return {}, false, false, {kind = .Parse} }
+		built.partial = new(tape.Partial, allocator)
+		return built, true, true, {}
+	}
+	_, perr := schema.compile_text(transmute([]u8)string(`{"$ref": "vfs://partial.json"}`), {
+		reader = reader(),
+		loader = {load_doc = partial_loader},
+	})
+	defer schema.error_destroy(&perr)
+	testing.expect_value(t, perr.kind, schema.Error_Kind.Unsupported)
+}

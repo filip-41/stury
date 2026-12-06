@@ -247,4 +247,32 @@ dtd_empty_any_choices_and_syntax_edges :: proc(t: ^testing.T) {
 	defer destroy(cw)
 	testing.expect_value(t, len(cw.meta.attributes), 16)
 	expect_json(t, cw, `{"wide":{}}`, true) // first #IMPLIED decl won over later #REQUIRED duplicates
+
+	// Strict DTD character reference parsing (rejects `_`, `+`, `&#0;`, out-of-range; accepts valid decimal/hex).
+	c_cr := must_compile_dtd(t, `<!ELEMENT r EMPTY><!ATTLIST r v CDATA #FIXED "&#65;&#x42;">`)
+	defer destroy(c_cr)
+	expect_xml(t, c_cr, `<r v="AB"/>`, true)
+	expect_xml(t, c_cr, `<r v="CD"/>`, false)
+	for bad_cr in ([?]string{
+		`<!ELEMENT r EMPTY><!ATTLIST r v CDATA "&#1_0;">`,
+		`<!ELEMENT r EMPTY><!ATTLIST r v CDATA "&#+65;">`,
+		`<!ELEMENT r EMPTY><!ATTLIST r v CDATA "&#0;">`,
+		`<!ELEMENT r EMPTY><!ATTLIST r v CDATA "&#x110000;">`,
+	}) {
+		e := dtd_compile_error(t, bad_cr)
+		testing.expect_value(t, e.kind, xsd.Error_Kind.Syntax)
+		xsd.error_destroy(&e)
+	}
+
+	// `budget.steps` is enforced inside single large `<!ATTLIST>` and pipe-list declarations.
+	{
+		e := dtd_compile_error(t, `<!ELEMENT r EMPTY><!ATTLIST r a1 CDATA #IMPLIED a2 CDATA #IMPLIED a3 CDATA #IMPLIED a4 CDATA #IMPLIED a5 CDATA #IMPLIED>`, {budget = {steps = 3}})
+		defer xsd.error_destroy(&e)
+		testing.expect_value(t, e.kind, xsd.Error_Kind.Budget_Exceeded)
+	}
+	{
+		e := dtd_compile_error(t, `<!ELEMENT r EMPTY><!ATTLIST r k (a|b|c|d|e|f) #IMPLIED>`, {budget = {steps = 4}})
+		defer xsd.error_destroy(&e)
+		testing.expect_value(t, e.kind, xsd.Error_Kind.Budget_Exceeded)
+	}
 }

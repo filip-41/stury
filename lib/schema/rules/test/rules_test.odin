@@ -644,9 +644,49 @@ value_hash_equal_wide_dups_and_oom :: proc(t: ^testing.T) {
 	eq_tab, etab := rules.value_equal(rules.Node_Ref{&ds_tab.doc, tape.ROOT}, rules.Value(tab_arr[:]))
 	testing.expect(t, etab == nil && eq_tab)
 
-	// OOM sweeps on value_hash and value_equal (nested .Group + >8 keys + interior keys)
+	// Verify 10-key `ds_int` and 20-key unique-key `ds_wide` hash with zero heap allocations (even under nil_allocator).
+	h_int_nil, h_int_err := rules.value_hash(rules.Node_Ref{&ds_int.doc, tape.ROOT}, .Default, mem.nil_allocator())
+	testing.expect(t, h_int_err == nil && h_int_nil == hi_doc)
+
+	ds_wide: Doc_Store
+	defer doc_store_destroy(&ds_wide)
+	obj_wide := doc_open(&ds_wide, .Object)
+	prog_wide: [20]rules.Member_Value
+	wide_keys: [20]string
+	for i in 0 ..< 20 {
+		wide_keys[i] = fmt.tprintf("k%02d", i)
+		doc_str(&ds_wide, .Key, wide_keys[i])
+		doc_num(&ds_wide, wide_keys[i][1:])
+		prog_wide[19 - i] = {key = wide_keys[i], value = i64(i)}
+	}
+	doc_close(&ds_wide, obj_wide, 20, .Object)
+	doc_finalize(&ds_wide)
+	hw_nil, hw_nil_err := rules.value_hash(rules.Node_Ref{&ds_wide.doc, tape.ROOT}, .Default, mem.nil_allocator())
+	hw_ok, hw_ok_err := rules.value_hash(rules.Node_Ref{&ds_wide.doc, tape.ROOT})
+	testing.expect(t, hw_nil_err == nil && hw_ok_err == nil && hw_nil == hw_ok)
+	_, ew_nil_err := rules.value_equal(rules.Node_Ref{&ds_wide.doc, tape.ROOT}, rules.Value(prog_wide[:]), .Default, mem.nil_allocator())
+	testing.expect_value(t, ew_nil_err, runtime.Allocator_Error.Out_Of_Memory)
+
+	// Deep 20-level branching nested array spills the 16-slot inline stack in both value_hash and value_equal.
+	leaf_arr := [1]rules.Value{i64(0)}
+	deep_a_slots: [20][2]rules.Value
+	deep_b_slots: [20][2]rules.Value
+	deep_a_slots[0] = {i64(1), leaf_arr[:]}
+	deep_b_slots[0] = {i64(2), leaf_arr[:]}
+	for i in 1 ..< 20 {
+		deep_a_slots[i] = {leaf_arr[:], deep_a_slots[i - 1][:]}
+		deep_b_slots[i] = {leaf_arr[:], deep_b_slots[i - 1][:]}
+	}
+	deep_a := rules.Value(deep_a_slots[19][:])
+	deep_b := rules.Value(deep_b_slots[19][:])
+	_, h_deep_nil := rules.value_hash(deep_a, .Default, mem.nil_allocator())
+	testing.expect_value(t, h_deep_nil, runtime.Allocator_Error.Out_Of_Memory)
+	_, e_deep_nil := rules.value_equal(deep_a, deep_b, .Default, mem.nil_allocator())
+	testing.expect_value(t, e_deep_nil, runtime.Allocator_Error.Out_Of_Memory)
+
+	// OOM sweeps on value_hash and value_equal (deep stack spill, >8-key map, and nested .Group).
 	sw_jobs := [?]Value_Sweep{
-		{a = rules.Node_Ref{&ds_int.doc, tape.ROOT}, b = rules.Value(prog_int[:]), dups = .Default},
+		{a = deep_a, b = deep_b, dups = .Default},
 		{a = rules.Node_Ref{&ds_grp1.doc, tape.ROOT}, b = rules.Value(outer_m[:]), dups = .Default},
 	}
 	for &j in sw_jobs {
@@ -655,6 +695,10 @@ value_hash_equal_wide_dups_and_oom :: proc(t: ^testing.T) {
 		se := util.sweep_failures(value_equal_sweep, &j)
 		testing.expectf(t, se.bad == 0 && se.refused > 0, "value_equal OOM sweep: %v", se)
 	}
+	wide_job := Value_Sweep{a = rules.Node_Ref{&ds_wide.doc, tape.ROOT}, b = rules.Value(prog_wide[:]), dups = .Default}
+	se_wide := util.sweep_failures(value_equal_sweep, &wide_job)
+	testing.expectf(t, se_wide.bad == 0 && se_wide.refused > 0, "wide value_equal OOM sweep: %v", se_wide)
+	free_all(context.temp_allocator)
 }
 
 // ---------------------------------------------------------------------------
@@ -1047,9 +1091,12 @@ leaf_merge_compile_judge_enum_and_oom :: proc(t: ^testing.T) {
 	testing.expect_value(t, rf_ok, rules.Failures{})
 	rf_bad, _ := rules.judge_string(&rleaf, `[unclosed`, &scratch)
 	testing.expect_value(t, rf_bad, rules.Failures{.Bad_Format})
-	// Short regex fits in refusal's 4 KiB stack scratch without heap allocation; a larger one spills and fails OOM.
+	// Short regex fits in refusal's 4 KiB stack scratch without heap allocation; syntax error stays .Bad_Format even under nil_allocator;
+	// a larger pattern spills the 4 KiB stack scratch and fails with .No_Memory.
 	rf_short_nil, _ := rules.judge_string(&rleaf, `^[a-z]+$`, &scratch, 0, mem.nil_allocator())
 	testing.expect_value(t, rf_short_nil, rules.Failures{})
+	rf_bad_nil, _ := rules.judge_string(&rleaf, `[unclosed`, &scratch, 0, mem.nil_allocator())
+	testing.expect_value(t, rf_bad_nil, rules.Failures{.Bad_Format})
 	big_re := strings.repeat("(?:[a-z0-9]+)", 128, context.temp_allocator)
 	rf_oom, _ := rules.judge_string(&rleaf, big_re, &scratch, 0, mem.nil_allocator())
 	testing.expect_value(t, rf_oom, rules.Failures{.No_Memory})
@@ -1191,10 +1238,20 @@ formats_all_19_and_name_edges :: proc(t: ^testing.T) {
 	testing.expect(t, !rules.format_valid(.Ipv4, "1.2.3"))
 	testing.expect(t, !rules.format_valid(.Ipv4, "1.2.3.4."))
 
+	testing.expect(t, rules.format_valid(.Ipv6, "::"))
 	testing.expect(t, rules.format_valid(.Ipv6, "::1"))
 	testing.expect(t, rules.format_valid(.Ipv6, "2001:db8::8a2e:370:7334"))
 	testing.expect(t, rules.format_valid(.Ipv6, "::ffff:192.0.2.128"))
+	testing.expect(t, rules.format_valid(.Ipv6, "::192.0.2.128"))
+	testing.expect(t, rules.format_valid(.Ipv6, "1:2:3:4:5:6:1.2.3.4"))
 	testing.expect(t, rules.format_valid(.Ipv6, "fe80::"))
+	testing.expect(t, !rules.format_valid(.Ipv6, ":::"))
+	testing.expect(t, !rules.format_valid(.Ipv6, ":1"))
+	testing.expect(t, !rules.format_valid(.Ipv6, "1:"))
+	testing.expect(t, !rules.format_valid(.Ipv6, "1:::"))
+	testing.expect(t, !rules.format_valid(.Ipv6, "1:2:3:4:5:6:7::8"))
+	testing.expect(t, !rules.format_valid(.Ipv6, "1:2:3:4:5:6::1.2.3.4"))
+	testing.expect(t, !rules.format_valid(.Ipv6, "::1.2.3.4:5"))
 	testing.expect(t, !rules.format_valid(.Ipv6, "2001::db8::1"))
 	testing.expect(t, !rules.format_valid(.Ipv6, "1:2:3:4:5:6:7:8:9"))
 	testing.expect(t, !rules.format_valid(.Ipv6, "1::2:"))
@@ -1264,10 +1321,18 @@ formats_all_19_and_name_edges :: proc(t: ^testing.T) {
 	testing.expect(t, !rules.format_valid(.Hostname, "ex_ample.com"))
 	testing.expect(t, !rules.format_valid(.Hostname, "bücher.example"))
 	testing.expect(t, rules.format_valid(.Hostname, "xn--bcher-kva.example"))
+	testing.expect(t, rules.format_valid(.Hostname, "XN--BCHER-KVA.example"))
+	testing.expect(t, !rules.format_valid(.Hostname, ".example"))
+	testing.expect(t, !rules.format_valid(.Hostname, "example."))
+	testing.expect(t, !rules.format_valid(.Hostname, "a..b"))
+	testing.expect(t, !rules.format_valid(.Hostname, "xn--a-.example"))
 
 	testing.expect(t, rules.format_valid(.Idn_Hostname, "example.com"))
 	testing.expect(t, rules.format_valid(.Idn_Hostname, "bücher.example"))
 	testing.expect(t, rules.format_valid(.Idn_Hostname, "xn--bcher-kva.example"))
+	testing.expect(t, rules.format_valid(.Idn_Hostname, "XN--BCHER-KVA.example"))
+	bad_idn_utf8 := [?]u8{0xFF, '.', 'c', 'o', 'm'}
+	testing.expect(t, !rules.format_valid(.Idn_Hostname, string(bad_idn_utf8[:])))
 	testing.expect(t, rules.format_valid(.Idn_Hostname, "日本語.jp"))
 	// R-LDH ab--cd refused in idn-hostname
 	testing.expect(t, !rules.format_valid(.Idn_Hostname, "ab--cd.example"))
@@ -1629,4 +1694,109 @@ test_clone_value_graft_and_clone_description :: proc(t: ^testing.T) {
 	testing.expectf(t, res_v.bad == 0 && res_v.refused > 0, "clone_value OOM sweep: %v", res_v)
 	res_d := util.sweep_failures(clone_desc_sweep_fn, &sw)
 	testing.expectf(t, res_d.bad == 0 && res_d.refused > 0, "clone_description OOM sweep: %v", res_d)
+}
+
+@(private = "file")
+clone_wide_sweep_fn :: proc(data: rawptr, a: runtime.Allocator) {
+	v := (^rules.Value)(data)^
+	cv, err := rules.clone_value(v, a, a)
+	if err == nil {
+		rules.value_destroy(&cv, a)
+	}
+}
+
+@(private = "file")
+clone_borrow_sweep_fn :: proc(data: rawptr, a: runtime.Allocator) {
+	v := (^rules.Value)(data)^
+	cv, err := rules.clone_value(v, a, a, copy_strings = false)
+	if err == nil {
+		// Free container slices only (strings are borrowed from fixture).
+		if arr, ok := cv.([]rules.Value); ok {
+			for el in arr {
+				if sub, ok2 := el.([]rules.Value); ok2 { delete(sub, a) }
+			}
+			delete(arr, a)
+		}
+	}
+}
+
+@(test)
+test_regressions_graft_none_wide_destroy_and_nil_allocator :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	// B1: graft must preserve Maybe(Node_Index)(NONE) rather than rebasing NONE + nb into nb - 1.
+	into := rules.description_init(context.allocator)
+	defer rules.description_destroy(&into)
+	for _ in 0 ..< 5 {
+		append(&into.nodes, rules.Node{kinds = {.Null}, array = -1, object = -1})
+	}
+	from := rules.description_init(context.allocator)
+	defer rules.description_destroy(&from)
+	dep_sl, _ := slice.clone([]rules.Dependent{{name = "d", node = rules.NONE}}, context.allocator)
+	append(&from.arrays, rules.Array{items = rules.NONE, contains = rules.NONE})
+	append(&from.objects, rules.Object{additional = rules.NONE, keys = rules.NONE, dependents = dep_sl})
+	append(&from.nodes, rules.Node{
+		kinds                  = rules.EVERY_KIND,
+		array                  = 0,
+		object                 = 0,
+		not                    = rules.NONE,
+		ref                    = rules.NONE,
+		dynamic_ref            = rules.NONE,
+		cond                   = {test = rules.NONE, then = rules.NONE, other = rules.NONE},
+		unevaluated_items      = rules.NONE,
+		unevaluated_properties = rules.NONE,
+	})
+	from.root = 0
+	rebased, gerr := rules.graft(&into, &from)
+	testing.expect(t, gerr == nil && rebased == 5)
+	gn := &into.nodes[rebased]
+	testing.expect_value(t, gn.not.?, rules.NONE)
+	testing.expect_value(t, gn.ref.?, rules.NONE)
+	testing.expect_value(t, gn.dynamic_ref.?, rules.NONE)
+	testing.expect_value(t, gn.cond.test.?, rules.NONE)
+	testing.expect_value(t, gn.cond.then.?, rules.NONE)
+	testing.expect_value(t, gn.cond.other.?, rules.NONE)
+	testing.expect_value(t, gn.unevaluated_items.?, rules.NONE)
+	testing.expect_value(t, gn.unevaluated_properties.?, rules.NONE)
+	testing.expect_value(t, into.arrays[0].contains.?, rules.NONE)
+	testing.expect_value(t, into.objects[0].dependents[0].node.?, rules.NONE)
+
+	// B2: value_destroy on a >64-element wide array under OOM teardown leaks nothing (zero heap allocs in value_destroy).
+	wide_arr: [100]rules.Value
+	for i in 0 ..< len(wide_arr) { wide_arr[i] = "wide-element" }
+	wide_val: rules.Value = wide_arr[:]
+	sw_wide := util.sweep_failures(clone_wide_sweep_fn, &wide_val)
+	testing.expectf(t, sw_wide.bad == 0 && sw_wide.refused > 0, "wide clone_value/value_destroy OOM sweep: %v", sw_wide)
+
+	// B3: clone_value(copy_strings = false) OOM sweep leaks zero container slices.
+	inner := [2]rules.Value{"a", "b"}
+	outer := [2]rules.Value{inner[:], inner[:]}
+	borrow_val: rules.Value = outer[:]
+	sw_borrow := util.sweep_failures(clone_borrow_sweep_fn, &borrow_val)
+	testing.expectf(t, sw_borrow.bad == 0 && sw_borrow.refused > 0, "copy_strings=false OOM sweep: %v", sw_borrow)
+
+	// B3/B5/B6: nil_allocator returns clean OOM errors without panicking across clone_value, leaf_of, program_of, branches, node_children.
+	nil_a := mem.nil_allocator()
+	_, e_str := rules.clone_value(rules.Value("hello"), nil_a, nil_a)
+	testing.expect_value(t, e_str, runtime.Allocator_Error.Out_Of_Memory)
+	_, e_arr := rules.clone_value(wide_val, nil_a, nil_a)
+	testing.expect_value(t, e_arr, runtime.Allocator_Error.Out_Of_Memory)
+
+	_, pe := rules.program_of(nil, "^[a-z]+$", nil_a, nil_a)
+	testing.expect_value(t, pe.kind, regex.Error_Kind.Memory)
+
+	n_bound := rules.Node{kinds = {.Number}, rules = {minimum = "1", maximum = "10", multiple_of = "2"}, array = -1, object = -1}
+	_, _, e_lb := rules.leaf_of(&n_bound, {}, nil_a, nil, nil_a)
+	testing.expect_value(t, e_lb, runtime.Allocator_Error.Out_Of_Memory)
+	ev := [2]rules.Value{"x", "y"}
+	n_ev := rules.Node{kinds = {.String}, has_enum = true, enum_of = ev[:], array = -1, object = -1}
+	_, _, e_le := rules.leaf_of(&n_ev, {}, nil_a, nil, nil_a)
+	testing.expect_value(t, e_le, runtime.Allocator_Error.Out_Of_Memory)
+
+	b_nil, b_ok := rules.branches(&into, {0}, true, 16, nil_a, nil_a)
+	testing.expect(t, !b_ok && b_nil == nil)
+	ch_nil := make([dynamic]rules.Node_Index, nil_a)
+	testing.expect_value(t, rules.node_children(&into, &into.nodes[0], &ch_nil, false), nil)
+	ch_node := rules.Node{kinds = rules.EVERY_KIND, ref = 0, array = -1, object = -1}
+	testing.expect_value(t, rules.node_children(&into, &ch_node, &ch_nil, false), runtime.Allocator_Error.Out_Of_Memory)
 }

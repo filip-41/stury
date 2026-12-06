@@ -1,4 +1,4 @@
-// SQL DDL AST, core parser state, statement dispatch, `ALTER TABLE`, `CREATE TYPE ... AS ENUM`, and statement skipping.
+// SQL DDL core parser state, statement dispatch, `ALTER TABLE`, `CREATE TYPE ... AS ENUM`, and statement skipping.
 // Zero `core:os`, zero `core:mem/virtual`, zero `context.temp_allocator`, WASM-clean.
 package ddl
 
@@ -6,165 +6,23 @@ import "base:runtime"
 import "core:mem"
 import "core:strings"
 
-MAX_EXPR_DEPTH :: 128
-
-@(private)
-Expr_Index :: distinct i32
-@(private)
-NO_EXPR :: Expr_Index(-1)
-
-@(private)
-Sql_Type_Kind :: enum u8 {
-	Unknown,
-	TinyInt, SmallInt, MediumInt, Int, BigInt,
-	SmallSerial, Serial, BigSerial,
-	Float, Double, Numeric, Bool,
-	Text, Varchar, Char,
-	Uuid, Date, Time, Timestamp,
-	Json, Bytes, Enum, Named,
-}
-
-@(private)
-Sql_Type :: struct {
-	kind:          Sql_Type_Kind,
-	has_len:       bool,
-	len:           u64,
-	has_scale:     bool,
-	scale:         u64,
-	unsigned:      bool,
-	is_array:      bool,
-	zoned:         bool, // a time or timestamp with its time zone
-	exact_integer: bool, // spelled `INTEGER` with no length, sign modifier, or array suffix (SQLite rowid alias)
-	enum_values:   []string,
-	named:         string,
-	named_schema:  string,
-}
-
-@(private)
-Literal_Kind :: enum u8 { Null, Bool, Integer, Decimal, String }
-
-@(private)
-Literal :: struct {
-	kind:     Literal_Kind,
-	bool_val: bool,
-	int_val:  i64,
-	text:     string,
-}
-
-@(private)
-Cmp_Op :: enum u8 { Eq, Neq, Lt, Lte, Gt, Gte }
-
-@(private)
-Expr_Kind :: enum u8 {
-	Ident, Literal, Length_Call, Compare, Between, In_List, Is_Null, Like, And, Or, Not, Unsupported,
-}
-
-@(private)
-Expr :: struct {
-	kind:       Expr_Kind,
-	cmp:        Cmp_Op,
-	negated:    bool,
-	null_listed: bool, // an `IN` list held a NULL, which `literals` leaves out
-	lhs:        Expr_Index,
-	rhs:        Expr_Index,
-	hi:         Expr_Index,
-	ident:      string,
-	table_qual: string,
-	lit:        Literal,
-	literals:   []Literal,
-	pattern:    string,
-	escape:     u8,
-	offset:     u64,
-}
-
-Foreign_Key :: struct {
-	name:        string,
-	columns:     []string,
-	ref_table:   string,
-	ref_columns: []string,
-}
-
-@(private)
-Unique_Constraint :: struct {
-	name:    string,
-	columns: []string,
-	primary: bool,
-}
-
-@(private)
-Column_Def :: struct {
-	name:              string,
-	type:              Sql_Type,
-	not_null:          bool,
-	explicit_not_null: bool,
-	primary_key:       bool,
-	pk_desc:           bool,
-	unique:            bool,
-	has_default:       bool,
-	has_default_lit:   bool,
-	default_lit:       Literal,
-	checks:            []Expr_Index,
-	references:        Maybe(Foreign_Key),
-	offset:            u64,
-}
-
-@(private)
-Table_Def :: struct {
-	schema_name:  string,
-	name:         string,
-	columns:      []Column_Def,
-	by_name:      map[string]i32, // each column's index by its name in lower case, once there are `INDEXED_COLUMNS`
-	primary_key:  []string,
-	uniques:      [dynamic]Unique_Constraint,
-	foreign_keys: [dynamic]Foreign_Key,
-	checks:       [dynamic]Expr_Index,
-	offset:       u64,
-}
-
-@(private)
-Enum_Type_Def :: struct {
-	schema_name: string,
-	name:        string,
-	values:      []string,
-}
-
-@(private)
-Parsed :: struct {
-	src:         []u8, // the text the parse read, which offsets index
-	tables:      []Table_Def,
-	enums:       []Enum_Type_Def,
-	enum_index:  map[string]i32, // each enum type's first index by its name and by `schema.name`, in lower case
-	exprs:       []Expr,
-	arena:       mem.Dynamic_Arena,
-	arena_ready: bool,
-}
-
-@(private)
-parsed_destroy :: proc(p: ^Parsed) {
-	if p == nil {
-		return
-	}
-	if p.arena_ready {
-		mem.dynamic_arena_destroy(&p.arena)
-	}
-	p^ = {}
-}
-
 @(private)
 Parser :: struct {
-	src:       []u8,
-	lex:       Lexer,
-	cur:       Token,
-	peek_tok:  Token,
-	has_peek:  bool,
-	a:         runtime.Allocator,
-	err_alloc: runtime.Allocator,
-	exprs:     [dynamic]Expr,
-	tables:    [dynamic]Table_Def,
-	enums:     [dynamic]Enum_Type_Def,
+	src:        []u8,
+	lex:        Lexer,
+	cur:        Token,
+	peek_tok:   Token,
+	has_peek:   bool,
+	a:          runtime.Allocator,
+	err_alloc:  runtime.Allocator,
+	exprs:      [dynamic]Expr,
+	tables:     [dynamic]Table_Def,
+	enums:      [dynamic]Enum_Type_Def,
 	enum_index: map[string]i32,
-	table:     string, // the table being read, which errors name
-	err:       Error,
+	expr_ops:   [dynamic]Op_Entry,
+	expr_vals:  [dynamic]Expr_Index,
+	table:      string, // the table being read, which errors name
+	err:        Error,
 }
 
 @(private)
@@ -228,14 +86,14 @@ p_peek_any_kw :: proc(p: ^Parser, kws: ..string) -> bool {
 	return token_is_any_kw(p.src, p_peek(p), ..kws)
 }
 
-@(private = "file")
+@(private)
 token_is_any_kw :: proc "contextless" (src: []u8, tok: Token, kws: ..string) -> bool {
 	if tok.kind != .Ident {
 		return false
 	}
 	raw := token_raw(src, tok)
 	for kw in kws {
-		if ascii_eq_fold(raw, kw) {
+		if ascii_eq_upper(raw, kw) {
 			return true
 		}
 	}
@@ -379,13 +237,15 @@ parse_ddl :: proc(out: ^Parsed, src: []u8, allocator: runtime.Allocator) -> Erro
 	a := mem.dynamic_arena_allocator(&out.arena)
 
 	p := Parser {
-		src       = src,
-		a         = a,
-		err_alloc = allocator,
-		exprs     = make([dynamic]Expr, a),
-		tables    = make([dynamic]Table_Def, a),
-		enums     = make([dynamic]Enum_Type_Def, a),
+		src        = src,
+		a          = a,
+		err_alloc  = allocator,
+		exprs      = make([dynamic]Expr, a),
+		tables     = make([dynamic]Table_Def, a),
+		enums      = make([dynamic]Enum_Type_Def, a),
 		enum_index = make(map[string]i32, a),
+		expr_ops   = make([dynamic]Op_Entry, a),
+		expr_vals  = make([dynamic]Expr_Index, a),
 	}
 	lexer_init(&p.lex, src)
 	p_advance(&p)
@@ -470,8 +330,12 @@ skip_balanced_parens :: proc(p: ^Parser) {
 @(private = "file")
 skip_copy :: proc(p: ^Parser) {
 	from_stdin := false
+	prev_from := false
 	for p.cur.kind != .Eof && p.cur.kind != .Semi && p.err.kind == .None {
-		from_stdin ||= p_is_kw(p, "STDIN")
+		if prev_from && p_is_kw(p, "STDIN") {
+			from_stdin = true
+		}
+		prev_from = p_is_kw(p, "FROM")
 		p_advance(p)
 	}
 	if from_stdin && p.cur.kind == .Semi && !p.has_peek {
@@ -489,9 +353,12 @@ parse_alter_table :: proc(p: ^Parser) {
 	schema_name, name, ok := p_read_qualified_name(p)
 	p.table = name
 	tbl: ^Table_Def
-	for &t in p.tables {
-		if ok && ascii_eq_fold(t.name, name) && (schema_name == "" || ascii_eq_fold(t.schema_name, schema_name)) {
-			tbl = &t
+	if ok {
+		for &t in p.tables {
+			if ascii_eq_fold(t.name, name) && (schema_name == "" || ascii_eq_fold(t.schema_name, schema_name)) {
+				tbl = &t
+				break
+			}
 		}
 	}
 	for tbl != nil && p.err.kind == .None {
@@ -527,30 +394,6 @@ table_column :: proc(tbl: ^Table_Def, name: string) -> ^Column_Def {
 	return &tbl.columns[i] if i >= 0 else nil
 }
 
-// The enum type `schema_name.name` names in any case, or `name` alone when `schema_name` is empty.
-@(private)
-find_enum :: proc(parsed: ^Parsed, schema_name, name: string) -> (values: []string, found: bool) {
-	buf: [128]u8
-	if len(schema_name) + 1 + len(name) <= len(buf) {
-		n := 0
-		if schema_name != "" {
-			n = copy(buf[:], schema_name)
-			buf[n] = '.'
-			n += 1
-		}
-		n += copy(buf[n:], name)
-		key, _ := folded(string(buf[:n]), buf[:], {})
-		i := parsed.enum_index[key] or_return
-		return parsed.enums[i].values, true
-	}
-	for e in parsed.enums {
-		if ascii_eq_fold(e.name, name) && (schema_name == "" || ascii_eq_fold(e.schema_name, schema_name)) {
-			return e.values, true
-		}
-	}
-	return nil, false
-}
-
 // A table of fewer columns finds a name faster by a scan than through a map.
 @(private = "file")
 INDEXED_COLUMNS :: 16
@@ -569,7 +412,12 @@ add_column :: proc(p: ^Parser, tbl: ^Table_Def, cols: ^[dynamic]Column_Def, col:
 		return true
 	}
 	if len(tbl.by_name) == 0 {
-		tbl.by_name = make(map[string]i32, 2 * INDEXED_COLUMNS, p.a)
+		bm, berr := make(map[string]i32, 2 * INDEXED_COLUMNS, p.a)
+		if berr != nil {
+			p_oom(p)
+			return false
+		}
+		tbl.by_name = bm
 	}
 	for i in len(tbl.by_name) ..< len(cols) {
 		key, kerr := folded(cols[i].name, nil, p.a)
@@ -583,35 +431,6 @@ add_column :: proc(p: ^Parser, tbl: ^Table_Def, cols: ^[dynamic]Column_Def, col:
 		}
 	}
 	return true
-}
-
-// The index of the column `name` names in any case, or -1.
-@(private)
-column_index :: proc(tbl: ^Table_Def, name: string) -> int {
-	buf: [64]u8
-	if len(tbl.by_name) > 0 && len(name) <= len(buf) {
-		key, _ := folded(name, buf[:], {})
-		return int(tbl.by_name[key] or_else -1)
-	}
-	for col, i in tbl.columns {
-		if ascii_eq_fold(col.name, name) {
-			return i
-		}
-	}
-	return -1
-}
-
-// `s` in lower case ASCII, in `buf` when it fits, else from `a`.
-@(private = "file")
-folded :: proc(s: string, buf: []u8, a: runtime.Allocator) -> (out_s: string, err: runtime.Allocator_Error) {
-	out := buf[:len(s)] if len(s) <= len(buf) else nil
-	if out == nil && len(s) > 0 {
-		out = make([]u8, len(s), a) or_return
-	}
-	for c, i in transmute([]u8)s {
-		out[i] = c + 32 if c >= 'A' && c <= 'Z' else c
-	}
-	return string(out), nil
 }
 
 @(private = "file")
@@ -675,14 +494,25 @@ parse_create_type :: proc(p: ^Parser) {
 	if !p_push(p, &p.enums, Enum_Type_Def{schema_name = schema_name, name = name, values = vals}) {
 		return
 	}
-	qualified, qerr := strings.concatenate({schema_name, ".", name}, p.a)
-	for text in ([2]string{name, qualified if schema_name != "" else ""}) {
-		key, kerr := folded(text, nil, p.a)
-		if qerr != nil || kerr != nil {
+	qualified := ""
+	if schema_name != "" {
+		qerr: runtime.Allocator_Error
+		qualified, qerr = strings.concatenate({schema_name, ".", name}, p.a)
+		if qerr != nil {
 			p_oom(p)
 			return
 		}
-		if text == "" || key in p.enum_index {
+	}
+	for text in ([2]string{name, qualified}) {
+		if text == "" {
+			continue
+		}
+		key, kerr := folded(text, nil, p.a)
+		if kerr != nil {
+			p_oom(p)
+			return
+		}
+		if key in p.enum_index {
 			continue
 		}
 		if _, merr := map_insert(&p.enum_index, key, at); merr != nil {
@@ -691,4 +521,3 @@ parse_create_type :: proc(p: ^Parser) {
 		}
 	}
 }
-

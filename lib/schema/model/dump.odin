@@ -52,6 +52,9 @@ dump_tokens_raw :: proc(plan: ^Type_Plan, judging: ^Applied, v: rawptr, tt: ^wri
 	regex.spill_arena_init(&spill, room[:], mem.dynamic_arena_allocator(&arena))
 	scr := regex.spill_allocator(&spill)
 	need_omit := plan.has_dump_omit || (plan.has_optional && (opts.exclude_none || opts.exclude_unset || opts.exclude_defaults))
+	if !need_omit && !opts.check {
+		return emit_node(plan, tt, plan.root, v, nil, sink, allocator, scr, false, opts.redact, opts.redact_mask, opts.redact_paths)
+	}
 	omit_state := Dump_Omit{plan = plan, opts = opts, scratch = scr}
 	defer dump_omit_destroy(&omit_state)
 	omit_hook := Omit_Hook{fn = dump_field_omitted, ctx = &omit_state}
@@ -134,10 +137,10 @@ default_value_for :: proc(o: ^Dump_Omit, f: ^Field_Info, ftn: ^Type_Node) -> raw
 		return o.zero
 	}
 	if cached, found := o.made[rawptr(f)]; found { return cached }
-	if o.made == nil { o.made = make(map[rawptr]rawptr, 16, memory) }
+	if o.made.allocator.procedure == nil { o.made.allocator = memory }
 	held, err := mem.alloc(max(ftn.size, 1), ftn.align, memory)
 	if err != nil || f.make_default(held, f.default_data, memory) != nil { return nil }
-	o.made[rawptr(f)] = held
+	_, _ = map_insert(&o.made, rawptr(f), held)
 	return held
 }
 

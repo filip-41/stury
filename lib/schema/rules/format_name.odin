@@ -1,6 +1,5 @@
 package rules
 
-import "core:strings"
 import "core:unicode/utf8"
 
 @(private = "file") MAX_LABEL :: 63
@@ -19,7 +18,7 @@ ATEXT := [256]bool {
 
 // RFC 5321 / 6531 mailbox validator (`email` and `idn-email`).
 @(private, require_results)
-mailbox_valid :: proc(s: string, idn: bool) -> bool {
+mailbox_valid :: proc "contextless" (s: string, idn: bool) -> bool {
 	// RFC 5321 §4.5.3.1.3: max forward-path is 256 octets including `<` and `>`, so max mailbox is 254.
 	if len(s) == 0 || len(s) > 254 { return false }
 	if idn && !utf8.valid_string(s) { return false }
@@ -37,14 +36,16 @@ mailbox_valid :: proc(s: string, idn: bool) -> bool {
 		}
 		local_end = i + 1
 	} else {
-		if local_end = strings.index_byte(s, '@'); local_end < 0 { return false }
 		prev_dot := true
-		for c in transmute([]u8)s[:local_end] {
+		i := 0
+		for ; i < len(s) && s[i] != '@'; i += 1 {
+			c := s[i]
 			atext := ATEXT[c] || idn && c >= 0x80
 			if c == '.' && prev_dot || !atext && c != '.' { return false }
 			prev_dot = c == '.'
 		}
 		if prev_dot { return false }
+		local_end = i
 	}
 	if local_end > 64 || local_end >= len(s) || s[local_end] != '@' { return false }
 	domain := s[local_end + 1:]
@@ -56,10 +57,44 @@ mailbox_valid :: proc(s: string, idn: bool) -> bool {
 	return domain_valid(domain, idn)
 }
 
+// Fast byte-level validator for pure-ASCII non-`xn--` hostnames (zero rune decoding or `[63]rune` buffer).
+// Returns `(valid, handled)`; when `handled == false`, caller falls back to full IDNA/Punycode `domain_pass`.
+@(private = "file", require_results)
+domain_ascii_fast :: proc "contextless" (s: string, idn: bool) -> (valid, handled: bool) {
+	n := len(s)
+	if n == 0 { return false, true }
+	if n > MAX_NAME { return false, !idn }
+	start := 0
+	for i := 0; i <= n; i += 1 {
+		c := s[i] if i < n else u8('.')
+		if c == '.' {
+			llen := i - start
+			if llen == 0 || llen > MAX_LABEL || s[start] == '-' || s[i - 1] == '-' {
+				return false, true
+			}
+			if llen >= 4 && s[start + 2] == '-' && s[start + 3] == '-' {
+				if (s[start] | 0x20) == 'x' && (s[start + 1] | 0x20) == 'n' {
+					return false, false
+				}
+				if idn { return false, true }
+			}
+			start = i + 1
+			continue
+		}
+		if c >= 0x80 { return false, !idn }
+		lc := c | 0x20
+		if !(lc >= 'a' && lc <= 'z' || c >= '0' && c <= '9' || c == '-') {
+			return false, true
+		}
+	}
+	return true, true
+}
+
 // RFC 1034 / 5890 / 5893 hostname validator. Per RFC 5893, if any label contains an RTL character,
 // the Bidi Rule must hold on every label in the domain (including earlier ASCII labels), requiring a second pass.
 @(private, require_results)
 domain_valid :: proc "contextless" (s: string, idn: bool) -> bool {
+	if valid, handled := domain_ascii_fast(s, idn); handled { return valid }
 	ok, rtl := domain_pass(s, idn, false)
 	if ok && rtl { ok, _ = domain_pass(s, idn, true) }
 	return ok

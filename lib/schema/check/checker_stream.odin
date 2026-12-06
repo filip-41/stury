@@ -31,16 +31,7 @@ check_stream :: proc(
 
 	rb: hook.Read_Budget = ---
 	local_mb: hook.Memory_Budget = ---
-	scratch: runtime.Allocator
-	mem_b: ^hook.Memory_Budget
-	if t_opts.budget.memory > 0 {
-		rb, local_mb = {}, {}
-		out_alloc := hook.read_budget(untracked_ptr(&rb), t_opts, allocator)
-		scratch = hook.scratch(t_opts, out_alloc, untracked_ptr(&local_mb))
-		mem_b = untracked_ptr(&rb.main)
-	} else {
-		scratch = t_opts.scratch if t_opts.scratch.procedure != nil else allocator
-	}
+	scratch, mem_b := init_check_scratch(&rb, &local_mb, t_opts, allocator)
 
 	from := len(sink.entries) if sink != nil else 0
 	h: H = ---
@@ -117,6 +108,7 @@ check_stream :: proc(
 				b_opts := t_opts
 				b_opts.dups = chk.dups
 				rem_opts := opts
+				rem_opts.scratch = t_opts.scratch
 				if t_opts.budget.steps > 0 {
 					if chk.steps_used >= t_opts.budget.steps {
 						chk.fatal = .Exceeded
@@ -184,7 +176,8 @@ probe_repeats :: #force_no_inline proc(
 	h.need_reread = probe.keys.repeat != hook.NO_REPEAT || probe.keys.refused != nil || probe.reached < h.sp
 	hook.open_keys_destroy(&probe.keys)
 	h.nodes_seen, h.budget.nodes = saved_nodes, saved_budget
-	h.repeat_probe, h.capture_depth, h.direct = nil, 0, h.budget.nodes == 0
+	h.repeat_probe, h.capture_depth = nil, 0
+	h.direct = can_direct(h)
 	return err
 }
 

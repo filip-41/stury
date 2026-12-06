@@ -42,6 +42,12 @@ rw_str :: proc(w: ^Regex_Writer, s: string) {
 }
 
 @(private)
+rw_u64 :: proc(w: ^Regex_Writer, v: u64) {
+	if w.oom { return }
+	if _, err := strings.write_u64(&w.sb, v); err != nil { w.oom = true }
+}
+
+@(private)
 write_regex_escaped :: proc(w: ^Regex_Writer, s: string) {
 	for i in 0 ..< len(s) {
 		switch s[i] {
@@ -201,7 +207,7 @@ parse_ascii_class_expr :: proc "contextless" (pat: string, start, depth: int) ->
 			if !has_any { return {}, start, .Invalid }
 			if neg { res = {bits = ~res.bits, above_ascii = !res.above_ascii} }
 			sub, after_sub, sst := parse_ascii_class_expr(pat, i + 1, depth + 1)
-			if sst != .Ok { return {}, start, .Non_Ascii if sst == .Non_Ascii else sst }
+			if sst != .Ok { return {}, start, sst }
 			if after_sub >= n || pat[after_sub] != ']' { return {}, start, .Invalid }
 			return {bits = res.bits & ~sub.bits, above_ascii = res.above_ascii && !sub.above_ascii}, after_sub + 1, .Ok
 		}
@@ -453,6 +459,7 @@ translate_xsd_body :: proc(pat: string, w: ^Regex_Writer) -> Regex_Status {
 				i = after
 			case .Non_Ascii:
 				u_after, ust := translate_unicode_class(pat, i, w)
+				if w.oom { return .Oom }
 				if ust == .Unsupported { return .Unsupported }
 				if ust != .Ok { return .Invalid }
 				i = u_after
@@ -522,7 +529,8 @@ xsd_pattern_matches_empty :: proc(pat: string, depth := 0) -> bool {
 				i += 2
 			}
 		case:
-			i += 1
+			_, sz := utf8.decode_rune_in_string(pat[i:])
+			i += max(sz, 1)
 		}
 		if i < n {
 			switch pat[i] {

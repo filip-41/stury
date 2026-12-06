@@ -46,7 +46,10 @@ make_error :: proc(kind: Error_Kind, keyword, message: string, at: u64 = 0, path
 	fl: string
 	ferr: runtime.Allocator_Error
 	if len(file) > 0 { fl, ferr = strings.clone(file, allocator) }
-	if kerr != nil || merr != nil || ferr != nil {
+	if kerr != nil || merr != nil || ferr != nil ||
+		(len(keyword) > 0 && len(kw) < len(keyword)) ||
+		(len(message) > 0 && len(msg) < len(message)) ||
+		(len(file) > 0 && len(fl) < len(file)) {
 		delete(kw, allocator)
 		delete(msg, allocator)
 		delete(fl, allocator)
@@ -76,10 +79,17 @@ read_error :: proc(keyword, message: string, terr: tape.Error, allocator: runtim
 steps_clone :: proc(steps: []tape.Step, allocator: runtime.Allocator) -> []tape.Step {
 	if len(steps) == 0 { return nil }
 	out, err := make([]tape.Step, len(steps), allocator)
-	if err != nil { return nil }
+	if err != nil || len(out) < len(steps) { return nil }
 	for s, i in steps {
 		if nm, ok := s.(tape.Name); ok {
-			cp, _ := strings.clone(string(nm), allocator)
+			cp, cerr := strings.clone(string(nm), allocator)
+			if cerr != nil || (len(nm) > 0 && len(cp) < len(nm)) {
+				for prev in out[:i] {
+					if pnm, pok := prev.(tape.Name); pok { delete(string(pnm), allocator) }
+				}
+				delete(out, allocator)
+				return nil
+			}
 			out[i] = tape.Name(cp)
 		} else { out[i] = s }
 	}

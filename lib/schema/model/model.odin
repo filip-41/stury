@@ -6,6 +6,7 @@ import "base:runtime"
 import "core:mem"
 import "core:reflect"
 import "core:strings"
+import "stury:lib/schema/rules"
 
 // Tracks which members of a struct were explicitly present in a load or patch (inline 128-bit + wide fallback).
 Fields_Set :: struct { bits: [2]u64, wide: []u64 }
@@ -35,11 +36,17 @@ fields_set_set :: proc(s: ^Fields_Set, idx, total_fields: int, allocator: runtim
 @(private)
 fields_set_destroy :: proc(s: ^Fields_Set, allocator := context.allocator) { if s != nil { delete(s.wide, allocator); s^ = {} } }
 
-Access :: enum u8 { Read_Write, Read_Only, Write_Only }
 Naming :: struct { fields: Rename, enums: Enum_Spelling, enum_members: Rename, union_tag: string }
 Type_Rule :: struct { type: typeid, tag: string }
 Field_Rule_Of :: struct { type: typeid, field, tag: string }
 Extra :: enum u8 { Ignore, Forbid }
+
+// Rewrites a member's value before it is read. It gets a copy of the parsed value, returns the value to read instead, and
+// refuses the member by failing `r`.
+Before_Fn :: proc(value: rules.Value, r: ^Report) -> rules.Value
+
+@(private)
+Before_Of :: struct { type: typeid, field: string, fn: Before_Fn }
 
 @(private)
 Loads :: struct { defaults: [dynamic]Default_Of, forbids: [dynamic]typeid, memory: mem.Dynamic_Arena, arena_ready: bool, allocator: runtime.Allocator }
@@ -215,6 +222,19 @@ held_base :: proc(ti: ^runtime.Type_Info) -> ^runtime.Type_Info {
 	base := ti
 	for next := held_next(base, &path); next != nil; next = held_next(base, &path) { base = next }
 	return base
+}
+
+// Registers `rewrite` for member `field` of `T`, replacing any earlier one. A nil `rewrite` is refused.
+@(private)
+register_before :: proc(reg: ^Registry, $T: typeid, field: string, rewrite: Before_Fn) -> runtime.Allocator_Error {
+	if rewrite == nil { return .Invalid_Argument }
+	return add_hook(reg, &reg.befores, Before_Of{T, field, rewrite}, true)
+}
+
+@(private)
+before_of :: proc(reg: ^Registry, owner: typeid, field: string) -> (fn: Before_Fn, ok: bool) {
+	if reg != nil { for x in reg.befores { if x.type == owner && x.field == field { return x.fn, true } } }
+	return
 }
 
 @(private)

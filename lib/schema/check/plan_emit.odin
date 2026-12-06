@@ -93,12 +93,12 @@ block_of :: proc(b: ^Builder, count: int, key: Block_Key) -> (at: i32, fresh: bo
 		c := cap(b.records)
 		grow := max(2 * c, 16) if c < 2048 else c + c / 2
 		room := max(new_len, grow)
-		if reserve(&b.records, room) != nil || reserve(&b.meta, room) != nil || reserve(&b.uses, room) != nil {
+		if non_zero_reserve(&b.records, room) != nil || non_zero_reserve(&b.meta, room) != nil || reserve(&b.uses, room) != nil {
 			refuse_plan(b, .No_Memory)
 			return -1, false
 		}
 	}
-	if resize(&b.records, new_len) != nil || resize(&b.meta, new_len) != nil || resize(&b.uses, new_len) != nil {
+	if non_zero_resize(&b.records, new_len) != nil || non_zero_resize(&b.meta, new_len) != nil || resize(&b.uses, new_len) != nil {
 		refuse_plan(b, .No_Memory)
 		return -1, false
 	}
@@ -116,7 +116,7 @@ never :: proc(b: ^Builder, at: int) {
 	b.meta[at] = Meta{block = -1}
 }
 
-@(private)
+@(private = "file")
 known_struct :: proc(b: ^Builder, key: Block_Key, m: ^Meta) -> bool {
 	at, ok := b.blocks[key]
 	if !ok { return false }
@@ -126,7 +126,7 @@ known_struct :: proc(b: ^Builder, key: Block_Key, m: ^Meta) -> bool {
 	return true
 }
 
-@(private)
+@(private = "file")
 struct_block :: proc(b: ^Builder, key: Block_Key, m: ^Meta, members: []rules.Member) -> i32 {
 	n := len(members)
 	at, _ := block_of(b, n + 1, key)
@@ -151,64 +151,6 @@ struct_block :: proc(b: ^Builder, key: Block_Key, m: ^Meta, members: []rules.Mem
 		b.meta[end].required_end = m.required_end
 	}
 	return at
-}
-
-@(private)
-dynamic_ref_only :: proc "contextless" (n: ^rules.Node) -> bool {
-	return n.dynamic_ref != nil && n.ref == nil && n.kinds == rules.EVERY_KIND && n.rules == {} && n.array < 0 && n.object < 0 && n.attributes == 0 && !n.has_enum && n.const_of == nil && len(n.any_of) == 0 && len(n.all_of) == 0 && len(n.one_of) == 0 && n.not == nil && n.cond == {} && n.unevaluated_items == nil && n.unevaluated_properties == nil
-}
-
-// Brent's cycle detection over a walk whose next state follows from the current one: `repeats` is true once a state
-// comes round again, within about twice the walk's length, with no allocation.
-@(private)
-Walk_Cycle :: struct {
-	mark:  u64,
-	power: int,
-	since: int,
-}
-
-@(private)
-repeats :: proc "contextless" (c: ^Walk_Cycle, state: u64) -> bool {
-	if c.power == 0 {
-		c^ = {mark = state, power = 1}
-		return false
-	}
-	if state == c.mark { return true }
-	c.since += 1
-	if c.since == c.power { c^ = {mark = state, power = 2 * c.power} }
-	return false
-}
-
-// Follows pure `$ref` and `$dynamicRef`/`$recursiveRef` chains while updating `b.scope`. Returns `NONE` on a cycle.
-@(private)
-resolve_end :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, use: rules.Node_Index, step_words: ^[dynamic]string = nil) -> rules.Node_Index {
-	if use == rules.NONE { return rules.NONE }
-	cur := use
-	walk: Walk_Cycle
-	for cur != rules.NONE && int(cur) < len(d.nodes) {
-		enter_scope(b, d, arena, cur)
-		if repeats(&walk, u64(u32(cur)) | (u64(b.scope) << 32)) { return rules.NONE }
-		n := &d.nodes[cur]
-		if rules.ref_only(n) {
-			if step_words != nil && !push_checked(b, step_words, rules.ref_keyword(n)) { return rules.NONE }
-			cur = n.ref.?
-			continue
-		}
-		if dynamic_ref_only(n) {
-			if step_words != nil && !push_checked(b, step_words, rules.dynamic_keyword(n)) { return rules.NONE }
-			cur = dynamic_target(b, d, n, n.dynamic_ref.?)
-			continue
-		}
-		return cur
-	}
-	return rules.NONE
-}
-
-@(private)
-resolve_end_ro :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, use: rules.Node_Index) -> rules.Node_Index {
-	saved := b.scope
-	defer b.scope = saved
-	return resolve_end(b, d, arena, use)
 }
 
 @(private = "file")
@@ -279,7 +221,7 @@ fill_pending :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocato
 ADDITIONAL := [1]tape.Step{tape.Name("additionalProperties")}
 @(private, rodata)
 ITEMS := [1]tape.Step{tape.Name("items")}
-@(private, rodata)
+@(private = "file", rodata)
 ADDITIONAL_ITEMS := [1]tape.Step{tape.Name("additionalItems")}
 @(private, rodata)
 UNEVALUATED_PROPERTIES := [1]tape.Step{tape.Name("unevaluatedProperties")}
@@ -471,7 +413,7 @@ compile_attr_block :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Al
 	return at + 1
 }
 
-@(private)
+@(private = "file")
 dependent_members :: proc(b: ^Builder, arena: runtime.Allocator, o: rules.Object) -> ([]rules.Member, []Requires) {
 	place :: proc(b: ^Builder, arena: runtime.Allocator, members: ^[dynamic]rules.Member, index: ^map[string]i32, name: string) -> (i32, bool) {
 		if at, found := index[name]; found { return at, true }
@@ -511,7 +453,7 @@ dependent_members :: proc(b: ^Builder, arena: runtime.Allocator, o: rules.Object
 	return members[:], clone_slice(b, requires[:], arena)
 }
 
-@(private)
+@(private = "file")
 checked_members :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, at: i32, o: rules.Object, other: []tape.Step) {
 	for x, i in o.members {
 		if x.only_required {
@@ -521,150 +463,6 @@ checked_members :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 		site := [2]tape.Step{tape.Name("properties"), tape.Name(x.name)}
 		fill_checked(b, d, arena, int(at) + i, x.node, x.name, site[:])
 	}
-}
-
-// Moves `b.scope` into the scope a node of `node`'s resource opens: the resource's anchors that no enclosing scope binds
-// yet bind in a scope of their own.
-@(private)
-enter_scope :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, node: rules.Node_Index) {
-	if node == rules.NONE || len(d.anchors) == 0 { return }
-	if len(b.scopes) == 0 && !push_checked(b, &b.scopes, Scope{resource = rules.NONE}) { return }
-	if len(b.anchor_nodes) == 0 && !index_anchors(b, d) { return }
-	resource := d.nodes[node].resource
-	key := [2]i32{b.scope, i32(resource)}
-	if entered, known := b.entered[key]; known {
-		b.scope = entered
-		return
-	}
-	fresh := false
-	for x in d.anchors {
-		if x.resource == resource && !scope_bound(b, x.name) {
-			fresh = true
-			break
-		}
-	}
-	if fresh {
-		at := -1
-		for x, i in b.scopes {
-			if x.outer == b.scope && x.resource == resource {
-				at = i
-				break
-			}
-		}
-		if at < 0 {
-			if !push_checked(b, &b.scopes, Scope{b.scope, resource}) { return }
-			at = len(b.scopes) - 1
-		}
-		if !put_checked(b, &b.entered, key, i32(at)) { return }
-		b.scope = i32(at)
-	} else {
-		put_checked(b, &b.entered, key, b.scope)
-	}
-}
-
-@(private = "file")
-index_anchors :: proc(b: ^Builder, d: ^rules.Description) -> bool {
-	for x in d.anchors {
-		if !put_checked(b, &b.anchor_nodes, Anchor_Key{x.name, x.resource}, x.node) { return false }
-		if x.node not_in b.anchor_names && !put_checked(b, &b.anchor_names, x.node, x.name) { return false }
-	}
-	return true
-}
-
-@(private = "file")
-scope_bound :: proc(b: ^Builder, name: string) -> bool {
-	for at := b.scope; at != 0; at = b.scopes[at].outer {
-		if (Anchor_Key{name, b.scopes[at].resource}) in b.anchor_nodes { return true }
-	}
-	return false
-}
-
-@(private)
-dynamic_target :: proc(b: ^Builder, d: ^rules.Description, n: ^rules.Node, node: rules.Node_Index) -> rules.Node_Index {
-	name, named := b.anchor_names[node]
-	named &&= .Dynamic_Static not_in n.spelled
-	target := node
-	for at := b.scope; named && at != 0; at = b.scopes[at].outer {
-		if found, ok := b.anchor_nodes[(Anchor_Key{name, b.scopes[at].resource})]; ok { target = found }
-	}
-	return target
-}
-
-@(private)
-Node_Leaf :: struct {
-	node:  rules.Node_Index,
-	strip: bool,
-}
-
-// The leaf of `node`, without the `enum` and `const` an arm judges when `strip` and the node has them. A
-// leaf depends on the node and the strip alone, so each is built once.
-@(private)
-node_leaf :: proc(b: ^Builder, d: ^rules.Description, node: rules.Node_Index, arena: runtime.Allocator, strip := false) -> i32 {
-	n := &d.nodes[node]
-	at := Node_Leaf{node, strip && arm_operands(n)}
-	if leaf, seen := b.node_leaves[at]; seen { return leaf }
-	judged := n^
-	if at.strip { judged.has_enum, judged.enum_of, judged.const_of = false, nil, nil }
-	leaf := checked_leaf(b, &judged, arena)
-	if b.err.kind != .None { return 0 }
-	put_checked(b, &b.node_leaves, at, leaf)
-	return leaf
-}
-
-@(private)
-checked_leaf :: proc(b: ^Builder, n: ^rules.Node, arena: runtime.Allocator) -> i32 {
-	l, refused, oom := rules.leaf_of(n, allocator = arena, programs = &b.programs, scratch = b.tables, automaton = false)
-	if refused != "" || oom != nil {
-		refuse_plan(b, .No_Memory if oom != nil else .Unsupported, refused)
-		return 0
-	}
-	if rules.trivial(&l) { return 0 }
-	if !leaf_bytes(&b.leaf_key, l) {
-		refuse_plan(b, .No_Memory)
-		return 0
-	}
-	if at, seen := b.leaf_index[string(b.leaf_key[:])]; seen { return at }
-	key, kerr := strings.clone(string(b.leaf_key[:]), b.tables)
-	if kerr != nil {
-		refuse_plan(b, .No_Memory)
-		return 0
-	}
-	if !push_checked(b, &b.leaves, l) { return 0 }
-	if !put_checked(b, &b.leaf_index, key, i32(len(b.leaves))) { return 0 }
-	return i32(len(b.leaves))
-}
-
-// Writes into `out` the bytes that tell leaves apart: each field judging reads, a bound or divisor only when set, and
-// each text after its length. Equal bytes are equal leaves. A leaf's pattern is the program `Builder.programs` keeps
-// for its expression, so equal patterns are one pointer.
-@(private)
-leaf_bytes :: proc(out: ^[dynamic]u8, l: rules.Leaf) -> bool {
-	put :: proc(out: ^[dynamic]u8, v: $T) -> bool {
-		v := v
-		_, err := append(out, ..mem.ptr_to_bytes(&v))
-		return err == nil
-	}
-	text :: proc(out: ^[dynamic]u8, t: string) -> bool {
-		if !put(out, len(t)) { return false }
-		_, err := append(out, t)
-		return err == nil
-	}
-	decimal :: proc(out: ^[dynamic]u8, d: rules.Decimal) -> bool {
-		return put(out, d.point) && put(out, [2]bool{d.neg, d.wide_neg}) && text(out, d.head) && text(out, d.tail) && text(out, d.wide)
-	}
-	bound :: proc(out: ^[dynamic]u8, b: rules.Bound) -> bool {
-		if !b.set { return put(out, false) }
-		return put(out, [3]bool{b.set, b.exclusive, b.whole}) && put(out, b.int) && decimal(out, b.exact)
-	}
-	clear(out)
-	ok := put(out, [4]bool{l.integer_spelled, l.has_enum, l.constant, l.fast}) && put(out, [2]rules.Kinds{l.kinds, l.plain})
-	ok = ok && put(out, l.formats) && put(out, l.pattern) && put(out, [6]u64{l.min_length, l.max_length, l.min_items, l.max_items, l.min_members, l.max_members})
-	ok = ok && bound(out, l.minimum) && bound(out, l.maximum) && put(out, l.multiple_of.set)
-	if ok && l.multiple_of.set { ok = put(out, l.multiple_of.whole) && decimal(out, l.multiple_of.exact) }
-	for k in l.enum_keys {
-		ok = ok && text(out, k)
-	}
-	return ok
 }
 
 @(private)

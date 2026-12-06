@@ -69,10 +69,6 @@ table_meta_destroy :: proc(m: ^Table_Meta) {
 	m^ = {}
 }
 
-// ============================================================================
-// Table selection, compiler helpers, and metadata extraction
-// ============================================================================
-
 @(private = "file")
 select_table :: proc(parsed: ^Parsed, want: string, err_alloc: runtime.Allocator) -> (^Table_Def, Error) {
 	if len(parsed.tables) == 0 {
@@ -105,6 +101,11 @@ Compiler :: struct {
 	col_non_null_k:   []rules.Kinds,
 	allocator:        runtime.Allocator,
 	scratch:          runtime.Allocator,
+	work:             [dynamic]Expr_Index,
+	col_conjuncts:    [dynamic]Expr_Index,
+	single_stack:     [dynamic]Expr_Index,
+	eval_stack:       [dynamic]Eval_Frame,
+	eval_results:     [dynamic]Eval_Result,
 	uncompiled:       int,
 	err:              Error,
 	oom:              bool,
@@ -130,7 +131,8 @@ c_keep :: proc(c: ^Compiler, s: string) -> string {
 		return ""
 	}
 	cp, err := strings.clone(s, c.allocator)
-	if err != nil {
+	if err != nil || len(cp) != len(s) {
+		delete(cp, c.allocator)
 		c.oom = true
 		return ""
 	}
@@ -141,14 +143,12 @@ c_keep :: proc(c: ^Compiler, s: string) -> string {
 	return cp
 }
 
-@(private = "file")
+@(private)
 destroy_node_slices :: proc(n: ^rules.Node, a: runtime.Allocator) {
 	delete(n.any_of, a)
 	delete(n.enum_of, a)
-	delete(n.examples, a)
 	delete(n.all_of, a)
-	delete(n.one_of, a)
-	n.any_of, n.enum_of, n.examples, n.all_of, n.one_of = nil, nil, nil, nil, nil
+	n.any_of, n.enum_of, n.all_of = nil, nil, nil
 }
 
 @(private)
@@ -196,7 +196,7 @@ c_add_object :: proc(c: ^Compiler, o: rules.Object) -> i32 {
 	return i32(len(c.d.objects) - 1)
 }
 
-@(private = "file")
+@(private)
 c_add_array :: proc(c: ^Compiler, a: rules.Array) -> i32 {
 	if c.oom || !c_push(c, &c.d.arrays, a) {
 		delete(a.prefix, c.allocator)
@@ -213,7 +213,6 @@ c_add_array :: proc(c: ^Compiler, a: rules.Array) -> i32 {
 c_find_col :: proc(c: ^Compiler, name: string) -> int {
 	return column_index(c.tbl, name)
 }
-
 
 @(private)
 flatten_and :: proc(c: ^Compiler, root: Expr_Index, work, out: ^[dynamic]Expr_Index) {
@@ -232,6 +231,19 @@ flatten_and :: proc(c: ^Compiler, root: Expr_Index, work, out: ^[dynamic]Expr_In
 			_ = c_push(c, out, idx)
 		}
 	}
+}
+
+@(private = "file")
+oom_error :: proc(a: runtime.Allocator) -> Error {
+	return make_error(.No_Memory, "out of memory", a)
+}
+
+@(private = "file")
+c_final_error :: proc(c: ^Compiler) -> Error {
+	if c.err.kind != .None {
+		return c.err
+	}
+	return oom_error(c.allocator)
 }
 
 @(private = "file")
@@ -266,18 +278,14 @@ compile_table_description :: proc(
 		rules.description_destroy(&d)
 	}
 
-	oom_err :: proc(a: runtime.Allocator) -> Error {
-		return make_error(.No_Memory, "out of memory", a)
-	}
-
 	nm, nm_err := make(map[rules.Node_Index]string, 4, allocator)
 	if nm_err != nil {
-		return {}, oom_err(allocator)
+		return {}, oom_error(allocator)
 	}
 	d.names = nm
 	// A column takes a node and its name a text, and the row and the array of rows a node each.
 	if reserve(&d.nodes, len(tbl.columns) + 2) != nil || reserve(&d.texts, len(tbl.columns)) != nil {
-		return {}, oom_err(allocator)
+		return {}, oom_error(allocator)
 	}
 
 	scratch_arena: mem.Dynamic_Arena
@@ -285,18 +293,20 @@ compile_table_description :: proc(
 	defer mem.dynamic_arena_destroy(&scratch_arena)
 	scratch := mem.dynamic_arena_allocator(&scratch_arena)
 
-	col_nn, e1 := make([]bool, len(tbl.columns), scratch)
-	col_kinds, e2 := make([]rules.Kinds, len(tbl.columns), scratch)
-	col_extras, e3 := make([][dynamic]rules.Node_Index, len(tbl.columns), scratch)
-	col_node_ids, e4 := make([]rules.Node_Index, len(tbl.columns), scratch)
+	ncols := len(tbl.columns)
+	col_nn, e1 := make([]bool, ncols, scratch)
+	col_kinds, e2 := make([]rules.Kinds, ncols, scratch)
+	col_extras, e3 := make([][dynamic]rules.Node_Index, ncols, scratch)
+	col_node_ids, e4 := make([]rules.Node_Index, ncols, scratch)
 	mem_err: runtime.Allocator_Error
-	members, mem_err = make([]rules.Member, len(tbl.columns), allocator)
-	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || mem_err != nil {
+	members, mem_err = make([]rules.Member, ncols, allocator)
+	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || mem_err != nil ||
+		len(col_nn) < ncols || len(col_kinds) < ncols || len(col_extras) < ncols || len(col_node_ids) < ncols || len(members) < ncols {
 		delete(members, allocator)
-		return {}, oom_err(allocator)
+		return {}, oom_error(allocator)
 	}
 	members_owned = true
-	for i in 0 ..< len(tbl.columns) {
+	for i in 0 ..< ncols {
 		col_extras[i].allocator = scratch
 	}
 
@@ -312,6 +322,11 @@ compile_table_description :: proc(
 		col_non_null_k   = col_kinds,
 		allocator        = allocator,
 		scratch          = scratch,
+		work             = make([dynamic]Expr_Index, scratch),
+		col_conjuncts    = make([dynamic]Expr_Index, scratch),
+		single_stack     = make([dynamic]Expr_Index, scratch),
+		eval_stack       = make([dynamic]Eval_Frame, scratch),
+		eval_results     = make([dynamic]Eval_Result, scratch),
 	}
 
 	for col, i in tbl.columns {
@@ -340,15 +355,14 @@ compile_table_description :: proc(
 
 		members[i] = {name = c_keep(&c, col.name), node = node_idx}
 		if c.oom {
-			return {}, oom_err(allocator)
+			return {}, oom_error(allocator)
 		}
 	}
 
 	row_all_of := make([dynamic]rules.Node_Index, scratch)
-	tbl_work := make([dynamic]Expr_Index, scratch)
 	tbl_conjuncts := make([dynamic]Expr_Index, scratch)
 	for chk in tbl.checks {
-		flatten_and(&c, chk, &tbl_work, &tbl_conjuncts)
+		flatten_and(&c, chk, &c.work, &tbl_conjuncts)
 		for conj in tbl_conjuncts {
 			if c_failed(&c) {
 				break
@@ -368,20 +382,21 @@ compile_table_description :: proc(
 	for &m, i in members {
 		m.required = c.col_not_null[i] && !(c.default_optional && tbl.columns[i].has_default)
 	}
-	for i in 0 ..< len(tbl.columns) {
+	for i in 0 ..< ncols {
 		if len(col_extras[i]) == 0 {
 			continue
 		}
 		n := &d.nodes[col_node_ids[i]]
 		if len(col_extras[i]) == 1 && can_inline_single_all_of(n, &d.nodes[col_extras[i][0]]) {
 			inline_into(n, &d.nodes[col_extras[i][0]], allocator, &c.oom)
-		} else if sl, serr := slice.clone(col_extras[i][:], allocator); serr != nil {
+		} else if sl, serr := slice.clone(col_extras[i][:], allocator); serr != nil || len(sl) < len(col_extras[i]) {
+			delete(sl, allocator)
 			c.oom = true
 		} else {
 			n.all_of = sl
 		}
 		if c.oom {
-			return {}, oom_err(allocator)
+			return {}, oom_error(allocator)
 		}
 	}
 
@@ -389,12 +404,13 @@ compile_table_description :: proc(
 	members_owned = false
 	obj_idx := c_add_object(&c, rules.Object{members = members, additional = add_node, keys = rules.NONE})
 	if c.oom {
-		return {}, oom_err(allocator)
+		return {}, oom_error(allocator)
 	}
 
 	row_node := rules.Node{kinds = {.Object}, array = -1, object = obj_idx, title = c_keep(&c, tbl.name)}
 	if len(row_all_of) > 0 {
-		if sl, serr := slice.clone(row_all_of[:], allocator); serr != nil {
+		if sl, serr := slice.clone(row_all_of[:], allocator); serr != nil || len(sl) < len(row_all_of) {
+			delete(sl, allocator)
 			c.oom = true
 		} else {
 			row_node.all_of = sl
@@ -411,76 +427,25 @@ compile_table_description :: proc(
 		}
 	}
 	if c.oom {
-		return {}, oom_err(allocator)
+		return {}, oom_error(allocator)
 	}
 
 	if opts.as_array {
-		keys_dyn := make([dynamic]rules.Key_Constraint, scratch)
-		add_key :: proc(c: ^Compiler, out: ^[dynamic]rules.Key_Constraint, cols: []string, primary: bool) {
-			if c.oom || len(cols) == 0 { return }
-			if _, err := append(out, rules.Key_Constraint{members = cols, primary = primary}); err != nil {
-				delete(cols, c.allocator)
-				c.oom = true
-			}
-		}
-		for col, i in tbl.columns {
-			if col.primary_key || col.unique {
-				cols, cerr := make([]string, 1, allocator)
-				if cerr != nil {
-					c.oom = true
-					break
-				}
-				cols[0] = members[i].name
-				add_key(&c, &keys_dyn, cols, col.primary_key)
-			}
-		}
-		for u in tbl.uniques {
-			if c.oom || len(u.columns) == 0 { continue }
-			all_valid := true
-			for name in u.columns {
-				if c_find_col(&c, name) < 0 {
-					all_valid = false
-					break
-				}
-			}
-			if !all_valid { continue }
-			cols, cerr := make([]string, len(u.columns), allocator)
-			if cerr != nil {
-				c.oom = true
-				break
-			}
-			for name, k in u.columns {
-				cols[k] = members[c_find_col(&c, name)].name
-			}
-			add_key(&c, &keys_dyn, cols, u.primary)
-		}
-		keys_slice: []rules.Key_Constraint
-		if !c.oom && len(keys_dyn) > 0 {
-			ks, kerr := slice.clone(keys_dyn[:], allocator)
-			if kerr != nil {
-				c.oom = true
-			} else {
-				keys_slice = ks
-			}
-		}
+		keys_slice := build_array_keys(&c, members)
 		if c.oom {
-			for k in keys_dyn {
-				delete(k.members, allocator)
-			}
-			delete(keys_slice, allocator)
-			return {}, oom_err(allocator)
+			return {}, oom_error(allocator)
 		}
 		arr_idx := c_add_array(&c, rules.Array{items = row_idx, keys = keys_slice})
 		d.root = c_add_node(&c, rules.Node{kinds = {.Array}, array = arr_idx, object = -1})
 		if c.oom {
-			return {}, oom_err(allocator)
+			return {}, oom_error(allocator)
 		}
 	} else {
 		d.root = row_idx
 	}
 
 	if meta != nil && !populate_meta(&c, meta, meta_alloc) {
-		return {}, oom_err(allocator)
+		return {}, oom_error(allocator)
 	}
 
 	ok = true
@@ -488,374 +453,73 @@ compile_table_description :: proc(
 }
 
 @(private = "file")
-c_final_error :: proc(c: ^Compiler) -> Error {
-	if c.err.kind != .None {
-		return c.err
-	}
-	return make_error(.No_Memory, "out of memory", c.allocator)
-}
-
-@(private = "file")
-clone_s :: proc(s: string, a: runtime.Allocator) -> (string, bool) {
-	if s == "" {
-		return "", true
-	}
-	cp, err := strings.clone(s, a)
-	return cp, err == nil
-}
-
-@(private = "file")
-clone_ss :: proc(xs: []string, a: runtime.Allocator) -> ([]string, bool) {
-	if len(xs) == 0 {
-		return nil, true
-	}
-	out, err := make([]string, len(xs), a)
-	if err != nil {
-		return nil, false
-	}
-	for s, i in xs {
-		cp, ok := clone_s(s, a)
-		if !ok {
-			return nil, false
+build_array_keys :: proc(c: ^Compiler, members: []rules.Member) -> []rules.Key_Constraint {
+	keys_dyn := make([dynamic]rules.Key_Constraint, c.scratch)
+	push_key :: proc(c: ^Compiler, out: ^[dynamic]rules.Key_Constraint, cols: []string, primary: bool) {
+		if c.oom || len(cols) == 0 {
+			return
 		}
-		out[i] = cp
-	}
-	return out, true
-}
-
-@(private = "file")
-clone_fk :: proc(fk: Foreign_Key, a: runtime.Allocator) -> (out: Foreign_Key, ok: bool) {
-	ok1, ok2, ok3, ok4: bool
-	out.name, ok1 = clone_s(fk.name, a)
-	out.ref_table, ok2 = clone_s(fk.ref_table, a)
-	out.columns, ok3 = clone_ss(fk.columns, a)
-	out.ref_columns, ok4 = clone_ss(fk.ref_columns, a)
-	return out, ok1 && ok2 && ok3 && ok4
-}
-
-@(private = "file")
-populate_meta :: proc(c: ^Compiler, meta: ^Table_Meta, a: runtime.Allocator) -> bool {
-	ok1, ok2: bool
-	meta.schema_name, ok1 = clone_s(c.tbl.schema_name, a)
-	meta.table_name, ok2 = clone_s(c.tbl.name, a)
-	if !ok1 || !ok2 {
-		return false
-	}
-	meta.uncompiled_checks = c.uncompiled
-
-	if len(c.tbl.primary_key) > 0 {
-		pk, ok := clone_ss(c.tbl.primary_key, a)
-		if !ok {
-			return false
+		if _, err := append(out, rules.Key_Constraint{members = cols, primary = primary}); err != nil {
+			delete(cols, c.allocator)
+			c.oom = true
 		}
-		meta.primary_key = pk
-	} else {
-		pk_list := make([dynamic]string, a)
-		for col in c.tbl.columns {
-			if col.primary_key {
-				cp, ok := clone_s(col.name, a)
-				if !ok {
-					return false
-				}
-				if _, err := append(&pk_list, cp); err != nil {
-					return false
-				}
-			}
-		}
-		meta.primary_key = pk_list[:]
 	}
-
-	ug := make([dynamic][]string, a)
-	for col in c.tbl.columns {
+	for col, i in c.tbl.columns {
 		if col.primary_key || col.unique {
-			one, ok := clone_ss({col.name}, a)
-			if !ok {
-				return false
+			cols, cerr := make([]string, 1, c.allocator)
+			if cerr != nil || len(cols) < 1 {
+				c.oom = true
+				break
 			}
-			if _, err := append(&ug, one); err != nil {
-				return false
-			}
+			cols[0] = members[i].name
+			push_key(c, &keys_dyn, cols, col.primary_key)
 		}
 	}
 	for u in c.tbl.uniques {
-		grp, ok := clone_ss(u.columns, a)
-		if !ok {
-			return false
+		if c.oom || len(u.columns) == 0 {
+			continue
 		}
-		if _, err := append(&ug, grp); err != nil {
-			return false
+		cols, cerr := make([]string, len(u.columns), c.allocator)
+		if cerr != nil || len(cols) < len(u.columns) {
+			c.oom = true
+			break
 		}
-	}
-	meta.unique_columns = ug[:]
-
-	fks := make([dynamic]Foreign_Key, a)
-	for col in c.tbl.columns {
-		if fk, has := col.references.?; has {
-			cp, ok := clone_fk(fk, a)
-			if !ok {
-				return false
+		all_valid := true
+		for name, k in u.columns {
+			ci := c_find_col(c, name)
+			if ci < 0 {
+				all_valid = false
+				break
 			}
-			if _, err := append(&fks, cp); err != nil {
-				return false
-			}
+			cols[k] = members[ci].name
+		}
+		if !all_valid {
+			delete(cols, c.allocator)
+			continue
+		}
+		push_key(c, &keys_dyn, cols, u.primary)
+	}
+	keys_slice: []rules.Key_Constraint
+	if !c.oom && len(keys_dyn) > 0 {
+		ks, kerr := slice.clone(keys_dyn[:], c.allocator)
+		if kerr != nil || len(ks) < len(keys_dyn) {
+			delete(ks, c.allocator)
+			c.oom = true
+		} else {
+			keys_slice = ks
 		}
 	}
-	for fk in c.tbl.foreign_keys {
-		cp, ok := clone_fk(fk, a)
-		if !ok {
-			return false
-		}
-		if _, err := append(&fks, cp); err != nil {
-			return false
-		}
-	}
-	meta.foreign_keys = fks[:]
-	return true
-}
-
-// ============================================================================
-// SQL column type -> rules.Node compilation
-// ============================================================================
-
-@(private = "file")
-build_column_node :: proc(c: ^Compiler, col_idx: int, col: ^Column_Def) -> rules.Node_Index {
-	not_null := c.col_not_null[col_idx]
-	elem := build_scalar_type_node(c, col.type, not_null && !col.type.is_array)
 	if c.oom {
-		destroy_node_slices(&elem, c.allocator)
-		return rules.NONE
-	}
-
-	n := elem
-	if col.type.is_array {
-		elem_idx := c_add_node(c, elem)
-		arr_idx := c_add_array(c, rules.Array{items = elem_idx})
-		n = {kinds = {.Array} if not_null else {.Array, .Null}, array = arr_idx, object = -1}
-	}
-	if col.has_default_lit {
-		if val, vok := literal_to_value(c, col.default_lit); vok && value_matches_kinds(val, n.kinds) {
-			n.default_of = val
+		for k in keys_dyn {
+			delete(k.members, c.allocator)
 		}
+		delete(keys_slice, c.allocator)
+		return nil
 	}
-	return c_add_node(c, n)
-}
-
-// A time or timestamp without a zone as exports spell it: RFC 3339 with or without the offset, a space for `T`, or a
-// date alone, which the database reads as midnight.
-@(private = "file")
-LOCAL_TIMESTAMP :: `^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])([Tt ]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?)?([Zz]|[+-]([01][0-9]|2[0-3])(:?[0-5][0-9])?)?$`
-
-@(private = "file")
-LOCAL_TIME :: `^([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?([Zz]|[+-]([01][0-9]|2[0-3])(:?[0-5][0-9])?)?$`
-
-@(private = "file")
-Int_Bounds :: struct { smin, smax, umax: string, skind, ukind: rules.Scalar_Kind }
-
-@(private = "file", rodata)
-INT_BOUNDS := #partial [Sql_Type_Kind]Int_Bounds {
-	.TinyInt     = {"-128", "127", "255", .Int8, .UInt8},
-	.SmallInt    = {"-32768", "32767", "65535", .Int16, .UInt16},
-	.SmallSerial = {"-32768", "32767", "65535", .Int16, .UInt16},
-	.MediumInt   = {"-8388608", "8388607", "16777215", .Int32, .UInt32},
-	.Int         = {"-2147483648", "2147483647", "4294967295", .Int32, .UInt32},
-	.Serial      = {"-2147483648", "2147483647", "4294967295", .Int32, .UInt32},
-	.BigInt      = {"-9223372036854775808", "9223372036854775807", "18446744073709551615", .Int64, .UInt64},
-	.BigSerial   = {"-9223372036854775808", "9223372036854775807", "18446744073709551615", .Int64, .UInt64},
-}
-
-@(private = "file")
-build_scalar_type_node :: proc(c: ^Compiler, t: Sql_Type, not_null: bool) -> (n: rules.Node) {
-	n = {array = -1, object = -1}
-
-	switch t.kind {
-	case .TinyInt, .SmallInt, .SmallSerial, .MediumInt, .Int, .Serial, .BigInt, .BigSerial:
-		n.kinds = {.Integer}
-		b := INT_BOUNDS[t.kind]
-		n.rules.minimum = "0" if t.unsigned else b.smin
-		n.rules.maximum = b.umax if t.unsigned else b.smax
-		n.scalar = {kind = b.ukind if t.unsigned else b.skind}
-	case .Float, .Double:
-		n.kinds = {.Number}
-		n.scalar = {kind = .F32 if t.kind == .Float else .F64}
-		if t.unsigned {
-			n.rules.minimum = "0"
-		}
-	case .Numeric:
-		build_numeric_type(c, t, &n)
-	case .Bool:
-		n.kinds = {.Bool}
-	case .Text, .Varchar, .Char:
-		n.kinds = {.String}
-		if t.has_len && (t.kind != .Text || t.len > 0) {
-			n.rules.max_length = t.len
-		}
-	case .Uuid, .Date, .Time, .Timestamp:
-		n.kinds = {.String}
-		n.rules.assert_format = c.assert_format
-		#partial switch t.kind {
-		case .Uuid: n.rules.format = "uuid"
-		case .Date:
-			n.rules.format = "date"
-			n.scalar = {kind = .Date}
-		case .Time:
-			n.scalar = {kind = .Time, with_tz = t.zoned}
-			if t.zoned {
-				n.rules.format = "time"
-			} else if c.assert_format {
-				n.rules.pattern = LOCAL_TIME
-			}
-		case .Timestamp:
-			n.scalar = {kind = .Timestamp, with_tz = t.zoned}
-			if t.zoned {
-				n.rules.format = "date-time"
-			} else if c.assert_format {
-				n.rules.pattern = LOCAL_TIMESTAMP
-			}
-		}
-	case .Bytes:
-		n.kinds = {.Bytes, .String}
-		n.content_encoding = "base64"
-	case .Enum:
-		n.kinds = {.String}
-		build_string_enum(c, t.enum_values, not_null, &n)
-	case .Named:
-		if vals, found := find_enum(c.parsed, t.named_schema, t.named); found {
-			n.kinds = {.String}
-			build_string_enum(c, vals, not_null, &n)
-		} else {
-			n.kinds = rules.EVERY_KIND - {.Null}
-		}
-	case .Json, .Unknown:
-		n.kinds = rules.EVERY_KIND - {.Null}
-	}
-
-	if !not_null {
-		n.kinds += {.Null}
-	}
-	return
-}
-
-@(private = "file")
-build_numeric_type :: proc(c: ^Compiler, t: Sql_Type, n: ^rules.Node) {
-	n.kinds = {.Number}
-	n.scalar = {
-		kind      = .Decimal,
-		precision = u8(t.len) if (t.has_len && t.len <= 255) else 0,
-		scale     = u8(t.scale) if (t.has_scale && t.scale <= 255) else 0,
-	}
-	if t.unsigned {
-		n.rules.minimum = "0"
-	}
-	if !t.has_len || t.len == 0 || t.len > 38 {
-		return
-	}
-	scale_u := t.scale if t.has_scale else 0
-	if scale_u > t.len {
-		return
-	}
-	p, s := int(t.len), int(scale_u)
-	int_digits := p - s
-
-	// Build `max_buf`: `999...` (if s == 0) or `999.999` (or `0.999` if p == s).
-	buf: [65]u8 = ---
-	buf[0] = '-'
-	pos := 1
-	if s == 0 {
-		n.kinds = {.Integer}
-		for _ in 0 ..< p {
-			buf[pos] = '9'
-			pos += 1
-		}
-	} else {
-		if int_digits == 0 {
-			buf[pos] = '0'
-			pos += 1
-		} else {
-			for _ in 0 ..< int_digits {
-				buf[pos] = '9'
-				pos += 1
-			}
-		}
-		buf[pos] = '.'
-		pos += 1
-		for _ in 0 ..< s {
-			buf[pos] = '9'
-			pos += 1
-		}
-		step: [64]u8 = ---
-		step[0], step[1] = '0', '.'
-		for i in 0 ..< s - 1 {
-			step[2 + i] = '0'
-		}
-		step[2 + s - 1] = '1'
-		n.rules.multiple_of = c_keep(c, string(step[:2 + s]))
-	}
-	n.rules.maximum = c_keep(c, string(buf[1:pos]))
-	if !t.unsigned {
-		n.rules.minimum = c_keep(c, string(buf[:pos]))
-	}
-}
-
-@(private = "file")
-build_string_enum :: proc(c: ^Compiler, vals: []string, not_null: bool, n: ^rules.Node) {
-	extra := 0 if not_null else 1
-	out, err := make([]rules.Value, len(vals) + extra, c.allocator)
-	if err != nil {
-		c.oom = true
-		return
-	}
-	for v, i in vals {
-		out[i] = rules.Value(c_keep(c, v))
-		if c.oom {
-			delete(out, c.allocator)
-			return
-		}
-	}
-	if !not_null {
-		out[len(vals)] = rules.Null{}
-	}
-	n.enum_of = out
-	n.has_enum = true
-}
-
-@(private)
-literal_to_value :: proc(c: ^Compiler, lit: Literal) -> (rules.Value, bool) {
-	switch lit.kind {
-	case .Null:    return rules.Null{}, true
-	case .Bool:    return lit.bool_val, true
-	case .Integer: return lit.int_val, true
-	case .Decimal:
-		txt := c_keep(c, lit.text)
-		return rules.Number_Text{text = txt}, !c.oom
-	case .String:
-		txt := c_keep(c, lit.text)
-		return txt, !c.oom
-	}
-	return nil, false
-}
-
-@(private = "file")
-value_matches_kinds :: proc "contextless" (v: rules.Value, kinds: rules.Kinds) -> bool {
-	#partial switch x in v {
-	case rules.Null:   return .Null in kinds
-	case bool:         return .Bool in kinds
-	case i64, u64:     return .Integer in kinds || .Number in kinds
-	case f64:          return .Number in kinds
-	case string:       return .String in kinds
-	case rules.Number_Text:
-		if .Number in kinds {
-			return true
-		}
-		if .Integer in kinds && rules.valid_decimal_text(x.text) {
-			d := rules.decimal_of(x.text)
-			return d.head == "" || (d.wide == "" && d.point >= i128(len(d.head) + len(d.tail)))
-		}
-	}
-	return false
+	return keys_slice
 }
 
 @(private)
 expr_matches_col :: proc "contextless" (c: ^Compiler, e: Expr, col_name: string) -> bool {
 	return (e.table_qual == "" || ascii_eq_fold(e.table_qual, c.tbl.name)) && ascii_eq_fold(e.ident, col_name)
 }
-

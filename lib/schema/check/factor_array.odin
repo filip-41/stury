@@ -17,7 +17,7 @@ INLINE_UNIQUE_SLOTS :: 2 * INLINE_UNIQUE_STRINGS
 
 #assert(len(Checker{}.arr_uniq_strs) == INLINE_UNIQUE_STRINGS && len(Checker{}.arr_uniq_slots) == INLINE_UNIQUE_SLOTS)
 
-@(private)
+@(private = "file")
 Factor_Contains :: struct {
 	record:       i32,
 	evals:        bool,
@@ -39,7 +39,7 @@ Factor_Array :: struct {
 }
 
 // An earlier element of a `uniqueItems` array. Entries with equal hashes form a chain through `next`, `-1` ends it.
-@(private)
+@(private = "file")
 Unique_Entry :: struct {
 	next:      i32,
 	is_scalar: bool,
@@ -50,7 +50,7 @@ Unique_Entry :: struct {
 }
 
 // A one-node document over `h.src`, reused for every scalar token that is hashed or compared.
-@(private)
+@(private = "file")
 Scalar_Doc :: struct {
 	node: [1]tape.Node,
 	doc:  tape.Document,
@@ -263,7 +263,7 @@ free_arr_state :: proc(h: ^Checker, st: ^Arr_Open_State) {
 	free(st, h.scratch)
 }
 
-@(private)
+@(private = "file")
 factored_arr_elem_member :: #force_inline proc "contextless" (fa: ^Factor_Array, elem_idx: u64) -> ^Factor_Member #no_bounds_check {
 	return fa.prefix[elem_idx] if elem_idx < u64(len(fa.prefix)) else fa.rest
 }
@@ -569,15 +569,10 @@ all_items_evaluated :: proc "contextless" (fa: ^Factor_Array, st: ^Arr_Open_Stat
 	for c, ci in fa.contains {
 		if c.evals && ((u64(1) << c.part) & active) != 0 { active_contains |= u64(1) << uint(ci) }
 	}
-	if !eval_all && count > u64(len(fa.prefix)) && active_contains == 0 { return false }
+	if count > u64(len(fa.prefix)) && active_contains == 0 { return false }
 	pref_n := int(min(count, u64(len(fa.prefix))))
 	for i in 0 ..< int(count) {
-		if i < pref_n {
-			pe := fa.prefix[i].evals
-			if (pe & active) != 0 { continue }
-		} else if eval_all {
-			return true
-		}
+		if i < pref_n && (fa.prefix[i].evals & active) != 0 { continue }
 		if st != nil && i < len(st.contains_evals) && (st.contains_evals[i] & active_contains) != 0 {
 			continue
 		}

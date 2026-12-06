@@ -1,7 +1,6 @@
 package rules
 
 import "core:mem"
-import "core:strings"
 import "stury:lib/base/regex"
 import "stury:lib/base/spell"
 
@@ -83,36 +82,20 @@ format_valid_ex :: proc(fmt: String_Format, s: string, scratch := context.alloca
 	case .Json_Pointer:          return pointer_valid(s), false
 	case .Relative_Json_Pointer: return relative_pointer_valid(s), false
 	case .Regex:
-		// `regex.refusal` clones `err.message` from its first allocator, except on OOM where it
-		// may return the static literal `MEMORY_OUT.message`. Track allocations so we never leak
-		// on partial OOM and never free the static literal.
-		Msg_Alloc :: struct {
-			inner: mem.Allocator,
-			ptr:   rawptr,
-		}
-		msg_proc :: proc(
-			data: rawptr,
-			mode: mem.Allocator_Mode,
-			size, align: int,
-			old: rawptr,
-			old_size: int,
-			loc := #caller_location,
-		) -> (
-			[]u8,
-			mem.Allocator_Error,
-		) {
-			m := (^Msg_Alloc)(data)
-			if m.inner.procedure == nil { return nil, .Out_Of_Memory }
-			res, aerr := m.inner.procedure(m.inner.data, mode, size, align, old, old_size, loc)
-			if aerr == nil && len(res) > 0 { m.ptr = raw_data(res) }
-			return res, aerr
-		}
-		msg := Msg_Alloc{inner = scratch}
-		err := regex.refusal(s, .Ecma, {}, mem.Allocator{msg_proc, &msg}, scratch)
-		if msg.ptr != nil && raw_data(err.message) == msg.ptr { delete(err.message, scratch) }
-		return err.kind == .None, err.kind == .Memory
+		return regex_format_valid(s, scratch)
 	}
 	return false, false
+}
+
+// Validates an ECMA-262 regex pattern without keeping `regex.refusal`'s 4 KiB stack frame inside `format_valid_ex`.
+// Any syntax error message is discarded into a tiny stack arena so `scratch` is never hit for unused messages.
+@(private = "file", require_results)
+regex_format_valid :: #force_no_inline proc(s: string, scratch: mem.Allocator) -> (ok, oom: bool) {
+	msg_buf: [256]u8 = ---
+	msg_arena: mem.Arena
+	mem.arena_init(&msg_arena, msg_buf[:])
+	err := regex.refusal(s, .Ecma, {}, mem.arena_allocator(&msg_arena), scratch)
+	return err.kind == .None, err.kind == .Memory
 }
 
 @(private, require_results)
@@ -184,49 +167,47 @@ ipv4_valid :: proc "contextless" (s: string) -> bool {
 
 // RFC 4291 §2.2 IPv6 address (`2..=45` bytes, no zone IDs).
 @(private, require_results)
-ipv6_valid :: proc(s: string) -> bool {
+ipv6_valid :: proc "contextless" (s: string) -> bool {
 	if len(s) < 2 || len(s) > 45 { return false }
-	groups :: proc(part: string, last: bool) -> (n: int, ok: bool) {
-		for rest := part; rest != ""; {
-			item := rest
-			if cut := strings.index_byte(rest, ':'); cut >= 0 {
-				item, rest = rest[:cut], rest[cut + 1:]
-				if rest == "" { return 0, false }
-			} else {
-				rest = ""
-			}
-			switch {
-			case last && rest == "" && strings.index_byte(item, '.') >= 0:
-				ipv4_valid(item) or_return
-				n += 2
-			case len(item) > 4 || !all_hex(item):
-				return 0, false
-			case:
-				n += 1
-			}
-		}
-		return n, true
+	groups := 0
+	has_gap := false
+	i := 0
+	if s[0] == ':' {
+		if s[1] != ':' { return false }
+		has_gap = true
+		i = 2
+		if i == len(s) { return true }
 	}
-	gap := strings.index(s, "::")
-	if gap < 0 { n, ok := groups(s, true); return ok && n == 8 }
-	tail := s[gap + 2:]
-	if strings.has_prefix(tail, ":") || strings.contains(tail, "::") { return false }
-	head, head_ok := groups(s[:gap], false)
-	rest, rest_ok := groups(tail, true)
-	return head_ok && rest_ok && head + rest <= 7
+	for i < len(s) {
+		if groups == 8 { return false }
+		start := i
+		for i < len(s) && spell.HEX_NIBBLE[s[i]] < 16 { i += 1 }
+		if i < len(s) && s[i] == '.' {
+			if !ipv4_valid(s[start:]) { return false }
+			groups += 2
+			break
+		}
+		if i == start || i - start > 4 { return false }
+		groups += 1
+		if i == len(s) { break }
+		if s[i] != ':' { return false }
+		i += 1
+		if i == len(s) { return false }
+		if s[i] == ':' {
+			if has_gap { return false }
+			has_gap = true
+			i += 1
+			if i == len(s) { break }
+		}
+	}
+	return groups <= 7 if has_gap else groups == 8
 }
 
 // RFC 4122 / 9562 syntax-only UUID (`8-4-4-4-12` ASCII hex).
 @(private = "file", require_results)
 uuid_valid :: proc "contextless" (s: string) -> bool {
-	if len(s) != 36 { return false }
-	for c, i in transmute([]u8)s {
-		switch i {
-		case 8, 13, 18, 23: if c != '-' { return false }
-		case:               if spell.HEX_NIBBLE[c] > 15 { return false }
-		}
-	}
-	return true
+	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' { return false }
+	return all_hex(s[0:8]) && all_hex(s[9:13]) && all_hex(s[14:18]) && all_hex(s[19:23]) && all_hex(s[24:36])
 }
 
 // RFC 6901 JSON Pointer (`""` or leading `'/'`, only `~0` and `~1` escapes).

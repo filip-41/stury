@@ -1,12 +1,10 @@
 package rules
 
 import "base:runtime"
-import "core:slice"
 import "core:strings"
 import "stury:lib/base/kernel"
 import "stury:lib/base/regex"
 import "stury:lib/base/spell"
-import "stury:lib/core/tape"
 
 Error_Kind :: enum u8 {
 	None, Wrong_Kind, Not_Allowed, Below_Minimum, Above_Maximum, Not_Multiple,
@@ -66,7 +64,7 @@ program_of :: proc(programs: ^Programs, expression: string, allocator: runtime.A
 		if kept, seen := programs[expression]; seen { return kept, {} }
 	}
 	allocated: runtime.Allocator_Error
-	if re, allocated = new(regex.Regex, allocator); allocated != nil {
+	if re, allocated = new(regex.Regex, allocator); allocated != nil || re == nil {
 		return nil, {.Memory, "out of memory"}
 	}
 	if re^, err = regex.compile(expression, .Ecma, {}, allocator, scratch, automaton = automaton); err.kind != .None {
@@ -180,7 +178,7 @@ leaf_of :: proc(n: ^Node, edge := Rules{}, allocator := context.allocator, progr
 			}
 		}
 		keys, kerr := make([]string, 1, allocator)
-		if kerr != nil {
+		if kerr != nil || len(keys) < 1 {
 			delete(ckey, allocator)
 			return l, "", .Out_Of_Memory
 		}
@@ -189,41 +187,22 @@ leaf_of :: proc(n: ^Node, edge := Rules{}, allocator := context.allocator, progr
 		return
 	}
 	keys, kerr := make([]string, len(n.enum_of), allocator)
-	if kerr != nil { return l, "", .Out_Of_Memory }
+	if kerr != nil || len(keys) < len(n.enum_of) { return l, "", .Out_Of_Memory }
 	held: Kinds
 	for v, i in n.enum_of {
 		k := value_kind(v)
 		held += kind_mask(k)
-		st: tape.Text_Decode_Status
-		if keys[i], st = operand_key(v, k, allocator, scratch); st != .Ok {
+		key, st := operand_key(v, k, allocator, scratch)
+		if st != .Ok {
 			for s in keys[:i] { delete(s, allocator) }
 			delete(keys, allocator)
 			return l, refusal(st, "enum")
 		}
+		keys[i] = key
 	}
 	l.enum_keys, l.plain = keys, l.kinds & held
 	enum_sort(l.enum_keys)
 	return
-}
-
-@(private = "file")
-refusal :: proc "contextless" (st: tape.Text_Decode_Status, keyword: string) -> (string, runtime.Allocator_Error) {
-	if st == .Out_Of_Memory { return "", .Out_Of_Memory }
-	return keyword, nil
-}
-
-@(private = "file", require_results)
-operand_in :: proc(want: string, k: Value_Kind, operands: []Value, scratch: runtime.Allocator) -> (matched: bool, st: tape.Text_Decode_Status) {
-	for v in operands {
-		if vk := value_kind(v); vk == k {
-			other: string
-			if other, st = operand_key(v, vk, scratch, scratch); st != .Ok { return }
-			same := other == want
-			delete(other, scratch)
-			if same { return true, .Ok }
-		}
-	}
-	return false, .Ok
 }
 
 @(private = "file", require_results)
@@ -231,7 +210,8 @@ kept_leaf :: proc(r: Rules, kinds: Kinds, allocator: runtime.Allocator, programs
 	parse_bound :: proc(text: string, excl: bool, kw, ex_kw: string, allocator: runtime.Allocator) -> (b: Bound, refused: string, err: runtime.Allocator_Error) {
 		if text == "" { return {}, "", nil }
 		if !valid_decimal_text(text) { return {}, ex_kw if excl else kw, nil }
-		cloned := strings.clone(text, allocator) or_return
+		cloned, cerr := strings.clone(text, allocator)
+		if cerr != nil || len(cloned) < len(text) { return {}, "", .Out_Of_Memory }
 		return bound_of(cloned, excl), "", nil
 	}
 	l.kinds, l.plain = kinds, kinds
@@ -241,7 +221,8 @@ kept_leaf :: proc(r: Rules, kinds: Kinds, allocator: runtime.Allocator, programs
 		if !valid_decimal_text(r.multiple_of) { return l, "multipleOf", nil }
 		check_d := decimal_of(r.multiple_of)
 		if check_d.head == "" || check_d.neg || !spell.decimal_divisor_judged(check_d) { return l, "multipleOf", nil }
-		cloned := strings.clone(r.multiple_of, allocator) or_return
+		cloned, cerr := strings.clone(r.multiple_of, allocator)
+		if cerr != nil || len(cloned) < len(r.multiple_of) { return l, "", .Out_Of_Memory }
 		l.multiple_of = {exact = decimal_of(cloned), set = true}
 		if whole, ok := decimal_i64(l.multiple_of.exact); ok && whole > 0 { l.multiple_of.whole = whole }
 	}
@@ -427,12 +408,27 @@ bound_of :: proc "contextless" (text: string, exclusive: bool) -> (b: Bound) {
 @(require_results)
 judge_number :: proc "contextless" (l: ^Leaf, text: string, small: Maybe(i64)) -> (fails: Failures) {
 	if !l.minimum.set && !l.maximum.set && !l.multiple_of.set { return }
-	v, is_small := small.?
-	whole_multiple := is_small && l.multiple_of.whole != 0
-	d: Decimal
-	if l.minimum.set && !(is_small && l.minimum.whole) || l.maximum.set && !(is_small && l.maximum.whole) || l.multiple_of.set && !whole_multiple {
-		d = decimal_of(text)
+	if v, is_small := small.?; is_small {
+		if (!l.minimum.set || l.minimum.whole) && (!l.maximum.set || l.maximum.whole) && (!l.multiple_of.set || l.multiple_of.whole != 0) {
+			if l.minimum.set && (v < l.minimum.int || v == l.minimum.int && l.minimum.exclusive) {
+				fails += {.Below_Minimum}
+			}
+			if l.maximum.set && (v > l.maximum.int || v == l.maximum.int && l.maximum.exclusive) {
+				fails += {.Above_Maximum}
+			}
+			if l.multiple_of.set && v % l.multiple_of.whole != 0 {
+				fails += {.Not_Multiple}
+			}
+			return
+		}
 	}
+	return judge_number_decimal(l, text, small)
+}
+
+@(private = "file", require_results)
+judge_number_decimal :: #force_no_inline proc "contextless" (l: ^Leaf, text: string, small: Maybe(i64)) -> (fails: Failures) {
+	v, is_small := small.?
+	d := decimal_of(text)
 	if l.minimum.set {
 		if order := bound_order(&l.minimum, v, is_small, &d); order < 0 || order == 0 && l.minimum.exclusive {
 			fails += {.Below_Minimum}
@@ -443,10 +439,12 @@ judge_number :: proc "contextless" (l: ^Leaf, text: string, small: Maybe(i64)) -
 			fails += {.Above_Maximum}
 		}
 	}
-	if whole_multiple {
-		if v % l.multiple_of.whole != 0 { fails += {.Not_Multiple} }
-	} else if l.multiple_of.set {
-		if whole, _ := decimal_multiple_of(d, l.multiple_of.exact); !whole { fails += {.Not_Multiple} }
+	if l.multiple_of.set {
+		if is_small && l.multiple_of.whole != 0 {
+			if v % l.multiple_of.whole != 0 { fails += {.Not_Multiple} }
+		} else if whole, _ := decimal_multiple_of(d, l.multiple_of.exact); !whole {
+			fails += {.Not_Multiple}
+		}
 	}
 	return
 }
@@ -455,135 +453,4 @@ judge_number :: proc "contextless" (l: ^Leaf, text: string, small: Maybe(i64)) -
 bound_order :: #force_inline proc "contextless" (b: ^Bound, small: i64, is_small: bool, d: ^Decimal) -> int {
 	if is_small && b.whole { return -1 if small < b.int else (1 if small > b.int else 0) }
 	return decimal_compare(d^, b.exact)
-}
-
-// Canonical enum key wire format (sorted by `key_order`: length-first, then lexicographic):
-// `'s' + text` (string), `'b' + bytes` (bytes), `'n' / "n-" + <digits> + 'e' + <point>` (number), `"t"` / `"f"` (bool), `"z"` (null).
-// External factor dispatch inspects `k[0]` directly.
-@(private = "file", require_results)
-enum_key :: proc(b: ^strings.Builder, kind: tape.Kind, text: string) -> bool {
-	#partial switch kind {
-	case .String:
-		strings.write_byte(b, 's')
-		strings.write_string(b, text)
-		return len(b.buf) == 1 + len(text)
-	case .Bytes:
-		strings.write_byte(b, 'b')
-		strings.write_string(b, text)
-		return len(b.buf) == 1 + len(text)
-	case .Number:
-		d := decimal_of(text)
-		strings.write_string(b, "n-" if d.neg else "n")
-		strings.write_string(b, d.head)
-		strings.write_string(b, d.tail)
-		strings.write_byte(b, 'e')
-		if d.head != "" { write_point(b, d) } else { strings.write_byte(b, '0') }
-		return len(b.buf) > 2
-	case .True:  strings.write_byte(b, 't'); return len(b.buf) == 1
-	case .False: strings.write_byte(b, 'f'); return len(b.buf) == 1
-	case .Null:  strings.write_byte(b, 'z'); return len(b.buf) == 1
-	}
-	return false
-}
-
-@(require_results)
-enum_has :: proc(l: ^Leaf, kind: tape.Kind, text: string, scratch := context.allocator) -> bool {
-	_, found := enum_find(l.enum_keys, kind, text, scratch)
-	return found
-}
-
-@(require_results)
-enum_find :: proc(keys: []string, kind: tape.Kind, text: string, scratch := context.allocator) -> (int, bool) {
-	#partial switch kind {
-	case .True:   return slice.binary_search_by(keys, "t", key_order)
-	case .False:  return slice.binary_search_by(keys, "f", key_order)
-	case .Null:   return slice.binary_search_by(keys, "z", key_order)
-	case .String: return enum_find_prefixed(keys, 's', text)
-	case .Bytes:  return enum_find_prefixed(keys, 'b', text)
-	case .Number:
-		buf: [96]u8 = ---
-		b, heap := strings.builder_from_bytes(buf[:]), false
-		if len(text) > 64 {
-			nb, berr := strings.builder_make(0, len(text) + 32, scratch)
-			if berr != nil { return 0, false }
-			b, heap = nb, true
-		}
-		defer if heap { strings.builder_destroy(&b) }
-		if !enum_key(&b, kind, text) { return 0, false }
-		return slice.binary_search_by(keys, strings.to_string(b), key_order)
-	}
-	return 0, false
-}
-
-@(private = "file", require_results)
-enum_find_prefixed :: proc "contextless" (keys: []string, $TAG: u8, text: string) -> (int, bool) {
-	want_len := 1 + len(text)
-	lo, hi := 0, len(keys)
-	for lo < hi {
-		mid := lo + (hi - lo) / 2
-		k := keys[mid]
-		ord: int
-		if len(k) != want_len {
-			ord = -1 if len(k) < want_len else 1
-		} else if k[0] != TAG {
-			ord = -1 if k[0] < TAG else 1
-		} else {
-			ord = strings.compare(k[1:], text)
-		}
-		if ord == 0 { return mid, true }
-		if ord < 0 { lo = mid + 1 } else { hi = mid }
-	}
-	return lo, false
-}
-
-enum_sort :: proc(keys: []string) {
-	slice.sort_by(keys, proc(a, b: string) -> bool { return key_order(a, b) == .Less })
-}
-
-@(private = "file", require_results)
-key_order :: proc(a, b: string) -> slice.Ordering {
-	if len(a) != len(b) { return .Less if len(a) < len(b) else .Greater }
-	return slice.Ordering(strings.compare(a, b))
-}
-
-@(private = "file", require_results)
-operand_key :: proc(v: Value, k: Value_Kind, allocator, scratch: runtime.Allocator) -> (string, tape.Text_Decode_Status) {
-	buf: [128]u8 = ---
-	text: string
-	held: []u8
-	owned := false
-	status := tape.Text_Decode_Status.Ok
-	#partial switch k {
-	case .String: text, held, status = string_text_ex(v, buf[:], scratch)
-	case .Bytes:
-		raw: []u8
-		raw, held, status = bytes_ex(v, buf[:], scratch)
-		text = string(raw)
-	case .Number:
-		number: Number_Status
-		text, owned, number = number_text_ex(v, buf[:], scratch)
-		status = .Ok if number == .Ok else (.Out_Of_Memory if number == .Out_Of_Memory else .Undecodable)
-	case .True, .False, .Null:
-	case: return "", .Undecodable
-	}
-	defer if owned { delete(text, scratch) }
-	defer delete(held, scratch)
-	if status != .Ok { return "", status }
-	need := 1
-	#partial switch k {
-	case .String, .Bytes: need = 1 + len(text)
-	case .Number:
-		d := decimal_of(text)
-		need = 4 + len(d.head) + len(d.tail) + (len(d.wide) + 2 if d.wide != "" else 41)
-	}
-	b, berr := strings.builder_make(0, need, allocator)
-	if berr != nil || cap(b.buf) < need {
-		strings.builder_destroy(&b)
-		return "", .Out_Of_Memory
-	}
-	if !enum_key(&b, value_to_tape_kind(k), text) {
-		strings.builder_destroy(&b)
-		return "", .Undecodable
-	}
-	return strings.to_string(b), .Ok
 }

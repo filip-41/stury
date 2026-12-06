@@ -10,6 +10,8 @@ import "stury:lib/ops/typed"
 import "stury:lib/schema/rules"
 
 @(private)
+Access :: enum u8 { Read_Write, Read_Only, Write_Only }
+@(private)
 Value_Kind :: enum u8 { Text, Integer, Float, List, Map }
 @(private)
 Value_Kinds :: bit_set[Value_Kind; u8]

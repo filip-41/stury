@@ -153,26 +153,22 @@ load_partial_raw :: proc(
 	p := tape.Pieces{so_far = true, last = false, allocator = sp.scratch}
 	defer tape.destroy(&p)
 
-	b_opts := tape.Options{budget = opts.budget, dups = policy, format = format_opts, pieces = &p, scratch = sp.scratch}
-	doc, berr := reads.build(format, src, b_opts, sp.scratch)
-	if berr != nil {
+	partial_build_err :: proc(berr: tape.Error, p: ^tape.Pieces, opts: Load_Opts, sp: ^Scratch_Scope, sink: ^Sink) -> Partial_Result {
 		if _, is_oom := berr.(runtime.Allocator_Error); is_oom && opts.budget.memory > 0 {
 			return {status = .Error, at = p.at, keep = p.keep, err = scratch_oom_error(sp)}
 		}
 		return {status = .Error, at = p.at, keep = p.keep, err = map_build_fault(berr, sink)}
 	}
+	b_opts := tape.Options{budget = opts.budget, dups = policy, format = format_opts, pieces = &p, scratch = sp.scratch}
+	doc, berr := reads.build(format, src, b_opts, sp.scratch)
+	if berr != nil { return partial_build_err(berr, &p, opts, sp, sink) }
 	if p.more {
 		open_depth := len((^hook.Piece_State)(p.state).opened) if p.state != nil else 0
 		if open_depth == 0 && len(doc.nodes) > 0 {
 			tape.destroy(&doc)
 			p.last = true
 			doc, berr = reads.build(format, src, b_opts, sp.scratch)
-			if berr != nil {
-				if _, is_oom := berr.(runtime.Allocator_Error); is_oom && opts.budget.memory > 0 {
-					return {status = .Error, at = p.at, keep = p.keep, err = scratch_oom_error(sp)}
-				}
-				return {status = .Error, at = p.at, keep = p.keep, err = map_build_fault(berr, sink)}
-			}
+			if berr != nil { return partial_build_err(berr, &p, opts, sp, sink) }
 		}
 	}
 	defer tape.destroy(&doc)
@@ -332,7 +328,7 @@ resolve_open_spine :: proc(
 			for {
 				_, vn, np := tape.next_child(r, &ch)
 				if np != .Found { break }
-				if i == int(want_idx) {
+				if u64(i) == u64(want_idx) {
 					if u64(vn) + u64(doc.nodes[vn].n) == doc_len && doc.nodes[vn].kind >= .Array {
 						closed := false
 						if open_depth <= 0 && doc.format != nil && doc.format.close_end != nil {

@@ -1,14 +1,9 @@
-// Streaming schema `Checker` hook (`hook.Protocol({.Skips, .Expects}, ...)`) and `Refusing_Checker`.
+// Hot-path streaming schema `Checker` hook (`checker_hook`, `checker_step_plain`, `on_key`, `on_value`, `open_container`, `on_end`).
 package check
 
-import "core:strings"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
-
-// ============================================================================
-// Streaming hook callbacks (`checker_hook` & `refusing_hook`)
-// ============================================================================
 
 @(private)
 fast_scalar_ok :: #force_inline proc "contextless" (r: ^Record, t: tape.Token, is_binary: bool) -> bool #no_bounds_check {
@@ -126,77 +121,6 @@ checker_hook :: #force_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: 
 	return checker_step(h, s, t)
 }
 
-// The walk gives this hook every token, as every key needs tracking under `.Refuse`, so the hook keeps from the checker
-// what a walk with `.Skips` would not have given it.
-refusing_hook :: #force_inline proc "contextless" (h: ^Refusing_Checker, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
-	if t.role > .Key {
-		if h.checker.xml_active && h.nest == .None && t.role == .Attribute { return on_xml_attr(&h.checker, s, t) }
-		return s, .Next
-	}
-	if h.checker.dups == .Refuse {
-		k := &h.open_keys
-		hook.open_keys_token(k, t)
-		if k.refused != nil { return s, .Stop }
-		if h.spent || k.repeat != hook.NO_REPEAT {
-			if !h.spent { h.spent, h.held = true, s }
-			return {s.a, u64(uintptr(&DEAD_RECORD)), s.c}, .Next
-		}
-	}
-	if h.nest != .None && refusing_withheld(h, t) { return s, .Next }
-	out, act := checker_step(&h.checker, s, t)
-	if h.checker.fatal != .None { return out, .Stop }
-	opens := t.role == .Value && (t.kind == .Array || t.kind == .Object)
-	#partial switch act {
-	case .Stop:
-		if h.checker.dups != .Refuse { return out, .Stop }
-		h.spent, h.held = true, out
-		return {out.a, u64(uintptr(&DEAD_RECORD)), out.c}, .Next
-	case .Skip:
-		if opens {
-			h.nest, h.nest_open = .Skip, 0
-		} else if t.role == .Key {
-			h.nest, h.nest_open = .Pass, 0
-		}
-		return out, .Next
-	case .Rest:
-		if opens { h.nest = .Rest }
-		return out, .Next
-	}
-	return out, act
-}
-
-// Whether `t` lies in what the checker skipped: a skipped container's inner tokens, the whole value of a skipped key,
-// or everything after a container it skipped to the end. A skipped container's `.End` still reaches the checker.
-@(private = "file")
-refusing_withheld :: proc "contextless" (h: ^Refusing_Checker, t: tape.Token) -> bool {
-	opens := t.role == .Value && (t.kind == .Array || t.kind == .Object)
-	switch h.nest {
-	case .None:
-		return false
-	case .Rest:
-		return true
-	case .Pass:
-		if t.kind == .End {
-			h.nest_open -= 1
-		} else if opens {
-			h.nest_open += 1
-		}
-		if h.nest_open == 0 { h.nest = .None }
-		return true
-	case .Skip:
-		if t.kind != .End {
-			if opens { h.nest_open += 1 }
-			return true
-		}
-		if h.nest_open > 0 {
-			h.nest_open -= 1
-			return true
-		}
-		h.nest = .None
-	}
-	return false
-}
-
 @(private)
 checker_step :: proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) #no_bounds_check {
 	if h.xml_active { return checker_step_xml(h, s, t) }
@@ -233,35 +157,11 @@ checker_step_xml :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Re
 	return on_value_xml(h, s, t)
 }
 
-@(private = "file")
-checker_step_capture :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) #no_bounds_check {
-	if p := h.repeat_probe; p != nil { return repeat_probe_step(h, p, s, t) }
-	context = h.ctx^
-	done, ok := capture_feed(h, t)
-	if !ok || h.fatal != .None { return s, .Stop }
-	if !done { return s, .Next }
-	cap_slot := h.pool.captures[h.capture_depth - 1]
-	saved_b := cap_slot.saved_b
-	in_factored := cap_slot.for_factor || cap_slot.for_arr_elem
-	passed := capture_finish(h)
-	if h.fatal != .None { return s, .Stop }
-	restored := hook.Regs{s.a, saved_b, s.c}
-	if !passed {
-		if in_factored {
-			if !h.need_reread { fail_doomed_factored(h, factored_at(h, h.nf - 1)) }
-			return restored, .Stop
-		}
-		h.failed = true
-		if can_stop_early(h) { return restored, .Stop }
-	}
-	return restored if in_factored else after_value(h, restored), .Next
-}
-
 // ============================================================================
 // Key handling (`on_key`)
 // ============================================================================
 
-@(private = "file")
+@(private)
 on_key_named :: #force_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token, f: ^Frame, owner: ^Record, m: ^Meta, idx: i32, key_str: string) -> (hook.Regs, hook.Action) #no_bounds_check {
 	was_seen, seen_ok := frame_mark_seen(h, f, idx)
 	if !seen_ok { return s, .Stop }
@@ -285,7 +185,7 @@ on_key_named :: #force_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: 
 	return {s.a, u64(uintptr(&h.plan.solo[2 * rec_idx + 1])), s.c}, .Next
 }
 
-@(private)
+@(private = "file")
 on_key :: #force_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) #no_bounds_check {
 	if h.sp == 0 { return s, .Next }
 	f := &h.frames[h.sp - 1]
@@ -307,41 +207,7 @@ on_key :: #force_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.T
 	return on_key_unnamed_cold(h, s, t, f, owner, m, key_str, false)
 }
 
-@(private = "file")
-maybe_group_target :: proc(h: ^Checker, next_s: hook.Regs, at: u64, target_r: ^Record, key_name: string, clone_key: bool, was_seen := false) -> (hook.Regs, hook.Action) {
-	if h.dups == .Group && !h.in_doc_group {
-		if .Held in target_r.flags && record_accepts_kind(h.plan, i32(target_r.meta), .Array, 0) {
-			h.need_reread = true
-			return next_s, .Stop
-		}
-		if collects_markup(h, target_r) {
-			if was_seen {
-				h.need_reread = true
-				return next_s, .Stop
-			}
-			return open_group_array(h, next_s, at, target_r, key_name, clone_key)
-		}
-	}
-	return next_s, .Next
-}
-
-@(private = "file")
-on_key_named_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token, owner: ^Record, m: ^Meta, idx: i32, was_seen: bool, key_str: string) -> (hook.Regs, hook.Action) #no_bounds_check {
-	context = h.ctx^
-	if .Has_Keys in owner.flags {
-		u := &h.plan.uses[owner.meta]
-		if !string_passes_leaf(h, &h.plan.leaves[u.keys - 1], key_str, t.lo, owner, u.keys_site) {
-			h.failed = true
-			if can_stop_early(h) { return s, .Stop }
-		}
-		if h.fatal != .None { return s, .Stop }
-	}
-	rec_idx := int(m.block + idx)
-	next_s := hook.Regs{s.a, u64(uintptr(&h.plan.solo[2 * rec_idx + 1])), s.c}
-	return maybe_group_target(h, next_s, t.lo, &h.plan.records[rec_idx], h.plan.meta[rec_idx].name, false, was_seen)
-}
-
-@(private = "file")
+@(private)
 on_key_unnamed_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token, f: ^Frame, owner: ^Record, m: ^Meta, key_str: string, owned: bool) -> (hook.Regs, hook.Action) #no_bounds_check {
 	context = h.ctx^
 	u := &h.plan.uses[owner.meta]
@@ -395,101 +261,8 @@ on_key_unnamed_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook
 	return {s.a, nothing_b, s.c}, .Next
 }
 
-@(private = "file")
-on_key_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) #no_bounds_check {
-	context = h.ctx^
-	s := s
-	top_flags := h.frames[h.sp - 1].flags
-	if .Xml_Check in top_flags { xml_clear_pending_before_key(h) }
-	if .Is_Group_Array in top_flags {
-		key_str, owned, ok := token_key_text(h, t)
-		if !ok {
-			h.fatal = .No_Memory
-			return s, .Stop
-		}
-		same := key_str == h.frames[h.sp - 1].key_name
-		colon := -1
-		if !same && .Xml_Check in top_flags {
-			colon = strings.index_byte(key_str, ':')
-			if colon > 0 && key_str[colon + 1:] == h.frames[h.sp - 1].key_name { same = true }
-		}
-		if same {
-			if .Xml_Check in top_flags {
-				if !on_key_group_xml(h, key_str, owned, colon, t.lo) {
-					if owned { delete(key_str, h.scratch) }
-					return s, .Stop
-				}
-			}
-			if owned { delete(key_str, h.scratch) }
-			return s, .Next
-		}
-		if owned { delete(key_str, h.scratch) }
-		act: hook.Action
-		s, act = close_group_array(h, s, t.lo)
-		if act == .Stop || h.fatal != .None { return s, .Stop }
-	}
-	f := &h.frames[h.sp - 1]
-	if .Key_Owned in f.flags {
-		delete(f.key_name, h.scratch)
-		f.flags -= {.Key_Owned}
-	}
-	key_str, owned, ok := token_key_text(h, t)
-	if !ok {
-		h.fatal = .No_Memory
-		return s, .Stop
-	}
-	if .Is_Factored in f.flags {
-		fo := factored_at(h, h.nf - 1)
-		save_key := fo.collect_errors || (!h.first_recorded && h.sink == nil && !fo.saved_quiet && fo.factor.need_key_name)
-		f.flags -= {.Has_Key}
-		if save_key {
-			f.key_name = key_str
-			f.flags += {.Has_Key, .Key_Owned} if owned else {.Has_Key}
-		}
-		defer if !save_key && owned {
-			delete(key_str, h.scratch)
-		}
-		skip, doomed: bool
-		if .Xml_Check in f.flags {
-			skip, doomed = factored_key_xml(h, fo, key_str, owned, t.lo)
-		} else {
-			skip, doomed = factored_key(h, fo, key_str, owned, t.lo)
-		}
-		if h.fatal != .None || doomed {
-			if h.fatal == .None && !h.need_reread { fail_doomed_factored(h, fo) }
-			return s, .Stop
-		}
-		if skip {
-			if h.dups != .Refuse {
-				if .Xml_Check in f.flags { xml_set_skip_attrs(h) }
-				return s, .Skip
-			}
-			return {s.a, u64(uintptr(&h.plan.records[h.plan.nothing])), s.c}, .Next
-		}
-		return s, .Next
-	}
-	if .In_Seq in f.flags && !flush_sequential(h, f, s.b) {
-		if owned { delete(key_str, h.scratch) }
-		return s, .Stop
-	}
-	f.key_name = key_str
-	f.flags += {.Has_Key, .Key_Owned} if owned else {.Has_Key}
-	owner := f.owner
-	m := &h.plan.meta[owner.meta]
-	idx := member_find(h.plan, m, key_str)
-	if .Xml_Check in f.flags {
-		ok_x: bool
-		idx, ok_x = on_key_xml_resolve(h, m, idx, key_str, owned, t.lo, owner)
-		if !ok_x { return s, .Stop }
-	}
-	if idx >= 0 {
-		return on_key_named(h, s, t, f, owner, m, idx, key_str)
-	}
-	return on_key_unnamed_cold(h, s, t, f, owner, m, key_str, owned)
-}
-
 // Ends `f`'s in-order run, giving the members it passed as `start ..< end`.
-@(private = "file")
+@(private)
 sequential_run :: #force_inline proc "contextless" (h: ^Checker, f: ^Frame, cur_b: u64) -> (start, end, members: int) #no_bounds_check {
 	f.flags -= {.In_Seq}
 	start = int(f.run_start)
@@ -517,75 +290,46 @@ flush_sequential :: #force_inline proc "contextless" (h: ^Checker, f: ^Frame, cu
 	return true
 }
 
-// ============================================================================
-// Value handling (`on_value`)
-// ============================================================================
-
-@(private = "file", cold)
-on_value_xml_pre :: #force_no_inline proc "contextless" (h: ^Checker, r: ^Record, t: tape.Token, parent_b: u64, check_attrs: bool) -> (stop: bool) #no_bounds_check {
-	context = h.ctx^
-	if !xml_check_pending_ns(h, t.lo) {
-		h.failed = true
-		if h.fatal != .None || can_stop_early(h) {
-			xml_clear_pending_attrs(h)
-			xml_pop_ns(h)
-			return true
-		}
-	}
-	if check_attrs {
-		if .Has_Attrs in r.fast_flags {
-			if !xml_validate_pending_attrs(h, r, h.plan.attr_blocks[r.meta] - 1, t.lo, parent_b) {
-				h.failed = true
-				if h.fatal != .None || can_stop_early(h) {
-					xml_clear_pending_attrs(h)
-					xml_pop_ns(h)
-					return true
-				}
-			}
-		}
-		xml_clear_pending_attrs(h)
-	}
-	return h.fatal != .None
+@(private)
+can_stop_early :: #force_inline proc "contextless" (h: ^Checker) -> bool {
+	// A document walk reads each distinct member once, so only a stream must wait for a later duplicate.
+	return (h.sink == nil || h.quiet) && h.choice_depth == 0 && !((h.dups == .Group || h.dups == .Last && !stops_under_last(h)) && !h.judge_dups && !h.on_doc && h.sp > 0 && .Is_Object in h.frames[h.sp - 1].flags && .Is_Factored not_in h.frames[h.sp - 1].flags)
 }
 
-@(private = "file", cold)
-xml_pop_ns_ctx :: #force_no_inline proc "contextless" (h: ^Checker) {
-	context = h.ctx^
-	xml_pop_ns(h)
+// A first read with no sink stops at its first failure under `.Last` too. `check_stream` then walks the input once
+// more for repeated keys only, and judges it again only when a key repeats. A sub-check judges every key.
+@(private)
+stops_under_last :: #force_inline proc "contextless" (h: ^Checker) -> bool {
+	return h.parent == nil && h.sink == nil && !h.quiet && !h.no_factor && !h.on_doc
 }
 
-@(private = "file", cold)
-xml_take_has_ns_ctx :: #force_no_inline proc "contextless" (h: ^Checker) -> bool {
-	if xs := h.xml_state; xs != nil && xs.pending_has_ns {
-		xs.pending_has_ns = false
-		return true
+// Whether a walk left an object open, as only a stopped one does, whose later repeat of a key could take back a
+// failure under `.Last`.
+@(private)
+object_open :: proc "contextless" (h: ^Checker) -> bool #no_bounds_check {
+	for f in h.frames[:h.sp] {
+		if .Is_Object in f.flags { return true }
 	}
 	return false
 }
 
-@(private = "file", cold)
-open_container_xml_choice_attrs :: #force_no_inline proc "contextless" (h: ^Checker, r: ^Record, t: tape.Token, parent_b: u64) -> (failed: bool) #no_bounds_check {
-	context = h.ctx^
-	if .Has_Attrs in r.fast_flags {
-		if !xml_validate_pending_attrs(h, r, h.plan.attr_blocks[r.meta] - 1, t.lo, parent_b, is_choice = true) {
-			failed = true
-		}
-	}
-	xml_clear_pending_attrs(h)
-	return failed
+@(private)
+after_value :: #force_inline proc "contextless" (h: ^Checker, s: hook.Regs) -> hook.Regs #no_bounds_check {
+	if s.b == 0 || s.b == u64(uintptr(&DEAD_RECORD)) { return s }
+	r := (^Record)(uintptr(s.b) - size_of(Record))
+	return {s.a, s.b + size_of(Record), s.c} if .Step in r.flags else s
 }
+
+// ============================================================================
+// Hot value, container open, and container close (`on_value`, `open_container`, `on_end`)
+// ============================================================================
 
 @(private)
 on_value :: proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) #no_bounds_check {
 	return on_value_impl(false, h, s, t)
 }
 
-@(private, cold)
-on_value_xml :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) #no_bounds_check {
-	return on_value_impl(true, h, s, t)
-}
-
-@(private = "file")
+@(private)
 on_value_impl :: #force_inline proc "contextless" ($XML: bool, h: ^Checker, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) #no_bounds_check {
 	if h.sp > 0 && .Is_Factored in h.frames[h.sp - 1].flags {
 		when XML { return on_value_factored_xml(h, s, t) }
@@ -631,26 +375,6 @@ on_value_impl :: #force_inline proc "contextless" ($XML: bool, h: ^Checker, s: h
 	return open_container(h, s, t, r, is_choice = false)
 }
 
-@(private = "file", cold)
-fail_disjoint_arm :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token, orig_owner, cur_owner: ^Record) -> (hook.Regs, hook.Action) #no_bounds_check {
-	context = h.ctx^
-	if h.xml_active {
-		xml_clear_pending_attrs(h)
-		xml_pop_ns(h)
-	}
-	u := &h.plan.uses[cur_owner.meta]
-	kw := u.applies[0].keyword if len(u.applies) > 0 else "anyOf"
-	alt_site := u.site if cur_owner.meta != orig_owner.meta else nil
-	record_first_failure(h, .No_Arm, t.lo, kw, "", orig_owner, alt_site = alt_site)
-	h.failed = true
-	if can_stop_early(h) { return s, .Stop }
-	if h.dups != .Refuse {
-		h.skip_end = true
-		return after_value(h, s), .Skip
-	}
-	return open_container(h, s, t, &h.plan.records[h.plan.nothing - 1], is_choice = false)
-}
-
 @(private = "file")
 on_value_scalar_slow :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token, r: ^Record) -> (hook.Regs, hook.Action) #no_bounds_check {
 	l := &h.plan.leaves[r.rule_set - 1]
@@ -681,171 +405,6 @@ on_value_scalar_slow :: #force_no_inline proc "contextless" (h: ^Checker, s: hoo
 	return after_value(h, s), .Next
 }
 
-@(private = "file")
-on_value_factored :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) #no_bounds_check {
-	return on_value_factored_impl(false, h, s, t)
-}
-
-@(private = "file", cold)
-on_value_factored_xml :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) #no_bounds_check {
-	return on_value_factored_impl(true, h, s, t)
-}
-
-@(private = "file")
-on_value_factored_impl :: #force_inline proc "contextless" ($XML: bool, h: ^Checker, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) #no_bounds_check {
-	context = h.ctx^
-	fo := factored_at(h, h.nf - 1)
-	when XML {
-		if !xml_check_pending_ns(h, t.lo) {
-			xml_clear_pending_attrs(h)
-			xml_pop_ns(h)
-			fo.failed = fo.factor.all_parts
-			fail_doomed_factored(h, fo)
-			return s, .Stop
-		}
-	}
-	is_arr := fo.factor.arr != nil
-	if is_arr { h.frames[h.sp - 1].count += 1 }
-	if t.kind != .Object && t.kind != .Array {
-		doomed := factored_arr_scalar(h, fo, t) if is_arr else factored_scalar(h, fo, t)
-		when XML {
-			xml_clear_pending_attrs(h)
-			xml_pop_ns(h)
-		}
-		if h.fatal != .None { return s, .Stop }
-		if doomed {
-			fail_doomed_factored(h, fo)
-			return s, .Stop
-		}
-		return s, .Next
-	}
-	choice_rec: ^Record
-	use_fork, for_elem, skip, doomed: bool
-	if is_arr {
-		choice_rec, use_fork, for_elem, skip, doomed = factored_arr_container(h, fo, t)
-	} else {
-		choice_rec, use_fork, skip, doomed = factored_container(h, fo, t)
-	}
-	if h.fatal != .None {
-		when XML { xml_clear_pending_attrs(h); xml_pop_ns(h) }
-		return s, .Stop
-	}
-	if doomed {
-		when XML { xml_clear_pending_attrs(h); xml_pop_ns(h) }
-		fail_doomed_factored(h, fo)
-		return s, .Stop
-	}
-	if skip {
-		when XML { xml_clear_pending_attrs(h); xml_pop_ns(h) }
-		if h.dups != .Refuse {
-			h.skip_end = true
-			return s, .Skip
-		}
-		return open_container_impl(XML, h, s, t, &h.plan.records[h.plan.nothing - 1], is_choice = false)
-	}
-	if for_elem || use_fork {
-		if !capture_start(h, fo.owner, t.lo, s.b, for_factor = !for_elem, fm = fo.active_member, for_arr_elem = for_elem) {
-			return s, .Stop
-		}
-		if _, ok := capture_feed(h, t); !ok { return s, .Stop }
-		return {s.a, u64(uintptr(&DEAD_RECORD)), s.c}, .Next
-	}
-	count_keys := fm_has_count_leaves(h.plan, fo.active_member, t.kind == .Object)
-	if fo.collect_errors || need_closing_choice_sink(h, fo) { choice_sink_enter_open(h, fo, h.nf - 1) }
-	return open_container_impl(XML, h, s, t, choice_rec, is_choice = true, count_keys = count_keys)
-}
-
-@(private = "file")
-try_open_factored :: proc($XML: bool, h: ^Checker, s: hook.Regs, t: tape.Token, r: ^Record, is_choice: bool) -> (out: hook.Regs, act: hook.Action, opened: bool) {
-	u := &h.plan.uses[r.meta]
-	if .Factored in r.flags && !h.no_factor && !h.judge_dups {
-		if fac := factor_for_token(u, t.kind); fac != nil {
-			when XML {
-				attr_failed := false
-				if fac.attrs > 0 {
-					if !xml_validate_pending_attrs(h, r, fac.attrs - 1, t.lo, s.b, is_choice = is_choice) {
-						attr_failed = true
-					}
-				}
-				xml_clear_pending_attrs(h)
-				if h.fatal != .None { xml_pop_ns(h); return s, .Stop, true }
-			}
-			if factored_open(h, r, fac, t.lo) {
-				when XML {
-					if attr_failed {
-						factored_at(h, h.nf - 1).failed = fac.all_parts
-					}
-				}
-				f := frame_push_slot(h)
-				if f == nil {
-					h.nf -= 1
-					factored_cleanup(h, factored_at(h, h.nf))
-					when XML { xml_pop_ns(h) }
-					return s, .Stop, true
-				}
-				when XML {
-					has_ns := xml_take_has_ns_ctx(h)
-					f^ = {flags = flag_if(t.kind == .Object, .Is_Object) + {.Is_Factored} + flag_if(is_choice, .Is_Choice) + flag_if(t.kind == .Object, .Xml_Check) + flag_if(has_ns, .Has_Xml_Ns), owner = r, parent_b = s.b, open_at = t.lo, tracker_idx = -1}
-					if t.kind == .Object && fac.cm > 0 {
-						if !xml_cm_push(h, h.sp, fac.cm - 1) {
-							h.sp -= 1
-							h.nf -= 1
-							factored_cleanup(h, factored_at(h, h.nf))
-							if has_ns { xml_pop_ns(h) }
-							return s, .Stop, true
-						}
-					}
-				} else {
-					f^ = {flags = flag_if(t.kind == .Object, .Is_Object) + {.Is_Factored} + flag_if(is_choice, .Is_Choice), owner = r, parent_b = s.b, open_at = t.lo, tracker_idx = -1}
-				}
-				if is_choice { h.choice_depth += 1 }
-				return {s.a, u64(uintptr(&DEAD_RECORD)), s.c}, .Next, true
-			}
-			if h.fatal != .None {
-				when XML { xml_pop_ns(h) }
-				return s, .Stop, true
-			}
-		}
-	}
-	return s, .Next, false
-}
-
-@(private = "file")
-on_value_held :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token, r: ^Record) -> (hook.Regs, hook.Action) #no_bounds_check {
-	return on_value_held_impl(false, h, s, t, r)
-}
-
-@(private = "file", cold)
-on_value_held_xml :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token, r: ^Record) -> (hook.Regs, hook.Action) #no_bounds_check {
-	return on_value_held_impl(true, h, s, t, r)
-}
-
-@(private = "file")
-on_value_held_impl :: #force_inline proc "contextless" ($XML: bool, h: ^Checker, s: hook.Regs, t: tape.Token, r: ^Record) -> (hook.Regs, hook.Action) #no_bounds_check {
-	context = h.ctx^
-	if h.dups == .Group && !h.in_doc_group && t.kind == .Object {
-		h.need_reread = true
-		return s, .Stop
-	}
-	if out, act, opened := try_open_factored(XML, h, s, t, r, false); opened { return out, act }
-	if t.kind != .Object && t.kind != .Array {
-		passed := eval_held_scalar(h, r, t)
-		when XML {
-			xml_clear_pending_attrs(h)
-			xml_pop_ns(h)
-		}
-		if !passed {
-			h.failed = true
-			if can_stop_early(h) { return s, .Stop }
-		}
-		if h.fatal != .None { return s, .Stop }
-		return after_value(h, s), .Next
-	}
-	if !capture_start(h, r, t.lo, s.b) { return s, .Stop }
-	if _, ok := capture_feed(h, t); !ok { return s, .Stop }
-	return {s.a, u64(uintptr(&DEAD_RECORD)), s.c}, .Next
-}
-
 // Refuses with `.Exceeded` a nesting at the depth budget, or when `beyond` says another limit is reached.
 @(private)
 depth_exceeded :: #force_inline proc "contextless" (h: ^Checker, beyond := false) -> bool {
@@ -859,12 +418,7 @@ open_container :: proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token, 
 	return open_container_impl(false, h, s, t, r, is_choice, count_keys)
 }
 
-@(private, cold)
-open_container_xml :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token, r: ^Record, is_choice: bool, count_keys := false) -> (hook.Regs, hook.Action) #no_bounds_check {
-	return open_container_impl(true, h, s, t, r, is_choice, count_keys)
-}
-
-@(private = "file")
+@(private)
 open_container_impl :: #force_inline proc "contextless" ($XML: bool, h: ^Checker, s: hook.Regs, t: tape.Token, r: ^Record, is_choice: bool, count_keys := false) -> (hook.Regs, hook.Action) #no_bounds_check {
 	if depth_exceeded(h) { return s, .Stop }
 	r := r
@@ -940,76 +494,12 @@ open_container_impl :: #force_inline proc "contextless" ($XML: bool, h: ^Checker
 }
 
 // Whether the members of `r` are matched in schema order, and the record the first token inside is judged against.
-@(private = "file")
+@(private)
 container_entry :: #force_inline proc "contextless" (h: ^Checker, r: ^Record, is_obj: bool) -> (in_seq: bool, next_b: u64) #no_bounds_check {
 	if !is_obj { return false, u64(uintptr(&h.plan.records[h.plan.uses[r.meta].items])) }
 	in_seq = .Has_Keys not_in r.flags && !h.judge_dups && r.members_u16 > 0 && h.dups != .Refuse && h.dups != .Group
 	return in_seq, u64(uintptr(r.first)) if in_seq else u64(uintptr(&DEAD_RECORD))
 }
-
-@(private = "file", cold)
-open_choice_held_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token, r: ^Record) -> (hook.Regs, hook.Action) #no_bounds_check {
-	return open_choice_held_cold_impl(false, h, s, t, r)
-}
-
-@(private = "file", cold)
-open_choice_held_cold_xml :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token, r: ^Record) -> (hook.Regs, hook.Action) #no_bounds_check {
-	return open_choice_held_cold_impl(true, h, s, t, r)
-}
-
-@(private = "file")
-open_choice_held_cold_impl :: #force_inline proc "contextless" ($XML: bool, h: ^Checker, s: hook.Regs, t: tape.Token, r: ^Record) -> (hook.Regs, hook.Action) #no_bounds_check {
-	context = h.ctx^
-	if out, act, opened := try_open_factored(XML, h, s, t, r, true); opened { return out, act }
-	outer_fo := factored_at(h, h.nf - 1)
-	if outer_fo.collect_errors || outer_fo.choice_sink_entered {
-		choice_sink_restore_fo(h, outer_fo)
-		outer_fo.choice_sink_entered = false
-	}
-	if !capture_start(h, r, t.lo, s.b, for_factor = true, fm = outer_fo.active_member) { return s, .Stop }
-	if _, ok := capture_feed(h, t); !ok { return s, .Stop }
-	return {s.a, u64(uintptr(&DEAD_RECORD)), s.c}, .Next
-}
-
-@(private = "file", cold)
-open_container_type_err :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token, r: ^Record, l: ^rules.Leaf, is_obj, is_choice, count_keys: bool) -> (hook.Regs, hook.Action, bool) #no_bounds_check {
-	context = h.ctx^
-	if !is_choice || (h.sink != nil && !h.quiet) {
-		err_owner, alt_site := resolve_err_owner(h, r, s.b, is_choice)
-		emit_leaf_failures(h, l, rules.judge_container(l, .Object if is_obj else .Array), t.lo, err_owner, is_obj, alt_site)
-		if !is_choice { h.failed = true }
-	}
-	if is_choice {
-		fo := factored_at(h, h.nf - 1)
-		saved_fm := fo.active_member if count_keys else nil
-		if settle_choice(h, fo, true) { return s, .Stop, true }
-		if saved_fm != nil {
-			fo = factored_at(h, h.nf - 1)
-			fo.active_member, fo.active_choice, fo.active_closing = saved_fm, -1, -1
-			out: hook.Regs
-			act: hook.Action
-			if h.xml_active {
-				out, act = open_container_xml(h, s, t, &h.plan.records[h.plan.nothing - 1], is_choice = true, count_keys = true)
-			} else {
-				out, act = open_container(h, s, t, &h.plan.records[h.plan.nothing - 1], is_choice = true, count_keys = true)
-			}
-			return out, act, true
-		}
-		if h.dups != .Refuse {
-			h.skip_end = true
-			return s, .Skip, true
-		}
-		out, act := open_container(h, s, t, &h.plan.records[h.plan.nothing - 1], is_choice = false)
-		return out, act, true
-	} else if can_stop_early(h) {
-		return s, .Stop, true
-	}
-	return s, .Next, false
-}
-
-// ============================================================================
-// Container close (`on_end`)
-// ============================================================================
 
 @(private)
 on_end :: proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) #no_bounds_check {
@@ -1048,384 +538,3 @@ on_end :: proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token) -> (hook
 	}
 	return on_end_settle_cold(h, f, s, t)
 }
-
-@(private = "file")
-finish_choice_close_ctx :: #force_no_inline proc "contextless" (h: ^Checker, f: ^Frame, s: hook.Regs, choice_failed: bool) -> (hook.Regs, hook.Action) #no_bounds_check {
-	context = h.ctx^
-	return finish_choice_close(h, f, s, choice_failed)
-}
-
-@(private = "file", cold)
-on_end_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) #no_bounds_check {
-	context = h.ctx^
-	s := s
-	if .Is_Group_Array in h.frames[h.sp - 1].flags {
-		act: hook.Action
-		s, act = close_group_array(h, s, t.lo)
-		if act == .Stop || h.fatal != .None { return s, .Stop }
-		if h.sp == 0 { return s, .Next }
-	}
-	h.sp -= 1
-	f := &h.frames[h.sp]
-	if .Has_Xml_Ns in f.flags { xml_pop_ns(h) }
-	if .Xml_Check in f.flags {
-		if out_s, out_act, handled := on_end_xml_cold(h, f, s); handled {
-			return out_s, out_act
-		}
-	}
-	if .Key_Owned in f.flags {
-		delete(f.key_name, h.scratch)
-		f.flags -= {.Key_Owned}
-	}
-	defer if len(f.seen_wide) > 0 {
-		delete(f.seen_wide, h.scratch)
-		f.seen_wide = nil
-	}
-	if .Has_Tracker in f.flags { close_tracker(h) }
-	if .Is_Factored in f.flags {
-		if .Is_Choice in f.flags { h.choice_depth -= 1 }
-		closing_fo := factored_at(h, h.nf - 1)
-		closing_factor, inner_cnt := closing_fo.factor, closing_fo.seen_count
-		fo_doc, fo_doc_node := closing_fo.doc, closing_fo.doc_node
-		owner, open_at, closing_failed, cflags := factored_close(h)
-		if h.fatal != .None { return s, .Stop }
-		passed := .Passed in cflags
-		emitted := .Emitted in cflags
-		arr_uniq_fail := .Arr_Unique_Failed in cflags
-		uneval_only_fail := .Uneval_Only_Fail in cflags
-		if !passed && !emitted && !h.quiet && (h.sink != nil || (!h.first_recorded && (closing_factor.direct_errors || uneval_only_fail || (closing_factor.has_replay_op && circuit_fail_needs_replay(closing_factor, closing_failed))))) {
-			inst_owner, _ := resolve_err_owner(h, owner, f.parent_b, .Is_Choice in f.flags)
-			orig_owner := inst_owner if inst_owner != owner else nil
-			if fo_doc != nil {
-				emitted = replay_factored(h, owner, inst_owner, orig_owner, fo_doc, fo_doc_node, 0, 0)
-			} else if h.subwalk_fn != nil && t.lo < u64(len(h.src)) && t.lo >= open_at {
-				emitted = replay_factored(h, owner, inst_owner, orig_owner, nil, 0, open_at, t.lo + 1)
-			}
-			if h.fatal != .None { return s, .Stop }
-			if h.need_reread {
-				if .Is_Choice in f.flags && h.nf > 0 {
-					outer_fo := factored_at(h, h.nf - 1)
-					choice_sink_restore_fo(h, outer_fo, outer_fo.saved_quiet)
-				}
-				return s, .Stop
-			}
-			if !emitted && (h.sink != nil || h.parent == nil) {
-				if .Is_Choice in f.flags && h.nf > 0 {
-					outer_fo := factored_at(h, h.nf - 1)
-					choice_sink_restore_fo(h, outer_fo, outer_fo.saved_quiet)
-				}
-				h.need_reread, h.reread_runs = true, true
-				return s, .Stop
-			}
-		}
-		if .Is_Choice in f.flags && h.nf > 0 {
-			outer_fo := factored_at(h, h.nf - 1)
-			finish_choice_leaf_counts(h, outer_fo, .Is_Object in f.flags, inner_cnt, open_at)
-			if settle_choice(h, outer_fo, !passed) { return s, .Stop }
-			return {s.a, f.parent_b, s.c}, .Next
-		}
-		if !passed {
-			h.failed = true
-			if !emitted && h.sink != nil && !h.quiet {
-				h.need_reread, h.reread_runs = true, true
-				return s, .Stop
-			}
-			if !emitted {
-				err_owner, alt_site := resolve_err_owner(h, owner, f.parent_b, .Is_Choice in f.flags)
-				if arr_uniq_fail {
-					record_first_failure(h, .Not_Unique, open_at, "uniqueItems", "", err_owner, alt_site = alt_site)
-				} else {
-					kind, kw := factored_circuit_first_err(closing_factor, closing_failed)
-					record_first_failure(h, kind, open_at, kw, "", err_owner, alt_site = alt_site)
-				}
-			}
-			if can_stop_early(h) { return s, .Stop }
-		}
-		return after_value(h, {s.a, f.parent_b, s.c}), .Next
-	}
-	if .Is_Object in f.flags && .In_Seq in f.flags && !flush_sequential(h, f, s.b) { return s, .Stop }
-	return on_end_settle_cold(h, f, s, t)
-}
-
-@(private = "file")
-on_end_settle_cold :: #force_no_inline proc "contextless" (h: ^Checker, f: ^Frame, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) #no_bounds_check {
-	context = h.ctx^
-	defer if len(f.seen_wide) > 0 {
-		delete(f.seen_wide, h.scratch)
-		f.seen_wide = nil
-	}
-	owner := f.owner
-	err_owner, alt_site := resolve_err_owner(h, owner, f.parent_b, .Is_Choice in f.flags)
-	choice_failed := false
-	emit_here := .Is_Choice not_in f.flags || (h.sink != nil && !h.quiet)
-
-	if .Is_Object in f.flags {
-		if .Counted in owner.flags {
-			l := &h.plan.leaves[owner.rule_set - 1]
-			if fails := rules.judge_count(f.count, l.min_members, l.max_members); fails != {} {
-				choice_failed = true
-				if emit_here {
-					emit_leaf_failures(h, l, fails, f.open_at, err_owner, true, alt_site)
-					h.failed = true
-					if .Is_Choice not_in f.flags && can_stop_early(h) { return s, .Stop }
-				}
-			}
-		}
-		if .Required in owner.flags {
-			m := &h.plan.meta[owner.meta]
-			check_missing :: proc(h: ^Checker, f: ^Frame, m: ^Meta, idx: i32, kw: string, err_owner: ^Record, alt_site: []tape.Step, emit_here: bool, choice_failed: ^bool) -> bool {
-				if frame_is_seen(f, idx) { return false }
-				choice_failed^ = true
-				if emit_here {
-					emit_or_first(h, .Missing_Field, f.open_at, kw, h.plan.meta[m.block + idx].name, err_owner, alt_site = alt_site)
-					h.failed = true
-					return .Is_Choice not_in f.flags && can_stop_early(h)
-				}
-				return false
-			}
-			if m.members > 0 && (m.members > 64 || (f.seen_mask & m.required_mask) != m.required_mask) {
-				for req_idx in h.plan.meta[m.block + m.members].required {
-					if check_missing(h, f, m, req_idx, "required", err_owner, alt_site, emit_here, &choice_failed) {
-						return s, .Stop
-					}
-				}
-			}
-			if .Has_Deps in owner.fast_flags {
-				for req in h.plan.uses[owner.meta].requires {
-					if frame_is_seen(f, req.trigger) {
-						for want_idx in req.wants {
-							if check_missing(h, f, m, want_idx, req.keyword, err_owner, alt_site, emit_here, &choice_failed) {
-								return s, .Stop
-							}
-						}
-					}
-				}
-			}
-		}
-		if h.failed && .Is_Choice not_in f.flags && can_stop_early(h) { return s, .Stop }
-	} else if .Pure_Array not_in owner.fast_flags && owner.rule_set > 0 {
-		l := &h.plan.leaves[owner.rule_set - 1]
-		if fails := rules.judge_count(f.count, l.min_items, l.max_items); fails != {} {
-			choice_failed = true
-			if emit_here {
-				emit_leaf_failures(h, l, fails, f.open_at, err_owner, false, alt_site)
-				h.failed = true
-				if .Is_Choice not_in f.flags && can_stop_early(h) { return s, .Stop }
-			}
-		}
-	}
-	if .Is_Choice in f.flags && h.nf > 0 { return finish_choice_close(h, f, s, choice_failed) }
-	return after_value(h, {s.a, f.parent_b, s.c}), .Next
-}
-
-@(private)
-record_choice_span :: proc(h: ^Checker, outer_fo: ^Factored_Open) {
-	if !outer_fo.collect_errors || outer_fo.active_member == nil || outer_fo.active_choice < 0 { return }
-	if end := len(outer_fo.choice_sink.entries); end > int(outer_fo.choice_mark) {
-		factored_buf_err(h, outer_fo, Factored_Err{
-			kind = .Choice_Span, no_emit_mask = outer_fo.factor.no_emit_mask,
-			choice_from = int(outer_fo.choice_mark), choice_to = end, base_kw_len = int(outer_fo.choice_base_kw),
-			sites = outer_fo.active_member.choices[outer_fo.active_choice].sites,
-		})
-	}
-}
-
-@(private = "file")
-finish_choice_close :: proc(h: ^Checker, f: ^Frame, s: hook.Regs, choice_failed: bool) -> (hook.Regs, hook.Action) #no_bounds_check {
-	// Only the count is read past a choice close, so the run is counted without marking a seen set on the popped frame.
-	if .Is_Object in f.flags && .In_Seq in f.flags {
-		start, end, _ := sequential_run(h, f, s.b)
-		if end > start { f.count += u64(end - start) }
-	}
-	h.choice_depth -= 1
-	failed_here := choice_failed || h.failed
-	h.failed = .Saved_Failed in f.flags
-	outer_fo := factored_at(h, h.nf - 1)
-	finish_choice_leaf_counts(h, outer_fo, .Is_Object in f.flags, f.count, f.open_at)
-	if h.fatal != .None { return s, .Stop }
-	if settle_choice(h, outer_fo, failed_here) { return s, .Stop }
-	return {s.a, f.parent_b, s.c}, .Next
-}
-
-// Ends the choice `fo` has open: marks its parts failed when `failed`, records its error span, and reports whether the
-// factored circuit is now doomed.
-@(private = "file", cold)
-settle_closing_choice :: #force_no_inline proc(h: ^Checker, fo: ^Factored_Open, failed: bool) -> bool {
-	ci := int(fo.active_closing)
-	if failed {
-		fm_evals := fo.active_member.evals if fo.active_member != nil else u64(0)
-		cur_key, cur_owned, elem_idx := value_place(h, fo)
-		end := len(fo.choice_sink.entries) if fo.choice_sink.arena_ready else 0
-		record_uneval_choice_fail(h, fo, ci, fm_evals, elem_idx, cur_key, cur_owned, int(fo.choice_mark), end, int(fo.choice_base_kw))
-	}
-	if fo.collect_errors || fo.choice_sink_entered {
-		choice_sink_restore_fo(h, fo)
-		fo.choice_sink_entered = false
-	}
-	fo.active_member, fo.active_choice, fo.active_closing = nil, -1, -1
-	return h.fatal != .None
-}
-
-@(private)
-settle_choice :: proc(h: ^Checker, fo: ^Factored_Open, failed: bool) -> (doomed: bool) {
-	if fo.active_closing >= 0 { return settle_closing_choice(h, fo, failed) }
-	if failed && fo.active_member != nil && fo.active_choice >= 0 {
-		fo.failed |= fo.active_member.choices[fo.active_choice].parts
-	}
-	if fo.collect_errors {
-		record_choice_span(h, fo)
-		choice_sink_restore_fo(h, fo)
-	}
-	fo.active_member, fo.active_choice = nil, -1
-	if h.fatal != .None { return true }
-	if can_doom_factored(h, fo.factor, fo.failed) {
-		fail_doomed_factored(h, fo)
-		return true
-	}
-	return false
-}
-
-@(private)
-can_stop_early :: #force_inline proc "contextless" (h: ^Checker) -> bool {
-	// A document walk reads each distinct member once, so only a stream must wait for a later duplicate.
-	return (h.sink == nil || h.quiet) && h.choice_depth == 0 && !((h.dups == .Group || h.dups == .Last && !stops_under_last(h)) && !h.judge_dups && !h.on_doc && h.sp > 0 && .Is_Object in h.frames[h.sp - 1].flags && .Is_Factored not_in h.frames[h.sp - 1].flags)
-}
-
-// A first read with no sink stops at its first failure under `.Last` too. `check_stream` then walks the input once
-// more for repeated keys only, and judges it again only when a key repeats. A sub-check judges every key.
-@(private)
-stops_under_last :: #force_inline proc "contextless" (h: ^Checker) -> bool {
-	return h.parent == nil && h.sink == nil && !h.quiet && !h.no_factor && !h.on_doc
-}
-
-// The walk `check_stream` makes after a check stopped under `.Last` with objects open. Only a repeated key of a container
-// open at the stop, `h.frames[:h.sp]`, can take the failure back, so the walk records their keys and skips every other
-// container. `reached` short of `h.sp` means a frame was not met, and the check reads again.
-@(private)
-Repeat_Probe :: struct {
-	keys:    hook.Open_Keys,
-	entered: int,
-	reached: int,
-	skipped: bool,
-}
-
-@(private = "file")
-repeat_probe_step :: proc "contextless" (h: ^Checker, p: ^Repeat_Probe, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) #no_bounds_check {
-	if t.role == .Key {
-		if p.entered > 0 && .Is_Object in h.frames[p.entered - 1].flags { hook.open_keys_key(&p.keys, t) }
-		return s, .Next
-	}
-	#partial switch t.kind {
-	case .End:
-		if p.skipped {
-			p.skipped = false
-			return s, .Next
-		}
-		hook.open_keys_close(&p.keys)
-		p.entered -= 1
-		return s, .Stop if p.keys.repeat != hook.NO_REPEAT || p.keys.refused != nil else .Next
-	case .Object, .Array:
-		if p.entered < h.sp && t.lo == h.frames[p.entered].open_at {
-			p.entered += 1
-			p.reached = max(p.reached, p.entered)
-			hook.open_keys_open(&p.keys)
-			return s, .Next
-		}
-		p.skipped = true
-		return s, .Skip
-	}
-	return s, .Next
-}
-
-// Whether a walk left an object open, as only a stopped one does, whose later repeat of a key could take back a
-// failure under `.Last`.
-@(private)
-object_open :: proc "contextless" (h: ^Checker) -> bool #no_bounds_check {
-	for f in h.frames[:h.sp] {
-		if .Is_Object in f.flags { return true }
-	}
-	return false
-}
-
-@(private)
-collects_markup :: #force_inline proc "contextless" (h: ^Checker, r: ^Record) -> bool #no_bounds_check {
-	if r == nil || .Held in r.flags { return false }
-	if r.rule_set == 0 { return .Inside in r.flags }
-	l := &h.plan.leaves[r.rule_set - 1]
-	return l.kinds - {.Null} == {.Array} || (l.kinds == rules.EVERY_KIND && (.Inside in r.flags || l.min_items > 0 || l.max_items < max(u64)))
-}
-
-@(private)
-collects_markup_any :: proc(h: ^Checker, r: ^Record) -> bool {
-	if r == nil { return false }
-	if .Held not_in r.flags { return collects_markup(h, r) }
-	idx := i32(r.meta)
-	if !record_accepts_kind(h.plan, idx, .Array, 0) { return false }
-	for k in ([?]rules.Kind{.Object, .String, .Number, .Integer, .Bool}) {
-		if record_accepts_kind(h.plan, idx, k, 0) { return false }
-	}
-	return true
-}
-
-@(private)
-fm_collects_markup :: proc(h: ^Checker, fm: ^Factor_Member) -> bool {
-	if fm == nil || fm.table != nil || (len(fm.leaves) == 0 && len(fm.choices) == 0) { return false }
-	for fl in fm.leaves {
-		if h.plan.leaves[fl.leaf - 1].kinds - {.Null} != {.Array} { return false }
-	}
-	for ch in fm.choices {
-		if !collects_markup_any(h, &h.plan.records[ch.record]) { return false }
-	}
-	return true
-}
-
-@(private = "file")
-open_group_array :: proc(h: ^Checker, s: hook.Regs, at: u64, r: ^Record, key_name: string, clone_key: bool) -> (hook.Regs, hook.Action) #no_bounds_check {
-	if depth_exceeded(h) { return s, .Stop }
-	stored_key, owned := key_name, false
-	if clone_key {
-		cp, cerr := strings.clone(key_name, h.scratch)
-		if cerr != nil {
-			h.fatal = .No_Memory
-			return s, .Stop
-		}
-		stored_key, owned = cp, true
-	}
-	f := frame_push_slot(h)
-	if f == nil {
-		if owned { delete(stored_key, h.scratch) }
-		return s, .Stop
-	}
-	f^ = {flags = ({.Is_Group_Array, .Key_Owned} if owned else {.Is_Group_Array}) + flag_if(h.xml_active, .Xml_Check), owner = r, parent_b = s.b, open_at = at, key_name = stored_key, tracker_idx = -1}
-	return {s.a, u64(uintptr(&h.plan.records[h.plan.uses[r.meta].items])), s.c}, .Next
-}
-
-@(private = "file")
-close_group_array :: proc(h: ^Checker, s: hook.Regs, at: u64) -> (hook.Regs, hook.Action) #no_bounds_check {
-	h.sp -= 1
-	f := &h.frames[h.sp]
-	if .Has_Xml_Ns in f.flags { xml_pop_ns(h) }
-	if .Xml_Check in f.flags { xml_clear_pending_attrs(h) }
-	if .Key_Owned in f.flags {
-		delete(f.key_name, h.scratch)
-		f.flags -= {.Key_Owned}
-	}
-	owner := f.owner
-	if owner.rule_set > 0 {
-		l := &h.plan.leaves[owner.rule_set - 1]
-		if fails := rules.judge_count(f.count, l.min_items, l.max_items); fails != {} {
-			emit_leaf_failures(h, l, fails, f.open_at, owner, false)
-			h.failed = true
-			if can_stop_early(h) { return s, .Stop }
-		}
-	}
-	return after_value(h, {s.a, f.parent_b, s.c}), .Next
-}
-
-@(private)
-after_value :: #force_inline proc "contextless" (h: ^Checker, s: hook.Regs) -> hook.Regs #no_bounds_check {
-	if s.b == 0 || s.b == u64(uintptr(&DEAD_RECORD)) { return s }
-	r := (^Record)(uintptr(s.b) - size_of(Record))
-	return {s.a, s.b + size_of(Record), s.c} if .Step in r.flags else s
-}
-

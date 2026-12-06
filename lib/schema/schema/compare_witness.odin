@@ -44,11 +44,9 @@ Search :: struct {
 	cut:      bool,
 }
 
-// A value `from` takes and `to` refuses, which lives as long as `scratch` and the descriptions. `exhausted` says the
-// search was cut short rather than having tried everything it builds.
-@(private)
-refute :: proc(from, to: ^Side, foci: []Focus, scratch, backing: runtime.Allocator) -> (witness: rules.Value, found, exhausted: bool) {
-	s := Search {
+@(private = "file")
+search_init :: proc(s: ^Search, from, to: ^Side, scratch, backing: runtime.Allocator) {
+	s^ = Search{
 		from    = from,
 		to      = to,
 		budget  = MAX_BUILT,
@@ -62,9 +60,7 @@ refute :: proc(from, to: ^Side, foci: []Focus, scratch, backing: runtime.Allocat
 		},
 	}
 	mem.dynamic_arena_init(&s.eval, backing, backing)
-	defer mem.dynamic_arena_destroy(&s.eval)
 	s.eval_a = mem.dynamic_arena_allocator(&s.eval)
-
 	append(&s.hints.numbers, 0, 1, -1, 0.5, 1.5, 2, 1e9)
 	append(&s.hints.counts, 0, 1, 2)
 	append(&s.hints.strings, "", "a", "ab")
@@ -72,6 +68,15 @@ refute :: proc(from, to: ^Side, foci: []Focus, scratch, backing: runtime.Allocat
 		gather(&s.hints, d, scratch, backing)
 	}
 	trim_hints(&s.hints)
+}
+
+// A value `from` takes and `to` refuses, which lives as long as `scratch` and the descriptions. `exhausted` says the
+// search was cut short rather than having tried everything it builds.
+@(private)
+refute :: proc(from, to: ^Side, foci: []Focus, scratch, backing: runtime.Allocator) -> (witness: rules.Value, found, exhausted: bool) {
+	s: Search
+	search_init(&s, from, to, scratch, backing)
+	defer mem.dynamic_arena_destroy(&s.eval)
 
 	judge_of(from, from.d.root)
 	judge_of(to, to.d.root)
@@ -98,30 +103,10 @@ refute :: proc(from, to: ^Side, foci: []Focus, scratch, backing: runtime.Allocat
 // in a valid `from` document and finding a witness attribute object accepted by `from` attributes and refused by `to`.
 @(private)
 refute_attrs :: proc(from, to: ^Side, attr_foci: []Attr_Focus, scratch, backing: runtime.Allocator) -> (witness: rules.Value, found: bool) {
-	s := Search {
-		from    = from,
-		to      = to,
-		budget  = MAX_BUILT,
-		scratch = scratch,
-		backing = backing,
-		hints   = {
-			numbers = make([dynamic]f64, scratch),
-			counts  = make([dynamic]int, scratch),
-			names   = make([dynamic]string, scratch),
-			strings = make([dynamic]string, scratch),
-		},
-	}
-	mem.dynamic_arena_init(&s.eval, backing, backing)
+	s: Search
+	search_init(&s, from, to, scratch, backing)
 	defer mem.dynamic_arena_destroy(&s.eval)
-	s.eval_a = mem.dynamic_arena_allocator(&s.eval)
 
-	append(&s.hints.numbers, 0, 1, -1, 0.5, 1.5, 2, 1e9)
-	append(&s.hints.counts, 0, 1, 2)
-	append(&s.hints.strings, "", "a", "ab")
-	for d in ([2]^rules.Description{from.d, to.d}) {
-		gather(&s.hints, d, scratch, backing)
-	}
-	trim_hints(&s.hints)
 	judge_of(from, from.d.root)
 	whole := candidates(&s, {from.d.root}, 0)
 
@@ -276,8 +261,10 @@ gather :: proc(h: ^Hints, d: ^rules.Description, scratch, backing: runtime.Alloc
 			append(&h.counts, cn, cn + 1)
 		}
 		if r.min_length > 0 || r.max_length != nil {
-			for c in ([?]u64{r.min_length, r.min_length + 1, r.max_length.? or_else 0, (r.max_length.? or_else 0) + 1}) {
-				append(&h.strings, strings.repeat("a", int(min(c, 64)), scratch))
+			ml := min(r.min_length, 64)
+			xl := min(r.max_length.? or_else 0, 64)
+			for c in ([?]u64{ml, min(ml + 1, 64), xl, min(xl + 1, 64)}) {
+				append(&h.strings, strings.repeat("a", int(c), scratch))
 			}
 		}
 		for v in n.enum_of { text_hint(h, v, scratch) }

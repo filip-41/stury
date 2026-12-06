@@ -29,14 +29,14 @@ clone_unfactored_plan :: proc(src: ^check.Plan, allocator := context.allocator) 
 	for &r in out.records {
 		r.flags -= {.Factored}
 		if r.first != nil {
-			idx := int(uintptr(r.first) - base) / size_of(check.Record)
+			idx := int(uintptr(r.first) - base) / size_of(src.records[0])
 			r.first = &out.records[idx]
 		}
 	}
 	for &s in out.solo {
 		s.flags -= {.Factored}
 		if s.first != nil {
-			idx := int(uintptr(s.first) - base) / size_of(check.Record)
+			idx := int(uintptr(s.first) - base) / size_of(src.records[0])
 			s.first = &out.records[idx]
 		}
 	}

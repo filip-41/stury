@@ -98,6 +98,8 @@ Refusing_Loader :: struct {
 	protocol:     hook.Protocol({.Expects}, hook.Unused, hook.Unused, hook.Unused),
 }
 
+// Loads through `walk_refusing` when the resolved policy is `.Refuse`, through `walk` otherwise, as the hooks read
+// `.Refuse` as "the hook is a `Refusing_Loader`".
 @(require_results)
 load_stream :: #force_inline proc(
 	m: ^Model($T), src: []u8, format: ^tape.Format, out: ^T, sink: ^Sink, opts: Load_Opts, walk_opts: $WOpts, allocator: runtime.Allocator,
@@ -106,23 +108,10 @@ load_stream :: #force_inline proc(
 	$build_fallback: proc(src: []u8, opts: WOpts, a: runtime.Allocator) -> (tape.Document, tape.Error),
 ) -> Error {
 	if m == nil || out == nil { return Model_Error{kind = .Bad_Option, want = {text = "target"}} }
-	return load_stream_raw(model_view(m), src, format, rawptr(out), sink, opts, walk_opts, allocator, walk, walk_refusing, build_fallback)
-}
-
-// Loads through `walk_refusing` when the resolved policy is `.Refuse`, through `walk` otherwise, as the hooks read
-// `.Refuse` as "the hook is a `Refusing_Loader`".
-@(require_results)
-load_stream_raw :: proc(
-	mv: Model_View, src: []u8, format: ^tape.Format, out: rawptr, sink: ^Sink, opts: Load_Opts, walk_opts: $WOpts, allocator: runtime.Allocator,
-	$walk: proc "contextless" (src: []u8, opts: WOpts, h: ^Stream_Loader, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool),
-	$walk_refusing: proc "contextless" (src: []u8, opts: WOpts, h: ^Refusing_Loader, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool),
-	$build_fallback: proc(src: []u8, opts: WOpts, a: runtime.Allocator) -> (tape.Document, tape.Error),
-) -> Error {
-	if mv.plan == nil || format == nil || out == nil || mv.ti == nil || len(mv.plan.nodes) == 0 { return Model_Error{kind = .Bad_Option, want = {text = "target"}} }
-	policy, ok := resolve_dups(opts.dups, format); if !ok { return Model_Error{kind = .Bad_Option, want = {text = "dups"}} }
-	if !mv.plan.can_stream || policy == .Group { return load_via_build_raw(mv.plan, mv.judging, src, out, mv.ti, sink, opts, walk_opts, policy, allocator, build_fallback) }
-	if policy == .Refuse { return stream_walk_load(mv, src, format, out, sink, opts, walk_opts, allocator, policy, Refusing_Loader, walk_refusing, build_fallback) }
-	return stream_walk_load(mv, src, format, out, sink, opts, walk_opts, allocator, policy, Stream_Loader, walk, build_fallback)
+	if opts.dups == .Refuse || (opts.dups == .Default && (format == nil || format.dups != .Group)) {
+		return load_stream_one(model_view(m), src, format, rawptr(out), sink, opts, walk_opts, allocator, Refusing_Loader, walk_refusing, build_fallback)
+	}
+	return load_stream_one(model_view(m), src, format, rawptr(out), sink, opts, walk_opts, allocator, Stream_Loader, walk, build_fallback)
 }
 
 @(private, require_results)

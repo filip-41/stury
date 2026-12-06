@@ -137,3 +137,19 @@ test_compiled_table_shared_by_threads :: proc(t: ^testing.T) {
 		testing.expectf(t, workers[i].ok, "worker %d", i)
 	}
 }
+
+@(test)
+test_compile_with_nil_allocator :: proc(t: ^testing.T) {
+	util.deadline(t)
+	meta: ddl.Table_Meta
+	d, err := ddl.compile_description(transmute([]u8)string(TASKS), {as_array = true}, mem.nil_allocator(), &meta)
+	testing.expect_value(t, err.kind, ddl.Error_Kind.No_Memory)
+	ddl.error_destroy(&err)
+	ddl.table_meta_destroy(&meta)
+	rules.description_destroy(&d)
+
+	d2, err2 := ddl.compile_description(transmute([]u8)string("CREATE TABLE t (x INT);"), {table_name = "missing"}, mem.nil_allocator())
+	testing.expect_value(t, err2.kind, ddl.Error_Kind.No_Memory)
+	ddl.error_destroy(&err2)
+	rules.description_destroy(&d2)
+}

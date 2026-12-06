@@ -302,3 +302,65 @@ test_check_regressions :: proc(t: ^testing.T) {
 		expect_row(t, c, "{\"a\": \"a%\", \"b\": \"a\\u00001\", \"c\": \"wrong\"}", false)
 	}
 }
+
+@(test)
+test_is_bool_and_not_null_three_valued_logic :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	// `IS TRUE` / `IS FALSE` reject NULL and omitted columns; `IS NOT TRUE` / `IS NOT FALSE` accept NULL.
+	{
+		c := must_compile(t, `CREATE TABLE flags (
+			a BOOLEAN CHECK (a IS TRUE),
+			b BOOLEAN CHECK (b IS FALSE),
+			c BOOLEAN CHECK (c IS NOT TRUE),
+			d BOOLEAN CHECK (d IS NOT FALSE)
+		);`)
+		defer destroy(c)
+		expect_row(t, c, `{"a": true, "b": false}`, true)
+		expect_row(t, c, `{"a": true, "b": false, "c": null, "d": null}`, true)
+		expect_row(t, c, `{"a": true, "b": false, "c": false, "d": true}`, true)
+		expect_row(t, c, `{"a": null, "b": false}`, false)
+		expect_row(t, c, `{"b": false}`, false)
+		expect_row(t, c, `{"a": true, "b": null}`, false)
+		expect_row(t, c, `{"a": true}`, false)
+		expect_row(t, c, `{"a": true, "b": false, "c": true}`, false)
+		expect_row(t, c, `{"a": true, "b": false, "d": false}`, false)
+	}
+
+	// Compound `NOT (a = 1 AND b IS NOT TRUE)`: when b is NULL, `b IS NOT TRUE` is TRUE, so NOT(...) must reject.
+	{
+		c := must_compile(t, "CREATE TABLE t (a INT NOT NULL, b BOOLEAN, CHECK (NOT (a = 1 AND b IS NOT TRUE)));")
+		defer destroy(c)
+		expect_row(t, c, `{"a": 1, "b": true}`, true)
+		expect_row(t, c, `{"a": 2, "b": null}`, true)
+		expect_row(t, c, `{"a": 1, "b": false}`, false)
+		expect_row(t, c, `{"a": 1, "b": null}`, false)
+	}
+
+	// `NOT NULL` intersected with `CHECK (x IS NULL)` is unsatisfiable (must not admit null).
+	{
+		c := must_compile(t, "CREATE TABLE t (x INT NOT NULL CHECK (x IS NULL));")
+		defer destroy(c)
+		expect_row(t, c, `{"x": null}`, false)
+		expect_row(t, c, `{"x": 1}`, false)
+	}
+
+	// `CHECK (NOT (x IS NULL))` rejects both null and omitted `x`.
+	{
+		c := must_compile(t, "CREATE TABLE t (x INT CHECK (NOT (x IS NULL)));")
+		defer destroy(c)
+		expect_row(t, c, `{"x": 1}`, true)
+		expect_row(t, c, `{"x": null}`, false)
+		expect_row(t, c, `{}`, false)
+	}
+
+	// Under `NOT (...)`, an omitted column with a default (e.g. DEFAULT NULL) must not be falsely rejected.
+	{
+		c := must_compile(t, "CREATE TABLE t (a INT NOT NULL, b INT DEFAULT NULL, CHECK (NOT (a = 1 AND b > 0)));")
+		defer destroy(c)
+		expect_row(t, c, `{"a": 1}`, true)
+		expect_row(t, c, `{"a": 1, "b": null}`, true)
+		expect_row(t, c, `{"a": 1, "b": -5}`, true)
+		expect_row(t, c, `{"a": 1, "b": 5}`, false)
+	}
+}

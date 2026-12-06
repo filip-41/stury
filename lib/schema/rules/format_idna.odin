@@ -104,26 +104,18 @@ joins_across :: proc "contextless" (cps: []rune, at: int) -> bool {
 	return false
 }
 
-// RFC 5892 Appendix A contextual rules (U+30FB is handled once per label in `ulabel_valid`).
+// RFC 5892 Appendix A contextual rules (U+30FB and Arabic-Indic digit mixing are handled per label in `ulabel_valid`).
 @(private = "file", require_results)
 in_context :: proc "contextless" (cps: []rune, i: int) -> bool {
 	before := cps[i - 1] if i > 0 else rune(0)
 	after := cps[i + 1] if i + 1 < len(cps) else rune(0)
 	switch cps[i] {
-	case 0xB7:           return before == 'l' && after == 'l'
-	case 0x375:          return after >= 0x0370 && regex.in_property_table(regex.PROPERTY_GREEK, after)
-	case 0x5F3, 0x5F4:   return before >= 0x0591 && regex.in_property_table(regex.PROPERTY_HEBREW, before)
-	case 0x200D:         return properties_of(before).virama
-	case 0x200C:         return properties_of(before).virama || joins_across(cps, i)
-	case 0x660 ..= 0x669: return !any_between(cps, 0x6F0, 0x6F9)
-	case 0x6F0 ..= 0x6F9: return !any_between(cps, 0x660, 0x669)
+	case 0xB7:         return before == 'l' && after == 'l'
+	case 0x375:        return after >= 0x0370 && regex.in_property_table(regex.PROPERTY_GREEK, after)
+	case 0x5F3, 0x5F4: return before >= 0x0591 && regex.in_property_table(regex.PROPERTY_HEBREW, before)
+	case 0x200D:       return properties_of(before).virama
+	case 0x200C:       return properties_of(before).virama || joins_across(cps, i)
 	}
-	return false
-}
-
-@(private = "file", require_results)
-any_between :: proc "contextless" (cps: []rune, lo, hi: rune) -> bool {
-	for r in cps { if r >= lo && r <= hi { return true } }
 	return false
 }
 
@@ -163,7 +155,7 @@ bidi_finish :: proc "contextless" (st: Bidi_State) -> bool {
 ulabel_valid :: proc "contextless" (cps: []rune, bidi: bool) -> (rtl, ok: bool) {
 	n := len(cps)
 	if n == 0 || cps[0] == '-' || cps[n - 1] == '-' || (cps[0] >= 0x0300 && regex.in_property_table(regex.PROPERTY_MARK, cps[0])) { return }
-	need_cjk := false
+	need_cjk, has_ar, has_ext_ar := false, false, false
 	st: Bidi_State
 	for r, i in cps {
 		p := properties_of(r)
@@ -171,7 +163,12 @@ ulabel_valid :: proc "contextless" (cps: []rune, bidi: bool) -> (rtl, ok: bool) 
 		case .Disallowed: return
 		case .Pvalid:
 		case .Context_J, .Context_O:
-			if r == 0x30FB { need_cjk = true } else { in_context(cps, i) or_return }
+			switch r {
+			case 0x30FB:          need_cjk = true
+			case 0x660 ..= 0x669: has_ar = true
+			case 0x6F0 ..= 0x6F9: has_ext_ar = true
+			case:                 in_context(cps, i) or_return
+			}
 		}
 		rtl ||= p.bidi == .R || p.bidi == .AL || p.bidi == .AN
 		if bidi {
@@ -179,7 +176,7 @@ ulabel_valid :: proc "contextless" (cps: []rune, bidi: bool) -> (rtl, ok: bool) 
 			if !st.ok { return }
 		}
 	}
-	if need_cjk && !has_cjk_script(cps) { return }
+	if has_ar && has_ext_ar || need_cjk && !has_cjk_script(cps) { return }
 	return rtl, !bidi || bidi_finish(st)
 }
 

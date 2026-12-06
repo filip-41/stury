@@ -16,7 +16,7 @@ destroy_first_arena :: proc(h: ^Checker) {
 	}
 }
 
-@(private)
+@(private = "file")
 charge_output_budget :: proc(h: ^Checker, bytes: u64) -> bool {
 	if h.mem_budget == nil || bytes == 0 { return true }
 	if bytes > hook.memory_budget_left(h.mem_budget) {
@@ -224,7 +224,7 @@ emit_or_first :: proc(h: ^Checker, kind: Error_Kind, at: u64, keyword, expected:
 	}
 }
 
-@(private)
+@(private = "file")
 checker_first_arena_ensure :: proc(h: ^Checker, charge_budget := true) -> (runtime.Allocator, bool) {
 	if h.first_arena == nil {
 		if charge_budget && !charge_output_budget(h, u64(size_of(mem.Dynamic_Arena))) {

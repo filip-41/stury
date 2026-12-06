@@ -9,6 +9,7 @@ import "core:strings"
 import "core:testing"
 import "stury:lib/core/tape"
 import "stury:lib/schema/check"
+import "stury:lib/schema/rules"
 import "stury:lib/schema/schema"
 import "stury:test/mock"
 import "stury:test/util"
@@ -715,4 +716,102 @@ read_oom_never_misclassified_as_bad_schema :: proc(t: ^testing.T) {
 		schema.error_destroy(&err)
 		if !f.failed { break }
 	}
+}
+
+@(test)
+nil_and_zero_allocators_fail_cleanly_across_api :: proc(t: ^testing.T) {
+	util.deadline(t)
+	src := `{"$defs":{"s":{"type":"string","format":"email"}},"type":"object","properties":{"a":{"$ref":"#/$defs/s"},"b":{"$ref":"#/$defs/s"}}}`
+	doc := built(t, src)
+	defer tape.destroy_document(&doc)
+	c := compile_or_fail(t, src)
+	defer schema.destroy(c)
+
+	// Also prepare an error entry for report/error_message.
+	bad := built(t, `{"a": 1}`)
+	defer tape.destroy_document(&bad)
+	sink: check.Sink
+	check.sink_init(&sink)
+	defer check.sink_destroy(&sink)
+	res := schema.check_document(c, &bad, &sink)
+	defer check.result_destroy(&res)
+
+	for bad_alloc in ([2]runtime.Allocator{mem.nil_allocator(), {}}) {
+		// compile_document / compile_text / compile_description
+		if cd, err := schema.compile_document(&doc, allocator = bad_alloc); cd != nil || err.kind != .No_Memory {
+			if cd != nil { schema.destroy(cd) }
+			testing.expectf(t, false, "compile_document should fail with No_Memory, got %v", err.kind)
+		} else {
+			schema.error_destroy(&err)
+		}
+		if ct, err := schema.compile_text(transmute([]u8)src, {reader = reader()}, bad_alloc); ct != nil || err.kind != .No_Memory {
+			if ct != nil { schema.destroy(ct) }
+			testing.expectf(t, false, "compile_text should fail with No_Memory, got %v", err.kind)
+		} else {
+			schema.error_destroy(&err)
+		}
+		if cp, err := schema.compile_description(c.description, {format_assert = true}, bad_alloc); cp != nil || err.kind != .No_Memory {
+			if cp != nil { schema.destroy(cp) }
+			testing.expectf(t, false, "compile_description should fail with No_Memory, got %v", err.kind)
+		} else {
+			schema.error_destroy(&err)
+		}
+		// write_schema
+		if wd, err := schema.write_schema(c.description, bad_alloc); err.kind != .No_Memory {
+			tape.destroy_document(&wd)
+			testing.expectf(t, false, "write_schema should fail with No_Memory, got %v", err.kind)
+		} else {
+			schema.error_destroy(&err)
+		}
+		// write_basic_report & error_message
+		if rd, err := schema.write_basic_report(sink.entries[:], "", c.description.bases[:], {}, bad_alloc); err.kind != .No_Memory {
+			tape.destroy_document(&rd)
+			testing.expectf(t, false, "write_basic_report should fail with No_Memory, got %v", err.kind)
+		} else {
+			schema.error_destroy(&err)
+		}
+		if len(sink.entries) > 0 {
+			_, merr := schema.error_message(sink.entries[0], bad_alloc)
+			testing.expect_value(t, merr, runtime.Allocator_Error.Out_Of_Memory)
+		}
+		// value_document
+		if vd, vok := schema.value_document(rules.Value("hello"), bad_alloc); vok {
+			tape.destroy_document(&vd)
+			testing.expect(t, false, "value_document should fail under bad allocator")
+		}
+		// infer_document / inferred
+		inf := schema.Inferred{}
+		defer schema.inferred_destroy(&inf)
+		testing.expect_value(t, schema.infer_document(&inf, &bad, allocator = bad_alloc), runtime.Allocator_Error.Out_Of_Memory)
+		empty_inf := schema.Inferred{}
+		defer schema.inferred_destroy(&empty_inf)
+		if id, ierr := schema.inferred(&empty_inf, bad_alloc); ierr != .Out_Of_Memory {
+			rules.description_destroy(&id)
+			testing.expectf(t, false, "inferred should fail with Out_Of_Memory, got %v", ierr)
+		}
+		// sample_each / sample
+		noop_sink :: proc(_: ^tape.Document, _: rawptr) {}
+		if serr := schema.sample_each(c.description, {format_assert = true}, noop_sink, nil, bad_alloc); serr.kind == .None {
+			testing.expect(t, false, "sample_each should fail under bad allocator")
+		} else {
+			schema.error_destroy(&serr)
+		}
+		// compare
+		if cmp, cmperr := schema.compare(c.description, c.description, {format_assert = true}, bad_alloc); cmperr != .Out_Of_Memory {
+			schema.comparison_destroy(&cmp)
+			testing.expectf(t, false, "compare should fail with Out_Of_Memory, got %v", cmperr)
+		}
+	}
+
+	// NO_NODE bounds guard (including wasm32 `int(NO_NODE) == -1` edge).
+	_, nerr := schema.compile_document(&doc, tape.NO_NODE)
+	defer schema.error_destroy(&nerr)
+	testing.expect_value(t, nerr.kind, schema.Error_Kind.Bad_Option)
+
+	inf_noop: schema.Inferred
+	defer schema.inferred_destroy(&inf_noop)
+	testing.expect_value(t, schema.infer_document(&inf_noop, &doc, tape.NO_NODE), runtime.Allocator_Error.None)
+
+	_, vok := schema.value_document(rules.Node_Ref{&doc, tape.NO_NODE})
+	testing.expect(t, !vok)
 }

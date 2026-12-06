@@ -39,16 +39,22 @@ conjoin_description :: proc(b: ^Builder, src: ^rules.Description, arena, tables,
 }
 
 // Inlines a single `patternProperties` on an object when it does not collide with any named member.
-@(private)
+@(private = "file")
 inline_patterns :: proc(b: ^Builder, d: ^rules.Description, arena, tables: runtime.Allocator) {
-	scratch, serr := regex.scratch_make(tables)
-	if serr.kind != .None {
-		refuse_plan(b, .No_Memory)
-		return
-	}
-	defer regex.scratch_destroy(&scratch)
+	scratch: regex.Scratch
+	scratch_ready := false
+	defer if scratch_ready { regex.scratch_destroy(&scratch) }
 	for &o, idx in d.objects {
 		if len(o.patterns) != 1 { continue }
+		if !scratch_ready {
+			serr: regex.Error
+			scratch, serr = regex.scratch_make(tables)
+			if serr.kind != .None {
+				refuse_plan(b, .No_Memory)
+				return
+			}
+			scratch_ready = true
+		}
 		p := o.patterns[0]
 		re, rerr := rules.program_of(&b.programs, p.expression, arena, tables, automaton = false)
 		if rerr.kind != .None {
@@ -329,7 +335,7 @@ conjoin_arrays :: proc(b: ^Builder, d: ^rules.Description, tables: runtime.Alloc
 	return idx, true
 }
 
-@(private)
+@(private = "file")
 conjoin_pair :: proc(b: ^Builder, d: ^rules.Description, tables: runtime.Allocator, a, c: rules.Node_Index) -> (rules.Node_Index, bool) {
 	if a == rules.NONE || judges_nothing(b, d, a) { return c, true }
 	if c == rules.NONE || judges_nothing(b, d, c) { return a, true }

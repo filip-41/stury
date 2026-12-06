@@ -34,8 +34,10 @@ compile_dtd :: proc(
 	for el in parsed.elements {
 		if el.kind != .Pcdata { non_pcdata += 1 }
 	}
-	est_nodes := max(16, min(non_pcdata + 8, 512))
-	d, derr := session_init_desc(&sess, est_nodes)
+	att_elems := len(parsed.attlist_span)
+	est_nodes := max(16, min(non_pcdata + len(parsed.all_attrs) + 16, 4096))
+	est_objs := non_pcdata + att_elems + 4
+	d, derr := session_init_desc(&sess, est_nodes, est_objs)
 	if derr.kind != .None {
 		return {}, derr
 	}
@@ -57,7 +59,7 @@ compile_dtd :: proc(
 	if meta != nil {
 		c.meta_attrs = make([dynamic]Attr_Meta, sess.scratch)
 	}
-	db_init(&c.b, &d, sess.out_alloc, allocator, sess.scratch, opts.budget, sess.budget_at)
+	db_init(&c.b, &d, sess.out_alloc, allocator, sess.scratch, opts.budget, sess.budget_at, len(parsed.elements) + 32)
 	if len(parsed.elements) > 0 && (c.elem_nodes == nil || c.elem_done == nil) {
 		db_note_alloc_fail(&c.b)
 		return {}, db_final_error(&c.b)
@@ -87,7 +89,7 @@ compile_dtd :: proc(
 		}
 	}
 
-	session_finish_desc(&sess, &d)
+	rules.description_set_allocator(&d, sess.backing)
 	ok = true
 	return d, {}
 }

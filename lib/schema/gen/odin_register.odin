@@ -10,36 +10,12 @@ import "stury:lib/ops/write"
 import "stury:lib/schema/rules"
 import jschema "stury:lib/schema/schema"
 
-@(private)
-unspelled :: proc "contextless" (n: ^rules.Node) -> string {
-	switch {
-	case n.integer_spelled: return "type"
-	case n.unevaluated_items != nil: return "unevaluatedItems"
-	case n.unevaluated_properties != nil: return "unevaluatedProperties"
-	case n.rules.markup != .Any: return "xml"
-	case (len(n.any_of) > 0 || len(n.one_of) > 0) && (n.kinds != rules.EVERY_KIND || n.rules != {} || n.array >= 0 || n.object >= 0 || n.has_enum || n.const_of != nil):
-		return "anyOf" if len(n.any_of) > 0 else "oneOf"
-	case len(n.any_of) > 0 && len(n.one_of) > 0: return "oneOf"
-	}
-	return ""
-}
-
-@(private)
-odin_judged :: proc(s: ^Source, n: ^rules.Node) -> bool {
-	if enums, _ := enum_judged(s, n); n.not != nil || n.cond != {} || enums { return true }
-	if n.array >= 0 && .Array in n.kinds && s.d.arrays[n.array].contains != nil { return true }
-	if n.object >= 0 && .Object in n.kinds {
-		o := s.d.objects[n.object]
-		return o.keys != rules.NONE || len(o.patterns) > 0 || len(o.dependents) > 0
-	}
-	return false
-}
-
 // Registers the schema of `f` on `type`, from the tokens of its document. The document is written on the backing
 // allocator and freed here, since the arena would keep every fragment's whole-description scratch.
 @(private)
 fragment_registered :: proc(s: ^Source, type: string, f: rules.Node, first: string) {
 	root := node_added(s, f)
+	if root == rules.NONE { return }
 	fragment := s.d^
 	fragment.root = root
 	doc, werr := jschema.write_schema(&fragment, s.backing)
@@ -91,13 +67,13 @@ fragment_token :: proc(w: ^Fragment_Literal, kind: write.Token_Kind, text: strin
 	return nil
 }
 
-@(private, rodata)
+@(private = "file", rodata)
 TOKEN_NAMES := [write.Token_Kind]string {
 	.Object = "Object", .Array = "Array", .Key = "Key", .String = "String", .Number = "Number",
 	.True = "True", .False = "False", .Null = "Null", .Close = "Close",
 }
 
-@(private)
+@(private = "file")
 odin_literal :: proc(b: ^strings.Builder, text: string, newline := false) {
 	raw := utf8.valid_string(text)
 	for c in transmute([]u8)text {
@@ -106,7 +82,6 @@ odin_literal :: proc(b: ^strings.Builder, text: string, newline := false) {
 	if !raw { strings.write_quoted_string(b, text); return }
 	odin_put(b, "`", text, "`")
 }
-
 
 @(private)
 rules_on :: proc "contextless" (r: rules.Rules, kind: rules.Kind) -> (out: rules.Rules) {
@@ -146,8 +121,8 @@ first_keyword :: proc "contextless" (r: rules.Rules) -> string {
 integer_spelled :: proc(s: ^Source, r: rules.Rules) -> (string, rules.Rules) {
 	out := r
 	out.minimum, out.maximum, out.multiple_of, out.exclusive_minimum, out.exclusive_maximum = "", "", "", false, false
-	low, has_low := whole_bound(r.minimum, r.exclusive_minimum, true, s.a)
-	high, has_high := whole_bound(r.maximum, r.exclusive_maximum, false, s.a)
+	low, has_low := whole_bound(r.minimum, r.exclusive_minimum, true)
+	high, has_high := whole_bound(r.maximum, r.exclusive_maximum, false)
 	wide := has_low && low >= 0 && ((has_high && high > i128(max(i64))) || low > i128(max(i64)))
 	least := i128(0) if wide else i128(min(i64))
 	most := i128(max(u64)) if wide else i128(max(i64))
@@ -159,7 +134,7 @@ integer_spelled :: proc(s: ^Source, r: rules.Rules) -> (string, rules.Rules) {
 	if has_low && low > least && low <= most { out.minimum = whole_text(low, s.a) }
 	if has_high && high < most && high >= least { out.maximum = whole_text(high, s.a) }
 	if r.multiple_of != "" {
-		if p, held := numerator(rules.decimal_of(r.multiple_of), s.a); !held {
+		if p, held := numerator(rules.decimal_of(r.multiple_of)); !held {
 			odin_refuse(s, "multipleOf")
 		} else if p != 1 {
 			out.multiple_of = whole_text(p, s.a)
@@ -172,21 +147,26 @@ integer_spelled :: proc(s: ^Source, r: rules.Rules) -> (string, rules.Rules) {
 @(private = "file")
 WIDE :: i128(1) << 80
 
-@(private)
-whole_bound :: proc(text: string, exclusive, up: bool, a: runtime.Allocator) -> (v: i128, set: bool) {
+@(private = "file")
+whole_bound :: proc "contextless" (text: string, exclusive, up: bool) -> (v: i128, set: bool) {
 	if text == "" { return }
 	d := rules.decimal_of(text)
-	digits := strings.concatenate({d.head, d.tail}, a)
+	nd := len(d.head) + len(d.tail)
 	fraction := false
 	switch {
-	case digits == "":
+	case nd == 0:
 	case (d.wide != "" && !d.wide_neg) || d.point > 24: v = WIDE
 	case d.wide != "" || d.point <= 0: fraction = true
 	case:
-		for c, j in transmute([]u8)digits {
-			if j < int(d.point) { v = v * 10 + i128(c - '0') } else { fraction = true }
+		pt := int(d.point)
+		j := 0
+		for part in ([2]string{d.head, d.tail}) {
+			for c in transmute([]u8)part {
+				if j < pt { v = v * 10 + i128(c - '0') } else { fraction = true }
+				j += 1
+			}
 		}
-		for _ in len(digits) ..< int(d.point) { v *= 10 }
+		for _ in nd ..< pt { v *= 10 }
 	}
 	v = -v if d.neg else v
 	if fraction && up && !d.neg { v += 1 } else if fraction && !up && d.neg { v -= 1 } else if exclusive && !fraction { v += 1 if up else -1 }
@@ -194,13 +174,14 @@ whole_bound :: proc(text: string, exclusive, up: bool, a: runtime.Allocator) -> 
 }
 
 @(private = "file")
-numerator :: proc(d: rules.Decimal, a: runtime.Allocator) -> (p: i128, held: bool) {
-	digits := strings.concatenate({d.head, d.tail}, a)
-	if d.wide != "" || len(digits) > 19 || d.point - i128(len(digits)) > 19 { return 0, false }
-	for c in transmute([]u8)digits { p = p * 10 + i128(c - '0') }
-	for _ in len(digits) ..< int(max(d.point, 0)) { p *= 10 }
+numerator :: proc "contextless" (d: rules.Decimal) -> (p: i128, held: bool) {
+	nd := len(d.head) + len(d.tail)
+	if d.head == "" || d.neg || d.wide != "" || nd > 20 || d.point > 20 { return 0, false }
+	for c in transmute([]u8)d.head { p = p * 10 + i128(c - '0') }
+	for c in transmute([]u8)d.tail { p = p * 10 + i128(c - '0') }
+	for _ in nd ..< int(max(d.point, 0)) { p *= 10 }
 	for factor in ([2]i128{2, 5}) {
-		for _ in d.point ..< i128(len(digits)) {
+		for _ in d.point ..< i128(nd) {
 			if p % factor != 0 { break }
 			p /= factor
 		}
@@ -209,7 +190,7 @@ numerator :: proc(d: rules.Decimal, a: runtime.Allocator) -> (p: i128, held: boo
 }
 
 // The decimal text of `v`, which lies within the 64-bit integers' range, signed or not.
-@(private)
+@(private = "file")
 whole_text :: proc(v: i128, a: runtime.Allocator) -> string {
 	assert(v >= i128(min(i64)) && v <= i128(max(u64)))
 	buf: [32]u8 = ---
@@ -219,6 +200,7 @@ whole_text :: proc(v: i128, a: runtime.Allocator) -> string {
 
 @(private)
 default_spelled :: proc(s: ^Source, owner, field, field_type: string, at: rules.Node_Index, v: Spelled) {
+	if at == rules.NONE { return }
 	x, has := s.d.nodes[at].default_of.?
 	if !has {
 		if found := odin_target(s, at); found != rules.NONE { x, has = s.d.nodes[found].default_of.? }
@@ -251,40 +233,44 @@ default_spelled :: proc(s: ^Source, owner, field, field_type: string, at: rules.
 	odin_put(&s.registers, ", ", value, ") or_return\n")
 }
 
-@(private)
+@(private = "file")
 odin_operand_key :: proc(x: rules.Value, a: runtime.Allocator) -> string {
+	buf: [256]u8 = ---
 	#partial switch rules.value_kind(x) {
-	case .String: return strings.concatenate({"s", default_text(x, a)}, a)
-	case .Number: if digits, whole := default_number(x, "i64", a); whole { return strings.concatenate({"n", digits}, a) }
-	case .True:   return "true"
-	case .False:  return "false"
+	case .String:
+		s, _, ok := rules.value_string(x, buf[:], a)
+		return strings.concatenate({"s", s if ok else ""}, a)
+	case .Number:
+		if digits, whole := default_number(x, "i64", buf[:], a); whole { return strings.concatenate({"n", digits}, a) }
+	case .True:
+		return "true"
+	case .False:
+		return "false"
 	}
 	return ""
 }
 
-@(private)
-default_text :: proc(x: rules.Value, a: runtime.Allocator) -> string {
-	buf: [256]u8 = ---
-	s, owned, ok := rules.value_string(x, buf[:], a)
-	return (s if owned else strings.clone(s, a)) if ok else ""
-}
-
-@(private)
+@(private = "file")
 scalar_literal :: proc(s: ^Source, v: Spelled, x: rules.Value) -> (string, bool) {
 	base := v.type
 	if v.decl >= 0 {
-		base = strings.trim_space(strings.trim_prefix(s.decls[v.decl].text, strings.concatenate({v.type, " :: distinct "}, s.a)))
+		txt := s.decls[v.decl].text
+		if strings.has_prefix(txt, v.type) && strings.has_prefix(txt[len(v.type):], " :: distinct ") {
+			base = strings.trim_space(txt[len(v.type) + len(" :: distinct "):])
+		}
 	}
 	b := strings.builder_make(s.a)
+	buf: [256]u8 = ---
 	kind := rules.value_kind(x)
 	#partial switch kind {
 	case .String:
 		if base != "string" && base != "model.Email" { return "", false }
+		str, _, ok := rules.value_string(x, buf[:], s.a)
 		odin_put(&b, v.type, "(")
-		odin_literal(&b, default_text(x, s.a))
+		odin_literal(&b, str if ok else "")
 		strings.write_byte(&b, ')')
 	case .Number:
-		text, held := default_number(x, base, s.a)
+		text, held := default_number(x, base, buf[:], s.a)
 		if !held { return "", false }
 		if v.type == NUMBER_TEXT { strings.write_string(&b, text) } else { odin_put(&b, v.type, "(", text, ")") }
 	case .True, .False:
@@ -330,13 +316,21 @@ f64_exact_decimal :: proc "contextless" (text: string) -> bool {
 }
 
 @(private = "file")
-default_number :: proc(x: rules.Value, base: string, a: runtime.Allocator) -> (string, bool) {
-	buf: [128]u8 = ---
-	raw, owned, ok := rules.value_number_text(x, buf[:], a)
+default_number :: proc(x: rules.Value, base: string, buf: []u8, a: runtime.Allocator) -> (string, bool) {
+	raw, _, ok := rules.value_number_text(x, buf, a)
 	if !ok { return "", false }
-	text := strings.clone(raw[1:] if len(raw) > 0 && raw[0] == '+' else raw, a)
-	if owned { delete(raw, a) }
-	text, _ = strings.replace_all(text, "E", "e", a)
+	text := raw[1:] if len(raw) > 0 && raw[0] == '+' else raw
+	if strings.index_byte(text, 'E') >= 0 {
+		if len(text) <= len(buf) {
+			copy(buf, text)
+			for i in 0 ..< len(text) {
+				if buf[i] == 'E' { buf[i] = 'e' }
+			}
+			text = string(buf[:len(text)])
+		} else {
+			text, _ = strings.replace_all(text, "E", "e", a)
+		}
+	}
 	switch base {
 	case NUMBER_TEXT:
 		if f, fok := strconv.parse_f64(text); fok && abs(f) <= max(f64) {
@@ -348,8 +342,8 @@ default_number :: proc(x: rules.Value, base: string, a: runtime.Allocator) -> (s
 		f, fok := strconv.parse_f64(text)
 		return text, fok && abs(f) <= max(f64)
 	case "i64", "u64":
-		whole, set := whole_bound(text, false, true, a)
-		floor, _ := whole_bound(text, false, false, a)
+		whole, set := whole_bound(text, false, true)
+		floor, _ := whole_bound(text, false, false)
 		least := i128(0) if base == "u64" else i128(min(i64))
 		most := i128(max(u64)) if base == "u64" else i128(max(i64))
 		if !set || floor != whole || whole < least || whole > most { return "", false }
@@ -418,4 +412,3 @@ tag_items :: proc(s: ^Source, r: rules.Rules, optional := false, not_null := fal
 	if r.pattern != "" { item(&b, "pattern=", r.pattern) }
 	return strings.to_string(b)
 }
-

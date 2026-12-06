@@ -1,9 +1,10 @@
-// Static evaluation analysis for `unevaluatedProperties` and `unevaluatedItems`.
+// Static evaluation analysis and runtime annotation gathering for `unevaluatedProperties` and `unevaluatedItems`.
 package check
 
 import "base:runtime"
 import "core:slice"
 import "stury:lib/base/regex"
+import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
 // Which elements and members of a value a node's subschemas evaluate when the node passes.
@@ -33,7 +34,7 @@ Static_Eval :: struct {
 	inner:       []Inner,
 }
 
-@(private)
+@(private = "file")
 Inner_Kind :: enum u8 {
 	Any,
 	One,
@@ -58,258 +59,6 @@ Inner :: struct {
 	then_eval:    ^Evaluates,
 	other_eval:   ^Evaluates,
 	body_eval:    ^Evaluates,
-}
-
-@(private)
-Nothing :: enum u8 {
-	Unknown,
-	Checking,
-	Yes,
-	No,
-}
-
-@(private)
-Nothing_Stage :: enum u8 {
-	Array_Items,
-	Array_Prefix,
-	Obj_Additional,
-	Obj_Keys,
-	Obj_Members,
-	Obj_Patterns,
-	Obj_Dependents,
-	Ref,
-	Dynamic_Ref,
-	All_Of,
-	Any_Of,
-	Cond_Then,
-	Cond_Other,
-	Uneval_Items,
-	Uneval_Props,
-	Done,
-}
-
-@(private)
-Nothing_Frame :: struct {
-	node:        rules.Node_Index,
-	scope:       i32,
-	saved_scope: i32,
-	stage:       Nothing_Stage,
-	idx:         int,
-}
-
-@(private = "file")
-local_judges_nothing :: proc "contextless" (d: ^rules.Description, node: rules.Node_Index) -> (ok: bool, has_children: bool) {
-	n := &d.nodes[node]
-	if n.kinds != rules.EVERY_KIND || n.has_enum || n.const_of != nil || n.not != nil || len(n.one_of) > 0 || n.attributes > 0 {
-		return false, false
-	}
-	r := n.rules
-	if r.minimum != "" || r.maximum != "" || r.multiple_of != "" || r.pattern != "" || (r.assert_format && rules.format_of(r.format) != .None) || r.unique || r.min_length > 0 || r.max_length != nil || r.min_items > 0 || r.max_items != nil || r.min_members > 0 || r.max_members != nil {
-		return false, false
-	}
-	if n.array >= 0 {
-		a := &d.arrays[n.array]
-		if a.contains != nil || len(a.keys) > 0 { return false, false }
-		if a.items != rules.NONE || len(a.prefix) > 0 { has_children = true }
-	}
-	if n.object >= 0 {
-		o := &d.objects[n.object]
-		if o.additional != rules.NONE || o.keys != rules.NONE { has_children = true }
-		for m in o.members {
-			if m.required { return false, false }
-			if m.node != rules.NONE { has_children = true }
-		}
-		for p in o.patterns {
-			if p.node != rules.NONE { has_children = true }
-		}
-		for dep in o.dependents {
-			if len(dep.required) > 0 { return false, false }
-			if dn, has := dep.node.?; has && dn != rules.NONE { has_children = true }
-		}
-	}
-	if rn, has := n.ref.?; has && rn != rules.NONE { has_children = true }
-	if n.dynamic_ref != nil { has_children = true }
-	if len(n.all_of) > 0 || len(n.any_of) > 0 { has_children = true }
-	if n.cond.test != nil && (n.cond.then != nil || n.cond.other != nil) { has_children = true }
-	if n.unevaluated_items != nil || n.unevaluated_properties != nil { has_children = true }
-	return true, has_children
-}
-
-// Whether `node` accepts every value without restriction in the current dynamic scope.
-@(private)
-judges_nothing :: proc(b: ^Builder, d: ^rules.Description, node: rules.Node_Index) -> bool {
-	if node == rules.NONE { return true }
-	saved_root_scope := b.scope
-	defer b.scope = saved_root_scope
-
-	enter_scope(b, d, b.arena, node)
-	if b.err.kind != .None { return false }
-	root_key := [2]i32{i32(node), b.scope}
-	if state, seen := b.nothing[root_key]; seen { return state == .Yes }
-	lok, has_children := local_judges_nothing(d, node)
-	if !lok {
-		put_checked(b, &b.nothing, root_key, .No)
-		return false
-	}
-	if !has_children {
-		put_checked(b, &b.nothing, root_key, .Yes)
-		return true
-	}
-
-	stack := &b.nothing_stack
-	clear(stack)
-	if !put_checked(b, &b.nothing, root_key, .Checking) { return false }
-	if !push_checked(b, stack, Nothing_Frame{node = node, scope = b.scope, saved_scope = saved_root_scope}) {
-		b.nothing[root_key] = .No
-		return false
-	}
-
-	for len(stack) > 0 {
-		f := &stack[len(stack) - 1]
-		b.scope = f.scope
-		n := &d.nodes[f.node]
-
-		child := rules.NONE
-		in_any := false
-		next_child: for f.stage != .Done && child == rules.NONE {
-			switch f.stage {
-			case .Array_Items:
-				f.stage = .Array_Prefix
-				if n.array >= 0 { child = d.arrays[n.array].items }
-			case .Array_Prefix:
-				if n.array >= 0 && f.idx < len(d.arrays[n.array].prefix) {
-					child = d.arrays[n.array].prefix[f.idx]
-					f.idx += 1
-				} else {
-					f.stage, f.idx = .Obj_Additional, 0
-				}
-			case .Obj_Additional:
-				f.stage = .Obj_Keys
-				if n.object >= 0 { child = d.objects[n.object].additional }
-			case .Obj_Keys:
-				f.stage = .Obj_Members
-				if n.object >= 0 { child = d.objects[n.object].keys }
-			case .Obj_Members:
-				if n.object >= 0 && f.idx < len(d.objects[n.object].members) {
-					child = d.objects[n.object].members[f.idx].node
-					f.idx += 1
-				} else {
-					f.stage, f.idx = .Obj_Patterns, 0
-				}
-			case .Obj_Patterns:
-				if n.object >= 0 && f.idx < len(d.objects[n.object].patterns) {
-					child = d.objects[n.object].patterns[f.idx].node
-					f.idx += 1
-				} else {
-					f.stage, f.idx = .Obj_Dependents, 0
-				}
-			case .Obj_Dependents:
-				if n.object >= 0 && f.idx < len(d.objects[n.object].dependents) {
-					dep := d.objects[n.object].dependents[f.idx]
-					f.idx += 1
-					if dn, has := dep.node.?; has { child = dn }
-				} else {
-					f.stage, f.idx = .Ref, 0
-				}
-			case .Ref:
-				f.stage = .Dynamic_Ref
-				if rn, has := n.ref.?; has { child = rn }
-			case .Dynamic_Ref:
-				f.stage = .All_Of
-				if dr, has := n.dynamic_ref.?; has { child = dynamic_target(b, d, n, dr) }
-			case .All_Of:
-				if f.idx < len(n.all_of) {
-					child = n.all_of[f.idx]
-					f.idx += 1
-				} else {
-					f.stage, f.idx = .Any_Of, 0
-				}
-			case .Any_Of:
-				if len(n.any_of) == 0 {
-					f.stage = .Cond_Then
-				} else if f.idx < len(n.any_of) {
-					child = n.any_of[f.idx]
-					f.idx += 1
-					in_any = true
-					if child == rules.NONE {
-						f.stage, f.idx = .Cond_Then, 0
-						in_any = false
-					}
-				} else {
-					break next_child
-				}
-			case .Cond_Then:
-				f.stage = .Cond_Other
-				if n.cond.test != nil {
-					if th, has := n.cond.then.?; has { child = th }
-				}
-			case .Cond_Other:
-				f.stage = .Uneval_Items
-				if n.cond.test != nil {
-					if ot, has := n.cond.other.?; has { child = ot }
-				}
-			case .Uneval_Items:
-				f.stage = .Uneval_Props
-				if ui, has := n.unevaluated_items.?; has { child = ui }
-			case .Uneval_Props:
-				f.stage = .Done
-				if up, has := n.unevaluated_properties.?; has { child = up }
-			case .Done:
-			}
-		}
-
-		res := false
-		finished := false
-		if child != rules.NONE {
-			enter_scope(b, d, b.arena, child)
-			if b.err.kind != .None { return false }
-			child_scope := b.scope
-			child_key := [2]i32{i32(child), child_scope}
-			if state, seen := b.nothing[child_key]; seen {
-				res = state == .Yes
-			} else if c_ok, c_has := local_judges_nothing(d, child); !c_ok {
-				if !put_checked(b, &b.nothing, child_key, .No) { return false }
-				res = false
-			} else if !c_has {
-				if !put_checked(b, &b.nothing, child_key, .Yes) { return false }
-				res = true
-			} else {
-				if !put_checked(b, &b.nothing, child_key, .Checking) { return false }
-				if !push_checked(b, stack, Nothing_Frame{node = child, scope = child_scope, saved_scope = f.scope}) {
-					b.nothing[child_key] = .No
-					return false
-				}
-				continue
-			}
-			if in_any {
-				if res { f.stage, f.idx = .Cond_Then, 0 }
-				continue
-			}
-			if res { continue }
-			finished, res = true, false
-		} else if f.stage == .Any_Of {
-			finished, res = true, false
-		} else {
-			finished, res = true, true
-		}
-
-		for finished {
-			done := pop(stack)
-			b.nothing[{i32(done.node), done.scope}] = .Yes if res else .No
-			b.scope = done.saved_scope
-			if len(stack) == 0 { return res }
-			parent := &stack[len(stack) - 1]
-			if parent.stage == .Any_Of {
-				if res { parent.stage, parent.idx = .Cond_Then, 0 }
-				finished = false
-			} else if res {
-				finished = false
-			} else {
-				res = false
-			}
-		}
-	}
-	return false
 }
 
 @(private)
@@ -678,4 +427,196 @@ collect_evaluates :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.All
 		}
 		push_checked(b, inners, inn)
 	}
+}
+
+@(private)
+Eval_Collector :: struct {
+	is_items:   bool,
+	all_eval:   bool,
+	statics:    [dynamic]^Static_Eval,
+	prefix_max: int,
+	eval_bits:  []bool,
+}
+
+@(private)
+eval_collector_queue :: proc(h: ^Checker, pending: ^[dynamic][]Inner, ev: ^Evaluates, c: ^Eval_Collector) {
+	if ev == nil || c.all_eval || h.fatal != .None { return }
+	st := ev.static
+	if st == nil || slice.contains(c.statics[:], st) { return }
+	if _, err := append(&c.statics, st); err != nil {
+		h.fatal = .No_Memory
+		return
+	}
+	if c.is_items ? st.all_items : st.all_members {
+		c.all_eval = true
+		return
+	}
+	c.prefix_max = max(c.prefix_max, st.items)
+	if len(st.inner) > 0 {
+		if _, err := append(pending, st.inner); err != nil {
+			h.fatal = .No_Memory
+		}
+	}
+}
+
+@(private)
+eval_member_covered :: proc(h: ^Checker, root: ^Static_Eval, statics: []^Static_Eval, key_str: string) -> (covered: bool, ok: bool) {
+	if key_str in root.names { return true, true }
+	for st in statics {
+		if key_str in st.names { return true, true }
+	}
+	for i := -1; i < len(statics); i += 1 {
+		for re in (root.patterns if i < 0 else statics[i].patterns) {
+			found, rok := run_regex_search(h, re, key_str)
+			if !rok { return false, false }
+			if found { return true, true }
+		}
+	}
+	return false, true
+}
+
+// Iteratively adds what `root_inner` and any passing nested `Inner` parts evaluate on this value.
+@(private = "file")
+gather_inner_parts :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, root_inner: []Inner, c: ^Eval_Collector) {
+	pending := make([dynamic][]Inner, h.scratch)
+	defer delete(pending)
+
+	cur_inner := root_inner
+	for {
+		for inn in cur_inner {
+			if c.all_eval || h.fatal != .None { return }
+			switch inn.kind {
+			case .Any:
+				for arm_rec, i in inn.arms {
+					if c.all_eval || h.fatal != .None { return }
+					if subcheck_node(h, doc, node, arm_rec, nil, nil, quiet = true) {
+						eval_collector_queue(h, &pending, inn.evals[i], c)
+					}
+					if h.fatal != .None { return }
+				}
+			case .One:
+				hits, hit_idx := 0, -1
+				for arm_rec, i in inn.arms {
+					if subcheck_node(h, doc, node, arm_rec, nil, nil, quiet = true) {
+						hits, hit_idx = hits + 1, i
+					}
+					if h.fatal != .None { return }
+				}
+				if hits == 1 { eval_collector_queue(h, &pending, inn.evals[hit_idx], c) }
+			case .If:
+				cond_ok := subcheck_node(h, doc, node, inn.test, nil, nil, quiet = true)
+				if h.fatal != .None { return }
+				if cond_ok {
+					eval_collector_queue(h, &pending, inn.test_eval, c)
+					if !c.all_eval && h.fatal == .None && inn.then >= 0 && subcheck_node(h, doc, node, inn.then, nil, nil, quiet = true) {
+						eval_collector_queue(h, &pending, inn.then_eval, c)
+					}
+				} else if inn.other >= 0 && subcheck_node(h, doc, node, inn.other, nil, nil, quiet = true) {
+					eval_collector_queue(h, &pending, inn.other_eval, c)
+				}
+			case .Dependent:
+				if !c.is_items && object_has_key(h, doc, node, inn.name) && subcheck_node(h, doc, node, inn.body, nil, nil, quiet = true) {
+					eval_collector_queue(h, &pending, inn.body_eval, c)
+				}
+			case .Contains:
+				if c.is_items {
+					r := tape.Reader{doc = doc}
+					it, p, cerr := tape.children(r, node, h.scratch)
+					if cerr != nil {
+						h.fatal = .No_Memory
+						return
+					}
+					defer tape.destroy_children(&it)
+					if p == .Found {
+						matched := make([dynamic]int, h.scratch)
+						defer delete(matched)
+						for idx := 0; ; idx += 1 {
+							_, ch, cp := tape.next_child(r, &it)
+							if cp != .Found { break }
+							if subcheck_node(h, doc, ch, inn.body, nil, nil, quiet = true) {
+								if _, err := append(&matched, idx); err != nil { h.fatal = .No_Memory }
+							}
+							if h.fatal != .None { return }
+						}
+						if hits := u64(len(matched)); hits >= inn.min_contains && hits <= inn.max_contains {
+							for m_idx in matched {
+								if m_idx < len(c.eval_bits) { c.eval_bits[m_idx] = true }
+							}
+						}
+					}
+				}
+			}
+			if h.fatal != .None { return }
+		}
+		if len(pending) == 0 || c.all_eval || h.fatal != .None { return }
+		cur_inner = pop(&pending)
+	}
+}
+
+@(private)
+eval_unevaluated_properties :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, owner: ^Record, ap: ^Apply, emit: bool) -> bool {
+	s := ap.evals
+	if s.all_members { return true }
+	c := Eval_Collector{statics = make([dynamic]^Static_Eval, h.scratch)}
+	defer delete(c.statics)
+	if len(s.inner) > 0 {
+		gather_inner_parts(h, doc, node, s.inner, &c)
+		if h.fatal != .None { return false }
+		if c.all_eval { return true }
+	}
+	return for_object_members(h, doc, node, owner, ap, emit, &c, proc(ch: ^Checker, d: ^tape.Document, ow: ^Record, a: ^Apply, em: bool, col: ^Eval_Collector, key_str: string, vn: tape.Node_Index) -> (bool, bool) {
+		evaluated, rok := eval_member_covered(ch, a.evals, col.statics[:], key_str)
+		if !rok { return false, true }
+		if evaluated { return true, false }
+		step := [1]tape.Step{tape.Name(key_str)}
+		res := subcheck_node(ch, d, vn, a.record, step[:], ow, quiet = ch.quiet)
+		return res, !res && !em
+	})
+}
+
+@(private)
+eval_unevaluated_items :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, owner: ^Record, ap: ^Apply, emit: bool) -> bool {
+	r := tape.Reader{doc = doc}
+	cnt, _, lerr := tape.length(r, node, h.scratch)
+	if lerr != nil {
+		h.fatal = .No_Memory
+		return false
+	}
+	if cnt <= 0 { return true }
+	s := ap.evals
+	if s.all_items { return true }
+	c := Eval_Collector{is_items = true, prefix_max = s.items, statics = make([dynamic]^Static_Eval, h.scratch)}
+	defer delete(c.statics)
+	defer if len(s.inner) > 0 { delete(c.eval_bits, h.scratch) }
+	if len(s.inner) > 0 {
+		eerr: runtime.Allocator_Error
+		if c.eval_bits, eerr = make([]bool, cnt, h.scratch); eerr != nil {
+			h.fatal = .No_Memory
+			return false
+		}
+		gather_inner_parts(h, doc, node, s.inner, &c)
+		if h.fatal != .None { return false }
+	}
+	if c.all_eval || c.prefix_max >= cnt { return true }
+	ok := true
+	it, p, cerr := tape.children(r, node, h.scratch)
+	if cerr != nil {
+		h.fatal = .No_Memory
+		return false
+	}
+	defer tape.destroy_children(&it)
+	if p != .Found { return true }
+	for idx := 0; ; idx += 1 {
+		_, ch, cp := tape.next_child(r, &it)
+		if cp != .Found { break }
+		if !charge_step_one(h) { return false }
+		if idx >= c.prefix_max && (idx >= len(c.eval_bits) || !c.eval_bits[idx]) {
+			step := [1]tape.Step{tape.Index(idx)}
+			if !subcheck_node(h, doc, ch, ap.record, step[:], owner, quiet = h.quiet) {
+				ok = false
+				if !emit { return false }
+			}
+		}
+	}
+	return ok
 }

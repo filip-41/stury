@@ -114,7 +114,7 @@ tw_value :: proc(w: ^Token_Writer, v: rules.Value, scratch: runtime.Allocator) -
 			return w.err == nil
 		}
 	case rules.Node_Ref:
-		if x.doc == nil || x.node == tape.NO_NODE || int(x.node) >= len(x.doc.nodes) {
+		if x.doc == nil || x.node == tape.NO_NODE || uint(x.node) >= uint(len(x.doc.nodes)) {
 			w.err = write.Refused{}
 			return false
 		}
@@ -174,7 +174,7 @@ value_tokens :: proc(v: rules.Value, sink: ^$S, $take: proc(sink: ^S, kind: writ
 		case .Value:
 		}
 		if nr, is_ref := fr.val.(rules.Node_Ref); is_ref {
-			if nr.doc == nil || nr.node == tape.NO_NODE || int(nr.node) >= len(nr.doc.nodes) { return write.Refused{} }
+			if nr.doc == nil || nr.node == tape.NO_NODE || uint(nr.node) >= uint(len(nr.doc.nodes)) { return write.Refused{} }
 			write.tokens_of(nr.doc, nr.node, sink, take, scratch) or_return
 			continue
 		}
@@ -202,7 +202,7 @@ value_tokens :: proc(v: rules.Value, sink: ^$S, $take: proc(sink: ^S, kind: writ
 			room, rok := spell.base64_room(len(raw))
 			if !rok { return write.Refused{} }
 			enc_buf, eerr := make([]u8, room, scratch)
-			if eerr != nil { return eerr }
+			if eerr != nil || len(enc_buf) < room { return .Out_Of_Memory }
 			defer delete(enc_buf, scratch)
 			enc := string(spell.base64_encode(enc_buf, raw))
 			take(sink, .String, enc) or_return

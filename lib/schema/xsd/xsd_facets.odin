@@ -20,9 +20,23 @@ Simple_Result :: struct {
 }
 
 @(private)
-xc_compile_global_simple :: proc(c: ^Xsd_Compiler, idx, depth: int) -> rules.Node_Index {
+Simple_Slot :: enum u8 {
+	Plain,
+	Elem,
+	Attr,
+}
+
+@(private)
+xc_compile_global_simple :: proc(c: ^Xsd_Compiler, idx, depth: int, slot: Simple_Slot = .Plain) -> rules.Node_Index {
+	eff := Simple_Slot.Plain if (slot == .Elem && c.attr_mode != .Xml_Facts) else slot
 	if !db_check_depth(&c.b, depth) || !db_charge_step(&c.b) { return rules.NONE }
-	if existing := c.st_nodes[idx]; existing != rules.NONE { return existing }
+	cache: []rules.Node_Index
+	switch eff {
+	case .Plain: cache = c.st_nodes
+	case .Elem:  cache = c.elem_st_nodes
+	case .Attr:  cache = c.attr_st_nodes
+	}
+	if existing := cache[idx]; existing != rules.NONE { return existing }
 	if c.active_simple[idx] {
 		xc_fail(c, .Cycle, "circular xs:simpleType definition", c.schema.simple_types[idx].node, c.schema.simple_types[idx].name)
 		return rules.NONE
@@ -33,10 +47,17 @@ xc_compile_global_simple :: proc(c: ^Xsd_Compiler, idx, depth: int) -> rules.Nod
 	st := c.schema.simple_types[idx]
 	sr := xc_build_simple_type(c, st, depth + 1)
 	if db_failed(&c.b) { return rules.NONE }
+	switch eff {
+	case .Plain:
+	case .Elem:
+		if oidx := db_closed_empty_attrs(&c.b); oidx >= 0 { sr.node.attributes = oidx + 1 }
+	case .Attr:
+		sr.node.kinds -= {.Null}
+	}
 	nid := db_add_node(&c.b, sr.node)
 	if db_failed(&c.b) { return rules.NONE }
-	c.st_nodes[idx] = nid
-	db_name_node(&c.b, nid, st.name)
+	cache[idx] = nid
+	if eff != .Attr { db_name_node(&c.b, nid, st.name) }
 	return nid
 }
 
@@ -128,13 +149,26 @@ xc_list_item_pattern_qname :: proc(c: ^Xsd_Compiler, qn: Xsd_QName, node: tape.N
 }
 
 @(private = "file")
+xc_check_regex_status :: proc(c: ^Xsd_Compiler, rst: Regex_Status, node: tape.Node_Index, pat: string) -> bool {
+	switch rst {
+	case .Ok:          return true
+	case .Oom:         db_note_alloc_fail(&c.b)
+	case .Unsupported: xc_fail(c, .Unsupported, "unsupported Unicode character class subtraction in XSD pattern", node, pat)
+	case .Invalid:     xc_fail(c, .Bad_Facet, "invalid XSD pattern regular expression", node, pat)
+	}
+	return false
+}
+
+@(private = "file")
+append_regex_alt :: proc(w: ^Regex_Writer, count: ^int, frag: string) {
+	if count^ > 0 { rw_byte(w, '|') }
+	rw_str(w, "(?:"); rw_str(w, frag); rw_byte(w, ')')
+	count^ += 1
+}
+
+@(private = "file")
 simple_type_list_item_pattern :: proc(c: ^Xsd_Compiler, st: ^Xsd_Simple_Type, depth: int) -> string {
 	if !db_check_depth(&c.b, depth) || !db_charge_step(&c.b) { return `[^ \t\r\n]+` }
-	append_alt :: proc(w: ^Regex_Writer, count: ^int, frag: string) {
-		if count^ > 0 { rw_byte(w, '|') }
-		rw_str(w, "(?:"); rw_str(w, frag); rw_byte(w, ')')
-		count^ += 1
-	}
 
 	switch st.kind {
 	case .Union:
@@ -143,12 +177,12 @@ simple_type_list_item_pattern :: proc(c: ^Xsd_Compiler, st: ^Xsd_Simple_Type, de
 		for mt in st.member_types {
 			frag := xc_list_item_pattern_qname(c, mt, st.node, depth)
 			if db_failed(&c.b) { return "" }
-			append_alt(&w, &count, frag)
+			append_regex_alt(&w, &count, frag)
 		}
 		for sub in st.inline_union {
 			frag := simple_type_list_item_pattern(c, sub, depth + 1)
 			if db_failed(&c.b) { return "" }
-			append_alt(&w, &count, frag)
+			append_regex_alt(&w, &count, frag)
 		}
 		if w.oom { db_note_alloc_fail(&c.b); return "" }
 		return strings.to_string(w.sb) if count > 0 else `[^ \t\r\n]+`
@@ -188,12 +222,8 @@ simple_type_list_item_pattern :: proc(c: ^Xsd_Compiler, st: ^Xsd_Simple_Type, de
 			count := 0
 			for pat in pats {
 				frag, rst := compile_xsd_fragment(pat, c.b.scratch)
-				switch rst {
-				case .Ok:          append_alt(&w, &count, frag)
-				case .Oom:         db_note_alloc_fail(&c.b); return ""
-				case .Unsupported: xc_fail(c, .Unsupported, "unsupported Unicode character class subtraction in XSD pattern", st.node, pat); return ""
-				case .Invalid:     xc_fail(c, .Bad_Facet, "invalid XSD pattern regular expression", st.node, pat); return ""
-				}
+				if !xc_check_regex_status(c, rst, st.node, pat) { return "" }
+				append_regex_alt(&w, &count, frag)
 			}
 			if w.oom { db_note_alloc_fail(&c.b); return "" }
 			return strings.to_string(w.sb)
@@ -262,10 +292,6 @@ parse_typed_literal :: proc(c: ^Xsd_Compiler, raw: string, kinds: rules.Kinds) -
 @(private = "file")
 build_list_pattern :: proc(c: ^Xsd_Compiler, item_pat: string, min_items: u64, max_items: Maybe(u64)) -> string {
 	w := Regex_Writer{sb = strings.builder_make(0, len(item_pat) * 2 + 48, c.b.scratch)}
-	rw_u64 :: proc(w: ^Regex_Writer, v: u64) {
-		if w.oom { return }
-		if _, err := strings.write_u64(&w.sb, v); err != nil { w.oom = true }
-	}
 	rw_str(&w, `^[ \t\r\n]*`)
 	max_v, has_max := max_items.?
 	if has_max && max_v == 0 {
@@ -405,12 +431,7 @@ apply_facets :: proc(c: ^Xsd_Compiler, sr: ^Simple_Result, facets: []Xsd_Facet, 
 
 	if len(patterns) > 0 {
 		ecma, rst := compile_xsd_patterns(patterns[:], c.b.scratch)
-		switch rst {
-		case .Ok:
-		case .Oom:         db_note_alloc_fail(&c.b); return
-		case .Unsupported: xc_fail(c, .Unsupported, "unsupported Unicode character class subtraction in XSD pattern", owner_node, patterns[0]); return
-		case .Invalid:     xc_fail(c, .Bad_Facet, "invalid XSD pattern regular expression", owner_node, patterns[0]); return
-		}
+		if !xc_check_regex_status(c, rst, owner_node, patterns[0]) { return }
 		// Keep `.Null` on empty-capable strings if ANY pattern in the union matches `""` (e.g. `[a-z]*`, `(abc)?`, `a|`).
 		any_empty_pat := false
 		for p in patterns {

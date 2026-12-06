@@ -120,7 +120,7 @@ changes_of :: proc(old, new: ^Side, allocator, scratch, backing: runtime.Allocat
 			pop(&w.path)
 		case .Object_Tail:
 			a, b := object_at(w.old.d, op.x), object_at(w.new.d, op.y)
-			if a.keys != b.keys {
+			if !same_node(&w.forward, a.keys, b.keys) {
 				emit(&w, "propertyNames", "set" if a.keys != rules.NONE else "", "set" if b.keys != rules.NONE else "", relation(&w, nodes_or_none(a.keys, w.scratch), nodes_or_none(b.keys, w.scratch)))
 			}
 			ba, bb: [24]u8 = ---, ---

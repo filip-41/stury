@@ -62,9 +62,15 @@ make_error :: proc(kind: Error_Kind, message: string, allocator: runtime.Allocat
 	e1, e2: runtime.Allocator_Error
 	if table != "" {
 		out.table, e1 = strings.clone(table, allocator)
+		if e1 == nil && len(out.table) != len(table) {
+			e1 = .Out_Of_Memory
+		}
 	}
 	if column != "" {
 		out.column, e2 = strings.clone(column, allocator)
+		if e2 == nil && len(out.column) != len(column) {
+			e2 = .Out_Of_Memory
+		}
 	}
 	out.owned, out.allocator = true, allocator
 	if e1 != nil || e2 != nil {

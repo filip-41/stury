@@ -1,23 +1,19 @@
-// SQL `CHECK` expression analysis, 3-valued logic compilation, folding, and `LIKE` pattern lowering.
+// Explicit-stack SQL `CHECK` boolean expression compiler under SQL 3-valued logic and `LIKE` pattern lowering.
 package ddl
 
 import "base:runtime"
 import "core:slice"
 import "stury:lib/schema/rules"
 
-// ============================================================================
-// CHECK expression analysis & compilation (explicit stacks, zero recursion)
-// ============================================================================
-
 @(private)
 check_single_column :: proc(c: ^Compiler, root: Expr_Index) -> (int, bool) {
-	stack := make([dynamic]Expr_Index, c.scratch)
-	if !c_push(c, &stack, root) {
+	clear(&c.single_stack)
+	if !c_push(c, &c.single_stack, root) {
 		return -1, false
 	}
 	found := -1
-	for len(stack) > 0 {
-		idx := pop(&stack)
+	for len(c.single_stack) > 0 {
+		idx := pop(&c.single_stack)
 		if idx == NO_EXPR {
 			continue
 		}
@@ -33,327 +29,22 @@ check_single_column :: proc(c: ^Compiler, root: Expr_Index) -> (int, bool) {
 			}
 			found = ci
 		case .Compare, .And, .Or:
-			if !c_push(c, &stack, e.lhs, e.rhs) { return -1, false }
+			if !c_push(c, &c.single_stack, e.lhs, e.rhs) { return -1, false }
 		case .Between:
-			if !c_push(c, &stack, e.lhs, e.rhs, e.hi) { return -1, false }
-		case .In_List, .Is_Null, .Like, .Not:
-			if !c_push(c, &stack, e.lhs) { return -1, false }
+			if !c_push(c, &c.single_stack, e.lhs, e.rhs, e.hi) { return -1, false }
+		case .In_List, .Is_Null, .Is_Bool, .Like, .Not:
+			if !c_push(c, &c.single_stack, e.lhs) { return -1, false }
 		}
 	}
 	return found, found >= 0
 }
 
-@(private = "file")
+@(private)
 mark_uncompiled :: proc(c: ^Compiler, e: Expr, msg: string) {
 	c.uncompiled += 1
 	if c.opts.strict_checks && c.err.kind == .None {
 		c.err = make_error(.Bad_Check, msg, c.allocator, c.parsed.src, e.offset, c.tbl.name)
 	}
-}
-
-@(private)
-apply_column_check :: proc(c: ^Compiler, col_idx: int, node_idx: rules.Node_Index, root: Expr_Index, extras: ^[dynamic]rules.Node_Index) {
-	work := make([dynamic]Expr_Index, c.scratch)
-	conjuncts := make([dynamic]Expr_Index, c.scratch)
-	flatten_and(c, root, &work, &conjuncts)
-	non_null_k := c.col_non_null_k[col_idx]
-
-	for idx in conjuncts {
-		if c_failed(c) {
-			return
-		}
-		not_null := c.col_not_null[col_idx]
-		if try_fold_direct_col_pred(c, col_idx, node_idx, idx, not_null) || c_failed(c) {
-			continue
-		}
-		sub, compiled, null_eval := compile_bool_expr(c, idx, col_idx, non_null_k)
-		if c_failed(c) || !compiled || sub == rules.NONE {
-			continue
-		}
-		if !not_null && null_eval != .False {
-			wok: bool
-			sub, wok = wrap_allow_null(c, sub)
-			if !wok {
-				return
-			}
-		}
-		_ = c_push(c, extras, sub)
-	}
-}
-
-@(private = "file")
-set_const_or_nullable_enum :: proc(c: ^Compiler, n: ^rules.Node, val: rules.Value, not_null: bool) -> bool {
-	if n.has_enum || n.const_of != nil {
-		return false
-	}
-	if not_null {
-		n.const_of = val
-		return true
-	}
-	vals, verr := make([]rules.Value, 2, c.allocator)
-	if verr != nil {
-		c.oom = true
-		return true
-	}
-	vals[0], vals[1] = val, rules.Null{}
-	n.enum_of = vals
-	n.has_enum = true
-	return true
-}
-
-// Folds `edge` into `n`, or reports that it could not, so the check compiles as its own node.
-@(private = "file")
-merge_num_edge :: proc(c: ^Compiler, n: ^rules.Node, edge: rules.Rules) -> bool {
-	if c.oom {
-		return true
-	}
-	merged_r, refused := rules.merged(n, edge)
-	if refused != "" {
-		return false
-	}
-	n.rules = merged_r
-	return true
-}
-
-@(private = "file")
-try_fold_direct_col_pred :: proc(c: ^Compiler, col_idx: int, node_idx: rules.Node_Index, idx: Expr_Index, not_null: bool) -> bool {
-	e := c.parsed.exprs[idx]
-	n := &c.d.nodes[node_idx]
-	col_name := c.tbl.columns[col_idx].name
-
-	#partial switch e.kind {
-	case .Unsupported:
-		mark_uncompiled(c, e, "unsupported expression in CHECK constraint")
-		return true
-
-	case .Is_Null:
-		lhs := c.parsed.exprs[e.lhs]
-		if lhs.kind != .Ident || !expr_matches_col(c, lhs, col_name) {
-			return false
-		}
-		if e.negated {
-			n.kinds -= {.Null}
-			c.col_not_null[col_idx] = true
-			if n.has_enum {
-				strip_null_from_enum(n, c.allocator, &c.oom)
-			}
-		} else {
-			n.kinds = {.Null}
-		}
-		return true
-
-	case .Compare:
-		return try_fold_compare(c, col_idx, n, e, not_null)
-
-	case .Between:
-		return !e.negated && try_fold_between(c, col_idx, n, e)
-
-	case .In_List:
-		// `x IN (..., NULL)` is true or unknown, so a check of it alone always passes.
-		if e.null_listed && !e.negated {
-			return true
-		}
-		if e.negated || n.has_enum || n.const_of != nil {
-			return false
-		}
-		lhs := c.parsed.exprs[e.lhs]
-		if lhs.kind != .Ident || !expr_matches_col(c, lhs, col_name) {
-			return false
-		}
-		vals, vok := make_literal_values(c, e.literals, !not_null)
-		if !vok {
-			return true
-		}
-		n.enum_of = vals
-		n.has_enum = true
-		return true
-
-	case .Like:
-		if e.negated || n.rules.pattern != "" {
-			return false
-		}
-		lhs := c.parsed.exprs[e.lhs]
-		if lhs.kind != .Ident || !expr_matches_col(c, lhs, col_name) {
-			return false
-		}
-		pat := like_to_ecma(c, e.pattern, e.escape)
-		if !c.oom {
-			n.rules.pattern = pat
-		}
-		return true
-	}
-	return false
-}
-
-@(private = "file")
-make_literal_values :: proc(c: ^Compiler, lits: []Literal, add_null: bool) -> ([]rules.Value, bool) {
-	extra := 1 if add_null else 0
-	vals, verr := make([]rules.Value, len(lits) + extra, c.allocator)
-	if verr != nil {
-		c.oom = true
-		return nil, false
-	}
-	for lit, i in lits {
-		v, vok := literal_to_value(c, lit)
-		if !vok {
-			delete(vals, c.allocator)
-			return nil, false
-		}
-		vals[i] = v
-	}
-	if add_null {
-		vals[len(lits)] = rules.Null{}
-	}
-	return vals, true
-}
-
-@(private = "file")
-strip_null_from_enum :: proc(n: ^rules.Node, allocator: runtime.Allocator, oom: ^bool) {
-	kept := 0
-	for v in n.enum_of {
-		if _, is_null := v.(rules.Null); !is_null {
-			kept += 1
-		}
-	}
-	if kept == len(n.enum_of) {
-		return
-	}
-	fresh, err := make([]rules.Value, kept, allocator)
-	if err != nil {
-		oom^ = true
-		return
-	}
-	j := 0
-	for v in n.enum_of {
-		if _, is_null := v.(rules.Null); !is_null {
-			fresh[j] = v
-			j += 1
-		}
-	}
-	delete(n.enum_of, allocator)
-	n.enum_of = fresh
-}
-
-@(private = "file")
-flip_cmp :: proc "contextless" (op: Cmp_Op) -> Cmp_Op {
-	switch op {
-	case .Eq:  return .Eq
-	case .Neq: return .Neq
-	case .Lt:  return .Gt
-	case .Lte: return .Gte
-	case .Gt:  return .Lt
-	case .Gte: return .Lte
-	}
-	return op
-}
-
-@(private = "file")
-normalize_compare :: proc(c: ^Compiler, col_idx: int, e: Expr) -> (Expr, Cmp_Op, Literal, bool) {
-	lhs, rhs := c.parsed.exprs[e.lhs], c.parsed.exprs[e.rhs]
-	col_name := c.tbl.columns[col_idx].name
-	if (lhs.kind == .Ident || lhs.kind == .Length_Call) && expr_matches_col(c, lhs, col_name) && rhs.kind == .Literal {
-		return lhs, e.cmp, rhs.lit, true
-	}
-	if (rhs.kind == .Ident || rhs.kind == .Length_Call) && expr_matches_col(c, rhs, col_name) && lhs.kind == .Literal {
-		return rhs, flip_cmp(e.cmp), lhs.lit, true
-	}
-	return {}, .Eq, {}, false
-}
-
-@(private = "file")
-try_fold_compare :: proc(c: ^Compiler, col_idx: int, n: ^rules.Node, e: Expr, not_null: bool) -> bool {
-	target, op, lit, ok := normalize_compare(c, col_idx, e)
-	if !ok {
-		return false
-	}
-	if target.kind == .Length_Call {
-		return lit.kind == .Integer && apply_length_cmp(&n.rules, op, lit.int_val)
-	}
-	switch lit.kind {
-	case .Integer, .Decimal:
-		if n.kinds & {.Integer, .Number} == {} {
-			return false
-		}
-		#partial switch op {
-		case .Gte, .Gt: return merge_num_edge(c, n, {minimum = c_keep(c, lit.text), exclusive_minimum = op == .Gt})
-		case .Lte, .Lt: return merge_num_edge(c, n, {maximum = c_keep(c, lit.text), exclusive_maximum = op == .Lt})
-		case .Eq:
-			if n.has_enum || n.const_of != nil { return false }
-			v, vok := literal_to_value(c, lit)
-			return !vok || set_const_or_nullable_enum(c, n, v, not_null)
-		}
-	case .String:
-		if op == .Eq {
-			if n.has_enum || n.const_of != nil { return false }
-			v, vok := literal_to_value(c, lit)
-			return !vok || set_const_or_nullable_enum(c, n, v, not_null)
-		}
-		if op == .Neq && lit.text == "" {
-			n.rules.min_length = max(n.rules.min_length, 1)
-			return true
-		}
-	case .Bool:
-		if op == .Eq || op == .Neq {
-			return set_const_or_nullable_enum(c, n, rules.Value(lit.bool_val if op == .Eq else !lit.bool_val), not_null)
-		}
-	case .Null:
-	}
-	return false
-}
-
-@(private = "file")
-apply_length_cmp :: proc "contextless" (r: ^rules.Rules, op: Cmp_Op, val: i64) -> bool {
-	tighten :: proc "contextless" (slot: ^Maybe(u64), limit: u64) {
-		if cur, has := slot^.(u64); has {
-			slot^ = min(cur, limit)
-		} else {
-			slot^ = limit
-		}
-	}
-	switch op {
-	case .Gte:
-		if val > 0 { r.min_length = max(r.min_length, u64(val)) }
-		return true
-	case .Gt:
-		if val >= 0 { r.min_length = max(r.min_length, u64(val) + 1) }
-		return true
-	case .Lte:
-		if val < 0 { return false }
-		tighten(&r.max_length, u64(val))
-		return true
-	case .Lt:
-		if val <= 0 { return false }
-		tighten(&r.max_length, u64(val - 1))
-		return true
-	case .Eq:
-		if val < 0 { return false }
-		r.min_length = max(r.min_length, u64(val))
-		tighten(&r.max_length, u64(val))
-		return true
-	case .Neq:
-		if val == 0 {
-			r.min_length = max(r.min_length, 1)
-			return true
-		}
-	}
-	return false
-}
-
-@(private = "file")
-try_fold_between :: proc(c: ^Compiler, col_idx: int, n: ^rules.Node, e: Expr) -> bool {
-	lhs, lo, hi := c.parsed.exprs[e.lhs], c.parsed.exprs[e.rhs], c.parsed.exprs[e.hi]
-	col_name := c.tbl.columns[col_idx].name
-	if lo.kind != .Literal || hi.kind != .Literal || !expr_matches_col(c, lhs, col_name) {
-		return false
-	}
-	if lhs.kind == .Length_Call && lo.lit.kind == .Integer && hi.lit.kind == .Integer && hi.lit.int_val >= 0 {
-		_ = apply_length_cmp(&n.rules, .Gte, lo.lit.int_val)
-		return apply_length_cmp(&n.rules, .Lte, hi.lit.int_val)
-	}
-	if lhs.kind == .Ident && n.kinds & {.Integer, .Number} != {} && (lo.lit.kind == .Integer || lo.lit.kind == .Decimal) && (hi.lit.kind == .Integer || hi.lit.kind == .Decimal) {
-		return merge_num_edge(c, n, {minimum = c_keep(c, lo.lit.text), maximum = c_keep(c, hi.lit.text)})
-	}
-	return false
 }
 
 @(private)
@@ -364,7 +55,7 @@ is_pure_null :: proc "contextless" (n: ^rules.Node) -> bool {
 	return n.kinds == {.Null} && is_bare_node(n) && len(n.all_of) == 0 && len(n.any_of) == 0 && n.not == nil
 }
 
-@(private = "file")
+@(private)
 wrap_allow_null :: proc(c: ^Compiler, raw_node: rules.Node_Index) -> (rules.Node_Index, bool) {
 	rn := &c.d.nodes[raw_node]
 	if is_pure_null(rn) {
@@ -389,8 +80,9 @@ wrap_allow_null :: proc(c: ^Compiler, raw_node: rules.Node_Index) -> (rules.Node
 	}
 	rn = &c.d.nodes[raw_node]
 	if is_pure_any_of(rn) {
-		arms, aerr := make([]rules.Node_Index, len(rn.any_of) + 1, c.allocator)
-		if aerr != nil {
+		want := len(rn.any_of) + 1
+		arms, aerr := make([]rules.Node_Index, want, c.allocator)
+		if aerr != nil || len(arms) < want {
 			c.oom = true
 			return rules.NONE, false
 		}
@@ -401,7 +93,7 @@ wrap_allow_null :: proc(c: ^Compiler, raw_node: rules.Node_Index) -> (rules.Node
 		return raw_node, true
 	}
 	arms, aerr := make([]rules.Node_Index, 2, c.allocator)
-	if aerr != nil {
+	if aerr != nil || len(arms) < 2 {
 		c.oom = true
 		return rules.NONE, false
 	}
@@ -410,14 +102,14 @@ wrap_allow_null :: proc(c: ^Compiler, raw_node: rules.Node_Index) -> (rules.Node
 	return wrap, !c.oom
 }
 
-@(private = "file")
+@(private)
 Eval_Frame :: struct {
 	expr:        Expr_Index,
 	visited:     bool,
 	strict_true: bool,
 }
 
-@(private = "file")
+@(private)
 Eval_Result :: struct {
 	node:      rules.Node_Index,
 	ok:        bool,
@@ -434,42 +126,42 @@ compile_bool_expr :: proc(
 	non_null_k: rules.Kinds,
 ) -> (rules.Node_Index, bool, Null_Eval) {
 	is_table := col_idx < 0
-	stack := make([dynamic]Eval_Frame, c.scratch)
-	results := make([dynamic]Eval_Result, c.scratch)
-	if !c_push(c, &stack, Eval_Frame{expr = root}) {
+	clear(&c.eval_stack)
+	clear(&c.eval_results)
+	if !c_push(c, &c.eval_stack, Eval_Frame{expr = root}) {
 		return rules.NONE, false, .Unknown
 	}
 
-	for len(stack) > 0 && !c_failed(c) {
-		fr := pop(&stack)
+	for len(c.eval_stack) > 0 && !c_failed(c) {
+		fr := pop(&c.eval_stack)
 		if fr.expr == NO_EXPR {
-			_ = c_push(c, &results, Eval_Result{node = rules.NONE, null_eval = .Unknown})
+			_ = c_push(c, &c.eval_results, Eval_Result{node = rules.NONE, null_eval = .Unknown})
 			continue
 		}
 		e := c.parsed.exprs[fr.expr]
 		if !fr.visited && (e.kind == .And || e.kind == .Or || e.kind == .Not) {
-			_ = c_push(c, &stack, Eval_Frame{expr = fr.expr, visited = true, strict_true = fr.strict_true})
+			_ = c_push(c, &c.eval_stack, Eval_Frame{expr = fr.expr, visited = true, strict_true = fr.strict_true})
 			if e.kind == .Not {
-				_ = c_push(c, &stack, Eval_Frame{expr = e.lhs, strict_true = !fr.strict_true})
+				_ = c_push(c, &c.eval_stack, Eval_Frame{expr = e.lhs, strict_true = !fr.strict_true})
 			} else {
-				_ = c_push(c, &stack, Eval_Frame{expr = e.rhs, strict_true = fr.strict_true}, Eval_Frame{expr = e.lhs, strict_true = fr.strict_true})
+				_ = c_push(c, &c.eval_stack, Eval_Frame{expr = e.rhs, strict_true = fr.strict_true}, Eval_Frame{expr = e.lhs, strict_true = fr.strict_true})
 			}
 			continue
 		}
 
 		#partial switch e.kind {
 		case .Not:
-			child := pop(&results)
+			child := pop(&c.eval_results)
 			ne: Null_Eval = .True if child.null_eval == .False else (.False if child.null_eval == .True else .Unknown)
 			if !child.ok || child.node == rules.NONE {
-				_ = c_push(c, &results, Eval_Result{node = rules.NONE, null_eval = ne})
+				_ = c_push(c, &c.eval_results, Eval_Result{node = rules.NONE, null_eval = ne})
 			} else {
 				nid := c_not(c, child.node, {.Object} if is_table else rules.EVERY_KIND)
-				_ = c_push(c, &results, Eval_Result{node = nid, ok = !c.oom, null_eval = ne})
+				_ = c_push(c, &c.eval_results, Eval_Result{node = nid, ok = !c.oom, null_eval = ne})
 			}
 
 		case .And, .Or:
-			r_res, l_res := pop(&results), pop(&results)
+			r_res, l_res := pop(&c.eval_results), pop(&c.eval_results)
 			ne: Null_Eval = .Unknown
 			if e.kind == .And {
 				if l_res.null_eval == .False || r_res.null_eval == .False { ne = .False } else if l_res.null_eval == .True && r_res.null_eval == .True { ne = .True }
@@ -477,27 +169,27 @@ compile_bool_expr :: proc(
 				if l_res.null_eval == .True || r_res.null_eval == .True { ne = .True } else if l_res.null_eval == .False && r_res.null_eval == .False { ne = .False }
 			}
 			if !l_res.ok || !r_res.ok {
-				_ = c_push(c, &results, Eval_Result{node = rules.NONE, null_eval = ne})
+				_ = c_push(c, &c.eval_results, Eval_Result{node = rules.NONE, null_eval = ne})
 			} else {
 				nid := combine_logic(c, l_res.node, r_res.node, e.kind == .And)
-				_ = c_push(c, &results, Eval_Result{node = nid, ok = !c.oom, null_eval = ne})
+				_ = c_push(c, &c.eval_results, Eval_Result{node = nid, ok = !c.oom, null_eval = ne})
 			}
 
 		case:
 			if !is_table {
 				atom, aok, ane := compile_col_atom(c, col_idx, e, non_null_k, fr.expr == root)
-				_ = c_push(c, &results, Eval_Result{node = atom, ok = aok, null_eval = ane})
+				_ = c_push(c, &c.eval_results, Eval_Result{node = atom, ok = aok, null_eval = ane})
 			} else {
 				res := compile_table_leaf(c, fr.expr, e, fr.strict_true, fr.expr == root)
-				_ = c_push(c, &results, res)
+				_ = c_push(c, &c.eval_results, res)
 			}
 		}
 	}
 
-	if c_failed(c) || len(results) == 0 {
+	if c_failed(c) || len(c.eval_results) == 0 {
 		return rules.NONE, false, .Unknown
 	}
-	res := results[len(results) - 1]
+	res := c.eval_results[len(c.eval_results) - 1]
 	return res.node, res.ok, res.null_eval
 }
 
@@ -512,8 +204,9 @@ compile_table_leaf :: proc(c: ^Compiler, expr_idx: Expr_Index, e: Expr, strict_t
 	if !pok || col_pred == rules.NONE {
 		return {node = rules.NONE}
 	}
-	// An absent column the database fills in is no absent value.
-	req := atom_ne != .True && !(c.default_optional && c.tbl.columns[ci].has_default)
+	// An absent column the database fills in is no absent value in positive context;
+	// under `NOT` (`strict_true`), require presence so an omitted defaulted column is not falsely rejected.
+	req := atom_ne != .True && (strict_true || !(c.default_optional && c.tbl.columns[ci].has_default))
 	if atom_ne == .Unknown && !c.col_not_null[ci] {
 		if !strict_true {
 			req = false
@@ -531,7 +224,7 @@ compile_table_leaf :: proc(c: ^Compiler, expr_idx: Expr_Index, e: Expr, strict_t
 		}
 	}
 	mems, merr := make([]rules.Member, 1, c.allocator)
-	if merr != nil {
+	if merr != nil || len(mems) < 1 {
 		c.oom = true
 		return {node = rules.NONE}
 	}
@@ -560,6 +253,18 @@ compile_col_atom :: proc(c: ^Compiler, col_idx: int, e: Expr, non_null_k: rules.
 		}
 		k := rules.EVERY_KIND - {.Null} if e.negated else rules.Kinds{.Null}
 		return c_scalar(c, rules.Node{kinds = k}), !c.oom, .False if e.negated else .True
+
+	case .Is_Bool:
+		lhs := c.parsed.exprs[e.lhs]
+		if lhs.kind != .Ident || !expr_matches_col(c, lhs, col_name) || .Bool not_in non_null_k {
+			mark_uncompiled(c, e, "unsupported IS TRUE/FALSE target in CHECK")
+			return rules.NONE, false, .Unknown
+		}
+		inner := c_scalar(c, rules.Node{kinds = {.Bool}, const_of = rules.Value(e.lit.bool_val)})
+		if !e.negated {
+			return inner, !c.oom, .False
+		}
+		return c_not(c, inner), !c.oom, .True
 
 	case .Ident:
 		if expr_matches_col(c, e, col_name) && .Bool in non_null_k {
@@ -688,8 +393,9 @@ combine_logic :: proc(c: ^Compiler, a, b: rules.Node_Index, is_all: bool) -> rul
 	b_flat := is_pure_all_of(nb) if is_all else is_pure_any_of(nb)
 	a_list := na.all_of if is_all else na.any_of
 	b_list := nb.all_of if is_all else nb.any_of
-	list, err := make([]rules.Node_Index, (len(a_list) if a_flat else 1) + (len(b_list) if b_flat else 1), c.allocator)
-	if err != nil {
+	want := (len(a_list) if a_flat else 1) + (len(b_list) if b_flat else 1)
+	list, err := make([]rules.Node_Index, want, c.allocator)
+	if err != nil || len(list) < want {
 		c.oom = true
 		return rules.NONE
 	}
@@ -738,7 +444,8 @@ can_inline_single_all_of :: proc "contextless" (dst, src: ^rules.Node) -> bool {
 @(private)
 inline_into :: proc(dst, src: ^rules.Node, allocator: runtime.Allocator, oom: ^bool) {
 	if len(src.any_of) > 0 {
-		if cl, err := slice.clone(src.any_of, allocator); err != nil {
+		if cl, err := slice.clone(src.any_of, allocator); err != nil || len(cl) < len(src.any_of) {
+			delete(cl, allocator)
 			oom^ = true
 		} else {
 			dst.any_of = cl
@@ -748,7 +455,7 @@ inline_into :: proc(dst, src: ^rules.Node, allocator: runtime.Allocator, oom: ^b
 	}
 }
 
-@(private = "file")
+@(private)
 like_to_ecma :: proc(c: ^Compiler, pat: string, esc: u8) -> string {
 	buf := make([dynamic]u8, 0, len(pat) * 2 + 2, c.scratch)
 	push_esc :: proc(c: ^Compiler, buf: ^[dynamic]u8, ch: u8) {

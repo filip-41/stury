@@ -13,6 +13,8 @@ package model
 import "base:runtime"
 import "core:mem"
 import "core:reflect"
+import "core:sort"
+import "core:strconv"
 import "core:strings"
 import "stury:lib/ops/typed"
 
@@ -325,4 +327,107 @@ free_value :: proc(v: rawptr, ti: ^runtime.Type_Info, a: runtime.Allocator) { if
 rebind_allocators :: proc(v: rawptr, ti: ^runtime.Type_Info, from, to: runtime.Allocator) {
 	if v == nil || ti == nil || (from.procedure == to.procedure && from.data == to.data) { return }
 	_, _ = values(.Rebind, v, v, ti, from, context.allocator, to)
+}
+
+// ---------------------------------------------------------------------------
+// Shared RTTI scalar/container readers and sorted map entry collector
+// ---------------------------------------------------------------------------
+
+@(private)
+list_span :: proc "contextless" (tn: ^Type_Node, ptr: rawptr) -> (uintptr, int) {
+	#partial switch tn.kind {
+	case .Slice:      rs := (^runtime.Raw_Slice)(ptr); return uintptr(rs.data), rs.len
+	case .Dynamic:    rd := (^runtime.Raw_Dynamic_Array)(ptr); return uintptr(rd.data), rd.len
+	case .Array:      return uintptr(ptr), tn.count
+	case .Fixed_List: return uintptr(ptr), (^int)(uintptr(ptr) + tn.len_offset)^
+	}
+	return 0, 0
+}
+
+@(private)
+read_u64_size :: proc "contextless" (ptr: rawptr, size: int) -> u64 {
+	switch size {
+	case 1: return u64((^u8)(ptr)^)
+	case 2: return u64((^u16)(ptr)^)
+	case 4: return u64((^u32)(ptr)^)
+	case 8: return (^u64)(ptr)^
+	}
+	return 0
+}
+
+@(private)
+read_i64_size :: proc "contextless" (ptr: rawptr, size: int) -> i64 {
+	switch size {
+	case 1: return i64((^i8)(ptr)^)
+	case 2: return i64((^i16)(ptr)^)
+	case 4: return i64((^i32)(ptr)^)
+	case 8: return (^i64)(ptr)^
+	}
+	return 0
+}
+
+// The integer readers take the width from the distance to the first kind of their run.
+#assert(int(Type_Kind.I16) == int(Type_Kind.I8) + 1 && int(Type_Kind.I32) == int(Type_Kind.I8) + 2 && int(Type_Kind.I64) == int(Type_Kind.I8) + 3)
+#assert(int(Type_Kind.U16) == int(Type_Kind.U8) + 1 && int(Type_Kind.U32) == int(Type_Kind.U8) + 2 && int(Type_Kind.U64) == int(Type_Kind.U8) + 3)
+
+@(private)
+read_wide_bool :: proc "contextless" (ptr: rawptr, size: int) -> bool { return read_u64_size(ptr, size) != 0 }
+@(private)
+read_signed_int :: proc "contextless" (ptr: rawptr, kind: Type_Kind) -> i64 { return read_i64_size(ptr, 1 << uint(int(kind) - int(Type_Kind.I8))) }
+@(private)
+read_unsigned_int :: proc "contextless" (ptr: rawptr, kind: Type_Kind) -> u64 { return read_u64_size(ptr, 1 << uint(int(kind) - int(Type_Kind.U8))) }
+@(private)
+read_enum_value :: proc(ptr: rawptr, size: int, ei: ^runtime.Type_Info_Enum) -> i64 {
+	iv, _ := runtime.type_info_base(ei.base).variant.(^runtime.Type_Info_Integer)
+	return read_i64_size(ptr, size) if iv.signed else i64(read_u64_size(ptr, size))
+}
+@(private)
+read_union_tag :: proc "contextless" (ptr: rawptr, offset: uintptr, size: int) -> i64 { return i64(read_u64_size(rawptr(uintptr(ptr) + offset), size)) }
+
+@(private)
+Sorted_Map_Entry :: struct { key_text: string, val_ptr: rawptr }
+
+// Entries sort by their key text, so integer keys come in text order (10 before 9).
+// Enum keys respect registered `Enum_Info` renames and `by_number` spelling from `plan`.
+@(private)
+collect_sorted_map_entries :: proc(plan: ^Type_Plan, map_tn: ^Type_Node, map_ptr: rawptr, scratch: runtime.Allocator) -> (res: []Sorted_Map_Entry, err: runtime.Allocator_Error) {
+	rm := (^runtime.Raw_Map)(map_ptr)
+	if rm.len == 0 { return nil, nil }
+	out := make([dynamic]Sorted_Map_Entry, 0, rm.len, scratch) or_return
+	key_tn := &plan.nodes[map_tn.key_node] if (plan != nil && map_tn.key_node >= 0) else nil
+	enum_info := &plan.enums[key_tn.enum_idx] if (key_tn != nil && key_tn.kind == .Enum && key_tn.enum_idx >= 0) else nil
+	it := 0
+	for k, val in reflect.iterate_map(any{map_ptr, map_tn.ti.id}, &it) {
+		append(&out, Sorted_Map_Entry{format_map_key(k, enum_info, scratch) or_return, val.data}) or_return
+	}
+	sort.quick_sort_proc(out[:], proc(a, b: Sorted_Map_Entry) -> int { return strings.compare(a.key_text, b.key_text) })
+	return out[:], nil
+}
+
+@(private = "file")
+format_map_key :: proc(k: any, ei: ^Enum_Info, scratch: runtime.Allocator) -> (string, runtime.Allocator_Error) {
+	base := runtime.type_info_base(type_info_of(k.id))
+	#partial switch v in base.variant {
+	case ^runtime.Type_Info_String:
+		if v.is_cstring { cs := (^cstring)(k.data)^; return string(cs) if cs != nil else "", nil }
+		return (^string)(k.data)^, nil
+	case ^runtime.Type_Info_Integer:
+		buf: [32]u8 = ---
+		if v.signed { iv, _ := reflect.as_i64(k); return strings.clone(strconv.write_int(buf[:], iv, 10), scratch) }
+		uv, _ := reflect.as_u64(k); return strings.clone(strconv.write_uint(buf[:], uv, 10), scratch)
+	case ^runtime.Type_Info_Enum:
+		ev := read_enum_value(k.data, base.size, v)
+		if ei != nil {
+			if ei.by_name {
+				for val, i in ei.values { if val == ev { return ei.names[i], nil } }
+			}
+			buf: [32]u8 = ---
+			if ei.is_unsigned { return strings.clone(strconv.write_uint(buf[:], u64(ev), 10), scratch) }
+			return strings.clone(strconv.write_int(buf[:], ev, 10), scratch)
+		}
+		for val, i in v.values { if i64(val) == ev { return v.names[i], nil } }
+		buf: [32]u8 = ---
+		return strings.clone(strconv.write_int(buf[:], ev, 10), scratch)
+	}
+	return "", nil
 }

@@ -18,7 +18,7 @@ Draft :: enum u8 {
 }
 
 // The vocabularies whose keywords a dialect has. A draft before 2019-09 has them all.
-@(private)
+@(private = "file")
 Vocab :: enum u8 {
 	Core,
 	Applicator,
@@ -46,12 +46,12 @@ Vocabulary :: struct {
 
 @(private)
 VOCAB_URI_2019 :: "https://json-schema.org/draft/2019-09/vocab/"
-@(private)
+@(private = "file")
 VOCAB_URI_2020 :: "https://json-schema.org/draft/2020-12/vocab/"
 
 // The standard vocabularies, under the URI prefix of their draft. Meta-data has only the keywords the reader keeps, and
 // content none. In 2019-09 the applicator vocabulary holds the unevaluated keywords.
-@(private, rodata)
+@(private = "file", rodata)
 VOCABS_2019 := [?]Vocabulary {
 	{"core", {.Core}},
 	{"applicator", {.Applicator, .Unevaluated}},
@@ -61,7 +61,7 @@ VOCABS_2019 := [?]Vocabulary {
 	{"content", {}},
 }
 
-@(private, rodata)
+@(private = "file", rodata)
 VOCABS_2020 := [?]Vocabulary {
 	{"core", {.Core}},
 	{"applicator", {.Applicator}},
@@ -181,7 +181,7 @@ Keyword :: enum u8 {
 
 // A keyword of the drafts from `first` to `last`, and the vocabulary it belongs to. A keyword in a draft that has no
 // row for it is an unknown keyword, which is an annotation.
-@(private)
+@(private = "file")
 Row :: struct {
 	name:        string,
 	vocab:       Vocab,
@@ -257,7 +257,7 @@ KEYWORDS := [Keyword]Row {
 }
 
 // Open-addressed table of keywords hashed by the length, first, last and middle bytes.
-@(private, rodata)
+@(private = "file", rodata)
 KEYWORD_SLOTS := [128]Keyword {
 	0 = .Unevaluated_Properties,
 	1 = .Contains,

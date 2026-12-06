@@ -38,6 +38,7 @@ write_basic_report :: proc(
 	if len(entries) > 0 {
 		tw_key(&w, "errors")
 		tw_open_array(&w)
+		msg_buf: [256]u8 = ---
 		for e in entries {
 			tw_open_object(&w)
 			tw_key(&w, "valid"); tw_bool(&w, false)
@@ -54,9 +55,9 @@ write_basic_report :: proc(
 			delete(owned_base, allocator)
 			delete(owned_steps, allocator)
 			tw_key(&w, "instanceLocation"); tw_string(&w, e.instance_location)
-			if msg, err := error_message(e, allocator); err == nil {
+			if msg, owned_msg, err := error_message_buf(e, msg_buf[:], allocator); err == nil {
 				tw_key(&w, "error"); tw_string(&w, msg)
-				delete(msg, allocator)
+				if owned_msg { delete(msg, allocator) }
 			} else {
 				tw_fail(&w, err)
 			}
@@ -109,33 +110,72 @@ MESSAGES := [check.Error_Kind]Message {
 	.Unsupported       = {"unsupported schema feature", "", .None},
 }
 
-// The message of `e`, owned by the caller.
-@(require_results)
-error_message :: proc(e: check.Check_Error, allocator := context.allocator) -> (string, runtime.Allocator_Error) {
+@(private = "file", require_results)
+clone_nonempty :: #force_inline proc(s: string, allocator: runtime.Allocator) -> (string, runtime.Allocator_Error) {
+	out, err := strings.clone(s, allocator)
+	if err != nil || (len(s) > 0 && len(out) < len(s)) { return "", .Out_Of_Memory }
+	return out, nil
+}
+
+@(private = "file", require_results)
+error_message_parts :: proc "contextless" (e: check.Check_Error) -> (prefix, detail: string, quoted: bool) {
 	if e.kind == .Not_Allowed && e.keyword == "false" {
 		if len(e.keyword_path) > 0 {
 			if last, ok := e.keyword_path[len(e.keyword_path) - 1].(tape.Name); ok {
 				switch string(last) {
-				case "additionalProperties":     return strings.clone("additional property not allowed", allocator)
-				case "items", "additionalItems": return strings.clone("item not allowed", allocator)
-				case "unevaluatedProperties":    return strings.clone("unevaluated property not allowed", allocator)
-				case "unevaluatedItems":         return strings.clone("unevaluated item not allowed", allocator)
+				case "additionalProperties":     return "additional property not allowed", "", false
+				case "items", "additionalItems": return "item not allowed", "", false
+				case "unevaluatedProperties":    return "unevaluated property not allowed", "", false
+				case "unevaluatedItems":         return "unevaluated item not allowed", "", false
 				}
 			}
 		}
-		return strings.clone("false schema", allocator)
+		return "false schema", "", false
 	}
 	m := MESSAGES[e.kind]
-	detail: string
 	switch m.detail {
 	case .None:
 	case .Expected, .Quoted_Expected: detail = e.expected
 	case .Keyword:                    detail = e.keyword
 	}
 	if detail == "" { detail = m.fallback }
-	if detail == "" { return strings.clone(m.prefix, allocator) }
-	if m.detail == .Quoted_Expected { return strings.concatenate({m.prefix, " \"", detail, "\""}, allocator) }
-	return strings.concatenate({m.prefix, detail}, allocator)
+	return m.prefix, detail, detail != "" && m.detail == .Quoted_Expected
+}
+
+@(private = "file", require_results)
+error_message_buf :: proc(e: check.Check_Error, buf: []u8, allocator: runtime.Allocator) -> (string, bool, runtime.Allocator_Error) {
+	prefix, detail, quoted := error_message_parts(e)
+	if detail == "" { return prefix, false, nil }
+	need := len(prefix) + len(detail) + (3 if quoted else 0)
+	if need <= len(buf) {
+		n := copy(buf, prefix)
+		if quoted {
+			n += copy(buf[n:], " \"")
+			n += copy(buf[n:], detail)
+			buf[n] = '"'
+			n += 1
+		} else {
+			n += copy(buf[n:], detail)
+		}
+		return string(buf[:n]), false, nil
+	}
+	msg, err := error_message(e, allocator)
+	return msg, err == nil, err
+}
+
+// The message of `e`, owned by the caller.
+@(require_results)
+error_message :: proc(e: check.Check_Error, allocator := context.allocator) -> (string, runtime.Allocator_Error) {
+	prefix, detail, quoted := error_message_parts(e)
+	if detail == "" { return clone_nonempty(prefix, allocator) }
+	if quoted {
+		out, err := strings.concatenate({prefix, " \"", detail, "\""}, allocator)
+		if err != nil || len(out) == 0 { return "", .Out_Of_Memory }
+		return out, nil
+	}
+	out, err := strings.concatenate({prefix, detail}, allocator)
+	if err != nil || len(out) == 0 { return "", .Out_Of_Memory }
+	return out, nil
 }
 
 // The document, the fragment so far and the steps below it that `steps` is located by, or false when it has no absolute
@@ -240,7 +280,7 @@ absolute_base :: proc(uri: string, bases: []rules.Base, schema: ^tape.Document, 
 
 // The deepest base that `steps` runs through wins, so the order of `bases` does not matter: a base replaces the current
 // one only when it consumes more of `steps`.
-@(private)
+@(private = "file")
 base_of :: proc(uri: string, bases: []rules.Base, steps: []tape.Step) -> (base: string, rest: []tape.Step) {
 	base, rest = uri, steps
 	outer: for x in bases {
@@ -271,7 +311,7 @@ through_ref :: proc(steps: []tape.Step) -> bool {
 absolute_location :: proc(base, prefix: string, steps: []tape.Step, allocator: runtime.Allocator) -> (out: string, err: runtime.Allocator_Error) {
 	ptr := tape.pointer_of(steps, allocator) or_return
 	defer delete(ptr, allocator)
-	b := strings.builder_make(0, len(base) + 1 + len(ptr), allocator) or_return
+	b := strings.builder_make(0, len(base) + 1 + len(prefix) + len(ptr), allocator) or_return
 	hex_digits := "0123456789ABCDEF"
 	_, err = strings.write_string(&b, base)
 	if err == nil { _, err = strings.write_byte(&b, '#') }

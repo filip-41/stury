@@ -46,33 +46,34 @@ session_destroy :: proc(s: ^Compile_Session) {
 }
 
 @(private)
-session_init_desc :: proc(s: ^Compile_Session, est_nodes: int) -> (d: rules.Description, err: Error) {
-	d = rules.description_init(s.out_alloc)
-	if est_nodes > 0 {
-		cap_n := min(est_nodes, 4096)
-		if s.budget_at != nil && s.budget_at.limit > 0 {
-			cap_n = min(cap_n, int(s.budget_at.limit / (2 * size_of(rules.Node))))
-		}
-		if cap_n > 0 {
-			if rerr := reserve(&d.nodes, cap_n); rerr != nil {
-				rules.description_destroy(&d)
-				if s.budget_at != nil && s.budget_at.refused {
-					return {}, make_error(.Budget_Exceeded, "memory budget exceeded", s.backing)
-				}
-				return {}, make_error(.No_Memory, "out of memory", s.backing)
-			}
-		}
+budget_max_depth :: proc "contextless" (budget: tape.Budget) -> int {
+	if budget.depth == 0 { return DEFAULT_MAX_DEPTH }
+	return int(min(u64(budget.depth), u64(max(int))))
+}
+
+@(private = "file")
+reserve_capped :: proc(s: ^Compile_Session, arr: ^[dynamic]$T, est, max_cap, budget_div: int) -> bool {
+	if est <= 0 { return true }
+	cap_n := min(est, max_cap)
+	if s.budget_at != nil && s.budget_at.limit > 0 {
+		lim_n := s.budget_at.limit / u64(budget_div * size_of(T))
+		if lim_n < u64(cap_n) { cap_n = int(lim_n) }
 	}
-	if s.budget_at != nil && s.budget_at.refused {
-		rules.description_destroy(&d)
-		return {}, make_error(.Budget_Exceeded, "memory budget exceeded", s.backing)
-	}
-	return d, {}
+	return cap_n <= 0 || reserve(arr, cap_n) == nil
 }
 
 @(private)
-session_finish_desc :: proc(s: ^Compile_Session, d: ^rules.Description) {
-	rules.description_set_allocator(d, s.backing)
+session_init_desc :: proc(s: ^Compile_Session, est_nodes: int, est_objects := 0) -> (d: rules.Description, err: Error) {
+	d = rules.description_init(s.out_alloc)
+	ok := reserve_capped(s, &d.nodes, est_nodes, 4096, 2) && reserve_capped(s, &d.objects, est_objects, 2048, 4)
+	if !ok || (s.budget_at != nil && s.budget_at.refused) {
+		rules.description_destroy(&d)
+		if s.budget_at != nil && s.budget_at.refused {
+			return {}, make_error(.Budget_Exceeded, "memory budget exceeded", s.backing)
+		}
+		return {}, make_error(.No_Memory, "out of memory", s.backing)
+	}
+	return d, {}
 }
 
 @(private)
@@ -113,16 +114,17 @@ db_init :: proc(
 	out_alloc, err_alloc, scratch: runtime.Allocator,
 	budget: tape.Budget,
 	mem_budget: ^hook.Memory_Budget,
+	intern_cap := 32,
 ) {
 	b^ = {
-		d           = d,
-		allocator   = out_alloc,
-		err_alloc   = err_alloc,
-		scratch     = scratch,
-		budget      = budget,
-		mem_budget  = mem_budget,
-		text_intern        = make(map[string]string, 32, scratch),
-		max_depth          = int(budget.depth) if budget.depth > 0 else DEFAULT_MAX_DEPTH,
+		d                  = d,
+		allocator          = out_alloc,
+		err_alloc          = err_alloc,
+		scratch            = scratch,
+		budget             = budget,
+		mem_budget         = mem_budget,
+		text_intern        = make(map[string]string, clamp(intern_cap, 32, 2048), scratch),
+		max_depth          = budget_max_depth(budget),
 		text_node          = rules.NONE,
 		closed_empty_attrs = -1,
 	}
@@ -221,7 +223,9 @@ db_push :: proc(b: ^Desc_Builder, arr: ^[dynamic]$T, vals: ..T) -> bool {
 @(private)
 db_keep :: proc(b: ^Desc_Builder, s: string) -> string {
 	if db_failed(b) || s == "" { return "" }
-	if existing, ok := b.text_intern[s]; ok { return existing }
+	key_ptr, val_ptr, just_inserted, merr := map_entry(&b.text_intern, s)
+	if merr != nil { db_note_alloc_fail(b); return "" }
+	if !just_inserted { return val_ptr^ }
 	kept: string
 	if len(s) > TEXT_SLAB_SIZE / 2 {
 		cp, err := strings.clone(s, b.allocator)
@@ -231,7 +235,9 @@ db_keep :: proc(b: ^Desc_Builder, s: string) -> string {
 	} else {
 		if b.text_used + len(s) > len(b.text_slab) {
 			slab_sz := TEXT_SLAB_SIZE
-			if b.budget.memory > 0 { slab_sz = min(TEXT_SLAB_SIZE, max(len(s), int(b.budget.memory / 4))) }
+			if b.budget.memory > 0 {
+				slab_sz = int(min(u64(TEXT_SLAB_SIZE), max(u64(len(s)), b.budget.memory / 4)))
+			}
 			slab, err := make([]u8, slab_sz, b.allocator)
 			if err != nil { db_note_alloc_fail(b); return "" }
 			if !db_push(b, &b.d.texts, string(slab)) { delete(slab, b.allocator); return "" }
@@ -242,7 +248,8 @@ db_keep :: proc(b: ^Desc_Builder, s: string) -> string {
 		b.text_used += len(s)
 		kept = string(dst)
 	}
-	if _, merr := map_insert(&b.text_intern, kept, kept); merr != nil { db_note_alloc_fail(b); return "" }
+	key_ptr^ = kept
+	val_ptr^ = kept
 	return kept
 }
 
@@ -250,8 +257,8 @@ db_keep :: proc(b: ^Desc_Builder, s: string) -> string {
 db_add_node :: proc(b: ^Desc_Builder, n: rules.Node) -> rules.Node_Index {
 	n := n
 	if db_failed(b) { rules.node_destroy_slices(&n, b.allocator); return rules.NONE }
-	max_n := int(b.budget.nodes) if b.budget.nodes > 0 else DEFAULT_MAX_NODES
-	if len(b.d.nodes) >= max_n {
+	max_n := u64(b.budget.nodes) if b.budget.nodes > 0 else u64(DEFAULT_MAX_NODES)
+	if u64(len(b.d.nodes)) >= max_n {
 		rules.node_destroy_slices(&n, b.allocator)
 		b.err = make_error(.Budget_Exceeded, "schema node budget exceeded", b.err_alloc)
 		return rules.NONE
@@ -448,29 +455,27 @@ populate_schema_meta :: proc(
 	meta^ = {}
 	mem.dynamic_arena_init(&meta.arena, allocator, allocator)
 	a := mem.dynamic_arena_allocator(&meta.arena)
-	clone_opt :: proc(s: string, a: runtime.Allocator) -> (string, bool) {
-		if s == "" { return "", true }
+	clone_opt :: proc(s: string, a: runtime.Allocator, ok: ^bool) -> string {
+		if !ok^ || s == "" { return "" }
 		cp, err := strings.clone(s, a)
-		return cp, err == nil
+		if err != nil { ok^ = false; return "" }
+		return cp
 	}
-	ok: bool
-	if meta.target_namespace, ok = clone_opt(target_ns, a); !ok { schema_meta_destroy(meta); return false }
-	if meta.root_element, ok = clone_opt(root_name, a); !ok { schema_meta_destroy(meta); return false }
+	ok := true
+	meta.target_namespace = clone_opt(target_ns, a, &ok)
+	meta.root_element = clone_opt(root_name, a, &ok)
+	if !ok { schema_meta_destroy(meta); return false }
 	if len(attrs) == 0 { return true }
 	out, aerr := make([]Attr_Meta, len(attrs), a)
 	if aerr != nil { schema_meta_destroy(meta); return false }
 	for m, i in attrs {
-		el_s, ok1 := clone_opt(m.element, a)
-		nm_s, ok2 := clone_opt(m.name, a)
-		ty_s, ok3 := clone_opt(m.type_name, a)
-		df_s, ok4 := clone_opt(m.default_val, a)
-		fx_s, ok5 := clone_opt(m.fixed_val, a)
-		if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 { schema_meta_destroy(meta); return false }
 		out[i] = {
-			element = el_s, name = nm_s, type_name = ty_s,
-			default_val = df_s, fixed_val = fx_s,
+			element = clone_opt(m.element, a, &ok), name = clone_opt(m.name, a, &ok),
+			type_name = clone_opt(m.type_name, a, &ok), default_val = clone_opt(m.default_val, a, &ok),
+			fixed_val = clone_opt(m.fixed_val, a, &ok),
 			use = m.use, has_default = m.has_default, has_fixed = m.has_fixed,
 		}
+		if !ok { schema_meta_destroy(meta); return false }
 	}
 	meta.attributes = out
 	return true

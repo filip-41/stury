@@ -11,14 +11,14 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
-@(private)
+@(private = "file")
 Record_Kind :: enum u8 {
 	End,
 	Checked,
 }
 
 // Hot per-record flags packed into `Record` so the hot streaming path rarely touches cold `Meta`/`Use`.
-@(private)
+@(private = "file")
 Record_Flag :: enum u8 {
 	Step,           // prefixItems record: moves cursor on to next element's record
 	Held,           // has `Use.applies` (non-trivial applicators/arms/unique/container-enum)
@@ -30,10 +30,10 @@ Record_Flag :: enum u8 {
 	Has_Additional, // object has `additionalProperties` or inline `patternProperties`
 }
 
-@(private)
+@(private = "file")
 Record_Flags :: bit_set[Record_Flag; u8]
 
-@(private)
+@(private = "file")
 Record_Fast_Flag :: enum u8 {
 	Pure_String,    // string check needs only `.String in leaf_kinds`
 	Pure_Number,    // number check needs only `.Number`/`.Integer` in `leaf_kinds`
@@ -45,11 +45,12 @@ Record_Fast_Flag :: enum u8 {
 	Has_Attrs,      // element validates XML `.Attribute` facts via `Plan.attr_blocks`
 }
 
-@(private)
+@(private = "file")
 Record_Fast_Flags :: bit_set[Record_Fast_Flag; u8]
 
 // One record in a compiled check plan. Exactly `hook.EXPECTED_STRIDE` (48) bytes so `.Expects` walks
 // match member keys in schema order directly against `expected` without calling the hook.
+@(private)
 Record :: struct {
 	using expected: hook.Expected_Key,
 	first:          ^Record,
@@ -205,7 +206,6 @@ compile :: proc(d: ^rules.Description, allocator := context.allocator) -> (p: Pl
 		leaf_index = make(map[string]i32, 16 + hint / 4, tables),
 		node_leaves = make(map[Node_Leaf]i32, max(32, hint / 2), tables),
 		leaf_key = make([dynamic]u8, tables),
-		slots = make([dynamic]u32, allocator),
 		arena = arena,
 		tables = tables,
 		blocks = make(map[Block_Key]i32, max(32, hint / 2), tables),
@@ -273,8 +273,7 @@ compile :: proc(d: ^rules.Description, allocator := context.allocator) -> (p: Pl
 		delete(b.meta)
 		delete(b.uses)
 		delete(b.leaves)
-		delete(b.slots)
-		p.records, p.meta, p.uses, p.leaves, p.slots = nil, nil, nil, nil, nil
+		p.records, p.meta, p.uses, p.leaves = nil, nil, nil, nil
 		plan_destroy(&p)
 		return {}, b.err
 	}
@@ -358,7 +357,6 @@ Builder :: struct {
 	leaf_index:   map[string]i32, // a leaf's `leaf_bytes` to its index in `leaves`, so equal leaves are kept once
 	leaf_key:     [dynamic]u8,
 	node_leaves:  map[Node_Leaf]i32, // the leaf a node judges, 0 for a trivial one
-	slots:        [dynamic]u32,
 	blocks:       map[Block_Key]i32,
 	arm_cache:    map[Arm_Key]i32,
 	held:         map[Block_Key]Held_Compiled,
@@ -405,28 +403,26 @@ slot_capacity :: proc "contextless" (count: int) -> u32 {
 	return cap_n
 }
 
-@(private)
+@(private = "file")
 plan_finish :: proc(b: ^Builder, tables_arena: ^mem.Dynamic_Arena, tables_alive: ^bool) {
 	p := b.p
 	finish_static_evals(b)
+	if b.err.kind != .None { return }
 	slot_total := 0
 	for block, end in b.ends {
 		if end > block { slot_total += int(slot_capacity(int(end - block))) }
 	}
-	if reserve(&b.slots, slot_total) != nil {
+	slots, slerr := make([]u32, slot_total, p.allocator)
+	if slerr != nil {
 		refuse_plan(b, .No_Memory)
 		return
 	}
+	off := u32(0)
 	for block, end in b.ends {
 		count := int(end - block)
 		if count <= 0 { continue }
 		cap_n := slot_capacity(count)
-		off := u32(len(b.slots))
-		if resize(&b.slots, len(b.slots) + int(cap_n)) != nil {
-			refuse_plan(b, .No_Memory)
-			return
-		}
-		table := b.slots[off:][:cap_n]
+		table := slots[off:][:cap_n]
 		bits := u64(0)
 		for k in 0 ..< count {
 			name := b.meta[int(block) + k].name
@@ -438,17 +434,18 @@ plan_finish :: proc(b: ^Builder, tables_arena: ^mem.Dynamic_Arena, tables_alive:
 			table[at] = u32(k + 1)
 		}
 		b.meta[end].block, b.meta[end].slots, b.meta[end].slots_n, b.meta[end].name_bits = block, off, cap_n, bits
+		off += cap_n
 	}
 	for &m in b.meta {
 		if m.block >= 0 && m.members > 0 {
-			if end, ok := b.ends[m.block]; ok {
-				m.slots, m.slots_n, m.name_bits = b.meta[end].slots, b.meta[end].slots_n, b.meta[end].name_bits
-			}
+			em := &b.meta[m.block + m.members]
+			m.slots, m.slots_n, m.name_bits = em.slots, em.slots_n, em.name_bits
 		}
 	}
 	if len(b.attr_blocks) > 0 {
 		ab, aerr := make([]i32, len(b.records), p.allocator)
 		if aerr != nil {
+			delete(slots, p.allocator)
 			refuse_plan(b, .No_Memory)
 			return
 		}
@@ -461,6 +458,7 @@ plan_finish :: proc(b: ^Builder, tables_arena: ^mem.Dynamic_Arena, tables_alive:
 	if len(b.cm_blocks) > 0 {
 		cb, cerr := make([]i32, len(b.records), p.allocator)
 		if cerr != nil {
+			delete(slots, p.allocator)
 			refuse_plan(b, .No_Memory)
 			return
 		}
@@ -473,18 +471,19 @@ plan_finish :: proc(b: ^Builder, tables_arena: ^mem.Dynamic_Arena, tables_alive:
 	// Release all compile-only tables before shrinking plan slices and allocating `solo`, keeping peak memory low.
 	mem.dynamic_arena_destroy(tables_arena)
 	tables_alive^ = false
-	// The room was sized for the whole description, which a plan of a node inside it seldom fills. A failed shrink
-	// keeps the room.
-	shrink(&b.records)
-	shrink(&b.meta)
-	shrink(&b.uses)
-	shrink(&b.leaves)
-	solo, serr := make([]Record, len(b.records) * 2, p.allocator)
+	// The room was sized for the whole description, which a plan of a node inside it seldom fills. Only shrink when
+	// excess slack exceeds 25%, avoiding large realloc+memmove churn on full-schema compiles.
+	if cap(b.records) > len(b.records) + len(b.records) / 4 { shrink(&b.records) }
+	if cap(b.meta) > len(b.meta) + len(b.meta) / 4 { shrink(&b.meta) }
+	if cap(b.uses) > len(b.uses) + len(b.uses) / 4 { shrink(&b.uses) }
+	if cap(b.leaves) > len(b.leaves) + len(b.leaves) / 4 { shrink(&b.leaves) }
+	solo, serr := non_zero_make([]Record, len(b.records) * 2, p.allocator)
 	if serr != nil {
+		delete(slots, p.allocator)
 		refuse_plan(b, .No_Memory)
 		return
 	}
-	p.records, p.solo, p.meta, p.uses, p.leaves, p.slots = b.records[:], solo, b.meta[:], b.uses[:], b.leaves[:], b.slots[:]
+	p.records, p.solo, p.meta, p.uses, p.leaves, p.slots = b.records[:], solo, b.meta[:], b.uses[:], b.leaves[:], slots
 
 	has_xml_cms := len(p.content_models) > 0
 	for &r, i in p.records {
@@ -558,63 +557,6 @@ plan_finish :: proc(b: ^Builder, tables_arena: ^mem.Dynamic_Arena, tables_alive:
 }
 
 @(private = "file")
-unique_kind_arm :: proc(p: ^Plan, arms: []i32, kind: rules.Kind, memo: []u8) -> i32 {
-	hits := 0
-	which := i32(-1)
-	for arm in arms {
-		if record_accepts_kind(p, arm, kind, 0, memo) {
-			hits += 1
-			which = arm
-			if hits > 1 { return 0 }
-		}
-	}
-	return -1 if hits == 0 else which + 1
-}
-
-// Whether a value of `kind` (`.Object` or `.Array` with a `memo`) can pass the record. Answers true when unsure. A `memo`
-// of 2 bytes per record spares the walk of a record already judged, and a record met again while judged answers true.
-@(private)
-record_accepts_kind :: proc(p: ^Plan, rec_idx: i32, kind: rules.Kind, depth: int, memo: []u8 = nil) -> bool {
-	if depth >= 8 || rec_idx < 0 || int(rec_idx) >= len(p.records) { return true }
-	slot := 2 * int(rec_idx) + int(kind == .Array)
-	if memo != nil {
-		if memo[slot] != 0 { return memo[slot] != 3 }
-		memo[slot] = 1
-	}
-	accepts := accepts_kind(p, rec_idx, kind, depth, memo)
-	if memo != nil { memo[slot] = 2 if accepts else 3 }
-	return accepts
-}
-
-@(private = "file")
-accepts_kind :: proc(p: ^Plan, rec_idx: i32, kind: rules.Kind, depth: int, memo: []u8) -> bool {
-	r := &p.records[rec_idx]
-	if .Held not_in r.flags { return kind in r.leaf_kinds }
-	u := &p.uses[rec_idx]
-	if u.verdict_rec > 0 { return record_accepts_kind(p, u.verdict_rec - 1, kind, depth + 1, memo) }
-	for &ap in u.applies {
-		#partial switch ap.kind {
-		case .Own, .Ref:
-			if !record_accepts_kind(p, ap.record, kind, depth + 1, memo) { return false }
-		case .All:
-			for arm in ap.arms {
-				if !record_accepts_kind(p, arm, kind, depth + 1, memo) { return false }
-			}
-		case .Any, .One:
-			any_ok := false
-			for arm in ap.arms {
-				if record_accepts_kind(p, arm, kind, depth + 1, memo) {
-					any_ok = true
-					break
-				}
-			}
-			if !any_ok { return false }
-		}
-	}
-	return true
-}
-
-@(private)
 name_bit :: #force_inline proc "contextless" (name: string) -> u64 #no_bounds_check {
 	return u64(1) << ((u32(name[0]) * 31 + u32(name[len(name) - 1]) * 5 + u32(len(name))) & 63)
 }

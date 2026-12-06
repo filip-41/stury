@@ -9,7 +9,7 @@ import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
-@(private, rodata)
+@(private = "file", rodata)
 META := [?]struct { uri, text: string, draft: Maybe(Draft) } {
 	{"https://json-schema.org/draft/2020-12/schema", #load("meta/draft2020-12/schema.json", string), .D2020_12},
 	{"https://json-schema.org/draft/2020-12/meta/core", #load("meta/draft2020-12/meta/core.json", string), nil},
@@ -65,7 +65,7 @@ Resolver :: struct {
 	allocator: runtime.Allocator,
 }
 
-@(private)
+@(private = "file")
 Owned_Doc :: struct {
 	doc:   ^tape.Document,
 	owned: bool,
@@ -103,7 +103,7 @@ resolve_all :: proc(r: ^Reader) {
 	for k := 0; k < len(r.pending) && r.err.kind == .None; k += 1 {
 		p := r.pending[k]
 		resize(&r.path, 0)
-		append(&r.path, ..p.path)
+		if _, perr := append(&r.path, ..p.path); perr != nil { fail_memory(r, p.site, p.keyword); return }
 		target, late, target_base, target_steps, why := target_of(r, p)
 		if why != "" { fail(r, p.site, p.keyword, why); return }
 		if r.err.kind != .None { return }
@@ -126,13 +126,13 @@ resolve_all :: proc(r: ^Reader) {
 		if reached == nil { return }
 		if !reached[p.node] { continue }
 		resize(&r.path, 0)
-		append(&r.path, ..p.path)
+		if _, perr := append(&r.path, ..p.path); perr != nil { fail_memory(r, p.site, p.keyword); return }
 		fail(r, p.site, p.keyword, "leads back to itself through references and in-place subschemas alone")
 		return
 	}
 }
 
-@(private)
+@(private = "file")
 place_reference :: proc(n: ^rules.Node, target: rules.Node_Index, keyword: string, late: bool) -> bool {
 	recursive := keyword == "$recursiveRef"
 	switch {
@@ -160,7 +160,7 @@ place_reference :: proc(n: ^rules.Node, target: rules.Node_Index, keyword: strin
 }
 
 // Marks the nodes on a cycle of in-place edges (Tarjan's strongly connected components, with an explicit stack).
-@(private)
+@(private = "file")
 loop_nodes :: proc(d: ^rules.Description, scratch: runtime.Allocator) -> []bool {
 	count := len(d.nodes)
 	starts, serr := make([]int, count + 1, scratch)
@@ -221,7 +221,7 @@ loop_nodes :: proc(d: ^rules.Description, scratch: runtime.Allocator) -> []bool 
 	return looping
 }
 
-@(private)
+@(private = "file")
 reachable :: proc(d: ^rules.Description, scratch: runtime.Allocator) -> []bool {
 	seen, err := make([]bool, len(d.nodes), scratch)
 	if err != nil { return nil }
@@ -236,7 +236,7 @@ reachable :: proc(d: ^rules.Description, scratch: runtime.Allocator) -> []bool {
 	return seen
 }
 
-@(private)
+@(private = "file")
 subschemas :: proc(d: ^rules.Description, node: rules.Node_Index, out: ^[dynamic]rules.Node_Index, in_place: bool) {
 	n := &d.nodes[node]
 	if y, has := n.dynamic_ref.?; has && .Dynamic_Static not_in n.spelled {
@@ -249,7 +249,7 @@ subschemas :: proc(d: ^rules.Description, node: rules.Node_Index, out: ^[dynamic
 	rules.node_children(d, n, out, in_place)
 }
 
-@(private)
+@(private = "file")
 target_of :: proc(r: ^Reader, p: Pending) -> (rules.Node_Index, bool, string, []tape.Step, string) {
 	uri, _, raw := strings.partition(p.uri, "#")
 	fragment, _, decoded := percent_decode(raw, r.scratch)
@@ -313,7 +313,7 @@ target_of :: proc(r: ^Reader, p: Pending) -> (rules.Node_Index, bool, string, []
 	return r.memo[anchor.site], anchor.late && p.late, anchor.base, anchor.target, ""
 }
 
-@(private)
+@(private = "file")
 pointer_fault :: proc "contextless" (err: spell.Pointer_Error) -> string {
 	switch err {
 	case .Missing_Slash:  return "does not start with a slash"
@@ -326,9 +326,9 @@ pointer_fault :: proc "contextless" (err: spell.Pointer_Error) -> string {
 
 // An object with at least this many members gets a name index for pointer steps, so a pointer into a large `$defs` map
 // does not scan it once per step.
-@(private) INDEX_FROM :: 32
+@(private = "file") INDEX_FROM :: 32
 
-@(private)
+@(private = "file")
 member_named :: proc(r: ^Reader, source: u32, doc: ^tape.Document, at: tape.Node_Index, name: string) -> (tape.Node_Index, bool) {
 	if doc.nodes[at].kind != .Object || doc_length(r, {source, at}, "$ref") < INDEX_FROM { return doc_member(doc, at, name, dups_in(r, doc)) }
 	index, built := r.indexes[{int(source), int(at)}]
@@ -349,9 +349,9 @@ member_named :: proc(r: ^Reader, source: u32, doc: ^tape.Document, at: tape.Node
 	return index[name]
 }
 
-@(private) Position :: enum { None, Schema, Map, List }
+@(private = "file") Position :: enum { None, Schema, Map, List }
 
-@(private)
+@(private = "file")
 position_below :: proc(here: Position, name: string, doc: ^tape.Document, at: tape.Node_Index) -> Position {
 	if here == .Map || here == .List { return .Schema }
 	if here == .Schema {
@@ -367,7 +367,7 @@ position_below :: proc(here: Position, name: string, doc: ^tape.Document, at: ta
 	return .None
 }
 
-@(private)
+@(private = "file")
 enter :: proc(r: ^Reader, sc: Scope, at: tape.Node_Index) -> Scope {
 	doc := r.sources[sc.source]
 	if at == sc.root || doc.nodes[at].kind != .Object { return sc }
@@ -387,7 +387,7 @@ enter :: proc(r: ^Reader, sc: Scope, at: tape.Node_Index) -> Scope {
 	return sc
 }
 
-@(private)
+@(private = "file")
 fetch :: proc(r: ^Reader, uri: string) -> (sc: Scope, found: bool) {
 	if sc, found = r.resources[uri]; found { return }
 	source := load(r, uri) or_return
@@ -437,7 +437,7 @@ fail_read :: proc(r: ^Reader, uri, message: string, terr: tape.Error) {
 	if r.err.kind == .None { r.err = err } else { error_destroy(&err) }
 }
 
-@(private)
+@(private = "file")
 load :: proc(r: ^Reader, uri: string) -> (int, bool) {
 	if source, found := r.loaded[uri]; found { return source, true }
 	opts := &r.res.opts
@@ -472,6 +472,16 @@ load :: proc(r: ^Reader, uri: string) -> (int, bool) {
 			return 0, false
 		}
 		if ok {
+			if len(loaded_doc.nodes) == 0 {
+				if owned { ld := loaded_doc; tape.destroy_document(&ld) }
+				fail(r, {}, "$ref", "loaded schema document is empty")
+				return 0, false
+			}
+			if loaded_doc.partial != nil {
+				if owned { ld := loaded_doc; tape.destroy_document(&ld) }
+				fail_kind(r, .Unsupported, {}, "$ref", "loaded schema document is a partial path-scan result")
+				return 0, false
+			}
 			idx, rok := register_loaded_doc(r, uri, loaded_doc, owned)
 			if rok { refuse_repeated_keys(r, idx) }
 			return idx, rok
@@ -526,7 +536,7 @@ dialect :: proc(r: ^Reader, uri: string, depth := 0) -> (draft: Draft, vocab: Vo
 	return
 }
 
-@(private)
+@(private = "file")
 vocabularies_of :: proc(r: ^Reader, doc: ^tape.Document, v: tape.Node_Index) -> (vocab: Vocabs, why: string) {
 	rd := tape.Reader{doc = doc}
 	it, p, err := tape.children(rd, v, r.scratch)
@@ -535,7 +545,7 @@ vocabularies_of :: proc(r: ^Reader, doc: ^tape.Document, v: tape.Node_Index) -> 
 	for {
 		k, value, cp := tape.next_child(rd, &it, dups_in(r, doc))
 		if cp != .Found { return }
-		uri, uok := doc_node_string(doc, k, r.scratch)
+		uri, uok := doc_child_key_string(rd, it, k, r.scratch)
 		if !uok { continue }
 		if set, known := vocabulary_of(uri); known {
 			vocab += set

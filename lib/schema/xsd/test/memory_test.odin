@@ -20,7 +20,7 @@ xsd_and_dtd_oom_sweep_and_poisoning_allocator :: proc(t: ^testing.T) {
 	<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:t" xmlns:tns="urn:t">
 		<xs:simpleType name="Code">
 			<xs:restriction base="xs:string">
-				<xs:pattern value="[A-Z]{2}-[0-9]{2}"/>
+				<xs:pattern value="[A-Z]{2}-[0-9]{2}|[\p{L}é]+"/>
 				<xs:enumeration value="AA-01"/>
 				<xs:enumeration value="BB-02"/>
 			</xs:restriction>

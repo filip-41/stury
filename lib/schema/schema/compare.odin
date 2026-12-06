@@ -50,7 +50,7 @@ comparison_destroy :: proc(c: ^Comparison) {
 	c^ = {}
 }
 
-@(private)
+@(private = "file")
 MAX_JUDGES :: 64
 
 // `judges` holds nil for a node whose plan cannot compile. A plan is compiled from its node alone, which is sound only
@@ -83,7 +83,9 @@ compare :: proc(old, new: ^rules.Description, opts := Compare_Options{}, allocat
 // `compare` with its working memory in `inner` and its result in `allocator`.
 @(private = "file")
 compare_noted :: proc(old, new: ^rules.Description, opts: Compare_Options, allocator, inner: runtime.Allocator) -> (r: Comparison, err: runtime.Allocator_Error) {
+	if allocator.procedure == nil { return {}, .Out_Of_Memory }
 	r.arena = runtime.new(mem.Dynamic_Arena, allocator) or_return
+	if r.arena == nil { return {}, .Out_Of_Memory }
 	mem.dynamic_arena_init(r.arena, allocator, allocator)
 	defer if err != nil {
 		comparison_destroy(&r)
@@ -99,8 +101,9 @@ compare_noted :: proc(old, new: ^rules.Description, opts: Compare_Options, alloc
 	mem.dynamic_arena_init(&work, inner, inner)
 	defer mem.dynamic_arena_destroy(&work)
 
-	old_on := asserting(old, opts.format_assert, scratch)
-	new_on := asserting(new, opts.format_assert, scratch)
+	old_on, old_ok := asserting(old, opts.format_assert, scratch)
+	new_on, new_ok := asserting(new, opts.format_assert, scratch)
+	if !old_ok || !new_ok { return {}, .Out_Of_Memory }
 
 	a := Side{d = &old_on, allocator = inner}
 	b := Side{d = &new_on, allocator = inner}
@@ -165,7 +168,7 @@ judge_of :: proc(s: ^Side, n: rules.Node_Index) -> ^check.Plan {
 	s.d.root = n
 	defer s.d.root = root
 	j, aerr := new(check.Plan, s.allocator)
-	if aerr != nil {
+	if aerr != nil || j == nil {
 		return nil
 	}
 	plan, cerr := check.compile(s.d, s.allocator)

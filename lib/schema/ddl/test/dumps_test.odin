@@ -398,3 +398,91 @@ test_sqlite_integer_primary_key_not_required_unless_not_null_or_composite :: pro
 	expect_row(t, no_rowid, `{"name": "Ada"}`, false)
 	expect_row(t, no_rowid, `{"id": 1, "name": "Ada"}`, true)
 }
+
+@(test)
+test_skip_statement_and_copy_edge_cases :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	// Identifiers containing `$` and bracket-quoted names holding `'` or `;` in skipped statements must not open strings.
+	{
+		c := must_compile(t, `SELECT foo$bar$baz FROM v$session;
+CREATE INDEX [user's; idx] ON t (a);
+COPY other (stdin) TO '/tmp/out.tsv';
+COPY other (a, b) FROM stdin;
+\.not_end	CREATE TABLE fake (x int);
+\.
+CREATE TABLE real_t (id INT NOT NULL);
+`)
+		defer destroy(c)
+		testing.expect_value(t, c.meta.table_name, "real_t")
+		expect_row(t, c, `{"id": 1}`, true)
+		expect_row(t, c, `{"id": "x"}`, false)
+	}
+
+	// Unterminated PG `E'...'` with `\'` inside a skipped statement must fail with Syntax, not close early on `\'`.
+	{
+		err := compile_error(t, "SELECT E'foo\\'bar;\nCREATE TABLE t (a INT);")
+		testing.expect_value(t, err.kind, ddl.Error_Kind.Syntax)
+		testing.expect_value(t, err.line, u32(1))
+		ddl.error_destroy(&err)
+	}
+
+	// Long skipped INSERT (> 128 bytes) with doubled `''` across 64-byte block boundary followed by `\'` in MySQL mode.
+	{
+		pad := strings.repeat("a", 58)
+		defer delete(pad)
+		sql := strings.concatenate({
+			"CREATE TABLE `t` (`id` INT NOT NULL);\n",
+			"INSERT INTO `t` VALUES (1,'", pad, "''b\\'c; CREATE TABLE `bad` (`z` INT);'), (2,'ok');\n",
+			"CREATE TABLE `u` (`x` INT NOT NULL);\n",
+		})
+		defer delete(sql)
+		c := must_compile(t, sql, {table_name = "u"})
+		defer destroy(c)
+		expect_row(t, c, `{"x": 7}`, true)
+		bad := compile_error(t, sql, {table_name = "bad"})
+		testing.expect_value(t, bad.kind, ddl.Error_Kind.No_Table)
+		ddl.error_destroy(&bad)
+	}
+}
+
+@(test)
+test_dialect_ddl_extensions_and_check_parsing :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	// pg_dump schema-qualified COLLATE, MySQL USING BTREE keys, BIT VARYING, qualified/quoted parameterized types,
+	// index named after a parameterless SQL type (`KEY date (a)`), compound parenthesized DEFAULT, cast-wrapped LENGTH,
+	// arithmetic inside IN/BETWEEN, and cast after LIKE ESCAPE.
+	sql := `
+	CREATE TABLE public.ext (
+		id INT NOT NULL,
+		slug VARCHAR(32) COLLATE pg_catalog."default" NOT NULL CHECK (length((slug)::text) BETWEEN 2 AND 10),
+		code TEXT COLLATE pg_catalog."default" CHECK (char_length(code::text) >= 1),
+		bits BIT VARYING(8),
+		flag BIT(1),
+		custom pg_catalog.varchar(64),
+		qcustom "my_type"(8)[],
+		n INT DEFAULT (1) + 2,
+		ts TIMESTAMP DEFAULT (now()) + interval '1 day',
+		pat TEXT CHECK (pat LIKE 'a!%' ESCAPE '!'::text),
+		a INT CHECK (a IN (1 + 2, 3)) CHECK (a BETWEEN 1 + 2 AND 10),
+		PRIMARY KEY USING BTREE (id),
+		UNIQUE KEY idx_slug USING BTREE (slug COLLATE pg_catalog."default"),
+		UNIQUE KEY USING HASH (code),
+		KEY date (id)
+	);`
+	c := must_compile(t, sql)
+	defer destroy(c)
+	testing.expect_value(t, c.meta.uncompiled_checks, 2)
+	expect_row(t, c, `{"id": 1, "slug": "ab", "code": "x", "bits": "AA==", "flag": true, "qcustom": [1], "pat": "a%"}`, true)
+	expect_row(t, c, `{"id": 1, "slug": "a"}`, false)
+	expect_row(t, c, `{"id": 1, "slug": "ab", "pat": "ax"}`, false)
+	expect_row(t, c, `{"id": 1, "slug": "ab", "flag": "not_bool"}`, false)
+
+	// Hex type parameter and bare SIGNED without a type name are syntax errors.
+	for bad_sql in ([?]string{"CREATE TABLE t (x VARCHAR(0x10));", "CREATE TABLE t (x SIGNED);"}) {
+		err := compile_error(t, bad_sql)
+		testing.expectf(t, err.kind == .Syntax, "%q: got %v, want Syntax", bad_sql, err.kind)
+		ddl.error_destroy(&err)
+	}
+}

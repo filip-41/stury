@@ -1,10 +1,11 @@
 // SQL DDL lexer: case-insensitive keywords, `--` and nested `/* ... */` comments, `'...'` and `$tag$...$tag$`
 // strings, `"ident"` / `` `ident` `` / `[ident]` quoted identifiers, numbers, and operators. An operator the parser
 // does not model is one `Op` token, so a statement the parser skips never fails on it.
+#+vet !unused-imports
 package ddl
 
 import "base:runtime"
-import "core:slice"
+import "core:simd"
 import "core:unicode/utf8"
 import "stury:lib/base/kernel"
 
@@ -27,48 +28,33 @@ Quote_Escape :: enum u8 {
 // from `lo` when the error is made.
 @(private)
 Token :: struct {
-	lo:     u32,
-	hi:     u32,
-	kind:   Token_Kind,
-	quote:  u8,
-	escape: Quote_Escape,
+	lo:         u32,
+	hi:         u32,
+	kind:       Token_Kind,
+	quote:      u8,
+	escape:     Quote_Escape,
+	has_escape: bool,
 }
 
 @(private)
 Lexer :: struct {
-	src:        []u8,
-	pos:        int,
-	err_msg:    string, // why the last `.Error` token, which starts where the error is, was refused
-	statement:  kernel.Byte_Set, // `STATEMENT_BYTES`
+	src:         []u8,
+	pos:         int,
+	err_msg:     string, // why the last `.Error` token, which starts where the error is, was refused
+	statement:   kernel.Byte_Set, // `STATEMENT_BYTES`
 	backslashes: bool, // a backticked name was read, so the text is MySQL's, whose strings escape with a backslash
 }
 
 @(private)
 lexer_init :: proc "contextless" (l: ^Lexer, src: []u8) {
-	l^ = {src = src, statement = kernel.byte_set(STATEMENT_BYTES)}
-}
-
-@(private = "file")
-lexer_advance :: proc "contextless" (l: ^Lexer) -> u8 {
-	c := l.src[l.pos]
-	l.pos += 1
-	return c
+	pos := 3 if len(src) >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF else 0
+	l^ = {src = src, pos = pos, statement = kernel.byte_set(STATEMENT_BYTES)}
 }
 
 @(private = "file")
 lexer_match :: proc "contextless" (l: ^Lexer, c: u8) -> bool {
 	if l.pos < len(l.src) && l.src[l.pos] == c {
-		lexer_advance(l)
-		return true
-	}
-	return false
-}
-
-@(private = "file")
-lexer_match2 :: proc "contextless" (l: ^Lexer, a, b: u8) -> bool {
-	if l.pos + 1 < len(l.src) && l.src[l.pos] == a && l.src[l.pos + 1] == b {
-		lexer_advance(l)
-		lexer_advance(l)
+		l.pos += 1
 		return true
 	}
 	return false
@@ -80,104 +66,35 @@ lexer_fail :: proc "contextless" (l: ^Lexer, offset: u64, msg: string) -> Token 
 	return Token{kind = .Error, lo = u32(offset), hi = u32(l.pos)}
 }
 
-@(private = "file")
-is_ident_start :: proc "contextless" (c: u8) -> bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c >= 0x80
+// Bit 0: identifier start (`a-z`, `A-Z`, `_`, `$`, `>= 0x80`). Bit 1: identifier continuation (start + `0-9`).
+@(private = "file", rodata)
+IDENT_CLASS := [256]u8{
+	'$'           = 3,
+	'0' ..= '9'   = 2,
+	'A' ..= 'Z'   = 3,
+	'_'           = 3,
+	'a' ..= 'z'   = 3,
+	0x80 ..= 0xFF = 3,
 }
 
 @(private = "file")
-is_digit :: proc "contextless" (c: u8) -> bool {
+is_ident_start :: #force_inline proc "contextless" (c: u8) -> bool {
+	return IDENT_CLASS[c] & 1 != 0
+}
+
+@(private)
+is_ident_cont :: #force_inline proc "contextless" (c: u8) -> bool {
+	return IDENT_CLASS[c] != 0
+}
+
+@(private = "file")
+is_digit :: #force_inline proc "contextless" (c: u8) -> bool {
 	return c >= '0' && c <= '9'
 }
 
-// The bytes that can hide a `;` from a statement's end, or end it: quotes, comment starts, parentheses and `;`.
 @(private = "file")
-STATEMENT_BYTES :: [4]u64{
-	1 << '"' | 1 << '$' | 1 << '\'' | 1 << '(' | 1 << ')' | 1 << '-' | 1 << '/' | 1 << ';',
-	1 << ('`' - 64),
-	0,
-	0,
-}
-
-// Skips the bytes of a statement from `l.pos`, at parenthesis depth `depth`, past the `;` that ends it, reading only
-// its strings, quoted names, comments and parentheses. A string or comment that does not end stops the skip at its
-// start, where the next token reports it.
-@(private)
-lexer_skip_statement :: proc "contextless" (l: ^Lexer, depth: int) {
-	depth := depth
-	for l.pos < len(l.src) {
-		i := kernel.index_set(l.src[l.pos:], l.statement)
-		if i < 0 {
-			l.pos = len(l.src)
-			return
-		}
-		pos := l.pos + i
-		c := l.src[pos]
-		l.pos = pos + 1
-		next := l.src[pos + 1] if pos + 1 < len(l.src) else 0
-		switch c {
-		case ';':
-			if depth == 0 {
-				return
-			}
-		case '(':
-			depth += 1
-		case ')':
-			depth = max(depth - 1, 0)
-		case '\'', '"', '`':
-			l.pos = pos
-			l.backslashes ||= c == '`'
-			esc: Quote_Escape
-			if c == '\'' {
-				if l.backslashes {
-					esc = .MySQL
-				} else if pos > 0 && l.src[pos - 1] | 0x20 == 'e' && (pos == 1 || !(is_ident_start(l.src[pos - 2]) || is_digit(l.src[pos - 2]))) {
-					esc = .Pg
-				}
-			}
-			if scan_quoted(l, c, pos, .String, esc).kind == .Error {
-				l.pos = pos
-				return
-			}
-		case '$':
-			if tok, ok := scan_dollar_quoted(l, pos); ok && tok.kind == .Error {
-				l.pos = pos
-				return
-			}
-		case '-':
-			if next == '-' {
-				lexer_skip_line(l)
-			}
-		case '/':
-			if next == '*' {
-				l.pos = pos
-				if skip_ws_and_comments(l) >= 0 {
-					l.pos = pos
-					return
-				}
-			}
-		}
-	}
-}
-
-// Skips to the start of the next line.
-@(private)
-lexer_skip_line :: proc "contextless" (l: ^Lexer) {
-	for l.pos < len(l.src) && lexer_advance(l) != '\n' {
-	}
-}
-
-// Skips the rest of the line of a `COPY ... FROM stdin;` and its rows, up to and past the line of `\.` that ends them.
-@(private)
-lexer_skip_copy_rows :: proc "contextless" (l: ^Lexer) {
-	lexer_skip_line(l)
-	for l.pos < len(l.src) {
-		end := l.pos + 2 <= len(l.src) && l.src[l.pos] == '\\' && l.src[l.pos + 1] == '.'
-		lexer_skip_line(l)
-		if end {
-			return
-		}
-	}
+is_ws :: #force_inline proc "contextless" (c: u8) -> bool {
+	return c == ' ' || (c >= '\t' && c <= '\r')
 }
 
 @(private = "file")
@@ -186,39 +103,42 @@ is_hex_digit :: proc "contextless" (c: u8) -> bool {
 }
 
 // Skips whitespace and comments, and gives the offset of a block comment that does not end, or -1.
-@(private = "file")
+@(private)
 skip_ws_and_comments :: proc "contextless" (l: ^Lexer) -> (fail_at: int) {
-	for l.pos < len(l.src) {
-		c := l.src[l.pos]
-		if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v' {
-			lexer_advance(l)
+	src := l.src
+	p := raw_data(src)
+	n := len(src)
+	pos := l.pos
+	#no_bounds_check for pos < n {
+		c := p[pos]
+		if is_ws(c) {
+			pos += 1
 			continue
 		}
-		if l.pos == 0 && len(l.src) >= 3 && l.src[0] == 0xEF && l.src[1] == 0xBB && l.src[2] == 0xBF {
-			l.pos += 3
-			continue
-		}
-		if lexer_match2(l, '-', '-') {
-			for l.pos < len(l.src) && l.src[l.pos] != '\n' {
-				lexer_advance(l)
+		if c == '-' && pos + 1 < n && p[pos + 1] == '-' {
+			pos += 2
+			for pos < n && p[pos] != '\n' {
+				pos += 1
 			}
 			continue
 		}
-		if l.pos + 1 < len(l.src) && c == '/' && l.src[l.pos + 1] == '*' {
-			off := l.pos
-			lexer_advance(l)
-			lexer_advance(l)
+		if c == '/' && pos + 1 < n && p[pos + 1] == '*' {
+			off := pos
+			pos += 2
 			depth := 1
-			for l.pos < len(l.src) && depth > 0 {
-				if lexer_match2(l, '/', '*') {
+			for pos < n && depth > 0 {
+				if pos + 1 < n && p[pos] == '/' && p[pos + 1] == '*' {
 					depth += 1
-				} else if lexer_match2(l, '*', '/') {
+					pos += 2
+				} else if pos + 1 < n && p[pos] == '*' && p[pos + 1] == '/' {
 					depth -= 1
+					pos += 2
 				} else {
-					lexer_advance(l)
+					pos += 1
 				}
 			}
 			if depth > 0 {
+				l.pos = pos
 				l.err_msg = "unterminated block comment"
 				return off
 			}
@@ -226,26 +146,51 @@ skip_ws_and_comments :: proc "contextless" (l: ^Lexer) -> (fail_at: int) {
 		}
 		break
 	}
+	l.pos = pos
 	return -1
 }
 
 @(private)
 lexer_next :: proc "contextless" (l: ^Lexer) -> Token {
-	if at := skip_ws_and_comments(l); at >= 0 {
-		return Token{kind = .Error, lo = u32(at), hi = u32(l.pos)}
-	}
-	if l.pos >= len(l.src) {
-		return Token{kind = .Eof, lo = u32(l.pos), hi = u32(l.pos)}
-	}
-
+	src := l.src
+	p := raw_data(src)
+	n := len(src)
 	pos := l.pos
-	c := l.src[pos]
-	has_next := pos + 1 < len(l.src)
+	#no_bounds_check for pos < n && is_ws(p[pos]) {
+		pos += 1
+	}
+	l.pos = pos
+	if pos >= n {
+		return Token{kind = .Eof, lo = u32(pos), hi = u32(pos)}
+	}
+	c := p[pos]
+	if (c == '-' || c == '/') && pos + 1 < n && (p[pos + 1] == '-' || p[pos + 1] == '*') {
+		if at := skip_ws_and_comments(l); at >= 0 {
+			return Token{kind = .Error, lo = u32(at), hi = u32(l.pos)}
+		}
+		pos = l.pos
+		if pos >= n {
+			return Token{kind = .Eof, lo = u32(pos), hi = u32(pos)}
+		}
+		c = p[pos]
+	}
 
-	if has_next && l.src[pos + 1] == '\'' && (c == 'E' || c == 'e' || c == 'N' || c == 'n') {
-		lexer_advance(l)
-		esc: Quote_Escape = .Pg if (c == 'E' || c == 'e') else (.MySQL if l.backslashes else .None)
-		return scan_quoted(l, '\'', pos, .String, esc)
+	if is_ident_start(c) {
+		if c == '$' {
+			if tok, ok := scan_dollar_quoted(l, pos); ok {
+				return tok
+			}
+		} else if (c | 0x20 == 'e' || c | 0x20 == 'n') && pos + 1 < n && p[pos + 1] == '\'' {
+			l.pos = pos + 1
+			esc: Quote_Escape = .Pg if (c | 0x20 == 'e') else (.MySQL if l.backslashes else .None)
+			return scan_quoted(l, '\'', pos, .String, esc)
+		}
+		end := pos + 1
+		#no_bounds_check for end < n && is_ident_cont(p[end]) {
+			end += 1
+		}
+		l.pos = end
+		return Token{kind = .Ident, lo = u32(pos), hi = u32(end)}
 	}
 	if c == '\'' {
 		return scan_quoted(l, '\'', pos, .String, .MySQL if l.backslashes else .None)
@@ -254,36 +199,27 @@ lexer_next :: proc "contextless" (l: ^Lexer) -> Token {
 		l.backslashes ||= c == '`'
 		return scan_quoted(l, c, pos, .Quoted_Ident, .None)
 	}
+	if is_digit(c) || (c == '.' && pos + 1 < n && is_digit(p[pos + 1])) {
+		return scan_number(l, pos)
+	}
 	if c == '[' {
-		if lexer_match2(l, '[', ']') {
-			return Token{kind = .Empty_Brackets, lo = u32(pos), hi = u32(l.pos)}
+		if pos + 1 < n && p[pos + 1] == ']' {
+			l.pos = pos + 2
+			return Token{kind = .Empty_Brackets, lo = u32(pos), hi = u32(pos + 2)}
 		}
 		// Right after a name or a `]`, as in `ARRAY[1]` and `int[3][3]`, a `[` opens elements or a dimension, elsewhere a
 		// quoted identifier.
-		if prev := l.src[max(pos, 1) - 1]; pos > 0 && (is_ident_start(prev) || is_digit(prev) || prev == ']') {
-			lexer_advance(l)
-			return Token{kind = .LBracket, lo = u32(pos), hi = u32(l.pos)}
+		if pos > 0 {
+			prev := p[pos - 1]
+			if is_ident_cont(prev) || prev == ']' {
+				l.pos = pos + 1
+				return Token{kind = .LBracket, lo = u32(pos), hi = u32(pos + 1)}
+			}
 		}
 		return scan_quoted(l, ']', pos, .Quoted_Ident, .None)
 	}
-	if is_digit(c) || (c == '.' && has_next && is_digit(l.src[pos + 1])) {
-		return scan_number(l, pos)
-	}
-	if c == '$' {
-		if tok, ok := scan_dollar_quoted(l, pos); ok {
-			return tok
-		}
-	}
-	if is_ident_start(c) {
-		end := pos + 1
-		for end < len(l.src) && (is_ident_start(l.src[end]) || is_digit(l.src[end])) {
-			end += 1
-		}
-		l.pos = end
-		return Token{kind = .Ident, lo = u32(pos), hi = u32(end)}
-	}
 
-	lexer_advance(l)
+	l.pos = pos + 1
 	kind: Token_Kind
 	switch c {
 	case '(': kind = .LParen
@@ -314,32 +250,101 @@ lexer_next :: proc "contextless" (l: ^Lexer) -> Token {
 	return Token{kind = kind, lo = u32(pos), hi = u32(l.pos)}
 }
 
-@(private = "file")
+@(private)
 scan_quoted :: proc "contextless" (l: ^Lexer, close: u8, pos: int, kind: Token_Kind, escape: Quote_Escape) -> Token {
-	open := lexer_advance(l)
-	content_lo := u32(l.pos)
-	for l.pos < len(l.src) {
-		ch := lexer_advance(l)
-		if escape != .None && ch == '\\' {
-			if l.pos < len(l.src) {
-				lexer_advance(l)
-				continue
-			}
-			break
+	src := l.src
+	p := raw_data(src)
+	n := len(src)
+	open := p[l.pos]
+	cur := l.pos + 1
+	content_lo := u32(cur)
+	has_escape := false
+
+	if escape == .None {
+		when !kernel.NO_SIMD {
+			V :: #simd[16]u8
+			cv := V(close)
 		}
-		if ch == close {
-			if lexer_match(l, close) {
+		#no_bounds_check for cur < n {
+			when !kernel.NO_SIMD {
+				for cur + 16 <= n {
+					m := simd.lanes_eq(kernel.load16(p[cur:]), cv)
+					if kernel.any_lane16(m) {
+						cur += int(kernel.first_lane16(m))
+						break
+					}
+					cur += 16
+				}
+			}
+			for cur < n && p[cur] != close {
+				cur += 1
+			}
+			if cur >= n {
+				break
+			}
+			cur += 1
+			if cur < n && p[cur] == close {
+				has_escape = true
+				cur += 1
 				continue
 			}
-			return Token{kind = kind, lo = content_lo, hi = u32(l.pos - 1), quote = open, escape = escape}
+			l.pos = cur
+			return Token{kind = kind, lo = content_lo, hi = u32(cur - 1), quote = open, escape = escape, has_escape = has_escape}
+		}
+	} else {
+		when !kernel.NO_SIMD {
+			V :: #simd[16]u8
+			cv := V(close)
+			bv := V('\\')
+		}
+		#no_bounds_check for cur < n {
+			when !kernel.NO_SIMD {
+				for cur + 16 <= n {
+					v := kernel.load16(p[cur:])
+					m := simd.bit_or(simd.lanes_eq(v, cv), simd.lanes_eq(v, bv))
+					if kernel.any_lane16(m) {
+						cur += int(kernel.first_lane16(m))
+						break
+					}
+					cur += 16
+				}
+			}
+			for cur < n {
+				ch := p[cur]
+				if ch == close || ch == '\\' {
+					break
+				}
+				cur += 1
+			}
+			if cur >= n {
+				break
+			}
+			ch := p[cur]
+			cur += 1
+			if ch == '\\' {
+				has_escape = true
+				if cur < n {
+					cur += 1
+					continue
+				}
+				break
+			}
+			if cur < n && p[cur] == close {
+				has_escape = true
+				cur += 1
+				continue
+			}
+			l.pos = cur
+			return Token{kind = kind, lo = content_lo, hi = u32(cur - 1), quote = open, escape = escape, has_escape = has_escape}
 		}
 	}
+	l.pos = n
 	return lexer_fail(l, u64(pos), "unterminated string literal" if kind == .String else "unterminated quoted identifier")
 }
 
 // A PostgreSQL dollar-quoted string, `$tag$...$tag$` with an empty or identifier tag, or false when `$` at `pos` opens
 // none, as in a `$1` parameter.
-@(private = "file")
+@(private)
 scan_dollar_quoted :: proc "contextless" (l: ^Lexer, pos: int) -> (Token, bool) {
 	end := pos + 1
 	for end < len(l.src) && l.src[end] != '$' && (is_ident_start(l.src[end]) || (end > pos + 1 && is_digit(l.src[end]))) {
@@ -349,52 +354,42 @@ scan_dollar_quoted :: proc "contextless" (l: ^Lexer, pos: int) -> (Token, bool) 
 		return {}, false
 	}
 	tag := l.src[pos:end + 1]
-	for l.pos <= end {
-		lexer_advance(l)
-	}
+	l.pos = end + 1
 	content_lo := l.pos
-	for l.pos + len(tag) <= len(l.src) {
-		if l.src[l.pos] == '$' && string(l.src[l.pos:l.pos + len(tag)]) == string(tag) {
-			hi := l.pos
-			for _ in 0 ..< len(tag) {
-				lexer_advance(l)
-			}
-			return Token{kind = .String, lo = u32(content_lo), hi = u32(hi), quote = '$'}, true
-		}
-		lexer_advance(l)
+	if rel := kernel.index_bytes(l.src[l.pos:], tag); rel >= 0 {
+		hi := l.pos + rel
+		l.pos = hi + len(tag)
+		return Token{kind = .String, lo = u32(content_lo), hi = u32(hi), quote = '$'}, true
 	}
-	for l.pos < len(l.src) {
-		lexer_advance(l)
-	}
+	l.pos = len(l.src)
 	return lexer_fail(l, u64(pos), "unterminated dollar-quoted string"), true
 }
 
 @(private = "file")
 scan_number :: proc "contextless" (l: ^Lexer, pos: int) -> Token {
 	if l.src[pos] == '0' && pos + 2 < len(l.src) && (l.src[pos + 1] == 'x' || l.src[pos + 1] == 'X') && is_hex_digit(l.src[pos + 2]) {
-		lexer_advance(l)
-		lexer_advance(l)
+		l.pos = pos + 2
 		for l.pos < len(l.src) && is_hex_digit(l.src[l.pos]) {
-			lexer_advance(l)
+			l.pos += 1
 		}
 		return Token{kind = .Number, lo = u32(pos), hi = u32(l.pos)}
 	}
 	for l.pos < len(l.src) && is_digit(l.src[l.pos]) {
-		lexer_advance(l)
+		l.pos += 1
 	}
 	if lexer_match(l, '.') {
 		for l.pos < len(l.src) && is_digit(l.src[l.pos]) {
-			lexer_advance(l)
+			l.pos += 1
 		}
 	}
 	if l.pos < len(l.src) && (l.src[l.pos] == 'e' || l.src[l.pos] == 'E') {
-		lexer_advance(l)
+		l.pos += 1
 		if l.pos < len(l.src) && (l.src[l.pos] == '+' || l.src[l.pos] == '-') {
-			lexer_advance(l)
+			l.pos += 1
 		}
 		exp_start := l.pos
 		for l.pos < len(l.src) && is_digit(l.src[l.pos]) {
-			lexer_advance(l)
+			l.pos += 1
 		}
 		if l.pos == exp_start {
 			return lexer_fail(l, u64(pos), "malformed numeric exponent")
@@ -424,22 +419,38 @@ ascii_eq_fold :: proc "contextless" (a, b: string) -> bool {
 	return true
 }
 
+// Compares `a` case-insensitively against an already-uppercase ASCII string `upper`.
+@(private)
+ascii_eq_upper :: proc "contextless" (a, upper: string) -> bool {
+	if len(a) != len(upper) {
+		return false
+	}
+	for i in 0 ..< len(a) {
+		ca := a[i]
+		if ca >= 'a' && ca <= 'z' { ca -= 32 }
+		if ca != upper[i] {
+			return false
+		}
+	}
+	return true
+}
+
 @(private)
 token_is_kw :: proc "contextless" (src: []u8, tok: Token, kw: string) -> bool {
-	return tok.kind == .Ident && ascii_eq_fold(token_raw(src, tok), kw)
+	return tok.kind == .Ident && int(tok.hi - tok.lo) == len(kw) && ascii_eq_upper(token_raw(src, tok), kw)
 }
 
 // The text of a string or quoted name, a view into `src` when it holds no escape.
 @(private)
 decode_quoted :: proc(src: []u8, tok: Token, allocator: runtime.Allocator) -> (string, runtime.Allocator_Error) {
 	raw := src[tok.lo:tok.hi]
-	close := u8(']') if tok.quote == '[' else tok.quote
-	if tok.quote == '$' || !slice.contains(raw, close) && !(tok.escape != .None && slice.contains(raw, '\\')) {
+	if !tok.has_escape {
 		return string(raw), nil
 	}
+	close := u8(']') if tok.quote == '[' else tok.quote
 	buf, err := make([]u8, len(raw), allocator)
-	if err != nil {
-		return "", err
+	if err != nil || len(buf) < len(raw) {
+		return "", err if err != nil else .Out_Of_Memory
 	}
 	mysql := tok.escape == .MySQL
 	n := 0

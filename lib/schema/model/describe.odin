@@ -5,9 +5,29 @@ import "base:runtime"
 import "core:mem"
 import "core:strconv"
 import "core:strings"
+import "stury:lib/schema/gen"
 import "stury:lib/schema/rules"
 
 Direction :: enum u8 { Load, Dump }
+
+Fragment_Token :: gen.Fragment_Token
+
+// Delegates to `gen.write_odin`, converting `gen.Gen_Error` into `Model_Error` with zero extra allocations.
+@(require_results)
+write_odin :: proc(d: ^rules.Description, package_name: string, format_assert := false, allocator := context.allocator) -> (string, Error) {
+	src, err := gen.write_odin(d, package_name, format_assert, allocator)
+	if err == nil {
+		return src, nil
+	}
+	switch e in err {
+	case gen.Gen_Error:
+		kind: Error_Kind = .Bad_Option if e.kind == .Bad_Option else .Unsupported if e.kind == .Unsupported else .None
+		return src, Model_Error{kind = kind, pointer = e.pointer, operand = e.operand, want = {text = e.message}, owned = e.owned}
+	case runtime.Allocator_Error:
+		return src, e
+	}
+	return src, nil
+}
 
 @(require_results)
 schema :: proc(m: ^Model($T), direction: Direction, allocator := context.allocator) -> (rules.Description, Error) {
@@ -273,7 +293,7 @@ desc_node_of :: proc(r: ^Reading, idx: i32, rule_idx: i32, arm: bool, tag: Arm_T
 	return index
 }
 
-@(private)
+@(private = "file")
 fill_desc_leaf :: proc(r: ^Reading, n: ^rules.Node, tn: ^Type_Node, not_null: bool) {
 	#partial switch tn.kind {
 	case .String, .Email, .Uuid:                n.kinds = {.String}
@@ -297,14 +317,7 @@ fill_desc_leaf :: proc(r: ^Reading, n: ^rules.Node, tn: ^Type_Node, not_null: bo
 	}
 }
 
-@(private)
-desc_leaf :: proc(r: ^Reading, tn: ^Type_Node, not_null: bool) -> (n: rules.Node) {
-	n.array, n.object = -1, -1
-	fill_desc_leaf(r, &n, tn, not_null)
-	return
-}
-
-@(private)
+@(private = "file")
 desc_array_of :: proc(r: ^Reading, idx: i32) -> i32 {
 	at, fresh := desc_shape(r, idx, &r.d.arrays, rules.Array{items = rules.NONE}); if !fresh { return at }
 	tn := &r.plan.nodes[idx]; items: rules.Node_Index
@@ -433,9 +446,11 @@ clone_slice :: proc(xs: []$T, a: runtime.Allocator, failed: ^bool) -> []T {
 	out, err := make([]T, len(xs), a); if err != nil { failed^ = true; return nil }; copy(out, xs); return out
 }
 
-@(private)
+@(private = "file")
 desc_key_node :: proc(r: ^Reading, ktn: ^Type_Node) -> (n: rules.Node) {
-	n = desc_leaf(r, ktn, false); if n.kinds != {.Integer} { return }
+	n.array, n.object = -1, -1
+	fill_desc_leaf(r, &n, ktn, false)
+	if n.kinds != {.Integer} { return }
 	b, berr := strings.builder_make(0, 64, reading_scratch(r)); if berr != nil { r.failed = true; return }
 	defer strings.builder_destroy(&b)
 	strings.write_string(&b, "^(?:")

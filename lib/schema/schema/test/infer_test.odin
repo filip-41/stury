@@ -312,3 +312,24 @@ infer_number_oom_propagates_to_inferred :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, saw_oom, "expected at least one OOM during long-number inference")
 }
+
+@(test)
+infer_document_with_nil_format_object :: proc(t: ^testing.T) {
+	util.deadline(t)
+	src := `{"a":1}`
+	nodes := [3]tape.Token{
+		{kind = .Object, role = .Value, lo = 0, n = 3, spelling = 1},
+		{kind = .String, role = .Key, lo = 2, n = 1, spelling = tape.SPELLING_ASCII},
+		{kind = .Number, role = .Value, lo = 5, n = 1, spelling = tape.SPELLING_ASCII},
+	}
+	doc := tape.Document{src = transmute([]u8)src, nodes = nodes[:]}
+	inf := schema.Inferred{}
+	defer schema.inferred_destroy(&inf)
+	testing.expect_value(t, schema.infer_document(&inf, &doc), runtime.Allocator_Error.None)
+	desc, derr := schema.inferred(&inf)
+	testing.expect_value(t, derr, runtime.Allocator_Error.None)
+	defer rules.description_destroy(&desc)
+	root := desc.nodes[desc.root]
+	testing.expect(t, root.object >= 0 && len(desc.objects[root.object].members) == 1)
+	testing.expect_value(t, desc.objects[root.object].members[0].name, "a")
+}

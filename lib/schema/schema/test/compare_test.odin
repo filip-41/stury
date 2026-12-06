@@ -495,3 +495,38 @@ compare_labels_dependent_required_contains_and_exclusive_bounds :: proc(t: ^test
 		}
 	}
 }
+
+@(test)
+compare_property_names_changes_uses_structural_equality :: proc(t: ^testing.T) {
+	util.deadline(t)
+	// Same node index in both descriptions, different `propertyNames` schema: must report the narrowing change.
+	{
+		c1, c2, cmp := changes_between(t, `{"type": "object", "propertyNames": {"minLength": 1}}`, `{"type": "object", "propertyNames": {"minLength": 5}}`)
+		defer schema.destroy(c1)
+		defer schema.destroy(c2)
+		defer schema.comparison_destroy(&cmp)
+		found := false
+		for ch in cmp.changes {
+			if ch.keyword == "propertyNames" {
+				found = true
+				testing.expect_value(t, ch.effect, schema.Effect.Narrows)
+			}
+		}
+		testing.expect(t, found, "expected propertyNames change when node index matches but schema differs")
+	}
+
+	// Different node indices in the two descriptions, identical `propertyNames` schema: must NOT report a spurious change.
+	{
+		c1, c2, cmp := changes_between(
+			t,
+			`{"type": "object", "properties": {"a": {"type": "string"}}, "propertyNames": {"minLength": 1}}`,
+			`{"type": "object", "propertyNames": {"minLength": 1}}`,
+		)
+		defer schema.destroy(c1)
+		defer schema.destroy(c2)
+		defer schema.comparison_destroy(&cmp)
+		for ch in cmp.changes {
+			testing.expectf(t, ch.keyword != "propertyNames", "unexpected spurious propertyNames change: %v", ch)
+		}
+	}
+}

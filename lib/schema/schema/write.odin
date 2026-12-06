@@ -4,10 +4,8 @@ package schema
 
 import "base:runtime"
 import "core:slice"
-import "core:strconv"
 import "core:strings"
 import "stury:lib/core/tape"
-import "stury:lib/ops/write"
 import "stury:lib/schema/rules"
 
 @(private)
@@ -16,9 +14,9 @@ DIALECT_URI :: "https://raw.githubusercontent.com/filip-41/stury/main/core/schem
 @(private = "file")
 INLINE_USES :: 1024
 @(private = "file")
-INLINE_FRAMES :: 64
+INLINE_SPANS :: 128
 @(private = "file")
-INLINE_COUNT :: 64
+INLINE_FRAMES :: 64
 
 // The schema document of `d`, owned by the caller and freed with `tape.destroy_document`. The document nests at most
 // `tape.DEFAULT_DEPTH` levels, and a deeper one is refused as `.Unsupported` with a message that says so.
@@ -36,12 +34,14 @@ write_schema :: proc(d: ^rules.Description, allocator := context.allocator) -> (
 	} else {
 		e1: runtime.Allocator_Error
 		uses, e1 = make([]u8, len(d.nodes), allocator)
-		if e1 != nil { return {}, make_error(.No_Memory, "", "out of memory", allocator = allocator) }
+		if e1 != nil || len(uses) < len(d.nodes) { return {}, make_error(.No_Memory, "", "out of memory", allocator = allocator) }
 		uses_heap = true
 	}
 	defer if uses_heap { delete(uses, allocator) }
 
 	frames_inline: [INLINE_FRAMES]Node_Frame = ---
+	spans_inline: [INLINE_SPANS]Ref_Span = ---
+	spans_heap := false
 	w := Schema_Writer{
 		d          = d,
 		uses       = uses,
@@ -54,7 +54,7 @@ write_schema :: proc(d: ^rules.Description, allocator := context.allocator) -> (
 	w.num_buf.buf.allocator = allocator
 	defer {
 		if w.frames_cap > INLINE_FRAMES { free(w.frames, allocator) }
-		delete(w.ref_spans, allocator)
+		if spans_heap { delete(w.ref_spans, allocator) }
 		delete(w.refs_buf)
 		delete(w.defs)
 		strings.builder_destroy(&w.num_buf)
@@ -85,16 +85,21 @@ write_schema :: proc(d: ^rules.Description, allocator := context.allocator) -> (
 	if w.refused != "" { return {}, make_error(.Unsupported, w.refused, "unsupported schema feature for 2020-12 writer", allocator = allocator) }
 	if len(w.defs) > 0 {
 		slice.sort(w.defs[:])
-		spans, e2 := make([]Ref_Span, len(d.nodes), allocator)
-		if e2 != nil { return {}, make_error(.No_Memory, "", "out of memory", allocator = allocator) }
-		w.ref_spans = spans
+		if len(d.nodes) <= INLINE_SPANS {
+			w.ref_spans = spans_inline[:len(d.nodes)]
+		} else {
+			spans, e2 := make([]Ref_Span, len(d.nodes), allocator)
+			if e2 != nil || len(spans) < len(d.nodes) { return {}, make_error(.No_Memory, "", "out of memory", allocator = allocator) }
+			w.ref_spans, spans_heap = spans, true
+		}
 		name_defs(&w)
 		if w.oom { return {}, make_error(.No_Memory, "", "out of memory", allocator = allocator) }
 	}
 	if !tw_start(&w.tw, allocator) {
 		return {}, make_error(.No_Memory, "", "out of memory", allocator = allocator)
 	}
-	if non_zero_reserve(&w.tw.tt.nodes, 8 * w.reached) != nil || non_zero_reserve(&w.tw.tt.texts, 32 * w.reached) != nil {
+	if non_zero_reserve(&w.tw.tt.nodes, 8 * w.reached) != nil || cap(w.tw.tt.nodes) < 8 * w.reached ||
+		non_zero_reserve(&w.tw.tt.texts, 32 * w.reached) != nil || cap(w.tw.tt.texts) < 32 * w.reached {
 		tw_drop(&w.tw)
 		return {}, make_error(.No_Memory, "", "out of memory", allocator = allocator)
 	}
@@ -113,23 +118,7 @@ write_schema :: proc(d: ^rules.Description, allocator := context.allocator) -> (
 	return out, {}
 }
 
-// Allocation failure wins over a refusal and a refused keyword over a refused token. Past the depth cap the schema it was
-// read from is valid, so the message says that the output nests too deep.
-@(private = "file")
-write_failure :: proc(w: ^Schema_Writer, allocator: runtime.Allocator) -> Error {
-	refusal, refused_token := w.tw.err.(write.Refused)
-	switch {
-	case w.oom || (w.tw.err != nil && !refused_token):
-		return make_error(.No_Memory, w.keyword, "out of memory", allocator = allocator)
-	case w.refused != "":
-		return make_error(.Unsupported, w.refused, "unsupported schema feature", allocator = allocator)
-	case refusal.why == .Malformed:
-		return make_error(.Unsupported, w.keyword, "schema nests deeper than the writer allows", allocator = allocator)
-	}
-	return make_error(.Unsupported, w.keyword, "unsupported schema feature", allocator = allocator)
-}
-
-@(private = "file")
+@(private)
 Ref_Span :: struct { off, n: u32 }
 
 @(private = "file")
@@ -154,7 +143,7 @@ when size_of(int) == 8 {
 	#assert(size_of(Node_Frame) == 32)
 }
 
-@(private = "file")
+@(private)
 Schema_Writer :: struct {
 	tw:               Token_Writer,
 	d:                ^rules.Description,
@@ -176,7 +165,7 @@ Schema_Writer :: struct {
 	allocator:        runtime.Allocator,
 }
 
-@(private = "file")
+@(private)
 sw_ref_text :: #force_inline proc "contextless" (w: ^Schema_Writer, j: rules.Node_Index) -> string {
 	sp := w.ref_spans[j]
 	return string(w.refs_buf[sp.off:][:sp.n])
@@ -186,7 +175,7 @@ sw_ref_text :: #force_inline proc "contextless" (w: ^Schema_Writer, j: rules.Nod
 sw_grow_frames :: #force_no_inline proc(w: ^Schema_Writer) -> bool {
 	new_cap := w.frames_cap * 2
 	fresh, err := make([]Node_Frame, new_cap, w.allocator)
-	if err != nil { w.oom = true; return false }
+	if err != nil || len(fresh) < new_cap { w.oom = true; return false }
 	copy(fresh, w.frames[:w.depth])
 	if w.frames_cap > INLINE_FRAMES { free(w.frames, w.allocator) }
 	w.frames = raw_data(fresh)
@@ -303,7 +292,7 @@ sw_run :: proc(w: ^Schema_Writer) {
 			if sw_step_list(w, f, "prefixItems", w.d.arrays[n.array].prefix, .Array_Rest) { continue outer }
 
 		case .Array_Rest:
-			a := &w.d.arrays[n.array]
+			a := w.d.arrays[n.array]
 			if f.idx == 0 {
 				f.idx = 1
 				if a.items != rules.NONE {
@@ -325,7 +314,7 @@ sw_run :: proc(w: ^Schema_Writer) {
 			f.stage = .Properties if n.object >= 0 else (.Defs if f.emit_defs else .Done)
 
 		case .After_Contains:
-			a := &w.d.arrays[n.array]
+			a := w.d.arrays[n.array]
 			if count, ok := a.min_contains.?; ok { sw_put_count(w, "minContains", count) }
 			if count, ok := a.max_contains.?; ok { sw_put_count(w, "maxContains", count) }
 			f.idx = 0
@@ -436,189 +425,6 @@ sw_run :: proc(w: ^Schema_Writer) {
 			w.depth -= 1
 		}
 	}
-}
-
-@(private = "file")
-dynamic_reached :: proc(w: ^Schema_Writer, name: string) -> bool {
-	for u, j in w.uses {
-		target, has := w.d.nodes[j].dynamic_ref.?
-		if u == 0 || !has { continue }
-		for x in w.d.anchors { if x.node == target && x.name == name { return true } }
-	}
-	return false
-}
-
-@(private = "file")
-Count_Item :: struct { node: rules.Node_Index, by_ref: bool }
-
-@(private = "file", cold)
-count_grow :: #force_no_inline proc(w: ^Schema_Writer, ptr: ^[^]Count_Item, slen, scap: ^int) -> bool {
-	new_cap := scap^ * 2
-	fresh, err := make([]Count_Item, new_cap, w.allocator)
-	if err != nil { w.oom = true; return false }
-	copy(fresh, ptr^[:slen^])
-	if scap^ > INLINE_COUNT { free(ptr^, w.allocator) }
-	ptr^ = raw_data(fresh)
-	scap^ = new_cap
-	return true
-}
-
-@(private = "file")
-count_push :: proc(w: ^Schema_Writer, ptr: ^[^]Count_Item, slen, scap: ^int, node: rules.Node_Index, by_ref: bool) {
-	if node == rules.NONE { return }
-	if slen^ == scap^ && !count_grow(w, ptr, slen, scap) { return }
-	ptr^[slen^] = Count_Item{node, by_ref}
-	slen^ += 1
-}
-
-@(private = "file")
-count_uses :: proc(w: ^Schema_Writer, start: rules.Node_Index, start_by_ref: bool) {
-	inline_buf: [INLINE_COUNT]Count_Item = ---
-	stack_ptr: [^]Count_Item = &inline_buf[0]
-	stack_len, stack_cap := 0, INLINE_COUNT
-	defer if stack_cap > INLINE_COUNT { free(stack_ptr, w.allocator) }
-
-	count_push(w, &stack_ptr, &stack_len, &stack_cap, start, start_by_ref)
-	for stack_len > 0 && !w.oom {
-		stack_len -= 1
-		it := stack_ptr[stack_len]
-		i := it.node
-		prev := w.uses[i]
-		seen := prev > 0
-		next: u8 = 2 if it.by_ref || (seen && w.d.nodes[i].kinds != {}) || prev == 2 else 1
-		w.uses[i] = next
-		if prev != 2 && next == 2 {
-			if _, err := append(&w.defs, i); err != nil { w.oom = true; return }
-		}
-		if seen { continue }
-		w.reached += 1
-		n := &w.d.nodes[i]
-		if n.integer_spelled { sw_refuse(w, "integer") }
-		if n.dynamic_ref != nil { w.anchored = true }
-		if n.unevaluated_items != nil { w.has_uneval_items = true }
-		if !w.asserts && n.rules.assert_format && rules.format_of(n.rules.format) != .None { w.asserts = true }
-		if dr, has := n.dynamic_ref.?; has { count_push(w, &stack_ptr, &stack_len, &stack_cap, dr, true) }
-		if r, has := n.ref.?; has { count_push(w, &stack_ptr, &stack_len, &stack_cap, r, true) }
-		for c in n.any_of { count_push(w, &stack_ptr, &stack_len, &stack_cap, c, false) }
-		for c in n.all_of { count_push(w, &stack_ptr, &stack_len, &stack_cap, c, false) }
-		for c in n.one_of { count_push(w, &stack_ptr, &stack_len, &stack_cap, c, false) }
-		if id, has := n.not.?; has { count_push(w, &stack_ptr, &stack_len, &stack_cap, id, false) }
-		if id, has := n.cond.test.?; has { count_push(w, &stack_ptr, &stack_len, &stack_cap, id, false) }
-		if id, has := n.cond.then.?; has { count_push(w, &stack_ptr, &stack_len, &stack_cap, id, false) }
-		if id, has := n.cond.other.?; has { count_push(w, &stack_ptr, &stack_len, &stack_cap, id, false) }
-		if id, has := n.unevaluated_items.?; has { count_push(w, &stack_ptr, &stack_len, &stack_cap, id, false) }
-		if id, has := n.unevaluated_properties.?; has { count_push(w, &stack_ptr, &stack_len, &stack_cap, id, false) }
-		if n.array >= 0 {
-			a := w.d.arrays[n.array]
-			for c in a.prefix { count_push(w, &stack_ptr, &stack_len, &stack_cap, c, false) }
-			count_push(w, &stack_ptr, &stack_len, &stack_cap, a.items, false)
-			if c, has := a.contains.?; has { count_push(w, &stack_ptr, &stack_len, &stack_cap, c, false) }
-		}
-		if n.object >= 0 {
-			o := w.d.objects[n.object]
-			for m in o.members {
-				count_push(w, &stack_ptr, &stack_len, &stack_cap, m.node, false)
-			}
-			for p in o.patterns { count_push(w, &stack_ptr, &stack_len, &stack_cap, p.node, false) }
-			for x in o.dependents { if id, has := x.node.?; has { count_push(w, &stack_ptr, &stack_len, &stack_cap, id, false) } }
-			count_push(w, &stack_ptr, &stack_len, &stack_cap, o.additional, false)
-			count_push(w, &stack_ptr, &stack_len, &stack_cap, o.keys, false)
-		}
-	}
-}
-
-@(private = "file")
-DEFS :: "#/$defs/"
-
-@(private = "file")
-name_defs :: proc(w: ^Schema_Writer) {
-	if non_zero_reserve(&w.refs_buf, 24 * len(w.defs)) != nil { w.oom = true; return }
-	taken, terr := make(map[string]bool, max(16, len(w.defs)), w.allocator)
-	if terr != nil { w.oom = true; return }
-	owned_names: [dynamic]string
-	owned_names.allocator = w.allocator
-	defer {
-		for s in owned_names { delete(s, w.allocator) }
-		delete(owned_names)
-		delete(taken)
-	}
-	keep_owned :: proc(w: ^Schema_Writer, owned: ^[dynamic]string, parts: ..string) -> (string, bool) {
-		s, err := strings.concatenate(parts, w.allocator)
-		if err != nil { w.oom = true; return "", false }
-		if _, aerr := append(owned, s); aerr != nil { delete(s, w.allocator); w.oom = true; return "", false }
-		return s, true
-	}
-	ibuf: [24]u8 = ---
-	for j in w.defs {
-		name := w.d.names[j] or_else ""
-		if name == "" || taken[name] || !plain_name(name) {
-			cand, ok := keep_owned(w, &owned_names, "n", strconv.write_int(ibuf[:], i64(j), 10))
-			if !ok { return }
-			for taken[cand] {
-				cand, ok = keep_owned(w, &owned_names, cand, "_")
-				if !ok { return }
-			}
-			name = cand
-		}
-		taken[name] = true
-		off := len(w.refs_buf)
-		if _, err := append(&w.refs_buf, DEFS); err != nil { w.oom = true; return }
-		if _, err := append(&w.refs_buf, name); err != nil { w.oom = true; return }
-		w.ref_spans[j] = {u32(off), u32(len(w.refs_buf) - off)}
-	}
-}
-
-@(private = "file")
-plain_name :: proc "contextless" (name: string) -> bool {
-	for c in transmute([]u8)name {
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.') { return false }
-	}
-	return true
-}
-
-@(private = "file")
-ID_PREFIX :: "https://schema.invalid/r"
-
-@(private = "file")
-id_of_buf :: proc(resource: rules.Node_Index, buf: ^[48]u8) -> string {
-	copy(buf[:], ID_PREFIX)
-	digits := strconv.write_int(buf[len(ID_PREFIX):], i64(resource), 10)
-	return string(buf[:len(ID_PREFIX) + len(digits)])
-}
-
-@(private = "file")
-sw_put_joined :: proc(w: ^Schema_Writer, key: string, parts: ..string) {
-	total := 0
-	for p in parts { total += len(p) }
-	if total <= 128 {
-		buf: [128]u8 = ---
-		n := 0
-		for p in parts { copy(buf[n:], p); n += len(p) }
-		sw_put(w, key, string(buf[:n]))
-		return
-	}
-	strings.builder_reset(&w.num_buf)
-	for p in parts {
-		if _, err := strings.write_string(&w.num_buf, p); err != nil { w.oom = true; return }
-	}
-	sw_put(w, key, strings.to_string(w.num_buf))
-}
-
-@(private = "file")
-sw_put_ref :: proc(w: ^Schema_Writer, key: string, i: rules.Node_Index) {
-	if !w.anchored {
-		sw_put(w, key, "#" if i == w.d.root else sw_ref_text(w, i))
-		return
-	}
-	id_buf: [48]u8 = ---
-	id := id_of_buf(w.d.nodes[i].resource, &id_buf)
-	if w.d.nodes[i].resource == i { sw_put(w, key, id); return }
-	sw_put_joined(w, key, id, sw_ref_text(w, i))
-}
-
-@(private = "file")
-home_of :: proc "contextless" (w: ^Schema_Writer, j: rules.Node_Index) -> rules.Node_Index {
-	return w.d.root if (!w.anchored || w.d.nodes[j].resource == j) else w.d.nodes[j].resource
 }
 
 @(private = "file")
@@ -757,7 +563,7 @@ sw_put_rules :: proc(w: ^Schema_Writer, rl: rules.Rules) -> string {
 NODE_TYPES := [rules.Markup_Node]string{.Any = "", .Attribute = "attribute", .Element = "element", .Text = "text"}
 
 // `keyword` stops advancing at the first refused token, so the error names the keyword that was being written.
-@(private = "file")
+@(private)
 sw_key :: #force_inline proc(w: ^Schema_Writer, name: string) {
 	if w.tw.err == nil { w.keyword = name }
 	tw_key(&w.tw, name)
@@ -770,64 +576,12 @@ sw_key_raw :: #force_inline proc(w: ^Schema_Writer, owner, name: string) {
 	tw_key(&w.tw, name)
 }
 
-@(private = "file")
+@(private)
 sw_refuse :: proc(w: ^Schema_Writer, keyword: string) {
 	if w.refused == "" { w.refused = keyword }
 }
 
-// True when `rules.write_decimal(rules.decimal_of(s))` is guaranteed to spell `s` byte-for-byte.
-@(private = "file")
-is_canonical_decimal :: proc "contextless" (s: string) -> bool {
-	if s == "0" { return true }
-	i := 0
-	if i < len(s) && s[i] == '-' { i += 1 }
-	if i >= len(s) { return false }
-	if s[i] == '0' {
-		i += 1
-		if i >= len(s) || s[i] != '.' { return false }
-		i += 1
-		zeros := 0
-		for i < len(s) && s[i] == '0' { zeros += 1; i += 1 }
-		if zeros > 20 || i >= len(s) { return false }
-		for ; i < len(s); i += 1 {
-			if s[i] < '0' || s[i] > '9' { return false }
-		}
-		return s[len(s) - 1] != '0'
-	}
-	if s[i] < '1' || s[i] > '9' { return false }
-	start := i
-	i += 1
-	for i < len(s) && s[i] >= '0' && s[i] <= '9' { i += 1 }
-	if i == len(s) { return i - start <= 20 }
-	if s[i] != '.' { return false }
-	i += 1
-	if i >= len(s) { return false }
-	for ; i < len(s); i += 1 {
-		if s[i] < '0' || s[i] > '9' { return false }
-	}
-	return s[len(s) - 1] != '0'
-}
-
-@(private = "file")
-sw_put_number :: proc(w: ^Schema_Writer, name, text: string) {
-	sw_key(w, name)
-	if is_canonical_decimal(text) {
-		tw_number(&w.tw, text)
-		return
-	}
-	if rules.valid_decimal_text(text) {
-		strings.builder_reset(&w.num_buf)
-		rules.write_decimal(&w.num_buf, rules.decimal_of(text))
-		tw_number(&w.tw, strings.to_string(w.num_buf))
-		return
-	}
-	if strings.contains_any(text, "xX") {
-		if n, ok := strconv.parse_i64_maybe_prefixed(text); ok { tw_int(&w.tw, n); return }
-	}
-	sw_refuse(w, name)
-}
-
-@(private = "file")
+@(private)
 sw_put :: #force_inline proc(w: ^Schema_Writer, name, text: string) { sw_key(w, name); tw_string(&w.tw, text) }
 
 @(private = "file")

@@ -42,7 +42,7 @@ Compiled :: struct {
 @(private = "file")
 compiled_new :: proc(allocator: runtime.Allocator) -> (^Compiled, Error) {
 	c, err := new(Compiled, allocator)
-	if err != nil { return nil, make_error(.No_Memory, "", "out of memory", allocator = allocator) }
+	if err != nil || c == nil { return nil, make_error(.No_Memory, "", "out of memory", allocator = allocator) }
 	c.allocator = allocator
 	return c, {}
 }
@@ -62,7 +62,7 @@ compile_document :: proc(doc: ^tape.Document, node := tape.ROOT, opts := Options
 @(require_results)
 compile_text :: proc(src: []u8, opts := Options{}, allocator := context.allocator) -> (^Compiled, Error) {
 	text, cerr := slice.clone(src, allocator)
-	if cerr != nil { return nil, make_error(.No_Memory, "", "out of memory", allocator = allocator) }
+	if cerr != nil || (len(src) > 0 && len(text) < len(src)) { return nil, make_error(.No_Memory, "", "out of memory", allocator = allocator) }
 	doc, terr := read_text(opts.reader, text, allocator, opts)
 	if terr != nil {
 		delete(text, allocator)
@@ -93,7 +93,7 @@ compile_owned_document :: proc(doc: tape.Document, node := tape.ROOT, opts := Op
 compile_into :: proc(c: ^Compiled, doc: ^tape.Document, node: tape.Node_Index, opts: Options) -> Error {
 	c.opts, c.res = check_options(opts), Resolver{opts = opts}
 	desc, derr := new(rules.Description, c.allocator)
-	if derr != nil { return make_error(.No_Memory, "", "out of memory", allocator = c.allocator) }
+	if derr != nil || desc == nil { return make_error(.No_Memory, "", "out of memory", allocator = c.allocator) }
 	c.description, c.owns_description = desc, true
 	d, rerr := read(doc, node, &c.res, c.allocator)
 	if rerr.kind != .None { return rerr }
@@ -118,10 +118,15 @@ compile_description :: proc(d: ^rules.Description, opts := Options{}, allocator 
 	asserted: rules.Description
 	work := d
 	if opts.format_assert {
-		asserted = asserting(d, true, allocator)
+		aok: bool
+		asserted, aok = asserting(d, true, allocator)
+		if !aok {
+			destroy(c)
+			return nil, make_error(.No_Memory, "", "out of memory", allocator = allocator)
+		}
 		work = &asserted
 	}
-	defer asserting_destroy(&asserted, opts.format_assert, allocator)
+	defer asserting_destroy(&asserted, opts.format_assert)
 	plan, cerr := check.compile(work, allocator)
 	if cerr.kind != .None {
 		destroy(c)
@@ -151,21 +156,20 @@ check_document :: proc(c: ^Compiled, doc: ^tape.Document, sink: ^check.Sink = ni
 }
 
 // A copy of `d` whose nodes assert the formats their draft knows, when `on`. The plan clones what
-// it keeps, so the copy is destroyed after `check.compile`. When a copy fails the result has no nodes, which the
-// compile refuses, rather than a plan that skips the assertions.
-@(private)
-asserting :: proc(d: ^rules.Description, on: bool, allocator: runtime.Allocator) -> rules.Description {
+// it keeps, so the copy is destroyed after `check.compile`. Returns `ok = false` on allocation failure.
+@(private, require_results)
+asserting :: proc(d: ^rules.Description, on: bool, allocator: runtime.Allocator) -> (rules.Description, bool) {
 	out := d^
-	if !on { return out }
+	if !on { return out, true }
 	err: runtime.Allocator_Error
 	out.nodes, err = slice.clone_to_dynamic(d.nodes[:], allocator)
-	if err != nil { out.nodes = nil; return out }
+	if err != nil || len(out.nodes) < len(d.nodes) { out.nodes = nil; return out, false }
 	for &n in out.nodes { n.rules.assert_format ||= !n.rules.format_foreign }
-	return out
+	return out, true
 }
 
 @(private)
-asserting_destroy :: proc(d: ^rules.Description, on: bool, _: runtime.Allocator) {
+asserting_destroy :: proc(d: ^rules.Description, on: bool) {
 	if !on { return }
 	delete(d.nodes)
 }

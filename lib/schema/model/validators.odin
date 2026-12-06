@@ -157,20 +157,8 @@ scalar_value :: proc(ptr: rawptr, ti: ^runtime.Type_Info) -> (v: rules.Value, ok
 	case .None:   return nil, false
 	case .String: return (^string)(ptr)^, true
 	case .Bool:   return (^bool)(ptr)^, true
-	case .Signed:
-		switch ti.size {
-		case 1: return i64((^i8)(ptr)^), true
-		case 2: return i64((^i16)(ptr)^), true
-		case 4: return i64((^i32)(ptr)^), true
-		}
-		return (^i64)(ptr)^, true
-	case .Unsigned:
-		switch ti.size {
-		case 1: return u64((^u8)(ptr)^), true
-		case 2: return u64((^u16)(ptr)^), true
-		case 4: return u64((^u32)(ptr)^), true
-		}
-		return (^u64)(ptr)^, true
+	case .Signed:   return read_i64_size(ptr, ti.size), true
+	case .Unsigned: return read_u64_size(ptr, ti.size), true
 	case .Float:
 		return f64((^f32)(ptr)^) if ti.size == 4 else (^f64)(ptr)^, true
 	}
@@ -215,23 +203,13 @@ value_into :: proc(val: rules.Value, dst: rawptr, ti: ^runtime.Type_Info, r: ^Re
 		bits := uint(ti.size * 8)
 		if scalar == .Signed {
 			if !fits || (bits < 64 && (iv < -(i64(1) << (bits - 1)) || iv >= i64(1) << (bits - 1))) { return }
-			switch ti.size {
-			case 1: (^i8)(dst)^ = i8(iv)
-			case 2: (^i16)(dst)^ = i16(iv)
-			case 4: (^i32)(dst)^ = i32(iv)
-			case:   (^i64)(dst)^ = iv
-			}
+			typed.write_size(uintptr(dst), u64(iv), ti.size)
 			return "", true
 		}
 		uv: u64
 		if fits && iv >= 0 { uv = u64(iv) } else if !fits && !d.neg { u, uok := strconv.parse_u64(s); if !uok { return }; uv = u } else { return }
 		if bits < 64 && uv >= u64(1) << bits { return }
-		switch ti.size {
-		case 1: (^u8)(dst)^ = u8(uv)
-		case 2: (^u16)(dst)^ = u16(uv)
-		case 4: (^u32)(dst)^ = u32(uv)
-		case:   (^u64)(dst)^ = uv
-		}
+		typed.write_size(uintptr(dst), uv, ti.size)
 		return "", true
 	}
 	return

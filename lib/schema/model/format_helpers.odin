@@ -67,7 +67,7 @@ load_via_build :: proc(
 }
 
 // Unwraps `runtime.Allocator_Error` from `write.Error` into `model.Error` so OOM surfaces directly.
-@(require_results)
+@(private, require_results)
 lift_write_error :: #force_inline proc "contextless" (werr: write.Error) -> Error {
 	if aerr, is_oom := werr.(runtime.Allocator_Error); is_oom {
 		return aerr

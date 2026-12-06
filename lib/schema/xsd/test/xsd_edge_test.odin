@@ -1010,3 +1010,110 @@ xsd_simple_types_lists_temporals_and_facets :: proc(t: ^testing.T) {
 	defer destroy(c_all)
 	expect_json(t, c_all, `{"all":{}}`, true)
 }
+
+@(test)
+xsd_review_regression_edges :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	// 1. Multi-byte UTF-8 atoms before `?`, `*`, `{0,...}` are nullable so empty `<v/>` matches.
+	c_utf8 := must_compile_xsd(t, `
+	<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+		<xs:element name="r">
+			<xs:complexType>
+				<xs:sequence>
+					<xs:element name="q" minOccurs="0"><xs:simpleType><xs:restriction base="xs:string"><xs:pattern value="é?"/></xs:restriction></xs:simpleType></xs:element>
+					<xs:element name="s" minOccurs="0"><xs:simpleType><xs:restriction base="xs:string"><xs:pattern value="€*"/></xs:restriction></xs:simpleType></xs:element>
+					<xs:element name="b" minOccurs="0"><xs:simpleType><xs:restriction base="xs:string"><xs:pattern value="é{0,2}"/></xs:restriction></xs:simpleType></xs:element>
+					<xs:element name="p" minOccurs="0"><xs:simpleType><xs:restriction base="xs:string"><xs:pattern value="é+"/></xs:restriction></xs:simpleType></xs:element>
+				</xs:sequence>
+			</xs:complexType>
+		</xs:element>
+	</xs:schema>`)
+	defer destroy(c_utf8)
+	expect_xml(t, c_utf8, `<r><q/><s/><b/></r>`, true)
+	expect_xml(t, c_utf8, `<r><q>é</q><s>€€</s><b>éé</b><p>é</p></r>`, true)
+	expect_xml(t, c_utf8, `<r><p/></r>`, false)
+
+	// 2. Dead `maxOccurs="0"` particle must not pollute a live same-named sibling's type.
+	c_dead := must_compile_xsd(t, `
+	<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+		<xs:element name="r">
+			<xs:complexType>
+				<xs:sequence>
+					<xs:element name="a" type="xs:string" minOccurs="0" maxOccurs="0"/>
+					<xs:element name="a" type="xs:integer" minOccurs="1" maxOccurs="1"/>
+				</xs:sequence>
+			</xs:complexType>
+		</xs:element>
+	</xs:schema>`)
+	defer destroy(c_dead)
+	expect_json(t, c_dead, `{"r":{"a":42}}`, true)
+	expect_json(t, c_dead, `{"r":{"a":"oops"}}`, false)
+
+	c_dead_choice := must_compile_xsd(t, `
+	<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+		<xs:element name="r">
+			<xs:complexType>
+				<xs:choice>
+					<xs:element name="a" type="xs:string" minOccurs="0" maxOccurs="0"/>
+					<xs:element name="a" type="xs:integer" minOccurs="1" maxOccurs="1"/>
+				</xs:choice>
+			</xs:complexType>
+		</xs:element>
+	</xs:schema>`)
+	defer destroy(c_dead_choice)
+	expect_json(t, c_dead_choice, `{"r":{"a":7}}`, true)
+	expect_json(t, c_dead_choice, `{"r":{"a":"oops"}}`, false)
+
+	// 3. Attribute ref with `fixed` must not inherit conflicting `default` from global attribute.
+	c_attr_ref := must_compile_xsd(t, `
+	<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+		<xs:attribute name="mode" type="xs:string" default="auto"/>
+		<xs:element name="r">
+			<xs:complexType>
+				<xs:attribute ref="mode" fixed="strict"/>
+			</xs:complexType>
+		</xs:element>
+	</xs:schema>`)
+	defer destroy(c_attr_ref)
+	expect_xml(t, c_attr_ref, `<r mode="strict"/>`, true)
+	expect_xml(t, c_attr_ref, `<r mode="auto"/>`, false)
+
+	// 4. Nested `xmlns` override inside a grouped `<xs:element>` array.
+	c_ns := must_compile_xsd(t, `
+	<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+		<xs:element name="r">
+			<xs:complexType>
+				<xs:sequence>
+					<xs:element name="a" type="xs:integer"/>
+					<xs:element xmlns:xs="http://www.w3.org/2001/XMLSchema" name="b" type="xs:string"/>
+					<xs:element xmlns:xs="urn:not-xsd" name="ignored" type="xs:string"/>
+				</xs:sequence>
+			</xs:complexType>
+		</xs:element>
+	</xs:schema>`)
+	defer destroy(c_ns)
+	expect_json(t, c_ns, `{"r":{"a":1,"b":"ok"}}`, true)
+	expect_json(t, c_ns, `{"r":{"a":1,"b":"ok","ignored":"no"}}`, false)
+
+	// 5. Large `budget` values (`max(u32)` depth/nodes, `max(u64)` memory) must not overflow/wrap.
+	c_bud := must_compile_xsd(t, `
+	<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+		<xs:element name="x" type="xs:string"/>
+	</xs:schema>`, {budget = {depth = max(u32), nodes = max(u32), memory = max(u64)}})
+	defer destroy(c_bud)
+	expect_json(t, c_bud, `{"x":"hi"}`, true)
+
+	// 6. Raised `budget.depth > 128` preserves XML element ordering inside deep nested sequences.
+	deep_sb := strings.builder_make()
+	defer strings.builder_destroy(&deep_sb)
+	strings.write_string(&deep_sb, `<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType>`)
+	for _ in 0 ..< 135 { strings.write_string(&deep_sb, `<xs:sequence>`) }
+	strings.write_string(&deep_sb, `<xs:element name="a" type="xs:string"/><xs:element name="b" type="xs:string"/>`)
+	for _ in 0 ..< 135 { strings.write_string(&deep_sb, `</xs:sequence>`) }
+	strings.write_string(&deep_sb, `</xs:complexType></xs:element></xs:schema>`)
+	c_deep := must_compile_xsd(t, strings.to_string(deep_sb), {budget = {depth = 200}})
+	defer destroy(c_deep)
+	expect_xml(t, c_deep, `<r><a>1</a><b>2</b></r>`, true)
+	expect_xml(t, c_deep, `<r><b>2</b><a>1</a></r>`, false)
+}

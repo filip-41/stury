@@ -1,15 +1,10 @@
 // Explicit-stack, bounded-depth SQL `CHECK` expression parser.
 package ddl
 
-
-// ============================================================================
-// Explicit-stack, bounded-depth SQL `CHECK` expression parser
-// ============================================================================
-
-@(private = "file")
+@(private)
 Op_Kind :: enum u8 { LParen, Or, And, Not } // ordered by precedence
 
-@(private = "file")
+@(private)
 Op_Entry :: struct {
 	kind: Op_Kind,
 	tok:  Token,
@@ -41,8 +36,10 @@ reduce_op :: proc(p: ^Parser, op: Op_Entry, vals: ^[dynamic]Expr_Index) -> bool 
 
 @(private)
 parse_expr :: proc(p: ^Parser) -> Expr_Index {
-	ops := make([dynamic]Op_Entry, p.a)
-	vals := make([dynamic]Expr_Index, p.a)
+	clear(&p.expr_ops)
+	clear(&p.expr_vals)
+	ops := &p.expr_ops
+	vals := &p.expr_vals
 	paren_depth := 0
 	not_chain := 0
 	expect_operand := true
@@ -56,7 +53,7 @@ parse_expr :: proc(p: ^Parser) -> Expr_Index {
 					p_fail(p, .Depth_Limit, "CHECK expression nesting depth exceeded", p.cur)
 					return NO_EXPR
 				}
-				if !p_push(p, &ops, Op_Entry{kind = okind, tok = p_advance(p)}) {
+				if !p_push(p, ops, Op_Entry{kind = okind, tok = p_advance(p)}) {
 					return NO_EXPR
 				}
 				continue
@@ -66,7 +63,7 @@ parse_expr :: proc(p: ^Parser) -> Expr_Index {
 				return NO_EXPR
 			}
 			atom := parse_predicate_rhs(p, lhs)
-			if p.err.kind != .None || !p_push(p, &vals, atom) {
+			if p.err.kind != .None || !p_push(p, vals, atom) {
 				return NO_EXPR
 			}
 			not_chain = 0
@@ -82,12 +79,12 @@ parse_expr :: proc(p: ^Parser) -> Expr_Index {
 			paren_depth -= 1
 			matched := false
 			for len(ops) > 0 {
-				top := pop(&ops)
+				top := pop(ops)
 				if top.kind == .LParen {
 					matched = true
 					break
 				}
-				if !reduce_op(p, top, &vals) {
+				if !reduce_op(p, top, vals) {
 					return NO_EXPR
 				}
 			}
@@ -97,8 +94,8 @@ parse_expr :: proc(p: ^Parser) -> Expr_Index {
 			}
 			skip_pg_cast(p)
 			if len(vals) > 0 && is_predicate_continuation(p) {
-				pred := parse_predicate_rhs(p, pop(&vals))
-				if p.err.kind != .None || !p_push(p, &vals, pred) {
+				pred := parse_predicate_rhs(p, pop(vals))
+				if p.err.kind != .None || !p_push(p, vals, pred) {
 					return NO_EXPR
 				}
 			}
@@ -109,11 +106,11 @@ parse_expr :: proc(p: ^Parser) -> Expr_Index {
 			tok := p_advance(p)
 			okind: Op_Kind = .And if token_is_kw(p.src, tok, "AND") else .Or
 			for len(ops) > 0 && ops[len(ops) - 1].kind != .LParen && ops[len(ops) - 1].kind >= okind {
-				if !reduce_op(p, pop(&ops), &vals) {
+				if !reduce_op(p, pop(ops), vals) {
 					return NO_EXPR
 				}
 			}
-			if !p_push(p, &ops, Op_Entry{kind = okind, tok = tok}) {
+			if !p_push(p, ops, Op_Entry{kind = okind, tok = tok}) {
 				return NO_EXPR
 			}
 			expect_operand = true
@@ -145,12 +142,12 @@ parse_expr :: proc(p: ^Parser) -> Expr_Index {
 		return NO_EXPR
 	}
 	for len(ops) > 0 {
-		top := pop(&ops)
+		top := pop(ops)
 		if top.kind == .LParen {
 			p_fail(p, .Syntax, "unclosed '(' in CHECK expression", p.cur)
 			return NO_EXPR
 		}
-		if !reduce_op(p, top, &vals) {
+		if !reduce_op(p, top, vals) {
 			return NO_EXPR
 		}
 	}
@@ -186,11 +183,8 @@ parse_predicate_rhs :: proc(p: ^Parser, lhs: Expr_Index) -> Expr_Index {
 		}
 		if p_is_any_kw(p, "TRUE", "FALSE") {
 			bval := p_is_kw(p, "TRUE")
-			lit_idx := p_expr(p, p_advance(p), Expr{kind = .Literal, lit = {kind = .Bool, bool_val = bval}})
-			if lit_idx == NO_EXPR {
-				return NO_EXPR
-			}
-			return p_expr(p, tok, Expr{kind = .Compare, cmp = .Neq if neg else .Eq, lhs = lhs, rhs = lit_idx})
+			p_advance(p)
+			return p_expr(p, tok, Expr{kind = .Is_Bool, lhs = lhs, negated = neg, lit = {kind = .Bool, bool_val = bval}})
 		}
 		// `IS DISTINCT FROM`, `IS UNKNOWN` and the like are not modelled.
 		skip_unsupported_atom(p)
@@ -208,6 +202,13 @@ parse_predicate_rhs :: proc(p: ^Parser, lhs: Expr_Index) -> Expr_Index {
 		lo := parse_term(p)
 		if p.err.kind != .None {
 			return NO_EXPR
+		}
+		if is_arith_op(p.cur.kind) {
+			skip_unsupported_atom(p)
+			if p_eat_kw(p, "AND") {
+				skip_unsupported_atom(p)
+			}
+			return p_unsupported(p, start_tok)
 		}
 		if !p_eat_kw(p, "AND") {
 			p_fail(p, .Syntax, "expected AND in BETWEEN expression", p.cur)
@@ -249,6 +250,7 @@ parse_predicate_rhs :: proc(p: ^Parser, lhs: Expr_Index) -> Expr_Index {
 				p_fail(p, .Syntax, "expected single-character string literal after ESCAPE", p.cur)
 				return NO_EXPR
 			}
+			skip_pg_cast(p)
 			esc = es[0] if len(es) == 1 else 0
 		}
 		return p_expr(p, start_tok, Expr{kind = .Like, lhs = lhs, pattern = pat, escape = esc, negated = neg})
@@ -286,7 +288,10 @@ parse_literal_list :: proc(p: ^Parser, close: Token_Kind) -> (lits: []Literal, n
 	for p.cur.kind != close && p.cur.kind != .Eof && p.err.kind == .None {
 		if l, lok := try_parse_literal(p); lok {
 			skip_pg_cast(p)
-			if l.kind == .Null {
+			if p.cur.kind != .Comma && p.cur.kind != close {
+				all_literal = false
+				skip_to(p, proc(p: ^Parser) -> bool { return p.cur.kind == .Comma || p.cur.kind == .RBracket })
+			} else if l.kind == .Null {
 				null_listed = true
 			} else if !p_push(p, &list, l) {
 				return nil, false, false
@@ -363,6 +368,7 @@ parse_term :: proc(p: ^Parser) -> Expr_Index {
 			if p_is_kw(p, "CASE") { depth += 1 } else if p_is_kw(p, "END") { depth -= 1 }
 			p_advance(p)
 		}
+		skip_pg_cast(p)
 		return p_unsupported(p, tok)
 	}
 	if lit, lok := try_parse_literal(p); lok {
@@ -379,15 +385,33 @@ parse_term :: proc(p: ^Parser) -> Expr_Index {
 		}
 
 		if p.cur.kind == .LParen {
-			if is_unquoted && (ascii_eq_fold(first_raw, "LENGTH") || ascii_eq_fold(first_raw, "CHAR_LENGTH") || ascii_eq_fold(first_raw, "CHARACTER_LENGTH")) {
+			if is_unquoted && (ascii_eq_upper(first_raw, "LENGTH") || ascii_eq_upper(first_raw, "CHAR_LENGTH") || ascii_eq_upper(first_raw, "CHARACTER_LENGTH")) {
 				p_advance(p)
+				// Unwrap `length((col)::text)` and `length(col::text)` as `pg_dump` writes them.
+				arg_depth := 0
+				for p.cur.kind == .LParen {
+					p_advance(p)
+					arg_depth += 1
+				}
 				arg_qual, arg_col, aok := p_read_qualified_name(p)
+				for aok && arg_depth > 0 {
+					skip_pg_cast(p)
+					if p.cur.kind != .RParen {
+						aok = false
+						break
+					}
+					p_advance(p)
+					arg_depth -= 1
+				}
+				if aok {
+					skip_pg_cast(p)
+				}
 				if aok && p.cur.kind == .RParen {
 					p_advance(p)
 					skip_pg_cast(p)
 					return p_expr(p, tok, Expr{kind = .Length_Call, ident = arg_col, table_qual = arg_qual})
 				}
-				skip_open_parens(p, 1)
+				skip_open_parens(p, 1 + arg_depth)
 			} else {
 				skip_balanced_parens(p)
 			}
@@ -418,4 +442,3 @@ parse_term :: proc(p: ^Parser) -> Expr_Index {
 	skip_unsupported_atom(p)
 	return p_unsupported(p, tok)
 }
-
