@@ -30,22 +30,14 @@ index_byte :: proc "contextless" (s: string, b: u8) -> int {
 }
 
 @(private = "file")
-parse_i64 :: proc "contextless" (s: string) -> (val: i64, ok: bool) {
+parse_positive_i64 :: proc "contextless" (s: string) -> (val: i64, ok: bool) {
 	if len(s) == 0 {
 		return 0, false
 	}
-	neg := false
-	i := 0
-	if s[0] == '-' {
-		neg = true
-		i = 1
-	} else if s[0] == '+' {
-		i = 1
-	}
+	i := 1 if s[0] == '+' else 0
 	if i >= len(s) {
 		return 0, false
 	}
-	limit := u64(max(i64)) + (1 if neg else 0)
 	acc: u64 = 0
 	for ; i < len(s); i += 1 {
 		c := s[i]
@@ -53,16 +45,13 @@ parse_i64 :: proc "contextless" (s: string) -> (val: i64, ok: bool) {
 			return 0, false
 		}
 		d := u64(c - '0')
-		if acc > (limit - d) / 10 {
+		if acc > (u64(max(i64)) - d) / 10 {
 			return 0, false
 		}
 		acc = acc * 10 + d
 	}
-	if neg {
-		if acc == u64(max(i64)) + 1 {
-			return min(i64), true
-		}
-		return -i64(acc), true
+	if acc == 0 {
+		return 0, false
 	}
 	return i64(acc), true
 }
@@ -97,6 +86,70 @@ has_controller :: proc "contextless" (controllers, target: string) -> bool {
 	return false
 }
 
+@(private)
+is_safe_cgroup_subpath :: proc "contextless" (sub: string) -> bool {
+	if len(sub) == 0 || sub[0] != '/' {
+		return false
+	}
+	i := 0
+	for i < len(sub) {
+		if sub[i] == '/' {
+			i += 1
+			continue
+		}
+		start := i
+		for i < len(sub) && sub[i] != '/' {
+			if sub[i] == 0 {
+				return false
+			}
+			i += 1
+		}
+		if sub[start:i] == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+join_cgroup_path :: proc "contextless" (buf: []u8, root, sub, file: string) -> (string, bool) {
+	s := sub
+	for len(s) > 0 && s[len(s) - 1] == '/' {
+		s = s[:len(s) - 1]
+	}
+	need := len(root) + len(s) + len(file)
+	if need > len(buf) {
+		return "", false
+	}
+	off := copy(buf, root)
+	off += copy(buf[off:], s)
+	off += copy(buf[off:], file)
+	return string(buf[:off]), true
+}
+
+@(private)
+parent_subpath :: proc "contextless" (sub: string) -> (string, bool) {
+	s := sub
+	for len(s) > 0 && s[len(s) - 1] == '/' {
+		s = s[:len(s) - 1]
+	}
+	if len(s) == 0 {
+		return "", false
+	}
+	for i := len(s) - 1; i >= 0; i -= 1 {
+		if s[i] == '/' {
+			return s[:i], true
+		}
+	}
+	return "", true
+}
+
+when ODIN_TEST {
+	is_safe_cgroup_subpath_for_test :: proc "contextless" (sub: string) -> bool { return is_safe_cgroup_subpath(sub) }
+	join_cgroup_path_for_test :: proc "contextless" (buf: []u8, root, sub, file: string) -> (string, bool) { return join_cgroup_path(buf, root, sub, file) }
+	parent_subpath_for_test :: proc "contextless" (sub: string) -> (string, bool) { return parent_subpath(sub) }
+}
+
 // Parses a Linux cgroup v2 `cpu.max` file (`"<quota> <period>"`, or `"max <period>"`).
 // Returns `(cores, true)` for a finite positive quota rounded up to whole cores (at least 1), or `(0, false)` when
 // unlimited (`"max"`) or malformed.
@@ -109,12 +162,8 @@ parse_cgroup_v2_cpu_max :: proc "contextless" (data: string) -> (cores: int, ok:
 	for i < len(s) && !is_ascii_space(s[i]) {
 		i += 1
 	}
-	quota_str := s[:i]
-	if quota_str == "max" {
-		return 0, false
-	}
-	quota, qok := parse_i64(quota_str)
-	if !qok || quota <= 0 {
+	quota, qok := parse_positive_i64(s[:i])
+	if !qok {
 		return 0, false
 	}
 	for i < len(s) && is_ascii_space(s[i]) {
@@ -130,8 +179,8 @@ parse_cgroup_v2_cpu_max :: proc "contextless" (data: string) -> (cores: int, ok:
 	if j != len(s) {
 		return 0, false
 	}
-	period, pok := parse_i64(s[i:j])
-	if !pok || period <= 0 {
+	period, pok := parse_positive_i64(s[i:j])
+	if !pok {
 		return 0, false
 	}
 	return quota_to_cores(quota, period), true
@@ -141,12 +190,12 @@ parse_cgroup_v2_cpu_max :: proc "contextless" (data: string) -> (cores: int, ok:
 // Returns `(cores, true)` for positive quota & period rounded up to whole cores (at least 1), or `(0, false)` when
 // unlimited (`<= 0`) or malformed.
 parse_cgroup_v1_quota :: proc "contextless" (quota_data, period_data: string) -> (cores: int, ok: bool) {
-	quota, qok := parse_i64(trim_ascii_space(quota_data))
-	if !qok || quota <= 0 {
+	quota, qok := parse_positive_i64(trim_ascii_space(quota_data))
+	if !qok {
 		return 0, false
 	}
-	period, pok := parse_i64(trim_ascii_space(period_data))
-	if !pok || period <= 0 {
+	period, pok := parse_positive_i64(trim_ascii_space(period_data))
+	if !pok {
 		return 0, false
 	}
 	return quota_to_cores(quota, period), true

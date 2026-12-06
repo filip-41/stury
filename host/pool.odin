@@ -51,26 +51,46 @@ Pool :: struct {
 
 when ODIN_TEST {
 	@(private = "file")
+	Test_Spawn_Hook :: struct {
+		pool: uintptr,
+		fn:   proc(procedure: thread.Thread_Proc) -> ^thread.Thread,
+	}
+	@(private = "file")
 	test_spawn_mu: sync.Mutex
 	@(private = "file")
-	test_spawn_pool: ^Pool
-	@(private = "file")
-	test_spawn_fn: proc(procedure: thread.Thread_Proc) -> ^thread.Thread
+	test_spawn_hooks: [16]Test_Spawn_Hook
 
-	// Installs an optional per-pool thread-creation hook in tests to exercise partial `thread.create` failures.
+	// Installs or clears (`fn == nil`) a per-pool thread-creation hook in tests to exercise `thread.create` failures.
 	set_spawn_thread_for_test :: proc(pool: ^Pool, fn: proc(procedure: thread.Thread_Proc) -> ^thread.Thread) {
+		if pool == nil {
+			return
+		}
+		key := uintptr(pool)
 		sync.mutex_guard(&test_spawn_mu)
-		test_spawn_pool = pool
-		test_spawn_fn = fn
+		for &e in test_spawn_hooks {
+			if e.pool == key {
+				e = {} if fn == nil else {pool = key, fn = fn}
+				return
+			}
+		}
+		if fn != nil {
+			for &e in test_spawn_hooks {
+				if e.pool == 0 {
+					e = {pool = key, fn = fn}
+					return
+				}
+			}
+		}
 	}
 }
 
-// Per-thread ownership bitstack for nested/concurrent `start`..`finish` pairs on a busy pool: a call that loses the
-// `pool.active` CAS records a 0 bit so its matching `finish` returns without touching `pool`.
+// Per-thread ownership bitstack for nested/concurrent `start`..`finish` pairs on a busy pool: top 16 bits hold the
+// nesting depth and low 48 bits hold per-level ownership (a call that loses the `pool.active` CAS records a 0 bit so
+// its matching `finish` returns without touching `pool`).
+@(private = "file")
+OWN_BITS :: 48
 @(private = "file", thread_local)
-tl_owned_bits: u64
-@(private = "file", thread_local)
-tl_depth: int
+tl_own: u64
 
 // A helper that has taken a task can lose its core to another process, and the caller then waits for it. On a loaded
 // host that wait can exceed what the extra helpers save. Each task's width shrinks by a quarter when the wait is over
@@ -162,8 +182,15 @@ spawn_children :: proc(pool: ^Pool, index: int) {
 	context.allocator = runtime.heap_allocator()
 	for &h in pool.helpers[min(2 * index + 2, len(pool.helpers)):min(2 * index + 4, len(pool.helpers))] {
 		when ODIN_TEST {
+			key := uintptr(pool)
 			sync.mutex_lock(&test_spawn_mu)
-			fn := test_spawn_fn if test_spawn_pool == pool else nil
+			fn: proc(procedure: thread.Thread_Proc) -> ^thread.Thread
+			for e in test_spawn_hooks {
+				if e.pool == key {
+					fn = e.fn
+					break
+				}
+			}
 			sync.mutex_unlock(&test_spawn_mu)
 			h.thread = fn(helper_main) if fn != nil else thread.create(helper_main)
 		} else {
@@ -172,9 +199,9 @@ spawn_children :: proc(pool: ^Pool, index: int) {
 		if h.thread != nil {
 			h.thread.data = &h
 			thread.start(h.thread)
-			sync.atomic_add(&pool.settled, 1)
+			intrinsics.atomic_add_explicit(&pool.settled, 1, .Release)
 		} else {
-			sync.atomic_add(&pool.settled, subtree_size(h.index, len(pool.helpers)))
+			intrinsics.atomic_add_explicit(&pool.settled, subtree_size(h.index, len(pool.helpers)), .Release)
 		}
 	}
 }
@@ -182,8 +209,8 @@ spawn_children :: proc(pool: ^Pool, index: int) {
 // Once every lazy spawn attempt has settled, compacts `pool.live` to the actually spawned helpers and shrinks
 // `pool.runner.threads` and cached widths so refused slots are never handed work again.
 @(private = "file")
-compact_live_helpers :: proc(pool: ^Pool) {
-	if !pool.spawned || pool.compacted || sync.atomic_load(&pool.settled) < len(pool.helpers) {
+compact_live_helpers :: #force_no_inline proc(pool: ^Pool) {
+	if intrinsics.atomic_load_explicit(&pool.settled, .Acquire) < len(pool.helpers) {
 		return
 	}
 	alive := 0
@@ -195,7 +222,7 @@ compact_live_helpers :: proc(pool: ^Pool) {
 	}
 	if alive < pool.live_count {
 		pool.live_count = alive
-		pool.runner.threads = alive
+		intrinsics.atomic_store_explicit(&pool.runner.threads, alive, .Relaxed)
 		for &w in pool.widths {
 			if w.task != nil && w.width > alive {
 				w.width = alive
@@ -213,13 +240,13 @@ pool_destroy :: proc(pool: ^Pool) {
 	}
 	assert(!intrinsics.atomic_load_explicit(&pool.active, .Acquire), "host.Pool destroyed while a call is active")
 	// Until every start has been tried, a helper's `thread` does not show whether it runs.
-	for pool.spawned && sync.atomic_load(&pool.settled) < len(pool.helpers) {
+	for pool.spawned && intrinsics.atomic_load_explicit(&pool.settled, .Acquire) < len(pool.helpers) {
 		thread.yield()
 	}
 	pool.task = nil
 	for &h in pool.helpers {
 		if h.thread != nil {
-			if sync.atomic_exchange(&h.ready, HANDED) == SLEEPING {
+			if intrinsics.atomic_exchange_explicit(&h.ready, HANDED, .Release) == SLEEPING {
 				sync.futex_signal(&h.ready)
 			}
 		}
@@ -228,6 +255,9 @@ pool_destroy :: proc(pool: ^Pool) {
 		if h.thread != nil {
 			thread.destroy(h.thread)
 		}
+	}
+	when ODIN_TEST {
+		set_spawn_thread_for_test(pool, nil)
 	}
 	delete(pool.live, runtime.heap_allocator())
 	delete(pool.helpers, runtime.heap_allocator())
@@ -240,23 +270,28 @@ pool_destroy :: proc(pool: ^Pool) {
 @(private = "file")
 start :: proc(data: rawptr, n: int, task: proc(arg: rawptr), arg: rawptr) {
 	pool := (^Pool)(data)
+	own := tl_own
+	depth := own >> OWN_BITS
 	owned := false
-	if tl_depth >= 0 && tl_depth < 64 {
+	if depth < OWN_BITS {
 		_, owned = intrinsics.atomic_compare_exchange_strong_explicit(&pool.active, false, true, .Acquire, .Relaxed)
-		bit := u64(1) << uint(tl_depth)
+		bit := u64(1) << depth
 		if owned {
-			tl_owned_bits |= bit
+			own |= bit
 		} else {
-			tl_owned_bits &~= bit
+			own &~= bit
 		}
 	}
-	tl_depth += 1
+	own += u64(1) << OWN_BITS
+	tl_own = own
 	if !owned {
 		return
 	}
-	compact_live_helpers(pool)
+	if pool.spawned && !pool.compacted {
+		compact_live_helpers(pool)
+	}
 	pool.began = time.tick_now()
-	sync.atomic_store(&pool.spin, pool.ended == {} || time.tick_diff(pool.ended, pool.began) < SPIN)
+	intrinsics.atomic_store_explicit(&pool.spin, pool.ended == {} || time.tick_diff(pool.ended, pool.began) < SPIN, .Relaxed)
 	pool.task, pool.arg = task, arg
 	// A helper that takes a nil task stops, which is how `pool_destroy` ends them.
 	if task != nil {
@@ -267,16 +302,16 @@ start :: proc(data: rawptr, n: int, task: proc(arg: rawptr), arg: rawptr) {
 		pool.handed = 0
 	}
 	pool.spawning = !pool.spawned && pool.handed > 0
-	sync.atomic_store(&pool.pending, pool.handed)
+	intrinsics.atomic_store_explicit(&pool.pending, pool.handed, .Relaxed)
 	if pool.spawning {
 		for h in pool.live[:pool.handed] {
-			sync.atomic_store(&h.ready, HANDED)
+			intrinsics.atomic_store_explicit(&h.ready, HANDED, .Release)
 		}
 		pool.spawned = true
 		spawn_children(pool, -1)
 	} else {
 		for h in pool.live[:pool.handed] {
-			if sync.atomic_exchange(&h.ready, HANDED) == SLEEPING {
+			if intrinsics.atomic_exchange_explicit(&h.ready, HANDED, .Release) == SLEEPING {
 				sync.futex_signal(&h.ready)
 			}
 		}
@@ -288,44 +323,58 @@ start :: proc(data: rawptr, n: int, task: proc(arg: rawptr), arg: rawptr) {
 @(private = "file")
 finish :: proc(data: rawptr) {
 	FINISH_SPINS :: 1024
-	assert(tl_depth > 0, "host.Pool finish without start")
-	tl_depth -= 1
-	owned := false
-	if tl_depth < 64 {
-		bit := u64(1) << uint(tl_depth)
-		owned = (tl_owned_bits & bit) != 0
-		tl_owned_bits &~= bit
+	own := tl_own
+	depth := own >> OWN_BITS
+	if depth == 0 {
+		assert(false, "host.Pool finish without start")
+		return
 	}
+	depth -= 1
+	own -= u64(1) << OWN_BITS
+	owned := false
+	if depth < OWN_BITS {
+		bit := u64(1) << depth
+		owned = (own & bit) != 0
+		own &~= bit
+	}
+	tl_own = own
 	if !owned {
 		return
 	}
 	pool := (^Pool)(data)
-	if sync.atomic_load(&pool.pending) > 0 {
+	pending := intrinsics.atomic_load_explicit(&pool.pending, .Acquire)
+	if pending > 0 {
 		for h in pool.live[:pool.handed] {
-			if sync.atomic_load(&h.ready) == HANDED {
-				if _, took := sync.atomic_compare_exchange_strong(&h.ready, HANDED, IDLE); took {
-					sync.atomic_sub(&pool.pending, 1)
+			if intrinsics.atomic_load_explicit(&h.ready, .Relaxed) == HANDED {
+				if _, took := intrinsics.atomic_compare_exchange_strong_explicit(&h.ready, HANDED, IDLE, .Relaxed, .Relaxed); took {
+					if intrinsics.atomic_sub_explicit(&pool.pending, 1, .Relaxed) == 1 {
+						break
+					}
 				}
 			}
 		}
+		pending = intrinsics.atomic_load_explicit(&pool.pending, .Acquire)
 	}
 	now: time.Tick
 	wait: time.Duration
-	if sync.atomic_load(&pool.pending) > 0 {
+	if pending > 0 {
 		waited := time.tick_now()
-		for spins := 0; sync.atomic_load(&pool.pending) > 0; spins += 1 {
+		for spins := 0; intrinsics.atomic_load_explicit(&pool.pending, .Relaxed) > 0; spins += 1 {
 			if spins < FINISH_SPINS {
 				intrinsics.cpu_relax()
 			} else {
 				thread.yield()
 			}
 		}
+		_ = intrinsics.atomic_load_explicit(&pool.pending, .Acquire)
 		now = time.tick_now()
 		wait = time.tick_diff(waited, now)
 	} else {
 		now = time.tick_now()
 	}
-	compact_live_helpers(pool)
+	if pool.spawned && !pool.compacted {
+		compact_live_helpers(pool)
+	}
 	if pool.current != nil && !pool.spawning {
 		adapt_width(pool, time.tick_diff(pool.began, now), wait)
 	}
@@ -385,10 +434,10 @@ helper_main :: proc(t: ^thread.Thread) {
 	pool := h.pool
 	spawn_children(pool, h.index)
 	for {
-		if sync.atomic_load(&h.ready) == IDLE {
-			park(&h.ready, sync.atomic_load(&pool.spin))
+		if intrinsics.atomic_load_explicit(&h.ready, .Relaxed) == IDLE {
+			park(&h.ready, intrinsics.atomic_load_explicit(&pool.spin, .Relaxed))
 		}
-		if _, took := sync.atomic_compare_exchange_strong(&h.ready, HANDED, TAKEN); !took {
+		if _, took := intrinsics.atomic_compare_exchange_strong_explicit(&h.ready, HANDED, TAKEN, .Acquire, .Relaxed); !took {
 			continue
 		}
 		if pool.task == nil {
@@ -397,9 +446,9 @@ helper_main :: proc(t: ^thread.Thread) {
 		pool.task(pool.arg)
 		free_all(context.temp_allocator)
 		// Set to idle before the helper counts as done, so the next `start` cannot hand it a task that this store
-		// overwrites.
-		sync.atomic_store(&h.ready, IDLE)
-		sync.atomic_sub(&pool.pending, 1)
+		// overwrites. The `.Release` decrement below orders this store and task writes before `finish` returns.
+		intrinsics.atomic_store_explicit(&h.ready, IDLE, .Relaxed)
+		intrinsics.atomic_sub_explicit(&pool.pending, 1, .Release)
 	}
 }
 
@@ -408,19 +457,25 @@ helper_main :: proc(t: ^thread.Thread) {
 @(private = "file")
 park :: proc(ready: ^sync.Futex, spin: bool) {
 	if spin {
-		began := time.tick_now()
-		for spins := 0; ; spins += 1 {
-			if sync.atomic_load(ready) != IDLE {
+		for _ in 0 ..< 64 {
+			if intrinsics.atomic_load_explicit(ready, .Relaxed) != IDLE {
 				return
 			}
-			if spins % 64 == 0 && time.tick_since(began) > SPIN {
+			intrinsics.cpu_relax()
+		}
+		began := time.tick_now()
+		for spins := 1; ; spins += 1 {
+			if intrinsics.atomic_load_explicit(ready, .Relaxed) != IDLE {
+				return
+			}
+			if spins & 63 == 0 && time.tick_since(began) > SPIN {
 				break
 			}
 			intrinsics.cpu_relax()
 		}
 	}
-	if _, ok := sync.atomic_compare_exchange_strong(ready, IDLE, SLEEPING); ok {
-		for sync.atomic_load(ready) == SLEEPING {
+	if _, ok := intrinsics.atomic_compare_exchange_strong_explicit(ready, IDLE, SLEEPING, .Relaxed, .Relaxed); ok {
+		for intrinsics.atomic_load_explicit(ready, .Relaxed) == SLEEPING {
 			sync.futex_wait(ready, SLEEPING)
 		}
 	}

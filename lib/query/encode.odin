@@ -29,6 +29,13 @@ encode_base :: proc(h: ^Heap, s: string, base: Base, pad: bool) -> (res: Value, 
 	}
 	options64 := base64.Encode_Options{} if pad else {.No_Padding}
 	options32 := base32.Encode_Options{} if pad else {.No_Padding}
+	if base == .Base32 {
+		if len(data) > (max(int) - 7) / 8 * 5 {
+			return NULL, fail_memory(h)
+		}
+	} else if _, ok := spell.base64_room(len(data)); !ok {
+		return NULL, fail_memory(h)
+	}
 	n := base32.encoded_len(data, options32) if base == .Base32 else base64.encoded_len(data, options64)
 	v, bytes := make_text(h, n) or_return
 	out := bytes[:n]
@@ -56,12 +63,13 @@ Decode_Fault :: enum u8 {
 // U+FFFD, or the fault that is in `s`.
 @(require_results)
 decode_base :: proc(h: ^Heap, s: string, base: Base) -> (res: Value, fault: Decode_Fault, status: Status) {
+	alloc := heap_allocator(h)
 	room := len(s) / 8 * 5 + 4 if base == .Base32 else len(s) / 4 * 3 + 2
-	out := make([]u8, room, h.allocator)
+	out := make([]u8, room, alloc)
 	if out == nil {
 		return NULL, .None, fail_memory(h)
 	}
-	defer delete(out, h.allocator)
+	defer delete(out, alloc)
 	decoded: []u8
 	malformed, failed: bool
 	switch base {
@@ -85,7 +93,7 @@ decode_base :: proc(h: ^Heap, s: string, base: Base) -> (res: Value, fault: Deco
 	return v, .None, st
 }
 
-@(private)
+@(private = "file")
 has_bad_digit :: proc(s: string, base: Base) -> bool {
 	end := len(s)
 	for end > 0 && s[end - 1] == '=' {
@@ -115,7 +123,10 @@ text_lossy :: proc(h: ^Heap, bytes: []u8) -> (res: Value, status: Status) {
 		return text_value(h, string(bytes))
 	}
 	// Each byte becomes at most one three-byte U+FFFD, so the appends below never grow the array.
-	fixed, err := make([dynamic]u8, 0, 3 * len(bytes), h.allocator)
+	if len(bytes) > max(int) / 3 {
+		return NULL, fail_memory(h)
+	}
+	fixed, err := make([dynamic]u8, 0, 3 * len(bytes), heap_allocator(h))
 	if err != nil {
 		return NULL, fail_memory(h)
 	}
@@ -136,7 +147,7 @@ text_lossy :: proc(h: ^Heap, bytes: []u8) -> (res: Value, status: Status) {
 
 @(private)
 HEX_DIGITS :: "0123456789abcdef"
-@(private)
+@(private = "file")
 HEX_DIGITS_UPPER :: "0123456789ABCDEF"
 
 // `s` as lowercase hex.
@@ -153,11 +164,12 @@ encode_hex :: proc(h: ^Heap, s: string) -> (res: Value, status: Status) {
 // The text of the bytes hex text `s` holds, each ill-formed UTF-8 sequence one U+FFFD.
 @(require_results)
 decode_hex :: proc(h: ^Heap, s: string) -> (res: Value, ok: bool, status: Status) {
-	out := make([]u8, len(s) / 2, h.allocator)
+	alloc := heap_allocator(h)
+	out := make([]u8, len(s) / 2, alloc)
 	if out == nil && len(s) >= 2 {
 		return NULL, false, fail_memory(h)
 	}
-	defer delete(out, h.allocator)
+	defer delete(out, alloc)
 	decoded, valid := hex.decode_into_buffer(transmute([]u8)s, out)
 	if !valid {
 		return NULL, false, .Ok

@@ -1,5 +1,6 @@
 package render
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:io"
 import "stury:lib/core/tape"
@@ -59,9 +60,9 @@ Mode :: enum u8 {
 
 @(private)
 Cell_Kind :: enum u8 {
-	Text,
-	Numeric,
-	Empty, // absent or null; ignored by auto numeric-column detection
+	Empty   = 0, // absent or null; ignored by auto numeric-column detection
+	Numeric = 1,
+	Text    = 2,
 }
 
 @(private)
@@ -85,6 +86,10 @@ Key_Span :: struct {
 
 @(private = "file")
 COLUMN_GAP_STR :: "  "
+@(private = "file")
+FILL_SPACES :: u64(0x2020_2020_2020_2020)
+@(private = "file")
+FILL_DASHES :: u64(0x2D2D_2D2D_2D2D_2D2D)
 
 // Inline column capacity before `Column_Metrics` spills to the caller's allocator.
 @(private = "file")
@@ -174,6 +179,7 @@ column_metrics_drop :: proc(m: ^Column_Metrics) {
 }
 
 // Computes column widths (when `want_widths`) and per-column auto numeric right-alignment in one row-major pass.
+// Invariant: `len(grid.cells) >= grid.rows * len(grid.headers)`.
 @(private = "file", require_results)
 column_metrics_compute :: proc(
 	m: ^Column_Metrics,
@@ -181,8 +187,8 @@ column_metrics_compute :: proc(
 	no_header, want_widths: bool,
 	min_left, min_right: int,
 	allocator: runtime.Allocator,
-) -> runtime.Allocator_Error {
-	m^ = {allocator = allocator}
+) -> runtime.Allocator_Error #no_bounds_check {
+	m.widths, m.right, m.allocator = nil, nil, allocator
 	cols := len(grid.headers)
 
 	if want_widths {
@@ -195,15 +201,20 @@ column_metrics_compute :: proc(
 			raw := tape.alloc_exact(cols * size_of(int), align_of(int), allocator) or_return
 			m.widths = ([^]int)(raw_data(raw))[:cols]
 		}
-		for c in 0 ..< cols {
-			m.widths[c] = 0 if no_header else grid.headers[c].width
+		if no_header {
+			runtime.mem_zero(raw_data(m.widths), cols * size_of(int))
+		} else {
+			headers := grid.headers[:]
+			for c in 0 ..< cols {
+				m.widths[c] = headers[c].width
+			}
 		}
 	}
 
-	Col_State :: enum u8 { Empty, Numeric, Mixed }
-	#assert(size_of(Col_State) == size_of(bool))
+	#assert(size_of(u8) == size_of(bool))
 	if cols <= METRIC_STACK_COLS {
 		m.right = m.right_buf[:cols]
+		runtime.mem_zero(raw_data(m.right), cols)
 	} else {
 		raw, err := tape.alloc_exact(cols, 1, allocator, zero = true)
 		if err != nil {
@@ -212,31 +223,37 @@ column_metrics_compute :: proc(
 		}
 		m.right = ([^]bool)(raw_data(raw))[:cols]
 	}
-	states := transmute([]Col_State)m.right
+	states := transmute([]u8)m.right
+	cells := raw_data(grid.cells)
 
-	if grid.rows > 0 {
-		for r in 0 ..< grid.rows {
-			for cell, c in grid.cells[r * cols:][:cols] {
-				if want_widths && cell.width > m.widths[c] {
-					m.widths[c] = cell.width
-				}
-				if cell.kind == .Numeric {
-					if states[c] == .Empty {
-						states[c] = .Numeric
+	// Bitwise OR over `Cell_Kind` (`Empty=0, Numeric=1, Text=2`) yields `1` iff column has >= 1 numeric and 0 text cells.
+	scan_metrics :: #force_inline proc "contextless" (
+		cells: [^]Cell_Span, rows, cols: int, widths: [^]int, states: []u8, right: []bool, min_left, min_right: int, $WANT_WIDTHS: bool,
+	) #no_bounds_check {
+		for r in 0 ..< rows {
+			row := cells[r * cols:]
+			for c in 0 ..< cols {
+				cell := row[c]
+				when WANT_WIDTHS {
+					if cell.width > widths[c] {
+						widths[c] = cell.width
 					}
-				} else if cell.kind == .Text {
-					states[c] = .Mixed
 				}
+				states[c] |= u8(cell.kind)
+			}
+		}
+		for c in 0 ..< cols {
+			is_right := states[c] == u8(Cell_Kind.Numeric)
+			right[c] = is_right
+			when WANT_WIDTHS {
+				widths[c] = max(widths[c], min_right if is_right else min_left)
 			}
 		}
 	}
-
-	for c in 0 ..< cols {
-		is_right := states[c] == .Numeric
-		m.right[c] = is_right
-		if want_widths {
-			m.widths[c] = max(m.widths[c], min_right if is_right else min_left)
-		}
+	if want_widths {
+		scan_metrics(cells, grid.rows, cols, raw_data(m.widths), states, m.right, min_left, min_right, true)
+	} else {
+		scan_metrics(cells, grid.rows, cols, nil, states, m.right, min_left, min_right, false)
 	}
 	return nil
 }
@@ -245,11 +262,11 @@ column_metrics_compute :: proc(
 emit_plain_table :: proc(out: ^write.Out, grid: ^Render_Grid, opts: Options, allocator: runtime.Allocator) -> write.Error {
 	cols := len(grid.headers)
 	metrics: Column_Metrics
-	defer column_metrics_drop(&metrics)
 	min_w := 1 if (!opts.compact && !opts.no_header) else 0
 	if merr := column_metrics_compute(&metrics, grid, opts.no_header, true, min_w, min_w, allocator); merr != nil {
 		return merr
 	}
+	defer column_metrics_drop(&metrics)
 	if !opts.no_header {
 		emit_plain_row(out, grid.text_buf[:], grid.headers[:], metrics.widths, metrics.right, true)
 		if !opts.compact {
@@ -260,7 +277,7 @@ emit_plain_table :: proc(out: ^write.Out, grid: ^Render_Grid, opts: Options, all
 				if c > 0 {
 					put_str(out, COLUMN_GAP_STR)
 				}
-				put_repeat_byte(out, '-', metrics.widths[c])
+				put_repeat_fill(out, FILL_DASHES, metrics.widths[c])
 			}
 			write.put_byte(out, '\n')
 		}
@@ -274,8 +291,63 @@ emit_plain_table :: proc(out: ^write.Out, grid: ^Render_Grid, opts: Options, all
 	return out.err
 }
 
+// Writes `[prefix][leading spaces][cell][trailing spaces][suffix]` in one buffer check when within `ROOM_MAX - 8`.
+// Invariant: `cell` lies within `buf`.
 @(private = "file")
-emit_plain_row :: proc(out: ^write.Out, buf: []u8, cells: []Cell_Span, widths: []int, right: []bool, is_header: bool) {
+emit_cell_padded :: #force_inline proc(
+	out: ^write.Out, buf: []u8, cell: Cell_Span, pad: int, align_right, pad_trailing, has_prefix: bool, $PREFIX: string, $SUFFIX: u8,
+) -> bool #no_bounds_check {
+	need_pad := pad if (align_right || pad_trailing) else 0
+	prefix_n := len(PREFIX) if has_prefix else 0
+	suffix_n := 1 when SUFFIX != 0 else 0
+	if cell.n <= write.ROOM_MAX && need_pad <= write.ROOM_MAX && prefix_n + cell.n + need_pad + suffix_n <= write.ROOM_MAX - 8 {
+		total := prefix_n + cell.n + need_pad + suffix_n
+		if out.size - out.cursor < total + 8 {
+			if write.room(out, total + 8) == nil || out.err != nil {
+				return false
+			}
+		}
+		p := out.buf[out.cursor:]
+		if has_prefix {
+			#assert(len(PREFIX) == 2)
+			p[0], p[1] = PREFIX[0], PREFIX[1]
+			p = p[2:]
+		}
+		if align_right && need_pad > 0 {
+			p = fill_bytes_slop(p, FILL_SPACES, need_pad)
+		}
+		if cell.n > 0 {
+			copy_small(p, raw_data(buf)[cell.lo:], cell.n)
+			p = p[cell.n:]
+		}
+		if !align_right && need_pad > 0 {
+			p = fill_bytes_slop(p, FILL_SPACES, need_pad)
+		}
+		when SUFFIX != 0 {
+			p[0] = SUFFIX
+		}
+		out.cursor += total
+		return true
+	}
+	if out.err != nil {
+		return false
+	}
+	if has_prefix {
+		put_str(out, PREFIX)
+	}
+	put_padded_cell(out, string(buf[cell.lo:][:cell.n]), pad, align_right, pad_trailing)
+	when SUFFIX != 0 {
+		write.put_byte(out, SUFFIX)
+	}
+	return out.err == nil
+}
+
+// Invariant: `len(widths) >= len(cells)`, `len(right) >= len(cells)`, and every `Cell_Span` in `cells` lies in `buf`.
+@(private = "file")
+emit_plain_row :: proc(out: ^write.Out, buf: []u8, cells: []Cell_Span, widths: []int, right: []bool, is_header: bool) #no_bounds_check {
+	if out.err != nil {
+		return
+	}
 	// Skip empty trailing cells so left-aligned rows emit no trailing spaces.
 	last_visible := -1
 	#reverse for cell, c in cells {
@@ -289,15 +361,12 @@ emit_plain_row :: proc(out: ^write.Out, buf: []u8, cells: []Cell_Span, widths: [
 		return
 	}
 	for c in 0 ..= last_visible {
-		if out.err != nil {
+		cell := cells[c]
+		pad := max(widths[c] - cell.width, 0)
+		align_right := right[c] && (is_header || cell.kind == .Numeric)
+		if !emit_cell_padded(out, buf, cell, pad, align_right, c < last_visible, c > 0, COLUMN_GAP_STR, 0) {
 			return
 		}
-		if c > 0 {
-			put_str(out, COLUMN_GAP_STR)
-		}
-		cell := cells[c]
-		align_right := right[c] && (is_header || cell.kind == .Numeric)
-		put_padded_cell(out, string(buf[cell.lo:][:cell.n]), max(widths[c] - cell.width, 0), align_right, c < last_visible)
 	}
 	write.put_byte(out, '\n')
 }
@@ -306,11 +375,11 @@ emit_plain_row :: proc(out: ^write.Out, buf: []u8, cells: []Cell_Span, widths: [
 emit_markdown_table :: proc(out: ^write.Out, grid: ^Render_Grid, opts: Options, allocator: runtime.Allocator) -> write.Error {
 	cols := len(grid.headers)
 	metrics: Column_Metrics
-	defer column_metrics_drop(&metrics)
 	// GFM divider cells use at least 3 dashes (`---`, or `---:` = 4 chars for right-aligned columns).
 	if merr := column_metrics_compute(&metrics, grid, false, !opts.compact, 3, 4, allocator); merr != nil {
 		return merr
 	}
+	defer column_metrics_drop(&metrics)
 
 	emit_markdown_row(out, grid.text_buf[:], grid.headers[:], metrics.widths, metrics.right, opts.compact)
 	if out.err != nil {
@@ -326,10 +395,10 @@ emit_markdown_table :: proc(out: ^write.Out, grid: ^Render_Grid, opts: Options, 
 		} else {
 			put_str(out, "| ")
 			if is_right {
-				put_repeat_byte(out, '-', max(metrics.widths[c] - 1, 3))
+				put_repeat_fill(out, FILL_DASHES, max(metrics.widths[c] - 1, 3))
 				write.put_byte(out, ':')
 			} else {
-				put_repeat_byte(out, '-', max(metrics.widths[c], 3))
+				put_repeat_fill(out, FILL_DASHES, max(metrics.widths[c], 3))
 			}
 			write.put_byte(out, ' ')
 		}
@@ -345,25 +414,23 @@ emit_markdown_table :: proc(out: ^write.Out, grid: ^Render_Grid, opts: Options, 
 	return out.err
 }
 
+// Invariant: when `!compact`, `len(widths) >= len(cells)` and `len(right) >= len(cells)`; every `Cell_Span` lies in `buf`.
 @(private = "file")
-emit_markdown_row :: proc(out: ^write.Out, buf: []u8, cells: []Cell_Span, widths: []int, right: []bool, compact: bool) {
+emit_markdown_row :: proc(out: ^write.Out, buf: []u8, cells: []Cell_Span, widths: []int, right: []bool, compact: bool) #no_bounds_check {
+	if out.err != nil {
+		return
+	}
 	if compact {
 		for cell in cells {
-			if out.err != nil {
+			if !emit_cell_padded(out, buf, cell, 0, false, false, true, "| ", ' ') {
 				return
 			}
-			put_str(out, "| ")
-			put_str(out, string(buf[cell.lo:][:cell.n]))
-			write.put_byte(out, ' ')
 		}
 	} else {
 		for cell, c in cells {
-			if out.err != nil {
+			if !emit_cell_padded(out, buf, cell, max(widths[c] - cell.width, 0), right[c], true, true, "| ", ' ') {
 				return
 			}
-			put_str(out, "| ")
-			put_padded_cell(out, string(buf[cell.lo:][:cell.n]), max(widths[c] - cell.width, 0), right[c], true)
-			write.put_byte(out, ' ')
 		}
 	}
 	put_str(out, "|\n")
@@ -374,54 +441,80 @@ put_str :: #force_inline proc(out: ^write.Out, s: string) {
 	write.put(out, transmute([]u8)s)
 }
 
+// Writes `n` repeated bytes from `fill` at `p`. Invariant: caller guarantees `>= n + 8` writable bytes at `p`.
 @(private = "file")
-put_spaces :: #force_inline proc(out: ^write.Out, n: int) {
-	if n > 0 {
-		put_repeat_byte(out, ' ', n)
+fill_bytes_slop :: #force_inline proc "contextless" (p: [^]u8, fill: u64, n: int) -> [^]u8 #no_bounds_check {
+	for k := 0; k < n; k += 8 {
+		intrinsics.unaligned_store((^u64)(p[k:]), fill)
 	}
+	return p[n:]
 }
 
-@(private = "file")
-put_padded_cell :: #force_inline proc(out: ^write.Out, s: string, pad: int, align_right, pad_trailing: bool) {
-	if align_right {
-		put_spaces(out, pad)
+@(private = "file", cold)
+put_padded_cell :: #force_no_inline proc(out: ^write.Out, s: string, pad: int, align_right, pad_trailing: bool) {
+	if align_right && pad > 0 {
+		put_repeat_fill(out, FILL_SPACES, pad)
 	}
 	put_str(out, s)
-	if !align_right && pad_trailing {
-		put_spaces(out, pad)
+	if !align_right && pad_trailing && pad > 0 {
+		put_repeat_fill(out, FILL_SPACES, pad)
 	}
 }
 
 @(private = "file")
-put_repeat_byte :: proc(out: ^write.Out, ch: u8, n: int) {
+put_repeat_fill :: proc(out: ^write.Out, fill: u64, n: int) #no_bounds_check {
 	for left := n; left > 0 && out.err == nil; {
-		k := min(left, write.ROOM_MAX)
-		p := write.room(out, k)
+		k := min(left, write.ROOM_MAX - 8)
+		p := write.room(out, k + 8)
 		if out.err != nil || p == nil {
 			return
 		}
-		runtime.memset(p, i32(ch), k)
+		_ = fill_bytes_slop(p, fill, k)
 		out.cursor += k
 		left -= k
 	}
 }
 
-// Stable sort over `Key_Span` or structs carrying `.span: Key_Span`: binary insertion sort for `<= 32` items,
-// iterative bottom-up merge sort for larger slices.
+// Bytewise `a < b` eight bytes at a time. Invariant: `a` and `b` are valid strings.
+@(private = "file", require_results)
+str_less :: #force_inline proc "contextless" (a, b: string) -> bool #no_bounds_check {
+	n := min(len(a), len(b))
+	i := 0
+	for ; i + 8 <= n; i += 8 {
+		x := intrinsics.unaligned_load((^u64be)(raw_data(a)[i:]))
+		y := intrinsics.unaligned_load((^u64be)(raw_data(b)[i:]))
+		if x != y {
+			return x < y
+		}
+	}
+	for ; i < n; i += 1 {
+		if a[i] != b[i] {
+			return a[i] < b[i]
+		}
+	}
+	return len(a) < len(b)
+}
+
+// Stable sort over `Key_Span` or structs carrying `.span: Key_Span`: O(N) early-exit when already sorted,
+// binary insertion sort for `<= 32` items, iterative bottom-up merge sort for larger slices.
+// Invariant: every `Key_Span` in `items` lies within `buf`.
 @(private, require_results)
-sort_spans :: proc(items: []$T, buf: []u8, allocator: runtime.Allocator) -> runtime.Allocator_Error {
-	span_str :: #force_inline proc "contextless" (buf: []u8, item: T) -> string {
+sort_spans :: proc(items: []$T, buf: []u8, allocator: runtime.Allocator) -> runtime.Allocator_Error #no_bounds_check {
+	span_str :: #force_inline proc "contextless" (buf: []u8, item: T) -> string #no_bounds_check {
 		when T == Key_Span { s := item } else { s := item.span }
 		return string(buf[s.lo:][:s.n])
 	}
-	insertion_sort :: proc "contextless" (slice: []T, buf: []u8) {
+	insertion_sort :: proc "contextless" (slice: []T, buf: []u8) #no_bounds_check {
 		for i in 1 ..< len(slice) {
 			cur := slice[i]
 			cur_s := span_str(buf, cur)
-			lo, hi := 0, i
+			if !str_less(cur_s, span_str(buf, slice[i - 1])) {
+				continue
+			}
+			lo, hi := 0, i - 1
 			for lo < hi {
 				mid := lo + (hi - lo) >> 1
-				if cur_s < span_str(buf, slice[mid]) { hi = mid } else { lo = mid + 1 }
+				if str_less(cur_s, span_str(buf, slice[mid])) { hi = mid } else { lo = mid + 1 }
 			}
 			for j := i; j > lo; j -= 1 {
 				slice[j] = slice[j - 1]
@@ -434,6 +527,19 @@ sort_spans :: proc(items: []$T, buf: []u8, allocator: runtime.Allocator) -> runt
 	n := len(items)
 	if n <= RUN {
 		insertion_sort(items, buf)
+		return nil
+	}
+	sorted := true
+	prev := span_str(buf, items[0])
+	for i in 1 ..< n {
+		cur := span_str(buf, items[i])
+		if str_less(cur, prev) {
+			sorted = false
+			break
+		}
+		prev = cur
+	}
+	if sorted {
 		return nil
 	}
 	if n > max(int) / size_of(T) {
@@ -449,13 +555,13 @@ sort_spans :: proc(items: []$T, buf: []u8, allocator: runtime.Allocator) -> runt
 	for width := RUN; width < n; width *= 2 {
 		for lo := 0; lo < n; lo += 2 * width {
 			mid, hi := min(lo + width, n), min(lo + 2 * width, n)
-			if mid >= hi || !(span_str(buf, src[mid]) < span_str(buf, src[mid - 1])) {
+			if mid >= hi || !str_less(span_str(buf, src[mid]), span_str(buf, src[mid - 1])) {
 				copy(dst[lo:hi], src[lo:hi])
 				continue
 			}
 			i, j, k := lo, mid, lo
 			for i < mid && j < hi {
-				if span_str(buf, src[j]) < span_str(buf, src[i]) {
+				if str_less(span_str(buf, src[j]), span_str(buf, src[i])) {
 					dst[k] = src[j]
 					j += 1
 				} else {

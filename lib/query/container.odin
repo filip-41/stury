@@ -322,7 +322,7 @@ slot_put_hash :: #force_inline proc "contextless" (o: ^Object_Block, kh: u32, i:
 }
 
 // Makes the built object `o^` one the caller alone holds, with room for `more` entries past its length.
-@(private, require_results)
+@(private = "file", require_results)
 own_object :: proc(h: ^Heap, o: ^Value, more: int) -> Status #no_bounds_check {
 	old := (^Object_Block)(o.p)
 	n := int(old.len)

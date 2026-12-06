@@ -8,15 +8,15 @@ import "stury:lib/base/spell"
 // in key order are scalars read out of their document, and objects, to `FORM_LEVELS` levels, forms of their own.
 // Comparing two forms is then a rank and a walk over values, with no allocation and no lookup by key.
 
-@(private)
+@(private = "file")
 NO_SHAPE :: max(u32)
 
 // The levels of objects in objects read into forms, which bounds the native depth of making and comparing them.
-@(private)
+@(private = "file")
 FORM_LEVELS :: 4
 
 // An object's prepared form: the rank of its key list among the distinct ones, and where its values lie in `Ordering.pool`.
-@(private)
+@(private = "file")
 Form :: struct {
 	shape:   u32, // `NO_SHAPE` for a value that is no object
 	wrapped: bool, // the object is the only element of an array
@@ -25,7 +25,7 @@ Form :: struct {
 }
 
 // A distinct key list: its keys are `Ordering.names[at:at + n]`.
-@(private)
+@(private = "file")
 Shape :: struct {
 	hash: u64,
 	at:   int,
@@ -124,7 +124,7 @@ ordering_compare :: proc(o: ^Ordering, i, j: int) -> (res: int, status: Status) 
 }
 
 // The object of `v`, which is `v` or the one element of the array `v`.
-@(private)
+@(private = "file")
 object_of :: proc(v: Value) -> (obj: Value, ok: bool) {
 	if v.kind == .Array {
 		items := items_of(v)
@@ -136,7 +136,7 @@ object_of :: proc(v: Value) -> (obj: Value, ok: bool) {
 	return v, v.kind != .Absent && type_of(v) == .Object
 }
 
-@(private)
+@(private = "file")
 // `above` is the frames the walk of `compare` would hold above a pair of members: the objects' own, and those around
 // them.
 compare_forms :: proc(o: ^Ordering, x, y: Form, above: int) -> (res: int, status: Status) #no_bounds_check {
@@ -158,7 +158,7 @@ compare_forms :: proc(o: ^Ordering, x, y: Form, above: int) -> (res: int, status
 
 // The order of the containers at `i` and `j` of the pool, through their forms when both have one. Kept out of
 // `compare_forms`, so that its walk over scalars stays in its caller.
-@(private)
+@(private = "file")
 compare_members :: #force_no_inline proc(o: ^Ordering, i, j: int, above: int) -> (res: int, status: Status) {
 	if o.h.err.kind == .Memory {
 		return 0, .Error
@@ -174,7 +174,7 @@ compare_members :: #force_no_inline proc(o: ^Ordering, i, j: int, above: int) ->
 }
 
 // The form of object `obj`: its shape and its values in key order.
-@(private)
+@(private = "file")
 form_object :: proc(o: ^Ordering, entries: ^[dynamic]Entry, obj: Value, form: ^Form) -> (status: Status) {
 	h := o.h
 	clear(entries)
@@ -219,7 +219,7 @@ form_object :: proc(o: ^Ordering, entries: ^[dynamic]Entry, obj: Value, form: ^F
 
 // Reads the objects among the values of the forms into forms of their own, a level at a time, the values of one level
 // lying in the pool after those of the level above.
-@(private)
+@(private = "file")
 form_nested :: #force_no_inline proc(o: ^Ordering, entries: ^[dynamic]Entry) -> Status {
 	lo, hi := 0, len(o.pool)
 	for _ in 1 ..< FORM_LEVELS {
@@ -244,7 +244,7 @@ form_nested :: #force_no_inline proc(o: ^Ordering, entries: ^[dynamic]Entry) -> 
 }
 
 // Makes room in `a` for `n` more elements, growing by doubling.
-@(private)
+@(private = "file")
 room :: proc(a: ^[dynamic]$T, n: int) -> bool {
 	want := len(a) + n
 	if want <= cap(a) {
@@ -255,7 +255,7 @@ room :: proc(a: ^[dynamic]$T, n: int) -> bool {
 
 // `v` as it is compared: a document's number as an integer or double, its string with no escape as borrowed text. The
 // document outlives the ordering, as `by` holds it.
-@(private)
+@(private = "file")
 scalar_form :: proc(h: ^Heap, v: Value) -> Value {
 	r := scalar_view(v)
 	if v.kind == .Node && r.kind != .Node {
@@ -281,7 +281,7 @@ scalar_view :: proc(v: Value) -> Value {
 
 // The index of the shape of the sorted `entries`' keys, added when new. It takes the keys over, releasing them when the
 // shape is known.
-@(private)
+@(private = "file")
 intern_shape :: proc(o: ^Ordering, entries: []Entry) -> int {
 	hash := u64(len(entries))
 	for e in entries {
@@ -307,7 +307,7 @@ intern_shape :: proc(o: ^Ordering, entries: []Entry) -> int {
 	return len(o.shapes) - 1
 }
 
-@(private)
+@(private = "file")
 same_keys :: proc(names: []Value, entries: []Entry) -> bool {
 	for e, k in entries {
 		if text_of(names[k]) != text_of(e.key) {
@@ -318,7 +318,7 @@ same_keys :: proc(names: []Value, entries: []Entry) -> bool {
 }
 
 // Doubles the table of shapes, from 16 slots, and files the shapes again.
-@(private)
+@(private = "file")
 grow_shapes :: proc(o: ^Ordering) -> Status {
 	alloc := heap_allocator(o.h)
 	table := make([]u32, max(16, 2 * len(o.table)), alloc)
@@ -339,7 +339,7 @@ grow_shapes :: proc(o: ^Ordering) -> Status {
 }
 
 // Replaces the shape of every form by its rank among the distinct key lists, in the order of key lists.
-@(private)
+@(private = "file")
 rank_shapes :: proc(o: ^Ordering) -> Status {
 	n := len(o.shapes)
 	alloc := heap_allocator(o.h)

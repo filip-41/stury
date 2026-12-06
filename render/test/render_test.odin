@@ -313,6 +313,29 @@ render_docs_batch_streaming_sinks_and_errors :: proc(t: ^testing.T) {
 	nf_ref, nf_ok := nf_err.(write.Refused)
 	testing.expect(t, nf_ok && nf_ref.why == .No_Spelling)
 
+	// Nil format with `.Number` key (valid JSON number and invalid `"NaN"`) and `.Bytes` key (`role == .Key` -> base64).
+	{
+		k_nodes := [?]tape.Node{
+			{kind = .Object, role = .Value, n = 5, spelling = 2},
+			{kind = .Number, role = .Key, lo = 0, n = 2},
+			{kind = .String, role = .Value, lo = 2, n = 1},
+			{kind = .Bytes, role = .Key, lo = 3, n = 2},
+			{kind = .String, role = .Value, lo = 5, n = 1},
+		}
+		k_doc := tape.Document{src = transmute([]u8)string("42ahib"), nodes = k_nodes[:], format = nil}
+		expect_tbl(t, &k_doc, "key   value\n42    a\naGk=  b\n", {compact = true})
+
+		bad_k_nodes := [?]tape.Node{
+			{kind = .Object, role = .Value, n = 3, spelling = 1},
+			{kind = .Number, role = .Key, lo = 0, n = 3},
+			{kind = .String, role = .Value, lo = 3, n = 1},
+		}
+		bad_k_doc := tape.Document{src = transmute([]u8)string("NaNx"), nodes = bad_k_nodes[:], format = nil}
+		_, bk_err := render.write_table(&bad_k_doc)
+		bk_ref, bk_ok := bk_err.(write.Refused)
+		testing.expect(t, bk_ok && bk_ref.why == .No_Spelling)
+	}
+
 	demand, _ := tape.demand_of([][]tape.Step{{tape.Index(0)}})
 	defer tape.destroy(&demand)
 	part, perr := json.scan(transmute([]u8)string(`[{"a":1},{"a":2}]`), &demand)

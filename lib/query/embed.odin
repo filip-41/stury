@@ -10,7 +10,9 @@ import "stury:lib/core/tape"
 // each compiled `Embed_Program` copies its `Embed_Provider` by value. Unlinked languages contribute
 // 0 bytes under freestanding `wasm32` dead-code elimination.
 
+@(private = "file")
 DEFAULT_MAX_EMBED_DEPTH :: u8(8)
+@(private = "file")
 HARD_MAX_EMBED_DEPTH    :: u8(32)
 
 Embed_Lang :: enum u8 {
@@ -241,16 +243,18 @@ effective_embed_depth :: #force_inline proc "contextless" (max_embed_depth: u8) 
 	return min(cap_d, HARD_MAX_EMBED_DEPTH)
 }
 
-// Returns a single-line preview of `src` truncated to <= 60 bytes for `--explain`, allocated exact-size.
+// Returns a single-line preview of `src` truncated to <= 60 bytes for `--explain`, allocated exact-size,
+// never splitting a multi-byte UTF-8 sequence.
 embed_brief :: proc(src: string, allocator: runtime.Allocator) -> (brief: string, err: runtime.Allocator_Error) {
 	MAX_BRIEF :: 60
 	buf: [MAX_BRIEF]u8
 	n := 0
 	in_ws := false
 	truncated := false
-	for i := 0; i < len(src); i += 1 {
+	for i := 0; i < len(src); {
 		b := src[i]
 		if b == '\n' || b == '\r' || b == '\t' || b == ' ' {
+			i += 1
 			if n == 0 || in_ws {
 				continue
 			}
@@ -264,12 +268,14 @@ embed_brief :: proc(src: string, allocator: runtime.Allocator) -> (brief: string
 			continue
 		}
 		in_ws = false
-		if n >= MAX_BRIEF - 3 {
+		_, w, _ := utf8_sequence(src, i)
+		if n + w > MAX_BRIEF - 3 {
 			truncated = true
 			break
 		}
-		buf[n] = b
-		n += 1
+		copy(buf[n:n + w], src[i:i + w])
+		n += w
+		i += w
 	}
 	for n > 0 && buf[n - 1] == ' ' {
 		n -= 1
@@ -355,6 +361,7 @@ destroy_embed_program :: proc(ep: ^Embed_Program) {
 	ep^ = {}
 }
 
+@(private)
 destroy_embed_plan_summary :: proc(s: ^Embed_Plan_Summary, allocator: runtime.Allocator) {
 	if s == nil {
 		return
@@ -373,6 +380,7 @@ destroy_embed_plan_summary :: proc(s: ^Embed_Plan_Summary, allocator: runtime.Al
 }
 
 // Clones an `Embed_Plan_Summary` tree into `allocator`.
+@(private = "file")
 clone_embed_plan_summary :: proc(src: ^Embed_Plan_Summary, allocator: runtime.Allocator) -> (dst: Embed_Plan_Summary, err: runtime.Allocator_Error) {
 	if src == nil {
 		return {}, nil

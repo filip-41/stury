@@ -1,19 +1,20 @@
 package query
 
+import "base:runtime"
+import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/diff"
 
-// RFC 6902 JSON Patch (`apply_patch`) and RFC 7396 JSON Merge Patch (`apply_merge_patch`, `diff_merge_patch`).
-// All traversals use explicit heap stacks (zero native recursion). `apply_patch` is atomic: any failing op leaves
-// the caller's `target` untouched.
+// RFC 6902 JSON Patch (`apply_patch`). All traversals use explicit heap stacks (zero native recursion).
+// `apply_patch` is atomic: any failing op leaves the caller's `target` untouched.
 
 apply_patch :: proc {
 	apply_patch_ops,
 	apply_patch_value,
 }
 
-@(private = "file")
+@(private)
 reject_partial :: proc(h: ^Heap, v: Value) -> Status {
 	if value_has_partial(v) {
 		h.tainted = true
@@ -196,7 +197,7 @@ is_proper_prefix :: proc "contextless" (from, path: string) -> bool {
 	return len(path) > 0 if len(from) == 0 else (len(path) > len(from) && path[:len(from)] == from && path[len(from)] == '/')
 }
 
-@(private)
+@(private = "file")
 decode_ptr :: proc(h: ^Heap, ptr: string) -> (parts: spell.Pointer, status: Status) {
 	alloc := heap_allocator(h)
 	p, perr := spell.pointer_split(ptr, alloc)
@@ -266,24 +267,65 @@ Mut_Kind :: enum u8 {
 
 @(private = "file")
 Chain_Step :: struct {
-	parent: Value,
-	is_arr: bool,
-	key:    string, // borrowed from `tokens`
-	idx:    int,
+	parent:  Value,
+	is_arr:  bool,
+	key:     string, // borrowed from `tokens`
+	idx:     int,
+	obj_idx: int,    // entry slot in unique `.Object` parent when detached, else -1
+}
+
+// Splits a plain RFC 6901 pointer (no `~` escapes, at most `len(buf)` segments) into `buf` without allocating.
+@(private = "file")
+fast_split_ptr :: proc "contextless" (ptr: string, buf: []string) -> ([]string, bool) #no_bounds_check {
+	if len(ptr) == 0 {
+		return buf[:0], true
+	}
+	if ptr[0] != '/' {
+		return nil, false
+	}
+	raw := transmute([]u8)ptr
+	if kernel.index_byte(raw, '~') >= 0 {
+		return nil, false
+	}
+	n := 0
+	at := 1
+	for {
+		if n >= len(buf) {
+			return nil, false
+		}
+		rel := kernel.index_byte(raw[at:], '/')
+		if rel < 0 {
+			buf[n] = ptr[at:]
+			return buf[:n + 1], true
+		}
+		buf[n] = ptr[at:at + rel]
+		n += 1
+		at += rel + 1
+	}
 }
 
 // Mutates `root` (consumed) at RFC 6901 `ptr` using `val` (consumed). Releases `root` and `val` on error.
 @(private = "file", require_results)
 ptr_mutate :: proc(h: ^Heap, root: Value, ptr: string, mut: Mut_Kind, val: Value) -> (res: Value, status: Status) {
 	alloc := heap_allocator(h)
-	parts, ds := decode_ptr(h, ptr)
-	if ds != .Ok {
-		release(h, root)
-		release(h, val)
-		return NULL, ds
+	tok_buf: [8]string
+	parts: spell.Pointer
+	parts_owned := false
+	tokens, fast := fast_split_ptr(ptr, tok_buf[:])
+	if !fast {
+		ds: Status
+		parts, ds = decode_ptr(h, ptr)
+		if ds != .Ok {
+			release(h, root)
+			release(h, val)
+			return NULL, ds
+		}
+		parts_owned = true
+		tokens = parts.tokens
 	}
-	defer spell.pointer_destroy(parts, alloc)
-	tokens := parts.tokens
+	defer if parts_owned {
+		spell.pointer_destroy(parts, alloc)
+	}
 
 	if len(tokens) == 0 {
 		release(h, root)
@@ -294,37 +336,79 @@ ptr_mutate :: proc(h: ^Heap, root: Value, ptr: string, mut: Mut_Kind, val: Value
 		return val, .Ok
 	}
 
-	chain := make([dynamic]Chain_Step, 0, len(tokens) - 1, alloc)
-	defer {
-		for st in chain {
-			release(h, st.parent)
+	chain_buf: [8]Chain_Step
+	chain_dyn: [dynamic]Chain_Step
+	chain_len := 0
+	need_chain := len(tokens) - 1
+	if need_chain > len(chain_buf) {
+		cerr: runtime.Allocator_Error
+		chain_dyn, cerr = make([dynamic]Chain_Step, 0, need_chain, alloc)
+		if cerr != nil {
+			release(h, root)
+			release(h, val)
+			return NULL, fail_memory(h)
 		}
-		delete(chain)
+	}
+	defer {
+		if chain_dyn != nil {
+			for st in chain_dyn {
+				release(h, st.parent)
+			}
+			delete(chain_dyn)
+		} else {
+			for k in 0 ..< chain_len {
+				release(h, chain_buf[k].parent)
+			}
+		}
 	}
 
 	cur := root
-	for tok in tokens[:len(tokens) - 1] {
+	for tok in tokens[:need_chain] {
 		child, is_arr, idx, s := ptr_step_child(h, cur, tok)
 		if s != .Ok {
 			release(h, cur)
 			release(h, val)
 			return NULL, s
 		}
-		detach_child(h, cur, is_arr, idx, tok)
-		if _, aerr := append(&chain, Chain_Step{parent = cur, is_arr = is_arr, key = tok, idx = idx}); aerr != nil {
-			release(h, cur)
-			release(h, child)
-			release(h, val)
-			return NULL, fail_memory(h)
+		obj_idx := detach_child(h, cur, is_arr, idx, tok)
+		step := Chain_Step{parent = cur, is_arr = is_arr, key = tok, idx = idx, obj_idx = obj_idx}
+		if chain_dyn != nil {
+			if _, aerr := append(&chain_dyn, step); aerr != nil {
+				release(h, cur)
+				release(h, child)
+				release(h, val)
+				return NULL, fail_memory(h)
+			}
+		} else {
+			chain_buf[chain_len] = step
+			chain_len += 1
 		}
 		cur = child
 	}
 
-	cur = mutate_leaf(h, cur, tokens[len(tokens) - 1], mut, val) or_return
+	cur = mutate_leaf(h, cur, tokens[need_chain], mut, val) or_return
 
-	#reverse for &st in chain {
+	steps := chain_dyn[:] if chain_dyn != nil else chain_buf[:chain_len]
+	#reverse for &st in steps {
 		parent := st.parent
 		st.parent = ABSENT
+		if !st.is_arr && parent.kind == .Object && unique(parent) && st.obj_idx >= 0 {
+			ob := (^Object_Block)(parent.p)
+			slot := &object_entries(ob)[st.obj_idx].value
+			release(h, slot^)
+			slot^ = cur
+			if cur.held {
+				ob.flags |= BLOCK_HAS_HELD
+			}
+			if cur.kind >= .Array {
+				ob.flags |= BLOCK_HAS_CONTAINER
+			}
+			if value_has_partial(cur) {
+				ob.flags |= BLOCK_HAS_PARTIAL
+			}
+			cur = parent
+			continue
+		}
 		ps: Status
 		parent, ps = ensure_built(h, parent)
 		if ps != .Ok {
@@ -348,13 +432,21 @@ ptr_mutate :: proc(h: ^Heap, root: Value, ptr: string, mut: Mut_Kind, val: Value
 // Empties the slot of `parent`'s child `tok` when only the chain holds `parent`, so the child is held by the chain alone
 // and the edit below finds it unshared instead of copying it. The unwind puts it back.
 @(private = "file")
-detach_child :: proc(h: ^Heap, parent: Value, is_arr: bool, idx: int, tok: string) {
+detach_child :: proc(h: ^Heap, parent: Value, is_arr: bool, idx: int, tok: string) -> int {
 	if (parent.kind != .Array && parent.kind != .Object) || !unique(parent) {
-		return
+		return -1
 	}
-	slot := &items_of(parent)[idx] if is_arr else &entries_of(parent)[find_key((^Object_Block)(parent.p), tok)].value
+	if is_arr {
+		slot := &items_of(parent)[idx]
+		release(h, slot^)
+		slot^ = NULL
+		return -1
+	}
+	obj_idx := find_key((^Object_Block)(parent.p), tok)
+	slot := &entries_of(parent)[obj_idx].value
 	release(h, slot^)
 	slot^ = NULL
+	return obj_idx
 }
 
 // Applies `mut` at the final token `tok` of container `parent` (consumed), with `val` (consumed).
@@ -493,225 +585,4 @@ materialize_op_val :: proc(h: ^Heap, op: diff.Patch_Op) -> (res: Value, status: 
 		append_owned(h, &arr, v) or_return
 	}
 	return arr, .Ok
-}
-
-// ---- RFC 7396 JSON Merge Patch (explicit heap stack, zero native recursion)
-
-@(private = "file")
-Merge_Patch_Frame :: struct {
-	a, b:    Value, // apply: target, patch. diff: a, b. `b` is held so the cursor's value outlives the caller's release
-	out:     Value,
-	c:       Cursor,
-	pending: Value, // the key the open child frame's object is put under
-}
-
-@(private = "file")
-drop_merge_frame :: proc(h: ^Heap, f: ^Merge_Patch_Frame) {
-	cursor_close(&f.c)
-	release(h, f.a)
-	release(h, f.b)
-	release(h, f.out)
-	release(h, f.pending)
-	f^ = {}
-}
-
-@(private = "file")
-drop_merge_stack :: proc(h: ^Heap, stack: ^[dynamic]Merge_Patch_Frame) {
-	for &f in stack {
-		drop_merge_frame(h, &f)
-	}
-	delete(stack^)
-}
-
-// Pops the finished top frame. Its object goes under the key pending in the frame below, or is the result (`root`)
-// when no frame is left.
-@(private = "file")
-pop_merge_frame :: proc(h: ^Heap, stack: ^[dynamic]Merge_Patch_Frame) -> (root: Value, status: Status) {
-	f := &stack[len(stack) - 1]
-	done := f.out
-	f.out = ABSENT
-	drop_merge_frame(h, f)
-	pop(stack)
-	if len(stack) == 0 {
-		return done, .Ok
-	}
-	parent := &stack[len(stack) - 1]
-	pk := parent.pending
-	parent.pending = ABSENT
-	return ABSENT, object_put(h, &parent.out, pk, done)
-}
-
-// Pushes `f` (consumed, dropped on failure) when the stack is no deeper than `write_json` goes.
-@(private = "file")
-push_merge_frame :: proc(h: ^Heap, stack: ^[dynamic]Merge_Patch_Frame, f: Merge_Patch_Frame) -> Status {
-	f := f
-	if len(stack) > depth_limit(h) {
-		drop_merge_frame(h, &f)
-		return fail(h, .Depth, .Merge)
-	}
-	if _, aerr := append(stack, f); aerr != nil {
-		drop_merge_frame(h, &f)
-		return fail_memory(h)
-	}
-	return .Ok
-}
-
-@(private = "file")
-open_merge :: proc(h: ^Heap, stack: ^[dynamic]Merge_Patch_Frame, tgt, pat: Value) -> Status {
-	tgt_obj := type_of(tgt) == .Object
-	out: Value
-	if tgt_obj {
-		out = built(h, tgt) or_return
-	} else {
-		out = make_object(h, max(length_of(h, pat), 1)) or_return
-	}
-	c, cs := cursor_open(h, pat)
-	if cs != .Ok {
-		release(h, out)
-		return cs
-	}
-	return push_merge_frame(h, stack, Merge_Patch_Frame{a = retain(tgt) if tgt_obj else ABSENT, b = retain(pat), out = out, c = c})
-}
-
-// Applies RFC 7396 JSON Merge Patch `patch` to `target` (both borrowed), returning the merged value.
-@(require_results)
-apply_merge_patch :: proc(h: ^Heap, target, patch: Value) -> (res: Value, status: Status) {
-	reject_partial(h, target) or_return
-	reject_partial(h, patch) or_return
-	if type_of(patch) != .Object {
-		return retain(patch), .Ok
-	}
-	stack := make([dynamic]Merge_Patch_Frame, 0, 16, heap_allocator(h))
-	defer drop_merge_stack(h, &stack)
-
-	open_merge(h, &stack, target, patch) or_return
-	for len(stack) > 0 {
-		f := &stack[len(stack) - 1]
-		key, pv, more := cursor_next(h, &f.c) or_return
-		if !more {
-			root := pop_merge_frame(h, &stack) or_return
-			if root.kind != .Absent {
-				return root, .Ok
-			}
-			continue
-		}
-		pt := type_of(pv)
-		if pt == .Null {
-			release(h, pv)
-			defer release(h, key)
-			object_delete(h, &f.out, text_of(key)) or_return
-			continue
-		}
-		if pt == .Object {
-			existing := ABSENT
-			if f.a.kind != .Absent {
-				ex, ms := member(h, f.a, text_of(key))
-				if ms != .Ok {
-					release(h, key)
-					release(h, pv)
-					return NULL, ms
-				}
-				existing = ex
-			}
-			f.pending = key
-			os := open_merge(h, &stack, existing, pv)
-			release(h, existing)
-			release(h, pv)
-			os or_return
-			continue
-		}
-		object_put(h, &f.out, key, pv) or_return
-	}
-	return NULL, .Ok
-}
-
-// Opens the frame that diffs object `va` against object `vb`, with a null for every member of `va` that `vb` lacks.
-@(private = "file")
-open_diff :: proc(h: ^Heap, stack: ^[dynamic]Merge_Patch_Frame, va, vb: Value) -> (status: Status) {
-	out := make_object(h, 4) or_return
-	defer if status != .Ok {
-		release(h, out)
-	}
-	ca := cursor_open(h, va) or_return
-	defer cursor_close(&ca)
-	for {
-		k, x, more := cursor_next(h, &ca) or_return
-		release(h, x)
-		if !more {
-			break
-		}
-		if !has_member(h, vb, text_of(k)) {
-			object_put(h, &out, k, NULL) or_return
-		} else {
-			release(h, k)
-		}
-	}
-	cb := cursor_open(h, vb) or_return
-	f := Merge_Patch_Frame{a = retain(va), b = retain(vb), out = out, c = cb}
-	out = ABSENT
-	return push_merge_frame(h, stack, f)
-}
-
-// Computes an RFC 7396 JSON Merge Patch transforming `a` into `b` (both borrowed), using an explicit heap stack.
-// A patch cannot set a member to null: a difference that needs one is refused.
-@(require_results)
-diff_merge_patch :: proc(h: ^Heap, a, b: Value) -> (res: Value, status: Status) {
-	reject_partial(h, a) or_return
-	reject_partial(h, b) or_return
-	if type_of(b) != .Object {
-		return retain(b), .Ok
-	}
-	// An object new to `a` is diffed against this one, so that nulls inside it are found.
-	empty := make_object(h, 0) or_return
-	defer release(h, empty)
-	stack := make([dynamic]Merge_Patch_Frame, 0, 16, heap_allocator(h))
-	defer drop_merge_stack(h, &stack)
-
-	open_diff(h, &stack, a if type_of(a) == .Object else empty, b) or_return
-	for len(stack) > 0 {
-		f := &stack[len(stack) - 1]
-		key, bv, more := cursor_next(h, &f.c) or_return
-		if !more {
-			root := pop_merge_frame(h, &stack) or_return
-			if root.kind != .Absent {
-				return root, .Ok
-			}
-			continue
-		}
-		av, as := member(h, f.a, text_of(key))
-		if as != .Ok {
-			release(h, key)
-			release(h, bv)
-			return NULL, as
-		}
-		if av.kind != .Absent {
-			eq, es := equal(h, av, bv)
-			if es != .Ok || eq {
-				release(h, av)
-				release(h, bv)
-				release(h, key)
-				if es != .Ok {
-					return NULL, es
-				}
-				continue
-			}
-		}
-		#partial switch type_of(bv) {
-		case .Null:
-			release(h, av)
-			release(h, bv)
-			release(h, key)
-			return NULL, fail(h, .Range, .Merge, detail = "merge patch cannot set a member to null")
-		case .Object:
-			f.pending = key
-			os := open_diff(h, &stack, av if type_of(av) == .Object else empty, bv)
-			release(h, av)
-			release(h, bv)
-			os or_return
-			continue
-		}
-		release(h, av)
-		object_put(h, &f.out, key, bv) or_return
-	}
-	return NULL, .Ok
 }

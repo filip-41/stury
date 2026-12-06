@@ -1,6 +1,7 @@
 #+build linux
 package host
 
+import "core:io"
 import "core:os"
 
 @(private = "file")
@@ -16,72 +17,17 @@ read_small_file :: proc(path: string, buf: []u8) -> (string, bool) {
 		if n > 0 {
 			total += n
 		}
-		if rerr != nil || n == 0 {
+		if rerr != nil {
+			if rerr == io.Error.EOF {
+				break
+			}
+			return "", false
+		}
+		if n == 0 {
 			break
 		}
 	}
 	return string(buf[:total]), total > 0
-}
-
-@(private = "file")
-is_safe_cgroup_subpath :: proc "contextless" (sub: string) -> bool {
-	if len(sub) == 0 || sub[0] != '/' {
-		return false
-	}
-	i := 0
-	for i < len(sub) {
-		if sub[i] == 0 {
-			return false
-		}
-		if sub[i] == '/' {
-			i += 1
-			continue
-		}
-		start := i
-		for i < len(sub) && sub[i] != '/' {
-			if sub[i] == 0 {
-				return false
-			}
-			i += 1
-		}
-		if sub[start:i] == ".." {
-			return false
-		}
-	}
-	return true
-}
-
-@(private = "file")
-join_cgroup_path :: proc "contextless" (buf: []u8, root, sub, file: string) -> (string, bool) {
-	s := sub
-	for len(s) > 0 && s[len(s) - 1] == '/' {
-		s = s[:len(s) - 1]
-	}
-	need := len(root) + len(s) + len(file)
-	if need > len(buf) {
-		return "", false
-	}
-	off := copy(buf, root)
-	off += copy(buf[off:], s)
-	off += copy(buf[off:], file)
-	return string(buf[:off]), true
-}
-
-@(private = "file")
-parent_subpath :: proc "contextless" (sub: string) -> (string, bool) {
-	s := sub
-	for len(s) > 0 && s[len(s) - 1] == '/' {
-		s = s[:len(s) - 1]
-	}
-	if len(s) == 0 {
-		return "", false
-	}
-	for i := len(s) - 1; i >= 0; i -= 1 {
-		if s[i] == '/' {
-			return s[:i], true
-		}
-	}
-	return "", true
 }
 
 @(private = "file")
@@ -151,11 +97,10 @@ effective_core_count :: proc() -> int {
 	if quota_cores, ok := cgroup_v2_cores(v2_path); ok {
 		return max(min(host_cores, quota_cores), 1)
 	}
-	if quota_cores, ok := cgroup_v1_cores_at("/sys/fs/cgroup/cpu", v1_cpu_path); ok {
-		return max(min(host_cores, quota_cores), 1)
-	}
-	if quota_cores, ok := cgroup_v1_cores_at("/sys/fs/cgroup/cpu,cpuacct", v1_cpu_path); ok {
-		return max(min(host_cores, quota_cores), 1)
+	for root in ([3]string{"/sys/fs/cgroup/cpu", "/sys/fs/cgroup/cpu,cpuacct", "/sys/fs/cgroup/cpuacct,cpu"}) {
+		if quota_cores, ok := cgroup_v1_cores_at(root, v1_cpu_path); ok {
+			return max(min(host_cores, quota_cores), 1)
+		}
 	}
 	return host_cores
 }

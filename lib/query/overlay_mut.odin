@@ -272,7 +272,7 @@ copy_base_node_facts :: proc(h: ^Heap, ov: ^edit.Overlay, dst: edit.Handle, d: ^
 			vals := [1]string{text_of(vv)}
 			edit.set_fact(ov, dst, .Attribute, vals[:], text_of(kv)) or_return
 		case .Tag_Number:
-			if num, ok := tape.fact_number(doc, f); ok && num.kind == .Int {
+			if num, ok := tape.fact_number(doc, f); ok && (num.kind == .Int || (num.kind == .Uint && num.bits <= u64(max(i64)))) {
 				edit.set_tag_number(ov, dst, i64(num.bits)) or_return
 			}
 		case .Tag, .Anchor, .Alias:
@@ -473,40 +473,44 @@ overlay_set_at :: proc(h: ^Heap, t: Value, key: string, idx: int, is_member: boo
 		cur_h, _, found = edit.lookup_member(ob.ov, eh, key)
 		if bn := edit.node_base_container(tn); bn != tape.NO_NODE && groups_names(ob.doc_block, u32(bn)) {
 			alloc := heap_allocator(h)
-			if members, owned_keys, merr := edit.effective_members(ob.ov, eh, alloc); merr == nil {
-				defer edit.destroy_effective_members(members, owned_keys, alloc)
-				sibs := make([dynamic]edit.Effective_Member, 0, 4, alloc)
-				defer delete(sibs)
-				has_base, first_base_idx, rep_arr_h := false, -1, edit.NO_HANDLE
-				for m in members {
-					if m.key != key { continue }
-					append(&sibs, m)
-					if m.base_val != tape.NO_NODE && !m.is_inserted && !has_base { has_base, first_base_idx = true, m.base_idx }
-					if rep_arr_h == edit.NO_HANDLE {
-						if _, is_arr := replaced_array_elems(ob.ov, m.handle); is_arr { rep_arr_h = m.handle }
-					}
+			members, owned_keys, merr := edit.effective_members(ob.ov, eh, alloc)
+			if merr != nil {
+				return NULL, overlay_fail_edit(h, merr)
+			}
+			defer edit.destroy_effective_members(members, owned_keys, alloc)
+			sibs := make([dynamic]edit.Effective_Member, 0, 4, alloc)
+			defer delete(sibs)
+			has_base, first_base_idx, rep_arr_h := false, -1, edit.NO_HANDLE
+			for m in members {
+				if m.key != key { continue }
+				if _, aerr := append(&sibs, m); aerr != nil {
+					return NULL, fail_memory(h)
 				}
-				has_rep_arr := rep_arr_h != edit.NO_HANDLE
-				if type_of(x) != .Array && (has_rep_arr || len(sibs) > 1) {
-					if werr := collapse_grouped_xml_member(h, ob.ov, eh, key, first_base_idx, has_base, rep_arr_h, x); werr != nil {
-						return NULL, overlay_fail_edit(h, werr)
-					}
-					return t, .Ok
+				if m.base_val != tape.NO_NODE && !m.is_inserted && !has_base { has_base, first_base_idx = true, m.base_idx }
+				if rep_arr_h == edit.NO_HANDLE {
+					if _, is_arr := replaced_array_elems(ob.ov, m.handle); is_arr { rep_arr_h = m.handle }
 				}
-				if type_of(x) == .Array && !has_rep_arr && len(sibs) > 1 && length_of(h, x) == len(sibs) {
-					for sm, i in sibs {
-						ev := element(h, x, i) or_return
-						defer release(h, ev)
-						if is_same_provenance(ob.ov, ev, sm.handle, sm.base_val) { continue }
-						sh := sm.handle
-						if sh == edit.NO_HANDLE {
-							herr: edit.Error
-							if sh, herr = edit.handle_for_base(ob.ov, sm.base_val, eh); herr != nil { return NULL, overlay_fail_edit(h, herr) }
-						}
-						if werr := write_handle_via_tmp(h, ob.ov, sh, ev); werr != nil { return NULL, overlay_fail_edit(h, werr) }
-					}
-					return t, .Ok
+			}
+			has_rep_arr := rep_arr_h != edit.NO_HANDLE
+			if type_of(x) != .Array && (has_rep_arr || len(sibs) > 1) {
+				if werr := collapse_grouped_xml_member(h, ob.ov, eh, key, first_base_idx, has_base, rep_arr_h, x); werr != nil {
+					return NULL, overlay_fail_edit(h, werr)
 				}
+				return t, .Ok
+			}
+			if type_of(x) == .Array && !has_rep_arr && len(sibs) > 1 && length_of(h, x) == len(sibs) {
+				for sm, i in sibs {
+					ev := element(h, x, i) or_return
+					defer release(h, ev)
+					if is_same_provenance(ob.ov, ev, sm.handle, sm.base_val) { continue }
+					sh := sm.handle
+					if sh == edit.NO_HANDLE {
+						herr: edit.Error
+						if sh, herr = edit.handle_for_base(ob.ov, sm.base_val, eh); herr != nil { return NULL, overlay_fail_edit(h, herr) }
+					}
+					if werr := write_handle_via_tmp(h, ob.ov, sh, ev); werr != nil { return NULL, overlay_fail_edit(h, werr) }
+				}
+				return t, .Ok
 			}
 		}
 	} else {

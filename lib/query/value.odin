@@ -192,277 +192,6 @@ Doc_Block :: struct {
 @(private)
 SMALL_ENTRIES :: 8
 
-// The block sizes the heap keeps free lists of: 16-byte steps to 256, then doubling to 64 KiB.
-@(private, rodata)
-CLASS_SIZES := [?]u32{
-	16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256,
-	512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
-}
-@(private)
-DIRECT :: u8(0xFF)
-
-// Where a run's values live: its allocator, the free lists of its block sizes, the bytes it holds against its memory
-// budget, and the error the last failed operation set. One thread uses a heap at a time.
-Heap :: struct {
-	allocator: runtime.Allocator,
-	free:      [len(CLASS_SIZES)]rawptr,
-	used:      u64, // bytes taken from `allocator`, free-listed ones included
-	limit:     u64, // 0 for none
-	err:       Error,
-	dying:     ^Block, // containers whose children `free_tree` has yet to give up
-	slabs:     ^Slab, // the memory the free lists' blocks are cut from, freed with the heap
-	cut:       [len(CLASS_SIZES)]u8, // how many slabs of each size class the heap has cut, which sizes the next
-	// The deepest level, the outermost value's being 0, an operation goes down to in a value or a path: 0 for
-	// `tape.DEFAULT_DEPTH`.
-	depth:     int,
-	// A read reached a value a partial document did not keep, which it read as absent.
-	tainted:         bool,
-	// When true, document scalar reads detach plain values instead of retaining `Doc_Block` for provenance/facts.
-	detach_scalars:  bool,
-	// Optional hook backing writes to fact paths.
-	write_fact:      Fact_Writer,
-	write_fact_data: rawptr,
-}
-
-// What an operation gives beside its value: `.Error` with the error in `Heap.err`.
-Status :: enum u8 {
-	Ok,
-	Error,
-}
-
-heap_init :: proc(h: ^Heap, allocator: runtime.Allocator, memory_limit: u64 = 0, depth := 0) {
-	h^ = {allocator = allocator, limit = memory_limit, depth = depth}
-}
-
-// The deepest level an operation of heap `h` goes down to.
-depth_limit :: #force_inline proc "contextless" (h: ^Heap) -> int {
-	return h.depth if h.depth > 0 else tape.DEFAULT_DEPTH
-}
-
-// Frees the heap's blocks and the error. Values still held lose their blocks, so the caller releases them first.
-heap_destroy :: proc(h: ^Heap) {
-	clear_error(h)
-	for s := h.slabs; s != nil; {
-		next := s.next
-		runtime.mem_free_with_size(s, s.size, h.allocator)
-		s = next
-	}
-	h.slabs = nil
-	h.free = {}
-	h.cut = {}
-	h.used = 0
-}
-
-// A run of blocks of one size class, taken from the allocator at once, with this header before them.
-@(private)
-Slab :: struct {
-	next: ^Slab,
-	size: int,
-}
-
-// The slab's blocks start past its header at 16 bytes, their alignment.
-@(private)
-SLAB_HEAD :: 16
-
-#assert(size_of(Slab) <= SLAB_HEAD)
-
-// The blocks a class's first slab holds: each later slab of the class holds twice the last, up to `SLAB_BYTES`.
-@(private)
-SLAB_FIRST :: 4
-@(private)
-SLAB_BYTES :: 256 * 1024
-
-// Cuts a slab of class `class`'s blocks of `room` bytes, gives the first and free-lists the rest.
-@(private, cold)
-cut_slab :: proc(h: ^Heap, class: u8, room: int) -> (res: ^Block, status: Status) #no_bounds_check {
-	count := max(1, min(SLAB_FIRST << h.cut[class], SLAB_BYTES / room))
-	if h.limit != 0 && h.used + u64(room) > h.limit {
-		return nil, fail_memory(h)
-	}
-	if h.limit != 0 {
-		count = max(1, min(count, int((h.limit - h.used) / u64(room))))
-	}
-	size := SLAB_HEAD + count * room
-	mem, err := runtime.mem_alloc_non_zeroed(size, 16, h.allocator)
-	if err != nil {
-		return nil, fail_memory(h)
-	}
-	s := (^Slab)(raw_data(mem))
-	s^ = {next = h.slabs, size = size}
-	h.slabs = s
-	h.cut[class] = min(h.cut[class] + 1, 15)
-	h.used += u64(count * room)
-	first := uintptr(s) + SLAB_HEAD
-	for i := count - 1; i >= 1; i -= 1 {
-		at := rawptr(first + uintptr(i * room))
-		(^rawptr)(at)^ = h.free[class]
-		h.free[class] = at
-	}
-	b := (^Block)(first)
-	b^ = {rc = 1, class = class}
-	return b, .Ok
-}
-
-// Direct block `b` of `size` bytes grown to `to` bytes, moved if the allocator has to, its contents kept.
-@(private)
-resize_direct :: proc(h: ^Heap, b: ^Block, size, to: int) -> (res: ^Block, status: Status) {
-	if h.limit != 0 && h.used + u64(to - size) > h.limit {
-		return nil, fail_memory(h)
-	}
-	mem, err := runtime.mem_resize(b, size, to, 16, h.allocator)
-	if err != nil {
-		return nil, fail_memory(h)
-	}
-	h.used += u64(to - size)
-	return (^Block)(raw_data(mem)), .Ok
-}
-
-// A block of at least `size` bytes, its header's count 1, or `.Error` with `.Memory` set.
-@(require_results)
-alloc_block :: proc(h: ^Heap, size: int) -> (res: ^Block, status: Status) #no_bounds_check {
-	class := size_class(size)
-	if class != DIRECT {
-		if head := h.free[class]; head != nil {
-			h.free[class] = (^rawptr)(head)^
-			b := (^Block)(head)
-			b^ = {rc = 1, class = class}
-			return b, .Ok
-		}
-		return cut_slab(h, class, int(CLASS_SIZES[class]))
-	}
-	room := size
-	if h.limit != 0 && h.used + u64(room) > h.limit {
-		return nil, fail_memory(h)
-	}
-	mem, err := runtime.mem_alloc_non_zeroed(room, 16, h.allocator)
-	if err != nil {
-		return nil, fail_memory(h)
-	}
-	h.used += u64(room)
-	b := (^Block)(raw_data(mem))
-	b^ = {rc = 1, class = class}
-	return b, .Ok
-}
-
-// An allocator over the heap's own that counts what it holds against the memory budget, for memory a run keeps beside
-// its values. Each allocation sits after a header that holds its size and where its own block starts, so a free needs
-// nothing from the caller.
-heap_allocator :: proc "contextless" (h: ^Heap) -> runtime.Allocator {
-	return {procedure = counted_proc, data = h}
-}
-
-@(private = "file")
-Counted_Header :: struct {
-	room:  int, // the bytes taken from the heap's allocator, the header's padding included
-	start: int, // the bytes from the block's start to the allocation
-}
-
-@(private = "file")
-counted_proc :: proc(
-	data: rawptr,
-	mode: runtime.Allocator_Mode,
-	size, alignment: int,
-	old_ptr: rawptr,
-	old_size: int,
-	loc := #caller_location,
-) -> (
-	[]byte,
-	runtime.Allocator_Error,
-) {
-	h := (^Heap)(data)
-	switch mode {
-	case .Alloc, .Alloc_Non_Zeroed:
-		start := max(alignment, size_of(Counted_Header))
-		room := size + start
-		if h.limit != 0 && h.used + u64(room) > h.limit {
-			return nil, .Out_Of_Memory
-		}
-		raw: []byte
-		err: runtime.Allocator_Error
-		if mode == .Alloc {
-			raw, err = runtime.mem_alloc(room, start, h.allocator, loc)
-		} else {
-			raw, err = runtime.mem_alloc_non_zeroed(room, start, h.allocator, loc)
-		}
-		if err != nil {
-			return nil, err
-		}
-		(^Counted_Header)(raw_data(raw)[start - size_of(Counted_Header):])^ = {room, start}
-		h.used += u64(room)
-		return raw[start:][:size], nil
-	case .Free:
-		if old_ptr == nil {
-			return nil, nil
-		}
-		head := (^Counted_Header)(uintptr(old_ptr) - size_of(Counted_Header))^
-		h.used -= u64(head.room)
-		runtime.mem_free_with_size(rawptr(uintptr(old_ptr) - uintptr(head.start)), head.room, h.allocator, loc)
-		return nil, nil
-	case .Resize, .Resize_Non_Zeroed:
-		if old_ptr == nil {
-			return counted_proc(data, .Alloc if mode == .Resize else .Alloc_Non_Zeroed, size, alignment, nil, 0, loc)
-		}
-		grown, err := counted_proc(data, .Alloc_Non_Zeroed, size, alignment, nil, 0, loc)
-		if err != nil {
-			return nil, err
-		}
-		copy(grown, ([^]byte)(old_ptr)[:min(old_size, size)])
-		if mode == .Resize && size > old_size {
-			runtime.mem_zero(raw_data(grown)[old_size:], size - old_size)
-		}
-		_, _ = counted_proc(data, .Free, 0, 0, old_ptr, old_size, loc)
-		return grown, nil
-	case .Free_All, .Query_Info:
-		return nil, .Mode_Not_Implemented
-	case .Query_Features:
-		set := (^runtime.Allocator_Mode_Set)(old_ptr)
-		if set != nil {
-			set^ = {.Alloc, .Alloc_Non_Zeroed, .Free, .Resize, .Resize_Non_Zeroed, .Query_Features}
-		}
-		return nil, nil
-	}
-	return nil, .Mode_Not_Implemented
-}
-
-// The bytes a block of `size` takes, past which it is moved to grow.
-@(private)
-block_room :: #force_inline proc "contextless" (size: int) -> int {
-	class := size_class(size)
-	return int(CLASS_SIZES[class]) if class != DIRECT else size
-}
-
-@(private)
-size_class :: #force_inline proc "contextless" (size: int) -> u8 {
-	if size <= 256 {
-		return u8(max(size - 1, 0) >> 4)
-	}
-	if size > 65536 {
-		return DIRECT
-	}
-	c := u8(16)
-	for s := 512; s < size; s <<= 1 {
-		c += 1
-	}
-	return c
-}
-
-// Gives back block `b` of `size` bytes, which a caller made with `alloc_block` and holds no value in.
-give_back :: proc(h: ^Heap, b: ^Block, size: int) {
-	free_block(h, b, block_room(size))
-}
-
-// Gives back a block whose count reached 0, its children already given up. `size` is its size for a direct one.
-@(private)
-free_block :: proc(h: ^Heap, b: ^Block, size: int) #no_bounds_check {
-	if class := b.class; class != DIRECT {
-		(^rawptr)(b)^ = h.free[class]
-		h.free[class] = b
-		return
-	}
-	h.used -= u64(size)
-	runtime.mem_free_with_size(b, size, h.allocator)
-}
-
 // The block value `v` holds, nil for none.
 @(private)
 block_of :: #force_inline proc "contextless" (v: Value) -> ^Block {
@@ -503,7 +232,7 @@ unique :: #force_inline proc "contextless" (v: Value) -> bool {
 }
 
 // Frees block `b` of kind `kind` and every block only it held, with no recursion: containers wait on `Heap.dying`.
-@(private)
+@(private = "file")
 free_tree :: #force_no_inline proc(h: ^Heap, kind: Kind, b: ^Block) #no_bounds_check {
 	if free_flat(h, kind, b) {
 		return
@@ -533,22 +262,22 @@ free_tree :: #force_no_inline proc(h: ^Heap, kind: Kind, b: ^Block) #no_bounds_c
 }
 
 // A container block waiting on `Heap.dying` keeps its size class in the high bits of its count, which is 0 there.
-@(private)
+@(private = "file")
 DYING_ARRAY :: u8(0xFE)
-@(private)
+@(private = "file")
 DYING_OBJECT :: u8(0xFD)
 
-@(private)
+@(private = "file")
 a_class :: #force_inline proc "contextless" (a: ^Array_Block) -> u8 {
 	return u8(a.rc >> 24)
 }
 
-@(private)
+@(private = "file")
 o_class :: #force_inline proc "contextless" (o: ^Object_Block) -> u8 {
 	return u8(o.rc >> 24)
 }
 
-@(private)
+@(private = "file")
 drop_child :: #force_inline proc(h: ^Heap, v: Value) {
 	if b := block_of(v); b != nil {
 		b.rc -= 1
@@ -560,7 +289,7 @@ drop_child :: #force_inline proc(h: ^Heap, v: Value) {
 
 // Frees container block `b` at once when none of its children is a container, false for any other block.
 // Containers holding only unheld scalars skip the child loop completely.
-@(private)
+@(private = "file")
 free_flat :: proc(h: ^Heap, kind: Kind, b: ^Block) -> bool #no_bounds_check {
 	#partial switch kind {
 	case .Array:
@@ -599,7 +328,7 @@ free_flat :: proc(h: ^Heap, kind: Kind, b: ^Block) -> bool #no_bounds_check {
 }
 
 // Gives up a string's or a big integer's reference, which holds no other block.
-@(private)
+@(private = "file")
 drop_scalar :: #force_inline proc(h: ^Heap, v: Value) {
 	if b := block_of(v); b != nil {
 		b.rc -= 1
@@ -705,17 +434,6 @@ init_doc_block :: proc "contextless" (h: ^Heap, d: ^Doc_Block, doc: tape.Documen
 	}
 }
 
-// The bytes of the heap's blocks in use: what it took from its allocator, but its free lists.
-heap_live :: proc(h: ^Heap) -> u64 {
-	free: u64
-	for head, class in h.free {
-		for b := head; b != nil; b = (^rawptr)(b)^ {
-			free += u64(CLASS_SIZES[class])
-		}
-	}
-	return h.used - free
-}
-
 // Sets `Heap.err` and returns `.Error`. The operands are retained, as the error outlives them.
 fail :: proc(h: ^Heap, kind: Error_Kind, op: Op, a := ABSENT, b := ABSENT, detail := "") -> Status {
 	clear_error(h)
@@ -748,148 +466,4 @@ destroy_error :: proc(h: ^Heap, e: ^Error) {
 	release(h, e.a)
 	release(h, e.b)
 	e^ = {}
-}
-
-// Returns an owned `Value` detached from any unowned (`owned == false`) `Doc_Block` so it can safely
-// outlive a caller's temporary `tape.Document` (e.g., across streaming pipeline batches).
-// When `v` holds no unowned document references, returns `retain(v)` with zero allocations.
-@(require_results)
-detach_borrowed :: proc(h: ^Heap, v: Value) -> (out: Value, status: Status) {
-	if h == nil {
-		return ABSENT, .Error
-	}
-	limit := depth_limit(h)
-	if !value_has_borrowed_doc(v, 0, limit) {
-		return retain(v), .Ok
-	}
-	return detach_borrowed_rec(h, v, 0, limit)
-}
-
-@(private = "file")
-value_has_borrowed_doc :: proc "contextless" (v: Value, depth, limit: int) -> bool {
-	if depth > limit {
-		return true
-	}
-	#partial switch v.kind {
-	case .Node:
-		return !(^Doc_Block)(v.p).owned
-	case .Overlay:
-		return true
-	case .String, .Bytes:
-		if !v.held {
-			return false
-		}
-		sb := (^Str_Block)(block_of(v))
-		if sb.flags & BLOCK_HAS_ORIGIN == 0 {
-			return false
-		}
-		return !str_doc_slot(sb)^.owned
-	case .Array:
-		a := (^Array_Block)(v.p)
-		if a.flags & BLOCK_HAS_HELD == 0 {
-			return false
-		}
-		for x in array_items(a) {
-			if value_has_borrowed_doc(x, depth + 1, limit) {
-				return true
-			}
-		}
-		return false
-	case .Object:
-		o := (^Object_Block)(v.p)
-		if o.flags & BLOCK_HAS_HELD == 0 {
-			return false
-		}
-		for e in object_entries(o) {
-			if value_has_borrowed_doc(e.key, depth + 1, limit) || value_has_borrowed_doc(e.value, depth + 1, limit) {
-				return true
-			}
-		}
-		return false
-	}
-	return false
-}
-
-@(private = "file")
-detach_borrowed_rec :: proc(h: ^Heap, v: Value, depth, limit: int) -> (out: Value, status: Status) {
-	if depth > limit {
-		return ABSENT, fail(h, .Depth, .None)
-	}
-	if !value_has_borrowed_doc(v, depth, limit) {
-		return retain(v), .Ok
-	}
-	switch type_of(v) {
-	case .Absent:
-		return ABSENT, .Ok
-	case .Null:
-		return NULL, .Ok
-	case .False:
-		return FALSE, .Ok
-	case .True:
-		return TRUE, .Ok
-	case .Number:
-		return number_of(h, v)
-	case .String:
-		return text_value(h, text_of(v))
-	case .Bytes:
-		return bytes_value(h, bytes_of(v))
-	case .Array:
-		n := length_of(h, v)
-		if h.tainted {
-			return ABSENT, .Error
-		}
-		arr := make_array(h, n) or_return
-		defer if status != .Ok {
-			release(h, arr)
-		}
-		cur := cursor_open(h, v) or_return
-		defer cursor_close(&cur)
-		for {
-			k, elem, more := cursor_next(h, &cur) or_return
-			release(h, k)
-			if !more {
-				break
-			}
-			de, dst := detach_borrowed_rec(h, elem, depth + 1, limit)
-			release(h, elem)
-			if dst != .Ok {
-				return ABSENT, dst
-			}
-			append_owned(h, &arr, de) or_return
-		}
-		return arr, .Ok
-	case .Object:
-		n := length_of(h, v)
-		if h.tainted {
-			return ABSENT, .Error
-		}
-		obj := make_object(h, n) or_return
-		defer if status != .Ok {
-			release(h, obj)
-		}
-		cur := cursor_open(h, v) or_return
-		defer cursor_close(&cur)
-		for {
-			k, val, more := cursor_next(h, &cur) or_return
-			if !more {
-				release(h, k)
-				break
-			}
-			dk, kst := detach_borrowed_rec(h, k, depth + 1, limit)
-			release(h, k)
-			if kst != .Ok {
-				release(h, val)
-				return ABSENT, kst
-			}
-			dv, vst := detach_borrowed_rec(h, val, depth + 1, limit)
-			release(h, val)
-			if vst != .Ok {
-				release(h, dk)
-				return ABSENT, vst
-			}
-			object_put(h, &obj, dk, dv) or_return
-		}
-		return obj, .Ok
-	}
-	return NULL, .Ok
 }

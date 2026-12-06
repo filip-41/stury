@@ -1,7 +1,9 @@
 package render
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:math"
+import "core:simd"
 import "core:unicode/utf8"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
@@ -11,55 +13,93 @@ import "stury:lib/ops/write"
 @(private = "file", rodata)
 HEX_DIGITS := "0123456789abcdef"
 
-@(private, require_results)
-alloc_err :: #force_inline proc "contextless" (err: runtime.Allocator_Error) -> write.Error {
-	return err if err != nil else nil
-}
-
 @(private, cold, require_results)
 no_text_err :: #force_no_inline proc "contextless" (w: ^write.Tree, at: tape.Node_Index) -> write.Error {
 	return w.err if w.err != nil else write.Refused{at, .No_Spelling}
 }
 
+// Copies `n` non-overlapping bytes from `src` to `dst`, handling short spans (<= 32 B) inline without calling `memcpy`.
+@(private)
+copy_small :: #force_inline proc "contextless" (dst, src: [^]u8, n: int) #no_bounds_check {
+	if n <= 32 {
+		if n >= 16 {
+			intrinsics.unaligned_store((^#simd[16]u8)(dst), intrinsics.unaligned_load((^#simd[16]u8)(src)))
+			intrinsics.unaligned_store((^#simd[16]u8)(dst[n - 16:]), intrinsics.unaligned_load((^#simd[16]u8)(src[n - 16:])))
+		} else if n >= 8 {
+			intrinsics.unaligned_store((^u64)(dst), intrinsics.unaligned_load((^u64)(src)))
+			intrinsics.unaligned_store((^u64)(dst[n - 8:]), intrinsics.unaligned_load((^u64)(src[n - 8:])))
+		} else if n >= 4 {
+			intrinsics.unaligned_store((^u32)(dst), intrinsics.unaligned_load((^u32)(src)))
+			intrinsics.unaligned_store((^u32)(dst[n - 4:]), intrinsics.unaligned_load((^u32)(src[n - 4:])))
+		} else if n > 0 {
+			dst[0] = src[0]
+			dst[n >> 1] = src[n >> 1]
+			dst[n - 1] = src[n - 1]
+		}
+		return
+	}
+	intrinsics.mem_copy_non_overlapping(dst, src, n)
+}
+
 @(private, require_results)
-buf_put :: #force_inline proc(dst: ^[dynamic]u8, s: string) -> runtime.Allocator_Error {
-	_, err := append(dst, s)
-	return err
+bytes_push :: #force_inline proc(dst: ^[dynamic]u8, raw: []u8) -> runtime.Allocator_Error #no_bounds_check {
+	n := len(raw)
+	if n == 0 {
+		return nil
+	}
+	cur := len(dst^)
+	if cap(dst^) - cur >= n {
+		copy_small(raw_data(dst^)[cur:], raw_data(raw), n)
+		(^runtime.Raw_Dynamic_Array)(dst).len = cur + n
+		return nil
+	}
+	return bytes_push_slow(dst, raw)
+}
+
+@(private = "file", cold, require_results)
+bytes_push_slow :: #force_no_inline proc(dst: ^[dynamic]u8, raw: []u8) -> runtime.Allocator_Error {
+	append(dst, ..raw) or_return
+	return nil
 }
 
 @(private = "file", require_results)
-buf_byte :: #force_inline proc(dst: ^[dynamic]u8, c: u8) -> runtime.Allocator_Error {
-	_, err := append(dst, c)
-	return err
+span_push :: #force_inline proc(dst: ^[dynamic]Cell_Span, sp: Cell_Span) -> runtime.Allocator_Error #no_bounds_check {
+	cur := len(dst^)
+	if cur < cap(dst^) {
+		raw_data(dst^)[cur] = sp
+		(^runtime.Raw_Dynamic_Array)(dst).len = cur + 1
+		return nil
+	}
+	return span_push_slow(dst, sp)
 }
 
-@(private, require_results)
-buf_bytes :: #force_inline proc(dst: ^[dynamic]u8, b: []u8) -> runtime.Allocator_Error {
-	_, err := append(dst, ..b)
-	return err
+@(private = "file", cold, require_results)
+span_push_slow :: #force_no_inline proc(dst: ^[dynamic]Cell_Span, sp: Cell_Span) -> runtime.Allocator_Error {
+	append(dst, sp) or_return
+	return nil
 }
 
 @(private, require_results)
 append_escaped_span :: proc(b: ^Grid_Builder, dst: ^[dynamic]Cell_Span, raw: string, kind: Cell_Kind = .Text) -> write.Error {
 	lo := len(b.grid.text_buf)
 	width := append_escaped(&b.grid.text_buf, transmute([]u8)raw, b.mode) or_return
-	_, err := append(dst, Cell_Span{lo = lo, n = len(b.grid.text_buf) - lo, width = width, kind = kind})
-	return alloc_err(err)
+	span_push(dst, Cell_Span{lo = lo, n = len(b.grid.text_buf) - lo, width = width, kind = kind}) or_return
+	return nil
 }
 
 // Appends a known-clean printable ASCII string directly without escape scanning.
 @(private, require_results)
 append_raw_span :: proc(b: ^Grid_Builder, dst: ^[dynamic]Cell_Span, raw: string, kind: Cell_Kind = .Text) -> write.Error {
 	lo := len(b.grid.text_buf)
-	buf_put(&b.grid.text_buf, raw) or_return
-	_, err := append(dst, Cell_Span{lo = lo, n = len(raw), width = len(raw), kind = kind})
-	return alloc_err(err)
+	bytes_push(&b.grid.text_buf, transmute([]u8)raw) or_return
+	span_push(dst, Cell_Span{lo = lo, n = len(raw), width = len(raw), kind = kind}) or_return
+	return nil
 }
 
 @(private, require_results)
 append_absent_cell :: proc(b: ^Grid_Builder) -> write.Error {
-	_, err := append(&b.grid.cells, Cell_Span{kind = .Empty})
-	return alloc_err(err)
+	span_push(&b.grid.cells, Cell_Span{kind = .Empty}) or_return
+	return nil
 }
 
 @(private, require_results)
@@ -73,6 +113,10 @@ append_value_cell :: proc(b: ^Grid_Builder, w: ^write.Tree, at: tape.Node_Index)
 	case .False:
 		return append_raw_span(b, &b.grid.cells, "false")
 	case .Number:
+		doc := w.doc
+		if doc.format != nil && .Json_Numbers in doc.format.caps && node.spelling & tape.NUMBER_KIND == 0 && .Held not_in doc.flags {
+			return append_raw_span(b, &b.grid.cells, string(doc.src[node.lo:][:node.n]), .Numeric)
+		}
 		buf: [write.NUMBER_ROOM]u8 = ---
 		s, clean := number_spelling(w, at, &buf) or_return
 		return append_raw_span(b, &b.grid.cells, s, .Numeric) if clean else append_escaped_span(b, &b.grid.cells, s, .Numeric)
@@ -105,7 +149,8 @@ format_key_raw :: proc(b: ^Grid_Builder, w: ^write.Tree, at: tape.Node_Index) ->
 	}
 	buf: [write.NUMBER_ROOM]u8 = ---
 	s, _ := key_scalar_text(w, at, &buf) or_return
-	return alloc_err(buf_put(&b.scratch, s))
+	append(&b.scratch, s) or_return
+	return nil
 }
 
 // Canonical text of key node `at`; `clean` means RFC 8259 unescaped ASCII needing no quote-escape scan.
@@ -118,11 +163,13 @@ key_scalar_text :: proc(w: ^write.Tree, at: tape.Node_Index, buf: ^[write.NUMBER
 	case .False: return "false", true, nil
 	case .Number:
 		// Prefer format-canonical key text (`text_of`) so YAML/CBOR keys match `tape.member`, falling back for binary floats.
-		if t, ok := write.text_of(w, at); ok && len(t) > 0 {
-			return t, false, nil
-		}
-		if w.err != nil {
-			return "", false, w.err
+		if w.doc.format != nil {
+			if t, ok := write.text_of(w, at); ok && len(t) > 0 {
+				return t, false, nil
+			}
+			if w.err != nil {
+				return "", false, w.err
+			}
 		}
 		ns, ns_clean := number_spelling(w, at, buf) or_return
 		return ns, ns_clean, nil
@@ -134,7 +181,7 @@ key_scalar_text :: proc(w: ^write.Tree, at: tape.Node_Index, buf: ^[write.NUMBER
 		return t, false, nil
 	case .Bytes:
 		// Formats with `.Bytes` keys (CBOR, YAML `!!binary`) already return base64 from `text_of` when `role == .Key`.
-		if node.role == .Key {
+		if node.role == .Key && w.doc.format != nil {
 			if t, ok := write.text_of(w, at); ok {
 				return t, false, nil
 			}
@@ -178,7 +225,7 @@ number_spelling :: proc(w: ^write.Tree, at: tape.Node_Index, buf: ^[write.NUMBER
 		case math.is_inf(f, -1): return "-Infinity", true, nil
 		}
 	}
-	if w.doc.format != nil && .Binary not_in w.doc.format.caps {
+	if .Binary not_in w.doc.format.caps {
 		node := w.doc.nodes[at]
 		return string(tape.span_bytes(w.doc, node.lo, node.n)), false, nil
 	}
@@ -200,35 +247,35 @@ append_compact_json :: proc(dst: ^[dynamic]u8, doc: ^tape.Document, root: tape.N
 			break
 		}
 		if s.kind == .Close {
-			buf_byte(dst, '}' if doc.nodes[s.node].kind == .Object else ']') or_return
+			append(dst, u8('}') if doc.nodes[s.node].kind == .Object else u8(']')) or_return
 			continue
 		}
 		if !s.first {
-			buf_byte(dst, ',') or_return
+			append(dst, u8(',')) or_return
 		}
 		if s.key != tape.NO_NODE {
 			buf: [write.NUMBER_ROOM]u8 = ---
 			ks, clean := key_scalar_text(&w, s.key, &buf) or_return
 			(append_json_raw_quoted(dst, ks) if clean else append_json_quoted(dst, ks)) or_return
-			buf_byte(dst, ':') or_return
+			append(dst, u8(':')) or_return
 		} else if s.cell {
 			ks, ok := write.text_of_token(&w, w.cell)
 			if !ok {
 				return no_text_err(&w, s.node)
 			}
 			append_json_quoted(dst, ks) or_return
-			buf_byte(dst, ':') or_return
+			append(dst, u8(':')) or_return
 		}
 		switch doc.nodes[s.node].kind {
-		case .Object: buf_byte(dst, '{') or_return
-		case .Array:  buf_byte(dst, '[') or_return
-		case .Null:   buf_put(dst, "null") or_return
-		case .True:   buf_put(dst, "true") or_return
-		case .False:  buf_put(dst, "false") or_return
+		case .Object: append(dst, u8('{')) or_return
+		case .Array:  append(dst, u8('[')) or_return
+		case .Null:   append(dst, "null") or_return
+		case .True:   append(dst, "true") or_return
+		case .False:  append(dst, "false") or_return
 		case .Number:
 			buf: [write.NUMBER_ROOM]u8 = ---
 			ns, _ := number_spelling(&w, s.node, &buf) or_return
-			buf_put(dst, ns) or_return
+			append(dst, ns) or_return
 		case .String, .Plain:
 			str, ok := write.text_of(&w, s.node)
 			if !ok {
@@ -252,9 +299,10 @@ append_json_raw_quoted :: proc(dst: ^[dynamic]u8, s: string) -> runtime.Allocato
 	if len(s) > max(int) - 2 - len(dst) {
 		return .Out_Of_Memory
 	}
-	buf_byte(dst, '"') or_return
-	buf_put(dst, s) or_return
-	return buf_byte(dst, '"')
+	append(dst, u8('"')) or_return
+	append(dst, s) or_return
+	append(dst, u8('"')) or_return
+	return nil
 }
 
 @(private = "file", require_results)
@@ -263,14 +311,14 @@ append_json_quoted :: proc(dst: ^[dynamic]u8, s: string) -> runtime.Allocator_Er
 	if len(b) > max(int) - 2 - len(dst) {
 		return .Out_Of_Memory
 	}
-	buf_byte(dst, '"') or_return
+	append(dst, u8('"')) or_return
 	run := 0
 	for c, i in b {
 		if c >= 0x20 && c != '"' && c != '\\' && c != 0x7f {
 			continue
 		}
 		if i > run {
-			buf_bytes(dst, b[run:i]) or_return
+			append(dst, ..b[run:i]) or_return
 		}
 		esc: string
 		switch c {
@@ -283,36 +331,84 @@ append_json_quoted :: proc(dst: ^[dynamic]u8, s: string) -> runtime.Allocator_Er
 		case '\t': esc = `\t`
 		}
 		if len(esc) > 0 {
-			buf_put(dst, esc) or_return
+			append(dst, esc) or_return
 		} else {
 			u := [6]u8{'\\', 'u', '0', '0', HEX_DIGITS[c >> 4], HEX_DIGITS[c & 0xF]}
-			buf_bytes(dst, u[:]) or_return
+			append(dst, ..u[:]) or_return
 		}
 		run = i + 1
 	}
 	if run < len(b) {
-		buf_bytes(dst, b[run:]) or_return
+		append(dst, ..b[run:]) or_return
 	}
-	return buf_byte(dst, '"')
+	append(dst, u8('"')) or_return
+	return nil
+}
+
+@(private = "file")
+any_bad_lane :: #force_inline proc "contextless" (v: #simd[16]u8) -> bool {
+	when ODIN_ARCH == .arm64 {
+		return simd.reduce_max(v) != 0
+	} else {
+		return transmute(u16)simd.extract_msbs(v) != 0
+	}
+}
+
+// Returns the first index in `p[:n]` needing escaping (or `< 0` if all bytes are clean printable ASCII).
+// Invariant: `n > 0`; `i + 16 <= n` and `n >= 16` bound all 16-byte SIMD loads.
+@(private = "file", require_results)
+find_escape_byte :: #force_inline proc "contextless" (p: [^]u8, n: int, $MD: bool) -> int #no_bounds_check {
+	bad_vec :: #force_inline proc "contextless" (v: #simd[16]u8) -> bool {
+		bad := simd.lanes_ge(v - 0x20, 0x5F)
+		when MD {
+			bad = simd.bit_or(bad, simd.lanes_eq(simd.bit_or(v, 0x20), 0x7C))
+		}
+		return any_bad_lane(bad)
+	}
+	if n >= 16 {
+		i := 0
+		for ; i + 16 <= n; i += 16 {
+			if bad_vec(intrinsics.unaligned_load((^#simd[16]u8)(p[i:]))) {
+				return i
+			}
+		}
+		if i < n && bad_vec(intrinsics.unaligned_load((^#simd[16]u8)(p[n - 16:]))) {
+			return i
+		}
+		return -1
+	}
+	for i in 0 ..< n {
+		c := p[i]
+		when MD {
+			if c - 0x20 >= 0x5F || (c | 0x20) == '|' {
+				return i
+			}
+		} else {
+			if c - 0x20 >= 0x5F {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 // Appends `raw` escaped for `mode` into `dst` and returns its terminal display width.
 @(private = "file", require_results)
 append_escaped :: proc(dst: ^[dynamic]u8, raw: []u8, mode: Mode) -> (width: int, err: runtime.Allocator_Error) {
-	if len(raw) == 0 {
+	n := len(raw)
+	if n == 0 {
 		return 0, nil
 	}
-	if len(raw) > max(int) - len(dst) {
+	if n > max(int) - len(dst) {
 		return 0, .Out_Of_Memory
 	}
 	is_md := mode == .Markdown
-	for c, i in raw {
-		if c < 0x20 || c >= 0x7F || (is_md && (c == '|' || c == '\\')) {
-			return append_escaped_slow(dst, raw, i, is_md)
-		}
+	first := find_escape_byte(raw_data(raw), n, true) if is_md else find_escape_byte(raw_data(raw), n, false)
+	if first >= 0 {
+		return append_escaped_slow(dst, raw, first, is_md)
 	}
-	buf_bytes(dst, raw) or_return
-	return len(raw), nil
+	bytes_push(dst, raw) or_return
+	return n, nil
 }
 
 @(private = "file", cold, require_results)
@@ -326,7 +422,7 @@ append_escaped_slow :: #force_no_inline proc(dst: ^[dynamic]u8, raw: []u8, first
 			continue
 		}
 		if i > run {
-			buf_bytes(dst, raw[run:i]) or_return
+			append(dst, ..raw[run:i]) or_return
 			width += i - run
 		}
 		if c < 0x80 {
@@ -343,11 +439,11 @@ append_escaped_slow :: #force_no_inline proc(dst: ^[dynamic]u8, raw: []u8, first
 			case '\\': tok = `\\`
 			}
 			if len(tok) > 0 {
-				buf_put(dst, tok) or_return
+				append(dst, tok) or_return
 				width += len(tok)
 			} else {
 				esc := [4]u8{'\\', 'x', HEX_DIGITS[c >> 4], HEX_DIGITS[c & 0xF]}
-				buf_bytes(dst, esc[:]) or_return
+				append(dst, ..esc[:]) or_return
 				width += 4
 			}
 			i += 1
@@ -356,17 +452,17 @@ append_escaped_slow :: #force_no_inline proc(dst: ^[dynamic]u8, raw: []u8, first
 			// Escape invalid UTF-8 bytes (including raw 8-bit C1 CSI `0x9B`) and UTF-8 C1 controls (U+0080..U+009F).
 			if r == utf8.RUNE_ERROR && sz == 1 {
 				esc := [4]u8{'\\', 'x', HEX_DIGITS[c >> 4], HEX_DIGITS[c & 0xF]}
-				buf_bytes(dst, esc[:]) or_return
+				append(dst, ..esc[:]) or_return
 				width += 4
 				i += 1
 			} else if r >= 0x80 && r <= 0x9F {
 				esc := [6]u8{'\\', 'u', '0', '0', HEX_DIGITS[(r >> 4) & 0xF], HEX_DIGITS[r & 0xF]}
-				buf_bytes(dst, esc[:]) or_return
+				append(dst, ..esc[:]) or_return
 				width += 6
 				i += max(sz, 1)
 			} else {
 				step := max(sz, 1)
-				buf_bytes(dst, raw[i:i + step]) or_return
+				append(dst, ..raw[i:i + step]) or_return
 				width += rune_display_width(r)
 				i += step
 			}
@@ -374,7 +470,7 @@ append_escaped_slow :: #force_no_inline proc(dst: ^[dynamic]u8, raw: []u8, first
 		run = i
 	}
 	if run < len(raw) {
-		buf_bytes(dst, raw[run:]) or_return
+		append(dst, ..raw[run:]) or_return
 		width += len(raw) - run
 	}
 	return width, nil
@@ -437,12 +533,9 @@ in_rune_ranges :: proc "contextless" (ranges: []Rune_Range, r: rune) -> bool #no
 	return false
 }
 
-// Terminal display width of Unicode code point `r` (0, 1, or 2).
+// Terminal display width of Unicode code point `r` (0, 1, or 2). Invariant: caller filters `r < 0xA0`.
 @(private = "file", require_results)
 rune_display_width :: proc "contextless" (r: rune) -> int {
-	if r < 0x20 || (r >= 0x7F && r < 0xA0) {
-		return 0
-	}
 	if r < 0x0300 {
 		return 1
 	}

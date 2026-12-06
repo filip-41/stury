@@ -477,3 +477,161 @@ compose_binary_leaf_splice_validate_skip_and_array_coalesce :: proc(t: ^testing.
 		testing.expect(t, sw.refused > 0)
 	}
 }
+
+@(test)
+compose_binary_nil_allocator_spill_indef_upgrade_and_reorder :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	// 1. `runtime.nil_allocator()` returns `.Out_Of_Memory` (never silent success or panic) on:
+	//    (a) strict & non-strict leaf splice, (b) root scalar replacement (`emit_iterative`),
+	//    (c) object/array reorder with deletions (`validate_container_order`, both <=256 and >256 items).
+	{
+		src := make([dynamic]u8, 0, 64, alloc)
+		defer delete(src)
+		append(&src, MB_MAP, 2)
+		_ = mb_put_str(&src, "a")
+		_ = mb_put_i64(&src, 1)
+		_ = mb_put_str(&src, "b")
+		_ = mb_put_i64(&src, 2)
+		doc, derr := mb_build(src[:], alloc, &MOCK_BIN_STRICT_FMT)
+		testing.expect(t, derr == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: edit.Overlay
+		testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
+		defer edit.destroy(&ov)
+		_, serr := edit.set_path(&ov, {tape.Name("a")}, edit.val_int(99))
+		testing.expect(t, serr == nil)
+
+		spec_strict := mb_spec(&MOCK_BIN_STRICT_FMT, {.Same_Family, .Strict})
+		_, oom_leaf_strict := binary.commit(&ov, &spec_strict, {}, runtime.nil_allocator())
+		testing.expect_value(t, oom_leaf_strict, edit.Error(runtime.Allocator_Error.Out_Of_Memory))
+
+		spec_lax := mb_spec(&MOCK_BIN_STRICT_FMT, {.Same_Family})
+		_, oom_leaf_lax := binary.commit(&ov, &spec_lax, {}, runtime.nil_allocator())
+		testing.expect_value(t, oom_leaf_lax, edit.Error(runtime.Allocator_Error.Out_Of_Memory))
+
+		// Root scalar replacement (`emit_iterative` path).
+		ov_root: edit.Overlay
+		testing.expect(t, edit.init(&ov_root, &doc, alloc) == nil)
+		defer edit.destroy(&ov_root)
+		_, rerr := edit.set_path(&ov_root, nil, edit.val_int(7))
+		testing.expect(t, rerr == nil)
+		_, oom_root := binary.commit(&ov_root, &spec_lax, {}, runtime.nil_allocator())
+		testing.expect_value(t, oom_root, edit.Error(runtime.Allocator_Error.Out_Of_Memory))
+
+		// Object reorder with deleted key and zero deleted keys.
+		ov_ord: edit.Overlay
+		testing.expect(t, edit.init(&ov_ord, &doc, alloc) == nil)
+		defer edit.destroy(&ov_ord)
+		rh_ord, _ := edit.ensure_root(&ov_ord)
+		testing.expect(t, edit.reorder(&ov_ord, rh_ord, {1, 0}) == nil)
+		res_ord, cerr_ord := binary.commit(&ov_ord, &spec_lax, {}, alloc)
+		testing.expect(t, cerr_ord == nil)
+		edit.destroy_commit_result(&res_ord)
+
+		testing.expect(t, edit.del_member(&ov_ord, rh_ord, "a") == nil)
+		testing.expect(t, edit.reorder(&ov_ord, rh_ord, {1}) == nil)
+		_, oom_ord := binary.commit(&ov_ord, &spec_lax, {}, runtime.nil_allocator())
+		testing.expect_value(t, oom_ord, edit.Error(runtime.Allocator_Error.Out_Of_Memory))
+
+		// >256-element array reorder with deletion under `nil_allocator()` (heap `deleted_flags` path).
+		big_src := make([dynamic]u8, 0, 3000, alloc)
+		defer delete(big_src)
+		append(&big_src, MB_ARR_WIDE, u8(260 & 0xFF), u8(260 >> 8))
+		for i in 0 ..< 260 {
+			_ = mb_put_i64(&big_src, i64(i))
+		}
+		big_doc, bderr := mb_build(big_src[:], alloc)
+		testing.expect(t, bderr == nil)
+		defer tape.destroy_document(&big_doc)
+		ov_big: edit.Overlay
+		testing.expect(t, edit.init(&ov_big, &big_doc, alloc) == nil)
+		defer edit.destroy(&ov_big)
+		rh_big, _ := edit.ensure_root(&ov_big)
+		testing.expect(t, edit.del_element(&ov_big, rh_big, 0) == nil)
+		ord_big := make([]u32, 259, alloc)
+		defer delete(ord_big, alloc)
+		for i in 0 ..< 259 {
+			ord_big[i] = u32(259 - i)
+		}
+		testing.expect(t, edit.reorder(&ov_big, rh_big, ord_big) == nil)
+		_, oom_big := binary.commit(&ov_big, &spec_lax, {}, runtime.nil_allocator())
+		testing.expect_value(t, oom_big, edit.Error(runtime.Allocator_Error.Out_Of_Memory))
+	}
+
+	// 2. `try_leaf_splice` spilling past the 32-element inline span buffer (40 edited leaves).
+	{
+		N :: 40
+		src := make([dynamic]u8, 0, 512, alloc)
+		defer delete(src)
+		append(&src, MB_ARR, N)
+		for i in 0 ..< N {
+			_ = mb_put_i64(&src, i64(i))
+		}
+		doc, derr := mb_build(src[:], alloc)
+		testing.expect(t, derr == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: edit.Overlay
+		testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
+		defer edit.destroy(&ov)
+		for i in 0 ..< N {
+			_, serr := edit.set_path(&ov, {tape.Index(i)}, edit.val_int(i64(1000 + i)))
+			testing.expect(t, serr == nil)
+		}
+		spec := mb_spec(&MOCK_BIN_FMT, {.Same_Family})
+		res, cerr := binary.commit(&ov, &spec, {}, alloc)
+		testing.expect(t, cerr == nil && len(res.splices) == N)
+		defer edit.destroy_commit_result(&res)
+
+		spliced, sperr := edit.splice_document(&doc, &res, {}, mb_walk_fragment, nil, mb_full_build, nil, alloc)
+		testing.expect(t, sperr == nil)
+		defer tape.destroy_document(&spliced)
+		fresh, ferr := mb_build(res.bytes, alloc)
+		testing.expect(t, ferr == nil)
+		defer tape.destroy_document(&fresh)
+		docs_semantically_equal(t, &spliced, &fresh, "leaf splice >32 spill")
+	}
+
+	// 3. `was_indef != use_indef` with equal head length (1-byte indef -> 1-byte def head) still sets `full_rewalk`.
+	{
+		same_len_head :: proc "contextless" (src: []u8, at: u64) -> u64 {
+			_, _ = src, at
+			return 2
+		}
+		src := make([dynamic]u8, 0, 64, alloc)
+		defer delete(src)
+		append(&src, MB_ARR_INDEF)
+		_ = mb_put_i64(&src, 10)
+		_ = mb_put_i64(&src, 20)
+		append(&src, MB_BREAK)
+		doc, derr := mb_build(src[:], alloc)
+		testing.expect(t, derr == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: edit.Overlay
+		testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
+		defer edit.destroy(&ov)
+		_, serr := edit.set_path(&ov, {tape.Index(0)}, edit.val_int(99))
+		testing.expect(t, serr == nil)
+
+		spec := mb_spec(&MOCK_BIN_FMT, {.Same_Family})
+		spec.put_indefinite = nil // forces `use_indef = false` while `was_indef = true`
+		spec.head_len = same_len_head // returns 2 == `len(MB_ARR, 2)` so `head_changed` is false
+		res, cerr := binary.commit(&ov, &spec, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect(t, len(res.splices) > 0 && res.splices[0].full_rewalk)
+		testing.expect(t, res.bytes[0] == MB_ARR && res.bytes[len(res.bytes) - 1] != MB_BREAK)
+
+		spliced, sperr := edit.splice_document(&doc, &res, {}, mb_walk_fragment, nil, mb_full_build, nil, alloc)
+		testing.expect(t, sperr == nil)
+		defer tape.destroy_document(&spliced)
+		fresh, ferr := mb_build(res.bytes, alloc)
+		testing.expect(t, ferr == nil)
+		defer tape.destroy_document(&fresh)
+		docs_semantically_equal(t, &spliced, &fresh, "indef->def same head len")
+	}
+}

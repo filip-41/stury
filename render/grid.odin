@@ -51,7 +51,35 @@ reserve_grid_cells :: proc(b: ^Grid_Builder, rows, cols: int) -> runtime.Allocat
 	if rows <= 0 || cols <= 0 || rows > max(int) / cols {
 		return nil
 	}
-	return reserve(&b.grid.cells, rows * cols)
+	return non_zero_reserve(&b.grid.cells, rows * cols)
+}
+
+@(private = "file", require_results)
+reserve_text_hint :: proc(b: ^Grid_Builder, doc: ^tape.Document, root: tape.Node_Index) -> runtime.Allocator_Error {
+	if .Held in doc.flags || len(doc.src) == 0 {
+		return nil
+	}
+	est: u64
+	if root == tape.ROOT {
+		est = u64(len(doc.src))
+	} else {
+		end := tape.node_after(doc, root)
+		if end <= root + 1 {
+			return nil
+		}
+		first_lo := doc.nodes[root].lo
+		last := doc.nodes[end - 1]
+		tail := u64(last.n) if last.kind < .Array else 0
+		if last.lo >= first_lo && last.lo + tail <= u64(len(doc.src)) {
+			est = last.lo + tail - first_lo
+		}
+	}
+	if est >= 256 {
+		// Single-object tables emit every key and value into `text_buf`; array tables share column headers once.
+		hint := est if doc.nodes[root].kind == .Object else est * 3 / 4
+		return non_zero_reserve(&b.grid.text_buf, int(min(hint, u64(max(int) / 2))))
+	}
+	return nil
 }
 
 @(private = "file", require_results)
@@ -111,11 +139,13 @@ grid_build_doc :: proc(grid: ^Render_Grid, doc: ^tape.Document, mode: Mode, opts
 	}
 	switch node.kind {
 	case .Array:
+		reserve_text_hint(&b, doc, root) or_return
 		if keys, is_table := tape.table_keys(doc, root); is_table && len(keys) > 0 {
 			return build_delimited_table(&b, &w, root, keys)
 		}
 		return build_array(&b, &w, root)
 	case .Object:
+		reserve_text_hint(&b, doc, root) or_return
 		return build_single_object(&b, &w, root)
 	case .Null, .False, .True, .Number, .Bytes, .String, .Plain, .End:
 		append_raw_span(&b, &b.grid.headers, "value") or_return
@@ -138,21 +168,23 @@ build_rows :: proc(
 	all_objects, all_arrays: bool,
 	max_arr_len: int,
 ) -> write.Error {
-	run_one :: proc(b: ^Grid_Builder, w: ^write.Tree, at: tape.Node_Index, pass: Row_Pass, max_arr_len: int) -> write.Error {
-		switch pass {
-		case .Collect_Keys: return scan_object_members(b, w, at, true)
-		case .Object_Row:   return append_object_row(b, w, at)
-		case .Array_Row:    return append_array_row(b, w, at, max_arr_len)
-		case .Value_Cell:
+	run_one :: #force_inline proc(b: ^Grid_Builder, w: ^write.Tree, at: tape.Node_Index, $PASS: Row_Pass, max_arr_len: int) -> write.Error {
+		when PASS == .Collect_Keys {
+			return scan_object_members(b, w, at, true)
+		} else when PASS == .Object_Row {
+			return append_object_row(b, w, at)
+		} else when PASS == .Array_Row {
+			return append_array_row(b, w, at, max_arr_len)
+		} else {
 			append_value_cell(b, w, at) or_return
 			b.grid.rows += 1
+			return nil
 		}
-		return nil
 	}
-	run_all :: proc(b: ^Grid_Builder, docs: []tape.Document, w: ^write.Tree, root, end: tape.Node_Index, pass: Row_Pass, max_arr_len: int) -> write.Error {
+	run_all :: #force_inline proc(b: ^Grid_Builder, docs: []tape.Document, w: ^write.Tree, root, end: tape.Node_Index, $PASS: Row_Pass, max_arr_len: int) -> write.Error {
 		if len(docs) == 0 {
 			for at := root + 1; at < end; at = tape.node_after(w.doc, at) {
-				run_one(b, w, at, pass, max_arr_len) or_return
+				run_one(b, w, at, PASS, max_arr_len) or_return
 			}
 			return nil
 		}
@@ -161,7 +193,7 @@ build_rows :: proc(
 			w.nodes = raw_data(d.nodes)
 			w.reader = {&d, nil}
 			w.err = nil
-			run_one(b, w, b.opts.node, pass, max_arr_len) or_return
+			run_one(b, w, b.opts.node, PASS, max_arr_len) or_return
 		}
 		return nil
 	}
@@ -197,9 +229,16 @@ grid_build_docs :: proc(grid: ^Render_Grid, docs: []tape.Document, mode: Mode, o
 	}
 	all_objects, all_arrays := true, true
 	max_arr_len := 0
+	src_total: u64
 	for &d in docs {
 		write.tree_check_root(&d, opts.node) or_return
 		classify_row_node(&d, opts.node, &all_objects, &all_arrays, &max_arr_len) or_return
+		if .Held not_in d.flags {
+			src_total += u64(len(d.src))
+		}
+	}
+	if src_total >= 256 {
+		non_zero_reserve(&b.grid.text_buf, int(min(src_total * 3 / 4, u64(max(int) / 2)))) or_return
 	}
 	tw: write.Tree
 	write.tree_start(&tw, &docs[0], {node = opts.node}, {}, allocator) or_return
@@ -224,7 +263,7 @@ build_delimited_table :: proc(b: ^Grid_Builder, w: ^write.Tree, root: tape.Node_
 			return no_text_err(w, root)
 		}
 		lo := len(b.key_buf)
-		buf_put(&b.key_buf, s) or_return
+		append(&b.key_buf, s) or_return
 		append(&ordered, Col_Order{span = {lo = lo, n = len(s)}, col = j}) or_return
 	}
 	if len(ordered) == 0 {
@@ -285,26 +324,49 @@ build_array :: proc(b: ^Grid_Builder, w: ^write.Tree, root: tape.Node_Index) -> 
 
 @(private = "file", require_results)
 build_single_object :: proc(b: ^Grid_Builder, w: ^write.Tree, root: tape.Node_Index) -> write.Error {
-	if root + 1 >= tape.node_after(w.doc, root) {
+	doc := w.doc
+	end := tape.node_after(doc, root)
+	if root + 1 >= end {
 		return nil
 	}
 	Member_Entry :: struct { span: Key_Span, val_node: tape.Node_Index }
 	members := make([dynamic]Member_Entry, b.alloc)
 	defer delete(members)
-	if n_est := tape.child_count(w.doc, root, w.doc.nodes[root]); n_est > 0 {
-		reserve(&members, n_est) or_return
+	if n_est := tape.child_count(doc, root, doc.nodes[root]); n_est > 0 {
+		non_zero_reserve(&members, n_est) or_return
 	}
 
-	oc := object_open(w, root, b.alloc) or_return
-	defer object_close(&oc)
-	for {
-		raw, val, more := object_next(b, w, &oc) or_return
-		if !more {
-			break
+	if write.tree_tables(w) && doc.nodes[root + 1].role != .Key {
+		oc := object_open_dsv(w, root, b.alloc) or_return
+		defer tape.destroy_children(&oc)
+		if oc.keys_n != 0 {
+			for {
+				_, val, p := tape.next_child(w.reader, &oc, .Default)
+				if p != .Found {
+					break
+				}
+				ks, ok := write.text_of_token(w, tape.cell_key(w.reader, oc))
+				if !ok {
+					return no_text_err(w, root)
+				}
+				lo := len(b.key_buf)
+				append(&b.key_buf, ks) or_return
+				append(&members, Member_Entry{span = {lo = lo, n = len(ks)}, val_node = val}) or_return
+			}
 		}
-		lo := len(b.key_buf)
-		buf_bytes(&b.key_buf, raw) or_return
-		append(&members, Member_Entry{span = {lo = lo, n = len(raw)}, val_node = val}) or_return
+	} else {
+		if cap(b.grid.text_buf) >= 256 {
+			non_zero_reserve(&b.key_buf, cap(b.grid.text_buf) / 2) or_return
+		}
+		for k := root + 1; k < end; {
+			val := tape.node_after(doc, k)
+			next_k := tape.node_after(doc, val)
+			raw := read_regular_key(b, w, k) or_return
+			lo := len(b.key_buf)
+			bytes_push(&b.key_buf, raw) or_return
+			append(&members, Member_Entry{span = {lo = lo, n = len(raw)}, val_node = val}) or_return
+			k = next_k
+		}
 	}
 	if len(members) == 0 {
 		return nil
@@ -323,76 +385,35 @@ build_single_object :: proc(b: ^Grid_Builder, w: ^write.Tree, root: tape.Node_In
 	return nil
 }
 
-@(private = "file")
-Object_Cursor :: struct {
-	c:       tape.Children,
-	root, k: tape.Node_Index,
-	end:     tape.Node_Index,
-	dsv:     bool,
-}
-
-@(private = "file", require_results)
-object_open :: proc(w: ^write.Tree, obj_at: tape.Node_Index, allocator: runtime.Allocator) -> (oc: Object_Cursor, err: write.Error) {
-	doc := w.doc
-	end := tape.node_after(doc, obj_at)
-	oc = {root = obj_at, k = obj_at + 1, end = end}
-	if obj_at + 1 >= end {
-		return oc, nil
-	}
-	// DSV row `.Object` nodes store value cells with no key nodes; read keys via `tape.children` / `cell_key`.
-	// Regular objects walk `node_after` directly to preserve repeated tags and multi-node container keys.
-	if write.tree_tables(w) && doc.nodes[obj_at + 1].role != .Key {
-		c, cp := tape.children(w.reader, obj_at, allocator) or_return
-		if cp == .Not_Loaded {
-			tape.destroy_children(&c)
-			return {}, write.Refused{obj_at, .Partial}
-		}
-		if cp == .Found && c.keys_n != 0 {
-			oc.c, oc.dsv = c, true
-			return oc, nil
-		}
+// Opens a `tape.Children` cursor for a DSV row `.Object` whose keys live in `Tabular_Ext.keys`.
+@(private = "file", cold, require_results)
+object_open_dsv :: #force_no_inline proc(w: ^write.Tree, obj_at: tape.Node_Index, allocator: runtime.Allocator) -> (c: tape.Children, err: write.Error) {
+	cp: tape.Presence
+	c, cp = tape.children(w.reader, obj_at, allocator) or_return
+	if cp == .Not_Loaded {
 		tape.destroy_children(&c)
+		return {}, write.Refused{obj_at, .Partial}
 	}
-	return oc, nil
-}
-
-@(private = "file")
-object_close :: #force_inline proc(oc: ^Object_Cursor) {
-	if oc.dsv {
-		tape.destroy_children(&oc.c)
+	if cp != .Found || c.keys_n == 0 {
+		tape.destroy_children(&c)
+		return {}, nil
 	}
+	return c, nil
 }
 
 @(private = "file", require_results)
-object_next :: #force_inline proc(b: ^Grid_Builder, w: ^write.Tree, oc: ^Object_Cursor) -> (raw: []u8, val: tape.Node_Index, more: bool, err: write.Error) {
-	if oc.dsv {
-		_, val_node, p := tape.next_child(w.reader, &oc.c, .Default)
-		if p != .Found {
-			return nil, tape.NO_NODE, false, nil
-		}
-		ks, ok := write.text_of_token(w, tape.cell_key(w.reader, oc.c))
+read_regular_key :: #force_inline proc(b: ^Grid_Builder, w: ^write.Tree, k: tape.Node_Index) -> (raw: []u8, err: write.Error) {
+	kn := w.nodes[k]
+	if kn.kind == .String || kn.kind == .Plain {
+		s, ok := write.text_of_token(w, kn)
 		if !ok {
-			return nil, tape.NO_NODE, false, no_text_err(w, oc.root)
+			return nil, no_text_err(w, k)
 		}
-		return transmute([]u8)ks, val_node, true, nil
-	}
-	if oc.k >= oc.end {
-		return nil, tape.NO_NODE, false, nil
-	}
-	doc := w.doc
-	k := oc.k
-	val = tape.node_after(doc, k)
-	oc.k = tape.node_after(doc, val)
-	if kind := doc.nodes[k].kind; kind == .String || kind == .Plain {
-		s, ok := write.text_of(w, k)
-		if !ok {
-			return nil, tape.NO_NODE, false, no_text_err(w, k)
-		}
-		return transmute([]u8)s, val, true, nil
+		return transmute([]u8)s, nil
 	}
 	clear(&b.scratch)
 	format_key_raw(b, w, k) or_return
-	return b.scratch[:], val, true, nil
+	return b.scratch[:], nil
 }
 
 @(private = "file", require_results)
@@ -438,17 +459,21 @@ key_slots_grow :: proc(b: ^Grid_Builder) -> runtime.Allocator_Error {
 	return nil
 }
 
+// Invariant: every `Key_Span` in `b.keys` lies within `b.key_buf`, and `b.key_slots` (when non-empty) has power-of-2
+// length with at least one 0 slot and 1-based indices into `b.keys`.
 @(private = "file", require_results)
-find_key_col :: #force_inline proc "contextless" (b: ^Grid_Builder, raw: []u8, hint: int) -> (int, bool) {
+find_key_col :: #force_inline proc "contextless" (b: ^Grid_Builder, raw: []u8, hint: int) -> (int, bool) #no_bounds_check {
 	raw_s := string(raw)
-	if hint >= 0 && hint < len(b.keys) {
-		if hs := b.keys[hint]; string(b.key_buf[hs.lo:][:hs.n]) == raw_s {
+	keys := b.keys[:]
+	key_buf := b.key_buf[:]
+	if hint >= 0 && hint < len(keys) {
+		if hs := keys[hint]; string(key_buf[hs.lo:][:hs.n]) == raw_s {
 			return hint, true
 		}
 	}
 	if len(b.key_slots) == 0 {
-		for ks, idx in b.keys {
-			if string(b.key_buf[ks.lo:][:ks.n]) == raw_s {
+		for ks, idx in keys {
+			if string(key_buf[ks.lo:][:ks.n]) == raw_s {
 				return idx, true
 			}
 		}
@@ -461,7 +486,7 @@ find_key_col :: #force_inline proc "contextless" (b: ^Grid_Builder, raw: []u8, h
 			return -1, false
 		}
 		idx := int(slot - 1)
-		if ks := b.keys[idx]; string(b.key_buf[ks.lo:][:ks.n]) == raw_s {
+		if ks := keys[idx]; string(key_buf[ks.lo:][:ks.n]) == raw_s {
 			return idx, true
 		}
 	}
@@ -489,23 +514,60 @@ record_distinct_key :: proc(b: ^Grid_Builder, raw: []u8, hint: int) -> runtime.A
 	return nil
 }
 
-@(private = "file", require_results)
-scan_object_members :: proc(b: ^Grid_Builder, w: ^write.Tree, obj_at: tape.Node_Index, collect: bool) -> write.Error {
-	oc := object_open(w, obj_at, b.alloc) or_return
-	defer object_close(&oc)
-	take_first := !collect && !oc.dsv && w.doc.format != nil && tape.read_dups(w.doc.format, .Default) == .First
+@(private = "file", cold, require_results)
+scan_object_members_dsv :: #force_no_inline proc(b: ^Grid_Builder, w: ^write.Tree, obj_at: tape.Node_Index, collect: bool) -> write.Error {
+	oc := object_open_dsv(w, obj_at, b.alloc) or_return
+	defer tape.destroy_children(&oc)
+	if oc.keys_n == 0 {
+		return nil
+	}
 	for j := 0; ; j += 1 {
-		raw, val, more := object_next(b, w, &oc) or_return
-		if !more {
+		_, val, p := tape.next_child(w.reader, &oc, .Default)
+		if p != .Found {
 			break
 		}
+		ks, ok := write.text_of_token(w, tape.cell_key(w.reader, oc))
+		if !ok {
+			return no_text_err(w, obj_at)
+		}
+		raw := transmute([]u8)ks
 		if collect {
 			record_distinct_key(b, raw, j) or_return
 		} else if col, found := find_key_col(b, raw, j); found {
-			if !take_first || b.row_vals[col] == tape.NO_NODE {
-				b.row_vals[col] = val
+			b.row_vals[col] = val
+		}
+	}
+	return nil
+}
+
+@(private = "file", require_results)
+scan_object_members :: proc(b: ^Grid_Builder, w: ^write.Tree, obj_at: tape.Node_Index, $COLLECT: bool) -> write.Error {
+	doc := w.doc
+	end := tape.node_after(doc, obj_at)
+	if obj_at + 1 >= end {
+		return nil
+	}
+	if write.tree_tables(w) && doc.nodes[obj_at + 1].role != .Key {
+		return scan_object_members_dsv(b, w, obj_at, COLLECT)
+	}
+	when !COLLECT {
+		take_first := doc.format != nil && tape.read_dups(doc.format, .Default) == .First
+	}
+	j := 0
+	for k := obj_at + 1; k < end; j += 1 {
+		val := tape.node_after(doc, k)
+		next_k := tape.node_after(doc, val)
+		raw := read_regular_key(b, w, k) or_return
+		when COLLECT {
+			record_distinct_key(b, raw, j) or_return
+		} else {
+			if col, found := find_key_col(b, raw, j); found {
+				if !take_first || b.row_vals[col] == tape.NO_NODE {
+					b.row_vals[col] = val
+				}
 			}
 		}
+		k = next_k
 	}
 	return nil
 }

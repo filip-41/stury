@@ -167,10 +167,14 @@ plan_chunks :: proc(
 	$run_abs: proc(src: []u8, st: ^Abs_Pass, stop: u64, plan: ^Plan) -> Pass_End,
 	$carry: proc(st: ^Abs_Pass, sm: ^Rel_Pass) -> bool,
 ) -> bool {
+	if want <= 0 {
+		return false
+	}
 	plan.want = want
 	if build.try_append(&plan.parts, build.Part{}) != nil || build.try_append(&plan.seams, Seam{}) != nil {
 		return false
 	}
+	INLINE_META :: 16
 	Job :: struct {
 		src:    []u8,
 		want:   int,
@@ -181,15 +185,32 @@ plan_chunks :: proc(
 	n := len(src)
 	allocator := plan.parts.allocator
 	sums, serr := build.try_make(Rel_Pass, want, allocator, zero = false)
-	starts, terr := build.try_make(u64, want, allocator)
-	ends, eerr := build.try_make(Pass_End, want, allocator, zero = false)
-	defer {
-		delete(sums, allocator)
-		delete(starts, allocator)
-		delete(ends, allocator)
-	}
-	if serr != nil || terr != nil || eerr != nil {
+	defer delete(sums, allocator)
+	if serr != nil {
 		return false
+	}
+	starts_buf: [INLINE_META]u64
+	ends_buf: [INLINE_META]Pass_End = ---
+	starts: []u64
+	ends: []Pass_End
+	heap_starts: []u64
+	heap_ends: []Pass_End
+	defer {
+		delete(heap_starts, allocator)
+		delete(heap_ends, allocator)
+	}
+	if want <= INLINE_META {
+		starts = starts_buf[:want]
+		ends = ends_buf[:want]
+	} else {
+		terr, eerr: runtime.Allocator_Error
+		heap_starts, terr = build.try_make(u64, want, allocator)
+		heap_ends, eerr = build.try_make(Pass_End, want, allocator, zero = false)
+		if terr != nil || eerr != nil {
+			return false
+		}
+		starts = heap_starts
+		ends = heap_ends
 	}
 	job := Job{src = src, want = want, sums = sums, starts = starts, ends = ends}
 	build.fan_job(runner, want, &job, proc(j: ^Job, k: int) {
@@ -281,7 +302,11 @@ plan_seam :: proc(
 	#assert(size_of(Level) % size_of(u64) == 0 && align_of(Level) <= align_of(u64))
 	words := len(stack) * (size_of(Level) / size_of(u64))
 	at := len(plan.levels)
-	if non_zero_resize(&plan.levels, at + words) != nil || len(plan.levels) < at + words {
+	need := at + words
+	if cap(plan.levels) < need {
+		_ = non_zero_reserve(&plan.levels, max(need, cap(plan.levels) * 2))
+	}
+	if non_zero_resize(&plan.levels, need) != nil || len(plan.levels) < need {
 		return false
 	}
 	if words > 0 {
@@ -325,14 +350,14 @@ depth1_parts :: proc(
 		return 0, 0, false
 	}
 	defer plan_destroy(&plan)
+	st: Abs_Pass
 	cur := int(head_len)
 	for k in 1 ..< len(plan.parts) {
 		s := plan.seams[k]
 		pos := u64(plan.parts[k].from)
 		top := s.top
 		if s.d > 1 {
-			st: Abs_Pass
-			st.i, st.d, st.top = pos, s.d, s.top
+			st.i, st.d, st.top, st.c = pos, s.d, s.top, 0
 			intrinsics.mem_copy_non_overlapping(&st.stack[0], raw_data(plan.levels[s.at:]), int(s.d) * size_of(Level))
 			for st.d > 1 && st.i < u64(len(src)) {
 				if run_abs(src, &st, st.i + 1, nil) != .Stopped {
@@ -387,8 +412,10 @@ walk_part :: #force_inline proc "contextless" (
 	}
 	w.depth = min(w.limit, u64(WALK_LEVELS))
 	s := plan.seams[k]
-	held := ([^]L)(raw_data(plan.levels[s.at:]))
-	intrinsics.mem_copy_non_overlapping(w.stack, held, int(s.d) * size_of(L))
+	if s.d > 0 {
+		held := ([^]L)(raw_data(plan.levels[s.at:]))
+		intrinsics.mem_copy_non_overlapping(w.stack, held, int(s.d) * size_of(L))
+	}
 	return run_fn(&w, u64(from), s.d, s.top, regs), w.tolerated
 }
 
@@ -421,6 +448,7 @@ walk_part_typed :: #force_inline proc "contextless" (
 }
 
 // Converts a parallel typed-part walk result into `(err, astray)` for root-array parallel unmarshal.
+@(private = "file")
 typed_part_verdict :: proc "contextless" (
 	r: hook.Walk_Result,
 	src_len: u64,
@@ -479,21 +507,23 @@ validate_parallel :: proc(
 	$fallback_fn: proc(src: []u8, opts: tape.Options, caller: runtime.Allocator) -> tape.Error,
 	codes: Detail_Codes,
 ) -> tape.Error {
-	m: hook.Read_Budget
-	plan: Plan
-	if _, ok := plan_parallel(src, tape.chunk_count(opts.runner, len(src)), opts, caller, &plan, (^hook.Read_Budget)(rawptr(&m)), plan_parts_fn); ok {
-		defer plan_destroy(&plan)
-		part_walk :: proc(src: []u8, parts: []build.Part, k: int, opts: tape.Options, data: rawptr) {
-			c := (^Part_Ctx)(data)
-			p := &parts[k]
-			h: hook.No_Hooks
-			regs: hook.Regs
-			r, tolerated := walk_fn(src, p.from, p.to, opts, c.plan, k, &h, &regs)
-			part_settle(p, k, len(parts), len(src), r, tolerated, c.rules, c.codes)
-		}
-		ctx := Part_Ctx{plan = &plan, rules = rules, codes = codes}
-		if err, done := build.parts_validate(src, plan.parts[:], opts, &ctx, part_walk); done {
-			return err
+	if opts.budget.steps == 0 {
+		m: hook.Read_Budget
+		plan: Plan
+		if _, ok := plan_parallel(src, tape.chunk_count(opts.runner, len(src)), opts, caller, &plan, (^hook.Read_Budget)(rawptr(&m)), plan_parts_fn); ok {
+			defer plan_destroy(&plan)
+			part_walk :: proc(src: []u8, parts: []build.Part, k: int, opts: tape.Options, data: rawptr) {
+				c := (^Part_Ctx)(data)
+				p := &parts[k]
+				h: hook.No_Hooks
+				regs: hook.Regs
+				r, tolerated := walk_fn(src, p.from, p.to, opts, c.plan, k, &h, &regs)
+				part_settle(p, k, len(parts), len(src), r, tolerated, c.rules, c.codes)
+			}
+			ctx := Part_Ctx{plan = &plan, rules = rules, codes = codes}
+			if err, done := build.parts_validate(src, plan.parts[:], opts, &ctx, part_walk); done {
+				return err
+			}
 		}
 	}
 	one := opts

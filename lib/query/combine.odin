@@ -303,5 +303,5 @@ freeze :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 }
 
 // The count of a frozen block, which a block reached twice is known by.
-@(private)
+@(private = "file")
 FROZEN_RC :: max(u32)

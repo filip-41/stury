@@ -2,468 +2,9 @@ package query
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:math"
 import "stury:lib/core/tape"
 
-// Container reading, document-node access, cursor traversal, and materialization.
-
-// O(1) element count of a complete, non-overlay, non-grouped container `t`, or false if iteration is required.
-fast_container_length :: #force_inline proc(h: ^Heap, t: Value) -> (count: int, ok: bool) #no_bounds_check {
-	if t.kind == .Overlay {
-		return 0, false
-	}
-	if t.kind == .Node {
-		d := (^Doc_Block)(t.p)
-		if d.flags & BLOCK_GROUPS_NAMES != 0 || node_token(t).spelling & tape.CONTAINER_PARTIAL != 0 {
-			return 0, false
-		}
-	}
-	cnt := length_of(h, t)
-	return cnt, !h.tainted
-}
-
-// The number of elements of an array or members of an object, built or a document's, whose distinct keys it counts.
-length_of :: proc(h: ^Heap, v: Value) -> int {
-	#partial switch v.kind {
-	case .Array:
-		return int((^Array_Block)(v.p).len)
-	case .Object:
-		return int((^Object_Block)(v.p).len)
-	case .Node:
-		d := (^Doc_Block)(v.p)
-		n, p, err := tape.length(reader(d), tape.Node_Index(v.n), h.allocator)
-		if err != nil {
-			// No key table: the member count, which any cursor opened next reports as the same failure.
-			_ = fail_memory(h)
-			return tape.child_count(&d.doc, tape.Node_Index(v.n), node_token(v))
-		}
-		note_presence(h, p)
-		return n
-	case .Overlay:
-		return overlay_length(h, v)
-	}
-	return 0
-}
-
-@(private)
-reader :: #force_inline proc "contextless" (d: ^Doc_Block) -> tape.Reader {
-	return {doc = &d.doc, index = &d.index}
-}
-
-// Records that a read reached a value omitted from a partial document.
-@(private)
-note_presence :: #force_inline proc "contextless" (h: ^Heap, p: tape.Presence) {
-	if p == .Not_Loaded {
-		h.tainted = true
-	}
-}
-
-// Whether node `at` of partial document `doc` or any descendant in its subtree is marked `CONTAINER_PARTIAL`.
-@(private)
-node_has_partial :: #force_inline proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> bool #no_bounds_check {
-	if intrinsics.expect(doc.partial == nil, true) {
-		return false
-	}
-	return node_has_partial_slow(doc, at)
-}
-
-@(private = "file", cold)
-node_has_partial_slow :: #force_no_inline proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> bool #no_bounds_check {
-	if int(at) >= len(doc.nodes) {
-		return false
-	}
-	t := doc.nodes[at]
-	if t.kind < .Array {
-		return false
-	}
-	if t.spelling & tape.CONTAINER_PARTIAL != 0 {
-		return true
-	}
-	end := min(at + tape.Node_Index(t.n), tape.Node_Index(len(doc.nodes)))
-	for i := at + 1; i < end; i += 1 {
-		n := doc.nodes[i]
-		if n.kind >= .Array && n.spelling & tape.CONTAINER_PARTIAL != 0 {
-			return true
-		}
-	}
-	return false
-}
-
-// Whether `v` is or contains a partial document container (an unloaded subtree that must not be emitted whole).
-value_has_partial :: #force_inline proc "contextless" (v: Value) -> bool {
-	if v.kind < .Array {
-		return false
-	}
-	if v.kind == .Node {
-		return node_has_partial(&(^Doc_Block)(v.p).doc, tape.Node_Index(v.n))
-	}
-	b := block_of(v)
-	return b != nil && b.flags & BLOCK_HAS_PARTIAL != 0
-}
-
-@(private = "file")
-token_is_direct_node :: #force_inline proc "contextless" (t: tape.Node) -> bool {
-	return t.kind == .Number || t.kind >= .Array || (u8(t.kind) - u8(tape.Kind.Bytes) <= 2 && t.role != .Key && t.spelling & tape.SPELLING_DECODE == 0)
-}
-
-@(private = "file")
-doc_can_detach :: #force_inline proc "contextless" (d: ^Doc_Block) -> bool {
-	return d.flags & BLOCK_CAN_DETACH != 0
-}
-
-// Whether JSON decimal text `b` round-trips identically through `f` under shortest-digits formatting
-// (preserving `-0`, `-0.0`, `3.0`, `1.50`, exponents, and >15-digit literals as `.Node`).
-@(private = "file")
-is_canonical_json_double :: proc "contextless" (b: []u8, f: f64) -> bool #no_bounds_check {
-	n := len(b)
-	if n < 3 || n > 15 || b[n - 1] == '0' {
-		return false
-	}
-	if f == math.trunc(f) || math.is_nan(f) || math.is_inf(f) {
-		return false
-	}
-	af := abs(f)
-	if af < 0.0001 || af >= 1e15 {
-		return false
-	}
-	for c in b {
-		if c == 'e' || c == 'E' || c == '+' || c == '_' {
-			return false
-		}
-	}
-	return true
-}
-
-// Materializes a plain scalar node (`null`, `bool`, canonical `i64`/`f64`) into an inline `Value` when
-// `h.detach_scalars` is enabled and `d` has no partial/facts/ext metadata, dropping `Doc_Block` retention.
-detach_scalar_node :: #force_inline proc "contextless" (h: ^Heap, d: ^Doc_Block, at: tape.Node_Index) -> (res: Value, ok: bool) #no_bounds_check {
-	if !h.detach_scalars || !doc_can_detach(d) {
-		return {}, false
-	}
-	t := d.doc.nodes[at]
-	#partial switch t.kind {
-	case .Null:
-		return NULL, true
-	case .False:
-		return FALSE, true
-	case .True:
-		return TRUE, true
-	case .Number:
-		return detach_number_node(d, at, t)
-	}
-	return {}, false
-}
-
-@(private = "file")
-detach_number_node :: proc "contextless" (d: ^Doc_Block, at: tape.Node_Index, t: tape.Node) -> (res: Value, ok: bool) #no_bounds_check {
-	n, nok := tape.node_number(&d.doc, at)
-	if !nok {
-		return {}, false
-	}
-	is_bin := d.doc.format != nil && .Binary in d.doc.format.caps
-	#partial switch n.kind {
-	case .Int:
-		if n.bits == 0 && !is_bin {
-			if .Held in d.doc.flags || (t.n > 0 && d.doc.src[t.lo] == '-') {
-				return {}, false
-			}
-		}
-		return int_value(i64(n.bits)), true
-	case .Float:
-		f := transmute(f64)n.bits
-		if is_bin {
-			if abs(f) >= f64(u64(1) << 53) && f == math.trunc(f) {
-				return {}, false
-			}
-			return double_value(f), true
-		}
-		if .Held not_in d.doc.flags && is_canonical_json_double(d.doc.src[t.lo:][:t.n], f) {
-			return double_value(f), true
-		}
-	}
-	return {}, false
-}
-
-// If `x` is a sole-owner `.Node` string keeping an owned `Doc_Block` alive, copies it to a compact `Str_Block`
-// and frees the `Doc_Block` immediately. Leaves shared documents (`d.rc > 1`) zero-copy.
-@(private)
-detach_sole_node_text :: #force_inline proc(h: ^Heap, x: Value) -> Value {
-	if intrinsics.expect(h.detach_scalars && x.kind == .Node && x.held, false) {
-		return detach_sole_node_text_slow(h, x)
-	}
-	return x
-}
-
-@(private = "file", cold)
-detach_sole_node_text_slow :: #force_no_inline proc(h: ^Heap, x: Value) -> Value #no_bounds_check {
-	d := (^Doc_Block)(x.p)
-	if d.rc != 1 || !d.owned || !doc_can_detach(d) {
-		return x
-	}
-	t := d.doc.nodes[x.n]
-	if (t.kind != .String && t.kind != .Plain) || t.spelling & tape.SPELLING_DECODE != 0 {
-		return x
-	}
-	s := string(node_bytes(x))
-	doc_bytes := size_of(Doc_Block) + len(d.doc.nodes) * size_of(tape.Node) + (len(d.doc.src) if .Owns_Src in d.doc.flags else 0)
-	if len(s) + size_of(Str_Block) + 16 >= doc_bytes {
-		return x
-	}
-	tv, ts := text_value(h, s)
-	if ts != .Ok {
-		clear_error(h)
-		return x
-	}
-	release(h, x)
-	return tv
-}
-
-// The value of node `at` of document block `d`. A scalar keeps its document origin when `detach_scalars` is false,
-// so every fact and source location of its node reads from it.
-@(private, require_results)
-node_value :: proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index) -> (res: Value, status: Status) #no_bounds_check {
-	if dv, ok := detach_scalar_node(h, d, at); ok {
-		return dv, .Ok
-	}
-	t := d.doc.nodes[at]
-	if !intrinsics.expect(token_is_direct_node(t), true) {
-		keep_doc := !h.detach_scalars || !doc_can_detach(d)
-		#partial switch t.kind {
-		case .String, .Plain:
-			return decoded_text(h, d, at, t.role != .Key && keep_doc)
-		case .Bytes:
-			if t.role == .Key {
-				return decoded_text(h, d, at, false)
-			}
-			return decoded_bytes(h, d, at, keep_doc)
-		}
-	}
-	d.rc += 1
-	return {p = d, n = u32(at), kind = .Node, held = true}, .Ok
-}
-
-// Like `node_value`, but always preserves document-origin provenance (used by overlay reads).
-@(private, cold, require_results)
-node_value_pinned :: #force_no_inline proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index) -> (res: Value, status: Status) #no_bounds_check {
-	t := d.doc.nodes[at]
-	if !intrinsics.expect(token_is_direct_node(t), true) {
-		#partial switch t.kind {
-		case .String, .Plain:
-			return decoded_text(h, d, at, t.role != .Key)
-		case .Bytes:
-			if t.role == .Key {
-				return decoded_text(h, d, at, false)
-			}
-			return decoded_bytes(h, d, at, true)
-		}
-	}
-	d.rc += 1
-	return {p = d, n = u32(at), kind = .Node, held = true}, .Ok
-}
-
-// The value of node `at` inside the document of `d`, retaining `d` when a node value is returned.
-@(require_results)
-node_at :: proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index) -> (Value, Status) {
-	return node_value(h, d, at)
-}
-
-@(private = "file", require_results)
-copy_text_maybe_doc :: proc(h: ^Heap, d: ^Doc_Block, origin: tape.Node_Index, s: string, attach_doc: bool) -> (res: Value, status: Status) {
-	if !attach_doc {
-		return text_value(h, s)
-	}
-	v, p := make_doc_text(h, d, origin, len(s)) or_return
-	runtime.mem_copy_non_overlapping(p, raw_data(s), len(s))
-	return v, .Ok
-}
-
-// The text of a document token decoded into a string of the heap, optionally retaining `(d, origin)` for facts.
-@(private)
-token_text_value :: proc(h: ^Heap, d: ^Doc_Block, t: tape.Token, attach_doc := false, origin := tape.NO_NODE) -> (res: Value, status: Status) {
-	room := tape.text_room(&d.doc, t)
-	if room == 0 {
-		return copy_text_maybe_doc(h, d, origin, string(tape.span_bytes(&d.doc, t.lo, t.n)), attach_doc)
-	}
-	v: Value
-	p: [^]u8
-	if attach_doc {
-		v, p = make_doc_text(h, d, origin, room) or_return
-	} else {
-		v, p = make_text(h, room) or_return
-	}
-	s, ok := tape.node_text(&d.doc, t, p[:room])
-	if !ok {
-		release(h, v)
-		return NULL, fail(h, .Parse, .To_Text)
-	}
-	if raw_data(s) != p {
-		if tape.aliases_buf(s, p[:room]) {
-			copy(p[:len(s)], s)
-			v.n = u32(len(s))
-			return v, .Ok
-		}
-		release(h, v)
-		return copy_text_maybe_doc(h, d, origin, s if len(s) > 0 else "", attach_doc)
-	}
-	v.n = u32(len(s))
-	return v, .Ok
-}
-
-// Like `token_text_value`, attaching fact origin `(d, fact_idx)` via `BLOCK_HAS_FACT` for `where` provenance.
-@(private)
-fact_token_text_value :: proc(h: ^Heap, d: ^Doc_Block, t: tape.Token, fact_idx: u32) -> (res: Value, status: Status) {
-	copy_fact :: proc(h: ^Heap, d: ^Doc_Block, fact_idx: u32, s: string) -> (res: Value, status: Status) {
-		v, p := make_fact_text(h, d, fact_idx, len(s)) or_return
-		if len(s) > 0 {
-			runtime.mem_copy_non_overlapping(p, raw_data(s), len(s))
-		}
-		return v, .Ok
-	}
-	room := tape.text_room(&d.doc, t)
-	if room == 0 {
-		return copy_fact(h, d, fact_idx, string(tape.span_bytes(&d.doc, t.lo, t.n)))
-	}
-	v, p := make_fact_text(h, d, fact_idx, room) or_return
-	s, ok := tape.node_text(&d.doc, t, p[:room])
-	if !ok {
-		release(h, v)
-		return NULL, fail(h, .Parse, .To_Text)
-	}
-	if raw_data(s) != p {
-		if tape.aliases_buf(s, p[:room]) {
-			copy(p[:len(s)], s)
-			v.n = u32(len(s))
-			return v, .Ok
-		}
-		release(h, v)
-		return copy_fact(h, d, fact_idx, s if len(s) > 0 else "")
-	}
-	v.n = u32(len(s))
-	return v, .Ok
-}
-
-// The text of a key or a string node that holds an escape, decoded into a string of the heap.
-@(private, cold)
-decoded_text :: #force_no_inline proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index, attach_doc := false) -> (res: Value, status: Status) #no_bounds_check {
-	t := d.doc.nodes[at]
-	if t.role == .Key && (t.kind == .String || t.kind == .Plain) && !tape.text_decodes(t) {
-		d.rc += 1
-		return {p = d, n = u32(at), kind = .Node, held = true}, .Ok
-	}
-	return token_text_value(h, d, t, attach_doc, at)
-}
-
-// The raw bytes of a `.Bytes` value node that requires decoding (e.g. CBOR indefinite byte string or YAML `!!binary`).
-@(private, cold)
-decoded_bytes :: #force_no_inline proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index, attach_doc := false) -> (res: Value, status: Status) #no_bounds_check {
-	t := d.doc.nodes[at]
-	v := token_text_value(h, d, t, attach_doc, at) or_return
-	v.kind = .Bytes
-	return v, .Ok
-}
-
-// The key of the built object entry or the document member whose key node is `at`, as a string value.
-@(require_results)
-key_value :: proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index) -> (Value, Status) {
-	return decoded_text(h, d, at)
-}
-
-// Element `i` of an array, from the end when negative, `.Absent` past either end.
-@(require_results)
-element :: proc(h: ^Heap, v: Value, i: int) -> (res: Value, status: Status) #no_bounds_check {
-	if v.kind == .Array {
-		items := items_of(v)
-		k := i if i >= 0 else len(items) + i
-		if k < 0 || k >= len(items) {
-			return ABSENT, .Ok
-		}
-		return retain(items[k]), .Ok
-	}
-	if intrinsics.expect(v.kind == .Overlay, false) {
-		return overlay_element(h, v, i)
-	}
-	d := (^Doc_Block)(v.p)
-	at, p := tape.element(reader(d), tape.Node_Index(v.n), i)
-	if p != .Found {
-		note_presence(h, p)
-		return ABSENT, .Ok
-	}
-	return node_value(h, d, at)
-}
-
-// The value of member `key` of an object, `.Absent` when it has none.
-@(require_results)
-member :: proc(h: ^Heap, v: Value, key: string) -> (res: Value, status: Status) #no_bounds_check {
-	if v.kind == .Object {
-		o := (^Object_Block)(v.p)
-		k := find_key(o, key)
-		return (retain(object_entries(o)[k].value) if k >= 0 else ABSENT), .Ok
-	}
-	if intrinsics.expect(v.kind == .Overlay, false) {
-		return overlay_member(h, v, key)
-	}
-	d := (^Doc_Block)(v.p)
-	if intrinsics.expect(groups_names(d, v.n), false) {
-		return group_member(h, d, tape.Node_Index(v.n), key)
-	}
-	at, p := tape.member(reader(d), tape.Node_Index(v.n), key)
-	if p != .Found {
-		note_presence(h, p)
-		return ABSENT, .Ok
-	}
-	if dv, ok := detach_scalar_node(h, d, at); ok {
-		return dv, .Ok
-	}
-	if token_is_direct_node(d.doc.nodes[at]) {
-		d.rc += 1
-		return {p = d, n = u32(at), kind = .Node, held = true}, .Ok
-	}
-	return node_value(h, d, at)
-}
-
-// Whether document object `d`'s node `at` reads its repeated names as one member holding an array, as markup does.
-@(private)
-groups_names :: #force_inline proc "contextless" (d: ^Doc_Block, at: u32) -> bool #no_bounds_check {
-	return d.flags & BLOCK_GROUPS_NAMES != 0 && d.doc.nodes[at].kind == .Object
-}
-
-// Member `key` of the markup element at `at` of `d`.
-@(private, cold)
-group_member :: #force_no_inline proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index, key: string) -> (res: Value, status: Status) {
-	c, p := tape.named(reader(d), at, key)
-	if p != .Found {
-		note_presence(h, p)
-		return ABSENT, .Ok
-	}
-	out := ABSENT
-	for {
-		_, node, q := tape.next_child(reader(d), &c, .Group)
-		if q != .Found {
-			note_presence(h, q)
-			return out, .Ok
-		}
-		x, s := node_value(h, d, node)
-		if s != .Ok {
-			release(h, out)
-			return ABSENT, s
-		}
-		out = append_grouped(h, out, x) or_return
-	}
-}
-
-// Whether an object has member `key`.
-has_member :: proc(h: ^Heap, v: Value, key: string) -> bool {
-	if v.kind == .Object {
-		return find_key((^Object_Block)(v.p), key) >= 0
-	}
-	if intrinsics.expect(v.kind == .Overlay, false) {
-		return overlay_has_member(h, v, key)
-	}
-	d := (^Doc_Block)(v.p)
-	_, p := tape.member(reader(d), tape.Node_Index(v.n), key)
-	note_presence(h, p)
-	return p == .Found
-}
+// Container cursor traversal and shallow/deep materialization (`built`, `built_deep`).
 
 // A walk over the children of an array or object, built or a document's.
 Cursor :: struct {
@@ -621,7 +162,7 @@ cursor_close :: proc(c: ^Cursor) {
 }
 
 // A built object of the markup element `v`'s children, a repeated name one member that holds an array of its children.
-@(private, require_results)
+@(private = "file", require_results)
 grouped :: #force_no_inline proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 	d := (^Doc_Block)(v.p)
 	out := make_object(h, length_of(h, v)) or_return
@@ -741,6 +282,77 @@ built :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 	}
 	c := cursor_open(h, v) or_return
 	defer cursor_close(&c)
+	if !array && c.of.kind == .Node && c.children.once && c.children.keys_n == 0 && node.spelling & tape.CONTAINER_PARTIAL == 0 {
+		nodes := raw_data(d.doc.nodes)
+		at := c.children.next
+		end := c.children.container + tape.Node_Index(node.n)
+		ob := (^Object_Block)(out.p)
+		raw_dst := ([^]Entry)(uintptr(ob) + size_of(Object_Block))
+		k := u32(0)
+		direct_refs := u32(0)
+		flags := u8(0)
+		for at < end {
+			kt, vt := nodes[at], nodes[at + 1]
+			key_at, val_at := at, at + 1
+			at = val_at + (tape.Node_Index(vt.n) if vt.kind > .Plain else 1)
+			kv: Value
+			if kt.role == .Key && u8(kt.kind) - u8(tape.Kind.String) <= 1 && kt.n > 0 && kt.spelling & tape.SPELLING_DECODE == 0 {
+				kv = {p = d, n = u32(key_at), kind = .Node, held = true}
+				direct_refs += 1
+				flags |= BLOCK_HAS_HELD
+			} else {
+				ks: Status
+				kv, ks = key_value(h, d, key_at)
+				if ks != .Ok {
+					d.rc += direct_refs
+					ob.len, ob.flags = k, flags
+					return NULL, ks
+				}
+				if kv.held {
+					flags |= BLOCK_HAS_HELD
+				}
+			}
+			xv: Value
+			if sv, ok := detach_scalar_node(h, d, val_at); ok {
+				xv = sv
+			} else if token_is_direct_node(vt) {
+				xv = {p = d, n = u32(val_at), kind = .Node, held = true}
+				direct_refs += 1
+				flags |= BLOCK_HAS_HELD | BLOCK_HAS_CONTAINER
+			} else {
+				vs: Status
+				xv, vs = node_value(h, d, val_at)
+				if vs != .Ok {
+					d.rc += direct_refs
+					ob.len, ob.flags = k, flags
+					release(h, kv)
+					return NULL, vs
+				}
+				if xv.held {
+					flags |= BLOCK_HAS_HELD
+				}
+				if xv.kind >= .Array {
+					flags |= BLOCK_HAS_CONTAINER
+				}
+			}
+			raw_dst[k] = {kv, xv}
+			k += 1
+		}
+		d.rc += direct_refs
+		if d.doc.partial != nil {
+			for i in 0 ..< k {
+				if value_has_partial(raw_dst[i].value) {
+					flags |= BLOCK_HAS_PARTIAL
+					break
+				}
+			}
+		}
+		ob.len, ob.flags = k, flags
+		if k > SMALL_ENTRIES {
+			index_keys(h, ob) or_return
+		}
+		return out, .Ok
+	}
 	for {
 		k, x, more := cursor_next(h, &c) or_return
 		if !more {
@@ -756,7 +368,7 @@ built :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 
 // A copy of `v` that reads no document: every container built, every number and string a value of its own. No recursion.
 @(require_results)
-built_deep :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
+built_deep :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) #no_bounds_check {
 	Frame :: struct {
 		from, out, key: Value,
 		c:              Cursor,
@@ -767,7 +379,7 @@ built_deep :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 		release(h, f.key)
 		release(h, f.from)
 	}
-	push_f :: proc(h: ^Heap, frames: ^[dynamic]Frame, from, key: Value) -> Status {
+	push_f :: proc(h: ^Heap, st: ^Small_Stack(Frame, 8), from, key: Value) -> Status {
 		n := length_of(h, from)
 		out: Value
 		s: Status
@@ -785,9 +397,9 @@ built_deep :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 			drop_f(h, &f)
 			return s
 		}
-		if _, aerr := append(frames, f); aerr != nil {
+		if ps := small_stack_push(h, st, f); ps != .Ok {
 			drop_f(h, &f)
-			return fail_memory(h)
+			return ps
 		}
 		return .Ok
 	}
@@ -822,28 +434,130 @@ built_deep :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 	if t := type_of(v); t != .Array && t != .Object {
 		return scalar(h, v)
 	}
-	frames, ferr := make([dynamic]Frame, 0, 8, h.allocator)
-	if ferr != nil {
-		return NULL, fail_memory(h)
-	}
+	st: Small_Stack(Frame, 8)
 	defer {
-		for &f in frames {
+		for k in 0 ..< st.sp {
+			drop_f(h, &st.buf[k])
+		}
+		for &f in st.dyn {
 			drop_f(h, &f)
 		}
-		delete(frames)
+		delete(st.dyn)
 	}
-	push_f(h, &frames, retain(v), ABSENT) or_return
+	push_f(h, &st, retain(v), ABSENT) or_return
+	limit := depth_limit(h)
 	for {
-		f := &frames[len(frames) - 1]
+		f := small_stack_top(&st)
+		if f.out.kind == .Object && f.c.of.kind == .Node && f.c.children.once && f.c.children.keys_n == 0 {
+			d := (^Doc_Block)(f.c.of.p)
+			nodes := raw_data(d.doc.nodes)
+			cont := nodes[f.c.children.container]
+			if cont.spelling & tape.CONTAINER_PARTIAL == 0 {
+				end := f.c.children.container + tape.Node_Index(cont.n)
+				ob := (^Object_Block)(f.out.p)
+				raw_dst := ([^]Entry)(uintptr(ob) + size_of(Object_Block))
+				pushed := false
+				for f.c.children.next < end {
+					at := f.c.children.next
+					kt, vt := nodes[at], nodes[at + 1]
+					val_at := at + 1
+					f.c.children.next = val_at + (tape.Node_Index(vt.n) if vt.kind > .Plain else 1)
+					f.c.children.place += 1
+					ck: Value
+					if kt.role == .Key && u8(kt.kind) - u8(tape.Kind.String) <= 1 && kt.n > 0 && kt.spelling & tape.SPELLING_DECODE == 0 {
+						ck = text_value(h, string(d.doc.src[kt.lo:][:kt.n])) or_return
+					} else {
+						raw_k := key_value(h, d, at) or_return
+						ks: Status
+						ck, ks = text_value(h, text_of(raw_k))
+						release(h, raw_k)
+						if ks != .Ok {
+							return NULL, ks
+						}
+					}
+					if vt.kind == .Array || vt.kind == .Object {
+						if small_stack_len(&st) > limit {
+							release(h, ck)
+							return NULL, fail(h, .Depth, .None)
+						}
+						d.rc += 1
+						push_f(h, &st, {p = d, n = u32(val_at), kind = .Node, held = true}, ck) or_return
+						pushed = true
+						break
+					}
+					y: Value
+					ys: Status
+					#partial switch vt.kind {
+					case .Null:
+						y, ys = NULL, .Ok
+					case .False:
+						y, ys = FALSE, .Ok
+					case .True:
+						y, ys = TRUE, .Ok
+					case .Number:
+						if sv, ok := detach_scalar_node(h, d, val_at); ok {
+							y, ys = sv, .Ok
+						} else {
+							y, ys = number_of(h, {p = d, n = u32(val_at), kind = .Node})
+						}
+					case .String, .Plain:
+						if vt.spelling & tape.SPELLING_DECODE == 0 {
+							y, ys = text_value(h, string(d.doc.src[vt.lo:][:vt.n]))
+						} else {
+							xv := node_value(h, d, val_at) or_return
+							y, ys = text_value(h, text_of(xv))
+							release(h, xv)
+						}
+					case:
+						xv := node_value(h, d, val_at) or_return
+						y, ys = scalar(h, xv)
+						release(h, xv)
+					}
+					if ys != .Ok {
+						release(h, ck)
+						return NULL, ys
+					}
+					raw_dst[ob.len] = {ck, y}
+					ob.len += 1
+					if ck.held || y.held {
+						ob.flags |= BLOCK_HAS_HELD
+					}
+				}
+				if pushed {
+					continue
+				}
+				if ob.len > SMALL_ENTRIES && ob.slot_log2 == 0 {
+					index_keys(h, ob) or_return
+				}
+				done := f^
+				small_stack_pop(&st)
+				cursor_close(&done.c)
+				release(h, done.from)
+				if small_stack_len(&st) == 0 {
+					return done.out, .Ok
+				}
+				if ps := put_into(h, small_stack_top(&st), done.key, done.out); ps != .Ok {
+					release(h, done.key)
+					release(h, done.out)
+					return NULL, ps
+				}
+				continue
+			}
+		}
 		k, x, more := cursor_next(h, &f.c) or_return
 		if !more {
-			done := pop(&frames)
+			done := f^
+			small_stack_pop(&st)
 			cursor_close(&done.c)
 			release(h, done.from)
-			if len(frames) == 0 {
+			if small_stack_len(&st) == 0 {
 				return done.out, .Ok
 			}
-			put_into(h, &frames[len(frames) - 1], done.key, done.out) or_return
+			if ps := put_into(h, small_stack_top(&st), done.key, done.out); ps != .Ok {
+				release(h, done.key)
+				release(h, done.out)
+				return NULL, ps
+			}
 			continue
 		}
 		if f.out.kind == .Object {
@@ -856,12 +570,12 @@ built_deep :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 			k = ck
 		}
 		if t := type_of(x); t == .Array || t == .Object {
-			if len(frames) > depth_limit(h) {
+			if small_stack_len(&st) > limit {
 				release(h, k)
 				release(h, x)
 				return NULL, fail(h, .Depth, .None)
 			}
-			push_f(h, &frames, x, k) or_return
+			push_f(h, &st, x, k) or_return
 			continue
 		}
 		y, copied := scalar(h, x)

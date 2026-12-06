@@ -369,3 +369,85 @@ compose_markup_base_ref_container_delta :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(res.bytes), `<r><b id="1">x</b><m/><b id="2">y</b></r>`)
 	}
 }
+
+@(test)
+compose_markup_edge_cases_and_deep_iterative :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	// 1. Deleting an attribute immediately followed by another attribute with no whitespace (`<div id="1"class="2">`)
+	//    must preserve one space after the tag name rather than fusing `<divclass="2">`.
+	{
+		hsrc := transmute([]u8)string(`<div id="1"class="2">hi</div>`)
+		hdoc, herr := mm_build(hsrc, true, alloc)
+		testing.expect(t, herr == nil)
+		defer tape.destroy_document(&hdoc)
+
+		ov: edit.Overlay
+		testing.expect(t, edit.init(&ov, &hdoc, alloc) == nil)
+		defer edit.destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		_, div_b, _ := edit.lookup_member(&ov, rh, "div")
+		div_h, _ := edit.handle_for_base(&ov, div_b, rh)
+		testing.expect(t, edit.del_fact(&ov, div_h, .Attribute, "id") == nil)
+
+		spec := mm_spec(true)
+		res, cerr := markup.commit(&ov, &spec, {}, alloc)
+		testing.expectf(t, cerr == nil, "adjacent attr delete failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `<div class="2">hi</div>`)
+	}
+
+	// 2. HTML5 void element `<br>` (non-self-closing) must refuse `.Comment_Foot` with `.Fact_No_Place`.
+	{
+		hsrc := transmute([]u8)string(`<br><p>ok</p>`)
+		hdoc, herr := mm_build(hsrc, true, alloc)
+		testing.expect(t, herr == nil)
+		defer tape.destroy_document(&hdoc)
+
+		ov: edit.Overlay
+		testing.expect(t, edit.init(&ov, &hdoc, alloc) == nil)
+		defer edit.destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		_, br_b, _ := edit.lookup_member(&ov, rh, "br")
+		br_h, _ := edit.handle_for_base(&ov, br_b, rh)
+		testing.expect(t, edit.set_fact(&ov, br_h, .Comment_Foot, {"bad"}) == nil)
+
+		spec := mm_spec(true)
+		res, cerr := markup.commit(&ov, &spec, {}, alloc)
+		edit.destroy_commit_result(&res)
+		ref, is_ref := cerr.(edit.Refusal)
+		testing.expectf(t, is_ref && ref.kind == .Fact_No_Place, "expected Fact_No_Place on void <br>, got %v", cerr)
+	}
+
+	// 3. Deeply nested overlay object spelling and in-place replacement (4,000 levels) succeed iteratively without stack overflow.
+	{
+		DEPTH :: 4000
+		xsrc := transmute([]u8)string(`<r><a>old</a></r>`)
+		xdoc, xerr := mm_build(xsrc, false, alloc)
+		testing.expect(t, xerr == nil)
+		defer tape.destroy_document(&xdoc)
+
+		ov: edit.Overlay
+		testing.expect(t, edit.init(&ov, &xdoc, alloc) == nil)
+		defer edit.destroy(&ov)
+
+		cur, err := edit.new_node(&ov, edit.val_string("leaf"))
+		testing.expect(t, err == nil)
+		for _ in 0 ..< DEPTH {
+			next_h: edit.Handle
+			next_h, err = edit.new_node(&ov, edit.val_object({{key = "n", value = cur}}))
+			testing.expect(t, err == nil)
+			cur = next_h
+		}
+		_, serr := edit.set_path(&ov, {tape.Name("r"), tape.Name("a")}, edit.val_object({{key = "n", value = cur}}))
+		testing.expect(t, serr == nil)
+
+		spec := mm_spec(false)
+		res, cerr := markup.commit(&ov, &spec, {}, alloc)
+		testing.expectf(t, cerr == nil, "deep iterative spell failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		// Expected length: `<r><a>` (6) + (DEPTH+1)*`<n>` (3) + `leaf` (4) + (DEPTH+1)*`</n>` (4) + `</a></r>` (8)
+		testing.expect_value(t, len(res.bytes), 6 + (DEPTH + 1) * 7 + 4 + 8)
+	}
+}

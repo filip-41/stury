@@ -84,15 +84,21 @@ nil_task_runs_nowhere :: proc(t: ^testing.T) {
 	pool: host.Pool
 	host.pool_init(&pool, 3)
 	defer host.pool_destroy(&pool)
-	// Fill all 4 width slots before handing a nil task so a bug in `width_of` would evict a live task.
+	// Fill all 16 width slots before handing a nil task so a bug in `width_of` would evict a live task.
 	count: int
-	for task in ([]proc(arg: rawptr){bump, bump_twice, meet, proc(arg: rawptr) {}}) {
+	for task in ([]proc(arg: rawptr){
+		lru_t00, lru_t01, lru_t02, lru_t03,
+		lru_t04, lru_t05, lru_t06, lru_t07,
+		lru_t08, lru_t09, lru_t10, lru_t11,
+		lru_t12, lru_t13, lru_t14, lru_t15,
+	}) {
 		run(&pool.runner, pool.runner.threads, task, &count)
 	}
 	pool.runner.start(pool.runner.data, pool.runner.threads, nil, nil)
 	time.sleep(10 * time.Millisecond)
 	pool.runner.finish(pool.runner.data)
-	testing.expect(t, pool.widths[0].task != nil)
+	testing.expect_value(t, pool.widths[0].task, lru_t15)
+	testing.expect_value(t, pool.widths[15].task, lru_t00)
 	started: int
 	run(&pool.runner, pool.runner.threads, meet, &started)
 	testing.expect(t, started >= 2)
@@ -354,8 +360,7 @@ meet_all_warm :: proc(arg: rawptr) { meet_all_body(arg) }
 meet_all_wake :: proc(arg: rawptr) { meet_all_body(arg) }
 meet_all_spin :: proc(arg: rawptr) { meet_all_body(arg) }
 
-// Sleeping helpers (> `SPIN` idle) wake across all levels of the binary wake tree (`spin == false`), and back-to-back
-// calls flip `spin` back to `true`.
+// Sleeping helpers (> `SPIN` idle) wake cleanly when `spin == false`, and back-to-back calls flip `spin` back to `true`.
 @(test)
 sleep_wakeup_cascade_and_spin_toggle :: proc(t: ^testing.T) {
 	util.deadline(t)
@@ -372,7 +377,7 @@ sleep_wakeup_cascade_and_spin_toggle :: proc(t: ^testing.T) {
 	// Sleep past `SPIN` (200us) so every helper parks in `futex_wait`.
 	time.sleep(2 * time.Millisecond)
 
-	// Next call sets `spin == false` and must wake every sleeping helper through the binary tree.
+	// Next call sets `spin == false` and must wake every sleeping helper.
 	b2 := Barrier{target = 8}
 	run(&pool.runner, pool.runner.threads, meet_all_wake, &b2)
 	testing.expect_value(t, sync.atomic_load(&b2.arrived), 8)
@@ -771,7 +776,6 @@ partial_thread_create_failure_compacts_live_helpers :: proc(t: ^testing.T) {
 		testing.expect_value(t, host.pool_init(&pool, 8), nil)
 		defer host.pool_destroy(&pool)
 		host.set_spawn_thread_for_test(&pool, partial_spawn_two)
-		defer host.set_spawn_thread_for_test(nil, nil)
 
 		// First call triggers lazy spawn; only 2 of the 7 helper slots succeed.
 		count: int
@@ -794,5 +798,116 @@ partial_thread_create_failure_compacts_live_helpers :: proc(t: ^testing.T) {
 			run(&pool.runner, pool.runner.threads, meet_all_warm, &b)
 			testing.expect_value(t, sync.atomic_load(&b.arrived), 3)
 		}
+	}
+}
+
+when ODIN_TEST {
+	fail_all_spawns :: proc(procedure: thread.Thread_Proc) -> ^thread.Thread {
+		_ = procedure
+		return nil
+	}
+}
+
+// When every `thread.create` call fails during lazy spawn, compaction shrinks `runner.threads` to 0 and all subsequent
+// calls fall back cleanly to serial execution on the caller.
+@(test)
+total_thread_create_failure_falls_back_serially :: proc(t: ^testing.T) {
+	util.deadline(t)
+	when ODIN_TEST {
+		pool: host.Pool
+		testing.expect_value(t, host.pool_init(&pool, 6), nil)
+		defer host.pool_destroy(&pool)
+		host.set_spawn_thread_for_test(&pool, fail_all_spawns)
+
+		count: int
+		run(&pool.runner, pool.runner.threads, bump, &count)
+		testing.expect_value(t, count, 1)
+		testing.expect_value(t, sync.atomic_load(&pool.settled), 5)
+		testing.expect(t, pool.compacted)
+		testing.expect_value(t, pool.runner.threads, 0)
+
+		hits: [8]int
+		tape.fan_each(&pool.runner, len(hits), proc(arg: rawptr, k: int) {
+			sync.atomic_add(&((^[8]int)(arg))[k], 1)
+		}, &hits)
+		for h in hits {
+			testing.expect_value(t, h, 1)
+		}
+	}
+}
+
+// Nesting deeper than the 64-bit ownership bitstack falls back serially without corrupting thread-local state.
+@(test)
+deep_nested_start_finish_beyond_64_levels :: proc(t: ^testing.T) {
+	util.deadline(t)
+	pool: host.Pool
+	testing.expect_value(t, host.pool_init(&pool, 3), nil)
+	defer host.pool_destroy(&pool)
+
+	DEPTH :: 70
+	count: int
+	for _ in 0 ..< DEPTH {
+		pool.runner.start(pool.runner.data, pool.runner.threads, bump, &count)
+	}
+	for _ in 0 ..< DEPTH {
+		pool.runner.finish(pool.runner.data)
+	}
+	// After unwinding all 70 levels, the pool is idle and subsequent parallel calls still wake helpers.
+	b := Barrier{target = 3}
+	run(&pool.runner, pool.runner.threads, meet_all_warm, &b)
+	testing.expect_value(t, sync.atomic_load(&b.arrived), 3)
+}
+
+// Cgroup subpath sanitization, joining, and parent-walking helpers reject traversal/NUL and walk cleanly to root.
+@(test)
+cgroup_subpath_helpers_cases :: proc(t: ^testing.T) {
+	util.deadline(t)
+	when ODIN_TEST {
+		Safe_Case :: struct {
+			sub:  string,
+			want: bool,
+		}
+		for c in ([?]Safe_Case{
+			{"/", true},
+			{"/kubepods.slice/pod123", true},
+			{"/a..b/c", true},
+			{"/a/./b", true},
+			{"/a//b/", true},
+			{"", false},
+			{"relative/path", false},
+			{"/..", false},
+			{"/a/../b", false},
+			{"/a/..", false},
+			{"/\x00", false},
+			{"/a/b\x00c", false},
+		}) {
+			testing.expect_value(t, host.is_safe_cgroup_subpath_for_test(c.sub), c.want)
+		}
+
+		buf: [32]u8
+		p, ok := host.join_cgroup_path_for_test(buf[:], "/sys/fs/cgroup", "/pod///", "/cpu.max")
+		testing.expect(t, ok)
+		testing.expect_value(t, p, "/sys/fs/cgroup/pod/cpu.max")
+
+		p, ok = host.join_cgroup_path_for_test(buf[:], "/sys/fs/cgroup", "/", "/cpu.max")
+		testing.expect(t, ok)
+		testing.expect_value(t, p, "/sys/fs/cgroup/cpu.max")
+
+		small: [8]u8
+		_, ok = host.join_cgroup_path_for_test(small[:], "/sys/fs/cgroup", "", "/cpu.max")
+		testing.expect(t, !ok)
+
+		par, has := host.parent_subpath_for_test("/a/b/c")
+		testing.expect(t, has)
+		testing.expect_value(t, par, "/a/b")
+		par, has = host.parent_subpath_for_test("/a/")
+		testing.expect(t, has)
+		testing.expect_value(t, par, "")
+		par, has = host.parent_subpath_for_test("/")
+		testing.expect(t, !has)
+		testing.expect_value(t, par, "")
+		par, has = host.parent_subpath_for_test("")
+		testing.expect(t, !has)
+		testing.expect_value(t, par, "")
 	}
 }

@@ -80,7 +80,9 @@ piece_levels_grow :: #force_no_inline proc "contextless" (raw: ^runtime.Raw_Dyna
 	block, got, err := build.alloc_backoff(old, raw.cap, new_cap, words, size_of(u64), align_of(u64), alloc)
 	if err != nil || len(block) < got * size_of(u64) {
 		if old == nil {
-			runtime.mem_free_bytes(block, alloc)
+			if len(block) > 0 {
+				runtime.mem_free_bytes(block, alloc)
+			}
 		} else if len(block) > 0 {
 			raw.data, raw.cap = raw_data(block), len(block) / size_of(u64)
 		}
@@ -126,6 +128,7 @@ piece_nest :: proc "contextless" (s: ^Piece, stack: [^]$Level, r: hook.Walk_Resu
 }
 
 // Loads saved piece frames into `w.stack` and sets `w.depth`.
+@(private = "file")
 piece_load_frames :: proc "contextless" (w: ^$W, s: ^Piece) -> (inner, ok: bool) {
 	inner = s.nest != .None && s.nest != .Rest
 	base := s.outer.d if inner else 0

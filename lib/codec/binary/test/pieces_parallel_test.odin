@@ -464,43 +464,80 @@ tlv_walk_run :: proc "contextless" (
 }
 
 @(private = "file")
+Tlv_Piece_Walk :: struct($H: typeid) {
+	src:                []u8,
+	hooks:              ^H,
+	stack:              [^]Tlv_Level,
+	depth, limit, room: u64,
+	owned:              bool,
+	tolerated:          bool,
+	rooms:              uintptr,
+	steps:              [1]u64,
+	piece:              [1]^Tlv_Piece,
+	allocator:          runtime.Allocator,
+	ctx:                ^runtime.Context,
+}
+
+@(private = "file")
+tlv_piece_walk_init :: proc "contextless" (w: ^Tlv_Piece_Walk($H), src: []u8, h: ^H, stack: [^]Tlv_Level, limit, room: u64, opts: tape.Options) {
+	_ = opts
+	w.src, w.hooks, w.stack, w.limit, w.room = src, h, stack, limit, room
+}
+
+@(private = "file")
+tlv_piece_walk_generic :: proc "contextless" (
+	text: []u8,
+	opts: tape.Options,
+	h: ^$H,
+	regs: ^hook.Regs,
+	a: runtime.Allocator,
+	ctx: ^runtime.Context,
+	s: ^Tlv_Piece,
+	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
+) -> hook.Walk_Result {
+	W :: Tlv_Piece_Walk(H)
+	run_fn :: #force_inline proc "contextless" (w: ^W, i, d, top: u64, hs: ^hook.Regs, passing: bool) -> hook.Walk_Result {
+		_ = passing
+		ws := Tlv_Walk_State{stack = w.stack, depth = w.depth, limit = w.limit, room = w.room, owned = w.owned, allocator = w.allocator, ctx = w.ctx}
+		r := tlv_walk_run(w.src, u64(len(w.src)), i, d, top, &ws, w.piece[0], w.hooks, hs, on)
+		w.stack, w.depth, w.room, w.owned = ws.stack, ws.depth, ws.room, ws.owned
+		return r
+	}
+	rest_fn :: #force_inline proc "contextless" (w: ^W, i, d, top: u64) -> hook.Walk_Result {
+		none: hook.No_Hooks
+		none_regs: hook.Regs
+		ws := Tlv_Walk_State{stack = w.stack, depth = w.depth, limit = w.limit, room = w.room, owned = w.owned, allocator = w.allocator, ctx = w.ctx}
+		r := tlv_walk_run(w.src, u64(len(w.src)), i, d, top, &ws, w.piece[0], &none, &none_regs, hook.no_hook)
+		w.stack, w.depth, w.room, w.owned = ws.stack, ws.depth, ws.room, ws.owned
+		return r
+	}
+	judge_fn :: #force_inline proc "contextless" (w: ^W, i, outer_d, d, top: u64) -> hook.Walk_Result {
+		_, _, _, _, _ = w, i, outer_d, d, top
+		return hook.walk_result(i, 0)
+	}
+	keep_fn :: #force_inline proc "contextless" (w: ^W, i, outer_d: u64, hs: ^hook.Regs, stubs: bool, d, top: u64) -> hook.Walk_Result {
+		_, _, _, _, _, _, _ = w, i, outer_d, hs, stubs, d, top
+		return hook.walk_result(i, 0)
+	}
+	give_end :: #force_inline proc "contextless" (w: ^W, hs: ^hook.Regs, end: u64) -> hook.Action {
+		_, _, _ = w, hs, end
+		return .Next
+	}
+	cd_fn :: #force_inline proc "contextless" (w: ^W, hs: ^hook.Regs, end: u64, d, top: ^u64) -> hook.Walk_Result {
+		_, _, _, _, _ = w, hs, end, d, top
+		return 0
+	}
+	return binary.piece_walk(W, Tlv_Level, 8, 1024, text, opts, h, regs, a, ctx, s, tlv_piece_walk_init, run_fn, rest_fn, judge_fn, keep_fn, give_end, cd_fn)
+}
+
+@(private = "file")
 tlv_piece_walk_val :: proc "contextless" (text: []u8, opts: tape.Options, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context, s: ^Tlv_Piece) -> hook.Walk_Result {
-	buf: [8]Tlv_Level
-	w := Tlv_Walk_State{
-		stack     = raw_data(buf[:]),
-		limit     = tape.read_depth(opts),
-		room      = len(buf),
-		allocator = a,
-		ctx       = ctx,
-	}
-	defer if w.owned {
-		hook.levels_free(&w)
-	}
-	_, ok := binary.piece_load_frames(&w, &s.base)
-	if !ok {
-		return hook.walk_result(s.cut.i, hook.WALK_NO_MEMORY)
-	}
-	return tlv_walk_run(text, u64(len(text)), s.cut.i, s.cut.d, s.cut.top, &w, s, h, regs, hook.no_hook)
+	return tlv_piece_walk_generic(text, opts, h, regs, a, ctx, s, hook.no_hook)
 }
 
 @(private = "file")
 tlv_piece_walk_build :: proc "contextless" (text: []u8, opts: tape.Options, h: ^build.Builder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context, s: ^Tlv_Piece) -> hook.Walk_Result {
-	buf: [8]Tlv_Level
-	w := Tlv_Walk_State{
-		stack     = raw_data(buf[:]),
-		limit     = tape.read_depth(opts),
-		room      = len(buf),
-		allocator = a,
-		ctx       = ctx,
-	}
-	defer if w.owned {
-		hook.levels_free(&w)
-	}
-	_, ok := binary.piece_load_frames(&w, &s.base)
-	if !ok {
-		return hook.walk_result(s.cut.i, hook.WALK_NO_MEMORY)
-	}
-	return tlv_walk_run(text, u64(len(text)), s.cut.i, s.cut.d, s.cut.top, &w, s, h, regs, build.builder_hook)
+	return tlv_piece_walk_generic(text, opts, h, regs, a, ctx, s, build.builder_hook)
 }
 
 @(private = "file")
@@ -620,8 +657,8 @@ binary_piece_read_streaming_and_framing :: proc(t: ^testing.T) {
 binary_piece_cut_nest_load_and_oom :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// 1. `piece_cut` + `piece_nest` + `piece_load_frames` with stack spill (`held > w.room`).
-	s: binary.Piece
+	// 1. `piece_cut` + `piece_nest` + `piece_walk` with stack spill (`held > WALK_LEVELS = 4`), `piece_past`, and `limit` refusal.
+	s: Tlv_Piece
 	s.frames.allocator = context.allocator
 	s.outer_frames.allocator = context.allocator
 	defer {
@@ -632,43 +669,59 @@ binary_piece_cut_nest_load_and_oom :: proc(t: ^testing.T) {
 	outer_stack := [3]Tlv_Level{{11}, {22}, {33}}
 	inner_stack := [6]Tlv_Level{{101}, {102}, {103}, {104}, {105}, {106}}
 
-	r_cut := binary.piece_cut(&s, raw_data(inner_stack[:]), 40, 6, 999, true)
+	r_cut := binary.piece_cut(&s.base, raw_data(inner_stack[:]), 40, 6, 999, true)
 	testing.expect_value(t, u8(r_cut), hook.WALK_MORE)
 	testing.expect(t, s.cut.i == 40 && s.cut.d == 6 && s.cut.top == 999 && s.cut.passing)
 
 	// `.Rest` does NOT copy `outer_frames`.
-	r_rest := binary.piece_nest(&s, raw_data(outer_stack[:]), r_cut, .Rest, 10, 3, 77)
+	r_rest := binary.piece_nest(&s.base, raw_data(outer_stack[:]), r_cut, .Rest, 10, 3, 77)
 	testing.expect_value(t, r_rest, r_cut)
 	testing.expect_value(t, len(s.outer_frames), 0)
 
-	// `.Keep` copies `outer_frames`, and `piece_load_frames` loads `outer` + `inner` (9 > room 4 -> spills!).
-	r_keep := binary.piece_nest(&s, raw_data(outer_stack[:]), r_cut, .Keep, 10, 3, 77)
-	testing.expect_value(t, r_keep, r_cut)
+	// `.Skip` copies `outer_frames`, and `piece_walk` loads `outer` + `inner` (9 > room 4 -> spills!) and finishes via `piece_past`.
+	r_skip := binary.piece_nest(&s.base, raw_data(outer_stack[:]), r_cut, .Skip, 10, 3, 77)
+	testing.expect_value(t, r_skip, r_cut)
 	testing.expect_value(t, len(s.outer_frames), 3)
 
 	ctx := context
-	small_buf: [4]Tlv_Level
-	w := Tlv_Walk_State{
-		stack     = raw_data(small_buf[:]),
-		limit     = 16,
-		room      = len(small_buf),
-		allocator = context.allocator,
-		ctx       = &ctx,
+	h_pw: hook.No_Hooks
+	regs_pw: hook.Regs
+	PW :: Tlv_Piece_Walk(hook.No_Hooks)
+	pw_run :: proc "contextless" (w: ^PW, i, d, top: u64, hs: ^hook.Regs, passing: bool) -> hook.Walk_Result {
+		_, _, _, _ = w, d, top, passing
+		hs.a = u64(w.owned)
+		return hook.walk_result(i + 5, 0)
 	}
-	defer if w.owned {
-		hook.levels_free(&w)
+	pw_rest :: proc "contextless" (w: ^PW, i, d, top: u64) -> hook.Walk_Result {
+		_, _, _ = w, d, top
+		return hook.walk_result(i, 0)
 	}
-	inner, ok := binary.piece_load_frames(&w, &s)
-	testing.expect(t, inner && ok && w.owned && w.depth == 9)
-	testing.expect_value(t, w.stack[0].frame, u64(11))
-	testing.expect_value(t, w.stack[2].frame, u64(33))
-	testing.expect_value(t, w.stack[3].frame, u64(101))
-	testing.expect_value(t, w.stack[8].frame, u64(106))
+	pw_judge :: proc "contextless" (w: ^PW, i, outer_d, d, top: u64) -> hook.Walk_Result {
+		// Verify both `outer` and `inner` frames were loaded onto the spilled stack.
+		if !w.owned || w.depth != 9 || outer_d != 3 || d != 6 || top != 999 || w.stack[0].frame != 11 || w.stack[2].frame != 33 || w.stack[3].frame != 101 || w.stack[8].frame != 106 {
+			return hook.walk_result(i, u8(tape.Fault_Kind.Bad_Char))
+		}
+		return hook.walk_result(i + 10, 0)
+	}
+	pw_keep :: proc "contextless" (w: ^PW, i, outer_d: u64, hs: ^hook.Regs, stubs: bool, d, top: u64) -> hook.Walk_Result {
+		_, _, _, _, _, _, _ = w, i, outer_d, hs, stubs, d, top
+		return hook.walk_result(i, 0)
+	}
+	pw_give_end :: proc "contextless" (w: ^PW, hs: ^hook.Regs, end: u64) -> hook.Action {
+		_, _, _ = w, hs, end
+		return .Next
+	}
+	pw_cd :: proc "contextless" (w: ^PW, hs: ^hook.Regs, end: u64, d, top: ^u64) -> hook.Walk_Result {
+		_, _, _, _, _ = w, hs, end, d, top
+		return 0
+	}
+	r_pw := binary.piece_walk(PW, Tlv_Level, 4, 16, nil, {budget = {depth = 16}}, &h_pw, &regs_pw, context.allocator, &ctx, &s, tlv_piece_walk_init, pw_run, pw_rest, pw_judge, pw_keep, pw_give_end, pw_cd)
+	testing.expect(t, u8(r_pw) == 0 && u64(r_pw) >> 16 == 55 && s.nest == .None && regs_pw.a == 1)
 
-	// `held > w.limit` returns `ok = false`.
-	w_lim := Tlv_Walk_State{stack = raw_data(small_buf[:]), limit = 5, room = 4, allocator = context.allocator, ctx = &ctx}
-	inner_lim, ok_lim := binary.piece_load_frames(&w_lim, &s)
-	testing.expect(t, inner_lim && !ok_lim && !w_lim.owned)
+	// `held > w.limit` returns `WALK_NO_MEMORY` cleanly without spilling.
+	_ = binary.piece_nest(&s.base, raw_data(outer_stack[:]), r_cut, .Skip, 10, 3, 77)
+	r_lim := binary.piece_walk(PW, Tlv_Level, 4, 16, nil, {budget = {depth = 5}}, &h_pw, &regs_pw, context.allocator, &ctx, &s, tlv_piece_walk_init, pw_run, pw_rest, pw_judge, pw_keep, pw_give_end, pw_cd)
+	testing.expect_value(t, u8(r_lim), hook.WALK_NO_MEMORY)
 
 	// 2. Nil allocator in `piece_cut` and `piece_nest` -> `WALK_NO_MEMORY`.
 	s_nil: binary.Piece
@@ -1167,26 +1220,48 @@ binary_parallel_seam_cut_complete_and_verdict :: proc(t: ^testing.T) {
 	r0 := binary.pass_complete(&st0, 1, TLV_COUNT_MASK, 0)
 	testing.expect(t, r0.closed && st0.d == 0 && st0.c == 0)
 
-	// 3. `typed_part_verdict`: non-final vs final outcomes.
+	// 3. `walk_part_typed` verdict outcomes (non-final and final).
+	Verdict_Hook :: struct {
+		sp:  int,
+		res: hook.Walk_Result,
+	}
+	Verdict_Walk :: struct {
+		h:     ^Verdict_Hook,
+		limit: u64,
+		depth: u64,
+		whole: u64,
+	}
+	v_init :: proc "contextless" (w: ^Verdict_Walk, _: []u8, h: ^Verdict_Hook, _: [^]Tlv_Level, limit, _: u64, _: tape.Options) {
+		w.h, w.limit = h, limit
+	}
+	v_run :: proc "contextless" (w: ^Verdict_Walk, _, _, _: u64, _: ^hook.Regs) -> hook.Walk_Result {
+		return w.h.res
+	}
+	v_src: [100]u8
+	v_regs: hook.Regs
+	check_verdict :: proc(res: hook.Walk_Result, to: int, end: bool, sp: int, src: []u8, regs: ^hook.Regs) -> (tape.Error, bool) {
+		hk := Verdict_Hook{sp = sp, res = res}
+		return binary.walk_part_typed(Verdict_Walk, Tlv_Level, 8, 64, src, 0, to, end, 0, 0, {}, &hk, regs, &hk.sp, &TLV_RULES, TLV_DETAILS, v_init, v_run)
+	}
 	// Non-final `.Truncated` at `to` -> `(nil, false)`.
-	e_nf1, a_nf1 := binary.typed_part_verdict(hook.walk_result(50, u8(tape.Fault_Kind.Truncated)), 100, 50, false, 1, &TLV_RULES, TLV_DETAILS)
+	e_nf1, a_nf1 := check_verdict(hook.walk_result(50, u8(tape.Fault_Kind.Truncated)), 50, false, 1, v_src[:], &v_regs)
 	testing.expect(t, e_nf1 == nil && !a_nf1)
 	// Non-final clean finish (`err == nil`) -> astray!
-	e_nf2, a_nf2 := binary.typed_part_verdict(hook.walk_result(50, 0), 100, 50, false, 1, &TLV_RULES, TLV_DETAILS)
+	e_nf2, a_nf2 := check_verdict(hook.walk_result(50, 0), 50, false, 1, v_src[:], &v_regs)
 	testing.expect(t, e_nf2 == nil && a_nf2)
 	// Non-final syntax fault -> propagated fault, not astray.
-	e_nf3, a_nf3 := binary.typed_part_verdict(hook.walk_result(20, u8(tape.Fault_Kind.Bad_Char)), 100, 50, false, 1, &TLV_RULES, TLV_DETAILS)
+	e_nf3, a_nf3 := check_verdict(hook.walk_result(20, u8(tape.Fault_Kind.Bad_Char)), 50, false, 1, v_src[:], &v_regs)
 	f_nf3, is_nf3 := e_nf3.(tape.Fault)
 	testing.expect(t, is_nf3 && f_nf3.at == 20 && !a_nf3)
 	// Final valid (`pos == to == src_len` and `sp == 1`) -> `(nil, false)`.
-	e_f1, a_f1 := binary.typed_part_verdict(hook.walk_result(100, 0), 100, 100, true, 1, &TLV_RULES, TLV_DETAILS)
+	e_f1, a_f1 := check_verdict(hook.walk_result(100, 0), 100, true, 1, v_src[:], &v_regs)
 	testing.expect(t, e_f1 == nil && !a_f1)
 	// Final trailing bytes (`pos < src_len`) -> `Bad_Char` with `TLV_DETAIL_TRAILING`.
-	e_f2, a_f2 := binary.typed_part_verdict(hook.walk_result(80, 0), 100, 100, true, 1, &TLV_RULES, TLV_DETAILS)
+	e_f2, a_f2 := check_verdict(hook.walk_result(80, 0), 100, true, 1, v_src[:], &v_regs)
 	f_f2, is_f2 := e_f2.(tape.Fault)
 	testing.expect(t, is_f2 && f_f2.kind == .Bad_Char && f_f2.detail == TLV_DETAIL_TRAILING && !a_f2)
 	// Final wrong `sp` (`sp != 1`) -> astray!
-	e_f3, a_f3 := binary.typed_part_verdict(hook.walk_result(100, 0), 100, 100, true, 2, &TLV_RULES, TLV_DETAILS)
+	e_f3, a_f3 := check_verdict(hook.walk_result(100, 0), 100, true, 2, v_src[:], &v_regs)
 	testing.expect(t, e_f3 == nil && a_f3)
 }
 
@@ -1259,6 +1334,8 @@ binary_parallel_plan_chunks_and_depth1 :: proc(t: ^testing.T) {
 		delete(fail_plan.kinds)
 	}
 	testing.expect(t, !binary.plan_chunks(buf[:], 2, &fail_plan, nil, Tlv_Rel_Pass, Tlv_Abs_Pass, TLV_SEAM_LEVELS, TLV_FLAG_TAG, tlv_is_container, tlv_start_rel, tlv_start_abs, fail_rel, tlv_run_abs, tlv_carry))
+	// `want <= 0` returns false without dividing by zero.
+	testing.expect(t, !tlv_plan_parts(buf[:], 0, &fail_plan, nil))
 
 	// 4. `depth1_parts`: unwinds nested `s.d > 1` seams to depth-1 element boundaries of the root array.
 	D1_Part :: struct {
@@ -1429,7 +1506,11 @@ binary_parallel_validate_and_build :: proc(t: ^testing.T) {
 	f_tr, is_tr := e_tr.(tape.Fault)
 	testing.expect(t, is_tr && f_tr.kind == .Bad_Char && f_tr.detail == TLV_DETAIL_TRAILING && f_tr.at == u64(len(src)))
 
-	// 5. `Budget.steps != 0` falls back cleanly to 1-thread `fallback_fn`.
+	// 5. `Budget.steps != 0` falls back cleanly to 1-thread `fallback_fn` in both `validate_parallel` and `build_parallel`.
+	val_fallback_calls = 0
+	testing.expect_value(t, binary.validate_parallel(src, {runner = &runner, budget = {steps = 100}}, &TLV_RULES, context.allocator, tlv_plan_parts, tlv_part_val, tlv_validate_one, TLV_DETAILS), nil)
+	testing.expect_value(t, val_fallback_calls, 1)
+
 	build_fallback_calls = 0
 	d_steps, e_steps := binary.build_parallel(src, &TLV_FMT, &TLV_RULES, {runner = &runner, budget = {steps = 100}}, context.allocator, tlv_plan_parts, tlv_part_build, tlv_build_one, TLV_DETAILS)
 	defer tape.destroy(&d_steps)

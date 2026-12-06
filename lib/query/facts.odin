@@ -234,11 +234,12 @@ unknown_fact_step :: proc(h: ^Heap, key: Value) -> (name: Value, unknown: bool) 
 
 // Raises `unknown fact .@<name>, the facts are ...` on `h`.
 fail_unknown_fact :: proc(h: ^Heap, name: string) -> Status {
-	msg, err := strings.concatenate({"unknown fact .@", name, ", the facts are ", FACT_LIST}, h.allocator)
+	alloc := heap_allocator(h)
+	msg, err := strings.concatenate({"unknown fact .@", name, ", the facts are ", FACT_LIST}, alloc)
 	if err != nil {
 		return fail_memory(h)
 	}
-	defer delete(msg, h.allocator)
+	defer delete(msg, alloc)
 	return fail_fact_msg(h, msg)
 }
 
@@ -366,7 +367,13 @@ fact_write :: proc(h: ^Heap, v: Value, kind: tape.Fact_Kind, attr: string, is_at
 			err_msg = "an attribute is a string or null"
 		}
 	case info.class == .Comment:
-		if !valid_comment_value(h, nv) {
+		valid, vs := valid_comment_value(h, nv)
+		if vs != .Ok {
+			release(h, v)
+			release(h, nv)
+			return NULL, vs
+		}
+		if !valid {
 			err_msg = "a comment is a string, an array of strings, or null"
 		}
 	case info.read_only || info.class != .Property:
@@ -400,32 +407,32 @@ fact_write :: proc(h: ^Heap, v: Value, kind: tape.Fact_Kind, attr: string, is_at
 }
 
 @(private = "file")
-valid_comment_value :: proc(h: ^Heap, v: Value) -> bool {
+valid_comment_value :: proc(h: ^Heap, v: Value) -> (bool, Status) {
 	#partial switch type_of(v) {
 	case .Null, .Absent, .String:
-		return true
+		return true, .Ok
 	case .Array:
 		c, s := cursor_open(h, v)
 		if s != .Ok {
-			return false
+			return false, s
 		}
 		defer cursor_close(&c)
 		for {
 			_, elem, more, ns := cursor_next(h, &c)
 			if ns != .Ok {
-				return false
+				return false, ns
 			}
 			if !more {
-				return true
+				return true, .Ok
 			}
 			ok := is_text(elem)
 			release(h, elem)
 			if !ok {
-				return false
+				return false, .Ok
 			}
 		}
 	}
-	return false
+	return false, .Ok
 }
 
 @(private = "file")

@@ -17,6 +17,7 @@ Detail_Codes :: struct {
 }
 
 // Whether the text string key of `n` bytes at `q` of `src` matches the expected key at `b` for a `.Expects` hook.
+// Precondition: `q + n <= u64(len(src))`.
 expected_text :: #force_inline proc "contextless" (b: u64, src: []u8, q, n: u64) -> bool #no_bounds_check {
 	e := (^hook.Expected_Key)(uintptr(b))
 	if e.word != tape.key_word(n) || q + 8 > u64(len(src)) {
@@ -179,8 +180,8 @@ keep_through :: #force_inline proc "contextless" (
 	hooks := w.hooks
 	saved := hook.levels_scope(w, d)
 	inner.hooks = (^Inner)(of(hooks))
-	if again {
-		when LAX {
+	when LAX {
+		if again {
 			w.steps[0] += 1
 		}
 	}
@@ -308,7 +309,9 @@ record_frame :: #force_inline proc(
 		none: hook.No_Hooks
 		regs: hook.Regs
 		ctx := context
-		limit := tape.read_depth(r.opts) - depth - tagged
+		used_depth := depth + tagged
+		read_depth := tape.read_depth(r.opts)
+		limit := read_depth - used_depth if read_depth > used_depth else 0
 		res, _, left := walk_item_fn(r.src, r.pos, tape.read_lax(r.opts), r.opts, limit, r.steps, &none, &regs, allocator, &ctx)
 		if u8(res) != 0 {
 			return item_refused(&r.records, &r.frame, res, get_rules(), codes)
@@ -346,7 +349,8 @@ record_walk :: proc(
 	concatenated := r.framing == .Concatenated
 	limit := tape.read_depth(r.opts)
 	if !concatenated {
-		limit -= 1 + u64(len(r.path)) + tagged
+		used := 1 + u64(len(r.path)) + tagged
+		limit = limit - used if limit > used else 0
 	}
 	steps := tape.read_steps(r.opts) if concatenated else r.steps
 	res, tolerated, left := walk_h(r.src, lo, r.opts, limit, steps, h, regs, allocator, ctx)
