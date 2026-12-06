@@ -866,3 +866,107 @@ builder_splice_primitives_rotate_nodes_and_facts :: proc(t: ^testing.T) {
 	testing.expect(t, doc.facts[0].kind == .Comment_Inline && doc.facts[0].node == 2)
 	testing.expect(t, doc.facts[1].kind == .Comment && doc.facts[1].node == 6)
 }
+
+// Trailing `.Instruction` facts past root become `.Instruction_Foot` in `docbuf.place_comments` and must not leave a
+// stale `.Instruction` bit in `doc.present`; pre-value `.Instruction` and `.Doctype` must still set their bits.
+@(test)
+builder_present_clears_trailing_instruction_and_tracks_doctype :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	emit :: proc(b: ^build.Builder, regs: ^hook.Regs, tok: tape.Token) {
+		act: hook.Action
+		regs^, act = build.builder_hook_facts(b, regs^, tok)
+		assert(act == .Next)
+	}
+
+	// 1. Only a trailing `.Instruction` after root closes -> `doc.present` has `.Instruction_Foot`, NOT `.Instruction`.
+	src1 := transmute([]u8)string("{}<?pi?>")
+	b1: build.Builder
+	frames1: [8]u64
+	build.builder_start(&b1, src1, &MOCK_FMT, 8, 16, frames1[:], context.allocator)
+	regs1 := build.builder_regs(&b1)
+	emit(&b1, &regs1, {lo = 0, n = 1, kind = .Object, role = .Value})
+	emit(&b1, &regs1, {lo = 1, n = 1, kind = .End, role = .Value})
+	emit(&b1, &regs1, {lo = 2, n = 6, kind = .String, role = .Instruction})
+	doc1, err1 := build.builder_end(&b1, regs1, 2, nil)
+	testing.expect_value(t, err1, nil)
+	defer tape.destroy(&doc1)
+	testing.expect_value(t, len(doc1.facts), 1)
+	testing.expect_value(t, doc1.facts[0].kind, tape.Fact_Kind.Instruction_Foot)
+	testing.expect(t, .Instruction_Foot in doc1.present)
+	testing.expect(t, .Instruction not_in doc1.present)
+
+	// 2. Leading `.Doctype` and pre-value `.Instruction` -> both bits present, no `.Instruction_Foot`.
+	src2 := transmute([]u8)string("<!DOCTYPE x><?pi?>{}")
+	b2: build.Builder
+	frames2: [8]u64
+	build.builder_start(&b2, src2, &MOCK_FMT, 8, 16, frames2[:], context.allocator)
+	regs2 := build.builder_regs(&b2)
+	emit(&b2, &regs2, {lo = 0, n = 12, kind = .String, role = .Doctype})
+	emit(&b2, &regs2, {lo = 12, n = 6, kind = .String, role = .Instruction})
+	emit(&b2, &regs2, {lo = 18, n = 1, kind = .Object, role = .Value})
+	emit(&b2, &regs2, {lo = 19, n = 1, kind = .End, role = .Value})
+	doc2, err2 := build.builder_end(&b2, regs2, u64(len(src2)), nil)
+	testing.expect_value(t, err2, nil)
+	defer tape.destroy(&doc2)
+	testing.expect(t, .Doctype in doc2.present)
+	testing.expect(t, .Instruction in doc2.present)
+	testing.expect(t, .Instruction_Foot not_in doc2.present)
+}
+
+// `partial_repeat` on a full node room ending in a closed container key (no value yet) must allocate a sentinel slot
+// and never read out of bounds; range-stamped `dups_scan_object` must handle nested ancestor keys and >64-key spills.
+@(test)
+builder_dups_partial_container_key_and_range_stamp :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// 1. Full lent room (5 nodes): root object `{ "a": 1, [1]: <fault> }` where node 4 is inside container key `[1]`.
+	src := transmute([]u8)string(`{"a":1,[1]:?}`)
+	lent := make([]tape.Node, 5)
+	defer delete(lent)
+	frames: [8]u64
+	b: build.Builder
+	build.builder_start(&b, src, &MOCK_FMT, 5, 5, frames[:], context.allocator, lent = lent)
+	regs := build.builder_regs(&b)
+	toks := [?]tape.Token{
+		{lo = 0, n = 1, kind = .Object, role = .Value},
+		{lo = 2, n = 1, kind = .String, role = .Key},
+		{lo = 5, n = 1, kind = .Number, role = .Value},
+		{lo = 7, n = 1, kind = .Array, role = .Key},
+		{lo = 8, n = 1, kind = .Number, role = .Value},
+		{lo = 9, n = 1, kind = .End, role = .Value},
+	}
+	for tok in toks {
+		act: hook.Action
+		regs, act = build.builder_hook(&b, regs, tok)
+		testing.expect_value(t, act, hook.Action.Next)
+	}
+	fault := tape.Fault{at = 11, rules = &MOCK_RULES, kind = .Bad_Char}
+	_, err := build.builder_end(&b, regs, 0, fault, refuse = true, rules = &MOCK_RULES)
+	f, is_fault := err.(tape.Fault)
+	testing.expect(t, is_fault && f.kind == .Bad_Char && f.at == 11)
+
+	// 2. Nested objects with ancestor keys before and after inner objects, plus a >64-key object spilling `room[128]`.
+	sb: strings.Builder
+	strings.builder_init(&sb)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, `{"pre":1,"nest":{"k0":1,"k1":2,"deep":{"k0":3,"k1":4}},"post":2,"wide":{`)
+	for i in 0 ..< 80 {
+		if i > 0 {
+			strings.write_byte(&sb, ',')
+		}
+		fmt.sbprintf(&sb, `"w%02d":%d`, i, i)
+	}
+	strings.write_string(&sb, `,"w42":999}}`)
+	text := strings.to_string(sb)
+
+	doc_refuse, err_refuse := mock_build_doc(text)
+	testing.expect_value(t, err_refuse, nil)
+	err_dup := build.builder_dups(&doc_refuse, .Refuse, &MOCK_RULES)
+	df, is_df := err_dup.(tape.Fault)
+	testing.expect(t, is_df && df.kind == .Duplicate_Key)
+
+	doc_last, err_last := mock_build_doc(text)
+	testing.expect_value(t, err_last, nil)
+	defer tape.destroy(&doc_last)
+	testing.expect_value(t, build.builder_dups(&doc_last, .Last, &MOCK_RULES), nil)
+	testing.expect(t, .Dropped in doc_last.flags)
+}

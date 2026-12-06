@@ -205,7 +205,7 @@ release_push :: #force_inline proc(st: ^Release_Stack, r: Release, alloc: runtim
 release :: proc "contextless" (h: ^Reader, rec: ^Record, at, was: uintptr) -> runtime.Allocator_Error {
 	if rec.kind == .String || rec.kind == .Raw {
 		if text := (^runtime.Raw_String)(at)^; text.len != 0 && (was == 0 || runtime.memory_compare(rawptr(at), rawptr(was), size_of(string)) != 0) {
-			free_block(h, text.data, text.len)
+			free_owned_block(h, text.data, text.len)
 		}
 		return nil
 	}
@@ -226,7 +226,7 @@ release_into :: proc(h: ^Reader, st: ^Release_Stack, rec: ^Record, at, was: uint
 		r := st.data[st.len]
 		switch r.step {
 		case .Block:
-			free_block(h, rawptr(r.at), r.size)
+			free_owned_block(h, rawptr(r.at), r.size)
 		case .Cells:
 			raw := (^runtime.Raw_Map)(r.at)^
 			raw.allocator = h.allocator
@@ -262,7 +262,7 @@ release_value :: proc(h: ^Reader, st: ^Release_Stack, r: Release) -> runtime.All
 	#partial switch rec.kind {
 	case .String, .Raw:
 		if text := (^runtime.Raw_String)(at)^; text.len != 0 && !same(at, was, size_of(string)) {
-			free_block(h, text.data, text.len)
+			free_owned_block(h, text.data, text.len)
 		}
 	case .Slice, .Dynamic:
 		list := (^runtime.Raw_Slice)(at)
@@ -374,7 +374,7 @@ release_value :: proc(h: ^Reader, st: ^Release_Stack, r: Release) -> runtime.All
 
 // Frees block `p` of `n` bytes, which the read allocated unless it lies in the text, as a borrowed span does.
 @(private = "file")
-free_block :: proc "contextless" (h: ^Reader, p: rawptr, n: int) {
+free_owned_block :: proc "contextless" (h: ^Reader, p: rawptr, n: int) {
 	context = h.ctx
 	if p != nil && uintptr(p) - uintptr(h.base) >= uintptr(h.len) {
 		runtime.mem_free_with_size(p, n, h.allocator)
@@ -386,7 +386,7 @@ free_block :: proc "contextless" (h: ^Reader, p: rawptr, n: int) {
 release_text :: proc "contextless" (h: ^Reader, dest: uintptr) {
 	text := (^runtime.Raw_String)(dest)^
 	if text.len != 0 {
-		free_block(h, text.data, text.len)
+		free_owned_block(h, text.data, text.len)
 	}
 	(^runtime.Raw_String)(dest)^ = {}
 }

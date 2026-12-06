@@ -153,6 +153,10 @@ finder_start :: proc(f: ^Finder, src: []u8, format: ^tape.Format, steps: []tape.
 	}
 	f.levels, f.opens, f.answers, f.answers_cap = raw_data(room.levels[:]), raw_data(room.opens[:]), raw_data(room.answers[:]), FIND_ROOM
 	if len(steps) > FIND_ROOM {
+		MAX_STEPS :: max(int) / (size_of(Find_Level) + size_of(u64))
+		if len(steps) > MAX_STEPS {
+			return .Out_Of_Memory
+		}
 		level_bytes := len(steps) * size_of(Find_Level)
 		total := level_bytes + len(steps) * size_of(u64)
 		block, berr := runtime.mem_alloc_non_zeroed(total, align_of(Find_Level), allocator)
@@ -167,55 +171,6 @@ finder_start :: proc(f: ^Finder, src: []u8, format: ^tape.Format, steps: []tape.
 	f.dups = tape.read_dups(format, dups)
 	f.stop, f.want, f.credit = read.stop_early, true, 0
 	return nil
-}
-
-// Returns the lowest offset of a span the finder holds that may still be its answer, or `max(u64)` for none. The spans
-// are the answer whose `End` is to come, the element whose span a ring keeps at its `End`, the spans written to its
-// rings, open containers that may still close into `.Wrong_Kind` via `finder_miss`, and, under a ring, the answer of
-// the element last read, which the ring takes at the next element.
-// `#no_bounds_check` invariant: `0 <= f.entered <= len(f.steps)`, and for every entered level `lv`,
-// `lv.ring + lv.have <= f.answers_cap`.
-@(private)
-finder_holds :: proc "contextless" (f: ^Finder) -> u64 #no_bounds_check {
-	lo := max(u64)
-	if f.pending {
-		lo = f.held.lo if f.ringing else f.answer.lo
-	}
-	rings := false
-	for i in 0 ..< f.entered {
-		lv := &f.levels[i]
-		step := f.steps[i]
-		if i + 1 < f.alls_end {
-			#partial switch s in step {
-			case tape.Name:
-				if !lv.chosen {
-					lo = min(lo, f.opens[i])
-				}
-			case tape.Index:
-				if s >= 0 ? !lv.chosen : lv.count < step_reach(step) {
-					lo = min(lo, f.opens[i])
-				}
-			}
-		}
-		if lv.size > 0 && !lv.cut {
-			rings = true
-			// In non-replaying rings (`!lv.replays`), the latest element's answer stays in `f.answer` until the next
-			// element arrives, so only `lv.count - 1` slots have been written so far.
-			written := lv.count if lv.replays else (lv.count - 1 if lv.count > 0 else 0)
-			if lv.replays && f.ringing && i == f.entered - 1 && written > 0 {
-				written -= 1
-			}
-			for e in f.answers[lv.ring:][:min(written, u64(lv.have))] {
-				if e.outcome != .Not_Loaded && e.hi > e.lo {
-					lo = min(lo, e.lo)
-				}
-			}
-		}
-	}
-	if a := f.answer; rings && a.outcome != .Not_Loaded && a.hi > a.lo {
-		lo = min(lo, a.lo)
-	}
-	return lo
 }
 
 // Readies `f`, which read a value, to read another with the same path and options, keeping its levels and room. The
@@ -707,7 +662,7 @@ FIND_RING_START :: 8
 
 // The first elements of an array that a find reads as they pass. Only an element picked at index `FIND_WALK_IN` or
 // later is read again by a replay.
-@(private = "file")
+@(private)
 FIND_WALK_IN :: 8
 
 // Sets the answer of the container on the path at its `End` `t`: the one its taken child gave, or why none was taken.
@@ -716,35 +671,8 @@ FIND_WALK_IN :: 8
 finder_close :: proc "contextless" (h: ^Finder, t: tape.Token) -> hook.Action #no_bounds_check {
 	// Only one array is read again at a time, so a replay holds at most one more walk and reads each element once more.
 	if picked := &h.levels[h.entered - 1]; picked.replays && !h.replaying {
-		#partial switch step in h.steps[h.entered - 1] {
-		case tape.Index:
-			from_end := step_reach(step)
-			if picked.count >= from_end {
-				picked.chosen = true
-				e := picked.count - from_end
-				if e < FIND_WALK_IN {
-					// The picked element was read as it passed. The last element's answer is in hand, an earlier
-					// one's is in the ring.
-					if e + 1 < picked.count {
-						h.answer = h.answers[picked.ring + u32(e % u64(picked.size))]
-					}
-				} else if !finder_replay(h, picked.slot) {
-					return .Stop
-				}
-			}
-		case tape.Slice:
-			// The first of the elements the slice takes that gives an answer is the slice's.
-			k, count := u64(picked.size), picked.count
-			for e in max(count, k) - k ..< count {
-				if slice_takes(step, e, count) {
-					if !finder_replay(h, e % k) {
-						return .Stop
-					}
-					if h.answer.outcome != .Not_Loaded {
-						break
-					}
-				}
-			}
+		if !finder_close_replay(h, picked) {
+			return .Stop
 		}
 	}
 	h.entered -= 1

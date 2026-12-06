@@ -1,5 +1,6 @@
 package diff
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:math"
 import "core:strings"
@@ -85,7 +86,7 @@ node_num_float :: #force_no_inline proc(doc: ^tape.Document, at: tape.Node_Index
 		return {kind = .NaN}
 	}
 	form, _ := tape.number_form(doc, at)
-	if form.kind == 0 {
+	if form.kind == 0 && (doc.format == nil || .Binary not_in doc.format.caps) {
 		t := doc.nodes[at]
 		s := string(tape.span_bytes(doc, t.lo, t.n))
 		if v, ok := parse_decimal_val(s, nil, nil, alloc); ok {
@@ -120,7 +121,7 @@ node_num_float :: #force_no_inline proc(doc: ^tape.Document, at: tape.Node_Index
 node_num_wide :: #force_no_inline proc(doc: ^tape.Document, at: tape.Node_Index, alloc: runtime.Allocator) -> Num_Val #no_bounds_check {
 	t := doc.nodes[at]
 	form, _ := tape.number_form(doc, at)
-	if form.kind == 0 {
+	if form.kind == 0 && (doc.format == nil || .Binary not_in doc.format.caps) {
 		s := string(tape.span_bytes(doc, t.lo, t.n))
 		if v, ok := parse_decimal_val(s, nil, nil, alloc); ok {
 			return v
@@ -213,12 +214,16 @@ numbers_equal :: proc(d: ^Differ, a, b: tape.Node_Index) -> bool {
 	if na.kind == .Uint && nb.kind == .Uint {
 		return na.bits == nb.bits
 	}
+	if na.kind == .Float && nb.kind == .Float {
+		if (transmute(f64)na.bits) != (transmute(f64)nb.bits) {
+			return false
+		}
+	}
 	return numbers_equal_slow(d, a, b, na, nb)
 }
 
-@(private = "file", cold, require_results)
-hash_number_slow :: #force_no_inline proc(d: ^Differ, doc: ^tape.Document, at: tape.Node_Index, n: spell.Number) -> u64 {
-	v := node_num_from(doc, at, n, d.scratch)
+@(private = "file", require_results)
+hash_num_val :: #force_inline proc "contextless" (d: ^Differ, v: Num_Val) -> u64 {
 	switch v.kind {
 	case .Int:
 		return spell.mix64(u64(v.i))
@@ -239,9 +244,31 @@ hash_number_slow :: #force_no_inline proc(d: ^Differ, doc: ^tape.Document, at: t
 	return 1
 }
 
+@(private = "file", cold, require_results)
+hash_number_slow :: #force_no_inline proc(d: ^Differ, doc: ^tape.Document, at: tape.Node_Index, n: spell.Number) -> u64 {
+	return hash_num_val(d, node_num_from(doc, at, n, d.scratch))
+}
+
+@(private = "file", require_results)
+hash_plain_decimal :: #force_no_inline proc(d: ^Differ, doc: ^tape.Document, at: tape.Node_Index) -> (u64, bool) #no_bounds_check {
+	t := doc.nodes[at]
+	s := string(tape.span_bytes(doc, t.lo, t.n))
+	if v, ok := parse_decimal_val(s, nil, nil, d.scratch); ok {
+		return hash_num_val(d, v), true
+	}
+	return 0, false
+}
+
 // Canonical hash matching `numbers_equal`: `numbers_equal(a, b) => hash_number(a) == hash_number(b)`.
 @(private, require_results)
-hash_number :: proc(d: ^Differ, doc: ^tape.Document, at: tape.Node_Index) -> u64 {
+hash_number :: proc(d: ^Differ, doc: ^tape.Document, at: tape.Node_Index) -> u64 #no_bounds_check {
+	// Plain decimal floats/exponents bypass `tape.node_number` (which would parse f64 only to discard it and re-parse decimal).
+	sp := doc.nodes[at].spelling
+	if intrinsics.expect(sp != 0, false) && sp & tape.NUMBER_KIND == 0 && sp & (tape.NUMBER_EXP | tape.NUMBER_POINT | (31 << 9)) != 0 && doc.format != nil && .Binary not_in doc.format.caps {
+		if h, ok := hash_plain_decimal(d, doc, at); ok {
+			return h
+		}
+	}
 	n, _ := tape.node_number(doc, at)
 	switch n.kind {
 	case .Int:

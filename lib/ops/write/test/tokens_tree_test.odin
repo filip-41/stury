@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:mem"
 import "core:testing"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 import testkit "stury:test/util"
@@ -1090,4 +1091,130 @@ to_buffer_groups_repeated_keys_for_group_formats :: proc(t: ^testing.T) {
 	// OOM during grouping cleans up cleanly with zero leaks.
 	_, _, oom_err := write.to_buffer(&doc, 0, {}, runtime.nil_allocator(), dump_writer)
 	testing.expect_value(t, oom_err, write.Error(runtime.Allocator_Error.Out_Of_Memory))
+}
+
+@(test)
+tree_end_sorted_drops_key_facts_at_end_of_facts :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Regression: under `sort_keys = true`, when the last-visited value node owns the last fact in `doc.facts`,
+	// `w.fact == len(w.facts)` at `tree_end`, which previously skipped scanning `.Key` facts as dropped.
+	b: Doc_Builder
+	db_init(&b)
+	defer db_destroy(&b)
+	root := db_open(&b, .Object)
+	ka := db_scalar(&b, .String, "a", .Key)
+	db_scalar(&b, .Number, "1")
+	db_scalar(&b, .String, "b", .Key)
+	vb := db_scalar(&b, .Number, "2")
+	db_close(&b, root, 2)
+	db_fact(&b, ka, .Comment, "# key comment", tape.fact_spelling(1, 0))
+	db_fact(&b, vb, .Comment_Inline, "# last val comment", tape.fact_spelling(1, 0))
+	doc := db_doc(&b)
+
+	w: write.Tree
+	frames: write.Tree_Frames
+	testing.expect_value(t, write.tree_start(&w, &doc, {sort_keys = true}, tape.COMMENTS, context.allocator, frames[:]), nil)
+	for {
+		s := write.tree_next(&w, true, false)
+		if s.kind == .Done {
+			break
+		}
+	}
+	testing.expect_value(t, w.fact, len(doc.facts))
+	dropped := write.tree_end(&w)
+	testing.expect(t, .Comment in dropped)
+	testing.expect(t, .Comment_Inline not_in dropped)
+}
+
+@(test)
+token_tape_fact_range_oom_and_wide_tag_guard :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Out-of-range `Fact_Kind` rejected cleanly with `Bad_Option{"fact"}`.
+	tt: write.Token_Tape
+	testing.expect_value(t, write.token_tape_start(&tt, false, 0, context.allocator), nil)
+	defer write.token_tape_drop(&tt)
+	testing.expect_value(t, write.token_tape_fact(&tt, tape.Fact_Kind(99), "bad"), write.Error(tape.Bad_Option{"fact"}))
+	testing.expect_value(t, len(tt.texts), 0)
+	testing.expect_value(t, len(tt.facts), 0)
+
+	// 2. OOM on `facts` growth rolls back `t.texts` cleanly and leaves `t.present` unchanged.
+	fail := testkit.Failing{backing = context.allocator, fail_at = 1}
+	fa := testkit.failing_allocator(&fail)
+	tt2: write.Token_Tape
+	testing.expect_value(t, write.token_tape_start(&tt2, false, 0, fa), nil)
+	defer write.token_tape_drop(&tt2)
+	// Alloc #0 grows `t.texts`, alloc #1 fails on `t.facts` -> rolls back `t.texts` len to 0.
+	testing.expect_value(t, write.token_tape_fact(&tt2, .Comment, "rolled-back"), write.Error(runtime.Allocator_Error.Out_Of_Memory))
+	testing.expect_value(t, len(tt2.texts), 0)
+	testing.expect_value(t, len(tt2.facts), 0)
+	testing.expect_value(t, tt2.present, tape.Facts{})
+
+	// 3. Framed `token_tape_start` with short nil-slice allocator returns `.Out_Of_Memory` cleanly.
+	sa := Short_Allocator{backing = context.allocator, allow_first = 0, mode = .Nil_Slice}
+	tt3: write.Token_Tape
+	testing.expect_value(t, write.token_tape_start(&tt3, true, 0, short_allocator(&sa)), runtime.Allocator_Error.Out_Of_Memory)
+
+	// 4. `tokens_of` ignores a `.Tag_Number` whose resolved `spell.Number` is `.Wide` (neither `.Int` nor `.Uint`).
+	b: Doc_Builder
+	db_init(&b, &MOCK_BIN_FMT)
+	defer db_destroy(&b)
+	n := db_scalar(&b, .String, "x")
+	db_fact(&b, n, .Tag_Number, "W")
+	b.facts[0].marks = {.Wide}
+	b.facts[0].value_at = 0
+	doc := db_doc(&b)
+	wide_nums := [1]spell.Number{{kind = .Wide}}
+	ext, eerr := tape.ext_make(tape.Doc_Ext{tag_numbers = wide_nums[:]}, context.allocator)
+	testing.expect_value(t, eerr, nil)
+	defer free(ext, context.allocator)
+	doc.ext = ext
+
+	Tag_Count :: struct {
+		tags: int,
+	}
+	tc: Tag_Count
+	err := write.tokens_of(
+		&doc, tape.ROOT, &tc,
+		proc(_: ^Tag_Count, _: write.Token_Kind, _: string) -> write.Error { return nil },
+		context.allocator,
+		proc(c: ^Tag_Count, _: string) -> write.Error { c.tags += 1; return nil },
+	)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, tc.tags, 0)
+}
+
+@(test)
+group_members_scalar_root_and_short_allocator :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Scalar root in `group_members` succeeds cleanly (previously read `doc.nodes` OOB via `gb_push_container`).
+	b: Doc_Builder
+	db_init(&b)
+	defer db_destroy(&b)
+	n := db_scalar(&b, .String, "hello_long_scalar_payload")
+	db_fact(&b, n, .Comment, "# root comment", tape.fact_spelling(1, 0))
+	doc := db_doc(&b)
+
+	res, err := write.group_members(&doc, {root = tape.ROOT, track_new_to_old = true}, context.allocator, context.allocator)
+	testing.expect_value(t, err, nil)
+	defer {
+		delete(res.nodes)
+		delete(res.facts)
+		delete(res.counts)
+		delete(res.new_to_old)
+		free(res.ext)
+	}
+	testing.expect_value(t, len(res.nodes), 1)
+	testing.expect_value(t, res.nodes[0].kind, tape.Kind.String)
+	testing.expect_value(t, len(res.facts), 1)
+	testing.expect_value(t, res.facts[0].node, tape.ROOT)
+	testing.expect_value(t, len(res.new_to_old), 1)
+	testing.expect_value(t, res.new_to_old[0], tape.ROOT)
+
+	// 2. Short nil-slice scratch allocator fails cleanly with `.Out_Of_Memory`.
+	sa := Short_Allocator{backing = context.allocator, allow_first = 0, mode = .Nil_Slice}
+	_, serr := write.group_members(&doc, {root = tape.ROOT}, context.allocator, short_allocator(&sa))
+	testing.expect_value(t, serr, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
 }

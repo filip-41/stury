@@ -19,7 +19,7 @@ PARALLEL_MIN_RECORDS :: 64
 can_parallel_records :: #force_inline proc "contextless" (r: ^tape.Records, cap: int, min_cap := PARALLEL_MIN_RECORDS, allow_quarantine := false) -> bool {
 	return r.opts.runner != nil && r.opts.runner.threads > 0 && r.opts.pieces == nil &&
 		(allow_quarantine || r.quarantine == nil) && r.at != .Done &&
-		cap >= min_cap && len(r.src) - int(r.pos) >= tape.PARALLEL_RECORDS_FROM
+		cap >= min_cap && r.pos <= u64(len(r.src)) && u64(len(r.src)) - r.pos >= u64(tape.PARALLEL_RECORDS_FROM)
 }
 
 @(private = "file")
@@ -320,7 +320,7 @@ plan_bounded_chunks :: proc(r: ^tape.Records, delim: u8, limit: int, chunks: []t
 			if attempt == 0 && total > 0 {
 				span := last_hi - r.pos
 				rem := n - r.pos
-				est := rem if span > rem / u64(limit) * u64(total) else span * u64(limit) / u64(total)
+				est := rem if span > rem / u64(limit) * u64(total) || span > max(u64) / u64(limit) else span * u64(limit) / u64(total)
 				next_span := rem if est >= rem - est / 2 else est + est / 2
 				cand := min(r.pos + next_span, n)
 				if cand <= win_end || cand >= n - rem / 4 {
@@ -414,27 +414,24 @@ SCAN_SLAB_OVERHEAD :: (SCAN_NODES * size_of(tape.Node) + 256) &~ 63
 // reusing `b.chunk` across batches whenever it already fits.
 @(private = "file", require_results)
 prepare_scan_slab :: proc(b: ^tape.Record_Block, demand: ^tape.Demand, workers, total: int, win_bytes: u64, backing: runtime.Allocator, whole_fast := false) -> []u8 {
-	per_rec := 112 + 56 * max(len(demand.paths), 1)
+	n_paths := max(len(demand.paths), 1)
+	if workers <= 0 || total <= 0 || n_paths > (max(int) - 112) / 56 || workers > (max(int) - 64) / SCAN_SLAB_OVERHEAD {
+		return b.chunk
+	}
+	per_rec := 112 + 56 * n_paths
 	over := workers * SCAN_SLAB_OVERHEAD
-	if workers <= 0 || total <= 0 || total > (max(int) - over - 64) / per_rec {
+	if total > (max(int) - over - 64) / per_rec {
 		return b.chunk
 	}
 	body := total * per_rec
+	max_body := u64(max(int) - over - 64)
 	if whole_fast {
 		// Whole-root binary nodes with dynamic work stealing need headroom per worker so no worker overflows into `Locked_Allocator`.
-		max_body := u64(max(int) - over - 64)
 		whole_u := win_bytes * 2 + u64(total) * 64
-		whole_est := int(min(whole_u, max_body))
-		if whole_est > body {
-			body = whole_est
-		}
+		body = max(body, int(min(whole_u, max_body)))
 	} else if len(demand.nodes) > 0 && .Whole in demand.nodes[0].flags {
 		whole_u := win_bytes + win_bytes / 2
-		max_body := u64(max(int) - over - 64)
-		whole_est := int(min(whole_u, max_body))
-		if whole_est > body {
-			body = whole_est
-		}
+		body = max(body, int(min(whole_u, max_body)))
 	}
 	est := body + over
 	prev := b.want + b.want / 8 if b.want <= max(int) - b.want / 8 - 64 else max(int) - 64
@@ -461,7 +458,7 @@ prepare_scan_slab :: proc(b: ^tape.Record_Block, demand: ^tape.Demand, workers, 
 carve_scan_slab :: proc "contextless" (slab: []u8, blocks: []tape.Record_Block) {
 	w := len(blocks)
 	slab_len := len(slab) &~ 63
-	if w == 0 || slab_len < w * SCAN_SLAB_OVERHEAD {
+	if w <= 0 || slab_len < w * SCAN_SLAB_OVERHEAD {
 		return
 	}
 	extra := slab_len - w * SCAN_SLAB_OVERHEAD

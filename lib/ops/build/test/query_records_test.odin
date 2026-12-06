@@ -929,3 +929,69 @@ query_all_on_object_with_container_keys :: proc(t: ^testing.T) {
 		testing.expect(t, !extra)
 	}
 }
+
+// Regression guards for `query` nil inputs, `held_path_open` under `nil_allocator`, and `can_parallel_records` bounds.
+@(test)
+query_nil_guards_held_path_oom_and_parallel_bounds :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	doc, derr := mock_build_doc(`{"a":[1,2]}`)
+	testing.expect_value(t, derr, nil)
+	defer tape.destroy(&doc)
+
+	p0 := []tape.Step{tape.Name("a")}
+	dm, dm_err := tape.demand_of([][]tape.Step{p0})
+	testing.expect_value(t, dm_err, nil)
+	defer tape.destroy(&dm)
+
+	// 1. `query` rejects nil `r.doc` and nil `demand` cleanly without panicking.
+	_, err_nil_doc := build.query({nil, nil}, &dm)
+	bd1, is_bd1 := err_nil_doc.(tape.Bad_Option)
+	testing.expect(t, is_bd1 && bd1.option == "doc")
+
+	_, err_nil_dm := build.query({&doc, nil}, nil)
+	bd2, is_bd2 := err_nil_dm.(tape.Bad_Option)
+	testing.expect(t, is_bd2 && bd2.option == "demand")
+
+	// 2. `held_path_open` with >4 matched targets under `nil_allocator` fails cleanly with `.Out_Of_Memory`.
+	wide_doc, werr := mock_build_doc(`{"k":[1],"k":[2],"k":[3],"k":[4],"k":[5]}`)
+	testing.expect_value(t, werr, nil)
+	defer tape.destroy(&wide_doc)
+	hp: build.Held_Path
+	defer build.held_path_destroy(&hp)
+	ok_wide := build.held_path_open(&hp, &wide_doc, &MOCK_FMT, &MOCK_RULES, .Elements, .All, []tape.Step{tape.Name("k")}, mem.nil_allocator())
+	testing.expect(t, ok_wide) // 4 inline targets succeeded before 5th spilled and set end_err
+	testing.expect_value(t, hp.end_err, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
+
+	// 3. `held_path_open` exceeding 16-frame inline stack under `nil_allocator` fails cleanly with `.Out_Of_Memory`.
+	sb: strings.Builder
+	strings.builder_init(&sb)
+	defer strings.builder_destroy(&sb)
+	for _ in 0 ..< 20 {
+		strings.write_string(&sb, `{"a":`)
+	}
+	strings.write_string(&sb, `[1]`)
+	for _ in 0 ..< 20 {
+		strings.write_byte(&sb, '}')
+	}
+	deep_doc, deep_err := mock_build_doc(strings.to_string(sb))
+	testing.expect_value(t, deep_err, nil)
+	defer tape.destroy(&deep_doc)
+	deep_path: [20]tape.Step
+	for i in 0 ..< 20 {
+		deep_path[i] = tape.Name("a")
+	}
+	hp_deep: build.Held_Path
+	defer build.held_path_destroy(&hp_deep)
+	ok_deep := build.held_path_open(&hp_deep, &deep_doc, &MOCK_FMT, &MOCK_RULES, .Elements, .First, deep_path[:], mem.nil_allocator())
+	testing.expect(t, !ok_deep)
+	testing.expect_value(t, hp_deep.end_err, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
+
+	// 4. `can_parallel_records` with `r.pos > len(r.src)` returns false instead of underflowing.
+	runner := tape.Runner{threads = 2}
+	rec := tape.Records{
+		src  = transmute([]u8)string("short"),
+		pos  = 100,
+		opts = {runner = &runner},
+	}
+	testing.expect(t, !build.can_parallel_records(&rec, 128))
+}

@@ -2,7 +2,6 @@ package write
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:slice"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -44,7 +43,7 @@ Frame :: struct {
 // Caller-owned inline frame storage passed to `tree_start` to avoid heap allocation up to `FRAME_ROOM` levels.
 Tree_Frames :: [FRAME_ROOM]Frame
 
-@(private = "file")
+@(private)
 Pair :: struct {
 	cell:  tape.Token, // table cell key when `key == NO_NODE`
 	key:   tape.Node_Index,
@@ -301,7 +300,7 @@ tree_end :: proc(w: ^Tree) -> tape.Facts {
 	if cap(w.key_buf) > 0 {
 		delete(w.key_buf)
 	}
-	if tree_facts(w) && w.fact < len(w.facts) {
+	if tree_facts(w) && (w.sort_keys || w.fact < len(w.facts)) {
 		seen: tape.Facts
 		if w.sort_keys {
 			// Under `sort_keys` every non-key node is visited, so remaining held facts are on keys.
@@ -344,7 +343,7 @@ tree_next :: #force_inline proc(w: ^Tree, $FACTS, $TABLES: bool) -> (s: Step) #n
 		}
 		if intrinsics.expect(f.sorted, false) {
 			if int(f.children) == len(w.pairs) - int(f.pairs_lo) {
-				resize(&w.pairs, int(f.pairs_lo))
+				(^runtime.Raw_Dynamic_Array)(&w.pairs).len = int(f.pairs_lo)
 				w.i = f.end
 				w.depth -= 1
 				s = {node = f.node, depth = w.depth, kind = .Close, first = f.children == 0}
@@ -452,217 +451,6 @@ grow_frames :: #force_no_inline proc(w: ^Tree) -> bool {
 	return true
 }
 
-// Collects and sorts object members of `f` into `w.pairs[f.pairs_lo:]`; sets `w.err` and halts walk on failure.
-// Bytewise `a < b` eight bytes at a time, inline where `runtime.string_cmp` is a call per compare.
-@(private = "file", require_results)
-name_less :: #force_inline proc "contextless" (a, b: string) -> bool #no_bounds_check {
-	n := min(len(a), len(b))
-	i := 0
-	for ; i + 8 <= n; i += 8 {
-		x := intrinsics.unaligned_load((^u64be)(raw_data(a)[i:]))
-		y := intrinsics.unaligned_load((^u64be)(raw_data(b)[i:]))
-		if x != y {
-			return x < y
-		}
-	}
-	for ; i < n; i += 1 {
-		if a[i] != b[i] {
-			return a[i] < b[i]
-		}
-	}
-	return len(a) < len(b)
-}
-
-// A member's place in a sort: the first eight bytes of its name, big-endian and zero-padded, decide most compares.
-@(private = "file")
-Rank :: struct {
-	key:  u64,
-	name: string,
-	at:   int,
-}
-
-@(private = "file")
-name_prefix :: #force_inline proc "contextless" (s: string) -> u64 #no_bounds_check {
-	if len(s) >= 8 {
-		return u64(intrinsics.unaligned_load((^u64be)(raw_data(s))))
-	}
-	x: u64
-	for i in 0 ..< len(s) {
-		x |= u64(s[i]) << uint(56 - 8 * i)
-	}
-	return x
-}
-
-@(private = "file")
-rank_less :: #force_inline proc "contextless" (a, b: Rank, length_first: bool) -> bool {
-	if length_first && len(a.name) != len(b.name) {
-		return len(a.name) < len(b.name)
-	}
-	if a.key != b.key {
-		return a.key < b.key
-	}
-	return name_less(a.name, b.name)
-}
-
-@(private = "file")
-SORT_INSERTION_MAX :: 200
-
-@(private = "file", cold)
-sort_members :: #force_no_inline proc(w: ^Tree, f: ^Frame) -> bool {
-	Sort_Entry :: struct {
-		pair:   Pair,
-		name:   string,
-		buf_lo: int, // >= 0: slice in `w.key_buf[buf_lo:][:buf_n]`; < 0: `name` points to stable storage
-		buf_n:  int,
-	}
-	f.sorted, f.pairs_lo = true, u32(len(w.pairs))
-	err: runtime.Allocator_Error
-	if count := tape.child_count(w.doc, f.node, w.nodes[f.node]); count > 0 {
-		err = reserve(&w.pairs, int(f.pairs_lo) + count)
-	}
-	listed := false
-	if err == nil && tree_tables(w) {
-		c: tape.Children
-		p: tape.Presence
-		c, p, err = tape.children(w.reader, f.node, w.allocator, .Group)
-		defer tape.destroy_children(&c)
-		if err == nil && p == .Found && c.keys_n != 0 {
-			listed = true
-			for err == nil {
-				key, value, q := tape.next_child(w.reader, &c, .Group)
-				if q != .Found {
-					break
-				}
-				_, err = append(&w.pairs, Pair{cell = tape.cell_key(w.reader, c), key = key, value = value})
-			}
-		}
-	}
-	if !listed && err == nil {
-		for k := f.node + 1; err == nil && k < f.end; {
-			value := tape.node_after(w.doc, k)
-			_, err = append(&w.pairs, Pair{key = k, value = value})
-			k = tape.node_after(w.doc, value)
-		}
-	}
-	if err != nil {
-		w.err = err
-		w.i, w.depth = w.end, 0
-		return false
-	}
-	members := w.pairs[f.pairs_lo:]
-	n := len(members)
-	if n == 0 {
-		return true
-	}
-	inline_entries: [64]Sort_Entry = ---
-	entries := inline_entries[:n] if n <= len(inline_entries) else nil
-	if entries == nil {
-		if entries, err = make([]Sort_Entry, n, w.allocator); err != nil {
-			w.err = err
-			w.i, w.depth = w.end, 0
-			return false
-		}
-	}
-	defer if n > len(inline_entries) {
-		delete(entries, w.allocator)
-	}
-	clear(&w.key_buf)
-	has_buffered := false
-	for m, idx in members {
-		s: string
-		ok: bool
-		if m.key == tape.NO_NODE {
-			s, ok = text_of_token(w, m.cell)
-		} else if w.nodes[m.key].kind > .Plain {
-			entries[idx] = {pair = m, buf_lo = -1}
-			continue
-		} else {
-			s, ok = text_of(w, m.key)
-		}
-		if !ok {
-			if w.err == nil {
-				w.err = Refused{m.key if m.key != tape.NO_NODE else f.node, .No_Spelling}
-			}
-			w.i, w.depth = w.end, 0
-			return false
-		}
-		if in_scratch(w, s) {
-			lo := len(w.key_buf)
-			if _, err = append(&w.key_buf, s); err != nil {
-				w.err = err
-				w.i, w.depth = w.end, 0
-				return false
-			}
-			entries[idx] = {pair = m, buf_lo = lo, buf_n = len(s)}
-			has_buffered = true
-		} else {
-			entries[idx] = {pair = m, name = s, buf_lo = -1}
-		}
-	}
-	if has_buffered {
-		for &e in entries {
-			if e.buf_lo >= 0 {
-				e.name = string(w.key_buf[e.buf_lo:][:e.buf_n])
-			}
-		}
-	}
-	order_inline: [64]Rank = ---
-	order := order_inline[:n] if n <= len(order_inline) else nil
-	if order == nil {
-		if order, err = make([]Rank, n, w.allocator); err != nil {
-			w.err = err
-			w.i, w.depth = w.end, 0
-			return false
-		}
-	}
-	defer if n > len(order_inline) {
-		delete(order, w.allocator)
-	}
-	for &e, idx in entries {
-		order[idx] = {key = name_prefix(e.name), name = e.name, at = idx}
-	}
-	length_first := w.length_first
-	if n <= SORT_INSERTION_MAX {
-		// The comparator is inlined here, `slice.stable_sort_by` calls it through a pointer per compare.
-		for i in 1 ..< n {
-			e := order[i]
-			j := i
-			for ; j > 0; j -= 1 {
-				if !rank_less(e, order[j - 1], length_first) {
-					break
-				}
-				order[j] = order[j - 1]
-			}
-			order[j] = e
-		}
-	} else if length_first {
-		slice.stable_sort_by(order, proc(a, b: Rank) -> bool { return rank_less(a, b, true) })
-	} else {
-		slice.stable_sort_by(order, proc(a, b: Rank) -> bool { return rank_less(a, b, false) })
-	}
-	sorted := entries
-	for r, idx in order {
-		members[idx] = sorted[r.at].pair
-	}
-	if w.no_dups {
-		prev := -1
-		for r, idx in order {
-			e := sorted[r.at]
-			if e.pair.key != tape.NO_NODE && w.nodes[e.pair.key].kind > .Plain {
-				continue
-			}
-			if prev >= 0 && e.name == order[prev].name {
-				k := e.pair.key
-				w.err = Refused{k if k != tape.NO_NODE else f.node, .No_Spelling}
-				w.i, w.depth = w.end, 0
-				return false
-			}
-			prev = idx
-		}
-	}
-	return true
-}
-
 @(private = "file")
 scalar_step :: #force_inline proc(w: ^Tree, s: Step, at: tape.Node_Index, $FACTS: bool) -> Step {
 	s := s
@@ -677,24 +465,31 @@ scalar_step :: #force_inline proc(w: ^Tree, s: Step, at: tape.Node_Index, $FACTS
 // Advances `w.fact` past `at`'s facts, marking skipped held facts dropped, and returns the start of `at`'s facts.
 // Invariant: `0 <= w.fact <= len(w.facts)`.
 node_facts :: #force_inline proc "contextless" (w: ^Tree, at: tape.Node_Index) -> int #no_bounds_check {
-	if w.sort_keys {
-		w.fact = facts_from(w.facts, at, w.fact)
-	} else {
-		for w.fact < len(w.facts) && w.facts[w.fact].node < at {
-			w.dropped += {w.facts[w.fact].kind} & w.holds
-			w.fact += 1
+	facts := w.facts
+	n := len(facts)
+	f := w.fact
+	if intrinsics.expect(w.sort_keys, false) {
+		f = facts_from(facts, at, f)
+	} else if f < n && facts[f].node < at {
+		dropped := w.dropped
+		holds := w.holds
+		for f < n && facts[f].node < at {
+			dropped += {facts[f].kind} & holds
+			f += 1
 		}
+		w.dropped = dropped
 	}
-	lo := w.fact
-	for w.fact < len(w.facts) && w.facts[w.fact].node == at {
-		w.fact += 1
+	lo := f
+	for f < n && facts[f].node == at {
+		f += 1
 	}
+	w.fact = f
 	return lo
 }
 
 // Exponential search from `near` for the first fact with `node >= at`. Invariant: `facts` sorted by `node` and `near >= 0`.
-@(private, require_results)
-facts_from :: proc "contextless" (facts: []tape.Fact, at: tape.Node_Index, near: int) -> int #no_bounds_check {
+@(private = "file", cold, require_results)
+facts_from :: #force_no_inline proc "contextless" (facts: []tape.Fact, at: tape.Node_Index, near: int) -> int #no_bounds_check {
 	f := min(near, len(facts))
 	lo, hi := f, f
 	step := 1

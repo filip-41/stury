@@ -58,11 +58,15 @@ fast_marshal_err :: #force_inline proc "contextless" (f: ^Fast_Out, err: tape.Er
 // Initializes `f` in stack-first buffer mode when `dst` is nil, or in streaming sink mode via `out_start`.
 @(require_results)
 fast_start_stack :: #force_inline proc(f: ^Fast_Out, stack_buf: [^]u8, stack_size: int, dst: io.Writer, allocator: runtime.Allocator) -> runtime.Allocator_Error {
+	if f.oom_scratch == nil {
+		f.oom_scratch = stack_buf
+	}
+	f.stack_buf = stack_buf
 	if dst.procedure != nil {
+		f.on_stack = false
 		return out_start(&f.out, allocator, dst, 0)
 	}
 	f.out = {buf = stack_buf, size = stack_size, allocator = allocator}
-	f.stack_buf = stack_buf
 	f.on_stack = true
 	return nil
 }
@@ -135,22 +139,13 @@ fast_has_err :: #force_inline proc "contextless" (f: ^Fast_Out) -> bool {
 	return f.out.err != nil
 }
 
-// Returns `f.out.err` without pointer-carrying variants (`Out.err` only records allocator, I/O, or refusal errors).
-@(require_results)
-fast_err :: #force_inline proc "contextless" (f: ^Fast_Out) -> Error {
-	switch e in f.out.err {
-	case runtime.Allocator_Error: return e
-	case io.Error:                return e
-	case Refused:                 return e
-	case tape.Bad_Option:         return nil
-	case nil:                     return nil
-	}
-	return nil
-}
-
 // Spills stack-resident bytes in `f` to a heap `Out` with at least `need` free bytes past `cursor`.
 @(cold, require_results)
 fast_spill_to_heap :: #force_no_inline proc(f: ^Fast_Out, need: int) -> bool #no_bounds_check {
+	if f.out.err != nil {
+		f.out.cursor = 0
+		return false
+	}
 	written := f.out.cursor
 	if need > max(int) - written {
 		f.out.err = runtime.Allocator_Error.Out_Of_Memory
@@ -195,16 +190,32 @@ fast_grow :: #force_no_inline proc(f: ^Fast_Out, buf, p: [^]u8, need, slop: int)
 		return s, s, s
 	}
 	f.out.cursor = int(intrinsics.ptr_sub(p, buf))
+	want := max(need, slop)
 	if f.on_stack {
-		if !fast_spill_to_heap(f, max(need, slop)) {
+		if !fast_spill_to_heap(f, want) {
 			s := f.oom_scratch
 			return s, s, s
 		}
 		out := &f.out
 		return out.buf, out.buf[out.cursor:], out.buf[max(out.size - slop, 0):]
 	}
-	q := room(&f.out, need)
 	out := &f.out
+	q: [^]u8
+	if intrinsics.expect(want <= ROOM_MAX, true) {
+		q = room(out, want)
+	} else if out.size - out.cursor >= want {
+		q = out.buf[out.cursor:]
+	} else if out.sink.procedure == nil {
+		if grow_buf(out, want) {
+			q = out.buf[out.cursor:]
+		}
+	} else if want <= SINK_BYTES {
+		drain(out)
+		q = out.buf
+	} else {
+		out.err = .Out_Of_Memory
+		out.cursor = 0
+	}
 	if intrinsics.expect(q == nil || out.err != nil, false) {
 		s := f.oom_scratch
 		return s, s, s
@@ -253,18 +264,21 @@ inline_buf_grow :: proc(inline_buf: []$T, dyn: ^[dynamic]T, cur_len, need: int) 
 	if dyn.allocator.procedure == nil {
 		return nil, .Out_Of_Memory
 	}
-	if !using_dyn {
-		target := max(need * 2, len(inline_buf) * 2)
+	when size_of(T) > 0 {
+		if need > max(int) / size_of(T) {
+			return nil, .Out_Of_Memory
+		}
+	}
+	if !using_dyn || len(dyn^) < need {
+		base := len(dyn^) if using_dyn else len(inline_buf)
+		hi := max(need, base)
+		max_elems := max(int) / size_of(T) when size_of(T) > 0 else max(int)
+		target := hi * 2 if hi <= max_elems / 2 else max(need, base)
 		if err := non_zero_resize(dyn, target); err != nil || len(dyn^) < target || raw_data(dyn^) == nil {
 			return nil, err if err != nil else .Out_Of_Memory
 		}
-		if cur_len > 0 {
+		if !using_dyn && cur_len > 0 {
 			intrinsics.mem_copy_non_overlapping(raw_data(dyn^), raw_data(inline_buf), cur_len * size_of(T))
-		}
-	} else if len(dyn^) < need {
-		target := max(need * 2, len(dyn^) * 2)
-		if err := non_zero_resize(dyn, target); err != nil || len(dyn^) < target || raw_data(dyn^) == nil {
-			return nil, err if err != nil else .Out_Of_Memory
 		}
 	}
 	return dyn[:], nil

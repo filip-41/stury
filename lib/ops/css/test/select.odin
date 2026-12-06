@@ -837,3 +837,62 @@ oom_in_node_string_never_produces_false_match :: proc(t: ^testing.T) {
 		testing.expectf(t, saw_oom, "%s: expected at least one OOM failure", sel_text)
 	}
 }
+
+@(test)
+start_walk_enforces_step_budget_and_empty_object_matches_empty :: proc(t: ^testing.T) {
+	util.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// Wide parent where `from` is the 500th child: `start()` must charge `budget.steps`.
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, "<r>")
+	for _ in 0 ..< 499 {
+		strings.write_string(&b, "<a/>")
+	}
+	strings.write_string(&b, "<b><c/></b></r>")
+	md := mock_parse(strings.to_string(b))
+	defer mock_doc_destroy(&md)
+
+	sel_b, e0 := css.compile("b")
+	testing.expect_value(t, e0, nil)
+	defer css.destroy(&sel_b)
+	fb, e1 := css.select(&md.doc, tape.ROOT, &sel_b, {no_paths = true})
+	testing.expect_value(t, e1, nil)
+	defer css.destroy_found(&fb)
+	if !testing.expect_value(t, len(fb.matches), 1) {
+		return
+	}
+	from_b := fb.matches[0].value
+
+	sel_c, e2 := css.compile("c")
+	testing.expect_value(t, e2, nil)
+	defer css.destroy(&sel_c)
+
+	tight := MOCK_OPTIONS
+	tight.budget.steps = 100
+	f_tight, e_tight := css.select(&md.doc, from_b, &sel_c, tight)
+	defer css.destroy_found(&f_tight)
+	exc, is_exc := e_tight.(tape.Exceeded)
+	testing.expectf(t, is_exc && exc.kind == .Steps, "expected Steps exceeded in start(), got %v", e_tight)
+
+	// Empty `.Object` element (`v.n == 1`) matches `:empty`, non-empty `.Object` does not.
+	empty_obj_src := transmute([]u8)string("ab")
+	empty_obj_nodes := [?]tape.Node{
+		{lo = 0, n = 5, kind = .Object, role = .Value, spelling = 2},
+		{lo = 0, n = 1, kind = .String, role = .Key},
+		{lo = 0, n = 1, kind = .Object, role = .Value, spelling = 0},
+		{lo = 1, n = 1, kind = .String, role = .Key},
+		{lo = 1, n = 1, kind = .String, role = .Value},
+	}
+	empty_doc := tape.Document{src = empty_obj_src, nodes = empty_obj_nodes[:], format = &MOCK_MARKUP_FMT}
+	sel_empty, e3 := css.compile(":empty")
+	testing.expect_value(t, e3, nil)
+	defer css.destroy(&sel_empty)
+	fe, e4 := css.select(&empty_doc, tape.ROOT, &sel_empty, MOCK_OPTIONS)
+	testing.expect_value(t, e4, nil)
+	defer css.destroy_found(&fe)
+	testing.expect_value(t, len(fe.matches), 1)
+	if len(fe.matches) == 1 {
+		testing.expect_value(t, fe.matches[0].value, tape.Node_Index(2))
+	}
+}

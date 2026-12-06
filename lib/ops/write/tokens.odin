@@ -305,7 +305,7 @@ node_tags :: #force_no_inline proc(t: ^Tree, at: tape.Node_Index, w: ^$W, tag: p
 				tag(w, string(tape.span_bytes(doc, f.lo, f.n))) or_return
 			}
 		case .Tag_Number:
-			if n, ok := tape.fact_number(doc, f); ok {
+			if n, ok := tape.fact_number(doc, f); ok && (n.kind == .Int || n.kind == .Uint) {
 				buf: [24]u8 = ---
 				tag(w, tag_number_text(&buf, n)) or_return
 			}

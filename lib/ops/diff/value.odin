@@ -2,12 +2,11 @@ package diff
 
 import "base:intrinsics"
 import "base:runtime"
-import "stury:lib/base/kernel"
-import "stury:lib/base/spell"
+import "core:strings"
 import "stury:lib/core/tape"
 
-// Semantic value classification, exact equality, and canonical hashing over `tape.Document` nodes (including virtual
-// grouped arrays for XML/HTML `.Group` repeated elements). All traversals use explicit stacks (zero native recursion).
+// Semantic value classification, member/element collection, and iterative exact equality over `tape.Document` nodes
+// (including virtual grouped arrays for XML/HTML `.Group` repeated elements). Zero native recursion throughout.
 
 @(private)
 Class :: enum u8 {
@@ -49,7 +48,7 @@ is_grouped :: #force_inline proc "contextless" (doc: ^tape.Document) -> bool {
 }
 
 // Invariant: `at` is a valid index in `doc.nodes`.
-@(private = "file")
+@(private)
 class_of :: #force_inline proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> Class #no_bounds_check {
 	#partial switch doc.nodes[at].kind {
 	case .False, .True:
@@ -77,42 +76,32 @@ val_class :: #force_inline proc "contextless" (doc: ^tape.Document, v: Val) -> C
 	return class_of(doc, v.node)
 }
 
-// Hashes eight bytes a step, the last step reading the final eight bytes again when `s` is longer than eight, and a
-// shorter `s` as up to three overlapping loads.
-@(private)
-hash_bytes :: proc "contextless" (s: string) -> u64 #no_bounds_check {
-	n := len(s)
-	p := raw_data(s)
-	h := u64(0xcbf29ce484222325) ~ u64(n)
-	if n >= 8 {
-		for i := 0; i + 8 < n; i += 8 {
-			h = (h ~ kernel.load8(p[i:])) * 0x9E3779B97F4A7C15
-			h ~= h >> 32
-		}
-		h = (h ~ kernel.load8(p[n - 8:])) * 0x9E3779B97F4A7C15
-	} else if n >= 4 {
-		w := u64(intrinsics.unaligned_load((^u32le)(p))) | u64(intrinsics.unaligned_load((^u32le)(p[n - 4:]))) << 32
-		h = (h ~ w) * 0x9E3779B97F4A7C15
-	} else if n > 0 {
-		w := u64(p[0]) | u64(p[n >> 1]) << 8 | u64(p[n - 1]) << 16
-		h = (h ~ w) * 0x9E3779B97F4A7C15
-	}
-	return spell.mix64(h)
-}
-
-// Reads the decoded text of scalar node `at` of `doc`, using `buf` when it fits or allocating in `alloc`.
-// Invariant: `at` is a valid index in `doc.nodes`.
-@(private, require_results)
-read_node_text :: #force_inline proc(doc: ^tape.Document, at: tape.Node_Index, buf: []u8, alloc: runtime.Allocator) -> (string, []u8, bool) #no_bounds_check {
-	return read_token_text(doc, doc.nodes[at], buf, alloc)
-}
-
-// Reads the decoded text of token `t` of `doc` (used for table header keys that are not in `doc.nodes`).
+// Reads the decoded text of token `t` of `doc` (used for scalar nodes and tabular header keys).
 // Invariant: `t`'s span lies within `doc.src` (or `doc.ext.held`).
 @(private, require_results)
 read_token_text :: #force_inline proc(doc: ^tape.Document, t: tape.Token, buf: []u8, alloc: runtime.Allocator) -> (text: string, owned: []u8, ok: bool) {
 	s, own, st := tape.decode_text(doc, t, buf, alloc)
 	return s, own, st == .Ok
+}
+
+@(private = "file")
+key_class :: #force_inline proc "contextless" (doc: ^tape.Document, k: tape.Node_Index) -> Class #no_bounds_check {
+	tk := doc.nodes[k].kind
+	if intrinsics.expect(u8(tk) - u8(tape.Kind.String) <= 1, true) {
+		return .String
+	}
+	return class_of(doc, k)
+}
+
+@(private, require_results)
+read_member_key :: #force_inline proc(d: ^Differ, side: int, c: tape.Children, k_node: tape.Node_Index, buf: []u8) -> (string, []u8, Class, bool) #no_bounds_check {
+	doc := d.docs[side]
+	if k_node != tape.NO_NODE {
+		s, owned, ok := read_token_text(doc, doc.nodes[k_node], buf, d.scratch)
+		return s, owned, key_class(doc, k_node), ok
+	}
+	s, owned, ok := read_token_text(doc, tape.cell_key(d.readers[side], c), buf, d.scratch)
+	return s, owned, .String, ok
 }
 
 // Looks up member `name` of object `obj` on `side` (optionally requiring semantic key class `kind`). Under
@@ -204,305 +193,154 @@ member_val_by_kind :: #force_no_inline proc "contextless" (d: ^Differ, side: int
 
 // ---- Scalar exact equality
 
-// Invariant: `a` and `b` are valid indices in `d.docs[0].nodes` and `d.docs[1].nodes`.
+@(private = "file", cold, require_results)
+strings_equal_slow :: #force_no_inline proc(d: ^Differ, ta, tb: tape.Token) -> bool {
+	ba, bb: [256]u8 = ---, ---
+	sa, _, oka := read_token_text(d.docs[0], ta, ba[:], d.scratch)
+	sb, _, okb := read_token_text(d.docs[1], tb, bb[:], d.scratch)
+	return oka && okb && sa == sb
+}
+
+// Invariant: `a` and `b` are valid scalar indices of semantic class `kind` in `d.docs[0].nodes` and `d.docs[1].nodes`.
 @(private, require_results)
-scalars_equal :: proc(d: ^Differ, a, b: tape.Node_Index) -> bool #no_bounds_check {
-	ta, tb := d.docs[0].nodes[a], d.docs[1].nodes[b]
-	ca, cb := class_of(d.docs[0], a), class_of(d.docs[1], b)
-	if ca != cb {
-		return false
-	}
-	#partial switch ca {
+scalars_equal :: proc(d: ^Differ, a, b: tape.Node_Index, kind: Class) -> bool #no_bounds_check {
+	da, db := d.docs[0], d.docs[1]
+	#partial switch kind {
 	case .Null:
 		return true
 	case .Bool:
-		return ta.kind == tb.kind
+		return da.nodes[a].kind == db.nodes[b].kind
 	case .Number:
 		return numbers_equal(d, a, b)
-	case .String, .Bytes:
-		ba, bb: [256]u8 = ---, ---
-		sa, _, oka := read_node_text(d.docs[0], a, ba[:], d.scratch)
-		sb, _, okb := read_node_text(d.docs[1], b, bb[:], d.scratch)
-		return oka && okb && sa == sb
+	case .String:
+		ta, tb := da.nodes[a], db.nodes[b]
+		if intrinsics.expect(((ta.spelling | tb.spelling) & tape.SPELLING_DECODE == 0) && (.Held not_in da.flags) && (.Held not_in db.flags), true) {
+			return ta.n == tb.n && string(da.src[ta.lo:][:ta.n]) == string(db.src[tb.lo:][:tb.n])
+		}
+		return strings_equal_slow(d, ta, tb)
+	case .Bytes:
+		return strings_equal_slow(d, da.nodes[a], db.nodes[b])
 	}
 	return false
 }
 
-// ---- Iterative memoized bottom-up hashing (zero native recursion)
-
-@(private = "file")
-HASH_SEED_OBJ :: u64(0x5A5A5A5A)
-@(private = "file")
-HASH_SEED_ARR :: u64(0xA5A5A5A5)
+// ---- Container member & element collection
 
 @(private)
-Hash_Frame :: struct {
-	c:        tape.Children,
-	group:    []tape.Node_Index,
-	gi:       int,
-	acc:      u64,
-	key_hash: u64,
-	node:     tape.Node_Index, // `tape.NO_NODE` for a virtual XML/HTML `.Group` array
-	is_obj:   bool,
+Object_Member :: struct {
+	name: string,
+	vals: [2]Val,
+	has:  [2]bool,
+	kind: Class,
 }
 
-when size_of(int) == 8 {
-	#assert(size_of(Hash_Frame) == 136)
-}
-
-@(private = "file")
-nonzero_hash :: #force_inline proc "contextless" (h: u64) -> u64 {
-	return h if h != 0 else 1
-}
-
-@(private = "file")
-fold_hash :: #force_inline proc "contextless" (f: ^Hash_Frame, kh, vh: u64) {
-	if f.is_obj {
-		f.acc += spell.mix64(kh ~ vh)
-	} else {
-		f.acc = spell.mix64(f.acc ~ vh)
-	}
-}
-
-// Invariant: `at` is a valid container index in `doc.nodes`.
-@(private = "file")
-is_empty_container :: #force_inline proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> bool #no_bounds_check {
-	return doc.nodes[at].spelling & (tape.MAX_CHILDREN | tape.CONTAINER_PARTIAL) == 0
-}
-
-// Invariant: `at` is a valid index in `d.docs[side].nodes`.
-@(private = "file")
-push_hash :: proc(d: ^Differ, side: int, stack: ^[dynamic]Hash_Frame, at: tape.Node_Index) -> bool #no_bounds_check {
-	doc := d.docs[side]
-	r := d.readers[side]
-	ch, p, err := tape.children(r, at, d.scratch)
-	if err != nil || p != .Found {
-		return false
-	}
-	is_obj := doc.nodes[at].kind == .Object
-	seed := HASH_SEED_OBJ if is_obj else HASH_SEED_ARR
-	_, aerr := append(stack, Hash_Frame{node = at, c = ch, acc = seed, is_obj = is_obj})
-	if aerr != nil {
-		tape.destroy_children(&ch)
-		return false
-	}
-	return true
-}
-
-@(private, require_results)
-hash_val :: proc(d: ^Differ, side: int, v: Val, base_depth := 0) -> u64 {
-	if len(v.group) == 0 {
-		return hash_node(d, side, v.node, base_depth)
-	}
-	if base_depth >= d.opts.max_depth {
-		d.too_deep = true
-		return 1
-	}
-	acc := HASH_SEED_ARR
-	for elem in v.group {
-		vh := hash_node(d, side, elem, base_depth + 1)
-		if d.too_deep || d.scratch_gate.failed {
-			return 1
-		}
-		acc = spell.mix64(acc ~ vh)
-	}
-	return nonzero_hash(spell.mix64(acc ~ u64(len(v.group))))
-}
-
-// Invariant: `at` is a valid container index in `d.docs[side].nodes` and `d.hashes[side]`.
 @(private = "file", cold)
-resolve_hash_deep :: #force_no_inline proc(d: ^Differ, side: int, at: tape.Node_Index, empty_hash: u64) -> u64 #no_bounds_check {
-	if n, p, e := tape.length(d.readers[side], at, d.scratch); e == nil && p == .Found && n == 0 {
-		d.hashes[side][at] = empty_hash
-		return empty_hash
+ensure_typed_seen :: #force_no_inline proc(d: ^Differ, typed_seen: ^^[Class]map[string]int, cls: Class) -> (res: ^map[string]int, err: Error) {
+	if typed_seen^ == nil {
+		t := new([Class]map[string]int, d.scratch) or_return
+		for c in Class {
+			t[c].allocator = d.scratch
+		}
+		typed_seen^ = t
 	}
-	d.too_deep = true
-	return 1
+	return &typed_seen^[cls], nil
 }
 
-// Attempts to resolve `at`'s hash immediately (memoized, scalar, empty container, or `max_depth` limit).
-// Returns `(hash, true)` when resolved or `too_deep` was tripped; `(0, false)` when a container must be pushed.
-// Invariant: `at` is a valid index in `doc.nodes` and `hashes`.
-@(private = "file")
-resolve_hash_node :: #force_inline proc(d: ^Differ, side: int, doc: ^tape.Document, hashes: []u64, at: tape.Node_Index, depth: int) -> (h: u64, done: bool) #no_bounds_check {
-	if h = hashes[at]; h != 0 {
-		return h, true
-	}
-	c := class_of(doc, at)
-	if c != .Array && c != .Object {
-		h = nonzero_hash(hash_scalar(d, doc, at))
-		hashes[at] = h
-		return h, true
-	}
-	empty_hash := nonzero_hash(spell.mix64(HASH_SEED_OBJ if c == .Object else HASH_SEED_ARR))
-	if is_empty_container(doc, at) {
-		hashes[at] = empty_hash
-		return empty_hash, true
-	}
-	if depth >= d.opts.max_depth {
-		return resolve_hash_deep(d, side, at, empty_hash), true
-	}
-	return 0, false
-}
-
-// Invariant: `root` is a valid index in `d.docs[side].nodes` and `d.hashes[side]`; non-reentrant (reuses `d.hash_stack`).
+// Collects distinct members of objects `a` then `b` in text order into `d.scratch` in one pass, keying by semantic
+// `(Class, decoded text)` so e.g. YAML `1` and `"1"` stay distinct while `.Plain` and `.String` match cross-format.
+// Clones only keys decoded into the stack buffer.
 @(private, require_results)
-hash_node :: proc(d: ^Differ, side: int, root: tape.Node_Index, base_depth := 0) -> u64 #no_bounds_check {
-	doc := d.docs[side]
-	hashes := d.hashes[side]
-	if h, done := resolve_hash_node(d, side, doc, hashes, root, base_depth); done {
-		return h
-	}
-	r := d.readers[side]
-
-	stack := &d.hash_stack
-	defer {
-		for &f in stack {
-			if f.node != tape.NO_NODE {
-				tape.destroy_children(&f.c)
-			}
-		}
-		clear(stack)
-	}
-
-	if !push_hash(d, side, stack, root) {
-		return 1
-	}
-
-	grouped := is_grouped(doc)
+collect_object_members :: proc(d: ^Differ, a, b: tape.Node_Index) -> (res: []Object_Member, err: Error) {
+	nodes := [2]tape.Node_Index{a, b}
+	est := max(int(d.docs[0].nodes[a].spelling & tape.MAX_CHILDREN), int(d.docs[1].nodes[b].spelling & tape.MAX_CHILDREN))
+	members := make([dynamic]Object_Member, 0, est, d.scratch) or_return
+	seen := make(map[string]int, est, d.scratch) or_return
+	typed_seen: ^[Class]map[string]int
 	buf: [256]u8 = ---
-	for len(stack) > 0 {
-		f := &stack[len(stack) - 1]
-		k_node, v_node: tape.Node_Index
-		p: tape.Presence
-		count: u64
-		if f.node == tape.NO_NODE {
-			if f.gi < len(f.group) {
-				v_node = f.group[f.gi]
-				f.gi += 1
-				p = .Found
-			} else {
-				p = .Missing
-				count = u64(len(f.group))
-			}
-		} else {
-			dups := tape.Duplicates.First if (f.is_obj && grouped) else tape.Duplicates.Default
-			k_node, v_node, p = tape.next_child(r, &f.c, dups)
-			count = u64(f.c.place)
-		}
-
+	for side in 0 ..< 2 {
+		c, p := tape.children(d.readers[side], nodes[side], d.scratch) or_return
 		if p != .Found {
-			done := nonzero_hash(spell.mix64(f.acc ~ count))
-			if f.node != tape.NO_NODE {
-				hashes[f.node] = done
-				tape.destroy_children(&f.c)
-			}
-			pop(stack)
-			if len(stack) == 0 {
-				return done
-			}
-			parent := &stack[len(stack) - 1]
-			fold_hash(parent, parent.key_hash, done)
 			continue
 		}
-
-		kh := u64(1)
-		if f.is_obj {
-			ks, _, kk, ok := read_member_key(d, side, f.c, k_node, buf[:])
-			mv: Val
-			found := true
-			merr: Error
-			if ok {
-				kh = hash_member_key(kk, ks)
-				if grouped && !f.c.once {
-					mv, found, merr = member_val(d, side, f.node, ks, true, kk)
-				}
+		defer tape.destroy_children(&c)
+		grouped := is_grouped(d.docs[side])
+		dups := tape.Duplicates.First if grouped else tape.Duplicates.Default
+		keep_last := tape.read_dups(d.docs[side].format, .Default) == .Last
+		for {
+			kn, vn, np := tape.next_child(d.readers[side], &c, dups)
+			if np != .Found {
+				break
 			}
-			if ok && grouped && !f.c.once {
-				if merr != nil || !found {
-					return 1
-				}
-				if len(mv.group) > 0 {
-					if base_depth + len(stack) >= d.opts.max_depth {
-						d.too_deep = true
-						return 1
-					}
-					f.key_hash = kh
-					if _, aerr := append(stack, Hash_Frame{node = tape.NO_NODE, group = mv.group, acc = HASH_SEED_ARR}); aerr != nil {
-						return 1
-					}
+			ks, owned, kk, ok := read_member_key(d, side, c, kn, buf[:])
+			if d.scratch_gate.failed {
+				return nil, .Out_Of_Memory
+			}
+			if !ok {
+				continue
+			}
+			val: Val
+			if grouped && !c.once {
+				mv, found := member_val(d, side, nodes[side], ks, true, kk) or_return
+				if !found {
 					continue
 				}
-				v_node = mv.node
+				val = mv
+			} else {
+				val = val_node(vn)
+			}
+			tbl := &seen
+			if intrinsics.expect(kk != .String, false) {
+				tbl = ensure_typed_seen(d, &typed_seen, kk) or_return
+			}
+			if idx, exists := tbl^[ks]; exists {
+				if !members[idx].has[side] || keep_last {
+					members[idx].vals[side] = val
+					members[idx].has[side] = true
+				}
+			} else {
+				// `ks` already slices `owned` (`d.scratch`) or `doc.src`; clone only when decoded into stack `buf`.
+				kept := ks
+				if owned == nil && tape.aliases_buf(ks, buf[:]) {
+					kept = strings.clone(ks, d.scratch) or_return
+				}
+				idx = len(members)
+				m := Object_Member{name = kept, kind = kk}
+				m.vals[side] = val
+				m.has[side] = true
+				append(&members, m) or_return
+				tbl^[kept] = idx
+				if d.scratch_gate.failed {
+					return nil, .Out_Of_Memory
+				}
 			}
 		}
-
-		if vh, done := resolve_hash_node(d, side, doc, hashes, v_node, base_depth + len(stack)); done {
-			if d.too_deep {
-				return 1
-			}
-			fold_hash(f, kh, vh)
-			continue
-		}
-		f.key_hash = kh
-		if !push_hash(d, side, stack, v_node) {
-			return 1
-		}
 	}
-	return hashes[root]
-}
-
-// Invariant: `at` is a valid index in `doc.nodes`.
-@(private = "file")
-hash_scalar :: #force_no_inline proc(d: ^Differ, doc: ^tape.Document, at: tape.Node_Index) -> u64 #no_bounds_check {
-	t := doc.nodes[at]
-	#partial switch t.kind {
-	case .Null:
-		return spell.mix64(1)
-	case .False:
-		return spell.mix64(2)
-	case .True:
-		return spell.mix64(3)
-	case .Number:
-		return hash_number(d, doc, at)
-	case .String, .Plain, .Bytes:
-		buf: [256]u8 = ---
-		s, _, ok := read_node_text(doc, at, buf[:], d.scratch)
-		if !ok {
-			return 1
-		}
-		h := hash_bytes(s)
-		return spell.mix64(h ~ 0x9E3779B97F4A7C15) if t.kind == .Bytes else h
-	}
-	return spell.mix64(1)
-}
-
-@(private = "file")
-key_class :: #force_inline proc "contextless" (doc: ^tape.Document, k: tape.Node_Index) -> Class #no_bounds_check {
-	tk := doc.nodes[k].kind
-	if intrinsics.expect(u8(tk) - u8(tape.Kind.String) <= 1, true) {
-		return .String
-	}
-	return class_of(doc, k)
-}
-
-@(private = "file")
-hash_member_key :: #force_inline proc "contextless" (kind: Class, ks: string) -> u64 {
-	h := hash_bytes(ks)
-	if intrinsics.expect(kind == .String, true) {
-		return h
-	}
-	return spell.mix64(h ~ (u64(kind) * 0x9E3779B97F4A7C15 + 0x517CC1B727220A95))
+	return members[:], nil
 }
 
 @(private, require_results)
-read_member_key :: #force_inline proc(d: ^Differ, side: int, c: tape.Children, k_node: tape.Node_Index, buf: []u8) -> (string, []u8, Class, bool) {
-	if k_node != tape.NO_NODE {
-		s, owned, ok := read_node_text(d.docs[side], k_node, buf, d.scratch)
-		return s, owned, key_class(d.docs[side], k_node), ok
+val_elements :: proc(d: ^Differ, side: int, v: Val) -> (res: []tape.Node_Index, err: Error) {
+	if len(v.group) > 0 {
+		return v.group, nil
 	}
-	s, owned, ok := read_token_text(d.docs[side], tape.cell_key(d.readers[side], c), buf, d.scratch)
-	return s, owned, .String, ok
+	n, lp := tape.length(d.readers[side], v.node, d.scratch) or_return
+	if lp == .Found && n == 0 {
+		return nil, nil
+	}
+	items := make([dynamic]tape.Node_Index, 0, max(n, 0), d.scratch) or_return
+	c, p := tape.children(d.readers[side], v.node, d.scratch) or_return
+	if p != .Found {
+		return nil, nil
+	}
+	defer tape.destroy_children(&c)
+	for {
+		_, elem, np := tape.next_child(d.readers[side], &c)
+		if np != .Found {
+			break
+		}
+		append(&items, elem) or_return
+	}
+	return items[:], nil
 }
 
 // ---- Iterative deep equality (zero native recursion)
@@ -566,13 +404,17 @@ open_eq :: proc(d: ^Differ, stack: ^[dynamic]Eq_Frame, x, y: Val, depth: int) ->
 		}
 		f.ca, f.has_ca = ch_a, true
 	}
-	if !is_obj && len(y.group) == 0 {
+	if len(y.group) == 0 && (!is_obj || (f.ca.fast != .Slow && !is_grouped(d.docs[0]) && !is_grouped(d.docs[1]))) {
 		ch_b, p2, e2 := tape.children(d.readers[1], y.node, d.scratch)
 		if e2 != nil || p2 != .Found {
 			destroy_eq_frame(&f)
 			return false, false
 		}
-		f.cb, f.has_cb = ch_b, true
+		if !is_obj || ch_b.fast != .Slow {
+			f.cb, f.has_cb = ch_b, true
+		} else {
+			tape.destroy_children(&ch_b)
+		}
 	}
 	if _, aerr := append(stack, f); aerr != nil {
 		destroy_eq_frame(&f)
@@ -609,6 +451,21 @@ next_eq_elem :: #force_inline proc(r: tape.Reader, g: []tape.Node_Index, gi: ^in
 	return tape.NO_NODE, .Missing
 }
 
+@(private = "file")
+same_plain_key :: #force_inline proc "contextless" (da: ^tape.Document, ka: tape.Node_Index, db: ^tape.Document, kb: tape.Node_Index) -> bool #no_bounds_check {
+	if (.Held in da.flags) || (.Held in db.flags) {
+		return false
+	}
+	ta, tb := da.nodes[ka], db.nodes[kb]
+	if ta.n != tb.n || u8(ta.kind) - u8(tape.Kind.String) > 1 || u8(tb.kind) - u8(tape.Kind.String) > 1 {
+		return false
+	}
+	if (ta.spelling | tb.spelling) & tape.SPELLING_DECODE != 0 {
+		return false
+	}
+	return string(da.src[ta.lo:][:ta.n]) == string(db.src[tb.lo:][:tb.n])
+}
+
 // Invariant: `a` and `b` hold valid nodes in `d.docs[0]` and `d.docs[1]`; non-reentrant (reuses `d.eq_stack`).
 @(private, require_results)
 vals_equal_exact :: proc(d: ^Differ, a, b: Val, base_depth := 0) -> bool #no_bounds_check {
@@ -620,9 +477,13 @@ vals_equal_exact :: proc(d: ^Differ, a, b: Val, base_depth := 0) -> bool #no_bou
 		return false
 	}
 	if ca != .Array && ca != .Object {
-		return scalars_equal(d, a.node, b.node)
+		return scalars_equal(d, a.node, b.node, ca)
 	}
+	return vals_equal_containers(d, a, b, base_depth)
+}
 
+@(private = "file", require_results)
+vals_equal_containers :: #force_no_inline proc(d: ^Differ, a, b: Val, base_depth: int) -> bool #no_bounds_check {
 	stack := &d.eq_stack
 	defer {
 		for &f in stack {
@@ -661,22 +522,33 @@ vals_equal_exact :: proc(d: ^Differ, a, b: Val, base_depth := 0) -> bool #no_bou
 				pop(stack)
 				continue
 			}
-			ks, _, kk, ok := read_member_key(d, 0, f.ca, kn, buf[:])
-			matched := ok
-			if matched {
-				if grouped0 && !f.ca.once {
-					mva, found_a, erra := member_val(d, 0, f.a, ks, true, kk)
-					va, matched = mva, erra == nil && found_a
+			if f.has_cb {
+				kn_b, y, py := tape.next_child(d.readers[1], &f.cb)
+				if intrinsics.expect(py == .Found && same_plain_key(d.docs[0], kn, d.docs[1], kn_b), true) {
+					va, vb = val_node(x), val_node(y)
 				} else {
-					va = val_node(x)
+					tape.destroy_children(&f.cb)
+					f.has_cb = false
 				}
 			}
-			if matched {
-				mvb, found_b, errb := member_val(d, 1, f.b, ks, true, kk)
-				vb, matched = mvb, errb == nil && found_b
-			}
-			if !matched {
-				return false
+			if !f.has_cb {
+				ks, _, kk, ok := read_member_key(d, 0, f.ca, kn, buf[:])
+				matched := ok
+				if matched {
+					if grouped0 && !f.ca.once {
+						mva, found_a, erra := member_val(d, 0, f.a, ks, true, kk)
+						va, matched = mva, erra == nil && found_a
+					} else {
+						va = val_node(x)
+					}
+				}
+				if matched {
+					mvb, found_b, errb := member_val(d, 1, f.b, ks, true, kk)
+					vb, matched = mvb, errb == nil && found_b
+				}
+				if !matched {
+					return false
+				}
 			}
 		}
 
@@ -685,7 +557,7 @@ vals_equal_exact :: proc(d: ^Differ, a, b: Val, base_depth := 0) -> bool #no_bou
 			return false
 		}
 		if c1 != .Array && c1 != .Object {
-			if !scalars_equal(d, va.node, vb.node) {
+			if !scalars_equal(d, va.node, vb.node, c1) {
 				return false
 			}
 			continue

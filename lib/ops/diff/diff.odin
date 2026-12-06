@@ -1,6 +1,5 @@
 package diff
 
-import "base:intrinsics"
 import "base:runtime"
 import "core:mem"
 import "core:slice"
@@ -95,7 +94,7 @@ destroy_result :: proc(r: ^Result) {
 
 // Wraps `Differ.scratch_arena` so OOM anywhere inside non-error-returning hot paths (`hash_node`, `vals_equal_exact`,
 // `scalars_equal`, map inserts) latches `failed` without adding error branches to the hot loops.
-@(private)
+@(private = "file")
 Scratch_Gate :: struct {
 	inner:  runtime.Allocator,
 	failed: bool,
@@ -168,14 +167,6 @@ Walk_Task :: struct {
 
 when size_of(int) == 8 {
 	#assert(size_of(Walk_Task) == 104)
-}
-
-@(private)
-Object_Member :: struct {
-	name: string,
-	vals: [2]Val,
-	has:  [2]bool,
-	kind: Class,
 }
 
 // Reports whether `doc` is cut or holds only a partial subset of its values (matching `lib/ops/css`).
@@ -474,90 +465,6 @@ clone_steps :: proc(steps: []tape.Step, alloc: runtime.Allocator) -> (out: []tap
 	return out, nil
 }
 
-@(private = "file", cold)
-ensure_typed_seen :: #force_no_inline proc(d: ^Differ, typed_seen: ^^[Class]map[string]int, cls: Class) -> (res: ^map[string]int, err: Error) {
-	if typed_seen^ == nil {
-		t := new([Class]map[string]int, d.scratch) or_return
-		for c in Class {
-			t[c].allocator = d.scratch
-		}
-		typed_seen^ = t
-	}
-	return &typed_seen^[cls], nil
-}
-
-// Collects distinct members of objects `a` then `b` in text order into `d.scratch` in one pass, keying by semantic
-// `(Class, decoded text)` so e.g. YAML `1` and `"1"` stay distinct while `.Plain` and `.String` match cross-format.
-// Clones only keys decoded into the stack buffer.
-@(private, require_results)
-collect_object_members :: proc(d: ^Differ, a, b: tape.Node_Index) -> (res: []Object_Member, err: Error) {
-	nodes := [2]tape.Node_Index{a, b}
-	est := max(int(d.docs[0].nodes[a].spelling & tape.MAX_CHILDREN), int(d.docs[1].nodes[b].spelling & tape.MAX_CHILDREN))
-	members := make([dynamic]Object_Member, 0, est, d.scratch) or_return
-	seen := make(map[string]int, est, d.scratch) or_return
-	typed_seen: ^[Class]map[string]int
-	buf: [256]u8 = ---
-	for side in 0 ..< 2 {
-		c, p := tape.children(d.readers[side], nodes[side], d.scratch) or_return
-		if p != .Found {
-			continue
-		}
-		defer tape.destroy_children(&c)
-		grouped := is_grouped(d.docs[side])
-		dups := tape.Duplicates.First if grouped else tape.Duplicates.Default
-		keep_last := tape.read_dups(d.docs[side].format, .Default) == .Last
-		for {
-			kn, vn, np := tape.next_child(d.readers[side], &c, dups)
-			if np != .Found {
-				break
-			}
-			ks, owned, kk, ok := read_member_key(d, side, c, kn, buf[:])
-			if d.scratch_gate.failed {
-				return nil, .Out_Of_Memory
-			}
-			if !ok {
-				continue
-			}
-			val: Val
-			if grouped && !c.once {
-				mv, found := member_val(d, side, nodes[side], ks, true, kk) or_return
-				if !found {
-					continue
-				}
-				val = mv
-			} else {
-				val = val_node(vn)
-			}
-			tbl := &seen
-			if intrinsics.expect(kk != .String, false) {
-				tbl = ensure_typed_seen(d, &typed_seen, kk) or_return
-			}
-			if idx, exists := tbl^[ks]; exists {
-				if !members[idx].has[side] || keep_last {
-					members[idx].vals[side] = val
-					members[idx].has[side] = true
-				}
-			} else {
-				// `ks` already slices `owned` (`d.scratch`) or `doc.src`; clone only when decoded into stack `buf`.
-				kept := ks
-				if owned == nil && tape.aliases_buf(ks, buf[:]) {
-					kept = strings.clone(ks, d.scratch) or_return
-				}
-				idx = len(members)
-				m := Object_Member{name = kept, kind = kk}
-				m.vals[side] = val
-				m.has[side] = true
-				append(&members, m) or_return
-				tbl^[kept] = idx
-				if d.scratch_gate.failed {
-					return nil, .Out_Of_Memory
-				}
-			}
-		}
-	}
-	return members[:], nil
-}
-
 @(private = "file", require_results)
 push_object_tasks :: proc(d: ^Differ, stack: ^[dynamic]Walk_Task, a, b: tape.Node_Index, depth: int) -> Error {
 	members := collect_object_members(d, a, b) or_return
@@ -575,31 +482,6 @@ push_object_tasks :: proc(d: ^Differ, stack: ^[dynamic]Walk_Task, a, b: tape.Nod
 		}) or_return
 	}
 	return nil
-}
-
-@(private, require_results)
-val_elements :: proc(d: ^Differ, side: int, v: Val) -> (res: []tape.Node_Index, err: Error) {
-	if len(v.group) > 0 {
-		return v.group, nil
-	}
-	n, lp := tape.length(d.readers[side], v.node, d.scratch) or_return
-	if lp == .Found && n == 0 {
-		return nil, nil
-	}
-	items := make([dynamic]tape.Node_Index, 0, max(n, 0), d.scratch) or_return
-	c, p := tape.children(d.readers[side], v.node, d.scratch) or_return
-	if p != .Found {
-		return nil, nil
-	}
-	defer tape.destroy_children(&c)
-	for {
-		_, elem, np := tape.next_child(d.readers[side], &c)
-		if np != .Found {
-			break
-		}
-		append(&items, elem) or_return
-	}
-	return items[:], nil
 }
 
 @(private = "file", require_results)
@@ -627,15 +509,33 @@ push_array_tasks :: proc(d: ^Differ, stack: ^[dynamic]Walk_Task, a, b: Val, dept
 	case keyed, d.opts.arrays == .Set:
 		pairs: [dynamic]Index_Pair
 		pairs.allocator = d.scratch
-		collect_matched(d, xs, ys, rule.member if keyed else "", depth, &pairs) or_return
+		ok := collect_matched(d, xs, ys, rule.member if keyed else "", depth, &pairs) or_return
 		if d.too_deep {
+			return nil
+		}
+		if !ok {
+			emit(d, {op = .Changed, old_node = val_first_node(a), new_node = val_first_node(b)}) or_return
+			d.truncated = true
 			return nil
 		}
 		#reverse for pr in pairs {
 			push_elem_pair(stack, xs, ys, pr.i, pr.j, depth) or_return
 		}
 	case d.opts.arrays == .Position:
+		h0, h1 := d.hashes[0], d.hashes[1]
 		for i := max(len(xs), len(ys)) - 1; i >= 0; i -= 1 {
+			if i < len(xs) && i < len(ys) {
+				x, y := xs[i], ys[i]
+				if ha := h0[x]; ha != 0 && ha == h1[y] && vals_equal_exact(d, val_node(x), val_node(y), depth + 1) && (d.active_facts == {} || quiet(d, val_node(x), val_node(y))) {
+					continue
+				}
+				if d.scratch_gate.failed {
+					return .Out_Of_Memory
+				}
+				if d.too_deep {
+					return nil
+				}
+			}
 			push_elem_pair(stack, xs, ys, i if i < len(xs) else -1, i if i < len(ys) else -1, depth) or_return
 		}
 	case:

@@ -1056,3 +1056,216 @@ diff_sequence_work_bounds_common_end_trimming :: proc(t: ^testing.T) {
 		testing.expect(t, r.changes[1].op == .Changed && format_path(r.changes[1].path) == ".trim")
 	}
 }
+
+@(test)
+diff_position_facts_nan_and_reordered_attrs :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+	defer free_all(context.temp_allocator)
+
+	// 1. `.Position` skip-equal must still report fact diffs on equal elements, NaN != NaN, and trailing adds/removes.
+	{
+		da, db: Doc_Store
+		defer doc_store_destroy(&da)
+		defer doc_store_destroy(&db)
+
+		ra := doc_open(&da, .Array)
+		v0a := doc_num(&da, "10")
+		doc_fact(&da, v0a, .Comment, "/* c1 */", lead = 2, tail = 2)
+		doc_num(&da, "20")
+		doc_num(&da, "NaN")
+		doc_num(&da, "40")
+		doc_close(&da, ra, 4, .Array)
+		doc_finalize(&da)
+
+		rb := doc_open(&db, .Array)
+		v0b := doc_num(&db, "10")
+		doc_fact(&db, v0b, .Comment, "/* c2 */", lead = 2, tail = 2)
+		doc_num(&db, "20")
+		doc_num(&db, "NaN")
+		doc_close(&db, rb, 3, .Array)
+		doc_finalize(&db)
+
+		r, err := diff.diff_documents(&da.doc, &db.doc, {arrays = .Position, facts = true}, alloc)
+		defer diff.destroy_result(&r)
+		testing.expect(t, err == nil && !r.truncated && !r.too_deep)
+		testing.expect_value(t, len(r.changes), 3)
+		if len(r.changes) == 3 {
+			testing.expect(t, r.changes[0].op == .Fact && format_path(r.changes[0].path) == "[0]")
+			testing.expect(t, r.changes[1].op == .Changed && format_path(r.changes[1].path) == "[2]")
+			testing.expect(t, r.changes[2].op == .Removed && format_path(r.changes[2].path) == "[3]")
+		}
+	}
+
+	// 2. Attributes: identical in order (fast path), identical reordered (fallback -> 0 changes), and escaped values.
+	{
+		mk_attrs :: proc(attrs: [][2]string, escaped: bool) -> Doc_Store {
+			ds: Doc_Store
+			r := doc_open(&ds, .Object)
+			doc_str(&ds, .Key, "x")
+			v := doc_num(&ds, "1")
+			for kv in attrs {
+				lo := u64(len(ds.src))
+				append(&ds.src, kv[0])
+				append(&ds.src, `="`)
+				append(&ds.src, kv[1])
+				append(&ds.src, `"`)
+				marks := tape.Fact_Marks{.Decodes} if escaped else tape.Fact_Marks{}
+				f, ok := tape.attribute_fact(v, lo, u32(len(kv[0])), u64(len(ds.src)), marks)
+				assert(ok)
+				append(&ds.facts, f)
+				ds.present += {.Attribute}
+			}
+			doc_close(&ds, r, 1, .Object)
+			doc_finalize(&ds)
+			return ds
+		}
+
+		a := mk_attrs({{"a", "1"}, {"b", "2"}}, false)
+		b_same := mk_attrs({{"a", "1"}, {"b", "2"}}, false)
+		b_reord := mk_attrs({{"b", "2"}, {"a", "1"}}, false)
+		b_diff := mk_attrs({{"a", "1"}, {"b", "9"}}, false)
+		c_esc1 := mk_attrs({{"k", `x\ny`}}, true)
+		c_esc2 := mk_attrs({{"k", `x\ny`}}, true)
+		c_esc3 := mk_attrs({{"k", `x\ty`}}, true)
+		defer doc_store_destroy(&a)
+		defer doc_store_destroy(&b_same)
+		defer doc_store_destroy(&b_reord)
+		defer doc_store_destroy(&b_diff)
+		defer doc_store_destroy(&c_esc1)
+		defer doc_store_destroy(&c_esc2)
+		defer doc_store_destroy(&c_esc3)
+
+		r1, e1 := diff.diff_documents(&a.doc, &b_same.doc, {attributes = true}, alloc)
+		defer diff.destroy_result(&r1)
+		testing.expect(t, e1 == nil && len(r1.changes) == 0)
+
+		r2, e2 := diff.diff_documents(&a.doc, &b_reord.doc, {attributes = true}, alloc)
+		defer diff.destroy_result(&r2)
+		testing.expect(t, e2 == nil && len(r2.changes) == 0)
+
+		r3, e3 := diff.diff_documents(&a.doc, &b_diff.doc, {attributes = true}, alloc)
+		defer diff.destroy_result(&r3)
+		testing.expect(t, e3 == nil && len(r3.changes) == 1 && r3.changes[0].fact_kind == .Attribute)
+
+		r4, e4 := diff.diff_documents(&c_esc1.doc, &c_esc2.doc, {attributes = true}, alloc)
+		defer diff.destroy_result(&r4)
+		testing.expect(t, e4 == nil && len(r4.changes) == 0)
+
+		r5, e5 := diff.diff_documents(&c_esc1.doc, &c_esc3.doc, {attributes = true}, alloc)
+		defer diff.destroy_result(&r5)
+		testing.expect(t, e5 == nil && len(r5.changes) == 1 && r5.changes[0].fact_kind == .Attribute)
+	}
+
+	// 3. Plain decimal float hashing (NUMBER_POINT / NUMBER_EXP) agrees with equality in `.Set` and `.Sequence`.
+	{
+		da, db: Doc_Store
+		defer doc_store_destroy(&da)
+		defer doc_store_destroy(&db)
+
+		ra := doc_open(&da, .Array)
+		doc_num(&da, "12.34", tape.NUMBER_POINT)
+		doc_num(&da, "1.5e2", tape.NUMBER_EXP)
+		doc_num(&da, "100.0", tape.NUMBER_POINT)
+		doc_close(&da, ra, 3, .Array)
+		doc_finalize(&da)
+
+		rb := doc_open(&db, .Array)
+		doc_num(&db, "100", 0)
+		doc_num(&db, "12.340", tape.NUMBER_POINT)
+		doc_num(&db, "150", 0)
+		doc_close(&db, rb, 3, .Array)
+		doc_finalize(&db)
+
+		r_set, e_set := diff.diff_documents(&da.doc, &db.doc, {arrays = .Set}, alloc)
+		defer diff.destroy_result(&r_set)
+		testing.expect(t, e_set == nil && len(r_set.changes) == 0)
+	}
+
+	// 4. Empty vs non-empty arrays in `.Set` and keyed modes, plus `nil_allocator` and `Short_Alloc` guards.
+	{
+		ea, _ := parse_mock_json(`[]`)
+		eb, _ := parse_mock_json(`[{"id":1},{"id":2}]`)
+		defer doc_store_destroy(&ea)
+		defer doc_store_destroy(&eb)
+
+		rules := []diff.Key_Rule{{member = "id"}}
+		r_add, e_add := diff.diff_documents(&ea.doc, &eb.doc, {keys = rules}, alloc)
+		defer diff.destroy_result(&r_add)
+		testing.expect(t, e_add == nil && len(r_add.changes) == 2 && r_add.changes[0].op == .Added)
+
+		r_rem, e_rem := diff.diff_documents(&eb.doc, &ea.doc, {arrays = .Set}, alloc)
+		defer diff.destroy_result(&r_rem)
+		testing.expect(t, e_rem == nil && len(r_rem.changes) == 2 && r_rem.changes[0].op == .Removed)
+
+		// `nil_allocator` fails cleanly with `.Out_Of_Memory`.
+		r_nil, e_nil := diff.diff_documents(&ea.doc, &eb.doc, {}, mem.nil_allocator())
+		testing.expect(t, e_nil == .Out_Of_Memory && r_nil.arena == nil)
+
+		p_nil, ep_nil := diff.diff_to_patch(&ea.doc, &eb.doc, {}, mem.nil_allocator())
+		testing.expect(t, ep_nil == .Out_Of_Memory && p_nil.arena == nil)
+
+		// `Short_Alloc` returning `(nil, nil)` on allocation 0 fails cleanly with zero leaks.
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, alloc)
+		defer mem.tracking_allocator_destroy(&track)
+		sa := Short_Alloc{backing = mem.tracking_allocator(&track), short_at = 0}
+		r_sh, e_sh := diff.diff_documents(&ea.doc, &eb.doc, {}, short_allocator(&sa))
+		testing.expect(t, e_sh == .Out_Of_Memory && r_sh.arena == nil)
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+	}
+}
+
+@(test)
+diff_set_collision_work_bound :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	// Burn nearly all of `MAX_WORK` in `"burn"` (same pattern as sequence work test), then diff `"nans"`
+	// (200 NaNs in `.Set` mode, which collide on one hash bucket and probe ~20,000 chain entries).
+	BURN_N :: 8200
+	NAN_N :: 200
+	build_doc :: proc(variant: bool) -> Doc_Store {
+		ds: Doc_Store
+		nbuf: [24]u8 = ---
+		root := doc_open(&ds, .Object)
+
+		doc_str(&ds, .Key, "burn")
+		b_arr := doc_open(&ds, .Array)
+		base := 100_000 if variant else 0
+		for i in 0 ..< BURN_N {
+			doc_num(&ds, fmt.bprintf(nbuf[:], "%d", base + i))
+		}
+		doc_close(&ds, b_arr, BURN_N, .Array)
+
+		doc_str(&ds, .Key, "nans")
+		n_arr := doc_open(&ds, .Array)
+		for _ in 0 ..< NAN_N {
+			doc_num(&ds, "NaN")
+		}
+		doc_close(&ds, n_arr, NAN_N, .Array)
+
+		doc_close(&ds, root, 2, .Object)
+		doc_finalize(&ds)
+		return ds
+	}
+
+	da := build_doc(false)
+	db := build_doc(true)
+	defer doc_store_destroy(&da)
+	defer doc_store_destroy(&db)
+
+	// Use a key rule on `"nans"` (unkeyed fallback) or `.Set`? Use `arrays = .Sequence` for `"burn"` and a
+	// keyed rule on `"nans"` so `"burn"` runs Myers (exhausting `d.work`) and `"nans"` enters `collect_matched`.
+	rules := []diff.Key_Rule{{at = {tape.Name("nans")}, member = "id"}}
+	r, err := diff.diff_documents(&da.doc, &db.doc, {max_edits = 16380, keys = rules}, alloc)
+	defer diff.destroy_result(&r)
+	defer free_all(context.temp_allocator)
+	testing.expect(t, err == nil && r.truncated)
+	testing.expect_value(t, len(r.changes), 2)
+	if len(r.changes) == 2 {
+		testing.expect(t, r.changes[0].op == .Changed && format_path(r.changes[0].path) == ".burn")
+		testing.expect(t, r.changes[1].op == .Changed && format_path(r.changes[1].path) == ".nans")
+	}
+}

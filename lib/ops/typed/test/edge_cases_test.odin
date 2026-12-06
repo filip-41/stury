@@ -625,3 +625,152 @@ tag_parse_trims_flag_whitespace_and_refuses_unknown :: proc(t: ^testing.T) {
 	_, ok3 := typed.tag_parse(`stury:"name, bogus"`, "json")
 	testing.expect(t, !ok3)
 }
+
+// Regression test: switching union arms inside a pre-existing target pointer must clear `SEEN_TARGET` so a
+// subsequent `.Last` duplicate key resets to zeroes instead of restoring bytes from the previous union arm.
+@(test)
+ptr_union_arm_switch_repeat_does_not_restore_old_arm :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	Inner :: struct {
+		a: i64 `json:"a"`,
+		b: i64 `json:"b"`,
+	}
+	Outer :: struct {
+		inner: Inner `json:"inner"`,
+	}
+	U :: union {
+		i64,
+		Outer,
+	}
+
+	u := new(U)
+	defer free(u)
+	u^ = i64(0x1234_5678_9ABC_DEF0)
+
+	p: ^U = u
+	src := `{"inner":{"a":1},"inner":{"b":2}}`
+	err := mock_json_unmarshal(transmute([]u8)src, &p)
+	testing.expectf(t, err == nil, "unmarshal failed: %v", err)
+	got, ok := p^.(Outer)
+	testing.expectf(t, ok, "expected Outer arm, got %v", p^)
+	testing.expect_value(t, got.inner.a, i64(0))
+	testing.expect_value(t, got.inner.b, i64(2))
+}
+
+// Regression test: `bit_set` with non-platform endianness underlying integer must be refused at `plan_make`.
+@(test)
+bit_set_non_platform_endian_refused :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	when ODIN_ENDIAN == .Little {
+		Bad_Bits :: bit_set[0 ..= 7; u32be]
+	} else {
+		Bad_Bits :: bit_set[0 ..= 7; u32le]
+	}
+	p, err := typed.plan_make(Bad_Bits, "json")
+	if err == nil {
+		typed.plan_destroy(&p)
+	}
+	testing.expectf(t, err != nil, "expected non-platform bit_set underlying integer to be refused")
+}
+
+// Regression test: `map[string]struct{}` (zero-sized map value) unmarshal and marshal.
+@(test)
+map_zero_sized_value_roundtrip :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	m: map[string]struct {}
+	defer {
+		for k in m {
+			delete(k)
+		}
+		delete(m)
+	}
+	src := `{"alpha":{},"beta":{}}`
+	err := mock_json_unmarshal(transmute([]u8)src, &m)
+	testing.expectf(t, err == nil, "map[string]struct{} unmarshal failed: %v", err)
+	testing.expect_value(t, len(m), 2)
+	testing.expect(t, "alpha" in m && "beta" in m)
+}
+
+// Regression test: `emit_doc_subtree` must run iteratively on deep documents (zero native recursion),
+// stop propagating when `.Rest` is returned, and never underflow `Raw` spans on `.Skip`.
+@(test)
+emit_doc_subtree_iterative_and_skip_rest :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Deeply nested array (2500 levels) into recursive union without blowing native stack.
+	Rec_Arr :: union {
+		i64,
+		[]Rec_Arr,
+	}
+	DEPTH :: 2500
+	nodes := make([]tape.Node, DEPTH + 1)
+	defer delete(nodes)
+	for i in 0 ..< DEPTH {
+		nodes[i] = {lo = u64(i), n = u32(DEPTH + 1 - i), kind = .Array, role = .Value, spelling = 1}
+	}
+	src_bytes := make([]u8, DEPTH + 1)
+	defer delete(src_bytes)
+	for i in 0 ..< DEPTH {
+		src_bytes[i] = '['
+	}
+	src_bytes[DEPTH] = '7'
+	nodes[DEPTH] = {lo = u64(DEPTH), n = 1, kind = .Number, role = .Value}
+
+	doc := new(tape.Document)
+	defer free(doc)
+	doc^ = {src = src_bytes, nodes = nodes}
+
+	@(static) g_doc: ^tape.Document
+	g_doc = doc
+	defer g_doc = nil
+	walk_emit :: proc "contextless" (src: []u8, _: tape.Options, h: ^typed.Text_Reader, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
+		context = ctx^
+		act: hook.Action
+		emit_err: tape.Error
+		typed.emit_doc_subtree(g_doc, tape.ROOT, h, regs, &act, mock_number, a, &emit_err)
+		return u64(len(src)), emit_err, false
+	}
+	arena: virtual.Arena
+	testing.expect(t, virtual.arena_init_growing(&arena) == nil)
+	defer virtual.arena_destroy(&arena)
+	root_val: Rec_Arr
+	err := typed.read(doc.src, &root_val, Rec_Arr, &MOCK_JSON_FMT, "json", {}, {}, virtual.arena_allocator(&arena), typed.Text_Reader, walk_emit)
+	testing.expectf(t, err == nil, "deep emit_doc_subtree failed: %v", err)
+	cur := root_val
+	for _ in 0 ..< DEPTH {
+		arr, ok := cur.([]Rec_Arr)
+		testing.expect(t, ok && len(arr) == 1)
+		cur = arr[0]
+	}
+	leaf, lok := cur.(i64)
+	testing.expect(t, lok && leaf == 7)
+
+	// 2. `.Skip` on `.Raw` container with non-zero `lo` must not underflow `hi - lo`.
+	raw_src := transmute([]u8)string(`{"r":{"a":1}}`)
+	raw_nodes := []tape.Node{
+		{lo = 0, n = 5, kind = .Object, role = .Value, spelling = 1},
+		{lo = 2, n = 1, kind = .String, role = .Key},
+		{lo = 5, n = 3, kind = .Object, role = .Value, spelling = 1},
+		{lo = 7, n = 1, kind = .String, role = .Key},
+		{lo = 10, n = 1, kind = .Number, role = .Value},
+	}
+	doc^ = {src = raw_src, nodes = raw_nodes}
+	Raw_Wrap :: struct { r: typed.Raw `json:"r"` }
+	rw: Raw_Wrap
+	rerr := typed.read(doc.src, &rw, Raw_Wrap, &MOCK_JSON_FMT, "json", {}, {borrow_strings = true}, context.allocator, typed.Text_Reader, walk_emit)
+	testing.expectf(t, rerr == nil, "emit_doc_subtree Raw skip failed: %v", rerr)
+
+	// 3. `.Rest` on container refusal stops walking siblings cleanly and reports the refusal.
+	bad_nodes := []tape.Node{
+		{lo = 0, n = 3, kind = .Array, role = .Value, spelling = 2},
+		{lo = 1, n = 1, kind = .Object, role = .Value, spelling = 0},
+		{lo = 4, n = 1, kind = .Number, role = .Value},
+	}
+	doc^ = {src = transmute([]u8)string(`[{} , 1]`), nodes = bad_nodes}
+	nums: []i64
+	defer delete(nums)
+	berr := typed.read(doc.src, &nums, []i64, &MOCK_JSON_FMT, "json", {}, {}, context.allocator, typed.Text_Reader, walk_emit)
+	bf, bok := berr.(tape.Fault)
+	testing.expectf(t, bok && typed.Typed_Refusal(bf.detail) == .Expected_Integer, "expected refusal, got %v", berr)
+}

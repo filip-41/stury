@@ -51,10 +51,11 @@ token_tape_start :: proc(t: ^Token_Tape, framed: bool, max_depth: int, allocator
 	t.open, t.open_held = &t.open_inline[0], OPEN_INLINE
 	sequence_start(&t.seq, framed, max_depth, allocator)
 	if framed {
-		if _, err := append(&t.nodes, tape.Node{kind = .Array, role = .Value}); err != nil {
+		if err := docbuf.grow_for(&t.nodes, 1); err != nil {
 			token_tape_drop(t)
 			return err
 		}
+		append(&t.nodes, tape.Node{kind = .Array, role = .Value})
 		t.open[0] = Open_Container{at = 0}
 		t.open_depth = 1
 	}
@@ -124,19 +125,43 @@ TOKEN_KIND := [Token_Kind]tape.Kind {
 // decimal digits. A kind with no span, or a tag number that is no integer, is refused with `Bad_Option{"fact"}`.
 @(require_results)
 token_tape_fact :: proc(t: ^Token_Tape, kind: tape.Fact_Kind, text: string) -> Error {
-	f := tape.Fact{lo = u64(len(t.texts)), node = tape.Node_Index(len(t.nodes)), n = u32(len(text)), kind = kind}
-	#partial switch kind {
+	if kind > max(tape.Fact_Kind) {
+		return tape.Bad_Option{"fact"}
+	}
+	when size_of(int) > size_of(u32) {
+		if len(t.nodes) >= int(tape.NO_NODE) - 1 || len(text) > int(max(u32)) {
+			return .Out_Of_Memory
+		}
+	}
+	texts_len := len(t.texts)
+	if len(text) > max(int) - texts_len {
+		return .Out_Of_Memory
+	}
+	f := tape.Fact{lo = u64(texts_len), node = tape.Node_Index(len(t.nodes)), n = u32(len(text)), kind = kind}
+	switch kind {
 	case .Style, .Name, .Namespace, .Content, .Absent, .Attribute:
 		return tape.Bad_Option{"fact"}
 	case .Tag_Number:
 		num, ok := spell.number_strict(transmute([]u8)text, 0, u64(len(text)))
-		if !ok || num.kind != .Int && num.kind != .Uint {
+		if !ok || (num.kind != .Int && num.kind != .Uint) {
 			return tape.Bad_Option{"fact"}
 		}
 		f.value_at, f.marks = tape.tag_number_marks(num)
+	case .Comment, .Comment_Inline, .Comment_Foot, .Tag, .Anchor, .Alias, .Instruction, .Instruction_Foot, .Doctype, .Directive:
 	}
-	append(&t.texts, text) or_return
-	append(&t.facts, f) or_return
+	if len(text) > 0 {
+		if cap(t.texts) - texts_len < len(text) {
+			docbuf.grow_for(&t.texts, len(text)) or_return
+		}
+		append(&t.texts, text)
+	}
+	if len(t.facts) == cap(t.facts) {
+		if err := docbuf.grow_for(&t.facts, 1); err != nil {
+			(^runtime.Raw_Dynamic_Array)(&t.texts).len = texts_len
+			return err
+		}
+	}
+	append(&t.facts, f)
 	t.present += {kind}
 	return nil
 }
@@ -166,14 +191,18 @@ token_tape_push :: #force_inline proc(t: ^Token_Tape, kind: Token_Kind, text: st
 			return .Out_Of_Memory
 		}
 		node.n = u32(len(text))
-		if cap(t.texts) - texts_len < len(text) {
+		if intrinsics.expect(cap(t.texts) - texts_len < len(text), false) {
 			docbuf.grow_for(&t.texts, len(text)) or_return
 		}
-		intrinsics.mem_copy_non_overlapping(raw_data(t.texts)[texts_len:], raw_data(text), len(text))
+		if uint(len(text)) <= 16 {
+			intrinsics.mem_copy_non_overlapping(raw_data(t.texts)[texts_len:], raw_data(text), len(text))
+		} else {
+			kernel.copy_short(raw_data(t.texts)[texts_len:], raw_data(text), len(text))
+		}
 		(^runtime.Raw_Dynamic_Array)(&t.texts).len = texts_len + len(text)
 	}
 	nodes_len := len(t.nodes)
-	if nodes_len == cap(t.nodes) {
+	if intrinsics.expect(nodes_len == cap(t.nodes), false) {
 		if err := docbuf.grow_for(&t.nodes, 1); err != nil {
 			(^runtime.Raw_Dynamic_Array)(&t.texts).len = texts_len
 			return err
@@ -183,7 +212,7 @@ token_tape_push :: #force_inline proc(t: ^Token_Tape, kind: Token_Kind, text: st
 	(^runtime.Raw_Dynamic_Array)(&t.nodes).len = nodes_len + 1
 	opens := kind == .Object || kind == .Array
 	if opens {
-		if t.open_depth == t.open_held {
+		if intrinsics.expect(t.open_depth == t.open_held, false) {
 			if aerr := hook.grow_stack(&t.open, &t.open_held, OPEN_INLINE, t.nodes.allocator); aerr != nil {
 				(^runtime.Raw_Dynamic_Array)(&t.nodes).len = nodes_len
 				return aerr
@@ -209,13 +238,19 @@ token_text_ok :: #force_inline proc "contextless" (kind: Token_Kind, text: strin
 	if kind != .Number {
 		return 0, true
 	}
-	if allow_nonfinite {
-		switch text {
-		case "NaN", "Inf", "+Inf", "-Inf", "Infinity", "+Infinity", "-Infinity":
-			return 0, true
-		}
+	if intrinsics.expect(allow_nonfinite, false) && is_nonfinite_text(text) {
+		return 0, true
 	}
 	return tape.scan_json_number(transmute([]u8)text, true)
+}
+
+@(private = "file", cold, require_results)
+is_nonfinite_text :: #force_no_inline proc "contextless" (text: string) -> bool {
+	switch text {
+	case "NaN", "Inf", "+Inf", "-Inf", "Infinity", "+Infinity", "-Infinity":
+		return true
+	}
+	return false
 }
 
 // Resets a framed `t` for reuse, retaining its backing capacity. Precondition: `t.seq.framed && cap(t.nodes) >= 1`.

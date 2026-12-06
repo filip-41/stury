@@ -1,6 +1,5 @@
 package write
 
-import "base:intrinsics"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 

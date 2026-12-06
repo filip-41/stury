@@ -11,7 +11,7 @@ import "stury:lib/core/tape"
 // them.
 
 // The containers a framing holds in place. More are held in memory `frame_init` and `frame_pass_cut` take from `Frame.allocator`.
-@(private)
+@(private = "file")
 FRAME_ROOM :: 8
 
 #assert(FRAME_ROOM > 0)
@@ -37,7 +37,7 @@ Frame_Step :: enum u8 {
 	Fault, // the text fails in the step, and `Records.err` says how
 }
 
-@(private)
+@(private = "file")
 Frame_Stage :: enum u8 {
 	Open, // the value at `pos`, which the path takes
 	Child, // the next child of a container of the path, or its close
@@ -85,7 +85,7 @@ frame_level :: #force_inline proc "contextless" (f: ^Frame($L), k: int) -> ^L {
 }
 
 // Readies the room of `f` for a container `k` levels deep.
-@(private, cold, require_results)
+@(private = "file", cold, require_results)
 frame_room :: #force_no_inline proc(f: ^Frame($L), k: int) -> runtime.Allocator_Error {
 	MAX_LEVELS :: max(int) / max(size_of(L), 1)
 	if k < 0 || k >= MAX_LEVELS {
@@ -155,7 +155,7 @@ frame_path :: #force_inline proc(r: ^$R, f: ^Frame($L), format: ^tape.Format, ru
 
 // The steps of `frame_path` outside the records' container, up to it. False once the records have ended, or in a text
 // in pieces once the window holds no more.
-@(private, cold, require_results)
+@(private = "file", cold, require_results)
 frame_steps :: #force_no_inline proc(r: ^$R, f: ^Frame($L), format: ^tape.Format, rules: ^tape.Rules, allocator: runtime.Allocator, $open: proc(r: ^R, outer, lv: ^L, object: bool, depth: u64) -> Frame_Step, $child: proc(r: ^R, lv: ^L, object: bool) -> (u64, Frame_Step), $pass: proc(r: ^R, outer: ^L, depth: u64, allocator: runtime.Allocator) -> Frame_Step, $tail: proc(r: ^R) -> Frame_Step) -> bool {
 	if r.at == .Start {
 		r.at = .Open
@@ -299,7 +299,7 @@ frame_stepped :: #force_inline proc "contextless" (r: ^tape.Records, s: Frame_St
 
 // Leaves the value the framing passed or closed for the container holding it, or past the root for the text's tail,
 // which a value the path reached last of another kind is refused at under `.Last`.
-@(private, require_results)
+@(private = "file", require_results)
 frame_up :: #force_inline proc "contextless" (r: ^tape.Records, f: ^Frame($L)) -> bool {
 	if f.depth > 0 {
 		f.stage = .Child

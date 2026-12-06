@@ -395,7 +395,7 @@ overlay_tabular_and_escaped_keys_effective_members :: proc(t: ^testing.T) {
 		ms, oks, merr := edit.effective_members(&ov, rh, alloc)
 		testing.expect(t, merr == nil)
 		defer edit.destroy_effective_members(ms, oks, alloc)
-		testing.expect(t, len(ms) == 2 && len(oks) == 2)
+		testing.expect(t, len(ms) == 2 && len(oks) == 1)
 		testing.expect_value(t, ms[0].key, "a\nb")
 		testing.expect_value(t, ms[1].key, "c")
 	}
@@ -515,4 +515,67 @@ overlay_element_updates_of_one_array_grow_linearly :: proc(t: ^testing.T) {
 	large := best_update_cost(t, 40_000)
 	// Four times the elements: about 4x when each update is O(1), about 16x when it walks the siblings.
 	testing.expectf(t, large < small * limit, "4x elements cost %d against %d", large, small)
+}
+
+// Regression tests for `.Base_Ref` delete+set deduplication, `move_node_payload` `ov.present` preservation,
+// and `nil_allocator` OOM guards on `effective_elements`, `effective_members`, and `clone_overlay`.
+@(test)
+overlay_base_ref_del_set_move_present_and_nil_alloc :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+	src := transmute([]u8)string(`{"a": {"x": 1, "y": 2}, "arr": [10, 20], "target": 0}`)
+	doc, derr := mj_build(src, alloc)
+	testing.expect_value(t, derr, nil)
+	defer tape.destroy_document(&doc)
+
+	ov: edit.Overlay
+	testing.expect_value(t, edit.init(&ov, &doc, alloc), nil)
+	defer edit.destroy(&ov)
+	rh, _ := edit.ensure_root(&ov)
+
+	// 1. `.Base_Ref` object: del("x") then set("x", 99) must keep "x" suppressed in `deleted_keys` (no duplicate "x").
+	_, a_base, a_ok := edit.lookup_member(&ov, rh, "a")
+	testing.expect(t, a_ok)
+	bref, berr := edit.insert_member(&ov, rh, -1, "copy", edit.val_base_ref(a_base))
+	testing.expect_value(t, berr, nil)
+	testing.expect_value(t, edit.del_member(&ov, bref, "x"), nil)
+	_, serr := edit.set_member(&ov, bref, "x", edit.val_int(99))
+	testing.expect_value(t, serr, nil)
+	ms, oks, merr := edit.effective_members(&ov, bref, alloc)
+	testing.expect_value(t, merr, nil)
+	defer edit.destroy_effective_members(ms, oks, alloc)
+	testing.expect_value(t, len(ms), 2)
+	x_count := 0
+	for m in ms {
+		if m.key == "x" {
+			x_count += 1
+			xn, xok := edit.get_node(&ov, m.handle)
+			testing.expect(t, xok && xn.val.kind == .Int && xn.val.i == 99)
+		}
+	}
+	testing.expect_value(t, x_count, 1)
+
+	// 2. `move_node_payload` into an unedited ancestor must preserve moved fact kinds in `ov.present`.
+	testing.expect(t, .Comment not_in ov.present)
+	_, t_base, t_ok := edit.lookup_member(&ov, rh, "target")
+	testing.expect(t, t_ok)
+	dst_h, dherr := edit.handle_for_base(&ov, t_base, rh)
+	testing.expect_value(t, dherr, nil)
+	src_h, sherr := edit.new_node(&ov, edit.val_int(42))
+	testing.expect_value(t, sherr, nil)
+	testing.expect_value(t, edit.set_fact(&ov, src_h, .Comment, {"moved note"}), nil)
+	testing.expect(t, .Comment in ov.present)
+	testing.expect_value(t, edit.move_node_payload(&ov, dst_h, src_h), nil)
+	testing.expect(t, .Comment in ov.present)
+
+	// 3. `nil_allocator` OOM safety on read views and `clone_overlay`.
+	_, arr_base, arr_ok := edit.lookup_member(&ov, rh, "arr")
+	testing.expect(t, arr_ok)
+	arr_h, _ := edit.handle_for_base(&ov, arr_base, rh)
+	_, e_oom := edit.effective_elements(&ov, arr_h, runtime.nil_allocator())
+	testing.expect_value(t, e_oom, runtime.Allocator_Error.Out_Of_Memory)
+	_, _, m_oom := edit.effective_members(&ov, rh, runtime.nil_allocator())
+	testing.expect_value(t, m_oom, runtime.Allocator_Error.Out_Of_Memory)
+	_, c_oom := edit.clone_overlay(&ov, nil, runtime.nil_allocator())
+	testing.expect(t, c_oom == .Out_Of_Memory)
 }

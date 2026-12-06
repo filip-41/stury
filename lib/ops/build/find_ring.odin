@@ -4,11 +4,96 @@ import "base:runtime"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
-// Cold negative-index / from-end `Slice` ring buffer and element replay helpers for `Finder`.
+// Cold negative-index / from-end `Slice` ring buffer, element replay, and streaming hold helpers for `Finder`.
+
+// Returns the lowest offset of a span the finder holds that may still be its answer, or `max(u64)` for none. The spans
+// are the answer whose `End` is to come, the element whose span a ring keeps at its `End`, the spans written to its
+// rings, open containers that may still close into `.Wrong_Kind` via `finder_miss`, and, under a ring, the answer of
+// the element last read, which the ring takes at the next element.
+// `#no_bounds_check` invariant: `0 <= f.entered <= len(f.steps)`, and for every entered level `lv`,
+// `lv.ring + lv.have <= f.answers_cap`.
+@(private)
+finder_holds :: proc "contextless" (f: ^Finder) -> u64 #no_bounds_check {
+	lo := max(u64)
+	if f.pending {
+		lo = f.held.lo if f.ringing else f.answer.lo
+	}
+	rings := false
+	for i in 0 ..< f.entered {
+		lv := &f.levels[i]
+		step := f.steps[i]
+		if i + 1 < f.alls_end {
+			#partial switch s in step {
+			case tape.Name:
+				if !lv.chosen {
+					lo = min(lo, f.opens[i])
+				}
+			case tape.Index:
+				if s >= 0 ? !lv.chosen : lv.count < step_reach(step) {
+					lo = min(lo, f.opens[i])
+				}
+			}
+		}
+		if lv.size > 0 && !lv.cut {
+			rings = true
+			// In non-replaying rings (`!lv.replays`), the latest element's answer stays in `f.answer` until the next
+			// element arrives, so only `lv.count - 1` slots have been written so far.
+			written := lv.count if lv.replays else (lv.count - 1 if lv.count > 0 else 0)
+			if lv.replays && f.ringing && i == f.entered - 1 && written > 0 {
+				written -= 1
+			}
+			for e in f.answers[lv.ring:][:min(written, u64(lv.have))] {
+				if e.outcome != .Not_Loaded && e.hi > e.lo {
+					lo = min(lo, e.lo)
+				}
+			}
+		}
+	}
+	if a := f.answer; rings && a.outcome != .Not_Loaded && a.hi > a.lo {
+		lo = min(lo, a.lo)
+	}
+	return lo
+}
+
+// Replays the selected trailing element(s) of replaying array `picked` at close. Returns false when replay stops.
+@(private, require_results)
+finder_close_replay :: #force_inline proc "contextless" (h: ^Finder, picked: ^Find_Level) -> bool #no_bounds_check {
+	#partial switch step in h.steps[h.entered - 1] {
+	case tape.Index:
+		from_end := step_reach(step)
+		if picked.count >= from_end {
+			picked.chosen = true
+			e := picked.count - from_end
+			if e < FIND_WALK_IN {
+				// The picked element was read as it passed. The last element's answer is in hand, an earlier
+				// one's is in the ring.
+				if e + 1 < picked.count {
+					h.answer = h.answers[picked.ring + u32(e % u64(picked.size))]
+				}
+			} else if !finder_replay(h, picked.slot) {
+				return false
+			}
+		}
+	case tape.Slice:
+		// The first of the elements the slice takes that gives an answer is the slice's.
+		k, count := u64(picked.size), picked.count
+		for e in max(count, k) - k ..< count {
+			if slice_takes(step, e, count) {
+				if !finder_replay(h, e % k) {
+					return false
+				}
+				if h.answer.outcome != .Not_Loaded {
+					break
+				}
+			}
+		}
+	}
+	return true
+}
 
 // Reads again the element of the open array whose span its ring holds at `slot`, as the one the path goes on through.
 // Returns false (setting `h.refused` on OOM) when the inner walk does not finish cleanly.
-@(private, require_results)
+@(private = "file", require_results)
 finder_replay :: proc "contextless" (h: ^Finder, slot: u64) -> bool {
 	lv := &h.levels[h.entered - 1]
 	h.want, h.replay, h.replaying, h.answer = true, true, true, FIND_NONE

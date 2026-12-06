@@ -13,7 +13,7 @@ Scan_List :: struct($T: typeid) {
 	cap:  u32,
 }
 
-@(private)
+@(private = "file")
 Scan_Raw_List :: struct {
 	data: rawptr,
 	len:  u32,
@@ -378,8 +378,13 @@ scanner_start :: proc(h: ^Scanner, src: []u8, format: ^tape.Format, demand: ^tap
 		}
 	} else {
 		// The marks, the answers made and the settled paths share one block from `h.scratch`.
-		marks, counts := len(demand.edges) * size_of(u64), made * size_of(u32)
-		total := marks + counts + len(demand.paths)
+		marks_u := u64(len(demand.edges)) * size_of(u64)
+		counts_u := u64(made) * size_of(u32)
+		total_u := marks_u + counts_u + u64(len(demand.paths))
+		if total_u > u64(max(int)) {
+			return .Out_Of_Memory
+		}
+		marks, counts, total := int(marks_u), int(counts_u), int(total_u)
 		if total > 0 && h.scratch.procedure == nil {
 			return .Out_Of_Memory
 		}
@@ -563,7 +568,7 @@ scan_push :: #force_inline proc "contextless" (h: ^Scanner, list: ^Scan_List($T)
 	list.len += 1
 }
 
-@(private, cold, require_results)
+@(private = "file", cold, require_results)
 scan_grow_to :: #force_no_inline proc "contextless" (h: ^Scanner, list: ^Scan_Raw_List, size, align, least: int) -> bool {
 	max_items := max(int) / size
 	when size_of(int) > 4 {

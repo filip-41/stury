@@ -113,6 +113,7 @@ read_build_pieces :: proc(src: []u8, format: ^tape.Format, rules: ^tape.Rules, o
 			return {}, nil
 		}
 		so_far_budget: hook.Memory_Budget
+		// Cast through `rawptr` so Odin's escape analysis does not flag `doc.allocator`, which `read_end` overwrites with `caller`.
 		so_far_alloc, budget_ref := so_far_budget_init((^hook.Memory_Budget)(rawptr(&so_far_budget)), &s.blocks, opts.budget.memory, caller)
 		doc, err = builder_so_far(&blk.b, regs, p.at, so_far_alloc)
 		if err == nil && so_far != nil {
@@ -277,6 +278,7 @@ read_scan_pieces :: proc(src: []u8, demand: ^tape.Demand, format: ^tape.Format, 
 			return {}, nil
 		}
 		so_far_budget: hook.Memory_Budget
+		// Cast through `rawptr` so Odin's escape analysis does not flag `doc.allocator`, which `read_end` overwrites with `caller`.
 		so_far_alloc, budget_ref := so_far_budget_init((^hook.Memory_Budget)(rawptr(&so_far_budget)), &s.blocks, opts.budget.memory, caller)
 		doc, err = scanner_so_far(&blk.h, regs, p.at, so_far_alloc)
 		return doc, read_end(&doc, err, budget_ref, tolerated, caller)
@@ -403,9 +405,7 @@ builder_so_far :: proc(h: ^Builder, regs: hook.Regs, cut: u64, allocator: runtim
 				if so_far_keep_fact(f, count) {
 					facts[fi] = f
 					fi += 1
-					if f.kind != .Comment && !(f.kind == .Instruction && uint(f.node) == uint(count)) {
-						present += {f.kind}
-					}
+					present += {f.kind} - PLACED_LATER_FACTS
 				}
 			}
 		}

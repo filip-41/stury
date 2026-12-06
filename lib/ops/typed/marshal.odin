@@ -21,10 +21,11 @@ Write_Frame_Kind :: enum u8 {
 
 @(private = "file")
 Write_Frame :: struct {
-	rec:  ^Record,
-	data: uintptr,
-	i, n: int,
-	kind: Write_Frame_Kind,
+	rec:      ^Record,
+	data:     uintptr,
+	i, n:     int,
+	kind:     Write_Frame_Kind,
+	has_omit: bool,
 }
 
 @(private = "file")
@@ -90,10 +91,13 @@ marshal :: proc(value: rawptr, T: typeid, tag_key: string, plan: ^Plan, w: ^$W, 
 	buf: [SCALAR_ROOM]u8 = ---
 	rec, at := intrinsics.ptr_offset(plan.root, -1), uintptr(value)
 	for {
-		null, ok: bool
-		rec, at, null, ok = unwrap_wrapper(plan, rec, at)
-		if !ok {
-			return {}, tape.Exceeded{tape.NO_BYTE, .Depth}
+		null := false
+		if rec.kind == .Maybe || rec.kind == .Ptr || rec.kind == .Union {
+			ok: bool
+			rec, at, null, ok = unwrap_wrapper(plan, rec, at)
+			if !ok {
+				return {}, tape.Exceeded{tape.NO_BYTE, .Depth}
+			}
 		}
 		m := &plan.meta[rec.meta]
 		switch {
@@ -108,7 +112,7 @@ marshal :: proc(value: rawptr, T: typeid, tag_key: string, plan: ^Plan, w: ^$W, 
 			if werr = token(w, .Object, ""); werr != nil {
 				return
 			}
-			if !push_frame(&frames, &sp, &cap_frames, Write_Frame{rec, at, 0, int(m.count), .Struct}, allocator, &err) {
+			if !push_frame(&frames, &sp, &cap_frames, Write_Frame{rec, at, 0, int(m.count), .Struct, .Has_Omit in m.flags}, allocator, &err) {
 				return
 			}
 		case rec.kind == .Slice || rec.kind == .Dynamic || rec.kind == .Array:
@@ -119,7 +123,7 @@ marshal :: proc(value: rawptr, T: typeid, tag_key: string, plan: ^Plan, w: ^$W, 
 			if werr = token(w, .Array, ""); werr != nil {
 				return
 			}
-			if !push_frame(&frames, &sp, &cap_frames, Write_Frame{rec, data, 0, n, .List}, allocator, &err) {
+			if !push_frame(&frames, &sp, &cap_frames, Write_Frame{rec, data, 0, n, .List, false}, allocator, &err) {
 				return
 			}
 		case rec.kind == .Map:
@@ -129,7 +133,7 @@ marshal :: proc(value: rawptr, T: typeid, tag_key: string, plan: ^Plan, w: ^$W, 
 			if werr = token(w, .Object, ""); werr != nil {
 				return
 			}
-			if !push_frame(&frames, &sp, &cap_frames, Write_Frame{rec, at, 0, raw_map_cap((^runtime.Raw_Map)(at)^), .Map}, allocator, &err) {
+			if !push_frame(&frames, &sp, &cap_frames, Write_Frame{rec, at, 0, raw_map_cap((^runtime.Raw_Map)(at)^), .Map, false}, allocator, &err) {
 				return
 			}
 		case rec.kind == .Bit_Set:
@@ -139,7 +143,7 @@ marshal :: proc(value: rawptr, T: typeid, tag_key: string, plan: ^Plan, w: ^$W, 
 			if werr = token(w, .Array, ""); werr != nil {
 				return
 			}
-			if !push_frame(&frames, &sp, &cap_frames, Write_Frame{rec, at, 0, int(m.count), .Bits}, allocator, &err) {
+			if !push_frame(&frames, &sp, &cap_frames, Write_Frame{rec, at, 0, int(m.count), .Bits, false}, allocator, &err) {
 				return
 			}
 		case:
@@ -168,7 +172,7 @@ marshal :: proc(value: rawptr, T: typeid, tag_key: string, plan: ^Plan, w: ^$W, 
 					member := &block[f.i]
 					f.i += 1
 					at = f.data + uintptr(member.offset)
-					if member_omitted(plan, member, at) {
+					if f.has_omit && member_omitted(plan, member, at) {
 						continue
 					}
 					if werr = token(w, .Key, plan.meta[member.meta].name); werr != nil {

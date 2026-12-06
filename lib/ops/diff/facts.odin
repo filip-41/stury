@@ -68,9 +68,54 @@ subtree_has_facts :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Inde
 	return lo < len(doc.facts) && doc.facts[lo].node < end
 }
 
+@(private = "file", cold, require_results)
+attrs_pair_equal_slow :: #force_no_inline proc(d: ^Differ, da, db: ^tape.Document, kta, vta, ktb, vtb: tape.Token) -> bool {
+	kba, vba, kbb, vbb: [256]u8 = ---, ---, ---, ---
+	ksa, _, okka := read_token_text(da, kta, kba[:], d.scratch)
+	vsa, _, okva := read_token_text(da, vta, vba[:], d.scratch)
+	ksb, _, okkb := read_token_text(db, ktb, kbb[:], d.scratch)
+	vsb, _, okvb := read_token_text(db, vtb, vbb[:], d.scratch)
+	return okka && okva && okkb && okvb && ksa == ksb && vsa == vsb
+}
+
+// Fast check for when two nodes hold identical `.Attribute` facts in the same order, avoiding `"k=v"` scratch
+// allocations and sorting on unchanged elements. Any mismatch or reordering falls back to `fact_texts`.
+@(private = "file", require_results)
+attrs_equal_ordered :: proc(d: ^Differ, da, db: ^tape.Document, fa, fb: []tape.Fact) -> bool #no_bounds_check {
+	plain_docs := (.Held not_in da.flags) && (.Held not_in db.flags)
+	ia, ib := 0, 0
+	for {
+		for ia < len(fa) && fa[ia].kind != .Attribute {
+			ia += 1
+		}
+		for ib < len(fb) && fb[ib].kind != .Attribute {
+			ib += 1
+		}
+		if ia == len(fa) || ib == len(fb) {
+			return ia == len(fa) && ib == len(fb)
+		}
+		kta, vta := tape.attribute(da, fa[ia])
+		ktb, vtb := tape.attribute(db, fb[ib])
+		ia, ib = ia + 1, ib + 1
+		if plain_docs && (kta.spelling | ktb.spelling | vta.spelling | vtb.spelling) & tape.SPELLING_DECODE == 0 {
+			if kta.n != ktb.n || vta.n != vtb.n {
+				return false
+			}
+			if string(da.src[kta.lo:][:kta.n]) != string(db.src[ktb.lo:][:ktb.n]) ||
+				string(da.src[vta.lo:][:vta.n]) != string(db.src[vtb.lo:][:vtb.n]) {
+				return false
+			}
+			continue
+		}
+		if !attrs_pair_equal_slow(d, da, db, kta, vta, ktb, vtb) {
+			return false
+		}
+	}
+}
+
 // Reports each active `tape.Fact_Kind` whose values differ on nodes `a` and `b`.
-@(private, require_results)
-diff_facts :: proc(d: ^Differ, a, b: tape.Node_Index) -> Error {
+@(private, cold, require_results)
+diff_facts :: #force_no_inline proc(d: ^Differ, a, b: tape.Node_Index) -> Error {
 	da, db := d.docs[0], d.docs[1]
 	check_spelled := .Tag in d.active_facts && ((.Tag in da.present && .Dates in da.flags) || (.Tag in db.present && .Dates in db.flags))
 	fa := tape.facts_of(da, a) if len(da.facts) > 0 else nil
@@ -78,13 +123,30 @@ diff_facts :: proc(d: ^Differ, a, b: tape.Node_Index) -> Error {
 	if len(fa) == 0 && len(fb) == 0 && !check_spelled {
 		return nil
 	}
+	kinds_here: tape.Facts
+	for f in fa {
+		kinds_here += {f.kind}
+	}
+	for f in fb {
+		kinds_here += {f.kind}
+	}
+	if check_spelled {
+		kinds_here += {.Tag}
+	}
+	kinds_here &= d.active_facts
+	if kinds_here == {} {
+		return nil
+	}
 	old_buf, new_buf: [8]string = ---, ---
 	for kind in FACT_KINDS {
-		if kind not_in d.active_facts {
+		if kind not_in kinds_here {
 			continue
 		}
-		if kind != .Tag && len(fa) == 0 && len(fb) == 0 {
+		if kind == .Attribute && attrs_equal_ordered(d, da, db, fa, fb) {
 			continue
+		}
+		if d.scratch_gate.failed {
+			return .Out_Of_Memory
 		}
 		old_texts := fact_texts(d, da, a, fa, kind, old_buf[:]) or_return
 		new_texts := fact_texts(d, db, b, fb, kind, new_buf[:]) or_return
@@ -210,7 +272,9 @@ fact_texts :: proc(
 			}
 		}
 		out := spill[:] if len(spill) > 0 else buf[:n]
-		slice.sort(out)
+		if len(out) > 1 {
+			slice.sort(out)
+		}
 		return out, nil
 	}
 	return nil, nil

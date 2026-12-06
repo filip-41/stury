@@ -96,8 +96,21 @@ probe_key_side :: proc(d: ^Differ, side: int, root: tape.Node_Index, at: []tape.
 // Matches `xs` against `ys` by decoded `member` value (or whole element when `member == ""`).
 // `first[0]` chains unkeyed elements by whole-element hash and `first[1]` chains keyed elements by key hash; after
 // hash matching, any remaining unkeyed elements under `member != ""` pair positionally.
+// Returns `ok = false` when collision probes exhaust `d.work`.
 @(private, require_results)
-collect_matched :: proc(d: ^Differ, xs, ys: []tape.Node_Index, member: string, depth: int, pairs: ^[dynamic]Index_Pair) -> Error {
+collect_matched :: #force_no_inline proc(d: ^Differ, xs, ys: []tape.Node_Index, member: string, depth: int, pairs: ^[dynamic]Index_Pair) -> (ok: bool, err: Error) {
+	if len(xs) == 0 {
+		for j in 0 ..< len(ys) {
+			append(pairs, Index_Pair{-1, j}) or_return
+		}
+		return true, nil
+	}
+	if len(ys) == 0 {
+		for i in 0 ..< len(xs) {
+			append(pairs, Index_Pair{i, -1}) or_return
+		}
+		return true, nil
+	}
 	key_of :: proc(d: ^Differ, side: int, e: tape.Node_Index, member: string) -> (key: Val, keyed: bool, err: Error) {
 		if member == "" {
 			return val_node(e), false, nil
@@ -119,15 +132,15 @@ collect_matched :: proc(d: ^Differ, xs, ys: []tape.Node_Index, member: string, d
 		chain := &first[int(hx[i])]
 		h := hash_val(d, 0, kx[i], depth + (2 if hx[i] else 1))
 		if d.scratch_gate.failed {
-			return .Out_Of_Memory
+			return false, .Out_Of_Memory
 		}
 		if d.too_deep {
-			return nil
+			return false, nil
 		}
 		next[i] = chain[h] if h in chain else -1
 		chain[h] = i
 		if d.scratch_gate.failed {
-			return .Out_Of_Memory
+			return false, .Out_Of_Memory
 		}
 	}
 	taken := make([]bool, len(xs), d.scratch) or_return
@@ -139,17 +152,23 @@ collect_matched :: proc(d: ^Differ, xs, ys: []tape.Node_Index, member: string, d
 		kdepth := depth + (2 if hy[j] else 1)
 		h := hash_val(d, 1, ky, kdepth)
 		if d.scratch_gate.failed {
-			return .Out_Of_Memory
+			return false, .Out_Of_Memory
 		}
 		if d.too_deep {
-			return nil
+			return false, nil
 		}
 		chain := &first[int(hy[j])]
 		partner[j] = -1
 		prev := -1
 		head, listed := chain[h]
 		for i := head if listed else -1; i >= 0; i = next[i] {
-			if vals_equal(d, kx[i], ky, kdepth) {
+			if prev >= 0 {
+				if d.work <= 0 {
+					return false, nil
+				}
+				d.work -= 1
+			}
+			if vals_equal_exact(d, kx[i], ky, kdepth) {
 				partner[j], exact[j], taken[i] = i, !hy[j], true
 				if prev < 0 {
 					chain[h] = next[i]
@@ -159,10 +178,10 @@ collect_matched :: proc(d: ^Differ, xs, ys: []tape.Node_Index, member: string, d
 				break
 			}
 			if d.scratch_gate.failed {
-				return .Out_Of_Memory
+				return false, .Out_Of_Memory
 			}
 			if d.too_deep {
-				return nil
+				return false, nil
 			}
 			prev = i
 		}
@@ -193,5 +212,5 @@ collect_matched :: proc(d: ^Differ, xs, ys: []tape.Node_Index, member: string, d
 			append(pairs, Index_Pair{i, -1}) or_return
 		}
 	}
-	return nil
+	return true, nil
 }

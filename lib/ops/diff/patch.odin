@@ -4,10 +4,8 @@ import "core:mem"
 import "core:slice"
 import "stury:lib/core/tape"
 
-// RFC 6901 JSON Pointer encoding/decoding and RFC 6902 JSON Patch generation from two `tape.Document`s.
+// RFC 6902 JSON Patch generation from two `tape.Document`s.
 // Explicit heap stack throughout (zero native recursion).
-
-// ---- RFC 6902 JSON Patch
 
 Patch_Op_Kind :: enum u8 {
 	Add,
@@ -161,7 +159,7 @@ diff_to_patch :: proc(a, b: ^tape.Document, opts := Options{}, allocator := cont
 					continue
 				}
 				if ca != .Array && ca != .Object {
-					if !scalars_equal(&d, na.node, nb.node) {
+					if !scalars_equal(&d, na.node, nb.node, ca) {
 						if d.scratch_gate.failed {
 							return {}, .Out_Of_Memory
 						}

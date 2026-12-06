@@ -46,47 +46,63 @@ Dup_Slot :: struct {
 	ref:  tape.Node_Index,
 }
 
+// Power-of-two table size of at least `max(8, 2 * members)` slots.
+@(private = "file")
+dup_table_size :: #force_inline proc "contextless" (members: int) -> int {
+	return int(u64(1) << (64 - intrinsics.count_leading_zeros(u64(max(2 * members - 1, 7)))))
+}
+
+// A table for `members` keys in `dups_scan_object`, using pre-zeroed `room` when it fits (stale entries from earlier
+// objects fail the `(at, end)` range check without re-zeroing) or `spill` (zeroing newly grown capacity once).
+@(private = "file")
+dup_table_range :: #force_inline proc(room: []Dup_Slot, spill: ^[dynamic]Dup_Slot, members: int) -> (table: []Dup_Slot, err: runtime.Allocator_Error) #no_bounds_check {
+	if members < 0 || members > len(room) / 2 || len(room) < 8 {
+		return dup_table_spill(room, spill, members, false)
+	}
+	return room[:dup_table_size(members)], nil
+}
+
 // A zeroed table for `members` keys, a power of two of at least twice that many slots, in `room` when it fits and else
 // in `spill`.
-@(private)
-dup_table :: proc(room: []Dup_Slot, spill: ^[dynamic]Dup_Slot, members: int) -> (table: []Dup_Slot, err: runtime.Allocator_Error) {
-	if members < 0 || members > len(room) / 4 || len(room) < 8 {
-		return dup_table_spill(room, spill, members)
+@(private = "file")
+dup_table :: proc(room: []Dup_Slot, spill: ^[dynamic]Dup_Slot, members: int) -> (table: []Dup_Slot, err: runtime.Allocator_Error) #no_bounds_check {
+	if members < 0 || members > len(room) / 2 || len(room) < 8 {
+		return dup_table_spill(room, spill, members, true)
 	}
-	size := 8
-	for size < 2 * members {
-		size *= 2
-	}
+	size := dup_table_size(members)
 	table = room[:size]
-	for &s in table {
-		s = {}
-	}
+	runtime.mem_zero(raw_data(table), size * size_of(Dup_Slot))
 	return table, nil
 }
 
 @(private = "file")
-dup_table_spill :: #force_no_inline proc(room: []Dup_Slot, spill: ^[dynamic]Dup_Slot, members: int) -> (table: []Dup_Slot, err: runtime.Allocator_Error) {
+dup_table_spill :: #force_no_inline proc(room: []Dup_Slot, spill: ^[dynamic]Dup_Slot, members: int, zero_all: bool) -> (table: []Dup_Slot, err: runtime.Allocator_Error) {
 	if members < 0 || members > max(int) / 4 {
 		return nil, .Out_Of_Memory
 	}
-	size := 8
-	for size < 2 * members {
-		size *= 2
-	}
+	size := dup_table_size(members)
 	if size <= len(room) {
 		table = room[:size]
-	} else {
-		try_reserve(spill, size) or_return
-		table = ([^]Dup_Slot)(raw_data(spill^))[:size]
+		if zero_all {
+			runtime.mem_zero(raw_data(table), size * size_of(Dup_Slot))
+		}
+		return table, nil
 	}
-	for &s in table {
-		s = {}
+	old_cap := cap(spill^)
+	try_reserve(spill, size) or_return
+	table = ([^]Dup_Slot)(raw_data(spill^))[:size]
+	if zero_all {
+		runtime.mem_zero(raw_data(table), size * size_of(Dup_Slot))
+	} else if new_cap := cap(spill^); new_cap > old_cap {
+		runtime.mem_zero(raw_data(([^]Dup_Slot)(raw_data(spill^))[old_cap:new_cap]), (new_cap - old_cap) * size_of(Dup_Slot))
 	}
 	return table, nil
 }
 
-// Scans one complete object `obj` at index `at` for repeated keys, through a table in `room` or, for more members than
-// it holds, in `spill`. `.Refuse` ends at the first repeat, which is the smallest since the keys are read in node order.
+// Scans one complete object `obj` at index `at` for repeated keys, through a pre-zeroed table in `room` or, for more
+// members than it holds, in `spill`. Objects must be scanned in strictly ascending pre-order `at` so that any stale
+// slot from an earlier object falls outside `(at, at + obj.n)` and is treated as empty without re-zeroing the table.
+// `.Refuse` ends at the first repeat, which is the smallest since the keys are read in node order.
 // `#no_bounds_check` invariant: `at + Node_Index(obj.n) <= Node_Index(len(doc.nodes))` and every key at `m` has a value
 // node at `node_after(doc, m) < Node_Index(len(doc.nodes))`.
 @(private)
@@ -101,17 +117,21 @@ dups_scan_object :: proc(doc: ^tape.Document, at: tape.Node_Index, obj: tape.Nod
 			members += 1
 		}
 	}
-	table := dup_table(room, spill, members) or_return
+	table := dup_table_range(room, spill, members) or_return
 	mask := u32(len(table) - 1)
-	next_key: for m := at + 1; m < end; m = tape.node_after(doc, tape.node_after(doc, m)) {
-		if dups == .Refuse && m >= r.at {
-			break
-		}
+	first := at + 1
+	span := obj.n - 1
+	scan_end := min(end, r.at) if dups == .Refuse else end
+	next_key: for m := first; m < scan_end; m = tape.node_after(doc, tape.node_after(doc, m)) {
 		h := dup_key_hash(doc, doc.nodes[m])
 		i := h & mask
-		for table[i].ref != 0 {
-			if table[i].hash == h && tape.same_keys(doc.format, doc.src, doc.nodes[table[i].ref], doc.src, doc.nodes[m]) {
-				repeat_policy(doc, dups, r, table[i].ref, m) or_return
+		for {
+			ref := table[i].ref
+			if u32(ref - first) >= span {
+				break
+			}
+			if table[i].hash == h && tape.same_keys(doc.format, doc.src, doc.nodes[ref], doc.src, doc.nodes[m]) {
+				repeat_policy(doc, dups, r, ref, m) or_return
 				if dups == .Refuse {
 					return nil
 				}
@@ -130,7 +150,7 @@ dups_scan_object :: proc(doc: ^tape.Document, at: tape.Node_Index, obj: tape.Nod
 // The repeated keys of every object of `doc` under policy `dups`, kept in `r`.
 @(private = "file")
 dups_scan :: proc(doc: ^tape.Document, dups: tape.Duplicates, r: ^Repeats) -> (refused: runtime.Allocator_Error) {
-	room: [128]Dup_Slot = ---
+	room: [128]Dup_Slot
 	spill: [dynamic]Dup_Slot
 	spill.allocator = doc.allocator
 	defer delete(spill)
@@ -158,10 +178,10 @@ partial_repeat :: proc(h: ^Builder, regs: hook.Regs, fault: tape.Fault, rules: ^
 		return fault
 	}
 	scratch := builder_scratch(h)
-	// Patch `h.doc.nodes` in place since `builder_end_error` destroys `h.doc` next; copy only when the room is full and
-	// ends in a dangling key whose missing value reads one past `count`.
+	// Patch `h.doc.nodes` in place since `builder_end_error` destroys `h.doc` next; copy whenever the room is full so
+	// a trailing scalar or container key whose value has not started never reads past `nodes` in `dups_scan_object`.
 	nodes := h.doc.nodes[:count]
-	copied := count == len(h.doc.nodes) && nodes[count - 1].role == .Key
+	copied := count == len(h.doc.nodes)
 	if copied {
 		merr: runtime.Allocator_Error
 		if nodes, merr = try_make(tape.Node, count + 1, scratch); merr != nil {
@@ -169,19 +189,21 @@ partial_repeat :: proc(h: ^Builder, regs: hook.Regs, fault: tape.Fault, rules: ^
 		}
 		copy(nodes, h.doc.nodes[:count])
 		nodes[count] = {}
-	} else if count < len(h.doc.nodes) {
+	} else {
 		nodes = h.doc.nodes[:count + 1]
 		nodes[count] = {}
 	}
 	defer if copied {
 		delete(nodes, scratch)
 	}
-	if open := int(regs.b >> 32); regs.c > 0 && open < count {
-		nodes[open].n = u32(count - open)
+	if open := uint(regs.b >> 32); regs.c > 0 && open < uint(count) {
+		nodes[open].n = u32(count - int(open))
+		nodes[open].spelling &~= tape.MAX_CHILDREN
 	}
 	for j in 1 ..< int(regs.c) {
-		if open := int(h.stack[j] >> 32); open < count {
-			nodes[open].n = u32(count - open)
+		if open := uint(h.stack[j] >> 32); open < uint(count) {
+			nodes[open].n = u32(count - int(open))
+			nodes[open].spelling &~= tape.MAX_CHILDREN
 		}
 	}
 	view := h.doc

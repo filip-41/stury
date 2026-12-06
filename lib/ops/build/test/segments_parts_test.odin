@@ -823,3 +823,38 @@ segments_errors_steps_mismatches_and_oom :: proc(t: ^testing.T) {
 		testing.expect(t, !bm || em == nil)
 	}
 }
+
+// Parallel `parts_build` / `segments_join` (`segment_facts`) with a trailing `.Instruction` past root must reclassify
+// it to `.Instruction_Foot` in `doc.present` without retaining a stale `.Instruction` bit.
+@(test)
+segments_join_trailing_instruction_present :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := transmute([]u8)string(`[1,2]<?pi?>`)
+	walk_pi :: proc(src: []u8, parts: []build.Part, k: int, seg: ^build.Segment, opts: tape.Options, data: rawptr) {
+		_, _ = opts, data
+		p := &parts[k]
+		if k == 0 {
+			seg.regs, _ = build.builder_hook_facts(&seg.b, seg.regs, {lo = 0, n = 1, kind = .Array, role = .Value})
+			seg.regs, _ = build.builder_hook_facts(&seg.b, seg.regs, {lo = 1, n = 1, kind = .Number, role = .Value})
+		} else {
+			seg.regs, _ = build.builder_hook_facts(&seg.b, seg.regs, {lo = 3, n = 1, kind = .Number, role = .Value})
+			seg.regs, _ = build.builder_hook_facts(&seg.b, seg.regs, {lo = 4, n = 1, kind = .End, role = .Value})
+			seg.regs, _ = build.builder_hook_facts(&seg.b, seg.regs, {lo = 5, n = 6, kind = .String, role = .Instruction})
+			p.close = 5
+		}
+		_ = src
+	}
+	kinds := [1]tape.Kind{.Array}
+	parts := [2]build.Part{
+		{from = 0, to = 3, opens_at = 0, opens_n = 0, levels = 4, nodes = 4, comments = 0},
+		{from = 3, to = len(src), opens_at = 0, opens_n = 1, levels = 4, nodes = 4, comments = 1},
+	}
+	build.parts_opens(parts[:], kinds[:])
+	doc, err, built := build.parts_build(src, &MOCK_FMT, &MOCK_RULES, parts[:], {}, 0, context.allocator, context.allocator, walk_pi, nil, nil)
+	testing.expect(t, built && err == nil)
+	defer tape.destroy(&doc)
+	testing.expect_value(t, len(doc.facts), 1)
+	testing.expect_value(t, doc.facts[0].kind, tape.Fact_Kind.Instruction_Foot)
+	testing.expect(t, .Instruction_Foot in doc.present)
+	testing.expect(t, .Instruction not_in doc.present)
+}

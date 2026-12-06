@@ -226,7 +226,7 @@ store_raw :: proc "contextless" (h: ^Reader, lo, hi: u64, dest: uintptr) -> bool
 
 // Whether an unspellable number token `t` represents a negative value. Only CBOR uses lead byte `0xC3` (tag 3) for a
 // negative bignum; other binary formats must not inherit CBOR wire-byte assumptions.
-@(private = "file")
+@(private)
 unspellable_minus :: #force_inline proc "contextless" (h: ^Reader, t: tape.Token, n: spell.Number) -> bool {
 	#partial switch n.kind {
 	case .Int:
@@ -353,7 +353,7 @@ integer_text :: proc "contextless" (text: string) -> bool {
 // Whether the binary64 `v` of a decimal may narrow to a different `f32` than the decimal rounds to: its low 29 bits are
 // a normal `f32`'s midpoint, or it is below the normal range, where an `f32` keeps fewer bits. Otherwise a cast rounds
 // once.
-@(require_results)
+@(private = "file", require_results)
 f32_double_rounds :: #force_inline proc "contextless" (v: f64) -> bool {
 	u := transmute(u64)v & 0x7FFF_FFFF_FFFF_FFFF
 	return u & (1 << 29 - 1) == 1 << 28 || u - 1 < F32_NORMAL_BITS - 1
@@ -408,66 +408,6 @@ store_float :: proc "contextless" (n: spell.Number, text: string, narrow, is_bin
 	return .None
 }
 
-@(require_results)
-enum_lookup_by_name_info :: proc "contextless" (info: ^runtime.Type_Info_Enum, text: string) -> (u64, bool) {
-	return enum_lookup_by_name_slices(info.names, info.values, text)
-}
-
-@(require_results)
-enum_lookup_by_name_slices :: proc "contextless" (names: []string, values: []$V, text: string) -> (u64, bool) {
-	for name, i in names {
-		if name == text {
-			return u64(values[i]), true
-		}
-	}
-	return 0, false
-}
-
-enum_lookup_by_name :: proc {
-	enum_lookup_by_name_info,
-	enum_lookup_by_name_slices,
-}
-
-@(require_results)
-enum_lookup_by_number :: proc "contextless" (info: ^runtime.Type_Info_Enum, signed: bool, n: spell.Number) -> (u64, bool) {
-	if signed {
-		if n.kind != .Int {
-			return 0, false
-		}
-		for x in info.values {
-			if i64(x) == i64(n.bits) {
-				return n.bits, true
-			}
-		}
-		return 0, false
-	}
-	if !(n.kind == .Uint || n.kind == .Int && i64(n.bits) >= 0) {
-		return 0, false
-	}
-	for x in info.values {
-		if u64(x) == n.bits {
-			return n.bits, true
-		}
-	}
-	return 0, false
-}
-
-// Stores the member of enum `m.enum_info` that plain string token `t` names, for a read of enums by name. False when the
-// token spells no member, which the caller leaves to `store_enum` for the refusal.
-@(private, require_results)
-store_enum_plain :: #force_no_inline proc "contextless" (h: ^Reader, t: tape.Token, m: ^Meta, dest: uintptr) -> bool #no_bounds_check {
-	info := m.enum_info
-	n := int(t.n)
-	text := h.base[t.lo:]
-	for name, i in info.names {
-		if len(name) == n && string(text[:n]) == name {
-			write_size(dest, u64(info.values[i]), int(m.size))
-			return true
-		}
-	}
-	return false
-}
-
 // Sets the `Maybe` or pointer `rec` at `dest` to nil.
 @(private)
 store_null :: #force_no_inline proc "contextless" (rec: ^Record, m: ^Meta, dest: uintptr) {
@@ -497,112 +437,15 @@ store_maybe_number :: #force_no_inline proc "contextless" (rec: ^Record, m: ^Met
 	return true
 }
 
-// Stores an enum value of `m`'s type at `dest`: a member's name, or under `Plan_Options.enums` `.Int` a member's value.
+// Fast non-polymorphic path for string `time.Time` tokens from `reader_hook`, avoiding the `.Number` branch.
 @(private, require_results)
-store_enum :: proc "contextless" (h: ^Reader, t: tape.Token, m: ^Meta, dest: uintptr, $number: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number) -> (Typed_Refusal, bool) {
-	v, detail, oom := enum_value(h, t, m, number)
+store_time_text :: #force_no_inline proc "contextless" (h: ^Reader, t: tape.Token, dest: uintptr) -> bool {
+	at, detail, oom := text_time(h, t)
 	if !oom && detail == .None {
-		write_size(dest, v, int(m.size))
+		(^time.Time)(dest)^ = at
+		return true
 	}
-	return detail, oom
-}
-
-// The value of the member of enum `m.enum_info` that token `t` names, by name or under `.Int` by value.
-@(private = "file", require_results)
-enum_value :: proc "contextless" (h: ^Reader, t: tape.Token, m: ^Meta, $number: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number) -> (u64, Typed_Refusal, bool) {
-	if h.plan.options.enums == .Int {
-		if t.kind != .Number {
-			return 0, .Expected_Integer, false
-		}
-		n := number(h.base[:h.len], t)
-		if v, ok := enum_lookup_by_number(m.enum_info, .Signed in m.flags, n); ok {
-			return v, .None, false
-		}
-		return 0, .Not_A_Member, false
-	}
-	if t.kind != .String && t.kind != .Plain {
-		return 0, .Expected_Name, false
-	}
-	buf: [128]u8 = ---
-	text, held, status := token_text(h, t, buf[:])
-	if status == .OOM {
-		return 0, .None, true
-	}
-	if status == .Unspellable {
-		return 0, .Not_A_Member, false
-	}
-	defer free_block(h, held, h.scratch)
-	if v, ok := enum_lookup_by_name(m.enum_info, text); ok {
-		return v, .None, false
-	}
-	return 0, .Not_A_Member, false
-}
-
-// Stores enum `m.enum_info`'s member matching map-key `text` (by name under `.Name`, or parsed integer under `.Int`)
-// as `size` bytes at `dest`.
-@(private, require_results)
-store_enum_name :: proc "contextless" (h: ^Reader, m: ^Meta, text: string, dest: uintptr, size: int) -> Typed_Refusal {
-	v: u64
-	ok: bool
-	if h.plan.options.enums == .Int {
-		if n, nok := spell.number_strict(transmute([]u8)text, 0, u64(len(text))); nok {
-			v, ok = enum_lookup_by_number(m.enum_info, .Signed in m.flags, n)
-		}
-	} else {
-		v, ok = enum_lookup_by_name(m.enum_info, text)
-	}
-	if !ok {
-		return .Not_A_Member
-	}
-	write_size(dest, v, size)
-	return .None
-}
-
-// Sets the element token `t` names in the bit set at `dest`: a member's name or value, or an integer of its range.
-@(private, require_results)
-store_bit :: proc "contextless" (h: ^Reader, t: tape.Token, m: ^Meta, dest: uintptr, $number: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number) -> (Typed_Refusal, bool) {
-	when ODIN_ENDIAN != .Little {
-		#panic("store_bit assumes little-endian bit_set layout")
-	}
-	v: i64
-	if m.enum_info != nil {
-		uv, detail, oom := enum_value(h, t, m, number)
-		if oom || detail != .None {
-			return detail, oom
-		}
-		v = i64(uv)
-	} else {
-		if t.kind != .Number {
-			return .Expected_Integer, false
-		}
-		n := number(h.base[:h.len], t)
-		v = i64(n.bits)
-		if n.kind != .Int {
-			// The number's text tells an integer past `i64` from a fraction.
-			buf: [128]u8 = ---
-			text, held, status := token_text(h, t, buf[:])
-			if status == .OOM {
-				return .None, true
-			}
-			if status == .Unspellable {
-				return .Below_Minimum if unspellable_minus(h, t, n) else .Above_Maximum, false
-			}
-			detail := store_integer(n, true, text, true, 8, uintptr(&v))
-			free_block(h, held, h.scratch)
-			if detail != .None {
-				return detail, false
-			}
-		}
-	}
-	if v < m.lower {
-		return .Below_Minimum, false
-	}
-	bit := u64(v) - u64(m.lower)
-	if bit >= u64(m.count) {
-		return .Above_Maximum, false
-	}
-	(^u8)(dest + uintptr(bit / 8))^ |= 1 << uint(bit % 8)
-	return .None, false
+	return false
 }
 
 // Stores a `time.Time` at `dest`: an RFC 3339 date-time with an offset (allowing optional `:SS` when
@@ -635,7 +478,29 @@ epoch_time :: proc "contextless" (n: spell.Number) -> (time.Time, Typed_Refusal)
 }
 
 @(private = "file", require_results)
+parse_time_text :: #force_inline proc "contextless" (text: string, optional_seconds: bool) -> (time.Time, Typed_Refusal) {
+	nsec, spelled, in_range := spell.date_time_nsec(text, optional_seconds)
+	if !spelled {
+		return {}, .Bad_Date_Time
+	}
+	if !in_range {
+		return {}, .Out_Of_Range
+	}
+	return make_time_from_nsec(nsec), .None
+}
+
+// Invariant for `#no_bounds_check`: the walk guarantees `t.lo + u64(t.n) <= h.len` for undecoded text tokens.
+@(private = "file", require_results)
 text_time :: proc "contextless" (h: ^Reader, t: tape.Token) -> (time.Time, Typed_Refusal, bool) {
+	if !tape.text_decodes(t) {
+		#no_bounds_check at, detail := parse_time_text(string(h.base[t.lo:][:t.n]), h.optional_seconds)
+		return at, detail, false
+	}
+	return text_time_decoded(h, t)
+}
+
+@(private = "file", cold, require_results)
+text_time_decoded :: #force_no_inline proc "contextless" (h: ^Reader, t: tape.Token) -> (time.Time, Typed_Refusal, bool) {
 	buf: [64]u8 = ---
 	text, held, status := token_text(h, t, buf[:])
 	if status == .OOM {
@@ -645,12 +510,6 @@ text_time :: proc "contextless" (h: ^Reader, t: tape.Token) -> (time.Time, Typed
 		return {}, .Bad_Date_Time, false
 	}
 	defer free_block(h, held, h.scratch)
-	nsec, spelled, in_range := spell.date_time_nsec(text, h.optional_seconds)
-	if !spelled {
-		return {}, .Bad_Date_Time, false
-	}
-	if !in_range {
-		return {}, .Out_Of_Range, false
-	}
-	return make_time_from_nsec(nsec), .None, false
+	at, detail := parse_time_text(text, h.optional_seconds)
+	return at, detail, false
 }

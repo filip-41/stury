@@ -271,10 +271,8 @@ scan_check_facts :: proc "contextless" (h: ^Scanner, regs: hook.Regs) #no_bounds
 		}
 		facts[kept] = f
 		kept += 1
-		// A trailing `.Instruction` at `count` becomes `.Instruction_Foot` in `builder_place_comments`, which sets its bit.
-		if f.kind != .Comment && (in_nodes || f.kind != .Instruction) {
-			h.b.doc.present += {f.kind}
-		}
+		// `.Comment`, `.Instruction`, and `.Doctype` are finalized and added to `doc.present` by `docbuf.place_comments`.
+		h.b.doc.present += {f.kind} - PLACED_LATER_FACTS
 	}
 	if kept == 0 {
 		context = h.b.ctx

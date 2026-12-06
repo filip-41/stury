@@ -1189,3 +1189,45 @@ decode_token_text_tmp_retains_right_aligned_buffer :: proc(t: ^testing.T) {
 	testing.expect(t, tk.buf != nil)
 	testing.expect_value(t, tk.text, "65535")
 }
+
+// Regression tests: nil `Commit_Result` refusal and `.Wide` `.Tag_Number` fragment fallback to `full_build`.
+@(test)
+splice_document_nil_res_and_wide_tag_fallback :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+	src := transmute([]u8)string(`{"a": 1, "b": 2}`)
+	doc, derr := mj_build(src, alloc)
+	testing.expect_value(t, derr, nil)
+	defer tape.destroy_document(&doc)
+
+	// 1. Nil `res` is cleanly refused with `.No_Document`.
+	_, nerr := edit.splice_document(&doc, nil, {}, mj_walk_fragment, nil, mj_full_build, nil, alloc)
+	nref, is_nref := nerr.(edit.Refusal)
+	testing.expect(t, is_nref && nref.kind == .No_Document)
+
+	// 2. Fragment carrying a `.Wide` `.Tag_Number` fact must fall back to `full_build`.
+	a_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "a")
+	alo, ahi, _ := edit.node_byte_span(&doc, a_n)
+	splices := [1]edit.Splice{{lo = alo, hi = ahi, text = transmute([]u8)string("42"), base_node = a_n, flags = {.Subtree_Only}}}
+	out, recs, rew, aerr := edit.apply_splices(src, splices[:], alloc)
+	testing.expect_value(t, aerr, nil)
+	res := edit.Commit_Result{bytes = out, splices = recs, rewritten = rew, allocator = alloc}
+	defer edit.destroy_commit_result(&res)
+
+	wide_walker :: proc(_: rawptr, s: []u8, r: edit.Byte_Range, ctx: edit.Fragment_Context, a: runtime.Allocator) -> (ft: edit.Fragment_Tape, err: tape.Error) {
+		ft = mj_walk_fragment(nil, s, r, ctx, a) or_return
+		fs := make([]tape.Fact, 1, a) or_return
+		fs[0] = {node = 0, lo = r.lo, n = 0, kind = .Tag_Number, value_at = 0, marks = {.Wide}}
+		ft.facts = fs
+		ft.present += {.Tag_Number}
+		return ft, nil
+	}
+	full_called := false
+	fb_builder :: proc(data: rawptr, s: []u8, a: runtime.Allocator) -> (tape.Document, tape.Error) {
+		(^bool)(data)^ = true
+		return mj_build(s, a)
+	}
+	spliced, serr := edit.splice_document(&doc, &res, {}, wide_walker, nil, fb_builder, &full_called, alloc)
+	testing.expect(t, serr == nil && full_called)
+	defer tape.destroy_document(&spliced)
+}

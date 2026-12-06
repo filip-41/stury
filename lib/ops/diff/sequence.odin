@@ -50,11 +50,16 @@ sequence_edits :: proc(d: ^Differ, xs, ys: []tape.Node_Index, depth: int) -> (re
 	hy := make([]u64, len(ys), d.scratch) or_return
 	rem := make([]bool, len(xs), d.scratch) or_return
 	add := make([]bool, len(ys), d.scratch) or_return
-	for x, i in xs {
-		hx[i] = hash_node(d, 0, x, depth + 1)
-	}
-	for y, j in ys {
-		hy[j] = hash_node(d, 1, y, depth + 1)
+	h0, h1 := d.hashes[0], d.hashes[1]
+	#no_bounds_check {
+		for x, i in xs {
+			h := h0[x]
+			hx[i] = h if h != 0 else hash_node(d, 0, x, depth + 1)
+		}
+		for y, j in ys {
+			h := h1[y]
+			hy[j] = h if h != 0 else hash_node(d, 1, y, depth + 1)
+		}
 	}
 	if d.scratch_gate.failed {
 		return nil, nil, false, .Out_Of_Memory

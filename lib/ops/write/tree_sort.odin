@@ -1,0 +1,220 @@
+package write
+
+import "base:intrinsics"
+import "base:runtime"
+import "core:slice"
+import "stury:lib/core/tape"
+
+// Object key sorting for `Tree` (`sort_keys`, CBOR `length_first`, and `no_dups`).
+
+// Bytewise `a < b` eight bytes at a time, inline where `runtime.string_cmp` is a call per compare.
+@(private = "file", require_results)
+name_less :: #force_inline proc "contextless" (a, b: string) -> bool #no_bounds_check {
+	n := min(len(a), len(b))
+	i := 0
+	for ; i + 8 <= n; i += 8 {
+		x := intrinsics.unaligned_load((^u64be)(raw_data(a)[i:]))
+		y := intrinsics.unaligned_load((^u64be)(raw_data(b)[i:]))
+		if x != y {
+			return x < y
+		}
+	}
+	for ; i < n; i += 1 {
+		if a[i] != b[i] {
+			return a[i] < b[i]
+		}
+	}
+	return len(a) < len(b)
+}
+
+// A member's place in a sort: the first eight bytes of its name, big-endian and zero-padded, decide most compares.
+// While decoding into `w.key_buf` (`buf_n != 0`), `key` temporarily holds the offset in `w.key_buf`.
+@(private = "file")
+Rank :: struct {
+	key:   u64,
+	name:  string,
+	at:    u32,
+	buf_n: u32,
+}
+
+when size_of(int) == 8 {
+	#assert(size_of(Rank) == 32)
+}
+
+@(private = "file")
+name_prefix :: #force_inline proc "contextless" (s: string) -> u64 #no_bounds_check {
+	if len(s) >= 8 {
+		return u64(intrinsics.unaligned_load((^u64be)(raw_data(s))))
+	}
+	x: u64
+	for i in 0 ..< len(s) {
+		x |= u64(s[i]) << uint(56 - 8 * i)
+	}
+	return x
+}
+
+@(private = "file")
+rank_less :: #force_inline proc "contextless" (a, b: Rank, $LENGTH_FIRST: bool) -> bool {
+	when LENGTH_FIRST {
+		if len(a.name) != len(b.name) {
+			return len(a.name) < len(b.name)
+		}
+	}
+	if a.key != b.key {
+		return a.key < b.key
+	}
+	return name_less(a.name, b.name)
+}
+
+@(private = "file")
+sort_ranks :: #force_inline proc(order: []Rank, $LENGTH_FIRST: bool) {
+	slice.stable_sort_by(order, proc(a, b: Rank) -> bool { return rank_less(a, b, LENGTH_FIRST) })
+}
+
+// Collects and sorts object members of `f` into `w.pairs[f.pairs_lo:]`; sets `w.err` and halts walk on failure.
+@(private, cold)
+sort_members :: #force_no_inline proc(w: ^Tree, f: ^Frame) -> bool {
+	f.sorted, f.pairs_lo = true, u32(len(w.pairs))
+	err: runtime.Allocator_Error
+	if count := tape.child_count(w.doc, f.node, w.nodes[f.node]); count > 0 {
+		err = reserve(&w.pairs, int(f.pairs_lo) + count)
+	}
+	listed := false
+	if err == nil && tree_tables(w) {
+		c: tape.Children
+		p: tape.Presence
+		c, p, err = tape.children(w.reader, f.node, w.allocator, .Group)
+		defer tape.destroy_children(&c)
+		if err == nil && p == .Found && c.keys_n != 0 {
+			listed = true
+			for err == nil {
+				key, value, q := tape.next_child(w.reader, &c, .Group)
+				if q != .Found {
+					break
+				}
+				_, err = append(&w.pairs, Pair{cell = tape.cell_key(w.reader, c), key = key, value = value})
+			}
+		}
+	}
+	if !listed && err == nil {
+		for k := f.node + 1; err == nil && k < f.end; {
+			value := tape.node_after(w.doc, k)
+			_, err = append(&w.pairs, Pair{key = k, value = value})
+			k = tape.node_after(w.doc, value)
+		}
+	}
+	if err != nil {
+		w.err = err
+		w.i, w.depth = w.end, 0
+		return false
+	}
+	members := w.pairs[f.pairs_lo:]
+	n := len(members)
+	if n == 0 {
+		return true
+	}
+	order_inline: [64]Rank = ---
+	order := order_inline[:n] if n <= len(order_inline) else nil
+	if order == nil {
+		if order, err = make([]Rank, n, w.allocator); err != nil || len(order) < n {
+			if order != nil {
+				delete(order, w.allocator)
+			}
+			w.err = err if err != nil else .Out_Of_Memory
+			w.i, w.depth = w.end, 0
+			return false
+		}
+	}
+	defer if n > len(order_inline) {
+		delete(order, w.allocator)
+	}
+	clear(&w.key_buf)
+	has_buffered := false
+	for m, idx in members {
+		s: string
+		ok: bool
+		if m.key == tape.NO_NODE {
+			s, ok = text_of_token(w, m.cell)
+		} else if w.nodes[m.key].kind > .Plain {
+			order[idx] = {at = u32(idx)}
+			continue
+		} else {
+			s, ok = text_of(w, m.key)
+		}
+		if !ok {
+			if w.err == nil {
+				w.err = Refused{m.key if m.key != tape.NO_NODE else f.node, .No_Spelling}
+			}
+			w.i, w.depth = w.end, 0
+			return false
+		}
+		if in_scratch(w, s) {
+			when size_of(int) > size_of(u32) {
+				if len(s) > int(max(u32)) {
+					w.err = .Out_Of_Memory
+					w.i, w.depth = w.end, 0
+					return false
+				}
+			}
+			lo := len(w.key_buf)
+			if _, err = append(&w.key_buf, s); err != nil {
+				w.err = err
+				w.i, w.depth = w.end, 0
+				return false
+			}
+			order[idx] = {key = u64(lo), at = u32(idx), buf_n = u32(len(s))}
+			has_buffered = true
+		} else {
+			order[idx] = {key = name_prefix(s), name = s, at = u32(idx)}
+		}
+	}
+	if has_buffered {
+		for &r in order {
+			if r.buf_n != 0 {
+				s := string(w.key_buf[r.key:][:r.buf_n])
+				r.name = s
+				r.key = name_prefix(s)
+			}
+		}
+	}
+	if w.length_first {
+		sort_ranks(order, true)
+	} else {
+		sort_ranks(order, false)
+	}
+	// Reorder `members` in place by following permutation cycles in `order[i].at`.
+	for i in 0 ..< n {
+		src := order[i].at
+		if src == u32(i) || src == max(u32) {
+			continue
+		}
+		saved := members[i]
+		dst := i
+		for {
+			order[dst].at = max(u32)
+			if src == u32(i) {
+				members[dst] = saved
+				break
+			}
+			members[dst] = members[src]
+			dst = int(src)
+			src = order[dst].at
+		}
+	}
+	if w.no_dups {
+		prev := -1
+		for r, idx in order {
+			m := members[idx]
+			if m.key != tape.NO_NODE && w.nodes[m.key].kind > .Plain {
+				continue
+			}
+			if prev >= 0 && r.key == order[prev].key && r.name == order[prev].name {
+				w.err = Refused{m.key if m.key != tape.NO_NODE else f.node, .No_Spelling}
+				w.i, w.depth = w.end, 0
+				return false
+			}
+			prev = idx
+		}
+	}
+	return true
+}

@@ -7,9 +7,9 @@ import "stury:lib/core/tape"
 // depth-budgeted fragment walking, and `commit_document` splicing across formats.
 
 // Maps `f` back to its format-local `Spec` enum when `f.id` falls within `[base_id, base_id + max(S)]`.
-@(require_results)
+@(private = "file", require_results)
 spec_of :: #force_inline proc "contextless" ($S: typeid, f: ^tape.Format, base_id: tape.Format_Id) -> (S, bool) {
-	if f != nil && f.id >= base_id && f.id <= base_id + tape.Format_Id(max(S)) {
+	if f != nil && f.id >= base_id && f.id - base_id <= tape.Format_Id(max(S)) {
 		return S(f.id - base_id), true
 	}
 	return {}, false
@@ -68,7 +68,8 @@ fragment_budget :: proc "contextless" (ctx: Fragment_Context, at: u64, extra_dep
 		return {}, tape.Exceeded{kind = .Depth, at = at}
 	}
 	b = ctx.budget
-	b.depth = max(u32(1), eff_depth - ctx.base_depth) + extra_depth
+	rem := u64(max(u32(1), eff_depth - ctx.base_depth)) + u64(extra_depth)
+	b.depth = u32(min(rem, u64(max(u32))))
 	return b, nil
 }
 
@@ -107,6 +108,9 @@ splice_commit :: proc(
 		in_buf := sub
 		wrapped: []u8
 		if len(c.wrap_prefix) > 0 {
+			if len(c.wrap_prefix) > max(int) - len(sub) {
+				return {}, .Out_Of_Memory
+			}
 			wrapped = alloc_exact_uninit(u8, len(c.wrap_prefix) + len(sub), alloc) or_return
 			copy(wrapped[:len(c.wrap_prefix)], c.wrap_prefix)
 			copy(wrapped[len(c.wrap_prefix):], sub)

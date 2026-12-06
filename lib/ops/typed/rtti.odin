@@ -51,6 +51,7 @@ time_nsec :: #force_inline proc "contextless" (t: time.Time) -> i64 {
 }
 
 // Returns the internal nanosecond timestamp of a `time.Time` stored at `at`.
+@(private)
 time_nsec_ptr :: #force_inline proc "contextless" (at: uintptr) -> i64 {
 	return (^time.Time)(at)^._nsec
 }
@@ -66,30 +67,37 @@ raw_map_len :: #force_inline proc "contextless" (m: runtime.Raw_Map) -> int {
 	return runtime.map_len(m)
 }
 
+@(private)
 raw_map_cap :: #force_inline proc "contextless" (m: runtime.Raw_Map) -> int {
 	return runtime.map_cap(m)
 }
 
+@(private)
 raw_map_data :: #force_inline proc "contextless" (m: runtime.Raw_Map) -> uintptr {
 	return runtime.map_data(m)
 }
 
+@(private)
 raw_map_seed :: #force_inline proc "contextless" (m: runtime.Raw_Map) -> uintptr {
 	return runtime.map_seed(m)
 }
 
+@(private)
 raw_map_log2_cap :: #force_inline proc "contextless" (m: runtime.Raw_Map) -> uintptr {
 	return runtime.map_log2_cap(m)
 }
 
+@(private)
 raw_map_kvh_data :: #force_inline proc "contextless" (m: runtime.Raw_Map, info: ^runtime.Map_Info) -> (ks, vs: uintptr, hs: [^]runtime.Map_Hash, il, ih: uintptr) {
 	return runtime.map_kvh_data_dynamic(m, info)
 }
 
+@(private)
 raw_map_hash_valid :: #force_inline proc "contextless" (h: runtime.Map_Hash) -> bool {
 	return runtime.map_hash_is_valid(h)
 }
 
+@(private)
 raw_map_cell_index :: #force_inline proc "contextless" (base: uintptr, cell_info: ^runtime.Map_Cell_Info, idx: uintptr) -> uintptr {
 	return runtime.map_cell_index_dynamic(base, cell_info, idx)
 }
@@ -98,6 +106,7 @@ raw_map_get :: #force_inline proc "contextless" (m: ^runtime.Raw_Map, info: ^run
 	return runtime.__dynamic_map_get(m, info, info.key_hasher(key, runtime.map_seed(m^)), key) if m.len > 0 else nil
 }
 
+@(private)
 raw_map_get_hashed :: #force_inline proc "contextless" (m: ^runtime.Raw_Map, info: ^runtime.Map_Info, hash: uintptr, key: rawptr) -> rawptr {
 	return runtime.__dynamic_map_get(m, info, hash, key)
 }
@@ -106,18 +115,22 @@ raw_map_set :: #force_inline proc(m: ^runtime.Raw_Map, info: ^runtime.Map_Info, 
 	return runtime.__dynamic_map_set_without_hash(m, info, key, value)
 }
 
+@(private)
 raw_map_entry :: #force_inline proc(m: ^runtime.Raw_Map, info: ^runtime.Map_Info, key, zero_val: rawptr) -> (rawptr, rawptr, bool, runtime.Allocator_Error) {
 	return runtime.__dynamic_map_entry(m, info, key, zero_val)
 }
 
+@(private)
 raw_map_erase :: #force_inline proc "contextless" (m: ^runtime.Raw_Map, info: ^runtime.Map_Info, key: uintptr) -> (uintptr, uintptr, bool) {
 	return runtime.map_erase_dynamic(m, info, key)
 }
 
+@(private)
 raw_map_alloc :: #force_inline proc(info: ^runtime.Map_Info, log2_cap: uintptr, allocator: runtime.Allocator) -> (runtime.Raw_Map, runtime.Allocator_Error) {
 	return runtime.map_alloc_dynamic(info, log2_cap, allocator)
 }
 
+@(private)
 raw_map_rehash :: #force_inline proc(old: runtime.Raw_Map, new: ^runtime.Raw_Map, info: ^runtime.Map_Info) {
 	runtime.map_rehash_dynamic(old, new, info)
 }

@@ -290,9 +290,7 @@ segment_facts :: proc(c: ^Segment_Facts, k: int) {
 	present: tape.Facts
 	for &f in facts {
 		f.node = segment_place(s, f.node)
-		if f.kind != .Comment {
-			present += {f.kind}
-		}
+		present += {f.kind} - PLACED_LATER_FACTS
 	}
 	s.present = present + docbuf.place_comments(c.doc.nodes, facts, len(c.doc.nodes))
 }

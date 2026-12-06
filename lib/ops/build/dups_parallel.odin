@@ -180,7 +180,7 @@ dup_scan_part :: proc(j: ^Dup_Job, k: int) #no_bounds_check {
 		stack[top] = top_entry
 		top += 1
 	}
-	room: [128]Dup_Slot = ---
+	room: [128]Dup_Slot
 	for i in lo ..< hi {
 		for top > 0 && top_end <= i {
 			top -= 1

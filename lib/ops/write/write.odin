@@ -123,7 +123,7 @@ check_options :: #force_inline proc "contextless" (spec, max_spec: u8, opts: Opt
 		if .Framing not_in allowed {
 			return tape.Bad_Option{"options"}
 		}
-		if opts.framing == .Lines && !compact(opts) {
+		if opts.framing > max(Record_Framing) || (opts.framing == .Lines && !compact(opts)) {
 			return tape.Bad_Option{"framing"}
 		}
 	}
@@ -157,7 +157,7 @@ marshal_via_writer :: proc(
 }
 
 // Initial buffer estimate for `doc` under `opts`, avoiding repeated reallocations while capping indent growth.
-@(private, require_results)
+@(private = "file", require_results)
 size_hint :: proc "contextless" (doc: ^tape.Document, opts: Options) -> int {
 	if len(doc.nodes) == 0 || u64(opts.node) >= u64(len(doc.nodes)) {
 		return 0
@@ -448,7 +448,7 @@ put_long :: #force_no_inline proc(out: ^Out, b: []u8) {
 }
 
 // Grows buffer mode to hold `n` bytes past `cursor`; on OOM records `out.err` and resets `cursor` to 0 for scratch reuse.
-@(private = "file")
+@(private)
 grow_buf :: proc(out: ^Out, n: int) -> bool {
 	if n > max(int) - out.cursor {
 		out.err = .Out_Of_Memory

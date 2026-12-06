@@ -818,3 +818,109 @@ group_doc_subtree_remaps_markup_and_html_ext :: proc(t: ^testing.T) {
 		testing.expect_value(t, doc.ext.format.(tape.Html_Ext).ends[1].node, div_el)
 	}
 }
+
+@(test)
+fast_out_stack_oom_sticky_err_grow_and_inline_buf :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. `fast_start_stack` defaults `oom_scratch` to `stack_buf` so OOM never returns a nil write pointer.
+	{
+		stack_buf: [write.ROOM_MAX]u8
+		f: write.Fast_Out
+		testing.expect_value(t, write.fast_start_stack(&f, &stack_buf[0], len(stack_buf), {}, mem.nil_allocator()), nil)
+		defer write.fast_drop(&f)
+		testing.expect(t, f.oom_scratch == &stack_buf[0])
+
+		buf, p, limit := write.fast_buf_state(&f, 64)
+		testing.expect(t, buf == &stack_buf[0] && p == &stack_buf[0] && limit == &stack_buf[len(stack_buf) - 64])
+		nb, np, nl := write.fast_grow(&f, buf, buf[len(stack_buf) - 8:], 64, 64)
+		testing.expect(t, write.fast_has_err(&f))
+		testing.expect(t, nb == &stack_buf[0] && np == &stack_buf[0] && nl == &stack_buf[0])
+		_, ferr := write.fast_finish(&f)
+		testing.expect_value(t, ferr, write.Error(runtime.Allocator_Error.Out_Of_Memory))
+	}
+
+	// 2. Sticky error preservation in `fast_spill_to_heap`: a failed spill followed by a smaller spill must NOT wipe `f.out.err`.
+	{
+		fail := testkit.Failing{backing = context.allocator, fail_at = 0}
+		fa := testkit.failing_allocator(&fail)
+		stack_buf: [128]u8
+		f: write.Fast_Out
+		testing.expect_value(t, write.fast_start_stack(&f, &stack_buf[0], len(stack_buf), {}, fa), nil)
+		defer write.fast_drop(&f)
+		f.out.cursor = 64
+		// First spill fails on alloc #0 -> sets sticky `.Out_Of_Memory`, keeps `on_stack = true`, resets cursor = 0.
+		testing.expect(t, !write.fast_spill_to_heap(&f, 8192))
+		testing.expect_value(t, f.out.err, write.Error(runtime.Allocator_Error.Out_Of_Memory))
+		// Second spill (when allocator would now succeed on alloc #1!) must refuse and keep `f.out.err` intact.
+		testing.expect(t, !write.fast_spill_to_heap(&f, 1))
+		testing.expect_value(t, f.out.err, write.Error(runtime.Allocator_Error.Out_Of_Memory))
+		testing.expect(t, f.on_stack)
+		_, ferr := write.fast_finish(&f)
+		testing.expect_value(t, ferr, write.Error(runtime.Allocator_Error.Out_Of_Memory))
+	}
+
+	// 3. `fast_grow` with `need > ROOM_MAX` (both buffer and sink mode) and `need < slop`.
+	{
+		oom: [64]u8
+		f: write.Fast_Out
+		_, serr := write.fast_start(&f, &oom[0], context.allocator, {}, 0)
+		testing.expect_value(t, serr, nil)
+		defer write.fast_drop(&f)
+		buf, p, _ := write.fast_buf_state(&f, 64)
+		// `need > ROOM_MAX` in buffer mode grows directly without hitting `ROOM_MAX` assert.
+		nb, np, nl := write.fast_grow(&f, buf, p, write.ROOM_MAX + 512, 64)
+		testing.expect(t, !write.fast_has_err(&f))
+		testing.expect(t, uintptr(np) <= uintptr(nl) && f.out.size >= write.ROOM_MAX + 512)
+		// `need < slop` still ensures `slop` bytes ahead of `p` (`p <= limit`).
+		nb, np, nl = write.fast_grow(&f, nb, nb[f.out.size - 16:], 8, 64)
+		testing.expect(t, !write.fast_has_err(&f))
+		testing.expect(t, uintptr(np) <= uintptr(nl))
+		write.fast_sync_cursor(&f, nb, np)
+	}
+	{
+		sink: Buf_Sink
+		buf_sink_init(&sink)
+		defer buf_sink_destroy(&sink)
+		oom: [64]u8
+		f: write.Fast_Out
+		_, serr := write.fast_start(&f, &oom[0], context.allocator, buf_sink_writer(&sink), 0)
+		testing.expect_value(t, serr, nil)
+		defer write.fast_drop(&f)
+		buf, p, _ := write.fast_buf_state(&f, 64)
+		p[0], p[1] = 'o', 'k'
+		// Request `> ROOM_MAX` and `<= SINK_BYTES` when buffer nearly full -> flushes sink cleanly.
+		nb, np, nl := write.fast_grow(&f, buf, buf[write.SINK_BYTES - 16:], write.ROOM_MAX + 256, 64)
+		testing.expect(t, !write.fast_has_err(&f))
+		testing.expect(t, uintptr(np) <= uintptr(nl) && np == nb)
+		testing.expect_value(t, len(sink.data), write.SINK_BYTES - 16)
+		// Request `> SINK_BYTES` in sink mode fails cleanly with `.Out_Of_Memory`.
+		_, _, _ = write.fast_grow(&f, nb, np, write.SINK_BYTES + 1, 64)
+		testing.expect_value(t, f.out.err, write.Error(runtime.Allocator_Error.Out_Of_Memory))
+	}
+
+	// 4. `inline_buf_grow` overflow guard & `Short_Allocator(.Nil_Slice)` safety.
+	{
+		inline_b: [4]u64
+		dyn: [dynamic]u64
+		dyn.allocator = context.allocator
+		defer delete(dyn)
+		s, err := write.inline_buf_grow(inline_b[:], &dyn, 0, max(int) / size_of(u64) + 1)
+		testing.expect(t, s == nil && err == .Out_Of_Memory)
+
+		sa := Short_Allocator{backing = context.allocator, allow_first = 0, mode = .Nil_Slice}
+		dyn2: [dynamic]u64
+		dyn2.allocator = short_allocator(&sa)
+		defer delete(dyn2)
+		s2, err2 := write.inline_buf_grow(inline_b[:], &dyn2, 2, 8)
+		testing.expect(t, s2 == nil && err2 == .Out_Of_Memory)
+	}
+}
+
+@(test)
+check_options_rejects_invalid_framing :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	testing.expect_value(t, write.check_options(0, 0, {framing = write.Record_Framing(99)}, {.Framing}), write.Error(tape.Bad_Option{"framing"}))
+	testing.expect_value(t, write.check_options(0, 0, {framing = .Lines, indent = 2}, {.Framing, .Indent}), write.Error(tape.Bad_Option{"framing"}))
+	testing.expect_value(t, write.check_options(0, 0, {framing = .Lines}, {.Framing}), nil)
+}
