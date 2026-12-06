@@ -8,6 +8,7 @@ import "stury:json"
 import "stury:lib/core/tape"
 import "stury:msgpack"
 import "stury:parquet"
+import "stury:sheet"
 import "stury:toml"
 import "stury:xml"
 import "stury:yaml"
@@ -26,6 +27,7 @@ Family :: enum u8 {
 	Msgpack,
 	Arrow,
 	Parquet,
+	Sheet,
 }
 
 Format_Id :: enum u8 {
@@ -51,6 +53,8 @@ Format_Id :: enum u8 {
 	Arrow,
 	Arrow_Stream,
 	Parquet,
+	Xlsx,
+	Ods,
 }
 
 Spec :: union {
@@ -64,6 +68,7 @@ Spec :: union {
 	msgpack.Spec,
 	arrow.Spec,
 	parquet.Spec,
+	sheet.Spec,
 }
 
 Framing :: enum u8 {
@@ -156,6 +161,8 @@ FORMAT_META := [Format_Id]Format_Meta {
 	.Arrow              = {.Arrow, .Arrow, arrow.Spec.File, tape.FORMAT_ID_ARROW + 0, "arrow", "Apache Arrow IPC", {"feather", "ipc", "arrow:file", "arrow-file", "arrow_file"}, {"arrow", "feather", "ipc"}, .Elements, true, true, false, false, {.Columnar_Buffered_Write}},
 	.Arrow_Stream       = {.Arrow_Stream, .Arrow, arrow.Spec.Stream, tape.FORMAT_ID_ARROW + 1, "arrow:stream", "Apache Arrow IPC Stream", {"arrow-stream", "arrow_stream", "arrows"}, {"arrows"}, .Elements, true, true, false, false, {.Columnar_Buffered_Write}},
 	.Parquet            = {.Parquet, .Parquet, parquet.Spec.Parquet, tape.FORMAT_ID_PARQUET + 0, "parquet", "Apache Parquet", {"pq", "parq"}, {"parquet", "pq", "parq"}, .Elements, true, true, false, false, {.Columnar_Buffered_Write}},
+	.Xlsx               = {.Xlsx, .Sheet, sheet.Spec.Xlsx, tape.FORMAT_ID_XLSX, "xlsx", "Excel (XLSX)", {"excel"}, {"xlsx"}, .Elements, true, true, false, false, {.Columnar_Buffered_Write}},
+	.Ods                = {.Ods, .Sheet, sheet.Spec.Ods, tape.FORMAT_ID_ODS, "ods", "OpenDocument Spreadsheet (ODS)", {"opendocument", "odf"}, {"ods"}, .Elements, true, true, false, false, {.Columnar_Buffered_Write}},
 }
 
 to_tape_framing :: proc "contextless" (f: Framing) -> (tf: tape.Framing, framed: bool) {
@@ -210,6 +217,8 @@ format_handle_of_id :: proc "contextless" (id: Format_Id) -> ^tape.Format {
 	case .Arrow:              return arrow.as(.File)
 	case .Arrow_Stream:       return arrow.as(.Stream)
 	case .Parquet:            return parquet.as(.Parquet)
+	case .Xlsx:               return sheet.as(.Xlsx)
+	case .Ods:                return sheet.as(.Ods)
 	}
 	return nil
 }
@@ -238,6 +247,8 @@ reads_of_id :: proc "contextless" (id: Format_Id) -> ^tape.Reads {
 	case .Arrow:              return arrow.reads(.File)
 	case .Arrow_Stream:       return arrow.reads(.Stream)
 	case .Parquet:            return parquet.reads(.Parquet)
+	case .Xlsx:               return sheet.reads(.Xlsx)
+	case .Ods:                return sheet.reads(.Ods)
 	}
 	return nil
 }

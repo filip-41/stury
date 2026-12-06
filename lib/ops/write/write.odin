@@ -10,8 +10,8 @@ import "stury:lib/core/tape"
 
 Options :: struct {
 	header:      []string,          // delimited column order (nil = first row's keys); invalid with `grow_header` or duplicate names
+	format:      tape.Format_Options, // format-specific options (`Dsv_Options`, `Yaml_Options`, or `Sheet_Options`); foreign family is `Bad_Option{"format"}`
 	node:        tape.Node_Index,   // root value node to write; key nodes are `Bad_Option{"node"}`
-	format:      tape.Format_Options, // format-specific options (`Dsv_Options` or `Yaml_Options`); foreign family is `Bad_Option{"format"}`
 	indent:      u8,                // spaces per level (0 with `!tab` = compact); `tab` wins over `indent` except in YAML
 	tab:         bool,              // indent with tabs instead of `indent` spaces
 	sort_keys:   bool,              // sort object members (and table columns) by decoded key bytes
@@ -21,7 +21,7 @@ Options :: struct {
 }
 
 when size_of(int) == 8 {
-	#assert(size_of(Options) == 32)
+	#assert(size_of(Options) == 64)
 }
 
 Record_Framing :: enum u8 {
@@ -74,12 +74,13 @@ compact :: #force_inline proc "contextless" (opts: Options) -> bool {
 
 // Option capabilities accepted by a format writer/marshaler in `check_options`.
 Option_Flag :: enum u8 {
-	Indent,      // `indent` / `tab`
-	Sort_Keys,   // `sort_keys`
-	Ascii,       // `ascii`
-	Framing,     // `framing` (`.Lines` requires compact output)
-	Yaml_Format, // `tape.Yaml_Options` in `opts.format`
-	Node,        // non-zero `opts.node` (allowed by `write`, refused by `marshal` / `Writer`)
+	Indent,       // `indent` / `tab`
+	Sort_Keys,    // `sort_keys`
+	Ascii,        // `ascii`
+	Framing,      // `framing` (`.Lines` requires compact output)
+	Yaml_Format,  // `tape.Yaml_Options` in `opts.format`
+	Sheet_Format, // `tape.Sheet_Options` in `opts.format`
+	Node,         // non-zero `opts.node` (allowed by `write`, refused by `marshal` / `Writer`)
 }
 
 Option_Flags :: bit_set[Option_Flag; u8]
@@ -96,6 +97,10 @@ check_options :: #force_inline proc "contextless" (spec, max_spec: u8, opts: Opt
 	if opts.format != nil {
 		if .Yaml_Format in allowed {
 			if y, ok := opts.format.(tape.Yaml_Options); !ok || y.dialect > max(tape.Yaml_Dialect) {
+				return tape.Bad_Option{"format"}
+			}
+		} else if .Sheet_Format in allowed {
+			if _, ok := opts.format.(tape.Sheet_Options); !ok {
 				return tape.Bad_Option{"format"}
 			}
 		} else {

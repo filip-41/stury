@@ -47,7 +47,7 @@ opt_arity :: proc(flag: string, cmd := Command.Run, schema_verb := Schema_Verb.N
 	     "-g", "--glob", "--files-from", "--config", "--baseline-root",
 	     "--schema", "--schema-ref", "--schema-draft", "--max-errors", "--report", "--baseline", "--update-baseline", "--package", "--redact",
 	     "--filter", "--seed", "--count", "--old-schema", "--new-schema", "--compat", "--key", "--with",
-	     "--delimiter", "--comment", "--out-delimiter", "--out-comment", "--xml-arrays", "--yaml-schema",
+	     "--delimiter", "--comment", "--out-delimiter", "--out-comment", "--xml-arrays", "--yaml-schema", "--sheet",
 	     "--socket", "--max-cache", "--max-request-bytes", "--idle-timeout", "--conn-timeout", "--max-conns":
 		return 1
 	case "--arg", "--argjson", "--rawfile", "--slurpfile":
@@ -273,6 +273,10 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "args":                rest_mode^ = .Args
 	case "jsonargs":            rest_mode^ = .Json_Args
 	case "no-header":           o.dsv_in.no_header, o.dsv_in_set = true, true; o.cli_set += {.No_Header}
+	case "sheet":
+		if val == "" { return strings.clone("--sheet takes a sheet name or 0-based index", a) }
+		o.sheet_in.sheet = val; o.cli_set += {.Sheet}
+	case "all-sheets":          o.sheet_in.all_sheets = true; o.cli_set += {.All_Sheets}
 	case "infer":               o.infer, o.dsv_in.infer = true, true; o.cli_set += {.Infer}
 	case "ragged":              o.dsv_tolerate += {.Ragged}; o.dsv_in_set = true; o.cli_set += {.Ragged}
 	case "lazy-quotes":         o.dsv_tolerate += {.Bare_Quote}; o.dsv_in_set = true; o.cli_set += {.Lazy_Quotes}

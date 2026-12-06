@@ -40,6 +40,8 @@ STURY_FORMAT_MSGPACK_COMPACT    :: u32(18)
 STURY_FORMAT_ARROW              :: u32(19)
 STURY_FORMAT_ARROW_STREAM       :: u32(20)
 STURY_FORMAT_PARQUET            :: u32(21)
+STURY_FORMAT_XLSX               :: u32(22)
+STURY_FORMAT_ODS                :: u32(23)
 FORMAT_UNKNOWN :: u32(255)
 
 STURY_CAP_REWALK       :: u32(1) << 0
@@ -105,7 +107,7 @@ Arena :: struct {
 Emit_Fn :: #type proc "c" (ctx: rawptr, bytes: [^]u8, n: c.size_t) -> bool
 Jsonpath_Emit_Fn :: #type proc "c" (ctx: rawptr, bytes: [^]u8, n: c.size_t, norm_path: [^]u8, norm_path_len: c.size_t) -> bool
 
-#assert(len(engine.Format_Id) == 22)
+#assert(len(engine.Format_Id) == 24)
 #assert(len(tape.Cap) == 6)
 #assert(len(tape.Fact_Kind) == 17)
 #assert(tape.COMMENTS == {.Comment, .Comment_Inline, .Comment_Foot})
@@ -173,6 +175,8 @@ format_id_from_c :: proc "contextless" (v: u32) -> (id: engine.Format_Id, ok: bo
 	case STURY_FORMAT_ARROW:              return .Arrow, true
 	case STURY_FORMAT_ARROW_STREAM:       return .Arrow_Stream, true
 	case STURY_FORMAT_PARQUET:            return .Parquet, true
+	case STURY_FORMAT_XLSX:               return .Xlsx, true
+	case STURY_FORMAT_ODS:                return .Ods, true
 	}
 	return {}, false
 }
@@ -202,6 +206,8 @@ format_id_to_c :: proc "contextless" (id: engine.Format_Id) -> u32 {
 	case .Arrow:              return STURY_FORMAT_ARROW
 	case .Arrow_Stream:       return STURY_FORMAT_ARROW_STREAM
 	case .Parquet:            return STURY_FORMAT_PARQUET
+	case .Xlsx:               return STURY_FORMAT_XLSX
+	case .Ods:                return STURY_FORMAT_ODS
 	}
 	return FORMAT_UNKNOWN
 }

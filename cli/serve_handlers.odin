@@ -1118,7 +1118,8 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 			serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
 			return
 		}
-		if fr != .Single {
+		fe, _ := engine.entry_of_spec(sp)
+		if fr != .Single && .Columnar_Buffered_Write not_in fe.caps {
 			msg := fmt.aprintf("framed input format %q is not supported for check", from_str, allocator = alloc)
 			defer delete(msg, alloc)
 			serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
@@ -1406,7 +1407,8 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 			serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
 			return
 		}
-		if fr != .Single {
+		fe, _ := engine.entry_of_spec(sp)
+		if fr != .Single && .Columnar_Buffered_Write not_in fe.caps {
 			op_name := "fmt" if is_fmt else "convert"
 			msg := fmt.aprintf("framed input format %q is not supported for %s", from_str, op_name, allocator = alloc)
 			defer delete(msg, alloc)
@@ -1442,6 +1444,13 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 				return
 			}
 			to_spec, to_framing = sp, fr
+		}
+	} else if is_fmt {
+		if te, tok := engine.entry_of_spec(to_spec); tok && te.binary {
+			msg := fmt.aprintf("binary output format %q is not supported over NDJSON", te.name, allocator = alloc)
+			defer delete(msg, alloc)
+			serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
+			return
 		}
 	}
 

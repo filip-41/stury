@@ -16,7 +16,7 @@ odin build . -collection:stury=vendor/stury -o:speed
 
 You can import either:
 
-- **Per-format packages** (`stury:json`, `stury:dsv`, `stury:toml`, `stury:yaml`, `stury:xml`, `stury:html`, `stury:cbor`, `stury:msgpack`, `stury:arrow`, `stury:parquet`): each re-exports the document, path, record, error, and typed types you need, and when passed a constant `Spec`, lets the linker dead-strip every other spec and format.
+- **Per-format packages** (`stury:json`, `stury:dsv`, `stury:toml`, `stury:yaml`, `stury:xml`, `stury:html`, `stury:cbor`, `stury:msgpack`, `stury:arrow`, `stury:parquet`, `stury:sheet`): each re-exports the document, path, record, error, and typed types you need, and when passed a constant `Spec`, lets the linker dead-strip every other spec and format.
 - **The unified facade** (`stury:stury`): dynamically dispatches across all registered formats via `stury:engine`, adding format detection, cross-format conversion (`stury.format`), diffing, schema checking, CSS selection, table/Markdown rendering, and jq/JSONPath evaluation.
 
 ## Quick start
@@ -93,6 +93,7 @@ main :: proc() {
 | `stury:msgpack` | MessagePack and compact shortest-encoding MessagePack |
 | `stury:arrow` | Apache Arrow IPC File (`.File`) and Stream (`.Stream`) with LZ4/Zstd decompression, column pruning, parallel batches, and `rules.Description` schema mapping |
 | `stury:parquet` | Apache Parquet with Uncompressed/Snappy/Gzip/LZ4_RAW/Zstd decompression, v1/v2/dictionary/delta pages, nested Dremel assembly, row-group statistics pushdown, parallel row-group scans, and `rules.Description` schema mapping |
+| `stury:sheet` | Freestanding Excel (`.xlsx`) and OpenDocument Spreadsheet (`.ods`) workbooks with ZIP/DEFLATE validation, shared/inline strings, sparse columns, multi-sheet selection, and rewrite-only tabular writing |
 | `stury:lib/base/zstd` | Freestanding pure-Odin RFC 8878 Zstandard decoder with strict decompression-bomb bounds |
 | `stury:jq` | jq 1.8.2 compiler, demand analyzer, VM, relational join helpers, and `~<lang>(...)` embedding |
 | `stury:jsonpath` | RFC 9535 JSONPath compiler, demand analyzer, and evaluator |
@@ -123,8 +124,9 @@ Each format package defines a `Spec` enum, all combined in `stury.Spec` (`engine
 | `stury:msgpack` | `.Msgpack`, `.Compact` |
 | `stury:arrow` | `.File`, `.Stream` |
 | `stury:parquet` | `.Parquet` |
+| `stury:sheet` | `.Xlsx`, `.Ods` |
 
-Format-specific options pass through `tape.Options.format` (`tape.Dsv_Options`, `tape.Xml_Options`, `tape.Yaml_Options` with `dialect` in `.Core`, `.Json`, `.Failsafe`, or `.Yaml_1_1`). Passing options belonging to another format family returns `tape.Bad_Option`.
+Format-specific options pass through `tape.Options.format` (`tape.Dsv_Options`, `tape.Xml_Options`, `tape.Yaml_Options` with `dialect` in `.Core`, `.Json`, `.Failsafe`, or `.Yaml_1_1`, and `tape.Sheet_Options` with `sheet`, `no_header`, and `all_sheets`). Passing options belonging to another format family returns `tape.Bad_Option`.
 
 `stury.format_by_name(name)`, `stury.format_of_path(path)`, and `stury.detect_format(bytes)` look up or detect formats dynamically (`toml` and `.toml` map to `toml.Spec.Toml_1_1`, matching the `stury:toml` package default, `stury:engine`, and the CLI).
 
@@ -281,7 +283,7 @@ cfg: Config
 err := json.unmarshal(src, &cfg, .Json)
 ```
 
-- Struct tags check the format's tag key first (`json`, `toml`, `yaml`, `xml`, `csv`/`dsv`, `cbor`, `msgpack`, `arrow`, `parquet`), falling back to `stury:"..."`.
+- Struct tags check the format's tag key first (`json`, `toml`, `yaml`, `xml`, `csv`/`dsv`, `cbor`, `msgpack`, `arrow`, `parquet`, `sheet`), falling back to `stury:"..."`.
 - When decoding or encoding many values of the same type `T`, precompile a `Plan` once with `plan, err := json.plan_make(Config)` (`defer json.plan_destroy(&plan)`) and pass it in `Unmarshal_Options{plan = &plan}` or as `plan = &plan` to `marshal` / `marshal_to`.
 - Cross-format typed I/O is also available via `stury.unmarshal(src, &cfg, spec)` and `stury.marshal(&cfg, spec)`.
 

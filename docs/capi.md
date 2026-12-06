@@ -1,6 +1,6 @@
 # C API (`libstury`)
 
-`capi/stury.h` exposes a C99/C11/C\+\+11 ABI for the `stury` multi-format engine: validation, document building and inspection, cross-format conversion, lossless overlay editing, JSON Schema (Drafts 4–2020-12, defaulting to 2020-12) streaming validation, jq queries, RFC 9535 JSONPath queries, and stateless SQL queries across all 22 registered format specs (with transparent gzip and zstd decompression).
+`capi/stury.h` exposes a C99/C11/C\+\+11 ABI for the `stury` multi-format engine: validation, document building and inspection, cross-format conversion, lossless overlay editing, JSON Schema (Drafts 4–2020-12, defaulting to 2020-12) streaming validation, jq queries, RFC 9535 JSONPath queries, and stateless SQL queries across all 24 registered format specs (with transparent gzip and zstd decompression).
 
 ## Building `libstury`
 
@@ -120,6 +120,8 @@ Sentinels: `STURY_NO_BYTE` (`UINT64_MAX`), `STURY_ROOT` (`0`), `STURY_NO_NODE` (
 | `STURY_FORMAT_ARROW` | `19` | Apache Arrow IPC File (Feather v2) |
 | `STURY_FORMAT_ARROW_STREAM` | `20` | Apache Arrow IPC Stream |
 | `STURY_FORMAT_PARQUET` | `21` | Apache Parquet |
+| `STURY_FORMAT_XLSX` | `22` | Excel Workbook (`.xlsx`) |
+| `STURY_FORMAT_ODS` | `23` | OpenDocument Spreadsheet (`.ods`) |
 | `STURY_FORMAT_UNKNOWN` | `255` | Sentinel returned on failed lookup/detection |
 
 ### Capabilities (`stury_caps_t`)

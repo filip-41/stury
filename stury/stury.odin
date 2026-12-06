@@ -222,6 +222,7 @@ check_schema_plan :: proc(
 	dsv_opts := tape.Dsv_Options{},
 	yaml_opts := tape.Yaml_Options{},
 	xml_opts := tape.Xml_Options{},
+	sheet_opts := tape.Sheet_Options{},
 ) -> schema_check.Result {
 	eff, _, owned, derr := engine.maybe_decompress(src, spec, {max_output = opts.budget.memory}, allocator)
 	if derr != .None {
@@ -234,7 +235,7 @@ check_schema_plan :: proc(
 		}
 	}
 	defer if owned { delete(eff, allocator) }
-	return engine.check_schema(eff, spec, plan, opts, sink, allocator, dsv_opts, yaml_opts, xml_opts)
+	return engine.check_schema(eff, spec, plan, opts, sink, allocator, dsv_opts, yaml_opts, xml_opts, sheet_opts)
 }
 
 @(private = "file", require_results)
@@ -248,11 +249,12 @@ check_schema_compiled :: proc(
 	dsv_opts := tape.Dsv_Options{},
 	yaml_opts := tape.Yaml_Options{},
 	xml_opts := tape.Xml_Options{},
+	sheet_opts := tape.Sheet_Options{},
 ) -> schema_check.Result {
 	if compiled == nil {
 		return {valid = false, err = {kind = .Bad_Option, keyword = "schema"}}
 	}
-	return check_schema_plan(src, spec, &compiled.plan, opts, sink, allocator, dsv_opts, yaml_opts, xml_opts)
+	return check_schema_plan(src, spec, &compiled.plan, opts, sink, allocator, dsv_opts, yaml_opts, xml_opts, sheet_opts)
 }
 
 @(private = "file", require_results)

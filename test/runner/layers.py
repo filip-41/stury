@@ -8,7 +8,7 @@ from .targets import REPO_ROOT
 
 LAYERS = ["lib/base", "lib/core", "lib/ops", "lib/schema", "lib/query"]
 CODECS = frozenset({"lib/codec/binary", "lib/codec/markup"})
-FORMATS = frozenset({"arrow", "cbor", "dsv", "html", "json", "msgpack", "parquet", "toml", "xml", "yaml"})
+FORMATS = frozenset({"arrow", "cbor", "dsv", "html", "json", "msgpack", "parquet", "sheet", "toml", "xml", "yaml"})
 FORMAT_CODECS = {
     "cbor": "lib/codec/binary",
     "msgpack": "lib/codec/binary",

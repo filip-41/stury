@@ -1043,3 +1043,75 @@ serve_fifo_budgeted_file_framing_and_config_regressions :: proc(t: ^testing.T) {
 	)
 	testing.expect_value(t, code, 0)
 }
+
+@(test)
+serve_xlsx_ods_convert_and_check :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+	sock_path, owned_in_tmp := make_test_sock_path(t, dir)
+	defer {
+		if owned_in_tmp { os.remove(sock_path) }
+		delete(sock_path)
+	}
+
+	src_json := write_tmp_file(t, dir, "rows.json", transmute([]u8)string(`[{"id":1,"city":"Prague"}]`))
+	defer delete(src_json)
+
+	rx := invoke({"fmt", "--to", "xlsx", src_json}); defer run_out_destroy(&rx)
+	testing.expectf(t, rx.code == 0, "fmt xlsx: %s", rx.stderr)
+	p_xlsx := write_tmp_file(t, dir, "rows.xlsx", transmute([]u8)rx.stdout); defer delete(p_xlsx)
+
+	ro := invoke({"fmt", "--to", "ods", src_json}); defer run_out_destroy(&ro)
+	testing.expectf(t, ro.code == 0, "fmt ods: %s", ro.stderr)
+	p_ods := write_tmp_file(t, dir, "rows.ods", transmute([]u8)ro.stdout); defer delete(p_ods)
+
+	code := run_serve_live(
+		t,
+		{"serve", "--socket", sock_path, "--allow-files", "--schema-ref", dir},
+		sock_path,
+		dir,
+		proc(ctx: ^Serve_Driver_Ctx) {
+			fd := unix_connect(ctx.sock_path)
+			if fd < 0 { serve_fail(ctx, "connect failed"); return }
+			defer posix.close(fd)
+			rbuf := make([dynamic]u8, ctx.alloc)
+			defer delete(rbuf)
+
+			// 1. `convert` xlsx -> json
+			r1, ok1 := sock_rpc(fd, &rbuf, `{"id":1,"op":"convert","from":"xlsx","to":"json","compact":true,"file":"rows.xlsx"}`, ctx.alloc)
+			defer delete(r1, ctx.alloc)
+			if !ok1 || !strings.contains(r1, `"ok":true`) || !strings.contains(r1, `\"city\":\"Prague\"`) {
+				serve_fail(ctx, fmt.aprintf("convert xlsx->json failed: %s", r1, allocator = ctx.alloc)); return
+			}
+
+			// 2. `convert` ods -> json
+			r2, ok2 := sock_rpc(fd, &rbuf, `{"id":2,"op":"convert","from":"ods","to":"json","compact":true,"file":"rows.ods"}`, ctx.alloc)
+			defer delete(r2, ctx.alloc)
+			if !ok2 || !strings.contains(r2, `"ok":true`) || !strings.contains(r2, `\"city\":\"Prague\"`) {
+				serve_fail(ctx, fmt.aprintf("convert ods->json failed: %s", r2, allocator = ctx.alloc)); return
+			}
+
+			// 3. `check` on xlsx and ods
+			r3, ok3 := sock_rpc(fd, &rbuf, `{"id":3,"op":"check","from":"xlsx","file":"rows.xlsx"}`, ctx.alloc)
+			defer delete(r3, ctx.alloc)
+			if !ok3 || !strings.contains(r3, `"valid":true`) {
+				serve_fail(ctx, fmt.aprintf("check xlsx failed: %s", r3, allocator = ctx.alloc)); return
+			}
+			r4, ok4 := sock_rpc(fd, &rbuf, `{"id":4,"op":"check","from":"ods","file":"rows.ods"}`, ctx.alloc)
+			defer delete(r4, ctx.alloc)
+			if !ok4 || !strings.contains(r4, `"valid":true`) {
+				serve_fail(ctx, fmt.aprintf("check ods failed: %s", r4, allocator = ctx.alloc)); return
+			}
+
+			// 4. `fmt` on binary xlsx cleanly refuses binary NDJSON output
+			r5, ok5 := sock_rpc(fd, &rbuf, `{"id":5,"op":"fmt","from":"xlsx","file":"rows.xlsx"}`, ctx.alloc)
+			defer delete(r5, ctx.alloc)
+			if !ok5 || !strings.contains(r5, `"code":"UNSUPPORTED_FORMAT"`) {
+				serve_fail(ctx, fmt.aprintf("fmt xlsx expected UNSUPPORTED_FORMAT, got: %s", r5, allocator = ctx.alloc)); return
+			}
+
+			cli.serve_request_stop()
+		},
+	)
+	testing.expect_value(t, code, 0)
+}

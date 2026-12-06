@@ -45,6 +45,9 @@ FORMAT_ID_HTML    :: Format_Id(16) // 16..17: Html, Fragment
 FORMAT_ID_MSGPACK :: Format_Id(18) // 18..19: Msgpack, Compact
 FORMAT_ID_ARROW   :: Format_Id(20) // 20..21: File, Stream
 FORMAT_ID_PARQUET :: Format_Id(22) // 22: Parquet
+FORMAT_ID_SHEET   :: Format_Id(23) // 23..24: Xlsx, Ods
+FORMAT_ID_XLSX    :: FORMAT_ID_SHEET + 0
+FORMAT_ID_ODS     :: FORMAT_ID_SHEET + 1
 
 // Common options accepted by every format's read entry points (`validate`, `build`, `find`, `scan`, `records`).
 Options :: struct {
@@ -76,6 +79,7 @@ Format_Options :: union {
 	Dsv_Options,
 	Xml_Options,
 	Yaml_Options,
+	Sheet_Options,
 }
 
 // The family of `Format_Options` a format's reads take, `.None` for a format with no options of its own.
@@ -85,6 +89,7 @@ Options_Family :: enum u8 {
 	Dsv,
 	Xml,
 	Yaml,
+	Sheet,
 }
 
 // `Bad_Option{"format"}` when `opts.format` holds the options of a family other than `f`'s, and
@@ -108,6 +113,10 @@ options_refused :: #force_inline proc "contextless" (f: ^Format, opts: Options) 
 		}
 	case Yaml_Options:
 		if f.options == .Yaml && o.dialect <= max(Yaml_Dialect) {
+			return nil
+		}
+	case Sheet_Options:
+		if f.options == .Sheet {
 			return nil
 		}
 	}
@@ -167,6 +176,13 @@ Yaml_Dialect :: enum u8 {
 // The options of a YAML text. They change how scalars resolve during reads, so a document records none of them.
 Yaml_Options :: struct {
 	dialect: Yaml_Dialect,
+}
+
+// The options of a spreadsheet workbook (XLSX / ODS).
+Sheet_Options :: struct {
+	sheet:      string, // target sheet name or 0-based index ("" = first sheet)
+	no_header:  bool,   // read/write rows as arrays rather than header-keyed objects
+	all_sheets: bool,   // read all sheets as an object `{sheet_name: [rows...]}`
 }
 
 // Static descriptor for one format specification (e.g. JSON, JSONC, JSON5), stored in rodata.

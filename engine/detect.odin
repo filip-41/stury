@@ -13,6 +13,7 @@ import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:msgpack"
 import "stury:parquet"
+import "stury:sheet"
 import "stury:toml"
 import "stury:xml"
 import "stury:yaml"
@@ -145,6 +146,11 @@ detect_format :: proc(src: []u8, allocator := context.allocator) -> (entry: Form
 	if len(src) >= 12 && src[0] == 0xFF && src[1] == 0xFF && src[2] == 0xFF && src[3] == 0xFF {
 		if arrow.validate(src, .Stream, {}, allocator) == nil {
 			return entry_of_detect(.Arrow_Stream, .Elements)
+		}
+	}
+	if len(src) >= 22 && src[0] == 'P' && src[1] == 'K' && src[2] == 0x03 && src[3] == 0x04 {
+		if sp, sok := sheet.detect(src, allocator); sok {
+			return entry_of_detect(.Xlsx if sp == .Xlsx else .Ods, .Elements)
 		}
 	}
 	bom := spell.bom_length(src)

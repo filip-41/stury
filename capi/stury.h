@@ -85,6 +85,8 @@ enum {
     STURY_FORMAT_ARROW              = 19,
     STURY_FORMAT_ARROW_STREAM       = 20,
     STURY_FORMAT_PARQUET            = 21,
+    STURY_FORMAT_XLSX               = 22,
+    STURY_FORMAT_ODS                = 23,
     STURY_FORMAT_UNKNOWN            = 255
 };
 

@@ -36,6 +36,7 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 			"baseline", "update-baseline", "no-baseline", "baseline-root",
 			"jsonpath", "sql", "no-config",
 			"arrow", "arrow:stream", "parquet",
+			"xlsx", "ods", "sheet", "all-sheets",
 		}) {
 			testing.expectf(t, strings.contains(r.stdout, tok), "completions %s missing %q", sh, tok)
 		}

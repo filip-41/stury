@@ -97,9 +97,9 @@ Each probe imports `bench "bench:harness"` (`bench/harness/harness.odin`):
 
 Every run writes `summary.md`, `result.json`, `a.asm`, `b.asm`, and `asm.diff` into `build/bench/runs/<timestamp>-<pid>/`.
 
-### Committed probes (34)
+### Committed probes (35)
 
-All 34 probes under `bench/probes/` are checked by `make lint` and `stury-bench check`:
+All 35 probes under `bench/probes/` are checked by `make lint` and `stury-bench check`:
 
 | Group | Probes |
 | --- | --- |
@@ -107,7 +107,7 @@ All 34 probes under `bench/probes/` are checked by `make lint` and `stury-bench 
 | Operations & rendering | `write`, `edit`, `diff`, `css`, `typed`, `render` |
 | Query & engine | `query`, `jq`, `jsonpath`, `sql`, `engine` |
 | Schema & models | `rules`, `check`, `schema`, `ddl`, `model`, `xsd` |
-| Formats | `json`, `dsv`, `toml`, `yaml`, `xml`, `html`, `cbor`, `msgpack`, `arrow`, `parquet` |
+| Formats | `json`, `dsv`, `toml`, `yaml`, `xml`, `html`, `cbor`, `msgpack`, `arrow`, `parquet`, `sheet` |
 
 ### Adding a probe
 

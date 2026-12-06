@@ -20,6 +20,7 @@ import "stury:lib/schema/schema"
 import "stury:msgpack"
 import "stury:parquet"
 import "stury:render"
+import "stury:sheet"
 import "stury:toml"
 import "stury:xml"
 import "stury:yaml"
@@ -186,6 +187,7 @@ write :: proc(doc: ^tape.Document, to: Spec, opts := ops_write.Options{}, alloca
 	case msgpack.Spec: return msgpack.write(doc, target, opts, allocator)
 	case arrow.Spec:   return arrow.write(doc, target, opts, {}, allocator)
 	case parquet.Spec: return parquet.write(doc, target, opts, {}, allocator)
+	case sheet.Spec:   return sheet.write(doc, target, opts, allocator)
 	case nil:
 	}
 	return nil, {}, tape.Bad_Option{"to"}
@@ -204,6 +206,7 @@ write_to :: proc(sink: io.Writer, doc: ^tape.Document, to: Spec, opts := ops_wri
 	case msgpack.Spec: return msgpack.write_to(sink, doc, target, opts, allocator)
 	case arrow.Spec:   return arrow.write_to(sink, doc, target, opts, {}, allocator)
 	case parquet.Spec: return parquet.write_to(sink, doc, target, opts, {}, allocator)
+	case sheet.Spec:   return sheet.write_to(sink, doc, target, opts, allocator)
 	case nil:
 	}
 	return {}, tape.Bad_Option{"to"}
@@ -229,6 +232,7 @@ unmarshal :: proc(
 	case msgpack.Spec: return msgpack.unmarshal(src, target, s, read, opts, allocator)
 	case arrow.Spec:   return arrow.unmarshal(src, target, s, read, opts, allocator)
 	case parquet.Spec: return parquet.unmarshal(src, target, s, read, opts, allocator)
+	case sheet.Spec:   return sheet.unmarshal(src, target, s, read, opts, allocator)
 	case nil:
 	}
 	return tape.Bad_Option{"spec"}
@@ -256,6 +260,7 @@ marshal :: proc(
 	case msgpack.Spec: return msgpack.marshal(value, s, opts, plan, allocator)
 	case arrow.Spec:   return arrow.marshal(value, s, opts, plan, allocator)
 	case parquet.Spec: return parquet.marshal(value, s, opts, {}, plan, allocator)
+	case sheet.Spec:   return sheet.marshal(value, s, opts, plan, allocator)
 	case nil:
 	}
 	return nil, tape.Bad_Option{"to"}
@@ -281,6 +286,7 @@ marshal_to :: proc(
 	case msgpack.Spec: return msgpack.marshal_to(sink, value, s, opts, plan, allocator)
 	case arrow.Spec:   return arrow.marshal_to(sink, value, s, opts, plan, allocator)
 	case parquet.Spec: return parquet.marshal_to(sink, value, s, opts, {}, plan, allocator)
+	case sheet.Spec:   return sheet.marshal_to(sink, value, s, opts, plan, allocator)
 	case nil:
 	}
 	return tape.Bad_Option{"to"}
@@ -311,7 +317,7 @@ format_to :: proc(sink: io.Writer, src: []u8, from, to: Spec, read := tape.Optio
 }
 
 @(require_results)
-check_schema :: proc(src: []u8, spec: Spec, plan: ^schema_check.Plan, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator, dsv_opts := tape.Dsv_Options{}, yaml_opts := tape.Yaml_Options{}, xml_opts := tape.Xml_Options{}) -> schema_check.Result {
+check_schema :: proc(src: []u8, spec: Spec, plan: ^schema_check.Plan, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator, dsv_opts := tape.Dsv_Options{}, yaml_opts := tape.Yaml_Options{}, xml_opts := tape.Xml_Options{}, sheet_opts := tape.Sheet_Options{}) -> schema_check.Result {
 	switch s in spec {
 	case json.Spec:    return json.check(src, plan, s, opts, sink, allocator)
 	case toml.Spec:    return toml.check(src, plan, s, opts, sink, allocator)
@@ -323,6 +329,7 @@ check_schema :: proc(src: []u8, spec: Spec, plan: ^schema_check.Plan, opts := sc
 	case msgpack.Spec: return msgpack.check(src, plan, s, opts, sink, allocator)
 	case arrow.Spec:   return arrow.check(src, plan, s, opts, sink, allocator)
 	case parquet.Spec: return parquet.check(src, plan, s, opts, sink, allocator)
+	case sheet.Spec:   return sheet.check(src, plan, s, opts, sink, allocator, sheet_opts)
 	case nil:
 	}
 	return {valid = false, err = {kind = .Bad_Option, keyword = "spec"}}
@@ -395,6 +402,9 @@ same_edit_family :: proc "contextless" (base, target: Spec) -> bool {
 	case msgpack.Spec: _, ok := target.(msgpack.Spec); return ok
 	case arrow.Spec:   _, ok := target.(arrow.Spec); return ok
 	case parquet.Spec: _, ok := target.(parquet.Spec); return ok
+	case sheet.Spec:
+		t, ok := target.(sheet.Spec)
+		return ok && b == t
 	case dsv.Spec:
 		t, ok := target.(dsv.Spec)
 		return ok && b == t
@@ -430,6 +440,7 @@ commit_same_family :: proc(ov: ^edit.Overlay, resolved: Spec, eff_opts: edit.Opt
 	case msgpack.Spec: return msgpack.commit(ov, s, eff_opts, allocator)
 	case arrow.Spec:   return arrow.commit(ov, s, eff_opts, allocator)
 	case parquet.Spec: return parquet.commit(ov, s, eff_opts, allocator)
+	case sheet.Spec:   return sheet.commit(ov, s, eff_opts, allocator)
 	case nil:
 	}
 	return {}, tape.Bad_Option{"target"}
@@ -448,6 +459,7 @@ commit_same_family_document :: proc(ov: ^edit.Overlay, resolved: Spec, eff_opts:
 	case msgpack.Spec: return msgpack.commit_document(ov, s, eff_opts, allocator)
 	case arrow.Spec:   return arrow.commit_document(ov, s, eff_opts, allocator)
 	case parquet.Spec: return parquet.commit_document(ov, s, eff_opts, allocator)
+	case sheet.Spec:   return sheet.commit_document(ov, s, eff_opts, allocator)
 	case nil:
 	}
 	return {}, {}, tape.Bad_Option{"target"}

@@ -286,16 +286,26 @@ detect_file_spec :: proc(o: ^Options, path: string, alloc := context.allocator) 
 	} else if o.seq {
 		fr = .Seq
 	} else if path != "-" && path != "" {
+		matched_rule := false
 		if o.project_config != nil && o.project_config.loaded {
 			if rsp, rfr, rok := config_rule_format_for_path(o.project_config, path, alloc); rok {
-				return promote_yaml_spec(o, rsp), rfr
+				sp, fr = rsp, rfr
+				matched_rule = true
 			}
 		}
-		if dsp, ffr, ok := detect_path_format(path); ok {
-			sp, fr = dsp, ffr
+		if !matched_rule {
+			if dsp, ffr, ok := detect_path_format(path); ok {
+				sp, fr = dsp, ffr
+			}
 		}
 	}
-	return promote_yaml_spec(o, sp), fr
+	sp = promote_yaml_spec(o, sp)
+	if o.sheet_in.all_sheets {
+		if se, sok := engine.entry_of_spec(sp); sok && se.family == .Sheet {
+			fr = .Single
+		}
+	}
+	return sp, fr
 }
 
 // Attaches format-specific read options strictly to matching format families.
@@ -317,6 +327,10 @@ read_opts_of :: proc(o: ^Options, sp: engine.Spec, runner: ^tape.Runner) -> tape
 		if o.infer { ro.format = tape.Xml_Options{infer = true} }
 	case .Yaml:
 		if o.yaml_schema_set { ro.format = tape.Yaml_Options{dialect = o.yaml_schema} }
+	case .Sheet:
+		so := o.sheet_in
+		so.no_header = o.dsv_in.no_header
+		if so.sheet != "" || so.no_header || so.all_sheets { ro.format = so }
 	}
 	return ro
 }

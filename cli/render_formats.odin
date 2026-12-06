@@ -458,7 +458,7 @@ refusal_reason_text :: proc(e: engine.Write_Refused, doc: ^tape.Document, to: en
 	case .Dsv:
 		if nk == .Null { return "lone null cell cannot be spelled in delimited format" }
 		if nk == .String { return "cell contains characters unspellable in target delimited format" }
-	case .Cbor, .Msgpack, .Arrow, .Parquet:
+	case .Cbor, .Msgpack, .Arrow, .Parquet, .Sheet:
 	}
 	return msgs[e.why]
 }

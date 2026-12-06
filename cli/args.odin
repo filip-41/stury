@@ -112,6 +112,8 @@ Cli_Flag :: enum u8 {
 	Out_No_Header,
 	Crlf,
 	Grow_Header,
+	Sheet,
+	All_Sheets,
 }
 
 Options :: struct {
@@ -221,6 +223,7 @@ Options :: struct {
 	compat:               Compat,
 	dsv_in:            tape.Dsv_Options,
 	dsv_out:           tape.Dsv_Options,
+	sheet_in:          tape.Sheet_Options,
 	dsv_tolerate:      tape.Tolerances,
 	xml_tolerate:      tape.Tolerances,
 	xml_arrays:        tape.Xml_Arrays,
@@ -341,8 +344,8 @@ validate_input_family :: proc(o: ^Options, flag: string, fam: engine.Family, lab
 		}
 		return ""
 	}
-	if !o.walked {
-		if o.files_from != "" {
+	if !o.walked && o.project_config == nil {
+		if o.files_from != "" || o.config_file != "" {
 			return ""
 		}
 		for p in o.files {
@@ -381,7 +384,7 @@ validate_input_family :: proc(o: ^Options, flag: string, fam: engine.Family, lab
 
 @(private)
 validate_resolved_input_families :: proc(o: ^Options) -> string {
-	if !o.walked {
+	if !o.walked && o.project_config == nil {
 		return ""
 	}
 	if .Xml_Arrays in o.cli_set {
@@ -396,6 +399,16 @@ validate_resolved_input_families :: proc(o: ^Options) -> string {
 	}
 	if .Merge_Keys in o.cli_set || .Alias_Limit in o.cli_set {
 		if e := validate_input_family(o, "--merge-keys" if (.Merge_Keys in o.cli_set) else "--alias-limit", .Yaml, "YAML", "yaml", allow_null = false); e != "" { return e }
+	}
+	to_is_sheet := false
+	if o.has_to && o.to_render == .None {
+		if te, tok := engine.entry_of_spec(o.to_spec); tok && te.family == .Sheet { to_is_sheet = true }
+	}
+	if .All_Sheets in o.cli_set {
+		if e := validate_input_family(o, "--all-sheets", .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
+	}
+	if .Sheet in o.cli_set && !to_is_sheet {
+		if e := validate_input_family(o, "--sheet", .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
 	}
 	return ""
 }
@@ -556,15 +569,38 @@ validate_options :: proc(o: ^Options) -> string {
 			return fmt.aprintf("--seq applies to JSON text sequences, not --from %s", fe.name, allocator = a)
 		}
 	}
+	if o.sheet_in.sheet != "" && o.sheet_in.all_sheets {
+		return strings.clone("--sheet and --all-sheets are mutually exclusive", a)
+	}
 	if o.dsv_in_set && o.has_from {
 		if fe, ok := engine.entry_of_spec(o.from_spec); ok && !fe.tabular {
-			flag := "--no-header" if o.dsv_in.no_header else
-				"--delimiter" if o.dsv_in.delimiter != 0 else
-				"--comment" if o.dsv_in.comment != 0 else
-				"--ragged" if .Ragged in o.dsv_tolerate else
-				"--lazy-quotes"
-			return fmt.aprintf("%s applies to CSV/TSV/DSV input, not --from %s", flag, fe.name, allocator = a)
+			if fe.family == .Sheet {
+				dsv_only := "--delimiter" if o.dsv_in.delimiter != 0 else
+					"--comment" if o.dsv_in.comment != 0 else
+					"--ragged" if .Ragged in o.dsv_tolerate else
+					"--lazy-quotes" if .Bare_Quote in o.dsv_tolerate else ""
+				if dsv_only != "" {
+					return fmt.aprintf("%s applies to CSV/TSV/DSV input, not --from %s", dsv_only, fe.name, allocator = a)
+				}
+			} else {
+				flag := "--no-header" if o.dsv_in.no_header else
+					"--delimiter" if o.dsv_in.delimiter != 0 else
+					"--comment" if o.dsv_in.comment != 0 else
+					"--ragged" if .Ragged in o.dsv_tolerate else
+					"--lazy-quotes"
+				return fmt.aprintf("%s applies to CSV/TSV/DSV input, not --from %s", flag, fe.name, allocator = a)
+			}
 		}
+	}
+	to_is_sheet := false
+	if o.has_to && o.to_render == .None {
+		if te, tok := engine.entry_of_spec(o.to_spec); tok && te.family == .Sheet { to_is_sheet = true }
+	}
+	if o.sheet_in.all_sheets {
+		if e := validate_input_family(o, "--all-sheets", .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
+	}
+	if o.sheet_in.sheet != "" && !to_is_sheet {
+		if e := validate_input_family(o, "--sheet", .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
 	}
 	if o.xml_arrays_set {
 		has_one_diff_schema := (o.old_schema != "") != (o.new_schema != "")
@@ -667,7 +703,7 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 }
 
 @(private)
-HELP_MAIN :: "stury - JSON, JSONC, JSON5, TOML, XML, CSV/TSV, CBOR, YAML, HTML and MessagePack processor [version " + VERSION + "]\n" +
+HELP_MAIN :: "stury - JSON, JSONC, JSON5, TOML, XML, CSV/TSV, CBOR, YAML, HTML, MessagePack, Arrow, Parquet, XLSX and ODS processor [version " + VERSION + "]\n" +
 `Usage:  stury [options] <jq filter> [file...] | stury --sql [options] <sql> [file...] | stury --jsonpath [options] <jsonpath> [file...]
         stury check|fmt|edit|diff|schema|config|serve|completions [options] ...
 Options: -n -R -s -c -r -j --raw-output0 -a -S -C -M -b --unbuffered --tab --indent N -e -f -L dir
@@ -677,6 +713,7 @@ Options: -n -R -s -c -r -j --raw-output0 -a -S -C -M -b --unbuffered --tab --ind
          --from/--in fmt --to/--out fmt --xml-arrays auto|always|schema --unread-entities
          --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
+         --sheet name|idx --all-sheets
          --out-delimiter c --out-comment c --out-no-header --crlf --grow-header
          --schema file --explain --plan-out f --plan-file f --where --threads N
          --dups policy --skip-bad --quarantine f --max-depth N --max-memory N
@@ -693,6 +730,7 @@ Options: --filter expr --jsonpath/--path --sql -f -n -s -R -L dir --arg k v --ar
          --xml-arrays auto|always|schema --unread-entities
          --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
+         --sheet name|idx --all-sheets
          --schema file --schema-ref dir --schema-draft 4|6|7|2019-09|2020-12 --format-assert
          --max-errors N --report lines|basic|problem|json|sarif|github|gitlab|junit --redact /ptr
          --baseline file --update-baseline file --no-baseline --baseline-root dir --explain
@@ -708,6 +746,7 @@ Options: --from/--in fmt --to/--out fmt --seq -g/--glob pat --files-from f --no-
          --xml-arrays auto|always|schema --unread-entities
          --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
+         --sheet name|idx --all-sheets
          --out-delimiter c --out-comment c --out-no-header --crlf --grow-header
          --indent N|--tab|-c|-S|-a|-C|-M --facts -i|--in-place|--check|-d|--diff [--report lines|json|sarif|github|gitlab|junit]
          --baseline-root dir --explain --schema file --schema-ref dir --schema-draft d --format-assert --max-errors N
@@ -734,6 +773,7 @@ Options: --patch --merge-patch --json --facts --set|--position --key [path=]memb
          --schema --old-schema f --new-schema f --compat backward|forward|full --report lines|json|sarif|github|gitlab|junit
          --schema-ref dir --schema-draft d --format-assert --xml-arrays schema
          --from/--in fmt --seq --config file --no-config --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
+         --sheet name|idx --all-sheets
          --dups policy --max-depth N --max-memory N --max-nodes N --expansion-limit N
 Note: --schema/--old-schema/--new-schema accept JSON Schema, SQL DDL (.sql/.ddl), XSD (.xsd), and DTD (.dtd).
 `
@@ -754,7 +794,7 @@ HELP_SCHEMA_INFER :: `Usage: stury schema infer [options] [file...]
 Options: --from/--in fmt --to/--out fmt --ranges --indent N|--tab|-c
          -g/--glob pat --files-from f --no-ignore --config file --no-config
          --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
-         --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
+         --delimiter c --comment c --no-header --infer --ragged --lazy-quotes --sheet name|idx --all-sheets
          --dups policy --max-depth N --max-memory N --max-nodes N --expansion-limit N
 Note: CSV/TSV cells are strings by default; pass --infer for numeric/boolean/null typing.
 `
@@ -781,6 +821,7 @@ Options: --filter expr --jsonpath/--path --sql -f -n -s -R -L dir --arg k v --ar
          --xml-arrays auto|always|schema --unread-entities
          --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
+         --sheet name|idx --all-sheets
          --schema file --schema-ref dir --schema-draft 4|6|7|2019-09|2020-12 --format-assert
          --max-errors N --report lines|basic|problem|json|sarif|github|gitlab|junit --redact /ptr
          --baseline file --update-baseline file --no-baseline --baseline-root dir --explain

@@ -119,6 +119,12 @@ make_write_opts :: proc(o: ^Options, sp: engine.Spec, indent_val: i8) -> engine.
 	case .Dsv:     return {sort_keys = o.sort_keys, grow_header = o.grow_header, format = o.dsv_out if o.dsv_out_set else nil}
 	case .Cbor, .Msgpack: return {sort_keys = o.sort_keys}
 	case .Arrow, .Parquet: return {sort_keys = o.sort_keys}
+	case .Sheet:
+		so := tape.Sheet_Options{sheet = o.sheet_in.sheet, no_header = o.dsv_out.no_header}
+		if so.sheet != "" || so.no_header {
+			return {sort_keys = o.sort_keys, format = so}
+		}
+		return {sort_keys = o.sort_keys}
 	case .Yaml:    return {indent = ind, tab = tab, sort_keys = o.sort_keys, ascii = o.ascii, format = tape.Yaml_Options{dialect = o.yaml_schema} if o.yaml_schema_set else nil}
 	case .Html:    return {indent = ind, tab = tab, ascii = o.ascii}
 	}

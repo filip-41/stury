@@ -146,6 +146,8 @@ static void test_arena_and_formats(void) {
     CHECK_EQ_U64(stury_format_by_name("csv", 3), STURY_FORMAT_CSV);
     CHECK_EQ_U64(stury_format_by_name("tsv", 3), STURY_FORMAT_TSV);
     CHECK_EQ_U64(stury_format_by_name("cbor", 4), STURY_FORMAT_CBOR);
+    CHECK_EQ_U64(stury_format_by_name("xlsx", 4), STURY_FORMAT_XLSX);
+    CHECK_EQ_U64(stury_format_by_name("ods", 3), STURY_FORMAT_ODS);
     CHECK_EQ_U64(stury_format_by_name("unknown_fmt", 11), STURY_FORMAT_UNKNOWN);
     CHECK_EQ_U64(stury_format_by_name("", 0), STURY_FORMAT_UNKNOWN);
     CHECK_EQ_U64(stury_format_by_name(NULL, 4), STURY_FORMAT_UNKNOWN);
@@ -157,6 +159,8 @@ static void test_arena_and_formats(void) {
     CHECK_EQ_U64(stury_format_of_path("doc.xml", 7), STURY_FORMAT_XML);
     CHECK_EQ_U64(stury_format_of_path("rows.csv", 8), STURY_FORMAT_CSV);
     CHECK_EQ_U64(stury_format_of_path("blob.cbor", 9), STURY_FORMAT_CBOR);
+    CHECK_EQ_U64(stury_format_of_path("book.xlsx", 9), STURY_FORMAT_XLSX);
+    CHECK_EQ_U64(stury_format_of_path("calc.ods", 8), STURY_FORMAT_ODS);
     CHECK_EQ_U64(stury_format_of_path("noext", 5), STURY_FORMAT_UNKNOWN);
     CHECK_EQ_U64(stury_format_of_path(NULL, 5), STURY_FORMAT_UNKNOWN);
 
@@ -181,6 +185,8 @@ static void test_arena_and_formats(void) {
         stury_facts_t json_facts = stury_format_facts(STURY_FORMAT_JSON);
 
         CHECK((cbor_caps & STURY_CAP_BINARY) != 0);
+        CHECK((stury_format_caps(STURY_FORMAT_XLSX) & STURY_CAP_BINARY) != 0);
+        CHECK((stury_format_caps(STURY_FORMAT_ODS) & STURY_CAP_BINARY) != 0);
         CHECK((cbor_facts & STURY_FACT_TAG_NUMBER) != 0);
         CHECK((xml_facts & STURY_FACT_ATTRIBUTE) != 0);
         CHECK((xml_facts & STURY_FACT_NAMESPACE) != 0);
@@ -230,6 +236,43 @@ static void test_validate_build_write_convert(void) {
         CHECK_EQ_U64(stury_validate(a, toml_out, toml_len, STURY_FORMAT_TOML_1_0, NULL).code, STURY_OK);
 
         stury_doc_free(doc);
+    }
+
+    stury_arena_reset(a);
+
+    /* Convert JSON -> XLSX -> detect -> ODS -> detect -> JSON */
+    {
+        const char *rows_json = "[{\"id\":1,\"city\":\"Prague\"},{\"id\":2,\"city\":\"Oslo\"}]";
+        uint8_t *xlsx_out = NULL;
+        size_t xlsx_len = 0;
+        stury_err_t ex1 = stury_convert(
+            a, u8_ptr(rows_json), strlen(rows_json),
+            STURY_FORMAT_JSON, STURY_FORMAT_XLSX,
+            NULL, &xlsx_out, &xlsx_len, NULL);
+        CHECK_EQ_U64(ex1.code, STURY_OK);
+        CHECK(xlsx_out != NULL && xlsx_len > 22);
+        CHECK_EQ_U64(stury_format_detect(xlsx_out, xlsx_len), STURY_FORMAT_XLSX);
+        CHECK_EQ_U64(stury_validate(a, xlsx_out, xlsx_len, STURY_FORMAT_XLSX, NULL).code, STURY_OK);
+
+        uint8_t *ods_out = NULL;
+        size_t ods_len = 0;
+        stury_err_t ex2 = stury_convert(
+            a, xlsx_out, xlsx_len,
+            STURY_FORMAT_XLSX, STURY_FORMAT_ODS,
+            NULL, &ods_out, &ods_len, NULL);
+        CHECK_EQ_U64(ex2.code, STURY_OK);
+        CHECK(ods_out != NULL && ods_len > 22);
+        CHECK_EQ_U64(stury_format_detect(ods_out, ods_len), STURY_FORMAT_ODS);
+        CHECK_EQ_U64(stury_validate(a, ods_out, ods_len, STURY_FORMAT_ODS, NULL).code, STURY_OK);
+
+        uint8_t *back_json = NULL;
+        size_t back_len = 0;
+        stury_err_t ex3 = stury_convert(
+            a, ods_out, ods_len,
+            STURY_FORMAT_ODS, STURY_FORMAT_JSON,
+            NULL, &back_json, &back_len, NULL);
+        CHECK_EQ_U64(ex3.code, STURY_OK);
+        CHECK(bytes_eq(back_json, back_len, rows_json));
     }
 
     stury_arena_reset(a);

@@ -176,10 +176,12 @@ Format names are case-insensitive. When `--from` is omitted, each named file's e
 | Apache Arrow IPC | `arrow`, `feather`, `ipc`, `arrow:file` | `.arrow`, `.feather`, `.ipc` | Columnar Arrow IPC file (random-access, LZ4/Zstd body compression, rewrite-only). Streams row objects by default (use `-s` for the full array); `--to arrow` buffers streamed outputs into a single table. |
 | Apache Arrow IPC Stream | `arrow:stream`, `arrows` | `.arrows` | Streaming Arrow IPC encapsulated RecordBatches (rewrite-only). Streams row objects by default (use `-s` for the full array); `--to arrow:stream` buffers streamed outputs into a single stream. |
 | Apache Parquet | `parquet`, `pq`, `parq` | `.parquet`, `.pq`, `.parq` | Columnar Parquet file (Uncompressed/Snappy/Gzip/LZ4_RAW/Zstd, dictionary/delta/nested Dremel, rewrite-only). Streams row objects by default (use `-s` for the full array); `--to parquet` buffers streamed outputs into a single file. |
+| Excel (XLSX) | `xlsx`, `excel` | `.xlsx` | Office Open XML spreadsheet workbook (shared/inline strings, typed numbers/booleans, sparse columns, multi-sheet, rewrite-only). Streams row objects by default (use `-s` for the full array, `--all-sheets` for `{sheet: [rows...]}`); `--to xlsx` buffers streamed outputs into a single workbook. |
+| OpenDocument Spreadsheet | `ods`, `opendocument`, `odf` | `.ods` | OpenDocument Spreadsheet workbook (typed cells, multi-paragraph text, repeated rows/columns, multi-sheet, rewrite-only). Streams row objects by default (use `-s` for the full array, `--all-sheets` for `{sheet: [rows...]}`); `--to ods` buffers streamed outputs into a single workbook. |
 | Aligned table | `table` (`--to` only) | — | Plain-text aligned columns with automatic right-alignment of numeric columns. |
 | Markdown table | `markdown`, `md` (`--to` only) | — | GitHub-Flavored Markdown pipe table. |
 
-Binary output (`--to cbor*`, `--to msgpack*`, `--to arrow*`, `--to parquet`) is refused with exit `2` when stdout is a terminal; redirect or pipe stdout instead. Text formatting flags (`-r`, `-j`, `--raw-output0`, `-a`, `-C`, `-c`, `--indent`, `--tab`, `--seq`) cannot be combined with binary or tabular `--to` targets, and `--to ndjson` refuses `--tab` or `--indent` values greater than `0`.
+Binary output (`--to cbor*`, `--to msgpack*`, `--to arrow*`, `--to parquet`, `--to xlsx`, `--to ods`) is refused with exit `2` when stdout is a terminal; redirect or pipe stdout instead. Text formatting flags (`-r`, `-j`, `--raw-output0`, `-a`, `-C`, `-c`, `--indent`, `--tab`, `--seq`) cannot be combined with binary or tabular `--to` targets, and `--to ndjson` refuses `--tab` or `--indent` values greater than `0`.
 
 On columnar formats (`parquet`, `arrow`, `arrow:stream`), column-pruned scans and projection queries skip unread column chunks without decoding or judging their contents; use `stury check` or a full read (`-s` or a whole-row query) to validate every column.
 
@@ -202,7 +204,9 @@ Passing `--xml-arrays`, `--yaml-schema`, `--merge-keys`, `--alias-limit`, or `--
 | Option | Applies to | Behaviour |
 | --- | --- | --- |
 | `--delimiter C` | CSV / TSV / Plain input | Single ASCII byte (`\t`, `\r`, `\n`, or literal byte) field delimiter. |
-| `--no-header` | CSV / TSV / Plain input | Read rows as arrays of cells instead of objects keyed by the first row. |
+| `--no-header` | CSV / TSV / Plain / XLSX / ODS input | Read rows as arrays of cells instead of objects keyed by the first row. |
+| `--sheet NAME\|IDX` | XLSX / ODS input or output | Select worksheet by exact name or 0-based index on input (default `0`), or set the sheet name on single-sheet `--to xlsx` / `--to ods` output. Mutually exclusive with `--all-sheets`. |
+| `--all-sheets` | XLSX / ODS input | Read all worksheets as a single object `{sheet_name: [rows...]}` under single-document framing. Mutually exclusive with `--sheet`. |
 | `--comment C` | CSV / TSV / Plain input | Skip lines beginning with ASCII byte `C`. |
 | `--infer` | CSV / TSV / Plain / XML / HTML input | Type unquoted cells or unescaped element text as booleans, numbers, or null instead of strings (CSV/TSV cells are strings by default). |
 | `--ragged` | CSV / TSV / Plain input | Tolerate rows with fewer or more fields than the header. |
