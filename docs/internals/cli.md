@@ -9,12 +9,12 @@
 
 ## I/O, Streams, and System Helpers
 
-Files: `io_sys.odin`, `io_input.odin`, `io_files.odin`, `io_stream.odin`, `io_mmap_{unix,windows,other}.odin`, `io_follow*.odin`.
+Files: `io_sys.odin`, `io_input.odin`, `io_files.odin`, `io_stream.odin`, `io_mmap_{unix,windows,other}.odin`, `io_zone_{libc,wasi}.odin`, `io_follow*.odin`.
 
 - **`Input_View` (`io_input.odin`, `io_mmap_*.odin`):** Maps regular read-only files at or above `MMAP_MIN_BYTES` (16 KiB) with `mmap` on Unix and `MapViewOfFile` on Windows. Stdin, pipes, small or empty files, `--in-place` targets, and buffers whose ownership moves into a document fall back to heap reads.
 - **`Out_Stream` (`io_stream.odin`):** Buffers stdout writes in `engine.WRITE_SINK_BYTES` (64 KiB) chunks with `--unbuffered` support, `--each` filename prefixes, and sticky I/O error tracking.
 - **`Byte_Stream` (`io_stream.odin`):** Bounded-memory line (`-R`, `inputs`) and delimited record (NDJSON and RFC 7464 `--seq`) streaming over files or stdin using SIMD `bytes.index_byte` delimiter scans. Compaction runs before scanning or refilling so slices returned by `byte_stream_next_raw_line` stay valid until the next `byte_stream_next_*` or `byte_stream_close` call.
-- **Follow mode and atomic writes (`io_follow*.odin`, `io_files.odin`, `io_sys.odin`):** `io_follow.odin` and `io_follow_run.odin` tail growing files with platform watchers (`io_follow_unix.odin`, `io_follow_windows.odin`, `io_follow_other.odin`). `atomic_write_file` creates a temp file, applies `fchmod`, syncs, closes, and renames for `--in-place` and `--plan-out`. `Zone_Cache` caches local timezone lookups (`localtime_r` / `_localtime64_s`).
+- **Follow mode and atomic writes (`io_follow*.odin`, `io_files.odin`, `io_sys.odin`):** `io_follow.odin` and `io_follow_run.odin` tail growing files with platform watchers (`io_follow_unix.odin`, `io_follow_windows.odin`, `io_follow_other.odin`). `atomic_write_file` creates a temp file, applies `fchmod`, syncs, closes, and renames for `--in-place` and `--plan-out`. `Zone_Cache` caches local timezone lookups via `localtime_r` / `_localtime64_s` (`io_zone_libc.odin`), answering UTC on WASI (`io_zone_wasi.odin`).
 
 ## Query Execution
 

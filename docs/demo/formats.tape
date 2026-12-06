@@ -1,23 +1,30 @@
 Output docs/demo/formats.gif
-Set Height 400
+Set Height 600
 Source docs/demo/setup.tape
 
-Type `stury --to markdown 'select(.country == "NO") | {city, population}' cities.csv`
-Sleep 350ms
+Type `cat cities.csv`
+Sleep 300ms
+Enter
+Sleep 1200ms
+
+Type `stury --infer --sql --to markdown "SELECT country, COUNT(*) AS cities, SUM(population) AS pop`
+Enter
+Type `  FROM input GROUP BY country ORDER BY pop DESC" cities.csv`
+Sleep 300ms
 Enter
 Sleep 1800ms
+
+Type `cat server.toml`
+Sleep 300ms
+Enter
+Sleep 1200ms
 
 Type `stury --to yaml . server.toml`
-Sleep 350ms
+Sleep 300ms
 Enter
 Sleep 1800ms
 
-Type `stury -c '.feed.entry | {id: .&id, ns: .@namespace, title}' feed.xml`
-Sleep 350ms
+Type `stury fmt --infer --to parquet cities.csv | stury --from parquet -c 'select(.country == "NO")'`
+Sleep 300ms
 Enter
-Sleep 1800ms
-
-Type `stury --jsonpath -r '$.feed.entry.title' feed.xml`
-Sleep 350ms
-Enter
-Sleep 2500ms
+Sleep 2600ms

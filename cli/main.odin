@@ -321,7 +321,8 @@ write_stdout_fast :: proc(s: string) -> int {
 @(private = "file")
 run_process :: proc() -> int {
 	cli_args := os.args[1:] if len(os.args) > 1 else nil
-	alloc := runtime.heap_allocator()
+	// base:runtime has no OS heap on WASI, where the default allocator grows linear memory.
+	alloc := context.allocator when ODIN_OS == .WASI else runtime.heap_allocator()
 	stdout_w := os.to_writer(os.stdout)
 	stderr_w := stderr_file_writer(os.stderr)
 	opts, perr := parse_args(cli_args, alloc)

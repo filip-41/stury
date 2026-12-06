@@ -1,0 +1,68 @@
+name: pages
+
+# Builds the playground and publishes it to GitHub Pages.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "**.odin"
+      - "!**/test/**"
+      - "!test/**"
+      - "!testkit/**"
+      - "!tools/**"
+      - "!bench/**"
+      - "!fuzz/**"
+      - "!capi/**"
+      - "!examples/**"
+      - "lib/base/regex/tables/**"
+      - "lib/base/spell/entities/**"
+      - "lib/base/spell/zmij/**"
+      - "lib/schema/rules/tables/**"
+      - "lib/schema/schema/meta/**"
+      - "playground/**"
+      - "!playground/README.md"
+      - "docs/demo/files/**"
+      - "Makefile"
+      - ".github/workflows/pages.yml"
+      - ".github/actions/setup-odin/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push waits for an in-flight deploy and replaces any queued one.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - uses: ./.github/actions/setup-odin
+        with:
+          need-llvm-tools: "true"
+      - run: make playground
+      - run: node playground/check.mjs
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: build/playground
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

@@ -1,0 +1,6 @@
+{
+  "countries": [
+    {"code": "NO", "name": "Norway"},
+    {"code": "SE", "name": "Sweden"}
+  ]
+}

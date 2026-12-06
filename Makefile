@@ -18,7 +18,7 @@ TEST_ARGS ?=
 RUNNER_FLAGS := $(if $(J),-j $(J),) $(if $(FORCE),--force,) $(if $(LIST),--list,) $(TEST_ARGS)
 
 .DEFAULT_GOAL := check
-.PHONY: help check lint gen test-runner test-packages test test-one test-wasm test-asan test-tsan test-deep gate bench-ab bench-peer fuzz-smoke build-cli build-cli-minimal test-capi test-gates release-check clean clean-stamps clean-all
+.PHONY: help check lint gen test-runner test-packages test test-one test-wasm test-asan test-tsan test-deep gate bench-ab bench-peer fuzz-smoke build-cli build-cli-minimal build-cli-wasi playground playground-page test-capi test-gates release-check clean clean-stamps clean-all
 
 help:
 	@echo "make check [P=pkg]                fast edit loop (layers, due host tests, due cross-checks)"
@@ -36,6 +36,9 @@ help:
 	@echo "make fuzz-smoke [FUZZ_SECONDS=5]  build and run libFuzzer + ASan targets (parse, edit, query_schema)"
 	@echo "make build-cli                    build optimized CLI binary at build/stury (OPT=$(OPT))"
 	@echo "make build-cli-minimal            build fast-compile CLI binary at build/stury-minimal (-o:minimal)"
+	@echo "make build-cli-wasi               build the CLI as a WASI Wasm module at build/stury.wasm"
+	@echo "make playground                   build the browser playground site at build/playground (runs build-cli-wasi)"
+	@echo "make playground-page              reassemble build/playground around an existing build/stury.wasm"
 	@echo "make test-capi                    build libstury and run C/C++/Python/ASan C-API smoke tests"
 	@echo "make test-gates                   run bounded-RSS, 100k-deep, and oracle invariant gate tests"
 	@echo "make test-packages                run unit tests for release wheel and Homebrew formula packaging"
@@ -124,6 +127,29 @@ endif
 build-cli-minimal:
 	@mkdir -p build
 	@$(ODIN_BIN) build cli -collection:stury=. -out:build/stury-minimal -o:minimal $(TARGET_FLAGS) -define:STURY_VERSION=$(STURY_VERSION) -strict-style -warnings-as-errors $(CLI_LINKER_FLAGS)
+
+WASM_LD_DIR := $(firstword $(foreach d,/opt/homebrew/opt/lld@22/bin /opt/homebrew/opt/llvm@22/bin /usr/local/opt/lld@22/bin /usr/local/opt/llvm@22/bin /usr/lib/llvm-22/bin,$(if $(wildcard $(d)/wasm-ld),$(d),)))
+WASM_ENV := $(if $(WASM_LD_DIR),PATH="$(WASM_LD_DIR):$$PATH",)
+
+build-cli-wasi:
+	@mkdir -p build
+	@$(WASM_ENV) $(ODIN_BIN) build cli -collection:stury=. -out:build/stury.wasm -o:size -target:wasi_wasm32 -target-features:tail-call,simd128 -define:STURY_VERSION=$(STURY_VERSION) -strict-style -warnings-as-errors -extra-linker-flags:"--strip-all"
+
+playground: build-cli-wasi
+	@$(MAKE) playground-page
+
+# Places index.html beside a content-hashed directory holding the scripts, CSS, Wasm module, and demo files
+# so cached pages never mix assets across deploys.
+playground-page:
+	@test -f build/stury.wasm || { echo "build/stury.wasm is missing: run make build-cli-wasi"; exit 1; }
+	@rm -rf build/playground
+	@mkdir -p build/playground/site/files
+	@cp build/stury.wasm playground/*.css playground/*.js build/playground/site/
+	@cp -R docs/demo/files/. build/playground/site/files/
+	@find build/playground/site -name '.DS_Store' -delete
+	@sum=$$(python3 -c 'import hashlib, pathlib; root = pathlib.Path("build/playground/site"); h = hashlib.sha256(); [h.update(p.relative_to(root).as_posix().encode() + b"\0" + p.read_bytes() + b"\0") for p in sorted(root.rglob("*")) if p.is_file()]; print(h.hexdigest()[:12])') \
+		&& mv build/playground/site build/playground/$$sum \
+		&& sed -e "s|href=\"playground.css\"|href=\"$$sum/playground.css\"|" -e "s|src=\"playground.js\"|src=\"$$sum/playground.js\"|" playground/index.html > build/playground/index.html
 
 test-capi:
 	@python3 tools/test_capi.py

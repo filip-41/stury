@@ -1,23 +1,23 @@
 Output docs/demo/edit.gif
-Set Height 560
+Set Height 640
 Source docs/demo/setup.tape
 
-Type `cat config.jsonc`
-Sleep 350ms
+Type `cat deploy.yaml`
+Sleep 300ms
 Enter
-Sleep 1500ms
+Sleep 1200ms
 
-Type `stury edit '.port = 9090 | .hosts += ["c"]' config.jsonc`
-Sleep 350ms
+Type `stury edit '.replicas = 5 | .ports += [8443]' deploy.yaml`
+Sleep 300ms
 Enter
 Sleep 1800ms
+
+Type `cat page.html`
+Sleep 300ms
+Enter
+Sleep 1200ms
 
 Type `stury edit '(css("a.ad") | .&href) = "/sale"' page.html`
-Sleep 350ms
+Sleep 300ms
 Enter
-Sleep 1800ms
-
-Type `stury edit --diff '.replicas = 5' deploy.yaml`
-Sleep 350ms
-Enter
-Sleep 2500ms
+Sleep 2600ms

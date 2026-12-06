@@ -141,6 +141,10 @@ pool_init :: proc(pool: ^Pool, workers := 0) -> runtime.Allocator_Error {
 		return .Invalid_Argument
 	}
 	pool^ = {runner = {data = pool, start = start, finish = finish}}
+	// Single-threaded WASI has no OS threads or runtime.heap_allocator; run calls serially on the caller.
+	when ODIN_OS == .WASI {
+		return nil
+	}
 	w := workers > 0 ? workers : effective_core_count()
 	n := max(w - 1, 0)
 	// Reject counts whose byte size would overflow `int` inside `make` (also keeps `2*index + 4` in range).
@@ -178,6 +182,9 @@ subtree_size :: proc(index, total: int) -> int {
 // If the system refuses a child, its subtree is marked settled without spawning its descendants.
 @(private = "file")
 spawn_children :: proc(pool: ^Pool, index: int) {
+	when ODIN_OS == .WASI {
+		return
+	}
 	// The pool allocates from the heap, never from the caller's arena.
 	context.allocator = runtime.heap_allocator()
 	for &h in pool.helpers[min(2 * index + 2, len(pool.helpers)):min(2 * index + 4, len(pool.helpers))] {
@@ -259,8 +266,10 @@ pool_destroy :: proc(pool: ^Pool) {
 	when ODIN_TEST {
 		set_spawn_thread_for_test(pool, nil)
 	}
-	delete(pool.live, runtime.heap_allocator())
-	delete(pool.helpers, runtime.heap_allocator())
+	when ODIN_OS != .WASI {
+		delete(pool.live, runtime.heap_allocator())
+		delete(pool.helpers, runtime.heap_allocator())
+	}
 	pool^ = {}
 }
 

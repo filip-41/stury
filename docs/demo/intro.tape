@@ -1,18 +1,36 @@
 Output docs/demo/intro.gif
-Set Height 310
+Set Height 680
 Source docs/demo/setup.tape
 
-Type `stury edit '.replicas = 5 | .image = "web:1.5"' deploy.yaml`
-Sleep 350ms
+Type `cat services.yaml`
+Sleep 300ms
+Enter
+Sleep 1400ms
+
+Type `stury check --schema service.schema.json services.yaml`
+Sleep 300ms
 Enter
 Sleep 1800ms
 
-Type `stury -c '[css("a.story") | {href: .&href, title: .}]' page.html`
-Sleep 350ms
+Type `stury edit '.services[].replicas |= tonumber' services.yaml > fixed.yaml`
+Sleep 300ms
 Enter
-Sleep 1800ms
+Sleep 1200ms
 
-Type `stury schema diff v1.schema.json v2.schema.json`
-Sleep 350ms
+Type `diff services.yaml fixed.yaml`
+Sleep 300ms
+Enter
+Sleep 1600ms
+
+Type `stury --sql --to markdown "SELECT o.owner, COUNT(*) AS services, SUM(s.replicas) AS replicas`
+Enter
+Type `  FROM ~jq('.services[]') AS s JOIN 'owners.csv' AS o ON o.team = s.team`
+Enter
+Type `  GROUP BY o.owner ORDER BY replicas DESC" fixed.yaml`
+Sleep 300ms
 Enter
 Sleep 3000ms
+
+Hide
+Type `rm -f fixed.yaml`
+Enter
