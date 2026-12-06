@@ -38,14 +38,16 @@ pack_n :: #force_inline proc "contextless" (m: [$N]Block) -> (r: [N]u64) where 2
 	return
 }
 
+@(private = "file")
+BIT_WEIGHTS :: V{1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128}
+
 // First two rounds of `pack`. `min` applies the bit weights without letting LLVM merge them into `has`
 // (which with `and` breaks `cmtst` into `and` + `cmeq` + `bic`).
 @(private = "file")
 fold :: #force_inline proc "contextless" (m: Block) -> V {
-	w := V{1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128}
 	return addp(
-		addp(simd.min(m[0], w), simd.min(m[1], w)),
-		addp(simd.min(m[2], w), simd.min(m[3], w)),
+		addp(simd.min(m[0], BIT_WEIGHTS), simd.min(m[1], BIT_WEIGHTS)),
+		addp(simd.min(m[2], BIT_WEIGHTS), simd.min(m[3], BIT_WEIGHTS)),
 	)
 }
 
@@ -77,15 +79,15 @@ last_lane16 :: #force_inline proc "contextless" (m: V) -> u64 {
 // Packs 16 lane masks (0x00 or 0xFF) into a u16 bitmask via three rounds of NEON pairwise adds.
 @(private)
 pack16 :: #force_inline proc "contextless" (m: V) -> u16 {
-	w := V{1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128}
-	v := simd.min(m, w)
+	v := simd.min(m, BIT_WEIGHTS)
 	a := addp(v, v)
 	b := addp(a, a)
 	return (transmute([8]u16)addp(b, b))[0]
 }
 
-// Opaque NEON pairwise add: `simd.pairwise_add` lets LLVM rewrite `pack`'s last round into xtn/uzp2/add,
-// slowing `index_byte`.
+// NEON intrinsics without direct `core:simd` equivalents:
+// - `tbl2`: 32-byte table lookup (used by `lookup32` for `byte_set` and `skip_ws`).
+// - `addp`: opaque pairwise add (`simd.pairwise_add` lets LLVM rewrite `pack`'s last round into xtn/uzp2/add, slowing `index_byte`).
 @(private = "file", default_calling_convention = "none")
 foreign _ {
 	@(link_name = "llvm.aarch64.neon.tbl2.v16i8")

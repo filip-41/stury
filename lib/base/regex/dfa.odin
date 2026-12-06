@@ -69,6 +69,7 @@ Dfa :: struct {
 
 // Set on an entry of `Dfa.first` when a match ends where the character the entry reads begins. `Dfa.last` sets it when
 // a match starts after the character. Rows are word aligned, so the low bit of an address is free.
+@(private = "file")
 FIRST_ENDS :: uintptr(1)
 
 // Returns the row an entry of `row` names, for the symbol or column `col`.
@@ -130,25 +131,22 @@ dfa_search_in :: #force_inline proc(d: ^Dfa, s: string, start: int, $BUDGET: boo
 // match is left or a match is found. With `$SKIP` it jumps from a start row to the next place a match can start.
 // `judged` is false as in `dfa_search`.
 @(private = "file")
-scan_whether :: #force_inline proc(d: ^Dfa, s: string, st: uintptr, i, end: int, $SKIP, $BUDGET: bool, budget: ^Step_Budget) -> (row: uintptr, judged: bool) {
+scan_whether :: #force_no_inline proc(d: ^Dfa, s: string, st: uintptr, i, end: int, $SKIP, $BUDGET: bool, budget: ^Step_Budget) -> (row: uintptr, judged: bool) {
 	st, i := st, i
 	matched := matched_row(d)
+	floor := d.start_end if SKIP else matched + 1
 	stop := lanes_stop(i, end)
 	for {
 		for st > matched && i < stop {
 			when SKIP {
 				if st < d.start_end {
-					when BUDGET {
-						if i = skip_to_lead(d, s, i, budget); i < 0 {
+					if i = skip_to_lead(d, s, i, BUDGET, budget); i < 0 {
+						when BUDGET {
 							if budget.exceeded {
 								return st, false
 							}
-							return dead_row(d.table), true
 						}
-					} else {
-						if i = skip_to_lead_unbounded(d, s, i); i < 0 {
-							return dead_row(d.table), true
-						}
+						return dead_row(d.table), true
 					}
 					before, valid := class_before(d, s, i)
 					if !valid {
@@ -160,26 +158,32 @@ scan_whether :: #force_inline proc(d: ^Dfa, s: string, st: uintptr, i, end: int,
 					stop = lanes_stop(i, end)
 				}
 			}
-			b := s[i]
-			sym: u8
-			if b < 0x80 {
-				sym = d.ascii[b]
-				i += 1
-			} else {
+			for {
+				#no_bounds_check b := s[i] // i < stop <= end <= len(s)
+				if intrinsics.expect(b < 0x80, true) {
+					#no_bounds_check st = step(st, u32(d.ascii[b]))
+					i += 1
+					if st >= floor && i < stop {
+						continue
+					}
+					break
+				}
 				r, w := utf8.decode_rune_in_string(s[i:])
 				if w == 1 {
 					return st, false
 				}
-				sym = rune_symbol(d, r)
+				st = step(st, u32(rune_symbol(d, r)))
 				i += w
+				if st < floor || i >= stop {
+					break
+				}
 			}
-			st = step(st, u32(sym))
 		}
 		if st <= matched || i >= end {
 			break
 		}
 		stop = end
-		next, at, done, ok := two_lanes(d, s, st, i, end)
+		next, at, done, ok := multi_lanes(d, s, st, i, end)
 		if !ok {
 			return st, false
 		}
@@ -219,21 +223,19 @@ dfa_first_loop :: #force_inline proc(d: ^Dfa, s: string, start: int, $BUDGET: bo
 	st := d.first_starts[before]
 	table := d.first
 	dead := dead_row(table)
+	first_end := d.first_end
+	floor := first_end if first_end > 0 else dead + 1
 	last := len(s) - 1 if len(s) > start && s[len(s) - 1] == '\n' else len(s)
 	i := start
 	for st != dead && i < last {
-		if st < d.first_end {
-			when BUDGET {
-				if i = skip_to_lead(d, s, i, budget); i < 0 {
+		if st < first_end {
+			if i = skip_to_lead(d, s, i, BUDGET, budget); i < 0 {
+				when BUDGET {
 					if budget.exceeded {
 						return -1, start, start, false
 					}
-					return -1, start, start, true
 				}
-			} else {
-				if i = skip_to_lead_unbounded(d, s, i); i < 0 {
-					return -1, start, start, true
-				}
+				return -1, start, start, true
 			}
 			here, valid := class_before(d, s, i)
 			if !valid {
@@ -244,24 +246,34 @@ dfa_first_loop :: #force_inline proc(d: ^Dfa, s: string, start: int, $BUDGET: bo
 				break
 			}
 		}
-		b := s[i]
-		sym: u8
-		w := 1
-		if b < 0x80 {
-			sym = d.ascii[b]
-		} else {
-			r: rune
-			if r, w = utf8.decode_rune_in_string(s[i:]); w == 1 {
+		for {
+			#no_bounds_check b := s[i] // i < last <= len(s)
+			if intrinsics.expect(b < 0x80, true) {
+				#no_bounds_check t := step(st, u32(d.ascii[b]))
+				if t & FIRST_ENDS != 0 {
+					end, first = i, landing
+				}
+				st = t &~ FIRST_ENDS
+				i += 1
+				if st >= floor && i < last {
+					continue
+				}
+				break
+			}
+			r, w := utf8.decode_rune_in_string(s[i:])
+			if w == 1 {
 				return -1, start, start, false
 			}
-			sym = rune_symbol(d, r)
+			t := step(st, u32(rune_symbol(d, r)))
+			if t & FIRST_ENDS != 0 {
+				end, first = i, landing
+			}
+			st = t &~ FIRST_ENDS
+			i += w
+			if st < floor || i >= last {
+				break
+			}
 		}
-		t := step(st, u32(sym))
-		if t & FIRST_ENDS != 0 {
-			end, first = i, landing
-		}
-		st = t &~ FIRST_ENDS
-		i += w
 	}
 	if st != dead && last < len(s) {
 		t := step(st, d.stride - 2)
@@ -282,13 +294,18 @@ dfa_first_loop :: #force_inline proc(d: ^Dfa, s: string, start: int, $BUDGET: bo
 dfa_start :: proc(d: ^Dfa, s: string, from, end: int) -> (start: int, judged: bool) {
 	after := EDGE
 	if end < len(s) {
-		r, w := utf8.decode_rune_in_string(s[end:])
-		if w == 1 && s[end] >= 0x80 {
-			return -1, false
-		}
-		after = int(d.classes[d.ascii[r] if r < 0x80 else rune_symbol(d, r)])
-		if end == len(s) - 1 && r == '\n' {
-			after = int(d.final)
+		#no_bounds_check b := s[end]
+		if b < 0x80 {
+			#no_bounds_check after = int(d.classes[d.ascii[b]])
+			if end == len(s) - 1 && b == '\n' {
+				after = int(d.final)
+			}
+		} else {
+			r, w := utf8.decode_rune_in_string(s[end:])
+			if w == 1 {
+				return -1, false
+			}
+			after = int(d.classes[rune_symbol(d, r)])
 		}
 	}
 	st := d.last_starts[after]
@@ -301,13 +318,20 @@ dfa_start :: proc(d: ^Dfa, s: string, from, end: int) -> (start: int, judged: bo
 			}
 			break
 		}
-		r, w := utf8.decode_last_rune_in_string(s[:p])
-		if w == 1 && s[p - 1] >= 0x80 {
-			return -1, false
-		}
-		col := u32(d.ascii[r] if r < 0x80 else rune_symbol(d, r))
-		if p == len(s) && r == '\n' {
-			col = d.stride - 2
+		#no_bounds_check b := s[p - 1]
+		col: u32
+		w := 1
+		if b < 0x80 {
+			#no_bounds_check col = u32(d.ascii[b])
+			if p == len(s) && b == '\n' {
+				col = d.stride - 2
+			}
+		} else {
+			r: rune
+			if r, w = utf8.decode_last_rune_in_string(s[:p]); w == 1 {
+				return -1, false
+			}
+			col = u32(rune_symbol(d, r))
 		}
 		t := step(st, col)
 		if t & FIRST_ENDS != 0 {
@@ -325,28 +349,19 @@ dfa_start :: proc(d: ^Dfa, s: string, from, end: int) -> (start: int, judged: bo
 // Returns the next place from `i` where a match can start, or -1 for none (or budget exhaustion). Only a program with a
 // known head enters a start row (`start_end` / `first_end` is 0 otherwise).
 @(private = "file")
-skip_to_lead_unbounded :: #force_inline proc(d: ^Dfa, s: string, i: int) -> int {
+skip_to_lead :: #force_inline proc(d: ^Dfa, s: string, i: int, $BUDGET: bool, budget: ^Step_Budget) -> int {
 	h := d.head
 	if d.anchored {
 		lead := h.exact[0] == s[i] if h.kind == .Exact else has_bit(h.set[:], int(s[i]))
 		return i if lead else -1
 	}
 	if h.kind == .Exact {
-		k := skip_exact(s[i:], h.exact)
-		return i + k if k >= 0 else -1
-	}
-	return next_head_byte(h, s, i)
-}
-
-@(private = "file")
-skip_to_lead :: #force_inline proc(d: ^Dfa, s: string, i: int, budget: ^Step_Budget) -> int {
-	h := d.head
-	if d.anchored {
-		lead := h.exact[0] == s[i] if h.kind == .Exact else has_bit(h.set[:], int(s[i]))
-		return i if lead else -1
-	}
-	if h.kind == .Exact {
-		k := skip_exact(s[i:], h.exact) if intrinsics.expect(budget == nil, true) else skip_exact_budget(s[i:], h.exact, budget)
+		k: int
+		when BUDGET {
+			k = skip_exact(s[i:], h.exact) if intrinsics.expect(budget == nil, true) else skip_exact_budget(s[i:], h.exact, budget)
+		} else {
+			k = skip_exact(s[i:], h.exact)
+		}
 		return i + k if k >= 0 else -1
 	}
 	return next_head_byte(h, s, i)
@@ -382,45 +397,50 @@ start_class :: proc(d: ^Dfa, s: string, start: int) -> (before: int, ok: bool) {
 	return class_before(d, s, start)
 }
 
+// Fast inline UTF-8 decode for 2-byte and 3-byte sequences (s[i] >= 0x80), falling back to `utf8.decode_rune_in_string`
+// for 4-byte or malformed inputs. Returns w == 1 on invalid UTF-8 (matching `utf8.decode_rune_in_string`).
 @(private = "file")
-rune_symbol :: #force_inline proc(d: ^Dfa, r: rune) -> u8 {
-	lo, n := 0, len(d.bounds)
-	for n > 1 {
-		half := n >> 1
-		lo = lo + half if d.bounds[lo + half] <= r else lo
-		n -= half
+decode_non_ascii :: #force_inline proc(s: string, i: int) -> (rune, int) {
+	when DFA_LANES == 4 {
+		#no_bounds_check b0 := s[i]
+		if b0 >= 0xC2 && b0 <= 0xDF && i + 1 < len(s) {
+			#no_bounds_check b1 := s[i + 1]
+			if b1 & 0xC0 == 0x80 {
+				return rune(b0 & 0x1F) << 6 | rune(b1 & 0x3F), 2
+			}
+			return utf8.RUNE_ERROR, 1
+		}
+		if b0 >= 0xE0 && b0 <= 0xEF && i + 2 < len(s) {
+			#no_bounds_check b1 := s[i + 1]
+			#no_bounds_check b2 := s[i + 2]
+			if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
+				r := rune(b0 & 0x0F) << 12 | rune(b1 & 0x3F) << 6 | rune(b2 & 0x3F)
+				if r >= 0x800 && (r < 0xD800 || r > 0xDFFF) {
+					return r, 3
+				}
+			}
+			return utf8.RUNE_ERROR, 1
+		}
 	}
-	return d.symbols[lo]
+	return utf8.decode_rune_in_string(s[i:])
 }
 
-// Whether a backtracker's search of `d`'s program over `left` bytes stays within `limit` retries at each start.
-retries_bounded :: proc(d: ^Dfa, left, limit: int) -> bool {
-	if d.splits < 0 || limit < 0 {
-		return false
+@(private = "file")
+rune_symbol :: #force_inline proc(d: ^Dfa, r: rune) -> u8 {
+	bounds, symbols := d.bounds, d.symbols
+	lo, n := 0, len(bounds) // alphabet always emits at least one non-ASCII run starting at 0x80
+	#no_bounds_check for n > 1 {
+		half := n >> 1
+		lo = lo + half if bounds[lo + half] <= r else lo
+		n -= half
 	}
-	most, bound := uint(limit), uint(max(int(d.splits) + len(d.reps), 1))
-	if bound > most {
-		return false
-	}
-	for _ in 0 ..< d.splits {
-		if bound > most >> 1 {
-			return false
-		}
-		bound *= 2
-	}
-	span := uint(left) + 1
-	for r in d.reps {
-		next, overflow := intrinsics.overflow_mul(bound, span if r < 0 else min(uint(r), span))
-		if overflow || next > most {
-			return false
-		}
-		bound = next
-	}
-	return true
+	#no_bounds_check return symbols[lo]
 }
 
 // Bytes read in a row outside a start row before a search reads the two halves of the rest at once, and the least left to read then.
+@(private = "file")
 LANE_RUN :: 48
+@(private = "file")
 LANE_MIN :: 2048
 
 // Where a search that is at byte `i` of `end` should try two lanes: after `LANE_RUN` more bytes if enough would be left.
@@ -429,93 +449,160 @@ lanes_stop :: #force_inline proc(i, end: int) -> int {
 	return i + LANE_RUN if end - i >= LANE_MIN + LANE_RUN else end
 }
 
-// Reads one character at byte `i` of `s` from `row`.
+// Reads one character at byte `i` of `s` from `row`. Caller proves `0 <= i < len(s)`.
 @(private = "file")
 lane_char :: #force_inline proc(d: ^Dfa, s: string, row: uintptr, i: int) -> (next: uintptr, at: int, ok: bool) {
-	b := s[i]
+	#no_bounds_check b := s[i]
 	if b < 0x80 {
-		return step(row, u32(d.ascii[b])), i + 1, true
+		#no_bounds_check return step(row, u32(d.ascii[b])), i + 1, true
 	}
-	r, w := utf8.decode_rune_in_string(s[i:])
+	r, w := decode_non_ascii(s, i)
 	if w == 1 {
 		return row, i, false
 	}
 	return step(row, u32(rune_symbol(d, r))), i + w, true
 }
 
-// Reads bytes `i` to `end` of `s` from row `st` as two halves that run side by side, so the loads that name each next
-// row overlap. The second half starts as a search starting there, which finds every match inside it. A match that
-// crosses the middle is found by running the first half on from there beside a second reading of the second half,
-// until both are in the same row and the rest of the text decides alike. `done` is false when the caller reads on from
-// `at` in `row`. `ok` is false as `judged` is in `dfa_search`.
+// Parallel lane count for long DFA scans: 4 lanes overlap four table-row loads in registers on 31-GPR architectures
+// (arm64/riscv64), while 2 lanes avoid register spills on 15-GPR architectures (amd64/wasm32).
 @(private = "file")
-two_lanes :: #force_no_inline proc(d: ^Dfa, s: string, st: uintptr, i, end: int) -> (row: uintptr, at: int, done, ok: bool) {
+DFA_LANES :: 4 when ODIN_ARCH == .arm64 || ODIN_ARCH == .riscv64 else 2
+
+// Reads bytes `i` to `end` of `s` from row `st` as `DFA_LANES` equal slices running side by side, overlapping
+// independent table-row loads. Each later slice starts at its boundary, finding every match inside it; matches crossing
+// an internal boundary are resolved by replaying the carried state against that slice's start state until they converge.
+@(private = "file")
+multi_lanes :: #force_no_inline proc(d: ^Dfa, s: string, st: uintptr, i, end: int) -> (row: uintptr, at: int, done, ok: bool) {
+	if i < 0 || end > len(s) {
+		return st, i, false, false
+	}
 	matched := matched_row(d)
-	mid := i + (end - i) / 2
-	for mid < end && spell.is_continuation(s[mid]) {
-		mid += 1
-	}
-	if mid >= end {
-		return st, i, false, true
-	}
-	before, valid := class_before(d, s, mid)
-	if !valid {
-		return st, i, false, true
-	}
-	a, ia := st, i
-	b, ib := d.starts[before], mid
-	for a > matched && b > matched && ia < mid && ib < end {
-		ca, cb := s[ia], s[ib]
-		if ca < 0x80 && cb < 0x80 {
-			a, b = step(a, u32(d.ascii[ca])), step(b, u32(d.ascii[cb]))
-			ia, ib = ia + 1, ib + 1
-			continue
+	q := (end - i) / DFA_LANES
+	m: [DFA_LANES + 1]int
+	m[0], m[DFA_LANES] = i, end
+	starts: [DFA_LANES]uintptr
+	starts[0] = st
+	for k in 1 ..< DFA_LANES {
+		p := i + k * q
+		#no_bounds_check for p < end && spell.is_continuation(s[p]) {
+			p += 1
 		}
-		if a, ia, ok = lane_char(d, s, a, ia); !ok {
-			return a, ia, false, false
+		if p >= end || p <= m[k - 1] {
+			return st, i, false, true
 		}
-		if b, ib, ok = lane_char(d, s, b, ib); !ok {
-			return b, ib, false, false
+		before, valid := class_before(d, s, p)
+		if !valid {
+			return st, i, false, true
 		}
+		m[k] = p
+		starts[k] = d.starts[before]
 	}
-	for a > matched && b > matched && ia < mid {
-		if a, ia, ok = lane_char(d, s, a, ia); !ok {
-			return a, ia, false, false
-		}
-	}
-	for a > matched && b > matched && ib < end {
-		if b, ib, ok = lane_char(d, s, b, ib); !ok {
-			return b, ib, false, false
-		}
-	}
-	if a == matched || b == matched {
-		return matched, ia, true, true
-	}
-	if a < matched {
-		return a, ia, true, true
-	}
-	if b < matched {
-		return a, ia, false, true
-	}
-	replay := d.starts[before]
-	for ia < end && a != replay {
-		c := s[ia]
-		sym: u8
-		w := 1
-		if c < 0x80 {
-			sym = d.ascii[c]
-		} else {
-			r: rune
-			if r, w = utf8.decode_rune_in_string(s[ia:]); w == 1 {
-				return a, ia, false, false
+	raw := raw_data(s)
+	ascii := &d.ascii
+	states: [DFA_LANES]uintptr
+	pos: [DFA_LANES]int
+	when DFA_LANES == 4 {
+		s0, s1, s2, s3 := starts[0], starts[1], starts[2], starts[3]
+		i0, i1, i2, i3 := m[0], m[1], m[2], m[3]
+		e0, e1, e2, e3 := m[1], m[2], m[3], m[4]
+		for s0 > matched && s1 > matched && s2 > matched && s3 > matched && i0 < e0 && i1 < e1 && i2 < e2 && i3 < e3 {
+			run_len := min(min(e0 - i0, e1 - i1), min(e2 - i2, e3 - i3))
+			p0, p1, p2, p3 := raw[i0:], raw[i1:], raw[i2:], raw[i3:]
+			off := 0
+			#no_bounds_check for off < run_len {
+				c0, c1, c2, c3 := p0[off], p1[off], p2[off], p3[off]
+				if (c0 | c1 | c2 | c3) >= 0x80 {
+					break
+				}
+				s0 = step(s0, u32(ascii[c0]))
+				s1 = step(s1, u32(ascii[c1]))
+				s2 = step(s2, u32(ascii[c2]))
+				s3 = step(s3, u32(ascii[c3]))
+				off += 1
+				if s0 <= matched || s1 <= matched || s2 <= matched || s3 <= matched {
+					break
+				}
 			}
-			sym = rune_symbol(d, r)
+			i0, i1, i2, i3 = i0 + off, i1 + off, i2 + off, i3 + off
+			if off == run_len || s0 <= matched || s1 <= matched || s2 <= matched || s3 <= matched {
+				break
+			}
+			if s0, i0, ok = lane_char(d, s, s0, i0); !ok { return s0, i0, false, false }
+			if s1, i1, ok = lane_char(d, s, s1, i1); !ok { return s1, i1, false, false }
+			if s2, i2, ok = lane_char(d, s, s2, i2); !ok { return s2, i2, false, false }
+			if s3, i3, ok = lane_char(d, s, s3, i3); !ok { return s3, i3, false, false }
 		}
-		a, replay = step(a, u32(sym)), step(replay, u32(sym))
-		ia += w
-		if a <= matched {
-			return a, ia, true, true
+		if s0 == matched || s1 == matched || s2 == matched || s3 == matched {
+			return matched, i0, true, true
+		}
+		states = {s0, s1, s2, s3}
+		pos = {i0, i1, i2, i3}
+	} else {
+		s0, s1 := starts[0], starts[1]
+		i0, i1 := m[0], m[1]
+		e0, e1 := m[1], m[2]
+		#no_bounds_check for s0 > matched && s1 > matched && i0 < e0 && i1 < e1 {
+			c0, c1 := raw[i0], raw[i1]
+			if (c0 | c1) < 0x80 {
+				s0 = step(s0, u32(ascii[c0]))
+				s1 = step(s1, u32(ascii[c1]))
+				i0 += 1
+				i1 += 1
+				continue
+			}
+			if s0, i0, ok = lane_char(d, s, s0, i0); !ok { return s0, i0, false, false }
+			if s1, i1, ok = lane_char(d, s, s1, i1); !ok { return s1, i1, false, false }
+		}
+		if s0 == matched || s1 == matched {
+			return matched, i0, true, true
+		}
+		states = {s0, s1}
+		pos = {i0, i1}
+	}
+	for k in 0 ..< DFA_LANES {
+		for states[k] > matched && pos[k] < m[k + 1] {
+			if states[k], pos[k], ok = lane_char(d, s, states[k], pos[k]); !ok {
+				return states[k], pos[k], false, false
+			}
+		}
+		if states[k] == matched {
+			return matched, pos[k], true, true
 		}
 	}
-	return (b if a == replay else a), end, true, true
+	if states[0] < matched {
+		return states[0], pos[0], true, true
+	}
+	for k in 1 ..< DFA_LANES {
+		if states[k] < matched {
+			return states[0], pos[0], false, true
+		}
+	}
+	a := states[0]
+	for k in 1 ..< DFA_LANES {
+		replay := starts[k]
+		p, stop := m[k], m[k + 1]
+		for p < stop && a != replay {
+			#no_bounds_check c := s[p]
+			sym: u8
+			w := 1
+			if c < 0x80 {
+				#no_bounds_check sym = d.ascii[c]
+			} else {
+				r: rune
+				if r, w = decode_non_ascii(s, p); w == 1 {
+					return a, p, false, false
+				}
+				sym = rune_symbol(d, r)
+			}
+			a, replay = step(a, u32(sym)), step(replay, u32(sym))
+			p += w
+			if a <= matched {
+				return a, p, true, true
+			}
+		}
+		if a == replay {
+			a = states[k]
+		}
+	}
+	return a, end, true, true
 }

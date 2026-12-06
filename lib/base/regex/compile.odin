@@ -115,8 +115,9 @@ refusal :: proc(pattern: string, syntax: Syntax, flags: Flags, allocator, scratc
 	if scratch.procedure == nil {
 		return MEMORY_OUT
 	}
+	initial: [4096]byte = ---
 	arena: Scratch_Arena
-	scratch_arena_init(&arena, scratch, block_size = 4096)
+	scratch_arena_init(&arena, scratch, block_size = 4096, initial = initial[:])
 	defer scratch_arena_destroy(&arena)
 	_, err = compile(pattern, syntax, flags, scratch_arena_allocator(&arena), scratch, automaton = false)
 	if err.message != "" {

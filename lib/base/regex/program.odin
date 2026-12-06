@@ -12,9 +12,9 @@
 // - optimize.odin and skip.odin: finds literal/byte-set start hints and runs SIMD prefiltering.
 // - dfa.odin, dfa_alphabet.odin, dfa_nfa.odin, and dfa_build.odin: builds and runs one-pass automata for matching
 //   and span extraction.
-// - search.odin (`search`), match.odin, and match_ops.odin: dispatches searches across the DFAs, the ECMA counting
-//   automaton (counting.odin), the linear visited-set matcher (visited.odin), and the full backtracking VM (with
-//   `\X` clusters in grapheme.odin).
+// - search.odin (`search`), scratch.odin (`Scratch`, `Spill_Arena`), match.odin, and match_ops.odin: dispatches
+//   searches across the DFAs, the ECMA counting automaton (counting.odin), the linear visited-set matcher
+//   (visited.odin), and the full backtracking VM (with `\X` clusters in grapheme.odin).
 //
 // sample.odin generates matching strings for ECMA patterns. unicode.odin and fold.odin supply character properties
 // and case folds backed by the generated tables in unicode_tables.odin.
@@ -135,11 +135,9 @@ Inst :: struct {
 }
 #assert(size_of(Inst) == 12)
 
-// A compiled pattern, which `search` runs.
+// A compiled pattern, which `search` runs. Hot dispatch fields stay in the first 64-byte cache line.
 Regex :: struct {
 	dfa:             ^Dfa, // the automaton that answers a search that reads no bounds, or nil (dfa.odin)
-	// Whether the automaton has been built or found not to run, by `compile` or by `build_automaton`.
-	automaton_tried: bool,
 	// under ECMA, the counted repeats a search that reads no bounds follows in one pass, or nil (counting.odin)
 	counting:        ^Counting,
 	// what Oniguruma's optimizer would have the search skip by, kept apart since a Regex is copied
@@ -157,6 +155,8 @@ Regex :: struct {
 	longest:         bool, // Flags.longest
 	not_empty:       bool, // Flags.not_empty
 	calls_or_limits: bool, // holds a subexpression call or an absent operator, whose tracking the match then runs
+	// Whether the automaton has been built or found not to run, by `compile` or by `build_automaton`.
+	automaton_tried: bool,
 	bytes:           string,
 	classes:         []^Class,
 	refs:            [][]int,
@@ -164,6 +164,7 @@ Regex :: struct {
 	names:           []string, // group n's name at n, "" for none. Index 0 is the whole match
 	slots:           int, // two per group with the whole match, then a mark per loop that can match empty
 }
+#assert(size_of(int) != 8 || size_of(Regex) == 152)
 
 // Each group's name at its number, "" for a group with none. The whole match is group 0.
 group_names :: proc "contextless" (re: ^Regex) -> []string {

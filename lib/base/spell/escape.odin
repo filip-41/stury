@@ -77,7 +77,7 @@ unicode_escape :: #force_inline proc "contextless" (e: [^]u8, room: int) -> (r: 
 	if unit - 0xD800 >= 0x800 {
 		return rune(unit), 6
 	}
-	if unit >= 0xDC00 || room < 12 || e[6] != '\\' || e[7] != 'u' {
+	if unit >= 0xDC00 || room < 12 || intrinsics.unaligned_load((^u16le)(e[6:])) != 0x755C {
 		return 0, 0
 	}
 	low, low_ok := hex4(e[8:])

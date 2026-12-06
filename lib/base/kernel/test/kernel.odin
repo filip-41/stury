@@ -1221,3 +1221,55 @@ index_bytes_matches_reference :: proc(t: ^testing.T) {
 		testing.expectf(t, got == want, "rand hlen=%d nlen=%d: got %d, want %d", hlen, nlen, got, want)
 	}
 }
+
+@(test, enable_target_feature = FEATURES)
+load32_and_control_or_high32 :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src: [48]u8
+	for &b, i in src {
+		b = u8(0x23 + i * 11)
+	}
+	for off in 0 ..< 16 {
+		got := transmute([32]u8)k.load32(raw_data(src[off:]))
+		for j in 0 ..< 32 {
+			testing.expectf(t, got[j] == src[off + j], "load32 off=%d byte %d", off, j)
+		}
+	}
+	for base := 0; base < 256; base += 32 {
+		in_bytes: [32]u8
+		for i in 0 ..< 32 {
+			in_bytes[i] = u8(base + i)
+		}
+		v := transmute(#simd[32]u8)in_bytes
+		got_no_del := transmute([32]u8)k.control_or_high32(v, false)
+		got_del := transmute([32]u8)k.control_or_high32(v, true)
+		for i in 0 ..< 32 {
+			c := in_bytes[i]
+			testing.expect_value(t, got_no_del[i], u8(0xFF if (c < 0x20 || c >= 0x80) else 0))
+			testing.expect_value(t, got_del[i], u8(0xFF if (c < 0x20 || c == 0x7f || c >= 0x80) else 0))
+		}
+	}
+}
+
+// Checks `skip_ws_tier(T, ...)` directly so x86-64 `.V3` is exercised under `-define:TIER=1`.
+@(test, enable_target_feature = FEATURES)
+skip_ws_tier_stops_at_every_byte :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	when ODIN_ARCH != .amd64 {
+		testing.expect_value(t, k.tier(), k.Tier.Base)
+	}
+	ws := [4]u8{' ', '\n', '\t', '\r'}
+	buf: [140]u8
+	for other in 0 ..< 256 {
+		is := k.is_ws(u8(other))
+		for at in ([?]int{0, 4, 31, 32, 63, 64, 69, 134}) {
+			for &b, i in buf {
+				b = ws[i & 3]
+			}
+			buf[at] = u8(other)
+			p := raw_data(buf[:])
+			want := len(buf) if is else at
+			testing.expectf(t, intrinsics.ptr_sub(k.skip_ws_tier(T, p, p[len(buf):]), p) == want, "other %d at %d", other, at)
+		}
+	}
+}

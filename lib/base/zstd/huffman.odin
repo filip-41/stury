@@ -4,16 +4,17 @@ import "base:intrinsics"
 
 // Canonical Huffman tree builder and 1-stream / 4-stream literals decoder (RFC 8878 §4.2).
 
-@(private)
+@(private = "file")
 HUF_MAX_LOG :: 11
-@(private)
+@(private = "file")
 HUF_MAX_TABLE_SIZE :: 1 << HUF_MAX_LOG // 2048 entries
 
-@(private)
-Huf_Entry :: struct {
-	symbol:   u8,
-	num_bits: u8,
+@(private = "file")
+Huf_Entry :: bit_field u16 {
+	symbol:   u8 | 8,
+	num_bits: u8 | 8,
 }
+#assert(size_of(Huf_Entry) == 2)
 
 @(private)
 Huf_Table :: struct {
@@ -29,7 +30,7 @@ huf_read_table :: proc "contextless" (tbl: ^Huf_Table, src: []u8) -> (consumed: 
 		return 0, false
 	}
 	header := src[0]
-	weights: [256]u8
+	weights: [256]u8 = ---
 	num_weights := 0
 
 	if header >= 128 {
@@ -49,14 +50,14 @@ huf_read_table :: proc "contextless" (tbl: ^Huf_Table, src: []u8) -> (consumed: 
 		}
 		consumed = 1 + byte_count
 	} else {
-		// FSE-compressed weights (two interleaved FSE states, accuracy log <= 6).
+		// FSE-compressed weights (two interleaved FSE states, accuracy log <= 6 -> at most 64 entries).
 		comp_size := int(header)
 		if comp_size == 0 || 1 + comp_size > len(src) {
 			return 0, false
 		}
 		payload := src[1:][:comp_size]
-		fse_tbl: FSE_Table
-		fse_len, fok := fse_read_table(&fse_tbl, payload, 12, 6)
+		fse_entries: [64]FSE_Entry = ---
+		fse_log, fse_len, fok := fse_read_table(fse_entries[:], payload, 12, 6)
 		if !fok || fse_len >= len(payload) {
 			return 0, false
 		}
@@ -64,57 +65,44 @@ huf_read_table :: proc "contextless" (tbl: ^Huf_Table, src: []u8) -> (consumed: 
 		if !bok {
 			return 0, false
 		}
-		log := uint(fse_tbl.log)
-		if br.bits_left < i64(log * 2) {
+		log := uint(fse_log)
+		_ = bit_reader_refill(&br)
+		st1 := u32(bit_reader_read(&br, log))
+		st2 := u32(bit_reader_read(&br, log))
+		if br.bits_consumed > 64 {
 			return 0, false
 		}
-		st1 := u32(bit_read(&br, log))
-		st2 := u32(bit_read(&br, log))
 
+		states := [2]u32{st1, st2}
 		for {
-			if num_weights >= 255 {
-				return 0, false
-			}
-			e1 := fse_tbl.entries[st1]
-			if e1.symbol > HUF_MAX_LOG {
-				return 0, false
-			}
-			weights[num_weights] = e1.symbol
-			num_weights += 1
-			st1 = u32(e1.new_state) + u32(bit_read(&br, uint(e1.num_bits)))
-			if br.bits_left < 0 {
-				if num_weights >= 256 {
+			_ = bit_reader_refill(&br)
+			done := false
+			for side in 0 ..< 2 {
+				if num_weights >= 255 {
 					return 0, false
 				}
-				e2 := fse_tbl.entries[st2]
-				if e2.symbol > HUF_MAX_LOG {
+				e := fse_entries[states[side]]
+				if e.symbol > HUF_MAX_LOG {
 					return 0, false
 				}
-				weights[num_weights] = e2.symbol
+				weights[num_weights] = e.symbol
 				num_weights += 1
-				break
-			}
-
-			if num_weights >= 255 {
-				return 0, false
-			}
-			e2 := fse_tbl.entries[st2]
-			if e2.symbol > HUF_MAX_LOG {
-				return 0, false
-			}
-			weights[num_weights] = e2.symbol
-			num_weights += 1
-			st2 = u32(e2.new_state) + u32(bit_read(&br, uint(e2.num_bits)))
-			if br.bits_left < 0 {
-				if num_weights >= 256 {
-					return 0, false
+				states[side] = u32(e.new_state) + u32(bit_reader_read(&br, uint(e.num_bits)))
+				if br.bits_consumed > 64 {
+					if num_weights >= 255 {
+						return 0, false
+					}
+					other := fse_entries[states[1 - side]]
+					if other.symbol > HUF_MAX_LOG {
+						return 0, false
+					}
+					weights[num_weights] = other.symbol
+					num_weights += 1
+					done = true
+					break
 				}
-				e1_end := fse_tbl.entries[st1]
-				if e1_end.symbol > HUF_MAX_LOG {
-					return 0, false
-				}
-				weights[num_weights] = e1_end.symbol
-				num_weights += 1
+			}
+			if done {
 				break
 			}
 		}
@@ -139,18 +127,15 @@ huf_read_table :: proc "contextless" (tbl: ^Huf_Table, src: []u8) -> (consumed: 
 		return 0, false
 	}
 	table_log := high_bit32(weight_sum) + 1
-	if table_log == 0 || table_log > HUF_MAX_LOG {
+	if table_log > HUF_MAX_LOG {
 		return 0, false
 	}
 	total_weight := u32(1) << table_log
 	left := total_weight - weight_sum
-	if left == 0 || (left & (left - 1)) != 0 {
+	if (left & (left - 1)) != 0 {
 		return 0, false
 	}
 	last_weight := u8(high_bit32(left) + 1)
-	if last_weight > u8(table_log) {
-		return 0, false
-	}
 	weights[num_weights] = last_weight
 	rank_count[last_weight] += 1
 	num_syms := num_weights + 1
@@ -186,6 +171,48 @@ huf_read_table :: proc "contextless" (tbl: ^Huf_Table, src: []u8) -> (consumed: 
 	return consumed, true
 }
 
+// Decodes remaining symbols from an initialized `Bit_Reader` into `dst` and verifies exact stream exhaustion.
+// Invariant: `tbl.ready` is true and `1 <= tbl.log <= HUF_MAX_LOG` (so `shift = 64 - log` is in `53..=63`).
+@(private = "file")
+huf_decode_stream_from :: proc "contextless" (tbl: ^Huf_Table, br: ^Bit_Reader, dst: []u8) -> bool #no_bounds_check {
+	entries := &tbl.entries
+	shift := uint(64) - uint(tbl.log)
+	out := raw_data(dst)
+	n := len(dst)
+	i := 0
+
+	// Fast path: 4 symbols per refill (4 * HUF_MAX_LOG = 44 <= 56 buffered bits).
+	for n - i >= 4 && uintptr(br.ptr) - uintptr(br.start) >= 8 {
+		bytes := br.bits_consumed >> 3
+		br.ptr = ([^]u8)(uintptr(br.ptr) - uintptr(bytes))
+		bc := br.bits_consumed & 7
+		bits := u64(intrinsics.unaligned_load((^u64le)(br.ptr)))
+		#unroll for k in 0 ..< 4 {
+			e := entries[(bits << (bc & 63)) >> shift]
+			out[i + k] = e.symbol
+			bc += uint(e.num_bits)
+		}
+		br.bits = bits
+		br.bits_consumed = bc
+		i += 4
+	}
+
+	// Tail path: exact remaining-bit checks near start of bitstream.
+	for i < n {
+		if !bit_reader_refill(br) || br.bits_consumed >= 64 {
+			return false
+		}
+		e := entries[(br.bits << (br.bits_consumed & 63)) >> shift]
+		br.bits_consumed += uint(e.num_bits)
+		if br.bits_consumed > 64 {
+			return false
+		}
+		out[i] = e.symbol
+		i += 1
+	}
+	return bit_reader_finished(br)
+}
+
 // Decodes a single Huffman backward bitstream into `dst` (exact length `len(dst)`).
 @(private)
 huf_decode_stream :: proc "contextless" (tbl: ^Huf_Table, src: []u8, dst: []u8) -> bool #no_bounds_check {
@@ -196,26 +223,13 @@ huf_decode_stream :: proc "contextless" (tbl: ^Huf_Table, src: []u8, dst: []u8) 
 	if !ok {
 		return false
 	}
-	log := uint(tbl.log)
-	for i in 0 ..< len(dst) {
-		if br.bits_left <= 0 {
-			return false
-		}
-		idx := bit_peek(&br, log)
-		e := tbl.entries[idx]
-		if br.bits_left < i64(e.num_bits) {
-			return false
-		}
-		dst[i] = e.symbol
-		bit_consume(&br, uint(e.num_bits))
-	}
-	return br.bits_left == 0
+	return huf_decode_stream_from(tbl, &br, dst)
 }
 
-// Decodes a 4-stream Huffman literals block into `dst` (exact length `len(dst)`).
+// Decodes a 4-stream Huffman literals block into `dst` (exact length `len(dst)`), interleaving all 4 streams.
 @(private)
 huf_decode_4streams :: proc "contextless" (tbl: ^Huf_Table, src: []u8, dst: []u8) -> bool #no_bounds_check {
-	if len(src) < 6 {
+	if !tbl.ready || len(src) < 6 {
 		return false
 	}
 	s1 := int(u16(intrinsics.unaligned_load((^u16le)(raw_data(src)[0:]))))
@@ -235,14 +249,67 @@ huf_decode_4streams :: proc "contextless" (tbl: ^Huf_Table, src: []u8, dst: []u8
 	if seg * 3 > regen {
 		return false
 	}
-	off1 := 0
-	off2 := off1 + s1
+	off2 := s1
 	off3 := off2 + s2
 	off4 := off3 + s3
 
-	if !huf_decode_stream(tbl, body[off1:][:s1], dst[0:seg]) { return false }
-	if !huf_decode_stream(tbl, body[off2:][:s2], dst[seg:2 * seg]) { return false }
-	if !huf_decode_stream(tbl, body[off3:][:s3], dst[2 * seg:3 * seg]) { return false }
-	if !huf_decode_stream(tbl, body[off4:][:s4], dst[3 * seg:regen]) { return false }
+	br1, ok1 := bit_reader_init(body[0:][:s1])
+	br2, ok2 := bit_reader_init(body[off2:][:s2])
+	br3, ok3 := bit_reader_init(body[off3:][:s3])
+	br4, ok4 := bit_reader_init(body[off4:][:s4])
+	if !ok1 || !ok2 || !ok3 || !ok4 {
+		return false
+	}
+
+	entries := &tbl.entries
+	shift := uint(64) - uint(tbl.log)
+	o1 := raw_data(dst)
+	o2 := o1[seg:]
+	o3 := o2[seg:]
+	o4 := o3[seg:]
+	n4 := regen - 3 * seg
+	i := 0
+
+	// 4-way interleaved fast loop: decodes 16 bytes (4 per stream) per refill, exposing 4x ILP.
+	for n4 - i >= 4 &&
+		uintptr(br1.ptr) - uintptr(br1.start) >= 8 &&
+		uintptr(br2.ptr) - uintptr(br2.start) >= 8 &&
+		uintptr(br3.ptr) - uintptr(br3.start) >= 8 &&
+		uintptr(br4.ptr) - uintptr(br4.start) >= 8 {
+		br1.ptr = ([^]u8)(uintptr(br1.ptr) - uintptr(br1.bits_consumed >> 3))
+		br2.ptr = ([^]u8)(uintptr(br2.ptr) - uintptr(br2.bits_consumed >> 3))
+		br3.ptr = ([^]u8)(uintptr(br3.ptr) - uintptr(br3.bits_consumed >> 3))
+		br4.ptr = ([^]u8)(uintptr(br4.ptr) - uintptr(br4.bits_consumed >> 3))
+		bc1 := br1.bits_consumed & 7
+		bc2 := br2.bits_consumed & 7
+		bc3 := br3.bits_consumed & 7
+		bc4 := br4.bits_consumed & 7
+		b1 := u64(intrinsics.unaligned_load((^u64le)(br1.ptr)))
+		b2 := u64(intrinsics.unaligned_load((^u64le)(br2.ptr)))
+		b3 := u64(intrinsics.unaligned_load((^u64le)(br3.ptr)))
+		b4 := u64(intrinsics.unaligned_load((^u64le)(br4.ptr)))
+
+		#unroll for k in 0 ..< 4 {
+			e1 := entries[(b1 << (bc1 & 63)) >> shift]
+			e2 := entries[(b2 << (bc2 & 63)) >> shift]
+			e3 := entries[(b3 << (bc3 & 63)) >> shift]
+			e4 := entries[(b4 << (bc4 & 63)) >> shift]
+			o1[i + k] = e1.symbol; bc1 += uint(e1.num_bits)
+			o2[i + k] = e2.symbol; bc2 += uint(e2.num_bits)
+			o3[i + k] = e3.symbol; bc3 += uint(e3.num_bits)
+			o4[i + k] = e4.symbol; bc4 += uint(e4.num_bits)
+		}
+
+		br1.bits = b1; br1.bits_consumed = bc1
+		br2.bits = b2; br2.bits_consumed = bc2
+		br3.bits = b3; br3.bits_consumed = bc3
+		br4.bits = b4; br4.bits_consumed = bc4
+		i += 4
+	}
+
+	if !huf_decode_stream_from(tbl, &br1, dst[i:seg]) { return false }
+	if !huf_decode_stream_from(tbl, &br2, dst[seg + i:2 * seg]) { return false }
+	if !huf_decode_stream_from(tbl, &br3, dst[2 * seg + i:3 * seg]) { return false }
+	if !huf_decode_stream_from(tbl, &br4, dst[3 * seg + i:regen]) { return false }
 	return true
 }

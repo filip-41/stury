@@ -10,50 +10,46 @@ import "base:runtime"
 MAX_BLOCK_SIZE :: 128 * 1024 // RFC 8878 §3.1.1.2.3
 
 // Persistent per-frame decompression state shared across blocks within one Zstandard frame.
-// Allocated on the caller's allocator so stack usage stays tiny (~1 KB).
+// Allocated on the caller's allocator so stack usage stays tiny.
+// FSE entry arrays are inline at fixed offsets from `st` so the hot sequence loop needs only one base register.
 @(private)
 Frame_State :: struct {
 	huf:         Huf_Table,
-	ll_tbl:      FSE_Table,
-	of_tbl:      FSE_Table,
-	ml_tbl:      FSE_Table,
+	ll_entries:  [512]FSE_Entry,
+	of_entries:  [256]FSE_Entry,
+	ml_entries:  [512]FSE_Entry,
+	ll_log:      i8, // -1 = not ready; 0..=9 = active accuracy log
+	of_log:      i8, // -1 = not ready; 0..=8 = active accuracy log
+	ml_log:      i8, // -1 = not ready; 0..=9 = active accuracy log
 	rep:         [3]u32,
 	lit_scratch: [dynamic]u8,
 }
 
 @(private)
-frame_state_init :: proc "contextless" (st: ^Frame_State, scratch_allocator: runtime.Allocator) {
-	st.lit_scratch.allocator = scratch_allocator
-}
-
-@(private)
-frame_state_destroy :: proc(st: ^Frame_State) {
-	delete(st.lit_scratch)
-	st.lit_scratch = {}
-}
-
-@(private)
 frame_state_reset :: proc "contextless" (st: ^Frame_State) {
 	st.huf.ready = false
-	st.ll_tbl.ready = false
-	st.of_tbl.ready = false
-	st.ml_tbl.ready = false
+	st.ll_log = -1
+	st.of_log = -1
+	st.ml_log = -1
 	st.rep = {1, 4, 8}
 }
 
 @(private = "file")
 read_seq_table :: proc "contextless" (
-	tbl: ^FSE_Table,
+	dst_buf: []FSE_Entry,
+	tbl_log: ^i8,
 	mode: u8,
 	src: []u8,
 	pos: ^int,
 	max_sym: int,
 	max_log: u8,
-	predef: proc "contextless" (^FSE_Table),
+	predef: []FSE_Entry,
+	predef_log: i8,
 ) -> bool #no_bounds_check {
 	switch mode {
 	case 0: // Predefined
-		predef(tbl)
+		intrinsics.mem_copy_non_overlapping(raw_data(dst_buf), raw_data(predef), len(predef) * size_of(FSE_Entry))
+		tbl_log^ = predef_log
 		return true
 	case 1: // RLE
 		if pos^ >= len(src) {
@@ -64,17 +60,19 @@ read_seq_table :: proc "contextless" (
 		if int(sym) > max_sym {
 			return false
 		}
-		fse_build_rle(tbl, sym)
+		dst_buf[0] = {new_state = 0, symbol = sym, num_bits = 0}
+		tbl_log^ = 0
 		return true
 	case 2: // FSE_Compressed
-		n, ok := fse_read_table(tbl, src[pos^:], max_sym, max_log)
+		log, n, ok := fse_read_table(dst_buf, src[pos^:], max_sym, max_log)
 		if !ok {
 			return false
 		}
+		tbl_log^ = i8(log)
 		pos^ += n
 		return true
 	case 3: // Repeat
-		return tbl.ready
+		return tbl_log^ >= 0
 	}
 	return false
 }
@@ -82,7 +80,7 @@ read_seq_table :: proc "contextless" (
 @(private = "file")
 ensure_lit_scratch :: proc(st: ^Frame_State, regen: int) -> ([]u8, Error) {
 	if len(st.lit_scratch) < regen {
-		if rerr := resize(&st.lit_scratch, regen); rerr != nil {
+		if rerr := non_zero_resize(&st.lit_scratch, regen); rerr != nil || len(st.lit_scratch) < regen {
 			return nil, .Out_Of_Memory
 		}
 	}
@@ -120,7 +118,7 @@ decode_literals :: proc(
 			regen = int(u32(lh0 >> 4) | (u32(block[1]) << 4) | (u32(block[2]) << 12))
 			hdr_len = 3
 		}
-		if regen > max_block_out || regen > MAX_BLOCK_SIZE {
+		if regen > max_block_out {
 			return nil, 0, .Malformed_Literals
 		}
 		if lit_type == 0 {
@@ -137,46 +135,35 @@ decode_literals :: proc(
 		if serr != .None {
 			return nil, 0, serr
 		}
-		b := block[hdr_len]
-		for i in 0 ..< regen {
-			dst[i] = b
+		if regen > 0 {
+			runtime.memset(raw_data(dst), i32(block[hdr_len]), regen)
 		}
 		return dst, hdr_len + 1, .None
 
 	case 2, 3: // Compressed_Literals_Block (2) or Treeless_Literals_Block (3)
 		regen, comp, hdr_len: int
-		four_streams := false
+		four_streams := size_fmt != 0
 		switch size_fmt {
-		case 0:
+		case 0, 1:
 			if len(block) < 3 { return nil, 0, .Truncated_Input }
 			v := u32(lh0) | (u32(block[1]) << 8) | (u32(block[2]) << 16)
 			regen = int((v >> 4) & 0x3FF)
 			comp = int((v >> 14) & 0x3FF)
 			hdr_len = 3
-			four_streams = false
-		case 1:
-			if len(block) < 3 { return nil, 0, .Truncated_Input }
-			v := u32(lh0) | (u32(block[1]) << 8) | (u32(block[2]) << 16)
-			regen = int((v >> 4) & 0x3FF)
-			comp = int((v >> 14) & 0x3FF)
-			hdr_len = 3
-			four_streams = true
 		case 2:
 			if len(block) < 4 { return nil, 0, .Truncated_Input }
 			v := u32(intrinsics.unaligned_load((^u32le)(raw_data(block))))
 			regen = int((v >> 4) & 0x3FFF)
 			comp = int((v >> 18) & 0x3FFF)
 			hdr_len = 4
-			four_streams = true
 		case 3:
 			if len(block) < 5 { return nil, 0, .Truncated_Input }
 			v := u64(u32(intrinsics.unaligned_load((^u32le)(raw_data(block))))) | (u64(block[4]) << 32)
 			regen = int((v >> 4) & 0x3FFFF)
 			comp = int((v >> 22) & 0x3FFFF)
 			hdr_len = 5
-			four_streams = true
 		}
-		if regen > max_block_out || regen > MAX_BLOCK_SIZE || comp == 0 {
+		if regen > max_block_out || comp == 0 {
 			return nil, 0, .Malformed_Literals
 		}
 		if hdr_len + comp > len(block) {
@@ -214,40 +201,69 @@ decode_literals :: proc(
 	return nil, 0, .Malformed_Literals
 }
 
-// Appends `n` bytes from `out[len(out)-offset:]` handling overlapping runs (`offset < n`).
+// Cold growth helper: syncs `out.len = dst_pos` before reserving so all bytes written via the raw cursor survive realloc.
 @(private = "file")
-append_match :: proc(out: ^[dynamic]u8, offset, n: int) -> Error #no_bounds_check {
-	if n == 0 {
-		return .None
+grow_out :: #force_no_inline proc(
+	out: ^[dynamic]u8,
+	dst_pos: int,
+	need_extra: int,
+	has_limit: bool,
+	max_total: u64,
+) -> (base: [^]u8, out_cap: int, ok: bool) {
+	if need_extra > max(int) - dst_pos {
+		return nil, 0, false
 	}
-	old_len := len(out)
-	if offset <= 0 || offset > old_len {
-		return .Malformed_Sequences
-	}
-	if rerr := resize(out, old_len + n); rerr != nil {
-		return .Out_Of_Memory
-	}
-	base := raw_data(out^)
-	dst := base[old_len:]
-	src_off := old_len - offset
-	if offset >= n {
-		intrinsics.mem_copy_non_overlapping(dst, base[src_off:], n)
-	} else if offset == 1 {
-		b := base[src_off]
-		for i in 0 ..< n {
-			dst[i] = b
-		}
-	} else {
-		for i in 0 ..< n {
-			dst[i] = base[src_off + i]
+	min_need := dst_pos + need_extra
+	slack_need := min_need + 16 if min_need <= max(int) - 16 else min_need
+	(^runtime.Raw_Dynamic_Array)(out).len = dst_pos
+
+	cur_cap := cap(out^)
+	target := max(slack_need, 4096)
+	if cur_cap > 0 {
+		doubled := cur_cap * 2 if cur_cap <= max(int) / 2 else max(int)
+		if doubled > target {
+			target = doubled
 		}
 	}
-	return .None
+	if has_limit {
+		lim := int(min(max_total, u64(max(int))))
+		lim_slack := lim + 16 if lim <= max(int) - 16 else lim
+		if target > lim_slack {
+			target = max(slack_need, lim_slack)
+		}
+	}
+	if rerr := non_zero_reserve(out, target); rerr != nil || cap(out^) < min_need || raw_data(out^) == nil {
+		return nil, 0, false
+	}
+	return raw_data(out^), cap(out^), true
+}
+
+// Cold fallback for overlapping matches with `offset < 16` or copies near the end of buffer capacity.
+@(private = "file")
+copy_match_slow :: #force_no_inline proc "contextless" (dst, src: [^]u8, off, n: int) #no_bounds_check {
+	if off >= n {
+		intrinsics.mem_copy_non_overlapping(dst, src, n)
+		return
+	}
+	if off == 1 {
+		runtime.memset(dst, i32(src[0]), n)
+		return
+	}
+	// Copy initial period, then double with non-overlapping copies so large low-offset runs stay fast.
+	for k in 0 ..< off {
+		dst[k] = src[k]
+	}
+	copied := off
+	for copied < n {
+		step := min(copied, n - copied)
+		intrinsics.mem_copy_non_overlapping(dst[copied:], dst, step)
+		copied += step
+	}
 }
 
 // Decodes one Compressed_Block and appends its output into `out`, enforcing both `max_block_out` and `max_total_out`.
 @(private)
-decode_compressed_block :: proc(
+decode_compressed_block :: #force_no_inline proc(
 	st: ^Frame_State,
 	block: []u8,
 	out: ^[dynamic]u8,
@@ -288,16 +304,21 @@ decode_compressed_block :: proc(
 		if pos != len(block) {
 			return .Malformed_Sequences
 		}
-		if len(literals) > max_block_out {
-			return .Malformed_Block
-		}
-		if has_limit && (u64(len(literals)) > max_total_out || u64(len(out)) > max_total_out - u64(len(literals))) {
+		lit_n := len(literals)
+		if has_limit && (u64(lit_n) > max_total_out || u64(block_start) > max_total_out - u64(lit_n)) {
 			return .Output_Limit_Exceeded
 		}
-		if len(literals) > 0 {
-			if _, aerr := append(out, ..literals); aerr != nil {
-				return .Out_Of_Memory
+		if lit_n > 0 {
+			dst_base := raw_data(out^)
+			if cap(out^) - block_start < lit_n {
+				ok: bool
+				dst_base, _, ok = grow_out(out, block_start, lit_n, has_limit, max_total_out)
+				if !ok {
+					return .Out_Of_Memory
+				}
 			}
+			intrinsics.mem_copy_non_overlapping(dst_base[block_start:], raw_data(literals), lit_n)
+			(^runtime.Raw_Dynamic_Array)(out).len = block_start + lit_n
 		}
 		return .None
 	}
@@ -315,13 +336,13 @@ decode_compressed_block :: proc(
 	of_mode := (modes >> 4) & 3
 	ml_mode := (modes >> 2) & 3
 
-	if !read_seq_table(&st.ll_tbl, ll_mode, block, &pos, 35, 9, fse_build_predefined_ll) {
+	if !read_seq_table(st.ll_entries[:], &st.ll_log, ll_mode, block, &pos, 35, 9, PREDEF_LL_ENTRIES[:], 6) {
 		return .Malformed_Fse
 	}
-	if !read_seq_table(&st.of_tbl, of_mode, block, &pos, 31, 8, fse_build_predefined_of) {
+	if !read_seq_table(st.of_entries[:], &st.of_log, of_mode, block, &pos, 31, 8, PREDEF_OF_ENTRIES[:], 5) {
 		return .Malformed_Fse
 	}
-	if !read_seq_table(&st.ml_tbl, ml_mode, block, &pos, 52, 9, fse_build_predefined_ml) {
+	if !read_seq_table(st.ml_entries[:], &st.ml_log, ml_mode, block, &pos, 52, 9, PREDEF_ML_ENTRIES[:], 6) {
 		return .Malformed_Fse
 	}
 
@@ -333,59 +354,76 @@ decode_compressed_block :: proc(
 		return .Malformed_Sequences
 	}
 
-	// Initialize FSE states in order: LL, OF, ML.
-	init_bits := i64(st.ll_tbl.log) + i64(st.of_tbl.log) + i64(st.ml_tbl.log)
-	if br.bits_left < init_bits {
+	// Initialize FSE states in order: LL, OF, ML (max 9 + 8 + 9 = 26 <= 56 bits -> single refill).
+	_ = bit_reader_refill(&br)
+	ll_state := u32(bit_reader_read(&br, uint(st.ll_log)))
+	of_state := u32(bit_reader_read(&br, uint(st.of_log)))
+	ml_state := u32(bit_reader_read(&br, uint(st.ml_log)))
+	if br.bits_consumed > 64 {
 		return .Malformed_Sequences
 	}
-	ll_state := u32(bit_read(&br, uint(st.ll_tbl.log)))
-	of_state := u32(bit_read(&br, uint(st.of_tbl.log)))
-	ml_state := u32(bit_read(&br, uint(st.ml_tbl.log)))
 
-	lit_pos := 0
+	// Combine block-size cap and global output cap into one per-sequence upper bound.
+	eff_end := u64(block_start) + u64(max_block_out)
+	if has_limit && max_total_out < eff_end {
+		eff_end = max_total_out
+	}
+
+	dst_base := raw_data(out^)
+	dst_pos := block_start
+	dst_cap := cap(out^)
+	lit_ptr := raw_data(literals)
+	lit_rem := len(literals)
+	rep0, rep1, rep2 := st.rep[0], st.rep[1], st.rep[2]
+	ll_entries := &st.ll_entries
+	of_entries := &st.of_entries
+	ml_entries := &st.ml_entries
+
 	for i in 0 ..< num_seqs {
-		ll_e := st.ll_tbl.entries[ll_state]
-		of_e := st.of_tbl.entries[of_state]
-		ml_e := st.ml_tbl.entries[ml_state]
+		// Invariant: `read_seq_table` enforces `symbol <= max_sym` (35 / 31 / 52) and
+		// `fse_build_table` guarantees every next state stays within `0 ..< 1 << tbl_log`.
+		ll_e := ll_entries[ll_state]
+		of_e := of_entries[of_state]
+		ml_e := ml_entries[ml_state]
 		ll_code := ll_e.symbol
 		of_code := of_e.symbol
 		ml_code := ml_e.symbol
-		if ll_code > 35 || of_code > 31 || ml_code > 52 {
-			return .Malformed_Sequences
-		}
 
 		// Extra bits read order (RFC 8878 §3.1.1.3.2.1.2): Offset -> Match_Length -> Literal_Length.
 		of_bits := uint(of_code)
 		ml_bits := uint(ML_BITS[ml_code])
 		ll_bits := uint(LL_BITS[ll_code])
-		if br.bits_left < i64(of_bits + ml_bits + ll_bits) {
-			return .Malformed_Sequences
-		}
-		of_val := (u64(1) << of_bits) + bit_read(&br, of_bits)
-		ml := u64(ML_BASE[ml_code]) + bit_read(&br, ml_bits)
-		ll := u64(LL_BASE[ll_code]) + bit_read(&br, ll_bits)
-
-		// Update FSE states for all but the last sequence in order: LL -> ML -> OF.
-		if i + 1 < num_seqs {
-			upd_bits := i64(ll_e.num_bits) + i64(ml_e.num_bits) + i64(of_e.num_bits)
-			if br.bits_left < upd_bits {
+		_ = bit_reader_refill(&br)
+		of_val := (u64(1) << (of_bits & 31)) + bit_reader_read(&br, of_bits)
+		if of_bits > 24 {
+			if !bit_reader_refill(&br) {
 				return .Malformed_Sequences
 			}
-			ll_state = u32(ll_e.new_state) + u32(bit_read(&br, uint(ll_e.num_bits)))
-			ml_state = u32(ml_e.new_state) + u32(bit_read(&br, uint(ml_e.num_bits)))
-			of_state = u32(of_e.new_state) + u32(bit_read(&br, uint(of_e.num_bits)))
+		}
+		ml := u64(ML_BASE[ml_code]) + bit_reader_read(&br, ml_bits)
+		ll := u64(LL_BASE[ll_code]) + bit_reader_read(&br, ll_bits)
+		if br.bits_consumed > 64 {
+			return .Malformed_Sequences
 		}
 
-		// Resolve offset with repeat-offset history (RFC 8878 §3.1.1.5).
+		// Update FSE states for all but the last sequence in order: LL -> ML -> OF (max 9 + 9 + 8 = 26 bits).
+		if i + 1 < num_seqs {
+			_ = bit_reader_refill(&br)
+			ll_state = u32(ll_e.new_state) + u32(bit_reader_read(&br, uint(ll_e.num_bits)))
+			ml_state = u32(ml_e.new_state) + u32(bit_reader_read(&br, uint(ml_e.num_bits)))
+			of_state = u32(of_e.new_state) + u32(bit_reader_read(&br, uint(of_e.num_bits)))
+			if br.bits_consumed > 64 {
+				return .Malformed_Sequences
+			}
+		}
+
+		// Resolve offset with repeat-offset history in registers (RFC 8878 §3.1.1.5).
 		offset: u64
 		if of_code > 1 {
 			offset = of_val - 3
-			if offset == 0 || offset > u64(max(u32)) {
-				return .Malformed_Sequences
-			}
-			st.rep[2] = st.rep[1]
-			st.rep[1] = st.rep[0]
-			st.rep[0] = u32(offset)
+			rep2 = rep1
+			rep1 = rep0
+			rep0 = u32(offset)
 		} else {
 			rep_idx := of_val // 1, 2, or 3
 			if ll == 0 {
@@ -393,72 +431,131 @@ decode_compressed_block :: proc(
 			}
 			switch rep_idx {
 			case 1:
-				offset = u64(st.rep[0])
+				offset = u64(rep0)
 			case 2:
-				offset = u64(st.rep[1])
-				st.rep[1] = st.rep[0]
-				st.rep[0] = u32(offset)
+				offset = u64(rep1)
+				rep1 = rep0
+				rep0 = u32(offset)
 			case 3:
-				offset = u64(st.rep[2])
-				st.rep[2] = st.rep[1]
-				st.rep[1] = st.rep[0]
-				st.rep[0] = u32(offset)
+				offset = u64(rep2)
+				rep2 = rep1
+				rep1 = rep0
+				rep0 = u32(offset)
 			case 4:
-				if st.rep[0] <= 1 {
+				if rep0 <= 1 {
 					return .Malformed_Sequences
 				}
-				offset = u64(st.rep[0] - 1)
-				st.rep[2] = st.rep[1]
-				st.rep[1] = st.rep[0]
-				st.rep[0] = u32(offset)
+				offset = u64(rep0 - 1)
+				rep2 = rep1
+				rep1 = rep0
+				rep0 = u32(offset)
 			case:
 				return .Malformed_Sequences
 			}
 		}
 
-		// Bounds check literals, block output size, global memory/output limit, and window/frame distance.
-		if ll > u64(len(literals) - lit_pos) {
+		// Bounds check literals, block/global output limits, and ensure destination capacity.
+		if ll > u64(lit_rem) {
 			return .Malformed_Sequences
 		}
 		add_bytes := ll + ml
-		block_grown := u64(len(out) - block_start) + add_bytes
-		if block_grown > u64(max_block_out) {
-			return .Malformed_Block
-		}
-		if has_limit && (add_bytes > max_total_out || u64(len(out)) > max_total_out - add_bytes) {
+		if add_bytes > eff_end || u64(dst_pos) > eff_end - add_bytes {
+			if u64(dst_pos - block_start) + add_bytes > u64(max_block_out) {
+				return .Malformed_Block
+			}
 			return .Output_Limit_Exceeded
 		}
-		if ll > 0 {
-			if _, aerr := append(out, ..literals[lit_pos:][:int(ll)]); aerr != nil {
+		add_i := int(add_bytes)
+		if add_i > dst_cap - dst_pos {
+			ok: bool
+			dst_base, dst_cap, ok = grow_out(out, dst_pos, add_i, has_limit, max_total_out)
+			if !ok {
 				return .Out_Of_Memory
 			}
-			lit_pos += int(ll)
 		}
-		frame_written := u64(len(out) - frame_start)
+
+		// Copy literals.
+		ll_i := int(ll)
+		if ll_i > 0 {
+			if ll_i <= 16 && lit_rem >= 16 && dst_cap - dst_pos >= 16 {
+				v := intrinsics.unaligned_load((^#simd[16]u8)(lit_ptr))
+				intrinsics.unaligned_store((^#simd[16]u8)(dst_base[dst_pos:]), v)
+			} else {
+				intrinsics.mem_copy_non_overlapping(dst_base[dst_pos:], lit_ptr, ll_i)
+			}
+			dst_pos += ll_i
+			lit_ptr = lit_ptr[ll_i:]
+			lit_rem -= ll_i
+		}
+
+		// Validate match offset against written frame bytes and window_size, then copy match.
+		frame_written := u64(dst_pos - frame_start)
 		if offset == 0 || offset > frame_written || offset > window_size {
 			return .Malformed_Sequences
 		}
-		if merr := append_match(out, int(offset), int(ml)); merr != .None {
-			return merr
+		off_i := int(offset)
+		ml_i := int(ml)
+		dst := dst_base[dst_pos:]
+		src := dst_base[dst_pos - off_i:]
+
+		if off_i >= 16 && dst_cap - dst_pos >= ml_i + 16 {
+			// Safe for both non-overlapping and overlapping (`off_i >= 16`) matches:
+			// each 16-byte load reads strictly before `dst + k`, and writes stay within `dst_cap`.
+			if ml_i <= 16 {
+				v := intrinsics.unaligned_load((^#simd[16]u8)(src))
+				intrinsics.unaligned_store((^#simd[16]u8)(dst), v)
+			} else if ml_i > 64 && off_i >= ml_i {
+				intrinsics.mem_copy_non_overlapping(dst, src, ml_i)
+			} else {
+				k := 0
+				for k < ml_i {
+					v := intrinsics.unaligned_load((^#simd[16]u8)(src[k:]))
+					intrinsics.unaligned_store((^#simd[16]u8)(dst[k:]), v)
+					k += 16
+				}
+			}
+		} else if off_i >= 8 && dst_cap - dst_pos >= ml_i + 8 && ml_i <= 32 {
+			k := 0
+			for k < ml_i {
+				v := intrinsics.unaligned_load((^u64)(src[k:]))
+				intrinsics.unaligned_store((^u64)(dst[k:]), v)
+				k += 8
+			}
+		} else if off_i == 1 && ml_i <= 16 && dst_cap - dst_pos >= 16 {
+			w := u64(src[0]) * 0x0101010101010101
+			intrinsics.unaligned_store((^u64)(dst), w)
+			intrinsics.unaligned_store((^u64)(dst[8:]), w)
+		} else {
+			copy_match_slow(dst, src, off_i, ml_i)
 		}
+		dst_pos += ml_i
 	}
 
-	if br.bits_left != 0 {
+	if !bit_reader_finished(&br) {
 		return .Malformed_Sequences
 	}
 
 	// Copy any remaining trailing literals.
-	rem := len(literals) - lit_pos
-	if rem > 0 {
-		if (len(out) - block_start) + rem > max_block_out {
-			return .Malformed_Block
-		}
-		if has_limit && (u64(rem) > max_total_out || u64(len(out)) > max_total_out - u64(rem)) {
+	if lit_rem > 0 {
+		rem_u := u64(lit_rem)
+		if rem_u > eff_end || u64(dst_pos) > eff_end - rem_u {
+			if (dst_pos - block_start) + lit_rem > max_block_out {
+				return .Malformed_Block
+			}
 			return .Output_Limit_Exceeded
 		}
-		if _, aerr := append(out, ..literals[lit_pos:]); aerr != nil {
-			return .Out_Of_Memory
+		if lit_rem > dst_cap - dst_pos {
+			ok: bool
+			dst_base, dst_cap, ok = grow_out(out, dst_pos, lit_rem, has_limit, max_total_out)
+			if !ok {
+				return .Out_Of_Memory
+			}
 		}
+		intrinsics.mem_copy_non_overlapping(dst_base[dst_pos:], lit_ptr, lit_rem)
+		dst_pos += lit_rem
 	}
+
+	st.rep = {rep0, rep1, rep2}
+	(^runtime.Raw_Dynamic_Array)(out).len = dst_pos
 	return .None
 }

@@ -7,11 +7,7 @@ package regex
 import "base:runtime"
 import "core:slice"
 import "core:strings"
-import "core:unicode/utf8"
 import "stury:lib/base/spell"
-
-@(private = "file")
-MAX_STACK :: 1 << 23 when size_of(int) == 8 else 1 << 21 // entries (24 B on 64-bit, 16 B on 32-bit)
 
 Entry_Kind :: enum u8 {
 	Branch, // resume at pc, position a
@@ -37,48 +33,6 @@ Entry :: struct {
 	a, b: int,
 }
 
-// Returns the character at `pos` and its width. A byte below 0xC0 is read as the code point of its value, as Oniguruma
-// reads a continuation byte where jq's global search starts inside a character.
-decode :: #force_inline proc(s: string, pos: int) -> (rune, int) {
-	if s[pos] < 0xC0 {
-		return rune(s[pos]), 1
-	}
-	return utf8.decode_rune_in_string(s[pos:])
-}
-
-// Returns the position after what the Str, Any, Any_All, Class or Char_Fold instruction `ins` matches at `pos`, or -1.
-step :: #force_inline proc(re: ^Regex, ins: Inst, s: string, pos: int) -> int {
-	if pos >= len(s) {
-		return -1
-	}
-	#partial switch ins.op {
-	case .Str:
-		lit := re.bytes[ins.a:][:ins.b]
-		return pos + len(lit) if strings.has_prefix(s[pos:], lit) else -1
-	case .Any, .Any_All:
-		if ins.op == .Any && s[pos] == '\n' {
-			return -1
-		}
-		_, w := decode(s, pos)
-		return pos + w
-	case .Class:
-		cls := re.classes[ins.a]
-		if c := s[pos]; c < 0x80 {
-			return pos + 1 if has_bit(cls.ascii[:], int(c)) else -1
-		}
-		r, w := decode(s, pos)
-		if w == 1 && !word_type(cls) {
-			// A lone continuation byte, after an empty match: Oniguruma's bracket classes match it only negated.
-			return pos + 1 if cls.negated else -1
-		}
-		return pos + w if class_match_slow(cls, r) else -1
-	case .Char_Fold:
-		r, w := decode(s, pos)
-		return pos + w if fold(r) == rune(ins.a) else -1
-	}
-	return -1
-}
-
 // Pushes an entry onto the match stack. Growth goes through `grow_stack`, which enforces `MAX_STACK` / `m.room` and
 // reports allocator failure with `MEMORY_OUT`.
 push :: #force_inline proc(m: ^Matcher, e: Entry, $SET: bool) -> bool {
@@ -88,29 +42,6 @@ push :: #force_inline proc(m: ^Matcher, e: Entry, $SET: bool) -> bool {
 	}
 	#no_bounds_check ([^]Entry)(raw.data)[raw.len] = e
 	raw.len += 1
-	return true
-}
-
-@(private = "file")
-grow_stack :: #force_no_inline proc(m: ^Matcher, $SET: bool) -> bool {
-	limit := MAX_STACK
-	when SET {
-		if 2 * (len(m.stack) * size_of(Entry) + len(m.log) * size_of(u32)) >= m.room {
-			m.err = MEMORY_OUT
-			return false
-		}
-		limit = max(m.room / (2 * size_of(Entry)), 1)
-	} else {
-		if len(m.stack) >= MAX_STACK {
-			m.err = {.Memory, "match-stack limit over"}
-			return false
-		}
-	}
-	next_cap := min(max(cap(m.stack) * 2, 8), limit)
-	if err := non_zero_reserve(m.stack, max(next_cap, len(m.stack) + 1)); err != nil {
-		m.err = MEMORY_OUT
-		return false
-	}
 	return true
 }
 
@@ -300,6 +231,29 @@ run :: proc(m: ^Matcher, at: int, $EXT, $SET: bool) -> bool {
 				}
 				pc += 1
 			case .Backref:
+				if ins.b == 0 {
+					groups := re.refs[ins.a]
+					if len(groups) == 1 {
+						g := groups[0]
+						lo, hi := slots[2 * g], slots[2 * g + 1]
+						if lo < 0 || hi < 0 {
+							ok = re.ecma
+						} else if n := hi - lo; n == 0 {
+							// Empty group matches immediately.
+						} else if pos + n > len(s) {
+							ok = false
+						} else {
+							#no_bounds_check eq := s[pos] == m.s[lo]
+							if eq && strings.has_prefix(s[pos:], m.s[lo:hi]) {
+								pos += n
+							} else {
+								ok = false
+							}
+						}
+						pc += 1
+						break
+					}
+				}
 				next := backref(m, ins.a, ins.b, pos)
 				ok = next >= 0
 				pos = next
@@ -388,6 +342,81 @@ run :: proc(m: ^Matcher, at: int, $EXT, $SET: bool) -> bool {
 			case .Rep, .Rep_Lazy:
 				one := insts[pc + 1]
 				count, p := 0, pos
+				if one.op == .Class {
+					cls := re.classes[one.a]
+					ascii := cls.ascii
+					min_n := int(ins.a)
+					for count < min_n && p < len(s) {
+						#no_bounds_check c := s[p]
+						if c < 0x80 {
+							if !has_bit(ascii[:], int(c)) { p = -1; break }
+							p += 1
+							count += 1
+						} else {
+							if p = step_class_non_ascii(cls, s, p); p < 0 { break }
+							count += 1
+						}
+					}
+					if count < min_n {
+						ok = false
+						break
+					}
+					if ins.op == .Rep_Lazy {
+						if ins.b < 0 || count < int(ins.b) {
+							push(m, {kind = .Take_More, pc = i32(pc), a = p, b = count}, SET) or_return
+						}
+					} else {
+						lo := p
+						when SET {
+							row := stop_row(m, pc)
+							if ins.b < 0 && p > pos && !first_visit(m, row, p) {
+								ok = false
+								break
+							}
+						}
+						if !SET || ins.b >= 0 {
+							max_n := int(ins.b) if ins.b >= 0 else max(int)
+							for count < max_n && p < len(s) {
+								#no_bounds_check c := s[p]
+								if c < 0x80 {
+									if !has_bit(ascii[:], int(c)) { break }
+									p += 1
+									count += 1
+								} else {
+									next := step_class_non_ascii(cls, s, p)
+									if next < 0 { break }
+									p = next
+									count += 1
+								}
+							}
+						} else {
+							when SET {
+								for p < len(s) {
+									#no_bounds_check c := s[p]
+									next: int
+									if c < 0x80 {
+										if !has_bit(ascii[:], int(c)) { break }
+										next = p + 1
+									} else if next = step_class_non_ascii(cls, s, p); next < 0 {
+										break
+									}
+									if !first_visit(m, row, next) { break }
+									p = next
+									count += 1
+								}
+							}
+						}
+						if p > lo {
+							push(m, {kind = .Give_Back, pc = i32(pc), a = p, b = lo}, SET) or_return
+						}
+						if count < int(ins.b) {
+							charge_retry(m, SET) or_return
+						}
+					}
+					pos = p
+					pc += 2
+					break
+				}
 				for count < int(ins.a) {
 					if p = step(re, one, s, p); p < 0 {
 						break

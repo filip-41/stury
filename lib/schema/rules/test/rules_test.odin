@@ -1047,7 +1047,11 @@ leaf_merge_compile_judge_enum_and_oom :: proc(t: ^testing.T) {
 	testing.expect_value(t, rf_ok, rules.Failures{})
 	rf_bad, _ := rules.judge_string(&rleaf, `[unclosed`, &scratch)
 	testing.expect_value(t, rf_bad, rules.Failures{.Bad_Format})
-	rf_oom, _ := rules.judge_string(&rleaf, `^[a-z]+$`, &scratch, 0, mem.nil_allocator())
+	// Short regex fits in refusal's 4 KiB stack scratch without heap allocation; a larger one spills and fails OOM.
+	rf_short_nil, _ := rules.judge_string(&rleaf, `^[a-z]+$`, &scratch, 0, mem.nil_allocator())
+	testing.expect_value(t, rf_short_nil, rules.Failures{})
+	big_re := strings.repeat("(?:[a-z0-9]+)", 128, context.temp_allocator)
+	rf_oom, _ := rules.judge_string(&rleaf, big_re, &scratch, 0, mem.nil_allocator())
 	testing.expect_value(t, rf_oom, rules.Failures{.No_Memory})
 
 	// enum_has: zero-copy long .String (> 128 B), .True/.False/.Null, .Number (short & >64 B), rejects .Plain/.Bytes
@@ -1278,15 +1282,17 @@ formats_all_19_and_name_edges :: proc(t: ^testing.T) {
 	// Non-ASCII basic byte in xn-- prefix refused
 	testing.expect(t, !rules.format_valid(.Idn_Hostname, "xn--ü-kva.example"))
 
-	// regex format + OOM sweep verifying Msg_Alloc leaks nothing
+	// regex format + OOM sweep verifying Msg_Alloc leaks nothing (patterns large enough to spill 4 KiB stack scratch)
 	testing.expect(t, rules.format_valid(.Regex, `^[a-z]+\d{2,4}$`))
 	testing.expect(t, rules.format_valid(.Regex, `\p{Script=Greek}+`))
 	testing.expect(t, !rules.format_valid(.Regex, `[unclosed`))
 	testing.expect(t, !rules.format_valid(.Regex, `(`))
-	for pat in ([?]string{`^[a-z]+\d{2,4}$`, `[unclosed`}) {
+	big_valid_re := strings.repeat("(?:[a-z0-9]+)", 128, context.temp_allocator)
+	big_invalid_re := strings.concatenate({big_valid_re, "[unclosed"}, context.temp_allocator)
+	for pat in ([?]string{big_valid_re, big_invalid_re}) {
 		p := pat
 		sw := util.sweep_failures(regex_format_sweep, &p)
-		testing.expectf(t, sw.bad == 0 && sw.refused > 0, "format_valid(.Regex, %q) sweep: %v", pat, sw)
+		testing.expectf(t, sw.bad == 0 && sw.refused > 0, "format_valid(.Regex, len=%d) sweep: %v", len(pat), sw)
 	}
 	free_all(context.temp_allocator)
 }

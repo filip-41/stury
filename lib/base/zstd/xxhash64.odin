@@ -4,15 +4,15 @@ import "base:intrinsics"
 
 // Freestanding XXH64 implementation (RFC 8878 §3.1.1 Content_Checksum uses low 32 bits with seed 0).
 
-@(private)
+@(private = "file")
 XXH64_PRIME1 :: u64(0x9E3779B185EBCA87)
-@(private)
+@(private = "file")
 XXH64_PRIME2 :: u64(0xC2B2AE3D27D4EB4F)
-@(private)
+@(private = "file")
 XXH64_PRIME3 :: u64(0x165667B19E3779F9)
-@(private)
+@(private = "file")
 XXH64_PRIME4 :: u64(0x85EBCA77C2B2AE63)
-@(private)
+@(private = "file")
 XXH64_PRIME5 :: u64(0x27D4EB2F165667C5)
 
 @(private = "file")
@@ -66,13 +66,13 @@ xxh64_checksum32 :: proc "contextless" (data: []u8) -> u32 #no_bounds_check {
 
 	h += u64(n)
 
-	for i + 8 <= n {
+	for n - i >= 8 {
 		k1 := xxh64_round(0, u64(intrinsics.unaligned_load((^u64le)(p[i:]))))
 		h ~= k1
 		h = rotl64(h, 27) * XXH64_PRIME1 + XXH64_PRIME4
 		i += 8
 	}
-	if i + 4 <= n {
+	if n - i >= 4 {
 		k1 := u64(u32(intrinsics.unaligned_load((^u32le)(p[i:])))) * XXH64_PRIME1
 		h ~= k1
 		h = rotl64(h, 23) * XXH64_PRIME2 + XXH64_PRIME3

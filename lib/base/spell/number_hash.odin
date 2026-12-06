@@ -1,7 +1,7 @@
 package spell
 
 // A number hashes by its residue modulo 2^61-1, so a double, a big integer and the decimal text of one value agree.
-@(private)
+@(private = "file")
 RESIDUE_MOD :: u64((1 << 61) - 1)
 
 @(require_results)
@@ -43,7 +43,7 @@ integral_double_hash :: proc "contextless" (f: f64) -> u64 {
 	bits := transmute(u64)abs(f)
 	m := (u64(1) << 52) | (bits & ((u64(1) << 52) - 1))
 	exp := int((bits >> 52) & 0x7FF) - 1023 - 52
-	// 2^61 is 1 mod 2^61-1, so only the exponent mod 61 matters.
-	rem := residue(u128(residue(u128(m))) << uint(exp % 61))
+	// 2^61 is 1 mod 2^61-1, so only the exponent mod 61 matters, and m < 2^53 < 2^61-1.
+	rem := residue(u128(m) << uint(exp % 61))
 	return residue_hash(f < 0, rem)
 }

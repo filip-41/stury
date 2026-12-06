@@ -181,28 +181,6 @@ made_atomic :: proc(n, next: ^Node) -> bool {
 	return x != nil && y != nil && exclusive(x, y)
 }
 
-// Returns the character or class every match of `root` starts with, as Oniguruma's get_tree_head_literal finds it, or nil.
-head_literal :: proc(root: ^Node) -> ^Node {
-	n := root
-	for n != nil {
-		#partial switch n.kind {
-		case .Char, .Str, .Class:
-			return n
-		case .Cat:
-			n = n.kids[0] if len(n.kids) > 0 else nil
-		case .Repeat:
-			n = n.kids[0] if n.min > 0 else nil
-		case .Group:
-			n = n.kids[0]
-		case .Look:
-			n = n.kids[0] if n.look == .Ahead || n.look == .Atomic else nil
-		case:
-			return nil
-		}
-	}
-	return nil
-}
-
 // Oniguruma's is_exclusive on two characters or classes: whether no character starts both. Oniguruma compares strings
 // as far as both go. This compares only the first characters.
 @(private = "file")
@@ -386,17 +364,6 @@ Fixed_Cache :: struct {
 	val:  [4]int,
 }
 
-@(private = "file")
-merge_dep :: #force_inline proc "contextless" (a, b: int) -> int {
-	if a == 0 {
-		return b
-	}
-	if b == 0 {
-		return a
-	}
-	return min(a, b)
-}
-
 // Returns the number of runes `root` always matches, as a look-behind needs it, and whether that is fixed. A group that a
 // backreference names is only measured (`start_referred`), as Oniguruma's node_char_len measures it. There an end anchor or
 // look-ahead has length 0, because check_node_in_look_behind refuses them only in the look-behind's own body. A (?i)
@@ -409,31 +376,25 @@ fixed_length :: proc(c: ^Compiler, root: ^Node, start_referred := false, start_u
 
 	// Per-group open depth: 0 not open, -1 in `c.open` (fixed for this call), > 0 dynamic nesting depth on `st`.
 	open_inline: [32]int
+	cache_inline: [32]Fixed_Cache
 	open_heap: []int
+	cache_heap: []Fixed_Cache
 	defer delete(open_heap)
+	defer delete(cache_heap)
 	open_depth := open_inline[:len(c.groups)] if len(c.groups) <= len(open_inline) else nil
+	cache := cache_inline[:len(c.groups)] if len(c.groups) <= len(cache_inline) else nil
 	if open_depth == nil {
 		ok: bool
 		if open_heap, ok = gate_make([]int, len(c.groups)); !ok {
 			return 0, false
 		}
-		open_depth = open_heap
-	}
-	for g in c.open {
-		open_depth[g] = -1
-	}
-
-	// Memoized per-group results keyed by `(referred, untuned)` when independent of dynamically opened groups.
-	cache_inline: [32]Fixed_Cache
-	cache_heap: []Fixed_Cache
-	defer delete(cache_heap)
-	cache := cache_inline[:len(c.groups)] if len(c.groups) <= len(cache_inline) else nil
-	if cache == nil {
-		ok: bool
 		if cache_heap, ok = gate_make([]Fixed_Cache, len(c.groups)); !ok {
 			return 0, false
 		}
-		cache = cache_heap
+		open_depth, cache = open_heap, cache_heap
+	}
+	for g in c.open {
+		open_depth[g] = -1
 	}
 
 	cur, referred, untuned := root, start_referred, start_untuned

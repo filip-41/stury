@@ -485,12 +485,43 @@ normalize_yaml_timestamp_formats_relaxed_forms :: proc(t: ^testing.T) {
 		"2024-01-15 10:20:60Z",      // leap second not at UTC 23:59
 		"2024-01-15 10:20:30 ",      // trailing whitespace
 		"2024-01-15 10:20:30+24:00", // bad offset hour
+		"2024-01-15 10:20:30Zextra", // trailing garbage after Z
 		"2024-01-15 10:20:30.",      // empty fraction
 	}) {
-		n, _, _, ok := spell.normalize_yaml_timestamp(buf[:], bad)
-		testing.expectf(t, !ok && n == 0, "bad %q: got (%d, %v)", bad, n, ok)
+		n, ht, ho, ok := spell.normalize_yaml_timestamp(buf[:], bad)
+		testing.expectf(t, !ok && n == 0 && !ht && !ho, "bad %q: got (%d, %v, %v, %v)", bad, n, ht, ho, ok)
 	}
-	// Too-short output buffer fails cleanly.
-	n2, _, _, ok2 := spell.normalize_yaml_timestamp(buf[:10], "2001-12-15 2:59:43.10 -5")
-	testing.expectf(t, !ok2 && n2 == 0, "short dst: (%d, %v)", n2, ok2)
+	// Too-short output buffer fails cleanly without leaking `has_offset`.
+	n2, ht2, ho2, ok2 := spell.normalize_yaml_timestamp(buf[:10], "2001-12-15 2:59:43.10 -5")
+	testing.expectf(t, !ok2 && n2 == 0 && !ht2 && !ho2, "short dst: (%d, %v, %v, %v)", n2, ht2, ho2, ok2)
+}
+
+@(test)
+date_epoch_and_civil_i64_helpers :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	y, mo, d, ok := spell.parse_date_only("2024-02-29")
+	testing.expect(t, ok && y == 2024 && mo == 2 && d == 29)
+	_, _, _, ok = spell.parse_date_only("2024-02-29Z")
+	testing.expect(t, !ok)
+
+	// Civil i64 round-trip across negative, epoch, and far-future dates.
+	for days in ([]i64{-4371952, -719529, -719528, -1, 0, 1, 11016, 2932896, 2932897}) {
+		cy, cm, cd := spell.civil_from_days_i64(days)
+		testing.expect_value(t, spell.days_from_civil_i64(cy, cm, cd), days)
+	}
+
+	// `epoch_to_sec_nsec` and `epoch_to_nsec`.
+	s, ns, eok := spell.epoch_to_sec_nsec({u64(100), .Int})
+	testing.expect(t, eok && s == 100 && ns == 0)
+	s, ns, eok = spell.epoch_to_sec_nsec({transmute(u64)f64(-0.5), .Float})
+	testing.expect(t, eok && s == -1 && ns == 500_000_000)
+	s, ns, eok = spell.epoch_to_sec_nsec({transmute(u64)f64(-4e-10), .Float})
+	testing.expect(t, eok && s == 0 && ns == 0)
+	_, _, eok = spell.epoch_to_sec_nsec({max(u64), .Uint})
+	testing.expect(t, !eok)
+
+	en, nok := spell.epoch_to_nsec({u64(1), .Int})
+	testing.expect(t, nok && en == 1_000_000_000)
+	_, nok = spell.epoch_to_nsec({u64(max(i64)), .Int})
+	testing.expect(t, !nok)
 }

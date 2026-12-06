@@ -11,6 +11,7 @@ package regex
 // its time and working memory are bounded by the budget whatever the pattern. The working memory is freed before the
 // build returns and only the automaton is kept.
 
+import "core:mem"
 import "core:slice"
 
 @(private = "file")
@@ -42,8 +43,9 @@ build_dfa :: proc(re: ^Regex, spans: bool, out, tmp: ^Gate) -> ^Dfa {
 		tmp.failed = true
 		return nil
 	}
+	initial: [4096]byte = ---
 	arena: Scratch_Arena
-	scratch_arena_init(&arena, tmp.inner, block_size = 8192)
+	scratch_arena_init(&arena, tmp.inner, block_size = 8192, initial = initial[:])
 	defer scratch_arena_destroy(&arena)
 	dfa_tmp := Gate{inner = scratch_arena_allocator(&arena), spare = tmp.spare[tmp.used:]}
 	defer tmp.failed ||= dfa_tmp.failed
@@ -57,7 +59,7 @@ build_dfa :: proc(re: ^Regex, spans: bool, out, tmp: ^Gate) -> ^Dfa {
 	b.pc_seen = make([]u32, len(re.insts))
 	b.item_seen = make([]u32, n)
 	b.in_set = make([]u32, n + len(re.insts))
-	b.after = make([][]u32, n)
+	b.after = make([]After, n)
 	if !charge(&b, 0) {
 		return nil
 	}
@@ -115,6 +117,9 @@ build_dfa :: proc(re: ^Regex, spans: bool, out, tmp: ^Gate) -> ^Dfa {
 		last, last_starts, has_first = build_last(&b, &alphabet)
 	}
 
+	if dfa_tmp.failed {
+		return nil
+	}
 	context.allocator = allocator
 	d := new(Dfa)
 	if d == nil {
@@ -184,10 +189,14 @@ build_dfa :: proc(re: ^Regex, spans: bool, out, tmp: ^Gate) -> ^Dfa {
 // keeps it as the address's low bit.
 @(private = "file")
 absolute_table :: proc(rows: []u32) -> []uintptr {
-	table, err := make([]uintptr, len(rows))
+	if len(rows) == 0 {
+		return nil
+	}
+	raw, err := mem.alloc_bytes_non_zeroed(len(rows) * size_of(uintptr), align_of(uintptr))
 	if err != nil {
 		return nil
 	}
+	table := slice.reinterpret([]uintptr, raw)
 	base := uintptr(raw_data(table))
 	for e, i in rows {
 		table[i] = base + uintptr(e &~ BUILD_FIRST_ENDS) * size_of(uintptr) | uintptr(e >> 31)
@@ -313,16 +322,27 @@ build_rows :: proc(
 		for &r in readers {
 			clear(&r)
 		}
-		for c in 0 ..< CLASSES {
-			if !b.used[c] {
-				continue
+		if !b.asserts {
+			m := expand(b, &reached[OTHER], threads, before, OTHER, first) or_return
+			for c in 0 ..< CLASSES {
+				matched[c] = m
 			}
-			matched[c] = expand(b, &reached[c], threads, before, c, first) or_return
-			for it in reached[c] {
+			for it in reached[OTHER] {
 				atom := b.items[it].atom
 				for col in ac.cols[ac.at[atom]:ac.at[atom + 1]] {
-					if _, cc := column(a, int(col)); cc == c {
-						append(&readers[col], it)
+					append(&readers[col], it)
+				}
+			}
+		} else {
+			for c in 0 ..< CLASSES {
+				if !b.used[c] { continue }
+				matched[c] = expand(b, &reached[c], threads, before, c, first) or_return
+				for it in reached[c] {
+					atom := b.items[it].atom
+					for col in ac.cols[ac.at[atom]:ac.at[atom + 1]] {
+						if _, cc := column(a, int(col)); cc == c {
+							append(&readers[col], it)
+						}
 					}
 				}
 			}
@@ -335,14 +355,15 @@ build_rows :: proc(
 				st.table[at + col] = matched_row
 				continue
 			}
-			charge(b, 1 + len(reached[c])) or_return
+			charge(b, 1 + len(reached[c if b.asserts else OTHER])) or_return
 			target, known := unread[c].?
 			if !known || len(readers[col]) > 0 {
 				b.stamp += 1
 				clear(&bucket)
 				for it in readers[col] {
-					charge(b, len(b.after[it])) or_return
-					for x in b.after[it] {
+					af := b.after[it]
+					charge(b, int(af.len)) or_return
+					for x in af.vals[:af.len] {
 						add_item(b, &bucket, x)
 					}
 				}
@@ -430,9 +451,9 @@ intern_row :: proc(b: ^Builder, st: ^States, key: []u32) -> (row: u32, ok: bool)
 	append(&st.sets, owned)
 	// The table grows by doubling, so the copies it leaves in the arena total no more than its final size.
 	if len(st.table) + stride > cap(st.table) {
-		reserve(&st.table, max(2 * cap(st.table), len(st.table) + stride))
+		non_zero_reserve(&st.table, max(2 * cap(st.table), len(st.table) + stride))
 	}
-	resize(&st.table, len(st.table) + stride)
+	non_zero_resize(&st.table, len(st.table) + stride)
 	return row, charge(b, 0)
 }
 
@@ -528,9 +549,10 @@ build_last :: proc(b: ^Builder, a: ^Alphabet) -> (st: States, starts: [CLASSES]u
 				if b.items[it].atom == MATCH_ITEM {
 					continue
 				}
-				charge(b, 1 + len(b.after[it])) or_return
+				af := b.after[it]
+				charge(b, 1 + int(af.len)) or_return
 				hit := false
-				for x in b.after[it] {
+				for x in af.vals[:af.len] {
 					if int(x) < n {
 						hit = b.in_set[x] == mark
 					} else {

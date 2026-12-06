@@ -100,15 +100,19 @@ parse_alt :: proc(p: ^Parser) -> ^Node {
 		return first
 	}
 	alt := new_node(.Alt, first)
+	if alt == nil {
+		return fail(p, MEMORY_ERROR)
+	}
 	for !at_end(p) && peek(p) == '|' {
 		if gate_failed(context.allocator) {
 			return fail(p, MEMORY_ERROR)
 		}
 		p.i += 1
-		append(&alt.kids, parse_cat(p))
+		kid := parse_cat(p)
 		if p.err != "" {
 			return nil
 		}
+		append(&alt.kids, kid)
 	}
 	return alt
 }
@@ -117,15 +121,20 @@ parse_alt :: proc(p: ^Parser) -> ^Node {
 parse_cat :: proc(p: ^Parser) -> ^Node {
 	// A Cat node is made at the second element, so a single element has no Cat around it.
 	first, cat: ^Node
-	add :: proc(first, cat: ^^Node, n: ^Node) {
+	add :: proc(p: ^Parser, first, cat: ^^Node, n: ^Node) -> bool {
 		switch {
 		case first^ == nil:
 			first^ = n
 		case cat^ == nil:
 			cat^ = new_node(.Cat, first^, n)
+			if cat^ == nil {
+				fail(p, MEMORY_ERROR)
+				return false
+			}
 		case:
 			append(&cat^.kids, n)
 		}
+		return true
 	}
 	for {
 		skip_ignored(p)
@@ -138,7 +147,9 @@ parse_cat :: proc(p: ^Parser) -> ^Node {
 		}
 		if run := plain_run(p); run != nil {
 			p.head = false
-			add(&first, &cat, run)
+			if !add(p, &first, &cat, run) {
+				return nil
+			}
 			continue
 		}
 		if p.err != "" {
@@ -155,7 +166,9 @@ parse_cat :: proc(p: ^Parser) -> ^Node {
 		}
 		if quoted && len(atom.kids) > 1 { // a quantifier after \Q...\E repeats its last character
 			for k in atom.kids[:len(atom.kids) - 1] {
-				add(&first, &cat, k)
+				if !add(p, &first, &cat, k) {
+					return nil
+				}
 			}
 			atom = atom.kids[len(atom.kids) - 1]
 		}
@@ -170,7 +183,9 @@ parse_cat :: proc(p: ^Parser) -> ^Node {
 		if p.err != "" {
 			return nil
 		}
-		add(&first, &cat, atom)
+		if !add(p, &first, &cat, atom) {
+			return nil
+		}
 	}
 	if cat != nil {
 		return cat
@@ -246,6 +261,10 @@ plain_run :: proc(p: ^Parser) -> ^Node {
 		return nil
 	}
 	n := new_node(.Str)
+	if n == nil {
+		delete(copied)
+		return fail(p, MEMORY_ERROR)
+	}
 	if owned {
 		append(&copied, p.src[seg:end])
 		if repeated {
@@ -339,6 +358,9 @@ parse_quantifiers :: proc(p: ^Parser, atom: ^Node) -> ^Node {
 			return fail(p, MEMORY_ERROR)
 		}
 		rep := new_node(.Repeat, atom)
+		if rep == nil {
+			return fail(p, MEMORY_ERROR)
+		}
 		rep.min, rep.max, rep.greedy = lo, hi, true
 		if peek(p) == '?' {
 			rep.greedy = false
@@ -492,12 +514,18 @@ parse_interval :: proc(p: ^Parser) -> (lo, hi: int, ok: bool) {
 
 char_node :: proc(p: ^Parser, r: rune) -> ^Node {
 	n := new_node(.Char)
+	if n == nil {
+		return fail(p, MEMORY_ERROR)
+	}
 	n.r, n.fold = r, p.flags.fold
 	return n
 }
 
 assert_node :: proc(kind: Assert_Kind) -> ^Node {
 	n := new_node(.Assert)
+	if n == nil {
+		return nil
+	}
 	n.assert = kind
 	return n
 }
@@ -516,6 +544,9 @@ parse_atom :: proc(p: ^Parser) -> ^Node {
 			return class_node(LINE_TERMINATORS[:], true)
 		}
 		n := new_node(.Any)
+		if n == nil {
+			return fail(p, MEMORY_ERROR)
+		}
 		n.dotall = p.flags.dotall
 		return n
 	case '^':

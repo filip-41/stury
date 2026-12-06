@@ -93,10 +93,20 @@ row_of :: #force_inline proc(m: ^Matcher, pc, pos: int) -> int {
 
 // Which block of rows the counts of the counter loops around `pc` give it, the innermost count the lowest digit.
 @(private = "file")
-counts_block :: proc(m: ^Matcher, v: ^Visited, pc: int) -> int {
-	block, times := 0, 1
-	for l := int(v.counter_of[pc]); l >= 0; l = v.counters[l].outer {
-		block += m.slots[v.counters[l].slot] * times
+counts_block :: #force_inline proc(m: ^Matcher, v: ^Visited, pc: int) -> int {
+	l := int(v.counter_of[pc])
+	if l < 0 {
+		return 0
+	}
+	c := v.counters[l]
+	block := m.slots[c.slot]
+	if c.outer < 0 {
+		return block
+	}
+	times := m.radix[l]
+	for l = c.outer; l >= 0; l = c.outer {
+		c = v.counters[l]
+		block += m.slots[c.slot] * times
 		times *= m.radix[l]
 	}
 	return block
@@ -117,10 +127,12 @@ stop_row :: #force_inline proc(m: ^Matcher, pc: int) -> int {
 // look-ahead is logged, for `settle`.
 first_visit :: #force_inline proc(m: ^Matcher, row, pos: int) -> bool {
 	bit := row * m.width + pos - m.lo
-	if has_bit(m.seen, bit) {
+	word := &m.seen[bit >> 6]
+	mask := u64(1) << (u64(bit) & 63)
+	if word^ & mask != 0 {
 		return false
 	}
-	add_bit(m.seen, bit)
+	word^ |= mask
 	if m.looking > 0 {
 		// `owner != nil` caps `seen` at MAX_BYTES / 2, so `bit < MAX_BYTES * 4 <= max(u32)`.
 		#assert(MAX_BYTES * 4 <= max(u32))

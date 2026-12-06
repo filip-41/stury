@@ -45,9 +45,13 @@ escape_set :: proc(c: byte) -> ([][2]rune, bool) {
 
 class_node :: proc(ranges: [][2]rune, negated: bool) -> ^Node {
 	n := new_node(.Class)
-	n.class = new(Class)
-	n.class.negated = negated
-	append(&n.class.ranges, ..ranges)
+	cls := new(Class)
+	if n == nil || cls == nil {
+		return nil
+	}
+	n.class = cls
+	cls.negated = negated
+	append(&cls.ranges, ..ranges)
 	return n
 }
 
@@ -95,6 +99,9 @@ parse_class :: proc(p: ^Parser) -> ^Node {
 	p.i += 1
 	n := new_node(.Class)
 	cls := new(Class)
+	if n == nil || cls == nil {
+		return fail(p, MEMORY_ERROR)
+	}
 	n.class = cls
 	cls.fold = p.flags.fold
 	if peek(p) == '^' {
@@ -312,11 +319,6 @@ has_bit :: #force_inline proc(words: []u64, i: int) -> bool {
 // Sets bit `i` of a set of bits held in 64-bit words, which `has_bit` reads.
 add_bit :: #force_inline proc(words: []u64, i: int) {
 	words[i >> 6] |= 1 << (u64(i) & 63)
-}
-
-// Clears bit `i` of a set of bits held in 64-bit words.
-clear_bit :: #force_inline proc(words: []u64, i: int) {
-	words[i >> 6] &= ~(u64(1) << (u64(i) & 63))
 }
 
 word_type :: proc(cls: ^Class) -> bool {

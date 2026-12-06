@@ -135,7 +135,7 @@ zmij_non_finite_powers_and_subnormals :: proc(t: ^testing.T) {
 }
 
 @(test)
-shortest_digits_match_strconv :: proc(t: ^testing.T) {
+put_f64_matches_strconv_sweep :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	state := u64(0x9E3779B97F4A7C15)
 	for i in 0 ..< 200_000 {
@@ -144,35 +144,34 @@ shortest_digits_match_strconv :: proc(t: ^testing.T) {
 		if i % 4 == 0 {
 			f = f64(i64(state >> 20)) / 1000.0
 		}
-		if math.is_nan(f) || math.is_inf(f) || f == 0 {
+		if math.is_nan(f) || math.is_inf(f) {
 			continue
 		}
 		buf: [32]u8
-		s := strconv.write_float(buf[:], abs(f), 'e', -1, 64, {})
-		want: [17]u8
-		want_n, e := 0, 0
-		for c, k in transmute([]u8)s {
-			if c == 'e' {
-				e = k
+		n, ok := spell.put_f64(&buf[0], f)
+		if !ok {
+			testing.expectf(t, false, "put_f64(%v) failed", f)
+			return
+		}
+		got := string(buf[:n])
+		want_buf: [32]u8
+		want := strconv.write_float(want_buf[:], f, 'g', -1, 64, {})
+		// `put_f64` appends `.0` to whole floats without `.` or `e`.
+		has_dot_or_e := false
+		for c in transmute([]u8)want {
+			if c == '.' || c == 'e' {
+				has_dot_or_e = true
 				break
 			}
-			if c != '.' {
-				want[want_n] = c
-				want_n += 1
-			}
 		}
-		want_point, _ := strconv.parse_int(s[e + 1:], 10)
-		for want_n > 1 && want[want_n - 1] == '0' {
-			want_n -= 1
+		if !has_dot_or_e {
+			wn := len(want)
+			want_buf[wn], want_buf[wn + 1] = '.', '0'
+			want = string(want_buf[:wn + 2])
 		}
-		got: [17]u8
-		n, point := spell.shortest_digits(f, &got)
-		if n != want_n || point != want_point + 1 || string(got[:n]) != string(want[:want_n]) {
-			testing.expectf(t, false, "%v: got %s e%d, want %s e%d", f, string(got[:n]), point, string(want[:want_n]), want_point + 1)
+		if got != want {
+			testing.expectf(t, false, "%v (0x%016x): got %q, want %q", f, transmute(u64)f, got, want)
 			return
 		}
 	}
-	one: [17]u8
-	n, point := spell.shortest_digits(1.5, &one)
-	testing.expect(t, n == 2 && point == 1 && string(one[:2]) == "15")
 }

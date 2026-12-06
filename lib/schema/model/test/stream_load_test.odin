@@ -1148,8 +1148,13 @@ stream_oom_regex_format_and_long_number :: proc(t: ^testing.T) {
 
 	out: Re_Holder
 	defer model.free_value(&out, type_info_of(Re_Holder), context.allocator)
+	// Pattern large enough to spill regex.refusal's 4 KiB stack scratch into the failing allocator.
+	big_re := strings.repeat("(?:[a-z0-9]+)", 128)
+	defer delete(big_re)
+	doc := strings.concatenate({`{"pat":"`, big_re, `"}`})
+	defer delete(doc)
 	f := util.Failing{backing = context.allocator, fail_at = 0}
-	err := stream_load(&m, `{"pat":"^[a-z]+$"}`, &out, opts = {scratch = util.failing_allocator(&f)})
+	err := stream_load(&m, doc, &out, opts = {scratch = util.failing_allocator(&f)})
 	defer model.error_destroy(err)
 	_, is_oom := err.(runtime.Allocator_Error)
 	testing.expectf(t, is_oom, "expected Out_Of_Memory for regex format OOM, got %v", err)

@@ -6,16 +6,12 @@ import "base:intrinsics"
 
 // Bounds for proleptic Gregorian day numbers that guarantee zero i64 overflow in Howard Hinnant's civil calendar math
 // (covers roughly +/- 1 trillion years).
+@(private = "file")
 MAX_CIVIL_DAYS :: i64(365_242_500_000_000)
 
 // Safe decimal scale bounds to avoid unbounded trailing-zero expansion or silent truncation.
-MAX_DECIMAL_SCALE :: i32(128)
-
 @(private = "file")
-put_2d :: #force_inline proc "contextless" (dst: []u8, at: int, v: int) #no_bounds_check {
-	dst[at] = u8('0' + (v / 10) % 10)
-	dst[at + 1] = u8('0' + v % 10)
-}
+MAX_DECIMAL_SCALE :: i32(128)
 
 // Formats a proleptic Gregorian date from `days` since 1970-01-01 as `[-]YYYY...-MM-DD`.
 // Years outside 0000..=9999 are formatted with their full decimal digits (no modulo truncation).
@@ -24,70 +20,42 @@ format_date_days :: proc "contextless" (days: i64, buf: []u8) -> (n: int, ok: bo
 	if days < -MAX_CIVIL_DAYS || days > MAX_CIVIL_DAYS {
 		return 0, false
 	}
-	y: i64
-	m, d: int
 	if days >= -719528 && days <= 2932896 {
-		// Fast path for years 0000..=9999 reusing `civil_from_days0`.
-		yu, mu, du := civil_from_days0(u32(days + 719528))
-		y, m, d = i64(yu), int(mu), int(du)
-	} else {
-		z := days + 719468
-		era := (z if z >= 0 else z - 146096) / 146097
-		doe := u64(z - era * 146097)
-		yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
-		y = i64(yoe) + era * 400
-		doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
-		mp := (5 * doy + 2) / 153
-		du := doy - (153 * mp + 2) / 5 + 1
-		mu := mp + 3 if mp < 10 else mp - 9
-		if mu <= 2 {
-			y += 1
+		if len(buf) < 10 {
+			return 0, false
 		}
-		m, d = int(mu), int(du)
+		yu, mu, du := civil_from_days0(u32(days + 719528))
+		put_2d(buf, 0, int(yu / 100))
+		put_2d(buf, 2, int(yu % 100))
+		buf[4] = '-'
+		put_2d(buf, 5, int(mu))
+		buf[7] = '-'
+		put_2d(buf, 8, int(du))
+		return 10, true
 	}
-
+	y, mi, di := civil_from_days_i64(days)
 	neg := y < 0
 	uy := u64(-y) if neg else u64(y)
-	ydig: [20]u8
-	yk := len(ydig)
-	if uy == 0 {
-		yk -= 1
-		ydig[yk] = '0'
-	} else {
-		for uy > 0 {
-			yk -= 1
-			ydig[yk] = u8('0' + u8(uy % 10))
-			uy /= 10
-		}
-	}
-	for len(ydig) - yk < 4 {
-		yk -= 1
-		ydig[yk] = '0'
-	}
-	ylen := len(ydig) - yk
-	need := (1 if neg else 0) + ylen + 6 // "-MM-DD"
+	ydig: [24]u8 = ---
+	yn := put_u64(&ydig[0], uy)
+	pad := max(4 - yn, 0)
+	need := int(neg) + pad + yn + 6 // "-MM-DD"
 	if len(buf) < need {
 		return 0, false
 	}
-
 	p := 0
-	if neg {
-		buf[p] = '-'
-		p += 1
-	}
-	for k in yk ..< len(ydig) {
-		buf[p] = ydig[k]
-		p += 1
-	}
+	if neg { buf[p] = '-'; p += 1 }
+	for _ in 0 ..< pad { buf[p] = '0'; p += 1 }
+	copy(buf[p:], ydig[:yn]); p += yn
 	buf[p] = '-'; p += 1
-	put_2d(buf, p, m); p += 2
+	put_2d(buf, p, int(mi)); p += 2
 	buf[p] = '-'; p += 1
-	put_2d(buf, p, d); p += 2
+	put_2d(buf, p, int(di)); p += 2
 	return p, true
 }
 
 // Formats validated seconds-in-day (`0 <= secs_in_day < 86400`) and fractional sub-second units (`0 <= frac < 10^frac_digits`).
-@(require_results)
+@(private = "file", require_results)
 format_time_parts :: proc "contextless" (secs_in_day: i64, frac: i64, frac_digits: int, is_utc: bool, buf: []u8) -> (n: int, ok: bool) #no_bounds_check {
 	if secs_in_day < 0 || secs_in_day >= 86400 || frac < 0 || frac_digits < 0 || frac_digits > 9 {
 		return 0, false
@@ -126,10 +94,7 @@ format_time_parts :: proc "contextless" (secs_in_day: i64, frac: i64, frac_digit
 	put_2d(buf, p, s); p += 2
 	if trim > 0 {
 		buf[p] = '.'; p += 1
-		for k in 0 ..< trim {
-			buf[p] = digits[k]
-			p += 1
-		}
+		copy(buf[p:], digits[:trim]); p += trim
 	}
 	if is_utc {
 		buf[p] = 'Z'; p += 1
@@ -191,66 +156,34 @@ format_decimal_digits :: proc "contextless" (dig: []u8, neg: bool, scale: i32, b
 	}
 	is_zero := len(dig) == 1 && dig[0] == '0'
 	if is_zero && scale <= 0 {
-		if len(buf) < 1 {
-			return 0, false
-		}
+		if len(buf) < 1 { return 0, false }
 		buf[0] = '0'
 		return 1, true
 	}
 	sign_len := 1 if (neg && !is_zero) else 0
-	if scale <= 0 {
-		zeros := int(-scale)
-		need := sign_len + len(dig) + zeros
-		if len(buf) < need {
-			return 0, false
-		}
-		p := 0
-		if sign_len == 1 {
-			buf[p] = '-'; p += 1
-		}
-		for c in dig {
-			buf[p] = c; p += 1
-		}
-		for _ in 0 ..< zeros {
-			buf[p] = '0'; p += 1
-		}
-		return p, true
-	}
 	sc := int(scale)
-	if len(dig) <= sc {
-		need := sign_len + 2 + sc
-		if len(buf) < need {
-			return 0, false
-		}
-		p := 0
-		if sign_len == 1 {
-			buf[p] = '-'; p += 1
-		}
-		buf[p] = '0'; p += 1
-		buf[p] = '.'; p += 1
-		for _ in 0 ..< (sc - len(dig)) {
-			buf[p] = '0'; p += 1
-		}
-		for c in dig {
-			buf[p] = c; p += 1
-		}
-		return p, true
+	need: int
+	switch {
+	case sc <= 0:       need = sign_len + len(dig) - sc
+	case len(dig) <= sc: need = sign_len + 2 + sc
+	case:               need = sign_len + len(dig) + 1
 	}
-	need := sign_len + len(dig) + 1
-	if len(buf) < need {
-		return 0, false
-	}
+	if len(buf) < need { return 0, false }
 	p := 0
-	if sign_len == 1 {
-		buf[p] = '-'; p += 1
-	}
-	split := len(dig) - sc
-	for c in dig[:split] {
-		buf[p] = c; p += 1
-	}
-	buf[p] = '.'; p += 1
-	for c in dig[split:] {
-		buf[p] = c; p += 1
+	if sign_len == 1 { buf[p] = '-'; p += 1 }
+	switch {
+	case sc <= 0:
+		copy(buf[p:], dig); p += len(dig)
+		for _ in 0 ..< -sc { buf[p] = '0'; p += 1 }
+	case len(dig) <= sc:
+		buf[p] = '0'; buf[p + 1] = '.'; p += 2
+		for _ in 0 ..< (sc - len(dig)) { buf[p] = '0'; p += 1 }
+		copy(buf[p:], dig); p += len(dig)
+	case:
+		split := len(dig) - sc
+		copy(buf[p:], dig[:split]); p += split
+		buf[p] = '.'; p += 1
+		copy(buf[p:], dig[split:]); p += sc
 	}
 	return p, true
 }
@@ -258,20 +191,40 @@ format_decimal_digits :: proc "contextless" (dig: []u8, neg: bool, scale: i32, b
 // Formats an unsigned 128-bit magnitude with sign `neg` and decimal `scale` into `buf`.
 @(require_results)
 format_decimal_u128 :: proc "contextless" (mag_in: u128, neg: bool, scale: i32, buf: []u8) -> (n: int, ok: bool) #no_bounds_check {
+	CHUNK :: u128(1_000_000_000_000_000_000)
+	digits: [48]u8 = ---
+	if mag_in <= u128(max(u64)) {
+		dn := put_u64(&digits[0], u64(mag_in))
+		return format_decimal_digits(digits[:dn], neg, scale, buf)
+	}
 	mag := mag_in
-	digits: [48]u8
 	k := len(digits)
-	if mag == 0 {
-		k -= 1
-		digits[k] = '0'
-	} else {
-		for mag > 0 {
+	for mag >= CHUNK {
+		q := mag / CHUNK
+		rem := u64(mag - q * CHUNK)
+		mag = q
+		for _ in 0 ..< 18 {
 			k -= 1
-			digits[k] = u8('0' + u8(mag % 10))
-			mag /= 10
+			digits[k] = u8('0' + u8(rem % 10))
+			rem /= 10
 		}
 	}
+	top: [24]u8 = ---
+	tn := put_u64(&top[0], u64(mag))
+	k -= tn
+	copy(digits[k:], top[:tn])
 	return format_decimal_digits(digits[k:], neg, scale, buf)
+}
+
+@(private = "file")
+negate_u256 :: #force_inline proc "contextless" (w: ^[4]u64) {
+	carry := u64(1)
+	for i in 0 ..< 4 {
+		inv := ~w[i]
+		sum := inv + carry
+		carry = 1 if sum < inv else 0
+		w[i] = sum
+	}
 }
 
 // Formats a two's-complement 128-bit little-endian integer with decimal `scale` into `buf`.
@@ -303,35 +256,38 @@ format_decimal256_le :: proc "contextless" (raw32: []u8, scale: i32, buf: []u8) 
 	w[3] = u64(intrinsics.unaligned_load((^u64le)(raw_data(raw32)[24:])))
 	neg := (w[3] >> 63) != 0
 	if neg {
-		carry := u64(1)
-		for i in 0 ..< 4 {
-			inv := ~w[i]
-			sum := inv + carry
-			carry = 1 if sum < inv else 0
-			w[i] = sum
-		}
+		negate_u256(&w)
 	}
 	return format_decimal_u256(w, neg, scale, buf)
 }
 
 @(private = "file", require_results)
 format_decimal_u256 :: proc "contextless" (w_in: [4]u64, neg: bool, scale: i32, buf: []u8) -> (n: int, ok: bool) #no_bounds_check {
+	BASE :: u128(1_000_000_000)
 	w := w_in
-	digits: [80]u8 // 2^256 has 78 decimal digits
+	if w[2] == 0 && w[3] == 0 {
+		return format_decimal_u128((u128(w[1]) << 64) | u128(w[0]), neg, scale, buf)
+	}
+	digits: [81]u8 = --- // 9 chunks * 9 digits = 81 >= 78 decimal digits of 2^256
 	k := len(digits)
-	if w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == 0 {
-		k -= 1
-		digits[k] = '0'
-	} else {
-		for w[0] != 0 || w[1] != 0 || w[2] != 0 || w[3] != 0 {
-			rem := u64(0)
-			for j := 3; j >= 0; j -= 1 {
-				cur := (u128(rem) << 64) | u128(w[j])
-				w[j] = u64(cur / 10)
-				rem = u64(cur % 10)
+	for w[0] != 0 || w[1] != 0 || w[2] != 0 || w[3] != 0 {
+		rem := u64(0)
+		for j := 3; j >= 0; j -= 1 {
+			cur := (u128(rem) << 64) | u128(w[j])
+			w[j] = u64(cur / BASE)
+			rem = u64(cur % BASE)
+		}
+		if w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == 0 {
+			top: [24]u8 = ---
+			tn := put_u64(&top[0], rem)
+			k -= tn
+			copy(digits[k:], top[:tn])
+		} else {
+			for _ in 0 ..< 9 {
+				k -= 1
+				digits[k] = u8('0' + u8(rem % 10))
+				rem /= 10
 			}
-			k -= 1
-			digits[k] = u8('0' + u8(rem))
 		}
 	}
 	return format_decimal_digits(digits[k:], neg, scale, buf)
@@ -352,33 +308,20 @@ format_decimal_be_bytes :: proc "contextless" (raw: []u8, scale: i32, buf: []u8)
 		mag := (~acc) + 1 if neg else acc
 		return format_decimal_u128(mag, neg, scale, buf)
 	}
-	// Sign-extend into 32 big-endian bytes, then convert to 4 little-endian u64 limbs.
-	padded: [32]u8
+	// Sign-extend into 32 big-endian bytes, then load 4 little-endian u64 limbs.
+	padded: [32]u8 = ---
 	fill := u8(0xFF) if neg else u8(0x00)
 	pad_n := 32 - len(raw)
 	for i in 0 ..< pad_n {
 		padded[i] = fill
 	}
-	for b, i in raw {
-		padded[pad_n + i] = b
-	}
+	copy(padded[pad_n:], raw)
 	w: [4]u64
 	for limb in 0 ..< 4 {
-		base := (3 - limb) * 8
-		v := u64(0)
-		for k in 0 ..< 8 {
-			v = (v << 8) | u64(padded[base + k])
-		}
-		w[limb] = v
+		w[limb] = u64(intrinsics.unaligned_load((^u64be)(&padded[(3 - limb) * 8])))
 	}
 	if neg {
-		carry := u64(1)
-		for i in 0 ..< 4 {
-			inv := ~w[i]
-			sum := inv + carry
-			carry = 1 if sum < inv else 0
-			w[i] = sum
-		}
+		negate_u256(&w)
 	}
 	return format_decimal_u256(w, neg, scale, buf)
 }

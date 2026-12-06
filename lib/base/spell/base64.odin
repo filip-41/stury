@@ -21,6 +21,7 @@ base64_room :: #force_inline proc "contextless" (n: int) -> (int, bool) {
 }
 
 // Writes the 4 standard base64 bytes for the 3-byte group `(a, b, c)` at `dst` (caller guarantees >= 4 bytes of room).
+@(private = "file")
 base64_encode_group :: #force_inline proc "contextless" (dst: [^]u8, a, b, c: u8) #no_bounds_check {
 	g := u32(a) << 16 | u32(b) << 8 | u32(c)
 	dst[0] = BASE64_ENCODE[g >> 18]
@@ -69,7 +70,7 @@ base64_encode :: proc "contextless" (dst: []u8, src: []u8) -> []u8 #no_bounds_ch
 // Reports whether `b` is valid standard RFC 4648 base64, skipping ASCII whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`) and
 // requiring complete 4-character quanta with at most two trailing `'='` pad bytes in the final quantum.
 @(require_results)
-base64_valid :: proc "contextless" (b: []u8) -> bool #no_bounds_check {
+base64_valid :: proc "contextless" (b: []u8) -> bool {
 	quad, pad := 0, 0
 	for c in b {
 		switch c {

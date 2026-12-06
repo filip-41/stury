@@ -98,9 +98,20 @@ put_u64 :: #force_inline proc "contextless" (dst: [^]u8, u: u64) -> int #no_boun
 	}
 	if u < 10_000_000_000_000_000 {
 		high := u / 100_000_000
-		n := lead8_text(dst, high)
-		intrinsics.unaligned_store((^u64le)(dst[n:]), u64le(bcd8(u - high * 100_000_000) | ZEROS8))
-		return n + 8
+		low := u - high * 100_000_000
+		when ODIN_ENDIAN == .Little && !kernel.NO_SIMD {
+			halves := transmute(#simd[2]u64)sixteen_digits(high, low)
+			hi8 := simd.extract(halves, 0)
+			skip := int(intrinsics.count_trailing_zeros(hi8 | 1 << 56)) >> 3
+			n := 8 - skip
+			intrinsics.unaligned_store((^u64le)(dst), u64le((hi8 | ZEROS8) >> (8 * uint(skip))))
+			intrinsics.unaligned_store((^u64le)(dst[n:]), u64le(simd.extract(halves, 1) | ZEROS8))
+			return n + 8
+		} else {
+			n := lead8_text(dst, high)
+			intrinsics.unaligned_store((^u64le)(dst[n:]), u64le(bcd8(low) | ZEROS8))
+			return n + 8
+		}
 	}
 	top := u / 10_000_000_000_000_000
 	low16 := u - top * 10_000_000_000_000_000
@@ -259,20 +270,10 @@ f64_digits :: #force_inline proc "contextless" (p: [^]u8, bits: u64) -> (k, n: i
 		intrinsics.unaligned_store((^u64le)(p[extra + 8:]), u64le(blo | ZEROS8))
 		btail = blo if low != 0 else bhi
 	}
-	intrinsics.unaligned_store((^u16)(p[extra + 16:]), u16('0' + (last if has_last else 0)) | u16('0') << 8)
+	intrinsics.unaligned_store((^u16le)(p[extra + 16:]), u16le(u16('0' + (last if has_last else 0)) | u16('0') << 8))
 	tail_bytes := int(8 - intrinsics.count_leading_zeros(btail) / 8)
 	k = extra - 1 + max(8 * int(low != 0) + tail_bytes, 17 * int(has_last))
 	return k, int(dec_exp) + 16 + extra
-}
-
-// The shortest round-trip decimal digits of finite nonzero `f` into `digits`, without trailing zeros, and the position
-// of the decimal point before digit `point` (so 1.5 is "15" with point 1).
-@(require_results)
-shortest_digits :: proc "contextless" (f: f64, digits: ^[17]u8) -> (n: int, point: int) {
-	buf: [32]u8
-	k, at := f64_digits(raw_data(&buf), transmute(u64)abs(f))
-	copy(digits[:], buf[1:1 + k])
-	return k, at
 }
 
 @(private = "file")

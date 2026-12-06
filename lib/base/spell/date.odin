@@ -1,6 +1,7 @@
 package spell
 
 import "base:intrinsics"
+import "stury:lib/base/kernel"
 
 // RFC 3339 date and time parsing, validation, and UTC formatting.
 
@@ -121,25 +122,18 @@ put_rfc3339_utc_sec :: proc "contextless" (dst: []u8, sec: i64, frac: u32 = 0) -
 	rem := sod % 3600
 	minute := rem / 60
 	second := rem % 60
-	dst[0] = '0' + u8(year / 1000)
-	dst[1] = '0' + u8(year / 100 % 10)
-	dst[2] = '0' + u8(year / 10 % 10)
-	dst[3] = '0' + u8(year % 10)
+	put_2d(dst, 0, int(year / 100))
+	put_2d(dst, 2, int(year % 100))
 	dst[4] = '-'
-	dst[5] = '0' + u8(month / 10)
-	dst[6] = '0' + u8(month % 10)
+	put_2d(dst, 5, int(month))
 	dst[7] = '-'
-	dst[8] = '0' + u8(day / 10)
-	dst[9] = '0' + u8(day % 10)
+	put_2d(dst, 8, int(day))
 	dst[10] = 'T'
-	dst[11] = '0' + u8(hour / 10)
-	dst[12] = '0' + u8(hour % 10)
+	put_2d(dst, 11, int(hour))
 	dst[13] = ':'
-	dst[14] = '0' + u8(minute / 10)
-	dst[15] = '0' + u8(minute % 10)
+	put_2d(dst, 14, int(minute))
 	dst[16] = ':'
-	dst[17] = '0' + u8(second / 10)
-	dst[18] = '0' + u8(second % 10)
+	put_2d(dst, 17, int(second))
 	o := 19
 	if frac != 0 {
 		dst[19] = '.'
@@ -239,13 +233,22 @@ epoch_to_nsec :: proc "contextless" (n: Number) -> (nsec: i64, ok: bool) {
 // Parses an RFC 3339 `full-date` from `s[:10]`. Caller proves `len(s) >= 10`.
 @(private = "file", require_results)
 parse_full_date :: #force_inline proc "contextless" (s: string) -> (y, m, d: int, ok: bool) #no_bounds_check {
-	if s[4] != '-' || s[7] != '-' {
+	p := raw_data(s)
+	w := kernel.load8(p)
+	if (w & 0xFF00_00FF_0000_0000) != 0x2D00_002D_0000_0000 {
 		return 0, 0, 0, false
 	}
-	yv, y_ok := digits4(s[0], s[1], s[2], s[3])
-	mv, m_ok := digits2(s[5], s[6])
-	dv, d_ok := digits2(s[8], s[9])
-	if !y_ok || !m_ok || !d_ok || mv < 1 || mv > 12 || dv < 1 || dv > days_in_month(yv, mv) {
+	x := (w ~ ZEROS8) & 0x00FF_FF00_FFFF_FFFF
+	dd := u64(intrinsics.unaligned_load((^u16le)(p[8:]))) ~ 0x3030
+	if (((x + SIXES8) | x) | ((dd + 0x0606) | dd)) & HIGH_NIBBLES8 != 0 {
+		return 0, 0, 0, false
+	}
+	y4 := u32(x)
+	y2 := ((y4 * 2561) >> 8) & 0x00FF_00FF
+	yv := int((y2 & 0xFF) * 100 + (y2 >> 16))
+	mv := int(((x >> 40) & 0xFF) * 10 + ((x >> 48) & 0xFF))
+	dv := int((dd & 0xFF) * 10 + (dd >> 8))
+	if mv < 1 || mv > 12 || dv < 1 || dv > days_in_month(yv, mv) {
 		return 0, 0, 0, false
 	}
 	return yv, mv, dv, true
@@ -257,35 +260,43 @@ parse_full_date :: #force_inline proc "contextless" (s: string) -> (y, m, d: int
 @(private = "file", require_results)
 parse_full_time :: #force_inline proc "contextless" (s: string, optional_seconds: bool, $COMPUTE_FRAC: bool) -> (h, mi, sec, offset: int, frac: i64, ok: bool) #no_bounds_check {
 	min_len := 6 if optional_seconds else 9
-	if len(s) < min_len || s[2] != ':' {
+	if len(s) < min_len {
 		return 0, 0, 0, 0, 0, false
 	}
-	// `len(s) >= 6` proves `s[0..5]` are in bounds.
-	h_ok, mi_ok: bool
-	h, h_ok = digits2(s[0], s[1])
-	mi, mi_ok = digits2(s[3], s[4])
-	if !h_ok || !mi_ok || h > 23 || mi > 59 {
-		return 0, 0, 0, 0, 0, false
-	}
-	pos := 5
-	if s[5] == ':' {
-		// `:SS` plus at least a 1-byte offset requires `len(s) >= 9`, proving `s[6..8]` are in bounds.
-		if len(s) < 9 {
+	p := raw_data(s)
+	pos: int
+	if !optional_seconds || (len(s) >= 9 && p[5] == ':') {
+		w := kernel.load8(p)
+		if (w & 0x0000_FF00_00FF_0000) != 0x0000_3A00_003A_0000 {
 			return 0, 0, 0, 0, 0, false
 		}
-		sv, s_ok := digits2(s[6], s[7])
-		if !s_ok || sv > 60 {
+		x := (w ~ ZEROS8) & 0xFFFF_00FF_FF00_FFFF
+		if ((x + SIXES8) | x) & HIGH_NIBBLES8 != 0 {
 			return 0, 0, 0, 0, 0, false
 		}
-		sec = sv
+		h = int((x & 0xFF) * 10 + ((x >> 8) & 0xFF))
+		mi = int(((x >> 24) & 0xFF) * 10 + ((x >> 32) & 0xFF))
+		sec = int(((x >> 48) & 0xFF) * 10 + (x >> 56))
+		if h > 23 || mi > 59 || sec > 60 {
+			return 0, 0, 0, 0, 0, false
+		}
 		pos = 8
-		if s[pos] == '.' {
-			pos += 1
+		if p[8] == '.' {
+			pos = 9
 			start := pos
-			for pos < len(s) && u32(s[pos]) - '0' < 10 {
+			if pos + 8 <= len(s) {
+				fx := kernel.load8(p[pos:]) ~ ZEROS8
+				if ((fx + SIXES8) | fx) & HIGH_NIBBLES8 == 0 {
+					when COMPUTE_FRAC {
+						frac = i64(digits8_nibbles(fx))
+					}
+					pos += 8
+				}
+			}
+			for pos < len(s) && u32(p[pos]) - '0' < 10 {
 				when COMPUTE_FRAC {
 					if pos - start < 9 {
-						frac = frac * 10 + i64(s[pos] - '0')
+						frac = frac * 10 + i64(p[pos] - '0')
 					}
 				}
 				pos += 1
@@ -301,20 +312,36 @@ parse_full_time :: #force_inline proc "contextless" (s: string, optional_seconds
 				}
 			}
 		}
-	} else if !optional_seconds {
-		return 0, 0, 0, 0, 0, false
+	} else {
+		if p[2] != ':' || p[5] == ':' {
+			return 0, 0, 0, 0, 0, false
+		}
+		h_ok, mi_ok: bool
+		h, h_ok = digits2(p[0], p[1])
+		mi, mi_ok = digits2(p[3], p[4])
+		if !h_ok || !mi_ok || h > 23 || mi > 59 {
+			return 0, 0, 0, 0, 0, false
+		}
+		pos = 5
 	}
 	rem := len(s) - pos
 	switch {
-	case rem == 1 && (s[pos] == 'Z' || s[pos] == 'z'):
-	case rem == 6 && (s[pos] == '+' || s[pos] == '-') && s[pos + 3] == ':':
-		oh, oh_ok := digits2(s[pos + 1], s[pos + 2])
-		om, om_ok := digits2(s[pos + 4], s[pos + 5])
-		if !oh_ok || !om_ok || oh > 23 || om > 59 {
+	case rem == 1 && (p[pos] == 'Z' || p[pos] == 'z'):
+	case rem == 6 && (p[pos] == '+' || p[pos] == '-') && p[pos + 3] == ':':
+		d0 := u32(p[pos + 1] ~ '0')
+		d1 := u32(p[pos + 2] ~ '0')
+		d2 := u32(p[pos + 4] ~ '0')
+		d3 := u32(p[pos + 5] ~ '0')
+		if (((d0 + 6) | d0 | (d1 + 6) | d1 | (d2 + 6) | d2 | (d3 + 6) | d3) & ~u32(15)) != 0 {
+			return 0, 0, 0, 0, 0, false
+		}
+		oh := int(d0 * 10 + d1)
+		om := int(d2 * 10 + d3)
+		if oh > 23 || om > 59 {
 			return 0, 0, 0, 0, 0, false
 		}
 		offset = oh * 60 + om
-		if s[pos] == '-' {
+		if p[pos] == '-' {
 			offset = -offset
 		}
 	case:
@@ -386,10 +413,6 @@ normalize_yaml_timestamp :: proc "contextless" (dst: []u8, s: string) -> (n: int
 		if at^ < len(s) && s[at^] == b { at^ += 1; return true }
 		return false
 	}
-	put2 :: #force_inline proc "contextless" (dst: []u8, at: int, v: int) #no_bounds_check {
-		dst[at] = '0' + u8(v / 10)
-		dst[at + 1] = '0' + u8(v % 10)
-	}
 	at := 0
 	year, _, yok := parse_uint(s, &at, 4, 4)
 	if !yok || !at_byte(s, &at, '-') { return }
@@ -422,14 +445,14 @@ normalize_yaml_timestamp :: proc "contextless" (dst: []u8, s: string) -> (n: int
 		if at == frac_lo + 1 { return }
 		frac_hi = at
 	}
-	is_z, neg := false, false
+	found_offset, is_z, neg := false, false, false
 	oh, om := 0, 0
 	if at == len(s) {
 		if second > 59 { return }
 	} else {
 		for at < len(s) && (s[at] == ' ' || s[at] == '\t') { at += 1 }
 		if at >= len(s) { return }
-		has_offset = true
+		found_offset = true
 		if at_byte(s, &at, 'Z') || at_byte(s, &at, 'z') {
 			is_z = true
 		} else {
@@ -454,36 +477,43 @@ normalize_yaml_timestamp :: proc "contextless" (dst: []u8, s: string) -> (n: int
 			if utc != 1439 && utc != -1 { return }
 		}
 	}
-	if dst == nil { return 0, true, has_offset, true }
+	if dst == nil { return 0, true, found_offset, true }
 	frac_n := frac_hi - frac_lo
-	zone_n := 0 if !has_offset else (1 if is_z else 6)
+	zone_n := 0 if !found_offset else (1 if is_z else 6)
 	need := 19 + frac_n + zone_n
 	if len(dst) < need { return }
 	dst[0] = s[0]; dst[1] = s[1]; dst[2] = s[2]; dst[3] = s[3]
-	dst[4] = '-'; put2(dst, 5, month)
-	dst[7] = '-'; put2(dst, 8, day)
+	dst[4] = '-'; put_2d(dst, 5, month)
+	dst[7] = '-'; put_2d(dst, 8, day)
 	dst[10] = 'T'
-	put2(dst, 11, hour); dst[13] = ':'
-	put2(dst, 14, minute); dst[16] = ':'
-	put2(dst, 17, second)
+	put_2d(dst, 11, hour); dst[13] = ':'
+	put_2d(dst, 14, minute); dst[16] = ':'
+	put_2d(dst, 17, second)
 	o := 19
 	if frac_n > 0 {
 		copy(dst[o:o + frac_n], s[frac_lo:frac_hi])
 		o += frac_n
 	}
-	if has_offset {
+	if found_offset {
 		if is_z {
 			dst[o] = 'Z'
 			o += 1
 		} else {
 			dst[o] = '-' if neg else '+'
-			put2(dst, o + 1, oh)
+			put_2d(dst, o + 1, oh)
 			dst[o + 3] = ':'
-			put2(dst, o + 4, om)
+			put_2d(dst, o + 4, om)
 			o += 6
 		}
 	}
-	return o, true, has_offset, true
+	return o, true, found_offset, true
+}
+
+// Writes two decimal digits (`00..=99`) of `v` at `dst[at:at+2]`. Caller guarantees `at + 2 <= len(dst)` and `0 <= v < 100`.
+@(private)
+put_2d :: #force_inline proc "contextless" (dst: []u8, at: int, v: int) #no_bounds_check {
+	dst[at] = '0' + u8(v / 10)
+	dst[at + 1] = '0' + u8(v % 10)
 }
 
 // Two ASCII digits as `0..=99`, false if either byte is not a digit.
@@ -492,14 +522,6 @@ digits2 :: #force_inline proc "contextless" (a, b: u8) -> (int, bool) {
 	da := u32(a) - '0'
 	db := u32(b) - '0'
 	return int(da * 10 + db), da < 10 && db < 10
-}
-
-// Four ASCII digits as `0..=9999`, false if any byte is not a digit.
-@(private = "file", require_results)
-digits4 :: #force_inline proc "contextless" (a, b, c, d: u8) -> (int, bool) {
-	hi, hi_ok := digits2(a, b)
-	lo, lo_ok := digits2(c, d)
-	return hi * 100 + lo, hi_ok && lo_ok
 }
 
 // Days since 1970-01-01 in the proleptic Gregorian calendar (Howard Hinnant's `days_from_civil`), shifted by +400

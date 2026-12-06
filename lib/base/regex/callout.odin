@@ -149,8 +149,12 @@ parse_callout :: proc(p: ^Parser) -> ^Node {
 		return fail(p, "undefined callout name")
 	}
 	n := assert_node(c.kind)
-	n.callout = new_clone(c)
-	append(&p.callouts, n.callout)
+	co := new_clone(c)
+	if n == nil || co == nil {
+		return fail(p, MEMORY_ERROR)
+	}
+	n.callout = co
+	append(&p.callouts, co)
 	return n
 }
 

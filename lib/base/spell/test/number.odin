@@ -692,4 +692,14 @@ zmij_and_integer_formatting :: proc(t: ^testing.T) {
 	short_s, short_ok := spell.float64_text(-1.2345678901234567e+31, buf[:34])
 	testing.expect(t, !short_ok && short_s == "")
 	testing.expect_value(t, buf[34], u8(0x55))
+
+	// `format_f64_layout` non-jq layouts (`max_plain_point`, `min_exp_digits = 1`, `keep_neg_zero = false`, overflow).
+	s_neg0, ok_neg0 := spell.format_f64_layout(transmute(f64)(u64(1) << 63), buf[:], {min_plain_point = -4, max_plain_point = 17, min_exp_digits = 1})
+	testing.expect(t, ok_neg0 && s_neg0 == "0")
+	s_exp1, ok_exp1 := spell.format_f64_layout(1e-6, buf[:], {min_plain_point = -4, max_plain_point = 17, min_exp_digits = 1})
+	testing.expect(t, ok_exp1 && s_exp1 == "1e-6")
+	s_plain, ok_plain := spell.format_f64_layout(1e16, buf[:], {min_plain_point = -4, max_plain_point = 17, min_exp_digits = 1})
+	testing.expect(t, ok_plain && s_plain == "10000000000000000")
+	_, ok_tiny_buf := spell.format_f64_layout(1.25, buf[:3], {min_plain_point = -4, max_plain_point = 17, min_exp_digits = 1})
+	testing.expect(t, !ok_tiny_buf)
 }

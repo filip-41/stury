@@ -7,7 +7,8 @@ import "core:simd"
 
 // A set of the 256 byte values, laid out for SIMD scans. A row is the low nibbles present under one high nibble.
 // - `buckets == true` (at most 8 distinct non-empty rows): 2 lookups per register (`low[l] & high[h]`).
-// - `buckets == false` (any set): 3 lookups per register (`low[h]` holds low nibbles 0..7, `high[h]` 8..15).
+// - `buckets == false` (any set): on arm64, 256-bit bitmap in `low:high` (byte `b >> 3`, bit `b & 7`);
+//   elsewhere 3 lookups per register (`low[h]` holds low nibbles 0..7, `high[h]` 8..15).
 Byte_Set :: struct {
 	low, high: V,
 	buckets:   bool,
@@ -31,12 +32,17 @@ byte_set :: proc "contextless" (members: [4]u64) -> (t: Byte_Set) {
 		}
 		if k == n {
 			if n == 8 {
-				low, high: [16]u8
-				for j in 0 ..< 16 {
-					r := members[j / 4] >> uint(j % 4 * 16)
-					low[j], high[j] = u8(r), u8(r >> 8)
+				when ODIN_ARCH == .arm64 {
+					m := transmute([2]V)members
+					t.low, t.high = m[0], m[1]
+				} else {
+					low, high: [16]u8
+					for j in 0 ..< 16 {
+						r := members[j / 4] >> uint(j % 4 * 16)
+						low[j], high[j] = u8(r), u8(r >> 8)
+					}
+					t.low, t.high = transmute(V)low, transmute(V)high
 				}
-				t.low, t.high = transmute(V)low, transmute(V)high
 				return
 			}
 			rows[n] = row
@@ -87,9 +93,11 @@ set_loop :: #force_inline proc "contextless" ($T: Tier, src: []u8, t: Byte_Set) 
 }
 
 when !NO_SIMD {
-	// Lane j holds `1 << (j % 8)`, mapping a low nibble to its bit inside a half-row.
-	@(private = "file", rodata)
-	NIBBLE_BITS := V{1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128}
+	when ODIN_ARCH != .arm64 {
+		// Lane j holds `1 << (j % 8)`, mapping a low nibble to its bit inside a half-row.
+		@(private = "file", rodata)
+		NIBBLE_BITS := V{1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128}
+	}
 
 	// Returns non-zero in each lane of `w` that belongs to `t`.
 	@(private = "file")
@@ -103,9 +111,8 @@ when !NO_SIMD {
 		when BUCKETS {
 			return simd.bit_and(lookup(T, t.low, simd.bit_and(w, U(0x0f))), lookup(T, t.high, simd.shr(w, U(4))))
 		} else when ODIN_ARCH == .arm64 {
-			// `low` and `high` form one 32-byte table: row `h` of the set sits at `h`, its upper half at `16 + h`.
-			index := simd.bit_or(simd.shr(w, U(4)), simd.bit_and(simd.shl(w, U(1)), U(0x10)))
-			return simd.bit_and(lookup32(t.low, t.high, index), simd.shl_masked(U(1), simd.bit_and(w, U(7))))
+			// `low:high` holds the 256-bit `members` bitmap directly: byte `b >> 3`, bit `b & 7`.
+			return simd.bit_and(lookup32(t.low, t.high, simd.shr(w, U(3))), simd.shl_masked(U(1), simd.bit_and(w, U(7))))
 		} else {
 			low := simd.bit_and(w, U(0x0f))
 			high := simd.shr(w, U(4))

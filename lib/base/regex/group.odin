@@ -21,7 +21,14 @@ expect_close :: proc(p: ^Parser, body: ^Node) -> ^Node {
 
 @(private = "file")
 look_node :: proc(p: ^Parser, kind: Look_Kind) -> ^Node {
-	n := new_node(.Look, parse_alt(p))
+	body := parse_alt(p)
+	if p.err != "" {
+		return nil
+	}
+	n := new_node(.Look, body)
+	if n == nil {
+		return fail(p, MEMORY_ERROR)
+	}
 	n.look = kind
 	return expect_close(p, n)
 }
@@ -32,12 +39,19 @@ capture_node :: proc(p: ^Parser, name: string) -> ^Node {
 		return fail(p, "too many captures")
 	}
 	n := new_node(.Group)
+	if n == nil {
+		return fail(p, MEMORY_ERROR)
+	}
 	append(&p.names, name)
 	append(&p.groups, n)
 	n.group = len(p.names) - 1
 	append(&p.open, n.group)
-	append(&n.kids, parse_alt(p))
+	body := parse_alt(p)
 	pop(&p.open)
+	if p.err != "" {
+		return nil
+	}
+	append(&n.kids, body)
 	return expect_close(p, n)
 }
 
@@ -90,6 +104,9 @@ parse_group :: proc(p: ^Parser) -> ^Node {
 		// Oniguruma leaves the `)` of (?R) unread, so it closes an outer group or is unmatched.
 		if peek(p) == ')' {
 			n := new_node(.Call)
+			if n == nil {
+				return fail(p, MEMORY_ERROR)
+			}
 			append(&p.calls, n)
 			return n
 		}
@@ -169,16 +186,29 @@ read_name :: proc(p: ^Parser, close: byte) -> (string, bool) {
 @(private = "file")
 parse_absent :: proc(p: ^Parser) -> ^Node {
 	n := new_node(.Absent)
+	if n == nil {
+		return fail(p, MEMORY_ERROR)
+	}
 	if at_end(p) {
 		return fail(p, "end pattern in group")
 	}
 	if peek(p) != '|' {
 		any := new_node(.Any)
+		if any == nil {
+			return fail(p, MEMORY_ERROR)
+		}
 		any.dotall = true
 		rest := new_node(.Repeat, any)
+		if rest == nil {
+			return fail(p, MEMORY_ERROR)
+		}
 		rest.min, rest.max, rest.greedy = 0, -1, true
 		p.head = true
-		append(&n.kids, parse_alt(p), rest)
+		body := parse_alt(p)
+		if p.err != "" {
+			return nil
+		}
+		append(&n.kids, body, rest)
 		return expect_close(p, n)
 	}
 	p.i += 1
@@ -252,6 +282,9 @@ parse_cond :: proc(p: ^Parser) -> ^Node {
 		return parse_cond_expr(p)
 	}
 	n := new_node(.Cond)
+	if n == nil {
+		return fail(p, MEMORY_ERROR)
+	}
 	if c == '<' || c == '\'' {
 		p.i += 1
 		ok: bool
@@ -294,11 +327,17 @@ parse_cond_expr :: proc(p: ^Parser) -> ^Node {
 		return nil
 	}
 	atomic, absent := new_node(.Look, cond), new_node(.Look, cond)
+	if atomic == nil || absent == nil {
+		return fail(p, MEMORY_ERROR)
+	}
 	atomic.look, absent.look = .Atomic, .Not_Ahead
-	return expect_close(
-		p,
-		new_node(.Alt, new_node(.Cat, atomic, yes), new_node(.Cat, absent, no if no != nil else new_node(.Empty))),
-	)
+	empty_no := no if no != nil else new_node(.Empty)
+	left, right := new_node(.Cat, atomic, yes), new_node(.Cat, absent, empty_no)
+	alt := new_node(.Alt, left, right) if left != nil && right != nil && empty_no != nil else nil
+	if alt == nil {
+		return fail(p, MEMORY_ERROR)
+	}
+	return expect_close(p, alt)
 }
 
 // Parses an absent or condition body and splits its first alternative from the rest (`rest` nil when none). The

@@ -122,3 +122,25 @@ literal_text :: proc(n: ^Node, buf: ^[4]byte) -> string {
 	buf^, w = utf8.encode_rune(n.r)
 	return string(buf[:w])
 }
+
+// Returns the character or class every match of `root` starts with, as Oniguruma's get_tree_head_literal finds it, or nil.
+head_literal :: proc(root: ^Node) -> ^Node {
+	n := root
+	for n != nil {
+		#partial switch n.kind {
+		case .Char, .Str, .Class:
+			return n
+		case .Cat:
+			n = n.kids[0] if len(n.kids) > 0 else nil
+		case .Repeat:
+			n = n.kids[0] if n.min > 0 else nil
+		case .Group:
+			n = n.kids[0]
+		case .Look:
+			n = n.kids[0] if n.look == .Ahead || n.look == .Atomic else nil
+		case:
+			return nil
+		}
+	}
+	return nil
+}

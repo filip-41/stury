@@ -63,17 +63,6 @@ Calls :: struct {
 	empty_stack: [dynamic]Empty_Frame,
 }
 
-@(private = "file")
-rec_merge_dep :: #force_inline proc "contextless" (a, b: int) -> int {
-	if a == 0 {
-		return b
-	}
-	if b == 0 {
-		return a
-	}
-	return min(a, b)
-}
-
 // Fills `called` and `recursive` by group number for the calls in `root`, each resolved to its group in `groups` by
 // the parser, or Oniguruma's message.
 check_calls :: proc(root: ^Node, groups: []^Node, called, recursive: []bool) -> string {
@@ -337,7 +326,7 @@ recursion_of :: proc(r: ^Calls, root: ^Node, start_head: bool, in_none := false)
 			case .Cat:
 				if .Infinite not_in val {
 					top.out += val
-					top.dep = rec_merge_dep(top.dep, val_dep)
+					top.dep = merge_dep(top.dep, val_dep)
 					top.head &&= can_be_empty(top.node.kids[top.index], r)
 					if !gate_ok() {
 						return {}
@@ -353,7 +342,7 @@ recursion_of :: proc(r: ^Calls, root: ^Node, start_head: bool, in_none := false)
 				if .Infinite not_in val {
 					top.out += val & {.Exist}
 					top.must &= val
-					top.dep = rec_merge_dep(top.dep, val_dep)
+					top.dep = merge_dep(top.dep, val_dep)
 					if top.index < len(top.node.kids) {
 						cur, head = top.node.kids[top.index], top.head
 						top.index += 1
@@ -364,7 +353,7 @@ recursion_of :: proc(r: ^Calls, root: ^Node, start_head: bool, in_none := false)
 			case .Absent_0:
 				if .Infinite not_in val && len(top.node.kids) > 1 {
 					top.out, top.kind = val - {.Must}, .Absent_1
-					top.dep = rec_merge_dep(top.dep, val_dep)
+					top.dep = merge_dep(top.dep, val_dep)
 					cur, head = top.node.kids[1], top.head
 					continue descend
 				}
@@ -372,7 +361,7 @@ recursion_of :: proc(r: ^Calls, root: ^Node, start_head: bool, in_none := false)
 			case .Absent_1:
 				if .Infinite not_in val {
 					val |= top.out
-					val_dep = rec_merge_dep(top.dep, val_dep)
+					val_dep = merge_dep(top.dep, val_dep)
 				}
 			}
 			stack_pop(&st)

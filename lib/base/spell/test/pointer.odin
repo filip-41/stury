@@ -122,6 +122,23 @@ array_index_is_strict :: proc(t: ^testing.T) {
 }
 
 @(test)
+token_escape_and_len :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	buf: [32]u8
+	for tc in ([?]struct { raw, want: string }{
+		{"", ""},
+		{"plain", "plain"},
+		{"a/b", "a~1b"},
+		{"m~n", "m~0n"},
+		{"~/~/", "~0~1~0~1"},
+	}) {
+		testing.expect_value(t, spell.token_escaped_len(tc.raw), len(tc.want))
+		w := spell.token_escape(buf[:], tc.raw)
+		testing.expect_value(t, string(buf[:w]), tc.want)
+	}
+}
+
+@(test)
 residue_hash_agrees_across_spellings :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	testing.expect_value(t, spell.decimal_hash("18446744073709551616"), spell.integral_double_hash(18446744073709551616.0))
@@ -129,4 +146,10 @@ residue_hash_agrees_across_spellings :: proc(t: ^testing.T) {
 	testing.expect_value(t, spell.decimal_hash("00018446744073709551616"), spell.decimal_hash("18446744073709551616"))
 	testing.expect_value(t, spell.decimal_hash("18446744073709551615"), spell.residue_hash(false, spell.residue(u128(max(u64)))))
 	testing.expect_value(t, spell.decimal_hash("-0"), spell.decimal_hash("0"))
+	// 2^122 == 1 mod (2^61 - 1) and 2^64 == 8 mod (2^61 - 1).
+	testing.expect_value(t, spell.integral_double_hash(f64(1 << 64)), spell.residue_hash(false, 8))
+	testing.expect_value(t, spell.integral_double_hash(-f64(1 << 64)), spell.residue_hash(true, 8))
+	// 2^122: exp = 122 - 52 = 70, 70 % 61 = 9, m = 2^52 => 2^61 ≡ 1 (mod 2^61 - 1).
+	two122 := transmute(f64)(u64(1023 + 122) << 52)
+	testing.expect_value(t, spell.integral_double_hash(two122), spell.residue_hash(false, 1))
 }

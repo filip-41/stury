@@ -101,6 +101,17 @@ stack_pop :: #force_inline proc(s: ^Small_Stack($T, $N)) {
 	s.len -= 1
 }
 
+// Combines two positive cycle-dependency depths (0 means no dependency), keeping the shallowest.
+merge_dep :: #force_inline proc "contextless" (a, b: int) -> int {
+	if a == 0 {
+		return b
+	}
+	if b == 0 {
+		return a
+	}
+	return min(a, b)
+}
+
 @(private = "file")
 in_spare :: #force_inline proc(g: ^Gate, p: rawptr) -> bool {
 	base := uintptr(raw_data(g.spare))
@@ -133,6 +144,13 @@ gate_proc :: proc(
 			g.failed = true
 		} else {
 			result, err := g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
+			if err == .Mode_Not_Implemented {
+				if mode == .Alloc_Non_Zeroed {
+					result, err = g.inner.procedure(g.inner.data, .Alloc, size, alignment, old_ptr, old_size, loc)
+				} else if mode == .Resize_Non_Zeroed {
+					result, err = g.inner.procedure(g.inner.data, .Resize, size, alignment, old_ptr, old_size, loc)
+				}
+			}
 			if err == nil && (size == 0 || result != nil) {
 				return result, nil
 			}
@@ -270,7 +288,10 @@ scratch_arena_proc :: proc(
 		}
 		need := hdr + size
 		req := max(a.block_size, need)
-		raw, err := a.backing.procedure(a.backing.data, .Alloc, req, block_align, nil, 0, loc)
+		raw, err := a.backing.procedure(a.backing.data, .Alloc_Non_Zeroed, req, block_align, nil, 0, loc)
+		if err == .Mode_Not_Implemented {
+			raw, err = a.backing.procedure(a.backing.data, .Alloc, req, block_align, nil, 0, loc)
+		}
 		if err != nil || raw_data(raw) == nil || len(raw) < need {
 			if raw_data(raw) != nil {
 				_, _ = a.backing.procedure(a.backing.data, .Free, 0, 0, raw_data(raw), len(raw), loc)

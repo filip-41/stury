@@ -30,21 +30,20 @@ utf8_head :: #force_inline proc "contextless" ($T: Tier, b: Block, s: ^Utf8_Stat
 	prev := (transmute([64 / N]U)s.prev)[64 / N - 1]
 	lead := (transmute([64 / N]U)s.lead)[64 / N - 1]
 	err := (transmute([64 / N]U)s.err)[0]
-	l: [64 / N]U
 	#unroll for i in 0 ..< 64 / N {
 		if u64(i * N) <= last {
 			p1 := before(prev, w[i], 1)
-			l[i] = leads(w[i], p1)
-			found := errors(T, p1, w[i], before(lead, l[i], 2))
+			cur := leads(w[i], p1)
+			found := errors(T, p1, w[i], before(lead, cur, 2))
 			if live := last - u64(i * N) + 1; live < u64(N) {
 				found = simd.bit_and(found, simd.lanes_lt(simd.indices(U), U(u8(live))))
 			}
 			err = simd.bit_or(err, found)
-			prev, lead = w[i], l[i]
+			prev, lead = w[i], cur
 		}
 	}
 	put_register(&s.err, 0, err)
-	put_register(&s.lead, 64 / N - 1, l[64 / N - 1])
+	put_register(&s.lead, 64 / N - 1, lead)
 }
 
 // Checks for a truncated sequence left open by the prior block and clears carry state.
@@ -111,34 +110,50 @@ utf8_ok :: proc "contextless" (s: Utf8_State) -> bool {
 	return all_zero(bad)
 }
 
-// The length from which `ascii_prefix` reads 64 bytes per step before it reads 16.
-@(private)
-ASCII_BLOCKS_FROM :: 256
+when !NO_SIMD {
+	// Returns the lane index (0..15) of the first byte >= 0x80 in `v` (caller guarantees `!is_ascii16(v)`).
+	@(private = "file", require_results)
+	first_non_ascii16 :: #force_inline proc "contextless" (v: V) -> u64 {
+		when ODIN_ARCH == .arm64 {
+			I :: #simd[16]i8
+			return first_lane16(simd.lanes_lt(transmute(I)v, I(0)))
+		} else {
+			return u64(intrinsics.count_trailing_zeros(u32(transmute(u16)simd.extract_msbs(v))))
+		}
+	}
+}
 
 // Returns the index of the first non-ASCII byte (>= 0x80) in `b`, or `len(b)` if all bytes are ASCII.
-// `#no_bounds_check` relies on `n - i >= 16`, `n - i >= 8`, and `i < n` guarding every load.
 @(require_results)
-ascii_prefix :: #force_inline proc "contextless" (b: []u8) -> int #no_bounds_check {
+ascii_prefix :: #force_inline proc "contextless" (b: []u8) -> int {
 	p := raw_data(b)
 	n := len(b)
 	i := 0
 	when !NO_SIMD {
-		if n >= ASCII_BLOCKS_FROM {
+		if n >= 16 {
 			for ; n - i >= 64; i += 64 {
 				if !is_ascii(load(p[i:])) {
 					break
 				}
 			}
-		}
-		for ; n - i >= 16; i += 16 {
-			if !is_ascii16(load16(p[i:])) {
-				break
+			for ; n - i >= 16; i += 16 {
+				v := load16(p[i:])
+				if !is_ascii16(v) {
+					return i + int(first_non_ascii16(v))
+				}
 			}
+			if i < n {
+				v := load16(p[n - 16:])
+				if !is_ascii16(v) {
+					return n - 16 + int(first_non_ascii16(v))
+				}
+			}
+			return n
 		}
 	}
 	for ; n - i >= 8; i += 8 {
-		if load8(p[i:]) & 0x8080_8080_8080_8080 != 0 {
-			break
+		if m := load8(p[i:]) & 0x8080_8080_8080_8080; m != 0 {
+			return i + int(intrinsics.count_trailing_zeros(m) >> 3)
 		}
 	}
 	for ; i < n; i += 1 {
@@ -206,38 +221,38 @@ utf8_step :: #force_inline proc "contextless" (p, end: [^]u8) -> (q: [^]u8, step
 	return p[need:], .Ok
 }
 
-// Scalar RFC 3629 UTF-8 validator for targets without hardware SIMD (avoids 16-lane shuffle code blowup).
-// `#no_bounds_check` relies on `n - i >= 8` and `i < n` guarding every load.
-@(private = "file")
-utf8_valid_scalar :: proc "contextless" (text: []u8) -> bool #no_bounds_check {
-	p := raw_data(text)
-	n := len(text)
-	end := p[n:]
-	i := 0
-	for i < n {
-		for n - i >= 8 && load8(p[i:]) & 0x8080_8080_8080_8080 == 0 {
-			i += 8
+when NO_SIMD {
+	// Scalar RFC 3629 UTF-8 validator for targets without hardware SIMD (avoids 16-lane shuffle code blowup).
+	@(private = "file")
+	utf8_valid_scalar :: proc "contextless" (text: []u8) -> bool {
+		p := raw_data(text)
+		n := len(text)
+		end := p[n:]
+		i := 0
+		for i < n {
+			for n - i >= 8 && load8(p[i:]) & 0x8080_8080_8080_8080 == 0 {
+				i += 8
+			}
+			if i >= n {
+				return true
+			}
+			if p[i] < 0x80 {
+				i += 1
+				continue
+			}
+			q, step := utf8_step(p[i:], end)
+			if step != .Ok {
+				return false
+			}
+			i = intrinsics.ptr_sub(q, p)
 		}
-		if i >= n {
-			return true
-		}
-		if p[i] < 0x80 {
-			i += 1
-			continue
-		}
-		q, step := utf8_step(p[i:], end)
-		if step != .Ok {
-			return false
-		}
-		i = intrinsics.ptr_sub(q, p)
+		return true
 	}
-	return true
 }
 
 // Whole-slice UTF-8 validator dispatched by `scan(.Utf8)`.
-// `#no_bounds_check` relies on `whole <= len(text)` and `j >= 64` keeping `p[j:]`, `p[j + i*N - 3:]`, `p[j - N:]`, and `p[j - N - 1:]` in bounds.
 @(private)
-utf8_blocks :: #force_inline proc "contextless" ($T: Tier, text: []u8) -> bool #no_bounds_check {
+utf8_blocks :: #force_inline proc "contextless" ($T: Tier, text: []u8) -> bool {
 	when NO_SIMD {
 		return utf8_valid_scalar(text)
 	} else {
@@ -248,7 +263,7 @@ utf8_blocks :: #force_inline proc "contextless" ($T: Tier, text: []u8) -> bool #
 		p := raw_data(text)
 		whole := len(text) &~ 63
 		j := 0
-		// Overlapping unaligned loads beat shifts on 16-byte tiers, but on V3 (32B) LLVM splits them, so V3 uses shifts.
+		// Overlapping unaligned loads beat shifts on 16-byte tiers (independent chunks), while V3 (32B) uses shifts.
 		when N == 16 {
 			if whole > 0 {
 				b := load(p)

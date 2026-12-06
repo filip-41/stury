@@ -11,6 +11,9 @@ import "core:unicode/utf8"
 emit_subroutines :: proc(c: ^Compiler) {
 	// By index, because emitting a group grows c.insts and the loop must reach the calls that group emits.
 	for i := 0; i < len(c.insts); i += 1 {
+		if c.err != "" || !gate_ok() {
+			return
+		}
 		if c.insts[i].op != .Call {
 			continue
 		}

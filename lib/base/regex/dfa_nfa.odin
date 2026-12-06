@@ -3,6 +3,7 @@ package regex
 
 // Program-to-item lowering and epsilon-closure engine for the automaton builder in dfa_build.odin.
 
+import "base:intrinsics"
 import "core:slice"
 import "core:unicode/utf8"
 
@@ -17,6 +18,12 @@ Item :: struct {
 	pc, k, atom: i32, // instruction, Rep count or Str char index, and atom id or MATCH_ITEM
 }
 
+// The at-most-two threads after a reading item reads its character (inline value type, avoiding per-item allocations).
+After :: struct {
+	vals: [2]u32,
+	len:  u8,
+}
+
 // A look-ahead the program begins with. The product runs an automaton of its body from the text's start.
 @(private = "file")
 Leading_Look :: struct {
@@ -28,7 +35,7 @@ Builder :: struct {
 	using atoms_ctx: Atoms,
 	base:            []i32, // each instruction's first item, -1 for none
 	items:           [dynamic]Item,
-	after:           [][]u32, // each reading item's threads after it reads
+	after:           []After, // each reading item's threads after it reads
 	// The items a thread at an instruction reaches before the next character, keyed by the instruction and the classes
 	// on either side. Match is one of the items.
 	closures:        map[u32][]u32,
@@ -331,33 +338,63 @@ expand :: proc(
 
 // Returns the threads after reading item `it`'s character, in the order of their alternatives: the next item of the
 // same instruction, or a thread at the instruction that follows.
-after_read :: proc(b: ^Builder, it: int) -> []u32 {
+after_read :: proc(b: ^Builder, it: int) -> (out: After) {
 	n := len(b.items)
 	pc, k := int(b.items[it].pc), int(b.items[it].k)
 	ins := b.re.insts[pc]
-	out := make([dynamic]u32, 0, 2)
 	#partial switch ins.op {
 	case .Str:
 		if it + 1 < n && int(b.items[it + 1].pc) == pc {
-			append(&out, u32(it + 1))
+			out.vals[0] = u32(it + 1)
 		} else {
-			append(&out, u32(n + pc + 1))
+			out.vals[0] = u32(n + pc + 1)
 		}
+		out.len = 1
 	case .Rep, .Rep_Lazy:
 		count := k + 1
 		if ins.b < 0 {
-			append(&out, u32(int(b.base[pc]) + min(count, max(int(ins.a) - 1, 0))))
+			out.vals[out.len] = u32(int(b.base[pc]) + min(count, max(int(ins.a) - 1, 0)))
+			out.len += 1
 		} else if count < int(ins.b) {
-			append(&out, u32(int(b.base[pc]) + count))
+			out.vals[out.len] = u32(int(b.base[pc]) + count)
+			out.len += 1
 		}
 		if count >= int(ins.a) {
-			append(&out, u32(n + pc + 2))
-			if ins.op == .Rep_Lazy && len(out) == 2 {
-				out[0], out[1] = out[1], out[0]
+			out.vals[out.len] = u32(n + pc + 2)
+			out.len += 1
+			if ins.op == .Rep_Lazy && out.len == 2 {
+				out.vals[0], out.vals[1] = out.vals[1], out.vals[0]
 			}
 		}
 	case:
-		append(&out, u32(n + pc + 1))
+		out.vals[0] = u32(n + pc + 1)
+		out.len = 1
 	}
-	return out[:]
+	return out
+}
+
+// Whether a backtracker's search of `d`'s program over `left` bytes stays within `limit` retries at each start.
+retries_bounded :: proc(d: ^Dfa, left, limit: int) -> bool {
+	if d.splits < 0 || limit < 0 {
+		return false
+	}
+	most, bound := uint(limit), uint(max(int(d.splits) + len(d.reps), 1))
+	if bound > most {
+		return false
+	}
+	for _ in 0 ..< d.splits {
+		if bound > most >> 1 {
+			return false
+		}
+		bound *= 2
+	}
+	span := uint(left) + 1
+	for r in d.reps {
+		next, overflow := intrinsics.overflow_mul(bound, span if r < 0 else min(uint(r), span))
+		if overflow || next > most {
+			return false
+		}
+		bound = next
+	}
+	return true
 }

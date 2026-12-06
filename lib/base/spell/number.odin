@@ -3,6 +3,7 @@ package spell
 import "base:intrinsics"
 import "base:runtime"
 import "core:strconv"
+import "stury:lib/base/kernel"
 
 // A number's value, read from its decimal text.
 Number :: struct {
@@ -225,7 +226,7 @@ lex_decimal :: proc "contextless" (src: []u8, lo, hi: u64, $LOOSE: bool) -> (n: 
 			return
 		}
 	} else if base[p] - '1' < 9 {
-		p = u64(intrinsics.ptr_sub(digit_fold(base[p:], base[hi:], &n.mant, FOLDED_DIGITS), base))
+		p = u64(intrinsics.ptr_sub(digit_fold(base[p:], base[hi:], &n.mant), base))
 	} else {
 		when !LOOSE {
 			return
@@ -236,8 +237,7 @@ lex_decimal :: proc "contextless" (src: []u8, lo, hi: u64, $LOOSE: bool) -> (n: 
 		n.has_frac = true
 		p += 1
 		n.frac_at = p
-		room := FOLDED_DIGITS - int(min(n.int_digits, FOLDED_DIGITS))
-		p = u64(intrinsics.ptr_sub(digit_fold(base[p:], base[hi:], &n.mant, room), base))
+		p = u64(intrinsics.ptr_sub(digit_fold(base[p:], base[hi:], &n.mant), base))
 		n.frac_digits = p - n.frac_at
 		if n.frac_digits == 0 && !LOOSE {
 			return
@@ -282,13 +282,15 @@ number_of_lex :: #force_inline proc "contextless" (src: []u8, lo, hi: u64, n: Nu
 	digits := n.int_digits + n.frac_digits
 	e := n.exp - i64(n.frac_digits)
 	if !n.has_frac && !n.has_exp {
-		// `mant` holds the first 19 digits, which is all of them up to 19. Only a non-negative 20-digit integer can
-		// fit `u64`.
+		// `mant` is exact up to 19 digits; only a non-negative 20-digit integer can also fit `u64`.
 		mag, fits := n.mant, true
 		if !n.neg && n.int_digits == 20 {
-			tens, over := intrinsics.overflow_mul(n.mant, 10)
+			p := raw_data(src)[n.int_at:]
+			hi16 := digits8_value(kernel.load8(p)) * 100_000_000 + digits8_value(kernel.load8(p[8:]))
+			d2 := digits8_value(u64(intrinsics.unaligned_load((^u32le)(p[16:]))) << 32)
+			tens, over := intrinsics.overflow_mul(hi16, 10_000)
 			carry: bool
-			mag, carry = intrinsics.overflow_add(tens, u64(raw_data(src)[n.int_at + 19] - '0'))
+			mag, carry = intrinsics.overflow_add(tens, d2)
 			fits = !over && !carry
 		} else if n.int_digits > 19 {
 			fits = false

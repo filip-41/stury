@@ -1,15 +1,36 @@
 #+private
 package regex
 
-// Runtime search-start prefiltering, Oniguruma's forward_search and anchor start bounds (regexec.c). Compile-time head
-// extraction (`first_bytes`, `literal_prefix`) and search optimization live in optimize.odin. The search tries only the
-// starts these leave, so a hopeless search fails at once where Oniguruma's does, and a start that Oniguruma tries runs
-// into the retry limit as it does.
+// Distance-0 head extraction (`first_bytes`, `literal_prefix`), runtime search-start prefiltering, Oniguruma's
+// forward_search, step-budgeted exact-prefix scanning, and anchor start bounds (regexec.c). Compile-time Oniguruma
+// search optimization (`search_opt`) lives in optimize.odin.
 
+import "core:unicode/utf8"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 
 INFINITE_LEN :: max(int)
+
+@(private = "file")
+SKIP_BYTES_PER_STEP :: 64
+
+// Tracks byte-scanning / exact-prefix verification work against a caller-supplied step budget (`steps > 0`).
+Step_Budget :: struct {
+	limit:    int,
+	spent:    int,
+	sub:      int, // byte-work remainder in [0, SKIP_BYTES_PER_STEP)
+	exceeded: bool,
+}
+
+@(private = "file")
+charge_skip_bytes :: #force_inline proc "contextless" (b: ^Step_Budget, work_bytes: int) {
+	total := b.sub + work_bytes
+	b.spent += total / SKIP_BYTES_PER_STEP
+	b.sub = total % SKIP_BYTES_PER_STEP
+	if b.spent > b.limit {
+		b.exceeded = true
+	}
+}
 
 @(private = "file")
 Search_Kind :: enum u8 {
@@ -114,6 +135,107 @@ skip_exact :: #force_no_inline proc "contextless" (haystack, needle: string) -> 
 		return near + k if k >= 0 else -1
 	}
 	return kernel.index_bytes(transmute([]u8)haystack, transmute([]u8)needle)
+}
+
+// Like `skip_exact`, but when `budget != nil` bounds scanned bytes and exact-prefix verification comparisons against
+// the caller's step limit (1 step per `SKIP_BYTES_PER_STEP` byte operations) and sets `budget.exceeded` on exhaustion.
+skip_exact_budget :: proc "contextless" (haystack, needle: string, budget: ^Step_Budget) -> int {
+	if budget == nil {
+		return skip_exact(haystack, needle)
+	}
+	nlen := len(needle)
+	if nlen == 0 {
+		return 0
+	}
+	if nlen > len(haystack) {
+		return -1
+	}
+	if budget.spent > budget.limit {
+		budget.exceeded = true
+		return -1
+	}
+	rem_steps := budget.limit - budget.spent
+	max_work := SKIP_BYTES_PER_STEP - budget.sub
+	if rem_steps > 0 {
+		step_bytes := max(int) if rem_steps > max(int) / SKIP_BYTES_PER_STEP else rem_steps * SKIP_BYTES_PER_STEP
+		max_work = max(int) if step_bytes > max(int) - max_work else step_bytes + max_work
+	}
+	if nlen == 1 {
+		scan_end := min(len(haystack), max_work)
+		k := skip_exact(haystack[:scan_end], needle)
+		if k >= 0 {
+			charge_skip_bytes(budget, k + 1)
+			return -1 if budget.exceeded else k
+		}
+		charge_skip_bytes(budget, scan_end)
+		if scan_end < len(haystack) {
+			budget.exceeded = true
+		}
+		return -1
+	}
+	first := needle[0]
+	last_off := nlen - 1
+	last := needle[last_off]
+	limit := len(haystack) - last_off
+	work_bytes := 0
+	i := 0
+	for i < limit {
+		rem := max_work - work_bytes
+		if rem <= 0 {
+			charge_skip_bytes(budget, work_bytes)
+			budget.exceeded = true
+			return -1
+		}
+		scan_end := i + min(limit - i, rem)
+		rel := kernel.index_byte(transmute([]u8)haystack[i:scan_end], first)
+		if rel < 0 {
+			work_bytes += scan_end - i
+			charge_skip_bytes(budget, work_bytes)
+			if scan_end < limit {
+				budget.exceeded = true
+			}
+			return -1
+		}
+		pos := i + rel
+		work_bytes += rel + 1
+		if haystack[pos + last_off] == last {
+			rem_cmp := max_work - work_bytes
+			stop := min(last_off, 1 + max(rem_cmp, 0))
+			k := 1
+			for k < stop && haystack[pos + k] == needle[k] {
+				k += 1
+			}
+			work_bytes += k
+			if k == last_off {
+				charge_skip_bytes(budget, work_bytes)
+				return -1 if budget.exceeded else pos
+			}
+			if work_bytes >= max_work {
+				charge_skip_bytes(budget, work_bytes)
+				budget.exceeded = true
+				return -1
+			}
+		} else {
+			work_bytes += 1
+		}
+		i = pos + 1
+		if work_bytes >= max_work && i < limit {
+			charge_skip_bytes(budget, work_bytes)
+			budget.exceeded = true
+			return -1
+		}
+	}
+	charge_skip_bytes(budget, work_bytes)
+	return -1
+}
+
+// The next byte at or after `at` where a match of head `h` can start, or -1 for none (or budget exhaustion).
+skip_head :: #force_inline proc(h: ^Search_Opt, s: string, at: int, budget: ^Step_Budget = nil) -> int {
+	if h.kind == .Exact {
+		k := skip_exact(s[at:], h.exact) if budget == nil else skip_exact_budget(s[at:], h.exact, budget)
+		return at + k if k >= 0 else -1
+	}
+	return next_head_byte(h, s, at) if h.kind == .Map else at
 }
 
 // Computes the starts onig_search tries from `start`: `first` to `last`. `limit` is how far a string or map that the
@@ -225,3 +347,148 @@ end_bounds :: proc(o: ^Search_Opt, s: string, start: int) -> (first, last: int) 
 	}
 	return
 }
+
+// Adds to `set` every byte a match of `n` can start with. `ok` is false when that is not known, and `empty` is true
+// when `n` can match without a byte, so what follows it starts the match too.
+first_bytes :: proc(n: ^Node, set: ^[4]u64) -> (empty: bool, ok: bool) {
+	add_rune :: proc(set: ^[4]u64, r: rune) {
+		if !utf8.valid_rune(r) {
+			return
+		}
+		buf, _ := utf8.encode_rune(r)
+		add_bit(set[:], int(buf[0]))
+		if r >= 0x80 && r < 0xC0 { // a search that starts inside a character reads the byte r itself
+			add_bit(set[:], int(r))
+		}
+	}
+	switch n.kind {
+	case .Empty, .Assert, .Keep:
+		return true, true
+	case .Char:
+		add_rune(set, n.r)
+		if n.fold {
+			for x := fold_next(n.r); x != n.r; x = fold_next(x) {
+				add_rune(set, x)
+			}
+		}
+		return false, true
+	case .Str:
+		add_rune(set, n.r)
+		return false, true
+	case .Any:
+		if n.dotall {
+			return false, false
+		}
+		set[0] |= ~u64(1 << '\n')
+		set[1], set[2], set[3] = max(u64), max(u64), max(u64)
+		return false, true
+	case .Class:
+		set[0] |= n.class.ascii[0] // filled when the class was emitted
+		set[1] |= n.class.ascii[1]
+		if !ascii_only(n.class) || folds_out_of_ascii(n.class) {
+			set[2], set[3] = max(u64), max(u64)
+		}
+		return false, true
+	case .Linebreak:
+		for b in ([]byte{'\n', '\v', '\f', '\r', 0xC2, 0xE2}) {
+			add_bit(set[:], int(b))
+		}
+		return false, true
+	case .Cat:
+		for k in n.kids {
+			empty, ok = first_bytes(k, set)
+			if !ok || !empty {
+				return
+			}
+		}
+		return true, true
+	case .Alt:
+		for k in n.kids {
+			e, o := first_bytes(k, set)
+			if !o {
+				return false, false
+			}
+			empty ||= e
+		}
+		return empty, true
+	case .Group:
+		return first_bytes(n.kids[0], set)
+	case .Repeat:
+		if n.max == 0 {
+			return true, true
+		}
+		empty, ok = first_bytes(n.kids[0], set)
+		return empty || n.min == 0, ok
+	case .Look:
+		if n.look == .Atomic {
+			return first_bytes(n.kids[0], set)
+		}
+		if n.look == .Ahead {
+			if e, o := first_bytes(n.kids[0], set); o && !e {
+				return false, true // the match starts where the look-ahead's does
+			}
+		}
+		return true, true // consumes no bytes, so what follows starts the match
+	case .Backref, .Cond, .Grapheme, .Call, .Absent:
+	}
+	return false, false
+}
+
+// Appends to `out` the literal every match of `n` starts with, capped at `PREFIX_MAXLEN` bytes total.
+// Returns whether `n` is wholly that literal (and fit within the cap).
+literal_prefix :: proc(n: ^Node, out: ^[dynamic]byte) -> bool {
+	if len(out) >= PREFIX_MAXLEN {
+		return false
+	}
+	#partial switch n.kind {
+	case .Char, .Str:
+		if !literal(n) {
+			return false
+		}
+		buf: [4]byte
+		text := literal_text(n, &buf)
+		rem := PREFIX_MAXLEN - len(out)
+		if len(text) > rem {
+			append(out, text[:rem])
+			return false
+		}
+		append(out, text)
+		return true
+	case .Cat:
+		for k in n.kids {
+			if !literal_prefix(k, out) || len(out) >= PREFIX_MAXLEN {
+				return false
+			}
+		}
+		return true
+	case .Group:
+		return literal_prefix(n.kids[0], out)
+	case .Repeat:
+		// A counted literal is searched as the text it spells, bounded so total prefix length never blows up.
+		if n.min == 0 {
+			return false
+		}
+		one: [dynamic]byte
+		defer delete(one)
+		whole := literal_prefix(n.kids[0], &one)
+		if len(one) == 0 {
+			return false
+		}
+		rem := PREFIX_MAXLEN - len(out)
+		if !whole {
+			take := min(len(one), rem)
+			append(out, ..one[:take])
+			return false
+		}
+		reps := min(n.min, rem / len(one))
+		for _ in 0 ..< reps {
+			append(out, ..one[:])
+		}
+		return reps == n.min && n.max == n.min
+	}
+	return false
+}
+
+// The most bytes of a literal prefix kept for exact-prefix prefiltering.
+@(private = "file")
+PREFIX_MAXLEN :: 256

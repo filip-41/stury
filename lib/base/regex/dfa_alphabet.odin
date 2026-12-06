@@ -4,6 +4,7 @@ package regex
 // Atoms, the character sets that the program's tests accept, and the symbols that divide the characters by which atoms
 // accept them.
 
+import "base:intrinsics"
 import "core:slice"
 import "core:unicode/utf8"
 
@@ -298,9 +299,90 @@ build_alphabet :: proc(b: ^Atoms, lines, word_flag, ascii_word, semi_end: bool) 
 @(private = "file")
 alphabet :: proc(b: ^Atoms) -> (ascii: [128]u8, bounds: []rune, symbols: []u8, atom_syms: [][4]u64, syms: int, ok: bool) {
 	n := len(b.atoms)
-	ids := make(map[string]u8)
+	if !charge(b, 128 * n) {
+		return
+	}
+	// An edge holds the character where it falls above ATOM_BITS, and the atom it turns on or off in the low ATOM_BITS.
+	ATOM_BITS :: 11
+	#assert(DFA_MAX_ITEMS <= 1 << ATOM_BITS && utf8.MAX_RUNE < 1 << (32 - ATOM_BITS))
+	if n > 1 << ATOM_BITS {
+		return
+	}
 	atom_syms = make([][4]u64, n)
-	// Bit set of the atoms that accept the characters being given a symbol.
+	edges := make([dynamic]u32)
+	for a, i in b.atoms {
+		if !charge(b, len(a.runs)) {
+			return
+		}
+		for g in a.runs {
+			append(&edges, u32(g[0]) << ATOM_BITS | u32(i))
+			if g[1] < utf8.MAX_RUNE {
+				append(&edges, u32(g[1] + 1) << ATOM_BITS | u32(i))
+			}
+		}
+	}
+	sort_runs(edges[:])
+	runs := make([dynamic]rune)
+	run_syms := make([dynamic]u8)
+	if n <= 64 {
+		// Fast path for <= 64 atoms: u64 bitmask keys avoid per-symbol slice clones and string hashing,
+		// and ctz-scattered ASCII masks avoid an O(128 * n) inner loop.
+		ids := make(map[u64]u8)
+		symbol64 :: proc(b: ^Atoms, ids: ^map[u64]u8, atom_syms: [][4]u64, mask: u64) -> (u8, bool) {
+			if !charge(b, 1) {
+				return 0, false
+			}
+			if s, seen := ids[mask]; seen {
+				return s, true
+			}
+			if len(ids) >= DFA_MAX_SYMBOLS || !charge(b, len(atom_syms)) {
+				return 0, false
+			}
+			s := u8(len(ids))
+			ids[mask] = s
+			for x := mask; x != 0; x &= x - 1 {
+				add_bit(atom_syms[intrinsics.count_trailing_zeros(x)][:], int(s))
+			}
+			return s, true
+		}
+		ascii_masks: [128]u64
+		for &a, i in b.atoms {
+			bit := u64(1) << uint(i)
+			for x := a.ascii[0]; x != 0; x &= x - 1 {
+				ascii_masks[intrinsics.count_trailing_zeros(x)] |= bit
+			}
+			for x := a.ascii[1]; x != 0; x &= x - 1 {
+				ascii_masks[64 + intrinsics.count_trailing_zeros(x)] |= bit
+			}
+		}
+		for r in 0 ..< 128 {
+			if r > 0 && ascii_masks[r] == ascii_masks[r - 1] {
+				if !charge(b, 1) { return }
+				ascii[r] = ascii[r - 1]
+			} else {
+				ascii[r] = symbol64(b, &ids, atom_syms, ascii_masks[r]) or_return
+			}
+		}
+		mask := u64(0)
+		at, k := rune(0x80), 0
+		for {
+			for k < len(edges) && rune(edges[k] >> ATOM_BITS) == at {
+				mask ~= u64(1) << uint(edges[k] & (1 << ATOM_BITS - 1))
+				k += 1
+			}
+			s := symbol64(b, &ids, atom_syms, mask) or_return
+			if len(run_syms) == 0 || run_syms[len(run_syms) - 1] != s {
+				append(&runs, at)
+				append(&run_syms, s)
+			}
+			if k == len(edges) {
+				break
+			}
+			at = rune(edges[k] >> ATOM_BITS)
+		}
+		return ascii, runs[:], run_syms[:], atom_syms, len(ids), true
+	}
+	ids := make(map[string]u8)
 	accepting := make([]u64, max((n + 63) / 64, 1))
 	symbol :: proc(b: ^Atoms, ids: ^map[string]u8, atom_syms: [][4]u64, accepting: []u64) -> (u8, bool) {
 		if !charge(b, len(accepting)) {
@@ -321,9 +403,6 @@ alphabet :: proc(b: ^Atoms) -> (ascii: [128]u8, bounds: []rune, symbols: []u8, a
 		}
 		return s, true
 	}
-	if !charge(b, 128 * n) {
-		return
-	}
 	for r in 0 ..< 128 {
 		slice.zero(accepting)
 		for &a, i in b.atoms {
@@ -333,33 +412,9 @@ alphabet :: proc(b: ^Atoms) -> (ascii: [128]u8, bounds: []rune, symbols: []u8, a
 		}
 		ascii[r] = symbol(b, &ids, atom_syms, accepting) or_return
 	}
-	// Past ASCII an atom's answer changes only where one of its runs begins or ends, so a sweep over those places in
-	// order visits each run of characters that every atom answers alike.
-	// An edge holds the character where it falls above ATOM_BITS, and the atom it turns on or off in the low ATOM_BITS.
-	ATOM_BITS :: 11
-	#assert(DFA_MAX_ITEMS <= 1 << ATOM_BITS && utf8.MAX_RUNE < 1 << (32 - ATOM_BITS))
-	if n > 1 << ATOM_BITS {
-		return
-	}
-	edges := make([dynamic]u32)
-	for a, i in b.atoms {
-		if !charge(b, len(a.runs)) {
-			return
-		}
-		for g in a.runs {
-			append(&edges, u32(g[0]) << ATOM_BITS | u32(i))
-			if g[1] < utf8.MAX_RUNE {
-				append(&edges, u32(g[1] + 1) << ATOM_BITS | u32(i))
-			}
-		}
-	}
-	sort_runs(edges[:])
-	runs := make([dynamic]rune)
-	run_syms := make([dynamic]u8)
 	slice.zero(accepting)
 	at, k := rune(0x80), 0
 	for {
-		// An atom's runs neither overlap nor touch, so each edge turns its atom on or off.
 		for k < len(edges) && rune(edges[k] >> ATOM_BITS) == at {
 			i := edges[k] & (1 << ATOM_BITS - 1)
 			accepting[i >> 6] ~= 1 << (u64(i) & 63)

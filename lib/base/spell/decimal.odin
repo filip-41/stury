@@ -95,6 +95,7 @@ normalize_decimal_text_ex :: proc(s: string, buf: []u8, allocator: runtime.Alloc
 	}
 	need := int(keep_sign) + int(prepend_zero)
 	dots := 0
+	has_exp := false
 	for i in start ..< len(s) {
 		c := s[i]
 		if c == '_' {
@@ -104,10 +105,11 @@ normalize_decimal_text_ex :: proc(s: string, buf: []u8, allocator: runtime.Alloc
 			continue
 		}
 		if c == '.' { dots += 1 }
+		if c == 'e' || c == 'E' { has_exp = true }
 		need += 1
 	}
 	end := len(s)
-	if s[end - 1] == '.' && dots == 1 {
+	if s[end - 1] == '.' && dots == 1 && !has_exp {
 		end -= 1
 		need -= 1
 	}
@@ -441,7 +443,7 @@ digits_order :: proc "contextless" (x, y: Decimal) -> int {
 	for i in 0 ..< min(nx, ny) {
 		if cx, cy := digit_at(x, i), digit_at(y, i); cx != cy { return -1 if cx < cy else 1 }
 	}
-	return sign_of(i128(nx - ny))
+	return -1 if nx < ny else (1 if nx > ny else 0)
 }
 
 @(private = "file")

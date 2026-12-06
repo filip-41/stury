@@ -7,11 +7,10 @@ when ODIN_ENDIAN != .Little {
 	#panic("spell: the digit readers require a little-endian target")
 }
 
-// The end of the run of decimal digits at `p`, with the run's first `room` digits added to `mant`. The digits of a
-// longer run past `room` are passed over, so `mant` is exact only while every digit folded in all fit `u64`.
-// Caller guarantees `p <= end` with `[p, end)` readable and `room >= 0`.
+// The end of the run of decimal digits at `p`, folding all digits into `mant` (exact while total digits folded fit `u64`).
+// Caller guarantees `p <= end` with `[p, end)` readable.
 @(private, require_results)
-digit_fold :: #force_inline proc "contextless" (p, end: [^]u8, mant: ^u64, room: int) -> [^]u8 #no_bounds_check {
+digit_fold :: #force_inline proc "contextless" (p, end: [^]u8, mant: ^u64) -> [^]u8 #no_bounds_check {
 	m := mant^
 	q := p
 	run: {
@@ -32,13 +31,6 @@ digit_fold :: #force_inline proc "contextless" (p, end: [^]u8, mant: ^u64, room:
 		for q < end && q[0] - '0' < 10 {
 			m = m * 10 + u64(q[0] - '0')
 			q = q[1:]
-		}
-	}
-	// The fold above is unbounded, so a run past `room` digits is folded again within it.
-	if intrinsics.ptr_sub(q, p) > room {
-		m = mant^
-		for i in 0 ..< room {
-			m = m * 10 + u64(p[i] - '0')
 		}
 	}
 	mant^ = m

@@ -493,3 +493,99 @@ utf8_valid_fast_every_length_and_offset :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// Checks `utf8_step` directly on valid boundaries, invalid leads, overlongs, surrogates, > U+10FFFF,
+// truncated prefixes, and Unicode Table 3-7 maximal ill-formed subparts.
+@(test)
+utf8_step_every_boundary :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	Case :: struct {
+		bytes: []u8,
+		step:  k.Utf8_Step,
+		adv:   int,
+	}
+	cases := [?]Case{
+		// Valid boundaries (2, 3, 4 bytes) with trailing bytes untouched.
+		{{0xC2, 0x80, 'x'}, .Ok, 2},
+		{{0xDF, 0xBF, 'x'}, .Ok, 2},
+		{{0xE0, 0xA0, 0x80, 'x'}, .Ok, 3},
+		{{0xED, 0x9F, 0xBF, 'x'}, .Ok, 3},
+		{{0xEE, 0x80, 0x80, 'x'}, .Ok, 3},
+		{{0xEF, 0xBF, 0xBF, 'x'}, .Ok, 3},
+		{{0xF0, 0x90, 0x80, 0x80, 'x'}, .Ok, 4},
+		{{0xF4, 0x8F, 0xBF, 0xBF, 'x'}, .Ok, 4},
+		// Invalid single lead/continuation bytes.
+		{{0x80}, .Ill, 1},
+		{{0xBF}, .Ill, 1},
+		{{0xC0, 0x80}, .Ill, 1},
+		{{0xC1, 0xBF}, .Ill, 1},
+		{{0xF5, 0x80, 0x80, 0x80}, .Ill, 1},
+		{{0xFF}, .Ill, 1},
+		// Second-byte range violations (overlong, surrogate, > U+10FFFF) advance by 1 (maximal subpart).
+		{{0xE0, 0x9F, 0x80}, .Ill, 1},
+		{{0xED, 0xA0, 0x80}, .Ill, 1},
+		{{0xF0, 0x8F, 0x80, 0x80}, .Ill, 1},
+		{{0xF4, 0x90, 0x80, 0x80}, .Ill, 1},
+		// Valid prefix followed by non-continuation advances past the valid prefix only.
+		{{0xC2, 'a'}, .Ill, 1},
+		{{0xE1, 0x80, 'a'}, .Ill, 2},
+		{{0xF0, 0x90, 0x80, 'a'}, .Ill, 3},
+		// Truncated valid prefixes return `.Truncated` pointing to `end`.
+		{{0xC2}, .Truncated, 1},
+		{{0xE0}, .Truncated, 1},
+		{{0xE0, 0xA0}, .Truncated, 2},
+		{{0xF0}, .Truncated, 1},
+		{{0xF0, 0x90}, .Truncated, 2},
+		{{0xF0, 0x90, 0x80}, .Truncated, 3},
+		// Truncated invalid second byte is `.Ill`, not `.Truncated`.
+		{{0xE0, 0x80}, .Ill, 1},
+		{{0xED, 0xA0}, .Ill, 1},
+		{{0xF0, 0x80}, .Ill, 1},
+		{{0xF4, 0x90}, .Ill, 1},
+	}
+	for tc in cases {
+		p := raw_data(tc.bytes)
+		q, step := k.utf8_step(p, p[len(tc.bytes):])
+		adv := intrinsics.ptr_sub(q, p)
+		testing.expectf(t, step == tc.step && adv == tc.adv, "% x: got (%v, %d), want (%v, %d)", tc.bytes, step, adv, tc.step, tc.adv)
+	}
+}
+
+when ODIN_ARCH == .amd64 {
+	when T == .V3 {
+		@(test, enable_target_feature = FEATURES)
+		utf8_window32_boundaries :: proc(t: ^testing.T) {
+			testkit.deadline(t)
+			check := proc(t: ^testing.T, buf: ^[32]u8) {
+				v := transmute(#simd[32]u8)buf^
+				got := k.all_zero(k.utf8_window32(T, v))
+				want := utf8.valid_string(string(buf[:]))
+				testing.expectf(t, got == want, "utf8_window32 % x: got %v, want %v", buf^, got, want)
+			}
+			// Valid sequences crossing the 16-byte lane boundary (offsets 14, 15, 16) with trailing zero padding.
+			valid_seqs := [?][]u8{{0xC3, 0xA9}, {0xE2, 0x82, 0xAC}, {0xF0, 0x9F, 0x98, 0x80}}
+			for seq in valid_seqs {
+				for pos in ([?]int{0, 14, 15, 16, 27}) {
+					buf: [32]u8
+					for i in 0 ..< pos {
+						buf[i] = 'a'
+					}
+					copy(buf[pos:], seq)
+					check(t, &buf)
+				}
+			}
+			// Invalid sequences & truncated leads before zero padding.
+			bad_seqs := [?][]u8{{0x80}, {0xC0, 0x80}, {0xED, 0xA0, 0x80}, {0xF4, 0x90, 0x80, 0x80}, {0xE2, 0x82}}
+			for seq in bad_seqs {
+				for pos in ([?]int{0, 14, 15, 16, 28}) {
+					buf: [32]u8
+					for i in 0 ..< pos {
+						buf[i] = 'a'
+					}
+					copy(buf[pos:], seq)
+					check(t, &buf)
+				}
+			}
+		}
+	}
+}

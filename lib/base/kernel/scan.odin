@@ -53,7 +53,7 @@ last_index_byte :: #force_inline proc "contextless" (src: []u8, c: u8) -> int {
 // Returns the index of the first occurrence of `needle` in `haystack`, or -1.
 // Returns 0 when `needle` is empty.
 @(require_results)
-index_bytes :: proc "contextless" (haystack, needle: []u8) -> int #no_bounds_check {
+index_bytes :: proc "contextless" (haystack, needle: []u8) -> int {
 	nlen := len(needle)
 	if nlen == 0 {
 		return 0
@@ -68,8 +68,7 @@ index_bytes :: proc "contextless" (haystack, needle: []u8) -> int #no_bounds_che
 }
 
 // Inner `index_bytes` loop for `2 <= len(needle) <= len(haystack)`.
-// `#no_bounds_check` relies on `nlen >= 2`, `limit = hlen - (nlen - 1) >= 1`, and loop guards keeping
-// `h[i:]` and `h[i + last_off:]` in bounds for every SIMD load and tail check.
+// `#no_bounds_check` relies on `0 <= i < limit <= len(haystack)` for the `NO_SIMD` subslice.
 @(private, require_results)
 index_bytes_loop :: #force_inline proc "contextless" (haystack, needle: []u8, $BULK: bool) -> int #no_bounds_check {
 	nlen := len(needle)
@@ -135,9 +134,8 @@ index_bytes_loop :: #force_inline proc "contextless" (haystack, needle: []u8, $B
 }
 
 // Returns true if the `n` bytes at `a` and `b` are equal (`n >= 0`).
-// `#no_bounds_check` relies on `n - k >= 8` and `k < n` guarding every load.
 @(private = "file", require_results)
-bytes_equal :: #force_inline proc "contextless" (a, b: [^]u8, n: int) -> bool #no_bounds_check {
+bytes_equal :: #force_inline proc "contextless" (a, b: [^]u8, n: int) -> bool {
 	k := 0
 	for ; n - k >= 8; k += 8 {
 		if load8(a[k:]) != load8(b[k:]) {
@@ -275,20 +273,28 @@ skip_ws_tier :: #force_inline proc "contextless" ($T: Tier, p, end: [^]u8) -> [^
 			q = q[1:]
 		}
 		for intrinsics.ptr_sub(end, q) >= 64 {
-			other := ws_other(T, load(q))
-			if !all_zero(transmute(W)other) {
-				when IS_WASM {
-					// Per-register so Wasm folds i8x16.ne into i8x16.bitmask.
-					z := V(0)
-					nz := Block{
-						simd.lanes_ne(other[0], z),
-						simd.lanes_ne(other[1], z),
-						simd.lanes_ne(other[2], z),
-						simd.lanes_ne(other[3], z),
+			when ODIN_ARCH == .arm64 {
+				ws := ws_mask_arm64(load(q))
+				all_ws := simd.bit_and(simd.bit_and(ws[0], ws[1]), simd.bit_and(ws[2], ws[3]))
+				if simd.reduce_min(all_ws) == 0 {
+					return q[intrinsics.count_trailing_zeros(~pack(ws)):]
+				}
+			} else {
+				other := ws_other(T, load(q))
+				if !all_zero(transmute(W)other) {
+					when IS_WASM {
+						// Per-register so Wasm folds i8x16.ne into i8x16.bitmask.
+						z := V(0)
+						nz := Block{
+							simd.lanes_ne(other[0], z),
+							simd.lanes_ne(other[1], z),
+							simd.lanes_ne(other[2], z),
+							simd.lanes_ne(other[3], z),
+						}
+						return q[intrinsics.count_trailing_zeros(pack(nz)):]
+					} else {
+						return q[intrinsics.count_trailing_zeros(pack(transmute(Block)simd.lanes_ne(transmute(W)other, W(0)))):]
 					}
-					return q[intrinsics.count_trailing_zeros(pack(nz)):]
-				} else {
-					return q[intrinsics.count_trailing_zeros(pack(transmute(Block)simd.lanes_ne(transmute(W)other, W(0)))):]
 				}
 			}
 			q = q[64:]
@@ -301,22 +307,38 @@ skip_ws_tier :: #force_inline proc "contextless" ($T: Tier, p, end: [^]u8) -> [^
 }
 
 when !NO_SIMD {
-	@(private = "file", rodata)
-	WS_BY_LOW := V{0 = ' ', 9 = '\t', 10 = '\n', 13 = '\r'}
-
-	// Returns 0 in ASCII whitespace lanes, as each whitespace byte has a unique low nibble.
-	@(private = "file")
-	ws_other :: #force_inline proc "contextless" ($T: Tier, b: Block) -> Block {
-		N :: VECTOR_BYTES[T]
-		U :: #simd[N]u8
-		w := transmute([64 / N]U)b
-		r: [64 / N]U
-		#unroll for i in 0 ..< 64 / N {
-			// On amd64 `pshufb`/`vpshufb` ignores bits 4..6 and zeroes bytes >= 0x80 (none of which are whitespace).
-			index := w[i] if ODIN_ARCH == .amd64 else simd.bit_and(w[i], U(0x0f))
-			r[i] = simd.bit_xor(lookup(T, WS_BY_LOW, index), w[i])
+	when ODIN_ARCH == .arm64 {
+		// 32-byte lookup table indexed by `b - 9`: 0xFF at '\t' (0), '\n' (1), '\r' (4), and ' ' (23 = 16 + 7).
+		@(private = "file")
+		ws_mask_arm64 :: #force_inline proc "contextless" (b: Block) -> Block {
+			WS_LO :: V{0 = 0xFF, 1 = 0xFF, 4 = 0xFF}
+			WS_HI :: V{7 = 0xFF}
+			nine := V(9)
+			return {
+				lookup32(WS_LO, WS_HI, b[0] - nine),
+				lookup32(WS_LO, WS_HI, b[1] - nine),
+				lookup32(WS_LO, WS_HI, b[2] - nine),
+				lookup32(WS_LO, WS_HI, b[3] - nine),
+			}
 		}
-		return transmute(Block)r
+	} else {
+		@(private = "file", rodata)
+		WS_BY_LOW := V{0 = ' ', 9 = '\t', 10 = '\n', 13 = '\r'}
+
+		// Returns 0 in ASCII whitespace lanes, as each whitespace byte has a unique low nibble.
+		@(private = "file")
+		ws_other :: #force_inline proc "contextless" ($T: Tier, b: Block) -> Block {
+			N :: VECTOR_BYTES[T]
+			U :: #simd[N]u8
+			w := transmute([64 / N]U)b
+			r: [64 / N]U
+			#unroll for i in 0 ..< 64 / N {
+				// On amd64 `pshufb`/`vpshufb` ignores bits 4..6 and zeroes bytes >= 0x80 (none of which are whitespace).
+				index := w[i] if ODIN_ARCH == .amd64 else simd.bit_and(w[i], U(0x0f))
+				r[i] = simd.bit_xor(lookup(T, WS_BY_LOW, index), w[i])
+			}
+			return transmute(Block)r
+		}
 	}
 }
 
@@ -337,8 +359,10 @@ scan_op :: #force_inline proc "contextless" ($T: Tier, src: []u8, c: u8, $OP: Sc
 		return count_lanes(T, src, false, c)
 	} else when OP == .Continuations {
 		return count_lanes(T, src, true, 0)
-	} else {
+	} else when OP == .Utf8 {
 		return int(utf8_blocks(T, src))
+	} else {
+		#panic("unhandled Scan_Op")
 	}
 }
 

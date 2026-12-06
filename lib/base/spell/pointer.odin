@@ -27,43 +27,39 @@ pointer_split :: proc(ptr: string, allocator: runtime.Allocator) -> (p: Pointer,
 	if ptr[0] != '/' {
 		return {}, .Missing_Slash
 	}
-	count, store_len := 0, 0
+	count, store_len, tok_start := 0, 0, 1
+	tok_escaped := false
 	for i := 0; i < len(ptr); i += 1 {
 		switch ptr[i] {
 		case '/':
+			if tok_escaped { store_len += i - tok_start; tok_escaped = false }
 			count += 1
+			tok_start = i + 1
 		case '~':
-			if i + 1 >= len(ptr) || (ptr[i + 1] != '0' && ptr[i + 1] != '1') {
-				return {}, .Bad_Escape
-			}
+			if i + 1 >= len(ptr) || (ptr[i + 1] != '0' && ptr[i + 1] != '1') { return {}, .Bad_Escape }
+			tok_escaped = true
 			i += 1
 			store_len -= 1
 		}
 	}
-	for at := 1; at < len(ptr); {
-		raw := pointer_raw_token(ptr, at)
-		if token_escaped(raw) {
-			store_len += len(raw)
-		}
-		at += len(raw) + 1
-	}
-	if allocator.procedure == nil {
-		return {}, .Out_Of_Memory
-	}
+	if tok_escaped { store_len += len(ptr) - tok_start }
+	if allocator.procedure == nil { return {}, .Out_Of_Memory }
 	tokens, terr := make([]string, count, allocator)
-	if terr != nil || len(tokens) < count {
-		return {}, .Out_Of_Memory
-	}
-	store, serr := make([]u8, store_len, allocator)
-	if serr != nil || len(store) < store_len {
-		delete(tokens, allocator)
-		return {}, .Out_Of_Memory
+	if terr != nil || len(tokens) < count { return {}, .Out_Of_Memory }
+	store: []u8
+	if store_len > 0 {
+		serr: runtime.Allocator_Error
+		store, serr = make([]u8, store_len, allocator)
+		if serr != nil || len(store) < store_len {
+			delete(tokens, allocator)
+			return {}, .Out_Of_Memory
+		}
 	}
 	used, at := 0, 1
 	for t in 0 ..< count {
 		raw := pointer_raw_token(ptr, at)
 		at += len(raw) + 1
-		if token_escaped(raw) {
+		if store_len > 0 && token_escaped(raw) {
 			n := token_unescape(store[used:], raw)
 			raw = string(store[used:][:n])
 			used += n
@@ -92,6 +88,7 @@ token_escaped_len :: proc "contextless" (token: string) -> int {
 
 // Writes `token` as a pointer token into `buf`, which holds at least `token_escaped_len(token)` bytes, and returns the
 // bytes written.
+@(require_results)
 token_escape :: proc "contextless" (buf: []u8, token: string) -> (w: int) {
 	plain := 0
 	for plain < len(token) && token[plain] != '~' && token[plain] != '/' {
@@ -114,9 +111,9 @@ token_escape :: proc "contextless" (buf: []u8, token: string) -> (w: int) {
 	return
 }
 
-// Writes the token pointer token `raw` names into `buf`, which holds at least `len(raw)` bytes, and returns the bytes
-// written. Every `~` in `raw` is followed by `0` or `1`, as `pointer_split` checks.
-@(private)
+// Writes the unescaped pointer token `raw` into `buf` (which holds at least `len(raw) - escapes` bytes) and returns
+// the bytes written. Every `~` in `raw` is followed by `0` or `1`, as `pointer_split` checks.
+@(private = "file")
 token_unescape :: proc "contextless" (buf: []u8, raw: string) -> (w: int) {
 	for j := 0; j < len(raw); j += 1 {
 		if raw[j] == '~' {
@@ -156,7 +153,7 @@ array_index :: proc "contextless" (token: string) -> (index: int, append_end: bo
 	return index, false, true
 }
 
-@(private, require_results)
+@(private = "file", require_results)
 pointer_raw_token :: proc "contextless" (ptr: string, at: int) -> string {
 	end := at
 	for end < len(ptr) && ptr[end] != '/' {
@@ -165,7 +162,7 @@ pointer_raw_token :: proc "contextless" (ptr: string, at: int) -> string {
 	return ptr[at:end]
 }
 
-@(private, require_results)
+@(private = "file", require_results)
 token_escaped :: proc "contextless" (raw: string) -> bool {
 	for c in transmute([]u8)raw {
 		if c == '~' {

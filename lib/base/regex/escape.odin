@@ -34,6 +34,9 @@ parse_escape :: proc(p: ^Parser) -> ^Node {
 		return new_node(.Grapheme)
 	case 'N', 'O':
 		n := new_node(.Any)
+		if n == nil {
+			return fail(p, MEMORY_ERROR)
+		}
 		n.dotall = c == 'O'
 		return n
 	case 'p', 'P':
@@ -52,13 +55,20 @@ parse_escape :: proc(p: ^Parser) -> ^Node {
 		}
 	case 'Q':
 		cat := new_node(.Cat)
+		if cat == nil {
+			return fail(p, MEMORY_ERROR)
+		}
 		end := strings.index(p.src[p.i:], `\E`)
 		lit := p.src[p.i:] if end < 0 else p.src[p.i:][:end]
 		for r in lit {
 			if gate_failed(context.allocator) {
 				return fail(p, MEMORY_ERROR)
 			}
-			append(&cat.kids, char_node(p, r))
+			ch := char_node(p, r)
+			if ch == nil {
+				return nil
+			}
+			append(&cat.kids, ch)
 		}
 		p.i += len(lit) if end < 0 else end + 2
 		return cat
@@ -71,6 +81,9 @@ parse_escape :: proc(p: ^Parser) -> ^Node {
 				return fail(p, "too big backref number")
 			}
 			n := new_node(.Backref)
+			if n == nil {
+				return fail(p, MEMORY_ERROR)
+			}
 			n.fold = p.flags.fold
 			append(&n.refs, num)
 			add_ref(p, n)
@@ -103,6 +116,9 @@ ecma_escape :: proc(p: ^Parser, c: byte) -> ^Node {
 	case 'k', '1' ..= '9':
 		// `resolve_refs` checks at the end that the reference names a group, before or after it.
 		n := new_node(.Backref)
+		if n == nil {
+			return fail(p, MEMORY_ERROR)
+		}
 		if c != 'k' {
 			p.i -= 1
 			num, _ := number(p.src, &p.i, MAX_CAPTURES + 1)
@@ -307,12 +323,16 @@ escape_unit :: proc(p: ^Parser) -> (r: rune, is_byte: bool, ok: bool) {
 @(private = "file")
 prop_node :: proc(it: Prop_Item) -> ^Node {
 	n := new_node(.Class)
-	n.class = new(Class)
+	cls := new(Class)
+	if n == nil || cls == nil {
+		return nil
+	}
+	n.class = cls
 	if it.table == TABLE_WORD {
-		append(&n.class.props, it)
+		append(&cls.props, it)
 	} else {
-		append(&n.class.props, Prop_Item{table = it.table})
-		n.class.negated = it.neg
+		append(&cls.props, Prop_Item{table = it.table})
+		cls.negated = it.neg
 	}
 	return n
 }

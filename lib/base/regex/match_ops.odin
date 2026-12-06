@@ -5,10 +5,35 @@ package regex
 // zero-width assertions, backreferences, and \R linebreaks.
 
 import "core:strings"
+import "core:unicode/utf8"
 import "stury:lib/base/spell"
 
 @(private = "file")
+MAX_STACK :: 1 << 23 when size_of(int) == 8 else 1 << 21 // entries (24 B on 64-bit, 16 B on 32-bit)
+@(private = "file")
 MAX_CALL_NEST :: 20 // Oniguruma's subexp_call_nest_counter limit as jq builds it, a group in place counted
+
+grow_stack :: #force_no_inline proc(m: ^Matcher, $SET: bool) -> bool {
+	limit := MAX_STACK
+	when SET {
+		if 2 * (len(m.stack) * size_of(Entry) + len(m.log) * size_of(u32)) >= m.room {
+			m.err = MEMORY_OUT
+			return false
+		}
+		limit = max(m.room / (2 * size_of(Entry)), 1)
+	} else {
+		if len(m.stack) >= MAX_STACK {
+			m.err = {.Memory, "match-stack limit over"}
+			return false
+		}
+	}
+	next_cap := min(max(cap(m.stack) * 2, 8), limit)
+	if err := non_zero_reserve(m.stack, max(next_cap, len(m.stack) + 1)); err != nil {
+		m.err = MEMORY_OUT
+		return false
+	}
+	return true
+}
 
 unset_slots :: proc(m: ^Matcher, lo, hi: i32, $SET: bool) -> bool {
 	for k in lo ..< hi {
@@ -172,6 +197,57 @@ backref :: proc(m: ^Matcher, ref, flag: i32, pos: int) -> int {
 		}
 	}
 	return -1
+}
+
+// Returns the character at `pos` and its width. A byte below 0xC0 is read as the code point of its value, as Oniguruma
+// reads a continuation byte where jq's global search starts inside a character.
+decode :: #force_inline proc(s: string, pos: int) -> (rune, int) {
+	if s[pos] < 0xC0 {
+		return rune(s[pos]), 1
+	}
+	return utf8.decode_rune_in_string(s[pos:])
+}
+
+// Returns the position after what the Str, Any, Any_All, Class or Char_Fold instruction `ins` matches at `pos`, or -1.
+step :: #force_inline proc(re: ^Regex, ins: Inst, s: string, pos: int) -> int {
+	if pos >= len(s) {
+		return -1
+	}
+	#partial switch ins.op {
+	case .Str:
+		lit := re.bytes[ins.a:][:ins.b]
+		return pos + len(lit) if strings.has_prefix(s[pos:], lit) else -1
+	case .Any, .Any_All:
+		if ins.op == .Any && s[pos] == '\n' {
+			return -1
+		}
+		_, w := decode(s, pos)
+		return pos + w
+	case .Class:
+		cls := re.classes[ins.a]
+		if c := s[pos]; c < 0x80 {
+			return pos + 1 if has_bit(cls.ascii[:], int(c)) else -1
+		}
+		r, w := decode(s, pos)
+		if w == 1 && !word_type(cls) {
+			// A lone continuation byte, after an empty match: Oniguruma's bracket classes match it only negated.
+			return pos + 1 if cls.negated else -1
+		}
+		return pos + w if class_match_slow(cls, r) else -1
+	case .Char_Fold:
+		r, w := decode(s, pos)
+		return pos + w if fold(r) == rune(ins.a) else -1
+	}
+	return -1
+}
+
+// Non-ASCII character-class step, kept out of line from the tight ASCII `.Rep` loop.
+step_class_non_ascii :: #force_no_inline proc(cls: ^Class, s: string, pos: int) -> int {
+	r, w := decode(s, pos)
+	if w == 1 && !word_type(cls) {
+		return pos + 1 if cls.negated else -1
+	}
+	return pos + w if class_match_slow(cls, r) else -1
 }
 
 // \R: "\r\n", or one of "\n" "\v" "\f" "\r" U+0085 U+2028 U+2029.

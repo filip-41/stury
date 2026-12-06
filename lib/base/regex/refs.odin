@@ -84,6 +84,10 @@ resolve_calls :: proc(p: ^Parser) {
 		}
 		if g == 0 && p.groups[0] == nil {
 			p.groups[0] = new_node(.Group)
+			if p.groups[0] == nil {
+				fail(p, MEMORY_ERROR)
+				return
+			}
 		}
 		n.target = p.groups[g]
 	}
@@ -98,6 +102,9 @@ parse_backref_name :: proc(p: ^Parser) -> ^Node {
 		return nil
 	}
 	n := new_node(.Backref)
+	if n == nil {
+		return fail(p, MEMORY_ERROR)
+	}
 	n.fold = p.flags.fold
 	switch name[0] {
 	case '+':
@@ -153,6 +160,9 @@ parse_call :: proc(p: ^Parser, close: rune) -> ^Node {
 		return fail(p, "invalid group name <>") // `(?1x)`, a number of (?n) that runs on, as Oniguruma words it
 	}
 	n := new_node(.Call)
+	if n == nil {
+		return fail(p, MEMORY_ERROR)
+	}
 	n.name, n.group = name, -1
 	append(&p.calls, n)
 	if !numeric {

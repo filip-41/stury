@@ -624,3 +624,32 @@ test_deep_call_and_lookbehind_chains :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// Direct coverage for Oniguruma callouts, \X grapheme clusters, (?~...) absent operators, and Flags.{longest,not_empty}.
+@(test)
+test_callouts_graphemes_absent_and_search_flags :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Callouts: FAIL, MISMATCH, SKIP, COUNT/MAX/CMP, ERROR.
+	testing.expect_value(t, search(`a(*FAIL)|ab`, "ab", false, {}).hi, 2)
+	testing.expect_value(t, search(`a(*MISMATCH)|ab`, "ab", false, {}).lo, -1)
+	testing.expect_value(t, search(`ab(*SKIP)x|b`, "ab b", false, {}).lo, 3)
+	testing.expect_value(t, search(`(?:a(*MAX{2}))+`, "aaaa", false, {}).hi, 2)
+	testing.expect_value(t, search(`(?:a(*COUNT[c]))+(*CMP{c,==,3})`, "aaa", false, {}).hi, 3)
+	testing.expect_value(t, search(`(?:a(*COUNT[c]))+(*CMP{c,==,3})`, "aa", false, {}).lo, -1)
+	err_res := search(`a(*ERROR{-3})`, "a", false, {})
+	testing.expect_value(t, err_res.kind, regex.Error_Kind.Callout)
+
+	// Grapheme clusters (\X): CRLF, combining mark, Hangul jamo, regional indicator pair, ZWJ emoji.
+	for text in ([?]string{"\r\n", "e\u0301", "\u1100\u1161\u11A8", "\U0001F1FA\U0001F1F8", "\U0001F469\u200D\U0001F680"}) {
+		g := search(`^\X$`, text, false, {})
+		testing.expectf(t, g.err == "" && g.lo == 0 && g.hi == len(text), "grapheme %q: %v", text, g)
+	}
+
+	// Absent operators: repeater `(?~...)` and expression `(?~|absent|exp)`.
+	testing.expect_value(t, search(`/\*(?~\*/)\*/`, "/*a*/ /*b*/", false, {}).hi, 5)
+	testing.expect_value(t, search(`(?~|ab|[a-z]+)`, "xxabyy", false, {}).hi, 2)
+
+	// Search flags: longest and not_empty.
+	testing.expect_value(t, search(`a|ab`, "ab", false, {longest = true}).hi, 2)
+	testing.expect_value(t, search(`a*`, "ba", false, {not_empty = true}).lo, 1)
+}
