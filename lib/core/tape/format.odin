@@ -298,7 +298,8 @@ Fan_Each :: struct {
 // claiming the next index while any is left. The calls share the work through `arg`. Specializing on `$task` gives each
 // workload a distinct trampoline address so `host.Pool` tracks per-task adaptive widths independently.
 fan_each :: proc(runner: ^Runner, count: int, $task: proc(arg: rawptr, k: int), arg: rawptr) {
-	if count <= 1 || runner == nil || runner.threads <= 0 || runner.start == nil || runner.finish == nil {
+	threads := intrinsics.atomic_load_explicit(&runner.threads, .Relaxed) if runner != nil else 0
+	if count <= 1 || threads <= 0 || runner.start == nil || runner.finish == nil {
 		for k in 0 ..< count {
 			task(arg, k)
 		}
@@ -315,7 +316,7 @@ fan_each :: proc(runner: ^Runner, count: int, $task: proc(arg: rawptr, k: int), 
 			task(e.arg, int(k))
 		}
 	}
-	runner.start(runner.data, min(runner.threads, count - 1), run, &each)
+	runner.start(runner.data, min(threads, count - 1), run, &each)
 	run(&each)
 	runner.finish(runner.data)
 }
@@ -323,11 +324,12 @@ fan_each :: proc(runner: ^Runner, count: int, $task: proc(arg: rawptr, k: int), 
 // Runs `task(arg)` on the calling thread and on the threads of `runner`, and returns once every call has. The calls
 // share the work through `arg`, as only the caller's call is certain to run.
 fan :: proc(runner: ^Runner, task: proc(arg: rawptr), arg: rawptr) {
-	if runner == nil || runner.threads <= 0 || runner.start == nil || runner.finish == nil {
+	threads := intrinsics.atomic_load_explicit(&runner.threads, .Relaxed) if runner != nil else 0
+	if threads <= 0 || runner.start == nil || runner.finish == nil {
 		task(arg)
 		return
 	}
-	runner.start(runner.data, runner.threads, task, arg)
+	runner.start(runner.data, threads, task, arg)
 	task(arg)
 	runner.finish(runner.data)
 }

@@ -139,9 +139,10 @@ run :: proc(p: ^Parser, scratch: ^Parse_Scratch) {
 		clear(&sc.locs)
 	}
 	states, sems, locs := &sc.states, &sc.sems, &sc.locs
-	append(states, 0)
-	append(sems, Sem{})
-	append(locs, Loc{})
+	if !push_step(states, sems, locs, 0, Sem{}, Loc{}) {
+		report(p, {}, "memory exhausted")
+		return
+	}
 	tok: Sym
 	tok_sem: Sem
 	tok_loc: Loc
@@ -165,16 +166,20 @@ run :: proc(p: ^Parser, scratch: ^Parse_Scratch) {
 			if n >= 0 && n <= LAST && int(CHECK[n]) == int(tok) {
 				if t := int(TABLE[n]); t > 0 {
 					recovering, have = max(recovering - 1, 0), false
-					append(states, t)
-					append(sems, tok_sem)
-					append(locs, tok_loc)
+					if !push_step(states, sems, locs, t, tok_sem, tok_loc) {
+						report(p, tok_loc, "memory exhausted")
+						return
+					}
 					continue
 				}
 				rule = 0 if TABLE[n] == TABLE_NINF else -int(TABLE[n])
 			}
 		}
 		if rule != 0 {
-			reduce(p, rule, states, sems, locs)
+			if !reduce(p, rule, states, sems, locs) {
+				report(p, tok_loc, "memory exhausted")
+				return
+			}
 			continue
 		}
 		if recovering == 0 {
@@ -198,10 +203,25 @@ run :: proc(p: ^Parser, scratch: ^Parse_Scratch) {
 		if target == 0 {
 			return
 		}
-		append(states, target)
-		append(sems, Sem{})
-		append(locs, Loc{from.start, tok_loc.end})
+		if !push_step(states, sems, locs, target, Sem{}, Loc{from.start, tok_loc.end}) {
+			report(p, tok_loc, "memory exhausted")
+			return
+		}
 	}
+}
+
+@(private = "file")
+push_step :: #force_inline proc(states: ^[dynamic]int, sems: ^[dynamic]Sem, locs: ^[dynamic]Loc, st: int, sem: Sem, loc: Loc) -> bool {
+	if _, e1 := append(states, st); e1 != nil {
+		return false
+	}
+	if _, e2 := append(sems, sem); e2 != nil {
+		return false
+	}
+	if _, e3 := append(locs, loc); e3 != nil {
+		return false
+	}
+	return true
 }
 
 @(private = "file")
@@ -258,7 +278,7 @@ report :: proc(p: ^Parser, loc: Loc, msg: string) {
 }
 
 @(private = "file")
-reduce :: proc(p: ^Parser, rule: int, states: ^[dynamic]int, sems: ^[dynamic]Sem, locs: ^[dynamic]Loc) {
+reduce :: proc(p: ^Parser, rule: int, states: ^[dynamic]int, sems: ^[dynamic]Sem, locs: ^[dynamic]Loc) -> bool {
 	n, top := int(RULE_LEN[rule]), len(states) - 1
 	at := Loc{locs[top - n + 1].start, locs[top].end} if n > 0 else Loc{locs[top].end, locs[top].end}
 	r := act(p, rule, sems^[top - n:], locs^[top - n:], at)
@@ -267,7 +287,6 @@ reduce :: proc(p: ^Parser, rule: int, states: ^[dynamic]int, sems: ^[dynamic]Sem
 	resize(locs, len(locs) - n)
 	lhs, s := int(RULE_LHS[rule]), states[len(states) - 1]
 	i := int(PGOTO[lhs]) + s
-	append(states, int(TABLE[i]) if i >= 0 && i <= LAST && int(CHECK[i]) == s else int(DEFGOTO[lhs]))
-	append(sems, r)
-	append(locs, at)
+	next := int(TABLE[i]) if i >= 0 && i <= LAST && int(CHECK[i]) == s else int(DEFGOTO[lhs])
+	return push_step(states, sems, locs, next, r, at)
 }

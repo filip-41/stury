@@ -194,12 +194,23 @@ read_stream_and_token_edge_fixes :: proc(t: ^testing.T) {
 	_, neg_ok := tape.node_text_read(&neg_fmt, []u8{'x'}, neg_tok, context.allocator)
 	testing.expect(t, !neg_ok)
 
-	// base64_encode_group masks unused tail bytes for k == 1 and k == 2.
-	b64_dst: [4]u8
-	got1 := string(tape.base64_encode_group({0x41, 0xFF, 0xFF}, 1, b64_dst[:]))
-	testing.expect_value(t, got1, "QQ==")
-	got2 := string(tape.base64_encode_group({0x41, 0x42, 0xFF}, 2, b64_dst[:]))
-	testing.expect_value(t, got2, "QUI=")
+	// node_text / text_room handle synthetic documents with `format == nil` without nil-deref.
+	nil_src := []u8{'4', '2'}
+	nil_nodes := [2]tape.Node{
+		{lo = 0, n = 2, kind = .Number, role = .Value},
+		{lo = 0, n = 2, kind = .Number, role = .Key},
+	}
+	nil_doc := tape.Document{src = nil_src, nodes = nil_nodes[:]}
+	s_nil, ok_nil := tape.node_text(&nil_doc, tape.Node_Index(0), nil)
+	testing.expect(t, ok_nil && s_nil == "42")
+	testing.expect_value(t, tape.text_room(&nil_doc, nil_nodes[0]), 0)
+	_, ok_nkey := tape.node_text(&nil_doc, tape.Node_Index(1), nil)
+	testing.expect(t, !ok_nkey)
+	testing.expect_value(t, tape.text_room(&nil_doc, nil_nodes[1]), -1)
+	nil_esc := tape.Node{lo = 0, n = 2, kind = .String, role = .Value, spelling = tape.SPELLING_DECODE}
+	_, ok_esc := tape.node_text(&nil_doc, nil_esc, nil)
+	testing.expect(t, !ok_esc)
+	testing.expect_value(t, tape.text_room(&nil_doc, nil_esc), -1)
 
 	// stream_same_text ignores empty chunks (leading, middle, and trailing).
 	Chunk_Reader :: struct {

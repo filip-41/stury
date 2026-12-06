@@ -4,14 +4,7 @@ import "base:intrinsics"
 import "stury:lib/base/spell"
 
 // Shared streaming piece-by-piece text helpers for binary formats (CBOR, MessagePack):
-// base64 encoding of byte-string keys, tolerated UTF-8 replacement, buffer decode, comparison, and hashing.
-
-// Encodes `k` bytes (`1 <= k <= 3`) from `group` into 4 base64 bytes in `dst` and returns `dst[:4]`.
-base64_encode_group :: #force_inline proc "contextless" (group: [3]u8, k: int, dst: []u8) -> []u8 #no_bounds_check {
-	g := group
-	spell.base64_encode_tail(raw_data(dst), &g[0], k)
-	return dst[:4]
-}
+// tolerated UTF-8 replacement, buffer decode, comparison, and hashing.
 
 // Returns the next well-formed UTF-8 slice from `src[pos^:end]`, or U+FFFD in `scratch[:3]` for a maximal ill-formed
 // subpart, advancing `pos^` past the bytes consumed. Caller guarantees `pos^ < end` and `len(scratch) >= 3`.

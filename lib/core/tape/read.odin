@@ -26,13 +26,16 @@ text_of :: #force_inline proc "contextless" (f: ^Format, src: []u8, t: Node, buf
 	if !needs_decode(f, t) {
 		return string(src[t.lo:][:t.n]), true
 	}
+	if f == nil || f.decode == nil {
+		return "", false
+	}
 	return f.decode(src, t, buf, ext)
 }
 
 // Whether the text of scalar token `t` of a text of format `f` is a decode of its bytes rather than the bytes.
 @(private = "file")
 needs_decode :: #force_inline proc "contextless" (f: ^Format, t: Token) -> bool {
-	return text_decodes(t) || t.kind == .Number && .Binary in f.caps
+	return text_decodes(t) || t.kind == .Number && f != nil && .Binary in f.caps
 }
 
 // `node_text_of` for node `at` of `doc`, false for `NO_NODE` or an out-of-range index.
@@ -366,6 +369,9 @@ room_of :: #force_inline proc "contextless" (f: ^Format, src: []u8, t: Node, ext
 	if t.kind > .Plain || !needs_decode(f, t) {
 		return 0
 	}
+	if f == nil || f.room == nil {
+		return -1
+	}
 	return f.room(src, t, ext)
 }
 
@@ -381,6 +387,9 @@ text_room_in :: #force_inline proc "contextless" (doc: ^Document, at: Node_Index
 text_room_token :: #force_inline proc "contextless" (doc: ^Document, t: Token) -> int {
 	if t.kind > .Plain || !needs_decode(doc.format, t) {
 		return 0
+	}
+	if doc.format == nil || doc.format.room == nil {
+		return -1
 	}
 	src, at := node_src(doc, t)
 	return doc.format.room(src, at, format_ext(doc))

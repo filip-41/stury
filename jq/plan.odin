@@ -429,18 +429,27 @@ need_hash :: proc "contextless" (n: Need) -> u64 {
 @(private)
 need_prepend :: proc(a: ^Analyzer, step: tape.Step, child: Need, min_grain := tape.Grain.Exists) -> Need {
 	if child.whole || len(child.paths) == 0 {
-		steps := make([]tape.Step, 1, a.scratch)
+		steps, e1 := make([]tape.Step, 1, a.scratch)
+		ps, e2 := make([]query.Demand_Path, 1, a.scratch)
+		if e1 != nil || len(steps) == 0 || e2 != nil || len(ps) == 0 {
+			return whole_need(.Analysis_Cap, child.facts)
+		}
 		steps[0] = step
-		ps := make([]query.Demand_Path, 1, a.scratch)
 		ps[0] = {steps = steps, grain = .Whole if child.whole else min_grain}
 		return {facts = child.facts, paths = ps}
 	}
-	ps := make([]query.Demand_Path, len(child.paths), a.scratch)
+	ps, ep := make([]query.Demand_Path, len(child.paths), a.scratch)
+	if ep != nil || len(ps) < len(child.paths) {
+		return whole_need(.Analysis_Cap, child.facts)
+	}
 	for p, i in child.paths {
 		if len(p.steps) + 1 > MAX_ANALYSIS_DEPTH {
 			return whole_need(.Analysis_Cap, child.facts)
 		}
-		steps := make([]tape.Step, len(p.steps) + 1, a.scratch)
+		steps, es := make([]tape.Step, len(p.steps) + 1, a.scratch)
+		if es != nil || len(steps) < len(p.steps) + 1 {
+			return whole_need(.Analysis_Cap, child.facts)
+		}
 		steps[0] = step
 		copy(steps[1:], p.steps)
 		ps[i] = {steps = steps, grain = p.grain, limit = p.limit}

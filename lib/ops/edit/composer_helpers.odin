@@ -1,6 +1,7 @@
 package edit
 
 import "base:runtime"
+import "core:mem"
 import "core:slice"
 import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
@@ -328,6 +329,9 @@ run_text_commit :: proc(ov: ^Overlay, tc: ^Text_Composer, opts: Options, allocat
 		return {}, refuse(.Root_Shape, tc.root_msg, tape.ROOT)
 	}
 
+	if allocator.procedure == nil || allocator.procedure == mem.nil_allocator_proc {
+		return {}, .Out_Of_Memory
+	}
 	block_size := tc.scratch_block_size if tc.scratch_block_size > 0 else 4096
 	arena := runtime.Arena{backing_allocator = allocator, minimum_block_size = block_size}
 	defer runtime.arena_destroy(&arena)
