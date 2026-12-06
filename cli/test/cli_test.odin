@@ -383,7 +383,7 @@ jsonpath_queries_and_options :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(r.stdout, "$['items'][0]") && strings.contains(r.stdout, ":2:13: "), r.stdout)
 	}
 	{
-		r3 := invoke_str({"--path", "$["}, `{}`); defer run_out_destroy(&r3); testing.expect_value(t, r3.code, 3)
+		r3 := invoke_str({"--jsonpath", "$["}, `{}`); defer run_out_destroy(&r3); testing.expect_value(t, r3.code, 3)
 		r4 := invoke_str({"--jsonpath", "-e", "$.missing"}, `{}`); defer run_out_destroy(&r4); testing.expect_value(t, r4.code, 4)
 		r1 := invoke_str({"--jsonpath", "-e", "$.f"}, `{"f":false}`); defer run_out_destroy(&r1); testing.expect_value(t, r1.code, 1)
 	}
@@ -1472,11 +1472,9 @@ cli_multi_format_table_markdown_ddl_and_yaml_flags :: proc(t: ^testing.T) {
 			{"fmt", "--from", "yaml", "--yaml-schema=bogus"},
 			{"fmt", "--from", "json", "--yaml-schema=failsafe"},
 			{"fmt", "--from", "json", "--merge-keys"},
-			{"fmt", "--from", "json", "--alias-limit", "100"},
 			{"fmt", "--yaml-schema=json"},
 			{"-n", "--yaml-schema=failsafe", "."},
 			{"-n", "--merge-keys", "."},
-			{"-n", "--alias-limit", "100", "."},
 			{"check", "--redact", "/a~2"},
 			{"check", "--redact", "/a~"},
 		}
@@ -1935,7 +1933,6 @@ cli_flag_validation_yaml_output_and_help_parity :: proc(t: ^testing.T) {
 			{"infer", "--ranges"},
 			{"sample", "--comments"},
 			{"odin", "--package"},
-			{"gen", "--package"},
 			{"check", "--redact"},
 			{"diff", "--compat"},
 		}) {
@@ -1966,8 +1963,8 @@ cli_yaml_1_1_mode :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(r.stdout, `"day":"2024-01-15"`), r.stdout)
 		testing.expect(t, strings.contains(r.stdout, `"invalid_day":"2024-02-30"`), r.stdout)
 
-		// Alias `yaml1.1` produces identical result in query mode.
-		rq := invoke_str({"--from", "yaml", "--yaml-schema=yaml1.1", "-c", ".play | {become, mode, port}"}, ansible); defer run_out_destroy(&rq)
+		// Query mode under `--yaml-schema=1.1`.
+		rq := invoke_str({"--from", "yaml", "--yaml-schema=1.1", "-c", ".play | {become, mode, port}"}, ansible); defer run_out_destroy(&rq)
 		testing.expectf(t, rq.code == 0, "stderr=%q", rq.stderr)
 		testing.expect_value(t, rq.stdout, "{\"become\":true,\"mode\":420,\"port\":\"80:80\"}\n")
 	}
@@ -2018,13 +2015,13 @@ cli_yaml_1_1_mode :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(rchk.stdout, `"ok":true`) && strings.contains(rchk.stdout, `"tag":"on"`), rchk.stdout)
 	}
 
-	// 6. `--yaml-schema 1.1` key resolution (`on: push` vs `"on": push`), `--alias-limit`, and usage error on non-YAML input.
+	// 6. `--yaml-schema 1.1` key resolution (`on: push` vs `"on": push`), `--expansion-limit`, and usage error on non-YAML input.
 	{
 		rk := invoke_str({"fmt", "--from", "yaml", "--yaml-schema", "1.1", "--to", "json", "-c"}, "on: push\n\"on\": literal\n"); defer run_out_destroy(&rk)
 		testing.expectf(t, rk.code == 0, "stderr=%q", rk.stderr)
 		testing.expect_value(t, rk.stdout, "{\"true\":\"push\",\"on\":\"literal\"}\n")
 
-		rl := invoke_str({"fmt", "--from", "yaml", "--yaml-schema", "1.1", "--alias-limit", "32", "--to", "json"}, "a: &a [1, 2, 3, 4]\nb: &b [*a, *a, *a, *a]\nc: [*b, *b, *b, *b]\n"); defer run_out_destroy(&rl)
+		rl := invoke_str({"fmt", "--from", "yaml", "--yaml-schema", "1.1", "--expansion-limit", "32", "--to", "json"}, "a: &a [1, 2, 3, 4]\nb: &b [*a, *a, *a, *a]\nc: [*b, *b, *b, *b]\n"); defer run_out_destroy(&rl)
 		testing.expect_value(t, rl.code, 5)
 
 		rbad := invoke_str({"fmt", "--from", "json", "--yaml-schema", "1.1"}, `{"a":1}`); defer run_out_destroy(&rbad)
@@ -2098,4 +2095,160 @@ cli_each_parallel_deferred_errors_reused_cleanly :: proc(t: ^testing.T) {
 	r := invoke({"--each", "--threads", "2", "-c", ".v.x", f1, f2}); defer run_out_destroy(&r)
 	testing.expect(t, strings.contains(r.stderr, "a.ndjson:2501"), r.stderr)
 	testing.expect(t, strings.contains(r.stderr, "b.ndjson:2501"), r.stderr)
+}
+
+@(test)
+cli_flag_audit_wiring_and_rejections :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	ja := write_tmp_file(t, dir, "a.json", transmute([]u8)string(`{"a":1}`)); defer delete(ja)
+	jb := write_tmp_file(t, dir, "b.json", transmute([]u8)string(`{"a":2}`)); defer delete(jb)
+	sch_f := write_tmp_file(t, dir, "s.json", transmute([]u8)string(`{"type":"object","required":["z","a"],"properties":{"z":{"const":"é"},"a":{"const":1}}}`)); defer delete(sch_f)
+	patch_f := write_tmp_file(t, dir, "p.json", transmute([]u8)string(`[{"op":"replace","path":"/a","value":9}]`)); defer delete(patch_f)
+
+	// 1. Removed superseded/legacy flags and aliases exit 2.
+	removed_cases := [?][]string{
+		{"--alias-limit", "32", "--from", "yaml", "."},
+		{"--in", "json", "."},
+		{"--out", "json", "."},
+		{"--path", "$"},
+		{"schema", "gen", sch_f},
+		{"--from", "yaml", "--yaml-schema", "yaml1.1", "."},
+	}
+	for rc in removed_cases {
+		r := invoke_str(rc, `{}`); defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 2, "removed flag %v exited %d (stderr=%q)", rc, r.code, r.stderr)
+	}
+
+	// 2. Strict validation guards reject unwired/subcommand-only flags cleanly (exit 2).
+	reject_cases := [?][]string{
+		{"--json", "."},
+		{"--facts", "."},
+		{"--old-schema", sch_f, "."},
+		{"--max-errors", "1", "."},
+		{"--schema", sch_f, "."},
+		{"--schema-draft", "7", "."},
+		{"check", "--json", ja},
+		{"check", "--args", ja},
+		{"check", "--to", "yaml", ja},
+		{"check", "--schema", sch_f, "--report", "basic", "--redact", "/a", ja},
+		{"check", "--filter", ".a", "--schema", sch_f, "--explain"},
+		{"check", "--filter", ".a", "--schema", sch_f, "--threads", "2"},
+		{"check", "--filter", ".a", "--schema", sch_f, "--seq"},
+		{"fmt", "-C", ja},
+		{"fmt", "-M", ja},
+		{"fmt", "--skip-bad", ja},
+		{"fmt", "--quarantine", "q.jsonl", ja},
+		{"fmt", "--args", ja},
+		{"edit", "-M", ".", ja},
+		{"edit", "--explain", ".", ja},
+		{"edit", "--schema", sch_f, ".", ja},
+		{"edit", "--patch", patch_f, "--seq", ja},
+		{"edit", "--patch", patch_f, "--arg", "x", "1", ja},
+		{"diff", "--patch", "--set", ja, jb},
+		{"diff", "--merge-patch", "--facts", ja, jb},
+		{"diff", "--compat", "backward", ja, jb},
+		{"diff", "--schema", "--facts", sch_f, sch_f},
+		{"schema", "diff", "--patch", sch_f, sch_f},
+		{"--jsonpath", "-n", "$"},
+		{"--jsonpath", "--each", "$", ja},
+		{"--jsonpath", "--arg", "k", "v", "$"},
+		{"--sql", "-L", dir, "SELECT 1"},
+		{"--sql", "--args", "SELECT 1"},
+		{"--where", "--to", "yaml", "."},
+		{"-r", "--to", "yaml", "."},
+		{"-C", "--to", "ndjson", "."},
+		{"-r", "--to", "table", "."},
+		{"--out-delimiter", ";", "--to", "json", "."},
+		{"--unread-entities", "--from", "json", "."},
+		{"serve", "--socket", "/tmp/stury-audit.sock", "--schema-ref", dir},
+		{"serve", "--socket", "/tmp/stury-audit.sock", "-L", dir},
+	}
+	for bc in reject_cases {
+		r := invoke_str(bc, `{}`); defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 2, "expected exit 2 for %v, got %d (stderr=%q)", bc, r.code, r.stderr)
+	}
+
+	// 3. `schema sample -S -a` and `schema infer -S -a` apply to default JSON output.
+	{
+		rs := invoke({"schema", "sample", "-S", "-a", sch_f}); defer run_out_destroy(&rs)
+		testing.expectf(t, rs.code == 0, "stderr=%q", rs.stderr)
+		testing.expect(t, strings.contains(rs.stdout, `\u00e9`), rs.stdout)
+		ia := strings.index(rs.stdout, `"a"`)
+		iz := strings.index(rs.stdout, `"z"`)
+		testing.expect(t, ia >= 0 && iz > ia, rs.stdout)
+
+		ri := invoke_str({"schema", "infer", "-S", "-a", "-c"}, `{"é":1,"a":1}`); defer run_out_destroy(&ri)
+		testing.expectf(t, ri.code == 0, "stderr=%q", ri.stderr)
+		testing.expect(t, strings.contains(ri.stdout, `\u00e9`), ri.stdout)
+		ip := strings.index(ri.stdout, `"properties"`)
+		it := strings.index(ri.stdout, `"type"`)
+		testing.expect(t, ip >= 0 && it > ip, ri.stdout)
+	}
+
+	// 4. `diff --schema-draft` does not hijack plain data diff into 2-schema compare.
+	{
+		rd := invoke({"diff", "--schema-draft", "2020-12", ja, jb}); defer run_out_destroy(&rd)
+		testing.expect_value(t, rd.code, 1)
+		testing.expect(t, strings.contains(rd.stdout, ".a"), rd.stdout)
+	}
+
+	// 5. `diff --schema --from yaml` honors `--from` on non-`.yaml` schema filenames, and `--merge-keys` works on YAML schemas.
+	{
+		ys1 := write_tmp_file(t, dir, "s1.txt", transmute([]u8)string("base: &b\n  type: object\n<<: *b\nrequired: [a]\nproperties:\n  a:\n    type: integer\n")); defer delete(ys1)
+		ys2 := write_tmp_file(t, dir, "s2.txt", transmute([]u8)string("type: object\nproperties:\n  a:\n    type: integer\n")); defer delete(ys2)
+		rd := invoke({"diff", "--schema", "--from", "yaml", "--merge-keys", "--compat", "backward", ys1, ys2}); defer run_out_destroy(&rd)
+		testing.expectf(t, rd.code == 0, "stderr=%q stdout=%q", rd.stderr, rd.stdout)
+	}
+
+	// 6. `fmt --to csv --grow-header` works on single-doc non-promoted formats, and `fmt --facts` notes dropped facts on `--to table`.
+	{
+		rf := invoke_str({"fmt", "--from", "jsonc", "--to", "csv", "--grow-header"}, "[/*c*/{\"a\":1},{\"a\":2,\"b\":3}]\n"); defer run_out_destroy(&rf)
+		testing.expectf(t, rf.code == 0, "stderr=%q", rf.stderr)
+		testing.expect(t, strings.contains(rf.stdout, "a,b\n"), rf.stdout)
+
+		rt := invoke_str({"fmt", "--from", "jsonc", "--to", "table", "--facts"}, "/* note */ {\"a\": 1}\n"); defer run_out_destroy(&rt)
+		testing.expectf(t, rt.code == 0, "stderr=%q", rt.stderr)
+		testing.expect(t, strings.contains(rt.stderr, "dropped comments"), rt.stderr)
+	}
+
+	// 7. `check --schema --infer` works on HTML, and `check --redact` redacts `--report lines` and omits snippets.
+	{
+		hs := write_tmp_file(t, dir, "html_s.json", transmute([]u8)string(`{"type":"object","properties":{"n":{"type":"integer"}}}`)); defer delete(hs)
+		rh := invoke_str({"check", "--from", "html:fragment", "--infer", "--schema", hs}, `<n>42</n>`); defer run_out_destroy(&rh)
+		testing.expectf(t, rh.code == 0, "stderr=%q", rh.stderr)
+
+		sec_s := write_tmp_file(t, dir, "sec_s.json", transmute([]u8)string(`{"type":"object","properties":{"secret":{"type":"integer"}}}`)); defer delete(sec_s)
+		rr := invoke_str({"check", "--schema", sec_s, "--redact", "/secret"}, `{"secret":"SUPER_SECRET_TOKEN"}`); defer run_out_destroy(&rr)
+		testing.expect_value(t, rr.code, 1)
+		testing.expect(t, !strings.contains(rr.stderr, "SUPER_SECRET_TOKEN"), rr.stderr)
+	}
+
+	// 8. `--sql --explain --null-input` still executes query after printing plan, and `edit --patch --to ndjson` honors framing.
+	{
+		rq := invoke_str({"--sql", "--explain", "--null-input", "-c", "SELECT 1 + 1 AS v"}, ""); defer run_out_destroy(&rq)
+		testing.expectf(t, rq.code == 0, "stderr=%q", rq.stderr)
+		testing.expect(t, strings.contains(rq.stderr, "route:"), rq.stderr)
+		testing.expect_value(t, rq.stdout, "{\"v\":2}\n")
+
+		re := invoke({"edit", "--patch", patch_f, "--to", "ndjson", ja}); defer run_out_destroy(&re)
+		testing.expectf(t, re.code == 0, "stderr=%q", re.stderr)
+		testing.expect_value(t, re.stdout, "{\"a\":9}\n")
+
+		red := invoke({"edit", "--patch", patch_f, "--to", "table", "-d", ja}); defer run_out_destroy(&red)
+		testing.expectf(t, red.code == 0, "stderr=%q", red.stderr)
+		testing.expect(t, strings.contains(red.stdout, "--- "), red.stdout)
+	}
+
+	// 9. `--quarantine` writes bad records during `input`/`inputs` loops (`Hook_Ctx.qw`).
+	{
+		qpath, _ := filepath.join({dir, "q_inputs.jsonl"}, context.allocator); defer delete(qpath)
+		ri := invoke_str({"--from", "ndjson", "--quarantine", qpath, "-c", "[inputs]"}, "{\"a\":1}\n{bad\n{\"a\":2}\n"); defer run_out_destroy(&ri)
+		testing.expect_value(t, ri.code, 5)
+		qraw, qerr := os.read_entire_file(qpath, context.allocator)
+		testing.expect_value(t, qerr, nil)
+		defer delete(qraw)
+		testing.expect(t, strings.contains(string(qraw), "{bad"), string(qraw))
+	}
 }

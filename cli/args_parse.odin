@@ -41,8 +41,8 @@ opt_arity :: proc(flag: string, cmd := Command.Run, schema_verb := Schema_Verb.N
 		return 1
 	}
 	switch flag {
-	case "--indent", "--max-depth", "--max-memory", "--max-steps", "--max-nodes", "--expansion-limit", "--alias-limit", "--threads",
-	     "--from", "--in", "--to", "--out", "--dups", "--quarantine", "--plan-out", "--plan-file", "-L", "--library-path",
+	case "--indent", "--max-depth", "--max-memory", "--max-steps", "--max-nodes", "--expansion-limit", "--threads",
+	     "--from", "--to", "--dups", "--quarantine", "--plan-out", "--plan-file", "-L", "--library-path",
 	     "-g", "--glob", "--files-from", "--config", "--baseline-root",
 	     "--schema", "--schema-ref", "--schema-draft", "--max-errors", "--report", "--baseline", "--update-baseline", "--package", "--redact",
 	     "--filter", "--seed", "--count", "--old-schema", "--new-schema", "--compat", "--key", "--with",
@@ -146,9 +146,7 @@ parse_args :: proc(args: []string, allocator := context.allocator) -> (o: Option
 		if args_done || !is_option(a) {
 			switch {
 			case o.command == .Schema && o.schema_verb == .None && !args_done:
-				if a == "gen" {
-					o.schema_verb = .Odin
-				} else if idx, ok := choice_idx(a, {"infer", "sample", "odin", "check", "diff"}); ok {
+				if idx, ok := choice_idx(a, {"infer", "sample", "odin", "check", "diff"}); ok {
 					o.schema_verb = Schema_Verb(idx + 1)
 				} else {
 					return o, fmt.aprintf("schema takes infer, sample, odin, check, or diff, not %s", a, allocator = allocator)
@@ -193,7 +191,7 @@ parse_args :: proc(args: []string, allocator := context.allocator) -> (o: Option
 	if o.show_help || o.show_version || o.show_build_config {
 		return o, ""
 	}
-	return o, validate_options(&o)
+	return o, validate_options(&o, rest_mode != .Files)
 }
 
 @(private = "file")
@@ -228,8 +226,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "baseline-root":
 		if val == "" { return strings.clone("--baseline-root takes a directory path", a) }
 		o.baseline_root = val
-		o.cli_set += {.Baseline_Root}
-	case "jsonpath", "path":    o.jsonpath = true
+	case "jsonpath":            o.jsonpath = true
 	case "sql":                 o.sql = true
 	case "compact-output":      o.compact = true; o.cli_set += {.Compact}
 	case "tab":                 o.compact, o.tab, o.indent, o.indent_set = false, true, -1, true; o.cli_set += {.Tab}
@@ -285,7 +282,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "crlf":                o.dsv_out.crlf, o.dsv_out_set = true, true; o.cli_set += {.Crlf}
 	case "grow-header":         o.grow_header = true; o.cli_set += {.Grow_Header}
 	case "schema":              o.schema_file, o.schema_flag_set = val, true; o.cli_set += {.Schema}
-	case "schema-ref":          o.schema_ref, o.schema_flag_set = val, true; o.cli_set += {.Schema_Ref}
+	case "schema-ref":          o.schema_ref = val; o.cli_set += {.Schema_Ref}
 	case "filter":              o.check_filter = val
 	case "format-assert":       o.format_assert = true; o.cli_set += {.Format_Assert}
 	case "package":             o.schema_package, o.schema_package_set = val, true
@@ -331,13 +328,9 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		o.xml_arrays, o.xml_arrays_set = tape.Xml_Arrays(idx), true
 		o.cli_set += {.Xml_Arrays}
 	case "yaml-schema":
-		if val == "yaml1.1" {
-			o.yaml_schema, o.yaml_schema_set = .Yaml_1_1, true
-		} else {
-			idx, ok := choice_idx(val, YAML_SCHEMA_CHOICES[:])
-			if !ok { return fmt.aprintf("invalid --yaml-schema %s (expected core, json, failsafe, or 1.1)", val, allocator = a) }
-			o.yaml_schema, o.yaml_schema_set = tape.Yaml_Dialect(idx), true
-		}
+		idx, ok := choice_idx(val, YAML_SCHEMA_CHOICES[:])
+		if !ok { return fmt.aprintf("invalid --yaml-schema %s (expected core, json, failsafe, or 1.1)", val, allocator = a) }
+		o.yaml_schema, o.yaml_schema_set = tape.Yaml_Dialect(idx), true
 		o.cli_set += {.Yaml_Schema}
 	case "redact":
 		switch check_rfc6901_ptr(val) {
@@ -365,20 +358,18 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		if !ok || n < -1 || n > 7 { return strings.clone("--indent takes -1..7", a) }
 		o.compact, o.indent, o.indent_set, o.tab = false, i8(n), true, n < 0
 		o.cli_set += {.Indent}
-	case "from", "in", "to", "out":
-		is_to := flag == "--to" || flag == "--out"
+	case "from", "to":
+		is_to := flag == "--to"
 		if r, is_r := parse_output_render(val); is_r {
 			if !is_to { return fmt.aprintf("--from %s is not supported (%s is output-only)", val, val, allocator = a) }
 			o.has_to, o.to_spec, o.to_framing, o.to_render = true, nil, .Single, r
 			o.to_name = "table" if r == .Table else "markdown"
-			o.cli_set += {.To}
 			return ""
 		}
 		sp, fr, ok := parse_format(val)
 		if !ok { return fmt.aprintf("unknown format %q", val, allocator = a) }
 		if is_to {
 			o.has_to, o.to_spec, o.to_framing, o.to_name, o.to_render = true, sp, fr, val, .None
-			o.cli_set += {.To}
 		} else {
 			o.has_from, o.from_spec, o.from_framing = true, sp, fr
 			o.cli_set += {.From}
@@ -396,7 +387,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		case "--max-errors": o.max_errors = n; o.cli_set += {.Max_Errors}
 		case "--count":      o.count = n
 		}
-	case "max-depth", "max-memory", "max-steps", "max-nodes", "expansion-limit", "alias-limit":
+	case "max-depth", "max-memory", "max-steps", "max-nodes", "expansion-limit":
 		n, ok := strconv.parse_u64_of_base(val, 10)
 		if !ok || n == 0 || ((flag == "--max-depth" || flag == "--max-nodes") && n > u64(max(u32))) {
 			return fmt.aprintf("%s takes a positive integer", flag, allocator = a)
@@ -407,7 +398,6 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		case "--max-steps":       o.budget.steps = n; o.cli_set += {.Max_Steps}
 		case "--max-nodes":       o.budget.nodes = u32(n); o.cli_set += {.Max_Nodes}
 		case "--expansion-limit": o.budget.expansion = n; o.cli_set += {.Expansion_Limit}
-		case "--alias-limit":     o.budget.expansion, o.alias_limit_set = n, true; o.cli_set += {.Alias_Limit}
 		}
 	case "delimiter", "comment", "out-delimiter", "out-comment":
 		b, ok := parse_char_arg(val)
@@ -421,7 +411,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "schema-draft":
 		idx, ok := choice_idx(val, SCHEMA_DRAFT_CHOICES[:])
 		if !ok { return fmt.aprintf("invalid --schema-draft %s", val, allocator = a) }
-		o.schema_draft, o.schema_flag_set = schema.Draft(idx), true
+		o.schema_draft = schema.Draft(idx)
 		o.cli_set += {.Schema_Draft}
 	case "seed":
 		n, ok := strconv.parse_u64_of_base(val, 10)

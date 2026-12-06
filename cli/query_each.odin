@@ -24,6 +24,7 @@ run_null_input :: proc(
 	worker: ^Query_Worker,
 	osink: ^Out_Stream,
 	emit: engine.Emitter,
+	qw: ^Quarantine_Writer,
 	pin: ^Plan_Pin_State,
 	hook_paths: []string,
 	stdin_override: Maybe([]u8),
@@ -37,10 +38,10 @@ run_null_input :: proc(
 		o = o, paths = hook_paths, stdin_override = stdin_override, raw_lines = o.raw_input,
 		slurp_inputs = o.slurp, quiet_parse_err = true,
 		stream_prog = sh.stream_prog, stream_heap = &worker.h, runner = runner,
-		osink = osink,
+		osink = osink, qw = qw,
 		xml_schema_desc = sh.xml_schema_desc, stderr_w = stderr_w, alloc = sh.locked_alloc,
 	}
-	defer { hook_ctx_close(&wex.hook_ctx); wex.hook_ctx.paths = nil }
+	defer { hook_ctx_close(&wex.hook_ctx); wex.hook_ctx.paths = nil; wex.hook_ctx.qw = nil }
 	if o.explain || o.plan_out != "" || o.plan_file != "" {
 		dec := engine.decide(plan, o.from_spec, .Single, {null_input = true, runner = runner, dups = o.dups, where_mode = o.where_mode})
 		if o.explain { explain_decision(stderr_w, plan, &dec, alloc) }
@@ -63,6 +64,7 @@ Each_File_Slot :: struct {
 	osink:    Out_Stream,
 	sh:       ^Shared_Query_State,
 	worker:   ^Query_Worker,
+	dummy_qw: Quarantine_Writer,
 	fcode:    int,
 	open_err: bool,
 	halted:   bool,
@@ -114,7 +116,7 @@ run_jq_each_one_file :: proc(
 
 	fcode = EXIT_OK
 	if o.null_input {
-		ee, ncode, oerr, pfail := run_null_input(o, cfg, plan, sh, worker, osink, emit, pin, single_path[:], stdin_override, runner, stderr_w, alloc)
+		ee, ncode, oerr, pfail := run_null_input(o, cfg, plan, sh, worker, osink, emit, qw, pin, single_path[:], stdin_override, runner, stderr_w, alloc)
 		if pfail {
 			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
 			return ncode, false, false, true
@@ -126,7 +128,7 @@ run_jq_each_one_file :: proc(
 			return fcode, file_open_err, true, false
 		}
 	} else if !o.slurp && (.Inputs in sh.serial_flags) {
-		fcode = run_jq_inputs_loop(o, cfg, plan, sh, worker, osink, emit, pin, single_path[:], stdin_override, runner, stderr_w, alloc)
+		fcode = run_jq_inputs_loop(o, cfg, plan, sh, worker, osink, emit, qw, pin, single_path[:], stdin_override, runner, stderr_w, alloc)
 		if sh.merge.has_err && sh.merge.err_kind == .Halted {
 			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = (fcode == EXIT_OK))
 			return fcode, false, true, false
@@ -262,10 +264,9 @@ run_jq_each_files_parallel :: proc(
 		s := &j.slots[k]
 		err_w := strings.to_writer(&s.err_sb)
 		emit := engine.Emitter{fn = out_sink_emit, data = &s.osink}
-		dummy_qw: Quarantine_Writer
 		dummy_pin: Plan_Pin_State
 		s.fcode, s.open_err, s.halted, _ = run_jq_each_one_file(
-			&s.file_o, j.cfg, j.plan, s.sh, s.worker, &s.osink, emit, &dummy_qw, &dummy_pin,
+			&s.file_o, j.cfg, j.plan, s.sh, s.worker, &s.osink, emit, &s.dummy_qw, &dummy_pin,
 			s.path, j.show_labels, j.stdin_override, nil, nil, nil, nil, false, 0, false, err_w, j.lalloc,
 		)
 		if !out_stream_flush(&s.osink) || s.osink.failed {

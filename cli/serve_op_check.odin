@@ -28,7 +28,7 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	dups := srv.o.dups
 	draft := srv.o.schema_draft
 	format_assert := srv.o.format_assert
-	max_errors := srv.o.max_errors
+	max_errors := 0
 	seen: u32
 
 	defer {

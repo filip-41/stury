@@ -138,12 +138,8 @@ apply_config_to_options :: proc(o: ^Options, cfg: ^Project_Config) {
 	if d.has_max_memory && .Max_Memory not_in o.cli_set { o.budget.memory = d.max_memory; o.config_affected = true }
 	if d.has_max_steps && .Max_Steps not_in o.cli_set { o.budget.steps = d.max_steps; o.config_affected = true }
 	if d.has_max_nodes && .Max_Nodes not_in o.cli_set { o.budget.nodes = d.max_nodes; o.config_affected = true }
-	if d.has_expansion_limit && .Expansion_Limit not_in o.cli_set && .Alias_Limit not_in o.cli_set {
+	if d.has_expansion_limit && .Expansion_Limit not_in o.cli_set {
 		o.budget.expansion = d.expansion_limit
-		o.config_affected = true
-	}
-	if d.has_alias_limit && .Alias_Limit not_in o.cli_set && .Expansion_Limit not_in o.cli_set {
-		o.budget.expansion = d.alias_limit
 		o.config_affected = true
 	}
 
@@ -154,9 +150,9 @@ apply_config_to_options :: proc(o: ^Options, cfg: ^Project_Config) {
 	}
 
 	// Schema compiler options in [check] (`schema_ref`, `schema_draft`, `format_assert`) also apply
-	// when compiling schemas for `fmt`, `run` (`xml_arrays = "schema"`), or `serve`.
+	// when compiling schemas for `fmt`, `run` (`xml_arrays = "schema"`), `diff`, `schema`, or `serve`.
 	ck := &cfg.check
-	if is_check || is_fmt || o.command == .Run || o.command == .Serve {
+	if is_check || is_fmt || o.command == .Run || o.command == .Diff || o.command == .Schema || o.command == .Serve {
 		if ck.has_schema_ref && .Schema_Ref not_in o.cli_set { o.schema_ref = ck.schema_ref; o.config_affected = true }
 		if ck.has_schema_draft && .Schema_Draft not_in o.cli_set { o.schema_draft = ck.schema_draft; o.config_affected = true }
 		if ck.has_format_assert && .Format_Assert not_in o.cli_set { o.format_assert = ck.format_assert; o.config_affected = true }
@@ -201,16 +197,16 @@ apply_config_to_options :: proc(o: ^Options, cfg: ^Project_Config) {
 		}
 		if fm.has_sort_keys && .Sort_Keys not_in o.cli_set { o.sort_keys = fm.sort_keys; o.config_affected = true }
 		if fm.has_ascii && .Ascii not_in o.cli_set { o.ascii = fm.ascii; o.config_affected = true }
+		if o.check && fm.has_report && .Report not_in o.cli_set && !(o.diff_preview && is_ci_report(fm.report)) {
+			o.report, o.report_set = fm.report, true
+			o.config_affected = true
+		}
 		if is_fmt {
 			if fm.has_out_delimiter && .Out_Delimiter not_in o.cli_set { o.dsv_out.delimiter, o.dsv_out_set = fm.out_delimiter, true; o.config_affected = true }
 			if fm.has_out_comment && .Out_Comment not_in o.cli_set { o.dsv_out.comment, o.dsv_out_set = fm.out_comment, true; o.config_affected = true }
 			if fm.has_out_no_header && .Out_No_Header not_in o.cli_set { o.dsv_out.no_header, o.dsv_out_set = fm.out_no_header, true; o.config_affected = true }
 			if fm.has_crlf && .Crlf not_in o.cli_set { o.dsv_out.crlf, o.dsv_out_set = fm.crlf, true; o.config_affected = true }
 			if fm.has_grow_header && .Grow_Header not_in o.cli_set { o.grow_header = fm.grow_header; o.config_affected = true }
-			if o.check && fm.has_report && .Report not_in o.cli_set && !(o.diff_preview && is_ci_report(fm.report)) {
-				o.report, o.report_set = fm.report, true
-				o.config_affected = true
-			}
 		}
 	}
 }

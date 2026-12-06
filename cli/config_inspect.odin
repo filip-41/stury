@@ -180,7 +180,6 @@ write_config_text :: proc(sb: ^strings.Builder, cfg: ^Project_Config) {
 	if d.has_max_steps { fmt.sbprintf(sb, "defaults.max_steps: %d\n", d.max_steps) }
 	if d.has_max_nodes { fmt.sbprintf(sb, "defaults.max_nodes: %d\n", d.max_nodes) }
 	if d.has_expansion_limit { fmt.sbprintf(sb, "defaults.expansion_limit: %d\n", d.expansion_limit) }
-	if d.has_alias_limit { fmt.sbprintf(sb, "defaults.alias_limit: %d\n", d.alias_limit) }
 	if len(d.lib_dirs) > 0 { fmt.sbprintf(sb, "defaults.lib_dirs: %d\n", len(d.lib_dirs)) }
 
 	fmt.sbprintf(sb, "files.respect_gitignore: %v\n", cfg.files.respect_gitignore)
@@ -325,7 +324,6 @@ write_config_json :: proc(sb: ^strings.Builder, cfg: ^Project_Config) {
 	if d.has_max_steps { json_kv_u64(sb, &df, "max_steps", d.max_steps) }
 	if d.has_max_nodes { json_kv_u64(sb, &df, "max_nodes", u64(d.max_nodes)) }
 	if d.has_expansion_limit { json_kv_u64(sb, &df, "expansion_limit", d.expansion_limit) }
-	if d.has_alias_limit { json_kv_u64(sb, &df, "alias_limit", d.alias_limit) }
 
 	fmt.sbprintf(sb, "}},\n  \"files\": {{\n    \"respect_gitignore\": %s,\n    \"include\": ",
 		"true" if cfg.files.respect_gitignore else "false",

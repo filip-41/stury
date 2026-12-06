@@ -424,6 +424,7 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 					_ = print_tape_error(hc.stderr_w if ignoring else err_w, hc.file_path, rerr, hc.file_buf, hc.cur_spec, ignoring)
 				}
 				if hc.o.skip_bad { hc.bad_cnt += 1 }
+				if hc.qw != nil && hc.qw.active { _ = quarantine_write_bad(hc.qw, hc.bad_cnt, hc.file_path, rerr, rec, hc.cur_spec, hc.alloc, hc.file_buf) }
 				if ignoring { continue }
 				hook_raise_tape_err(h, rerr, hc.file_buf, hc.cur_spec)
 				hook_ctx_close_file(hc)

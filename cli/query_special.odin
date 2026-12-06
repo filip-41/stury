@@ -108,6 +108,7 @@ run_jq_inputs_loop :: proc(
 	worker: ^Query_Worker,
 	osink: ^Out_Stream,
 	emit: engine.Emitter,
+	qw: ^Quarantine_Writer,
 	pin: ^Plan_Pin_State,
 	paths: []string,
 	stdin_override: Maybe([]u8),
@@ -120,10 +121,10 @@ run_jq_inputs_loop :: proc(
 	wex.hook_ctx = {
 		o = o, paths = paths, stdin_override = stdin_override, raw_lines = o.raw_input,
 		stream_prog = sh.stream_prog, stream_heap = &worker.h, runner = runner,
-		osink = osink,
+		osink = osink, qw = qw,
 		xml_schema_desc = sh.xml_schema_desc, stderr_w = stderr_w, alloc = sh.locked_alloc,
 	}
-	defer { hook_ctx_close(&wex.hook_ctx); wex.hook_ctx.paths = nil }
+	defer { hook_ctx_close(&wex.hook_ctx); wex.hook_ctx.paths = nil; wex.hook_ctx.qw = nil }
 	if o.explain || o.plan_out != "" || o.plan_file != "" {
 		sp, fr := detect_file_spec(o, paths[0] if len(paths) > 0 else "-", alloc)
 		dec := engine.decide(plan, sp, fr, {runner = runner, raw_input = o.raw_input, dups = o.dups, where_mode = o.where_mode})
@@ -208,7 +209,7 @@ run_jq_special :: proc(
 		}
 		wex := cw_extra(w)
 		wex.hook_ctx = {o = o, paths = paths, stdin_override = stdin_override, raw_lines = true, osink = osink, stderr_w = stderr_w, alloc = sh.locked_alloc}
-		defer { hook_ctx_close(&wex.hook_ctx); wex.hook_ctx.paths = nil }
+		defer { hook_ctx_close(&wex.hook_ctx); wex.hook_ctx.paths = nil; wex.hook_ctx.qw = nil }
 		idx := u64(0)
 		for {
 			sv, more, st := hook_next_input(&wex.hook_ctx, &w.h)
@@ -292,7 +293,7 @@ run_jq_special :: proc(
 		// True incremental streaming parser for JSON / NDJSON / --seq under --stream / --stream-errors.
 		if o.stream && e.id == .Json && !(o.skip_bad && fr == .Lines) {
 			js: Json_Streamer
-			jok, jdata_err := open_json_streamer(&js, o, p, disp, fr, stdin_override, osink, stderr_w, alloc)
+			jok, jdata_err := open_json_streamer(&js, o, p, disp, fr, stdin_override, osink, stderr_w, sh.budget_alloc)
 			if !jok {
 				if jdata_err { return EXIT_RUNTIME }
 				has_open_err = true

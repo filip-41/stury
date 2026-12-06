@@ -105,7 +105,6 @@ Config_Defaults :: struct {
 	max_steps:       u64                `model:"optional, >=1"`,
 	max_nodes:       u32                `model:"optional, >=1"`,
 	expansion_limit: u64                `model:"optional, >=1"`,
-	alias_limit:     u64                `model:"optional, >=1"`,
 	set:             model.Fields_Set,
 }
 
@@ -252,8 +251,6 @@ Compiled_Defaults :: struct {
 	max_nodes:           u32,
 	has_expansion_limit: bool,
 	expansion_limit:     u64,
-	has_alias_limit:     bool,
-	alias_limit:         u64,
 }
 
 @(private)
@@ -394,7 +391,6 @@ Compiled_Filter :: struct {
 	format_assert:     bool,
 	lang:              Config_Filter_Lang,
 	has_from:          bool,
-	from_name:         string,
 	from_spec:         engine.Spec,
 	from_framing:      engine.Framing,
 	has_infer:         bool,

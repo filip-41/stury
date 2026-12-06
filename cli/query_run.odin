@@ -310,9 +310,6 @@ run_query :: proc(
 					return flush_and_teardown(worker, &osink, stderr_w, alloc, pcode, false)
 				}
 			}
-			if o.explain {
-				return EXIT_OK
-			}
 		}
 		cw_extra(worker).file_name = "<null>"
 		meta := engine.Record_Meta{file_path = "<null>"}
@@ -351,14 +348,14 @@ run_query :: proc(
 		if o.null_input {
 			has_in_files := len(o.files) > 0 || o.walked || (.Inputs in jq_plan.serial) || (.Position in jq_plan.serial)
 			hpaths := paths if (has_in_files && (len(o.files) > 0 || o.walked)) else (fb[:] if (.Inputs in jq_plan.serial) else nil)
-			ee, ncode, oerr, pfail := run_null_input(o, &cfg, plan_ptr, sh, worker, &osink, emit, &pin, hpaths, stdin_override, runner, stderr_w, alloc)
+			ee, ncode, oerr, pfail := run_null_input(o, &cfg, plan_ptr, sh, worker, &osink, emit, &qw, &pin, hpaths, stdin_override, runner, stderr_w, alloc)
 			if pfail { return ncode }
 			flush_null := (ee == .None || (ee == .Halted && worker.halt_code == 0)) && !oerr
 			code := flush_and_teardown(worker, &osink, stderr_w, alloc, EXIT_USAGE if oerr else ncode, flush_null)
-			return code
+			return EXIT_USAGE if qw.write_failed else code
 		}
 		if !o.slurp && (.Inputs in jq_plan.serial) {
-			code := run_jq_inputs_loop(o, &cfg, plan_ptr, sh, worker, &osink, emit, &pin, paths, stdin_override, runner, stderr_w, alloc)
+			code := run_jq_inputs_loop(o, &cfg, plan_ptr, sh, worker, &osink, emit, &qw, &pin, paths, stdin_override, runner, stderr_w, alloc)
 			code = flush_and_teardown(worker, &osink, stderr_w, alloc, code, code == EXIT_OK || (o.exit_status && code == EXIT_FALSY))
 			return EXIT_USAGE if qw.write_failed else code
 		}

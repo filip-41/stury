@@ -216,7 +216,7 @@ run_edit_patch :: proc(
 			file_o = options_with_policy(o, &fp)
 		}
 		defer file_policy_destroy(&fp)
-		file_eopts := engine.Edit_Options{reflow = file_o.reflow, indent = 0 if file_o.compact else u8(max(file_o.indent, 0)), tab = file_o.tab && !file_o.compact}
+		file_eopts := engine.Edit_Options{budget = file_o.budget, reflow = file_o.reflow, indent = 0 if file_o.compact else u8(max(file_o.indent, 0)), tab = file_o.tab && !file_o.compact}
 		file_yopts := tape.Yaml_Options{dialect = file_o.yaml_schema} if file_o.yaml_schema_set else {}
 		disp := "<stdin>" if p == "-" else p
 		sp, fr := detect_file_spec(&file_o, p, alloc)
@@ -257,7 +257,7 @@ run_edit_patch :: proc(
 		}
 		defer query.release(&h, patch_val)
 
-		same_fmt := !file_o.has_to || (file_o.to_render == .None && file_o.to_spec == sp)
+		same_fmt := !file_o.has_to || (file_o.to_render == .None && file_o.to_spec == sp && file_o.to_framing == fr)
 		edited: []u8
 		defer if !skip_rel { delete(edited, alloc) }
 
@@ -319,18 +319,26 @@ run_edit_patch :: proc(
 			edited = ser
 		}
 
-		if file_o.diff_preview && file_o.to_render == .None {
-			out_sp := sp if same_fmt else file_o.to_spec
-			out_fr := fr if same_fmt else file_o.to_framing
-			da, ok_da := build_diff_document(&file_o, src, disp, sp, fr, ro, stderr_w, alloc)
-			defer if ok_da { diff_doc_destroy(&da) }
-			db, ok_db := build_diff_document(&file_o, edited, disp, out_sp, out_fr, read_opts_of(&file_o, out_sp, runner), stderr_w, alloc)
-			defer if ok_db { diff_doc_destroy(&db) }
-			if ok_da && ok_db {
-				if dr, derr := engine.diff_documents(&da.doc, &db.doc, {facts = same_fmt, max_depth = int(o.budget.depth)}, alloc); derr == nil {
-					defer engine.destroy_diff_result(&dr)
-					if !print_diff_changes(osink, &da.doc, &db.doc, dr.changes, false, disp if multi_files else "", alloc) {
-						return report_stdout_error(stderr_w, osink.io_err)
+		if file_o.diff_preview {
+			if file_o.to_render != .None {
+				if !write_unified_diff(osink, disp, src, edited, e.binary, alloc, o.budget.memory) {
+					if osink.failed { return report_stdout_error(stderr_w, osink.io_err) }
+					fmt.wprintln(stderr_w, "stury: error: out of memory")
+					return EXIT_RUNTIME
+				}
+			} else {
+				out_sp := sp if same_fmt else file_o.to_spec
+				out_fr := fr if same_fmt else file_o.to_framing
+				da, ok_da := build_diff_document(&file_o, src, disp, sp, fr, ro, stderr_w, alloc)
+				defer if ok_da { diff_doc_destroy(&da) }
+				db, ok_db := build_diff_document(&file_o, edited, disp, out_sp, out_fr, read_opts_of(&file_o, out_sp, runner), stderr_w, alloc)
+				defer if ok_db { diff_doc_destroy(&db) }
+				if ok_da && ok_db {
+					if dr, derr := engine.diff_documents(&da.doc, &db.doc, {facts = same_fmt, max_depth = int(o.budget.depth)}, alloc); derr == nil {
+						defer engine.destroy_diff_result(&dr)
+						if !print_diff_changes(osink, &da.doc, &db.doc, dr.changes, false, disp if multi_files else "", alloc) {
+							return report_stdout_error(stderr_w, osink.io_err)
+						}
 					}
 				}
 			}

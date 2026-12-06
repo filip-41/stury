@@ -217,7 +217,6 @@ load_config_defaults :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File),
 	if model.was_set(m, Config_Defaults, d.set, "max_steps") { cd.has_max_steps, cd.max_steps = true, d.max_steps }
 	if model.was_set(m, Config_Defaults, d.set, "max_nodes") { cd.has_max_nodes, cd.max_nodes = true, d.max_nodes }
 	if model.was_set(m, Config_Defaults, d.set, "expansion_limit") { cd.has_expansion_limit, cd.expansion_limit = true, d.expansion_limit }
-	if model.was_set(m, Config_Defaults, d.set, "alias_limit") { cd.has_alias_limit, cd.alias_limit = true, d.alias_limit }
 	return true
 }
 
@@ -482,7 +481,7 @@ load_config_filters :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), 
 		if model.was_set(m, Config_Filter, fl.set, "from") {
 			sp, fr, ok_fmt := validate_format_field(lc, base_ptr, "from", fl.from)
 			if !ok_fmt { return false }
-			cfl.has_from, cfl.from_name, cfl.from_spec, cfl.from_framing = true, fl.from, sp, fr
+			cfl.has_from, cfl.from_spec, cfl.from_framing = true, sp, fr
 		}
 		if model.was_set(m, Config_Filter, fl.set, "infer") { cfl.has_infer, cfl.infer = true, fl.infer }
 		if model.was_set(m, Config_Filter, fl.set, "no_header") { cfl.has_no_header, cfl.no_header = true, fl.no_header }

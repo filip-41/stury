@@ -28,7 +28,7 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 		case .Infer:  _, err = io.write_string(w, HELP_SCHEMA_INFER)
 		case .Sample: _, err = io.write_string(w, HELP_SCHEMA_SAMPLE)
 		case .Odin:   _, err = io.write_string(w, HELP_SCHEMA_ODIN)
-		case .Check:  _, err = io.write_string(w, HELP_SCHEMA_CHECK)
+		case .Check:  _, err = io.write_string(w, HELP_CHECK)
 		case .Diff:   _, err = io.write_string(w, HELP_SCHEMA_DIFF)
 		}
 	case .Run:
@@ -43,14 +43,15 @@ HELP_MAIN :: "stury - JSON, JSONC, JSON5, TOML, XML, CSV/TSV, CBOR, YAML, HTML, 
         stury check|fmt|edit|diff|schema|config|serve|completions [options] ...
 Options: -n -R -s -c -r -j --raw-output0 -a -S -C -M -b --unbuffered --tab --indent N -e -f -L dir
          --arg k v --argjson k v --rawfile k f --slurpfile k f --with k=[fmt:]f
-         --args --jsonargs --jsonpath/--path --sql --seq --stream --stream-errors --follow --each --no-filename
+         --args --jsonargs --jsonpath --sql --seq --stream --stream-errors --follow --each --no-filename
          -g/--glob pat --files-from f --no-ignore --config file --no-config
-         --from/--in fmt --to/--out fmt --xml-arrays auto|always|schema --unread-entities
-         --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
+         --from fmt --to fmt --xml-arrays auto|always|schema --unread-entities
+         --yaml-schema core|json|failsafe|1.1 --merge-keys
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
          --sheet name|idx --all-sheets
          --out-delimiter c --out-comment c --out-no-header --crlf --grow-header
-         --schema file --explain --plan-out f --plan-file f --where --threads N
+         --schema file --schema-ref dir --schema-draft d --format-assert (with --xml-arrays schema)
+         --explain --plan-out f --plan-file f --where --threads N
          --dups policy --skip-bad --quarantine f --max-depth N --max-memory N
          --max-steps N --max-nodes N --expansion-limit N --build-configuration -V -h --
 Note: --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and DTD (.dtd or .xml with internal DOCTYPE).
@@ -60,42 +61,42 @@ Note: --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and 
 @(private = "file")
 HELP_CHECK :: `Usage: stury check [options] [file...]
        stury check --filter <expr> [--jsonpath|--sql] --schema <file> [options]
-Options: --filter expr --jsonpath/--path --sql -f -n -s -R -L dir --arg k v --argjson k v
-         --from/--in fmt --seq -g/--glob pat --files-from f --no-ignore --config file --no-config
+Options: --filter expr --jsonpath --sql -f -n -s -R -L dir --arg k v --argjson k v
+         --from fmt --seq -g/--glob pat --files-from f --no-ignore --config file --no-config
          --xml-arrays auto|always|schema --unread-entities
-         --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
+         --yaml-schema core|json|failsafe|1.1 --merge-keys
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
          --sheet name|idx --all-sheets
          --schema file --schema-ref dir --schema-draft 4|6|7|2019-09|2020-12 --format-assert
          --max-errors N --report lines|basic|problem|json|sarif|github|gitlab|junit --redact /ptr
          --baseline file --update-baseline file --no-baseline --baseline-root dir --explain
          --dups policy --skip-bad --quarantine file --threads N
-         --max-depth N --max-memory N --max-nodes N --expansion-limit N
+         --max-depth N --max-memory N --max-steps N --max-nodes N --expansion-limit N
 Note: --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and DTD (.dtd or .xml with internal DOCTYPE).
       CSV/TSV cells are strings by default; pass --infer for numeric/boolean/null typing.
 `
 
 @(private = "file")
 HELP_FMT :: `Usage: stury fmt [options] [file...]
-Options: --from/--in fmt --to/--out fmt --seq -g/--glob pat --files-from f --no-ignore --config file --no-config
+Options: --from fmt --to fmt --seq -g/--glob pat --files-from f --no-ignore --config file --no-config
          --xml-arrays auto|always|schema --unread-entities
-         --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
+         --yaml-schema core|json|failsafe|1.1 --merge-keys
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
          --sheet name|idx --all-sheets
          --out-delimiter c --out-comment c --out-no-header --crlf --grow-header
-         --indent N|--tab|-c|-S|-a|-C|-M --facts -i|--in-place|--check|-d|--diff [--report lines|json|sarif|github|gitlab|junit]
+         --indent N|--tab|-c|-S|-a --facts -i|--in-place|--check|-d|--diff [--report lines|json|sarif|github|gitlab|junit]
          --baseline-root dir --explain --schema file --schema-ref dir --schema-draft d --format-assert --max-errors N
-         --dups policy --skip-bad --quarantine file --threads N
+         --dups policy --threads N
          --max-depth N --max-memory N --max-nodes N --expansion-limit N
 `
 
 @(private = "file")
 HELP_EDIT :: `Usage: stury edit [options] <jq filter> [file...]
        stury edit [options] --patch <file> | --merge-patch <file> [file...]
-Options: --from/--in fmt --to/--out fmt --patch f --merge-patch f --seq -R -s -e -f -L dir
+Options: --from fmt --to fmt --patch f --merge-patch f --seq -R -s -e -f -L dir
          -g/--glob pat --files-from f --no-ignore --config file --no-config
          --arg k v --argjson k v --rawfile k f --slurpfile k f
-         --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N --unread-entities
+         --yaml-schema core|json|failsafe|1.1 --merge-keys --unread-entities
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
          --indent N|--tab|-c|-S|-a --reflow -i|--in-place|--check|-d|--diff [--report lines|json|sarif|github|gitlab|junit]
          --baseline-root dir --dups policy --max-depth N --max-memory N --max-steps N --max-nodes N --expansion-limit N
@@ -107,18 +108,18 @@ HELP_DIFF :: `Usage: stury diff [options] <old> <new>
 Options: --patch --merge-patch --json --facts --set|--position --key [path=]member --shape --ranges
          --schema --old-schema f --new-schema f --compat backward|forward|full --report lines|json|sarif|github|gitlab|junit
          --schema-ref dir --schema-draft d --format-assert --xml-arrays schema
-         --from/--in fmt --seq --config file --no-config --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
+         --from fmt --seq --config file --no-config --yaml-schema core|json|failsafe|1.1 --merge-keys
          --sheet name|idx --all-sheets
          --dups policy --max-depth N --max-memory N --max-nodes N --expansion-limit N
 Note: --schema/--old-schema/--new-schema accept JSON Schema, SQL DDL (.sql/.ddl), XSD (.xsd), and DTD (.dtd).
 `
 
 @(private = "file")
-HELP_SCHEMA :: `Usage: stury schema <infer|sample|odin|gen|check|diff> [options] ...
+HELP_SCHEMA :: `Usage: stury schema <infer|sample|odin|check|diff> [options] ...
 Subcommands:
   infer   Infer a JSON Schema from input documents
   sample  Generate valid (or --invalid) sample documents from a schema
-  odin    Generate Odin struct types from a schema (alias: gen)
+  odin    Generate Odin struct types from a schema
   check   Validate input documents against a schema
   diff    Compare two schemas for compatibility
 Use stury schema <subcommand> --help for subcommand options.
@@ -126,9 +127,9 @@ Use stury schema <subcommand> --help for subcommand options.
 
 @(private = "file")
 HELP_SCHEMA_INFER :: `Usage: stury schema infer [options] [file...]
-Options: --from/--in fmt --to/--out fmt --ranges --indent N|--tab|-c
+Options: --from fmt --to fmt --ranges --indent N|--tab|-c|-S|-a
          -g/--glob pat --files-from f --no-ignore --config file --no-config
-         --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
+         --yaml-schema core|json|failsafe|1.1 --merge-keys
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes --sheet name|idx --all-sheets
          --dups policy --max-depth N --max-memory N --max-nodes N --expansion-limit N
 Note: CSV/TSV cells are strings by default; pass --infer for numeric/boolean/null typing.
@@ -137,33 +138,18 @@ Note: CSV/TSV cells are strings by default; pass --infer for numeric/boolean/nul
 @(private = "file")
 HELP_SCHEMA_SAMPLE :: `Usage: stury schema sample [options] <schema>
 Options: --seed N --count N --invalid --comments --config file --no-config
-         --from/--in fmt --to/--out fmt --indent N|--tab|-c|-S|-a
-         --yaml-schema core|json|failsafe|1.1 --out-delimiter c --out-comment c --out-no-header --crlf
+         --from fmt --to fmt --indent N|--tab|-c|-S|-a
+         --yaml-schema core|json|failsafe|1.1 --merge-keys --out-delimiter c --out-comment c --out-no-header --crlf
          --schema-ref dir --schema-draft 4|6|7|2019-09|2020-12 --format-assert
+         --dups policy --max-depth N --max-memory N --max-nodes N --expansion-limit N
 `
 
 @(private = "file")
-HELP_SCHEMA_ODIN :: `Usage: stury schema odin|gen [options] <schema>
-Options: --package name --from/--in fmt --config file --no-config
+HELP_SCHEMA_ODIN :: `Usage: stury schema odin [options] <schema>
+Options: --package name --from fmt --config file --no-config
+         --yaml-schema core|json|failsafe|1.1 --merge-keys
          --schema-ref dir --schema-draft 4|6|7|2019-09|2020-12 --format-assert
-`
-
-@(private = "file")
-HELP_SCHEMA_CHECK :: `Usage: stury schema check [options] [file...]
-       stury schema check --filter <expr> [--jsonpath|--sql] --schema <file> [options]
-Options: --filter expr --jsonpath/--path --sql -f -n -s -R -L dir --arg k v --argjson k v
-         --from/--in fmt --seq -g/--glob pat --files-from f --no-ignore --config file --no-config
-         --xml-arrays auto|always|schema --unread-entities
-         --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
-         --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
-         --sheet name|idx --all-sheets
-         --schema file --schema-ref dir --schema-draft 4|6|7|2019-09|2020-12 --format-assert
-         --max-errors N --report lines|basic|problem|json|sarif|github|gitlab|junit --redact /ptr
-         --baseline file --update-baseline file --no-baseline --baseline-root dir --explain
-         --dups policy --skip-bad --quarantine file --threads N
-         --max-depth N --max-memory N --max-nodes N --expansion-limit N
-Note: --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and DTD (.dtd or .xml with internal DOCTYPE).
-      CSV/TSV cells are strings by default; pass --infer for numeric/boolean/null typing.
+         --dups policy --max-depth N --max-memory N --max-nodes N --expansion-limit N
 `
 
 @(private = "file")
@@ -171,9 +157,9 @@ HELP_SCHEMA_DIFF :: `Usage: stury schema diff [options] <old> <new>
        stury schema diff [options] --old-schema f --new-schema f
 Options: --compat backward|forward|full --report lines|json|sarif|github|gitlab|junit --json --shape --ranges --schema
          --old-schema f --new-schema f --schema-ref dir --schema-draft d --format-assert
-         --from/--in fmt --config file --no-config --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
-         --max-depth N --max-memory N --max-nodes N --expansion-limit N
-Note: Accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and DTD (.dtd).
+         --from fmt --config file --no-config --yaml-schema core|json|failsafe|1.1 --merge-keys
+         --dups policy --max-depth N --max-memory N --max-nodes N --expansion-limit N
+Note: Accepts JSON Schema, SQL DDL (.sql/.ddl), XSD (.xsd), and DTD (.dtd).
 `
 
 @(private = "file")

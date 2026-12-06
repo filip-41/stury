@@ -18,7 +18,7 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .IR file ]
 [\-L
 .IR dir ]
-[\-\-seq] [\-\-stream|\-\-stream\-errors] [\-\-jsonpath|\-\-path|\-\-sql]
+[\-\-seq] [\-\-stream|\-\-stream\-errors] [\-\-jsonpath|\-\-sql]
 [\-\-from
 .IR format ]
 [\-\-to
@@ -228,7 +228,7 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 [\-S]
 .I schema
 .br
-.B stury schema odin|gen
+.B stury schema odin
 [\-\-from
 .IR format ]
 [\-\-package
@@ -385,7 +385,7 @@ by \fB\-\-seed\fR \fIn\fR (default 0) from \fIschema\fR.
 descriptions as comments when the \fB\-\-to\fR format supports comments.
 Exits 1 if no sample can be constructed.
 .TP
-.B schema odin \fR(alias \fBschema gen\fR)
+.B schema odin
 Generates Odin struct types and a \fBstury:lib/schema/model\fR registration
 procedure from \fIschema\fR.
 \fB\-\-package\fR \fIname\fR sets the Odin package name.
@@ -427,7 +427,7 @@ Single\-argument long options accept both \fB\-\-opt value\fR and
 \fB\-\-opt=value\fR.
 .SS Formats and Framing
 .TP
-.BI "\-\-from " format ", \-\-in " format
+.BI "\-\-from " format
 Select input format (case\-insensitive).
 Supported values: \fBjson\fR (default), \fBjsonc\fR, \fBjson5\fR,
 \fBndjson\fR (\fBjsonl\fR, \fBldjson\fR, \fBjsonlines\fR),
@@ -453,7 +453,7 @@ Without \fB\-\-from\fR, each named file's extension picks the format
 \fB.gz\fR or \fB.zst\fR suffixes for transparent decompression); stdin and
 unrecognized extensions default to \fBjson\fR.
 .TP
-.BI "\-\-to " format ", \-\-out " format
+.BI "\-\-to " format
 Select output format.
 Accepts all \fB\-\-from\fR formats plus two output\-only renderers:
 \fBtable\fR (aligned plain\-text columns with automatic right\-alignment
@@ -473,7 +473,7 @@ Duplicate object/map key handling: \fBdefault\fR, \fBlast\fR, \fBfirst\fR,
 \fBall\fR, or \fBrefuse\fR.
 .SS Query Modes, Joins, and Diagnostics
 .TP
-.B \-\-jsonpath\fR, \fB\-\-path
+.B \-\-jsonpath
 Evaluate an RFC 9535 JSONPath query (default \fB$\fR) instead of a jq
 filter.
 Cannot combine with \fB\-\-with\fR or \fB\-\-sql\fR.
@@ -566,10 +566,10 @@ In \fBcheck \-\-schema \-\-quarantine\fR, valid records pass through to
 stdout.
 .TP
 .BI \-\-redact " /ptr"
-Repeatable RFC 6901 JSON Pointer redacting offending values at or below
-\fI/ptr\fR in \fB\-\-report problem\fR,
-\fB\-\-report json|sarif|github|gitlab|junit\fR, and
-\fB\-\-quarantine\fR messages.
+Repeatable RFC 6901 JSON Pointer redacting offending values (and omitting
+source snippets) at or below \fI/ptr\fR in \fB\-\-report lines\fR,
+\fB\-\-report problem\fR, \fB\-\-report json|sarif|github|gitlab|junit\fR,
+and \fB\-\-quarantine\fR messages.
 .TP
 .BI "\-\-baseline " file ", \-\-update\-baseline " file
 In \fBcheck\fR (and \fBschema check\fR), \fB\-\-update\-baseline\fR writes
@@ -586,18 +586,20 @@ unescaped scalar text in XML and HTML).
 Output options for CSV, TSV, and plain DSV (\fB\-\-out\-no\-header\fR also
 suppresses the header row of \fB\-\-to table\fR).
 .TP
-\fB\-\-yaml\-schema\fR \fIcore|json|failsafe|1.1\fR, \fB\-\-merge\-keys\fR, \fB\-\-alias\-limit\fR \fIn\fR
+\fB\-\-yaml\-schema\fR \fIcore|json|failsafe|1.1\fR, \fB\-\-merge\-keys\fR
 YAML schema dialect for YAML input or output (\fB\-\-to yaml\fR,
-default \fBcore\fR; \fB1.1\fR/\fByaml1.1\fR enables YAML 1.1 booleans,
+default \fBcore\fR; \fB1.1\fR enables YAML 1.1 booleans,
 legacy octal, \fB0b\fR binary, numeric underscores, timestamps,
-and automatic \fB<<\fR merge keys, skipping sexagesimal), explicit
-\fB<<\fR merge key expansion, and alias byte\-expansion cap (default
-max(8 MiB, 100 * input_bytes)).
+and automatic \fB<<\fR merge keys, skipping sexagesimal), and explicit
+\fB<<\fR merge key expansion.
 .TP
-\fB\-\-xml\-arrays\fR \fIauto|always|schema\fR, \fB\-\-expansion\-limit\fR \fIn\fR, \fB\-\-unread\-entities\fR
+\fB\-\-xml\-arrays\fR \fIauto|always|schema\fR, \fB\-\-unread\-entities\fR
 XML repeated\-element array normalization (\fBschema\fR requires
-\fB\-\-schema\fR), internal DTD entity expansion cap (default
-max(8 MiB, 100 * input_bytes)), and undeclared entity handling.
+\fB\-\-schema\fR) and undeclared entity handling.
+.TP
+\fB\-\-expansion\-limit\fR \fIn\fR
+Cap total expanded bytes from YAML aliases and internal DTD entities
+(default max(8 MiB, 100 * input_bytes)).
 .TP
 \fB\-\-sheet\fR \fIname|idx\fR, \fB\-\-all\-sheets\fR
 Select a worksheet by exact name or 0\-based index (or set the sheet name

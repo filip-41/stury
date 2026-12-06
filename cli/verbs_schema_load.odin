@@ -22,6 +22,7 @@ Ref_Ctx :: struct {
 	budget:          tape.Budget,
 	yaml_schema:     tape.Yaml_Dialect,
 	yaml_schema_set: bool,
+	merge_keys:      bool,
 	alloc:           runtime.Allocator,
 }
 
@@ -157,7 +158,7 @@ schema_vfs_load_doc :: proc(data: rawptr, uri: string, alloc: runtime.Allocator)
 	path := file_uri_to_path(uri)
 	dsp, _, has_fmt := detect_path_format(path)
 	te, has_te := engine.entry_of_spec(dsp)
-	if !has_fmt || !has_te || (te.id == rc.default_id && !(te.family == .Yaml && rc.yaml_schema_set)) {
+	if !has_fmt || !has_te || (te.id == rc.default_id && !(te.family == .Yaml && (rc.yaml_schema_set || rc.merge_keys))) {
 		return {}, false, false, {}
 	}
 	raw, rok := schema_vfs_read_contained(rc, uri, alloc)
@@ -165,10 +166,16 @@ schema_vfs_load_doc :: proc(data: rawptr, uri: string, alloc: runtime.Allocator)
 		return {}, false, false, {}
 	}
 	bo := tape.Options{budget = rc.budget, dups = rc.dups}
-	if te.family == .Yaml && rc.yaml_schema_set {
-		bo.format = tape.Yaml_Options{dialect = rc.yaml_schema}
+	sp_load := te.spec
+	if te.family == .Yaml {
+		if rc.yaml_schema_set {
+			bo.format = tape.Yaml_Options{dialect = rc.yaml_schema}
+		}
+		if rc.merge_keys || (rc.yaml_schema_set && rc.yaml_schema == .Yaml_1_1) {
+			sp_load = engine.spec_of_id(.Yaml_Merge)
+		}
 	}
-	built, berr := engine.build(raw, te.spec, bo, alloc)
+	built, berr := engine.build(raw, sp_load, bo, alloc)
 	if berr != nil {
 		delete(raw, alloc)
 		return {}, false, false, schema.Error{
@@ -322,11 +329,13 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 
 	dir := o.schema_ref if o.schema_ref != "" else filepath.dir(path)
 	if dir == "" { dir = "." }
-	schema_from := o.command == .Schema && o.schema_verb != .Check && o.has_from
+	is_diff_two_schema := o.command == .Diff && (o.schema_flag_set || (o.old_schema != "" && o.new_schema != ""))
+	schema_from := ((o.command == .Schema && o.schema_verb != .Check) || is_diff_two_schema) && o.has_from
 	sp := o.from_spec if schema_from else engine.spec_of_id(.Json)
 	if !schema_from {
 		if dsp, _, ok := detect_path_format(path); ok { sp = dsp }
 	}
+	sp = promote_yaml_spec(o, sp)
 	se, _ := engine.entry_of_spec(sp)
 	schema_r := engine.schema_reader(se.id)
 	default_id := se.id
@@ -341,6 +350,7 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 		budget          = o.budget,
 		yaml_schema     = o.yaml_schema,
 		yaml_schema_set = o.yaml_schema_set,
+		merge_keys      = o.merge_keys,
 		alloc           = alloc,
 	}
 	base_uri := path

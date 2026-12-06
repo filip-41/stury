@@ -96,7 +96,7 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	out_stream_init(&osink, stdout_w, o.unbuffered, false, rctx_wrote_ptr(rctx))
 
 	two_named := o.old_schema != "" && o.new_schema != ""
-	schema_two := (o.schema_file != "" || o.schema_flag_set) && len(o.files) == 2 && o.old_schema == "" && o.new_schema == ""
+	schema_two := o.schema_flag_set && len(o.files) == 2 && o.old_schema == "" && o.new_schema == ""
 	if two_named || schema_two {
 		sa, _, oka := compile_schema_file(o, o.old_schema if two_named else o.files[0], stderr_w, alloc, stdin_override)
 		sb, _, okb := compile_schema_file(o, o.new_schema if two_named else o.files[1], stderr_w, alloc, stdin_override)
@@ -108,8 +108,8 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		return report_stdout_error(stderr_w, osink.io_err) if !out_stream_flush(&osink) else code
 	}
 
-	if (o.schema_file != "" || o.old_schema != "" || o.new_schema != "") && len(o.files) == 1 {
-		sp_file := o.schema_file if o.schema_file != "" else o.old_schema if o.old_schema != "" else o.new_schema
+	if (o.old_schema != "" || o.new_schema != "") && len(o.files) == 1 {
+		sp_file := o.old_schema if o.old_schema != "" else o.new_schema
 		sc, _, ok := compile_schema_file(o, sp_file, stderr_w, alloc, stdin_override)
 		defer if !fast_exit { schema.destroy(sc) }
 		if !ok { return EXIT_USAGE }

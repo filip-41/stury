@@ -44,8 +44,9 @@ check_one_file :: proc(
 
 	include_file := !single_file || o.walked || (o.each && !o.no_filename)
 	unbounded_ci := o.baseline_file != "" || o.update_baseline_file != ""
-	cap_ci_errs := o.max_errors if (ci_rep != nil && !unbounded_ci) else 0
-	can_parallel := bl_filter == nil && .Parallel_Check_Lines in e.caps && !o.unbuffered && !qw.active && !o.skip_bad && cap_ci_errs == 0
+	cap_errs := o.max_errors if !unbounded_ci else 0
+	cap_ci_errs := cap_errs if ci_rep != nil else 0
+	can_parallel := bl_filter == nil && .Parallel_Check_Lines in e.caps && !o.unbuffered && !qw.active && !o.skip_bad && cap_errs == 0
 	cur_runner := runner
 	if cur_runner == nil && o.threads != 1 && fr == .Lines && len(src) >= CHECK_PARALLEL_MIN_BYTES && can_parallel {
 		cur_runner = ensure_lazy_pool(nil, lazy_pool, has_lazy_pool, o, i64(len(src)) if single_file else 0)
@@ -119,7 +120,7 @@ check_one_file :: proc(
 					worst = max(worst, rc_err)
 				} else {
 					prev_f := len(ci_rep.findings) if ci_rep != nil else 0
-					if !report_tape_error(ci_rep, stderr_w, disp, err, src, sp, o.skip_bad, nil, 0, &file_lidx, cap_ci_errs, &errs_shown) {
+					if !report_tape_error(ci_rep, stderr_w, disp, err, src, sp, o.skip_bad, nil, 0, &file_lidx, cap_errs, &errs_shown) {
 						return EXIT_RUNTIME, false
 					}
 					note_unrecorded(ci_rep, cap_ci_errs, prev_f, EXIT_RUNTIME, unrecorded_worst)
@@ -149,7 +150,7 @@ check_one_file :: proc(
 						worst = max(worst, rc_err)
 					} else {
 						prev_f := len(ci_rep.findings) if ci_rep != nil else 0
-						if !report_tape_error(ci_rep, stderr_w, disp, berr, rec, sp, o.skip_bad, src, rinfo.lo, &file_lidx, cap_ci_errs, &errs_shown) {
+						if !report_tape_error(ci_rep, stderr_w, disp, berr, rec, sp, o.skip_bad, src, rinfo.lo, &file_lidx, cap_errs, &errs_shown) {
 							return EXIT_RUNTIME, false
 						}
 						note_unrecorded(ci_rep, cap_ci_errs, prev_f, EXIT_RUNTIME, unrecorded_worst)
@@ -167,7 +168,7 @@ check_one_file :: proc(
 				worst = max(worst, bl_filter_tape_error(bl_filter, stderr_w, disp, it.tail_err, src, sp, alloc = alloc))
 			} else {
 				prev_f := len(ci_rep.findings) if ci_rep != nil else 0
-				if !report_tape_error(ci_rep, io.Writer{}, disp, it.tail_err, src, sp, false, nil, 0, &file_lidx, cap_ci_errs, &errs_shown) {
+				if !report_tape_error(ci_rep, io.Writer{}, disp, it.tail_err, src, sp, false, nil, 0, &file_lidx, cap_errs, &errs_shown) {
 					return EXIT_RUNTIME, false
 				}
 				note_unrecorded(ci_rep, cap_ci_errs, prev_f, EXIT_RUNTIME, unrecorded_worst)

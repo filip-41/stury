@@ -76,7 +76,8 @@ format_single_doc_to :: proc(
 	}
 	need_yaml_materialize := o.to_render == .None && e.tabular && to_e.family == .Yaml
 	need_tabular_records := o.to_render == .None && (e.tabular || .Columnar_Buffered_Write in e.caps) && to_e.family == .Json && (o.to_framing == .Lines || o.to_framing == .Seq)
-	if o.to_render != .None || need_xml_schema || need_yaml_materialize || need_tabular_records {
+	need_dsv_grow := o.to_render == .None && to_e.tabular && eff_wopts.grow_header
+	if o.to_render != .None || need_xml_schema || need_yaml_materialize || need_tabular_records || need_dsv_grow {
 		doc, berr := engine.build(src, sp, ro, alloc)
 		if berr != nil { return {}, berr }
 		defer tape.destroy_document(&doc)
@@ -89,7 +90,15 @@ format_single_doc_to :: proc(
 			if werr := write_doc_render_to(dst_w, &doc, o.to_render, {sort_keys = o.sort_keys, compact = o.compact, no_header = o.dsv_out.no_header}, alloc); werr != nil {
 				return {}, werr
 			}
-			return {}, nil
+			return doc_fact_kinds(&doc), nil
+		}
+		if need_dsv_grow {
+			one_doc := [1]tape.Document{doc}
+			wtxt, wdr, werr := fmt_docs_to_tabular(one_doc[:], .Single, o, to_sp, eff_wopts, alloc)
+			if werr != nil { return wdr, werr }
+			defer delete(wtxt, alloc)
+			if !write_all_to(eff_w, wtxt) { return wdr, engine.Write_Error(io.Error.Short_Write) }
+			return wdr, nil
 		}
 		if need_yaml_materialize {
 			tt: engine.Write_Token_Tape
@@ -139,6 +148,14 @@ format_single_doc_to :: proc(
 }
 
 @(private = "file")
+doc_fact_kinds :: proc(doc: ^tape.Document) -> (kinds: tape.Facts) {
+	for f in doc.facts {
+		kinds += {f.kind}
+	}
+	return kinds
+}
+
+@(private = "file")
 write_dropped_facts_note :: proc(stderr_w: io.Writer, disp: string, dropped: tape.Facts) {
 	if stderr_w.procedure == nil || dropped == {} { return }
 	Group :: struct {
@@ -182,7 +199,7 @@ fmt_docs_to_tabular :: proc(
 	to_sp: engine.Spec,
 	wopts: engine.Write_Options,
 	alloc: runtime.Allocator,
-) -> ([]u8, engine.Write_Error) {
+) -> ([]u8, tape.Facts, engine.Write_Error) {
 	buf: bytes.Buffer
 	bytes.buffer_init_allocator(&buf, 0, 256, alloc)
 	defer bytes.buffer_destroy(&buf)
@@ -190,7 +207,7 @@ fmt_docs_to_tabular :: proc(
 	tw_opts.framing = .Lines
 	tw: engine.Dsv_Writer
 	if serr := engine.dsv_writer_start(&tw, to_sp, tw_opts, bytes.buffer_to_stream(&buf), alloc); serr != nil {
-		return nil, serr
+		return nil, {}, serr
 	}
 	for &d in docs {
 		unwrap_array := false
@@ -209,7 +226,7 @@ fmt_docs_to_tabular :: proc(
 			it, _, cerr := tape.children(r, tape.ROOT, alloc)
 			if cerr != nil {
 				engine.dsv_writer_drop(&tw)
-				return nil, cerr
+				return nil, {}, cerr
 			}
 			defer tape.destroy_children(&it)
 			for {
@@ -217,22 +234,25 @@ fmt_docs_to_tabular :: proc(
 				if p != .Found { break }
 				if terr := engine.tokens_of(&d, elem, &tw, engine.dsv_writer_token, alloc); terr != nil {
 					engine.dsv_writer_drop(&tw)
-					return nil, terr
+					return nil, {}, terr
 				}
 			}
 		} else {
 			if terr := engine.tokens_of(&d, tape.ROOT, &tw, engine.dsv_writer_token, alloc); terr != nil {
 				engine.dsv_writer_drop(&tw)
-				return nil, terr
+				return nil, {}, terr
 			}
 		}
 	}
 	if _, eerr := engine.dsv_writer_end(&tw); eerr != nil {
-		return nil, eerr
+		return nil, {}, eerr
 	}
+	dr: tape.Facts
+	for &d in docs { dr += doc_fact_kinds(&d) }
+	if o.dsv_out.comment != 0 { dr -= {.Comment} }
 	cloned, cerr := slice.clone(bytes.buffer_to_bytes(&buf), alloc)
-	if cerr != nil { return nil, runtime.Allocator_Error.Out_Of_Memory }
-	return cloned, nil
+	if cerr != nil { return nil, dr, runtime.Allocator_Error.Out_Of_Memory }
+	return cloned, dr, nil
 }
 
 @(private = "file")
@@ -365,9 +385,10 @@ fmt_one_file :: proc(
 				return EXIT_RUNTIME, false, false
 			}
 			wtxt: []u8
+			wdr: tape.Facts
 			werr: engine.Write_Error
 			if to_e.tabular {
-				wtxt, werr = fmt_docs_to_tabular(docs[:], fr, o, to_sp, wopts, alloc)
+				wtxt, wdr, werr = fmt_docs_to_tabular(docs[:], fr, o, to_sp, wopts, alloc)
 			} else if .Columnar_Buffered_Write in to_e.caps {
 				if to_one_doc && docs_written^ >= 1 {
 					_ = out_stream_flush(osink)
@@ -393,14 +414,16 @@ fmt_one_file :: proc(
 						} else {
 							cwopts := wopts
 							cwopts.node = tape.Node_Index(1) if len(docs) == 1 else tape.ROOT
-							wtxt, _, werr = engine.write(&tdoc, to_sp, cwopts, alloc)
+							wtxt, wdr, werr = engine.write(&tdoc, to_sp, cwopts, alloc)
 						}
 					}
 				}
 				if werr == nil { docs_written^ += 1 }
 			} else if len(docs) == 1 {
+				wdr = doc_fact_kinds(&docs[0])
 				wtxt, werr = write_doc_render(&docs[0], o.to_render, {sort_keys = o.sort_keys, compact = o.compact, no_header = o.dsv_out.no_header}, alloc)
 			} else {
+				for &d in docs { wdr += doc_fact_kinds(&d) }
 				ropts := engine.Render_Options{sort_keys = o.sort_keys, compact = o.compact, no_header = o.dsv_out.no_header}
 				if o.to_render == .Table {
 					wtxt, werr = engine.write_table_docs(docs[:], ropts, alloc)
@@ -413,6 +436,7 @@ fmt_one_file :: proc(
 				return fcode, false, fcode == EXIT_USAGE
 			}
 			defer delete(wtxt, alloc)
+			if o.diff_facts && wdr != {} { write_dropped_facts_note(stderr_w, disp, wdr) }
 			return fmt_commit_output(o, p, disp, src, wtxt, e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep)
 		}
 

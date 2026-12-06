@@ -71,9 +71,6 @@
         },
         "expansion_limit": {
           "$ref": "#/$defs/n12"
-        },
-        "alias_limit": {
-          "$ref": "#/$defs/n12"
         }
       },
       "additionalProperties": false

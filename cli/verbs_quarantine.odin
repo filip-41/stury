@@ -307,7 +307,7 @@ free_problem_entries :: proc(me: []model.Error_Entry, owned_ptrs: []bool, alloc:
 	delete(owned_ptrs, alloc)
 }
 
-@(private = "file")
+@(private)
 pointer_matches_redact :: proc(pointer: string, patterns: []string) -> bool {
 	for pat in patterns {
 		if len(pat) == 0 { return true }

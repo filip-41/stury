@@ -15,6 +15,7 @@ Comp_Scope :: enum u8 {
 	Fmt,
 	Edit,
 	Diff,
+	Schema_Diff,
 	Infer,
 	Sample,
 	Odin,
@@ -26,7 +27,7 @@ Comp_Scope :: enum u8 {
 Comp_Scopes :: bit_set[Comp_Scope]
 
 @(private = "file")
-SC_ALL :: Comp_Scopes{.Root, .Check, .Fmt, .Edit, .Diff, .Infer, .Sample, .Odin}
+SC_ALL :: Comp_Scopes{.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer, .Sample, .Odin}
 @(private = "file")
 SC_WALK :: Comp_Scopes{.Root, .Check, .Fmt, .Edit, .Infer}
 @(private = "file")
@@ -34,13 +35,13 @@ SC_DSV_IN :: Comp_Scopes{.Root, .Check, .Fmt, .Edit, .Infer}
 @(private = "file")
 SC_DSV_OUT :: Comp_Scopes{.Root, .Fmt, .Sample}
 @(private = "file")
-SC_YAML_IN :: Comp_Scopes{.Root, .Check, .Fmt, .Edit, .Diff, .Infer}
+SC_YAML_IN :: Comp_Scopes{.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer, .Sample, .Odin}
 @(private = "file")
 SC_LAYOUT :: Comp_Scopes{.Root, .Fmt, .Edit, .Infer, .Sample}
 @(private = "file")
-SC_BUDGET :: Comp_Scopes{.Root, .Check, .Fmt, .Edit, .Diff, .Infer}
+SC_BUDGET :: Comp_Scopes{.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer, .Sample, .Odin}
 @(private = "file")
-SC_SCHEMA_OPTS :: Comp_Scopes{.Root, .Check, .Fmt, .Diff, .Sample, .Odin}
+SC_SCHEMA_OPTS :: Comp_Scopes{.Root, .Check, .Fmt, .Diff, .Schema_Diff, .Sample, .Odin}
 
 @(private)
 Comp_Val :: enum u8 {
@@ -94,7 +95,6 @@ COMP_SCHEMA_VERBS := [?]Comp_Cmd{
 	{"infer",  "Infer a JSON Schema from input documents"},
 	{"sample", "Generate valid or invalid sample documents from a schema"},
 	{"odin",   "Generate Odin struct types from a schema"},
-	{"gen",    "Alias for schema odin"},
 	{"check",  "Validate input documents or filters against a schema"},
 	{"diff",   "Compare two schemas for compatibility"},
 }
@@ -104,9 +104,7 @@ COMP_SCHEMA_VERBS := [?]Comp_Cmd{
 COMP_FLAGS := [?]Comp_Flag{
 	// Formats & framing
 	{"from",            "",  "Input format", .Format_In, SC_ALL, false},
-	{"in",              "",  "Alias for --from", .Format_In, SC_ALL, false},
 	{"to",              "",  "Output format", .Format_Out, {.Root, .Fmt, .Edit, .Infer, .Sample}, false},
-	{"out",             "",  "Alias for --to", .Format_Out, {.Root, .Fmt, .Edit, .Infer, .Sample}, false},
 	{"seq",             "",  "Use RFC 7464 JSON text sequences", .None, {.Root, .Check, .Fmt, .Edit, .Diff}, false},
 	{"dups",            "",  "Duplicate object key policy", .Dups, SC_BUDGET + {.Serve}, false},
 	// Query & input modes
@@ -117,13 +115,12 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"library-path",    "L", "Search directory for jq modules", .Dir, {.Root, .Check, .Edit, .Serve}, true},
 	{"arg",             "",  "Bind string variable", .Pair_Any, {.Root, .Check, .Edit}, true},
 	{"argjson",         "",  "Bind JSON value variable", .Pair_Any, {.Root, .Check, .Edit}, true},
-	{"rawfile",         "",  "Bind file contents as string variable", .Pair_File, {.Root, .Edit}, true},
-	{"slurpfile",       "",  "Bind file values as array variable", .Pair_File, {.Root, .Edit}, true},
+	{"rawfile",         "",  "Bind file contents as string variable", .Pair_File, {.Root, .Check, .Edit}, true},
+	{"slurpfile",       "",  "Bind file values as array variable", .Pair_File, {.Root, .Check, .Edit}, true},
 	{"with",            "",  "Bind named auxiliary input source", .Any, {.Root}, true},
-	{"args",            "",  "Remaining arguments as string array", .None, {.Root}, false},
-	{"jsonargs",        "",  "Remaining arguments as JSON array", .None, {.Root}, false},
+	{"args",            "",  "Remaining arguments as string array", .None, {.Root, .Edit}, false},
+	{"jsonargs",        "",  "Remaining arguments as JSON array", .None, {.Root, .Edit}, false},
 	{"jsonpath",        "",  "Evaluate filter as RFC 9535 JSONPath", .None, {.Root, .Check}, false},
-	{"path",            "",  "Alias for --jsonpath", .None, {.Root, .Check}, false},
 	{"sql",             "",  "Evaluate filter as stateless SQL", .None, {.Root, .Check}, false},
 	{"exit-status",     "e", "Set exit status based on last output", .None, {.Root, .Edit}, false},
 	{"stream",          "",  "Parse input in streaming mode", .None, {.Root}, false},
@@ -139,10 +136,10 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"compact-output",  "c", "Compact output", .None, SC_LAYOUT, false},
 	{"indent",          "",  "Spaces per indentation level (-1..7)", .Any, SC_LAYOUT, false},
 	{"tab",             "",  "Use tabs for indentation", .None, SC_LAYOUT, false},
-	{"sort-keys",       "S", "Sort object keys on output", .None, {.Root, .Fmt, .Edit, .Sample}, false},
-	{"ascii-output",    "a", "Escape non-ASCII characters in output", .None, {.Root, .Fmt, .Edit, .Sample}, false},
-	{"color-output",    "C", "Colorize output", .None, {.Root, .Fmt}, false},
-	{"monochrome-output", "M", "Disable colored output", .None, {.Root, .Fmt}, false},
+	{"sort-keys",       "S", "Sort object keys on output", .None, {.Root, .Fmt, .Edit, .Infer, .Sample}, false},
+	{"ascii-output",    "a", "Escape non-ASCII characters in output", .None, {.Root, .Fmt, .Edit, .Infer, .Sample}, false},
+	{"color-output",    "C", "Colorize output", .None, {.Root}, false},
+	{"monochrome-output", "M", "Disable colored output", .None, {.Root}, false},
 	{"raw-output",      "r", "Output raw strings without JSON quotes", .None, {.Root}, false},
 	{"join-output",     "j", "Raw output without trailing newline", .None, {.Root}, false},
 	{"raw-output0",     "",  "Raw output terminated by NUL byte", .None, {.Root}, false},
@@ -158,9 +155,8 @@ COMP_FLAGS := [?]Comp_Flag{
 	// Format-specific options
 	{"xml-arrays",      "",  "XML repeated-element array policy", .Xml_Arrays, {.Root, .Check, .Fmt, .Diff}, false},
 	{"unread-entities", "",  "Tolerate unknown XML entities", .None, {.Root, .Check, .Fmt, .Edit}, false},
-	{"yaml-schema",     "",  "YAML tag resolution dialect", .Yaml_Schema, SC_YAML_IN + {.Sample}, false},
+	{"yaml-schema",     "",  "YAML tag resolution dialect", .Yaml_Schema, SC_YAML_IN, false},
 	{"merge-keys",      "",  "Resolve YAML 1.1 merge keys", .None, SC_YAML_IN, false},
-	{"alias-limit",     "",  "Limit YAML alias expansions", .Any, SC_YAML_IN, false},
 	{"delimiter",       "",  "Input DSV field delimiter", .Any, SC_DSV_IN, false},
 	{"comment",         "",  "Input DSV comment character", .Any, SC_DSV_IN, false},
 	{"no-header",       "",  "Treat CSV/TSV/XLSX/ODS input as headerless", .None, SC_DSV_IN, false},
@@ -177,14 +173,14 @@ COMP_FLAGS := [?]Comp_Flag{
 	// Schema, check, baselines & CI reporting
 	{"filter",          "",  "Statically check filter against --schema", .Any, {.Check}, false},
 	{"schema",          "",  "Schema file (JSON Schema, SQL DDL, XSD, DTD)", .File, {.Root, .Check, .Fmt}, false},
-	{"schema",          "",  "Compare two schema files", .None, {.Diff}, false},
-	{"old-schema",      "",  "Old schema file for comparison", .File, {.Diff}, false},
-	{"new-schema",      "",  "New schema file for comparison", .File, {.Diff}, false},
+	{"schema",          "",  "Compare two schema files", .None, {.Diff, .Schema_Diff}, false},
+	{"old-schema",      "",  "Old schema file for comparison", .File, {.Diff, .Schema_Diff}, false},
+	{"new-schema",      "",  "New schema file for comparison", .File, {.Diff, .Schema_Diff}, false},
 	{"schema-ref",      "",  "Base directory for external schema references", .Dir, SC_SCHEMA_OPTS + {.Serve}, false},
 	{"schema-draft",    "",  "JSON Schema draft version", .Schema_Draft, SC_SCHEMA_OPTS + {.Serve}, false},
 	{"format-assert",   "",  "Enforce JSON Schema format assertions", .None, SC_SCHEMA_OPTS + {.Serve}, false},
 	{"max-errors",      "",  "Maximum validation errors to report", .Any, {.Check, .Fmt}, false},
-	{"report",          "",  "Diagnostic report format", .Report, {.Check, .Fmt, .Edit, .Diff}, false},
+	{"report",          "",  "Diagnostic report format", .Report, {.Check, .Fmt, .Edit, .Diff, .Schema_Diff}, false},
 	{"redact",          "",  "Redact values at RFC 6901 JSON Pointer", .Any, {.Check}, true},
 	{"baseline",        "",  "Suppress findings recorded in baseline file", .File, {.Check}, false},
 	{"update-baseline", "",  "Write current findings to baseline file", .File, {.Check}, false},
@@ -199,14 +195,14 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"merge-patch",     "",  "Apply RFC 7396 JSON Merge Patch file", .File, {.Edit}, false},
 	{"patch",           "",  "Emit RFC 6902 JSON Patch", .None, {.Diff}, false},
 	{"merge-patch",     "",  "Emit RFC 7396 JSON Merge Patch", .None, {.Diff}, false},
-	{"json",            "",  "Emit structured JSON output", .None, {.Diff, .Config}, false},
+	{"json",            "",  "Emit structured JSON output", .None, {.Diff, .Schema_Diff, .Config}, false},
 	{"facts",           "",  "Include comments/tags/anchors or report dropped facts", .None, {.Fmt, .Diff}, false},
 	{"set",             "",  "Compare arrays as unordered sets", .None, {.Diff}, false},
 	{"position",        "",  "Compare arrays strictly by index", .None, {.Diff}, false},
 	{"key",             "",  "Match array objects by member key", .Any, {.Diff}, true},
-	{"shape",           "",  "Compare inferred schemas of two documents", .None, {.Diff}, false},
-	{"compat",          "",  "Schema compatibility check mode", .Compat, {.Diff}, false},
-	{"ranges",          "",  "Record observed numeric and string bounds", .None, {.Diff, .Infer}, false},
+	{"shape",           "",  "Compare inferred schemas of two documents", .None, {.Diff, .Schema_Diff}, false},
+	{"compat",          "",  "Schema compatibility check mode", .Compat, {.Diff, .Schema_Diff}, false},
+	{"ranges",          "",  "Record observed numeric and string bounds", .None, {.Diff, .Schema_Diff, .Infer}, false},
 	{"seed",            "",  "Deterministic RNG seed", .Any, {.Sample}, false},
 	{"count",           "",  "Number of samples to generate", .Any, {.Sample}, false},
 	{"invalid",         "",  "Generate schema-violating samples", .None, {.Sample}, false},
@@ -221,14 +217,14 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"max-conns",         "",  "Maximum concurrent client connections", .Any, {.Serve}, false},
 	{"allow-files",       "",  "Allow contained file paths, jq imports, and external $ref loads", .None, {.Serve}, false},
 	// Resilience & resource budgets
-	{"skip-bad",        "",  "Skip malformed records", .None, {.Root, .Check, .Fmt}, false},
-	{"quarantine",      "",  "Write bad or invalid records to JSONL file", .File, {.Root, .Check, .Fmt}, false},
+	{"skip-bad",        "",  "Skip malformed records", .None, {.Root, .Check}, false},
+	{"quarantine",      "",  "Write bad or invalid records to JSONL file", .File, {.Root, .Check}, false},
 	{"threads",         "",  "Number of worker threads", .Any, {.Root, .Check, .Fmt}, false},
 	{"max-depth",       "",  "Maximum container nesting depth", .Any, SC_BUDGET + {.Serve}, false},
 	{"max-memory",      "",  "Maximum memory budget in bytes", .Any, SC_BUDGET + {.Serve}, false},
-	{"max-steps",       "",  "Maximum jq execution steps", .Any, {.Root, .Edit, .Serve}, false},
+	{"max-steps",       "",  "Maximum jq execution steps", .Any, {.Root, .Check, .Edit, .Serve}, false},
 	{"max-nodes",       "",  "Maximum tape node budget", .Any, SC_BUDGET + {.Serve}, false},
-	{"expansion-limit", "",  "Maximum alias or entity expansion budget", .Any, SC_BUDGET + {.Serve}, false},
+	{"expansion-limit", "",  "Maximum YAML alias or XML entity expansion budget", .Any, SC_BUDGET + {.Serve}, false},
 	// Meta
 	{"build-configuration", "", "Print build configuration", .None, {.Root}, false},
 	{"version",         "V", "Print version", .None, {.Root}, false},

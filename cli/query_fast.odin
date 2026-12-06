@@ -219,6 +219,25 @@ exec_query_dups_first :: proc(
 		defer query.release(&worker.h, dv)
 		res: engine.Exec_Result
 		if query.type_of(dv) != .Array {
+			ex := cw_extra(worker)
+			meta := engine.Record_Meta{file_index = fidx, file_path = disp, record_index = 0}
+			ex.file_name, ex.hook_ctx.file_path, ex.hook_ctx.line_number = disp, disp, 1
+			ee: engine.Exec_Error
+			if sh.lang == .Jsonpath {
+				ee = stury.session_eval_jp_value(worker, query.retain(dv), meta, emit)
+			} else if sh.lang == .Sql {
+				ee = stury.session_eval_sql_value(worker, query.retain(dv), true, meta, emit)
+			} else {
+				ee = stury.session_run_jq_value(worker, &worker.run, query.retain(dv), meta, emit, true)
+				if ee == .Failed {
+					report_jq_record_error(sh, worker, meta, true)
+					ee = .None
+				} else {
+					stury.session_merge_outcome(&sh.session, worker, stury.order_key_of(meta), ee, true, rec_failed = false)
+				}
+			}
+			res.records = 1
+			res.err = ee
 			return res
 		}
 		c, cs := query.cursor_open(&worker.h, dv)

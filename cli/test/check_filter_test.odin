@@ -98,7 +98,7 @@ check_filter_jq_and_jsonpath_over_json_schema_and_ddl :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(r.stderr, "$.items[*].suk") && strings.contains(r.stderr, `did you mean "sku"?`), r.stderr)
 	}
 	{
-		r := invoke({"check", "--path", "--filter", `$.items[?@.qyt > 0]`, "--schema", json_sch})
+		r := invoke({"check", "--jsonpath", "--filter", `$.items[?@.qyt > 0]`, "--schema", json_sch})
 		defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 1)
 		testing.expect(t, strings.contains(r.stderr, `did you mean "qty"?`), r.stderr)

@@ -243,7 +243,7 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 		desc, ierr := schema.inferred(&inf, alloc)
 		if ierr != nil { return EXIT_RUNTIME }
 		defer if !fast_exit { engine.destroy_schema_description(&desc) }
-		jopts := engine.Write_Options{indent = 0 if o.compact else u8(max(o.indent, 0)), tab = o.tab && !o.compact}
+		jopts := engine.Write_Options{indent = 0 if o.compact else u8(max(o.indent, 0)), tab = o.tab && !o.compact, sort_keys = o.sort_keys, ascii = o.ascii}
 		sdoc, werr := schema.write_schema(&desc, alloc)
 		if werr.kind != .None {
 			fmt.wprintf(stderr_w, "stury: error: %s\n", werr.message)
@@ -273,7 +273,7 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 			}
 			sout := SOut{
 				osink = &osink, o = o, alloc = alloc, is_yaml = to_is_yaml,
-				json_opts = {indent = u8(max(o.indent, 0)) if o.indent_set && !o.compact else 0, tab = o.tab && !o.compact},
+				json_opts = {indent = u8(max(o.indent, 0)) if o.indent_set && !o.compact else 0, tab = o.tab && !o.compact, sort_keys = o.sort_keys, ascii = o.ascii},
 			}
 			sopts := schema.Sample_Options{seed = o.seed, count = o.count if o.count > 0 else 1, invalid = o.invalid, format_assert = o.format_assert, comments = o.comments}
 			serr := schema.sample_each(sc.description, sopts, proc(doc: ^tape.Document, user: rawptr) {

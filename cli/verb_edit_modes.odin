@@ -244,7 +244,7 @@ edit_tabular_file :: proc(
 		}
 	}
 
-	eopts := engine.Edit_Options{reflow = o.reflow, indent = 0 if o.compact else u8(max(o.indent, 0)), tab = o.tab && !o.compact}
+	eopts := engine.Edit_Options{budget = o.budget, reflow = o.reflow, indent = 0 if o.compact else u8(max(o.indent, 0)), tab = o.tab && !o.compact}
 	cres, cerr := engine.reconcile_edit(h, ov, result_val, sp, eopts, alloc)
 	if cerr != nil {
 		engine.destroy_commit_result(&cres)

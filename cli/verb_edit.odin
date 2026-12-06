@@ -130,7 +130,7 @@ edit_run_doc :: proc(
 			return parts, false, false, EXIT_RUNTIME
 		}
 	}
-	eopts := engine.Edit_Options{reflow = o.reflow, indent = 0 if o.compact else u8(max(o.indent, 0)), tab = o.tab && !o.compact}
+	eopts := engine.Edit_Options{budget = o.budget, reflow = o.reflow, indent = 0 if o.compact else u8(max(o.indent, 0)), tab = o.tab && !o.compact}
 	for v, i in outs {
 		vt := query.type_of(v)
 		last_falsy = (vt == .Null || vt == .False)

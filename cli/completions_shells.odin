@@ -47,7 +47,7 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	fmt.sbprintf(&sb, "  local drafts=\"%s\"\n", dom.drafts)
 	fmt.sbprintf(&sb, "  local shells=\"%s\"\n", dom.shells)
 	strings.write_string(&sb, "  local subcommands=\"check validate fmt edit diff schema config serve completions\"\n")
-	strings.write_string(&sb, "  local schema_verbs=\"infer sample odin gen check diff\"\n\n")
+	strings.write_string(&sb, "  local schema_verbs=\"infer sample odin check diff\"\n\n")
 
 	// Detect subcommand while skipping option arguments so `--schema diff` is not mistaken for `diff`.
 	strings.write_string(&sb, "  subcmd=\"\"\n  schema_verb=\"\"\n  local i=1\n")
@@ -67,7 +67,7 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	strings.write_string(&sb, "      esac\n")
 	strings.write_string(&sb, "    elif [ \"$subcmd\" = \"schema\" ] && [ -z \"$schema_verb\" ]; then\n")
 	strings.write_string(&sb, "      case \"$w\" in\n")
-	strings.write_string(&sb, "        infer|sample|odin|gen|check|diff) schema_verb=\"$w\" ;;\n")
+	strings.write_string(&sb, "        infer|sample|odin|check|diff) schema_verb=\"$w\" ;;\n")
 	strings.write_string(&sb, "      esac\n")
 	strings.write_string(&sb, "    fi\n")
 	strings.write_string(&sb, "    i=$((i + 1))\n")
@@ -82,8 +82,8 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	strings.write_string(&sb, "  if [[ \"$cur\" == --*=* ]]; then\n")
 	strings.write_string(&sb, "    opt=\"${cur%%=*}\"\n    val=\"${cur#*=}\"\n    local choices=\"\"\n")
 	strings.write_string(&sb, "    case \"$opt\" in\n")
-	strings.write_string(&sb, "      --from|--in) choices=\"$from_formats\" ;;\n")
-	strings.write_string(&sb, "      --to|--out) choices=\"$to_formats\" ;;\n")
+	strings.write_string(&sb, "      --from) choices=\"$from_formats\" ;;\n")
+	strings.write_string(&sb, "      --to) choices=\"$to_formats\" ;;\n")
 	strings.write_string(&sb, "      --report) choices=\"$reports\" ;;\n")
 	strings.write_string(&sb, "      --compat) choices=\"$compats\" ;;\n")
 	strings.write_string(&sb, "      --xml-arrays) choices=\"$xml_arrays\" ;;\n")
@@ -102,8 +102,8 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 
 	// Handle `--flag value`.
 	strings.write_string(&sb, "  case \"$prev\" in\n")
-	strings.write_string(&sb, "    --from|--in) COMPREPLY=( $(compgen -W \"$from_formats\" -- \"$cur\") ); declare -F __ltrim_colon_completions >/dev/null && __ltrim_colon_completions \"$cur\"; return 0 ;;\n")
-	strings.write_string(&sb, "    --to|--out) COMPREPLY=( $(compgen -W \"$to_formats\" -- \"$cur\") ); declare -F __ltrim_colon_completions >/dev/null && __ltrim_colon_completions \"$cur\"; return 0 ;;\n")
+	strings.write_string(&sb, "    --from) COMPREPLY=( $(compgen -W \"$from_formats\" -- \"$cur\") ); declare -F __ltrim_colon_completions >/dev/null && __ltrim_colon_completions \"$cur\"; return 0 ;;\n")
+	strings.write_string(&sb, "    --to) COMPREPLY=( $(compgen -W \"$to_formats\" -- \"$cur\") ); declare -F __ltrim_colon_completions >/dev/null && __ltrim_colon_completions \"$cur\"; return 0 ;;\n")
 	strings.write_string(&sb, "    --report) COMPREPLY=( $(compgen -W \"$reports\" -- \"$cur\") ); return 0 ;;\n")
 	strings.write_string(&sb, "    --compat) COMPREPLY=( $(compgen -W \"$compats\" -- \"$cur\") ); return 0 ;;\n")
 	strings.write_string(&sb, "    --xml-arrays) COMPREPLY=( $(compgen -W \"$xml_arrays\" -- \"$cur\") ); return 0 ;;\n")
@@ -139,9 +139,9 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	strings.write_string(&sb, "      schema)\n        case \"$schema_verb\" in\n")
 	fmt.sbprintf(&sb, "          infer) opts=\"%s\" ;;\n", scope_w[.Infer])
 	fmt.sbprintf(&sb, "          sample) opts=\"%s\" ;;\n", scope_w[.Sample])
-	fmt.sbprintf(&sb, "          odin|gen) opts=\"%s\" ;;\n", scope_w[.Odin])
+	fmt.sbprintf(&sb, "          odin) opts=\"%s\" ;;\n", scope_w[.Odin])
 	fmt.sbprintf(&sb, "          check) opts=\"%s\" ;;\n", scope_w[.Check])
-	fmt.sbprintf(&sb, "          diff) opts=\"%s\" ;;\n", scope_w[.Diff])
+	fmt.sbprintf(&sb, "          diff) opts=\"%s\" ;;\n", scope_w[.Schema_Diff])
 	strings.write_string(&sb, "        esac ;;\n")
 	fmt.sbprintf(&sb, "      *) opts=\"%s\" ;;\n", scope_w[.Root])
 	strings.write_string(&sb, "    esac\n    COMPREPLY=( $(compgen -W \"$opts\" -- \"$cur\") ); return 0\n  fi\n\n")
@@ -213,6 +213,7 @@ write_completions_zsh :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: runt
 	emit_fn(&sb, "_stury_fmt", .Fmt, dom)
 	emit_fn(&sb, "_stury_edit", .Edit, dom)
 	emit_fn(&sb, "_stury_diff", .Diff, dom)
+	emit_fn(&sb, "_stury_schema_diff", .Schema_Diff, dom)
 	emit_fn(&sb, "_stury_config", .Config, dom)
 	emit_fn(&sb, "_stury_serve", .Serve, dom)
 	emit_fn(&sb, "_stury_schema_infer", .Infer, dom)
@@ -223,7 +224,7 @@ write_completions_zsh :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: runt
 	for sv in COMP_SCHEMA_VERBS { fmt.sbprintf(&sb, "    '%s:%s'\n", sv.name, sv.desc) }
 	strings.write_string(&sb, "  )\n  _arguments -s -C \\\n    '(-h --help)'{-h,--help}'[Show help]' \\\n    '1:subcommand:->verb' \\\n    '*::arg:->args'\n")
 	strings.write_string(&sb, "  case \"$state\" in\n    verb) _describe -t schema-verbs 'schema subcommand' verbs ;;\n    args)\n      case \"$line[1]\" in\n")
-	strings.write_string(&sb, "        infer) _stury_schema_infer ;;\n        sample) _stury_schema_sample ;;\n        odin|gen) _stury_schema_odin ;;\n        check) _stury_check ;;\n        diff) _stury_diff ;;\n      esac ;;\n  esac\n}\n\n")
+	strings.write_string(&sb, "        infer) _stury_schema_infer ;;\n        sample) _stury_schema_sample ;;\n        odin) _stury_schema_odin ;;\n        check) _stury_check ;;\n        diff) _stury_schema_diff ;;\n      esac ;;\n  esac\n}\n\n")
 
 	strings.write_string(&sb, "_stury() {\n  local -a subcmds\n  subcmds=(\n")
 	for sc in COMP_SUBCOMMANDS { fmt.sbprintf(&sb, "    '%s:%s'\n", sc.name, sc.desc) }
@@ -268,7 +269,7 @@ write_fish_scope_flags :: proc(sb: ^strings.Builder, cond: string, scope: Comp_S
 @(private)
 write_completions_fish :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: runtime.Allocator) -> bool {
 	SUBCMDS :: "check validate fmt edit diff schema config serve completions"
-	SVERBS :: "infer sample odin gen check diff"
+	SVERBS :: "infer sample odin check diff"
 
 	sb := strings.builder_make(0, 8192, alloc)
 	defer strings.builder_destroy(&sb)
@@ -293,9 +294,9 @@ write_completions_fish :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from diff; and not __fish_seen_subcommand_from schema", .Diff, dom)
 	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from schema; and __fish_seen_subcommand_from infer", .Infer, dom)
 	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from schema; and __fish_seen_subcommand_from sample", .Sample, dom)
-	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from schema; and __fish_seen_subcommand_from odin gen", .Odin, dom)
+	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from schema; and __fish_seen_subcommand_from odin", .Odin, dom)
 	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from schema; and __fish_seen_subcommand_from check", .Check, dom)
-	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from schema; and __fish_seen_subcommand_from diff", .Diff, dom)
+	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from schema; and __fish_seen_subcommand_from diff", .Schema_Diff, dom)
 	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from config", .Config, dom)
 	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from serve", .Serve, dom)
 

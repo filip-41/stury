@@ -48,7 +48,7 @@ check_bytes_schema :: proc(
 	e, _ := engine.entry_of_spec(sp)
 	opt_fam := e.format.options if e.format != nil else .None
 	is_xml := .Xml_Arrays in e.caps
-	use_doc := (opt_fam == .Dsv && o.dsv_tolerate != {}) || (is_xml && (o.xml_tolerate != {} || o.xml_arrays != .Auto))
+	use_doc := (opt_fam == .Dsv && o.dsv_tolerate != {}) || (is_xml && (o.xml_tolerate != {} || o.xml_arrays != .Auto)) || (e.family == .Html && o.infer)
 	res: engine.Check_Result
 	if use_doc {
 		doc, berr := engine.build(src, sp, read_opts_of(o, sp, nil), alloc)
@@ -173,12 +173,24 @@ check_bytes_schema :: proc(
 			}
 			defer if lidx == nil { tape.destroy_line_index(&local_lidx) }
 			snip_buf: [1024]u8
-			for ce in entries {
+			for ce, idx in entries {
 				off := min(place_off + ce.at, u64(len(psrc)))
 				pl := tape.offset_place(psrc, use_lidx, off, 0, 1, alloc)
-				msg, _ := schema.error_message(ce, alloc)
 				loc := ce.instance_location if ce.instance_location != "" else "/"
-				if !e.binary && len(psrc) > 0 {
+				redacted := len(o.redact_paths) > 0 && pointer_matches_redact(loc, o.redact_paths[:])
+				msg: string
+				if redacted {
+					me, owned_ptrs, me_ok := make_problem_entries(entries[idx:idx + 1], alloc)
+					if me_ok {
+						msg = resolve_schema_error_msg(me[0], entries[idx:idx + 1], 0, o.redact_paths[:], alloc)
+						free_problem_entries(me, owned_ptrs, alloc)
+					} else {
+						msg, _ = schema.error_message(ce, alloc)
+					}
+				} else {
+					msg, _ = schema.error_message(ce, alloc)
+				}
+				if !e.binary && !redacted && len(psrc) > 0 {
 					if snip, has_snip := tape.error_snippet(snip_buf[:], psrc, off); has_snip {
 						fmt.wprintf(stderr_w, "%s:%d:%d: %s at %s\n%s", display, pl.line, pl.col, msg, loc, snip)
 						delete(msg, alloc)

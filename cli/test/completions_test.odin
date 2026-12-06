@@ -25,7 +25,7 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 		for tok in ([?]string{
 			"check", "validate", "fmt", "edit", "diff", "schema", "config", "serve", "completions",
 			"socket", "max-cache", "allow-files",
-			"infer", "sample", "odin", "gen",
+			"infer", "sample", "odin",
 			"table", "markdown", "ndjson", "jsonl",
 			"sarif", "github", "gitlab", "junit",
 			"backward", "forward", "full",
@@ -41,6 +41,8 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 			testing.expectf(t, strings.contains(r.stdout, tok), "completions %s missing %q", sh, tok)
 		}
 
+		testing.expect(t, !strings.contains(r.stdout, "--alias-limit"), r.stdout)
+		testing.expect(t, !strings.contains(r.stdout, "--path "), r.stdout)
 		switch sh {
 		case "bash":
 			testing.expect(t, strings.contains(r.stdout, "_stury_completions()"), r.stdout)
@@ -52,6 +54,7 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 		case "zsh":
 			testing.expect(t, strings.has_prefix(r.stdout, "#compdef stury\n"), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, "--sql["), r.stdout)
+			testing.expect(t, strings.contains(r.stdout, "_stury_schema_diff()"), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, "_stury_from_formats()"), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, "_stury_to_formats()"), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, "compadd -a fmts"), r.stdout)

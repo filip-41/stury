@@ -190,11 +190,11 @@ report_tape_error :: proc(
 	max_errors := 0,
 	errs_shown: ^int = nil,
 ) -> bool {
+	if max_errors > 0 && errs_shown != nil {
+		if errs_shown^ >= max_errors { return true }
+		errs_shown^ += 1
+	}
 	if ci_rep != nil {
-		if max_errors > 0 && errs_shown != nil {
-			if errs_shown^ >= max_errors { return true }
-			errs_shown^ += 1
-		}
 		return ci_record_tape_error(ci_rep, file, err, src, sp, place_src, place_off, lidx)
 	}
 	_ = print_tape_error(stderr_w, file, err, src, sp, ignoring = ignoring, place_src = place_src, place_off = place_off)
@@ -305,7 +305,7 @@ ci_record_schema_errors :: proc(
 				off := min(place_off + ce.at, u64(len(psrc)))
 				pl := tape.offset_place(psrc, use_lidx, off, 0, 1, alloc)
 				line, col = int(pl.line), int(pl.col)
-				if r.keep_snippets {
+				if r.keep_snippets && !(len(redact_paths) > 0 && pointer_matches_redact(inst_loc, redact_paths)) {
 					if s, sok := tape.error_snippet(snip_buf[:], psrc, off); sok {
 						snippet = s
 					}

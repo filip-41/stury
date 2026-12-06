@@ -619,7 +619,7 @@ config_defaults_families_and_anchored_exclude :: proc(t: ^testing.T) {
 		"[defaults]\n" +
 		"yaml_schema = \"1.1\"\n" +
 		"merge_keys = true\n" +
-		"alias_limit = 64\n" +
+		"expansion_limit = 64\n" +
 		"xml_arrays = \"always\"\n" +
 		"delimiter = \";\"\n" +
 		"no_header = false\n" +

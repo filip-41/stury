@@ -20,7 +20,7 @@ DEFAULTS_KEYS := [?]string{
 	"dups", "yaml_schema", "merge_keys", "xml_arrays", "unread_entities",
 	"infer", "delimiter", "comment", "no_header", "ragged", "lazy_quotes",
 	"color", "lib_dirs", "threads", "max_depth", "max_memory", "max_steps",
-	"max_nodes", "expansion_limit", "alias_limit",
+	"max_nodes", "expansion_limit",
 }
 
 @(private = "file", rodata)
