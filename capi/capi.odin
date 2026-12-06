@@ -2,12 +2,9 @@ package capi
 
 import "base:runtime"
 import "core:c"
-import "core:io"
 import "core:mem"
 import "stury:engine"
 import "stury:lib/core/tape"
-import "stury:lib/ops/edit"
-import ops_write "stury:lib/ops/write"
 
 // C99/C11 ABI core types, layout assertions, error/arena helpers, arena lifecycle, and format registry exports.
 // Zero global mutable state, caller-arena-owned outputs and diagnostics, NULL/length-checked at every entry point,
@@ -122,7 +119,7 @@ when size_of(rawptr) == 8 {
 }
 
 // Rejects signed-negative-to-size_t wraparound and lengths that cannot fit safely in Odin `int`.
-@(private)
+@(private = "file")
 MAX_C_LEN :: c.size_t(max(int) >> 1)
 
 @(private)
@@ -148,66 +145,66 @@ c_string :: proc "contextless" (p: [^]u8, n: c.size_t) -> (out: string, ok: bool
 	return string(b), true
 }
 
-// Explicit stable mappings between C ABI constants and internal Odin enums/bit_sets so
-// reordering internal Odin enum variants can never silently break the C ABI.
 @(private)
-format_id_from_c :: proc "contextless" (v: u32) -> (id: engine.Format_Id, ok: bool) {
-	switch v {
-	case STURY_FORMAT_JSON:               return .Json, true
-	case STURY_FORMAT_JSONC:              return .Jsonc, true
-	case STURY_FORMAT_JSON5:              return .Json5, true
-	case STURY_FORMAT_TOML_1_0:           return .Toml_1_0, true
-	case STURY_FORMAT_TOML_1_1:           return .Toml_1_1, true
-	case STURY_FORMAT_XML:                return .Xml, true
-	case STURY_FORMAT_CSV:                return .Csv, true
-	case STURY_FORMAT_TSV:                return .Tsv, true
-	case STURY_FORMAT_PLAIN:              return .Plain, true
-	case STURY_FORMAT_CBOR:               return .Cbor, true
-	case STURY_FORMAT_CBOR_PREFERRED:     return .Cbor_Preferred, true
-	case STURY_FORMAT_CBOR_DETERMINISTIC: return .Cbor_Deterministic, true
-	case STURY_FORMAT_CBOR_LENGTH_FIRST:  return .Cbor_Length_First, true
-	case STURY_FORMAT_YAML:               return .Yaml, true
-	case STURY_FORMAT_YAML_MERGE:         return .Yaml_Merge, true
-	case STURY_FORMAT_HTML:               return .Html, true
-	case STURY_FORMAT_HTML_FRAGMENT:      return .Html_Fragment, true
-	case STURY_FORMAT_MSGPACK:            return .Msgpack, true
-	case STURY_FORMAT_MSGPACK_COMPACT:    return .Msgpack_Compact, true
-	case STURY_FORMAT_ARROW:              return .Arrow, true
-	case STURY_FORMAT_ARROW_STREAM:       return .Arrow_Stream, true
-	case STURY_FORMAT_PARQUET:            return .Parquet, true
-	case STURY_FORMAT_XLSX:               return .Xlsx, true
-	case STURY_FORMAT_ODS:                return .Ods, true
+parse_input_and_format :: proc "contextless" (src: [^]u8, n: c.size_t, fmt_id: u32) -> (bytes: []u8, id: engine.Format_Id, err: Err) {
+	ok: bool
+	bytes, ok = c_bytes(src, n)
+	if !ok {
+		return nil, {}, err_static(.Invalid_Arg, "invalid input buffer or length")
 	}
-	return {}, false
+	id, ok = format_id_from_c(fmt_id)
+	if !ok {
+		return nil, {}, err_static(.Invalid_Arg, "unknown format id")
+	}
+	return bytes, id, err_ok()
 }
 
+// Explicit stable mappings between C ABI constants and internal Odin enums/bit_sets so
+// reordering internal Odin enum variants can never silently break the C ABI.
+@(private = "file", rodata)
+C_TO_FORMAT_ID := [24]engine.Format_Id {
+	STURY_FORMAT_JSON               = .Json,
+	STURY_FORMAT_JSONC              = .Jsonc,
+	STURY_FORMAT_JSON5              = .Json5,
+	STURY_FORMAT_TOML_1_0           = .Toml_1_0,
+	STURY_FORMAT_TOML_1_1           = .Toml_1_1,
+	STURY_FORMAT_XML                = .Xml,
+	STURY_FORMAT_CSV                = .Csv,
+	STURY_FORMAT_TSV                = .Tsv,
+	STURY_FORMAT_PLAIN              = .Plain,
+	STURY_FORMAT_CBOR               = .Cbor,
+	STURY_FORMAT_CBOR_PREFERRED     = .Cbor_Preferred,
+	STURY_FORMAT_CBOR_DETERMINISTIC = .Cbor_Deterministic,
+	STURY_FORMAT_CBOR_LENGTH_FIRST  = .Cbor_Length_First,
+	STURY_FORMAT_YAML               = .Yaml,
+	STURY_FORMAT_YAML_MERGE         = .Yaml_Merge,
+	STURY_FORMAT_HTML               = .Html,
+	STURY_FORMAT_HTML_FRAGMENT      = .Html_Fragment,
+	STURY_FORMAT_MSGPACK            = .Msgpack,
+	STURY_FORMAT_MSGPACK_COMPACT    = .Msgpack_Compact,
+	STURY_FORMAT_ARROW              = .Arrow,
+	STURY_FORMAT_ARROW_STREAM       = .Arrow_Stream,
+	STURY_FORMAT_PARQUET            = .Parquet,
+	STURY_FORMAT_XLSX               = .Xlsx,
+	STURY_FORMAT_ODS                = .Ods,
+}
+
+#assert(len(C_TO_FORMAT_ID) == len(engine.Format_Id))
+
 @(private)
+format_id_from_c :: #force_inline proc "contextless" (v: u32) -> (id: engine.Format_Id, ok: bool) {
+	if v >= u32(len(C_TO_FORMAT_ID)) {
+		return {}, false
+	}
+	return C_TO_FORMAT_ID[v], true
+}
+
+@(private = "file")
 format_id_to_c :: proc "contextless" (id: engine.Format_Id) -> u32 {
-	switch id {
-	case .Json:               return STURY_FORMAT_JSON
-	case .Jsonc:              return STURY_FORMAT_JSONC
-	case .Json5:              return STURY_FORMAT_JSON5
-	case .Toml_1_0:           return STURY_FORMAT_TOML_1_0
-	case .Toml_1_1:           return STURY_FORMAT_TOML_1_1
-	case .Xml:                return STURY_FORMAT_XML
-	case .Csv:                return STURY_FORMAT_CSV
-	case .Tsv:                return STURY_FORMAT_TSV
-	case .Plain:              return STURY_FORMAT_PLAIN
-	case .Cbor:               return STURY_FORMAT_CBOR
-	case .Cbor_Preferred:     return STURY_FORMAT_CBOR_PREFERRED
-	case .Cbor_Deterministic: return STURY_FORMAT_CBOR_DETERMINISTIC
-	case .Cbor_Length_First:  return STURY_FORMAT_CBOR_LENGTH_FIRST
-	case .Yaml:               return STURY_FORMAT_YAML
-	case .Yaml_Merge:         return STURY_FORMAT_YAML_MERGE
-	case .Html:               return STURY_FORMAT_HTML
-	case .Html_Fragment:      return STURY_FORMAT_HTML_FRAGMENT
-	case .Msgpack:            return STURY_FORMAT_MSGPACK
-	case .Msgpack_Compact:    return STURY_FORMAT_MSGPACK_COMPACT
-	case .Arrow:              return STURY_FORMAT_ARROW
-	case .Arrow_Stream:       return STURY_FORMAT_ARROW_STREAM
-	case .Parquet:            return STURY_FORMAT_PARQUET
-	case .Xlsx:               return STURY_FORMAT_XLSX
-	case .Ods:                return STURY_FORMAT_ODS
+	for mapped, code in C_TO_FORMAT_ID {
+		if mapped == id {
+			return u32(code)
+		}
 	}
 	return FORMAT_UNKNOWN
 }
@@ -234,7 +231,7 @@ facts_to_u32 :: proc "contextless" (f: tape.Facts) -> (mask: u32) {
 	return mask
 }
 
-@(private)
+@(private = "file")
 caps_to_u32 :: proc "contextless" (c_val: tape.Caps) -> (mask: u32) {
 	if .Rewalk       in c_val { mask |= STURY_CAP_REWALK }
 	if .Names_Ahead  in c_val { mask |= STURY_CAP_NAMES_AHEAD }
@@ -246,18 +243,40 @@ caps_to_u32 :: proc "contextless" (c_val: tape.Caps) -> (mask: u32) {
 }
 
 @(private)
-copy_to_arena :: proc(a: ^Arena, data: []u8, out: ^[^]u8, out_len: ^c.size_t) -> bool {
-	if len(data) == 0 {
-		return true
+prepare_arena_out :: proc "contextless" (a: ^Arena, out: ^[^]u8, out_len: ^c.size_t, dropped: ^u32) -> Err {
+	if out != nil {
+		out^ = nil
 	}
-	copied, aerr := make([]u8, len(data), arena_allocator(a))
-	if aerr != nil {
-		return false
+	if out_len != nil {
+		out_len^ = 0
 	}
-	copy(copied, data)
-	out^ = raw_data(copied)
-	out_len^ = c.size_t(len(copied))
-	return true
+	if dropped != nil {
+		dropped^ = 0
+	}
+	if a == nil {
+		return err_static(.Invalid_Arg, "null arena")
+	}
+	if out == nil || out_len == nil {
+		return err_static(.Invalid_Arg, "null output pointer")
+	}
+	return err_ok()
+}
+
+@(private)
+finish_arena_out :: proc(a: ^Arena, data: []u8, drop: tape.Facts, out: ^[^]u8, out_len: ^c.size_t, dropped: ^u32) -> Err {
+	if len(data) > 0 {
+		copied, aerr := make([]u8, len(data), arena_allocator(a))
+		if aerr != nil || len(copied) < len(data) {
+			return err_static(.No_Memory, "out of memory")
+		}
+		copy(copied, data)
+		out^ = raw_data(copied)
+		out_len^ = c.size_t(len(copied))
+	}
+	if dropped != nil {
+		dropped^ = facts_to_u32(drop)
+	}
+	return err_ok()
 }
 
 @(private)
@@ -274,23 +293,47 @@ budget_from_c :: proc "contextless" (b: ^Budget) -> tape.Budget {
 	}
 }
 
-@(private)
+@(private = "file")
 arena_allocator :: #force_inline proc(a: ^Arena) -> runtime.Allocator {
 	return mem.dynamic_arena_allocator(&a.dyn)
 }
 
+// Copies `parts` into one NUL-terminated string in `a`, replacing any embedded NUL bytes with `?`
+// so C callers never observe an empty or silently truncated error diagnostic.
+@(private)
+arena_cstring_parts :: proc(a: ^Arena, parts: []string, fallback: cstring) -> cstring {
+	if a == nil {
+		return fallback
+	}
+	total := 0
+	for p in parts {
+		total += len(p)
+	}
+	if total == 0 {
+		return fallback
+	}
+	buf, aerr := make([]u8, total + 1, arena_allocator(a))
+	if aerr != nil || len(buf) < total + 1 {
+		return fallback
+	}
+	pos := 0
+	for p in parts {
+		copy(buf[pos:], p)
+		pos += len(p)
+	}
+	for i in 0 ..< total {
+		if buf[i] == 0 {
+			buf[i] = '?'
+		}
+	}
+	buf[total] = 0
+	return cstring(raw_data(buf))
+}
+
 @(private)
 arena_cstring :: proc(a: ^Arena, msg: string, fallback: cstring) -> cstring {
-	if len(msg) == 0 || a == nil {
-		return fallback
-	}
-	buf, aerr := make([]u8, len(msg) + 1, arena_allocator(a))
-	if aerr != nil || len(buf) < len(msg) + 1 {
-		return fallback
-	}
-	copy(buf, msg)
-	buf[len(msg)] = 0
-	return cstring(raw_data(buf))
+	parts := [1]string{msg}
+	return arena_cstring_parts(a, parts[:], fallback)
 }
 
 @(private)
@@ -330,50 +373,6 @@ err_from_tape :: proc(a: ^Arena, e: tape.Error, src: []u8, fmt_handle: ^tape.For
 	return err_static(.Syntax, "read error")
 }
 
-@(private)
-err_from_write :: proc(a: ^Arena, e: ops_write.Error) -> Err {
-	switch v in e {
-	case ops_write.Refused:
-		switch v.why {
-		case .No_Spelling:
-			return err_static(.Unspellable, "target format cannot spell value")
-		case .Not_A_Table:
-			return err_static(.Unspellable, "value is not a table")
-		case .Row_Keys:
-			return err_static(.Unspellable, "row keys do not match header")
-		case .Partial:
-			return err_static(.Unspellable, "cannot write partial document")
-		case .Malformed:
-			return err_static(.Unspellable, "malformed token sequence")
-		}
-		return err_static(.Unspellable, "write refused")
-	case runtime.Allocator_Error:
-		return err_static(.No_Memory, "out of memory")
-	case tape.Bad_Option:
-		return {code = .Invalid_Arg, at = tape.NO_BYTE, message = arena_cstring(a, v.option, "invalid write option")}
-	case io.Error:
-		return err_static(.Unspellable, "write error")
-	}
-	return err_static(.Unspellable, "write error")
-}
-
-@(private)
-err_from_edit :: proc(a: ^Arena, e: edit.Error) -> Err {
-	switch v in e {
-	case edit.Refusal:
-		return {code = .Edit_Refused, at = v.at, message = arena_cstring(a, v.detail, "edit refused")}
-	case tape.Fault:
-		return {code = .Syntax, at = v.at, message = arena_cstring(a, tape.fault_rule(v).message, "syntax error")}
-	case tape.Exceeded:
-		return {code = .Budget, at = v.at, message = "budget exceeded"}
-	case tape.Bad_Option:
-		return {code = .Invalid_Arg, at = tape.NO_BYTE, message = arena_cstring(a, v.option, "invalid edit option")}
-	case runtime.Allocator_Error:
-		return err_static(.No_Memory, "out of memory")
-	}
-	return err_static(.Edit_Refused, "edit refused")
-}
-
 // =========================================================================
 // Version
 // =========================================================================
@@ -397,7 +396,7 @@ stury_arena_new :: proc "c" () -> ^Arena {
 	context = runtime.default_context()
 	backing := runtime.default_allocator()
 	a, err := new(Arena, backing)
-	if err != nil {
+	if err != nil || a == nil {
 		return nil
 	}
 	a.backing = backing
@@ -469,28 +468,20 @@ stury_format_detect :: proc "c" (src: [^]u8, n: c.size_t) -> u32 {
 	return format_id_to_c(entry.id)
 }
 
+@(private = "file")
+format_handle_from_c :: proc "contextless" (fmt_id: u32) -> ^tape.Format {
+	id, ok := format_id_from_c(fmt_id)
+	return engine.format_handle_of_id(id) if ok else nil
+}
+
 @(export)
 stury_format_caps :: proc "c" (fmt_id: u32) -> u32 {
-	id, ok := format_id_from_c(fmt_id)
-	if !ok {
-		return 0
-	}
-	h := engine.format_handle_of_id(id)
-	if h == nil {
-		return 0
-	}
-	return caps_to_u32(h.caps)
+	h := format_handle_from_c(fmt_id)
+	return caps_to_u32(h.caps) if h != nil else 0
 }
 
 @(export)
 stury_format_facts :: proc "c" (fmt_id: u32) -> u32 {
-	id, ok := format_id_from_c(fmt_id)
-	if !ok {
-		return 0
-	}
-	h := engine.format_handle_of_id(id)
-	if h == nil {
-		return 0
-	}
-	return facts_to_u32(h.facts)
+	h := format_handle_from_c(fmt_id)
+	return facts_to_u32(h.facts) if h != nil else 0
 }

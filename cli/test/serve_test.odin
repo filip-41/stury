@@ -1115,3 +1115,70 @@ serve_xlsx_ods_convert_and_check :: proc(t: ^testing.T) {
 	)
 	testing.expect_value(t, code, 0)
 }
+
+@(test)
+serve_review_regressions_stream_ndjson_mode_and_budget :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+	sock_path, owned_tmp := make_test_sock_path(t, dir)
+	defer {
+		if owned_tmp { _ = os.remove(sock_path) }
+		delete(sock_path)
+	}
+
+	code := run_serve_live(
+		t,
+		{"serve", "--socket", sock_path},
+		sock_path,
+		dir,
+		proc(ctx: ^Serve_Driver_Ctx) {
+			// 1. Socket file permissions must be strictly 0600 (no group/other bits).
+			cpath, cerr := strings.clone_to_cstring(ctx.sock_path, ctx.alloc)
+			if cerr == nil {
+				defer delete(cpath, ctx.alloc)
+				st: posix.stat_t
+				if posix.stat(cpath, &st) == .OK {
+					bad_bits := st.st_mode & {.IRGRP, .IWGRP, .IXGRP, .IROTH, .IWOTH, .IXOTH}
+					if bad_bits != {} {
+						serve_fail(ctx, fmt.aprintf("socket permissions too open: %v", st.st_mode, allocator = ctx.alloc))
+						cli.serve_request_stop()
+						return
+					}
+				}
+			}
+
+			fd := unix_connect(ctx.sock_path)
+			if fd < 0 { serve_fail(ctx, "connect failed"); return }
+			defer posix.close(fd)
+			rbuf := make([dynamic]u8, ctx.alloc)
+			defer delete(rbuf)
+
+			// 2. Streaming query with `to: "ndjson"` must emit compact single-line NDJSON (indent=0), not pretty indent=2.
+			if !sock_send_all(fd, transmute([]u8)string(`{"id":1,"op":"query","lang":"jq","filter":".","data":{"a":1,"b":2},"to":"ndjson","stream":true}` + "\n")) {
+				serve_fail(ctx, "send stream ndjson failed"); return
+			}
+			ev1, ok1 := sock_read_line(fd, &rbuf, alloc = ctx.alloc)
+			defer delete(ev1, ctx.alloc)
+			ev2, ok2 := sock_read_line(fd, &rbuf, alloc = ctx.alloc)
+			defer delete(ev2, ctx.alloc)
+			if !ok1 || !ok2 || !strings.contains(ev1, `"event":"item"`) || strings.contains(ev1, `\n  `) || !strings.contains(ev1, `\"a\":1`) {
+				serve_fail(ctx, fmt.aprintf("stream ndjson should be compact, got: %s | %s", ev1, ev2, allocator = ctx.alloc)); return
+			}
+
+			// 3. `convert` with compact output under tight `budget.max_memory` should not pre-allocate `len(raw_data)` and falsely fail.
+			sb := strings.builder_make(0, 102000, ctx.alloc)
+			defer strings.builder_destroy(&sb)
+			strings.write_string(&sb, `{"id":2,"op":"convert","from":"json","to":"json","compact":true,"budget":{"max_memory":350000},"data":"{`)
+			for _ in 0 ..< 100000 { strings.write_byte(&sb, ' ') }
+			strings.write_string(&sb, `\"k\":1}"}`)
+			r3, ok3 := sock_rpc(fd, &rbuf, strings.to_string(sb), ctx.alloc)
+			defer delete(r3, ctx.alloc)
+			if !ok3 || !strings.contains(r3, `"ok":true`) || !strings.contains(r3, `\"k\":1`) {
+				serve_fail(ctx, fmt.aprintf("tight-budget compact convert failed: %s", r3, allocator = ctx.alloc)); return
+			}
+
+			cli.serve_request_stop()
+		},
+	)
+	testing.expect_value(t, code, 0)
+}

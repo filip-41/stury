@@ -12,7 +12,7 @@ import "stury:lib/core/tape"
 
 // ---- Check Baselines (`--baseline FILE`, `--update-baseline FILE`) ----
 
-@(private)
+@(private = "file")
 BASELINE_VERSION :: 1
 
 @(private)
@@ -75,7 +75,7 @@ baseline_filter_take :: proc(bf: ^Baseline_Filter, fp: string) -> (suppressed: b
 
 // Loads a versioned JSON baseline file via stury's JSON engine.
 // When `allow_missing` is true (used by `--update-baseline`), a non-existent file returns `(ok = true, existed = false)`.
-@(private)
+@(private = "file")
 baseline_load :: proc(
 	path: string,
 	allow_missing: bool,
@@ -245,7 +245,7 @@ baseline_load_opts :: proc(
 
 // Marks findings matching the baseline using count-aware fingerprint matching, then applies `max_errors`
 // (per target) only to remaining active findings while keeping `active` and `worst_active` exact.
-@(private)
+@(private = "file")
 baseline_apply :: proc(
 	r: ^CI_Report,
 	b: ^Baseline,
@@ -339,7 +339,7 @@ sort_finding_indices :: proc "contextless" (idxs: []int, findings: []CI_Finding)
 
 // Writes all current findings in `r` to `path` as deterministic sorted JSON (collapsing identical
 // fingerprints with `"count": N` when `N > 1`) and computes how many occurrences from `prev` were pruned.
-@(private)
+@(private = "file")
 baseline_write :: proc(
 	path: string,
 	r: ^CI_Report,
@@ -445,7 +445,7 @@ baseline_write :: proc(
 	return unique_written, len(idxs), pruned, true
 }
 
-@(private)
+@(private = "file")
 emit_baselined_lines :: proc(r: ^CI_Report, stderr_w: io.Writer, is_filter: bool, baselined, active, max_errors: int, truncated: bool) {
 	if stderr_w.procedure == nil { return }
 	for f in r.findings {

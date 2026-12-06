@@ -18,106 +18,6 @@ MAX_FILES_PARALLEL_BYTES :: 128 * 1024 * 1024
 Order_Key :: stury.Order_Key
 Query_Worker :: stury.Query_Worker
 
-// CLI thread-safe allocator wrapper with optional hard byte-budget tracking.
-@(private)
-Locked_Allocator :: struct {
-	lock:     sync.Mutex,
-	inner:    runtime.Allocator,
-	limit:    u64,
-	used:     u64,
-	exceeded: i32,
-	sizes:    map[rawptr]int,
-}
-
-@(private)
-locked_allocator_destroy :: proc(l: ^Locked_Allocator) {
-	if l == nil { return }
-	delete(l.sizes)
-	l.sizes = nil
-}
-
-@(private)
-locked_allocator_of :: proc(l: ^Locked_Allocator, inner: runtime.Allocator, memory_limit: u64 = 0) -> runtime.Allocator {
-	l.inner = inner
-	l.limit = memory_limit
-	l.used = 0
-	l.exceeded = 0
-	if memory_limit == 0 && inner.procedure == runtime.heap_allocator().procedure {
-		return inner
-	}
-	if memory_limit > 0 {
-		l.sizes = make(map[rawptr]int, 64, inner)
-	}
-	alloc_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_ptr: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
-		g := (^Locked_Allocator)(data)
-		sync.mutex_guard(&g.lock)
-		if g.limit == 0 {
-			return g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
-		}
-		switch mode {
-		case .Alloc, .Alloc_Non_Zeroed:
-			req := u64(max(size, 0))
-			if req > 0 && (g.used > g.limit || req > g.limit - g.used) {
-				sync.atomic_store(&g.exceeded, 1)
-				return nil, .Out_Of_Memory
-			}
-			res, err := g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
-			if err == nil && len(res) > 0 {
-				g.sizes[raw_data(res)] = len(res)
-				g.used += u64(len(res))
-			}
-			return res, err
-		case .Resize, .Resize_Non_Zeroed:
-			prev := u64(0)
-			if old_ptr != nil {
-				if sz, ok := g.sizes[old_ptr]; ok {
-					prev = u64(max(sz, 0))
-				} else if old_size > 0 {
-					prev = u64(old_size)
-				}
-			}
-			req := u64(max(size, 0))
-			if req > prev {
-				delta := req - prev
-				if g.used > g.limit || delta > g.limit - g.used {
-					sync.atomic_store(&g.exceeded, 1)
-					return nil, .Out_Of_Memory
-				}
-			}
-			res, err := g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
-			if err == nil {
-				if old_ptr != nil {
-					if sz, ok := g.sizes[old_ptr]; ok {
-						delete_key(&g.sizes, old_ptr)
-						g.used -= min(g.used, u64(max(sz, 0)))
-					}
-				}
-				if len(res) > 0 {
-					g.sizes[raw_data(res)] = len(res)
-					g.used += u64(len(res))
-				}
-			}
-			return res, err
-		case .Free:
-			if old_ptr != nil {
-				if sz, ok := g.sizes[old_ptr]; ok {
-					delete_key(&g.sizes, old_ptr)
-					g.used -= min(g.used, u64(max(sz, 0)))
-				}
-			}
-			return g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
-		case .Free_All:
-			clear(&g.sizes)
-			g.used = 0
-			return g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
-		case .Query_Features, .Query_Info:
-			return g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
-		}
-		return g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
-	}
-	return {procedure = alloc_proc, data = l}
-}
-
 @(private)
 Deferred_Err :: struct {
 	key: Order_Key,
@@ -260,7 +160,7 @@ is_plain_json_output :: proc "contextless" (o: ^Options, cfg: ^Render_Config) ->
 		!cfg.to_tabular && !cfg.to_columnar && !cfg.to_non_json && cfg.to_render == .None && !o.where_mode && !o.exit_status
 }
 
-@(private = "file")
+@(private)
 format_arg_parse_err :: proc(label: string, src: []u8, err: tape.Error, alloc: runtime.Allocator) -> string {
 	sb := strings.builder_make(alloc)
 	if err != nil {
@@ -399,7 +299,7 @@ cli_session_hooks :: proc(sh: ^Shared_Query_State) -> stury.Session_Hooks {
 	}
 }
 
-@(private)
+@(private = "file")
 cli_on_fallback :: proc(ctx: rawptr, discard_file_idx: int, discard_from_lo: u64) {
 	sh := (^Shared_Query_State)(ctx)
 	if sh == nil { return }
@@ -423,7 +323,7 @@ cli_on_fallback :: proc(ctx: rawptr, discard_file_idx: int, discard_from_lo: u64
 	sync.mutex_unlock(&sh.merge_lock)
 }
 
-@(private)
+@(private = "file")
 shared_query_alloc_base :: proc(o: ^Options, cfg: ^Render_Config, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator) -> (^Shared_Query_State, runtime.Allocator) {
 	sh := new(Shared_Query_State, alloc)
 	sh^ = {
@@ -587,30 +487,6 @@ shared_query_init_jq_borrowed :: proc(
 }
 
 @(private = "file")
-destroy_cli_preloaded :: proc(sh: ^Shared_Query_State, a: runtime.Allocator) {
-	if sh.preloaded_borrowed {
-		sh.cli_vars = nil
-		sh.cli_pos = nil
-		sh.cli_env = nil
-		return
-	}
-	for &pv, i in sh.cli_vars {
-		if pv.has_doc { tape.destroy_document(&pv.doc) }
-		for &sd in pv.doc_list { tape.destroy_document(&sd) }
-		delete(pv.doc_list, a)
-		if i < len(sh.cli_var_owned) && sh.cli_var_owned[i] { delete(pv.text, a) }
-	}
-	delete(sh.cli_vars, a)
-	delete(sh.cli_var_owned, a)
-	for &pp in sh.cli_pos {
-		if pp.has_doc { tape.destroy_document(&pp.doc) }
-	}
-	delete(sh.cli_pos, a)
-	for e in sh.cli_env { delete(e, a) }
-	delete(sh.cli_env, a)
-}
-
-@(private = "file")
 shared_query_destroy_uninit :: proc(sh: ^Shared_Query_State, a: runtime.Allocator) {
 	if sh == nil { return }
 	destroy_cli_preloaded(sh, a)
@@ -631,178 +507,6 @@ shared_query_destroy :: proc(sh: ^Shared_Query_State) {
 	delete(sh.aux_views, a)
 	destroy_cli_preloaded(sh, a)
 	free(sh, a)
-}
-
-@(private)
-preload_shared_vars :: proc(sh: ^Shared_Query_State, o: ^Options, alloc: runtime.Allocator) -> string {
-	sh.cli_vars = make([]stury.Session_Var, len(o.vars), alloc)
-	sh.cli_var_owned = make([]bool, len(o.vars), alloc)
-	for vs, i in o.vars {
-		pv := stury.Session_Var{name = vs.name}
-		switch vs.kind {
-		case .Arg:
-			pv.kind = .Text
-			pv.text = vs.raw
-		case .Arg_Json:
-			pv.kind = .Document
-			raw_b := transmute([]u8)vs.raw
-			doc, derr := engine.build(raw_b, engine.spec_of_id(.Json), {budget = o.budget}, alloc)
-			if derr != nil {
-				sh.cli_vars[i] = pv
-				lbl := fmt.aprintf("invalid JSON text passed to --argjson: %s", vs.raw, allocator = alloc)
-				defer delete(lbl, alloc)
-				return format_arg_parse_err(lbl, raw_b, derr, alloc)
-			}
-			pv.doc, pv.has_doc = doc, true
-		case .Raw_File, .Slurp_File:
-			f_var, ferr_var := open_input_path(vs.raw, alloc)
-			if ferr_var != nil {
-				sh.cli_vars[i] = pv
-				flag_s := "--rawfile" if vs.kind == .Raw_File else "--slurpfile"
-				return fmt.aprintf("%s %s %s: Could not open %s: %s", flag_s, vs.name, vs.raw, vs.raw, format_os_error(ferr_var), allocator = alloc)
-			}
-			data, rok_var := read_open_file_heap(f_var, vs.raw, 0, io.Writer{}, alloc)
-			os.close(f_var)
-			if !rok_var {
-				sh.cli_vars[i] = pv
-				flag_s := "--rawfile" if vs.kind == .Raw_File else "--slurpfile"
-				return fmt.aprintf("%s %s %s: Could not read %s", flag_s, vs.name, vs.raw, vs.raw, allocator = alloc)
-			}
-			pv.kind = .Text if vs.kind == .Raw_File else .Doc_List
-			pv.text = string(data)
-			sh.cli_var_owned[i] = true
-			if vs.kind == .Slurp_File {
-				docs := make([dynamic]tape.Document, alloc)
-				it, ok := rec_loop_open(data, engine.spec_of_id(.Json), .Concatenated, {budget = o.budget}, false, vs.raw, io.Writer{}, alloc)
-				bad_err: tape.Error = it.open_err if !ok else nil
-				bad_src: []u8 = data
-				if ok {
-					for rec, _, rec_err in rec_loop_next(&it) {
-						if rec_err != nil { bad_err, bad_src = rec_err, data; break }
-						doc, berr := engine.build(rec, engine.spec_of_id(.Json), {budget = o.budget}, alloc)
-						if berr != nil { bad_err, bad_src = berr, rec; break }
-						append(&docs, doc)
-					}
-					if bad_err == nil && it.tail_err != nil { bad_err, bad_src = it.tail_err, data }
-					rec_loop_close(&it)
-				}
-				if bad_err != nil {
-					for &d in docs { tape.destroy_document(&d) }
-					delete(docs)
-					sh.cli_vars[i] = pv
-					lbl := fmt.aprintf("parse error in --slurpfile %s", vs.raw, allocator = alloc)
-					defer delete(lbl, alloc)
-					return format_arg_parse_err(lbl, bad_src, bad_err, alloc)
-				}
-				pv.doc_list = docs[:]
-			}
-		}
-		sh.cli_vars[i] = pv
-	}
-	return ""
-}
-
-@(private)
-load_shared_aux :: proc(
-	sh: ^Shared_Query_State,
-	o: ^Options,
-	plan: ^query.Plan,
-	stderr_w: io.Writer,
-	alloc: runtime.Allocator,
-	stdin_override: Maybe([]u8) = nil,
-	main_reads_stdin := false,
-) -> int {
-	Aux_Spec_Item :: struct {
-		name:    string,
-		path:    string,
-		has_fmt: bool,
-		spec:    engine.Spec,
-		framing: engine.Framing,
-		is_uri:  bool,
-	}
-	items := make([dynamic]Aux_Spec_Item, 0, len(o.with_sources) + (len(plan.aux) if plan != nil else 0), alloc)
-	defer delete(items)
-
-	for ws in o.with_sources {
-		append(&items, Aux_Spec_Item{
-			name    = ws.name,
-			path    = ws.path,
-			has_fmt = ws.has_fmt,
-			spec    = ws.spec,
-			framing = ws.framing,
-		})
-	}
-	if plan != nil {
-		for pa in plan.aux {
-			if !pa.is_uri || pa.name == "" { continue }
-			dup := false
-			for it in items {
-				if it.name == pa.name { dup = true; break }
-			}
-			if !dup {
-				append(&items, Aux_Spec_Item{name = pa.name, path = pa.name, is_uri = true})
-			}
-		}
-	}
-	n := len(items)
-	if n == 0 { return EXIT_OK }
-
-	views := make([]Input_View, n, alloc)
-	aux_list := make([]engine.Aux_Source, n, alloc)
-	defer delete(aux_list, alloc)
-
-	for it, i in items {
-		if it.path == "-" && main_reads_stdin {
-			for k in 0 ..< i { input_view_release(&views[k]) }
-			delete(views, alloc)
-			if stderr_w.procedure != nil {
-				fmt.wprintln(stderr_w, "stury: error: cannot read stdin '-' as both main input and external source")
-			}
-			return EXIT_USAGE
-		}
-		sp, fr := engine.spec_of_id(.Json), engine.Framing.Single
-		if it.has_fmt {
-			sp, fr = it.spec, it.framing
-		} else if dsp, ffr, ok := detect_path_format(it.path); ok {
-			sp, fr = dsp, ffr
-		} else if it.path == "-" && o.has_from {
-			sp = o.from_spec
-			if fe_in, ok_in := engine.entry_of_spec(sp); ok_in && (fe_in.tabular || .Columnar_Buffered_Write in fe_in.caps) {
-				fr = fe_in.default_framing
-			}
-		}
-		sp = promote_yaml_spec(o, sp)
-		w_entry, _ := engine.entry_of_spec(sp)
-		v, rok := read_input_view(it.path, stdin_override, stderr_w, alloc, allow_mmap = true, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(w_entry))
-		if !rok {
-			for k in 0 ..< i { input_view_release(&views[k]) }
-			delete(views, alloc)
-			return EXIT_RUNTIME if v.data_err else EXIT_USAGE
-		}
-		views[i] = v
-		aux_list[i] = {name = it.name, src = v.data, spec = sp, opts = read_opts_of(o, sp, nil), framing = fr}
-	}
-	sh.aux_views = views
-	aux_set, lres := engine.load_aux_sources(plan, aux_list, alloc)
-	if lres.err != .None {
-		fail_idx := 0
-		for it, i in items {
-			if it.name == lres.failed { fail_idx = i; break }
-		}
-		fit := items[fail_idx]
-		if lres.read_err != nil {
-			_ = print_tape_error(stderr_w, fit.path, lres.read_err, views[fail_idx].data, aux_list[fail_idx].spec)
-		} else if stderr_w.procedure != nil {
-			if fit.is_uri {
-				fmt.wprintf(stderr_w, "stury: error: failed to load source '%s'\n", fit.path)
-			} else {
-				fmt.wprintf(stderr_w, "stury: error: failed to load --with %s=%s\n", fit.name, fit.path)
-			}
-		}
-		return EXIT_RUNTIME
-	}
-	sh.aux_set, sh.has_aux = aux_set, true
-	return EXIT_OK
 }
 
 new_query_worker :: proc(sh: ^Shared_Query_State, alloc: runtime.Allocator, exclusive: bool) -> (^Query_Worker, bool) {

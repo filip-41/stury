@@ -1,0 +1,465 @@
+package cli
+
+import "base:runtime"
+import "core:bytes"
+import "core:fmt"
+import "core:io"
+import "core:slice"
+import "core:strings"
+import "stury:engine"
+import "stury:jq"
+import "stury:lib/core/tape"
+import "stury:lib/query"
+import "stury:stury"
+
+@(private)
+make_stream_err_val :: proc(h: ^query.Heap, err: tape.Error, src: []u8, fmt_ptr: ^tape.Format) -> (query.Value, bool) {
+	if h == nil { return query.NULL, false }
+	buf: [256]u8
+	arr, st := query.make_array(h, 2)
+	if st != .Ok { return query.NULL, false }
+	s, s1 := query.text_value(h, tape.error_message(buf[:], err, src, fmt_ptr))
+	empty, s2 := query.make_array(h, 0)
+	if s1 != .Ok || s2 != .Ok {
+		query.release(h, s); query.release(h, empty); query.release(h, arr)
+		return query.NULL, false
+	}
+	_ = query.append_owned(h, &arr, s)
+	_ = query.append_owned(h, &arr, empty)
+	return arr, true
+}
+
+@(private = "file")
+emit_stream_err :: proc(w: ^Query_Worker, err: tape.Error, disp: string, src: []u8, fmt_ptr: ^tape.Format, emit: engine.Emitter, cfg: ^Render_Config, slurp_arr: ^query.Value = nil) {
+	if arr, ok := make_stream_err_val(&w.h, err, src, fmt_ptr); ok {
+		if slurp_arr != nil && slurp_arr.kind != .Absent {
+			_ = query.append_owned(&w.h, slurp_arr, arr)
+		} else {
+			_ = stury.session_run_jq_value(w, &w.run, arr, {file_path = disp}, emit, true)
+		}
+	}
+}
+
+@(private = "file")
+dispatch_stream_value :: proc(
+	o: ^Options,
+	cfg: ^Render_Config,
+	sh: ^Shared_Query_State,
+	w: ^Query_Worker,
+	osink: ^Out_Stream,
+	emit: engine.Emitter,
+	stderr_w: io.Writer,
+	v: query.Value,
+	disp: string,
+	rec_idx: ^u64,
+) -> (stop: bool, code: int) {
+	ee := stury.session_run_jq_value(w, &w.run, v, {file_path = disp, record_index = rec_idx^}, emit, true)
+	if ee == .Failed {
+		if osink != nil { _ = out_stream_flush(osink) }
+		if stderr_w.procedure != nil {
+			msg := w.err_msg if w.err_msg != "" else "execution failed"
+			wex := cw_extra(w)
+			loc := wex.hook_ctx.line_number if wex.hook_ctx.line_number > 0 else i64(rec_idx^) + 1
+			if disp != "<null>" && loc > 0 {
+				fmt.wprintf(stderr_w, "jq: error (at %s:%d): %s\n", disp, loc, msg)
+			} else {
+				fmt.wprintf(stderr_w, "jq: error (at %s): %s\n", disp, msg)
+			}
+		}
+		stury.session_merge_outcome(&sh.session, w, {rec_idx = rec_idx^}, .None, true, rec_failed = true)
+		rec_idx^ += 1
+		return false, EXIT_OK
+	}
+	stury.session_merge_outcome(&sh.session, w, {rec_idx = rec_idx^}, ee, true, rec_failed = false)
+	rec_idx^ += 1
+	if ee == .Halted { return true, emit_halt_outcome(sh, w, osink, stderr_w) }
+	if osink.failed { return true, report_out_stream_error(osink, stderr_w) }
+	if ee == .Stopped { return true, EXIT_OK }
+	if ee != .None { return true, finalize_shared_status(o, sh, osink, stderr_w) }
+	return false, EXIT_OK
+}
+
+@(private = "file")
+finish_stream_status :: proc(
+	o: ^Options,
+	sh: ^Shared_Query_State,
+	osink: ^Out_Stream,
+	stderr_w: io.Writer,
+	bad_cnt: i64,
+	had_bad, has_open_err, halted: bool,
+) -> int {
+	if bad_cnt > 0 && o.skip_bad && stderr_w.procedure != nil {
+		_ = out_stream_flush(osink)
+		fmt.wprintf(stderr_w, "stury: %d bad record%s skipped\n", bad_cnt, "" if bad_cnt == 1 else "s")
+	}
+	if halted { return finalize_shared_status(o, sh, osink, stderr_w) }
+	if has_open_err { return EXIT_USAGE }
+	if had_bad && o.skip_bad { return EXIT_RUNTIME }
+	return finalize_shared_status(o, sh, osink, stderr_w)
+}
+
+// Shared top-level + `input`/`inputs` stream loop when `!o.null_input && !o.slurp && (.Inputs in serial)`.
+@(private)
+run_jq_inputs_loop :: proc(
+	o: ^Options,
+	cfg: ^Render_Config,
+	plan: ^query.Plan,
+	sh: ^Shared_Query_State,
+	worker: ^Query_Worker,
+	osink: ^Out_Stream,
+	emit: engine.Emitter,
+	pin: ^Plan_Pin_State,
+	paths: []string,
+	stdin_override: Maybe([]u8),
+	runner: ^tape.Runner,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+) -> int {
+	if !ensure_tab_writer(o, cfg, worker, osink, alloc) { return EXIT_RUNTIME }
+	wex := cw_extra(worker)
+	wex.hook_ctx = {
+		o = o, paths = paths, stdin_override = stdin_override, raw_lines = o.raw_input,
+		stream_prog = sh.stream_prog, stream_heap = &worker.h, runner = runner,
+		osink = osink,
+		xml_schema_desc = sh.xml_schema_desc, stderr_w = stderr_w, alloc = sh.locked_alloc,
+	}
+	defer { hook_ctx_close(&wex.hook_ctx); wex.hook_ctx.paths = nil }
+	if o.explain || o.plan_out != "" || o.plan_file != "" {
+		sp, fr := detect_file_spec(o, paths[0] if len(paths) > 0 else "-", alloc)
+		dec := engine.decide(plan, sp, fr, {runner = runner, raw_input = o.raw_input, dups = o.dups, where_mode = o.where_mode})
+		if o.explain { explain_decision(stderr_w, plan, &dec, alloc) }
+		if pcode := plan_pin_apply(pin, &dec, stderr_w, alloc); pcode != EXIT_OK { return pcode }
+	}
+	rec_idx := u64(0)
+	for {
+		wex.hook_ctx.quiet_parse_err = false
+		inp, more, st := hook_next_input(&wex.hook_ctx, &worker.h)
+		if st != .Ok {
+			query.clear_error(&worker.h)
+			return EXIT_RUNTIME
+		}
+		if !more { break }
+		disp := wex.hook_ctx.file_path if wex.hook_ctx.file_path != "" else "<stdin>"
+		wex.file_name = disp
+		wex.hook_ctx.quiet_parse_err = true
+		if stop, scode := dispatch_stream_value(o, cfg, sh, worker, osink, emit, stderr_w, inp, disp, &rec_idx); stop {
+			return scode
+		}
+	}
+	bad_cnt := wex.hook_ctx.bad_cnt
+	return finish_stream_status(o, sh, osink, stderr_w, bad_cnt, bad_cnt > 0, wex.hook_ctx.has_open_err, false)
+}
+
+@(private)
+run_jq_special :: proc(
+	o: ^Options,
+	cfg: ^Render_Config,
+	plan: ^query.Plan,
+	sh: ^Shared_Query_State,
+	w: ^Query_Worker,
+	osink: ^Out_Stream,
+	emit: engine.Emitter,
+	qw: ^Quarantine_Writer,
+	pin: ^Plan_Pin_State,
+	paths: []string,
+	stdin_override: Maybe([]u8),
+	runner: ^tape.Runner,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+) -> int {
+	if !ensure_tab_writer(o, cfg, w, osink, alloc) { return EXIT_RUNTIME }
+	if o.explain || o.plan_out != "" || o.plan_file != "" {
+		sp, fr := detect_file_spec(o, paths[0] if len(paths) > 0 else "-", alloc)
+		dec := engine.decide(plan, sp, fr, {runner = runner, slurp = o.slurp, raw_input = o.raw_input, dups = o.dups, where_mode = o.where_mode})
+		if o.explain { explain_decision(stderr_w, plan, &dec, alloc) }
+		if pcode := plan_pin_apply(pin, &dec, stderr_w, alloc); pcode != EXIT_OK { return pcode }
+	}
+	if o.raw_input {
+		if o.slurp {
+			has_open_err := false
+			sb := strings.builder_make(alloc)
+			defer strings.builder_destroy(&sb)
+			last_disp := "<stdin>" if (len(paths) == 0 || paths[0] == "-") else paths[0]
+			last_nl := i64(0)
+			for p in paths {
+				if walk_report_unlisted(o, p, stderr_w) {
+					has_open_err = true
+					continue
+				}
+				v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = o.budget.memory)
+				if !rok {
+					if v.data_err { return EXIT_RUNTIME }
+					has_open_err = true
+					continue
+				}
+				last_disp = "<stdin>" if p == "-" else p
+				last_nl = count_newlines(v.data)
+				_, _ = io.write(strings.to_writer(&sb), v.data)
+				input_view_release(&v)
+			}
+			sv, st := make_sanitized_text_val(&w.h, transmute([]u8)strings.to_string(sb), alloc)
+			if st != .Ok { return EXIT_RUNTIME }
+			wex := cw_extra(w)
+			wex.file_name, wex.hook_ctx.file_path, wex.hook_ctx.line_number = last_disp, last_disp, last_nl
+			ee := stury.session_run_jq_value(w, &w.run, sv, {file_path = last_disp}, emit, true)
+			stury.session_merge_outcome(&sh.session, w, {}, ee, true)
+			if has_open_err && ee != .Halted { return EXIT_USAGE }
+			return finalize_shared_status(o, sh, osink, stderr_w)
+		}
+		wex := cw_extra(w)
+		wex.hook_ctx = {o = o, paths = paths, stdin_override = stdin_override, raw_lines = true, osink = osink, stderr_w = stderr_w, alloc = sh.locked_alloc}
+		defer { hook_ctx_close(&wex.hook_ctx); wex.hook_ctx.paths = nil }
+		idx := u64(0)
+		for {
+			sv, more, st := hook_next_input(&wex.hook_ctx, &w.h)
+			if st != .Ok { return EXIT_USAGE if wex.hook_ctx.has_open_err else EXIT_RUNTIME }
+			if !more { break }
+			disp := wex.hook_ctx.file_path if wex.hook_ctx.file_path != "" else "<stdin>"
+			wex.file_name = disp
+			if stop, scode := dispatch_stream_value(o, cfg, sh, w, osink, emit, stderr_w, sv, disp, &idx); stop {
+				return scode
+			}
+		}
+		return EXIT_USAGE if wex.hook_ctx.has_open_err else finalize_shared_status(o, sh, osink, stderr_w)
+	}
+
+	srun: jq.Run
+	if o.stream && sh.stream_prog != nil { jq.run_init(&srun, sh.stream_prog, &w.h, nil) }
+	defer if o.stream && sh.stream_prog != nil { jq.run_destroy(&srun) }
+
+	collect_slurp := !o.stream || o.slurp
+	arr := query.ABSENT
+	if collect_slurp {
+		as: query.Status
+		arr, as = query.make_array(&w.h, 8)
+		if as != .Ok { return EXIT_RUNTIME }
+	}
+	defer if arr.kind != .Absent { query.release(&w.h, arr) }
+
+	serr_mode := o.stream && o.stream_errors
+	has_open_err, had_bad := false, false
+	bad_cnt := i64(0)
+	last_disp := "<stdin>" if (len(paths) == 0 || paths[0] == "-") else paths[0]
+	last_nl := i64(0)
+	ev_idx := u64(0)
+	seen_non_empty_json := false
+
+	dispatch_stream_event :: proc(
+		o: ^Options, cfg: ^Render_Config, sh: ^Shared_Query_State, w: ^Query_Worker,
+		osink: ^Out_Stream, emit: engine.Emitter, stderr_w: io.Writer,
+		ev: query.Value, disp: string, line_no: i64, collect_slurp: bool, arr: ^query.Value, ev_idx: ^u64,
+	) -> (stop: bool, code: int) {
+		if collect_slurp {
+			if query.append_owned(&w.h, arr, ev) != .Ok { return true, EXIT_RUNTIME }
+			return false, EXIT_OK
+		}
+		wex := cw_extra(w)
+		wex.file_name, wex.hook_ctx.file_path, wex.hook_ctx.line_number = disp, disp, line_no
+		return dispatch_stream_value(o, cfg, sh, w, osink, emit, stderr_w, ev, disp, ev_idx)
+	}
+
+	stream_doc_via_tostream :: proc(
+		o: ^Options, cfg: ^Render_Config, sh: ^Shared_Query_State, w: ^Query_Worker, srun: ^jq.Run,
+		osink: ^Out_Stream, emit: engine.Emitter, stderr_w: io.Writer,
+		dv: query.Value, disp: string, line_no: i64, collect_slurp: bool, arr: ^query.Value, ev_idx: ^u64,
+	) -> (stop: bool, code: int) {
+		SBridge2 :: struct {
+			o: ^Options, cfg: ^Render_Config, sh: ^Shared_Query_State, w: ^Query_Worker,
+			osink: ^Out_Stream, emit: engine.Emitter, stderr_w: io.Writer,
+			disp: string, line_no: i64, collect_slurp: bool, arr: ^query.Value, ev_idx: ^u64,
+			stop: bool, code: int,
+		}
+		sb := SBridge2{o, cfg, sh, w, osink, emit, stderr_w, disp, line_no, collect_slurp, arr, ev_idx, false, EXIT_OK}
+		_ = jq.run_value(srun, dv, proc(d: rawptr, v: query.Value, _: ^query.Heap) -> bool {
+			b := (^SBridge2)(d)
+			st, cd := dispatch_stream_event(b.o, b.cfg, b.sh, b.w, b.osink, b.emit, b.stderr_w, v, b.disp, b.line_no, b.collect_slurp, b.arr, b.ev_idx)
+			if st { b.stop, b.code = true, cd; return false }
+			return true
+		}, rawptr(&sb))
+		return sb.stop, sb.code
+	}
+
+	for p in paths {
+		if walk_report_unlisted(o, p, stderr_w) {
+			has_open_err = true
+			continue
+		}
+		disp := "<stdin>" if p == "-" else p
+		sp, fr := detect_file_spec(o, p, alloc)
+		e, _ := engine.entry_of_spec(sp)
+		ro := read_opts_of(o, sp, nil)
+
+		// True incremental streaming parser for JSON / NDJSON / --seq under --stream / --stream-errors.
+		if o.stream && e.id == .Json && !(o.skip_bad && fr == .Lines) {
+			js: Json_Streamer
+			jok, jdata_err := open_json_streamer(&js, o, p, disp, fr, stdin_override, osink, stderr_w, alloc)
+			if !jok {
+				if jdata_err { return EXIT_RUNTIME }
+				has_open_err = true
+				continue
+			}
+			defer json_streamer_destroy(&js)
+			last_disp = disp
+			for {
+				ev, has, fatal := json_streamer_next(&js, &w.h, stderr_w, osink)
+				if fatal {
+					return EXIT_RUNTIME
+				}
+				if !has { break }
+				last_nl = js.line
+				stop, scode := dispatch_stream_event(o, cfg, sh, w, osink, emit, stderr_w, ev, disp, js.line, collect_slurp, &arr, &ev_idx)
+				if stop { return scode }
+			}
+			if js.had_err && o.skip_bad { had_bad = true }
+			last_nl = js.line
+			continue
+		}
+
+		is_rec_table := e.tabular || .Columnar_Buffered_Write in e.caps
+		single_doc_mode := is_rec_table || promote_single_framing(e, fr) == .Single
+		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, allow_mmap = !single_doc_mode, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e))
+		if !rok {
+			if v.data_err { return EXIT_RUNTIME }
+			has_open_err = true
+			continue
+		}
+		b := v.data
+		last_disp = disp
+		last_nl = count_newlines(b)
+
+		if e.id == .Json && len(b) > 0 {
+			if seen_non_empty_json && has_utf8_bom(b) {
+				_ = out_stream_flush(osink)
+				print_located_error(stderr_w, "stury: parse error", disp, b, 0, "Expected a value")
+				input_view_release(&v)
+				return EXIT_RUNTIME
+			}
+			seen_non_empty_json = true
+		}
+
+		if single_doc_mode {
+			owned := v.backing == .Heap
+			src_taken := false
+			if o.stream && ro.dups == .Default { ro.dups = .All }
+			dv, berr, dok := build_doc_val(&w.h, b, sp, ro, alloc, owns_src = owned, xml_arrays = o.xml_arrays, xml_desc = sh.xml_schema_desc, src_taken = &src_taken)
+			if berr != nil || !dok {
+				if serr_mode && berr != nil {
+					emit_stream_err(w, berr, disp, b, e.format, emit, cfg, &arr if collect_slurp else nil)
+					input_view_release(&v)
+					continue
+				}
+				code := print_tape_error(stderr_w, disp, berr, b, sp) if berr != nil else EXIT_RUNTIME
+				input_view_release(&v)
+				return code
+			}
+			if !src_taken { input_view_release(&v) }
+			if is_rec_table && query.type_of(dv) == .Array {
+				if c, cs := query.cursor_open(&w.h, dv); cs == .Ok {
+					row_i := i64(1)
+					for {
+						ck, item, more, ns := query.cursor_next(&w.h, &c)
+						if ns != .Ok || !more { break }
+						query.release(&w.h, ck)
+						row_i += 1
+						if o.stream {
+							stop, scode := stream_doc_via_tostream(o, cfg, sh, w, &srun, osink, emit, stderr_w, item, disp, row_i, collect_slurp, &arr, &ev_idx)
+							if stop { query.cursor_close(&c); query.release(&w.h, dv); return scode }
+						} else {
+							_ = query.append_owned(&w.h, &arr, item)
+						}
+					}
+					query.cursor_close(&c)
+				}
+				query.release(&w.h, dv)
+			} else if o.stream {
+				stop, scode := stream_doc_via_tostream(o, cfg, sh, w, &srun, osink, emit, stderr_w, dv, disp, last_nl, collect_slurp, &arr, &ev_idx)
+				if stop { return scode }
+			} else {
+				_ = query.append_owned(&w.h, &arr, dv)
+			}
+			continue
+		}
+
+		eff_fr := promote_single_framing(e, fr)
+		it, iok := rec_loop_open(b, sp, eff_fr, ro, o.skip_bad || (eff_fr == .Seq && !serr_mode), disp, io.Writer{} if serr_mode else stderr_w, alloc)
+		if !iok {
+			if serr_mode { emit_stream_err(w, it.open_err, disp, b, e.format, emit, cfg, &arr if collect_slurp else nil); input_view_release(&v); continue }
+			input_view_release(&v)
+			return EXIT_RUNTIME
+		}
+
+		rec_idx := i64(0)
+		file_last_nl := bytes.last_index_byte(b, '\n')
+		scan_pos, scan_nl := u64(0), i64(0)
+		for rec, rinfo, rerr in rec_loop_next(&it) {
+			rec_idx += 1
+			if rerr != nil {
+				if serr_mode { had_bad = true; emit_stream_err(w, rerr, disp, b, e.format, emit, cfg, &arr if collect_slurp else nil); continue }
+				if o.skip_bad || eff_fr == .Seq {
+					if o.skip_bad { had_bad = true; bad_cnt += 1 }
+					_ = out_stream_flush(osink)
+					_ = print_tape_error(stderr_w, disp, rerr, b, sp, ignoring = true)
+					if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_idx, disp, rerr, rec, sp, alloc, b) }
+					continue
+				}
+				rec_loop_close(&it)
+				code := print_tape_error(stderr_w, disp, rerr, b, sp)
+				input_view_release(&v)
+				return code
+			}
+			rec_copy := slice.clone(rec, alloc)
+			dv, berr, bok := build_doc_val(&w.h, rec_copy, sp, ro, alloc, owns_src = true, xml_arrays = o.xml_arrays, xml_desc = sh.xml_schema_desc)
+			if berr != nil || !bok {
+				delete(rec_copy, alloc)
+				rec_loop_close(&it)
+				code := print_tape_error(stderr_w, disp, berr, rec, sp, false, b, rinfo.lo) if berr != nil else EXIT_RUNTIME
+				input_view_release(&v)
+				return code
+			}
+			rec_line := compute_input_line_number(b, rinfo.hi, file_last_nl, &scan_pos, &scan_nl)
+			if !o.stream { _ = query.append_owned(&w.h, &arr, dv); continue }
+			stop, scode := stream_doc_via_tostream(o, cfg, sh, w, &srun, osink, emit, stderr_w, dv, disp, rec_line, collect_slurp, &arr, &ev_idx)
+			if stop {
+				rec_loop_close(&it)
+				input_view_release(&v)
+				return scode
+			}
+		}
+		tail_err := it.tail_err
+		rec_loop_close(&it)
+		if tail_err != nil {
+			if serr_mode {
+				emit_stream_err(w, tail_err, disp, b, e.format, emit, cfg, &arr if collect_slurp else nil)
+			} else {
+				input_view_release(&v)
+				return EXIT_RUNTIME
+			}
+		}
+		input_view_release(&v)
+	}
+	halted := false
+	if collect_slurp {
+		run_arr := arr
+		arr = query.ABSENT
+		wex := cw_extra(w)
+		wex.file_name, wex.hook_ctx.file_path, wex.hook_ctx.line_number = last_disp, last_disp, last_nl
+		if sh.lang == .Sql {
+			defer query.release(&w.h, run_arr)
+			ee := stury.session_eval_sql_value(w, run_arr, false, {file_path = last_disp}, emit)
+			if ee == .None && sh.sql_prog.exec_mode == .Pipeline {
+				ex := cw_extra(w)
+				_, ee = stury.session_finish_sql_pipeline(w, emit, ex.file_name if ex != nil else "")
+			}
+			if ee != .None && ee != .Stopped {
+				_ = out_stream_flush(osink)
+				fcode := handle_shared_result(o, sh, {err = ee}, last_disp, nil, engine.spec_of_id(.Json), stderr_w, alloc)
+				return EXIT_USAGE if has_open_err else fcode
+			}
+		} else {
+			ee := stury.session_run_jq_value(w, &w.run, run_arr, {file_path = last_disp}, emit, true)
+			stury.session_merge_outcome(&sh.session, w, {}, ee, true)
+			halted = ee == .Halted
+		}
+	}
+	return finish_stream_status(o, sh, osink, stderr_w, bad_cnt, had_bad, has_open_err, halted)
+}

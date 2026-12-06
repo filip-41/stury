@@ -14,7 +14,7 @@ import "stury:stury"
 import "stury:testkit"
 import "stury:yaml"
 
-@(private = "file")
+@(private)
 make_gzip :: proc(raw: []u8, alloc := context.allocator) -> []u8 {
 	out := make([dynamic]u8, 0, len(raw) + 32, alloc)
 	append(&out, 0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff)

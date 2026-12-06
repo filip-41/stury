@@ -52,7 +52,7 @@ Render_Config :: struct {
 @(private = "file")
 Key_Val :: struct { k, v: query.Value }
 
-@(private)
+@(private = "file")
 Render_Frame :: struct {
 	v:      query.Value,
 	c:      query.Cursor,
@@ -217,19 +217,10 @@ append_colored :: proc(out: ^[dynamic]u8, cfg: ^Render_Config, slot: int, text: 
 }
 
 @(private = "file")
-append_bulk_spaces :: #force_inline proc(out: ^[dynamic]u8, n: int) {
+append_bulk_repeat :: #force_inline proc(out: ^[dynamic]u8, pat: string, n: int) {
 	for rem := n; rem > 0; {
-		take := min(rem, len(INDENT_SPACES))
-		append(out, INDENT_SPACES[:take])
-		rem -= take
-	}
-}
-
-@(private = "file")
-append_bulk_tabs :: #force_inline proc(out: ^[dynamic]u8, n: int) {
-	for rem := n; rem > 0; {
-		take := min(rem, len(INDENT_TABS))
-		append(out, INDENT_TABS[:take])
+		take := min(rem, len(pat))
+		append(out, pat[:take])
 		rem -= take
 	}
 }
@@ -239,10 +230,10 @@ append_indent_nl :: #force_inline proc(out: ^[dynamic]u8, cfg: ^Render_Config, d
 	if cfg.compact { return }
 	append(out, '\n')
 	if cfg.tab {
-		append_bulk_tabs(out, depth)
+		append_bulk_repeat(out, INDENT_TABS, depth)
 		return
 	}
-	append_bulk_spaces(out, depth * int(max(cfg.indent, 0)))
+	append_bulk_repeat(out, INDENT_SPACES, depth * int(max(cfg.indent, 0)))
 }
 
 @(private = "file")
@@ -418,7 +409,11 @@ open_render_container :: proc(h: ^query.Heap, out: ^[dynamic]u8, stack: ^[dynami
 	append_colored(out, cfg, cslot, "{" if object else "[")
 	f := Render_Frame{v = v, first = true, object = object}
 	if object && cfg.sort_keys {
-		c := query.cursor_open(h, v) or_return
+		c, cs := query.cursor_open(h, v)
+		if cs != .Ok {
+			drop_render_frame(h, &f)
+			return cs
+		}
 		defer query.cursor_close(&c)
 		f.sorted = make([dynamic]Key_Val, 0, max(query.length_of(h, v), 0), h.allocator)
 		for {
@@ -428,12 +423,25 @@ open_render_container :: proc(h: ^query.Heap, out: ^[dynamic]u8, stack: ^[dynami
 				return ns
 			}
 			if !more { break }
-			append(&f.sorted, Key_Val{k, x})
+			if _, aerr := append(&f.sorted, Key_Val{k, x}); aerr != nil {
+				query.release(h, k)
+				query.release(h, x)
+				drop_render_frame(h, &f)
+				return .Error
+			}
 		}
 		slice.sort_by(f.sorted[:], proc(a, b: Key_Val) -> bool { return query.text_of(a.k) < query.text_of(b.k) })
 	} else {
-		f.c = query.cursor_open(h, v) or_return
+		c, cs := query.cursor_open(h, v)
+		if cs != .Ok {
+			drop_render_frame(h, &f)
+			return cs
+		}
+		f.c = c
 	}
-	append(stack, f)
+	if _, aerr := append(stack, f); aerr != nil {
+		drop_render_frame(h, &f)
+		return .Error
+	}
 	return .Ok
 }

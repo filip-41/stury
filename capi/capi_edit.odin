@@ -9,6 +9,31 @@ import "stury:lib/ops/edit"
 
 // Format-preserving overlay editing C ABI entry points over RFC 6901 JSON Pointer paths.
 
+@(private = "file")
+err_from_edit :: proc(a: ^Arena, e: edit.Error) -> Err {
+	switch v in e {
+	case edit.Refusal:
+		return {code = .Edit_Refused, at = v.at, message = arena_cstring(a, v.detail, "edit refused")}
+	case tape.Fault:
+		return {code = .Syntax, at = v.at, message = arena_cstring(a, tape.fault_rule(v).message, "syntax error")}
+	case tape.Exceeded:
+		return {code = .Budget, at = v.at, message = "budget exceeded"}
+	case tape.Bad_Option:
+		return {code = .Invalid_Arg, at = tape.NO_BYTE, message = arena_cstring(a, v.option, "invalid edit option")}
+	case runtime.Allocator_Error:
+		return err_static(.No_Memory, "out of memory")
+	}
+	return err_static(.Edit_Refused, "edit refused")
+}
+
+@(private = "file")
+follow_base_lookup :: proc "contextless" (ov: ^edit.Overlay, nb: tape.Node_Index, p: tape.Presence) -> (edit.Handle, tape.Node_Index, bool) {
+	if p != .Found {
+		return edit.NO_HANDLE, tape.NO_NODE, false
+	}
+	return ov.by_base[nb] or_else edit.NO_HANDLE, nb, true
+}
+
 // Parses an RFC 6901 JSON Pointer (`""` for root, `"/a/0/b"`, `"/a/-"` for array append) into concrete
 // `tape.Step`s, resolving array indices, `-` append targets, and object keys against `ov`'s current structure.
 @(private = "file")
@@ -82,14 +107,8 @@ resolve_pointer_steps :: proc(
 					nh, nb, found := edit.lookup_element(ov, cur_h, idx)
 					cur_h, cur_base, have_cur = nh, nb, found
 				} else if cur_base != tape.NO_NODE {
-					nb, p := tape.element(tape.Reader{doc = ov.base}, cur_base, idx)
-					if p == .Found {
-						cur_h = ov.by_base[nb] or_else edit.NO_HANDLE
-						cur_base = nb
-						have_cur = true
-					} else {
-						have_cur = false
-					}
+					nb, p := tape.element(edit.base_reader(ov), cur_base, idx)
+					cur_h, cur_base, have_cur = follow_base_lookup(ov, nb, p)
 				}
 			} else {
 				return nil, parsed, .Edit_Refused, "array pointer segment must be a non-negative integer or '-'"
@@ -100,14 +119,8 @@ resolve_pointer_steps :: proc(
 				nh, nb, found := edit.lookup_member(ov, cur_h, seg)
 				cur_h, cur_base, have_cur = nh, nb, found
 			} else if cur_base != tape.NO_NODE {
-				nb, p := tape.member(tape.Reader{doc = ov.base}, cur_base, seg)
-				if p == .Found {
-					cur_h = ov.by_base[nb] or_else edit.NO_HANDLE
-					cur_base = nb
-					have_cur = true
-				} else {
-					have_cur = false
-				}
+				nb, p := tape.member(edit.base_reader(ov), cur_base, seg)
+				cur_h, cur_base, have_cur = follow_base_lookup(ov, nb, p)
 			}
 		} else if have_cur {
 			if seg == "-" {
@@ -145,7 +158,7 @@ stury_overlay_new :: proc "c" (a: ^Arena, doc: ^tape.Document, out: ^^edit.Overl
 	}
 	alloc := runtime.default_allocator()
 	ov, aerr := new(edit.Overlay, alloc)
-	if aerr != nil {
+	if aerr != nil || ov == nil {
 		return err_static(.No_Memory, "out of memory")
 	}
 	if ierr := edit.init(ov, doc, alloc); ierr != nil {
@@ -279,23 +292,11 @@ stury_overlay_commit :: proc "c" (
 	dropped: ^u32,
 ) -> Err {
 	context = runtime.default_context()
-	if out != nil {
-		out^ = nil
-	}
-	if out_len != nil {
-		out_len^ = 0
-	}
-	if dropped != nil {
-		dropped^ = 0
-	}
-	if a == nil {
-		return err_static(.Invalid_Arg, "null arena")
+	if perr := prepare_arena_out(a, out, out_len, dropped); perr.code != .Ok {
+		return perr
 	}
 	if ov == nil {
 		return err_static(.Invalid_Arg, "null overlay")
-	}
-	if out == nil || out_len == nil {
-		return err_static(.Invalid_Arg, "null output pointer")
 	}
 	target_spec: engine.Spec = nil
 	if target != FORMAT_UNKNOWN {
@@ -311,11 +312,5 @@ stury_overlay_commit :: proc "c" (
 	}
 	defer edit.destroy_commit_result(&cres)
 
-	if !copy_to_arena(a, cres.bytes, out, out_len) {
-		return err_static(.No_Memory, "out of memory")
-	}
-	if dropped != nil {
-		dropped^ = facts_to_u32(cres.dropped)
-	}
-	return err_ok()
+	return finish_arena_out(a, cres.bytes, cres.dropped, out, out_len, dropped)
 }

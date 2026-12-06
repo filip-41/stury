@@ -39,6 +39,7 @@ value_emit_tokens :: proc(
 	}
 	defer {
 		for item in stack^ { query.release(h, item.k); query.release(h, item.v) }
+		for item in ch^ { query.release(h, item.k); query.release(h, item.v) }
 		if rs != nil {
 			clear(&rs.tasks)
 			clear(&rs.children)
@@ -150,20 +151,38 @@ render_table_writer_start :: proc(rtw: ^Render_Table_Writer, kind: Output_Render
 	return true
 }
 
-render_table_writer_value :: proc(rtw: ^Render_Table_Writer, h: ^query.Heap, v: query.Value, rs: ^Render_Scratch = nil) -> bool {
-	if rtw.failed { return false }
+@(private = "file")
+token_tape_emit_value :: proc(
+	tokens: ^engine.Write_Token_Tape,
+	err_out: ^engine.Write_Error,
+	failed: ^bool,
+	count: ^u64,
+	h: ^query.Heap,
+	v: query.Value,
+	rs: ^Render_Scratch = nil,
+) -> bool {
+	if failed^ { return false }
+	Ctx :: struct {
+		tokens:  ^engine.Write_Token_Tape,
+		err_out: ^engine.Write_Error,
+	}
+	ctx := Ctx{tokens = tokens, err_out = err_out}
 	sink :: proc(s: rawptr, kind: engine.Write_Token_Kind, text: string) -> engine.Write_Error {
-		r := (^Render_Table_Writer)(s)
-		err := engine.token_tape_take(&r.tokens, kind, text)
-		if err != nil { r.err = err }
+		c := (^Ctx)(s)
+		err := engine.token_tape_take(c.tokens, kind, text)
+		if err != nil { c.err_out^ = err }
 		return err
 	}
-	if !value_emit_tokens(h, v, rtw, sink, rs) {
-		rtw.failed = true
+	if !value_emit_tokens(h, v, &ctx, sink, rs) {
+		failed^ = true
 		return false
 	}
-	rtw.count += 1
+	count^ += 1
 	return true
+}
+
+render_table_writer_value :: proc(rtw: ^Render_Table_Writer, h: ^query.Heap, v: query.Value, rs: ^Render_Scratch = nil) -> bool {
+	return token_tape_emit_value(&rtw.tokens, &rtw.err, &rtw.failed, &rtw.count, h, v, rs)
 }
 
 render_table_writer_drop :: proc(rtw: ^Render_Table_Writer) {
@@ -207,19 +226,7 @@ columnar_writer_start :: proc(cw: ^Columnar_Writer, to_spec: engine.Spec, wopts:
 }
 
 columnar_writer_value :: proc(cw: ^Columnar_Writer, h: ^query.Heap, v: query.Value, rs: ^Render_Scratch = nil) -> bool {
-	if cw.failed { return false }
-	sink :: proc(s: rawptr, kind: engine.Write_Token_Kind, text: string) -> engine.Write_Error {
-		c := (^Columnar_Writer)(s)
-		err := engine.token_tape_take(&c.tokens, kind, text)
-		if err != nil { c.err = err }
-		return err
-	}
-	if !value_emit_tokens(h, v, cw, sink, rs) {
-		cw.failed = true
-		return false
-	}
-	cw.count += 1
-	return true
+	return token_tape_emit_value(&cw.tokens, &cw.err, &cw.failed, &cw.count, h, v, rs)
 }
 
 columnar_writer_drop :: proc(cw: ^Columnar_Writer) {

@@ -1,0 +1,361 @@
+package cli
+
+import "base:runtime"
+import "core:bytes"
+import "core:fmt"
+import "core:io"
+import "core:slice"
+import "stury:engine"
+import "stury:lib/core/tape"
+import "stury:lib/query"
+
+@(private = "file")
+serialize_patched_value :: proc(
+	o: ^Options,
+	h: ^query.Heap,
+	val: query.Value,
+	to_sp: engine.Spec,
+	disp: string,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+	ci_rep: ^CI_Report = nil,
+) -> (out: []u8, ok: bool) {
+	if o.to_render != .None {
+		buf: bytes.Buffer
+		bytes.buffer_init_allocator(&buf, 0, 256, alloc)
+		defer bytes.buffer_destroy(&buf)
+		rtw: Render_Table_Writer
+		if !render_table_writer_start(&rtw, o.to_render, o, bytes.buffer_to_stream(&buf), alloc) {
+			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", "cannot render output")
+			return nil, false
+		}
+		if !render_table_writer_value(&rtw, h, val) {
+			render_table_writer_drop(&rtw)
+			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", "cannot render patched value")
+			return nil, false
+		}
+		if rerr := render_table_writer_end(&rtw); rerr != nil {
+			msg := write_error_string(rerr, alloc)
+			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", msg)
+			delete(msg, alloc)
+			return nil, false
+		}
+		cloned, cerr := slice.clone(bytes.buffer_to_bytes(&buf), alloc)
+		if cerr != nil {
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			return nil, false
+		}
+		return cloned, true
+	}
+
+	to_e, _ := engine.entry_of_spec(to_sp)
+	wopts := make_write_opts(o, to_sp, 0 if o.compact else o.indent)
+	if to_e.tabular {
+		buf: bytes.Buffer
+		bytes.buffer_init_allocator(&buf, 0, 256, alloc)
+		defer bytes.buffer_destroy(&buf)
+		tw: engine.Dsv_Writer
+		if serr := engine.dsv_writer_start(&tw, to_sp, wopts, bytes.buffer_to_stream(&buf), alloc); serr != nil {
+			msg := write_error_string(serr, alloc)
+			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", msg)
+			delete(msg, alloc)
+			return nil, false
+		}
+		if query.type_of(val) == .Array {
+			if c, cs := query.cursor_open(h, val); cs == .Ok {
+				defer query.cursor_close(&c)
+				for {
+					ck, rv, more, ns := query.cursor_next(h, &c)
+					if ns != .Ok || !more { break }
+					query.release(h, ck)
+					wok, werr := write_table_row(h, rv, &tw)
+					query.release(h, rv)
+					if !wok {
+						engine.dsv_writer_drop(&tw)
+						msg := write_error_string(werr if werr != nil else engine.Write_Refused{why = .No_Spelling}, alloc)
+						edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", msg)
+						delete(msg, alloc)
+						return nil, false
+					}
+				}
+			}
+		} else if wok, werr := write_table_row(h, val, &tw); !wok {
+			engine.dsv_writer_drop(&tw)
+			msg := write_error_string(werr if werr != nil else engine.Write_Refused{why = .No_Spelling}, alloc)
+			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", msg)
+			delete(msg, alloc)
+			return nil, false
+		}
+		if _, eerr := engine.dsv_writer_end(&tw); eerr != nil {
+			msg := write_error_string(eerr, alloc)
+			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", msg)
+			delete(msg, alloc)
+			return nil, false
+		}
+		cloned, cerr := slice.clone(bytes.buffer_to_bytes(&buf), alloc)
+		if cerr != nil {
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			return nil, false
+		}
+		return cloned, true
+	}
+
+	buf, berr := make([dynamic]u8, 0, 256, alloc)
+	if berr != nil {
+		fmt.wprintln(stderr_w, "stury: error: out of memory")
+		return nil, false
+	}
+	wok, emsg := write_value_as_format(h, val, to_sp, wopts, &buf, {}, int(o.budget.depth), alloc)
+	if !wok {
+		delete(buf)
+		edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", emsg)
+		delete(emsg, alloc)
+		return nil, false
+	}
+	if !to_e.binary && (len(buf) == 0 || buf[len(buf) - 1] != '\n') {
+		append(&buf, '\n')
+	}
+	return buf[:], true
+}
+
+@(private = "file")
+apply_patch_to_value :: proc(
+	h: ^query.Heap,
+	inp, patch_val: query.Value,
+	is_merge: bool,
+	disp: string,
+	stderr_w: io.Writer,
+	ci_ptr: ^CI_Report,
+	any_out, last_falsy: ^bool,
+) -> (patched: query.Value, ok: bool) {
+	pst: query.Status
+	if is_merge {
+		patched, pst = query.apply_merge_patch(h, inp, patch_val)
+	} else {
+		patched, pst = query.apply_patch(h, inp, patch_val)
+	}
+	if pst != .Ok {
+		err := query.take_error(h)
+		msg := err.detail if err.detail != "" else "patch failed"
+		edit_fail_msg(ci_ptr, stderr_w, disp, "stury: edit", msg)
+		query.destroy_error(h, &err)
+		return query.ABSENT, false
+	}
+	pt := query.type_of(patched)
+	any_out^, last_falsy^ = true, (pt == .Null || pt == .False)
+	return patched, true
+}
+
+@(private)
+run_edit_patch :: proc(
+	o: ^Options,
+	stdin_override: Maybe([]u8),
+	osink: ^Out_Stream,
+	stderr_w: io.Writer,
+	runner: ^tape.Runner,
+	alloc: runtime.Allocator,
+	fast_exit: bool,
+) -> int {
+	patch_path := o.patch_file if o.patch_file != "" else o.merge_patch_file
+	is_merge := o.merge_patch_file != ""
+	fb := [1]string{"-"}
+	paths := o.files[:] if (len(o.files) > 0 || o.walked) else fb[:]
+	if patch_path == "-" {
+		for p in paths {
+			if p == "-" {
+				fmt.wprintln(stderr_w, "stury: edit cannot read stdin (-) for both patch and input")
+				return EXIT_USAGE
+			}
+		}
+	}
+
+	patch_sp := engine.spec_of_id(.Json)
+	if dsp, _, pok := detect_path_format(patch_path); pok { patch_sp = dsp }
+	pe, _ := engine.entry_of_spec(patch_sp)
+	pv, pv_ok := read_input_view(patch_path, stdin_override if patch_path == "-" else nil, stderr_w, alloc, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(pe))
+	if !pv_ok { return EXIT_RUNTIME if pv.data_err else EXIT_USAGE }
+	defer if !fast_exit { input_view_release(&pv) }
+
+	patch_disp := "<stdin>" if patch_path == "-" else patch_path
+	patch_doc, pberr := engine.build(pv.data, patch_sp, {budget = o.budget, dups = o.dups}, alloc)
+	if pberr != nil {
+		_ = print_tape_error(stderr_w, patch_disp, pberr, pv.data, patch_sp)
+		return EXIT_RUNTIME
+	}
+	defer if !fast_exit { tape.destroy_document(&patch_doc) }
+
+	has_open_err, any_out, last_falsy := false, false, false
+	worst := EXIT_OK
+	changed_count := 0
+	multi_files := len(paths) > 1
+	bguard: Locked_Allocator
+	balloc := locked_allocator_of(&bguard, alloc, o.budget.memory) if o.budget.memory > 0 else alloc
+	defer if o.budget.memory > 0 && !fast_exit { locked_allocator_destroy(&bguard) }
+
+	report_base_dir, bd_ok := resolve_report_base_dir(o, "", stderr_w, alloc)
+	if !bd_ok { return EXIT_USAGE }
+	defer if report_base_dir != "" && !fast_exit { delete(report_base_dir, alloc) }
+
+	use_ci := o.check && is_ci_report(o.report)
+	ci_rep: CI_Report
+	if use_ci { ci_report_init(&ci_rep, balloc, "stury edit --check", report_base_dir) }
+	defer if use_ci && !fast_exit { ci_report_destroy(&ci_rep) }
+	ci_ptr := &ci_rep if use_ci else nil
+	has_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
+
+	for p, pidx in paths {
+		if ci_ptr != nil && ci_ptr.oom { break }
+		if walk_report_unlisted(o, p, stderr_w) {
+			has_open_err = true
+			continue
+		}
+		fp: File_Policy
+		file_o := o^
+		if has_rules {
+			fp = resolve_file_policy(o, p, alloc)
+			file_o = options_with_policy(o, &fp)
+		}
+		defer file_policy_destroy(&fp)
+		file_eopts := engine.Edit_Options{reflow = file_o.reflow, indent = 0 if file_o.compact else u8(max(file_o.indent, 0)), tab = file_o.tab && !file_o.compact}
+		file_yopts := tape.Yaml_Options{dialect = file_o.yaml_schema} if file_o.yaml_schema_set else {}
+		disp := "<stdin>" if p == "-" else p
+		sp, fr := detect_file_spec(&file_o, p, alloc)
+		e, _ := engine.entry_of_spec(sp)
+		ro := read_opts_of(&file_o, sp, runner)
+		skip_rel := fast_exit && pidx == len(paths) - 1
+
+		v, rok := read_input_view_ci(ci_ptr, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e))
+		if !rok {
+			if v.data_err {
+				if ci_ptr != nil { _ = ci_report_add_target(ci_ptr, p, "<stdin>") }
+				worst = max(worst, EXIT_RUNTIME)
+			} else {
+				has_open_err = true
+			}
+			continue
+		}
+		if ci_ptr != nil { _ = ci_report_add_target(ci_ptr, p, "<stdin>") }
+		defer if !skip_rel { input_view_release(&v) }
+		src := v.data
+
+		doc, berr := engine.build(src, sp, ro, alloc)
+		if berr != nil {
+			_ = report_tape_error(ci_ptr, stderr_w, disp, berr, src, sp)
+			worst = max(worst, EXIT_RUNTIME)
+			continue
+		}
+
+		h: query.Heap
+		query.heap_init(&h, alloc, memory_limit = o.budget.memory, depth = int(o.budget.depth))
+		defer query.heap_destroy(&h)
+
+		patch_val, pv_st := query.document_value(&h, patch_doc, owned = false)
+		if pv_st != .Ok {
+			tape.destroy_document(&doc)
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			return EXIT_RUNTIME
+		}
+		defer query.release(&h, patch_val)
+
+		same_fmt := !file_o.has_to || (file_o.to_render == .None && file_o.to_spec == sp)
+		edited: []u8
+		defer if !skip_rel { delete(edited, alloc) }
+
+		if same_fmt {
+			inp, ov, ost := query.overlay_from_doc(&h, doc, doc_owned = true)
+			if ost != .Ok {
+				tape.destroy_document(&doc)
+				fmt.wprintln(stderr_w, "stury: error: out of memory")
+				return EXIT_RUNTIME
+			}
+			defer query.release(&h, inp)
+			doc_inp, _ := query.overlay_base_root(inp)
+			defer query.release(&h, doc_inp)
+
+			patched, pok := apply_patch_to_value(&h, doc_inp, patch_val, is_merge, disp, stderr_w, ci_ptr, &any_out, &last_falsy)
+			if !pok {
+				worst = max(worst, EXIT_RUNTIME)
+				continue
+			}
+			defer query.release(&h, patched)
+
+			cres, cerr := engine.reconcile_edit(&h, ov, patched, sp, file_eopts, alloc, file_yopts)
+			if cerr != nil {
+				engine.destroy_commit_result(&cres)
+				msg := edit_error_text(cerr, alloc)
+				edit_fail_msg(ci_ptr, stderr_w, disp, "stury: edit refused", msg)
+				delete(msg, alloc)
+				worst = max(worst, EXIT_RUNTIME)
+				continue
+			}
+			cloned, cl_err := slice.clone(cres.bytes, alloc)
+			engine.destroy_commit_result(&cres)
+			if cl_err != nil {
+				fmt.wprintln(stderr_w, "stury: error: out of memory")
+				return EXIT_RUNTIME
+			}
+			edited = cloned
+		} else {
+			inp, ist := query.document_value(&h, doc, owned = true)
+			if ist != .Ok {
+				tape.destroy_document(&doc)
+				fmt.wprintln(stderr_w, "stury: error: out of memory")
+				return EXIT_RUNTIME
+			}
+			defer query.release(&h, inp)
+
+			patched, pok := apply_patch_to_value(&h, inp, patch_val, is_merge, disp, stderr_w, ci_ptr, &any_out, &last_falsy)
+			if !pok {
+				worst = max(worst, EXIT_RUNTIME)
+				continue
+			}
+			defer query.release(&h, patched)
+
+			ser, sok := serialize_patched_value(&file_o, &h, patched, file_o.to_spec, disp, stderr_w, alloc, ci_ptr)
+			if !sok {
+				worst = max(worst, EXIT_RUNTIME)
+				continue
+			}
+			edited = ser
+		}
+
+		if file_o.diff_preview && file_o.to_render == .None {
+			out_sp := sp if same_fmt else file_o.to_spec
+			out_fr := fr if same_fmt else file_o.to_framing
+			da, ok_da := build_diff_document(&file_o, src, disp, sp, fr, ro, stderr_w, alloc)
+			defer if ok_da { diff_doc_destroy(&da) }
+			db, ok_db := build_diff_document(&file_o, edited, disp, out_sp, out_fr, read_opts_of(&file_o, out_sp, runner), stderr_w, alloc)
+			defer if ok_db { diff_doc_destroy(&db) }
+			if ok_da && ok_db {
+				if dr, derr := engine.diff_documents(&da.doc, &db.doc, {facts = same_fmt, max_depth = int(o.budget.depth)}, alloc); derr == nil {
+					defer engine.destroy_diff_result(&dr)
+					if !print_diff_changes(osink, &da.doc, &db.doc, dr.changes, false, disp if multi_files else "", alloc) {
+						return report_stdout_error(stderr_w, osink.io_err)
+					}
+				}
+			}
+		}
+
+		file_changed := false
+		out_code := commit_file_output(o, p, disp, src, edited, "would change", osink, stderr_w, alloc, &file_changed, ci_ptr, "edit.changed", "File would change under edit", e.binary)
+		if file_changed { changed_count += 1 }
+		if out_code == EXIT_USAGE && osink.failed {
+			return report_stdout_error(stderr_w, osink.io_err)
+		}
+		worst = max(worst, out_code)
+	}
+
+	if use_ci && !has_open_err {
+		if ecode, eok := ci_report_finish_emit(&ci_rep, o.report, osink, stderr_w, alloc); !eok { return ecode }
+	}
+	if !out_stream_flush(osink) { return report_stdout_error(stderr_w, osink.io_err) }
+	if !use_ci && (o.check || o.in_place) && len(paths) > 1 && stderr_w.procedure != nil {
+		fmt.wprintf(stderr_w, "stury: %d of %d files %s\n", changed_count, len(paths), "would change" if o.check else "changed")
+	}
+	if has_open_err { return EXIT_USAGE }
+	if worst == EXIT_OK && o.exit_status {
+		if !any_out { return EXIT_NO_OUTPUT }
+		if last_falsy { return EXIT_FALSY }
+	}
+	return worst
+}

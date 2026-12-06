@@ -2,28 +2,69 @@ package capi
 
 import "base:runtime"
 import "core:c"
+import "core:io"
 import "stury:engine"
 import "stury:lib/core/tape"
+import ops_write "stury:lib/ops/write"
 import "stury:stury"
 
 // Document validation, building, inspection, writing, and cross-format conversion C ABI entry points.
 
+@(private = "file")
+err_from_write :: proc(a: ^Arena, e: ops_write.Error) -> Err {
+	switch v in e {
+	case ops_write.Refused:
+		switch v.why {
+		case .No_Spelling:
+			return err_static(.Unspellable, "target format cannot spell value")
+		case .Not_A_Table:
+			return err_static(.Unspellable, "value is not a table")
+		case .Row_Keys:
+			return err_static(.Unspellable, "row keys do not match header")
+		case .Partial:
+			return err_static(.Unspellable, "cannot write partial document")
+		case .Malformed:
+			return err_static(.Unspellable, "malformed token sequence")
+		}
+		return err_static(.Unspellable, "write refused")
+	case runtime.Allocator_Error:
+		return err_static(.No_Memory, "out of memory")
+	case tape.Bad_Option:
+		return {code = .Invalid_Arg, at = tape.NO_BYTE, message = arena_cstring(a, v.option, "invalid write option")}
+	case io.Error:
+		return err_static(.Unspellable, "write error")
+	}
+	return err_static(.Unspellable, "write error")
+}
+
+@(private = "file")
+write_doc_to_arena :: proc(
+	a: ^Arena,
+	doc: ^tape.Document,
+	to_id: engine.Format_Id,
+	out: ^[^]u8,
+	out_len: ^c.size_t,
+	dropped: ^u32,
+	heap_alloc: runtime.Allocator,
+) -> Err {
+	text, drop, werr := engine.write(doc, engine.spec_of_id(to_id), {}, heap_alloc)
+	if werr != nil {
+		return err_from_write(a, werr)
+	}
+	defer delete(text, heap_alloc)
+	return finish_arena_out(a, text, drop, out, out_len, dropped)
+}
+
 @(export)
 stury_validate :: proc "c" (a: ^Arena, src: [^]u8, n: c.size_t, fmt_id: u32, budget: ^Budget) -> Err {
 	context = runtime.default_context()
-	bytes, ok := c_bytes(src, n)
-	if !ok {
-		return err_static(.Invalid_Arg, "invalid input buffer or length")
+	bytes, id, arg_err := parse_input_and_format(src, n, fmt_id)
+	if arg_err.code != .Ok {
+		return arg_err
 	}
-	id, fmt_ok := format_id_from_c(fmt_id)
-	if !fmt_ok {
-		return err_static(.Invalid_Arg, "unknown format id")
-	}
-	spec := engine.spec_of_id(id)
 	heap_alloc := runtime.default_allocator()
 	opts := tape.Options{budget = budget_from_c(budget), scratch = heap_alloc}
-	rerr := stury.validate(bytes, spec, opts, heap_alloc)
-	if rerr != nil {
+	if rerr := stury.validate(bytes, engine.spec_of_id(id), opts, heap_alloc); rerr != nil {
 		return err_from_tape(a, rerr, tape_error_src(bytes, id), engine.format_handle_of_id(id))
 	}
 	return err_ok()
@@ -39,31 +80,22 @@ stury_build :: proc "c" (
 	out: ^^tape.Document,
 ) -> Err {
 	context = runtime.default_context()
-	if out != nil {
-		out^ = nil
-	}
 	if out == nil {
 		return err_static(.Invalid_Arg, "null output document pointer")
 	}
-	bytes, ok := c_bytes(src, n)
-	if !ok {
-		return err_static(.Invalid_Arg, "invalid input buffer or length")
-	}
-	id, fmt_ok := format_id_from_c(fmt_id)
-	if !fmt_ok {
-		return err_static(.Invalid_Arg, "unknown format id")
+	out^ = nil
+	bytes, id, arg_err := parse_input_and_format(src, n, fmt_id)
+	if arg_err.code != .Ok {
+		return arg_err
 	}
 	heap_alloc := runtime.default_allocator()
-	opts := tape.Options {
-		budget  = budget_from_c(budget),
-		scratch = heap_alloc,
-	}
+	opts := tape.Options{budget = budget_from_c(budget), scratch = heap_alloc}
 	doc, rerr := stury.build(bytes, engine.spec_of_id(id), opts, heap_alloc)
 	if rerr != nil {
 		return err_from_tape(a, rerr, tape_error_src(bytes, id), engine.format_handle_of_id(id))
 	}
 	doc_ptr, aerr := new(tape.Document, heap_alloc)
-	if aerr != nil {
+	if aerr != nil || doc_ptr == nil {
 		tape.destroy_document(&doc)
 		return err_static(.No_Memory, "out of memory")
 	}
@@ -108,41 +140,17 @@ stury_write :: proc "c" (
 	dropped: ^u32,
 ) -> Err {
 	context = runtime.default_context()
-	if out != nil {
-		out^ = nil
-	}
-	if out_len != nil {
-		out_len^ = 0
-	}
-	if dropped != nil {
-		dropped^ = 0
-	}
-	if a == nil {
-		return err_static(.Invalid_Arg, "null arena")
+	if perr := prepare_arena_out(a, out, out_len, dropped); perr.code != .Ok {
+		return perr
 	}
 	if doc == nil {
 		return err_static(.Invalid_Arg, "null document")
-	}
-	if out == nil || out_len == nil {
-		return err_static(.Invalid_Arg, "null output pointer")
 	}
 	id, fmt_ok := format_id_from_c(to)
 	if !fmt_ok {
 		return err_static(.Invalid_Arg, "unknown target format id")
 	}
-	heap_alloc := runtime.default_allocator()
-	text, drop, werr := engine.write(doc, engine.spec_of_id(id), {}, heap_alloc)
-	if werr != nil {
-		return err_from_write(a, werr)
-	}
-	defer delete(text, heap_alloc)
-	if !copy_to_arena(a, text, out, out_len) {
-		return err_static(.No_Memory, "out of memory")
-	}
-	if dropped != nil {
-		dropped^ = facts_to_u32(drop)
-	}
-	return err_ok()
+	return write_doc_to_arena(a, doc, id, out, out_len, dropped, runtime.default_allocator())
 }
 
 @(export)
@@ -158,20 +166,8 @@ stury_convert :: proc "c" (
 	dropped: ^u32,
 ) -> Err {
 	context = runtime.default_context()
-	if out != nil {
-		out^ = nil
-	}
-	if out_len != nil {
-		out_len^ = 0
-	}
-	if dropped != nil {
-		dropped^ = 0
-	}
-	if a == nil {
-		return err_static(.Invalid_Arg, "null arena")
-	}
-	if out == nil || out_len == nil {
-		return err_static(.Invalid_Arg, "null output pointer")
+	if perr := prepare_arena_out(a, out, out_len, dropped); perr.code != .Ok {
+		return perr
 	}
 	bytes, ok := c_bytes(src, n)
 	if !ok {
@@ -192,16 +188,5 @@ stury_convert :: proc "c" (
 	}
 	defer tape.destroy_document(&doc)
 
-	text, drop, werr := engine.write(&doc, engine.spec_of_id(to_id), {}, heap_alloc)
-	if werr != nil {
-		return err_from_write(a, werr)
-	}
-	defer delete(text, heap_alloc)
-	if !copy_to_arena(a, text, out, out_len) {
-		return err_static(.No_Memory, "out of memory")
-	}
-	if dropped != nil {
-		dropped^ = facts_to_u32(drop)
-	}
-	return err_ok()
+	return write_doc_to_arena(a, &doc, to_id, out, out_len, dropped, heap_alloc)
 }

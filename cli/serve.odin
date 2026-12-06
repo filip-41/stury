@@ -105,8 +105,17 @@ decode_node_str :: proc(doc: ^tape.Document, node: tape.Node_Index, alloc: runti
 		return "", false
 	}
 	if owned != nil {
-		if raw_data(txt) == raw_data(owned) && len(txt) == len(owned) {
-			return txt, true
+		if len(txt) == 0 {
+			delete(owned, alloc)
+			return "", true
+		}
+		if raw_data(txt) == raw_data(owned) {
+			if len(txt) == len(owned) {
+				return txt, true
+			}
+			if shrunk, rerr := runtime.mem_resize(raw_data(owned), len(owned), len(txt), 1, alloc); rerr == nil && len(shrunk) == len(txt) {
+				return string(shrunk), true
+			}
 		}
 		cl, cerr := strings.clone(txt, alloc)
 		delete(owned, alloc)

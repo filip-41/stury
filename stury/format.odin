@@ -42,37 +42,26 @@ format :: proc {
 
 @(private = "file", require_results)
 format_bytes :: proc(
-	src: []u8,
-	from, to: Spec,
-	read := tape.Options{},
-	opts := ops_write.Options{},
-	allocator := context.allocator,
+	src: []u8, from, to: Spec,
+	read := tape.Options{}, opts := ops_write.Options{}, allocator := context.allocator,
 ) -> (text: []u8, dropped: tape.Facts, err: Format_Error) {
 	if from == nil { return nil, {}, tape.Error(tape.Bad_Option{"from"}) }
 	if to == nil { return nil, {}, ops_write.Error(tape.Bad_Option{"to"}) }
-	doc, rerr := build(src, from, read, allocator)
-	if rerr != nil { return nil, {}, rerr }
-	defer tape.destroy_document(&doc)
-	wtext, wdropped, werr := engine.write(&doc, to, opts, allocator)
-	if werr != nil { return nil, {}, werr }
-	return wtext, wdropped, nil
+	eff, owned, derr := maybe_decompress_opt(src, from, read, allocator)
+	if derr != nil { return nil, {}, derr }
+	defer if owned { delete(eff, allocator) }
+	return engine.format(eff, from, to, read, opts, allocator)
 }
 
 @(private = "file", require_results)
 format_to_writer :: proc(
-	sink: io.Writer,
-	src: []u8,
-	from, to: Spec,
-	read := tape.Options{},
-	opts := ops_write.Options{},
-	allocator := context.allocator,
+	sink: io.Writer, src: []u8, from, to: Spec,
+	read := tape.Options{}, opts := ops_write.Options{}, allocator := context.allocator,
 ) -> (dropped: tape.Facts, err: Format_Error) {
 	if from == nil { return {}, tape.Error(tape.Bad_Option{"from"}) }
 	if to == nil { return {}, ops_write.Error(tape.Bad_Option{"to"}) }
-	doc, rerr := build(src, from, read, allocator)
-	if rerr != nil { return {}, rerr }
-	defer tape.destroy_document(&doc)
-	wdropped, werr := engine.write_to(sink, &doc, to, opts, allocator)
-	if werr != nil { return {}, werr }
-	return wdropped, nil
+	eff, owned, derr := maybe_decompress_opt(src, from, read, allocator)
+	if derr != nil { return {}, derr }
+	defer if owned { delete(eff, allocator) }
+	return engine.format_to(sink, eff, from, to, read, opts, allocator)
 }

@@ -365,8 +365,12 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 		return EXIT_RUNTIME
 	}
 
-	if posix.bind(listen_fd, (^posix.sockaddr)(&addr), addr_len) != .OK {
-		bind_err := posix.errno()
+	// Set a restrictive umask around `bind` so the Unix socket is created owner-only (0600) with no TOCTOU window.
+	old_mask := posix.umask({.IRGRP, .IWGRP, .IXGRP, .IROTH, .IWOTH, .IXOTH})
+	bind_res := posix.bind(listen_fd, (^posix.sockaddr)(&addr), addr_len)
+	bind_err := posix.errno()
+	_ = posix.umask(old_mask)
+	if bind_res != .OK {
 		posix.close(listen_fd)
 		fmt.wprintf(stderr_w, "stury: error: failed to bind socket %s (%v)\n", sock_path, bind_err)
 		return EXIT_USAGE

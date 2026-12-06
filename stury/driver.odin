@@ -29,7 +29,7 @@ Session_Exec_Options :: struct {
 }
 
 // Builds `engine.Exec_Options` uniformly for jq, JSONPath, and SQL over `s` and `worker`.
-@(private = "package")
+@(private = "file")
 session_make_exec_opts :: proc(
 	s: ^Query_Session,
 	worker: ^Query_Worker,
@@ -38,110 +38,75 @@ session_make_exec_opts :: proc(
 ) -> engine.Exec_Options {
 	wh := engine.Worker_Hooks{on_fallback = session_worker_hook_fallback} if opts.disable_workers else engine.Worker_Hooks{init = session_worker_hook_init, fini = session_worker_hook_fini, on_fallback = session_worker_hook_fallback}
 	exec_alloc := s.budget_alloc if s.budget_alloc.procedure != nil else s.locked_alloc
-
 	bad_cb := opts.on_bad_record if opts.on_bad_record != nil else s.hooks.on_bad_record
 	bad_ctx := opts.bad_ctx if opts.bad_ctx != nil else s.hooks.bad_ctx
 
+	eopts := engine.Exec_Options {
+		eval_ctx             = worker,
+		workers              = wh,
+		emit                 = opts.emit,
+		read                 = opts.read,
+		runner               = opts.runner,
+		direct_out           = opts.direct_out,
+		direct_csv_header    = opts.direct_csv_header,
+		direct_append_nl     = opts.direct_append_nl,
+		eval_ctx_thread_safe = !opts.disable_workers,
+		rerun_whole_on_taint = true,
+		file_index           = opts.file_index,
+		file_path            = opts.file_path,
+		allocator            = exec_alloc,
+	}
+
 	switch s.lang {
 	case .Jsonpath:
-		return {
-			eval                 = session_eval_jp_doc,
-			eval_ctx             = worker,
-			workers              = wh,
-			emit                 = opts.emit,
-			read                 = opts.read,
-			runner               = opts.runner,
-			direct_out           = opts.direct_out,
-			direct_csv_header    = opts.direct_csv_header,
-			direct_append_nl     = opts.direct_append_nl,
-			eval_ctx_thread_safe = !opts.disable_workers,
-			rerun_whole_on_taint = true,
-			need_record_index    = false,
-			file_index           = opts.file_index,
-			file_path            = opts.file_path,
-			allocator            = exec_alloc,
-		}
+		eopts.eval = session_eval_jp_doc
 
 	case .Sql:
 		has_each := s.sql_prog != nil && s.sql_prog.doc_plan.hints.split.kind == .Stream
 		has_pred := plan != nil && plan.hints.conditional.active && plan.hints.conditional.cmp.op == .None
-		fast_main := s.fast_json if (s.sql_prog != nil && s.sql_prog.is_select_star && plan != nil && plan.hints.conditional.active && plan.hints.conditional.cmp.op != .None) else .None
 		is_par_grp := s.sql_prog != nil && sql.is_parallel_algebraic_group(s.sql_prog) && !opts.disable_workers
 		is_par_lim := s.sql_prog != nil && sql.is_parallel_stream_limit(s.sql_prog) && !opts.disable_workers
 		if is_par_grp {
-			wh.merge = session_worker_hook_merge
+			eopts.workers.merge = session_worker_hook_merge
 		}
-		return {
-			eval                 = session_eval_sql_doc,
-			eval_ctx             = worker,
-			eval_each            = session_eval_sql_each if has_each else nil,
-			eval_each_ctx        = worker if has_each else nil,
-			pred_eval            = session_eval_sql_pred if has_pred else nil,
-			pred_ctx             = s if has_pred else nil,
-			direct_tabular_cond  = opts.direct_tabular_cond,
-			on_bad_record        = bad_cb if opts.skip_bad else nil,
-			bad_ctx              = bad_ctx,
-			workers              = wh,
-			emit                 = opts.emit,
-			read                 = opts.read,
-			runner               = opts.runner,
-			direct_out           = opts.direct_out,
-			direct_csv_header    = opts.direct_csv_header,
-			skip_bad             = opts.skip_bad,
-			fast_json            = fast_main,
-			coalesce_emit        = false if is_par_lim else opts.coalesce_emit,
-			direct_append_nl     = opts.direct_append_nl,
-			eval_ctx_thread_safe = !opts.disable_workers,
-			rerun_whole_on_taint = true,
-			need_record_index    = false,
-			file_index           = opts.file_index,
-			file_path            = opts.file_path,
-			allocator            = exec_alloc,
-		}
+		eopts.eval = session_eval_sql_doc
+		eopts.eval_each = session_eval_sql_each if has_each else nil
+		eopts.eval_each_ctx = worker if has_each else nil
+		eopts.pred_eval = session_eval_sql_pred if has_pred else nil
+		eopts.pred_ctx = s if has_pred else nil
+		eopts.direct_tabular_cond = opts.direct_tabular_cond
+		eopts.on_bad_record = bad_cb if opts.skip_bad else nil
+		eopts.bad_ctx = bad_ctx
+		eopts.skip_bad = opts.skip_bad
+		eopts.fast_json = s.fast_json if (s.sql_prog != nil && s.sql_prog.is_select_star && plan != nil && plan.hints.conditional.active && plan.hints.conditional.cmp.op != .None) else .None
+		eopts.coalesce_emit = false if is_par_lim else opts.coalesce_emit
 
 	case .Jq:
 		sp_hint := &plan.hints.split if plan != nil else nil
 		has_count := s.each_prog != nil && sp_hint != nil && sp_hint.kind == .Length && sp_hint.has_each
-		fast_each := s.fast_json if (sp_hint != nil && (sp_hint.kind == .Stream || (sp_hint.kind == .Collect && !sp_hint.has_tail)) && !sp_hint.has_each) else .None
-		fast_main := s.fast_json if (s.ident_main || (plan != nil && plan.hints.conditional.active && (plan.hints.conditional.cmp.op != .None || plan.hints.conditional.num_pred.active))) else .None
-		return {
-			eval                  = session_eval_jq_doc,
-			eval_ctx              = worker,
-			eval_each             = session_eval_jq_each if s.each_prog != nil else nil,
-			eval_each_ctx         = worker if s.each_prog != nil else nil,
-			eval_each_count       = session_eval_jq_each_count if has_count else nil,
-			emit_spine_length     = session_emit_jq_spine_length if has_count else nil,
-			pred_eval             = session_eval_jq_pred if s.pred_prog != nil else nil,
-			pred_ctx              = s if s.pred_prog != nil else nil,
-			direct_tabular_cond   = opts.direct_tabular_cond,
-			spine_collect         = session_eval_spine_collect if s.tail_prog != nil else nil,
-			on_bad_record         = bad_cb if opts.skip_bad else nil,
-			bad_ctx               = bad_ctx,
-			workers               = wh,
-			emit                  = opts.emit,
-			read                  = opts.read,
-			runner                = opts.runner,
-			direct_out            = opts.direct_out,
-			direct_csv_header     = opts.direct_csv_header,
-			skip_bad              = opts.skip_bad,
-			fast_json             = fast_main,
-			fast_json_each        = fast_each,
-			coalesce_emit         = opts.coalesce_emit,
-			direct_append_nl      = opts.direct_append_nl,
-			spine_collect_compact = opts.spine_collect_compact,
-			eval_ctx_thread_safe  = !opts.disable_workers,
-			rerun_whole_on_taint  = true,
-			need_record_index     = s.need_record_index,
-			file_index            = opts.file_index,
-			file_path             = opts.file_path,
-			allocator             = exec_alloc,
-		}
+		eopts.eval = session_eval_jq_doc
+		eopts.eval_each = session_eval_jq_each if s.each_prog != nil else nil
+		eopts.eval_each_ctx = worker if s.each_prog != nil else nil
+		eopts.eval_each_count = session_eval_jq_each_count if has_count else nil
+		eopts.emit_spine_length = session_emit_jq_spine_length if has_count else nil
+		eopts.pred_eval = session_eval_jq_pred if s.pred_prog != nil else nil
+		eopts.pred_ctx = s if s.pred_prog != nil else nil
+		eopts.direct_tabular_cond = opts.direct_tabular_cond
+		eopts.spine_collect = session_eval_spine_collect if s.tail_prog != nil else nil
+		eopts.on_bad_record = bad_cb if opts.skip_bad else nil
+		eopts.bad_ctx = bad_ctx
+		eopts.skip_bad = opts.skip_bad
+		eopts.fast_json = s.fast_json if (s.ident_main || (plan != nil && plan.hints.conditional.active && (plan.hints.conditional.cmp.op != .None || plan.hints.conditional.num_pred.active))) else .None
+		eopts.fast_json_each = s.fast_json if (sp_hint != nil && (sp_hint.kind == .Stream || (sp_hint.kind == .Collect && !sp_hint.has_tail)) && !sp_hint.has_each) else .None
+		eopts.coalesce_emit = opts.coalesce_emit
+		eopts.spine_collect_compact = opts.spine_collect_compact
+		eopts.need_record_index = s.need_record_index
 	}
-	return {}
+	return eopts
 }
 
 // Updates `s.merge` after a `.Projection_Direct` run that emitted records directly without invoking `eval_*`.
-@(private = "package")
+@(private = "file")
 session_record_direct_outcome :: proc(s: ^Query_Session, res: engine.Exec_Result, fidx: int, src: []u8) {
 	if res.err != .None && res.err != .Stopped {
 		return
@@ -156,7 +121,7 @@ session_record_direct_outcome :: proc(s: ^Query_Session, res: engine.Exec_Result
 		m.last_falsy = res.last_falsy
 	}
 	if res.emitted > 0 && m.has_last_rec && m.last_was_err {
-		if m.last_rec_key.file_idx < fidx || (m.last_rec_key.file_idx == fidx && (m.last_rec_key.rec_idx + 1 < res.records || (m.last_rec_hi > 0 && m.last_rec_hi < u64(len(src)) && len(bytes.trim_space(src[m.last_rec_hi:])) > 0))) {
+		if m.last_rec_key.file_idx < fidx || (m.last_rec_key.file_idx == fidx && ((res.records > 0 && m.last_rec_key.rec_idx < res.records - 1) || (m.last_rec_hi > 0 && m.last_rec_hi < u64(len(src)) && len(bytes.trim_space(src[m.last_rec_hi:])) > 0))) {
 			m.last_was_err = false
 		}
 	}
@@ -216,8 +181,8 @@ sql_parallel_limit_cap_for :: proc "contextless" (run: ^sql.Run) -> (cap_rows: i
 Sql_Limit_Guard :: struct {
 	active:       bool,
 	already_done: bool,
-	worker:       ^Query_Worker,
 	prev_mode:    bool,
+	worker:       ^Query_Worker,
 	prev_cap:     i64,
 	lim_ctx:      Sql_Limit_Emit_Ctx,
 }
@@ -264,6 +229,9 @@ session_execute_bytes :: proc(
 	src: []u8,
 	opts: Session_Exec_Options,
 ) -> (res: engine.Exec_Result) {
+	if s == nil || worker == nil || dec == nil {
+		return {err = .Unsupported}
+	}
 	eff_dec := dec^
 	eff_opts := opts
 	is_par_lim := s.lang == .Sql && s.sql_prog != nil && sql.is_parallel_stream_limit(s.sql_prog) && !opts.disable_workers && dec.parallel && dec.kind == .Records_Parallel
@@ -315,6 +283,9 @@ session_execute_files :: proc(
 	route_opts: engine.Route_Options,
 	opts: Session_Exec_Options,
 ) -> (res: engine.Exec_Result) {
+	if s == nil || worker == nil {
+		return {err = .Unsupported}
+	}
 	eff_route := route_opts
 	eff_opts := opts
 	may_run_par := len(finputs) > 1 || (len(finputs) == 1 && finputs[0].framing != .Single)

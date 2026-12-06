@@ -4,149 +4,11 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:strings"
 import "stury:engine"
-import "stury:jq"
-import "stury:jsonpath"
 import "stury:lib/core/tape"
 import "stury:lib/query"
-import "stury:lib/schema/rules"
-import schema_pkg "stury:lib/schema/schema"
 import "stury:sql"
 
-// Query frontend convenience wrappers (`jq`, RFC 9535 `jsonpath`, and stateless `sql`) and native multi-source joins routed through `stury:engine`.
-
-// jq frontend compile/destroy entry points.
-// Caches the analyzed `jq.Plan` at compile time so `jq_run` avoids re-analyzing the AST per invocation
-// and can safely share a single `^Jq_Program` concurrently across threads.
-Jq_Program :: struct {
-	prog:      ^jq.Program,
-	plan:      jq.Plan,
-	has_plan:  bool,
-	allocator: runtime.Allocator,
-}
-
-@(private = "file")
-wrap_jq_program :: proc(inner: ^jq.Program, errors: []jq.Compile_Error, allocator: runtime.Allocator) -> (prog: ^Jq_Program, out_errors: []jq.Compile_Error) {
-	if inner == nil {
-		return nil, errors
-	}
-	w, err := new(Jq_Program, allocator)
-	if err != nil {
-		jq.destroy_program(inner)
-		return nil, nil
-	}
-	w.prog = inner
-	w.allocator = allocator
-	if len(errors) == 0 {
-		w.plan = jq.analyze(inner, {materialize_each = true}, allocator)
-		w.has_plan = true
-	}
-	return w, errors
-}
-
-// Builds the standard 4-language `query.Embed_Registry` (`~jq`, `~sql`, `~jsonpath`, `~css`).
-embed_registry :: proc "contextless" () -> query.Embed_Registry {
-	reg: query.Embed_Registry
-	reg.providers[.Jq] = jq.embed_provider()
-	reg.providers[.Sql] = sql.embed_provider()
-	reg.providers[.Jsonpath] = jsonpath.embed_provider()
-	reg.providers[.Css] = engine.css_embed_provider()
-	return reg
-}
-
-jq_compile :: proc(src: string, opts: jq.Compile_Options = {}, allocator := context.allocator) -> (prog: ^Jq_Program, errors: []jq.Compile_Error) {
-	eff := opts
-	reg: query.Embed_Registry
-	if eff.embed == nil {
-		reg = embed_registry()
-		eff.embed = &reg
-	}
-	inner, errs := jq.compile(src, eff, allocator)
-	return wrap_jq_program(inner, errs, allocator)
-}
-
-jq_compile_with_joins :: proc(src: string, opts: jq.Compile_Options = {}, allocator := context.allocator) -> (prog: ^Jq_Program, errors: []jq.Compile_Error) {
-	eff := opts
-	reg: query.Embed_Registry
-	if eff.embed == nil {
-		reg = embed_registry()
-		eff.embed = &reg
-	}
-	inner, errs := jq.compile_with_joins(src, eff, allocator)
-	return wrap_jq_program(inner, errs, allocator)
-}
-
-jq_destroy :: proc(prog: ^Jq_Program) {
-	if prog == nil {
-		return
-	}
-	if prog.has_plan {
-		jq.destroy_plan(&prog.plan)
-	}
-	jq.destroy_program(prog.prog)
-	free(prog, prog.allocator)
-}
-
-// Native jq and query-heap relational hash-join helpers.
-Join_Index_Mode :: jq.Join_Index_Mode
-
-jq_join_lookup_object :: proc(
-	h: ^query.Heap,
-	right_collection: query.Value,
-	key_prog: ^Jq_Program,
-	mode := Join_Index_Mode.Last,
-	hooks: ^jq.Hooks = nil,
-	globals: []query.Value = nil,
-	steps := 0,
-) -> (res: query.Value, status: query.Status) {
-	return jq.join_lookup_object(h, right_collection, key_prog.prog if key_prog != nil else nil, mode, hooks, globals, steps)
-}
-
-jq_join_hash_eval :: proc(
-	h: ^query.Heap,
-	left_collection: query.Value,
-	right_idx: ^query.Hash_Index,
-	left_key_prog: ^Jq_Program,
-	kind := query.Join_Kind.Inner,
-	combine := query.Join_Combine.Pair,
-	hooks: ^jq.Hooks = nil,
-	globals: []query.Value = nil,
-	steps := 0,
-) -> (res: query.Value, status: query.Status) {
-	return jq.join_hash_eval(h, left_collection, right_idx, left_key_prog.prog if left_key_prog != nil else nil, kind, combine, hooks, globals, steps)
-}
-
-hash_join_fields :: query.hash_join_fields
-
-// Multi-source auxiliary loading and streaming join execution over any format spec.
-Aux_Source :: engine.Aux_Source
-Aux_Set :: engine.Aux_Set
-load_aux_sources :: engine.load_aux_sources
-aux_binding_for :: engine.aux_binding_for
-aux_binding_to_value :: engine.aux_binding_to_value
-aux_binding_hash_index :: engine.aux_binding_hash_index
-execute_with_sources :: engine.execute_with_sources
-
-// JSONPath frontend compile/destroy entry points.
-Jsonpath_Program :: jsonpath.Program
-jsonpath_compile :: jsonpath.compile
-jsonpath_destroy :: jsonpath.destroy_program
-
-// Stateless SQL frontend compile/destroy entry points.
-Sql_Program :: sql.Program
-Sql_Compile_Options :: sql.Compile_Options
-Sql_Compile_Error :: sql.Compile_Error
-sql_destroy :: sql.destroy_program
-sql_destroy_compile_error :: sql.destroy_compile_error
-
-sql_compile :: proc(src: string, opts := Sql_Compile_Options{}, allocator := context.allocator) -> (prog: ^Sql_Program, err: Sql_Compile_Error) {
-	eff := opts
-	reg: query.Embed_Registry
-	if eff.embed == nil {
-		reg = embed_registry()
-		eff.embed = &reg
-	}
-	return sql.compile(src, eff, allocator)
-}
+// One-shot query execution facades (`jq_run`, `jsonpath_eval`, `sql_eval`) routed through `Query_Session` and `stury:engine`.
 
 Query_Error :: enum u8 {
 	None,
@@ -294,6 +156,33 @@ query_route :: proc(
 	return
 }
 
+@(private = "file")
+extract_query_outcome :: proc(
+	s: ^Query_Session,
+	w: ^Query_Worker,
+	eres: engine.Exec_Result,
+	budget: tape.Budget,
+	allocator: runtime.Allocator,
+	want_msg := true,
+) -> (qerr: Query_Error, read_err: tape.Error, msg: string, msg_owned: bool) {
+	eff_res := eres
+	if eff_res.read_err == nil && s.merge.read_err != nil {
+		eff_res.read_err = s.merge.read_err
+	}
+	read_err = eff_res.read_err
+	inner_kind := (s.merge.err_query_kind if s.merge.has_err else w.err_query_kind) if (eff_res.err == .Failed || eff_res.err == .Write_Error) else Query_Error.None
+	qerr = map_exec_error(eff_res, inner_kind, budget)
+	if want_msg && (eff_res.err == .Failed || eff_res.err == .Write_Error) {
+		err_msg := s.merge.err_msg if s.merge.err_msg != "" else w.err_msg
+		if len(err_msg) > 0 {
+			if cl, cerr := strings.clone(err_msg, allocator); cerr == nil && len(cl) > 0 {
+				msg, msg_owned = cl, true
+			}
+		}
+	}
+	return
+}
+
 // Runs compiled jq program `prog` against `src` in `spec` using `Query_Session` routing and emits compact JSON outputs to `emit`.
 // Caller frees any owned error message with `jq_run_result_destroy(&res)`.
 @(require_results)
@@ -366,17 +255,8 @@ jq_run :: proc(
 		emit            = {fn = emit, data = emit_ctx},
 		disable_workers = serial_eval,
 	})
-	res.emitted, res.read_err = eres.emitted, eres.read_err
-	inner_kind := (s.merge.err_query_kind if s.merge.has_err else w.err_query_kind) if (eres.err == .Failed || eres.err == .Write_Error) else Query_Error.None
-	res.err = map_exec_error(eres, inner_kind, merged_budget)
-	if eres.err == .Failed || eres.err == .Write_Error {
-		err_msg := s.merge.err_msg if s.merge.err_msg != "" else w.err_msg
-		if len(err_msg) > 0 {
-			if cl, cerr := strings.clone(err_msg, allocator); cerr == nil {
-				res.message, res.message_owned = cl, true
-			}
-		}
-	}
+	res.emitted = eres.emitted
+	res.err, res.read_err, res.message, res.message_owned = extract_query_outcome(&s, w, eres, merged_budget, allocator)
 	if eres.err == .Stopped {
 		res.cancelled = (s.merge.cancelled || w.cancelled) && opts.cancel != nil && intrinsics.atomic_load_explicit(opts.cancel, .Relaxed) != 0
 	}
@@ -455,8 +335,8 @@ jsonpath_eval :: proc(
 		emit            = {fn = jp_api_bridge_emit, data = &jctx},
 		disable_workers = serial_eval,
 	})
-	inner_kind := (s.merge.err_query_kind if s.merge.has_err else w.err_query_kind) if (eres.err == .Failed || eres.err == .Write_Error) else Query_Error.None
-	return {err = map_exec_error(eres, inner_kind, merged_budget), emitted = eres.emitted, read_err = eres.read_err}
+	qerr, rerr, _, _ := extract_query_outcome(&s, w, eres, merged_budget, allocator, want_msg = false)
+	return {err = qerr, emitted = eres.emitted, read_err = rerr}
 }
 
 // Evaluates compiled stateless SQL `prog` against `src` in `spec` using `Query_Session` routing,
@@ -481,6 +361,7 @@ sql_eval :: proc(
 		return res
 	}
 
+	// `.Concatenated` intentionally stays unframed so single top-level arrays still unpack as SQL rows.
 	is_framed := opts.framing == .Lines || opts.framing == .Seq || opts.framing == .Elements || opts.framing == .Members
 	plan := sql.plan_for_framing(prog, is_framed)
 
@@ -508,12 +389,12 @@ sql_eval :: proc(
 			return res
 		}
 		s.aux_set, s.has_aux = aux_set, true
-		if prog.exec_mode == .Row_Stream_With_Aux || sql.is_parallel_algebraic_group(prog) || sql.is_parallel_stream_limit(prog) {
+		if prog.exec_mode == .Row_Stream_With_Aux || sql_is_parallel_pipeline(prog) {
 			session_build_sql_join_cache(&s, allocator)
 		}
 	}
 
-	can_par_pipe := sql.is_parallel_algebraic_group(prog) || sql.is_parallel_stream_limit(prog)
+	can_par_pipe := sql_is_parallel_pipeline(prog)
 	serial_eval := (prog.exec_mode == .Pipeline && !can_par_pipe) || (s.has_aux && s.sql_shared_joins == nil) || opts.embed_host != nil || merged_budget.memory > 0 || merged_budget.steps > 0
 	eff_read, dec := query_route(plan, spec, opts.framing, opts.read, opts.budget, len(eff_src), disable_direct_extra = opts.cancel != nil, has_pred_cb = true, serial_eval_ctx = serial_eval)
 
@@ -521,7 +402,7 @@ sql_eval :: proc(
 	if !wok {
 		res.err = s.merge.err_query_kind if (s.merge.has_err && s.merge.err_query_kind != .None) else (.Exceeded if merged_budget.memory > 0 else .No_Memory)
 		if s.merge.err_msg != "" {
-			if cl, cerr := strings.clone(s.merge.err_msg, allocator); cerr == nil {
+			if cl, cerr := strings.clone(s.merge.err_msg, allocator); cerr == nil && len(cl) > 0 {
 				res.message, res.message_owned = cl, true
 			}
 		}
@@ -549,21 +430,12 @@ sql_eval :: proc(
 			eres.err = fee
 		}
 	}
-	res.emitted, res.read_err = emitted, eres.read_err
-	inner_kind := (s.merge.err_query_kind if s.merge.has_err else w.err_query_kind) if (eres.err == .Failed || eres.err == .Write_Error) else Query_Error.None
-	res.err = map_exec_error(eres, inner_kind, merged_budget)
-	if eres.err == .Failed || eres.err == .Write_Error {
-		err_msg := s.merge.err_msg if s.merge.err_msg != "" else w.err_msg
-		if len(err_msg) > 0 {
-			if cl, cerr := strings.clone(err_msg, allocator); cerr == nil {
-				res.message, res.message_owned = cl, true
-			}
-		}
-	}
+	res.emitted = emitted
+	res.err, res.read_err, res.message, res.message_owned = extract_query_outcome(&s, w, eres, merged_budget, allocator)
 	return res
 }
 
-@(private)
+@(private = "file")
 decompress_query_err :: proc "contextless" (err: engine.Decompress_Error) -> (qerr: Query_Error, rerr: tape.Error) {
 	switch err {
 	case .None:           return .None, nil
@@ -593,135 +465,4 @@ map_exec_error :: proc "contextless" (eres: engine.Exec_Result, inner: Query_Err
 		return inner if (inner != .None && inner != .Stopped) else .Write_Error
 	}
 	return .Failed
-}
-
-// Formats compile errors from `jq_compile` into a single diagnostic string owned by `allocator`.
-jq_compile_error_message :: proc(errors: []jq.Compile_Error, allocator := context.allocator) -> string {
-	if len(errors) == 0 {
-		return ""
-	}
-	b := strings.builder_make(allocator)
-	for e, i in errors {
-		if i > 0 {
-			strings.write_string(&b, "; ")
-		}
-		strings.write_string(&b, e.msg)
-	}
-	return strings.to_string(b)
-}
-
-// Static filter-against-schema checking (jq and RFC 9535 JSONPath over JSON Schema and SQL DDL).
-Filter_Lang :: engine.Filter_Lang
-Filter_Check_Options :: engine.Filter_Check_Options
-Filter_Check_Result :: engine.Filter_Check_Result
-
-check_filter_error_message :: engine.check_filter_error_message
-filter_check_result_destroy :: engine.filter_check_result_destroy
-
-@(private = "file", require_results)
-finish_check_filter_paths :: proc(
-	paths: []query.Demand_Path,
-	trunc: bool,
-	desc: ^rules.Description,
-	lang: Filter_Lang,
-	opts: Filter_Check_Options,
-	allocator: runtime.Allocator,
-) -> (res: Filter_Check_Result, err: runtime.Allocator_Error) {
-	defer query.destroy_demand_paths(paths, allocator)
-	o := opts
-	o.lang = lang
-	res, err = engine.check_filter_paths(paths, desc, o, allocator)
-	if err == nil && trunc {
-		res.truncated = true
-	}
-	return res, err
-}
-
-// Statically checks compiled jq program `prog` against compiled schema `compiled`.
-@(require_results)
-check_jq_filter :: proc(
-	prog: ^Jq_Program,
-	compiled: ^schema_pkg.Compiled,
-	opts := Filter_Check_Options{},
-	allocator := context.allocator,
-) -> (res: Filter_Check_Result, err: runtime.Allocator_Error) {
-	if prog == nil || prog.prog == nil || compiled == nil {
-		return {valid = true, allocator = allocator}, nil
-	}
-	return check_jq_filter_description(prog, compiled.description, opts, allocator)
-}
-
-// Statically checks compiled JSONPath program `prog` against compiled schema `compiled`.
-@(require_results)
-check_jsonpath_filter :: proc(
-	prog: ^Jsonpath_Program,
-	compiled: ^schema_pkg.Compiled,
-	opts := Filter_Check_Options{},
-	allocator := context.allocator,
-) -> (res: Filter_Check_Result, err: runtime.Allocator_Error) {
-	if prog == nil || compiled == nil {
-		return {valid = true, allocator = allocator}, nil
-	}
-	return check_jsonpath_filter_description(prog, compiled.description, opts, allocator)
-}
-
-// Statically checks compiled jq program `prog` against a raw `rules.Description`.
-@(require_results)
-check_jq_filter_description :: proc(
-	prog: ^Jq_Program,
-	desc: ^rules.Description,
-	opts := Filter_Check_Options{},
-	allocator := context.allocator,
-) -> (res: Filter_Check_Result, err: runtime.Allocator_Error) {
-	if prog == nil || prog.prog == nil {
-		return {valid = true, allocator = allocator}, nil
-	}
-	trunc := false
-	paths := jq.static_paths(prog.prog, allocator, &trunc) or_return
-	return finish_check_filter_paths(paths, trunc, desc, .Jq, opts, allocator)
-}
-
-// Statically checks compiled JSONPath program `prog` against a raw `rules.Description`.
-@(require_results)
-check_jsonpath_filter_description :: proc(
-	prog: ^Jsonpath_Program,
-	desc: ^rules.Description,
-	opts := Filter_Check_Options{},
-	allocator := context.allocator,
-) -> (res: Filter_Check_Result, err: runtime.Allocator_Error) {
-	if prog == nil {
-		return {valid = true, allocator = allocator}, nil
-	}
-	trunc := false
-	paths := jsonpath.static_paths(prog, allocator, &trunc) or_return
-	return finish_check_filter_paths(paths, trunc, desc, .Jsonpath, opts, allocator)
-}
-
-// Statically checks compiled SQL program `prog` against compiled schema `compiled`.
-@(require_results)
-check_sql_filter :: proc(
-	prog: ^Sql_Program,
-	compiled: ^schema_pkg.Compiled,
-	opts := Filter_Check_Options{},
-	allocator := context.allocator,
-) -> (res: Filter_Check_Result, err: runtime.Allocator_Error) {
-	if prog == nil || compiled == nil {
-		return {valid = true, allocator = allocator}, nil
-	}
-	return check_sql_filter_description(prog, compiled.description, opts, allocator)
-}
-
-// Statically checks compiled SQL program `prog` against a raw `rules.Description` (JSON Schema or SQL DDL).
-@(require_results)
-check_sql_filter_description :: proc(
-	prog: ^Sql_Program,
-	desc: ^rules.Description,
-	opts := Filter_Check_Options{},
-	allocator := context.allocator,
-) -> (res: Filter_Check_Result, err: runtime.Allocator_Error) {
-	if prog == nil {
-		return {valid = true, allocator = allocator}, nil
-	}
-	paths := sql.static_paths(prog, allocator) or_return
-	return finish_check_filter_paths(paths, false, desc, .Sql, opts, allocator)
 }

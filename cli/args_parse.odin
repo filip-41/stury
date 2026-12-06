@@ -1,6 +1,5 @@
 package cli
 
-import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:strconv"
@@ -341,16 +340,12 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		}
 		o.cli_set += {.Yaml_Schema}
 	case "redact":
-		if val == "" || val[0] != '/' {
+		switch check_rfc6901_ptr(val) {
+		case .Ok:
+		case .Missing_Slash:
 			return strings.clone("--redact takes an RFC 6901 JSON Pointer starting with /", a)
-		}
-		for idx := 1; idx < len(val); idx += 1 {
-			if val[idx] == '~' {
-				if idx + 1 >= len(val) || (val[idx + 1] != '0' && val[idx + 1] != '1') {
-					return fmt.aprintf("invalid --redact pointer %q: malformed RFC 6901 ~ escape", val, allocator = a)
-				}
-				idx += 1
-			}
+		case .Bad_Escape:
+			return fmt.aprintf("invalid --redact pointer %q: malformed RFC 6901 ~ escape", val, allocator = a)
 		}
 		append(&o.redact_paths, val)
 	case "with":
@@ -493,87 +488,6 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		return fmt.aprintf("Unknown option %s", flag, allocator = a)
 	}
 	return ""
-}
-
-@(private)
-has_var_spec :: proc(vars: []Var_Spec, name: string) -> bool {
-	for vs in vars {
-		if vs.name == name { return true }
-	}
-	return false
-}
-
-@(private = "file")
-has_with_source :: proc(sources: []With_Spec, name: string) -> bool {
-	for ws in sources {
-		if ws.name == name { return true }
-	}
-	return false
-}
-
-@(private)
-is_jq_ident :: proc "contextless" (s: string) -> bool {
-	if len(s) == 0 { return false }
-	c0 := s[0]
-	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_') { return false }
-	for c in transmute([]u8)s[1:] {
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { return false }
-	}
-	return true
-}
-
-@(private = "file")
-has_path_sep :: proc "contextless" (s: string) -> bool {
-	for c in transmute([]u8)s {
-		if c == '/' || c == '\\' { return true }
-	}
-	return false
-}
-
-@(private = "file")
-parse_with_spec :: proc(raw: string, a: runtime.Allocator) -> (ws: With_Spec, err: string) {
-	eq := strings.index_byte(raw, '=')
-	if eq <= 0 || eq + 1 >= len(raw) {
-		return {}, fmt.aprintf("invalid --with %q (expected NAME=[FORMAT:]PATH)", raw, allocator = a)
-	}
-	name, rhs := raw[:eq], raw[eq + 1:]
-	if !is_jq_ident(name) {
-		return {}, fmt.aprintf("invalid --with variable name %q (must be a valid jq identifier)", name, allocator = a)
-	}
-	if name == "ARGS" || name == "ENV" || name == "JQ_BUILD_CONFIGURATION" || name == "__prog_args" {
-		return {}, fmt.aprintf("--with variable name %q conflicts with built-in jq variable", name, allocator = a)
-	}
-
-	colon1 := strings.index_byte(rhs, ':')
-	is_win_drive := colon1 == 1 && len(rhs) >= 2 && ((rhs[0] >= 'a' && rhs[0] <= 'z') || (rhs[0] >= 'A' && rhs[0] <= 'Z'))
-	if colon1 == 0 {
-		if os.exists(rhs) { return {name = name, path = rhs}, "" }
-		return {}, fmt.aprintf("invalid --with %q: empty format prefix", raw, allocator = a)
-	}
-	if colon1 > 0 && !is_win_drive && !has_path_sep(rhs[:colon1]) {
-		// Check multi-colon format specifiers first (e.g. `yaml:merge:file.yaml`, `cbor:preferred:file.cbor`).
-		if colon2_rel := strings.index_byte(rhs[colon1 + 1:], ':'); colon2_rel > 0 {
-			colon2 := colon1 + 1 + colon2_rel
-			if !has_path_sep(rhs[colon1 + 1:colon2]) {
-				if sp2, fr2, ok2 := parse_format(rhs[:colon2]); ok2 {
-					p2 := rhs[colon2 + 1:]
-					if p2 == "" { return {}, fmt.aprintf("invalid --with %q: missing file path", raw, allocator = a) }
-					return {name = name, path = p2, has_fmt = true, spec = sp2, framing = fr2}, ""
-				}
-			}
-		}
-		fmt1, p1 := rhs[:colon1], rhs[colon1 + 1:]
-		if p1 == "" {
-			if os.exists(rhs) { return {name = name, path = rhs}, "" }
-			return {}, fmt.aprintf("invalid --with %q: missing file path", raw, allocator = a)
-		}
-		if sp1, fr1, ok1 := parse_format(fmt1); ok1 {
-			return {name = name, path = p1, has_fmt = true, spec = sp1, framing = fr1}, ""
-		}
-		if os.exists(rhs) { return {name = name, path = rhs}, "" }
-		return {}, fmt.aprintf("invalid --with %q: unknown format %q", raw, fmt1, allocator = a)
-	}
-	return {name = name, path = rhs}, ""
 }
 
 @(private = "file")

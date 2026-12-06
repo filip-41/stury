@@ -2,7 +2,6 @@ package capi
 
 import "base:runtime"
 import "core:c"
-import "core:strings"
 import "stury:engine"
 import "stury:lib/core/tape"
 import schema_check "stury:lib/schema/check"
@@ -23,12 +22,10 @@ stury_schema_compile :: proc "c" (
 	out: ^^schema_pkg.Compiled,
 ) -> Err {
 	context = runtime.default_context()
-	if out != nil {
-		out^ = nil
-	}
 	if out == nil {
 		return err_static(.Invalid_Arg, "null output schema pointer")
 	}
+	out^ = nil
 	bytes, ok := c_bytes(schema_src, schema_len)
 	if !ok {
 		return err_static(.Invalid_Arg, "invalid schema buffer or length")
@@ -62,6 +59,9 @@ stury_schema_compile :: proc "c" (
 		}
 		return {code = .Syntax, at = at, message = arena_cstring(a, msg, "schema compile error")}
 	}
+	if compiled == nil {
+		return err_static(.No_Memory, "out of memory")
+	}
 	out^ = compiled
 	return err_ok()
 }
@@ -92,13 +92,9 @@ stury_schema_check :: proc "c" (
 	if s == nil {
 		return err_static(.Invalid_Arg, "null schema")
 	}
-	bytes, ok := c_bytes(src, n)
-	if !ok {
-		return err_static(.Invalid_Arg, "invalid input buffer or length")
-	}
-	id, fmt_ok := format_id_from_c(fmt_id)
-	if !fmt_ok {
-		return err_static(.Invalid_Arg, "unknown format id")
+	bytes, id, arg_err := parse_input_and_format(src, n, fmt_id)
+	if arg_err.code != .Ok {
+		return arg_err
 	}
 	heap_alloc := runtime.default_allocator()
 	copts := schema_check.Options {
@@ -117,16 +113,14 @@ stury_schema_check :: proc "c" (
 	if res.err.walk_err != nil {
 		return err_from_tape(a, res.err.walk_err, tape_error_src(bytes, id), engine.format_handle_of_id(id))
 	}
-	if res.err.kind == .No_Memory {
+	#partial switch res.err.kind {
+	case .No_Memory:
 		return err_static(.No_Memory, "out of memory")
-	}
-	if res.err.kind == .Bad_Option {
+	case .Bad_Option:
 		return {code = .Invalid_Arg, at = tape.NO_BYTE, message = arena_cstring(a, res.err.keyword, "invalid option")}
-	}
-	if res.err.kind == .Unsupported {
+	case .Unsupported:
 		return {code = .Unsupported, at = tape.NO_BYTE, message = arena_cstring(a, res.err.keyword, "unsupported schema feature")}
-	}
-	if res.err.kind == .Exceeded {
+	case .Exceeded:
 		at := res.err.at if res.err.at != 0 else tape.NO_BYTE
 		return {code = .Budget, at = at, message = arena_cstring(a, res.err.expected, "budget exceeded")}
 	}
@@ -158,12 +152,7 @@ schema_check_error_cstring :: proc(a: ^Arena, e: schema_check.Check_Error, heap_
 		parts[n + 1] = eff_detail
 		n += 2
 	}
-	formatted, ferr := strings.concatenate(parts[:n], heap_alloc)
-	if ferr != nil {
-		return arena_cstring(a, eff_detail if len(eff_detail) > 0 else e.keyword, "schema validation failed")
-	}
-	defer delete(formatted, heap_alloc)
-	return arena_cstring(a, formatted, "schema validation failed")
+	return arena_cstring_parts(a, parts[:n], "schema validation failed")
 }
 
 // =========================================================================
@@ -178,12 +167,10 @@ stury_jq_compile :: proc "c" (
 	out: ^^stury.Jq_Program,
 ) -> Err {
 	context = runtime.default_context()
-	if out != nil {
-		out^ = nil
-	}
 	if out == nil {
 		return err_static(.Invalid_Arg, "null output program pointer")
 	}
+	out^ = nil
 	text, ok := c_string(src, n)
 	if !ok {
 		return err_static(.Invalid_Arg, "invalid jq source buffer or length")
@@ -214,18 +201,28 @@ stury_jq_free :: proc "c" (prog: ^stury.Jq_Program) {
 }
 
 @(private = "file")
-Jq_C_Bridge :: struct {
+Emit_Bridge :: struct {
 	fn:  Emit_Fn,
 	ctx: rawptr,
 }
 
 @(private = "file")
-jq_c_emit :: proc(data: rawptr, bytes: []u8) -> bool {
-	b := (^Jq_C_Bridge)(data)
+c_emit_bridge :: proc(data: rawptr, bytes: []u8) -> bool {
+	b := (^Emit_Bridge)(data)
 	if b.fn == nil {
 		return true
 	}
 	return b.fn(b.ctx, raw_data(bytes), c.size_t(len(bytes)))
+}
+
+@(private = "file")
+query_compile_err :: proc(a: ^Arena, code: Err_Code, offset: int, msg: string, fallback: cstring) -> Err {
+	if code == .No_Memory {
+		return err_static(.No_Memory, "out of memory")
+	}
+	at := u64(offset) if offset >= 0 else tape.NO_BYTE
+	fb := cstring("budget exceeded") if code == .Budget else fallback
+	return {code = code, at = at, message = arena_cstring(a, msg, fb)}
 }
 
 @(private = "file")
@@ -279,20 +276,16 @@ stury_jq_eval :: proc "c" (
 	if prog == nil {
 		return err_static(.Invalid_Arg, "null jq program")
 	}
-	bytes, ok := c_bytes(src, n)
-	if !ok {
-		return err_static(.Invalid_Arg, "invalid input buffer or length")
+	bytes, id, arg_err := parse_input_and_format(src, n, fmt_id)
+	if arg_err.code != .Ok {
+		return arg_err
 	}
-	id, fmt_ok := format_id_from_c(fmt_id)
-	if !fmt_ok {
-		return err_static(.Invalid_Arg, "unknown format id")
-	}
-	bridge := Jq_C_Bridge{fn = emit, ctx = emit_ctx}
+	bridge := Emit_Bridge{fn = emit, ctx = emit_ctx}
 	res := stury.jq_run(
 		prog,
 		bytes,
 		engine.spec_of_id(id),
-		jq_c_emit,
+		c_emit_bridge,
 		&bridge,
 		{budget = budget_from_c(budget)},
 		runtime.default_allocator(),
@@ -314,31 +307,29 @@ stury_jsonpath_compile :: proc "c" (
 	out: ^^stury.Jsonpath_Program,
 ) -> Err {
 	context = runtime.default_context()
-	if out != nil {
-		out^ = nil
-	}
 	if out == nil {
 		return err_static(.Invalid_Arg, "null output program pointer")
 	}
+	out^ = nil
 	text, ok := c_string(src, n)
 	if !ok {
 		return err_static(.Invalid_Arg, "invalid JSONPath source buffer or length")
 	}
 	prog, cerr := stury.jsonpath_compile(text, {}, runtime.default_allocator())
 	if cerr.kind != .None {
-		code := Err_Code.Syntax
-		at := u64(cerr.offset) if cerr.offset >= 0 else tape.NO_BYTE
-		switch cerr.kind {
-		case .None:
-		case .Syntax, .Type:
-			code = .Syntax
-		case .Depth:
-			code = .Budget
-		case .Memory:
-			code = .No_Memory
-			at = tape.NO_BYTE
+		if prog != nil {
+			stury.jsonpath_destroy(prog)
 		}
-		return {code = code, at = at, message = arena_cstring(a, cerr.message, "JSONPath compile error")}
+		code := Err_Code.Syntax
+		switch cerr.kind {
+		case .None, .Syntax, .Type:
+		case .Depth:  code = .Budget
+		case .Memory: code = .No_Memory
+		}
+		return query_compile_err(a, code, cerr.offset, cerr.message, "JSONPath compile error")
+	}
+	if prog == nil {
+		return err_static(.No_Memory, "out of memory")
 	}
 	out^ = prog
 	return err_ok()
@@ -385,10 +376,7 @@ jsonpath_eval_error_detail :: proc "contextless" (err: stury.Query_Error, b: tap
 		if b.steps > 0 && b.memory == 0 && b.depth == 0 {
 			return "JSONPath step budget exceeded"
 		}
-		if b.depth > 0 && b.memory == 0 && b.steps == 0 {
-			return "JSONPath depth budget exceeded"
-		}
-		if b.memory == 0 && b.steps == 0 && b.depth == 0 {
+		if b.memory == 0 && b.steps == 0 {
 			return "JSONPath depth budget exceeded"
 		}
 		return "JSONPath budget exceeded"
@@ -420,13 +408,9 @@ stury_jsonpath_eval :: proc "c" (
 	if prog == nil {
 		return err_static(.Invalid_Arg, "null JSONPath program")
 	}
-	bytes, ok := c_bytes(src, n)
-	if !ok {
-		return err_static(.Invalid_Arg, "invalid input buffer or length")
-	}
-	id, fmt_ok := format_id_from_c(fmt_id)
-	if !fmt_ok {
-		return err_static(.Invalid_Arg, "unknown format id")
+	bytes, id, arg_err := parse_input_and_format(src, n, fmt_id)
+	if arg_err.code != .Ok {
+		return arg_err
 	}
 	eff_budget := budget_from_c(budget)
 	bridge := Jsonpath_C_Bridge{fn = emit, ctx = emit_ctx, want_paths = want_paths}
@@ -455,12 +439,10 @@ stury_sql_compile :: proc "c" (
 	out: ^^stury.Sql_Program,
 ) -> Err {
 	context = runtime.default_context()
-	if out != nil {
-		out^ = nil
-	}
 	if out == nil {
 		return err_static(.Invalid_Arg, "null output program pointer")
 	}
+	out^ = nil
 	text, ok := c_string(src, n)
 	if !ok {
 		return err_static(.Invalid_Arg, "invalid SQL source buffer or length")
@@ -472,18 +454,12 @@ stury_sql_compile :: proc "c" (
 			stury.sql_destroy(prog)
 		}
 		code := Err_Code.Syntax
-		at := u64(cerr.offset) if cerr.offset >= 0 else tape.NO_BYTE
 		switch cerr.kind {
-		case .None:
-		case .Syntax, .Semantic:
-			code = .Syntax
-		case .Depth:
-			code = .Budget
-		case .Memory:
-			code = .No_Memory
-			at = tape.NO_BYTE
+		case .None, .Syntax, .Semantic:
+		case .Depth:  code = .Budget
+		case .Memory: code = .No_Memory
 		}
-		return {code = code, at = at, message = arena_cstring(a, cerr.message, "SQL compile error")}
+		return query_compile_err(a, code, cerr.offset, cerr.message, "SQL compile error")
 	}
 	if prog == nil {
 		return err_static(.No_Memory, "out of memory")
@@ -516,20 +492,16 @@ stury_sql_eval :: proc "c" (
 	if prog == nil {
 		return err_static(.Invalid_Arg, "null SQL program")
 	}
-	bytes, ok := c_bytes(src, n)
-	if !ok {
-		return err_static(.Invalid_Arg, "invalid input buffer or length")
+	bytes, id, arg_err := parse_input_and_format(src, n, fmt_id)
+	if arg_err.code != .Ok {
+		return arg_err
 	}
-	id, fmt_ok := format_id_from_c(fmt_id)
-	if !fmt_ok {
-		return err_static(.Invalid_Arg, "unknown format id")
-	}
-	bridge := Jq_C_Bridge{fn = emit, ctx = emit_ctx}
+	bridge := Emit_Bridge{fn = emit, ctx = emit_ctx}
 	res := stury.sql_eval(
 		prog,
 		bytes,
 		engine.spec_of_id(id),
-		jq_c_emit,
+		c_emit_bridge,
 		&bridge,
 		{budget = budget_from_c(budget)},
 		runtime.default_allocator(),

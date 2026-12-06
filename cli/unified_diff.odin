@@ -96,6 +96,9 @@ myers_diff_middle :: proc(
 		return true, false
 	}
 
+	if n > int(max(i32)) || m > int(max(i32)) {
+		return false, false
+	}
 	eff_max_d := min(n + m, max_d)
 	offset := eff_max_d
 	v, verr := make([]i32, 2 * eff_max_d + 1, alloc)
@@ -111,7 +114,7 @@ myers_diff_middle :: proc(
 		// Step `d` saves the `d` active diagonals from step `d - 1` at `base = d * (d - 1) / 2`.
 		if d > 0 {
 			base := len(trace)
-			if rerr := resize(&trace, base + d); rerr != nil { return false, true }
+			if rerr := non_zero_resize(&trace, base + d); rerr != nil { return false, true }
 			for idx := 0; idx < d; idx += 1 {
 				pk := -(d - 1) + 2 * idx
 				trace[base + idx] = v[offset + pk]

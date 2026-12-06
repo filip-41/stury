@@ -1210,3 +1210,209 @@ capi_sql_compile_eval_compression_errors_and_concurrency :: proc(t: ^testing.T) 
 		testing.expect_value(t, fails, 0)
 	}
 }
+
+@(test)
+capi_all_formats_sheet_and_edge_regressions :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	a := capi.stury_arena_new()
+	testing.expect(t, a != nil)
+	defer capi.stury_arena_free(a)
+
+	// 1. All 24 format IDs (including Arrow, Parquet, XLSX, ODS) + out-of-range IDs + STURY_CAP_FOLD_CSS + STURY_FACTS_COMMENTS.
+	for id in engine.Format_Id {
+		e, ok := engine.entry_of_id(id)
+		testing.expect(t, ok)
+		np, nn := c_slice(e.name)
+		testing.expect_value(t, capi.stury_format_by_name(np, nn), u32(id))
+	}
+	testing.expect_value(t, capi.stury_format_caps(u32(len(engine.Format_Id))), u32(0))
+	testing.expect_value(t, capi.stury_format_facts(u32(len(engine.Format_Id))), u32(0))
+	testing.expect_value(t, capi.stury_format_caps(max(u32)), u32(0))
+	testing.expect_value(t, capi.stury_format_facts(max(u32)), u32(0))
+	testing.expect(t, capi.stury_format_caps(capi.STURY_FORMAT_HTML) & capi.STURY_CAP_FOLD_CSS != 0)
+	testing.expect(t, capi.stury_format_caps(capi.STURY_FORMAT_XLSX) & capi.STURY_CAP_BINARY != 0)
+	testing.expect(t, capi.stury_format_caps(capi.STURY_FORMAT_ODS) & capi.STURY_CAP_BINARY != 0)
+	testing.expect(t, capi.stury_format_facts(capi.STURY_FORMAT_JSONC) & capi.STURY_FACTS_COMMENTS == capi.STURY_FACTS_COMMENTS)
+
+	// Path lookup for columnar & spreadsheet formats.
+	{
+		p, n := c_slice("table.arrow")
+		testing.expect_value(t, capi.stury_format_of_path(p, n), capi.STURY_FORMAT_ARROW)
+		p, n = c_slice("stream.arrows")
+		testing.expect_value(t, capi.stury_format_of_path(p, n), capi.STURY_FORMAT_ARROW_STREAM)
+		p, n = c_slice("data.parquet")
+		testing.expect_value(t, capi.stury_format_of_path(p, n), capi.STURY_FORMAT_PARQUET)
+		p, n = c_slice("book.xlsx")
+		testing.expect_value(t, capi.stury_format_of_path(p, n), capi.STURY_FORMAT_XLSX)
+		p, n = c_slice("sheet.ods")
+		testing.expect_value(t, capi.stury_format_of_path(p, n), capi.STURY_FORMAT_ODS)
+	}
+
+	// 2. XLSX & ODS round-trip + build + write + SQL & jq eval.
+	{
+		rows := `[{"id":1,"city":"Prague"},{"id":2,"city":"Oslo"}]`
+		rp, rn := c_slice(rows)
+		xlsx_p: [^]u8
+		xlsx_n: c.size_t
+		testing.expect_value(t, capi.stury_convert(a, rp, rn, capi.STURY_FORMAT_JSON, capi.STURY_FORMAT_XLSX, nil, &xlsx_p, &xlsx_n, nil).code, capi.Err_Code.Ok)
+		testing.expect(t, xlsx_p != nil && xlsx_n > 22)
+		testing.expect_value(t, capi.stury_format_detect(xlsx_p, xlsx_n), capi.STURY_FORMAT_XLSX)
+		testing.expect_value(t, capi.stury_validate(a, xlsx_p, xlsx_n, capi.STURY_FORMAT_XLSX, nil).code, capi.Err_Code.Ok)
+
+		ods_p: [^]u8
+		ods_n: c.size_t
+		testing.expect_value(t, capi.stury_convert(a, xlsx_p, xlsx_n, capi.STURY_FORMAT_XLSX, capi.STURY_FORMAT_ODS, nil, &ods_p, &ods_n, nil).code, capi.Err_Code.Ok)
+		testing.expect(t, ods_p != nil && ods_n > 22)
+		testing.expect_value(t, capi.stury_format_detect(ods_p, ods_n), capi.STURY_FORMAT_ODS)
+
+		doc: ^tape.Document
+		testing.expect_value(t, capi.stury_build(a, ods_p, ods_n, capi.STURY_FORMAT_ODS, nil, &doc).code, capi.Err_Code.Ok)
+		testing.expect(t, doc != nil && capi.stury_doc_node_count(doc) > 0)
+		defer capi.stury_doc_free(doc)
+
+		back_p: [^]u8
+		back_n: c.size_t
+		testing.expect_value(t, capi.stury_write(a, doc, capi.STURY_FORMAT_JSON, &back_p, &back_n, nil).code, capi.Err_Code.Ok)
+		testing.expect_value(t, string(back_p[:back_n]), rows)
+
+		sql_p, sql_n := c_slice(`SELECT city FROM input WHERE id = 2`)
+		sprog: ^stury.Sql_Program
+		testing.expect_value(t, capi.stury_sql_compile(a, sql_p, sql_n, &sprog).code, capi.Err_Code.Ok)
+		defer capi.stury_sql_free(sprog)
+		col := C_Emit_Collector{ctx = context}
+		defer free_c_collector(&col)
+		testing.expect_value(t, capi.stury_sql_eval(a, sprog, xlsx_p, xlsx_n, capi.STURY_FORMAT_XLSX, nil, c_jq_cb, &col).code, capi.Err_Code.Ok)
+		testing.expect_value(t, len(col.values), 1)
+		if len(col.values) == 1 {
+			testing.expect_value(t, col.values[0], `{"city":"Oslo"}`)
+		}
+	}
+
+	// 3. Embedded NUL bytes in diagnostics are sanitized rather than silently truncating C strings.
+	{
+		q1, q1n := c_slice(`error("\u0000boom")`)
+		p1: ^stury.Jq_Program
+		testing.expect_value(t, capi.stury_jq_compile(a, q1, q1n, &p1).code, capi.Err_Code.Ok)
+		defer capi.stury_jq_free(p1)
+		np, nn := c_slice(`null`)
+		e1 := capi.stury_jq_eval(a, p1, np, nn, capi.STURY_FORMAT_JSON, nil, nil, nil)
+		testing.expect_value(t, e1.code, capi.Err_Code.Query_Runtime)
+		testing.expect(t, e1.message != nil && strings.contains(string(e1.message), "?boom"))
+
+		q2, q2n := c_slice(`error("left\u0000right")`)
+		p2: ^stury.Jq_Program
+		testing.expect_value(t, capi.stury_jq_compile(a, q2, q2n, &p2).code, capi.Err_Code.Ok)
+		defer capi.stury_jq_free(p2)
+		e2 := capi.stury_jq_eval(a, p2, np, nn, capi.STURY_FORMAT_JSON, nil, nil, nil)
+		testing.expect_value(t, e2.code, capi.Err_Code.Query_Runtime)
+		testing.expect(t, e2.message != nil && strings.contains(string(e2.message), "left?right"))
+
+		sc_src, sc_n := c_slice(`{"type":"object","required":["a\u0000b"]}`)
+		sc: ^schema_pkg.Compiled
+		testing.expect_value(t, capi.stury_schema_compile(a, sc_src, sc_n, &sc).code, capi.Err_Code.Ok)
+		defer capi.stury_schema_free(sc)
+		emp_p, emp_n := c_slice(`{}`)
+		es := capi.stury_schema_check(a, sc, emp_p, emp_n, capi.STURY_FORMAT_JSON, nil, nil)
+		testing.expect_value(t, es.code, capi.Err_Code.Schema_Invalid)
+		testing.expect(t, es.message != nil && strings.contains(string(es.message), "a?b"))
+	}
+
+	// 4. Query compile depth-limit exhaustion maps to `.Budget` with accurate fallback when `a == nil`.
+	{
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, "$[?(")
+		for _ in 0 ..< 10_005 {
+			strings.write_byte(&sb, '(')
+		}
+		strings.write_string(&sb, "@.a == 1")
+		for _ in 0 ..< 10_005 {
+			strings.write_byte(&sb, ')')
+		}
+		strings.write_string(&sb, ")]")
+		deep_jp := strings.to_string(sb)
+		jp_p, jp_n := c_slice(deep_jp)
+		jpp: ^stury.Jsonpath_Program
+		ejp := capi.stury_jsonpath_compile(nil, jp_p, jp_n, &jpp)
+		testing.expect_value(t, ejp.code, capi.Err_Code.Budget)
+		testing.expect(t, jpp == nil && ejp.message != nil && string(ejp.message) == "budget exceeded")
+
+		strings.builder_reset(&sb)
+		strings.write_string(&sb, "SELECT ")
+		for _ in 0 ..< 500 {
+			strings.write_byte(&sb, '(')
+		}
+		strings.write_byte(&sb, '1')
+		for _ in 0 ..< 500 {
+			strings.write_byte(&sb, ')')
+		}
+		strings.write_string(&sb, " FROM input")
+		deep_sql := strings.to_string(sb)
+		sq_p, sq_n := c_slice(deep_sql)
+		sqp: ^stury.Sql_Program
+		esql := capi.stury_sql_compile(nil, sq_p, sq_n, &sqp)
+		testing.expect_value(t, esql.code, capi.Err_Code.Budget)
+		testing.expect(t, sqp == nil && esql.message != nil && string(esql.message) == "budget exceeded")
+	}
+
+	// 5. Overlay pointer edge cases: indexed large object/array lookup, root replace/refuse-delete, leading-zero & OOB index.
+	{
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, `{"obj":{`)
+		for i in 0 ..< 80 {
+			if i > 0 { strings.write_byte(&sb, ',') }
+			strings.write_string(&sb, `"k`)
+			strings.write_int(&sb, i)
+			strings.write_string(&sb, `":`)
+			strings.write_int(&sb, i)
+		}
+		strings.write_string(&sb, `},"arr":[`)
+		for i in 0 ..< 80 {
+			if i > 0 { strings.write_byte(&sb, ',') }
+			strings.write_int(&sb, i)
+		}
+		strings.write_string(&sb, `]}`)
+		big := strings.to_string(sb)
+		bp, bn := c_slice(big)
+		doc: ^tape.Document
+		testing.expect_value(t, capi.stury_build(a, bp, bn, capi.STURY_FORMAT_JSON, nil, &doc).code, capi.Err_Code.Ok)
+		defer capi.stury_doc_free(doc)
+
+		ov: ^edit.Overlay
+		testing.expect_value(t, capi.stury_overlay_new(a, doc, &ov).code, capi.Err_Code.Ok)
+		defer capi.stury_overlay_free(ov)
+
+		pk, pkn := c_slice("/obj/k75")
+		testing.expect_value(t, capi.stury_overlay_set_int(a, ov, pk, pkn, 750).code, capi.Err_Code.Ok)
+		pa, pan := c_slice("/arr/75")
+		testing.expect_value(t, capi.stury_overlay_set_int(a, ov, pa, pan, 751).code, capi.Err_Code.Ok)
+		papp, pappn := c_slice("/arr/-")
+		testing.expect_value(t, capi.stury_overlay_set_int(a, ov, papp, pappn, 800).code, capi.Err_Code.Ok)
+
+		// Leading-zero and negative array indices refuse cleanly; OOB delete is a no-op; deleting root refuses cleanly.
+		plz, plzn := c_slice("/arr/01")
+		testing.expect_value(t, capi.stury_overlay_set_int(a, ov, plz, plzn, 1).code, capi.Err_Code.Edit_Refused)
+		pneg, pnegn := c_slice("/arr/-1")
+		testing.expect_value(t, capi.stury_overlay_set_int(a, ov, pneg, pnegn, 1).code, capi.Err_Code.Edit_Refused)
+		poob, poobn := c_slice("/arr/999")
+		testing.expect_value(t, capi.stury_overlay_del_path(a, ov, poob, poobn).code, capi.Err_Code.Ok)
+		testing.expect_value(t, capi.stury_overlay_del_path(a, ov, nil, 0).code, capi.Err_Code.Edit_Refused)
+
+		out_p: [^]u8
+		out_n: c.size_t
+		testing.expect_value(t, capi.stury_overlay_commit(a, ov, capi.FORMAT_UNKNOWN, false, &out_p, &out_n, nil).code, capi.Err_Code.Ok)
+		got := string(out_p[:out_n])
+		testing.expect(t, strings.contains(got, `"k75":750`) && strings.contains(got, `751`) && strings.contains(got, `800`))
+
+		// Partially-NULL output parameters still zero the non-NULL out-param on error.
+		stale_p := raw_data(big)
+		stale_n := c.size_t(42)
+		stale_d := u32(7)
+		testing.expect_value(t, capi.stury_write(a, doc, capi.STURY_FORMAT_JSON, &stale_p, nil, &stale_d).code, capi.Err_Code.Invalid_Arg)
+		testing.expect(t, stale_p == nil && stale_d == 0)
+		testing.expect_value(t, capi.stury_write(a, doc, capi.STURY_FORMAT_JSON, nil, &stale_n, nil).code, capi.Err_Code.Invalid_Arg)
+		testing.expect_value(t, stale_n, c.size_t(0))
+	}
+}
