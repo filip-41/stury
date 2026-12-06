@@ -177,7 +177,7 @@ stream_close :: #force_no_inline proc "contextless" (h: ^Stream_Loader, f: ^Stre
 	if f.kind != .Skipped { h.budget.depth -= 1 + u32(f.fflags >> 3) }
 	#partial switch f.kind {
 	case .Struct:
-		defer if len(f.seen.wide) > 0 { delete(f.seen.wide, h.scratch); f.seen.wide = nil }
+		defer if len(f.seen.wide) > 0 && !(h.keep_root_wide && h.sp == 1) { delete(f.seen.wide, h.scratch); f.seen.wide = nil }
 		si := f.si
 		if si.has_fields_set && (h.first.kind == .None || h.has_val) {
 			fs := (^Fields_Set)(uintptr(f.target) + si.fields_set_offset); fs.bits = f.seen.bits

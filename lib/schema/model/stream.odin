@@ -71,7 +71,7 @@ Stream_Loader :: struct {
 	validators:  ^Validator_Registry,
 	first:       Model_Error,
 	policy:      tape.Duplicates,
-	oom, fallback, wrote_alloc, has_val, re_ready, rep_ready: bool,
+	oom, fallback, wrote_alloc, has_val, re_ready, rep_ready, keep_root_wide: bool,
 	fail_count:  u64,
 	budget:      Budget_Tracker,
 	re_scratch:  regex.Scratch,
@@ -154,7 +154,7 @@ stream_walk_load :: #force_no_inline proc(
 	h.base, h.src_len, h.frames, h.home, h.sp, h.room = raw_data(src), u64(len(src)), raw_data(frames[:]), raw_data(frames[:]), 1, STREAM_INLINE_FRAMES
 	h.plan, h.format, h.sink, h.validators, h.policy = plan, format, sink, opts.validators, policy
 	h.first.kind, h.first.owned, h.fail_count = .None, false, 0
-	h.oom, h.fallback, h.wrote_alloc, h.re_ready, h.rep_ready, h.has_val = false, false, false, false, false, plan.has_validators
+	h.oom, h.fallback, h.wrote_alloc, h.re_ready, h.rep_ready, h.keep_root_wide, h.has_val = false, false, false, false, false, false, plan.has_validators
 	budget_init(&h.budget, opts.budget); h.re_spill, h.allocator, h.scratch = &re_spill, out_alloc, scr_alloc
 	h.ctx = context; h.ctx.allocator = out_alloc; frames[0].kind = .Root
 	memo: hook.Expected_Memo = ---; h.expected = &memo
@@ -230,11 +230,16 @@ stream_oom_error :: proc "contextless" (rb: ^hook.Read_Budget, mb: ^hook.Memory_
 
 @(private)
 stream_cleanup :: proc(h: ^Stream_Loader) {
-	for i in 1 ..< h.sp {
+	for i := h.sp - 1; i >= 1; i -= 1 {
 		f := &h.frames[i]
 		if len(f.seen.wide) > 0 { delete(f.seen.wide, h.scratch) }
 		if f.fflags & SF_KEY_OWNED != 0 { delete(f.cur_key, h.scratch) }
-		if f.kind == .Map {
+		if f.kind == .Fixed_List {
+			if f.target != nil {
+				tn := &h.plan.nodes[f.node_idx]
+				(^int)(uintptr(f.target) + tn.len_offset)^ = min(f.count, tn.count)
+			}
+		} else if f.kind == .Map {
 			if f.fflags & SF_KEY_VALID != 0 {
 				tn := &h.plan.nodes[f.node_idx]
 				if f.data != nil { free_value(f.data, h.plan.nodes[tn.key_node].ti, h.allocator) }

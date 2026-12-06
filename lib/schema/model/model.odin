@@ -168,7 +168,7 @@ unknown_member :: proc(reg: ^Registry) -> Error {
 	return nil
 }
 
-destroy :: proc { registry_destroy, model_destroy, problem_destroy, sink_destroy, fields_set_destroy, error_destroy, validator_registry_destroy, schema_validators_destroy, migration_plan_destroy, schema_compat_destroy }
+destroy :: proc { registry_destroy, model_destroy, problem_destroy, sink_destroy, fields_set_destroy, error_destroy, validator_registry_destroy, schema_validators_destroy, migration_plan_destroy, schema_compat_destroy, partial_destroy }
 
 registry_destroy :: proc(reg: ^Registry) {
 	if reg == nil { return }

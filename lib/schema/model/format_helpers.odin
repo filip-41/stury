@@ -8,7 +8,8 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
-// Dispatches `refusing_loader_hook` or `stream_loader_hook` by compile-time loader type `$H`.
+// Dispatches `refusing_loader_hook` or `stream_loader_hook` by compile-time loader type `$H`
+// (including piece-walk wrappers `Partial_Refusing_Hook` / `Partial_Stream_Hook`).
 @(require_results)
 loader_hook :: #force_inline proc "contextless" (
 	h: ^$H, s: hook.Regs, t: tape.Token,
@@ -16,6 +17,10 @@ loader_hook :: #force_inline proc "contextless" (
 ) -> (hook.Regs, hook.Action) {
 	when H == Refusing_Loader {
 		return refusing_loader_hook(h, s, t, number)
+	} else when H == Partial_Refusing_Hook {
+		return refusing_loader_hook(h.loader, s, t, number)
+	} else when H == Partial_Stream_Hook {
+		return stream_loader_hook(h.loader, s, t, number)
 	} else {
 		return stream_loader_hook(h, s, t, number)
 	}

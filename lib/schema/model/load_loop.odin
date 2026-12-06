@@ -1,6 +1,7 @@
 // Iterative frame machine (`decode_loop`), container frames, union arm probing, and attribute/applicator checks.
 package model
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:mem"
 import "core:strconv"
@@ -21,6 +22,7 @@ Frame_Flag :: enum u8 {
 	Cell,        // the value is text that reads as what it spells, placed at `at`
 	Listed,      // the value's members are on `l.entries` from `lo`
 	Scratch_Out, // a custom's load ran with `l.scratch` as its output allocator
+	Open,        // partial load: container or entry is on the open spine (defer close checks / map commit)
 }
 
 @(private)
@@ -72,7 +74,106 @@ texts_restore :: #force_inline proc(l: ^Loader, mark: i32) {
 }
 
 @(private)
-decode_loop :: proc(l: ^Loader, root_idx: i32, root_val: rules.Value, root_dest, patch_existing: rawptr, patch_node: ^Patch_Node, root_rule_idx := i32(0)) {
+val_is_open :: #force_inline proc "contextless" (l: ^Loader, v: rules.Value) -> bool {
+	if intrinsics.expect(l.partial == nil || len(l.partial.open_nodes) == 0, true) { return false }
+	return val_is_open_slow(l, v)
+}
+
+@(private, cold)
+val_is_open_slow :: #force_no_inline proc "contextless" (l: ^Loader, v: rules.Value) -> bool {
+	ref, ok := v.(rules.Node_Ref)
+	if !ok { return false }
+	for idx in l.partial.open_nodes { if idx == ref.node { return true } }
+	return false
+}
+
+@(private, cold)
+is_innermost_open :: proc "contextless" (l: ^Loader, v: rules.Value) -> bool {
+	if l.partial == nil || len(l.partial.open_nodes) == 0 { return false }
+	ref, ok := v.(rules.Node_Ref)
+	return ok && ref.node == l.partial.open_nodes[len(l.partial.open_nodes) - 1]
+}
+
+@(private, cold)
+check_dangling_dup_only :: proc(l: ^Loader, entries: []Obj_Entry) -> bool {
+	key := l.partial.dangling_key
+	for e in entries {
+		if e.key == key {
+			if !push_oom(&l.oom, &l.steps, tape.Step(tape.Name(key))) { return false }
+			_ = loader_fail(l, .Duplicate_Key, l.partial.dangling_key_at); pop(&l.steps); return false
+		}
+	}
+	return true
+}
+
+@(private, cold)
+check_dangling_struct_key :: proc(l: ^Loader, si: ^Struct_Info, entries: []Obj_Entry, tag: i32) -> bool {
+	if l.policy == .Refuse && !check_dangling_dup_only(l, entries) { return false }
+	if si.forbid_extra {
+		key := l.partial.dangling_key
+		if tag > 0 && key == l.plan.unions[tag - 1].tag_key { return true }
+		fi := struct_find_field(si, key)
+		if fi < 0 || .Read_Only in si.fields[fi].flags {
+			if !push_oom(&l.oom, &l.steps, tape.Step(tape.Name(key))) { return false }
+			_ = loader_fail(l, .Not_Allowed, l.partial.dangling_key_at); pop(&l.steps)
+			return !loader_stopped(l)
+		}
+	}
+	return true
+}
+
+@(private, cold)
+check_dangling_map_key :: proc(l: ^Loader, tn: ^Type_Node, entries: []Obj_Entry) -> bool {
+	if l.policy == .Refuse && !check_dangling_dup_only(l, entries) { return false }
+	key := l.partial.dangling_key
+	ktn := &l.plan.nodes[tn.key_node]
+	if ktn.kind == .String { return true }
+	kbuf, kerr := runtime.mem_alloc(max(ktn.size, 1), ktn.align, l.scratch)
+	if kerr != nil { l.oom = true; return false }
+	if !push_oom(&l.oom, &l.steps, tape.Step(tape.Name(key))) { return false }
+	ok := decode_map_key(l, ktn, key, raw_data(kbuf), l.partial.dangling_key_at)
+	pop(&l.steps)
+	if ok { free_value(raw_data(kbuf), ktn.ti, l.allocator) }
+	return ok || !loader_stopped(l)
+}
+
+@(private, cold)
+copy_fields_set :: proc(dst: ^Fields_Set, src: Fields_Set, allocator: runtime.Allocator) -> bool {
+	dst.bits = src.bits
+	if len(src.wide) == 0 { dst.wide = nil; return true }
+	wcopy, werr := make([]u64, len(src.wide), allocator)
+	if werr != nil { return false }
+	copy(wcopy, src.wide)
+	dst.wide = wcopy
+	return true
+}
+
+@(private, cold)
+clone_scratch_first_err :: #force_no_inline proc(l: ^Loader) {
+	if l.first.kind == .None || !l.first.owned { return }
+	if l.out.procedure == l.scratch.procedure && l.out.data == l.scratch.data { return }
+	ptr, op, wt: string
+	err: runtime.Allocator_Error
+	if len(l.first.pointer) > 0 { ptr, err = strings.clone(l.first.pointer, l.out) }
+	if err == nil && len(l.first.operand) > 0 { op, err = strings.clone(l.first.operand, l.out) }
+	if err == nil && len(l.first.want.text) > 0 { wt, err = strings.clone(l.first.want.text, l.out) }
+	delete(l.first.pointer, l.scratch); delete(l.first.operand, l.scratch); delete(l.first.want.text, l.scratch)
+	if err != nil {
+		delete(ptr, l.out); delete(op, l.out); delete(wt, l.out)
+		l.first.pointer, l.first.operand, l.first.want.text, l.first.owned = "", "", "", false
+		l.oom = true
+		return
+	}
+	l.first.pointer, l.first.operand, l.first.want.text = ptr, op, wt
+}
+
+@(private)
+decode_loop :: #force_inline proc(l: ^Loader, root_idx: i32, root_val: rules.Value, root_dest, patch_existing: rawptr, patch_node: ^Patch_Node, root_rule_idx := i32(0)) {
+	decode_loop_mode(l, root_idx, root_val, root_dest, patch_existing, patch_node, root_rule_idx, false)
+}
+
+@(private)
+decode_loop_mode :: proc(l: ^Loader, root_idx: i32, root_val: rules.Value, root_dest, patch_existing: rawptr, patch_node: ^Patch_Node, root_rule_idx: i32, $PARTIAL: bool) {
 	stack, serr := make([dynamic]Load_Frame, 0, 16, l.scratch); if serr != nil { l.oom = true; return }
 	defer {
 		for f in stack {
@@ -93,26 +194,37 @@ decode_loop :: proc(l: ^Loader, root_idx: i32, root_val: rules.Value, root_dest,
 		case .Pop_Step:    f := pop(&stack); if .Secret in f.flags && l.secret_depth > 0 { l.secret_depth -= 1 }; if len(l.steps) > 0 { pop(&l.steps) }
 		case .Leave_Depth: pop(&stack); budget_leave(&l.budget)
 		case .Run_Judged:  f := pop(&stack); if !run_node_judged(l, &l.plan.nodes[f.node_idx], .Unique in f.flags, f.val) { l.fail_count += 1 }
-		case .Union_Probe: union_probe_next(l, &stack)
+		case .Union_Probe: union_probe_next(l, &stack, PARTIAL)
 		case .Custom_Finish:
-			f := pop(&stack); l.allocator = l.scratch if .Scratch_Out in f.flags else l.out; l.observers -= 1; if l.fail_count != f.start_fails { continue }
+			f := pop(&stack)
+			l.allocator = l.scratch if .Scratch_Out in f.flags else l.out; l.observers -= 1
+			when PARTIAL {
+				if .Open in f.flags { continue }
+			}
+			if l.fail_count != f.start_fails { continue }
 			c := &l.plan.customs[l.plan.nodes[f.node_idx].custom_idx]
 			if kind := c.convert_from(c.from, f.val_buf, f.dest, l.allocator); kind == .No_Memory { l.oom = true; return } else if kind != .None { _ = loader_fail(l, kind, f.at) }
 		case .Field_After:
 			f := pop(&stack); l.observers -= 1; if l.fail_count != f.start_fails { continue }
 			fld := &f.si.fields[f.fi]
-			run_after_validators(fld.afters, fld.named_validators, f.dest, l.plan.nodes[fld.node].ti, nil, l.validators, &l.rep, l.steps[:], f.at, l.sink, &l.first, &l.oom, &l.fail_count, l.allocator, l.scratch, l.silent, l.secret_depth > 0)
+			run_after_validators(fld.afters, fld.named_validators, f.dest, l.plan.nodes[fld.node].ti, nil, l.validators, &l.rep, l.steps[:], f.at, l.sink, &l.first, &l.oom, &l.fail_count, l.out, l.scratch, l.silent, l.secret_depth > 0)
 		case .Node_After:
 			f := pop(&stack); l.observers -= 1; if l.fail_count != f.start_fails { continue }
 			tn := &l.plan.nodes[f.node_idx]
 			if len(tn.named_validators) > 0 {
-				run_after_validators(nil, tn.named_validators, f.dest, tn.ti, nil, l.validators, &l.rep, l.steps[:], f.at, l.sink, &l.first, &l.oom, &l.fail_count, l.allocator, l.scratch, l.silent, l.secret_depth > 0)
+				run_after_validators(nil, tn.named_validators, f.dest, tn.ti, nil, l.validators, &l.rep, l.steps[:], f.at, l.sink, &l.first, &l.oom, &l.fail_count, l.out, l.scratch, l.silent, l.secret_depth > 0)
 			}
 		case .Struct_Finish:
-			f := pop(&stack); si, tn, partial := f.si, &l.plan.nodes[f.node_idx], f.patch_node != nil
+			f := pop(&stack); si, tn := f.si, &l.plan.nodes[f.node_idx]
+			defer_close := f.patch_node != nil || (PARTIAL && .Open in f.flags)
 			seen := l.seen[f.seen]; resize(&l.seen, int(f.seen))
-			if !partial && len(si.validators) > 0 { l.observers -= 1 }
-			if !partial {
+			when PARTIAL {
+				if l.partial != nil && l.partial.root_complete != nil && len(l.steps) == 0 && len(l.probes) == 0 && f.node_idx == l.plan.root {
+					if !copy_fields_set(l.partial.root_complete, seen, l.partial.root_complete_alloc) { l.oom = true; budget_leave(&l.budget); return }
+				}
+			}
+			if !defer_close && len(si.validators) > 0 { l.observers -= 1 }
+			if !defer_close {
 				close_at := max(u64) - 1
 				if ref, is_ref := f.val.(rules.Node_Ref); is_ref && ref.doc != nil && int(ref.node) < len(ref.doc.nodes) {
 					rn := ref.doc.nodes[ref.node]
@@ -132,10 +244,10 @@ decode_loop :: proc(l: ^Loader, root_idx: i32, root_val: rules.Value, root_dest,
 				}
 			}
 			if loader_stopped(l) { budget_leave(&l.budget); continue }
-			if !partial && tn.judged && !run_node_judged(l, tn, false, f.val) { l.fail_count += 1 }
+			if !defer_close && tn.judged && !run_node_judged(l, tn, false, f.val) { l.fail_count += 1 }
 			if loader_stopped(l) { budget_leave(&l.budget); continue }
-			if !partial && l.fail_count == f.start_fails && len(si.validators) > 0 {
-				run_after_validators(si.validators, nil, f.dest, nil, si, l.validators, &l.rep, l.steps[:], f.at, l.sink, &l.first, &l.oom, &l.fail_count, l.allocator, l.scratch, l.silent, l.secret_depth > 0)
+			if !defer_close && l.fail_count == f.start_fails && len(si.validators) > 0 {
+				run_after_validators(si.validators, nil, f.dest, nil, si, l.validators, &l.rep, l.steps[:], f.at, l.sink, &l.first, &l.oom, &l.fail_count, l.out, l.scratch, l.silent, l.secret_depth > 0)
 			}
 			budget_leave(&l.budget)
 		case .Struct_Entries:
@@ -149,6 +261,9 @@ decode_loop :: proc(l: ^Loader, root_idx: i32, root_val: rules.Value, root_dest,
 					val_buf, verr := runtime.mem_alloc(max(val_tn.size, 1), val_tn.align, l.scratch)
 					if verr != nil || !push_oom(&l.oom, &l.steps, tape.Step(tape.Name(e.key))) { l.oom = true; return }
 					cap_flags: Frame_Flags = {.Cap, .Scratch_Out} if using_scratch_out(l) else {.Cap}
+					when PARTIAL {
+						if .Open in top.flags && val_is_open(l, e.val) { cap_flags += {.Open} }
+					}
 					if !push_oom(&l.oom, &stack, Load_Frame{kind = .Pop_Step}) ||
 					   !push_oom(&l.oom, &stack, Load_Frame{kind = .Map_Insert, node_idx = si.capture_node, dest = rawptr(uintptr(top.dest) + si.capture_offset), val_buf = raw_data(val_buf), flags = cap_flags, idx = top.idx - 1, start_fails = l.fail_count}) ||
 					   !push_oom(&l.oom, &stack, Load_Frame{kind = .Node, node_idx = cap_tn.child, val = e.val, dest = raw_data(val_buf), at = e.val_at, flags = cell_flags(e.cell)}) { return }
@@ -164,17 +279,23 @@ decode_loop :: proc(l: ^Loader, root_idx: i32, root_val: rules.Value, root_dest,
 				continue
 			}
 			fld, total, partial := &si.fields[fi], len(si.fields), top.patch_node != nil
-			if fields_set_set(&l.seen[top.seen], fi, total, l.scratch) != nil ||
-			   (si.has_fields_set && fields_set_set((^Fields_Set)(uintptr(top.dest) + si.fields_set_offset), fi, total, l.allocator) != nil) ||
-			   (partial && fields_set_set(&top.patch_node.present, fi, total, l.scratch) != nil) { l.oom = true; return }
+			child_open := false
+			when PARTIAL {
+				child_open = .Open in top.flags && val_is_open(l, e.val)
+			}
+			if !child_open {
+				if fields_set_set(&l.seen[top.seen], fi, total, l.scratch) != nil ||
+				   (si.has_fields_set && fields_set_set((^Fields_Set)(uintptr(top.dest) + si.fields_set_offset), fi, total, l.allocator) != nil) ||
+				   (partial && fields_set_set(&top.patch_node.present, fi, total, l.scratch) != nil) { l.oom = true; return }
+			}
 			if !push_oom(&l.oom, &l.steps, tape.Step(tape.Name(fld.name))) { return }
 
 			field_secret, field_val := .Secret in fld.flags, e.val
-			if .Has_Before in fld.flags {
+			if .Has_Before in fld.flags && !child_open {
 				mat, merr := rules.clone_value(e.val, l.scratch, l.scratch)
 				if merr != nil { l.oom = true; pop(&l.steps); return }
 				report_reset(&l.rep); field_val = fld.before(mat, &l.rep)
-				if l.rep.failed || l.rep.oom { l.fail_count += 1; _ = emit_report(&l.rep, l.steps[:], entry_at(e), nil, l.sink, &l.first, &l.oom, l.allocator, l.scratch, l.silent, field_secret || l.secret_depth > 0); pop(&l.steps); continue }
+				if l.rep.failed || l.rep.oom { l.fail_count += 1; _ = emit_report(&l.rep, l.steps[:], entry_at(e), nil, l.sink, &l.first, &l.oom, l.out, l.scratch, l.silent, field_secret || l.secret_depth > 0); pop(&l.steps); continue }
 			}
 			child_existing: rawptr; child_patch: ^Patch_Node
 			if partial && top.patch_existing != nil {
@@ -186,7 +307,7 @@ decode_loop :: proc(l: ^Loader, root_idx: i32, root_val: rules.Value, root_dest,
 			field_dest := rawptr(uintptr(top.dest) + fld.offset)
 			if field_secret { l.secret_depth += 1 }
 			if !push_oom(&l.oom, &stack, Load_Frame{kind = .Pop_Step, flags = {.Secret} if field_secret else {}}) { return }
-			if (len(fld.afters) > 0 || len(fld.named_validators) > 0) && (!partial || .Write_Only in fld.flags) {
+			if !child_open && (len(fld.afters) > 0 || len(fld.named_validators) > 0) && (!partial || .Write_Only in fld.flags) {
 				if !push_oom(&l.oom, &stack, Load_Frame{kind = .Field_After, si = si, fi = i32(fi), dest = field_dest, at = entry_at(e), start_fails = l.fail_count}) { return }
 				l.observers += 1
 			}
@@ -208,6 +329,9 @@ decode_loop :: proc(l: ^Loader, root_idx: i32, root_val: rules.Value, root_dest,
 			if kerr != nil || verr != nil { l.oom = true; pop(&l.steps); return }
 			if !decode_map_key(l, ktn, e.key, raw_data(kbuf), e.key_at) { pop(&l.steps); continue }
 			map_flags: Frame_Flags = {.Scratch_Out} if using_scratch_out(l) else {}
+			when PARTIAL {
+				if .Open in top.flags && val_is_open(l, e.val) { map_flags += {.Open} }
+			}
 			if !push_oom(&l.oom, &stack, Load_Frame{kind = .Pop_Step}) ||
 			   !push_oom(&l.oom, &stack, Load_Frame{kind = .Map_Insert, node_idx = top.node_idx, dest = top.dest, key_buf = raw_data(kbuf), val_buf = raw_data(vbuf), flags = map_flags, start_fails = l.fail_count}) {
 				free_value(raw_data(kbuf), ktn.ti, l.allocator)
@@ -217,7 +341,7 @@ decode_loop :: proc(l: ^Loader, root_idx: i32, root_val: rules.Value, root_dest,
 		case .Map_Insert:
 			f := pop(&stack)
 			mtn := &l.plan.nodes[f.node_idx]; key_ti, val_ti := l.plan.nodes[mtn.key_node].ti, l.plan.nodes[mtn.child].ti
-			if l.fail_count != f.start_fails { if f.key_buf != nil { free_value(f.key_buf, key_ti, l.allocator) }; free_value(f.val_buf, val_ti, l.allocator); continue }
+			if l.fail_count != f.start_fails || (PARTIAL && .Open in f.flags) { if f.key_buf != nil { free_value(f.key_buf, key_ti, l.allocator) }; free_value(f.val_buf, val_ti, l.allocator); continue }
 			m_info := runtime.type_info_base(mtn.ti).variant.(^runtime.Type_Info_Map).map_info
 			rm := (^runtime.Raw_Map)(f.dest); if rm.allocator.procedure == nil { rm.allocator = l.allocator }
 			if .Cap in f.flags {
@@ -229,11 +353,15 @@ decode_loop :: proc(l: ^Loader, root_idx: i32, root_val: rules.Value, root_dest,
 			}
 		case .Node:
 			f := pop(&stack)
-			if f.node_idx == SKIP_NODE { skip_value(l, &stack, f.val); continue }
+			if f.node_idx == SKIP_NODE { skip_value(l, &stack, f.val, PARTIAL); continue }
 			at := f.at if .Cell in f.flags else value_offset(f.val); if !budget_node(&l.budget, at) { return }
 			tn, vk := &l.plan.nodes[f.node_idx], rules.value_kind(f.val)
 			rule_idx, has_unique := f.field_rule_idx if f.field_rule_idx > 0 else tn.rule_idx, .Unique in f.flags || tn.has_unique
-			if len(tn.named_validators) > 0 && f.patch_node == nil && tn.kind != .Maybe && tn.kind != .Ptr {
+			node_open := false
+			when PARTIAL {
+				node_open = val_is_open(l, f.val)
+			}
+			if len(tn.named_validators) > 0 && f.patch_node == nil && tn.kind != .Maybe && tn.kind != .Ptr && !node_open {
 				if !push_oom(&l.oom, &stack, Load_Frame{kind = .Node_After, node_idx = f.node_idx, dest = f.dest, at = at, start_fails = l.fail_count}) { return }
 				l.observers += 1
 			}
@@ -281,12 +409,18 @@ decode_loop :: proc(l: ^Loader, root_idx: i32, root_val: rules.Value, root_dest,
 					}
 				} else { _ = loader_fail(l, .Wrong_Kind, at, "", {type = tn.type, text = "object"}); continue }
 				if !budget_enter(&l.budget, at) || !budget_step(&l.budget, at) { return }
+				when PARTIAL {
+					if node_open && l.partial != nil && l.partial.has_dangling_key && is_innermost_open(l, f.val) {
+						if !check_dangling_struct_key(l, si, l.entries[lo:], f.tag) { resize(&l.entries, lo); texts_restore(l, text_lo); budget_leave(&l.budget); continue }
+					}
+				}
 				if f.patch_node != nil { f.patch_node.struct_idx = tn.struct_idx }
 				seen := len(l.seen); if !push_oom(&l.oom, &l.seen, Fields_Set{}) { return }
-				if !push_oom(&l.oom, &stack, Load_Frame{kind = .Struct_Finish, node_idx = f.node_idx, val = f.val, dest = f.dest, si = si, seen = i32(seen), patch_node = f.patch_node, start_fails = l.fail_count, at = at}) { return }
-				if f.patch_node == nil && len(si.validators) > 0 { l.observers += 1 }
+				open_flag: Frame_Flags = {.Open} if (PARTIAL && node_open) else {}
+				if !push_oom(&l.oom, &stack, Load_Frame{kind = .Struct_Finish, flags = open_flag, node_idx = f.node_idx, val = f.val, dest = f.dest, si = si, seen = i32(seen), patch_node = f.patch_node, start_fails = l.fail_count, at = at}) { return }
+				if f.patch_node == nil && !node_open && len(si.validators) > 0 { l.observers += 1 }
 				if len(l.entries) > lo {
-					if !push_oom(&l.oom, &stack, Load_Frame{kind = .Struct_Entries, si = si, dest = f.dest, seen = i32(seen), lo = lo, idx = lo, hi = len(l.entries), text_lo = text_lo, patch_existing = f.patch_existing, patch_node = f.patch_node, tag = f.tag}) { return }
+					if !push_oom(&l.oom, &stack, Load_Frame{kind = .Struct_Entries, flags = open_flag, si = si, dest = f.dest, seen = i32(seen), lo = lo, idx = lo, hi = len(l.entries), text_lo = text_lo, patch_existing = f.patch_existing, patch_node = f.patch_node, tag = f.tag}) { return }
 				} else {
 					texts_restore(l, text_lo)
 				}
@@ -296,9 +430,15 @@ decode_loop :: proc(l: ^Loader, root_idx: i32, root_val: rules.Value, root_dest,
 					_ = loader_fail(l, .Wrong_Kind, at, "", {type = tn.type, text = "array"}); continue
 				}
 				if !budget_enter(&l.budget, at) || !budget_step(&l.budget, at) { return }
-				if (tn.kind == .Array && n < tn.count) || ((tn.kind == .Array || tn.kind == .Fixed_List) && n > tn.count) {
+				if PARTIAL && node_open {
+					if (tn.kind == .Array || tn.kind == .Fixed_List) && n > tn.count {
+						if !loader_fail(l, .Too_Many, at) { budget_leave(&l.budget); continue }
+					} else if !check_max_count_leaf(l.plan, rule_idx, u64(n), false, at, l.steps[:], l.sink, &l.first, &l.oom, l.out, l.scratch, l.silent, l.secret_depth > 0) {
+						l.fail_count += 1; if loader_stopped(l) { budget_leave(&l.budget); continue }
+					}
+				} else if (tn.kind == .Array && n < tn.count) || ((tn.kind == .Array || tn.kind == .Fixed_List) && n > tn.count) {
 					if !loader_fail(l, .Too_Few if n < tn.count else .Too_Many, at) { budget_leave(&l.budget); continue }
-				} else if !check_count_leaf(l.plan, rule_idx, u64(n), false, at, l.steps[:], l.sink, &l.first, &l.oom, l.allocator, l.scratch, l.silent, l.secret_depth > 0) {
+				} else if !check_count_leaf(l.plan, rule_idx, u64(n), false, at, l.steps[:], l.sink, &l.first, &l.oom, l.out, l.scratch, l.silent, l.secret_depth > 0) {
 					l.fail_count += 1; if loader_stopped(l) { budget_leave(&l.budget); continue }
 				}
 				ctn := &l.plan.nodes[tn.child]; elem_base, decode_n := uintptr(f.dest), n
@@ -314,7 +454,7 @@ decode_loop :: proc(l: ^Loader, root_idx: i32, root_val: rules.Value, root_dest,
 				case .Fixed_List: decode_n = min(n, tn.count); (^int)(uintptr(f.dest) + tn.len_offset)^ = decode_n
 				}
 				if !push_oom(&l.oom, &stack, Load_Frame{kind = .Leave_Depth}) { return }
-				if (has_unique || tn.judged) && !push_oom(&l.oom, &stack, Load_Frame{kind = .Run_Judged, node_idx = f.node_idx, val = f.val, flags = {.Unique} if has_unique else {}}) { return }
+				if !node_open && (has_unique || tn.judged) && !push_oom(&l.oom, &stack, Load_Frame{kind = .Run_Judged, node_idx = f.node_idx, val = f.val, flags = {.Unique} if has_unique else {}}) { return }
 				if decode_n > 0 {
 					cur := i32(-1); if !is_list && vk == .Array { cur = i32(len(l.cursors)); if !push_oom(&l.oom, &l.cursors, ch) { return } }
 					if !push_oom(&l.oom, &stack, Load_Frame{kind = .List_Elems, node_idx = tn.child, val = f.val, cur = cur, dest = rawptr(elem_base), hi = decode_n}) { return }
@@ -324,28 +464,36 @@ decode_loop :: proc(l: ^Loader, root_idx: i32, root_val: rules.Value, root_dest,
 				text_lo := texts_mark(l)
 				lo, ok := extract_object(l, f.val); if !ok { resize(&l.entries, lo); texts_restore(l, text_lo); continue }
 				if !budget_enter(&l.budget, at) || !budget_step(&l.budget, at) { return }
-				if !check_count_leaf(l.plan, rule_idx, u64(len(l.entries) - lo), true, at, l.steps[:], l.sink, &l.first, &l.oom, l.allocator, l.scratch, l.silent, l.secret_depth > 0) {
+				when PARTIAL {
+					if node_open && l.partial != nil && l.partial.has_dangling_key && is_innermost_open(l, f.val) {
+						if !check_dangling_map_key(l, tn, l.entries[lo:]) { resize(&l.entries, lo); texts_restore(l, text_lo); budget_leave(&l.budget); continue }
+					}
+				}
+				map_count_ok := check_max_count_leaf(l.plan, rule_idx, u64(len(l.entries) - lo), true, at, l.steps[:], l.sink, &l.first, &l.oom, l.out, l.scratch, l.silent, l.secret_depth > 0) if (PARTIAL && node_open) else check_count_leaf(l.plan, rule_idx, u64(len(l.entries) - lo), true, at, l.steps[:], l.sink, &l.first, &l.oom, l.out, l.scratch, l.silent, l.secret_depth > 0)
+				if !map_count_ok {
 					l.fail_count += 1; if loader_stopped(l) { resize(&l.entries, lo); texts_restore(l, text_lo); budget_leave(&l.budget); continue }
 				}
 				(^runtime.Raw_Map)(f.dest).allocator = l.allocator
 				if !push_oom(&l.oom, &stack, Load_Frame{kind = .Leave_Depth}) { return }
-				if tn.judged && !push_oom(&l.oom, &stack, Load_Frame{kind = .Run_Judged, node_idx = f.node_idx, val = f.val}) { return }
+				if !node_open && tn.judged && !push_oom(&l.oom, &stack, Load_Frame{kind = .Run_Judged, node_idx = f.node_idx, val = f.val}) { return }
 				if len(l.entries) > lo {
-					if !push_oom(&l.oom, &stack, Load_Frame{kind = .Map_Entries, node_idx = f.node_idx, dest = f.dest, lo = lo, idx = lo, hi = len(l.entries), text_lo = text_lo}) { return }
+					open_flag: Frame_Flags = {.Open} if (PARTIAL && node_open) else {}
+					if !push_oom(&l.oom, &stack, Load_Frame{kind = .Map_Entries, flags = open_flag, node_idx = f.node_idx, dest = f.dest, lo = lo, idx = lo, hi = len(l.entries), text_lo = text_lo}) { return }
 				} else {
 					texts_restore(l, text_lo)
 				}
 			case .Custom:
 				ctn := &l.plan.nodes[tn.child]
 				cbuf, cerr := runtime.mem_alloc(max(ctn.size, 1), ctn.align, l.scratch); if cerr != nil { l.oom = true; return }
-				if tn.judged && !push_oom(&l.oom, &stack, Load_Frame{kind = .Run_Judged, node_idx = f.node_idx, val = f.val}) { return }
+				if !node_open && tn.judged && !push_oom(&l.oom, &stack, Load_Frame{kind = .Run_Judged, node_idx = f.node_idx, val = f.val}) { return }
 				saved := l.allocator; l.allocator = l.scratch
-				scratch_out: Frame_Flags = {.Scratch_Out} if saved.procedure == l.scratch.procedure && saved.data == l.scratch.data else {}
-				if !push_oom(&l.oom, &stack, Load_Frame{kind = .Custom_Finish, node_idx = f.node_idx, dest = f.dest, val_buf = raw_data(cbuf), flags = scratch_out, at = at, start_fails = l.fail_count}) ||
+				custom_flags: Frame_Flags = {.Scratch_Out} if saved.procedure == l.scratch.procedure && saved.data == l.scratch.data else {}
+				if PARTIAL && node_open { custom_flags += {.Open} }
+				if !push_oom(&l.oom, &stack, Load_Frame{kind = .Custom_Finish, node_idx = f.node_idx, dest = f.dest, val_buf = raw_data(cbuf), flags = custom_flags, at = at, start_fails = l.fail_count}) ||
 				   !push_oom(&l.oom, &stack, Load_Frame{kind = .Node, node_idx = tn.child, val = f.val, dest = raw_data(cbuf), field_rule_idx = rule_idx, at = at, flags = f.flags & {.Cell}}) { l.allocator = saved; return }
 				l.observers += 1
-			case .Union: decode_union_push(l, &stack, f.node_idx, tn, f.val, f.dest, rule_idx, at, .Cell in f.flags)
-			case:       decode_scalar(l, tn, f.val, f.dest, rule_idx, .Not_Null in f.flags, at, .Cell in f.flags); if !loader_stopped(l) && tn.judged && !run_node_judged(l, tn, false, f.val) { l.fail_count += 1 }
+			case .Union: decode_union_push(l, &stack, f.node_idx, tn, f.val, f.dest, rule_idx, at, .Cell in f.flags, PARTIAL)
+			case:       decode_scalar(l, tn, f.val, f.dest, rule_idx, .Not_Null in f.flags, at, .Cell in f.flags, PARTIAL); if !loader_stopped(l) && tn.judged && !node_open && !run_node_judged(l, tn, false, f.val) { l.fail_count += 1 }
 			}
 		}
 	}
@@ -360,11 +508,18 @@ SKIP_NODE :: i32(-1)
 SKIPPED_MEMBERS := Struct_Info{capture_idx = -1, capture_node = -1}
 
 @(private)
-skip_value :: proc(l: ^Loader, stack: ^[dynamic]Load_Frame, v: rules.Value) {
+skip_value :: proc(l: ^Loader, stack: ^[dynamic]Load_Frame, v: rules.Value, $PARTIAL: bool) {
 	#partial switch rules.value_kind(v) {
 	case .Object:
 		text_lo := texts_mark(l)
 		lo, ok := extract_object(l, v)
+		when PARTIAL {
+			if ok && l.policy == .Refuse && l.partial != nil && l.partial.has_dangling_key && is_innermost_open(l, v) {
+				if !check_dangling_dup_only(l, l.entries[lo:]) {
+					resize(&l.entries, lo); texts_restore(l, text_lo); return
+				}
+			}
+		}
 		if ok && len(l.entries) > lo {
 			_ = push_oom(&l.oom, stack, Load_Frame{kind = .Struct_Entries, si = &SKIPPED_MEMBERS, lo = lo, idx = lo, hi = len(l.entries), text_lo = text_lo})
 		} else {
@@ -381,7 +536,7 @@ skip_value :: proc(l: ^Loader, stack: ^[dynamic]Load_Frame, v: rules.Value) {
 }
 
 @(private)
-decode_union_push :: proc(l: ^Loader, stack: ^[dynamic]Load_Frame, node_idx: i32, tn: ^Type_Node, v: rules.Value, dest: rawptr, rule_idx: i32, at: u64, cell: bool) {
+decode_union_push :: proc(l: ^Loader, stack: ^[dynamic]Load_Frame, node_idx: i32, tn: ^Type_Node, v: rules.Value, dest: rawptr, rule_idx: i32, at: u64, cell: bool, $PARTIAL: bool) {
 	u, vk := &l.plan.unions[tn.union_idx], rules.value_kind(v)
 	if vk == .Null || is_empty_cell(v) {
 		if !reads_attributes(l, node_idx, v) { if l.oom { return }; if u.no_nil { _ = loader_fail(l, .Wrong_Kind, at, "", {type = tn.type, text = "non-null"}) }; return }
@@ -391,16 +546,27 @@ decode_union_push :: proc(l: ^Loader, stack: ^[dynamic]Load_Frame, node_idx: i32
 		text_lo := texts_mark(l)
 		lo, ok := extract_object(l, v); if !ok { resize(&l.entries, lo); texts_restore(l, text_lo); return }
 		buf: [128]u8 = ---
+		saw_tag := false
 		for e in l.entries[lo:] {
 			if e.key != u.tag_key { continue }
+			saw_tag = true
 			ts, _, tok := extract_string(l, e.val, buf[:], e.cell); if !tok { break }
 			for arm in u.arms {
 				if !arm.is_struct || arm.name != ts { continue }
 				// A struct arm reads the members found here, any other its own.
 				listed := l.plan.nodes[arm.node].kind == .Struct; if !listed { resize(&l.entries, lo); texts_restore(l, text_lo) }
-				push_arm(l, stack, node_idx, tn, u, arm, v, dest, rule_idx, at, false, tn.union_idx + 1, listed, lo, text_lo); return
+				push_arm(l, stack, node_idx, tn, u, arm, v, dest, rule_idx, at, false, PARTIAL, tn.union_idx + 1, listed, lo, text_lo); return
 			}
 			break
+		}
+		when PARTIAL {
+			if !saw_tag && val_is_open(l, v) {
+				if l.policy == .Refuse && l.partial != nil && l.partial.has_dangling_key && is_innermost_open(l, v) {
+					_ = check_dangling_dup_only(l, l.entries[lo:])
+				}
+				resize(&l.entries, lo); texts_restore(l, text_lo)
+				return
+			}
 		}
 		resize(&l.entries, lo); texts_restore(l, text_lo)
 		_ = loader_fail(l, .No_Arm, at); return
@@ -409,10 +575,10 @@ decode_union_push :: proc(l: ^Loader, stack: ^[dynamic]Load_Frame, node_idx: i32
 		first_match, kind_matches := -1, 0
 		for arm, ai in u.arms { if arm_matches_kind(l.plan, arm.node, vk) { if first_match < 0 { first_match = ai }; kind_matches += 1 } }
 		if kind_matches == 0 { _ = loader_fail(l, .No_Arm, at); return }
-		if kind_matches == 1 { push_arm(l, stack, node_idx, tn, u, u.arms[first_match], v, dest, rule_idx, at, cell); return }
+		if kind_matches == 1 { push_arm(l, stack, node_idx, tn, u, u.arms[first_match], v, dest, rule_idx, at, cell, PARTIAL); return }
 	}
 	if key, keyed := arm_key(v, node_idx, rule_idx); keyed {
-		if arm, known := l.arms[key]; known { union_chosen(l, stack, node_idx, tn, u, arm, v, dest, rule_idx, at, cell); return }
+		if arm, known := l.arms[key]; known { union_chosen(l, stack, node_idx, tn, u, arm, v, dest, rule_idx, at, cell, PARTIAL); return }
 	}
 	probe_buf, perr := runtime.mem_alloc(max(tn.size, 1), tn.align, l.scratch); if perr != nil { l.oom = true; return }
 	if !push_oom(&l.oom, stack, Load_Frame{kind = .Union_Probe, node_idx = node_idx, val = v, dest = dest, field_rule_idx = rule_idx, at = at, flags = cell_flags(cell), idx = -1, fi = -1, val_buf = raw_data(probe_buf)}) { return }
@@ -424,7 +590,7 @@ decode_union_push :: proc(l: ^Loader, stack: ^[dynamic]Load_Frame, node_idx: i32
 // Steps the union probe on top of `stack`: counts the arm that just ran, starts the next one, or, once the arms
 // decide, restores the loader and reads the value through the chosen arm.
 @(private)
-union_probe_next :: proc(l: ^Loader, stack: ^[dynamic]Load_Frame) {
+union_probe_next :: proc(l: ^Loader, stack: ^[dynamic]Load_Frame, $PARTIAL: bool) {
 	top, p := &stack[len(stack) - 1], &l.probes[len(l.probes) - 1]
 	tn := &l.plan.nodes[top.node_idx]; u := &l.plan.unions[tn.union_idx]
 	if top.idx >= 0 && !p.failed { if top.fi < 0 { top.fi = i32(top.idx) }; top.hi += 1 }
@@ -444,7 +610,7 @@ union_probe_next :: proc(l: ^Loader, stack: ^[dynamic]Load_Frame) {
 	if key, keyed := arm_key(f.val, f.node_idx, f.field_rule_idx); keyed {
 		if _, merr := map_insert(&l.arms, key, arm); merr != nil { l.oom = true; return }
 	}
-	union_chosen(l, stack, f.node_idx, tn, u, arm, f.val, f.dest, f.field_rule_idx, f.at, .Cell in f.flags)
+	union_chosen(l, stack, f.node_idx, tn, u, arm, f.val, f.dest, f.field_rule_idx, f.at, .Cell in f.flags, PARTIAL)
 }
 
 @(private)
@@ -470,19 +636,19 @@ arm_key :: proc "contextless" (v: rules.Value, union_node, rule_idx: i32) -> (Ar
 // Reads `v` through the arm a probe chose. Inside a probe where no frame the probes pushed reads the decoded value,
 // the arm stands as read, since its verdict is known.
 @(private)
-union_chosen :: proc(l: ^Loader, stack: ^[dynamic]Load_Frame, node_idx: i32, tn: ^Type_Node, u: ^Union_Info, arm: i32, v: rules.Value, dest: rawptr, rule_idx: i32, at: u64, cell: bool) {
+union_chosen :: proc(l: ^Loader, stack: ^[dynamic]Load_Frame, node_idx: i32, tn: ^Type_Node, u: ^Union_Info, arm: i32, v: rules.Value, dest: rawptr, rule_idx: i32, at: u64, cell: bool, $PARTIAL: bool) {
 	switch arm {
 	case NO_ARM:    _ = loader_fail(l, .No_Arm, at)
-	case MANY_ARMS: _ = loader_fail(l, .Many_Arms, at)
+	case MANY_ARMS: if !(PARTIAL && val_is_open(l, v)) { _ = loader_fail(l, .Many_Arms, at) }
 	case:
-		if len(l.probes) == 0 || l.observers > l.probes[0].observers { push_arm(l, stack, node_idx, tn, u, u.arms[arm], v, dest, rule_idx, at, cell); return }
-		if tn.judged { _ = push_oom(&l.oom, stack, Load_Frame{kind = .Run_Judged, node_idx = node_idx, val = v}) }
+		if len(l.probes) == 0 || l.observers > l.probes[0].observers { push_arm(l, stack, node_idx, tn, u, u.arms[arm], v, dest, rule_idx, at, cell, PARTIAL); return }
+		if tn.judged && !(PARTIAL && val_is_open(l, v)) { _ = push_oom(&l.oom, stack, Load_Frame{kind = .Run_Judged, node_idx = node_idx, val = v}) }
 	}
 }
 
 @(private)
-push_arm :: proc(l: ^Loader, stack: ^[dynamic]Load_Frame, node_idx: i32, tn: ^Type_Node, u: ^Union_Info, arm: Union_Arm, v: rules.Value, dest: rawptr, rule_idx: i32, at: u64, cell: bool, tag := i32(0), listed := false, lo := 0, text_lo := i32(-1)) {
-	if tn.judged && !push_oom(&l.oom, stack, Load_Frame{kind = .Run_Judged, node_idx = node_idx, val = v}) { return }
+push_arm :: proc(l: ^Loader, stack: ^[dynamic]Load_Frame, node_idx: i32, tn: ^Type_Node, u: ^Union_Info, arm: Union_Arm, v: rules.Value, dest: rawptr, rule_idx: i32, at: u64, cell: bool, $PARTIAL: bool, tag := i32(0), listed := false, lo := 0, text_lo := i32(-1)) {
+	if tn.judged && !(PARTIAL && val_is_open(l, v)) && !push_oom(&l.oom, stack, Load_Frame{kind = .Run_Judged, node_idx = node_idx, val = v}) { return }
 	// The tag goes first, so that a value the arm fails part way through is freed as that arm's.
 	if u.tag_size > 0 { tv := arm.tag_value; mem.copy(rawptr(uintptr(dest) + u.tag_offset), &tv, u.tag_size) }
 	_ = push_oom(&l.oom, stack, Load_Frame{kind = .Node, node_idx = arm.node, val = v, dest = dest, field_rule_idx = rule_idx, tag = tag, text_lo = text_lo, at = at, flags = cell_flags(cell) + ({.Listed} if listed else {}), lo = lo})
@@ -572,5 +738,5 @@ reads_attributes :: proc(l: ^Loader, node_idx: i32, v: rules.Value) -> bool {
 run_node_judged :: proc(l: ^Loader, tn: ^Type_Node, unique: bool, v: rules.Value) -> bool {
 	if l.judging == nil { return true }
 	j := judged_of(l.judging, tn.type, unique); if j == nil && unique { j = judged_of(l.judging, tn.type, false) }; if j == nil { return true }
-	return run_judged_on_value(j, v, l.policy, l.budget.limit, l.steps[:], l.sink, &l.first, &l.oom, &l.budget.exceeded, l.allocator, l.scratch, l.silent, l.secret_depth > 0)
+	return run_judged_on_value(j, v, l.policy, l.budget.limit, l.steps[:], l.sink, &l.first, &l.oom, &l.budget.exceeded, l.out, l.scratch, l.silent, l.secret_depth > 0)
 }

@@ -2,6 +2,7 @@
 // Handles markup attributes/`#text`/`.Group`, DSV headers/inference, CBOR tags/bytes, >128-field structs, and rollback on error.
 package model
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:encoding/uuid"
 import "core:math"
@@ -181,6 +182,13 @@ check_count_leaf :: proc(plan: ^Type_Plan, rule_idx: i32, n: u64, members: bool,
 	return emit_leaf_fails(leaf, rules.judge_count(n, leaf.min_members if members else leaf.min_items, leaf.max_members if members else leaf.max_items), members, at, steps, sink, first, oom, allocator, scratch, silent, secret)
 }
 
+@(private)
+check_max_count_leaf :: proc(plan: ^Type_Plan, rule_idx: i32, n: u64, members: bool, at: u64, steps: []tape.Step, sink: ^Sink, first: ^Model_Error, oom: ^bool, allocator, scratch: runtime.Allocator, silent: bool, secret := false) -> bool {
+	if rule_idx <= 0 { return true }
+	leaf := &plan.leaves[rule_idx - 1]
+	return emit_leaf_fails(leaf, rules.judge_count(n, 0, leaf.max_members if members else leaf.max_items), members, at, steps, sink, first, oom, allocator, scratch, silent, secret)
+}
+
 // Loader state and cross-format value extractors
 @(private)
 Loader :: struct {
@@ -200,6 +208,18 @@ Loader :: struct {
 	cursors: [dynamic]tape.Children,
 	// Every object of the document holds each key once, as its build refused repeats.
 	keys_once: bool,
+	// Partial-load context (`nil` for full loads): open container spine, trailing dangling key, and root `Fields_Set` capture.
+	partial: ^Partial_Doc_Ctx,
+}
+
+@(private)
+Partial_Doc_Ctx :: struct {
+	open_nodes:          []tape.Node_Index,
+	dangling_key:        string,
+	dangling_key_at:     u64,
+	has_dangling_key:    bool,
+	root_complete:       ^Fields_Set,
+	root_complete_alloc: runtime.Allocator,
 }
 
 // What a union's arm probe saved of the loader to restore when it ends, and whether its last arm failed.
@@ -230,7 +250,7 @@ loader_stopped :: #force_inline proc "contextless" (l: ^Loader) -> bool { return
 @(private)
 loader_fail :: proc(l: ^Loader, kind: Error_Kind, at: u64, operand := "", want := Want{}) -> bool {
 	l.fail_count += 1
-	return record_failure(l.sink, &l.first, &l.oom, l.allocator, kind, at, l.steps[:], operand, want, l.silent, l.secret_depth > 0)
+	return record_failure(l.sink, &l.first, &l.oom, l.out, kind, at, l.steps[:], operand, want, l.silent, l.secret_depth > 0)
 }
 @(private)
 value_offset :: proc "contextless" (v: rules.Value) -> u64 {
@@ -600,8 +620,9 @@ decode_scalar_common :: proc(e: ^Scalar_Env, tn: ^Type_Node, dest: rawptr, rule_
 }
 
 @(private)
-decode_scalar :: proc(l: ^Loader, tn: ^Type_Node, v: rules.Value, dest: rawptr, rule_idx: i32, not_null: bool, at: u64, cell: bool) {
+decode_scalar :: proc(l: ^Loader, tn: ^Type_Node, v: rules.Value, dest: rawptr, rule_idx: i32, not_null: bool, at: u64, cell: bool, $PARTIAL: bool) {
 	vk := rules.value_kind(v)
+	had_first := l.first.kind != .None
 	env := Scalar_Env{plan = l.plan, re_scratch = &l.re_scratch, steps = l.steps[:], sink = l.sink, first = &l.first, oom = &l.oom, fail_count = &l.fail_count, allocator = l.allocator, scratch = l.scratch, silent = l.silent, secret = l.secret_depth > 0, has_val = l.sink != nil && !l.silent}
 	buf: [256]u8 = ---
 	#partial switch tn.kind {
@@ -614,15 +635,22 @@ decode_scalar :: proc(l: ^Loader, tn: ^Type_Node, v: rules.Value, dest: rawptr, 
 				fails: bit_set[rules.Error_Kind; u64]
 				if u64(len(raw)) < leaf.min_length { fails += {.Too_Short} }
 				if u64(len(raw)) > leaf.max_length { fails += {.Too_Long} }
-				if fails != {} { _ = scalar_emit_fails(&env, leaf, fails, at); return }
+				if fails != {} {
+					_ = scalar_emit_fails(&env, leaf, fails, at)
+					if intrinsics.expect(!had_first && l.first.owned && using_scratch_out(l), false) { clone_scratch_first_err(l) }
+					return
+				}
 			}
 			if len(raw) > 0 { cp, cerr := make([]u8, len(raw), l.allocator); if cerr != nil { l.oom = true; return }; copy(cp, raw); (^[]u8)(dest)^ = cp }
 			return
 		}
 	case .Time:
 		if ref, is_ref := v.(rules.Node_Ref); is_ref && ref.doc != nil { env.opt_sec = tape.date_kind(ref.doc, ref.node) != .None }
-	case .Bit_Set: decode_bit_set(l, tn, v, dest, rule_idx, at); return
+	case .Bit_Set: decode_bit_set(l, tn, v, dest, rule_idx, at, PARTIAL); return
 	case .Raw:
+		when PARTIAL {
+			if val_is_open(l, v) { return }
+		}
 		if ref, is_ref := v.(rules.Node_Ref); is_ref && ref.doc != nil && int(ref.node) < len(ref.doc.nodes) {
 			n := ref.doc.nodes[ref.node]; sb, eb := n.lo, n.lo + u64(n.n)
 			if n.kind >= .Array && ref.doc.format != nil && ref.doc.format.close_end != nil { if ce, cok := ref.doc.format.close_end(ref.doc, ref.node); cok { eb = ce } } else if n.kind < .Array && ref.doc.format != nil && ref.doc.format.bounds != nil { head, tail := ref.doc.format.bounds(ref.doc.src, n); sb, eb = n.lo - u64(head), n.lo + u64(n.n) + u64(tail) }
@@ -652,7 +680,9 @@ decode_scalar :: proc(l: ^Loader, tn: ^Type_Node, v: rules.Value, dest: rawptr, 
 		if sok { sk = .String }
 	}
 	defer if owned { delete(text, l.scratch) }
-	_ = decode_scalar_common(&env, tn, dest, rule_idx, not_null, at, sk, text)
+	if intrinsics.expect(!decode_scalar_common(&env, tn, dest, rule_idx, not_null, at, sk, text), false) {
+		if !had_first && l.first.owned && using_scratch_out(l) { clone_scratch_first_err(l) }
+	}
 }
 
 @(private)
@@ -721,10 +751,16 @@ decode_map_key :: proc(l: ^Loader, key_tn: ^Type_Node, text: string, dest: rawpt
 }
 
 @(private)
-decode_bit_set :: proc(l: ^Loader, tn: ^Type_Node, v: rules.Value, dest: rawptr, rule_idx: i32, at: u64) {
+decode_bit_set :: proc(l: ^Loader, tn: ^Type_Node, v: rules.Value, dest: rawptr, rule_idx: i32, at: u64, $PARTIAL: bool) {
 	if rules.value_kind(v) != .Array { _ = loader_fail(l, .Wrong_Kind, at, "", {type = tn.type, text = "array"}); return }
 	elems, ok := extract_array(v, l.scratch); if !ok { l.oom = true; return }
-	if !check_count_leaf(l.plan, rule_idx, u64(len(elems)), false, at, l.steps[:], l.sink, &l.first, &l.oom, l.allocator, l.scratch, l.silent, l.secret_depth > 0) {
+	count_ok: bool
+	when PARTIAL {
+		count_ok = check_max_count_leaf(l.plan, rule_idx, u64(len(elems)), false, at, l.steps[:], l.sink, &l.first, &l.oom, l.out, l.scratch, l.silent, l.secret_depth > 0) if val_is_open(l, v) else check_count_leaf(l.plan, rule_idx, u64(len(elems)), false, at, l.steps[:], l.sink, &l.first, &l.oom, l.out, l.scratch, l.silent, l.secret_depth > 0)
+	} else {
+		count_ok = check_count_leaf(l.plan, rule_idx, u64(len(elems)), false, at, l.steps[:], l.sink, &l.first, &l.oom, l.out, l.scratch, l.silent, l.secret_depth > 0)
+	}
+	if !count_ok {
 		l.fail_count += 1; if loader_stopped(l) { return }
 	}
 	bytes := ([^]u8)(dest)[:tn.size]; buf: [128]u8 = ---

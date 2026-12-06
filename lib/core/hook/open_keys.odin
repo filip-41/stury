@@ -130,6 +130,28 @@ open_keys_finish :: proc "contextless" (k: ^Open_Keys) #no_bounds_check {
 	}
 }
 
+// Non-destructively checks every currently open object in `k` for duplicate keys without popping `k.room`.
+open_keys_check_open :: proc "contextless" (k: ^Open_Keys) #no_bounds_check {
+	if k.refused != nil || k.n < 2 {
+		return
+	}
+	i := 0
+	for i < k.n {
+		d := k.room[i].depth
+		j := i + 1
+		for j < k.n && k.room[j].depth == d {
+			j += 1
+		}
+		if j - i >= 2 {
+			open_keys_check_group(k, k.room[i:j])
+			if k.repeat != NO_REPEAT || k.refused != nil {
+				return
+			}
+		}
+		i = j
+	}
+}
+
 // Records key `t` as a duplicate at the first byte of its spelling, keeping the earliest offset seen.
 open_keys_repeat :: #force_inline proc "contextless" (k: ^Open_Keys, t: tape.Token) {
 	at := t.lo
@@ -199,6 +221,11 @@ open_keys_judge :: #force_no_inline proc "contextless" (k: ^Open_Keys) #no_bound
 	if len(keys) < 2 {
 		return
 	}
+	open_keys_check_group(k, keys)
+}
+
+@(private = "file")
+open_keys_check_group :: #force_inline proc "contextless" (k: ^Open_Keys, keys: []Open_Key) #no_bounds_check {
 	all_plain := true
 	for &e in keys {
 		if !is_plain_key(e.key) {
