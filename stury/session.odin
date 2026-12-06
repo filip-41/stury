@@ -236,7 +236,15 @@ sql_plan_for_framing :: proc "contextless" (prog: ^Sql_Program, framed: bool) ->
 }
 
 sql_is_parallel_pipeline :: proc(prog: ^Sql_Program) -> bool {
-	return sql.is_parallel_algebraic_group(prog) || sql.is_parallel_stream_limit(prog)
+	return sql.is_parallel_algebraic_group(prog) || sql.is_parallel_topk(prog) || sql.is_parallel_stream_limit(prog)
+}
+
+sql_is_parallel_merge_pipeline :: proc(prog: ^Sql_Program) -> bool {
+	return sql.is_parallel_algebraic_group(prog) || sql.is_parallel_topk(prog)
+}
+
+sql_static_select_columns :: proc(prog: ^Sql_Program, alloc: runtime.Allocator) -> ([]string, bool) {
+	return sql.static_select_columns(prog, alloc)
 }
 
 @(private)

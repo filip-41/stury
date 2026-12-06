@@ -9,15 +9,49 @@ import "stury:lib/ops/build"
 // Decodes at most one `RecordBatch` into memory at a time, yielding row `tape.Document`s allocated
 // in `r.block` (reused across batch calls, bounded peak memory).
 
+// Predicate pushdown operators for Arrow `Records` row pre-filtering.
+Col_Op :: enum u8 {
+	Eq,
+	Ne,
+	Lt,
+	Le,
+	Gt,
+	Ge,
+	Is_Null,
+	Is_Not_Null,
+}
+
+Col_Value :: union {
+	i64,
+	u64,
+	f64,
+	bool,
+	string,
+}
+
+Col_Pred :: struct {
+	column: string,
+	op:     Col_Op,
+	value:  Col_Value,
+}
+
+Col_Filter :: struct {
+	preds:       []Col_Pred,
+	filter_rows: bool,
+}
+
 Records :: struct {
 	using records:      tape.Records,
 	spec:               Spec,
 	alloc:              runtime.Allocator,
 	inited:             bool,
+	has_dup_cols:       bool,
 	info:               File_Info,
 	col_offs:           []Col_Offsets,
 	batch_idx:          int,
+	batch_end:          int,         // exclusive upper RecordBatch bound (-1 = all batches)
 	row_in_batch:       int,
+	filter:             ^Col_Filter, // optional borrowed pushdown filter (caller keeps alive)
 	// Currently loaded single RecordBatch state (valid while iterating rows within `loaded_batch`).
 	loaded_batch:       int,
 	cur_backing:        []u8,
@@ -99,14 +133,83 @@ records_release :: proc(base: ^tape.Records) {
 // Opens a streaming row reader over an Arrow IPC File or Stream.
 // Accepts `.Elements`, `.Lines`, or `.Concatenated` framing (with empty `path`).
 records_open :: proc(src: []u8, framing := tape.Framing.Elements, spec := Spec.File, opts := Options{}, path: []tape.Step = nil) -> (r: Records) {
-	r.spec, r.loaded_batch = spec, -1
+	r.spec, r.loaded_batch, r.batch_end = spec, -1, -1
 	if build.records_init_common(&r.records, src, framing, u8(spec), u8(max(Spec)), as(spec), opts, path, {.Elements, .Lines, .Concatenated}, {}, records_release) && len(path) > 0 {
 		r.err, r.at = tape.Bad_Option{"path"}, .Done
 	}
 	return r
 }
 
-@(private = "file")
+// Opens a streaming row reader over RecordBatches `[b_lo, b_hi)` (exclusive) with an optional borrowed `Col_Filter`.
+records_open_range :: proc(
+	src: []u8,
+	b_lo, b_hi: int,
+	filter: ^Col_Filter = nil,
+	framing := tape.Framing.Elements,
+	spec := Spec.File,
+	opts := Options{},
+) -> (r: Records) {
+	r = records_open(src, framing, spec, opts)
+	r.batch_idx = max(b_lo, 0)
+	r.batch_end = b_hi
+	r.filter = filter
+	return r
+}
+
+// Returns the number of RecordBatches in `src` after running the same schema UTF-8 and duplicate-column checks as `records_scan`.
+@(require_results)
+batch_count :: proc(src: []u8, spec := Spec.File, opts := Options{}, allocator := context.allocator) -> (count: int, err: tape.Error) {
+	if u8(spec) > u8(max(Spec)) {
+		return 0, tape.Bad_Option{"spec"}
+	}
+	info, merr := parse_metadata(src, spec, allocator, tape.read_depth(opts), opts.budget)
+	if merr != nil {
+		return 0, merr
+	}
+	defer destroy_file_info(&info)
+	tolerated := false
+	if uerr := check_fields_utf8(info.schema.fields, .Invalid_Utf8 in opts.tolerate, &tolerated); uerr != nil {
+		return 0, uerr
+	}
+	if opts.dups == .Refuse {
+		if dup_at, has_dup := find_duplicate_column(&info.schema); has_dup {
+			return 0, fault_at(dup_at, .Duplicate_Column)
+		}
+	}
+	return len(info.batches), nil
+}
+
+// Counts total rows from Arrow IPC File/Stream metadata after running the same schema UTF-8
+// and duplicate-column checks as `records_scan`.
+@(require_results)
+count_rows :: proc(src: []u8, spec := Spec.File, opts := Options{}, allocator := context.allocator) -> (count: u64, err: tape.Error) {
+	if u8(spec) > u8(max(Spec)) {
+		return 0, tape.Bad_Option{"spec"}
+	}
+	info, merr := parse_metadata(src, spec, allocator, tape.read_depth(opts), opts.budget)
+	if merr != nil {
+		return 0, merr
+	}
+	defer destroy_file_info(&info)
+	tolerated := false
+	if uerr := check_fields_utf8(info.schema.fields, .Invalid_Utf8 in opts.tolerate, &tolerated); uerr != nil {
+		return 0, uerr
+	}
+	if opts.dups == .Refuse {
+		if dup_at, has_dup := find_duplicate_column(&info.schema); has_dup {
+			return 0, fault_at(dup_at, .Duplicate_Column)
+		}
+	}
+	for &b in info.batches {
+		if b.length < 0 || u64(b.length) > max(u64) - count {
+			return 0, fault_at(b.body_offset, .Bad_Batch)
+		}
+		count += u64(b.length)
+	}
+	return count, nil
+}
+
+@(private)
 records_ensure_init :: proc(r: ^Records, allocator: runtime.Allocator) -> bool {
 	if r.at == .Done {
 		return false
@@ -128,15 +231,17 @@ records_ensure_init :: proc(r: ^Records, allocator: runtime.Allocator) -> bool {
 		r.err, r.at = uerr, .Done
 		return false
 	}
-	if r.opts.dups == .Refuse {
-		if dup_at, has_dup := find_duplicate_column(&info.schema); has_dup {
-			destroy_file_info(&info)
-			r.err, r.at = fault_at(dup_at, .Duplicate_Column), .Done
-			return false
-		}
+	dup_at, has_dup := find_duplicate_column(&info.schema)
+	if r.opts.dups == .Refuse && has_dup {
+		destroy_file_info(&info)
+		r.err, r.at = fault_at(dup_at, .Duplicate_Column), .Done
+		return false
 	}
-	if len(info.batches) > 0 {
-		if rerr := reserve(&r.retired_slabs, len(info.batches)); rerr != nil {
+	r.has_dup_cols = has_dup
+	end_b := len(info.batches) if r.batch_end < 0 else clamp(r.batch_end, 0, len(info.batches))
+	start_b := clamp(r.batch_idx, 0, end_b)
+	if end_b > start_b {
+		if rerr := reserve(&r.retired_slabs, end_b - start_b); rerr != nil {
 			destroy_file_info(&info)
 			r.err, r.at = rerr, .Done
 			return false
@@ -150,9 +255,14 @@ records_ensure_init :: proc(r: ^Records, allocator: runtime.Allocator) -> bool {
 	}
 	r.info = info
 	r.col_offs = offs
-	r.batch_idx = 0
+	r.batch_idx = start_b
+	r.batch_end = end_b
 	r.row_in_batch = 0
 	r.inited = true
+	if r.batch_idx >= r.batch_end {
+		r.at = .Done
+		return false
+	}
 	r.at = .Open
 	return true
 }
@@ -234,7 +344,7 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 	zdec: zstd.Decoder
 	defer zstd.decoder_destroy(&zdec)
 
-	for r.batch_idx < len(r.info.batches) {
+	for r.batch_idx < r.batch_end {
 		rb := &r.info.batches[r.batch_idx]
 		for &fld, ci in r.info.schema.fields {
 			co := r.col_offs[ci]
@@ -296,7 +406,7 @@ records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers
 	defer delete(bufs, allocator)
 	bd: Batch_Data
 
-	for filled < limit && r.batch_idx < len(r.info.batches) {
+	for filled < limit && r.batch_idx < r.batch_end {
 		rb := &r.info.batches[r.batch_idx]
 		if r.row_in_batch >= int(rb.length) {
 			r.batch_idx += 1
@@ -379,7 +489,7 @@ records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers
 		r.index += 1
 	}
 
-	if r.batch_idx >= len(r.info.batches) {
+	if r.batch_idx >= r.batch_end {
 		r.at = .Done
 	}
 	return filled
@@ -427,11 +537,38 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 		}
 	}
 
-	for r.batch_idx < len(r.info.batches) && r.row_in_batch >= int(r.info.batches[r.batch_idx].length) {
+	pred_buf: [MAX_PUSHED_PREDS]Resolved_Col_Pred = ---
+	n_preds := 0
+	filter_rows := false
+	if r.filter != nil && len(r.filter.preds) > 0 {
+		always_false: bool
+		n_preds, always_false = resolve_col_preds(&r.info.schema, r.filter, r.has_dup_cols, pred_buf[:])
+		if always_false {
+			r.batch_idx = r.batch_end
+			r.at = .Done
+			return 0
+		}
+		filter_rows = n_preds > 0 && r.filter.filter_rows
+	}
+	active_preds := pred_buf[:n_preds]
+	if filter_rows && !all_cols && len(keep_cols) > 0 {
+		for rp in active_preds {
+			keep_cols[rp.col_idx] = true
+		}
+		all_kept := true
+		for k in keep_cols {
+			if !k { all_kept = false; break }
+		}
+		if all_kept {
+			all_cols = true
+		}
+	}
+
+	for r.batch_idx < r.batch_end && r.row_in_batch >= int(r.info.batches[r.batch_idx].length) {
 		r.batch_idx += 1
 		r.row_in_batch = 0
 	}
-	if r.batch_idx < len(r.info.batches) && r.loaded_batch == r.batch_idx && !keep_cols_covered(r.cur_keep_cols, keep_cols, all_cols) {
+	if r.batch_idx < r.batch_end && r.loaded_batch == r.batch_idx && !keep_cols_covered(r.cur_keep_cols, keep_cols, all_cols) {
 		if !records_load_batch(r, r.batch_idx, false, keep_cols, all_cols) {
 			return 0
 		}
@@ -442,13 +579,13 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 	max_nodes := u64(r.opts.budget.nodes) if r.opts.budget.nodes != 0 else u64(tape.NO_NODE) - 1
 
 	if !r.info.schema.has_nested && demand != nil && !demand.deep && !demand.limited && !demand.facts && dups != .All && r.opts.budget.steps == 0 && is_fast_row_demand(demand) {
-		return records_scan_fast_flat(r, f, demand, out[:limit], docs[:limit], keep_cols, all_cols, dups, lax_utf8, max_nodes, balloc)
+		return records_scan_fast_flat(r, f, demand, out[:limit], docs[:limit], keep_cols, all_cols, dups, lax_utf8, max_nodes, balloc, active_preds, filter_rows)
 	}
 
 	max_depth := tape.read_depth(r.opts)
 	filled := 0
 
-	for filled < limit && r.batch_idx < len(r.info.batches) {
+	for filled < limit && r.batch_idx < r.batch_end {
 		rb := &r.info.batches[r.batch_idx]
 		if r.row_in_batch >= int(rb.length) {
 			r.batch_idx += 1
@@ -459,6 +596,29 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 		if r.loaded_batch != r.batch_idx {
 			if !records_load_batch(r, r.batch_idx, filled > 0, keep_cols, all_cols) {
 				return filled
+			}
+		}
+
+		if filter_rows {
+			matched := true
+			bd := &r.cur_bdata[0]
+			for rp in active_preds {
+				ci := rp.col_idx
+				fld := &r.info.schema.fields[ci]
+				cell, _, cerr := scalar_node_for_cell(r.cur_backing, fld, bd, r.col_offs[ci].node_lo, r.col_offs[ci].buf_lo, r.row_in_batch, lax_utf8)
+				if cerr != nil {
+					r.err, r.at = cerr, .Done
+					return filled
+				}
+				if !arrow_cell_matches_pred(r.cur_backing, cell, rp.pred) {
+					matched = false
+					break
+				}
+			}
+			if !matched {
+				r.row_in_batch += 1
+				r.index += 1
+				continue
 			}
 		}
 
@@ -490,7 +650,7 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 		r.index += 1
 	}
 
-	if r.batch_idx >= len(r.info.batches) {
+	if r.batch_idx >= r.batch_end {
 		r.at = .Done
 	}
 	return filled

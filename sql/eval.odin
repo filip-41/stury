@@ -1,5 +1,6 @@
 package sql
 
+import "base:runtime"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
@@ -106,10 +107,13 @@ Run :: struct {
 	emitted_count:           i64,
 	total_emitted:           u64,
 	// Bounded top-K max-heap for `ORDER BY ... LIMIT K [OFFSET M]` (no DISTINCT)
-	topk_cap:                int,
-	topk_defer_select:       bool,
-	topk_order_safe:         bool,
-	order_seq:               int,
+	topk_cap:              int,
+	topk_defer_select:     bool,
+	topk_order_safe:       bool,
+	topk_flat_paths_only:  bool,
+	topk_verified_partial: ^tape.Partial,
+	topk_verified_format:  ^tape.Format,
+	order_seq:             int,
 	// Streaming GROUP BY / aggregates
 	use_groups:              bool,
 	groups:                  Group_Table,
@@ -187,6 +191,134 @@ is_parallel_algebraic_group :: proc(prog: ^Program) -> bool {
 		}
 	}
 	return true
+}
+
+// True when `prog` is a non-deferred bounded `ORDER BY ... LIMIT K [OFFSET M]` query (no aggregates,
+// no GROUP BY, no DISTINCT) whose workers can maintain local top-K max-heaps and merge deterministically in order.
+is_parallel_topk :: proc(prog: ^Program) -> bool {
+	if prog == nil || prog.stmt == nil || prog.exec_mode != .Pipeline || prog.uses_facts {
+		return false
+	}
+	if stmt_is_deferred(prog) {
+		return false
+	}
+	s := prog.stmt
+	if s.has_aggregates || len(s.group_by) > 0 || s.having != nil || s.is_distinct {
+		return false
+	}
+	if len(s.order_by) == 0 || !s.has_limit || s.limit <= 0 {
+		return false
+	}
+	off := s.offset if s.has_offset else 0
+	return off >= 0 && s.limit <= MAX_TOPK_HEAP && off <= MAX_TOPK_HEAP - s.limit
+}
+
+// Returns the fixed output column names when `prog` is a streaming multi-column SELECT whose items are
+// all explicit expressions with unique aliases (no `*` or `t.*`), allowing lock-free parallel CSV/TSV formatting.
+static_select_columns :: proc(prog: ^Program, alloc: runtime.Allocator) -> (cols: []string, ok: bool) {
+	if prog == nil || prog.stmt == nil || prog.exec_mode == .Pipeline {
+		return nil, false
+	}
+	s := prog.stmt
+	if len(s.items) < 2 || !s.select_aliases_unique {
+		return nil, false
+	}
+	out, aerr := make([]string, len(s.items), alloc)
+	if aerr != nil {
+		return nil, false
+	}
+	for item, i in s.items {
+		out[i] = item.alias
+	}
+	return out, true
+}
+
+// True when `prog` is an ungrouped, unfiltered `SELECT COUNT(*) ... FROM input` query that reads no row fields
+// and can be answered directly from columnar row-count metadata.
+is_metadata_count_star :: proc(prog: ^Program) -> bool {
+	if prog == nil || prog.stmt == nil || prog.exec_mode != .Pipeline || prog.uses_facts {
+		return false
+	}
+	if stmt_is_deferred(prog) || prog.plan.main.mode != .None {
+		return false
+	}
+	s := prog.stmt
+	if s.where_expr != nil || len(s.group_by) > 0 || s.having != nil || len(s.joins) > 0 {
+		return false
+	}
+	if s.from.source != .Main || len(s.from.path) > 0 || !s.has_aggregates || len(s.aggregates) == 0 {
+		return false
+	}
+	for spec in s.aggregates {
+		if spec.kind != .Count_Star || spec.is_distinct {
+			return false
+		}
+	}
+	return true
+}
+
+// Feeds `n` empty rows directly into an ungrouped `COUNT(*)` `Group_Table` without materializing row documents.
+run_feed_count_star :: proc(run: ^Run, n: u64) -> Run_End {
+	if run == nil || run.h == nil || run.prog == nil || run.prog.stmt == nil || !run.use_groups {
+		return .Failed
+	}
+	if n == 0 {
+		return .Done
+	}
+	if n > u64(max(i64)) {
+		run.err_msg = "integer overflow in COUNT(*)"
+		return .Failed
+	}
+	s := run.prog.stmt
+	gt := &run.groups
+	alloc := query.heap_allocator(run.h)
+	if len(gt.entries) == 0 {
+		aggs, aerr := make([]Agg_Acc, len(s.aggregates), alloc)
+		if aerr != nil {
+			run.err_msg = "memory budget exceeded"
+			return .Exceeded
+		}
+		for spec, ai in s.aggregates {
+			aggs[ai] = {spec = spec}
+		}
+		if _, perr := append(&gt.entries, Group_Entry{hash = 0x9e3779b97f4a7c15, aggs = aggs}); perr != nil {
+			delete(aggs, alloc)
+			run.err_msg = "memory budget exceeded"
+			return .Exceeded
+		}
+		if len(gt.buckets) == 0 {
+			if group_table_rehash(gt, 8) != .Ok {
+				run.err_msg = "memory budget exceeded"
+				return .Exceeded
+			}
+		} else {
+			mask := len(gt.buckets) - 1
+			at := int(gt.entries[0].hash) & mask
+			for gt.buckets[at] != 0 {
+				at = (at + 1) & mask
+			}
+			gt.buckets[at] = 1
+		}
+	}
+	entry := &gt.entries[0]
+	for &acc in entry.aggs {
+		if acc.spec.kind == .Count_Star {
+			if acc.count > max(i64) - i64(n) {
+				run.err_msg = "integer overflow in COUNT(*)"
+				return .Failed
+			}
+			acc.count += i64(n)
+		}
+	}
+	return .Done
+}
+
+// Merges worker `src`'s local top-K max-heap into `dst` in deterministic chunk order.
+run_merge_topk :: proc(dst, src: ^Run) -> Run_End {
+	if dst == nil || src == nil || dst.topk_cap <= 0 || src.topk_cap <= 0 {
+		return .Failed
+	}
+	return topk_merge_into(dst, src)
 }
 
 @(private)
@@ -297,15 +429,28 @@ run_merge_groups :: proc(dst, src: ^Run) -> Run_End {
 	return end
 }
 
-// Clears accumulated `Group_Table` and transient counters on `run` so a pooled worker can be reused.
+// Clears accumulated `Group_Table`, top-K heap, and transient counters on `run` so a pooled worker can be reused.
 run_reset_groups :: proc(run: ^Run) {
 	if run == nil || run.h == nil {
 		return
 	}
+	h := run.h
+	alloc := query.heap_allocator(h)
 	if run.use_groups {
 		group_table_destroy(&run.groups)
-		group_table_init(&run.groups, run.h)
+		group_table_init(&run.groups, h)
 	}
+	for &orow in run.out_rows {
+		query.release(h, orow.val)
+		for k in orow.keys {
+			query.release(h, k)
+		}
+		delete(orow.keys, alloc)
+	}
+	clear(&run.out_rows)
+	run.order_seq = 0
+	run.topk_verified_partial = nil
+	run.topk_verified_format = nil
 	run.finished = false
 	run.limit_reached = false
 	run.seen_matched = 0

@@ -31,6 +31,13 @@ Direct_Tab_Sink :: struct {
 }
 
 @(private)
+Static_Tab_Sink :: struct {
+	osink:          ^Out_Stream,
+	header:         []u8,
+	header_emitted: bool,
+}
+
+@(private)
 Quarantine_Bad_Ctx :: struct {
 	qw:          ^Quarantine_Writer,
 	osink:       ^Out_Stream,
@@ -98,6 +105,11 @@ Shared_Query_State :: struct {
 	direct_tab:        Direct_Tab_Sink,
 	direct_tab_bytes:  u64,
 	direct_tab_active: bool,
+	static_tab_cols:   []string,
+	static_tab_header: []u8,
+	static_tab_delim:  u8,
+	static_tab_sink:   Static_Tab_Sink,
+	static_tab_active: bool,
 	stderr_w:          io.Writer,
 	stderr_lock:       sync.Mutex,
 	deferred_errs:     [dynamic]Deferred_Err,
@@ -382,6 +394,39 @@ shared_query_init_sql :: proc(o: ^Options, cfg: ^Render_Config, prog: ^stury.Sql
 		hooks             = cli_session_hooks(sh),
 	}, alloc)
 	zone_cache_init(&sh.zones, sh.locked_alloc)
+	if cfg.to_tabular && can_direct_tabular(o, cfg, cfg.to_spec) {
+		if cols, cok := stury.sql_static_select_columns(prog, alloc); cok {
+			delim := u8('\t')
+			if te, tok := engine.entry_of_spec(cfg.to_spec); tok && te.id == .Csv {
+				delim = ','
+			}
+			sh.static_tab_cols = cols
+			sh.static_tab_delim = delim
+			if !o.dsv_out.no_header {
+				hbuf := make([dynamic]u8, 0, 64, alloc)
+				hok := true
+				for cname, ci in cols {
+					if ci > 0 {
+						if _, aerr := append(&hbuf, delim); aerr != nil { hok = false; break }
+					}
+					if cerr := engine.append_dsv_cell_text(&hbuf, cname, delim, is_hdr = true, at_start = ci == 0); cerr != nil {
+						hok = false
+						break
+					}
+				}
+				if hok {
+					if _, aerr := append(&hbuf, '\n'); aerr != nil { hok = false }
+				}
+				if hok {
+					sh.static_tab_header = hbuf[:]
+				} else {
+					delete(hbuf)
+					delete(sh.static_tab_cols, alloc)
+					sh.static_tab_cols = nil
+				}
+			}
+		}
+	}
 	return sh, ""
 }
 
@@ -511,6 +556,8 @@ shared_query_destroy :: proc(sh: ^Shared_Query_State) {
 	locked_allocator_destroy(&sh.budget_guard)
 	for &av in sh.aux_views { input_view_release(&av) }
 	delete(sh.aux_views, a)
+	delete(sh.static_tab_cols, a)
+	delete(sh.static_tab_header, a)
 	destroy_cli_preloaded(sh, a)
 	free(sh, a)
 }

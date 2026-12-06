@@ -3,6 +3,8 @@ package parquet_tests
 import "base:intrinsics"
 import "base:runtime"
 import "core:bytes"
+import "core:fmt"
+import "core:strings"
 import "core:testing"
 import "stury:json"
 import "stury:lib/core/tape"
@@ -604,4 +606,85 @@ test_oom_nil_allocator_safety :: proc(t: ^testing.T) {
 
 	_, _, woerr := parquet.write(&jdoc, .Parquet, {}, {}, nil_alloc)
 	testing.expect(t, woerr != nil, "write OOM")
+}
+
+// Verifies `count_rows`, `row_group_count`, `records_open_range` (with stats + row pre-filter and type-mismatch safety),
+// and `records_next_flat_rg` across multi-RowGroup Parquet files.
+@(test)
+test_range_filter_count_and_flat_rg :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	strings.write_byte(&sb, '[')
+	for i in 0 ..< 60 {
+		if i > 0 { strings.write_byte(&sb, ',') }
+		fmt.sbprintf(&sb, `{{"id":%d,"tag":"t%02d"}}`, i, i)
+	}
+	strings.write_byte(&sb, ']')
+	jdoc, jerr := json.build(transmute([]u8)strings.to_string(sb))
+	testing.expect_value(t, jerr, nil)
+	defer json.destroy(&jdoc)
+
+	pq, _, werr := parquet.write(&jdoc, .Parquet, {}, {row_group_rows = 20})
+	testing.expect_value(t, werr, nil)
+	defer delete(pq)
+
+	cnt, cerr := parquet.count_rows(pq)
+	testing.expect_value(t, cerr, nil)
+	testing.expect_value(t, cnt, u64(60))
+
+	n_rgs, rgerr := parquet.row_group_count(pq)
+	testing.expect_value(t, rgerr, nil)
+	testing.expect_value(t, n_rgs, 3)
+
+	// Range [1, 3) with predicate `id >= 45` prunes RG 1 via stats and returns only rows 45..59 (15 rows).
+	preds := [1]parquet.Stat_Pred{{column = "id", op = .Ge, value = i64(45)}}
+	flt := parquet.Stat_Filter{preds = preds[:], filter_rows = true}
+	dem, derr := tape.demand_of({{tape.Name("id")}, {tape.Name("tag")}})
+	testing.expect_value(t, derr, nil)
+	defer tape.destroy(&dem)
+
+	r := parquet.records_open_range(pq, 1, 3, &flt)
+	defer tape.destroy_records(&r)
+	out: [32]tape.Record
+	docs: [32]tape.Document
+	got := 0
+	for {
+		n := parquet.records_scan(&r, &dem, out[:], docs[:])
+		if n == 0 { break }
+		got += n
+	}
+	testing.expect_value(t, r.err, nil)
+	testing.expect_value(t, got, 15)
+
+	// Soundness: type-mismatched predicate (`tag > 10`) on a UTF-8 column must be ignored conservatively (returns all 60 rows).
+	mis_preds := [1]parquet.Stat_Pred{{column = "tag", op = .Gt, value = i64(10)}}
+	mis_flt := parquet.Stat_Filter{preds = mis_preds[:], filter_rows = true}
+	r2 := parquet.records_open_range(pq, 0, 3, &mis_flt)
+	defer tape.destroy_records(&r2)
+	got2 := 0
+	for {
+		n := parquet.records_scan(&r2, &dem, out[:], docs[:])
+		if n == 0 { break }
+		got2 += n
+	}
+	testing.expect_value(t, r2.err, nil)
+	testing.expect_value(t, got2, 60)
+
+	// Flat RG direct column view yields 3 RGs × 20 rows = 60 rows total.
+	r3 := parquet.records_open_range(pq, 0, 3)
+	defer tape.destroy_records(&r3)
+	col_names := [2]string{"id", "missing_col"}
+	out_cols: [2][]tape.Node
+	total_flat := 0
+	for {
+		view, has_rg, supported := parquet.records_next_flat_rg(&r3, col_names[:], out_cols[:])
+		testing.expect(t, supported)
+		if !has_rg { break }
+		testing.expect_value(t, len(view.cols[0]), view.num_rows)
+		testing.expect(t, view.cols[1] == nil)
+		total_flat += view.num_rows
+	}
+	testing.expect_value(t, r3.err, nil)
+	testing.expect_value(t, total_flat, 60)
 }

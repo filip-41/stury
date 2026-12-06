@@ -1,6 +1,7 @@
 package arrow
 
 import "base:runtime"
+import "core:math"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 
@@ -343,9 +344,11 @@ records_scan_fast_flat :: proc(
 	lax_utf8: bool,
 	max_nodes: u64,
 	balloc: runtime.Allocator,
+	active_preds: []Resolved_Col_Pred = nil,
+	filter_rows := false,
 ) -> int {
 	limit := len(out)
-	if r.batch_idx >= len(r.info.batches) {
+	if r.batch_idx >= r.batch_end {
 		r.at = .Done
 		return 0
 	}
@@ -491,7 +494,7 @@ records_scan_fast_flat :: proc(
 	hdr_node := tape.Node{n = u32(row_stride), kind = .Object, role = .Value, spelling = row_sp}
 
 	filled := 0
-	#no_bounds_check for filled < limit && r.batch_idx < len(r.info.batches) {
+	#no_bounds_check for filled < limit && r.batch_idx < r.batch_end {
 		rb := &r.info.batches[r.batch_idx]
 		if r.row_in_batch >= int(rb.length) {
 			r.batch_idx += 1
@@ -504,6 +507,104 @@ records_scan_fast_flat :: proc(
 			}
 		}
 
+		backing := r.cur_backing
+		bd := &r.cur_bdata[0]
+		root_close := u64(len(backing))
+		rec_span := tape.Record{lo = rb.body_offset, hi = rb.body_offset + rb.body_length}
+
+		if filter_rows {
+			want := min(limit - filled, 256)
+			match_rows: [256]int = ---
+			pred_nodes: [256]tape.Node = ---
+			m_cnt := 0
+			r_cur := r.row_in_batch
+			rb_len := int(rb.length)
+			p0 := active_preds[0]
+			f0 := &r.info.schema.fields[p0.col_idx]
+			c0 := r.col_offs[p0.col_idx]
+			for r_cur < rb_len && m_cnt < want {
+				scan_n := min(256, rb_len - r_cur)
+				if _, serr := fill_flat_column(backing, f0, bd, c0.node_lo, c0.buf_lo, r_cur, r_cur + scan_n, &pred_nodes[0], 1, lax_utf8); serr != nil {
+					r.err, r.at = serr, .Done
+					return filled
+				}
+				k := 0
+				for k < scan_n && m_cnt < want {
+					if arrow_cell_matches_pred(backing, pred_nodes[k], p0.pred) {
+						ok_rest := true
+						for rp in active_preds[1:] {
+							fld := &r.info.schema.fields[rp.col_idx]
+							co := r.col_offs[rp.col_idx]
+							cell, _, cerr := scalar_node_for_cell(backing, fld, bd, co.node_lo, co.buf_lo, r_cur + k, lax_utf8)
+							if cerr != nil {
+								r.err, r.at = cerr, .Done
+								return filled
+							}
+							if !arrow_cell_matches_pred(backing, cell, rp.pred) {
+								ok_rest = false
+								break
+							}
+						}
+						if ok_rest {
+							match_rows[m_cnt] = r_cur + k
+							m_cnt += 1
+						}
+					}
+					k += 1
+				}
+				r_cur += k
+			}
+			scanned := r_cur - r.row_in_batch
+			r.row_in_batch = r_cur
+			r.index += u64(scanned)
+			if m_cnt == 0 {
+				continue
+			}
+			nodes_raw, nerr := tape.alloc_exact(m_cnt * row_stride * size_of(tape.Node), align_of(tape.Node), balloc)
+			if nerr != nil {
+				r.err, r.at = nerr, .Done
+				return filled
+			}
+			chunk_nodes := ([^]tape.Node)(raw_data(nodes_raw))[:m_cnt * row_stride]
+			for k in 0 ..< m_cnt {
+				mrow := match_rows[k]
+				off := k * row_stride
+				rn := chunk_nodes[off : off + row_stride]
+				rn[0] = hdr_node
+				row_tol := r.schema_tolerated
+				w := 1
+				for pk in picks {
+					if pk.col_idx < 0 { continue }
+					ci := pk.col_idx
+					fld := &r.info.schema.fields[ci]
+					klo, kn := field_name_span(fld, r.cur_names, r.col_offs[ci].node_lo)
+					rn[w] = {lo = klo, n = kn, kind = .String, role = .Key, spelling = field_key_spelling(fld)}
+					n, tol, serr := scalar_node_for_cell(backing, fld, bd, r.col_offs[ci].node_lo, r.col_offs[ci].buf_lo, mrow, lax_utf8)
+					if serr != nil {
+						r.err, r.at = serr, .Done
+						return filled
+					}
+					row_tol ||= tol
+					rn[w + 1] = n
+					w += 2
+				}
+				flags := tape.Doc_Flags{.Tolerated} if row_tol else tape.Doc_Flags{}
+				docs[filled + k] = {
+					src        = backing,
+					nodes      = rn,
+					format     = f,
+					partial    = partial,
+					flags      = flags,
+					counts     = shared_counts,
+					root_close = root_close,
+					allocator  = balloc,
+				}
+				out[filled + k] = rec_span
+			}
+			filled += m_cnt
+			continue
+		}
+
 		r_lo := r.row_in_batch
 		chunk_n := min(limit - filled, int(rb.length) - r_lo)
 		r_hi := r_lo + chunk_n
@@ -514,10 +615,6 @@ records_scan_fast_flat :: proc(
 			return filled
 		}
 		chunk_nodes := ([^]tape.Node)(raw_data(nodes_raw))[:chunk_n * row_stride]
-		backing := r.cur_backing
-		bd := &r.cur_bdata[0]
-		root_close := u64(len(backing))
-		rec_span := tape.Record{lo = rb.body_offset, hi = rb.body_offset + rb.body_length}
 
 		if !lax_utf8 {
 			p_hdr := raw_data(chunk_nodes)
@@ -602,8 +699,272 @@ records_scan_fast_flat :: proc(
 		}
 	}
 
-	if r.batch_idx >= len(r.info.batches) {
+	if r.batch_idx >= r.batch_end {
 		r.at = .Done
 	}
 	return filled
+}
+
+@(private)
+MAX_PUSHED_PREDS :: 16
+
+@(private)
+Resolved_Col_Pred :: struct {
+	col_idx: int,
+	pred:    Col_Pred,
+}
+
+@(private = "file", require_results)
+pred_matches_field :: proc "contextless" (fld: ^Field, pred: Col_Pred) -> bool {
+	if pred.op == .Is_Null || pred.op == .Is_Not_Null {
+		return true
+	}
+	#partial switch fld.kind {
+	case .Int:
+		#partial switch v in pred.value {
+		case i64, u64: return true
+		case f64:
+			if math.is_nan(v) { return false }
+			return fld.bit_width < 64 || math.abs(v) < 9_007_199_254_740_992.0
+		}
+	case .Floating_Point:
+		#partial switch v in pred.value {
+		case i64, u64: return true
+		case f64:      return !math.is_nan(v)
+		}
+	case .Bool:
+		_, ok := pred.value.(bool)
+		return ok
+	case .Utf8, .Large_Utf8:
+		_, ok := pred.value.(string)
+		return ok
+	}
+	return false
+}
+
+@(private, require_results)
+resolve_col_preds :: proc "contextless" (
+	schema: ^Schema,
+	filter: ^Col_Filter,
+	has_dup_cols: bool,
+	out: []Resolved_Col_Pred,
+) -> (n: int, always_false: bool) {
+	if filter == nil || len(filter.preds) == 0 || has_dup_cols {
+		return 0, false
+	}
+	for pred in filter.preds {
+		found_ci := -1
+		for &fld, ci in schema.fields {
+			if field_name_equals(&fld, pred.column) {
+				found_ci = ci
+				break
+			}
+		}
+		if found_ci < 0 {
+			if pred.op != .Is_Null {
+				return 0, true
+			}
+			continue
+		}
+		if !pred_matches_field(&schema.fields[found_ci], pred) {
+			continue
+		}
+		if n < len(out) {
+			out[n] = {col_idx = found_ci, pred = pred}
+			n += 1
+		}
+	}
+	return n, false
+}
+
+@(private = "file", require_results)
+arrow_cmp_ord :: #force_inline proc "contextless" (a, b: $T, op: Col_Op) -> bool {
+	#partial switch op {
+	case .Eq: return a == b
+	case .Ne: return a != b
+	case .Lt: return a < b
+	case .Le: return a <= b
+	case .Gt: return a > b
+	case .Ge: return a >= b
+	}
+	return false
+}
+
+@(private, require_results)
+arrow_cell_matches_pred :: proc "contextless" (backing: []u8, cell: tape.Node, pred: Col_Pred) -> bool #no_bounds_check {
+	if pred.op == .Is_Null { return cell.kind == .Null }
+	if pred.op == .Is_Not_Null { return cell.kind != .Null }
+	if cell.kind == .Null { return false }
+
+	#partial switch cell.kind {
+	case .True, .False:
+		bv, ok := pred.value.(bool)
+		if !ok { return false }
+		a := cell.kind == .True
+		#partial switch pred.op {
+		case .Eq: return a == bv
+		case .Ne: return a != bv
+		case .Lt: return !a && bv
+		case .Le: return !a || bv
+		case .Gt: return a && !bv
+		case .Ge: return a || !bv
+		}
+	case .Number:
+		num := number_value(backing, cell)
+		switch num.kind {
+		case .Int:
+			ai := i64(num.bits)
+			#partial switch pv in pred.value {
+			case i64: return arrow_cmp_ord(ai, pv, pred.op)
+			case u64:
+				if ai < 0 { return pred.op == .Ne || pred.op == .Lt || pred.op == .Le }
+				return arrow_cmp_ord(u64(ai), pv, pred.op)
+			case f64: return arrow_cmp_ord(f64(ai), pv, pred.op)
+			}
+		case .Uint:
+			au := num.bits
+			#partial switch pv in pred.value {
+			case u64: return arrow_cmp_ord(au, pv, pred.op)
+			case i64:
+				if pv < 0 { return pred.op == .Ne || pred.op == .Gt || pred.op == .Ge }
+				return arrow_cmp_ord(au, u64(pv), pred.op)
+			case f64: return arrow_cmp_ord(f64(au), pv, pred.op)
+			}
+		case .Float:
+			af := transmute(f64)num.bits
+			pf: f64
+			#partial switch pv in pred.value {
+			case f64: pf = pv
+			case i64: pf = f64(pv)
+			case u64: pf = f64(pv)
+			case:     return false
+			}
+			return arrow_cmp_ord(af, pf, pred.op)
+		case .Wide:
+			return false
+		}
+	case .String, .Bytes:
+		sv, ok := pred.value.(string)
+		if !ok { return false }
+		if cell.spelling & tape.SPELLING_LAX != 0 && (pred.op == .Eq || pred.op == .Ne) {
+			ptok := tape.Token{lo = 0, n = u32(len(sv)), kind = .String}
+			eq := same_text(backing, cell, transmute([]u8)sv, ptok)
+			return eq if pred.op == .Eq else !eq
+		}
+		return arrow_cmp_ord(string(backing[cell.lo:][:cell.n]), sv, pred.op)
+	}
+	return false
+}
+
+// Column-major flat batch chunk view borrowed from `Records` until the next call or `tape.destroy_records`.
+Flat_Batch_Chunk :: struct {
+	backing:   []u8,
+	cols:      [][]tape.Node, // one slice per requested `col_names` entry (`nil` when absent)
+	num_rows:  int,
+	tolerated: bool,
+	format:    ^tape.Format,
+}
+
+// Advances `r` by up to `max_rows` rows in flat column-major form, decoding only `col_names` into caller-owned `col_bufs`.
+// Returns `supported = false` when the schema is nested, has duplicate columns, uses a step budget, or tolerates invalid UTF-8.
+@(require_results)
+records_next_flat_chunk :: proc(
+	r: ^Records,
+	col_names: []string,
+	col_bufs: [][]tape.Node,
+	out_cols: [][]tape.Node,
+	max_rows: int,
+	allocator := context.allocator,
+) -> (chunk: Flat_Batch_Chunk, has_chunk: bool, supported: bool) {
+	if !records_ensure_init(r, allocator) {
+		return {}, false, true
+	}
+	if r.info.schema.has_nested || r.has_dup_cols || r.opts.budget.steps != 0 || .Invalid_Utf8 in r.opts.tolerate {
+		return {}, false, false
+	}
+	if len(col_bufs) < len(col_names) || len(out_cols) < len(col_names) || max_rows <= 0 {
+		return {}, false, false
+	}
+	ncols := len(r.info.schema.fields)
+	if ncols > 0 {
+		if len(r.demand_keep_buf) < ncols {
+			if rerr := resize(&r.demand_keep_buf, ncols); rerr != nil {
+				r.err, r.at = rerr, .Done
+				return {}, false, true
+			}
+		}
+	}
+	keep_cols := r.demand_keep_buf[:ncols]
+	if ncols > 0 {
+		runtime.mem_zero(raw_data(keep_cols), ncols * size_of(bool))
+	}
+	all_cols := ncols == 0
+	for name in col_names {
+		for &fld, ci in r.info.schema.fields {
+			if field_name_equals(&fld, name) {
+				keep_cols[ci] = true
+				break
+			}
+		}
+	}
+	if !all_cols {
+		all_kept := true
+		for k in keep_cols {
+			if !k { all_kept = false; break }
+		}
+		all_cols = all_kept
+	}
+
+	for r.batch_idx < r.batch_end {
+		rb := &r.info.batches[r.batch_idx]
+		if r.row_in_batch >= int(rb.length) {
+			r.batch_idx += 1
+			r.row_in_batch = 0
+			continue
+		}
+		if r.loaded_batch != r.batch_idx {
+			if !records_load_batch(r, r.batch_idx, false, keep_cols, all_cols) {
+				return {}, false, true
+			}
+		}
+		r_lo := r.row_in_batch
+		take := min(max_rows, int(rb.length) - r_lo)
+		r_hi := r_lo + take
+		backing := r.cur_backing
+		bd := &r.cur_bdata[0]
+		for name, i in col_names {
+			out_cols[i] = nil
+			for &fld, ci in r.info.schema.fields {
+				if field_name_equals(&fld, name) {
+					if len(col_bufs[i]) < take {
+						return {}, false, false
+					}
+					if _, serr := fill_flat_column(backing, &fld, bd, r.col_offs[ci].node_lo, r.col_offs[ci].buf_lo, r_lo, r_hi, raw_data(col_bufs[i]), 1, false); serr != nil {
+						r.err, r.at = serr, .Done
+						return {}, false, true
+					}
+					out_cols[i] = col_bufs[i][:take]
+					break
+				}
+			}
+		}
+		r.row_in_batch = r_hi
+		r.index += u64(take)
+		if r.row_in_batch >= int(rb.length) {
+			r.batch_idx += 1
+			r.row_in_batch = 0
+			if r.batch_idx >= r.batch_end {
+				r.at = .Done
+			}
+		}
+		return {
+			backing   = backing,
+			cols      = out_cols[:len(col_names)],
+			num_rows  = take,
+			tolerated = r.schema_tolerated,
+			format    = &FORMATS[r.spec],
+		}, true, true
+	}
+	r.at = .Done
+	return {}, false, true
 }

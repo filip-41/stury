@@ -9,6 +9,7 @@ import "stury:lib/query"
 
 SPINE_PARALLEL_FROM :: tape.PARALLEL_FROM
 RECORDS_PARALLEL_FROM :: tape.PARALLEL_RECORDS_FROM
+COLUMNAR_PARALLEL_FROM :: 32 * 1024
 
 Route_Kind :: enum u8 {
 	Whole,
@@ -221,10 +222,13 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 		if can_use_projection_direct(plan, entry, opts) && !(.Clark_Namespaces in entry.caps && xml_demand_has_clark(main)) {
 			d.kind = .Projection_Direct
 			d.active_hint = .Projection_Direct
-			d.parallel = ((framing == .Lines && .Parallel_Lines in entry.caps) || (framing == .Seq && .Parallel_Seq in entry.caps)) &&
-				has_runner &&
-				!opts.serial_eval_ctx &&
+			par_delim := ((framing == .Lines && .Parallel_Lines in entry.caps) || (framing == .Seq && .Parallel_Seq in entry.caps)) &&
 				(opts.input_bytes == 0 || opts.input_bytes >= RECORDS_PARALLEL_FROM)
+			par_elem := framing == .Elements && .Parallel_Elements in entry.caps &&
+				(opts.input_bytes == 0 || opts.input_bytes >= COLUMNAR_PARALLEL_FROM)
+			d.parallel = (par_delim || par_elem) &&
+				has_runner &&
+				!opts.serial_eval_ctx
 			if d.parallel {
 				d.whys += {.Parallel_Worker_Pool}
 			}
@@ -261,10 +265,12 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 			return d
 		}
 		d.whys += {.Records_Framing}
-		records_eligible := ((framing == .Lines && .Parallel_Lines in entry.caps) || (framing == .Seq && .Parallel_Seq in entry.caps)) &&
+		is_elem_par := framing == .Elements && .Parallel_Elements in entry.caps
+		min_par_bytes := COLUMNAR_PARALLEL_FROM if is_elem_par else RECORDS_PARALLEL_FROM
+		records_eligible := (((framing == .Lines && .Parallel_Lines in entry.caps) || (framing == .Seq && .Parallel_Seq in entry.caps)) || is_elem_par) &&
 			has_runner &&
 			!serial_blocked &&
-			(opts.input_bytes == 0 || opts.input_bytes >= RECORDS_PARALLEL_FROM)
+			(opts.input_bytes == 0 || opts.input_bytes >= min_par_bytes)
 		can_parallel_recs := records_eligible && !opts.serial_eval_ctx
 		if can_parallel_recs {
 			d.kind = .Records_Parallel
@@ -274,7 +280,7 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 		} else {
 			if !has_runner || parallel_eval_blocked {
 				// Reason already recorded in `whys`.
-			} else if opts.input_bytes > 0 && opts.input_bytes < RECORDS_PARALLEL_FROM {
+			} else if opts.input_bytes > 0 && opts.input_bytes < min_par_bytes {
 				d.whys += {.Input_Too_Small}
 			}
 			d.kind = .Records_Serial

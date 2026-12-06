@@ -36,6 +36,15 @@ can_fast_project_flat_row :: proc "contextless" (
 	return true
 }
 
+@(private = "file")
+Flat_Row_Pick :: struct {
+	col_idx:  int,
+	name:     string,
+	path_lo:  u32,
+	path_n:   u32,
+	mname_lo: u32,
+}
+
 @(private, require_results)
 records_scan_flat_fast :: proc(
 	r: ^Records,
@@ -51,23 +60,56 @@ records_scan_flat_fast :: proc(
 	max_nodes: u64,
 	balloc: runtime.Allocator,
 ) -> int {
-	Row_Pick :: struct {
-		col_idx:  int,
-		name:     string,
-		path_lo:  u32,
-		path_n:   u32,
-		mname_lo: u32,
-	}
+	return records_scan_flat_fast_impl(r, f, demand, out, docs, limit, ncols_total, keep_cols, all_cols, dups, max_nodes, balloc, nil, false, false)
+}
 
+@(private, require_results)
+records_scan_flat_fast_filtered :: #force_no_inline proc(
+	r: ^Records,
+	f: ^tape.Format,
+	demand: ^tape.Demand,
+	out: []tape.Record,
+	docs: []tape.Document,
+	limit: int,
+	ncols_total: int,
+	keep_cols: []bool,
+	all_cols: bool,
+	dups: tape.Duplicates,
+	max_nodes: u64,
+	balloc: runtime.Allocator,
+	active_preds: []Resolved_Pred,
+	filter_rows: bool,
+) -> int {
+	return records_scan_flat_fast_impl(r, f, demand, out, docs, limit, ncols_total, keep_cols, all_cols, dups, max_nodes, balloc, active_preds, filter_rows, true)
+}
+
+@(private = "file", require_results)
+records_scan_flat_fast_impl :: #force_inline proc(
+	r: ^Records,
+	f: ^tape.Format,
+	demand: ^tape.Demand,
+	out: []tape.Record,
+	docs: []tape.Document,
+	limit: int,
+	ncols_total: int,
+	keep_cols: []bool,
+	all_cols: bool,
+	dups: tape.Duplicates,
+	max_nodes: u64,
+	balloc: runtime.Allocator,
+	active_preds: []Resolved_Pred,
+	filter_rows: bool,
+	$USE_FILTER: bool,
+) -> int {
 	droot := &demand.nodes[0]
 	n_edges := int(droot.n_edges)
-	stack_picks: [32]Row_Pick = ---
-	heap_picks: []Row_Pick
-	picks: []Row_Pick
+	stack_picks: [32]Flat_Row_Pick = ---
+	heap_picks: []Flat_Row_Pick
+	picks: []Flat_Row_Pick
 	if n_edges <= len(stack_picks) {
 		picks = stack_picks[:n_edges]
 	} else {
-		hp, perr := make([]Row_Pick, n_edges, r.alloc)
+		hp, perr := make([]Flat_Row_Pick, n_edges, r.alloc)
 		if perr != nil {
 			r.err, r.at = perr, .Done
 			return 0
@@ -249,13 +291,19 @@ records_scan_flat_fast :: proc(
 	defer delete(heap_cols, r.alloc)
 
 	filled := 0
-	for filled < limit && r.rg_idx < len(r.meta.row_groups) {
+	for filled < limit && r.rg_idx < r.rg_end {
 		rg := &r.meta.row_groups[r.rg_idx]
 		rg_rows := int(rg.num_rows)
 		if r.row_in_rg >= rg_rows {
 			r.rg_idx += 1
 			r.row_in_rg = 0
 			continue
+		}
+		when USE_FILTER {
+			if r.row_in_rg == 0 && len(active_preds) > 0 && !resolved_rg_may_match(rg, &r.tree, active_preds) {
+				r.rg_idx += 1
+				continue
+			}
 		}
 		if r.loaded_rg != r.rg_idx {
 			if !records_load_rg(r, r.rg_idx, filled > 0, keep_cols, all_cols) {
@@ -281,52 +329,234 @@ records_scan_flat_fast :: proc(
 			pick_cols[slot] = raw_data(r.cur_flat_cols[ci])
 		}
 
-		take := min(limit - filled, rg_rows - r.row_in_rg)
-		nodes_raw, nerr := tape.alloc_exact(take * stride * size_of(tape.Node), align_of(tape.Node), balloc)
-		if nerr != nil {
-			r.err, r.at = nerr, .Done
-			return filled
+		do_filter := false
+		when USE_FILTER {
+			do_filter = filter_rows
 		}
-		nodes_all := ([^]tape.Node)(raw_data(nodes_raw))[:take * stride]
-
-		flags: tape.Doc_Flags
-		if r.cur_tolerated || r.schema_tolerated { flags += {.Tolerated} }
-		lo := u64(max(rg.file_offset, 0))
-		hi := lo + u64(max(rg.total_compressed_size, 0))
-		rec := tape.Record{lo = lo, hi = hi}
-		slab := r.cur_slab
-		root_close := u64(len(slab))
-		base_row := r.row_in_rg
-
-		#no_bounds_check for k in 0 ..< take {
-			row := base_row + k
-			rn := nodes_all[k * stride:][:stride]
-			rn[0] = root_hdr
-			w := 1
-			for slot in 0 ..< kept_picks {
-				rn[w] = pick_keys[slot]
-				rn[w + 1] = pick_cols[slot][row]
-				w += 2
+		if !do_filter {
+			take := min(limit - filled, rg_rows - r.row_in_rg)
+			nodes_raw, nerr := tape.alloc_exact(take * stride * size_of(tape.Node), align_of(tape.Node), balloc)
+			if nerr != nil {
+				r.err, r.at = nerr, .Done
+				return filled
 			}
-			docs[filled + k] = {
-				src        = slab,
-				nodes      = rn,
-				format     = f,
-				partial    = partial_tmpl,
-				flags      = flags,
-				root_close = root_close,
-				allocator  = balloc,
+			nodes_all := ([^]tape.Node)(raw_data(nodes_raw))[:take * stride]
+
+			flags: tape.Doc_Flags
+			if r.cur_tolerated || r.schema_tolerated { flags += {.Tolerated} }
+			lo := u64(max(rg.file_offset, 0))
+			hi := lo + u64(max(rg.total_compressed_size, 0))
+			rec := tape.Record{lo = lo, hi = hi}
+			slab := r.cur_slab
+			root_close := u64(len(slab))
+			base_row := r.row_in_rg
+
+			#no_bounds_check for k in 0 ..< take {
+				row := base_row + k
+				rn := nodes_all[k * stride:][:stride]
+				rn[0] = root_hdr
+				w := 1
+				for slot in 0 ..< kept_picks {
+					rn[w] = pick_keys[slot]
+					rn[w + 1] = pick_cols[slot][row]
+					w += 2
+				}
+				docs[filled + k] = {
+					src        = slab,
+					nodes      = rn,
+					format     = f,
+					partial    = partial_tmpl,
+					flags      = flags,
+					root_close = root_close,
+					allocator  = balloc,
+				}
+				out[filled + k] = rec
 			}
-			out[filled + k] = rec
+
+			filled += take
+			r.row_in_rg += take
+			r.index += u64(take)
+		} else {
+			when USE_FILTER {
+				slab := r.cur_slab
+				root_close := u64(len(slab))
+				flags: tape.Doc_Flags
+				if r.cur_tolerated || r.schema_tolerated { flags += {.Tolerated} }
+				lo := u64(max(rg.file_offset, 0))
+				hi := lo + u64(max(rg.total_compressed_size, 0))
+				rec := tape.Record{lo = lo, hi = hi}
+				want := min(limit - filled, 256)
+				match_rows: [256]int = ---
+				m_cnt := 0
+				row := r.row_in_rg
+				#no_bounds_check for row < rg_rows && m_cnt < want {
+					ok_row := true
+					for rp in active_preds {
+						if !row_cell_matches_pred(slab, r.cur_flat_cols[rp.col_idx][row], rp.pred) {
+							ok_row = false
+							break
+						}
+					}
+					if ok_row {
+						match_rows[m_cnt] = row
+						m_cnt += 1
+					}
+					row += 1
+				}
+				scanned := row - r.row_in_rg
+				r.row_in_rg = row
+				r.index += u64(scanned)
+				if m_cnt == 0 {
+					continue
+				}
+				nodes_raw, nerr := tape.alloc_exact(m_cnt * stride * size_of(tape.Node), align_of(tape.Node), balloc)
+				if nerr != nil {
+					r.err, r.at = nerr, .Done
+					return filled
+				}
+				nodes_all := ([^]tape.Node)(raw_data(nodes_raw))[:m_cnt * stride]
+				#no_bounds_check for k in 0 ..< m_cnt {
+					mrow := match_rows[k]
+					rn := nodes_all[k * stride:][:stride]
+					rn[0] = root_hdr
+					w := 1
+					for slot in 0 ..< kept_picks {
+						rn[w] = pick_keys[slot]
+						rn[w + 1] = pick_cols[slot][mrow]
+						w += 2
+					}
+					docs[filled + k] = {
+						src        = slab,
+						nodes      = rn,
+						format     = f,
+						partial    = partial_tmpl,
+						flags      = flags,
+						root_close = root_close,
+						allocator  = balloc,
+					}
+					out[filled + k] = rec
+				}
+				filled += m_cnt
+			}
 		}
-
-		filled += take
-		r.row_in_rg += take
-		r.index += u64(take)
 	}
 
-	if r.rg_idx >= len(r.meta.row_groups) {
+	if r.rg_idx >= r.rg_end {
 		r.at = .Done
 	}
 	return filled
+}
+
+// Decoded flat RowGroup column view borrowed from `Records` until the next call or `tape.destroy_records`.
+Flat_RG_View :: struct {
+	slab:      []u8,
+	cols:      [][]tape.Node, // one slice per requested `col_names` entry (`nil` when column is absent)
+	num_rows:  int,
+	tolerated: bool,
+	format:    ^tape.Format,
+}
+
+// Advances `r` by one flat RowGroup, decoding only `col_names` (and any `r.filter` columns) directly into `out_cols`.
+// Returns `supported = false` when the schema is nested, has duplicate columns, or uses a step budget (caller falls back to `records_scan`).
+// Returns `has_rg = false` when `r` reaches the end of its RowGroup range or encounters an error (`r.err`).
+@(require_results)
+records_next_flat_rg :: proc(
+	r: ^Records,
+	col_names: []string,
+	out_cols: [][]tape.Node,
+	allocator := context.allocator,
+) -> (view: Flat_RG_View, has_rg: bool, supported: bool) {
+	if !records_ensure_init(r, allocator) {
+		return {}, false, true
+	}
+	if !r.tree.is_flat || r.has_dup_cols || r.opts.budget.steps != 0 {
+		return {}, false, false
+	}
+	if len(out_cols) < len(col_names) {
+		return {}, false, false
+	}
+	ncols := len(r.tree.nodes[r.tree.root].children)
+	if ncols > 0 {
+		if len(r.demand_keep_buf) < ncols {
+			if rerr := resize(&r.demand_keep_buf, ncols); rerr != nil {
+				r.err, r.at = rerr, .Done
+				return {}, false, true
+			}
+		}
+	}
+	keep_cols := r.demand_keep_buf[:ncols]
+	if ncols > 0 {
+		runtime.mem_zero(raw_data(keep_cols), ncols * size_of(bool))
+	}
+	schema_root := &r.tree.nodes[r.tree.root]
+	all_cols := ncols == 0
+	for name in col_names {
+		for cidx, ci in schema_root.children {
+			sn := &r.tree.nodes[cidx]
+			if name_equals(sn.name, sn.name_invalid_utf8, name) {
+				keep_cols[ci] = true
+				break
+			}
+		}
+	}
+	if !all_cols {
+		all_kept := true
+		for k in keep_cols {
+			if !k { all_kept = false; break }
+		}
+		all_cols = all_kept
+	}
+
+	pred_buf: [MAX_PUSHED_PREDS]Resolved_Pred = ---
+	n_preds := 0
+	if r.filter != nil && len(r.filter.preds) > 0 {
+		always_false: bool
+		n_preds, always_false = resolve_stat_preds(&r.tree, r.filter, r.has_dup_cols, pred_buf[:])
+		if always_false {
+			r.rg_idx = r.rg_end
+			r.at = .Done
+			return {}, false, true
+		}
+	}
+	active_preds := pred_buf[:n_preds]
+
+	for r.rg_idx < r.rg_end {
+		rg := &r.meta.row_groups[r.rg_idx]
+		if rg.num_rows == 0 {
+			r.rg_idx += 1
+			continue
+		}
+		if n_preds > 0 && !resolved_rg_may_match(rg, &r.tree, active_preds) {
+			r.rg_idx += 1
+			continue
+		}
+		if !records_load_rg(r, r.rg_idx, false, keep_cols, all_cols) {
+			return {}, false, true
+		}
+		for name, i in col_names {
+			out_cols[i] = nil
+			for cidx, ci in schema_root.children {
+				sn := &r.tree.nodes[cidx]
+				if name_equals(sn.name, sn.name_invalid_utf8, name) {
+					out_cols[i] = r.cur_flat_cols[ci]
+					break
+				}
+			}
+		}
+		r.rg_idx += 1
+		r.row_in_rg = 0
+		r.index += u64(rg.num_rows)
+		if r.rg_idx >= r.rg_end {
+			r.at = .Done
+		}
+		return {
+			slab      = r.cur_slab,
+			cols      = out_cols[:len(col_names)],
+			num_rows  = int(rg.num_rows),
+			tolerated = r.cur_tolerated || r.schema_tolerated,
+			format    = &FORMATS[r.spec],
+		}, true, true
+	}
+	r.at = .Done
+	return {}, false, true
 }

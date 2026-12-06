@@ -5,6 +5,7 @@ import "core:mem"
 import "core:mem/virtual"
 import "core:testing"
 import "stury:host"
+import "stury:lib/core/tape"
 import "stury:msgpack"
 import "stury:testkit"
 
@@ -207,4 +208,33 @@ builds_on_long_texts_and_pools_agree :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, msgpack.validate(bad_utf8, .Msgpack, {runner = &pool.runner}), msgpack.validate(bad_utf8, .Msgpack))
 	testing.expect_value(t, msgpack.validate(bad_utf8, .Msgpack, {tolerate = {.Invalid_Utf8}, runner = &pool.runner}), nil)
+
+	// Concatenated multi-item stream with small `limit = 64` batches must agree between serial and 4-thread pool.
+	stream := make([dynamic]u8, context.temp_allocator)
+	N_STREAM :: 10_000
+	for i in 0 ..< N_STREAM {
+		append(&stream, 0x82, 0xa2, 'i', 'd', 0xcd, u8(i >> 8), u8(i & 0xff), 0xa4, 'n', 'a', 'm', 'e', 0xa6, 'i', 't', 'e', 'm', '0', '1')
+	}
+	r_ser := msgpack.records_open(stream[:], .Concatenated, .Msgpack)
+	defer tape.destroy_records(&r_ser)
+	r_par := msgpack.records_open(stream[:], .Concatenated, .Msgpack, {runner = &pool.runner})
+	defer tape.destroy_records(&r_par)
+	o_ser, o_par: [64]msgpack.Record
+	a_ser, a_par: [64]msgpack.Span_Answer
+	total_ser, total_par := 0, 0
+	for {
+		ns := msgpack.records_find(&r_ser, nil, o_ser[:], a_ser[:])
+		np := msgpack.records_find(&r_par, nil, o_par[:], a_par[:])
+		testing.expect_value(t, np, ns)
+		if ns == 0 { break }
+		for k in 0 ..< ns {
+			testing.expect(t, o_par[k] == o_ser[k] && a_par[k] == a_ser[k])
+		}
+		total_ser += ns
+		total_par += np
+	}
+	testing.expect_value(t, r_ser.err, nil)
+	testing.expect_value(t, r_par.err, nil)
+	testing.expect_value(t, total_ser, N_STREAM)
+	testing.expect_value(t, total_par, N_STREAM)
 }

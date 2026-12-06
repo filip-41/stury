@@ -1,6 +1,7 @@
 package stury
 
 import "base:intrinsics"
+import "base:runtime"
 import "core:bytes"
 import "core:sync"
 import "stury:engine"
@@ -70,8 +71,9 @@ session_make_exec_opts :: proc(
 		has_each := s.sql_prog != nil && s.sql_prog.doc_plan.hints.split.kind == .Stream
 		has_pred := plan != nil && plan.hints.conditional.active && plan.hints.conditional.cmp.op == .None
 		is_par_grp := s.sql_prog != nil && sql.is_parallel_algebraic_group(s.sql_prog) && !opts.disable_workers
+		is_par_topk := s.sql_prog != nil && sql.is_parallel_topk(s.sql_prog) && !opts.disable_workers
 		is_par_lim := s.sql_prog != nil && sql.is_parallel_stream_limit(s.sql_prog) && !opts.disable_workers
-		if is_par_grp {
+		if is_par_grp || is_par_topk {
 			eopts.workers.merge = session_worker_hook_merge
 		}
 		eopts.eval = session_eval_sql_doc
@@ -245,6 +247,31 @@ session_execute_bytes :: proc(
 	}
 	eff_dec := dec^
 	eff_opts := opts
+	if s.lang == .Sql {
+		worker.sql_run.topk_verified_partial = nil
+		worker.sql_run.topk_verified_format = nil
+		if sql.is_metadata_count_star(s.sql_prog) &&
+		   eff_dec.framing == .Elements &&
+		   !eff_dec.keep_facts &&
+		   !eff_dec.keep_origins &&
+		   s.budget.steps == 0 &&
+		   !opts.skip_bad {
+			exec_alloc := s.budget_alloc if s.budget_alloc.procedure != nil else s.locked_alloc
+			n, supported, cerr := engine.count_rows(src, eff_dec.spec, opts.read, exec_alloc)
+			if supported {
+				if cerr != nil {
+					_, is_oom := cerr.(runtime.Allocator_Error)
+					return {err = .No_Memory if is_oom else .Read_Error, read_err = cerr}
+				}
+				if fend := sql.run_feed_count_star(&worker.sql_run, n); fend != .Done {
+					ee := finish_sql_run_end(worker, fend, .None)
+					session_merge_outcome(s, worker, {file_idx = opts.file_index, lo = 0, rec_idx = 0}, ee, false)
+					return {err = ee}
+				}
+				return {records = n}
+			}
+		}
+	}
 	is_par_lim := s.lang == .Sql && s.sql_prog != nil && sql.is_parallel_stream_limit(s.sql_prog) && !opts.disable_workers && dec.parallel && dec.kind == .Records_Parallel
 	if is_par_lim && s.track_exit_status {
 		eff_dec.parallel = false

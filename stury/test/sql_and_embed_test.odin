@@ -1,11 +1,15 @@
 package stury_tests
 
+import "core:fmt"
 import "core:strings"
 import "core:testing"
+import "stury:arrow"
 import "stury:dsv"
+import "stury:host"
 import "stury:html"
 import "stury:json"
 import "stury:lib/core/tape"
+import "stury:parquet"
 import "stury:stury"
 import "stury:testkit"
 import "stury:yaml"
@@ -306,6 +310,91 @@ stury_sql_lifetimes_and_spine_parallel :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(col_c.rows), 1)
 		if len(col_c.rows) == 1 {
 			testing.expect_value(t, col_c.rows[0], `{"n":3}`)
+		}
+	}
+}
+
+// Verifies parallel columnar SQL execution over Parquet & Arrow: metadata `COUNT(*)`,
+// parallel `GROUP BY`, parallel `ORDER BY ... LIMIT K` (with stable tie-breaking), and pushed-down `WHERE`.
+@(test)
+stury_parallel_columnar_sql_parquet_and_arrow :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	Collect :: struct {
+		rows: [dynamic]string,
+	}
+	emit_cb :: proc(ctx: rawptr, out_json: []u8) -> bool {
+		c := (^Collect)(ctx)
+		append(&c.rows, strings.clone(string(out_json)))
+		return true
+	}
+
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	strings.write_byte(&sb, '[')
+	for i in 0 ..< 120 {
+		if i > 0 { strings.write_byte(&sb, ',') }
+		// Deliberate ties on `score` (every 20 rows share score = i % 20) to verify stable Top-K tie-breaking!
+		fmt.sbprintf(&sb, `{{"id":%d,"cat":"c%d","score":%d}}`, i, i % 4, i % 20)
+	}
+	strings.write_byte(&sb, ']')
+	jdoc, jerr := json.build(transmute([]u8)strings.to_string(sb))
+	testing.expect_value(t, jerr, nil)
+	defer json.destroy(&jdoc)
+
+	pq_bytes, _, pwerr := parquet.write(&jdoc, .Parquet, {}, {row_group_rows = 30})
+	testing.expect_value(t, pwerr, nil)
+	defer delete(pq_bytes)
+
+	ar_bytes, _, awerr := arrow.write(&jdoc, .File, {}, {batch_rows = 30})
+	testing.expect_value(t, awerr, nil)
+	defer delete(ar_bytes)
+
+	pool: host.Pool
+	host.pool_init(&pool, 4)
+	defer host.pool_destroy(&pool)
+
+	queries := [?]string{
+		`SELECT COUNT(*) AS n FROM _`,
+		`SELECT cat, COUNT(*) AS n, SUM(score) AS s FROM _ GROUP BY cat ORDER BY cat`,
+		`SELECT id, score FROM _ ORDER BY score DESC LIMIT 5`,
+		`SELECT * FROM _ ORDER BY score DESC, id ASC LIMIT 5`,
+		`SELECT id, cat FROM _ WHERE id >= 95`,
+	}
+
+	Case :: struct {
+		bytes: []u8,
+		spec:  stury.Spec,
+	}
+	cases := [?]Case{
+		{pq_bytes, parquet.Spec.Parquet},
+		{ar_bytes, arrow.Spec.File},
+	}
+
+	for q in queries {
+		sp, cerr := stury.sql_compile(q)
+		defer stury.sql_destroy_compile_error(&cerr)
+		testing.expect_value(t, cerr.kind, stury.Sql_Compile_Error{}.kind)
+		defer stury.sql_destroy(sp)
+
+		for c in cases {
+			ser, par: Collect
+			defer {
+				for s in ser.rows { delete(s) }; delete(ser.rows)
+				for s in par.rows { delete(s) }; delete(par.rows)
+			}
+			r_ser := stury.sql_eval(sp, c.bytes, c.spec, emit_cb, &ser, {framing = .Elements})
+			defer stury.sql_eval_result_destroy(&r_ser)
+			testing.expect_value(t, r_ser.err, stury.Query_Error.None)
+
+			r_par := stury.sql_eval(sp, c.bytes, c.spec, emit_cb, &par, {framing = .Elements, read = {runner = &pool.runner}})
+			defer stury.sql_eval_result_destroy(&r_par)
+			testing.expect_value(t, r_par.err, stury.Query_Error.None)
+
+			testing.expect_value(t, len(par.rows), len(ser.rows))
+			for i in 0 ..< min(len(ser.rows), len(par.rows)) {
+				testing.expect_value(t, par.rows[i], ser.rows[i])
+			}
 		}
 	}
 }

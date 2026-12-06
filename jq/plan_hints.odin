@@ -18,6 +18,7 @@ extract_hints :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, materialize: bool,
 		extract_split(a, root, plan, materialize, allocator)
 		extract_projection(a, root, plan, allocator)
 		extract_conditional(a, root, plan, allocator)
+		extract_column_preds(root, plan, allocator)
 	}
 }
 
@@ -493,5 +494,71 @@ extract_conditional :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, allocator: r
 	}
 	if plan.hints.conditional.cmp.op == .None {
 		plan.hints.conditional.num_pred = extract_numeric_pred(pred)
+	}
+}
+
+@(private = "file")
+collect_jq_column_preds :: proc "contextless" (pred: ^Node, out: []query.Column_Pred, n_out: ^int, depth := 0) {
+	if pred == nil || depth > 32 || n_out^ >= len(out) {
+		return
+	}
+	if pred.kind == .And {
+		collect_jq_column_preds(pred.a, out, n_out, depth + 1)
+		collect_jq_column_preds(pred.b, out, n_out, depth + 1)
+		return
+	}
+	if pred.kind != .Binary || pred.op < .Eq || pred.op > .Ge || pred.b == nil || pred.b.kind != .Literal {
+		return
+	}
+	// Under jq JSON_ORDER (`null < false < true < number < string < array < object`),
+	// `Eq`, `Gt`, and `Ge` against a number or string literal are guaranteed false on `null`.
+	op := query.Compare_Op(int(pred.op) - int(Op.Eq) + int(query.Compare_Op.Eq))
+	if op != .Eq && op != .Gt && op != .Ge {
+		return
+	}
+	lt := query.type_of(pred.b.value)
+	if lt != .Number && lt != .String {
+		return
+	}
+	lhs := pred.a
+	if lhs == nil || lhs.kind != .Field || (.Opt in lhs.flags) || lhs.a == nil || lhs.a.kind != .Identity || (.Opt in lhs.a.flags) {
+		return
+	}
+	out[n_out^] = query.Column_Pred{
+		column    = lhs.name,
+		op        = op,
+		sql_nulls = false,
+		literal   = pred.b.value,
+	}
+	n_out^ += 1
+}
+
+@(private = "file")
+extract_column_preds :: proc(body: ^Node, plan: ^Plan, allocator: runtime.Allocator) {
+	first := body.a if body.kind == .Pipe else body
+	if first == nil || first.kind != .Call || first.ref.kind != .None || first.builtin == nil || first.builtin.op != .Select || len(first.args) != 1 {
+		return
+	}
+	preds: [16]query.Column_Pred = ---
+	n := 0
+	cur := body
+	for cur != nil {
+		cand := cur
+		next: ^Node
+		if cur.kind == .Pipe {
+			cand = cur.a
+			next = cur.b
+		}
+		if cand != nil && cand.kind == .Call && cand.ref.kind == .None && cand.builtin != nil && cand.builtin.op == .Select && len(cand.args) == 1 {
+			collect_jq_column_preds(cand.args[0], preds[:], &n)
+			cur = next
+			continue
+		}
+		break
+	}
+	if n > 0 {
+		if cloned, cerr := slice.clone(preds[:n], allocator); cerr == nil {
+			plan.hints.column_preds = cloned
+		}
 	}
 }

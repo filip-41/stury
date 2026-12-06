@@ -216,6 +216,14 @@ append_dsv_escaped :: proc(buf: ^[dynamic]u8, s: string, delim: u8) -> runtime.A
 	return append_csv_quoted(buf, b)
 }
 
+// Formats a single CSV/TSV text cell into `buf` with identical quoting/escaping to `dsv.Writer`.
+append_dsv_cell_text :: proc(buf: ^[dynamic]u8, s: string, delim: u8, is_hdr := false, at_start := false) -> write.Error {
+	flags: Dsv_Cell_Flags
+	if is_hdr { flags += {.Is_Hdr} }
+	if at_start { flags += {.At_Start} }
+	return append_dsv_text_cell(buf, s, delim, flags, tape.NO_NODE)
+}
+
 @(private = "file")
 find_json_escape :: #force_inline proc "contextless" (b: []u8) -> int #no_bounds_check {
 	n := len(b)

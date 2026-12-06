@@ -125,10 +125,19 @@ Conditional_Whole :: struct {
 	num_pred:    Numeric_Pred,
 }
 
+// Conjunctive top-level scalar column filter (`col <op> literal`) for columnar RowGroup/RecordBatch pruning.
+Column_Pred :: struct {
+	column:    string, // borrowed top-level column name
+	op:        Compare_Op,
+	sql_nulls: bool,
+	literal:   Value,  // borrowed scalar constant from the program
+}
+
 Hints :: struct {
-	split:       Per_Element_Split,
-	projection:  Projection_Template,
-	conditional: Conditional_Whole,
+	split:        Per_Element_Split,
+	projection:   Projection_Template,
+	conditional:  Conditional_Whole,
+	column_preds: []Column_Pred,
 }
 
 // What a program reads of one named auxiliary input source.
@@ -319,6 +328,7 @@ destroy_plan :: proc(p: ^Plan) {
 	delete(p.hints.projection.fields, p.allocator)
 	destroy_source_demand(&p.hints.conditional.pred_demand)
 	delete(p.hints.conditional.cmp.path, p.allocator)
+	delete(p.hints.column_preds, p.allocator)
 	p^ = {}
 }
 

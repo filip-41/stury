@@ -124,6 +124,21 @@ validate :: proc(src: []u8, spec: Spec, opts := tape.Options{}, allocator := con
 	return e.reads.validate(e.format, src, opts, allocator) if ok else tape.Bad_Option{"spec"}
 }
 
+// Counts rows directly from columnar container metadata (Parquet footer / Arrow IPC batches)
+// without materializing row documents. Returns `supported = false` for non-columnar specs.
+@(require_results)
+count_rows :: proc(src: []u8, spec: Spec, opts := tape.Options{}, allocator := context.allocator) -> (count: u64, supported: bool, err: tape.Error) {
+	#partial switch s in spec {
+	case parquet.Spec:
+		n, perr := parquet.count_rows(src, s, opts, allocator)
+		return n, true, perr
+	case arrow.Spec:
+		n, aerr := arrow.count_rows(src, s, opts, allocator)
+		return n, true, aerr
+	}
+	return 0, false, nil
+}
+
 @(require_results)
 build :: proc(src: []u8, spec: Spec, opts := tape.Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
 	e, ok := entry_of_spec(spec)
@@ -208,6 +223,15 @@ write_to :: proc(sink: io.Writer, doc: ^tape.Document, to: Spec, opts := ops_wri
 	case parquet.Spec: return parquet.write_to(sink, doc, target, opts, {}, allocator)
 	case sheet.Spec:   return sheet.write_to(sink, doc, target, opts, allocator)
 	case nil:
+	}
+	return {}, tape.Bad_Option{"to"}
+}
+
+// Writes every top-level element of an array document as NDJSON/JSON-seq records using one shared sink buffer.
+@(require_results)
+write_json_array_records_to :: proc(sink: io.Writer, doc: ^tape.Document, to: Spec, opts := ops_write.Options{}, allocator := context.allocator) -> (dropped: tape.Facts, err: ops_write.Error) {
+	if target, ok := to.(json.Spec); ok {
+		return json.write_array_records_to(sink, doc, target, normalize_json_write_opts(opts), allocator)
 	}
 	return {}, tape.Bad_Option{"to"}
 }

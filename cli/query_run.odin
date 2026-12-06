@@ -281,7 +281,8 @@ run_query :: proc(
 	paths := o.files[:] if (len(o.files) > 0 || o.walked) else fb[:]
 	to_is_yaml := o.has_to && to_ok && to_e.family == .Yaml
 	sql_budget_serial := o.sql && sql_prog != nil && sql_prog.exec_mode == .Pipeline && (o.budget.steps > 0 || o.budget.memory > 0)
-	parallel_allowed := o.threads != 1 && !sql_budget_serial && (!cfg.to_tabular || can_direct_tabular(o, &cfg, o.to_spec)) && !cfg.one_doc && !cfg.to_columnar && !to_is_yaml && cfg.to_render == .None && !o.unbuffered && !o.skip_bad && o.quarantine == ""
+	sql_par_merge := o.sql && stury.sql_is_parallel_merge_pipeline(sql_prog)
+	parallel_allowed := o.threads != 1 && !sql_budget_serial && (!cfg.to_tabular || sql_par_merge || can_direct_tabular(o, &cfg, o.to_spec)) && !cfg.one_doc && !cfg.to_columnar && !to_is_yaml && cfg.to_render == .None && !o.unbuffered && !o.skip_bad && o.quarantine == ""
 	parallel_min_bytes := parallel_min_bytes_of(o)
 	lazy_pool: host.Pool
 	has_lazy_pool := false
@@ -490,8 +491,9 @@ run_query :: proc(
 			}
 			seen_non_empty_json = true
 		}
-		size_hint := i64(len(b)) if len(paths) == 1 else i64(0)
-		cur_runner := ensure_lazy_pool(base_runner, &lazy_pool, &has_lazy_pool, &file_o, size_hint) if (runner == nil && parallel_allowed && len(b) >= parallel_min_bytes) else runner
+		size_hint := (i64(len(b)) * 8 if .Parallel_Elements in fe.caps else i64(len(b))) if len(paths) == 1 else i64(0)
+		eff_min_bytes := min(parallel_min_bytes, engine.COLUMNAR_PARALLEL_FROM) if .Parallel_Elements in fe.caps else parallel_min_bytes
+		cur_runner := ensure_lazy_pool(base_runner, &lazy_pool, &has_lazy_pool, &file_o, size_hint) if (runner == nil && parallel_allowed && len(b) >= eff_min_bytes) else runner
 		skip_release := fast_exit && fidx == len(paths) - 1
 
 		res, pin_code := exec_query_on_bytes(&file_o, &cfg, plan_ptr, sh, worker, &osink, emit, &qw, cur_runner, b, disp, sp, fr, fidx, len(paths), &bad_ctx, &pin, stderr_w, alloc)

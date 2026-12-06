@@ -185,6 +185,17 @@ exec_records :: proc(
 	res: Exec_Result
 	cur_start := start_pos
 	if cur_start == 0 && ro.pieces == nil {
+		if .Parallel_Elements in dec.entry.caps && tf == .Elements {
+			cres, handled, rerun_whole := exec_columnar_records(plan, dec, src, ro, scan_dem, !use_partial, parallel, opts)
+			if handled {
+				return cres
+			}
+			if rerun_whole {
+				use_partial = false
+				scan_dem = nil
+				res.reran_whole = true
+			}
+		}
 		if can_eval_par && len(src) >= max(RECORDS_PARALLEL_FROM, 4096) {
 			if (tf == .Lines && .Parallel_Lines in dec.entry.caps && .Tabular_Header not_in dec.entry.caps) || (tf == .Seq && .Parallel_Seq in dec.entry.caps) {
 				if cres, handled := exec_records_coarse_parallel(dec, src, tf, ro, &dem, !use_partial, opts); handled {

@@ -230,6 +230,63 @@ emit_tabular_row :: proc(w: ^Query_Worker, sh: ^Shared_Query_State, row: query.V
 	return .None
 }
 
+@(private = "file")
+emit_static_tabular_row :: proc(w: ^Query_Worker, sh: ^Shared_Query_State, row: query.Value, emit: engine.Emitter) -> engine.Exec_Error {
+	if query.type_of(row) != .Object {
+		w.err_msg = strings.clone("tabular output requires an array of objects or arrays", w.alloc)
+		return .Write_Error
+	}
+	clear(&w.buf)
+	delim := sh.static_tab_delim
+	no_hdr := len(sh.static_tab_header) == 0
+	for cname, ci in sh.static_tab_cols {
+		if ci > 0 {
+			if _, aerr := append(&w.buf, delim); aerr != nil { return .No_Memory }
+		}
+		val, st := query.member(&w.h, row, cname)
+		if st != .Ok {
+			return .Tainted if w.h.tainted else .Write_Error
+		}
+		defer query.release(&w.h, val)
+		#partial switch query.type_of(val) {
+		case .Absent, .Null:
+		case .False:
+			if _, aerr := append(&w.buf, "false"); aerr != nil { return .No_Memory }
+		case .True:
+			if _, aerr := append(&w.buf, "true"); aerr != nil { return .No_Memory }
+		case .Number:
+			if query.write_json(&w.h, &w.buf, val, {double = jq.jq_double}) != .Ok {
+				return .Tainted if w.h.tainted else .Write_Error
+			}
+		case .String:
+			if cerr := engine.append_dsv_cell_text(&w.buf, query.text_of(val), delim, is_hdr = false, at_start = ci == 0 && no_hdr); cerr != nil {
+				if _, is_a := cerr.(runtime.Allocator_Error); is_a { return .No_Memory }
+				w.err_msg = write_error_string(cerr, w.alloc)
+				return .Write_Error
+			}
+		case .Bytes:
+			b64, bst := query.encode_base(&w.h, string(query.bytes_of(val)), .Base64, true)
+			if bst != .Ok {
+				return .Tainted if w.h.tainted else .Write_Error
+			}
+			defer query.release(&w.h, b64)
+			if cerr := engine.append_dsv_cell_text(&w.buf, query.text_of(b64), delim, is_hdr = false, at_start = ci == 0 && no_hdr); cerr != nil {
+				if _, is_a := cerr.(runtime.Allocator_Error); is_a { return .No_Memory }
+				w.err_msg = write_error_string(cerr, w.alloc)
+				return .Write_Error
+			}
+		case .Array, .Object:
+			w.err_msg = write_error_string(engine.Write_Refused{why = .Not_A_Table}, w.alloc)
+			return .Write_Error
+		}
+	}
+	if _, aerr := append(&w.buf, '\n'); aerr != nil { return .No_Memory }
+	if !engine.emit_bytes(emit, w.buf[:]) {
+		return .Stopped
+	}
+	return .None
+}
+
 @(private)
 cli_value_emit :: proc(
 	ctx: rawptr,
@@ -245,6 +302,9 @@ cli_value_emit :: proc(
 	cfg := &sh.compact_cfg if compact_override else sh.cfg
 	ex := cw_extra(w)
 	if allow_tabular && cfg.to_tabular {
+		if sh != nil && sh.static_tab_active {
+			return emit_static_tabular_row(w, sh, v, emit)
+		}
 		if ex.tw == nil {
 			if sh == nil || w != sh.serial_worker || w.alloc.procedure == nil {
 				w.err_msg = strings.clone("tabular output requires serial execution", w.alloc)
@@ -413,16 +473,18 @@ cli_worker_prep :: proc(ctx: rawptr, cur_w: ^Query_Worker, doc: ^tape.Document, 
 	ex.hook_ctx.file_path = meta.file_path if meta.file_path != "" else ex.file_name
 	if ex.has_pipe_line {
 		// Streaming stdin already populated `ex.hook_ctx.line_number`.
+	} else if !sh.need_record_index {
+		ex.hook_ctx.line_number = 0
 	} else if len(ex.cur_src) > 0 && cur_w == sh.serial_worker {
 		ex.hook_ctx.line_number = compute_input_line_number(ex.cur_src, meta.hi, ex.cur_src_last_nl, &ex.line_scan_pos, &ex.line_scan_nl)
 	} else if len(meta.raw_bytes) > 0 {
 		ex.hook_ctx.line_number = i64(meta.record_index) + 1
-	} else if doc != nil && len(doc.src) > 0 {
+	} else if doc != nil && len(doc.src) > 0 && (doc.format == nil || .Binary not_in doc.format.caps) {
 		last_nl := bytes.last_index_byte(doc.src, '\n')
 		pos, nl := u64(0), i64(0)
 		ex.hook_ctx.line_number = compute_input_line_number(doc.src, u64(len(doc.src)), last_nl, &pos, &nl)
 	} else {
-		ex.hook_ctx.line_number = 0
+		ex.hook_ctx.line_number = i64(meta.record_index) + 1 if doc != nil else 0
 	}
 	return .None
 }

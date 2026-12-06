@@ -225,13 +225,6 @@ Concat_Batch_Head :: struct {
 }
 
 @(private = "file")
-concat_cut_window :: proc(data: rawptr, win_end: u64, cap: int, chunks: []tape.Record_Chunk) -> int {
-	_ = cap
-	d := (^Concat_Batch_Head)(data)
-	return cut_concat_chunks(d.ctx.src, d.pos, win_end, d.ctx.opts.runner, d.ctx.opts, chunks)
-}
-
-@(private = "file")
 concat_count_chunk :: proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int) #no_bounds_check {
 	_ = k
 	d := (^Concat_Batch_Head)(data)
@@ -250,6 +243,82 @@ concat_count_chunk :: proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int) #no_
 		count += 1
 	}
 	chunk.count = count
+}
+
+@(private = "file")
+PARALLEL_MIN_WINDOW :: u64(64 * 1024)
+
+// Bounded window planner for `.Concatenated` MessagePack streams (no byte delimiter).
+// Samples average item size to avoid O(N^2) full-tail scans on small `limit` batches; falls back to
+// serial immediately when the batch's estimated byte span is below `PARALLEL_MIN_WINDOW`.
+@(private = "file", require_results)
+concat_plan_window :: proc(r: ^tape.Records, limit: int, chunks: []tape.Record_Chunk, data: rawptr) -> (nc, active, total: int, ok: bool) {
+	d := (^Concat_Batch_Head)(data)
+	src := d.ctx.src
+	n := u64(len(src))
+	pos := r.pos
+	if pos >= n || limit < build.PARALLEL_MIN_RECORDS || r.opts.runner == nil || r.opts.runner.threads <= 0 {
+		return 0, 0, 0, false
+	}
+	avg: u64
+	if r.index >= 16 && pos > 0 {
+		avg = max(pos / r.index, 1)
+	} else {
+		p := pos
+		samples := u64(0)
+		for samples < 16 && p < n {
+			next, sok := skip_mp_item(src, p, n)
+			if !sok {
+				return 0, 0, 0, false
+			}
+			p = next
+			samples += 1
+		}
+		if samples == 0 {
+			return 0, 0, 0, false
+		}
+		avg = max((p - pos) / samples, 1)
+	}
+	rem := n - pos
+	est := rem if u64(limit) > rem / avg else u64(limit) * avg
+	if est < PARALLEL_MIN_WINDOW {
+		return 0, 0, 0, false
+	}
+	pad := est / 8 if r.index >= 64 else est / 3
+	target := rem if est >= rem - pad else est + pad
+	win_end := n if target >= rem - rem / 4 else pos + target
+
+	nc = cut_concat_chunks(src, pos, win_end, r.opts.runner, d.ctx.opts, chunks)
+	if nc < 2 || nc > tape.MAX_RECORD_CHUNKS {
+		return 0, 0, 0, false
+	}
+	Count_Job :: struct {
+		data:   rawptr,
+		chunks: []tape.Record_Chunk,
+		claim:  build.Worker_Cursor,
+	}
+	cj := Count_Job{data = data, chunks = chunks[:nc]}
+	workers := min(r.opts.runner.threads, nc - 1) + 1
+	build.fan_workers(r.opts.runner, workers, &cj, proc(j: ^Count_Job, _: int) {
+		for {
+			k, claimed := build.worker_cursor_next(&j.claim, len(j.chunks))
+			if !claimed {
+				return
+			}
+			concat_count_chunk(j.data, &j.chunks[k], k)
+		}
+	})
+	for c in chunks[:nc] {
+		if c.astray {
+			return 0, 0, 0, false
+		}
+	}
+	non_empty := 0
+	active, total, non_empty = build.plan_chunk_slots(chunks[:nc], limit)
+	if non_empty < 2 || total < build.PARALLEL_MIN_RECORDS {
+		return 0, 0, 0, false
+	}
+	return nc, active, total, true
 }
 
 @(private)
@@ -280,7 +349,7 @@ records_find_parallel :: #force_no_inline proc(r: ^Records, path: []tape.Step, o
 		}
 	}
 	fd := Find_Data{head = {{r.src, r.opts, r.max_bytes}, r.pos, out, read}, path = path, answers = answers}
-	return build.records_find_chunks(r, &FORMATS[S], path, 0, cap, caller, &fd, concat_cut_window, concat_count_chunk, run_worker)
+	return build.records_find_chunks(r, &FORMATS[S], path, 0, cap, caller, &fd, nil, nil, run_worker, concat_plan_window)
 }
 
 @(private)
@@ -314,5 +383,5 @@ records_scan_parallel :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand
 		}
 	}
 	sd := Scan_Data{head = {{r.src, r.opts, r.max_bytes}, r.pos, out, read}, demand = demand, docs = docs}
-	return build.records_scan_chunks(r, &FORMATS[S], demand, docs, 0, cap, caller, &sd, concat_cut_window, concat_count_chunk, run_worker)
+	return build.records_scan_chunks(r, &FORMATS[S], demand, docs, 0, cap, caller, &sd, nil, nil, run_worker, concat_plan_window)
 }

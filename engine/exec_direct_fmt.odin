@@ -306,6 +306,21 @@ append_node_json_fallback :: #force_no_inline proc(buf: ^[dynamic]u8, doc: ^tape
 	return nil
 }
 
+@(private = "file")
+append_binary_number :: #force_inline proc(buf: ^[dynamic]u8, doc: ^tape.Document, t: tape.Node) -> (ok: bool, err: write.Error) #no_bounds_check {
+	room := tape.text_room(doc, t)
+	if room <= 0 || room > 64 {
+		return false, nil
+	}
+	nbuf: [64]u8 = ---
+	s, dok := tape.node_text(doc, t, nbuf[:])
+	if !dok || len(s) == 0 {
+		return false, nil
+	}
+	append(buf, s) or_return
+	return true, nil
+}
+
 @(private)
 append_node_compact_json :: proc(buf: ^[dynamic]u8, doc: ^tape.Document, node: tape.Node_Index, scratch: ^[dynamic]u8, alloc: runtime.Allocator, dups := tape.Duplicates.Default) -> write.Error #no_bounds_check {
 	if intrinsics.expect(node == tape.NO_NODE || int(node) >= len(doc.nodes), false) {
@@ -316,21 +331,25 @@ append_node_compact_json :: proc(buf: ^[dynamic]u8, doc: ^tape.Document, node: t
 		return nil
 	}
 	t := doc.nodes[node]
+	#partial switch t.kind {
+	case .Null:
+		buf_ensure(buf, 4) or_return
+		cur := len(buf^)
+		intrinsics.unaligned_store((^u32le)(&raw_data(buf^)[cur]), 0x6c6c756e)
+		(^runtime.Raw_Dynamic_Array)(buf).len = cur + 4
+		return nil
+	case .False:
+		append(buf, "false") or_return
+		return nil
+	case .True:
+		buf_ensure(buf, 4) or_return
+		cur := len(buf^)
+		intrinsics.unaligned_store((^u32le)(&raw_data(buf^)[cur]), 0x65757274) // "true"
+		(^runtime.Raw_Dynamic_Array)(buf).len = cur + 4
+		return nil
+	}
 	if intrinsics.expect(doc.format == nil || .Binary not_in doc.format.caps, true) {
 		#partial switch t.kind {
-		case .Null:
-			buf_ensure(buf, 4) or_return
-			cur := len(buf^)
-			intrinsics.unaligned_store((^u32le)(&raw_data(buf^)[cur]), 0x6c6c756e)
-			(^runtime.Raw_Dynamic_Array)(buf).len = cur + 4
-			return nil
-		case .False: append(buf, "false") or_return; return nil
-		case .True:
-			buf_ensure(buf, 4) or_return
-			cur := len(buf^)
-			intrinsics.unaligned_store((^u32le)(&raw_data(buf^)[cur]), 0x65757274) // "true"
-			(^runtime.Raw_Dynamic_Array)(buf).len = cur + 4
-			return nil
 		case .String, .Plain:
 			raw := tape.span_bytes(doc, t.lo, t.n)
 			if doc.format != nil && doc.format.id == tape.FORMAT_ID_JSON {
@@ -367,8 +386,19 @@ append_node_compact_json :: proc(buf: ^[dynamic]u8, doc: ^tape.Document, node: t
 				return append_node_dedup_json(buf, doc, node, dups, scratch, alloc)
 			}
 		}
-	} else if t.kind == .Object || t.kind == .Array {
-		return append_node_dedup_json(buf, doc, node, dups, scratch, alloc)
+	} else {
+		#partial switch t.kind {
+		case .Number:
+			if ok, nerr := append_binary_number(buf, doc, t); nerr != nil || ok {
+				return nerr
+			}
+		case .String, .Plain:
+			if ok, derr := append_node_json_decoded(buf, doc, node, scratch); derr != nil || ok {
+				return derr
+			}
+		case .Object, .Array:
+			return append_node_dedup_json(buf, doc, node, dups, scratch, alloc)
+		}
 	}
 	return append_node_json_fallback(buf, doc, node, alloc)
 }
@@ -408,6 +438,11 @@ append_node_dsv_cell_slow :: #force_no_inline proc(buf: ^[dynamic]u8, doc: ^tape
 	case .False: append(buf, "false") or_return; return nil
 	case .Number:
 		is_binary := doc.format != nil && .Binary in doc.format.caps
+		if is_binary && (delim == ',' || delim == '\t') {
+			if ok, nerr := append_binary_number(buf, doc, t); nerr != nil || ok {
+				return nerr
+			}
+		}
 		if !is_binary && (t.spelling & tape.NUMBER_KIND) == 0 && doc.format != nil && !is_toml_format_id(doc.format.id) {
 			raw := tape.span_bytes(doc, t.lo, t.n)
 			if delim == ',' || delim == '\t' {

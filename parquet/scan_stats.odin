@@ -404,3 +404,120 @@ nested_row_matches_filter :: proc "contextless" (
 	}
 	return true
 }
+
+@(private)
+MAX_PUSHED_PREDS :: 16
+
+@(private)
+Resolved_Pred :: struct {
+	col_idx:  int, // index in `tree.nodes[tree.root].children`
+	leaf_idx: int, // index in `tree.leaves`
+	pred:     Stat_Pred,
+}
+
+// True iff `pred` can be evaluated soundly against `se` without type-mismatch or logical-formatting divergence.
+@(private, require_results)
+pred_matches_schema_elem :: proc "contextless" (se: ^Schema_Element, pred: Stat_Pred) -> bool {
+	if needs_logical_int_format(se) || is_decimal_col(se) || is_uuid_col(se) {
+		return false
+	}
+	if pred.op == .Is_Null || pred.op == .Is_Not_Null {
+		return true
+	}
+	#partial switch se.phys_type {
+	case .Int32:
+		#partial switch v in pred.value {
+		case i64, u64: return true
+		case f64:      return !math.is_nan(v)
+		}
+	case .Int64:
+		#partial switch v in pred.value {
+		case i64, u64: return true
+		case f64:      return !math.is_nan(v) && math.abs(v) < 9_007_199_254_740_992.0
+		}
+	case .Float, .Double:
+		#partial switch v in pred.value {
+		case i64, u64: return true
+		case f64:      return !math.is_nan(v)
+		}
+	case .Boolean:
+		_, ok := pred.value.(bool)
+		return ok
+	case .Byte_Array:
+		if !schema_element_is_utf8(se) { return false }
+		_, ok := pred.value.(string)
+		return ok
+	}
+	return false
+}
+
+// Resolves sound pushdown predicates from `filter` against `tree`. Sets `always_false` when a missing
+// column guarantees zero matching rows; ignores non-leaf, repeated, duplicate, or type-mismatched predicates.
+@(private, require_results)
+resolve_stat_preds :: #force_no_inline proc "contextless" (
+	tree: ^Schema_Tree,
+	filter: ^Stat_Filter,
+	has_dup_cols: bool,
+	out: []Resolved_Pred,
+) -> (n: int, always_false: bool) {
+	if filter == nil || len(filter.preds) == 0 || has_dup_cols {
+		return 0, false
+	}
+	root := &tree.nodes[tree.root]
+	for pred in filter.preds {
+		found_ci := -1
+		for cidx, ci in root.children {
+			sn := &tree.nodes[cidx]
+			if name_equals(sn.name, sn.name_invalid_utf8, pred.column) {
+				found_ci = ci
+				break
+			}
+		}
+		if found_ci < 0 {
+			if pred.op != .Is_Null {
+				return 0, true
+			}
+			continue
+		}
+		cn := &tree.nodes[root.children[found_ci]]
+		if cn.kind != .Leaf {
+			continue
+		}
+		li := cn.leaf_lo
+		if li < 0 || li >= len(tree.leaves) || tree.leaves[li].max_rep != 0 {
+			continue
+		}
+		if !pred_matches_schema_elem(tree.leaves[li].elem, pred) {
+			continue
+		}
+		if n < len(out) {
+			out[n] = {col_idx = found_ci, leaf_idx = li, pred = pred}
+			n += 1
+		}
+	}
+	return n, false
+}
+
+// Returns false iff `rg`'s column statistics prove no row in `rg` can satisfy `preds`.
+@(private, require_results)
+resolved_rg_may_match :: proc "contextless" (rg: ^Row_Group, tree: ^Schema_Tree, preds: []Resolved_Pred) -> bool {
+	if len(preds) == 0 {
+		return true
+	}
+	if rg.num_rows == 0 {
+		return false
+	}
+	for rp in preds {
+		if rp.leaf_idx < 0 || rp.leaf_idx >= len(rg.columns) {
+			continue
+		}
+		cc := &rg.columns[rp.leaf_idx]
+		if !cc.has_meta || !cc.meta_data.has_statistics {
+			continue
+		}
+		if !column_stats_may_match(tree.leaves[rp.leaf_idx].elem, &cc.meta_data.statistics, rg.num_rows, rp.pred) {
+			return false
+		}
+	}
+	return true
+}

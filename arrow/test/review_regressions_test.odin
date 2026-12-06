@@ -3,6 +3,8 @@ package arrow_tests
 import "base:intrinsics"
 import "base:runtime"
 import "core:bytes"
+import "core:fmt"
+import "core:strings"
 import "core:testing"
 import "stury:arrow"
 import "stury:dsv"
@@ -436,4 +438,87 @@ arrow_find_null_map_key_and_budget_memory :: proc(t: ^testing.T) {
 slice_as_bytes :: proc(s: []$T) -> []u8 {
 	if len(s) == 0 { return nil }
 	return ([^]u8)(raw_data(s))[:len(s) * size_of(T)]
+}
+
+// Verifies `count_rows`, `batch_count`, `records_open_range` (with `Col_Filter` and type-mismatch safety),
+// and `records_next_flat_chunk` over multi-batch Arrow IPC files.
+@(test)
+test_range_filter_count_and_flat_chunk :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	strings.write_byte(&sb, '[')
+	for i in 0 ..< 60 {
+		if i > 0 { strings.write_byte(&sb, ',') }
+		fmt.sbprintf(&sb, `{{"id":%d,"tag":"t%02d"}}`, i, i)
+	}
+	strings.write_byte(&sb, ']')
+	jdoc, jerr := json.build(transmute([]u8)strings.to_string(sb))
+	testing.expect_value(t, jerr, nil)
+	defer json.destroy(&jdoc)
+
+	ipc, _, werr := arrow.write(&jdoc, .File, {}, {batch_rows = 20})
+	testing.expect_value(t, werr, nil)
+	defer delete(ipc)
+
+	cnt, cerr := arrow.count_rows(ipc, .File)
+	testing.expect_value(t, cerr, nil)
+	testing.expect_value(t, cnt, u64(60))
+
+	nb, berr := arrow.batch_count(ipc, .File)
+	testing.expect_value(t, berr, nil)
+	testing.expect_value(t, nb, 3)
+
+	preds := [1]arrow.Col_Pred{{column = "id", op = .Ge, value = i64(45)}}
+	flt := arrow.Col_Filter{preds = preds[:], filter_rows = true}
+	dem, derr := tape.demand_of({{tape.Name("id")}, {tape.Name("tag")}})
+	testing.expect_value(t, derr, nil)
+	defer tape.destroy(&dem)
+
+	r := arrow.records_open_range(ipc, 1, 3, &flt, .Elements, .File)
+	defer tape.destroy_records(&r)
+	out: [32]tape.Record
+	docs: [32]tape.Document
+	got := 0
+	for {
+		n := arrow.records_scan(&r, &dem, out[:], docs[:])
+		if n == 0 { break }
+		got += n
+	}
+	testing.expect_value(t, r.err, nil)
+	testing.expect_value(t, got, 15)
+
+	// Type-mismatched predicate (`tag > 10`) on UTF-8 column must be ignored conservatively.
+	mis_preds := [1]arrow.Col_Pred{{column = "tag", op = .Gt, value = i64(10)}}
+	mis_flt := arrow.Col_Filter{preds = mis_preds[:], filter_rows = true}
+	r2 := arrow.records_open_range(ipc, 0, 3, &mis_flt, .Elements, .File)
+	defer tape.destroy_records(&r2)
+	got2 := 0
+	for {
+		n := arrow.records_scan(&r2, &dem, out[:], docs[:])
+		if n == 0 { break }
+		got2 += n
+	}
+	testing.expect_value(t, r2.err, nil)
+	testing.expect_value(t, got2, 60)
+
+	// Flat batch chunk view yields 60 rows across 3 batches.
+	r3 := arrow.records_open_range(ipc, 0, 3, nil, .Elements, .File)
+	defer tape.destroy_records(&r3)
+	col_names := [2]string{"id", "missing_col"}
+	buf0: [16]tape.Node
+	buf1: [16]tape.Node
+	col_bufs := [2][]tape.Node{buf0[:], buf1[:]}
+	out_cols: [2][]tape.Node
+	total_flat := 0
+	for {
+		chunk, has_chunk, supported := arrow.records_next_flat_chunk(&r3, col_names[:], col_bufs[:], out_cols[:], 16)
+		testing.expect(t, supported)
+		if !has_chunk { break }
+		testing.expect_value(t, len(chunk.cols[0]), chunk.num_rows)
+		testing.expect(t, chunk.cols[1] == nil)
+		total_flat += chunk.num_rows
+	}
+	testing.expect_value(t, r3.err, nil)
+	testing.expect_value(t, total_flat, 60)
 }

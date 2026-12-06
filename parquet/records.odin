@@ -17,7 +17,9 @@ Records :: struct {
 	meta:          File_Meta_Data,
 	tree:          Schema_Tree,
 	rg_idx:        int,
+	rg_end:        int,          // exclusive upper RowGroup bound (-1 = all RGs)
 	row_in_rg:     int,
+	filter:        ^Stat_Filter, // optional borrowed pushdown filter (caller keeps alive)
 	steps:         u64,
 	// Currently loaded single RowGroup state.
 	schema_tolerated:   bool,
@@ -102,14 +104,90 @@ records_release :: proc(base: ^tape.Records) {
 // Opens a streaming row reader over a Parquet buffer.
 // Accepts `.Elements`, `.Lines`, or `.Concatenated` framing (with empty `path`).
 records_open :: proc(src: []u8, framing := tape.Framing.Elements, spec := Spec.Parquet, opts := Options{}, path: []tape.Step = nil) -> (r: Records) {
-	r.spec, r.loaded_rg = spec, -1
+	r.spec, r.loaded_rg, r.rg_end = spec, -1, -1
 	if build.records_init_common(&r.records, src, framing, u8(spec), u8(max(Spec)), as(spec), opts, path, {.Elements, .Lines, .Concatenated}, {}, records_release) && len(path) > 0 {
 		r.err, r.at = tape.Bad_Option{"path"}, .Done
 	}
 	return r
 }
 
-@(private = "file")
+// Opens a streaming row reader over RowGroups `[rg_lo, rg_hi)` (exclusive) with an optional borrowed `Stat_Filter`.
+records_open_range :: proc(
+	src: []u8,
+	rg_lo, rg_hi: int,
+	filter: ^Stat_Filter = nil,
+	framing := tape.Framing.Elements,
+	spec := Spec.Parquet,
+	opts := Options{},
+) -> (r: Records) {
+	r = records_open(src, framing, spec, opts)
+	r.rg_idx = max(rg_lo, 0)
+	r.rg_end = rg_hi
+	r.filter = filter
+	return r
+}
+
+// Returns the number of RowGroups in `src` after running the same footer, schema UTF-8,
+// schema tree, and duplicate-column checks as `records_scan`.
+@(require_results)
+row_group_count :: proc(src: []u8, spec := Spec.Parquet, opts := Options{}, allocator := context.allocator) -> (count: int, err: tape.Error) {
+	if u8(spec) > u8(max(Spec)) {
+		return 0, tape.Bad_Option{"spec"}
+	}
+	meta, merr := parse_footer(src, allocator, opts.budget)
+	if merr != nil {
+		return 0, merr
+	}
+	defer destroy_file_meta(&meta)
+	tolerated := false
+	if uerr := check_schema_utf8(meta.schema, .Invalid_Utf8 in opts.tolerate, &tolerated); uerr != nil {
+		return 0, uerr
+	}
+	tree, terr := build_schema_tree(&meta, tape.read_depth(opts), allocator)
+	if terr != nil {
+		return 0, terr
+	}
+	defer destroy_schema_tree(&tree)
+	if opts.dups == .Refuse && tree_has_duplicate_column(&tree) {
+		return 0, fault_at(0, .Duplicate_Column)
+	}
+	return len(meta.row_groups), nil
+}
+
+// Counts total rows from Parquet footer metadata after running the same footer, schema UTF-8,
+// schema tree, and duplicate-column checks as `records_scan`.
+@(require_results)
+count_rows :: proc(src: []u8, spec := Spec.Parquet, opts := Options{}, allocator := context.allocator) -> (count: u64, err: tape.Error) {
+	if u8(spec) > u8(max(Spec)) {
+		return 0, tape.Bad_Option{"spec"}
+	}
+	meta, merr := parse_footer(src, allocator, opts.budget)
+	if merr != nil {
+		return 0, merr
+	}
+	defer destroy_file_meta(&meta)
+	tolerated := false
+	if uerr := check_schema_utf8(meta.schema, .Invalid_Utf8 in opts.tolerate, &tolerated); uerr != nil {
+		return 0, uerr
+	}
+	tree, terr := build_schema_tree(&meta, tape.read_depth(opts), allocator)
+	if terr != nil {
+		return 0, terr
+	}
+	defer destroy_schema_tree(&tree)
+	if opts.dups == .Refuse && tree_has_duplicate_column(&tree) {
+		return 0, fault_at(0, .Duplicate_Column)
+	}
+	for &rg in meta.row_groups {
+		if rg.num_rows < 0 || u64(rg.num_rows) > max(u64) - count {
+			return 0, fault_at(0, .Bad_Footer)
+		}
+		count += u64(rg.num_rows)
+	}
+	return count, nil
+}
+
+@(private)
 records_ensure_init :: proc(r: ^Records, allocator: runtime.Allocator) -> bool {
 	if r.at == .Done {
 		return false
@@ -145,8 +223,10 @@ records_ensure_init :: proc(r: ^Records, allocator: runtime.Allocator) -> bool {
 		return false
 	}
 	r.has_dup_cols = has_dup
-	if len(meta.row_groups) > 0 {
-		if rerr := reserve(&r.retired_slabs, len(meta.row_groups)); rerr != nil {
+	end_rg := len(meta.row_groups) if r.rg_end < 0 else clamp(r.rg_end, 0, len(meta.row_groups))
+	start_rg := clamp(r.rg_idx, 0, end_rg)
+	if end_rg > start_rg {
+		if rerr := reserve(&r.retired_slabs, end_rg - start_rg); rerr != nil {
 			destroy_schema_tree(&tree)
 			destroy_file_meta(&meta)
 			r.err, r.at = rerr, .Done
@@ -155,9 +235,14 @@ records_ensure_init :: proc(r: ^Records, allocator: runtime.Allocator) -> bool {
 	}
 	r.meta = meta
 	r.tree = tree
-	r.rg_idx = 0
+	r.rg_idx = start_rg
+	r.rg_end = end_rg
 	r.row_in_rg = 0
 	r.inited = true
+	if r.rg_idx >= r.rg_end {
+		r.at = .Done
+		return false
+	}
 	r.at = .Open
 	return true
 }
@@ -179,7 +264,7 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 	if !records_ensure_init(r, allocator) {
 		return 0
 	}
-	for r.rg_idx < len(r.meta.row_groups) {
+	for r.rg_idx < r.rg_end {
 		rg := &r.meta.row_groups[r.rg_idx]
 		if !records_load_rg(r, r.rg_idx, false) {
 			return record_rg_error(r, rg, out, r.err)
@@ -254,7 +339,7 @@ records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers
 	defer delete(heap_path, allocator)
 
 	filled := 0
-	for filled < limit && r.rg_idx < len(r.meta.row_groups) {
+	for filled < limit && r.rg_idx < r.rg_end {
 		rg := &r.meta.row_groups[r.rg_idx]
 		if r.row_in_rg >= int(rg.num_rows) {
 			r.rg_idx += 1
@@ -287,10 +372,32 @@ records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers
 		r.row_in_rg += 1
 		r.index += 1
 	}
-	if r.rg_idx >= len(r.meta.row_groups) {
+	if r.rg_idx >= r.rg_end {
 		r.at = .Done
 	}
 	return filled
+}
+
+@(private = "file", require_results)
+skip_nested_row_streams :: proc "contextless" (streams: []Leaf_Stream) -> tape.Error #no_bounds_check {
+	for &ls in streams {
+		if ls.vals == nil { continue }
+		if ls.cursor >= len(ls.vals) {
+			return fault_at(0, .Bad_Data)
+		}
+		if ls.reps == nil {
+			ls.cursor += 1
+			continue
+		}
+		if ls.reps[ls.cursor] != 0 {
+			return fault_at(0, .Bad_Data)
+		}
+		ls.cursor += 1
+		for ls.cursor < len(ls.vals) && ls.reps[ls.cursor] != 0 {
+			ls.cursor += 1
+		}
+	}
+	return nil
 }
 
 // Streams row `tape.Document`s into `docs` (allocated inside `r.block`, valid until the next call or `tape.destroy_records`).
@@ -335,11 +442,38 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 		}
 	}
 
-	for r.rg_idx < len(r.meta.row_groups) && r.row_in_rg >= int(r.meta.row_groups[r.rg_idx].num_rows) {
+	pred_buf: [MAX_PUSHED_PREDS]Resolved_Pred = ---
+	n_preds := 0
+	filter_rows := false
+	if r.filter != nil && len(r.filter.preds) > 0 {
+		always_false: bool
+		n_preds, always_false = resolve_stat_preds(&r.tree, r.filter, r.has_dup_cols, pred_buf[:])
+		if always_false {
+			r.rg_idx = r.rg_end
+			r.at = .Done
+			return 0
+		}
+		filter_rows = n_preds > 0 && r.filter.filter_rows
+	}
+	active_preds := pred_buf[:n_preds]
+	if filter_rows && !all_cols && len(keep_cols) > 0 {
+		for rp in active_preds {
+			keep_cols[rp.col_idx] = true
+		}
+		all_kept := true
+		for k in keep_cols {
+			if !k { all_kept = false; break }
+		}
+		if all_kept {
+			all_cols = true
+		}
+	}
+
+	for r.rg_idx < r.rg_end && r.row_in_rg >= int(r.meta.row_groups[r.rg_idx].num_rows) {
 		r.rg_idx += 1
 		r.row_in_rg = 0
 	}
-	if r.rg_idx < len(r.meta.row_groups) && r.loaded_rg == r.rg_idx && !keep_cols_covered(r.cur_keep_cols, keep_cols, all_cols) {
+	if r.rg_idx < r.rg_end && r.loaded_rg == r.rg_idx && !keep_cols_covered(r.cur_keep_cols, keep_cols, all_cols) {
 		if !records_load_rg(r, r.rg_idx, false, keep_cols, all_cols) {
 			return 0
 		}
@@ -351,19 +485,63 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 	filled := 0
 
 	if demand != nil && r.tree.is_flat && !r.has_dup_cols && r.opts.budget.steps == 0 && can_fast_project_flat_row(demand, ncols_total, dups) {
-		return records_scan_flat_fast(r, f, demand, out, docs, limit, ncols_total, keep_cols, all_cols, dups, max_nodes, balloc)
+		if n_preds == 0 {
+			return records_scan_flat_fast(r, f, demand, out, docs, limit, ncols_total, keep_cols, all_cols, dups, max_nodes, balloc)
+		}
+		return records_scan_flat_fast_filtered(r, f, demand, out, docs, limit, ncols_total, keep_cols, all_cols, dups, max_nodes, balloc, active_preds, filter_rows)
 	}
 
-	for filled < limit && r.rg_idx < len(r.meta.row_groups) {
+	for filled < limit && r.rg_idx < r.rg_end {
 		rg := &r.meta.row_groups[r.rg_idx]
 		if r.row_in_rg >= int(rg.num_rows) {
 			r.rg_idx += 1
 			r.row_in_rg = 0
 			continue
 		}
+		if r.row_in_rg == 0 && n_preds > 0 && !resolved_rg_may_match(rg, &r.tree, active_preds) {
+			r.rg_idx += 1
+			continue
+		}
 		if r.loaded_rg != r.rg_idx {
 			if !records_load_rg(r, r.rg_idx, filled > 0, keep_cols, all_cols) {
 				return filled
+			}
+		}
+
+		if filter_rows {
+			matched := true
+			if r.tree.is_flat {
+				for rp in active_preds {
+					if !row_cell_matches_pred(r.cur_slab, r.cur_flat_cols[rp.col_idx][r.row_in_rg], rp.pred) {
+						matched = false
+						break
+					}
+				}
+			} else {
+				for rp in active_preds {
+					ls := &r.cur_streams[rp.leaf_idx]
+					if ls.cursor >= len(ls.vals) || !row_cell_matches_pred(r.cur_slab, ls.vals[ls.cursor], rp.pred) {
+						matched = false
+						break
+					}
+				}
+			}
+			if !matched {
+				if !r.tree.is_flat {
+					if serr := skip_nested_row_streams(r.cur_streams); serr != nil {
+						r.err, r.at = serr, .Done
+						return filled
+					}
+				}
+				r.row_in_rg += 1
+				r.index += 1
+				if !r.tree.is_flat && r.row_in_rg == int(rg.num_rows) {
+					if verr := verify_streams_consumed(r.cur_streams); verr != nil {
+						r.err, r.at = verr, .Done
+						return filled
+					}
+				}
+				continue
 			}
 		}
 
@@ -402,7 +580,7 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 		}
 	}
 
-	if r.rg_idx >= len(r.meta.row_groups) {
+	if r.rg_idx >= r.rg_end {
 		r.at = .Done
 	}
 	return filled

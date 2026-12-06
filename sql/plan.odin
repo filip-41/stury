@@ -476,7 +476,7 @@ finalize_collector :: proc(sc: ^Source_Collector, out_alloc: runtime.Allocator) 
 
 @(private = "file")
 build_serial_whys :: proc(prog: ^Program, ds: ^Demand_Set, alloc: runtime.Allocator) -> (res: []string, err: runtime.Allocator_Error) {
-	pipe_serial := prog.exec_mode == .Pipeline && !is_parallel_algebraic_group(prog) && !is_parallel_stream_limit(prog)
+	pipe_serial := prog.exec_mode == .Pipeline && !is_parallel_algebraic_group(prog) && !is_parallel_stream_limit(prog) && !is_parallel_topk(prog)
 	if !pipe_serial && len(ds.extra_serial) == 0 {
 		return nil, nil
 	}

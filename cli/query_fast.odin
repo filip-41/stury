@@ -60,6 +60,24 @@ can_direct_tabular_route :: proc "contextless" (o: ^Options, cfg: ^Render_Config
 }
 
 @(private = "file")
+static_tab_emit :: proc(d: rawptr, b: []u8) -> bool {
+	st := (^Static_Tab_Sink)(d)
+	if len(b) == 0 { return true }
+	if !st.header_emitted {
+		st.header_emitted = true
+		if len(st.header) > 0 && !out_stream_bytes(st.osink, st.header) {
+			return false
+		}
+	}
+	return out_stream_bytes(st.osink, b)
+}
+
+@(private = "file")
+can_parallel_static_tab :: proc "contextless" (o: ^Options, cfg: ^Render_Config, sh: ^Shared_Query_State, total_files: int) -> bool {
+	return sh != nil && cfg.to_tabular && len(sh.static_tab_cols) >= 2 && can_direct_tabular(o, cfg, cfg.to_spec) && total_files == 1 && !o.exit_status && !o.where_mode
+}
+
+@(private = "file")
 route_opts_for :: proc "contextless" (
 	o: ^Options,
 	cfg: ^Render_Config,
@@ -69,6 +87,7 @@ route_opts_for :: proc "contextless" (
 	file_count, input_bytes, total_files: int,
 	has_each_cb, has_pred_cb: bool,
 	disable_direct_extra := false,
+	par_tabular_ok := false,
 ) -> engine.Route_Options {
 	fe, ok := engine.entry_of_spec(sp)
 	to_is_yaml := false
@@ -83,7 +102,7 @@ route_opts_for :: proc "contextless" (
 		file_count                = file_count,
 		input_bytes               = input_bytes,
 		allow_rerun_whole         = true,
-		serial_eval_ctx           = cfg.one_doc || cfg.to_columnar || to_is_yaml || cfg.to_render != .None || (cfg.to_tabular && !can_direct_tabular_route(o, cfg, plan, sp, total_files)) || (o.sql && (o.budget.steps > 0 || o.budget.memory > 0)),
+		serial_eval_ctx           = cfg.one_doc || cfg.to_columnar || to_is_yaml || cfg.to_render != .None || (cfg.to_tabular && !par_tabular_ok && !can_direct_tabular_route(o, cfg, plan, sp, total_files)) || (o.sql && (o.budget.steps > 0 || o.budget.memory > 0)),
 		disable_projection_direct = disable_direct_extra || projection_direct_blocked(o, cfg, plan, total_files),
 		disable_spine_parallel    = !has_each_cb,
 		disable_conditional_whole = plan != nil && plan.hints.conditional.cmp.op == .None && !has_pred_cb,
@@ -105,9 +124,10 @@ decide_file_route :: proc(
 	alloc: runtime.Allocator,
 	total_files := 1,
 	disable_direct_extra := false,
+	par_tabular_ok := false,
 ) -> (dec: engine.Decision, eff_fr: engine.Framing) {
 	eff_fr = fr
-	ropts := route_opts_for(o, cfg, plan, sp, runner, file_count, input_bytes, total_files, has_each_cb, has_pred_cb, disable_direct_extra)
+	ropts := route_opts_for(o, cfg, plan, sp, runner, file_count, input_bytes, total_files, has_each_cb, has_pred_cb, disable_direct_extra, par_tabular_ok)
 	dec = engine.decide(plan, sp, eff_fr, ropts)
 	if e, ok := engine.entry_of_spec(sp); ok && eff_fr == .Single && !o.seq {
 		keep_single := dec.kind == .Spine_Parallel ||
@@ -380,7 +400,9 @@ exec_query_on_bytes :: proc(
 		has_pred_cb = eff_plan.hints.conditional.active && eff_plan.hints.conditional.cmp.op == .None
 	}
 	tab_headed := cfg.to_tabular && ex.tw != nil && engine.dsv_writer_headed(ex.tw)
-	dec, eff_fr := decide_file_route(o, cfg, eff_plan, sp, fr, len(b), runner, 1, has_each_cb, has_pred_cb, stderr_w, alloc, total_files = total_files, disable_direct_extra = tab_headed)
+	is_par_sql_merge := sh.lang == .Sql && stury.sql_is_parallel_merge_pipeline(sh.sql_prog)
+	par_tab_ok := is_par_sql_merge || (!tab_headed && can_parallel_static_tab(o, cfg, sh, total_files))
+	dec, eff_fr := decide_file_route(o, cfg, eff_plan, sp, fr, len(b), runner, 1, has_each_cb, has_pred_cb, stderr_w, alloc, total_files = total_files, disable_direct_extra = tab_headed, par_tabular_ok = par_tab_ok)
 	if sh.lang == .Sql {
 		worker.sql_framed = eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Elements || eff_fr == .Members
 		worker.sql_reset_on_taint = eff_fr == .Single && fidx == 0
@@ -393,8 +415,8 @@ exec_query_on_bytes :: proc(
 		dec.parallel = false
 	}
 
-	decide_concat_fallback :: proc(o: ^Options, cfg: ^Render_Config, plan: ^query.Plan, sp: engine.Spec, runner: ^tape.Runner, nbytes, total_files: int, has_each_cb, has_pred_cb, tab_headed: bool) -> engine.Decision {
-		return engine.decide(plan, sp, .Concatenated, route_opts_for(o, cfg, plan, sp, runner, 1, nbytes, total_files, has_each_cb, has_pred_cb, tab_headed))
+	decide_concat_fallback :: proc(o: ^Options, cfg: ^Render_Config, plan: ^query.Plan, sp: engine.Spec, runner: ^tape.Runner, nbytes, total_files: int, has_each_cb, has_pred_cb, tab_headed, par_tab_ok: bool) -> engine.Decision {
+		return engine.decide(plan, sp, .Concatenated, route_opts_for(o, cfg, plan, sp, runner, 1, nbytes, total_files, has_each_cb, has_pred_cb, tab_headed, par_tab_ok))
 	}
 
 	can_fallback_concat := eff_fr == .Single && promote_single_framing(dec.entry, eff_fr) == .Concatenated
@@ -404,7 +426,7 @@ exec_query_on_bytes :: proc(
 		if pcode := plan_pin_apply(pin, &dec, stderr_w, alloc); pcode != EXIT_OK { return {}, pcode }
 		pin_applied = true
 	} else if pin_active && pin.has_expected && !engine.compare_plan_pin(pin.expected, engine.plan_pin_of(&dec)) {
-		cand2 := decide_concat_fallback(o, cfg, eff_plan, sp, runner, len(b), total_files, has_each_cb, has_pred_cb, tab_headed)
+		cand2 := decide_concat_fallback(o, cfg, eff_plan, sp, runner, len(b), total_files, has_each_cb, has_pred_cb, tab_headed, par_tab_ok)
 		if !engine.compare_plan_pin(pin.expected, engine.plan_pin_of(&cand2)) || engine.validate(b, sp, ro, alloc) == nil {
 			if pcode := plan_pin_apply(pin, &dec, stderr_w, alloc); pcode != EXIT_OK { return {}, pcode }
 			pin_applied = true
@@ -420,10 +442,11 @@ exec_query_on_bytes :: proc(
 
 	direct_tab_ok := can_direct_tabular_route(o, cfg, eff_plan, sp, total_files) && (ex.tw == nil || !engine.dsv_writer_headed(ex.tw))
 	use_direct := dec.kind == .Projection_Direct || (dec.kind == .Conditional_Whole && direct_tab_ok)
-	if use_direct && cfg.to_tabular && ex.tw != nil && total_files == 1 && !engine.dsv_writer_headed(ex.tw) {
+	use_static_tab := !use_direct && !is_par_sql_merge && !tab_headed && can_parallel_static_tab(o, cfg, sh, total_files)
+	if (use_direct || use_static_tab) && cfg.to_tabular && ex.tw != nil && total_files == 1 && !engine.dsv_writer_headed(ex.tw) {
 		_ = finish_tab_writer(worker, osink, stderr_w, alloc)
 	}
-	if !use_direct && cfg.to_tabular && !ensure_tab_writer(o, cfg, worker, osink, alloc) {
+	if !use_direct && !use_static_tab && !is_par_sql_merge && cfg.to_tabular && !ensure_tab_writer(o, cfg, worker, osink, alloc) {
 		return {err = .Write_Error}, EXIT_OK
 	}
 
@@ -458,28 +481,41 @@ exec_query_on_bytes :: proc(
 		bad_ctx^ = {qw = qw, osink = osink, display = disp, src = b, sp = sp, fr = eff_fr, ignoring = true, skip_active = skip_active, stderr_w = stderr_w, alloc = alloc}
 	}
 	eff_emit := select_direct_emit(sh, cfg, osink, emit, use_direct)
-	sopts := make_session_exec_opts(o, cfg, eff_plan, sh, eff_emit, ro, runner, bad_cb, bad_ctx, skip_active, fidx, disp, allow_direct_tab = direct_tab_ok)
+	if use_static_tab {
+		sh.static_tab_sink = {osink = osink, header = sh.static_tab_header}
+		sh.static_tab_active = true
+		eff_emit = {fn = static_tab_emit, data = &sh.static_tab_sink}
+	}
+	sopts := make_session_exec_opts(o, cfg, eff_plan, sh, eff_emit, ro, runner, bad_cb, bad_ctx, skip_active, fidx, disp, allow_direct_tab = direct_tab_ok || use_static_tab)
 	res = stury.session_execute_bytes(&sh.session, worker, eff_plan, &dec, b, sopts)
 	sh.direct_tab_active, sh.direct_tab.suppress_next_hdr = false, false
+	sh.static_tab_active = false
 
 	if res.err == .Read_Error && res.emitted == 0 && can_fallback_concat {
 		if f, is_f := res.read_err.(tape.Fault); is_f && f.kind == .Bad_Char {
 			if sh.lang == .Sql {
 				worker.sql_reset_on_taint = false
 			}
-			dec2 := decide_concat_fallback(o, cfg, eff_plan, sp, runner, len(b), total_files, has_each_cb, has_pred_cb, tab_headed)
+			dec2 := decide_concat_fallback(o, cfg, eff_plan, sp, runner, len(b), total_files, has_each_cb, has_pred_cb, tab_headed, par_tab_ok)
 			if pin_active {
 				if pcode := plan_pin_apply(pin, &dec2, stderr_w, alloc); pcode != EXIT_OK { return {}, pcode }
 				pin_applied = true
 			}
 			use_direct2 := dec2.kind == .Projection_Direct
-			if !use_direct2 && cfg.to_tabular && !ensure_tab_writer(o, cfg, worker, osink, alloc) {
+			use_static_tab2 := !use_direct2 && !is_par_sql_merge && !tab_headed && can_parallel_static_tab(o, cfg, sh, total_files)
+			if !use_direct2 && !use_static_tab2 && !is_par_sql_merge && cfg.to_tabular && !ensure_tab_writer(o, cfg, worker, osink, alloc) {
 				return {err = .Write_Error}, EXIT_OK
 			}
 			sopts2 := sopts
 			sopts2.emit = select_direct_emit(sh, cfg, osink, emit, use_direct2)
+			if use_static_tab2 {
+				sh.static_tab_sink = {osink = osink, header = sh.static_tab_header}
+				sh.static_tab_active = true
+				sopts2.emit = {fn = static_tab_emit, data = &sh.static_tab_sink}
+			}
 			res = stury.session_execute_bytes(&sh.session, worker, eff_plan, &dec2, b, sopts2)
 			sh.direct_tab_active, sh.direct_tab.suppress_next_hdr = false, false
+			sh.static_tab_active = false
 		}
 	}
 	if pin_active && !pin_applied {

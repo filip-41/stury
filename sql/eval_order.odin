@@ -23,8 +23,28 @@ release_output_row_parts :: proc(h: ^query.Heap, val: query.Value, keys: []query
 	delete(keys, query.heap_allocator(h))
 }
 
-@(private = "file")
+@(private)
 MAX_TOPK_HEAP :: 16_384
+
+@(private = "file")
+expr_is_flat_col_path :: proc "contextless" (e: ^Expr) -> bool {
+	if e == nil {
+		return true
+	}
+	#partial switch e.kind {
+	case .Literal:
+		return e.lit_num_raw == ""
+	case .Param:
+		return true
+	case .Path:
+		if e.alias_ref >= 0 || e.whole_row || e.is_outer || e.table_idx > 0 || len(e.steps) != 1 {
+			return false
+		}
+		_, is_name := e.steps[0].(tape.Name)
+		return is_name
+	}
+	return false
+}
 
 @(private = "file")
 expr_safe_to_defer :: proc(e: ^Expr, depth := 0) -> bool {
@@ -60,6 +80,9 @@ configure_topk :: proc(run: ^Run, s: ^Select_Stmt) {
 	run.topk_cap = 0
 	run.topk_defer_select = false
 	run.topk_order_safe = false
+	run.topk_flat_paths_only = false
+	run.topk_verified_partial = nil
+	run.topk_verified_format = nil
 	run.order_seq = 0
 	if run.use_groups || run.stream_limit || s.is_distinct || len(s.order_by) == 0 || !s.has_limit || s.limit <= 0 {
 		return
@@ -71,16 +94,22 @@ configure_topk :: proc(run: ^Run, s: ^Select_Stmt) {
 	run.topk_cap = int(off + s.limit)
 
 	can_defer := true
+	flat_only := true
 	for item in s.items {
-		if item.kind == .Expr && !expr_safe_to_defer(item.expr) {
+		if item.kind != .Expr || !expr_safe_to_defer(item.expr) {
 			can_defer = false
+			flat_only = false
 			break
+		}
+		if !expr_is_flat_col_path(item.expr) {
+			flat_only = false
 		}
 	}
 	if can_defer {
 		for oi in s.order_by {
 			if oi.ordinal > 0 || expr_uses_select_alias(oi.expr) {
 				can_defer = false
+				flat_only = false
 				break
 			}
 		}
@@ -91,10 +120,70 @@ configure_topk :: proc(run: ^Run, s: ^Select_Stmt) {
 	for i in 1 ..< len(s.order_by) {
 		if !expr_safe_to_defer(s.order_by[i].expr) {
 			order_safe = false
+			flat_only = false
 			break
+		}
+		if !expr_is_flat_col_path(s.order_by[i].expr) {
+			flat_only = false
 		}
 	}
 	run.topk_order_safe = order_safe
+	run.topk_flat_paths_only = can_defer && flat_only
+}
+
+// Verifies that all deferred `SELECT` and secondary `ORDER BY` 1-step column paths are safely
+// covered by a partial row document without tainting; caches the verified `tape.Partial` template
+// pointer so subsequent rows in the same batch pay a single pointer comparison.
+@(private = "file")
+topk_partial_defer_ok :: proc(run: ^Run, s: ^Select_Stmt, tuple: []query.Value) -> bool {
+	if !run.topk_flat_paths_only || len(tuple) != 1 || tuple[0].kind != .Node {
+		return false
+	}
+	d := (^query.Doc_Block)(tuple[0].p)
+	if tape.Node_Index(tuple[0].n) != tape.ROOT || d.doc.partial == nil {
+		return false
+	}
+	if d.doc.partial == run.topk_verified_partial && d.doc.format == run.topk_verified_format {
+		return true
+	}
+	h := run.h
+	prev_rows := run.ec.rows
+	run.ec.rows = tuple
+	defer run.ec.rows = prev_rows
+	for item in s.items {
+		if item.kind != .Expr || item.expr == nil || item.expr.kind != .Path {
+			continue
+		}
+		v, ok := eval_operand_borrowed(&run.ec, item.expr)
+		partial := query.value_has_partial(v)
+		if v.held {
+			query.release(h, v)
+		}
+		if !ok || h.tainted || partial {
+			h.tainted = false
+			run.ec.end = .Done
+			return false
+		}
+	}
+	for i in 1 ..< len(s.order_by) {
+		e := s.order_by[i].expr
+		if e == nil || e.kind != .Path {
+			continue
+		}
+		v, ok := eval_operand_borrowed(&run.ec, e)
+		partial := query.value_has_partial(v)
+		if v.held {
+			query.release(h, v)
+		}
+		if !ok || h.tainted || partial {
+			h.tainted = false
+			run.ec.end = .Done
+			return false
+		}
+	}
+	run.topk_verified_partial = d.doc.partial
+	run.topk_verified_format = d.doc.format
+	return true
 }
 
 // Materializes plain numeric `.Node` order keys into inline `.Int`/`.Double` values so comparisons
@@ -215,7 +304,7 @@ buffer_output_row :: proc(
 	alloc := query.heap_allocator(h)
 
 	// Fast key-first pruning when the bounded top-K max-heap is full and `SELECT` projection can be deferred.
-	if run.topk_cap > 0 && len(dst^) == run.topk_cap && run.topk_defer_select && !run.ec.has_steps && !tuple_has_partial(tuple) {
+	if run.topk_cap > 0 && len(dst^) == run.topk_cap && run.topk_defer_select && !run.ec.has_steps && (!tuple_has_partial(tuple) || topk_partial_defer_ok(run, s, tuple)) {
 		seq := run.order_seq
 		run.order_seq += 1
 
@@ -560,6 +649,133 @@ finalize_output_rows :: proc(
 		rows[idx].val = query.ABSENT
 		if end := emit_checked(run, val, emit, data); end != .Done {
 			return end
+		}
+	}
+	return .Done
+}
+
+// Merges `src`'s bounded top-K max-heap into `dst` in ascending `src.orig_idx` order so deterministic
+// stable tie-breaking across chunks matches serial execution.
+@(private)
+topk_merge_into :: proc(dst, src: ^Run) -> Run_End {
+	if dst == nil || src == nil || dst.h == nil || src.h == nil || dst.prog == nil || dst.prog.stmt == nil {
+		return .Failed
+	}
+	if src.h.tainted || src.h.err.kind != .None {
+		propagate_src_err(dst.h, src.h)
+		return map_heap_end(dst.h)
+	}
+	n := len(src.out_rows)
+	if n == 0 {
+		return .Done
+	}
+	dh := dst.h
+	sh := src.h
+	dalloc := query.heap_allocator(dh)
+	s := dst.prog.stmt
+	order_by := s.order_by
+
+	// Sort indices of `src.out_rows` by ascending `orig_idx` (insertion sort over <= MAX_TOPK_HEAP rows).
+	idx_stack: [64]int = ---
+	idx_heap: []int
+	idxs: []int
+	if n <= len(idx_stack) {
+		idxs = idx_stack[:n]
+	} else {
+		ih, ierr := make([]int, n, dalloc)
+		if ierr != nil {
+			dst.err_msg = "memory budget exceeded"
+			return .Exceeded
+		}
+		idx_heap = ih
+		idxs = ih
+	}
+	defer if idx_heap != nil { delete(idx_heap, dalloc) }
+	for i in 0 ..< n {
+		idxs[i] = i
+	}
+	for i in 1 ..< n {
+		key := idxs[i]
+		ko := src.out_rows[key].orig_idx
+		j := i - 1
+		for j >= 0 && src.out_rows[idxs[j]].orig_idx > ko {
+			idxs[j + 1] = idxs[j]
+			j -= 1
+		}
+		idxs[j + 1] = key
+	}
+
+	for si in idxs {
+		srow := &src.out_rows[si]
+		nk := len(srow.keys)
+		ckeys, kerr := make([]query.Value, nk, dalloc)
+		if kerr != nil {
+			dst.err_msg = "memory budget exceeded"
+			return .Exceeded
+		}
+		k_ok := true
+		for ki in 0 ..< nk {
+			kv, kst := copy_value_to_heap(dh, sh, srow.keys[ki])
+			if kst != .Ok {
+				for j in 0 ..< ki { query.release(dh, ckeys[j]) }
+				delete(ckeys, dalloc)
+				k_ok = false
+				break
+			}
+			ckeys[ki] = kv
+		}
+		if !k_ok {
+			return map_heap_end(dh)
+		}
+
+		seq := dst.order_seq
+		dst.order_seq += 1
+
+		if len(dst.out_rows) == dst.topk_cap {
+			probe := Output_Row{keys = ckeys, orig_idx = seq}
+			cmp, cend := compare_output_rows_stable(dst, order_by, probe, dst.out_rows[0])
+			if cend != .Done {
+				for kv in ckeys { query.release(dh, kv) }
+				delete(ckeys, dalloc)
+				return cend
+			}
+			if cmp >= 0 {
+				for kv in ckeys { query.release(dh, kv) }
+				delete(ckeys, dalloc)
+				continue
+			}
+		}
+
+		cval, vst := copy_value_to_heap(dh, sh, srow.val)
+		if vst != .Ok {
+			for kv in ckeys { query.release(dh, kv) }
+			delete(ckeys, dalloc)
+			return map_heap_end(dh)
+		}
+
+		cand := Output_Row{val = cval, keys = ckeys, orig_idx = seq}
+		if len(dst.out_rows) < dst.topk_cap {
+			if cap(dst.out_rows) == 0 {
+				if rerr := reserve(&dst.out_rows, min(dst.topk_cap, 256)); rerr != nil {
+					release_output_row_parts(dh, cval, ckeys)
+					dst.err_msg = "memory budget exceeded"
+					return .Exceeded
+				}
+			}
+			if _, aerr := append(&dst.out_rows, cand); aerr != nil {
+				release_output_row_parts(dh, cval, ckeys)
+				dst.err_msg = "memory budget exceeded"
+				return .Exceeded
+			}
+			if uend := topk_sift_up(dst, order_by, dst.out_rows[:], len(dst.out_rows) - 1); uend != .Done {
+				return uend
+			}
+		} else {
+			release_output_row_parts(dh, dst.out_rows[0].val, dst.out_rows[0].keys)
+			dst.out_rows[0] = cand
+			if dend := topk_sift_down(dst, order_by, dst.out_rows[:], 0); dend != .Done {
+				return dend
+			}
 		}
 	}
 	return .Done

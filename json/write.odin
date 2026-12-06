@@ -37,6 +37,58 @@ write_to :: proc(sink: io.Writer, doc: ^tape.Document, spec := Spec.Json, opts :
 	return write.to_sink(sink, doc, u8(spec), opts, allocator, write_out)
 }
 
+// Writes every top-level element of an array document into `sink` as `.Lines` / `.Seq` records,
+// reusing a single `write.SINK_BYTES` buffer across all elements instead of reallocating per row.
+write_array_records_to :: proc(sink: io.Writer, doc: ^tape.Document, spec := Spec.Json, opts := Write_Options{}, allocator := context.allocator) -> (dropped: tape.Facts, err: Write_Error) {
+	if sink.procedure == nil {
+		return {}, tape.Bad_Option{"sink"}
+	}
+	if u8(spec) > u8(max(Spec)) {
+		return {}, tape.Bad_Option{"spec"}
+	}
+	row_opts := opts
+	row_opts.indent = 0
+	row_opts.tab = false
+	if row_opts.framing == .None {
+		row_opts.framing = .Lines
+	}
+	if cerr := check_write_opts(row_opts); cerr != nil {
+		return {}, cerr
+	}
+	if len(doc.nodes) == 0 || doc.nodes[0].kind != .Array {
+		return write_to(sink, doc, spec, opts, allocator)
+	}
+	out: write.Out
+	if serr := write.out_start(&out, allocator, sink, 0); serr != nil {
+		return {}, serr
+	}
+	r := tape.Reader{doc = doc}
+	it, _, it_err := tape.children(r, tape.ROOT, allocator)
+	if it_err != nil {
+		write.out_drop(&out)
+		return {}, it_err
+	}
+	defer tape.destroy_children(&it)
+	for {
+		_, elem, p := tape.next_child(r, &it, .All)
+		if p != .Found {
+			break
+		}
+		row_opts.node = elem
+		dr, werr := write_out(&out, doc, u8(spec), row_opts, allocator)
+		if werr != nil {
+			write.out_drop(&out)
+			return dropped, werr
+		}
+		dropped += dr
+	}
+	_, ferr := write.out_finish(&out)
+	if ferr != nil {
+		return {}, ferr
+	}
+	return dropped, nil
+}
+
 @(private)
 write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Options, allocator: runtime.Allocator) -> (tape.Facts, write.Error) {
 	if spec > u8(max(Spec)) {

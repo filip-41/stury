@@ -6,7 +6,7 @@ import "stury:lib/query"
 // Parallel algebraic `Group_Table` cross-heap reduction (`group_table_merge`).
 // Uses an explicit heap stack in `copy_value_to_heap` and propagates `src_h` taint, budget, and depth errors onto `dst_h`.
 
-@(private = "file")
+@(private)
 propagate_src_err :: proc(dst_h, src_h: ^query.Heap) {
 	if src_h.tainted {
 		dst_h.tainted = true
@@ -45,7 +45,7 @@ copy_scalar_to_heap :: proc(dst_h: ^query.Heap, v: query.Value) -> (out: query.V
 }
 
 // Iterative deep copy of `v` from `src_h` onto `dst_h`.
-@(private = "file")
+@(private)
 copy_value_to_heap :: proc(dst_h, src_h: ^query.Heap, v: query.Value) -> (out: query.Value, st: query.Status) {
 	if dst_h == src_h {
 		return query.retain(v), .Ok

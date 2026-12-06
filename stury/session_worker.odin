@@ -502,7 +502,14 @@ session_worker_hook_merge :: proc(pctx: rawptr, _: int, wctx: rawptr) -> engine.
 	if parent.session == nil || parent.session.lang != .Sql || parent.session.sql_prog == nil {
 		return .None
 	}
-	end := sql.run_merge_groups(&parent.sql_run, &child.sql_run)
+	end: sql.Run_End
+	if parent.sql_run.use_groups {
+		end = sql.run_merge_groups(&parent.sql_run, &child.sql_run)
+	} else if parent.sql_run.topk_cap > 0 {
+		end = sql.run_merge_topk(&parent.sql_run, &child.sql_run)
+	} else {
+		return .None
+	}
 	if end != .Done {
 		ee := finish_sql_run_end(parent, end, .None)
 		session_merge_outcome(parent.session, parent, {file_idx = max(int), lo = max(u64), rec_idx = max(u64)}, ee, false)

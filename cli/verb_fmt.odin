@@ -117,24 +117,13 @@ format_single_doc_to :: proc(
 		}
 		if need_tabular_records {
 			if len(doc.nodes) > 0 && doc.nodes[0].kind == .Array {
-				r := tape.Reader{doc = &doc}
-				it, _, cerr := tape.children(r, tape.ROOT, alloc)
-				if cerr != nil { return {}, engine.Write_Error(cerr) }
-				defer tape.destroy_children(&it)
 				row_wopts := eff_wopts
 				row_wopts.indent = 0
 				row_wopts.tab = false
 				row_wopts.framing = .Seq if o.to_framing == .Seq else .Lines
-				total_dr: tape.Facts
-				for {
-					_, elem, p := tape.next_child(r, &it, .All)
-					if p != .Found { break }
-					row_wopts.node = elem
-					wdr, werr := engine.write_to(eff_w, &doc, to_sp, row_wopts, alloc)
-					if werr != nil { return total_dr, werr }
-					total_dr += wdr
-				}
-				return total_dr, nil
+				wdr, werr := engine.write_json_array_records_to(eff_w, &doc, to_sp, row_wopts, alloc)
+				if werr != nil { return wdr, werr }
+				return wdr, nil
 			}
 			wdr, werr := engine.write_to(eff_w, &doc, to_sp, eff_wopts, alloc)
 			if werr != nil { return wdr, werr }

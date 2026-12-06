@@ -24,9 +24,69 @@ is_static_path_expr :: proc "contextless" (e: ^Expr) -> bool {
 	return true
 }
 
+@(private = "file")
+collect_sql_column_preds :: proc(e: ^Expr, out: ^[dynamic]query.Column_Pred, depth := 0) {
+	if e == nil || depth > 32 || len(out^) >= 16 {
+		return
+	}
+	if e.kind == .Binary && e.binary_op == .And {
+		collect_sql_column_preds(e.a, out, depth + 1)
+		collect_sql_column_preds(e.b, out, depth + 1)
+		return
+	}
+	if e.kind != .Binary {
+		return
+	}
+	op: query.Compare_Op
+	#partial switch e.binary_op {
+	case .Eq: op = .Eq
+	case .Ne: op = .Ne
+	case .Lt: op = .Lt
+	case .Le: op = .Le
+	case .Gt: op = .Gt
+	case .Ge: op = .Ge
+	case:
+		return
+	}
+	path_e, lit_e: ^Expr
+	if is_static_path_expr(e.a) && !e.a.is_outer && e.a.table_idx <= 0 && e.b != nil && e.b.kind == .Literal && e.b.lit_num_raw == "" {
+		path_e, lit_e = e.a, e.b
+	} else if is_static_path_expr(e.b) && !e.b.is_outer && e.b.table_idx <= 0 && e.a != nil && e.a.kind == .Literal && e.a.lit_num_raw == "" {
+		path_e, lit_e = e.b, e.a
+		op = flip_compare_op(op)
+	} else {
+		return
+	}
+	if len(path_e.steps) != 1 {
+		return
+	}
+	nm, is_name := path_e.steps[0].(tape.Name)
+	if !is_name {
+		return
+	}
+	lt := query.type_of(lit_e.literal)
+	if lt != .Number && lt != .String && lt != .True && lt != .False {
+		return
+	}
+	_, _ = append(out, query.Column_Pred{
+		column    = string(nm),
+		op        = op,
+		sql_nulls = true,
+		literal   = lit_e.literal,
+	})
+}
+
 @(private)
 extract_record_hints :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_alloc: runtime.Allocator) -> runtime.Allocator_Error {
 	s := prog.stmt
+	if !stmt_is_deferred(prog) && s.from.source == .Main && len(s.from.path) == 0 && len(s.joins) == 0 && s.where_expr != nil {
+		preds := make([dynamic]query.Column_Pred, 0, 4, scratch)
+		collect_sql_column_preds(s.where_expr, &preds)
+		if len(preds) > 0 {
+			cloned := slice.clone(preds[:], out_alloc) or_return
+			plan.hints.column_preds = cloned
+		}
+	}
 	if prog.exec_mode != .Row_Stream || s.from.source != .Main || len(s.from.path) > 0 || len(s.joins) > 0 {
 		return nil
 	}
