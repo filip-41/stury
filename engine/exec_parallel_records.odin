@@ -35,6 +35,8 @@ Coarse_Chunk_Slot :: struct {
 	out_buf:           [dynamic]u8,
 	offs, lens:        [dynamic]int,
 	events:            [dynamic]Coarse_Event,
+	wctx:              rawptr,
+	wctx_idx:          int,
 	records:           u64,
 	emitted_items:     u64,
 	item_count:        u64,
@@ -74,6 +76,8 @@ coarse_chunk_slot_reset :: proc(s: ^Coarse_Chunk_Slot, base_idx := u64(0)) {
 	clear(&s.offs)
 	clear(&s.lens)
 	clear(&s.events)
+	s.wctx = nil
+	s.wctx_idx = 0
 	s.records = 0
 	s.emitted_items = 0
 	s.item_count = 0
@@ -82,6 +86,37 @@ coarse_chunk_slot_reset :: proc(s: ^Coarse_Chunk_Slot, base_idx := u64(0)) {
 	s.write_err = nil
 	s.tainted = false
 	s.read_err_fallback = false
+}
+
+@(private)
+release_coarse_slot_workers :: proc(slots: []Coarse_Chunk_Slot, opts: ^Exec_Options) {
+	if opts == nil || opts.workers.fini == nil {
+		for &s in slots {
+			s.wctx = nil
+		}
+		return
+	}
+	for &s in slots {
+		if s.wctx != nil {
+			wctx, widx := s.wctx, s.wctx_idx
+			s.wctx = nil
+			opts.workers.fini(opts.eval_ctx, widx, wctx)
+		}
+	}
+}
+
+@(private)
+merge_coarse_slot_worker :: proc(slot: ^Coarse_Chunk_Slot, opts: ^Exec_Options) -> Exec_Error {
+	if slot.wctx == nil {
+		return .None
+	}
+	wctx, widx := slot.wctx, slot.wctx_idx
+	slot.wctx = nil
+	merr := opts.workers.merge(opts.eval_ctx, widx, wctx) if opts.workers.merge != nil else Exec_Error.None
+	if opts.workers.fini != nil {
+		opts.workers.fini(opts.eval_ctx, widx, wctx)
+	}
+	return merr
 }
 
 @(private)
@@ -340,8 +375,13 @@ exec_records_coarse_parallel :: proc(
 
 		wctx := j.opts.eval_ctx
 		has_wctx := false
-		defer if has_wctx && j.opts.workers.fini != nil {
-			j.opts.workers.fini(j.opts.eval_ctx, chunk_idx, wctx)
+		defer if has_wctx {
+			if j.opts.workers.merge != nil {
+				slot.wctx = wctx
+				slot.wctx_idx = chunk_idx
+			} else if j.opts.workers.fini != nil {
+				j.opts.workers.fini(j.opts.eval_ctx, chunk_idx, wctx)
+			}
 		}
 
 		ec := Rec_Emit_Ctx{slot = slot, coalesce = j.opts.coalesce_emit}
@@ -505,6 +545,7 @@ exec_records_coarse_parallel :: proc(
 		}
 		job.chunks, job.wave_base = wave_chunks, wave_chunk_base
 		tape.fan_each(ro.runner, wave_n, run_chunk, &job)
+		defer release_coarse_slot_workers(slots[:wave_n], opts)
 
 		for k in 0 ..< wave_n {
 			slot := &slots[k]
@@ -527,6 +568,13 @@ exec_records_coarse_parallel :: proc(
 					if k + 1 < wave_n { notify_worker_fallback(opts, opts.file_index, wave_chunks[k + 1].lo) }
 					res.err, res.read_err, res.write_err = slot.err, slot.read_err, slot.write_err
 					return res, true
+				}
+				if opts.workers.merge != nil {
+					if merr := merge_coarse_slot_worker(slot, opts); merr != .None {
+						if k + 1 < wave_n { notify_worker_fallback(opts, opts.file_index, wave_chunks[k + 1].lo) }
+						res.err = merr
+						return res, true
+					}
 				}
 				continue
 			}
@@ -552,6 +600,13 @@ exec_records_coarse_parallel :: proc(
 						return res, true
 					}
 				case .Tainted_Rec:
+					if opts.workers.merge != nil {
+						if merr := merge_coarse_slot_worker(slot, opts); merr != .None {
+							if k + 1 < wave_n { notify_worker_fallback(opts, opts.file_index, wave_chunks[k + 1].lo) }
+							res.err = merr
+							return res, true
+						}
+					}
 					rec_idx := res.records
 					res.records += 1
 					raw := record_slice(src, ev.rec)
@@ -582,6 +637,13 @@ exec_records_coarse_parallel :: proc(
 				if k + 1 < wave_n { notify_worker_fallback(opts, opts.file_index, wave_chunks[k + 1].lo) }
 				res.err, res.read_err, res.write_err = slot.err, slot.read_err, slot.write_err
 				return res, true
+			}
+			if opts.workers.merge != nil {
+				if merr := merge_coarse_slot_worker(slot, opts); merr != .None {
+					if k + 1 < wave_n { notify_worker_fallback(opts, opts.file_index, wave_chunks[k + 1].lo) }
+					res.err = merr
+					return res, true
+				}
 			}
 		}
 	}

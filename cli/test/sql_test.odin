@@ -619,3 +619,46 @@ cli_sql_embed_jq_error_and_slurp_csv :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.stdout, "{\"city\":\"Oslo\"}\n{\"city\":\"Bergen\"}\n{\"city\":\"Trondheim\"}\n")
 	}
 }
+
+@(test)
+cli_sql_parallel_join_and_budget_parity :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	users := write_tmp_file(t, dir, "users.json", transmute([]u8)string(
+		`[{"id":1,"name":"Alice"},{"id":2,"name":"Bob"}]`,
+	)); defer delete(users)
+
+	sb := strings.builder_make(); defer strings.builder_destroy(&sb)
+	for i in 0 ..< 1600 {
+		uid := (i % 2) + 1
+		strings.write_string(&sb, `{"uid":`)
+		strings.write_int(&sb, uid)
+		strings.write_string(&sb, `,"amount":`)
+		strings.write_int(&sb, 10 + (i % 7))
+		strings.write_string(&sb, `,"pad":"0123456789abcdef0123456789abcdef"}`)
+		strings.write_byte(&sb, '\n')
+	}
+	orders := write_tmp_file(t, dir, "orders.ndjson", transmute([]u8)strings.to_string(sb))
+	defer delete(orders)
+
+	with_u := strings.concatenate({"users=", users}); defer delete(with_u)
+	q_join := `SELECT u.name, COUNT(*) AS n, SUM(i.amount) AS total FROM input AS i JOIN users AS u ON i.uid = u.id GROUP BY u.name ORDER BY u.name`
+	r1 := invoke({"-c", "--threads", "1", "--with", with_u, "--sql", q_join, orders})
+	defer run_out_destroy(&r1)
+	testing.expect_value(t, r1.code, 0)
+
+	r4 := invoke({"-c", "--threads", "4", "--with", with_u, "--sql", q_join, orders})
+	defer run_out_destroy(&r4)
+	testing.expect_value(t, r4.code, 0)
+	testing.expect_value(t, r4.stdout, r1.stdout)
+
+	// `--max-steps` on a parallel-eligible SQL pipeline must enforce the step budget deterministically (serial fallback).
+	q_grp := `SELECT uid, COUNT(*) AS n, SUM(amount) AS total FROM input GROUP BY uid ORDER BY uid`
+	rs1 := invoke({"-c", "--threads", "1", "--max-steps", "50", "--sql", q_grp, orders})
+	defer run_out_destroy(&rs1)
+	rs4 := invoke({"-c", "--threads", "4", "--max-steps", "50", "--sql", q_grp, orders})
+	defer run_out_destroy(&rs4)
+	testing.expect(t, rs1.code != 0)
+	testing.expect_value(t, rs4.code, rs1.code)
+}

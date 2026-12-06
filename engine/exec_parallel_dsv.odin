@@ -1212,8 +1212,13 @@ exec_dsv_records_coarse_parallel :: proc(
 
 		wctx := j.opts.eval_ctx
 		has_wctx := false
-		defer if has_wctx && j.opts.workers.fini != nil {
-			j.opts.workers.fini(j.opts.eval_ctx, chunk_idx, wctx)
+		defer if has_wctx {
+			if j.opts.workers.merge != nil {
+				slot.wctx = wctx
+				slot.wctx_idx = chunk_idx
+			} else if j.opts.workers.fini != nil {
+				j.opts.workers.fini(j.opts.eval_ctx, chunk_idx, wctx)
+			}
 		}
 
 		ec := Dsv_Emit_Ctx{slot = slot, coalesce = j.opts.coalesce_emit}
@@ -1266,7 +1271,7 @@ exec_dsv_records_coarse_parallel :: proc(
 	for ws.win_lo < u64(len(src)) {
 		wave_n, ok := dsv_next_wave(&ws, src, dspec, ro.runner, chunks[:], opts.allocator)
 		if !ok {
-			if res.emitted == 0 {
+			if res.emitted == 0 && res.records == 0 {
 				return {}, 0, false
 			}
 			return res, ws.win_lo, true
@@ -1279,8 +1284,9 @@ exec_dsv_records_coarse_parallel :: proc(
 		job.chunks = chunks[:wave_n]
 		job.wave_base = wave_base
 		tape.fan_each(ro.runner, wave_n, run_gen_chunk, &job)
+		defer release_coarse_slot_workers(slots[:wave_n], opts)
 
-		if res.emitted == 0 {
+		if res.emitted == 0 && res.records == 0 {
 			for k in 0 ..< wave_n {
 				if slots[k].read_err_fallback {
 					notify_worker_fallback(opts, opts.file_index, 0)
@@ -1308,6 +1314,13 @@ exec_dsv_records_coarse_parallel :: proc(
 				if k + 1 < wave_n { notify_worker_fallback(opts, opts.file_index, chunks[k + 1].lo) }
 				res.err, res.read_err, res.write_err = slot.err, slot.read_err, slot.write_err
 				return res, 0, true
+			}
+			if opts.workers.merge != nil {
+				if merr := merge_coarse_slot_worker(slot, opts); merr != .None {
+					if k + 1 < wave_n { notify_worker_fallback(opts, opts.file_index, chunks[k + 1].lo) }
+					res.err = merr
+					return res, 0, true
+				}
 			}
 		}
 		ws.win_lo = chunks[wave_n - 1].hi

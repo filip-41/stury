@@ -5,6 +5,7 @@ import "core:sync"
 import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/query"
+import "stury:sql"
 
 // Shared query execution driver (`session_execute_bytes`, `session_execute_files`).
 // Zero `core:os`, zero `context.temp_allocator`, freestanding-Wasm clean.
@@ -65,6 +66,11 @@ session_make_exec_opts :: proc(
 		has_each := s.sql_prog != nil && s.sql_prog.doc_plan.hints.split.kind == .Stream
 		has_pred := plan != nil && plan.hints.conditional.active && plan.hints.conditional.cmp.op == .None
 		fast_main := s.fast_json if (s.sql_prog != nil && s.sql_prog.is_select_star && plan != nil && plan.hints.conditional.active && plan.hints.conditional.cmp.op != .None) else .None
+		is_par_grp := s.sql_prog != nil && sql.is_parallel_algebraic_group(s.sql_prog) && !opts.disable_workers
+		is_par_lim := s.sql_prog != nil && sql.is_parallel_stream_limit(s.sql_prog) && !opts.disable_workers
+		if is_par_grp {
+			wh.merge = session_worker_hook_merge
+		}
 		return {
 			eval                 = session_eval_sql_doc,
 			eval_ctx             = worker,
@@ -83,7 +89,7 @@ session_make_exec_opts :: proc(
 			direct_csv_header    = opts.direct_csv_header,
 			skip_bad             = opts.skip_bad,
 			fast_json            = fast_main,
-			coalesce_emit        = opts.coalesce_emit,
+			coalesce_emit        = false if is_par_lim else opts.coalesce_emit,
 			direct_append_nl     = opts.direct_append_nl,
 			eval_ctx_thread_safe = !opts.disable_workers,
 			rerun_whole_on_taint = true,
@@ -157,6 +163,98 @@ session_record_direct_outcome :: proc(s: ^Query_Session, res: engine.Exec_Result
 	sync.mutex_unlock(&s.merge_lock)
 }
 
+@(private = "file")
+Sql_Limit_Emit_Ctx :: struct {
+	run:               ^sql.Run,
+	inner:             engine.Emitter,
+	emitted_to_caller: u64,
+}
+
+@(private = "file")
+sql_limit_emit_fn :: proc(data: rawptr, bytes: []u8) -> bool {
+	c := (^Sql_Limit_Emit_Ctx)(data)
+	st := c.run.prog.stmt
+	if st.has_limit && c.run.emitted_count >= st.limit {
+		c.run.limit_reached = true
+		return false
+	}
+	if st.has_offset && c.run.seen_matched < st.offset {
+		c.run.seen_matched += 1
+		return true
+	}
+	c.run.seen_matched += 1
+	if !engine.emit_bytes(c.inner, bytes) {
+		return false
+	}
+	c.run.emitted_count += 1
+	c.emitted_to_caller += 1
+	if st.has_limit && c.run.emitted_count >= st.limit {
+		c.run.limit_reached = true
+		return false
+	}
+	return true
+}
+
+@(private = "file")
+sql_parallel_limit_cap_for :: proc "contextless" (run: ^sql.Run) -> (cap_rows: i64, already_done: bool) {
+	st := run.prog.stmt
+	if !st.has_limit {
+		return 0, false
+	}
+	rem_lim := max(i64(0), st.limit - run.emitted_count)
+	if rem_lim == 0 {
+		return 0, true
+	}
+	rem_off := max(i64(0), st.offset - run.seen_matched) if st.has_offset else i64(0)
+	if rem_off > max(i64) - rem_lim {
+		return 0, false
+	}
+	return rem_off + rem_lim, false
+}
+
+@(private = "file")
+Sql_Limit_Guard :: struct {
+	active:       bool,
+	already_done: bool,
+	worker:       ^Query_Worker,
+	prev_mode:    bool,
+	prev_cap:     i64,
+	lim_ctx:      Sql_Limit_Emit_Ctx,
+}
+
+@(private = "file")
+sql_limit_guard_begin :: proc(g: ^Sql_Limit_Guard, worker: ^Query_Worker, eff_opts: ^Session_Exec_Options) {
+	cap_rows, already_done := sql_parallel_limit_cap_for(&worker.sql_run)
+	if already_done {
+		worker.sql_run.limit_reached = true
+		g.already_done = true
+		return
+	}
+	g.active = true
+	g.worker = worker
+	g.prev_mode = worker.sql_run.parallel_limit_mode
+	g.prev_cap = worker.sql_run.parallel_limit_cap
+	worker.sql_run.parallel_limit_mode = true
+	worker.sql_run.parallel_limit_cap = cap_rows
+	worker.sql_run.parallel_worker_emitted = 0
+	g.lim_ctx = {run = &worker.sql_run, inner = eff_opts.emit}
+	eff_opts.emit = {fn = sql_limit_emit_fn, data = &g.lim_ctx}
+}
+
+@(private = "file")
+sql_limit_guard_end :: proc(g: ^Sql_Limit_Guard) {
+	if !g.active {
+		return
+	}
+	g.worker.sql_run.parallel_limit_mode = g.prev_mode
+	g.worker.sql_run.parallel_limit_cap = g.prev_cap
+}
+
+@(private = "file")
+sql_limit_has_partial_offset :: proc "contextless" (s: ^Query_Session, plan: ^query.Plan) -> bool {
+	return s.sql_prog != nil && s.sql_prog.stmt != nil && s.sql_prog.stmt.has_offset && s.sql_prog.stmt.offset > 0 && plan != nil && plan.main.mode == .Partial
+}
+
 // Executes a planned query over `src`.
 session_execute_bytes :: proc(
 	s: ^Query_Session,
@@ -166,8 +264,33 @@ session_execute_bytes :: proc(
 	src: []u8,
 	opts: Session_Exec_Options,
 ) -> (res: engine.Exec_Result) {
-	eopts := session_make_exec_opts(s, worker, plan, opts)
-	res = engine.execute(plan, dec, src, eopts)
+	eff_dec := dec^
+	eff_opts := opts
+	is_par_lim := s.lang == .Sql && s.sql_prog != nil && sql.is_parallel_stream_limit(s.sql_prog) && !opts.disable_workers && dec.parallel && dec.kind == .Records_Parallel
+	if is_par_lim && s.track_exit_status {
+		eff_dec.parallel = false
+		eff_dec.kind = .Records_Serial
+		eff_opts.disable_workers = true
+		is_par_lim = false
+	}
+	if is_par_lim && sql_limit_has_partial_offset(s, plan) {
+		eff_dec.demand_mode = .Whole
+	}
+
+	lim_guard: Sql_Limit_Guard
+	if is_par_lim {
+		sql_limit_guard_begin(&lim_guard, worker, &eff_opts)
+		if lim_guard.already_done {
+			return {err = .Stopped}
+		}
+	}
+	defer sql_limit_guard_end(&lim_guard)
+
+	eopts := session_make_exec_opts(s, worker, plan, eff_opts)
+	res = engine.execute(plan, &eff_dec, src, eopts)
+	if lim_guard.active {
+		res.emitted = lim_guard.lim_ctx.emitted_to_caller
+	}
 	if res.err == .None || res.err == .Stopped {
 		sync.mutex_lock(&s.merge_lock)
 		if s.merge.has_err && s.merge.err_key.file_idx >= opts.file_index {
@@ -177,7 +300,7 @@ session_execute_bytes :: proc(
 		}
 		sync.mutex_unlock(&s.merge_lock)
 	}
-	if dec.kind == .Projection_Direct {
+	if eff_dec.kind == .Projection_Direct {
 		session_record_direct_outcome(s, res, opts.file_index, src)
 	}
 	return res
@@ -191,7 +314,33 @@ session_execute_files :: proc(
 	finputs: []engine.File_Input,
 	route_opts: engine.Route_Options,
 	opts: Session_Exec_Options,
-) -> engine.Exec_Result {
-	eopts := session_make_exec_opts(s, worker, plan, opts)
-	return engine.execute_files(plan, finputs, route_opts, eopts)
+) -> (res: engine.Exec_Result) {
+	eff_route := route_opts
+	eff_opts := opts
+	may_run_par := len(finputs) > 1 || (len(finputs) == 1 && finputs[0].framing != .Single)
+	is_par_lim := s.lang == .Sql && s.sql_prog != nil && sql.is_parallel_stream_limit(s.sql_prog) && !opts.disable_workers && may_run_par && (opts.runner != nil || route_opts.runner != nil || opts.read.runner != nil)
+	if is_par_lim && s.track_exit_status {
+		eff_route.serial_eval_ctx = true
+		eff_opts.disable_workers = true
+		is_par_lim = false
+	}
+	if is_par_lim && sql_limit_has_partial_offset(s, plan) {
+		eff_route.force_whole = true
+	}
+
+	lim_guard: Sql_Limit_Guard
+	if is_par_lim {
+		sql_limit_guard_begin(&lim_guard, worker, &eff_opts)
+		if lim_guard.already_done {
+			return {err = .Stopped}
+		}
+	}
+	defer sql_limit_guard_end(&lim_guard)
+
+	eopts := session_make_exec_opts(s, worker, plan, eff_opts)
+	res = engine.execute_files(plan, finputs, eff_route, eopts)
+	if lim_guard.active {
+		res.emitted = lim_guard.lim_ctx.emitted_to_caller
+	}
+	return res
 }

@@ -87,7 +87,7 @@ route_opts_for :: proc "contextless" (
 		file_count                = file_count,
 		input_bytes               = input_bytes,
 		allow_rerun_whole         = true,
-		serial_eval_ctx           = cfg.one_doc || cfg.to_columnar || to_is_yaml || cfg.to_render != .None || (cfg.to_tabular && !can_direct_tabular_route(o, cfg, plan, sp, total_files)),
+		serial_eval_ctx           = cfg.one_doc || cfg.to_columnar || to_is_yaml || cfg.to_render != .None || (cfg.to_tabular && !can_direct_tabular_route(o, cfg, plan, sp, total_files)) || (o.sql && (o.budget.steps > 0 || o.budget.memory > 0)),
 		disable_projection_direct = disable_direct_extra || projection_direct_blocked(o, cfg, plan, total_files),
 		disable_spine_parallel    = !has_each_cb,
 		disable_conditional_whole = plan != nil && plan.hints.conditional.cmp.op == .None && !has_pred_cb,
@@ -337,6 +337,7 @@ make_session_exec_opts :: proc(
 		bad_ctx               = bad_ctx,
 		file_index            = fidx,
 		file_path             = disp,
+		disable_workers       = sh.lang == .Sql && sh.sql_prog != nil && sh.sql_prog.exec_mode == .Pipeline && (o.budget.steps > 0 || o.budget.memory > 0),
 	}
 }
 
@@ -781,7 +782,7 @@ try_run_files_parallel :: proc(
 	ro := read_opts_of(o, finputs[0].spec, runner)
 	if o.budget.memory > 0 { ro.scratch = sh.budget_alloc }
 	f_sopts := make_session_exec_opts(o, cfg, plan_ptr, sh, emit, ro, runner, nil, nil, false, 0, "")
-	res := stury.session_execute_files(&sh.session, worker, plan_ptr, finputs, {runner = runner, where_mode = o.where_mode, dups = o.dups, allow_rerun_whole = true, serial_eval_ctx = cfg.one_doc}, f_sopts)
+	res := stury.session_execute_files(&sh.session, worker, plan_ptr, finputs, {runner = runner, where_mode = o.where_mode, dups = o.dups, allow_rerun_whole = true, serial_eval_ctx = cfg.one_doc || (o.sql && (o.budget.steps > 0 || o.budget.memory > 0))}, f_sopts)
 	if osink.failed || !out_stream_flush(osink) { return report_out_stream_error(osink, stderr_w), true }
 	flush_deferred_errs(sh, osink, stderr_w)
 	err_fi := finputs[0]

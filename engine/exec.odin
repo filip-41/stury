@@ -63,6 +63,7 @@ Fast_Json_Mode :: enum u8 {
 Worker_Hooks :: struct {
 	init:        proc(parent_ctx: rawptr, worker_idx: int, alloc: runtime.Allocator) -> rawptr,
 	fini:        proc(parent_ctx: rawptr, worker_idx: int, worker_ctx: rawptr),
+	merge:       proc(parent_ctx: rawptr, worker_idx: int, worker_ctx: rawptr) -> Exec_Error, // optional: called on coordinator in strict chunk/file order before `fini`
 	on_fallback: proc(parent_ctx: rawptr, discard_file_idx: int, discard_from_lo: u64),
 }
 

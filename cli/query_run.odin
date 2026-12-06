@@ -511,7 +511,7 @@ run_query :: proc(
 		}
 		main_reads_stdin := has_dash_file || (len(o.files) == 0 && !o.walked && !o.null_input && (!o.sql || stury.sql_uses_main_input(sql_prog)))
 		if acode := load_shared_aux(sh, o, aux_plan, stderr_w, alloc, stdin_override = stdin_override, main_reads_stdin = main_reads_stdin); acode != EXIT_OK { return acode }
-		if o.sql && sh.has_aux && sql_prog.exec_mode == .Row_Stream_With_Aux {
+		if o.sql && sh.has_aux && (sql_prog.exec_mode == .Row_Stream_With_Aux || stury.sql_is_parallel_pipeline(sql_prog)) {
 			stury.session_build_sql_join_cache(&sh.session, alloc)
 		}
 	}
@@ -532,7 +532,8 @@ run_query :: proc(
 	fb := [1]string{"-"}
 	paths := o.files[:] if (len(o.files) > 0 || o.walked) else fb[:]
 	to_is_yaml := o.has_to && to_ok && to_e.family == .Yaml
-	parallel_allowed := o.threads != 1 && (!cfg.to_tabular || can_direct_tabular(o, &cfg, o.to_spec)) && !cfg.one_doc && !cfg.to_columnar && !to_is_yaml && cfg.to_render == .None && !o.unbuffered && !o.skip_bad && o.quarantine == ""
+	sql_budget_serial := o.sql && sql_prog != nil && sql_prog.exec_mode == .Pipeline && (o.budget.steps > 0 || o.budget.memory > 0)
+	parallel_allowed := o.threads != 1 && !sql_budget_serial && (!cfg.to_tabular || can_direct_tabular(o, &cfg, o.to_spec)) && !cfg.one_doc && !cfg.to_columnar && !to_is_yaml && cfg.to_render == .None && !o.unbuffered && !o.skip_bad && o.quarantine == ""
 	parallel_min_bytes := parallel_min_bytes_of(o)
 	lazy_pool: host.Pool
 	has_lazy_pool := false

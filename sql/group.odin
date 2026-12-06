@@ -1,5 +1,6 @@
 package sql
 
+import "base:runtime"
 import "core:strings"
 import "stury:lib/base/spell"
 import "stury:lib/query"
@@ -706,6 +707,367 @@ finalize_groups_and_emit :: proc(
 		return .Done
 	}
 	return finalize_output_rows(run, s, &out_buf, emit, data)
+}
+
+// ---- Parallel Algebraic Group_Table Merge ----
+
+@(private = "file")
+copy_value_to_heap :: proc(dst_h, src_h: ^query.Heap, v: query.Value, depth := 0) -> (out: query.Value, st: query.Status) {
+	if dst_h == src_h {
+		return query.retain(v), .Ok
+	}
+	if depth > query.depth_limit(dst_h) {
+		return query.ABSENT, query.fail(dst_h, .Depth, .None)
+	}
+	switch query.type_of(v) {
+	case .Absent:
+		return query.ABSENT, .Ok
+	case .Null:
+		return query.NULL, .Ok
+	case .False:
+		return query.FALSE, .Ok
+	case .True:
+		return query.TRUE, .Ok
+	case .Number:
+		if v.kind == .Int {
+			return query.int_value(v.i), .Ok
+		}
+		if v.kind == .Double {
+			return query.double_value(v.f), .Ok
+		}
+		return query.built_deep(dst_h, v)
+	case .String:
+		return query.text_value(dst_h, query.text_of(v))
+	case .Bytes:
+		return query.bytes_value(dst_h, query.bytes_of(v))
+	case .Array:
+		n := query.length_of(src_h, v)
+		arr := query.make_array(dst_h, n) or_return
+		cur, cst := query.cursor_open(src_h, v)
+		if cst != .Ok {
+			query.release(dst_h, arr)
+			return query.ABSENT, cst
+		}
+		defer query.cursor_close(&cur)
+		for {
+			k, elem, more, nst := query.cursor_next(src_h, &cur)
+			query.release(src_h, k)
+			if nst != .Ok {
+				query.release(src_h, elem)
+				query.release(dst_h, arr)
+				return query.ABSENT, nst
+			}
+			if !more {
+				break
+			}
+			de, dst := copy_value_to_heap(dst_h, src_h, elem, depth + 1)
+			query.release(src_h, elem)
+			if dst != .Ok {
+				query.release(dst_h, arr)
+				return query.ABSENT, dst
+			}
+			if query.append_owned(dst_h, &arr, de) != .Ok {
+				query.release(dst_h, arr)
+				return query.ABSENT, .Error
+			}
+		}
+		return arr, .Ok
+	case .Object:
+		n := query.length_of(src_h, v)
+		obj := query.make_object(dst_h, n) or_return
+		cur, cst := query.cursor_open(src_h, v)
+		if cst != .Ok {
+			query.release(dst_h, obj)
+			return query.ABSENT, cst
+		}
+		defer query.cursor_close(&cur)
+		for {
+			k, val, more, nst := query.cursor_next(src_h, &cur)
+			if nst != .Ok {
+				query.release(src_h, k)
+				query.release(src_h, val)
+				query.release(dst_h, obj)
+				return query.ABSENT, nst
+			}
+			if !more {
+				query.release(src_h, k)
+				break
+			}
+			dk, kst := query.text_value(dst_h, query.text_of(k))
+			query.release(src_h, k)
+			if kst != .Ok {
+				query.release(src_h, val)
+				query.release(dst_h, obj)
+				return query.ABSENT, kst
+			}
+			dv, vst := copy_value_to_heap(dst_h, src_h, val, depth + 1)
+			query.release(src_h, val)
+			if vst != .Ok {
+				query.release(dst_h, dk)
+				query.release(dst_h, obj)
+				return query.ABSENT, vst
+			}
+			if query.object_put(dst_h, &obj, dk, dv) != .Ok {
+				query.release(dst_h, obj)
+				return query.ABSENT, .Error
+			}
+		}
+		return obj, .Ok
+	}
+	return query.NULL, .Ok
+}
+
+@(private = "file")
+merge_algebraic_acc :: proc(dst_h, src_h: ^query.Heap, dacc, sacc: ^Agg_Acc) -> Run_End {
+	if dacc.spec.kind != sacc.spec.kind || dacc.spec.is_distinct || sacc.spec.is_distinct {
+		return .Failed
+	}
+	switch dacc.spec.kind {
+	case .Count_Star, .Count:
+		dacc.count += sacc.count
+		return .Done
+	case .Sum, .Avg:
+		if !sacc.has_val {
+			return .Done
+		}
+		dacc.count += sacc.count
+		if !dacc.has_val {
+			dacc.has_val = true
+			dacc.sum_int = sacc.sum_int
+			dacc.sum_dbl = sacc.sum_dbl
+			dacc.sum_is_dbl = sacc.sum_is_dbl
+			return .Done
+		}
+		if !dacc.sum_is_dbl && !sacc.sum_is_dbl {
+			iv := sacc.sum_int
+			overflow := (iv > 0 && dacc.sum_int > max(i64) - iv) || (iv < 0 && dacc.sum_int < min(i64) - iv)
+			if !overflow {
+				dacc.sum_int += iv
+				return .Done
+			}
+			dacc.sum_dbl = f64(dacc.sum_int) + f64(iv)
+			dacc.sum_is_dbl = true
+			return .Done
+		}
+		if !dacc.sum_is_dbl {
+			dacc.sum_dbl = f64(dacc.sum_int)
+			dacc.sum_is_dbl = true
+		}
+		dacc.sum_dbl += sacc.sum_dbl if sacc.sum_is_dbl else f64(sacc.sum_int)
+		return .Done
+	case .Min, .Max:
+		if !sacc.has_val {
+			return .Done
+		}
+		sv, sst := copy_value_to_heap(dst_h, src_h, sacc.ext_val)
+		if sst != .Ok {
+			return map_heap_end(dst_h)
+		}
+		if !dacc.has_val {
+			dacc.ext_val = sv
+			dacc.has_val = true
+			return .Done
+		}
+		c, valid, cst := sql_compare_non_null(dst_h, sv, dacc.ext_val)
+		if cst != .Ok {
+			query.release(dst_h, sv)
+			return map_heap_end(dst_h)
+		}
+		if !valid {
+			jc, jst := query.compare(dst_h, sv, dacc.ext_val, query.JSON_ORDER)
+			if jst != .Ok {
+				query.release(dst_h, sv)
+				return map_heap_end(dst_h)
+			}
+			c = jc
+		}
+		replace := (c < 0) if dacc.spec.kind == .Min else (c > 0)
+		if replace {
+			query.release(dst_h, dacc.ext_val)
+			dacc.ext_val = sv
+		} else {
+			query.release(dst_h, sv)
+		}
+		return .Done
+	case .Array_Agg, .String_Agg:
+		return .Failed
+	}
+	return .Failed
+}
+
+// Deterministically merges a worker's algebraic `src` Group_Table into `dst` in insertion order.
+// Supports both same-heap and cross-heap merges (`dst.h != src.h`), preserving exact integer-overflow
+// promotion to double, earliest-seen key insertion order, earliest sample rows, and earliest MIN/MAX ties.
+@(private)
+group_table_merge :: proc(dst, src: ^Group_Table) -> Run_End {
+	if src == nil || len(src.entries) == 0 {
+		return .Done
+	}
+	if dst == nil || dst.h == nil || src.h == nil {
+		return .Failed
+	}
+	dst_h := dst.h
+	src_h := src.h
+	alloc := query.heap_allocator(dst_h)
+
+	key_stack: [16]query.Value
+	for &se in src.entries {
+		n_keys := len(se.keys)
+		dst_keys: []query.Value
+		heap_keys: []query.Value
+		if n_keys > 0 {
+			if n_keys <= len(key_stack) {
+				dst_keys = key_stack[:n_keys]
+			} else {
+				ks, kerr := make([]query.Value, n_keys, alloc)
+				if kerr != nil {
+					return .Exceeded
+				}
+				heap_keys = ks
+				dst_keys = heap_keys
+			}
+		}
+		filled_keys := 0
+		release_tmp_keys :: proc(h: ^query.Heap, keys, heap_keys: []query.Value, filled: int, alloc: runtime.Allocator) {
+			for i in 0 ..< filled {
+				query.release(h, keys[i])
+			}
+			if heap_keys != nil {
+				delete(heap_keys, alloc)
+			}
+		}
+
+		for sk, i in se.keys {
+			dk, dst_st := copy_value_to_heap(dst_h, src_h, sk)
+			if dst_st != .Ok {
+				release_tmp_keys(dst_h, dst_keys, heap_keys, filled_keys, alloc)
+				return map_heap_end(dst_h)
+			}
+			dst_keys[i] = dk
+			filled_keys = i + 1
+		}
+
+		gi := -1
+		if len(dst.buckets) > 0 {
+			mask := len(dst.buckets) - 1
+			for at := int(se.hash) & mask; ; at = (at + 1) & mask {
+				slot := dst.buckets[at]
+				if slot == 0 {
+					break
+				}
+				cand := int(slot - 1)
+				if dst.entries[cand].hash == se.hash {
+					eq, est := keys_equal(dst_h, dst.entries[cand].keys, dst_keys)
+					if est != .Ok {
+						release_tmp_keys(dst_h, dst_keys, heap_keys, filled_keys, alloc)
+						return map_heap_end(dst_h)
+					}
+					if eq {
+						gi = cand
+						break
+					}
+				}
+			}
+		}
+
+		if gi >= 0 {
+			release_tmp_keys(dst_h, dst_keys, heap_keys, filled_keys, alloc)
+			de := &dst.entries[gi]
+			if len(de.aggs) != len(se.aggs) {
+				return .Failed
+			}
+			for &dacc, ai in de.aggs {
+				if mend := merge_algebraic_acc(dst_h, src_h, &dacc, &se.aggs[ai]); mend != .Done {
+					return mend
+				}
+			}
+			continue
+		}
+
+		// New group in `dst`: clone keys, sample_rows, and algebraic accumulators into `dst_h`.
+		entry := Group_Entry{hash = se.hash}
+		if n_keys > 0 {
+			if heap_keys != nil {
+				entry.keys = heap_keys
+				heap_keys = nil
+				filled_keys = 0
+			} else {
+				kslice, kerr := make([]query.Value, n_keys, alloc)
+				if kerr != nil {
+					release_tmp_keys(dst_h, dst_keys, heap_keys, filled_keys, alloc)
+					return .Exceeded
+				}
+				copy(kslice, dst_keys)
+				entry.keys = kslice
+				filled_keys = 0
+			}
+		}
+		if len(se.sample_rows) > 0 {
+			srows, serr := make([]query.Value, len(se.sample_rows), alloc)
+			if serr != nil {
+				destroy_one_group_entry(dst_h, &entry)
+				return .Exceeded
+			}
+			entry.sample_rows = srows
+			for sr, i in se.sample_rows {
+				dr, rst := copy_value_to_heap(dst_h, src_h, sr)
+				if rst != .Ok {
+					destroy_one_group_entry(dst_h, &entry)
+					return map_heap_end(dst_h)
+				}
+				entry.sample_rows[i] = dr
+			}
+		}
+		if len(se.aggs) > 0 {
+			aggs, aerr := make([]Agg_Acc, len(se.aggs), alloc)
+			if aerr != nil {
+				destroy_one_group_entry(dst_h, &entry)
+				return .Exceeded
+			}
+			entry.aggs = aggs
+			for &sacc, ai in se.aggs {
+				if sacc.spec.is_distinct || sacc.spec.kind == .Array_Agg || sacc.spec.kind == .String_Agg {
+					destroy_one_group_entry(dst_h, &entry)
+					return .Failed
+				}
+				entry.aggs[ai] = {
+					spec       = sacc.spec,
+					count      = sacc.count,
+					sum_int    = sacc.sum_int,
+					sum_dbl    = sacc.sum_dbl,
+					sum_is_dbl = sacc.sum_is_dbl,
+					has_val    = sacc.has_val,
+				}
+				if sacc.has_val && (sacc.spec.kind == .Min || sacc.spec.kind == .Max) {
+					ev, est := copy_value_to_heap(dst_h, src_h, sacc.ext_val)
+					if est != .Ok {
+						destroy_one_group_entry(dst_h, &entry)
+						return map_heap_end(dst_h)
+					}
+					entry.aggs[ai].ext_val = ev
+				}
+			}
+		}
+
+		if (len(dst.entries) + 1) * 2 > len(dst.buckets) {
+			if group_table_rehash(dst, max(16, len(dst.buckets) * 2)) != .Ok {
+				destroy_one_group_entry(dst_h, &entry)
+				return .Exceeded
+			}
+		}
+		new_gi := len(dst.entries)
+		if _, aerr := append(&dst.entries, entry); aerr != nil {
+			destroy_one_group_entry(dst_h, &entry)
+			return .Exceeded
+		}
+		mask := len(dst.buckets) - 1
+		at := int(se.hash) & mask
+		for dst.buckets[at] != 0 {
+			at = (at + 1) & mask
+		}
+		dst.buckets[at] = i32(new_gi + 1)
+	}
+	return .Done
 }
 
 // ---- Value_Set (Open-Addressed Hash Set for DISTINCT & COUNT(DISTINCT)) ----

@@ -92,7 +92,10 @@ shared_join_cache_build :: proc(
 	budget := tape.Budget{},
 	allocator := context.allocator,
 ) -> (cache: ^Shared_Join_Cache, end: Run_End) {
-	if prog == nil || prog.stmt == nil || load_aux == nil || prog.exec_mode != .Row_Stream_With_Aux || len(prog.stmt.joins) == 0 {
+	if prog == nil || prog.stmt == nil || load_aux == nil || len(prog.stmt.joins) == 0 {
+		return nil, .Done
+	}
+	if prog.exec_mode != .Row_Stream_With_Aux && !is_parallel_algebraic_group(prog) && !is_parallel_stream_limit(prog) {
 		return nil, .Done
 	}
 	s := prog.stmt

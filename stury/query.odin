@@ -508,12 +508,13 @@ sql_eval :: proc(
 			return res
 		}
 		s.aux_set, s.has_aux = aux_set, true
-		if prog.exec_mode == .Row_Stream_With_Aux {
+		if prog.exec_mode == .Row_Stream_With_Aux || sql.is_parallel_algebraic_group(prog) || sql.is_parallel_stream_limit(prog) {
 			session_build_sql_join_cache(&s, allocator)
 		}
 	}
 
-	serial_eval := prog.exec_mode == .Pipeline || (s.has_aux && s.sql_shared_joins == nil) || opts.embed_host != nil || merged_budget.memory > 0 || merged_budget.steps > 0
+	can_par_pipe := sql.is_parallel_algebraic_group(prog) || sql.is_parallel_stream_limit(prog)
+	serial_eval := (prog.exec_mode == .Pipeline && !can_par_pipe) || (s.has_aux && s.sql_shared_joins == nil) || opts.embed_host != nil || merged_budget.memory > 0 || merged_budget.steps > 0
 	eff_read, dec := query_route(plan, spec, opts.framing, opts.read, opts.budget, len(eff_src), disable_direct_extra = opts.cancel != nil, has_pred_cb = true, serial_eval_ctx = serial_eval)
 
 	w, wok := session_new_worker(&s, s.locked_alloc, true)

@@ -740,12 +740,13 @@ finalize_collector :: proc(sc: ^Source_Collector, out_alloc: runtime.Allocator) 
 
 @(private = "file")
 build_serial_whys :: proc(prog: ^Program, ds: ^Demand_Set, alloc: runtime.Allocator) -> (res: []string, err: runtime.Allocator_Error) {
-	if prog.exec_mode != .Pipeline && len(ds.extra_serial) == 0 {
+	pipe_serial := prog.exec_mode == .Pipeline && !is_parallel_algebraic_group(prog) && !is_parallel_stream_limit(prog)
+	if !pipe_serial && len(ds.extra_serial) == 0 {
 		return nil, nil
 	}
 	s := prog.stmt
 	whys := make([dynamic]string, 0, 4 + len(ds.extra_serial), alloc) or_return
-	if prog.exec_mode == .Pipeline {
+	if pipe_serial {
 		if len(s.ctes) > 0 { append(&whys, "sql cte") or_return }
 		if s.from.source != .Main && s.from.source != .Unnest && !table_embed_uses_main(s.from) {
 			append(&whys, "sql from aux") or_return
@@ -814,6 +815,9 @@ build_plans :: proc(prog: ^Program) -> runtime.Allocator_Error {
 		if ds.main.reason == .None {
 			ds.main.reason = .Whole_Op
 		}
+	}
+	if ds.main.facts || ds.main_doc.facts {
+		prog.uses_facts = true
 	}
 	rec_plan := query.Plan{allocator = prog.backing}
 	rec_ok := false

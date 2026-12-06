@@ -245,6 +245,10 @@ sql_plan_for_framing :: proc "contextless" (prog: ^Sql_Program, framed: bool) ->
 	return sql.plan_for_framing(prog, framed)
 }
 
+sql_is_parallel_pipeline :: proc(prog: ^Sql_Program) -> bool {
+	return sql.is_parallel_algebraic_group(prog) || sql.is_parallel_stream_limit(prog)
+}
+
 @(private = "file")
 is_budget_exceeded :: #force_inline proc "contextless" (s: ^Query_Session) -> bool {
 	return s != nil && s.budget_exceeded != nil && intrinsics.atomic_load_explicit(s.budget_exceeded, .Relaxed) != 0
@@ -816,6 +820,12 @@ session_release_worker :: proc(s: ^Query_Session, w: ^Query_Worker) {
 		w.has_ok_rec = false
 	}
 	session_reset_worker_errs(w)
+	if s.lang == .Sql && s.sql_prog != nil && (sql.is_parallel_algebraic_group(s.sql_prog) || sql.is_parallel_stream_limit(s.sql_prog)) {
+		sql.run_reset_groups(&w.sql_run)
+		w.sql_run.parallel_limit_mode = false
+		w.sql_run.parallel_limit_cap = 0
+	}
+	w.sql_reset_on_taint = false
 	if s.hooks.worker_reset != nil {
 		s.hooks.worker_reset(s.hooks.ctx, w)
 	}
@@ -830,7 +840,33 @@ session_worker_hook_init :: proc(pctx: rawptr, _: int, _: runtime.Allocator) -> 
 	c, ok := session_acquire_worker(p.session)
 	if !ok { return nil }
 	c.sql_framed = p.sql_framed
+	c.sql_reset_on_taint = !p.sql_framed
+	c.sql_run.parallel_limit_mode = p.sql_run.parallel_limit_mode
+	c.sql_run.parallel_limit_cap = p.sql_run.parallel_limit_cap
+	c.sql_run.parallel_worker_emitted = 0
+	c.sql_run.emitted_count = 0
+	c.sql_run.seen_matched = 0
+	c.sql_run.limit_reached = false
 	return c
+}
+
+@(private)
+session_worker_hook_merge :: proc(pctx: rawptr, _: int, wctx: rawptr) -> engine.Exec_Error {
+	parent := (^Query_Worker)(pctx)
+	child := (^Query_Worker)(wctx)
+	if parent == nil || child == nil || parent == child {
+		return .None
+	}
+	if parent.session == nil || parent.session.lang != .Sql || parent.session.sql_prog == nil {
+		return .None
+	}
+	end := sql.run_merge_groups(&parent.sql_run, &child.sql_run)
+	if end != .Done {
+		ee := finish_sql_run_end(parent, end, .None)
+		session_merge_outcome(parent.session, parent, {file_idx = max(int), lo = max(u64), rec_idx = max(u64)}, ee, false)
+		return ee
+	}
+	return .None
 }
 
 @(private)
@@ -1366,6 +1402,8 @@ finish_sql_run_end :: proc(cur_w: ^Query_Worker, end: sql.Run_End, bridge_err: e
 		return .Stopped
 	case .Tainted:
 		if cur_w.sql_reset_on_taint && s != nil && s.sql_prog != nil && s.sql_prog.exec_mode == .Pipeline {
+			prev_par_lim := cur_w.sql_run.parallel_limit_mode
+			prev_par_cap := cur_w.sql_run.parallel_limit_cap
 			sql.run_destroy(&cur_w.sql_run)
 			if iend := sql.run_init(&cur_w.sql_run, s.sql_prog, &cur_w.h, cur_w.sql_aux, {
 				budget       = s.budget,
@@ -1385,6 +1423,9 @@ finish_sql_run_end :: proc(cur_w: ^Query_Worker, end: sql.Run_End, bridge_err: e
 				sql.run_destroy(&cur_w.sql_run)
 				return .No_Memory if iend == .Exceeded else .Failed
 			}
+			cur_w.sql_run.parallel_limit_mode = prev_par_lim
+			cur_w.sql_run.parallel_limit_cap = prev_par_cap
+			cur_w.sql_run.parallel_worker_emitted = 0
 		}
 		return .Tainted
 	case .Exceeded:

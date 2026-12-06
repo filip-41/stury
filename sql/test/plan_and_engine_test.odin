@@ -204,19 +204,53 @@ engine_route_decisions_and_explain :: proc(t: ^testing.T) {
 		testing.expect(t, cond.num_pred.sql_nulls)
 	}
 
-	// 5. GROUP BY sets serial_why -> Records_Serial (with partial demand still active!).
+	// 5. Algebraic GROUP BY and pure streaming LIMIT clear serial_why -> Records_Parallel (with partial demand!),
+	//    while non-algebraic aggregates (COUNT DISTINCT, ARRAY_AGG, STRING_AGG) stay Records_Serial.
 	{
-		prog, cerr := sql.compile(`SELECT dept, SUM(amount) AS total FROM _ GROUP BY dept`)
+		prog, cerr := sql.compile(`SELECT dept, COUNT(*) AS n, SUM(amount) AS total, AVG(amount) AS avg_a, MIN(amount) AS lo, MAX(amount) AS hi FROM _ GROUP BY dept HAVING COUNT(*) > 1 ORDER BY dept`)
 		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
 		defer sql.destroy_program(prog)
 
-		testing.expect(t, len(prog.plan.serial_why) > 0)
+		testing.expect(t, sql.is_parallel_algebraic_group(prog))
+		testing.expect_value(t, len(prog.plan.serial_why), 0)
 		dec := engine.decide(sql.plan_for_framing(prog, true), engine.spec_of_id(.Json), .Lines, {
 			runner      = &runner,
 			input_bytes = big_size,
 		})
-		testing.expect_value(t, dec.kind, engine.Route_Kind.Records_Serial)
+		testing.expect_value(t, dec.kind, engine.Route_Kind.Records_Parallel)
 		testing.expect_value(t, prog.plan.main.mode, query.Demand_Mode.Partial)
+
+		// Pure streaming WHERE ... LIMIT K OFFSET M -> Records_Parallel with partial demand.
+		prog_lim, lerr := sql.compile(`SELECT dept, amount FROM _ WHERE amount > 10 LIMIT 25 OFFSET 10`)
+		testing.expect_value(t, lerr.kind, sql.Error_Kind.None)
+		defer sql.destroy_program(prog_lim)
+		testing.expect(t, sql.is_parallel_stream_limit(prog_lim))
+		testing.expect_value(t, len(prog_lim.plan.serial_why), 0)
+		dec_lim := engine.decide(sql.plan_for_framing(prog_lim, true), engine.spec_of_id(.Json), .Lines, {
+			runner      = &runner,
+			input_bytes = big_size,
+		})
+		testing.expect_value(t, dec_lim.kind, engine.Route_Kind.Records_Parallel)
+		testing.expect_value(t, prog_lim.plan.main.mode, query.Demand_Mode.Partial)
+
+		// Non-algebraic aggregates stay Records_Serial.
+		for q in ([3]string{
+			`SELECT dept, COUNT(DISTINCT id) AS n FROM _ GROUP BY dept`,
+			`SELECT dept, ARRAY_AGG(amount) AS vals FROM _ GROUP BY dept`,
+			`SELECT dept, STRING_AGG(name, ',') AS names FROM _ GROUP BY dept`,
+		}) {
+			p_ser, serr := sql.compile(q)
+			testing.expect_value(t, serr.kind, sql.Error_Kind.None)
+			defer sql.destroy_program(p_ser)
+			testing.expect(t, !sql.is_parallel_algebraic_group(p_ser), q)
+			testing.expect(t, len(p_ser.plan.serial_why) > 0, q)
+			dec_ser := engine.decide(sql.plan_for_framing(p_ser, true), engine.spec_of_id(.Json), .Lines, {
+				runner      = &runner,
+				input_bytes = big_size,
+			})
+			testing.expect_value(t, dec_ser.kind, engine.Route_Kind.Records_Serial)
+			testing.expect_value(t, p_ser.plan.main.mode, query.Demand_Mode.Partial)
+		}
 	}
 }
 
@@ -311,5 +345,133 @@ budgets_cancel_compile_errors_and_reusable_run :: proc(t: ^testing.T) {
 			testing.expect_value(t, col.rows[0], `{"k":"a","s":3}`)
 			testing.expect_value(t, col.rows[1], `{"k":"b","s":15}`)
 		}
+	}
+}
+
+@(test)
+group_table_merge_cross_heap_order_and_overflow_parity :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Cross-heap algebraic merge preserves insertion order, NULL skipping, MIN/MAX, and AVG exact parity with serial.
+	{
+		prog, cerr := sql.compile(`SELECT k, COUNT(*) AS n, COUNT(v) AS nv, SUM(v) AS s, AVG(v) AS avg_v, MIN(v) AS mn, MAX(v) AS mx FROM _ GROUP BY k`)
+		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		defer sql.destroy_program(prog)
+
+		chunk0 := [?]string{`{"k":"b","v":10}`, `{"k":"a","v":null}`, `{"k":"b","v":20}`}
+		chunk1 := [?]string{`{"k":"c","v":5}`, `{"k":"a","v":4}`, `{"k":"b","v":30}`}
+		chunk2 := [?]string{`{"k":"a","v":8}`, `{"k":"c","v":null}`}
+
+		// Serial reference run.
+		h_ser: query.Heap
+		query.heap_init(&h_ser, context.allocator)
+		defer {
+			testing.expect_value(t, query.heap_live(&h_ser), u64(0))
+			query.heap_destroy(&h_ser)
+		}
+		r_ser: sql.Run
+		testing.expect_value(t, sql.run_init(&r_ser, prog, &h_ser), sql.Run_End.Done)
+		defer sql.run_destroy(&r_ser)
+		col_ser := Collected{h = &h_ser, rows = make([dynamic]string), alloc = context.allocator}
+		defer destroy_collected(&col_ser)
+
+		feed_lines :: proc(t: ^testing.T, r: ^sql.Run, h: ^query.Heap, lines: []string, col: ^Collected) {
+			for line in lines {
+				doc, derr := json.build(transmute([]u8)line, .Json)
+				testing.expect(t, derr == nil)
+				row, _ := query.document_value(h, doc, true)
+				end := sql.run_doc(r, row, true, collect_cb, col)
+				query.release(h, row)
+				testing.expect_value(t, end, sql.Run_End.Done)
+			}
+		}
+		feed_lines(t, &r_ser, &h_ser, chunk0[:], &col_ser)
+		feed_lines(t, &r_ser, &h_ser, chunk1[:], &col_ser)
+		feed_lines(t, &r_ser, &h_ser, chunk2[:], &col_ser)
+		testing.expect_value(t, sql.run_finish(&r_ser, collect_cb, &col_ser), sql.Run_End.Done)
+
+		// Three separate worker heaps merged in order into destination heap `h_dst`.
+		h_dst: query.Heap
+		query.heap_init(&h_dst, context.allocator)
+		defer {
+			testing.expect_value(t, query.heap_live(&h_dst), u64(0))
+			query.heap_destroy(&h_dst)
+		}
+		r_dst: sql.Run
+		testing.expect_value(t, sql.run_init(&r_dst, prog, &h_dst), sql.Run_End.Done)
+		defer sql.run_destroy(&r_dst)
+		col_par := Collected{h = &h_dst, rows = make([dynamic]string), alloc = context.allocator}
+		defer destroy_collected(&col_par)
+
+		chunks := [3][]string{chunk0[:], chunk1[:], chunk2[:]}
+		for ch in chunks {
+			hw: query.Heap
+			query.heap_init(&hw, context.allocator)
+			rw: sql.Run
+			testing.expect_value(t, sql.run_init(&rw, prog, &hw), sql.Run_End.Done)
+			feed_lines(t, &rw, &hw, ch, &col_par)
+			testing.expect_value(t, sql.run_merge_groups(&r_dst, &rw), sql.Run_End.Done)
+			sql.run_destroy(&rw)
+			testing.expect_value(t, query.heap_live(&hw), u64(0))
+			query.heap_destroy(&hw)
+		}
+		testing.expect_value(t, sql.run_finish(&r_dst, collect_cb, &col_par), sql.Run_End.Done)
+
+		testing.expect_value(t, len(col_par.rows), len(col_ser.rows))
+		for i in 0 ..< min(len(col_par.rows), len(col_ser.rows)) {
+			testing.expect_value(t, col_par.rows[i], col_ser.rows[i])
+		}
+	}
+
+	// 2. Integer-overflow promotion to f64 in `group_table_merge` matches serial SUM exactly.
+	{
+		prog, cerr := sql.compile(`SELECT SUM(v) AS s FROM _`)
+		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		defer sql.destroy_program(prog)
+
+		big_lines := [2]string{`{"v":9000000000000000000}`, `{"v":9000000000000000000}`}
+
+		h_ser: query.Heap
+		query.heap_init(&h_ser, context.allocator)
+		defer { testing.expect_value(t, query.heap_live(&h_ser), u64(0)); query.heap_destroy(&h_ser) }
+		r_ser: sql.Run
+		testing.expect_value(t, sql.run_init(&r_ser, prog, &h_ser), sql.Run_End.Done)
+		defer sql.run_destroy(&r_ser)
+		col_ser := Collected{h = &h_ser, rows = make([dynamic]string), alloc = context.allocator}
+		defer destroy_collected(&col_ser)
+		for line in big_lines {
+			d, _ := json.build(transmute([]u8)line, .Json)
+			v, _ := query.document_value(&h_ser, d, true)
+			testing.expect_value(t, sql.run_doc(&r_ser, v, true, collect_cb, &col_ser), sql.Run_End.Done)
+			query.release(&h_ser, v)
+		}
+		testing.expect_value(t, sql.run_finish(&r_ser, collect_cb, &col_ser), sql.Run_End.Done)
+
+		h_dst: query.Heap
+		query.heap_init(&h_dst, context.allocator)
+		defer { testing.expect_value(t, query.heap_live(&h_dst), u64(0)); query.heap_destroy(&h_dst) }
+		r_dst: sql.Run
+		testing.expect_value(t, sql.run_init(&r_dst, prog, &h_dst), sql.Run_End.Done)
+		defer sql.run_destroy(&r_dst)
+		col_par := Collected{h = &h_dst, rows = make([dynamic]string), alloc = context.allocator}
+		defer destroy_collected(&col_par)
+		for line in big_lines {
+			hw: query.Heap
+			query.heap_init(&hw, context.allocator)
+			rw: sql.Run
+			testing.expect_value(t, sql.run_init(&rw, prog, &hw), sql.Run_End.Done)
+			d, _ := json.build(transmute([]u8)line, .Json)
+			v, _ := query.document_value(&hw, d, true)
+			testing.expect_value(t, sql.run_doc(&rw, v, true, collect_cb, &col_par), sql.Run_End.Done)
+			query.release(&hw, v)
+			testing.expect_value(t, sql.run_merge_groups(&r_dst, &rw), sql.Run_End.Done)
+			sql.run_destroy(&rw)
+			testing.expect_value(t, query.heap_live(&hw), u64(0))
+			query.heap_destroy(&hw)
+		}
+		testing.expect_value(t, sql.run_finish(&r_dst, collect_cb, &col_par), sql.Run_End.Done)
+
+		testing.expect_value(t, len(col_par.rows), 1)
+		testing.expect_value(t, col_par.rows[0], col_ser.rows[0])
 	}
 }
