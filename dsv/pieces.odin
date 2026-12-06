@@ -48,7 +48,7 @@ Piece :: struct {
 }
 
 // The part of a text's opening `piece_starts` reads next.
-@(private)
+@(private = "file")
 Opening :: enum u8 {
 	Text, // the byte order mark
 	Header, // the empty and comment lines before the header
@@ -77,7 +77,7 @@ piece_memo_alloc :: proc(s: ^Piece, $W: typeid, lists: runtime.Allocator) -> (w:
 	return w, nil
 }
 
-@(private)
+@(private = "file")
 piece_free :: proc(p: ^tape.Pieces) {
 	s := (^Piece)(p.state)
 	delete(s.keys)
@@ -188,7 +188,7 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 }
 
 // The hook of a validate's walk of a header: it stops at the first record, whose opening the walk has counted.
-@(private)
+@(private = "file")
 header_ends :: proc "contextless" (h: ^hook.No_Hooks, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
 	return s, .Stop if t.kind == .Object else .Next
 }
@@ -196,7 +196,7 @@ header_ends :: proc "contextless" (h: ^hook.No_Hooks, s: hook.Regs, t: tape.Toke
 // Whether a first window ending at `to` of a text in pieces holds what the text's opening needs: past a possible byte
 // order mark, and under comments with a header, the first byte of the record past the header, not a CR whose next
 // byte may make it an empty line. Each window goes on reading the opening where the last one stopped, in `s`.
-@(private)
+@(private = "file")
 piece_starts :: proc "contextless" (s: ^Piece, src: []u8, to: u64, $S: Spec, p: Pass_Options, refuse: bool) -> bool {
 	if to < 3 {
 		return false
@@ -225,7 +225,7 @@ piece_starts :: proc "contextless" (s: ^Piece, src: []u8, to: u64, $S: Spec, p: 
 
 // The lowest offset the walk of the next window reads: the open record's first byte, the first comment line held, and
 // the three bytes before its block, where a UTF-8 sequence that runs into the block may begin.
-@(private)
+@(private = "file")
 piece_keep :: proc "contextless" (w: ^Pass($S, $H, $LAX, $C)) -> u64 {
 	pos := w.piece[0].pos
 	keep := min(u64(w.rec_lo), pos - min(pos, 3))
@@ -236,7 +236,7 @@ piece_keep :: proc "contextless" (w: ^Pass($S, $H, $LAX, $C)) -> u64 {
 }
 
 // Copies the bytes of the header's keys out of the window `text` the header ended in.
-@(private, cold)
+@(private = "file", cold)
 piece_hold_head :: proc(s: ^Piece, text: []u8) -> runtime.Allocator_Error {
 	first, last := s.keys[0], s.keys[len(s.keys) - 1]
 	_, tail := quotes(text, last)
@@ -249,7 +249,7 @@ piece_hold_head :: proc(s: ^Piece, text: []u8) -> runtime.Allocator_Error {
 
 // What the offsets of the keys of a text in pieces index for a hook reading window `text`: the header's bytes the read
 // holds once the header has ended, else the window.
-@(private)
+@(private = "file")
 piece_keys :: proc "contextless" (p: ^tape.Pieces, text: []u8) -> []u8 {
 	s := (^Piece)(p.state)
 	if len(s.head) == 0 {
@@ -260,7 +260,7 @@ piece_keys :: proc "contextless" (p: ^tape.Pieces, text: []u8) -> []u8 {
 
 // Sets `p.open` from the walk's place: inside the root array, and once a record has opened, at its index and, under a
 // header, at the key of the cell being read.
-@(private)
+@(private = "file")
 piece_open :: proc(p: ^tape.Pieces, s: ^Piece, w: ^Pass($S, $H, $LAX, $C), text: []u8) -> runtime.Allocator_Error {
 	clear(&s.opened)
 	append(&s.opened, hook.Open_Level{key = {kind = .End}, count = s.records, name = -1}) or_return
@@ -381,7 +381,7 @@ build_pieces :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocat
 
 // Settles a build's document so far as a table: its rows read whole so far and the row the cut is inside with its cells
 // so far, under the header once the header has ended, widened by a key for each column a row past it named.
-@(private)
+@(private = "file")
 table_so_far :: proc(doc: ^tape.Document, opts: Options, rules: ^tape.Rules) -> tape.Error {
 	if len(doc.nodes) == 0 {
 		return nil

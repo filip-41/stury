@@ -1,7 +1,6 @@
 package xml
 
 import "base:intrinsics"
-import "base:runtime"
 import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 
@@ -9,13 +8,13 @@ import "stury:lib/core/tape"
 
 // Format-defined attribute `Fact_Marks` bits (bits 4..7, matching `tape.FACT_MARKS_FORMAT`), shifted left by 8 into
 // `Token.spelling` bits 12..15 by `tape.attribute`.
-@(private)
+@(private = "file")
 ATTR_BIT_DTD :: u8(1 << 4)
-@(private)
+@(private = "file")
 ATTR_BIT_NS :: u8(1 << 5)
-@(private)
+@(private = "file")
 ATTR_BIT_ATTRIBUTE :: u8(1 << 6)
-@(private)
+@(private = "file")
 ATTR_BIT_TOKENIZED :: u8(1 << 7)
 
 @(private)
@@ -64,19 +63,21 @@ colon_of :: #force_inline proc "contextless" (name: []u8) -> int {
 	return kernel.index_byte(name, ':')
 }
 
-// Builds a `tape.Doc_Ext` with namespace scopes and decoded URIs for `nodes`/`facts` (without mutating `doc`).
-// Returns `(nil, nil)` when there are no namespace declarations and `need_empty` is false.
+// Lists the elements of `doc` that declare a namespace in its format data, which `tape.namespace` reads, beside the
+// DTD and the held spans it holds, with `whole` when the facts of `doc` hold every declaration around its nodes. Always
+// marks `.Namespace` present so expanded `{uri}local` lookups resolve on XML documents. A refusal of memory destroys
+// `doc`.
 @(private)
-build_markup_ext :: proc(
-	doc: ^tape.Document,
-	nodes: []tape.Node,
-	facts: []tape.Fact,
-	whole, need_empty: bool,
-	dtd: tape.Markup_Dtd,
-	held: []tape.Held_Span,
-	origin: tape.Origin,
-	doc_alloc, scratch: runtime.Allocator,
-) -> (ext: ^tape.Doc_Ext, err: runtime.Allocator_Error) {
+keep_scopes :: proc(doc: ^tape.Document, whole: bool) -> (err: tape.Error) {
+	doc.present += {.Namespace}
+	need_empty := doc.partial != nil && whole
+	if .Attribute not_in doc.present && !need_empty {
+		return nil
+	}
+	defer if err != nil {
+		tape.destroy(doc)
+	}
+	nodes, facts, alloc := doc.nodes, doc.facts, doc.allocator
 	first := len(facts)
 	for f, i in facts {
 		if f.kind == .Attribute && f.marks & ATTR_MARK_NS != {} {
@@ -95,13 +96,13 @@ build_markup_ext :: proc(
 		}
 	}
 	if n == 0 && !need_empty {
-		return nil, nil
+		return nil
 	}
-	scopes := make([]tape.Markup_Scope, n, scratch) or_return
-	defer delete(scopes, scratch)
-	uris := make([]tape.Markup_Uri, m, scratch) or_return
-	defer delete(uris, scratch)
-	text := make([dynamic]u8, scratch)
+	scopes := make([]tape.Markup_Scope, n, alloc) or_return
+	defer delete(scopes, alloc)
+	uris := make([]tape.Markup_Uri, m, alloc) or_return
+	defer delete(uris, alloc)
+	text := make([dynamic]u8, alloc)
 	defer delete(text)
 	k, d := 0, 0
 	last = tape.NO_NODE
@@ -130,38 +131,19 @@ build_markup_ext :: proc(
 		scopes[k] = {node = f.node, end = end, parent = parent}
 		k += 1
 	}
-	kept := tape.Markup_Ext{scopes = scopes, uris = uris[:d], uri_text = text[:], dtd = dtd, whole = whole}
-	return tape.ext_make({held = held, origin = origin, format = kept}, doc_alloc)
-}
-
-// Lists the elements of `doc` that declare a namespace in its format data, which `tape.namespace` reads, beside the
-// DTD and the held spans it holds, with `whole` when the facts of `doc` hold every declaration around its nodes. Always
-// marks `.Namespace` present so expanded `{uri}local` lookups resolve on XML documents. A refusal of memory destroys
-// `doc`.
-@(private)
-keep_scopes :: proc(doc: ^tape.Document, whole: bool) -> (err: tape.Error) {
-	doc.present += {.Namespace}
-	need_empty := doc.partial != nil && whole
-	if .Attribute not_in doc.present && !need_empty {
-		return nil
-	}
-	defer if err != nil {
-		tape.destroy(doc)
-	}
 	held: []tape.Held_Span
 	origin: tape.Origin
 	dtd: tape.Markup_Dtd
 	if doc.ext != nil {
 		held, origin = doc.ext.held, doc.ext.origin
-		if m, ok := doc.ext.format.(tape.Markup_Ext); ok {
-			dtd = m.dtd
+		if me, ok := doc.ext.format.(tape.Markup_Ext); ok {
+			dtd = me.dtd
 		}
 	}
-	ext := build_markup_ext(doc, doc.nodes, doc.facts, whole, need_empty, dtd, held, origin, doc.allocator, doc.allocator) or_return
-	if ext != nil {
-		free(doc.ext, doc.allocator)
-		doc.ext = ext
-	}
+	kept := tape.Markup_Ext{scopes = scopes, uris = uris[:d], uri_text = text[:], dtd = dtd, whole = whole}
+	ext := tape.ext_make({held = held, origin = origin, format = kept}, alloc) or_return
+	free(doc.ext, alloc)
+	doc.ext = ext
 	return nil
 }
 
@@ -275,7 +257,7 @@ close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u
 // `close_end` for a document some of whose nodes may lie in the internal subset, so a last descendant may lie outside
 // the element's bytes: the element's tags are matched from its start tag at `lo` on. The text between them is balanced,
 // since a reference stands for content that closes what it opens.
-@(private)
+@(private = "file")
 balanced_end :: proc "contextless" (src: []u8, lo: u64) -> u64 {
 	p := lo
 	open := 0
@@ -314,7 +296,7 @@ balanced_end :: proc "contextless" (src: []u8, lo: u64) -> u64 {
 }
 
 // Returns the first byte at or past `p` that is no whitespace, comment or processing instruction.
-@(private)
+@(private = "file")
 skip_misc :: proc "contextless" (src: []u8, p: u64) -> u64 {
 	p := p
 	for {

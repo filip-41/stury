@@ -20,7 +20,7 @@ import "stury:lib/ops/build"
 Held_Walk :: Walk(hook.No_Hooks, true)
 
 // What a read of a text in pieces keeps from one window to the next, besides the state `hook.Piece_State` holds.
-@(private)
+@(private = "file")
 Piece :: struct {
 	using state: hook.Piece_State,
 	walk:        Held_Walk,
@@ -36,7 +36,7 @@ Piece :: struct {
 }
 
 // Frees the state of a read of a text in pieces, whose lists the read's own allocator holds.
-@(private)
+@(private = "file")
 piece_free :: proc(p: ^tape.Pieces) {
 	s := (^Piece)(p.state)
 	if s.begun {
@@ -160,7 +160,7 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 
 // Sets the pieces `p` for the window after one that ended at `to` with walk `w` paused, with the path of the open
 // elements, as `window_hold` keeps what the walk reads past the window.
-@(private)
+@(private = "file")
 piece_hold :: proc(p: ^tape.Pieces, s: ^Piece, w: ^Walk($H, $LAX), to: u64) -> tape.Error {
 	keep := window_hold(w, s.pause.at, s.pause.depth, &s.tags, &s.inner, &s.subset, &s.dtd_owned) or_return
 	clear(&s.steps_buf)
@@ -268,7 +268,7 @@ dtd_own_subset :: proc(w: ^Walk($H, $LAX), t: ^Dtd, subset: ^[dynamic]u8) -> run
 // Copies the prefix and the URI of each namespace declaration in scope that points into the window into a block of
 // the walk's allocator, the prefix right after the URI. A decoded URI is in a block already, without its prefix. False
 // when memory is refused.
-@(private)
+@(private = "file")
 ns_own :: proc "contextless" (w: ^Walk($H, $LAX)) -> bool {
 	for &entry in w.ns[:w.ns_len] {
 		if entry.owned != 0 && (entry.prefix.n == 0 || entry.prefix.p == entry.uri.p[entry.uri.n:]) {

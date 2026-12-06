@@ -18,7 +18,7 @@ content_text :: proc "contextless" (span: []u8, buf: []u8, dtd: ^Dtd_View = nil,
 
 // Decodes the comment, instruction or CDATA section at `span[i]`, a `<`, into `buf` at `w^`: a CDATA section's bytes,
 // with its line ends read as LF when `lines`, and nothing for the others. Returns the index past it.
-@(private)
+@(private = "file")
 markup_text :: proc "contextless" (span: []u8, i: int, buf: []u8, w: ^int, lines: bool) -> int #no_bounds_check {
 	i := i
 	if span[i + 1] == '!' && span[i + 2] == '[' {
@@ -51,7 +51,7 @@ attribute_text :: proc "contextless" (span: []u8, buf: []u8, dtd: ^Dtd_View = ni
 	return decode_text(span, buf, dtd, src, true, tokenized)
 }
 
-@(private)
+@(private = "file")
 decode_text :: #force_inline proc "contextless" (span, buf: []u8, dtd: ^Dtd_View, src: []u8, $ATTR: bool, tokenized: bool) -> (s: string, ok: bool) #no_bounds_check {
 	if dtd != nil {
 		x := Expander{dtd, src, buf, 0}
@@ -100,7 +100,7 @@ decode_text :: #force_inline proc "contextless" (span, buf: []u8, dtd: ^Dtd_View
 }
 
 // The decode of a text that refers to the entities of `v`, written into `buf` at `w`.
-@(private)
+@(private = "file")
 Expander :: struct {
 	v:   ^Dtd_View,
 	src: []u8,
@@ -111,7 +111,7 @@ Expander :: struct {
 // Decodes `span` into the expander's buffer, as `attribute_text` when `attr` and as `content_text` otherwise. A
 // replacement text, `top` false, is read with its CRs as written, since only the document's line ends are normalized.
 // Returns false when the buffer is too short.
-@(private, cold)
+@(private = "file", cold)
 expand :: proc "contextless" (x: ^Expander, span: []u8, top, attr: bool, nest: int) -> bool #no_bounds_check {
 	i := 0
 	for i < len(span) {
@@ -175,7 +175,7 @@ expand :: proc "contextless" (x: ^Expander, span: []u8, top, attr: bool, nest: i
 	return true
 }
 
-@(private)
+@(private = "file")
 put_bytes :: #force_inline proc "contextless" (x: ^Expander, b: []u8) -> bool {
 	if len(x.buf) - x.w < len(b) {
 		return false
@@ -186,7 +186,7 @@ put_bytes :: #force_inline proc "contextless" (x: ^Expander, b: []u8) -> bool {
 }
 
 // Removes the leading and trailing spaces of `b` and makes each run of spaces one, in place.
-@(private)
+@(private = "file")
 collapse :: proc "contextless" (b: []u8) -> string #no_bounds_check {
 	w := 0
 	space := false

@@ -55,7 +55,7 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 	return dropped, err
 }
 
-@(private)
+@(private = "file")
 write_spec :: proc(out: ^write.Out, doc: ^tape.Document, spec: Spec, opts: Write_Options, allocator: runtime.Allocator) -> (tape.Facts, write.Error) {
 	switch spec {
 	case .Json:  return write_as(out, doc, .Json, opts, allocator)
@@ -92,7 +92,7 @@ Layout :: struct {
 }
 
 // `write_rows` for the text the document holds: its own quotes when it is JSON5, the ASCII bytes when `ascii`.
-@(private)
+@(private = "file")
 write_rows_of_text :: #force_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, $PRETTY: bool, $WIDTH: int, facts: bool, $T: Spec) {
 	when T == .Json5 {
 		if l.json5 {
@@ -107,7 +107,7 @@ write_rows_of_text :: #force_inline proc(out: ^write.Out, w: ^write.Tree, l: ^La
 	}
 }
 
-@(private)
+@(private = "file")
 write_as :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Document, $T: Spec, opts: Write_Options, allocator: runtime.Allocator) -> (tape.Facts, write.Error) {
 	// NDJSON lines cannot hold raw line breaks, so comments are dropped cleanly under `.Lines`.
 	holds := tape.Facts{} if opts.framing == .Lines else FORMATS[T].facts
@@ -121,7 +121,7 @@ write_as :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Document, $T: Spec
 	return write_walked(out, doc, T, opts, holds, allocator)
 }
 
-@(private)
+@(private = "file")
 write_walked :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Document, $T: Spec, opts: Write_Options, holds: tape.Facts, allocator: runtime.Allocator) -> (tape.Facts, write.Error) {
 	w: write.Tree
 	frames: write.Tree_Frames = ---
@@ -160,7 +160,7 @@ write_walked :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Document, $T: 
 }
 
 // `write_tree` with `facts` and `tables` as constants.
-@(private)
+@(private = "file")
 write_tree_for :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, $T: Spec, facts, tables: bool, $PRETTY: bool) {
 	when T == .Json {
 		_ = facts
@@ -181,7 +181,7 @@ write_tree_for :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, $T: Spec, fa
 
 // The layout loop: each step of the walk as JSON's punctuation and the step's scalar, one value or member a line with
 // `PRETTY`, and with `FACTS` the comments on each value where a read takes them back.
-@(private)
+@(private = "file")
 write_tree :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, $T: Spec, $FACTS, $TABLES, $PRETTY: bool) {
 	for {
 		s := write.tree_next(w, FACTS, TABLES)
@@ -289,11 +289,11 @@ line_indent :: #force_inline proc(out: ^write.Out, l: ^Layout, depth: int) #no_b
 }
 
 // The word of each literal's bytes, which `false`'s five take eight bytes of.
-@(private)
+@(private = "file")
 NULL_TEXT :: u32le('n') | u32le('u') << 8 | u32le('l') << 16 | u32le('l') << 24
-@(private)
+@(private = "file")
 TRUE_TEXT :: u32le('t') | u32le('r') << 8 | u32le('u') << 16 | u32le('e') << 24
-@(private)
+@(private = "file")
 FALSE_TEXT :: u64le('f') | u64le('a') << 8 | u64le('l') << 16 | u64le('s') << 24 | u64le('e') << 32
 
 // Writes scalar node `at`, false with `w.err` set for one JSON cannot spell.
@@ -340,7 +340,7 @@ put_scalar :: #force_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, at
 }
 
 // Writes byte string node `at` as a string of the base64 of its payload, as a byte string key is written.
-@(private, cold)
+@(private = "file", cold)
 put_bytes :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, at: tape.Node_Index) -> bool {
 	s := write.bytes_base64(w, at) or_return
 	write.put_byte(out, '"')
@@ -351,7 +351,7 @@ put_bytes :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, at: tape.Nod
 
 // Writes the string or plain scalar `t` at `at` as a JSON string: the span of a JSON, JSONC or JSON5 text as written,
 // where the target holds it, else the text with the fewest escapes.
-@(private)
+@(private = "file")
 put_text :: #force_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, at: tape.Node_Index, t: tape.Node, $T: Spec) -> bool #no_bounds_check {
 	if t.spelling & tape.SPELLING_LAX == 0 && t.kind == .String {
 		src := w.doc.src
@@ -394,7 +394,7 @@ put_text :: #force_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, at: 
 
 // Writes `span`, the text of a string with its quotes, as it is, or under `ascii` with each character past ASCII as a
 // `\u` escape, of which a text `spelling` marks ASCII has none.
-@(private)
+@(private = "file")
 put_span :: #force_inline proc(out: ^write.Out, l: ^Layout, span: []u8, spelling: u16) {
 	if l.ascii && spelling & tape.SPELLING_ASCII == 0 {
 		put_ascii_span(out, span, true)
@@ -419,7 +419,7 @@ put_key :: #force_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, at: t
 }
 
 // Writes the text of scalar node `at` as a JSON string, false with `w.err` set when it cannot be read.
-@(private)
+@(private = "file")
 put_text_of :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, at: tape.Node_Index) -> bool #no_bounds_check {
 	s, ok := write.text_of(w, at)
 	if ok {
@@ -429,7 +429,7 @@ put_text_of :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, at: tape.Node_I
 }
 
 // Writes the key of a table's row's cell, which has no node, as a JSON string of its text.
-@(private)
+@(private = "file")
 put_cell_key :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout) -> bool {
 	s, ok := write.text_of_token(w, w.cell)
 	if ok {
@@ -454,7 +454,7 @@ bracket_of :: #force_inline proc "contextless" (kind: tape.Kind) -> u8 {
 }
 
 // Whether `s` holds a character past the BMP, which UTF-8 leads with a byte from 0xF0.
-@(private)
+@(private = "file")
 has_astral :: proc "contextless" (s: []u8) -> bool {
 	for c in s {
 		if c >= 0xF0 { return true }
@@ -462,26 +462,11 @@ has_astral :: proc "contextless" (s: []u8) -> bool {
 	return false
 }
 
-// Whether `s` holds U+2028 or U+2029.
-@(private)
-holds_line_separator :: proc "contextless" (s: []u8) -> bool {
-	for c, i in s {
-		if c == 0xE2 && is_line_separator(s[i:]) { return true }
-	}
-	return false
-}
-
-// Whether `s` starts with U+2028 or U+2029.
-@(private)
-is_line_separator :: #force_inline proc "contextless" (s: []u8) -> bool {
-	return len(s) >= 3 && s[0] == 0xE2 && s[1] == 0x80 && s[2] | 1 == 0xA9
-}
-
 // Writes `s`, the bytes between the quotes of a JSON5 string, as a JSON string. An escape JSON has is kept as written,
 // and one it lacks is spelled by what the reader decodes it to: `\x`, `\v`, `\0`, an escaped character that needs no
 // escape, and a line continuation, which stands for nothing. A raw quote of the other kind is escaped, as is a raw
 // control byte, and under `ascii` each character past ASCII is a `\u` escape. `s` is well formed.
-@(private)
+@(private = "file")
 put_json5_as_json :: proc(out: ^write.Out, l: ^Layout, s: []u8) #no_bounds_check {
 	write.put_byte(out, '"')
 	run, i := 0, 0
@@ -525,7 +510,7 @@ put_json5_as_json :: proc(out: ^write.Out, l: ^Layout, s: []u8) #no_bounds_check
 
 // Writes the character `d` of an escape, as the reader decodes it, at `p` as a JSON string holds it, and returns its
 // length: a byte below 0x80 with its escape if it needs one, else its UTF-8, under `ascii` as a `\u` escape.
-@(private)
+@(private = "file")
 put_decoded :: #force_inline proc "contextless" (p: [^]u8, d: []u8, ascii: bool) -> int #no_bounds_check {
 	switch {
 	case len(d) == 0:
@@ -547,7 +532,7 @@ put_decoded :: #force_inline proc "contextless" (p: [^]u8, d: []u8, ascii: bool)
 // Writes a number whose text is not JSON's: a JSON5 number, or one a JSON read took under `.Non_Finite`, in JSON's
 // spelling of the same value, any other format's in the RFC 8259 text `write.number_text` gives. Infinity and NaN have
 // none, and a JSON5 text writes them as they were read.
-@(private, cold)
+@(private = "file", cold)
 put_number :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, at: tape.Node_Index, t: tape.Node, $T: Spec) -> bool {
 	json := w.doc.format == &FORMATS[.Json5] || w.doc.format == &FORMATS[.Json] || w.doc.format == &FORMATS[.Jsonc]
 	if kind := Number_Spelling(t.spelling & tape.NUMBER_KIND); json && (kind == .Infinity || kind == .Nan) {
@@ -583,171 +568,4 @@ put_number :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, at: tape.No
 		w.err = write.Refused{at, .No_Spelling}
 	}
 	return false
-}
-
-@(private)
-put_line_comment :: #force_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, f: tape.Fact, depth: int, indent_now: bool, $T: Spec, $PRETTY: bool) {
-	when PRETTY {
-		if indent_now {
-			line_indent(out, l, depth)
-		}
-	} else {
-		if l.line_value {
-			write.put_byte(out, '\n')
-		}
-	}
-	l.line_value = false
-	put_comment(out, w, l, f, false, T, PRETTY)
-}
-
-// Before value `s`: the inline comments of the value before it, after its comma, then its own lead comments, each on
-// a line of its own.
-@(private)
-lead_comments :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, s: write.Step, $T: Spec, $PRETTY: bool) {
-	inline_comments(out, w, l, T, PRETTY)
-	for f in s.facts {
-		if f.kind == .Comment && !after_key(w, l, s, f) {
-			put_line_comment(out, w, l, f, s.depth, l.wrote, T, PRETTY)
-			l.wrote = true
-		}
-	}
-}
-
-// Between the key and the value of member `s`: the lead comments of the value that stand after the key in the text,
-// each a block comment followed by its value on the line where its body allows.
-@(private)
-key_comments :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, s: write.Step, $T: Spec, $PRETTY: bool) {
-	for f in s.facts {
-		if f.kind != .Comment || !after_key(w, l, s, f) {
-			continue
-		}
-		if put_comment(out, w, l, f, true, T, PRETTY) {
-			when PRETTY {
-				line_indent(out, l, s.depth)
-			}
-		} else {
-			when PRETTY {
-				write.put_byte(out, ' ')
-			}
-		}
-	}
-}
-
-// Whether lead comment `f` of member `s` stands after its key in the text.
-@(private)
-after_key :: #force_inline proc(w: ^write.Tree, l: ^Layout, s: write.Step, f: tape.Fact) -> bool {
-	return (l.copy_text || l.json5) && s.key != tape.NO_NODE && f.lo > w.nodes[s.key].lo
-}
-
-// Whether foot comment `f` of the root container stands after the root's close bracket in the text, so it follows the
-// root.
-@(private)
-after_root :: #force_inline proc(w: ^write.Tree, f: tape.Fact) -> bool {
-	doc := w.doc
-	return f.node == tape.ROOT && doc.root_close > 0 && doc.root_close <= u64(len(doc.src)) && f.lo >= doc.root_close && doc.src[doc.root_close - 1] | 0x20 == '}'
-}
-
-// Before the close of container `s`: the inline comments of its last child, then its foot comments, each on a line of
-// its own, but for those of the root that follow it. Returns whether it wrote a foot.
-@(private)
-foot_comments :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, s: write.Step, $T: Spec, $PRETTY: bool) -> (feet: bool) {
-	inline_comments(out, w, l, T, PRETTY)
-	for f in s.facts {
-		if f.kind == .Comment_Foot && !(s.depth == 0 && after_root(w, f)) {
-			put_line_comment(out, w, l, f, s.depth + 1, true, T, PRETTY)
-			feet = true
-		}
-	}
-	return
-}
-
-// At the end of the text: the inline comments of the root, then the foot comments that follow it, all a scalar root's,
-// and a line end after a last line comment.
-@(private)
-end_comments :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, $T: Spec, $PRETTY: bool) {
-	l.line_comment = false
-	inline_comments(out, w, l, T, PRETTY)
-	for f in l.root_facts {
-		if f.kind == .Comment_Foot && (w.nodes[f.node].kind < .Array || after_root(w, f)) {
-			put_line_comment(out, w, l, f, 0, true, T, PRETTY)
-		}
-	}
-	when PRETTY {
-		if l.line_comment {
-			write.put_byte(out, '\n')
-		}
-	}
-}
-
-// The inline comments of the value written last, on its line. A line comment ends the line, so one that another
-// follows is written as a block comment where its body allows.
-// Invariant: `k` is a valid index in `pending`, so `k + 1 <= len(pending)`.
-@(private)
-inline_comments :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, $T: Spec, $PRETTY: bool) #no_bounds_check {
-	pending := l.pending
-	l.pending = nil
-	for f, k in pending {
-		if f.kind != .Comment_Inline {
-			continue
-		}
-		more := false
-		for g in pending[k + 1:] {
-			more ||= g.kind == .Comment_Inline
-		}
-		// A block comment that holds U+2028 reads back as several lines in JSON5, so an inline comment after it would be read
-		// as the next value's lead comment: it is dropped.
-		if body, _ := write.comment_body(w.doc, f); T == .Json5 && more && holds_line_separator(body) {
-			w.dropped += {f.kind}
-			continue
-		}
-		when PRETTY {
-			write.put_byte(out, ' ')
-		}
-		put_comment(out, w, l, f, more, T, PRETTY)
-	}
-}
-
-// Writes a comment's body, under `ascii` with each character past ASCII as the text of a `\u` escape.
-@(private)
-put_body :: proc(out: ^write.Out, l: ^Layout, body: []u8) {
-	if l.ascii {
-		put_ascii_span(out, body, false)
-	} else {
-		write.put(out, body)
-	}
-}
-
-// Writes comment `f` as a line comment when it was one and its body holds no line end, else as a block comment when
-// its body holds no `*/`, else drops it. With `block` it takes the block form where it can. In compact text a line
-// comment ends with a line end, which pretty text writes after it anyway. Returns whether it wrote a line comment.
-@(private)
-put_comment :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, f: tape.Fact, block: bool, $T: Spec, $PRETTY: bool) -> (line_comment: bool) #no_bounds_check {
-	body, line := write.comment_body(w.doc, f)
-	can_line, can_block := true, true
-	for c, i in body {
-		switch c {
-		case '\n', '\r': can_line = false
-		case '*':        can_block &&= i + 1 >= len(body) || body[i + 1] != '/'
-		case 0xE2:       if T == .Json5 && is_line_separator(body[i:]) { can_line = false }
-		}
-	}
-	switch {
-	case can_line && (line && !(block && can_block) || !can_block):
-		write.put(out, transmute([]u8)string("//"))
-		put_body(out, l, body)
-		when !PRETTY {
-			write.put_byte(out, '\n')
-			l.line_value = false
-		}
-		line_comment = true
-	case can_block:
-		write.put(out, transmute([]u8)string("/*"))
-		put_body(out, l, body)
-		write.put(out, transmute([]u8)string("*/"))
-	case:
-		w.dropped += {f.kind}
-		return
-	}
-	l.line_comment = line_comment
-	return
 }

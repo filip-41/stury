@@ -38,7 +38,7 @@ to_html_span :: #force_inline proc "contextless" (s: Span) -> tape.Html_Span {
 	return {lo = s.lo, n = s.n, mode = u8(s.mode), flags = transmute(u8)s.flags}
 }
 
-@(private)
+@(private = "file")
 from_html_span :: #force_inline proc "contextless" (s: tape.Html_Span) -> Span {
 	return {lo = s.lo, n = s.n, mode = Mode(s.mode), flags = transmute(Span_Flags)s.flags}
 }
@@ -92,7 +92,7 @@ seal_state :: proc(doc: ^tape.Document, k: ^Kept, allocator: runtime.Allocator) 
 	return attach_ext(doc, tape.Html_Ext{ends = k.ends[:], texts = k.texts[:], pieces = k.pieces[:], infer = k.infer}, allocator) == nil
 }
 
-@(private)
+@(private = "file")
 html_ext :: #force_inline proc "contextless" (ext: ^tape.Format_Ext) -> (^tape.Html_Ext, bool) {
 	if ext == nil { return nil, false }
 	return &ext.(tape.Html_Ext)
@@ -261,12 +261,12 @@ text_decoded :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, ext: ^ta
 
 @(private = "file")
 Name_Cursor :: struct {
-	p, end:   [^]u8,
-	lax, fold: bool,
-	fixed:    string,
-	fi:       int,
-	pend:     [3]u8,
-	pi, pn:   int,
+	p, end: [^]u8,
+	lax:    bool,
+	fixed:  string,
+	fi:     int,
+	pend:   [3]u8,
+	pi, pn: int,
 }
 
 @(private = "file")
@@ -274,8 +274,7 @@ name_cursor_init :: #force_inline proc "contextless" (s: []u8, t: tape.Token) ->
 	if fx := table_key_text(s, t); len(fx) > 0 { return {fixed = fx} }
 	sp := s[t.lo:][:t.n]
 	p := raw_data(sp)
-	dec := t.spelling & tape.SPELLING_DECODE != 0
-	return {p = p, end = intrinsics.ptr_offset(p, len(sp)), lax = dec || t.spelling & tape.SPELLING_LAX != 0, fold = dec}
+	return {p = p, end = intrinsics.ptr_offset(p, len(sp)), lax = t.spelling & (tape.SPELLING_DECODE | tape.SPELLING_LAX) != 0}
 }
 
 @(private = "file")
@@ -290,7 +289,7 @@ name_cursor_next :: #force_inline proc "contextless" (c: ^Name_Cursor) -> (u8, b
 	ch := c.p[0]
 	if !c.lax {
 		c.p = c.p[1:]
-		return (ch | 0x20 if c.fold && ch - 'A' < 26 else ch), true
+		return ch, true
 	}
 	if ch == 0 {
 		c.p = c.p[1:]
@@ -345,13 +344,13 @@ key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
 	return tape.text_hasher_end(&h)
 }
 
-@(private)
+@(private = "file")
 key_decode_fits :: #force_inline proc "contextless" (src: []u8, t: tape.Token) -> bool {
 	if t.spelling & tape.SPELLING_DECODE == 0 || len(table_key_text(src, t)) > 0 { return true }
 	return 3 * int(t.n) <= 256
 }
 
-@(private)
+@(private = "file")
 key_text_fast :: #force_inline proc "contextless" (src: []u8, t: tape.Token, buf: []u8) -> (string, bool) {
 	if fixed := table_key_text(src, t); len(fixed) > 0 { return fixed, true }
 	if t.spelling & tape.SPELLING_DECODE == 0 { return string(src[t.lo:][:t.n]), true }
@@ -363,7 +362,7 @@ html_text_ext :: proc(src: []u8, allocator: runtime.Allocator) -> (^tape.Doc_Ext
 @(private)
 fragment_text_ext :: proc(src: []u8, allocator: runtime.Allocator) -> (^tape.Doc_Ext, bool) { return build_text_ext(src, .Fragment, allocator) }
 
-@(private, cold)
+@(private = "file", cold)
 build_text_ext :: proc(src: []u8, spec: Tree_Spec, allocator: runtime.Allocator) -> (^tape.Doc_Ext, bool) {
 	k: Kept
 	k.texts.allocator, k.pieces.allocator = allocator, allocator

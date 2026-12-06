@@ -6,7 +6,6 @@ import "base:runtime"
 import "core:io"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
-import "stury:lib/ops/typed"
 import "stury:lib/ops/write"
 import "stury:lib/schema/model"
 
@@ -21,7 +20,7 @@ load :: #force_inline proc(
 	return load_raw(model.model_view(m), src, rawptr(out), spec, sink, opts, allocator)
 }
 
-@(private)
+@(private = "file")
 load_raw :: #force_inline proc(
 	mv: model.Model_View, src: []u8, out: rawptr,
 	spec: Spec, sink: ^model.Sink, opts: model.Load_Opts, allocator: runtime.Allocator,
@@ -37,7 +36,7 @@ load_raw :: #force_inline proc(
 	return model.Model_Error{kind = .Bad_Option, want = {text = "spec"}}
 }
 
-@(private)
+@(private = "file")
 load_as :: #force_inline proc(
 	mv: model.Model_View, src: []u8, out: rawptr,
 	$S: Spec, lax, refuse: bool, sink: ^model.Sink, opts: model.Load_Opts, allocator: runtime.Allocator,
@@ -48,7 +47,7 @@ load_as :: #force_inline proc(
 	return load_run(mv, src, out, S, true, model.Stream_Loader, sink, opts, allocator) if lax else load_run(mv, src, out, S, false, model.Stream_Loader, sink, opts, allocator)
 }
 
-@(private)
+@(private = "file")
 load_run :: #force_no_inline proc(
 	mv: model.Model_View, src: []u8, out: rawptr,
 	$S: Spec, $LAX: bool, $H: typeid, sink: ^model.Sink, opts: model.Load_Opts, allocator: runtime.Allocator,
@@ -90,7 +89,7 @@ partial_feed :: #force_inline proc(
 	return partial_feed_raw(&st.core, src, from, last, spec)
 }
 
-@(private)
+@(private = "file")
 partial_feed_raw :: #force_inline proc(
 	st: ^model.Partial_Stream_Core, src: []u8, from: u64, last: bool, spec: Spec,
 ) -> model.Partial_Result {
@@ -104,7 +103,7 @@ partial_feed_raw :: #force_inline proc(
 	return {status = .Error, err = model.Model_Error{kind = .Bad_Option, want = {text = "spec"}}}
 }
 
-@(private)
+@(private = "file")
 partial_feed_run :: #force_no_inline proc(
 	st: ^model.Partial_Stream_Core, src: []u8, from: u64, last: bool, $S: Spec, $H: typeid,
 ) -> model.Partial_Result {
@@ -163,7 +162,7 @@ dump_write_json_to :: proc(w: io.Writer, doc: ^tape.Document, opts: Write_Option
 @(private = "file")
 DUMP_STACK_BYTES :: write.ROOM_MAX
 
-@(private, require_results)
+@(private = "file", require_results)
 dump_raw :: proc(
 	mv: model.Model_View, v: rawptr, dst: io.Writer,
 	opts: model.Dump_Opts, wopts: Write_Options, sink: ^model.Sink, allocator: runtime.Allocator,
@@ -173,6 +172,7 @@ dump_raw :: proc(
 	}
 	stack_buf: [DUMP_STACK_BYTES]u8 = ---
 	fj: Fast_Json
+	defer fj.oom_scratch = nil
 	if oerr := write.fast_start_stack(&fj.fast, &stack_buf[0], DUMP_STACK_BYTES, dst, allocator); oerr != nil {
 		return nil, oerr
 	}
@@ -216,83 +216,19 @@ dump_mode :: #force_no_inline proc(
 	defer fj.oom_scratch = nil
 
 	put_string_sync :: #force_inline proc(fj: ^Fast_Json, buf, p, limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-		when ASCII {
-			return fast_put_string_ascii_sync(fj, buf, p, limit, s, slop)
-		} else {
-			return fast_put_string_utf8_sync(fj, buf, p, limit, s, slop)
-		}
+		return json_put_string_sync(fj, buf, p, limit, s, slop, ASCII)
 	}
 	close_container :: #force_inline proc(fj: ^Fast_Json, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
-		buf, p, limit := buf, p, limit
-		if uintptr(p) > uintptr(limit) {
-			buf, p, limit = fast_grow(fj, buf, p, SLOP, SLOP)
-		}
-		if is_obj {
-			if aux == '{' {
-				p[0], p[1] = '{', '}'
-				return buf, p[2:], limit
-			}
-			when PRETTY {
-				buf, p, limit, _ = fast_put_line(fj, buf, p, limit, depth, SLOP)
-			}
-			p[0] = '}'
-			return buf, p[1:], limit
-		}
-		when PRETTY {
-			if aux != 0 {
-				buf, p, limit, _ = fast_put_line(fj, buf, p, limit, depth, SLOP)
-			}
-		}
-		p[0] = ']'
-		return buf, p[1:], limit
+		return json_close_container(fj, buf, p, limit, is_obj, aux, depth, PRETTY, SLOP)
 	}
 	put_sep :: #force_inline proc(fj: ^Fast_Json, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-		p := p
-		p[0] = ','
-		p = p[aux^:]
-		aux^ = 1
-		when PRETTY {
-			return fast_put_line(fj, buf, p, limit, depth, SLOP)
-		} else {
-			return buf, p, limit, false
-		}
+		return json_put_sep(fj, buf, p, limit, aux, depth, PRETTY, SLOP)
 	}
 	put_fast_key :: #force_inline proc(fj: ^Fast_Json, buf, p, limit: [^]u8, aux: ^u32, depth: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
-		buf, p, limit := buf, p, limit
-		p[0] = u8(aux^)
-		aux^ = ','
-		p = p[1:]
-		when PRETTY {
-			buf, p, limit, _ = fast_put_line(fj, buf, p, limit, depth, SLOP)
-		}
-		p = p[typed.put_fast_bytes(p, src, size):]
-		when PRETTY {
-			p[0] = ' '
-			return buf, p[1:], limit
-		} else {
-			return buf, p, limit
-		}
+		return json_put_fast_key(fj, buf, p, limit, aux, depth, src, size, PRETTY, SLOP)
 	}
 	put_member_key :: #force_inline proc(fj: ^Fast_Json, buf, p, limit: [^]u8, aux: ^u32, depth: int, name: string) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-		buf, p, limit := buf, p, limit
-		p[0] = u8(aux^)
-		aux^ = ','
-		p = p[1:]
-		when PRETTY {
-			buf, p, limit, _ = fast_put_line(fj, buf, p, limit, depth, SLOP)
-		}
-		if wrote := fast_put_string_inline(p, name); wrote > 0 {
-			return buf, json_put_key_after(p[wrote:], PRETTY), limit, true
-		}
-		ok: bool
-		buf, p, limit, ok = put_string_sync(fj, buf, p, limit, name, SLOP)
-		if !ok {
-			return buf, p, limit, false
-		}
-		if uintptr(p) > uintptr(limit) {
-			buf, p, limit = fast_grow(fj, buf, p, SLOP, SLOP)
-		}
-		return buf, json_put_key_after(p, PRETTY), limit, true
+		return json_put_member_key(fj, buf, p, limit, aux, depth, name, PRETTY, ASCII, SLOP)
 	}
 
 	return model.dump_direct_raw(
@@ -314,7 +250,9 @@ json_encode_fast_key :: proc(dst: ^[dynamic]u8, name: string) -> (size: u8, err:
 		if c < 0x20 || c >= 0x7f || c == '"' || c == '\\' { return 0, nil }
 	}
 	off := len(dst)
-	non_zero_resize(dst, off + len(name) + 3) or_return
+	want := off + len(name) + 3
+	non_zero_resize(dst, want) or_return
+	if len(dst) < want { return 0, .Out_Of_Memory }
 	dst[off] = '"'
 	copy(dst[off + 1:], name)
 	dst[off + 1 + len(name)] = '"'

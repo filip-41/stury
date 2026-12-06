@@ -90,7 +90,7 @@ decode_cell :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, $S: Spec)
 }
 
 // Whether cell `t` of `src` and cell `o` of `other`, both of a text of spec `S`, read as the same text.
-@(private)
+@(private = "file")
 same_cells :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.Token, $S: Spec) -> bool {
 	a, b := cell_reader(src, t, S), cell_reader(other, o, S)
 	for {
@@ -106,7 +106,7 @@ same_cells :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape
 }
 
 // The `tape.text_hash` of the decoded text of cell `t` of `src`.
-@(private)
+@(private = "file")
 cell_hash :: proc "contextless" (src: []u8, t: tape.Token, $S: Spec) -> u32 {
 	if t.spelling & tape.SPELLING_DECODE == 0 {
 		return tape.text_hash(src[t.lo:][:t.n])
@@ -123,11 +123,11 @@ cell_hash :: proc "contextless" (src: []u8, t: tape.Token, $S: Spec) -> u32 {
 }
 
 // The most digits of a column's position, a `u32`.
-@(private)
+@(private = "file")
 COLUMN_ROOM :: 10
 
 // The read position in the bytes a cell reads as, for `cell_byte`.
-@(private)
+@(private = "file")
 Cell_Reader :: struct {
 	base:   [^]u8,
 	p, end: u64,
@@ -140,7 +140,7 @@ Cell_Reader :: struct {
 	at, n:  int,
 }
 
-@(private)
+@(private = "file")
 cell_reader :: #force_inline proc "contextless" (src: []u8, t: tape.Token, $S: Spec) -> (r: Cell_Reader) {
 	r = {base = raw_data(src), p = t.lo, end = t.lo + u64(t.n), decode = t.spelling & tape.SPELLING_DECODE != 0, lax = t.spelling & tape.SPELLING_LAX != 0, tsv = S == .Tsv, csv = S == .Csv && t.spelling & tape.SPELLING_QUOTED != 0}
 	if t.spelling & tape.SPELLING_PLACED != 0 {
@@ -162,7 +162,7 @@ cell_reader :: #force_inline proc "contextless" (src: []u8, t: tape.Token, $S: S
 }
 
 // The next byte cell `r` reads as, false past its end.
-@(private)
+@(private = "file")
 cell_byte :: proc "contextless" (r: ^Cell_Reader) -> (u8, bool) #no_bounds_check {
 	for r.at == r.n {
 		if r.p >= r.end {
@@ -197,7 +197,7 @@ cell_byte :: proc "contextless" (r: ^Cell_Reader) -> (u8, bool) #no_bounds_check
 
 // The byte a TSV escape reads as, indexed by the byte after the backslash: `t`, `n`, `r`, `0` and `\` give tab, LF, CR,
 // NUL and backslash. Every other entry is 0.
-@(private, rodata)
+@(private = "file", rodata)
 TSV_ESCAPED := [256]u8 {
 	't'  = '\t',
 	'n'  = '\n',

@@ -2,6 +2,7 @@ package dsv_tests
 
 import "core:testing"
 import "stury:dsv"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:testkit"
 
@@ -95,4 +96,21 @@ tolerances :: proc(t: ^testing.T) {
 			}
 		}
 	}
+}
+
+// Regression (P16): a 64-byte-aligned text ending in a truncated UTF-8 lead byte must still report `tolerated = true`
+// on the `!EMIT` (`hook.No_Hooks`) pass under `.Invalid_Utf8`.
+@(test)
+truncated_utf8_at_64b_boundary_marks_tolerated :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	buf: [64]u8
+	for i in 0 ..< 63 {
+		buf[i] = 'a'
+	}
+	buf[63] = 0xC3 // truncated 2-byte UTF-8 lead byte on exact 64-byte block boundary
+	nh: hook.No_Hooks
+	regs: hook.Regs
+	_, err, tolerated := dsv.walk(buf[:], .Csv, {tolerate = {.Invalid_Utf8}}, &nh, &regs, hook.no_hook)
+	testing.expect_value(t, err, nil)
+	testing.expect(t, tolerated)
 }

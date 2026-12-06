@@ -558,3 +558,48 @@ xml_edit_refuses_invalid_utf8_and_nonchars_in_attrs :: proc(t: ^testing.T) {
 		testing.expectf(t, is_ref && ref.kind == .Unspellable_Value, "xml attr %x: %v", transmute([]u8)bad, cerr)
 	}
 }
+
+@(test)
+xml_edit_materialized_child_attrs_escaped_and_validated :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// 1. Replacing a parent element with a new container holding a child whose attributes carry `<`, `&`, `"`, `\n`,
+	// as well as untouched decoded XML attributes (`&amp;`) and QName tags/attrs, must escape all attributes validly.
+	src := transmute([]u8)string(`<r xmlns:ns="http://example.com"><ns:a ns:k="1 &amp; 2">old</ns:a></r>`)
+	doc, berr := xml.build(src, .Xml, {}, alloc)
+	testing.expect_value(t, berr, nil)
+	defer tape.destroy_document(&doc)
+
+	ov: xml.Overlay
+	testing.expect_value(t, xml.edit_init(&ov, &doc, alloc), nil)
+	defer xml.edit_destroy(&ov)
+	rn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "r")
+	an, _ := tape.member(tape.Reader{doc = &doc}, rn, "ns:a")
+	hr, _ := edit.handle_for_base(&ov, rn)
+	ha_ref, _ := edit.new_node(&ov, edit.val_base_ref(an))
+	hb, _ := edit.new_node(&ov, edit.val_string("hi"))
+	testing.expect_value(t, edit.set_fact(&ov, hb, .Attribute, {`a < b & "c"` + "\n"}, "ns:v"), nil)
+	entries := [2]edit.Object_Entry{{key = "ns:a", value = ha_ref}, {key = "ns:b", value = hb}}
+	testing.expect_value(t, edit.set(&ov, hr, edit.val_object(entries[:])), nil)
+
+	res, cerr := xml.commit(&ov, .Xml, {}, alloc)
+	testing.expect_value(t, cerr, nil)
+	defer edit.destroy_commit_result(&res)
+	testing.expect_value(t, xml.validate(res.bytes), nil)
+	testing.expectf(t, strings.contains(string(res.bytes), `ns:k="1 &amp; 2"`), "untouched entity attr: %s", string(res.bytes))
+	testing.expectf(t, strings.contains(string(res.bytes), `ns:v="a &lt; b &amp; &quot;c&quot;&#10;"`), "edited attr: %s", string(res.bytes))
+
+	// 2. Invalid attribute name on a materialized child element must be refused with `.Bad_Name`.
+	ov2: xml.Overlay
+	testing.expect_value(t, xml.edit_init(&ov2, &doc, alloc), nil)
+	defer xml.edit_destroy(&ov2)
+	hr2, _ := edit.handle_for_base(&ov2, rn)
+	hc, _ := edit.new_node(&ov2, edit.val_string("x"))
+	testing.expect_value(t, edit.set_fact(&ov2, hc, .Attribute, {"1"}, "bad attr"), nil)
+	entries2 := [1]edit.Object_Entry{{key = "c", value = hc}}
+	testing.expect_value(t, edit.set(&ov2, hr2, edit.val_object(entries2[:])), nil)
+	_, cerr2 := xml.commit(&ov2, .Xml, {}, alloc)
+	ref2, is_ref2 := cerr2.(edit.Refusal)
+	testing.expectf(t, is_ref2 && ref2.kind == .Bad_Name, "bad child attr name: %v", cerr2)
+}

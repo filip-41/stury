@@ -45,7 +45,7 @@ emit :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), hs: ^hook.
 }
 
 // Gives the inner hook of the hook's `Keeps` token `t`, after growing the inner hook's room when it has `.Rooms`.
-@(private)
+@(private = "file")
 give_kept :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), hs: ^hook.Regs, t: tape.Token) -> hook.Action {
 	when .Keeps in C {
 		K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 3)
@@ -119,7 +119,7 @@ open_text :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: 
 
 // Grows the levels of a hook with `.Levels` to hold the level of a container opened at `at`. False when the growth is
 // refused.
-@(private)
+@(private = "file")
 level_room :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), hs: ^hook.Regs, at: u64) -> bool {
 	when .Levels in C {
 		if hook.levels_held(w.h) <= int(hs.c) {
@@ -183,7 +183,7 @@ close_text_with :: #force_no_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $
 // Gives each comment line from the first one held up to `upto` as a token of `role`, and holds none after. A record
 // that does not open with the comment byte gives no token, and its lines, a quoted cell's among them, are not read as
 // comments. A comment's span leaves out the CR of a CR LF, which belongs to the line end.
-@(private, cold)
+@(private = "file", cold)
 give_comments :: #force_no_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, comment: u8, upto: int, role: tape.Role, hs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (r: hook.Walk_Result, done: bool) #no_bounds_check {
 	lo := w.held - 1
 	w.held = 0
@@ -210,7 +210,7 @@ give_comments :: #force_no_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C)
 
 // Gives the comment lines before the header as comments of the text, before the text's opening token, and marks them
 // given so the pass holds none of them. A text with no record after its header holds them as its foot.
-@(private, cold)
+@(private = "file", cold)
 give_head_comments :: #force_no_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, comment: u8, hs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (r: hook.Walk_Result, done: bool) {
 	start := int(text_start(src, 0))
 	header := record_start(src, start, comment)

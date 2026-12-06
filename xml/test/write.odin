@@ -1,7 +1,9 @@
 package xml_tests
 
 import "core:fmt"
+import "core:io"
 import "core:log"
+import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:testing"
@@ -540,4 +542,52 @@ html_to_xml_preserves_doctype_pi_and_namespaces :: proc(t: ^testing.T) {
 		testing.expect_value(t, dropped, tape.Facts{.Doctype, .Namespace})
 		testing.expectf(t, xml.validate(xtxt) == nil, "invalid xml: %v in %q", xml.validate(xtxt), string(xtxt))
 	}
+}
+
+@(test)
+write_failing_sink_and_oom_edges :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	Fail_Writer :: struct {
+		limit: int,
+		wrote: int,
+	}
+	fail_stream :: proc(stream_data: rawptr, mode: io.Stream_Mode, p: []u8, offset: i64, whence: io.Seek_From) -> (n: i64, err: io.Error) {
+		_ = offset
+		_ = whence
+		if mode != .Write {
+			return 0, .Unsupported
+		}
+		fw := (^Fail_Writer)(stream_data)
+		if fw.wrote >= fw.limit {
+			return 0, .Short_Write
+		}
+		fw.wrote += len(p)
+		return i64(len(p)), .None
+	}
+
+	// Build a >130 KiB document (> 2x `write.SINK_BYTES`) covering leaf elements (`put_leaf`, `put_close_tag`),
+	// empty tags (`put_empty_tag`), and attribute-heavy elements (`put_open_and_attrs`) so `write_to` hits
+	// mid-stream `write.room` refill failures cleanly.
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, "<root>")
+	for i in 0 ..< 2200 {
+		fmt.sbprintf(&b, `<row id="%d" k="val-%d" flag="true"><a/><b>leaf-%d</b><c/></row>`, i, i, i)
+	}
+	strings.write_string(&b, "</root>")
+	doc, berr := xml.build(b.buf[:])
+	defer xml.destroy(&doc)
+	testing.expect_value(t, berr, nil)
+
+	for lim in ([]int{0, 1, 32768, 65536}) {
+		fw := Fail_Writer{limit = lim}
+		w := io.Writer{procedure = fail_stream, data = &fw}
+		_, werr := xml.write_to(w, &doc)
+		testing.expectf(t, werr == xml.Write_Error(io.Error.Short_Write), "limit=%d: got %v", lim, werr)
+	}
+
+	// `nil_allocator` on `xml.write` must fail cleanly with `.Out_Of_Memory`, never dereferencing `nil`.
+	_, _, oom_err := xml.write(&doc, .Xml, {}, mem.nil_allocator())
+	testing.expect_value(t, oom_err, xml.Write_Error(mem.Allocator_Error.Out_Of_Memory))
+	free_all(context.temp_allocator)
 }

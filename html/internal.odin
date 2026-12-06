@@ -14,7 +14,6 @@ _ :: tape
 
 when ODIN_TEST || INTERNALS {
 	Internal_Token :: Html_Token
-	Internal_Token_Kind :: Html_Token_Kind
 	Internal_Span :: Span
 	Internal_Action :: Token_Action
 	Internal_Content :: Content

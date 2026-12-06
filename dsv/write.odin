@@ -33,15 +33,58 @@ write_to :: proc(sink: io.Writer, doc: ^tape.Document, spec := Spec.Csv, opts :=
 }
 
 @(private)
+check_write_opts :: proc(spec: Spec, opts: Write_Options) -> Write_Error {
+	if spec > max(Spec) {
+		return tape.Bad_Option{"spec"}
+	}
+	if opts.indent != 0 || opts.tab || opts.ascii || opts.framing != .None || opts.grow_header || len(opts.header) > 0 {
+		opt := "indent" if opts.indent != 0 || opts.tab else "ascii" if opts.ascii else "framing" if opts.framing != .None else "header"
+		return tape.Bad_Option{opt}
+	}
+	return nil
+}
+
+@(private)
+check_stream_write_opts :: proc(opts: Write_Options) -> Write_Error {
+	if opts.node != tape.ROOT {
+		return tape.Bad_Option{"node"}
+	}
+	if opts.framing == .Seq || opts.framing > max(write.Record_Framing) {
+		return tape.Bad_Option{"framing"}
+	}
+	if opts.indent != 0 || opts.tab {
+		return tape.Bad_Option{"indent"}
+	}
+	if opts.ascii {
+		return tape.Bad_Option{"ascii"}
+	}
+	if opts.grow_header && len(opts.header) > 0 {
+		return tape.Bad_Option{"header"}
+	}
+	return nil
+}
+
+@(private)
+put_line_end_out :: #force_inline proc(out: ^write.Out, crlf: bool) #no_bounds_check {
+	if crlf {
+		if p := write.room(out, 2); p != nil {
+			p[0], p[1] = '\r', '\n'
+			out.cursor += 2
+		}
+		return
+	}
+	write.put_byte(out, '\n')
+}
+
+@(private)
 write_out :: proc(out: ^write.Out, doc: ^tape.Document, wanted: u8, opts: Write_Options, allocator: runtime.Allocator) -> (tape.Facts, write.Error) {
 	if wanted > u8(max(Spec)) {
 		return {}, tape.Bad_Option{"spec"}
 	}
-	if opts.indent != 0 || opts.tab || opts.ascii || opts.framing != .None || opts.grow_header || len(opts.header) > 0 {
-		opt := "indent" if opts.indent != 0 || opts.tab else "ascii" if opts.ascii else "framing" if opts.framing != .None else "header"
-		return {}, tape.Bad_Option{opt}
-	}
 	spec := Spec(wanted)
+	if err := check_write_opts(spec, opts); err != nil {
+		return {}, err
+	}
 	cells, d, verbatim, err := resolve_options(spec, opts, doc)
 	if err != nil {
 		return {}, err

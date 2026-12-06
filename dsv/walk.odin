@@ -154,7 +154,7 @@ run :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, 
 
 // Whether a validate's walk counts the cells of its records instead of giving tokens: every walk of a whole text, and a
 // walk of a window of a text in pieces once the header, whose keys it gives, has ended or been read.
-@(private)
+@(private = "file")
 counts_cells :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C)) -> bool {
 	when LAX {
 		return w.piece[0] == nil || !w.in_header || w.piece[0].keyed
@@ -193,7 +193,7 @@ PASS_FLOOR :: kernel.Tier(0)
 PASS_FLOOR_FEATURES :: kernel.FEATURES[PASS_FLOOR]
 
 // The pass with literal default options, which fold the option tests out of its code.
-@(private)
+@(private = "file")
 pass_default :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, lo: u64, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $EMIT: bool) -> hook.Walk_Result {
 	when ODIN_ARCH == .amd64 {
 		if kernel.tier() == .V3 {
@@ -203,7 +203,7 @@ pass_default :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), sr
 	return pass_default_floor(w, src, lo, regs, on, EMIT)
 }
 
-@(private)
+@(private = "file")
 pass_with :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, lo: u64, p: Pass_Options, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $EMIT: bool) -> hook.Walk_Result {
 	when ODIN_ARCH == .amd64 {
 		if kernel.tier() == .V3 {
@@ -213,14 +213,14 @@ pass_with :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: 
 	return pass_with_floor(w, src, lo, p, regs, on, EMIT)
 }
 
-@(private, enable_target_feature = PASS_FLOOR_FEATURES)
+@(private = "file", enable_target_feature = PASS_FLOOR_FEATURES)
 pass_default_floor :: #force_no_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, lo: u64, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $EMIT: bool) -> hook.Walk_Result {
 	hs := regs^
 	defer regs^ = hs
 	return pass(w, src, lo, default_options(S), &hs, on, EMIT, false, PASS_FLOOR)
 }
 
-@(private, enable_target_feature = PASS_FLOOR_FEATURES)
+@(private = "file", enable_target_feature = PASS_FLOOR_FEATURES)
 pass_with_floor :: #force_no_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, lo: u64, p: Pass_Options, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $EMIT: bool) -> hook.Walk_Result {
 	hs := regs^
 	defer regs^ = hs
@@ -248,7 +248,7 @@ judge_from :: #force_no_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), s
 // record, or the line end's first byte in a narrow one. A width fault at or before a byte fault wins. Returns `r`
 // unchanged for a walk with no fault. A faulting walk has its records rescanned with `scan_record`. A `width` above 0
 // is the width a pass from a record's first byte checked records against, and 0 reads it from the first record.
-@(private, cold)
+@(private = "file", cold)
 field_count_fault :: #force_no_inline proc "contextless" (src: []u8, lo: u64, $S: Spec, p: Pass_Options, r: hook.Walk_Result, width: int) -> hook.Walk_Result {
 	kind := u8(r)
 	if kind == 0 || kind >= hook.WALK_MORE || .Ragged in p.tolerate {

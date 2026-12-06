@@ -77,7 +77,7 @@ read_ref :: proc "contextless" (p, end: [^]u8, attr: bool) -> (r: Ref) #no_bound
 }
 
 // Reads a numeric character reference from `p`, past its `&#`.
-@(private)
+@(private = "file")
 read_numeric :: proc "contextless" (p, end: [^]u8) -> (r: Ref) {
 	q := p
 	hex := q < end && q[0] | 0x20 == 'x'
@@ -130,7 +130,7 @@ read_numeric :: proc "contextless" (p, end: [^]u8) -> (r: Ref) {
 	return
 }
 
-@(private, rodata)
+@(private = "file", rodata)
 C1_REMAP := [32]u16 {
 	0x20AC, 0, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017D, 0,
 	0, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0, 0x017E, 0x0178,

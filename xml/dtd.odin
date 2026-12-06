@@ -131,7 +131,7 @@ dtd_keep :: proc "contextless" (d: ^Dtd, base: [^]u8, allocator: runtime.Allocat
 	return ext
 }
 
-@(private)
+@(private = "file")
 name_hash :: #force_inline proc "contextless" (kind: Slot_Kind, name: []u8) -> u32 {
 	h := u32(2166136261) ~ u32(kind)
 	for b in name {
@@ -141,7 +141,7 @@ name_hash :: #force_inline proc "contextless" (kind: Slot_Kind, name: []u8) -> u
 }
 
 // The name a slot's record has.
-@(private)
+@(private = "file")
 slot_name :: #force_inline proc "contextless" (v: ^Dtd_View, kind: Slot_Kind, index: u32) -> []u8 #no_bounds_check {
 	if kind == .Element {
 		a := &v.attrs[index]
@@ -177,6 +177,9 @@ dtd_find :: proc "contextless" (v: ^Dtd_View, kind: Slot_Kind, name: []u8) -> u3
 @(private)
 dtd_put :: proc "contextless" (d: ^Dtd, kind: Slot_Kind, index: u32) -> bool #no_bounds_check {
 	if used := len(d.entities) + len(d.attrs); 2 * used >= len(d.slots) {
+		if len(d.slots) > max(int) / (2 * size_of(u32)) {
+			return false
+		}
 		cap := max(64, 2 * len(d.slots))
 		fresh := ([^]u32)(grab(d.grab, cap * size_of(u32), true))[:cap]
 		if raw_data(fresh) == nil {
@@ -194,7 +197,7 @@ dtd_put :: proc "contextless" (d: ^Dtd, kind: Slot_Kind, index: u32) -> bool #no
 	return true
 }
 
-@(private)
+@(private = "file")
 slot_insert :: proc "contextless" (v: ^Dtd_View, slots: []u32, kind: Slot_Kind, index: u32) #no_bounds_check {
 	mask := u32(len(slots) - 1)
 	for i := name_hash(kind, slot_name(v, kind, index)) & mask; ; i = (i + 1) & mask {
@@ -216,12 +219,16 @@ dtd_bytes :: proc "contextless" (d: ^Dtd, b: []u8) -> (lo: u64, ok: bool) {
 }
 
 // Gives the bytes room for `n` of them. Returns false when memory runs out.
-@(private)
+@(private = "file")
 dtd_reserve :: proc "contextless" (d: ^Dtd, n: u64) -> bool {
 	if n <= d.bytes_cap {
 		return true
 	}
-	cap := max(256, 2 * d.bytes_cap, n)
+	if n > u64(max(int)) {
+		return false
+	}
+	doubled := u64(max(int)) if d.bytes_cap > u64(max(int)) / 2 else 2 * d.bytes_cap
+	cap := max(256, doubled, n)
 	fresh := regrab(d.grab, raw_data(d.bytes), int(d.bytes_cap), int(cap))
 	if fresh == nil {
 		return false
@@ -236,6 +243,9 @@ dtd_reserve :: proc "contextless" (d: ^Dtd, n: u64) -> bool {
 dtd_push :: proc "contextless" (d: ^Dtd, items: ^[]$T, cap: ^u32, v: T) -> u32 {
 	n := u32(len(items))
 	if n == cap^ {
+		if u64(cap^) > u64(max(int) / (2 * size_of(T))) {
+			return NO_DECL
+		}
 		room := max(16, 2 * cap^)
 		fresh := regrab(d.grab, raw_data(items^), int(cap^) * size_of(T), int(room) * size_of(T))
 		if fresh == nil {

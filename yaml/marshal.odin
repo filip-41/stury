@@ -111,6 +111,13 @@ marshal_mode_dialect :: #force_no_inline proc(
 ) -> (typed.Marshal_Refusal, tape.Error) {
 	SLOP :: YAML_BLOCK_SLOP when PRETTY else YAML_FLOW_SLOP
 	ORDER :: typed.Key_Order.Text when SORT_KEYS else typed.Key_Order.None
+	when PRETTY {
+		indents_buf: [tape.DEFAULT_DEPTH + 4]int = ---
+		indents_buf[0] = 0
+		indents_buf[1] = 0
+		fy.indents = &indents_buf[0]
+		defer fy.indents = nil
+	}
 
 	grow :: #force_inline proc(fy: ^Fast_Yaml, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
 		when PRETTY {

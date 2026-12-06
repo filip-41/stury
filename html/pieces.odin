@@ -11,7 +11,7 @@ import "stury:lib/ops/build"
 // open-stack metadata, and advances `p.keep` past consumed raw bytes so both raw window retention and
 // tree memory stay O(depth) while preserving exact HTML5 parity.
 
-@(private)
+@(private = "file")
 Piece :: struct {
 	using state:     hook.Piece_State,
 	tree:            Html_Tree,
@@ -27,7 +27,7 @@ Piece :: struct {
 	seen_to:         u64,
 }
 
-@(private)
+@(private = "file")
 piece_free :: proc(p: ^tape.Pieces) {
 	s := (^Piece)(p.state)
 	validate_state_destroy(&s.val)
@@ -235,8 +235,8 @@ piece_read :: proc(
 	}
 	context = ctx^
 	s.tree.src = text
-	r := emit_tree_walk(&s.tree, tree_spec, opts, h, regs, tape.read_steps(opts), keep_state, true, on)
-	at, walk_err, _ := hook.walk_error(hook.Walk_Result(r), &RULES)
+	r := stream_emit_eof(&s.tree, tree_spec, opts, h, regs, tape.read_steps(opts), keep_state, true, on)
+	at, walk_err, _ := hook.walk_error(r, &RULES)
 	return at, piece_budget_err(s, walk_err), false
 }
 
@@ -311,9 +311,12 @@ scan_pieces :: proc(src: []u8, demand: ^tape.Demand, $S: Spec, read: tape.Read_O
 		return at, err, tol
 	}
 	doc, err := build.read_scan_pieces(src, demand, &FORMATS[S], read, opts, caller, Piece, walk)
-	if err == nil && !opts.pieces.more && !seal_state(&doc, &sctx.kept, doc.allocator) {
-		tape.destroy(&doc)
-		return {}, runtime.Allocator_Error.Out_Of_Memory
+	if err == nil && !opts.pieces.more {
+		if !seal_state(&doc, &sctx.kept, doc.allocator) {
+			tape.destroy(&doc)
+			s := (^Piece)(opts.pieces.state)
+			return {}, piece_budget_err(s, runtime.Allocator_Error.Out_Of_Memory) if s != nil else runtime.Allocator_Error.Out_Of_Memory
+		}
 	}
 	return doc, err
 }

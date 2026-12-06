@@ -66,7 +66,7 @@ records_open :: proc(src: []u8, framing := tape.Framing.Lines, spec := Spec.Csv,
 }
 
 // Reads the options and the header of `r`, and places it at its first record.
-@(private)
+@(private = "file")
 records_start :: proc(r: ^Records, $S: Spec) -> tape.Error {
 	r.p = pass_options(S, r.opts) or_return
 	if r.opts.pieces != nil {
@@ -99,7 +99,7 @@ records_start :: proc(r: ^Records, $S: Spec) -> tape.Error {
 	return err
 }
 
-@(private, cold)
+@(private = "file", cold)
 records_header_window :: proc(r: ^Records, $S: Spec) -> tape.Error {
 	p := r.opts.pieces
 	more := !p.last
@@ -136,7 +136,7 @@ records_header_window :: proc(r: ^Records, $S: Spec) -> tape.Error {
 	return err
 }
 
-@(private, cold)
+@(private = "file", cold)
 frame_window :: proc(r: ^Records, $S: Spec, more: bool, $CLIP: bool) -> (lo, cut: u64, ok: bool) {
 	f := &r.frame
 	n := len(r.src)
@@ -175,13 +175,13 @@ frame_window :: proc(r: ^Records, $S: Spec, more: bool, $CLIP: bool) -> (lo, cut
 }
 
 // A hook that stops at the first token past the text's opening, once the walk has read the header's keys.
-@(private)
+@(private = "file")
 Header_Stop :: struct {
 	seen:     bool,
 	protocol: hook.Protocol({}, hook.Unused, hook.Unused, hook.Unused),
 }
 
-@(private)
+@(private = "file")
 header_stop :: proc "contextless" (h: ^Header_Stop, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
 	if h.seen {
 		return s, .Stop
@@ -301,154 +301,6 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 	return 0
 }
 
-// The line ends a run of records keeps, more than the records of the two blocks a fault is found past its byte within.
-@(private)
-RUN_ENDS :: 256
-
-// The records a validate's walk of a run of them has read, `n` of them, and the line ends of the last `RUN_ENDS`, that
-// of record `k` at `ends[k % RUN_ENDS]`, so that those a fault found late in the pass are judged again alone.
-@(private)
-Record_Run :: struct {
-	ends:     ^[RUN_ENDS]u64,
-	n:        int,
-	protocol: hook.Protocol({}, hook.Unused, hook.Unused, hook.Unused),
-}
-
-// Keeps the line end `at` of the record of the text at `base` from `lo`, as the run goes on to its fault or its end.
-// A line holding only a CR is no record, so the byte before a record's line end is its own, which a CR of its CR LF is.
-@(private)
-record_run_add :: #force_inline proc "contextless" (h: ^Record_Run, base: [^]u8, lo, at: int) #no_bounds_check {
-	_ = lo
-	h.ends[h.n & (RUN_ENDS - 1)] = u64(at - int(base[at - 1] == '\r'))
-	h.n += 1
-}
-
-// The first byte past the latest record of the run `h` over `src` that ended before the fault of `r`, else `lo`, the
-// run's start. The fault's place is found again from there, so no record before it is read twice.
-@(private)
-record_run_from :: proc "contextless" (h: ^Record_Run, src: []u8, lo: u64, r: hook.Walk_Result) -> u64 #no_bounds_check {
-	if u8(r) == 0 || u8(r) >= hook.WALK_MORE {
-		return lo
-	}
-	at := u64(r) >> 16
-	for k := h.n; k > 0 && h.n - k < RUN_ENDS; k -= 1 {
-		// A record's end is its line's LF or the CR before it, which the text holds.
-		if end := h.ends[(k - 1) & (RUN_ENDS - 1)]; end < at {
-			return end + 1 + u64(src[end] == '\r')
-		}
-	}
-	return lo
-}
-
-@(private)
-record_run_hook :: proc "contextless" (h: ^Record_Run, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
-	return s, .Next
-}
-
-// Judges the next records of `r` in one walk that keeps each record's span, into `out`, and returns how many. The walk
-// stops once it holds `len(out)`, and the records end with the text. A walk that faults keeps the records before the
-// one it faulted in, which the caller judges alone, so that its fault and its end are the ones a record's own walk
-// gives. A record holds one container, so no step budget stops its walk, and a walk that counts cells judges no header
-// and infers no kind, so it runs the instance of the default options for those. In a text in pieces `window_end` says
-// the walk read the window to its end: its pass is kept in the read's state, and the next window's walk reads on from
-// the block it stopped before, so no byte is read twice.
-@(private)
-records_run :: proc(r: ^Records, $S: Spec) -> (window_end: bool) {
-	// The line ends are read only where the run wrote them, so they are left unset, which an array local is.
-	ends: [RUN_ENDS]u64 = ---
-	h := Record_Run{ends = &ends}
-	p := r.p
-	p.limit += 1
-	p.no_header, p.infer = false, false
-	regs: hook.Regs
-	pieces := r.opts.pieces
-	if pieces == nil {
-		w: Pass(S, Record_Run, false, {})
-		records_run_start(&w, r, &h)
-		res := run(&w, r.src, r.pos, p, &regs, record_run_hook)
-		records_ran(r, &w, &h, res)
-		return false
-	}
-	W :: Pass(S, Record_Run, true, {})
-	s, lists, err := piece_open_state(pieces)
-	if err == nil && s.memo == nil {
-		_, err = piece_memo_alloc(s, W, lists)
-	}
-	if err != nil {
-		r.err, r.at = err, .Done
-		return false
-	}
-	w := (^W)(s.memo)
-	if !r.carried {
-		w^ = {}
-		records_run_start(w, r, (^Record_Run)(nil))
-		w.piece[0] = s
-	}
-	w.n, w.h, w.keys = len(r.src), &h, r.held
-	defer w.h = nil
-	s.started, s.more = r.carried, !pieces.last
-	res := run(w, r.src, r.pos, p, &regs, record_run_hook)
-	records_ran(r, w, &h, res)
-	r.carried = u8(res) == hook.WALK_MORE
-	if r.carried {
-		// The record the window's end cut is framed from its first byte if the next window finds it faults.
-		r.pos = u64(w.rec_lo)
-	}
-	r.frame = {i = int(r.pos)}
-	return r.carried
-}
-
-// Starts the pass `w` of the run of records of `r` at `pos`, inside the root array of a text of records.
-@(private)
-records_run_start :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), r: ^Records, h: ^H) {
-	pass_start(w, len(r.src), h, r.p, 0)
-	w.width, w.opened, w.unclosed, w.keys = r.width, true, true, r.held
-}
-
-// Takes the `n` records the run's pass `w` kept in `out`, which ended with `res`, as `records_run` says, and returns
-// how many the run read.
-@(private)
-records_ran :: proc(r: ^Records, w: ^Pass($S, $H, $LAX, $C), h: ^Record_Run, res: hook.Walk_Result) #no_bounds_check {
-	n, kept := h.n, h.n
-	if u8(res) != 0 && u8(res) < hook.WALK_MORE {
-		// A record whose line end may be at or past the fault is left to the record's own walk. The pass finds a
-		// fault at most two blocks past its byte, which hold fewer than `RUN_ENDS` records.
-		fault := u64(res) >> 16
-		for n > 0 && kept - n < RUN_ENDS && h.ends[(n - 1) & (RUN_ENDS - 1)] + 1 >= fault {
-			n -= 1
-		}
-	}
-	r.index += u64(n)
-	if n > 0 {
-		// Past the last record's LF, which follows its CR when it has one.
-		end := h.ends[(n - 1) & (RUN_ENDS - 1)]
-		r.pos = end + 1 + u64(r.src[end] == '\r')
-	}
-	if u8(res) == 0 {
-		// The text's last record, which no LF ends, unless its last line is a comment line.
-		if w.rec_lo < len(r.src) && w.in_comment == 0 {
-			r.index += 1
-			n += 1
-		}
-		r.pos, r.at = u64(len(r.src)), .Done
-	}
-	if r.width == 0 && n > 0 {
-		r.width = w.width
-	}
-}
-
-// Sets the pieces of the records `r` of a text in pieces for the next window once a batch ends, as
-// `tape.records_window_end` does, keeping from the record the window's end cut and the bytes before the block the
-// run's pass reads next, where a UTF-8 sequence that runs into it may begin.
-@(private)
-records_run_window_end :: proc "contextless" (r: ^Records) {
-	tape.records_window_end(r)
-	if p := r.opts.pieces; p != nil && r.carried {
-		pos := (^Piece)(p.state).pos
-		p.keep = min(p.keep, pos - min(pos, 3))
-	}
-}
-
 // The next record's first byte and its end, its line end less a CR, past which the walk does not read. False once the
 // records have ended.
 @(private)
@@ -488,7 +340,7 @@ record_frame :: proc(r: ^Records, $S: Spec) -> (lo, cut: u64, ok: bool) {
 // Places `pos` past the record from `lo` that its walk's result `res` ended, and returns the record's end, its line end
 // less a CR. A walk that read to the line end says where it is. A walk that faulted or stopped did not, and its
 // record's line end is found as the record is framed.
-@(private)
+@(private = "file")
 record_closed :: #force_inline proc(r: ^Records, $S: Spec, res: hook.Walk_Result, lo: u64) -> u64 {
 	n := len(r.src)
 	if u8(res) == 0 {
@@ -510,7 +362,7 @@ record_closed :: #force_inline proc(r: ^Records, $S: Spec, res: hook.Walk_Result
 // Judges the UTF-8 of the lines `record_frame` skipped from `from`, as a walk of the whole text judges a comment line's
 // bytes. False, with the records ended by the fault, when one is ill-formed. In a window whose text goes on, a sequence
 // the window cuts is judged by the next window, which holds its first bytes since `Frame_At.pending` counts them.
-@(private, cold)
+@(private = "file", cold)
 skipped_judged :: proc(r: ^Records, from: int, more: bool, to := -1) -> bool {
 	f := &r.frame
 	to := to if to >= 0 else f.i
@@ -532,7 +384,7 @@ skipped_judged :: proc(r: ^Records, from: int, more: bool, to := -1) -> bool {
 
 // A record walk's fault `res` that ends in a cut UTF-8 sequence becomes an ill-formed one when the text goes on past
 // the record, as the walk of the whole text finds the sequence's lead out of place.
-@(private, cold)
+@(private = "file", cold)
 cut_sequence_judged :: #force_no_inline proc(r: ^Records, res: hook.Walk_Result, lo, cut: u64) -> hook.Walk_Result {
 	if Detail(u64(res) >> 8) == .Cut_Utf8 && cut < u64(len(r.src)) {
 		return fault_at(u64(sequence_lead(raw_data(r.src), int(lo), int(cut))), .Bad_Char, .Invalid_Utf8)
@@ -559,7 +411,7 @@ record_walked_by :: #force_inline proc(r: ^Records, $S: Spec, lo, cut: u64, alon
 // Walks the record from `lo` to `cut` as the root of a text of its bytes, its cells keyed by the header's, and keeps
 // the width the first record sets. With `ONE` the walk reads the record to its line end in the whole text, `cut` being
 // the text's end, and places `pos` past it.
-@(private)
+@(private = "file")
 record_walked :: #force_inline proc(r: ^Records, $S: Spec, $LAX, $ONE: bool, lo, cut: u64, h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (walked: build.Record_Walk) {
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
 	when ONE {

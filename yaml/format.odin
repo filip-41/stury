@@ -90,6 +90,12 @@ as :: proc "contextless" (spec: Spec) -> ^tape.Format {
 	return &FORMATS[spec] if spec <= max(Spec) else nil
 }
 
+// The services of the YAML specs beyond the node readers: `reads` returns the runtime read table for a caller picking
+// the spec via its handle.
+reads :: proc "contextless" (spec: Spec) -> ^tape.Reads {
+	return tape.format_reads(Spec, ID, validate, build, find, scan, Records, records_open, records_validate, records_find, records_scan) if spec <= max(Spec) else nil
+}
+
 // Container spelling flag inside `tape.CONTAINER_STYLE` (`0x6000`) indicating a `[...]` or `{...}` flow collection
 // (as opposed to block collections and single-pair implicit mappings inside flow sequences).
 @(private)

@@ -231,3 +231,47 @@ merge_attrs_reallocation_does_not_use_after_free :: proc(t: ^testing.T) {
 		testing.expect_value(t, big_attrs[63].name, "b31")
 	}
 }
+
+@(test)
+budget_limits_in_adoption_agency_text_pieces_and_selectedcontent :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	cases := [?]string{
+		`<b><i><p>hello&amp;world&#x31;</b>after</i></p>`,
+		`<select><selectedcontent></selectedcontent><option selected><span>one</span><b>two&amp;three</b></option></select>`,
+		`<a><b><c><d><e>text&amp;more&lt;end</e></d></c></b></a>`,
+	}
+
+	for src_s in cases {
+		src := transmute([]u8)src_s
+		for nodes in u32(1) ..= 16 {
+			doc, err := html.build(src, .Html, {budget = {nodes = nodes}})
+			if err == nil {
+				html.destroy(&doc)
+			} else {
+				_, is_exc := err.(tape.Exceeded)
+				testing.expectf(t, is_exc, "nodes=%d err=%v for %s", nodes, err, src_s)
+			}
+		}
+		for depth in u32(1) ..= 8 {
+			doc, err := html.build(src, .Html, {budget = {depth = depth}})
+			if err == nil {
+				html.destroy(&doc)
+			} else {
+				_, is_exc := err.(tape.Exceeded)
+				testing.expectf(t, is_exc, "depth=%d err=%v for %s", depth, err, src_s)
+			}
+		}
+		for mem in ([?]u64{128, 256, 512, 1024, 2048, 4096}) {
+			doc, err := html.build(src, .Html, {budget = {memory = mem}})
+			if err == nil {
+				html.destroy(&doc)
+			} else {
+				_, is_exc := err.(tape.Exceeded)
+				testing.expectf(t, is_exc, "memory=%d err=%v for %s", mem, err, src_s)
+			}
+		}
+	}
+}
+

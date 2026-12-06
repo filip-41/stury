@@ -2,6 +2,7 @@ package dsv_tests
 
 import "base:runtime"
 import "core:fmt"
+import "core:mem"
 import "core:slice"
 import "core:strings"
 import "core:testing"
@@ -212,4 +213,50 @@ reads_free_what_they_made_when_an_allocation_is_refused :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expectf(t, refused > 1000, "%d refusals in %d runs", refused, runs)
+}
+
+// Regression (P15): wide (> 64 cols) `records_scan` and `records_find` fast paths must reject `mem.nil_allocator()`
+// scratch cleanly via `hook.took` instead of dereferencing a nil `[]Cell` slice.
+@(test)
+wide_records_fast_nil_scratch_allocator :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	b := strings.builder_make(context.temp_allocator)
+	for i in 0 ..< 80 {
+		fmt.sbprintf(&b, "%sc%d", "," if i > 0 else "", i)
+	}
+	strings.write_byte(&b, '\n')
+	for i in 0 ..< 80 {
+		fmt.sbprintf(&b, "%s%d", "," if i > 0 else "", i)
+	}
+	strings.write_byte(&b, '\n')
+	src := transmute([]u8)strings.to_string(b)
+
+	// `records_find` fast path with `nil_allocator` scratch.
+	{
+		r := dsv.records_open(src, .Lines, .Csv, {scratch = mem.nil_allocator()})
+		defer tape.destroy_records(&r)
+		recs: [4]tape.Record
+		ans: [4]tape.Span_Answer
+		path := [1]tape.Step{tape.Name("c79")}
+		n := dsv.records_find(&r, path[:], recs[:], ans[:])
+		testing.expect_value(t, n, 0)
+		testing.expect_value(t, r.err, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
+	}
+
+	// `records_scan` fast path with `nil_allocator` scratch.
+	{
+		path := [1]tape.Step{tape.Name("c79")}
+		dem, derr := dsv.demand_of([][]tape.Step{path[:]})
+		testing.expect_value(t, derr, nil)
+		defer dsv.destroy(&dem)
+
+		r := dsv.records_open(src, .Lines, .Csv, {scratch = mem.nil_allocator()})
+		defer tape.destroy_records(&r)
+		recs: [4]tape.Record
+		docs: [4]tape.Document
+		n := dsv.records_scan(&r, &dem, recs[:], docs[:])
+		testing.expect_value(t, n, 0)
+		testing.expect_value(t, r.err, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
+	}
 }

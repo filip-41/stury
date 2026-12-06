@@ -125,8 +125,8 @@ piece_read :: proc(
 		}
 		s.started = true
 		s.steps = tape.read_steps(opts)
-		s.pos = 3 if (to >= 3 && text[0] == 0xef && text[1] == 0xbb && text[2] == 0xbf) else 0
-		s.scanned = s.pos
+		s.pos = 0
+		s.scanned = 0
 	}
 
 	// Multi-document stream validation (`validate_pieces`): stream and release each sealed document incrementally.

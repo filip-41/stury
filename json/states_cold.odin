@@ -64,6 +64,22 @@ st_deepen_run :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, i
 	return #must_tail st_open_run(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 }
 
+// The fault of a literal that `literal` refused, at the first byte that breaks its word.
+@(private = "file", cold)
+literal_fault :: #force_no_inline proc "contextless" (p, end: [^]u8) -> (q: [^]u8, kind: tape.Fault_Kind) #no_bounds_check {
+	word := "true" if p[0] == 't' else ("false" if p[0] == 'f' else "null")
+	for i in 0 ..< len(word) {
+		q = p[i:]
+		if q >= end {
+			return end, .Truncated
+		}
+		if q[0] != word[i] {
+			return q, .Bad_Char
+		}
+	}
+	return p[len(word):], .Bad_Char
+}
+
 @(private, cold, enable_target_feature = STATE_FEATURES)
 st_bad_literal :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	q, kind := literal_fault(p, end)

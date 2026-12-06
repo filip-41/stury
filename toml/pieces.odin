@@ -42,7 +42,7 @@ Piece :: struct {
 }
 
 // Where the search for a statement's end is. A statement ends at a line end outside a comment, a string and a bracket.
-@(private)
+@(private = "file")
 End_State :: enum u8 {
 	Blank, // before the statement's first byte, over blank lines
 	Blank_Comment, // in a comment before the statement
@@ -60,7 +60,7 @@ End_State :: enum u8 {
 	Multi_Literal,
 }
 
-@(private)
+@(private = "file")
 Statement_End :: struct {
 	at:     int, // the next byte to frame
 	state:  End_State,
@@ -150,7 +150,7 @@ statement_ends :: proc "contextless" (s: ^Piece, p: ^Parser) -> bool #no_bounds_
 }
 
 // Frees the state of a read of a text in pieces, whose lists the read's own allocator holds.
-@(private)
+@(private = "file")
 piece_free :: proc(p: ^tape.Pieces) {
 	s := (^Piece)(p.state)
 	context.allocator = hook.piece_lists(p)
@@ -239,7 +239,7 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 }
 
 // Reads on from where the last window stopped, to where this one ends or the walk does.
-@(private)
+@(private = "file")
 piece_walk :: proc(w: ^Walk($H, $LAX, $C), hs: ^hook.Regs, s: ^Piece, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
 	pa := w.p
 	if !s.rooted {
@@ -266,7 +266,7 @@ piece_walk :: proc(w: ^Walk($H, $LAX, $C), hs: ^hook.Regs, s: ^Piece, $on: proc 
 
 // The first byte of what the walk has read and not given, the lowest offset the next window's walk needs, with the room
 // before it that a multi-line string's quotes need.
-@(private)
+@(private = "file")
 held_from :: proc "contextless" (w: ^Walk($H, $LAX, $C)) -> u64 {
 	p := w.p
 	lo := max(u64)
@@ -296,7 +296,7 @@ held_from :: proc "contextless" (w: ^Walk($H, $LAX, $C)) -> u64 {
 
 // Sets `p.open` to the path of the table the statements read so far have put the text in: the name of each table from
 // the root, and the index of each element of an array of tables.
-@(private)
+@(private = "file")
 piece_open :: proc(p: ^tape.Pieces, s: ^Piece) -> runtime.Allocator_Error {
 	clear(&s.steps_buf)
 	tree := &s.parser.tree
@@ -304,7 +304,7 @@ piece_open :: proc(p: ^tape.Pieces, s: ^Piece) -> runtime.Allocator_Error {
 		parent := &tree.nodes[tree.nodes[id].parent]
 		if parent.meta.kind == .Array {
 			index := 0
-			for k := parent.first; k != tree.nodes[id].parent && k != NIL && k != id; k = tree.nodes[k].next {
+			for k := parent.first; k != NIL && k != id; k = tree.nodes[k].next {
 				index += 1
 			}
 			append(&s.steps_buf, tape.Step(tape.Index(index))) or_return

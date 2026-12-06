@@ -8,8 +8,19 @@ import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
-// Streaming and buffered delimited token writer (`Table_Writer`): streams rows in batches under the caller's or first
-// row's header, or holds every row under `opts.grow_header` until `table_writer_end`.
+// The token writer and record writer: a caller writes the rows of a delimited text as values, one token at a time or a
+// record's value at a time. The rows are written in batches as they come, under a header that is `opts.header` or the
+// first row's keys, so a row that lacks a key has an empty cell and a row with a key the header lacks is
+// `Refused{.Row_Keys}`, and the memory held is a batch. Under `opts.grow_header` every row is held and written at
+// `writer_end` under a header of every key in first-seen order. A table of objects is the root array of them, or under
+// `opts.framing` of `.Lines` each root value is a row. A refusal of a row names its token, counting each token but a
+// close from 0, and comes from the token that fills a batch or from `writer_end`. A refusal of `token` and of an
+// unfinished text counts every token from 0, closes too.
+
+// A text being written token by token. It points into itself, so it is not copied once `writer_start` returns.
+Writer :: struct {
+	tw: Table_Writer,
+}
 
 // What a table written in batches keeps from one batch to the next, so its rows are written as they come and no union of
 // keys is held. Objects whose keys the header lacks are `Refused{.Row_Keys}`, and rows of another shape than the
@@ -21,7 +32,6 @@ Table_Stream :: struct {
 	headed:  bool, // the header line is written
 	started: bool, // a line is written
 	shape:   Rows_Shape,
-	width:   int, // the cells of each row of `.Cells`
 }
 
 // What a table's rows are.
@@ -65,50 +75,53 @@ clamp_node :: #force_inline proc "contextless" (n: int) -> tape.Node_Index {
 	return tape.Node_Index(min(u64(max(n, 0)), u64(max(u32))))
 }
 
-// Starts `w` for a delimited target `target` with cell rules `cells` and validated options `d` (delimiter resolved).
-@(private, require_results)
-table_writer_start :: proc(w: ^Table_Writer, target: ^tape.Format, cells: Cells, d: tape.Dsv_Options, opts: write.Options, sink: io.Writer, allocator: runtime.Allocator) -> write.Error {
-	if opts.node != tape.ROOT {
-		return tape.Bad_Option{"node"}
+// Starts `w` to write a text of `spec` under `opts` into `sink`, or into a buffer from `allocator` when `sink` has no
+// procedure, which `writer_end` returns. `opts.framing` is `.None` for the tokens of one array of rows, or `.Lines`
+// for any number of root values, each a row. `.Seq` is `Bad_Option{"framing"}`. `opts.header` names the keys of the
+// rows' header, which a first row's keys are when empty, and `Bad_Option{"header"}` under `opts.grow_header` or when a
+// key repeats.
+@(require_results)
+writer_start :: proc(wr: ^Writer, spec := Spec.Csv, opts := Write_Options{}, sink := io.Writer{}, allocator := context.allocator) -> Write_Error {
+	if spec > max(Spec) {
+		return tape.Bad_Option{"spec"}
 	}
-	if opts.framing == .Seq || opts.framing > max(write.Record_Framing) {
-		return tape.Bad_Option{"framing"}
+	cells, d, _, rerr := resolve_options(spec, opts, nil)
+	if rerr != nil {
+		return rerr
 	}
-	if opts.indent != 0 || opts.tab {
-		return tape.Bad_Option{"indent"}
+	if oerr := check_stream_write_opts(opts); oerr != nil {
+		return oerr
 	}
-	if opts.ascii {
-		return tape.Bad_Option{"ascii"}
-	}
-	if opts.grow_header && len(opts.header) > 0 {
-		return tape.Bad_Option{"header"}
-	}
+	w := &wr.tw
 	framed := opts.framing == .Lines
 	streaming := !opts.grow_header
-	w^ = {target = target, cells = cells, d = d, opts = opts, sink = sink, allocator = allocator}
+	w^ = {target = &FORMATS[spec], cells = cells, d = d, opts = opts, sink = sink, allocator = allocator}
 	w.opts.framing = .None
 	if streaming {
 		init_cell_tables(&w.tables, cells, d)
 		if e := table_stream_start(&w.stream, opts.header, opts.sort_keys, allocator); e != nil {
-			table_writer_drop(w)
+			writer_drop(wr)
 			return e
 		}
 		if e := write.out_start(&w.out, allocator, sink, 0); e != nil {
-			table_writer_drop(w)
+			writer_drop(wr)
 			return e
 		}
 		write.sequence_start(&w.seq, framed, 0, allocator)
 	}
 	if e := write.token_tape_start(&w.tokens, framed || streaming, 0, allocator); e != nil {
-		table_writer_drop(w)
+		writer_drop(wr)
 		return e
 	}
 	return nil
 }
 
-// Takes one token for `w`, flushing a batch when a top-level row closes at or past `BATCH_NODES` / `BATCH_BYTES`.
-@(private, require_results)
-table_writer_token :: proc(w: ^Table_Writer, kind: write.Token_Kind, text := "") -> write.Error {
+// Writes `kind` with its `text`, as `json.token` takes them. A token the sequence cannot take here is
+// `Refused{index, .Malformed}`, and a text with no spelling `Refused{index, .No_Spelling}`; neither is taken, and the
+// writer takes the next token.
+@(require_results)
+token :: proc(wr: ^Writer, kind: Token_Kind, text := "") -> Write_Error {
+	w := &wr.tw
 	if w.opts.grow_header {
 		return write.token_tape_take(&w.tokens, kind, text)
 	}
@@ -142,10 +155,20 @@ table_writer_token :: proc(w: ^Table_Writer, kind: write.Token_Kind, text := "")
 	return nil
 }
 
-// Ends `w`, flushes any remaining rows (or header-only output), and frees `w`.
-@(private, require_results)
-table_writer_end :: proc(w: ^Table_Writer) -> (text: []u8, err: write.Error) {
-	defer table_writer_drop(w)
+// Writes value `node` of `doc`, a document of any format, as a row, or under no framing the tokens of that value: the
+// records a read hands on, one at a time, with the tokens of `token` as their route.
+@(require_results)
+put :: proc(w: ^Writer, doc: ^tape.Document, node := tape.ROOT) -> Write_Error {
+	return write.tokens_of(doc, node, w, token, w.tw.allocator)
+}
+
+// Ends the text and writes it. The bytes of a buffer writer are returned, which the caller owns and frees with its
+// allocator, and a sink writer returns none. A text that is no whole sequence is `Refused{index, .Malformed}`, and a
+// row with no delimited spelling is refused as `write` refuses it. `w` is not used again.
+@(require_results)
+writer_end :: proc(wr: ^Writer) -> (text: []u8, err: Write_Error) {
+	w := &wr.tw
+	defer writer_drop(wr)
 	if !w.opts.grow_header {
 		if w.err != nil {
 			return nil, w.err
@@ -181,9 +204,9 @@ table_writer_end :: proc(w: ^Table_Writer) -> (text: []u8, err: write.Error) {
 	return write.out_finish(&out)
 }
 
-// Frees every buffer `w` holds without flushing pending rows to its sink or returning text.
-@(private)
-table_writer_drop :: proc(w: ^Table_Writer) {
+// Aborts `w` and frees its buffers without flushing pending rows or returning text. `w` is not used again.
+writer_drop :: proc(wr: ^Writer) {
+	w := &wr.tw
 	write.token_tape_drop(&w.tokens)
 	if !w.opts.grow_header {
 		write.sequence_drop(&w.seq)
@@ -193,6 +216,12 @@ table_writer_drop :: proc(w: ^Table_Writer) {
 		}
 	}
 	w^ = {}
+}
+
+// Reports whether `w` has already emitted its header line (at least one streaming batch has been written).
+@(require_results)
+writer_headed :: proc "contextless" (w: ^Writer) -> bool {
+	return w.tw.stream.headed
 }
 
 // Writes the current batch of `w` into its output and resets the tape for the next batch.
@@ -290,13 +319,13 @@ table_stream_drop :: proc(s: ^Table_Stream) {
 }
 
 // Judges the shape of the rows of a batch as the stream's: the first batch sets it, and subsequent batches must match
-// its shape and (for `.Cells`) width.
+// its shape.
 @(private, require_results)
 stream_shape :: proc(t: ^Table_Write, root: tape.Node_Index, h: Header, objects: bool) -> bool {
 	s := t.stream
 	shape := Rows_Shape.Objects if h.node != tape.NO_NODE && objects else Rows_Shape.Scalars if h.scalars else Rows_Shape.Cells
 	if s.shape == .Unset {
-		s.shape, s.width = shape, h.width
+		s.shape = shape
 	}
 	if shape != s.shape {
 		return table_refuse(t.w, root + 1, .Not_A_Table)

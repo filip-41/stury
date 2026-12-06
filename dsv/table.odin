@@ -18,13 +18,13 @@ BUILD_BYTES_PER_NODE :: 2
 // The fewest header keys for which a table keeps key slots. With slots, a row's readers find a key by hash rather than
 // by comparing each. A slot holds its key's column plus one in a `u32`, 0 for none, and the slots number a power of two
 // at least twice the keys, so the table is at most half full.
-@(private)
+@(private = "file")
 SLOTTED_KEYS :: 8
 
 // The `Doc_Ext` of a table in one block: its table, the `wide` keys of its header, which are `keys` widened by a key
 // named by its place for each column past them, and room for the key slots, which `finish_table` fills. A refused
 // allocation is the error.
-@(private, cold)
+@(private = "file", cold)
 table_ext :: proc(allocator: runtime.Allocator, keys: []tape.Token, wide: int) -> (ext: ^tape.Doc_Ext, err: runtime.Allocator_Error) {
 	slots_len := slots_for(wide) if wide >= SLOTTED_KEYS else 0
 	table_at := size_of(tape.Doc_Ext) + wide * size_of(tape.Node)
@@ -72,7 +72,7 @@ attach_and_finish_table :: proc(doc: ^tape.Document, keys: []tape.Token, wide: i
 // at the first key the header repeats, and a key named by its place repeats none. A text read with `.Ragged` has no
 // common width, and a text with no record has no row. With `cut` the last row may be one read only in part, and a
 // last row of another width than the header's, or the first row's with no header, leaves the table no common width.
-@(private)
+@(private = "file")
 finish_table :: proc(doc: ^tape.Document, opts: Options, cut := false) -> tape.Error {
 	dups := opts.dups
 	if doc.ext == nil {
@@ -142,7 +142,7 @@ repeat_fault :: proc(src: []u8, $S: Spec, keys: []tape.Token, allocator: runtime
 
 // Returns the offset of the first header key of `keys`, cells of `src`, that repeats an earlier one, and whether there
 // is one. A key named by its place repeats none.
-@(private, cold)
+@(private = "file", cold)
 header_repeat :: proc(src: []u8, $S: Spec, keys: []tape.Token, allocator: runtime.Allocator) -> (at: u64, found: bool, err: runtime.Allocator_Error) {
 	n := slots_for(len(keys))
 	slots, e := make([]u32, n, allocator)
@@ -185,7 +185,7 @@ header_fault :: proc(src: []u8, $S: Spec, p: Pass_Options, allocator: runtime.Al
 }
 
 // The slots of a table of `keys` keys: a power of two at least twice them.
-@(private)
+@(private = "file")
 slots_for :: proc "contextless" (keys: int) -> int {
 	n := 2
 	for n < 2 * keys {
@@ -208,7 +208,7 @@ finish_built :: proc(doc: ^tape.Document, opts: Options, rules: ^tape.Rules) -> 
 }
 
 // The node of the root's last row.
-@(private)
+@(private = "file")
 last_row :: proc(doc: ^tape.Document) -> tape.Node_Index {
 	at, end := tape.Node_Index(1), tape.Node_Index(doc.nodes[0].n)
 	for at + tape.Node_Index(doc.nodes[at].n) < end {
@@ -219,7 +219,7 @@ last_row :: proc(doc: ^tape.Document) -> tape.Node_Index {
 
 // Fills `slots`, a power of two of them or none, by hash with each key's column plus one, for the first column of each
 // key only. Returns the column of the first key that repeats an earlier one, or -1.
-@(private)
+@(private = "file")
 fill_slots :: proc(doc: ^tape.Document, keys: []tape.Node, slots: []u32) -> int {
 	f := doc.format
 	if len(slots) == 0 {
@@ -250,7 +250,7 @@ fill_slots :: proc(doc: ^tape.Document, keys: []tape.Node, slots: []u32) -> int 
 }
 
 // Whether keys `a` and `b` of `src` read as the same text.
-@(private)
+@(private = "file")
 same_key :: #force_inline proc(f: ^tape.Format, src: []u8, a, b: tape.Node) -> bool {
 	if a.spelling & tape.SPELLING_DECODE == 0 && b.spelling & tape.SPELLING_DECODE == 0 {
 		return string(src[a.lo:][:a.n]) == string(src[b.lo:][:b.n])

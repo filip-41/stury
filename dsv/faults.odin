@@ -52,7 +52,7 @@ escape_fault :: #force_inline proc "contextless" ($T: kernel.Tier, b: kernel.Blo
 // The bytes a TSV backslash may escape. A byte's class is the AND of row `lo` at its low nibble and row `hi` at its
 // high nibble, so a bit is set only for a byte both rows name: bit 0 for `t` and `r`, bit 1 for `n`, bit 2 for `0` and
 // bit 3 for `\\`. `has(.., 0x0f)` tests the four bits at once.
-@(private, rodata)
+@(private = "file", rodata)
 ESCAPE_LETTERS := kernel.Nibble_Table {
 	lo = {4, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 8, 0, 2, 0},
 	hi = {0, 0, 0, 4, 0, 8, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0},
@@ -69,7 +69,7 @@ utf8_fault :: #force_no_inline proc "contextless" (src: []u8, floor, pos: int) -
 
 // Finds the first malformed UTF-8 sequence led in `[lo, hi)` of `src`, read to the text's end, and returns it as
 // `utf8_fault` does.
-@(private, cold)
+@(private = "file", cold)
 span_fault :: proc "contextless" (src: []u8, lo, hi: int) -> (fault: int, kind: tape.Fault_Kind, detail: Detail) {
 	at, k := first_ill_formed(raw_data(src), lo, hi, len(src))
 	if at < 0 {

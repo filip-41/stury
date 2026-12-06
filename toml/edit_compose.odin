@@ -102,11 +102,6 @@ commit_section :: proc(ov: ^edit.Overlay, spec: Spec, opts := edit.Options{}, al
 	return edit.run_text_commit(ov, &tc, opts, allocator)
 }
 
-@(private)
-toml_container_style :: #force_inline proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> tape.Style {
-	return tape.style(doc, at)
-}
-
 @(private = "file")
 section_fast_emit :: proc(user: rawptr, ov: ^edit.Overlay, doc: ^tape.Document, splices: ^[dynamic]edit.Splice, scratch: runtime.Allocator) -> (ok: bool, err: edit.Error) {
 	cx := (^Section_Cx)(user)
@@ -122,7 +117,7 @@ section_fast_emit :: proc(user: rawptr, ov: ^edit.Overlay, doc: ^tape.Document, 
 			}
 			if n.val.kind == .Raw {
 				base_kind := doc.nodes[n.base].kind
-				if (base_kind == .Object || base_kind == .Array) && toml_container_style(doc, n.base) != .Flow {
+				if (base_kind == .Object || base_kind == .Array) && tape.style(doc, n.base) != .Flow {
 					msg := "replacing a TOML array of tables requires reflow" if base_kind == .Array else "replacing a TOML header table requires reflow"
 					reflow_or_refuse(cx, msg, n.base) or_return
 					if cx.reflowed {
@@ -204,7 +199,7 @@ section_frag_check :: proc(user: rawptr, out: []u8, recs: []edit.Splice_Record, 
 	return false, nil
 }
 
-@(private)
+@(private = "file")
 append_toml_comments :: proc(cx: ^Section_Cx, values: []string, padded, inline: bool, out: ^[dynamic]u8, node: tape.Node_Index, lo: u64 = 0) -> edit.Error {
 	if inline && len(values) > 1 {
 		return edit.refuse(.Fact_No_Place, "a TOML line holds at most one inline comment", node, lo)
@@ -282,7 +277,7 @@ append_toml_header :: proc(out: ^[dynamic]u8, path: string, is_aot: bool, eol: s
 	return nil
 }
 
-@(private)
+@(private = "file")
 emit_section_full_reflow :: proc(cx: ^Section_Cx) -> edit.Error {
 	edit.drop_splices_in_range(cx.splices, 0, u64(len(cx.src)) + 1)
 	buf := make([dynamic]u8, 0, 128, cx.allocator) or_return
@@ -334,7 +329,7 @@ compose_section_walk :: proc(cx: ^Section_Cx, root: edit.Handle) -> edit.Error {
 		}
 		if n.state == .Container_Delta {
 			node := cx.doc.nodes[n.base]
-			st := toml_container_style(cx.doc, n.base)
+			st := tape.style(cx.doc, n.base)
 			if (node.kind == .Array || node.kind == .Object) && st == .Flow {
 				emit_toml_inline_delta(cx, n, fr, &stack) or_return
 			} else if fr.in_inline {
@@ -377,7 +372,7 @@ push_section_child_frame :: proc(
 		} else {
 			child.out_path_pref = child.path_pref
 		}
-		if toml_container_style(cx.doc, vn) == .Dotted {
+		if tape.style(cx.doc, vn) == .Dotted {
 			child.dot_pref = join_dotted_path(cx, fr.dot_pref, out_key) or_return
 		} else {
 			child.owner_sec, child.dot_pref = child.path_pref, ""
@@ -395,7 +390,7 @@ push_section_children :: proc(cx: ^Section_Cx, base_c: tape.Node_Index, fr: Sect
 	if node.kind < .Array {
 		return nil
 	}
-	is_inline := toml_container_style(cx.doc, base_c) == .Flow
+	is_inline := tape.style(cx.doc, base_c) == .Flow
 	aot_items: [dynamic]Aot_Item
 	defer delete(aot_items)
 	if node.kind == .Array && !is_inline {
@@ -442,7 +437,7 @@ emit_section_replace :: proc(cx: ^Section_Cx, h: edit.Handle, n: ^edit.Edit_Node
 		return edit.refuse(.Unspellable_Value, "TOML has no null value", n.base)
 	}
 	base_kind := cx.doc.nodes[n.base].kind
-	if (base_kind == .Object || base_kind == .Array) && toml_container_style(cx.doc, n.base) != .Flow {
+	if (base_kind == .Object || base_kind == .Array) && tape.style(cx.doc, n.base) != .Flow {
 		msg := "replacing a TOML array of tables requires reflow" if base_kind == .Array else "replacing a TOML header table requires reflow"
 		return reflow_or_refuse(cx, msg, n.base)
 	}
@@ -470,7 +465,7 @@ emit_section_facts :: proc(cx: ^Section_Cx, h: edit.Handle, n: ^edit.Edit_Node, 
 	}
 	stmt_ls := edit.line_start(cx.src, lo)
 	cmt_hi := hi
-	if cx.doc.nodes[n.base].kind == .Object && toml_container_style(cx.doc, n.base) == .Block {
+	if cx.doc.nodes[n.base].kind == .Object && tape.style(cx.doc, n.base) == .Block {
 		hdr_end := cx.doc.nodes[n.base].lo
 		if hdr_end > 0 && hdr_end <= u64(len(cx.src)) && cx.src[hdr_end - 1] == ']' {
 			cmt_hi = hdr_end

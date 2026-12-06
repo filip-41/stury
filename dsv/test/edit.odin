@@ -792,3 +792,58 @@ dsv_edit_direct_scalar_and_wide_header :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(res.bytes), "k0,k1,k2,k3,k4,k5,k6,k7,k8,k0\n0,1,2,3,4,5,6,7,8,9\n10,,,,,,,,80,\n")
 	}
 }
+
+// Regression (P17): editing a non-first column (`col > 0`) to a value starting with `comment` must not treat it as a
+// line-leading comment byte (Plain/TSV allow it; CSV writes it unquoted matching `dsv.write`).
+@(test)
+dsv_edit_comment_prefix_in_non_first_column :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+	opts := dsv.Options{format = dsv.Dsv_Options{comment = '#'}}
+
+	// Plain: column 1 accepts `#tag`, while column 0 still refuses `#tag`.
+	{
+		src := transmute([]u8)string("a,b\nx,y\n")
+		doc, err := dsv.build(src, .Plain, opts, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: dsv.Overlay
+		testing.expect_value(t, dsv.edit_init(&ov, &doc, alloc), nil)
+		defer dsv.edit_destroy(&ov)
+		_, e1 := edit.set_path(&ov, {tape.Index(0), tape.Name("b")}, edit.val_string("#tag"))
+		testing.expect_value(t, e1, nil)
+		res, cerr := dsv.commit(&ov, .Plain, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "a,b\nx,#tag\n")
+
+		// Column 0 starting with `#` must still be refused in Plain.
+		ov0: dsv.Overlay
+		testing.expect_value(t, dsv.edit_init(&ov0, &doc, alloc), nil)
+		defer dsv.edit_destroy(&ov0)
+		_, _ = edit.set_path(&ov0, {tape.Index(0), tape.Name("a")}, edit.val_string("#tag"))
+		res0, cerr0 := dsv.commit(&ov0, .Plain, {}, alloc)
+		defer edit.destroy_commit_result(&res0)
+		ref, is_ref := cerr0.(edit.Refusal)
+		testing.expect(t, is_ref && ref.kind == .Unspellable_Value)
+	}
+
+	// CSV: column 1 writes `#tag` unquoted, while column 0 quotes `"#tag"`.
+	{
+		src := transmute([]u8)string("a,b\nx,y\n")
+		doc, err := dsv.build(src, .Csv, opts, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: dsv.Overlay
+		testing.expect_value(t, dsv.edit_init(&ov, &doc, alloc), nil)
+		defer dsv.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Index(0), tape.Name("a")}, edit.val_string("#c0"))
+		_, _ = edit.set_path(&ov, {tape.Index(0), tape.Name("b")}, edit.val_string("#c1"))
+		res, cerr := dsv.commit(&ov, .Csv, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "a,b\n\"#c0\",#c1\n")
+	}
+}

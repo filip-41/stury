@@ -52,7 +52,7 @@ Records :: struct {
 }
 
 // The member a record under `.Members` gives.
-@(private)
+@(private = "file")
 Member :: enum u8 {
 	Text,
 	Element,
@@ -91,7 +91,7 @@ records_open :: proc(src: []u8, framing := tape.Framing.Concatenated, spec := Sp
 
 // Whether every step of `path` is a `Name` of an element the walk gives by its text: one the records can follow with no
 // namespace scope, and few enough for the walk's frames to hold them.
-@(private)
+@(private = "file")
 members_path_named :: proc "contextless" (path: []tape.Step) -> bool {
 	if len(path) >= WALK_LEVELS - 1 {
 		return false
@@ -106,7 +106,7 @@ members_path_named :: proc "contextless" (path: []tape.Step) -> bool {
 }
 
 // Frees what the walk of the records under `.Members` holds, which their last record frees too.
-@(private)
+@(private = "file")
 records_close :: proc(records: ^tape.Records) {
 	r := (^Records)(records)
 	if r.framing == .Members && r.at != .Start {
@@ -152,12 +152,12 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 }
 
 // Whether the records' walk is the `LAX` one: it counts `Budget.steps`, or it pauses at each member.
-@(private)
+@(private = "file")
 records_lax :: #force_inline proc "contextless" (r: ^Records) -> bool {
 	return r.opts.budget.steps != 0 || r.framing == .Members
 }
 
-@(private)
+@(private = "file")
 records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> int {
 	walk :: #force_inline proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
 		return record_walk(r, lo, LAX, h, regs, a, ctx, hook.no_hook)
@@ -167,7 +167,7 @@ records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S
 	return n
 }
 
-@(private)
+@(private = "file")
 records_find_as :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> int {
 	walk :: #force_inline proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
 		return record_walk(r, lo, LAX, h, regs, a, ctx, build.finder_hook)
@@ -177,7 +177,7 @@ records_find_as :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []
 	return n
 }
 
-@(private)
+@(private = "file")
 records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> int {
 	// In a text in pieces a member's document holds its bytes whole, as a scan in pieces does, from the internal subset
 	// on once a reference was walked over its literal there or the subset declares a default, whose fact spans it.
@@ -206,7 +206,7 @@ records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out:
 
 // The next record's first byte and the text's end, false once the records have ended. Under `.Concatenated` the record
 // is the text from the records' position, and under `.Members` the next member of the root.
-@(private)
+@(private = "file")
 record_frame :: proc(r: ^tape.Records, allocator: runtime.Allocator) -> (lo, cut: u64, ok: bool) {
 	if r.at == .Done {
 		return
@@ -228,7 +228,7 @@ record_frame :: proc(r: ^tape.Records, allocator: runtime.Allocator) -> (lo, cut
 
 // Walks the record at `lo` for hook `h` from registers `regs`, to the text's end, as the walk of its bytes alone does,
 // or under `.Members` the member `record_frame` framed in its place.
-@(private)
+@(private = "file")
 record_walk :: proc(r: ^tape.Records, lo: u64, $LAX: bool, h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (walked: build.Record_Walk) {
 	when LAX {
 		if r.framing == .Members {
@@ -245,7 +245,7 @@ record_walk :: proc(r: ^tape.Records, lo: u64, $LAX: bool, h: ^$H, regs: ^hook.R
 // children are the records, skips each member of the elements before it that the path does not take at its key, and
 // passes the rest. The document is its first level and the root's `Object` its second, and the `Object` of the element
 // the path reaches its level `len(path) + 2`.
-@(private)
+@(private = "file")
 Member_Framer :: struct {
 	protocol: hook.Protocol(hook.NO_HOOKS_CAPS + {.Skips}, hook.Unused, hook.Unused, hook.Unused),
 	r:        ^Records,
@@ -255,7 +255,7 @@ Member_Framer :: struct {
 	has_text: bool,
 }
 
-@(private)
+@(private = "file")
 member_framer_hook :: proc "contextless" (h: ^Member_Framer, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
 	r := h.r
 	switch {
@@ -286,7 +286,7 @@ member_framer_hook :: proc "contextless" (h: ^Member_Framer, s: hook.Regs, t: ta
 
 // Whether the path's step `step` takes the child element with key `key`, a member of its container, as `r.dups` says,
 // and whether it takes a member of the key after a record was given under `.Last`, which the records cannot take back.
-@(private)
+@(private = "file")
 member_taken :: proc "contextless" (r: ^Records, step: int, key: tape.Token) -> (taken, repeats: bool) {
 	if !tape.key_names(&FORMATS[r.spec], r.src, key, string(r.path[step].(tape.Name))) {
 		return false, false
@@ -306,7 +306,7 @@ member_taken :: proc "contextless" (r: ^Records, step: int, key: tape.Token) -> 
 // Frames the next member of the root, walking on from the last one to the next child or past the root when no member
 // waits. A fault ends the records with it, after every member before it. False too in a text in pieces once the window
 // holds no more.
-@(private)
+@(private = "file")
 member_frame :: proc(r: ^Records) -> (lo, cut: u64, ok: bool) {
 	n := u64(len(r.src))
 	base := raw_data(r.src)
@@ -336,7 +336,7 @@ member_frame :: proc(r: ^Records) -> (lo, cut: u64, ok: bool) {
 }
 
 // The error of the walk's result `r.result`, nil for none.
-@(private)
+@(private = "file")
 members_result :: proc "contextless" (r: ^Records) -> tape.Error {
 	_, err, _ := hook.walk_error(hook.steps_result(hook.Walk_Result(r.result), r.walk.steps), &RULES)
 	return err
@@ -345,7 +345,7 @@ members_result :: proc "contextless" (r: ^Records) -> tape.Error {
 // Walks the text between two members with the framing hook, from the text's start or from past the last member, to
 // the next child of the root or past the root. False in a text in pieces when the window ends first, and while its
 // prolog is not whole.
-@(private)
+@(private = "file")
 members_walk :: proc(r: ^Records) -> bool {
 	r.ctx = context
 	h := Member_Framer{r = r, level = r.level}
@@ -377,7 +377,7 @@ members_walk :: proc(r: ^Records) -> bool {
 // walked in place to its end tag, where the walk pauses. A fault or a step past the budget ends the records with it. A
 // refusal of the hook is the record's, and a walk with no hook finds the child's end. A child the window's end cuts
 // leaves the walk at its start tag, for the next window, and gives no record.
-@(private)
+@(private = "file")
 member_walk :: proc(r: ^Records, h: ^$H, regs: ^hook.Regs, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (walked: build.Record_Walk) {
 	if r.giving == .Text {
 		t := r.text[1]
@@ -423,7 +423,7 @@ member_walk :: proc(r: ^Records, h: ^$H, regs: ^hook.Regs, ctx: ^runtime.Context
 
 // Gives the document hook `h` made of a member the DTD's tables, as a document of the whole text holds them, or makes
 // the member's walk refused memory.
-@(private)
+@(private = "file")
 member_dtd :: proc(r: ^Records, h: ^$H, walked: ^build.Record_Walk, ctx: ^runtime.Context) {
 	if d := r.walk.dtd; d != nil && !dtd_give(d, raw_data(r.src), h, ctx) {
 		walked.res = hook.walk_result(walked.hi, hook.WALK_NO_MEMORY)
@@ -431,7 +431,7 @@ member_dtd :: proc(r: ^Records, h: ^$H, walked: ^build.Record_Walk, ctx: ^runtim
 }
 
 // What the walk of a member the hook refused is read again from: the walk's state at the member's start tag.
-@(private)
+@(private = "file")
 Member_Saved :: struct {
 	root:   Frame,
 	ns_len: u32,
@@ -442,7 +442,7 @@ Member_Saved :: struct {
 }
 
 // Whether the records' walk paused inside the member it reads, at the window's end.
-@(private)
+@(private = "file")
 member_cut :: #force_inline proc "contextless" (r: ^Records) -> bool {
 	return r.pause.place == .Content && r.pause.depth > u64(len(r.path)) + 1
 }
@@ -450,7 +450,7 @@ member_cut :: #force_inline proc "contextless" (r: ^Records) -> bool {
 // Sets the keep of records of a text in pieces under `.Members` once a batch ends, past the pieces `build` set: the
 // window keeps what `window_hold` says for the walk where it paused, and a `#text` member that waits. A refusal of
 // memory ends the records with it.
-@(private)
+@(private = "file")
 members_window_end :: proc(r: ^Records) {
 	p := r.opts.pieces
 	if p == nil || r.framing != .Members || r.at == .Start || r.at == .Done {
@@ -474,7 +474,7 @@ members_window_end :: proc(r: ^Records) {
 }
 
 // Brings the records' walk back to the start of the member it read, freeing the namespace declarations it made.
-@(private)
+@(private = "file")
 member_restore :: proc(r: ^Records, saved: Member_Saved, ctx: ^runtime.Context) {
 	w := &r.walk
 	w.ctx, w.allocator = ctx, r.allocator
@@ -489,7 +489,7 @@ member_restore :: proc(r: ^Records, saved: Member_Saved, ctx: ^runtime.Context) 
 }
 
 // Gives the `#text` token `t` to hook `h` from registers `regs`, and the walk result past it.
-@(private)
+@(private = "file")
 member_token :: proc(r: ^Records, h: ^$H, regs: ^hook.Regs, t: tape.Token, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
 	w := (^Walk(H, true))(&r.walk)
 	walk_bind(w, w.base, h, regs, w.ctx)
@@ -503,7 +503,7 @@ member_token :: proc(r: ^Records, h: ^$H, regs: ^hook.Regs, t: tape.Token, $on: 
 // Goes on with the records' walk for hook `h` from registers `regs`, in a frame of this call's that holds the root's,
 // and returns its result and whether it tolerated a reference to an entity whose text is not read. A walk inside a
 // replacement text goes on to its literal's end.
-@(private)
+@(private = "file")
 members_resume :: proc(r: ^Records, w: ^Walk($H, true), h: ^H, regs: ^hook.Regs, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (u64, bool) {
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
 	// A member's levels are those of a text of its bytes alone, under the root's.
@@ -549,7 +549,7 @@ members_resume :: proc(r: ^Records, w: ^Walk($H, true), h: ^H, regs: ^hook.Regs,
 }
 
 // Frees what the records' walk holds, once.
-@(private)
+@(private = "file")
 members_end :: proc(r: ^Records, ctx: ^runtime.Context) {
 	w := &r.walk
 	if w.dtd != nil {

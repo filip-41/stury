@@ -29,7 +29,7 @@ check_fragment :: proc(src: []u8, plan: ^schema_check.Plan, fopts := Fragment_Op
 	return check_dispatch(src, plan, .Fragment, fopts, opts, sink, allocator)
 }
 
-@(private)
+@(private = "file")
 check_dispatch :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, fopts: Fragment_Options, opts: schema_check.Options, sink: ^schema_check.Sink, allocator: runtime.Allocator) -> schema_check.Result {
 	lax := opts.budget.steps != 0
 	if opts.dups == .Refuse {
@@ -38,7 +38,7 @@ check_dispatch :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Sp
 	return check_as(src, plan, S, fopts, true, false, opts, sink, allocator) if lax else check_as(src, plan, S, fopts, false, false, opts, sink, allocator)
 }
 
-@(private)
+@(private = "file")
 check_as :: #force_no_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, fopts: Fragment_Options, $LAX, $REFUSE: bool, opts: schema_check.Options, sink: ^schema_check.Sink, allocator: runtime.Allocator) -> schema_check.Result {
 	walk_opts := Options{dups = opts.dups, budget = opts.budget, scratch = opts.scratch}
 	TREE_SPEC :: Tree_Spec.Fragment when S == .Fragment else Tree_Spec.Document

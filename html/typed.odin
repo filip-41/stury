@@ -2,14 +2,20 @@ package html
 
 import "base:runtime"
 import "core:io"
+import "stury:lib/codec/markup"
 import "stury:lib/core/tape"
 import "stury:lib/ops/typed"
 import "stury:lib/ops/write"
 
+// Typed HTML5 marshaling (`plan_make`, `marshal`, `marshal_to`) and unmarshaling (`unmarshal`).
+
 Plan :: typed.Plan
 plan_destroy :: typed.plan_destroy
+Unmarshal_Options :: typed.Unmarshal_Options
+Raw :: typed.Raw
+Typed_Refusal :: typed.Typed_Refusal
 
-@(private)
+@(private = "file")
 TAG :: "html"
 
 @(require_results)
@@ -35,4 +41,23 @@ marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts:
 		return typed.marshal(v, T, TAG, plan, w, token, a)
 	}
 	return write.marshal_via_writer(Writer, spec, opts, sink, allocator, writer_start, writer_drop, writer_end, emit, value, T, plan)
+}
+
+@(require_results)
+unmarshal :: proc(src: []u8, target: ^$T, spec := Spec.Html, read := Unmarshal_Options{}, opts := Options{}, allocator := context.allocator) -> tape.Error {
+	return unmarshal_into(src, target, T, spec, read, opts, allocator)
+}
+
+@(private = "file")
+html_build_doc :: proc(src: []u8, opts: tape.Options, scratch: runtime.Allocator, ctx: rawptr) -> (tape.Document, tape.Error) {
+	spec := (^Spec)(ctx)^
+	return build(src, spec, opts, scratch)
+}
+
+@(private = "file")
+unmarshal_into :: proc(src: []u8, target: rawptr, T: typeid, spec: Spec, read: Unmarshal_Options, opts: Options, caller: runtime.Allocator) -> tape.Error {
+	if spec > max(Spec) { return tape.Bad_Option{"spec"} }
+	s := spec
+	cfg := markup.Unmarshal_Config{tag = TAG, rules = &RULES, table_key = table_key_text}
+	return markup.unmarshal_doc(src, target, T, &FORMATS[spec], read, opts, cfg, html_build_doc, &s, caller)
 }

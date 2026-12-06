@@ -245,3 +245,99 @@ parse_alias :: proc(p: ^Parser, role: tape.Role) -> bool {
 	}
 	return true
 }
+
+@(private)
+Core_Type :: enum u8 { None, Str, Int, Float, Bool, Null, Binary, Seq, Map, Timestamp }
+
+@(private, rodata)
+CORE_TAGS := [Core_Type]string {
+	.None      = "",
+	.Str       = "tag:yaml.org,2002:str",
+	.Int       = "tag:yaml.org,2002:int",
+	.Float     = "tag:yaml.org,2002:float",
+	.Bool      = "tag:yaml.org,2002:bool",
+	.Null      = "tag:yaml.org,2002:null",
+	.Binary    = "tag:yaml.org,2002:binary",
+	.Seq       = "tag:yaml.org,2002:seq",
+	.Map       = "tag:yaml.org,2002:map",
+	.Timestamp = "tag:yaml.org,2002:timestamp",
+}
+
+@(private)
+CORE_PREFIX :: "tag:yaml.org,2002:"
+
+@(private)
+tag_parts :: proc "contextless" (tag: string) -> (handle, suffix: string) {
+	if len(tag) > 1 && tag[1] == '<' { return "", tag[2:len(tag) - 1] }
+	for k := len(tag) - 1; k > 0; k -= 1 {
+		if tag[k] == '!' { return tag[:k + 1], tag[k + 1:] }
+	}
+	return tag[:1], tag[1:]
+}
+
+@(private)
+tag_head :: #force_inline proc "contextless" (handle: string) -> string {
+	return CORE_PREFIX if handle == "!!" else handle
+}
+
+@(private)
+core_type :: proc "contextless" (head, suffix: string) -> Core_Type {
+	for name, ct in CORE_TAGS {
+		if ct != .None && len(head) + len(suffix) == len(name) && name[:len(head)] == head && name[len(head):] == suffix {
+			return ct
+		}
+	}
+	return .None
+}
+
+@(private)
+holds :: proc "contextless" (ct: Core_Type, class: Class, integer: bool) -> bool {
+	switch ct {
+	case .None, .Str: return true
+	case .Int:        return class == .Hex || class == .Octal || class == .Binary || class == .Decimal && integer
+	case .Float:      return class == .Decimal || class == .Inf || class == .Nan
+	case .Bool:       return class == .True || class == .False
+	case .Null:       return class == .Null
+	case .Timestamp:  return class == .Timestamp
+	case .Binary, .Seq, .Map: return false
+	}
+	return false
+}
+
+// Consumes `p.tag` (if present) and resolves it through `p.handles` to its YAML 1.2 core type.
+@(private)
+pending_core_type :: proc "contextless" (p: ^Parser) -> (ct: Core_Type, has_tag: bool) #no_bounds_check {
+	if p.tag.n == 0 {
+		return .None, false
+	}
+	tag := string(p.src[p.tag.lo:][:p.tag.n])
+	p.tag.n = 0
+	handle, suffix := tag_parts(tag)
+	head := tag_head(handle)
+	for h in p.handles {
+		if h.handle == handle {
+			head = h.prefix
+		}
+	}
+	return core_type(head, suffix), true
+}
+
+// Validates an explicit core tag applied to a sequence (`.Array`) or mapping (`.Object`) container.
+@(private)
+check_container_tag :: proc(p: ^Parser, kind: tape.Kind, at: u64) -> bool #no_bounds_check {
+	if p.tag.n == 0 {
+		return true
+	}
+	if p.dialect == .Failsafe {
+		p.tag.n = 0
+		return true
+	}
+	ct, _ := pending_core_type(p)
+	if p.dialect != .Yaml_1_1 && ct == .Timestamp {
+		ct = .None
+	}
+	if ct == .None || (kind == .Array && ct == .Seq) || (kind == .Object && ct == .Map) {
+		return true
+	}
+	return fault(p, at, .Bad_Char, .Tag_Mismatch)
+}

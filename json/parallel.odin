@@ -42,7 +42,7 @@ validate_on_threads :: #force_no_inline proc(src: []u8, spec: Spec, opts: Option
 	return tape.Bad_Option{option = "spec"}
 }
 
-@(private)
+@(private = "file")
 walk_part_segment :: #force_inline proc(src: []u8, p: ^build.Part, k, n_parts: int, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) {
 	if k == 0 {
 		p.close, p.err, p.tolerated = walk_text(src[:p.to], S, false, opts, h, regs, {}, ctx, on)
@@ -56,7 +56,7 @@ walk_part_segment :: #force_inline proc(src: []u8, p: ^build.Part, k, n_parts: i
 	}
 }
 
-@(private)
+@(private = "file")
 validate_parallel :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocator) -> tape.Error {
 	if e := tape.options_refused(&FORMATS[S], opts); e != nil {
 		return e
@@ -73,7 +73,7 @@ validate_parallel :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Al
 }
 
 // Validates `src` in parts on the threads of `opts.runner`, returning `done` false to fall back to one thread.
-@(private)
+@(private = "file")
 validate_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocator) -> (err: tape.Error, done: bool) {
 	m: hook.Read_Budget
 	allocator := hook.read_budget(&m, opts, caller)
@@ -123,7 +123,7 @@ lex_chunks :: proc(src: []u8, start, want: int, $S: Spec, runner: ^tape.Runner, 
 }
 
 // Plans the seam-delimited parts of `src` for parallel `build` or `validate`.
-@(private)
+@(private = "file")
 plan_parts :: proc(src: []u8, $S: Spec, opts: Options, allocator: runtime.Allocator, $COUNT: bool) -> (parts: []build.Part, opens: []tape.Kind, ok: bool) {
 	start := spell.bom_length(src)
 	n := len(src) - start
@@ -153,7 +153,7 @@ build_on_threads :: #force_no_inline proc(src: []u8, spec: Spec, opts: Options, 
 	return {}, tape.Bad_Option{option = "spec"}
 }
 
-@(private)
+@(private = "file")
 build_parallel :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocator) -> (tape.Document, tape.Error) {
 	if doc, err, built := build_parts(src, S, opts, caller); built {
 		return doc, err
@@ -167,7 +167,7 @@ build_parallel :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Alloc
 }
 
 // Builds `src` in parts and returns its document and error, or `built` false for a text built on one thread.
-@(private)
+@(private = "file")
 build_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocator) -> (doc: tape.Document, err: tape.Error, built: bool) {
 	m: hook.Read_Budget
 	allocator := hook.read_budget(&m, opts, caller)
@@ -199,7 +199,7 @@ chunk_reading :: #force_inline proc "contextless" (src: []u8, c: ^Lex_Chunk, sta
 	return r
 }
 
-@(private)
+@(private = "file")
 seam_plan :: proc(src: []u8, chunks: []Lex_Chunk, $S: Spec, $COUNT: bool, limit: u64, allocator: runtime.Allocator) -> (parts: []build.Part, opens: []tape.Kind, ok: bool) {
 	list: [dynamic]build.Part
 	list.allocator = allocator
@@ -224,10 +224,10 @@ seam_plan :: proc(src: []u8, chunks: []Lex_Chunk, $S: Spec, $COUNT: bool, limit:
 			return lex_stretch_opens(src, lo, hi, from, S, open, p.pops, p.n)
 		}
 		resize(open, len(open) - p.pops)
-		_, err := append(open, ..p.opens[:p.n])
-		return err == nil
+		n_app, err := append(open, ..p.opens[:p.n])
+		return err == nil && n_app == p.n
 	}
-	if _, err := append(&list, build.Part{nodes = 1}); err != nil {
+	if n_app, err := append(&list, build.Part{nodes = 1}); err != nil || n_app == 0 {
 		return
 	}
 	state := Lex.Out
@@ -257,11 +257,11 @@ seam_plan :: proc(src: []u8, chunks: []Lex_Chunk, $S: Spec, $COUNT: bool, limit:
 				}
 				list[len(list) - 1].to = r.seam
 				part := build.Part{from = r.seam, opens_at = len(held), opens_n = len(open), levels = len(open)}
-				if _, err := append(&list, part); err != nil {
+				if n_app, err := append(&list, part); err != nil || n_app == 0 {
 					return
 				}
 				for c in open {
-					if _, err := append(&held, tape.Kind.Object if c == '{' else .Array); err != nil {
+					if n_app, err := append(&held, tape.Kind.Object if c == '{' else .Array); err != nil || n_app == 0 {
 						return
 					}
 				}

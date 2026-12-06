@@ -121,6 +121,7 @@ dump_raw :: proc(
 	if oerr := ops_write.fast_start_stack(&fy.fast, &stack_buf[0], DUMP_STACK_BYTES, dst, allocator); oerr != nil {
 		return nil, oerr
 	}
+	defer fy.oom_scratch = nil
 
 	pretty := !ops_write.compact(wopts)
 	err_slot: model.Error
@@ -149,6 +150,13 @@ dump_mode :: #force_no_inline proc(
 	oom_buf: [SLOP]u8 = ---
 	fy.oom_scratch = &oom_buf[0]
 	defer fy.oom_scratch = nil
+	when PRETTY {
+		indents_buf: [tape.DEFAULT_DEPTH + 4]int = ---
+		indents_buf[0] = 0
+		indents_buf[1] = 0
+		fy.indents = &indents_buf[0]
+		defer fy.indents = nil
+	}
 
 	grow :: #force_inline proc(fy: ^Fast_Yaml, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
 		when PRETTY {

@@ -3,7 +3,6 @@ package dsv
 import "base:intrinsics"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
-import "stury:lib/ops/build"
 
 // The tokens of a hooked pass. A block's separators in order, each ending a cell or a record, give every token's span:
 // an `Array` for the text, then for each record an `Object` (an `Array` without a header), each cell as its column's
@@ -13,7 +12,7 @@ import "stury:lib/ops/build"
 
 // Returns the bits of a block mask for the byte offsets `[lo, hi)`, with `lo` and `hi` from 0 to 64. Returns 0 when
 // `lo >= hi`.
-@(private)
+@(private = "file")
 bits_between :: #force_inline proc "contextless" (lo, hi: int) -> u64 {
 	if lo >= hi {
 		return 0
@@ -28,7 +27,7 @@ bits_between :: #force_inline proc "contextless" (lo, hi: int) -> u64 {
 
 // Returns whether the cell from `field_lo` to `hi` holds a bit of the block's mask `bs`. `carry` is true when the part
 // of the cell in an earlier block holds one. With `bs` 0 the answer is `carry` for a cell that opened before `pos`.
-@(private)
+@(private = "file")
 span_esc :: #force_inline proc "contextless" (bs: u64, pos, field_lo, hi: int, carry: bool) -> bool {
 	if bs == 0 {
 		return carry && field_lo < pos
@@ -43,7 +42,7 @@ span_esc :: #force_inline proc "contextless" (bs: u64, pos, field_lo, hi: int, c
 // Returns the separators of `seps` that end a cell holding a bit of the block's mask `marks`, which has no bit at a
 // separator. The addition carries a mark through its cell's bytes, all ones in `~seps`, into the separator that ends
 // it. With `carry` the cell open at the block's start holds a mark, so the first separator is returned.
-@(private)
+@(private = "file")
 ends_marked :: #force_inline proc "contextless" (seps, marks: u64, carry: bool) -> u64 {
 	ends := (~seps + marks) & seps
 	if carry {
@@ -53,7 +52,7 @@ ends_marked :: #force_inline proc "contextless" (seps, marks: u64, carry: bool) 
 }
 
 // Drops the record that ended from the block's masks: its `d` delimiters, then the LF that ends it.
-@(private)
+@(private = "file")
 drop_line :: #force_inline proc "contextless" (m, lf: ^u64, d: u64) {
 	m^ &= ~d
 	m^ &= m^ - 1
@@ -62,21 +61,9 @@ drop_line :: #force_inline proc "contextless" (m, lf: ^u64, d: u64) {
 
 // Returns the width fault of the record at `lo`, at the byte where `scan_record` finds its first cell past `width`. A
 // record that makes no tokens keeps no position for the fault, so the scan reads its separators.
-@(private, cold)
+@(private = "file", cold)
 wide_fault :: #force_no_inline proc "contextless" (src: []u8, lo, width: int, $S: Spec, delim: u8) -> hook.Walk_Result {
 	return fault_at(u64(scan_record(src, lo, width, S, delim).wide_at), .Bad_Width, .Too_Many)
-}
-
-// A run of a record's cells in the block at `pos` of the text at `base`. `d` holds the delimiters that end the run's
-// cells, `esc_ends` the separators that end a cell holding an escape, and `lax_ends` those that end a cell holding an
-// ill-formed sequence `.Invalid_Utf8` tolerated.
-@(private)
-Cell_Run :: struct {
-	base:     [^]u8,
-	pos:      int,
-	d:        u64,
-	esc_ends: u64,
-	lax_ends: u64,
 }
 
 // The token reader's state that a pass carries from one block to the next: the open cell's first byte and number,
@@ -88,275 +75,6 @@ Token_State :: struct {
 	cells:    int,
 	carry:    bool,
 	regs:     hook.Regs,
-}
-
-// Gives the cells of a record wider than `width` up to the one that ends at `width`'s delimiter, then returns the fault
-// at that delimiter. With `keys` the record is headed, so each cell has a `Key` before it.
-@(private, cold)
-read_wide :: #force_no_inline proc "contextless" (keys: bool, w: ^Pass($S, $H, $LAX, $C), opts: Pass_Options, hs: ^hook.Regs, run: Cell_Run, field_lo, cells, width: int, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
-	// `last` is the delimiter that ends the cell numbered `width - 1`, the first cell past the width's delimiters.
-	last := run.d
-	for _ in 1 ..< width - cells {
-		last &= last - 1
-	}
-	last &= -last
-	dm := run.d & (last | (last - 1))
-	next_lo, count := field_lo, cells
-	for dm != 0 {
-		k := intrinsics.count_trailing_zeros(dm)
-		at := run.pos + int(k)
-		dm &= dm - 1
-		esc := run.esc_ends & (u64(1) << k) != 0
-		lax := run.lax_ends & (u64(1) << k) != 0
-		if keys {
-			if passes, value := column_passes(w, run.base, count, next_lo, at, esc, lax, true); passes {
-				if !value {
-					count += 1
-					next_lo = at + 1
-					continue
-				}
-			} else {
-				ka, klo, kn := put_key(false, w, hs, count, next_lo, at, on)
-				if ka == .Stop {
-					return stopped(klo, kn)
-				}
-				if ka == .Skip {
-					count += 1
-					next_lo = at + 1
-					continue
-				}
-				column_taken(w, count)
-			}
-		}
-		if a, lo, n := put_value(w, opts, hs, run.base, next_lo, at, esc, lax, true, on); a == .Stop {
-			return stopped(lo, n)
-		}
-		count += 1
-		next_lo = at + 1
-	}
-	return fault_at(u64(run.pos + int(intrinsics.count_trailing_zeros(last))), .Bad_Width, .Too_Many)
-}
-
-// Gives a run of a headed record's cells under `.Ragged` once it reaches the header's width, each after its column's
-// key.
-@(private, cold)
-read_ragged :: #force_no_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), opts: Pass_Options, hs: ^hook.Regs, run: Cell_Run, field_lo, cells: int, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (next_lo, count: int, r: hook.Walk_Result, done: bool) {
-	return values_run(true, true, true, true, w, opts, hs, run, field_lo, cells, on)
-}
-
-// Gives a run of an unheaded record's cells out of line so `pass_with` does not inline three extra `values_run` copies
-// for `Dsv_Options.no_header`.
-@(private, cold)
-read_no_header :: #force_no_inline proc "contextless" (plain, quoted: bool, w: ^Pass($S, $H, $LAX, $C), opts: Pass_Options, hs: ^hook.Regs, run: Cell_Run, field_lo, cells: int, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (next_lo, count: int, r: hook.Walk_Result, done: bool) {
-	return values_run_for(false, plain, quoted, w, opts, hs, run, field_lo, cells, on)
-}
-
-// Gives a run of a record's cells as values, from the cell at `field_lo` numbered `cells`, and returns the first byte
-// and number of the cell past the run. `ESC` compiles the escape test and the ill-formed UTF-8 test in or out, chosen
-// per block. With `KEYS` the record is headed, so each cell's column key precedes its value and the cell's own number
-// is that key's index. `PAST` lets that index pass the header's last cell, for `.Ragged`. `QUOTES` compiles in the test
-// of a quoted cell, which a text with no quote so far does not need.
-@(private)
-values_run :: #force_inline proc "contextless" ($ESC, $KEYS, $PAST, $QUOTES: bool, w: ^Pass($S, $H, $LAX, $C), opts: Pass_Options, hs: ^hook.Regs, run: Cell_Run, field_lo, cells: int, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (next_lo, count: int, r: hook.Walk_Result, done: bool) {
-	dm := run.d
-	next_lo, count = field_lo, cells
-	// Batched upfront room check for `build.Rows_Builder`: guarantees all cells in `dm` fit without per-cell room tests.
-	when H == build.Rows_Builder && !LAX && .Keeps not_in C && .Columns not_in C {
-		need := u64(intrinsics.count_ones(dm)) * size_of(tape.Node)
-		if intrinsics.expect(u64(w.rooms) - hs.a >= need, true) {
-			for dm != 0 {
-				k := intrinsics.count_trailing_zeros(dm)
-				at := run.pos + int(k)
-				dm &= dm - 1
-				esc, lax := false, false
-				when ESC {
-					esc = run.esc_ends & (u64(1) << k) != 0
-					lax = run.lax_ends & (u64(1) << k) != 0
-				}
-				t := cell_token(S, run.base, next_lo, at, esc, lax, .Value, opts.infer, QUOTES)
-				a: hook.Action
-				hs^, a = on(w.h, hs^, t)
-				if intrinsics.expect(a == .Stop, false) {
-					return next_lo, count, stopped(u64(next_lo), u32(at - next_lo)), true
-				}
-				count += 1
-				next_lo = at + 1
-			}
-			return
-		}
-	}
-	for dm != 0 {
-		k := intrinsics.count_trailing_zeros(dm)
-		at := run.pos + int(k)
-		dm &= dm - 1
-		esc, lax := false, false
-		when ESC {
-			esc = run.esc_ends & (u64(1) << k) != 0
-			lax = run.lax_ends & (u64(1) << k) != 0
-		}
-		when KEYS {
-			// A key the hook skips has its cell passed with no token.
-			if passes, value := column_passes(w, run.base, count, next_lo, at, esc, lax, QUOTES); passes {
-				if value {
-					if a, lo, n := put_value(w, opts, hs, run.base, next_lo, at, esc, lax, QUOTES, on); a == .Stop {
-						return next_lo, count, stopped(lo, n), true
-					}
-				}
-				count += 1
-				next_lo = at + 1
-				continue
-			}
-			ka, klo, kn := put_key(PAST, w, hs, count, next_lo, at, on)
-			if ka == .Stop {
-				return next_lo, count, stopped(klo, kn), true
-			}
-			if ka == .Skip {
-				count += 1
-				next_lo = at + 1
-				continue
-			}
-			column_taken(w, count)
-		}
-		if a, lo, n := put_value(w, opts, hs, run.base, next_lo, at, esc, lax, QUOTES, on); a == .Stop {
-			return next_lo, count, stopped(lo, n), true
-		}
-		count += 1
-		next_lo = at + 1
-	}
-	return
-}
-
-// The fewest cells a header has for a walk to take the cells of its learnt columns by mask, as `MASK_COLUMNS` says. A
-// narrower record costs less cell by cell.
-@(private)
-MASKED_WIDTH :: 12
-
-// `values_run` of a headed record's cells for a hook of `.Columns` whose columns are learnt: the cells of columns it
-// takes are read one by one, and the cells between them pass with no token and no test. Bits 0..254 of `columns` track
-// individual columns and bit 255 covers every column from 255 on.
-@(private)
-values_masked :: #force_inline proc "contextless" (plain, quoted: bool, w: ^Pass($S, $H, $LAX, $C), opts: Pass_Options, hs: ^hook.Regs, run: Cell_Run, field_lo, cells: int, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (next_lo, count: int, r: hook.Walk_Result, done: bool) #no_bounds_check {
-	v := unmasked(w)
-	dm := run.d
-	next_lo, count = field_lo, cells
-	n_cells := int(intrinsics.count_ones(dm))
-	high := u64(0) - (w.columns_hi[2] >> 63)
-	taken := high
-	if count < PASS_COLUMN_BITS {
-		word := count >> 6
-		shift := u64(count & 63)
-		cur := w.columns if word == 0 else w.columns_hi[word - 1]
-		lo := cur >> shift
-		if shift != 0 {
-			nxt := w.columns_hi[word] if word < 3 else high
-			lo |= nxt << (64 - shift)
-		}
-		taken = lo
-	}
-	taken &= ~u64(0) >> u64(64 - n_cells)
-	if intrinsics.expect(taken == 0, true) {
-		return run.pos + 64 - int(intrinsics.count_leading_zeros(dm)), count + n_cells, 0, false
-	}
-	for taken != 0 {
-		for skip := intrinsics.count_trailing_zeros(taken); skip != 0; skip -= 1 {
-			next_lo = run.pos + int(intrinsics.count_trailing_zeros(dm)) + 1
-			dm &= dm - 1
-			count += 1
-			taken >>= 1
-		}
-		taken >>= 1
-		k := intrinsics.count_trailing_zeros(dm)
-		at := run.pos + int(k)
-		dm &= dm - 1
-		esc, lax := false, false
-		if !plain {
-			esc = run.esc_ends & (u64(1) << k) != 0
-			lax = run.lax_ends & (u64(1) << k) != 0
-		}
-		if w.h.replay.replays {
-			when .Cell_Values in C {
-				if a, lo, n := put_value(v, opts, hs, run.base, next_lo, at, esc, lax, quoted, on); a == .Stop {
-					return next_lo, count, stopped(lo, n), true
-				}
-			} else {
-				w.h.replay.cells[w.h.replay.given] = cell_token(S, run.base, next_lo, at, esc, lax, .Value, false, quoted)
-				w.h.replay.given += 1
-			}
-			count += 1
-			next_lo = at + 1
-			continue
-		}
-		ka, klo, kn := put_key(false, v, hs, count, next_lo, at, on)
-		if ka == .Stop {
-			return next_lo, count, stopped(klo, kn), true
-		}
-		if ka == .Skip {
-			count += 1
-			next_lo = at + 1
-			continue
-		}
-		if a, lo, n := put_value(v, opts, hs, run.base, next_lo, at, esc, lax, quoted, on); a == .Stop {
-			return next_lo, count, stopped(lo, n), true
-		}
-		count += 1
-		next_lo = at + 1
-	}
-	if dm != 0 {
-		count += int(intrinsics.count_ones(dm))
-		next_lo = run.pos + 64 - int(intrinsics.count_leading_zeros(run.d))
-	}
-	return
-}
-
-// `values_run` with the tests the block needs: no escape or ill-formed UTF-8 test in a `plain` block, where no cell
-// holding either ends, and no quoted-cell test while the text has held no quote.
-@(private)
-values_run_for :: #force_inline proc "contextless" ($KEYS: bool, plain, quoted: bool, w: ^Pass($S, $H, $LAX, $C), opts: Pass_Options, hs: ^hook.Regs, run: Cell_Run, field_lo, cells: int, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (next_lo, count: int, r: hook.Walk_Result, done: bool) {
-	when KEYS && MASK_COLUMNS <= C {
-		// A record the hook keeps gives every cell.
-		if w.learnt && w.keep == .None && !column_all_taken(w) {
-			return values_masked(plain, quoted, w, opts, hs, run, field_lo, cells, on)
-		}
-	}
-	when S == .Csv {
-		if plain && !quoted {
-			return values_run(false, KEYS, false, false, w, opts, hs, run, field_lo, cells, on)
-		}
-		if plain {
-			return values_run(false, KEYS, false, true, w, opts, hs, run, field_lo, cells, on)
-		}
-		return values_run(true, KEYS, false, true, w, opts, hs, run, field_lo, cells, on)
-	} else {
-		if plain {
-			return values_run(false, KEYS, false, false, w, opts, hs, run, field_lo, cells, on)
-		}
-		return values_run(true, KEYS, false, false, w, opts, hs, run, field_lo, cells, on)
-	}
-}
-
-// Stores the header's cells that the delimiters `run.d` end as the `Key` tokens that name its columns' cells, from the
-// cell at `field_lo` numbered `cells`, and returns the first byte and number of the cell past them. `done` is true
-// when a walk in pieces cannot grow its list of keys.
-@(private)
-header_run :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), run: Cell_Run, plain: bool, field_lo, cells: int) -> (next_lo, count: int, r: hook.Walk_Result, done: bool) {
-	dm := run.d
-	next_lo, count = field_lo, cells
-	for dm != 0 {
-		k := intrinsics.count_trailing_zeros(dm)
-		at := run.pos + int(k)
-		dm &= dm - 1
-		esc, lax := false, false
-		if !plain {
-			esc = run.esc_ends & (u64(1) << k) != 0
-			lax = run.lax_ends & (u64(1) << k) != 0
-		}
-		if !put_header_key(w, count, run.base, next_lo, at, esc, lax) {
-			return next_lo, count, hook.walk_result(u64(at), hook.WALK_NO_MEMORY), true
-		}
-		count += 1
-		next_lo = at + 1
-	}
-	return
 }
 
 // Gives the tokens of the separators `seps` of the block at `pos`, with `lfs` the LFs among them, `bs` the bytes that

@@ -60,25 +60,11 @@ normalize_arrays :: proc(
 	gopts := ops_write.Group_Options{
 		node_limit   = u64(budget.nodes),
 		wrap_singles = mode == .Always,
+		remap_ext    = true,
 		pred         = pred if mode == .Schema else nil,
 		pred_ctx     = pred_ctx,
 	}
 	res := ops_write.group_members(doc, gopts, eff_doc_alloc, eff_scratch) or_return
-	committed := false
-	defer if !committed {
-		free(raw_data(res.nodes), eff_doc_alloc)
-		delete(res.facts, eff_doc_alloc)
-		delete(res.counts, eff_doc_alloc)
-	}
-
-	// Rebuild `Markup_Ext` namespace scopes/URIs when namespace declarations are present.
-	new_ext: ^tape.Doc_Ext
-	defer if !committed && new_ext != nil { free(new_ext, eff_doc_alloc) }
-	if doc.ext != nil {
-		if m, ok := doc.ext.format.(tape.Markup_Ext); ok && len(m.scopes) > 0 {
-			new_ext = build_markup_ext(doc, res.nodes, res.facts, m.whole, true, m.dtd, doc.ext.held, doc.ext.origin, eff_doc_alloc, eff_scratch) or_return
-		}
-	}
 
 	// Commit atomically: release old slices using `doc_alloc` (or unmap if OS-reserved) and install the new ones.
 	if .Mapped_Nodes in doc.flags {
@@ -90,13 +76,12 @@ normalize_arrays :: proc(
 	free(raw_data(doc.facts), doc_alloc)
 	free(raw_data(doc.counts), doc_alloc)
 	doc.nodes, doc.facts, doc.counts = res.nodes, res.facts, res.counts
-	if new_ext != nil {
+	if res.ext != nil {
 		free(doc.ext, doc_alloc)
-		doc.ext = new_ext
+		doc.ext = res.ext
 	}
 	if doc.allocator.procedure == nil {
 		doc.allocator = doc_alloc
 	}
-	committed = true
 	return nil
 }

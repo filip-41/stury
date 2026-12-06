@@ -3,6 +3,7 @@ package dsv
 import "base:runtime"
 import "core:bytes"
 import "core:slice"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
@@ -101,16 +102,10 @@ row_facts :: #force_inline proc "contextless" (w: ^write.Tree, at: tape.Node_Ind
 	return w.facts[lo:w.fact]
 }
 
-// Ends a line, with CR LF under `crlf`. Invariant: `write.room(t.out, 2)` guarantees 2 writable bytes at `p[0..1]`.
+// Ends a line, with CR LF under `crlf`.
 @(private = "file")
-put_line_end :: #force_inline proc(t: ^Table_Write) #no_bounds_check {
-	if t.d.crlf {
-		p := write.room(t.out, 2)
-		p[0], p[1] = '\r', '\n'
-		t.out.cursor += 2
-		return
-	}
-	write.put_byte(t.out, '\n')
+put_line_end :: #force_inline proc(t: ^Table_Write) {
+	put_line_end_out(t.out, t.d.crlf)
 }
 
 // Writes the table at `w.i`: its comment lines, its header and its records, the columns by their names under
@@ -128,10 +123,7 @@ table_rows :: proc(t: ^Table_Write, sort_keys: bool) {
 	// An object or a scalar is the one record of its table.
 	single := node.kind != .Array
 	header, objects := table_header(t, root, single)
-	if t.stream != nil && t.stream.shape != .Unset && !stream_shape(t, root, header, objects) {
-		return
-	}
-	if t.stream != nil && t.stream.shape == .Unset && !stream_shape(t, root, header, objects) {
+	if t.stream != nil && !stream_shape(t, root, header, objects) {
 		return
 	}
 	if header.node != tape.NO_NODE && !(t.stream != nil && t.stream.known) && !header_columns(t, &header, root, single, sort_keys) {
@@ -291,7 +283,7 @@ table_record_object_slow :: #force_no_inline proc(t: ^Table_Write, at: tape.Node
 	node := doc.nodes[at]
 	if len(t.row_vals) < h.width {
 		rv, rerr := make([]tape.Node_Index, h.width, w.allocator)
-		if rerr != nil {
+		if rerr = hook.took(rerr, raw_data(rv), h.width); rerr != nil {
 			w.err = rerr
 			return false
 		}
@@ -305,7 +297,7 @@ table_record_object_slow :: #force_no_inline proc(t: ^Table_Write, at: tape.Node
 			n *= 2
 		}
 		sl, serr := make([]u32, n, w.allocator)
-		if serr != nil {
+		if serr = hook.took(serr, raw_data(sl), n); serr != nil {
 			w.err = serr
 			return false
 		}

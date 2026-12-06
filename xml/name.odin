@@ -6,7 +6,7 @@ import "stury:lib/base/spell"
 // XML 1.0 Fifth Edition names. A byte below 0x80 is classed by `NAME_BYTE`, and a character past it by the ranges of
 // `name_start_rune` and `name_rune`.
 
-@(private)
+@(private = "file")
 Name_Byte :: enum u8 {
 	No   = 0, // no byte of a name
 	Start = 1, // starts a name and continues it
@@ -141,7 +141,7 @@ name_start_rune :: proc "contextless" (c: u32) -> bool {
 	return false
 }
 
-@(private)
+@(private = "file")
 name_rune :: proc "contextless" (c: u32) -> bool {
 	return name_start_rune(c) || c == 0xb7 || 0x300 <= c && c <= 0x36f || 0x203f <= c && c <= 0x2040
 }

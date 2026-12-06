@@ -88,7 +88,7 @@ cells_end :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), rs: ^
 
 // Opens the record the walk reached a delimiter of, unless it is open, and counts the container it opens against
 // `steps` past the header. True when it is the first past them.
-@(private)
+@(private = "file")
 opens_past_steps :: #force_inline proc "contextless" (rs: ^Cells_State) -> bool {
 	if rs.open {
 		return false

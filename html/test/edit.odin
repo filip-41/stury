@@ -719,3 +719,118 @@ html_edit_refuses_invalid_utf8_in_text_and_attrs :: proc(t: ^testing.T) {
 	}
 }
 
+@(test)
+html_edit_regression_fixes :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// 1. Deep nesting (> 8 levels) with read-on element edit forces `text_past` `p.closes` reallocation
+	// without double-free or leak under tracking/ASan allocators.
+	{
+		b := strings.builder_make(context.temp_allocator)
+		for _ in 0 ..< 12 {
+			strings.write_string(&b, "<div>")
+		}
+		strings.write_string(&b, "<ul><li>one<li>two</ul>")
+		for _ in 0 ..< 12 {
+			strings.write_string(&b, "</div>")
+		}
+		src := b.buf[:]
+		doc, berr := html.build(src, .Fragment)
+		defer html.destroy(&doc)
+		testing.expect_value(t, berr, nil)
+
+		ov: html.Overlay
+		testing.expect_value(t, html.edit_init(&ov, &doc), nil)
+		defer html.edit_destroy(&ov)
+
+		cur := html.ROOT
+		for _ in 0 ..< 12 {
+			next, p := html.member({&doc, nil}, cur, "div")
+			testing.expect_value(t, p, tape.Presence.Found)
+			cur = next
+		}
+		ul, p_ul := html.member({&doc, nil}, cur, "ul")
+		testing.expect_value(t, p_ul, tape.Presence.Found)
+		li0, _ := nth_member(&doc, ul, "li", 0)
+		h_li0, herr := edit.handle_for_base(&ov, li0)
+		testing.expect_value(t, herr, nil)
+		testing.expect_value(t, edit.set(&ov, h_li0, edit.val_string("ONE")), nil)
+
+		res, cerr := html.commit(&ov, .Fragment)
+		defer edit.destroy_commit_result(&res)
+		testing.expectf(t, cerr == nil, "deep read-on commit failed: %v", cerr)
+		testing.expect(t, strings.contains(string(res.bytes), "<ul><li>ONE<li>two</ul>"))
+	}
+
+	// 2. HTML5 attribute verification uses ASCII-only case folding (Unicode U+017F `ſ` does NOT fold to `s`).
+	{
+		out, err := edited(`<div s="1" ſ="2"><p>a</p></div>`, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+			hdiv := edit.handle_for_base(ov, at_node(d, "div")) or_return
+			return edit.set_fact(ov, hdiv, .Attribute, {"20"}, "ſ")
+		})
+		testing.expect_value(t, err, nil)
+		testing.expect_value(t, out, `<div s="1" ſ="20"><p>a</p></div>`)
+	}
+
+	// 3. Comments containing NUL are refused by `holds_comment` / `pre_check_overlay`.
+	{
+		_, bad_nul := edited("<div></div>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+			hdiv := edit.handle_for_base(ov, at_node(d, "div")) or_return
+			return edit.set_fact(ov, hdiv, .Comment, {"a\x00b"})
+		})
+		expect_refusal(t, bad_nul, .Fact_No_Place)
+	}
+
+	// 4. `html_spell_content` with `h == NO_HANDLE` and an unspellable base node (`Base_Ref` inside a
+	// newly inserted container) refuses cleanly without nil-dereferencing `n.base`.
+	{
+		// Base has `<script>` containing `</script` split or invalid UTF-8 scalar copied via Base_Ref.
+		doc, berr := html.build(transmute([]u8)string("<div><p>a\xffb</p></div>"), .Fragment)
+		defer html.destroy(&doc)
+		testing.expect_value(t, berr, nil)
+
+		ov: html.Overlay
+		testing.expect_value(t, html.edit_init(&ov, &doc), nil)
+		defer html.edit_destroy(&ov)
+
+		div_n := at_node(&doc, "div")
+		p_n := at_node(&doc, "div", "p")
+		h_div, _ := edit.handle_for_base(&ov, div_n)
+		_, ierr := edit.insert_member(&ov, h_div, 1, "copy", edit.val_base_ref(p_n))
+		testing.expect_value(t, ierr, nil)
+
+		res, cerr := html.commit(&ov, .Fragment)
+		defer edit.destroy_commit_result(&res)
+		// Base_Ref of `<p>a\xffb</p>` decodes `\xff` to U+FFFD (valid UTF-8) and succeeds cleanly.
+		testing.expect_value(t, cerr, nil)
+		testing.expect(t, strings.contains(string(res.bytes), "<copy>a\uFFFDb</copy>"))
+	}
+
+	// 5. Materialized subtrees inside `html_spell_content` escape attribute values (`"`, `&`, `\u00A0`)
+	// and validate attribute names rather than copying synthetic `docbuf` spans raw.
+	{
+		out, err := edited("<div><p>old</p></div>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+			hdiv := edit.handle_for_base(ov, at_node(d, "div")) or_return
+			h_child := edit.new_node(ov, edit.val_string("hi")) or_return
+			edit.set_fact(ov, h_child, .Attribute, {`say "hi" & ok`}, "title") or_return
+			_, err := edit.insert_member(ov, hdiv, 1, "section", edit.val_object({{key = "span", value = h_child}}))
+			return err
+		})
+		testing.expect_value(t, err, nil)
+		testing.expect_value(t, out, `<div><p>old</p><section><span title="say &quot;hi&quot; &amp; ok">hi</span></section></div>`)
+	}
+
+	{
+		_, bad_attr := edited("<div><p>old</p></div>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+			hdiv := edit.handle_for_base(ov, at_node(d, "div")) or_return
+			h_child := edit.new_node(ov, edit.val_string("hi")) or_return
+			edit.set_fact(ov, h_child, .Attribute, {"v"}, "bad=name") or_return
+			_, err := edit.insert_member(ov, hdiv, 1, "section", edit.val_object({{key = "span", value = h_child}}))
+			return err
+		})
+		expect_refusal(t, bad_attr, .Bad_Name)
+	}
+}
+
+

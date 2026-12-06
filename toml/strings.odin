@@ -16,7 +16,7 @@ import "stury:lib/core/tape"
 // TOML-private spelling bit (bit 14, shared with date kind bits on unquoted dated tokens): set only together with
 // `tape.SPELLING_QUOTED` on basic double-quoted strings whose span contains only printable ASCII `0x20..0x7E`
 // excluding `"` and `\`, so `toml.write` can memcpy `doc.src[lo-1:][:n+2]` verbatim.
-@(private)
+@(private = "file")
 SPELLING_CLEAN :: u16(1) << 14
 
 @(private)
@@ -44,21 +44,20 @@ style_of :: #force_inline proc "contextless" (spelling: u16) -> tape.Style {
 }
 
 // Whether `b` is a byte a string or comment may hold as it is: not a control character other than tab, and not DEL.
-@(private)
+@(private = "file")
 plain_byte :: #force_inline proc "contextless" (b: u8) -> bool {
 	return b >= 0x20 && b != 0x7f || b == '\t'
 }
 
 // Steps over the UTF-8 character at `i`, whose lead is at least 0x80. Returns the byte past it, or the fault.
-@(private)
+@(private = "file")
 utf8_step :: #force_inline proc "contextless" (src: []u8, i: int) -> (next: int, v: Verdict) {
 	base := raw_data(src)
-	q, kind := spell.utf8_char(base[i:], base[len(src):])
-	#partial switch kind {
-	case .None:
-		return int(uintptr(q) - uintptr(base)), 0
-	case .Truncated:
-		return len(src), bad(len(src), .Truncated, .Cut_Utf8)
+	q, step := kernel.utf8_step(base[i:], base[len(src):])
+	switch step {
+	case .Ok:        return intrinsics.ptr_sub(q, base), 0
+	case .Truncated: return len(src), bad(len(src), .Truncated, .Cut_Utf8)
+	case .Ill:       return i, bad(i, .Bad_Char, .Invalid_Utf8)
 	}
 	return i, bad(i, .Bad_Char, .Invalid_Utf8)
 }
@@ -109,7 +108,7 @@ hex_run :: #force_inline proc "contextless" (src: []u8, i, count: int) -> (r: u3
 }
 
 // Judges the escape whose backslash is at `i` in a basic string. Returns the byte past it.
-@(private)
+@(private = "file")
 scan_escape :: proc "contextless" (src: []u8, i: int, v11: bool) -> (next: int, v: Verdict) #no_bounds_check {
 	if i + 1 >= len(src) {
 		return len(src), bad(len(src), .Truncated, .Open_String)
@@ -160,7 +159,7 @@ when !kernel.NO_SIMD {
 // Advances `k` over printable ASCII bytes (`0x20..0x7E` excluding `quote`, and `\` when `quote == '"'`) using
 // 64-byte SIMD bulk chunks (4x16 B ORed) followed by 16-byte SIMD and tail scalar checks.
 // Returns the index of the first stop byte (or `len(src)`).
-@(private)
+@(private = "file")
 plain_run :: #force_inline proc "contextless" (src: []u8, k0: int, $quote: u8) -> int #no_bounds_check {
 	n := len(src)
 	p := raw_data(src)
@@ -256,7 +255,7 @@ scan_string :: proc "contextless" (src: []u8, i: int, v11: bool, $LITERAL: bool)
 // Judges the byte at `k` of a string on one line, which is no closing quote and which a run of plain bytes stopped at,
 // or a text's last bytes. Returns the byte past it, and whether it began an escape, which a literal string reads as a
 // plain byte.
-@(private)
+@(private = "file")
 string_step :: #force_no_inline proc "contextless" (src: []u8, k: int, v11: bool, $LITERAL: bool) -> (next: int, escaped: bool, v: Verdict) #no_bounds_check {
 	b := src[k]
 	switch {
@@ -275,7 +274,7 @@ string_step :: #force_no_inline proc "contextless" (src: []u8, k: int, v11: bool
 }
 
 // The length of the run of byte `q` at `i`.
-@(private)
+@(private = "file")
 quote_run :: #force_inline proc "contextless" (src: []u8, i: int, q: u8) -> int #no_bounds_check {
 	k := i
 	for k < len(src) && src[k] == q {
@@ -285,7 +284,7 @@ quote_run :: #force_inline proc "contextless" (src: []u8, i: int, q: u8) -> int 
 }
 
 // Judges the line end at `i`, LF or CR LF. Returns the byte past it, or the fault for a CR no LF follows.
-@(private)
+@(private = "file")
 line_end :: #force_inline proc "contextless" (src: []u8, i: int) -> (next: int, v: Verdict) #no_bounds_check {
 	if src[i] == '\r' {
 		if i + 1 < len(src) && src[i + 1] == '\n' {
@@ -458,7 +457,7 @@ decode_room :: proc "contextless" (src: []u8, t: tape.Node, _: ^tape.Format_Ext)
 }
 
 // The read position in the text a string or key token reads as, for `text_byte`.
-@(private)
+@(private = "file")
 Text_Reader :: struct {
 	src:    []u8,
 	p, end: int,
@@ -467,13 +466,13 @@ Text_Reader :: struct {
 	at, n:  int,
 }
 
-@(private)
+@(private = "file")
 text_reader :: #force_inline proc "contextless" (src: []u8, t: tape.Token) -> Text_Reader {
 	return {src = src, p = int(t.lo), end = int(t.lo) + int(t.n), decode = t.spelling & tape.SPELLING_DECODE != 0}
 }
 
 // The next byte of the text `r` reads, false at its end.
-@(private)
+@(private = "file")
 text_byte :: proc "contextless" (r: ^Text_Reader) -> (b: u8, more: bool) {
 	for {
 		if r.at < r.n {

@@ -29,7 +29,7 @@ Foster_Hold :: struct {
 	prev:        bool,
 }
 
-@(private)
+@(private = "file")
 Late_Target :: struct {
 	ns_fact:       tape.Fact,
 	tree_node:     u32,

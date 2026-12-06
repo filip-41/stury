@@ -39,7 +39,7 @@ datetime_starts :: #force_inline proc "contextless" (src: []u8, i: int) -> bool 
 }
 
 // Judges `hh:mm` at `i`. Returns `i + 5`, `hour*60 + minute`, or the fault.
-@(private)
+@(private = "file")
 scan_hhmm :: proc "contextless" (src: []u8, i: int) -> (end: int, mins: int, v: Verdict) #no_bounds_check {
 	hour, ok := digits(src, i, 2)
 	if !ok || hour > 23 {
@@ -56,7 +56,7 @@ scan_hhmm :: proc "contextless" (src: []u8, i: int) -> (end: int, mins: int, v: 
 }
 
 // Judges the time at `i`. Seconds are optional from TOML 1.1 on. Returns the byte past it, `hour*60 + minute`, and whether `second == 60`.
-@(private)
+@(private = "file")
 scan_time :: proc "contextless" (src: []u8, i: int, v11: bool) -> (end: int, mins: int, leap: bool, v: Verdict) #no_bounds_check {
 	k: int
 	if k, mins, v = scan_hhmm(src, i); v != 0 {
@@ -85,7 +85,7 @@ scan_time :: proc "contextless" (src: []u8, i: int, v11: bool) -> (end: int, min
 }
 
 // Judges the offset at `i`, `Z` or a sign and `hh:mm`. Returns the byte past it and the signed offset in minutes.
-@(private)
+@(private = "file")
 scan_offset :: proc "contextless" (src: []u8, i: int) -> (end: int, offset: int, v: Verdict) #no_bounds_check {
 	if src[i] == 'Z' || src[i] == 'z' {
 		return i + 1, 0, 0

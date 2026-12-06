@@ -13,7 +13,6 @@ import ops_write "stury:lib/ops/write"
 
 Overlay :: edit.Overlay
 Handle :: edit.Handle
-Edit_Value :: edit.Edit_Value
 Edit_Options :: edit.Options
 Edit_Error :: edit.Error
 Commit_Result :: edit.Commit_Result

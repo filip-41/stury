@@ -28,7 +28,7 @@ number_value :: #force_inline proc "contextless" (src: []u8, t: tape.Node) -> sp
 }
 
 // The value of an integer past 19 digits or below `i64`'s minimum.
-@(private, cold)
+@(private = "file", cold)
 number_long :: #force_no_inline proc "contextless" (src: []u8, lo, hi: u64) -> spell.Number {
 	num, _ := spell.number_strict(src, lo, hi)
 	return num
@@ -61,7 +61,7 @@ text_decoded :: #force_inline proc "contextless" (src: []u8, t: tape.Node, buf: 
 }
 
 // Decodes the text of a `SPELLING_LAX` string node, reading each maximal subpart of an ill-formed sequence as U+FFFD.
-@(private, cold)
+@(private = "file", cold)
 text_lax :: #force_no_inline proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -> (s: string, ok: bool) {
 	if decode_room(src, t, nil) > len(buf) {
 		return "", false
@@ -131,7 +131,7 @@ decode_escape :: #force_inline proc "contextless" (base: [^]u8, p, end: u64, out
 // Caller guarantees `len(buf) >= int(t.n)` and `t.lo + u64(t.n) <= u64(len(src))`.
 // Every JSON escape writes no more bytes than it reads, so `w <= int(p - t.lo)` and whenever
 // `p + 16 <= end` at least 16 bytes remain at `out[w:]`.
-@(private)
+@(private = "file")
 decode_vec16 :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -> (string, bool) #no_bounds_check {
 	base := raw_data(src)
 	out := raw_data(buf)
@@ -183,7 +183,7 @@ decode_vec16 :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -> (stri
 
 // Decodes the text of a long string node into `buf` 64 bytes at a time. A block with no escape is stored whole. A
 // block with escapes copies the run before each escape and decodes the escape, loading the block once.
-@(private)
+@(private = "file")
 decode_blocks :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -> (string, bool) #no_bounds_check {
 	base := raw_data(src)
 	out := raw_data(buf)
@@ -295,7 +295,7 @@ decode_lone_surrogate :: #force_no_inline proc "contextless" (out: [^]u8, w: int
 }
 
 // Copies `n` bytes from `src[p:]` to `dst[w:]`, 16 bytes per store while they fit.
-@(private)
+@(private = "file")
 copy_run :: #force_inline proc "contextless" (dst: []u8, w: int, src: [^]u8, p, n: int) #no_bounds_check {
 	i := 0
 	for i + 16 <= n {
@@ -306,7 +306,7 @@ copy_run :: #force_inline proc "contextless" (dst: []u8, w: int, src: [^]u8, p, 
 }
 
 // Copies `n` bytes, fewer than 16, from `src[p:]` to `dst[w:]` with two overlapping stores where `n` is at least 2.
-@(private)
+@(private = "file")
 copy_short :: #force_inline proc "contextless" (dst: []u8, w: int, src: [^]u8, p, n: int) #no_bounds_check {
 	switch {
 	case n >= 8:
@@ -321,124 +321,6 @@ copy_short :: #force_inline proc "contextless" (dst: []u8, w: int, src: [^]u8, p
 	case n == 1:
 		dst[w] = src[p]
 	}
-}
-
-// The value of a JSON5 number outside JSON's grammar: a loose decimal, hex, `Infinity` or `NaN`.
-@(private, cold)
-number5_value :: #force_no_inline proc "contextless" (src: []u8, lo, hi: u64, spelling: u16) -> spell.Number #no_bounds_check {
-	k := Number_Spelling(spelling & tape.NUMBER_KIND)
-	neg := src[lo] == '-'
-	p := lo + u64(src[lo] == '-' || src[lo] == '+')
-	#partial switch k {
-	case .Infinity:
-		return {0x7ff0_0000_0000_0000 | u64(neg) << 63, .Float}
-	case .Nan:
-		// A quiet NaN with the sign it is written with.
-		return {0x7ff8_0000_0000_0000 | u64(neg) << 63, .Float}
-	case .Hex:
-		return number_hex(src[p + 2:hi], neg)
-	}
-	num, _ := spell.number_loose(src, lo, hi)
-	return num
-}
-
-// The value of the hex digits `digits`, negated when `neg`: an integer while one holds it, else the correctly rounded
-// binary64, `Wide` past its range.
-// Caller guarantees every byte of `digits` is an ASCII hex digit (`0-9`, `a-f`, `A-F`), so `spell.HEX_NIBBLE[b] < 16`.
-@(private = "file", require_results)
-number_hex :: proc "contextless" (digits: []u8, neg: bool) -> spell.Number #no_bounds_check {
-	i := 0
-	for i < len(digits) && digits[i] == '0' {
-		i += 1
-	}
-	mant: u64
-	n := 0
-	for ; i < len(digits) && n < 16; i += 1 {
-		mant = mant << 4 | u64(spell.HEX_NIBBLE[digits[i]])
-		n += 1
-	}
-	if i == len(digits) {
-		if !neg {
-			return {mant, .Int if mant <= u64(max(i64)) else .Uint}
-		}
-		if mant <= u64(1) << 63 {
-			return {u64(0) - mant, .Int}
-		}
-	}
-	// The digits past the first sixteen scale the value and only break a tie in its rounding. Past 240 of them the
-	// value is at least `2^1024`.
-	rest := len(digits) - i
-	if rest > 240 {
-		return {0, .Wide}
-	}
-	sticky := false
-	for ; i < len(digits); i += 1 {
-		sticky ||= digits[i] != '0'
-	}
-	lz := intrinsics.count_leading_zeros(mant)
-	mant <<= lz
-	top, low := mant >> 11, mant & 0x7FF
-	if low > 0x400 || low == 0x400 && (sticky || top & 1 != 0) {
-		top += 1
-	}
-	exp := 63 + 4 * rest - int(lz)
-	if top == 1 << 53 {
-		exp += 1
-	}
-	if exp > 1023 {
-		return {0, .Wide}
-	}
-	return {u64(neg) << 63 | u64(exp + 1023) << 52 | (top & ((1 << 52) - 1)), .Float}
-}
-
-// Decodes the JSON5 text `src[p:end]` into `dst` from `dst[0]` and returns the end offset in `dst`.
-@(private, cold)
-decode5 :: #force_no_inline proc "contextless" (dst: []u8, src: []u8, p, end: u64) -> int {
-	return decode_bytes(dst, 0, src, p, end, true, false)
-}
-
-// `decode_escape` for JSON5. It adds `\v`, `\0`, `\x` with two hex digits, a backslash before a line end (which
-// spells nothing), and a backslash before any other character (which spells that character).
-@(private)
-decode5_escape :: proc "contextless" (base: [^]u8, p, end: u64, out: [^]u8, w: int) -> (int, u64) #no_bounds_check {
-	if p + 1 >= end {
-		out[w] = '\\'
-		return w + 1, p + 1
-	}
-	e := base[p + 1]
-	switch {
-	case spell.ESCAPED[e] != 0:
-		out[w] = spell.ESCAPED[e]
-		return w + 1, p + 2
-	case e == 'u':
-		return decode_unicode_into(base, p, end, out, w)
-	case e == 'x' && p + 4 <= end:
-		unit := u32(spell.HEX_NIBBLE[base[p + 2]]) << 4 | u32(spell.HEX_NIBBLE[base[p + 3]])
-		if unit < 0x80 {
-			out[w] = u8(unit)
-			return w + 1, p + 4
-		}
-		out[w], out[w + 1] = 0xC0 | u8(unit >> 6), 0x80 | u8(unit & 0x3F)
-		return w + 2, p + 4
-	case e == 'v':
-		out[w] = 0x0B
-		return w + 1, p + 2
-	case e == '0':
-		out[w] = 0
-		return w + 1, p + 2
-	case e == '\n':
-		return w, p + 2
-	case e == '\r':
-		return w, p + 3 if p + 2 < end && base[p + 2] == '\n' else p + 2
-	case e == 0xE2 && p + 3 < end && base[p + 2] == 0x80 && base[p + 3] | 1 == 0xA9:
-		return w, p + 4
-	}
-	// The escaped character itself. A character past ASCII is read from its lead on, as a lax read judges it whole.
-	if e >= 0x80 {
-		return w, p + 1
-	}
-	out[w] = e
-	return w + 1, p + 2
 }
 
 // Length of the unescaped plain prefix starting at `k.p` (requires `k.at == k.n`).
@@ -548,7 +430,7 @@ key_hash_decoded :: #force_no_inline proc "contextless" (src: []u8, t: tape.Toke
 }
 
 // The read position in the bytes a key token reads as, for `key_byte`.
-@(private)
+@(private = "file")
 Key_Reader :: struct {
 	base:   [^]u8,
 	p, end: u64,
@@ -559,13 +441,13 @@ Key_Reader :: struct {
 	at, n:  int,
 }
 
-@(private)
+@(private = "file")
 key_reader :: #force_inline proc "contextless" (src: []u8, t: tape.Token) -> Key_Reader {
 	return {base = raw_data(src), p = t.lo, end = t.lo + u64(t.n), json5 = t.spelling & SPELLING_JSON5 != 0, decode = t.spelling & tape.SPELLING_DECODE != 0, lax = t.spelling & tape.SPELLING_LAX != 0}
 }
 
 // The next byte key `k` reads as, false past its end. A JSON5 line continuation reads as no byte.
-@(private)
+@(private = "file")
 key_byte :: proc "contextless" (k: ^Key_Reader) -> (u8, bool) #no_bounds_check {
 	for k.at == k.n {
 		if k.p >= k.end {

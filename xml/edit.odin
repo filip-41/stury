@@ -12,8 +12,6 @@ import ops_write "stury:lib/ops/write"
 // XML 1.0 nonchar validation, iterative child + attribute spelling) and `walk_fragment` incremental splicing.
 
 Overlay :: edit.Overlay
-Handle :: edit.Handle
-Edit_Value :: edit.Edit_Value
 Edit_Options :: edit.Options
 Edit_Error :: edit.Error
 Commit_Result :: edit.Commit_Result
@@ -65,7 +63,7 @@ commit_document :: proc(
 // Walks ONLY `src[range.lo:range.hi]` (element content) inside a minimal `<_>...</_>` wrapper, rebases
 // all node/fact/count offsets cleanly via `shift_fragment_tape`, and preserves the enclosing element's `Node.lo`
 // when replacing an `.Object` container's children!
-@(private)
+@(private = "file")
 walk_fragment :: proc(
 	src: []u8,
 	range: edit.Byte_Range,
@@ -214,7 +212,7 @@ xml_comment_valid_cb :: proc(body: string, _: bool) -> bool {
 // Reuses `xml.write` via `edit.materialize_subtree` wrapped in `<_>...</_>` (stripping outer wrapper tags) —
 // automatically handles `\r -> &#13;`, nonchar validation, iterative child elements, attributes, `#text`, and arrays!
 @(private = "file")
-xml_spell_content :: proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tape.Node_Index, out: ^[dynamic]u8) -> edit.Error {
+xml_spell_content :: proc(data: rawptr, ov: ^Overlay, h: edit.Handle, base_node: tape.Node_Index, out: ^[dynamic]u8) -> edit.Error {
 	_ = data
 	if h == edit.NO_HANDLE && base_node == tape.NO_NODE {
 		return nil
@@ -230,14 +228,15 @@ xml_spell_content :: proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tape
 	} else if u64(base_node) < u64(len(ov.base.nodes)) && ov.base.nodes[base_node].kind == .Null {
 		return nil
 	}
+	alloc := out.allocator if out.allocator.procedure != nil else ov.allocator
 	tmp_doc := edit.materialize_subtree(ov, h, base_node, {
 		wrap_key      = "_",
 		flags         = {.Attributes, .Skip_Root_Attributes},
 		target_format = as(.Xml),
-	}, ov.allocator) or_return
+	}, alloc) or_return
 	defer tape.destroy_document(&tmp_doc)
 
-	// Validate element names inside `tmp_doc` (because `xml.write` skips `is_name` when `doc.format == &FORMATS[.Xml]`).
+	// Validate element and attribute names inside `tmp_doc` (allows full XML 1.0 Names including QNames with `:`).
 	for nd in tmp_doc.nodes {
 		if nd.role == .Key {
 			kname := tape.span_bytes(&tmp_doc, nd.lo, nd.n)
@@ -246,12 +245,20 @@ xml_spell_content :: proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tape
 			}
 		}
 	}
+	for f in tmp_doc.facts {
+		if f.kind == .Attribute {
+			kt, _ := tape.attribute(&tmp_doc, f)
+			if !xml_is_name_bytes(tape.span_bytes(&tmp_doc, kt.lo, kt.n)) {
+				return edit.refuse(.Bad_Name, "invalid XML attribute name")
+			}
+		}
+	}
 
-	encoded, _, werr := write(&tmp_doc, .Xml, {}, ov.allocator)
+	encoded, _, werr := write_materialized(&tmp_doc, alloc)
 	if werr != nil {
 		return edit.convert_write_error(werr, ops_write.Refused, "value cannot be spelled in XML", "XML write failed")
 	}
-	defer delete(encoded, ov.allocator)
+	defer delete(encoded, alloc)
 
 	// `xml.write` emits `<_ .../>` (empty) or `<_ ...>CONTENT</_>`. Strip the synthetic outer `<_>` / `</_>` wrapper.
 	if len(encoded) >= 4 && encoded[0] == '<' && encoded[1] == '_' && !(encoded[len(encoded) - 2] == '/' && encoded[len(encoded) - 1] == '>') {

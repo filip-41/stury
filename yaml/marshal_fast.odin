@@ -1,19 +1,16 @@
 package yaml
 
 import "base:intrinsics"
-import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
 // Shared direct-buffer YAML emitter state and scalar/container/indentation helpers used by `yaml/marshal.odin`
 // and `yaml/model.odin`.
 
-@(private)
-YAML_LEAF_ROOM :: 64
-@(private)
+@(private = "file")
 YAML_INLINE_STR_MAX :: 192
 @(private)
 YAML_FAST_KEY_MAX :: 253
-@(private)
+@(private = "file")
 YAML_LINE_MAX :: 512
 @(private)
 YAML_FLOW_SLOP :: 512
@@ -33,17 +30,17 @@ YAML_INF_TEXT :: u32le('.') | u32le('i') << 8 | u32le('n') << 16 | u32le('f') <<
 @(private)
 YAML_NINF_TEXT :: u64le('-') | u64le('.') << 8 | u64le('i') << 16 | u64le('n') << 24 | u64le('f') << 32
 
-@(private)
+@(private = "file")
 YAML_PENDING_NONE :: u8(0)
-@(private)
+@(private = "file")
 YAML_PENDING_KEY :: u8(1)
-@(private)
+@(private = "file")
 YAML_PENDING_DASH :: u8(2)
 
 @(private)
 Fast_Yaml :: struct {
 	using fast:   write.Fast_Out,
-	indents:      [tape.DEFAULT_DEPTH + 4]int,
+	indents:      [^]int,
 	step:         int,
 	val_ind:      int,
 	key_ind:      int,
@@ -59,8 +56,6 @@ Fast_Yaml :: struct {
 fast_yaml_init :: #force_inline proc "contextless" (fy: ^Fast_Yaml, opts: Write_Options) {
 	fy.step = int(opts.indent) if opts.indent > 0 else 2
 	fy.val_ind = fy.step
-	fy.indents[0] = 0
-	fy.indents[1] = 0
 	fy.json_dialect = write_dialect(opts) == .Json
 }
 
@@ -94,11 +89,11 @@ yaml_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string,
 	c0 := d[0]
 	lead_ok := (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || (c0 >= '0' && c0 <= '9') || c0 == '_' || c0 == '/'
 	if all_safe && lead_ok && d[n - 1] != ' ' {
-		if !reads_as_other(s) {
+		if !reads_as_other_fast(s) {
 			intrinsics.mem_copy_non_overlapping(p, d, n)
 			return n
 		}
-	} else if plain_fits(s, FLOW) && !reads_as_other(s) {
+	} else if plain_fits(s, FLOW) && !reads_as_other_fast(s) {
 		intrinsics.mem_copy_non_overlapping(p, d, n)
 		return n
 	}
@@ -207,7 +202,7 @@ fast_put_flow_key_lead :: #force_inline proc "contextless" (buf, p, limit: [^]u8
 	return buf, p[2:], limit
 }
 
-@(private)
+@(private = "file")
 fast_put_spaces :: #force_inline proc "contextless" (p: [^]u8, n: int) -> [^]u8 #no_bounds_check {
 	if n <= 0 {
 		return p
@@ -222,7 +217,7 @@ fast_put_spaces :: #force_inline proc "contextless" (p: [^]u8, n: int) -> [^]u8 
 	return p[n:]
 }
 
-@(private)
+@(private = "file")
 fast_put_block_prefix :: #force_inline proc(fy: ^Fast_Yaml, buf, p, limit: [^]u8, first: bool, ind, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 	buf, p, limit := buf, p, limit
 	if first {
@@ -302,7 +297,7 @@ fast_put_member_key :: #force_inline proc(
 	return fast_put_member_key_slow(fy, buf, p, limit, name, slop, PRETTY, ASCII)
 }
 
-@(private, cold)
+@(private = "file", cold)
 fast_put_member_key_slow :: #force_no_inline proc(
 	fy: ^Fast_Yaml, buf, p, limit: [^]u8, name: string, slop: int,
 	$PRETTY, $ASCII: bool,
@@ -439,7 +434,7 @@ fast_grow_block :: #force_no_inline proc(fy: ^Fast_Yaml, buf, p: [^]u8, need, sl
 	return nb, np, nl
 }
 
-@(private, cold)
+@(private = "file", cold)
 fast_put_spaces_long :: #force_no_inline proc(fy: ^Fast_Yaml, buf, p: [^]u8, n, slop: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
 	fy.out.cursor = int(intrinsics.ptr_sub(p, buf))
 	if !write.fast_ensure_heap(&fy.fast, n + slop + 16) {

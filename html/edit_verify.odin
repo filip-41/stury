@@ -519,15 +519,6 @@ same_key :: proc(x: ^tape.Document, ka: tape.Node_Index, y: ^tape.Document, kb: 
 }
 
 @(private = "file")
-same_scalar :: proc(x: ^tape.Document, ia: tape.Node_Index, y: ^tape.Document, ib: tape.Node_Index, sc: runtime.Allocator) -> bool {
-	buf_a, buf_b: [dynamic]u8
-	buf_a.allocator, buf_b.allocator = sc, sc
-	defer { delete(buf_a); delete(buf_b) }
-	ok, _ := same_scalar_buf(x, ia, y, ib, &buf_a, &buf_b)
-	return ok
-}
-
-@(private = "file")
 same_attributes :: proc "contextless" (x: ^tape.Document, a: tape.Node_Index, y: ^tape.Document, b: tape.Node_Index) -> bool {
 	return same_facts_range(x, a, y, b, 1, true)
 }
@@ -559,7 +550,7 @@ verify_edited_attributes :: proc(orig: ^tape.Document, a: tape.Node_Index, cn: ^
 		if f.kind != .Attribute { continue }
 		idx := -1
 		for it, i in expected {
-			if (strings.equal_fold(it.name, f.attr) if html_ns else it.name == f.attr) { idx = i; break }
+			if (ascii_fold_equal(it.name, f.attr) if html_ns else it.name == f.attr) { idx = i; break }
 		}
 		if f.deleted || len(f.values) == 0 {
 			if idx >= 0 { ordered_remove(&expected, idx) }
@@ -568,9 +559,12 @@ verify_edited_attributes :: proc(orig: ^tape.Document, a: tape.Node_Index, cn: ^
 		} else {
 			aname := f.attr
 			if html_ns {
-				lerr: runtime.Allocator_Error
-				aname, lerr = strings.to_lower(f.attr, sc)
+				buf, lerr := make([]u8, len(f.attr), sc)
 				if lerr != nil { return false }
+				for c, ci in transmute([]u8)f.attr {
+					buf[ci] = c | 0x20 if c - 'A' < 26 else c
+				}
+				aname = string(buf)
 			}
 			if _, aerr := append(&expected, Attr{aname, f.values[0]}); aerr != nil { return false }
 		}
@@ -578,60 +572,4 @@ verify_edited_attributes :: proc(orig: ^tape.Document, a: tape.Node_Index, cn: ^
 	if len(expected) != len(got) { return false }
 	for i in 0 ..< len(expected) { if expected[i] != got[i] { return false } }
 	return true
-}
-
-@(private = "file")
-scalar_sc :: proc(doc: ^tape.Document, at: tape.Node_Index, sc: runtime.Allocator) -> string {
-	if s, ok := scalar_temp(doc, at); ok { return s }
-	s, _, st := tape.decode_text(doc, at, nil, sc)
-	return s if st == .Ok else ""
-}
-
-@(private = "file")
-scalar_tok_sc :: proc(doc: ^tape.Document, tok: tape.Token, sc: runtime.Allocator) -> string {
-	s, _, st := tape.decode_text(doc, tok, nil, sc)
-	return s if st == .Ok else ""
-}
-
-@(private)
-collect_children_pairs :: proc(doc: ^tape.Document, c: tape.Node_Index, a: runtime.Allocator) -> (pairs: []Child_Pair, err: runtime.Allocator_Error) {
-	if c == tape.NO_NODE || int(c) >= len(doc.nodes) || doc.nodes[c].kind != .Object { return nil, nil }
-	out := make([dynamic]Child_Pair, 0, 8, a) or_return
-	for k, end := c + 1, tape.node_after(doc, c); k < end; {
-		v := tape.node_after(doc, k)
-		if _, aerr := append(&out, Child_Pair{k, v}); aerr != nil {
-			delete(out)
-			return nil, aerr
-		}
-		k = tape.node_after(doc, v)
-	}
-	return out[:], nil
-}
-
-@(private = "file")
-count_elem_children :: proc "contextless" (doc: ^tape.Document, v: tape.Node_Index) -> (cnt: int) {
-	if doc.nodes[v].kind != .Object { return 0 }
-	for k, end := v + 1, tape.node_after(doc, v); k < end; {
-		val := tape.node_after(doc, k)
-		if !tape.is_text_key(doc.nodes[k]) { cnt += 1 }
-		k = tape.node_after(doc, val)
-	}
-	return
-}
-
-@(private)
-key_name_temp :: proc(doc: ^tape.Document, k: tape.Node_Index, buf: []u8, a: runtime.Allocator) -> (string, bool) {
-	t := doc.nodes[k]
-	if fx := table_key_text(doc.src, t); len(fx) > 0 { return fx, false }
-	if !tape.text_decodes(t) && .Held not_in doc.flags { return string(doc.src[t.lo:][:t.n]), false }
-	if res, ok := tape.node_text(doc, k, buf); ok { return res, false }
-	return scalar_name_of(doc, k, a), true
-}
-
-@(private)
-scalar_name_of :: proc(doc: ^tape.Document, k: tape.Node_Index, a: runtime.Allocator) -> string {
-	s, owned, st := tape.decode_text(doc, k, nil, a)
-	out := strings.clone(s if st == .Ok else "div", a)
-	delete(owned, a)
-	return out
 }

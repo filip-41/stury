@@ -1,37 +1,28 @@
 package toml
 
-import "base:intrinsics"
 import "base:runtime"
 import "core:io"
-import "core:slice"
-import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
-// TOML's writer: a document whose root is an object, written as a table. A member that is an object is a table under a
-// header, an array of objects an array of tables, and any other value is written in line after its key, a table in
-// braces and an array in brackets, so a table's own keys come before its subtables whatever order the document holds.
-// Keys are bare where TOML allows it. A string is a basic string, a date-time its own text, a byte string a string of
-// its base64, and a number its text. TOML has no null, so that is refused, as is a number with no decimal text.
+// TOML's writer and token writer: a document whose root is an object, written as a table. A member that is an object
+// is a table under a header, an array of objects an array of tables, and any other value is written in line after its
+// key, a table in braces and an array in brackets, so a table's own keys come before its subtables whatever order the
+// document holds. Keys are bare where TOML allows it. A string is a basic string, a date-time its own text, a byte
+// string a string of its base64, and a number its text. TOML has no null, so that is refused, as is a number with no
+// decimal text.
 //
-// The facts it holds are written: the comments of a value as `#` lines before it, after it on its line and after the
-// last member of its table, date-time tags, and styles (quotes, integer radix, and container layout).
+// The register-hoisted fast emitter lives in `write_fast.odin`, inline/dotted value writing in `write_inline.odin`,
+// scalars/numbers/datetimes in `write_scalars.odin`, and string/key/comment spelling in `write_strings.odin`.
 
 Write_Options :: write.Options
 Write_Error :: write.Error
 Token_Kind :: write.Token_Kind
-Record_Framing :: write.Record_Framing
 Refused :: write.Refused
-Refusal :: write.Refusal
 
 // The kinds of fact a TOML target writes of any document.
-@(private)
-HELD :: tape.COMMENTS + {.Style, .Tag, .Tag_Number}
-
-// Guaranteed writable bytes ahead of `p` on the register-hoisted `write_tables_fast` path.
 @(private = "file")
-WRITE_SLOP :: 512
-#assert(WRITE_SLOP <= write.ROOM_MAX)
+HELD :: tape.COMMENTS + {.Style, .Tag, .Tag_Number}
 
 // Writes value `opts.node` of `doc`, a document of any format, as a text of `spec` in a buffer from `allocator` that
 // the caller owns. The value must be an object. Returns the kinds of the facts `doc` holds that the text does not: a
@@ -48,6 +39,50 @@ write :: proc(doc: ^tape.Document, spec := Spec.Toml_1_1, opts := Write_Options{
 // `Bad_Option{"sink"}`. On a refusal or a failed sink the sink may hold a prefix of the text.
 write_to :: proc(sink: io.Writer, doc: ^tape.Document, spec := Spec.Toml_1_1, opts := Write_Options{}, allocator := context.allocator) -> (dropped: tape.Facts, err: Write_Error) {
 	return write.to_sink(sink, doc, u8(spec), opts, allocator, write_out)
+}
+
+// The token writer: a caller writes a TOML text one token at a time. TOML writes a table's own keys before its tables,
+// so the tokens are held as a document, the whole text, and `write` lays it out at `writer_end`. A refusal of `token`
+// and of an unfinished text counts every token from 0, closes too. A refusal of `write` at the end names a node of the
+// document, which counts every token but a close.
+
+// A text being written token by token. It points into itself, so it is not copied once `writer_start` returns.
+Writer :: struct {
+	tw: write.Tape_Writer,
+}
+
+// Starts `w` to write a text of `spec` under `opts` into `sink`, or into a buffer from `allocator` when `sink` has no
+// procedure, which `writer_end` returns. `opts.node`, `opts.framing` and `opts.format` are `Bad_Option`, and so are
+// options `write` refuses.
+@(require_results)
+writer_start :: proc(w: ^Writer, spec := Spec.Toml_1_1, opts := Write_Options{}, sink := io.Writer{}, allocator := context.allocator) -> Write_Error {
+	write_check(u8(spec), opts) or_return
+	write.tape_writer_start(&w.tw, u8(spec), opts, sink, allocator, write_out) or_return
+	w.tw.tokens.allow_nonfinite = true
+	return nil
+}
+
+// Writes `kind` with its `text`: the decoded text of a `.Key` or `.String`, which must be UTF-8, and the text of a
+// `.Number`, which must be a JSON number or a non-finite float spelling (`"NaN"`, `"Inf"`, `"+Inf"`, `"-Inf"`,
+// `"Infinity"`, `"+Infinity"`, `"-Infinity"`). The other kinds take none. A token the sequence cannot take here is
+// `Refused{index, .Malformed}`, and a text with no spelling `Refused{index, .No_Spelling}`; neither is taken, and the
+// writer takes the next token.
+@(require_results)
+token :: proc(w: ^Writer, kind: Token_Kind, text := "") -> Write_Error {
+	return write.token_tape_take(&w.tw.tokens, kind, text)
+}
+
+// Ends the text and writes it. The bytes of a buffer writer are returned, which the caller owns and frees with its
+// allocator, and a sink writer returns none. A text that is no whole sequence is `Refused{index, .Malformed}`, and a
+// value with no TOML spelling is refused as `write` refuses it. `w` is not used again.
+@(require_results)
+writer_end :: proc(w: ^Writer) -> (text: []u8, err: Write_Error) {
+	return write.tape_writer_end(&w.tw)
+}
+
+// Aborts `w` and frees its buffers without writing text. `w` is not used again.
+writer_drop :: proc(w: ^Writer) {
+	write.tape_writer_drop(&w.tw)
 }
 
 // A member of a table or an element of an array, with under `sort_keys` the text of its key.
@@ -141,8 +176,8 @@ put_str :: #force_inline proc(t: ^Writing, s: string) {
 
 @(private)
 push_val :: #force_inline proc(t: ^Writing, dst: ^[dynamic]$T, v: T) -> bool {
-	if _, err := append(dst, v); err != nil {
-		t.w.err = err
+	if n, err := append(dst, v); err != nil || n == 0 {
+		t.w.err = err if err != nil else .Out_Of_Memory
 		return false
 	}
 	return true
@@ -150,8 +185,11 @@ push_val :: #force_inline proc(t: ^Writing, dst: ^[dynamic]$T, v: T) -> bool {
 
 @(private)
 push_slice :: #force_inline proc(t: ^Writing, dst: ^[dynamic]$T, b: []T) -> bool {
-	if _, err := append(dst, ..b); err != nil {
-		t.w.err = err
+	if len(b) == 0 {
+		return true
+	}
+	if n, err := append(dst, ..b); err != nil || n == 0 {
+		t.w.err = err if err != nil else .Out_Of_Memory
 		return false
 	}
 	return true
@@ -231,355 +269,11 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 	return dropped, t.w.err
 }
 
-@(private, rodata)
+@(private = "file", rodata)
 TABS := [255]u8{0 ..< 255 = ' '}
 
-@(private = "file")
-range_has_facts :: proc "contextless" (doc: ^tape.Document, lo, hi: tape.Node_Index) -> bool #no_bounds_check {
-	facts := doc.facts
-	l, r := 0, len(facts)
-	for l < r {
-		m := int(uint(l + r) >> 1)
-		if facts[m].node < lo {
-			l = m + 1
-		} else {
-			r = m
-		}
-	}
-	return l < len(facts) && facts[l].node < hi
-}
-
-@(private = "file")
-fast_buf_reload :: #force_inline proc "contextless" (out: ^write.Out, oom: [^]u8) -> (buf, p, limit: [^]u8) #no_bounds_check {
-	if intrinsics.expect(out.err != nil || out.buf == nil, false) {
-		return oom, oom, oom
-	}
-	return out.buf, out.buf[out.cursor:], out.buf[max(out.size - WRITE_SLOP, 0):]
-}
-
-@(private = "file")
-fast_buf_grow :: #force_no_inline proc(out: ^write.Out, oom, buf, p: [^]u8, need: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
-	if intrinsics.expect(out.err != nil, false) {
-		return oom, oom, oom
-	}
-	out.cursor = int(intrinsics.ptr_sub(p, buf))
-	q := write.room(out, need)
-	if intrinsics.expect(q == nil, false) {
-		return oom, oom, oom
-	}
-	return out.buf, q, out.buf[max(out.size - WRITE_SLOP, 0):]
-}
-
-@(private = "file")
-fast_buf_sync :: #force_inline proc "contextless" (out: ^write.Out, buf, p: [^]u8) {
-	if out.err == nil {
-		out.cursor = int(intrinsics.ptr_sub(p, buf))
-	}
-}
-
-@(private = "file")
-is_flat_obj :: proc "contextless" (doc: ^tape.Document, nodes: [^]tape.Node, at: tape.Node_Index) -> bool #no_bounds_check {
-	if nodes[at].spelling & tape.CONTAINER_PARTIAL != 0 {
-		return false
-	}
-	end := at + tape.Node_Index(nodes[at].n)
-	for k := at + 1; k < end; {
-		val := tape.node_after(doc, k)
-		if nodes[val].kind >= .Array {
-			return false
-		}
-		k = tape.node_after(doc, val)
-	}
-	return true
-}
-
-@(private = "file")
-is_flat_array :: proc "contextless" (doc: ^tape.Document, nodes: [^]tape.Node, at: tape.Node_Index, $ALLOW_FLAT_OBJ: bool) -> bool #no_bounds_check {
-	end := at + tape.Node_Index(nodes[at].n)
-	for e := at + 1; e < end; e = tape.node_after(doc, e) {
-		ek := nodes[e].kind
-		when ALLOW_FLAT_OBJ {
-			if ek >= .Array && (ek != .Object || !is_flat_obj(doc, nodes, e)) {
-				return false
-			}
-		} else {
-			if ek >= .Array {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-@(private = "file")
-put_key_fast :: #force_inline proc(t: ^Writing, out: ^write.Out, oom: [^]u8, nodes: [^]tape.Node, src: [^]u8, key: tape.Node_Index, buf0, p0, limit0: [^]u8) -> (buf, p, limit: [^]u8, ok: bool) #no_bounds_check {
-	buf, p, limit = buf0, p0, limit0
-	if uintptr(p) > uintptr(limit) {
-		buf, p, limit = fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
-		if out.err != nil {
-			return buf, p, limit, false
-		}
-	}
-	kn := &nodes[key]
-	if intrinsics.expect(kn.kind <= .Plain && kn.spelling & tape.SPELLING_QUOTED == 0 && kn.n <= 200, true) {
-		klen := int(kn.n)
-		intrinsics.mem_copy_non_overlapping(p, src[kn.lo:], klen)
-		p = p[klen:]
-		p[0], p[1], p[2] = ' ', '=', ' '
-		return buf, p[3:], limit, true
-	}
-	fast_buf_sync(out, buf, p)
-	if !spell_key(t, key) {
-		return buf, p, limit, false
-	}
-	write.put(out, t.key)
-	put_str(t, " = ")
-	buf, p, limit = fast_buf_reload(out, oom)
-	if uintptr(p) > uintptr(limit) {
-		buf, p, limit = fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
-	}
-	return buf, p, limit, out.err == nil && t.w.err == nil
-}
-
-@(private = "file")
-put_val_fast :: #force_inline proc(t: ^Writing, out: ^write.Out, oom: [^]u8, nodes: [^]tape.Node, src: [^]u8, val: tape.Node_Index, buf0, p0, limit0: [^]u8) -> (buf, p, limit: [^]u8, ok: bool) #no_bounds_check {
-	buf, p, limit = buf0, p0, limit0
-	if uintptr(p) > uintptr(limit) {
-		buf, p, limit = fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
-		if out.err != nil {
-			return buf, p, limit, false
-		}
-	}
-	vn := &nodes[val]
-	vkind := vn.kind
-	if vkind == .String && (vn.spelling & SPELLING_CLEAN_QUOTED) == SPELLING_CLEAN_QUOTED && vn.n <= 240 {
-		slen := int(vn.n) + 2
-		intrinsics.mem_copy_non_overlapping(p, src[vn.lo - 1:], slen)
-		return buf, p[slen:], limit, true
-	}
-	if vkind == .String && (vn.spelling & tape.TEXT_STYLE) == tape.STYLE_DATED && vn.n <= 64 {
-		if t.v11 || vn.n == 10 || (vn.n > 16 && src[vn.lo + 16] == ':') {
-			dlen := int(vn.n)
-			intrinsics.mem_copy_non_overlapping(p, src[vn.lo:], dlen)
-			return buf, p[dlen:], limit, true
-		}
-	}
-	if vkind == .Number && (vn.spelling & tape.NUMBER_KIND) == u16(Number_Spelling.Plain) && vn.n <= 64 {
-		nlen := int(vn.n)
-		intrinsics.mem_copy_non_overlapping(p, src[vn.lo:], nlen)
-		return buf, p[nlen:], limit, true
-	}
-	if vkind == .True {
-		p[0], p[1], p[2], p[3] = 't', 'r', 'u', 'e'
-		return buf, p[4:], limit, true
-	}
-	if vkind == .False {
-		p[0], p[1], p[2], p[3], p[4] = 'f', 'a', 'l', 's', 'e'
-		return buf, p[5:], limit, true
-	}
-	fast_buf_sync(out, buf, p)
-	if !put_scalar(t, val) {
-		return buf, p, limit, false
-	}
-	buf, p, limit = fast_buf_reload(out, oom)
-	if uintptr(p) > uintptr(limit) {
-		buf, p, limit = fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
-	}
-	return buf, p, limit, out.err == nil && t.w.err == nil
-}
-
-@(private = "file")
-put_flat_obj_fast :: #force_inline proc(t: ^Writing, out: ^write.Out, oom: [^]u8, doc: ^tape.Document, nodes: [^]tape.Node, src: [^]u8, at: tape.Node_Index, buf0, p0, limit0: [^]u8) -> (buf, p, limit: [^]u8, ok: bool) #no_bounds_check {
-	buf, p, limit = buf0, p0, limit0
-	if uintptr(p) > uintptr(limit) {
-		buf, p, limit = fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
-		if out.err != nil {
-			return buf, p, limit, false
-		}
-	}
-	p[0] = '{'
-	p = p[1:]
-	end := at + tape.Node_Index(nodes[at].n)
-	first := true
-	for k := at + 1; k < end; {
-		key := k
-		val := tape.node_after(doc, key)
-		k = tape.node_after(doc, val)
-		if !first {
-			p[0], p[1] = ',', ' '
-			p = p[2:]
-		}
-		first = false
-		buf, p, limit, ok = put_key_fast(t, out, oom, nodes, src, key, buf, p, limit)
-		if !ok {
-			return buf, p, limit, false
-		}
-		buf, p, limit, ok = put_val_fast(t, out, oom, nodes, src, val, buf, p, limit)
-		if !ok {
-			return buf, p, limit, false
-		}
-	}
-	p[0] = '}'
-	return buf, p[1:], limit, true
-}
-
-@(private = "file")
-put_flat_array_fast :: #force_inline proc(t: ^Writing, out: ^write.Out, oom: [^]u8, doc: ^tape.Document, nodes: [^]tape.Node, src: [^]u8, at: tape.Node_Index, buf0, p0, limit0: [^]u8, $ALLOW_FLAT_OBJ: bool) -> (buf, p, limit: [^]u8, ok: bool) #no_bounds_check {
-	buf, p, limit = buf0, p0, limit0
-	if uintptr(p) > uintptr(limit) {
-		buf, p, limit = fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
-		if out.err != nil {
-			return buf, p, limit, false
-		}
-	}
-	p[0] = '['
-	p = p[1:]
-	end := at + tape.Node_Index(nodes[at].n)
-	first := true
-	for e := at + 1; e < end; e = tape.node_after(doc, e) {
-		if !first {
-			p[0], p[1] = ',', ' '
-			p = p[2:]
-		}
-		first = false
-		when ALLOW_FLAT_OBJ {
-			if nodes[e].kind < .Array {
-				buf, p, limit, ok = put_val_fast(t, out, oom, nodes, src, e, buf, p, limit)
-			} else {
-				buf, p, limit, ok = put_flat_obj_fast(t, out, oom, doc, nodes, src, e, buf, p, limit)
-			}
-		} else {
-			buf, p, limit, ok = put_val_fast(t, out, oom, nodes, src, e, buf, p, limit)
-		}
-		if !ok {
-			return buf, p, limit, false
-		}
-	}
-	p[0] = ']'
-	return buf, p[1:], limit, true
-}
-
-@(private = "file")
-put_inline_container_fast :: #force_no_inline proc(t: ^Writing, out: ^write.Out, oom: [^]u8, doc: ^tape.Document, nodes: [^]tape.Node, src: [^]u8, key, val, max_fact: tape.Node_Index, buf0, p0, limit0: [^]u8, $COMMENTS: bool) -> (buf, p, limit: [^]u8, ok: bool) #no_bounds_check {
-	buf, p, limit = buf0, p0, limit0
-	vn := &nodes[val]
-	no_comments := true
-	when COMMENTS {
-		if val <= max_fact && range_has_facts(doc, val, val + tape.Node_Index(vn.n)) {
-			no_comments = false
-		}
-	} else {
-		_ = max_fact
-	}
-	if no_comments && vn.spelling & tape.CONTAINER_PARTIAL == 0 {
-		if vn.kind == .Object && (!t.styled || tape.style(doc, val) != .Dotted) && is_flat_obj(doc, nodes, val) {
-			buf, p, limit, ok = put_key_fast(t, out, oom, nodes, src, key, buf, p, limit)
-			if !ok {
-				return buf, p, limit, false
-			}
-			buf, p, limit, ok = put_flat_obj_fast(t, out, oom, doc, nodes, src, val, buf, p, limit)
-			if !ok {
-				return buf, p, limit, false
-			}
-			p[0] = '\n'
-			t.wrote = true
-			return buf, p[1:], limit, true
-		}
-		if vn.kind == .Array && is_flat_array(doc, nodes, val, true) {
-			buf, p, limit, ok = put_key_fast(t, out, oom, nodes, src, key, buf, p, limit)
-			if !ok {
-				return buf, p, limit, false
-			}
-			buf, p, limit, ok = put_flat_array_fast(t, out, oom, doc, nodes, src, val, buf, p, limit, true)
-			if !ok {
-				return buf, p, limit, false
-			}
-			p[0] = '\n'
-			t.wrote = true
-			return buf, p[1:], limit, true
-		}
-	}
-	fast_buf_sync(out, buf, p)
-	if !put_member(t, Member{key = key, value = val}, 0) {
-		return buf, p, limit, false
-	}
-	buf, p, limit = fast_buf_reload(out, oom)
-	return buf, p, limit, out.err == nil && t.w.err == nil
-}
-
-@(private = "file")
-put_table_fast :: proc(t: ^Writing, at: tape.Node_Index, stack: ^[dynamic]Table_Frame, out: ^write.Out, oom: [^]u8, doc: ^tape.Document, nodes: [^]tape.Node, src: [^]u8, max_fact: tape.Node_Index, buf0, p0, limit0: [^]u8, $COMMENTS: bool) -> (buf, p, limit: [^]u8, ok: bool) #no_bounds_check {
-	buf, p, limit = buf0, p0, limit0
-	path_to, first, via_to := len(t.path), len(t.pending), len(t.via)
-	at_n := &nodes[at]
-	if intrinsics.expect(at_n.kind != .Object || at_n.spelling & tape.CONTAINER_PARTIAL != 0, false) {
-		fast_buf_sync(out, buf, p)
-		ok = put_table(t, at, stack, 0)
-		buf, p, limit = fast_buf_reload(out, oom)
-		return buf, p, limit, ok
-	}
-	end := at + tape.Node_Index(at_n.n)
-	for k := at + 1; k < end; {
-		key := k
-		val := tape.node_after(doc, key)
-		k = tape.node_after(doc, val)
-		if intrinsics.expect(nodes[val].kind < .Array, true) {
-			when COMMENTS {
-				if intrinsics.expect(val <= max_fact && len(tape.facts_of(doc, val)) > 0, false) {
-					fast_buf_sync(out, buf, p)
-					if !put_member(t, Member{key = key, value = val}, 0) {
-						return buf, p, limit, false
-					}
-					buf, p, limit = fast_buf_reload(out, oom)
-					continue
-				}
-			}
-			buf, p, limit, ok = put_key_fast(t, out, oom, nodes, src, key, buf, p, limit)
-			if !ok {
-				return buf, p, limit, false
-			}
-			buf, p, limit, ok = put_val_fast(t, out, oom, nodes, src, val, buf, p, limit)
-			if !ok {
-				return buf, p, limit, false
-			}
-			p[0] = '\n'
-			p = p[1:]
-			t.wrote = true
-			continue
-		}
-		// Container value: inline array/table, dotted table, or deferred section/AoT.
-		deferred, listed := defer_table(t, Member{key = key, value = val})
-		if !listed {
-			fast_buf_sync(out, buf, p)
-			return buf, p, limit, false
-		}
-		if deferred {
-			continue
-		}
-		buf, p, limit, ok = put_inline_container_fast(t, out, oom, doc, nodes, src, key, val, max_fact, buf, p, limit, COMMENTS)
-		if !ok {
-			return buf, p, limit, false
-		}
-	}
-	when COMMENTS {
-		if at != t.root && intrinsics.expect(at <= max_fact && len(tape.facts_of(doc, at)) > 0, false) {
-			fast_buf_sync(out, buf, p)
-			put_comments(t, at, .Comment_Foot, 0)
-			buf, p, limit = fast_buf_reload(out, oom)
-		}
-	}
-	if len(t.pending) == first {
-		return buf, p, limit, true
-	}
-	if !push_val(t, stack, Table_Frame{lo = first, cursor = first, end = len(t.pending), path_to = path_to, via_to = via_to}) {
-		fast_buf_sync(out, buf, p)
-		return buf, p, limit, false
-	}
-	return buf, p, limit, true
-}
-
 // Pops completed frames and advances to the next pending table, updating `t.path` and checking `implicit_skip`.
-@(private = "file")
+@(private)
 next_pending_table :: #force_inline proc(t: ^Writing, stack: ^[dynamic]Table_Frame) -> (elem_node, arr_node: tape.Node_Index, level: int, is_elem, implicit_skip, has_next, ok: bool) {
 	for len(stack) > 0 {
 		f := &stack[len(stack) - 1]
@@ -628,7 +322,7 @@ next_pending_table :: #force_inline proc(t: ^Writing, stack: ^[dynamic]Table_Fra
 	return 0, tape.NO_NODE, 0, false, false, false, true
 }
 
-@(private = "file")
+@(private)
 put_table_header :: proc(t: ^Writing, elem_node, arr_node: tape.Node_Index, level: int, is_elem: bool) {
 	if t.wrote {
 		write.put_byte(t.out, '\n')
@@ -645,105 +339,8 @@ put_table_header :: proc(t: ^Writing, elem_node, arr_node: tape.Node_Index, leve
 	write.put_byte(t.out, '\n')
 }
 
-// Register-hoisted `(buf, p, limit)` emitter for native un-held TOML documents with no indent, no key sorting, and no
-// explicit `.Tag` facts. Handles plain scalar lines, flat inline containers, and AoT headers via direct memory copies,
-// delegating commented nodes, complex scalars, and nested inline/dotted containers to the general helpers.
-@(private = "file")
-write_tables_fast :: proc(t: ^Writing, root: tape.Node_Index, allocator: runtime.Allocator, $COMMENTS: bool) #no_bounds_check {
-	oom_buf: [WRITE_SLOP]u8 = ---
-	oom_ptr := &oom_buf[0]
-	out := t.out
-	doc := t.w.doc
-	nodes := t.w.nodes
-	src := raw_data(doc.src)
-	max_fact_node: tape.Node_Index
-	when COMMENTS {
-		if len(doc.facts) > 0 {
-			max_fact_node = doc.facts[len(doc.facts) - 1].node
-		}
-	}
-
-	stack: [dynamic]Table_Frame
-	stack.allocator = allocator
-	defer delete(stack)
-
-	when COMMENTS {
-		if put_comments(t, root, .Comment, 0) {
-			write.put_byte(out, '\n')
-		}
-	}
-	buf, p, limit := fast_buf_reload(out, oom_ptr)
-	ok: bool
-	buf, p, limit, ok = put_table_fast(t, root, &stack, out, oom_ptr, doc, nodes, src, max_fact_node, buf, p, limit, COMMENTS)
-	if !ok {
-		return
-	}
-	for t.w.err == nil && out.err == nil {
-		elem_node, arr_node, _, is_elem, implicit_skip, has_next, pok := next_pending_table(t, &stack)
-		if !pok {
-			fast_buf_sync(out, buf, p)
-			return
-		}
-		if !has_next {
-			break
-		}
-		if !implicit_skip {
-			header_commented := false
-			when COMMENTS {
-				if (arr_node != tape.NO_NODE && arr_node <= max_fact_node && len(tape.facts_of(doc, arr_node)) > 0) || (elem_node <= max_fact_node && len(tape.facts_of(doc, elem_node)) > 0) {
-					header_commented = true
-				}
-			}
-			if !header_commented && len(t.path) <= 240 {
-				if uintptr(p) > uintptr(limit) {
-					buf, p, limit = fast_buf_grow(out, oom_ptr, buf, p, WRITE_SLOP)
-					if out.err != nil {
-						return
-					}
-				}
-				if t.wrote {
-					p[0] = '\n'
-					p = p[1:]
-				}
-				p[0] = '['
-				p = p[1:]
-				if is_elem {
-					p[0] = '['
-					p = p[1:]
-				}
-				plen := len(t.path)
-				intrinsics.mem_copy_non_overlapping(p, raw_data(t.path), plen)
-				p = p[plen:]
-				p[0] = ']'
-				p = p[1:]
-				if is_elem {
-					p[0] = ']'
-					p = p[1:]
-				}
-				p[0] = '\n'
-				p = p[1:]
-			} else {
-				fast_buf_sync(out, buf, p)
-				put_table_header(t, elem_node, arr_node, 0, is_elem)
-				buf, p, limit = fast_buf_reload(out, oom_ptr)
-			}
-			t.wrote = true
-		}
-		buf, p, limit, ok = put_table_fast(t, elem_node, &stack, out, oom_ptr, doc, nodes, src, max_fact_node, buf, p, limit, COMMENTS)
-		if !ok {
-			return
-		}
-	}
-	fast_buf_sync(out, buf, p)
-	when COMMENTS {
-		if t.w.err == nil && out.err == nil {
-			put_comments(t, root, .Comment_Foot, 0)
-		}
-	}
-}
-
 // Writes the table at `root`, then each table below it in turn, on a stack of frames and a list of the tables left.
-@(private)
+@(private = "file")
 write_tables :: proc(t: ^Writing, root: tape.Node_Index, allocator: runtime.Allocator) {
 	stack: [dynamic]Table_Frame
 	stack.allocator = allocator
@@ -770,30 +367,6 @@ write_tables :: proc(t: ^Writing, root: tape.Node_Index, allocator: runtime.Allo
 			return
 		}
 	}
-}
-
-// Opens the children of container `at` as written (`.Group`), refusing partial containers.
-@(private = "file")
-open_children :: proc(t: ^Writing, at: tape.Node_Index) -> (c: tape.Children, ok: bool) {
-	if t.w.nodes[at].kind >= .Array && t.w.nodes[at].spelling & tape.CONTAINER_PARTIAL != 0 {
-		t.w.err = write.Refused{at, .Partial}
-		return {}, false
-	}
-	p: tape.Presence
-	aerr: runtime.Allocator_Error
-	c, p, aerr = tape.children(t.reader, at, t.w.allocator, .Group)
-	if aerr != nil {
-		t.w.err = aerr
-		return {}, false
-	}
-	if p != .Found {
-		tape.destroy_children(&c)
-		if p == .Not_Loaded {
-			t.w.err = write.Refused{at, .Partial}
-		}
-		return {}, false
-	}
-	return c, true
 }
 
 // Writes the members of the table at `at` that are written in line, at indent `level`, and lists those that are
@@ -833,7 +406,7 @@ put_table :: proc(t: ^Writing, at: tape.Node_Index, stack: ^[dynamic]Table_Frame
 }
 
 // Writes member `m` of a table in line, or lists it as a table still to be written under a header.
-@(private)
+@(private = "file")
 put_table_member :: #force_inline proc(t: ^Writing, m: Member, level: int) -> bool {
 	deferred, listed := defer_table(t, m)
 	return listed && (deferred || put_member(t, m, level))
@@ -891,365 +464,4 @@ defer_table :: proc(t: ^Writing, m: Member) -> (deferred, ok: bool) #no_bounds_c
 		return false, true
 	}
 	return true, true
-}
-
-// Writes member `m` of a table as a line at indent `level`: its comments, its key, its value in line, or for a table of
-// dotted keys each of its members iteratively on a heap stack so deep dotted keys never recurse on the call stack.
-@(private)
-put_member :: proc(t: ^Writing, m: Member, level: int) -> bool {
-	if is_dotted(t, m.value) {
-		return put_dotted_member(t, m, level)
-	}
-	put_comments(t, m.value, .Comment, level)
-	put_indent(t, level)
-	if len(t.dots) > 0 {
-		write.put(t.out, t.dots[:])
-	}
-	if !spell_key(t, m.key) {
-		return false
-	}
-	write.put(t.out, t.key)
-	put_str(t, " = ")
-	// A scalar opens no container, so it takes no walk of its own.
-	if !(put_scalar(t, m.value) if t.w.nodes[m.value].kind < .Array else put_inline(t, m.value, level)) {
-		return false
-	}
-	put_tail(t, m.value)
-	write.put_byte(t.out, '\n')
-	t.wrote = true
-	return true
-}
-
-// Writes a dotted-key table member `m` iteratively on a heap stack so deep dotted keys never recurse on the call stack.
-@(private)
-put_dotted_member :: proc(t: ^Writing, m: Member, level: int) -> bool {
-	dstack: [dynamic]Dotted_Frame
-	dstack.allocator = t.w.allocator
-	dots_base, members_base := len(t.dots), len(t.members)
-	defer {
-		delete(dstack)
-		release(t, members_base)
-		resize(&t.dots, dots_base)
-	}
-	cur := m
-	for {
-		if !spell_key(t, cur.key) {
-			return false
-		}
-		put_comments(t, cur.value, .Comment, level)
-		dots_len := len(t.dots)
-		if !push_slice(t, &t.dots, t.key) || !push_val(t, &t.dots, u8('.')) {
-			return false
-		}
-		lo, hi, ok := collect(t, cur.value, true)
-		if !ok || !push_val(t, &dstack, Dotted_Frame{lo = lo, cur = lo, hi = hi, dots_len = dots_len}) {
-			return false
-		}
-		for len(dstack) > 0 {
-			f := &dstack[len(dstack) - 1]
-			if f.cur == f.hi {
-				resize(&t.dots, f.dots_len)
-				release(t, f.lo)
-				pop(&dstack)
-				continue
-			}
-			inner := t.members[f.cur]
-			f.cur += 1
-			deferred, listed := defer_table(t, inner)
-			if !listed {
-				return false
-			}
-			if deferred {
-				continue
-			}
-			if is_dotted(t, inner.value) {
-				cur = inner
-				break
-			}
-			if !put_member(t, inner, level) {
-				return false
-			}
-		}
-		if len(dstack) == 0 {
-			return true
-		}
-	}
-}
-
-// Whether the array at `at` holds objects and nothing else, at least one.
-@(private)
-all_tables :: proc(t: ^Writing, at: tape.Node_Index) -> bool #no_bounds_check {
-	n := &t.w.nodes[at]
-	if t.toml && n.spelling & tape.CONTAINER_PARTIAL == 0 {
-		end := at + tape.Node_Index(n.n)
-		if at + 1 >= end {
-			return false
-		}
-		for e := at + 1; e < end; e = tape.node_after(t.w.doc, e) {
-			if t.w.nodes[e].kind != .Object {
-				return false
-			}
-		}
-		return true
-	}
-	c, ok_c := open_children(t, at)
-	if !ok_c {
-		return false
-	}
-	defer tape.destroy_children(&c)
-	any := false
-	for {
-		_, value, p := tape.next_child(t.reader, &c, .Group)
-		if p != .Found {
-			return any
-		}
-		if t.w.nodes[value].kind != .Object {
-			return false
-		}
-		any = true
-	}
-}
-
-// Whether every member of the table at `at` is itself written under a header, so that a header of the table says
-// nothing its subtables' do not.
-@(private)
-only_tables :: proc(t: ^Writing, at: tape.Node_Index) -> bool {
-	lo, hi, ok := collect(t, at, false)
-	if !ok {
-		return false
-	}
-	defer release(t, lo)
-	for m in t.members[lo:hi] {
-		kind := t.w.nodes[m.value].kind
-		st := tape.style(t.w.doc, m.value) if t.styled else .None
-		if kind == .Object && st != .Flow && st != .Dotted {
-			continue
-		}
-		if kind == .Array && st != .Flow && all_tables(t, m.value) {
-			continue
-		}
-		return false
-	}
-	return true
-}
-
-// Appends the children of the container at `at` to `members`, `lo` to `hi`, and under `sort_keys` orders those of an
-// object by their keys' texts, which it holds as copies. Refuses duplicate keys in non-TOML objects.
-@(private)
-collect :: proc(t: ^Writing, at: tape.Node_Index, object: bool) -> (lo, hi: int, ok: bool) #no_bounds_check {
-	lo = len(t.members)
-	if t.toml && t.w.nodes[at].spelling & tape.CONTAINER_PARTIAL == 0 {
-		end := at + tape.Node_Index(t.w.nodes[at].n)
-		if t.w.nodes[at].kind == .Object {
-			for k := at + 1; k < end; {
-				key := k
-				val := tape.node_after(t.w.doc, key)
-				k = tape.node_after(t.w.doc, val)
-				if !push_val(t, &t.members, Member{key = key, value = val}) {
-					return lo, lo, false
-				}
-			}
-		} else {
-			for e := at + 1; e < end; e = tape.node_after(t.w.doc, e) {
-				if !push_val(t, &t.members, Member{key = tape.NO_NODE, value = e}) {
-					return lo, lo, false
-				}
-			}
-		}
-	} else {
-		c, ok_c := open_children(t, at)
-		if !ok_c {
-			return lo, lo, false
-		}
-		defer tape.destroy_children(&c)
-		for {
-			key, value, p := tape.next_child(t.reader, &c, .Group)
-			if p != .Found {
-				break
-			}
-			if !push_val(t, &t.members, Member{key = key, value = value}) {
-				return lo, lo, false
-			}
-		}
-	}
-	hi = len(t.members)
-	if object && t.sort {
-		for &m in t.members[lo:hi] {
-			if m.key == tape.NO_NODE || t.w.nodes[m.key].kind > .Plain {
-				refuse(t, m.key if m.key != tape.NO_NODE else at)
-				return lo, hi, false
-			}
-			s, good := write.text_of(&t.w, m.key)
-			if !good {
-				return lo, hi, false
-			}
-			aerr: runtime.Allocator_Error
-			if m.name, aerr = strings.clone(s, t.w.allocator); aerr != nil {
-				t.w.err = aerr
-				return lo, hi, false
-			}
-		}
-		slice.stable_sort_by(t.members[lo:hi], proc(a, b: Member) -> bool {return a.name < b.name})
-		if !t.toml {
-			for i in lo + 1 ..< hi {
-				if t.members[i].name == t.members[i - 1].name {
-					refuse(t, t.members[i].key)
-					return lo, hi, false
-				}
-			}
-		}
-	} else if object && !t.toml && hi - lo > 1 && !check_no_dups(t, at, lo, hi) {
-		return lo, hi, false
-	}
-	return lo, hi, true
-}
-
-// Drops the members from `lo` on and the key texts they hold.
-@(private)
-release :: proc(t: ^Writing, lo: int) {
-	if t.sort {
-		for m in t.members[lo:] {
-			delete(m.name, t.w.allocator)
-		}
-	}
-	resize(&t.members, lo)
-}
-
-// Writes the value at `at` in line: a scalar, a table in braces or an array in brackets, reusing `t.inline_stack`.
-@(private)
-put_inline :: proc(t: ^Writing, at: tape.Node_Index, level: int) -> bool #no_bounds_check {
-	// Fast path for flat inline arrays of scalars (e.g. `dependencies = ["a", "b"]`) with no comments/dotted prefix.
-	if t.toml && !t.comments && !t.has_fact_tags && .Held not_in t.w.doc.flags && len(t.dots) == 0 && t.out.buf != nil && t.w.nodes[at].kind == .Array && t.w.nodes[at].spelling & tape.CONTAINER_PARTIAL == 0 && is_flat_array(t.w.doc, t.w.nodes, at, false) {
-		oom_buf: [WRITE_SLOP]u8 = ---
-		oom := &oom_buf[0]
-		buf, p, limit := fast_buf_reload(t.out, oom)
-		ok: bool
-		buf, p, _, ok = put_flat_array_fast(t, t.out, oom, t.w.doc, t.w.nodes, raw_data(t.w.doc.src), at, buf, p, limit, false)
-		fast_buf_sync(t.out, buf, p)
-		return ok
-	}
-
-	stack := &t.inline_stack
-	stack_base := len(stack^)
-	base := len(t.members)
-	defer {
-		release(t, base)
-		for f in stack^[stack_base:] {
-			delete(f.outer)
-		}
-		resize(stack, stack_base)
-	}
-	next := at
-	for {
-		kind := t.w.nodes[next].kind
-		inside, in_broken := level, false
-		if len(stack^) > stack_base {
-			up := stack^[len(stack^) - 1]
-			in_broken = up.broken
-			inside = up.level + 1 if in_broken else up.level
-		}
-		if next != at && !in_broken {
-			skip_comments(t, next)
-		}
-		if kind >= .Array {
-			lo, hi, ok := collect(t, next, kind == .Object)
-			if !ok {
-				return false
-			}
-			// A table in braces holds a comment between its members in a text of TOML 1.1, which has a line for each.
-			broken := (kind == .Array || kind == .Object && t.v11) && has_notes(t, next, lo, hi)
-			frame := Inline_Frame{lo = lo, cur = lo, hi = hi, node = next, last = tape.NO_NODE, level = inside, object = kind == .Object, first = true, broken = broken}
-			if len(t.dots) > 0 {
-				frame.outer = t.dots
-				t.dots = make([dynamic]u8, t.w.allocator)
-			}
-			if !push_val(t, stack, frame) {
-				return false
-			}
-			write.put_byte(t.out, '{' if kind == .Object else '[')
-			if broken {
-				write.put_byte(t.out, '\n')
-			}
-		} else if !put_scalar(t, next) {
-			return false
-		}
-		// The next value of the innermost container that has one, or the end of the value.
-		for {
-			if len(stack^) == stack_base {
-				return true
-			}
-			f := &stack^[len(stack^) - 1]
-			if f.last != tape.NO_NODE {
-				write.put_byte(t.out, ',')
-				put_tail(t, f.last)
-				write.put_byte(t.out, '\n')
-				f.last = tape.NO_NODE
-			}
-			if f.cur == f.hi {
-				if f.broken {
-					put_comments(t, f.node, .Comment_Foot, f.level + 1)
-					put_indent(t, f.level)
-				} else if t.comments {
-					for fact in comments_of(t, f.node) {
-						if fact.kind == .Comment_Foot {
-							t.skipped += {.Comment_Foot}
-						}
-					}
-				}
-				if f.dotted {
-					resize(&t.dots, f.dots_len)
-				} else {
-					write.put_byte(t.out, '}' if f.object else ']')
-					if f.outer != nil {
-						delete(t.dots)
-						t.dots = f.outer
-					}
-				}
-				release(t, f.lo)
-				pop(stack)
-				continue
-			}
-			m := t.members[f.cur]
-			f.cur += 1
-			if f.broken {
-				put_comments(t, m.value, .Comment, f.level + 1)
-				put_indent(t, f.level + 1)
-				f.last = m.value
-			} else if !f.first {
-				put_str(t, ", ")
-			}
-			f.first = false
-			if f.object {
-				if !spell_key(t, m.key) {
-					return false
-				}
-				if is_dotted(t, m.value) {
-					// The members of a table of dotted keys stand in this one's, each under the key and a point.
-					dots_len := len(t.dots)
-					if !push_slice(t, &t.dots, t.key) || !push_val(t, &t.dots, u8('.')) {
-						return false
-					}
-					lo, hi, ok := collect(t, m.value, true)
-					if !ok || !push_val(t, stack, Inline_Frame{lo = lo, cur = lo, hi = hi, node = m.value, last = tape.NO_NODE, level = f.level, object = true, first = true, dotted = true, dots_len = dots_len}) {
-						return false
-					}
-					// The separator before the first of them is written, so each after it takes its own.
-					continue
-				}
-				if len(t.dots) > 0 {
-					write.put(t.out, t.dots[:])
-				}
-				write.put(t.out, t.key)
-				put_str(t, " = ")
-			}
-			next = m.value
-			break
-		}
-	}
-}
-
-// Whether the object at `at` is written as dotted keys: it was, and it holds more than itself.
-@(private)
-is_dotted :: proc(t: ^Writing, at: tape.Node_Index) -> bool {
-	return t.styled && t.w.nodes[at].kind == .Object && t.w.nodes[at].n > 1 && tape.style(t.w.doc, at) == .Dotted
 }

@@ -118,7 +118,7 @@ Record_Scan :: struct {
 	quote:       int,
 }
 
-@(private, cold, require_results)
+@(private = "file", cold, require_results)
 scan_record_with :: #force_no_inline proc "contextless" (src: []u8, start, width: int, $S: Spec, delim: u8, $CLIP: bool) -> Record_Scan {
 	s := Record_Scan{cells = 1, wide_at = -1}
 	at := Frame_At{i = start, first = true}
@@ -232,7 +232,7 @@ scan_record_on :: #force_inline proc "contextless" (src: []u8, start, width: int
 
 // Ends the record `s` of `src` whose last quote the text never closes at the line end past that quote, so the records
 // go on at the next line. A text with no line end past it leaves the record to run to the text's end.
-@(private)
+@(private = "file")
 end_at_quote_line :: #force_inline proc "contextless" (src: []u8, s: ^Record_Scan) {
 	// A byte loop, so that `scan_record_on`, which calls this, stays a leaf and a record pays no frame for it.
 	i := s.quote
@@ -248,7 +248,7 @@ end_at_quote_line :: #force_inline proc "contextless" (src: []u8, s: ^Record_Sca
 
 // The index of the LF that ends the record at `start`, read 64 bytes at a time as the pass reads them, or -1 when the
 // text holds a byte this reader leaves to `scan_record`: a quote that opens no cell, or no LF before the text's end.
-@(private)
+@(private = "file")
 line_end_in_blocks :: #force_inline proc "contextless" (src: []u8, start: int, $S: Spec, delim: u8, $T: kernel.Tier) -> int #no_bounds_check {
 	n := len(src)
 	in_quote, closed: u64
@@ -290,7 +290,7 @@ line_end_in_blocks :: #force_inline proc "contextless" (src: []u8, start: int, $
 	return -1
 }
 
-@(private, enable_target_feature = PASS_FLOOR_FEATURES)
+@(private = "file", enable_target_feature = PASS_FLOOR_FEATURES)
 line_end_floor :: #force_no_inline proc "contextless" (src: []u8, start: int, $S: Spec, delim: u8) -> int {
 	return line_end_in_blocks(src, start, S, delim, PASS_FLOOR)
 }

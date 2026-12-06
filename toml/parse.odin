@@ -6,10 +6,8 @@ import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
-// Reads the statements of a text into a `Table_Tree`. The statements of a text are keys with values and table headers,
-// one to a line, and a value may hold arrays and inline tables inside one another. An explicit stack of open
-// containers reads those, so nesting costs the heap and not the call stack. The parser allocates in the context's
-// allocator.
+// Reads the statements of a text into a `Table_Tree`: keys, headers, comments, and statement framing.
+// Scalar and inline container value parsing lives in `parse_value.odin`.
 
 @(private)
 Open_Container :: struct {
@@ -43,11 +41,16 @@ parser_init :: proc(p: ^Parser, src: []u8, v11: bool, max_depth: u64, init_cap: 
 	}
 	err: runtime.Allocator_Error
 	p.parts, err = make([dynamic]Part, 0, 4, tree_allocator)
-	if err != nil {
+	if err != nil || cap(p.parts) == 0 {
+		parser_destroy(p)
 		return false
 	}
 	p.stack, err = make([dynamic]Open_Container, 0, 8, tree_allocator)
-	return err == nil
+	if err != nil || cap(p.stack) == 0 {
+		parser_destroy(p)
+		return false
+	}
+	return true
 }
 
 @(private)
@@ -55,6 +58,7 @@ parser_destroy :: proc(p: ^Parser) {
 	delete(p.parts)
 	delete(p.stack)
 	tree_destroy(&p.tree)
+	p.parts, p.stack = nil, nil
 }
 
 @(private)
@@ -95,7 +99,7 @@ take_heads :: #force_inline proc(p: ^Parser, id: u32) {
 	}
 }
 
-@(private)
+@(private = "file")
 give_heads :: #force_no_inline proc(p: ^Parser, id: u32) {
 	n := notes_for(&p.tree, id)
 	n.head, n.heads = p.pending, u32(len(p.tree.comments)) - p.pending
@@ -152,7 +156,7 @@ blanks :: proc(p: ^Parser, newlines: bool, $VALIDATE: bool) -> bool #no_bounds_c
 
 // Takes the comment whose `#` is at `p.pos`: the inline comment of the value that ended on its line, else one that
 // waits for the node that follows. Under `VALIDATE`, validates the comment bytes without storing notes.
-@(private)
+@(private = "file")
 comment :: #force_no_inline proc(p: ^Parser, $VALIDATE: bool) -> bool #no_bounds_check {
 	end, v := scan_comment(p.src, p.pos)
 	if v != 0 {
@@ -177,14 +181,14 @@ comment :: #force_no_inline proc(p: ^Parser, $VALIDATE: bool) -> bool #no_bounds
 
 // Gives the comments no node has taken to the root when no statement came before them and the line that ends at
 // `p.pos` is blank: the text's head comment runs to its last blank line before the first statement.
-@(private)
+@(private = "file")
 root_heads :: #force_inline proc(p: ^Parser) {
 	if intrinsics.expect(len(p.tree.nodes) == 1 && p.pending != u32(len(p.tree.comments)), false) {
 		root_heads_of_blank_line(p)
 	}
 }
 
-@(private)
+@(private = "file")
 root_heads_of_blank_line :: #force_no_inline proc(p: ^Parser) #no_bounds_check {
 	i := p.pos
 	for i > 0 && (p.src[i - 1] == ' ' || p.src[i - 1] == '\t') {
@@ -198,7 +202,7 @@ root_heads_of_blank_line :: #force_no_inline proc(p: ^Parser) #no_bounds_check {
 }
 
 // Judges (and under `CONSUME_NL`, consumes) the end of a statement: fast-paths immediate `\n` without calling `blanks`.
-@(private)
+@(private = "file")
 end_of_line :: #force_inline proc(p: ^Parser, $VALIDATE, $CONSUME_NL: bool) -> bool #no_bounds_check {
 	src := p.src
 	k := p.pos
@@ -214,7 +218,7 @@ end_of_line :: #force_inline proc(p: ^Parser, $VALIDATE, $CONSUME_NL: bool) -> b
 	return end_of_line_slow(p, VALIDATE, CONSUME_NL)
 }
 
-@(private)
+@(private = "file")
 end_of_line_slow :: #force_no_inline proc(p: ^Parser, $VALIDATE, $CONSUME_NL: bool) -> bool #no_bounds_check {
 	blanks(p, false, VALIDATE) or_return
 	src := p.src
@@ -251,7 +255,7 @@ bare_byte :: #force_inline proc "contextless" (b: u8) -> bool {
 	return BARE_BYTES[b] != 0
 }
 
-@(private, rodata)
+@(private = "file", rodata)
 BARE_BYTES := [256]u8 {
 	'a' ..= 'z' = 1,
 	'A' ..= 'Z' = 1,
@@ -287,7 +291,7 @@ simple_key :: #force_inline proc(p: ^Parser) -> (part: Part, ok: bool) #no_bound
 	return {}, fault(p, len(src), .Truncated, .Expected_Key)
 }
 
-@(private)
+@(private = "file")
 quoted_key :: #force_no_inline proc(p: ^Parser, c: u8) -> (part: Part, ok: bool) #no_bounds_check {
 	src := p.src
 	lo := p.pos
@@ -312,7 +316,7 @@ quoted_key :: #force_no_inline proc(p: ^Parser, c: u8) -> (part: Part, ok: bool)
 		return name_part(p, tok, string(src[lo + 1:end - 1]))
 	}
 	buf, err := runtime.arena_alloc(&p.tree.names, uint(max(end - lo - 2, 1)), 1)
-	if err != nil {
+	if err != nil || len(buf) == 0 {
 		return {}, no_memory(p)
 	}
 	text, _ := text_decoded(src, tok, buf, nil)
@@ -321,7 +325,7 @@ quoted_key :: #force_no_inline proc(p: ^Parser, c: u8) -> (part: Part, ok: bool)
 
 // The key part of token `tok` named `name`, a slice of the text, which the part holds a copy of when the text is read
 // in pieces.
-@(private)
+@(private = "file")
 name_part :: #force_inline proc(p: ^Parser, tok: tape.Token, name: string) -> (part: Part, ok: bool) {
 	if intrinsics.expect(!p.own, true) {
 		return Part{tok, name, false}, true
@@ -329,10 +333,10 @@ name_part :: #force_inline proc(p: ^Parser, tok: tape.Token, name: string) -> (p
 	return name_copy(p, tok, name)
 }
 
-@(private)
+@(private = "file")
 name_copy :: #force_no_inline proc(p: ^Parser, tok: tape.Token, name: string) -> (part: Part, ok: bool) #no_bounds_check {
 	buf, err := runtime.arena_alloc(&p.tree.names, uint(max(len(name), 1)), 1)
-	if err != nil {
+	if err != nil || len(buf) == 0 {
 		return {}, no_memory(p)
 	}
 	copy(buf, name)
@@ -362,7 +366,7 @@ equals :: proc(p: ^Parser) -> bool #no_bounds_check {
 add_member :: proc(p: ^Parser, table: u32, $VALIDATE: bool) -> (slot: u32, ok: bool) #no_bounds_check {
 	cur, first := table, NIL
 	for i in 0 ..< len(p.parts) - 1 {
-		id, created, r := dotted_step(&p.tree, cur, &p.parts[i], u64(part_at(p.parts[i + 1])))
+		id, created, r := dotted_step(&p.tree, cur, &p.parts[i], u64(part_at(p.parts[i + 1])), VALIDATE)
 		refused(p, r, part_at(p.parts[i])) or_return
 		if created && first == NIL {
 			first = id
@@ -370,7 +374,7 @@ add_member :: proc(p: ^Parser, table: u32, $VALIDATE: bool) -> (slot: u32, ok: b
 		cur = id
 	}
 	last := &p.parts[len(p.parts) - 1]
-	id, r := leaf_key(&p.tree, cur, last)
+	id, r := leaf_key(&p.tree, cur, last, VALIDATE)
 	refused(p, r, part_at(last^)) or_return
 	when !VALIDATE {
 		take_heads(p, first if first != NIL else id)
@@ -382,14 +386,14 @@ add_member :: proc(p: ^Parser, table: u32, $VALIDATE: bool) -> (slot: u32, ok: b
 @(private)
 key_path_rest :: #force_no_inline proc(p: ^Parser, first: Part) -> bool #no_bounds_check {
 	clear(&p.parts)
-	if _, err := append(&p.parts, first); err != nil {
+	if n, err := append(&p.parts, first); err != nil || n == 0 {
 		return no_memory(p)
 	}
 	for p.pos < len(p.src) && p.src[p.pos] == '.' {
 		p.pos += 1
 		skip_ws(p)
 		part := simple_key(p) or_return
-		if _, err := append(&p.parts, part); err != nil {
+		if n, err := append(&p.parts, part); err != nil || n == 0 {
 			return no_memory(p)
 		}
 		skip_ws(p)
@@ -399,7 +403,7 @@ key_path_rest :: #force_no_inline proc(p: ^Parser, first: Part) -> bool #no_boun
 
 // Reads a `key = value` statement into the current table, taking a direct single-key path when `=` follows immediately
 // and inlining scalar values without entering `value_tree`.
-@(private)
+@(private = "file")
 key_value :: proc(p: ^Parser, $VALIDATE: bool) -> bool #no_bounds_check {
 	part := simple_key(p) or_return
 	skip_ws(p)
@@ -408,7 +412,7 @@ key_value :: proc(p: ^Parser, $VALIDATE: bool) -> bool #no_bounds_check {
 		p.pos += 1
 		skip_ws(p)
 		r: Tree_Refusal
-		slot, r = leaf_key(&p.tree, p.cur, &part)
+		slot, r = leaf_key(&p.tree, p.cur, &part, VALIDATE)
 		refused(p, r, part_at(part)) or_return
 		when !VALIDATE {
 			take_heads(p, slot)
@@ -436,7 +440,7 @@ key_value :: proc(p: ^Parser, $VALIDATE: bool) -> bool #no_bounds_check {
 
 // Reads a `[header]` or `[[header]]` statement and makes its table current.
 // Single-key headers bypass `p.parts` and check `p.tree.last_aot` directly on `[[header]]`.
-@(private)
+@(private = "file")
 header :: proc(p: ^Parser, $VALIDATE: bool) -> bool #no_bounds_check {
 	src := p.src
 	start := p.pos
@@ -471,7 +475,7 @@ header :: proc(p: ^Parser, $VALIDATE: bool) -> bool #no_bounds_check {
 			return true
 		}
 		p.pos += 1
-		id, heads, r := header_leaf(&p.tree, 0, &first, u64(p.pos))
+		id, heads, r := header_leaf(&p.tree, 0, &first, u64(p.pos), VALIDATE)
 		refused(p, r, part_at(first)) or_return
 		when !VALIDATE {
 			if heads {
@@ -487,7 +491,7 @@ header :: proc(p: ^Parser, $VALIDATE: bool) -> bool #no_bounds_check {
 	return header_dotted(p, first, start, array, VALIDATE)
 }
 
-@(private)
+@(private = "file")
 header_dotted :: #force_no_inline proc(p: ^Parser, first: Part, start: int, array: bool, $VALIDATE: bool) -> bool #no_bounds_check {
 	src := p.src
 	key_path_rest(p, first) or_return
@@ -499,7 +503,7 @@ header_dotted :: #force_no_inline proc(p: ^Parser, first: Part, start: int, arra
 	}
 	cur := u32(0)
 	for i in 0 ..< len(p.parts) - 1 {
-		id, r := header_step(&p.tree, cur, &p.parts[i], u64(part_at(p.parts[i + 1])))
+		id, r := header_step(&p.tree, cur, &p.parts[i], u64(part_at(p.parts[i + 1])), VALIDATE)
 		refused(p, r, part_at(p.parts[i])) or_return
 		cur = id
 	}
@@ -510,7 +514,7 @@ header_dotted :: #force_no_inline proc(p: ^Parser, first: Part, start: int, arra
 	if array {
 		id, r = array_leaf(&p.tree, cur, last, u64(start), u64(p.pos), VALIDATE)
 	} else {
-		id, heads, r = header_leaf(&p.tree, cur, last, u64(p.pos))
+		id, heads, r = header_leaf(&p.tree, cur, last, u64(p.pos), VALIDATE)
 	}
 	refused(p, r, part_at(last^)) or_return
 	// The comments above a header that defines a table whose key a walk already gave go to the next node made.
@@ -532,346 +536,6 @@ take_foots :: #force_inline proc(p: ^Parser, id: u32) {
 		n.foot, n.foots = p.pending, foots
 	}
 	p.pending = u32(len(p.tree.comments))
-}
-
-// Ends the innermost open array or inline table at its closing byte.
-// Under `VALIDATE`, reclaims closed subtree nodes when no index/owned entries were added while open.
-@(private)
-close_top :: #force_inline proc(p: ^Parser, $VALIDATE: bool) #no_bounds_check {
-	frame := pop(&p.stack)
-	top := frame.id
-	when VALIDATE {
-		p.pos += 1
-		if p.tree.indexed + p.tree.owned_len == frame.side_used {
-			n := &p.tree.nodes[top]
-			if p.tree.nodes[n.parent].meta.kind == .Array {
-				// Anonymous element of an enclosing inline array: drop `top` and all descendants.
-				(^runtime.Raw_Dynamic_Array)(&p.tree.nodes).len = int(top)
-			} else {
-				// Keyed inline table/array: keep `top` (with `.inline` / `.Array` intact) and drop its children.
-				(^runtime.Raw_Dynamic_Array)(&p.tree.nodes).len = int(top + 1)
-				n.first = NIL
-				n.last = NIL
-				n.count = 0
-				n.bloom = 0
-			}
-		}
-	} else {
-		take_foots(p, top)
-		n := &p.tree.nodes[top]
-		n.value.n = u32(u64(p.pos) - n.value.lo)
-		p.pos += 1
-		p.last, p.inline_ok = top, true
-	}
-}
-
-// Scans a non-container scalar starting at `p.pos` (whose first byte is `c`).
-// When `!VALIDATE && WRITE_NODE`, stores the token into `p.tree.nodes[id].value`.
-// Numbers skip the duplicate terminator check because `scan_num_or_dt` already verified `end == len(src) || terminator(src[end])`.
-@(private)
-scan_scalar_into :: #force_inline proc(p: ^Parser, id: u32, c: u8, $VALIDATE, $WRITE_NODE: bool) -> bool #no_bounds_check {
-	src := p.src
-	lo := p.pos
-	switch c {
-	case '"':
-		if intrinsics.expect(lo + 2 < len(src) && src[lo + 1] == '"' && src[lo + 2] == '"', false) {
-			end, escaped, v := scan_multiline(src, lo, false, p.v11)
-			if v != 0 {
-				p.fail = v
-				return false
-			}
-			text_lo, text_hi := string_text(src, lo, end, true)
-			if u64(text_hi - text_lo) > u64(max(u32)) {
-				return fault(p, lo, .Too_Wide, .None)
-			}
-			when !VALIDATE && WRITE_NODE {
-				p.tree.nodes[id].value = {u64(text_lo), u32(text_hi - text_lo), .String, .Value, string_spelling(.Multiline_Double, escaped)}
-			} else {
-				_ = escaped
-			}
-			p.pos = end
-			if end < len(src) && !terminator(src[end]) {
-				return fault(p, end, .Bad_Char, .After_Value)
-			}
-			return true
-		}
-		end, escaped, clean, v := scan_string(src, lo, p.v11, false)
-		if intrinsics.expect(v != 0, false) {
-			p.fail = v
-			return false
-		}
-		text_len := end - lo - 2
-		if intrinsics.expect(u64(text_len) > u64(max(u32)), false) {
-			return fault(p, lo, .Too_Wide, .None)
-		}
-		when !VALIDATE && WRITE_NODE {
-			p.tree.nodes[id].value = {u64(lo + 1), u32(text_len), .String, .Value, string_spelling(.Double, escaped, clean)}
-		} else {
-			_, _ = escaped, clean
-		}
-		p.pos = end
-		if intrinsics.expect(end < len(src) && !terminator(src[end]), false) {
-			return fault(p, end, .Bad_Char, .After_Value)
-		}
-		return true
-	case '\'':
-		multi := lo + 2 < len(src) && src[lo + 1] == '\'' && src[lo + 2] == '\''
-		end: int
-		clean: bool
-		v: Verdict
-		style: tape.Style
-		if multi {
-			end, _, v = scan_multiline(src, lo, true, p.v11)
-			style = .Multiline_Single
-		} else {
-			end, _, clean, v = scan_string(src, lo, p.v11, true)
-			style = .Single
-		}
-		if v != 0 {
-			p.fail = v
-			return false
-		}
-		text_lo, text_hi := string_text(src, lo, end, multi)
-		if u64(text_hi - text_lo) > u64(max(u32)) {
-			return fault(p, lo, .Too_Wide, .None)
-		}
-		when !VALIDATE && WRITE_NODE {
-			p.tree.nodes[id].value = {u64(text_lo), u32(text_hi - text_lo), .String, .Value, string_spelling(style, false, clean)}
-		} else {
-			_, _ = style, clean
-		}
-		p.pos = end
-		if end < len(src) && !terminator(src[end]) {
-			return fault(p, end, .Bad_Char, .After_Value)
-		}
-		return true
-	case '0' ..= '9', '-', '+', 'i', 'n':
-		end, kind, spelling, is_dt, v := scan_num_or_dt(src, lo, p.v11)
-		if intrinsics.expect(v != 0, false) {
-			p.fail = v
-			return false
-		}
-		if intrinsics.expect(u64(end - lo) > u64(max(u32)), false) {
-			return fault(p, lo, .Too_Wide, .None)
-		}
-		when !VALIDATE && WRITE_NODE {
-			p.tree.nodes[id].value = {u64(lo), u32(end - lo), kind, .Value, spelling}
-			if is_dt {
-				p.tree.has_date = true
-			}
-		} else {
-			_, _ = kind, spelling
-		}
-		p.pos = end
-		if is_dt && end < len(src) && !terminator(src[end]) {
-			return fault(p, end, .Bad_Char, .After_Value)
-		}
-		return true
-	case 't', 'f':
-		word := "true" if c == 't' else "false"
-		if lo + len(word) > len(src) || string(src[lo:lo + len(word)]) != word {
-			return fault(p, lo, .Bad_Char, .Expected_Value)
-		}
-		end := lo + len(word)
-		when !VALIDATE && WRITE_NODE {
-			p.tree.nodes[id].value = {u64(lo), u32(len(word)), .True if c == 't' else .False, .Value, 0}
-		}
-		p.pos = end
-		if end < len(src) && !terminator(src[end]) {
-			return fault(p, end, .Bad_Char, .After_Value)
-		}
-		return true
-	}
-	return fault(p, lo, .Bad_Char, .Expected_Value)
-}
-
-// Opens an array (`[`) or inline table (`{`) on node `id` and pushes it onto `p.stack`.
-@(private)
-open_inline_container :: #force_inline proc(p: ^Parser, id: u32, c: u8, $VALIDATE: bool) -> bool #no_bounds_check {
-	lo := p.pos
-	n := &p.tree.nodes[id]
-	if n.depth + 1 > p.tree.max_depth {
-		p.fail = hook.walk_result(u64(lo), hook.WALK_TOO_DEEP)
-		return false
-	}
-	n.value = tape.Token{lo = u64(lo), kind = .Array if c == '[' else .Object, spelling = STYLE_INLINE}
-	n.meta.kind = .Array if c == '[' else .Table
-	n.meta.inline = c == '{'
-	p.tree.deepest = max(p.tree.deepest, n.depth)
-	p.pos = lo + 1
-	when !VALIDATE {
-		p.inline_ok = false
-	}
-	if _, err := append(&p.stack, Open_Container{id = id, side_used = p.tree.indexed + p.tree.owned_len}); err != nil {
-		return no_memory(p)
-	}
-	return true
-}
-
-// Reads the value of node `id` and the arrays and inline tables in it. Inlines `next_member` and comma skipping.
-@(private)
-value_tree :: #force_no_inline proc(p: ^Parser, id: u32, $VALIDATE: bool) -> bool #no_bounds_check {
-	src := p.src
-	base := len(p.stack)
-	cur := id
-	opened := false
-	for {
-		if !opened {
-			if p.pos >= len(src) {
-				return fault(p, len(src), .Truncated, .Expected_Value)
-			}
-			c := src[p.pos]
-			if c == '[' || c == '{' {
-				open_inline_container(p, cur, c, VALIDATE) or_return
-				opened = true
-			} else {
-				scan_scalar_into(p, cur, c, VALIDATE, true) or_return
-				when !VALIDATE {
-					p.last, p.inline_ok = cur, true
-				}
-			}
-		}
-		if opened {
-			top := p.stack[len(p.stack) - 1].id
-			array := p.tree.nodes[top].meta.kind == .Array
-			// Fast skip whitespace/newlines before first element.
-			blanks(p, array || p.v11, VALIDATE) or_return
-			if p.pos >= len(src) {
-				return fault(p, len(src), .Truncated, .Expected_Close)
-			}
-			c := src[p.pos]
-			if c == (']' if array else '}') {
-				close_top(p, VALIDATE)
-			} else if c == ',' {
-				return fault(p, p.pos, .Bad_Char, .Expected_Value)
-			} else if array {
-				when VALIDATE {
-					if c != '[' && c != '{' {
-						scan_scalar_into(p, 0, c, true, false) or_return
-						opened = false
-					} else {
-						slot, r := add_node(&p.tree, top, nil, {}, {kind = .Scalar})
-						refused(p, r, p.pos) or_return
-						cur, opened = slot, false
-						continue
-					}
-				} else {
-					slot, r := add_node(&p.tree, top, nil, {}, {kind = .Scalar})
-					refused(p, r, p.pos) or_return
-					take_heads(p, slot)
-					if c != '[' && c != '{' {
-						scan_scalar_into(p, slot, c, false, true) or_return
-						p.last, p.inline_ok = slot, true
-						opened = false
-					} else {
-						cur, opened = slot, false
-						continue
-					}
-				}
-			} else {
-				slot := inline_table_member(p, top, VALIDATE) or_return
-				cur, opened = slot, false
-				continue
-			}
-		}
-		// A value has ended, and the open containers around it expect a comma or their close.
-		opened = false
-		for {
-			if len(p.stack) == base {
-				return true
-			}
-			top := p.stack[len(p.stack) - 1].id
-			array := p.tree.nodes[top].meta.kind == .Array
-			// Fast path: immediate `,` or `]`/`}` skips `blanks`.
-			if p.pos < len(src) {
-				c0 := src[p.pos]
-				if c0 != ',' && c0 != ']' && c0 != '}' {
-					blanks(p, array || p.v11, VALIDATE) or_return
-				}
-			}
-			if p.pos >= len(src) {
-				return fault(p, len(src), .Truncated, .Expected_Close)
-			}
-			c := src[p.pos]
-			if c == (']' if array else '}') {
-				close_top(p, VALIDATE)
-				continue
-			}
-			if c != ',' {
-				return fault(p, p.pos, .Bad_Char, .Expected_Comma)
-			}
-			p.pos += 1
-			// Skip single space after `,` directly when next byte starts a value/key.
-			if p.pos < len(src) && src[p.pos] == ' ' {
-				p.pos += 1
-			}
-			if p.pos < len(src) {
-				c1 := src[p.pos]
-				if c1 == ' ' || c1 == '\t' || c1 == '\n' || c1 == '\r' || c1 == '#' {
-					blanks(p, array || p.v11, VALIDATE) or_return
-				}
-			}
-			if p.pos >= len(src) {
-				return fault(p, len(src), .Truncated, .Expected_Close)
-			}
-			c = src[p.pos]
-			if c == (']' if array else '}') {
-				if !array && !p.v11 {
-					return fault(p, p.pos, .Bad_Char, .Trailing_Comma)
-				}
-				close_top(p, VALIDATE)
-				continue
-			}
-			if c == ',' {
-				return fault(p, p.pos, .Bad_Char, .Expected_Value)
-			}
-			if array {
-				when VALIDATE {
-					if c != '[' && c != '{' {
-						scan_scalar_into(p, 0, c, true, false) or_return
-						continue
-					}
-					slot, r := add_node(&p.tree, top, nil, {}, {kind = .Scalar})
-					refused(p, r, p.pos) or_return
-					cur = slot
-					break
-				} else {
-					slot, r := add_node(&p.tree, top, nil, {}, {kind = .Scalar})
-					refused(p, r, p.pos) or_return
-					take_heads(p, slot)
-					if c != '[' && c != '{' {
-						scan_scalar_into(p, slot, c, false, true) or_return
-						p.last, p.inline_ok = slot, true
-						continue
-					}
-					cur = slot
-					break
-				}
-			}
-			slot := inline_table_member(p, top, VALIDATE) or_return
-			cur = slot
-			break
-		}
-	}
-}
-
-@(private)
-inline_table_member :: #force_inline proc(p: ^Parser, top: u32, $VALIDATE: bool) -> (slot: u32, ok: bool) #no_bounds_check {
-	part := simple_key(p) or_return
-	skip_ws(p)
-	if intrinsics.expect(p.pos < len(p.src) && p.src[p.pos] == '=', true) {
-		p.pos += 1
-		skip_ws(p)
-		id, r := leaf_key(&p.tree, top, &part)
-		refused(p, r, part_at(part)) or_return
-		when !VALIDATE {
-			take_heads(p, id)
-		}
-		return id, true
-	}
-	key_path_rest(p, part) or_return
-	equals(p) or_return
-	return add_member(p, top, VALIDATE)
 }
 
 // The first byte of the text from `lo`, past one byte order mark there.

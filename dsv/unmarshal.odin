@@ -34,7 +34,7 @@ unmarshal :: #force_inline proc(src: []u8, target: ^$T, spec := Spec.Csv, read :
 	return unmarshal_type(src, target, T, spec, read, opts, allocator)
 }
 
-@(private)
+@(private = "file")
 unmarshal_type :: #force_inline proc(src: []u8, target: rawptr, T: typeid, spec: Spec, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> tape.Error {
 	switch spec {
 	case .Csv:   return unmarshal_as(src, target, T, .Csv, read, opts, allocator)
@@ -44,7 +44,7 @@ unmarshal_type :: #force_inline proc(src: []u8, target: rawptr, T: typeid, spec:
 	return tape.Bad_Option{"spec"}
 }
 
-@(private)
+@(private = "file")
 unmarshal_as :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid, $S: Spec, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> tape.Error {
 	if _, refused := pass_options(S, opts); refused != nil {
 		return refused
@@ -65,7 +65,7 @@ unmarshal_as :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid, $S: 
 }
 
 // Whether `T` is a list of rows that are lists of cells, which take the header's line as a record.
-@(private)
+@(private = "file")
 list_rows :: proc(T: typeid) -> bool {
 	list :: proc(ti: ^runtime.Type_Info) -> ^runtime.Type_Info {
 		#partial switch v in runtime.type_info_base(ti).variant {
@@ -86,7 +86,7 @@ cells_reader_hook :: #force_inline proc "contextless" (h: ^typed.Cells_Reader, s
 	return typed.cells_hook(h, s, t, tape.number_strict)
 }
 
-@(private)
+@(private = "file")
 unmarshal_walk :: #force_inline proc(src: []u8, target: rawptr, T: typeid, $S: Spec, $LAX: bool, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> tape.Error {
 	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^typed.Cells_Reader, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		return walk_text(src, S, LAX, options_resolved(S, opts), h, regs, a, ctx, cells_reader_hook, nil, opts.budget.steps)

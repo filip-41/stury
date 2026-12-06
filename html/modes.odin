@@ -59,7 +59,7 @@ run_flush :: #force_no_inline proc "contextless" (t: ^Html_Tree) -> Token_Action
 	return t.action
 }
 
-@(private)
+@(private = "file")
 cdata_nul :: proc(t: ^Html_Tree, s: Span) {
 	for c, i in t.src[s.lo:][:s.n] { if c == 0 { parse_error(t, .Unexpected_Null_Character, s.lo + u64(i)) } }
 }

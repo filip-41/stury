@@ -25,10 +25,10 @@ Options :: tape.Options
 
 // Whether a read may walk a value again from its first byte. A test build turns it off to read as a format without
 // `.Rewalk`.
-@(private)
+@(private = "file")
 REWALK :: #config(JSON_REWALK, true)
 
-@(private)
+@(private = "file")
 CAPS :: tape.Caps{.Rewalk, .Walks_Alone, .Json_Numbers} when REWALK else tape.Caps{.Walks_Alone, .Json_Numbers}
 
 @(private, rodata)

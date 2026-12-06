@@ -65,7 +65,7 @@ count_skipped_objects :: proc(e: ^Emitter($H, $LAX), root: u32) {
 	}
 }
 
-@(private)
+@(private = "file")
 emit_levels_check :: #force_inline proc(
 	e: ^Emitter($H, $LAX),
 	lo: u64,
@@ -79,7 +79,7 @@ emit_levels_check :: #force_inline proc(
 	return true
 }
 
-@(private, cold)
+@(private = "file", cold)
 emit_levels_grow :: #force_no_inline proc(
 	e: ^Emitter($H, $LAX),
 	lo: u64,

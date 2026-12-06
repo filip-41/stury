@@ -112,7 +112,7 @@ st_number5 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind:
 
 // The end and spelling of JSON5's `Infinity` or `NaN` at `p`, with an optional sign, in a JSON or JSONC text read with
 // `.Non_Finite` in `tol`. Otherwise the fault JSON's grammar finds at `p`, so a tolerance changes no fault.
-@(private, cold)
+@(private = "file", cold)
 non_finite :: #force_no_inline proc "contextless" (p, end: [^]u8, tol: tape.Tolerances, $S: Spec) -> (q: [^]u8, spelling: u16, kind: tape.Fault_Kind) #no_bounds_check {
 	if .Non_Finite in tol {
 		r := p[1:] if p[0] == '-' || p[0] == '+' else p
@@ -215,7 +215,7 @@ number5 :: proc "contextless" (p, end: [^]u8) -> (q: [^]u8, spelling: u16, kind:
 }
 
 // One past `word` at `p`, or the fault: `Bad_Number` at the first byte that differs, `Truncated` at the text's end.
-@(private)
+@(private = "file")
 word5 :: proc "contextless" (p, end: [^]u8, word: string) -> (q: [^]u8, kind: tape.Fault_Kind) #no_bounds_check {
 	for i in 0 ..< len(word) {
 		q = p[i:]
@@ -286,7 +286,7 @@ st_string5 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind:
 
 // The state at a single-quoted JSON5 string that `string_short` refused, at the first byte it stopped at, `w.resume`,
 // nil for none within 32 bytes.
-@(private, enable_target_feature = STATE_FEATURES)
+@(private = "file", enable_target_feature = STATE_FEATURES)
 st_string5_long :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
 	q: [^]u8
@@ -374,7 +374,7 @@ st_key_ident :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, in
 
 // One past the unquoted key at `p` when it is plain ASCII, a letter, `$` or `_` and then those or digits, and an ASCII
 // byte other than `\` follows it, else nil when `ident5` must read it.
-@(private)
+@(private = "file")
 ident_ascii :: #force_inline proc "contextless" (p, end: [^]u8) -> [^]u8 #no_bounds_check {
 	if IDENT[p[0]] != IDENT_START {
 		return nil
@@ -450,7 +450,7 @@ st_key5 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: In
 
 // The character of an identifier at `q` that is no ASCII identifier byte, a `\u` escape or a UTF-8 character, which
 // `r` steps past, and whether it is an escape, or the fault. `r` is `q` for a character that ends the identifier.
-@(private, cold)
+@(private = "file", cold)
 ident5_char :: #force_no_inline proc "contextless" (q, end: [^]u8, start: bool) -> (r: [^]u8, esc: bool, kind: tape.Fault_Kind) #no_bounds_check {
 	if q[0] == '\\' {
 		if intrinsics.ptr_sub(end, q) < 2 {
@@ -519,7 +519,7 @@ ident5_on :: #force_inline proc "contextless" (p, from, end: [^]u8, escaped: boo
 
 // Whether `r` may be in an identifier. As the first character it is a letter (Lu, Ll, Lt, Lm, Lo, Nl), `$` or `_`.
 // Later it may also be a mark (Mn, Mc), a decimal digit (Nd), a connector (Pc), ZWNJ or ZWJ.
-@(private, cold)
+@(private = "file", cold)
 ident_char :: #force_no_inline proc "contextless" (r: rune, start: bool) -> bool {
 	context = runtime.default_context()
 	if r == '$' || r == '_' || unicode.is_letter(r) || unicode.in_range(r, unicode.nl_ranges) {
@@ -547,162 +547,3 @@ IDENT := [256]u8 {
 
 @(private)
 IDENT_START :: 1
-
-// Maximum hex digits fitting in `u64`, and maximum hex digits respelled to decimal (bounds quadratic limb conversion).
-@(private = "file")
-MAX_HEX_DIGITS_U64 :: 16
-@(private = "file")
-MAX_HEX_DIGITS :: 4096
-
-// Start of significant hex digits in `b` (past optional sign, `0x`, and leading zeros, retaining one digit if all zero), or -1.
-@(private = "file")
-hex5_digits_start :: proc "contextless" (b: []u8) -> int #no_bounds_check {
-	if len(b) == 0 {
-		return -1
-	}
-	prefix := 3 if b[0] == '+' || b[0] == '-' else 2
-	if len(b) <= prefix || b[prefix - 2] != '0' || b[prefix - 1] | 0x20 != 'x' {
-		return -1
-	}
-	at := prefix
-	for at + 1 < len(b) && b[at] == '0' {
-		at += 1
-	}
-	return at
-}
-
-// Buffer bytes required by `number5_text` to respell JSON5 number `t` as RFC 8259 decimal, or 0 if unspellable.
-@(private)
-number5_room :: proc "contextless" (src: []u8, t: tape.Node) -> int #no_bounds_check {
-	#partial switch Number_Spelling(t.spelling & tape.NUMBER_KIND) {
-	case .Json:
-		return int(t.n)
-	case .Decimal:
-		return int(t.n) + 2 if int(t.n) <= max(int) - 2 else 0
-	case .Hex:
-		b := src[t.lo:][:t.n]
-		at := hex5_digits_start(b)
-		if at < 0 {
-			return 0
-		}
-		digits := len(b) - at
-		if digits <= MAX_HEX_DIGITS_U64 {
-			return 24
-		}
-		if digits <= MAX_HEX_DIGITS {
-			return digits * 5 / 4 + 4
-		}
-	}
-	return 0
-}
-
-// Respells JSON5 number `t` (`+1`, `.5`, `5.`, `0x1F`, wide hex) into `buf` as an RFC 8259 number; false if unspellable.
-@(private, cold)
-number5_text :: #force_no_inline proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -> (string, bool) #no_bounds_check {
-	b := src[t.lo:][:t.n]
-	#partial switch Number_Spelling(t.spelling & tape.NUMBER_KIND) {
-	case .Json:
-		return string(b), true
-	case .Decimal:
-		if len(b) == 0 || len(b) > max(int) - 2 || len(buf) < len(b) + 2 {
-			return "", false
-		}
-		return string(buf[:respell_decimal5(buf, b)]), true
-	case .Hex:
-		at := hex5_digits_start(b)
-		if at < 0 {
-			return "", false
-		}
-		digits := len(b) - at
-		if digits <= MAX_HEX_DIGITS_U64 {
-			if len(buf) < 24 {
-				return "", false
-			}
-			return hex5_u64_text(buf, b, at), true
-		}
-		if digits <= MAX_HEX_DIGITS && len(buf) >= digits * 5 / 4 + 4 {
-			return string(buf[:decimal_of_hex5(buf, b, at)]), true
-		}
-	}
-	return "", false
-}
-
-// Writes JSON5 decimal `b` (`+1`, `.5`, `5.`, `+.5e3`) as RFC 8259 decimal at `dst`. Invariant: `len(dst) >= len(b) + 2`.
-@(private = "file")
-respell_decimal5 :: proc "contextless" (dst, b: []u8) -> int #no_bounds_check {
-	n, i := 0, 0
-	if b[0] == '+' || b[0] == '-' {
-		if b[0] == '-' {
-			dst[0] = '-'
-			n = 1
-		}
-		i = 1
-	}
-	if i < len(b) && b[i] == '.' {
-		dst[n] = '0'
-		n += 1
-	}
-	for ; i < len(b); i += 1 {
-		dst[n] = b[i]
-		n += 1
-		if b[i] == '.' && (i + 1 == len(b) || b[i + 1] - '0' >= 10) {
-			dst[n] = '0'
-			n += 1
-		}
-	}
-	return n
-}
-
-// Formats hex integer `b[at:]` (<= 16 digits) into `dst`. Invariant: `len(dst) >= 24`, `at < len(b)`.
-@(private = "file")
-hex5_u64_text :: proc "contextless" (dst, b: []u8, at: int) -> string #no_bounds_check {
-	v: u64
-	for c in b[at:] {
-		v = v << 4 | u64(spell.HEX_NIBBLE[c])
-	}
-	if b[0] == '-' && v != 0 {
-		dst[0] = '-'
-		return string(dst[:1 + spell.put_u64(&dst[1], v)])
-	}
-	return string(dst[:spell.put_u64(&dst[0], v)])
-}
-
-// Converts hex integer `b[at:]` (<= `MAX_HEX_DIGITS`) to decimal limbs in `dst`. Invariant: `len(dst) >= (len(b) - at) * 5 / 4 + 4`.
-@(private = "file")
-decimal_of_hex5 :: proc "contextless" (dst, b: []u8, at: int) -> int #no_bounds_check {
-	LIMB :: 1_000_000_000
-	limbs: [MAX_HEX_DIGITS / 7 + 2]u32 = ---
-	held := 1
-	limbs[0] = 0
-	for i := at; i < len(b); i += 1 {
-		carry := u64(spell.HEX_NIBBLE[b[i]])
-		for k in 0 ..< held {
-			v := u64(limbs[k]) * 16 + carry
-			limbs[k], carry = u32(v % LIMB), v / LIMB
-		}
-		if carry != 0 {
-			limbs[held] = u32(carry)
-			held += 1
-		}
-	}
-	n := 0
-	if b[0] == '-' && (held > 1 || limbs[0] != 0) {
-		dst[0] = '-'
-		n = 1
-	}
-	for k := held - 1; k >= 0; k -= 1 {
-		digits: [9]u8 = ---
-		v := limbs[k]
-		d := len(digits)
-		for {
-			d -= 1
-			digits[d] = '0' + u8(v % 10)
-			v /= 10
-			if v == 0 && (k == held - 1 || d == 0) {
-				break
-			}
-		}
-		n += copy(dst[n:], digits[d:])
-	}
-	return n
-}

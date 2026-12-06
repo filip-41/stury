@@ -19,12 +19,12 @@ show_selected_option :: proc(t: ^Html_Tree, n: u32) {
 	for c := tree_node(t, content).first; c != 0; c = tree_node(t, content).first {
 		unlink(t, c)
 	}
-	for c := tree_node(t, n).first; c != 0 && !t.oom; c = tree_node(t, c).next {
+	for c := tree_node(t, n).first; c != 0 && !t.oom && !t.too_many; c = tree_node(t, c).next {
 		copy_tree(t, c, content)
 	}
 }
 
-@(private)
+@(private = "file")
 nearest_select :: proc(t: ^Html_Tree, n: u32) -> u32 {
 	optgroup := false
 	for a := tree_node(t, n).parent; a != 0; a = tree_node(t, a).parent {
@@ -47,7 +47,7 @@ nearest_select :: proc(t: ^Html_Tree, n: u32) -> u32 {
 	return 0
 }
 
-@(private)
+@(private = "file")
 selected_option :: proc(t: ^Html_Tree, sel: u32) -> u32 {
 	first, chosen := u32(0), u32(0)
 	for m := next_in(t, sel, sel); m != 0; m = next_in(t, sel, m) {
@@ -66,7 +66,7 @@ selected_option :: proc(t: ^Html_Tree, sel: u32) -> u32 {
 	return chosen if chosen != 0 else first
 }
 
-@(private)
+@(private = "file")
 enabled_selectedcontent :: proc(t: ^Html_Tree, sel: u32) -> u32 {
 	for m := next_in(t, sel, sel); m != 0; m = next_in(t, sel, m) {
 		if !is_html(tree_node(t, m), .Selectedcontent) {
@@ -94,7 +94,7 @@ next_in :: proc(t: ^Html_Tree, root, m: u32) -> u32 {
 	return 0
 }
 
-@(private)
+@(private = "file")
 node_has_attr :: proc(t: ^Html_Tree, n: u32, name: string) -> bool {
 	node := tree_node(t, n)
 	found, _ := attr_value_is(t, t.attrs[node.a:][:node.b], name, "")
@@ -102,7 +102,7 @@ node_has_attr :: proc(t: ^Html_Tree, n: u32, name: string) -> bool {
 }
 
 // Appends a copy of node `n` and its descendants to `parent` iteratively using `t.ctx.allocator`.
-@(private)
+@(private = "file")
 copy_tree :: proc(t: ^Html_Tree, n, parent: u32) {
 	Copy_Item :: struct {
 		src:    u32,
@@ -115,7 +115,7 @@ copy_tree :: proc(t: ^Html_Tree, n, parent: u32) {
 		t.oom = true
 		return
 	}
-	for len(stack) > 0 && !t.oom {
+	for len(stack) > 0 && !t.oom && !t.too_many {
 		item := pop(&stack)
 		c := tree_node(t, item.src)^
 		if c.kind == .Element && c.b > 0 {
@@ -125,14 +125,14 @@ copy_tree :: proc(t: ^Html_Tree, n, parent: u32) {
 		c.flags = c.flags - {.Open, .Moved, .Has_Elem, .In_Active} + {.Cloned}
 		if c.kind == .Text {
 			first := add_piece(t, t.pieces[c.a].span)
-			if t.oom {
+			if first == 0 {
 				return
 			}
 			last := first
 			for p := c.a; p != c.b; {
 				p = t.pieces[p].next
 				q := add_piece(t, t.pieces[p].span)
-				if t.oom {
+				if q == 0 {
 					return
 				}
 				t.pieces[last].next = q
@@ -141,7 +141,7 @@ copy_tree :: proc(t: ^Html_Tree, n, parent: u32) {
 			c.a, c.b = first, last
 		}
 		m := new_node(t, c)
-		if t.oom {
+		if m == 0 {
 			return
 		}
 		link(t, item.parent, m, 0)

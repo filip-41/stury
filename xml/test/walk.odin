@@ -381,3 +381,20 @@ ascii_compatible_encoding_declarations :: proc(t: ^testing.T) {
 		testing.expect_value(t, testkit.code_of(err2), "encoding")
 	}
 }
+
+@(test)
+truncated_xml_declaration_pseudo_attributes :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	for text in ([]string {
+			`<?xml version="1.0" encoding="UTF-8`,
+			`<?xml version="1.0" encoding=`,
+			`<?xml version="1.0" encoding`,
+			`<?xml version="1.0" standalone="yes`,
+			`<?xml version="1.0" standalone=`,
+			`<?xml version="1.0" standalone`,
+		}) {
+		err := xml.validate(transmute([]u8)text)
+		f, is_f := err.(xml.Fault)
+		testing.expectf(t, is_f && f.kind == .Truncated, "%q -> %v, want Truncated", text, err)
+	}
+}

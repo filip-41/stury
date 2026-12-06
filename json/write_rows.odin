@@ -15,11 +15,11 @@ import "stury:lib/ops/write"
 // write those as the walk's layout loop does, with their comments.
 
 // The longest token `rows_run` copies.
-@(private)
+@(private = "file")
 ROW_TOKEN :: 256
 
 // The most indent bytes a line of `rows_run` holds, at least one level of the widest indent.
-@(private)
+@(private = "file")
 ROW_INDENT :: 1024
 #assert(ROW_INDENT / 255 >= 1)
 
@@ -27,17 +27,17 @@ ROW_INDENT :: 1024
 // the room a row of indented text takes: a separator line, a key and a value of `ROW_TOKEN` bytes, the line of a
 // container it opens and of that container's close, and the block a copy or a line stores past its end, within
 // `ROOM_MAX` at `ROW_INDENT` bytes of indent.
-@(private)
+@(private = "file")
 ROW_HEADROOM :: 16
 #assert(3 * (ROW_INDENT + 18) + 2 * (ROW_TOKEN + 32) + 8 <= write.ROOM_MAX)
 
 // The room a row of compact text takes, which has no lines: a key and a value, and the bytes of a container that opens
 // and closes on the row and of the comma.
-@(private)
+@(private = "file")
 ROW_ROOM_COMPACT :: 2 * (ROW_TOKEN + 32) + 16
 
 // The fewest rows a chunk is worth starting with, before a sink's buffer is written out to give it room.
-@(private)
+@(private = "file")
 ROW_CHUNK_MIN :: 16
 
 // The levels the stack of `write_rows` holds in itself. Past them it comes from the write's allocator.
@@ -46,7 +46,7 @@ ROW_LEVELS :: 64
 #assert(ROW_LEVELS > 0, "the stack doubles as it grows")
 
 // An open container: the node its subtree ends before, and its close bracket.
-@(private)
+@(private = "file")
 Open_Container :: struct {
 	end:   tape.Node_Index,
 	close: u32,
@@ -63,7 +63,7 @@ Rows_Text :: enum {
 }
 
 // Precomputed SIMD indent vectors used only when `PRETTY` is true, keeping compact `Rows` free of SIMD spills.
-@(private)
+@(private = "file")
 Rows_Fill :: struct {
 	head:  #simd[16]u8, // a line end and 15 bytes of indent
 	comma: #simd[16]u8, // a comma, a line end and 14 bytes of indent
@@ -85,7 +85,7 @@ Rows :: struct($PRETTY: bool) {
 	fill:  [int(PRETTY)]Rows_Fill,
 }
 
-@(private)
+@(private = "file")
 make_rows_fill :: #force_inline proc "contextless" (word: u64) -> Rows_Fill {
 	when ODIN_ENDIAN == .Little {
 		return {
@@ -106,7 +106,7 @@ make_rows_fill :: #force_inline proc "contextless" (word: u64) -> Rows_Fill {
 
 // The first node whose token a block copy may read past the source, so `rows_run` leaves it and every later row to
 // the rare path: a token is copied in blocks of 16 bytes, at least 32 bytes, from the byte before its span.
-@(private)
+@(private = "file")
 rows_copy_end :: proc "contextless" (doc: ^tape.Document) -> tape.Node_Index #no_bounds_check {
 	for i := len(doc.nodes); i > 0; i -= 1 {
 		t := doc.nodes[i - 1]
@@ -242,7 +242,7 @@ write_rows :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, $PRETTY: bool, $
 }
 
 // Packs `kind`, `role`, and `spelling` of `t` into a single `u32` (little-endian bit layout).
-@(private)
+@(private = "file")
 node_word :: #force_inline proc "contextless" (t: ^tape.Node) -> u32 {
 	when ODIN_ENDIAN == .Little {
 		return (^u32)(&t.kind)^
@@ -254,7 +254,7 @@ node_word :: #force_inline proc "contextless" (t: ^tape.Node) -> u32 {
 // The rows from row `i`, with nothing owed before it, up to `c.stop`, a row and its key at a time. A value is written
 // with its key, with no test between. Returns the row it stopped at, and `after` says what is owed before it. It calls
 // nothing and holds the cursor in a local, so the loop keeps every value in a register.
-@(private)
+@(private = "file")
 rows_run :: #force_no_inline proc "contextless" (r: ^Rows($PRETTY), nodes: [^]tape.Node, src: [^]u8, i: tape.Node_Index, $WIDTH: int, $TEXT: Rows_Text) -> tape.Node_Index #no_bounds_check {
 	// `kind`, `role` and `spelling` are one word of a node, and a JSON key is a string. The route holds no string a
 	// tolerance read, and under `ascii` a string with no ASCII mark goes to the rare path, which respells it.
@@ -365,7 +365,7 @@ rows_run :: #force_no_inline proc "contextless" (r: ^Rows($PRETTY), nodes: [^]ta
 
 // Closes every container that ends before row `i` and writes the separator before that row. Returns false with
 // `after` set when `i` is where the chunk stops. `c.end` is held at `c.stop`, so this is the one test a row takes.
-@(private)
+@(private = "file")
 before_row :: #force_inline proc "contextless" (c: ^Rows($PRETTY), i: tape.Node_Index, $WIDTH: int) -> bool #no_bounds_check {
 	p := c.p
 	for c.end == i {
@@ -441,203 +441,14 @@ rows_rare :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, 
 // than one per `rows_rare` instance. The span is in bounds by the document's own invariant: a node's `lo` and `n` name
 // bytes of `w.doc.src` from its first byte, so `src[lo:][:n]` ends at `lo + n <= len(src)`, and its `lo` is at most the
 // text's length, which `span_bytes` reads past only to compare.
-@(private, cold)
+@(private = "file", cold)
 rows_scalar :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, i: tape.Node_Index, $SPEC: Spec) -> bool {
 	return put_scalar(out, w, l, i, SPEC)
 }
 
-// `step_value` of the facts path, out of line for the reason `rows_scalar` gives: `put_scalar` writes a number's span
-// through `tape.span_bytes`, and the checks of its two slices belong in one copy of the step, not in each
-// `rows_fact_value`. The scalar's span is in bounds as `rows_scalar` says.
-@(private, cold)
-rows_fact_step :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, s: write.Step, $T: Spec, $PRETTY: bool) -> bool {
-	return step_value(out, w, l, s, T, true, false, PRETTY)
-}
-
-// A container with facts the rows route has open, whose facts are written at its close.
-@(private)
-Fact_Container :: struct {
-	end:   tape.Node_Index,
-	level: int, // its place on the stack of rows
-	facts: []tape.Fact,
-}
-
-// What the rows route of a document with facts keeps beside its rows.
-@(private)
-Rows_Facts :: struct {
-	spec:   Spec,
-	row:    tape.Node_Index, // the first row from the one being written whose value holds facts, else the largest
-	frames: [dynamic]Fact_Container, // the open containers with facts, the innermost last
-}
-
-// Where the innermost open container with facts ends, else the largest index.
-@(private)
-fact_container_end :: #force_inline proc "contextless" (f: ^Rows_Facts) -> tape.Node_Index {
-	if n := len(f.frames); n > 0 {
-		return f.frames[n - 1].end
-	}
-	return max(tape.Node_Index)
-}
-
-// Whether the container at `level` of the stack of rows has facts.
-@(private)
-fact_container_closes :: #force_inline proc "contextless" (f: ^Rows_Facts, level: int) -> bool {
-	n := len(f.frames)
-	return n > 0 && f.frames[n - 1].level == level
-}
-
-// Whether any of `facts` has a kind in `kinds`.
-@(private)
-has_fact_kind :: proc "contextless" (facts: []tape.Fact, kinds: tape.Facts) -> bool {
-	for f in facts {
-		if f.kind in kinds {
-			return true
-		}
-	}
-	return false
-}
-
-// The step of value `at`, as `tree_next` gives it, for the rows route's facts path. `first` is whether the value is
-// the first of its container, `key` its member's key or `NO_NODE`. Invariant: `at` is a valid index in `w.doc.nodes`.
-@(private = "file", require_results)
-value_step :: proc "contextless" (w: ^write.Tree, at, key: tape.Node_Index, depth: int, first: bool) -> write.Step #no_bounds_check {
-	lo := write.node_facts(w, at)
-	return {facts = w.facts[lo:w.fact], node = at, key = key, depth = depth, kind = .Scalar if w.nodes[at].kind < .Array else .Open, first = first}
-}
-
-// The first row from `i` of a walk by rows whose value holds facts, a member's row being its key's, else the largest
-// index. Facts on a key are no step's, and are dropped as the facts before a value are.
-// Invariant: `0 <= w.fact <= len(w.facts)`, every fact node `< w.end` is in `w.doc.nodes`, and object keys occupy 1 node.
-@(private = "file", require_results)
-fact_row :: proc "contextless" (w: ^write.Tree, i: tape.Node_Index) -> tape.Node_Index #no_bounds_check {
-	for w.fact < len(w.facts) {
-		at := w.facts[w.fact].node
-		if at >= w.end {
-			break
-		}
-		if w.nodes[at].role != .Key {
-			row := at - 1 if at > i && w.nodes[at - 1].role == .Key else at
-			if row >= i {
-				return row
-			}
-		}
-		w.dropped += {w.facts[w.fact].kind} & w.holds
-		w.fact += 1
-	}
-	return max(tape.Node_Index)
-}
-
-// Writes row `i`, and a member's value with its key, and returns the row after. A row that holds facts, or that follows
-// a value whose comments are owed, takes the facts path.
-@(private)
-rows_row :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, r: ^Rows($PRETTY), held: ^int, f: ^Rows_Facts, i: tape.Node_Index, $TEXT: Rows_Text) -> (next: tape.Node_Index, ok: bool) {
-	if i == f.row || l.pending != nil {
-		return rows_fact_value(out, w, l, r, held, f, i)
-	}
-	return i + 1, rows_rare(out, w, l, r, held, i, Spec.Json5 when TEXT == .Json5 else Spec.Json)
-}
-
-// `rows_fact_value_as` for the spec of the write.
-@(private, cold)
-rows_fact_value :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, r: ^Rows($PRETTY), held: ^int, f: ^Rows_Facts, i: tape.Node_Index) -> (tape.Node_Index, bool) {
-	if f.spec == .Jsonc {
-		return rows_fact_value_as(out, w, l, r, held, f, i, .Jsonc)
-	}
-	return rows_fact_value_as(out, w, l, r, held, f, i, .Json5)
-}
-
-// Writes the value of row `i`, or the member whose key it is, as the layout loop of `write_tree` does, with the comments
-// on it, and opens its container. Returns the row after, and false with `w.err` set when it cannot.
-// Invariant: `i` (and `i + 1` for a key) lies in `w.nodes`, and `r.stack[r.top + 1]` is valid after `grow_stack`.
-@(private)
-rows_fact_value_as :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, r: ^Rows($PRETTY), held: ^int, f: ^Rows_Facts, i: tape.Node_Index, $T: Spec) -> (tape.Node_Index, bool) #no_bounds_check {
-	at, key := i, tape.NO_NODE
-	if w.nodes[i].role == .Key {
-		key, at = i, i + 1
-	}
-	t := w.nodes[at]
-	if t.kind >= .Array {
-		if t.spelling & tape.CONTAINER_PARTIAL != 0 {
-			w.err = write.Refused{at, .Partial}
-			return i, false
-		}
-		if r.top + 1 == held^ {
-			if aerr := hook.grow_stack(&r.stack, held, ROW_LEVELS, w.allocator); aerr != nil {
-				w.err = aerr
-				return i, false
-			}
-		}
-	}
-	s := value_step(w, at, key, r.top, r.after != 2)
-	l.line_value, l.wrote = r.after == 2, r.top > 0 || r.after != 0
-	if !rows_fact_step(out, w, l, s, T, PRETTY) {
-		return i, false
-	}
-	if t.kind < .Array {
-		r.after = 2
-		if !has_fact_kind(l.pending, {.Comment_Inline}) {
-			l.pending = nil
-		}
-		return at + 1, true
-	}
-	open := bracket_of(t.kind)
-	r.top += 1
-	r.stack[r.top] = {at + tape.Node_Index(t.n), u32(open) + 2}
-	r.after = 1
-	if has_fact_kind(s.facts, {.Comment_Inline, .Comment_Foot}) {
-		if _, err := append(&f.frames, Fact_Container{end = at + tape.Node_Index(t.n), level = r.top, facts = s.facts}); err != nil {
-			w.err = err
-			return i, false
-		}
-	}
-	return at + 1, true
-}
-
-// `rows_fact_close_as` for the spec of the write.
-@(private, cold)
-rows_fact_close :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, r: ^Rows($PRETTY), f: ^Rows_Facts) {
-	if f.spec == .Jsonc {
-		rows_fact_close_as(out, w, l, r, f, .Jsonc)
-	} else {
-		rows_fact_close_as(out, w, l, r, f, .Json5)
-	}
-}
-
-// Writes the close of the innermost container as the layout loop of `write_tree` does, with the comments before it, and
-// its own after.
-// Invariant: `1 <= r.top < held` and `len(f.frames) > 0` when `fact_container_closes(f, r.top)` holds.
-@(private)
-rows_fact_close_as :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, r: ^Rows($PRETTY), f: ^Rows_Facts, $T: Spec) #no_bounds_check {
-	s := write.Step{depth = r.top - 1, kind = .Close, first = r.after == 1}
-	if fact_container_closes(f, r.top) {
-		s.facts = f.frames[len(f.frames) - 1].facts
-		pop(&f.frames)
-	}
-	l.line_value, l.wrote = r.after == 2, true
-	step_close(out, w, l, s, u8(r.stack[r.top].close), T, true, PRETTY)
-	if !has_fact_kind(l.pending, {.Comment_Inline}) {
-		l.pending = nil
-	}
-	r.top -= 1
-	r.after = 2
-}
-
-// The comments after the last value of the text, for the spec of the write.
-@(private, cold)
-rows_fact_end :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, spec: Spec, $PRETTY: bool) {
-	if w.err != nil {
-		return
-	}
-	if spec == .Jsonc {
-		end_comments(out, w, l, .Jsonc, PRETTY)
-	} else {
-		end_comments(out, w, l, .Json5, PRETTY)
-	}
-}
-
 // Writes the close of the innermost container, with the line before it.
 // Invariant: `write_rows` loops only while `r.top > 0` (`1 <= r.top < held`).
-@(private, cold)
+@(private = "file", cold)
 rows_close :: #force_no_inline proc(out: ^write.Out, l: ^Layout, r: ^Rows($PRETTY)) #no_bounds_check {
 	when PRETTY {
 		if r.after == 2 {
@@ -649,10 +460,9 @@ rows_close :: #force_no_inline proc(out: ^write.Out, l: ^Layout, r: ^Rows($PRETT
 	r.after = 2
 }
 
-
 // A line end and `n - 1` bytes of indent at `p`, from `v`, a block that opens with the line end, and `fill`. Stores up
 // to 15 bytes past them.
-@(private)
+@(private = "file")
 line_start :: #force_inline proc "contextless" (p: [^]u8, v, fill: #simd[16]u8, n: int) -> [^]u8 #no_bounds_check {
 	kernel.store16(p, v)
 	for k := 16; k < n; k += 16 {
@@ -664,7 +474,7 @@ line_start :: #force_inline proc "contextless" (p: [^]u8, v, fill: #simd[16]u8, 
 // Copies the `n` bytes of a token from `src` to `dst` in 16-byte blocks and returns true, or returns false past
 // `ROW_TOKEN` with `dst` unspecified. It reads and stores up to 31 bytes past them. Blocks from both ends overlap, so a
 // length within a class takes no branch.
-@(private)
+@(private = "file")
 copy_token :: #force_inline proc "contextless" (dst, src: [^]u8, n: u32) -> bool #no_bounds_check {
 	block :: #force_inline proc "contextless" (dst, src: [^]u8, k: u32) {
 		kernel.store16(dst[k:], kernel.load16(src[k:]))

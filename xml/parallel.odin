@@ -25,15 +25,15 @@ import "stury:lib/ops/build"
 
 // The bytes of the block each part's walk takes its memory from, as no walk on another thread may call the read's
 // allocator.
-@(private)
+@(private = "file")
 PART_MEMORY :: 16 << 10
 
 // The elements a part's scan holds open at once. A part that opens more is built on one thread.
-@(private)
+@(private = "file")
 PART_LEVELS :: 256
 
 // A start tag open at a seam: its `<` and its length through its `>`, and in a part's scan whether a child followed it.
-@(private)
+@(private = "file")
 Part_Open :: struct {
 	lo:    u64,
 	tag_n: u32,
@@ -41,7 +41,7 @@ Part_Open :: struct {
 }
 
 // What the scan of a part found, and where its seam's open elements lie in the plan's `opens`.
-@(private)
+@(private = "file")
 Part_Scan :: struct {
 	pops:     int, // the end tags that close elements open at its seam
 	locals:   int, // the start tags still open at its end, in its block of the plan's `locals`
@@ -54,7 +54,7 @@ Part_Scan :: struct {
 	opens_n:  int,
 }
 
-@(private)
+@(private = "file")
 Part_Plan :: struct {
 	src:         []u8,
 	seams:       []int,
@@ -165,7 +165,7 @@ build_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocato
 
 // The seam after byte `from` of `src` when `from` lies in content: the byte past the first `</` and the `>` after it,
 // or the text's end for none.
-@(private)
+@(private = "file")
 seam_after :: proc "contextless" (src: []u8, from: int) -> int #no_bounds_check {
 	i := from
 	for i < len(src) {
@@ -189,7 +189,7 @@ seam_after :: proc "contextless" (src: []u8, from: int) -> int #no_bounds_check 
 // blocks of 64 bytes whose masks of `<`, `>`, quotes and white space step from one markup byte to the next. A
 // comment, an instruction or a CDATA section is read past by its close. A part before the `last` must end at the byte
 // past an end tag. Bytes up to U+0020 count as white space, which only a text the walk refuses holds otherwise.
-@(private)
+@(private = "file")
 part_scan :: proc "contextless" (src: []u8, lo, hi: int, last: bool, locals: []Part_Open) -> (s: Part_Scan) #no_bounds_check {
 	Mode :: enum u8 {
 		Text,
@@ -299,7 +299,7 @@ part_scan :: proc "contextless" (src: []u8, lo, hi: int, last: bool, locals: []P
 
 // Carries the open elements of the plan's scans from part to part and plans `parts` from them. False when a scan
 // failed, a part closes more elements than its seam has open, or a seam lies outside the root.
-@(private)
+@(private = "file")
 plan_opens :: proc(plan: ^Part_Plan, parts: []build.Part) -> bool {
 	stack := make([dynamic]Part_Open, plan.opens.allocator)
 	defer delete(stack)
@@ -346,7 +346,7 @@ plan_opens :: proc(plan: ^Part_Plan, parts: []build.Part) -> bool {
 
 // Walks part `k` of `parts` into segment `s`, from its seam's open elements, and settles the part's error: a part
 // before the last proves the next part's seam or is astray.
-@(private)
+@(private = "file")
 walk_part :: proc(src: []u8, parts: []build.Part, k: int, s: ^build.Segment, opts: Options, plan: ^Part_Plan) {
 	p := &parts[k]
 	last := k == len(parts) - 1
@@ -369,6 +369,12 @@ walk_part :: proc(src: []u8, parts: []build.Part, k: int, s: ^build.Segment, opt
 	r: u64
 	if k == 0 {
 		r = prolog(&w, text, 0, s.regs.a, s.regs.b, s.regs.c, build.builder_hook_facts)
+		// An ASCII-compatible encoding declaration (`ISO-8859-1` / `US-ASCII`) only scanned `src[:p.to]` in part 0;
+		// reject non-ASCII bytes in later parts via serial fallback to preserve the exact `.Encoding` fault.
+		if w.ascii_encoding && !bytes_all_ascii(end, raw_data(src)[len(src):]) {
+			p.astray = true
+			return
+		}
 	} else {
 		sc := plan.scans[k]
 		d := u64(sc.opens_n)
@@ -376,7 +382,7 @@ walk_part :: proc(src: []u8, parts: []build.Part, k: int, s: ^build.Segment, opt
 			p.astray = true
 			return
 		}
-		r = enter_content(raw_data(src)[p.from:], end, d, &w, s.regs.a, s.regs.b, s.regs.c, build.builder_hook_facts)
+		r = enter_state(.Content, raw_data(src)[p.from:], end, d, &w, s.regs.a, s.regs.b, s.regs.c, build.builder_hook_facts)
 	}
 	if !last && u8(r) == hook.WALK_MORE {
 		next := plan.scans[k + 1]
@@ -396,7 +402,7 @@ walk_part :: proc(src: []u8, parts: []build.Part, k: int, s: ^build.Segment, opt
 
 // Sets the frames of walk `w` for the elements `opens` open at seam `at`, each with its `Object` given and a child
 // ended, and declares their namespaces. False for a tag no walk reads so, which a walk of a part before refuses.
-@(private)
+@(private = "file")
 seam_frames :: proc "contextless" (w: ^Walk($H, $LAX), opens: []Part_Open, at: u64) -> bool #no_bounds_check {
 	for o, i in opens {
 		tag := w.base[o.lo:]
@@ -451,7 +457,7 @@ seam_frames :: proc "contextless" (w: ^Walk($H, $LAX), opens: []Part_Open, at: u
 
 // Whether walk `w`, paused as `pause` says, stands at seam `at` in the state the walk of the part from it starts in:
 // in content, with the elements `opens` open as `seam_frames` sets them.
-@(private)
+@(private = "file")
 seam_proved :: proc "contextless" (w: ^Walk($H, $LAX), pause: ^Pause, opens: []Part_Open, at: u64) -> bool {
 	if pause.place != .Content || pause.at != at || pause.depth != u64(len(opens)) || len(opens) == 0 {
 		return false

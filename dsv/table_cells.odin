@@ -250,18 +250,28 @@ put_verbatim_run :: proc(t: ^Table_Write, first: tape.Node_Index, left, row_cell
 		t.translate = false
 		return -1
 	}
-	if has_special(t, run) {
-		return -1
+	n := len(run)
+	out := t.out
+	p: [^]u8
+	if intrinsics.expect(out.err == nil && out.size - out.cursor >= n, true) {
+		p = out.buf[out.cursor:]
+		if !copy_if_no_special(&t.tables, t.cells, p, raw_data(run), n) {
+			return -1
+		}
+	} else {
+		if has_special(t, run) {
+			return -1
+		}
+		p = write.room(out, n)
+		if p == nil {
+			return k
+		}
+		intrinsics.mem_copy_non_overlapping(p, raw_data(run), n)
 	}
-	p := write.room(t.out, len(run))
-	if p == nil {
-		return k
-	}
-	intrinsics.mem_copy_non_overlapping(p, raw_data(run), len(run))
 	for c in 1 ..< k {
 		p[nodes[c].lo - 1 - lo] = t.d.delimiter
 	}
-	t.out.cursor += len(run)
+	out.cursor += n
 	return k
 }
 
@@ -469,29 +479,29 @@ has_special :: #force_inline proc "contextless" (t: ^Table_Write, b: []u8) -> bo
 }
 
 when !kernel.NO_SIMD {
+	@(private = "file")
+	has_special16 :: #force_inline proc "contextless" (v: Lanes16, probe: ^[SPECIAL_MAX]Lanes16, $N: int) -> bool #no_bounds_check {
+		hit := simd.lanes_eq(v, probe[0]) | simd.lanes_eq(v, probe[1]) | simd.lanes_eq(v, probe[2]) | simd.lanes_eq(v, probe[3])
+		when N >= 5 {
+			hit |= simd.lanes_eq(v, probe[4])
+		}
+		when N >= 6 {
+			hit |= simd.lanes_eq(v, probe[5])
+		}
+		return kernel.any_lane16(hit)
+	}
+
 	// Invariant: `len(b) >= 16` so `len(b) - 16 >= 0` and every 16-byte load stays within `b`.
 	@(private = "file")
 	has_special_long_lanes :: #force_inline proc "contextless" (probe: ^[SPECIAL_MAX]Lanes16, b: []u8, $N: int) -> bool #no_bounds_check {
-		// Invariant: `p` points to at least 16 readable bytes and `probe` holds `SPECIAL_MAX` (6) splats.
-		check :: #force_inline proc "contextless" (probe: ^[SPECIAL_MAX]Lanes16, p: [^]u8, $N: int) -> bool #no_bounds_check {
-			v := kernel.load16(p)
-			hit := simd.lanes_eq(v, probe[0]) | simd.lanes_eq(v, probe[1]) | simd.lanes_eq(v, probe[2]) | simd.lanes_eq(v, probe[3])
-			when N >= 5 {
-				hit |= simd.lanes_eq(v, probe[4])
-			}
-			when N >= 6 {
-				hit |= simd.lanes_eq(v, probe[5])
-			}
-			return kernel.any_lane16(hit)
-		}
 		p := raw_data(b)
 		i := 0
 		for ; i + 16 <= len(b); i += 16 {
-			if check(probe, p[i:], N) {
+			if has_special16(kernel.load16(p[i:]), probe, N) {
 				return true
 			}
 		}
-		return i < len(b) && check(probe, p[len(b) - 16:], N)
+		return i < len(b) && has_special16(kernel.load16(p[len(b) - 16:]), probe, N)
 	}
 
 	// Invariant: `len(b) >= 16`, satisfying `has_special_long_lanes`.
@@ -505,4 +515,50 @@ when !kernel.NO_SIMD {
 		}
 		return has_special_long_lanes(&tb.probe, b, 4)
 	}
+
+	// Single-pass 16-byte SIMD check + copy for `put_verbatim_run`'s translate path; returns false if any byte is special.
+	// Invariant: `n >= 16` and `dst`/`src` each cover at least `n` non-overlapping bytes.
+	@(private = "file")
+	copy_no_special_lanes :: #force_inline proc "contextless" (dst, src: [^]u8, n: int, probe: ^[SPECIAL_MAX]Lanes16, $N: int) -> bool #no_bounds_check {
+		step :: #force_inline proc "contextless" (dst, src: [^]u8, probe: ^[SPECIAL_MAX]Lanes16, $N: int) -> bool #no_bounds_check {
+			v := kernel.load16(src)
+			if intrinsics.expect(has_special16(v, probe, N), false) {
+				return false
+			}
+			kernel.store16(dst, v)
+			return true
+		}
+		i := 0
+		for ; i + 16 <= n; i += 16 {
+			if !step(dst[i:], src[i:], probe, N) {
+				return false
+			}
+		}
+		return i == n || step(dst[n - 16:], src[n - 16:], probe, N)
+	}
+}
+
+// Copies `src[:n]` to `dst[:n]` in one pass if no byte is in `tb.special`; returns false on a special byte (leaving
+// caller cursor unchanged). Invariant: `dst` and `src` do not overlap and each holds at least `n` bytes.
+@(private = "file")
+copy_if_no_special :: #force_inline proc "contextless" (tb: ^Cell_Tables, cells: Cells, dst, src: [^]u8, n: int) -> bool #no_bounds_check {
+	when !kernel.NO_SIMD {
+		if n >= 16 {
+			if cells == .Escaped {
+				if tb.probe_count <= 5 {
+					return copy_no_special_lanes(dst, src, n, &tb.probe, 5)
+				}
+				return copy_no_special_lanes(dst, src, n, &tb.probe, 6)
+			}
+			return copy_no_special_lanes(dst, src, n, &tb.probe, 4)
+		}
+	}
+	for i in 0 ..< n {
+		c := src[i]
+		if tb.special[c] {
+			return false
+		}
+		dst[i] = c
+	}
+	return true
 }

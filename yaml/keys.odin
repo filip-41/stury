@@ -21,17 +21,17 @@ Key_Frame :: struct {
 	runs_hi: u32,
 }
 
-@(private)
+@(private = "file")
 Key_Entry :: struct {
 	tok:  tape.Token,
 	hash: u32,
 	next: u32,
 }
 
-@(private)
+@(private = "file")
 NO_KEY :: max(u32)
 
-@(private)
+@(private = "file")
 KEY_SLOTS :: 64
 
 @(private)
@@ -57,8 +57,8 @@ keys_reset :: proc(k: ^Key_Table) {
 
 @(private)
 keys_open :: proc(k: ^Key_Table, object: bool, runs_lo: u32) -> bool {
-	_, err := append(&k.frames, Key_Frame{first = u32(len(k.keys)), object = object, runs_lo = runs_lo, runs_hi = runs_lo})
-	return err == nil
+	n, err := append(&k.frames, Key_Frame{first = u32(len(k.keys)), object = object, runs_lo = runs_lo, runs_hi = runs_lo})
+	return err == nil && n == 1
 }
 
 @(private)
@@ -74,15 +74,16 @@ keys_close :: proc(k: ^Key_Table) {
 	resize(&k.keys, int(f.first))
 }
 
-@(private)
+@(private = "file")
 keys_grow :: proc(k: ^Key_Table) -> bool {
 	n := max(KEY_SLOTS, 2 * len(k.heads))
 	alloc := k.heads.allocator
-	delete(k.heads)
 	heads, err := make([dynamic]u32, n, alloc)
-	if err != nil {
+	if err != nil || len(heads) < n {
+		delete(heads)
 		return false
 	}
+	delete(k.heads)
 	k.heads = heads
 	for &h in k.heads {
 		h = NO_KEY
@@ -118,7 +119,7 @@ key_enter :: proc(k: ^Key_Table, t: tape.Token, src: []u8) -> (repeated, ok: boo
 	slot := h & mask
 	idx := u32(len(k.keys))
 	entry := Key_Entry{tok = t, hash = h, next = k.heads[slot]}
-	if _, err := append(&k.keys, entry); err != nil {
+	if n, err := append(&k.keys, entry); err != nil || n != 1 {
 		return false, false
 	}
 	k.heads[slot] = idx

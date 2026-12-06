@@ -108,9 +108,9 @@ resume :: proc "contextless" (w: ^Walk($H, $LAX), src: []u8, end: [^]u8, hs: hoo
 	p := w.base[pc.at:]
 	switch pc.place {
 	case .Prolog:  return prolog(w, src, 0, hs.a, hs.b, hs.c, on)
-	case .Content: return enter_content(p, end, pc.depth, w, hs.a, hs.b, hs.c, on)
-	case .Member:  return enter_member(p, end, pc.depth, w, hs.a, hs.b, hs.c, on)
-	case .Epilog:  return enter_epilog(p, end, pc.depth, w, hs.a, hs.b, hs.c, on)
+	case .Content: return enter_state(.Content, p, end, pc.depth, w, hs.a, hs.b, hs.c, on)
+	case .Member:  return enter_state(.Member, p, end, pc.depth, w, hs.a, hs.b, hs.c, on)
+	case .Epilog:  return enter_state(.Epilog, p, end, pc.depth, w, hs.a, hs.b, hs.c, on)
 	}
 	return 0
 }
@@ -131,7 +131,7 @@ Units :: struct {
 	rooted: bool, // a start tag ended, so the prolog is whole
 }
 
-@(private)
+@(private = "file")
 Unit_State :: enum u8 {
 	Text,
 	Open, // past a `<`
@@ -150,14 +150,14 @@ Unit_State :: enum u8 {
 }
 
 // The bytes that end a run of a start tag outside a quote: `>` and the quotes.
-@(private, rodata)
+@(private = "file", rodata)
 TAG_STOP := [256]bool{'>' = true, '"' = true, '\'' = true}
 
-@(private)
+@(private = "file")
 MAX_BACKOFF :: 16
 
 // The states `units_block` frames from.
-@(private)
+@(private = "file")
 BLOCK_STATES :: bit_set[Unit_State]{.Text, .End_Tag, .Tag}
 
 // Frames the units of `base` from `u.at` up to `to`, with `BLOCKS` a block at a time where `units_block` takes one, and
@@ -331,7 +331,7 @@ units_frame :: proc "contextless" (u: ^Units, base: [^]u8, to: u64, $BLOCKS: boo
 // quote and no `<!` or `<?` that a tag's reading depends on, and no `<` as the last byte, whose next byte is the next
 // block's. Only the `<` and `>` bytes move the state then, in text order. Returns false for any other block, which the
 // byte machine reads.
-@(private)
+@(private = "file")
 units_block :: #force_inline proc "contextless" (u: ^Units, base: [^]u8, i: u64) -> bool #no_bounds_check {
 	if u.state == .Tag && u.quote != 0 {
 		return false
@@ -387,10 +387,29 @@ units_block :: #force_inline proc "contextless" (u: ^Units, base: [^]u8, i: u64)
 }
 
 // Ends the unit whose construct ends before `at`. A comment or instruction (`misc`) leaves `whole` to the unit after it.
-@(private)
+@(private = "file")
 unit_end :: #force_inline proc "contextless" (u: ^Units, at: u64, misc: bool) {
 	if !misc {
 		u.whole = at
 	}
 	u.state = .Text
+}
+
+when ODIN_TEST {
+	// Whether the units of a text in pieces framed in blocks are those the byte machine frames: `text` framed to `cut`
+	// and then to its end, once each way. Only a test build holds it.
+	units_agree :: proc "contextless" (text: []u8, cut: int) -> bool {
+		blocks, bytes: Units
+		units_frame(&blocks, raw_data(text), u64(cut), true)
+		units_frame(&blocks, raw_data(text), u64(len(text)), true)
+		units_frame(&bytes, raw_data(text), u64(cut), false)
+		units_frame(&bytes, raw_data(text), u64(len(text)), false)
+		// Outside a tag the quote is no state.
+		for u in ([]^Units{&blocks, &bytes}) {
+			if u.state == .Text || u.state == .End_Tag {
+				u.quote = 0
+			}
+		}
+		return blocks == bytes
+	}
 }

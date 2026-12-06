@@ -37,7 +37,7 @@ Html_Load_Opts :: struct {
 	fopts:      Fragment_Options,
 }
 
-@(private)
+@(private = "file")
 load_raw :: #force_inline proc(
 	mv: model.Model_View, src: []u8, out: rawptr,
 	spec: Spec, fopts: Fragment_Options, sink: ^model.Sink, opts: model.Load_Opts, xml_opts: tape.Xml_Options, allocator: runtime.Allocator,

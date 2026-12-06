@@ -55,7 +55,7 @@ close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u
 
 // One past the first `]` or `}` from `p` of `src` outside a comment, the close of an array or inline table whose last
 // value ends at `p`.
-@(private)
+@(private = "file")
 bracket_after :: proc "contextless" (src: []u8, p: u64) -> u64 #no_bounds_check {
 	p := p
 	for p < u64(len(src)) {

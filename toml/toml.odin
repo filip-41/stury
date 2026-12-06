@@ -34,7 +34,7 @@ FORMATS := [Spec]tape.Format {
 
 // The facts a TOML text holds: its comments, and in its nodes' spellings a date-time's type and how a value is written,
 // read via `tape.date_kind` and `tape.style`.
-@(private)
+@(private = "file")
 FACTS :: tape.COMMENTS + {.Tag, .Style}
 
 // The format id of `.Toml_1_0`, the other following it.
@@ -116,7 +116,7 @@ walk :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, $on: 
 	return walk_text(src, S, false, opts, h, regs, allocator, &ctx, on)
 }
 
-@(private)
+@(private = "file")
 validate_as :: #force_no_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Options, allocator: runtime.Allocator) -> tape.Error {
 	when LAX {
 		if opts.pieces != nil {
@@ -130,7 +130,7 @@ validate_as :: #force_no_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Opti
 	return build.read_validate(src, &FORMATS[S], opts, allocator, -1, walk)
 }
 
-@(private)
+@(private = "file")
 build_as :: #force_no_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Options, caller: runtime.Allocator) -> (tape.Document, tape.Error) {
 	when LAX {
 		if opts.pieces != nil {
@@ -150,7 +150,7 @@ builder_finish_noop :: proc(doc: ^tape.Document, opts: tape.Options, rules: ^tap
 	return nil
 }
 
-@(private)
+@(private = "file")
 scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $S: Spec, $LAX: bool, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Document, tape.Error) {
 	when LAX {
 		if opts.pieces != nil {
@@ -165,7 +165,7 @@ scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $S: Spec, $LAX
 	return spelled_present(build.read_scan(src, demand, &FORMATS[S], read, opts, caller, nil, node_bound, walk))
 }
 
-@(private)
+@(private = "file")
 find_as :: #force_no_inline proc(src: []u8, path: []tape.Step, $S: Spec, $LAX: bool, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Span_Answer, tape.Error) {
 	when LAX {
 		if opts.pieces != nil {

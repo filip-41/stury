@@ -52,13 +52,13 @@ compose_walk :: proc(cx: ^Cx, root: Handle) -> Edit_Error {
 				emit_yaml_reflow(cx, h, u32(bn)) or_return
 				continue
 			}
-			if cx.frozen[bn] == .Anchored {
+			if frozen_of(cx, u32(bn)) == .Anchored {
 				if !cx.opts.reflow {
 					return edit.refuse(.Alias_Edit_Requires_Reflow, "editing an anchored node with live aliases requires reflow", bn, cx.lo[bn])
 				}
 				unshare_anchor(cx, u32(bn)) or_return
 			}
-			if cx.merge_of[bn] >= 0 {
+			if merge_of_node(cx, u32(bn)) >= 0 {
 				if !cx.opts.reflow {
 					return edit.refuse(.Alias_Edit_Requires_Reflow, "editing a YAML mapping with active merge keys (<<) requires reflow", bn, cx.lo[bn])
 				}
@@ -71,7 +71,7 @@ compose_walk :: proc(cx: ^Cx, root: Handle) -> Edit_Error {
 				}
 				continue
 			}
-			switch cx.frozen[bn] {
+			switch frozen_of(cx, u32(bn)) {
 			case .None:
 			case .Merged:   return edit.refuse(.Alias_Edit_Requires_Reflow, "cannot edit a document with active YAML merge keys (<<) without reflow", bn, cx.lo[bn])
 			case .Aliased:  return edit.refuse(.Alias_Edit_Requires_Reflow, "node is inside an alias expansion; requires reflow to unshare", bn, cx.lo[bn])
@@ -106,17 +106,25 @@ compose_walk :: proc(cx: ^Cx, root: Handle) -> Edit_Error {
 @(private)
 has_edited_duplicate_key :: proc(cx: ^Cx, n: ^edit.Edit_Node) -> (has_dup: bool, err: Edit_Error) {
 	if n.base == tape.NO_NODE || cx.doc.nodes[n.base].kind != .Object { return false, nil }
+	items := items_of(cx, u32(n.base)) or_return
+	if len(items) <= 1 { return false, nil }
 	Key_Count :: struct { count: int, edited: bool }
-	seen := make(map[string]Key_Count, 8, cx.a) or_return
+	seen := make(map[string]Key_Count, len(items), cx.a) or_return
 	edited_keys: map[string]struct{}
 	if n.state != .Container_Delta && n.delta != nil && (len(n.delta.deleted_keys) > 0 || len(n.delta.renamed_members) > 0) {
 		edited_keys = make(map[string]struct{}, len(n.delta.deleted_keys) + len(n.delta.renamed_members), cx.a) or_return
 		for dk in n.delta.deleted_keys { if _, merr := map_insert(&edited_keys, dk, struct{}{}); merr != nil { return false, merr } }
 		for r in n.delta.renamed_members { if _, merr := map_insert(&edited_keys, r.old_key, struct{}{}); merr != nil { return false, merr } }
 	}
-	for it in items_of(cx, u32(n.base)) or_return {
-		tk_tmp := edit.decode_node_text_tmp(cx.doc, tape.Node_Index(it.key), cx.a) or_return
-		tk := tk_tmp.text
+	for it in items {
+		kn := cx.doc.nodes[it.key]
+		tk: string
+		if (kn.kind == .String || kn.kind == .Plain) && kn.spelling & tape.SPELLING_DECODE == 0 {
+			tk = string(tape.span_bytes(cx.doc, kn.lo, kn.n))
+		} else {
+			tk_tmp := edit.decode_node_text_tmp(cx.doc, tape.Node_Index(it.key), cx.a) or_return
+			tk = tk_tmp.text
+		}
 		is_ed := n.state == .Container_Delta || (tk in edited_keys)
 		if !is_ed {
 			if ch, has := cx.ov.by_base[tape.Node_Index(it.value)]; has {
@@ -136,11 +144,11 @@ has_edited_duplicate_key :: proc(cx: ^Cx, n: ^edit.Edit_Node) -> (has_dup: bool,
 
 @(private)
 apply_key_replace :: proc(cx: ^Cx, k: u32, n: ^edit.Edit_Node) -> Edit_Error {
-	if cx.frozen[k] != .None {
+	if fk := frozen_of(cx, k); fk != .None {
 		if !cx.opts.reflow { return edit.refuse(.Alias_Edit_Requires_Reflow, "cannot rename aliased, anchored, or merged key without reflow", tape.Node_Index(k)) }
-		if cx.frozen[k] == .Anchored {
+		if fk == .Anchored {
 			anc := k
-			for cx.parent[anc] != NIL && cx.frozen[cx.parent[anc]] == .Anchored { anc = cx.parent[anc] }
+			for cx.parent[anc] != NIL && frozen_of(cx, cx.parent[anc]) == .Anchored { anc = cx.parent[anc] }
 			unshare_anchor(cx, anc) or_return
 		} else {
 			return edit.refuse(.Alias_Edit_Requires_Reflow, "cannot rename aliased or merged key directly", tape.Node_Index(k))

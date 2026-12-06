@@ -40,22 +40,6 @@ Emitter :: struct($H: typeid, $LAX: bool) {
 	infer:       bool,
 }
 
-// Emits an already-constructed `Html_Tree` into `h` via the unified EOF emitter path (`pieces.odin` and reference tests).
-@(private)
-emit_tree_walk :: proc(
-	t: ^Html_Tree,
-	tree_spec: Tree_Spec,
-	opts: Options,
-	h: ^$H,
-	regs: ^hook.Regs,
-	steps: u64,
-	keep_state: ^Kept,
-	$LAX: bool,
-	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
-) -> u64 {
-	return u64(stream_emit_eof(t, tree_spec, opts, h, regs, steps, keep_state, LAX, on))
-}
-
 @(private)
 head_end :: proc(e: ^Emitter($H, $LAX), from, end: u32) -> u32 {
 	lead := from
@@ -105,7 +89,7 @@ give_open :: #force_inline proc(
 	return true
 }
 
-@(private, cold)
+@(private = "file", cold)
 emit_single_text_infer :: #force_no_inline proc(
 	e: ^Emitter($H, $LAX),
 	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),

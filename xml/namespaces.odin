@@ -8,9 +8,9 @@ import "stury:lib/core/tape"
 // Namespaces in XML 1.0: the declarations in scope while a walk reads, and the judgement of the names of a tag against
 // them. An element's prefix may be declared by an attribute that follows the name, so a tag is judged at its end.
 
-@(private)
+@(private = "file")
 XML_URI :: tape.XML_NAMESPACE
-@(private)
+@(private = "file")
 XMLNS_URI :: "http://www.w3.org/2000/xmlns/"
 
 // A declaration in scope: `prefix` is empty for the default namespace. `depth` is the open count of the element that
@@ -34,7 +34,7 @@ ns_release :: proc "contextless" (w: ^Walk($H, $LAX), entries: []Ns_Entry) {
 
 // Whether an attribute value written as `value` is its own normalized value: it holds no reference and no tab or line
 // end, which normalization replaces.
-@(private)
+@(private = "file")
 plain_value :: proc "contextless" (value: []u8) -> bool {
 	for b in value {
 		if b == '&' || b == '\t' || b == '\n' || b == '\r' {
@@ -46,7 +46,7 @@ plain_value :: proc "contextless" (value: []u8) -> bool {
 
 // The normalized value of an `xmlns` attribute written as `value`, of a `tokenized` type when it is, for a value that
 // is not its own, in a block of `size` bytes from the read's allocator. `ok` is false when memory runs out.
-@(private, cold)
+@(private = "file", cold)
 bound_uri :: proc "contextless" (w: ^Walk($H, $LAX), value: []u8, tokenized: bool) -> (uri: []u8, size: int, ok: bool) {
 	view: ^Dtd_View
 	src: []u8
@@ -93,7 +93,7 @@ qname :: proc "contextless" (p: [^]u8, n: int) -> (colon: int, ok: bool) #no_bou
 }
 
 // Whether the character at `p` can start an NCName.
-@(private)
+@(private = "file")
 ncname_start :: proc "contextless" (p, end: [^]u8) -> bool #no_bounds_check {
 	switch NAME_BYTE[p[0]] {
 	case .Start:
@@ -200,6 +200,10 @@ declare :: proc "contextless" (w: ^Walk($H, $LAX), name: [^]u8, n: int, value: [
 		entry.prefix = {raw_data(prefix), u64(len(prefix))}
 	}
 	if w.ns_len == w.ns_cap {
+		if u64(w.ns_cap) > u64(max(int) / (2 * size_of(Ns_Entry))) {
+			ungrab(walk_grab(w), raw_data(value), owned)
+			return .None, true
+		}
 		cap := max(8, 2 * w.ns_cap)
 		grown := regrab(walk_grab(w), w.ns, int(w.ns_cap) * size_of(Ns_Entry), int(cap) * size_of(Ns_Entry))
 		if grown == nil {
@@ -213,7 +217,7 @@ declare :: proc "contextless" (w: ^Walk($H, $LAX), name: [^]u8, n: int, value: [
 	return .None, false
 }
 
-@(private)
+@(private = "file")
 Expanded :: struct {
 	uri:   Name_Ref,
 	local: Name_Ref,
@@ -277,7 +281,7 @@ tag_names :: #force_no_inline proc "contextless" (w: ^Walk($H, $LAX), tag, tag_e
 }
 
 // The expanded names of a tag's attributes, in `stack` up to eight and then in a block of the read's allocator.
-@(private)
+@(private = "file")
 Expanded_Set :: struct {
 	stack: [8]Expanded,
 	list:  []Expanded,
@@ -287,7 +291,7 @@ Expanded_Set :: struct {
 
 // Judges the attribute name of `an` bytes at `name_at`, which no declaration names: its prefix is bound, and its
 // expanded name is not in `seen`, which it joins.
-@(private)
+@(private = "file")
 expanded_add :: proc "contextless" (w: ^Walk($H, $LAX), seen: ^Expanded_Set, name_at: [^]u8, an: int) -> (kind: tape.Fault_Kind, rule: Detail) {
 	if declares_ns(name_at, an) {
 		return .None, .None

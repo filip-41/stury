@@ -171,6 +171,51 @@ when !kernel.NO_SIMD {
 	}
 }
 
+// Out-of-line RFC 4180 quoted CSV cell scanner so `kernel.index_byte`'s NEON loop does not spill registers in
+// `scan_row_as`'s unquoted fast loop. Invariant: `0 <= quote_at < end <= len(src)` and `src[quote_at] == '"'`.
+@(private = "file", cold)
+scan_quoted_csv_cell :: #force_no_inline proc "contextless" (
+	src: []u8, quote_at, end: int, delim: u8,
+) -> (cell: Cell, row_hi, next_p: int, ended_row, ok: bool) #no_bounds_check {
+	base := raw_data(src)
+	content_lo := quote_at + 1
+	p := content_lo
+	has_esc := false
+	for {
+		rel := kernel.index_byte(src[p:end], '"')
+		if rel < 0 {
+			return {}, 0, 0, false, false
+		}
+		p += rel
+		if p + 1 < end && base[p + 1] == '"' {
+			has_esc = true
+			p += 2
+			continue
+		}
+		break
+	}
+	content_hi := p
+	if intrinsics.expect(u64(content_hi - content_lo) > u64(max(u32)), false) {
+		return {}, 0, 0, false, false
+	}
+	p += 1 // past closing quote
+	cell = {lo = content_lo, hi = content_hi, quoted = true, has_esc = has_esc}
+	if p == end {
+		return cell, p, p, true, true
+	}
+	c := base[p]
+	if c == delim {
+		return cell, 0, p + 1, false, true
+	}
+	if c == '\n' {
+		return cell, p, p + 1, true, true
+	}
+	if c == '\r' && p + 1 < end && base[p + 1] == '\n' {
+		return cell, p, p + 2, true, true
+	}
+	return {}, 0, 0, false, false
+}
+
 // Compile-time specialized row scan for spec `S` and optional `CHECK_PLAIN` tracking.
 // Invariant: `0 <= pos^ <= end <= len(src)`; `width > 0` dominates all `cells[col]` stores.
 @(private)
@@ -210,91 +255,166 @@ scan_row_as :: #force_inline proc "contextless" (
 	row.lo = p
 	plain := CHECK_PLAIN
 	col := 0
-	row_loop: for {
-		when S == .Csv {
-			if p < end && base[p] == '"' {
-				row.had_quoted = true
-				cur.had_quoted = true
-				plain = false
-				content_lo := p + 1
-				p += 1
-				has_esc := false
-				for {
-					rel := kernel.index_byte(src[p:end], '"')
-					if rel < 0 {
-						return {}, false, true
-					}
-					p += rel
-					if p + 1 < end && base[p + 1] == '"' {
-						has_esc = true
-						p += 2
-						continue
-					}
-					break
-				}
-				content_hi := p
-				if intrinsics.expect(u64(content_hi - content_lo) > u64(max(u32)), false) {
-					return {}, false, true
-				}
-				p += 1 // past closing quote
-				cells[col] = {lo = content_lo, hi = content_hi, quoted = true, has_esc = has_esc}
-				col += 1
-				if p == end {
-					row.hi = p
-					break
-				}
-				c := base[p]
-				if c == delim {
-					p += 1
-					if col >= width {
-						return {}, false, true
-					}
-					continue
-				}
-				if c == '\n' {
-					row.hi = p
-					p += 1
-					break
-				}
-				if c == '\r' && p + 1 < end && base[p + 1] == '\n' {
-					row.hi = p
-					p += 2
-					break
-				}
-				return {}, false, true
-			}
-		}
+	cell_ptr := raw_data(cells)
 
-		// Unquoted cell (or TSV / Plain).
+	when !kernel.NO_SIMD {
+		blk_pos := cur.blk_pos
+		blk_end := cur.blk_end
+		spec := cur.spec
+		mask: u64
+		if p >= blk_pos && p < blk_end {
+			mask = spec & (~u64(0) << (uint(p - blk_pos) & 63))
+			when CHECK_PLAIN {
+				if cur.blk_ctrl {
+					plain = false
+				}
+			}
+		} else {
+			blk_pos = p
+			blk_end = p
+			spec = 0
+			mask = 0
+		}
 		field_lo := p
 		has_esc := false
-		for {
-			when !kernel.NO_SIMD {
-				if p >= cur.blk_end {
-					if p >= end {
-						if intrinsics.expect(u64(p - field_lo) > u64(max(u32)), false) {
-							return {}, false, true
-						}
-						cells[col] = {lo = field_lo, hi = p, quoted = false, has_esc = has_esc}
-						col += 1
-						row.hi = p
-						break row_loop
-					}
-					row_cur_load(cur, src, p, end, S, delim, CHECK_PLAIN)
+		row_loop: for {
+			if mask == 0 {
+				if blk_end >= end {
+					cell_ptr[0] = {lo = field_lo, hi = end, quoted = false, has_esc = has_esc}
+					col += 1
+					row.hi = end
+					p = end
+					break row_loop
 				}
+				row_cur_load(cur, src, blk_end, end, S, delim, CHECK_PLAIN)
+				blk_pos = cur.blk_pos
+				blk_end = cur.blk_end
+				spec = cur.spec
+				mask = spec
 				when CHECK_PLAIN {
 					if cur.blk_ctrl {
 						plain = false
 					}
 				}
-				rem := cur.spec >> uint(p - cur.blk_pos)
-				if rem == 0 {
-					p = cur.blk_end
+				continue
+			}
+			tz := int(intrinsics.count_trailing_zeros(mask))
+			hit := blk_pos + tz
+			mask &= mask - 1
+			c := base[hit]
+			if intrinsics.expect(c == delim, true) {
+				cell_ptr[0] = {lo = field_lo, hi = hit, quoted = false, has_esc = has_esc}
+				cell_ptr = cell_ptr[1:]
+				col += 1
+				if intrinsics.expect(col >= width, false) {
+					return {}, false, true
+				}
+				field_lo = hit + 1
+				has_esc = false
+				continue
+			}
+			if c == '\n' {
+				cell_ptr[0] = {lo = field_lo, hi = hit, quoted = false, has_esc = has_esc}
+				col += 1
+				row.hi = hit
+				p = hit + 1
+				break row_loop
+			}
+			if c == '\r' {
+				if hit + 1 < end && base[hit + 1] == '\n' {
+					cell_ptr[0] = {lo = field_lo, hi = hit, quoted = false, has_esc = has_esc}
+					col += 1
+					row.hi = hit
+					p = hit + 2
+					break row_loop
+				}
+				return {}, false, true
+			}
+			when S == .Csv {
+				if hit != field_lo {
+					return {}, false, true
+				}
+				qcell, qrow_hi, next_p, ended_row, qok := scan_quoted_csv_cell(src, hit, end, delim)
+				if !qok {
+					return {}, false, true
+				}
+				row.had_quoted = true
+				cur.had_quoted = true
+				plain = false
+				cell_ptr[0] = qcell
+				cell_ptr = cell_ptr[1:]
+				col += 1
+				if ended_row {
+					row.hi = qrow_hi
+					p = next_p
+					if next_p >= blk_end {
+						blk_pos, blk_end, spec = next_p, next_p, 0
+					}
+					break row_loop
+				}
+				if col >= width {
+					return {}, false, true
+				}
+				field_lo = next_p
+				has_esc = false
+				if next_p < blk_end {
+					mask = spec & (~u64(0) << (uint(next_p - blk_pos) & 63))
+				} else {
+					blk_pos, blk_end, spec, mask = next_p, next_p, 0, 0
+				}
+				continue
+			} else when S == .Tsv {
+				if hit + 1 >= end {
+					return {}, false, true
+				}
+				nx := base[hit + 1]
+				if nx != 't' && nx != 'n' && nx != 'r' && nx != '0' && nx != '\\' {
+					return {}, false, true
+				}
+				has_esc = true
+				plain = false
+				after := hit + 2
+				if after < blk_end {
+					mask = spec & (~u64(0) << (uint(after - blk_pos) & 63))
+				} else {
+					blk_pos, blk_end, spec, mask = after, after, 0, 0
+				}
+				continue
+			}
+		}
+		cur.blk_pos = blk_pos
+		cur.blk_end = blk_end
+		cur.spec = spec
+	} else {
+		cur.non_ascii = true
+		scalar_loop: for {
+			when S == .Csv {
+				if p < end && base[p] == '"' {
+					qcell, qrow_hi, next_p, ended_row, qok := scan_quoted_csv_cell(src, p, end, delim)
+					if !qok {
+						return {}, false, true
+					}
+					row.had_quoted = true
+					cur.had_quoted = true
+					plain = false
+					cell_ptr[0] = qcell
+					cell_ptr = cell_ptr[1:]
+					col += 1
+					if ended_row {
+						row.hi = qrow_hi
+						p = next_p
+						break scalar_loop
+					}
+					if col >= width {
+						return {}, false, true
+					}
+					p = next_p
 					continue
 				}
-				p += int(intrinsics.count_trailing_zeros(rem))
-			} else {
-				cur.non_ascii = true
+			}
+			field_lo := p
+			has_esc := false
+			for {
 				for p < end {
 					ch := base[p]
 					if ch == delim || ch == '\n' || ch == '\r' || (S == .Csv && ch == '"') || (S == .Tsv && ch == '\\') {
@@ -308,70 +428,68 @@ scan_row_as :: #force_inline proc "contextless" (
 					p += 1
 				}
 				if p >= end {
-					if intrinsics.expect(u64(p - field_lo) > u64(max(u32)), false) {
-						return {}, false, true
-					}
-					cells[col] = {lo = field_lo, hi = p, quoted = false, has_esc = has_esc}
+					cell_ptr[0] = {lo = field_lo, hi = p, quoted = false, has_esc = has_esc}
 					col += 1
 					row.hi = p
-					break row_loop
+					break scalar_loop
 				}
-			}
-			c := base[p]
-			if c == delim {
-				if intrinsics.expect(u64(p - field_lo) > u64(max(u32)), false) {
-					return {}, false, true
-				}
-				cells[col] = {lo = field_lo, hi = p, quoted = false, has_esc = has_esc}
-				col += 1
-				p += 1
-				if col >= width {
-					return {}, false, true
-				}
-				continue row_loop
-			}
-			if c == '\n' {
-				if intrinsics.expect(u64(p - field_lo) > u64(max(u32)), false) {
-					return {}, false, true
-				}
-				cells[col] = {lo = field_lo, hi = p, quoted = false, has_esc = has_esc}
-				col += 1
-				row.hi = p
-				p += 1
-				break row_loop
-			}
-			if c == '\r' {
-				if p + 1 < end && base[p + 1] == '\n' {
-					if intrinsics.expect(u64(p - field_lo) > u64(max(u32)), false) {
+				c := base[p]
+				if c == delim {
+					cell_ptr[0] = {lo = field_lo, hi = p, quoted = false, has_esc = has_esc}
+					cell_ptr = cell_ptr[1:]
+					col += 1
+					p += 1
+					if col >= width {
 						return {}, false, true
 					}
-					cells[col] = {lo = field_lo, hi = p, quoted = false, has_esc = has_esc}
+					continue scalar_loop
+				}
+				if c == '\n' {
+					cell_ptr[0] = {lo = field_lo, hi = p, quoted = false, has_esc = has_esc}
 					col += 1
 					row.hi = p
+					p += 1
+					break scalar_loop
+				}
+				if c == '\r' {
+					if p + 1 < end && base[p + 1] == '\n' {
+						cell_ptr[0] = {lo = field_lo, hi = p, quoted = false, has_esc = has_esc}
+						col += 1
+						row.hi = p
+						p += 2
+						break scalar_loop
+					}
+					return {}, false, true
+				}
+				when S == .Csv {
+					return {}, false, true
+				} else when S == .Tsv {
+					if p + 1 >= end {
+						return {}, false, true
+					}
+					nx := base[p + 1]
+					if nx != 't' && nx != 'n' && nx != 'r' && nx != '0' && nx != '\\' {
+						return {}, false, true
+					}
+					has_esc = true
+					plain = false
 					p += 2
-					break row_loop
+					continue
 				}
-				return {}, false, true
-			}
-			when S == .Csv {
-				return {}, false, true
-			} else when S == .Tsv {
-				if p + 1 >= end {
-					return {}, false, true
-				}
-				nx := base[p + 1]
-				if nx != 't' && nx != 'n' && nx != 'r' && nx != '0' && nx != '\\' {
-					return {}, false, true
-				}
-				has_esc = true
-				plain = false
-				p += 2
-				continue
 			}
 		}
 	}
 	if col != width {
 		return {}, false, true
+	}
+	when size_of(int) > 4 {
+		if intrinsics.expect(u64(row.hi - row.lo) > u64(max(u32)), false) {
+			for cell in cells {
+				if u64(cell.hi - cell.lo) > u64(max(u32)) {
+					return {}, false, true
+				}
+			}
+		}
 	}
 	row.plain = plain
 	pos^ = p

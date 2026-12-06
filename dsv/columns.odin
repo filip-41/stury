@@ -13,13 +13,13 @@ import "stury:lib/core/tape"
 PASS_COLUMN_BITS :: 255
 
 // The bit of column `c` in the 64-bit narrow mask: its own below `hook.COLUMN_BITS` (63), and bit 63 for >= 63.
-@(private)
+@(private = "file")
 column_bit :: #force_inline proc "contextless" (c: int) -> u64 {
 	return u64(1) << (u64(min(c, hook.COLUMN_BITS)) & 63)
 }
 
 // Cold out-of-line lookup for columns >= 64 in wide masked passes (`columns_hi` holds bits 64..255).
-@(private, cold)
+@(private = "file", cold)
 column_has_hi :: #force_no_inline proc "contextless" (hi: ^[3]u64, c: int) -> bool #no_bounds_check {
 	idx := min(c, PASS_COLUMN_BITS) - 64
 	return (hi[idx >> 6] >> (u64(idx) & 63)) & 1 != 0
@@ -78,7 +78,7 @@ column_passes :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), b
 
 // Gives each cell of `cells` that `infer` reads, of the text at `base`, the token `cell_token` gives it under `infer`:
 // an unquoted cell that needs no decode. Out of line, so that a pass holds one copy of `infer_token`'s code.
-@(private)
+@(private = "file")
 infer_kept :: #force_no_inline proc "contextless" (base: [^]u8, cells: []tape.Token) #no_bounds_check {
 	for &t in cells {
 		if t.kind == .String && t.spelling == 0 {

@@ -3,6 +3,7 @@ package dsv
 import "base:runtime"
 import "core:slice"
 import "core:strings"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
@@ -90,7 +91,7 @@ slots_grow :: proc(slots: ^[]u32, names: []string, allocator: runtime.Allocator)
 		n *= 2
 	}
 	grown, err := make([]u32, n, allocator)
-	if err != nil {
+	if err = hook.took(err, raw_data(grown), n); err != nil {
 		return err
 	}
 	delete(slots^, allocator)
@@ -143,7 +144,8 @@ header_columns :: #force_no_inline proc(t: ^Table_Write, h: ^Header, root: tape.
 		if kept == h.width {
 			return true
 		}
-		if t.order, err = make([]int, kept, w.allocator); err != nil {
+		t.order, err = make([]int, kept, w.allocator)
+		if err = hook.took(err, raw_data(t.order), kept); err != nil {
 			w.err = err
 			return false
 		}
@@ -162,7 +164,8 @@ header_columns :: #force_no_inline proc(t: ^Table_Write, h: ^Header, root: tape.
 		owned:  bool,
 	}
 	named: []Named
-	if named, err = make([]Named, kept, w.allocator); err != nil {
+	named, err = make([]Named, kept, w.allocator)
+	if err = hook.took(err, raw_data(named), kept); err != nil {
 		w.err = err
 		return false
 	}
@@ -199,7 +202,8 @@ header_columns :: #force_no_inline proc(t: ^Table_Write, h: ^Header, root: tape.
 		}
 	}
 	slice.stable_sort_by(named, proc(a, b: Named) -> bool { return a.name < b.name })
-	if t.order, err = make([]int, kept, w.allocator); err != nil {
+	t.order, err = make([]int, kept, w.allocator)
+	if err = hook.took(err, raw_data(t.order), kept); err != nil {
 		w.err = err
 		return false
 	}
@@ -208,7 +212,8 @@ header_columns :: #force_no_inline proc(t: ^Table_Write, h: ^Header, root: tape.
 	}
 	if !h.delimited && h.width > 0 {
 		reordered: []string
-		if reordered, err = make([]string, h.width, w.allocator); err != nil {
+		reordered, err = make([]string, h.width, w.allocator)
+		if err = hook.took(err, raw_data(reordered), h.width); err != nil {
 			w.err = err
 			return false
 		}

@@ -70,112 +70,29 @@ object_keys_all_unique :: proc "contextless" (doc: ^tape.Document, obj, end: tap
 	return true
 }
 
-// O(N) duplicate-key check for objects with more than 64 keys, returning `(has_dup, ok)` where
-// `ok == false` on OOM or capacity overflow so the caller can fall back safely.
-@(private = "file")
-object_has_edited_dup_large :: proc(cx: ^Json_Compose_Cx, n: ^edit.Edit_Node, end: tape.Node_Index, n_keys: int) -> (has_dup, ok: bool) #no_bounds_check {
-	if n_keys <= 1 {
-		return false, true
-	}
-	if n_keys > max(int) / 4 {
-		return false, false
-	}
-	cap := 128
-	for cap < n_keys * 2 {
-		cap <<= 1
-	}
-	Slot :: struct {
-		node:   tape.Node_Index,
-		hash:   u32,
-		edited: bool,
-	}
-	slots, aerr := make([]Slot, cap, cx.allocator)
-	if aerr != nil || len(slots) < cap {
-		return false, false
-	}
-	defer delete(slots, cx.allocator)
-	doc := cx.doc
-	nodes, src := doc.nodes, doc.src
-	mask := u32(cap - 1)
-	is_delta := n.state == .Container_Delta
-	for kn := n.base + 1; kn < end; kn = tape.node_after(doc, kn + 1) {
-		vn := kn + 1
-		if vn >= end {
-			break
-		}
-		is_ed := is_delta
-		if !is_ed {
-			_, _, is_ed = edit.find_edited_child(cx.ov, vn)
-		}
-		knode := nodes[kn]
-		plain := knode.spelling & tape.SPELLING_DECODE == 0
-		h := tape.text_hash(src[knode.lo:][:knode.n]) if plain else doc.format.key_hash(src, knode)
-		for slot := h & mask; ; slot = (slot + 1) & mask {
-			s := &slots[slot]
-			if s.node == 0 {
-				s.node, s.hash, s.edited = kn, h, is_ed
-				break
-			}
-			if s.hash == h {
-				pn := nodes[s.node]
-				same := false
-				if plain && pn.spelling & tape.SPELLING_DECODE == 0 {
-					same = pn.n == knode.n && string(src[pn.lo:][:pn.n]) == string(src[knode.lo:][:knode.n])
-				} else {
-					same = tape.same_keys(doc.format, src, pn, src, knode)
-				}
-				if same {
-					if is_ed || s.edited {
-						return true, true
-					}
-					break
-				}
-			}
-		}
-	}
-	return false, true
-}
-
-@(private = "file")
-Fast_Dup_Ctx :: struct {
-	doc:        ^tape.Document,
-	splices:    []edit.Splice,
+// O(N) open-addressing duplicate-key probe shared by structural (`FAST == false`) and fast scalar-replace (`FAST == true`)
+// edit paths. Returns `(has_dup, ok)` where `ok == false` on OOM or capacity overflow so the caller can fall back safely.
+@(private = "file", cold)
+object_probe_edited_dup :: #force_no_inline proc(
+	doc: ^tape.Document,
+	obj, end: tape.Node_Index,
+	n_keys: int,
+	ov: ^Overlay,
+	is_delta: bool,
+	splices: []edit.Splice,
 	edited_buf: []tape.Node_Index,
-	scratch:    runtime.Allocator,
-	sorted:     bool,
-}
-
-// Cold out-of-line duplicate check for `json_fast_has_duplicate_key` when an edited object exceeds 64 keys, has
-// escaped keys, or has duplicates. Kept out of line with a compact pointer argument so the hot array-skip loop stays
-// free of register spills.
-@(private = "file", cold)
-fast_obj_dup_slow :: #force_no_inline proc(ctx: ^Fast_Dup_Ctx, fr: ^Skip_Frame, cur: tape.Node_Index, si: int) -> bool #no_bounds_check {
-	doc := ctx.doc
-	if !fr.has_dups {
-		if fr.n_keys > 64 || fr.n_keys < 0 || (si + 1 < len(ctx.splices) && (ctx.splices[si + 1].base_node if ctx.sorted else ctx.edited_buf[si + 1]) < fr.end) {
-			if has_dup, ok := object_fast_has_edited_dup(doc, fr.node, fr.end, fr.n_keys, ctx.splices, ctx.edited_buf, ctx.sorted, si, ctx.scratch); ok {
-				if has_dup {
-					return true
-				}
-				fr.dup_free = true
-				return false
-			}
-		}
-		fr.has_dups = true
-	}
-	return key_has_duplicate(doc, fr.node, fr.end, cur)
-}
-
-// O(N + K) duplicate-key check for `json_fast_has_duplicate_key` on large (`> 64`-key) or multi-edited
-// objects: scans `obj` once and checks whether any key containing a sorted target in `splices`/`edited_buf`
-// starting at `si` duplicates another key of `obj`. Returns `(has_dup, ok)` where `ok == false` on OOM/overflow.
-@(private = "file", cold)
-object_fast_has_edited_dup :: #force_no_inline proc(doc: ^tape.Document, obj, end: tape.Node_Index, n_keys: int, splices: []edit.Splice, edited_buf: []tape.Node_Index, sorted: bool, si: int, scratch: runtime.Allocator) -> (has_dup, ok: bool) #no_bounds_check {
+	sorted: bool,
+	si: int,
+	allocator: runtime.Allocator,
+	$FAST: bool,
+) -> (has_dup, ok: bool) #no_bounds_check {
 	nk := n_keys
-	if nk < 0 {
-		nk = 0
-		for kn := obj + 1; kn < end; kn = tape.node_after(doc, kn + 1) {
-			nk += 1
+	when FAST {
+		if nk < 0 {
+			nk = 0
+			for kn := obj + 1; kn < end; kn = tape.node_after(doc, kn + 1) {
+				nk += 1
+			}
 		}
 	}
 	if nk <= 1 {
@@ -184,7 +101,7 @@ object_fast_has_edited_dup :: #force_no_inline proc(doc: ^tape.Document, obj, en
 	if nk > max(int) / 4 {
 		return false, false
 	}
-	cap := 16
+	cap := 16 when FAST else 128
 	for cap < nk * 2 {
 		cap <<= 1
 	}
@@ -193,15 +110,17 @@ object_fast_has_edited_dup :: #force_no_inline proc(doc: ^tape.Document, obj, en
 		hash:   u32,
 		edited: bool,
 	}
-	slots, aerr := make([]Slot, cap, scratch)
+	slots, aerr := make([]Slot, cap, allocator)
 	if aerr != nil || len(slots) < cap {
 		return false, false
 	}
-	defer delete(slots, scratch)
+	defer delete(slots, allocator)
 	nodes, src := doc.nodes, doc.src
 	mask := u32(cap - 1)
-	n_targets := len(splices)
-	ti := si
+	when FAST {
+		n_targets := len(splices)
+		ti := si
+	}
 	for kn := obj + 1; kn < end; {
 		vn := kn + 1
 		if vn >= end {
@@ -209,13 +128,20 @@ object_fast_has_edited_dup :: #force_no_inline proc(doc: ^tape.Document, obj, en
 		}
 		after := tape.node_after(doc, vn)
 		is_ed := false
-		for ti < n_targets {
-			t := splices[ti].base_node if sorted else edited_buf[ti]
-			if t >= after {
-				break
+		when FAST {
+			for ti < n_targets {
+				t := splices[ti].base_node if sorted else edited_buf[ti]
+				if t >= after {
+					break
+				}
+				is_ed = true
+				ti += 1
 			}
-			is_ed = true
-			ti += 1
+		} else {
+			is_ed = is_delta
+			if !is_ed {
+				_, _, is_ed = edit.find_edited_child(ov, vn)
+			}
 		}
 		knode := nodes[kn]
 		plain := knode.spelling & tape.SPELLING_DECODE == 0
@@ -248,6 +174,36 @@ object_fast_has_edited_dup :: #force_no_inline proc(doc: ^tape.Document, obj, en
 }
 
 @(private = "file")
+Fast_Dup_Ctx :: struct {
+	doc:        ^tape.Document,
+	splices:    []edit.Splice,
+	edited_buf: []tape.Node_Index,
+	scratch:    runtime.Allocator,
+	sorted:     bool,
+}
+
+// Cold out-of-line duplicate check for `json_fast_has_duplicate_key` when an edited object exceeds 64 keys, has
+// escaped keys, or has duplicates. Kept out of line with a compact pointer argument so the hot array-skip loop stays
+// free of register spills.
+@(private = "file", cold)
+fast_obj_dup_slow :: #force_no_inline proc(ctx: ^Fast_Dup_Ctx, fr: ^Skip_Frame, cur: tape.Node_Index, si: int) -> bool #no_bounds_check {
+	doc := ctx.doc
+	if !fr.has_dups {
+		if fr.n_keys > 64 || fr.n_keys < 0 || (si + 1 < len(ctx.splices) && (ctx.splices[si + 1].base_node if ctx.sorted else ctx.edited_buf[si + 1]) < fr.end) {
+			if has_dup, ok := object_probe_edited_dup(doc, fr.node, fr.end, fr.n_keys, nil, false, ctx.splices, ctx.edited_buf, ctx.sorted, si, ctx.scratch, true); ok {
+				if has_dup {
+					return true
+				}
+				fr.dup_free = true
+				return false
+			}
+		}
+		fr.has_dups = true
+	}
+	return key_has_duplicate(doc, fr.node, fr.end, cur)
+}
+
+@(private = "file")
 Skip_Frame :: struct {
 	node, end, cur, last_kn:    tape.Node_Index,
 	n_keys:                     int,
@@ -275,7 +231,7 @@ json_fast_has_duplicate_key :: proc(doc: ^tape.Document, splices: []edit.Splice,
 	edited_buf: []tape.Node_Index
 	if !sorted {
 		eb, aerr := make([]tape.Node_Index, len(splices), scratch)
-		if aerr != nil {
+		if aerr != nil || len(eb) < len(splices) {
 			return true
 		}
 		for s, i in splices {
@@ -359,7 +315,7 @@ json_has_edited_duplicate_key :: proc(cx: ^Json_Compose_Cx, n: ^edit.Edit_Node) 
 				return true
 			}
 		}
-		if has_dup, ok := object_has_edited_dup_large(cx, n, end, nk); ok {
+		if has_dup, ok := object_probe_edited_dup(cx.doc, n.base, end, nk, cx.ov, n.state == .Container_Delta, nil, nil, false, 0, cx.allocator, false); ok {
 			return has_dup
 		}
 	} else if n.state == .Container_Delta {
@@ -367,7 +323,7 @@ json_has_edited_duplicate_key :: proc(cx: ^Json_Compose_Cx, n: ^edit.Edit_Node) 
 		for kn := n.base + 1; kn < end; kn = tape.node_after(cx.doc, kn + 1) {
 			count += 1
 		}
-		if has_dup, ok := object_has_edited_dup_large(cx, n, end, count); ok {
+		if has_dup, ok := object_probe_edited_dup(cx.doc, n.base, end, count, cx.ov, true, nil, nil, false, 0, cx.allocator, false); ok {
 			return has_dup
 		}
 	}

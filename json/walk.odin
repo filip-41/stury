@@ -6,8 +6,8 @@ import "stury:lib/base/kernel"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
-// JSON's walk, which `validate` and `build` run over a text. Its states are in states.odin, and the leaves they read
-// tokens with are in strings.odin, scalars.odin, whitespace.odin and members.odin.
+// JSON's walk, which `validate` and `build` run over a text. Its states are in states.odin and states_after.odin, and
+// the leaves they read tokens with are in strings.odin, whitespace.odin and members.odin.
 
 // Open levels a read keeps in its frame. A deeper text moves them to memory from the read's allocator, so a `validate`
 // within this depth allocates nothing.
@@ -74,7 +74,7 @@ Walk :: struct($S: Spec, $H: typeid, $LAX: bool, $C: hook.Capabilities) {
 // any implicit padding causes `w: Walk = ---` to emit `__bzero` over the entire struct on every JSON read.
 #assert(size_of(Gap) == size_of(u32) + 4)
 #assert(size_of(Gaps) == GAP_ROWS * GAP_MEMBERS * (size_of(Gap) + 1) + 3 * size_of(u64))
-@(private)
+@(private = "file")
 WALK_TAIL_BYTES :: 3 * size_of(bool) + size_of(kernel.Tier) + size_of(tape.Tolerances) + 2
 #assert(WALK_TAIL_BYTES == 8)
 #assert(

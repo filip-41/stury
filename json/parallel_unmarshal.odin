@@ -54,7 +54,7 @@ unmarshal_parallel :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid
 
 // Walks the suffix of `src` starting at `from` (1 byte past the closing `]` of the parallel list), inside the still-open
 // parent containers `opens`, through `walk_tail`.
-@(private)
+@(private = "file")
 walk_json_suffix :: proc "contextless" (src: []u8, from: int, opens: []tape.Kind, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (u64, tape.Error, bool) {
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
 	stack: [WALK_LEVELS]u32 = ---
@@ -82,9 +82,9 @@ walk_json_suffix :: proc "contextless" (src: []u8, from: int, opens: []tape.Kind
 // Splits the JSON array whose `[` was at `open - 1` into `n_parts` element-aligned chunks and locates its matching `]`
 // (`list_close`). Uses the parallel lex pass to chain string/comment states and bracket depth across chunks, then finds
 // each chunk's first depth-0 comma in parallel.
-@(private)
+@(private = "file")
 split_json_list :: proc(src: []u8, open: int, $S: Spec, opts: Options, parts: []typed.Parallel_Part, scratch: runtime.Allocator) -> (n_parts, list_close: int, ok: bool) {
-	want := min(tape.chunk_count(opts.runner, len(src) - open), len(parts))
+	want := min(tape.chunk_count(opts.runner, len(src) - open), len(parts), typed.MAX_PARALLEL_PARTS)
 	chunks, cut_ok := lex_chunks(src, open, want, S, opts.runner, scratch, false)
 	if !cut_ok {
 		return 0, 0, false
@@ -155,7 +155,7 @@ split_json_list :: proc(src: []u8, open: int, $S: Spec, opts: Options, parts: []
 
 // Scans `src[lo:hi]` from `(from_state, from_depth)` for the first depth-0 comma (when `want_seam`) and/or the
 // matching closing bracket where depth drops from 0 to -1 (when `want_close`).
-@(private)
+@(private = "file")
 scan_depth0_seam :: proc "contextless" (src: []u8, lo, hi: int, from_state: Lex, from_depth: int, want_seam, want_close: bool, $S: Spec) -> (seam, close: int) {
 	when ODIN_ARCH == .amd64 {
 		if kernel.tier() == .V3 {

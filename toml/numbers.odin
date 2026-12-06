@@ -23,7 +23,7 @@ Number_Spelling :: enum u16 {
 #assert(u16(Number_Spelling.Binary) == tape.NUMBER_BINARY)
 #assert(u16(max(Number_Spelling)) <= tape.NUMBER_KIND && u16(max(Number_Spelling)) & tape.NUMBER_TEXT == 0)
 
-@(private, rodata)
+@(private = "file", rodata)
 TERM_BYTES := [256]u8 {
 	' '  = 1,
 	'\t' = 1,
@@ -42,7 +42,7 @@ terminator :: #force_inline proc "contextless" (b: u8) -> bool {
 }
 
 // The end of the run of bytes that is no terminator from `i`.
-@(private)
+@(private = "file")
 run_end :: #force_inline proc "contextless" (src: []u8, i: int) -> int #no_bounds_check {
 	k := i
 	for k < len(src) && !terminator(src[k]) {
@@ -51,7 +51,7 @@ run_end :: #force_inline proc "contextless" (src: []u8, i: int) -> int #no_bound
 	return k
 }
 
-@(private)
+@(private = "file")
 digit_in_base :: #force_inline proc "contextless" (b: u8, base: u64) -> (v: u64, ok: bool) {
 	d := u64(spell.HEX_NIBBLE[b])
 	return d, d < base
@@ -60,7 +60,7 @@ digit_in_base :: #force_inline proc "contextless" (b: u8, base: u64) -> (v: u64,
 // A digit group at `i`: digits with a single underscore between two of them. Returns the byte past the group and the
 // number of digits, `value` accumulating them in `base` and `over` set when it passes `u64`. A group that opens with a
 // non-digit holds none, and an underscore that is not between digits ends the group before it.
-@(private)
+@(private = "file")
 digit_group :: proc "contextless" (src: []u8, i, end: int, base: u64, value: ^u64, over: ^bool) -> (next, count: int, underscore: bool) #no_bounds_check {
 	k := i
 	for k < end {
@@ -95,11 +95,14 @@ digit_group :: proc "contextless" (src: []u8, i, end: int, base: u64, value: ^u6
 	return k, count, underscore
 }
 
-// Judges a number or date-time starting at `i` (sign, digit, `i`, or `n`). Scans digits once before dispatching
-// to `scan_datetime` only when `!neg` and digits stop on `'-'` at 4 digits or `':'` at 2 digits (including leading-zero
-// dates/times such as `0001-01-01` or `07:32:00`). Guarantees `end == len(src) || terminator(src[end])` for numbers.
+// Judges a number (or, when `ALLOW_DT` is true, a date-time) starting at `i` (sign, digit, `i`, or `n`). Scans digits
+// once before dispatching to `scan_datetime` only when `ALLOW_DT && !neg` and digits stop on `'-'` at 4 digits or `':'`
+// at 2 digits (including leading-zero dates/times such as `0001-01-01` or `07:32:00`). Guarantees
+// `end == len(src) || terminator(src[end])` for numbers. Common base-10 integers and floats (no `+`, no `_`, <= 18
+// integer digits) finish in one pass; prefixed bases, underscores, `+`, `inf`/`nan`, 19+ digit integers, and faults fall
+// back to `scan_number_slow`.
 @(private)
-scan_num_or_dt :: #force_inline proc "contextless" (src: []u8, i: int, v11: bool) -> (end: int, kind: tape.Kind, spelling: u16, is_dt: bool, v: Verdict) #no_bounds_check {
+scan_num_or_dt :: #force_inline proc "contextless" (src: []u8, i: int, v11: bool, $ALLOW_DT: bool) -> (end: int, kind: tape.Kind, spelling: u16, is_dt: bool, v: Verdict) #no_bounds_check {
 	n := len(src)
 	k := i
 	neg := src[k] == '-'
@@ -123,9 +126,11 @@ scan_num_or_dt :: #force_inline proc "contextless" (src: []u8, i: int, v11: bool
 			form := Number_Spelling.Decimal if neg else .Plain
 			return k, .Number, tape.number_spelling(u16(form), 1, 0), false, 0
 		}
-		if !neg && src[k] >= '0' && src[k] <= '9' && datetime_starts(src, i) {
-			de, dk, dv := scan_datetime(src, i, v11)
-			return de, .String, tape.date_bits(dk), true, dv
+		when ALLOW_DT {
+			if !neg && src[k] >= '0' && src[k] <= '9' && datetime_starts(src, i) {
+				de, dk, dv := scan_datetime(src, i, v11)
+				return de, .String, tape.date_bits(dk), true, dv
+			}
 		}
 	} else {
 		k += 1
@@ -145,9 +150,11 @@ scan_num_or_dt :: #force_inline proc "contextless" (src: []u8, i: int, v11: bool
 		if k == n || terminator(src[k]) {
 			return k, .Number, tape.number_spelling(u16(Number_Spelling.Plain), u64(int_digits), 0), false, 0
 		}
-		if !neg && ((int_digits == 4 && src[k] == '-') || (int_digits == 2 && src[k] == ':')) {
-			de, dk, dv := scan_datetime(src, i, v11)
-			return de, .String, tape.date_bits(dk), true, dv
+		when ALLOW_DT {
+			if !neg && ((int_digits == 4 && src[k] == '-') || (int_digits == 2 && src[k] == ':')) {
+				de, dk, dv := scan_datetime(src, i, v11)
+				return de, .String, tape.date_bits(dk), true, dv
+			}
 		}
 	}
 	frac_digits := 0
@@ -190,88 +197,7 @@ scan_num_or_dt :: #force_inline proc "contextless" (src: []u8, i: int, v11: bool
 	return e, .Number, sp, false, vv
 }
 
-// Judges the number at `i`, a sign or a digit or the start of `inf` or `nan`. Returns the byte past it and its
-// spelling. Common base-10 integers and floats (no `+`, no `_`, <= 18 integer digits) finish in one pass; prefixed
-// bases, underscores, `+`, `inf`/`nan`, 19+ digit integers, and faults fall back to `scan_number_slow`.
-@(private)
-scan_number :: proc "contextless" (src: []u8, i: int) -> (end: int, spelling: u16, v: Verdict) #no_bounds_check {
-	n := len(src)
-	k := i
-	neg := src[k] == '-'
-	if neg {
-		k += 1
-		if k >= n {
-			return scan_number_slow(src, i)
-		}
-	}
-	b := src[k]
-	if b < '0' || b > '9' {
-		return scan_number_slow(src, i)
-	}
-	int_digits: int
-	if b == '0' {
-		k += 1
-		int_digits = 1
-		if k == n || terminator(src[k]) {
-			form := Number_Spelling.Decimal if neg else .Plain
-			return k, tape.number_spelling(u16(form), 1, 0), 0
-		}
-	} else {
-		k += 1
-		int_digits = 1
-		for k < n {
-			c := src[k]
-			if c < '0' || c > '9' {
-				break
-			}
-			int_digits += 1
-			if int_digits > 18 {
-				return scan_number_slow(src, i)
-			}
-			k += 1
-		}
-		if k == n || terminator(src[k]) {
-			return k, tape.number_spelling(u16(Number_Spelling.Plain), u64(int_digits), 0), 0
-		}
-	}
-	frac_digits := 0
-	exp := false
-	if k < n && src[k] == '.' {
-		k += 1
-		fstart := k
-		for k < n && src[k] >= '0' && src[k] <= '9' {
-			k += 1
-		}
-		frac_digits = k - fstart
-		if frac_digits == 0 {
-			return scan_number_slow(src, i)
-		}
-	}
-	if k < n && (src[k] == 'e' || src[k] == 'E') {
-		exp = true
-		k += 1
-		if k < n && (src[k] == '+' || src[k] == '-') {
-			k += 1
-		}
-		estart := k
-		for k < n && src[k] >= '0' && src[k] <= '9' {
-			k += 1
-		}
-		if k == estart {
-			return scan_number_slow(src, i)
-		}
-	}
-	if (frac_digits > 0 || exp) && (k == n || terminator(src[k])) {
-		spelling = tape.number_spelling(u16(Number_Spelling.Plain), u64(int_digits), u64(frac_digits))
-		if exp {
-			spelling |= tape.NUMBER_EXP
-		}
-		return k, spelling, 0
-	}
-	return scan_number_slow(src, i)
-}
-
-@(private, cold)
+@(private = "file", cold)
 scan_number_slow :: #force_no_inline proc "contextless" (src: []u8, i: int) -> (end: int, spelling: u16, v: Verdict) #no_bounds_check {
 	e := run_end(src, i)
 	k := i
@@ -361,7 +287,7 @@ scan_number_slow :: #force_no_inline proc "contextless" (src: []u8, i: int) -> (
 // The spelling of the number whose bytes run from `lo` to `hi`, which a walk judged.
 @(private)
 respell :: proc "contextless" (src: []u8, lo, hi: u64) -> u16 {
-	_, spelling, _ := scan_number(src[:hi], int(lo))
+	_, _, spelling, _, _ := scan_num_or_dt(src[:hi], int(lo), false, false)
 	return spelling
 }
 
@@ -390,7 +316,7 @@ number_value :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
 
 // The number a decimal spells with a plus sign or underscores: the JSON number of its digits. A text too long for the
 // frame's buffer reads as `Wide`, as a decimal of more than `spell`'s digit bound does.
-@(private)
+@(private = "file")
 decimal_value :: proc "contextless" (text: []u8) -> spell.Number {
 	stack: [DECIMAL_ROOM]u8 = ---
 	k := 0
@@ -410,11 +336,11 @@ decimal_value :: proc "contextless" (text: []u8) -> spell.Number {
 
 // The bytes of a decimal's digits and signs that `decimal_value` reads in its frame: the 4096 digits past which
 // `spell` reads a number as `Wide`, and room for the signs, the point and the exponent's digits.
-@(private)
+@(private = "file")
 DECIMAL_ROOM :: 4096 + 128
 
 // The integer a hex, octal or binary run of digits spells, which the walk judged to fit 63 bits.
-@(private)
+@(private = "file")
 prefixed_value :: proc "contextless" (digits: []u8, form: u16) -> spell.Number {
 	base := u64(16) if form == u16(Number_Spelling.Hex) else 8 if form == u16(Number_Spelling.Octal) else 2
 	value: u64

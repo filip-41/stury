@@ -2,6 +2,7 @@ package dsv
 
 import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 
@@ -169,7 +170,7 @@ records_scan_fast :: #force_no_inline proc(
 	} else {
 		cerr: runtime.Allocator_Error
 		cells_heap, cerr = make([]Cell, width, scratch)
-		if cerr != nil {
+		if cerr = hook.took(cerr, raw_data(cells_heap), width); cerr != nil {
 			r.err, r.at = cerr, .Done
 			return 0, false
 		}
@@ -270,6 +271,10 @@ records_scan_fast_loop :: #force_no_inline proc(
 	cur := row_cursor_init()
 	hit_eof := false
 	hit_astray := false
+	row_bytes := n_nodes * size_of(tape.Node)
+	slab_cap := max(1, 65536 / row_bytes)
+	slab: [^]tape.Node
+	slab_left := 0
 
 	for n < limit {
 		row, ok, astray := scan_row_as(&cur, src, &pos, end, S, delim, cells, false)
@@ -281,17 +286,33 @@ records_scan_fast_loop :: #force_no_inline proc(
 			hit_eof = true
 			break
 		}
-		nodes, aerr := alloc_record_nodes(&r.block, block, n_nodes)
-		if intrinsics.expect(aerr != nil, false) {
-			r.err, r.at = aerr, .Done
-			// Validate UTF-8 on prior rows before returning OOM so an earlier invalid-UTF-8 fault isn't masked.
-			if !row_cursor_valid_utf8(&cur, src[batch_lo:row.lo]) {
-				r.err, r.at = nil, .Open
-				return 0, true
+		nodes: []tape.Node
+		if intrinsics.expect(slab_left > 0, true) {
+			nodes = slab[:n_nodes]
+			slab = slab[n_nodes:]
+			slab_left -= 1
+		} else {
+			take := min(limit - n, slab_cap)
+			aerr: runtime.Allocator_Error
+			nodes, aerr = alloc_record_nodes(&r.block, block, take * n_nodes)
+			if intrinsics.expect(aerr != nil, false) {
+				nodes, aerr = alloc_record_nodes(&r.block, block, n_nodes)
+				if aerr != nil {
+					r.err, r.at = aerr, .Done
+					// Validate UTF-8 on prior rows before returning OOM so an earlier invalid-UTF-8 fault isn't masked.
+					if !row_cursor_valid_utf8(&cur, src[batch_lo:row.lo]) {
+						r.err, r.at = nil, .Open
+						return 0, true
+					}
+					r.pos = u64(row.lo)
+					r.index += u64(n)
+					return n, false
+				}
+			} else {
+				slab = raw_data(nodes)[n_nodes:]
+				slab_left = take - 1
+				nodes = nodes[:n_nodes]
 			}
-			r.pos = u64(row.lo)
-			r.index += u64(n)
-			return n, false
 		}
 		nodes[0] = {u64(row.lo), u32(n_nodes), .Object, .Value, root_spelling}
 		if whole {
@@ -381,7 +402,7 @@ records_find_fast :: #force_no_inline proc(
 	} else {
 		cerr: runtime.Allocator_Error
 		cells_heap, cerr = make([]Cell, width, scratch)
-		if cerr != nil {
+		if cerr = hook.took(cerr, raw_data(cells_heap), width); cerr != nil {
 			r.err, r.at = cerr, .Done
 			return 0, false
 		}

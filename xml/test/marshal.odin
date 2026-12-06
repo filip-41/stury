@@ -1,5 +1,6 @@
 package xml_tests
 
+import "core:strings"
 import "core:testing"
 import "stury:testkit"
 import "stury:xml"
@@ -144,4 +145,88 @@ marshal_respects_using_and_plan_rename :: proc(t: ^testing.T) {
 	defer delete(rout)
 	testing.expectf(t, rerr == nil && string(rout) == "<myRoot><firstName>alice</firstName><itemCount>3</itemCount></myRoot>", "rename: err=%v out=%q", rerr, string(rout))
 	testing.expect_value(t, xml.validate(rout), nil)
+}
+
+@(test)
+marshal_long_field_name_and_sink_flush_edges :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Direct marshaler with a >600 B field name (exceeding `XML_FAST_KEY_MAX`) followed by a 192 B inline string
+	// and a fast-key sibling must keep `XML_SLOP` headroom in `xml_ensure` (ASan catches any OOB write).
+	Long_Body :: struct {
+		pad: string,
+		long_field: string `xml:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"`,
+		after: int,
+	}
+	Long_Wrap :: struct {
+		root: struct {
+			item: []Long_Body,
+		},
+	}
+	val190 := strings.repeat("x", 190, context.temp_allocator)
+	items := make([]Long_Body, 12, context.temp_allocator)
+	for &it, i in items {
+		it = {pad = strings.repeat("p", 10 + i * 7, context.temp_allocator), long_field = val190, after = i}
+	}
+	lw := Long_Wrap{root = {item = items}}
+	lout, lerr := xml.marshal(&lw)
+	defer delete(lout)
+	testing.expect_value(t, lerr, nil)
+	testing.expect_value(t, xml.validate(lout), nil)
+
+	// 2. Streaming `marshal_to` across sink flush boundaries (`write.SINK_BYTES`) with `nil` pointer fields must
+	// never emit `<opt/></opt>` when the sink flushes right after `xml_put_null`.
+	Row_Nil :: struct {
+		pad: string,
+		opt: ^int,
+		end: int,
+	}
+	Stream_Doc :: struct {
+		root: struct {
+			row: []Row_Nil,
+		},
+	}
+	rows := make([]Row_Nil, 2400, context.temp_allocator)
+	for &r, i in rows {
+		r = {pad = strings.repeat("z", 1 + (i % 31), context.temp_allocator), opt = nil, end = i}
+	}
+	sd := Stream_Doc{root = {row = rows}}
+	var_b := strings.builder_make(context.allocator)
+	defer strings.builder_destroy(&var_b)
+	sw := strings.to_writer(&var_b)
+	serr := xml.marshal_to(sw, &sd)
+	testing.expect_value(t, serr, nil)
+	testing.expect_value(t, xml.validate(var_b.buf[:]), nil)
+	testing.expect(t, !strings.contains(string(var_b.buf[:]), "<opt/></opt>"))
+
+	// 3. Streaming `marshal_to` with an empty slice positioned across sink flush boundaries must still return
+	// `Refused{.No_Spelling}` (not flush a raw NUL byte).
+	Row_Empty :: struct {
+		pad: string,
+		xs:  []int,
+		end: int,
+	}
+	Empty_Stream_Doc :: struct {
+		root: struct {
+			row: []Row_Empty,
+		},
+	}
+	one := [1]int{7}
+	for pad_len in ([]int{0, 1, 7, 13, 29}) {
+		erows := make([]Row_Empty, 1600, context.temp_allocator)
+		for &r, i in erows {
+			r = {pad = strings.repeat("q", 24 + (i % 7), context.temp_allocator), xs = one[:], end = i}
+		}
+		// Place the empty slice near every flush alignment around 64 KiB `SINK_BYTES`.
+		erows[1200].pad = strings.repeat("q", pad_len, context.temp_allocator)
+		erows[1200].xs = nil
+		esd := Empty_Stream_Doc{root = {row = erows}}
+		eb := strings.builder_make(context.allocator)
+		defer strings.builder_destroy(&eb)
+		eerr := xml.marshal_to(strings.to_writer(&eb), &esd)
+		ref, is_ref := eerr.(xml.Refused)
+		testing.expectf(t, is_ref && ref.why == .No_Spelling, "pad_len=%d: got %v", pad_len, eerr)
+		testing.expectf(t, !strings.contains(string(eb.buf[:]), "\x00"), "pad_len=%d: NUL leaked to sink", pad_len)
+	}
+	free_all(context.temp_allocator)
 }

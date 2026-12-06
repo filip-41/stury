@@ -10,7 +10,6 @@ import "stury:lib/ops/edit"
 
 Overlay :: edit.Overlay
 Handle :: edit.Handle
-Edit_Value :: edit.Edit_Value
 Edit_Options :: edit.Options
 Edit_Error :: edit.Error
 Commit_Result :: edit.Commit_Result
@@ -61,8 +60,8 @@ yaml_struct_emit :: proc(user: rawptr, ov: ^Overlay, doc: ^tape.Document, eol: s
 	cx.a, cx.splices, cx.eol = scratch, splices, eol
 	cx.seen = make(map[u64]struct{}, 16, scratch) or_return
 	cx.items = make(map[u32][]Item, 8, scratch) or_return
-	cx.reflowed = make(map[u32]struct{}, 4, scratch) or_return
-	cx.unshared = make(map[u32]struct{}, 4, scratch) or_return
+	cx.reflowed.allocator = scratch
+	cx.unshared.allocator = scratch
 
 	collect_merge_info(cx) or_return
 	build_geometry(cx) or_return
@@ -128,14 +127,14 @@ commit_document :: proc(
 
 // ---------- Internal Types & Helpers ----------
 
-@(private)
+@(private = "file")
 Yaml_Edit_Ctx :: struct {
 	spec:      Spec,
 	budget:    tape.Budget,
 	yaml_opts: tape.Yaml_Options,
 }
 
-@(private)
+@(private = "file")
 edit_budget :: proc "contextless" (ov: ^Overlay, b_in: tape.Budget) -> tape.Budget {
 	b := b_in
 	if b.depth == 0 {
@@ -148,7 +147,7 @@ edit_budget :: proc "contextless" (ov: ^Overlay, b_in: tape.Budget) -> tape.Budg
 	return b
 }
 
-@(private)
+@(private = "file")
 yaml_edit_validate :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> tape.Error {
 	yc := (^Yaml_Edit_Ctx)(data)
 	return validate(src, yc.spec, {budget = yc.budget, format = yc.yaml_opts}, allocator)
@@ -218,6 +217,7 @@ Cx :: struct {
 	merge_maps:   []Merge_Map,
 	merge_aliases: []Merge_Alias,
 	writes_alias: bool,
+	has_alias:    bool,
 	step:         int,
 	seq_off:      int,
 	learnt:       bool,
@@ -227,6 +227,16 @@ Cx :: struct {
 	reflowed:     map[u32]struct{},
 	unshared:     map[u32]struct{},
 	dropped:      tape.Facts,
+}
+
+@(private)
+frozen_of :: #force_inline proc "contextless" (cx: ^Cx, i: u32) -> Frozen_Kind #no_bounds_check {
+	return cx.frozen[i] if len(cx.frozen) > 0 else .None
+}
+
+@(private)
+merge_of_node :: #force_inline proc "contextless" (cx: ^Cx, i: u32) -> i32 #no_bounds_check {
+	return cx.merge_of[i] if len(cx.merge_of) > 0 else -1
 }
 
 @(private)
@@ -258,7 +268,7 @@ subtree_len :: #force_inline proc "contextless" (doc: ^tape.Document, idx: tape.
 }
 
 
-@(private)
+@(private = "file")
 reflow_fallback :: proc(cx: ^Cx, allocator: runtime.Allocator) -> (res: Commit_Result, err: Edit_Error) {
 	if cx.ov.root == edit.NO_HANDLE { return {}, edit.refuse(.Layout_Reflow_Needed, "cannot reflow empty overlay") }
 	tmp_doc := edit.materialize_subtree(cx.ov, cx.ov.root, tape.ROOT, {flags = {.Dedup_Keys, .Include_Root_Comments}}, cx.a) or_return

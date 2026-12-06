@@ -6,6 +6,7 @@ import "core:slice"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
+import "stury:lib/ops/css"
 
 @(private)
 READ_STACK :: 48 * 1024
@@ -62,14 +63,6 @@ find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Html, read
 }
 
 @(require_results)
-find_fragment :: proc(src: []u8, path: []tape.Step, fopts := Fragment_Options{}, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Span_Answer, tape.Error) {
-	hook.probe_stack(READ_STACK)
-	if opts.pieces != nil { return find_pieces(src, path, .Fragment, read, opts, fopts, allocator) }
-	if tape.read_lax(opts) { return find_as(src, path, .Fragment, true, read, opts, fopts, allocator) }
-	return find_as(src, path, .Fragment, false, read, opts, fopts, allocator)
-}
-
-@(require_results)
 scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Html, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
 	hook.probe_stack(READ_STACK)
 	if spec > max(Spec) { return {}, tape.Bad_Option{"spec"} }
@@ -80,11 +73,29 @@ scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Html, r
 	return build_scan_once(src, demand, spec, read, opts, {}, allocator)
 }
 
-@(require_results)
-scan_fragment :: proc(src: []u8, demand: ^tape.Demand, fopts := Fragment_Options{}, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
-	hook.probe_stack(READ_STACK)
-	if opts.pieces != nil { return scan_pieces(src, demand, .Fragment, read, opts, fopts, allocator) }
-	return build_scan_once(src, demand, .Fragment, read, opts, fopts, allocator)
+// CSS selectors (Selectors Level 4 static subset) over built HTML documents.
+// Matches element/attribute names ASCII case-insensitively per HTML5 rules.
+Selector :: css.Selector
+Found :: css.Found
+
+compile :: css.compile
+destroy_selector :: css.destroy
+destroy_found :: css.destroy_found
+steps_of :: css.steps_of
+
+select :: proc {
+	select_doc,
+	select_from,
+}
+
+@(private = "file", require_results)
+select_doc :: proc(doc: ^tape.Document, sel: ^Selector, from := tape.ROOT, allocator := context.allocator) -> (Found, tape.Error) {
+	return css.select(doc, from, sel, {fold = true}, allocator)
+}
+
+@(private = "file", require_results)
+select_from :: proc(doc: ^tape.Document, from: tape.Node_Index, sel: ^Selector, allocator := context.allocator) -> (Found, tape.Error) {
+	return css.select(doc, from, sel, {fold = true}, allocator)
 }
 
 // Streams tokens from `src` directly into hook `h`. Tokens are emitted as nodes clear WHATWG
@@ -124,7 +135,7 @@ parse_error_fault :: proc "contextless" (first: Parse_Error) -> tape.Fault {
 	return {at = first.at, rules = &RULES, kind = kind, detail = u8(first.detail)}
 }
 
-@(private)
+@(private = "file")
 validate_as :: proc(src: []u8, $S: Spec, opts: Options, fopts: Fragment_Options, allocator: runtime.Allocator) -> tape.Error {
 	if e := tape.options_refused(&FORMATS[S], opts); e != nil { return e }
 	if !tape.validate_dups(&FORMATS[S], opts) { return tape.Bad_Option{"dups"} }
@@ -138,7 +149,7 @@ validate_as :: proc(src: []u8, $S: Spec, opts: Options, fopts: Fragment_Options,
 	return parse_error_fault(first_err) if has_err else nil
 }
 
-@(private)
+@(private = "file")
 Orig_Object :: struct { key_lo, obj_lo: u64, key_sp: u16, end: u64 }
 
 @(private)
@@ -234,7 +245,7 @@ build_as_inner :: proc(src: []u8, spec: Spec, opts: Options, fopts: Fragment_Opt
 	return build_doc_with(src, spec, opts, fopts, caller, false)
 }
 
-@(private, cold)
+@(private = "file", cold)
 remap_end_entries :: proc(doc: ^tape.Document, orig: []Orig_Object, k: ^Kept) {
 	clear(&k.ends)
 	oi := 0
@@ -246,7 +257,7 @@ remap_end_entries :: proc(doc: ^tape.Document, orig: []Orig_Object, k: ^Kept) {
 	}
 }
 
-@(private)
+@(private = "file")
 Find_Ctx :: struct {
 	fopts:      Fragment_Options,
 	stop_early: bool,

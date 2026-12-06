@@ -10,7 +10,7 @@ import "stury:lib/ops/build"
 // Parallel chunked execution and SIMD record counting for delimited JSON record streams (`.Lines` and `.Seq`).
 
 // Per-call metadata copied by value for parallel worker chunks so `&r` never escapes across `fan_each`.
-@(private)
+@(private = "file")
 Chunk_Context :: struct {
 	src:       []u8,
 	opts:      Options,
@@ -20,7 +20,7 @@ Chunk_Context :: struct {
 }
 
 // Captures parallel chunk invariants from `r` by value so `&r` is not captured inside `fan_each` jobs.
-@(private)
+@(private = "file")
 chunk_context_of :: #force_inline proc "contextless" (r: ^Records) -> Chunk_Context {
 	return {src = r.src, opts = r.opts, framing = r.framing, max_bytes = r.max_bytes, seq_rs = r.seq_rs}
 }
@@ -28,7 +28,7 @@ chunk_context_of :: #force_inline proc "contextless" (r: ^Records) -> Chunk_Cont
 // Initializes caller-owned unzeroed `lr` (`Records = ---`) on its first parallel chunk or retargets it to `chunk` on
 // subsequent chunks, preserving `lr.walk.gaps` (advancing `gaps.misses` across the skipped byte gap) and `lr.block`.
 // Returns `true` when `lr` was freshly initialized.
-@(private)
+@(private = "file")
 chunk_records_prepare :: #force_inline proc(lr: ^Records, ctx: Chunk_Context, chunk: ^tape.Record_Chunk, k: int, inited: ^bool, $S: Spec, $LAX: bool, scratch: runtime.Allocator) -> bool {
 	if !inited^ {
 		lr.records = {src = ctx.src[:chunk.hi], opts = ctx.opts, framing = ctx.framing, pos = chunk.lo, at = .Open, max_bytes = ctx.max_bytes}
@@ -52,14 +52,14 @@ chunk_records_prepare :: #force_inline proc(lr: ^Records, ctx: Chunk_Context, ch
 	return false
 }
 
-@(private)
+@(private = "file")
 sync_seq_rs :: #force_inline proc "contextless" (r: ^Records) {
 	if r.framing == .Seq && r.pos > 0 && r.src[r.pos - 1] == 0x1e {
 		r.seq_rs = true
 	}
 }
 
-@(private)
+@(private = "file")
 cut_json_chunks :: proc "contextless" (r: ^Records, chunks: []tape.Record_Chunk) -> int {
 	return tape.cut_delim_chunks(r.src, r.pos, '\n' if r.framing == .Lines else 0x1e, r.opts.runner, chunks)
 }
@@ -76,7 +76,7 @@ records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S
 	return n + records_validate_one(r, out[n:], S, LAX, caller)
 }
 
-@(private)
+@(private = "file")
 records_validate_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> (int, bool) {
 	chunks: [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk = ---
 	nc := cut_json_chunks(r, chunks[:])
@@ -100,8 +100,8 @@ records_validate_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Reco
 				if records_validate_one(&lr, buf[:], S, LAX, w.alloc) == 0 {
 					break
 				}
-				if _, err := append(bad_out, build.Bad_Entry{rec = buf[0], index_after = lr.index, pos_after = lr.pos}); err != nil {
-					chunk.fatal = err
+				if n_app, err := append(bad_out, build.Bad_Entry{rec = buf[0], index_after = lr.index, pos_after = lr.pos}); err != nil || n_app == 0 {
+					chunk.fatal = err if err != nil else .Out_Of_Memory
 					break
 				}
 			}
@@ -117,7 +117,7 @@ records_validate_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Reco
 	return n, done
 }
 
-@(private)
+@(private = "file")
 Delim_Batch_Head :: struct {
 	ctx:  Chunk_Context,
 	pos:  u64,
@@ -125,14 +125,14 @@ Delim_Batch_Head :: struct {
 	read: tape.Read_Options,
 }
 
-@(private)
+@(private = "file")
 delim_cut_window :: proc(data: rawptr, win_end: u64, cap: int, chunks: []tape.Record_Chunk) -> int {
 	d := (^Delim_Batch_Head)(data)
 	delim := u8('\n') if d.ctx.framing == .Lines else 0x1e
 	return tape.cut_delim_chunks(d.ctx.src[:win_end], d.pos, delim, d.ctx.opts.runner, chunks, cap)
 }
 
-@(private)
+@(private = "file")
 delim_count_chunk_for :: #force_inline proc "contextless" ($S: Spec) -> proc(rawptr, ^tape.Record_Chunk, int) {
 	return proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int) {
 		d := (^Delim_Batch_Head)(data)
@@ -140,7 +140,7 @@ delim_count_chunk_for :: #force_inline proc "contextless" ($S: Spec) -> proc(raw
 	}
 }
 
-@(private)
+@(private = "file")
 can_parallel_batch :: #force_inline proc "contextless" (r: ^Records, cap: int) -> bool {
 	return (r.framing == .Lines || r.framing == .Seq) && build.can_parallel_records(r, cap)
 }
@@ -156,7 +156,7 @@ records_find_as :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []
 	return records_find_one(r, path, out, answers, S, LAX, read, caller)
 }
 
-@(private)
+@(private = "file")
 records_find_parallel :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, cap: int, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> (int, bool) {
 	Find_Data :: struct {
 		using head: Delim_Batch_Head,
@@ -202,7 +202,7 @@ records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out:
 	return records_scan_one(r, demand, out, docs, S, LAX, read, caller, {}, false)
 }
 
-@(private)
+@(private = "file")
 records_scan_parallel :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, cap: int, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> (int, bool) {
 	Scan_Data :: struct {
 		using head: Delim_Batch_Head,
@@ -245,7 +245,7 @@ records_scan_parallel :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand
 }
 
 // Counts non-empty `.Lines` records in `src[lo:hi]` with 64-byte SIMD blocks, matching `record_frame_delim` exactly.
-@(private)
+@(private = "file")
 count_lines_records :: proc "contextless" (src: []u8, lo, hi: u64) -> u64 {
 	when !kernel.NO_SIMD && ODIN_ARCH == .amd64 {
 		return count_lines_records_v3(src, lo, hi, .V3) if kernel.tier() == .V3 else count_lines_records_v2(src, lo, hi, .V2)

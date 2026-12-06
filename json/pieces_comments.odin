@@ -113,7 +113,7 @@ piece_run :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw
 					spelling := BLOCK_COMMENT if r.part == RUN_BLOCK else LINE_COMMENT
 					t := tape.Token{r.lo, u32(intrinsics.ptr_sub(q, c)), .Plain, role, spelling}
 					context = pw.ctx^
-					if _, err := append(&s.comments, t); err != nil {
+					if n_app, err := append(&s.comments, t); err != nil || n_app == 0 {
 						pw.refused = true
 						return stopped(w, hs, q)
 					}
@@ -168,7 +168,7 @@ piece_run :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw
 // The offset from which a comment body or run of white space read from `body` is read on after a window that ended at
 // `end`. It is the final `*` of the window, which may close a `/* */` comment, or the first byte of the UTF-8 character
 // the window may cut, or else `end`.
-@(private)
+@(private = "file")
 piece_comment_on :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), body, end: [^]u8, star: bool) -> u64 #no_bounds_check {
 	if star && end > body && end[-1] == '*' {
 		return at(w, end) - 1
@@ -186,7 +186,7 @@ piece_comment_on :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), body, end: [
 
 // The result of a walk of a window that ends inside run `s.run`, which is held back for the next window. A run past
 // the root value ends the walk past it, and any other run gives the fault `Truncated`.
-@(private)
+@(private = "file")
 piece_run_held :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk, hs: hook.Regs, end: [^]u8) -> hook.Walk_Result {
 	if pw.s.run.state == RUN_FOOT {
 		pw.foot = true
@@ -197,7 +197,7 @@ piece_run_held :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Wal
 
 // Gives the hook the comments of run `s.run`, which ends at `q`, and continues from the token there in the run's state.
 // The place past each comment is set as `piece_fact` sets it, and the place past the run is the place before its token.
-@(private)
+@(private = "file")
 piece_run_end :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk, hs: hook.Regs, q, end: [^]u8, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result #no_bounds_check {
 	s := pw.s
 	r := &s.run
@@ -247,4 +247,59 @@ piece_run_facts :: proc "contextless" (s: ^Piece) -> u64 {
 	r := &s.run
 	if r.state == 0 { return max(u64) }
 	return s.comments[0].lo if len(s.comments) > 0 else r.lo if r.part != RUN_GAP else max(u64)
+}
+
+// Moves the offset the next window reads on from past the white space that ends this window after the last token, so a
+// run longer than a window is read once. Past the root value, past a value's comma and past a key's colon, the run is
+// held as a run of comments is, and read on in the next window. Otherwise the place stays, and in a spec with comments
+// the next read continues from the run's last line end, which tells a comment past the run whether a line ended before
+// it.
+@(private)
+piece_pass_white :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk) #no_bounds_check {
+	s := pw.s
+	p, end := w.base[s.last:], w.base[pw.end:]
+	// A character the window's end may cut is read in the next window.
+	when S == .Json5 {
+		if s.place != PLACE_TAIL {
+			end = w.base[piece_comment_on(w, p, end, false):]
+		}
+	}
+	run: u8
+	// Past the root value, `walk_tail` checked that the rest of the window is white space.
+	if s.place == PLACE_TAIL {
+		run = RUN_FOOT
+	} else if q := skip_white_spec(p, end, S); q < end {
+		mark := u8(':') if s.place == PLACE_COLON else ','
+		if s.place != PLACE_COLON && s.place != PLACE_AFTER || q[0] != mark || skip_white_spec(q[1:], end, S) != end {
+			if s.place == PLACE_VALUE {
+				s.last = at(w, q)
+			}
+			return
+		}
+		run = RUN_VALUE if s.place == PLACE_COLON else RUN_AFTER
+	} else if s.place == PLACE_VALUE {
+		run = RUN_VALUE
+	} else {
+		when S != .Json {
+			for k := end; k > p; k = k[-1:] {
+				if k[-1] == '\n' || k[-1] == '\r' {
+					s.last = at(w, k) - 1
+					return
+				}
+				if S == .Json5 && intrinsics.ptr_sub(k, p) >= 3 && line_sep5(k[-3:], k) {
+					s.last = at(w, k) - 3
+					return
+				}
+			}
+		}
+		s.last = at(w, end)
+		return
+	}
+	r := &s.run
+	r.state, r.part, r.lo, r.on, r.crossed, r.held, r.comma = run, RUN_GAP, 0, at(w, end), run == RUN_AFTER, false, 0
+	r.place = PLACE_VALUE if run == RUN_VALUE else s.place
+	r.line = run == RUN_VALUE
+	for x := p; !r.line && x < end; x = x[1:] {
+		r.line = line_end(x, end, S)
+	}
 }

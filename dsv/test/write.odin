@@ -2,6 +2,7 @@ package dsv_tests
 
 import "base:runtime"
 import "core:fmt"
+import "core:io"
 import "core:math"
 import "core:mem"
 import "core:os"
@@ -630,4 +631,37 @@ infer_write_requotes_typed_looking_strings :: proc(t: ^testing.T) {
 	defer delete(s_out)
 	testing.expect_value(t, serr, nil)
 	testing.expect_value(t, string(s_out), "k,b\n\"2\",\"false\"\n")
+}
+
+// Regression (P14): `dsv.write_to` with `crlf = true` must not dereference a nil room pointer on sink failure or OOM.
+@(test)
+crlf_write_failing_sink_and_nil_allocator :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Build a multi-row CSV larger than `write.SINK_BYTES` so `put_line_end` hits a sink flush failure cleanly.
+	b := strings.builder_make(context.temp_allocator)
+	defer free_all(context.temp_allocator)
+	strings.write_string(&b, "a,b\n")
+	for i in 0 ..< 8000 {
+		fmt.sbprintf(&b, "%d,row_value_%05d\n", i, i)
+	}
+	doc, berr := dsv.build(transmute([]u8)strings.to_string(b), .Csv)
+	defer dsv.destroy(&doc)
+	testing.expect_value(t, berr, nil)
+
+	fail_proc :: proc(stream_data: rawptr, mode: io.Stream_Mode, p: []u8, offset: i64, whence: io.Seek_From) -> (i64, io.Error) {
+		if mode == .Write {
+			return 0, .Short_Write
+		}
+		return 0, .Empty
+	}
+	failing_sink := io.Writer{procedure = fail_proc}
+	_, werr := dsv.write_to(failing_sink, &doc, .Csv, {format = dsv.Dsv_Options{crlf = true}})
+	testing.expect(t, werr != nil)
+
+	// Zero / nil allocator on `write` with `sort_keys` and object rows must return an allocator error, not crash.
+	jdoc, jerr := json.build(transmute([]u8)string(`[{"b":1,"a":2},{"a":3,"b":4}]`))
+	defer json.destroy(&jdoc)
+	testing.expect_value(t, jerr, nil)
+	_, _, nerr := dsv.write(&jdoc, .Csv, {sort_keys = true, format = dsv.Dsv_Options{crlf = true}}, mem.nil_allocator())
+	testing.expect(t, nerr != nil)
 }

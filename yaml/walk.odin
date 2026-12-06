@@ -115,7 +115,7 @@ end_document :: proc(p: ^Parser) -> bool {
 // Validates the entire YAML stream (`0` or more documents).
 @(private)
 validate_stream :: proc "contextless" (src: []u8, $S: Spec, $LAX: bool, opts: Options, h: ^hook.No_Hooks, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> (root_close: u64, err: tape.Error, tolerated: bool) {
-	return validate_stream_from(src, u64(spell_bom(src)), tape.read_steps(opts), S, LAX, opts, h, regs, allocator, ctx)
+	return validate_stream_from(src, 0, tape.read_steps(opts), S, LAX, opts, h, regs, allocator, ctx)
 }
 
 // Validates all remaining YAML documents starting at byte offset `lo` with carried step budget `steps`.
@@ -251,8 +251,8 @@ walk_text :: proc "contextless" (
 	inline_flows: [INLINE_FLOWS]Flow = ---
 	parser_init(&w.p, src, opts.budget.depth, opts.budget.expansion, S == .Yaml_Merge && sink != nil, allow_complex, H != hook.No_Hooks || LAX, H != hook.No_Hooks, dialect_of(opts), scratch, sink, sink_data, &inline_blocks[0], &inline_flows[0])
 	defer parser_destroy(&w.p)
-	w.p.pos = u64(spell_bom(src)) if lo == 0 else lo
-	w.p.ls, w.p.start = w.p.pos, w.p.pos
+	w.p.pos = lo
+	w.p.ls, w.p.start = lo, lo
 	found, ok := read_document(&w.p)
 	if end_pos != nil { end_pos^ = w.p.pos }
 	if found_out != nil { found_out^ = found }
@@ -294,11 +294,6 @@ tail_fault :: proc(p: ^Parser, lo: u64) -> hook.Walk_Result {
 	found, ok := read_document(p)
 	if !ok { return p.fail }
 	return hook.walk_result(start, u8(tape.Fault_Kind.Bad_Char), u8(Detail.Extra_Document)) if found else 0
-}
-
-@(private = "file")
-spell_bom :: #force_inline proc "contextless" (src: []u8) -> int #no_bounds_check {
-	return 3 if len(src) >= 3 && src[0] == 0xef && src[1] == 0xbb && src[2] == 0xbf else 0
 }
 
 @(private)

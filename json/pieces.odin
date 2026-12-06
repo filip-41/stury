@@ -125,7 +125,7 @@ give_piece :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: 
 
 // Records token `t` in the open containers and sets the place past it. False when memory for one more container is
 // refused.
-@(private)
+@(private = "file")
 piece_track :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk, t: tape.Token) -> bool #no_bounds_check {
 	s := pw.s
 	opened := (^runtime.Raw_Dynamic_Array)(&s.opened)
@@ -173,7 +173,7 @@ piece_track :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw:
 }
 
 // Records comment `t`. A colon or comma between the last token and the comment sets the place past it.
-@(private, cold)
+@(private = "file", cold)
 piece_fact :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk, t: tape.Token) #no_bounds_check {
 	s := pw.s
 	for k := s.last; k < t.lo; k += 1 {
@@ -187,16 +187,17 @@ piece_fact :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), p
 	s.last = t.lo + u64(t.n)
 }
 
-@(private, cold)
+@(private = "file", cold)
 piece_open_grow :: #force_no_inline proc "contextless" (pw: ^Piece_Walk) -> bool {
 	context = pw.ctx^
-	return reserve(&pw.s.opened, max(2 * cap(pw.s.opened), 16)) == nil
+	want := max(2 * cap(pw.s.opened), 16)
+	return reserve(&pw.s.opened, want) == nil && cap(pw.s.opened) >= want
 }
 
 // Applies the hook's action `a` for the container that token `t` opens. The walk reads the container in the same
 // states. For `Keep` and `Keep_Stubs` it gives the container's tokens to the inner hook, starting with the open
 // bracket, and for `Skip` and `Rest` to no hook.
-@(private, cold)
+@(private = "file", cold)
 piece_nest :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk, hs: ^hook.Regs, t: tape.Token, a: hook.Action) -> hook.Action {
 	s := pw.s
 	s.nest_open = 0
@@ -215,7 +216,7 @@ piece_nest :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), p
 }
 
 // Gives token `t` of a container the hook passed over to the inner hook that keeps it, if any.
-@(private)
+@(private = "file")
 piece_nested :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), hs: ^hook.Regs, t: tape.Token) -> hook.Action {
 	s := pw.s
 	nest := s.nest
@@ -270,7 +271,7 @@ piece_nested :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk,
 // Gives token `t` to the inner hook of the hook's `Keeps`, with stubs for `Keep_Stubs`, as `keep_through` does. Before
 // that it checks the inner hook's room, which the walk does only for a hook with `.Rooms`. With `opens`, `t` is the
 // open bracket of the kept container, and the walk's room check moves to the inner hook's room.
-@(private)
+@(private = "file")
 piece_keep :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), hs: ^hook.Regs, t: tape.Token, nest: hook.Nest, opens: bool) -> hook.Action {
 	K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 3)
 	Inner :: intrinsics.type_polymorphic_record_parameter_value(K, 0)
@@ -433,7 +434,7 @@ gaps_drop :: proc "contextless" (gaps: ^Gaps, from: u64) {
 }
 
 // Moves the walk's room check to the room of the inner hook a kept container's tokens go to.
-@(private)
+@(private = "file")
 piece_keep_rooms :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C)) {
 	K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 3)
 	Inner :: intrinsics.type_polymorphic_record_parameter_value(K, 0)
@@ -501,7 +502,7 @@ piece_end :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw
 	}
 	context = pw.ctx^
 	open := len(s.opened)
-	if resize(&s.levels, open) != nil {
+	if resize(&s.levels, open) != nil || len(s.levels) < open {
 		return hook.walk_result(s.last, hook.WALK_NO_MEMORY)
 	}
 	if open > 0 {
@@ -523,61 +524,6 @@ piece_end :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw
 	}
 	pw.ended = true
 	return hook.walk_result(s.last, hook.WALK_MORE)
-}
-
-// Moves the offset the next window reads on from past the white space that ends this window after the last token, so a
-// run longer than a window is read once. Past the root value, past a value's comma and past a key's colon, the run is
-// held as a run of comments is, and read on in the next window. Otherwise the place stays, and in a spec with comments
-// the next read continues from the run's last line end, which tells a comment past the run whether a line ended before
-// it.
-@(private)
-piece_pass_white :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk) #no_bounds_check {
-	s := pw.s
-	p, end := w.base[s.last:], w.base[pw.end:]
-	// A character the window's end may cut is read in the next window.
-	when S == .Json5 {
-		if s.place != PLACE_TAIL {
-			end = w.base[piece_comment_on(w, p, end, false):]
-		}
-	}
-	run: u8
-	// Past the root value, `walk_tail` checked that the rest of the window is white space.
-	if s.place == PLACE_TAIL {
-		run = RUN_FOOT
-	} else if q := skip_white_spec(p, end, S); q < end {
-		mark := u8(':') if s.place == PLACE_COLON else ','
-		if s.place != PLACE_COLON && s.place != PLACE_AFTER || q[0] != mark || skip_white_spec(q[1:], end, S) != end {
-			if s.place == PLACE_VALUE {
-				s.last = at(w, q)
-			}
-			return
-		}
-		run = RUN_VALUE if s.place == PLACE_COLON else RUN_AFTER
-	} else if s.place == PLACE_VALUE {
-		run = RUN_VALUE
-	} else {
-		when S != .Json {
-			for k := end; k > p; k = k[-1:] {
-				if k[-1] == '\n' || k[-1] == '\r' {
-					s.last = at(w, k) - 1
-					return
-				}
-				if S == .Json5 && intrinsics.ptr_sub(k, p) >= 3 && line_sep5(k[-3:], k) {
-					s.last = at(w, k) - 3
-					return
-				}
-			}
-		}
-		s.last = at(w, end)
-		return
-	}
-	r := &s.run
-	r.state, r.part, r.lo, r.on, r.crossed, r.held, r.comma = run, RUN_GAP, 0, at(w, end), run == RUN_AFTER, false, 0
-	r.place = PLACE_VALUE if run == RUN_VALUE else s.place
-	r.line = run == RUN_VALUE
-	for x := p; !r.line && x < end; x = x[1:] {
-		r.line = line_end(x, end, S)
-	}
 }
 
 // The first byte past the white space from `p`, including JSON5's white space when `S` is `.Json5`.

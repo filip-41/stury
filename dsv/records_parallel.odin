@@ -5,10 +5,159 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 
-// Parallel chunked execution for delimited record streams (`records_validate`, `records_find`, `records_scan`).
+// Parallel chunked execution and batched validate-run engine for delimited record streams (`records_validate`,
+// `records_find`, `records_scan`).
+
+// The line ends a run of records keeps, more than the records of the two blocks a fault is found past its byte within.
+@(private = "file")
+RUN_ENDS :: 256
+
+// The records a validate's walk of a run of them has read, `n` of them, and the line ends of the last `RUN_ENDS`, that
+// of record `k` at `ends[k % RUN_ENDS]`, so that those a fault found late in the pass are judged again alone.
+@(private)
+Record_Run :: struct {
+	ends:     ^[RUN_ENDS]u64,
+	n:        int,
+	protocol: hook.Protocol({}, hook.Unused, hook.Unused, hook.Unused),
+}
+
+// Keeps the line end `at` of the record of the text at `base` from `lo`, as the run goes on to its fault or its end.
+// A line holding only a CR is no record, so the byte before a record's line end is its own, which a CR of its CR LF is.
+@(private)
+record_run_add :: #force_inline proc "contextless" (h: ^Record_Run, base: [^]u8, lo, at: int) #no_bounds_check {
+	_ = lo
+	h.ends[h.n & (RUN_ENDS - 1)] = u64(at - int(base[at - 1] == '\r'))
+	h.n += 1
+}
+
+// The first byte past the latest record of the run `h` over `src` that ended before the fault of `r`, else `lo`, the
+// run's start. The fault's place is found again from there, so no record before it is read twice.
+@(private)
+record_run_from :: proc "contextless" (h: ^Record_Run, src: []u8, lo: u64, r: hook.Walk_Result) -> u64 #no_bounds_check {
+	if u8(r) == 0 || u8(r) >= hook.WALK_MORE {
+		return lo
+	}
+	at := u64(r) >> 16
+	for k := h.n; k > 0 && h.n - k < RUN_ENDS; k -= 1 {
+		// A record's end is its line's LF or the CR before it, which the text holds.
+		if end := h.ends[(k - 1) & (RUN_ENDS - 1)]; end < at {
+			return end + 1 + u64(src[end] == '\r')
+		}
+	}
+	return lo
+}
+
+@(private = "file")
+record_run_hook :: proc "contextless" (h: ^Record_Run, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
+	return s, .Next
+}
+
+// Judges the next records of `r` in one walk that keeps each record's span, into `out`, and returns how many. The walk
+// stops once it holds `len(out)`, and the records end with the text. A walk that faults keeps the records before the
+// one it faulted in, which the caller judges alone, so that its fault and its end are the ones a record's own walk
+// gives. A record holds one container, so no step budget stops its walk, and a walk that counts cells judges no header
+// and infers no kind, so it runs the instance of the default options for those. In a text in pieces `window_end` says
+// the walk read the window to its end: its pass is kept in the read's state, and the next window's walk reads on from
+// the block it stopped before, so no byte is read twice.
+@(private = "file")
+records_run :: proc(r: ^Records, $S: Spec) -> (window_end: bool) {
+	// The line ends are read only where the run wrote them, so they are left unset, which an array local is.
+	ends: [RUN_ENDS]u64 = ---
+	h := Record_Run{ends = &ends}
+	p := r.p
+	p.limit += 1
+	p.no_header, p.infer = false, false
+	regs: hook.Regs
+	pieces := r.opts.pieces
+	if pieces == nil {
+		w: Pass(S, Record_Run, false, {})
+		records_run_start(&w, r, &h)
+		res := run(&w, r.src, r.pos, p, &regs, record_run_hook)
+		records_ran(r, &w, &h, res)
+		return false
+	}
+	W :: Pass(S, Record_Run, true, {})
+	s, lists, err := piece_open_state(pieces)
+	if err == nil && s.memo == nil {
+		_, err = piece_memo_alloc(s, W, lists)
+	}
+	if err != nil {
+		r.err, r.at = err, .Done
+		return false
+	}
+	w := (^W)(s.memo)
+	if !r.carried {
+		w^ = {}
+		records_run_start(w, r, (^Record_Run)(nil))
+		w.piece[0] = s
+	}
+	w.n, w.h, w.keys = len(r.src), &h, r.held
+	defer w.h = nil
+	s.started, s.more = r.carried, !pieces.last
+	res := run(w, r.src, r.pos, p, &regs, record_run_hook)
+	records_ran(r, w, &h, res)
+	r.carried = u8(res) == hook.WALK_MORE
+	if r.carried {
+		// The record the window's end cut is framed from its first byte if the next window finds it faults.
+		r.pos = u64(w.rec_lo)
+	}
+	r.frame = {i = int(r.pos)}
+	return r.carried
+}
+
+// Starts the pass `w` of the run of records of `r` at `pos`, inside the root array of a text of records.
+@(private = "file")
+records_run_start :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), r: ^Records, h: ^H) {
+	pass_start(w, len(r.src), h, r.p, 0)
+	w.width, w.opened, w.unclosed, w.keys = r.width, true, true, r.held
+}
+
+// Takes the `n` records the run's pass `w` kept in `out`, which ended with `res`, as `records_run` says, and returns
+// how many the run read.
+@(private = "file")
+records_ran :: proc(r: ^Records, w: ^Pass($S, $H, $LAX, $C), h: ^Record_Run, res: hook.Walk_Result) #no_bounds_check {
+	n, kept := h.n, h.n
+	if u8(res) != 0 && u8(res) < hook.WALK_MORE {
+		// A record whose line end may be at or past the fault is left to the record's own walk. The pass finds a
+		// fault at most two blocks past its byte, which hold fewer than `RUN_ENDS` records.
+		fault := u64(res) >> 16
+		for n > 0 && kept - n < RUN_ENDS && h.ends[(n - 1) & (RUN_ENDS - 1)] + 1 >= fault {
+			n -= 1
+		}
+	}
+	r.index += u64(n)
+	if n > 0 {
+		// Past the last record's LF, which follows its CR when it has one.
+		end := h.ends[(n - 1) & (RUN_ENDS - 1)]
+		r.pos = end + 1 + u64(r.src[end] == '\r')
+	}
+	if u8(res) == 0 {
+		// The text's last record, which no LF ends, unless its last line is a comment line.
+		if w.rec_lo < len(r.src) && w.in_comment == 0 {
+			r.index += 1
+			n += 1
+		}
+		r.pos, r.at = u64(len(r.src)), .Done
+	}
+	if r.width == 0 && n > 0 {
+		r.width = w.width
+	}
+}
+
+// Sets the pieces of the records `r` of a text in pieces for the next window once a batch ends, as
+// `tape.records_window_end` does, keeping from the record the window's end cut and the bytes before the block the
+// run's pass reads next, where a UTF-8 sequence that runs into it may begin.
+@(private = "file")
+records_run_window_end :: proc "contextless" (r: ^Records) {
+	tape.records_window_end(r)
+	if p := r.opts.pieces; p != nil && r.carried {
+		pos := (^Piece)(p.state).pos
+		p.keep = min(p.keep, pos - min(pos, 3))
+	}
+}
 
 // Per-call metadata copied by value for parallel worker chunks so `&r` never escapes across `fan_workers`.
-@(private)
+@(private = "file")
 Chunk_Context :: struct {
 	src:       []u8,
 	opts:      Options,
@@ -23,7 +172,7 @@ Chunk_Context :: struct {
 }
 
 // Captures parallel chunk invariants from `r` by value so `&r` is not captured inside parallel worker jobs.
-@(private)
+@(private = "file")
 chunk_context_of :: #force_inline proc "contextless" (r: ^Records) -> Chunk_Context {
 	return {
 		src       = r.src,
@@ -41,7 +190,7 @@ chunk_context_of :: #force_inline proc "contextless" (r: ^Records) -> Chunk_Cont
 
 // Initializes caller-owned unzeroed `lr` (`Records = ---`) on its first parallel chunk or retargets it to `chunk` on
 // subsequent chunks, preserving `lr.block`. Returns `true` when `lr` was freshly initialized.
-@(private)
+@(private = "file")
 chunk_records_prepare :: #force_inline proc "contextless" (lr: ^Records, ctx: Chunk_Context, chunk: ^tape.Record_Chunk, inited: ^bool, $S: Spec, scratch: runtime.Allocator) -> bool {
 	if !inited^ {
 		lr.records = {src = ctx.src[:chunk.hi], opts = ctx.opts, framing = ctx.framing, pos = chunk.lo, at = .Open, max_bytes = ctx.max_bytes}
@@ -60,12 +209,12 @@ chunk_records_prepare :: #force_inline proc "contextless" (lr: ^Records, ctx: Ch
 	return false
 }
 
-@(private)
+@(private = "file")
 can_parallel_records :: #force_inline proc "contextless" (r: ^Records, cap, min_cap: int, check_steps := false) -> bool {
 	return (!check_steps || r.opts.budget.steps == 0) && !r.open && build.can_parallel_records(r, cap, min_cap)
 }
 
-@(private)
+@(private = "file")
 Dsv_Batch_Head :: struct {
 	ctx:    Chunk_Context,
 	pos:    u64,
@@ -74,7 +223,7 @@ Dsv_Batch_Head :: struct {
 	caller: runtime.Allocator,
 }
 
-@(private)
+@(private = "file")
 dsv_cut_window_for :: proc($S: Spec) -> proc(data: rawptr, win_end: u64, cap: int, chunks: []tape.Record_Chunk) -> int {
 	return proc(data: rawptr, win_end: u64, cap: int, chunks: []tape.Record_Chunk) -> int {
 		d := (^Dsv_Batch_Head)(data)
@@ -82,7 +231,7 @@ dsv_cut_window_for :: proc($S: Spec) -> proc(data: rawptr, win_end: u64, cap: in
 	}
 }
 
-@(private)
+@(private = "file")
 dsv_count_chunk_for :: proc($S: Spec) -> proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int) {
 	return proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int) {
 		d := (^Dsv_Batch_Head)(data)
@@ -91,7 +240,7 @@ dsv_count_chunk_for :: proc($S: Spec) -> proc(data: rawptr, chunk: ^tape.Record_
 }
 
 // Whether any record in `recs` has a CSV quote fault that may change quote parity across a parallel chunk seam.
-@(private)
+@(private = "file")
 has_quote_fault :: proc "contextless" (recs: []tape.Record) -> bool {
 	for rec in recs {
 		if is_quote_fault(rec.err) {
@@ -102,7 +251,7 @@ has_quote_fault :: proc "contextless" (recs: []tape.Record) -> bool {
 }
 
 // Whether `err` is a CSV quote fault that may change quote parity across a parallel chunk seam.
-@(private)
+@(private = "file")
 is_quote_fault :: proc "contextless" (err: tape.Error) -> bool {
 	f, ok := err.(tape.Fault)
 	if !ok {

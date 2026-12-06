@@ -10,8 +10,6 @@ import "stury:lib/ops/typed"
 
 Plan :: typed.Plan
 Unmarshal_Options :: typed.Unmarshal_Options
-Raw :: typed.Raw
-Typed_Refusal :: typed.Typed_Refusal
 plan_destroy :: typed.plan_destroy
 
 @(private)
@@ -34,7 +32,7 @@ unmarshal :: #force_inline proc(src: []u8, target: ^$T, spec := Spec.Yaml_1_2, r
 	return unmarshal_type(src, target, T, spec, read, opts, allocator)
 }
 
-@(private)
+@(private = "file")
 unmarshal_type :: #force_inline proc(src: []u8, target: rawptr, T: typeid, spec: Spec, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> Error {
 	switch effective_spec(spec, opts) {
 	case .Yaml_1_2:
@@ -45,7 +43,7 @@ unmarshal_type :: #force_inline proc(src: []u8, target: rawptr, T: typeid, spec:
 	return Bad_Option{"spec"}
 }
 
-@(private)
+@(private = "file")
 unmarshal_spec :: #force_inline proc(src: []u8, target: rawptr, T: typeid, $S: Spec, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> Error {
 	lax := opts.budget.steps != 0
 	if opts.dups == .Refuse {
@@ -54,7 +52,7 @@ unmarshal_spec :: #force_inline proc(src: []u8, target: rawptr, T: typeid, $S: S
 	return unmarshal_as(src, target, T, S, true, false, read, opts, allocator) if lax else unmarshal_as(src, target, T, S, false, false, read, opts, allocator)
 }
 
-@(private)
+@(private = "file")
 unmarshal_as :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid, $S: Spec, $LAX, $REFUSE: bool, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> Error {
 	when REFUSE {
 		refusing :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^typed.Refusing_Reader, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {

@@ -19,7 +19,7 @@ load :: #force_inline proc(
 	return load_raw(model.model_view(m), src, rawptr(out), spec, sink, opts, dsv_opts, allocator)
 }
 
-@(private)
+@(private = "file")
 load_raw :: #force_inline proc(
 	mv: model.Model_View, src: []u8, out: rawptr,
 	spec: Spec, sink: ^model.Sink, opts: model.Load_Opts, dsv_opts: tape.Dsv_Options, allocator: runtime.Allocator,
@@ -70,12 +70,8 @@ dump_to :: #force_inline proc(
 
 @(private = "file")
 check_dsv_write_opts :: proc(spec: Spec, opts: Write_Options) -> Write_Error {
-	if spec > max(Spec) {
-		return tape.Bad_Option{"spec"}
-	}
-	if opts.indent != 0 || opts.tab || opts.ascii || opts.framing != .None || opts.grow_header || len(opts.header) > 0 {
-		opt := "indent" if opts.indent != 0 || opts.tab else "ascii" if opts.ascii else "framing" if opts.framing != .None else "header"
-		return tape.Bad_Option{opt}
+	if err := check_write_opts(spec, opts); err != nil {
+		return err
 	}
 	_, _, _, err := resolve_options(spec, opts, nil)
 	return err
