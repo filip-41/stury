@@ -264,11 +264,24 @@ Mm_Parser :: struct {
 }
 
 @(private = "file")
+Mm_Frame :: struct {
+	parent_idx:   tape.Node_Index,
+	end_tag_name: string,
+	child_n:      int,
+	pending_lo:   int,
+}
+
+@(private = "file")
 mmp_parse_children :: proc(p: ^Mm_Parser, parent_idx: tape.Node_Index, end_tag_name: string) -> (child_n: int, ok: bool) {
 	n := u64(len(p.src))
-	pending := make([dynamic]edit.Byte_Range, 0, 2, p.nodes.allocator)
+	pending := make([dynamic]edit.Byte_Range, 0, 4, p.nodes.allocator)
 	defer delete(pending)
+	frames := make([dynamic]Mm_Frame, 0, 16, p.nodes.allocator)
+	defer delete(frames)
+	append(&frames, Mm_Frame{parent_idx = parent_idx, end_tag_name = end_tag_name, pending_lo = 0})
+
 	for p.pos < n {
+		cur := &frames[len(frames) - 1]
 		if p.src[p.pos] != '<' {
 			t_lo := p.pos
 			for p.pos < n && p.src[p.pos] != '<' {
@@ -287,7 +300,7 @@ mmp_parse_children :: proc(p: ^Mm_Parser, parent_idx: tape.Node_Index, end_tag_n
 			}
 			append(&p.nodes, tape.Node{lo = t_lo, n = 0, kind = .String, role = .Key, spelling = tape.SPELLING_TEXT_KEY | tape.SPELLING_DECODE})
 			append(&p.nodes, tape.Node{lo = t_lo, n = u32(p.pos - t_lo), kind = .String, role = .Value})
-			child_n += 1
+			cur.child_n += 1
 			continue
 		}
 		if p.pos + 4 <= n && string(p.src[p.pos : p.pos + 4]) == "<!--" {
@@ -317,22 +330,22 @@ mmp_parse_children :: proc(p: ^Mm_Parser, parent_idx: tape.Node_Index, end_tag_n
 			continue
 		}
 		if p.pos + 2 <= n && p.src[p.pos + 1] == '/' {
-			if len(end_tag_name) == 0 {
+			if len(cur.end_tag_name) == 0 {
 				p.err = tape.Fault{at = p.pos, rules = &MOCK_RULES, kind = .Bad_Char}
 				return 0, false
 			}
-			for r in pending {
-				append(&p.facts, tape.Fact{lo = r.lo, node = parent_idx, n = u32(r.hi - r.lo), spelling = tape.fact_spelling(4, 3), kind = .Comment_Foot})
+			for r in pending[cur.pending_lo:] {
+				append(&p.facts, tape.Fact{lo = r.lo, node = cur.parent_idx, n = u32(r.hi - r.lo), spelling = tape.fact_spelling(4, 3), kind = .Comment_Foot})
 				p.present += {.Comment_Foot}
 			}
-			clear(&pending)
+			resize(&pending, cur.pending_lo)
 			p.pos += 2
 			c_lo := p.pos
 			for p.pos < n && !kernel.is_markup_ws(p.src[p.pos]) && p.src[p.pos] != '>' {
 				p.pos += 1
 			}
 			cname := string(p.src[c_lo:p.pos])
-			match := mm_name_eq_ci(cname, end_tag_name) if p.is_html else cname == end_tag_name
+			match := mm_name_eq_ci(cname, cur.end_tag_name) if p.is_html else cname == cur.end_tag_name
 			if !match {
 				p.err = tape.Fault{at = c_lo, rules = &MOCK_RULES, kind = .Bad_Char}
 				return 0, false
@@ -345,7 +358,14 @@ mmp_parse_children :: proc(p: ^Mm_Parser, parent_idx: tape.Node_Index, end_tag_n
 				return 0, false
 			}
 			p.pos += 1
-			return child_n, true
+			closed := pop(&frames)
+			if len(frames) == 0 {
+				return closed.child_n, true
+			}
+			p.nodes[closed.parent_idx].n = u32(len(p.nodes)) - u32(closed.parent_idx)
+			p.nodes[closed.parent_idx].spelling = u16(min(closed.child_n, int(tape.MAX_CHILDREN)))
+			frames[len(frames) - 1].child_n += 1
+			continue
 		}
 		// Start tag: `<name ...>` or `<name .../>`.
 		tag_lo := p.pos
@@ -361,11 +381,11 @@ mmp_parse_children :: proc(p: ^Mm_Parser, parent_idx: tape.Node_Index, end_tag_n
 		}
 		append(&p.nodes, tape.Node{lo = name_lo, n = u32(len(tag_name)), kind = .String, role = .Key})
 		val_idx := tape.Node_Index(len(p.nodes))
-		for r in pending {
+		for r in pending[cur.pending_lo:] {
 			append(&p.facts, tape.Fact{lo = r.lo, node = val_idx, n = u32(r.hi - r.lo), spelling = tape.fact_spelling(4, 3), kind = .Comment})
 			p.present += {.Comment}
 		}
-		clear(&pending)
+		resize(&pending, cur.pending_lo)
 		// Parse attributes.
 		for p.pos < n {
 			for p.pos < n && kernel.is_markup_ws(p.src[p.pos]) {
@@ -418,7 +438,7 @@ mmp_parse_children :: proc(p: ^Mm_Parser, parent_idx: tape.Node_Index, end_tag_n
 		if self_close || (p.is_html && mm_is_void_html(tag_name)) {
 			lo_node := (open_hi - 2) if self_close else open_hi
 			append(&p.nodes, tape.Node{lo = lo_node, n = 0, kind = .String, role = .Value})
-			child_n += 1
+			cur.child_n += 1
 			continue
 		}
 		// Check if body is pure text (no child tags or comments before `</tag>`).
@@ -445,29 +465,23 @@ mmp_parse_children :: proc(p: ^Mm_Parser, parent_idx: tape.Node_Index, end_tag_n
 				}
 				append(&p.nodes, tape.Node{lo = open_hi, n = u32(scan - open_hi), kind = .String, role = .Value})
 				p.pos = gt + 1
-				child_n += 1
+				cur.child_n += 1
 				continue
 			}
 		}
 		// Container element.
 		append(&p.nodes, tape.Node{lo = open_hi, n = 1, kind = .Object, role = .Value})
-		sub_cnt, sub_ok := mmp_parse_children(p, val_idx, tag_name)
-		if !sub_ok {
-			return 0, false
-		}
-		p.nodes[val_idx].n = u32(len(p.nodes)) - u32(val_idx)
-		p.nodes[val_idx].spelling = u16(min(sub_cnt, int(tape.MAX_CHILDREN)))
-		child_n += 1
+		append(&frames, Mm_Frame{parent_idx = val_idx, end_tag_name = tag_name, pending_lo = len(pending)})
 	}
-	if len(end_tag_name) > 0 {
+	if len(frames) != 1 || len(frames[0].end_tag_name) > 0 {
 		p.err = tape.Fault{at = p.pos, rules = &MOCK_RULES, kind = .Truncated}
 		return 0, false
 	}
-	for r in pending {
-		append(&p.facts, tape.Fact{lo = r.lo, node = parent_idx, n = u32(r.hi - r.lo), spelling = tape.fact_spelling(4, 3), kind = .Comment_Foot})
+	for r in pending[frames[0].pending_lo:] {
+		append(&p.facts, tape.Fact{lo = r.lo, node = frames[0].parent_idx, n = u32(r.hi - r.lo), spelling = tape.fact_spelling(4, 3), kind = .Comment_Foot})
 		p.present += {.Comment_Foot}
 	}
-	return child_n, true
+	return frames[0].child_n, true
 }
 
 mm_build :: proc(src: []u8, is_html: bool, alloc: runtime.Allocator) -> (doc: tape.Document, err: tape.Error) {
