@@ -83,7 +83,7 @@ ATTRIBUTE_NAME_MAX :: u32(max(u16))
 // `ATTRIBUTE_NAME_MAX`.
 @(require_results)
 attribute_fact :: proc "contextless" (node: Node_Index, lo: u64, name_n: u32, hi: u64, marks: Fact_Marks = {}) -> (f: Fact, ok: bool) {
-	if name_n > ATTRIBUTE_NAME_MAX {
+	if name_n > ATTRIBUTE_NAME_MAX || hi < lo || hi - lo > u64(max(u32)) {
 		return {}, false
 	}
 	return {lo = lo, node = node, n = u32(hi - lo), spelling = u16(name_n), kind = .Attribute, marks = marks}, true
@@ -155,7 +155,7 @@ attribute :: proc "contextless" (doc: ^Document, f: Fact) -> (name, value: Token
 @(require_results, cold)
 tag_number_fact :: proc "contextless" (src: []u8, format: ^Format, f: Fact) -> Fact {
 	f := f
-	if f.lo + u64(f.n) <= u64(len(src)) && format != nil && format.number != nil {
+	if f.lo <= u64(len(src)) && u64(f.n) <= u64(len(src)) - f.lo && format != nil && format.number != nil {
 		f.value_at, f.marks = tag_number_marks(format.number(src, {lo = f.lo, n = f.n, kind = .Number, role = .Tag_Number}))
 	}
 	return f
@@ -279,7 +279,7 @@ style :: proc "contextless" (doc: ^Document, at: Node_Index) -> Style #no_bounds
 	if .Style in doc.present {
 		for f in facts_of(doc, at) {
 			if f.kind == .Style {
-				return Style(f.value_at)
+				return Style(f.value_at) if f.value_at <= u32(max(Style)) else .None
 			}
 		}
 	}

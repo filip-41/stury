@@ -39,7 +39,7 @@ namespace :: proc "contextless" (doc: ^Document, at: Node_Index, index: ^Doc_Ind
 		}
 		return "", .Missing
 	}
-	if at == NO_NODE || int(at) >= len(doc.nodes) {
+	if doc == nil || at == NO_NODE || uint(at) >= uint(len(doc.nodes)) {
 		return "", .Missing
 	}
 	key, ok := element_key(doc, at, index)
@@ -68,7 +68,7 @@ expanded :: proc "contextless" (doc: ^Document, key: Node_Index, name: string) -
 	}
 	want := name[1:close]
 	value := key + 1
-	if int(value) >= len(doc.nodes) || doc.nodes[value].kind != .Array {
+	if uint(value) >= uint(len(doc.nodes)) || doc.nodes[value].kind != .Array {
 		uri, p := namespace_of(doc, key, value)
 		if p == .Not_Loaded {
 			return .Not_Loaded
@@ -124,7 +124,7 @@ element_key :: proc "contextless" (doc: ^Document, at: Node_Index, index: ^Doc_I
 	}
 	for i := int(at) - 1; i >= 0; i -= 1 {
 		c := doc.nodes[i]
-		if c.kind > .Plain && i + int(c.n) > int(at) {
+		if c.kind > .Plain && u64(i) + u64(c.n) > u64(at) {
 			if c.kind == .Array && i > 0 && doc.nodes[i - 1].role == .Key && !is_text_key(doc.nodes[i - 1]) {
 				if index != nil {
 					index.group_key, index.group_next, index.group_end = Node_Index(i - 1), node_after(doc, at), Node_Index(i) + Node_Index(c.n)
@@ -157,7 +157,7 @@ namespace_of :: proc "contextless" (doc: ^Document, key, at: Node_Index) -> (uri
 		// The last scope that starts at or before `at`, and then the scopes around it, nearest first.
 		lo, hi := 0, len(ext.scopes)
 		for lo < hi {
-			mid := (lo + hi) / 2
+			mid := lo + (hi - lo) >> 1
 			if ext.scopes[mid].node <= at {
 				lo = mid + 1
 			} else {
@@ -176,7 +176,7 @@ namespace_of :: proc "contextless" (doc: ^Document, key, at: Node_Index) -> (uri
 	// The facts before those of `at`, nearest first: the first declaration on an element around `at` binds it.
 	i := len(doc.facts)
 	for lo := 0; lo < i; {
-		mid := (lo + i) / 2
+		mid := lo + (i - lo) >> 1
 		if doc.facts[mid].node <= at {
 			lo = mid + 1
 		} else {
@@ -238,7 +238,7 @@ declared :: proc "contextless" (doc: ^Document, ext: ^Markup_Ext, i: int) -> (ur
 		}
 		lo, hi := 0, len(ext.uris)
 		for lo < hi {
-			mid := (lo + hi) / 2
+			mid := lo + (hi - lo) >> 1
 			if int(ext.uris[mid].fact) < i {
 				lo = mid + 1
 			} else {

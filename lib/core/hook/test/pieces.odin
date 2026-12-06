@@ -239,3 +239,51 @@ piece_lists_and_blocks_shared_budget :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(b2), 48)
 	testing.expect_value(t, s.lists.held + s.blocks.held, u64(128))
 }
+
+// `piece_path` handles empty plain keys, normal plain keys, and `SPELLING_DECODE` keys through `piece_decode_key`.
+@(test)
+piece_path_plain_empty_and_decoded_keys :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dec_room :: proc "contextless" (src: []u8, tok: tape.Node, _: ^tape.Format_Ext) -> int {
+		_ = src
+		return int(tok.n)
+	}
+	dec_fn :: proc "contextless" (src: []u8, tok: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (string, bool) {
+		raw := src[tok.lo:][:tok.n]
+		out := 0
+		for i := 0; i < len(raw) && out < len(buf); i += 1 {
+			if raw[i] == '\\' && i + 1 < len(raw) {
+				i += 1
+			}
+			buf[out] = raw[i]
+			out += 1
+		}
+		return string(buf[:out]), true
+	}
+	fmt := tape.Format{name = "esc", room = dec_room, decode = dec_fn}
+	src := transmute([]u8)string(`plaina\b`)
+
+	p := tape.Pieces{allocator = context.allocator}
+	defer tape.destroy(&p)
+	s, serr := hook.piece_state(&p, hook.Piece_State)
+	testing.expect_value(t, serr, nil)
+	s.opened.allocator = p.allocator
+
+	_, _ = append(&s.opened, hook.Open_Level{key = {lo = 0, n = 0, kind = .String, role = .Key}, name = -1, object = true})
+	_, _ = append(&s.opened, hook.Open_Level{key = {lo = 0, n = 5, kind = .String, role = .Key}, name = -1, object = true})
+	_, _ = append(&s.opened, hook.Open_Level{key = {lo = 5, n = 3, kind = .String, role = .Key, spelling = tape.SPELLING_DECODE}, name = -1, object = true})
+
+	testing.expect_value(t, hook.piece_path(&p, src, &fmt), nil)
+	if testing.expect_value(t, len(p.open), 3) {
+		testing.expect_value(t, p.open[0], tape.Step(tape.Name("")))
+		testing.expect_value(t, p.open[1], tape.Step(tape.Name("plain")))
+		testing.expect_value(t, p.open[2], tape.Step(tape.Name("ab")))
+	}
+	// Second call hits warm cached path without reading `src`.
+	testing.expect_value(t, hook.piece_path(&p, nil, &fmt), nil)
+	if testing.expect_value(t, len(p.open), 3) {
+		testing.expect_value(t, p.open[0], tape.Step(tape.Name("")))
+		testing.expect_value(t, p.open[1], tape.Step(tape.Name("plain")))
+		testing.expect_value(t, p.open[2], tape.Step(tape.Name("ab")))
+	}
+}

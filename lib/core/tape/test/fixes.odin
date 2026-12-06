@@ -494,3 +494,124 @@ spelling_budget_attribute_and_partial_root_namespace :: proc(t: ^testing.T) {
 	_, p = tape.namespace(&pdoc, tape.ROOT)
 	testing.expect_value(t, p, tape.Presence.Missing)
 }
+
+@(test)
+wave2_bug_fixes_and_edges :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. pointer_of under mem.nil_allocator() (returns (nil, nil)) must return .Out_Of_Memory cleanly.
+	steps := [?]tape.Step{tape.Name("a"), tape.Index(0)}
+	ptr, perr := tape.pointer_of(steps[:], mem.nil_allocator())
+	testing.expect_value(t, perr, runtime.Allocator_Error.Out_Of_Memory)
+	testing.expect_value(t, ptr, "")
+
+	// 2. make_tabular_ext (>= 8 columns) under mem.nil_allocator() must return .Out_Of_Memory cleanly.
+	tab_src := transmute([]u8)string("a,b,c,d,e,f,g,h")
+	tab_keys: [8]tape.Node
+	for i in 0 ..< 8 {
+		tab_keys[i] = {lo = u64(i * 2), n = 1, kind = .Plain, role = .Key}
+	}
+	_, terr := tape.make_tabular_ext(tab_src, tab_keys[:], .Last, 1, mem.nil_allocator())
+	testing.expect_value(t, terr, runtime.Allocator_Error.Out_Of_Memory)
+
+	// 3. decode_text / decode_text_into under mem.nil_allocator().
+	dec_fmt := tape.Format {
+		room = proc "contextless" (_: []u8, _: tape.Node, _: ^tape.Format_Ext) -> int { return 32 },
+		decode = proc "contextless" (_: []u8, _: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (string, bool) {
+			if len(buf) < 32 {
+				return "", false
+			}
+			buf[0] = 'x'
+			return string(buf[:1]), true
+		},
+	}
+	dec_tok := tape.Node{lo = 0, n = 1, kind = .String, role = .Value, spelling = tape.SPELLING_DECODE}
+	dec_nodes := [1]tape.Node{dec_tok}
+	dec_doc := tape.Document{src = []u8{'x'}, nodes = dec_nodes[:], format = &dec_fmt}
+	_, owned, dstatus := tape.decode_text(&dec_doc, dec_tok, nil, mem.nil_allocator())
+	testing.expect_value(t, dstatus, tape.Text_Decode_Status.Out_Of_Memory)
+	testing.expect(t, owned == nil)
+
+	nil_scratch: [dynamic]u8
+	nil_scratch.allocator = mem.nil_allocator()
+	_, istatus := tape.decode_text_into(&dec_doc, dec_tok, &nil_scratch)
+	testing.expect_value(t, istatus, tape.Text_Decode_Status.Out_Of_Memory)
+
+	// 4. namespace(nil, non-root) and place_at(nil, ...) return cleanly without nil deref.
+	ns_u, ns_p := tape.namespace(nil, tape.Node_Index(1))
+	testing.expect(t, ns_u == "" && ns_p == .Missing)
+	testing.expect(t, !tape.place_at(nil, nil, 0).ok)
+
+	// 5. fact guards: attribute_fact range, tag_number_fact u64 wrap, style out-of-range value_at.
+	_, aok1 := tape.attribute_fact(tape.ROOT, 10, 1, 5)
+	testing.expect(t, !aok1)
+	_, aok2 := tape.attribute_fact(tape.ROOT, 0, 1, u64(max(u32)) + 1)
+	testing.expect(t, !aok2)
+	wrapped_f := tape.tag_number_fact([]u8{1, 2}, &dec_fmt, tape.Fact{lo = max(u64), n = 1, kind = .Tag_Number})
+	testing.expect_value(t, wrapped_f.value_at, u32(0))
+	bad_style_facts := [1]tape.Fact{{node = tape.ROOT, kind = .Style, value_at = 999}}
+	bad_style_doc := tape.Document{nodes = dec_nodes[:], facts = bad_style_facts[:], present = {.Style}}
+	testing.expect_value(t, tape.style(&bad_style_doc, tape.ROOT), tape.Style.None)
+
+	// 6. length / children / named on empty document or out-of-range node index return .Missing safely.
+	empty_doc := tape.Document{}
+	empty_r := tape.Reader{doc = &empty_doc}
+	ln, lp, lerr := tape.length(empty_r, tape.ROOT, context.allocator)
+	testing.expect(t, lerr == nil && ln == 0 && lp == .Missing)
+	ch, cp, cerr := tape.children(empty_r, tape.Node_Index(5), context.allocator)
+	testing.expect(t, cerr == nil && cp == .Missing)
+	tape.destroy_children(&ch)
+	nc, np := tape.named(empty_r, tape.ROOT, "x")
+	testing.expect_value(t, np, tape.Presence.Missing)
+	tape.destroy_children(&nc)
+
+	// 7. index_in handles min(i64) without signed overflow.
+	_, in_ok := tape.index_in(min(i64), 10)
+	testing.expect(t, !in_ok)
+
+	// 8. Doc_Index lazy table: 1st indexed container uses MRU cache without table; 2nd allocates table & preserves both.
+	wide_src: [dynamic]u8
+	defer delete(wide_src)
+	wide_nodes: [dynamic]tape.Node
+	defer delete(wide_nodes)
+	append(&wide_nodes, tape.Node{kind = .Array, spelling = 2})
+	obj_idxs: [2]tape.Node_Index
+	for oi in 0 ..< 2 {
+		obj_idxs[oi] = tape.Node_Index(len(wide_nodes))
+		append(&wide_nodes, tape.Node{kind = .Object, n = 1 + 2 * 10, spelling = 10})
+		for ki in 0 ..< 10 {
+			klo := u64(len(wide_src))
+			append(&wide_src, 'k', u8('0' + oi), '_', u8('0' + ki))
+			vlo := u64(len(wide_src))
+			append(&wide_src, u8('a' + ki))
+			append(&wide_nodes, tape.Node{lo = klo, n = 4, kind = .String, role = .Key})
+			append(&wide_nodes, tape.Node{lo = vlo, n = 1, kind = .String, role = .Value})
+		}
+	}
+	wide_nodes[0].n = u32(len(wide_nodes))
+	wfmt := tape.Format {
+		dups = .Last,
+		same_text = proc "contextless" (a: []u8, ta: tape.Token, b: []u8, tb: tape.Token) -> bool {
+			return ta.n == tb.n && string(a[ta.lo:][:ta.n]) == string(b[tb.lo:][:tb.n])
+		},
+		key_hash = proc "contextless" (a: []u8, ta: tape.Token) -> u32 {
+			return tape.text_hash(a[ta.lo:][:ta.n])
+		},
+	}
+	wdoc := tape.Document{src = wide_src[:], nodes = wide_nodes[:], format = &wfmt}
+	widx := tape.Doc_Index{allocator = context.allocator}
+	defer tape.destroy_index(&widx)
+	wr := tape.Reader{doc = &wdoc, index = &widx}
+	// First object indexed: `table` stays nil while MRU serves both hits and misses.
+	v0, p0 := tape.member(wr, obj_idxs[0], "k0_7")
+	testing.expect(t, p0 == .Found && v0 == obj_idxs[0] + 1 + 2 * 7 + 1)
+	testing.expect_value(t, len(widx.table), 0)
+	_, pm := tape.member(wr, obj_idxs[0], "missing")
+	testing.expect_value(t, pm, tape.Presence.Missing)
+	// Second object indexed: `table` materializes and both objects remain reachable.
+	v1, p1 := tape.member(wr, obj_idxs[1], "k1_3")
+	testing.expect(t, p1 == .Found && v1 == obj_idxs[1] + 1 + 2 * 3 + 1)
+	testing.expect(t, len(widx.table) >= 16)
+	v0b, p0b := tape.member(wr, obj_idxs[0], "k0_9")
+	testing.expect(t, p0b == .Found && v0b == obj_idxs[0] + 1 + 2 * 9 + 1)
+}

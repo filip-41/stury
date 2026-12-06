@@ -65,7 +65,7 @@ pointer_of :: proc(steps: []Step, allocator: runtime.Allocator) -> (ptr: string,
 		}
 	}
 	if total == 0 { return "", nil }
-	buf := runtime.mem_alloc_non_zeroed(int(total), 1, allocator) or_return
+	buf := alloc_exact(int(total), 1, allocator) or_return
 	w := 0
 	for s in steps {
 		buf[w] = '/'

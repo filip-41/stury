@@ -139,3 +139,67 @@ probe_stack :: #force_no_inline proc "contextless" ($BYTES: uintptr) {
 		}
 	}
 }
+
+// Doubles `stack` (holding `held^` items, of which the first `inline` are caller-owned and never freed) using
+// `allocator`. Uses `non_zero_mem_resize` when already heap-backed (falling back to alloc+copy+free if resize is not
+// implemented), and returns `.Out_Of_Memory` on overflow, nil allocator, or short allocation, leaving `stack^` and
+// `held^` unchanged on failure.
+@(cold, require_results)
+grow_stack :: #force_inline proc(stack: ^[^]$T, held: ^int, inline: int, allocator: runtime.Allocator) -> runtime.Allocator_Error {
+	#assert(size_of([^]T) == size_of(rawptr))
+	when size_of(T) == 0 {
+		return .Out_Of_Memory
+	} else {
+		return grow_stack_bytes((^rawptr)(stack), held, inline, size_of(T), align_of(T), allocator)
+	}
+}
+
+@(private = "file", cold, require_results)
+grow_stack_bytes :: #force_no_inline proc(stack: ^rawptr, held: ^int, inline, elem_size, elem_align: int, allocator: runtime.Allocator) -> runtime.Allocator_Error {
+	if elem_size <= 0 || held^ <= 0 || held^ > max(int) / (2 * elem_size) {
+		return .Out_Of_Memory
+	}
+	old_bytes := held^ * elem_size
+	new_held := 2 * held^
+	new_bytes := new_held * elem_size
+	if held^ > inline {
+		raw, err := runtime.non_zero_mem_resize(stack^, old_bytes, new_bytes, elem_align, allocator)
+		if err == nil {
+			if raw_data(raw) == nil || len(raw) < new_bytes {
+				if raw_data(raw) != nil && raw_data(raw) != stack^ {
+					runtime.mem_free_with_size(raw_data(raw), len(raw), allocator)
+				}
+				return .Out_Of_Memory
+			}
+			stack^, held^ = raw_data(raw), new_held
+			return nil
+		}
+		if err != .Mode_Not_Implemented {
+			return err
+		}
+	}
+	raw, err := runtime.mem_alloc_non_zeroed(new_bytes, elem_align, allocator)
+	if err != nil {
+		return err
+	}
+	if raw_data(raw) == nil || len(raw) < new_bytes {
+		if raw_data(raw) != nil {
+			runtime.mem_free_with_size(raw_data(raw), len(raw), allocator)
+		}
+		return .Out_Of_Memory
+	}
+	grown := raw_data(raw)
+	intrinsics.mem_copy_non_overlapping(grown, stack^, old_bytes)
+	if held^ > inline {
+		runtime.mem_free_with_size(stack^, old_bytes, allocator)
+	}
+	stack^, held^ = grown, new_held
+	return nil
+}
+
+// Frees a stack `grow_stack` grew past the caller's own `inline` items.
+free_stack :: proc(stack: [^]$T, held, inline: int, allocator: runtime.Allocator) {
+	if held > inline {
+		runtime.mem_free_with_size(stack, held * size_of(T), allocator)
+	}
+}

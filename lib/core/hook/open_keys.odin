@@ -35,20 +35,25 @@ Open_Key :: struct {
 // Precedence: if `refused != nil`, allocation failed (OOM) and takes precedence over `repeat` (an earlier
 // duplicate in an outer or unchecked object may have been missed).
 Open_Keys :: struct {
-	room:      [^]Open_Key,
-	held:      int,
-	inline:    int,
+	// Hot path + pairwise check fields grouped in Cache Line 1 (offsets 0..63 on 64-bit).
+	// `depth`/`refused` separate `n` from `room`/`held` so LLVM keeps `n` as an 8-byte `ldr`, avoiding 16-byte `ldp`
+	// store-forwarding stalls after `k.n += 1` in `open_keys_key`.
 	n:         int,
-	src:       []u8,
-	format:    ^tape.Format,
-	allocator: runtime.Allocator,
-	ctx:       ^runtime.Context,
-	repeat:    u64,
 	depth:     u32,
 	refused:   runtime.Allocator_Error,
+	room:      [^]Open_Key,
+	held:      int,
+	repeat:    u64,
+	src:       []u8,
+	format:    ^tape.Format,
+	// Cold spill / destroy state in Cache Line 2 (offsets 64..95 on 64-bit).
+	inline:    int,
+	allocator: runtime.Allocator,
+	ctx:       ^runtime.Context,
 }
 
 #assert(size_of(Open_Keys) % size_of(u64) == 0 && align_of(Open_Keys) <= align_of(u64))
+#assert(offset_of(Open_Keys, inline) == 64 when size_of(int) == 8 else true)
 #assert(u8(tape.Kind.Plain) - u8(tape.Kind.String) == 1)
 
 // Initializes `k` backed by caller-owned inline slice `room` (may be nil to allocate on first spill).
@@ -113,12 +118,18 @@ open_keys_open :: #force_inline proc "contextless" (k: ^Open_Keys) {
 }
 
 // Closes the innermost container, judging its keys if any were recorded at `k.depth`.
+// Invariant for `#no_bounds_check`: `k.n > 0` guarantees `k.room[k.n - 1]` and (when `k.n > 1`) `k.room[k.n - 2]` are in bounds.
 open_keys_close :: #force_inline proc "contextless" (k: ^Open_Keys) #no_bounds_check {
-	if k.refused == nil && k.n > 0 && k.room[k.n - 1].depth == k.depth {
-		open_keys_judge(k)
+	d := k.depth
+	if k.refused == nil && k.n > 0 && k.room[k.n - 1].depth == d {
+		if k.n == 1 || k.room[k.n - 2].depth != d {
+			k.n -= 1
+		} else {
+			open_keys_judge(k)
+		}
 	}
-	if k.depth > 0 {
-		k.depth -= 1
+	if d > 0 {
+		k.depth = d - 1
 	}
 }
 
@@ -138,12 +149,14 @@ open_keys_check_open :: proc "contextless" (k: ^Open_Keys) #no_bounds_check {
 	i := 0
 	for i < k.n {
 		d := k.room[i].depth
+		not_plain := plain_key_fail(&k.room[i].key)
 		j := i + 1
 		for j < k.n && k.room[j].depth == d {
+			not_plain |= plain_key_fail(&k.room[j].key)
 			j += 1
 		}
 		if j - i >= 2 {
-			open_keys_check_group(k, k.room[i:j])
+			open_keys_check_group(k, k.room[i:j], not_plain == 0)
 			if k.repeat != NO_REPEAT || k.refused != nil {
 				return
 			}
@@ -163,6 +176,19 @@ open_keys_repeat :: #force_inline proc "contextless" (k: ^Open_Keys, t: tape.Tok
 }
 
 @(private = "file", cold)
+open_keys_alloc :: #force_no_inline proc(k: ^Open_Keys, need, align: int) -> (rawptr, bool) {
+	raw, aerr := runtime.mem_alloc_non_zeroed(need, align, k.allocator)
+	if err := took(aerr, raw_data(raw), need); err != nil || len(raw) < need {
+		if raw_data(raw) != nil {
+			runtime.mem_free_with_size(raw_data(raw), len(raw), k.allocator)
+		}
+		k.refused = err if err != nil else .Out_Of_Memory
+		return nil, false
+	}
+	return raw_data(raw), true
+}
+
+@(private = "file", cold)
 open_keys_grow :: #force_no_inline proc "contextless" (k: ^Open_Keys) -> bool {
 	if u64(k.n) >= u64(max(u32)) {
 		k.refused = .Out_Of_Memory
@@ -170,16 +196,11 @@ open_keys_grow :: #force_no_inline proc "contextless" (k: ^Open_Keys) -> bool {
 	}
 	context = k.ctx^ if k.ctx != nil else runtime.default_context()
 	if k.held <= 0 {
-		need := OPEN_KEYS_INLINE * size_of(Open_Key)
-		raw, aerr := runtime.mem_alloc_non_zeroed(need, align_of(Open_Key), k.allocator)
-		if err := took(aerr, raw_data(raw), need); err != nil || len(raw) < need {
-			if raw_data(raw) != nil {
-				runtime.mem_free_with_size(raw_data(raw), len(raw), k.allocator)
-			}
-			k.refused = err if err != nil else .Out_Of_Memory
+		ptr, ok := open_keys_alloc(k, OPEN_KEYS_INLINE * size_of(Open_Key), align_of(Open_Key))
+		if !ok {
 			return false
 		}
-		k.room, k.held = ([^]Open_Key)(raw_data(raw)), OPEN_KEYS_INLINE
+		k.room, k.held = ([^]Open_Key)(ptr), OPEN_KEYS_INLINE
 		return true
 	}
 	if err := grow_stack(&k.room, &k.held, k.inline, k.allocator); err != nil {
@@ -190,49 +211,65 @@ open_keys_grow :: #force_no_inline proc "contextless" (k: ^Open_Keys) -> bool {
 }
 
 @(private = "file")
-is_plain_key :: #force_inline proc "contextless" (t: tape.Token) -> bool {
-	return u8(t.kind) - u8(tape.Kind.String) <= 1 && t.spelling & tape.SPELLING_DECODE == 0
+plain_key_fail :: #force_inline proc "contextless" (t: ^tape.Token) -> u32 {
+	#assert(offset_of(tape.Token, kind) == 12 && offset_of(tape.Token, spelling) == 14)
+	#assert(tape.SPELLING_DECODE == 1)
+	when ODIN_ENDIAN == .Little {
+		w := (^u32)(uintptr(t) + 12)^
+		return (w - u32(tape.Kind.String)) & 0x0001_00FE
+	} else {
+		return 0 if u8(t.kind) - u8(tape.Kind.String) <= 1 && t.spelling & tape.SPELLING_DECODE == 0 else 1
+	}
 }
 
+// Overlapping-word byte equality; caller guarantees `n >= 0` and `a[:n]`, `b[:n]` are readable.
 @(private = "file")
 open_bytes_eq :: #force_inline proc "contextless" (a, b: [^]u8, n: int) -> bool #no_bounds_check {
+	if n <= 16 {
+		if n >= 8 {
+			return intrinsics.unaligned_load((^u64)(a)) == intrinsics.unaligned_load((^u64)(b)) &&
+				intrinsics.unaligned_load((^u64)(a[n - 8:])) == intrinsics.unaligned_load((^u64)(b[n - 8:]))
+		}
+		if n >= 4 {
+			return intrinsics.unaligned_load((^u32)(a)) == intrinsics.unaligned_load((^u32)(b)) &&
+				intrinsics.unaligned_load((^u32)(a[n - 4:])) == intrinsics.unaligned_load((^u32)(b[n - 4:]))
+		}
+		if n >= 2 {
+			return intrinsics.unaligned_load((^u16)(a)) == intrinsics.unaligned_load((^u16)(b)) &&
+				intrinsics.unaligned_load((^u16)(a[n - 2:])) == intrinsics.unaligned_load((^u16)(b[n - 2:]))
+		}
+		return n == 0 || a[0] == b[0]
+	}
 	i := 0
-	for ; i + 8 <= n; i += 8 {
+	for i + 8 <= n {
 		if intrinsics.unaligned_load((^u64)(a[i:])) != intrinsics.unaligned_load((^u64)(b[i:])) {
 			return false
 		}
+		i += 8
 	}
-	for ; i < n; i += 1 {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
+	return intrinsics.unaligned_load((^u64)(a[n - 8:])) == intrinsics.unaligned_load((^u64)(b[n - 8:]))
 }
 
 @(private = "file")
 open_keys_judge :: #force_no_inline proc "contextless" (k: ^Open_Keys) #no_bounds_check {
-	from := k.n - 1
-	for from > 0 && k.room[from - 1].depth == k.depth {
+	d := k.depth
+	end := k.n
+	from := end - 1
+	not_plain := plain_key_fail(&k.room[from].key)
+	for from > 0 && k.room[from - 1].depth == d {
 		from -= 1
+		not_plain |= plain_key_fail(&k.room[from].key)
 	}
-	keys := k.room[from:k.n]
 	k.n = from
+	keys := k.room[from:end]
 	if len(keys) < 2 {
 		return
 	}
-	open_keys_check_group(k, keys)
+	open_keys_check_group(k, keys, not_plain == 0)
 }
 
 @(private = "file")
-open_keys_check_group :: #force_inline proc "contextless" (k: ^Open_Keys, keys: []Open_Key) #no_bounds_check {
-	all_plain := true
-	for &e in keys {
-		if !is_plain_key(e.key) {
-			all_plain = false
-			break
-		}
-	}
+open_keys_check_group :: #force_inline proc "contextless" (k: ^Open_Keys, keys: []Open_Key, all_plain: bool) #no_bounds_check {
 	if all_plain && len(keys) <= OPEN_KEYS_PAIRED {
 		base := raw_data(k.src)
 		for i in 1 ..< len(keys) {
@@ -240,7 +277,7 @@ open_keys_check_group :: #force_inline proc "contextless" (k: ^Open_Keys, keys: 
 			an, ap := a.n, base[a.lo:]
 			for j in 0 ..< i {
 				b := keys[j].key
-				if b.kind == a.kind && b.n == an && open_bytes_eq(base[b.lo:], ap, int(an)) {
+				if b.n == an && b.kind == a.kind && open_bytes_eq(base[b.lo:], ap, int(an)) {
 					open_keys_repeat(k, a)
 					break
 				}
@@ -251,16 +288,15 @@ open_keys_check_group :: #force_inline proc "contextless" (k: ^Open_Keys, keys: 
 	open_keys_hashed(k, keys, all_plain)
 }
 
+// Kept out-of-line so `open_keys_judge` does not allocate the 512 B inline hash table on small-object closes.
 @(private = "file")
-open_keys_hashed :: proc "contextless" (k: ^Open_Keys, keys: []Open_Key, all_plain: bool) #no_bounds_check {
+open_keys_hashed :: #force_no_inline proc "contextless" (k: ^Open_Keys, keys: []Open_Key, all_plain: bool) #no_bounds_check {
 	if len(keys) > max(int) / (4 * size_of(u32)) || u64(len(keys)) >= u64(max(u32)) {
 		k.refused = .Out_Of_Memory
 		return
 	}
-	size := 16
-	for size < 2 * len(keys) {
-		size <<= 1
-	}
+	need_slots := uint(2 * len(keys))
+	size := max(16, int(uint(1) << (8 * size_of(uint) - intrinsics.count_leading_zeros(need_slots - 1))))
 	small: [OPEN_KEYS_SLOTS_INLINE]u32 = ---
 	slots: []u32
 	heap_slots := false
@@ -268,16 +304,11 @@ open_keys_hashed :: proc "contextless" (k: ^Open_Keys, keys: []Open_Key, all_pla
 		slots = small[:size]
 	} else {
 		context = k.ctx^ if k.ctx != nil else runtime.default_context()
-		need := size * size_of(u32)
-		raw, aerr := runtime.mem_alloc_non_zeroed(need, align_of(u32), k.allocator)
-		if err := took(aerr, raw_data(raw), need); err != nil || len(raw) < need {
-			if raw_data(raw) != nil {
-				runtime.mem_free_with_size(raw_data(raw), len(raw), k.allocator)
-			}
-			k.refused = err if err != nil else .Out_Of_Memory
+		ptr, ok := open_keys_alloc(k, size * size_of(u32), align_of(u32))
+		if !ok {
 			return
 		}
-		slots, heap_slots = ([^]u32)(raw_data(raw))[:size], true
+		slots, heap_slots = ([^]u32)(ptr)[:size], true
 	}
 	defer if heap_slots {
 		context = k.ctx^ if k.ctx != nil else runtime.default_context()
@@ -292,11 +323,11 @@ open_keys_hashed :: proc "contextless" (k: ^Open_Keys, keys: []Open_Key, all_pla
 			ek := e.key
 			en := int(ek.n)
 			ep := base[ek.lo:]
-			at := tape.text_hash(src[ek.lo:][:en]) & mask
+			at := tape.text_hash(ep[:en]) & mask
 			dup := false
 			for ; slots[at] != 0; at = (at + 1) & mask {
 				prev := keys[slots[at] - 1].key
-				if prev.kind == ek.kind && int(prev.n) == en && open_bytes_eq(base[prev.lo:], ep, en) {
+				if prev.n == ek.n && prev.kind == ek.kind && open_bytes_eq(base[prev.lo:], ep, en) {
 					open_keys_repeat(k, ek)
 					dup = true
 					break
@@ -314,7 +345,7 @@ open_keys_hashed :: proc "contextless" (k: ^Open_Keys, keys: []Open_Key, all_pla
 	for &e, i in keys {
 		ek := e.key
 		h: u32
-		if is_plain_key(ek) || !has_hash {
+		if plain_key_fail(&ek) == 0 || !has_hash {
 			h = tape.text_hash(src[ek.lo:][:ek.n])
 		} else {
 			h = fmt.key_hash(src, ek)
@@ -327,7 +358,7 @@ open_keys_hashed :: proc "contextless" (k: ^Open_Keys, keys: []Open_Key, all_pla
 			if has_same {
 				same = tape.same_keys(fmt, src, prev, src, ek)
 			} else {
-				same = prev.kind == ek.kind && prev.n == ek.n && open_bytes_eq(base[prev.lo:], base[ek.lo:], int(ek.n))
+				same = prev.n == ek.n && prev.kind == ek.kind && open_bytes_eq(base[prev.lo:], base[ek.lo:], int(ek.n))
 			}
 			if same {
 				open_keys_repeat(k, ek)

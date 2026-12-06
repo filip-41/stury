@@ -146,17 +146,21 @@ piece_path :: proc(p: ^tape.Pieces, src: []u8, f: ^tape.Format) -> runtime.Alloc
 	}
 
 	// Check whether cached keys already form a contiguous prefix of `s.names` on the same allocator.
+	opened := s.opened[:]
 	can_reuse := s.names.allocator == lists
 	prefix := 0
 	est_bytes := 0
 	has_uncached := false
-	for lv in s.opened {
+	for &lv in opened {
 		if !lv.object || lv.key.kind == .End {
 			continue
 		}
 		if lv.name >= 0 {
 			if lv.name != prefix || has_uncached {
 				can_reuse = false
+			}
+			if u64(lv.name_n) > u64(max(int)) {
+				return .Out_Of_Memory
 			}
 			n := int(lv.name_n)
 			if n > max(int) - est_bytes {
@@ -184,12 +188,14 @@ piece_path :: proc(p: ^tape.Pieces, src: []u8, f: ^tape.Format) -> runtime.Alloc
 	// Warm path: every open object key is already cached contiguously in `s.names[0:prefix]`.
 	if can_reuse && !has_uncached {
 		(^runtime.Raw_Dynamic_Array)(&s.names).len = prefix
-		piece_fill_steps(&s.steps_buf, s.opened[:], s.names[:], nil) or_return
+		piece_fill_steps(&s.steps_buf, opened, s.names[:], nil) or_return
 		p.open = s.steps_buf[:]
 		return nil
 	}
 
-	places_buf: [64][2]int
+	// Uninitialized stack buffer: every read of `places[i]` is guarded by `lv.object && lv.key.kind != .End`,
+	// which is written in the immediately preceding decode loop.
+	places_buf: [64][2]int = ---
 	places: [][2]int
 	if n_opened <= len(places_buf) {
 		places = places_buf[:n_opened]
@@ -212,7 +218,7 @@ piece_path :: proc(p: ^tape.Pieces, src: []u8, f: ^tape.Format) -> runtime.Alloc
 		defer if !committed {
 			(^runtime.Raw_Dynamic_Array)(&s.names).len = prefix
 		}
-		for lv, i in s.opened {
+		for &lv, i in opened {
 			if !lv.object || lv.key.kind == .End {
 				continue
 			}
@@ -223,8 +229,8 @@ piece_path :: proc(p: ^tape.Pieces, src: []u8, f: ^tape.Format) -> runtime.Alloc
 				places[i] = {at, kn}
 			}
 		}
-		piece_fill_steps(&s.steps_buf, s.opened[:], s.names[:], places) or_return
-		for &lv, i in s.opened {
+		piece_fill_steps(&s.steps_buf, opened, s.names[:], places) or_return
+		for &lv, i in opened {
 			if lv.object && lv.key.kind != .End && lv.name < 0 {
 				lv.name, lv.name_n = places[i][0], u32(places[i][1])
 			}
@@ -244,7 +250,7 @@ piece_path :: proc(p: ^tape.Pieces, src: []u8, f: ^tape.Format) -> runtime.Alloc
 	defer if !placed {
 		delete(names)
 	}
-	for lv, i in s.opened {
+	for &lv, i in opened {
 		if !lv.object || lv.key.kind == .End {
 			continue
 		}
@@ -257,8 +263,8 @@ piece_path :: proc(p: ^tape.Pieces, src: []u8, f: ^tape.Format) -> runtime.Alloc
 			places[i] = {at, kn}
 		}
 	}
-	piece_fill_steps(&s.steps_buf, s.opened[:], names[:], places) or_return
-	for &lv, i in s.opened {
+	piece_fill_steps(&s.steps_buf, opened, names[:], places) or_return
+	for &lv, i in opened {
 		if lv.object && lv.key.kind != .End {
 			lv.name, lv.name_n = places[i][0], u32(places[i][1])
 		}
@@ -275,14 +281,34 @@ piece_decode_key :: proc(dst: ^[dynamic]u8, f: ^tape.Format, src: []u8, key: tap
 		return 0, 0, .Out_Of_Memory
 	}
 	at = len(dst)
-	room := max(tape.text_room(f, src, key), int(key.n))
+	kn := int(key.n)
+	raw := (^runtime.Raw_Dynamic_Array)(dst)
+	// Fast path: plain undecoded `.String`/`.Plain` keys never invoke `f.decode` (see `tape.text_of`).
+	if u8(key.kind) - u8(tape.Kind.String) <= 1 && key.spelling & tape.SPELLING_DECODE == 0 {
+		if kn == 0 {
+			return at, 0, nil
+		}
+		if kn > max(int) - at {
+			return 0, 0, .Out_Of_Memory
+		}
+		if at + kn > raw.cap {
+			non_zero_reserve(dst, at + kn) or_return
+		}
+		intrinsics.mem_copy_non_overlapping(([^]u8)(raw.data)[at:], raw_data(src)[key.lo:], kn)
+		raw.len = at + kn
+		return at, kn, nil
+	}
+	room := max(tape.text_room(f, src, key), kn)
 	if room < 0 || room > max(int) - at {
 		return 0, 0, .Out_Of_Memory
 	}
 	if room == 0 {
 		return at, 0, nil
 	}
-	non_zero_resize(dst, at + room) or_return
+	if at + room > raw.cap {
+		non_zero_reserve(dst, at + room) or_return
+	}
+	raw.len = at + room
 	text, ok := tape.node_text(f, src, key, dst[at:])
 	if !ok {
 		text = ""
@@ -291,35 +317,46 @@ piece_decode_key :: proc(dst: ^[dynamic]u8, f: ^tape.Format, src: []u8, key: tap
 		text = text[:room]
 	}
 	if u64(len(text)) > u64(max(u32)) {
-		(^runtime.Raw_Dynamic_Array)(dst).len = at
+		raw.len = at
 		return 0, 0, .Out_Of_Memory
 	}
 	if len(text) > 0 && raw_data(text) != raw_data(dst[at:]) {
 		copy(dst[at:], text)
 	}
-	(^runtime.Raw_Dynamic_Array)(dst).len = at + len(text)
+	raw.len = at + len(text)
 	return at, len(text), nil
 }
 
 @(private = "file")
 piece_fill_steps :: proc(steps: ^[dynamic]tape.Step, opened: []Open_Level, names: []u8, places: [][2]int) -> runtime.Allocator_Error {
-	if cap(steps^) < len(opened) {
-		non_zero_reserve(steps, len(opened)) or_return
+	n := len(opened)
+	need := len(steps^) + n
+	if cap(steps^) < need {
+		non_zero_reserve(steps, need) or_return
 	}
-	for lv, i in opened {
-		if !lv.object {
-			if i + 1 < len(opened) {
-				idx := lv.count - 1 if lv.count > 0 else 0
-				append(steps, tape.Step(tape.Index(idx))) or_return
+	raw := (^runtime.Raw_Dynamic_Array)(steps)
+	out := ([^]tape.Step)(raw.data)
+	k := raw.len
+	// Invariant: `cap(steps^) >= raw.len + n` and each iteration appends at most one step.
+	#no_bounds_check {
+		for &lv, i in opened {
+			if !lv.object {
+				if i + 1 < n {
+					idx := lv.count - 1 if lv.count > 0 else 0
+					out[k] = tape.Index(idx)
+					k += 1
+				}
+			} else if lv.key.kind != .End {
+				lo, kn := lv.name, int(lv.name_n)
+				if places != nil {
+					lo, kn = places[i][0], places[i][1]
+				}
+				out[k] = tape.Name(string(names[lo:][:kn]))
+				k += 1
 			}
-		} else if lv.key.kind != .End {
-			lo, n := lv.name, int(lv.name_n)
-			if places != nil {
-				lo, n = places[i][0], places[i][1]
-			}
-			append(steps, tape.Step(tape.Name(string(names[lo:][:n])))) or_return
 		}
 	}
+	raw.len = k
 	return nil
 }
 
@@ -364,7 +401,8 @@ piece_track_container :: #force_no_inline proc "contextless" (ctx: ^runtime.Cont
 	}
 	object := t.kind == .Object
 	if n < raw.cap {
-		levels[n] = {key = {kind = .End}, object = object, name = -1}
+		lv := &levels[n]
+		lv.key, lv.count, lv.name, lv.name_n, lv.object = {kind = .End}, 0, -1, 0, object
 		raw.len = n + 1
 		return true
 	}

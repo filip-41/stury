@@ -458,7 +458,7 @@ Presence :: enum u8 {
 }
 
 // Single path result: the matched node, the deepest container reached (`.Missing`), or the incompatible value (`.Wrong_Kind`).
-@(private)
+@(private = "file")
 Answer :: struct {
 	node:    Node_Index,
 	outcome: Presence,
@@ -472,7 +472,7 @@ Kept_Child :: struct {
 }
 
 // A name looked up in `node` and not found.
-@(private)
+@(private = "file")
 Missing_Name :: struct {
 	node: Node_Index,
 	lo:   u32, // the name is `Partial.names[lo:][:n]`

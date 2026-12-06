@@ -27,7 +27,7 @@ table_kept :: #force_inline proc "contextless" (doc: ^Document) -> Duplicates #n
 }
 
 // Effective duplicate-key policy for a row lookup, using an already-extracted `Tabular_Ext`.
-@(private)
+@(private = "file")
 row_policy_ext :: #force_inline proc "contextless" (doc: ^Document, ext: ^Tabular_Ext, dups: Duplicates) -> Duplicates {
 	d := ext.dups
 	if d == .First || d == .Last {
@@ -166,7 +166,7 @@ row_member_ext :: #force_inline proc "contextless" (doc: ^Document, ext: ^Tabula
 			if intrinsics.expect(t.slots_len == 0, false) {
 				return row_member_linear(doc, t, at, name, dups)
 			}
-			h := text_hash(transmute([]u8)name)
+			h := text_hash_short(raw_data(name), len(name))
 			slots := raw_data(ext.slots)[uint(t.slots_lo):]
 			keys := raw_data(ext.keys)[uint(t.keys_lo):]
 			src := raw_data(doc.src)
@@ -410,16 +410,19 @@ make_tabular_ext :: proc(
 	allocator: runtime.Allocator,
 ) -> (ext: ^Doc_Ext, err: runtime.Allocator_Error) {
 	ncols := len(keys)
+	if u64(ncols) > u64(max(u32)) {
+		return nil, .Out_Of_Memory
+	}
 	slots_len := 0
 	if ncols >= 8 {
-		slots_len = 2
-		for slots_len < 2 * ncols {
-			slots_len *= 2
+		slots_len = table_size(ncols)
+		if slots_len == 0 || u64(slots_len) > u64(max(u32)) {
+			return nil, .Out_Of_Memory
 		}
 	}
 	slots: []u32
 	if slots_len > 0 {
-		slots = make([]u32, slots_len, allocator) or_return
+		slots = alloc_slice(u32, slots_len, allocator) or_return
 	}
 	defer delete(slots, allocator)
 

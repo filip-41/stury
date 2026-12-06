@@ -53,6 +53,7 @@ node_text_in :: #force_inline proc "contextless" (doc: ^Document, at: Node_Index
 	}
 }
 
+#assert(offset_of(Token, kind) == 12 && offset_of(Token, spelling) == 14 && SPELLING_DECODE == 1)
 #assert(u8(Kind.Plain) - u8(Kind.String) == 1)
 
 // `node_text_of` for token `t` of the text of `doc`, a node of it or a token read from it, as an attribute's value a
@@ -129,8 +130,8 @@ decode_text_alloc :: #force_no_inline proc(doc: ^Document, t: Token, min_room: i
 	if allocator.procedure == nil {
 		return "", nil, .Out_Of_Memory
 	}
-	mem_buf, err := make([]u8, room, allocator)
-	if err != nil || len(mem_buf) < room {
+	mem_buf, err := alloc_exact(room, 1, allocator)
+	if err != nil {
 		return "", nil, .Out_Of_Memory
 	}
 	decoded, ok := node_text_token(doc, t, mem_buf)
@@ -174,8 +175,12 @@ decode_text_into_grow :: #force_no_inline proc(doc: ^Document, t: Token, scratch
 	if room <= len(scratch^) {
 		return "", .Undecodable
 	}
-	grown := max(room, len(scratch^) * 2, 256)
-	if resize(scratch, grown) != nil && resize(scratch, room) != nil {
+	doubled := max(int) if len(scratch^) > max(int) / 2 else len(scratch^) * 2
+	grown := max(room, doubled, 256)
+	if non_zero_resize(scratch, grown) != nil && non_zero_resize(scratch, room) != nil {
+		return "", .Out_Of_Memory
+	}
+	if len(scratch^) < room {
 		return "", .Out_Of_Memory
 	}
 	if decoded, ok := node_text_token(doc, t, scratch[:]); ok {
@@ -518,9 +523,9 @@ markup_content :: proc(doc: ^Document, at: Node_Index, allocator: runtime.Alloca
 			if u64(room) > add {
 				add = u64(room)
 			}
-			if size > u64(max(int)) || add > u64(max(int)) - size {
-				return "", false
-			}
+		}
+		if size > u64(max(int)) || add > u64(max(int)) - size {
+			return "", false
 		}
 		size += add
 	}

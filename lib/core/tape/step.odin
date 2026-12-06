@@ -14,7 +14,7 @@ step_refused :: #force_inline proc "contextless" (kind: Kind) -> Presence {
 @(require_results)
 index_in :: #force_inline proc "contextless" (i: i64, count: u64) -> (u64, bool) {
 	if i < 0 {
-		from_end := u64(-i)
+		from_end := 0 - u64(i)
 		return count - from_end, from_end <= count
 	}
 	return u64(i), u64(i) < count
@@ -91,13 +91,19 @@ raw_key_eq_short :: #force_inline proc "contextless" (a, b: [^]u8, n: int) -> bo
 	return n == 0 || a[0] == b[0]
 }
 
-// Inline equality check for two equal-length raw byte spans, using overlapping word loads up to 16 bytes.
+// Inline equality check for two equal-length raw byte spans, using overlapping word loads up to 16 bytes
+// and an out-of-line cold call above 16 bytes to keep caller loops spill-free.
 // Caller guarantees `n >= 0` and that `a[:n]` and `b[:n]` are readable.
 @(private, require_results)
 raw_key_eq :: #force_inline proc "contextless" (a, b: [^]u8, n: int) -> bool #no_bounds_check {
 	if n <= 16 {
 		return raw_key_eq_short(a, b, n)
 	}
+	return raw_key_eq_long(a, b, n)
+}
+
+@(private = "file", cold, require_results)
+raw_key_eq_long :: #force_no_inline proc "contextless" (a, b: [^]u8, n: int) -> bool #no_bounds_check {
 	return string(a[:n]) == string(b[:n])
 }
 
@@ -114,6 +120,33 @@ same_keys :: #force_inline proc "contextless" (f: ^Format, src: []u8, a: Token, 
 		return a.n == b.n && string(src[a.lo:][:a.n]) == string(other[b.lo:][:b.n])
 	}
 	return f.same_text(src, a, other, b)
+}
+
+// Loop-free `text_hash` for short keys (`0 <= n <= 16`), keeping hot leaf lookup paths free of loop registers.
+// Caller guarantees `0 <= n <= 16` and that `p[:n]` is readable.
+@(private, require_results)
+text_hash_short :: #force_inline proc "contextless" (p: [^]u8, n: int) -> u32 #no_bounds_check {
+	h := TEXT_SEED
+	tail: u64
+	if n >= 8 {
+		h = text_hash_word(h, u64(intrinsics.unaligned_load((^u64le)(p))))
+		if intrinsics.expect(n < 16, true) {
+			if intrinsics.expect(n > 8, true) {
+				tail = u64(intrinsics.unaligned_load((^u64le)(p[n - 8:]))) >> (uint(16 - n) << 3)
+			}
+		} else {
+			h = text_hash_word(h, u64(intrinsics.unaligned_load((^u64le)(p[8:]))))
+		}
+		return text_hash_end(h, tail, n)
+	}
+	if n >= 4 {
+		lo := u64(intrinsics.unaligned_load((^u32le)(p)))
+		hi := u64(intrinsics.unaligned_load((^u32le)(p[n - 4:])))
+		tail = lo | (hi << (8 * uint(n - 4)))
+	} else if n > 0 {
+		tail = u64(p[0]) | (u64(p[n >> 1]) << (8 * uint(n >> 1))) | (u64(p[n - 1]) << (8 * uint(n - 1)))
+	}
+	return text_hash_end(h, tail, n)
 }
 
 // Hashes a key's decoded text (excluding kind, since `Name` matches any scalar kind by text and tables disambiguate

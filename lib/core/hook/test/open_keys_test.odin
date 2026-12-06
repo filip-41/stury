@@ -343,3 +343,83 @@ open_keys_oom_sets_refused_and_beats_repeat :: proc(t: ^testing.T) {
 		testing.expect_value(t, ok.refused, runtime.Allocator_Error.Out_Of_Memory)
 	}
 }
+
+// Verifies overlapping-word key equality across all boundary lengths (0..33 B), single-key fast pop nesting,
+// and `open_keys_check_open` with mixed plain and escaped keys.
+@(test)
+open_keys_length_boundaries_single_pop_and_check_open :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	ctx := context
+	room: [hook.OPEN_KEYS_INLINE]hook.Open_Key = ---
+
+	// 1. Overlapping-word equality boundaries: equal vs differing at first, mid, and last byte.
+	lengths := [?]int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33}
+	for n in lengths {
+		buf := make([]u8, 2 * max(n, 1))
+		defer delete(buf)
+		for i in 0 ..< n {
+			buf[i] = u8('a' + (i % 26))
+			buf[n + i] = buf[i]
+		}
+		k0 := key_tok(0, u64(n))
+		k1 := key_tok(u64(n), u64(n))
+
+		// Equal keys must be flagged as duplicate.
+		ok: hook.Open_Keys
+		hook.open_keys_init(&ok, room[:], buf, &TEST_FMT, context.allocator, &ctx)
+		hook.open_keys_open(&ok)
+		hook.open_keys_key(&ok, k0)
+		hook.open_keys_key(&ok, k1)
+		hook.open_keys_close(&ok)
+		testing.expect_value(t, ok.repeat, u64(n))
+		hook.open_keys_destroy(&ok)
+
+		// Keys differing at first, middle, or last byte must remain distinct.
+		if n > 0 {
+			for pos in ([?]int{0, n / 2, n - 1}) {
+				saved := buf[n + pos]
+				buf[n + pos] = 'Z'
+				hook.open_keys_init(&ok, room[:], buf, &TEST_FMT, context.allocator, &ctx)
+				hook.open_keys_open(&ok)
+				hook.open_keys_key(&ok, k0)
+				hook.open_keys_key(&ok, k1)
+				hook.open_keys_close(&ok)
+				testing.expect_value(t, ok.repeat, hook.NO_REPEAT)
+				hook.open_keys_destroy(&ok)
+				buf[n + pos] = saved
+			}
+		}
+	}
+
+	// 2. Nested 1-key objects exercise the inline 1-key pop without disrupting outer keys.
+	src := transmute([]u8)string(`{"a":{"b":{"c":1}},"a":2}`)
+	ok: hook.Open_Keys
+	hook.open_keys_init(&ok, room[:], src, &TEST_FMT, mem.nil_allocator(), &ctx)
+	defer hook.open_keys_destroy(&ok)
+	hook.open_keys_open(&ok)
+	hook.open_keys_key(&ok, key_tok(2, 1))  // outer "a"
+	hook.open_keys_open(&ok)
+	hook.open_keys_key(&ok, key_tok(7, 1))  // mid "b" (1 key)
+	hook.open_keys_open(&ok)
+	hook.open_keys_key(&ok, key_tok(12, 1)) // inner "c" (1 key)
+	hook.open_keys_close(&ok)               // fast-pops "c"
+	testing.expect_value(t, ok.n, 2)
+	hook.open_keys_close(&ok)               // fast-pops "b"
+	testing.expect_value(t, ok.n, 1)
+	hook.open_keys_key(&ok, key_tok(20, 1)) // duplicate outer "a" at quote 19
+	hook.open_keys_close(&ok)
+	testing.expect_value(t, ok.n, 0)
+	testing.expect_value(t, ok.repeat, u64(19))
+
+	// 3. `open_keys_check_open` detects decoded duplicates without popping `k.room`.
+	src_esc := transmute([]u8)string(`{"ab":1,"a\b":2}`)
+	ok2: hook.Open_Keys
+	hook.open_keys_init(&ok2, room[:], src_esc, &TEST_FMT, context.allocator, &ctx)
+	defer hook.open_keys_destroy(&ok2)
+	hook.open_keys_open(&ok2)
+	hook.open_keys_key(&ok2, key_tok(2, 2, .String))
+	hook.open_keys_key(&ok2, key_tok(9, 3, .String, tape.SPELLING_DECODE))
+	hook.open_keys_check_open(&ok2)
+	testing.expect_value(t, ok2.repeat, u64(8))
+	testing.expect_value(t, ok2.n, 2)
+}

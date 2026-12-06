@@ -192,7 +192,7 @@ member_ext_plain :: #force_no_inline proc(r: Reader, at: Node_Index, name: strin
 
 @(private = "file", require_results)
 member_indexed :: #force_no_inline proc(r: Reader, at: Node_Index, name: string, dups: Duplicates) -> (Node_Index, Presence) #no_bounds_check {
-	if e, ok := index_entry(r.index, at); ok {
+	if e := index_entry(r.index, at); e != nil {
 		if intrinsics.expect(!e.clash, true) {
 			return index_member(r.doc, e, name, dups)
 		}
@@ -205,7 +205,7 @@ member_indexed :: #force_no_inline proc(r: Reader, at: Node_Index, name: string,
 member_indexed_build :: #force_no_inline proc(r: Reader, at: Node_Index, name: string, dups: Duplicates) -> (Node_Index, Presence) #no_bounds_check {
 	node := r.doc.nodes[at]
 	// An object whose keys of two kinds may read as one name takes its member by comparing keys, as the finder does.
-	if e, ok := object_entry(r, at, child_count(r.doc, at, node)); ok && !e.clash {
+	if e := object_entry(r, at, child_count(r.doc, at, node)); e != nil && !e.clash {
 		return index_member(r.doc, e, name, dups)
 	}
 	return member_indexed_clash(r, at, name, dups)
@@ -319,7 +319,7 @@ element :: proc(r: Reader, at: Node_Index, index: int) -> (Node_Index, Presence)
 		return element_with_ext(r, at, count, i)
 	}
 	if r.index != nil && i >= INDEX_ELEMENTS {
-		if e, ok := index_entry(r.index, at); ok {
+		if e := index_entry(r.index, at); e != nil {
 			return e.elements[i], .Found
 		}
 		return element_array_build(r, at, at + 1, count, i)
@@ -350,7 +350,7 @@ element_saturated :: #force_no_inline proc(r: Reader, at: Node_Index, node: Node
 		return element_with_ext(r, at, count, i)
 	}
 	if r.index != nil && i >= INDEX_ELEMENTS {
-		if e, ok := array_entry(r, at, at + 1, count); ok {
+		if e := array_entry(r, at, at + 1, count); e != nil {
 			return e.elements[i], .Found
 		}
 	}
@@ -368,7 +368,7 @@ element_with_ext :: #force_no_inline proc(r: Reader, at: Node_Index, count, i: i
 		first = t.first_row
 	}
 	if r.index != nil && i >= INDEX_ELEMENTS {
-		if e, ok := array_entry(r, at, first, count); ok {
+		if e := array_entry(r, at, first, count); e != nil {
 			return e.elements[i], .Found
 		}
 	}
@@ -377,7 +377,7 @@ element_with_ext :: #force_no_inline proc(r: Reader, at: Node_Index, count, i: i
 
 @(private = "file", cold, require_results)
 element_array_build :: #force_no_inline proc(r: Reader, at, first: Node_Index, count, i: int) -> (Node_Index, Presence) #no_bounds_check {
-	if e, ok := array_entry(r, at, first, count); ok {
+	if e := array_entry(r, at, first, count); e != nil {
 		return e.elements[i], .Found
 	}
 	return nth_child(r.doc, first, i), .Found
@@ -395,7 +395,7 @@ element_partial :: #force_no_inline proc(r: Reader, at: Node_Index, node: Node, 
 		}
 	}
 	if r.index != nil && i >= INDEX_ELEMENTS {
-		if e, ok := partial_array_entry(r, at, node); ok {
+		if e := partial_array_entry(r, at, node); e != nil {
 			return kept_lookup(e.kept, u32(i))
 		}
 	}
@@ -422,7 +422,7 @@ kept_lookup :: #force_inline proc "contextless" (kept: []Kept_Child, want: u32) 
 	}
 	lo, hi := 0, len(kept)
 	for lo < hi {
-		mid := (lo + hi) / 2
+		mid := lo + (hi - lo) >> 1
 		if kept[mid].index < want {
 			lo = mid + 1
 		} else {
@@ -458,7 +458,7 @@ saturated_count :: proc "contextless" (doc: ^Document, at: Node_Index) -> int #n
 by_node :: #force_inline proc "contextless" (list: []$T, at: Node_Index, $PAST: bool) -> int #no_bounds_check {
 	lo, hi := 0, len(list)
 	for lo < hi {
-		mid := (lo + hi) / 2
+		mid := lo + (hi - lo) >> 1
 		if list[mid].node < at || PAST && list[mid].node == at {
 			lo = mid + 1
 		} else {

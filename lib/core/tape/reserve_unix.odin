@@ -22,7 +22,7 @@ LINUX_MADV_HUGEPAGE :: c.int(14)
 when ODIN_OS == .Linux {
 	foreign import libc "system:c"
 
-	@(default_calling_convention = "c")
+	@(private = "file", default_calling_convention = "c")
 	foreign libc {
 		@(link_name = "madvise")
 		linux_madvise :: proc(addr: rawptr, length: c.size_t, advice: c.int) -> c.int ---

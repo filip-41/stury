@@ -114,4 +114,12 @@ grow_stack_oom_nil_short_and_no_resize :: proc(t: ^testing.T) {
 	testing.expect_value(t, held, 16)
 	testing.expect(t, s[0] == 1 && s[3] == 4 && s[7] == 99)
 	hook.free_stack(s, held, len(buf), no_resize_alloc)
+
+	// Zero-sized element type compiles cleanly and returns `.Out_Of_Memory`.
+	Empty :: struct {}
+	zbuf: [4]Empty
+	zs := raw_data(zbuf[:])
+	zheld := len(zbuf)
+	testing.expect_value(t, hook.grow_stack(&zs, &zheld, len(zbuf), context.allocator), runtime.Allocator_Error.Out_Of_Memory)
+	testing.expect_value(t, zheld, 4)
 }

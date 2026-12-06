@@ -104,14 +104,16 @@ locked_allocator :: proc "contextless" (l: ^Locked_Allocator) -> runtime.Allocat
 	}
 }
 
-@(private = "file")
-locked_alloc_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
-	l := (^Locked_Allocator)(data)
-	if l.backing.procedure == nil {
-		return nil, .Out_Of_Memory
+when !SINGLE_THREADED_WASM {
+	@(private = "file")
+	locked_alloc_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
+		l := (^Locked_Allocator)(data)
+		if l.backing.procedure == nil {
+			return nil, .Out_Of_Memory
+		}
+		sync.mutex_guard(&l.lock)
+		return l.backing.procedure(l.backing.data, mode, size, alignment, old_memory, old_size, loc)
 	}
-	sync.mutex_guard(&l.lock)
-	return l.backing.procedure(l.backing.data, mode, size, alignment, old_memory, old_size, loc)
 }
 
 // Tracks bytes held by a read against `Budget.memory`. Allocations taken from `backing` through `memory_budget`
@@ -121,9 +123,11 @@ Memory_Budget :: struct {
 	backing: runtime.Allocator,
 	limit:   u64,
 	held:    u64,
-	peer:    ^Memory_Budget, // paired budget sharing the same `limit` over a second backing; adjacent to `held` for pair loads
+	peer:    ^Memory_Budget, // paired budget sharing the same `limit` over a second backing; before `refused` to avoid 7 B interior padding
 	refused: bool, // latched true once this budget refuses an allocation; never cleared by subsequent backing OOMs
 }
+
+#assert(size_of(Memory_Budget) == (48 when size_of(int) == 8 else 32))
 
 // Returns an allocator over `m.backing` that caps live allocations at `m.limit` bytes. Thread-safe backings
 // (runtime heap or `Locked_Allocator`) use atomic RMW accounting so concurrent workers share `m` without races;
@@ -341,16 +345,19 @@ when !SINGLE_THREADED_WASM {
 		if m.backing.procedure == nil {
 			return nil, .Out_Of_Memory
 		}
-		size_u := u64(max(size, 0))
-		old_u := u64(max(old_size, 0))
-		grows: u64
+		sub_u, add_u, grows: u64
 		#partial switch mode {
 		case .Alloc, .Alloc_Non_Zeroed:
-			grows = size_u
+			add_u = u64(max(size, 0))
+			grows = add_u
 		case .Resize, .Resize_Non_Zeroed:
-			if size_u > old_u {
-				grows = size_u - old_u
+			add_u = u64(max(size, 0))
+			sub_u = u64(max(old_size, 0))
+			if add_u > sub_u {
+				grows = add_u - sub_u
 			}
+		case .Free:
+			sub_u = u64(max(old_size, 0))
 		}
 		if grows > 0 && grows > memory_budget_left(m) {
 			budget_latch_refused(m)
@@ -360,35 +367,23 @@ when !SINGLE_THREADED_WASM {
 		if err != nil {
 			return block, err
 		}
-		#partial switch mode {
-		case .Alloc, .Alloc_Non_Zeroed:
-			if size_u > 0 {
-				intrinsics.atomic_add_explicit(&m.held, size_u, .Relaxed)
-			}
-		case .Resize, .Resize_Non_Zeroed:
-			if size_u >= old_u {
-				if delta := size_u - old_u; delta > 0 {
-					prev := intrinsics.atomic_add_explicit(&m.held, delta, .Relaxed)
-					if prev < old_u {
-						intrinsics.atomic_add_explicit(&m.held, old_u - prev, .Relaxed)
-					}
-				}
-			} else {
-				shrink := old_u - size_u
-				prev := intrinsics.atomic_sub_explicit(&m.held, shrink, .Relaxed)
-				if prev < old_u {
-					intrinsics.atomic_add_explicit(&m.held, old_u - prev, .Relaxed)
-				}
-			}
-		case .Free:
-			if old_u > 0 {
-				prev := intrinsics.atomic_sub_explicit(&m.held, old_u, .Relaxed)
-				if prev < old_u {
-					intrinsics.atomic_add_explicit(&m.held, old_u - prev, .Relaxed)
-				}
-			}
-		case .Free_All:
+		if mode == .Free_All {
 			intrinsics.atomic_store_explicit(&m.held, 0, .Relaxed)
+		} else if add_u > sub_u {
+			prev := intrinsics.atomic_add_explicit(&m.held, add_u - sub_u, .Relaxed)
+			if prev < sub_u {
+				intrinsics.atomic_add_explicit(&m.held, sub_u - prev, .Relaxed)
+			}
+		} else if sub_u > 0 {
+			// CAS saturating update prevents transient `u64` wraparound if `held < sub_u` (e.g. concurrent `Free_All`).
+			cur := intrinsics.atomic_load_explicit(&m.held, .Relaxed)
+			for {
+				next := cur - min(cur, sub_u) + add_u
+				ok: bool
+				if cur, ok = intrinsics.atomic_compare_exchange_weak_explicit(&m.held, cur, next, .Relaxed, .Relaxed); ok {
+					break
+				}
+			}
 		}
 		return block, err
 	}

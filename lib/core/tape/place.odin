@@ -447,6 +447,9 @@ node_offset :: proc "contextless" (doc: ^Document, at: Node_Index) -> (off: u64,
 // Binary formats (`.Binary` in `doc.format.caps`) and `.Held` documents return `line = 0, col = 0` with `byte`.
 @(require_results)
 place_at :: proc(doc: ^Document, idx: ^Doc_Index, off: u64) -> Place {
+	if doc == nil {
+		return {}
+	}
 	origin := doc.ext.origin if doc.ext != nil else {}
 	if (doc.format != nil && .Binary in doc.format.caps) || .Held in doc.flags || (len(doc.src) == 0 && off > 0) {
 		return {byte = origin.byte + off, line = 0, col = 0, ok = true}

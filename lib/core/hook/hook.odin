@@ -93,6 +93,8 @@ Expected_Key :: struct {
 	word, head, tail: u64,
 }
 
+#assert(size_of(Expected_Key) == 24)
+
 // Returns true if any byte in little-endian word `w` requires a JSON escape (`< 0x20`, `'"'`, or `'\\'`).
 @(private = "file")
 has_escape8 :: #force_inline proc "contextless" (w: u64) -> bool {

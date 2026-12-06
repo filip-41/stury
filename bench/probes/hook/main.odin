@@ -10,6 +10,7 @@ import "stury:lib/core/tape"
 KEY_COUNT :: 64
 RESULT_COUNT :: 256
 PIECE_DEPTH :: 16
+OPEN_KEYS_LARGE :: 96
 
 @(rodata)
 MOCK_FMT := tape.Format{
@@ -130,15 +131,19 @@ Dummy_Walk :: struct {
 }
 
 Probe_Data :: struct {
-	backing_a:  Mock_Backing,
-	backing_b:  Mock_Backing,
-	keys:       [KEY_COUNT]string,
-	key_bytes:  int,
-	results:    [RESULT_COUNT]hook.Walk_Result,
-	rules:      tape.Rules,
-	piece_src:  [dynamic]u8,
-	piece_keys: [PIECE_DEPTH]tape.Token,
-	pieces:     tape.Pieces,
+	backing_a:        Mock_Backing,
+	backing_b:        Mock_Backing,
+	keys:             [KEY_COUNT]string,
+	key_bytes:        int,
+	results:          [RESULT_COUNT]hook.Walk_Result,
+	rules:            tape.Rules,
+	piece_src:        [dynamic]u8,
+	piece_keys:       [PIECE_DEPTH]tape.Token,
+	pieces:           tape.Pieces,
+	ok_small_src:     [dynamic]u8,
+	ok_small_keys:    [10]tape.Token,
+	ok_large_src:     [dynamic]u8,
+	ok_large_keys:    [OPEN_KEYS_LARGE]tape.Token,
 }
 
 bench_memory_budget_alloc_free :: proc(d: ^Probe_Data) -> u64 {
@@ -329,6 +334,91 @@ bench_piece_track_and_path :: proc(d: ^Probe_Data) -> u64 {
 	return sum
 }
 
+bench_memory_budget_atomic :: proc(d: ^Probe_Data) -> u64 {
+	d.backing_a.off = 0
+	la: hook.Locked_Allocator
+	hook.locked_allocator_init(&la, mock_backing_allocator(&d.backing_a))
+	m := hook.Memory_Budget{
+		backing = hook.locked_allocator(&la),
+		limit   = 1024 * 1024,
+	}
+	a := hook.memory_budget(&m)
+	sum: u64
+	for i in 0 ..< 256 {
+		sz := 32 + (i & 31) * 16
+		p, err := runtime.mem_alloc_non_zeroed(sz, 8, a)
+		if err == nil {
+			sum += u64(len(p))
+			p2, err2 := runtime.non_zero_mem_resize(raw_data(p), sz, sz * 2, 8, a)
+			if err2 == nil {
+				sum += u64(len(p2))
+				p3, err3 := runtime.non_zero_mem_resize(raw_data(p2), sz * 2, sz, 8, a)
+				if err3 == nil {
+					sum += u64(len(p3))
+					_ = runtime.mem_free_with_size(raw_data(p3), sz, a)
+				}
+			}
+		}
+	}
+	return sum + m.held + hook.memory_budget_left(&m)
+}
+
+bench_open_keys_small :: proc(d: ^Probe_Data) -> u64 {
+	ctx := context
+	room: [hook.OPEN_KEYS_INLINE]hook.Open_Key = ---
+	ok: hook.Open_Keys
+	sum: u64
+	for rep in 0 ..< 64 {
+		hook.open_keys_init(&ok, room[:], d.ok_small_src[:], &MOCK_FMT, context.allocator, &ctx)
+		// Mix of 1-key, 4-key, 8-key, and 10-key objects (typical JSON objects).
+		for count in ([?]int{1, 4, 8, 10}) {
+			hook.open_keys_open(&ok)
+			for i in 0 ..< count {
+				hook.open_keys_key(&ok, d.ok_small_keys[i])
+			}
+			hook.open_keys_close(&ok)
+		}
+		if (rep & 7) == 7 {
+			hook.open_keys_open(&ok)
+			for i in 0 ..< 6 {
+				hook.open_keys_key(&ok, d.ok_small_keys[i])
+			}
+			hook.open_keys_key(&ok, d.ok_small_keys[2])
+			hook.open_keys_close(&ok)
+		}
+		sum = sum * 31 + ok.repeat + u64(ok.n)
+		hook.open_keys_destroy(&ok)
+	}
+	return sum
+}
+
+bench_open_keys_large :: proc(d: ^Probe_Data) -> u64 {
+	ctx := context
+	room: [hook.OPEN_KEYS_INLINE]hook.Open_Key = ---
+	ok: hook.Open_Keys
+	sum: u64
+	for rep in 0 ..< 16 {
+		hook.open_keys_init(&ok, room[:], d.ok_large_src[:], &MOCK_FMT, context.allocator, &ctx)
+		// 24-key object (inline 128-slot hash table) + 96-key object (heap-spilled room + 256-slot table).
+		hook.open_keys_open(&ok)
+		for i in 0 ..< 24 {
+			hook.open_keys_key(&ok, d.ok_large_keys[i])
+		}
+		hook.open_keys_close(&ok)
+		hook.open_keys_open(&ok)
+		for i in 0 ..< OPEN_KEYS_LARGE {
+			hook.open_keys_key(&ok, d.ok_large_keys[i])
+		}
+		if (rep & 3) == 3 {
+			hook.open_keys_key(&ok, d.ok_large_keys[17])
+		}
+		hook.open_keys_close(&ok)
+		sum = sum * 31 + ok.repeat + u64(ok.n)
+		hook.open_keys_destroy(&ok)
+	}
+	return sum
+}
+
 main :: proc() {
 	d := new(Probe_Data)
 	defer {
@@ -339,6 +429,8 @@ main :: proc() {
 		}
 		tape.destroy(&d.pieces)
 		delete(d.piece_src)
+		delete(d.ok_small_src)
+		delete(d.ok_large_src)
 		free(d)
 		free_all(context.temp_allocator)
 	}
@@ -396,10 +488,27 @@ main :: proc() {
 		d.piece_keys[i] = tape.Token{lo = lo, n = u32(len(name)), kind = .String, role = .Key}
 	}
 
+	// 4. Key fixtures for `open_keys_small` and `open_keys_large`.
+	small_names := [10]string{"id", "type", "name", "status", "created", "updated_at", "count", "active", "payload_len", "tag"}
+	for name, i in small_names {
+		lo := u64(len(d.ok_small_src))
+		append(&d.ok_small_src, name)
+		d.ok_small_keys[i] = tape.Token{lo = lo, n = u32(len(name)), kind = .String, role = .Key}
+	}
+	for i in 0 ..< OPEN_KEYS_LARGE {
+		lo := u64(len(d.ok_large_src))
+		name := fmt.bprintf(name_buf[:], "field_%03d_val", i)
+		append(&d.ok_large_src, name)
+		d.ok_large_keys[i] = tape.Token{lo = lo, n = u32(len(name)), kind = .String, role = .Key}
+	}
+
 	bench.run_with("memory_budget_alloc_free", 0, d, bench_memory_budget_alloc_free)
+	bench.run_with("memory_budget_atomic", 0, d, bench_memory_budget_atomic)
 	bench.run_with("memory_budget_peered", 0, d, bench_memory_budget_peered)
 	bench.run_with("expected_key_batch", d.key_bytes * 16, d, bench_expected_key_batch)
 	bench.run_with("walk_error_decode", 0, d, bench_walk_error_decode, parity_walk_error_decode)
 	bench.run_with("deepen_levels_grow", 0, d, bench_deepen_levels_grow)
 	bench.run_with("piece_track_and_path", len(d.piece_src) * 32, d, bench_piece_track_and_path)
+	bench.run_with("open_keys_small", len(d.ok_small_src) * 64, d, bench_open_keys_small)
+	bench.run_with("open_keys_large", len(d.ok_large_src) * 16, d, bench_open_keys_large)
 }

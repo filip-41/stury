@@ -52,10 +52,10 @@ when size_of(int) == 8 {
 // otherwise in `allocator` and freed before returning).
 @(require_results)
 length :: proc(r: Reader, at: Node_Index, allocator: runtime.Allocator) -> (n: int, p: Presence, err: runtime.Allocator_Error) #no_bounds_check {
-	if at == NO_NODE {
+	doc := r.doc
+	if uint(at) >= uint(len(doc.nodes)) {
 		return 0, .Missing, nil
 	}
-	doc := r.doc
 	node := doc.nodes[at]
 	#partial switch node.kind {
 	case .Null:
@@ -76,7 +76,7 @@ length :: proc(r: Reader, at: Node_Index, allocator: runtime.Allocator) -> (n: i
 		return 0, .Not_Loaded, nil
 	}
 	if r.index != nil && count > SMALL_OBJECT {
-		if e, ok := object_entry(r, at, count); ok {
+		if e := object_entry(r, at, count); e != nil {
 			return len(e.members), .Found, nil
 		}
 	}
@@ -96,7 +96,7 @@ length :: proc(r: Reader, at: Node_Index, allocator: runtime.Allocator) -> (n: i
 	defer if len(slots) > len(room) {
 		delete(slots, allocator)
 	}
-	keys, _ := distinct_keys(doc, at, nil, slots)
+	keys, _ := distinct_keys(doc, at, nil, slots, false)
 	return keys, .Found, nil
 }
 
@@ -106,8 +106,8 @@ length :: proc(r: Reader, at: Node_Index, allocator: runtime.Allocator) -> (n: i
 // passing `dups = .Group` walks every member in source order without duplicate-key checks or table allocation.
 @(require_results)
 children :: #force_inline proc(r: Reader, at: Node_Index, allocator: runtime.Allocator, dups := Duplicates.Default) -> (c: Children, p: Presence, err: runtime.Allocator_Error) #no_bounds_check {
-	if intrinsics.expect(at != NO_NODE, true) {
-		doc := r.doc
+	doc := r.doc
+	if intrinsics.expect(uint(at) < uint(len(doc.nodes)), true) {
 		node := doc.nodes[at]
 		if intrinsics.expect(doc.ext == nil && node.spelling & CONTAINER_PARTIAL == 0, true) {
 			if node.kind == .Array {
@@ -145,10 +145,10 @@ children :: #force_inline proc(r: Reader, at: Node_Index, allocator: runtime.All
 
 @(private = "file", cold, require_results)
 children_slow :: #force_no_inline proc(r: Reader, at: Node_Index, allocator: runtime.Allocator, dups: Duplicates) -> (c: Children, p: Presence, err: runtime.Allocator_Error) #no_bounds_check {
-	if at == NO_NODE {
+	doc := r.doc
+	if uint(at) >= uint(len(doc.nodes)) {
 		return {}, .Missing, nil
 	}
-	doc := r.doc
 	node := doc.nodes[at]
 	if node.kind < .Array {
 		return {}, .Wrong_Kind, nil
@@ -182,7 +182,7 @@ children_slow :: #force_no_inline proc(r: Reader, at: Node_Index, allocator: run
 	}
 	count := child_count(doc, at, node)
 	if r.index != nil && count > SMALL_OBJECT {
-		if e, ok := object_entry(r, at, count); ok {
+		if e := object_entry(r, at, count); e != nil {
 			if c.once = len(e.members) == count; !c.once {
 				c.members = e.members
 			} else {
@@ -384,10 +384,10 @@ next_child_partial_array :: #force_no_inline proc "contextless" (doc: ^Document,
 // may have omitted a matching member.
 @(require_results)
 named :: proc "contextless" (r: Reader, at: Node_Index, name: string) -> (c: Children, p: Presence) #no_bounds_check {
-	if at == NO_NODE {
+	doc := r.doc
+	if uint(at) >= uint(len(doc.nodes)) {
 		return {}, .Missing
 	}
-	doc := r.doc
 	node := doc.nodes[at]
 	if node.kind != .Object {
 		return {}, step_refused(node.kind)

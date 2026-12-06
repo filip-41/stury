@@ -834,3 +834,90 @@ memory_budget_concurrent_atomic_accounting :: proc(t: ^testing.T) {
 	testing.expect(t, tight.refused)
 	testing.expect_value(t, hook.memory_budget_error(&tight, runtime.Allocator_Error.Out_Of_Memory), tape.Error(tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}))
 }
+
+// `memory_budget_atomic_proc` saturates `m.held` via CAS without transient `u64` wraparound when `held < old_size`,
+// matches `memory_budget_proc` on equal-size resize of an untracked block, and never trips spurious OOMs on concurrent
+// allocators under `Free` / `Free_All` races.
+@(test)
+memory_budget_atomic_underflow_and_eq_resize :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	noop_proc :: proc(
+		data: rawptr,
+		mode: runtime.Allocator_Mode,
+		size, alignment: int,
+		old_memory: rawptr,
+		old_size: int,
+		loc := #caller_location,
+	) -> ([]byte, runtime.Allocator_Error) {
+		_ = data
+		_ = mode
+		_ = size
+		_ = alignment
+		_ = old_memory
+		_ = old_size
+		_ = loc
+		return nil, nil
+	}
+	la: hook.Locked_Allocator
+	hook.locked_allocator_init(&la, {noop_proc, nil})
+	m := hook.Memory_Budget{
+		backing = hook.locked_allocator(&la),
+		limit   = 1000,
+	}
+	a := hook.memory_budget(&m)
+
+	// 1. Freeing more than `m.held` saturates cleanly at 0.
+	_, err := a.procedure(a.data, .Alloc, 20, 8, nil, 0)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, m.held, u64(20))
+	_, err = a.procedure(a.data, .Free, 0, 8, nil, 50)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, m.held, u64(0))
+
+	// 2. Shrinking resize when `m.held < old_size` sets `m.held` to `size`.
+	_, err = a.procedure(a.data, .Alloc, 5, 8, nil, 0)
+	testing.expect_value(t, err, nil)
+	_, err = a.procedure(a.data, .Resize, 12, 8, nil, 40)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, m.held, u64(12))
+
+	// 3. Equal-size resize when `m.held < old_size` matches `memory_budget_proc` (`cur - min(cur, old) + size == size`).
+	_, err = a.procedure(a.data, .Resize, 30, 8, nil, 30)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, m.held, u64(30))
+	testing.expect(t, !m.refused)
+
+	// 4. Concurrent underflow frees alongside an allocator with generous headroom must never observe wrapped `m.held`.
+	Race_Data :: struct {
+		a:  runtime.Allocator,
+		ok: bool,
+	}
+	rd_free := Race_Data{a = a, ok = true}
+	rd_alloc := Race_Data{a = a, ok = true}
+	t1 := thread.create(proc(th: ^thread.Thread) {
+		rd := (^Race_Data)(th.data)
+		for _ in 0 ..< 5000 {
+			_, _ = rd.a.procedure(rd.a.data, .Free, 0, 8, nil, 100)
+			_, _ = rd.a.procedure(rd.a.data, .Resize, 16, 8, nil, 80)
+		}
+	})
+	t2 := thread.create(proc(th: ^thread.Thread) {
+		rd := (^Race_Data)(th.data)
+		for _ in 0 ..< 5000 {
+			_, aerr := rd.a.procedure(rd.a.data, .Alloc, 16, 8, nil, 0)
+			if aerr != nil {
+				rd.ok = false
+				return
+			}
+			_, _ = rd.a.procedure(rd.a.data, .Free, 0, 8, nil, 16)
+		}
+	})
+	t1.data = &rd_free
+	t2.data = &rd_alloc
+	thread.start(t1)
+	thread.start(t2)
+	thread.destroy(t1)
+	thread.destroy(t2)
+	testing.expect(t, rd_alloc.ok)
+	testing.expect(t, !m.refused)
+}

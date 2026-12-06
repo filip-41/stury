@@ -31,6 +31,9 @@ init :: proc(b: ^Buffer, src_cap, nodes_cap, facts_cap, counts_cap: int, allocat
 	b.nodes = make([dynamic]tape.Node, 0, nodes_cap, allocator) or_return
 	b.facts = make([dynamic]tape.Fact, 0, facts_cap, allocator) or_return
 	b.counts = make([dynamic]tape.Child_Count, 0, counts_cap, allocator) or_return
+	if cap(b.src) < src_cap || cap(b.nodes) < nodes_cap || cap(b.facts) < facts_cap || cap(b.counts) < counts_cap {
+		return .Out_Of_Memory
+	}
 	return nil
 }
 
@@ -43,9 +46,12 @@ destroy :: proc(b: ^Buffer) {
 	b^ = {}
 }
 
-// Doubles `buf` to hold at least `extra` more elements (minimum 64). Kept cold/out-of-line for hot append loops.
+// Doubles `buf` to hold at least `extra` more elements (minimum 64) without zeroing the tail. Kept cold/out-of-line for hot append loops.
 @(cold, require_results)
 grow_for :: #force_no_inline proc(buf: ^[dynamic]$T, extra: int) -> runtime.Allocator_Error {
+	if extra <= 0 {
+		return nil
+	}
 	if extra > max(int) - len(buf) {
 		return .Out_Of_Memory
 	}
@@ -53,19 +59,41 @@ grow_for :: #force_no_inline proc(buf: ^[dynamic]$T, extra: int) -> runtime.Allo
 	if cap(buf) <= max(int) / 2 {
 		want = max(want, 2 * cap(buf))
 	}
-	return reserve(buf, want)
+	non_zero_reserve(buf, want) or_return
+	if cap(buf^) < want || raw_data(buf^) == nil {
+		return .Out_Of_Memory
+	}
+	return nil
 }
 
+// Appends `elem` to `arr`, using `grow_for` on the cold growth path (safe under `nil_allocator`).
+@(private, require_results)
+push :: #force_inline proc(arr: ^[dynamic]$T, elem: T) -> runtime.Allocator_Error {
+	l := len(arr^)
+	if intrinsics.expect(l == cap(arr^), false) {
+		grow_for(arr, 1) or_return
+	}
+	raw_data(arr^)[l] = elem
+	(^runtime.Raw_Dynamic_Array)(arr).len = l + 1
+	return nil
+}
+
+// Non-aliasing copy of `raw` (at most `max(u32)` bytes) onto `dst`; `grow_for` guarantees `cap(dst) - l >= len(raw)`.
 @(private = "file", require_results)
 append_bytes :: #force_inline proc(dst: ^[dynamic]u8, raw: []u8) -> runtime.Allocator_Error {
-	n, l := len(raw), len(dst)
+	n := len(raw)
+	if n == 0 {
+		return nil
+	}
+	if u64(n) > u64(max(u32)) {
+		return .Out_Of_Memory
+	}
+	l := len(dst)
 	if intrinsics.expect(cap(dst) - l < n, false) {
 		grow_for(dst, n) or_return
 	}
-	if n > 0 {
-		intrinsics.mem_copy_non_overlapping(raw_data(dst^)[l:], raw_data(raw), n)
-		(^runtime.Raw_Dynamic_Array)(dst).len = l + n
-	}
+	intrinsics.mem_copy_non_overlapping(raw_data(dst^)[l:], raw_data(raw), n)
+	(^runtime.Raw_Dynamic_Array)(dst).len = l + n
 	return nil
 }
 
@@ -83,24 +111,30 @@ take_slice :: proc(arr: ^[dynamic]$T) -> []T {
 
 @(require_results)
 append_text_node :: proc(b: ^Buffer, text: string, kind: tape.Kind, role: tape.Role, spelling: u16 = 0) -> runtime.Allocator_Error {
-	lo := u64(len(b.src))
+	lo := len(b.src)
 	append_bytes(&b.src, transmute([]u8)text) or_return
-	append(&b.nodes, tape.Node{lo = lo, n = u32(len(text)), kind = kind, role = role, spelling = spelling}) or_return
+	if err := push(&b.nodes, tape.Node{lo = u64(lo), n = u32(len(text)), kind = kind, role = role, spelling = spelling}); err != nil {
+		(^runtime.Raw_Dynamic_Array)(&b.src).len = lo
+		return err
+	}
 	return nil
 }
 
 @(require_results)
 append_fact :: proc(b: ^Buffer, node: tape.Node_Index, kind: tape.Fact_Kind, raw: []u8, spelling: u16 = 0) -> runtime.Allocator_Error {
-	lo := u64(len(b.src))
+	lo := len(b.src)
 	append_bytes(&b.src, raw) or_return
-	append(&b.facts, tape.Fact{node = node, lo = lo, n = u32(len(raw)), kind = kind, spelling = spelling}) or_return
+	if err := push(&b.facts, tape.Fact{node = node, lo = u64(lo), n = u32(len(raw)), kind = kind, spelling = spelling}); err != nil {
+		(^runtime.Raw_Dynamic_Array)(&b.src).len = lo
+		return err
+	}
 	b.present += {kind}
 	return nil
 }
 
 @(require_results)
 append_style :: #force_inline proc(b: ^Buffer, node: tape.Node_Index, s: tape.Style) -> runtime.Allocator_Error {
-	append(&b.facts, tape.Fact{node = node, lo = u64(len(b.src)), kind = .Style, value_at = u32(s)}) or_return
+	push(&b.facts, tape.Fact{node = node, lo = u64(len(b.src)), kind = .Style, value_at = u32(s)}) or_return
 	b.present += {.Style}
 	return nil
 }
@@ -110,22 +144,31 @@ append_style :: #force_inline proc(b: ^Buffer, node: tape.Node_Index, s: tape.St
 append_tag_number :: proc(b: ^Buffer, node: tape.Node_Index, num: spell.Number) -> runtime.Allocator_Error {
 	at, marks := tape.tag_number_marks(num)
 	if .Wide in marks {
+		if u64(len(b.wide_tags)) >= u64(max(u32)) {
+			return .Out_Of_Memory
+		}
 		at = u32(len(b.wide_tags))
-		append(&b.wide_tags, num) or_return
+		push(&b.wide_tags, num) or_return
 	}
-	append(&b.facts, tape.Fact{node = node, lo = u64(len(b.src)), kind = .Tag_Number, value_at = at, marks = marks}) or_return
+	if err := push(&b.facts, tape.Fact{node = node, lo = u64(len(b.src)), kind = .Tag_Number, value_at = at, marks = marks}); err != nil {
+		if .Wide in marks {
+			pop(&b.wide_tags)
+		}
+		return err
+	}
 	b.present += {.Tag_Number}
 	return nil
 }
 
-// Appends `name="val"` to `b.src` and records an `.Attribute` fact on `node`; returns `ok = false` if `len(name) > tape.ATTRIBUTE_NAME_MAX`.
+// Appends `name="val"` to `b.src` (`name`/`val` must not alias `b.src`) and records an `.Attribute` fact on `node`;
+// returns `ok = false` if `len(name) > tape.ATTRIBUTE_NAME_MAX`.
 @(require_results)
 append_attribute :: proc(b: ^Buffer, node: tape.Node_Index, name: string, val: []u8) -> (ok: bool, err: runtime.Allocator_Error) {
 	if u64(len(name)) > u64(tape.ATTRIBUTE_NAME_MAX) {
 		return false, nil
 	}
 	nl, vl := len(name), len(val)
-	if vl > max(int) - nl - 3 {
+	if u64(vl) > min(u64(max(int)), u64(max(u32))) - u64(nl) - 3 {
 		return false, .Out_Of_Memory
 	}
 	l, need := len(b.src), nl + vl + 3
@@ -144,61 +187,59 @@ append_attribute :: proc(b: ^Buffer, node: tape.Node_Index, name: string, val: [
 	dst[nl + 2 + vl] = '"'
 	(^runtime.Raw_Dynamic_Array)(&b.src).len = l + need
 	f, _ := tape.attribute_fact(node, u64(l), u32(nl), u64(l + need))
-	append(&b.facts, f) or_return
+	if ferr := push(&b.facts, f); ferr != nil {
+		(^runtime.Raw_Dynamic_Array)(&b.src).len = l
+		return false, ferr
+	}
 	b.present += {.Attribute}
 	return true, nil
 }
 
-// Closes container `open` up to `end_node` (defaults to `len(nodes)`), saturating its count and recording overflow in `counts`.
+// Closes container `open` at `len(nodes)`, saturating its count and recording overflow in `counts`.
 @(require_results)
-close_container :: #force_inline proc(nodes: []tape.Node, counts: ^[dynamic]tape.Child_Count, open: tape.Node_Index, child_count: u32, end_node := tape.NO_NODE, preserve_flags := true) -> runtime.Allocator_Error {
+close_container :: #force_inline proc(nodes: []tape.Node, counts: ^[dynamic]tape.Child_Count, open: tape.Node_Index, child_count: u32, preserve_flags := true) -> runtime.Allocator_Error {
 	if intrinsics.expect(child_count >= u32(tape.MAX_CHILDREN), false) {
-		if n, err := append(counts, tape.Child_Count{node = open, count = child_count}); err != nil {
-			return err
-		} else if n == 0 {
-			return .Out_Of_Memory
-		}
+		push(counts, tape.Child_Count{node = open, count = child_count}) or_return
 	}
-	end := len(nodes) if end_node == tape.NO_NODE else int(end_node)
 	node := &nodes[open]
-	node.n = u32(end - int(open))
-	if preserve_flags {
-		node.spelling = (node.spelling & (tape.CONTAINER_STYLE | tape.CONTAINER_PARTIAL)) | u16(min(child_count, u32(tape.MAX_CHILDREN)))
-	} else {
-		node.spelling = u16(min(child_count, u32(tape.MAX_CHILDREN)))
-	}
+	node.n = u32(len(nodes) - int(open))
+	count := u16(min(child_count, u32(tape.MAX_CHILDREN)))
+	node.spelling = (node.spelling & (tape.CONTAINER_STYLE | tape.CONTAINER_PARTIAL) | count) if preserve_flags else count
 	return nil
 }
 
 // Sorts `counts` ascending by node index only when out of order.
 sort_counts :: #force_inline proc(counts: []tape.Child_Count) {
 	if intrinsics.expect(len(counts) > 1, false) {
-		sort_counts_slow(counts)
+		sort_by_node(counts)
 	}
 }
 
-@(private = "file", cold)
-sort_counts_slow :: #force_no_inline proc(counts: []tape.Child_Count) {
-	for i in 1 ..< len(counts) {
-		if counts[i].node < counts[i - 1].node {
-			slice.sort_by(counts, proc(a, b: tape.Child_Count) -> bool { return a.node < b.node })
+@(private, cold)
+sort_by_node :: #force_no_inline proc(xs: []$T) {
+	for i in 1 ..< len(xs) {
+		if xs[i].node < xs[i - 1].node {
+			slice.sort_by(xs, proc(a, b: T) -> bool { return a.node < b.node })
 			break
 		}
 	}
 }
 
-// Finalizes `b` into an owning `tape.Document`, sorting saturated child counts and attaching wide tag numbers.
+// Finalizes `b` into an owning `tape.Document`, sorting saturated child counts and facts and attaching wide tag numbers.
 @(require_results)
 finish :: proc(b: ^Buffer, format: ^tape.Format, flags: tape.Doc_Flags = {.Owns_Src}) -> (doc: tape.Document, err: runtime.Allocator_Error) {
 	sort_counts(b.counts[:])
+	if len(b.facts) > 1 {
+		sort_facts(b.facts[:])
+	}
 	ext: ^tape.Doc_Ext
 	if len(b.wide_tags) > 0 {
-		attach_wide_tags(b.wide_tags[:], &ext, b.allocator) or_return
+		ext = tape.ext_make({tag_numbers = b.wide_tags[:]}, b.allocator) or_return
 	}
 	out_src := take_slice(&b.src)
+	present, allocator := b.present, b.allocator
 	delete(b.wide_tags)
-	b.wide_tags = {}
-	return {
+	doc = {
 		src        = out_src,
 		nodes      = take_slice(&b.nodes),
 		facts      = take_slice(&b.facts),
@@ -206,10 +247,12 @@ finish :: proc(b: ^Buffer, format: ^tape.Format, flags: tape.Doc_Flags = {.Owns_
 		format     = format,
 		ext        = ext,
 		root_close = u64(len(out_src)),
-		present    = b.present,
+		present    = present,
 		flags      = flags,
-		allocator  = b.allocator,
-	}, nil
+		allocator  = allocator,
+	}
+	b^ = {}
+	return doc, nil
 }
 
 // Neutral `Format` callbacks for decoded UTF-8 byte spans and decimal numbers.
@@ -227,14 +270,17 @@ strict_number :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
 }
 
 extended_number :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
+	if t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo {
+		return {kind = .Wide}
+	}
 	hi := t.lo + u64(t.n)
 	if n, ok := spell.number_strict(src, t.lo, hi); ok {
 		return n
 	}
 	switch string(src[t.lo:hi]) {
-	case "NaN":                             return {bits = 0x7FF8_0000_0000_0000, kind = .Float}
+	case "NaN":                                  return {bits = 0x7FF8_0000_0000_0000, kind = .Float}
 	case "Inf", "+Inf", "Infinity", "+Infinity": return {bits = 0x7FF0_0000_0000_0000, kind = .Float}
-	case "-Inf", "-Infinity":               return {bits = 0xFFF0_0000_0000_0000, kind = .Float}
+	case "-Inf", "-Infinity":                    return {bits = 0xFFF0_0000_0000_0000, kind = .Float}
 	}
 	return {kind = .Wide}
 }

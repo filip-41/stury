@@ -83,7 +83,7 @@ Format_Options :: union {
 }
 
 // The family of `Format_Options` a format's reads take, `.None` for a format with no options of its own.
-@(private)
+@(private = "file")
 Options_Family :: enum u8 {
 	None,
 	Dsv,

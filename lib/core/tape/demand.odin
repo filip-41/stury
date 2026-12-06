@@ -188,7 +188,7 @@ demand_of :: proc(paths: [][]Step, grains: []Grain = nil, limits: []int = nil, f
 					n := len(s)
 					sp := raw_data(s)
 					for ei := head; ei != 0; ei = trie_edges[ei - 1].next {
-						if y, ok := trie_edges[ei - 1].step.(Name); ok && len(y) == n && name_eq(raw_data(y), sp, n) {
+						if y, ok := trie_edges[ei - 1].step.(Name); ok && len(y) == n && raw_key_eq(raw_data(y), sp, n) {
 							at = int(trie_edges[ei - 1].to)
 							continue next
 						}
@@ -338,7 +338,7 @@ demand_of :: proc(paths: [][]Step, grains: []Grain = nil, limits: []int = nil, f
 						node.places |= 1 << uint(step)
 					}
 				} else {
-					reach := u64(-i64(step))
+					reach := 0 - u64(i64(step))
 					node.fills = max(node.fills, reach)
 					node.neg = max(node.neg, reach)
 				}
@@ -380,19 +380,6 @@ demand_of :: proc(paths: [][]Step, grains: []Grain = nil, limits: []int = nil, f
 	}
 	fill_path_meta(&d, paths, grains, limits)
 	return
-}
-
-@(private = "file", require_results)
-name_eq :: #force_inline proc "contextless" (a, b: [^]u8, n: int) -> bool #no_bounds_check {
-	if n <= 16 {
-		return raw_key_eq_short(a, b, n)
-	}
-	return name_eq_long(a, b, n)
-}
-
-@(private = "file", cold, require_results)
-name_eq_long :: #force_no_inline proc "contextless" (a, b: [^]u8, n: int) -> bool #no_bounds_check {
-	return string(a[:n]) == string(b[:n])
 }
 
 // `#no_bounds_check` invariants: `len(d.paths) == len(paths)`, and `grains[p]` / `limits[p]` are guarded by length checks.
