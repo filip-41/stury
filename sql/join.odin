@@ -1,214 +1,9 @@
 package sql
 
-import "base:runtime"
-import "stury:lib/core/tape"
 import "stury:lib/query"
 
-// Relational hash joins, frozen shared read-only `Shared_Join_Cache`,
-// ISO SQL `UNNEST`, and correlated `LATERAL` subqueries / table-valued embeds.
-
-// Frozen, immutable, read-only join-index cache built once over shared `--with` aux sources
-// and probed concurrently by worker threads via `query.hash_index_lookup_indices` with zero locks.
-Shared_Join_Slot :: struct {
-	ready: bool,
-	index: query.Hash_Index,
-}
-
-Shared_Join_Cache :: struct {
-	h:         query.Heap,
-	slots:     []Shared_Join_Slot,
-	allocator: runtime.Allocator,
-}
-
-// Callback that materializes `Aux_Table` values directly onto `h` so every value touched
-// during `shared_join_cache_build` belongs to `c.h` (zero cross-heap refcounting).
-Aux_Load_Proc :: #type proc(ctx: rawptr, h: ^query.Heap, allocator: runtime.Allocator) -> (aux: []Aux_Table, ok: bool)
-
-@(private = "file")
-expr_uses_param_or_embed :: proc(e: ^Expr, depth, max_depth: int) -> bool {
-	if e == nil || depth > max_depth {
-		return true
-	}
-	switch e.kind {
-	case .Param, .Embed, .Array_Embed, .Exists_Embed:
-		return true
-	case .Literal, .Path:
-		return false
-	case .Unary, .Is_Null, .Is_Bool, .Cast:
-		return expr_uses_param_or_embed(e.a, depth + 1, max_depth)
-	case .Binary, .Like:
-		return expr_uses_param_or_embed(e.a, depth + 1, max_depth) ||
-			expr_uses_param_or_embed(e.b, depth + 1, max_depth)
-	case .Between:
-		return expr_uses_param_or_embed(e.a, depth + 1, max_depth) ||
-			expr_uses_param_or_embed(e.b, depth + 1, max_depth) ||
-			expr_uses_param_or_embed(e.c, depth + 1, max_depth)
-	case .In_List:
-		if expr_uses_param_or_embed(e.a, depth + 1, max_depth) { return true }
-		for item in e.list {
-			if expr_uses_param_or_embed(item, depth + 1, max_depth) { return true }
-		}
-		return false
-	case .Case:
-		if expr_uses_param_or_embed(e.a, depth + 1, max_depth) ||
-		   expr_uses_param_or_embed(e.b, depth + 1, max_depth) {
-			return true
-		}
-		for w in e.whens {
-			if expr_uses_param_or_embed(w.cond, depth + 1, max_depth) ||
-			   expr_uses_param_or_embed(w.then, depth + 1, max_depth) {
-				return true
-			}
-		}
-		return false
-	case .Call:
-		for arg in e.list {
-			if expr_uses_param_or_embed(arg, depth + 1, max_depth) { return true }
-		}
-		return false
-	}
-	return false
-}
-
-@(private = "file")
-join_is_shareable :: proc(j: Join_Clause) -> bool {
-	if j.table.source != .Aux || len(j.equi_keys) == 0 || j.kind == .Cross || j.kind == .Right || j.kind == .Full {
-		return false
-	}
-	for ek in j.equi_keys {
-		if expr_uses_param_or_embed(ek.right_expr, 0, DEFAULT_MAX_DEPTH) {
-			return false
-		}
-	}
-	return true
-}
-
-// Builds a frozen shared `Shared_Join_Cache` for all static `.Aux` equi-joins in `prog`.
-// Returns `(nil, .Done)` when `prog` has no shareable aux equi-joins.
-shared_join_cache_build :: proc(
-	prog: ^Program,
-	load_aux: Aux_Load_Proc,
-	load_ctx: rawptr,
-	budget := tape.Budget{},
-	allocator := context.allocator,
-) -> (cache: ^Shared_Join_Cache, end: Run_End) {
-	if prog == nil || prog.stmt == nil || load_aux == nil || len(prog.stmt.joins) == 0 {
-		return nil, .Done
-	}
-	if prog.exec_mode != .Row_Stream_With_Aux && !is_parallel_algebraic_group(prog) && !is_parallel_stream_limit(prog) {
-		return nil, .Done
-	}
-	s := prog.stmt
-	has_any := false
-	for j in s.joins {
-		if join_is_shareable(j) {
-			has_any = true
-			break
-		}
-	}
-	if !has_any {
-		return nil, .Done
-	}
-	c, aerr := new(Shared_Join_Cache, allocator)
-	if aerr != nil {
-		return nil, .Exceeded
-	}
-	c.allocator = allocator
-	query.heap_init(&c.h, allocator, budget.memory, depth = int(budget.depth))
-	ok := false
-	defer if !ok {
-		shared_join_cache_destroy(c)
-	}
-	slots, serr := make([]Shared_Join_Slot, len(s.joins), allocator)
-	if serr != nil {
-		return nil, .Exceeded
-	}
-	c.slots = slots
-
-	h_alloc := query.heap_allocator(&c.h)
-	aux, loaded := load_aux(load_ctx, &c.h, h_alloc)
-	defer {
-		for a in aux {
-			query.release(&c.h, a.value)
-		}
-		delete(aux, h_alloc)
-	}
-	if !loaded {
-		return nil, map_heap_end(&c.h)
-	}
-
-	tmp_run := Run{prog = prog, h = &c.h, aux = aux}
-	eval_ctx_init(&tmp_run.ec, prog, &c.h, {budget = budget}, aux)
-	defer eval_ctx_destroy_err(&tmp_run.ec)
-
-	tmp_tuple, terr := make([]query.Value, s.table_count, h_alloc)
-	if terr != nil {
-		return nil, .Exceeded
-	}
-	defer delete(tmp_tuple, h_alloc)
-
-	for j, ji in s.joins {
-		if !join_is_shareable(j) {
-			continue
-		}
-		right_idx := ji + 1
-		rows := make([dynamic]query.Value, 0, 32, h_alloc)
-		cend := collect_table_rows(&tmp_run, j.table, nil, &rows)
-		if cend != .Done {
-			for r in rows { query.release(&c.h, r) }
-			delete(rows)
-			return nil, cend
-		}
-		query.hash_index_init(&c.slots[ji].index, &c.h)
-		c.slots[ji].ready = true
-		tmp_run.ec.rows = tmp_tuple
-		for r, ri in rows {
-			if !tick_step(&tmp_run.ec) {
-				for rr in rows { query.release(&c.h, rr) }
-				delete(rows)
-				return nil, tmp_run.ec.end
-			}
-			tmp_tuple[right_idx] = r
-			k, kvalid, kok := eval_join_key(&tmp_run.ec, j.equi_keys, use_right = true)
-			if !kok {
-				for rr in rows { query.release(&c.h, rr) }
-				delete(rows)
-				return nil, tmp_run.ec.end
-			}
-			if kvalid {
-				ist := query.hash_index_add_ordinal(&c.slots[ji].index, k, query.ABSENT, u32(ri))
-				query.release(&c.h, k)
-				if ist != .Ok {
-					for rr in rows { query.release(&c.h, rr) }
-					delete(rows)
-					return nil, map_heap_end(&c.h)
-				}
-			}
-		}
-		for r in rows { query.release(&c.h, r) }
-		delete(rows)
-		if query.hash_index_freeze(&c.slots[ji].index, drop_packed_rows = true) != .Ok {
-			return nil, map_heap_end(&c.h)
-		}
-	}
-	ok = true
-	return c, .Done
-}
-
-shared_join_cache_destroy :: proc(cache: ^Shared_Join_Cache) {
-	if cache == nil {
-		return
-	}
-	alloc := cache.allocator
-	for &sl in cache.slots {
-		if sl.ready {
-			query.hash_index_destroy(&sl.index)
-		}
-	}
-	delete(cache.slots, alloc)
-	query.heap_destroy(&cache.h)
-	free(cache, alloc)
-}
+// Relational hash joins, ISO SQL `UNNEST`, and correlated `LATERAL` subqueries / table-valued embeds.
+// Frozen shared read-only `Shared_Join_Cache` lives in `join_cache.odin`.
 
 @(private)
 Prepared_Join :: struct {
@@ -293,14 +88,19 @@ eval_unnest_rows :: proc(ec: ^Eval_Ctx, tbl: Table_Ref, out: ^[dynamic]query.Val
 eval_join_key :: proc(ec: ^Eval_Ctx, keys: []Equi_Key, use_right: bool) -> (val: query.Value, valid: bool, ok: bool) {
 	h := ec.h
 	if len(keys) == 1 {
-		expr := keys[0].right_expr if use_right else keys[0].left_expr
-		v, vok := eval_expr(ec, expr)
+		v: query.Value
+		vok: bool
+		if use_right {
+			v, vok = eval_expr(ec, keys[0].right_expr)
+		} else {
+			v, vok = eval_operand_borrowed(ec, keys[0].left_expr)
+		}
 		if !vok {
 			return query.ABSENT, false, false
 		}
-		// SQL NULL and IEEE NaN never match in `JOIN ON`!
+		// SQL NULL and IEEE NaN never match in `JOIN ON`.
 		if is_sql_null(v) || (query.type_of(v) == .Number && query.is_nan_value(v)) {
-			query.release(h, v)
+			if v.held { query.release(h, v) }
 			return query.ABSENT, false, true
 		}
 		return v, true, true

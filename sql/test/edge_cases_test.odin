@@ -1112,3 +1112,179 @@ sql_spine_demand_atomic_taint_and_semantics :: proc(t: ^testing.T) {
 		testing.expect_value(t, c_bad.offset, want_off)
 	}
 }
+
+@(test)
+test_review_bug_regressions :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// 1. LIKE / ILIKE with ESCAPE '%' (escaped '%' must match literal '%', not wildcard).
+	{
+		run_sql_case(
+			t,
+			`SELECT
+				('a' LIKE 'a%%' ESCAPE '%') AS a_a2,
+				('' LIKE '%%' ESCAPE '%') AS e_2,
+				('a%' LIKE 'a%%' ESCAPE '%') AS ap_a2,
+				('a' LIKE 'a%' ESCAPE '%') AS a_a1,
+				('a%' LIKE 'a%' ESCAPE '%') AS ap_a1,
+				('a_' LIKE 'a%_' ESCAPE '%') AS au_au,
+				('ax' LIKE 'a%_' ESCAPE '%') AS ax_au,
+				('A%' ILIKE 'a%%' ESCAPE '%') AS il_ap`,
+			`null`,
+			{`{"a_a2":false,"e_2":false,"ap_a2":true,"a_a1":false,"ap_a1":true,"au_au":true,"ax_au":false,"il_ap":true}`},
+		)
+	}
+
+	// 2. ROUND NULL propagation before non-numeric precision check.
+	{
+		run_sql_case(t, `SELECT ROUND(NULL, 'bad') AS a, ROUND(3.14, NULL) AS b`, `null`, {`{"a":null,"b":null}`})
+		run_sql_case(t, `SELECT ROUND(3.14, 'bad') AS a`, `null`, nil, want_end = .Failed)
+	}
+
+	// 3. 32-bit-safe GROUP BY / ORDER BY ordinals and out-of-range array indices (no i64->i32 wrap on wasm32).
+	{
+		for bad in ([?]string{
+			`SELECT a FROM _ GROUP BY 4294967297`,
+			`SELECT a FROM _ ORDER BY 4294967297`,
+		}) {
+			p, cerr := sql.compile(bad)
+			defer sql.destroy_compile_error(&cerr)
+			defer sql.destroy_program(p)
+			testing.expect_value(t, cerr.kind, sql.Error_Kind.Semantic)
+		}
+		run_sql_case(
+			t,
+			`SELECT arr[4294967296] AS hi, arr[-4294967296] AS lo FROM _`,
+			`[{"arr":[10,20]}]`,
+			{`{"hi":null,"lo":null}`},
+		)
+	}
+
+	// 4. Iterative `sql_group_equal` & `copy_value_to_heap` on deeply nested values (depth 200) across `run_merge_groups`.
+	{
+		depth :: 200
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, `{"k":`)
+		for _ in 0 ..< depth { strings.write_byte(&sb, '[') }
+		strings.write_byte(&sb, '1')
+		for _ in 0 ..< depth { strings.write_byte(&sb, ']') }
+		strings.write_string(&sb, `,"v":10}`)
+		deep_row := strings.to_string(sb)
+
+		p, cerr := sql.compile(`SELECT COUNT(*) AS n, SUM(v) AS s, MIN(k) AS mn, MAX(k) AS mx FROM _ GROUP BY k`)
+		defer sql.destroy_compile_error(&cerr)
+		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		defer sql.destroy_program(p)
+		testing.expect(t, sql.is_parallel_algebraic_group(p))
+
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		defer mem.tracking_allocator_destroy(&track)
+		talloc := mem.tracking_allocator(&track)
+
+		h1, h2: query.Heap
+		query.heap_init(&h1, talloc, depth = 512)
+		query.heap_init(&h2, talloc, depth = 512)
+
+		r1, r2: sql.Run
+		testing.expect_value(t, sql.run_init(&r1, p, &h1, nil, {budget = {depth = 512}}), sql.Run_End.Done)
+		testing.expect_value(t, sql.run_init(&r2, p, &h2, nil, {budget = {depth = 512}}), sql.Run_End.Done)
+
+		d1, _ := json.build(transmute([]u8)deep_row, .Json, {budget = {depth = 512}}, talloc)
+		v1, _ := query.document_value(&h1, d1, true)
+		testing.expect_value(t, sql.run_doc(&r1, v1, true, nil, nil), sql.Run_End.Done)
+		query.release(&h1, v1)
+
+		d2, _ := json.build(transmute([]u8)deep_row, .Json, {budget = {depth = 512}}, talloc)
+		v2, _ := query.document_value(&h2, d2, true)
+		testing.expect_value(t, sql.run_doc(&r2, v2, true, nil, nil), sql.Run_End.Done)
+		query.release(&h2, v2)
+
+		testing.expect_value(t, sql.run_merge_groups(&r1, &r2), sql.Run_End.Done)
+
+		col := Collected{h = &h1, rows = make([dynamic]string, talloc), alloc = talloc}
+		testing.expect_value(t, sql.run_finish(&r1, collect_cb, &col), sql.Run_End.Done)
+		testing.expect_value(t, len(col.rows), 1)
+		if len(col.rows) == 1 {
+			testing.expect(t, strings.contains(col.rows[0], `"n":2`))
+			testing.expect(t, strings.contains(col.rows[0], `"s":20`))
+		}
+		destroy_collected(&col)
+		sql.run_destroy(&r2)
+		sql.run_destroy(&r1)
+		testing.expect_value(t, query.heap_live(&h1), u64(0))
+		testing.expect_value(t, query.heap_live(&h2), u64(0))
+		query.heap_destroy(&h1)
+		query.heap_destroy(&h2)
+		testing.expectf(t, len(track.allocation_map) == 0 && len(track.bad_free_array) == 0,
+			"deep merge leaked: allocs=%d bad_frees=%d", len(track.allocation_map), len(track.bad_free_array))
+	}
+
+	// 5. Nil-guard checks on `run_init` / `eval_where`, and OOM check on `compile` with `nil_allocator`.
+	{
+		testing.expect_value(t, sql.run_init(nil, nil, nil), sql.Run_End.Failed)
+		p, cerr := sql.compile(`SELECT a FROM _ WHERE a > 0`)
+		defer sql.destroy_compile_error(&cerr)
+		defer sql.destroy_program(p)
+		matched, wend := sql.eval_where(p, nil, query.NULL)
+		testing.expect(t, !matched)
+		testing.expect_value(t, wend, sql.Run_End.Failed)
+
+		p_oom, c_oom := sql.compile(`SELECT a FROM _ WHERE a > 0`, {}, mem.nil_allocator())
+		defer sql.destroy_compile_error(&c_oom)
+		defer sql.destroy_program(p_oom)
+		testing.expect_value(t, c_oom.kind, sql.Error_Kind.Memory)
+	}
+
+	// 6. `pre_where` join pushdown preserves semantics across INNER, LEFT, RIGHT, FULL, and throwing WHERE conjuncts,
+	//    and duplicate explicit SELECT aliases still overwrite cleanly.
+	{
+		p_inner, c1 := sql.compile(
+			`SELECT l.id, r.tag FROM _ l JOIN rhs r ON l.k = r.k WHERE l.v > 0 AND 1 / 0 = 1`,
+			{aux_names = {"rhs"}},
+		)
+		defer sql.destroy_compile_error(&c1)
+		testing.expect_value(t, c1.kind, sql.Error_Kind.None)
+		defer sql.destroy_program(p_inner)
+
+		h: query.Heap
+		query.heap_init(&h, context.allocator)
+		defer {
+			testing.expect_value(t, query.heap_live(&h), u64(0))
+			query.heap_destroy(&h)
+		}
+		dl, _ := json.build(transmute([]u8)string(`[{"id":1,"k":"miss","v":5}]`), .Json)
+		vl, _ := query.document_value(&h, dl, true)
+		defer query.release(&h, vl)
+		dr, _ := json.build(transmute([]u8)string(`[{"k":"other","tag":"x"}]`), .Json)
+		vr, _ := query.document_value(&h, dr, true)
+		defer query.release(&h, vr)
+		aux := [1]sql.Aux_Table{{name = "rhs", value = vr}}
+		col := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}
+		defer destroy_collected(&col)
+		// Unmatched left row must NOT trigger `1 / 0` from `post_where`.
+		testing.expect_value(t, sql.eval(p_inner, &h, vl, collect_cb, &col, aux[:]), sql.Run_End.Done)
+		testing.expect_value(t, len(col.rows), 0)
+
+		// LEFT JOIN with pure table-0 WHERE pushdown + unmatched left row.
+		p_left, c2 := sql.compile(
+			`SELECT l.id, r.tag FROM _ l LEFT JOIN rhs r ON l.k = r.k WHERE l.v >= 10 ORDER BY l.id`,
+			{aux_names = {"rhs"}},
+		)
+		defer sql.destroy_compile_error(&c2)
+		testing.expect_value(t, c2.kind, sql.Error_Kind.None)
+		defer sql.destroy_program(p_left)
+		dl2, _ := json.build(transmute([]u8)string(`[{"id":1,"k":"other","v":5},{"id":2,"k":"miss","v":10},{"id":3,"k":"other","v":20}]`), .Json)
+		vl2, _ := query.document_value(&h, dl2, true)
+		defer query.release(&h, vl2)
+		testing.expect_value(t, sql.eval(p_left, &h, vl2, collect_cb, &col, aux[:]), sql.Run_End.Done)
+		testing.expect_value(t, len(col.rows), 2)
+		if len(col.rows) == 2 {
+			testing.expect_value(t, col.rows[0], `{"id":2,"tag":null}`)
+			testing.expect_value(t, col.rows[1], `{"id":3,"tag":"x"}`)
+		}
+
+		// Duplicate explicit SELECT alias falls back to `object_put` (overwrites rather than duplicating keys).
+		run_sql_case(t, `SELECT a AS x, b AS x FROM _`, `[{"a":1,"b":2}]`, {`{"x":2}`})
+	}
+}

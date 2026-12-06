@@ -5,14 +5,8 @@ import "core:mem"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
-// Package sql implements stateless SQL queries over `stury:lib/query` and `stury:engine`:
-// - `ast.odin`: immutable compiled `Program`, AST nodes, error types, and arena ownership.
-// - `lex.odin`: zero-alloc SQL lexer (`--`/`/* */` comments, `'...'`, `"..."`/`\`...\``, `~`, `$var`).
-// - `parse.odin`: bounded-depth recursive-descent parser for `SELECT`/`FROM`/`JOIN`/`UNNEST`/`LATERAL`/subqueries/`~<lang>(...)`/`WHERE`/`GROUP BY`/`HAVING`/`ORDER BY`/`LIMIT`/`OFFSET`.
-// - `plan.odin`: `query.Plan` demand extraction (main + aux + URIs + embeds), Hints 1/2/3 (`sql_nulls`), and `static_paths` for `check --filter`.
-// - `expr.odin`: 3-valued NULL expression evaluator, scalar/math/string/date/JSON functions, CAST, LIKE/ILIKE, and embedded `~<lang>` calls.
-// - `eval.odin`: streaming row fast path, frozen shared `Hash_Index` joins (`INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS`/`SEMI`/`ANTI`), `UNNEST`/`LATERAL`, grouped aggregates, sorting, and budgets.
-// - `embed.odin`: `sql.embed_provider()` for cross-language `~sql(...)` invocation via `query.Embed_Registry`.
+// Package sql implements stateless SQL queries over `stury:lib/query` and `stury:engine`.
+// Compiled `Program`s are immutable and safe to share across concurrent worker runs.
 
 Compile_Options :: struct {
 	// Maximum AST / expression nesting depth (0 defaults to `DEFAULT_MAX_DEPTH`).
@@ -27,6 +21,7 @@ Compile_Options :: struct {
 	max_embed_depth: u8,
 }
 
+@(private)
 DEFAULT_MAX_DEPTH :: 256
 
 Error_Kind :: enum u8 {
@@ -64,6 +59,7 @@ Exec_Mode :: enum u8 {
 	Pipeline,
 }
 
+@(private)
 Source_Kind :: enum u8 {
 	Main,
 	Aux,
@@ -73,6 +69,7 @@ Source_Kind :: enum u8 {
 	Embed,
 }
 
+@(private)
 Table_Ref :: struct {
 	source:          Source_Kind,
 	name:            string,      // original table identifier (e.g. `_`, `input`, `users`, `'file.json'`, cte name)
@@ -93,6 +90,7 @@ Table_Ref :: struct {
 	offset:          int,
 }
 
+@(private)
 Join_Kind :: enum u8 {
 	Inner,
 	Left,
@@ -104,11 +102,13 @@ Join_Kind :: enum u8 {
 }
 
 // Pre-analyzed equi-join key pair `left_expr = right_expr` extracted from `JOIN ... ON ...`.
+@(private)
 Equi_Key :: struct {
 	left_expr:  ^Expr,
 	right_expr: ^Expr,
 }
 
+@(private)
 Join_Clause :: struct {
 	kind:       Join_Kind,
 	table:      Table_Ref,
@@ -119,12 +119,14 @@ Join_Clause :: struct {
 	offset:     int,
 }
 
+@(private)
 Select_Item_Kind :: enum u8 {
 	Expr,
 	Star,
 	Table_Star,
 }
 
+@(private)
 Select_Item :: struct {
 	kind:      Select_Item_Kind,
 	expr:      ^Expr,
@@ -135,6 +137,7 @@ Select_Item :: struct {
 	offset:    int,
 }
 
+@(private)
 Order_Item :: struct {
 	expr:        ^Expr,
 	desc:        bool,
@@ -143,12 +146,14 @@ Order_Item :: struct {
 	offset:      int,
 }
 
+@(private)
 Cte :: struct {
 	name:   string,
 	query:  ^Select_Stmt,
 	offset: int,
 }
 
+@(private)
 Agg_Kind :: enum u8 {
 	Count_Star,
 	Count,
@@ -160,6 +165,7 @@ Agg_Kind :: enum u8 {
 	String_Agg,
 }
 
+@(private)
 Agg_Spec :: struct {
 	kind:        Agg_Kind,
 	arg:         ^Expr, // nil for `.Count_Star`
@@ -167,6 +173,7 @@ Agg_Spec :: struct {
 	is_distinct: bool,
 }
 
+@(private)
 Select_Stmt :: struct {
 	ctes:              []Cte,
 	is_distinct:       bool,
@@ -183,30 +190,37 @@ Select_Stmt :: struct {
 	offset:            i64,
 	has_offset:        bool,
 	// Analysis metadata populated during compilation.
-	aggregates:        []Agg_Spec,
-	has_aggregates:    bool,
-	table_count:       int, // 1 (FROM) + len(joins)
-	outer_table_count: int, // number of outer correlated tables visible inside a `LATERAL` subquery
-	slot_demands:      []query.Source_Demand, // per-table-slot row-relative demands (arena-owned) for partial-row pipeline detach
+	aggregates:            []Agg_Spec,
+	has_aggregates:        bool,
+	select_aliases_unique: bool, // true iff all `items` are `.Expr` with distinct aliases (allows `object_put_fresh`)
+	pre_where:             ^Expr, // pure table-0 `WHERE` conjuncts pushed down before `expand_joins` (nil if none/RIGHT/FULL)
+	post_where:            ^Expr, // remaining `WHERE` conjuncts evaluated after joins (`== where_expr` when `pre_where == nil`)
+	table_count:           int, // 1 (FROM) + len(joins)
+	outer_table_count:     int, // number of outer correlated tables visible inside a `LATERAL` subquery
+	slot_demands:          []query.Source_Demand, // per-table-slot row-relative demands (arena-owned) for partial-row pipeline detach
 }
 
+@(private)
 Path_Part_Kind :: enum u8 {
 	Name,
 	Index,
 }
 
+@(private)
 Path_Part :: struct {
 	kind:  Path_Part_Kind,
 	name:  string,
 	index: i64,
 }
 
+@(private)
 Unary_Op :: enum u8 {
 	Neg,
 	Pos,
 	Not,
 }
 
+@(private)
 Binary_Op :: enum u8 {
 	Add,
 	Sub,
@@ -224,6 +238,7 @@ Binary_Op :: enum u8 {
 	Or,
 }
 
+@(private)
 Cast_Type :: enum u8 {
 	Int,
 	Float,
@@ -231,6 +246,7 @@ Cast_Type :: enum u8 {
 	Bool,
 }
 
+@(private)
 Func_Kind :: enum u8 {
 	Unknown,
 	// Null / conditional
@@ -287,11 +303,13 @@ Func_Kind :: enum u8 {
 	String_Agg,
 }
 
+@(private)
 Case_When :: struct {
 	cond: ^Expr,
 	then: ^Expr,
 }
 
+@(private)
 Expr_Kind :: enum u8 {
 	Literal,
 	Param,
@@ -311,6 +329,7 @@ Expr_Kind :: enum u8 {
 	Exists_Embed,
 }
 
+@(private)
 Expr :: struct {
 	kind:             Expr_Kind,
 	offset:           int,
@@ -409,4 +428,67 @@ compile_depth_limit :: #force_inline proc "contextless" (opts: Compile_Options) 
 @(private)
 is_sql_null :: #force_inline proc "contextless" (v: query.Value) -> bool {
 	return query.is_null_or_absent(v)
+}
+
+// Generic bounded-depth AST predicate walker used across compile-time analyses.
+// `pred(node, ctx)` returns `(hit, stop_children)`; returns `on_depth` if `depth > max_depth`.
+@(private)
+expr_any :: proc(
+	e: ^Expr,
+	pred: proc(e: ^Expr, ctx: rawptr) -> (hit, stop_children: bool),
+	ctx: rawptr,
+	max_depth: int,
+	on_depth := false,
+	depth := 0,
+) -> bool {
+	if e == nil {
+		return false
+	}
+	if depth > max_depth {
+		return on_depth
+	}
+	hit, stop := pred(e, ctx)
+	if hit {
+		return true
+	}
+	if stop {
+		return false
+	}
+	switch e.kind {
+	case .Literal, .Param, .Path:
+		return false
+	case .Unary, .Is_Null, .Is_Bool, .Cast, .Embed, .Array_Embed, .Exists_Embed:
+		return expr_any(e.a, pred, ctx, max_depth, on_depth, depth + 1)
+	case .Binary, .Like:
+		return expr_any(e.a, pred, ctx, max_depth, on_depth, depth + 1) ||
+			expr_any(e.b, pred, ctx, max_depth, on_depth, depth + 1)
+	case .Between:
+		return expr_any(e.a, pred, ctx, max_depth, on_depth, depth + 1) ||
+			expr_any(e.b, pred, ctx, max_depth, on_depth, depth + 1) ||
+			expr_any(e.c, pred, ctx, max_depth, on_depth, depth + 1)
+	case .In_List:
+		if expr_any(e.a, pred, ctx, max_depth, on_depth, depth + 1) { return true }
+		for item in e.list {
+			if expr_any(item, pred, ctx, max_depth, on_depth, depth + 1) { return true }
+		}
+		return false
+	case .Case:
+		if expr_any(e.a, pred, ctx, max_depth, on_depth, depth + 1) ||
+		   expr_any(e.b, pred, ctx, max_depth, on_depth, depth + 1) {
+			return true
+		}
+		for w in e.whens {
+			if expr_any(w.cond, pred, ctx, max_depth, on_depth, depth + 1) ||
+			   expr_any(w.then, pred, ctx, max_depth, on_depth, depth + 1) {
+				return true
+			}
+		}
+		return false
+	case .Call:
+		for arg in e.list {
+			if expr_any(arg, pred, ctx, max_depth, on_depth, depth + 1) { return true }
+		}
+		return false
+	}
+	return false
 }

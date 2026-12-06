@@ -109,7 +109,7 @@ bench_compile :: proc(c: ^Compile_Case) -> u64 {
 	if len(errs) > 0 || prog == nil {
 		probe_fail("jq probe: compile failed")
 	}
-	n := u64(len(prog.unit.order)) * 31 + u64(len(prog.funcs)) * 17 + u64(prog.body.height) + 1
+	n := u64(len(prog.funcs)) * 31 + u64(prog.body.height) * 17 + 1
 	jq.destroy_program(prog)
 	return n
 }
@@ -118,7 +118,7 @@ bench_compile :: proc(c: ^Compile_Case) -> u64 {
 parity_compile :: proc(c: ^Compile_Case) -> string {
 	prog, errs := jq.compile(c.src)
 	defer jq.destroy_program(prog)
-	return fmt.tprintf("errs=%d funcs=%d nodes=%d", len(errs), len(prog.funcs) if prog != nil else 0, len(prog.unit.order) if prog != nil else 0)
+	return fmt.tprintf("errs=%d funcs=%d height=%d", len(errs), len(prog.funcs) if prog != nil else 0, prog.body.height if prog != nil && prog.body != nil else 0)
 }
 
 Plan_Case :: struct {

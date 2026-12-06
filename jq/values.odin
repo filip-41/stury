@@ -519,9 +519,9 @@ v_builtins :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value
 			query.append_owned(h, &out, name_arity(h, e.name, int(e.arity)) or_return) or_return
 		}
 	}
-	for d := m.prog.prelude; d != nil; d = d.a {
-		if fn := d.fn; len(fn.name) > 0 && fn.name[0] != '_' {
-			query.append_owned(h, &out, name_arity(h, fn.name, len(fn.params)) or_return) or_return
+	for &d in PRELUDE_DEFS {
+		if len(d.name) > 0 && d.name[0] != '_' {
+			query.append_owned(h, &out, name_arity(h, d.name, int(d.arity)) or_return) or_return
 		}
 	}
 	return out, .Ok

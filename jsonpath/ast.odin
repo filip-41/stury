@@ -8,13 +8,18 @@ import "stury:lib/query"
 
 // Package jsonpath implements RFC 9535 JSONPath over `stury:lib/query`:
 // - `ast.odin`: immutable compiled `Program`, AST nodes, error types, and arena ownership.
-// - `parse.odin`: explicit-stack parser and RFC 9535 §2.4 well-typedness checker.
+// - `parse.odin`: `compile`, explicit-stack parser frame machine, and query/bracket segment parsing.
+// - `parse_expr.odin`: filter expression parsing and RFC 9535 §2.4 well-typedness checking.
 // - `lex.odin`: strict RFC 9535 lexical helpers for literals, strings, numbers, and indices.
-// - `plan.odin`: `query.Plan` demand analysis and Hint 1/2 extraction.
+// - `plan.odin`: `query.Plan` demand analysis and `static_paths` extraction.
+// - `hints.odin`: Hint 1/2 extraction and cross-language `compose_plan` / `output_prefix`.
 // - `norm_path.odin`: RFC 9535 §2.7 normalized path formatting.
-// - `eval.odin`: zero-recursion explicit-stack segment/descendant evaluator with taint guard and budgets.
-// - `fast.odin`: direct zero-frame fast paths for static chains, wildcards, and simple filters.
+// - `eval.odin`: public evaluator API, `Run`, `Machine`, and explicit-stack frame lifecycle.
+// - `step.odin`: segment, slice, wildcard, filter, and descendant stepping.
+// - `fast.odin`: direct zero-frame fast paths for static chains, wildcards, slices, and simple filters.
+// - `fast_descend.odin`: preorder flat-tape descendant scan for `$.prefix..name.suffix`.
 // - `expr.odin`: filter expression evaluation, RFC 9535 comparisons, and I-Regexp execution/cache.
+// - `embed.odin`: `query.Embed_Provider` adapter for `~jsonpath(...)`.
 
 // Compile-time options.
 Compile_Options :: struct {
@@ -54,8 +59,8 @@ Segment_Kind :: enum u8 {
 
 @(private)
 Segment :: struct {
-	kind:              Segment_Kind,
 	selectors:         []Selector,
+	kind:              Segment_Kind,
 	// True when parsed as a bracketed segment with whitespace inside `[ ... ]`, which disqualifies
 	// it from RFC 9535 §2.3.5.1 `singular-query` (`name-segment` / `index-segment` forbid inner S).
 	has_bracket_space: bool,
@@ -74,16 +79,16 @@ Selector_Kind :: enum u8 {
 
 @(private)
 Selector :: struct {
-	kind:      Selector_Kind,
 	name:      string, // `.Name`
 	index:     i64,    // `.Index`
 	start:     i64,    // `.Slice`
 	end:       i64,    // `.Slice`
 	step:      i64,    // `.Slice` (default 1)
+	filter:    ^Expr,  // `.Filter`
+	kind:      Selector_Kind,
 	has_start: bool,
 	has_end:   bool,
 	has_step:  bool,
-	filter:    ^Expr,  // `.Filter`
 }
 
 // A query (either root `$` or relative `@` inside a filter expression).
@@ -145,11 +150,11 @@ Expr :: struct {
 	type:        Expr_Type,
 	op:          Compare_Op,             // `.Compare`
 	func:        Func_Kind,              // `.Func`
+	pat_state:   Compiled_Pattern_State, // `.Func` (`.Match` / `.Search`)
 	literal:     query.Value,            // `.Literal` (frozen constant, unheld or arena-backed)
 	query:       Query,                  // `.Query`
 	a, b:        ^Expr,                  // `.Or`, `.And`, `.Not` (`a`), `.Paren` (`a`), `.Compare` (`a`, `b`)
 	args:        []^Expr,                // `.Func`
-	pat_state:   Compiled_Pattern_State, // `.Func` (`.Match` / `.Search`)
 	compiled_re: ^regex.Regex,           // `.Func` when `pat_state == .Valid`
 }
 

@@ -7,6 +7,7 @@ import "core:math"
 import "core:slice"
 import "core:unicode/utf8"
 import "stury:lib/base/spell"
+import "stury:lib/core/docbuf"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import ops_write "stury:lib/ops/write"
@@ -29,30 +30,9 @@ VALUE_DOC_FORMAT := tape.Format {
 	facts     = tape.COMMENTS + VD_READONLY_FACTS + {.Attribute, .Tag, .Tag_Number, .Style, .Anchor, .Alias},
 	caps      = {},
 	dups      = .Last,
-	number    = value_doc_number,
-	same_text = proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.Token) -> bool {
-		return t.n == o.n && string(src[t.lo:][:t.n]) == string(other[o.lo:][:o.n])
-	},
-	key_hash  = proc "contextless" (src: []u8, t: tape.Token) -> u32 {
-		return tape.text_hash(src[t.lo:][:t.n])
-	},
-}
-
-@(private = "file")
-value_doc_number :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
-	hi := t.lo + u64(t.n)
-	if n, ok := spell.number_strict(src, t.lo, hi); ok {
-		return n
-	}
-	switch string(src[t.lo:hi]) {
-	case "NaN":
-		return {bits = 0x7FF8_0000_0000_0000, kind = .Float}
-	case "Infinity", "+Infinity":
-		return {bits = 0x7FF0_0000_0000_0000, kind = .Float}
-	case "-Infinity":
-		return {bits = 0xFFF0_0000_0000_0000, kind = .Float}
-	}
-	return {kind = .Wide}
+	number    = docbuf.extended_number,
+	same_text = docbuf.plain_same_text,
+	key_hash  = docbuf.plain_key_hash,
 }
 
 @(private = "file")
@@ -155,16 +135,27 @@ value_to_document :: proc(
 		k, v:  query.Value,
 	}
 
-	nodes := make([dynamic]tape.Node, 0, 16, allocator)
-	src := make([dynamic]u8, 0, 64, allocator)
-	counts := make([dynamic]tape.Child_Count, 0, 0, allocator)
-	facts := make([dynamic]tape.Fact, 0, 0, allocator)
-	wide_tags := make([dynamic]spell.Number, 0, 0, allocator)
-	present: tape.Facts
+	b: docbuf.Buffer
+	docbuf.init(&b, 64, 16, 0, 0, allocator) or_return
 	doc_flags := tape.Doc_Flags{.Owns_Src}
-	open := make([dynamic]Open_Cont, 0, 16, allocator)
-	stack := make([dynamic]Task, 0, 16, allocator)
-	num_buf := make([dynamic]u8, 0, 32, allocator)
+	open, open_err := make([dynamic]Open_Cont, 0, 16, allocator)
+	if open_err != nil {
+		docbuf.destroy(&b)
+		return {}, open_err
+	}
+	stack, stack_err := make([dynamic]Task, 0, 16, allocator)
+	if stack_err != nil {
+		delete(open)
+		docbuf.destroy(&b)
+		return {}, stack_err
+	}
+	num_buf, num_err := make([dynamic]u8, 0, 32, allocator)
+	if num_err != nil {
+		delete(stack)
+		delete(open)
+		docbuf.destroy(&b)
+		return {}, num_err
+	}
 	defer {
 		for item in stack {
 			query.release(h, item.k)
@@ -173,12 +164,8 @@ value_to_document :: proc(
 		delete(stack)
 		delete(open)
 		delete(num_buf)
-		delete(wide_tags)
 		if err != nil {
-			delete(nodes)
-			delete(src)
-			delete(counts)
-			delete(facts)
+			docbuf.destroy(&b)
 		}
 	}
 
@@ -194,22 +181,16 @@ value_to_document :: proc(
 		t := pop(&stack)
 		if t.close {
 			closed := pop(&open)
-			count := closed.children
-			if count >= u32(tape.MAX_CHILDREN) {
-				append(&counts, tape.Child_Count{node = closed.at, count = count}) or_return
-			}
-			n := &nodes[closed.at]
-			n.n = u32(len(nodes)) - u32(closed.at)
-			n.spelling = u16(min(count, u32(tape.MAX_CHILDREN)))
+			docbuf.close_container(b.nodes[:], &b.counts, closed.at, closed.children, preserve_flags = false) or_return
 			continue
 		}
 
 		v := t.v
 		defer query.release(h, v)
 		may_facts := query.value_may_have_facts(v)
-		val_idx := tape.Node_Index(len(nodes) + (1 if t.k.kind != .Absent else 0))
+		val_idx := tape.Node_Index(len(b.nodes) + (1 if t.k.kind != .Absent else 0))
 		if may_facts {
-			if ferr := append_value_lead_comments(h, v, val_idx, &src, &facts, &present); ferr != nil {
+			if ferr := append_comment_facts(h, v, val_idx, .Comment, &b); ferr != nil {
 				query.release(h, t.k)
 				return {}, ferr
 			}
@@ -218,13 +199,7 @@ value_to_document :: proc(
 			ks := query.text_of(t.k)
 			if !utf8.valid_string(ks) {
 				query.release(h, t.k)
-				return {}, ops_write.Refused{node = tape.Node_Index(len(nodes)), why = .No_Spelling}
-			}
-			when size_of(int) > size_of(u32) {
-				if len(ks) > int(max(u32)) {
-					query.release(h, t.k)
-					return {}, runtime.Allocator_Error.Out_Of_Memory
-				}
+				return {}, ops_write.Refused{node = tape.Node_Index(len(b.nodes)), why = .No_Spelling}
 			}
 			ksp: u16
 			if t.k.kind == .Node {
@@ -234,14 +209,11 @@ value_to_document :: proc(
 			} else if len(open) > 0 && open[len(open) - 1].markup && ks == tape.TEXT_KEY {
 				ksp = tape.SPELLING_TEXT_KEY
 			}
-			klo := u64(len(src))
-			if _, aerr := append(&src, ks); aerr != nil {
-				query.release(h, t.k)
+			aerr := docbuf.append_text_node(&b, ks, .String, .Key, ksp)
+			query.release(h, t.k)
+			if aerr != nil {
 				return {}, aerr
 			}
-			knode := tape.Node{kind = .String, role = .Key, lo = klo, n = u32(len(ks)), spelling = ksp}
-			query.release(h, t.k)
-			append(&nodes, knode) or_return
 			note_child(open[:], true)
 		}
 
@@ -251,85 +223,65 @@ value_to_document :: proc(
 			dk = vd_read_date_kind(h, v)
 		}
 		if may_facts {
-			append_value_other_facts(h, v, val_idx, dk != .None, &src, &facts, &wide_tags, &num_buf, &present) or_return
+			append_value_other_facts(h, v, val_idx, dk != .None, &b, &num_buf) or_return
 		}
 
 		switch vt {
 		case .Absent, .Null:
-			append(&nodes, tape.Node{kind = .Null, role = .Value}) or_return
+			append(&b.nodes, tape.Node{kind = .Null, role = .Value}) or_return
 			note_child(open[:], false)
 		case .False:
-			append(&nodes, tape.Node{kind = .False, role = .Value}) or_return
+			append(&b.nodes, tape.Node{kind = .False, role = .Value}) or_return
 			note_child(open[:], false)
 		case .True:
-			append(&nodes, tape.Node{kind = .True, role = .Value}) or_return
+			append(&b.nodes, tape.Node{kind = .True, role = .Value}) or_return
 			note_child(open[:], false)
 		case .String:
 			s := query.text_of(v)
 			if !utf8.valid_string(s) {
-				return {}, ops_write.Refused{node = tape.Node_Index(len(nodes)), why = .No_Spelling}
-			}
-			when size_of(int) > size_of(u32) {
-				if len(s) > int(max(u32)) {
-					return {}, runtime.Allocator_Error.Out_Of_Memory
-				}
+				return {}, ops_write.Refused{node = tape.Node_Index(len(b.nodes)), why = .No_Spelling}
 			}
 			sp: u16
 			if dk != .None {
 				sp = tape.date_bits(dk)
 				doc_flags += {.Dates}
-				present += {.Tag}
+				b.present += {.Tag}
 			}
-			lo := u64(len(src))
-			append(&src, s) or_return
-			append(&nodes, tape.Node{kind = .String, role = .Value, lo = lo, n = u32(len(s)), spelling = sp}) or_return
+			docbuf.append_text_node(&b, s, .String, .Value, sp) or_return
 			note_child(open[:], false)
 		case .Bytes:
 			raw := query.bytes_of(v)
 			if preserve_bytes {
-				when size_of(int) > size_of(u32) {
-					if len(raw) > int(max(u32)) {
-						return {}, runtime.Allocator_Error.Out_Of_Memory
-					}
-				}
-				lo := u64(len(src))
-				if len(raw) > 0 {
-					append(&src, ..raw) or_return
-				}
-				append(&nodes, tape.Node{kind = .Bytes, role = .Value, lo = lo, n = u32(len(raw))}) or_return
+				docbuf.append_text_node(&b, string(raw), .Bytes, .Value) or_return
 			} else {
 				enc_len, rok := spell.base64_room(len(raw))
-				if !rok {
+				if !rok || u64(enc_len) > u64(max(u32)) {
 					return {}, runtime.Allocator_Error.Out_Of_Memory
 				}
-				when size_of(int) > size_of(u32) {
-					if enc_len > int(max(u32)) {
+				lo := u64(len(b.src))
+				if enc_len > 0 {
+					old_len := len(b.src)
+					if enc_len > max(int) - old_len {
 						return {}, runtime.Allocator_Error.Out_Of_Memory
 					}
+					non_zero_resize(&b.src, old_len + enc_len) or_return
+					_ = spell.base64_encode(b.src[old_len : old_len + enc_len], raw)
 				}
-				lo := u64(len(src))
-				if enc_len > 0 {
-					old_len := len(src)
-					resize(&src, old_len + enc_len) or_return
-					_ = spell.base64_encode(src[old_len : old_len + enc_len], raw)
-				}
-				append(&nodes, tape.Node{kind = .String, role = .Value, lo = lo, n = u32(enc_len)}) or_return
+				append(&b.nodes, tape.Node{kind = .String, role = .Value, lo = lo, n = u32(enc_len)}) or_return
 			}
 			note_child(open[:], false)
 		case .Number:
 			if nf, is_nf := vd_non_finite_f64(v); is_nf {
 				tok := "NaN" if math.is_nan(nf) else ("-Infinity" if nf < 0 else "Infinity")
-				lo := u64(len(src))
-				append(&src, tok) or_return
-				append(&nodes, tape.Node{kind = .Number, role = .Value, lo = lo, n = u32(len(tok))}) or_return
+				docbuf.append_text_node(&b, tok, .Number, .Value) or_return
 				note_child(open[:], false)
 			} else {
 				clear(&num_buf)
 				if query.write_json(h, &num_buf, v, {double = double_fmt}) != .Ok {
-					return {}, ops_write.Refused{node = tape.Node_Index(len(nodes)), why = .No_Spelling}
+					return {}, ops_write.Refused{node = tape.Node_Index(len(b.nodes)), why = .No_Spelling}
 				}
 				if string(num_buf[:]) == "null" {
-					append(&nodes, tape.Node{kind = .Null, role = .Value}) or_return
+					append(&b.nodes, tape.Node{kind = .Null, role = .Value}) or_return
 					note_child(open[:], false)
 					continue
 				}
@@ -337,20 +289,18 @@ value_to_document :: proc(
 				end := intrinsics.ptr_offset(p, len(num_buf))
 				q, sp, nerr := tape.number_scan(p, end, true, false)
 				if nerr != .None || q != end {
-					return {}, ops_write.Refused{node = tape.Node_Index(len(nodes)), why = .No_Spelling}
+					return {}, ops_write.Refused{node = tape.Node_Index(len(b.nodes)), why = .No_Spelling}
 				}
-				lo := u64(len(src))
-				append(&src, ..num_buf[:]) or_return
-				append(&nodes, tape.Node{kind = .Number, role = .Value, lo = lo, n = u32(len(num_buf)), spelling = u16(sp)}) or_return
+				docbuf.append_text_node(&b, string(num_buf[:]), .Number, .Value, u16(sp)) or_return
 				note_child(open[:], false)
 			}
 		case .Array, .Object:
 			if len(open) >= depth_cap {
-				return {}, ops_write.Refused{node = tape.Node_Index(len(nodes)), why = .Malformed}
+				return {}, ops_write.Refused{node = tape.Node_Index(len(b.nodes)), why = .Malformed}
 			}
 			is_obj := vt == .Object
-			at := tape.Node_Index(len(nodes))
-			append(&nodes, tape.Node{kind = .Object if is_obj else .Array, role = .Value}) or_return
+			at := tape.Node_Index(len(b.nodes))
+			append(&b.nodes, tape.Node{kind = .Object if is_obj else .Array, role = .Value}) or_return
 			note_child(open[:], false)
 			append(&open, Open_Cont{at = at, object = is_obj, markup = is_obj && vd_value_is_markup(v)}) or_return
 
@@ -359,14 +309,8 @@ value_to_document :: proc(
 				return {}, runtime.Allocator_Error.Out_Of_Memory
 			}
 			defer query.cursor_close(&c)
-			ch := make([dynamic]Task, 0, 8, allocator)
-			defer {
-				for item in ch {
-					query.release(h, item.k)
-					query.release(h, item.v)
-				}
-				delete(ch)
-			}
+			append(&stack, Task{close = true}) or_return
+			base := len(stack)
 			for {
 				ck, cx, more, ns := query.cursor_next(h, &c)
 				if ns != .Ok {
@@ -375,60 +319,25 @@ value_to_document :: proc(
 				if !more {
 					break
 				}
-				if _, aerr := append(&ch, Task{k = ck if is_obj else query.ABSENT, v = cx}); aerr != nil {
+				if !is_obj {
+					query.release(h, ck)
+					ck = query.ABSENT
+				}
+				if _, aerr := append(&stack, Task{k = ck, v = cx}); aerr != nil {
 					query.release(h, ck)
 					query.release(h, cx)
 					return {}, aerr
 				}
-				if !is_obj {
-					query.release(h, ck)
-				}
 			}
-			append(&stack, Task{close = true}) or_return
-			#reverse for &item in ch {
-				append(&stack, item) or_return
-				item = {}
-			}
+			slice.reverse(stack[base:])
 		}
 	}
 
-	if len(counts) > 1 {
-		slice.sort_by(counts[:], proc(a, b: tape.Child_Count) -> bool { return a.node < b.node })
+	out, ferr := docbuf.finish(&b, &VALUE_DOC_FORMAT, doc_flags)
+	if ferr != nil {
+		return {}, ferr
 	}
-	ext: ^tape.Doc_Ext
-	if len(wide_tags) > 0 {
-		ext = tape.ext_make({tag_numbers = wide_tags[:]}, allocator) or_return
-	}
-	src_slice: []u8
-	if len(src) > 0 {
-		src_slice = src[:]
-	} else {
-		delete(src)
-	}
-	counts_slice: []tape.Child_Count
-	if len(counts) > 0 {
-		counts_slice = counts[:]
-	} else {
-		delete(counts)
-	}
-	facts_slice: []tape.Fact
-	if len(facts) > 0 {
-		facts_slice = facts[:]
-	} else {
-		delete(facts)
-	}
-	return tape.Document{
-		src        = src_slice,
-		nodes      = nodes[:],
-		counts     = counts_slice,
-		facts      = facts_slice,
-		ext        = ext,
-		root_close = u64(len(src_slice)),
-		present    = present,
-		format     = &VALUE_DOC_FORMAT,
-		flags      = doc_flags,
-		allocator  = allocator,
-	}, nil
+	return out, nil
 }
 
 @(private = "file")
@@ -472,9 +381,7 @@ append_comment_facts :: proc(
 	v: query.Value,
 	node: tape.Node_Index,
 	kind: tape.Fact_Kind,
-	src: ^[dynamic]u8,
-	facts: ^[dynamic]tape.Fact,
-	present: ^tape.Facts,
+	b: ^docbuf.Buffer,
 ) -> ops_write.Error {
 	prev_tainted := h.tainted
 	defer if h.tainted && !prev_tainted {
@@ -510,66 +417,27 @@ append_comment_facts :: proc(
 			continue
 		}
 		line := query.text_of(ev)
-		lo := u64(len(src^))
-		append(src, '#') or_return
+		lo := u64(len(b.src))
+		append(&b.src, '#') or_return
 		if len(line) > 0 {
-			append(src, ' ') or_return
-			append(src, line) or_return
+			append(&b.src, ' ') or_return
+			append(&b.src, line) or_return
 			if is_markup || bytes.index_byte(transmute([]u8)line, '\n') >= 0 || bytes.index_byte(transmute([]u8)line, '\r') >= 0 {
-				append(src, ' ') or_return
+				append(&b.src, ' ') or_return
 			}
 		}
-		n := u64(len(src^)) - lo
-		when size_of(int) > size_of(u32) {
-			if n > u64(max(u32)) {
-				return runtime.Allocator_Error.Out_Of_Memory
-			}
+		n := u64(len(b.src)) - lo
+		if n > u64(max(u32)) {
+			return runtime.Allocator_Error.Out_Of_Memory
 		}
-		append(facts, tape.Fact{lo = lo, node = node, n = u32(n), spelling = tape.fact_spelling(1, 0), kind = kind}) or_return
-		present^ += {kind}
+		append(&b.facts, tape.Fact{lo = lo, node = node, n = u32(n), spelling = tape.fact_spelling(1, 0), kind = kind}) or_return
+		b.present += {kind}
 	}
 	return nil
 }
 
 @(private = "file")
-append_value_lead_comments :: proc(
-	h: ^query.Heap,
-	v: query.Value,
-	node: tape.Node_Index,
-	src: ^[dynamic]u8,
-	facts: ^[dynamic]tape.Fact,
-	present: ^tape.Facts,
-) -> ops_write.Error {
-	return append_comment_facts(h, v, node, .Comment, src, facts, present)
-}
-
-@(private = "file")
-vd_append_tag_number :: proc(
-	node: tape.Node_Index,
-	num: spell.Number,
-	src_len: u64,
-	facts: ^[dynamic]tape.Fact,
-	wide_tags: ^[dynamic]spell.Number,
-	present: ^tape.Facts,
-) -> runtime.Allocator_Error {
-	at, marks := tape.tag_number_marks(num)
-	if .Wide in marks {
-		at = u32(len(wide_tags^))
-		append(wide_tags, num) or_return
-	}
-	append(facts, tape.Fact{node = node, lo = src_len, kind = .Tag_Number, value_at = at, marks = marks}) or_return
-	present^ += {.Tag_Number}
-	return nil
-}
-
-@(private = "file")
-append_readonly_base_facts :: proc(
-	v: query.Value,
-	node: tape.Node_Index,
-	src: ^[dynamic]u8,
-	facts: ^[dynamic]tape.Fact,
-	present: ^tape.Facts,
-) -> runtime.Allocator_Error {
+append_readonly_base_facts :: proc(v: query.Value, node: tape.Node_Index, b: ^docbuf.Buffer) -> runtime.Allocator_Error {
 	base: ^tape.Document
 	bn := tape.NO_NODE
 	#partial switch v.kind {
@@ -594,17 +462,11 @@ append_readonly_base_facts :: proc(
 			continue
 		}
 		if bf.kind == .Namespace {
-			append(facts, tape.Fact{node = node, lo = u64(len(src^)), kind = .Namespace, spelling = bf.spelling}) or_return
-			present^ += {.Namespace}
+			append(&b.facts, tape.Fact{node = node, lo = u64(len(b.src)), kind = .Namespace, spelling = bf.spelling}) or_return
+			b.present += {.Namespace}
 			continue
 		}
-		raw := tape.span_bytes(base, bf.lo, bf.n)
-		lo := u64(len(src^))
-		if len(raw) > 0 {
-			append(src, ..raw) or_return
-		}
-		append(facts, tape.Fact{node = node, lo = lo, n = u32(len(raw)), kind = bf.kind, spelling = bf.spelling}) or_return
-		present^ += {bf.kind}
+		docbuf.append_fact(b, node, bf.kind, tape.span_bytes(base, bf.lo, bf.n), bf.spelling) or_return
 	}
 	return nil
 }
@@ -615,19 +477,16 @@ append_value_other_facts :: proc(
 	v: query.Value,
 	node: tape.Node_Index,
 	date_emitted: bool,
-	src: ^[dynamic]u8,
-	facts: ^[dynamic]tape.Fact,
-	wide_tags: ^[dynamic]spell.Number,
+	b: ^docbuf.Buffer,
 	num_buf: ^[dynamic]u8,
-	present: ^tape.Facts,
 ) -> ops_write.Error {
 	prev_tainted := h.tainted
 	defer if h.tainted && !prev_tainted {
 		h.tainted = prev_tainted
 	}
 
-	append_comment_facts(h, v, node, .Comment_Inline, src, facts, present) or_return
-	append_comment_facts(h, v, node, .Comment_Foot, src, facts, present) or_return
+	append_comment_facts(h, v, node, .Comment_Inline, b) or_return
+	append_comment_facts(h, v, node, .Comment_Foot, b) or_return
 
 	// Attributes (`.&attr` / `.@attrs`).
 	if av, ok, skip := vd_read_fact_opt(h, v, .Attribute, prev_tainted); skip {
@@ -662,18 +521,12 @@ append_value_other_facts :: proc(
 				if len(name) == 0 {
 					continue
 				}
-				if u64(len(name)) > u64(tape.ATTRIBUTE_NAME_MAX) {
-					return ops_write.Refused{node = node, why = .No_Spelling}
+				aok, aerr := docbuf.append_attribute(b, node, name, transmute([]u8)val)
+				if aerr != nil {
+					return aerr
 				}
-				lo := u64(len(src^))
-				append(src, name) or_return
-				append(src, `="`) or_return
-				append(src, val) or_return
-				append(src, '"') or_return
-				hi := u64(len(src^))
-				if af, aok := tape.attribute_fact(node, lo, u32(len(name)), hi); aok {
-					append(facts, af) or_return
-					present^ += {.Attribute}
+				if !aok {
+					return ops_write.Refused{node = node, why = .No_Spelling}
 				}
 			}
 		}
@@ -686,21 +539,17 @@ append_value_other_facts :: proc(
 		} else if ok {
 			defer query.release(h, tv)
 			if query.is_text(tv) {
-				s := query.text_of(tv)
-				lo := u64(len(src^))
-				append(src, s) or_return
-				append(facts, tape.Fact{lo = lo, node = node, n = u32(len(s)), spelling = tape.fact_spelling(0, 0), kind = .Tag}) or_return
-				present^ += {.Tag}
+				docbuf.append_fact(b, node, .Tag, transmute([]u8)query.text_of(tv), tape.fact_spelling(0, 0)) or_return
 			} else if query.type_of(tv) == .Number {
 				if tv.kind == .Int {
-					vd_append_tag_number(node, {bits = u64(tv.i), kind = .Int}, u64(len(src^)), facts, wide_tags, present) or_return
+					docbuf.append_tag_number(b, node, {bits = u64(tv.i), kind = .Int}) or_return
 				} else if tv.kind == .Double {
-					vd_append_tag_number(node, {bits = transmute(u64)tv.f, kind = .Float}, u64(len(src^)), facts, wide_tags, present) or_return
+					docbuf.append_tag_number(b, node, {bits = transmute(u64)tv.f, kind = .Float}) or_return
 				} else {
 					clear(num_buf)
 					if query.write_json(h, num_buf, tv) == .Ok {
 						if sn, snok := spell.number_strict(num_buf[:], 0, u64(len(num_buf))); snok {
-							vd_append_tag_number(node, sn, u64(len(src^)), facts, wide_tags, present) or_return
+							docbuf.append_tag_number(b, node, sn) or_return
 						}
 					} else {
 						query.clear_error(h)
@@ -717,8 +566,7 @@ append_value_other_facts :: proc(
 		defer query.release(h, sv)
 		if query.is_text(sv) {
 			if st := vd_style_name_kind(query.text_of(sv)); st != .None {
-				append(facts, tape.Fact{node = node, lo = u64(len(src^)), kind = .Style, value_at = u32(st)}) or_return
-				present^ += {.Style}
+				docbuf.append_style(b, node, st) or_return
 			}
 		}
 	}
@@ -730,17 +578,13 @@ append_value_other_facts :: proc(
 		} else if ok {
 			defer query.release(h, pv)
 			if query.is_text(pv) {
-				s := query.text_of(pv)
-				lo := u64(len(src^))
-				append(src, s) or_return
-				append(facts, tape.Fact{lo = lo, node = node, n = u32(len(s)), spelling = tape.fact_spelling(0, 0), kind = pk}) or_return
-				present^ += {pk}
+				docbuf.append_fact(b, node, pk, transmute([]u8)query.text_of(pv), tape.fact_spelling(0, 0)) or_return
 			}
 		}
 	}
 
 	// Read-only raw document facts (`.Doctype`, `.Instruction`, `.Instruction_Foot`, `.Directive`, `.Namespace`).
-	append_readonly_base_facts(v, node, src, facts, present) or_return
+	append_readonly_base_facts(v, node, b) or_return
 	return nil
 }
 

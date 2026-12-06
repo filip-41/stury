@@ -3,6 +3,7 @@ package jq_tests
 import "core:math"
 import "core:testing"
 import "stury:jq"
+import "stury:lib/query"
 import "stury:testkit"
 
 // The libm functions the engine computes itself: exact where the operation is,
@@ -122,18 +123,18 @@ LIBM_EDGES := [?]f64 {
 libm_shims_follow_the_host_libm :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	for x in LIBM_EDGES {
-		within_ulps(t, jq.libm_sin(x), math.sin(x), 2, "sin", {x, 0})
-		within_ulps(t, jq.libm_cos(x), math.cos(x), 2, "cos", {x, 0})
-		within_ulps(t, jq.libm_exp(x), math.exp(x), 1, "exp", {x, 0})
+		within_ulps(t, query.libm_sin(x), math.sin(x), 2, "sin", {x, 0})
+		within_ulps(t, query.libm_cos(x), math.cos(x), 2, "cos", {x, 0})
+		within_ulps(t, query.libm_exp(x), math.exp(x), 1, "exp", {x, 0})
 		for y in LIBM_EDGES {
-			within_ulps(t, jq.libm_pow(x, y), math.pow(x, y), 2, "pow", {x, y})
+			within_ulps(t, query.libm_pow(x, y), math.pow(x, y), 2, "pow", {x, y})
 		}
 	}
 	for k in 1 ..= 2000 {
 		x := f64(k) * math.PI
-		within_ulps(t, jq.libm_sin(x), math.sin(x), 2, "sin", {x, 0})
-		within_ulps(t, jq.libm_cos(-x), math.cos(-x), 2, "cos", {-x, 0})
-		within_ulps(t, jq.libm_sin(-x / 2), math.sin(-x / 2), 2, "sin", {-x / 2, 0})
+		within_ulps(t, query.libm_sin(x), math.sin(x), 2, "sin", {x, 0})
+		within_ulps(t, query.libm_cos(-x), math.cos(-x), 2, "cos", {-x, 0})
+		within_ulps(t, query.libm_sin(-x / 2), math.sin(-x / 2), 2, "sin", {-x / 2, 0})
 	}
 	// A fixed pseudo-random walk over the ranges of an argument, so a failure repeats.
 	state := u64(0x9e3779b97f4a7c15)
@@ -143,18 +144,18 @@ libm_shims_follow_the_host_libm :: proc(t: ^testing.T) {
 	}
 	for i in 0 ..< 20000 {
 		s := next(&state) * 2000 - 1000
-		within_ulps(t, jq.libm_sin(s), math.sin(s), 2, "sin", {s, 0})
+		within_ulps(t, query.libm_sin(s), math.sin(s), 2, "sin", {s, 0})
 		c := next(&state) * 1e6
-		within_ulps(t, jq.libm_cos(c), math.cos(c), 2, "cos", {c, 0})
+		within_ulps(t, query.libm_cos(c), math.cos(c), 2, "cos", {c, 0})
 		e := next(&state) * 1500 - 750
-		within_ulps(t, jq.libm_exp(e), math.exp(e), 1, "exp", {e, 0})
+		within_ulps(t, query.libm_exp(e), math.exp(e), 1, "exp", {e, 0})
 		x := math.exp((next(&state) - 0.5) * 100)
 		y := (next(&state) - 0.5) * (200 if i % 2 == 0 else 2e6)
 		if i % 5 == 0 {
 			y = math.trunc(y / 1e4)
 			x = -x
 		}
-		within_ulps(t, jq.libm_pow(x, y), math.pow(x, y), 2, "pow", {x, y})
+		within_ulps(t, query.libm_pow(x, y), math.pow(x, y), 2, "pow", {x, y})
 	}
 }
 
@@ -167,8 +168,8 @@ libm_pow_squares_exponents_up_to_two_to_the_53 :: proc(t: ^testing.T) {
 		y := math.ldexp(f64(1), e)
 		for k in 1 ..= 64 {
 			x := 1 + f64(k) * math.ldexp(f64(1), -e)
-			within_ulps(t, jq.libm_pow(x, y), math.pow(x, y), 2, "pow", {x, y})
-			within_ulps(t, jq.libm_pow(x, -(y + 3)), math.pow(x, -(y + 3)), 2, "pow", {x, -(y + 3)})
+			within_ulps(t, query.libm_pow(x, y), math.pow(x, y), 2, "pow", {x, y})
+			within_ulps(t, query.libm_pow(x, -(y + 3)), math.pow(x, -(y + 3)), 2, "pow", {x, -(y + 3)})
 		}
 	}
 }
@@ -176,19 +177,19 @@ libm_pow_squares_exponents_up_to_two_to_the_53 :: proc(t: ^testing.T) {
 @(test)
 libm_pow_is_exact_where_the_result_is :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	testing.expect_value(t, jq.libm_pow(2, 10), 1024)
-	testing.expect_value(t, jq.libm_pow(2, -3), 0.125)
-	testing.expect_value(t, jq.libm_pow(2, 100), 1.2676506002282294e30)
-	testing.expect_value(t, jq.libm_pow(10, 22), 1e22)
-	testing.expect_value(t, jq.libm_pow(10, -2), 0.01)
-	testing.expect_value(t, jq.libm_pow(3, 33), 5559060566555523)
-	testing.expect_value(t, jq.libm_pow(-3, 3), -27)
-	testing.expect_value(t, jq.libm_pow(-2, 1023), -8.98846567431158e+307)
-	testing.expect_value(t, jq.libm_pow(0.5, 1074), 5e-324)
-	testing.expect_value(t, jq.libm_pow(4, 0.5), 2)
-	testing.expect_value(t, jq.libm_pow(2, 1024), math.inf_f64(1))
-	testing.expect_value(t, jq.libm_pow(2, -1075), 0)
-	testing.expect(t, math.is_nan(jq.libm_pow(-8, 1.0 / 3)))
+	testing.expect_value(t, query.libm_pow(2, 10), 1024)
+	testing.expect_value(t, query.libm_pow(2, -3), 0.125)
+	testing.expect_value(t, query.libm_pow(2, 100), 1.2676506002282294e30)
+	testing.expect_value(t, query.libm_pow(10, 22), 1e22)
+	testing.expect_value(t, query.libm_pow(10, -2), 0.01)
+	testing.expect_value(t, query.libm_pow(3, 33), 5559060566555523)
+	testing.expect_value(t, query.libm_pow(-3, 3), -27)
+	testing.expect_value(t, query.libm_pow(-2, 1023), -8.98846567431158e+307)
+	testing.expect_value(t, query.libm_pow(0.5, 1074), 5e-324)
+	testing.expect_value(t, query.libm_pow(4, 0.5), 2)
+	testing.expect_value(t, query.libm_pow(2, 1024), math.inf_f64(1))
+	testing.expect_value(t, query.libm_pow(2, -1075), 0)
+	testing.expect(t, math.is_nan(query.libm_pow(-8, 1.0 / 3)))
 }
 
 // `log10` and `log2` are exact on exact powers of 10 and 2 (catching older `core:math` builds where `log10(1000)`

@@ -138,3 +138,47 @@ runs_go_100000_levels_deep_in_one_mib :: proc(t: ^testing.T) {
 		return ok && query.heap_live(&h) == 0
 	})
 }
+
+// Deep nested patterns, deep `if` type pipes, and deep field chains survive `static_paths` and
+// `embed_provider().output_prefix` on a 1 MiB stack without native recursion overflow.
+@(test)
+deep_static_paths_and_embed_prefix_in_one_mib :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	DEPTH :: 50_000
+	testkit.expect_reads_on_thread(t, 1 << 20, 3, nil, "static_or_prefix", proc(shape: int, _: []u8) -> bool {
+		b := strings.builder_make()
+		defer strings.builder_destroy(&b)
+		switch shape {
+		case 0:
+			strings.write_string(&b, ". as ")
+			for _ in 0 ..< DEPTH { strings.write_byte(&b, '[') }
+			strings.write_string(&b, "$x")
+			for _ in 0 ..< DEPTH { strings.write_byte(&b, ']') }
+			strings.write_string(&b, " | $x")
+		case 1:
+			strings.write_string(&b, "if (")
+			for _ in 0 ..< DEPTH { strings.write_string(&b, ". | ") }
+			strings.write_string(&b, `type) == "object" then .a else .b end`)
+		case 2:
+			for _ in 0 ..< DEPTH { strings.write_string(&b, ".a") }
+		}
+		src := strings.to_string(b)
+		if shape == 2 {
+			reg: query.Embed_Registry
+			reg.providers[.Jq] = jq.embed_provider()
+			prog, errs := jq.compile(src, {max_depth = 8 * DEPTH})
+			defer jq.destroy_program(prog)
+			if len(errs) > 0 { return false }
+			prov := jq.embed_provider()
+			steps, ok, perr := prov.output_prefix(prov.ctx, rawptr(prog), context.allocator)
+			delete(steps)
+			return perr == nil && ok && len(steps) == DEPTH
+		}
+		prog, errs := jq.compile(src, {max_depth = 8 * DEPTH})
+		defer jq.destroy_program(prog)
+		if len(errs) > 0 { return false }
+		paths, perr := jq.static_paths(prog, context.allocator)
+		defer query.destroy_demand_paths(paths, context.allocator)
+		return perr == nil
+	})
+}

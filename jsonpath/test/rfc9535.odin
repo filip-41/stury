@@ -2,6 +2,7 @@ package jsonpath_tests
 
 import "base:intrinsics"
 import "base:runtime"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import "stury:json"
@@ -685,5 +686,79 @@ review_regressions_big_nan_oom_and_iregexp_depth :: proc(t: ^testing.T) {
 			destroy_collected(&col)
 		}
 		testing.expect(t, saw_exceeded && saw_done)
+	}
+}
+
+@(test)
+review_regressions_compile_allocator_fast_descend_and_slices :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. `compile` must use ONLY its explicit `allocator` argument, never `context.allocator`
+	// (even for parser `Parse_Frame` dynamic arrays `segs`, `sels`, `args` on both valid and invalid queries).
+	{
+		explicit_alloc := context.allocator
+		context.allocator = mem.nil_allocator()
+		good_queries := [?]string{
+			`$.a.b[0, 1].c`,
+			`$.logs[?@.status >= 500 && (@.service == "payments" || search(@.msg, "refused|timeout"))].id`,
+			`$[?length(@.name) > 20 && count(@.tags[*]) == 6].id`,
+			`$..['a\'b']`,
+		}
+		for q in good_queries {
+			prog, err := jsonpath.compile(q, {}, explicit_alloc)
+			testing.expect_value(t, err.kind, jsonpath.Error_Kind.None)
+			jsonpath.destroy_program(prog)
+		}
+		bad_queries := [?]string{
+			`$[?length(@.a, @.b) == 1]`,
+			`$[0, 1, ]`,
+			`$[?unknown(@.a)]`,
+		}
+		for q in bad_queries {
+			prog, err := jsonpath.compile(q, {}, explicit_alloc)
+			testing.expect(t, err.kind != .None)
+			testing.expect_value(t, prog, (^jsonpath.Program)(nil))
+		}
+		context.allocator = explicit_alloc
+	}
+
+	// 2. Fast preorder descendant scan edge cases: duplicate keys, escaped keys, empty key, >16B key,
+	// >8-key wide objects, nested self-matching containers, and static suffix.
+	{
+		// Duplicate keys in small object (`{"c":1,"c":2}` and duplicate container key `{"sub":...,"sub":...}`).
+		dup_doc := `{"c":1,"c":2,"sub":{"c":10},"sub":{"c":20}}`
+		expect_vals(t, `$..c`, dup_doc, {"2", "20"})
+		expect_vals_and_paths(t, `$..c`, dup_doc, {"2", "20"}, {`$['c']`, `$['sub']['c']`})
+
+		// Escaped key, empty key, long (>16B) key, and wide (>8 keys) object.
+		edge_doc := `{"a\nb":1,"":10,"very_long_member_name_past_16_bytes":100,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":{"a\nb":2,"":20,"very_long_member_name_past_16_bytes":200}}`
+		expect_vals(t, `$..["a\nb"]`, edge_doc, {"1", "2"})
+		expect_vals(t, `$..[""]`, edge_doc, {"10", "20"})
+		expect_vals(t, `$..very_long_member_name_past_16_bytes`, edge_doc, {"100", "200"})
+
+		// Preorder self-matching nested containers + static suffix.
+		nest_doc := `{"c":{"c":{"d":1},"d":2},"x":[{"b":{"c":{"d":3}}}]}`
+		expect_vals(t, `$..c`, nest_doc, {`{"c":{"d":1},"d":2}`, `{"d":1}`, `{"d":3}`})
+		expect_vals(t, `$..c.d`, nest_doc, {"2", "1", "3"})
+		expect_vals(t, `$.x..c.d`, nest_doc, {"3"})
+	}
+
+	// 3. Fast slice chain with static prefix/suffix and normalized paths (forward, reverse, step=0, negative bounds).
+	{
+		sdoc := `{"items":[{"id":0},{"id":1},{"id":2},{"id":3},{"id":4},{"id":5}]}`
+		expect_vals_and_paths(t, `$.items[1:5:2].id`, sdoc, {"1", "3"}, {`$['items'][1]['id']`, `$['items'][3]['id']`})
+		expect_vals_and_paths(t, `$.items[4:0:-2].id`, sdoc, {"4", "2"}, {`$['items'][4]['id']`, `$['items'][2]['id']`})
+		expect_vals_and_paths(t, `$.items[-3:-1].id`, sdoc, {"3", "4"}, {`$['items'][3]['id']`, `$['items'][4]['id']`})
+		expect_vals_and_paths(t, `$.items[::0].id`, sdoc, {}, {})
+	}
+
+	// 4. Fast normalized path formatting with escaped suffix, indexed suffix, and >128B suffix fallback.
+	{
+		pdoc := `{"items":[{"a'b":1,"arr":[10,20]}]}`
+		expect_vals_and_paths(t, `$.items[*]["a'b"]`, pdoc, {"1"}, {`$['items'][0]['a\'b']`})
+		expect_vals_and_paths(t, `$.items[*].arr[1]`, pdoc, {"20"}, {`$['items'][0]['arr'][1]`})
+		LONG_K :: "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+		ldoc := `{"items":[{"` + LONG_K + `":7}]}`
+		expect_vals_and_paths(t, `$.items[*]['` + LONG_K + `']`, ldoc, {"7"}, {`$['items'][0]['` + LONG_K + `']`})
 	}
 }

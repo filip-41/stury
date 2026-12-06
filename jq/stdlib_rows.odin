@@ -4,7 +4,7 @@ import "stury:lib/query"
 
 // Reshaping arrays of records: fill_forward, melt (wide -> long), and pivot (long -> wide).
 
-@(require_results)
+@(private, require_results)
 fill_forward :: proc(h: ^query.Heap, v: query.Value) -> (res: query.Value, status: query.Status) {
 	if query.type_of(v) != .Array {
 		return query.NULL, query.fail(h, .Types, .Iterate, v)
@@ -50,7 +50,7 @@ fill_one :: proc(h: ^query.Heap, x: query.Value, last, seen: ^query.Value) -> (r
 	return row, .Ok
 }
 
-@(require_results)
+@(private, require_results)
 melt :: proc(h: ^query.Heap, v, ids, var, val: query.Value) -> (res: query.Value, status: query.Status) {
 	xs := reshaped(h, v, ids, var, val) or_return
 	defer query.release(h, xs)

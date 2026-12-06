@@ -118,3 +118,93 @@ div_values :: proc(h: ^query.Heap, a, b: query.Value) -> (res: query.Value, stat
 	}
 	return query.NULL, query.fail(h, .Types, .Divide, a, b)
 }
+
+@(private)
+raise :: proc(h: ^query.Heap, x: query.Value) -> query.Status {
+	return query.fail(h, .Raised, .None, x)
+}
+
+@(private)
+raise_taken :: proc(h: ^query.Heap, x: query.Value) -> query.Status {
+	s := raise(h, x)
+	query.release(h, x)
+	return s
+}
+
+@(private)
+negate :: proc(h: ^query.Heap, x: query.Value) -> (res: query.Value, status: query.Status) {
+	if query.type_of(x) != .Number {
+		return query.NULL, query.fail(h, .Types, .Negate, x)
+	}
+	return query.num_neg(h, x)
+}
+
+// Puts key `k` and value `v`, both taken, into object `o`: jq refuses a key that is no string.
+@(private)
+put_entry :: proc(h: ^query.Heap, o: ^query.Value, k, v: query.Value) -> query.Status {
+	if query.type_of(k) != .String {
+		s := query.fail(h, .Types, .Index, o^, k, "object key")
+		query.release(h, k)
+		query.release(h, v)
+		return s
+	}
+	return query.object_put(h, o, k, v)
+}
+
+// `a op b`, `a` taken, and changed in place for `+` when nothing else holds it.
+@(private)
+binary_owned :: proc(h: ^query.Heap, op: Op, a, b: query.Value) -> (res: query.Value, status: query.Status) {
+	if op == .Add && query.unique(a) {
+		#partial switch a.kind {
+		case .String:
+			if query.is_text(b) {
+				acc := a
+				if s := query.text_append(h, &acc, query.text_of(b)); s != .Ok {
+					query.release(h, acc)
+					return query.NULL, s
+				}
+				return acc, .Ok
+			}
+		case .Array:
+			if query.type_of(b) == .Array {
+				return append_all(h, a, b)
+			}
+		case .Object:
+			if query.type_of(b) == .Object {
+				acc := a
+				if s := query.object_merge_into(h, &acc, b); s != .Ok {
+					query.release(h, acc)
+					return query.NULL, s
+				}
+				return acc, .Ok
+			}
+		}
+	}
+	defer query.release(h, a)
+	return binary_value(h, op, a, b)
+}
+
+// Array `a`, taken and held once, with the elements of array `b` after its own.
+@(private)
+append_all :: proc(h: ^query.Heap, a, b: query.Value) -> (res: query.Value, status: query.Status) {
+	acc := a
+	defer if status != .Ok {
+		query.release(h, acc)
+	}
+	query.own_array(h, &acc, query.length_of(h, b)) or_return
+	if b.kind == .Array {
+		for x in query.items_of(b) {
+			query.append_owned(h, &acc, query.retain(x)) or_return
+		}
+		return acc, .Ok
+	}
+	c := query.cursor_open(h, b) or_return
+	defer query.cursor_close(&c)
+	for {
+		_, x, more := query.cursor_next(h, &c) or_return
+		if !more {
+			return acc, .Ok
+		}
+		query.append_owned(h, &acc, x) or_return
+	}
+}

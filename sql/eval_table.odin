@@ -1,0 +1,584 @@
+package sql
+
+import "base:runtime"
+import "stury:lib/query"
+
+// Materialized table collection (CTEs, aux tables, subqueries, UNNEST, table embeds)
+// and deferred / RIGHT+FULL join statement execution.
+
+@(private)
+Cte_Table :: struct {
+	rows: [dynamic]query.Value,
+}
+
+@(private = "file")
+lookup_aux_value :: proc(run: ^Run, name: string) -> (query.Value, bool) {
+	for a in run.aux {
+		if a.name == name {
+			return a.value, true
+		}
+	}
+	// Prefer explicit `--with` / URI aux entries (`pv.is_aux`) over lexical `$var` / arg-2 bindings.
+	for pv in run.opts.params {
+		if pv.is_aux && pv.name == name {
+			return pv.value, true
+		}
+	}
+	for pv in run.opts.params {
+		if !pv.is_aux && pv.name == name {
+			return pv.value, true
+		}
+	}
+	return query.ABSENT, false
+}
+
+@(private)
+run_table_embed_on_value :: proc(run: ^Run, tbl: Table_Ref, base: query.Value, out: ^[dynamic]query.Value) -> Run_End {
+	h := run.h
+	src_in := query.retain(base)
+	if tbl.embed_src != nil && len(tbl.embed_src.path) > 0 {
+		next, ok_p, ok_e := eval_path_on_row(&run.ec, base, tbl.embed_src.path)
+		query.release(h, src_in)
+		if !ok_e { return run.ec.end }
+		if !ok_p || is_sql_null(next) { query.release(h, next); return .Done }
+		src_in = next
+	}
+	defer query.release(h, src_in)
+	rcap := Row_Capture{
+		h           = h,
+		dst         = out,
+		col_aliases = tbl.col_aliases if len(tbl.col_aliases) == 1 else nil,
+		wrap_single = len(tbl.col_aliases) == 1,
+	}
+	eend := run_embed_program(&run.ec, tbl.embed_idx, src_in, max_outputs = 0, emit = row_capture_emit, emit_data = &rcap)
+	if h.tainted || rcap.tainted {
+		return .Tainted
+	}
+	if rcap.oom {
+		run.err_msg = "memory budget exceeded"
+		return .Exceeded
+	}
+	if eend != .Done && eend != .Stopped {
+		return eend
+	}
+	return .Done
+}
+
+@(private)
+collect_table_rows :: proc(
+	run: ^Run,
+	tbl: Table_Ref,
+	ctes: []Cte_Table,
+	out: ^[dynamic]query.Value,
+) -> Run_End {
+	h := run.h
+	switch tbl.source {
+	case .Cte:
+		if tbl.cte_idx >= 0 && tbl.cte_idx < len(ctes) {
+			for r in ctes[tbl.cte_idx].rows {
+				if !tick_step(&run.ec) {
+					return run.ec.end
+				}
+				if _, aerr := append(out, query.retain(r)); aerr != nil {
+					run.err_msg = "memory budget exceeded"
+					return .Exceeded
+				}
+			}
+		}
+		return .Done
+
+	case .Main:
+		for mr in run.main_rows {
+			if !tick_step(&run.ec) {
+				return run.ec.end
+			}
+			target := query.retain(mr)
+			if len(tbl.path) > 0 {
+				next, ok_p, ok_e := eval_path_on_row(&run.ec, mr, tbl.path)
+				query.release(h, target)
+				if !ok_e {
+					return run.ec.end
+				}
+				if !ok_p || is_sql_null(next) {
+					query.release(h, next)
+					continue
+				}
+				target = next
+			}
+			unwrap_arr := (!run.main_is_framed || len(tbl.path) > 0) && query.type_of(target) == .Array
+			if unwrap_arr {
+				cur, cst := query.cursor_open(h, target)
+				if h.tainted || cst != .Ok {
+					query.cursor_close(&cur)
+					query.release(h, target)
+					return .Tainted if h.tainted else map_heap_end(h)
+				}
+				for {
+					if !tick_step(&run.ec) {
+						query.cursor_close(&cur)
+						query.release(h, target)
+						return run.ec.end
+					}
+					k, elem, more, nst := query.cursor_next(h, &cur)
+					query.release(h, k)
+					if h.tainted || nst != .Ok {
+						query.release(h, elem)
+						query.cursor_close(&cur)
+						query.release(h, target)
+						return .Tainted if h.tainted else map_heap_end(h)
+					}
+					if !more {
+						break
+					}
+					if _, aerr := append(out, elem); aerr != nil {
+						query.release(h, elem)
+						query.cursor_close(&cur)
+						query.release(h, target)
+						run.err_msg = "memory budget exceeded"
+						return .Exceeded
+					}
+				}
+				query.cursor_close(&cur)
+				query.release(h, target)
+			} else if target.kind != .Absent {
+				if _, aerr := append(out, target); aerr != nil {
+					query.release(h, target)
+					run.err_msg = "memory budget exceeded"
+					return .Exceeded
+				}
+			} else {
+				query.release(h, target)
+			}
+		}
+		return .Done
+
+	case .Subquery:
+		rcap := Row_Capture{h = h, dst = out, col_aliases = tbl.col_aliases}
+		sub_outer := run.ec.outer_rows if tbl.is_lateral else nil
+		cend := exec_materialized_stmt(run, tbl.subquery, ctes, sub_outer, row_capture_emit, &rcap)
+		if h.tainted || rcap.tainted {
+			return .Tainted
+		}
+		if rcap.oom {
+			run.err_msg = "memory budget exceeded"
+			return .Exceeded
+		}
+		if cend != .Done && cend != .Stopped {
+			return cend
+		}
+		return .Done
+
+	case .Unnest:
+		// Standalone `FROM UNNEST(...)` inside a LATERAL subquery evaluates against `outer_rows`;
+		// inside a top-level CTE/subquery, evaluates against buffered `main_rows` using a local 1-slot slice
+		// so outer `run.row_scratch` is never clobbered.
+		prev_rows := run.ec.rows
+		prev_aggs := run.ec.agg_vals
+		prev_sel := run.ec.select_vals
+		run.ec.agg_vals = nil
+		run.ec.select_vals = nil
+		defer {
+			run.ec.rows = prev_rows
+			run.ec.agg_vals = prev_aggs
+			run.ec.select_vals = prev_sel
+		}
+		if len(run.ec.outer_rows) > 0 {
+			run.ec.rows = nil
+			return eval_unnest_rows(&run.ec, tbl, out)
+		}
+		for mr in run.main_rows {
+			if !tick_step(&run.ec) {
+				return run.ec.end
+			}
+			if !run.main_is_framed && query.type_of(mr) == .Array && expr_refs_local_path(tbl.unnest_expr, run.ec.max_depth) {
+				cur, cst := query.cursor_open(h, mr)
+				if h.tainted || cst != .Ok {
+					query.cursor_close(&cur)
+					return .Tainted if h.tainted else map_heap_end(h)
+				}
+				for {
+					if !tick_step(&run.ec) {
+						query.cursor_close(&cur)
+						return run.ec.end
+					}
+					k, elem, more, nst := query.cursor_next(h, &cur)
+					query.release(h, k)
+					if h.tainted || nst != .Ok {
+						query.release(h, elem)
+						query.cursor_close(&cur)
+						return .Tainted if h.tainted else map_heap_end(h)
+					}
+					if !more {
+						break
+					}
+					local_row := [1]query.Value{elem}
+					run.ec.rows = local_row[:]
+					uend := eval_unnest_rows(&run.ec, tbl, out)
+					query.release(h, elem)
+					if uend != .Done {
+						query.cursor_close(&cur)
+						return uend
+					}
+				}
+				query.cursor_close(&cur)
+			} else {
+				local_row := [1]query.Value{mr}
+				run.ec.rows = local_row[:]
+				if uend := eval_unnest_rows(&run.ec, tbl, out); uend != .Done {
+					return uend
+				}
+			}
+		}
+		return .Done
+
+	case .Embed:
+		if tbl.embed_src == nil || tbl.embed_src.source == .Main {
+			for mr in run.main_rows {
+				if !tick_step(&run.ec) {
+					return run.ec.end
+				}
+				if rend := run_table_embed_on_value(run, tbl, mr, out); rend != .Done {
+					return rend
+				}
+			}
+			return .Done
+		}
+		if tbl.embed_src.source == .Aux {
+			av, found := lookup_aux_value(run, tbl.embed_src.name)
+			if !found {
+				if tbl.embed_src.is_uri {
+					run.err_msg = "unbound external source URI in FROM/JOIN"
+					return .Failed
+				}
+				return .Done
+			}
+			return run_table_embed_on_value(run, tbl, av, out)
+		}
+		if tbl.embed_src.source == .Cte && tbl.embed_src.cte_idx >= 0 && tbl.embed_src.cte_idx < len(ctes) {
+			arr, ast := query.make_array(h, len(ctes[tbl.embed_src.cte_idx].rows))
+			if ast != .Ok { return map_heap_end(h) }
+			for cr in ctes[tbl.embed_src.cte_idx].rows {
+				if !tick_step(&run.ec) {
+					query.release(h, arr)
+					return run.ec.end
+				}
+				if query.append_owned(h, &arr, query.retain(cr)) != .Ok {
+					query.release(h, arr)
+					return map_heap_end(h)
+				}
+			}
+			defer query.release(h, arr)
+			return run_table_embed_on_value(run, tbl, arr, out)
+		}
+		return .Done
+
+	case .Aux:
+		val, found := lookup_aux_value(run, tbl.name)
+		if !found {
+			if tbl.is_uri {
+				run.err_msg = "unbound external source URI in FROM/JOIN"
+				return .Failed
+			}
+			return .Done
+		}
+		if is_sql_null(val) {
+			return .Done
+		}
+		target := query.retain(val)
+		if len(tbl.path) > 0 {
+			next, ok_p, ok_e := eval_path_on_row(&run.ec, val, tbl.path)
+			query.release(h, target)
+			if !ok_e {
+				return run.ec.end
+			}
+			if !ok_p || is_sql_null(next) {
+				query.release(h, next)
+				return .Done
+			}
+			target = next
+		}
+		defer query.release(h, target)
+		if query.type_of(target) == .Array {
+			cur, cst := query.cursor_open(h, target)
+			if h.tainted || cst != .Ok {
+				query.cursor_close(&cur)
+				return .Tainted if h.tainted else map_heap_end(h)
+			}
+			defer query.cursor_close(&cur)
+			for {
+				if !tick_step(&run.ec) {
+					return run.ec.end
+				}
+				k, elem, more, nst := query.cursor_next(h, &cur)
+				query.release(h, k)
+				if h.tainted || nst != .Ok {
+					query.release(h, elem)
+					return .Tainted if h.tainted else map_heap_end(h)
+				}
+				if !more {
+					break
+				}
+				if _, aerr := append(out, elem); aerr != nil {
+					query.release(h, elem)
+					run.err_msg = "memory budget exceeded"
+					return .Exceeded
+				}
+			}
+		} else if !is_sql_null(target) {
+			if _, aerr := append(out, query.retain(target)); aerr != nil {
+				run.err_msg = "memory budget exceeded"
+				return .Exceeded
+			}
+		}
+		return .Done
+	}
+	return .Done
+}
+
+// ---- Deferred CTE / FROM-aux / Self-Join Execution ----
+
+@(private)
+exec_deferred_query :: proc(run: ^Run, emit: Emit_Proc, data: rawptr) -> Run_End {
+	h := run.h
+	alloc := query.heap_allocator(h)
+	s := run.prog.stmt
+
+	ctes, cerr := make([]Cte_Table, len(s.ctes), alloc)
+	if cerr != nil {
+		run.err_msg = "memory budget exceeded"
+		return .Exceeded
+	}
+	defer {
+		for &ct in ctes {
+			for r in ct.rows { query.release(h, r) }
+			delete(ct.rows)
+		}
+		delete(ctes, alloc)
+	}
+
+	for cte, ci in s.ctes {
+		ctes[ci].rows.allocator = alloc
+		rcap := Row_Capture{h = h, dst = &ctes[ci].rows}
+		cend := exec_materialized_stmt(run, cte.query, ctes[:ci], nil, row_capture_emit, &rcap)
+		if h.tainted || rcap.tainted {
+			return .Tainted
+		}
+		if rcap.oom {
+			run.err_msg = "memory budget exceeded"
+			return .Exceeded
+		}
+		if cend != .Done && cend != .Stopped {
+			return cend
+		}
+	}
+
+	return exec_materialized_stmt(run, s, ctes, nil, emit, data)
+}
+
+@(private)
+exec_materialized_stmt :: proc(
+	run: ^Run,
+	s: ^Select_Stmt,
+	ctes: []Cte_Table,
+	outer_rows: []query.Value,
+	emit: Emit_Proc,
+	data: rawptr,
+) -> Run_End {
+	h := run.h
+	alloc := query.heap_allocator(h)
+
+	prev_outer := run.ec.outer_rows
+	run.ec.outer_rows = outer_rows
+	defer run.ec.outer_rows = prev_outer
+
+	// Support CTEs local to a derived subquery, extending outer `ctes` (matching `resolve.odin`).
+	local_ctes := ctes
+	owned_ctes: []Cte_Table
+	combined_ctes: []Cte_Table
+	defer {
+		if len(owned_ctes) > 0 {
+			for &ct in owned_ctes {
+				for r in ct.rows { query.release(h, r) }
+				delete(ct.rows)
+			}
+			delete(owned_ctes, alloc)
+		}
+		delete(combined_ctes, alloc)
+	}
+	if len(s.ctes) > 0 && s != run.prog.stmt {
+		oc, cerr := make([]Cte_Table, len(s.ctes), alloc)
+		if cerr != nil {
+			run.err_msg = "memory budget exceeded"
+			return .Exceeded
+		}
+		owned_ctes = oc
+		comb, ccerr := make([]Cte_Table, len(ctes) + len(s.ctes), alloc)
+		if ccerr != nil {
+			run.err_msg = "memory budget exceeded"
+			return .Exceeded
+		}
+		combined_ctes = comb
+		copy(combined_ctes[:len(ctes)], ctes)
+		for cte, ci in s.ctes {
+			owned_ctes[ci].rows.allocator = alloc
+			rcap := Row_Capture{h = h, dst = &owned_ctes[ci].rows}
+			cend := exec_materialized_stmt(run, cte.query, combined_ctes[:len(ctes) + ci], nil, row_capture_emit, &rcap)
+			if h.tainted || rcap.tainted {
+				return .Tainted
+			}
+			if rcap.oom {
+				run.err_msg = "memory budget exceeded"
+				return .Exceeded
+			}
+			if cend != .Done && cend != .Stopped {
+				return cend
+			}
+			combined_ctes[len(ctes) + ci] = owned_ctes[ci]
+		}
+		local_ctes = combined_ctes
+	}
+
+	left_rows, lerr := make([dynamic]query.Value, 0, 32, alloc)
+	if lerr != nil {
+		run.err_msg = "memory budget exceeded"
+		return .Exceeded
+	}
+	defer {
+		for r in left_rows { query.release(h, r) }
+		delete(left_rows)
+	}
+	if !s.has_from {
+		if _, aerr := append(&left_rows, query.NULL); aerr != nil {
+			run.err_msg = "memory budget exceeded"
+			return .Exceeded
+		}
+	} else {
+		cend := collect_table_rows(run, s.from, local_ctes, &left_rows)
+		if cend != .Done {
+			return cend
+		}
+	}
+
+	pjoins: []Prepared_Join
+	if jend := prepare_stmt_joins(run, s, local_ctes, nil, &pjoins); jend != .Done {
+		return jend
+	}
+	defer destroy_prepared_joins(h, pjoins)
+
+	sub_uses_groups := s.has_aggregates || len(s.group_by) > 0 || s.having != nil
+	sub := Run{
+		prog           = run.prog,
+		h              = h,
+		opts           = run.opts,
+		aux            = run.aux,
+		main_rows      = run.main_rows, // borrowed read-only view for nested `.Main` / LATERAL subqueries
+		main_is_framed = run.main_is_framed,
+		use_groups     = sub_uses_groups,
+		stream_limit   = !sub_uses_groups && !s.is_distinct && len(s.order_by) == 0 && (s.has_limit || s.has_offset),
+	}
+	if s != run.prog.stmt {
+		sub.opts.max_outputs = 0
+	}
+	sub.ec = run.ec
+	sub.ec.outer_rows = outer_rows
+	sub.out_rows.allocator = alloc
+	configure_topk(&sub, s)
+	defer {
+		run.ec = sub.ec
+		run.ec.outer_rows = prev_outer
+		if sub.err_msg != "" { run.err_msg = sub.err_msg }
+		group_table_destroy(&sub.groups)
+		value_set_destroy(&sub.distinct_set)
+		for &orow in sub.out_rows {
+			query.release(h, orow.val)
+			for k in orow.keys { query.release(h, k) }
+			delete(orow.keys, alloc)
+		}
+		delete(sub.out_rows)
+		delete(sub.row_scratch, alloc)
+		delete(sub.select_scratch, alloc)
+		delete(sub.agg_scratch, alloc)
+	}
+
+	if sub.use_groups {
+		group_table_init(&sub.groups, h)
+	}
+	rb, e1 := make([]query.Value, max(s.table_count, 1), alloc)
+	sb, e2 := make([]query.Value, len(s.items), alloc)
+	ab: []query.Value
+	e3: runtime.Allocator_Error
+	if len(s.aggregates) > 0 {
+		ab, e3 = make([]query.Value, len(s.aggregates), alloc)
+	}
+	sub.row_scratch, sub.select_scratch, sub.agg_scratch = rb, sb, ab
+	if e1 != nil || e2 != nil || e3 != nil {
+		run.err_msg = "memory budget exceeded"
+		return .Exceeded
+	}
+
+	need_buf := !sub.use_groups && !sub.stream_limit && (s.is_distinct || len(s.order_by) > 0)
+	// Phase 1: expand every left row through all joins (recording `right_matched` for RIGHT/FULL joins).
+	for row in left_rows {
+		if !tick_step(&sub.ec) {
+			return sub.ec.end
+		}
+		sub.row_scratch[0] = row
+		end: Run_End
+		if len(s.joins) == 0 {
+			end = process_joined_tuple(&sub, s, sub.row_scratch[:1], need_buf, emit, data)
+		} else if s.pre_where != nil {
+			sub.ec.rows = sub.row_scratch[:1]
+			sub.ec.agg_vals = nil
+			sub.ec.select_vals = nil
+			tb, pok := eval_predicate(&sub.ec, s.pre_where)
+			if !pok {
+				return sub.ec.end
+			}
+			if tb == .True {
+				end = expand_joins(&sub, s, local_ctes, pjoins, 0, sub.row_scratch[:s.table_count], need_buf, emit, data)
+			}
+		} else {
+			end = expand_joins(&sub, s, local_ctes, pjoins, 0, sub.row_scratch[:s.table_count], need_buf, emit, data)
+		}
+		if end != .Done {
+			if end == .Stopped && sub.limit_reached {
+				return .Done
+			}
+			return end
+		}
+	}
+
+	// Phase 2: emit unmatched right rows for any `RIGHT [OUTER]` or `FULL [OUTER]` join.
+	for j, ji in s.joins {
+		if j.kind != .Right && j.kind != .Full {
+			continue
+		}
+		pj := &pjoins[ji]
+		for k in 0 ..= ji {
+			sub.row_scratch[k] = query.NULL
+		}
+		for r, ri in pj.rows {
+			if !tick_step(&sub.ec) {
+				return sub.ec.end
+			}
+			if ri < len(pj.right_matched) && pj.right_matched[ri] {
+				continue
+			}
+			sub.row_scratch[ji + 1] = r
+			if end := expand_joins(&sub, s, local_ctes, pjoins, ji + 1, sub.row_scratch[:s.table_count], need_buf, emit, data); end != .Done {
+				if end == .Stopped && sub.limit_reached {
+					return .Done
+				}
+				return end
+			}
+		}
+	}
+
+	if sub.use_groups {
+		return finalize_groups_and_emit(&sub, s, &sub.groups, emit, data)
+	}
+	if need_buf {
+		return finalize_output_rows(&sub, s, &sub.out_rows, emit, data)
+	}
+	return .Done
+}

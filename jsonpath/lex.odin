@@ -174,11 +174,48 @@ parse_member_shorthand :: proc(p: ^Parser) -> (name: string, ok: bool) {
 parse_string_literal :: proc(p: ^Parser) -> (out: string, ok: bool) {
 	start, quote, n := p.i, p.src[p.i], len(p.src)
 	p.i += 1
-	buf, berr := make([dynamic]u8, 0, 32, p.scratch)
+	// Fast path for unescaped string literals (avoids scratch buffer allocation).
+	body_start := p.i
+	has_escape := false
+	for p.i < n {
+		c := p.src[p.i]
+		if c == quote {
+			body := p.src[body_start:p.i]
+			p.i += 1
+			cloned, cerr := strings.clone(body, p.arena)
+			if cerr != nil {
+				return "", fail(p, .Memory, start, "out of memory cloning string literal")
+			}
+			return cloned, true
+		}
+		if c < 0x20 {
+			return "", fail(p, .Syntax, p.i, "unescaped control character in string literal")
+		}
+		if c == '\\' {
+			has_escape = true
+			break
+		}
+		if c < 0x80 {
+			p.i += 1
+		} else {
+			r, w := decode_strict_utf8(p.src[p.i:])
+			if w == 0 || !is_scalar_value(r) {
+				return "", fail(p, .Syntax, p.i, "invalid UTF-8 in string literal")
+			}
+			p.i += w
+		}
+	}
+	if !has_escape {
+		return "", fail(p, .Syntax, start, "unterminated string literal")
+	}
+
+	prefix := p.src[body_start:p.i]
+	buf, berr := make([dynamic]u8, len(prefix), max(len(prefix) + 32, 32), p.scratch)
 	if berr != nil {
 		return "", fail(p, .Memory, start, "out of memory allocating string literal buffer")
 	}
 	defer delete(buf)
+	copy(buf[:], prefix)
 
 	for p.i < n {
 		c := p.src[p.i]

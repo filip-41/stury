@@ -243,23 +243,46 @@ walk_node :: proc(c: ^Static_Collector, n: ^Node, cur: Path_State, env: ^Static_
 @(private = "file")
 bind_pattern :: proc(c: ^Static_Collector, pat: ^Pattern, val: Path_State, slots: []Path_State, env: ^Static_Frame) {
 	if pat == nil || c.err != nil { return }
-	switch pat.kind {
-	case .Var:
-		if int(pat.slot) < len(slots) { slots[pat.slot] = val }
-	case .Array:
-		for elem, i in pat.elems {
-			bind_pattern(c, elem, extend_state(c, val, tape.Index(i)), slots, env)
-		}
-	case .Object:
-		for m in pat.members {
-			ms: Path_State
-			if m.key != nil && m.key.kind == .Literal && m.key.value.kind == .String {
-				ms = extend_state(c, val, tape.Name(query.text_of(m.key.value)))
-			} else if m.key != nil {
-				_ = walk_node(c, m.key, val, env)
+	Work :: struct { pat: ^Pattern, val: Path_State }
+	stack, serr := make([dynamic]Work, 0, 8, c.scratch)
+	if serr != nil { c.err = serr; return }
+	if _, err := append(&stack, Work{pat, val}); err != nil { c.err = err; return }
+	for len(stack) > 0 && c.err == nil {
+		w := pop(&stack)
+		p := w.pat
+		if p == nil { continue }
+		switch p.kind {
+		case .Var:
+			if int(p.slot) < len(slots) { slots[p.slot] = w.val }
+		case .Array:
+			// Push in reverse so elements are processed left-to-right.
+			n := len(p.elems)
+			if n == 0 { continue }
+			base := len(stack)
+			if rerr := resize(&stack, base + n); rerr != nil { c.err = rerr; return }
+			for elem, i in p.elems {
+				stack[base + n - 1 - i] = {elem, extend_state(c, w.val, tape.Index(i))}
 			}
-			if m.var != "" && int(m.slot) < len(slots) { slots[m.slot] = ms }
-			bind_pattern(c, m.pattern, ms, slots, env)
+		case .Object:
+			n := len(p.members)
+			if n == 0 { continue }
+			states, merr := make([]Path_State, n, c.scratch)
+			if merr != nil { c.err = merr; return }
+			for m, i in p.members {
+				ms: Path_State
+				if m.key != nil && m.key.kind == .Literal && m.key.value.kind == .String {
+					ms = extend_state(c, w.val, tape.Name(query.text_of(m.key.value)))
+				} else if m.key != nil {
+					_ = walk_node(c, m.key, w.val, env)
+				}
+				if m.var != "" && int(m.slot) < len(slots) { slots[m.slot] = ms }
+				states[i] = ms
+			}
+			for i := n - 1; i >= 0; i -= 1 {
+				if p.members[i].pattern != nil {
+					if _, err := append(&stack, Work{p.members[i].pattern, states[i]}); err != nil { c.err = err; return }
+				}
+			}
 		}
 	}
 }
@@ -386,14 +409,11 @@ walk_path_expr :: proc(c: ^Static_Collector, n: ^Node, cur: Path_State, env: ^St
 
 @(private = "file")
 is_type_call :: proc "contextless" (n: ^Node) -> bool {
-	if n == nil { return false }
-	if n.kind == .Call && n.ref.kind == .None && n.builtin != nil && n.builtin.name == "type" && len(n.args) == 0 {
-		return true
+	cur := n
+	for cur != nil && cur.kind == .Pipe {
+		cur = cur.b
 	}
-	if n.kind == .Pipe {
-		return is_type_call(n.b)
-	}
-	return false
+	return cur != nil && cur.kind == .Call && cur.ref.kind == .None && cur.builtin != nil && cur.builtin.name == "type" && len(cur.args) == 0
 }
 
 // Reports whether a condition narrows the value's runtime type or checks key presence (`type == "..."`,

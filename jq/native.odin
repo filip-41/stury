@@ -99,41 +99,9 @@ native :: proc(m: ^Machine, n: ^Node, input: query.Value, env: ^Env) -> (res: qu
 		}
 		return step_got(apply_step(m, n, t, query.ABSENT, query.ABSENT, query.ABSENT))
 	case .Index:
-		key, kg := native(m, n.b, query.retain(input), env)
-		if kg != .Value {
-			query.release(h, input)
-			return key, kg
-		}
-		defer query.release(h, key)
-		t, tg := native(m, n.a, input, env)
-		if tg != .Value {
-			return t, tg
-		}
-		defer query.release(h, t)
-		return step_got(apply_step(m, n, t, key, query.ABSENT, query.ABSENT))
+		return native_index(m, n, input, env)
 	case .Slice:
-		bounds := [2]query.Value{query.NULL, query.NULL}
-		defer {
-			query.release(h, bounds[0])
-			query.release(h, bounds[1])
-		}
-		for b, i in ([2]^Node{n.b, n.c}) {
-			if b == nil {
-				continue
-			}
-			x, xg := native(m, b, query.retain(input), env)
-			if xg != .Value {
-				query.release(h, input)
-				return x, xg
-			}
-			bounds[i] = x
-		}
-		t, tg := native(m, n.a, input, env)
-		if tg != .Value {
-			return t, tg
-		}
-		defer query.release(h, t)
-		return step_got(apply_step(m, n, t, query.ABSENT, bounds[0], bounds[1]))
+		return native_slice(m, n, input, env)
 	case .Pipe:
 		x, xg := native(m, n.a, input, env)
 		if xg != .Value {
@@ -158,7 +126,13 @@ native :: proc(m: ^Machine, n: ^Node, input: query.Value, env: ^Env) -> (res: qu
 			l = lv
 		} else {
 			lg: Got
-			l, lg = native(m, n.a, input, env)
+			handled := false
+			if n.a.kind == .Field && n.a.a.kind == .Identity {
+				l, lg, handled = try_node_field(h, input, query.text_of(n.a.value), true)
+			}
+			if !handled {
+				l, lg = native(m, n.a, input, env)
+			}
 			if lg != .Value {
 				query.release(h, r)
 				return l, lg
@@ -300,104 +274,24 @@ native :: proc(m: ^Machine, n: ^Node, input: query.Value, env: ^Env) -> (res: qu
 		}
 		return arr, got_of(s)
 	case .Object:
-		defer query.release(h, input)
-		o, s := query.make_object(h, len(n.args) / 2)
-		if s != .Ok {
-			return query.NULL, .Failed
-		}
-		defer if got != .Value {
-			query.release(h, o)
-		}
-		if .Distinct_Keys in n.flags {
-			for i := 0; i < len(n.args); i += 2 {
-				v, vg := native(m, n.args[i + 1], query.retain(input), env)
-				if vg != .Value {
-					return v, vg
-				}
-				if query.object_put_fresh(h, &o, n.args[i].value, v) != .Ok {
-					return query.NULL, .Failed
-				}
-			}
-			return o, .Value
-		}
-		for i := 0; i < len(n.args); i += 2 {
-			k, kg := native(m, n.args[i], query.retain(input), env)
-			if kg != .Value {
-				return k, kg
-			}
-			v: query.Value
-			vg: Got
-			if n.args[i + 1] == nil {
-				vs: query.Status
-				v, vs = query.get(h, input, k)
-				vg = got_of(vs)
-			} else {
-				v, vg = native(m, n.args[i + 1], query.retain(input), env)
-			}
-			if vg != .Value {
-				query.release(h, k)
-				return v, vg
-			}
-			if put_entry(h, &o, k, v) != .Ok {
-				return query.NULL, .Failed
-			}
-		}
-		return o, .Value
+		return native_object(m, n, input, env)
 	case .String:
-		defer query.release(h, input)
-		acc := query.text_borrowed("")
-		defer if got != .Value {
-			query.release(h, acc)
-		}
-		for part in n.args {
-			if part.kind == .Literal {
-				if query.text_append(h, &acc, query.text_of(part.value)) != .Ok {
-					return query.NULL, .Failed
-				}
-				continue
-			}
-			t, tg := native(m, part, query.retain(input), env)
-			if tg == .Value && query.text_append(h, &acc, query.text_of(t)) != .Ok {
-				tg = .Failed
-			}
-			query.release(h, t)
-			if tg != .Value {
-				return query.NULL, tg
-			}
-		}
-		return acc, .Value
+		return native_string(m, n, input, env)
 	case .Format:
-		x := input
-		if n.a != nil {
-			xg: Got
-			x, xg = native(m, n.a, input, env)
-			if xg != .Value {
-				return x, xg
-			}
-		}
-		defer query.release(h, x)
-		v, s := format_value(m, n.name, x)
-		return v, got_of(s)
+		return native_format(m, n, input, env)
 	case .Bind:
-		x, xg := native(m, n.a, query.retain(input), env)
-		if xg != .Value {
-			query.release(h, input)
-			return x, xg
-		}
-		e, s := new_env(m, env, int(n.slots), false)
-		matched := true
-		if s == .Ok {
-			matched, s = destructure_sync(m, n.patterns[0], x, e, input)
-		}
-		query.release(h, x)
-		if s != .Ok || !matched {
-			env_release(m, e)
-			query.release(h, input)
-			return query.NULL, .Failed if s != .Ok else .None
-		}
-		defer env_release(m, e)
-		return native(m, n.b, input, e)
+		return native_bind(m, n, input, env)
 	case .Call:
+		if n.builtin.op == .Select {
+			c, cg := native(m, n.args[0], query.retain(input), env)
+			if cg != .Value || !truthy(c) {
+				query.release(h, c)
+				query.release(h, input)
+				return query.NULL, .None if cg != .Failed else .Failed
+			}
+			query.release(h, c)
+			return input, .Value
+		}
 		return native_call(m, n, input, env)
 	case .Update:
 		return native_update(m, n, input, env)
@@ -406,113 +300,6 @@ native :: proc(m: ^Machine, n: ^Node, input: query.Value, env: ^Env) -> (res: qu
 	case .Iterate, .Comma, .Foreach, .Def, .Label, .Break:
 	}
 	unreachable()
-}
-
-// Walks chained `.a.b.c.d` iteratively on a `.Node` with zero intermediate `Doc_Block.rc` traffic,
-// retaining once (or transferring `t`'s existing ref) on the final node.
-@(private = "file")
-native_field_chain :: proc(m: ^Machine, n: ^Node, input: query.Value, env: ^Env) -> (res: query.Value, got: Got) #no_bounds_check {
-	h := m.h
-	chain: [16]^Node
-	depth := 0
-	cur := n
-	for cur.kind == .Field && depth < len(chain) {
-		chain[depth] = cur
-		depth += 1
-		cur = cur.a
-	}
-	t, tg := input, Got.Value
-	if cur.kind != .Identity {
-		t, tg = native(m, cur, input, env)
-		if tg != .Value {
-			return t, tg
-		}
-	}
-	if t.kind == .Node {
-		d := (^query.Doc_Block)(t.p)
-		if intrinsics.expect(d.doc.format == nil || d.doc.format.dups != .Group, true) {
-			at := tape.Node_Index(t.n)
-			r := tape.Reader{doc = &d.doc, index = &d.index}
-			for i := depth - 1; i >= 0; i -= 1 {
-				step := chain[i]
-				kind := d.doc.nodes[at].kind
-				if intrinsics.expect(kind == .Object, true) {
-					next, p := tape.member(r, at, query.text_of(step.value))
-					if p == .Found {
-						at = next
-						continue
-					}
-					query.release(h, t)
-					if p == .Not_Loaded {
-						h.tainted = true
-						return query.ABSENT, .None
-					}
-					return query.NULL, .Value
-				}
-				if kind == .Null {
-					query.release(h, t)
-					return query.NULL, .Value
-				}
-				if .Opt in step.flags {
-					query.release(h, t)
-					return query.NULL, .None
-				}
-				nv, ns := fast_node_at(h, d, at)
-				query.release(h, t)
-				if ns != .Ok {
-					return query.NULL, .Failed
-				}
-				defer query.release(h, nv)
-				return step_got(apply_step(m, step, nv, query.ABSENT, query.ABSENT, query.ABSENT))
-			}
-			if dv, dok := query.detach_scalar_node(h, d, at); dok {
-				query.release(h, t)
-				return dv, .Value
-			}
-			if token_is_direct_node(d.doc.nodes[at]) {
-				return {p = d, n = u32(at), kind = .Node, held = true}, .Value
-			}
-			v, vs := query.node_at(h, d, at)
-			query.release(h, t)
-			return v, got_of(vs)
-		}
-	}
-	for i := depth - 1; i >= 0; i -= 1 {
-		step := chain[i]
-		v: query.Value
-		if t.kind == .Object || (t.kind == .Node && query.type_of(t) == .Object) {
-			ms: query.Status
-			v, ms = query.member(h, t, query.text_of(step.value))
-			query.release(h, t)
-			if ms != .Ok {
-				return query.NULL, .Failed
-			}
-			t = v if v.kind != .Absent else query.NULL
-		} else {
-			found: bool
-			s: query.Status
-			v, found, s = apply_step(m, step, t, query.ABSENT, query.ABSENT, query.ABSENT)
-			query.release(h, t)
-			if s != .Ok || !found {
-				return v, .Failed if s != .Ok else .None
-			}
-			t = v
-		}
-	}
-	return t, .Value
-}
-
-
-// Evaluates `n` on `input` (which has a document origin) while setting `m.origin` to `input` and restoring on return.
-@(private, cold)
-native_with_origin :: #force_no_inline proc(m: ^Machine, n: ^Node, input: query.Value, env: ^Env) -> (res: query.Value, got: Got) {
-	prev := m.origin
-	m.origin = query.retain(input)
-	defer {
-		query.release(m.h, m.origin)
-		m.origin = prev
-	}
-	return native(m, n, input, env)
 }
 
 // The value of a node that reads no more than its input or scope, held, or false for any other node.
@@ -644,93 +431,3 @@ native_call :: proc(m: ^Machine, n: ^Node, input: query.Value, env: ^Env) -> (re
 	return v, got_of(s)
 }
 
-
-@(private)
-raise :: proc(h: ^query.Heap, x: query.Value) -> query.Status {
-	return query.fail(h, .Raised, .None, x)
-}
-
-@(private)
-raise_taken :: proc(h: ^query.Heap, x: query.Value) -> query.Status {
-	s := raise(h, x)
-	query.release(h, x)
-	return s
-}
-
-@(private)
-negate :: proc(h: ^query.Heap, x: query.Value) -> (res: query.Value, status: query.Status) {
-	if query.type_of(x) != .Number {
-		return query.NULL, query.fail(h, .Types, .Negate, x)
-	}
-	return query.num_neg(h, x)
-}
-
-// Puts key `k` and value `v`, both taken, into object `o`: jq refuses a key that is no string.
-@(private)
-put_entry :: proc(h: ^query.Heap, o: ^query.Value, k, v: query.Value) -> query.Status {
-	if query.type_of(k) != .String {
-		s := query.fail(h, .Types, .Index, o^, k, "object key")
-		query.release(h, k)
-		query.release(h, v)
-		return s
-	}
-	return query.object_put(h, o, k, v)
-}
-
-// `a op b`, `a` taken, and changed in place for `+` when nothing else holds it.
-@(private)
-binary_owned :: proc(h: ^query.Heap, op: Op, a, b: query.Value) -> (res: query.Value, status: query.Status) {
-	if op == .Add && query.unique(a) {
-		#partial switch a.kind {
-		case .String:
-			if query.is_text(b) {
-				acc := a
-				if s := query.text_append(h, &acc, query.text_of(b)); s != .Ok {
-					query.release(h, acc)
-					return query.NULL, s
-				}
-				return acc, .Ok
-			}
-		case .Array:
-			if query.type_of(b) == .Array {
-				return append_all(h, a, b)
-			}
-		case .Object:
-			if query.type_of(b) == .Object {
-				acc := a
-				if s := query.object_merge_into(h, &acc, b); s != .Ok {
-					query.release(h, acc)
-					return query.NULL, s
-				}
-				return acc, .Ok
-			}
-		}
-	}
-	defer query.release(h, a)
-	return binary_value(h, op, a, b)
-}
-
-// Array `a`, taken and held once, with the elements of array `b` after its own.
-@(private)
-append_all :: proc(h: ^query.Heap, a, b: query.Value) -> (res: query.Value, status: query.Status) {
-	acc := a
-	defer if status != .Ok {
-		query.release(h, acc)
-	}
-	query.own_array(h, &acc, query.length_of(h, b)) or_return
-	if b.kind == .Array {
-		for x in query.items_of(b) {
-			query.append_owned(h, &acc, query.retain(x)) or_return
-		}
-		return acc, .Ok
-	}
-	c := query.cursor_open(h, b) or_return
-	defer query.cursor_close(&c)
-	for {
-		_, x, more := query.cursor_next(h, &c) or_return
-		if !more {
-			return acc, .Ok
-		}
-		query.append_owned(h, &acc, x) or_return
-	}
-}

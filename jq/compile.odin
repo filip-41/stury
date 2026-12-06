@@ -16,7 +16,6 @@ Program :: struct {
 	body:       ^Node,
 	globals:    []string, // the variables a run binds, by slot: `$ENV`, `$__prog_args`, then the caller's
 	funcs:      [dynamic]^Func, // every function the program reaches
-	prelude:    ^Node, // the definitions of `PRELUDE`, chained by `a`
 	empty:      query.Value, // an empty array, frozen
 	modules:    Modules, // what `get_search_list`, `modulemeta` and the linker were given
 	embeds:     []Embed_Slot, // compiled embedded `~<lang>(...)` programs owned by `Program`
@@ -77,22 +76,12 @@ compile :: proc(src: string, opts: Compile_Options = {}, allocator := context.al
 	if len(errs) > 0 {
 		return prog, errs[:]
 	}
-	prelude_start := len(u.order)
-	prelude := parse(u, PRELUDE, &errs, tape.DEFAULT_DEPTH, "<builtin>")
-	if len(errs) > 0 {
-		panic(errs[0].msg)
-	}
 	globals := make([]string, 2 + len(opts.variables))
 	globals[GLOBAL_ENV], globals[GLOBAL_PROG_ARGS] = "ENV", "__prog_args"
 	copy(globals[2:], opts.variables)
-	prog.globals, prog.prelude = globals, prelude.defs
+	prog.globals = globals
 
 	r := Resolver{prog = prog, errors = &errs, opts = opts, backing = allocator}
-	scope := prelude_scope(&r, prelude.defs)
-	for lib in libs {
-		bind_lib(&r, lib, scope)
-	}
-	scope = import_scope(&r, imports, scope)
 	body := parsed.body
 	if body == nil {
 		body = mk_node(u, Node{kind = .Identity})
@@ -105,6 +94,11 @@ compile :: proc(src: string, opts: Compile_Options = {}, allocator := context.al
 			body = parsed.defs
 		}
 	}
+	prelude_start := len(u.order)
+	for lib in libs {
+		bind_lib(&r, lib, nil)
+	}
+	scope := import_scope(&r, imports, nil)
 	prog.body = body
 	resolve(&r, body, scope, 0)
 	prog.embeds = r.embeds[:]
@@ -116,7 +110,9 @@ compile :: proc(src: string, opts: Compile_Options = {}, allocator := context.al
 	if len(errs) > 0 {
 		return prog, errs[:]
 	}
-	inline_prelude(prog, prelude_start)
+	if r.has_prelude {
+		inline_prelude(prog, prelude_start, &r.prelude_spans)
+	}
 	mark(prog)
 	empty, _ := query.make_array(&u.heap, 0)
 	frozen_empty, fst := query.freeze(&u.heap, empty)
@@ -172,13 +168,17 @@ Scope :: struct {
 
 @(private)
 Resolver :: struct {
-	prog:      ^Program,
-	errors:    ^[dynamic]Compile_Error,
-	stack:     [dynamic]Work,
-	embeds:    [dynamic]Embed_Slot,
-	opts:      Compile_Options,
-	backing:   runtime.Allocator,
-	file, src: string,
+	prog:            ^Program,
+	errors:          ^[dynamic]Compile_Error,
+	stack:           [dynamic]Work,
+	embeds:          [dynamic]Embed_Slot,
+	opts:            Compile_Options,
+	backing:         runtime.Allocator,
+	file, src:       string,
+	prelude_funcs:   [len(PRELUDE_DEFS)]^Func,
+	prelude_spans:   [len(PRELUDE_DEFS)][2]int,
+	prelude_scratch: Parse_Scratch,
+	has_prelude:     bool,
 }
 
 @(private)
@@ -195,14 +195,21 @@ Def_Info :: struct {
 	bound: bool,
 }
 
-@(private)
-prelude_scope :: proc(r: ^Resolver, defs: ^Node) -> ^Scope {
-	s: ^Scope
-	for d := defs; d != nil; d = d.a {
-		d.fn.prelude = true
-		s = def_entry(r, d.fn, s, 0)
+@(private = "file")
+parse_prelude_def :: proc(r: ^Resolver, idx: int) -> ^Func {
+	u := &r.prog.unit
+	start := len(u.order)
+	before_errs := len(r.errors)
+	parsed := parse(u, PRELUDE_DEFS[idx].src, r.errors, tape.DEFAULT_DEPTH, "<builtin>", &r.prelude_scratch)
+	if len(r.errors) > before_errs || parsed.defs == nil {
+		return nil
 	}
-	return s
+	fn := parsed.defs.fn
+	fn.prelude = true
+	desugar_value_params(u, fn)
+	r.prelude_spans[idx] = {start, len(u.order)}
+	fn_info(fn)^ = new_clone(Def_Info{scope = nil, depth = 0})
+	return fn
 }
 
 @(private)
@@ -348,6 +355,21 @@ resolve_call :: proc(r: ^Resolver, n: ^Node, w: Work) {
 		}
 		return
 	}
+	if idx := find_prelude_def(n.name, len(n.args)); idx >= 0 {
+		fn := r.prelude_funcs[idx]
+		if fn == nil {
+			fn = parse_prelude_def(r, idx)
+			if fn == nil {
+				return
+			}
+			r.prelude_funcs[idx] = fn
+			r.has_prelude = true
+		}
+		n.callee = fn
+		n.ref = {hops = w.depth, kind = .Def}
+		queue_body(r, fn)
+		return
+	}
 	if b := find_builtin(n.name, len(n.args)); b != nil {
 		n.builtin = b
 		return
@@ -456,282 +478,4 @@ bind_scope :: proc(n: ^Node, s: ^Scope, depth: u32) -> ^Scope {
 	}
 	n.slots = slots
 	return top
-}
-
-// ---- Marking
-
-@(private)
-mark :: proc(prog: ^Program) {
-	order := prog.unit.order[:]
-	alt := false
-	for n in order {
-		alt ||= len(n.patterns) > 1
-	}
-	for fn in prog.funcs {
-		fn.single = true
-		fn.params_single = make([]bool, len(fn.params))
-		for &p in fn.params_single {
-			p = true
-		}
-	}
-	for changed := true; changed; {
-		changed = false
-		for n in order {
-			if single_of(n, alt, &changed) {
-				n.flags += {.Single}
-			} else {
-				n.flags -= {.Single}
-			}
-		}
-		#reverse for fn in prog.funcs {
-			if fn.single && .Single not_in fn.body.flags {
-				fn.single, changed = false, true
-			}
-		}
-	}
-	for n in order {
-		h := 0
-		native := .Single in n.flags && native_kind(n)
-		for i in 0 ..< child_count(n) {
-			if c := child(n, i); c != nil {
-				h = max(h, int(c.height))
-				native &&= .Native in c.flags
-			}
-		}
-		if n.kind == .Array && !native {
-			_, _, native = map_parts(n.a)
-		}
-		if n.kind == .Reduce && !native && .Single in n.flags {
-			native = is_native_reduce(n)
-		}
-		if n.kind == .Object && has_distinct_literal_keys(n) {
-			n.flags += {.Distinct_Keys}
-		}
-		n.height = u8(min(h + 1, 255))
-		if native && int(n.height) <= NATIVE_HEIGHT {
-			n.flags += {.Native}
-		}
-	}
-	mark_reachable_usage(prog)
-}
-
-@(private = "file")
-could_be_fact_key :: proc(n: ^Node) -> bool {
-	if n == nil {
-		return false
-	}
-	#partial switch n.kind {
-	case .Literal:
-		return query.type_of(n.value) == .Object
-	case .Neg, .String, .Format, .Array:
-		return false
-	}
-	return true
-}
-
-@(private = "file")
-mark_reachable_usage :: proc(prog: ^Program) {
-	stack := make([dynamic]^Node, 0, 32)
-	defer delete(stack)
-	if prog.body != nil {
-		append(&stack, prog.body)
-	}
-	for fn in prog.funcs {
-		if fn.body != nil {
-			append(&stack, fn.body)
-		}
-	}
-	for len(stack) > 0 {
-		n := pop(&stack)
-		if n.kind == .Call && n.builtin != nil {
-			if n.builtin.fn == v_where {
-				prog.uses_where = true
-			}
-			if intrinsics.expect(len(prog.embeds) > 0, false) && n.builtin.op == .Embed {
-				if int(n.slots) < len(prog.embeds) {
-					ep := &prog.embeds[n.slots].prog
-					if ep.uses_where {
-						prog.uses_where = true
-					}
-					if ep.uses_facts {
-						prog.uses_facts = true
-					}
-				}
-			}
-			if n.builtin.fn == v_fact_step || n.builtin.fn == v_attribute_step ||
-			   n.builtin.op == .Getpath || n.builtin.op == .Css ||
-			   n.builtin.fn == v_setpath || n.builtin.fn == v_delpaths {
-				prog.uses_facts = true
-			}
-		} else if n.kind == .Index && could_be_fact_key(n.b) {
-			prog.uses_facts = true
-		}
-		for i in 0 ..< child_count(n) {
-			if c := child(n, i); c != nil {
-				append(&stack, c)
-			}
-		}
-	}
-}
-
-@(private)
-is_single :: #force_inline proc(n: ^Node) -> bool {
-	return n == nil || .Single in n.flags
-}
-
-@(private)
-single_of :: proc(n: ^Node, alt: bool, changed: ^bool) -> bool {
-	a, b, c := is_single(n.a), is_single(n.b), is_single(n.c)
-	args, keys := true, true
-	for x in n.args {
-		args &&= is_single(x)
-	}
-	for x in n.keys {
-		keys &&= is_single(x)
-	}
-	switch n.kind {
-	case .Identity, .Literal, .Array, .Var, .Break:
-		return true
-	case .Field, .Format, .Neg, .Label, .Def:
-		return a
-	case .Index, .Slice, .Pipe, .Binary, .And, .Or, .Alt, .Try, .If:
-		return a && b && c
-	case .Bind:
-		return a && b && keys && len(n.patterns) == 1
-	case .String, .Object:
-		return args
-	case .Reduce:
-		return b
-	case .Iterate, .Comma, .Foreach:
-		return false
-	case .Update:
-		return n.op == .Modify || b
-	case .Call:
-		return single_call(n, args, alt, changed)
-	}
-	return false
-}
-
-@(private)
-single_call :: proc(n: ^Node, args, alt: bool, changed: ^bool) -> bool {
-	if fn := n.callee; fn != nil {
-		if n.ref.kind == .Param {
-			return fn.params_single[n.ref.slot]
-		}
-		for a, i in n.args {
-			if !is_single(a) && fn.params_single[i] {
-				fn.params_single[i], changed^ = false, true
-			}
-		}
-		return fn.single
-	}
-	if b := n.builtin; b != nil {
-		#partial switch b.kind {
-		case .Value, .Single_Args:
-			return args
-		case .Single:
-			return true
-		case .Breaks:
-			return !alt
-		}
-	}
-	return false
-}
-
-// `[t[] | f]` or `[t[]]` with `t` and `f` native, collected in one loop.
-@(private)
-map_parts :: proc(a: ^Node) -> (t: ^Node, f: ^Node, ok: bool) {
-	if a == nil {
-		return
-	}
-	it := a
-	if a.kind == .Pipe {
-		it, f = a.a, a.b
-		if .Native not_in f.flags {
-			return nil, nil, false
-		}
-	}
-	if it.kind != .Iterate || .Native not_in it.a.flags {
-		return nil, nil, false
-	}
-	return it.a, f, true
-}
-
-// `reduce src as $x (init; upd)` eligible for a tight native loop: single variable pattern,
-// native init and update, and source either `t[]` (native `t`) or `range(...)` (native args).
-@(private)
-is_native_reduce :: proc(n: ^Node) -> bool {
-	if len(n.patterns) != 1 || n.patterns[0].kind != .Var {
-		return false
-	}
-	if n.a == nil || n.b == nil || n.c == nil || .Native not_in n.b.flags || .Native not_in n.c.flags {
-		return false
-	}
-	if n.a.kind == .Iterate {
-		return n.a.a != nil && .Native in n.a.a.flags
-	}
-	if n.a.kind == .Call && n.a.builtin != nil && n.a.builtin.op == .Range && len(n.a.args) >= 1 && len(n.a.args) <= 3 {
-		for arg in n.a.args {
-			if arg == nil || .Native not_in arg.flags {
-				return false
-			}
-		}
-		return true
-	}
-	return false
-}
-
-@(private)
-has_distinct_literal_keys :: proc(n: ^Node) -> bool {
-	if len(n.args) == 0 || len(n.args) > 32 {
-		return false
-	}
-	for i := 0; i < len(n.args); i += 2 {
-		k := n.args[i]
-		if k == nil || k.kind != .Literal || k.value.kind != .String || n.args[i + 1] == nil {
-			return false
-		}
-		ks := query.text_of(k.value)
-		for j := 0; j < i; j += 2 {
-			if query.text_of(n.args[j].value) == ks {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-// Whether `a` is a simple non-optional path chain `.`, `.k`, `.[expr]`, `.a.b[i]` (up to 8 steps).
-@(private)
-simple_update_lhs :: proc(a: ^Node) -> bool {
-	for cur, depth := a, 0; cur != nil; depth += 1 {
-		if cur.kind == .Identity {
-			return true
-		}
-		if depth >= 8 || .Opt in cur.flags {
-			return false
-		}
-		if cur.kind == .Field || (cur.kind == .Index && cur.b != nil && .Native in cur.b.flags) {
-			cur = cur.a
-		} else {
-			return false
-		}
-	}
-	return false
-}
-
-@(private)
-native_kind :: proc(n: ^Node) -> bool {
-	#partial switch n.kind {
-	case .Identity, .Field, .Index, .Slice, .Literal, .String, .Format, .Array, .Object, .Neg, .Pipe, .Binary, .And, .Or,
-	     .Alt, .If, .Try, .Var:
-		return true
-	case .Bind:
-		return len(n.patterns) == 1
-	case .Update:
-		return simple_update_lhs(n.a)
-	case .Call:
-		return n.builtin != nil && n.builtin.native
-	}
-	return false
 }

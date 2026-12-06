@@ -59,7 +59,6 @@ Filter_Check_Result :: struct {
 @(private = "file") DEFAULT_FILTER_CHECK_STEPS :: 16384
 @(private = "file") DEFAULT_FILTER_CHECK_BRANCHES :: 128
 @(private = "file") DEFAULT_FILTER_CHECK_MAX_ERRORS :: 256
-@(private = "file") EDIT_DIST_MAX_LEN :: 64
 
 filter_check_result_destroy :: proc(res: ^Filter_Check_Result) {
 	if res == nil { return }
@@ -98,19 +97,19 @@ check_filter_error_message :: proc(e: Filter_Error, allocator := context.allocat
 	return strings.to_string(sb), nil
 }
 
-@(private = "file") State_Kind :: enum u8 { Any, Kinds, Array_Of_Kinds, Branches }
-@(private = "file") Branch :: []rules.Node_Index
+@(private) Filter_State_Kind :: enum u8 { Any, Kinds, Array_Of_Kinds, Branches }
+@(private) Filter_Branch :: []rules.Node_Index
 
-@(private = "file")
-State :: struct {
-	kind:        State_Kind,
+@(private)
+Filter_State :: struct {
+	kind:        Filter_State_Kind,
 	kinds:       rules.Kinds,
-	branches:    []Branch,
+	branches:    []Filter_Branch,
 	outer_array: bool, // `-s` synthetic array wrapper around this state
 	csv_row:     bool, // at a CSV/TSV row without `--infer`: stepping into a cell yields `.String`
 }
 
-@(private = "file")
+@(private)
 Filter_Checker :: struct {
 	desc:         ^rules.Description,
 	opts:         Filter_Check_Options,
@@ -189,7 +188,7 @@ inferred_cell_kinds :: #force_inline proc "contextless" (infer: bool) -> rules.K
 }
 
 @(private = "file")
-build_root_state :: proc(fc: ^Filter_Checker) -> State {
+build_root_state :: proc(fc: ^Filter_Checker) -> Filter_State {
 	opts := fc.opts
 	if opts.null_input { return {kind = .Kinds, kinds = {.Null}} }
 	if opts.raw_input { return {kind = .Kinds, kinds = {.String}} }
@@ -201,16 +200,16 @@ build_root_state :: proc(fc: ^Filter_Checker) -> State {
 	}
 
 	root_ids := [1]rules.Node_Index{fc.desc.root}
-	brs, complete := expand_nodes(fc, root_ids[:])
+	brs, complete := filter_expand_nodes(fc, root_ids[:])
 	if !complete { fc.truncated = true; return {kind = .Any} }
-	st := State{kind = .Branches, branches = brs}
+	st := Filter_State{kind = .Branches, branches = brs}
 
 	if opts.cells {
-		rk := state_kinds(fc.desc, st)
+		rk := filter_state_kinds(fc.desc, st)
 		if opts.no_header {
 			if .Array in rk && .Object not_in rk {
-				elem := unwrap_array_state(fc, st)
-				ek := state_kinds(fc.desc, elem)
+				elem := filter_unwrap_array_state(fc, st)
+				ek := filter_state_kinds(fc.desc, elem)
 				if elem.kind == .Any || (.Object in ek && .Array not_in ek) {
 					st = {kind = .Array_Of_Kinds, kinds = inferred_cell_kinds(opts.infer)}
 				} else if .Array in ek {
@@ -220,14 +219,14 @@ build_root_state :: proc(fc: ^Filter_Checker) -> State {
 				st = {kind = .Array_Of_Kinds, kinds = inferred_cell_kinds(opts.infer)}
 			}
 		} else if .Array in rk && .Object not_in rk {
-			st = unwrap_array_state(fc, st)
+			st = filter_unwrap_array_state(fc, st)
 		}
 		st.csv_row = !opts.infer
 	} else if opts.lang == .Sql {
 		// SQL queries operate over rows; unwrap a top-level array-of-rows schema to the element row schema.
-		rk := state_kinds(fc.desc, st)
+		rk := filter_state_kinds(fc.desc, st)
 		if .Array in rk && .Object not_in rk {
-			st = unwrap_array_state(fc, st)
+			st = filter_unwrap_array_state(fc, st)
 		}
 	}
 	if opts.slurp { st.outer_array = true }
@@ -235,13 +234,13 @@ build_root_state :: proc(fc: ^Filter_Checker) -> State {
 }
 
 @(private = "file")
-check_one_path :: proc(fc: ^Filter_Checker, root: State, steps: []tape.Step, attr := "") {
+check_one_path :: proc(fc: ^Filter_Checker, root: Filter_State, steps: []tape.Step, attr := "") {
 	st := root
 	for step, i in steps {
 		if st.kind == .Any || fc.err != nil { return }
 		if fc.steps_used >= fc.max_steps { fc.truncated = true; return }
 		fc.steps_used += 1
-		next: State
+		next: Filter_State
 		ok: bool
 		switch s in step {
 		case tape.Name:    next, ok = step_name(fc, st, string(s), steps[:i + 1])
@@ -261,7 +260,7 @@ check_one_path :: proc(fc: ^Filter_Checker, root: State, steps: []tape.Step, att
 // Validates a static XML attribute access (`.&attr`) against `rules.Node.attributes` across all reachable branches.
 // Sound-first: rejects only when every reachable branch constrains attributes and forbids `attr`.
 @(private = "file")
-check_attr_step :: proc(fc: ^Filter_Checker, st: State, attr: string, prefix: []tape.Step) {
+check_attr_step :: proc(fc: ^Filter_Checker, st: Filter_State, attr: string, prefix: []tape.Step) {
 	if attr == "xmlns" || strings.has_prefix(attr, "xmlns:") || strings.has_prefix(attr, "xsi:") { return }
 	d := fc.desc
 	cands := make([dynamic]string, fc.scratch)
@@ -294,92 +293,35 @@ check_attr_step :: proc(fc: ^Filter_Checker, st: State, attr: string, prefix: []
 		if branch_allows { return }
 	}
 	at_step := strings.concatenate({"@", attr}, fc.scratch)
-	sugg := best_did_you_mean(attr, cands[:])
+	sugg := did_you_mean(attr, cands[:])
 	at_sugg := strings.concatenate({"@", sugg}, fc.scratch) if sugg != "" else ""
-	emit_unknown_member(fc, prefix, at_step, at_sugg)
-}
-
-// Expands `ids`, keeps satisfiable branches, and appends into `out` up to `fc.max_branches`.
-// Returns `(added_any, became_open)`.
-@(private = "file")
-expand_into :: proc(fc: ^Filter_Checker, ids: []rules.Node_Index, out: ^[dynamic]Branch) -> (added_any, is_open: bool) {
-	if len(ids) == 0 { return true, true }
-	sub, complete := expand_nodes(fc, ids)
-	if !complete {
-		fc.truncated = true
-		return true, true
-	}
-	for sb in sub {
-		if branch_kinds(fc.desc, sb) == {} { continue }
-		added_any = true
-		if len(out^) >= fc.max_branches {
-			fc.truncated = true
-			return true, true
-		}
-		append(out, sb)
-	}
-	return added_any, false
-}
-
-// Resolves non-negative array index `idx` across conjunction `br`, appending child nodes to `child_ids`.
-@(private = "file")
-resolve_branch_index :: proc(d: ^rules.Description, br: Branch, idx: int, child_ids: ^[dynamic]rules.Node_Index) -> (oob: bool, oob_len: int) {
-	oob_len = -1
-	evaluated := false
-	for id in br {
-		n := &d.nodes[id]
-		if mi, has_mi := n.rules.max_items.?; has_mi && u64(idx) >= mi {
-			return true, int(mi)
-		}
-		if n.array < 0 { continue }
-		arr := &d.arrays[n.array]
-		if idx < len(arr.prefix) {
-			evaluated = true
-			if pnode := arr.prefix[idx]; pnode != rules.NONE {
-				if is_false_node(d, pnode) { return true, idx }
-				append_unique_node(child_ids, pnode)
-			}
-		} else if arr.items != rules.NONE {
-			evaluated = true
-			if is_false_node(d, arr.items) { return true, len(arr.prefix) }
-			append_unique_node(child_ids, arr.items)
-		}
-	}
-	if !evaluated {
-		for id in br {
-			if ui, has_ui := d.nodes[id].unevaluated_items.?; has_ui && ui != rules.NONE {
-				if is_false_node(d, ui) { return true, max_prefix_len_in_branch(d, br) }
-				append_unique_node(child_ids, ui)
-			}
-		}
-	}
-	return false, -1
+	filter_emit_unknown_member(fc, prefix, at_step, at_sugg)
 }
 
 @(private = "file")
-step_name :: proc(fc: ^Filter_Checker, st: State, key: string, prefix: []tape.Step) -> (State, bool) {
+step_name :: proc(fc: ^Filter_Checker, st: Filter_State, key: string, prefix: []tape.Step) -> (Filter_State, bool) {
 	if st.kind == .Any { return {kind = .Any}, true }
 	if st.outer_array || st.kind == .Array_Of_Kinds {
-		emit_wrong_type(fc, prefix, format_step_label(fc, tape.Name(key)), "object", "array")
+		filter_emit_wrong_type(fc, prefix, filter_format_step_label(fc, tape.Name(key)), "object", "array")
 		return {}, false
 	}
 	if st.kind == .Kinds {
 		if .Object in st.kinds { return {kind = .Kinds, kinds = {.String}} if st.csv_row else {kind = .Any}, true }
-		emit_wrong_type(fc, prefix, format_step_label(fc, tape.Name(key)), "object", format_kinds(fc, st.kinds))
+		filter_emit_wrong_type(fc, prefix, filter_format_step_label(fc, tape.Name(key)), "object", filter_format_kinds(fc, st.kinds))
 		return {}, false
 	}
 
 	d := fc.desc
 	all_kinds: rules.Kinds
 	has_object, accepted, any_open := false, false, false
-	next_branches := make([dynamic]Branch, 0, 8, fc.scratch)
+	next_branches := make([dynamic]Filter_Branch, 0, 8, fc.scratch)
 	candidates := make([dynamic]string, 0, 8, fc.scratch)
 	child_ids := make([dynamic]rules.Node_Index, 0, 4, fc.scratch)
 
 	for br in st.branches {
 		if fc.steps_used >= fc.max_steps { fc.truncated = true; return {kind = .Any}, true }
 		fc.steps_used += 1
-		bk := branch_kinds(d, br)
+		bk := filter_branch_kinds(d, br)
 		if bk == {} { continue }
 		all_kinds |= bk
 		if .Object not_in bk { continue }
@@ -387,24 +329,24 @@ step_name :: proc(fc: ^Filter_Checker, st: State, key: string, prefix: []tape.St
 
 		clear(&child_ids)
 		if resolve_branch_member(d, br, key, &fc.regex_cache, &child_ids, fail_open = true, strict_dependents = true) {
-			collect_branch_member_candidates(d, br, key, &candidates)
+			filter_collect_branch_member_candidates(d, br, key, &candidates)
 			continue
 		}
-		added, opened := expand_into(fc, child_ids[:], &next_branches)
+		added, opened := filter_expand_into(fc, child_ids[:], &next_branches)
 		if added {
 			accepted = true
 			any_open ||= opened
 		} else {
-			collect_branch_member_candidates(d, br, key, &candidates)
+			filter_collect_branch_member_candidates(d, br, key, &candidates)
 		}
 	}
 
 	if !has_object {
-		emit_wrong_type(fc, prefix, format_step_label(fc, tape.Name(key)), "object", format_kinds(fc, all_kinds))
+		filter_emit_wrong_type(fc, prefix, filter_format_step_label(fc, tape.Name(key)), "object", filter_format_kinds(fc, all_kinds))
 		return {}, false
 	}
 	if !accepted {
-		emit_unknown_member(fc, prefix, key, best_did_you_mean(key, candidates[:]))
+		filter_emit_unknown_member(fc, prefix, key, did_you_mean(key, candidates[:]))
 		return {}, false
 	}
 	if st.csv_row { return {kind = .Kinds, kinds = {.String}}, true }
@@ -412,13 +354,13 @@ step_name :: proc(fc: ^Filter_Checker, st: State, key: string, prefix: []tape.St
 }
 
 @(private = "file")
-step_index :: proc(fc: ^Filter_Checker, st: State, idx: int, prefix: []tape.Step) -> (State, bool) {
+step_index :: proc(fc: ^Filter_Checker, st: Filter_State, idx: int, prefix: []tape.Step) -> (Filter_State, bool) {
 	if st.kind == .Any { return {kind = .Any}, true }
 	if st.outer_array { inner := st; inner.outer_array = false; return inner, true }
 	if st.kind == .Array_Of_Kinds { return {kind = .Kinds, kinds = {.String} if st.csv_row else st.kinds}, true }
 	if st.kind == .Kinds {
 		if .Array in st.kinds { return {kind = .Kinds, kinds = {.String}} if st.csv_row else {kind = .Any}, true }
-		emit_wrong_type(fc, prefix, format_step_label(fc, tape.Index(idx)), "array", format_kinds(fc, st.kinds))
+		filter_emit_wrong_type(fc, prefix, filter_format_step_label(fc, tape.Index(idx)), "array", filter_format_kinds(fc, st.kinds))
 		return {}, false
 	}
 
@@ -426,13 +368,13 @@ step_index :: proc(fc: ^Filter_Checker, st: State, idx: int, prefix: []tape.Step
 	all_kinds: rules.Kinds
 	has_array, accepted, any_open := false, false, false
 	max_tuple_len := -1
-	next_branches := make([dynamic]Branch, 0, 8, fc.scratch)
+	next_branches := make([dynamic]Filter_Branch, 0, 8, fc.scratch)
 	child_ids := make([dynamic]rules.Node_Index, 0, 4, fc.scratch)
 
 	for br in st.branches {
 		if fc.steps_used >= fc.max_steps { fc.truncated = true; return {kind = .Any}, true }
 		fc.steps_used += 1
-		bk := branch_kinds(d, br)
+		bk := filter_branch_kinds(d, br)
 		if bk == {} { continue }
 		all_kinds |= bk
 		if .Array not_in bk { continue }
@@ -446,7 +388,8 @@ step_index :: proc(fc: ^Filter_Checker, st: State, idx: int, prefix: []tape.Step
 				n := &d.nodes[id]
 				if mi, has_mi := n.rules.max_items.?; has_mi && neg_mag > mi {
 					oob = true
-					oob_len = int(mi) if (oob_len < 0 || int(mi) < oob_len) else oob_len
+					clamped := int(min(mi, u64(max(int))))
+					oob_len = clamped if (oob_len < 0 || clamped < oob_len) else oob_len
 				}
 				if n.array >= 0 {
 					arr := &d.arrays[n.array]
@@ -463,7 +406,7 @@ step_index :: proc(fc: ^Filter_Checker, st: State, idx: int, prefix: []tape.Step
 			if !has_items {
 				for id in br {
 					if ui, has_ui := d.nodes[id].unevaluated_items.?; has_ui && ui != rules.NONE && is_false_node(d, ui) {
-						plen := max_prefix_len_in_branch(d, br)
+						plen := filter_max_prefix_len_in_branch(d, br)
 						if neg_mag > u64(plen) {
 							oob = true
 							oob_len = plen if (oob_len < 0 || plen < oob_len) else oob_len
@@ -472,32 +415,32 @@ step_index :: proc(fc: ^Filter_Checker, st: State, idx: int, prefix: []tape.Step
 				}
 			}
 			if oob { max_tuple_len = max(max_tuple_len, oob_len); continue }
-			elem_open, elem_any := collect_branch_array_elements(fc, br, &next_branches)
+			elem_open, elem_any := filter_collect_branch_array_elements(fc, br, &next_branches)
 			accepted = true
 			if elem_open || !elem_any { any_open = true }
 			continue
 		}
 
 		clear(&child_ids)
-		if oob, oob_len := resolve_branch_index(d, br, idx, &child_ids); oob {
+		if oob, oob_len := filter_resolve_branch_index(d, br, idx, &child_ids); oob {
 			max_tuple_len = max(max_tuple_len, oob_len)
 			continue
 		}
-		added, opened := expand_into(fc, child_ids[:], &next_branches)
+		added, opened := filter_expand_into(fc, child_ids[:], &next_branches)
 		if added {
 			accepted = true
 			any_open ||= opened
 		} else {
-			max_tuple_len = max(max_tuple_len, max_prefix_len_in_branch(d, br))
+			max_tuple_len = max(max_tuple_len, filter_max_prefix_len_in_branch(d, br))
 		}
 	}
 
 	if !has_array {
-		emit_wrong_type(fc, prefix, format_step_label(fc, tape.Index(idx)), "array", format_kinds(fc, all_kinds))
+		filter_emit_wrong_type(fc, prefix, filter_format_step_label(fc, tape.Index(idx)), "array", filter_format_kinds(fc, all_kinds))
 		return {}, false
 	}
 	if !accepted {
-		emit_oob(fc, prefix, idx, max(max_tuple_len, 0))
+		filter_emit_oob(fc, prefix, idx, max(max_tuple_len, 0))
 		return {}, false
 	}
 	if st.csv_row { return {kind = .Kinds, kinds = {.String}}, true }
@@ -505,7 +448,7 @@ step_index :: proc(fc: ^Filter_Checker, st: State, idx: int, prefix: []tape.Step
 }
 
 @(private = "file")
-step_slice :: proc(fc: ^Filter_Checker, st: State, sl: tape.Slice, prefix: []tape.Step) -> (State, bool) {
+step_slice :: proc(fc: ^Filter_Checker, st: Filter_State, sl: tape.Slice, prefix: []tape.Step) -> (Filter_State, bool) {
 	allow_string := fc.opts.lang == .Jq
 	allowed := rules.Kinds{.Array, .String} if allow_string else rules.Kinds{.Array}
 	expected := "array or string" if allow_string else "array"
@@ -521,28 +464,28 @@ step_slice :: proc(fc: ^Filter_Checker, st: State, sl: tape.Slice, prefix: []tap
 	}
 	if st.kind == .Kinds {
 		if st.kinds & allowed != {} { return {kind = .Any}, true }
-		emit_wrong_type(fc, prefix, format_step_label(fc, sl), expected, format_kinds(fc, st.kinds))
+		filter_emit_wrong_type(fc, prefix, filter_format_step_label(fc, sl), expected, filter_format_kinds(fc, st.kinds))
 		return {}, false
 	}
 
 	all_kinds: rules.Kinds
 	matched, any_open := false, false
-	next_branches := make([dynamic]Branch, 0, 8, fc.scratch)
+	next_branches := make([dynamic]Filter_Branch, 0, 8, fc.scratch)
 	for br in st.branches {
-		bk := branch_kinds(fc.desc, br)
+		bk := filter_branch_kinds(fc.desc, br)
 		if bk == {} { continue }
 		all_kinds |= bk
 		if bk & allowed == {} { continue }
 		matched = true
 		if fc.opts.lang == .Jsonpath && .Array in bk {
-			elem_open, _ := collect_branch_array_elements(fc, br, &next_branches)
+			elem_open, _ := filter_collect_branch_array_elements(fc, br, &next_branches)
 			any_open ||= elem_open
 		} else {
 			any_open = true
 		}
 	}
 	if !matched {
-		emit_wrong_type(fc, prefix, format_step_label(fc, sl), expected, format_kinds(fc, all_kinds))
+		filter_emit_wrong_type(fc, prefix, filter_format_step_label(fc, sl), expected, filter_format_kinds(fc, all_kinds))
 		return {}, false
 	}
 	if st.csv_row && fc.opts.lang == .Jsonpath { return {kind = .Kinds, kinds = {.String}}, true }
@@ -550,381 +493,39 @@ step_slice :: proc(fc: ^Filter_Checker, st: State, sl: tape.Slice, prefix: []tap
 }
 
 @(private = "file")
-step_all :: proc(fc: ^Filter_Checker, st: State, prefix: []tape.Step) -> (State, bool) {
+step_all :: proc(fc: ^Filter_Checker, st: Filter_State, prefix: []tape.Step) -> (Filter_State, bool) {
 	if st.kind == .Any { return {kind = .Any}, true }
 	if st.outer_array { inner := st; inner.outer_array = false; return inner, true }
 	if st.kind == .Array_Of_Kinds { return {kind = .Kinds, kinds = {.String} if st.csv_row else st.kinds}, true }
 	if st.kind == .Kinds {
 		if st.kinds & {.Array, .Object} != {} { return {kind = .Kinds, kinds = {.String}} if st.csv_row else {kind = .Any}, true }
-		emit_wrong_type(fc, prefix, format_step_label(fc, tape.All{}), "array or object", format_kinds(fc, st.kinds))
+		filter_emit_wrong_type(fc, prefix, filter_format_step_label(fc, tape.All{}), "array or object", filter_format_kinds(fc, st.kinds))
 		return {}, false
 	}
 
 	all_kinds: rules.Kinds
 	matched, any_open := false, false
-	next_branches := make([dynamic]Branch, 0, 8, fc.scratch)
+	next_branches := make([dynamic]Filter_Branch, 0, 8, fc.scratch)
 	for br in st.branches {
 		if fc.steps_used >= fc.max_steps { fc.truncated = true; return {kind = .Any}, true }
 		fc.steps_used += 1
-		bk := branch_kinds(fc.desc, br)
+		bk := filter_branch_kinds(fc.desc, br)
 		if bk == {} { continue }
 		all_kinds |= bk
 		if bk & {.Array, .Object} == {} { continue }
 		matched = true
 		if .Array in bk {
-			elem_open, _ := collect_branch_array_elements(fc, br, &next_branches)
+			elem_open, _ := filter_collect_branch_array_elements(fc, br, &next_branches)
 			any_open ||= elem_open
 		}
 		if .Object in bk {
-			any_open ||= collect_branch_object_values(fc, br, &next_branches)
+			any_open ||= filter_collect_branch_object_values(fc, br, &next_branches)
 		}
 	}
 	if !matched {
-		emit_wrong_type(fc, prefix, format_step_label(fc, tape.All{}), "array or object", format_kinds(fc, all_kinds))
+		filter_emit_wrong_type(fc, prefix, filter_format_step_label(fc, tape.All{}), "array or object", filter_format_kinds(fc, all_kinds))
 		return {}, false
 	}
 	if st.csv_row { return {kind = .Kinds, kinds = {.String}}, true }
 	return ({kind = .Any} if (any_open || len(next_branches) == 0) else {kind = .Branches, branches = next_branches[:]}), true
-}
-
-@(private = "file")
-unwrap_array_state :: proc(fc: ^Filter_Checker, st: State) -> State {
-	if st.kind != .Branches { return {kind = .Any} }
-	next_branches := make([dynamic]Branch, 0, 8, fc.scratch)
-	any_open := false
-	for br in st.branches {
-		if .Array not_in branch_kinds(fc.desc, br) { continue }
-		elem_open, _ := collect_branch_array_elements(fc, br, &next_branches)
-		any_open ||= elem_open
-	}
-	return {kind = .Any} if (any_open || len(next_branches) == 0) else {kind = .Branches, branches = next_branches[:]}
-}
-
-@(private = "file")
-collect_branch_array_elements :: proc(fc: ^Filter_Checker, br: Branch, out: ^[dynamic]Branch) -> (is_open, added_any: bool) {
-	d := fc.desc
-	max_pref := max_prefix_len_in_branch(d, br)
-	ids := make([dynamic]rules.Node_Index, 0, 4, fc.scratch)
-
-	// Prefix positions 0 ..< max_pref plus one representative tail position `max_pref`.
-	for i in 0 ..= max_pref {
-		clear(&ids)
-		if oob, _ := resolve_branch_index(d, br, i, &ids); oob { continue }
-		added, opened := expand_into(fc, ids[:], out)
-		if opened { return true, true }
-		added_any ||= added
-	}
-	return false, added_any
-}
-
-@(private = "file")
-collect_branch_object_values :: proc(fc: ^Filter_Checker, br: Branch, out: ^[dynamic]Branch) -> (is_open: bool) {
-	d := fc.desc
-	any_closed, has_add_schema, has_dep_schema := false, false, false
-	add_ids := make([dynamic]rules.Node_Index, 0, 4, fc.scratch)
-	member_names := make([dynamic]string, 0, 8, fc.scratch)
-
-	for id in br {
-		n := &d.nodes[id]
-		if n.object < 0 { continue }
-		o := &d.objects[n.object]
-		for dep in o.dependents { if dep.node != nil { has_dep_schema = true; break } }
-		for m in o.members {
-			if !m.only_required && !slice.contains(member_names[:], m.name) { append(&member_names, m.name) }
-		}
-		for pat in o.patterns {
-			if pat.node == rules.NONE { return true }
-			_, opened := expand_into(fc, []rules.Node_Index{pat.node}, out)
-			if opened { return true }
-		}
-		if o.additional != rules.NONE {
-			if is_false_node(d, o.additional) { any_closed = true } else { has_add_schema = true; append_unique_node(&add_ids, o.additional) }
-		}
-	}
-	if !any_closed && !has_add_schema && !has_dep_schema {
-		for id in br {
-			if u, has_u := d.nodes[id].unevaluated_properties.?; has_u && u != rules.NONE {
-				if is_false_node(d, u) { any_closed = true } else { has_add_schema = true; append_unique_node(&add_ids, u) }
-			}
-		}
-	}
-
-	child_ids := make([dynamic]rules.Node_Index, 0, 4, fc.scratch)
-	for name in member_names {
-		clear(&child_ids)
-		if resolve_branch_member(d, br, name, &fc.regex_cache, &child_ids, fail_open = true, strict_dependents = true) { continue }
-		if _, opened := expand_into(fc, child_ids[:], out); opened { return true }
-	}
-	if !any_closed {
-		if !has_add_schema { return true }
-		if _, opened := expand_into(fc, add_ids[:], out); opened { return true }
-	}
-	return false
-}
-
-// ---- Schema & Regex Helpers ----
-
-@(private = "file")
-expand_nodes :: proc(fc: ^Filter_Checker, ids: []rules.Node_Index) -> (out: []Branch, complete: bool) {
-	raw, ok := rules.branches(fc.desc, ids, choices = true, limit = fc.max_branches, allocator = fc.scratch, scratch = fc.scratch)
-	if !ok { return nil, false }
-	res, err := make([]Branch, len(raw), fc.scratch)
-	if err != nil { fc.err = err; return nil, false }
-	for b, i in raw { res[i] = b[:] }
-	return res, true
-}
-
-@(private = "file")
-value_kind_mask :: proc "contextless" (v: rules.Value) -> rules.Kinds {
-	switch rules.value_kind(v) {
-	case .Null:        return {.Null}
-	case .False, .True: return {.Bool}
-	case .Number:      return {.Integer, .Number}
-	case .String:      return {.String}
-	case .Bytes:       return {.Bytes}
-	case .Array:       return {.Array}
-	case .Object:      return {.Object}
-	}
-	return rules.EVERY_KIND
-}
-
-@(private = "file")
-branch_kinds :: proc "contextless" (d: ^rules.Description, ids: Branch) -> rules.Kinds {
-	k := rules.EVERY_KIND
-	for id in ids {
-		if id == rules.NONE || int(id) >= len(d.nodes) { continue }
-		n := &d.nodes[id]
-		nk := n.kinds + ({.Integer} if .Number in n.kinds else {})
-		if cv, has_c := n.const_of.?; has_c { nk &= value_kind_mask(cv) }
-		if n.has_enum {
-			ek: rules.Kinds
-			for ev in n.enum_of { ek |= value_kind_mask(ev) }
-			nk &= ek
-		}
-		k &= nk
-		if k == {} { return {} }
-	}
-	return k
-}
-
-@(private = "file")
-state_kinds :: proc "contextless" (d: ^rules.Description, st: State) -> rules.Kinds {
-	if st.outer_array || st.kind == .Array_Of_Kinds { return {.Array} }
-	switch st.kind {
-	case .Any:            return rules.EVERY_KIND
-	case .Kinds:          return st.kinds
-	case .Array_Of_Kinds: return {.Array}
-	case .Branches:
-		k: rules.Kinds
-		for br in st.branches { k |= branch_kinds(d, br) }
-		return k
-	}
-	return rules.EVERY_KIND
-}
-
-@(private = "file")
-max_prefix_len_in_branch :: proc "contextless" (d: ^rules.Description, br: Branch) -> int {
-	best := 0
-	for id in br {
-		if n := &d.nodes[id]; n.array >= 0 { best = max(best, len(d.arrays[n.array].prefix)) }
-	}
-	return best
-}
-
-@(private = "file")
-append_unique_node :: proc(dst: ^[dynamic]rules.Node_Index, id: rules.Node_Index) {
-	if id != rules.NONE && !slice.contains(dst[:], id) { append(dst, id) }
-}
-
-@(private = "file")
-collect_branch_member_candidates :: proc(d: ^rules.Description, br: Branch, exclude: string, out: ^[dynamic]string) {
-	for id in br {
-		n := &d.nodes[id]
-		if n.object < 0 { continue }
-		for m in d.objects[n.object].members {
-			if m.only_required || m.name == exclude || m.name == "" { continue }
-			if m.node != rules.NONE && is_false_node(d, m.node) { continue }
-			if !slice.contains(out[:], m.name) { append(out, m.name) }
-		}
-	}
-}
-
-// ---- "Did You Mean?" Bounded Damerau-Levenshtein ----
-
-@(private = "file")
-ascii_lower :: #force_inline proc "contextless" (c: u8) -> u8 {
-	return c + ('a' - 'A') if (c >= 'A' && c <= 'Z') else c
-}
-
-@(private = "file")
-damerau_levenshtein :: proc "contextless" (a, b: string, fold_case: bool) -> int {
-	na, nb := len(a), len(b)
-	if na == 0 { return nb }
-	if nb == 0 { return na }
-	if na > EDIT_DIST_MAX_LEN || nb > EDIT_DIST_MAX_LEN { return EDIT_DIST_MAX_LEN + 1 }
-	prev2, prev1, curr: [EDIT_DIST_MAX_LEN + 1]int
-	for j in 0 ..= nb { prev1[j] = j }
-	for i in 1 ..= na {
-		curr[0] = i
-		ca := ascii_lower(a[i - 1]) if fold_case else a[i - 1]
-		ca_prev := (ascii_lower(a[i - 2]) if fold_case else a[i - 2]) if i > 1 else u8(0)
-		for j in 1 ..= nb {
-			cb := ascii_lower(b[j - 1]) if fold_case else b[j - 1]
-			d := min(prev1[j] + 1, curr[j - 1] + 1, prev1[j - 1] + (0 if ca == cb else 1))
-			if i > 1 && j > 1 {
-				cb_prev := ascii_lower(b[j - 2]) if fold_case else b[j - 2]
-				if ca == cb_prev && ca_prev == cb { d = min(d, prev2[j - 2] + 1) }
-			}
-			curr[j] = d
-		}
-		prev2, prev1 = prev1, curr
-	}
-	return prev1[nb]
-}
-
-@(private = "file")
-best_did_you_mean :: proc "contextless" (key: string, candidates: []string) -> string {
-	if len(key) == 0 || len(candidates) == 0 || len(key) > EDIT_DIST_MAX_LEN { return "" }
-	max_dist := 1 if len(key) <= 2 else (2 if len(key) <= 5 else min(3, len(key) / 2))
-	best, best_ci, best_cs := "", max_dist + 1, max_dist + 2
-	for cand in candidates {
-		if len(cand) == 0 || len(cand) > EDIT_DIST_MAX_LEN || abs(len(key) - len(cand)) > max_dist { continue }
-		ci := damerau_levenshtein(key, cand, fold_case = true)
-		if ci > max_dist { continue }
-		cs := damerau_levenshtein(key, cand, fold_case = false)
-		if best == "" || ci < best_ci || (ci == best_ci && (cs < best_cs || (cs == best_cs && cand < best))) {
-			best, best_ci, best_cs = cand, ci, cs
-		}
-	}
-	return best
-}
-
-// Returns the closest candidate to `key` under Damerau-Levenshtein distance, or `""` if none is close.
-did_you_mean :: proc "contextless" (key: string, candidates: []string) -> string {
-	return best_did_you_mean(key, candidates)
-}
-
-// ---- Formatting & Deduplicated Error Emission ----
-
-@(private = "file")
-is_simple_ident :: proc "contextless" (s: string) -> bool {
-	if len(s) == 0 { return false }
-	c0 := s[0]
-	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_') { return false }
-	for c in transmute([]u8)s[1:] {
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { return false }
-	}
-	return true
-}
-
-@(private = "file")
-format_step_label :: proc(fc: ^Filter_Checker, step: tape.Step) -> string {
-	sb := strings.builder_make(0, 24, fc.scratch)
-	switch s in step {
-	case tape.Name:
-		name := string(s)
-		if is_simple_ident(name) { fmt.sbprintf(&sb, ".%s", name) } else { fmt.sbprintf(&sb, "[%q]", name) }
-	case tape.Index:
-		fmt.sbprintf(&sb, "[%d]", int(s))
-	case tape.All:
-		strings.write_string(&sb, "[*]" if fc.opts.lang == .Jsonpath else "[]")
-	case tape.Slice:
-		strings.write_byte(&sb, '[')
-		if s.lo != 0 || s.hi == nil { fmt.sbprintf(&sb, "%d", s.lo) }
-		strings.write_byte(&sb, ':')
-		if hi, ok := s.hi.?; ok { fmt.sbprintf(&sb, "%d", hi) }
-		strings.write_byte(&sb, ']')
-	case tape.Descend:
-		strings.write_string(&sb, "..")
-	}
-	return strings.to_string(sb)
-}
-
-@(private = "file")
-format_path :: proc(fc: ^Filter_Checker, steps: []tape.Step) -> string {
-	sb := strings.builder_make(0, 48, fc.scratch)
-	if fc.opts.lang == .Jsonpath { strings.write_byte(&sb, '$') }
-	for step, i in steps {
-		switch s in step {
-		case tape.Name:
-			name := string(s)
-			if fc.opts.lang == .Sql && i == 0 {
-				if is_simple_ident(name) { strings.write_string(&sb, name) } else { fmt.sbprintf(&sb, "%q", name) }
-			} else if is_simple_ident(name) { fmt.sbprintf(&sb, ".%s", name) } else if fc.opts.lang == .Jq && i == 0 { fmt.sbprintf(&sb, ".[%q]", name) } else { fmt.sbprintf(&sb, "[%q]", name) }
-		case tape.Index:
-			if fc.opts.lang == .Jq && i == 0 { strings.write_byte(&sb, '.') }
-			fmt.sbprintf(&sb, "[%d]", int(s))
-		case tape.All:
-			strings.write_string(&sb, "[*]" if fc.opts.lang == .Jsonpath else (".[]" if i == 0 else "[]"))
-		case tape.Slice:
-			if fc.opts.lang == .Jq && i == 0 { strings.write_byte(&sb, '.') }
-			strings.write_string(&sb, format_step_label(fc, s))
-		case tape.Descend:
-			strings.write_string(&sb, "..")
-		}
-	}
-	if strings.builder_len(sb) == 0 { strings.write_byte(&sb, '.') }
-	return strings.to_string(sb)
-}
-
-@(private = "file")
-format_kinds :: proc(fc: ^Filter_Checker, kinds: rules.Kinds) -> string {
-	if kinds == {} { return "never" }
-	names: [8]string
-	n := 0
-	if .Null in kinds { names[n] = "null"; n += 1 }
-	if .Bool in kinds { names[n] = "boolean"; n += 1 }
-	if .Number in kinds { names[n] = "number"; n += 1 } else if .Integer in kinds { names[n] = "integer"; n += 1 }
-	if .String in kinds { names[n] = "string"; n += 1 }
-	if .Bytes in kinds { names[n] = "bytes"; n += 1 }
-	if .Array in kinds { names[n] = "array"; n += 1 }
-	if .Object in kinds { names[n] = "object"; n += 1 }
-	if n == 1 { return names[0] }
-	sb := strings.builder_make(0, 32, fc.scratch)
-	for i in 0 ..< n {
-		if i > 0 { strings.write_string(&sb, " or " if i == n - 1 else ", ") }
-		strings.write_string(&sb, names[i])
-	}
-	return strings.to_string(sb)
-}
-
-@(private = "file")
-push_error :: proc(fc: ^Filter_Checker, e: Filter_Error) {
-	if fc.err != nil { return }
-	if len(fc.errors) >= fc.max_errors { fc.truncated = true; return }
-	for prev in fc.errors {
-		if prev.kind == e.kind && prev.path == e.path && prev.step == e.step { return }
-	}
-	a := fc.out_alloc
-	cloned := Filter_Error{kind = e.kind, tuple_len = e.tuple_len, index = e.index}
-	e1, e2, e3, e4, e5: runtime.Allocator_Error
-	cloned.path, e1 = strings.clone(e.path, a)
-	cloned.step, e2 = strings.clone(e.step, a)
-	cloned.expected, e3 = strings.clone(e.expected, a)
-	cloned.actual, e4 = strings.clone(e.actual, a)
-	cloned.suggestion, e5 = strings.clone(e.suggestion, a)
-	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil {
-		delete(cloned.path, a); delete(cloned.step, a); delete(cloned.expected, a); delete(cloned.actual, a); delete(cloned.suggestion, a)
-		fc.err = .Out_Of_Memory
-		return
-	}
-	if _, aerr := append(&fc.errors, cloned); aerr != nil {
-		delete(cloned.path, a); delete(cloned.step, a); delete(cloned.expected, a); delete(cloned.actual, a); delete(cloned.suggestion, a)
-		fc.err = aerr
-	}
-}
-
-@(private = "file")
-emit_unknown_member :: proc(fc: ^Filter_Checker, prefix: []tape.Step, key, suggestion: string) {
-	push_error(fc, {kind = .Unknown_Member, path = format_path(fc, prefix), step = key, suggestion = suggestion})
-}
-
-@(private = "file")
-emit_wrong_type :: proc(fc: ^Filter_Checker, prefix: []tape.Step, step_label, expected, actual: string) {
-	push_error(fc, {kind = .Wrong_Type, path = format_path(fc, prefix), step = step_label, expected = expected, actual = actual})
-}
-
-@(private = "file")
-emit_oob :: proc(fc: ^Filter_Checker, prefix: []tape.Step, idx, tuple_len: int) {
-	push_error(fc, {kind = .Index_Out_Of_Bounds, path = format_path(fc, prefix), step = format_step_label(fc, tape.Index(idx)), tuple_len = tuple_len, index = idx})
 }

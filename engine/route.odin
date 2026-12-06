@@ -217,8 +217,8 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 
 	// 5. Evaluate hints from `query.Plan` when available and whole builds are not forced.
 	if plan != nil && !opts.force_whole && !dups_build {
-	// Hint 2: Direct leaf/column projection with zero evaluator overhead.
-	if can_use_projection_direct(plan, entry, opts) && !(.Clark_Namespaces in entry.caps && xml_demand_has_clark(main)) {
+		// Hint 2: Direct leaf/column projection with zero evaluator overhead.
+		if can_use_projection_direct(plan, entry, opts) && !(.Clark_Namespaces in entry.caps && xml_demand_has_clark(main)) {
 			d.kind = .Projection_Direct
 			d.active_hint = .Projection_Direct
 			d.parallel = ((framing == .Lines && .Parallel_Lines in entry.caps) || (framing == .Seq && .Parallel_Seq in entry.caps)) &&

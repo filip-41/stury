@@ -86,7 +86,7 @@ format_value :: proc(m: ^Machine, name: string, v: query.Value) -> (res: query.V
 	case "urid":
 		x, ok := decode_uri_utf8(h, s) or_return
 		if !ok {
-			return query.NULL, cannot_decode(m, t, "is not a valid uri encoding")
+			return query.NULL, raise_typed(m, t, " is not a valid uri encoding")
 		}
 		return x, .Ok
 	case "base64":
@@ -104,7 +104,7 @@ format_value :: proc(m: ^Machine, name: string, v: query.Value) -> (res: query.V
 		}
 		x, fault := query.decode_base(h, in_s, .Base64 if is_64 else .Base32) or_return
 		if fault != .None {
-			return query.NULL, cannot_decode(m, t, base_fault_text(fault, "base64" if is_64 else "base32"))
+			return query.NULL, raise_typed(m, t, base_fault_text(fault, "base64" if is_64 else "base32"))
 		}
 		return x, .Ok
 	}
@@ -114,18 +114,9 @@ format_value :: proc(m: ^Machine, name: string, v: query.Value) -> (res: query.V
 @(private)
 base_fault_text :: proc(fault: query.Decode_Fault, base: string) -> string {
 	if fault == .Lone_Digit {
-		return "trailing base64 byte found"
+		return " trailing base64 byte found"
 	}
-	return "is not valid base64 data" if base == "base64" else "is not valid base32 data"
-}
-
-@(private)
-cannot_decode :: proc(m: ^Machine, t: query.Value, why: string) -> query.Status {
-	out := make([dynamic]u8, m.h.allocator)
-	defer delete(out)
-	typed(m.h, &out, t)
-	append_all_str(&out, " ", why)
-	return raise_owned_text(m, string(out[:]))
+	return " is not valid base64 data" if base == "base64" else " is not valid base32 data"
 }
 
 // Percent-decodes `s` and rejects invalid UTF-8 byte sequences, matching jq 1.8.2's `@urid`.
@@ -165,7 +156,7 @@ decode_uri_utf8 :: proc(h: ^query.Heap, s: string) -> (res: query.Value, ok: boo
 	return v, true, .Ok
 }
 
-@(private)
+@(private = "file")
 escape_html :: proc(h: ^query.Heap, s: string) -> (query.Value, query.Status) {
 	out, aerr := make([dynamic]u8, 0, len(s), query.heap_allocator(h))
 	if aerr != nil {
@@ -190,8 +181,20 @@ escape_html :: proc(h: ^query.Heap, s: string) -> (query.Value, query.Status) {
 	return query.text_value(h, string(out[:]))
 }
 
+@(private = "file")
+push_byte :: #force_inline proc(h: ^query.Heap, out: ^[dynamic]u8, b: u8) -> query.Status {
+	_, err := append(out, b)
+	return .Ok if err == nil else query.fail_memory(h)
+}
+
+@(private = "file")
+push_str :: #force_inline proc(h: ^query.Heap, out: ^[dynamic]u8, s: string) -> query.Status {
+	_, err := append(out, s)
+	return .Ok if err == nil else query.fail_memory(h)
+}
+
 // `@csv` or `@tsv` of an array.
-@(private)
+@(private = "file")
 format_row :: proc(m: ^Machine, v: query.Value, csv: bool) -> (res: query.Value, status: query.Status) {
 	h := m.h
 	if query.type_of(v) != .Array {
@@ -203,14 +206,14 @@ format_row :: proc(m: ^Machine, v: query.Value, csv: bool) -> (res: query.Value,
 	defer delete(out)
 	for x, i in query.items_of(a) {
 		if i > 0 {
-			append(&out, ',' if csv else '\t')
+			push_byte(h, &out, ',' if csv else '\t') or_return
 		}
 		switch query.type_of(x) {
 		case .Absent, .Null:
 		case .False:
-			append(&out, "false")
+			push_str(h, &out, "false") or_return
 		case .True:
-			append(&out, "true")
+			push_str(h, &out, "true") or_return
 		case .Number:
 			if !math.is_nan(query.as_f64(x)) {
 				query.write_json(h, &out, x, {double = jq_double, too_deep = TOO_DEEP}) or_return
@@ -218,24 +221,24 @@ format_row :: proc(m: ^Machine, v: query.Value, csv: bool) -> (res: query.Value,
 		case .String:
 			s := query.text_of(x)
 			if csv {
-				append(&out, '"')
+				push_byte(h, &out, '"') or_return
 				for c in transmute([]u8)s {
 					switch c {
-					case '"': append(&out, `""`)
-					case 0:   append(&out, `\0`)
-					case:     append(&out, c)
+					case '"': push_str(h, &out, `""`) or_return
+					case 0:   push_str(h, &out, `\0`) or_return
+					case:     push_byte(h, &out, c) or_return
 					}
 				}
-				append(&out, '"')
+				push_byte(h, &out, '"') or_return
 			} else {
 				for c in transmute([]u8)s {
 					switch c {
-					case '\\': append(&out, `\\`)
-					case '\t': append(&out, `\t`)
-					case '\n': append(&out, `\n`)
-					case '\r': append(&out, `\r`)
-					case 0:    append(&out, `\0`)
-					case:      append(&out, c)
+					case '\\': push_str(h, &out, `\\`) or_return
+					case '\t': push_str(h, &out, `\t`) or_return
+					case '\n': push_str(h, &out, `\n`) or_return
+					case '\r': push_str(h, &out, `\r`) or_return
+					case 0:    push_str(h, &out, `\0`) or_return
+					case:      push_byte(h, &out, c) or_return
 					}
 				}
 			}
@@ -243,11 +246,11 @@ format_row :: proc(m: ^Machine, v: query.Value, csv: bool) -> (res: query.Value,
 			b64 := query.encode_base(h, string(query.bytes_of(x)), .Base64, true) or_return
 			defer query.release(h, b64)
 			if csv {
-				append(&out, '"')
-				append(&out, query.text_of(b64))
-				append(&out, '"')
+				push_byte(h, &out, '"') or_return
+				push_str(h, &out, query.text_of(b64)) or_return
+				push_byte(h, &out, '"') or_return
 			} else {
-				append(&out, query.text_of(b64))
+				push_str(h, &out, query.text_of(b64)) or_return
 			}
 		case .Array, .Object:
 			return query.NULL, raise_typed(m, x, " is not valid in a csv row" if csv else " is not valid in a tsv row")
@@ -257,42 +260,42 @@ format_row :: proc(m: ^Machine, v: query.Value, csv: bool) -> (res: query.Value,
 }
 
 // `@sh`: a string quoted for a POSIX shell, or an array's scalars each so, spaced.
-@(private)
+@(private = "file")
 format_shell :: proc(m: ^Machine, v: query.Value) -> (res: query.Value, status: query.Status) {
 	h := m.h
-	a := v
+	a := query.ABSENT
+	defer query.release(h, a)
 	if query.type_of(v) != .Array {
 		a = query.make_array(h, 1) or_return
 		query.append_owned(h, &a, query.retain(v)) or_return
 	} else {
 		a = query.built(h, v) or_return
 	}
-	defer query.release(h, a)
 	out := make([dynamic]u8, query.heap_allocator(h))
 	defer delete(out)
 	for x, i in query.items_of(a) {
 		if i > 0 {
-			append(&out, ' ')
+			push_byte(h, &out, ' ') or_return
 		}
 		#partial switch query.type_of(x) {
 		case .Array, .Object:
 			return query.NULL, raise_typed(m, x, " can not be escaped for shell")
 		case .String:
-			append(&out, '\'')
+			push_byte(h, &out, '\'') or_return
 			for c in transmute([]u8)query.text_of(x) {
 				switch c {
-				case '\'': append(&out, `'\''`)
-				case 0:    append(&out, `\0`)
-				case:      append(&out, c)
+				case '\'': push_str(h, &out, `'\''`) or_return
+				case 0:    push_str(h, &out, `\0`) or_return
+				case:      push_byte(h, &out, c) or_return
 				}
 			}
-			append(&out, '\'')
+			push_byte(h, &out, '\'') or_return
 		case .Bytes:
 			b64 := query.encode_base(h, string(query.bytes_of(x)), .Base64, true) or_return
 			defer query.release(h, b64)
-			append(&out, '\'')
-			append(&out, query.text_of(b64))
-			append(&out, '\'')
+			push_byte(h, &out, '\'') or_return
+			push_str(h, &out, query.text_of(b64)) or_return
+			push_byte(h, &out, '\'') or_return
 		case:
 			query.write_json(h, &out, x, {double = jq_double, too_deep = TOO_DEEP}) or_return
 		}

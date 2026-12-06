@@ -84,6 +84,9 @@ finish_spine_gather :: proc(dec: ^Decision, src: []u8, item_outputs: [][]u8, cb:
 // preserving strict element order cleanly (`.Stream`, `.Collect`, `.Reduce`, `.Length`).
 @(private)
 exec_spine_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec_Options) -> Exec_Result {
+	if plan == nil {
+		return spine_fallback_whole(dec, src, opts)
+	}
 	sp := &plan.hints.split
 	is_length := sp.kind == .Length && sp.has_each
 	is_gather := sp.kind == .Collect || sp.kind == .Reduce

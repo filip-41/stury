@@ -78,10 +78,7 @@ run_init_steps :: proc(run: ^Run, prog: ^Program, h: ^query.Heap, globals: []que
 
 @(private)
 run_init_opts :: proc(run: ^Run, prog: ^Program, h: ^query.Heap, globals: []query.Value, opts: Run_Options) {
-	run_init_steps(run, prog, h, globals, opts.hooks, opts.steps, opts.cancel, opts.keep_origins)
-	run.m.embed_vars = opts.embed_vars
-	run.m.embed_depth = opts.embed_depth
-	run.m.max_embed_depth = opts.max_embed_depth
+	run_init_hooks_opts(run, prog, h, globals, nil, opts)
 }
 
 @(private)
@@ -122,6 +119,11 @@ run_exec :: proc(run: ^Run, input: query.Value, out: Output, data: rawptr, count
 	if m.h.tainted {
 		query.release(m.h, input)
 		return 0, .Tainted
+	}
+	if len(m.globals) < len(m.prog.globals) {
+		query.release(m.h, input)
+		_ = query.fail(m.h, .Memory, .None)
+		return 0, .Failed
 	}
 	query.regex_cache_trim(&m.regexes)
 	m.out, m.out_data = out, data

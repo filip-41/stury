@@ -195,13 +195,16 @@ detect_format :: proc(src: []u8, allocator := context.allocator) -> (entry: Form
 		}
 	}
 
+	tried_json := false
 	if first == '{' || (first == '/' && p + 1 < len(src) && (src[p + 1] == '/' || src[p + 1] == '*')) {
+		tried_json = true
 		if e, fr, hit := detect_json_family(src, allocator); hit {
 			return e, fr, true
 		}
 	}
 
 	if first == '[' {
+		tried_json = true
 		if e, fr, hit := detect_json_family(src, allocator); hit {
 			return e, fr, true
 		}
@@ -216,8 +219,9 @@ detect_format :: proc(src: []u8, allocator := context.allocator) -> (entry: Form
 		}
 	}
 
-	if first == '"' || first == '\'' || (first >= '0' && first <= '9') || first == '-' || first == '+' || first == '.' ||
-	   first == 't' || first == 'f' || first == 'n' || first == 'I' || first == 'N' {
+	if !tried_json && (first == '"' || first == '\'' || (first >= '0' && first <= '9') || first == '-' || first == '+' || first == '.' ||
+	   first == 't' || first == 'f' || first == 'n' || first == 'I' || first == 'N') {
+		tried_json = true
 		if e, fr, hit := detect_json_family(src, allocator); hit {
 			return e, fr, true
 		}
@@ -235,6 +239,9 @@ detect_format :: proc(src: []u8, allocator := context.allocator) -> (entry: Form
 		}
 	}
 
+	if tried_json {
+		return {}, .Single, false
+	}
 	return detect_json_family(src, allocator)
 }
 
@@ -286,7 +293,7 @@ looks_binary_cbor :: proc "contextless" (src: []u8) -> bool #no_bounds_check {
 			}
 		}
 	}
-	return utf_len == 0 || !utf8.valid_string(string(src[:utf_len]))
+	return !utf8.valid_string(string(src[:utf_len]))
 }
 
 @(private = "file")

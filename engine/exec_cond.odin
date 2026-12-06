@@ -8,6 +8,11 @@ import "stury:lib/query"
 // record/document only when the predicate matches.
 @(private)
 exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec_Options, start_pos: u64 = 0) -> Exec_Result {
+	if plan == nil {
+		fb := opts^
+		fb.fast_json = .None
+		return exec_whole(dec, src, &fb) if dec.framing == .Single else exec_records(plan, dec, src, &fb, dec.parallel)
+	}
 	cw := &plan.hints.conditional
 	num_pred := opts.direct_num_pred if opts.direct_num_pred.active else cw.num_pred
 	can_dsv_num := num_pred.active && .Tabular_Header in dec.entry.caps && dec.framing == .Lines && opts.coalesce_emit && (opts.direct_tabular_cond || opts.fast_json != .None)
@@ -152,7 +157,7 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 	return res
 }
 
-@(private)
+@(private = "file")
 eval_predicate_doc :: proc(
 	doc: ^tape.Document,
 	cw: ^query.Conditional_Whole,

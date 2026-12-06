@@ -111,7 +111,7 @@ explain_plan :: proc(plan: ^query.Plan, allocator := context.allocator) -> strin
 
 @(require_results)
 explain :: proc(plan: ^query.Plan, decision: ^Decision, allocator := context.allocator) -> string {
-	b := strings.builder_make(allocator)
+	b := strings.builder_make_len_cap(0, 256, allocator)
 	explain_to(&b, plan, decision)
 	return strings.to_string(b)
 }
@@ -180,7 +180,9 @@ format_plan :: proc(b: ^strings.Builder, p: ^query.Plan) {
 		format_source_demand(b, &aux.demand)
 		strings.write_byte(b, '\n')
 	}
-	format_embed_summaries(b, p.embeds, 0)
+	if len(p.embeds) > 0 {
+		format_embed_summaries(b, p.embeds, 0)
+	}
 	if len(p.serial_why) > 0 {
 		strings.write_string(b, "serial:")
 		for why, i in p.serial_why {
@@ -227,10 +229,32 @@ format_plan :: proc(b: ^strings.Builder, p: ^query.Plan) {
 	}
 }
 
-@(private = "file")
-format_embed_summaries :: proc(b: ^strings.Builder, embeds: []query.Embed_Plan_Summary, indent: int) {
-	for &em in embeds {
-		for _ in 0 ..< indent {
+@(private = "file", cold)
+format_embed_summaries :: #force_no_inline proc(b: ^strings.Builder, embeds: []query.Embed_Plan_Summary, indent: int) {
+	if len(embeds) == 0 {
+		return
+	}
+	Frame :: struct {
+		items:  []query.Embed_Plan_Summary,
+		idx:    int,
+		indent: int,
+	}
+	alloc := b.buf.allocator if b.buf.allocator.procedure != nil else context.allocator
+	stack := make([dynamic]Frame, 0, 8, alloc)
+	defer delete(stack)
+	if _, err := append(&stack, Frame{items = embeds, idx = 0, indent = indent}); err != nil {
+		return
+	}
+	for len(stack) > 0 {
+		top := &stack[len(stack) - 1]
+		if top.idx >= len(top.items) {
+			pop(&stack)
+			continue
+		}
+		em := &top.items[top.idx]
+		cur_indent := top.indent
+		top.idx += 1
+		for _ in 0 ..< cur_indent {
 			strings.write_string(b, "  ")
 		}
 		tgt := em.target if len(em.target) > 0 else "_"
@@ -245,7 +269,9 @@ format_embed_summaries :: proc(b: ^strings.Builder, embeds: []query.Embed_Plan_S
 		format_source_demand(b, &em.demand)
 		strings.write_byte(b, '\n')
 		if len(em.children) > 0 {
-			format_embed_summaries(b, em.children, indent + 1)
+			if _, err := append(&stack, Frame{items = em.children, idx = 0, indent = cur_indent + 1}); err != nil {
+				return
+			}
 		}
 	}
 }
@@ -294,7 +320,7 @@ format_steps :: proc(b: ^strings.Builder, steps: []tape.Step) {
 	for s in steps {
 		switch step in s {
 		case tape.Name:
-			if name_is_identifier(string(step)) {
+			if is_simple_ident(string(step)) {
 				strings.write_byte(b, '.')
 				strings.write_string(b, string(step))
 			} else {
@@ -321,21 +347,6 @@ format_steps :: proc(b: ^strings.Builder, steps: []tape.Step) {
 			strings.write_string(b, "..")
 		}
 	}
-}
-
-// Whether `name` reads back as a bare `.name` step: a letter or `_` first, then letters, numerals or `_`.
-@(private = "file")
-name_is_identifier :: proc "contextless" (name: string) -> bool {
-	if len(name) == 0 {
-		return false
-	}
-	for c, i in transmute([]u8)name {
-		letter := c | 0x20 >= 'a' && c | 0x20 <= 'z' || c == '_'
-		if !letter && (i == 0 || c - '0' >= 10) {
-			return false
-		}
-	}
-	return true
 }
 
 Plan_Pin :: struct {
@@ -374,18 +385,22 @@ destroy_plan_pin :: proc(pin: ^Plan_Pin, allocator := context.allocator) {
 	pin^ = {}
 }
 
-explain_pin_json_to :: proc(b: ^strings.Builder, decision: ^Decision) {
-	pin := plan_pin_of(decision)
-	alloc := b.buf.allocator if b.buf.allocator.procedure != nil else context.allocator
-	_ = json.marshal_to(strings.to_writer(b), &pin, allocator = alloc)
-	strings.write_byte(b, '\n')
-}
-
 @(require_results)
 explain_pin_json :: proc(decision: ^Decision, allocator := context.allocator) -> string {
-	b := strings.builder_make(allocator)
-	explain_pin_json_to(&b, decision)
-	return strings.to_string(b)
+	pin := plan_pin_of(decision)
+	buf := make([dynamic]u8, 0, 160, allocator)
+	append(&buf, `{"route":`)
+	_ = append_json_string(&buf, pin.route)
+	append(&buf, `,"framing":`)
+	_ = append_json_string(&buf, pin.framing)
+	append(&buf, `,"parallel":true,"hint":` if pin.parallel else `,"parallel":false,"hint":`)
+	_ = append_json_string(&buf, pin.hint)
+	append(&buf, `,"demand_kind":`)
+	_ = append_json_string(&buf, pin.demand_kind)
+	append(&buf, `,"format":`)
+	_ = append_json_string(&buf, pin.format)
+	append(&buf, "}\n")
+	return string(buf[:])
 }
 
 @(require_results)

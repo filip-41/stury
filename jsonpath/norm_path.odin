@@ -1,7 +1,6 @@
 package jsonpath
 
 import "base:runtime"
-import "core:strconv"
 import "core:strings"
 import "stury:lib/query"
 
@@ -21,24 +20,68 @@ Path_Seg :: struct {
 	index:   i64,         // `.Index` (always >= 0)
 }
 
-// Appends a normalized index segment (`[0]`) to `b`.
+@(private = "file", require_results)
+ensure_path_room :: #force_inline proc(b: ^strings.Builder, extra: int) -> runtime.Allocator_Error {
+	need := len(b.buf) + extra
+	if need > cap(b.buf) {
+		reserve(&b.buf, max(cap(b.buf) * 2, need)) or_return
+	}
+	return nil
+}
+
+// Appends a normalized index segment (`[0]`) to `b`. Caller guarantees `idx >= 0`.
 @(private, require_results)
 append_norm_index :: #force_inline proc(b: ^strings.Builder, idx: i64) -> runtime.Allocator_Error {
-	num_buf: [28]u8 = ---
-	num_buf[0] = '['
-	digits := strconv.write_int(num_buf[1:25], idx, 10)
-	num_buf[1 + len(digits)] = ']'
-	_, err := append(&b.buf, ..num_buf[:len(digits) + 2])
-	return err
+	num_buf: [24]u8 = ---
+	p := len(num_buf) - 1
+	num_buf[p] = ']'
+	u := u64(idx)
+	for {
+		p -= 1
+		num_buf[p] = u8('0' + u % 10)
+		u /= 10
+		if u == 0 {
+			break
+		}
+	}
+	p -= 1
+	num_buf[p] = '['
+	n := len(num_buf) - p
+	ensure_path_room(b, n) or_return
+	cur_len := len(b.buf)
+	non_zero_resize(&b.buf, cur_len + n)
+	#no_bounds_check for i in 0 ..< n {
+		b.buf[cur_len + i] = num_buf[p + i]
+	}
+	return nil
 }
 
 // Appends a normalized name segment (`['name']`) to `b`.
 @(private, require_results)
 append_norm_name :: #force_inline proc(b: ^strings.Builder, name: string) -> runtime.Allocator_Error {
-	append(&b.buf, "['") or_return
-	write_norm_name(b, name) or_return
-	append(&b.buf, "']") or_return
-	return nil
+	plain := true
+	#no_bounds_check for i in 0 ..< len(name) {
+		c := name[i]
+		if c < 0x20 || c == '\'' || c == '\\' {
+			plain = false
+			break
+		}
+	}
+	if plain {
+		n := len(name)
+		ensure_path_room(b, n + 4) or_return
+		cur_len := len(b.buf)
+		non_zero_resize(&b.buf, cur_len + n + 4)
+		#no_bounds_check {
+			b.buf[cur_len] = '['
+			b.buf[cur_len + 1] = '\''
+			copy(b.buf[cur_len + 2:], name)
+			b.buf[cur_len + 2 + n] = '\''
+			b.buf[cur_len + 3 + n] = ']'
+		}
+		return nil
+	}
+	return append_norm_name_escaped(b, name)
 }
 
 // Formats `segs` as an RFC 9535 §2.7 normalized path into `b` (clearing `b` first).
@@ -57,13 +100,14 @@ format_norm_path :: proc(b: ^strings.Builder, segs: []Path_Seg) -> runtime.Alloc
 	return nil
 }
 
-// Writes `name` escaped per RFC 9535 §2.7 `normal-single-quoted`:
+// Writes `['name']` with RFC 9535 §2.7 `normal-single-quoted` escaping:
 // `\b`, `\f`, `\n`, `\r`, `\t`, `\'`, `\\`, and `\u00xx` (lowercase hex) for other U+0000..U+001F.
 // All other characters (including `"`, `/`, U+007F, and non-ASCII UTF-8) are written verbatim.
-@(private, require_results)
-write_norm_name :: proc(b: ^strings.Builder, name: string) -> runtime.Allocator_Error {
+@(private = "file", cold, require_results)
+append_norm_name_escaped :: proc(b: ^strings.Builder, name: string) -> runtime.Allocator_Error {
 	@(rodata, static)
 	HEX := "0123456789abcdef"
+	append(&b.buf, "['") or_return
 	start := 0
 	for i := 0; i < len(name); i += 1 {
 		c := name[i]
@@ -98,5 +142,6 @@ write_norm_name :: proc(b: ^strings.Builder, name: string) -> runtime.Allocator_
 	if start < len(name) {
 		append(&b.buf, name[start:]) or_return
 	}
+	append(&b.buf, "']") or_return
 	return nil
 }

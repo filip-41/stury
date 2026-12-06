@@ -2,17 +2,16 @@ package sql
 
 import "base:runtime"
 import "core:mem"
-import "core:slice"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
-// `query.Plan` demand extraction (main + aux + URIs + embeds), Hints 1/2/3 (`sql_nulls`),
-// `static_paths` for `check --filter`, and `compose_sql_plan` for `~sql(...)` embeds.
+// `query.Plan` demand extraction (main + aux + URIs) and plan assembly.
+// Embedded demand composition lives in `plan_embed.odin`; engine hints and `static_paths` live in `plan_hints.odin`.
 
-@(private = "file")
+@(private)
 MAX_PLAN_RAW_PATHS :: query.MAX_DEMAND_PATHS * 4
 
-@(private = "file")
+@(private)
 Source_Collector :: struct {
 	name:   string,
 	is_uri: bool,
@@ -22,7 +21,7 @@ Source_Collector :: struct {
 	paths:  [dynamic]query.Demand_Path,
 }
 
-@(private = "file")
+@(private)
 Demand_Set :: struct {
 	prog:           ^Program,
 	scratch:        runtime.Allocator,
@@ -38,7 +37,7 @@ Demand_Set :: struct {
 	err:            runtime.Allocator_Error,
 }
 
-@(private = "file")
+@(private)
 get_aux_collector :: proc(ds: ^Demand_Set, name: string, is_uri := false) -> ^Source_Collector {
 	for &a in ds.aux {
 		if a.name == name {
@@ -55,7 +54,7 @@ get_aux_collector :: proc(ds: ^Demand_Set, name: string, is_uri := false) -> ^So
 	return &ds.aux[len(ds.aux) - 1]
 }
 
-@(private = "file")
+@(private)
 add_source_path :: proc(ds: ^Demand_Set, sc: ^Source_Collector, prefix, steps: []tape.Step, grain: tape.Grain, insert_all := false) {
 	if ds.err != nil || sc == nil || sc.whole {
 		return
@@ -84,7 +83,7 @@ add_source_path :: proc(ds: ^Demand_Set, sc: ^Source_Collector, prefix, steps: [
 	}
 }
 
-@(private = "file")
+@(private)
 merge_source_demand_into :: proc(ds: ^Demand_Set, sc: ^Source_Collector, prefix: []tape.Step, sd: ^query.Source_Demand) {
 	if ds.err != nil || sc == nil || sd == nil {
 		return
@@ -110,7 +109,7 @@ merge_source_demand_into :: proc(ds: ^Demand_Set, sc: ^Source_Collector, prefix:
 	}
 }
 
-@(private = "file")
+@(private)
 add_serial_why :: proc(ds: ^Demand_Set, why: string) {
 	if why == "" || in_name_list(ds.extra_serial[:], why) {
 		return
@@ -120,48 +119,8 @@ add_serial_why :: proc(ds: ^Demand_Set, why: string) {
 	}
 }
 
-@(private = "file")
-record_embed_summary :: proc(
-	ds: ^Demand_Set,
-	ep: ^query.Embed_Program,
-	role: query.Embed_Role,
-	target: string,
-	inner: ^query.Plan,
-) {
-	if ds.err != nil || ep == nil || inner == nil {
-		return
-	}
-	// Deduplicate identical summaries so repeated visits never bloat `--explain`.
-	for ex in ds.embeds {
-		if ex.lang == ep.lang && ex.role == role && ex.target == target && ex.src_brief == ep.src_brief {
-			return
-		}
-	}
-	s := query.Embed_Plan_Summary{
-		lang      = ep.lang,
-		role      = role,
-		target    = target,
-		src_brief = ep.src_brief,
-		demand    = query.clone_source_demand(inner.main, ds.scratch),
-	}
-	if len(inner.serial_why) > 0 {
-		sw, serr := make([]string, len(inner.serial_why), ds.scratch)
-		if serr != nil { ds.err = serr; return }
-		copy(sw, inner.serial_why)
-		s.serial_why = sw
-	}
-	if len(inner.embeds) > 0 {
-		kids, kerr := query.clone_embed_summaries(inner.embeds, ds.scratch)
-		if kerr != nil { ds.err = kerr; return }
-		s.children = kids
-	}
-	if _, aerr := append(&ds.embeds, s); aerr != nil {
-		ds.err = aerr
-	}
-}
-
 // Per-table scratch demand collector for statements with joins, UNNEST, LATERAL, or embedded tables.
-@(private = "file")
+@(private)
 Table_Need_Map :: struct {
 	stmt:          ^Select_Stmt,
 	outer_map:     ^Table_Need_Map,
@@ -170,28 +129,33 @@ Table_Need_Map :: struct {
 }
 
 @(private = "file")
-mark_table_whole :: proc(ds: ^Demand_Set, tmap: ^Table_Need_Map, ti: int) {
+mark_table_whole :: proc(tmap: ^Table_Need_Map, ti: int) {
 	if tmap == nil || ti < 0 || ti >= len(tmap.slots) {
 		return
 	}
 	tmap.slots[ti].whole = true
 	tmap.slots[ti].reason = .Identity
-	_ = ds
 }
 
 // Resolves `outer_idx` into the exact `(Table_Need_Map, slot_index)` along the nested `LATERAL` chain,
 // matching `build_outer_tables`'s `[ancestors..., preceding_local...]` layout.
-@(private = "file")
+@(private)
 outer_slot_at :: proc(tmap: ^Table_Need_Map, outer_idx: int) -> ^Source_Collector {
 	if tmap == nil || tmap.outer_map == nil || outer_idx < 0 {
 		return nil
 	}
 	// Walk up `outer_map` chain to collect maps in outermost-to-innermost order.
-	chain: [64]^Table_Need_Map
+	chain: [256]^Table_Need_Map
 	n := 0
-	for cur := tmap.outer_map; cur != nil && n < len(chain); cur = cur.outer_map {
+	cur := tmap.outer_map
+	for cur != nil && n < len(chain) {
 		chain[n] = cur
 		n += 1
+		cur = cur.outer_map
+	}
+	if cur != nil {
+		// Depth exceeded static chain capacity; caller falls back cleanly.
+		return nil
 	}
 	rem := outer_idx
 	for i := n - 1; i >= 0; i -= 1 {
@@ -219,6 +183,9 @@ record_slot_access :: proc(ds: ^Demand_Set, tmap: ^Table_Need_Map, ti: int, is_o
 		}
 		if sc := outer_slot_at(tmap, ti); sc != nil {
 			add_source_path(ds, sc, nil, steps, grain)
+		} else {
+			ds.main.whole, ds.main.reason = true, .Whole_Op
+			ds.main_doc.whole, ds.main_doc.reason = true, .Whole_Op
 		}
 		return
 	}
@@ -246,7 +213,7 @@ record_slot_access :: proc(ds: ^Demand_Set, tmap: ^Table_Need_Map, ti: int, is_o
 	add_source_path(ds, &tmap.slots[ti], nil, steps, grain)
 }
 
-@(private = "file")
+@(private)
 collect_expr_demands :: proc(ds: ^Demand_Set, tmap: ^Table_Need_Map, e: ^Expr, grain: tape.Grain, depth := 0) {
 	if e == nil || ds.err != nil {
 		return
@@ -266,6 +233,9 @@ collect_expr_demands :: proc(ds: ^Demand_Set, tmap: ^Table_Need_Map, e: ^Expr, g
 			if e.is_outer {
 				if sc := outer_slot_at(tmap, e.table_idx); sc != nil {
 					sc.whole, sc.reason = true, .Identity
+				} else {
+					ds.main.whole, ds.main.reason = true, .Whole_Op
+					ds.main_doc.whole, ds.main_doc.reason = true, .Whole_Op
 				}
 			} else if tmap != nil && e.table_idx >= 0 && e.table_idx < len(tmap.slots) {
 				tmap.slots[e.table_idx].whole = true
@@ -304,99 +274,6 @@ collect_expr_demands :: proc(ds: ^Demand_Set, tmap: ^Table_Need_Map, e: ^Expr, g
 	case .Embed, .Array_Embed, .Exists_Embed:
 		collect_scalar_embed_demand(ds, tmap, e, grain, depth + 1)
 	}
-}
-
-@(private = "file")
-collect_scalar_embed_demand :: proc(ds: ^Demand_Set, tmap: ^Table_Need_Map, e: ^Expr, grain: tape.Grain, depth: int) {
-	if ds.prog == nil || e.embed_idx < 0 || e.embed_idx >= len(ds.prog.embeds) {
-		collect_expr_demands(ds, tmap, e.a, .Whole, depth)
-		return
-	}
-	ep := &ds.prog.embeds[e.embed_idx]
-	// For `.Exists_Embed` (`EXISTS(~...)`) or `~... IS [NOT] NULL` (`grain == .Exists`),
-	// pass `Partial [{steps = nil, grain = .Exists}]` (NEVER `.None`!) so `~jq('.', payload) IS NOT NULL`
-	// still demands `payload` with `.Exists` grain instead of dropping it!
-	exists_path := [1]query.Demand_Path{{steps = nil, grain = .Exists}}
-	out_need := query.Source_Demand{mode = .Whole, reason = .Identity}
-	if e.kind == .Exists_Embed || grain == .Exists {
-		out_need = {mode = .Partial, paths = exists_path[:]}
-	}
-	inner_plan: query.Plan
-	composed := false
-	if ep.provider.compose_plan != nil {
-		inner_plan, composed = ep.provider.compose_plan(ep.provider.ctx, ep.handle, out_need, nil, ds.scratch)
-	}
-	defer if composed {
-		query.destroy_plan(&inner_plan)
-	}
-
-	target_label := "."
-	target_ti := 0
-	target_outer := false
-	target_prefix: []tape.Step
-	can_prefix := false
-	if e.a == nil {
-		can_prefix = true
-	} else if e.a.kind == .Path && e.a.alias_ref < 0 && e.a.table_idx >= 0 {
-		if e.a.whole_row {
-			target_ti = e.a.table_idx
-			target_outer = e.a.is_outer
-			can_prefix = true
-		} else if is_static_path_expr(e.a) {
-			target_ti = e.a.table_idx
-			target_outer = e.a.is_outer
-			target_prefix = e.a.steps
-			can_prefix = true
-			if len(e.a.parts) > 0 && e.a.parts[len(e.a.parts) - 1].kind == .Name {
-				target_label = e.a.parts[len(e.a.parts) - 1].name
-			}
-		}
-	}
-
-	if !composed {
-		if e.a == nil {
-			if tmap != nil && len(tmap.slots) > 0 {
-				tmap.slots[0].whole = true
-				tmap.slots[0].reason = .Whole_Op
-			}
-		} else {
-			collect_expr_demands(ds, tmap, e.a, .Whole, depth)
-		}
-		return
-	}
-
-	for sw in inner_plan.serial_why {
-		add_serial_why(ds, sw)
-	}
-	for &au in inner_plan.aux {
-		asc := get_aux_collector(ds, au.name, au.is_uri)
-		merge_source_demand_into(ds, asc, nil, &au.demand)
-	}
-	record_embed_summary(ds, ep, .Scalar, target_label, &inner_plan)
-
-	if !can_prefix {
-		if inner_plan.main.facts {
-			ds.main.facts = true
-			ds.main_doc.facts = true
-			if ds.prog != nil {
-				ds.prog.uses_facts = true
-			}
-		}
-		collect_expr_demands(ds, tmap, e.a, .Whole, depth)
-		return
-	}
-	if target_outer {
-		if sc := outer_slot_at(tmap, target_ti); sc != nil {
-			merge_source_demand_into(ds, sc, target_prefix, &inner_plan.main)
-		}
-		return
-	}
-	if tmap == nil || target_ti < 0 || target_ti >= len(tmap.slots) {
-		merge_source_demand_into(ds, &ds.main, target_prefix, &inner_plan.main)
-		merge_source_demand_into(ds, &ds.main_doc, target_prefix, &inner_plan.main)
-		return
-	}
-	merge_source_demand_into(ds, &tmap.slots[target_ti], target_prefix, &inner_plan.main)
 }
 
 @(private = "file")
@@ -466,10 +343,10 @@ collect_stmt_demands :: proc(ds: ^Demand_Set, stmt: ^Select_Stmt, outer_map: ^Ta
 		switch item.kind {
 		case .Star:
 			for k in 0 ..< stmt.table_count {
-				mark_table_whole(ds, &tmap, k)
+				mark_table_whole(&tmap, k)
 			}
 		case .Table_Star:
-			mark_table_whole(ds, &tmap, item.table_idx)
+			mark_table_whole(&tmap, item.table_idx)
 		case .Expr:
 			collect_expr_demands(ds, &tmap, item.expr, .Whole)
 		}
@@ -587,147 +464,7 @@ collect_stmt_demands :: proc(ds: ^Demand_Set, stmt: ^Select_Stmt, outer_map: ^Ta
 	}
 }
 
-@(private = "file")
-flush_table_embed_demand :: proc(
-	ds: ^Demand_Set,
-	stmt: ^Select_Stmt,
-	tmap: ^Table_Need_Map,
-	slot_idx: int,
-	tbl: Table_Ref,
-	slot: ^Source_Collector,
-) {
-	if ds.prog == nil || tbl.embed_idx < 0 || tbl.embed_idx >= len(ds.prog.embeds) {
-		return
-	}
-	ep := &ds.prog.embeds[tbl.embed_idx]
-	eff_slot := slot
-	unwrapped_slot: Source_Collector
-	if len(tbl.col_aliases) == 1 {
-		unwrapped_slot = {
-			whole  = slot.whole,
-			reason = slot.reason,
-			facts  = slot.facts,
-		}
-		unwrapped_slot.paths.allocator = ds.scratch
-		alias_col := tbl.col_aliases[0]
-		if !unwrapped_slot.whole {
-			for p in slot.paths {
-				if len(p.steps) == 0 {
-					unwrapped_slot.whole, unwrapped_slot.reason = true, .Whole_Op
-					break
-				}
-				if nm, is_nm := p.steps[0].(tape.Name); is_nm && ascii_eq_fold(string(nm), alias_col) {
-					if len(p.steps) == 1 {
-						unwrapped_slot.whole, unwrapped_slot.reason = true, .Whole_Op
-						break
-					}
-					if _, aerr := append(&unwrapped_slot.paths, query.Demand_Path{
-						steps = p.steps[1:],
-						grain = p.grain,
-						limit = p.limit,
-					}); aerr != nil {
-						ds.err = aerr
-						return
-					}
-				}
-			}
-		}
-		eff_slot = &unwrapped_slot
-	}
-	row_need, rerr := finalize_collector(eff_slot, ds.scratch)
-	if rerr != nil {
-		ds.err = rerr
-		return
-	}
-	// Table embeds (e.g. `SELECT COUNT(*) FROM ~jq('.')`) still need element existence even when no columns are selected.
-	exists_path := [1]query.Demand_Path{{steps = nil, grain = .Exists}}
-	if row_need.mode == .None {
-		row_need = {mode = .Partial, paths = exists_path[:], facts = row_need.facts}
-	}
-	inner_plan: query.Plan
-	composed := false
-	if ep.provider.compose_plan != nil {
-		inner_plan, composed = ep.provider.compose_plan(ep.provider.ctx, ep.handle, row_need, nil, ds.scratch)
-	}
-	defer if composed {
-		query.destroy_plan(&inner_plan)
-	}
-
-	// Correlated `JOIN LATERAL ~<lang>('...', alias[.path])` feeds back into preceding slot `tbl.embed_src_table`!
-	if tbl.is_lateral && tbl.embed_src_table >= 0 && tmap != nil && tbl.embed_src_table < len(tmap.slots) {
-		target_prefix := tbl.embed_src.path if tbl.embed_src != nil else nil
-		target_sc := &tmap.slots[tbl.embed_src_table]
-		if !composed {
-			target_sc.whole, target_sc.reason = true, .Whole_Op
-			return
-		}
-		merge_source_demand_into(ds, target_sc, target_prefix, &inner_plan.main)
-		for &au in inner_plan.aux {
-			asc := get_aux_collector(ds, au.name, au.is_uri)
-			merge_source_demand_into(ds, asc, nil, &au.demand)
-		}
-		for sw in inner_plan.serial_why {
-			add_serial_why(ds, sw)
-		}
-		record_embed_summary(ds, ep, .Table, tbl.alias, &inner_plan)
-		return
-	}
-
-	target_prefix: []tape.Step
-	target_label := "main"
-	is_main_src := true
-	aux_sc: ^Source_Collector
-	if tbl.embed_src != nil {
-		target_prefix = tbl.embed_src.path
-		if tbl.embed_src.source == .Aux {
-			aux_sc = get_aux_collector(ds, tbl.embed_src.name, tbl.embed_src.is_uri)
-			target_label = tbl.embed_src.name
-			is_main_src = false
-		}
-	}
-	if !composed {
-		if is_main_src {
-			ds.main.whole, ds.main.reason = true, .Whole_Op
-			ds.main_doc.whole, ds.main_doc.reason = true, .Whole_Op
-		} else if aux_sc != nil {
-			aux_sc.whole, aux_sc.reason = true, .Whole_Op
-		}
-		return
-	}
-
-	if is_main_src {
-		merge_source_demand_into(ds, &ds.main, target_prefix, &inner_plan.main)
-		merge_source_demand_into(ds, &ds.main_doc, target_prefix, &inner_plan.main)
-	} else {
-		merge_source_demand_into(ds, aux_sc, target_prefix, &inner_plan.main)
-	}
-	for &au in inner_plan.aux {
-		asc := get_aux_collector(ds, au.name, au.is_uri)
-		merge_source_demand_into(ds, asc, nil, &au.demand)
-	}
-	for sw in inner_plan.serial_why {
-		add_serial_why(ds, sw)
-	}
-	record_embed_summary(ds, ep, .Table, target_label, &inner_plan)
-
-	// Inherit Hint 1 `Per_Element_Split` for top-level `FROM ~jq('.items[]')` / `FROM ~jsonpath('$.orders[*]')`
-	// ONLY when there is no 1-column wrapping alias and the inner split is pure (`has_each == true`, no post-filter).
-	if stmt == ds.prog.stmt && slot_idx == 0 && is_main_src && len(target_prefix) == 0 && len(tbl.col_aliases) == 0 &&
-	   inner_plan.hints.split.kind == .Stream && inner_plan.hints.split.has_each {
-		sp := inner_plan.hints.split
-		pfx, perr := slice.clone(sp.prefix, ds.scratch)
-		if perr != nil { ds.err = perr; return }
-		ds.from_embed_sp = {
-			kind        = .Stream,
-			prefix      = pfx,
-			each_demand = query.clone_source_demand(sp.each_demand, ds.scratch),
-			has_each    = true,
-		}
-		ds.has_from_split = true
-	}
-}
-
-@(private = "file")
+@(private)
 finalize_collector :: proc(sc: ^Source_Collector, out_alloc: runtime.Allocator) -> (res: query.Source_Demand, err: runtime.Allocator_Error) {
 	if sc.whole {
 		return query.whole_demand(sc.facts, sc.reason if sc.reason != .None else .Identity), nil
@@ -851,478 +588,4 @@ build_plans :: proc(prog: ^Program) -> runtime.Allocator_Error {
 	rec_ok = true
 	doc_ok = true
 	return nil
-}
-
-@(private = "file")
-is_static_path_expr :: proc "contextless" (e: ^Expr) -> bool {
-	if e == nil || e.kind != .Path || len(e.steps) == 0 || e.whole_row {
-		return false
-	}
-	for s in e.steps {
-		#partial switch _ in s {
-		case tape.Name, tape.Index:
-		case:
-			return false
-		}
-	}
-	return true
-}
-
-@(private = "file")
-extract_record_hints :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_alloc: runtime.Allocator) -> runtime.Allocator_Error {
-	s := prog.stmt
-	if prog.exec_mode != .Row_Stream || s.from.source != .Main || len(s.from.path) > 0 || len(s.joins) > 0 {
-		return nil
-	}
-
-	// Hint 2: `Projection_Template` for `SELECT col1, nested.col2 AS alias FROM _` with no WHERE.
-	if s.where_expr == nil && len(s.items) > 0 {
-		all_static := true
-		for item in s.items {
-			if item.kind != .Expr || !is_static_path_expr(item.expr) {
-				all_static = false
-				break
-			}
-		}
-		if all_static {
-			fields := make([]query.Projection_Field, len(s.items), out_alloc) or_return
-			for item, i in s.items {
-				cloned, cerr := slice.clone(item.expr.steps, out_alloc)
-				if cerr != nil {
-					for j in 0 ..< i {
-						delete(fields[j].path, out_alloc)
-					}
-					delete(fields, out_alloc)
-					return cerr
-				}
-				fields[i] = {key = item.alias, path = cloned}
-			}
-			plan.hints.projection = {shape = .Object, omit_absent = false, fields = fields}
-			return nil
-		}
-	}
-
-	// Hint 3: `Conditional_Whole` for `SELECT * FROM _ WHERE <pred>`.
-	if prog.is_select_star && s.where_expr != nil {
-		pds := Demand_Set{prog = prog, scratch = scratch, max_depth = DEFAULT_MAX_DEPTH}
-		pds.main.paths.allocator = scratch
-		pds.main_doc.paths.allocator = scratch
-		pds.aux.allocator = scratch
-		pds.embeds.allocator = scratch
-		pds.extra_serial.allocator = scratch
-		slots := make([]Source_Collector, 1, scratch) or_return
-		slots[0].paths.allocator = scratch
-		ptmap := Table_Need_Map{stmt = s, slots = slots}
-		collect_expr_demands(&pds, &ptmap, s.where_expr, .Whole)
-		if pds.err != nil {
-			return pds.err
-		}
-		pdem := finalize_collector(&slots[0], out_alloc) or_return
-		if pdem.mode == .Partial {
-			plan.hints.conditional.active = true
-			plan.hints.conditional.pred_demand = pdem
-			if cmp, np, ok := extract_sql_simple_compare(s.where_expr, out_alloc); ok {
-				plan.hints.conditional.cmp = cmp
-				plan.hints.conditional.num_pred = np
-			}
-		} else {
-			query.destroy_source_demand(&pdem)
-		}
-	}
-	return nil
-}
-
-@(private = "file")
-flip_compare_op :: proc "contextless" (op: query.Compare_Op) -> query.Compare_Op {
-	#partial switch op {
-	case .Lt: return .Gt
-	case .Le: return .Ge
-	case .Gt: return .Lt
-	case .Ge: return .Le
-	}
-	return op
-}
-
-@(private = "file")
-extract_sql_simple_compare :: proc(e: ^Expr, out_alloc: runtime.Allocator) -> (cmp: query.Simple_Compare, np: query.Numeric_Pred, ok: bool) {
-	if e == nil || e.kind != .Binary {
-		return {}, {}, false
-	}
-	op: query.Compare_Op
-	#partial switch e.binary_op {
-	case .Eq: op = .Eq
-	case .Ne: op = .Ne
-	case .Lt: op = .Lt
-	case .Le: op = .Le
-	case .Gt: op = .Gt
-	case .Ge: op = .Ge
-	case:
-		return {}, {}, false
-	}
-	path_e, lit_e: ^Expr
-	if is_static_path_expr(e.a) && e.b != nil && e.b.kind == .Literal && e.b.lit_num_raw == "" {
-		path_e, lit_e = e.a, e.b
-	} else if is_static_path_expr(e.b) && e.a != nil && e.a.kind == .Literal && e.a.lit_num_raw == "" {
-		path_e, lit_e = e.b, e.a
-		op = flip_compare_op(op)
-	} else {
-		return {}, {}, false
-	}
-	lt := query.type_of(lit_e.literal)
-	if lt == .Null || lt == .Absent || lt == .Array || lt == .Object {
-		return {}, {}, false
-	}
-	cloned, cerr := slice.clone(path_e.steps, out_alloc)
-	if cerr != nil {
-		return {}, {}, false
-	}
-	cmp = {path = cloned, op = op, sql_nulls = true, literal = lit_e.literal}
-	if lt == .Number && len(path_e.steps) == 1 {
-		if nm, is_name := path_e.steps[0].(tape.Name); is_name {
-			if iv, iok := query.as_i64(lit_e.literal); iok {
-				np = {active = true, field = string(nm), op = op, rhs_i64 = iv, rhs_f64 = f64(iv), rhs_is_int = true, sql_nulls = true}
-			} else {
-				np = {active = true, field = string(nm), op = op, rhs_f64 = query.as_f64(lit_e.literal), rhs_is_int = false, sql_nulls = true}
-			}
-		}
-	}
-	return cmp, np, true
-}
-
-@(private = "file")
-extract_doc_hints :: proc(prog: ^Program, ds: ^Demand_Set, doc_plan: ^query.Plan, scratch, out_alloc: runtime.Allocator) -> runtime.Allocator_Error {
-	if prog.exec_mode != .Row_Stream && prog.exec_mode != .Row_Stream_With_Aux {
-		return nil
-	}
-	s := prog.stmt
-	if s.from.source == .Embed {
-		if ds.has_from_split && len(s.joins) == 0 && prog.exec_mode == .Row_Stream {
-			pfx := slice.clone(ds.from_embed_sp.prefix, out_alloc) or_return
-			doc_plan.hints.split = {
-				kind        = .Stream,
-				prefix      = pfx,
-				each_demand = query.clone_source_demand(ds.from_embed_sp.each_demand, out_alloc),
-				has_each    = true,
-			}
-		}
-		return nil
-	}
-	if s.from.source != .Main {
-		return nil
-	}
-	// Hint 1: `Per_Element_Split` over root array (or `FROM input.prefix` array) for single-document JSON/CBOR!
-	prefix: []tape.Step
-	if len(s.from.path) > 0 {
-		prefix = slice.clone(s.from.path, out_alloc) or_return
-	}
-	each_d: query.Source_Demand
-	if len(s.slot_demands) > 0 {
-		each_d = query.clone_source_demand(s.slot_demands[0], out_alloc)
-	}
-	_ = scratch
-	doc_plan.hints.split = {
-		kind        = .Stream,
-		prefix      = prefix,
-		each_demand = each_d,
-		has_each    = true,
-	}
-	return nil
-}
-
-// Extracts deduplicated static main-source column/path accesses from `prog` for `stury check --filter`,
-// including paths across `FROM ~jq(...)` / `FROM ~jsonpath(...)`, scalar `~<lang>('...', col)`, and `UNNEST(o.items)`.
-// Caller frees the returned slice with `query.destroy_demand_paths(paths, allocator)`.
-@(require_results)
-static_paths :: proc(prog: ^Program, allocator := context.allocator) -> (paths: []query.Demand_Path, err: runtime.Allocator_Error) {
-	if prog == nil || prog.stmt == nil {
-		return nil, nil
-	}
-	scratch_arena: mem.Dynamic_Arena
-	mem.dynamic_arena_init(&scratch_arena, allocator, allocator, block_size = 4096, out_band_size = 1024)
-	defer mem.dynamic_arena_destroy(&scratch_arena)
-	scratch := mem.dynamic_arena_allocator(&scratch_arena)
-
-	raw := make([dynamic]query.Demand_Path, 0, 16, scratch) or_return
-	collect_static_stmt(prog, &raw, prog.stmt, scratch, 0) or_return
-	if len(raw) == 0 {
-		return nil, nil
-	}
-
-	kept := make([dynamic]query.Demand_Path, 0, len(raw), scratch) or_return
-	for p in raw {
-		if len(p.steps) == 0 {
-			continue
-		}
-		dup := false
-		for k in kept {
-			if tape.steps_equal(k.steps, p.steps) {
-				dup = true
-				break
-			}
-		}
-		if !dup {
-			append(&kept, p) or_return
-		}
-	}
-	if len(kept) == 0 {
-		return nil, nil
-	}
-	out := make([]query.Demand_Path, len(kept), allocator) or_return
-	for p, i in kept {
-		cloned, cerr := slice.clone(p.steps, allocator)
-		if cerr != nil {
-			for j in 0 ..< i {
-				delete(out[j].steps, allocator)
-			}
-			delete(out, allocator)
-			return nil, cerr
-		}
-		out[i] = {steps = cloned, grain = .Whole}
-	}
-	return out, nil
-}
-
-@(private = "file")
-collect_static_stmt :: proc(prog: ^Program, out: ^[dynamic]query.Demand_Path, stmt: ^Select_Stmt, scratch: runtime.Allocator, depth: int) -> runtime.Allocator_Error {
-	if stmt == nil || depth > DEFAULT_MAX_DEPTH {
-		return nil
-	}
-	for cte in stmt.ctes {
-		collect_static_stmt(prog, out, cte.query, scratch, depth + 1) or_return
-	}
-
-	has_t0_prefix := false
-	t0_prefix: []tape.Step
-	t0_wrap_col := ""
-	if stmt.from.source == .Main {
-		has_t0_prefix = true
-		t0_prefix = stmt.from.path
-	} else if stmt.from.source == .Embed && table_embed_uses_main(stmt.from) && stmt.from.embed_idx >= 0 && stmt.from.embed_idx < len(prog.embeds) {
-		ep := &prog.embeds[stmt.from.embed_idx]
-		base_pfx := stmt.from.embed_src.path if stmt.from.embed_src != nil else nil
-		if len(stmt.from.col_aliases) == 1 {
-			t0_wrap_col = stmt.from.col_aliases[0]
-		}
-		if ep.provider.static_paths != nil {
-			ep_paths := ep.provider.static_paths(ep.provider.ctx, ep.handle, scratch) or_return
-			for ep_p in ep_paths {
-				if len(ep_p.steps) == 0 { continue }
-				comb := make([]tape.Step, len(base_pfx) + len(ep_p.steps), scratch) or_return
-				copy(comb[:len(base_pfx)], base_pfx)
-				copy(comb[len(base_pfx):], ep_p.steps)
-				append(out, query.Demand_Path{steps = comb, grain = .Whole}) or_return
-			}
-		}
-		if ep.provider.output_prefix != nil {
-			opfx, ok := ep.provider.output_prefix(ep.provider.ctx, ep.handle, scratch) or_return
-			if ok {
-				comb := make([]tape.Step, len(base_pfx) + len(opfx), scratch) or_return
-				copy(comb[:len(base_pfx)], base_pfx)
-				copy(comb[len(base_pfx):], opfx)
-				t0_prefix = comb
-				has_t0_prefix = true
-			}
-		}
-	} else if stmt.from.source == .Subquery {
-		collect_static_stmt(prog, out, stmt.from.subquery, scratch, depth + 1) or_return
-	} else if stmt.from.source == .Unnest {
-		collect_static_expr(prog, out, stmt, stmt.from.unnest_expr, true, nil, "", scratch, depth + 1) or_return
-	}
-
-	for j in stmt.joins {
-		if j.table.source == .Unnest {
-			collect_static_expr(prog, out, stmt, j.table.unnest_expr, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
-		} else if j.table.source == .Subquery {
-			collect_static_stmt(prog, out, j.table.subquery, scratch, depth + 1) or_return
-		}
-		collect_static_expr(prog, out, stmt, j.on, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
-	}
-	for item in stmt.items {
-		if item.kind == .Expr {
-			collect_static_expr(prog, out, stmt, item.expr, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
-		}
-	}
-	collect_static_expr(prog, out, stmt, stmt.where_expr, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
-	for ge in stmt.group_by {
-		collect_static_expr(prog, out, stmt, ge, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
-	}
-	collect_static_expr(prog, out, stmt, stmt.having, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
-	for oi in stmt.order_by {
-		if oi.ordinal == 0 {
-			collect_static_expr(prog, out, stmt, oi.expr, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
-		}
-	}
-	return nil
-}
-
-@(private = "file")
-strip_wrap_col :: proc "contextless" (steps: []tape.Step, wrap_col: string) -> []tape.Step {
-	if wrap_col == "" || len(steps) == 0 {
-		return steps
-	}
-	if nm, is_nm := steps[0].(tape.Name); is_nm && ascii_eq_fold(string(nm), wrap_col) {
-		return steps[1:]
-	}
-	return steps
-}
-
-@(private = "file")
-collect_static_expr :: proc(
-	prog: ^Program,
-	out: ^[dynamic]query.Demand_Path,
-	stmt: ^Select_Stmt,
-	e: ^Expr,
-	has_t0_prefix: bool,
-	t0_prefix: []tape.Step,
-	t0_wrap_col: string,
-	scratch: runtime.Allocator,
-	depth: int,
-) -> runtime.Allocator_Error {
-	if e == nil || len(out^) >= MAX_PLAN_RAW_PATHS || depth > DEFAULT_MAX_DEPTH {
-		return nil
-	}
-	switch e.kind {
-	case .Literal, .Param:
-	case .Path:
-		if e.alias_ref >= 0 || len(e.steps) == 0 || e.whole_row || e.is_outer {
-			return nil
-		}
-		if e.table_idx == 0 && has_t0_prefix {
-			eff := strip_wrap_col(e.steps, t0_wrap_col)
-			if len(eff) == 0 {
-				return nil
-			}
-			steps := make([]tape.Step, len(t0_prefix) + len(eff), scratch) or_return
-			copy(steps[:len(t0_prefix)], t0_prefix)
-			copy(steps[len(t0_prefix):], eff)
-			append(out, query.Demand_Path{steps = steps, grain = .Whole}) or_return
-		}
-	case .Unary, .Is_Null, .Is_Bool, .Cast:
-		collect_static_expr(prog, out, stmt, e.a, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
-	case .Binary, .Like:
-		collect_static_expr(prog, out, stmt, e.a, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
-		collect_static_expr(prog, out, stmt, e.b, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
-	case .Between:
-		collect_static_expr(prog, out, stmt, e.a, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
-		collect_static_expr(prog, out, stmt, e.b, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
-		collect_static_expr(prog, out, stmt, e.c, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
-	case .In_List:
-		collect_static_expr(prog, out, stmt, e.a, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
-		for item in e.list {
-			collect_static_expr(prog, out, stmt, item, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
-		}
-	case .Case:
-		collect_static_expr(prog, out, stmt, e.a, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
-		for w in e.whens {
-			collect_static_expr(prog, out, stmt, w.cond, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
-			collect_static_expr(prog, out, stmt, w.then, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
-		}
-		collect_static_expr(prog, out, stmt, e.b, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
-	case .Call:
-		for arg in e.list {
-			collect_static_expr(prog, out, stmt, arg, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
-		}
-	case .Embed, .Array_Embed, .Exists_Embed:
-		if e.embed_idx >= 0 && e.embed_idx < len(prog.embeds) {
-			ep := &prog.embeds[e.embed_idx]
-			if ep.provider.static_paths != nil && has_t0_prefix {
-				base: []tape.Step
-				ok_base := false
-				if e.a == nil {
-					base = t0_prefix
-					ok_base = true
-				} else if e.a.kind == .Path && e.a.alias_ref < 0 && !e.a.is_outer && e.a.table_idx == 0 {
-					if e.a.whole_row {
-						base = t0_prefix
-						ok_base = true
-					} else if is_static_path_expr(e.a) {
-						eff := strip_wrap_col(e.a.steps, t0_wrap_col)
-						comb := make([]tape.Step, len(t0_prefix) + len(eff), scratch) or_return
-						copy(comb[:len(t0_prefix)], t0_prefix)
-						copy(comb[len(t0_prefix):], eff)
-						base = comb
-						ok_base = true
-					}
-				}
-				if ok_base {
-					ep_paths := ep.provider.static_paths(ep.provider.ctx, ep.handle, scratch) or_return
-					for ep_p in ep_paths {
-						if len(ep_p.steps) == 0 { continue }
-						comb := make([]tape.Step, len(base) + len(ep_p.steps), scratch) or_return
-						copy(comb[:len(base)], base)
-						copy(comb[len(base):], ep_p.steps)
-						append(out, query.Demand_Path{steps = comb, grain = .Whole}) or_return
-					}
-					return nil
-				}
-			}
-		}
-		collect_static_expr(prog, out, stmt, e.a, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
-	}
-	return nil
-}
-
-// Helper for `sql.embed_provider().compose_plan`: builds a demand-narrowed plan for `prog` when
-// outer `out_need` only consumes a subset of `SELECT` output columns (or `.Whole` when unbounded).
-@(private)
-compose_sql_plan :: proc(prog: ^Program, out_need: query.Source_Demand, allocator: runtime.Allocator) -> (plan: query.Plan, ok: bool) {
-	if prog == nil || prog.stmt == nil {
-		return {}, false
-	}
-	_ = out_need
-	scratch_arena: mem.Dynamic_Arena
-	mem.dynamic_arena_init(&scratch_arena, allocator, allocator, block_size = 4096, out_band_size = 1024)
-	defer mem.dynamic_arena_destroy(&scratch_arena)
-	scratch := mem.dynamic_arena_allocator(&scratch_arena)
-
-	plan = query.Plan{allocator = allocator}
-	plan_ok := false
-	defer if !plan_ok {
-		query.destroy_plan(&plan)
-	}
-
-	if prog.plan.main.mode == .Whole || prog.doc_plan.main.mode == .Whole {
-		plan.main = query.whole_demand(prog.plan.main.facts || prog.doc_plan.main.facts, .Identity)
-	} else if prog.plan.main.mode == .None && prog.doc_plan.main.mode == .None {
-		plan.main = {mode = .None, allocator = allocator}
-	} else {
-		union_paths := make([dynamic]query.Demand_Path, 0, len(prog.plan.main.paths) + len(prog.doc_plan.main.paths), scratch)
-		if prog.plan.main.mode == .Partial {
-			for p in prog.plan.main.paths {
-				_, _ = append(&union_paths, p)
-			}
-		}
-		if prog.doc_plan.main.mode == .Partial {
-			for p in prog.doc_plan.main.paths {
-				_, _ = append(&union_paths, p)
-			}
-		}
-		plan.main = query.finalize_source_demand(union_paths[:], prog.plan.main.facts || prog.doc_plan.main.facts, allocator)
-	}
-
-	if len(prog.plan.aux) > 0 {
-		entries, aerr := make([]query.Named_Demand, len(prog.plan.aux), scratch)
-		if aerr != nil { return {}, false }
-		for &au, i in prog.plan.aux {
-			entries[i] = {name = au.name, demand = query.clone_source_demand(au.demand, allocator), is_uri = au.is_uri}
-		}
-		if query.set_aux_demands(&plan, entries) != nil {
-			for &e in entries { query.destroy_source_demand(&e.demand) }
-			return {}, false
-		}
-	}
-	if len(prog.plan.serial_why) > 0 {
-		sw, serr := make([]string, len(prog.plan.serial_why), allocator)
-		if serr != nil { return {}, false }
-		copy(sw, prog.plan.serial_why)
-		plan.serial_why = sw
-	}
-	if len(prog.plan.embeds) > 0 {
-		ems, eerr := query.clone_embed_summaries(prog.plan.embeds, allocator)
-		if eerr != nil { return {}, false }
-		plan.embeds = ems
-	}
-
-	plan_ok = true
-	return plan, true
 }

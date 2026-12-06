@@ -424,25 +424,24 @@ join_pred_bridge :: proc(ctx: rawptr, doc: ^tape.Document, meta: Record_Meta) ->
 }
 
 @(private = "file")
-join_spine_collect_bridge :: proc(ctx: rawptr, doc: ^tape.Document, item_outputs: [][]u8, emit: Emitter) -> Exec_Error {
+join_spine_bridge_run :: proc(ctx: rawptr, doc: ^tape.Document, item_outputs: [][]u8, emit: Emitter, is_reduce: bool) -> Exec_Error {
 	if ctx == nil {
 		return .Unsupported
 	}
 	slot := (^Bridge_Slot)(ctx)
-	if slot.adapter == nil || slot.adapter.user_spine_collect == nil {
+	if slot.adapter == nil {
 		return .Unsupported
 	}
-	return slot.adapter.user_spine_collect(slot.adapter.user_spine_ctx, doc, item_outputs, emit)
+	cb := slot.adapter.user_spine_reduce if is_reduce else slot.adapter.user_spine_collect
+	return cb(slot.adapter.user_spine_ctx, doc, item_outputs, emit) if cb != nil else .Unsupported
+}
+
+@(private = "file")
+join_spine_collect_bridge :: proc(ctx: rawptr, doc: ^tape.Document, item_outputs: [][]u8, emit: Emitter) -> Exec_Error {
+	return join_spine_bridge_run(ctx, doc, item_outputs, emit, false)
 }
 
 @(private = "file")
 join_spine_reduce_bridge :: proc(ctx: rawptr, doc: ^tape.Document, item_outputs: [][]u8, emit: Emitter) -> Exec_Error {
-	if ctx == nil {
-		return .Unsupported
-	}
-	slot := (^Bridge_Slot)(ctx)
-	if slot.adapter == nil || slot.adapter.user_spine_reduce == nil {
-		return .Unsupported
-	}
-	return slot.adapter.user_spine_reduce(slot.adapter.user_spine_ctx, doc, item_outputs, emit)
+	return join_spine_bridge_run(ctx, doc, item_outputs, emit, true)
 }

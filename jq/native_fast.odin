@@ -285,6 +285,9 @@ native_map :: proc(m: ^Machine, it, t, f: ^Node, input: query.Value, env: ^Env) 
 				y, yg = native_maybe_origin(m, f, y, env)
 			}
 			if yg == .None {
+				if h.tainted {
+					return query.ABSENT, .None
+				}
 				continue
 			}
 			if yg == .Failed || query.append_owned(h, &arr, y) != .Ok {
@@ -307,6 +310,9 @@ native_map :: proc(m: ^Machine, it, t, f: ^Node, input: query.Value, env: ^Env) 
 				y, yg = native_maybe_origin(m, f, x, env)
 			}
 			if yg == .None {
+				if h.tainted {
+					return query.ABSENT, .None
+				}
 				continue
 			}
 			if yg == .Failed || query.append_owned(h, &arr, y) != .Ok {
@@ -337,6 +343,9 @@ native_map :: proc(m: ^Machine, it, t, f: ^Node, input: query.Value, env: ^Env) 
 			y, yg = native_maybe_origin(m, f, x, env)
 		}
 		if yg == .None {
+			if h.tainted {
+				return query.ABSENT, .None
+			}
 			continue
 		}
 		if yg == .Failed || query.append_owned(h, &arr, y) != .Ok {
@@ -388,7 +397,7 @@ eval_by_keys :: proc(m: ^Machine, input: query.Value, key_expr: ^Node, env: ^Env
 			}
 			y, yg := native_maybe_origin(m, key_expr, query.retain(x), env)
 			if yg == .None {
-				return query.NULL, .None, true
+				return query.ABSENT if h.tainted else query.NULL, .None, !h.tainted
 			}
 			if yg == .Failed || query.append_owned(h, &keys, y) != .Ok {
 				return query.NULL, .Failed, false
@@ -407,7 +416,7 @@ eval_by_keys :: proc(m: ^Machine, input: query.Value, key_expr: ^Node, env: ^Env
 			}
 			y, yg := native_maybe_origin(m, key_expr, x, env)
 			if yg == .None {
-				return query.NULL, .None, true
+				return query.ABSENT if h.tainted else query.NULL, .None, !h.tainted
 			}
 			if yg == .Failed || query.append_owned(h, &keys, y) != .Ok {
 				return query.NULL, .Failed, false
@@ -433,11 +442,105 @@ eval_by_keys :: proc(m: ^Machine, input: query.Value, key_expr: ^Node, env: ^Env
 		}
 		y, yg := native_maybe_origin(m, key_expr, x, env)
 		if yg == .None {
-			return query.NULL, .None, true
+			return query.ABSENT if h.tainted else query.NULL, .None, !h.tainted
 		}
 		if yg == .Failed || query.append_owned(h, &keys, y) != .Ok {
 			return query.NULL, .Failed, false
 		}
 	}
+}
+
+// Walks chained `.a.b.c.d` iteratively on a `.Node` with zero intermediate `Doc_Block.rc` traffic,
+// retaining once (or transferring `t`'s existing ref) on the final node.
+@(private)
+native_field_chain :: proc(m: ^Machine, n: ^Node, input: query.Value, env: ^Env) -> (res: query.Value, got: Got) #no_bounds_check {
+	h := m.h
+	chain: [16]^Node = ---
+	depth := 0
+	cur := n
+	for cur.kind == .Field && depth < len(chain) {
+		chain[depth] = cur
+		depth += 1
+		cur = cur.a
+	}
+	t, tg := input, Got.Value
+	if cur.kind != .Identity {
+		t, tg = native(m, cur, input, env)
+		if tg != .Value {
+			return t, tg
+		}
+	}
+	if t.kind == .Node {
+		d := (^query.Doc_Block)(t.p)
+		if intrinsics.expect(d.doc.format == nil || d.doc.format.dups != .Group, true) {
+			at := tape.Node_Index(t.n)
+			r := tape.Reader{doc = &d.doc, index = &d.index}
+			for i := depth - 1; i >= 0; i -= 1 {
+				step := chain[i]
+				kind := d.doc.nodes[at].kind
+				if intrinsics.expect(kind == .Object, true) {
+					next, p := tape.member(r, at, query.text_of(step.value))
+					if p == .Found {
+						at = next
+						continue
+					}
+					query.release(h, t)
+					if p == .Not_Loaded {
+						h.tainted = true
+						return query.ABSENT, .None
+					}
+					return query.NULL, .Value
+				}
+				if kind == .Null {
+					query.release(h, t)
+					return query.NULL, .Value
+				}
+				if .Opt in step.flags {
+					query.release(h, t)
+					return query.NULL, .None
+				}
+				nv, ns := fast_node_at(h, d, at)
+				query.release(h, t)
+				if ns != .Ok {
+					return query.NULL, .Failed
+				}
+				defer query.release(h, nv)
+				return step_got(apply_step(m, step, nv, query.ABSENT, query.ABSENT, query.ABSENT))
+			}
+			if dv, dok := query.detach_scalar_node(h, d, at); dok {
+				query.release(h, t)
+				return dv, .Value
+			}
+			if token_is_direct_node(d.doc.nodes[at]) {
+				return {p = d, n = u32(at), kind = .Node, held = true}, .Value
+			}
+			v, vs := query.node_at(h, d, at)
+			query.release(h, t)
+			return v, got_of(vs)
+		}
+	}
+	for i := depth - 1; i >= 0; i -= 1 {
+		step := chain[i]
+		v: query.Value
+		if t.kind == .Object || (t.kind == .Node && query.type_of(t) == .Object) {
+			ms: query.Status
+			v, ms = query.member(h, t, query.text_of(step.value))
+			query.release(h, t)
+			if ms != .Ok {
+				return query.NULL, .Failed
+			}
+			t = v if v.kind != .Absent else query.NULL
+		} else {
+			found: bool
+			s: query.Status
+			v, found, s = apply_step(m, step, t, query.ABSENT, query.ABSENT, query.ABSENT)
+			query.release(h, t)
+			if s != .Ok || !found {
+				return v, .Failed if s != .Ok else .None
+			}
+			t = v
+		}
+	}
+	return t, .Value
 }
 

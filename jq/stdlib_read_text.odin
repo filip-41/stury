@@ -162,17 +162,25 @@ form_component :: proc(h: ^query.Heap, s: string) -> (res: query.Value, status: 
 	if strings.index_any(s, "+%") < 0 {
 		return query.text_value(h, s)
 	}
-	bytes := make([dynamic]u8, 0, len(s), h.allocator)
+	alloc := query.heap_allocator(h)
+	bytes, err := make([dynamic]u8, 0, len(s), alloc)
+	if err != nil {
+		return query.NULL, query.fail_memory(h)
+	}
 	defer delete(bytes)
 	for i := 0; i < len(s); i += 1 {
+		b: u8
 		switch {
 		case s[i] == '+':
-			append(&bytes, ' ')
+			b = ' '
 		case s[i] == '%' && i + 2 < len(s) && spell.HEX_NIBBLE[s[i + 1]] | spell.HEX_NIBBLE[s[i + 2]] <= 15:
-			append(&bytes, spell.HEX_NIBBLE[s[i + 1]] << 4 | spell.HEX_NIBBLE[s[i + 2]])
+			b = spell.HEX_NIBBLE[s[i + 1]] << 4 | spell.HEX_NIBBLE[s[i + 2]]
 			i += 2
 		case:
-			append(&bytes, s[i])
+			b = s[i]
+		}
+		if _, aerr := append(&bytes, b); aerr != nil {
+			return query.NULL, query.fail_memory(h)
 		}
 	}
 	return query.text_lossy(h, bytes[:])
@@ -210,22 +218,33 @@ parse_logfmt :: proc(h: ^query.Heap, v: query.Value) -> (res: query.Value, statu
 		value: query.Value
 		if i < len(line) && line[i] == '"' {
 			i += 1
-			text := make([dynamic]u8, 0, 16, h.allocator)
+			alloc := query.heap_allocator(h)
+			text, terr := make([dynamic]u8, 0, 16, alloc)
+			if terr != nil {
+				return query.NULL, query.fail_memory(h)
+			}
 			defer delete(text)
 			closed := false
 			for ; i < len(line) && !closed; i += 1 {
+				b: u8
 				switch c := line[i]; c {
-				case '"': closed = true
+				case '"':
+					closed = true
+					continue
 				case '\\':
 					i += 1
 					switch escaped := line[i] if i < len(line) else 0; escaped {
-					case '"', '\\': append(&text, escaped)
-					case 'n':       append(&text, '\n')
-					case 'r':       append(&text, '\r')
-					case 't':       append(&text, '\t')
+					case '"', '\\': b = escaped
+					case 'n':       b = '\n'
+					case 'r':       b = '\r'
+					case 't':       b = '\t'
 					case:           return query.NULL, fault(h, v, start, "unknown escape")
 					}
-				case: append(&text, c)
+				case:
+					b = c
+				}
+				if _, aerr := append(&text, b); aerr != nil {
+					return query.NULL, query.fail_memory(h)
 				}
 			}
 			if !closed {

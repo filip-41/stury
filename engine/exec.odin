@@ -12,6 +12,7 @@ import "stury:lib/query"
 // `.Records_Parallel`, `.Spine_Parallel`, `.Projection_Direct`, `.Conditional_Whole`,
 // and `.Files_Parallel`.
 
+@(private)
 RECORD_BATCH_SIZE :: 256
 
 Exec_Error :: enum u8 {
@@ -478,7 +479,7 @@ locked_scratch_init :: proc "contextless" (alloc_wrap, scratch_wrap: ^hook.Locke
 	return hook.locked_allocator(scratch_wrap)
 }
 
-@(private)
+@(private = "file")
 exec_emit_default_doc :: proc(doc: ^tape.Document, emit: Emitter, alloc: runtime.Allocator) -> Exec_Result {
 	text, _, werr := json.write(doc, .Json, {}, alloc)
 	if werr != nil {

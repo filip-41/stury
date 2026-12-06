@@ -130,31 +130,42 @@ is_fact_step_key :: #force_inline proc(h: ^query.Heap, k: query.Value) -> bool {
 }
 
 @(private = "file")
-paths_have_fact :: proc(h: ^query.Heap, dels: query.Value) -> bool {
-	if dels.kind == .Array {
-		for p in query.items_of(dels) {
-			if path_ends_in_fact(h, p) {
+array_any :: proc(h: ^query.Heap, arr: query.Value, pred: proc(h: ^query.Heap, elem: query.Value) -> bool) -> bool {
+	if arr.kind == .Array {
+		for elem in query.items_of(arr) {
+			if pred(h, elem) {
 				return true
 			}
 		}
 		return false
 	}
-	if (dels.kind == .Node || dels.kind == .Overlay) && query.type_of(dels) == .Array {
-		n := query.length_of(h, dels)
+	if (arr.kind == .Node || arr.kind == .Overlay) && query.type_of(arr) == .Array {
+		n := query.length_of(h, arr)
 		for i in 0 ..< n {
-			p, s := query.element(h, dels, i)
+			elem, s := query.element(h, arr, i)
 			if s != .Ok {
 				query.clear_error(h)
 				return false
 			}
-			has := path_ends_in_fact(h, p)
-			query.release(h, p)
-			if has {
+			hit := pred(h, elem)
+			query.release(h, elem)
+			if hit {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+@(private = "file")
+is_neg_frac_key :: proc(_: ^query.Heap, k: query.Value) -> bool {
+	_, changed := trunc_index_key(k)
+	return changed
+}
+
+@(private = "file")
+paths_have_fact :: proc(h: ^query.Heap, dels: query.Value) -> bool {
+	return array_any(h, dels, path_ends_in_fact)
 }
 
 @(private)
@@ -201,30 +212,7 @@ jq_set_one_key_owned :: proc(h: ^query.Heap, state, key, val: query.Value) -> (q
 
 @(private = "file")
 path_has_neg_frac :: proc(h: ^query.Heap, path: query.Value) -> bool {
-	if path.kind == .Array {
-		for k in query.items_of(path) {
-			if _, changed := trunc_index_key(k); changed {
-				return true
-			}
-		}
-		return false
-	}
-	if (path.kind == .Node || path.kind == .Overlay) && query.type_of(path) == .Array {
-		n := query.length_of(h, path)
-		for i in 0 ..< n {
-			k, s := query.element(h, path, i)
-			if s != .Ok {
-				query.clear_error(h)
-				return false
-			}
-			_, changed := trunc_index_key(k)
-			query.release(h, k)
-			if changed {
-				return true
-			}
-		}
-	}
-	return false
+	return array_any(h, path, is_neg_frac_key)
 }
 
 @(private = "file", require_results)
@@ -274,30 +262,7 @@ jq_get_one :: proc(h: ^query.Heap, v, key: query.Value) -> (query.Value, query.S
 
 @(private = "file")
 paths_have_neg_frac :: proc(h: ^query.Heap, dels: query.Value) -> bool {
-	if dels.kind == .Array {
-		for p in query.items_of(dels) {
-			if path_has_neg_frac(h, p) {
-				return true
-			}
-		}
-		return false
-	}
-	if (dels.kind == .Node || dels.kind == .Overlay) && query.type_of(dels) == .Array {
-		n := query.length_of(h, dels)
-		for i in 0 ..< n {
-			p, s := query.element(h, dels, i)
-			if s != .Ok {
-				query.clear_error(h)
-				return false
-			}
-			has := path_has_neg_frac(h, p)
-			query.release(h, p)
-			if has {
-				return true
-			}
-		}
-	}
-	return false
+	return array_any(h, dels, path_has_neg_frac)
 }
 
 @(private = "file", require_results)
@@ -383,15 +348,20 @@ jq_del_paths :: proc(h: ^query.Heap, state, dels: query.Value) -> (query.Value, 
 	return query.del_paths(h, cur, dels)
 }
 
+@(private = "file")
+raise_step_name_type :: proc(m: ^Machine, prefix: string, v: query.Value) -> query.Status {
+	out := make([dynamic]u8, m.h.allocator)
+	defer delete(out)
+	append(&out, prefix)
+	typed(m.h, &out, v)
+	return raise_owned_text(m, string(out[:]))
+}
+
 // `_fact_step(name)`: builds the fact path step `{"fact": ...}` for `.@(expr)`.
 @(private)
 v_fact_step :: proc(m: ^Machine, _: ^Builtin, _: query.Value, args: []query.Value) -> (query.Value, query.Status) {
 	if !query.is_text(args[0]) {
-		out := make([dynamic]u8, m.h.allocator)
-		defer delete(out)
-		append(&out, "a fact name is a string, not ")
-		typed(m.h, &out, args[0])
-		return query.NULL, raise_owned_text(m, string(out[:]))
+		return query.NULL, raise_step_name_type(m, "a fact name is a string, not ", args[0])
 	}
 	name := query.text_of(args[0])
 	kind, known := query.fact_named(name)
@@ -405,11 +375,7 @@ v_fact_step :: proc(m: ^Machine, _: ^Builtin, _: query.Value, args: []query.Valu
 @(private)
 v_attribute_step :: proc(m: ^Machine, _: ^Builtin, _: query.Value, args: []query.Value) -> (query.Value, query.Status) {
 	if !query.is_text(args[0]) {
-		out := make([dynamic]u8, m.h.allocator)
-		defer delete(out)
-		append(&out, "an attribute name is a string, not ")
-		typed(m.h, &out, args[0])
-		return query.NULL, raise_owned_text(m, string(out[:]))
+		return query.NULL, raise_step_name_type(m, "an attribute name is a string, not ", args[0])
 	}
 	return query.attribute_key(m.h, query.text_of(args[0]))
 }

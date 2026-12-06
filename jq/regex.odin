@@ -96,8 +96,22 @@ v_match_impl :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Val
 		hit := jq_regex_search(m, re, s, 0, nil) or_return
 		return query.bool_value(hit), .Ok
 	}
-	found := make([]int, 2 * (query.regex_groups(re) + 1), h.allocator)
-	defer delete(found, h.allocator)
+	width := 2 * (query.regex_groups(re) + 1)
+	found_stack: [32]int
+	found_heap: []int
+	found: []int
+	alloc := query.heap_allocator(h)
+	if width <= len(found_stack) {
+		found = found_stack[:width]
+	} else {
+		aerr: runtime.Allocator_Error
+		found_heap, aerr = make([]int, width, alloc)
+		if aerr != nil {
+			return query.NULL, query.fail_memory(h)
+		}
+		found = found_heap
+	}
+	defer delete(found_heap, alloc)
 	out := query.make_array(h, 1) or_return
 	defer if status != .Ok {
 		query.release(h, out)

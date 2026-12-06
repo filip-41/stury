@@ -84,11 +84,18 @@ unit_destroy :: proc(u: ^Unit) {
 }
 
 @(private)
-parse :: proc(u: ^Unit, src: string, errors: ^[dynamic]Compile_Error, max_depth: int, file := "") -> Parsed {
+Parse_Scratch :: struct {
+	states: [dynamic]int,
+	sems:   [dynamic]Sem,
+	locs:   [dynamic]Loc,
+}
+
+@(private)
+parse :: proc(u: ^Unit, src: string, errors: ^[dynamic]Compile_Error, max_depth: int, file := "", scratch: ^Parse_Scratch = nil) -> Parsed {
 	context.allocator = u.allocator
 	p := Parser{src = src, file = file, unit = u, errors = errors, max_depth = max_depth, prog = {meta = query.ABSENT}}
 	start := len(errors)
-	run(&p)
+	run(&p, scratch)
 	for &e in errors[start:] {
 		e.file, e.src = file, src
 	}
@@ -118,13 +125,23 @@ locate :: proc(e: Compile_Error, allocator := context.allocator) -> string {
 }
 
 @(private = "file")
-run :: proc(p: ^Parser) {
-	states := make([dynamic]int, 0, 64)
-	sems := make([dynamic]Sem, 0, 64)
-	locs := make([dynamic]Loc, 0, 64)
-	append(&states, 0)
-	append(&sems, Sem{})
-	append(&locs, Loc{})
+run :: proc(p: ^Parser, scratch: ^Parse_Scratch) {
+	local: Parse_Scratch
+	sc := scratch
+	if sc == nil {
+		sc = &local
+		sc.states = make([dynamic]int, 0, 64)
+		sc.sems = make([dynamic]Sem, 0, 64)
+		sc.locs = make([dynamic]Loc, 0, 64)
+	} else {
+		clear(&sc.states)
+		clear(&sc.sems)
+		clear(&sc.locs)
+	}
+	states, sems, locs := &sc.states, &sc.sems, &sc.locs
+	append(states, 0)
+	append(sems, Sem{})
+	append(locs, Loc{})
 	tok: Sym
 	tok_sem: Sem
 	tok_loc: Loc
@@ -148,16 +165,16 @@ run :: proc(p: ^Parser) {
 			if n >= 0 && n <= LAST && int(CHECK[n]) == int(tok) {
 				if t := int(TABLE[n]); t > 0 {
 					recovering, have = max(recovering - 1, 0), false
-					append(&states, t)
-					append(&sems, tok_sem)
-					append(&locs, tok_loc)
+					append(states, t)
+					append(sems, tok_sem)
+					append(locs, tok_loc)
 					continue
 				}
 				rule = 0 if TABLE[n] == TABLE_NINF else -int(TABLE[n])
 			}
 		}
 		if rule != 0 {
-			reduce(p, rule, &states, &sems, &locs)
+			reduce(p, rule, states, sems, locs)
 			continue
 		}
 		if recovering == 0 {
@@ -173,17 +190,17 @@ run :: proc(p: ^Parser) {
 		recovering = 3
 		target := error_target(states[len(states) - 1])
 		for target == 0 && len(states) > 1 {
-			from = pop(&locs)
-			pop(&states)
-			pop(&sems)
+			from = pop(locs)
+			pop(states)
+			pop(sems)
 			target = error_target(states[len(states) - 1])
 		}
 		if target == 0 {
 			return
 		}
-		append(&states, target)
-		append(&sems, Sem{})
-		append(&locs, Loc{from.start, tok_loc.end})
+		append(states, target)
+		append(sems, Sem{})
+		append(locs, Loc{from.start, tok_loc.end})
 	}
 }
 

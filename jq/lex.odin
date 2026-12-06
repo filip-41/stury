@@ -315,7 +315,7 @@ take_ident :: proc(p: ^Parser) -> string {
 	}
 }
 
-@(private)
+@(private = "file")
 read_number :: proc(h: ^query.Heap, text: string) -> (query.Value, bool) {
 	if strings.index_byte(text, 0) >= 0 {
 		return query.NULL, false
@@ -325,13 +325,12 @@ read_number :: proc(h: ^query.Heap, text: string) -> (query.Value, bool) {
 		neg, t = t[0] == '-', t[1:]
 	}
 	if len(t) > 0 && t[0] | 0x20 >= 'a' && t[0] | 0x20 <= 'z' {
-		lower := strings.to_lower(t)
-		defer delete(lower)
-		if lower == "inf" || lower == "infinity" {
+		if strings.equal_fold(t, "inf") || strings.equal_fold(t, "infinity") {
 			return query.double_value(math.inf_f64(-1 if neg else 1)), true
 		}
-		if strings.has_prefix(lower, "nan") || strings.has_prefix(lower, "snan") {
-			if strings.trim_left(lower[3 if lower[0] == 'n' else 4:], "0") != "" {
+		if (len(t) >= 3 && strings.equal_fold(t[:3], "nan")) || (len(t) >= 4 && strings.equal_fold(t[:4], "snan")) {
+			rest := t[3 if t[0] | 0x20 == 'n' else 4:]
+			if strings.trim_left(rest, "0") != "" {
 				return query.NULL, false
 			}
 			return query.double_value(math.nan_f64()), true
@@ -341,7 +340,7 @@ read_number :: proc(h: ^query.Heap, text: string) -> (query.Value, bool) {
 	return v, ok
 }
 
-@(private)
+@(private = "file")
 decode_string :: proc(out: ^strings.Builder, in_: string, lone_low_surrogate_at: ^int = nil) -> string {
 	s := transmute([]byte)in_
 	for i := 0; i < len(s); {
@@ -404,7 +403,7 @@ valid_utf8 :: proc(s: string, allocator := context.allocator) -> string {
 	return strings.to_string(b)
 }
 
-@(private)
+@(private = "file")
 write_valid_utf8 :: proc(b: ^strings.Builder, s: string) {
 	run := 0
 	for i := 0; i < len(s); {
@@ -423,7 +422,7 @@ write_valid_utf8 :: proc(b: ^strings.Builder, s: string) {
 	strings.write_string(b, s[run:])
 }
 
-@(private)
+@(private = "file")
 utf8_next :: proc(s: string) -> (n: int, ok: bool) {
 	c := s[0]
 	if c < 0x80 {

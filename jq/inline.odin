@@ -6,11 +6,21 @@ package jq
 @(private) Inline_State :: enum u8 { Unknown, No, Yes }
 
 @(private)
-inline_prelude :: proc(prog: ^Program, first: int) {
-	order := prog.unit.order[:]
+inline_prelude :: proc(prog: ^Program, first: int, spans: ^[len(PRELUDE_DEFS)][2]int) {
 	changed := false
-	for i in 0 ..< len(order) {
-		n := order[(first + i) % len(order)]
+	// Inline inside prelude defs in topological order (`PRELUDE_DEFS` index order),
+	// then inline into user/module nodes (`0 ..< first`).
+	for span in spans {
+		for i in span[0] ..< span[1] {
+			n := prog.unit.order[i]
+			if n.kind == .Call && n.ref.kind == .Def && n.callee != nil && inlinable(n.callee) {
+				inline_call(&prog.unit, n)
+				changed = true
+			}
+		}
+	}
+	for i in 0 ..< first {
+		n := prog.unit.order[i]
 		if n.kind == .Call && n.ref.kind == .Def && n.callee != nil && inlinable(n.callee) {
 			inline_call(&prog.unit, n)
 			changed = true

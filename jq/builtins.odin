@@ -276,143 +276,118 @@ BUILTINS := [?]Builtin {
 	{name = "css", arity = 1, kind = .Generator, op = .Css},
 }
 
-// What jq 1.8.2 writes in jq itself (src/builtin.jq), each definition reached only when a program calls it.
+// What jq 1.8.2 writes in jq itself (src/builtin.jq), parsed lazily only when a program calls a definition.
+// Ordered topologically: each definition only references builtins or earlier entries in this table.
 @(private)
-PRELUDE :: `
-def map(f): [.[] | f];
-def recurse(f): def r: ., (f | r); r;
-def recurse: recurse(.[]?);
-def env: $ENV;
-def sort_by(f): _sort_by_impl(map([f]));
-def group_by(f): _group_by_impl(map([f]));
-def unique_by(f): _unique_by_impl(map([f]));
-def max_by(f): _max_by_impl(map([f]));
-def min_by(f): _min_by_impl(map([f]));
-def to_entries: [keys_unsorted[] as $k | {key: $k, value: .[$k]}];
-def reverse: [.[length - 1 - range(0; length)]];
-def join($x): reduce .[] as $i (null;
-            (if .==null then "" else .+$x end) |
-            . + ($i | if type=="boolean" or type=="number" then tostring end)
-        ) // "";
-def _flatten_any($x): reduce .[] as $i ([]; if $i | type == "array" and $x != 0 then . + ($i | _flatten_any($x - 1)) else . + [$i] end);
-def flatten($x): if $x < 0 then error("flatten depth must not be negative") elif ($x | type) == "number" then _flatten($x) else _flatten_any($x) end;
-def flatten: _flatten(-1);
-def ltrimstr($left): if startswith($left) then .[$left | length:] end;
-def rtrimstr($right): if endswith($right) then .[:length - ($right | length)] end;
-def match(re; mode): _match_impl(re; mode; false)|.[];
-def match($val): ($val|type) as $vt | if $vt == "string" then match($val; null)
-   elif $vt == "array" and ($val | length) > 1 then match($val[0]; $val[1])
-   elif $vt == "array" and ($val | length) > 0 then match($val[0]; null)
-   else error( $vt + " not a string or array") end;
-def test(re; mode): _match_impl(re; mode; true);
-def test($val): ($val|type) as $vt | if $vt == "string" then test($val; null)
-   elif $vt == "array" and ($val | length) > 1 then test($val[0]; $val[1])
-   elif $vt == "array" and ($val | length) > 0 then test($val[0]; null)
-   else error( $vt + " not a string or array") end;
-def capture(re; mods): match(re; mods) | reduce ( .captures | .[] | select(.name != null) | { (.name) : .string } ) as $pair ({}; . + $pair);
-def capture($val): ($val|type) as $vt | if $vt == "string" then capture($val; null)
-   elif $vt == "array" and ($val | length) > 1 then capture($val[0]; $val[1])
-   elif $vt == "array" and ($val | length) > 0 then capture($val[0]; null)
-   else error( $vt + " not a string or array") end;
-def scan($re; $flags):
-  match($re; "g" + $flags)
-    | if (.captures|length > 0)
-      then [ .captures | .[] | .string ]
-      else .string
-      end;
-def scan($re): scan($re; null);
-def splits($re; $flags):
-  .[foreach (match($re; $flags+"g"), null) as {$offset, $length}
-      (null; {start: .next, end: $offset, next: ($offset+$length)})];
-def splits($re): splits($re; null);
-def split($re; $flags): [ splits($re; $flags) ];
-def sub($re; s; $flags):
-   . as $in
-   | (reduce match($re; $flags) as $edit
-        ({result: [], previous: 0};
-            $in[ .previous: ($edit | .offset) ] as $gap
-            | [reduce ( $edit | .captures | .[] | select(.name != null) | { (.name) : .string } ) as $pair
-                 ({}; . + $pair) | s ] as $inserts
-            | reduce range(0; $inserts|length) as $ix (.; .result[$ix] += $gap + $inserts[$ix])
-            | .previous = ($edit | .offset + .length ) )
-          | .result[] + $in[.previous:] )
-      // $in;
-def sub($re; s): sub($re; s; "");
-def gsub($re; s; flags): sub($re; s; flags + "g");
-def gsub($re; s): sub($re; s; "g");
-def tostream:
-  path(def r: (.[]?|r), .; r) as $p |
-  getpath($p) |
-  reduce path(.[]?) as $q ([$p, .]; [$p+$q]);
-def map_values(f): .[] |= f;
-def recurse(f; cond): def r: ., (f | select(cond) | r); r;
-def finites: select(type == "number" and (isinfinite | not));
-def normals: select(isnormal);
-def add(f): reduce f as $x (null; . + $x);
+Prelude_Def :: struct {
+	name:  string,
+	arity: u8,
+	src:   string,
+}
 
-def del(f): delpaths([path(f)]);
-def paths: path(recurse) | select(length > 0);
-def paths(node_filter): path(recurse | select(node_filter)) | select(length > 0);
-def pick(pathexps): . as $top | reduce path(pathexps) as $p (null; setpath($p; $top | getpath($p)));
-def from_entries: add(.[] | { ((.key // .Key // .name // .Name) | if type == "string" then . else error("Cannot use \(type) (\(tojson)) as object key") end):
-  if has("value") then .value else .Value end }) // {};
-def with_entries(f): to_entries | map(f) | from_entries;
-def walk(f): def w: if type == "object" then map_values(w) elif type == "array" then map(w) else . end | f; w;
-def any(generator; condition): isempty(generator | condition or empty) | not;
-def all(generator; condition): isempty(generator | condition and empty);
-def any(condition): any(.[]; condition);
-def all(condition): all(.[]; condition);
-def any: any(.);
-def all: all(.);
-def in(xs): . as $x | xs | has($x);
-def inside(xs): . as $x | xs | contains($x);
-def first: .[0];
-def last: .[-1];
-def nth($n): .[$n];
-def nth($n; f): if $n < 0 then error("nth doesn't support negative indices") else first(skip($n; f)) end;
-def until(cond; update): def _until: if cond then . else (update | _until) end; _until;
-def while(cond; update): def _while: if cond then ., (update | _while) else empty end; _while;
-def repeat(f): def _repeat: f, _repeat; _repeat;
-def IN(s): any(s == .; .);
-def IN(src; s): any(src == s; .);
-def combinations: if length == 0 then [] else .[0][] as $x | (.[1:] | combinations) as $w | [$x] + $w end;
-def combinations(n): . as $dot | [range(n) | $dot] | combinations;
-def transpose: [range(0; map(length) | max // 0) as $i | [.[][$i]]];
-def indices($i): if type == "array" and ($i | type) == "array" then .[$i] elif type == "array" then .[[$i]]
-    elif type == "string" and ($i | type) == "string" then _strindices($i) else .[$i] end;
-def index($i): indices($i) | .[0];
-def rindex($i): indices($i) | .[-1:][0];
-def debug(msg): (msg | debug | empty), .;
-def halt_error: halt_error(5);
-def todateiso8601: strftime("%Y-%m-%dT%H:%M:%SZ");
-def todate: todateiso8601;
-def fromdateiso8601: strptime("%Y-%m-%dT%H:%M:%SZ") | mktime;
-def fromdate: fromdateiso8601;
-def abs: if . < 0 then - . else . end;
-def isfinite: type == "number" and (isinfinite | not);
-def trimstr($x): ltrimstr($x) | rtrimstr($x);
-def toboolean: if type == "boolean" then . elif . == "true" then true elif . == "false" then false
-    else error("\(type) (\(tojson)) cannot be parsed as a boolean") end;
-def INDEX(stream; idx_expr): reduce stream as $row ({}; .[$row | idx_expr | tostring] = $row);
-def INDEX(idx_expr): INDEX(.[]; idx_expr);
-def JOIN($idx; idx_expr): [.[] | [., $idx[idx_expr]]];
-def JOIN($idx; stream; idx_expr): stream | [., $idx[idx_expr]];
-def JOIN($idx; stream; idx_expr; join_expr): stream | [., $idx[idx_expr]] | join_expr;
-def fromstream(f): { x: null, e: false } as $init
-  | foreach f as $i ($init;
-      if .e then $init else . end
-      | if $i | length == 2
-        then setpath(["e"]; $i[0] | length == 0) | setpath(["x"] + $i[0]; $i[1])
-        else setpath(["e"]; $i[0] | length == 1) end;
-      if .e then .x else empty end);
-def truncate_stream(stream): . as $n | null | stream | . as $input
-  | if (.[0] | length) > $n then setpath([0]; .[0][$n:]) else empty end;
-def avg(f): map(f) | avg;
-def variance(f): map(f) | variance;
-def stddev(f): map(f) | stddev;
-def median(f): map(f) | median;
-def quantile($p; f): map(f) | quantile($p);
-def frequency(f): map(f) | frequency;
-def _pointer_walk($t; $i): if $i == ($t | length) then . else (if type == "array" then ($t[$i] | _pointer_index) as $k | if $k == null then null else .[$k] end else .[$t[$i]] end | _pointer_walk($t; $i + 1)) end;
-def json_pointer($p): _pointer_walk(_pointer_tokens($p); 0);
-`
+@(private)
+find_prelude_def :: proc(name: string, arity: int) -> int {
+	for &d, i in PRELUDE_DEFS {
+		if int(d.arity) == arity && d.name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+@(private, rodata)
+PRELUDE_DEFS := [?]Prelude_Def {
+	{"map", 1, `def map(f): [.[] | f];`},
+	{"recurse", 1, `def recurse(f): def r: ., (f | r); r;`},
+	{"recurse", 0, `def recurse: recurse(.[]?);`},
+	{"env", 0, `def env: $ENV;`},
+	{"sort_by", 1, `def sort_by(f): _sort_by_impl(map([f]));`},
+	{"group_by", 1, `def group_by(f): _group_by_impl(map([f]));`},
+	{"unique_by", 1, `def unique_by(f): _unique_by_impl(map([f]));`},
+	{"max_by", 1, `def max_by(f): _max_by_impl(map([f]));`},
+	{"min_by", 1, `def min_by(f): _min_by_impl(map([f]));`},
+	{"to_entries", 0, `def to_entries: [keys_unsorted[] as $k | {key: $k, value: .[$k]}];`},
+	{"reverse", 0, `def reverse: [.[length - 1 - range(0; length)]];`},
+	{"join", 1, `def join($x): reduce .[] as $i (null; (if .==null then "" else .+$x end) | . + ($i | if type=="boolean" or type=="number" then tostring end)) // "";`},
+	{"_flatten_any", 1, `def _flatten_any($x): reduce .[] as $i ([]; if $i | type == "array" and $x != 0 then . + ($i | _flatten_any($x - 1)) else . + [$i] end);`},
+	{"flatten", 1, `def flatten($x): if $x < 0 then error("flatten depth must not be negative") elif ($x | type) == "number" then _flatten($x) else _flatten_any($x) end;`},
+	{"flatten", 0, `def flatten: _flatten(-1);`},
+	{"ltrimstr", 1, `def ltrimstr($left): if startswith($left) then .[$left | length:] end;`},
+	{"rtrimstr", 1, `def rtrimstr($right): if endswith($right) then .[:length - ($right | length)] end;`},
+	{"match", 2, `def match(re; mode): _match_impl(re; mode; false)|.[];`},
+	{"match", 1, `def match($val): ($val|type) as $vt | if $vt == "string" then match($val; null) elif $vt == "array" and ($val | length) > 1 then match($val[0]; $val[1]) elif $vt == "array" and ($val | length) > 0 then match($val[0]; null) else error( $vt + " not a string or array") end;`},
+	{"test", 2, `def test(re; mode): _match_impl(re; mode; true);`},
+	{"test", 1, `def test($val): ($val|type) as $vt | if $vt == "string" then test($val; null) elif $vt == "array" and ($val | length) > 1 then test($val[0]; $val[1]) elif $vt == "array" and ($val | length) > 0 then test($val[0]; null) else error( $vt + " not a string or array") end;`},
+	{"capture", 2, `def capture(re; mods): match(re; mods) | reduce ( .captures | .[] | select(.name != null) | { (.name) : .string } ) as $pair ({}; . + $pair);`},
+	{"capture", 1, `def capture($val): ($val|type) as $vt | if $vt == "string" then capture($val; null) elif $vt == "array" and ($val | length) > 1 then capture($val[0]; $val[1]) elif $vt == "array" and ($val | length) > 0 then capture($val[0]; null) else error( $vt + " not a string or array") end;`},
+	{"scan", 2, `def scan($re; $flags): match($re; "g" + $flags) | if (.captures|length > 0) then [ .captures | .[] | .string ] else .string end;`},
+	{"scan", 1, `def scan($re): scan($re; null);`},
+	{"splits", 2, `def splits($re; $flags): .[foreach (match($re; $flags+"g"), null) as {$offset, $length} (null; {start: .next, end: $offset, next: ($offset+$length)})];`},
+	{"splits", 1, `def splits($re): splits($re; null);`},
+	{"split", 2, `def split($re; $flags): [ splits($re; $flags) ];`},
+	{"sub", 3, `def sub($re; s; $flags): . as $in | (reduce match($re; $flags) as $edit ({result: [], previous: 0}; $in[ .previous: ($edit | .offset) ] as $gap | [reduce ( $edit | .captures | .[] | select(.name != null) | { (.name) : .string } ) as $pair ({}; . + $pair) | s ] as $inserts | reduce range(0; $inserts|length) as $ix (.; .result[$ix] += $gap + $inserts[$ix]) | .previous = ($edit | .offset + .length ) ) | .result[] + $in[.previous:] ) // $in;`},
+	{"sub", 2, `def sub($re; s): sub($re; s; "");`},
+	{"gsub", 3, `def gsub($re; s; flags): sub($re; s; flags + "g");`},
+	{"gsub", 2, `def gsub($re; s): sub($re; s; "g");`},
+	{"tostream", 0, `def tostream: path(def r: (.[]?|r), .; r) as $p | getpath($p) | reduce path(.[]?) as $q ([$p, .]; [$p+$q]);`},
+	{"map_values", 1, `def map_values(f): .[] |= f;`},
+	{"recurse", 2, `def recurse(f; cond): def r: ., (f | select(cond) | r); r;`},
+	{"finites", 0, `def finites: select(type == "number" and (isinfinite | not));`},
+	{"normals", 0, `def normals: select(isnormal);`},
+	{"add", 1, `def add(f): reduce f as $x (null; . + $x);`},
+	{"del", 1, `def del(f): delpaths([path(f)]);`},
+	{"paths", 0, `def paths: path(recurse) | select(length > 0);`},
+	{"paths", 1, `def paths(node_filter): path(recurse | select(node_filter)) | select(length > 0);`},
+	{"pick", 1, `def pick(pathexps): . as $top | reduce path(pathexps) as $p (null; setpath($p; $top | getpath($p)));`},
+	{"from_entries", 0, `def from_entries: add(.[] | { ((.key // .Key // .name // .Name) | if type == "string" then . else error("Cannot use \(type) (\(tojson)) as object key") end): if has("value") then .value else .Value end }) // {};`},
+	{"with_entries", 1, `def with_entries(f): to_entries | map(f) | from_entries;`},
+	{"walk", 1, `def walk(f): def w: if type == "object" then map_values(w) elif type == "array" then map(w) else . end | f; w;`},
+	{"any", 2, `def any(generator; condition): isempty(generator | condition or empty) | not;`},
+	{"all", 2, `def all(generator; condition): isempty(generator | condition and empty);`},
+	{"any", 1, `def any(condition): any(.[]; condition);`},
+	{"all", 1, `def all(condition): all(.[]; condition);`},
+	{"any", 0, `def any: any(.);`},
+	{"all", 0, `def all: all(.);`},
+	{"in", 1, `def in(xs): . as $x | xs | has($x);`},
+	{"inside", 1, `def inside(xs): . as $x | xs | contains($x);`},
+	{"first", 0, `def first: .[0];`},
+	{"last", 0, `def last: .[-1];`},
+	{"nth", 1, `def nth($n): .[$n];`},
+	{"nth", 2, `def nth($n; f): if $n < 0 then error("nth doesn't support negative indices") else first(skip($n; f)) end;`},
+	{"until", 2, `def until(cond; update): def _until: if cond then . else (update | _until) end; _until;`},
+	{"while", 2, `def while(cond; update): def _while: if cond then ., (update | _while) else empty end; _while;`},
+	{"repeat", 1, `def repeat(f): def _repeat: f, _repeat; _repeat;`},
+	{"IN", 1, `def IN(s): any(s == .; .);`},
+	{"IN", 2, `def IN(src; s): any(src == s; .);`},
+	{"combinations", 0, `def combinations: if length == 0 then [] else .[0][] as $x | (.[1:] | combinations) as $w | [$x] + $w end;`},
+	{"combinations", 1, `def combinations(n): . as $dot | [range(n) | $dot] | combinations;`},
+	{"transpose", 0, `def transpose: [range(0; map(length) | max // 0) as $i | [.[][$i]]];`},
+	{"indices", 1, `def indices($i): if type == "array" and ($i | type) == "array" then .[$i] elif type == "array" then .[[$i]] elif type == "string" and ($i | type) == "string" then _strindices($i) else .[$i] end;`},
+	{"index", 1, `def index($i): indices($i) | .[0];`},
+	{"rindex", 1, `def rindex($i): indices($i) | .[-1:][0];`},
+	{"debug", 1, `def debug(msg): (msg | debug | empty), .;`},
+	{"halt_error", 0, `def halt_error: halt_error(5);`},
+	{"todateiso8601", 0, `def todateiso8601: strftime("%Y-%m-%dT%H:%M:%SZ");`},
+	{"todate", 0, `def todate: todateiso8601;`},
+	{"fromdateiso8601", 0, `def fromdateiso8601: strptime("%Y-%m-%dT%H:%M:%SZ") | mktime;`},
+	{"fromdate", 0, `def fromdate: fromdateiso8601;`},
+	{"abs", 0, `def abs: if . < 0 then - . else . end;`},
+	{"isfinite", 0, `def isfinite: type == "number" and (isinfinite | not);`},
+	{"trimstr", 1, `def trimstr($x): ltrimstr($x) | rtrimstr($x);`},
+	{"toboolean", 0, `def toboolean: if type == "boolean" then . elif . == "true" then true elif . == "false" then false else error("\(type) (\(tojson)) cannot be parsed as a boolean") end;`},
+	{"INDEX", 2, `def INDEX(stream; idx_expr): reduce stream as $row ({}; .[$row | idx_expr | tostring] = $row);`},
+	{"INDEX", 1, `def INDEX(idx_expr): INDEX(.[]; idx_expr);`},
+	{"JOIN", 2, `def JOIN($idx; idx_expr): [.[] | [., $idx[idx_expr]]];`},
+	{"JOIN", 3, `def JOIN($idx; stream; idx_expr): stream | [., $idx[idx_expr]];`},
+	{"JOIN", 4, `def JOIN($idx; stream; idx_expr; join_expr): stream | [., $idx[idx_expr]] | join_expr;`},
+	{"fromstream", 1, `def fromstream(f): { x: null, e: false } as $init | foreach f as $i ($init; if .e then $init else . end | if $i | length == 2 then setpath(["e"]; $i[0] | length == 0) | setpath(["x"] + $i[0]; $i[1]) else setpath(["e"]; $i[0] | length == 1) end; if .e then .x else empty end);`},
+	{"truncate_stream", 1, `def truncate_stream(stream): . as $n | null | stream | . as $input | if (.[0] | length) > $n then setpath([0]; .[0][$n:]) else empty end;`},
+	{"avg", 1, `def avg(f): map(f) | avg;`},
+	{"variance", 1, `def variance(f): map(f) | variance;`},
+	{"stddev", 1, `def stddev(f): map(f) | stddev;`},
+	{"median", 1, `def median(f): map(f) | median;`},
+	{"quantile", 2, `def quantile($p; f): map(f) | quantile($p);`},
+	{"frequency", 1, `def frequency(f): map(f) | frequency;`},
+	{"_pointer_walk", 2, `def _pointer_walk($t; $i): if $i == ($t | length) then . else (if type == "array" then ($t[$i] | _pointer_index) as $k | if $k == null then null else .[$k] end else .[$t[$i]] end | _pointer_walk($t; $i + 1)) end;`},
+	{"json_pointer", 1, `def json_pointer($p): _pointer_walk(_pointer_tokens($p); 0);`},
+}

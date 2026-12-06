@@ -119,7 +119,7 @@ Format_Entry :: struct {
 	reads:           ^tape.Reads,
 }
 
-@(private)
+@(private = "file")
 Format_Meta :: struct {
 	id:              Format_Id,
 	family:          Family,
@@ -223,6 +223,7 @@ format_handle_of_id :: proc "contextless" (id: Format_Id) -> ^tape.Format {
 	return nil
 }
 
+@(private)
 reads_of_id :: proc "contextless" (id: Format_Id) -> ^tape.Reads {
 	switch id {
 	case .Json:               return json.reads(.Json)

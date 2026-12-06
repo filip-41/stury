@@ -245,6 +245,62 @@ native_reduce :: proc(m: ^Machine, n: ^Node, input: query.Value, env: ^Env) -> (
 			return state, .Value
 		}
 		if d, start, end, ok := can_walk_node_array(of); ok {
+			fast_field := ""
+			if m.steps < 0 && !m.track_origin &&
+			   (d.doc.format == nil || d.doc.format.dups != .Group) &&
+			   upd.kind == .Binary && (upd.op == .Add || upd.op == .Sub || upd.op == .Mul) &&
+			   upd.a.kind == .Identity && upd.b.kind == .Field &&
+			   upd.b.a.kind == .Var && upd.b.a.ref == {hops = 0, slot = slot, kind = .Var} {
+				fast_field = query.text_of(upd.b.value)
+			}
+			if fast_field != "" {
+				r := tape.Reader{doc = &d.doc, index = &d.index}
+				for child := start; child < end; child = tape.node_after(&d.doc, child) {
+					if intrinsics.expect(d.doc.nodes[child].kind == .Object, true) {
+						next, p := tape.member(r, child, fast_field)
+						if p == .Found {
+							if dv, dok := query.detach_scalar_node(h, d, next); dok {
+								if state.kind == .Int && dv.kind == .Int {
+									if nv, iok := int_binary(upd.op, state.i, dv.i); iok {
+										state = nv
+										continue
+									}
+								}
+								cur := state
+								state = query.ABSENT
+								nv, bs := binary_owned(h, upd.op, cur, dv)
+								query.release(h, dv)
+								if bs != .Ok {
+									return query.NULL, .Failed
+								}
+								state = nv
+								continue
+							}
+						} else if p == .Not_Loaded {
+							h.tainted = true
+							return query.ABSENT, .None
+						} else if upd.op == .Add {
+							continue
+						}
+					}
+					x, xs := fast_node_at(h, d, child)
+					if xs != .Ok {
+						return query.NULL, .Failed
+					}
+					env_set(m, e, slot, x)
+					cur := state
+					state = query.ABSENT
+					out, ug := native(m, upd, cur, e)
+					if ug == .Failed || h.tainted {
+						if ug == .Value {
+							query.release(h, out)
+						}
+						return query.ABSENT if h.tainted else query.NULL, .None if h.tainted else .Failed
+					}
+					state = out if ug == .Value else query.NULL
+				}
+				return state, .Value
+			}
 			for child := start; child < end; child = tape.node_after(&d.doc, child) {
 				if !step_tick(m) {
 					return query.NULL, .Failed
@@ -344,11 +400,41 @@ native_reduce :: proc(m: ^Machine, n: ^Node, input: query.Value, env: ^Env) -> (
 			return state, .Value
 		}
 		cur_i, end_i, step_i := from.i, to.i, by.i
+		if m.steps < 0 && !m.track_origin && state.kind == .Int && upd.kind == .Binary &&
+		   (upd.op == .Add || upd.op == .Sub || upd.op == .Mul) {
+			slot_ref := Ref{hops = 0, slot = slot, kind = .Var}
+			direct := (upd.a.kind == .Identity && upd.b.kind == .Var && upd.b.ref == slot_ref) ||
+				((upd.op == .Add || upd.op == .Mul) && upd.b.kind == .Identity && upd.a.kind == .Var && upd.a.ref == slot_ref)
+			if direct {
+				acc := state.i
+				for (step_i > 0 && cur_i < end_i) || (step_i < 0 && cur_i > end_i) {
+					next_acc: i64
+					aov: bool
+					#partial switch upd.op {
+					case .Add: next_acc, aov = intrinsics.overflow_add(acc, cur_i)
+					case .Sub: next_acc, aov = intrinsics.overflow_sub(acc, cur_i)
+					case .Mul: next_acc, aov = intrinsics.overflow_mul(acc, cur_i)
+					}
+					if aov {
+						break
+					}
+					acc = next_acc
+					next_i, ov := intrinsics.overflow_add(cur_i, step_i)
+					if ov {
+						state = query.ABSENT
+						return native_reduce_range_general(m, e, slot, upd, query.int_value(acc), query.int_value(cur_i), to, by, true)
+					}
+					cur_i = next_i
+				}
+				state = query.int_value(acc)
+			}
+		}
+		slots := env_slots(e)
 		for (step_i > 0 && cur_i < end_i) || (step_i < 0 && cur_i > end_i) {
 			if !step_tick(m) {
 				return query.NULL, .Failed
 			}
-			env_set(m, e, slot, query.int_value(cur_i))
+			slots[slot].value = query.int_value(cur_i)
 			cur := state
 			state = query.ABSENT
 			out, ug := native_maybe_origin(m, upd, cur, e)

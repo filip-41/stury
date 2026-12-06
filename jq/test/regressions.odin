@@ -1023,3 +1023,95 @@ unlimited_steps_never_decrements_and_bounded_tail_recursion_stops :: proc(t: ^te
 		testing.expect_value(t, query.heap_live(&h), u64(0))
 	}
 }
+
+// Regression: OOM during `run_init` (globals slice), `match` with >15 capture groups, `@sh` formatting,
+// `parse_query_string`, and `parse_logfmt` fails cleanly with `.Memory` and zero leaks instead of crashing.
+@(test)
+oom_guards_in_run_regex_format_and_parse_text :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	arena: virtual.Arena
+	testing.expect(t, suite_arena(&arena) == nil)
+	defer virtual.arena_destroy(&arena)
+	context.allocator = virtual.arena_allocator(&arena)
+
+	// 1. `run_init` with failing heap allocator must not crash OOB when `run_value` reads `$ENV`.
+	{
+		prog, errs := jq.compile(`$ENV`)
+		testing.expect_value(t, len(errs), 0)
+		defer jq.destroy_program(prog)
+
+		h: query.Heap
+		query.heap_init(&h, mem.nil_allocator())
+		defer query.heap_destroy(&h)
+		run: jq.Run
+		jq.run_init(&run, prog, &h, nil)
+		defer jq.run_destroy(&run)
+
+		end := jq.run_value(&run, query.NULL, proc(_: rawptr, v: query.Value, hh: ^query.Heap) -> bool {
+			query.release(hh, v)
+			return true
+		}, nil)
+		testing.expect_value(t, end, jq.Run_End.Failed)
+		testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
+	}
+
+	// 2. `match` with >15 capture groups under tight memory limit fails cleanly without OOB.
+	{
+		many_groups := strings.repeat("(a)", 20, context.temp_allocator)
+		expr := fmt.tprintf(`match("%s")`, many_groups)
+		input := fmt.tprintf(`"%s"`, strings.repeat("a", 20, context.temp_allocator))
+		_, end, ek := eval_expr(t, expr, input, mem_limit = 512)
+		testing.expect_value(t, end, jq.Run_End.Failed)
+		testing.expect_value(t, ek, query.Error_Kind.Memory)
+	}
+
+	// 3. `@sh`, `parse_query_string`, and `parse_logfmt` under tight memory limit fail cleanly with zero leaks.
+	{
+		big := strings.repeat("a+b%20", 400, context.temp_allocator)
+		for tc in ([?][2]string{
+			{`@sh`, big},
+			{`[.] | @csv`, big},
+			{`[.] | @tsv`, big},
+			{`parse_query_string`, fmt.tprintf("k=%s", big)},
+			{`parse_logfmt`, fmt.tprintf(`k="%s"`, big)},
+		}) {
+			prog, errs := jq.compile(tc[0])
+			testing.expect_value(t, len(errs), 0)
+			defer jq.destroy_program(prog)
+
+			h: query.Heap
+			query.heap_init(&h, runtime.heap_allocator(), 512)
+			defer query.heap_destroy(&h)
+			run: jq.Run
+			jq.run_init(&run, prog, &h, nil)
+			defer jq.run_destroy(&run)
+
+			end := jq.run_value(&run, query.text_borrowed(tc[1]), proc(_: rawptr, v: query.Value, hh: ^query.Heap) -> bool {
+				query.release(hh, v)
+				return true
+			}, nil)
+			testing.expectf(t, end == .Failed && h.err.kind == .Memory, "%s: end=%v kind=%v", tc[0], end, h.err.kind)
+			query.clear_error(&h)
+			testing.expect_value(t, query.heap_live(&h), u64(0))
+		}
+	}
+
+	// 4. Fast `native_reduce` range & node-array-field edge cases (overflow, negative step, missing/float/string fields).
+	{
+		cases := [?][3]string{
+			{`reduce range(10; 0; -2) as $i (0; . + $i)`, `null`, `30`},
+			{`reduce range(5) as $i (10; . - $i)`, `null`, `0`},
+			{`reduce range(1; 6) as $i (1; . * $i)`, `null`, `120`},
+			{`reduce range(1; 5) as $i (0; $i + .)`, `null`, `10`},
+			{`reduce range(1; 4) as $i (9223372036854775806; . + $i)`, `null`, `9223372036854775812`},
+			{`reduce .[] as $x (0; . + $x.a)`, `[{"a":1},{},{"a":2.5},{"a":null},{"a":3}]`, `6.5`},
+			{`reduce .[] as $x (""; . + $x.s)`, `[{"s":"a"},{},{"s":"bc"}]`, `"abc"`},
+			{`reduce .[] as $x (0; . + $x.a?)`, `[{"a":4},5,{"a":6}]`, `6`}, // 5.a? emits empty -> state resets to null, then null + 6 = 6
+		}
+		for c in cases {
+			out, end, _ := eval_expr(t, c[0], c[1])
+			testing.expect_value(t, end, jq.Run_End.Done)
+			testing.expectf(t, out == c[2], "%s on %s: got %s, want %s", c[0], c[1], out, c[2])
+		}
+	}
+}

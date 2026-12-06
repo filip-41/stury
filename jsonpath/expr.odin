@@ -96,15 +96,28 @@ is_simple_bool_expr :: proc "contextless" (e: ^Expr) -> bool {
 }
 
 @(private = "file")
-eval_simple_leaf_val :: proc(m: ^Machine, e: ^Expr, cur: query.Value) -> (val: query.Value, owned: bool, ok: bool) {
+eval_simple_leaf_val :: #force_inline proc(m: ^Machine, e: ^Expr, cur: query.Value) -> (val: query.Value, owned: bool, ok: bool) {
 	if e.kind == .Literal {
 		return e.literal, false, true
 	}
 	start := m.root if e.query.kind == .Root else cur
-	if len(e.query.segments) == 0 {
+	segs := e.query.segments
+	if len(segs) == 0 {
 		return start, false, true
 	}
-	v, found, end := eval_static_chain_fast(m.h, start, e.query.segments, false)
+	if len(segs) == 1 && segs[0].selectors[0].kind == .Name {
+		if query.type_of(start) != .Object {
+			return query.ABSENT, false, true
+		}
+		v, st := query.member(m.h, start, segs[0].selectors[0].name)
+		if m.h.tainted || st != .Ok {
+			query.release(m.h, v)
+			abort_run(m, .Tainted if m.h.tainted else status_to_end(m.h))
+			return query.ABSENT, false, false
+		}
+		return v, v.kind != .Absent, true
+	}
+	v, found, end := eval_static_chain_fast(m.h, start, segs, false)
 	if end != .Done {
 		abort_run(m, end)
 		return query.ABSENT, false, false
@@ -161,10 +174,6 @@ eval_simple_val :: proc(m: ^Machine, e: ^Expr, cur: query.Value) -> (val: query.
 		query.release(m.h, cont)
 	}
 	vt := query.type_of(cont)
-	if m.h.tainted {
-		abort_run(m, .Tainted)
-		return query.ABSENT, false, false
-	}
 	if vt != .Array && vt != .Object {
 		return query.int_value(0), false, true
 	}
@@ -400,53 +409,67 @@ step_func_expr :: proc(m: ^Machine, f: ^Eval_Frame, e: ^Expr) {
 
 @(private = "file")
 eval_compare :: proc(m: ^Machine, a, b: query.Value, op: Compare_Op) -> (res: bool, ok: bool) {
-	switch op {
-	case .Eq: return rfc_equal(m, a, b)
-	case .Ne: return !(rfc_equal(m, a, b) or_return), true
-	case .Lt: return rfc_less(m, a, b)
-	case .Gt: return rfc_less(m, b, a)
-	case .Le:
-		if rfc_less(m, a, b) or_return {
-			return true, true
-		}
-		return rfc_equal(m, a, b)
-	case .Ge:
-		if rfc_less(m, b, a) or_return {
-			return true, true
-		}
-		return rfc_equal(m, a, b)
-	}
-	return false, true
-}
-
-@(private = "file")
-rfc_equal :: proc(m: ^Machine, a, b: query.Value) -> (bool, bool) {
 	ta, tb := query.type_of(a), query.type_of(b)
-	if m.h.tainted {
-		abort_run(m, .Tainted)
-		return false, false
-	}
-	if ta == .Absent && tb == .Absent {
-		return true, true
-	}
 	if ta != tb {
-		return false, true
+		return op == .Ne, true
 	}
-	#partial switch ta {
-	case .Null, .False, .True:
-		return true, true
+	switch ta {
+	case .Absent, .Null, .False, .True:
+		return op == .Eq || op == .Le || op == .Ge, true
 	case .Number:
-		eq := query.numbers_equal(m.h, a, b)
+		if ai, aok := query.as_exact_i64(a); aok {
+			if bi, bok := query.as_exact_i64(b); bok {
+				switch op {
+				case .Eq: return ai == bi, true
+				case .Ne: return ai != bi, true
+				case .Lt: return ai < bi, true
+				case .Le: return ai <= bi, true
+				case .Gt: return ai > bi, true
+				case .Ge: return ai >= bi, true
+				}
+			}
+		}
+		if (a.kind != .Int && a.kind != .Big && math.is_nan(a.f if a.kind == .Double else query.as_f64(a))) ||
+		   (b.kind != .Int && b.kind != .Big && math.is_nan(b.f if b.kind == .Double else query.as_f64(b))) {
+			return op == .Ne, true
+		}
+		cmp := query.compare_numbers(m.h, a, b)
 		if m.h.tainted || m.h.err.kind != .None {
 			abort_run(m, status_to_end(m.h))
 			return false, false
 		}
-		return eq, true
+		switch op {
+		case .Eq: return cmp == 0, true
+		case .Ne: return cmp != 0, true
+		case .Lt: return cmp < 0, true
+		case .Le: return cmp <= 0, true
+		case .Gt: return cmp > 0, true
+		case .Ge: return cmp >= 0, true
+		}
 	case .String:
-		return query.text_of(a) == query.text_of(b), true
+		sa, sb := query.text_of(a), query.text_of(b)
+		switch op {
+		case .Eq: return sa == sb, true
+		case .Ne: return sa != sb, true
+		case .Lt: return sa < sb, true
+		case .Le: return sa <= sb, true
+		case .Gt: return sa > sb, true
+		case .Ge: return sa >= sb, true
+		}
 	case .Bytes:
-		return query.compare_bytes(query.bytes_of(a), query.bytes_of(b)) == 0, true
+		cmp := query.compare_bytes(query.bytes_of(a), query.bytes_of(b))
+		switch op {
+		case .Eq: return cmp == 0, true
+		case .Ne: return cmp != 0, true
+		case .Lt: return cmp < 0, true
+		case .Le: return cmp <= 0, true
+		case .Gt: return cmp > 0, true
+		case .Ge: return cmp >= 0, true
+		}
 	case .Array, .Object:
+		if op == .Lt || op == .Gt {
+			return false, true
+		}
 		if query.value_has_partial(a) || query.value_has_partial(b) {
 			m.h.tainted = true
 			abort_run(m, .Tainted)
@@ -457,44 +480,7 @@ rfc_equal :: proc(m: ^Machine, a, b: query.Value) -> (bool, bool) {
 			abort_run(m, .Tainted if m.h.tainted else status_to_end(m.h))
 			return false, false
 		}
-		return eq, true
-	}
-	return false, true
-}
-
-@(private = "file")
-number_is_nan :: #force_inline proc(v: query.Value) -> bool {
-	return v.kind != .Int && v.kind != .Big && math.is_nan(v.f if v.kind == .Double else query.as_f64(v))
-}
-
-@(private = "file")
-rfc_less :: proc(m: ^Machine, a, b: query.Value) -> (bool, bool) {
-	ta, tb := query.type_of(a), query.type_of(b)
-	if m.h.tainted {
-		abort_run(m, .Tainted)
-		return false, false
-	}
-	if ta != tb {
-		return false, true
-	}
-	#partial switch ta {
-	case .Number:
-		if a.kind == .Int && b.kind == .Int {
-			return a.i < b.i, true
-		}
-		if number_is_nan(a) || number_is_nan(b) {
-			return false, true
-		}
-		cmp := query.compare_numbers(m.h, a, b)
-		if m.h.tainted || m.h.err.kind != .None {
-			abort_run(m, status_to_end(m.h))
-			return false, false
-		}
-		return cmp < 0, true
-	case .String:
-		return query.text_of(a) < query.text_of(b), true
-	case .Bytes:
-		return query.compare_bytes(query.bytes_of(a), query.bytes_of(b)) < 0, true
+		return (!eq) if op == .Ne else eq, true
 	}
 	return false, true
 }

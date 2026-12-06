@@ -2715,3 +2715,315 @@ regression_dsv_projection_direct_fallback :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(lb.lines), 5999)
 	}
 }
+
+@(private = "file")
+Fail_After_Alloc :: struct {
+	backing: runtime.Allocator,
+	rem:     int,
+}
+
+@(private = "file")
+fail_after_alloc_proc :: proc(
+	allocator_data: rawptr,
+	mode: runtime.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	location := #caller_location,
+) -> ([]byte, runtime.Allocator_Error) {
+	st := (^Fail_After_Alloc)(allocator_data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if st.rem <= 0 {
+			return nil, .Out_Of_Memory
+		}
+		st.rem -= 1
+	}
+	return st.backing.procedure(st.backing.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+@(test)
+regression_review_oom_nil_and_failing_allocator :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. `value_to_document` with `mem.nil_allocator()` and failing allocator returns OOM cleanly without leaks.
+	{
+		// CBOR map: {"payload": h'deadbeef010203', "items": [42, "hello"]}
+		cbor_raw := [?]u8{
+			0xa2,
+			0x67, 'p', 'a', 'y', 'l', 'o', 'a', 'd', 0x47, 0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03,
+			0x65, 'i', 't', 'e', 'm', 's', 0x82, 0x18, 0x2a, 0x65, 'h', 'e', 'l', 'l', 'o',
+		}
+		cdoc, cberr := engine.build(cbor_raw[:], cbor.Spec.Cbor)
+		testing.expect_value(t, cberr, tape.Error(nil))
+		defer tape.destroy(&cdoc)
+
+		h: query.Heap
+		query.heap_init(&h, context.allocator)
+		defer query.heap_destroy(&h)
+		obj, qst := query.document_value(&h, cdoc, owned = false)
+		testing.expect_value(t, qst, query.Status.Ok)
+		defer query.release(&h, obj)
+
+		doc_nil, err_nil := engine.value_to_document(&h, obj, preserve_bytes = false, allocator = mem.nil_allocator())
+		testing.expect_value(t, err_nil, write.Error(runtime.Allocator_Error.Out_Of_Memory))
+		tape.destroy(&doc_nil)
+
+		for limit in 0 ..< 16 {
+			fa := Fail_After_Alloc{backing = context.allocator, rem = limit}
+			falloc := runtime.Allocator{procedure = fail_after_alloc_proc, data = &fa}
+			doc, err := engine.value_to_document(&h, obj, preserve_bytes = false, allocator = falloc)
+			if err == nil {
+				tape.destroy(&doc)
+			} else {
+				testing.expect_value(t, err, write.Error(runtime.Allocator_Error.Out_Of_Memory))
+			}
+		}
+	}
+
+	// 2. Direct projection (JSON + CSV) under failing allocator exercises `append_quoted_raw` & `buf_ensure` OOM without crash/leak.
+	{
+		prog, perrs := jq.compile(`{a: .a, b: .b}`)
+		testing.expect_value(t, len(perrs), 0)
+		defer jq.destroy_program(prog)
+		plan := jq.analyze(prog)
+		defer jq.destroy_plan(&plan)
+
+		ndjson := transmute([]u8)string("{\"a\":\"hello \\\"world\\\" 0123456789abcdefghijklmnopqrstuvwxyz\",\"b\":\"long_value_0123456789abcdefghijklmnopqrstuvwxyz\"}\n")
+		csv := transmute([]u8)string("a,b\n\"hello \"\"world\"\" 0123456789abcdefghijklmnopqrstuvwxyz\",\"long_value_0123456789abcdefghijklmnopqrstuvwxyz\"\n")
+
+		dec_j := engine.decide(&plan.contract, json.Spec.Json, .Lines, {input_bytes = len(ndjson)})
+		testing.expect_value(t, dec_j.kind, engine.Route_Kind.Projection_Direct)
+		dec_c := engine.decide(&plan.contract, dsv.Spec.Csv, .Lines, {input_bytes = len(csv)})
+		testing.expect_value(t, dec_c.kind, engine.Route_Kind.Projection_Direct)
+
+		sink :: proc(_: rawptr, _: []u8) -> bool { return true }
+		for limit in 0 ..< 24 {
+			fa := Fail_After_Alloc{backing = context.allocator, rem = limit}
+			falloc := runtime.Allocator{procedure = fail_after_alloc_proc, data = &fa}
+			rj := engine.execute(&plan.contract, &dec_j, ndjson, {
+				direct_out = .Json,
+				allocator  = falloc,
+				emit       = {fn = sink},
+			})
+			testing.expect(t, rj.err == .None || rj.err == .No_Memory)
+
+			fa2 := Fail_After_Alloc{backing = context.allocator, rem = limit}
+			falloc2 := runtime.Allocator{procedure = fail_after_alloc_proc, data = &fa2}
+			rc := engine.execute(&plan.contract, &dec_c, csv, {
+				direct_out = .Json,
+				allocator  = falloc2,
+				emit       = {fn = sink},
+			})
+			testing.expect(t, rc.err == .None || rc.err == .No_Memory)
+		}
+	}
+}
+
+@(test)
+regression_review_dsv_53bit_int_vs_float_and_has_last :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. >53-bit integer cell vs float RHS (`9007199254740993` vs `9007199254740992.0`) falls back cleanly instead of rounding equal.
+	{
+		prog, perrs := jq.compile(`select((.id | tonumber) == 9007199254740992.0)`)
+		testing.expect_value(t, len(perrs), 0)
+		defer jq.destroy_program(prog)
+		plan := jq.analyze(prog)
+		defer jq.destroy_plan(&plan)
+		testing.expect(t, plan.hints.conditional.active)
+		testing.expect(t, plan.hints.conditional.num_pred.active)
+		testing.expect(t, !plan.hints.conditional.num_pred.rhs_is_int)
+
+		csv := transmute([]u8)string("id,tag\n9007199254740992,exact\n9007199254740993,plus1\n")
+		dec := engine.decide(&plan.contract, dsv.Spec.Csv, .Lines, {input_bytes = len(csv)})
+		testing.expect_value(t, dec.kind, engine.Route_Kind.Conditional_Whole)
+
+		Eval_Ctx :: struct {
+			prog: ^jq.Program,
+		}
+		eval_fn :: proc(ctx: rawptr, doc: ^tape.Document, _: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
+			ec := (^Eval_Ctx)(ctx)
+			h: query.Heap
+			query.heap_init(&h, context.allocator)
+			defer query.heap_destroy(&h)
+			dv, vs := query.document_value(&h, doc^, owned = false)
+			if vs != .Ok {
+				return .Failed
+			}
+			defer query.release(&h, dv)
+			run: jq.Run
+			jq.run_init(&run, ec.prog, &h, nil)
+			defer jq.run_destroy(&run)
+			Ctx :: struct {
+				emit: engine.Emitter,
+				buf:  [dynamic]u8,
+			}
+			c := Ctx{emit = emit, buf = make([dynamic]u8, 0, 64, context.allocator)}
+			defer delete(c.buf)
+			cb :: proc(d: rawptr, v: query.Value, h: ^query.Heap) -> bool {
+				cc := (^Ctx)(d)
+				defer query.release(h, v)
+				clear(&cc.buf)
+				if query.write_json(h, &cc.buf, v, {}) != .Ok {
+					return false
+				}
+				append(&cc.buf, '\n')
+				return engine.emit_bytes(cc.emit, cc.buf[:])
+			}
+			end := jq.run_value(&run, dv, cb, &c)
+			return .None if end == .Done else .Failed
+		}
+
+		ectx := Eval_Ctx{prog = prog}
+		lb := Lines_Buf{alloc = context.allocator}
+		defer destroy_lines(&lb)
+		res := engine.execute(&plan.contract, &dec, csv, {
+			eval          = eval_fn,
+			eval_ctx      = &ectx,
+			fast_json     = .Compact,
+			coalesce_emit = true,
+			emit          = {fn = lines_emit, data = &lb},
+		})
+		testing.expect_value(t, res.err, engine.Exec_Error.None)
+		testing.expect_value(t, len(lb.lines), 1)
+		testing.expect(t, strings.contains(lb.lines[0], "exact"))
+		testing.expect(t, !strings.contains(lb.lines[0], "plus1"))
+	}
+
+	// 2. `has_last` / `last_falsy` tracking on `exec_dsv_fast_json_parallel`, `exec_dsv_conditional_parallel` (`direct_json`),
+	//    `emit_fast_json_doc`, and `eval_serial_batch` (`fast_json`).
+	{
+		pool: host.Pool
+		testing.expect(t, host.pool_init(&pool, 2) == nil)
+		defer host.pool_destroy(&pool)
+
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, "id,pad\n")
+		for i in 0 ..< 4500 {
+			fmt.sbprintf(&sb, "%d,xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n", i)
+		}
+		big_csv := transmute([]u8)strings.to_string(sb)
+		testing.expect(t, len(big_csv) >= int(engine.RECORDS_PARALLEL_FROM))
+
+		noop_eval :: proc(_: rawptr, _: ^tape.Document, _: engine.Record_Meta, _: engine.Emitter) -> engine.Exec_Error {
+			return .None
+		}
+		sink :: proc(_: rawptr, _: []u8) -> bool { return true }
+
+		// 2a. `exec_dsv_fast_json_parallel`
+		prog_id, perrs_id := jq.compile(`.`)
+		testing.expect_value(t, len(perrs_id), 0)
+		defer jq.destroy_program(prog_id)
+		plan_id := jq.analyze(prog_id)
+		defer jq.destroy_plan(&plan_id)
+
+		dec_id := engine.decide(&plan_id.contract, dsv.Spec.Csv, .Lines, {runner = &pool.runner, input_bytes = len(big_csv)})
+		r_fj := engine.execute(&plan_id.contract, &dec_id, big_csv, {
+			eval          = noop_eval,
+			runner        = &pool.runner,
+			fast_json     = .Compact,
+			coalesce_emit = true,
+			emit          = {fn = sink},
+		})
+		testing.expect_value(t, r_fj.err, engine.Exec_Error.None)
+		testing.expect(t, r_fj.has_last && !r_fj.last_falsy)
+
+		// 2b. `exec_dsv_conditional_parallel` (`direct_json`)
+		prog_cond, perrs_c := jq.compile(`select(.id == "1")`)
+		testing.expect_value(t, len(perrs_c), 0)
+		defer jq.destroy_program(prog_cond)
+		plan_cond := jq.analyze(prog_cond)
+		defer jq.destroy_plan(&plan_cond)
+
+		dec_c := engine.decide(&plan_cond.contract, dsv.Spec.Csv, .Lines, {runner = &pool.runner, input_bytes = len(big_csv)})
+		r_cond := engine.execute(&plan_cond.contract, &dec_c, big_csv, {
+			eval          = noop_eval,
+			runner        = &pool.runner,
+			fast_json     = .Compact,
+			coalesce_emit = true,
+			emit          = {fn = sink},
+		})
+		testing.expect_value(t, r_cond.err, engine.Exec_Error.None)
+		testing.expect_value(t, r_cond.emitted, u64(1))
+		testing.expect(t, r_cond.has_last && !r_cond.last_falsy)
+
+		// 2c. `emit_fast_json_doc` (single doc container fast_json)
+		dec_whole := engine.decide(&plan_id.contract, json.Spec.Json, .Single, {})
+		r_true := engine.execute(&plan_id.contract, &dec_whole, transmute([]u8)string(`{"a":1}`), {
+			eval      = noop_eval,
+			fast_json = .Compact,
+			emit      = {fn = sink},
+		})
+		testing.expect(t, r_true.err == .None && r_true.has_last && !r_true.last_falsy)
+
+		// 2d. `eval_serial_batch` (`fast_json` on NDJSON containers)
+		dec_nd := engine.decide(&plan_id.contract, json.Spec.Json, .Lines, {})
+		r_nd := engine.execute(&plan_id.contract, &dec_nd, transmute([]u8)string("{\"a\":1}\n[2,3]\n"), {
+			eval      = noop_eval,
+			fast_json = .Compact,
+			emit      = {fn = sink},
+		})
+		testing.expect(t, r_nd.err == .None && r_nd.emitted == 2 && r_nd.has_last && !r_nd.last_falsy)
+	}
+}
+
+@(test)
+regression_review_nil_plan_and_iterative_explain_embeds :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. `execute(nil, &dec, ...)` falls back safely for `.Conditional_Whole`, `.Projection_Direct`, `.Spine_Parallel`.
+	{
+		src := transmute([]u8)string(`{"x":1}`)
+		noop_eval :: proc(_: rawptr, _: ^tape.Document, _: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
+			_ = engine.emit_bytes(emit, transmute([]u8)string("ok\n"))
+			return .None
+		}
+		for kind in ([3]engine.Route_Kind{.Conditional_Whole, .Projection_Direct, .Spine_Parallel}) {
+			dec := engine.decide(nil, json.Spec.Json, .Single, {})
+			dec.kind = kind
+			lb := Lines_Buf{alloc = context.allocator}
+			defer destroy_lines(&lb)
+			res := engine.execute(nil, &dec, src, {
+				eval = noop_eval,
+				emit = {fn = lines_emit, data = &lb},
+			})
+			testing.expect_value(t, res.err, engine.Exec_Error.None)
+			testing.expect_value(t, len(lb.lines), 1)
+		}
+	}
+
+	// 2. `explain_to` formats nested `Embed_Plan_Summary` chains iteratively without native recursion.
+	{
+		DEPTH :: 16
+		nodes: [DEPTH]query.Embed_Plan_Summary
+		names: [DEPTH]string
+		for i := DEPTH - 1; i >= 0; i -= 1 {
+			names[i] = fmt.aprintf("lvl_%d", i)
+			nodes[i] = query.Embed_Plan_Summary{
+				role      = .Transform,
+				lang      = .Jq,
+				target    = names[i],
+				src_brief = names[i],
+				demand    = {mode = .Whole},
+				children  = nodes[i + 1 : i + 2] if i + 1 < DEPTH else nil,
+			}
+		}
+		defer for s in names {
+			delete(s)
+		}
+		p := query.Plan{
+			main   = {mode = .Whole},
+			embeds = nodes[0:1],
+		}
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		dec := engine.decide(&p, json.Spec.Json, .Single, {})
+		engine.explain_to(&sb, &p, &dec)
+		out := strings.to_string(sb)
+		testing.expect(t, strings.contains(out, "embed [transform lvl_0]"))
+		testing.expect(t, strings.contains(out, "  embed [transform lvl_1]"))
+		testing.expect(t, strings.contains(out, "embed [transform lvl_15]"))
+	}
+}
