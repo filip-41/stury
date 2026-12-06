@@ -1,12 +1,16 @@
 package engine_tests
 
+import "core:fmt"
+import "core:strings"
 import "core:testing"
 import "stury:arrow"
 import "stury:dsv"
 import "stury:engine"
+import "stury:host"
 import "stury:json"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
+import "stury:lib/query"
 import "stury:lib/schema/schema"
 import "stury:parquet"
 import "stury:testkit"
@@ -228,4 +232,140 @@ arrow_parquet_universal_ops_roundtrip_diff_check_and_edit_refusal :: proc(t: ^te
 			testing.expect_value(t, lp, tape.Presence.Not_Loaded)
 		}
 	}
+}
+
+@(test)
+parquet_exec_scan_parallel_row_groups_and_serial_parity :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Build a 100-row flat table encoded into 5 RowGroups (20 rows each) with LZ4_RAW + dictionary encoding.
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	strings.write_byte(&sb, '[')
+	cities := [4]string{"Prague", "Oslo", "Zurich", "Vienna"}
+	for i in 0 ..< 100 {
+		if i > 0 { strings.write_byte(&sb, ',') }
+		fmt.sbprintf(&sb, "{{\"id\":%d,\"city\":\"%s\",\"score\":%d,\"flag\":%s,\"unused\":\"drop_%04d\"}}",
+			i, cities[i % len(cities)], (i * 17) % 1000, "true" if i % 2 == 0 else "false", i)
+	}
+	strings.write_byte(&sb, ']')
+
+	jdoc, jerr := json.build(transmute([]u8)strings.to_string(sb), .Json)
+	testing.expect_value(t, jerr, nil)
+	defer tape.destroy(&jdoc)
+
+	pq_bytes, _, werr := parquet.write(&jdoc, .Parquet, {}, {row_group_rows = 20, codec = .Lz4_Raw, use_dictionary = true})
+	testing.expect_value(t, werr, nil)
+	defer delete(pq_bytes)
+
+	// Partial demand on two columns -> `engine.decide` picks `.Scan`.
+	steps_city := [2]tape.Step{tape.All{}, tape.Name("city")}
+	steps_score := [2]tape.Step{tape.All{}, tape.Name("score")}
+	paths := [2]query.Demand_Path{
+		{steps = steps_city[:], grain = .Whole},
+		{steps = steps_score[:], grain = .Whole},
+	}
+	plan := query.Plan{
+		main      = query.finalize_source_demand(paths[:], false, context.allocator),
+		allocator = context.allocator,
+	}
+	defer query.destroy_plan(&plan)
+
+	pool: host.Pool
+	testing.expect(t, host.pool_init(&pool, 4) == nil)
+	defer host.pool_destroy(&pool)
+
+	Counting_Runner :: struct {
+		inner:  ^tape.Runner,
+		starts: int,
+	}
+	make_counting :: proc(cr: ^Counting_Runner, inner: ^tape.Runner) -> tape.Runner {
+		cr.inner = inner
+		cr.starts = 0
+		return {
+			data    = cr,
+			threads = inner.threads,
+			start   = proc(data: rawptr, n: int, task: proc(arg: rawptr), arg: rawptr) {
+				c := (^Counting_Runner)(data)
+				c.starts += 1
+				c.inner.start(c.inner.data, n, task, arg)
+			},
+			finish  = proc(data: rawptr) {
+				c := (^Counting_Runner)(data)
+				c.inner.finish(c.inner.data)
+			},
+		}
+	}
+
+	Collect :: struct {
+		out: strings.Builder,
+	}
+	emit_cb :: proc(ctx: rawptr, bytes: []u8) -> bool {
+		c := (^Collect)(ctx)
+		strings.write_bytes(&c.out, bytes)
+		return true
+	}
+	eval_scanned :: proc(_: rawptr, doc: ^tape.Document, _: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
+		buf := strings.builder_make()
+		defer strings.builder_destroy(&buf)
+		r := tape.Reader{doc = doc}
+		for row_i in 0 ..< 100 {
+			cn, cp, cok := tape.answer(r, 0, row_i)
+			sn, sp, sok := tape.answer(r, 1, row_i)
+			if !cok || cp != .Found || !sok || sp != .Found {
+				return .Failed
+			}
+			ct, _ := tape.node_text(doc, cn, nil)
+			num, _ := tape.node_number(doc, sn)
+			fmt.sbprintf(&buf, "%s:%d\n", ct, i64(num.bits))
+		}
+		if !engine.emit_bytes(emit, transmute([]u8)strings.to_string(buf)) {
+			return .Stopped
+		}
+		return .None
+	}
+
+	dec_ser := engine.decide(&plan, parquet.Spec.Parquet, .Single, {})
+	testing.expect_value(t, dec_ser.kind, engine.Route_Kind.Scan)
+
+	ser_col := Collect{out = strings.builder_make()}
+	defer strings.builder_destroy(&ser_col.out)
+	ser_res := engine.execute(&plan, &dec_ser, pq_bytes, {
+		eval = eval_scanned,
+		emit = {fn = emit_cb, data = &ser_col},
+	})
+	testing.expect_value(t, ser_res.err, engine.Exec_Error.None)
+	testing.expect(t, strings.builder_len(ser_col.out) > 0)
+
+	// Parallel scan via `engine.execute` with real `host.Pool` + `Counting_Runner`.
+	cr: Counting_Runner
+	crunner := make_counting(&cr, &pool.runner)
+	dec_par := engine.decide(&plan, parquet.Spec.Parquet, .Single, {runner = &crunner})
+	testing.expect_value(t, dec_par.kind, engine.Route_Kind.Scan)
+
+	par_col := Collect{out = strings.builder_make()}
+	defer strings.builder_destroy(&par_col.out)
+	par_res := engine.execute(&plan, &dec_par, pq_bytes, {
+		eval   = eval_scanned,
+		emit   = {fn = emit_cb, data = &par_col},
+		runner = &crunner,
+	})
+	testing.expect_value(t, par_res.err, engine.Exec_Error.None)
+	testing.expect(t, cr.starts > 0, "engine.execute(.Scan) did not invoke parallel Parquet RowGroup runner")
+	testing.expect_value(t, strings.to_string(par_col.out), strings.to_string(ser_col.out))
+
+	// Non-zero step budget preserves serial fallback (`starts == 0`) with identical output.
+	cr_step: Counting_Runner
+	crunner_step := make_counting(&cr_step, &pool.runner)
+	step_col := Collect{out = strings.builder_make()}
+	defer strings.builder_destroy(&step_col.out)
+	step_res := engine.execute(&plan, &dec_par, pq_bytes, {
+		eval   = eval_scanned,
+		emit   = {fn = emit_cb, data = &step_col},
+		runner = &crunner_step,
+		read   = {budget = {steps = 1_000_000}},
+	})
+	testing.expect_value(t, step_res.err, engine.Exec_Error.None)
+	testing.expect_value(t, cr_step.starts, 0)
+	testing.expect_value(t, strings.to_string(step_col.out), strings.to_string(ser_col.out))
 }

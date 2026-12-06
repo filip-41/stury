@@ -317,7 +317,7 @@ exec_scan :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec_Opti
 		tape.destroy_demand(&dem)
 	}
 
-	doc, err := scan(src, &dem, dec.spec, {}, build_tape_opts(opts, allow_parallel = false), opts.allocator)
+	doc, err := scan(src, &dem, dec.spec, {}, build_tape_opts(opts, allow_parallel = true), opts.allocator)
 	if err != nil {
 		return {err = .No_Memory if is_alloc_err(err) else .Read_Error, read_err = err}
 	}
