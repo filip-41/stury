@@ -796,6 +796,50 @@ static void test_jq_and_jsonpath(void) {
         CHECK(jcerr.message != NULL && jcerr.message[0] != '\0');
     }
 
+    /* Stateless SQL: compile, GROUP BY / ORDER BY / LIMIT, early stop, runtime & compile errors */
+    {
+        const char *q = "SELECT svc, COUNT(*) AS n, SUM(b) AS s FROM input WHERE st >= 400 GROUP BY svc ORDER BY svc LIMIT 2";
+        const char *rows = "[{\"svc\":\"b\",\"st\":500,\"b\":30},{\"svc\":\"a\",\"st\":200,\"b\":10},{\"svc\":\"a\",\"st\":502,\"b\":20},{\"svc\":\"b\",\"st\":503,\"b\":40},{\"svc\":\"c\",\"st\":404,\"b\":5}]";
+        stury_sql_t *sp = NULL;
+        CHECK_EQ_U64(stury_sql_compile(a, q, strlen(q), &sp).code, STURY_OK);
+        CHECK(sp != NULL);
+
+        emit_collector_t col;
+        memset(&col, 0, sizeof(col));
+        CHECK_EQ_U64(
+            stury_sql_eval(a, sp, u8_ptr(rows), strlen(rows), STURY_FORMAT_JSON, NULL, jq_collect_cb, &col).code,
+            STURY_OK);
+        CHECK_EQ_U64(col.count, 2);
+        CHECK(strcmp(col.values[0], "{\"svc\":\"a\",\"n\":1,\"s\":20}") == 0);
+        CHECK(strcmp(col.values[1], "{\"svc\":\"b\",\"n\":2,\"s\":70}") == 0);
+
+        /* Early stop -> STURY_ERR_STOPPED */
+        memset(&col, 0, sizeof(col));
+        col.stop_after = 1;
+        CHECK_EQ_U64(
+            stury_sql_eval(NULL, sp, u8_ptr(rows), strlen(rows), STURY_FORMAT_JSON, NULL, jq_collect_cb, &col).code,
+            STURY_ERR_STOPPED);
+        CHECK_EQ_U64(col.count, 1);
+
+        stury_sql_free(sp);
+
+        /* Runtime error -> STURY_ERR_QUERY_RUNTIME */
+        stury_sql_t *div_p = NULL;
+        const char *div_q = "SELECT 1 / 0 AS x FROM input";
+        CHECK_EQ_U64(stury_sql_compile(a, div_q, strlen(div_q), &div_p).code, STURY_OK);
+        stury_err_t rerr = stury_sql_eval(a, div_p, u8_ptr(rows), strlen(rows), STURY_FORMAT_JSON, NULL, NULL, NULL);
+        CHECK_EQ_U64(rerr.code, STURY_ERR_QUERY_RUNTIME);
+        CHECK(rerr.message != NULL && rerr.message[0] != '\0');
+        stury_sql_free(div_p);
+
+        /* Compile syntax error -> STURY_ERR_SYNTAX */
+        stury_sql_t *bad_sql = (stury_sql_t *)(uintptr_t)0x1;
+        stury_err_t serr = stury_sql_compile(a, "SELECT FROM", 11, &bad_sql);
+        CHECK_EQ_U64(serr.code, STURY_ERR_SYNTAX);
+        CHECK(bad_sql == NULL);
+        CHECK(serr.message != NULL && serr.message[0] != '\0');
+    }
+
     stury_arena_free(a);
 }
 
@@ -814,6 +858,7 @@ static void test_null_and_overflow_safety(void) {
     stury_overlay_free(NULL);
     stury_jq_free(NULL);
     stury_jsonpath_free(NULL);
+    stury_sql_free(NULL);
 
     CHECK_EQ_U64(stury_doc_facts(NULL), 0);
     CHECK_EQ_U64(stury_doc_node_count(NULL), 0);
@@ -861,6 +906,8 @@ static void test_null_and_overflow_safety(void) {
         CHECK_EQ_U64(stury_jq_eval(a, NULL, u8_ptr(j), strlen(j), STURY_FORMAT_JSON, NULL, NULL, NULL).code, STURY_ERR_INVALID_ARG);
         CHECK_EQ_U64(stury_jsonpath_compile(a, j, strlen(j), NULL).code, STURY_ERR_INVALID_ARG);
         CHECK_EQ_U64(stury_jsonpath_eval(a, NULL, u8_ptr(j), strlen(j), STURY_FORMAT_JSON, NULL, false, NULL, NULL).code, STURY_ERR_INVALID_ARG);
+        CHECK_EQ_U64(stury_sql_compile(a, j, strlen(j), NULL).code, STURY_ERR_INVALID_ARG);
+        CHECK_EQ_U64(stury_sql_eval(a, NULL, u8_ptr(j), strlen(j), STURY_FORMAT_JSON, NULL, NULL, NULL).code, STURY_ERR_INVALID_ARG);
 
         /* Depth & node budgets */
         {

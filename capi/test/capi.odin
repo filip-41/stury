@@ -522,6 +522,7 @@ capi_null_pointer_overflow_and_budget_safety :: proc(t: ^testing.T) {
 	capi.stury_overlay_free(nil)
 	capi.stury_jq_free(nil)
 	capi.stury_jsonpath_free(nil)
+	capi.stury_sql_free(nil)
 
 	// Format & doc accessors on NULL / overflow length.
 	huge := ~c.size_t(0)
@@ -559,6 +560,9 @@ capi_null_pointer_overflow_and_budget_safety :: proc(t: ^testing.T) {
 	testing.expect_value(t, capi.stury_jq_eval(a, nil, jp, jn, u32(engine.Format_Id.Json), nil, nil, nil).code, capi.Err_Code.Invalid_Arg)
 	testing.expect_value(t, capi.stury_jsonpath_compile(a, jp, jn, nil).code, capi.Err_Code.Invalid_Arg)
 	testing.expect_value(t, capi.stury_jsonpath_eval(a, nil, jp, jn, u32(engine.Format_Id.Json), nil, false, nil, nil).code, capi.Err_Code.Invalid_Arg)
+	testing.expect_value(t, capi.stury_sql_compile(a, jp, jn, nil).code, capi.Err_Code.Invalid_Arg)
+	testing.expect_value(t, capi.stury_sql_compile(a, nil, 5, nil).code, capi.Err_Code.Invalid_Arg)
+	testing.expect_value(t, capi.stury_sql_eval(a, nil, jp, jn, u32(engine.Format_Id.Json), nil, nil, nil).code, capi.Err_Code.Invalid_Arg)
 
 	// Budget enforcement: depth, nodes, and steps return `.Budget`.
 	nested := `[[[[1]]]]`
@@ -1037,4 +1041,172 @@ capi_transparent_gzip_and_zstd_decompression :: proc(t: ^testing.T) {
 	trunc_gz := gz[:len(gz) - 3]
 	etrunc := capi.stury_validate(a, raw_data(trunc_gz), c.size_t(len(trunc_gz)), capi.STURY_FORMAT_JSON, nil)
 	testing.expect_value(t, etrunc.code, capi.Err_Code.Syntax)
+}
+
+@(test)
+capi_sql_compile_eval_compression_errors_and_concurrency :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	a := capi.stury_arena_new()
+	testing.expect(t, a != nil)
+	defer capi.stury_arena_free(a)
+
+	rows_json := `[{"svc":"api","status":500,"bytes":300},{"svc":"web","status":200,"bytes":100},{"svc":"api","status":503,"bytes":700},{"svc":"db","status":404,"bytes":50},{"svc":"db","status":500,"bytes":150},{"svc":"auth","status":502,"bytes":400}]`
+	rp, rn := c_slice(rows_json)
+
+	// 1. Valid SELECT / WHERE / GROUP BY / ORDER BY / LIMIT.
+	{
+		q_src := `SELECT svc, COUNT(*) AS cnt, SUM(bytes) AS total FROM input WHERE status >= 400 GROUP BY svc ORDER BY total DESC LIMIT 2`
+		qp, qn := c_slice(q_src)
+		prog: ^stury.Sql_Program
+		testing.expect_value(t, capi.stury_sql_compile(a, qp, qn, &prog).code, capi.Err_Code.Ok)
+		testing.expect(t, prog != nil)
+		defer capi.stury_sql_free(prog)
+
+		col := C_Emit_Collector{ctx = context}
+		defer free_c_collector(&col)
+		ev := capi.stury_sql_eval(a, prog, rp, rn, capi.STURY_FORMAT_JSON, nil, c_jq_cb, &col)
+		testing.expect_value(t, ev.code, capi.Err_Code.Ok)
+		testing.expect_value(t, len(col.values), 2)
+		if len(col.values) == 2 {
+			testing.expect_value(t, col.values[0], `{"svc":"api","cnt":2,"total":1000}`)
+			testing.expect_value(t, col.values[1], `{"svc":"auth","cnt":1,"total":400}`)
+		}
+
+		// Early stop returning false from emit callback yields `.Stopped`.
+		stop_col := C_Emit_Collector{ctx = context, limit = 1}
+		defer free_c_collector(&stop_col)
+		ev_stop := capi.stury_sql_eval(a, prog, rp, rn, capi.STURY_FORMAT_JSON, nil, c_jq_cb, &stop_col)
+		testing.expect_value(t, ev_stop.code, capi.Err_Code.Stopped)
+		testing.expect_value(t, len(stop_col.values), 1)
+
+		// Transparent gzip and zstd decompression.
+		gz := capi_make_gzip(transmute([]u8)rows_json)
+		defer delete(gz)
+		zs := capi_make_zstd(transmute([]u8)rows_json)
+		defer delete(zs)
+		for payload in ([2][]u8{gz, zs}) {
+			zcol := C_Emit_Collector{ctx = context}
+			defer free_c_collector(&zcol)
+			zev := capi.stury_sql_eval(a, prog, raw_data(payload), c.size_t(len(payload)), capi.STURY_FORMAT_JSON, nil, c_jq_cb, &zcol)
+			testing.expect_value(t, zev.code, capi.Err_Code.Ok)
+			testing.expect_value(t, len(zcol.values), 2)
+			if len(zcol.values) == 2 {
+				testing.expect_value(t, zcol.values[0], `{"svc":"api","cnt":2,"total":1000}`)
+				testing.expect_value(t, zcol.values[1], `{"svc":"auth","cnt":1,"total":400}`)
+			}
+			// Tight memory budget enforced during decompression.
+			tight := capi.Budget{memory = 8}
+			testing.expect_value(t, capi.stury_sql_eval(a, prog, raw_data(payload), c.size_t(len(payload)), capi.STURY_FORMAT_JSON, &tight, nil, nil).code, capi.Err_Code.Budget)
+		}
+
+		// Compressed invalid JSON returns `.Syntax` cleanly.
+		bad_gz := capi_make_gzip(transmute([]u8)string(`[{"bad":`))
+		defer delete(bad_gz)
+		ebad := capi.stury_sql_eval(a, prog, raw_data(bad_gz), c.size_t(len(bad_gz)), capi.STURY_FORMAT_JSON, nil, nil, nil)
+		testing.expect_value(t, ebad.code, capi.Err_Code.Syntax)
+		testing.expect(t, ebad.message != nil)
+	}
+
+	// 2. Compile errors (syntax and semantic) yield `.Syntax` with non-null message and nil out pointer.
+	{
+		bad_prog: ^stury.Sql_Program
+		sp, sn := c_slice(`SELECT FROM`)
+		e_syn := capi.stury_sql_compile(a, sp, sn, &bad_prog)
+		testing.expect_value(t, e_syn.code, capi.Err_Code.Syntax)
+		testing.expect(t, bad_prog == nil && e_syn.message != nil && len(e_syn.message) > 0)
+
+		sem_p, sem_n := c_slice(`SELECT svc FROM input WHERE COUNT(*) > 1`)
+		e_sem := capi.stury_sql_compile(a, sem_p, sem_n, &bad_prog)
+		testing.expect_value(t, e_sem.code, capi.Err_Code.Syntax)
+		testing.expect(t, bad_prog == nil && e_sem.message != nil && len(e_sem.message) > 0)
+	}
+
+	// 3. Runtime error (`1 / 0`) yields `.Query_Runtime` with message and zero leaks.
+	{
+		div_prog: ^stury.Sql_Program
+		dp, dn := c_slice(`SELECT 1 / 0 AS bad FROM input`)
+		testing.expect_value(t, capi.stury_sql_compile(a, dp, dn, &div_prog).code, capi.Err_Code.Ok)
+		defer capi.stury_sql_free(div_prog)
+
+		re := capi.stury_sql_eval(a, div_prog, rp, rn, capi.STURY_FORMAT_JSON, nil, nil, nil)
+		testing.expect_value(t, re.code, capi.Err_Code.Query_Runtime)
+		testing.expect(t, re.message != nil && len(re.message) > 0)
+	}
+
+	// 4. Step budget exhaustion yields `.Budget`; overflow/invalid args yield `.Invalid_Arg`.
+	{
+		step_prog: ^stury.Sql_Program
+		sp, sn := c_slice(`SELECT svc, bytes + 1 AS b FROM input`)
+		testing.expect_value(t, capi.stury_sql_compile(a, sp, sn, &step_prog).code, capi.Err_Code.Ok)
+		defer capi.stury_sql_free(step_prog)
+
+		sb := capi.Budget{steps = 2}
+		testing.expect_value(t, capi.stury_sql_eval(a, step_prog, rp, rn, capi.STURY_FORMAT_JSON, &sb, nil, nil).code, capi.Err_Code.Budget)
+
+		huge := ~c.size_t(0)
+		testing.expect_value(t, capi.stury_sql_eval(a, step_prog, rp, huge, capi.STURY_FORMAT_JSON, nil, nil, nil).code, capi.Err_Code.Invalid_Arg)
+		testing.expect_value(t, capi.stury_sql_eval(a, step_prog, rp, rn, capi.FORMAT_UNKNOWN, nil, nil, nil).code, capi.Err_Code.Invalid_Arg)
+
+		// Early stop on streaming query returns `.Stopped` (while SQL LIMIT returns `.Ok`).
+		stop_col := C_Emit_Collector{ctx = context, limit = 2}
+		defer free_c_collector(&stop_col)
+		testing.expect_value(t, capi.stury_sql_eval(a, step_prog, rp, rn, capi.STURY_FORMAT_JSON, nil, c_jq_cb, &stop_col).code, capi.Err_Code.Stopped)
+		testing.expect_value(t, len(stop_col.values), 2)
+	}
+
+	// 5. Shared immutable `stury_sql_t` evaluated concurrently across 4 threads.
+	{
+		shared_prog: ^stury.Sql_Program
+		qp, qn := c_slice(`SELECT svc, COUNT(*) AS n FROM input WHERE status >= 400 GROUP BY svc ORDER BY svc`)
+		testing.expect_value(t, capi.stury_sql_compile(nil, qp, qn, &shared_prog).code, capi.Err_Code.Ok)
+		defer capi.stury_sql_free(shared_prog)
+
+		Sql_Worker :: struct {
+			prog:     ^stury.Sql_Program,
+			src:      string,
+			failures: int,
+		}
+		Sql_Cnt :: struct {
+			n: int,
+		}
+		cnt_cb :: proc "c" (ctx: rawptr, _: [^]u8, sz: c.size_t) -> bool {
+			if sz > 0 {
+				(^Sql_Cnt)(ctx).n += 1
+			}
+			return true
+		}
+		run_w :: proc(th: ^thread.Thread) {
+			w := (^Sql_Worker)(th.data)
+			la := capi.stury_arena_new()
+			if la == nil { w.failures += 1; return }
+			defer capi.stury_arena_free(la)
+			p, n := c_slice(w.src)
+			for _ in 0 ..< 20 {
+				capi.stury_arena_reset(la)
+				cnt := Sql_Cnt{}
+				if capi.stury_sql_eval(la, w.prog, p, n, capi.STURY_FORMAT_JSON, nil, cnt_cb, &cnt).code != .Ok || cnt.n != 3 {
+					w.failures += 1
+				}
+			}
+		}
+
+		THREADS :: 4
+		ws: [THREADS]Sql_Worker
+		ths: [THREADS]^thread.Thread
+		for i in 0 ..< THREADS {
+			ws[i] = {prog = shared_prog, src = rows_json}
+			ths[i] = thread.create(run_w)
+			testing.expect(t, ths[i] != nil)
+			ths[i].data = &ws[i]
+			thread.start(ths[i])
+		}
+		fails := 0
+		for i in 0 ..< THREADS {
+			thread.join(ths[i])
+			thread.destroy(ths[i])
+			fails += ws[i].failures
+		}
+		testing.expect_value(t, fails, 0)
+	}
 }

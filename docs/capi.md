@@ -1,6 +1,6 @@
 # C API (`libstury`)
 
-`capi/stury.h` exposes a C99/C11/C\+\+11 ABI for the `stury` multi-format engine: validation, document building and inspection, cross-format conversion, lossless overlay editing, JSON Schema (Drafts 4–2020-12, defaulting to 2020-12) streaming validation, jq queries, and RFC 9535 JSONPath queries across all 19 registered format specs.
+`capi/stury.h` exposes a C99/C11/C\+\+11 ABI for the `stury` multi-format engine: validation, document building and inspection, cross-format conversion, lossless overlay editing, JSON Schema (Drafts 4–2020-12, defaulting to 2020-12) streaming validation, jq queries, RFC 9535 JSONPath queries, and stateless SQL queries across all 22 registered format specs (with transparent gzip and zstd decompression).
 
 ## Building `libstury`
 
@@ -42,13 +42,13 @@ const char *stury_version(void); /* returns static NUL-terminated "0.3.0" */
 - **Caller arena (`stury_arena_t`)**: Created with `stury_arena_new()`, reused with `stury_arena_reset(a)`, and destroyed with `stury_arena_free(a)`.
   - Output byte buffers returned by `stury_write`, `stury_convert`, and `stury_overlay_commit` are allocated inside `a` and remain valid until `stury_arena_reset(a)` or `stury_arena_free(a)`. These three calls require a non-`NULL` arena.
   - Formatted error messages (`stury_err_t.message`) are also copied into `a`. On all calls other than the three buffer-producing calls above, passing `a == NULL` is allowed and falls back to static NUL-terminated error strings.
-- **Independent handles (`stury_doc_t`, `stury_overlay_t`, `stury_schema_t`, `stury_jq_t`, `stury_jsonpath_t`)**: Allocated on the library allocator and freed independently with their matching `*_free` function. Calling `stury_arena_reset(a)` or `stury_arena_free(a)` never invalidates these handles.
+- **Independent handles (`stury_doc_t`, `stury_overlay_t`, `stury_schema_t`, `stury_jq_t`, `stury_jsonpath_t`, `stury_sql_t`)**: Allocated on the library allocator and freed independently with their matching `*_free` function. Calling `stury_arena_reset(a)` or `stury_arena_free(a)` never invalidates these handles.
 - **Borrowing contracts**:
   - `stury_doc_t` borrows the caller's `src` byte buffer; keep `src` alive until `stury_doc_free(doc)`.
   - `stury_overlay_t` borrows its base `stury_doc_t`; keep `doc` alive until `stury_overlay_free(ov)`.
   - Callback slices (`bytes`, `norm_path`) passed to `stury_emit_fn` and `stury_jsonpath_emit_fn` are valid only for the duration of that callback invocation and are **not** guaranteed to be NUL-terminated; copy `len` bytes if retaining them.
 - **Thread safety**:
-  - Built `stury_doc_t`, compiled `stury_schema_t`, `stury_jq_t`, and `stury_jsonpath_t` are immutable and safe to share concurrently across threads.
+  - Built `stury_doc_t`, compiled `stury_schema_t`, `stury_jq_t`, `stury_jsonpath_t`, and `stury_sql_t` are immutable and safe to share concurrently across threads.
   - Distinct `stury_arena_t` and `stury_overlay_t` handles may be used concurrently from different threads; do not mutate the same arena or overlay concurrently without external synchronization.
 
 ## Errors and budgets
@@ -67,13 +67,13 @@ typedef struct stury_err {
 | --- | --- | --- |
 | `STURY_OK` | `0` | Success. |
 | `STURY_ERR_INVALID_ARG` | `1` | `NULL` pointer, unknown format ID, invalid JSON Pointer, or length overflow. |
-| `STURY_ERR_SYNTAX` | `2` | Input syntax error or schema/jq/JSONPath compile error. |
+| `STURY_ERR_SYNTAX` | `2` | Input syntax error or schema/jq/JSONPath/SQL compile error. |
 | `STURY_ERR_BUDGET` | `3` | Depth, node, memory, step, or entity/alias expansion budget exceeded. |
 | `STURY_ERR_NO_MEMORY` | `4` | Allocator out of memory. |
 | `STURY_ERR_UNSPELLABLE` | `5` | Target format cannot represent a value (e.g. non-object root for TOML). |
 | `STURY_ERR_SCHEMA_INVALID` | `6` | Input parsed cleanly but failed schema validation in `stury_schema_check`. |
 | `STURY_ERR_EDIT_REFUSED` | `7` | Overlay mutation or commit refused (e.g. layout conflict without `reflow`). |
-| `STURY_ERR_QUERY_RUNTIME` | `8` | Runtime error during jq or JSONPath evaluation. |
+| `STURY_ERR_QUERY_RUNTIME` | `8` | Runtime error during jq, JSONPath, or SQL evaluation. |
 | `STURY_ERR_STOPPED` | `9` | Emit callback returned `false` to stop early. |
 | `STURY_ERR_UNSUPPORTED` | `10` | Unsupported operation or schema feature. |
 | `STURY_ERR_HALTED` | `11` | jq program terminated explicitly via `halt` / `halt_error`. |
@@ -168,6 +168,7 @@ Returned by `stury_format_facts(fmt)`, `stury_doc_facts(doc)`, and the optional 
 - **Lossless overlay editing (RFC 6901 JSON Pointer paths)**: `stury_overlay_new`, `stury_overlay_free`, `stury_overlay_set_raw`, `stury_overlay_set_string`, `stury_overlay_set_int`, `stury_overlay_del_path` (deleting a missing path is an idempotent no-op and returns `STURY_OK`), `stury_overlay_commit` (pass `STURY_FORMAT_UNKNOWN` as `target` to commit in the base document's own format, or another format ID to convert the edited document)
 - **jq**: `stury_jq_compile`, `stury_jq_free`, `stury_jq_eval`
 - **RFC 9535 JSONPath**: `stury_jsonpath_compile`, `stury_jsonpath_free`, `stury_jsonpath_eval`
+- **Stateless SQL**: `stury_sql_compile`, `stury_sql_free`, `stury_sql_eval`
 
 ## C99 / C\+\+11 quickstart
 

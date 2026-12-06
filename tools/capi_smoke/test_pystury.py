@@ -203,6 +203,14 @@ def bind_lib(path: str) -> ctypes.CDLL:
     lib.stury_jsonpath_eval.argtypes = [vp, vp, cp, sz, u32, bp, ctypes.c_bool, JSONPATH_EMIT_FN, vp]
     lib.stury_jsonpath_eval.restype = SturyErr
 
+    # SQL
+    lib.stury_sql_compile.argtypes = [vp, cp, sz, ctypes.POINTER(vp)]
+    lib.stury_sql_compile.restype = SturyErr
+    lib.stury_sql_free.argtypes = [vp]
+    lib.stury_sql_free.restype = None
+    lib.stury_sql_eval.argtypes = [vp, vp, cp, sz, u32, bp, EMIT_FN, vp]
+    lib.stury_sql_eval.restype = SturyErr
+
     return lib
 
 
@@ -499,6 +507,33 @@ def run_smoke(lib_path: str) -> None:
             ]
         finally:
             lib.stury_jsonpath_free(jp_prog)
+
+        # 9b. Stateless SQL with GROUP BY / ORDER BY / LIMIT and early stop
+        sql_prog = ctypes.c_void_p()
+        sql_q = b"SELECT svc, SUM(b) AS total FROM input WHERE st >= 400 GROUP BY svc ORDER BY svc"
+        err = lib.stury_sql_compile(arena, sql_q, len(sql_q), ctypes.byref(sql_prog))
+        assert err.code == STURY_OK and sql_prog.value
+        try:
+            sql_rows: list[bytes] = []
+
+            @EMIT_FN
+            def on_sql(_ctx, ptr, length):
+                sql_rows.append(ctypes.string_at(ptr, length))
+                return True
+
+            sql_in = b'[{"svc":"b","st":500,"b":10},{"svc":"a","st":502,"b":25},{"svc":"b","st":503,"b":5}]'
+            err = lib.stury_sql_eval(arena, sql_prog, sql_in, len(sql_in), STURY_FORMAT_JSON, None, on_sql, None)
+            assert err.code == STURY_OK
+            assert sql_rows == [b'{"svc":"a","total":25}', b'{"svc":"b","total":15}']
+
+            @EMIT_FN
+            def on_sql_stop(_ctx, _ptr, _length):
+                return False
+
+            err = lib.stury_sql_eval(arena, sql_prog, sql_in, len(sql_in), STURY_FORMAT_JSON, None, on_sql_stop, None)
+            assert err.code == STURY_ERR_STOPPED
+        finally:
+            lib.stury_sql_free(sql_prog)
 
         # 10. YAML, HTML, and MessagePack: validate, build/inspect/write, round-trip, edit, schema, jq & JSONPath
         lib.stury_arena_reset(arena)

@@ -9,7 +9,7 @@ import schema_check "stury:lib/schema/check"
 import schema_pkg "stury:lib/schema/schema"
 import "stury:stury"
 
-// JSON Schema 2020-12, jq, and RFC 9535 JSONPath C ABI entry points.
+// JSON Schema 2020-12, jq, RFC 9535 JSONPath, and stateless SQL C ABI entry points.
 
 // =========================================================================
 // JSON Schema 2020-12 compile & streaming check
@@ -441,4 +441,100 @@ stury_jsonpath_eval :: proc "c" (
 	)
 	detail := jsonpath_eval_error_detail(res.err, eff_budget)
 	return err_from_query(a, res.err, res.read_err, detail, bytes, id, "evaluation halted", "JSONPath evaluation error")
+}
+
+// =========================================================================
+// Stateless SQL compile & callback-based evaluation
+// =========================================================================
+
+@(export)
+stury_sql_compile :: proc "c" (
+	a: ^Arena,
+	src: [^]u8,
+	n: c.size_t,
+	out: ^^stury.Sql_Program,
+) -> Err {
+	context = runtime.default_context()
+	if out != nil {
+		out^ = nil
+	}
+	if out == nil {
+		return err_static(.Invalid_Arg, "null output program pointer")
+	}
+	text, ok := c_string(src, n)
+	if !ok {
+		return err_static(.Invalid_Arg, "invalid SQL source buffer or length")
+	}
+	prog, cerr := stury.sql_compile(text, {}, runtime.default_allocator())
+	if cerr.kind != .None {
+		defer stury.sql_destroy_compile_error(&cerr)
+		if prog != nil {
+			stury.sql_destroy(prog)
+		}
+		code := Err_Code.Syntax
+		at := u64(cerr.offset) if cerr.offset >= 0 else tape.NO_BYTE
+		switch cerr.kind {
+		case .None:
+		case .Syntax, .Semantic:
+			code = .Syntax
+		case .Depth:
+			code = .Budget
+		case .Memory:
+			code = .No_Memory
+			at = tape.NO_BYTE
+		}
+		return {code = code, at = at, message = arena_cstring(a, cerr.message, "SQL compile error")}
+	}
+	if prog == nil {
+		return err_static(.No_Memory, "out of memory")
+	}
+	out^ = prog
+	return err_ok()
+}
+
+@(export)
+stury_sql_free :: proc "c" (prog: ^stury.Sql_Program) {
+	if prog == nil {
+		return
+	}
+	context = runtime.default_context()
+	stury.sql_destroy(prog)
+}
+
+@(export)
+stury_sql_eval :: proc "c" (
+	a: ^Arena,
+	prog: ^stury.Sql_Program,
+	src: [^]u8,
+	n: c.size_t,
+	fmt_id: u32,
+	budget: ^Budget,
+	emit: Emit_Fn,
+	emit_ctx: rawptr,
+) -> Err {
+	context = runtime.default_context()
+	if prog == nil {
+		return err_static(.Invalid_Arg, "null SQL program")
+	}
+	bytes, ok := c_bytes(src, n)
+	if !ok {
+		return err_static(.Invalid_Arg, "invalid input buffer or length")
+	}
+	id, fmt_ok := format_id_from_c(fmt_id)
+	if !fmt_ok {
+		return err_static(.Invalid_Arg, "unknown format id")
+	}
+	bridge := Jq_C_Bridge{fn = emit, ctx = emit_ctx}
+	res := stury.sql_eval(
+		prog,
+		bytes,
+		engine.spec_of_id(id),
+		jq_c_emit,
+		&bridge,
+		{budget = budget_from_c(budget)},
+		runtime.default_allocator(),
+	)
+	defer stury.sql_eval_result_destroy(&res)
+
+	return err_from_query(a, res.err, res.read_err, res.message, bytes, id, "SQL evaluation halted", "SQL runtime error")
 }

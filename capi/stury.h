@@ -9,14 +9,15 @@
  *   (`stury_err_t.message`) allocated in an arena remain valid until
  *   `stury_arena_reset` or `stury_arena_free`.
  * - Independent handles (`stury_doc_t`, `stury_overlay_t`, `stury_schema_t`,
- *   `stury_jq_t`, `stury_jsonpath_t`) own their internal storage on the library
- *   allocator and are freed independently via their matching `*_free` functions,
- *   so resetting or freeing a `stury_arena_t` never invalidates them.
+ *   `stury_jq_t`, `stury_jsonpath_t`, `stury_sql_t`) own their internal storage
+ *   on the library allocator and are freed independently via their matching
+ *   `*_free` functions, so resetting or freeing a `stury_arena_t` never
+ *   invalidates them.
  * - `stury_doc_t` borrows its input byte slice `src`; the caller must keep `src`
  *   alive for the lifetime of the document, and must keep `doc` alive for the
  *   lifetime of any `stury_overlay_t` created over it.
- * - Compiled schemas, jq programs, JSONPath programs, and built documents are
- *   immutable and safe to share concurrently across threads.
+ * - Compiled schemas, jq programs, JSONPath programs, SQL programs, and built
+ *   documents are immutable and safe to share concurrently across threads.
  * - Wherever `stury_arena_t *a` is used only for error messages (i.e. all calls
  *   except `stury_write`, `stury_convert`, and `stury_overlay_commit`, which
  *   allocate output buffers in `a`), passing `a == NULL` is allowed and falls
@@ -57,6 +58,7 @@ typedef struct stury_overlay  stury_overlay_t;  /* Sparse format-preserving edit
 typedef struct stury_schema   stury_schema_t;   /* Compiled JSON Schema 2020-12 plan */
 typedef struct stury_jq       stury_jq_t;       /* Compiled jq program */
 typedef struct stury_jsonpath stury_jsonpath_t; /* Compiled RFC 9535 JSONPath program */
+typedef struct stury_sql      stury_sql_t;      /* Compiled stateless SQL program */
 
 /* Format + specification identifier (stable ABI constants mapped explicitly to engine.Format_Id). */
 typedef uint32_t stury_format_t;
@@ -131,7 +133,7 @@ enum {
     STURY_ERR_UNSPELLABLE    = 5,  /* Target format cannot spell a value */
     STURY_ERR_SCHEMA_INVALID = 6,  /* Document/text failed schema validation */
     STURY_ERR_EDIT_REFUSED   = 7,  /* Overlay edit or commit refused */
-    STURY_ERR_QUERY_RUNTIME  = 8,  /* Runtime error during jq or JSONPath evaluation */
+    STURY_ERR_QUERY_RUNTIME  = 8,  /* Runtime error during jq, JSONPath, or SQL evaluation */
     STURY_ERR_STOPPED        = 9,  /* Callback requested early stop */
     STURY_ERR_UNSUPPORTED    = 10, /* Unsupported operation */
     STURY_ERR_HALTED         = 11  /* Query program halted explicitly (jq halt / halt_error) */
@@ -154,7 +156,7 @@ typedef struct stury_budget {
 } stury_budget_t;
 
 /*
- * Callback receiving each compact JSON output from stury_jq_eval.
+ * Callback receiving each compact JSON output from stury_jq_eval or stury_sql_eval.
  * `bytes` is borrowed only during the callback and is NOT NUL-terminated.
  * Return false to stop early (yields STURY_ERR_STOPPED).
  */
@@ -393,6 +395,32 @@ stury_err_t stury_jsonpath_eval(
     bool                    want_paths,
     stury_jsonpath_emit_fn  emit,
     void                   *emit_ctx
+);
+
+/* -------------------------------------------------------------------------
+ * Stateless SQL compilation and callback-based evaluation
+ * ------------------------------------------------------------------------- */
+
+/* `a` is optional (used only for formatted error messages). */
+stury_err_t stury_sql_compile(
+    stury_arena_t *a,
+    const char    *src,
+    size_t         len,
+    stury_sql_t  **out
+);
+
+void stury_sql_free(stury_sql_t *prog);
+
+/* `a`, `budget`, and `emit` are optional. */
+stury_err_t stury_sql_eval(
+    stury_arena_t        *a,
+    const stury_sql_t    *prog,
+    const uint8_t        *src,
+    size_t                len,
+    stury_format_t        fmt,
+    const stury_budget_t *budget,
+    stury_emit_fn         emit,
+    void                 *emit_ctx
 );
 
 #ifdef __cplusplus
