@@ -115,6 +115,7 @@ run_jq_inputs_loop :: proc(
 	runner: ^tape.Runner,
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
+	xml_sc_cache: ^Schema_Cache = nil,
 ) -> int {
 	if !ensure_tab_writer(o, cfg, worker, osink, alloc) { return EXIT_RUNTIME }
 	wex := cw_extra(worker)
@@ -122,7 +123,7 @@ run_jq_inputs_loop :: proc(
 		o = o, paths = paths, stdin_override = stdin_override, raw_lines = o.raw_input,
 		stream_prog = sh.stream_prog, stream_heap = &worker.h, runner = runner,
 		osink = osink, qw = qw,
-		xml_schema_desc = sh.xml_schema_desc, stderr_w = stderr_w, alloc = sh.locked_alloc,
+		xml_schema_desc = sh.xml_schema_desc, xml_sc_cache = xml_sc_cache, stderr_w = stderr_w, alloc = sh.locked_alloc,
 	}
 	defer { hook_ctx_close(&wex.hook_ctx); wex.hook_ctx.paths = nil; wex.hook_ctx.qw = nil }
 	if o.explain || o.plan_out != "" || o.plan_file != "" {
@@ -167,6 +168,7 @@ run_jq_special :: proc(
 	runner: ^tape.Runner,
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
+	xml_sc_cache: ^Schema_Cache = nil,
 ) -> int {
 	if !ensure_tab_writer(o, cfg, w, osink, alloc) { return EXIT_RUNTIME }
 	if o.explain || o.plan_out != "" || o.plan_file != "" {
@@ -280,20 +282,43 @@ run_jq_special :: proc(
 		return sb.stop, sb.code
 	}
 
+	has_cfg_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
+	base_xml_desc := sh.xml_schema_desc
+
 	for p in paths {
 		if walk_report_unlisted(o, p, stderr_w) {
 			has_open_err = true
 			continue
 		}
+		fp: File_Policy
+		file_o := o^
+		if has_cfg_rules {
+			fp = resolve_file_policy(o, p, alloc)
+			file_o = options_with_policy(o, &fp)
+		}
+		defer file_policy_destroy(&fp)
 		disp := "<stdin>" if p == "-" else p
-		sp, fr := detect_file_spec(o, p, alloc)
+		sp, fr := detect_file_spec(&file_o, p, alloc)
 		e, _ := engine.entry_of_spec(sp)
-		ro := read_opts_of(o, sp, nil)
+		if !check_xml_arrays_schema_binding(&file_o, sp, p, stderr_w) {
+			return EXIT_USAGE
+		}
+		file_xml_desc: ^engine.Schema_Description
+		if file_o.xml_arrays == .Schema && file_o.schema_file != "" {
+			if !has_cfg_rules && file_o.schema_file == o.schema_file && base_xml_desc != nil {
+				file_xml_desc = base_xml_desc
+			} else if .Xml_Arrays in e.caps && xml_sc_cache != nil {
+				fsc, fsc_ok := schema_cache_get(xml_sc_cache, &file_o, file_o.schema_file, stderr_w, stdin_override)
+				if !fsc_ok { return EXIT_USAGE }
+				file_xml_desc = fsc.description
+			}
+		}
+		ro := read_opts_of(&file_o, sp, nil)
 
 		// True incremental streaming parser for JSON / NDJSON / --seq under --stream / --stream-errors.
-		if o.stream && e.id == .Json && !(o.skip_bad && fr == .Lines) {
+		if file_o.stream && e.id == .Json && !(file_o.skip_bad && fr == .Lines) {
 			js: Json_Streamer
-			jok, jdata_err := open_json_streamer(&js, o, p, disp, fr, stdin_override, osink, stderr_w, sh.budget_alloc)
+			jok, jdata_err := open_json_streamer(&js, &file_o, p, disp, fr, stdin_override, osink, stderr_w, sh.budget_alloc)
 			if !jok {
 				if jdata_err { return EXIT_RUNTIME }
 				has_open_err = true
@@ -311,14 +336,14 @@ run_jq_special :: proc(
 				stop, scode := dispatch_stream_event(o, cfg, sh, w, osink, emit, stderr_w, ev, disp, js.line, collect_slurp, &arr, &ev_idx)
 				if stop { return scode }
 			}
-			if js.had_err && o.skip_bad { had_bad = true }
+			if js.had_err && file_o.skip_bad { had_bad = true }
 			last_nl = js.line
 			continue
 		}
 
 		is_rec_table := e.tabular || .Columnar_Buffered_Write in e.caps
 		single_doc_mode := is_rec_table || promote_single_framing(e, fr) == .Single
-		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, allow_mmap = !single_doc_mode, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e))
+		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, allow_mmap = !single_doc_mode, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(e))
 		if !rok {
 			if v.data_err { return EXIT_RUNTIME }
 			has_open_err = true
@@ -341,8 +366,8 @@ run_jq_special :: proc(
 		if single_doc_mode {
 			owned := v.backing == .Heap
 			src_taken := false
-			if o.stream && ro.dups == .Default { ro.dups = .All }
-			dv, berr, dok := build_doc_val(&w.h, b, sp, ro, alloc, owns_src = owned, xml_arrays = o.xml_arrays, xml_desc = sh.xml_schema_desc, src_taken = &src_taken)
+			if file_o.stream && ro.dups == .Default { ro.dups = .All }
+			dv, berr, dok := build_doc_val(&w.h, b, sp, ro, alloc, owns_src = owned, xml_arrays = file_o.xml_arrays, xml_desc = file_xml_desc, src_taken = &src_taken)
 			if berr != nil || !dok {
 				if serr_mode && berr != nil {
 					emit_stream_err(w, berr, disp, b, e.format, emit, cfg, &arr if collect_slurp else nil)
@@ -382,7 +407,7 @@ run_jq_special :: proc(
 		}
 
 		eff_fr := promote_single_framing(e, fr)
-		it, iok := rec_loop_open(b, sp, eff_fr, ro, o.skip_bad || (eff_fr == .Seq && !serr_mode), disp, io.Writer{} if serr_mode else stderr_w, alloc)
+		it, iok := rec_loop_open(b, sp, eff_fr, ro, file_o.skip_bad || (eff_fr == .Seq && !serr_mode), disp, io.Writer{} if serr_mode else stderr_w, alloc)
 		if !iok {
 			if serr_mode { emit_stream_err(w, it.open_err, disp, b, e.format, emit, cfg, &arr if collect_slurp else nil); input_view_release(&v); continue }
 			input_view_release(&v)
@@ -396,8 +421,8 @@ run_jq_special :: proc(
 			rec_idx += 1
 			if rerr != nil {
 				if serr_mode { had_bad = true; emit_stream_err(w, rerr, disp, b, e.format, emit, cfg, &arr if collect_slurp else nil); continue }
-				if o.skip_bad || eff_fr == .Seq {
-					if o.skip_bad { had_bad = true; bad_cnt += 1 }
+				if file_o.skip_bad || eff_fr == .Seq {
+					if file_o.skip_bad { had_bad = true; bad_cnt += 1 }
 					_ = out_stream_flush(osink)
 					_ = print_tape_error(stderr_w, disp, rerr, b, sp, ignoring = true)
 					if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_idx, disp, rerr, rec, sp, alloc, b) }
@@ -409,7 +434,7 @@ run_jq_special :: proc(
 				return code
 			}
 			rec_copy := slice.clone(rec, alloc)
-			dv, berr, bok := build_doc_val(&w.h, rec_copy, sp, ro, alloc, owns_src = true, xml_arrays = o.xml_arrays, xml_desc = sh.xml_schema_desc)
+			dv, berr, bok := build_doc_val(&w.h, rec_copy, sp, ro, alloc, owns_src = true, xml_arrays = file_o.xml_arrays, xml_desc = file_xml_desc)
 			if berr != nil || !bok {
 				delete(rec_copy, alloc)
 				rec_loop_close(&it)

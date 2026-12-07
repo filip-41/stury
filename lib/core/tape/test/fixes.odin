@@ -401,9 +401,6 @@ text_is_ascii_fast_path_and_options_seams :: proc(t: ^testing.T) {
 	testing.expect(t, !ok && !ascii)
 	ascii, ok = tape.text_is_ascii(&doc, tape.NO_NODE, nil)
 	testing.expect(t, !ok && !ascii)
-
-	def_opts := tape.Options{}
-	testing.expect(t, def_opts.cancel == nil)
 }
 
 @(test)

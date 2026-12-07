@@ -14,7 +14,7 @@ Spec :: enum u8 {
 
 // Options of a YAML read. `budget` limits depth, nodes, memory, steps and alias `expansion`. `format` takes
 // `tape.Yaml_Options` (nil defaults to `.Core`), refusing another format's options as `Bad_Option{"format"}`.
-// YAML takes no tolerances (`Bad_Option{"tolerate"}`).
+// YAML refuses `.Invalid_Utf8` as `Bad_Option{"tolerate"}` and ignores tolerances for constructs it does not have.
 Options :: tape.Options
 
 @(private)

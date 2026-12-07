@@ -341,26 +341,26 @@ run_query :: proc(
 	}
 	if !o.jsonpath && !o.sql {
 		if o.each {
-			code := run_jq_each_files(o, &cfg, plan_ptr, &jq_plan, sh, worker, &osink, emit, &qw, &pin, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, parallel_min_bytes, stderr_w, alloc)
+			code := run_jq_each_files(o, &cfg, plan_ptr, &jq_plan, sh, worker, &osink, emit, &qw, &pin, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, parallel_min_bytes, stderr_w, alloc, &xml_sc_cache)
 			if osink.failed || !out_stream_flush(&osink) { return report_out_stream_error(&osink, stderr_w) }
 			return EXIT_USAGE if qw.write_failed else code
 		}
 		if o.null_input {
 			has_in_files := len(o.files) > 0 || o.walked || (.Inputs in jq_plan.serial) || (.Position in jq_plan.serial)
 			hpaths := paths if (has_in_files && (len(o.files) > 0 || o.walked)) else (fb[:] if (.Inputs in jq_plan.serial) else nil)
-			ee, ncode, oerr, pfail := run_null_input(o, &cfg, plan_ptr, sh, worker, &osink, emit, &qw, &pin, hpaths, stdin_override, runner, stderr_w, alloc)
+			ee, ncode, oerr, pfail := run_null_input(o, &cfg, plan_ptr, sh, worker, &osink, emit, &qw, &pin, hpaths, stdin_override, runner, stderr_w, alloc, &xml_sc_cache)
 			if pfail { return ncode }
 			flush_null := (ee == .None || (ee == .Halted && worker.halt_code == 0)) && !oerr
 			code := flush_and_teardown(worker, &osink, stderr_w, alloc, EXIT_USAGE if oerr else ncode, flush_null)
 			return EXIT_USAGE if qw.write_failed else code
 		}
 		if !o.slurp && (.Inputs in jq_plan.serial) {
-			code := run_jq_inputs_loop(o, &cfg, plan_ptr, sh, worker, &osink, emit, &qw, &pin, paths, stdin_override, runner, stderr_w, alloc)
+			code := run_jq_inputs_loop(o, &cfg, plan_ptr, sh, worker, &osink, emit, &qw, &pin, paths, stdin_override, runner, stderr_w, alloc, &xml_sc_cache)
 			code = flush_and_teardown(worker, &osink, stderr_w, alloc, code, code == EXIT_OK || (o.exit_status && code == EXIT_FALSY))
 			return EXIT_USAGE if qw.write_failed else code
 		}
 		if o.raw_input || o.slurp || o.stream {
-			code := run_jq_special(o, &cfg, plan_ptr, sh, worker, &osink, emit, &qw, &pin, paths, stdin_override, runner, stderr_w, alloc)
+			code := run_jq_special(o, &cfg, plan_ptr, sh, worker, &osink, emit, &qw, &pin, paths, stdin_override, runner, stderr_w, alloc, &xml_sc_cache)
 			code = flush_and_teardown(worker, &osink, stderr_w, alloc, code, code == EXIT_OK || (o.exit_status && code == EXIT_FALSY))
 			return EXIT_USAGE if qw.write_failed else code
 		}
@@ -389,7 +389,7 @@ run_query :: proc(
 		}
 
 		// Check `.Files_Parallel` eligibility when multiple homogeneous regular files are passed.
-		if !has_cfg_rules {
+		if !has_cfg_rules && !(o.xml_arrays == .Schema && o.schema_file == "") {
 			if pcode, handled := try_run_files_parallel(o, &cfg, plan_ptr, sh, worker, &osink, emit, &pin, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, stderr_w, alloc, fast_exit = fast_exit); handled {
 				if want_tty_hint && len(paths) > 0 && ((pcode == EXIT_OK && sh.merge.total_emitted > 0 && sh.merge.last_falsy) || (pcode == EXIT_RUNTIME && sh.merge.err_kind == .Failed)) {
 					sp0, fr0 := detect_file_spec(o, paths[0])
@@ -403,10 +403,10 @@ run_query :: proc(
 			}
 		}
 	} else if o.sql && o.slurp {
-		code := run_jq_special(o, &cfg, &sql_prog.doc_plan, sh, worker, &osink, emit, &qw, &pin, paths, stdin_override, runner, stderr_w, alloc)
+		code := run_jq_special(o, &cfg, &sql_prog.doc_plan, sh, worker, &osink, emit, &qw, &pin, paths, stdin_override, runner, stderr_w, alloc, &xml_sc_cache)
 		code = flush_and_teardown(worker, &osink, stderr_w, alloc, code, code == EXIT_OK || (o.exit_status && code == EXIT_FALSY))
 		return EXIT_USAGE if qw.write_failed else code
-	} else if o.sql && !has_cfg_rules && sql_prog.exec_mode != .Pipeline && len(paths) > 1 {
+	} else if o.sql && !has_cfg_rules && !(o.xml_arrays == .Schema && o.schema_file == "") && sql_prog.exec_mode != .Pipeline && len(paths) > 1 {
 		_, base_fr := detect_file_spec(o, paths[0])
 		is_rec := base_fr == .Lines || base_fr == .Seq || base_fr == .Elements || base_fr == .Members
 		same_framing := true
@@ -453,6 +453,9 @@ run_query :: proc(
 		disp := "<stdin>" if p == "-" else p
 		sp, fr := detect_file_spec(&file_o, p, alloc)
 		fe, _ := engine.entry_of_spec(sp)
+		if !check_xml_arrays_schema_binding(&file_o, sp, p, stderr_w) {
+			return flush_and_teardown(worker, &osink, stderr_w, alloc, EXIT_USAGE, false)
+		}
 		sh.xml_schema_desc = nil
 		if file_o.xml_arrays == .Schema && file_o.schema_file != "" {
 			if !has_cfg_rules && file_o.schema_file == o.schema_file && base_xml_sc != nil {

@@ -45,12 +45,19 @@ build_schema_opts_key :: proc(
 	alloc: runtime.Allocator,
 ) -> string {
 	sb := strings.builder_make(0, 64, alloc)
-	d_int := -1
-	if dv, has_d := draft.?; has_d { d_int = int(dv) }
-	fmt.sbprintf(&sb, "sc:%d:%d:%d:%d:%d", int(sfmt), d_int, 1 if format_assert else 0, int(dups), 1 if allow_files else 0)
-	if allow_files {
-		strings.write_byte(&sb, ':')
-		strings.write_string(&sb, root_dir)
+	switch sfmt {
+	case .Json, .Yaml:
+		d_int := -1
+		if dv, has_d := draft.?; has_d { d_int = int(dv) }
+		fmt.sbprintf(&sb, "sc:%d:%d:%d:%d:%d", int(sfmt), d_int, 1 if format_assert else 0, int(dups), 1 if allow_files else 0)
+		if allow_files {
+			strings.write_byte(&sb, ':')
+			strings.write_string(&sb, root_dir)
+		}
+	case .Ddl, .Xsd:
+		fmt.sbprintf(&sb, "sc:%d:%d", int(sfmt), 1 if format_assert else 0)
+	case .Dtd:
+		fmt.sbprintf(&sb, "sc:%d", int(sfmt))
 	}
 	return strings.to_string(sb)
 }
@@ -306,7 +313,7 @@ serve_compile_or_get_schema :: proc(
 
 	case .Ddl:
 		derr: ddl.Error
-		sc, derr = stury.schema_compile_ddl(src_bytes, {}, ca)
+		sc, derr = stury.schema_compile_ddl(src_bytes, {assert_format = format_assert}, ca)
 		if derr.kind != .None || sc == nil {
 			defer ddl.error_destroy(&derr)
 			if sc != nil { stury.schema_destroy(sc) }
@@ -317,7 +324,7 @@ serve_compile_or_get_schema :: proc(
 
 	case .Xsd:
 		xerr: xsd.Error
-		sc, xerr = stury.schema_compile_xsd(src_bytes, {budget = budget}, ca)
+		sc, xerr = stury.schema_compile_xsd(src_bytes, {assert_format = format_assert, budget = budget}, ca)
 		if xerr.kind != .None || sc == nil {
 			defer xsd.error_destroy(&xerr)
 			if sc != nil { stury.schema_destroy(sc) }

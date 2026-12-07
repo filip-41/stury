@@ -398,7 +398,7 @@ Inspects or validates the active project configuration (`stury.toml` or `.stury.
 
 ### Project configuration (`stury.toml` / `.stury.toml`)
 
-Place a strict TOML 1.1 `stury.toml` (or `.stury.toml`) at your project root so `stury check`, `stury fmt --check`, `stury fmt --diff`, `stury edit`, and queries pick up per-glob schemas, formats, dialects, ignores, redaction, and baselines automatically. Editor autocomplete is available via the generated JSON Schema at [docs/schemas/stury.schema.json](schemas/stury.schema.json):
+Place a strict TOML 1.1 `stury.toml` (or `.stury.toml`) at your project root so `stury check`, `stury fmt --check`, `stury fmt --diff`, `stury edit`, `stury diff`, `stury schema infer`, and queries pick up per-glob schemas, formats, dialects, ignores, redaction, and baselines automatically. Editor autocomplete is available via the generated JSON Schema at [docs/schemas/stury.schema.json](schemas/stury.schema.json):
 
 ```toml
 #:schema https://raw.githubusercontent.com/filip-41/stury/main/docs/schemas/stury.schema.json
@@ -454,7 +454,7 @@ Runs a persistent line-delimited JSON (NDJSON) server over a local Unix domain s
 - `--conn-timeout MS` (default `30000`, `0` disables): per-connection read/write idle timeout in milliseconds.
 - `--max-conns N` (default `16`, max `4096`): maximum concurrent client connections.
 - `--allow-files` (default `false`): strictly inline-data-only by default; denies `"file"` / `"schema_file"` fields, jq `import`/`include` module reads, and external schema `$ref` file loads with `FORBIDDEN_IO`. When enabled, file reads are non-blocking, regular-file-only, memory-budgeted, and strictly contained within `--schema-ref` (or the working directory) and `-L` directories. SQL file URI sources (`FROM 'path'`) are always rejected with `FORBIDDEN_IO`.
-- Reuses `--max-steps`, `--max-memory`, `--max-depth`, `--max-nodes`, `--expansion-limit`, `--dups`, `--schema-ref`, `--schema-draft`, `--format-assert`, `-L`/`--library-path`, `--config`, and `--no-config` (`--schema-ref` and `-L`/`--library-path` require `--allow-files`; project config `[defaults]` budgets/`dups` and `[check]` `schema_ref`/`schema_draft`/`format_assert` apply unless overridden on the command line). Per-request `"budget"` overrides (`max_steps`, `max_memory`, `max_depth`, `max_nodes`, `expansion_limit`) may only tighten limits and are clamped to server caps.
+- Reuses `--max-steps`, `--max-memory`, `--max-depth`, `--max-nodes`, `--expansion-limit`, `--dups`, `--schema-ref`, `--schema-draft`, `--format-assert`, `-L`/`--library-path`, `--config`, and `--no-config` (`--schema-ref` and `-L`/`--library-path` require `--allow-files`; project config `[defaults]` budgets/`dups`/`lib_dirs` and `[check]` `schema_ref`/`schema_draft`/`format_assert` apply unless overridden on the command line). Per-request `"budget"` overrides (`max_steps`, `max_memory`, `max_depth`, `max_nodes`, `expansion_limit`) may only tighten limits and are clamped to server caps.
 
 **NDJSON protocol** (1 UTF-8 JSON object per `\n`-terminated line; unknown or duplicate request fields are rejected with `INVALID_REQUEST`; optional string/integer `"id"` is echoed on all response lines):
 

@@ -48,7 +48,7 @@ check_bytes_schema :: proc(
 	e, _ := engine.entry_of_spec(sp)
 	opt_fam := e.format.options if e.format != nil else .None
 	is_xml := .Xml_Arrays in e.caps
-	use_doc := (opt_fam == .Dsv && o.dsv_tolerate != {}) || (is_xml && (o.xml_tolerate != {} || o.xml_arrays != .Auto)) || (e.family == .Html && o.infer)
+	use_doc := (opt_fam == .Dsv && o.dsv_tolerate != {}) || (is_xml && (o.xml_tolerate != {} || o.xml_arrays != .Auto))
 	res: engine.Check_Result
 	if use_doc {
 		doc, berr := engine.build(src, sp, read_opts_of(o, sp, nil), alloc)

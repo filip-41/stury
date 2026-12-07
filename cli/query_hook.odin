@@ -18,6 +18,8 @@ hook_ctx_close_file :: proc(hc: ^Hook_Ctx) {
 	if hc.stream_open { byte_stream_close(&hc.raw_stream); hc.stream_open = false }
 	if hc.json_streamer_open { json_streamer_destroy(&hc.json_streamer); hc.json_streamer_open = false }
 	if hc.dsv_header != nil { delete(hc.dsv_header, hc.alloc); hc.dsv_header = nil }
+	if hc.has_cur_fp { file_policy_destroy(&hc.cur_fp); hc.has_cur_fp = false }
+	hc.cur_xml_desc = nil
 	input_view_release(&hc.file_view)
 	hc.file_buf, hc.single_done, hc.pipe_json = nil, false, false
 }
@@ -122,25 +124,34 @@ hook_enqueue_stream_doc :: proc(hc: ^Hook_Ctx, h: ^query.Heap, dv: query.Value) 
 @(private = "file")
 hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 	if hc.open_err_msg != "" { delete(hc.open_err_msg, hc.alloc); hc.open_err_msg = "" }
+	has_cfg_rules := hc.o.project_config != nil && hc.o.project_config.loaded && len(hc.o.project_config.rules) > 0
 	for hc.file_idx < len(hc.paths) {
+		hook_ctx_close_file(hc)
 		p := hc.paths[hc.file_idx]
 		hc.file_idx += 1
 		if walk_report_unlisted(hc.o, p, hc.stderr_w) {
 			hc.has_open_err = true
 			continue
 		}
+		hc.cur_o = hc.o^
+		if has_cfg_rules {
+			hc.cur_fp = resolve_file_policy(hc.o, p, hc.alloc)
+			hc.has_cur_fp = true
+			hc.cur_o = options_with_policy(hc.o, &hc.cur_fp)
+		}
 		disp := "<stdin>" if p == "-" else p
-		sp, fr := detect_file_spec(hc.o, p, hc.alloc)
+		sp, fr := detect_file_spec(&hc.cur_o, p, hc.alloc)
 		e, _ := engine.entry_of_spec(sp)
 		if hc.raw_lines {
 			bs, ok := open_query_byte_stream(p, hc.stdin_override, hc.osink, hc.stderr_w, hc.alloc)
 			if !ok { hc.has_open_err = true; continue }
-			dok, comp_err := byte_stream_decompress_if_needed(&bs, disp, hc.o.budget.memory, hc.stderr_w, false, p)
+			dok, comp_err := byte_stream_decompress_if_needed(&bs, disp, hc.cur_o.budget.memory, hc.stderr_w, false, p)
 			if !dok {
 				byte_stream_close(&bs)
 				if comp_err {
 					hc.has_data_err = true
 					hc.open_err_msg = strings.clone("compressed input error", hc.alloc)
+					hook_ctx_close_file(hc)
 					return false
 				}
 				hc.has_open_err = true
@@ -149,12 +160,32 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 			hc.raw_stream, hc.stream_open, hc.file_path, hc.line_number, hc.cur_spec, hc.cur_framing = bs, true, disp, 0, sp, fr
 			return true
 		}
-		if hc.o.stream && e.id == .Json {
-			jok, jdata_err := open_json_streamer(&hc.json_streamer, hc.o, p, disp, fr, hc.stdin_override, hc.osink, hc.stderr_w, hc.alloc)
+		if !check_xml_arrays_schema_binding(&hc.cur_o, sp, p, hc.stderr_w) {
+			hc.has_open_err = true
+			hook_ctx_close_file(hc)
+			return false
+		}
+		hc.cur_xml_desc = nil
+		if hc.cur_o.xml_arrays == .Schema && hc.cur_o.schema_file != "" {
+			if !has_cfg_rules && hc.cur_o.schema_file == hc.o.schema_file && hc.xml_schema_desc != nil {
+				hc.cur_xml_desc = hc.xml_schema_desc
+			} else if .Xml_Arrays in e.caps && hc.xml_sc_cache != nil {
+				fsc, fsc_ok := schema_cache_get(hc.xml_sc_cache, &hc.cur_o, hc.cur_o.schema_file, hc.stderr_w, hc.stdin_override)
+				if !fsc_ok {
+					hc.has_open_err = true
+					hook_ctx_close_file(hc)
+					return false
+				}
+				hc.cur_xml_desc = fsc.description
+			}
+		}
+		if hc.cur_o.stream && e.id == .Json {
+			jok, jdata_err := open_json_streamer(&hc.json_streamer, &hc.cur_o, p, disp, fr, hc.stdin_override, hc.osink, hc.stderr_w, hc.alloc)
 			if !jok {
 				if jdata_err {
 					hc.has_data_err = true
 					hc.open_err_msg = strings.clone("compressed input error", hc.alloc)
+					hook_ctx_close_file(hc)
 					return false
 				}
 				hc.has_open_err = true
@@ -164,16 +195,17 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 			hc.file_path, hc.line_number, hc.cur_spec, hc.cur_framing, hc.cur_tabular = disp, 0, sp, fr, false
 			return true
 		}
-		if p == "-" && hc.stdin_override == nil && !stdin_is_regular(hc.alloc) && e.id == .Json && fr != .Seq && !hc.o.stream {
+		if p == "-" && hc.stdin_override == nil && !stdin_is_regular(hc.alloc) && e.id == .Json && fr != .Seq && !hc.cur_o.stream {
 			bs, ok := byte_stream_open(p, nil, hc.stderr_w, hc.alloc)
 			if !ok { hc.has_open_err = true; continue }
 			bs.flush_before_read = hc.osink
-			dok, comp_err := byte_stream_decompress_if_needed(&bs, disp, hc.o.budget.memory, hc.stderr_w, false, p)
+			dok, comp_err := byte_stream_decompress_if_needed(&bs, disp, hc.cur_o.budget.memory, hc.stderr_w, false, p)
 			if !dok {
 				byte_stream_close(&bs)
 				if comp_err {
 					hc.has_data_err = true
 					hc.open_err_msg = strings.clone("compressed input error", hc.alloc)
+					hook_ctx_close_file(hc)
 					return false
 				}
 				hc.has_open_err = true
@@ -185,11 +217,12 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 			hc.file_path, hc.line_number, hc.cur_spec, hc.cur_framing, hc.cur_tabular = disp, 0, sp, fr, false
 			return true
 		}
-		v, ok := read_input_view(p, hc.stdin_override, hc.stderr_w, hc.alloc, max_memory = hc.o.budget.memory, is_binary = entry_skips_magic_decomp(e))
+		v, ok := read_input_view(p, hc.stdin_override, hc.stderr_w, hc.alloc, max_memory = hc.cur_o.budget.memory, is_binary = entry_skips_magic_decomp(e))
 		if !ok {
 			if v.data_err {
 				hc.has_data_err = true
 				hc.open_err_msg = strings.clone("compressed input error", hc.alloc)
+				hook_ctx_close_file(hc)
 				return false
 			}
 			hc.has_open_err = true
@@ -201,9 +234,9 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 		hc.file_scan_pos, hc.file_scan_nl = 0, 0
 		if promoted := promote_single_framing(e, fr); promoted != fr { fr, hc.cur_framing = promoted, promoted }
 		if _, framed := engine.to_tape_framing(fr); framed && .Columnar_Buffered_Write not_in e.caps {
-			serr_mode := hc.o.stream && hc.o.stream_errors
+			serr_mode := hc.cur_o.stream && hc.cur_o.stream_errors
 			rec_err_w := io.Writer{} if (serr_mode || hc.quiet_parse_err) else hc.stderr_w
-			it, iok := rec_loop_open(buf, sp, fr, read_opts_of(hc.o, sp, hc.runner), hc.o.skip_bad || (fr == .Seq && !serr_mode), disp, rec_err_w, hc.alloc)
+			it, iok := rec_loop_open(buf, sp, fr, read_opts_of(&hc.cur_o, sp, hc.runner), hc.cur_o.skip_bad || (fr == .Seq && !serr_mode), disp, rec_err_w, hc.alloc)
 			if !iok {
 				if serr_mode { hook_enqueue_stream_err(hc, hc.stream_heap, it.open_err, buf, e.format); hook_ctx_close_file(hc); return true }
 				msg_buf: [640]u8
@@ -212,12 +245,13 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 				return false
 			}
 			hc.rec_loop, hc.recs_open = it, true
-			if e.tabular && it.recs != nil && it.recs.pos > 0 && !hc.o.dsv_in.no_header {
+			if e.tabular && it.recs != nil && it.recs.pos > 0 && !hc.cur_o.dsv_in.no_header {
 				hc.dsv_header = slice.clone(buf[:it.recs.pos], hc.alloc)
 			}
 		}
 		return true
 	}
+	hook_ctx_close_file(hc)
 	return false
 }
 
@@ -364,7 +398,7 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 				return query.NULL, true, .Error
 			}
 			buf_copy := slice.clone(rec, hc.alloc)
-			v, berr, mem_ok := build_doc_val(h, buf_copy, hc.cur_spec, read_opts_of(hc.o, hc.cur_spec, nil), hc.alloc, owns_src = true)
+			v, berr, mem_ok := build_doc_val(h, buf_copy, hc.cur_spec, read_opts_of(&hc.cur_o, hc.cur_spec, nil), hc.alloc, owns_src = true)
 			if berr != nil || !mem_ok {
 				delete(buf_copy, hc.alloc)
 				if berr != nil {
@@ -418,19 +452,19 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 					hook_enqueue_stream_err(hc, h, rerr, hc.file_buf, re.format)
 					continue
 				}
-				ignoring := hc.o.skip_bad || hc.cur_framing == .Seq
+				ignoring := hc.cur_o.skip_bad || hc.cur_framing == .Seq
 				if ignoring || !hc.quiet_parse_err {
 					if hc.osink != nil { _ = out_stream_flush(hc.osink) }
 					_ = print_tape_error(hc.stderr_w if ignoring else err_w, hc.file_path, rerr, hc.file_buf, hc.cur_spec, ignoring)
 				}
-				if hc.o.skip_bad { hc.bad_cnt += 1 }
+				if hc.cur_o.skip_bad { hc.bad_cnt += 1 }
 				if hc.qw != nil && hc.qw.active { _ = quarantine_write_bad(hc.qw, hc.bad_cnt, hc.file_path, rerr, rec, hc.cur_spec, hc.alloc, hc.file_buf) }
 				if ignoring { continue }
 				hook_raise_tape_err(h, rerr, hc.file_buf, hc.cur_spec)
 				hook_ctx_close_file(hc)
 				return query.NULL, true, .Error
 			}
-			ro := read_opts_of(hc.o, hc.cur_spec, nil)
+			ro := read_opts_of(&hc.cur_o, hc.cur_spec, nil)
 			buf_copy: []u8
 			if hc.cur_tabular {
 				buf_copy = make([]u8, len(hc.dsv_header) + len(rec), hc.alloc)
@@ -439,7 +473,7 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 			} else {
 				buf_copy = slice.clone(rec, hc.alloc)
 			}
-			v, berr, mem_ok := build_doc_val(h, buf_copy, hc.cur_spec, ro, hc.alloc, owns_src = true, xml_arrays = hc.o.xml_arrays, xml_desc = hc.xml_schema_desc)
+			v, berr, mem_ok := build_doc_val(h, buf_copy, hc.cur_spec, ro, hc.alloc, owns_src = true, xml_arrays = hc.cur_o.xml_arrays, xml_desc = hc.cur_xml_desc)
 			if berr != nil || !mem_ok {
 				delete(buf_copy, hc.alloc)
 				if berr != nil && serr_mode {
@@ -487,7 +521,7 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 				hook_ctx_close_file(hc)
 				return query.NULL, true, .Error
 			}
-			v, berr, mem_ok := build_doc_val(h, src_copy, hc.cur_spec, read_opts_of(hc.o, hc.cur_spec, hc.runner), hc.alloc, owns_src = true, xml_arrays = hc.o.xml_arrays, xml_desc = hc.xml_schema_desc)
+			v, berr, mem_ok := build_doc_val(h, src_copy, hc.cur_spec, read_opts_of(&hc.cur_o, hc.cur_spec, hc.runner), hc.alloc, owns_src = true, xml_arrays = hc.cur_o.xml_arrays, xml_desc = hc.cur_xml_desc)
 			hc.single_done = true
 			if berr != nil || !mem_ok {
 				delete(src_copy, hc.alloc)

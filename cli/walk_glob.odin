@@ -226,13 +226,16 @@ cfg_file_excluded :: proc(excludes: []Glob, cfg_rel: string) -> bool {
 
 @(private = "file")
 cfg_file_included :: proc(includes: []Glob, cfg_rel: string) -> bool {
+	has_pos := false
 	for g in includes {
-		if g.negated { continue }
+		if !g.negated { has_pos = true; break }
+	}
+	#reverse for g in includes {
 		if glob_matches(g, cfg_rel, false, DEFAULT_IGNORE_CASE) || (g.dir_only && glob_matches_dir_ancestor(g, cfg_rel, DEFAULT_IGNORE_CASE)) {
-			return true
+			return !g.negated
 		}
 	}
-	return false
+	return !has_pos
 }
 
 @(private)

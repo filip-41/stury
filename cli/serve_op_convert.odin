@@ -90,7 +90,6 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 				return
 			}
 			indent, has_indent = i8(v), true
-			if v < 0 { tab = true }
 		case "compact":
 			b, bok := decode_node_bool(doc, cv)
 			if !bok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"compact" must be a boolean`, alloc = alloc); return }
@@ -187,6 +186,37 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 			msg := fmt.aprintf("binary output format %q is not supported over NDJSON", te.name, allocator = alloc)
 			defer delete(msg, alloc)
 			serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
+			return
+		}
+	}
+
+	has_tab := (seen & (1 << 10)) != 0
+	if compact && (has_indent || tab) {
+		serve_write_error(w, id_raw, "INVALID_REQUEST", `"compact" cannot be combined with "indent" or "tab"`, alloc = alloc)
+		return
+	}
+	if has_indent && indent < 0 {
+		if has_tab && !tab {
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `"indent": -1 conflicts with "tab": false`, alloc = alloc)
+			return
+		}
+		tab = true
+	} else if has_indent && tab {
+		serve_write_error(w, id_raw, "INVALID_REQUEST", `"tab": true conflicts with non-negative "indent"`, alloc = alloc)
+		return
+	}
+	if to_render != .None {
+		if has_indent || tab || ascii {
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `"indent", "tab", and "ascii" cannot be combined with table/markdown output`, alloc = alloc)
+			return
+		}
+	} else if te, tok := engine.entry_of_spec(to_spec); tok {
+		if te.tabular && (has_indent || tab || compact || ascii) {
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `"indent", "tab", "compact", and "ascii" cannot be combined with tabular output`, alloc = alloc)
+			return
+		}
+		if te.id == .Json && to_framing == .Lines && (tab || (has_indent && indent > 0)) {
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `"tab" and positive "indent" cannot be combined with ndjson output`, alloc = alloc)
 			return
 		}
 	}

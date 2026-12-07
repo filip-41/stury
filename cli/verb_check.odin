@@ -320,9 +320,8 @@ run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: 
 			}
 			file_o = options_with_policy(o, &fp)
 			if e, eok := engine.entry_of_spec(fp.spec); eok {
-				if .Xml_Arrays in e.caps && file_o.xml_arrays == .Schema && file_o.schema_file == "" {
+				if !check_xml_arrays_schema_binding(&file_o, fp.spec, p, stderr_w) {
 					file_policy_destroy(&fp)
-					fmt.wprintf(stderr_w, "stury: %s: xml_arrays=schema requires a schema binding\n", p)
 					return EXIT_USAGE
 				}
 				if file_o.quarantine != "" && file_o.schema_file != "" && e.tabular {
@@ -331,11 +330,16 @@ run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: 
 					return EXIT_USAGE
 				}
 			}
-		} else if o.quarantine != "" && o.schema_file != "" {
+		} else if (o.quarantine != "" && o.schema_file != "") || (o.xml_arrays == .Schema && o.schema_file == "") {
 			sp, _ := detect_file_spec(o, p, alloc)
-			if e, ok := engine.entry_of_spec(sp); ok && e.tabular {
-				fmt.wprintln(stderr_w, "stury: --quarantine splits an input into records, and a CSV or TSV table is judged as one whole against a schema")
+			if !check_xml_arrays_schema_binding(o, sp, p, stderr_w) {
 				return EXIT_USAGE
+			}
+			if o.quarantine != "" && o.schema_file != "" {
+				if e, ok := engine.entry_of_spec(sp); ok && e.tabular {
+					fmt.wprintln(stderr_w, "stury: --quarantine splits an input into records, and a CSV or TSV table is judged as one whole against a schema")
+					return EXIT_USAGE
+				}
 			}
 		}
 		defer file_policy_destroy(&fp)

@@ -381,8 +381,7 @@ check_files_parallel :: proc(
 				s.has_fp = true
 				s.file_o = options_with_policy(o, &s.fp)
 				if e, eok := engine.entry_of_spec(s.fp.spec); eok {
-					if .Xml_Arrays in e.caps && s.file_o.xml_arrays == .Schema && s.file_o.schema_file == "" {
-						fmt.wprintf(usage_w, "stury: %s: xml_arrays=schema requires a schema binding\n", p)
+					if !check_xml_arrays_schema_binding(&s.file_o, s.fp.spec, p, usage_w) {
 						run_n = k
 						usage_failed = true
 						break
@@ -403,6 +402,13 @@ check_files_parallel :: proc(
 						usage_failed = true
 						break
 					}
+				}
+			} else if s.file_o.xml_arrays == .Schema && s.file_o.schema_file == "" {
+				fsp, _ := detect_file_spec(&s.file_o, p, alloc)
+				if !check_xml_arrays_schema_binding(&s.file_o, fsp, p, usage_w) {
+					run_n = k
+					usage_failed = true
+					break
 				}
 			}
 			// Disable nested thread pools inside each per-file worker.

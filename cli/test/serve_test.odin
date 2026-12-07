@@ -1182,3 +1182,87 @@ serve_review_regressions_stream_ndjson_mode_and_budget :: proc(t: ^testing.T) {
 	)
 	testing.expect_value(t, code, 0)
 }
+
+@(test)
+serve_option_validation_and_ddl_xsd_wiring :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+	sock_path, owned_tmp := make_test_sock_path(t, dir)
+	defer {
+		if owned_tmp { _ = os.remove(sock_path) }
+		delete(sock_path)
+	}
+
+	code := run_serve_live(
+		t,
+		{"serve", "--socket", sock_path},
+		sock_path,
+		dir,
+		proc(ctx: ^Serve_Driver_Ctx) {
+			fd := unix_connect(ctx.sock_path)
+			if fd < 0 { serve_fail(ctx, "connect failed"); return }
+			defer posix.close(fd)
+			rbuf := make([dynamic]u8, ctx.alloc)
+			defer delete(rbuf)
+
+			expect_err :: proc(ctx: ^Serve_Driver_Ctx, fd: posix.FD, rbuf: ^[dynamic]u8, req, want_code, label: string) -> bool {
+				r, ok := sock_rpc(fd, rbuf, req, ctx.alloc)
+				defer delete(r, ctx.alloc)
+				needle := fmt.tprintf(`"code":"%s"`, want_code)
+				if !ok || !strings.contains(r, needle) {
+					serve_fail(ctx, fmt.aprintf("%s: expected %s, got: %s", label, want_code, r, allocator = ctx.alloc))
+					return false
+				}
+				return true
+			}
+
+			// 1. Syntax-only `check` refuses schema-only options (`draft`, `format_assert`, `max_errors`).
+			if !expect_err(ctx, fd, &rbuf, `{"id":1,"op":"check","data":{},"draft":"7"}`, "INVALID_REQUEST", "syntax-only draft") { return }
+			if !expect_err(ctx, fd, &rbuf, `{"id":2,"op":"check","data":{},"format_assert":true}`, "INVALID_REQUEST", "syntax-only format_assert") { return }
+			if !expect_err(ctx, fd, &rbuf, `{"id":3,"op":"check","data":{},"max_errors":5}`, "INVALID_REQUEST", "syntax-only max_errors") { return }
+
+			// 2. DDL/XSD/DTD refuse `draft` (and `dups` on `compile`); DTD refuses `format_assert`.
+			if !expect_err(ctx, fd, &rbuf, `{"id":4,"op":"compile","kind":"schema","source":"CREATE TABLE t (id INT);","opts":{"schema_format":"ddl","draft":"7"}}`, "INVALID_REQUEST", "ddl compile draft") { return }
+			if !expect_err(ctx, fd, &rbuf, `{"id":5,"op":"compile","kind":"schema","source":"CREATE TABLE t (id INT);","opts":{"schema_format":"ddl","dups":"refuse"}}`, "INVALID_REQUEST", "ddl compile dups") { return }
+			if !expect_err(ctx, fd, &rbuf, `{"id":6,"op":"compile","kind":"schema","source":"<!ELEMENT r EMPTY>","opts":{"schema_format":"dtd","format_assert":true}}`, "INVALID_REQUEST", "dtd compile format_assert") { return }
+			if !expect_err(ctx, fd, &rbuf, `{"id":7,"op":"check","schema":"CREATE TABLE t (id INT);","schema_format":"ddl","draft":"7","data":{"id":1}}`, "INVALID_REQUEST", "ddl check draft") { return }
+			if !expect_err(ctx, fd, &rbuf, `{"id":8,"op":"check","schema":"<!ELEMENT r EMPTY>","schema_format":"dtd","format_assert":true,"from":"xml","data":"<r/>"}`, "INVALID_REQUEST", "dtd check format_assert") { return }
+
+			// 3. DDL `format_assert` is wired and cache-keyed distinctly (`false` vs `true`).
+			{
+				r_false, okf := sock_rpc(fd, &rbuf, `{"id":9,"op":"check","schema":"CREATE TABLE t (id UUID NOT NULL);","schema_format":"ddl","format_assert":false,"data":{"id":"not-a-uuid"}}`, ctx.alloc)
+				defer delete(r_false, ctx.alloc)
+				if !okf || !strings.contains(r_false, `"valid":true`) {
+					serve_fail(ctx, fmt.aprintf("ddl format_assert=false expected valid:true, got: %s", r_false, allocator = ctx.alloc)); return
+				}
+				r_true, okt := sock_rpc(fd, &rbuf, `{"id":10,"op":"check","schema":"CREATE TABLE t (id UUID NOT NULL);","schema_format":"ddl","format_assert":true,"data":{"id":"not-a-uuid"}}`, ctx.alloc)
+				defer delete(r_true, ctx.alloc)
+				if !okt || !strings.contains(r_true, `"valid":false`) {
+					serve_fail(ctx, fmt.aprintf("ddl format_assert=true expected valid:false, got: %s", r_true, allocator = ctx.alloc)); return
+				}
+			}
+
+			// 4. Empty `"vars": {}` rejected on `jsonpath` and `sql`.
+			if !expect_err(ctx, fd, &rbuf, `{"id":11,"op":"query","lang":"jsonpath","filter":"$","data":1,"vars":{}}`, "INVALID_REQUEST", "jsonpath empty vars") { return }
+			if !expect_err(ctx, fd, &rbuf, `{"id":12,"op":"query","lang":"sql","filter":"SELECT 1","data":1,"vars":{}}`, "INVALID_REQUEST", "sql empty vars") { return }
+
+			// 5. `convert`/`fmt` layout validation is key-order-independent and rejects incompatible targets.
+			{
+				r_ok, ok := sock_rpc(fd, &rbuf, `{"id":13,"op":"convert","from":"json","to":"json","tab":true,"indent":-1,"data":{"a":1}}`, ctx.alloc)
+				defer delete(r_ok, ctx.alloc)
+				if !ok || !strings.contains(r_ok, `"ok":true`) || !strings.contains(r_ok, `\t\"a\": 1`) {
+					serve_fail(ctx, fmt.aprintf("tab:true + indent:-1 should succeed with tab indent, got: %s", r_ok, allocator = ctx.alloc)); return
+				}
+			}
+			if !expect_err(ctx, fd, &rbuf, `{"id":14,"op":"convert","from":"json","to":"json","indent":-1,"tab":false,"data":{"a":1}}`, "INVALID_REQUEST", "indent:-1 + tab:false") { return }
+			if !expect_err(ctx, fd, &rbuf, `{"id":15,"op":"convert","from":"json","to":"json","indent":2,"tab":true,"data":{"a":1}}`, "INVALID_REQUEST", "indent:2 + tab:true") { return }
+			if !expect_err(ctx, fd, &rbuf, `{"id":16,"op":"convert","from":"json","to":"json","compact":true,"indent":2,"data":{"a":1}}`, "INVALID_REQUEST", "compact + indent") { return }
+			if !expect_err(ctx, fd, &rbuf, `{"id":17,"op":"convert","from":"json","to":"csv","indent":2,"data":[{"a":1}]}`, "INVALID_REQUEST", "csv + indent") { return }
+			if !expect_err(ctx, fd, &rbuf, `{"id":18,"op":"convert","from":"json","to":"ndjson","indent":2,"data":{"a":1}}`, "INVALID_REQUEST", "ndjson + indent") { return }
+			if !expect_err(ctx, fd, &rbuf, `{"id":19,"op":"convert","from":"json","to":"table","indent":2,"data":[{"a":1}]}`, "INVALID_REQUEST", "table + indent") { return }
+
+			cli.serve_request_stop()
+		},
+	)
+	testing.expect_value(t, code, 0)
+}

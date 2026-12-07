@@ -1,5 +1,6 @@
 package stury
 
+import "base:intrinsics"
 import "core:bytes"
 import "core:sync"
 import "stury:engine"
@@ -59,6 +60,11 @@ session_make_exec_opts :: proc(
 	switch s.lang {
 	case .Jsonpath:
 		eopts.eval = session_eval_jp_doc
+		eopts.direct_tabular_cond = opts.direct_tabular_cond
+		eopts.on_bad_record = bad_cb if opts.skip_bad else nil
+		eopts.bad_ctx = bad_ctx
+		eopts.skip_bad = opts.skip_bad
+		eopts.coalesce_emit = opts.coalesce_emit
 
 	case .Sql:
 		has_each := s.sql_prog != nil && s.sql_prog.doc_plan.hints.split.kind == .Stream
@@ -231,6 +237,12 @@ session_execute_bytes :: proc(
 	if s == nil || worker == nil || dec == nil {
 		return {err = .Unsupported}
 	}
+	if s.cancel != nil && intrinsics.atomic_load_explicit(s.cancel, .Relaxed) != 0 {
+		sync.mutex_lock(&s.merge_lock)
+		s.merge.cancelled = true
+		sync.mutex_unlock(&s.merge_lock)
+		return {err = .Stopped}
+	}
 	eff_dec := dec^
 	eff_opts := opts
 	is_par_lim := s.lang == .Sql && s.sql_prog != nil && sql.is_parallel_stream_limit(s.sql_prog) && !opts.disable_workers && dec.parallel && dec.kind == .Records_Parallel
@@ -284,6 +296,12 @@ session_execute_files :: proc(
 ) -> (res: engine.Exec_Result) {
 	if s == nil || worker == nil {
 		return {err = .Unsupported}
+	}
+	if s.cancel != nil && intrinsics.atomic_load_explicit(s.cancel, .Relaxed) != 0 {
+		sync.mutex_lock(&s.merge_lock)
+		s.merge.cancelled = true
+		sync.mutex_unlock(&s.merge_lock)
+		return {err = .Stopped}
 	}
 	eff_route := route_opts
 	eff_opts := opts

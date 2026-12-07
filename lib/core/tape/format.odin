@@ -69,8 +69,6 @@ Options :: struct {
 	// Allocator for short-lived scratch freed before returning (e.g. TOML table trees). When unset, defaults to the
 	// runtime heap (or the result allocator on freestanding builds) so arena callers retain only the output.
 	scratch:    runtime.Allocator,
-	// Optional cross-thread cancellation flag checked via relaxed atomic load (non-zero cancels cleanly).
-	cancel:     ^u32,
 }
 
 // The options of a read that one format family alone has, an arm per family. The union is closed and frozen before the C

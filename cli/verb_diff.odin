@@ -108,23 +108,32 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		return report_stdout_error(stderr_w, osink.io_err) if !out_stream_flush(&osink) else code
 	}
 
+	has_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
+
 	if (o.old_schema != "" || o.new_schema != "") && len(o.files) == 1 {
 		sp_file := o.old_schema if o.old_schema != "" else o.new_schema
 		sc, _, ok := compile_schema_file(o, sp_file, stderr_w, alloc, stdin_override)
 		defer if !fast_exit { schema.destroy(sc) }
 		if !ok { return EXIT_USAGE }
-		sp, _ := detect_file_spec(o, o.files[0])
+		fp: File_Policy
+		file_o := o^
+		if has_rules {
+			fp = resolve_file_policy(o, o.files[0], alloc)
+			file_o = options_with_policy(o, &fp)
+		}
+		defer file_policy_destroy(&fp)
+		sp, _ := detect_file_spec(&file_o, o.files[0], alloc)
 		e_f, _ := engine.entry_of_spec(sp)
-		v, rok := read_input_view(o.files[0], stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e_f))
+		v, rok := read_input_view(o.files[0], stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(e_f))
 		if !rok { return EXIT_RUNTIME if v.data_err else EXIT_USAGE }
 		defer if !fast_exit { input_view_release(&v) }
 		src := v.data
 		disp := "<stdin>" if o.files[0] == "-" else o.files[0]
-		chk := check_bytes_schema(o, sc, disp, src, sp, 1, nil, &osink, stderr_w, alloc)
+		chk := check_bytes_schema(&file_o, sc, disp, src, sp, 1, nil, &osink, stderr_w, alloc)
 		if chk == EXIT_RUNTIME || chk == EXIT_USAGE {
 			return report_stdout_error(stderr_w, osink.io_err) if chk == EXIT_USAGE else EXIT_RUNTIME
 		}
-		seen, scode := infer_one_desc(o, o.files[0], stdin_override, runner, stderr_w, alloc, sc.description)
+		seen, scode := infer_one_desc(&file_o, o.files[0], stdin_override, runner, stderr_w, alloc, sc.description)
 		defer if !fast_exit { engine.destroy_schema_description(&seen) }
 		if scode != EXIT_OK { return scode }
 		cmp, cerr := schema.compare(sc.description, &seen, {format_assert = o.format_assert}, alloc)
@@ -171,22 +180,33 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	if len(o.files) != 2 { fmt.wprintln(stderr_w, "stury: diff takes two files, OLD and NEW"); return EXIT_USAGE }
 	if o.files[0] == "-" && o.files[1] == "-" { fmt.wprintln(stderr_w, "stury: diff cannot read stdin (-) twice"); return EXIT_USAGE }
 
-	sp_a, fr_a := detect_file_spec(o, o.files[0])
-	sp_b, fr_b := detect_file_spec(o, o.files[1])
+	fp_a, fp_b: File_Policy
+	file_oa, file_ob := o^, o^
+	if has_rules {
+		fp_a = resolve_file_policy(o, o.files[0], alloc)
+		file_oa = options_with_policy(o, &fp_a)
+		fp_b = resolve_file_policy(o, o.files[1], alloc)
+		file_ob = options_with_policy(o, &fp_b)
+	}
+	defer file_policy_destroy(&fp_a)
+	defer file_policy_destroy(&fp_b)
+
+	sp_a, fr_a := detect_file_spec(&file_oa, o.files[0], alloc)
+	sp_b, fr_b := detect_file_spec(&file_ob, o.files[1], alloc)
 	ea, _ := engine.entry_of_spec(sp_a)
 	eb, _ := engine.entry_of_spec(sp_b)
-	va, ok_a := read_input_view(o.files[0], stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(ea))
+	va, ok_a := read_input_view(o.files[0], stdin_override, stderr_w, alloc, max_memory = file_oa.budget.memory, is_binary = entry_skips_magic_decomp(ea))
 	if !ok_a { return EXIT_RUNTIME if va.data_err else EXIT_USAGE }
 	defer if !fast_exit { input_view_release(&va) }
-	vb, ok_b := read_input_view(o.files[1], stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(eb))
+	vb, ok_b := read_input_view(o.files[1], stdin_override, stderr_w, alloc, max_memory = file_ob.budget.memory, is_binary = entry_skips_magic_decomp(eb))
 	if !ok_b { return EXIT_RUNTIME if vb.data_err else EXIT_USAGE }
 	defer if !fast_exit { input_view_release(&vb) }
 	src_a, src_b := va.data, vb.data
 
-	da, build_a := build_diff_document(o, src_a, "<stdin>" if o.files[0] == "-" else o.files[0], sp_a, fr_a, read_opts_of(o, sp_a, runner), stderr_w, alloc)
+	da, build_a := build_diff_document(&file_oa, src_a, "<stdin>" if o.files[0] == "-" else o.files[0], sp_a, fr_a, read_opts_of(&file_oa, sp_a, runner), stderr_w, alloc)
 	if !build_a { return EXIT_RUNTIME }
 	defer if !fast_exit { diff_doc_destroy(&da) }
-	db, build_b := build_diff_document(o, src_b, "<stdin>" if o.files[1] == "-" else o.files[1], sp_b, fr_b, read_opts_of(o, sp_b, runner), stderr_w, alloc)
+	db, build_b := build_diff_document(&file_ob, src_b, "<stdin>" if o.files[1] == "-" else o.files[1], sp_b, fr_b, read_opts_of(&file_ob, sp_b, runner), stderr_w, alloc)
 	if !build_b { return EXIT_RUNTIME }
 	defer if !fast_exit { diff_doc_destroy(&db) }
 

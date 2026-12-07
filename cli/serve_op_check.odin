@@ -144,9 +144,24 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		serve_write_error(w, id_raw, "INVALID_REQUEST", `"schema" and "schema_file" are mutually exclusive`, alloc = alloc)
 		return
 	}
-	if has_schema_fmt && !has_schema && !has_schema_file {
-		serve_write_error(w, id_raw, "INVALID_REQUEST", `"schema_format" requires "schema" or "schema_file"`, alloc = alloc)
-		return
+	if !has_schema && !has_schema_file {
+		if has_schema_fmt {
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `"schema_format" requires "schema" or "schema_file"`, alloc = alloc)
+			return
+		}
+		if (seen & ((1 << 9) | (1 << 10) | (1 << 11))) != 0 {
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `"draft", "format_assert", and "max_errors" require "schema" or "schema_file"`, alloc = alloc)
+			return
+		}
+	} else {
+		if (sfmt == .Ddl || sfmt == .Xsd || sfmt == .Dtd) && (seen & (1 << 10)) != 0 {
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `"draft" only applies to JSON/YAML schemas`, alloc = alloc)
+			return
+		}
+		if sfmt == .Dtd && (seen & (1 << 11)) != 0 {
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `"format_assert" does not apply to DTD schemas`, alloc = alloc)
+			return
+		}
 	}
 
 	eff_budget := srv.o.budget

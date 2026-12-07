@@ -51,6 +51,9 @@ as :: proc "contextless" (spec: Spec) -> ^tape.Format {
 @(require_results)
 validate :: #force_inline proc(src: []u8, spec := Spec.Xml, opts := Options{}, allocator := context.allocator) -> tape.Error {
 	hook.probe_stack(READ_STACK)
+	if xo, ok := opts.format.(tape.Xml_Options); ok && xo.arrays == .Schema {
+		return tape.Bad_Option{"format"}
+	}
 	switch spec {
 	case .Xml:
 		if opts.pieces != nil {
@@ -158,6 +161,10 @@ walk :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, $on: 
 	#assert(.Walk not_in intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0))
 	hook.probe_stack(READ_STACK)
 	if err = tape.options_refused(&FORMATS[S], opts); err != nil {
+		return
+	}
+	if xo, ok := opts.format.(tape.Xml_Options); ok && xo.arrays != .Auto {
+		err = tape.Bad_Option{"format"}
 		return
 	}
 	ctx := context

@@ -348,12 +348,13 @@ session_new_worker :: proc(s: ^Query_Session, alloc: runtime.Allocator, exclusiv
 	heap_alloc := s.budget_alloc if s.budget_alloc.procedure != nil else alloc
 	query.heap_init(&w.h, heap_alloc, memory_limit = s.budget.memory, depth = clamp_depth(s.budget.depth))
 
+	w.embed_host = s.default_host if s.has_default_host else query.Embed_Host{parse_json = engine.parse_json_hook}
 	w.hooks = {
 		data       = w,
 		markup     = engine.markup_hook,
 		parse_json = engine.parse_json_hook,
+		embed_host = &w.embed_host,
 	}
-	w.embed_host = s.default_host if s.has_default_host else query.Embed_Host{parse_json = engine.parse_json_hook}
 
 	if s.hooks.worker_setup != nil && !s.hooks.worker_setup(s.hooks.ctx, w) {
 		delete(w.buf)
@@ -365,7 +366,7 @@ session_new_worker :: proc(s: ^Query_Session, alloc: runtime.Allocator, exclusiv
 	ok := true
 	switch s.lang {
 	case .Jsonpath:
-		jsonpath.run_init(&w.jp_run, s.jp_prog, &w.h, {want_paths = s.want_paths, budget = s.budget})
+		jsonpath.run_init(&w.jp_run, s.jp_prog, &w.h, {want_paths = s.want_paths, budget = s.budget, cancel = s.cancel})
 	case .Sql:
 		ok = init_sql_worker(w, s, alloc)
 	case .Jq:

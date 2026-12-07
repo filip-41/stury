@@ -67,7 +67,7 @@ xsd_and_dtd_cross_format_facade_diff_sample_odin_and_filter :: proc(t: ^testing.
 	testkit.deadline(t)
 
 	// 1. `stury.schema_compile_xsd` (bytes + optional meta) & `stury.schema_compile_dtd` across JSON, YAML, TOML, XML.
-	meta: stury.Xml_Schema_Meta
+	meta: stury.Xsd_Meta
 	sc_xsd, xerr := stury.schema_compile_xsd(transmute([]u8)string(ORDER_XSD_V1), {budget = {nodes = 50_000}}, meta = &meta)
 	testing.expect_value(t, xerr.kind, xsd.Error_Kind.None)
 	defer stury.destroy(sc_xsd)

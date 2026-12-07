@@ -488,6 +488,23 @@ load_config_filters :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), 
 		if model.was_set(m, Config_Filter, fl.set, "slurp") { cfl.has_slurp, cfl.slurp = true, fl.slurp }
 		if model.was_set(m, Config_Filter, fl.set, "raw_input") { cfl.has_raw_input, cfl.raw_input = true, fl.raw_input }
 		if model.was_set(m, Config_Filter, fl.set, "null_input") { cfl.has_null_input, cfl.null_input = true, fl.null_input }
+		if cfl.lang == .Jsonpath {
+			if cfl.slurp {
+				print_config_error_field(lc, base_ptr, "slurp", "slurp cannot be combined with lang = \"jsonpath\"")
+				return false
+			}
+			if cfl.raw_input {
+				print_config_error_field(lc, base_ptr, "raw_input", "raw_input cannot be combined with lang = \"jsonpath\"")
+				return false
+			}
+			if cfl.null_input {
+				print_config_error_field(lc, base_ptr, "null_input", "null_input cannot be combined with lang = \"jsonpath\"")
+				return false
+			}
+		} else if cfl.lang == .Sql && cfl.raw_input {
+			print_config_error_field(lc, base_ptr, "raw_input", "raw_input cannot be combined with lang = \"sql\"")
+			return false
+		}
 	}
 	out^ = filters_out
 	return true

@@ -17,11 +17,10 @@ Writer :: struct {
 
 // Starts `w` to write a JSON text under `opts` into `sink`, or into a buffer from `allocator` when `sink` has no
 // procedure, which `writer_end` returns. `opts.framing` makes each root value a record and lets there be any number of
-// them. `opts.node`, `opts.sort_keys` and `opts.format` have no meaning for tokens, and `opts.format` is
-// `Bad_Option{"format"}`.
+// them. `opts.node`, `opts.sort_keys`, and `opts.format` are refused with `Bad_Option`.
 @(require_results)
 writer_start :: proc(w: ^Writer, opts := Write_Options{}, sink := io.Writer{}, allocator := context.allocator) -> Write_Error {
-	if err := check_write_opts(opts); err != nil {
+	if err := check_token_writer_opts(opts); err != nil {
 		return err
 	}
 	w^ = {opts = opts}

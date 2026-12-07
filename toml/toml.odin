@@ -19,8 +19,8 @@ Spec :: enum u8 {
 }
 
 // Options of a TOML read. `budget` sets `depth` (a table a header names counts as nested, as do arrays and inline
-// tables), `nodes`, `memory` and `steps` (a step is one container). TOML takes no tolerance, as its grammar has no rule
-// a read may break, and no `format` options, which a read refuses. `dups` takes any policy but `.All`, as a text with a
+// tables), `nodes`, `memory` and `steps` (a step is one container). TOML refuses `.Invalid_Utf8` (`Bad_Option{"tolerate"}`)
+// and ignores tolerances for constructs it does not have; it takes no `format` options, which a read refuses. `dups` takes any policy but `.All`, as a text with a
 // repeated key is a fault, so no policy has a repeat to keep.
 Options :: tape.Options
 

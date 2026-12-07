@@ -902,3 +902,137 @@ config_skip_bad_edit_patch_and_cli_surface :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(r.stdout, "--no-config"), r.stdout)
 	}
 }
+
+@(test)
+config_rules_everywhere_include_negation_and_sql_filters :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. `[files].include` negated `!` globs + `[[filters]]` `lang = "sql"` + invalid filter flag combinations.
+	{
+		dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+		sch := write_tmp_file(t, dir, "s.json", transmute([]u8)string(`{"type":"object","properties":{"name":{"type":"string"}},"additionalProperties":false}`)); defer delete(sch)
+		f_keep := write_tmp_file(t, dir, "keep.json", transmute([]u8)string(`{"name":"ada"}` + "\n")); defer delete(f_keep)
+		f_skip := write_tmp_file(t, dir, "skip.json", transmute([]u8)string(`{broken`)); defer delete(f_skip)
+		sql_ok := write_tmp_file(t, dir, "good.sql", transmute([]u8)string("SELECT name FROM _\n")); defer delete(sql_ok)
+		sql_bad := write_tmp_file(t, dir, "bad.sql", transmute([]u8)string("SELECT nmae FROM _\n")); defer delete(sql_bad)
+		cfg := write_tmp_file(t, dir, "stury.toml", transmute([]u8)string(
+			"version = 1\n" +
+			"[files]\n" +
+			"include = [\"**/*.json\", \"!skip.json\"]\n" +
+			"[[filters]]\n" +
+			"files = [\"good.sql\"]\n" +
+			"schema = \"s.json\"\n" +
+			"lang = \"sql\"\n",
+		)); defer delete(cfg)
+
+		// `skip.json` is excluded by `!skip.json`, and `good.sql` passes SQL filter check.
+		r_chk := invoke_cfg({"check", dir}, dir); defer run_out_destroy(&r_chk)
+		testing.expect_value(t, r_chk.code, 0)
+
+		r_cfg := invoke_cfg({"config", "--json"}, dir); defer run_out_destroy(&r_cfg)
+		testing.expect_value(t, r_cfg.code, 0)
+		testing.expect(t, strings.contains(r_cfg.stdout, `"lang": "sql"`), r_cfg.stdout)
+
+		// Bad SQL filter rule catches column typo with exit 1.
+		cfg_bad_sql := write_tmp_file(t, dir, "bad_sql.toml", transmute([]u8)string(
+			"version = 1\n" +
+			"[[filters]]\n" +
+			"files = [\"bad.sql\"]\n" +
+			"schema = \"s.json\"\n" +
+			"lang = \"sql\"\n",
+		)); defer delete(cfg_bad_sql)
+		r_bads := invoke_cfg({"check", "--config", cfg_bad_sql, sql_bad}, dir); defer run_out_destroy(&r_bads)
+		testing.expect_value(t, r_bads.code, 1)
+		testing.expect(t, strings.contains(r_bads.stderr, "did you mean \"name\""), r_bads.stderr)
+
+		// Invalid `[[filters]]` flag combos (`jsonpath` + `slurp`, `sql` + `raw_input`) fail config load with exit 2.
+		cfg_jp_slurp := write_tmp_file(t, dir, "jp_slurp.toml", transmute([]u8)string(
+			"version = 1\n[[filters]]\nfiles = [\"good.sql\"]\nschema = \"s.json\"\nlang = \"jsonpath\"\nslurp = true\n",
+		)); defer delete(cfg_jp_slurp)
+		r_jps := invoke_cfg({"config", "--check", "--config", cfg_jp_slurp}, dir); defer run_out_destroy(&r_jps)
+		testing.expect_value(t, r_jps.code, 2)
+		testing.expect(t, strings.contains(r_jps.stderr, "slurp cannot be combined with lang = \"jsonpath\""), r_jps.stderr)
+
+		cfg_sql_raw := write_tmp_file(t, dir, "sql_raw.toml", transmute([]u8)string(
+			"version = 1\n[[filters]]\nfiles = [\"good.sql\"]\nschema = \"s.json\"\nlang = \"sql\"\nraw_input = true\n",
+		)); defer delete(cfg_sql_raw)
+		r_sr := invoke_cfg({"config", "--check", "--config", cfg_sql_raw}, dir); defer run_out_destroy(&r_sr)
+		testing.expect_value(t, r_sr.code, 2)
+		testing.expect(t, strings.contains(r_sr.stderr, "raw_input cannot be combined with lang = \"sql\""), r_sr.stderr)
+	}
+
+	// 2. `[defaults] xml_arrays = "schema"` without schema binding errors on XML in `check`/`fmt`/query, passes on JSON.
+	{
+		dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+		cfg := write_tmp_file(t, dir, "stury.toml", transmute([]u8)string("version = 1\n[defaults]\nxml_arrays = \"schema\"\n")); defer delete(cfg)
+		x := write_tmp_file(t, dir, "a.xml", transmute([]u8)string(`<r><item>1</item></r>`)); defer delete(x)
+		j := write_tmp_file(t, dir, "a.json", transmute([]u8)string(`{"a":1}` + "\n")); defer delete(j)
+
+		r_j := invoke_cfg({"check", j}, dir); defer run_out_destroy(&r_j)
+		testing.expect_value(t, r_j.code, 0)
+
+		for args in ([?][]string{
+			{"check", x},
+			{"fmt", "--to", "json", x},
+			{".", x},
+			{"--each", ".", x},
+			{"-s", ".", x},
+			{"-n", "[inputs]", x},
+			{"schema", "infer", x},
+		}) {
+			r := invoke_cfg(args, dir); defer run_out_destroy(&r)
+			testing.expectf(t, r.code == 2 && strings.contains(r.stderr, "xml_arrays=schema requires a schema binding"), "args=%v code=%d stderr=%s", args, r.code, r.stderr)
+		}
+	}
+
+	// 3. `[[rules]]` non-`format` keys (`infer = true`, `dups = "refuse"`) honored across `--each`, `-s`, `-n`/`inputs`, `input`, `diff`, `schema infer`.
+	{
+		dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+		cfg := write_tmp_file(t, dir, "stury.toml", transmute([]u8)string(
+			"version = 1\n" +
+			"[[rules]]\n" +
+			"files = [\"*.csv\"]\n" +
+			"infer = true\n" +
+			"[[rules]]\n" +
+			"files = [\"strict*.json\"]\n" +
+			"dups = \"refuse\"\n",
+		)); defer delete(cfg)
+		csv_a := write_tmp_file(t, dir, "a.csv", transmute([]u8)string("n\n42\n")); defer delete(csv_a)
+		csv_b := write_tmp_file(t, dir, "b.csv", transmute([]u8)string("n\n7\n")); defer delete(csv_b)
+		json_a := write_tmp_file(t, dir, "a.json", transmute([]u8)string(`[{"n":42}]` + "\n")); defer delete(json_a)
+		strict_dup := write_tmp_file(t, dir, "strict_dup.json", transmute([]u8)string(`{"k":1,"k":2}` + "\n")); defer delete(strict_dup)
+
+		// `--each` infers `n` as number (`42 | type == "number"`).
+		r_each := invoke_cfg({"--each", "--no-filename", "-c", ".n | type", csv_a, csv_b}, dir); defer run_out_destroy(&r_each)
+		testing.expect_value(t, r_each.code, 0)
+		testing.expect_value(t, r_each.stdout, "\"number\"\n\"number\"\n")
+
+		// `-s` infers `n` as number.
+		r_slurp := invoke_cfg({"-s", "-c", ".[0].n | type", csv_a}, dir); defer run_out_destroy(&r_slurp)
+		testing.expect_value(t, r_slurp.code, 0)
+		testing.expect_value(t, r_slurp.stdout, "\"number\"\n")
+
+		// `-n` + `[inputs]` infers `n` as number.
+		r_null := invoke_cfg({"-n", "-c", "[inputs][0].n | type", csv_a}, dir); defer run_out_destroy(&r_null)
+		testing.expect_value(t, r_null.code, 0)
+		testing.expect_value(t, r_null.stdout, "\"number\"\n")
+
+		// `input` hook honors `dups = "refuse"` on `strict_dup.json`.
+		r_inp := invoke_cfg({"[., input]", json_a, strict_dup}, dir); defer run_out_destroy(&r_inp)
+		testing.expect(t, r_inp.code != 0, "expected strict_dup.json to fail dups=refuse under input")
+
+		// `diff` honors `infer = true` on `a.csv` vs `a.json` (both have integer 42 -> 0 diff!).
+		r_diff := invoke_cfg({"diff", csv_a, json_a}, dir); defer run_out_destroy(&r_diff)
+		testing.expect_value(t, r_diff.code, 0)
+		testing.expect_value(t, r_diff.stdout, "")
+
+		// `diff` honors `dups = "refuse"` on `strict_dup.json`.
+		r_diff_dup := invoke_cfg({"diff", strict_dup, json_a}, dir); defer run_out_destroy(&r_diff_dup)
+		testing.expect(t, r_diff_dup.code != 0, "expected diff to honor dups=refuse rule")
+
+		// `schema infer` honors `infer = true` on `a.csv` (infers `"integer"` instead of `"string"`).
+		r_inf := invoke_cfg({"schema", "infer", csv_a}, dir); defer run_out_destroy(&r_inf)
+		testing.expect_value(t, r_inf.code, 0)
+		testing.expect(t, strings.contains(r_inf.stdout, `"type": "integer"`), r_inf.stdout)
+	}
+}

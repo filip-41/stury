@@ -27,6 +27,7 @@ check_stream :: proc(
 	if opts.budget.nodes > 0 { t_opts.budget.nodes = opts.budget.nodes }
 	if opts.budget.memory > 0 { t_opts.budget.memory = opts.budget.memory }
 	if opts.budget.steps > 0 { t_opts.budget.steps = opts.budget.steps }
+	if opts.budget.expansion > 0 { t_opts.budget.expansion = opts.budget.expansion }
 	if opts.scratch.procedure != nil { t_opts.scratch = opts.scratch }
 
 	rb: hook.Read_Budget = ---

@@ -240,7 +240,7 @@ write_config_text :: proc(sb: ^strings.Builder, cfg: ^Project_Config) {
 	if len(cfg.filters) > 0 {
 		fmt.sbprintf(sb, "filters: %d\n", len(cfg.filters))
 		for &fl, i in cfg.filters {
-			lang_s := "jsonpath" if fl.lang == .Jsonpath else "jq"
+			lang_s := "sql" if fl.lang == .Sql else ("jsonpath" if fl.lang == .Jsonpath else "jq")
 			fmt.sbprintf(sb, "  filter #%d: lang=%s schema=%s\n", i + 1, lang_s, fl.schema_raw)
 		}
 	}
@@ -390,7 +390,8 @@ write_config_json :: proc(sb: ^strings.Builder, cfg: ^Project_Config) {
 		cfg_write_json_str_array(sb, fl.files_raw)
 		strings.write_string(sb, ", \"schema\": ")
 		write_json_escaped_string(sb, fl.schema_path)
-		fmt.sbprintf(sb, ", \"lang\": \"%s\"}}", "jsonpath" if fl.lang == .Jsonpath else "jq")
+		lang_s := "sql" if fl.lang == .Sql else ("jsonpath" if fl.lang == .Jsonpath else "jq")
+		fmt.sbprintf(sb, ", \"lang\": \"%s\"}}", lang_s)
 	}
 	if len(cfg.filters) > 0 { strings.write_string(sb, "\n  ") }
 	strings.write_string(sb, "]\n}\n")

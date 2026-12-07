@@ -19,7 +19,6 @@ import "stury:sql"
 
 Table_Meta :: ddl_pkg.Table_Meta
 Xsd_Meta :: xsd_pkg.Schema_Meta
-Xml_Schema_Meta :: Xsd_Meta
 
 schema_destroy :: schema_pkg.destroy
 schema_error_destroy :: schema_pkg.error_destroy

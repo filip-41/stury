@@ -1247,3 +1247,83 @@ ops_yaml11_cross_format_and_edit_regressions :: proc(t: ^testing.T) {
 		testing.expect_value(t, ydoc.nodes[ok_n].kind, tape.Kind.True)
 	}
 }
+
+@(test)
+ops_check_schema_html_infer_mismatch_expansion_and_cross_edit :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. `engine.check_schema` forwards `xml_opts.infer` to HTML and refuses mismatched format options.
+	{
+		sc, serr := schema.compile_text(transmute([]u8)string(`{"type":"object","properties":{"html":{"type":"object","properties":{"body":{"type":"object","properties":{"p":{"type":"string"}},"required":["p"]}},"required":["body"]}},"required":["html"]}`), {reader = engine.schema_reader(.Json)})
+		testing.expect_value(t, serr.kind, schema.Error_Kind.None)
+		defer schema.destroy(sc)
+
+		html_src := transmute([]u8)string(`<!DOCTYPE html><html><body><p>42</p></body></html>`)
+		r_no_inf := engine.check_schema(html_src, html.Spec.Html, &sc.plan)
+		defer check.result_destroy(&r_no_inf)
+		testing.expect_value(t, r_no_inf.valid, true)
+
+		r_inf := engine.check_schema(html_src, html.Spec.Html, &sc.plan, xml_opts = {infer = true})
+		defer check.result_destroy(&r_inf)
+		testing.expect_value(t, r_inf.valid, false)
+
+		json_src := transmute([]u8)string(`{}`)
+		r_bad_dsv := engine.check_schema(json_src, json.Spec.Json, &sc.plan, dsv_opts = {infer = true})
+		defer check.result_destroy(&r_bad_dsv)
+		testing.expect(t, !r_bad_dsv.valid && r_bad_dsv.err.kind == .Bad_Option && r_bad_dsv.err.keyword == "format")
+
+		r_bad_yaml := engine.check_schema(json_src, json.Spec.Json, &sc.plan, yaml_opts = {dialect = .Failsafe})
+		defer check.result_destroy(&r_bad_yaml)
+		testing.expect(t, !r_bad_yaml.valid && r_bad_yaml.err.kind == .Bad_Option && r_bad_yaml.err.keyword == "format")
+
+		r_bad_xml := engine.check_schema(json_src, json.Spec.Json, &sc.plan, xml_opts = {infer = true})
+		defer check.result_destroy(&r_bad_xml)
+		testing.expect(t, !r_bad_xml.valid && r_bad_xml.err.kind == .Bad_Option && r_bad_xml.err.keyword == "format")
+
+		r_bad_sheet := engine.check_schema(json_src, json.Spec.Json, &sc.plan, sheet_opts = {sheet = "S1"})
+		defer check.result_destroy(&r_bad_sheet)
+		testing.expect(t, !r_bad_sheet.valid && r_bad_sheet.err.kind == .Bad_Option && r_bad_sheet.err.keyword == "format")
+	}
+
+	// 2. `check_stream` forwards `opts.budget.expansion` into `t_opts.budget.expansion` (tested via YAML alias expansion).
+	{
+		sc, serr := schema.compile_text(transmute([]u8)string(`{"type":"object"}`), {reader = engine.schema_reader(.Json)})
+		testing.expect_value(t, serr.kind, schema.Error_Kind.None)
+		defer schema.destroy(sc)
+
+		yaml_alias := transmute([]u8)string("a: &a [1, 2, 3, 4]\nb: [*a, *a, *a, *a]\nc: [*a, *a, *a, *a]\n")
+		r_ok := engine.check_schema(yaml_alias, yaml.Spec.Yaml_1_2, &sc.plan, {budget = {expansion = 1024}})
+		defer check.result_destroy(&r_ok)
+		testing.expect_value(t, r_ok.valid, true)
+
+		r_exc := engine.check_schema(yaml_alias, yaml.Spec.Yaml_1_2, &sc.plan, {budget = {expansion = 16}})
+		defer check.result_destroy(&r_exc)
+		testing.expect(t, !r_exc.valid && r_exc.err.kind == .Exceeded)
+	}
+
+	// 3. Cross-format `edit_commit_document` honors `own_src = true` and `budget`.
+	{
+		jdoc, jerr := engine.build(transmute([]u8)string(`{"a":1,"b":2}`), json.Spec.Json)
+		testing.expect_value(t, jerr, tape.Error(nil))
+		defer tape.destroy(&jdoc)
+
+		ov: edit.Overlay
+		testing.expect_value(t, edit.init(&ov, &jdoc), nil)
+		defer edit.destroy(&ov)
+		_, serr := edit.set_path(&ov, {tape.Name("c")}, edit.val_int(3))
+		testing.expect_value(t, serr, nil)
+
+		tdoc, tres, terr := engine.edit_commit_document(&ov, toml.Spec.Toml_1_0, {own_src = true})
+		testing.expect_value(t, terr, nil)
+		testing.expect(t, .Owns_Src in tdoc.flags)
+		testing.expect_value(t, len(tres.bytes), 0)
+		cn, cp := tape.member({&tdoc, nil}, tape.ROOT, "c")
+		testing.expect(t, cp == .Found && tdoc.nodes[cn].kind == .Number)
+		edit.destroy_commit_result(&tres)
+		tape.destroy(&tdoc)
+
+		_, _, berr := engine.edit_commit_document(&ov, toml.Spec.Toml_1_0, {budget = {nodes = 1}})
+		_, is_exc := berr.(tape.Exceeded)
+		testing.expectf(t, is_exc, "expected tape.Exceeded on tight budget, got %v", berr)
+	}
+}

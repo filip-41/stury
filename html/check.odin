@@ -11,36 +11,42 @@ import schema_check "stury:lib/schema/check"
 // As with `walk`, late attributes merged onto an already-open `<html>`/`<body>` by a second tag
 // are not retroactively spliced into earlier streamed tokens.
 @(require_results)
-check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Html, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
+check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Html, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator, xml_opts := tape.Xml_Options{}) -> schema_check.Result {
 	hook.probe_stack(READ_STACK)
+	if xml_opts.arrays != .Auto {
+		return {valid = false, err = {kind = .Bad_Option, keyword = "format"}}
+	}
 	switch spec {
 	case .Html:
-		return check_dispatch(src, plan, .Html, {}, opts, sink, allocator)
+		return check_dispatch(src, plan, .Html, {}, opts, xml_opts, sink, allocator)
 	case .Fragment:
-		return check_dispatch(src, plan, .Fragment, {}, opts, sink, allocator)
+		return check_dispatch(src, plan, .Fragment, {}, opts, xml_opts, sink, allocator)
 	}
 	return {valid = false, err = {kind = .Bad_Option, keyword = "spec"}}
 }
 
 // Streaming schema validation of an HTML5 fragment with explicit `fopts`.
 @(require_results)
-check_fragment :: proc(src: []u8, plan: ^schema_check.Plan, fopts := Fragment_Options{}, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
+check_fragment :: proc(src: []u8, plan: ^schema_check.Plan, fopts := Fragment_Options{}, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator, xml_opts := tape.Xml_Options{}) -> schema_check.Result {
 	hook.probe_stack(READ_STACK)
-	return check_dispatch(src, plan, .Fragment, fopts, opts, sink, allocator)
+	if xml_opts.arrays != .Auto {
+		return {valid = false, err = {kind = .Bad_Option, keyword = "format"}}
+	}
+	return check_dispatch(src, plan, .Fragment, fopts, opts, xml_opts, sink, allocator)
 }
 
 @(private = "file")
-check_dispatch :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, fopts: Fragment_Options, opts: schema_check.Options, sink: ^schema_check.Sink, allocator: runtime.Allocator) -> schema_check.Result {
+check_dispatch :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, fopts: Fragment_Options, opts: schema_check.Options, xml_opts: tape.Xml_Options, sink: ^schema_check.Sink, allocator: runtime.Allocator) -> schema_check.Result {
 	lax := opts.budget.steps != 0
 	if opts.dups == .Refuse {
-		return check_as(src, plan, S, fopts, true, true, opts, sink, allocator) if lax else check_as(src, plan, S, fopts, false, true, opts, sink, allocator)
+		return check_as(src, plan, S, fopts, true, true, opts, xml_opts, sink, allocator) if lax else check_as(src, plan, S, fopts, false, true, opts, xml_opts, sink, allocator)
 	}
-	return check_as(src, plan, S, fopts, true, false, opts, sink, allocator) if lax else check_as(src, plan, S, fopts, false, false, opts, sink, allocator)
+	return check_as(src, plan, S, fopts, true, false, opts, xml_opts, sink, allocator) if lax else check_as(src, plan, S, fopts, false, false, opts, xml_opts, sink, allocator)
 }
 
 @(private = "file")
-check_as :: #force_no_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, fopts: Fragment_Options, $LAX, $REFUSE: bool, opts: schema_check.Options, sink: ^schema_check.Sink, allocator: runtime.Allocator) -> schema_check.Result {
-	walk_opts := Options{dups = opts.dups, budget = opts.budget, scratch = opts.scratch}
+check_as :: #force_no_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, fopts: Fragment_Options, $LAX, $REFUSE: bool, opts: schema_check.Options, xml_opts: tape.Xml_Options, sink: ^schema_check.Sink, allocator: runtime.Allocator) -> schema_check.Result {
+	walk_opts := Options{dups = opts.dups, budget = opts.budget, scratch = opts.scratch, format = xml_opts if xml_opts != {} else nil}
 	TREE_SPEC :: Tree_Spec.Fragment when S == .Fragment else Tree_Spec.Document
 	when S == .Fragment {
 		if fopts.context_name != "" || fopts.context_namespace != .Html || fopts.scripting {

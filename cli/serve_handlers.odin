@@ -315,6 +315,14 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 					dups = dv
 				}
 			}
+			if (sfmt == .Ddl || sfmt == .Xsd || sfmt == .Dtd) && (oseen & ((1 << 1) | (1 << 3))) != 0 {
+				serve_write_error(w, id_raw, "INVALID_REQUEST", `"opts.draft" and "opts.dups" only apply to JSON/YAML schemas`, alloc = alloc)
+				return
+			}
+			if sfmt == .Dtd && (oseen & (1 << 2)) != 0 {
+				serve_write_error(w, id_raw, "INVALID_REQUEST", `"opts.format_assert" does not apply to DTD schemas`, alloc = alloc)
+				return
+			}
 		}
 
 		src_str, sec, sem := extract_schema_source_str(doc, source_node, sfmt, "source", alloc)
@@ -359,7 +367,6 @@ Serve_Query_Emit :: struct {
 	stream:        bool,
 	to_is_json:    bool,
 	to_spec:       engine.Spec,
-	to_render:     Output_Render,
 	to_framing:    engine.Framing,
 	budget:        tape.Budget,
 	balloc:        runtime.Allocator,

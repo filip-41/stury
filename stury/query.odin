@@ -59,6 +59,7 @@ Jsonpath_Eval_Options :: struct {
 	read:       tape.Options,
 	budget:     tape.Budget,
 	framing:    engine.Framing,
+	cancel:     ^u32,
 }
 
 Jsonpath_Eval_Result :: struct {
@@ -299,6 +300,10 @@ jsonpath_eval :: proc(
 		res.err = .Bad_Option
 		return res
 	}
+	if opts.cancel != nil && intrinsics.atomic_load_explicit(opts.cancel, .Relaxed) != 0 {
+		res.err = .Stopped
+		return res
+	}
 
 	merged_budget := merge_budget(opts.read.budget, opts.budget)
 	eff_src, _, owned_src, derr := engine.maybe_decompress(src, spec, {max_output = merged_budget.memory}, allocator)
@@ -318,6 +323,7 @@ jsonpath_eval :: proc(
 	session_init_jsonpath(&s, prog, {
 		budget     = merged_budget,
 		want_paths = opts.want_paths,
+		cancel     = opts.cancel,
 		hooks      = hooks,
 	}, allocator)
 	defer session_destroy(&s)

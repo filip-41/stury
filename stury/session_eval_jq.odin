@@ -1,5 +1,6 @@
 package stury
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:sync"
 import "stury:engine"
@@ -371,8 +372,13 @@ session_eval_jp_value :: proc(cur_w: ^Query_Worker, inp: query.Value, meta: engi
 		case .Stopped: ret = .Stopped
 		case .Tainted: ret = .Tainted
 		case .Exceeded:
-			cur_w.err_query_kind = .Exceeded
-			ret = .Failed
+			if s != nil && s.cancel != nil && intrinsics.atomic_load_explicit(s.cancel, .Relaxed) != 0 {
+				cur_w.cancelled = true
+				ret = .Stopped
+			} else {
+				cur_w.err_query_kind = .Exceeded
+				ret = .Failed
+			}
 		case .Failed:
 			e := query.take_error(&cur_w.h)
 			defer query.destroy_error(&cur_w.h, &e)

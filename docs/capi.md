@@ -91,7 +91,7 @@ typedef struct stury_budget {
 } stury_budget_t;
 ```
 
-Sentinels: `STURY_NO_BYTE` (`UINT64_MAX`), `STURY_ROOT` (`0`), `STURY_NO_NODE` (`UINT32_MAX`).
+Sentinel: `STURY_NO_BYTE` (`UINT64_MAX`).
 
 ## Format IDs, capabilities, and facts
 

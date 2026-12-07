@@ -46,16 +46,14 @@ extern "C" {
 #define STURY_VERSION_PATCH  0
 #define STURY_VERSION_STRING "0.3.0"
 
-/* Sentinel values. */
+/* Sentinel value. */
 #define STURY_NO_BYTE UINT64_MAX
-#define STURY_ROOT    ((uint32_t)0)
-#define STURY_NO_NODE UINT32_MAX
 
 /* Opaque handles. */
 typedef struct stury_arena    stury_arena_t;    /* Caller-owned dynamic arena */
 typedef struct stury_doc      stury_doc_t;      /* Parsed document (freed by stury_doc_free) */
 typedef struct stury_overlay  stury_overlay_t;  /* Sparse format-preserving edit overlay */
-typedef struct stury_schema   stury_schema_t;   /* Compiled JSON Schema 2020-12 plan */
+typedef struct stury_schema   stury_schema_t;   /* Compiled JSON Schema plan (Drafts 4-2020-12, default 2020-12) */
 typedef struct stury_jq       stury_jq_t;       /* Compiled jq program */
 typedef struct stury_jsonpath stury_jsonpath_t; /* Compiled RFC 9535 JSONPath program */
 typedef struct stury_sql      stury_sql_t;      /* Compiled stateless SQL program */
@@ -260,7 +258,7 @@ stury_err_t stury_convert(
 );
 
 /* -------------------------------------------------------------------------
- * JSON Schema 2020-12 compile and multi-format streaming validation
+ * JSON Schema (Drafts 4-2020-12) compile and multi-format streaming validation
  * ------------------------------------------------------------------------- */
 
 /* `a` is optional (used only for formatted error messages). */

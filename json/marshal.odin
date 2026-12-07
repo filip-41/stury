@@ -33,7 +33,7 @@ marshal_to :: proc(sink: io.Writer, value: ^$T, opts := Write_Options{}, plan: ^
 
 @(private = "file")
 marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, opts: Write_Options, plan: ^Plan, allocator: runtime.Allocator) -> (text: []u8, err: Write_Error) {
-	if err = check_write_opts(opts); err != nil {
+	if err = check_marshal_opts(opts); err != nil {
 		return nil, err
 	}
 	fj: Fast_Json
@@ -45,6 +45,16 @@ marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, opts: Write_Optio
 @(private)
 check_write_opts :: #force_inline proc "contextless" (opts: Write_Options) -> Write_Error {
 	return write.check_options(0, 0, opts, {.Indent, .Sort_Keys, .Ascii, .Framing, .Node})
+}
+
+@(private)
+check_marshal_opts :: #force_inline proc "contextless" (opts: Write_Options) -> Write_Error {
+	return write.check_options(0, 0, opts, {.Indent, .Sort_Keys, .Ascii, .Framing})
+}
+
+@(private)
+check_token_writer_opts :: #force_inline proc "contextless" (opts: Write_Options) -> Write_Error {
+	return write.check_options(0, 0, opts, {.Indent, .Ascii, .Framing})
 }
 
 // Bytes reserved ahead of the cursor for inline leaf values (numbers, short strings, booleans, null, RFC 3339).

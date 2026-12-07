@@ -752,3 +752,22 @@ marshal_scratch_allocator_and_sorted_edges :: proc(t: ^testing.T) {
 	sw_scratch := testkit.sweep_failures(sweep_big, &b_scratch)
 	testing.expectf(t, sw_scratch.bad == 0 && sw_scratch.refused >= 1, "big sorted scratch sweep: %v", sw_scratch)
 }
+
+@(test)
+marshal_and_token_writer_reject_unsupported_write_opts :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	v := 42
+	_, merr := json.marshal(&v, {node = 1})
+	testing.expect_value(t, merr, json.Write_Error(json.Bad_Option{"node"}))
+
+	sink: bytes.Buffer
+	bytes.buffer_init_allocator(&sink, 0, 16)
+	defer bytes.buffer_destroy(&sink)
+	mterr := json.marshal_to(bytes.buffer_to_stream(&sink), &v, {node = 1})
+	testing.expect_value(t, mterr, json.Write_Error(json.Bad_Option{"node"}))
+
+	tw: json.Writer
+	testing.expect_value(t, json.writer_start(&tw, {node = 1}), json.Write_Error(json.Bad_Option{"node"}))
+	testing.expect_value(t, json.writer_start(&tw, {sort_keys = true}), json.Write_Error(json.Bad_Option{"options"}))
+}

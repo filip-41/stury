@@ -216,6 +216,10 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		delete(var_raws)
 	}
 	if has_vars {
+		if lang_str != "jq" {
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `"vars" is only supported for lang "jq"`, alloc = alloc)
+			return
+		}
 		vch, _, vcerr := tape.children(r, vars_node, alloc, .All)
 		if vcerr != nil {
 			serve_write_error(w, id_raw, "INVALID_REQUEST", `failed to read "vars"`, alloc = alloc)
@@ -225,10 +229,6 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		for {
 			vck, vcv, vp := tape.next_child(r, &vch, .All)
 			if vp != .Found { break }
-			if lang_str != "jq" {
-				serve_write_error(w, id_raw, "INVALID_REQUEST", `"vars" is only supported for lang "jq"`, alloc = alloc)
-				return
-			}
 			vn, vnok := decode_node_str(doc, vck, alloc)
 			if !vnok || !is_jq_ident(vn) {
 				delete(vn, alloc)
@@ -296,7 +296,6 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		stream     = stream,
 		to_is_json = to_is_json,
 		to_spec    = to_spec,
-		to_render  = to_render,
 		to_framing = to_framing,
 		budget     = eff_budget,
 		balloc     = balloc,

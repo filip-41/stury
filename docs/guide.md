@@ -411,7 +411,7 @@ r3 := stury.check_schema(cbor_bytes, cbor.Spec.Cbor, sc)
 defer stury.destroy_check_result(&r3)
 ```
 
-For SQL DDL schemas, use `stury.schema_compile_ddl(ddl_bytes)`. For W3C XSD 1.0/1.1 subset and DTD schemas (including XML documents with internal `<!DOCTYPE [...]>` subsets), use `stury.schema_compile_xsd(xsd_bytes_or_doc)` and `stury.schema_compile_dtd(dtd_bytes)` (with optional `stury.Xsd_Meta` / `stury.Xml_Schema_Meta`).
+For SQL DDL schemas, use `stury.schema_compile_ddl(ddl_bytes)`. For W3C XSD 1.0/1.1 subset and DTD schemas (including XML documents with internal `<!DOCTYPE [...]>` subsets), use `stury.schema_compile_xsd(xsd_bytes_or_doc)` and `stury.schema_compile_dtd(dtd_bytes)` (with optional `stury.Xsd_Meta`).
 
 Streaming `stury.check_schema(xml_bytes, xml.Spec.Xml, sc)` validates XML attributes (including typed attributes), XSD `xs:sequence` and DTD child-element order, XSD scalar types, repeated elements, and prefixed `targetNamespace` elements directly without extra flags, and accepts optional `xml_opts = {infer = true}`. Unsupported XSD constructs (`xs:assert`/`xs:assertion`, `xs:unique`/`xs:key`/`xs:keyref`, `xs:alternative`, `xs:openContent`, `substitutionGroup`, external `xs:include`/`xs:import`) fail closed with `.Unsupported`.
 

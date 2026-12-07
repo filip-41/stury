@@ -318,18 +318,44 @@ format_to :: proc(sink: io.Writer, src: []u8, from, to: Spec, read := tape.Optio
 
 @(require_results)
 check_schema :: proc(src: []u8, spec: Spec, plan: ^schema_check.Plan, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator, dsv_opts := tape.Dsv_Options{}, yaml_opts := tape.Yaml_Options{}, xml_opts := tape.Xml_Options{}, sheet_opts := tape.Sheet_Options{}) -> schema_check.Result {
+	has_dsv := dsv_opts != {}
+	has_yaml := yaml_opts != {}
+	has_xml := xml_opts != {}
+	has_sheet := sheet_opts != {}
 	switch s in spec {
-	case json.Spec:    return json.check(src, plan, s, opts, sink, allocator)
-	case toml.Spec:    return toml.check(src, plan, s, opts, sink, allocator)
-	case xml.Spec:     return xml.check(src, plan, s, opts, sink, allocator, xml_opts)
-	case dsv.Spec:     return dsv.check(src, plan, s, opts, sink, allocator, dsv_opts)
-	case cbor.Spec:    return cbor.check(src, plan, s, opts, sink, allocator)
-	case yaml.Spec:    return yaml.check(src, plan, s, opts, sink, allocator, yaml_opts)
-	case html.Spec:    return html.check(src, plan, s, opts, sink, allocator)
-	case msgpack.Spec: return msgpack.check(src, plan, s, opts, sink, allocator)
-	case arrow.Spec:   return arrow.check(src, plan, s, opts, sink, allocator)
-	case parquet.Spec: return parquet.check(src, plan, s, opts, sink, allocator)
-	case sheet.Spec:   return sheet.check(src, plan, s, opts, sink, allocator, sheet_opts)
+	case json.Spec:
+		if has_dsv || has_yaml || has_xml || has_sheet { return {valid = false, err = {kind = .Bad_Option, keyword = "format"}} }
+		return json.check(src, plan, s, opts, sink, allocator)
+	case toml.Spec:
+		if has_dsv || has_yaml || has_xml || has_sheet { return {valid = false, err = {kind = .Bad_Option, keyword = "format"}} }
+		return toml.check(src, plan, s, opts, sink, allocator)
+	case xml.Spec:
+		if has_dsv || has_yaml || has_sheet { return {valid = false, err = {kind = .Bad_Option, keyword = "format"}} }
+		return xml.check(src, plan, s, opts, sink, allocator, xml_opts)
+	case dsv.Spec:
+		if has_yaml || has_xml || has_sheet { return {valid = false, err = {kind = .Bad_Option, keyword = "format"}} }
+		return dsv.check(src, plan, s, opts, sink, allocator, dsv_opts)
+	case cbor.Spec:
+		if has_dsv || has_yaml || has_xml || has_sheet { return {valid = false, err = {kind = .Bad_Option, keyword = "format"}} }
+		return cbor.check(src, plan, s, opts, sink, allocator)
+	case yaml.Spec:
+		if has_dsv || has_xml || has_sheet { return {valid = false, err = {kind = .Bad_Option, keyword = "format"}} }
+		return yaml.check(src, plan, s, opts, sink, allocator, yaml_opts)
+	case html.Spec:
+		if has_dsv || has_yaml || has_sheet { return {valid = false, err = {kind = .Bad_Option, keyword = "format"}} }
+		return html.check(src, plan, s, opts, sink, allocator, xml_opts)
+	case msgpack.Spec:
+		if has_dsv || has_yaml || has_xml || has_sheet { return {valid = false, err = {kind = .Bad_Option, keyword = "format"}} }
+		return msgpack.check(src, plan, s, opts, sink, allocator)
+	case arrow.Spec:
+		if has_dsv || has_yaml || has_xml || has_sheet { return {valid = false, err = {kind = .Bad_Option, keyword = "format"}} }
+		return arrow.check(src, plan, s, opts, sink, allocator)
+	case parquet.Spec:
+		if has_dsv || has_yaml || has_xml || has_sheet { return {valid = false, err = {kind = .Bad_Option, keyword = "format"}} }
+		return parquet.check(src, plan, s, opts, sink, allocator)
+	case sheet.Spec:
+		if has_dsv || has_yaml || has_xml { return {valid = false, err = {kind = .Bad_Option, keyword = "format"}} }
+		return sheet.check(src, plan, s, opts, sink, allocator, sheet_opts)
 	case nil:
 	}
 	return {valid = false, err = {kind = .Bad_Option, keyword = "spec"}}
@@ -492,7 +518,7 @@ commit_cross_format :: proc(ov: ^edit.Overlay, base_spec: Spec, has_base: bool, 
 			has_mat = true
 			src_doc = &mat_doc
 		} else {
-			base_opts := edit.Options{target = ov.base.format, reflow = true}
+			base_opts := edit.Options{budget = eff_opts.budget, target = ov.base.format, reflow = true}
 			base_doc, base_res = commit_same_family_document(ov, base_spec, base_opts, allocator, yaml_opts) or_return
 			has_base_doc = true
 			base_dropped = base_res.dropped
@@ -545,7 +571,7 @@ edit_commit_document :: proc(ov: ^edit.Overlay, target: Spec = nil, opts := edit
 		return commit_same_family_document(ov, resolved, eff_opts, allocator, yaml_opts)
 	}
 	res = commit_cross_format(ov, base_spec, has_base, resolved, eff_opts, allocator, yaml_opts) or_return
-	bopts := tape.Options{}
+	bopts := tape.Options{budget = eff_opts.budget}
 	if _, is_yaml := resolved.(yaml.Spec); is_yaml {
 		bopts.format = yaml_opts
 	}
@@ -553,6 +579,15 @@ edit_commit_document :: proc(ov: ^edit.Overlay, target: Spec = nil, opts := edit
 	if berr != nil {
 		edit.destroy_commit_result(&res)
 		return {}, {}, edit.convert_tape_error(berr)
+	}
+	if eff_opts.own_src {
+		if raw_data(d.src) == raw_data(res.bytes) && len(res.bytes) > 0 {
+			d.flags += {.Owns_Src}
+			res.bytes = nil
+		} else {
+			delete(res.bytes, res.allocator)
+			res.bytes = nil
+		}
 	}
 	return d, res, nil
 }

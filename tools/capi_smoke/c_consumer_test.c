@@ -124,8 +124,6 @@ static void test_abi_layout(void) {
     CHECK_EQ_U64(STURY_FACT_ABSENT,           1u << 16);
 
     CHECK_EQ_U64(STURY_NO_BYTE, UINT64_MAX);
-    CHECK_EQ_U64(STURY_ROOT, 0);
-    CHECK_EQ_U64(STURY_NO_NODE, UINT32_MAX);
 }
 
 /* -------------------------------------------------------------------------

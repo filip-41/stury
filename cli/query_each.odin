@@ -31,6 +31,7 @@ run_null_input :: proc(
 	runner: ^tape.Runner,
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
+	xml_sc_cache: ^Schema_Cache = nil,
 ) -> (ee: engine.Exec_Error, code: int, open_err: bool, pin_failed: bool) {
 	if !ensure_tab_writer(o, cfg, worker, osink, alloc) { return .Write_Error, EXIT_RUNTIME, false, false }
 	wex := cw_extra(worker)
@@ -39,7 +40,7 @@ run_null_input :: proc(
 		slurp_inputs = o.slurp, quiet_parse_err = true,
 		stream_prog = sh.stream_prog, stream_heap = &worker.h, runner = runner,
 		osink = osink, qw = qw,
-		xml_schema_desc = sh.xml_schema_desc, stderr_w = stderr_w, alloc = sh.locked_alloc,
+		xml_schema_desc = sh.xml_schema_desc, xml_sc_cache = xml_sc_cache, stderr_w = stderr_w, alloc = sh.locked_alloc,
 	}
 	defer { hook_ctx_close(&wex.hook_ctx); wex.hook_ctx.paths = nil; wex.hook_ctx.qw = nil }
 	if o.explain || o.plan_out != "" || o.plan_file != "" {
@@ -94,6 +95,7 @@ run_jq_each_one_file :: proc(
 	single_total_paths: bool,
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
+	xml_sc_cache: ^Schema_Cache = nil,
 ) -> (fcode: int, file_open_err, halted, pin_failed: bool) {
 	single_path := [1]string{p}
 	if show_labels && o.join {
@@ -116,7 +118,7 @@ run_jq_each_one_file :: proc(
 
 	fcode = EXIT_OK
 	if o.null_input {
-		ee, ncode, oerr, pfail := run_null_input(o, cfg, plan, sh, worker, osink, emit, qw, pin, single_path[:], stdin_override, runner, stderr_w, alloc)
+		ee, ncode, oerr, pfail := run_null_input(o, cfg, plan, sh, worker, osink, emit, qw, pin, single_path[:], stdin_override, runner, stderr_w, alloc, xml_sc_cache)
 		if pfail {
 			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
 			return ncode, false, false, true
@@ -128,14 +130,14 @@ run_jq_each_one_file :: proc(
 			return fcode, file_open_err, true, false
 		}
 	} else if !o.slurp && (.Inputs in sh.serial_flags) {
-		fcode = run_jq_inputs_loop(o, cfg, plan, sh, worker, osink, emit, qw, pin, single_path[:], stdin_override, runner, stderr_w, alloc)
+		fcode = run_jq_inputs_loop(o, cfg, plan, sh, worker, osink, emit, qw, pin, single_path[:], stdin_override, runner, stderr_w, alloc, xml_sc_cache)
 		if sh.merge.has_err && sh.merge.err_kind == .Halted {
 			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = (fcode == EXIT_OK))
 			return fcode, false, true, false
 		}
 		if fcode == EXIT_USAGE { file_open_err = true }
 	} else if o.raw_input || o.slurp || o.stream {
-		fcode = run_jq_special(o, cfg, plan, sh, worker, osink, emit, qw, pin, single_path[:], stdin_override, runner, stderr_w, alloc)
+		fcode = run_jq_special(o, cfg, plan, sh, worker, osink, emit, qw, pin, single_path[:], stdin_override, runner, stderr_w, alloc, xml_sc_cache)
 		if sh.merge.has_err && sh.merge.err_kind == .Halted {
 			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = (fcode == EXIT_OK))
 			return fcode, false, true, false
@@ -146,31 +148,63 @@ run_jq_each_one_file :: proc(
 			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
 			return EXIT_OK, true, false, false
 		}
+		has_cfg_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
+		fp: File_Policy
+		wex := cw_extra(worker)
+		wex.each_file_o = o^
+		if has_cfg_rules {
+			fp = resolve_file_policy(o, p, alloc)
+			wex.each_file_o = options_with_policy(o, &fp)
+		}
+		defer {
+			wex.each_file_o = {}
+			file_policy_destroy(&fp)
+		}
+		file_o := &wex.each_file_o
 		disp := "<stdin>" if p == "-" else p
-		sp, fr := detect_file_spec(o, p, alloc)
+		sp, fr := detect_file_spec(file_o, p, alloc)
 		fe, _ := engine.entry_of_spec(sp)
-		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(fe))
+		if !check_xml_arrays_schema_binding(file_o, sp, p, stderr_w) {
+			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
+			return EXIT_USAGE, true, false, false
+		}
+		saved_xml_desc := sh.xml_schema_desc
+		defer sh.xml_schema_desc = saved_xml_desc
+		sh.xml_schema_desc = nil
+		if file_o.xml_arrays == .Schema && file_o.schema_file != "" {
+			if !has_cfg_rules && file_o.schema_file == o.schema_file && saved_xml_desc != nil {
+				sh.xml_schema_desc = saved_xml_desc
+			} else if .Xml_Arrays in fe.caps && xml_sc_cache != nil {
+				fsc, fsc_ok := schema_cache_get(xml_sc_cache, file_o, file_o.schema_file, stderr_w, stdin_override)
+				if !fsc_ok {
+					_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
+					return EXIT_USAGE, true, false, false
+				}
+				sh.xml_schema_desc = fsc.description
+			}
+		}
+		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(fe))
 		if !rok {
 			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
 			return EXIT_RUNTIME if v.data_err else EXIT_OK, !v.data_err, false, false
 		}
 		b := v.data
 		size_hint := i64(len(b)) if single_total_paths else i64(0)
-		cur_runner := ensure_lazy_pool(base_runner, lazy_pool, has_lazy_pool, o, size_hint) if (runner == nil && parallel_allowed && lazy_pool != nil && len(b) >= parallel_min_bytes) else runner
+		cur_runner := ensure_lazy_pool(base_runner, lazy_pool, has_lazy_pool, file_o, size_hint) if (runner == nil && parallel_allowed && lazy_pool != nil && len(b) >= parallel_min_bytes) else runner
 		bad_ctx: Quarantine_Bad_Ctx
-		res, pcode := exec_query_on_bytes(o, cfg, plan, sh, worker, osink, emit, qw, cur_runner, b, disp, sp, fr, 0, 1, &bad_ctx, pin, stderr_w, alloc)
+		res, pcode := exec_query_on_bytes(file_o, cfg, plan, sh, worker, osink, emit, qw, cur_runner, b, disp, sp, fr, 0, 1, &bad_ctx, pin, stderr_w, alloc)
 		if pcode != EXIT_OK {
 			input_view_release(&v)
 			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
 			return pcode, false, false, true
 		}
-		fcode = handle_shared_result(o, sh, res, disp, b, sp, stderr_w, alloc)
+		fcode = handle_shared_result(file_o, sh, res, disp, b, sp, stderr_w, alloc)
 		input_view_release(&v)
 		if res.err == .Halted {
 			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = (fcode == EXIT_OK))
 			return fcode, false, true, false
 		}
-		if res.bad_records > 0 && o.skip_bad {
+		if res.bad_records > 0 && file_o.skip_bad {
 			if stderr_w.procedure != nil {
 				fmt.wprintf(stderr_w, "stury: %s: %d bad record%s skipped\n", disp, res.bad_records, "" if res.bad_records == 1 else "s")
 			}
@@ -341,11 +375,14 @@ run_jq_each_files :: proc(
 	parallel_min_bytes: int,
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
+	xml_sc_cache: ^Schema_Cache = nil,
 ) -> int {
 	show_labels := !o.no_filename && (len(paths) > 1 || o.walked)
+	has_cfg_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
 	to_e, has_to_e := engine.entry_of_spec(cfg.to_spec)
 	is_yaml_out := has_to_e && to_e.family == .Yaml
 	can_par_each := jq_plan != nil && len(paths) >= 2 && o.threads != 1 &&
+		!has_cfg_rules && !(o.xml_arrays == .Schema && o.schema_file == "") &&
 		!cfg.one_doc && !is_yaml_out &&
 		!o.unbuffered && !o.explain && o.plan_out == "" && o.plan_file == "" &&
 		o.budget.memory == 0 && o.budget.steps == 0 &&
@@ -368,7 +405,7 @@ run_jq_each_files :: proc(
 		fcode, file_open_err, halted, pin_failed := run_jq_each_one_file(
 			o, cfg, plan, sh, worker, osink, emit, qw, pin,
 			p, show_labels, stdin_override, runner, base_runner, lazy_pool, has_lazy_pool,
-			parallel_allowed, parallel_min_bytes, len(paths) == 1, stderr_w, alloc,
+			parallel_allowed, parallel_min_bytes, len(paths) == 1, stderr_w, alloc, xml_sc_cache,
 		)
 		if pin_failed {
 			return EXIT_USAGE if has_open_err else fcode

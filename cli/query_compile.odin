@@ -232,6 +232,7 @@ compile_sql_cmd :: proc(
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 	default_src := "SELECT * FROM _",
+	ci_rep: ^CI_Report = nil,
 ) -> (prog: ^stury.Sql_Program, ok: bool, code: int) {
 	sql_src, sql_raw, sql_disp, sql_owned, lok := load_program_source(src_opt, o.from_file, default_src, "<sql>", stderr_w, alloc)
 	if !lok { return nil, false, EXIT_USAGE }
@@ -254,7 +255,19 @@ compile_sql_cmd :: proc(
 	prog, cerr = stury.sql_compile(sql_src, {max_depth = int(o.budget.depth), aux_names = aux_names, visible_vars = vis_vars}, alloc)
 	defer stury.sql_destroy_compile_error(&cerr)
 	if cerr.kind != .None {
-		print_located_error(stderr_w, "stury: sql error", sql_disp, transmute([]u8)sql_src, u64(max(cerr.offset, 0)), cerr.message)
+		if ci_rep != nil {
+			_ = ci_report_push(ci_rep, {
+				code       = "filter.compile",
+				rule_name  = "Filter compile error",
+				level      = .Error,
+				file       = sql_disp,
+				detail_key = cerr.message,
+				message    = cerr.message,
+				exit_code  = EXIT_COMPILE,
+			})
+		} else {
+			print_located_error(stderr_w, "stury: sql error", sql_disp, transmute([]u8)sql_src, u64(max(cerr.offset, 0)), cerr.message)
+		}
 		stury.sql_destroy(prog)
 		return nil, false, EXIT_COMPILE
 	}

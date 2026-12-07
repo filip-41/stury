@@ -51,6 +51,7 @@ Quarantine_Bad_Ctx :: struct {
 @(private)
 Cli_Worker_Extra :: struct {
 	hook_ctx:        Hook_Ctx,
+	each_file_o:     Options,
 	render_scratch:  Render_Scratch,
 	where_sb:        strings.Builder,
 	tw:              ^engine.Dsv_Writer,
@@ -150,6 +151,11 @@ Hook_Ctx :: struct {
 	stream_idx:         int,
 	runner:             ^tape.Runner,
 	xml_schema_desc:    ^engine.Schema_Description,
+	xml_sc_cache:       ^Schema_Cache,
+	cur_o:              Options,
+	cur_fp:             File_Policy,
+	has_cur_fp:         bool,
+	cur_xml_desc:       ^engine.Schema_Description,
 	stderr_w:           io.Writer,
 	alloc:              runtime.Allocator,
 }

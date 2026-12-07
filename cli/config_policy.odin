@@ -222,6 +222,18 @@ append_unique_str :: proc(list: ^[dynamic]string, val: string) {
 }
 
 @(private)
+check_xml_arrays_schema_binding :: proc(o: ^Options, sp: engine.Spec, path: string, stderr_w: io.Writer) -> bool {
+	if o.xml_arrays != .Schema || o.schema_file != "" { return true }
+	if e, ok := engine.entry_of_spec(sp); ok && .Xml_Arrays in e.caps {
+		if stderr_w.procedure != nil {
+			fmt.wprintf(stderr_w, "stury: %s: xml_arrays=schema requires a schema binding\n", path)
+		}
+		return false
+	}
+	return true
+}
+
+@(private)
 resolve_file_policy :: proc(
 	o: ^Options,
 	path: string,

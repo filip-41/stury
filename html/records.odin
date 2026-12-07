@@ -19,6 +19,10 @@ Records :: struct {
 
 records_open :: proc(src: []u8, framing := tape.Framing.Concatenated, spec := Spec.Html, opts := Options{}, path: []tape.Step = nil) -> (r: Records) {
 	r.spec, r.allocator = spec, context.allocator
+	if html_arrays_refused(opts) {
+		r.err = tape.Bad_Option{"format"}
+		return
+	}
 	_ = ops_build.records_init_common(&r.records, src, framing, u8(spec), u8(max(Spec)), as(spec), opts, path, {.Concatenated, .Members}, {.Concatenated}, records_close)
 	return
 }

@@ -145,11 +145,34 @@ infer_one_desc :: proc(o: ^Options, path: string, stdin_override: Maybe([]u8), r
 
 @(private = "file")
 infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, path: string, stdin_override: Maybe([]u8), runner: ^tape.Runner, stderr_w: io.Writer, alloc: runtime.Allocator, xml_desc: ^engine.Schema_Description = nil) -> int {
+	has_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
+	fp: File_Policy
+	file_o := o^
+	if has_rules {
+		fp = resolve_file_policy(o, path, alloc)
+		file_o = options_with_policy(o, &fp)
+	}
+	defer file_policy_destroy(&fp)
+
 	display := "<stdin>" if path == "-" else path
-	sp, fr := detect_file_spec(o, path)
-	ro := read_opts_of(o, sp, runner)
+	sp, fr := detect_file_spec(&file_o, path, alloc)
+	ro := read_opts_of(&file_o, sp, runner)
 	se, ok_e := engine.entry_of_spec(sp)
-	v, rok := read_input_view(path, stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(se))
+
+	eff_xml_desc := xml_desc
+	local_xml_sc: ^schema.Compiled
+	defer if local_xml_sc != nil { schema.destroy(local_xml_sc) }
+	if eff_xml_desc == nil && ok_e && .Xml_Arrays in se.caps && file_o.xml_arrays == .Schema {
+		if !check_xml_arrays_schema_binding(&file_o, sp, path, stderr_w) {
+			return EXIT_USAGE
+		}
+		sc, _, sc_ok := compile_schema_file(&file_o, file_o.schema_file, stderr_w, alloc, stdin_override)
+		if !sc_ok { return EXIT_USAGE }
+		local_xml_sc = sc
+		eff_xml_desc = sc.description
+	}
+
+	v, rok := read_input_view(path, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(se))
 	if !rok { return EXIT_RUNTIME if v.data_err else EXIT_USAGE }
 	defer input_view_release(&v)
 	src := v.data
@@ -174,8 +197,8 @@ infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, path: string, stdin_
 	doc, berr := engine.build(src, sp, ro, alloc)
 	if berr != nil { _ = print_tape_error(stderr_w, display, berr, src, sp); return EXIT_RUNTIME }
 	defer tape.destroy_document(&doc)
-	if ok_e && .Xml_Arrays in se.caps && o.xml_arrays == .Schema && xml_desc != nil {
-		if nerr := engine.apply_xml_arrays(&doc, .Schema, xml_desc, alloc); nerr != nil {
+	if ok_e && .Xml_Arrays in se.caps && file_o.xml_arrays == .Schema && eff_xml_desc != nil {
+		if nerr := engine.apply_xml_arrays(&doc, .Schema, eff_xml_desc, alloc); nerr != nil {
 			_ = print_tape_error(stderr_w, display, nerr, src, sp)
 			return EXIT_RUNTIME
 		}

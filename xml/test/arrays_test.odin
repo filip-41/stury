@@ -566,4 +566,13 @@ xml_arrays_budget_enforcement_and_unsupported_reads :: proc(t: ^testing.T) {
 		defer tape.destroy_records(&recs)
 		testing.expect_value(t, recs.err, tape.Error(tape.Bad_Option{"format"}))
 	}
+	// `validate` accepts `.Always` and rejects `.Schema`; `walk` rejects any `arrays != .Auto`.
+	{
+		testing.expect_value(t, xml.validate(src, .Xml, {format = xml.Xml_Options{arrays = .Always}}), tape.Error(nil))
+		testing.expect_value(t, xml.validate(src, .Xml, {format = xml.Xml_Options{arrays = .Schema}}), tape.Error(tape.Bad_Option{"format"}))
+		_, _, werr1 := tokens_of(string(src), {format = xml.Xml_Options{arrays = .Always}})
+		testing.expect_value(t, werr1, tape.Error(tape.Bad_Option{"format"}))
+		_, _, werr2 := tokens_of(string(src), {format = xml.Xml_Options{arrays = .Schema}})
+		testing.expect_value(t, werr2, tape.Error(tape.Bad_Option{"format"}))
+	}
 }

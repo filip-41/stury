@@ -104,10 +104,15 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 		sc: ^schema.Compiled
 		cli_schema := .Schema in o.cli_set
 		need_xml_schema := false
-		if !cli_schema && file_o.schema_file != "" && file_o.xml_arrays == .Schema {
+		if file_o.xml_arrays == .Schema {
 			fsp, _ := detect_file_spec(&file_o, p, alloc)
-			if fe, fok := engine.entry_of_spec(fsp); fok && .Xml_Arrays in fe.caps {
-				need_xml_schema = true
+			if !check_xml_arrays_schema_binding(&file_o, fsp, p, stderr_w) {
+				return EXIT_USAGE
+			}
+			if !cli_schema && file_o.schema_file != "" {
+				if fe, fok := engine.entry_of_spec(fsp); fok && .Xml_Arrays in fe.caps {
+					need_xml_schema = true
+				}
 			}
 		}
 		if file_o.schema_file != "" && (cli_schema || need_xml_schema) {
@@ -298,10 +303,17 @@ fmt_files_parallel :: proc(
 				s.sc = nil
 			}
 			need_xml_schema := false
-			if !cli_schema && s.file_o.schema_file != "" && s.file_o.xml_arrays == .Schema {
+			if s.file_o.xml_arrays == .Schema {
 				fsp, _ := detect_file_spec(&s.file_o, p, alloc)
-				if fe, fok := engine.entry_of_spec(fsp); fok && .Xml_Arrays in fe.caps {
-					need_xml_schema = true
+				if !check_xml_arrays_schema_binding(&s.file_o, fsp, p, usage_w) {
+					run_n = k
+					usage_failed = true
+					break
+				}
+				if !cli_schema && s.file_o.schema_file != "" {
+					if fe, fok := engine.entry_of_spec(fsp); fok && .Xml_Arrays in fe.caps {
+						need_xml_schema = true
+					}
 				}
 			}
 			if s.file_o.schema_file != "" && (cli_schema || need_xml_schema) && s.sc == nil {

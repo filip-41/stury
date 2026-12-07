@@ -82,6 +82,7 @@ Config_Schema_Draft :: enum u8 {
 Config_Filter_Lang :: enum u8 {
 	Jq,
 	Jsonpath,
+	Sql,
 }
 
 @(private)

@@ -167,7 +167,7 @@ check_config_filter_file :: proc(
 	schema_path := o.schema_file if .Schema in o.cli_set else fl.schema_path
 	schema_disp := o.schema_file if .Schema in o.cli_set else fl.schema_raw
 	if o.explain && stderr_w.procedure != nil {
-		lang_s := "jsonpath" if fl.lang == .Jsonpath else "jq"
+		lang_s := "sql" if fl.lang == .Sql else ("jsonpath" if fl.lang == .Jsonpath else "jq")
 		fmt.wprintf(stderr_w, "%s: filter lang=%s, schema=%s (filter #%d)\n", hit.path, lang_s, schema_disp, hit.filter_idx + 1)
 	}
 	fo.schema_file = schema_path
@@ -175,6 +175,7 @@ check_config_filter_file :: proc(
 	if fl.has_schema_draft && .Schema_Draft not_in o.cli_set { fo.schema_draft = fl.schema_draft }
 	if fl.has_format_assert && .Format_Assert not_in o.cli_set { fo.format_assert = fl.format_assert }
 	fo.jsonpath = o.jsonpath || (fl.lang == .Jsonpath)
+	fo.sql = o.sql || (fl.lang == .Sql)
 	fo.from_file = true
 	fo.filter = hit.path
 	fo.check_filter = hit.path
@@ -217,6 +218,11 @@ check_config_filter_file :: proc(
 		if !jp_ok { return jp_code, jp_code == EXIT_USAGE }
 		defer stury.jsonpath_destroy(jp_prog)
 		res, cerr = stury.check_jsonpath_filter(jp_prog, sc, fopts, alloc)
+	} else if fo.sql {
+		sql_prog, sql_ok, sql_code := compile_sql_cmd(&fo, hit.path, stderr_w, alloc, ci_rep = ci_rep)
+		if !sql_ok { return sql_code, sql_code == EXIT_USAGE }
+		defer stury.sql_destroy(sql_prog)
+		res, cerr = stury.check_sql_filter(sql_prog, sc, fopts, alloc)
 	} else {
 		jq_prog, cok, ccode := compile_jq_cmd(&fo, stderr_w, alloc)
 		if !cok {
