@@ -32,8 +32,6 @@ EXTERNAL_FAULT :: "the fault is in an external entity or the external subset, wh
 @(private = "file")
 EXTERNAL_TEXT :: "the canonical form holds text or declarations of an external entity or the external subset, which stury does not read"
 @(private = "file")
-RESPELLED :: "the replacement text spells markup that its literal does not, which stury refuses as Entity_Respelled"
-@(private = "file")
 NMTOKENS :: "the suite marks a colon in an NMTOKENS value as not namespace conforming, which Namespaces in XML 1.0 does not say"
 
 // Cases the walk answers differently from the suite, with the reason. A name in this list that passes fails the test.
@@ -108,7 +106,6 @@ LEDGER := [?]Ledger_Entry {
 	{"sun/valid/not-sa02.xml", EXTERNAL_TEXT},
 	{"sun/valid/not-sa03.xml", EXTERNAL_TEXT},
 	{"sun/valid/pe00.xml", EXTERNAL_TEXT},
-	{"sun/valid/pe03.xml", RESPELLED},
 	{"xmltest/invalid/not-sa/022.xml", EXTERNAL_TEXT},
 	{"xmltest/not-wf/ext-sa/001.xml", EXTERNAL_FAULT},
 	{"xmltest/not-wf/ext-sa/002.xml", EXTERNAL_FAULT},
@@ -158,11 +155,9 @@ LEDGER := [?]Ledger_Entry {
 	{"xmltest/valid/not-sa/028.xml", EXTERNAL_TEXT},
 	{"xmltest/valid/not-sa/029.xml", EXTERNAL_TEXT},
 	{"xmltest/valid/not-sa/031.xml", EXTERNAL_TEXT},
-	{"xmltest/valid/sa/024.xml", RESPELLED},
 	{"xmltest/valid/sa/049.xml", UTF16},
 	{"xmltest/valid/sa/050.xml", UTF16},
 	{"xmltest/valid/sa/051.xml", UTF16},
-	{"xmltest/valid/sa/087.xml", RESPELLED},
 }
 
 // How the walk answers a case: "" when it answers as the suite does, else what differs. A case that refers to external
