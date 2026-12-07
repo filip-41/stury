@@ -191,15 +191,23 @@ render_table_writer_drop :: proc(rtw: ^Render_Table_Writer) {
 	rtw^ = {}
 }
 
-render_table_writer_end :: proc(rtw: ^Render_Table_Writer) -> engine.Write_Error {
-	if rtw == nil { return nil }
+render_table_writer_end :: proc(rtw: ^Render_Table_Writer) -> (err: engine.Write_Error, msg: string) {
+	if rtw == nil { return nil, "" }
 	defer render_table_writer_drop(rtw)
-	if rtw.failed || rtw.count == 0 { return nil }
+	if rtw.failed || rtw.count == 0 { return nil, "" }
 	if !engine.token_tape_done(&rtw.tokens) {
-		return engine.Write_Refused{tape.Node_Index(rtw.tokens.seq.taken), .Malformed}
+		return engine.Write_Refused{tape.Node_Index(rtw.tokens.seq.taken), .Malformed}, ""
 	}
-	doc := engine.token_tape_document(&rtw.tokens) or_return
-	return write_doc_render_to(rtw.sink, &doc, rtw.kind, {node = tape.Node_Index(1) if rtw.count == 1 else tape.ROOT, sort_keys = rtw.sort_keys, compact = rtw.compact, no_header = rtw.no_header}, rtw.allocator)
+	doc, derr := engine.token_tape_document(&rtw.tokens)
+	if derr != nil { return derr, "" }
+	root := tape.Node_Index(1) if rtw.count == 1 else tape.ROOT
+	werr := write_doc_render_to(rtw.sink, &doc, rtw.kind, {node = root, sort_keys = rtw.sort_keys, compact = rtw.compact, no_header = rtw.no_header}, rtw.allocator)
+	if werr != nil {
+		if _, is_io := werr.(io.Error); !is_io {
+			return werr, write_error_string_ctx(werr, &doc, nil, rtw.allocator, root)
+		}
+	}
+	return werr, ""
 }
 
 // Unified streaming collector for `--to parquet`, `--to arrow`, and `--to arrow:stream`.
@@ -235,18 +243,24 @@ columnar_writer_drop :: proc(cw: ^Columnar_Writer) {
 	cw^ = {}
 }
 
-columnar_writer_end :: proc(cw: ^Columnar_Writer) -> engine.Write_Error {
-	if cw == nil { return nil }
+columnar_writer_end :: proc(cw: ^Columnar_Writer) -> (err: engine.Write_Error, msg: string) {
+	if cw == nil { return nil, "" }
 	defer columnar_writer_drop(cw)
-	if cw.failed { return nil }
+	if cw.failed { return nil, "" }
 	if !engine.token_tape_done(&cw.tokens) {
-		return engine.Write_Refused{tape.Node_Index(cw.tokens.seq.taken), .Malformed}
+		return engine.Write_Refused{tape.Node_Index(cw.tokens.seq.taken), .Malformed}, ""
 	}
-	doc := engine.token_tape_document(&cw.tokens) or_return
+	doc, derr := engine.token_tape_document(&cw.tokens)
+	if derr != nil { return derr, "" }
 	wopts := cw.write_opts
 	wopts.node = tape.Node_Index(1) if cw.count == 1 else tape.ROOT
 	_, werr := engine.write_to(cw.sink, &doc, cw.to_spec, wopts, cw.allocator)
-	return werr
+	if werr != nil {
+		if _, is_io := werr.(io.Error); !is_io {
+			return werr, write_error_string_ctx(werr, &doc, cw.to_spec, cw.allocator, wopts.node)
+		}
+	}
+	return werr, ""
 }
 
 @(private = "file")
@@ -270,12 +284,13 @@ write_value_as_format :: proc(
 	sink_w: io.Writer,
 	max_depth: int,
 	alloc: runtime.Allocator,
+	no_doc_bypass := false,
 ) -> (bool, string) {
 	rkind := Output_Render.None
 	if to == nil && len(wopts.header) == 1 {
 		rkind = .Table if wopts.header[0] == "table" else .Markdown if wopts.header[0] == "markdown" else .None
 	}
-	if rkind == .None {
+	if rkind == .None && !no_doc_bypass {
 		entry, found := engine.entry_of_spec(to)
 		if found && !entry.tabular {
 			if ov, ov_h, is_ov := query.overlay_handle(v); is_ov && ov != nil && ov.base != nil {
@@ -368,16 +383,16 @@ append_doc_key_seg :: proc(sb: ^strings.Builder, doc: ^tape.Document, r: tape.Re
 }
 
 @(private = "file")
-node_pointer_path :: proc(doc: ^tape.Document, target: tape.Node_Index, alloc: runtime.Allocator) -> (path: string, owned: bool) {
-	if doc == nil || target == tape.NO_NODE || int(target) >= len(doc.nodes) {
-		return "", false
+node_pointer_path :: proc(doc: ^tape.Document, target: tape.Node_Index, alloc: runtime.Allocator, root := tape.ROOT) -> (path: string, owned: bool, depth: int) {
+	if doc == nil || target == tape.NO_NODE || int(target) >= len(doc.nodes) || int(root) >= len(doc.nodes) {
+		return "", false, 0
 	}
-	if target == tape.ROOT {
-		return "/", false
+	if target == root {
+		return "/", false, 0
 	}
 	sb := strings.builder_make(alloc)
 	r := tape.Reader{doc = doc}
-	cur := tape.ROOT
+	cur := root
 	for cur != target && int(cur) < len(doc.nodes) {
 		n := doc.nodes[cur]
 		if n.kind != .Array && n.kind != .Object { break }
@@ -394,6 +409,7 @@ node_pointer_path :: proc(doc: ^tape.Document, target: tape.Node_Index, alloc: r
 				}
 				found = true
 				cur = target
+				depth += 1
 				break
 			}
 			after := tape.node_after(doc, cv)
@@ -407,6 +423,7 @@ node_pointer_path :: proc(doc: ^tape.Document, target: tape.Node_Index, alloc: r
 				}
 				cur = cv
 				found = true
+				depth += 1
 				break
 			}
 			idx += 1
@@ -416,13 +433,13 @@ node_pointer_path :: proc(doc: ^tape.Document, target: tape.Node_Index, alloc: r
 	}
 	if strings.builder_len(sb) == 0 {
 		strings.builder_destroy(&sb)
-		return "/", false
+		return "/", false, 0
 	}
-	return strings.to_string(sb), true
+	return strings.to_string(sb), true, depth
 }
 
 @(private = "file")
-refusal_reason_text :: proc(e: engine.Write_Refused, doc: ^tape.Document, to: engine.Spec) -> string {
+refusal_reason_text :: proc(e: engine.Write_Refused, doc: ^tape.Document, to: engine.Spec, root := tape.ROOT, depth := 0) -> string {
 	msgs := [engine.Write_Refusal]string{
 		.No_Spelling = "value cannot be spelled in target format",
 		.Not_A_Table = "target format requires an array of table rows",
@@ -433,7 +450,7 @@ refusal_reason_text :: proc(e: engine.Write_Refused, doc: ^tape.Document, to: en
 	has_node := doc != nil && e.node != tape.NO_NODE && int(e.node) < len(doc.nodes)
 	if e.why == .Not_A_Table && has_node {
 		nk := doc.nodes[e.node].kind
-		if e.node != tape.ROOT && (nk == .Array || nk == .Object) {
+		if depth >= 2 && (nk == .Array || nk == .Object) {
 			return "nested array or object cannot be spelled as a table cell"
 		}
 		return msgs[e.why]
@@ -446,16 +463,16 @@ refusal_reason_text :: proc(e: engine.Write_Refused, doc: ^tape.Document, to: en
 	nk := doc.nodes[e.node].kind
 	switch te.family {
 	case .Toml:
-		if e.node == tape.ROOT && nk != .Object { return "TOML root must be an object" }
+		if e.node == root && nk != .Object { return "TOML root must be an object" }
 		if nk == .Null { return "TOML does not support null values" }
 		if nk == .Number { return "number cannot be represented in TOML" }
 		if nk == .String { return "string cannot be represented in TOML" }
 	case .Xml:
-		if e.node == tape.ROOT && nk != .Object { return "XML requires a single-key root object" }
+		if e.node == root && nk != .Object { return "XML requires a single-key root object" }
 		if nk == .Null { return "null cannot be spelled in XML" }
 		if nk == .String { return "invalid XML name or character" }
 	case .Html:
-		if e.node == tape.ROOT && nk != .Object { return "HTML requires a root object" }
+		if e.node == root && nk != .Object { return "HTML requires a root object" }
 	case .Json:
 		if nk == .Number { return "non-finite number cannot be spelled in JSON" }
 		if nk == .String { return "invalid UTF-8 string cannot be spelled in JSON" }
@@ -470,11 +487,12 @@ refusal_reason_text :: proc(e: engine.Write_Refused, doc: ^tape.Document, to: en
 	return msgs[e.why]
 }
 
-write_error_string_ctx :: proc(werr: engine.Write_Error, doc: ^tape.Document, to: engine.Spec, alloc: runtime.Allocator) -> string {
+write_error_string_ctx :: proc(werr: engine.Write_Error, doc: ^tape.Document, to: engine.Spec, alloc: runtime.Allocator, root := tape.ROOT) -> string {
 	#partial switch e in werr {
 	case engine.Write_Refused:
-		reason := refusal_reason_text(e, doc, to)
-		if path, pown := node_pointer_path(doc, e.node, alloc); path != "" {
+		path, pown, depth := node_pointer_path(doc, e.node, alloc, root)
+		reason := refusal_reason_text(e, doc, to, root, depth)
+		if path != "" {
 			defer if pown { delete(path, alloc) }
 			return fmt.aprintf("%s at %s", reason, path, allocator = alloc)
 		}

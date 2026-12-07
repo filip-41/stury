@@ -20,6 +20,7 @@ Route_Kind :: enum u8 {
 	Projection_Direct,
 	Conditional_Whole,
 	Files_Parallel,
+	Unsupported,
 }
 
 Route_Why :: enum u8 {
@@ -46,6 +47,7 @@ Route_Why :: enum u8 {
 	Records_Framing,
 	Parallel_Worker_Pool,
 	Many_Files,
+	Unknown_Spec,
 }
 
 Route_Whys :: bit_set[Route_Why; u32]
@@ -105,7 +107,13 @@ dups_needs_build :: proc "contextless" (entry: Format_Entry, dups: tape.Duplicat
 decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts := Route_Options{}) -> Decision {
 	entry, ok := entry_of_spec(spec)
 	if !ok {
-		entry, _ = entry_of_id(.Json)
+		return {
+			kind        = .Unsupported,
+			whys        = {.Unknown_Spec},
+			primary_why = .Unknown_Spec,
+			spec        = spec,
+			framing     = framing,
+		}
 	}
 	main := plan.main if plan != nil else query.whole_demand(false, .Identity)
 	keep_facts := opts.comments_out || opts.facts || main.facts

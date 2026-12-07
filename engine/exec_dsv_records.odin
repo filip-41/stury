@@ -1,7 +1,9 @@
 package engine
 
 import "base:runtime"
+import "core:io"
 import "stury:dsv"
+import "stury:json"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/query"
@@ -545,4 +547,104 @@ exec_dsv_fast_json_parallel :: proc(
 	}
 
 	return run_dsv_slot_waves(src, hdr.data_start, dspec, ro.runner, opts, &job, run_json_chunk, false, nil, nil)
+}
+
+// Fast parallel DSV -> NDJSON formatting directly into `sink` without materializing a full DOM.
+// Returns `handled = false` when options or malformed/unusual input require the general build+write path.
+format_dsv_ndjson_to :: proc(
+	sink: io.Writer,
+	src: []u8,
+	spec: Spec,
+	ro: tape.Options,
+	alloc: runtime.Allocator,
+) -> (handled: bool, err: Format_Error) {
+	dspec, is_dsv := spec.(dsv.Spec)
+	if !is_dsv || sink.procedure == nil {
+		return false, nil
+	}
+	Sink_Ctx :: struct {
+		w:   io.Writer,
+		err: io.Error,
+	}
+	sctx := Sink_Ctx{w = sink}
+	emit_sink :: proc(ctx: rawptr, b: []u8) -> bool {
+		sc := (^Sink_Ctx)(ctx)
+		for left := b; len(left) > 0; {
+			n, werr := io.write(sc.w, left)
+			if werr != .None || n <= 0 {
+				sc.err = werr if werr != .None else .Short_Write
+				return false
+			}
+			left = left[n:]
+		}
+		return true
+	}
+	eopts := Exec_Options{
+		read          = ro,
+		runner        = ro.runner,
+		emit          = {fn = emit_sink, data = &sctx},
+		fast_json     = .Compact,
+		coalesce_emit = true,
+		allocator     = alloc,
+	}
+	res, tail_pos, ok := exec_dsv_fast_json_parallel(src, dspec, ro, &eopts)
+	if !ok {
+		return false, nil
+	}
+	if tail_pos == 0 {
+		#partial switch res.err {
+		case .None:
+			return true, nil
+		case .No_Memory:
+			return true, res.read_err
+		case .Read_Error:
+			return true, res.read_err
+		case .Stopped:
+			return true, Write_Error(sctx.err if sctx.err != .None else io.Error.Short_Write)
+		}
+		return false, nil
+	}
+	// Earlier waves already emitted to `sink`; finish remaining rows from `tail_pos` via serial `records_open`.
+	ro_ser := ro
+	ro_ser.runner = nil
+	recs, oerr := records_open(src, spec, .Lines, ro_ser, nil, alloc)
+	if oerr != nil {
+		return true, oerr
+	}
+	if recs == nil {
+		return true, Write_Error(tape.Bad_Option{"spec"})
+	}
+	defer tape.destroy_records(recs)
+	if tail_pos > recs.pos {
+		recs.pos, recs.at = tail_pos, .Open
+	}
+	out_recs: [RECORD_BATCH_SIZE]tape.Record
+	docs: [RECORD_BATCH_SIZE]tape.Document
+	row_wopts := Write_Options{indent = 0, framing = .Lines}
+	for {
+		n := tape.records_scan(recs, nil, out_recs[:], docs[:], {}, alloc)
+		if n == 0 {
+			break
+		}
+		for i in 0 ..< n {
+			if out_recs[i].err != nil {
+				for j in i ..< n {
+					tape.destroy_document(&docs[j])
+				}
+				return true, out_recs[i].err
+			}
+			_, werr := json.write_to(sink, &docs[i], .Json, row_wopts, alloc)
+			tape.destroy_document(&docs[i])
+			if werr != nil {
+				for j in i + 1 ..< n {
+					tape.destroy_document(&docs[j])
+				}
+				return true, werr
+			}
+		}
+	}
+	if recs.err != nil {
+		return true, recs.err
+	}
+	return true, nil
 }

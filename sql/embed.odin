@@ -27,6 +27,8 @@ sql_embed_compile :: proc(_: rawptr, req: query.Embed_Compile_Request) -> (res: 
 		embed           = req.registry,
 		embed_depth     = req.embed_depth,
 		max_embed_depth = req.max_embed_depth,
+		strict_from     = true,
+		dynamic_aux     = req.has_dynamic_aux,
 	}, req.allocator)
 	if cerr.kind != .None {
 		defer destroy_compile_error(&cerr)

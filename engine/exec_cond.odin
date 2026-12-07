@@ -76,9 +76,9 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 			cur_start = tail_pos
 		}
 	}
-	if cur_start > 0 {
-		ro.runner = nil
-	}
+	// The fallback loop below evaluates 256-record batches serially; keep `ro.runner` off so bounded
+	// record scans do not pay thread-pool barriers per batch.
+	ro.runner = nil
 	recs, open_err_res, open_ok := open_framed_records(src, dec.spec, tf, ro, nil, opts)
 	if !open_ok {
 		merge_result(&res, open_err_res)

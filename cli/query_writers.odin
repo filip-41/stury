@@ -94,11 +94,20 @@ ensure_columnar_writer :: proc(o: ^Options, cfg: ^Render_Config, w: ^Query_Worke
 }
 
 @(private = "file")
-report_writer_end_err :: proc(err: engine.Write_Error, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
-	if err == nil { return EXIT_OK }
+report_writer_end_err :: proc(err: engine.Write_Error, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator, preformatted := "", msg_alloc := runtime.Allocator{}) -> int {
+	if err == nil {
+		if preformatted != "" { delete(preformatted, msg_alloc if msg_alloc.procedure != nil else alloc) }
+		return EXIT_OK
+	}
 	if ioe, is_io := err.(io.Error); is_io {
+		if preformatted != "" { delete(preformatted, msg_alloc if msg_alloc.procedure != nil else alloc) }
 		osink.failed, osink.io_err = true, ioe
 		return report_stdout_error(stderr_w, ioe)
+	}
+	if preformatted != "" {
+		fmt.wprintf(stderr_w, "stury: error: %s\n", preformatted)
+		delete(preformatted, msg_alloc if msg_alloc.procedure != nil else alloc)
+		return EXIT_RUNTIME
 	}
 	msg := write_error_string(err, alloc)
 	fmt.wprintf(stderr_w, "stury: error: %s\n", msg)
@@ -143,7 +152,8 @@ finish_query_writers :: proc(w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.
 	if ex.rtw != nil {
 		ra := ex.rtw.allocator if ex.rtw.allocator.procedure != nil else alloc
 		if flush_render {
-			rcode := report_writer_end_err(render_table_writer_end(ex.rtw), osink, stderr_w, alloc)
+			rerr, rmsg := render_table_writer_end(ex.rtw)
+			rcode := report_writer_end_err(rerr, osink, stderr_w, alloc, rmsg, ra)
 			if rcode != EXIT_OK && code == EXIT_OK { code = rcode }
 		} else {
 			render_table_writer_drop(ex.rtw)
@@ -160,7 +170,8 @@ finish_query_writers :: proc(w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.
 	if ex.cw != nil {
 		ca := ex.cw.allocator if ex.cw.allocator.procedure != nil else alloc
 		if flush_col {
-			ccode := report_writer_end_err(columnar_writer_end(ex.cw), osink, stderr_w, alloc)
+			cerr, cmsg := columnar_writer_end(ex.cw)
+			ccode := report_writer_end_err(cerr, osink, stderr_w, alloc, cmsg, ca)
 			if ccode != EXIT_OK && code == EXIT_OK { code = ccode }
 		} else {
 			columnar_writer_drop(ex.cw)

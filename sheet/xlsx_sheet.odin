@@ -39,6 +39,7 @@ text_accum_str :: #force_inline proc "contextless" (raw: string, has_raw: bool, 
 xlsx_parse_worksheet :: proc(
 	xml_bytes: []u8,
 	ss: ^Shared_Strings,
+	styles: ^Xlsx_Styles,
 	wb: ^Parsed_Workbook,
 	ps: ^Parsed_Sheet,
 	no_header: bool,
@@ -97,6 +98,7 @@ xlsx_parse_worksheet :: proc(
 	cell_col := 0
 	next_col := 0
 	cell_type := Xlsx_Cell_Type.Number
+	cell_style := -1
 
 	for {
 		tok := xml_next(&xr) or_return
@@ -147,6 +149,7 @@ xlsx_parse_worksheet :: proc(
 				if loc == "c" && cur_depth == row_depth + 1 {
 					col := next_col
 					ctype := Xlsx_Cell_Type.Number
+					cstyle := -1
 					has_r := false
 					for a in xml_attrs(&xr) {
 						if a.name == "r" {
@@ -164,6 +167,11 @@ xlsx_parse_worksheet :: proc(
 								return false, fault_at(0, .Bad_Cell)
 							}
 							ctype = parsed_t
+						} else if a.name == "s" {
+							ss_val := xml_attr_value(a, &scratch) or_return
+							if sv, sok := parse_uint_range(ss_val, 0, u64(max(int))); sok {
+								cstyle = int(sv)
+							}
 						}
 					}
 					if !has_r && col >= MAX_SHEET_COLS {
@@ -172,6 +180,7 @@ xlsx_parse_worksheet :: proc(
 					next_col = col + 1
 					cell_col = col
 					cell_type = ctype
+					cell_style = cstyle
 					clear(&v_buf)
 					clear(&is_buf)
 					v_raw, v_has_raw = "", false
@@ -255,7 +264,7 @@ xlsx_parse_worksheet :: proc(
 					is_phonetic = 0
 					v_text := text_accum_str(v_raw, v_has_raw, v_buf[:])
 					is_text := text_accum_str(is_raw, is_has_raw, is_buf[:])
-					cell := xlsx_finish_cell(wb, ss, cell_type, v_text, is_text, saw_v, saw_is, budget) or_return
+					cell := xlsx_finish_cell(wb, ss, styles, cell_type, cell_style, v_text, is_text, saw_v, saw_is, budget) or_return
 					if cell.kind != .Empty {
 						if cell_col >= MAX_SHEET_COLS {
 							return false, tape.Exceeded{at = 0, kind = .Memory}
@@ -324,7 +333,9 @@ xlsx_parse_worksheet :: proc(
 xlsx_finish_cell :: proc(
 	wb: ^Parsed_Workbook,
 	ss: ^Shared_Strings,
+	styles: ^Xlsx_Styles,
 	cell_type: Xlsx_Cell_Type,
+	cell_style: int,
 	v_text: string,
 	is_text: string,
 	saw_v: bool,
@@ -339,6 +350,17 @@ xlsx_finish_cell :: proc(
 		c, ok := parse_sheet_number(v_text)
 		if !ok {
 			return {}, fault_at(0, .Bad_Cell)
+		}
+		if styles != nil && cell_style >= 0 && cell_style < len(styles.xf_kinds) {
+			dk := styles.xf_kinds[cell_style]
+			if dk != .None {
+				serial := f64(c.val.i) if c.kind == .Int else c.val.f
+				dbuf: [64]u8
+				if iso, dok := xlsx_format_serial_date(serial, dk, styles.date_1904, &dbuf); dok {
+					lo, n := wb_intern(wb, iso, budget) or_return
+					return cell_str(lo, n), nil
+				}
+			}
 		}
 		return c, nil
 

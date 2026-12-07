@@ -1269,3 +1269,30 @@ diff_set_collision_work_bound :: proc(t: ^testing.T) {
 		testing.expect(t, r.changes[1].op == .Changed && format_path(r.changes[1].path) == ".nans")
 	}
 }
+
+@(test)
+diff_key_rule_unmatched_member_reported_unused :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	a, _ := parse_mock_json(`[{"id":1}]`)
+	b_same, _ := parse_mock_json(`[{"id":1}]`)
+	b_diff, _ := parse_mock_json(`[{"id":2}]`)
+	defer doc_store_destroy(&a)
+	defer doc_store_destroy(&b_same)
+	defer doc_store_destroy(&b_diff)
+
+	bad_rules := []diff.Key_Rule{{member = "nope"}}
+	r_same, e_same := diff.diff_documents(&a.doc, &b_same.doc, {keys = bad_rules}, alloc)
+	defer diff.destroy_result(&r_same)
+	testing.expect(t, e_same == nil && len(r_same.changes) == 0 && len(r_same.unused_keys) == 1 && r_same.unused_keys[0] == 0)
+
+	r_diff, e_diff := diff.diff_documents(&a.doc, &b_diff.doc, {keys = bad_rules}, alloc)
+	defer diff.destroy_result(&r_diff)
+	testing.expect(t, e_diff == nil && len(r_diff.unused_keys) == 1 && r_diff.unused_keys[0] == 0)
+
+	good_rules := []diff.Key_Rule{{member = "id"}}
+	r_ok, e_ok := diff.diff_documents(&a.doc, &b_same.doc, {keys = good_rules}, alloc)
+	defer diff.destroy_result(&r_ok)
+	testing.expect(t, e_ok == nil && len(r_ok.changes) == 0 && len(r_ok.unused_keys) == 0)
+}

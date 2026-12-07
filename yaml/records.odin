@@ -110,7 +110,7 @@ records_scan_one :: #force_no_inline proc(
 		}
 		return yaml_record_walk(rec, S, LAX, lo, cut, h, regs, a, ctx, build.scanner_key_skip_hook)
 	}
-	n := build.records_scan(r, demand, out, docs, &FORMATS[S], &RULES, read, caller, nil, node_bound, frame, walk, doc_alloc, keep_block, lent_inout)
+	n := build.records_scan(r, demand, out, docs, &FORMATS[S], &RULES, read, caller, nil, node_bound_expanded, frame, walk, doc_alloc, keep_block, lent_inout)
 	dated := dialect_of(r.opts) == .Yaml_1_1
 	for &doc in docs[:n] {
 		doc, _ = spelled_present(doc, nil, dated)

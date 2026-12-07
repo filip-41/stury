@@ -333,6 +333,21 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 			}
 		}
 		add_splice(cx, ins_pos, ins_pos, b[:], tape.Node_Index(c), false) or_return
+	} else if has_tail_ins {
+		b := make([dynamic]u8, 0, 64, cx.a) or_return
+		use_lines := item_lines && edit.first_on_line(src, inner_hi)
+		ins_pos := edit.line_start(src, inner_hi) if use_lines else inner_hi
+		for ins_i, idx in slots[num_base] {
+			if use_lines {
+				if idx > 0 { append(&b, ',') or_return; append(&b, cx.eol) or_return }
+				append(&b, item_indent) or_return
+			} else if idx > 0 {
+				append(&b, sep) or_return
+			}
+			append(&b, ..ins_texts[ins_i]) or_return
+		}
+		if use_lines { append(&b, cx.eol) or_return }
+		add_splice(cx, ins_pos, ins_pos, b[:], tape.Node_Index(c), false) or_return
 	}
 	return nil
 }

@@ -529,14 +529,21 @@ dialect :: proc(r: ^Reader, uri: string, depth := 0) -> (draft: Draft, vocab: Vo
 	if !found { return {}, {}, "names a meta-schema that is neither a draft's nor provided by the VFS loader" }
 	doc := r.sources[source]
 	draft, vocab = r.res.opts.draft.? or_else .D2020_12, ALL_VOCABS
+	required, has_vocab := doc_member(doc, at, "$vocabulary", dups_in(r, doc))
 	if parent, has := doc_member(doc, at, "$schema", dups_in(r, doc)); has {
-		if text, tok := string_of(r, doc, parent); tok { draft, vocab, why = dialect(r, uri_resolve(named, text, r.scratch), depth + 1) }
+		if text, tok := string_of(r, doc, parent); tok {
+			parent_uri := uri_resolve(named, text, r.scratch)
+			parent_named, _, _ := strings.partition(parent_uri, "#")
+			if !(has_vocab && parent_named == named) {
+				draft, vocab, why = dialect(r, parent_uri, depth + 1)
+			}
+		}
 	}
-	if required, has := doc_member(doc, at, "$vocabulary", dups_in(r, doc)); has && why == "" { vocab, why = vocabularies_of(r, doc, required) }
+	if has_vocab && why == "" { vocab, why = vocabularies_of(r, doc, required) }
 	return
 }
 
-@(private = "file")
+@(private)
 vocabularies_of :: proc(r: ^Reader, doc: ^tape.Document, v: tape.Node_Index) -> (vocab: Vocabs, why: string) {
 	rd := tape.Reader{doc = doc}
 	it, p, err := tape.children(rd, v, r.scratch)

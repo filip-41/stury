@@ -95,6 +95,7 @@ resolve_embed_call :: proc(r: ^Resolver, n: ^Node, w: Work) {
 		max_depth       = r.opts.max_depth,
 		aux_names       = aux_names[:],
 		visible_vars    = visible[:],
+		has_dynamic_aux = has_arg2 && !arg2_is_static_obj,
 		embed_depth     = r.opts.embed_depth,
 		max_embed_depth = r.opts.max_embed_depth,
 		registry        = r.opts.embed,

@@ -1,6 +1,6 @@
 # Benchmarks
 
-How **stury 0.3.0** performs on everyday command-line jobs and in-process library workloads, measured against
+How **stury** performs on everyday command-line jobs and in-process library workloads (measured on **stury 0.3.0** prior to 0.4.0's columnar/spreadsheet/SQL additions), compared against
 established C, C\+\+, Rust, Go, and Python tools on identical inputs with verified output parity.
 
 To run CLI peer benchmarks locally or on Linux x86-64 / ARM64 CI runners, see [bench/README.md](../bench/README.md#cross-tool-comparisons)

@@ -1387,3 +1387,30 @@ ods_annotation_comments_not_mixed_into_cell_values :: proc(t: ^testing.T) {
 	defer delete(got)
 	testing.expect_value(t, got, `[{"msg":"Public","empty_noted":null}]`)
 }
+
+@(test)
+xlsx_date_time_styles_formatted_as_iso8601 :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	ct := `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>`
+	wb := `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>`
+	rels := `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`
+	styles := `<?xml version="1.0" encoding="UTF-8"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="2"><numFmt numFmtId="164" formatCode="yyyy-mm-dd"/><numFmt numFmtId="165" formatCode="yyyy-mm-dd hh:mm:ss"/></numFmts><cellXfs count="5"><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="164"/><xf numFmtId="165"/><xf numFmtId="20"/></cellXfs></styleSheet>`
+	// 46024 = 2026-01-02; 46024.5 = 2026-01-02T12:00:00; 0.25 = 06:00:00
+	ws := `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>d_builtin</t></is></c><c r="B1" t="inlineStr"><is><t>d_custom</t></is></c><c r="C1" t="inlineStr"><is><t>dt</t></is></c><c r="D1" t="inlineStr"><is><t>tm</t></is></c><c r="E1" t="inlineStr"><is><t>num</t></is></c></row><row r="2"><c r="A2" s="1"><v>46024</v></c><c r="B2" s="2"><v>46024</v></c><c r="C2" s="3"><v>46024.5</v></c><c r="D2" s="4"><v>0.25</v></c><c r="E2" s="0"><v>46024</v></c></row></sheetData></worksheet>`
+
+	xlsx_zip := build_raw_zip({
+		{name = "[Content_Types].xml", data = transmute([]u8)ct, deflate_entry = true},
+		{name = "xl/workbook.xml", data = transmute([]u8)wb, deflate_entry = true},
+		{name = "xl/_rels/workbook.xml.rels", data = transmute([]u8)rels, deflate_entry = true},
+		{name = "xl/styles.xml", data = transmute([]u8)styles, deflate_entry = true},
+		{name = "xl/worksheets/sheet1.xml", data = transmute([]u8)ws, deflate_entry = true},
+	})
+	defer delete(xlsx_zip)
+
+	doc, err := sheet.build(xlsx_zip, .Xlsx)
+	testing.expectf(t, err == nil, "xlsx build failed: %v", err)
+	defer tape.destroy(&doc)
+	got := doc_to_json(t, &doc)
+	defer delete(got)
+	testing.expect_value(t, got, `[{"d_builtin":"2026-01-02","d_custom":"2026-01-02","dt":"2026-01-02T12:00:00","tm":"06:00:00","num":46024}]`)
+}

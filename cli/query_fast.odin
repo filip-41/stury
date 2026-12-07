@@ -42,7 +42,7 @@ projection_direct_blocked :: proc "contextless" (o: ^Options, cfg: ^Render_Confi
 	if o.color_mode == .Always || !is_plain_json_output(o, cfg) {
 		return true
 	}
-	return !o.compact
+	return !cfg.compact
 }
 
 @(private = "file")
@@ -167,7 +167,7 @@ make_session_exec_opts :: proc(
 	direct_tab_cond := direct_tab_ok && !o.dsv_in.no_header && !o.dsv_in.infer && o.dsv_in.comment == 0
 	coalesce := (!cfg.to_tabular || direct_tab_ok) && !cfg.to_non_json && cfg.to_render == .None && !o.unbuffered && !o.each
 	sp_hint := &plan.hints.split if plan != nil else nil
-	collect_compact := sh.lang == .Jq && sp_hint != nil && sp_hint.kind == .Collect && !sp_hint.has_tail && sh.collect_each && !o.raw && o.compact && is_plain_json_output(o, cfg)
+	collect_compact := sh.lang == .Jq && sp_hint != nil && sp_hint.kind == .Collect && !sp_hint.has_tail && sh.collect_each && !o.raw && cfg.compact && is_plain_json_output(o, cfg)
 	return {
 		read                  = ro,
 		runner                = runner,

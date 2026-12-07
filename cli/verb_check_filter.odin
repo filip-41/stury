@@ -13,6 +13,7 @@ import "stury:stury"
 @(private)
 run_check_filter :: proc(
 	o: ^Options,
+	stdin_override: Maybe([]u8),
 	stdout_w, stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 	rctx: ^Run_Ctx = nil,
@@ -62,19 +63,19 @@ run_check_filter :: proc(
 	res: stury.Filter_Check_Result
 	cerr: runtime.Allocator_Error
 	if o.jsonpath {
-		jp_prog, jp_ok, jp_code := compile_jsonpath_cmd(o, ft, stderr_w, alloc, default_src = ft)
+		jp_prog, jp_ok, jp_code := compile_jsonpath_cmd(o, ft, stderr_w, alloc, default_src = ft, stdin_override = stdin_override)
 		if !jp_ok { return jp_code }
 		defer if !fast_exit { stury.jsonpath_destroy(jp_prog) }
 		res, cerr = stury.check_jsonpath_filter(jp_prog, sc, fopts, alloc)
 	} else if o.sql {
-		sql_prog, sql_ok, sql_code := compile_sql_cmd(o, ft, stderr_w, alloc, default_src = ft)
+		sql_prog, sql_ok, sql_code := compile_sql_cmd(o, ft, stderr_w, alloc, default_src = ft, stdin_override = stdin_override)
 		if !sql_ok { return sql_code }
 		defer if !fast_exit { stury.sql_destroy(sql_prog) }
 		res, cerr = stury.check_sql_filter(sql_prog, sc, fopts, alloc)
 	} else {
 		fo := o^
 		fo.filter = o.check_filter
-		jq_prog, cok, ccode := compile_jq_cmd(&fo, stderr_w, alloc)
+		jq_prog, cok, ccode := compile_jq_cmd(&fo, stderr_w, alloc, stdin_override)
 		if !cok { return ccode }
 		defer if !fast_exit { jq.destroy_program(jq_prog) }
 		wrap := stury.Jq_Program{prog = jq_prog}

@@ -308,10 +308,8 @@ plan_bounded_chunks :: proc(r: ^tape.Records, delim: u8, limit: int, chunks: []t
 	for attempt in 0 ..< 3 {
 		nc = cut_window(data, win_end, limit, chunks)
 		if nc < 2 || nc > tape.MAX_RECORD_CHUNKS {
-			if win_end < n {
-				win_end = n
-				continue
-			}
+			// Window is too small to split into >= 2 chunks; stay serial for this batch instead of scanning
+			// the entire remaining input (which goes quadratic on short-row inputs like CSV/NDJSON).
 			return 0, 0, 0, false
 		}
 		active, total, ok = plan_parallel_chunks(r, chunks[:nc], limit, data, count_chunk)
@@ -330,10 +328,10 @@ plan_bounded_chunks :: proc(r: ^tape.Records, delim: u8, limit: int, chunks: []t
 				} else {
 					win_end = n
 				}
-			} else {
-				win_end = n
+				continue
 			}
-			continue
+			// Do not escalate to scanning the entire remaining file on a small bounded batch.
+			return nc, active, total, ok
 		}
 		if !ok && attempt == 0 && chunks[0].count >= u64(limit) && chunks[0].hi < win_end && chunks[0].hi - chunks[0].lo >= u64(max(tape.PARALLEL_RECORDS_FROM / 8, 2)) {
 			win_end = chunks[0].hi

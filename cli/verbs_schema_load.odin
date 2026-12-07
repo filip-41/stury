@@ -17,6 +17,7 @@ import "stury:lib/schema/xsd"
 @(private)
 Ref_Ctx :: struct {
 	dir:             string,
+	mounts:          []Schema_Ref_Map,
 	default_id:      engine.Format_Id,
 	dups:            tape.Duplicates,
 	budget:          tape.Budget,
@@ -88,24 +89,66 @@ path_is_within :: proc(base_raw, target_raw: string) -> bool {
 	}
 }
 
+// Maps `uri` to a local candidate path and its containment directory.
+// Supports `file://` / relative paths (under `rc.dir`) and explicit `URL_PREFIX=DIR` mounts in `rc.mounts`.
+@(private = "file")
+schema_vfs_resolve_uri :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allocator) -> (cand, base_dir: string, cand_owned, ok: bool) {
+	clean_uri, _, _ := strings.partition(uri, "#")
+	if len(rc.mounts) > 0 {
+		best_idx := -1
+		best_len := -1
+		best_rel := ""
+		for m, i in rc.mounts {
+			if !strings.has_prefix(clean_uri, m.prefix) { continue }
+			rel := clean_uri[len(m.prefix):]
+			if len(m.prefix) > 0 && m.prefix[len(m.prefix) - 1] != '/' {
+				if len(rel) == 0 || rel[0] != '/' { continue }
+				rel = rel[1:]
+			}
+			if len(m.prefix) > best_len {
+				best_idx = i
+				best_len = len(m.prefix)
+				best_rel = rel
+			}
+		}
+		if best_idx >= 0 {
+			if best_rel == "" || best_rel[0] == '/' || best_rel[0] == '\\' { return "", "", false, false }
+			for seg in strings.split_iterator(&best_rel, "/") {
+				if seg == ".." || strings.contains_rune(seg, '\\') { return "", "", false, false }
+			}
+			// Recompute `rel` since `split_iterator` advanced `best_rel`.
+			m := rc.mounts[best_idx]
+			rel := clean_uri[len(m.prefix):]
+			if len(m.prefix) > 0 && m.prefix[len(m.prefix) - 1] != '/' && len(rel) > 0 && rel[0] == '/' {
+				rel = rel[1:]
+			}
+			j, je := filepath.join({m.dir, rel}, alloc)
+			if je != nil { return "", "", false, false }
+			return j, m.dir, true, true
+		}
+	}
+	if !strings.has_prefix(clean_uri, "file://") && strings.contains(clean_uri, "://") {
+		return "", "", false, false
+	}
+	path := file_uri_to_path(clean_uri)
+	if !filepath.is_abs(path) && rc.dir != "" {
+		j, je := filepath.join({rc.dir, path}, alloc)
+		if je != nil { return "", "", false, false }
+		return j, rc.dir, true, true
+	}
+	return path, rc.dir, false, true
+}
+
 @(private)
 schema_vfs_read_contained :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allocator, budget_exceeded: ^bool = nil) -> (raw: []u8, ok: bool) {
-	if !strings.has_prefix(uri, "file://") && strings.contains(uri, "://") {
-		return nil, false
-	}
 	meta_alloc := rc.alloc if rc.alloc.procedure != nil else alloc
-	path := file_uri_to_path(uri)
-	cand, joined := path, ""
-	if !filepath.is_abs(path) && rc.dir != "" {
-		j, je := filepath.join({rc.dir, path}, meta_alloc)
-		if je != nil { return nil, false }
-		joined, cand = j, j
-	}
-	defer if joined != "" { delete(joined, meta_alloc) }
+	cand, contain_dir, cand_owned, rok := schema_vfs_resolve_uri(rc, uri, meta_alloc)
+	if !rok { return nil, false }
+	defer if cand_owned { delete(cand, meta_alloc) }
 
 	base := ""
-	if rc.dir != "" {
-		b, bok := canonical_path_of(rc.dir, meta_alloc)
+	if contain_dir != "" {
+		b, bok := canonical_path_of(contain_dir, meta_alloc)
 		if !bok { return nil, false }
 		base = b
 	}
@@ -152,17 +195,19 @@ schema_vfs_read_contained :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allo
 @(private)
 schema_vfs_load_doc :: proc(data: rawptr, uri: string, alloc: runtime.Allocator) -> (doc: tape.Document, owned: bool, found: bool, err: schema.Error) {
 	rc := (^Ref_Ctx)(data)
-	if !strings.has_prefix(uri, "file://") && strings.contains(uri, "://") {
+	meta_alloc := rc.alloc if rc.alloc.procedure != nil else alloc
+	path, _, path_owned, rok := schema_vfs_resolve_uri(rc, uri, meta_alloc)
+	if !rok {
 		return {}, false, false, {}
 	}
-	path := file_uri_to_path(uri)
+	defer if path_owned { delete(path, meta_alloc) }
 	dsp, _, has_fmt := detect_path_format(path)
 	te, has_te := engine.entry_of_spec(dsp)
 	if !has_fmt || !has_te || (te.id == rc.default_id && !(te.family == .Yaml && (rc.yaml_schema_set || rc.merge_keys))) {
 		return {}, false, false, {}
 	}
-	raw, rok := schema_vfs_read_contained(rc, uri, alloc)
-	if !rok {
+	raw, rd_ok := schema_vfs_read_contained(rc, uri, alloc)
+	if !rd_ok {
 		return {}, false, false, {}
 	}
 	bo := tape.Options{budget = rc.budget, dups = rc.dups}
@@ -306,6 +351,12 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 		fmt.wprintf(stderr_w, "stury: error: --schema-ref %s is not a directory\n", o.schema_ref)
 		return nil, {}, false
 	}
+	for m in o.schema_ref_maps {
+		if !os.is_dir(m.dir) {
+			fmt.wprintf(stderr_w, "stury: error: --schema-ref %s is not a directory\n", m.dir)
+			return nil, {}, false
+		}
+	}
 	data: []u8
 	rok: bool
 	if path == "-" {
@@ -345,6 +396,7 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 	}
 	rc := Ref_Ctx{
 		dir             = dir,
+		mounts          = o.schema_ref_maps[:],
 		default_id      = default_id,
 		dups            = o.dups,
 		budget          = o.budget,

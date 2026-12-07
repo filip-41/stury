@@ -303,9 +303,10 @@ diff_documents :: proc(a, b: ^tape.Document, opts := Options{}, allocator := con
 				if d.named[i] {
 					continue
 				}
-				in_a := probe_key_side(&d, 0, ra, rule.at) or_return
+				in_a, has_a := probe_key_side(&d, 0, ra, rule.at, rule.member, true) or_return
 				if in_a {
-					d.named[i] = probe_key_side(&d, 1, rb, rule.at) or_return
+					in_b, has_b := probe_key_side(&d, 1, rb, rule.at, rule.member, !has_a) or_return
+					d.named[i] = in_b && (has_a || has_b)
 				}
 			}
 		}
@@ -402,7 +403,7 @@ walk_diff :: proc(d: ^Differ, root_a, root_b: tape.Node_Index) -> Error {
 			}
 			push_object_tasks(d, &stack, a.node, b.node, depth) or_return
 		case ca == .Array && depth < d.opts.max_depth:
-			rule, keyed := match_key_rule(d)
+			rule, rule_idx, keyed := match_key_rule(d)
 			if vals_equal(d, a, b, depth) && (d.active_facts == {} || quiet(d, a, b)) {
 				continue
 			}
@@ -412,7 +413,7 @@ walk_diff :: proc(d: ^Differ, root_a, root_b: tape.Node_Index) -> Error {
 			if d.too_deep {
 				return nil
 			}
-			push_array_tasks(d, &stack, a, b, depth, rule, keyed) or_return
+			push_array_tasks(d, &stack, a, b, depth, rule, rule_idx, keyed) or_return
 		case !vals_equal_exact(d, a, b, depth):
 			if d.scratch_gate.failed {
 				return .Out_Of_Memory
@@ -501,7 +502,7 @@ push_elem_pair :: #force_inline proc(stack: ^[dynamic]Walk_Task, xs, ys: []tape.
 }
 
 @(private = "file", require_results)
-push_array_tasks :: proc(d: ^Differ, stack: ^[dynamic]Walk_Task, a, b: Val, depth: int, rule: Key_Rule, keyed: bool) -> Error {
+push_array_tasks :: proc(d: ^Differ, stack: ^[dynamic]Walk_Task, a, b: Val, depth: int, rule: Key_Rule, rule_idx: int, keyed: bool) -> Error {
 	xs := val_elements(d, 0, a) or_return
 	ys := val_elements(d, 1, b) or_return
 
@@ -509,7 +510,7 @@ push_array_tasks :: proc(d: ^Differ, stack: ^[dynamic]Walk_Task, a, b: Val, dept
 	case keyed, d.opts.arrays == .Set:
 		pairs: [dynamic]Index_Pair
 		pairs.allocator = d.scratch
-		ok := collect_matched(d, xs, ys, rule.member if keyed else "", depth, &pairs) or_return
+		ok := collect_matched(d, xs, ys, rule.member if keyed else "", rule_idx if keyed else -1, depth, &pairs) or_return
 		if d.too_deep {
 			return nil
 		}

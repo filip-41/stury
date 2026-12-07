@@ -77,6 +77,15 @@ resolve_table_ref :: proc(a: ^Analyzer, tbl: ^Table_Ref, ctes: []Cte, is_join: b
 		}
 		return
 	}
+	if a.opts.strict_from {
+		if a.opts.dynamic_aux {
+			tbl.source = .Aux
+			tbl.cte_idx = -1
+			return
+		}
+		a_fail(a, .Semantic, tbl.offset, "unknown table in FROM (use _ or input for the input document)")
+		return
+	}
 	tbl.source = .Main
 	tbl.cte_idx = -1
 }
@@ -154,6 +163,7 @@ analyze_and_plan :: proc(prog: ^Program, opts: Compile_Options) -> Compile_Error
 		return {kind = .Memory, message = "out of memory"}
 	}
 	prog.reads_main = stmt_reads_main(prog.stmt, prog)
+	prog.strict_from = opts.strict_from
 	return {}
 }
 
@@ -569,6 +579,11 @@ analyze_stmt :: proc(a: ^Analyzer, stmt: ^Select_Stmt, visible_ctes: []Cte, oute
 			}
 		}
 	}
+
+	if stmt.limit_param != "" { record_ref_var(a, stmt.limit_param) }
+	if stmt.offset_param != "" { record_ref_var(a, stmt.offset_param) }
+	if stmt.set_limit_param != "" { record_ref_var(a, stmt.set_limit_param) }
+	if stmt.set_offset_param != "" { record_ref_var(a, stmt.set_offset_param) }
 
 	// Analyze compound `UNION [ALL]` branches and compound `ORDER BY`.
 	if len(stmt.set_branches) > 0 {

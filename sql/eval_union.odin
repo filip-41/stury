@@ -327,6 +327,25 @@ exec_union_stmt :: proc(
 		}
 	}
 
+	eff_set_limit := s.set_limit
+	if s.has_set_limit {
+		v, ok := resolve_limit_param_val(&run.ec, s.set_limit_param, s.set_limit, true)
+		if !ok {
+			run.err_msg = run.ec.err_msg
+			return .Failed
+		}
+		eff_set_limit = v
+	}
+	eff_set_offset := s.set_offset
+	if s.has_set_offset {
+		v, ok := resolve_limit_param_val(&run.ec, s.set_offset_param, s.set_offset, false)
+		if !ok {
+			run.err_msg = run.ec.err_msg
+			return .Failed
+		}
+		eff_set_offset = v
+	}
+
 	uc := Union_Ctx{
 		run        = run,
 		h          = h,
@@ -336,9 +355,9 @@ exec_union_stmt :: proc(
 		data       = data,
 		is_root    = is_root,
 		has_offset = s.has_set_offset,
-		offset     = s.set_offset,
+		offset     = eff_set_offset,
 		has_limit  = s.has_set_limit,
-		limit      = s.set_limit,
+		limit      = eff_set_limit,
 	}
 	uc.lead_cols.allocator = alloc
 	uc.lead_key_vals.allocator = alloc
@@ -431,17 +450,19 @@ exec_union_stmt :: proc(
 	if uc.ordered {
 		order_stub := Select_Stmt{
 			order_by   = s.set_order_by,
-			limit      = s.set_limit,
-			has_limit  = s.has_set_limit,
-			offset     = s.set_offset,
-			has_offset = s.has_set_offset,
+			limit      = uc.limit,
+			has_limit  = uc.has_limit,
+			offset     = uc.offset,
+			has_offset = uc.has_offset,
 		}
 		if !is_root {
 			sub := Run{
-				prog = run.prog,
-				h    = h,
-				opts = run.opts,
-				ec   = run.ec,
+				prog       = run.prog,
+				h          = h,
+				opts       = run.opts,
+				ec         = run.ec,
+				eff_limit  = uc.limit,
+				eff_offset = uc.offset,
 			}
 			sub.opts.max_outputs = 0
 			fend := finalize_output_rows(&sub, &order_stub, &uc.out_rows, emit, data)
@@ -451,6 +472,9 @@ exec_union_stmt :: proc(
 			}
 			return fend
 		}
+		prev_lim, prev_off := run.eff_limit, run.eff_offset
+		run.eff_limit, run.eff_offset = uc.limit, uc.offset
+		defer { run.eff_limit, run.eff_offset = prev_lim, prev_off }
 		return finalize_output_rows(run, &order_stub, &uc.out_rows, emit, data)
 	}
 	return .Done

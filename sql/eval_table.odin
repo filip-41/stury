@@ -279,6 +279,10 @@ collect_table_rows :: proc(
 				run.err_msg = "unbound external source URI in FROM/JOIN"
 				return .Failed
 			}
+			if run.prog != nil && run.prog.strict_from {
+				run.err_msg = "unknown table in FROM/JOIN"
+				return .Failed
+			}
 			return .Done
 		}
 		if is_sql_null(val) {
@@ -514,6 +518,12 @@ exec_materialized_stmt :: proc(
 	sub.ec = run.ec
 	sub.ec.outer_rows = outer_rows
 	sub.out_rows.allocator = alloc
+	if lend := resolve_run_limit_offset(&sub, s); lend != .Done {
+		run.ec = sub.ec
+		run.ec.outer_rows = prev_outer
+		if sub.err_msg != "" { run.err_msg = sub.err_msg }
+		return lend
+	}
 	configure_topk(&sub, s)
 	defer {
 		run.ec = sub.ec

@@ -111,6 +111,11 @@ Cli_Flag :: enum u8 {
 	All_Sheets,
 }
 
+Schema_Ref_Map :: struct {
+	prefix: string,
+	dir:    string,
+}
+
 Options :: struct {
 	command:           Command,
 	schema_verb:       Schema_Verb,
@@ -208,6 +213,7 @@ Options :: struct {
 	plan_file:         string,
 	schema_file:       string,
 	schema_ref:        string,
+	schema_ref_maps:   [dynamic]Schema_Ref_Map,
 	schema_package:    string,
 	schema_package_set: bool,
 	old_schema:        string,
@@ -263,6 +269,7 @@ options_destroy :: proc(o: ^Options) {
 	delete(o.with_sources)
 	delete(o.positional)
 	delete(o.lib_dirs)
+	delete(o.schema_ref_maps)
 	o^ = {}
 }
 

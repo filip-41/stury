@@ -216,7 +216,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		if len(o.files) > 0 || o.filter != nil {
 			return strings.clone("serve takes no positional arguments", a)
 		}
-		if !o.serve_allow_files && (o.schema_ref != "" || len(o.lib_dirs) > 0) {
+		if !o.serve_allow_files && (o.schema_ref != "" || len(o.schema_ref_maps) > 0 || len(o.lib_dirs) > 0) {
 			return strings.clone("--schema-ref and -L/--library-path require --allow-files in serve", a)
 		}
 		if o.serve_socket == "" {
@@ -291,7 +291,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{cmd == .Run && o.jsonpath && !o.follow && (o.skip_bad || o.quarantine != ""), "--skip-bad and --quarantine cannot be combined with --jsonpath (except with --follow)"},
 		{cmd == .Run && o.jsonpath && (len(o.vars) > 0 || len(o.lib_dirs) > 0), "--arg/--argjson/--rawfile/--slurpfile and -L cannot be combined with --jsonpath"},
 		{cmd == .Run && o.schema_file != "" && o.xml_arrays != .Schema, "--schema on query runs requires --xml-arrays schema (use check --schema to validate)"},
-		{cmd == .Run && (o.schema_ref != "" || o.schema_draft != nil || o.format_assert) && o.xml_arrays != .Schema, "--schema-ref, --schema-draft, and --format-assert on query runs require --xml-arrays schema --schema <file>"},
+		{cmd == .Run && (o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert) && o.xml_arrays != .Schema, "--schema-ref, --schema-draft, and --format-assert on query runs require --xml-arrays schema --schema <file>"},
 		{len(o.with_sources) > 0 && cmd != .Run, "--with can only be used with query execution"},
 		{len(o.with_sources) > 0 && o.jsonpath, "--with cannot be combined with --jsonpath"},
 		{len(o.with_sources) > 0 && (o.stream || o.stream_errors), "--with cannot be combined with --stream"},
@@ -347,10 +347,10 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{cmd == .Fmt && (o.skip_bad || o.quarantine != ""), "--skip-bad and --quarantine only apply to filter runs and check"},
 		{cmd == .Fmt && (has_raw_opt || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.each || o.where_mode || len(o.vars) > 0 || len(o.lib_dirs) > 0), "query-only options cannot be combined with fmt"},
 		{is_check && (o.has_to || has_layout_opt || has_raw_opt || o.color_mode != .Auto || has_dsv_out_opt || o.exit_status || o.stream || o.stream_errors || o.where_mode), "output/query formatting options cannot be combined with check"},
-		{cmd == .Edit && (o.color_mode == .Never || o.explain || o.schema_file != "" || o.schema_ref != "" || o.schema_draft != nil || o.format_assert || o.skip_bad || o.quarantine != "" || o.each || o.where_mode), "option does not apply to edit"},
+		{cmd == .Edit && (o.color_mode == .Never || o.explain || o.schema_file != "" || o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.skip_bad || o.quarantine != "" || o.each || o.where_mode), "option does not apply to edit"},
 		{cmd == .Edit && has_edit_patch && (o.seq || len(o.vars) > 0 || len(o.lib_dirs) > 0), "--seq, -L, and --arg/--argjson/--rawfile/--slurpfile cannot be combined with edit --patch/--merge-patch"},
 		{is_diff && (o.has_to || has_raw_opt || o.color_mode != .Auto || has_dsv_out_opt || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.where_mode || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0 || o.skip_bad || o.quarantine != "" || o.budget.steps > 0), "option does not apply to diff"},
-		{is_infer && (o.schema_file != "" || o.schema_ref != "" || o.schema_draft != nil || o.format_assert || o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || has_raw_opt || o.color_mode != .Auto || o.grow_header || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.where_mode || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0), "option does not apply to schema infer"},
+		{is_infer && (o.schema_file != "" || o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || has_raw_opt || o.color_mode != .Auto || o.grow_header || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.where_mode || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0), "option does not apply to schema infer"},
 		{is_sample && (o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || o.seq || (.Unread_Entities in o.cli_set) || (.Non_Finite in o.cli_set) || o.grow_header || has_raw_opt || o.color_mode != .Auto || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.where_mode || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0), "option does not apply to schema sample"},
 		{is_odin && (o.has_to || has_layout_opt || has_raw_opt || o.color_mode != .Auto || has_dsv_out_opt || o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || o.seq || (.Unread_Entities in o.cli_set) || (.Non_Finite in o.cli_set) || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.where_mode || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0), "option does not apply to schema odin"},
 		{(cmd == .Edit || cmd == .Fmt) && o.in_place && o.check, "--in-place rewrites each file; --check only reads it"},
@@ -361,9 +361,18 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.files_from != "" && !can_walk_command(cmd, sv), "--files-from only applies to filter runs, check, fmt, edit, and schema infer"},
 	}
 	for r in rules2 { if r.bad { return strings.clone(r.msg, a) } }
+	filter_from_stdin := o.from_file && ((cmd == .Check && o.check_filter == "-") || (cmd != .Check && o.filter == "-"))
+	if filter_from_stdin {
+		if o.schema_file == "-" { return strings.clone("-f - and --schema - cannot both read from standard input", a) }
+		if o.files_from == "-" { return strings.clone("-f - and --files-from - cannot both read from standard input", a) }
+		if cmd != .Check && !o.null_input && len(o.files) == 0 && o.files_from == "" {
+			return strings.clone("-f - reads the filter from standard input; pass input files or -n/--null-input", a)
+		}
+	}
 	for p in o.files {
 		if o.in_place && p == "-" { return strings.clone("--in-place cannot rewrite stdin (-)", a) }
 		if o.files_from == "-" && p == "-" { return strings.clone("--files-from - reads the list of files from standard input, which then holds no input", a) }
+		if filter_from_stdin && p == "-" { return strings.clone("-f - reads the filter from standard input, which then holds no input", a) }
 	}
 	if cmd == .Edit && !has_edit_patch && o.filter == nil && !o.from_file { return strings.clone("edit needs a filter", a) }
 	if o.no_filename && !o.each { return strings.clone("--no-filename has no use without --each", a) }

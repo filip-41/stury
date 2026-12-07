@@ -146,24 +146,27 @@ run_query :: proc(
 ) -> int {
 	fast_exit := rctx_fast_exit(rctx)
 	to_e, to_ok := engine.entry_of_spec(o.to_spec)
+	is_json_lines := o.has_to && o.to_render == .None && to_ok && to_e.id == .Json && o.to_framing == .Lines
+	is_json_seq := o.has_to && o.to_render == .None && to_ok && to_e.id == .Json && o.to_framing == .Seq
 	cfg := Render_Config{
 		raw          = o.raw,
 		join         = o.join,
 		raw0         = o.raw0,
-		compact      = o.compact,
-		tab          = o.tab,
-		indent       = o.indent,
+		compact      = o.compact || is_json_lines,
+		tab          = o.tab && !is_json_lines,
+		indent       = 0 if is_json_lines else o.indent,
 		sort_keys    = o.sort_keys,
 		ascii        = o.ascii,
-		seq          = o.seq,
+		seq          = o.seq || is_json_seq,
 		no_fast_json = o.dups != .Default && o.dups != .Last,
+		dedup_all    = o.dups == .All,
 		color        = o.color_mode == .Always && !(o.has_to && (o.to_render != .None || to_e.id != .Json)),
 		colors       = DEFAULT_COLORS,
 		to_spec      = o.to_spec,
 		to_framing   = o.to_framing,
 		to_name      = o.to_name,
 		to_render    = o.to_render,
-		to_non_json  = o.has_to && o.to_render == .None && !to_e.tabular && .Columnar_Buffered_Write not_in to_e.caps && !(to_e.id == .Json && o.to_framing == .Single),
+		to_non_json  = o.has_to && o.to_render == .None && !to_e.tabular && .Columnar_Buffered_Write not_in to_e.caps && !(to_e.id == .Json && (o.to_framing == .Single || o.to_framing == .Lines || o.to_framing == .Seq)),
 		to_tabular   = o.has_to && to_ok && to_e.tabular,
 		to_columnar  = o.has_to && to_ok && .Columnar_Buffered_Write in to_e.caps,
 		one_doc      = o.has_to && to_ok && .Single_Doc_Write in to_e.caps,
@@ -192,14 +195,14 @@ run_query :: proc(
 	if o.jsonpath {
 		jp_ok: bool
 		jp_code: int
-		jp_prog, jp_ok, jp_code = compile_jsonpath_cmd(o, o.filter, stderr_w, alloc)
+		jp_prog, jp_ok, jp_code = compile_jsonpath_cmd(o, o.filter, stderr_w, alloc, stdin_override = stdin_override)
 		if !jp_ok { return jp_code }
 		plan_ptr = &jp_prog.plan
 		sh = shared_query_init_jsonpath(o, &cfg, jp_prog, &osink, stderr_w, alloc)
 	} else if o.sql {
 		sql_ok: bool
 		sql_code: int
-		sql_prog, sql_ok, sql_code = compile_sql_cmd(o, o.filter, stderr_w, alloc)
+		sql_prog, sql_ok, sql_code = compile_sql_cmd(o, o.filter, stderr_w, alloc, stdin_override = stdin_override)
 		if !sql_ok { return sql_code }
 		plan_ptr = &sql_prog.plan
 		serr: string
@@ -213,7 +216,7 @@ run_query :: proc(
 	} else {
 		cok: bool
 		ccode: int
-		jq_prog, cok, ccode = compile_jq_cmd(o, stderr_w, alloc)
+		jq_prog, cok, ccode = compile_jq_cmd(o, stderr_w, alloc, stdin_override)
 		if !cok { return ccode }
 		aopts := jq.Analyze_Options{null_input = o.null_input, slurp = o.slurp, raw_input = o.raw_input, stream = o.stream, materialize_each = true}
 		if len(o.with_sources) > 0 {

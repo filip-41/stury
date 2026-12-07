@@ -85,6 +85,7 @@ Embed_Compile_Request :: struct {
 	max_depth:       int,             // AST depth limit (0 => frontend default)
 	aux_names:       []string,        // visible outer `--with` aux source names
 	visible_vars:    []string,        // visible outer lexical/global `$var` names (jq -> ~sql)
+	has_dynamic_aux: bool,            // true when 2nd-arg binding object keys are dynamic at compile time
 	allocator:       runtime.Allocator,
 }
 

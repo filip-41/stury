@@ -1,6 +1,7 @@
 package sql
 
 import "base:runtime"
+import "core:math"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
@@ -99,6 +100,8 @@ Run :: struct {
 	joins_ready:             bool,
 	// Streaming LIMIT/OFFSET & max_outputs counters
 	stream_limit:            bool,
+	eff_limit:               i64,
+	eff_offset:              i64,
 	parallel_limit_mode:     bool, // when true, emit raw matching rows (capped at `parallel_limit_cap` if > 0) for coordinator OFFSET/LIMIT drain
 	parallel_limit_cap:      i64,
 	parallel_worker_emitted: i64,
@@ -209,7 +212,7 @@ is_parallel_topk :: proc(prog: ^Program) -> bool {
 	if s.has_aggregates || len(s.group_by) > 0 || s.having != nil || s.is_distinct {
 		return false
 	}
-	if len(s.order_by) == 0 || !s.has_limit || s.limit <= 0 {
+	if len(s.order_by) == 0 || !s.has_limit || s.limit_param != "" || s.offset_param != "" || s.limit <= 0 {
 		return false
 	}
 	off := s.offset if s.has_offset else 0
@@ -404,6 +407,9 @@ is_parallel_stream_limit :: proc(prog: ^Program) -> bool {
 	if !s.has_limit && !s.has_offset {
 		return false
 	}
+	if s.limit_param != "" || s.offset_param != "" {
+		return false
+	}
 	if s.has_limit && s.limit <= 0 {
 		return false
 	}
@@ -476,6 +482,62 @@ is_stateful_multi_row_pipeline :: proc(prog: ^Program) -> bool {
 	return s.from.source == .Unnest || s.from.source == .Embed || len(s.from.path) > 0 || len(s.joins) > 0
 }
 
+@(private)
+resolve_limit_param_val :: proc(ec: ^Eval_Ctx, param_name: string, static_val: i64, is_limit: bool) -> (val: i64, ok: bool) {
+	if param_name == "" {
+		return static_val, true
+	}
+	v := query.ABSENT
+	found := false
+	for pv in ec.params {
+		if !pv.is_aux && pv.name == param_name {
+			v, found = pv.value, true
+			break
+		}
+	}
+	if !found {
+		for pv in ec.params {
+			if pv.is_aux && pv.name == param_name {
+				v, found = pv.value, true
+				break
+			}
+		}
+	}
+	if found && query.type_of(v) == .Number {
+		if iv, ok_i := query.as_i64(v); ok_i && iv >= 0 {
+			return iv, true
+		}
+		fv := query.as_f64(v)
+		if !math.is_nan(fv) && !math.is_inf(fv, 0) && fv >= 0 && math.trunc(fv) == fv && fv < 9223372036854775808.0 {
+			return i64(fv), true
+		}
+	}
+	ec.end = .Failed
+	ec.err_msg = "LIMIT expects a non-negative integer" if is_limit else "OFFSET expects a non-negative integer"
+	return 0, false
+}
+
+@(private)
+resolve_run_limit_offset :: proc(run: ^Run, s: ^Select_Stmt) -> Run_End {
+	if s.has_limit {
+		v, ok := resolve_limit_param_val(&run.ec, s.limit_param, s.limit, true)
+		if !ok {
+			run.err_msg = run.ec.err_msg
+			return .Failed
+		}
+		run.eff_limit = v
+	}
+	if s.has_offset {
+		v, ok := resolve_limit_param_val(&run.ec, s.offset_param, s.offset, false)
+		if !ok {
+			run.err_msg = run.ec.err_msg
+			return .Failed
+		}
+		run.eff_offset = v
+	}
+	return .Done
+}
+
 run_init :: proc(run: ^Run, prog: ^Program, h: ^query.Heap, aux: []Aux_Table = nil, opts := Eval_Options{}) -> Run_End {
 	if run == nil || prog == nil || prog.stmt == nil || h == nil {
 		return .Failed
@@ -516,6 +578,9 @@ run_init :: proc(run: ^Run, prog: ^Program, h: ^query.Heap, aux: []Aux_Table = n
 	}
 
 	run.deferred_main = stmt_is_deferred(prog)
+	if lend := resolve_run_limit_offset(run, s); lend != .Done {
+		return lend
+	}
 	run.use_groups = !run.deferred_main && (s.has_aggregates || len(s.group_by) > 0 || s.having != nil)
 	run.stream_limit = !run.deferred_main && !run.use_groups && !s.is_distinct && len(s.order_by) == 0 && (s.has_limit || s.has_offset)
 	if !run.deferred_main {

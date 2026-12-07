@@ -174,7 +174,7 @@ Hook_Ctx :: struct {
 
 @(private)
 is_plain_json_output :: proc "contextless" (o: ^Options, cfg: ^Render_Config) -> bool {
-	return !o.join && !o.raw0 && !o.sort_keys && !o.ascii && !cfg.color && !o.seq &&
+	return !o.join && !o.raw0 && !o.sort_keys && !o.ascii && !cfg.color && !cfg.seq &&
 		!cfg.to_tabular && !cfg.to_columnar && !cfg.to_non_json && cfg.to_render == .None && !o.where_mode && !o.exit_status
 }
 
@@ -382,7 +382,7 @@ shared_query_init_sql :: proc(o: ^Options, cfg: ^Render_Config, prog: ^stury.Sql
 	}
 	fast_json := engine.Fast_Json_Mode.None
 	if prog.is_select_star && !o.raw && !o.skip_bad && o.budget == {} && (o.dups == .Default || o.dups == .Last) && is_plain_json_output(o, cfg) {
-		fast_json = .Compact if o.compact else (.Pretty2 if (!o.tab && o.indent == 2) else .None)
+		fast_json = .Compact if cfg.compact else (.Pretty2 if (!cfg.tab && cfg.indent == 2) else .None)
 	}
 	stury.session_init_sql(&sh.session, prog, {
 		budget            = o.budget,
@@ -441,7 +441,7 @@ shared_query_init_jq :: proc(o: ^Options, cfg: ^Render_Config, prog: ^jq.Program
 	}
 	fast_json := engine.Fast_Json_Mode.None
 	if !o.raw && !o.skip_bad && o.budget == {} && (o.dups == .Default || o.dups == .Last) && is_plain_json_output(o, cfg) {
-		fast_json = .Compact if o.compact else (.Pretty2 if (!o.tab && o.indent == 2) else .None)
+		fast_json = .Compact if cfg.compact else (.Pretty2 if (!cfg.tab && cfg.indent == 2) else .None)
 	}
 	used_tmp := jq.used_globals_of(prog, alloc)
 	need_env := len(used_tmp) == 0 || used_tmp[0]
@@ -516,7 +516,7 @@ shared_query_init_jq_borrowed :: proc(
 	}
 	fast_json := engine.Fast_Json_Mode.None
 	if !o.raw && !o.skip_bad && o.budget == {} && (o.dups == .Default || o.dups == .Last) && is_plain_json_output(o, cfg) {
-		fast_json = .Compact if o.compact else (.Pretty2 if (!o.tab && o.indent == 2) else .None)
+		fast_json = .Compact if cfg.compact else (.Pretty2 if (!cfg.tab && cfg.indent == 2) else .None)
 	}
 	stury.session_init_jq(&sh.session, parent.main_prog, plan, {
 		budget            = o.budget,

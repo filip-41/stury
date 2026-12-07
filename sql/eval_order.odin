@@ -84,14 +84,14 @@ configure_topk :: proc(run: ^Run, s: ^Select_Stmt) {
 	run.topk_verified_partial = nil
 	run.topk_verified_format = nil
 	run.order_seq = 0
-	if run.use_groups || run.stream_limit || s.is_distinct || len(s.order_by) == 0 || !s.has_limit || s.limit <= 0 {
+	if run.use_groups || run.stream_limit || s.is_distinct || len(s.order_by) == 0 || !s.has_limit || run.eff_limit <= 0 {
 		return
 	}
-	off := s.offset if s.has_offset else 0
-	if off < 0 || s.limit > MAX_TOPK_HEAP || off > MAX_TOPK_HEAP - s.limit {
+	off := run.eff_offset if s.has_offset else 0
+	if off < 0 || run.eff_limit > MAX_TOPK_HEAP || off > MAX_TOPK_HEAP - run.eff_limit {
 		return
 	}
-	run.topk_cap = int(off + s.limit)
+	run.topk_cap = int(off + run.eff_limit)
 
 	can_defer := true
 	flat_only := true
@@ -635,10 +635,10 @@ finalize_output_rows :: proc(
 		}
 	}
 
-	lo := int(min(s.offset, i64(n))) if s.has_offset else 0
+	lo := int(min(run.eff_offset, i64(n))) if s.has_offset else 0
 	hi := n
 	if s.has_limit {
-		hi = min(hi, lo + int(min(s.limit, i64(n - lo))))
+		hi = min(hi, lo + int(min(run.eff_limit, i64(n - lo))))
 	}
 	for i in lo ..< hi {
 		if !tick_step(&run.ec) {

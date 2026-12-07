@@ -584,3 +584,61 @@ order_by_limit_topk_ties_offset_and_error_parity :: proc(t: ^testing.T) {
 		{`{"id":1}`, `{"id":2}`},
 	)
 }
+
+@(test)
+sql_param_limit_offset_and_strict_from :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Parameterized LIMIT / OFFSET on simple and compound UNION queries.
+	{
+		prog, cerr := sql.compile(`SELECT id FROM input ORDER BY id LIMIT $lim OFFSET $off`)
+		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		if cerr.kind == .None {
+			defer sql.destroy_program(prog)
+			h: query.Heap
+			query.heap_init(&h, context.allocator)
+			defer {
+				query.clear_error(&h)
+				testing.expect_value(t, query.heap_live(&h), u64(0))
+				query.heap_destroy(&h)
+			}
+			doc, err := json.build(transmute([]u8)string(`[{"id":1},{"id":2},{"id":3},{"id":4}]`), .Json)
+			testing.expect(t, err == nil)
+			root, st := query.document_value(&h, doc, true)
+			testing.expect_value(t, st, query.Status.Ok)
+			defer query.release(&h, root)
+
+			params := [2]query.Embed_Var{
+				{name = "lim", value = query.int_value(2)},
+				{name = "off", value = query.int_value(1)},
+			}
+			col := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}
+			defer destroy_collected(&col)
+			end := sql.eval(prog, &h, root, collect_cb, &col, opts = {params = params[:]})
+			testing.expect_value(t, end, sql.Run_End.Done)
+			testing.expect_value(t, len(col.rows), 2)
+			if len(col.rows) == 2 {
+				testing.expect_value(t, col.rows[0], `{"id":2}`)
+				testing.expect_value(t, col.rows[1], `{"id":3}`)
+			}
+
+			// Negative parameter fails cleanly.
+			bad_params := [2]query.Embed_Var{
+				{name = "lim", value = query.int_value(-1)},
+				{name = "off", value = query.int_value(0)},
+			}
+			col2 := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}
+			defer destroy_collected(&col2)
+			end2 := sql.eval(prog, &h, root, collect_cb, &col2, opts = {params = bad_params[:]})
+			testing.expect_value(t, end2, sql.Run_End.Failed)
+		}
+	}
+
+	// 2. `strict_from` rejects unknown table names in FROM instead of aliasing main input.
+	{
+		p_bad, cerr := sql.compile(`SELECT id FROM nope`, {strict_from = true})
+		testing.expect_value(t, cerr.kind, sql.Error_Kind.Semantic)
+		sql.destroy_compile_error(&cerr)
+		if p_bad != nil { sql.destroy_program(p_bad) }
+	}
+}

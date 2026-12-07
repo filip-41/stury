@@ -3,6 +3,7 @@ package sql
 import "base:runtime"
 import "core:mem"
 import "core:strconv"
+import "core:strings"
 import "stury:lib/query"
 
 // Bounded-depth recursive-descent SQL parser and compiler entry point (`compile`).
@@ -396,8 +397,10 @@ parse_order_by_and_limit :: proc(
 	p: ^Parser,
 	order_out: ^[]Order_Item,
 	limit_out: ^i64,
+	limit_param_out: ^string,
 	has_limit_out: ^bool,
 	offset_out: ^i64,
+	offset_param_out: ^string,
 	has_offset_out: ^bool,
 ) -> bool {
 	if p_eat_kw(p, "ORDER") {
@@ -444,20 +447,22 @@ parse_order_by_and_limit :: proc(
 	// Optional LIMIT / OFFSET (either order)
 	for _ in 0 ..< 2 {
 		if !has_limit_out^ && p_eat_kw(p, "LIMIT") {
-			n, ok := parse_nonneg_int(p, "LIMIT")
+			n, param, ok := parse_nonneg_int_or_param(p, "LIMIT")
 			if !ok {
 				return false
 			}
 			limit_out^ = n
+			limit_param_out^ = param
 			has_limit_out^ = true
 			continue
 		}
 		if !has_offset_out^ && p_eat_kw(p, "OFFSET") {
-			n, ok := parse_nonneg_int(p, "OFFSET")
+			n, param, ok := parse_nonneg_int_or_param(p, "OFFSET")
 			if !ok {
 				return false
 			}
 			offset_out^ = n
+			offset_param_out^ = param
 			has_offset_out^ = true
 			continue
 		}
@@ -548,13 +553,13 @@ parse_set_query :: proc(p: ^Parser) -> ^Select_Stmt {
 	}
 	if !p_is_kw(p, "UNION") {
 		if !first_paren {
-			if !parse_order_by_and_limit(p, &first.order_by, &first.limit, &first.has_limit, &first.offset, &first.has_offset) {
+			if !parse_order_by_and_limit(p, &first.order_by, &first.limit, &first.limit_param, &first.has_limit, &first.offset, &first.offset_param, &first.has_offset) {
 				return nil
 			}
 		} else if p_is_kw(p, "ORDER") || p_is_kw(p, "LIMIT") || p_is_kw(p, "OFFSET") {
 			if len(first.set_branches) > 0 {
 				if len(first.set_order_by) == 0 && !first.has_set_limit && !first.has_set_offset {
-					if !parse_order_by_and_limit(p, &first.set_order_by, &first.set_limit, &first.has_set_limit, &first.set_offset, &first.has_set_offset) {
+					if !parse_order_by_and_limit(p, &first.set_order_by, &first.set_limit, &first.set_limit_param, &first.has_set_limit, &first.set_offset, &first.set_offset_param, &first.has_set_offset) {
 						return nil
 					}
 				} else {
@@ -562,7 +567,7 @@ parse_set_query :: proc(p: ^Parser) -> ^Select_Stmt {
 					return nil
 				}
 			} else if len(first.order_by) == 0 && !first.has_limit && !first.has_offset {
-				if !parse_order_by_and_limit(p, &first.order_by, &first.limit, &first.has_limit, &first.offset, &first.has_offset) {
+				if !parse_order_by_and_limit(p, &first.order_by, &first.limit, &first.limit_param, &first.has_limit, &first.offset, &first.offset_param, &first.has_offset) {
 					return nil
 				}
 			} else {
@@ -615,7 +620,7 @@ parse_set_query :: proc(p: ^Parser) -> ^Select_Stmt {
 		branches = merged
 	}
 	first.set_branches = branches[:]
-	if !parse_order_by_and_limit(p, &first.set_order_by, &first.set_limit, &first.has_set_limit, &first.set_offset, &first.has_set_offset) {
+	if !parse_order_by_and_limit(p, &first.set_order_by, &first.set_limit, &first.set_limit_param, &first.has_set_limit, &first.set_offset, &first.set_offset_param, &first.has_set_offset) {
 		return nil
 	}
 	return first
@@ -709,21 +714,33 @@ parse_select_core :: proc(p: ^Parser) -> ^Select_Stmt {
 }
 
 @(private = "file")
-parse_nonneg_int :: proc(p: ^Parser, clause: string) -> (i64, bool) {
+parse_nonneg_int_or_param :: proc(p: ^Parser, clause: string) -> (i64, string, bool) {
 	tok := p.cur
+	if tok.kind == .Ident {
+		raw := token_raw(p.src, tok)
+		if len(raw) > 1 && raw[0] == '$' {
+			p_advance(p)
+			pname, aerr := strings.clone(raw[1:], p.alloc)
+			if aerr != nil {
+				p_fail(p, .Memory, "out of memory", tok)
+				return 0, "", false
+			}
+			return 0, pname, true
+		}
+	}
 	if tok.kind != .Int {
 		msg := "LIMIT expects a non-negative integer" if clause == "LIMIT" else "OFFSET expects a non-negative integer"
 		p_fail(p, .Syntax, msg, tok)
-		return 0, false
+		return 0, "", false
 	}
 	p_advance(p)
 	n, ok := strconv.parse_i64_of_base(token_raw(p.src, tok), 10)
 	if !ok || n < 0 {
 		msg := "invalid LIMIT integer" if clause == "LIMIT" else "invalid OFFSET integer"
 		p_fail(p, .Syntax, msg, tok)
-		return 0, false
+		return 0, "", false
 	}
-	return n, true
+	return n, "", true
 }
 
 @(private)

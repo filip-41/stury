@@ -550,7 +550,7 @@ apply_root_aux_record_caps :: proc(ds: ^Demand_Set, s: ^Select_Stmt) {
 		return
 	}
 	if len(s.set_branches) > 0 {
-		if len(s.set_order_by) > 0 || !s.has_set_limit || s.set_limit < 0 {
+		if len(s.set_order_by) > 0 || !s.has_set_limit || s.set_limit_param != "" || s.set_offset_param != "" || s.set_limit < 0 {
 			return
 		}
 		for br in s.set_branches {
@@ -570,6 +570,9 @@ apply_root_aux_record_caps :: proc(ds: ^Demand_Set, s: ^Select_Stmt) {
 			if !is_simple_aux_scan(b) || (bi > 0 && len(b.set_branches) > 0) {
 				continue
 			}
+			if b.limit_param != "" || b.offset_param != "" {
+				continue
+			}
 			blim := outer_cap
 			if b.has_limit && b.limit >= 0 {
 				blim = min(blim, u64(b.limit))
@@ -582,7 +585,7 @@ apply_root_aux_record_caps :: proc(ds: ^Demand_Set, s: ^Select_Stmt) {
 		}
 		return
 	}
-	if is_simple_aux_scan(s) && s.has_limit && s.limit >= 0 {
+	if is_simple_aux_scan(s) && s.has_limit && s.limit_param == "" && s.offset_param == "" && s.limit >= 0 {
 		lim := u64(s.limit)
 		off := u64(s.offset) if (s.has_offset && s.offset > 0) else 0
 		if off <= max(u64) - lim {

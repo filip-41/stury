@@ -309,6 +309,12 @@ route_dups_where_facts_and_serial_eval_ctx :: proc(t: ^testing.T) {
 		testing.expect_value(t, d_lines_ref.demand_mode, query.Demand_Mode.Whole)
 		testing.expect(t, .Dups_Need_Build in d_lines_ref.whys)
 
+		d_bad := engine.decide(&plan.contract, nil, .Single)
+		testing.expect_value(t, d_bad.kind, engine.Route_Kind.Unsupported)
+		testing.expect_value(t, d_bad.primary_why, engine.Route_Why.Unknown_Spec)
+		eres := engine.execute(&plan.contract, &d_bad, transmute([]u8)string(`{}`))
+		testing.expect_value(t, eres.err, engine.Exec_Error.Unsupported)
+
 		// CSV has `.Names_Ahead` so `dups == .Refuse` stays `.Projection_Direct`,
 		// whereas `dups == .All` forces `.Whole` (since DSV `records_scan` refuses `.All`).
 		d_csv_ref := engine.decide(&plan.contract, dsv.Spec.Csv, .Lines, {dups = .Refuse})

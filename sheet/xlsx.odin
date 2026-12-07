@@ -20,6 +20,7 @@ Xlsx_Rel :: struct {
 	id:                string,
 	target:            string,
 	is_shared_strings: bool,
+	is_styles:         bool,
 }
 
 @(private)
@@ -95,10 +96,11 @@ xlsx_parse :: proc(
 		}
 		delete(refs)
 	}
-	wb_tol := xlsx_parse_workbook_xml(wb_bytes, &refs, max_depth, lax_utf8, &steps, step_limit, allocator) or_return
+	date_1904 := false
+	wb_tol := xlsx_parse_workbook_xml(wb_bytes, &refs, &date_1904, max_depth, lax_utf8, &steps, step_limit, allocator) or_return
 	if wb_tol { wb.tolerated = true }
 
-	// 3. Parse `xl/_rels/workbook.xml.rels` and resolve sheet + sharedStrings target paths.
+	// 3. Parse `xl/_rels/workbook.xml.rels` and resolve sheet + sharedStrings + styles target paths.
 	rels_bytes := zip_extract(&z, rels_entry, &entry_buf, opts.budget, &inflated_total, allocator) or_return
 	rels := make([dynamic]Xlsx_Rel, allocator)
 	defer {
@@ -113,10 +115,19 @@ xlsx_parse :: proc(
 
 	ss_target := ""
 	defer delete(ss_target, allocator)
+	styles_target := ""
+	defer delete(styles_target, allocator)
 	for rel in rels {
 		if rel.is_shared_strings && len(ss_target) == 0 {
 			if resolved, rerr := xlsx_resolve_target(rel.target, allocator); rerr == nil {
 				ss_target = resolved
+			} else if ae, is_ae := rerr.(runtime.Allocator_Error); is_ae {
+				return ae
+			}
+		}
+		if rel.is_styles && len(styles_target) == 0 {
+			if resolved, rerr := xlsx_resolve_target(rel.target, allocator); rerr == nil {
+				styles_target = resolved
 			} else if ae, is_ae := rerr.(runtime.Allocator_Error); is_ae {
 				return ae
 			}
@@ -183,6 +194,26 @@ xlsx_parse :: proc(
 		if ss_tol { wb.tolerated = true }
 	}
 
+	// 5b. Load optional styles (`xl/styles.xml`) to decode Excel date/time serial cells.
+	styles := Xlsx_Styles{
+		xf_kinds  = make([dynamic]Xlsx_Date_Kind, allocator),
+		date_1904 = date_1904,
+	}
+	defer xlsx_styles_destroy(&styles)
+	st_entry: ^Zip_Entry
+	has_st: bool
+	if len(styles_target) > 0 {
+		st_entry, has_st = zip_find(&z, styles_target)
+	}
+	if !has_st {
+		st_entry, has_st = zip_find(&z, "xl/styles.xml")
+	}
+	if has_st {
+		st_bytes := zip_extract(&z, st_entry, &entry_buf, opts.budget, &inflated_total, allocator) or_return
+		st_tol := xlsx_parse_styles_xml(st_bytes, &styles, max_depth, lax_utf8, &steps, step_limit, allocator) or_return
+		if st_tol { wb.tolerated = true }
+	}
+
 	// 6. Parse each selected worksheet XML.
 	total_cells := u64(0)
 	for si in selected {
@@ -209,6 +240,7 @@ xlsx_parse :: proc(
 		ws_tol := xlsx_parse_worksheet(
 			ws_bytes,
 			&ss,
+			&styles,
 			wb,
 			sheet_ptr,
 			sopts.no_header,
@@ -229,6 +261,7 @@ xlsx_parse :: proc(
 xlsx_parse_workbook_xml :: proc(
 	xml_bytes: []u8,
 	refs: ^[dynamic]Xlsx_Sheet_Ref,
+	date_1904: ^bool,
 	max_depth: u64,
 	lax_utf8: bool,
 	steps: ^u64,
@@ -261,6 +294,14 @@ xlsx_parse_workbook_xml :: proc(
 					return false, fault_at(0, .Bad_Workbook)
 				}
 				saw_workbook = true
+			} else if loc == "workbookPr" && (xr.depth + (1 if tok.self_closing else 0)) == 2 {
+				attrs := xml_attrs(&xr)
+				if d_attr, has_d := xml_find_attr(attrs, "date1904"); has_d {
+					ds := xml_attr_value(d_attr, &scratch) or_return
+					if ds == "1" || ds == "true" || ds == "TRUE" {
+						date_1904^ = true
+					}
+				}
 			} else if !in_sheets && loc == "sheets" && !tok.self_closing && xr.depth == 2 {
 				in_sheets = true
 				sheets_depth = xr.depth
@@ -344,9 +385,11 @@ xlsx_parse_rels_xml :: proc(
 				continue
 			}
 			is_ss := false
+			is_st := false
 			if type_attr, has_type := xml_find_attr(attrs, "Type"); has_type {
 				ts := xml_attr_value(type_attr, &scratch) or_return
 				is_ss = strings.has_suffix(ts, "/sharedStrings")
+				is_st = strings.has_suffix(ts, "/styles")
 			}
 			id_s := xml_attr_value(id_attr, &scratch) or_return
 			id_copy, ierr := strings.clone(id_s, allocator)
@@ -361,7 +404,7 @@ xlsx_parse_rels_xml :: proc(
 				delete(id_copy, allocator)
 				return false, tcerr
 			}
-			if _, aerr := append(rels, Xlsx_Rel{id = id_copy, target = tgt_copy, is_shared_strings = is_ss}); aerr != nil {
+			if _, aerr := append(rels, Xlsx_Rel{id = id_copy, target = tgt_copy, is_shared_strings = is_ss, is_styles = is_st}); aerr != nil {
 				delete(id_copy, allocator)
 				delete(tgt_copy, allocator)
 				return false, aerr

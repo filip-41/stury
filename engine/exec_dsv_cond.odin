@@ -2,6 +2,7 @@ package engine
 
 import "base:intrinsics"
 import "base:runtime"
+import "core:math"
 import "stury:dsv"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
@@ -102,12 +103,43 @@ eval_dsv_cmp_cell :: proc(
 	has_col: bool,
 	c: dsv.Cell,
 	cmp: query.Simple_Compare,
+	infer: bool,
+	cmp_num_pred: Numeric_Pred,
 	stack: []u8,
 	scratch: ^[dynamic]u8,
 ) -> (matched, astray: bool, aerr: runtime.Allocator_Error) {
 	lit_type := query.type_of(cmp.literal)
 	if nm, slow, nh := compare_null_prologue(!has_col || (c.lo == c.hi && !c.quoted), lit_type, cmp); nh {
 		return nm, slow, nil
+	}
+	if infer && !c.quoted && !c.has_esc {
+		tok := tape.infer_token(raw_data(src), u64(c.lo), u32(c.hi - c.lo))
+		#partial switch tok.kind {
+		case .True, .False:
+			if cmp.op == .Eq || cmp.op == .Ne {
+				eq := (tok.kind == .True && lit_type == .True) || (tok.kind == .False && lit_type == .False)
+				return eq if cmp.op == .Eq else !eq, false, nil
+			}
+			if intrinsics.expect(cmp.sql_nulls, false) && lit_type != .True && lit_type != .False {
+				return false, false, nil
+			}
+			return false, true, nil
+		case .Number:
+			if lit_type != .Number {
+				if cmp.op == .Eq || cmp.op == .Ne {
+					return cmp.op == .Ne, false, nil
+				}
+				if intrinsics.expect(cmp.sql_nulls, false) {
+					return false, false, nil
+				}
+				return false, true, nil
+			}
+			if !cmp_num_pred.active {
+				return false, true, nil
+			}
+			m, bad := eval_dsv_num_pred_cell(src[c.lo:c.hi], cmp_num_pred)
+			return m, bad, nil
+		}
 	}
 	if cmp.op == .Eq || cmp.op == .Ne {
 		if lit_type != .String {
@@ -184,15 +216,19 @@ exec_dsv_conditional_parallel :: proc(
 	opts: ^Exec_Options,
 ) -> (res: Exec_Result, tail_pos: u64, handled: bool) {
 	dspec, is_dsv := dec.spec.(dsv.Spec)
-	if !is_dsv || !dsv_fast_eligible(dspec, ro, opts) {
+	if !is_dsv || !dsv_fast_eligible(dspec, ro, opts, allow_infer = true) {
 		return {}, 0, false
 	}
 	if !opts.coalesce_emit {
 		return {}, 0, false
 	}
+	infer := false
+	if dopts, has_d := ro.format.(tape.Dsv_Options); has_d {
+		infer = dopts.infer
+	}
 
 	// Determine whether we can emit matching rows directly as CSV/TSV or compact/pretty2 JSON.
-	direct_tab := opts.direct_tabular_cond && (opts.direct_out == .Csv || opts.direct_out == .Tsv) && opts.direct_append_nl
+	direct_tab := !infer && opts.direct_tabular_cond && (opts.direct_out == .Csv || opts.direct_out == .Tsv) && opts.direct_append_nl
 	direct_json := !direct_tab && opts.fast_json != .None && !dec.keep_facts && !dec.keep_origins
 	if !direct_tab && !direct_json {
 		return {}, 0, false
@@ -265,41 +301,57 @@ exec_dsv_conditional_parallel :: proc(
 
 	need_header := direct_tab && opts.direct_csv_header
 
+	cmp_num_pred: Numeric_Pred
+	if pmode == .Simple_Cmp && infer && query.type_of(cw.cmp.literal) == .Number {
+		if lit_i, ok_i := query.as_i64(cw.cmp.literal); ok_i {
+			cmp_num_pred = {active = true, op = cw.cmp.op, rhs_is_int = true, rhs_i64 = lit_i}
+		} else {
+			lit_f := query.as_f64(cw.cmp.literal)
+			if !math.is_nan(lit_f) {
+				cmp_num_pred = {active = true, op = cw.cmp.op, rhs_is_int = false, rhs_f64 = lit_f}
+			}
+		}
+	}
+
 	Cond_Job :: struct {
-		src:         []u8,
-		dspec:       dsv.Spec,
-		delim:       u8,
-		width:       int,
-		opts:        ^Exec_Options,
-		cw:          ^query.Conditional_Whole,
-		num_pred:    Numeric_Pred,
-		pmode:       Pred_Mode,
-		pred_col:    int,
-		direct_tab:  bool,
-		need_header: bool,
-		out_mode:    Direct_Output,
-		leads:       [][]u8,
-		leads_total: int,
-		pretty:      bool,
-		alloc_wrap:  hook.Locked_Allocator,
+		src:          []u8,
+		dspec:        dsv.Spec,
+		delim:        u8,
+		width:        int,
+		opts:         ^Exec_Options,
+		cw:           ^query.Conditional_Whole,
+		num_pred:     Numeric_Pred,
+		cmp_num_pred: Numeric_Pred,
+		pmode:        Pred_Mode,
+		pred_col:     int,
+		direct_tab:   bool,
+		need_header:  bool,
+		out_mode:     Direct_Output,
+		leads:        [][]u8,
+		leads_total:  int,
+		pretty:       bool,
+		infer:        bool,
+		alloc_wrap:   hook.Locked_Allocator,
 	}
 
 	job := Cond_Job{
-		src         = src,
-		dspec       = dspec,
-		delim       = hdr.delim,
-		width       = hdr.width,
-		opts        = opts,
-		cw          = cw,
-		num_pred    = num_pred,
-		pmode       = pmode,
-		pred_col    = pred_col,
-		direct_tab  = direct_tab,
-		need_header = need_header,
-		out_mode    = opts.direct_out,
-		leads       = leads,
-		leads_total = len(leads_buf),
-		pretty      = pretty,
+		src          = src,
+		dspec        = dspec,
+		delim        = hdr.delim,
+		width        = hdr.width,
+		opts         = opts,
+		cw           = cw,
+		num_pred     = num_pred,
+		cmp_num_pred = cmp_num_pred,
+		pmode        = pmode,
+		pred_col     = pred_col,
+		direct_tab   = direct_tab,
+		need_header  = need_header,
+		out_mode     = opts.direct_out,
+		leads        = leads,
+		leads_total  = len(leads_buf),
+		pretty       = pretty,
+		infer        = infer,
 	}
 	hook.locked_allocator_init(&job.alloc_wrap, opts.allocator)
 
@@ -334,7 +386,7 @@ exec_dsv_conditional_parallel :: proc(
 			slot.has_last, slot.last_falsy = true, false
 			return true
 		}
-		if !append_dsv_row_as_json_obj(slot, j.src, j.dspec, j.leads, j.leads_total, j.pretty, row, cells, stack_dec) {
+		if !append_dsv_row_as_json_obj(slot, j.src, j.dspec, j.leads, j.leads_total, j.pretty, row, cells, stack_dec, j.infer) {
 			return false
 		}
 		slot.emitted += 1
@@ -408,7 +460,7 @@ exec_dsv_conditional_parallel :: proc(
 				matched = m
 			} else {
 				cell := cells[pred_col] if pred_col >= 0 else dsv.Cell{}
-				m, bad_cmp, derr := eval_dsv_cmp_cell(j.src, j.dspec, pred_col >= 0, cell, cmp, stack_dec[:], &slot.scratch)
+				m, bad_cmp, derr := eval_dsv_cmp_cell(j.src, j.dspec, pred_col >= 0, cell, cmp, j.infer, j.cmp_num_pred, stack_dec[:], &slot.scratch)
 				if derr != nil {
 					slot.err, slot.rerr = .No_Memory, derr
 					return

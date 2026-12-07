@@ -189,7 +189,7 @@ $ stury edit '(css("a.ad") | .&href) = "/sale"' page.html
 
 ### Validate data, check filters, and catch breaking changes in CI
 
-`stury check` validates any format against JSON Schema (drafts 4–2020-12), SQL `CREATE TABLE` DDL, or XML XSD/DTD. You can also type-check jq filters against a schema before data exists, generate fixtures (`schema sample`), infer schemas (`schema infer`), diff documents or inferred shapes (`diff --shape`), and prove backward/forward schema compatibility (`schema diff --compat`).
+`stury check` validates any format against JSON Schema (drafts 4–2020-12), SQL `CREATE TABLE` DDL, or XML XSD/DTD. You can also statically check jq, SQL, and JSONPath filters against a schema before data exists (unknown-property checks apply to closed object schemas such as `"additionalProperties": false`, DDL, or XSD), generate fixtures (`schema sample`), infer schemas (`schema infer`), diff documents or inferred shapes (`diff --shape`), and prove backward/forward schema compatibility (`schema diff --compat`).
 
 ![Validating NDJSON against JSON Schema, catching a typo in a jq filter, and proving schema compatibility](docs/demo/schema.gif)
 
@@ -313,7 +313,7 @@ Every format below supports strict `validate`, DOM `build`, `write`, and typed O
 | Spreadsheets (`stury:sheet`) | `xlsx`, `ods` (`--sheet`, `--all-sheets`) | None | Rewrite only | Row scan | ✓ |
 
 - **Output-only renderers:** `--to table` (aligned text table) and `--to markdown` (Markdown pipe table).
-- **Transparent decompression:** `.gz` and `.zst` inputs decompress automatically for all formats.
+- **Transparent decompression:** `.gz` and `.zst` inputs decompress automatically for all formats (standard Zstandard frames without custom dictionaries; 128 MiB max window, bounded by `--max-memory` / 256 MiB default).
 - **Edits:** lossless formats splice only changed bytes back into the original input (refusing edits that cannot keep layout unless `--reflow` is set); rewrite-only formats must be written whole via `--to` or `write`.
 
 ---
@@ -367,7 +367,7 @@ Where peers win: `simdjson` builds JSON DOMs faster on AVX-512 x86-64 CPUs (stur
 
 ## Library, C ABI, and WebAssembly
 
-Clone stury and pass `-collection:stury=vendor/stury`. Import `stury:stury` for dynamic dispatch across all formats, or individual packages (`stury:json`, `stury:yaml`, `stury:toml`, `stury:parquet`, `stury:sheet`, `stury:jq`, `stury:sql`, `stury:lib/schema/model`, …) for dead-stripping. There is no global state, and `validate` does not allocate.
+Clone stury and pass `-collection:stury=vendor/stury`. Import `stury:stury` for dynamic dispatch across all formats, or individual packages (`stury:json`, `stury:yaml`, `stury:toml`, `stury:parquet`, `stury:sheet`, `stury:jq`, `stury:sql`, `stury:lib/schema/model`, …) for dead-stripping. There is no mutable global state (only read-once CPU/page-size probes), and `validate` does not allocate.
 
 <details open>
 <summary><b>Odin (<code>stury:stury</code>)</b></summary>
@@ -417,7 +417,7 @@ main :: proc() {
 <details>
 <summary><b>C99 / C++11 / Python (<code>libstury</code>) and WebAssembly</b></summary>
 
-`capi/stury.h` provides a C99/C11/C\+\+11 ABI with caller-owned arenas and no global state (`make test-capi`; see [docs/capi.md](docs/capi.md)):
+`capi/stury.h` provides a C99/C11/C\+\+11 ABI with caller-owned arenas and no mutable global state (`make test-capi`; see [docs/capi.md](docs/capi.md)):
 
 ```c
 #include "capi/stury.h"

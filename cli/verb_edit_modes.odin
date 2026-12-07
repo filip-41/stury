@@ -263,6 +263,27 @@ edit_tabular_file :: proc(
 }
 
 @(private)
+// Reports whether YAML bytes already start with a directive (`%...`) or document-start marker (`---`),
+// skipping an optional UTF-8 BOM, whitespace, and leading `# ...` comment lines.
+yaml_has_doc_start :: proc(b: []u8) -> bool {
+	i := 0
+	if len(b) >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf { i = 3 }
+	for i < len(b) {
+		for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') { i += 1 }
+		if i < len(b) && b[i] == '#' {
+			for i < len(b) && b[i] != '\n' { i += 1 }
+			continue
+		}
+		break
+	}
+	if i >= len(b) { return false }
+	if b[i] == '%' { return true }
+	if i + 3 <= len(b) && b[i] == '-' && b[i + 1] == '-' && b[i + 2] == '-' {
+		return i + 3 == len(b) || b[i + 3] == ' ' || b[i + 3] == '\t' || b[i + 3] == '\r' || b[i + 3] == '\n'
+	}
+	return false
+}
+
 edit_slurp_records :: proc(
 	o: ^Options,
 	sh: ^Shared_Query_State,
@@ -355,8 +376,6 @@ edit_slurp_records :: proc(
 			ck, elem, more, ns := query.cursor_next(h, &c)
 			if ns != .Ok || !more { break }
 			query.release(h, ck)
-			if fr == .Seq { append(&out, 0x1e) }
-			if e.family == .Yaml && idx > 0 { append(&out, "---\n") }
 			buf := make([dynamic]u8, 0, 128, alloc)
 			ok, emsg := write_value_as_format(h, elem, sp, wopts, &buf, {}, int(o.budget.depth), alloc)
 			query.release(h, elem)
@@ -366,6 +385,8 @@ edit_slurp_records :: proc(
 				delete(emsg, alloc)
 				return nil, false, EXIT_RUNTIME
 			}
+			if fr == .Seq { append(&out, 0x1e) }
+			if e.family == .Yaml && idx > 0 && !yaml_has_doc_start(buf[:]) { append(&out, "---\n") }
 			append(&out, ..buf[:])
 			need_nl := !e.binary && (len(buf) == 0 || buf[len(buf) - 1] != '\n')
 			delete(buf)
@@ -390,7 +411,7 @@ run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		fmt.wprintln(stderr_w, "stury: edit requires a jq filter")
 		return EXIT_USAGE
 	}
-	prog, cok, ccode := compile_jq_cmd(o, stderr_w, alloc)
+	prog, cok, ccode := compile_jq_cmd(o, stderr_w, alloc, stdin_override)
 	if !cok { return ccode }
 	defer if !fast_exit { jq.destroy_program(prog) }
 

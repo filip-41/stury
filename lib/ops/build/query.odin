@@ -439,3 +439,96 @@ query_free :: proc(q: ^Query) {
 	free_list(q, &q.pairs)
 	free_list(q, &q.made)
 }
+
+// Marks a pruned columnar row document (`qdoc`) as partial with full root column count `ncols_total`
+// and appends any pruned-away `missing_names` to `qdoc.partial` (allocating from arena `balloc`).
+@(require_results)
+finalize_pruned_row :: proc(
+	qdoc: ^tape.Document,
+	ncols_total: int,
+	missing_names: []string,
+	dups: tape.Duplicates,
+	balloc: runtime.Allocator,
+) -> tape.Error {
+	qdoc.nodes[0].spelling = (qdoc.nodes[0].spelling & tape.CONTAINER_STYLE) | tape.CONTAINER_PARTIAL | u16(min(ncols_total, int(tape.MAX_CHILDREN)))
+	if ncols_total >= int(tape.MAX_CHILDREN) {
+		if len(qdoc.counts) > 0 && qdoc.counts[0].node == tape.ROOT {
+			qdoc.counts[0].count = u32(ncols_total)
+		} else {
+			need_n := len(qdoc.counts) + 1
+			craw, cerr := tape.alloc_exact(need_n * size_of(tape.Child_Count), align_of(tape.Child_Count), balloc)
+			if cerr != nil { return cerr }
+			new_counts := ([^]tape.Child_Count)(raw_data(craw))[:need_n]
+			new_counts[0] = {node = tape.ROOT, count = u32(ncols_total)}
+			copy(new_counts[1:], qdoc.counts)
+			qdoc.counts = new_counts
+		}
+	}
+	if len(missing_names) > 0 {
+		old := qdoc.partial
+		paths := max(len(old.starts) - 1, 0) if old != nil else 0
+		old_answers := old.answers if old != nil else nil
+		old_kept := old.kept if old != nil else nil
+		old_missing := old.missing if old != nil else nil
+		old_names := old.names if old != nil else nil
+		use_dups := old.dups if old != nil else dups
+		facts := old.facts if old != nil else true
+		max_names := int(max(u32)) when size_of(int) > 4 else max(int)
+		add_bytes := 0
+		for m in missing_names {
+			if len(m) > max_names - add_bytes {
+				return .Out_Of_Memory
+			}
+			add_bytes += len(m)
+		}
+		if len(old_names) > max_names - add_bytes {
+			return .Out_Of_Memory
+		}
+		p, perr := tape.partial_block(
+			paths,
+			len(old_answers),
+			len(old_kept),
+			len(missing_names) + len(old_missing),
+			add_bytes + len(old_names),
+			use_dups,
+			balloc,
+		)
+		if perr != nil { return perr }
+		p.facts = facts
+		if old != nil {
+			copy(p.starts, old.starts)
+			copy(p.answers, old_answers)
+			copy(p.kept, old_kept)
+		}
+		nw := 0
+		for m, i in missing_names {
+			copy(p.names[nw:], m)
+			p.missing[i] = {node = tape.ROOT, lo = u32(nw), n = u32(len(m))}
+			nw += len(m)
+		}
+		if len(old_missing) > 0 {
+			copy(p.names[nw:], old_names)
+			for om, i in old_missing {
+				p.missing[len(missing_names) + i] = {node = om.node, lo = om.lo + u32(nw), n = om.n}
+			}
+		}
+		qdoc.partial = p
+	}
+	return nil
+}
+
+// Reports whether already-decoded columnar batch columns (`loaded`, nil meaning all columns) cover `want`.
+keep_cols_covered :: proc "contextless" (loaded: []bool, want: []bool, want_all: bool) -> bool {
+	if loaded == nil {
+		return true
+	}
+	if want_all || len(loaded) != len(want) {
+		return false
+	}
+	for w, i in want {
+		if w && !loaded[i] {
+			return false
+		}
+	}
+	return true
+}

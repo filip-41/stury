@@ -32,6 +32,7 @@ Render_Config :: struct {
 	seq:          bool,
 	color:        bool,
 	no_fast_json: bool,
+	dedup_all:    bool,
 	to_non_json:  bool,
 	to_tabular:   bool,
 	to_columnar:  bool,
@@ -112,8 +113,8 @@ make_write_opts :: proc(o: ^Options, sp: engine.Spec, indent_val: i8) -> engine.
 	tab := o.tab && !o.compact
 	switch e.family {
 	case .Json:
-		fr := engine.Write_Record_Framing.Seq if (o.seq || o.to_framing == .Seq) else (.Lines if (o.to_framing == .Lines && (o.compact || strings.equal_fold(o.to_name, "ndjson"))) else .None)
-		return {indent = ind, tab = tab, sort_keys = o.sort_keys, ascii = o.ascii, framing = fr}
+		fr := engine.Write_Record_Framing.Seq if (o.seq || o.to_framing == .Seq) else (.Lines if o.to_framing == .Lines else .None)
+		return {indent = 0 if fr == .Lines else ind, tab = false if fr == .Lines else tab, sort_keys = o.sort_keys, ascii = o.ascii, framing = fr}
 	case .Toml:    return {indent = ind if (o.indent_set || o.tab) else 0, tab = tab, sort_keys = o.sort_keys, ascii = o.ascii}
 	case .Xml:     return {indent = ind, tab = tab, ascii = o.ascii}
 	case .Dsv:     return {sort_keys = o.sort_keys, grow_header = o.grow_header, format = o.dsv_out if o.dsv_out_set else nil}

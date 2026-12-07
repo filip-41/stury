@@ -159,6 +159,7 @@ execute :: proc(
 	case .Projection_Direct: return exec_projection_direct(plan, decision, src, &eff)
 	case .Conditional_Whole: return exec_conditional_whole(plan, decision, src, &eff)
 	case .Files_Parallel:    return {err = .Unsupported}
+	case .Unsupported:       return {err = .Unsupported}
 	}
 	return {err = .Unsupported}
 }

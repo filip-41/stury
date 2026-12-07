@@ -723,3 +723,159 @@ cli_audit_regressions_redact_file_refs_diff_stdin_and_wide_edit :: proc(t: ^test
 		testing.expect(t, strings.count(r.stdout, `"dec":0.123456789012345678901234567890`) == 2, r.stdout)
 	}
 }
+
+@(test)
+review_fixes_2026_12_07_regressions :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	td := make_tmp_dir(t)
+	defer drop_tmp_dir(td)
+
+	// 1. YAML flow-mapping replacement preserves inserted keys.
+	{
+		yf := write_tmp_file(t, td, "flow.yaml", transmute([]u8)string("a: {b: 1}\n"))
+		defer delete(yf)
+		r := invoke({"edit", `.a = {c: 1, d: 2}`, yf})
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "a: {c: 1, d: 2}\n")
+	}
+
+	// 2. `edit -s` and `--from yaml --to yaml` on multi-doc YAML do not duplicate `---`.
+	{
+		mf := write_tmp_file(t, td, "multi.yaml", transmute([]u8)string("---\na: 1\n---\nb: 2\n"))
+		defer delete(mf)
+		r1 := invoke({"edit", "-s", ".", mf})
+		defer run_out_destroy(&r1)
+		testing.expect_value(t, r1.code, 0)
+		testing.expect_value(t, r1.stdout, "---\na: 1\n---\nb: 2\n")
+
+		r2 := invoke({"--from", "yaml", "--to", "yaml", ".", mf})
+		defer run_out_destroy(&r2)
+		testing.expect_value(t, r2.code, 0)
+		testing.expect_value(t, r2.stdout, "---\na: 1\n---\nb: 2\n")
+	}
+
+	// 3. `diff --key nope` exits 2 on both identical and differing array inputs.
+	{
+		f1 := write_tmp_file(t, td, "d1.json", transmute([]u8)string(`[{"id":1}]`))
+		f2 := write_tmp_file(t, td, "d2.json", transmute([]u8)string(`[{"id":1}]`))
+		f3 := write_tmp_file(t, td, "d3.json", transmute([]u8)string(`[{"id":2}]`))
+		defer { delete(f1); delete(f2); delete(f3) }
+
+		r_same := invoke({"diff", "--key", "nope", f1, f2})
+		defer run_out_destroy(&r_same)
+		testing.expect_value(t, r_same.code, 2)
+		testing.expect(t, strings.contains(r_same.stderr, "matched no array element"), r_same.stderr)
+
+		r_diff := invoke({"diff", "--key", "nope", f1, f3})
+		defer run_out_destroy(&r_diff)
+		testing.expect_value(t, r_diff.code, 2)
+		testing.expect(t, strings.contains(r_diff.stderr, "matched no array element"), r_diff.stderr)
+	}
+
+	// 4. `-f -` reads filter from stdin and refuses stdin conflict.
+	{
+		df := write_tmp_file(t, td, "data.json", transmute([]u8)string(`{"x":41}`))
+		defer delete(df)
+		r_ok := invoke_str({"-f", "-", df}, ".x + 1\n")
+		defer run_out_destroy(&r_ok)
+		testing.expect_value(t, r_ok.code, 0)
+		testing.expect_value(t, r_ok.stdout, "42\n")
+
+		r_null := invoke_str({"-n", "-f", "-"}, "2 + 3\n")
+		defer run_out_destroy(&r_null)
+		testing.expect_value(t, r_null.code, 0)
+		testing.expect_value(t, r_null.stdout, "5\n")
+
+		r_bad := invoke_str({"-f", "-"}, ".\n")
+		defer run_out_destroy(&r_bad)
+		testing.expect_value(t, r_bad.code, 2)
+	}
+
+	// 5. `--to parquet` with nested column reports nested-cell error with pointer (not "requires an array of table rows").
+	{
+		r := invoke_str({"--to", "parquet", "."}, `[{"id":1,"tags":[1,2]}]`)
+		defer run_out_destroy(&r)
+		testing.expect(t, r.code != 0, "nested parquet write must fail")
+		testing.expect(t, strings.contains(r.stderr, "nested array or object cannot be spelled as a table cell"), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, "/0/tags"), r.stderr)
+	}
+
+	// 6. `--dups all` deduplicates consistently across JSON and `--to yaml` query output (while `fmt` keeps all keys).
+	{
+		rj := invoke_str({"--dups", "all", "-c", "."}, `{"a":1,"a":2}`)
+		ry := invoke_str({"--dups", "all", "--to", "yaml", "."}, `{"a":1,"a":2}`)
+		rf := invoke_str({"fmt", "--dups", "all", "-c"}, `{"a":1,"a":2}`)
+		defer { run_out_destroy(&rj); run_out_destroy(&ry); run_out_destroy(&rf) }
+		testing.expect_value(t, rj.code, 0)
+		testing.expect_value(t, rj.stdout, "{\"a\":2}\n")
+		testing.expect_value(t, ry.code, 0)
+		testing.expect_value(t, ry.stdout, "a: 2\n")
+		testing.expect_value(t, rf.code, 0)
+		testing.expect_value(t, rf.stdout, "{\"a\":1,\"a\":2}\n")
+	}
+
+	// 7. `--schema-ref URL=DIR` maps remote `$ref` offline and self-referential `$vocabulary` format-assertion works.
+	{
+		rem_dir := join_path(t, td, "remotes")
+		defer delete(rem_dir)
+		testing.expect(t, os.make_directory(rem_dir) == nil)
+		rf := write_tmp_file(t, rem_dir, "int.json", transmute([]u8)string(`{"type":"integer","minimum":5}`))
+		sf := write_tmp_file(t, td, "remote_ref.json", transmute([]u8)string(`{"$schema":"https://json-schema.org/draft/2020-12/schema","$ref":"http://localhost:1234/int.json"}`))
+		sm := write_tmp_file(t, td, "self_meta.json", transmute([]u8)string(`{"$id":"https://example.com/m","$schema":"https://example.com/m","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true,"https://json-schema.org/draft/2020-12/vocab/validation":true,"https://json-schema.org/draft/2020-12/vocab/format-assertion":true},"type":"string","format":"email"}`))
+		defer { delete(rf); delete(sf); delete(sm) }
+
+		mount := strings.concatenate({"http://localhost:1234/=", rem_dir})
+		defer delete(mount)
+		r_pass := invoke_str({"check", "--schema", sf, "--schema-ref", mount}, `10`)
+		defer run_out_destroy(&r_pass)
+		testing.expect_value(t, r_pass.code, 0)
+
+		r_fail := invoke_str({"check", "--schema", sf, "--schema-ref", mount}, `2`)
+		defer run_out_destroy(&r_fail)
+		testing.expect_value(t, r_fail.code, 1)
+
+		r_vocab := invoke_str({"check", "--schema", sm}, `"not-an-email"`)
+		defer run_out_destroy(&r_vocab)
+		testing.expect_value(t, r_vocab.code, 1)
+	}
+
+	// 8. SQL `LIMIT $lim OFFSET $off` and `~sql` unknown table compile error.
+	{
+		r_lim := invoke_str({"--sql", "-c", "--argjson", "lim", "2", "--argjson", "off", "1", "SELECT id FROM input ORDER BY id LIMIT $lim OFFSET $off"}, `[{"id":1},{"id":2},{"id":3},{"id":4}]`)
+		defer run_out_destroy(&r_lim)
+		testing.expect_value(t, r_lim.code, 0)
+		testing.expect_value(t, r_lim.stdout, "{\"id\":2}\n{\"id\":3}\n")
+
+		r_bad_tbl := invoke_str({"-c", `~sql("SELECT id FROM nope")`}, `[{"id":1}]`)
+		defer run_out_destroy(&r_bad_tbl)
+		testing.expect_value(t, r_bad_tbl.code, 3)
+		testing.expect(t, strings.contains(r_bad_tbl.stderr, "unknown table"), r_bad_tbl.stderr)
+	}
+
+	// 9. CSV `--infer` parallel conditional parity and CSV -> NDJSON query/fmt parity.
+	{
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, "id,score,flag\n")
+		for i in 0 ..< 5000 {
+			fmt.sbprintf(&sb, "%d,%d,%s\n", i, i % 1000, "true" if i % 2 == 0 else "false")
+		}
+		cf := write_tmp_file(t, td, "scores.csv", transmute([]u8)strings.to_string(sb))
+		defer delete(cf)
+
+		r_1t := invoke({"--infer", "--threads", "1", "-c", "select(.score > 995)", cf})
+		r_par := invoke({"--infer", "--threads", "4", "-c", "select(.score > 995)", cf})
+		defer { run_out_destroy(&r_1t); run_out_destroy(&r_par) }
+		testing.expect_value(t, r_1t.code, 0)
+		testing.expect_value(t, r_par.code, 0)
+		testing.expect_value(t, r_1t.stdout, r_par.stdout)
+
+		r_q := invoke({"--from", "csv", "--to", "ndjson", ".", cf})
+		r_f := invoke({"fmt", "--from", "csv", "--to", "ndjson", cf})
+		defer { run_out_destroy(&r_q); run_out_destroy(&r_f) }
+		testing.expect_value(t, r_q.code, 0)
+		testing.expect_value(t, r_f.code, 0)
+		testing.expect_value(t, r_q.stdout, r_f.stdout)
+	}
+}

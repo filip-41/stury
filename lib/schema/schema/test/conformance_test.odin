@@ -228,8 +228,15 @@ json_schema_test_suite_conformance :: proc(t: ^testing.T) {
 		}
 	}
 
-	testing.expect(t, totals[.Req].groups > 0 && totals[.Req].cases > 0, "required suite empty")
-	testing.expect(t, totals[.Fmt].cases > 0, "format suite empty")
+	// Assert exact counts for the pinned vendored JSON-Schema-Test-Suite so truncated fixtures cannot silently pass.
+	testing.expect_value(t, totals[.Req].groups, 1413)
+	testing.expect_value(t, totals[.Req].cases, 4941)
+	testing.expect_value(t, totals[.Req].passed, 4941)
+	testing.expect_value(t, totals[.Opt].cases, 654)
+	testing.expect_value(t, totals[.Opt].passed, 622)
+	testing.expect_value(t, totals[.Opt].excluded, 32)
+	testing.expect_value(t, totals[.Fmt].cases, 3361)
+	testing.expect_value(t, totals[.Fmt].passed, 3361)
 	for k in Suite_Kind {
 		testing.expect_value(t, totals[k].compiled, totals[k].groups)
 		testing.expect_value(t, totals[k].wrong, 0)

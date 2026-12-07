@@ -269,7 +269,7 @@ records_ensure_init :: proc(r: ^Records, allocator: runtime.Allocator) -> bool {
 
 @(private)
 records_load_batch :: proc(r: ^Records, bi: int, retire_prev: bool, keep_cols: []bool = nil, all_cols := true) -> bool {
-	if r.loaded_batch == bi && keep_cols_covered(r.cur_keep_cols, keep_cols, all_cols) {
+	if r.loaded_batch == bi && build.keep_cols_covered(r.cur_keep_cols, keep_cols, all_cols) {
 		return true
 	}
 	if !free_loaded_batch(r, retire_prev) {
@@ -568,7 +568,7 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 		r.batch_idx += 1
 		r.row_in_batch = 0
 	}
-	if r.batch_idx < r.batch_end && r.loaded_batch == r.batch_idx && !keep_cols_covered(r.cur_keep_cols, keep_cols, all_cols) {
+	if r.batch_idx < r.batch_end && r.loaded_batch == r.batch_idx && !build.keep_cols_covered(r.cur_keep_cols, keep_cols, all_cols) {
 		if !records_load_batch(r, r.batch_idx, false, keep_cols, all_cols) {
 			return 0
 		}
@@ -635,7 +635,7 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 				return filled
 			}
 			if r.cur_kept_count < ncols && len(qdoc.nodes) > 0 {
-				if ferr := finalize_pruned_row_doc(&qdoc, ncols, r.demand_missing_buf[:], dups, balloc); ferr != nil {
+				if ferr := build.finalize_pruned_row(&qdoc, ncols, r.demand_missing_buf[:], dups, balloc); ferr != nil {
 					r.err, r.at = ferr, .Done
 					return filled
 				}

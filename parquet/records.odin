@@ -473,7 +473,7 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 		r.rg_idx += 1
 		r.row_in_rg = 0
 	}
-	if r.rg_idx < r.rg_end && r.loaded_rg == r.rg_idx && !keep_cols_covered(r.cur_keep_cols, keep_cols, all_cols) {
+	if r.rg_idx < r.rg_end && r.loaded_rg == r.rg_idx && !build.keep_cols_covered(r.cur_keep_cols, keep_cols, all_cols) {
 		if !records_load_rg(r, r.rg_idx, false, keep_cols, all_cols) {
 			return 0
 		}
@@ -558,7 +558,7 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 				return filled
 			}
 			if r.cur_kept_count < ncols_total && len(qdoc.nodes) > 0 {
-				if ferr := finalize_pruned_row_doc(&qdoc, ncols_total, r.demand_missing_buf[:], dups, balloc); ferr != nil {
+				if ferr := build.finalize_pruned_row(&qdoc, ncols_total, r.demand_missing_buf[:], dups, balloc); ferr != nil {
 					r.err, r.at = ferr, .Done
 					return filled
 				}

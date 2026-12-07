@@ -34,8 +34,8 @@ serialize_patched_value :: proc(
 			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", "cannot render patched value")
 			return nil, false
 		}
-		if rerr := render_table_writer_end(&rtw); rerr != nil {
-			msg := write_error_string(rerr, alloc)
+		if rerr, rmsg := render_table_writer_end(&rtw); rerr != nil {
+			msg := rmsg if rmsg != "" else write_error_string(rerr, alloc)
 			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", msg)
 			delete(msg, alloc)
 			return nil, false

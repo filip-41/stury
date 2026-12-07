@@ -285,9 +285,31 @@ frame_open :: proc(r: ^Reader, sc: Scope, at: tape.Node_Index, i: rules.Node_Ind
 	if head.schema != tape.NO_NODE && is_resource_root(r, sc, at) {
 		uri, text_ok := string_of(r, doc, head.schema)
 		if !text_ok { fail(r, {sc.source, head.schema}, "$schema", "must be a string"); return false }
-		draft, vocab, why := dialect(r, uri_resolve(sc.base, uri, r.scratch))
-		if why != "" { fail(r, {sc.source, head.schema}, "$schema", why); return false }
-		sc.draft, sc.vocab = draft, vocab
+		resolved_schema := uri_resolve(sc.base, uri, r.scratch)
+		self_meta := false
+		vocab_node: tape.Node_Index = tape.NO_NODE
+		if head.dollar_id != tape.NO_NODE {
+			if id_uri, id_ok := string_of(r, doc, head.dollar_id); id_ok {
+				s_named, _, _ := strings.partition(resolved_schema, "#")
+				i_named, _, _ := strings.partition(uri_resolve(sc.base, id_uri, r.scratch), "#")
+				if s_named != "" && s_named == i_named {
+					if vnode, has_v := doc_member(doc, at, "$vocabulary", dups); has_v {
+						self_meta = true
+						vocab_node = vnode
+					}
+				}
+			}
+		}
+		if self_meta {
+			sc.draft, sc.vocab = r.res.opts.draft.? or_else .D2020_12, ALL_VOCABS
+			vocab, why := vocabularies_of(r, doc, vocab_node)
+			if why != "" { fail(r, {sc.source, head.schema}, "$schema", why); return false }
+			sc.vocab = vocab
+		} else {
+			draft, vocab, why := dialect(r, resolved_schema)
+			if why != "" { fail(r, {sc.source, head.schema}, "$schema", why); return false }
+			sc.draft, sc.vocab = draft, vocab
+		}
 	}
 	overridden := sc.draft <= .D07 && head.ref != tape.NO_NODE && is_text(doc.nodes[head.ref].kind)
 	retrieved, starts := sc.base, at == sc.root

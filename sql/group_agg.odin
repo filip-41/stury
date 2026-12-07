@@ -640,13 +640,13 @@ finalize_groups_and_emit :: proc(
 		}
 
 		if !need_buffer {
-			if s.has_limit && s.limit == 0 {
+			if s.has_limit && run.eff_limit == 0 {
 				query.release(h, out_val)
 				return .Done
 			}
 			cur_m := matched_idx
 			matched_idx += 1
-			if s.has_offset && cur_m < s.offset {
+			if s.has_offset && cur_m < run.eff_offset {
 				query.release(h, out_val)
 				continue
 			}
@@ -654,7 +654,7 @@ finalize_groups_and_emit :: proc(
 				return end
 			}
 			emitted_idx += 1
-			if s.has_limit && emitted_idx >= s.limit {
+			if s.has_limit && emitted_idx >= run.eff_limit {
 				return .Done
 			}
 			continue

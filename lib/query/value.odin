@@ -1,5 +1,6 @@
 package query
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:math/big"
 import "stury:lib/core/tape"
@@ -78,11 +79,21 @@ bool_value :: #force_inline proc "contextless" (b: bool) -> Value {
 
 // A string of bytes the run does not own, which outlive every value made of them.
 text_borrowed :: #force_inline proc "contextless" (s: string) -> Value {
+	when size_of(int) > 4 {
+		if len(s) > int(max(u32)) {
+			intrinsics.trap()
+		}
+	}
 	return {s = raw_data(s), n = u32(len(s)), kind = .String}
 }
 
 // A byte slice the run does not own, which outlives every value made of it.
 bytes_borrowed :: #force_inline proc "contextless" (b: []u8) -> Value {
+	when size_of(int) > 4 {
+		if len(b) > int(max(u32)) {
+			intrinsics.trap()
+		}
+	}
 	return {s = raw_data(b), n = u32(len(b)), kind = .Bytes}
 }
 

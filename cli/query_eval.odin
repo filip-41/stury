@@ -404,15 +404,27 @@ cli_value_emit :: proc(
 		clear(&w.buf)
 		ew := Emit_Writer{emit = emit}
 		if e.family == .Yaml && sync.atomic_load(&cfg.docs_emitted) >= 1 {
-			sep := "---\n"
-			if _, werr := io.write(emit_writer_io(&ew), transmute([]u8)sep); werr != .None { return .Stopped }
-		}
-		ok, emsg := write_value_as_format(&w.h, v, cfg.to_spec, cfg.write_opts, &w.buf, emit_writer_io(&ew), int(sh.budget.depth), w.alloc)
-		if !ok {
-			if w.h.tainted { delete(emsg, w.alloc); return .Tainted }
-			if ew.stopped { delete(emsg, w.alloc); return .Stopped }
-			w.err_msg = emsg
-			return .Write_Error
+			ok, emsg := write_value_as_format(&w.h, v, cfg.to_spec, cfg.write_opts, &w.buf, {}, int(sh.budget.depth), w.alloc, no_doc_bypass = cfg.dedup_all)
+			if !ok {
+				if w.h.tainted { delete(emsg, w.alloc); return .Tainted }
+				w.err_msg = emsg
+				return .Write_Error
+			}
+			if !yaml_has_doc_start(w.buf[:]) {
+				sep := "---\n"
+				if _, werr := io.write(emit_writer_io(&ew), transmute([]u8)sep); werr != .None { return .Stopped }
+			}
+			if len(w.buf) > 0 {
+				if _, werr := io.write(emit_writer_io(&ew), w.buf[:]); werr != .None { return .Stopped }
+			}
+		} else {
+			ok, emsg := write_value_as_format(&w.h, v, cfg.to_spec, cfg.write_opts, &w.buf, emit_writer_io(&ew), int(sh.budget.depth), w.alloc, no_doc_bypass = cfg.dedup_all)
+			if !ok {
+				if w.h.tainted { delete(emsg, w.alloc); return .Tainted }
+				if ew.stopped { delete(emsg, w.alloc); return .Stopped }
+				w.err_msg = emsg
+				return .Write_Error
+			}
 		}
 		if !e.binary && (!ew.wrote_any || ew.last_byte != '\n') {
 			nl := [1]u8{'\n'}

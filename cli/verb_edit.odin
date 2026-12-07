@@ -477,8 +477,7 @@ edit_one_file :: proc(
 				if ec != EXIT_OK { return EXIT_RUNTIME, false, false, false }
 				for pb in parts {
 					any_out^, last_falsy^ = true, lf
-					trimmed_pb := bytes.trim_left_space(pb)
-					if e.family == .Yaml && emitted_docs > 0 && !bytes.has_prefix(trimmed_pb, transmute([]u8)string("---")) && !(len(trimmed_pb) > 0 && trimmed_pb[0] == '%') {
+					if e.family == .Yaml && emitted_docs > 0 && !yaml_has_doc_start(pb) {
 						append(&out, "---\n")
 					}
 					append(&out, ..pb)

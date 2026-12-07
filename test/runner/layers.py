@@ -36,6 +36,13 @@ HOST = "host"
 STDLIB_CLEAN_TOP = frozenset({"stury", "render", "jq", "jsonpath", "sql", "engine", "capi"})
 TEMP_ALLOC_RE = re.compile(r"\bcontext\.temp_allocator\b")
 DEADLINE_RE = re.compile(r"\b(?:testkit|util)\.deadline\(t\)")
+TOP_VAR_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:(?!:)")
+RODATA_ATTR_RE = re.compile(r"@\([^)]*\brodata\b")
+ALLOWED_LIBRARY_GLOBALS = frozenset({
+    ("lib/base/kernel/tier_amd64.odin", "cached_tier"),
+    ("lib/core/tape/reserve_unix.odin", "cached_page_size"),
+    ("lib/core/tape/reserve_windows.odin", "cached_page_size"),
+})
 
 
 def _layer(rel: str) -> int:
@@ -104,6 +111,40 @@ def _allowed(src: str, dst: str) -> bool:
     return False
 
 
+def _check_mutable_globals(rel_file: str, stripped: str) -> list[str]:
+    """Rejects non-@(rodata) package-level mutable variables in library/format code outside the read-once atomic cache allowlist."""
+    bad: list[str] = []
+    brace = 0
+    paren = 0
+    bracket = 0
+    saw_rodata = False
+    for line in stripped.splitlines():
+        s = line.strip()
+        if brace == 0 and paren == 0 and bracket == 0:
+            if s.startswith("@("):
+                if RODATA_ATTR_RE.search(s):
+                    saw_rodata = True
+            elif not s or s.startswith("#"):
+                pass
+            elif not line[0].isspace():
+                m = TOP_VAR_RE.match(line)
+                if m and m.group(1) not in ("package", "import", "when", "foreign", "case", "default"):
+                    name = m.group(1)
+                    if not saw_rodata and (rel_file, name) not in ALLOWED_LIBRARY_GLOBALS:
+                        bad.append(f"{rel_file}: mutable package-level global '{name}' is forbidden in library code (use :: constant or @(rodata))")
+                saw_rodata = False
+        brace += line.count("{") - line.count("}")
+        paren += line.count("(") - line.count(")")
+        bracket += line.count("[") - line.count("]")
+        if brace < 0:
+            brace = 0
+        if paren < 0:
+            paren = 0
+        if bracket < 0:
+            bracket = 0
+    return bad
+
+
 def check_layers(root: Path = REPO_ROOT) -> list[str]:
     """Returns a list of layer-violation messages (empty on pass)."""
     bad: list[str] = []
@@ -126,6 +167,8 @@ def check_layers(root: Path = REPO_ROOT) -> list[str]:
                 bad.append(f"{rel_file}: {src} may not import {dst}")
         if check_stdlib and TEMP_ALLOC_RE.search(stripped):
             bad.append(f"{rel_file}: {src} may not use context.temp_allocator")
+        if check_stdlib:
+            bad.extend(_check_mutable_globals(rel_file, stripped))
     return bad
 
 

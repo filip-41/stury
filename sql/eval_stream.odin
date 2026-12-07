@@ -477,11 +477,11 @@ process_joined_tuple :: proc(run: ^Run, s: ^Select_Stmt, tuple: []query.Value, n
 			}
 			return .Done
 		}
-		if s.has_limit && (s.limit == 0 || run.emitted_count >= s.limit) {
+		if s.has_limit && (run.eff_limit == 0 || run.emitted_count >= run.eff_limit) {
 			run.limit_reached = true
 			return .Stopped
 		}
-		if s.has_offset && run.seen_matched < s.offset {
+		if s.has_offset && run.seen_matched < run.eff_offset {
 			run.seen_matched += 1
 			return .Done
 		}
@@ -494,7 +494,7 @@ process_joined_tuple :: proc(run: ^Run, s: ^Select_Stmt, tuple: []query.Value, n
 		}
 		run.seen_matched += 1
 		run.emitted_count += 1
-		if s.has_limit && run.emitted_count >= s.limit {
+		if s.has_limit && run.emitted_count >= run.eff_limit {
 			run.limit_reached = true
 			return .Stopped
 		}

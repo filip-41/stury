@@ -425,7 +425,19 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "crlf":                o.dsv_out.crlf, o.dsv_out_set = true, true; o.cli_set += {.Crlf}
 	case "grow-header":         o.grow_header = true; o.cli_set += {.Grow_Header}
 	case "schema":              o.schema_file, o.schema_flag_set = val, true; o.cli_set += {.Schema}
-	case "schema-ref":          o.schema_ref = val; o.cli_set += {.Schema_Ref}
+	case "schema-ref":
+		if scheme := strings.index(val, "://"); scheme > 0 {
+			if eq := strings.index_byte(val[scheme + 3:], '='); eq >= 0 {
+				split := scheme + 3 + eq
+				pref := val[:split]
+				dir := val[split + 1:]
+				if dir == "" { return strings.clone("--schema-ref URL=DIR requires a directory after '='", a) }
+				append(&o.schema_ref_maps, Schema_Ref_Map{prefix = pref, dir = dir})
+				o.cli_set += {.Schema_Ref}
+				return ""
+			}
+		}
+		o.schema_ref = val; o.cli_set += {.Schema_Ref}
 	case "filter":              o.check_filter = val
 	case "format-assert":       o.format_assert = true; o.cli_set += {.Format_Assert}
 	case "package":             o.schema_package, o.schema_package_set = val, true

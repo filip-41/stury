@@ -206,7 +206,7 @@ check_one_file :: proc(
 
 run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io.Writer, runner: ^tape.Runner, alloc: runtime.Allocator, rctx: ^Run_Ctx = nil) -> int {
 	if o.check_filter != nil {
-		return run_check_filter(o, stdout_w, stderr_w, alloc, rctx)
+		return run_check_filter(o, stdin_override, stdout_w, stderr_w, alloc, rctx)
 	}
 	fast_exit := rctx_fast_exit(rctx)
 	fb := [1]string{"-"}

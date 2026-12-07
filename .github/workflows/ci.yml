@@ -134,16 +134,64 @@ jobs:
         if: matrix.cli_capi && runner.os != 'Windows'
         shell: bash
         run: make test-gates
-      # Differential jq oracle runs against pinned jq 1.8.2 on main pushes, releases, and manual dispatches when available
-      # (Ubuntu 24.04 apt ships jq 1.7.1, so runners without jq 1.8.2 emit a warning annotation instead of failing CI).
+      # Fetch and verify the external W3C XML Conformance Test Suite on non-PR runs so all 1,542 cases run in CI.
+      - name: Cache W3C XML Conformance Test Suite
+        if: matrix.cli_capi && runner.os != 'Windows' && github.event_name != 'pull_request'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: xml/test/conformance/files
+          key: xmlts-20130923-${{ hashFiles('xml/test/conformance/fetch.py', 'xml/test/conformance/cases.tsv') }}
+      - name: Run W3C XML Conformance Test Suite
+        if: matrix.cli_capi && runner.os != 'Windows' && github.event_name != 'pull_request'
+        shell: bash
+        env:
+          STURY_REQUIRE_XML_CONFORMANCE: "1"
+        run: |
+          set -euo pipefail
+          if [ ! -d xml/test/conformance/files ]; then
+            python3 xml/test/conformance/fetch.py
+          fi
+          make test-one P=xml T=conformance_cases
+      # Differential jq oracle runs against pinned jq 1.8.2 on main pushes, releases, and manual dispatches.
+      - name: Cache pinned jq 1.8.2
+        if: matrix.cli_capi && runner.os == 'Linux' && github.event_name != 'pull_request'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: build/tools/jq-1.8.2
+          key: jq-1.8.2-${{ runner.os }}-${{ runner.arch }}
       - name: Run jq differential oracle
         if: matrix.cli_capi && runner.os != 'Windows' && github.event_name != 'pull_request'
         shell: bash
         run: |
           set -euo pipefail
-          jq_ver=$(jq --version 2>/dev/null || true)
-          if [ "$jq_ver" = "jq-1.8.2" ]; then
-            python3 tools/jq_oracle.py --only corpus --only ported
-          else
-            echo "::warning title=jq differential oracle skipped::tools/jq_oracle.py requires jq-1.8.2 (found '${jq_ver:-none}'); differential jq check did not run on ${{ matrix.os }}."
+          jq_bin=$(command -v jq || true)
+          jq_ver=$("$jq_bin" --version 2>/dev/null || true)
+          if [ "$jq_ver" != "jq-1.8.2" ] && [ "$RUNNER_OS" = "Linux" ]; then
+            mkdir -p build/tools
+            jq_bin="build/tools/jq-1.8.2"
+            case "$RUNNER_ARCH" in
+              X64)
+                asset="jq-linux-amd64"
+                sha="b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f"
+                ;;
+              ARM64)
+                asset="jq-linux-arm64"
+                sha="8b85c817833814ddca00a144c33705546355afccf0cf39b188f3cdb48b852309"
+                ;;
+              *)
+                echo "unsupported Linux arch for jq 1.8.2: $RUNNER_ARCH" >&2
+                exit 1
+                ;;
+            esac
+            if [ ! -x "$jq_bin" ]; then
+              curl -fsSL "https://github.com/jqlang/jq/releases/download/jq-1.8.2/$asset" -o "$jq_bin"
+              echo "$sha  $jq_bin" | sha256sum -c -
+              chmod +x "$jq_bin"
+            fi
+            jq_ver=$("$jq_bin" --version)
           fi
+          if [ "$jq_ver" != "jq-1.8.2" ]; then
+            echo "jq differential oracle requires jq-1.8.2 (found '${jq_ver:-none}')" >&2
+            exit 1
+          fi
+          JQ="$jq_bin" python3 tools/jq_oracle.py --only corpus --only ported

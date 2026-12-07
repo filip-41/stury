@@ -19,6 +19,10 @@ Compile_Options :: struct {
 	embed:           ^query.Embed_Registry,
 	embed_depth:     u8,
 	max_embed_depth: u8,
+	// When true (used by `~sql(...)`), unknown bare table names in `FROM` fail instead of silently aliasing main input.
+	strict_from:     bool,
+	// When true alongside `strict_from`, unknown bare table names resolve as `.Aux` for runtime dynamic bindings.
+	dynamic_aux:     bool,
 }
 
 @(private)
@@ -200,15 +204,19 @@ Select_Stmt :: struct {
 	having:            ^Expr,
 	order_by:          []Order_Item,
 	limit:             i64,
+	limit_param:       string,
 	has_limit:         bool,
 	offset:            i64,
+	offset_param:      string,
 	has_offset:        bool,
 	// Compound set-operation branches (`UNION [ALL]`) attached to the lead branch.
 	set_branches:      []Set_Branch,
 	set_order_by:      []Order_Item,
 	set_limit:         i64,
+	set_limit_param:   string,
 	has_set_limit:     bool,
 	set_offset:        i64,
+	set_offset_param:  string,
 	has_set_offset:    bool,
 	// Analysis metadata populated during compilation.
 	aggregates:            []Agg_Spec,
@@ -398,6 +406,7 @@ Program :: struct {
 	uses_where:      bool,
 	uses_facts:      bool,
 	reads_main:      bool, // true iff any table, CTE, subquery, join, or embed reads primary main input
+	strict_from:     bool, // true iff unbound `.Aux` tables must fail at runtime
 }
 
 destroy_program :: proc(prog: ^Program) {

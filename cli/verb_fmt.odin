@@ -77,6 +77,11 @@ format_single_doc_to :: proc(
 	need_yaml_materialize := o.to_render == .None && e.tabular && to_e.family == .Yaml
 	need_tabular_records := o.to_render == .None && (e.tabular || .Columnar_Buffered_Write in e.caps) && to_e.family == .Json && (o.to_framing == .Lines || o.to_framing == .Seq)
 	need_dsv_grow := o.to_render == .None && to_e.tabular && eff_wopts.grow_header
+	if need_tabular_records && e.tabular && to_e.id == .Json && o.to_framing == .Lines && !o.sort_keys && !o.ascii {
+		if handled, ferr := engine.format_dsv_ndjson_to(eff_w, src, sp, ro, alloc); handled {
+			return {}, ferr
+		}
+	}
 	if o.to_render != .None || need_xml_schema || need_yaml_materialize || need_tabular_records || need_dsv_grow {
 		doc, berr := engine.build(src, sp, ro, alloc)
 		if berr != nil { return {}, berr }
@@ -456,7 +461,7 @@ fmt_one_file :: proc(
 					fmt.wprintln(stderr_w, "stury: error: out of memory")
 					return EXIT_RUNTIME, false, false
 				}
-			} else if to_e.family == .Yaml && rec_emitted > 0 && !bytes.has_prefix(bytes.trim_left_space(rec), transmute([]u8)string("---")) {
+			} else if to_e.family == .Yaml && rec_emitted > 0 && !yaml_has_doc_start(rec) {
 				prefix = transmute([]u8)string("---\n")
 			}
 			if len(prefix) > 0 && !write_all_to(dst_w, prefix) {

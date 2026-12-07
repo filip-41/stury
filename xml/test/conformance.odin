@@ -300,6 +300,10 @@ conformance_cases :: proc(t: ^testing.T) {
 	total, failures := 0, 0
 	suite_files := strings.concatenate({SUITE_DIR, "files"}, context.temp_allocator)
 	if !os.exists(suite_files) {
+		if req, has_req := os.lookup_env("STURY_REQUIRE_XML_CONFORMANCE", context.temp_allocator); has_req && req == "1" {
+			testing.expectf(t, false, "STURY_REQUIRE_XML_CONFORMANCE=1 but W3C XML Conformance Test Suite absent at %s", suite_files)
+			return
+		}
 		log.infof(
 			"SKIP: external W3C XML Conformance Test Suite absent at %s (0 cases executed; run `python3 xml/test/conformance/fetch.py` to fetch)",
 			suite_files,

@@ -29,6 +29,7 @@ ROUTE_NAMES := [Route_Kind]string {
 	.Projection_Direct = "projection_direct",
 	.Conditional_Whole = "conditional_whole",
 	.Files_Parallel    = "files_parallel",
+	.Unsupported       = "unsupported",
 }
 
 @(private = "file", rodata)
@@ -71,6 +72,7 @@ WHY_TEXT := [Route_Why]string {
 	.Records_Framing       = "framed input iterates record by record",
 	.Parallel_Worker_Pool  = "executes in parallel across worker pool",
 	.Many_Files            = "multiple files dispatched across worker pool",
+	.Unknown_Spec          = "unrecognized format specification",
 }
 
 route_kind_name :: proc "contextless" (kind: Route_Kind) -> string { return ROUTE_NAMES[kind] }
