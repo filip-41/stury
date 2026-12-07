@@ -692,18 +692,12 @@ cli_audit_regressions_redact_file_refs_diff_stdin_and_wide_edit :: proc(t: ^test
 
 	// 2. `--no-file-refs` disables SQL quoted file URI loading (direct SQL and jq `~sql(...)`).
 	{
-		data_path := write_tmp_file(t, td, "u.json", transmute([]u8)string(`[{"a":1}]`))
-		defer delete(data_path)
-		q_sql := strings.concatenate({"SELECT a FROM '", data_path, "'"})
-		defer delete(q_sql)
-		r1 := invoke({"--sql", "--no-file-refs", q_sql}, transmute([]u8)string(`[]`))
+		r1 := invoke({"--sql", "--no-file-refs", "SELECT a FROM 'u.json'"}, transmute([]u8)string(`[]`))
 		defer run_out_destroy(&r1)
 		testing.expect_value(t, r1.code, 2)
 		testing.expect(t, strings.contains(r1.stderr, "--no-file-refs"), r1.stderr)
 
-		q_jq := strings.concatenate({`~sql("SELECT a FROM '`, data_path, `'")`})
-		defer delete(q_jq)
-		r2 := invoke({"--no-file-refs", q_jq}, transmute([]u8)string(`[]`))
+		r2 := invoke({"--no-file-refs", `~sql("SELECT a FROM 'u.json'")`}, transmute([]u8)string(`[]`))
 		defer run_out_destroy(&r2)
 		testing.expect_value(t, r2.code, 2)
 		testing.expect(t, strings.contains(r2.stderr, "--no-file-refs"), r2.stderr)

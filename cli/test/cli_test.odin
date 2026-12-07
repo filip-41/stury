@@ -1312,9 +1312,8 @@ cli_xml_arrays_always_and_schema_end_to_end :: proc(t: ^testing.T) {
 		html_src :: `<!DOCTYPE html><html><body><p>hi</p></body></html>`
 		html_file := write_tmp_file(t, dir, "page.html", transmute([]u8)string(html_src)); defer delete(html_file)
 		any_schema := write_tmp_file(t, dir, "any.schema.json", transmute([]u8)string(`{"type":"object"}`)); defer delete(any_schema)
-		cfg_src := fmt.aprintf("[defaults]\nxml_arrays = \"schema\"\nunread_entities = true\n\n[[rules]]\nfiles = [\"*.html\"]\nschema = \"%s\"\n", any_schema)
-		defer delete(cfg_src)
-		cfg_file := write_tmp_file(t, dir, "html_xml_defaults.toml", transmute([]u8)cfg_src); defer delete(cfg_file)
+		cfg_src :: "[defaults]\nxml_arrays = \"schema\"\nunread_entities = true\n\n[[rules]]\nfiles = [\"*.html\"]\nschema = \"any.schema.json\"\n"
+		cfg_file := write_tmp_file(t, dir, "html_xml_defaults.toml", transmute([]u8)string(cfg_src)); defer delete(cfg_file)
 
 		rq := invoke({"--config", cfg_file, "-c", ".html.body.p", html_file}); defer run_out_destroy(&rq)
 		testing.expectf(t, rq.code == 0 && rq.stdout == "\"hi\"\n", "html query with xml_arrays=schema defaults: code=%d out=%q err=%q", rq.code, rq.stdout, rq.stderr)

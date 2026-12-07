@@ -126,13 +126,18 @@ sock_read_line :: proc(fd: posix.FD, buf: ^[dynamic]u8, timeout_ms := i32(4000),
 
 @(private = "file")
 sock_rpc :: proc(fd: posix.FD, rbuf: ^[dynamic]u8, req_line: string, alloc := context.allocator) -> (resp: string, ok: bool) {
-	if !sock_send_all(fd, transmute([]u8)req_line) {
+	// Send the full NDJSON frame in one write so the server cannot close early on an oversized frame
+	// between `req_line` and `'\n'`; if the peer already closed after writing an error, still drain the reply.
+	frame := make([]u8, len(req_line) + 1, alloc)
+	defer delete(frame, alloc)
+	copy(frame, req_line)
+	frame[len(req_line)] = '\n'
+	sent_ok := sock_send_all(fd, frame)
+	resp, ok = sock_read_line(fd, rbuf, 4000, alloc)
+	if !ok && !sent_ok {
 		return "", false
 	}
-	if !sock_send_all(fd, []u8{'\n'}) {
-		return "", false
-	}
-	return sock_read_line(fd, rbuf, 4000, alloc)
+	return resp, ok
 }
 
 @(private = "file")
