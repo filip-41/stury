@@ -129,6 +129,9 @@ jobs:
           # RFC 9535 JSONPath
           [ "$(printf '{"items":[{"v":7},{"v":9}]}' | run_bin --jsonpath '$.items[*].v' | tr -d '\r' | paste -sd, -)" = "7,9" ]
 
+          # Stateless SQL
+          [ "$(printf '[{"v":10},{"v":30},{"v":20}]' | run_bin --sql -c 'SELECT MEDIAN(v) AS m FROM _' | tr -d '\r')" = '{"m":20}' ]
+
           # YAML -> JSON
           [ "$(printf 'name: ada\nage: 36\n' | run_bin --from yaml -c '.' | tr -d '\r')" = '{"name":"ada","age":36}' ]
 

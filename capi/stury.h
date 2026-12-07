@@ -42,9 +42,9 @@ extern "C" {
 /* Library and ABI version. */
 #define STURY_ABI_VERSION    1u
 #define STURY_VERSION_MAJOR  0
-#define STURY_VERSION_MINOR  3
+#define STURY_VERSION_MINOR  4
 #define STURY_VERSION_PATCH  0
-#define STURY_VERSION_STRING "0.3.0"
+#define STURY_VERSION_STRING "0.4.0"
 
 /* Sentinel value. */
 #define STURY_NO_BYTE UINT64_MAX
@@ -180,7 +180,7 @@ typedef bool (*stury_jsonpath_emit_fn)(
  * Version
  * ------------------------------------------------------------------------- */
 
-/* Returns the NUL-terminated library version string (e.g. "0.3.0"). */
+/* Returns the NUL-terminated library version string (e.g. "0.4.0"). */
 const char *stury_version(void);
 
 /* Returns the C ABI version number (STURY_ABI_VERSION). */

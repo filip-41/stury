@@ -7,7 +7,7 @@ import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/schema/schema"
 
-VERSION_DEFINE :: #config(STURY_VERSION, "0.3.0")
+VERSION_DEFINE :: #config(STURY_VERSION, "0.4.0")
 VERSION :: VERSION_DEFINE[1:len(VERSION_DEFINE) - 1] when len(VERSION_DEFINE) >= 2 && (VERSION_DEFINE[0] == '"' || VERSION_DEFINE[0] == '\'') && VERSION_DEFINE[len(VERSION_DEFINE) - 1] == VERSION_DEFINE[0] else VERSION_DEFINE
 BUILD_CONFIG :: "odin " + ODIN_VERSION + " -target:" + ODIN_OS_STRING + "_" + ODIN_ARCH_STRING + " " + OPT_MODE
 @(private)

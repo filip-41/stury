@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.4.0 (2026-12-07)
+
+### Formats & Compression
+
+- New `stury:arrow` package for Apache Arrow IPC file and stream formats (`--from arrow`, `--to arrow`, `.arrow`/`.ipc`/`.feather`), with column-pruned record scans and column-major tabular writes.
+- New `stury:parquet` package for Apache Parquet (`--from parquet`, `--to parquet`, `.parquet`), supporting V1/V2 data pages (`DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT`), parallel RowGroup validate/scan/build/write, column pruning, and RowGroup filter pushdown.
+- New `stury:sheet` package for Excel (`.xlsx`) and OpenDocument Spreadsheet (`.ods`) workbooks (`--from xlsx|ods`, `--sheet NAME|IDX`, `--all-sheets`).
+- New YAML 1.1 dialect (`--yaml-schema 1.1`) supporting YAML 1.1 booleans, sexagesimals/octals, timestamps, and merge keys.
+- New freestanding `stury:lib/base/zstd` decoder and transparent `.zst` (Zstandard) + `.gz` (gzip) decompression integrated directly into `stury:engine` across CLI, library, and C ABI.
+- Streaming HTML tree builder and validator with frontier node recycling and bounded peak memory.
+
+### Query Engines (SQL, jq, JSONPath)
+
+- New stateless SQL query frontend (`stury:sql`, `--sql`): `SELECT`, `WHERE`, `JOIN` (`INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS`), `GROUP BY`/`HAVING`, `ORDER BY` (with bounded top-K heap), `LIMIT`/`OFFSET`, `DISTINCT`, `WITH` CTEs, `UNNEST`, `LATERAL`, quoted file URI table sources (`FROM 'data.ndjson'`), `MEDIAN` (fast `f64` introselect with exact `Big`/wide-`i64` spill and parallel map-reduce), and `UNION` / `UNION ALL` (streaming early `LIMIT` short-circuit, static `max_records` cap pushdown, parallel slab-backed aux loading, and zero-clone deduplication).
+- Cross-language embedded queries (`~jq(...)`, `~jsonpath(...)`, `~css(...)`) allowing SQL, jq, JSONPath, and CSS selectors to compose in one query.
+- Parallel algebraic `GROUP BY` map-reduce, parallel top-K `ORDER BY ... LIMIT`, and wave-parallel `LIMIT` execution across framed and columnar inputs.
+- Native jq series and streaming builtins: `windows/1`, `windows/2`, `moving_avg/1`, `moving_avg/2`, `deltas/0`, and `deltas/1` (array fast paths + VM generator frames with sliding sums and lazy ring buffers).
+- Attribute fact provenance tracking for `--where` and jq `where`.
+
+### Schemas, Models & Edits
+
+- New `stury:lib/schema/xsd` package for XML Schema (`.xsd`) and DTD (`.dtd` / internal `DOCTYPE`) compilation, typed XML attribute validation, and `.&attr` filter checking across `check`, `schema`, and `diff`.
+- Streaming and one-shot partial input decoding in `stury:lib/schema/model` and `stury:json`.
+- Lossless edit improvements: TOML dotted-key emission when reordering dotted/implicit tables, YAML head-comment preservation on multiline flow reorders, combined YAML block delete + reorder without reflow, and compatible spelling style preservation on updated values.
+
+### Command Line, C ABI & Ecosystem
+
+- Project configuration (`stury.toml` / `.stury.toml`) with policy cascades, `stury config`, and JSON Schema (`docs/schemas/stury.schema.json`).
+- Persistent NDJSON Unix-socket server (`stury serve --socket PATH`) for low-latency repeated queries, checks, formats, and edits.
+- Reservoir sampling via `--sample N` (with optional `--seed N`), using Li's Algorithm L with raw-byte SIMD newline skipping on mmap files and O(k)-memory streaming on pipes.
+- Opt-in lenient JSON/JSONC non-finite numbers (`--non-finite` / `non_finite` config key) and `--no-file-refs` to disable SQL quoted file URI loads.
+- CLI UX & diagnostics: `stury help [subcommand [schema_verb]]`, per-flag `--help` generated from the completion registry, `"did you mean"` typo suggestions, source diagnostic snippets, TTY hint recommending `--infer` when comparing CSV/TSV fields to numeric literals, and shell completions (`stury completions bash|zsh|fish`).
+- CI/CD integrations: official GitHub Action (`action.yml`), `.pre-commit-hooks.yaml`, CI report formats (`github`, `sarif`, `gitlab`, `junit`, `json`, `problem`), check baselines (`--baseline` / `--update-baseline`), `fmt --diff`, parallel multi-file `check`/`fmt`/`--each`, SQL `--follow`, and `--slurp` with `--sql`.
+- Stateless SQL compilation and evaluation exposed in the C ABI (`stury_sql_t` in `capi/stury.h`).
+- Browser playground (WASM) and freestanding WASI CLI build (`build/stury.wasm`).
+- SLSA build provenance attestations (`actions/attest-build-provenance`) added to `.github/workflows/release.yml`.
+
 ## 0.3.0 (2026-12-02)
 
 ### Library & Architecture

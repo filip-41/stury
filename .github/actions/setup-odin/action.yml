@@ -94,6 +94,9 @@ runs:
         fi
         brew install "${pkgs[@]}"
         echo "$(brew --prefix "llvm@${{ inputs.llvm }}")/bin" >> "$GITHUB_PATH"
+        if [ "${{ steps.cache.outputs.cache-hit }}" != "true" ] || [ "${{ inputs.need-llvm-tools }}" = "true" ]; then
+          echo "$(brew --prefix "lld@${{ inputs.llvm }}")/bin" >> "$GITHUB_PATH"
+        fi
 
     - name: Build Odin
       if: runner.os != 'Windows' && steps.cache.outputs.cache-hit != 'true'

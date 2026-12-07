@@ -19,10 +19,10 @@ import zipfile
 REPOSITORY = "filip-41/stury"
 SUMMARY = (
     "A fast multi-format query, conversion, schema, and lossless editing engine "
-    "(jq + JSONPath across 12+ formats including JSON, YAML, TOML, XML, HTML, CSV, CBOR, and MessagePack)"
+    "(jq, SQL, and JSONPath across 15+ formats including JSON, YAML, TOML, XML, HTML, CSV, CBOR, MessagePack, Arrow, Parquet, XLSX, and ODS)"
 )
 # Homebrew refuses a description that opens on an article or exceeds 80 characters.
-DESC = "Query, schema, and lossless edit tool for 12+ formats (jq + JSONPath)"
+DESC = "Query, schema, and lossless edit tool for 15+ formats (jq, SQL, JSONPath)"
 ARCHIVE = re.compile(r"stury-(\d+\.\d+\.\d+)-(darwin|linux|windows)-(amd64|arm64)\.(tar\.gz|zip)")
 MACHINE = {"amd64": "x86_64", "arm64": "aarch64"}
 MACOS_ARCH = {"amd64": "x86_64", "arm64": "arm64"}
