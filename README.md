@@ -245,21 +245,42 @@ GitHub Action: [action.yml](action.yml). Pre-commit hooks: [.pre-commit-hooks.ya
 
 ### Dirty logs, large streams, and multi-file runs
 
-Input is strict by default. For messy logs, `--skip-bad` reports malformed records and keeps going while `--quarantine FILE` saves the bad records:
+Input is strict by default. For messy logs, `--skip-bad` reports malformed records and keeps going while `--quarantine FILE` writes the bad records out as structured JSONL. `--explain` prints the scan plan, and `--each` runs across multiple files with filenames prefixed:
+
+![Skipping and quarantining bad NDJSON records, explaining a partial scan plan, and querying across files](docs/demo/logs.gif)
+
+<details>
+<summary>Inputs and commands (--skip-bad, --quarantine, --explain, --each)</summary>
 
 ```console
 $ cat events.ndjson
 {"id": 1, "ms": 120}
 {"id": 2, "ms": 34
 {"id": 3, "ms": 340}
-$ stury --skip-bad -c '.id' events.ndjson
+$ stury --skip-bad --quarantine /tmp/bad.ndjson -c '.id' events.ndjson
 1
 3
 stury: ignoring parse error: events.ndjson:2:19: Unfinished input
   {"id": 2, "ms": 34
                     ^
 stury: 1 bad record skipped
+$ stury -c '{record, at, text}' /tmp/bad.ndjson
+{"record":2,"at":"events.ndjson:2:19","text":"{\"id\": 2, \"ms\": 34"}
+$ stury --explain 'select(.ms >= 100) | .url' access.ndjson
+format: JSON (json), framing: lines
+source main: partial [.url, .ms]
+route: records_serial (hint=none, parallel=no, facts=no, origins=no)
+why: framed input iterates record by record
+because: no multi-thread worker pool supplied
+because: partial demand scans only needed paths
+"https://shop.example/cart?item=3"
+"https://shop.example/cart?item=9"
+$ stury --each -c '{image, replicas}' project/deploy/*.yaml
+project/deploy/web.yaml:{"image":"web:1.4","replicas":3}
+project/deploy/worker.yaml:{"image":"worker:2.0","replicas":0}
 ```
+
+</details>
 
 - Multi-record inputs (NDJSON, CSV, Parquet RowGroups, large arrays) and multi-file runs auto-scale across cores (`--threads N` overrides; output order is deterministic).
 - `.gz` and `.zst` inputs decompress on the fly. `--follow` tails growing files, `--each` runs across directories/globs, and `--explain` shows the query plan.
