@@ -167,6 +167,7 @@ write_config_text :: proc(sb: ^strings.Builder, cfg: ^Project_Config) {
 	if d.has_merge_keys { fmt.sbprintf(sb, "defaults.merge_keys: %v\n", d.merge_keys) }
 	if d.has_xml_arrays { fmt.sbprintf(sb, "defaults.xml_arrays: %s\n", XML_ARRAYS_CHOICES[int(d.xml_arrays)]) }
 	if d.has_unread_entities { fmt.sbprintf(sb, "defaults.unread_entities: %v\n", d.unread_entities) }
+	if d.has_non_finite { fmt.sbprintf(sb, "defaults.non_finite: %v\n", d.non_finite) }
 	if d.has_infer { fmt.sbprintf(sb, "defaults.infer: %v\n", d.infer) }
 	if d.has_delimiter { fmt.sbprintf(sb, "defaults.delimiter: %s\n", format_cfg_byte(d.delimiter, &ch_buf)) }
 	if d.has_comment { fmt.sbprintf(sb, "defaults.comment: %s\n", format_cfg_byte(d.comment, &ch_buf)) }
@@ -306,6 +307,7 @@ write_config_json :: proc(sb: ^strings.Builder, cfg: ^Project_Config) {
 	if d.has_merge_keys { json_kv_bool(sb, &df, "merge_keys", d.merge_keys) }
 	if d.has_xml_arrays { json_kv_str(sb, &df, "xml_arrays", XML_ARRAYS_CHOICES[int(d.xml_arrays)]) }
 	if d.has_unread_entities { json_kv_bool(sb, &df, "unread_entities", d.unread_entities) }
+	if d.has_non_finite { json_kv_bool(sb, &df, "non_finite", d.non_finite) }
 	if d.has_infer { json_kv_bool(sb, &df, "infer", d.infer) }
 	if d.has_delimiter { json_kv_str(sb, &df, "delimiter", format_cfg_byte(d.delimiter, &ch_buf)) }
 	if d.has_comment { json_kv_str(sb, &df, "comment", format_cfg_byte(d.comment, &ch_buf)) }

@@ -316,7 +316,7 @@ run_jq_special :: proc(
 		ro := read_opts_of(&file_o, sp, nil)
 
 		// True incremental streaming parser for JSON / NDJSON / --seq under --stream / --stream-errors.
-		if file_o.stream && e.id == .Json && !(file_o.skip_bad && fr == .Lines) {
+		if file_o.stream && e.id == .Json && file_o.json_tolerate == {} && !(file_o.skip_bad && fr == .Lines) {
 			js: Json_Streamer
 			jok, jdata_err := open_json_streamer(&js, &file_o, p, disp, fr, stdin_override, osink, stderr_w, sh.budget_alloc)
 			if !jok {

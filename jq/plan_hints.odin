@@ -562,3 +562,89 @@ extract_column_preds :: proc(body: ^Node, plan: ^Plan, allocator: runtime.Alloca
 		}
 	}
 }
+
+@(private = "file")
+is_direct_field_expr :: proc "contextless" (n: ^Node) -> bool {
+	if n == nil {
+		return false
+	}
+	if n.kind == .Field {
+		return n.a != nil && n.a.kind == .Identity
+	}
+	if n.kind == .Index && n.a != nil && n.a.kind == .Identity && n.b != nil && n.b.kind == .Literal {
+		return query.type_of(n.b.value) == .String
+	}
+	return false
+}
+
+@(private = "file")
+pipe_preserves_raw_row :: proc "contextless" (lhs: ^Node) -> bool {
+	if lhs == nil {
+		return false
+	}
+	#partial switch lhs.kind {
+	case .Identity, .Iterate:
+		return true
+	case .Call:
+		if lhs.builtin != nil {
+			#partial switch lhs.builtin.op {
+			case .Select, .Kind_Filter, .Limit, .Skip, .First, .Last, .Inputs, .Input, .Debug, .Stderr:
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file")
+node_has_field_num_cmp :: proc "contextless" (n: ^Node, depth := 0) -> bool {
+	if n == nil || depth > 64 {
+		return false
+	}
+	if n.kind == .Pipe {
+		if node_has_field_num_cmp(n.a, depth + 1) { return true }
+		if pipe_preserves_raw_row(n.a) {
+			return node_has_field_num_cmp(n.b, depth + 1)
+		}
+		return false
+	}
+	if n.kind == .Binary && n.op >= .Eq && n.op <= .Ge {
+		if _, _, _, ok := extract_const_number(n.b); ok && is_direct_field_expr(n.a) {
+			return true
+		}
+		if _, _, _, ok := extract_const_number(n.a); ok && is_direct_field_expr(n.b) {
+			return true
+		}
+	}
+	if node_has_field_num_cmp(n.a, depth + 1) { return true }
+	if node_has_field_num_cmp(n.b, depth + 1) { return true }
+	if node_has_field_num_cmp(n.c, depth + 1) { return true }
+	if node_has_field_num_cmp(n.d, depth + 1) { return true }
+	for arg in n.args {
+		if node_has_field_num_cmp(arg, depth + 1) { return true }
+	}
+	for k in n.keys {
+		if node_has_field_num_cmp(k, depth + 1) { return true }
+	}
+	return false
+}
+
+// True when any user-written expression in `p` compares a direct field access (`.x` / `.["x"]`)
+// against a numeric literal without converting via `tonumber`. Used for CSV `--infer` hints.
+program_has_field_num_cmp :: proc "contextless" (p: ^Program) -> bool {
+	if p == nil {
+		return false
+	}
+	if node_has_field_num_cmp(p.body) {
+		return true
+	}
+	for f in p.funcs {
+		if f.prelude {
+			continue
+		}
+		if node_has_field_num_cmp(f.body) {
+			return true
+		}
+	}
+	return false
+}

@@ -17,7 +17,7 @@ ROOT_KEYS := [?]string{"version", "defaults", "files", "check", "fmt", "rules", 
 
 @(private = "file", rodata)
 DEFAULTS_KEYS := [?]string{
-	"dups", "yaml_schema", "merge_keys", "xml_arrays", "unread_entities",
+	"dups", "yaml_schema", "merge_keys", "xml_arrays", "unread_entities", "non_finite",
 	"infer", "delimiter", "comment", "no_header", "ragged", "lazy_quotes",
 	"color", "lib_dirs", "threads", "max_depth", "max_memory", "max_steps",
 	"max_nodes", "expansion_limit",
@@ -41,7 +41,7 @@ FMT_KEYS := [?]string{
 @(private = "file", rodata)
 RULE_KEYS := [?]string{
 	"files", "exclude", "format", "schema", "schema_ref", "schema_draft", "format_assert",
-	"dups", "yaml_schema", "merge_keys", "xml_arrays", "unread_entities",
+	"dups", "yaml_schema", "merge_keys", "xml_arrays", "unread_entities", "non_finite",
 	"infer", "delimiter", "comment", "no_header", "ragged", "lazy_quotes",
 	"redact", "skip_bad",
 	"indent", "tab", "compact", "sort_keys", "ascii",

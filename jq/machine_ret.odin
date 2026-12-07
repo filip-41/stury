@@ -175,6 +175,15 @@ step_ret :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 			query.release(h, v)
 			query.release(h, vp)
 		}
+	case .Windows:
+		drop_windows_frame(m, (^Window_Frame)(f))
+		pop_frame(m)
+	case .Moving_Avg:
+		drop_moving_avg_frame(m, (^Moving_Avg_Frame)(f))
+		pop_frame(m)
+	case .Deltas:
+		drop_deltas_frame(m, (^Delta_Frame)(f))
+		pop_frame(m)
 	}
 }
 
@@ -207,6 +216,12 @@ drop_frame :: proc(m: ^Machine, f: ^Frame) {
 	case .Origin:
 		of := (^Origin_Frame)(f)
 		query.release(h, of.prev)
+	case .Windows:
+		drop_windows_frame(m, (^Window_Frame)(f))
+	case .Moving_Avg:
+		drop_moving_avg_frame(m, (^Moving_Avg_Frame)(f))
+	case .Deltas:
+		drop_deltas_frame(m, (^Delta_Frame)(f))
 	}
 }
 

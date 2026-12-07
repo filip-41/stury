@@ -373,6 +373,7 @@ resolve_expr :: proc(
 			case .Max:        spec.kind, spec.arg = .Max, e.list[0]
 			case .Array_Agg:  spec.kind, spec.arg = .Array_Agg, e.list[0]
 			case .String_Agg: spec.kind, spec.arg, spec.delim = .String_Agg, e.list[0], e.list[1]
+			case .Median:     spec.kind, spec.arg = .Median, e.list[0]
 			}
 			e.agg_idx = len(a.aggs)
 			if _, aerr := append(&a.aggs, spec); aerr != nil {

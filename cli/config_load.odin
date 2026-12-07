@@ -202,6 +202,7 @@ load_config_defaults :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File),
 	if model.was_set(m, Config_Defaults, d.set, "merge_keys") { cd.has_merge_keys, cd.merge_keys = true, d.merge_keys }
 	if model.was_set(m, Config_Defaults, d.set, "xml_arrays") { cd.has_xml_arrays, cd.xml_arrays = true, tape.Xml_Arrays(d.xml_arrays) }
 	if model.was_set(m, Config_Defaults, d.set, "unread_entities") { cd.has_unread_entities, cd.unread_entities = true, d.unread_entities }
+	if model.was_set(m, Config_Defaults, d.set, "non_finite") { cd.has_non_finite, cd.non_finite = true, d.non_finite }
 	if model.was_set(m, Config_Defaults, d.set, "infer") { cd.has_infer, cd.infer = true, d.infer }
 	if model.was_set(m, Config_Defaults, d.set, "delimiter") {
 		b, bok := validate_char_field(lc, "/defaults", "delimiter", d.delimiter)
@@ -392,6 +393,7 @@ load_config_rules :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), ra
 		if model.was_set(m, Config_Rule, r.set, "merge_keys") { cr.has_merge_keys, cr.merge_keys = true, r.merge_keys }
 		if model.was_set(m, Config_Rule, r.set, "xml_arrays") { cr.has_xml_arrays, cr.xml_arrays = true, tape.Xml_Arrays(r.xml_arrays) }
 		if model.was_set(m, Config_Rule, r.set, "unread_entities") { cr.has_unread_entities, cr.unread_entities = true, r.unread_entities }
+		if model.was_set(m, Config_Rule, r.set, "non_finite") { cr.has_non_finite, cr.non_finite = true, r.non_finite }
 		if model.was_set(m, Config_Rule, r.set, "infer") { cr.has_infer, cr.infer = true, r.infer }
 		if model.was_set(m, Config_Rule, r.set, "delimiter") {
 			b, bok := validate_char_field(lc, base_ptr, "delimiter", r.delimiter)
@@ -444,6 +446,12 @@ load_config_rules :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), ra
 					bad_k := "xml_arrays" if cr.has_xml_arrays else "unread_entities"
 					msg := fmt.aprintf("%s applies only to XML format, not format %q", bad_k, cr.format_name, allocator = lc.alloc)
 					print_config_error_field(lc, base_ptr, bad_k, msg)
+					delete(msg, lc.alloc)
+					return false
+				}
+				if fe.family != .Json && cr.has_non_finite {
+					msg := fmt.aprintf("non_finite applies only to JSON format, not format %q", cr.format_name, allocator = lc.alloc)
+					print_config_error_field(lc, base_ptr, "non_finite", msg)
 					delete(msg, lc.alloc)
 					return false
 				}

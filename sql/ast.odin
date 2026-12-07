@@ -163,6 +163,20 @@ Agg_Kind :: enum u8 {
 	Max,
 	Array_Agg,
 	String_Agg,
+	Median,
+}
+
+@(private)
+Set_Op_Kind :: enum u8 {
+	None,
+	Union,
+	Union_All,
+}
+
+@(private)
+Set_Branch :: struct {
+	op:   Set_Op_Kind,
+	stmt: ^Select_Stmt,
 }
 
 @(private)
@@ -189,6 +203,13 @@ Select_Stmt :: struct {
 	has_limit:         bool,
 	offset:            i64,
 	has_offset:        bool,
+	// Compound set-operation branches (`UNION [ALL]`) attached to the lead branch.
+	set_branches:      []Set_Branch,
+	set_order_by:      []Order_Item,
+	set_limit:         i64,
+	has_set_limit:     bool,
+	set_offset:        i64,
+	has_set_offset:    bool,
 	// Analysis metadata populated during compilation.
 	aggregates:            []Agg_Spec,
 	has_aggregates:        bool,
@@ -301,6 +322,7 @@ Func_Kind :: enum u8 {
 	Max,
 	Array_Agg,
 	String_Agg,
+	Median,
 }
 
 @(private)
@@ -416,7 +438,7 @@ plan_for_framing :: proc "contextless" (prog: ^Program, is_framed: bool) -> ^que
 
 @(private)
 is_agg_func :: #force_inline proc "contextless" (k: Func_Kind) -> bool {
-	return k >= .Count && k <= .String_Agg
+	return k >= .Count && k <= .Median
 }
 
 @(private)

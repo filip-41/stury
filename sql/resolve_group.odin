@@ -491,6 +491,11 @@ stmt_reads_main :: proc(stmt: ^Select_Stmt, prog: ^Program) -> bool {
 			return true
 		}
 	}
+	for br in stmt.set_branches {
+		if stmt_reads_main(br.stmt, prog) {
+			return true
+		}
+	}
 	if !stmt.has_from {
 		// Omitted FROM reads main only if a column/embed inside SELECT/WHERE demands main input.
 		return prog != nil && stmt == prog.stmt && (prog.plan.main.mode != .None || prog.doc_plan.main.mode != .None)
@@ -533,6 +538,11 @@ stmt_reads_main :: proc(stmt: ^Select_Stmt, prog: ^Program) -> bool {
 @(private)
 classify_program :: proc(prog: ^Program) {
 	s := prog.stmt
+	if len(s.set_branches) > 0 {
+		prog.is_select_star = false
+		prog.exec_mode = .Pipeline
+		return
+	}
 	prog.is_select_star = len(s.items) == 1 && s.items[0].kind == .Star &&
 		len(s.joins) == 0 && s.from.source == .Main &&
 		!s.is_distinct && !s.has_aggregates && len(s.group_by) == 0 && len(s.ctes) == 0

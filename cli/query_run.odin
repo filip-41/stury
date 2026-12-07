@@ -251,6 +251,15 @@ run_query :: proc(
 		sh.xml_schema_desc = base_xml_sc.description
 	}
 
+	to_is_yaml := o.has_to && to_ok && to_e.family == .Yaml
+	sql_budget_serial := o.sql && sql_prog != nil && sql_prog.exec_mode == .Pipeline && (o.budget.steps > 0 || o.budget.memory > 0)
+	sql_par_merge := o.sql && stury.sql_is_parallel_merge_pipeline(sql_prog)
+	parallel_allowed := o.threads != 1 && !sql_budget_serial && (!cfg.to_tabular || sql_par_merge || can_direct_tabular(o, &cfg, o.to_spec)) && !cfg.one_doc && !cfg.to_columnar && !to_is_yaml && cfg.to_render == .None && !o.unbuffered && !o.skip_bad && o.quarantine == ""
+	parallel_min_bytes := parallel_min_bytes_of(o)
+	lazy_pool: host.Pool
+	has_lazy_pool := false
+	defer if has_lazy_pool { host.pool_destroy(&lazy_pool) }
+
 	if !o.jsonpath && (len(o.with_sources) > 0 || plan_has_uri_aux(plan_ptr) || (o.sql && plan_has_uri_aux(&sql_prog.doc_plan))) {
 		aux_plan := &sql_prog.doc_plan if (o.sql && plan_has_uri_aux(&sql_prog.doc_plan)) else plan_ptr
 		has_dash_file := false
@@ -258,7 +267,7 @@ run_query :: proc(
 			if f == "-" { has_dash_file = true; break }
 		}
 		main_reads_stdin := has_dash_file || (len(o.files) == 0 && !o.walked && !o.null_input && (!o.sql || stury.sql_uses_main_input(sql_prog)))
-		if acode := load_shared_aux(sh, o, aux_plan, stderr_w, alloc, stdin_override = stdin_override, main_reads_stdin = main_reads_stdin); acode != EXIT_OK { return acode }
+		if acode := load_shared_aux(sh, o, aux_plan, stderr_w, alloc, stdin_override = stdin_override, main_reads_stdin = main_reads_stdin, base_runner = base_runner, lazy_pool = &lazy_pool, has_lazy_pool = &has_lazy_pool, parallel_min_bytes = parallel_min_bytes); acode != EXIT_OK { return acode }
 		if o.sql && sh.has_aux && (sql_prog.exec_mode == .Row_Stream_With_Aux || stury.sql_is_parallel_pipeline(sql_prog)) {
 			stury.session_build_sql_join_cache(&sh.session, alloc)
 		}
@@ -279,14 +288,6 @@ run_query :: proc(
 
 	fb := [1]string{"-"}
 	paths := o.files[:] if (len(o.files) > 0 || o.walked) else fb[:]
-	to_is_yaml := o.has_to && to_ok && to_e.family == .Yaml
-	sql_budget_serial := o.sql && sql_prog != nil && sql_prog.exec_mode == .Pipeline && (o.budget.steps > 0 || o.budget.memory > 0)
-	sql_par_merge := o.sql && stury.sql_is_parallel_merge_pipeline(sql_prog)
-	parallel_allowed := o.threads != 1 && !sql_budget_serial && (!cfg.to_tabular || sql_par_merge || can_direct_tabular(o, &cfg, o.to_spec)) && !cfg.one_doc && !cfg.to_columnar && !to_is_yaml && cfg.to_render == .None && !o.unbuffered && !o.skip_bad && o.quarantine == ""
-	parallel_min_bytes := parallel_min_bytes_of(o)
-	lazy_pool: host.Pool
-	has_lazy_pool := false
-	defer if has_lazy_pool && !fast_exit { host.pool_destroy(&lazy_pool) }
 	runner := ensure_lazy_pool(base_runner, &lazy_pool, &has_lazy_pool, o) if (parallel_allowed && (base_runner != nil || (o.threads > 1 && (o.explain || o.plan_out != "" || o.plan_file != "")))) else nil
 	emit := engine.Emitter{fn = out_sink_emit, data = &osink}
 
@@ -340,6 +341,13 @@ run_query :: proc(
 	if want_tty_hint {
 		sh.track_exit_status = true
 	}
+	want_csv_hint := should_emit_csv_infer_hint(o) && stderr_w.procedure != nil &&
+		((!o.jsonpath && !o.sql && jq.program_has_field_num_cmp(jq_prog)) || (o.sql && stury.sql_has_field_num_cmp(sql_prog)))
+	csv_hint_emitted := false
+	if o.sample > 0 {
+		code := run_sampled_query(o, &cfg, sh, worker, &osink, emit, &qw, paths, stdin_override, stderr_w, alloc, &xml_sc_cache, want_csv_hint, &csv_hint_emitted)
+		return EXIT_USAGE if qw.write_failed else code
+	}
 	if !o.jsonpath && !o.sql {
 		if o.each {
 			code := run_jq_each_files(o, &cfg, plan_ptr, &jq_plan, sh, worker, &osink, emit, &qw, &pin, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, parallel_min_bytes, stderr_w, alloc, &xml_sc_cache)
@@ -358,11 +366,19 @@ run_query :: proc(
 		if !o.slurp && (.Inputs in jq_plan.serial) {
 			code := run_jq_inputs_loop(o, &cfg, plan_ptr, sh, worker, &osink, emit, &qw, &pin, paths, stdin_override, runner, stderr_w, alloc, &xml_sc_cache)
 			code = flush_and_teardown(worker, &osink, stderr_w, alloc, code, code == EXIT_OK || (o.exit_status && code == EXIT_FALSY))
+			if want_csv_hint && code == EXIT_OK && len(paths) > 0 {
+				sp0, _ := detect_file_spec(o, paths[0])
+				maybe_emit_csv_infer_hint(o, sp0, true, &csv_hint_emitted, stderr_w)
+			}
 			return EXIT_USAGE if qw.write_failed else code
 		}
 		if o.raw_input || o.slurp || o.stream {
 			code := run_jq_special(o, &cfg, plan_ptr, sh, worker, &osink, emit, &qw, &pin, paths, stdin_override, runner, stderr_w, alloc, &xml_sc_cache)
 			code = flush_and_teardown(worker, &osink, stderr_w, alloc, code, code == EXIT_OK || (o.exit_status && code == EXIT_FALSY))
+			if want_csv_hint && code == EXIT_OK && len(paths) > 0 {
+				sp0, _ := detect_file_spec(o, paths[0])
+				maybe_emit_csv_infer_hint(o, sp0, true, &csv_hint_emitted, stderr_w)
+			}
 			return EXIT_USAGE if qw.write_failed else code
 		}
 		if len(paths) == 1 && paths[0] == "-" && stdin_override == nil {
@@ -385,6 +401,10 @@ run_query :: proc(
 					sp_in, fr_in := detect_file_spec(o, "-")
 					emit_tty_field_hint(jq_plan.contract.main.paths, first_rec[:], sp_in, fr_in, read_opts_of(o, sp_in, nil), stderr_w, alloc)
 				}
+				if want_csv_hint && final_code == EXIT_OK {
+					sp_in, _ := detect_file_spec(o, "-")
+					maybe_emit_csv_infer_hint(o, sp_in, true, &csv_hint_emitted, stderr_w)
+				}
 				return final_code
 			}
 		}
@@ -400,12 +420,20 @@ run_query :: proc(
 						input_view_release(&v0)
 					}
 				}
+				if want_csv_hint && pcode == EXIT_OK && len(paths) > 0 {
+					sp0, _ := detect_file_spec(o, paths[0])
+					maybe_emit_csv_infer_hint(o, sp0, true, &csv_hint_emitted, stderr_w)
+				}
 				return pcode
 			}
 		}
 	} else if o.sql && o.slurp {
 		code := run_jq_special(o, &cfg, &sql_prog.doc_plan, sh, worker, &osink, emit, &qw, &pin, paths, stdin_override, runner, stderr_w, alloc, &xml_sc_cache)
 		code = flush_and_teardown(worker, &osink, stderr_w, alloc, code, code == EXIT_OK || (o.exit_status && code == EXIT_FALSY))
+		if want_csv_hint && code == EXIT_OK && len(paths) > 0 {
+			sp0, _ := detect_file_spec(o, paths[0])
+			maybe_emit_csv_infer_hint(o, sp0, true, &csv_hint_emitted, stderr_w)
+		}
 		return EXIT_USAGE if qw.write_failed else code
 	} else if o.sql && !has_cfg_rules && !(o.xml_arrays == .Schema && o.schema_file == "") && sql_prog.exec_mode != .Pipeline && len(paths) > 1 {
 		_, base_fr := detect_file_spec(o, paths[0])
@@ -423,6 +451,10 @@ run_query :: proc(
 			worker.sql_framed = is_rec
 			fplan := stury.sql_plan_for_framing(sql_prog, is_rec)
 			if pcode, handled := try_run_files_parallel(o, &cfg, fplan, sh, worker, &osink, emit, &pin, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, stderr_w, alloc, fast_exit = fast_exit); handled {
+				if want_csv_hint && pcode == EXIT_OK && len(paths) > 0 {
+					sp0, _ := detect_file_spec(o, paths[0])
+					maybe_emit_csv_infer_hint(o, sp0, true, &csv_hint_emitted, stderr_w)
+				}
 				return pcode
 			}
 		}
@@ -507,6 +539,9 @@ run_query :: proc(
 			if hm, hs, hok := find_missing_field_suggestion(jq_plan.contract.main.paths, b, sp, fr, read_opts_of(&file_o, sp, nil), alloc); hok {
 				hint_missing, hint_suggest = hm, hs
 			}
+		}
+		if want_csv_hint && !csv_hint_emitted && (res.err == .None || res.err == .Stopped) {
+			maybe_emit_csv_infer_hint(&file_o, sp, true, &csv_hint_emitted, stderr_w)
 		}
 		if res.bad_records > 0 && file_o.skip_bad { total_bad += res.bad_records }
 		if res.err != .None && res.err != .Stopped {

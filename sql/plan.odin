@@ -12,12 +12,16 @@ MAX_PLAN_RAW_PATHS :: query.MAX_DEMAND_PATHS * 4
 
 @(private)
 Source_Collector :: struct {
-	name:   string,
-	is_uri: bool,
-	whole:  bool,
-	facts:  bool,
-	reason: query.Whole_Reason,
-	paths:  [dynamic]query.Demand_Path,
+	name:         string,
+	is_uri:       bool,
+	whole:        bool,
+	facts:        bool,
+	reason:       query.Whole_Reason,
+	paths:        [dynamic]query.Demand_Path,
+	ref_count:    int,
+	bounded_refs: int,
+	has_bound:    bool,
+	max_records:  u64,
 }
 
 @(private)
@@ -33,6 +37,7 @@ Demand_Set :: struct {
 	from_embed_sp:  query.Per_Element_Split, // inherited split from `FROM ~jq(...)` / `FROM ~jsonpath(...)`
 	has_from_split: bool,
 	capture_slots:  bool,
+	has_param:      bool,
 	err:            runtime.Allocator_Error,
 }
 
@@ -223,7 +228,9 @@ collect_expr_demands :: proc(ds: ^Demand_Set, tmap: ^Table_Need_Map, e: ^Expr, g
 		return
 	}
 	switch e.kind {
-	case .Literal, .Param:
+	case .Literal:
+	case .Param:
+		ds.has_param = true
 	case .Path:
 		if e.alias_ref >= 0 {
 			return
@@ -317,6 +324,9 @@ collect_stmt_demands :: proc(ds: ^Demand_Set, stmt: ^Select_Stmt, outer_map: ^Ta
 	for cte in stmt.ctes {
 		collect_stmt_demands(ds, cte.query, nil)
 	}
+	for br in stmt.set_branches {
+		collect_stmt_demands(ds, br.stmt, outer_map)
+	}
 
 	slots, serr := make([]Source_Collector, stmt.table_count, ds.scratch)
 	if serr != nil {
@@ -332,9 +342,13 @@ collect_stmt_demands :: proc(ds: ^Demand_Set, stmt: ^Select_Stmt, outer_map: ^Ta
 	for i in 0 ..< stmt.table_count {
 		tbl := stmt_table_at(stmt, i)
 		if tbl.source == .Aux {
-			_ = get_aux_collector(ds, tbl.name, tbl.is_uri)
+			if sc := get_aux_collector(ds, tbl.name, tbl.is_uri); sc != nil {
+				sc.ref_count += 1
+			}
 		} else if tbl.source == .Embed && tbl.embed_src != nil && tbl.embed_src.source == .Aux && tbl.embed_src_table < 0 {
-			_ = get_aux_collector(ds, tbl.embed_src.name, tbl.embed_src.is_uri)
+			if sc := get_aux_collector(ds, tbl.embed_src.name, tbl.embed_src.is_uri); sc != nil {
+				sc.ref_count += 1
+			}
 		}
 	}
 
@@ -484,6 +498,7 @@ build_serial_whys :: proc(prog: ^Program, ds: ^Demand_Set, alloc: runtime.Alloca
 	whys := make([dynamic]string, 0, 4 + len(ds.extra_serial), alloc) or_return
 	if pipe_serial {
 		if len(s.ctes) > 0 { append(&whys, "sql cte") or_return }
+		if len(s.set_branches) > 0 { append(&whys, "sql union") or_return }
 		if s.from.source != .Main && s.from.source != .Unnest && !table_embed_uses_main(s.from) {
 			append(&whys, "sql from aux") or_return
 		}
@@ -507,6 +522,76 @@ build_serial_whys :: proc(prog: ^Program, ds: ^Demand_Set, alloc: runtime.Alloca
 }
 
 @(private = "file")
+is_simple_aux_scan :: proc "contextless" (b: ^Select_Stmt) -> bool {
+	if b == nil || !b.has_from || b.from.source != .Aux || len(b.from.path) > 0 {
+		return false
+	}
+	return len(b.joins) == 0 && b.where_expr == nil && !b.has_aggregates && len(b.group_by) == 0 &&
+		b.having == nil && !b.is_distinct && len(b.order_by) == 0 && len(b.ctes) == 0
+}
+
+@(private = "file")
+note_aux_record_bound :: proc(ds: ^Demand_Set, name: string, cap: u64) {
+	for &sc in ds.aux {
+		if sc.name == name {
+			sc.bounded_refs += 1
+			if !sc.has_bound || cap > sc.max_records {
+				sc.max_records = cap
+				sc.has_bound = true
+			}
+			return
+		}
+	}
+}
+
+@(private = "file")
+apply_root_aux_record_caps :: proc(ds: ^Demand_Set, s: ^Select_Stmt) {
+	if s == nil || len(s.ctes) > 0 || len(ds.embeds) > 0 || len(ds.aux) == 0 || ds.has_param || (ds.prog != nil && len(ds.prog.embeds) > 0) {
+		return
+	}
+	if len(s.set_branches) > 0 {
+		if len(s.set_order_by) > 0 || !s.has_set_limit || s.set_limit < 0 {
+			return
+		}
+		for br in s.set_branches {
+			if br.op != .Union_All {
+				return
+			}
+		}
+		lim := u64(s.set_limit)
+		off := u64(s.set_offset) if (s.has_set_offset && s.set_offset > 0) else 0
+		if off > max(u64) - lim {
+			return
+		}
+		outer_cap := off + lim
+		total := 1 + len(s.set_branches)
+		for bi in 0 ..< total {
+			b := s if bi == 0 else s.set_branches[bi - 1].stmt
+			if !is_simple_aux_scan(b) || (bi > 0 && len(b.set_branches) > 0) {
+				continue
+			}
+			blim := outer_cap
+			if b.has_limit && b.limit >= 0 {
+				blim = min(blim, u64(b.limit))
+			}
+			boff := u64(b.offset) if (b.has_offset && b.offset > 0) else 0
+			if boff > max(u64) - blim {
+				continue
+			}
+			note_aux_record_bound(ds, b.from.name, boff + blim)
+		}
+		return
+	}
+	if is_simple_aux_scan(s) && s.has_limit && s.limit >= 0 {
+		lim := u64(s.limit)
+		off := u64(s.offset) if (s.has_offset && s.offset > 0) else 0
+		if off <= max(u64) - lim {
+			note_aux_record_bound(ds, s.from.name, off + lim)
+		}
+	}
+}
+
+@(private = "file")
 install_aux_demands :: proc(plan: ^query.Plan, ds: ^Demand_Set, scratch, out_alloc: runtime.Allocator) -> runtime.Allocator_Error {
 	if len(ds.aux) == 0 {
 		return nil
@@ -514,7 +599,14 @@ install_aux_demands :: proc(plan: ^query.Plan, ds: ^Demand_Set, scratch, out_all
 	entries := make([]query.Named_Demand, len(ds.aux), scratch) or_return
 	for &sc, i in ds.aux {
 		dem := finalize_collector(&sc, out_alloc) or_return
-		entries[i] = {name = sc.name, demand = dem, is_uri = sc.is_uri}
+		has_cap := sc.has_bound && sc.ref_count > 0 && sc.bounded_refs == sc.ref_count
+		entries[i] = {
+			name            = sc.name,
+			demand          = dem,
+			is_uri          = sc.is_uri,
+			has_max_records = has_cap,
+			max_records     = sc.max_records if has_cap else 0,
+		}
 	}
 	if err := query.set_aux_demands(plan, entries); err != nil {
 		for &e in entries {
@@ -542,6 +634,7 @@ build_plans :: proc(prog: ^Program) -> runtime.Allocator_Error {
 	if ds.err != nil {
 		return ds.err
 	}
+	apply_root_aux_record_caps(&ds, prog.stmt)
 
 	// 1. Record-level plan (`prog.plan`): for framed records (NDJSON, CSV, TSV) and single-object documents.
 	// Framed records that expand into multiple tuples inside a stateful streaming pipeline cannot safely

@@ -247,6 +247,10 @@ sql_static_select_columns :: proc(prog: ^Sql_Program, alloc: runtime.Allocator) 
 	return sql.static_select_columns(prog, alloc)
 }
 
+sql_has_field_num_cmp :: proc "contextless" (prog: ^Sql_Program) -> bool {
+	return sql.program_has_field_num_cmp(prog)
+}
+
 @(private)
 is_budget_exceeded :: #force_inline proc "contextless" (s: ^Query_Session) -> bool {
 	return s != nil && s.budget_exceeded != nil && intrinsics.atomic_load_explicit(s.budget_exceeded, .Relaxed) != 0

@@ -45,7 +45,7 @@ opt_arity :: proc(flag: string, cmd := Command.Run, schema_verb := Schema_Verb.N
 	     "--from", "--to", "--dups", "--quarantine", "--plan-out", "--plan-file", "-L", "--library-path",
 	     "-g", "--glob", "--files-from", "--config", "--baseline-root",
 	     "--schema", "--schema-ref", "--schema-draft", "--max-errors", "--report", "--baseline", "--update-baseline", "--package", "--redact",
-	     "--filter", "--seed", "--count", "--old-schema", "--new-schema", "--compat", "--key", "--with",
+	     "--filter", "--seed", "--count", "--sample", "--old-schema", "--new-schema", "--compat", "--key", "--with",
 	     "--delimiter", "--comment", "--out-delimiter", "--out-comment", "--xml-arrays", "--yaml-schema", "--sheet",
 	     "--socket", "--max-cache", "--max-request-bytes", "--idle-timeout", "--conn-timeout", "--max-conns":
 		return 1
@@ -66,12 +66,147 @@ split_long_eq :: proc(a: string, cmd := Command.Run, schema_verb := Schema_Verb.
 }
 
 @(private = "file")
-detect_subcommand :: proc(args: []string) -> (Command, int) {
+comp_scope_of :: proc "contextless" (cmd: Command, sv: Schema_Verb) -> Comp_Scope {
+	switch cmd {
+	case .Run:         return .Root
+	case .Check:       return .Check
+	case .Fmt:         return .Fmt
+	case .Edit:        return .Edit
+	case .Diff:        return .Diff
+	case .Config:      return .Config
+	case .Serve:       return .Serve
+	case .Completions: return .Root
+	case .Schema:
+		switch sv {
+		case .None, .Infer: return .Infer
+		case .Sample:       return .Sample
+		case .Odin:         return .Odin
+		case .Check:        return .Check
+		case .Diff:         return .Schema_Diff
+		}
+	}
+	return .Root
+}
+
+@(private = "file")
+suggest_long_flag :: proc "contextless" (name: string, cmd: Command, sv: Schema_Verb) -> string {
+	scope := comp_scope_of(cmd, sv)
+	scoped_buf: [len(COMP_FLAGS)]string = ---
+	scoped_n := 0
+	all_buf: [len(COMP_FLAGS)]string = ---
+	all_n := 0
+	for f in COMP_FLAGS {
+		if f.long == "" { continue }
+		all_buf[all_n] = f.long
+		all_n += 1
+		if scope in f.scopes {
+			scoped_buf[scoped_n] = f.long
+			scoped_n += 1
+		}
+	}
+	if cand := engine.did_you_mean(name, scoped_buf[:scoped_n]); cand != "" {
+		return cand
+	}
+	return engine.did_you_mean(name, all_buf[:all_n])
+}
+
+@(private = "file")
+suggest_format :: proc "contextless" (val: string, include_renderers: bool) -> string {
+	cands: [64]string = ---
+	n := 0
+	add :: proc "contextless" (buf: []string, n: ^int, w: string) {
+		if n^ < len(buf) {
+			buf[n^] = w
+			n^ += 1
+		}
+	}
+	for id in engine.Format_Id {
+		e, ok := engine.entry_of_id(id)
+		if !ok || e.name == "" { continue }
+		add(cands[:], &n, e.name)
+		if id == .Json {
+			add(cands[:], &n, "ndjson")
+			add(cands[:], &n, "jsonl")
+			add(cands[:], &n, "jsonseq")
+		} else if id == .Plain {
+			add(cands[:], &n, "dsv")
+		}
+	}
+	if include_renderers {
+		add(cands[:], &n, "table")
+		add(cands[:], &n, "markdown")
+		add(cands[:], &n, "md")
+	}
+	return engine.did_you_mean(val, cands[:n])
+}
+
+@(private = "file", rodata)
+SUBCMD_NAMES := [?]string{"check", "validate", "fmt", "edit", "diff", "schema", "config", "serve", "completions", "help"}
+
+@(private = "file", rodata)
+SCHEMA_VERB_NAMES := [?]string{"infer", "sample", "odin", "check", "diff"}
+
+@(private = "file")
+parse_help_args :: proc(o: ^Options, args: []string, help_idx: int) -> string {
+	a := o.allocator
+	topics: [2]string
+	n_topics := 0
+	for i := 0; i < len(args); i += 1 {
+		if i == help_idx { continue }
+		arg := args[i]
+		if arg == "-h" || arg == "--help" { continue }
+		if is_option(arg) {
+			return fmt.aprintf("help does not accept option %s", arg, allocator = a)
+		}
+		if n_topics >= 2 {
+			return strings.clone("help takes at most one subcommand (or 'schema <subcommand>')", a)
+		}
+		topics[n_topics] = arg
+		n_topics += 1
+	}
+	o.show_help = true
+	if n_topics == 0 {
+		o.command = .Run
+		return ""
+	}
+	switch topics[0] {
+	case "check", "validate": o.command = .Check
+	case "fmt":               o.command = .Fmt
+	case "edit":              o.command = .Edit
+	case "diff":              o.command = .Diff
+	case "schema":            o.command = .Schema
+	case "config":            o.command = .Config
+	case "serve":             o.command = .Serve
+	case "completions":       o.command = .Completions
+	case "help":              o.command = .Run
+	case:
+		if cand := engine.did_you_mean(topics[0], SUBCMD_NAMES[:]); cand != "" {
+			return fmt.aprintf("unknown help topic %q; did you mean %q?", topics[0], cand, allocator = a)
+		}
+		return fmt.aprintf("unknown help topic %q", topics[0], allocator = a)
+	}
+	if n_topics == 2 {
+		if o.command != .Schema {
+			return fmt.aprintf("help %s does not take a second topic %q", topics[0], topics[1], allocator = a)
+		}
+		if idx, ok := choice_idx(topics[1], SCHEMA_VERB_NAMES[:]); ok {
+			o.schema_verb = Schema_Verb(idx + 1)
+		} else if cand := engine.did_you_mean(topics[1], SCHEMA_VERB_NAMES[:]); cand != "" {
+			return fmt.aprintf("schema takes infer, sample, odin, check, or diff, not %s; did you mean %q?", topics[1], cand, allocator = a)
+		} else {
+			return fmt.aprintf("schema takes infer, sample, odin, check, or diff, not %s", topics[1], allocator = a)
+		}
+	}
+	return ""
+}
+
+@(private = "file")
+detect_subcommand :: proc(args: []string) -> (cmd: Command, idx: int, is_help: bool) {
 	seen_from_file := false
 	for i := 0; i < len(args); i += 1 {
 		a := args[i]
 		if a == "--" {
-			return .Run, -1
+			return .Run, -1, false
 		}
 		if a == "--from-file" {
 			seen_from_file = true
@@ -92,21 +227,22 @@ detect_subcommand :: proc(args: []string) -> (Command, int) {
 			continue
 		}
 		if seen_from_file {
-			return .Run, -1
+			return .Run, -1, false
 		}
 		switch a {
-		case "check", "validate": return .Check, i
-		case "fmt":               return .Fmt, i
-		case "edit":              return .Edit, i
-		case "schema":            return .Schema, i
-		case "diff":              return .Diff, i
-		case "completions":       return .Completions, i
-		case "config":            return .Config, i
-		case "serve":             return .Serve, i
+		case "check", "validate": return .Check, i, false
+		case "fmt":               return .Fmt, i, false
+		case "edit":              return .Edit, i, false
+		case "schema":            return .Schema, i, false
+		case "diff":              return .Diff, i, false
+		case "completions":       return .Completions, i, false
+		case "config":            return .Config, i, false
+		case "serve":             return .Serve, i, false
+		case "help":              return .Run, i, true
 		}
-		return .Run, -1
+		return .Run, -1, false
 	}
-	return .Run, -1
+	return .Run, -1, false
 }
 
 parse_args :: proc(args: []string, allocator := context.allocator) -> (o: Options, err: string) {
@@ -133,7 +269,10 @@ parse_args :: proc(args: []string, allocator := context.allocator) -> (o: Option
 		redact_paths  = make([dynamic]string, allocator),
 		allocator     = allocator,
 	}
-	sub_cmd, sub_idx := detect_subcommand(args)
+	sub_cmd, sub_idx, is_help_cmd := detect_subcommand(args)
+	if is_help_cmd {
+		return o, parse_help_args(&o, args, sub_idx)
+	}
 	o.command = sub_cmd
 	rest_mode := Rest_Mode.Files
 	args_done := false
@@ -146,8 +285,10 @@ parse_args :: proc(args: []string, allocator := context.allocator) -> (o: Option
 		if args_done || !is_option(a) {
 			switch {
 			case o.command == .Schema && o.schema_verb == .None && !args_done:
-				if idx, ok := choice_idx(a, {"infer", "sample", "odin", "check", "diff"}); ok {
+				if idx, ok := choice_idx(a, SCHEMA_VERB_NAMES[:]); ok {
 					o.schema_verb = Schema_Verb(idx + 1)
+				} else if cand := engine.did_you_mean(a, SCHEMA_VERB_NAMES[:]); cand != "" {
+					return o, fmt.aprintf("schema takes infer, sample, odin, check, or diff, not %s; did you mean %q?", a, cand, allocator = allocator)
 				} else {
 					return o, fmt.aprintf("schema takes infer, sample, odin, check, or diff, not %s", a, allocator = allocator)
 				}
@@ -278,6 +419,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "ragged":              o.dsv_tolerate += {.Ragged}; o.dsv_in_set = true; o.cli_set += {.Ragged}
 	case "lazy-quotes":         o.dsv_tolerate += {.Bare_Quote}; o.dsv_in_set = true; o.cli_set += {.Lazy_Quotes}
 	case "unread-entities":     o.xml_tolerate += {.Unread_Entity}; o.cli_set += {.Unread_Entities}
+	case "non-finite":          o.json_tolerate += {.Non_Finite}; o.cli_set += {.Non_Finite}
 	case "merge-keys":          o.merge_keys = true; o.cli_set += {.Merge_Keys}
 	case "out-no-header":       o.dsv_out.no_header, o.dsv_out_set = true, true; o.cli_set += {.Out_No_Header}
 	case "crlf":                o.dsv_out.crlf, o.dsv_out_set = true, true; o.cli_set += {.Crlf}
@@ -368,7 +510,12 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 			return ""
 		}
 		sp, fr, ok := parse_format(val)
-		if !ok { return fmt.aprintf("unknown format %q", val, allocator = a) }
+		if !ok {
+			if cand := suggest_format(val, is_to); cand != "" {
+				return fmt.aprintf("unknown format %q; did you mean %q?", val, cand, allocator = a)
+			}
+			return fmt.aprintf("unknown format %q", val, allocator = a)
+		}
 		if is_to {
 			o.has_to, o.to_spec, o.to_framing, o.to_name, o.to_render = true, sp, fr, val, .None
 		} else {
@@ -380,13 +527,14 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		if !ok { return fmt.aprintf("invalid --dups %s", val, allocator = a) }
 		o.dups = tape.Duplicates(idx)
 		o.cli_set += {.Dups}
-	case "threads", "max-errors", "count":
+	case "threads", "max-errors", "count", "sample":
 		n, ok := strconv.parse_int(val, 10)
 		if !ok || n < 1 { return fmt.aprintf("%s takes a positive integer", flag, allocator = a) }
 		switch flag {
 		case "--threads":    o.threads = n; o.cli_set += {.Threads}
 		case "--max-errors": o.max_errors = n; o.cli_set += {.Max_Errors}
 		case "--count":      o.count = n
+		case "--sample":     o.sample = n
 		}
 	case "max-depth", "max-memory", "max-steps", "max-nodes", "expansion-limit":
 		n, ok := strconv.parse_u64_of_base(val, 10)
@@ -476,6 +624,9 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		if !ok { return fmt.aprintf("invalid --compat %s", val, allocator = a) }
 		o.compat = Compat(idx + 1)
 	case:
+		if cand := suggest_long_flag(name, o.command, o.schema_verb); cand != "" {
+			return fmt.aprintf("Unknown option %s; did you mean --%s?", flag, cand, allocator = a)
+		}
 		return fmt.aprintf("Unknown option %s", flag, allocator = a)
 	}
 	return ""

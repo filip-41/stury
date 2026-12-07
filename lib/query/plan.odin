@@ -142,9 +142,11 @@ Hints :: struct {
 
 // What a program reads of one named auxiliary input source.
 Named_Demand :: struct {
-	name:   string,
-	demand: Source_Demand,
-	is_uri: bool, // true when `name` came from a quoted file/URI literal in SQL (`FROM 'users.json'`)
+	name:            string,
+	demand:          Source_Demand,
+	is_uri:          bool, // true when `name` came from a quoted file/URI literal in SQL (`FROM 'users.json'`)
+	has_max_records: bool, // true when every reference to this source is statically bounded to at most `max_records` rows
+	max_records:     u64,
 }
 
 Plan :: struct {
@@ -332,15 +334,23 @@ destroy_plan :: proc(p: ^Plan) {
 	p^ = {}
 }
 
-// Looks up the `Source_Demand` recorded for auxiliary source `name`, returning `(nil, false)` if absent.
-aux_demand_for :: proc "contextless" (p: ^Plan, name: string) -> (^Source_Demand, bool) {
+// Looks up the `Named_Demand` recorded for auxiliary source `name`, returning `(nil, false)` if absent.
+aux_named_for :: proc "contextless" (p: ^Plan, name: string) -> (^Named_Demand, bool) {
 	if p == nil || name == "" {
 		return nil, false
 	}
 	for &a in p.aux {
 		if a.name == name {
-			return &a.demand, true
+			return &a, true
 		}
+	}
+	return nil, false
+}
+
+// Looks up the `Source_Demand` recorded for auxiliary source `name`, returning `(nil, false)` if absent.
+aux_demand_for :: proc "contextless" (p: ^Plan, name: string) -> (^Source_Demand, bool) {
+	if a, ok := aux_named_for(p, name); ok {
+		return &a.demand, true
 	}
 	return nil, false
 }
@@ -367,7 +377,13 @@ set_aux_demands :: proc(p: ^Plan, entries: []Named_Demand) -> runtime.Allocator_
 			delete(out, alloc)
 			return nerr
 		}
-		out[i] = {name = name_copy, demand = e.demand, is_uri = e.is_uri}
+		out[i] = {
+			name            = name_copy,
+			demand          = e.demand,
+			is_uri          = e.is_uri,
+			has_max_records = e.has_max_records,
+			max_records     = e.max_records,
+		}
 	}
 	p.aux = out
 	return nil

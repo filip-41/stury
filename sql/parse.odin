@@ -293,7 +293,7 @@ parse_query :: proc(p: ^Parser) -> ^Select_Stmt {
 			if !p_expect(p, .LParen, "expected '(' to start CTE query") {
 				return nil
 			}
-			sub := parse_select(p)
+			sub := parse_set_query(p)
 			if p.err.kind != .None {
 				return nil
 			}
@@ -312,8 +312,16 @@ parse_query :: proc(p: ^Parser) -> ^Select_Stmt {
 		}
 	}
 
-	stmt := parse_select(p)
-	if stmt != nil {
+	stmt := parse_set_query(p)
+	if stmt != nil && len(ctes) > 0 {
+		if len(stmt.ctes) > 0 {
+			// Isolate inner `WITH` inside a derived subquery so inner CTEs cannot collide with outer CTEs.
+			wrap := wrap_stmt_as_subquery(p, stmt)
+			if wrap == nil {
+				return nil
+			}
+			stmt = wrap
+		}
 		stmt.ctes = ctes[:]
 	}
 	return stmt
@@ -384,7 +392,237 @@ parse_select_items :: proc(p: ^Parser) -> []Select_Item {
 }
 
 @(private = "file")
-parse_select :: proc(p: ^Parser) -> ^Select_Stmt {
+parse_order_by_and_limit :: proc(
+	p: ^Parser,
+	order_out: ^[]Order_Item,
+	limit_out: ^i64,
+	has_limit_out: ^bool,
+	offset_out: ^i64,
+	has_offset_out: ^bool,
+) -> bool {
+	if p_eat_kw(p, "ORDER") {
+		if !p_eat_kw(p, "BY") {
+			p_fail(p, .Syntax, "expected BY after ORDER", p.cur)
+			return false
+		}
+		oitems := make([dynamic]Order_Item, 0, 4, p.alloc)
+		for p.err.kind == .None {
+			otok := p.cur
+			oe := parse_expr(p)
+			if p.err.kind != .None {
+				return false
+			}
+			oi := Order_Item{expr = oe, offset = int(otok.lo)}
+			if p_eat_kw(p, "DESC") {
+				oi.desc = true
+			} else {
+				_ = p_eat_kw(p, "ASC")
+			}
+			if p_eat_kw(p, "NULLS") {
+				if p_eat_kw(p, "FIRST") {
+					oi.nulls_first = true
+				} else if p_eat_kw(p, "LAST") {
+					oi.nulls_first = false
+				} else {
+					p_fail(p, .Syntax, "expected FIRST or LAST after NULLS", p.cur)
+					return false
+				}
+			}
+			if _, err := append(&oitems, oi); err != nil {
+				p_fail(p, .Memory, "out of memory", otok)
+				return false
+			}
+			if p.cur.kind == .Comma {
+				p_advance(p)
+				continue
+			}
+			break
+		}
+		order_out^ = oitems[:]
+	}
+
+	// Optional LIMIT / OFFSET (either order)
+	for _ in 0 ..< 2 {
+		if !has_limit_out^ && p_eat_kw(p, "LIMIT") {
+			n, ok := parse_nonneg_int(p, "LIMIT")
+			if !ok {
+				return false
+			}
+			limit_out^ = n
+			has_limit_out^ = true
+			continue
+		}
+		if !has_offset_out^ && p_eat_kw(p, "OFFSET") {
+			n, ok := parse_nonneg_int(p, "OFFSET")
+			if !ok {
+				return false
+			}
+			offset_out^ = n
+			has_offset_out^ = true
+			continue
+		}
+		break
+	}
+	return true
+}
+
+@(private = "file")
+parse_set_branch :: proc(p: ^Parser) -> (stmt: ^Select_Stmt, parenthesized: bool) {
+	if p.cur.kind == .LParen {
+		p_advance(p)
+		sub := parse_query(p)
+		if p.err.kind != .None {
+			return nil, true
+		}
+		if !p_expect(p, .RParen, "expected ')' after parenthesized SELECT") {
+			return nil, true
+		}
+		return sub, true
+	}
+	return parse_select_core(p), false
+}
+
+@(private = "file")
+wrap_stmt_as_subquery :: proc(p: ^Parser, inner: ^Select_Stmt) -> ^Select_Stmt {
+	wrap, werr := new(Select_Stmt, p.alloc)
+	if werr != nil {
+		p_fail(p, .Memory, "out of memory", p.cur)
+		return nil
+	}
+	has_star := false
+	for item in inner.items {
+		if item.kind != .Expr {
+			has_star = true
+			break
+		}
+	}
+	if !has_star && len(inner.items) > 0 {
+		items, ierr := make([]Select_Item, len(inner.items), p.alloc)
+		if ierr != nil {
+			p_fail(p, .Memory, "out of memory", p.cur)
+			return nil
+		}
+		for it, idx in inner.items {
+			cname, cerr := default_col_name(it, idx, p.alloc)
+			if cerr != nil {
+				p_fail(p, .Memory, "out of memory", p.cur)
+				return nil
+			}
+			parts, perr := make([]Path_Part, 1, p.alloc)
+			if perr != nil {
+				p_fail(p, .Memory, "out of memory", p.cur)
+				return nil
+			}
+			parts[0] = {kind = .Name, name = cname}
+			pe := p_new_expr(p, {kind = .Path, parts = parts, alias_ref = -1, agg_idx = -1, embed_idx = -1, offset = it.offset})
+			if pe == nil {
+				return nil
+			}
+			items[idx] = {kind = .Expr, expr = pe, table_idx = -1, alias = cname, has_alias = true, offset = it.offset}
+		}
+		wrap.items = items
+	} else {
+		star_items, serr := make([]Select_Item, 1, p.alloc)
+		if serr != nil {
+			p_fail(p, .Memory, "out of memory", p.cur)
+			return nil
+		}
+		star_items[0] = {kind = .Star, table_idx = -1}
+		wrap.items = star_items
+	}
+	wrap.has_from = true
+	wrap.from = {source = .Subquery, alias = "_u0", has_alias = true, subquery = inner, cte_idx = -1, embed_idx = -1}
+	return wrap
+}
+
+@(private = "file")
+parse_set_query :: proc(p: ^Parser) -> ^Select_Stmt {
+	if !p_enter(p) {
+		return nil
+	}
+	defer p_leave(p)
+
+	first, first_paren := parse_set_branch(p)
+	if p.err.kind != .None || first == nil {
+		return nil
+	}
+	if !p_is_kw(p, "UNION") {
+		if !first_paren {
+			if !parse_order_by_and_limit(p, &first.order_by, &first.limit, &first.has_limit, &first.offset, &first.has_offset) {
+				return nil
+			}
+		} else if p_is_kw(p, "ORDER") || p_is_kw(p, "LIMIT") || p_is_kw(p, "OFFSET") {
+			if len(first.set_branches) > 0 {
+				if len(first.set_order_by) == 0 && !first.has_set_limit && !first.has_set_offset {
+					if !parse_order_by_and_limit(p, &first.set_order_by, &first.set_limit, &first.has_set_limit, &first.set_offset, &first.has_set_offset) {
+						return nil
+					}
+				} else {
+					p_fail(p, .Syntax, "parenthesized SELECT already has ORDER BY/LIMIT/OFFSET", p.cur)
+					return nil
+				}
+			} else if len(first.order_by) == 0 && !first.has_limit && !first.has_offset {
+				if !parse_order_by_and_limit(p, &first.order_by, &first.limit, &first.has_limit, &first.offset, &first.has_offset) {
+					return nil
+				}
+			} else {
+				p_fail(p, .Syntax, "parenthesized SELECT already has ORDER BY/LIMIT/OFFSET", p.cur)
+				return nil
+			}
+		}
+		return first
+	}
+
+	branches := make([dynamic]Set_Branch, 0, 2, p.alloc)
+	for p_eat_kw(p, "UNION") {
+		op := Set_Op_Kind.Union
+		if p_eat_kw(p, "ALL") {
+			op = .Union_All
+		} else {
+			_ = p_eat_kw(p, "DISTINCT")
+		}
+		rhs, _ := parse_set_branch(p)
+		if p.err.kind != .None || rhs == nil {
+			return nil
+		}
+		if _, aerr := append(&branches, Set_Branch{op = op, stmt = rhs}); aerr != nil {
+			p_fail(p, .Memory, "out of memory", p.cur)
+			return nil
+		}
+	}
+	// Isolate a parenthesized lead branch that has its own local CTEs or its own compound ORDER BY/LIMIT/OFFSET
+	// so its CTEs cannot leak into sibling branches and its ORDER BY/LIMIT applies before the outer UNION.
+	if (first_paren && len(first.ctes) > 0) || (len(first.set_branches) > 0 && (len(first.set_order_by) > 0 || first.has_set_limit || first.has_set_offset)) {
+		wrap := wrap_stmt_as_subquery(p, first)
+		if wrap == nil {
+			return nil
+		}
+		first = wrap
+	} else if len(first.set_branches) > 0 {
+		merged := make([dynamic]Set_Branch, 0, len(first.set_branches) + len(branches), p.alloc)
+		for b in first.set_branches {
+			if _, aerr := append(&merged, b); aerr != nil {
+				p_fail(p, .Memory, "out of memory", p.cur)
+				return nil
+			}
+		}
+		for b in branches {
+			if _, aerr := append(&merged, b); aerr != nil {
+				p_fail(p, .Memory, "out of memory", p.cur)
+				return nil
+			}
+		}
+		branches = merged
+	}
+	first.set_branches = branches[:]
+	if !parse_order_by_and_limit(p, &first.set_order_by, &first.set_limit, &first.has_set_limit, &first.set_offset, &first.has_set_offset) {
+		return nil
+	}
+	return first
+}
+
+@(private = "file")
+parse_select_core :: proc(p: ^Parser) -> ^Select_Stmt {
 	if !p_enter(p) {
 		return nil
 	}
@@ -467,70 +705,6 @@ parse_select :: proc(p: ^Parser) -> ^Select_Stmt {
 		}
 	}
 
-	if p_eat_kw(p, "ORDER") {
-		if !p_eat_kw(p, "BY") {
-			p_fail(p, .Syntax, "expected BY after ORDER", p.cur)
-			return nil
-		}
-		oitems := make([dynamic]Order_Item, 0, 4, p.alloc)
-		for p.err.kind == .None {
-			otok := p.cur
-			oe := parse_expr(p)
-			if p.err.kind != .None {
-				return nil
-			}
-			oi := Order_Item{expr = oe, offset = int(otok.lo)}
-			if p_eat_kw(p, "DESC") {
-				oi.desc = true
-			} else {
-				_ = p_eat_kw(p, "ASC")
-			}
-			if p_eat_kw(p, "NULLS") {
-				if p_eat_kw(p, "FIRST") {
-					oi.nulls_first = true
-				} else if p_eat_kw(p, "LAST") {
-					oi.nulls_first = false
-				} else {
-					p_fail(p, .Syntax, "expected FIRST or LAST after NULLS", p.cur)
-					return nil
-				}
-			}
-			if _, err := append(&oitems, oi); err != nil {
-				p_fail(p, .Memory, "out of memory", otok)
-				return nil
-			}
-			if p.cur.kind == .Comma {
-				p_advance(p)
-				continue
-			}
-			break
-		}
-		stmt.order_by = oitems[:]
-	}
-
-	// Optional LIMIT / OFFSET (either order)
-	for _ in 0 ..< 2 {
-		if !stmt.has_limit && p_eat_kw(p, "LIMIT") {
-			n, ok := parse_nonneg_int(p, "LIMIT")
-			if !ok {
-				return nil
-			}
-			stmt.limit = n
-			stmt.has_limit = true
-			continue
-		}
-		if !stmt.has_offset && p_eat_kw(p, "OFFSET") {
-			n, ok := parse_nonneg_int(p, "OFFSET")
-			if !ok {
-				return nil
-			}
-			stmt.offset = n
-			stmt.has_offset = true
-			continue
-		}
-		break
-	}
-
 	return stmt
 }
 
@@ -575,6 +749,7 @@ default_col_name :: proc(item: Select_Item, idx: int, alloc: runtime.Allocator) 
 			case .Max:        return "max", nil
 			case .Array_Agg:  return "array_agg", nil
 			case .String_Agg: return "string_agg", nil
+			case .Median:     return "median", nil
 			}
 		}
 	}

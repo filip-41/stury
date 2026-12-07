@@ -951,3 +951,61 @@ spine_parallel_collect_with_aux_and_workers :: proc(t: ^testing.T) {
 	testing.expect_value(t, cstate.count, num_items)
 	testing.expect_value(t, sink_b.lines[0], "161")
 }
+
+@(test)
+load_aux_capped_and_parallel_ndjson :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Build a >128KB NDJSON payload to trigger parallel slab-backed loading and verify parity with capped reads.
+	sb: strings.Builder
+	strings.builder_init(&sb, context.allocator)
+	defer strings.builder_destroy(&sb)
+	n_rows :: 4000
+	for i in 0 ..< n_rows {
+		fmt.sbprintf(&sb, "{{\"id\":%d,\"cat\":\"c%d\",\"pad\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}\n", i, i % 7)
+	}
+	ndjson_bytes := transmute([]u8)strings.to_string(sb)
+
+	// 1. Capped load stops early at `max_records` (including 0) for both NDJSON and whole-row CSV.
+	csv_bytes := transmute([]u8)string("id,name\n1,a\n2,b\n3,c\n4,d\n5,e\n")
+	aux_cap := []engine.Aux_Source{
+		{name = "a", src = ndjson_bytes, spec = json.Spec.Json, framing = .Lines, has_max_records = true, max_records = 15},
+		{name = "z", src = ndjson_bytes, spec = json.Spec.Json, framing = .Lines, has_max_records = true, max_records = 0},
+		{name = "c", src = csv_bytes, spec = dsv.Spec.Csv, framing = .Lines, has_max_records = true, max_records = 2},
+	}
+	set_cap, lcap := engine.load_aux_sources(nil, aux_cap, context.allocator)
+	testing.expect_value(t, lcap.err, engine.Exec_Error.None)
+	defer engine.destroy_aux_set(&set_cap)
+	ba, oka := engine.aux_binding_for(&set_cap, "a")
+	bz, okz := engine.aux_binding_for(&set_cap, "z")
+	bc, okc := engine.aux_binding_for(&set_cap, "c")
+	testing.expect(t, oka && ba.records == 15 && len(ba.docs) == 15, "capped NDJSON loads exact 15 rows")
+	testing.expect(t, okz && bz.records == 0 && len(bz.docs) == 0, "cap 0 loads 0 rows")
+	testing.expect(t, okc && bc.records == 2 && len(bc.docs) == 2 && !bc.partial, "capped whole-row CSV loads 2 non-partial rows")
+
+	// 2. Parallel slab-backed load (both whole and partial scan) preserves exact count and order.
+	pool: host.Pool
+	host.pool_init(&pool, 4)
+	defer host.pool_destroy(&pool)
+
+	aux_par := []engine.Aux_Source{
+		{name = "p", src = ndjson_bytes, spec = json.Spec.Json, framing = .Lines, opts = {runner = &pool.runner}},
+	}
+	set_par, lpar := engine.load_aux_sources(nil, aux_par, context.allocator)
+	testing.expect_value(t, lpar.err, engine.Exec_Error.None)
+	defer engine.destroy_aux_set(&set_par)
+	bp, okp := engine.aux_binding_for(&set_par, "p")
+	testing.expect(t, okp && bp.records == n_rows && len(bp.docs) == n_rows, "parallel NDJSON loads all rows")
+	h: query.Heap
+	query.heap_init(&h, context.allocator)
+	defer query.heap_destroy(&h)
+	arr, ast := engine.aux_binding_to_value(bp, &h)
+	testing.expect_value(t, ast, query.Status.Ok)
+	defer query.release(&h, arr)
+	testing.expect_value(t, query.length_of(&h, arr), n_rows)
+	last := query.items_of(arr)[n_rows - 1]
+	idv, ist := query.member(&h, last, "id")
+	testing.expect_value(t, ist, query.Status.Ok)
+	defer query.release(&h, idv)
+	idn, ok_id := query.as_i64(idv)
+	testing.expect(t, ok_id && idn == n_rows - 1, "last row id matches in order")
+}

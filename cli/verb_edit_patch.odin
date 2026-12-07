@@ -177,7 +177,7 @@ run_edit_patch :: proc(
 	defer if !fast_exit { input_view_release(&pv) }
 
 	patch_disp := "<stdin>" if patch_path == "-" else patch_path
-	patch_doc, pberr := engine.build(pv.data, patch_sp, {budget = o.budget, dups = o.dups}, alloc)
+	patch_doc, pberr := engine.build(pv.data, patch_sp, read_opts_of(o, patch_sp, nil), alloc)
 	if pberr != nil {
 		_ = print_tape_error(stderr_w, patch_disp, pberr, pv.data, patch_sp)
 		return EXIT_RUNTIME

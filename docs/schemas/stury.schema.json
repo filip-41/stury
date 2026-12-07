@@ -25,6 +25,9 @@
         "unread_entities": {
           "$ref": "#/$defs/n5"
         },
+        "non_finite": {
+          "$ref": "#/$defs/n5"
+        },
         "infer": {
           "$ref": "#/$defs/n5"
         },
@@ -216,6 +219,9 @@
             "$ref": "#/$defs/n6"
           },
           "unread_entities": {
+            "$ref": "#/$defs/n5"
+          },
+          "non_finite": {
             "$ref": "#/$defs/n5"
           },
           "infer": {

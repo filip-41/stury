@@ -1,7 +1,219 @@
 package sql
 
+import "core:math"
 import "core:strings"
 import "stury:lib/query"
+
+@(private)
+MAX_SAFE_F64_INT :: i64(1) << 53
+
+@(private)
+ensure_median_state :: #force_no_inline proc(h: ^query.Heap, acc: ^Agg_Acc) -> (^Median_State, bool) {
+	if acc.med != nil {
+		return acc.med, true
+	}
+	ms, err := new(Median_State, query.heap_allocator(h))
+	if err != nil {
+		return nil, false
+	}
+	acc.med = ms
+	return ms, true
+}
+
+@(private)
+spill_median_to_exact :: #force_no_inline proc(h: ^query.Heap, acc: ^Agg_Acc) -> bool {
+	ms, ok := ensure_median_state(h, acc)
+	if !ok {
+		return false
+	}
+	if ms.use_exact {
+		return true
+	}
+	alloc := query.heap_allocator(h)
+	if ms.exact.allocator.procedure == nil {
+		ms.exact.allocator = alloc
+	}
+	if rerr := reserve(&ms.exact, len(ms.f64s) + 4); rerr != nil {
+		return false
+	}
+	for x in ms.f64s {
+		v := query.int_value(i64(x)) if (!ms.not_int && !math.is_nan(x) && !math.is_inf(x, 0) && math.trunc(x) == x) else query.double_value(x)
+		if _, aerr := append(&ms.exact, v); aerr != nil {
+			return false
+		}
+	}
+	delete(ms.f64s)
+	ms.f64s = {}
+	ms.use_exact = true
+	return true
+}
+
+@(private = "file")
+f64_midpoint :: #force_inline proc "contextless" (a, b: f64) -> f64 {
+	if math.is_nan(a) || math.is_nan(b) || math.is_inf(a, 0) || math.is_inf(b, 0) {
+		return (a + b) * 0.5
+	}
+	if a == 0 && b == 0 {
+		return a + b
+	}
+	if (a < 0) != (b < 0) {
+		return (a + b) * 0.5
+	}
+	if abs(a) > 1e300 || abs(b) > 1e300 {
+		return a * 0.5 + b * 0.5
+	}
+	return a + (b - a) * 0.5
+}
+
+@(private = "file")
+heapsort_f64_finite :: proc "contextless" (xs: []f64) {
+	n := len(xs)
+	if n <= 1 {
+		return
+	}
+	sift :: proc "contextless" (a: []f64, start, end: int) {
+		root := start
+		for {
+			child := root * 2 + 1
+			if child > end { break }
+			if child + 1 <= end && a[child] < a[child + 1] {
+				child += 1
+			}
+			if a[root] < a[child] {
+				a[root], a[child] = a[child], a[root]
+				root = child
+			} else {
+				break
+			}
+		}
+	}
+	for start := (n - 2) / 2; start >= 0; start -= 1 {
+		sift(xs, start, n - 1)
+	}
+	for end := n - 1; end > 0; end -= 1 {
+		xs[end], xs[0] = xs[0], xs[end]
+		sift(xs, 0, end - 1)
+	}
+}
+
+// 3-way Dutch-flag introselect over finite/Inf (non-NaN) floats: O(n) average and O(n) on
+// duplicates, falling back to O(n log n) heapsort if median-of-3 degrades, while checking step budget.
+@(private = "file")
+select_nth_f64_non_nan :: proc(ec: ^Eval_Ctx, xs: []f64, k: int) -> (val: f64, ok: bool) {
+	lo, hi := 0, len(xs) - 1
+	budget := 64
+	for lo < hi {
+		if !tick_step(ec) {
+			return 0, false
+		}
+		if budget == 0 {
+			heapsort_f64_finite(xs[lo:hi + 1])
+			return xs[k], true
+		}
+		budget -= 1
+		mid := lo + (hi - lo) / 2
+		if xs[mid] < xs[lo] { xs[lo], xs[mid] = xs[mid], xs[lo] }
+		if xs[hi] < xs[lo]  { xs[lo], xs[hi] = xs[hi], xs[lo] }
+		if xs[hi] < xs[mid] { xs[mid], xs[hi] = xs[hi], xs[mid] }
+		pivot := xs[mid]
+		lt, i, gt := lo, lo, hi
+		for i <= gt {
+			x := xs[i]
+			if x < pivot {
+				xs[lt], xs[i] = x, xs[lt]
+				lt += 1
+				i += 1
+			} else if x > pivot {
+				xs[i], xs[gt] = xs[gt], x
+				gt -= 1
+			} else {
+				i += 1
+			}
+		}
+		if k < lt {
+			hi = lt - 1
+		} else if k > gt {
+			lo = gt + 1
+		} else {
+			return xs[k], true
+		}
+	}
+	return xs[k], true
+}
+
+@(private = "file")
+heapsort_val :: proc(h: ^query.Heap, xs: []query.Value) {
+	n := len(xs)
+	if n <= 1 {
+		return
+	}
+	sift :: proc(h: ^query.Heap, a: []query.Value, start, end: int) {
+		root := start
+		for {
+			child := root * 2 + 1
+			if child > end { break }
+			if child + 1 <= end && query.compare_numbers(h, a[child], a[child + 1]) < 0 {
+				child += 1
+			}
+			if query.compare_numbers(h, a[root], a[child]) < 0 {
+				a[root], a[child] = a[child], a[root]
+				root = child
+			} else {
+				break
+			}
+		}
+	}
+	for start := (n - 2) / 2; start >= 0; start -= 1 {
+		sift(h, xs, start, n - 1)
+	}
+	for end := n - 1; end > 0; end -= 1 {
+		xs[end], xs[0] = xs[0], xs[end]
+		sift(h, xs, 0, end - 1)
+	}
+}
+
+@(private = "file")
+select_nth_val :: proc(ec: ^Eval_Ctx, h: ^query.Heap, xs: []query.Value, k: int) -> bool {
+	lo, hi := 0, len(xs) - 1
+	budget := 64
+	for lo < hi {
+		if !tick_step(ec) {
+			return false
+		}
+		if budget == 0 {
+			heapsort_val(h, xs[lo:hi + 1])
+			return true
+		}
+		budget -= 1
+		mid := lo + (hi - lo) / 2
+		if query.compare_numbers(h, xs[mid], xs[lo]) < 0 { xs[lo], xs[mid] = xs[mid], xs[lo] }
+		if query.compare_numbers(h, xs[hi], xs[lo]) < 0  { xs[lo], xs[hi] = xs[hi], xs[lo] }
+		if query.compare_numbers(h, xs[hi], xs[mid]) < 0 { xs[mid], xs[hi] = xs[hi], xs[mid] }
+		pivot := xs[mid]
+		lt, i, gt := lo, lo, hi
+		for i <= gt {
+			c := query.compare_numbers(h, xs[i], pivot)
+			if c < 0 {
+				xs[lt], xs[i] = xs[i], xs[lt]
+				lt += 1
+				i += 1
+			} else if c > 0 {
+				xs[i], xs[gt] = xs[gt], xs[i]
+				gt -= 1
+			} else {
+				i += 1
+			}
+		}
+		if k < lt {
+			hi = lt - 1
+		} else if k > gt {
+			lo = gt + 1
+		} else {
+			return true
+		}
+	}
+	return true
+}
 
 // Per-group aggregate accumulator updates (`update_agg_acc`), finalization
 // (`finalize_agg_acc`), and `HAVING` / `SELECT` / `ORDER BY` group emission.
@@ -114,42 +326,116 @@ update_agg_acc :: proc(run: ^Run, acc: ^Agg_Acc, v, delim_val: query.Value) -> R
 			return .Exceeded
 		}
 		acc.has_val = true
+	case .Median:
+		return agg_feed_median(run, acc, v)
 	}
 	return .Done
 }
 
 @(private = "file")
-finalize_agg_acc :: proc(h: ^query.Heap, acc: ^Agg_Acc) -> (val: query.Value, ok: bool) {
+agg_feed_median :: #force_no_inline proc(run: ^Run, acc: ^Agg_Acc, v: query.Value) -> Run_End {
+	h := run.h
+	alloc := query.heap_allocator(h)
+	ms, mok := ensure_median_state(h, acc)
+	if !mok {
+		run.err_msg = "memory budget exceeded"
+		return .Exceeded
+	}
+	// Single-parse fast path: handle already-unboxed `.Int` and `.Double` directly;
+	// call `query.number_of` once for `.Node`/`.Overlay`/`.Big`.
+	nv := v
+	owned_nv := false
+	if v.kind != .Int && v.kind != .Double {
+		parsed, nst := query.number_of(h, v)
+		if nst != .Ok {
+			return map_heap_end(h)
+		}
+		nv = parsed
+		owned_nv = true
+	}
+	if nv.kind == .Double {
+		ms.not_int = true
+		if math.is_nan(nv.f) {
+			ms.has_nan = true
+		}
+	}
+	if !ms.use_exact {
+		if nv.kind == .Int && nv.i >= -MAX_SAFE_F64_INT && nv.i <= MAX_SAFE_F64_INT {
+			if ms.f64s.allocator.procedure == nil {
+				ms.f64s.allocator = alloc
+			}
+			if _, aerr := append(&ms.f64s, f64(nv.i)); aerr != nil {
+				run.err_msg = "memory budget exceeded"
+				return .Exceeded
+			}
+			acc.has_val = true
+			return .Done
+		}
+		if nv.kind == .Double {
+			if ms.f64s.allocator.procedure == nil {
+				ms.f64s.allocator = alloc
+			}
+			if _, aerr := append(&ms.f64s, nv.f); aerr != nil {
+				run.err_msg = "memory budget exceeded"
+				return .Exceeded
+			}
+			acc.has_val = true
+			return .Done
+		}
+		if !spill_median_to_exact(h, acc) {
+			if owned_nv { query.release(h, nv) }
+			run.err_msg = "memory budget exceeded"
+			return .Exceeded
+		}
+	}
+	if ms.exact.allocator.procedure == nil {
+		ms.exact.allocator = alloc
+	}
+	if !owned_nv {
+		nv = query.retain(nv)
+	}
+	if _, aerr := append(&ms.exact, nv); aerr != nil {
+		query.release(h, nv)
+		run.err_msg = "memory budget exceeded"
+		return .Exceeded
+	}
+	acc.has_val = true
+	return .Done
+}
+
+@(private = "file")
+finalize_agg_acc :: proc(run: ^Run, acc: ^Agg_Acc) -> (val: query.Value, end: Run_End) {
+	h := run.h
 	switch acc.spec.kind {
 	case .Count_Star, .Count:
-		return query.int_value(acc.count), true
+		return query.int_value(acc.count), .Done
 	case .Sum:
 		if !acc.has_val {
-			return query.NULL, true
+			return query.NULL, .Done
 		}
 		if acc.sum_is_dbl {
-			return query.double_value(acc.sum_dbl), true
+			return query.double_value(acc.sum_dbl), .Done
 		}
-		return query.int_value(acc.sum_int), true
+		return query.int_value(acc.sum_int), .Done
 	case .Avg:
 		if !acc.has_val || acc.count == 0 {
-			return query.NULL, true
+			return query.NULL, .Done
 		}
 		total := acc.sum_dbl if acc.sum_is_dbl else f64(acc.sum_int)
-		return query.double_value(total / f64(acc.count)), true
+		return query.double_value(total / f64(acc.count)), .Done
 	case .Min, .Max:
 		if !acc.has_val {
-			return query.NULL, true
+			return query.NULL, .Done
 		}
-		return query.retain(acc.ext_val), true
+		return query.retain(acc.ext_val), .Done
 	case .Array_Agg:
 		if !acc.has_val {
-			return query.NULL, true
+			return query.NULL, .Done
 		}
-		return query.retain(acc.arr_val), true
+		return query.retain(acc.arr_val), .Done
 	case .String_Agg:
 		if !acc.has_val {
-			return query.NULL, true
+			return query.NULL, .Done
 		}
 		tv, st := query.text_value(h, strings.to_string(acc.str_buf))
 		if acc.str_init {
@@ -157,11 +443,113 @@ finalize_agg_acc :: proc(h: ^query.Heap, acc: ^Agg_Acc) -> (val: query.Value, ok
 			acc.str_init = false
 		}
 		if st != .Ok {
-			return query.ABSENT, false
+			return query.ABSENT, map_heap_end(h)
 		}
-		return tv, true
+		return tv, .Done
+	case .Median:
+		return finalize_median_acc(run, acc)
 	}
-	return query.NULL, true
+	return query.NULL, .Done
+}
+
+@(private = "file")
+finalize_median_acc :: #force_no_inline proc(run: ^Run, acc: ^Agg_Acc) -> (val: query.Value, end: Run_End) {
+	h := run.h
+	ms := acc.med
+	if !acc.has_val || ms == nil {
+		return query.NULL, .Done
+	}
+	if !ms.use_exact {
+		xs := ms.f64s[:]
+		n := len(xs)
+		if n == 0 {
+			return query.NULL, .Done
+		}
+		// Partition any NaNs to the front once so inner introselect uses branchless `<`/`>`.
+		nan_n := 0
+		if ms.has_nan {
+			for i in 0 ..< n {
+				if math.is_nan(xs[i]) {
+					xs[nan_n], xs[i] = xs[i], xs[nan_n]
+					nan_n += 1
+				}
+			}
+		}
+		lo := (n - 1) / 2
+		if lo < nan_n {
+			return query.double_value(math.nan_f64()), .Done
+		}
+		fin := xs[nan_n:]
+		fin_lo := lo - nan_n
+		a, aok := select_nth_f64_non_nan(&run.ec, fin, fin_lo)
+		if !aok {
+			return query.ABSENT, run.ec.end
+		}
+		if n & 1 == 1 {
+			if !ms.not_int {
+				return query.int_value(i64(a)), .Done
+			}
+			return query.double_value(a), .Done
+		}
+		b := fin[fin_lo + 1]
+		for x, bi in fin[fin_lo + 2:] {
+			if (bi & 1023) == 1023 && !tick_step(&run.ec) {
+				return query.ABSENT, run.ec.end
+			}
+			if x < b {
+				b = x
+			}
+		}
+		if !ms.not_int {
+			// Both operands are exact integers in [-2^53, 2^53], so `i64(a) + i64(b)` cannot overflow.
+			sum := i64(a) + i64(b)
+			if (sum & 1) == 0 {
+				return query.int_value(sum / 2), .Done
+			}
+			return query.double_value(f64(sum) * 0.5), .Done
+		}
+		return query.double_value(f64_midpoint(a, b)), .Done
+	}
+	n := len(ms.exact)
+	if n == 0 {
+		return query.NULL, .Done
+	}
+	lo := (n - 1) / 2
+	if !select_nth_val(&run.ec, h, ms.exact[:], lo) {
+		return query.ABSENT, run.ec.end
+	}
+	a := ms.exact[lo]
+	if n & 1 == 1 {
+		if ms.not_int && a.kind == .Int {
+			return query.double_value(f64(a.i)), .Done
+		}
+		return query.retain(a), .Done
+	}
+	b := ms.exact[lo + 1]
+	for x, bi in ms.exact[lo + 2:] {
+		if (bi & 1023) == 1023 && !tick_step(&run.ec) {
+			return query.ABSENT, run.ec.end
+		}
+		if query.compare_numbers(h, x, b) < 0 {
+			b = x
+		}
+	}
+	if a.kind == .Double || b.kind == .Double {
+		return query.double_value(f64_midpoint(query.as_f64(a), query.as_f64(b))), .Done
+	}
+	sum_v, sst := query.num_add(h, a, b)
+	if sst != .Ok {
+		return query.ABSENT, map_heap_end(h)
+	}
+	defer query.release(h, sum_v)
+	mid_v, dst := query.num_div(h, sum_v, query.int_value(2))
+	if dst != .Ok {
+		return query.ABSENT, map_heap_end(h)
+	}
+	if ms.not_int && mid_v.kind == .Int {
+		return query.double_value(f64(mid_v.i)), .Done
+	}
+	return mid_v, .Done
 }
 
 @(private)
@@ -209,10 +597,10 @@ finalize_groups_and_emit :: proc(
 			return run.ec.end
 		}
 		for &acc, ai in entry.aggs {
-			av, aok := finalize_agg_acc(h, &acc)
-			if !aok {
+			av, aend := finalize_agg_acc(run, &acc)
+			if aend != .Done {
 				for j in 0 ..< ai { query.release(h, run.agg_scratch[j]) }
-				return map_heap_end(h)
+				return aend
 			}
 			run.agg_scratch[ai] = av
 		}

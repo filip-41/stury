@@ -184,6 +184,9 @@ Frame_Kind :: enum u8 {
 	Css,
 	Embed,
 	Origin,
+	Windows,
+	Moving_Avg,
+	Deltas,
 }
 
 // The header of every frame: what kind it is, where its outputs go and the frame below it.

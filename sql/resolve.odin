@@ -569,5 +569,102 @@ analyze_stmt :: proc(a: ^Analyzer, stmt: ^Select_Stmt, visible_ctes: []Cte, oute
 			}
 		}
 	}
+
+	// Analyze compound `UNION [ALL]` branches and compound `ORDER BY`.
+	if len(stmt.set_branches) > 0 {
+		lead_has_star := false
+		for item in stmt.items {
+			if item.kind != .Expr {
+				lead_has_star = true
+				break
+			}
+		}
+		if !lead_has_star && !stmt.select_aliases_unique {
+			off := stmt.items[0].offset if len(stmt.items) > 0 else 0
+			a_fail(a, .Semantic, off, "UNION branch has duplicate output column alias")
+			return
+		}
+		for br in stmt.set_branches {
+			analyze_stmt(a, br.stmt, sub_ctes, outer_tables, blocked_outer)
+			if a.err.kind != .None {
+				return
+			}
+			br_has_star := false
+			for item in br.stmt.items {
+				if item.kind != .Expr {
+					br_has_star = true
+					break
+				}
+			}
+			if !br_has_star && !br.stmt.select_aliases_unique {
+				off := br.stmt.items[0].offset if len(br.stmt.items) > 0 else 0
+				a_fail(a, .Semantic, off, "UNION branch has duplicate output column alias")
+				return
+			}
+			if !lead_has_star && !br_has_star && len(br.stmt.items) != len(stmt.items) {
+				off := br.stmt.items[0].offset if len(br.stmt.items) > 0 else 0
+				a_fail(a, .Semantic, off, "UNION queries must have the same number of columns")
+				return
+			}
+		}
+		for &oi in stmt.set_order_by {
+			if oi.expr != nil && oi.expr.kind == .Literal && oi.expr.literal.kind == .Int {
+				if oi.expr.literal.i < 1 || (!lead_has_star && oi.expr.literal.i > i64(len(stmt.items))) {
+					a_fail(a, .Semantic, oi.offset, "ORDER BY ordinal is out of range")
+					return
+				}
+				oi.ordinal = int(oi.expr.literal.i)
+				continue
+			}
+			if oi.expr != nil && oi.expr.kind == .Path && len(oi.expr.parts) == 1 && oi.expr.parts[0].kind == .Name {
+				cname := oi.expr.parts[0].name
+				matched := -1
+				star_before := false
+				for item, idx in stmt.items {
+					if item.kind != .Expr {
+						star_before = true
+						continue
+					}
+					if item.alias == cname {
+						matched = idx
+						break
+					}
+				}
+				if matched < 0 {
+					star_before = false
+					for item, idx in stmt.items {
+						if item.kind != .Expr {
+							star_before = true
+							continue
+						}
+						if ascii_eq_fold(item.alias, cname) {
+							matched = idx
+							break
+						}
+					}
+				}
+				if matched >= 0 && !star_before {
+					oi.ordinal = matched + 1
+					continue
+				}
+				if lead_has_star {
+					// Resolve dynamically by column name on the projected row object.
+					steps, serr := make([]tape.Step, 1, a.prog.allocator)
+					if serr != nil {
+						a_fail(a, .Memory, oi.offset, "out of memory")
+						return
+					}
+					steps[0] = tape.Name(cname)
+					oi.expr.table_idx = 0
+					oi.expr.steps = steps
+					continue
+				}
+				a_fail(a, .Semantic, oi.offset, "ORDER BY column not found in UNION result")
+				return
+			}
+			a_fail(a, .Semantic, oi.offset, "UNION ORDER BY items must be output column names or ordinals")
+			return
+		}
+	}
 }
 

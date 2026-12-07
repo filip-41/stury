@@ -103,6 +103,9 @@ validate_input_family :: proc(o: ^Options, flag: string, fam: engine.Family, lab
 			}
 			return ""
 		}
+		if fam == .Json {
+			return ""
+		}
 		return fmt.aprintf("%s applies to %s input; pass --from %s for stdin", flag, label, from_hint, allocator = a)
 	}
 	first_bad_path := ""
@@ -145,6 +148,9 @@ validate_resolved_input_families :: proc(o: ^Options) -> string {
 	if .Unread_Entities in o.cli_set {
 		if e := validate_input_family(o, "--unread-entities", .Xml, "XML", "xml", allow_null = false); e != "" { return e }
 	}
+	if .Non_Finite in o.cli_set {
+		if e := validate_input_family(o, "--non-finite", .Json, "JSON", "json", allow_null = true); e != "" { return e }
+	}
 	if .Yaml_Schema in o.cli_set && !to_is_family(o, .Yaml) {
 		if e := validate_input_family(o, "--yaml-schema", .Yaml, "YAML", "yaml", allow_null = false); e != "" { return e }
 	}
@@ -180,6 +186,9 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 			return strings.clone("usage: stury completions <bash|zsh|fish>", a)
 		}
 		if o.files[0] != "bash" && o.files[0] != "zsh" && o.files[0] != "fish" {
+			if cand := engine.did_you_mean(o.files[0], SHELL_CHOICES[:]); cand != "" {
+				return fmt.aprintf("unknown shell %q (expected bash, zsh, or fish); did you mean %q?", o.files[0], cand, allocator = a)
+			}
 			return fmt.aprintf("unknown shell %q (expected bash, zsh, or fish)", o.files[0], allocator = a)
 		}
 	}
@@ -244,6 +253,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{has_cf && (.Threads in o.cli_set), "--threads cannot be combined with check --filter"},
 		{has_cf && o.seq, "--seq cannot be combined with check --filter"},
 		{has_cf && (.Unread_Entities in o.cli_set), "--unread-entities cannot be combined with check --filter"},
+		{has_cf && (.Non_Finite in o.cli_set), "--non-finite cannot be combined with check --filter"},
 		{has_cf && o.xml_arrays_set, "--xml-arrays cannot be combined with check --filter"},
 		{has_cf && o.merge_keys, "--merge-keys cannot be combined with check --filter"},
 		{has_cf && (o.sheet_in.sheet != "" || o.sheet_in.all_sheets), "--sheet/--all-sheets cannot be combined with check --filter"},
@@ -323,7 +333,14 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.compat != .None && !is_diff, "--compat only applies to diff and schema diff"},
 		{o.ranges && !(is_diff || is_infer), "--ranges only applies to schema infer and diff"},
 		{o.count > 0 && !is_sample, "--count only applies to schema sample"},
-		{o.seed_set && !is_sample, "--seed only applies to schema sample"},
+		{o.sample > 0 && cmd != .Run, "--sample only applies to query execution"},
+		{o.sample > 0 && o.follow, "--sample cannot be combined with --follow"},
+		{o.sample > 0 && o.null_input, "--sample cannot be combined with -n/--null-input"},
+		{o.sample > 0 && (o.stream || o.stream_errors), "--sample cannot be combined with --stream"},
+		{o.sample > 0 && o.where_mode, "--sample cannot be combined with --where"},
+		{o.sample > 0 && o.each, "--sample cannot be combined with --each"},
+		{o.sample > 0 && (o.explain || o.plan_out != "" || o.plan_file != ""), "--sample cannot be combined with --explain, --plan-out, or --plan-file"},
+		{o.seed_set && !is_sample && !(cmd == .Run && o.sample > 0), "--seed only applies to schema sample and --sample"},
 		{o.invalid && !is_sample, "--invalid only applies to schema sample"},
 		{o.schema_package_set && !is_odin, "--package only applies to schema odin"},
 		{cmd == .Fmt && o.color_mode != .Auto, "--color-output/--monochrome-output do not apply to fmt"},
@@ -334,8 +351,8 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{cmd == .Edit && has_edit_patch && (o.seq || len(o.vars) > 0 || len(o.lib_dirs) > 0), "--seq, -L, and --arg/--argjson/--rawfile/--slurpfile cannot be combined with edit --patch/--merge-patch"},
 		{is_diff && (o.has_to || has_raw_opt || o.color_mode != .Auto || has_dsv_out_opt || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.where_mode || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0 || o.skip_bad || o.quarantine != "" || o.budget.steps > 0), "option does not apply to diff"},
 		{is_infer && (o.schema_file != "" || o.schema_ref != "" || o.schema_draft != nil || o.format_assert || o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || has_raw_opt || o.color_mode != .Auto || o.grow_header || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.where_mode || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0), "option does not apply to schema infer"},
-		{is_sample && (o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || o.seq || (.Unread_Entities in o.cli_set) || o.grow_header || has_raw_opt || o.color_mode != .Auto || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.where_mode || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0), "option does not apply to schema sample"},
-		{is_odin && (o.has_to || has_layout_opt || has_raw_opt || o.color_mode != .Auto || has_dsv_out_opt || o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || o.seq || (.Unread_Entities in o.cli_set) || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.where_mode || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0), "option does not apply to schema odin"},
+		{is_sample && (o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || o.seq || (.Unread_Entities in o.cli_set) || (.Non_Finite in o.cli_set) || o.grow_header || has_raw_opt || o.color_mode != .Auto || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.where_mode || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0), "option does not apply to schema sample"},
+		{is_odin && (o.has_to || has_layout_opt || has_raw_opt || o.color_mode != .Auto || has_dsv_out_opt || o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || o.seq || (.Unread_Entities in o.cli_set) || (.Non_Finite in o.cli_set) || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.where_mode || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0), "option does not apply to schema odin"},
 		{(cmd == .Edit || cmd == .Fmt) && o.in_place && o.check, "--in-place rewrites each file; --check only reads it"},
 		{(cmd == .Edit || cmd == .Fmt) && o.in_place && o.diff_preview, "--in-place and --diff are mutually exclusive"},
 		{o.in_place && len(o.files) == 0 && o.files_from == "", "--in-place requires at least one file"},
@@ -402,6 +419,9 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	}
 	if .Unread_Entities in o.cli_set {
 		if e := validate_input_family(o, "--unread-entities", .Xml, "XML", "xml", allow_null = false); e != "" { return e }
+	}
+	if .Non_Finite in o.cli_set {
+		if e := validate_input_family(o, "--non-finite", .Json, "JSON", "json", allow_null = true); e != "" { return e }
 	}
 	if o.yaml_schema_set && !to_is_family(o, .Yaml) {
 		if e := validate_input_family(o, "--yaml-schema", .Yaml, "YAML", "yaml", allow_null = false); e != "" { return e }

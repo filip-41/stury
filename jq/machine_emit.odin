@@ -316,6 +316,12 @@ step_emit :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 		emit_update(m, r, (^Input_Frame)(f))
 	case .Update_Each:
 		emit_update_each(m, r, (^Update_Frame)(f))
+	case .Windows:
+		emit_windows_stream(m, r, (^Window_Frame)(f))
+	case .Moving_Avg:
+		emit_moving_avg_stream(m, r, (^Moving_Avg_Frame)(f))
+	case .Deltas:
+		emit_deltas_stream(m, r, (^Delta_Frame)(f))
 	}
 }
 

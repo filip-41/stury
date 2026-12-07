@@ -39,6 +39,9 @@ Builtin_Op :: enum u8 {
 	Halt_Error,
 	Css,
 	Embed,
+	Windows,
+	Moving_Avg,
+	Deltas,
 }
 
 @(private, rodata)
@@ -241,6 +244,12 @@ BUILTINS := [?]Builtin {
 	{name = "median", kind = .Value, native = true, fn = v_statistic},
 	{name = "quantile", arity = 1, kind = .Value, native = true, fn = v_statistic},
 	{name = "frequency", kind = .Value, native = true, fn = v_statistic},
+	{name = "windows", arity = 1, kind = .Value, native = true, fn = v_series},
+	{name = "moving_avg", arity = 1, kind = .Value, native = true, fn = v_series},
+	{name = "deltas", arity = 0, kind = .Value, native = true, fn = v_series},
+	{name = "windows", arity = 2, kind = .Generator, op = .Windows},
+	{name = "moving_avg", arity = 2, kind = .Generator, op = .Moving_Avg},
+	{name = "deltas", arity = 1, kind = .Generator, op = .Deltas},
 	{name = "union", arity = 1, kind = .Value, native = true, fn = v_set},
 	{name = "intersect", arity = 1, kind = .Value, native = true, fn = v_set},
 	{name = "except", arity = 1, kind = .Value, native = true, fn = v_set},

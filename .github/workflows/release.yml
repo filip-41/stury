@@ -238,6 +238,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     env:
       VERSION: ${{ github.ref_name }}
       GH_TOKEN: ${{ github.token }}
@@ -247,6 +249,12 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/stury-*.tar.gz
+            dist/stury-*.zip
       - name: Notes from the CHANGELOG
         run: |
           # The section under `## <version>`, up to the next `## ` heading; a tag without one is refused.

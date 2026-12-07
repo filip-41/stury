@@ -368,6 +368,9 @@ collect_static_stmt :: proc(prog: ^Program, out: ^[dynamic]query.Demand_Path, st
 			collect_static_expr(prog, out, stmt, oi.expr, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
 		}
 	}
+	for br in stmt.set_branches {
+		collect_static_stmt(prog, out, br.stmt, scratch, depth + 1) or_return
+	}
 	return nil
 }
 
@@ -476,4 +479,91 @@ collect_static_expr :: proc(
 		collect_static_expr(prog, out, stmt, e.a, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
 	}
 	return nil
+}
+
+@(private = "file")
+is_sql_num_literal :: proc "contextless" (e: ^Expr) -> bool {
+	if e == nil {
+		return false
+	}
+	if e.kind == .Literal {
+		return query.type_of(e.literal) == .Number || e.lit_num_raw != ""
+	}
+	if e.kind == .Unary && (e.unary_op == .Neg || e.unary_op == .Pos) {
+		return is_sql_num_literal(e.a)
+	}
+	return false
+}
+
+@(private = "file")
+is_sql_main_field :: proc "contextless" (e: ^Expr, has_joins: bool) -> bool {
+	if e == nil || e.kind != .Path || e.alias_ref >= 0 || e.whole_row || e.is_outer || len(e.steps) == 0 {
+		return false
+	}
+	return e.table_idx == 0 || (e.table_idx < 0 && !has_joins)
+}
+
+@(private = "file")
+sql_expr_has_field_num_cmp :: proc "contextless" (e: ^Expr, has_joins: bool, depth := 0) -> bool {
+	if e == nil || depth > 64 {
+		return false
+	}
+	if e.kind == .Binary && e.binary_op >= .Eq && e.binary_op <= .Ge {
+		if (is_sql_main_field(e.a, has_joins) && is_sql_num_literal(e.b)) || (is_sql_main_field(e.b, has_joins) && is_sql_num_literal(e.a)) {
+			return true
+		}
+	}
+	if e.kind == .Between && is_sql_main_field(e.a, has_joins) && (is_sql_num_literal(e.b) || is_sql_num_literal(e.c)) {
+		return true
+	}
+	if sql_expr_has_field_num_cmp(e.a, has_joins, depth + 1) { return true }
+	if sql_expr_has_field_num_cmp(e.b, has_joins, depth + 1) { return true }
+	if sql_expr_has_field_num_cmp(e.c, has_joins, depth + 1) { return true }
+	for item in e.list {
+		if sql_expr_has_field_num_cmp(item, has_joins, depth + 1) { return true }
+	}
+	for w in e.whens {
+		if sql_expr_has_field_num_cmp(w.cond, has_joins, depth + 1) { return true }
+		if sql_expr_has_field_num_cmp(w.then, has_joins, depth + 1) { return true }
+	}
+	return false
+}
+
+@(private = "file")
+sql_stmt_has_field_num_cmp :: proc "contextless" (stmt: ^Select_Stmt, depth := 0) -> bool {
+	if stmt == nil || depth > 32 {
+		return false
+	}
+	for cte in stmt.ctes {
+		if sql_stmt_has_field_num_cmp(cte.query, depth + 1) { return true }
+	}
+	if stmt.from.source == .Subquery && sql_stmt_has_field_num_cmp(stmt.from.subquery, depth + 1) {
+		return true
+	}
+	has_joins := len(stmt.joins) > 0
+	from_main := stmt.from.source == .Main
+	for j in stmt.joins {
+		if j.table.source == .Subquery && sql_stmt_has_field_num_cmp(j.table.subquery, depth + 1) { return true }
+		if from_main && sql_expr_has_field_num_cmp(j.on, has_joins) { return true }
+	}
+	if from_main {
+		for item in stmt.items {
+			if item.kind == .Expr && sql_expr_has_field_num_cmp(item.expr, has_joins) { return true }
+		}
+		if sql_expr_has_field_num_cmp(stmt.where_expr, has_joins) { return true }
+		if sql_expr_has_field_num_cmp(stmt.having, has_joins) { return true }
+	}
+	for br in stmt.set_branches {
+		if sql_stmt_has_field_num_cmp(br.stmt, depth + 1) { return true }
+	}
+	return false
+}
+
+// True when `prog` compares a primary-input column against a numeric literal without `CAST`.
+// Used by the CLI to emit a TTY hint recommending `--infer` on CSV/TSV inputs.
+program_has_field_num_cmp :: proc "contextless" (prog: ^Program) -> bool {
+	if prog == nil {
+		return false
+	}
+	return sql_stmt_has_field_num_cmp(prog.stmt)
 }

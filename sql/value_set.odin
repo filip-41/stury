@@ -58,7 +58,7 @@ value_set_rehash :: proc(vs: ^Value_Set, new_cap: int) -> query.Status {
 }
 
 @(private)
-value_set_insert :: proc(vs: ^Value_Set, val: query.Value) -> (added: bool, st: query.Status) {
+value_set_insert :: proc(vs: ^Value_Set, val: query.Value, detach := true) -> (added: bool, st: query.Status) {
 	h := vs.h
 	v := query.NULL if val.kind == .Absent else val
 	hv := query.hash(h, v) or_return
@@ -82,7 +82,7 @@ value_set_insert :: proc(vs: ^Value_Set, val: query.Value) -> (added: bool, st: 
 	if (len(vs.items) + 1) * 2 > len(vs.buckets) {
 		value_set_rehash(vs, max(16, len(vs.buckets) * 2)) or_return
 	}
-	dv := query.detach_borrowed(h, v) or_return
+	dv := query.detach_borrowed(h, v) or_return if detach else query.retain(v)
 	if _, e1 := append(&vs.items, dv); e1 != nil {
 		query.release(h, dv)
 		return false, .Error

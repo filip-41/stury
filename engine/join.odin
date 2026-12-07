@@ -7,13 +7,15 @@ import "stury:lib/query"
 // Multi-source loading and streaming join execution (`--with name=file`) over any format spec.
 
 Aux_Source :: struct {
-	name:         string,
-	src:          []u8,
-	spec:         Spec,
-	opts:         tape.Options,
-	framing:      Framing,
-	index_by_key: string,
-	group_dups:   bool,
+	name:            string,
+	src:             []u8,
+	spec:            Spec,
+	opts:            tape.Options,
+	framing:         Framing,
+	index_by_key:    string,
+	group_dups:      bool,
+	has_max_records: bool,
+	max_records:     u64,
 }
 
 Aux_Kind :: enum u8 {
@@ -29,19 +31,21 @@ Aux_Member :: struct {
 }
 
 Aux_Binding :: struct {
-	name:        string,
-	spec:        Spec,
-	framing:     Framing,
-	demand_mode: query.Demand_Mode,
-	kind:        Aux_Kind,
-	index_key:   string,
-	group_dups:  bool,
-	doc:         tape.Document,
-	docs:        []tape.Document,
-	members:     []Aux_Member,
-	partial:     bool,
-	records:     u64,
-	allocator:   runtime.Allocator,
+	name:           string,
+	spec:           Spec,
+	framing:        Framing,
+	demand_mode:    query.Demand_Mode,
+	kind:           Aux_Kind,
+	index_key:      string,
+	group_dups:     bool,
+	doc:            tape.Document,
+	docs:           []tape.Document,
+	blocks:         []tape.Record_Block, // backing bump slabs for `docs` when `docs_in_blocks` is true
+	docs_in_blocks: bool,
+	members:        []Aux_Member,
+	partial:        bool,
+	records:        u64,
+	allocator:      runtime.Allocator,
 }
 
 Aux_Set :: struct {

@@ -438,25 +438,57 @@ exec_materialized_stmt :: proc(
 		local_ctes = combined_ctes
 	}
 
-	left_rows, lerr := make([dynamic]query.Value, 0, 32, alloc)
-	if lerr != nil {
-		run.err_msg = "memory budget exceeded"
-		return .Exceeded
+	if len(s.set_branches) > 0 {
+		return exec_union_stmt(run, s, local_ctes, outer_rows, emit, data)
 	}
+
+	left_rows: [dynamic]query.Value
+	left_rows.allocator = alloc
 	defer {
 		for r in left_rows { query.release(h, r) }
 		delete(left_rows)
 	}
+	// Borrowed view over an aux array when `FROM aux` has no path and no joins, skipping a full-table copy.
+	left_slice: []query.Value
+	borrowed_aux_val := query.ABSENT
+	defer query.release(h, borrowed_aux_val)
 	if !s.has_from {
-		if _, aerr := append(&left_rows, query.NULL); aerr != nil {
+		if len(s.slot_demands) > 0 && s.slot_demands[0].mode != .None && len(run.main_rows) > 0 {
+			if rerr := reserve(&left_rows, len(run.main_rows)); rerr != nil {
+				run.err_msg = "memory budget exceeded"
+				return .Exceeded
+			}
+			for mr in run.main_rows {
+				append(&left_rows, query.retain(mr))
+			}
+		} else if _, aerr := append(&left_rows, query.NULL); aerr != nil {
 			run.err_msg = "memory budget exceeded"
 			return .Exceeded
+		}
+		left_slice = left_rows[:]
+	} else if s.from.source == .Aux && len(s.from.path) == 0 && len(s.joins) == 0 {
+		val, found := lookup_aux_value(run, s.from.name)
+		if !found {
+			if s.from.is_uri {
+				run.err_msg = "unbound external source URI in FROM/JOIN"
+				return .Failed
+			}
+		} else if val.kind == .Array {
+			borrowed_aux_val = query.retain(val)
+			left_slice = query.items_of(borrowed_aux_val)
+		} else if !is_sql_null(val) {
+			cend := collect_table_rows(run, s.from, local_ctes, &left_rows)
+			if cend != .Done {
+				return cend
+			}
+			left_slice = left_rows[:]
 		}
 	} else {
 		cend := collect_table_rows(run, s.from, local_ctes, &left_rows)
 		if cend != .Done {
 			return cend
 		}
+		left_slice = left_rows[:]
 	}
 
 	pjoins: []Prepared_Join
@@ -518,7 +550,7 @@ exec_materialized_stmt :: proc(
 
 	need_buf := !sub.use_groups && !sub.stream_limit && (s.is_distinct || len(s.order_by) > 0)
 	// Expand every left row through all joins (recording `right_matched` for RIGHT/FULL joins).
-	for row in left_rows {
+	for row in left_slice {
 		if !tick_step(&sub.ec) {
 			return sub.ec.end
 		}

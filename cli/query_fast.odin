@@ -37,7 +37,7 @@ direct_out_of :: proc "contextless" (o: ^Options, sp: engine.Spec) -> engine.Dir
 
 @(private)
 projection_direct_blocked :: proc "contextless" (o: ^Options, cfg: ^Render_Config, plan: ^query.Plan, total_files: int) -> bool {
-	if o.dups == .First { return true }
+	if o.dups == .First || o.json_tolerate != {} { return true }
 	if cfg.to_tabular { return !can_direct_tabular(o, cfg, cfg.to_spec) || total_files > 1 }
 	if o.color_mode == .Always || !is_plain_json_output(o, cfg) {
 		return true

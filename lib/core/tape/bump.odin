@@ -29,7 +29,6 @@ Record_Block :: struct {
 }
 
 // Frees the chunks of `b` and leaves it zero.
-@(private)
 record_block_free :: proc(b: ^Record_Block) {
 	if b.backing.procedure == nil {
 		return

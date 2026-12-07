@@ -280,3 +280,29 @@ emit_tty_field_hint :: proc(
 		fmt.wprintf(stderr_w, "stury: hint: field %q not found; did you mean %q?\n", hm, hs)
 	}
 }
+
+@(private)
+should_emit_csv_infer_hint :: proc "contextless" (o: ^Options) -> bool {
+	if o == nil { return false }
+	return o.stderr_is_tty && !o.raw && !o.exit_status &&
+		!o.jsonpath && !o.null_input && !o.raw_input &&
+		!o.stream && !o.explain && !o.where_mode && !o.follow && !o.each &&
+		!o.infer && !o.dsv_in.infer
+}
+
+@(private)
+maybe_emit_csv_infer_hint :: proc(
+	o: ^Options,
+	sp: engine.Spec,
+	has_num_cmp: bool,
+	emitted: ^bool,
+	stderr_w: io.Writer,
+) {
+	if emitted^ || !has_num_cmp || stderr_w.procedure == nil || !should_emit_csv_infer_hint(o) {
+		return
+	}
+	if fe, ok := engine.entry_of_spec(sp); ok && fe.tabular {
+		emitted^ = true
+		fmt.wprintln(stderr_w, "stury: hint: CSV/TSV cells are strings by default; pass --infer for numeric comparisons")
+	}
+}

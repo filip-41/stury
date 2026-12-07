@@ -411,7 +411,7 @@ stream_stdin_delim :: proc(
 			if last_b != ' ' && last_b != '\t' && last_b != '\r' && last_b != '\n' {
 				trimmed := bytes.trim_left_space(span)
 				if len(trimmed) > 0 && (trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9')) &&
-				   engine.validate(span, sp, {budget = o.budget, dups = o.dups}, alloc) == nil {
+				   engine.validate(span, sp, read_opts_of(o, sp, nil), alloc) == nil {
 					_ = out_stream_flush(osink)
 					f := tape.Fault{at = u64(len(span)), kind = .Bad_Number}
 					print_located_error(stderr_w, "stury: ignoring parse error", "<stdin>", span, u64(len(span)), "Number in a text sequence has no whitespace after it", line_offset = err_line_off, col_offset = err_col_off)
@@ -427,7 +427,7 @@ stream_stdin_delim :: proc(
 		eval_cb :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
 			return stury.session_eval_doc((^Query_Worker)(ctx), doc, meta, emit)
 		}
-		ee, read_err := exec_record_staged(span, sp, dem_ptr, {budget = o.budget, dups = o.dups}, meta, eval_cb, worker, emit, &stage_buf, alloc)
+		ee, read_err := exec_record_staged(span, sp, dem_ptr, read_opts_of(o, sp, nil), meta, eval_cb, worker, emit, &stage_buf, alloc)
 		if read_err != nil {
 			_ = out_stream_flush(osink)
 			if ee == .No_Memory {

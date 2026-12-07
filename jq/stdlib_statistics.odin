@@ -8,7 +8,7 @@ import "stury:lib/query"
 
 // The elements of array `v`, built, each a number read out of any document or overlay, so that no later step parses
 // text: another value is a `.Types` error of `.Aggregate` naming it, a non-array one of `.Iterate`.
-@(private = "file", require_results)
+@(private, require_results)
 numbers_in :: proc(h: ^query.Heap, v: query.Value) -> (res: query.Value, status: query.Status) {
 	if query.type_of(v) != .Array {
 		return query.NULL, query.fail(h, .Types, .Iterate, v)

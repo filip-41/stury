@@ -223,7 +223,9 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		if perr != nil { return EXIT_RUNTIME }
 		defer if !fast_exit { engine.destroy_diff_patch(&patch) }
 		if patch.too_deep { fmt.wprintln(stderr_w, "stury: error: value nests past --max-depth"); return EXIT_RUNTIME }
-		if !print_rfc6902_patch(&osink, &patch, alloc) || !out_stream_flush(&osink) { return report_stdout_error(stderr_w, osink.io_err) }
+		pcode := print_rfc6902_patch(&osink, &patch, stderr_w, alloc)
+		if pcode != EXIT_OK { return pcode }
+		if !out_stream_flush(&osink) { return report_stdout_error(stderr_w, osink.io_err) }
 		return EXIT_FALSY if len(patch.ops) > 0 else EXIT_OK
 	}
 	if o.diff_merge_patch {
@@ -285,42 +287,55 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 }
 
 @(private = "file")
-print_rfc6902_patch :: proc(osink: ^Out_Stream, patch: ^engine.Diff_Patch, alloc: runtime.Allocator) -> bool {
+print_rfc6902_patch :: proc(osink: ^Out_Stream, patch: ^engine.Diff_Patch, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
 	tt: engine.Write_Token_Tape
-	if engine.token_tape_start(&tt, false, 0, alloc) != nil { return false }
+	if engine.token_tape_start(&tt, false, 0, alloc) != nil { return EXIT_RUNTIME }
 	defer engine.token_tape_drop(&tt)
-	if engine.token_tape_take(&tt, .Array, "") != nil { return false }
+	if engine.token_tape_take(&tt, .Array, "") != nil { return EXIT_RUNTIME }
 	for po in patch.ops {
-		if engine.token_tape_take(&tt, .Object, "") != nil { return false }
-		if !tt_kv(&tt, "op", .String, "remove" if po.op == .Remove else "replace" if po.op == .Replace else "add") { return false }
-		if !tt_kv(&tt, "path", .String, po.path) { return false }
+		if engine.token_tape_take(&tt, .Object, "") != nil { return EXIT_RUNTIME }
+		if !tt_kv(&tt, "op", .String, "remove" if po.op == .Remove else "replace" if po.op == .Replace else "add") { return EXIT_RUNTIME }
+		if !tt_kv(&tt, "path", .String, po.path) { return EXIT_RUNTIME }
 		if po.op != .Remove {
-			if engine.token_tape_take(&tt, .Key, "value") != nil { return false }
+			if engine.token_tape_take(&tt, .Key, "value") != nil { return EXIT_RUNTIME }
 			if po.doc != nil && po.node != tape.NO_NODE {
-				if engine.tokens_of(po.doc, po.node, &tt, engine.token_tape_take, alloc) != nil { return false }
+				if engine.tokens_of(po.doc, po.node, &tt, engine.token_tape_take, alloc) != nil { return EXIT_RUNTIME }
 			} else if po.doc != nil && len(po.nodes) > 0 {
-				if engine.token_tape_take(&tt, .Array, "") != nil { return false }
+				if engine.token_tape_take(&tt, .Array, "") != nil { return EXIT_RUNTIME }
 				for n in po.nodes {
-					if engine.tokens_of(po.doc, n, &tt, engine.token_tape_take, alloc) != nil { return false }
+					if engine.tokens_of(po.doc, n, &tt, engine.token_tape_take, alloc) != nil { return EXIT_RUNTIME }
 				}
-				if engine.token_tape_take(&tt, .Close, "") != nil { return false }
+				if engine.token_tape_take(&tt, .Close, "") != nil { return EXIT_RUNTIME }
 			} else {
-				if engine.token_tape_take(&tt, .Null, "") != nil { return false }
+				if engine.token_tape_take(&tt, .Null, "") != nil { return EXIT_RUNTIME }
 			}
 		}
-		if engine.token_tape_take(&tt, .Close, "") != nil { return false }
+		if engine.token_tape_take(&tt, .Close, "") != nil { return EXIT_RUNTIME }
 	}
-	if engine.token_tape_take(&tt, .Close, "") != nil { return false }
-	if doc, derr := engine.token_tape_document(&tt); derr == nil {
-		return write_doc_line(osink, &doc, engine.spec_of_id(.Json), {indent = 2}, alloc)
+	if engine.token_tape_take(&tt, .Close, "") != nil { return EXIT_RUNTIME }
+	doc, derr := engine.token_tape_document(&tt)
+	if derr != nil { return EXIT_RUNTIME }
+	txt, _, werr := engine.write(&doc, engine.spec_of_id(.Json), {indent = 2}, alloc)
+	if werr != nil {
+		emsg := write_error_string(werr, alloc)
+		fmt.wprintf(stderr_w, "stury: error: %s\n", emsg)
+		delete(emsg, alloc)
+		return EXIT_RUNTIME
 	}
-	return false
+	defer delete(txt, alloc)
+	if !out_stream_bytes_nl(osink, txt) {
+		return report_stdout_error(stderr_w, osink.io_err)
+	}
+	return EXIT_OK
 }
 
 @(private = "file")
 node_json_text :: proc(doc: ^tape.Document, node: tape.Node_Index, fallback: string, alloc: runtime.Allocator) -> (string, bool) {
 	if doc == nil || node == tape.NO_NODE { return fallback if fallback != "" else "null", false }
 	if txt, _, werr := engine.write(doc, engine.spec_of_id(.Json), {node = node}, alloc); werr == nil {
+		return string(txt), true
+	}
+	if txt, _, werr := engine.write(doc, engine.spec_of_id(.Json5), {node = node}, alloc); werr == nil {
 		return string(txt), true
 	}
 	return "null", false

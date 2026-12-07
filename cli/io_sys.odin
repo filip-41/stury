@@ -312,6 +312,8 @@ read_opts_of :: proc(o: ^Options, sp: engine.Spec, runner: ^tape.Runner) -> tape
 		return ro
 	}
 	#partial switch e.family {
+	case .Json:
+		ro.tolerate = o.json_tolerate
 	case .Dsv:
 		if o.dsv_in_set || o.infer { ro.format = o.dsv_in }
 		ro.tolerate = o.dsv_tolerate
@@ -409,12 +411,17 @@ tape_error_hint :: proc "contextless" (err: tape.Error, src: []u8, sp: engine.Sp
 		return ""
 	}
 	r := tape.fault_rule(f)
-	if e.id == .Json {
-		if r.code == "trailing_comma" {
-			return "hint: pass --from jsonc or --from json5 for comments and trailing commas"
+	if e.id == .Json || e.id == .Jsonc {
+		if r.code == "non_finite" {
+			return "hint: pass --non-finite (or --from json5) to allow NaN and Infinity"
 		}
-		if f.at != tape.NO_BYTE && f.at + 1 < u64(len(src)) && src[f.at] == '/' && (src[f.at + 1] == '/' || src[f.at + 1] == '*') {
-			return "hint: pass --from jsonc or --from json5 for comments and trailing commas"
+		if e.id == .Json {
+			if r.code == "trailing_comma" {
+				return "hint: pass --from jsonc or --from json5 for comments and trailing commas"
+			}
+			if f.at != tape.NO_BYTE && f.at + 1 < u64(len(src)) && src[f.at] == '/' && (src[f.at + 1] == '/' || src[f.at + 1] == '*') {
+				return "hint: pass --from jsonc or --from json5 for comments and trailing commas"
+			}
 		}
 	} else if e.family == .Dsv {
 		if f.kind == .Bad_Width {

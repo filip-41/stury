@@ -185,6 +185,35 @@ sql_group_equal :: proc(h: ^query.Heap, a, b: query.Value) -> (eq: bool, st: que
 		if h.tainted { return false, .Error }
 		return same, .Ok
 	}
+	// Fast zero-allocation path for flat built objects with identical key order (e.g. SQL UNION / DISTINCT rows).
+	if a.kind == .Object && b.kind == .Object {
+		ea := query.entries_of(a)
+		eb := query.entries_of(b)
+		if len(ea) != len(eb) {
+			return false, .Ok
+		}
+		fast_ok := true
+		for i in 0 ..< len(ea) {
+			if query.text_of(ea[i].key) != query.text_of(eb[i].key) {
+				fast_ok = false
+				break
+			}
+			vsame, vopen := group_equal_head(h, ea[i].value, eb[i].value)
+			if vopen {
+				fast_ok = false
+				break
+			}
+			if h.tainted {
+				return false, .Error
+			}
+			if !vsame {
+				return false, .Ok
+			}
+		}
+		if fast_ok {
+			return true, .Ok
+		}
+	}
 
 	Group_Eq_Frame :: struct {
 		a, b:   query.Value,

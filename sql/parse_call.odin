@@ -54,6 +54,7 @@ classify_func :: proc "contextless" (name: string) -> Func_Kind {
 		case ascii_eq_fold(name, "CONCAT"): return .Concat
 		case ascii_eq_fold(name, "STRPOS"): return .Instr
 		case ascii_eq_fold(name, "TYPEOF"): return .Typeof
+		case ascii_eq_fold(name, "MEDIAN"): return .Median
 		}
 	case 7:
 		switch {
@@ -360,7 +361,7 @@ validate_func_arity :: proc(p: ^Parser, fk: Func_Kind, argc: int, star: bool, to
 			return true
 		}
 		min_a, max_a = 1, 1
-	case .Sum, .Avg, .Min, .Max, .Array_Agg:
+	case .Sum, .Avg, .Min, .Max, .Array_Agg, .Median:
 		min_a, max_a = 1, 1
 	case .String_Agg:
 		min_a, max_a = 2, 2

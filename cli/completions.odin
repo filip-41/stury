@@ -61,7 +61,7 @@ Comp_Val :: enum u8 {
 	Pair_File, // arity 2: NAME FILE
 }
 
-@(private = "file")
+@(private)
 Comp_Flag :: struct {
 	long:       string,
 	short:      string,
@@ -71,7 +71,7 @@ Comp_Flag :: struct {
 	repeatable: bool,
 }
 
-@(private = "file")
+@(private)
 Comp_Cmd :: struct {
 	name: string,
 	desc: string,
@@ -88,6 +88,7 @@ COMP_SUBCOMMANDS := [?]Comp_Cmd{
 	{"config",      "Print or validate the active project configuration"},
 	{"serve",       "Run persistent NDJSON server over a Unix domain socket"},
 	{"completions", "Generate shell completion scripts"},
+	{"help",        "Show help for stury or a subcommand"},
 }
 
 @(private, rodata)
@@ -99,7 +100,7 @@ COMP_SCHEMA_VERBS := [?]Comp_Cmd{
 	{"diff",   "Compare two schemas for compatibility"},
 }
 
-// Single source of truth for CLI flag metadata across bash, zsh, and fish completions.
+// Single source of truth for CLI flag metadata across --help and bash, zsh, and fish completions.
 @(private, rodata)
 COMP_FLAGS := [?]Comp_Flag{
 	// Formats & framing
@@ -126,6 +127,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"stream",          "",  "Parse input in streaming mode", .None, {.Root}, false},
 	{"stream-errors",   "",  "Parse input in streaming mode with error events", .None, {.Root}, false},
 	{"follow",          "",  "Follow growing record-framed file", .None, {.Root}, false},
+	{"sample",          "",  "Reservoir-sample N records uniformly", .Any, {.Root}, false},
 	{"each",            "",  "Run filter per file with filename labels", .None, {.Root}, false},
 	{"no-filename",     "",  "Omit filename labels with --each", .None, {.Root}, false},
 	{"where",           "",  "Annotate output with source locations", .None, {.Root}, false},
@@ -154,6 +156,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"files-from",      "",  "Read input file paths from file", .File, SC_WALK, false},
 	{"no-ignore",       "",  "Do not honor .gitignore when walking", .None, SC_WALK, false},
 	// Format-specific options
+	{"non-finite",      "",  "Tolerate NaN and Infinity in JSON/JSONC input", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false},
 	{"xml-arrays",      "",  "XML repeated-element array policy", .Xml_Arrays, {.Root, .Check, .Fmt, .Diff}, false},
 	{"unread-entities", "",  "Tolerate unknown XML entities", .None, {.Root, .Check, .Fmt, .Edit}, false},
 	{"yaml-schema",     "",  "YAML tag resolution dialect", .Yaml_Schema, SC_YAML_IN, false},
@@ -204,7 +207,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"shape",           "",  "Compare inferred schemas of two documents", .None, {.Diff, .Schema_Diff}, false},
 	{"compat",          "",  "Schema compatibility check mode", .Compat, {.Diff, .Schema_Diff}, false},
 	{"ranges",          "",  "Record observed numeric and string bounds", .None, {.Diff, .Schema_Diff, .Infer}, false},
-	{"seed",            "",  "Deterministic RNG seed", .Any, {.Sample}, false},
+	{"seed",            "",  "Deterministic RNG seed", .Any, {.Root, .Sample}, false},
 	{"count",           "",  "Number of samples to generate", .Any, {.Sample}, false},
 	{"invalid",         "",  "Generate schema-violating samples", .None, {.Sample}, false},
 	{"comments",        "",  "Emit schema descriptions as comments", .None, {.Sample}, false},
@@ -354,7 +357,11 @@ run_completions :: proc(o: ^Options, stdout_w, stderr_w: io.Writer, alloc: runti
 	case "zsh":  ok = write_completions_zsh(&osink, dom, alloc)
 	case "fish": ok = write_completions_fish(&osink, dom, alloc)
 	case:
-		fmt.wprintf(stderr_w, "stury: unknown shell %q (expected bash, zsh, or fish)\n", shell)
+		if cand := engine.did_you_mean(shell, SHELL_CHOICES[:]); cand != "" {
+			fmt.wprintf(stderr_w, "stury: unknown shell %q (expected bash, zsh, or fish); did you mean %q?\n", shell, cand)
+		} else {
+			fmt.wprintf(stderr_w, "stury: unknown shell %q (expected bash, zsh, or fish)\n", shell)
+		}
 		return EXIT_USAGE
 	}
 	if !ok || !out_stream_flush(&osink) {

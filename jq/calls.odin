@@ -134,7 +134,7 @@ value_args :: proc(b: ^Builtin, arity: int) -> u8 {
 	#partial switch b.op {
 	case .None, .Range:
 		return u8(1 << uint(arity)) - 1
-	case .Error, .Getpath, .Halt_Error, .Limit, .Skip, .Css:
+	case .Error, .Getpath, .Halt_Error, .Limit, .Skip, .Css, .Windows, .Moving_Avg:
 		return 1 if arity > 0 else 0
 	case .Embed:
 		return 2 if arity == 2 else 0
@@ -437,6 +437,12 @@ start_builtin :: proc(m: ^Machine, r: ^Regs, n: ^Node, vals: []query.Value) {
 		start_css(m, r, vals[0])
 	case .Embed:
 		start_embed(m, r, n, vals[1] if len(vals) >= 2 else query.ABSENT)
+	case .Windows:
+		start_windows_stream(m, r, n, vals[0])
+	case .Moving_Avg:
+		start_moving_avg_stream(m, r, n, vals[0])
+	case .Deltas:
+		start_deltas_stream(m, r, n)
 	}
 }
 

@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:io"
 import "core:os"
+import "core:strings"
 import "stury:engine"
 import "stury:host"
 
@@ -338,7 +339,7 @@ run_process :: proc() -> int {
 	need_stdout_tty := !opts.show_help && !opts.show_version && !opts.show_build_config && opts.command != .Completions && opts.command != .Config && opts.command != .Serve &&
 		(need_stdin_kind || opts.has_to || (opts.color_mode == .Auto && !opts.raw))
 	stdout_tty := os.is_tty(os.stdout) if need_stdout_tty else false
-	need_stderr_tty := opts.command == .Run && !opts.show_help && !opts.show_version && !opts.show_build_config && !opts.jsonpath && !opts.sql && !opts.raw && !opts.exit_status
+	need_stderr_tty := opts.command == .Run && !opts.show_help && !opts.show_version && !opts.show_build_config && !opts.jsonpath && !opts.raw && !opts.exit_status
 	stderr_tty := os.is_tty(os.stderr) if need_stderr_tty else false
 	stdin_kind := Stdin_Kind.Stream
 	if need_stdin_kind {
@@ -366,9 +367,10 @@ main :: proc() {
 			os.exit(write_stdout_fast(VERSION_LINE))
 		case "--build-configuration":
 			os.exit(write_stdout_fast(BUILD_CONFIG_LINE))
-		case "--help", "-h":
-			_, _ = os.write_string(os.stdout, HELP_MAIN)
-			os.exit(EXIT_OK)
+		case "--help", "-h", "help":
+			sb := strings.builder_make(0, 8192, context.allocator)
+			_ = write_help(strings.to_writer(&sb), .Run)
+			os.exit(write_stdout_fast(strings.to_string(sb)))
 		}
 	}
 	os.exit(run_process())

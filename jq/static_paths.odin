@@ -349,7 +349,7 @@ walk_call :: proc(c: ^Static_Collector, n: ^Node, cur: Path_State, env: ^Static_
 		return {}
 	case .Embed:
 		return walk_embed_static(c, n, cur, env)
-	case .Isempty, .Range, .Error, .Halt_Error, .Css, .None:
+	case .Isempty, .Range, .Error, .Halt_Error, .Css, .Windows, .Moving_Avg, .Deltas, .None:
 		if n.builtin.op == .None && n.builtin.name == "delpaths" {
 			// `del(f)` inlines to `delpaths([path(f)])`: deleting an absent key from a closed object is a valid no-op.
 			if len(n.args) == 1 && n.args[0] != nil && n.args[0].kind == .Array && n.args[0].a != nil &&

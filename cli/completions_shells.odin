@@ -46,7 +46,7 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	fmt.sbprintf(&sb, "  local dups=\"%s\"\n", dom.dups)
 	fmt.sbprintf(&sb, "  local drafts=\"%s\"\n", dom.drafts)
 	fmt.sbprintf(&sb, "  local shells=\"%s\"\n", dom.shells)
-	strings.write_string(&sb, "  local subcommands=\"check validate fmt edit diff schema config serve completions\"\n")
+	strings.write_string(&sb, "  local subcommands=\"check validate fmt edit diff schema config serve completions help\"\n")
 	strings.write_string(&sb, "  local schema_verbs=\"infer sample odin check diff\"\n\n")
 
 	// Detect subcommand while skipping option arguments so `--schema diff` is not mistaken for `diff`.
@@ -63,7 +63,7 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	strings.write_string(&sb, "    esac\n")
 	strings.write_string(&sb, "    if [ -z \"$subcmd\" ]; then\n")
 	strings.write_string(&sb, "      case \"$w\" in\n")
-	strings.write_string(&sb, "        check|validate|fmt|edit|diff|schema|config|serve|completions) subcmd=\"$w\" ;;\n")
+	strings.write_string(&sb, "        check|validate|fmt|edit|diff|schema|config|serve|completions|help) subcmd=\"$w\" ;;\n")
 	strings.write_string(&sb, "      esac\n")
 	strings.write_string(&sb, "    elif [ \"$subcmd\" = \"schema\" ] && [ -z \"$schema_verb\" ]; then\n")
 	strings.write_string(&sb, "      case \"$w\" in\n")
@@ -120,6 +120,12 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	strings.write_string(&sb, "  if [ \"$subcmd\" = \"completions\" ]; then\n")
 	strings.write_string(&sb, "    if [[ \"$cur\" == -* ]]; then COMPREPLY=( $(compgen -W \"-h --help\" -- \"$cur\") )\n")
 	strings.write_string(&sb, "    elif [ \"$prev\" = \"completions\" ]; then COMPREPLY=( $(compgen -W \"$shells\" -- \"$cur\") )\n")
+	strings.write_string(&sb, "    fi; return 0\n  fi\n\n")
+
+	strings.write_string(&sb, "  if [ \"$subcmd\" = \"help\" ]; then\n")
+	strings.write_string(&sb, "    if [[ \"$cur\" == -* ]]; then COMPREPLY=( $(compgen -W \"-h --help\" -- \"$cur\") )\n")
+	strings.write_string(&sb, "    elif [ \"$prev\" = \"help\" ]; then COMPREPLY=( $(compgen -W \"$subcommands\" -- \"$cur\") )\n")
+	strings.write_string(&sb, "    elif [ \"$prev\" = \"schema\" ]; then COMPREPLY=( $(compgen -W \"$schema_verbs\" -- \"$cur\") )\n")
 	strings.write_string(&sb, "    fi; return 0\n  fi\n\n")
 
 	strings.write_string(&sb, "  if [ \"$subcmd\" = \"schema\" ] && [ -z \"$schema_verb\" ]; then\n")
@@ -234,6 +240,7 @@ write_completions_zsh :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: runt
 	strings.write_string(&sb, "  case \"$state\" in\n    cmd) _describe -t subcommands 'stury subcommand' subcmds ;;\n    args)\n      case \"$line[1]\" in\n")
 	strings.write_string(&sb, "        check|validate) _stury_check ;;\n        fmt) _stury_fmt ;;\n        edit) _stury_edit ;;\n        diff) _stury_diff ;;\n        schema) _stury_schema ;;\n        config) _stury_config ;;\n        serve) _stury_serve ;;\n")
 	fmt.sbprintf(&sb, "        completions) _arguments -s '(-h --help)'{{-h,--help}}'[Show help]' '1:shell:(%s)' ;;\n", dom.shells)
+	strings.write_string(&sb, "        help) _arguments -s -C '(-h --help)'{-h,--help}'[Show help]' '1:subcommand:(check validate fmt edit diff schema config serve completions)' '*::arg:->hargs'; [[ \"$state\" == \"hargs\" && \"$line[1]\" == \"schema\" ]] && _values 'schema verb' infer sample odin check diff ;;\n")
 	strings.write_string(&sb, "        *) _files ;;\n      esac ;;\n  esac\n}\n\n")
 	strings.write_string(&sb, "if [[ \"$funcstack[1]\" == \"_stury\" ]]; then\n  _stury \"$@\"\nelse\n  compdef _stury stury\nfi\n")
 	return out_stream_write(osink, transmute([]u8)strings.to_string(sb))
@@ -268,7 +275,7 @@ write_fish_scope_flags :: proc(sb: ^strings.Builder, cond: string, scope: Comp_S
 
 @(private)
 write_completions_fish :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: runtime.Allocator) -> bool {
-	SUBCMDS :: "check validate fmt edit diff schema config serve completions"
+	SUBCMDS :: "check validate fmt edit diff schema config serve completions help"
 	SVERBS :: "infer sample odin check diff"
 
 	sb := strings.builder_make(0, 8192, alloc)
@@ -284,21 +291,24 @@ write_completions_fish :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	}
 	strings.write_byte(&sb, '\n')
 	fmt.sbprintf(&sb, "complete -c stury -n '__fish_seen_subcommand_from completions; and not __fish_seen_subcommand_from %s' -f -a '%s' -d 'Target shell'\n", dom.shells, dom.shells)
-	strings.write_string(&sb, "complete -c stury -n '__fish_seen_subcommand_from completions' -s h -l help -d 'Show help'\n\n")
+	strings.write_string(&sb, "complete -c stury -n '__fish_seen_subcommand_from completions' -s h -l help -d 'Show help'\n")
+	strings.write_string(&sb, "complete -c stury -n '__fish_seen_subcommand_from help; and not __fish_seen_subcommand_from check validate fmt edit diff schema config serve completions' -f -a 'check validate fmt edit diff schema config serve completions' -d 'Help topic'\n")
+	strings.write_string(&sb, "complete -c stury -n '__fish_seen_subcommand_from help; and __fish_seen_subcommand_from schema; and not __fish_seen_subcommand_from " + SVERBS + "' -f -a '" + SVERBS + "' -d 'Schema subcommand'\n")
+	strings.write_string(&sb, "complete -c stury -n '__fish_seen_subcommand_from help' -s h -l help -d 'Show help'\n\n")
 
 	// Inline literal subcommand lists directly in `-n '...'` (avoiding `set -l` scoping bugs in fish).
 	write_fish_scope_flags(&sb, "not __fish_seen_subcommand_from " + SUBCMDS, .Root, dom)
-	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from check validate; and not __fish_seen_subcommand_from schema", .Check, dom)
-	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from fmt", .Fmt, dom)
-	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from edit", .Edit, dom)
-	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from diff; and not __fish_seen_subcommand_from schema", .Diff, dom)
-	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from schema; and __fish_seen_subcommand_from infer", .Infer, dom)
-	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from schema; and __fish_seen_subcommand_from sample", .Sample, dom)
-	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from schema; and __fish_seen_subcommand_from odin", .Odin, dom)
-	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from schema; and __fish_seen_subcommand_from check", .Check, dom)
-	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from schema; and __fish_seen_subcommand_from diff", .Schema_Diff, dom)
-	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from config", .Config, dom)
-	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from serve", .Serve, dom)
+	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from check validate; and not __fish_seen_subcommand_from schema help", .Check, dom)
+	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from fmt; and not __fish_seen_subcommand_from help", .Fmt, dom)
+	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from edit; and not __fish_seen_subcommand_from help", .Edit, dom)
+	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from diff; and not __fish_seen_subcommand_from schema help", .Diff, dom)
+	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from schema; and __fish_seen_subcommand_from infer; and not __fish_seen_subcommand_from help", .Infer, dom)
+	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from schema; and __fish_seen_subcommand_from sample; and not __fish_seen_subcommand_from help", .Sample, dom)
+	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from schema; and __fish_seen_subcommand_from odin; and not __fish_seen_subcommand_from help", .Odin, dom)
+	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from schema; and __fish_seen_subcommand_from check; and not __fish_seen_subcommand_from help", .Check, dom)
+	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from schema; and __fish_seen_subcommand_from diff; and not __fish_seen_subcommand_from help", .Schema_Diff, dom)
+	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from config; and not __fish_seen_subcommand_from help", .Config, dom)
+	write_fish_scope_flags(&sb, "__fish_seen_subcommand_from serve; and not __fish_seen_subcommand_from help", .Serve, dom)
 
 	return out_stream_write(osink, transmute([]u8)strings.to_string(sb))
 }

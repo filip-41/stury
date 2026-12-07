@@ -112,6 +112,10 @@ apply_config_to_options :: proc(o: ^Options, cfg: ^Project_Config) {
 		if d.unread_entities { o.xml_tolerate += {.Unread_Entity} }
 		o.config_affected = true
 	}
+	if d.has_non_finite && .Non_Finite not_in o.cli_set {
+		if d.non_finite { o.json_tolerate += {.Non_Finite} }
+		o.config_affected = true
+	}
 	if d.has_infer && .Infer not_in o.cli_set { o.infer, o.dsv_in.infer = d.infer, d.infer; o.config_affected = true }
 	if d.has_delimiter && .Delimiter not_in o.cli_set { o.dsv_in.delimiter, o.dsv_in_set = d.delimiter, true; o.config_affected = true }
 	if d.has_comment && .Comment not_in o.cli_set { o.dsv_in.comment, o.dsv_in_set = d.comment, true; o.config_affected = true }
@@ -252,6 +256,7 @@ resolve_file_policy :: proc(
 		merge_keys     = o.merge_keys,
 		xml_arrays     = o.xml_arrays,
 		xml_tolerate   = o.xml_tolerate,
+		json_tolerate  = o.json_tolerate,
 		dsv_in         = o.dsv_in,
 		dsv_in_set     = o.dsv_in_set,
 		dsv_tolerate   = o.dsv_tolerate,
@@ -302,6 +307,9 @@ resolve_file_policy :: proc(
 					if r.has_xml_arrays && .Xml_Arrays not_in o.cli_set { fp.xml_arrays = r.xml_arrays }
 					if r.has_unread_entities && .Unread_Entities not_in o.cli_set {
 						if r.unread_entities { fp.xml_tolerate += {.Unread_Entity} } else { fp.xml_tolerate -= {.Unread_Entity} }
+					}
+					if r.has_non_finite && .Non_Finite not_in o.cli_set {
+						if r.non_finite { fp.json_tolerate += {.Non_Finite} } else { fp.json_tolerate -= {.Non_Finite} }
 					}
 					if r.has_infer && .Infer not_in o.cli_set { fp.infer, fp.dsv_in.infer = r.infer, r.infer }
 					if r.has_delimiter && .Delimiter not_in o.cli_set { fp.dsv_in.delimiter, fp.dsv_in_set = r.delimiter, true }
@@ -382,6 +390,7 @@ options_with_policy :: proc(o: ^Options, fp: ^File_Policy) -> Options {
 	eff.merge_keys = fp.merge_keys
 	eff.xml_arrays = fp.xml_arrays
 	eff.xml_tolerate = fp.xml_tolerate
+	eff.json_tolerate = fp.json_tolerate
 	eff.dsv_in = fp.dsv_in
 	eff.dsv_in_set = fp.dsv_in_set
 	eff.dsv_tolerate = fp.dsv_tolerate

@@ -179,7 +179,7 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 				hc.cur_xml_desc = fsc.description
 			}
 		}
-		if hc.cur_o.stream && e.id == .Json {
+		if hc.cur_o.stream && e.id == .Json && hc.cur_o.json_tolerate == {} {
 			jok, jdata_err := open_json_streamer(&hc.json_streamer, &hc.cur_o, p, disp, fr, hc.stdin_override, hc.osink, hc.stderr_w, hc.alloc)
 			if !jok {
 				if jdata_err {

@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:io"
 import "core:os"
 import "stury:engine"
+import "stury:host"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:stury"
@@ -111,6 +112,10 @@ load_shared_aux :: proc(
 	alloc: runtime.Allocator,
 	stdin_override: Maybe([]u8) = nil,
 	main_reads_stdin := false,
+	base_runner: ^tape.Runner = nil,
+	lazy_pool: ^host.Pool = nil,
+	has_lazy_pool: ^bool = nil,
+	parallel_min_bytes: int = 0,
 ) -> int {
 	Aux_Spec_Item :: struct {
 		name:    string,
@@ -157,6 +162,7 @@ load_shared_aux :: proc(
 	aux_list := make([]engine.Aux_Source, n, alloc)
 	defer delete(aux_list, alloc)
 
+	total_uncapped_bytes := 0
 	for it, i in items {
 		if it.path == "-" && main_reads_stdin {
 			for k in 0 ..< i { input_view_release(&views[k]) }
@@ -186,7 +192,25 @@ load_shared_aux :: proc(
 			return EXIT_RUNTIME if v.data_err else EXIT_USAGE
 		}
 		views[i] = v
+		aux_named, has_named := query.aux_named_for(plan, it.name)
+		if !(has_named && aux_named.has_max_records) {
+			total_uncapped_bytes += len(v.data)
+		}
 		aux_list[i] = {name = it.name, src = v.data, spec = sp, opts = read_opts_of(o, sp, nil), framing = fr}
+	}
+	if o.threads != 1 && total_uncapped_bytes >= parallel_min_bytes {
+		aux_runner := base_runner
+		if aux_runner == nil && lazy_pool != nil && has_lazy_pool != nil {
+			aux_runner = ensure_lazy_pool(base_runner, lazy_pool, has_lazy_pool, o)
+		}
+		if aux_runner != nil {
+			for it, i in items {
+				aux_named, has_named := query.aux_named_for(plan, it.name)
+				if !(has_named && aux_named.has_max_records) {
+					aux_list[i].opts.runner = aux_runner
+				}
+			}
+		}
 	}
 	sh.aux_views = views
 	aux_set, lres := engine.load_aux_sources(plan, aux_list, alloc)

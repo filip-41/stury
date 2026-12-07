@@ -7,6 +7,15 @@ import "stury:lib/query"
 // Streaming O(|groups|) hash aggregation (`GROUP BY`, `HAVING`, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`/`ARRAY_AGG`/`STRING_AGG`).
 
 @(private)
+Median_State :: struct {
+	f64s:      [dynamic]f64,
+	exact:     [dynamic]query.Value,
+	use_exact: bool,
+	not_int:   bool,
+	has_nan:   bool,
+}
+
+@(private)
 Agg_Acc :: struct {
 	spec:         Agg_Spec,
 	count:        i64,
@@ -18,6 +27,7 @@ Agg_Acc :: struct {
 	arr_val:      query.Value,
 	str_buf:      strings.Builder,
 	str_init:     bool,
+	med:          ^Median_State, // lazily allocated only for MEDIAN aggregates
 	distinct_set: Value_Set,
 }
 
@@ -251,10 +261,10 @@ group_table_feed :: proc(run: ^Run, s: ^Select_Stmt, gt: ^Group_Table, tuple: []
 			} else {
 				agg_args[ai] = av
 			}
-		case .Sum, .Avg:
+		case .Sum, .Avg, .Median:
 			if query.type_of(av) != .Number {
 				if av.held { query.release(h, av) }
-				run.err_msg = "SUM/AVG requires numeric values"
+				run.err_msg = "MEDIAN requires numeric values" if spec.kind == .Median else "SUM/AVG requires numeric values"
 				return .Failed
 			}
 			if spec.is_distinct {
@@ -443,6 +453,14 @@ destroy_one_group_entry :: proc(h: ^query.Heap, e: ^Group_Entry) {
 		query.release(h, acc.arr_val)
 		if acc.str_init {
 			strings.builder_destroy(&acc.str_buf)
+		}
+		if acc.med != nil {
+			delete(acc.med.f64s)
+			for mv in acc.med.exact {
+				query.release(h, mv)
+			}
+			delete(acc.med.exact)
+			free(acc.med, alloc)
 		}
 		value_set_destroy(&acc.distinct_set)
 	}

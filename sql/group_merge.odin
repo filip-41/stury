@@ -280,6 +280,58 @@ merge_algebraic_acc :: proc(dst_h, src_h: ^query.Heap, dacc, sacc: ^Agg_Acc) -> 
 			query.release(dst_h, sv)
 		}
 		return .Done
+	case .Median:
+		if !sacc.has_val || sacc.med == nil {
+			return .Done
+		}
+		alloc := query.heap_allocator(dst_h)
+		dms, dok := ensure_median_state(dst_h, dacc)
+		if !dok {
+			return .Exceeded
+		}
+		sms := sacc.med
+		dms.not_int = dms.not_int || sms.not_int
+		dms.has_nan = dms.has_nan || sms.has_nan
+		if !dms.use_exact && !sms.use_exact {
+			if dms.f64s.allocator.procedure == nil {
+				dms.f64s.allocator = alloc
+			}
+			if _, aerr := append(&dms.f64s, ..sms.f64s[:]); aerr != nil {
+				return .Exceeded
+			}
+			dacc.has_val = true
+			return .Done
+		}
+		if !spill_median_to_exact(dst_h, dacc) {
+			return .Exceeded
+		}
+		if sms.use_exact {
+			if rerr := reserve(&dms.exact, len(dms.exact) + len(sms.exact)); rerr != nil {
+				return .Exceeded
+			}
+			for sv in sms.exact {
+				dv, cst := copy_value_to_heap(dst_h, src_h, sv)
+				if cst != .Ok {
+					return map_heap_end(dst_h)
+				}
+				if _, aerr := append(&dms.exact, dv); aerr != nil {
+					query.release(dst_h, dv)
+					return .Exceeded
+				}
+			}
+		} else {
+			if rerr := reserve(&dms.exact, len(dms.exact) + len(sms.f64s)); rerr != nil {
+				return .Exceeded
+			}
+			for x in sms.f64s {
+				dv := query.int_value(i64(x)) if !sms.not_int else query.double_value(x)
+				if _, aerr := append(&dms.exact, dv); aerr != nil {
+					return .Exceeded
+				}
+			}
+		}
+		dacc.has_val = true
+		return .Done
 	case .Array_Agg, .String_Agg:
 		return .Failed
 	}
@@ -436,6 +488,41 @@ group_table_merge :: proc(dst, src: ^Group_Table) -> Run_End {
 						return map_heap_end(dst_h)
 					}
 					entry.aggs[ai].ext_val = ev
+				} else if sacc.has_val && sacc.spec.kind == .Median && sacc.med != nil {
+					dms, dok := ensure_median_state(dst_h, &entry.aggs[ai])
+					if !dok {
+						destroy_one_group_entry(dst_h, &entry)
+						return .Exceeded
+					}
+					sms := sacc.med
+					dms.not_int = sms.not_int
+					dms.has_nan = sms.has_nan
+					if !sms.use_exact {
+						dms.f64s.allocator = alloc
+						if _, maerr := append(&dms.f64s, ..sms.f64s[:]); maerr != nil {
+							destroy_one_group_entry(dst_h, &entry)
+							return .Exceeded
+						}
+					} else {
+						dms.use_exact = true
+						dms.exact.allocator = alloc
+						if rerr := reserve(&dms.exact, len(sms.exact)); rerr != nil {
+							destroy_one_group_entry(dst_h, &entry)
+							return .Exceeded
+						}
+						for sv in sms.exact {
+							dv, cst := copy_value_to_heap(dst_h, src_h, sv)
+							if cst != .Ok {
+								destroy_one_group_entry(dst_h, &entry)
+								return map_heap_end(dst_h)
+							}
+							if _, maerr := append(&dms.exact, dv); maerr != nil {
+								query.release(dst_h, dv)
+								destroy_one_group_entry(dst_h, &entry)
+								return .Exceeded
+							}
+						}
+					}
 				}
 			}
 		}

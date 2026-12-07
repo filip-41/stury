@@ -151,6 +151,9 @@ stmt_is_deferred :: proc(prog: ^Program) -> bool {
 		return true
 	}
 	s := prog.stmt
+	if len(s.set_branches) > 0 {
+		return true
+	}
 	for j in s.joins {
 		if j.kind == .Right || j.kind == .Full {
 			return true
@@ -185,7 +188,7 @@ is_parallel_algebraic_group :: proc(prog: ^Program) -> bool {
 			return false
 		}
 		switch spec.kind {
-		case .Count_Star, .Count, .Sum, .Avg, .Min, .Max:
+		case .Count_Star, .Count, .Sum, .Avg, .Min, .Max, .Median:
 		case .Array_Agg, .String_Agg:
 			return false
 		}
