@@ -151,10 +151,10 @@ jobs:
           if [ ! -d xml/test/conformance/files ]; then
             python3 xml/test/conformance/fetch.py
           fi
-          make test-one P=xml T=conformance_cases
+          PYTHONPATH=test python3 -m runner.cli test xml --target host --no-layers --no-deep --force -t conformance_cases
       # Differential jq oracle runs against pinned jq 1.8.2 on main pushes, releases, and manual dispatches.
       - name: Cache pinned jq 1.8.2
-        if: matrix.cli_capi && runner.os == 'Linux' && github.event_name != 'pull_request'
+        if: matrix.cli_capi && runner.os != 'Windows' && github.event_name != 'pull_request'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: build/tools/jq-1.8.2
@@ -166,26 +166,38 @@ jobs:
           set -euo pipefail
           jq_bin=$(command -v jq || true)
           jq_ver=$("$jq_bin" --version 2>/dev/null || true)
-          if [ "$jq_ver" != "jq-1.8.2" ] && [ "$RUNNER_OS" = "Linux" ]; then
+          if [ "$jq_ver" != "jq-1.8.2" ]; then
             mkdir -p build/tools
             jq_bin="build/tools/jq-1.8.2"
-            case "$RUNNER_ARCH" in
-              X64)
+            case "${RUNNER_OS}-${RUNNER_ARCH}" in
+              Linux-X64)
                 asset="jq-linux-amd64"
                 sha="b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f"
                 ;;
-              ARM64)
+              Linux-ARM64)
                 asset="jq-linux-arm64"
                 sha="8b85c817833814ddca00a144c33705546355afccf0cf39b188f3cdb48b852309"
                 ;;
+              macOS-X64)
+                asset="jq-macos-amd64"
+                sha="e94b266e3c26690550006abe63152b782280f4e14374accdf04cbde844f00bc0"
+                ;;
+              macOS-ARM64)
+                asset="jq-macos-arm64"
+                sha="2d75340ba57a4b4b4c8708a21c2dc8e958a48aaa8bba13b27f77f6e4c0eca07e"
+                ;;
               *)
-                echo "unsupported Linux arch for jq 1.8.2: $RUNNER_ARCH" >&2
+                echo "unsupported runner for jq 1.8.2: ${RUNNER_OS}-${RUNNER_ARCH}" >&2
                 exit 1
                 ;;
             esac
             if [ ! -x "$jq_bin" ]; then
               curl -fsSL "https://github.com/jqlang/jq/releases/download/jq-1.8.2/$asset" -o "$jq_bin"
-              echo "$sha  $jq_bin" | sha256sum -c -
+              if command -v sha256sum >/dev/null 2>&1; then
+                echo "$sha  $jq_bin" | sha256sum -c -
+              else
+                echo "$sha  $jq_bin" | shasum -a 256 -c -
+              fi
               chmod +x "$jq_bin"
             fi
             jq_ver=$("$jq_bin" --version)
