@@ -230,6 +230,24 @@ class PackagesTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 packages.archives(str(dist))
 
+    def test_corrupt_or_mismatched_sha256_sidecar_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp) / "dist"
+            dist.mkdir()
+            archive, digest = write_tar_gz(dist, "stury-0.3.0-linux-amd64", make_release_files("stury", make_elf(), "0.3.0"))
+            sidecar = dist / f"{archive.name}.sha256"
+
+            # Wrong valid-hex digest rejected.
+            bad_digest = ("0" if digest[0] != "0" else "1") + digest[1:]
+            sidecar.write_text(f"{bad_digest}  {archive.name}\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                packages.Archive(str(archive))
+
+            # Non-hex / truncated digest rejected.
+            sidecar.write_text(f"not-a-sha256  {archive.name}\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                packages.Archive(str(archive))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -155,6 +155,9 @@ v_pointer :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value)
 	if b.name == "_pointer_tokens" {
 		return pointer_tokens(m.h, args[0])
 	}
+	if !query.is_text(x) {
+		return query.NULL, .Ok
+	}
 	if i, ok := pointer_index(query.text_of(x)); ok {
 		return query.int_value(i), .Ok
 	}

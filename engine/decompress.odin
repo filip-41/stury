@@ -4,8 +4,12 @@ import "base:runtime"
 import "core:compress"
 import "core:compress/deflate"
 import "stury:lib/base/zstd"
+import "stury:lib/core/tape"
 
 // Transparent gzip (RFC 1952) and Zstandard (RFC 8878) decompression over byte buffers.
+
+// Default decompressed output ceiling when callers do not set `Budget.memory` or `Budget.expansion` (256 MiB).
+DEFAULT_MAX_DECOMPRESS_BYTES :: u64(256 * 1024 * 1024)
 
 Decompress_Error :: enum u8 {
 	None,
@@ -16,8 +20,19 @@ Decompress_Error :: enum u8 {
 }
 
 Decompress_Options :: struct {
-	max_output: u64,  // maximum decompressed bytes allowed (0 = unlimited)
+	max_output: u64,  // maximum decompressed bytes allowed (0 = `DEFAULT_MAX_DECOMPRESS_BYTES`)
+	max_ratio:  u64,  // optional zstd expansion ratio ceiling above 64 KiB (0 = disabled)
 	force:      bool, // bypass `.Magic_Decomp_Collide` check (e.g. explicit filename suffix)
+}
+
+// Effective transparent decompression cap from `budget`: the smallest positive limit among
+// `budget.memory` and `budget.expansion`, or `DEFAULT_MAX_DECOMPRESS_BYTES` if neither is set.
+decompress_limit :: proc "contextless" (budget: tape.Budget) -> u64 {
+	lim := budget.memory
+	if budget.expansion > 0 && (lim == 0 || budget.expansion < lim) {
+		lim = budget.expansion
+	}
+	return lim if lim > 0 else DEFAULT_MAX_DECOMPRESS_BYTES
 }
 
 compression_name :: proc "contextless" (k: Compression_Kind) -> string {
@@ -46,15 +61,15 @@ decompress_into :: proc(
 	opts := Decompress_Options{},
 	allocator := context.allocator,
 ) -> Decompress_Error {
+	eff_max := opts.max_output if opts.max_output > 0 else DEFAULT_MAX_DECOMPRESS_BYTES
 	#partial switch comp {
 	case .None:
 		return .None
 	case .Gzip:
-		copts: compress.Options
-		if opts.max_output > 0 {
-			lim := int(min(opts.max_output, u64(max(int))))
-			copts.max_output_size = lim
-			copts.max_memory = lim
+		lim := int(min(eff_max, u64(max(int))))
+		copts := compress.Options{
+			max_output_size = lim,
+			max_memory      = lim,
 		}
 		inp := src
 		zctx := compress.init_context_from_slice(&inp, output = dst)
@@ -75,8 +90,9 @@ decompress_into :: proc(
 		return .Invalid
 	case .Zstd:
 		zopts := zstd.Options {
-			max_output_size = opts.max_output,
+			max_output_size = eff_max,
 			max_window_size = zstd.DEFAULT_MAX_WINDOW_SIZE,
+			max_ratio       = opts.max_ratio,
 		}
 		zerr := zstd.decompress_into(dst, src, zopts, allocator)
 		if zerr == .None {

@@ -29,7 +29,7 @@ build_flat_parallel :: proc(
 	}
 	total_nodes := int(total_nodes_u64)
 	need_counts := (1 if nrows >= int(tape.MAX_CHILDREN) else 0) + (nrows if ncols >= int(tape.MAX_CHILDREN) else 0)
-	if opts.budget.memory > 0 && total_nodes_u64 * size_of(tape.Node) + u64(need_counts) * size_of(tape.Child_Count) > opts.budget.memory {
+	if total_nodes_u64 * size_of(tape.Node) + u64(need_counts) * size_of(tape.Child_Count) > effective_decomp_limit(opts.budget) {
 		return {}, tape.Exceeded{at = 0, kind = .Memory}
 	}
 

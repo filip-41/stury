@@ -133,10 +133,10 @@ print_inclusion :: proc(osink: ^Out_Stream, sb: ^strings.Builder, as_json: bool,
 // ---- `stury schema`
 
 @(private)
-infer_one_desc :: proc(o: ^Options, path: string, stdin_override: Maybe([]u8), runner: ^tape.Runner, stderr_w: io.Writer, alloc: runtime.Allocator, xml_desc: ^engine.Schema_Description = nil) -> (engine.Schema_Description, int) {
+infer_one_desc :: proc(o: ^Options, path: string, stdin_override: Maybe([]u8), runner: ^tape.Runner, stderr_w: io.Writer, alloc: runtime.Allocator, xml_desc: ^engine.Schema_Description = nil, loaded_src: Maybe([]u8) = nil) -> (engine.Schema_Description, int) {
 	inf := schema.Inferred{ranges = o.ranges}
 	defer schema.inferred_destroy(&inf)
-	if code := infer_file_into(&inf, o, path, stdin_override, runner, stderr_w, alloc, xml_desc); code != EXIT_OK {
+	if code := infer_file_into(&inf, o, path, stdin_override, runner, stderr_w, alloc, xml_desc, loaded_src); code != EXIT_OK {
 		return {}, code
 	}
 	out, ierr := schema.inferred(&inf, alloc)
@@ -144,7 +144,7 @@ infer_one_desc :: proc(o: ^Options, path: string, stdin_override: Maybe([]u8), r
 }
 
 @(private = "file")
-infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, path: string, stdin_override: Maybe([]u8), runner: ^tape.Runner, stderr_w: io.Writer, alloc: runtime.Allocator, xml_desc: ^engine.Schema_Description = nil) -> int {
+infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, path: string, stdin_override: Maybe([]u8), runner: ^tape.Runner, stderr_w: io.Writer, alloc: runtime.Allocator, xml_desc: ^engine.Schema_Description = nil, loaded_src: Maybe([]u8) = nil) -> int {
 	has_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
 	fp: File_Policy
 	file_o := o^
@@ -172,10 +172,19 @@ infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, path: string, stdin_
 		eff_xml_desc = sc.description
 	}
 
-	v, rok := read_input_view(path, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(se))
-	if !rok { return EXIT_RUNTIME if v.data_err else EXIT_USAGE }
-	defer input_view_release(&v)
-	src := v.data
+	v: Input_View
+	has_view := false
+	src: []u8
+	if ls, ok_ls := loaded_src.?; ok_ls {
+		src = ls
+	} else {
+		rok: bool
+		v, rok = read_input_view(path, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(se))
+		if !rok { return EXIT_RUNTIME if v.data_err else EXIT_USAGE }
+		has_view = true
+		src = v.data
+	}
+	defer if has_view { input_view_release(&v) }
 	eff_fr := promote_single_framing(se, fr) if ok_e else fr
 	if ok_e && fr == .Single && se.family == .Json {
 		eff_fr = .Concatenated

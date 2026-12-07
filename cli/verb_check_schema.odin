@@ -73,6 +73,27 @@ check_bytes_schema :: proc(
 	if res.err.walk_err != nil {
 		return fail_walk(res.err.walk_err, display, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, o.skip_bad, ci_rep, lidx, bl_filter, cap_ci_errs, errs_shown)
 	}
+	if res.err.kind != .None {
+		err_val: tape.Error
+		#partial switch res.err.kind {
+		case .No_Memory:
+			err_val = runtime.Allocator_Error.Out_Of_Memory
+		case .Exceeded:
+			ek := tape.Budget_Kind.Memory
+			switch res.err.expected {
+			case "steps":     ek = .Steps
+			case "depth":     ek = .Depth
+			case "nodes":     ek = .Nodes
+			case "expansion": ek = .Expansion
+			}
+			err_val = tape.Exceeded{at = res.err.at, kind = ek}
+		case .Bad_Option:
+			err_val = tape.Bad_Option{res.err.keyword}
+		}
+		if err_val != nil {
+			return fail_walk(err_val, display, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, o.skip_bad, ci_rep, lidx, bl_filter, cap_ci_errs, errs_shown)
+		}
+	}
 	if res.valid {
 		if o.report == .Basic && ci_rep == nil && !write_basic_report_line(osink, sc, nil, {file = display if include_file else ""}, alloc) { return EXIT_USAGE }
 		return EXIT_OK

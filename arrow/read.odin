@@ -119,7 +119,7 @@ build :: proc(src: []u8, spec := Spec.File, opts := Options{}, allocator := cont
 		total_nodes := int(total_nodes_u64)
 		need_counts := (1 if nrows >= int(tape.MAX_CHILDREN) else 0) + (nrows if ncols >= int(tape.MAX_CHILDREN) else 0)
 		alloc_bytes := total_nodes_u64 * size_of(tape.Node) + u64(need_counts) * size_of(tape.Child_Count)
-		if opts.budget.memory > 0 && alloc_bytes > opts.budget.memory {
+		if alloc_bytes > effective_decomp_limit(opts.budget) {
 			return {}, tape.Exceeded{at = 0, kind = .Memory}
 		}
 		nodes_raw, nerr := tape.alloc_exact(total_nodes * size_of(tape.Node), align_of(tape.Node), allocator)

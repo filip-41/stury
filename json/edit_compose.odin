@@ -345,7 +345,11 @@ emit_json_replace :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit_Node) -
 	}
 	text: []u8
 	if n.val.kind == .Raw {
-		text = transmute([]u8)n.val.text
+		raw_bytes := transmute([]u8)n.val.text
+		if verr := validate(raw_bytes, cx.spec, {budget = cx.opts.budget}, cx.allocator); verr != nil {
+			return edit.convert_tape_error(verr)
+		}
+		text = raw_bytes
 		if has_foot && cx.allows_comments {
 			injected, iok := inject_raw_json_foot(cx, text, lo, foot_override, n.base) or_return
 			if iok {

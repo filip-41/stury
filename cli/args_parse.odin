@@ -223,6 +223,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		o.config_file = val
 	case "no-config":           o.no_config = true
 	case "no-baseline":         o.no_baseline = true
+	case "no-file-refs":        o.no_file_refs = true
 	case "baseline-root":
 		if val == "" { return strings.clone("--baseline-root takes a directory path", a) }
 		o.baseline_root = val

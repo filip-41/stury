@@ -60,14 +60,35 @@ class Engine {
     this.job = null;
     this.waiting = null;
     this.nextId = 1;
+    this.spawnFails = 0;
+    this.dead = false;
     this.spawn();
   }
 
   spawn() {
+    this.dead = false;
     this.worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
     this.worker.onmessage = ({ data }) => this.receive(data);
     const onErr = (event) => {
-      if (this.job) this.stop({ failed: event.message || 'the worker stopped' });
+      const msg = event.message || 'the worker stopped';
+      this.spawnFails += 1;
+      if (this.spawnFails >= 2) {
+        this.dead = true;
+        this.worker.terminate();
+        if (this.job) this.finish({ failed: msg });
+        if (this.waiting) {
+          const w = this.waiting;
+          this.waiting = null;
+          w.resolve({ failed: msg });
+        }
+        showFailure(`The playground worker failed to start (${msg}).`, () => {
+          this.spawnFails = 0;
+          this.spawn();
+          runNow();
+        });
+        return;
+      }
+      if (this.job) this.stop({ failed: msg });
       else {
         this.worker.terminate();
         this.spawn();
@@ -80,6 +101,10 @@ class Engine {
 
   request(script, files) {
     return new Promise((resolve) => {
+      if (this.dead) {
+        this.spawnFails = 0;
+        this.spawn();
+      }
       const job = { script, sent: files, resolve, results: [], files: new Map(files), running: null };
       if (this.job === null) return this.start(job);
       this.waiting?.resolve({ superseded: true });
@@ -102,6 +127,7 @@ class Engine {
   }
 
   receive(msg) {
+    this.spawnFails = 0;
     const job = this.job;
     if (job === null || msg.id !== job.id) return;
     if (msg.type === 'begin') {
@@ -337,9 +363,13 @@ function sameBytes(a, b) {
 }
 
 function renderWritten(path, before, after) {
-  const text = decodeOrNull(after);
-  const head = h('header', {}, h('b', {}, path), h('span', {}, before ? 'changed' : `new file, ${after.length} bytes`));
+  const head = h('header', {}, h('b', {}, path), h('span', {}, before ? `changed, ${after.length} bytes` : `new file, ${after.length} bytes`));
   const box = h('div', { class: 'written' }, head);
+  if (after.length > 256 * 1024) {
+    box.append(h('div', { class: 'note' }, `File is ${(after.length / (1 << 20)).toFixed(2)} MB (preview skipped).`));
+    return box;
+  }
+  const text = decodeOrNull(after);
   if (text === null) return box.append(h('pre', { class: 'diff' }, hexdump(after))), box;
   head.append(h('button', { class: 'ghost', type: 'button', onclick: () => adoptFile(path, text) }, before ? 'Apply to the tab' : 'Open as a tab'));
   const oldText = before ? decodeOrNull(before) : null;

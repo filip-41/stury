@@ -321,7 +321,8 @@ ods_parse_content_xml :: proc(
 
 			// Inside `<table:table-cell>`.
 			if !in_p {
-				if loc == "p" || loc == "h" {
+				cur_depth := xr.depth + (1 if tok.self_closing else 0)
+				if cur_depth == cell_depth + 1 && (loc == "p" || loc == "h") {
 					if p_count > 0 {
 						if text_has_raw {
 							append(&text_buf, ..transmute([]u8)text_raw) or_return

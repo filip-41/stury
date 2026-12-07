@@ -220,6 +220,9 @@ parse_alias :: proc(p: ^Parser, role: tape.Role) -> bool {
 			p.open[len(p.open) - 1].peak = p.tdepth + a.rel_depth
 		}
 	}
+	if p.staging {
+		p.stage_alias = true
+	}
 	emit(p, tape.Token{lo, u32(p.pos - lo), .Plain, .Alias, tape.fact_spelling(1, 0)}) or_return
 	if !p.needs_log {
 		return true

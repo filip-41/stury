@@ -283,6 +283,9 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 			serve_write_error(w, id_raw, "FORBIDDEN_IO", "SQL file URI sources are not supported in stury serve", alloc = alloc)
 			return
 		}
+	} else if lang_str == "jq" && plan_has_uri_aux(&entry.jq_prog.plan.contract) {
+		serve_write_error(w, id_raw, "FORBIDDEN_IO", "SQL file URI sources are not supported in stury serve", alloc = alloc)
+		return
 	}
 
 	if sync.atomic_load(&bguard.exceeded) != 0 {

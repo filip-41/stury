@@ -265,3 +265,56 @@ test_reg_hook_direct_depth_budget :: proc(t: ^testing.T) {
 	testing.expect(t, !fail_r.valid, "depth 3 must fail within budget.depth = 2")
 	testing.expect_value(t, fail_r.err.kind, check.Error_Kind.Exceeded)
 }
+
+@(test)
+test_reg_pattern_properties_with_required_and_dependent_required :: proc(t: ^testing.T) {
+	util.deadline(t)
+	// 1. `required: ["foo"]` + `patternProperties: {"^foo": {"type": "integer"}}` must reject non-integer `"foo"`.
+	{
+		b := mock.db_init()
+		int_n := mock.db_node(&b, {kinds = {.Integer}, object = -1, array = -1})
+		req_m := [1]rules.Member{{name = "foo", node = rules.NONE, required = true, only_required = true}}
+		pats := [1]rules.Pattern{{expression = "^foo", node = int_n}}
+		b.d.root = mock.db_node(&b, mock.db_object(&b, {members = req_m[:], patterns = pats[:], additional = rules.NONE, keys = rules.NONE}, kinds = {.Object}))
+		plan := mock.db_compile(t, &b)
+		defer check.plan_destroy(&plan)
+
+		bad := mock.check_text(`{"foo":"not-an-int"}`, &plan)
+		defer check.result_destroy(&bad)
+		testing.expect(t, !bad.valid, "patternProperties must still apply to required-only member")
+
+		good := mock.check_text(`{"foo":42}`, &plan)
+		defer check.result_destroy(&good)
+		testing.expect(t, good.valid, "matching integer required member must pass")
+	}
+	// 2. With `additionalProperties: false`, valid `{"foo": 42}` matching `patternProperties` must NOT be falsely rejected.
+	{
+		b := mock.db_init()
+		int_n := mock.db_node(&b, {kinds = {.Integer}, object = -1, array = -1})
+		false_n := mock.db_node(&b, {kinds = {}, object = -1, array = -1})
+		req_m := [1]rules.Member{{name = "foo", node = rules.NONE, required = true, only_required = true}}
+		pats := [1]rules.Pattern{{expression = "^foo", node = int_n}}
+		b.d.root = mock.db_node(&b, mock.db_object(&b, {members = req_m[:], patterns = pats[:], additional = false_n, keys = rules.NONE}, kinds = {.Object}))
+		plan := mock.db_compile(t, &b)
+		defer check.plan_destroy(&plan)
+
+		good := mock.check_text(`{"foo":42}`, &plan)
+		defer check.result_destroy(&good)
+		testing.expect(t, good.valid, "required member matched by patternProperties must pass under additionalProperties:false")
+	}
+	// 3. `dependentRequired: {"a": ["foo"]}` + `patternProperties: {"^foo": {"type": "integer"}}` must reject non-integer `"foo"`.
+	{
+		b := mock.db_init()
+		int_n := mock.db_node(&b, {kinds = {.Integer}, object = -1, array = -1})
+		req_names := [1]string{"foo"}
+		deps := [1]rules.Dependent{{name = "a", required = req_names[:]}}
+		pats := [1]rules.Pattern{{expression = "^foo", node = int_n}}
+		b.d.root = mock.db_node(&b, mock.db_object(&b, {patterns = pats[:], dependents = deps[:], additional = rules.NONE, keys = rules.NONE}, kinds = {.Object}))
+		plan := mock.db_compile(t, &b)
+		defer check.plan_destroy(&plan)
+
+		bad := mock.check_text(`{"a":1,"foo":"not-an-int"}`, &plan)
+		defer check.result_destroy(&bad)
+		testing.expect(t, !bad.valid, "patternProperties must still apply to dependentRequired member")
+	}
+}

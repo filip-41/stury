@@ -76,7 +76,7 @@ serve_cache_finish_entry :: proc(
 	if aerr != nil || ne == nil {
 		tmp := proto
 		tmp.allocator = ca
-		serve_cache_entry_destroy(&tmp)
+		serve_cache_entry_destroy_fields(&tmp)
 		return nil, "INTERNAL_ERROR", strings.clone("out of memory", req_alloc)
 	}
 	ne^ = proto

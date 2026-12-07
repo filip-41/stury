@@ -193,7 +193,8 @@ build :: proc(src: []u8, spec := Spec.Parquet, opts := Options{}, allocator := c
 		return {}, tape.Exceeded{at = 0, kind = .Nodes}
 	}
 	total_nodes := int(total_nodes_u64)
-	if opts.budget.memory > 0 && total_nodes_u64 * size_of(tape.Node) > opts.budget.memory {
+	mem_cap := effective_decomp_limit(opts.budget)
+	if total_nodes_u64 * size_of(tape.Node) > mem_cap {
 		return {}, tape.Exceeded{at = 0, kind = .Memory}
 	}
 
@@ -215,7 +216,6 @@ build :: proc(src: []u8, spec := Spec.Parquet, opts := Options{}, allocator := c
 			}
 		}
 	}
-	mem_cap := effective_decomp_limit(opts.budget)
 	src_cap := u64(len(src)) * 8 if u64(len(src)) <= max(u64) / 8 else max(u64)
 	if slab_hint > src_cap { slab_hint = src_cap }
 	if slab_hint > mem_cap { slab_hint = mem_cap }

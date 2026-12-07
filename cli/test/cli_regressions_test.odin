@@ -664,3 +664,68 @@ dsv_direct_projection_fallback_matches_ndjson :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(r.stderr, ":3002):"), r.stderr)
 	}
 }
+
+@(test)
+cli_audit_regressions_redact_file_refs_diff_stdin_and_wide_edit :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	td := make_tmp_dir(t)
+	defer {
+		os.remove_all(td)
+		delete(td)
+	}
+
+	// 1. `--redact` fails closed on malformed records and budget failures in `--quarantine`.
+	{
+		sc_path := write_tmp_file(t, td, "s.json", transmute([]u8)string(`{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}}}`))
+		defer delete(sc_path)
+		q_path := strings.concatenate({td, "/bad.jsonl"})
+		defer delete(q_path)
+		inp := "{\"secret\":\"TOP_SECRET\", broken\n"
+		r := invoke({"check", "--schema", sc_path, "--from", "ndjson", "--skip-bad", "--redact", "/secret", "--quarantine", q_path}, transmute([]u8)inp)
+		defer run_out_destroy(&r)
+		qbytes, qerr := os.read_entire_file(q_path, context.allocator)
+		testing.expect(t, qerr == nil)
+		defer delete(qbytes)
+		testing.expect(t, !strings.contains(string(qbytes), "TOP_SECRET"), string(qbytes))
+		testing.expect(t, strings.contains(string(qbytes), "[REDACTED: unable to redact record]"), string(qbytes))
+	}
+
+	// 2. `--no-file-refs` disables SQL quoted file URI loading (direct SQL and jq `~sql(...)`).
+	{
+		data_path := write_tmp_file(t, td, "u.json", transmute([]u8)string(`[{"a":1}]`))
+		defer delete(data_path)
+		q_sql := strings.concatenate({"SELECT a FROM '", data_path, "'"})
+		defer delete(q_sql)
+		r1 := invoke({"--sql", "--no-file-refs", q_sql}, transmute([]u8)string(`[]`))
+		defer run_out_destroy(&r1)
+		testing.expect_value(t, r1.code, 2)
+		testing.expect(t, strings.contains(r1.stderr, "--no-file-refs"), r1.stderr)
+
+		q_jq := strings.concatenate({`~sql("SELECT a FROM '`, data_path, `'")`})
+		defer delete(q_jq)
+		r2 := invoke({"--no-file-refs", q_jq}, transmute([]u8)string(`[]`))
+		defer run_out_destroy(&r2)
+		testing.expect_value(t, r2.code, 2)
+		testing.expect(t, strings.contains(r2.stderr, "--no-file-refs"), r2.stderr)
+	}
+
+	// 3. `stury diff --old-schema <schema> -` works on stdin without reading stdin twice.
+	{
+		sc_path := write_tmp_file(t, td, "old.schema.json", transmute([]u8)string(`{"type":"object","properties":{"a":{"type":"integer"}}}`))
+		defer delete(sc_path)
+		r := invoke({"diff", "--old-schema", sc_path, "-"}, transmute([]u8)string(`{"a":1,"extra":2}`))
+		defer run_out_destroy(&r)
+		testing.expect(t, r.code == 0 || r.code == 1, r.stderr)
+		testing.expect(t, !strings.contains(r.stderr, "No JSON text"), r.stderr)
+	}
+
+	// 4. `stury edit` preserves wide integers and high-precision decimals when materializing sibling containers.
+	{
+		in_json := `{"obj":{"wide":123456789012345678901234567890,"dec":0.123456789012345678901234567890,"x":1}}`
+		r := invoke({"edit", `.copy = .obj`, "-"}, transmute([]u8)in_json)
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect(t, strings.count(r.stdout, `"wide":123456789012345678901234567890`) == 2, r.stdout)
+		testing.expect(t, strings.count(r.stdout, `"dec":0.123456789012345678901234567890`) == 2, r.stdout)
+	}
+}

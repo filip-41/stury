@@ -115,6 +115,7 @@ section_fast_emit :: proc(user: rawptr, ov: ^edit.Overlay, doc: ^tape.Document, 
 				return false, edit.refuse(.Unspellable_Value, "TOML has no null value", n.base)
 			}
 			if n.val.kind == .Raw {
+				validate_toml_raw_value(n.val.text, cx.spec, cx.opts.budget, scratch, n.base) or_return
 				base_kind := doc.nodes[n.base].kind
 				if (base_kind == .Object || base_kind == .Array) && tape.style(doc, n.base) != .Flow {
 					msg := "replacing a TOML array of tables requires reflow" if base_kind == .Array else "replacing a TOML header table requires reflow"

@@ -96,6 +96,43 @@ edit_node_string :: proc(ov: ^Overlay, n: ^edit.Edit_Node, base_node: tape.Node_
 	return "", {}, nil
 }
 
+@(private)
+validate_toml_raw_value :: proc(raw: string, spec: Spec, budget: tape.Budget, scratch: runtime.Allocator, base_node := tape.NO_NODE) -> edit.Error {
+	wrapped, aerr := make([]u8, 4 + len(raw), scratch)
+	if aerr != nil {
+		return aerr
+	}
+	defer delete(wrapped, scratch)
+	wrapped[0], wrapped[1], wrapped[2], wrapped[3] = 'v', ' ', '=', ' '
+	copy(wrapped[4:], raw)
+	doc, berr := build(wrapped, spec, {budget = budget}, scratch)
+	if berr != nil {
+		return edit.convert_tape_error(berr)
+	}
+	defer tape.destroy_document(&doc)
+	if len(doc.nodes) == 0 || doc.nodes[0].kind != .Object {
+		return edit.refuse(.Unspellable_Value, "raw TOML fragment must be a single value", base_node)
+	}
+	r := tape.Reader{doc = &doc}
+	ch, _, cerr := tape.children(r, tape.ROOT, scratch, .All)
+	if cerr != nil {
+		return cerr
+	}
+	defer tape.destroy_children(&ch)
+	count := 0
+	for {
+		_, _, p := tape.next_child(r, &ch, .All)
+		if p != .Found {
+			break
+		}
+		count += 1
+	}
+	if count != 1 {
+		return edit.refuse(.Unspellable_Value, "raw TOML fragment must be a single value", base_node)
+	}
+	return nil
+}
+
 // Reuses `toml.write` via `edit.materialize_subtree` wrapped in `v = <val>` for scalars, arrays, and
 // inline tables. Accepts either an overlay handle `h` or an untouched `base_node` so callers never
 // need to mutate `ov` during commit.
@@ -120,6 +157,7 @@ toml_spell_value :: proc(
 			return edit.refuse(.Bad_Handle, "invalid handle in toml_spell_value")
 		}
 		if n.state == .Replaced && n.val.kind == .Raw {
+			validate_toml_raw_value(n.val.text, spec, {}, scratch, ref_base) or_return
 			append(out, n.val.text) or_return
 			return nil
 		}

@@ -48,7 +48,7 @@ reset_document :: proc(p: ^Parser) {
 	keys_reset(&p.keys)
 	clear(&p.stage); p.blocks_n, p.flows_n = 0, 0; clear(&p.merge_runs); clear(&p.merges)
 	p.indexed, p.holding, p.hold_open_n, p.hold_anch_lo, p.hold_log_lo = 0, false, 0, 0, 0
-	p.next, p.staging, p.pend_anch, p.expanded = .After, false, -1, 0
+	p.next, p.staging, p.stage_alias, p.pend_anch, p.expanded = .After, false, false, -1, 0
 	p.depth, p.tdepth, p.open_roots, p.root_close = 0, 0, 0, 0
 	p.saw_node, p.has_yaml, p.directives, p.tag.n, p.skip_mode, p.emit_slow = false, false, false, 0, 0, p.merge_keys
 }

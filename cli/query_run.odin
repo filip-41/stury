@@ -274,7 +274,7 @@ run_query :: proc(
 	defer if !fast_exit { plan_pin_destroy(&pin) }
 
 	qw: Quarantine_Writer
-	if (!o.jsonpath || o.follow) && o.quarantine != "" && !quarantine_open(&qw, o.quarantine, stderr_w, alloc) { return EXIT_USAGE }
+	if (!o.jsonpath || o.follow) && o.quarantine != "" && !quarantine_open(&qw, o.quarantine, stderr_w, alloc, len(o.redact_paths) > 0) { return EXIT_USAGE }
 	defer quarantine_close(&qw, stderr_w)
 
 	fb := [1]string{"-"}

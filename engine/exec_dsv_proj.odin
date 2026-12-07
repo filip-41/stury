@@ -74,6 +74,7 @@ exec_dsv_projection_direct_parallel :: proc(
 	}
 	defer delete(col_map, opts.allocator)
 	keep_first := ro.dups == .First
+	has_dup_cols := false
 	for f, fi in pr.fields {
 		name := string(f.path[0].(tape.Name))
 		idx := -1
@@ -81,6 +82,14 @@ exec_dsv_projection_direct_parallel :: proc(
 			if hk == name {
 				idx = ci
 				if keep_first {
+					break
+				}
+			}
+		}
+		if idx >= 0 {
+			for prev in 0 ..< fi {
+				if col_map[prev] == idx {
+					has_dup_cols = true
 					break
 				}
 			}
@@ -109,8 +118,9 @@ exec_dsv_projection_direct_parallel :: proc(
 		delim:       u8,
 		width:       int,
 		pr:          ^query.Projection_Template,
-		col_map:     []int,
-		json_leads:  [][]u8,
+		col_map:      []int,
+		has_dup_cols: bool,
+		json_leads:   [][]u8,
 		leads_total: int,
 		out_mode:    Direct_Output,
 		need_header: bool,
@@ -123,8 +133,9 @@ exec_dsv_projection_direct_parallel :: proc(
 		delim       = hdr.delim,
 		width       = hdr.width,
 		pr          = pr,
-		col_map     = col_map,
-		json_leads  = json_leads,
+		col_map      = col_map,
+		has_dup_cols = has_dup_cols,
+		json_leads   = json_leads,
 		leads_total = len(json_leads_buf),
 		out_mode    = opts.direct_out,
 		need_header = need_header,
@@ -180,7 +191,21 @@ exec_dsv_projection_direct_parallel :: proc(
 		when !IS_TSV {
 			// Single-reserve zero-escape fast path for unquoted CSV -> CSV rows (`cols_raw`).
 			if j.dspec == .Csv && j.delim == ',' && !row.had_quoted {
-				if aerr := buf_ensure(&slot.buf, (row.hi - row.lo) + n_fields + 2); aerr != nil {
+				need := (row.hi - row.lo) + n_fields + 2
+				if intrinsics.expect(j.has_dup_cols, false) {
+					need_u := u64(n_fields) + 2
+					for fi in 0 ..< n_fields {
+						if ci := j.col_map[fi]; ci >= 0 {
+							need_u += u64(cells[ci].hi - cells[ci].lo)
+						}
+					}
+					if need_u > u64(max(int)) {
+						slot.err, slot.rerr = .No_Memory, .Out_Of_Memory
+						return false
+					}
+					need = int(need_u)
+				}
+				if aerr := buf_ensure(&slot.buf, need); aerr != nil {
 					slot.err, slot.rerr = .No_Memory, aerr
 					return false
 				}

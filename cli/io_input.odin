@@ -319,8 +319,18 @@ read_input_view :: proc(
 			return view, true
 		}
 	}
-	b, rok := read_open_file_heap(f, path, size_hint, stderr_w, alloc)
-	if !rok { return {}, false }
+	exceeded := false
+	b, rok := read_open_file_heap(f, path, size_hint, stderr_w, alloc, max_bytes = max_memory, budget_exceeded = &exceeded)
+	if !rok {
+		if exceeded {
+			if stderr_w.procedure != nil {
+				disp := "<stdin>" if path == "-" else path
+				fmt.wprintf(stderr_w, "stury: error: %s: input exceeds memory limit\n", disp)
+			}
+			view.data_err = true
+		}
+		return view, false
+	}
 	view = {data = b, backing = .Heap, alloc = alloc}
 	if !finish_view(&view, path, max_memory, check_comp, stderr_w, alloc) {
 		return view, false

@@ -514,3 +514,22 @@ respelled_markup_entities_expand_per_xml_spec :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+parameter_entity_billion_laughs_trips_expansion_budget :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	sb: strings.Builder
+	strings.builder_init(&sb, context.temp_allocator)
+	strings.write_string(&sb, `<!DOCTYPE r [<!ENTITY % p0 "&#x3c;!--x--&#x3e;">`)
+	for lvl in 1 ..= 12 {
+		fmt.sbprintf(&sb, `<!ENTITY %% p%d "`, lvl)
+		for _ in 0 ..< 10 {
+			fmt.sbprintf(&sb, `&#37;p%d;`, lvl - 1)
+		}
+		strings.write_string(&sb, `">`)
+	}
+	strings.write_string(&sb, `%p12;]><r/>`)
+	err := xml.validate(transmute([]u8)strings.to_string(sb), .Xml, {budget = {expansion = 4096}})
+	ex, is_ex := err.(tape.Exceeded)
+	testing.expectf(t, is_ex && ex.kind == .Expansion, "expected Expansion budget error, got %v", err)
+}

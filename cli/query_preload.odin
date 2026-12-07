@@ -135,6 +135,12 @@ load_shared_aux :: proc(
 	if plan != nil {
 		for pa in plan.aux {
 			if !pa.is_uri || pa.name == "" { continue }
+			if o.no_file_refs {
+				if stderr_w.procedure != nil {
+					fmt.wprintf(stderr_w, "stury: error: query file reference '%s' disabled by --no-file-refs\n", pa.name)
+				}
+				return EXIT_USAGE
+			}
 			dup := false
 			for it in items {
 				if it.name == pa.name { dup = true; break }

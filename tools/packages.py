@@ -52,7 +52,20 @@ class Archive:
         self.version, self.os, self.arch = found.group(1), found.group(2), found.group(3)
         self.files = read_archive(path)
         with open(path + ".sha256", encoding="utf-8") as file:
-            self.sha256 = file.read().split()[0]
+            tokens = file.read().split()
+        if not tokens:
+            raise ValueError(f"{path}.sha256 is empty")
+        digest = tokens[0].lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError(f"{path}.sha256 has invalid digest {digest!r}")
+        h = hashlib.sha256()
+        with open(path, "rb") as af:
+            while chunk := af.read(65536):
+                h.update(chunk)
+        actual = h.hexdigest()
+        if actual != digest:
+            raise ValueError(f"SHA-256 mismatch for {path}: sidecar has {digest}, archive is {actual}")
+        self.sha256 = digest
 
     @property
     def binary(self):

@@ -247,13 +247,18 @@ field_needs_format :: proc "contextless" (f: ^Field) -> bool {
 @(private = "file")
 MAX_SCHEMA_FIELDS :: u64(65_536)
 
+// Default metadata cap when `Budget.memory == 0` (64 MiB, matching Parquet).
+@(private = "file")
+DEFAULT_MAX_META_BYTES :: u64(64 * 1024 * 1024)
+
 @(private, require_results)
 charge_meta_mem :: #force_inline proc "contextless" (used: ^u64, add: u64, budget: tape.Budget, at: u64) -> tape.Error {
 	if add > max(u64) - used^ {
 		return tape.Exceeded{at = at, kind = .Memory}
 	}
 	used^ += add
-	if budget.memory > 0 && used^ > budget.memory {
+	lim := budget.memory if budget.memory > 0 else DEFAULT_MAX_META_BYTES
+	if used^ > lim {
 		return tape.Exceeded{at = at, kind = .Memory}
 	}
 	return nil

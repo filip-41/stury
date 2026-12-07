@@ -334,6 +334,13 @@ mat_emit_one :: proc(cx: ^Mat_Cx, h: Handle, bn: tape.Node_Index, role: tape.Rol
 	case .Null, .False, .True:
 		append(&cx.nodes, tape.Node{kind = bt.kind, role = role}) or_return
 	case .Number:
+		if base.format == nil || .Binary not_in base.format.caps {
+			raw := tape.span_bytes(base, bt.lo, bt.n)
+			if tape.is_json_number(raw) {
+				docbuf.append_text_node(&cx.buf, string(raw), .Number, role) or_return
+				return nil
+			}
+		}
 		if num, nok := tape.node_number(base, eff_bn); nok && num.kind != .Wide {
 			nbuf: [64]u8 = ---
 			s: string

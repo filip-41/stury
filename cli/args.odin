@@ -170,6 +170,7 @@ Options :: struct {
 	non_serve_flag_seen:  bool,
 	no_config:            bool,
 	no_baseline:          bool,
+	no_file_refs:         bool,
 	config_affected:      bool,
 	stderr_is_tty:        bool,
 	serve_allow_files:    bool,

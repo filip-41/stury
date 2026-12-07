@@ -36,13 +36,17 @@ jobs:
       - name: Build optimized stury CLI
         run: make build-cli
       - name: Run peer benchmark suite
+        env:
+          SIZE_SCALE: ${{ inputs.size-scale }}
+          SUITES: ${{ inputs.suites }}
+          MATRIX_NAME: ${{ matrix.name }}
         run: |
-          args=(--mode synthetic --size-scale "${{ inputs.size-scale }}" --json "build/bench-peer/${{ matrix.name }}.json" --report "build/bench-peer/${{ matrix.name }}.md")
-          if [ -n "${{ inputs.suites }}" ]; then
-            args+=(--suite "${{ inputs.suites }}")
+          args=(--mode synthetic --size-scale "$SIZE_SCALE" --json "build/bench-peer/${MATRIX_NAME}.json" --report "build/bench-peer/${MATRIX_NAME}.md")
+          if [ -n "$SUITES" ]; then
+            args+=(--suite "$SUITES")
           fi
           python3 bench/peer/run.py "${args[@]}"
-          cat "build/bench-peer/${{ matrix.name }}.md" >> "$GITHUB_STEP_SUMMARY"
+          cat "build/bench-peer/${MATRIX_NAME}.md" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: bench-peer-${{ matrix.name }}

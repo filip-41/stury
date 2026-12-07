@@ -50,7 +50,7 @@ maybe_decompress_opt :: proc(src: []u8, spec: Spec, opts: tape.Options, allocato
 	if spec == nil {
 		return nil, false, tape.Bad_Option{"spec"}
 	}
-	dec, _, is_owned, derr := engine.maybe_decompress(src, spec, {max_output = opts.budget.memory}, allocator)
+	dec, _, is_owned, derr := engine.maybe_decompress(src, spec, {max_output = engine.decompress_limit(opts.budget)}, allocator)
 	if derr != .None {
 		return nil, false, decompress_tape_err(derr)
 	}

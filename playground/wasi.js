@@ -20,7 +20,8 @@ export class Exit extends Error {
 
 export class OutputLimit extends Error {
   constructor(fd, limit) {
-    super(`output stopped at ${Math.round(limit / (1 << 20))} MiB`);
+    const what = fd === 0 ? 'file write' : 'output';
+    super(`${what} stopped at ${Math.round(limit / (1 << 20))} MiB`);
     this.fd = fd;
   }
 }
@@ -145,10 +146,13 @@ export function createHost({ args, env = [], tree, stdin = EMPTY, limits = {} })
     else chunks.push({ fd, parts: [data.slice()] });
   }
 
+  const fileLimit = limits.file ?? (64 << 20);
+
   function writeAt(file, pos, data) {
     const end = pos + data.length;
+    if (end > fileLimit) throw new OutputLimit(0, fileLimit);
     if (end > file.buf.length) {
-      const grown = new Uint8Array(Math.max(end, file.buf.length * 2, 256));
+      const grown = new Uint8Array(Math.min(fileLimit, Math.max(end, file.buf.length * 2, 256)));
       grown.set(file.buf.subarray(0, file.len));
       file.buf = grown;
     }

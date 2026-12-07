@@ -54,10 +54,38 @@ project_config_load_path :: proc(
 	alloc: runtime.Allocator,
 ) -> (ok: bool) {
 	cfg^ = {alloc = alloc}
-	raw, rerr := os.read_entire_file(config_path, alloc)
-	if rerr != nil {
+	f, oerr := os.open(config_path)
+	if oerr != nil {
 		if stderr_w.procedure != nil {
-			fmt.wprintf(stderr_w, "stury: config error: Could not open %s: %s\n", config_path, format_os_error(rerr))
+			fmt.wprintf(stderr_w, "stury: config error: Could not open %s: %s\n", config_path, format_os_error(oerr))
+		}
+		return false
+	}
+	defer os.close(f)
+	size_hint := 0
+	if fi, ferr := os.fstat(f, alloc); ferr == nil {
+		defer os.file_info_delete(fi, alloc)
+		if fi.type != .Regular {
+			if stderr_w.procedure != nil {
+				fmt.wprintf(stderr_w, "stury: config error: %s: config must be a regular file\n", config_path)
+			}
+			return false
+		}
+		if fi.size > 0 && u64(fi.size) > CONFIG_BUDGET.memory {
+			if stderr_w.procedure != nil {
+				fmt.wprintf(stderr_w, "stury: config error: %s: Exceeds config size limit\n", config_path)
+			}
+			return false
+		}
+		if fi.size > 0 && fi.size <= i64(max(int)) {
+			size_hint = int(fi.size)
+		}
+	}
+	exceeded := false
+	raw, rok := read_open_file_heap(f, config_path, size_hint, stderr_w, alloc, max_bytes = CONFIG_BUDGET.memory, budget_exceeded = &exceeded)
+	if !rok {
+		if exceeded && stderr_w.procedure != nil {
+			fmt.wprintf(stderr_w, "stury: config error: %s: Exceeds config size limit\n", config_path)
 		}
 		return false
 	}

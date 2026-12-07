@@ -128,6 +128,7 @@ Parser_State :: struct {
 	flow_step:          Flow_Step,
 	flow_then:          Flow_Then,
 	masks:              Masks,
+	stage_alias:        bool,
 }
 
 @(private)

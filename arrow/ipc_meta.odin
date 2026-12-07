@@ -249,6 +249,7 @@ parse_file_metadata :: proc(src: []u8, max_depth: u64, budget: tape.Budget, allo
 	}
 	info.batches = batches
 
+	prev_end := u64(FILE_HEADER_LEN)
 	for i in 0 ..< bcount {
 		bp := bpos + u64(i) * 24
 		blk_off, _ := fb_i64(footer_buf, bp)
@@ -260,9 +261,13 @@ parse_file_metadata :: proc(src: []u8, max_depth: u64, budget: tape.Budget, allo
 		off := u64(blk_off)
 		mlen := u64(blk_meta)
 		blen := u64(blk_body)
+		if off < prev_end {
+			return {}, fault_at(off, .Bad_Batch)
+		}
 		if off > footer_off || mlen > footer_off - off || blen > footer_off - off - mlen {
 			return {}, fault_at(off, .Truncated)
 		}
+		prev_end = off + mlen + blen
 		msg_off, msg_len, ok_enc := unpack_message_prefix(src, off, mlen)
 		if !ok_enc {
 			return {}, fault_at(off, .Bad_Message)

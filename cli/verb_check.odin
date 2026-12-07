@@ -255,7 +255,7 @@ run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: 
 	bf_ptr := &bf if basic_bl else nil
 
 	qw: Quarantine_Writer
-	if o.quarantine != "" && !quarantine_open(&qw, o.quarantine, stderr_w, alloc) {
+	if o.quarantine != "" && !quarantine_open(&qw, o.quarantine, stderr_w, alloc, len(o.redact_paths) > 0) {
 		return EXIT_USAGE
 	}
 	defer quarantine_close(&qw, stderr_w)

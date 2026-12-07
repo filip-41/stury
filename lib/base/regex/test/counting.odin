@@ -213,4 +213,16 @@ test_ecma_nested_counts_are_bounded :: proc(t: ^testing.T) {
 			testing.expectf(t, search_err == {} && found == c.found, "%q: %v %q", c.pattern, found, search_err)
 		}
 	}
+
+	// Zero-instruction ECMA counted repeats must break immediately instead of looping `n.max` / `n.min` times.
+	for pat in ([3]string{`(?:){2147483647}`, `(?:){2147483647,}`, `(?:(?:(?:){100000}){100000}){100000}`}) {
+		arena: virtual.Arena
+		defer virtual.arena_destroy(&arena)
+		re, err := compile(pat, {ecma = true}, growing(&arena), context.allocator)
+		testing.expectf(t, err == "", "%q failed to compile: %s", pat, err)
+		scratch := scratch_of(context.allocator)
+		defer regex.scratch_destroy(&scratch)
+		found, serr := regex.search(&re, "abc", 0, nil, &scratch)
+		testing.expectf(t, serr == {} && found, "%q search failed: found=%v err=%v", pat, found, serr)
+	}
 }

@@ -133,7 +133,7 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		if chk == EXIT_RUNTIME || chk == EXIT_USAGE {
 			return report_stdout_error(stderr_w, osink.io_err) if chk == EXIT_USAGE else EXIT_RUNTIME
 		}
-		seen, scode := infer_one_desc(&file_o, o.files[0], stdin_override, runner, stderr_w, alloc, sc.description)
+		seen, scode := infer_one_desc(&file_o, o.files[0], stdin_override, runner, stderr_w, alloc, sc.description, loaded_src = src)
 		defer if !fast_exit { engine.destroy_schema_description(&seen) }
 		if scode != EXIT_OK { return scode }
 		cmp, cerr := schema.compare(sc.description, &seen, {format_assert = o.format_assert}, alloc)

@@ -211,7 +211,7 @@ jq_run :: proc(
 	}
 
 	merged_budget := merge_budget(opts.read.budget, opts.budget)
-	eff_src, _, owned_src, derr := engine.maybe_decompress(src, spec, {max_output = merged_budget.memory}, allocator)
+	eff_src, _, owned_src, derr := engine.maybe_decompress(src, spec, {max_output = engine.decompress_limit(merged_budget)}, allocator)
 	if derr != .None {
 		res.err, res.read_err = decompress_query_err(derr)
 		return res
@@ -306,7 +306,7 @@ jsonpath_eval :: proc(
 	}
 
 	merged_budget := merge_budget(opts.read.budget, opts.budget)
-	eff_src, _, owned_src, derr := engine.maybe_decompress(src, spec, {max_output = merged_budget.memory}, allocator)
+	eff_src, _, owned_src, derr := engine.maybe_decompress(src, spec, {max_output = engine.decompress_limit(merged_budget)}, allocator)
 	if derr != .None {
 		res.err, res.read_err = decompress_query_err(derr)
 		return res
@@ -372,7 +372,7 @@ sql_eval :: proc(
 	plan := sql.plan_for_framing(prog, is_framed)
 
 	merged_budget := merge_budget(opts.read.budget, opts.budget)
-	eff_src, _, owned_src, derr := engine.maybe_decompress(src, spec, {max_output = merged_budget.memory}, allocator)
+	eff_src, _, owned_src, derr := engine.maybe_decompress(src, spec, {max_output = engine.decompress_limit(merged_budget)}, allocator)
 	if derr != .None {
 		res.err, res.read_err = decompress_query_err(derr)
 		return res

@@ -427,9 +427,12 @@ parameter_reference :: proc "contextless" (d: ^Dtd, rw: ^Walk(hook.No_Hooks, fal
 	if nest >= MAX_NEST {
 		return q, {q, TOO_DEEP, .None}
 	}
-	d.entities[i].flags += {.Measuring}
 	e := d.entities[i]
 	text := entity_text(&d.view, d.src, &e)
+	if !budget(d, max(u64(len(text)), 1)) {
+		return q, {q, EXPANSION, .None}
+	}
+	d.entities[i].flags += {.Measuring}
 	f: Dtd_Fault
 	if .Stored in e.flags {
 		// The DTD's bytes grow while the text is read, so it is read from a copy.

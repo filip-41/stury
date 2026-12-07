@@ -148,6 +148,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	// Project config
 	{"config",          "",  "Load explicit project configuration file", .File, SC_ALL + {.Config, .Serve}, false},
 	{"no-config",       "",  "Disable project configuration discovery", .None, SC_ALL + {.Config, .Serve}, false},
+	{"no-file-refs",    "",  "Disable SQL quoted file URI table loads", .None, {.Root}, false},
 	// Walking
 	{"glob",            "g", "Filter walked directory files by glob", .Any, SC_WALK, true},
 	{"files-from",      "",  "Read input file paths from file", .File, SC_WALK, false},

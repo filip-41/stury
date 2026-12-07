@@ -28,10 +28,13 @@ jobs:
         with:
           need-sanitizers: "true"
       - name: Run libFuzzer + ASan targets
+        env:
+          FUZZ_TARGETS: ${{ inputs.targets || 'parse,edit,query_schema' }}
+          FUZZ_SECONDS: ${{ inputs.seconds_per_target || '60' }}
         run: |
           python3 tools/run_fuzz.py \
-            --targets "${{ inputs.targets || 'parse,edit,query_schema' }}" \
-            --seconds "${{ inputs.seconds_per_target || '60' }}" \
+            --targets "$FUZZ_TARGETS" \
+            --seconds "$FUZZ_SECONDS" \
             --artifacts-dir build/fuzz/artifacts
       - name: Upload crash artifacts on failure
         if: failure()

@@ -52,7 +52,7 @@ check_schema_plan :: proc(
 	if spec == nil {
 		return {valid = false, err = {kind = .Bad_Option, keyword = "spec"}}
 	}
-	eff, _, owned, derr := engine.maybe_decompress(src, spec, {max_output = opts.budget.memory}, allocator)
+	eff, _, owned, derr := engine.maybe_decompress(src, spec, {max_output = engine.decompress_limit(opts.budget)}, allocator)
 	if derr != .None {
 		switch derr {
 		case .None:

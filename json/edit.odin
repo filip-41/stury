@@ -105,6 +105,9 @@ json_spell_value :: proc(
 ) -> edit.Error {
 	if n, ok := edit.get_node(ov, h); ok {
 		if n.state == .Replaced && n.val.kind == .Raw {
+			if verr := validate(transmute([]u8)n.val.text, spec, {}, ov.allocator); verr != nil {
+				return edit.convert_tape_error(verr)
+			}
 			append(out, n.val.text) or_return
 			return nil
 		}

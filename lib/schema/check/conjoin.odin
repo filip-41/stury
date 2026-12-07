@@ -63,10 +63,23 @@ inline_patterns :: proc(b: ^Builder, d: ^rules.Description, arena, tables: runti
 		}
 		collides := false
 		for m in o.members {
-			if m.only_required { continue }
 			if found, err := regex.search(re, m.name, 0, nil, &scratch); err.kind != .None || found {
 				collides = true
 				break
+			}
+		}
+		if !collides {
+			outer_dep: for dep in o.dependents {
+				if found, err := regex.search(re, dep.name, 0, nil, &scratch); err.kind != .None || found {
+					collides = true
+					break
+				}
+				for req in dep.required {
+					if found, err := regex.search(re, req, 0, nil, &scratch); err.kind != .None || found {
+						collides = true
+						break outer_dep
+					}
+				}
 			}
 		}
 		if !collides && !put_checked(b, &b.inline, i32(idx), Inline_Pattern{expression = clone_str(b, arena, p.expression), node = p.node, regex = re}) { return }

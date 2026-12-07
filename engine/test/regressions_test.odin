@@ -3027,3 +3027,45 @@ regression_review_nil_plan_and_iterative_explain_embeds :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(out, "embed [transform lvl_15]"))
 	}
 }
+
+@(test)
+dsv_projection_direct_repeated_wide_column_does_not_overflow :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "a,b\n")
+	wide := strings.repeat("x", 5000)
+	defer delete(wide)
+	for _ in 0 ..< 25 {
+		strings.write_string(&sb, wide)
+		strings.write_string(&sb, ",y\n")
+	}
+	csv_bytes := transmute([]u8)strings.to_string(sb)
+
+	prog, perrs := jq.compile(`[.a, .a, .a, .a]`)
+	testing.expect_value(t, len(perrs), 0)
+	defer jq.destroy_program(prog)
+	plan := jq.analyze(prog)
+	defer jq.destroy_plan(&plan)
+
+	dec := engine.decide(&plan.contract, dsv.Spec.Csv, .Lines, {input_bytes = len(csv_bytes)})
+	testing.expect_value(t, dec.kind, engine.Route_Kind.Projection_Direct)
+
+	out_buf := make([dynamic]u8)
+	defer delete(out_buf)
+	append_emit :: proc(ctx: rawptr, b: []u8) -> bool {
+		dst := (^[dynamic]u8)(ctx)
+		append(dst, ..b)
+		return true
+	}
+	res := engine.execute(&plan.contract, &dec, csv_bytes, {
+		direct_out       = .Csv,
+		direct_append_nl = true,
+		coalesce_emit    = true,
+		emit             = {fn = append_emit, data = &out_buf},
+	})
+	testing.expect_value(t, res.err, engine.Exec_Error.None)
+	testing.expect_value(t, res.emitted, u64(25))
+	expected_row_len := 4 * 5000 + 3 + 1
+	testing.expect_value(t, len(out_buf), 25 * expected_row_len)
+}

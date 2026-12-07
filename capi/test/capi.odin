@@ -1416,3 +1416,59 @@ capi_all_formats_sheet_and_edge_regressions :: proc(t: ^testing.T) {
 		testing.expect_value(t, stale_n, c.size_t(0))
 	}
 }
+
+@(test)
+capi_overlay_set_raw_rejects_sibling_injection_and_dag_output_respects_budget :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	a := capi.stury_arena_new()
+	testing.expect(t, a != nil)
+	defer capi.stury_arena_free(a)
+
+	// 1. JSON sibling-key and array-element injection via `stury_overlay_set_raw` must be refused.
+	{
+		sp, sn := c_slice(`{"a":0}`)
+		doc: ^tape.Document
+		testing.expect_value(t, capi.stury_build(a, sp, sn, capi.STURY_FORMAT_JSON, nil, &doc).code, capi.Err_Code.Ok)
+		defer capi.stury_doc_free(doc)
+		ov: ^edit.Overlay
+		testing.expect_value(t, capi.stury_overlay_new(a, doc, &ov).code, capi.Err_Code.Ok)
+		defer capi.stury_overlay_free(ov)
+		pp, pn := c_slice("/a")
+		rp, rn := c_slice(`1,"admin":{}`)
+		testing.expect_value(t, capi.stury_overlay_set_raw(a, ov, pp, pn, rp, rn).code, capi.Err_Code.Ok)
+		out_p: [^]u8
+		out_n: c.size_t
+		err := capi.stury_overlay_commit(a, ov, capi.FORMAT_UNKNOWN, false, &out_p, &out_n, nil)
+		testing.expectf(t, err.code != .Ok, "JSON sibling injection via set_raw must fail, got %v", err.code)
+	}
+
+	// 2. TOML sibling-key injection via `stury_overlay_set_raw` must be refused.
+	{
+		sp, sn := c_slice("a = 0\n")
+		doc: ^tape.Document
+		testing.expect_value(t, capi.stury_build(a, sp, sn, u32(engine.Format_Id.Toml_1_1), nil, &doc).code, capi.Err_Code.Ok)
+		defer capi.stury_doc_free(doc)
+		ov: ^edit.Overlay
+		testing.expect_value(t, capi.stury_overlay_new(a, doc, &ov).code, capi.Err_Code.Ok)
+		defer capi.stury_overlay_free(ov)
+		pp, pn := c_slice("/a")
+		rp, rn := c_slice("1\nadmin = true")
+		testing.expect_value(t, capi.stury_overlay_set_raw(a, ov, pp, pn, rp, rn).code, capi.Err_Code.Ok)
+		out_p: [^]u8
+		out_n: c.size_t
+		err := capi.stury_overlay_commit(a, ov, capi.FORMAT_UNKNOWN, false, &out_p, &out_n, nil)
+		testing.expectf(t, err.code != .Ok, "TOML sibling injection via set_raw must fail, got %v", err.code)
+	}
+
+	// 3. Shared-DAG jq output expansion must trip `budget.memory` instead of OOMing.
+	{
+		fp, fn := c_slice(`[0] | reduce range(24) as $_ (.; [., .])`)
+		jqp: ^stury.Jq_Program
+		testing.expect_value(t, capi.stury_jq_compile(a, fp, fn, &jqp).code, capi.Err_Code.Ok)
+		defer capi.stury_jq_free(jqp)
+		ip, in_ := c_slice("0")
+		b := capi.Budget{depth = 64, memory = 65536, steps = 1000}
+		err := capi.stury_jq_eval(a, jqp, ip, in_, capi.STURY_FORMAT_JSON, &b, nil, nil)
+		testing.expect_value(t, err.code, capi.Err_Code.Budget)
+	}
+}

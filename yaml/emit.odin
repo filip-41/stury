@@ -1,5 +1,6 @@
 package yaml
 
+import "base:intrinsics"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -230,6 +231,8 @@ emit_raw_slow :: #force_no_inline proc(p: ^Parser, tok_in: tape.Token) -> bool #
 	if t.role == .Tag || t.role == .Alias {
 		if t.role == .Tag {
 			p.tag = Prop{t.lo, t.n}
+		} else if !p.replaying {
+			p.last_end = t.lo + u64(t.n)
 		}
 		return call_sink(p, t)
 	}
@@ -290,6 +293,7 @@ emit_raw_slow :: #force_no_inline proc(p: ^Parser, tok_in: tape.Token) -> bool #
 		}
 	case .Null, .False, .True, .Number, .Bytes, .String, .Plain:
 		p.saw_node = true
+		p.tag.n = 0
 		if t.role == .Key && p.merge_keys && !p.holding {
 			if _, ok := key_enter(&p.keys, t, p.src); !ok {
 				return oom_fault(p, t.lo)
@@ -329,7 +333,10 @@ call_sink :: #force_inline proc(p: ^Parser, t: tape.Token) -> bool {
 }
 
 @(private)
-flush_stage :: proc(p: ^Parser, key: int, role := tape.Role.Value) -> bool {
+flush_stage :: #force_inline proc(p: ^Parser, key: int, role := tape.Role.Value) -> bool {
+	if intrinsics.expect(p.stage_alias, false) {
+		return flush_stage_alias(p, key, role)
+	}
 	p.staging = false
 	patched := key < 0 && role == .Value
 	for t, i in p.stage {
@@ -339,6 +346,32 @@ flush_stage :: proc(p: ^Parser, key: int, role := tape.Role.Value) -> bool {
 			patched = true
 		}
 		emit_now(p, x) or_return
+	}
+	clear(&p.stage)
+	return true
+}
+
+@(private = "file", cold)
+flush_stage_alias :: #force_no_inline proc(p: ^Parser, key: int, role: tape.Role) -> bool {
+	p.staging = false
+	p.stage_alias = false
+	patched := key < 0 && role == .Value
+	was_replaying := p.replaying
+	defer {
+		p.replaying = was_replaying
+		sync_emit_slow(p)
+	}
+	for t, i in p.stage {
+		x := t
+		if !patched && i >= max(key, 0) && x.role <= .Key {
+			x.role = .Key if key >= 0 else role
+			patched = true
+		}
+		emit_now(p, x) or_return
+		if x.role == .Alias {
+			p.replaying = true
+			p.emit_slow = true
+		}
 	}
 	clear(&p.stage)
 	return true

@@ -1114,4 +1114,16 @@ oom_guards_in_run_regex_format_and_parse_text :: proc(t: ^testing.T) {
 			testing.expectf(t, out == c[2], "%s on %s: got %s, want %s", c[0], c[1], out, c[2])
 		}
 	}
+
+	// 5. `_pointer_index` on non-string `.Node` values (containers and numbers) returns null without OOB read.
+	{
+		for inp in ([3]string{`[[],[],[],[]]`, `{"a":1}`, `123`}) {
+			out, end, _ := eval_expr(t, `_pointer_index`, inp)
+			testing.expect_value(t, end, jq.Run_End.Done)
+			testing.expect_value(t, out, `null`)
+		}
+		out_ok, end_ok, _ := eval_expr(t, `_pointer_index`, `"42"`)
+		testing.expect_value(t, end_ok, jq.Run_End.Done)
+		testing.expect_value(t, out_ok, `42`)
+	}
 }

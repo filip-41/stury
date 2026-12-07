@@ -283,6 +283,9 @@ emit_repeat :: proc(c: ^Compiler, n: ^Node) {
 			if c.err != "" {
 				return
 			}
+			if i == 0 && len(c.insts) == at.insts {
+				break
+			}
 			if i == 0 && n.min > 1 && c.ecma && i64(len(c.insts) - at.insts) * i64(n.min) > ECMA_WRITTEN_OUT {
 				spill_to_counter_loop(c, at, n, n.min, n.min, true, -1)
 				break
@@ -351,6 +354,9 @@ emit_counted :: proc(c: ^Compiler, n: ^Node) {
 		}
 		if c.err != "" {
 			return
+		}
+		if i == 0 && len(c.insts) == start {
+			break
 		}
 	}
 	if c.err != "" || gate_failed(context.allocator) {

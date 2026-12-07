@@ -183,6 +183,12 @@ ensure_room :: #force_inline proc(h: ^Heap, out: ^[dynamic]u8, need: int) -> Sta
 @(private = "file", cold)
 grow_out :: #force_no_inline proc(h: ^Heap, out: ^[dynamic]u8, need: int) -> Status {
 	want := max(len(out) + need, max(2 * cap(out), 64))
+	if h.limit > 0 && u64(want) > h.limit {
+		want = len(out) + need
+		if u64(want) > h.limit {
+			return fail_memory(h)
+		}
+	}
 	if reserve(out, want) != nil {
 		return fail_memory(h)
 	}

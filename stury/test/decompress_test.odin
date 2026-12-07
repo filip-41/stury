@@ -296,4 +296,12 @@ stury_decompress_negative_and_unmarshal_safety :: proc(t: ^testing.T) {
 			testing.expect_value(t, string(nm), "")
 		}
 	}
+
+	// 7. `budget.expansion` enforces transparent decompression size limits even when `budget.memory == 0`.
+	big_json := strings.concatenate({`{"pad":"`, strings.repeat("a", 4096, context.temp_allocator), `"}`}, context.temp_allocator)
+	big_gz := make_gzip(transmute([]u8)big_json)
+	defer delete(big_gz)
+	exp_err := stury.validate(big_gz, json.Spec.Json, {budget = {expansion = 512}})
+	exp_ex, is_exp_ex := exp_err.(tape.Exceeded)
+	testing.expectf(t, is_exp_ex && exp_ex.kind == .Memory, "expected Exceeded on budget.expansion, got %v", exp_err)
 }

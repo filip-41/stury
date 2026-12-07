@@ -1369,3 +1369,21 @@ audit_nil_allocator_oom_and_atomic_write_to :: proc(t: ^testing.T) {
 		testing.expectf(t, len(bytes.buffer_to_bytes(&buf)) == 0, "%v write_to on error must write 0 bytes, wrote %d", sp, len(bytes.buffer_to_bytes(&buf)))
 	}
 }
+
+@(test)
+ods_annotation_comments_not_mixed_into_cell_values :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	mt := `application/vnd.oasis.opendocument.spreadsheet`
+	content := `<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:spreadsheet><table:table table:name="S"><table:table-row><table:table-cell office:value-type="string"><text:p>msg</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>empty_noted</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell office:value-type="string"><office:annotation><text:p>Secret note</text:p></office:annotation><text:p>Public</text:p></table:table-cell><table:table-cell><office:annotation><text:p>Only a note</text:p></office:annotation></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>`
+	ods_zip := build_raw_zip({
+		{name = "mimetype", data = transmute([]u8)mt},
+		{name = "content.xml", data = transmute([]u8)content, deflate_entry = true},
+	})
+	defer delete(ods_zip)
+	doc, err := sheet.build(ods_zip, .Ods)
+	testing.expectf(t, err == nil, "ods build failed: %v", err)
+	defer tape.destroy(&doc)
+	got := doc_to_json(t, &doc)
+	defer delete(got)
+	testing.expect_value(t, got, `[{"msg":"Public","empty_noted":null}]`)
+}

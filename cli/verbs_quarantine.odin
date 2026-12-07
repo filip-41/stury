@@ -19,13 +19,17 @@ Quarantine_Writer :: struct {
 	close_file:   bool,
 	active:       bool,
 	write_failed: bool,
+	redact:       bool,
 	path:         string,
 	alloc:        runtime.Allocator,
 }
 
-quarantine_open :: proc(qw: ^Quarantine_Writer, path: string, stderr_w: io.Writer, alloc: runtime.Allocator) -> bool {
+@(private = "file")
+REDACTED_RECORD_FALLBACK :: "[REDACTED: unable to redact record]"
+
+quarantine_open :: proc(qw: ^Quarantine_Writer, path: string, stderr_w: io.Writer, alloc: runtime.Allocator, redact := false) -> bool {
 	if path == "/dev/stdout" || path == "/dev/stderr" {
-		qw^ = {file = os.stdout if path == "/dev/stdout" else os.stderr, active = true, path = path, alloc = alloc}
+		qw^ = {file = os.stdout if path == "/dev/stdout" else os.stderr, active = true, redact = redact, path = path, alloc = alloc}
 		return true
 	}
 	f, err := os.open(path, {.Write, .Create}, {.Read_User, .Write_User, .Read_Group, .Read_Other})
@@ -41,7 +45,7 @@ quarantine_open :: proc(qw: ^Quarantine_Writer, path: string, stderr_w: io.Write
 		qw^ = {}
 		return false
 	}
-	qw^ = {file = f, close_file = true, active = true, path = path, alloc = alloc}
+	qw^ = {file = f, close_file = true, active = true, redact = redact, path = path, alloc = alloc}
 	return true
 }
 
@@ -221,7 +225,8 @@ quarantine_write_bad :: proc(
 	defer if at_owned { delete(at_str, alloc) }
 
 	tt: engine.Write_Token_Tape
-	if !quarantine_begin_entry(&tt, rec_no, at_str, text, alloc) {
+	emit_raw := transmute([]u8)string(REDACTED_RECORD_FALLBACK) if qw.redact else text
+	if !quarantine_begin_entry(&tt, rec_no, at_str, emit_raw, alloc) {
 		engine.token_tape_drop(&tt)
 		qw.write_failed = true
 		return false
@@ -336,15 +341,15 @@ pointer_matches_redact :: proc(pointer: string, patterns: []string) -> bool {
 }
 
 @(private = "file")
-redact_record_bytes :: proc(src: []u8, sp: engine.Spec, ro: tape.Options, redact_paths: []string, alloc: runtime.Allocator) -> (out: []u8, owned: bool) {
-	if len(redact_paths) == 0 { return src, false }
+redact_record_bytes :: proc(src: []u8, sp: engine.Spec, ro: tape.Options, redact_paths: []string, alloc: runtime.Allocator) -> (out: []u8, owned: bool, ok: bool) {
+	if len(redact_paths) == 0 { return src, false, true }
 	doc, berr := engine.build(src, sp, ro, alloc)
-	if berr != nil { return src, false }
+	if berr != nil { return nil, false, false }
 	defer tape.destroy_document(&doc)
-	if len(doc.nodes) == 0 { return src, false }
+	if len(doc.nodes) == 0 { return nil, false, false }
 
 	tt: engine.Write_Token_Tape
-	if engine.token_tape_start(&tt, false, 0, alloc) != nil { return src, false }
+	if engine.token_tape_start(&tt, false, 0, alloc) != nil { return nil, false, false }
 	defer engine.token_tape_drop(&tt)
 
 	Redact_Frame :: struct {
@@ -391,13 +396,13 @@ redact_record_bytes :: proc(src: []u8, sp: engine.Spec, ro: tape.Options, redact
 	}
 
 	if !emit_node(&doc, r, tape.ROOT, 0, &ptr_sb, redact_paths, &tt, &stack, alloc) {
-		return src, false
+		return nil, false, false
 	}
 	for len(stack) > 0 {
 		f := &stack[len(stack) - 1]
 		ck, cv, p := tape.next_child(r, &f.it, .All)
 		if p != .Found {
-			if engine.token_tape_take(&tt, .Close, "") != nil { return src, false }
+			if engine.token_tape_take(&tt, .Close, "") != nil { return nil, false, false }
 			restore := f.ptr_len
 			tape.destroy_children(&f.it)
 			pop(&stack)
@@ -412,24 +417,24 @@ redact_record_bytes :: proc(src: []u8, sp: engine.Spec, ro: tape.Options, redact
 			} else if f.it.keys_n != 0 {
 				tok = tape.cell_key(r, f.it)
 			} else {
-				return src, false
+				return nil, false, false
 			}
 			stack_k: [128]u8
 			ks, kowned, kst := tape.decode_text(&doc, tok, stack_k[:], alloc)
 			defer if kowned != nil { delete(kowned, alloc) }
 			if kst != .Ok || engine.token_tape_take(&tt, .Key, ks) != nil || !append_pointer_seg(&ptr_sb, ks) {
-				return src, false
+				return nil, false, false
 			}
 		} else {
 			fmt.sbprintf(&ptr_sb, "/%d", f.idx)
 		}
 		f.idx += 1
 		if !emit_node(&doc, r, cv, saved_len, &ptr_sb, redact_paths, &tt, &stack, alloc) {
-			return src, false
+			return nil, false, false
 		}
 	}
 	rdoc, derr := engine.token_tape_document(&tt)
-	if derr != nil { return src, false }
+	if derr != nil { return nil, false, false }
 	e, ok_e := engine.entry_of_spec(sp)
 	out_sp := sp if (ok_e && !e.binary && !e.tabular) else engine.spec_of_id(.Json)
 	txt, _, werr := engine.write(&rdoc, out_sp, {}, alloc)
@@ -439,9 +444,9 @@ redact_record_bytes :: proc(src: []u8, sp: engine.Spec, ro: tape.Options, redact
 	}
 	if werr != nil {
 		delete(txt, alloc)
-		return src, false
+		return nil, false, false
 	}
-	return txt, true
+	return txt, true, true
 }
 
 quarantine_write_invalid :: proc(
@@ -477,8 +482,11 @@ quarantine_write_invalid :: proc(
 	}
 	defer free_problem_entries(me, owned_ptrs, alloc)
 
-	rec_text, rec_owned := redact_record_bytes(src, sp, ro, redact_paths, alloc)
+	rec_text, rec_owned, rec_ok := redact_record_bytes(src, sp, ro, redact_paths, alloc)
 	defer if rec_owned { delete(rec_text, alloc) }
+	if !rec_ok {
+		rec_text = transmute([]u8)string(REDACTED_RECORD_FALLBACK)
+	}
 
 	tt: engine.Write_Token_Tape
 	if !quarantine_begin_entry(&tt, rec_no, at_str, rec_text, alloc) {

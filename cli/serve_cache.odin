@@ -189,7 +189,7 @@ serve_cache_push_head :: proc(c: ^Serve_Cache, e: ^Serve_Cache_Entry) {
 }
 
 @(private)
-serve_cache_entry_destroy :: proc(e: ^Serve_Cache_Entry) {
+serve_cache_entry_destroy_fields :: proc(e: ^Serve_Cache_Entry) {
 	if e == nil {
 		return
 	}
@@ -212,6 +212,15 @@ serve_cache_entry_destroy :: proc(e: ^Serve_Cache_Entry) {
 	if len(e.source) > 0 {
 		delete(e.source, a)
 	}
+}
+
+@(private)
+serve_cache_entry_destroy :: proc(e: ^Serve_Cache_Entry) {
+	if e == nil {
+		return
+	}
+	a := e.allocator
+	serve_cache_entry_destroy_fields(e)
 	free(e, a)
 }
 

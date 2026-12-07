@@ -352,3 +352,30 @@ review_token_writer_put_roundtrip :: proc(t: ^testing.T) {
 	expect_nil(t, aerr)
 	testing.expect(t, testkit.values_agree(t, &doc, yaml.ROOT, &again, yaml.ROOT, {}, "yaml.put roundtrip"))
 }
+
+@(test)
+audit_staged_alias_does_not_leak_tag_onto_sibling :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// 1. Flow sequence with tagged alias followed by a non-numeric string must parse cleanly.
+	doc1, err1 := yaml.build(transmute([]u8)string("- &x !!int \"42\"\n- [*x, \"hello\"]\n"))
+	defer yaml.destroy(&doc1)
+	expect_nil(t, err1)
+
+	// 2. Flow sequence with tagged alias followed by quoted "100" must preserve "100" as String, not Number.
+	doc2, err2 := yaml.build(transmute([]u8)string("- &x !!int \"42\"\n- [*x, \"100\"]\n"))
+	defer yaml.destroy(&doc2)
+	expect_nil(t, err2)
+	r := tape.Reader{doc = &doc2}
+	row1, p1 := yaml.element(r, yaml.ROOT, 1)
+	testing.expect_value(t, p1, yaml.Presence.Found)
+	item1, p2 := yaml.element(r, row1, 1)
+	testing.expect_value(t, p2, yaml.Presence.Found)
+	testing.expect_value(t, doc2.nodes[item1].kind, tape.Kind.String)
+
+	// 3. Staged block mapping value with tagged alias must not leak tag onto following key.
+	doc3, err3 := yaml.build(transmute([]u8)string("a: &x !!int \"42\"\nb:\n  *x\nc: \"hello\"\n"))
+	defer yaml.destroy(&doc3)
+	expect_nil(t, err3)
+}

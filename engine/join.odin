@@ -262,9 +262,17 @@ execute_with_sources :: proc(
 		r_opts.serial_eval_ctx = r_opts.serial_eval_ctx || !thread_safe_user || (opts.exec.pred_ctx != nil && !opts.exec.eval_ctx_thread_safe)
 
 		if has_workers {
-			eff.workers = {init = join_worker_init, fini = join_worker_fini}
+			eff.workers = {
+				init        = join_worker_init,
+				fini        = join_worker_fini,
+				merge       = join_worker_merge if opts.exec.workers.merge != nil else nil,
+				on_fallback = join_worker_on_fallback if opts.exec.workers.on_fallback != nil else nil,
+			}
 		} else {
 			eff.eval_ctx_thread_safe = thread_safe_user
+			if opts.exec.workers.on_fallback != nil && (opts.aux_eval != nil) {
+				eff.workers.on_fallback = join_worker_on_fallback
+			}
 		}
 		if opts.aux_eval != nil || (has_workers && opts.exec.eval != nil) {
 			eff.eval, eff.eval_ctx = join_eval_bridge, &adapter.eval_slot
@@ -388,9 +396,32 @@ join_worker_fini :: proc(_: rawptr, worker_idx: int, worker_ctx: rawptr) {
 }
 
 @(private = "file")
+join_worker_merge :: proc(_: rawptr, worker_idx: int, worker_ctx: rawptr) -> Exec_Error {
+	ws := (^Join_Worker_Ctx)(worker_ctx)
+	if ws == nil || ws.slot == nil || ws.slot.adapter == nil {
+		return .No_Memory
+	}
+	if merge := ws.slot.adapter.user_workers.merge; merge != nil {
+		return merge(ws.slot.parent_ctx, worker_idx, ws.hdr.user_ctx)
+	}
+	return .None
+}
+
+@(private = "file")
+join_worker_on_fallback :: proc(parent_ctx: rawptr, discard_file_idx: int, discard_from_lo: u64) {
+	slot := (^Bridge_Slot)(parent_ctx)
+	if slot == nil || slot.adapter == nil {
+		return
+	}
+	if on_fb := slot.adapter.user_workers.on_fallback; on_fb != nil {
+		on_fb(slot.parent_ctx, discard_file_idx, discard_from_lo)
+	}
+}
+
+@(private = "file")
 join_bridge_run :: proc(ctx: rawptr, doc: ^tape.Document, meta: Record_Meta, emit: Emitter, use_each: bool) -> Exec_Error {
 	if ctx == nil {
-		return .Unsupported
+		return .No_Memory
 	}
 	h := (^Bridge_Header)(ctx)
 	uctx := slot_effective_user_ctx(h)

@@ -43,7 +43,7 @@ HELP_MAIN :: "stury - JSON, JSONC, JSON5, TOML, XML, CSV/TSV, CBOR, YAML, HTML, 
         stury check|fmt|edit|diff|schema|config|serve|completions [options] ...
 Options: -n -R -s -c -r -j --raw-output0 -a -S -C -M -b --unbuffered --tab --indent N -e -f -L dir
          --arg k v --argjson k v --rawfile k f --slurpfile k f --with k=[fmt:]f
-         --args --jsonargs --jsonpath --sql --seq --stream --stream-errors --follow --each --no-filename
+         --args --jsonargs --jsonpath --sql --no-file-refs --seq --stream --stream-errors --follow --each --no-filename
          -g/--glob pat --files-from f --no-ignore --config file --no-config
          --from fmt --to fmt --xml-arrays auto|always|schema --unread-entities
          --yaml-schema core|json|failsafe|1.1 --merge-keys
