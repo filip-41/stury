@@ -87,8 +87,9 @@ button:disabled { opacity: 0.45; cursor: default; }
   border-bottom: 1px solid var(--line);
   background: var(--pane);
 }
-.top h1 { margin: 0; font-size: 17px; font-weight: 650; letter-spacing: -0.01em; }
-.top h1 a { color: var(--text); }
+.top h1 { margin: 0; font-size: 17px; font-weight: 650; letter-spacing: -0.01em; line-height: 0; }
+.top h1 a { color: var(--text); display: inline-flex; align-items: center; }
+.top .brand { display: block; height: 26px; width: auto; }
 
 .links { margin-left: auto; display: flex; gap: 16px; font-size: 13px; }
 .intro { margin: 0; padding: 10px 16px 0; color: var(--muted); font-size: 13px; }

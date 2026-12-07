@@ -1,4 +1,10 @@
-# stury
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="playground/header.png">
+    <source media="(prefers-color-scheme: light)" srcset="playground/header-light.png">
+    <img alt="stury" src="playground/header-light.png" height="60">
+  </picture>
+</h1>
 
 [![CI](https://github.com/filip-41/stury/actions/workflows/ci.yml/badge.svg)](https://github.com/filip-41/stury/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/filip-41/stury)](https://github.com/filip-41/stury/releases)

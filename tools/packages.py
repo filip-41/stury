@@ -140,6 +140,11 @@ def description(readme, version):
     raw = f"https://raw.githubusercontent.com/{REPOSITORY}/v{version}/"
     blob = f"https://github.com/{REPOSITORY}/blob/v{version}/"
     text = re.sub(r"(!\[[^\]]*\]\()(?!https?:)([^)\s]+)\)", lambda m: f"{m.group(1)}{raw}{m.group(2)})", readme)
+    text = re.sub(
+        r'(\b(?:src|srcset)=")(?!https?:|data:)([^"\s]+)"',
+        lambda m: f'{m.group(1)}{raw}{m.group(2)}"',
+        text,
+    )
     return re.sub(
         r"(?<!!)(\[[^\]]*\]\()(?!https?:|#|mailto:)([^)\s]+)\)",
         lambda m: f"{m.group(1)}{blob}{m.group(2)})",

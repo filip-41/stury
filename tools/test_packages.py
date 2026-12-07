@@ -37,6 +37,7 @@ def make_elf(glibc_versions: tuple[str, ...] = ("2.17", "2.34", "2.35")) -> byte
 def make_release_files(binary_name: str, binary_bytes: bytes, version: str) -> dict[str, bytes]:
     readme = (
         "# stury\n\n"
+        '<picture><source srcset="playground/header.png"><img src="playground/header-light.png"></picture>\n'
         "![logo](docs/logo.png)\n"
         "See [CLI reference](docs/cli.md#flags) and [upstream](https://example.com) or [anchor](#top).\n"
     ).encode("utf-8")
@@ -149,6 +150,14 @@ class PackagesTest(unittest.TestCase):
                     meta = zf.read("stury-0.3.0.dist-info/METADATA").decode("utf-8")
                     self.assertIn("Version: 0.3.0", meta)
                     self.assertIn(f"Summary: {packages.SUMMARY}", meta)
+                    self.assertIn(
+                        f'srcset="https://raw.githubusercontent.com/{packages.REPOSITORY}/v0.3.0/playground/header.png"',
+                        meta,
+                    )
+                    self.assertIn(
+                        f'src="https://raw.githubusercontent.com/{packages.REPOSITORY}/v0.3.0/playground/header-light.png"',
+                        meta,
+                    )
                     self.assertIn(
                         f"https://raw.githubusercontent.com/{packages.REPOSITORY}/v0.3.0/docs/logo.png",
                         meta,

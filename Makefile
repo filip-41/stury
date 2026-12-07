@@ -144,12 +144,19 @@ playground-page:
 	@test -f build/stury.wasm || { echo "build/stury.wasm is missing: run make build-cli-wasi"; exit 1; }
 	@rm -rf build/playground
 	@mkdir -p build/playground/site/files
-	@cp build/stury.wasm playground/*.css playground/*.js build/playground/site/
+	@cp build/stury.wasm playground/*.css playground/*.js playground/*.png build/playground/site/
 	@cp -R docs/demo/files/. build/playground/site/files/
 	@find build/playground/site -name '.DS_Store' -delete
 	@sum=$$(python3 -c 'import hashlib, pathlib; root = pathlib.Path("build/playground/site"); h = hashlib.sha256(); [h.update(p.relative_to(root).as_posix().encode() + b"\0" + p.read_bytes() + b"\0") for p in sorted(root.rglob("*")) if p.is_file()]; print(h.hexdigest()[:12])') \
 		&& mv build/playground/site build/playground/$$sum \
-		&& sed -e "s|href=\"playground.css\"|href=\"$$sum/playground.css\"|" -e "s|src=\"playground.js\"|src=\"$$sum/playground.js\"|" playground/index.html > build/playground/index.html
+		&& sed \
+			-e "s|href=\"playground.css\"|href=\"$$sum/playground.css\"|" \
+			-e "s|src=\"playground.js\"|src=\"$$sum/playground.js\"|" \
+			-e "s|href=\"icon.png\"|href=\"$$sum/icon.png\"|" \
+			-e "s|href=\"icon-light.png\"|href=\"$$sum/icon-light.png\"|" \
+			-e "s|srcset=\"header.png\"|srcset=\"$$sum/header.png\"|" \
+			-e "s|src=\"header-light.png\"|src=\"$$sum/header-light.png\"|" \
+			playground/index.html > build/playground/index.html
 
 test-capi:
 	@python3 tools/test_capi.py
