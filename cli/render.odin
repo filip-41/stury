@@ -116,7 +116,7 @@ make_write_opts :: proc(o: ^Options, sp: engine.Spec, indent_val: i8) -> engine.
 		fr := engine.Write_Record_Framing.Seq if (o.seq || o.to_framing == .Seq) else (.Lines if o.to_framing == .Lines else .None)
 		return {indent = 0 if fr == .Lines else ind, tab = false if fr == .Lines else tab, sort_keys = o.sort_keys, ascii = o.ascii, framing = fr}
 	case .Toml:    return {indent = ind if (o.indent_set || o.tab) else 0, tab = tab, sort_keys = o.sort_keys, ascii = o.ascii}
-	case .Xml:     return {indent = ind, tab = tab, ascii = o.ascii}
+	case .Xml:     return {indent = ind, tab = tab, ascii = o.ascii, format = tape.Xml_Options{root = o.xml_root} if o.xml_root != "" else nil}
 	case .Dsv:     return {sort_keys = o.sort_keys, grow_header = o.grow_header, format = o.dsv_out if o.dsv_out_set else nil}
 	case .Cbor, .Msgpack: return {sort_keys = o.sort_keys}
 	case .Arrow, .Parquet: return {sort_keys = o.sort_keys}

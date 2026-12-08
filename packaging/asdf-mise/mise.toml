@@ -1,0 +1,5 @@
+# Example mise.toml configuration for installing stury from GitHub Releases.
+# Run `mise install` in a directory containing this file.
+
+[tools]
+"github:filip-41/stury" = "0.4.0"

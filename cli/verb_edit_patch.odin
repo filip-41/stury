@@ -172,7 +172,7 @@ run_edit_patch :: proc(
 	patch_sp := engine.spec_of_id(.Json)
 	if dsp, _, pok := detect_path_format(patch_path); pok { patch_sp = dsp }
 	pe, _ := engine.entry_of_spec(patch_sp)
-	pv, pv_ok := read_input_view(patch_path, stdin_override if patch_path == "-" else nil, stderr_w, alloc, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(pe))
+	pv, pv_ok := read_input_view(patch_path, stdin_override if patch_path == "-" else nil, stderr_w, alloc, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(pe), opts = o, spec_hint = patch_sp)
 	if !pv_ok { return EXIT_RUNTIME if pv.data_err else EXIT_USAGE }
 	defer if !fast_exit { input_view_release(&pv) }
 
@@ -224,7 +224,7 @@ run_edit_patch :: proc(
 		ro := read_opts_of(&file_o, sp, runner)
 		skip_rel := fast_exit && pidx == len(paths) - 1
 
-		v, rok := read_input_view_ci(ci_ptr, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e))
+		v, rok := read_input_view_ci(ci_ptr, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e), opts = &file_o, spec_hint = sp)
 		if !rok {
 			if v.data_err {
 				if ci_ptr != nil { _ = ci_report_add_target(ci_ptr, p, "<stdin>") }
@@ -345,7 +345,7 @@ run_edit_patch :: proc(
 		}
 
 		file_changed := false
-		out_code := commit_file_output(o, p, disp, src, edited, "would change", osink, stderr_w, alloc, &file_changed, ci_ptr, "edit.changed", "File would change under edit", e.binary)
+		out_code := commit_file_output(o, p, disp, src, edited, "would change", osink, stderr_w, alloc, &file_changed, ci_ptr, "edit.changed", "File would change under edit", e.binary, in_comp = v.compressed)
 		if file_changed { changed_count += 1 }
 		if out_code == EXIT_USAGE && osink.failed {
 			return report_stdout_error(stderr_w, osink.io_err)

@@ -323,7 +323,7 @@ edit_one_file :: proc(
 	disp := "<stdin>" if p == "-" else p
 	sp, fr := detect_file_spec(o, p, alloc)
 	e, _ := engine.entry_of_spec(sp)
-	v, rok := read_input_view_ci(ci_rep, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e))
+	v, rok := read_input_view_ci(ci_rep, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e), opts = o, spec_hint = sp)
 	if !rok { return EXIT_RUNTIME if v.data_err else EXIT_OK, !v.data_err, false, false }
 	defer if !skip_release { input_view_release(&v) }
 	src := v.data
@@ -518,7 +518,7 @@ edit_one_file :: proc(
 			}
 		}
 	}
-	out_code := commit_file_output(o, p, disp, src, edited, "would change", osink, stderr_w, alloc, changed, ci_rep, "edit.changed", "File would change under edit", e.binary)
+	out_code := commit_file_output(o, p, disp, src, edited, "would change", osink, stderr_w, alloc, changed, ci_rep, "edit.changed", "File would change under edit", e.binary, in_comp = v.compressed)
 	return out_code, false, false, out_code == EXIT_USAGE && osink.failed
 }
 

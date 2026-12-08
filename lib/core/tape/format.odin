@@ -106,7 +106,7 @@ options_refused :: #force_inline proc "contextless" (f: ^Format, opts: Options) 
 			return nil
 		}
 	case Xml_Options:
-		if f.options == .Xml && o.arrays <= max(Xml_Arrays) {
+		if f.options == .Xml && len(o.root) == 0 && o.arrays <= max(Xml_Arrays) {
 			return nil
 		}
 	case Yaml_Options:
@@ -138,12 +138,15 @@ Xml_Arrays :: enum u8 {
 	Schema, // child elements whose schema expects an array become arrays even when single
 }
 
-// The options of an XML text. They change what the reads give, so a document records none of them.
+// The options of an XML text. They change what reads or writes give, so a document records none of them.
 Xml_Options :: struct {
-	// An element's text that is `true`, `false` or a JSON number, with no reference or markup in it, reads as that
-	// value, where any other text is a string.
+	// Write-only: synthesize `<root>...</root>` wrapper around any value (valid XML NCName, not `#text`).
+	// Rejected on reads with `Bad_Option{"format"}`.
+	root:   string,
+	// Read-only: an element's text that is `true`, `false` or a JSON number, with no reference or markup in it,
+	// reads as that value, where any other text is a string.
 	infer:  bool,
-	// How child elements are represented as arrays. Zero value `.Auto` preserves default XML semantics.
+	// Read-only: how child elements are represented as arrays. Zero value `.Auto` preserves default XML semantics.
 	arrays: Xml_Arrays,
 }
 

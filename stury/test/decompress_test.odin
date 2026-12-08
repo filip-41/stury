@@ -257,16 +257,23 @@ stury_decompress_negative_and_unmarshal_safety :: proc(t: ^testing.T) {
 	_, _, owned_zt, derr_zt := engine.maybe_decompress(zs_trail, json.Spec.Json)
 	testing.expect(t, derr_zt == .Invalid && !owned_zt)
 
-	// 4. Unsupported compression magic (bzip2, xz) returns `.Unsupported` / `tape.Bad_Option`.
+	// 4. Truncated bzip2/xz streams now fail as `.Invalid` / `tape.Fault`, while unsupported compression magic (lzip)
+	// returns `.Unsupported` / `tape.Bad_Option`.
 	bz2 := [?]u8{'B', 'Z', 'h', '9', 0x31, 0x41, 0x59, 0x26}
 	xz := [?]u8{0xfd, '7', 'z', 'X', 'Z', 0x00, 0x00, 0x01}
-	for unsup in ([2][]u8{bz2[:], xz[:]}) {
-		_, _, owned_u, derr_u := engine.maybe_decompress(unsup, json.Spec.Json)
-		testing.expect(t, derr_u == .Unsupported && !owned_u)
-		verr := stury.validate(unsup, json.Spec.Json)
-		bo, is_bo := verr.(tape.Bad_Option)
-		testing.expectf(t, is_bo && bo.option == "compression", "expected Bad_Option{compression}, got %v", verr)
+	for trunc in ([2][]u8{bz2[:], xz[:]}) {
+		_, _, owned_tr, derr_tr := engine.maybe_decompress(trunc, json.Spec.Json)
+		testing.expect(t, derr_tr == .Invalid && !owned_tr)
+		verr := stury.validate(trunc, json.Spec.Json)
+		_, is_fault := verr.(tape.Fault)
+		testing.expectf(t, is_fault, "expected Fault on truncated bzip2/xz, got %v", verr)
 	}
+	lzip := [?]u8{'L', 'Z', 'I', 'P', 0x01, 0x0c}
+	_, _, owned_u, derr_u := engine.maybe_decompress(lzip[:], json.Spec.Json)
+	testing.expect(t, derr_u == .Unsupported && !owned_u)
+	verr_u := stury.validate(lzip[:], json.Spec.Json)
+	bo_u, is_bo_u := verr_u.(tape.Bad_Option)
+	testing.expectf(t, is_bo_u && bo_u.option == "compression", "expected Bad_Option{compression}, got %v", verr_u)
 
 	// 5. `stury.unmarshal` refuses `borrow_strings = true` on compressed input instead of returning dangling slices.
 	Rec :: struct {

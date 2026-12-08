@@ -179,7 +179,7 @@ infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, path: string, stdin_
 		src = ls
 	} else {
 		rok: bool
-		v, rok = read_input_view(path, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(se))
+		v, rok = read_input_view(path, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(se), opts = &file_o, spec_hint = sp)
 		if !rok { return EXIT_RUNTIME if v.data_err else EXIT_USAGE }
 		has_view = true
 		src = v.data

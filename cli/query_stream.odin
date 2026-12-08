@@ -24,7 +24,7 @@ open_query_byte_stream :: proc(p: string, stdin_override: Maybe([]u8), osink: ^O
 open_json_streamer :: proc(js: ^Json_Streamer, o: ^Options, p, disp: string, fr: engine.Framing, stdin_override: Maybe([]u8), osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator) -> (ok: bool, data_err: bool) {
 	bs, bok := open_query_byte_stream(p, stdin_override, osink, stderr_w, alloc)
 	if !bok { return false, false }
-	dok, comp_err := byte_stream_decompress_if_needed(&bs, disp, o.budget.memory, stderr_w, false, p)
+	dok, comp_err := byte_stream_decompress_if_needed(&bs, disp, o.budget.memory, stderr_w, false, p, opts = o)
 	if !dok {
 		byte_stream_close(&bs)
 		return false, comp_err
@@ -153,7 +153,7 @@ stream_stdin_dsv :: proc(
 		return true, false, pcode
 	}
 
-	if dok, comp_err := byte_stream_decompress_if_needed(&bs, "<stdin>", o.budget.memory, stderr_w, false, "-"); !dok {
+	if dok, comp_err := byte_stream_decompress_if_needed(&bs, "<stdin>", o.budget.memory, stderr_w, false, "-", opts = o, spec_hint = sp); !dok {
 		return true, false, EXIT_RUNTIME if comp_err else EXIT_USAGE
 	}
 	if berr := byte_stream_strip_leading_bom(&bs); berr != nil {
@@ -319,7 +319,7 @@ stream_stdin_delim :: proc(
 
 	// Strip a single leading UTF-8 BOM at byte 0 of the stream (for NDJSON, --seq, and JSON pipe).
 	// Any BOM appearing later in the stream is rejected as invalid JSON.
-	if dok, comp_err := byte_stream_decompress_if_needed(&bs, "<stdin>", o.budget.memory, stderr_w, false, "-"); !dok {
+	if dok, comp_err := byte_stream_decompress_if_needed(&bs, "<stdin>", o.budget.memory, stderr_w, false, "-", opts = o, spec_hint = sp); !dok {
 		return true, false, EXIT_RUNTIME if comp_err else EXIT_USAGE
 	}
 	if berr := byte_stream_strip_leading_bom(&bs); berr != nil {

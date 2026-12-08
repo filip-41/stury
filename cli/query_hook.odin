@@ -145,7 +145,7 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 		if hc.raw_lines {
 			bs, ok := open_query_byte_stream(p, hc.stdin_override, hc.osink, hc.stderr_w, hc.alloc)
 			if !ok { hc.has_open_err = true; continue }
-			dok, comp_err := byte_stream_decompress_if_needed(&bs, disp, hc.cur_o.budget.memory, hc.stderr_w, false, p)
+			dok, comp_err := byte_stream_decompress_if_needed(&bs, disp, hc.cur_o.budget.memory, hc.stderr_w, false, p, opts = &hc.cur_o)
 			if !dok {
 				byte_stream_close(&bs)
 				if comp_err {
@@ -199,7 +199,7 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 			bs, ok := byte_stream_open(p, nil, hc.stderr_w, hc.alloc)
 			if !ok { hc.has_open_err = true; continue }
 			bs.flush_before_read = hc.osink
-			dok, comp_err := byte_stream_decompress_if_needed(&bs, disp, hc.cur_o.budget.memory, hc.stderr_w, false, p)
+			dok, comp_err := byte_stream_decompress_if_needed(&bs, disp, hc.cur_o.budget.memory, hc.stderr_w, false, p, opts = &hc.cur_o, spec_hint = sp)
 			if !dok {
 				byte_stream_close(&bs)
 				if comp_err {
@@ -217,7 +217,7 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 			hc.file_path, hc.line_number, hc.cur_spec, hc.cur_framing, hc.cur_tabular = disp, 0, sp, fr, false
 			return true
 		}
-		v, ok := read_input_view(p, hc.stdin_override, hc.stderr_w, hc.alloc, max_memory = hc.cur_o.budget.memory, is_binary = entry_skips_magic_decomp(e))
+		v, ok := read_input_view(p, hc.stdin_override, hc.stderr_w, hc.alloc, max_memory = hc.cur_o.budget.memory, is_binary = entry_skips_magic_decomp(e), opts = &hc.cur_o, spec_hint = sp)
 		if !ok {
 			if v.data_err {
 				hc.has_data_err = true
@@ -269,7 +269,7 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 					continue
 				}
 				disp := "<stdin>" if p == "-" else p
-				v, rok := read_input_view(p, hc.stdin_override, hc.stderr_w, hc.alloc, max_memory = hc.o.budget.memory)
+				v, rok := read_input_view(p, hc.stdin_override, hc.stderr_w, hc.alloc, max_memory = hc.o.budget.memory, opts = hc.o)
 				if !rok {
 					if v.data_err {
 						hc.has_data_err = true

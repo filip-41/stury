@@ -1,0 +1,44 @@
+# Reference nFPM configuration template for stury Linux packages (.deb, .rpm, .apk).
+# `python3 tools/packages.py nfpm DIST OUT` renders architecture- and packager-specific
+# configs from release archives into OUT/.
+#
+# Schema: https://nfpm.goreleaser.com/configuration/
+
+name: "stury"
+arch: "@ARCH@"
+platform: "linux"
+version: "@VERSION@"
+release: "1"
+section: "utils"
+priority: "optional"
+maintainer: "Filip Szewczyk <filip-41@users.noreply.github.com>"
+description: "@DESCRIPTION@"
+vendor: "filip-41"
+homepage: "https://github.com/filip-41/stury"
+license: "MIT"
+
+contents:
+  - src: "@STAGE_DIR@/stury"
+    dst: "/usr/bin/stury"
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+  - src: "@STAGE_DIR@/docs/stury.1"
+    dst: "/usr/share/man/man1/stury.1"
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+  - src: "@STAGE_DIR@/LICENSE"
+    dst: "/usr/share/licenses/stury/LICENSE"
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+  - src: "@STAGE_DIR@/THIRD_PARTY_NOTICES"
+    dst: "/usr/share/licenses/stury/THIRD_PARTY_NOTICES"
+    file_info:
+      mode: 0644
+      owner: root
+      group: root

@@ -297,7 +297,7 @@ try_run_files_parallel :: proc(
 	for p, idx in paths {
 		sp, fr := detect_file_spec(o, p)
 		fe_p, _ := engine.entry_of_spec(sp)
-		v, rok := read_input_view(p, stdin_override, io.Writer{}, alloc, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(fe_p))
+		v, rok := read_input_view(p, stdin_override, io.Writer{}, alloc, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(fe_p), opts = o, spec_hint = sp)
 		if !rok { open_failed = true; break }
 		if e, ok_e := engine.entry_of_spec(sp); ok_e && e.id == .Json && len(v.data) > 0 {
 			if seen_non_empty_json && has_utf8_bom(v.data) {

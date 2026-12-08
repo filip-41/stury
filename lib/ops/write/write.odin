@@ -10,7 +10,7 @@ import "stury:lib/core/tape"
 
 Options :: struct {
 	header:      []string,          // delimited column order (nil = first row's keys); invalid with `grow_header` or duplicate names
-	format:      tape.Format_Options, // format-specific options (`Dsv_Options`, `Yaml_Options`, or `Sheet_Options`); foreign family is `Bad_Option{"format"}`
+	format:      tape.Format_Options, // format-specific options (`Dsv_Options`, `Xml_Options`, `Yaml_Options`, or `Sheet_Options`); foreign family is `Bad_Option{"format"}`
 	node:        tape.Node_Index,   // root value node to write; key nodes are `Bad_Option{"node"}`
 	indent:      u8,                // spaces per level (0 with `!tab` = compact); `tab` wins over `indent` except in YAML
 	tab:         bool,              // indent with tabs instead of `indent` spaces
@@ -80,6 +80,7 @@ Option_Flag :: enum u8 {
 	Framing,      // `framing` (`.Lines` requires compact output)
 	Yaml_Format,  // `tape.Yaml_Options` in `opts.format`
 	Sheet_Format, // `tape.Sheet_Options` in `opts.format`
+	Xml_Format,   // `tape.Xml_Options` (write-only fields) in `opts.format`
 	Node,         // non-zero `opts.node` (allowed by `write`, refused by `marshal` / `Writer`)
 }
 
@@ -101,6 +102,10 @@ check_options :: #force_inline proc "contextless" (spec, max_spec: u8, opts: Opt
 			}
 		} else if .Sheet_Format in allowed {
 			if _, ok := opts.format.(tape.Sheet_Options); !ok {
+				return tape.Bad_Option{"format"}
+			}
+		} else if .Xml_Format in allowed {
+			if x, ok := opts.format.(tape.Xml_Options); !ok || x.infer || x.arrays != .Auto {
 				return tape.Bad_Option{"format"}
 			}
 		} else {

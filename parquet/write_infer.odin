@@ -19,7 +19,7 @@ Col_Infer :: struct {
 	seen:        bool,
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 is_standard_decimal_format :: #force_inline proc "contextless" (f: ^tape.Format) -> bool {
 	if f == nil || .Binary in f.caps || .Json_Numbers not_in f.caps {
 		return false
@@ -37,7 +37,7 @@ is_standard_decimal_format :: #force_inline proc "contextless" (f: ^tape.Format)
 // Fast classification of unheld ASCII decimal numbers during schema inference.
 // Uses pre-scanned `tape.number_digits(t.spelling)` (zero reads from `src` on spelled tokens)
 // and falls back to a short ASCII scan for unspelled tokens (`t.spelling == 0`).
-@(private = "file", require_results)
+@(private, require_results)
 classify_short_text_number :: #force_inline proc "contextless" (src: []u8, t: tape.Node) -> (kind: spell.Number_Kind, is_neg: bool, ok: bool) #no_bounds_check {
 	if t.spelling & tape.NUMBER_KIND != 0 {
 		return {}, false, false
@@ -156,6 +156,7 @@ infer_cell :: #force_inline proc(
 	val: tape.Node_Index,
 	t: tape.Node,
 	col: ^Col_Infer,
+	has_nested: ^bool,
 ) -> Write_Error {
 	#partial switch t.kind {
 	case .Null:
@@ -187,13 +188,16 @@ infer_cell :: #force_inline proc(
 		} else if col.phys != .Byte_Array || col.is_utf8 {
 			return ops_write.Refused{val, .No_Spelling}
 		}
+	case .Array, .Object:
+		has_nested^ = true
+		return nil
 	case:
 		return ops_write.Refused{val, .Not_A_Table}
 	}
 	return nil
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 read_key_into :: #force_inline proc(
 	doc: ^tape.Document,
 	r: tape.Reader,
@@ -220,10 +224,10 @@ infer_parquet_columns :: proc(
 	tab_keys: []tape.Node,
 	text_scratch: ^[dynamic]u8,
 	a: runtime.Allocator,
-) -> (cols: []Col_Infer, err: Write_Error) {
+) -> (cols: []Col_Infer, has_nested: bool, err: Write_Error) {
 	fast_text_num := .Held not_in doc.flags && is_standard_decimal_format(doc.format)
 	list := make([dynamic]Col_Infer, 0, len(tab_keys) if tab_tbl != nil else 16, a) or_return
-	defer if err != nil {
+	defer if err != nil || has_nested {
 		for c in list { delete(c.name, a) }
 		delete(list)
 	}
@@ -232,12 +236,12 @@ infer_parquet_columns :: proc(
 		ncols := len(tab_keys)
 		for htok in tab_keys {
 			hname, st := tape.decode_text_into(doc, htok, text_scratch)
-			if st == .Out_Of_Memory { return nil, runtime.Allocator_Error.Out_Of_Memory }
-			if st != .Ok { return nil, ops_write.Refused{0, .No_Spelling} }
+			if st == .Out_Of_Memory { return nil, false, runtime.Allocator_Error.Out_Of_Memory }
+			if st != .Ok { return nil, false, ops_write.Refused{0, .No_Spelling} }
 			name_cp := strings.clone(hname, a) or_return
 			if _, aerr := append(&list, Col_Infer{name = name_cp}); aerr != nil {
 				delete(name_cp, a)
-				return nil, aerr
+				return nil, false, aerr
 			}
 		}
 
@@ -248,10 +252,10 @@ infer_parquet_columns :: proc(
 		#no_bounds_check for row_at in rows {
 			rn := nodes[row_at]
 			if rn.kind != .Object {
-				return nil, ops_write.Refused{row_at, .Not_A_Table}
+				return nil, false, ops_write.Refused{row_at, .Not_A_Table}
 			}
 			if rn.spelling & tape.CONTAINER_PARTIAL != 0 {
-				return nil, ops_write.Refused{row_at, .Partial}
+				return nil, false, ops_write.Refused{row_at, .Partial}
 			}
 			cells := min(max(int(rn.n) - 1, 0), ncols)
 			if cells > max_cells {
@@ -259,7 +263,8 @@ infer_parquet_columns :: proc(
 			}
 			for j in 0 ..< cells {
 				val := row_at + 1 + tape.Node_Index(j)
-				infer_cell(doc, src, fast_text_num, val, nodes[val], &list_p[j]) or_return
+				infer_cell(doc, src, fast_text_num, val, nodes[val], &list_p[j], &has_nested) or_return
+				if has_nested { return nil, true, nil }
 			}
 			for j in cells ..< ncols {
 				list_p[j].nullable = true
@@ -278,27 +283,27 @@ infer_parquet_columns :: proc(
 		r := tape.Reader{doc = doc}
 		for row_at, ri in rows {
 			if doc.nodes[row_at].kind != .Object {
-				return nil, ops_write.Refused{row_at, .Not_A_Table}
+				return nil, false, ops_write.Refused{row_at, .Not_A_Table}
 			}
 			c, p, cerr := tape.children(r, row_at, a)
-			if cerr != nil { return nil, cerr }
-			if p != .Found { return nil, ops_write.Refused{row_at, .Partial} }
+			if cerr != nil { return nil, false, cerr }
+			if p != .Found { return nil, false, ops_write.Refused{row_at, .Partial} }
 			defer tape.destroy_children(&c)
 
 			prev_cols := len(list)
 			if prev_cols > cap(seen_row) {
 				if rerr := reserve(&seen_row, max(cap(seen_row) * 2, prev_cols, 16)); rerr != nil {
-					return nil, rerr
+					return nil, false, rerr
 				}
 			}
-			if rerr := resize(&seen_row, prev_cols); rerr != nil { return nil, rerr }
+			if rerr := resize(&seen_row, prev_cols); rerr != nil { return nil, false, rerr }
 			for j in 0 ..< prev_cols { seen_row[j] = false }
 
 			hint := 0
 			for {
 				key, val, cp := tape.next_child(r, &c)
 				if cp == .Missing { break }
-				if cp != .Found { return nil, ops_write.Refused{row_at, .Partial} }
+				if cp != .Found { return nil, false, ops_write.Refused{row_at, .Partial} }
 				kname := read_key_into(doc, r, c, key, text_scratch) or_return
 
 				ci := -1
@@ -318,7 +323,7 @@ infer_parquet_columns :: proc(
 					name_cp := strings.clone(kname, a) or_return
 					if _, aerr := append(&list, Col_Infer{name = name_cp, nullable = ri > 0}); aerr != nil {
 						delete(name_cp, a)
-						return nil, aerr
+						return nil, false, aerr
 					}
 					ci = len(list) - 1
 					hint = len(list)
@@ -326,7 +331,8 @@ infer_parquet_columns :: proc(
 					seen_row[ci] = true
 				}
 
-				infer_cell(doc, doc.src, fast_text_num, val, doc.nodes[val], &list[ci]) or_return
+				infer_cell(doc, doc.src, fast_text_num, val, doc.nodes[val], &list[ci], &has_nested) or_return
+				if has_nested { return nil, true, nil }
 			}
 			for seen, j in seen_row {
 				if !seen { list[j].nullable = true }
@@ -342,5 +348,5 @@ infer_parquet_columns :: proc(
 		}
 	}
 	shrink(&list)
-	return list[:], nil
+	return list[:], false, nil
 }

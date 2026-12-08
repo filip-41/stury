@@ -20,6 +20,7 @@ classify_func :: proc "contextless" (name: string) -> Func_Kind {
 		case ascii_eq_fold(name, "ABS"): return .Abs
 		case ascii_eq_fold(name, "MOD"): return .Mod
 		case ascii_eq_fold(name, "POW"): return .Power
+		case ascii_eq_fold(name, "LAG"): return .Lag
 		}
 	case 4:
 		switch {
@@ -28,6 +29,8 @@ classify_func :: proc "contextless" (name: string) -> Func_Kind {
 		case ascii_eq_fold(name, "CEIL"): return .Ceil
 		case ascii_eq_fold(name, "SQRT"): return .Sqrt
 		case ascii_eq_fold(name, "SIGN"): return .Sign
+		case ascii_eq_fold(name, "RANK"): return .Rank
+		case ascii_eq_fold(name, "LEAD"): return .Lead
 		}
 	case 5:
 		switch {
@@ -44,6 +47,7 @@ classify_func :: proc "contextless" (name: string) -> Func_Kind {
 		case ascii_eq_fold(name, "POWER"): return .Power
 		case ascii_eq_fold(name, "LOG10"): return .Log10
 		case ascii_eq_fold(name, "EPOCH"): return .Epoch_Seconds
+		case ascii_eq_fold(name, "NTILE"): return .Ntile
 		}
 	case 6:
 		switch {
@@ -76,12 +80,16 @@ classify_func :: proc "contextless" (name: string) -> Func_Kind {
 		case ascii_eq_fold(name, "JSON_KEYS"): return .Json_Keys
 		case ascii_eq_fold(name, "DATE_PART"): return .Date_Part
 		case ascii_eq_fold(name, "ARRAY_AGG"): return .Array_Agg
+		case ascii_eq_fold(name, "NTH_VALUE"): return .Nth_Value
 		}
 	case 10:
 		switch {
 		case ascii_eq_fold(name, "SPLIT_PART"): return .Split_Part
 		case ascii_eq_fold(name, "DATE_TRUNC"): return .Date_Trunc
 		case ascii_eq_fold(name, "STRING_AGG"): return .String_Agg
+		case ascii_eq_fold(name, "ROW_NUMBER"): return .Row_Number
+		case ascii_eq_fold(name, "DENSE_RANK"): return .Dense_Rank
+		case ascii_eq_fold(name, "LAST_VALUE"): return .Last_Value
 		}
 	case 11:
 		switch {
@@ -89,6 +97,8 @@ classify_func :: proc "contextless" (name: string) -> Func_Kind {
 			return .Length
 		case ascii_eq_fold(name, "STARTS_WITH"):
 			return .Starts_With
+		case ascii_eq_fold(name, "FIRST_VALUE"):
+			return .First_Value
 		}
 	case 12:
 		switch {
@@ -316,8 +326,18 @@ parse_call :: proc(p: ^Parser) -> ^Expr {
 	if !p_expect(p, .RParen, "expected ')' to close function call") {
 		return nil
 	}
+	over: ^Window_Spec
 	if p_is_kw(p, "OVER") {
-		p_fail(p, .Syntax, "window functions (OVER) are not supported", p.cur)
+		if !is_window_capable_func(fk) {
+			p_fail(p, .Semantic, "function cannot be used as a window function", tok)
+			return nil
+		}
+		over = parse_over_clause(p)
+		if p.err.kind != .None {
+			return nil
+		}
+	} else if is_window_only_func(fk) {
+		p_fail(p, .Semantic, "window function requires an OVER clause", tok)
 		return nil
 	}
 	if !validate_func_arity(p, fk, len(args), star, tok) {
@@ -331,6 +351,7 @@ parse_call :: proc(p: ^Parser) -> ^Expr {
 		list        = args[:],
 		is_distinct = is_distinct,
 		star        = star,
+		over        = over,
 	})
 }
 
@@ -365,6 +386,14 @@ validate_func_arity :: proc(p: ^Parser, fk: Func_Kind, argc: int, star: bool, to
 		min_a, max_a = 1, 1
 	case .String_Agg:
 		min_a, max_a = 2, 2
+	case .Row_Number, .Rank, .Dense_Rank:
+		min_a, max_a = 0, 0
+	case .Ntile, .First_Value, .Last_Value:
+		min_a, max_a = 1, 1
+	case .Nth_Value:
+		min_a, max_a = 2, 2
+	case .Lag, .Lead:
+		min_a, max_a = 1, 3
 	}
 	if argc < min_a || argc > max_a {
 		p_fail(p, .Semantic, "wrong number of arguments for SQL function", tok)

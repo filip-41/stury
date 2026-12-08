@@ -146,6 +146,7 @@ write_row_groups_parallel :: proc(
 				c.path_names[ci:ci + 1],
 				c.enc.codec,
 				c.enc.use_dictionary,
+				c.enc.use_delta,
 				uniform_tab,
 				tci,
 				c.tab_stride,

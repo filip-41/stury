@@ -403,7 +403,7 @@ agg_feed_median :: #force_no_inline proc(run: ^Run, acc: ^Agg_Acc, v: query.Valu
 	return .Done
 }
 
-@(private = "file")
+@(private)
 finalize_agg_acc :: proc(run: ^Run, acc: ^Agg_Acc) -> (val: query.Value, end: Run_End) {
 	h := run.h
 	switch acc.spec.kind {
@@ -575,6 +575,76 @@ finalize_groups_and_emit :: proc(
 			run.err_msg = "memory budget exceeded"
 			return .Exceeded
 		}
+	}
+
+	if s.has_windows {
+		alloc := query.heap_allocator(h)
+		win_inputs, wi_err := make([dynamic]Win_Row_Input, 0, len(gt.entries), alloc)
+		if wi_err != nil {
+			run.err_msg = "memory budget exceeded"
+			return .Exceeded
+		}
+		defer {
+			for wi in win_inputs {
+				for av in wi.agg_vals { query.release(h, av) }
+				delete(wi.agg_vals, alloc)
+			}
+			delete(win_inputs)
+		}
+		for &entry in gt.entries {
+			if !tick_step(&run.ec) {
+				return run.ec.end
+			}
+			aggs_copy: []query.Value
+			if len(entry.aggs) > 0 {
+				ac, aerr := make([]query.Value, len(entry.aggs), alloc)
+				if aerr != nil {
+					run.err_msg = "memory budget exceeded"
+					return .Exceeded
+				}
+				aggs_copy = ac
+			}
+			for &acc, ai in entry.aggs {
+				av, aend := finalize_agg_acc(run, &acc)
+				if aend != .Done {
+					for j in 0 ..< ai { query.release(h, aggs_copy[j]) }
+					delete(aggs_copy, alloc)
+					return aend
+				}
+				aggs_copy[ai] = av
+			}
+			if s.having != nil {
+				sel_vals := run.select_scratch
+				for i in 0 ..< len(sel_vals) { sel_vals[i] = query.ABSENT }
+				defer for i in 0 ..< len(sel_vals) {
+					query.release(h, sel_vals[i])
+					sel_vals[i] = query.ABSENT
+				}
+				run.ec.rows = entry.sample_rows
+				run.ec.agg_vals = aggs_copy
+				run.ec.select_vals = sel_vals
+				run.ec.select_stmt = s
+				tb, hok := eval_predicate(&run.ec, s.having)
+				run.ec.select_stmt = nil
+				if !hok {
+					for av in aggs_copy { query.release(h, av) }
+					delete(aggs_copy, alloc)
+					return run.ec.end
+				}
+				if tb != .True {
+					for av in aggs_copy { query.release(h, av) }
+					delete(aggs_copy, alloc)
+					continue
+				}
+			}
+			if _, aerr := append(&win_inputs, Win_Row_Input{tuple = entry.sample_rows, agg_vals = aggs_copy}); aerr != nil {
+				for av in aggs_copy { query.release(h, av) }
+				delete(aggs_copy, alloc)
+				run.err_msg = "memory budget exceeded"
+				return .Exceeded
+			}
+		}
+		return emit_windowed_rows(run, s, win_inputs[:], emit, data)
 	}
 
 	need_buffer := s.is_distinct || len(s.order_by) > 0

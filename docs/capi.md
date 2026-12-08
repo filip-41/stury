@@ -1,6 +1,6 @@
 # C API (`libstury`)
 
-`capi/stury.h` exposes a C99/C11/C\+\+11 ABI for the `stury` multi-format engine: validation, document building and inspection, cross-format conversion, lossless overlay editing, JSON Schema (Drafts 4–2020-12, defaulting to 2020-12) streaming validation, jq queries, RFC 9535 JSONPath queries, and stateless SQL queries across all 24 registered format specs (with transparent gzip and zstd decompression).
+`capi/stury.h` exposes a C99/C11/C\+\+11 ABI for the `stury` multi-format engine: validation, document building and inspection, cross-format conversion, lossless overlay editing, JSON Schema (Drafts 4–2020-12, defaulting to 2020-12) streaming validation, jq queries, RFC 9535 JSONPath queries, stateless SQL queries, W3C XPath 1.0 queries, streaming HTML rewriting (`lol_html`-style), and Zstandard dictionary/frame compression & decompression across all 24 registered format specs (with transparent gzip, zstd, zlib, lz4, bzip2, and xz decompression).
 
 ## Building `libstury`
 
@@ -41,16 +41,16 @@ uint32_t    stury_abi_version(void); /* returns STURY_ABI_VERSION (1) */
 `libstury` holds no global mutable state and never panics across FFI boundaries; every entry point checks `NULL` pointers, format IDs, and length overflow.
 
 - **Caller arena (`stury_arena_t`)**: Created with `stury_arena_new()`, reused with `stury_arena_reset(a)`, and destroyed with `stury_arena_free(a)`.
-  - Output byte buffers returned by `stury_write`, `stury_convert`, and `stury_overlay_commit` are allocated inside `a` and remain valid until `stury_arena_reset(a)` or `stury_arena_free(a)`. These three calls require a non-`NULL` arena.
-  - Formatted error messages (`stury_err_t.message`) are also copied into `a`. On all calls other than the three buffer-producing calls above, passing `a == NULL` is allowed and falls back to static NUL-terminated error strings.
-- **Independent handles (`stury_doc_t`, `stury_overlay_t`, `stury_schema_t`, `stury_jq_t`, `stury_jsonpath_t`, `stury_sql_t`)**: Allocated on the library allocator and freed independently with their matching `*_free` function. Calling `stury_arena_reset(a)` or `stury_arena_free(a)` never invalidates these handles.
+  - Output byte buffers returned by `stury_write`, `stury_convert`, `stury_overlay_commit`, `stury_zstd_decompress`, and `stury_zstd_compress` are allocated inside `a` and remain valid until `stury_arena_reset(a)` or `stury_arena_free(a)`. These buffer-producing calls require a non-`NULL` arena.
+  - Formatted error messages (`stury_err_t.message`) are also copied into `a`. On all calls other than the buffer-producing calls above, passing `a == NULL` is allowed and falls back to static NUL-terminated error strings.
+- **Independent handles (`stury_doc_t`, `stury_overlay_t`, `stury_schema_t`, `stury_jq_t`, `stury_jsonpath_t`, `stury_sql_t`, `stury_xpath_t`, `stury_html_rewriter_t`, `stury_zstd_dict_t`)**: Allocated on the library allocator and freed independently with their matching `*_free` function. Calling `stury_arena_reset(a)` or `stury_arena_free(a)` never invalidates these handles.
 - **Borrowing contracts**:
   - `stury_doc_t` borrows the caller's `src` byte buffer; keep `src` alive until `stury_doc_free(doc)`.
   - `stury_overlay_t` borrows its base `stury_doc_t`; keep `doc` alive until `stury_overlay_free(ov)`.
   - Callback slices (`bytes`, `norm_path`) passed to `stury_emit_fn` and `stury_jsonpath_emit_fn` are valid only for the duration of that callback invocation and are **not** guaranteed to be NUL-terminated; copy `len` bytes if retaining them.
 - **Thread safety**:
-  - Built `stury_doc_t`, compiled `stury_schema_t`, `stury_jq_t`, `stury_jsonpath_t`, and `stury_sql_t` are immutable and safe to share concurrently across threads.
-  - Distinct `stury_arena_t` and `stury_overlay_t` handles may be used concurrently from different threads; do not mutate the same arena or overlay concurrently without external synchronization.
+  - Built `stury_doc_t`, compiled `stury_schema_t`, `stury_jq_t`, `stury_jsonpath_t`, `stury_sql_t`, `stury_xpath_t`, and parsed `stury_zstd_dict_t` are immutable and safe to share concurrently across threads.
+  - Distinct `stury_arena_t`, `stury_overlay_t`, and `stury_html_rewriter_t` handles may be used concurrently from different threads; do not mutate the same arena, overlay, or rewriter concurrently without external synchronization.
 
 ## Errors and budgets
 
@@ -174,6 +174,9 @@ Returned by `stury_format_facts(fmt)`, `stury_doc_facts(doc)`, and the optional 
 - **jq**: `stury_jq_compile`, `stury_jq_free`, `stury_jq_eval`
 - **RFC 9535 JSONPath**: `stury_jsonpath_compile`, `stury_jsonpath_free`, `stury_jsonpath_eval`
 - **Stateless SQL**: `stury_sql_compile`, `stury_sql_free`, `stury_sql_eval`
+- **W3C XPath 1.0**: `stury_xpath_compile`, `stury_xpath_free`, `stury_xpath_eval`
+- **Streaming HTML Rewriter (`lol_html`-style)**: `stury_html_rewriter_new`, `stury_html_rewriter_free`, `stury_html_rewriter_on_element`, `stury_html_rewriter_on_text`, `stury_html_rewriter_write`, `stury_html_rewriter_end`, plus element (`stury_html_el_*`), text chunk (`stury_html_text_*`), and end-tag (`stury_html_end_tag_*`) mutation handles
+- **Zstandard (RFC 8878) dictionaries, compression, and decompression**: `stury_zstd_dict_new` (accepts both RFC 8878 §5 formatted dictionaries and raw content dictionaries), `stury_zstd_dict_free`, `stury_zstd_decompress` (supports concatenated frames and optional `stury_budget_t.memory` output limit), `stury_zstd_compress` (`level` `0` = default `3`, or `1..9`)
 
 ## C99 / C\+\+11 quickstart
 

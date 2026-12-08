@@ -135,8 +135,12 @@ bit_packed_decode :: proc "contextless" (dst: []u32, src: []u8, bit_width: u8) -
 }
 
 // Encodes `vals` with `bit_width` bits (`0..=32`) using Parquet's RLE/Bit-Packed hybrid format into `out`.
+// Precondition: every `vals[i] < (1 << bit_width)` (no masking is applied during packing).
 @(private, require_results)
 rle_encode :: proc(out: ^[dynamic]u8, vals: []u32, bit_width: u8) -> runtime.Allocator_Error #no_bounds_check {
+	if bit_width > 32 {
+		return .Invalid_Argument
+	}
 	n := len(vals)
 	if n == 0 || bit_width == 0 {
 		return nil
@@ -145,7 +149,7 @@ rle_encode :: proc(out: ^[dynamic]u8, vals: []u32, bit_width: u8) -> runtime.All
 	byte_width := int((bw + 7) >> 3)
 	// Reserve an upper bound once so the loop writes directly without `append`.
 	// Per 8-value group: bit-packed emits at most `1 + bw` bytes (`groups <= 63` => 1-byte header), RLE at most 14 bytes.
-	groups_max := (n + 7) >> 3
+	groups_max := int((u64(n) + 7) >> 3)
 	max_per_group := max(1 + int(bw), 14)
 	if groups_max > (max(int) - 16 - len(out^)) / max_per_group {
 		return .Out_Of_Memory
@@ -247,6 +251,178 @@ bit_width_for :: proc "contextless" (max_val: u32) -> u8 {
 		return 0
 	}
 	return u8(32 - intrinsics.count_leading_zeros(max_val))
+}
+
+@(private, require_results)
+bit_width_for_u64 :: proc "contextless" (max_val: u64) -> u8 {
+	if max_val == 0 {
+		return 0
+	}
+	return u8(64 - intrinsics.count_leading_zeros(max_val))
+}
+
+@(private = "file", require_results)
+write_uleb128 :: proc(out: ^[dynamic]u8, v: u64) -> runtime.Allocator_Error {
+	u := v
+	for {
+		b := u8(u & 0x7F)
+		u >>= 7
+		if u != 0 {
+			append(out, b | 0x80) or_return
+		} else {
+			append(out, b) or_return
+			return nil
+		}
+	}
+}
+
+@(private = "file", require_results)
+write_zigzag_i64 :: proc(out: ^[dynamic]u8, v: i64) -> runtime.Allocator_Error {
+	u := (u64(v) << 1) ~ u64(v >> 63)
+	return write_uleb128(out, u)
+}
+
+// Encodes `vals` into Parquet `DELTA_BINARY_PACKED` format into `out` (block_size=128, miniblocks=4, 32 vals/miniblock).
+// For `INT32`, callers pass `is_32 = true` (deltas wrap in 32-bit two's complement).
+@(private, require_results)
+delta_binary_packed_encode :: proc(
+	out: ^[dynamic]u8,
+	vals: []i64,
+	is_32: bool,
+) -> runtime.Allocator_Error #no_bounds_check {
+	BLOCK_SIZE      :: 128
+	MINIBLOCKS      :: 4
+	VALS_PER_MB     :: BLOCK_SIZE / MINIBLOCKS // 32
+
+	n := len(vals)
+	write_uleb128(out, BLOCK_SIZE) or_return
+	write_uleb128(out, MINIBLOCKS) or_return
+	write_uleb128(out, u64(n)) or_return
+	if n == 0 {
+		write_zigzag_i64(out, 0) or_return
+		return nil
+	}
+	first := i64(i32(vals[0])) if is_32 else vals[0]
+	write_zigzag_i64(out, first) or_return
+	if n == 1 {
+		return nil
+	}
+
+	deltas: [BLOCK_SIZE]i64 = ---
+	rels: [BLOCK_SIZE]u64 = ---
+	bws: [MINIBLOCKS]u8 = ---
+
+	pos := 1
+	prev := first
+	for pos < n {
+		cnt := min(BLOCK_SIZE, n - pos)
+		min_delta := max(i64)
+		for k in 0 ..< cnt {
+			cur := i64(i32(vals[pos + k])) if is_32 else vals[pos + k]
+			d: i64
+			if is_32 {
+				d = i64(i32(u32(cur) - u32(prev)))
+			} else {
+				d = i64(u64(cur) - u64(prev))
+			}
+			deltas[k] = d
+			if d < min_delta {
+				min_delta = d
+			}
+			prev = cur
+		}
+		for k in 0 ..< cnt {
+			if is_32 {
+				rels[k] = u64(u32(deltas[k]) - u32(min_delta))
+			} else {
+				rels[k] = u64(deltas[k]) - u64(min_delta)
+			}
+		}
+		for k in cnt ..< BLOCK_SIZE {
+			rels[k] = 0
+		}
+
+		active_mbs := (cnt + VALS_PER_MB - 1) / VALS_PER_MB
+		for m in 0 ..< MINIBLOCKS {
+			if m >= active_mbs {
+				bws[m] = 0
+				continue
+			}
+			lo := m * VALS_PER_MB
+			hi := min(lo + VALS_PER_MB, cnt)
+			max_rel := u64(0)
+			for k in lo ..< hi {
+				if rels[k] > max_rel {
+					max_rel = rels[k]
+				}
+			}
+			bws[m] = bit_width_for_u64(max_rel)
+		}
+
+		write_zigzag_i64(out, min_delta) or_return
+		append(out, ..bws[:]) or_return
+
+		for m in 0 ..< active_mbs {
+			bw := uint(bws[m])
+			if bw == 0 {
+				continue
+			}
+			mb_bytes := (VALS_PER_MB >> 3) * int(bw) // 4 * bw
+			base := len(out^)
+			if mb_bytes > max(int) - base {
+				return .Out_Of_Memory
+			}
+			if base + mb_bytes > cap(out^) {
+				grow := max(base + mb_bytes, cap(out^) * 2) if cap(out^) <= max(int) / 2 else base + mb_bytes
+				non_zero_reserve(out, grow) or_return
+			}
+			non_zero_resize(out, base + mb_bytes) or_return
+			dst := raw_data(out^)[base:]
+			w := 0
+			lo := m * VALS_PER_MB
+
+			if bw <= 56 {
+				bit_buf := u64(0)
+				bits_in := uint(0)
+				for k in 0 ..< VALS_PER_MB {
+					bit_buf |= rels[lo + k] << bits_in
+					bits_in += bw
+					for bits_in >= 8 {
+						dst[w] = u8(bit_buf & 0xFF)
+						w += 1
+						bit_buf >>= 8
+						bits_in -= 8
+					}
+				}
+			} else {
+				// 57..64 bits: emit in two chunks (low 32 bits, then remaining high bits) to avoid >=64-bit shift.
+				bit_buf := u64(0)
+				bits_in := uint(0)
+				hi_bw := bw - 32
+				for k in 0 ..< VALS_PER_MB {
+					v := rels[lo + k]
+					bit_buf |= (v & 0xFFFF_FFFF) << bits_in
+					bits_in += 32
+					for bits_in >= 8 {
+						dst[w] = u8(bit_buf & 0xFF)
+						w += 1
+						bit_buf >>= 8
+						bits_in -= 8
+					}
+					bit_buf |= (v >> 32) << bits_in
+					bits_in += hi_bw
+					for bits_in >= 8 {
+						dst[w] = u8(bit_buf & 0xFF)
+						w += 1
+						bit_buf >>= 8
+						bits_in -= 8
+					}
+				}
+			}
+		}
+		pos += cnt
+	}
+	return nil
 }
 
 @(private = "file", require_results)

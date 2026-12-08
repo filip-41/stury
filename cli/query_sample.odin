@@ -386,7 +386,7 @@ sample_scan_piped_lines :: proc(
 	}
 	defer byte_stream_close(&bs)
 	bs.flush_before_read = osink
-	dok, cerr := byte_stream_decompress_if_needed(&bs, "<stdin>", o.budget.memory, stderr_w, false, "-")
+	dok, cerr := byte_stream_decompress_if_needed(&bs, "<stdin>", o.budget.memory, stderr_w, false, "-", opts = o, spec_hint = sp)
 	if !dok {
 		return true, false, cerr
 	}
@@ -806,7 +806,7 @@ run_sampled_query :: proc(
 			}
 		}
 
-		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(fe))
+		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(fe), opts = &file_o, spec_hint = sp)
 		if !rok {
 			if v.data_err {
 				return EXIT_RUNTIME

@@ -108,6 +108,20 @@ markup_hook :: proc(_: rawptr, doc: ^tape.Document) -> (css.Options, bool) {
 	return {}, false
 }
 
+// XML element name validation and W3C XInclude 1.0 expansion re-exports for thin shells.
+xml_is_valid_name             :: xml.is_valid_name
+Xinclude_Load_Status          :: xml.Xinclude_Load_Status
+Xinclude_Error_Kind           :: xml.Xinclude_Error_Kind
+Xinclude_Error                :: xml.Xinclude_Error
+Xinclude_Load_Proc            :: xml.Xinclude_Load_Proc
+Xinclude_Transcode_Proc       :: xml.Xinclude_Transcode_Proc
+Xinclude_Xpointer_Proc        :: xml.Xinclude_Xpointer_Proc
+Xinclude_Options              :: xml.Xinclude_Options
+expand_xinclude               :: xml.expand_xinclude
+DEFAULT_XINCLUDE_MAX_DEPTH    :: xml.DEFAULT_XINCLUDE_MAX_DEPTH
+DEFAULT_XINCLUDE_MAX_INCLUDES :: xml.DEFAULT_XINCLUDE_MAX_INCLUDES
+DEFAULT_XINCLUDE_MAX_BYTES    :: xml.DEFAULT_XINCLUDE_MAX_BYTES
+
 // Strict JSON parser hook for `jq.Hooks.parse_json` and `query.Embed_Host.parse_json`.
 parse_json_hook :: proc(_: rawptr, src: []u8, budget: tape.Budget, allocator: runtime.Allocator) -> (tape.Document, tape.Error) {
 	return build(src, spec_of_id(.Json), {budget = budget}, allocator)

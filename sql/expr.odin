@@ -36,12 +36,15 @@ Tab_Col_Cache :: struct {
 @(private)
 Eval_Ctx :: struct {
 	prog:            ^Program,
+	run:             ^Run,
 	h:               ^query.Heap,
 	rows:            []query.Value,
 	outer_rows:      []query.Value,
+	ctes:            []Cte_Table,
 	params:          []query.Embed_Var,
 	aux:             []Aux_Table,
 	agg_vals:        []query.Value,
+	win_vals:        []query.Value,
 	select_vals:     []query.Value,
 	select_stmt:     ^Select_Stmt,
 	tab_doc:         ^query.Doc_Block,
@@ -466,6 +469,12 @@ eval_expr :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (res: query.Value, ok: bool) {
 		return eval_cast(ec, e)
 
 	case .Call:
+		if e.over != nil {
+			if e.win_idx >= 0 && e.win_idx < len(ec.win_vals) {
+				return query.retain(ec.win_vals[e.win_idx]), true
+			}
+			return query.NULL, true
+		}
 		if is_agg_func(e.func_kind) {
 			if e.agg_idx >= 0 && e.agg_idx < len(ec.agg_vals) {
 				return query.retain(ec.agg_vals[e.agg_idx]), true
@@ -476,6 +485,9 @@ eval_expr :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (res: query.Value, ok: bool) {
 
 	case .Embed, .Array_Embed, .Exists_Embed:
 		return eval_embed_expr(ec, e)
+
+	case .Subquery, .In_Subquery, .Exists_Subquery:
+		return eval_subquery_expr(ec, e)
 	}
 	return query.NULL, true
 }

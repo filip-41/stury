@@ -407,7 +407,7 @@ sql_joins_having_lateral_and_unnest :: proc(t: ^testing.T) {
 
 		for bad in ([?]string{
 			`WITH a AS (SELECT 1), a AS (SELECT 2) SELECT * FROM a`,
-			`WITH RECURSIVE r AS (SELECT 1) SELECT * FROM r`,
+			`WITH RECURSIVE r AS (SELECT 1 FROM r) SELECT * FROM r`,
 			`SELECT id FROM _ ORDER BY 0`,
 			`SELECT id FROM _ ORDER BY 5`,
 			`SELECT * FROM _ a LEFT RIGHT JOIN _ b ON a.id = b.id`,
@@ -1287,4 +1287,88 @@ test_review_bug_regressions :: proc(t: ^testing.T) {
 		// Duplicate explicit SELECT alias falls back to `object_put` (overwrites rather than duplicating keys).
 		run_sql_case(t, `SELECT a AS x, b AS x FROM _`, `[{"a":1,"b":2}]`, {`{"x":2}`})
 	}
+}
+
+@(test)
+sql_window_subquery_and_recursive_cte_edge_cases :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Unused named WINDOW containing an aggregate does not mark the query as grouped/aggregated.
+	run_sql_case(
+		t,
+		`SELECT id FROM _ WINDOW w AS (ORDER BY SUM(v))`,
+		`[{"id":1,"v":10},{"id":2,"v":20}]`,
+		{`{"id":1}`, `{"id":2}`},
+	)
+	run_sql_case(
+		t,
+		`SELECT 1 AS c FROM _ WINDOW w AS (ORDER BY SUM(v))`,
+		`[{"id":1,"v":10},{"id":2,"v":20},{"id":3,"v":30}]`,
+		{`{"c":1}`, `{"c":1}`, `{"c":1}`},
+	)
+	// Referenced named WINDOW with an aggregate still registers the aggregate and evaluates correctly.
+	run_sql_case(
+		t,
+		`SELECT g, ROW_NUMBER() OVER w AS rn FROM _ GROUP BY g WINDOW w AS (ORDER BY SUM(v)) ORDER BY rn`,
+		`[{"g":"a","v":10},{"g":"a","v":20},{"g":"b","v":5}]`,
+		{`{"g":"b","rn":1}`, `{"g":"a","rn":2}`},
+	)
+	// Unused named WINDOW definitions are still validated (cyclic reference, bad frame, nested window).
+	for bad_q in ([?]string{
+		`SELECT id FROM _ WINDOW w AS (w)`,
+		`SELECT id FROM _ WINDOW w AS (ROWS BETWEEN 1 FOLLOWING AND 1 PRECEDING)`,
+		`SELECT id FROM _ WINDOW w AS (ORDER BY ROW_NUMBER() OVER ())`,
+	}) {
+		p, cerr := sql.compile(bad_q)
+		defer sql.destroy_compile_error(&cerr)
+		defer sql.destroy_program(p)
+		testing.expectf(t, cerr.kind == .Semantic, "expected semantic error for %q, got %v", bad_q, cerr.kind)
+	}
+
+	// 2. Correlated subquery inside a nested grouped subquery referencing an unqualified outer-outer column succeeds.
+	run_sql_case(
+		t,
+		`SELECT o.id, (SELECT COUNT(*) + (SELECT COUNT(*) FROM UNNEST(tags)) FROM items AS i GROUP BY i.k LIMIT 1) AS total FROM _ AS o`,
+		`[{"id":1,"tags":["a","b"]},{"id":2,"tags":["x"]}]`,
+		{`{"id":1,"total":4}`, `{"id":2,"total":3}`},
+		copts = {aux_names = {"items"}},
+		aux_names = {"items"},
+		aux_jsons = {`[{"k":1},{"k":1}]`},
+	)
+
+	// 3. Grouped query with correlated references inside PIVOT/UNPIVOT/DESCRIBE/SUMMARIZE rejects ungrouped outer columns.
+	for bad_sub in ([?]string{
+		`SELECT a.k, (SELECT COUNT(*) FROM (DESCRIBE UNNEST(a.items))) FROM _ AS a GROUP BY a.k`,
+		`SELECT a.k, (SELECT COUNT(*) FROM (SUMMARIZE UNNEST(a.items))) FROM _ AS a GROUP BY a.k`,
+		`SELECT a.k, (SELECT COUNT(*) FROM (UNPIVOT UNNEST(a.items) ON x, y)) FROM _ AS a GROUP BY a.k`,
+		`SELECT a.k, (SELECT COUNT(*) FROM (PIVOT UNNEST(a.items) ON c USING COUNT(*))) FROM _ AS a GROUP BY a.k`,
+	}) {
+		p, cerr := sql.compile(bad_sub)
+		defer sql.destroy_compile_error(&cerr)
+		defer sql.destroy_program(p)
+		testing.expectf(t, cerr.kind == .Semantic, "expected semantic error for %q, got %v", bad_sub, cerr.kind)
+	}
+
+	// Non-lateral derived table inside a correlated subquery has its own isolated outer scope and does not false-positive.
+	run_sql_case(
+		t,
+		`SELECT a.k, (SELECT COUNT(*) FROM (SELECT (SELECT COUNT(*) FROM _ AS t WHERE t.id = u.id) AS c FROM _ AS u) AS d) AS n FROM _ AS a GROUP BY a.k`,
+		`[{"k":"x","id":1},{"k":"x","id":2}]`,
+		{`{"k":"x","n":2}`},
+	)
+
+	// 4. Recursive CTE validates column counts when the lead branch is empty and a later anchor branch yields rows.
+	run_sql_case(
+		t,
+		`WITH RECURSIVE r AS (SELECT * FROM _ WHERE false UNION ALL SELECT * FROM _ UNION ALL SELECT * FROM r WHERE false) SELECT * FROM r`,
+		`[{"a":1},{"a":2,"b":3}]`,
+		nil,
+		want_end = .Failed,
+	)
+	run_sql_case(
+		t,
+		`WITH RECURSIVE r AS (SELECT * FROM _ WHERE false UNION ALL SELECT * FROM _ UNION ALL SELECT * FROM r WHERE false) SELECT * FROM r ORDER BY a`,
+		`[{"a":2},{"a":1}]`,
+		{`{"a":1}`, `{"a":2}`},
+	)
 }

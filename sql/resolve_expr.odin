@@ -174,6 +174,179 @@ parts_to_steps :: proc(parts: []Path_Part, alloc: runtime.Allocator) -> (out: []
 	return out, nil
 }
 
+@(private = "file")
+find_named_window :: proc "contextless" (stmt: ^Select_Stmt, name: string) -> int {
+	for nw, i in stmt.named_windows {
+		if ascii_eq_fold(nw.name, name) {
+			return i
+		}
+	}
+	return -1
+}
+
+@(private = "file")
+merge_window_from_base :: proc(a: ^Analyzer, spec, base: ^Window_Spec) -> bool {
+	if len(spec.partition_by) > 0 && len(base.partition_by) > 0 {
+		a_fail(a, .Semantic, spec.offset, "cannot override PARTITION BY of referenced WINDOW")
+		return false
+	}
+	if len(spec.order_by) > 0 && len(base.order_by) > 0 {
+		a_fail(a, .Semantic, spec.offset, "cannot override ORDER BY of referenced WINDOW")
+		return false
+	}
+	if spec.has_frame && base.has_frame {
+		a_fail(a, .Semantic, spec.offset, "cannot override frame clause of referenced WINDOW")
+		return false
+	}
+	if len(spec.partition_by) == 0 {
+		spec.partition_by = base.partition_by
+		spec.part_resolved = base.part_resolved
+	}
+	if len(spec.order_by) == 0 {
+		spec.order_by = base.order_by
+		spec.ord_resolved = base.ord_resolved
+	}
+	if !spec.has_frame && base.has_frame {
+		spec.has_frame = true
+		spec.frame_mode = base.frame_mode
+		spec.frame_start = base.frame_start
+		spec.frame_end = base.frame_end
+		spec.frame_resolved = base.frame_resolved
+	}
+	return true
+}
+
+@(private)
+resolve_named_window :: proc(
+	a: ^Analyzer,
+	stmt: ^Select_Stmt,
+	idx: int,
+	allow_agg: bool,
+	max_table: int,
+	expr_depth := 0,
+	chain_depth := 0,
+) -> bool {
+	if chain_depth > len(stmt.named_windows) {
+		a_fail(a, .Semantic, stmt.named_windows[idx].spec.offset, "cyclic named WINDOW reference")
+		return false
+	}
+	spec := &stmt.named_windows[idx].spec
+	if spec.ref_name != "" {
+		found := find_named_window(stmt, spec.ref_name)
+		if found < 0 {
+			a_fail(a, .Semantic, spec.offset, "unknown named WINDOW reference")
+			return false
+		}
+		if found == idx {
+			a_fail(a, .Semantic, spec.offset, "cyclic named WINDOW reference")
+			return false
+		}
+		if !resolve_named_window(a, stmt, found, allow_agg, max_table, expr_depth, chain_depth + 1) {
+			return false
+		}
+		if !merge_window_from_base(a, spec, &stmt.named_windows[found].spec) {
+			return false
+		}
+		spec.ref_name = ""
+	}
+	resolve_window_spec_exprs(a, stmt, spec, allow_agg = allow_agg, max_table = max_table, depth = expr_depth)
+	if a.err.kind != .None {
+		return false
+	}
+	return validate_window_frame(a, spec)
+}
+
+@(private)
+merge_named_window :: proc(a: ^Analyzer, stmt: ^Select_Stmt, spec: ^Window_Spec, allow_agg: bool, max_table: int, expr_depth := 0) -> bool {
+	if spec == nil || spec.ref_name == "" {
+		return true
+	}
+	found := find_named_window(stmt, spec.ref_name)
+	if found < 0 {
+		a_fail(a, .Semantic, spec.offset, "unknown named WINDOW reference")
+		return false
+	}
+	if !resolve_named_window(a, stmt, found, allow_agg, max_table, expr_depth) {
+		return false
+	}
+	if !merge_window_from_base(a, spec, &stmt.named_windows[found].spec) {
+		return false
+	}
+	spec.ref_name = ""
+	return true
+}
+
+@(private)
+validate_window_frame :: proc(a: ^Analyzer, spec: ^Window_Spec) -> bool {
+	if spec == nil || !spec.has_frame {
+		return true
+	}
+	s := spec.frame_start.kind
+	e := spec.frame_end.kind
+	if s == .Unbounded_Following {
+		a_fail(a, .Semantic, spec.offset, "window frame start cannot be UNBOUNDED FOLLOWING")
+		return false
+	}
+	if e == .Unbounded_Preceding {
+		a_fail(a, .Semantic, spec.offset, "window frame end cannot be UNBOUNDED PRECEDING")
+		return false
+	}
+	if s == .Current_Row && e == .Preceding {
+		a_fail(a, .Semantic, spec.offset, "window frame start CURRENT ROW cannot precede PRECEDING end")
+		return false
+	}
+	if s == .Following && (e == .Preceding || e == .Current_Row) {
+		a_fail(a, .Semantic, spec.offset, "window frame start FOLLOWING cannot precede PRECEDING or CURRENT ROW end")
+		return false
+	}
+	if spec.frame_mode == .Range && (s == .Preceding || s == .Following || e == .Preceding || e == .Following) {
+		if len(spec.order_by) != 1 {
+			a_fail(a, .Semantic, spec.offset, "RANGE with offset frame bounds requires exactly one ORDER BY expression")
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+resolve_window_spec_exprs :: proc(
+	a: ^Analyzer,
+	stmt: ^Select_Stmt,
+	spec: ^Window_Spec,
+	allow_agg: bool,
+	max_table: int,
+	depth := 0,
+) {
+	if spec == nil || a.err.kind != .None {
+		return
+	}
+	prev_in_win := a.in_win
+	a.in_win = true
+	defer a.in_win = prev_in_win
+
+	if !spec.part_resolved {
+		for pe in spec.partition_by {
+			resolve_expr(a, stmt, pe, allow_agg = allow_agg, allow_alias = false, max_table = max_table, depth = depth + 1, allow_win = false)
+		}
+		spec.part_resolved = true
+	}
+	if !spec.ord_resolved {
+		for oi in spec.order_by {
+			resolve_expr(a, stmt, oi.expr, allow_agg = allow_agg, allow_alias = false, max_table = max_table, depth = depth + 1, allow_win = false)
+		}
+		spec.ord_resolved = true
+	}
+	if !spec.frame_resolved {
+		if spec.frame_start.expr != nil {
+			resolve_expr(a, stmt, spec.frame_start.expr, allow_agg = false, allow_alias = false, max_table = max_table, depth = depth + 1, allow_win = false)
+		}
+		if spec.frame_end.expr != nil {
+			resolve_expr(a, stmt, spec.frame_end.expr, allow_agg = false, allow_alias = false, max_table = max_table, depth = depth + 1, allow_win = false)
+		}
+		spec.frame_resolved = true
+	}
+}
+
 @(private)
 resolve_expr :: proc(
 	a: ^Analyzer,
@@ -183,6 +356,8 @@ resolve_expr :: proc(
 	max_table: int,
 	allow_whole_row := false,
 	depth := 0,
+	allow_win := false,
+	allow_cols := true,
 ) {
 	if e == nil || a.err.kind != .None {
 		return
@@ -196,8 +371,16 @@ resolve_expr :: proc(
 	case .Param:
 		record_ref_var(a, e.param_name)
 	case .Path:
+		if !allow_cols {
+			a_fail(a, .Semantic, e.offset, "column reference is not allowed in constant expression")
+			return
+		}
 		if allow_alias && len(e.parts) == 1 && e.parts[0].kind == .Name {
 			if idx := match_select_alias(stmt, e.parts[0].name); idx >= 0 {
+				if !allow_win && stmt.items[idx].expr != nil && expr_has_win(stmt.items[idx].expr, a.max_depth) {
+					a_fail(a, .Semantic, e.offset, "window function is not allowed in HAVING")
+					return
+				}
 				e.alias_ref = idx
 				return
 			}
@@ -313,35 +496,110 @@ resolve_expr :: proc(
 		e.is_outer = is_outer
 		e.steps = steps
 	case .Unary, .Is_Null, .Is_Bool, .Cast:
-		resolve_expr(a, stmt, e.a, allow_agg, allow_alias, max_table, false, depth + 1)
+		resolve_expr(a, stmt, e.a, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols)
 	case .Binary, .Like:
-		resolve_expr(a, stmt, e.a, allow_agg, allow_alias, max_table, false, depth + 1)
-		resolve_expr(a, stmt, e.b, allow_agg, allow_alias, max_table, false, depth + 1)
+		resolve_expr(a, stmt, e.a, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols)
+		resolve_expr(a, stmt, e.b, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols)
 	case .Between:
-		resolve_expr(a, stmt, e.a, allow_agg, allow_alias, max_table, false, depth + 1)
-		resolve_expr(a, stmt, e.b, allow_agg, allow_alias, max_table, false, depth + 1)
-		resolve_expr(a, stmt, e.c, allow_agg, allow_alias, max_table, false, depth + 1)
+		resolve_expr(a, stmt, e.a, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols)
+		resolve_expr(a, stmt, e.b, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols)
+		resolve_expr(a, stmt, e.c, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols)
 	case .In_List:
-		resolve_expr(a, stmt, e.a, allow_agg, allow_alias, max_table, false, depth + 1)
+		resolve_expr(a, stmt, e.a, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols)
 		for item in e.list {
-			resolve_expr(a, stmt, item, allow_agg, allow_alias, max_table, false, depth + 1)
+			resolve_expr(a, stmt, item, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols)
 		}
 	case .Case:
-		resolve_expr(a, stmt, e.a, allow_agg, allow_alias, max_table, false, depth + 1)
+		resolve_expr(a, stmt, e.a, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols)
 		for w in e.whens {
-			resolve_expr(a, stmt, w.cond, allow_agg, allow_alias, max_table, false, depth + 1)
-			resolve_expr(a, stmt, w.then, allow_agg, allow_alias, max_table, false, depth + 1)
+			resolve_expr(a, stmt, w.cond, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols)
+			resolve_expr(a, stmt, w.then, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols)
 		}
-		resolve_expr(a, stmt, e.b, allow_agg, allow_alias, max_table, false, depth + 1)
+		resolve_expr(a, stmt, e.b, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols)
 	case .Embed, .Array_Embed, .Exists_Embed:
 		if e.a != nil {
-			resolve_expr(a, stmt, e.a, allow_agg, allow_alias, max_table, allow_whole_row = true, depth = depth + 1)
+			resolve_expr(a, stmt, e.a, allow_agg, allow_alias, max_table, allow_whole_row = true, depth = depth + 1, allow_win = allow_win, allow_cols = allow_cols)
 		} else if max_table > 1 {
 			a_fail(a, .Semantic, e.offset, "ambiguous implicit input for embedded query in joined query; pass explicit table alias or column")
 			return
 		}
+	case .Subquery, .In_Subquery, .Exists_Subquery:
+		stmt.has_expr_subquery = true
+		if e.kind == .In_Subquery {
+			resolve_expr(a, stmt, e.a, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols)
+			if a.err.kind != .None {
+				return
+			}
+		}
+		prec, perr := build_outer_tables(a.outer_tables, stmt, max_table, a.prog.allocator)
+		if perr != nil {
+			a_fail(a, .Memory, e.offset, "out of memory")
+			return
+		}
+		analyze_stmt(a, e.subquery, a.visible_ctes, prec, nil)
+		if a.err.kind != .None {
+			return
+		}
+		if e.kind == .Subquery || e.kind == .In_Subquery {
+			has_star := false
+			for it in e.subquery.items {
+				if it.kind != .Expr {
+					has_star = true
+					break
+				}
+			}
+			if !has_star && len(e.subquery.items) != 1 {
+				msg := "scalar subquery must return a single column" if e.kind == .Subquery else "IN subquery must return a single column"
+				a_fail(a, .Semantic, e.offset, msg)
+				return
+			}
+		}
 	case .Call:
+		if e.over != nil {
+			if !allow_win {
+				a_fail(a, .Semantic, e.offset, "window function is not allowed in WHERE, GROUP BY, HAVING, or JOIN ON")
+				return
+			}
+			if a.in_win {
+				a_fail(a, .Semantic, e.offset, "nested window functions are not allowed")
+				return
+			}
+			if a.in_agg {
+				a_fail(a, .Semantic, e.offset, "window function cannot be nested inside an aggregate function")
+				return
+			}
+			if !merge_named_window(a, stmt, e.over, allow_agg, max_table, depth) {
+				return
+			}
+			if !validate_window_frame(a, e.over) {
+				return
+			}
+			a.in_win = true
+			for arg in e.list {
+				resolve_expr(a, stmt, arg, allow_agg = allow_agg, allow_alias = false, max_table = max_table, depth = depth + 1, allow_win = false, allow_cols = allow_cols)
+			}
+			a.in_win = false
+			resolve_window_spec_exprs(a, stmt, e.over, allow_agg, max_table, depth)
+			if a.err.kind != .None {
+				return
+			}
+			wspec := Win_Call_Spec{
+				func_kind   = e.func_kind,
+				args        = e.list,
+				star        = e.star,
+				is_distinct = e.is_distinct,
+				over        = e.over,
+			}
+			e.win_idx = len(a.windows)
+			if _, aerr := append(&a.windows, wspec); aerr != nil {
+				a_fail(a, .Memory, e.offset, "out of memory")
+			}
+			return
+		}
 		if is_agg_func(e.func_kind) {
+			if e.agg_idx >= 0 {
+				return
+			}
 			if !allow_agg {
 				a_fail(a, .Semantic, e.offset, "aggregate function is not allowed in WHERE, GROUP BY, or JOIN ON")
 				return
@@ -352,7 +610,7 @@ resolve_expr :: proc(
 			}
 			a.in_agg = true
 			for arg in e.list {
-				resolve_expr(a, stmt, arg, allow_agg = false, allow_alias = false, max_table = max_table, depth = depth + 1)
+				resolve_expr(a, stmt, arg, allow_agg = false, allow_alias = false, max_table = max_table, depth = depth + 1, allow_win = false)
 			}
 			a.in_agg = false
 			if a.err.kind != .None {
@@ -382,7 +640,7 @@ resolve_expr :: proc(
 			return
 		}
 		for arg in e.list {
-			resolve_expr(a, stmt, arg, allow_agg, allow_alias, max_table, false, depth + 1)
+			resolve_expr(a, stmt, arg, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols)
 		}
 	}
 }

@@ -38,6 +38,10 @@ inputs:
     description: 'Working directory in which to run stury'
     required: false
     default: "."
+  libc:
+    description: 'Linux C library variant to download ("auto", "glibc", or "musl"; "auto" selects static musl on Alpine/musl or glibc < 2.35)'
+    required: false
+    default: "auto"
   token:
     description: 'GitHub token used when resolving release metadata (optional)'
     required: false
@@ -47,6 +51,9 @@ outputs:
   version:
     description: 'Installed stury version'
     value: ${{ steps.install.outputs.version }}
+  bin:
+    description: 'Absolute path to the installed stury binary'
+    value: ${{ steps.install.outputs.bin }}
   sarif-file:
     description: 'Path to the generated SARIF v2.1.0 report file, if created'
     value: ${{ steps.run.outputs.sarif-file }}
@@ -62,14 +69,59 @@ runs:
       shell: bash
       env:
         INPUT_VERSION: ${{ inputs.version }}
+        INPUT_LIBC: ${{ inputs.libc }}
         ACTION_REF: ${{ github.action_ref }}
         GH_TOKEN: ${{ inputs.token }}
       run: |
         set -euo pipefail
 
+        libc_mode=$(printf '%s' "${INPUT_LIBC:-auto}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+        case "$libc_mode" in
+          auto|glibc|musl) ;;
+          *)
+            echo "::error::Invalid libc input '${INPUT_LIBC}': expected auto, glibc, or musl"
+            exit 1
+            ;;
+        esac
+
+        linux_use_musl() {
+          if [ "$libc_mode" = "musl" ]; then
+            return 0
+          fi
+          if [ "$libc_mode" = "glibc" ]; then
+            return 1
+          fi
+          if ls /lib/ld-musl-*.so.1 >/dev/null 2>&1; then
+            return 0
+          fi
+          local ldd_ver=""
+          ldd_ver=$(ldd --version 2>&1 || true)
+          if printf '%s\n' "$ldd_ver" | grep -qi 'musl'; then
+            return 0
+          fi
+          local glibc_ver=""
+          glibc_ver=$(printf '%s\n' "$ldd_ver" | head -n 1 | sed -n 's/.* \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')
+          if [ -n "$glibc_ver" ]; then
+            local maj="${glibc_ver%%.*}"
+            local min="${glibc_ver#*.}"
+            if [ "$maj" -lt 2 ] || { [ "$maj" -eq 2 ] && [ "$min" -lt 35 ]; }; then
+              return 0
+            fi
+          fi
+          return 1
+        }
+
         case "${RUNNER_OS}-${RUNNER_ARCH}" in
-          Linux-X64)    platform="linux-amd64";   ext="tar.gz"; exe="" ;;
-          Linux-ARM64)  platform="linux-arm64";   ext="tar.gz"; exe="" ;;
+          Linux-X64)
+            platform="linux-amd64"
+            if linux_use_musl; then platform="linux-amd64-musl"; fi
+            ext="tar.gz"; exe=""
+            ;;
+          Linux-ARM64)
+            platform="linux-arm64"
+            if linux_use_musl; then platform="linux-arm64-musl"; fi
+            ext="tar.gz"; exe=""
+            ;;
           macOS-ARM64)  platform="darwin-arm64";  ext="tar.gz"; exe="" ;;
           macOS-X64)    platform="darwin-amd64";  ext="tar.gz"; exe="" ;;
           Windows-X64)  platform="windows-amd64"; ext="zip";    exe=".exe" ;;

@@ -1,0 +1,1019 @@
+package xpath
+
+import "base:intrinsics"
+import "base:runtime"
+import "core:strconv"
+import "core:strings"
+import "stury:lib/core/tape"
+
+// Virtual W3C XDM 1.0 tree projection over `tape.Document` built iteratively in one pass.
+
+XML_NAMESPACE_URI   :: "http://www.w3.org/XML/1998/namespace"
+XHTML_NAMESPACE_URI :: "http://www.w3.org/1999/xhtml"
+
+Xdm_Kind :: enum u8 {
+	Root,
+	Element,
+	Attribute,
+	Namespace,
+	Text,
+	Comment,
+	Pi,
+}
+
+// Node IDs are assigned monotonically in document order, so node index `i` is document order.
+Xdm_Node :: struct {
+	name:         string, // QName for Element/Attr, prefix for Namespace, target for PI
+	local:        string, // local name for Element/Attr/Namespace/PI
+	ns_uri:       string, // resolved namespace URI
+	value:        string, // string-value for leaf nodes (Text/Attribute/Comment/Pi/Namespace)
+	parent:       i32,    // -1 for Root
+	first_child:  i32,    // -1 for none
+	last_child:   i32,    // -1 for none
+	next_sibling: i32,    // -1 for none
+	prev_sibling: i32,    // -1 for none
+	attr_lo:      u32,    // range in `tree.attrs`
+	attr_n:       u32,
+	ns_lo:        u32,    // range in `tree.ns_nodes`
+	tape_node:    tape.Node_Index,
+	ns_n:         u16,
+	kind:         Xdm_Kind,
+}
+when size_of(rawptr) == 8 {
+	#assert(size_of(Xdm_Node) == 104)
+}
+
+Xdm_Tree :: struct {
+	doc:          ^tape.Document,
+	nodes:        [dynamic]Xdm_Node,
+	attrs:        [dynamic]i32, // node IDs of Attribute nodes
+	ns_nodes:     [dynamic]i32, // node IDs of Namespace nodes
+	id_map:       map[string]i32,
+	owned_strs:   [dynamic]string,
+	context_node: i32, // XDM node corresponding to `start_node` (0 = Root)
+	fold:         bool,
+	alloc:        runtime.Allocator,
+}
+
+Tree_Build_Error :: enum u8 {
+	None,
+	Memory,
+	Depth,
+	Budget,
+	Stopped,
+	Invalid_Start,
+}
+
+destroy_tree :: proc(tree: ^Xdm_Tree) {
+	if tree == nil {
+		return
+	}
+	for s in tree.owned_strs {
+		delete(s, tree.alloc)
+	}
+	delete(tree.owned_strs)
+	delete(tree.id_map)
+	delete(tree.ns_nodes)
+	delete(tree.attrs)
+	delete(tree.nodes)
+	tree^ = {}
+}
+
+@(private = "file")
+Tree_Ns_Entry :: struct {
+	prefix: string,
+	uri:    string,
+}
+
+@(private = "file")
+Raw_Attr :: struct {
+	name:  string,
+	value: string,
+}
+
+@(private = "file")
+Build_Frame_Kind :: enum u8 {
+	Object, // iterating Key/Value pairs inside an `.Object` (root or element)
+	Array,  // iterating elements of an `.Array` under `tag_name` (`"item"` for non-grouped)
+}
+
+@(private = "file")
+Build_Frame :: struct {
+	tag_name:    string,          // for `.Array`: element tag name (`"item"` when non-grouped)
+	ns_mark:     int,             // `len(b.ns_stack)` to restore on frame pop (`-1` if none)
+	depth:       int,
+	parent_id:   i32,             // XDM node ID of container
+	elem_parent: i32,             // parent of `parent_id` for `.Comment_Inline` on element close
+	val_idx:     tape.Node_Index, // tape node of this container
+	cur:         tape.Node_Index, // next tape child index
+	end:         tape.Node_Index, // `tape.node_after(doc, container)`
+	kind:        Build_Frame_Kind,
+	is_element:  bool,
+}
+
+@(private)
+Step_Status :: enum u8 {
+	Ok,
+	Stopped,
+	Exceeded,
+}
+
+@(private)
+Step_Budget :: struct {
+	used:   u64,
+	rem:    u64,
+	left:   u64,
+	cancel: ^u32,
+}
+
+@(private)
+step_budget_init :: proc "contextless" (limit: u64, cancel: ^u32) -> Step_Budget {
+	chunk := min(limit, u64(1024)) if cancel != nil else limit
+	return {rem = chunk, left = limit - chunk, cancel = cancel}
+}
+
+@(private)
+step_budget_take :: #force_inline proc "contextless" (sb: ^Step_Budget) -> Step_Status {
+	sb.used += 1
+	if intrinsics.expect(sb.rem == 0, false) {
+		return step_budget_refill(sb)
+	}
+	sb.rem -= 1
+	return .Ok
+}
+
+@(private = "file", cold)
+step_budget_refill :: #force_no_inline proc "contextless" (sb: ^Step_Budget) -> Step_Status {
+	if sb.cancel != nil && intrinsics.atomic_load_explicit(sb.cancel, .Relaxed) != 0 {
+		return .Stopped
+	}
+	if sb.left == 0 {
+		return .Exceeded
+	}
+	chunk := min(sb.left, u64(1024)) if sb.cancel != nil else sb.left
+	sb.rem = chunk - 1
+	sb.left -= chunk
+	return .Ok
+}
+
+@(private = "file")
+Tree_Builder :: struct {
+	tree:                  ^Xdm_Tree,
+	doc:                   ^tape.Document,
+	start_at:              tape.Node_Index,
+	ns_stack:              [dynamic]Tree_Ns_Entry,
+	attr_scratch:          [dynamic]Raw_Attr,
+	scratch:               [dynamic]u8,
+	text_buf:              [dynamic]u8,
+	frames:                [dynamic]Build_Frame,
+	pending_text_parent:   i32,
+	pending_text_first:    string,
+	pending_text_is_start: bool,
+	need_ns:               bool,
+	is_markup:             bool,
+	found_start:           bool,
+	max_depth:             int,
+	max_nodes:             u32,
+	steps:                 Step_Budget,
+	err:                   Tree_Build_Error,
+}
+
+@(private = "file")
+take_build_step :: #force_inline proc "contextless" (b: ^Tree_Builder) -> bool {
+	st := step_budget_take(&b.steps)
+	if intrinsics.expect(st == .Ok, true) {
+		return true
+	}
+	b.err = .Stopped if st == .Stopped else .Budget
+	return false
+}
+
+@(private = "file")
+own_str :: proc(b: ^Tree_Builder, s: string) -> (res: string, ok: bool) {
+	if len(s) == 0 {
+		return "", true
+	}
+	cl, err := strings.clone(s, b.tree.alloc)
+	if err != nil {
+		b.err = .Memory
+		return "", false
+	}
+	if _, aerr := append(&b.tree.owned_strs, cl); aerr != nil {
+		delete(cl, b.tree.alloc)
+		b.err = .Memory
+		return "", false
+	}
+	return cl, true
+}
+
+@(private = "file")
+decode_tok_str :: proc(b: ^Tree_Builder, t: tape.Token, node_idx := tape.NO_NODE) -> (res: string, ok: bool) {
+	#partial switch t.kind {
+	case .Null, .Array, .Object, .End:
+		return "", true
+	case .True:
+		return "true", true
+	case .False:
+		return "false", true
+	case .Number:
+		s, st := tape.decode_text_into(b.doc, t, &b.scratch)
+		if st == .Ok {
+			if tape.aliases_buf(s, b.scratch[:]) {
+				return own_str(b, s)
+			}
+			return s, true
+		}
+		if st == .Out_Of_Memory {
+			b.err = .Memory
+			return "", false
+		}
+		// Fallback for binary floats (NaN/±Inf) or formats whose `decode` cannot spell a number token.
+		if b.doc.format != nil && b.doc.format.number != nil {
+			num, nok := tape.node_number(b.doc, node_idx)
+			if !nok {
+				num = b.doc.format.number(b.doc.src, t)
+			}
+			buf: [64]u8
+			switch num.kind {
+			case .Int:
+				return own_str(b, strconv.write_int(buf[:], i64(num.bits), 10))
+			case .Uint:
+				return own_str(b, strconv.write_uint(buf[:], num.bits, 10))
+			case .Float:
+				fs, owned, ferr := number_to_string(transmute(f64)num.bits, b.tree.alloc)
+				if ferr != nil {
+					b.err = .Memory
+					return "", false
+				}
+				if owned {
+					if _, aerr := append(&b.tree.owned_strs, fs); aerr != nil {
+						delete(fs, b.tree.alloc)
+						b.err = .Memory
+						return "", false
+					}
+				}
+				return fs, true
+			case .Wide:
+				return string(tape.span_bytes(b.doc, t.lo, t.n)), true
+			}
+		}
+		return string(tape.span_bytes(b.doc, t.lo, t.n)), true
+	case .String, .Plain, .Bytes:
+		s, st := tape.decode_text_into(b.doc, t, &b.scratch)
+		if st == .Ok {
+			if tape.aliases_buf(s, b.scratch[:]) {
+				return own_str(b, s)
+			}
+			return s, true
+		}
+		if st == .Out_Of_Memory {
+			b.err = .Memory
+			return "", false
+		}
+		return string(tape.span_bytes(b.doc, t.lo, t.n)), true
+	}
+	return "", true
+}
+
+@(private = "file")
+decode_node_str :: proc(b: ^Tree_Builder, idx: tape.Node_Index) -> (res: string, ok: bool) {
+	return decode_tok_str(b, b.doc.nodes[idx], idx)
+}
+
+@(private = "file")
+split_qname :: proc "contextless" (qname: string) -> (prefix, local: string) {
+	for i in 0 ..< len(qname) {
+		if qname[i] == ':' {
+			return qname[:i], qname[i + 1:]
+		}
+	}
+	return "", qname
+}
+
+@(private = "file")
+resolve_ns :: proc "contextless" (b: ^Tree_Builder, prefix: string) -> string {
+	if prefix == "xml" {
+		return XML_NAMESPACE_URI
+	}
+	for i := len(b.ns_stack) - 1; i >= 0; i -= 1 {
+		if b.ns_stack[i].prefix == prefix {
+			return b.ns_stack[i].uri
+		}
+	}
+	return ""
+}
+
+@(private = "file")
+add_node :: proc(b: ^Tree_Builder, n: Xdm_Node) -> (id: i32, ok: bool) {
+	if b.max_nodes > 0 && u32(len(b.tree.nodes)) >= b.max_nodes {
+		b.err = .Budget
+		return -1, false
+	}
+	if len(b.tree.nodes) >= int(max(i32)) {
+		b.err = .Memory
+		return -1, false
+	}
+	id = i32(len(b.tree.nodes))
+	if _, err := append(&b.tree.nodes, n); err != nil {
+		b.err = .Memory
+		return -1, false
+	}
+	return id, true
+}
+
+@(private = "file")
+link_child :: proc "contextless" (tree: ^Xdm_Tree, parent_id, child_id: i32) {
+	p := &tree.nodes[parent_id]
+	c := &tree.nodes[child_id]
+	c.parent = parent_id
+	c.prev_sibling = p.last_child
+	c.next_sibling = -1
+	if p.last_child >= 0 {
+		tree.nodes[p.last_child].next_sibling = child_id
+	} else {
+		p.first_child = child_id
+	}
+	p.last_child = child_id
+}
+
+@(private = "file")
+flush_pending_text :: proc(b: ^Tree_Builder) -> bool {
+	if b.pending_text_parent < 0 {
+		return true
+	}
+	parent_id := b.pending_text_parent
+	is_start := b.pending_text_is_start
+	b.pending_text_parent = -1
+	b.pending_text_is_start = false
+
+	val := b.pending_text_first
+	b.pending_text_first = ""
+	if len(b.text_buf) > 0 {
+		owned, ok := own_str(b, string(b.text_buf[:]))
+		clear(&b.text_buf)
+		if !ok { return false }
+		val = owned
+	}
+	if len(val) == 0 {
+		return true
+	}
+	tid, ok := add_node(b, {
+		kind         = .Text,
+		parent       = parent_id,
+		first_child  = -1,
+		last_child   = -1,
+		next_sibling = -1,
+		prev_sibling = -1,
+		value        = val,
+		tape_node    = tape.NO_NODE,
+	})
+	if !ok { return false }
+	link_child(b.tree, parent_id, tid)
+	if is_start {
+		b.tree.context_node = tid
+		b.found_start = true
+	}
+	return true
+}
+
+@(private = "file")
+append_pending_text :: proc(b: ^Tree_Builder, parent_id: i32, txt: string, is_start: bool) -> bool {
+	if len(txt) == 0 {
+		return true
+	}
+	if b.pending_text_parent != parent_id {
+		flush_pending_text(b) or_return
+		b.pending_text_parent = parent_id
+		b.pending_text_first = txt
+		b.pending_text_is_start = is_start
+		return true
+	}
+	if len(b.text_buf) == 0 {
+		if _, err := append(&b.text_buf, ..transmute([]u8)b.pending_text_first); err != nil {
+			b.err = .Memory
+			return false
+		}
+		b.pending_text_first = ""
+	}
+	if _, err := append(&b.text_buf, ..transmute([]u8)txt); err != nil {
+		b.err = .Memory
+		return false
+	}
+	if is_start {
+		b.pending_text_is_start = true
+	}
+	return true
+}
+
+@(private = "file")
+parse_comment_body :: proc "contextless" (span: []u8) -> string {
+	s := string(span)
+	if len(s) >= 7 && s[:4] == "<!--" && s[len(s) - 3:] == "-->" {
+		return s[4 : len(s) - 3]
+	}
+	return s
+}
+
+@(private = "file")
+parse_pi_parts :: proc "contextless" (span: []u8) -> (target, data: string) {
+	s := string(span)
+	if len(s) >= 4 && s[:2] == "<?" {
+		if s[len(s) - 2:] == "?>" {
+			s = s[2 : len(s) - 2]
+		} else if s[len(s) - 1] == '>' {
+			s = s[2 : len(s) - 1]
+		}
+	}
+	i := 0
+	for i < len(s) && !(s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+		i += 1
+	}
+	target = s[:i]
+	j := i
+	for j < len(s) && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n' || s[j] == '\r') {
+		j += 1
+	}
+	data = s[j:]
+	return target, data
+}
+
+@(private = "file")
+emit_misc_children :: proc(b: ^Tree_Builder, parent_id: i32, facts: []tape.Fact, kinds: tape.Facts) -> bool {
+	for f in facts {
+		if f.kind not_in kinds {
+			continue
+		}
+		flush_pending_text(b) or_return
+		take_build_step(b) or_return
+		span := tape.span_bytes(b.doc, f.lo, f.n)
+		if f.kind in tape.COMMENTS {
+			body := parse_comment_body(span)
+			cid, ok := add_node(b, {
+				kind         = .Comment,
+				parent       = parent_id,
+				first_child  = -1,
+				last_child   = -1,
+				next_sibling = -1,
+				prev_sibling = -1,
+				value        = body,
+				tape_node    = tape.NO_NODE,
+			})
+			if !ok { return false }
+			link_child(b.tree, parent_id, cid)
+		} else if f.kind == .Instruction || f.kind == .Instruction_Foot {
+			target, data := parse_pi_parts(span)
+			pid, ok := add_node(b, {
+				kind         = .Pi,
+				parent       = parent_id,
+				first_child  = -1,
+				last_child   = -1,
+				next_sibling = -1,
+				prev_sibling = -1,
+				name         = target,
+				local        = target,
+				value        = data,
+				tape_node    = tape.NO_NODE,
+			})
+			if !ok { return false }
+			link_child(b.tree, parent_id, pid)
+		}
+	}
+	return true
+}
+
+@(private = "file")
+emit_namespace_nodes :: proc(b: ^Tree_Builder, elem_id: i32) -> bool {
+	ns_lo := u32(len(b.tree.ns_nodes))
+	// Always include `xml` namespace node per XPath 1.0 §5.4.
+	xml_ns_id := add_node(b, {
+		kind         = .Namespace,
+		parent       = elem_id,
+		first_child  = -1,
+		last_child   = -1,
+		next_sibling = -1,
+		prev_sibling = -1,
+		name         = "xml",
+		local        = "xml",
+		value        = XML_NAMESPACE_URI,
+		tape_node    = tape.NO_NODE,
+	}) or_return
+	if _, err := append(&b.tree.ns_nodes, xml_ns_id); err != nil {
+		b.err = .Memory
+		return false
+	}
+	for i := len(b.ns_stack) - 1; i >= 0; i -= 1 {
+		ent := b.ns_stack[i]
+		if ent.prefix == "xml" {
+			continue
+		}
+		shadowed := false
+		for j := len(b.ns_stack) - 1; j > i; j -= 1 {
+			if b.ns_stack[j].prefix == ent.prefix {
+				shadowed = true
+				break
+			}
+		}
+		if shadowed || len(ent.uri) == 0 {
+			continue
+		}
+		nid := add_node(b, {
+			kind         = .Namespace,
+			parent       = elem_id,
+			first_child  = -1,
+			last_child   = -1,
+			next_sibling = -1,
+			prev_sibling = -1,
+			name         = ent.prefix,
+			local        = ent.prefix,
+			value        = ent.uri,
+			tape_node    = tape.NO_NODE,
+		}) or_return
+		if _, err := append(&b.tree.ns_nodes, nid); err != nil {
+			b.err = .Memory
+			return false
+		}
+	}
+	ns_count := len(b.tree.ns_nodes) - int(ns_lo)
+	if ns_count > int(max(u16)) {
+		b.err = .Budget
+		return false
+	}
+	b.tree.nodes[elem_id].ns_lo = ns_lo
+	b.tree.nodes[elem_id].ns_n = u16(ns_count)
+	return true
+}
+
+@(private = "file")
+open_element :: proc(
+	b: ^Tree_Builder,
+	parent_id: i32,
+	tag_name: string,
+	val_idx: tape.Node_Index,
+	depth: int,
+) -> bool {
+	if depth > b.max_depth {
+		b.err = .Depth
+		return false
+	}
+	flush_pending_text(b) or_return
+	take_build_step(b) or_return
+
+	facts := tape.facts_of(b.doc, val_idx)
+	if len(facts) > 0 {
+		emit_misc_children(b, parent_id, facts, {.Comment, .Instruction}) or_return
+	}
+
+	ns_mark := len(b.ns_stack)
+	attr_mark := len(b.attr_scratch)
+	defer (^runtime.Raw_Dynamic_Array)(&b.attr_scratch).len = attr_mark
+
+	known_ns_uri := ""
+	has_default_xmlns := false
+
+	for f in facts {
+		#partial switch f.kind {
+		case .Namespace:
+			if f.spelling <= u16(max(tape.Known_Namespace)) {
+				known_ns_uri = tape.KNOWN_NAMESPACES[tape.Known_Namespace(f.spelling)]
+			}
+		case .Attribute:
+			kt, vt := tape.attribute(b.doc, f)
+			aname := decode_tok_str(b, kt) or_return
+			aval := decode_tok_str(b, vt) or_return
+			if aname == "xmlns" {
+				has_default_xmlns = true
+				if _, err := append(&b.ns_stack, Tree_Ns_Entry{prefix = "", uri = aval}); err != nil {
+					b.err = .Memory
+					return false
+				}
+			} else if len(aname) > 6 && aname[:6] == "xmlns:" {
+				if _, err := append(&b.ns_stack, Tree_Ns_Entry{prefix = aname[6:], uri = aval}); err != nil {
+					b.err = .Memory
+					return false
+				}
+			} else {
+				if _, err := append(&b.attr_scratch, Raw_Attr{name = aname, value = aval}); err != nil {
+					b.err = .Memory
+					return false
+				}
+			}
+		}
+	}
+	if !has_default_xmlns && len(known_ns_uri) > 0 {
+		if _, err := append(&b.ns_stack, Tree_Ns_Entry{prefix = "", uri = known_ns_uri}); err != nil {
+			b.err = .Memory
+			return false
+		}
+	}
+
+	eprefix, elocal := split_qname(tag_name)
+	ens_uri := resolve_ns(b, eprefix)
+
+	elem_id := add_node(b, {
+		kind         = .Element,
+		parent       = parent_id,
+		first_child  = -1,
+		last_child   = -1,
+		next_sibling = -1,
+		prev_sibling = -1,
+		name         = tag_name,
+		local        = elocal,
+		ns_uri       = ens_uri,
+		tape_node    = val_idx,
+	}) or_return
+	link_child(b.tree, parent_id, elem_id)
+
+	if val_idx == b.start_at {
+		b.tree.context_node = elem_id
+		b.found_start = true
+	}
+
+	// Only materialize Namespace nodes when the compiled XPath expression uses `namespace::`.
+	if b.need_ns {
+		emit_namespace_nodes(b, elem_id) or_return
+	}
+
+	// Build attribute nodes.
+	attr_lo := u32(len(b.tree.attrs))
+	for a in b.attr_scratch[attr_mark:] {
+		aprefix, alocal := split_qname(a.name)
+		ans_uri := resolve_ns(b, aprefix) if len(aprefix) > 0 else ""
+		aid := add_node(b, {
+			kind         = .Attribute,
+			parent       = elem_id,
+			first_child  = -1,
+			last_child   = -1,
+			next_sibling = -1,
+			prev_sibling = -1,
+			name         = a.name,
+			local        = alocal,
+			ns_uri       = ans_uri,
+			value        = a.value,
+			tape_node    = tape.NO_NODE,
+		}) or_return
+		if _, err := append(&b.tree.attrs, aid); err != nil {
+			b.err = .Memory
+			return false
+		}
+		is_id_attr := a.name == "xml:id" || (b.tree.fold && ascii_eq_ci(a.name, "id")) || (!b.tree.fold && a.name == "id")
+		if is_id_attr && len(a.value) > 0 {
+			if _, exists := b.tree.id_map[a.value]; !exists {
+				if rerr := reserve(&b.tree.id_map, len(b.tree.id_map) + 1); rerr != nil {
+					b.err = .Memory
+					return false
+				}
+				b.tree.id_map[a.value] = elem_id
+			}
+		}
+	}
+	b.tree.nodes[elem_id].attr_lo = attr_lo
+	b.tree.nodes[elem_id].attr_n = u32(len(b.tree.attrs)) - attr_lo
+
+	// Push container frame onto explicit work stack, or finish leaf element immediately.
+	vnode := b.doc.nodes[val_idx]
+	if vnode.kind == .Object || vnode.kind == .Array {
+		fkind := Build_Frame_Kind.Object if vnode.kind == .Object else Build_Frame_Kind.Array
+		if _, err := append(&b.frames, Build_Frame{
+			kind        = fkind,
+			tag_name    = "item",
+			parent_id   = elem_id,
+			elem_parent = parent_id,
+			val_idx     = val_idx,
+			cur         = val_idx + 1,
+			end         = tape.node_after(b.doc, val_idx),
+			ns_mark     = ns_mark,
+			depth       = depth + 1,
+			is_element  = true,
+		}); err != nil {
+			b.err = .Memory
+			return false
+		}
+		return true
+	}
+
+	if vnode.kind != .Null {
+		txt := decode_node_str(b, val_idx) or_return
+		if len(txt) > 0 {
+			tid := add_node(b, {
+				kind         = .Text,
+				parent       = elem_id,
+				first_child  = -1,
+				last_child   = -1,
+				next_sibling = -1,
+				prev_sibling = -1,
+				value        = txt,
+				tape_node    = tape.NO_NODE,
+			}) or_return
+			link_child(b.tree, elem_id, tid)
+		}
+	}
+
+	if len(facts) > 0 {
+		emit_misc_children(b, elem_id, facts, {.Comment_Foot, .Instruction_Foot}) or_return
+		emit_misc_children(b, parent_id, facts, {.Comment_Inline}) or_return
+	}
+	(^runtime.Raw_Dynamic_Array)(&b.ns_stack).len = ns_mark
+	return true
+}
+
+@(private = "file")
+close_frame :: proc(b: ^Tree_Builder, f: Build_Frame) -> bool {
+	flush_pending_text(b) or_return
+	pop(&b.frames)
+	if f.is_element {
+		facts := tape.facts_of(b.doc, f.val_idx)
+		if len(facts) > 0 {
+			emit_misc_children(b, f.parent_id, facts, {.Comment_Foot, .Instruction_Foot}) or_return
+			emit_misc_children(b, f.elem_parent, facts, {.Comment_Inline}) or_return
+		}
+		if f.ns_mark >= 0 {
+			(^runtime.Raw_Dynamic_Array)(&b.ns_stack).len = f.ns_mark
+		}
+	}
+	return true
+}
+
+@(private = "file")
+run_build_frames :: proc(b: ^Tree_Builder) -> bool {
+	for len(b.frames) > 0 {
+		top_idx := len(b.frames) - 1
+		f := b.frames[top_idx]
+
+		switch f.kind {
+		case .Object:
+			if f.cur + 1 >= f.end {
+				close_frame(b, f) or_return
+				continue
+			}
+			kn := b.doc.nodes[f.cur]
+			if kn.role != .Key {
+				b.frames[top_idx].cur = tape.node_after(b.doc, f.cur)
+				continue
+			}
+			key_idx := f.cur
+			val_idx := key_idx + 1
+			next := tape.node_after(b.doc, val_idx)
+			b.frames[top_idx].cur = next
+
+			if b.is_markup && kn.spelling & tape.SPELLING_TEXT_KEY != 0 {
+				tfacts := tape.facts_of(b.doc, val_idx)
+				if len(tfacts) > 0 {
+					emit_misc_children(b, f.parent_id, tfacts, {.Comment, .Instruction}) or_return
+				}
+				vn := b.doc.nodes[val_idx]
+				if vn.kind != .Null && vn.kind < .Array {
+					txt := decode_node_str(b, val_idx) or_return
+					append_pending_text(b, f.parent_id, txt, val_idx == b.start_at) or_return
+				}
+				if len(tfacts) > 0 {
+					emit_misc_children(b, f.parent_id, tfacts, {.Comment_Foot, .Instruction_Foot, .Comment_Inline}) or_return
+				}
+			} else {
+				flush_pending_text(b) or_return
+				kname := decode_node_str(b, key_idx) or_return
+				if b.doc.nodes[val_idx].kind == .Array {
+					if _, err := append(&b.frames, Build_Frame{
+						kind       = .Array,
+						parent_id  = f.parent_id,
+						val_idx    = val_idx,
+						cur        = val_idx + 1,
+						end        = next,
+						tag_name   = kname,
+						ns_mark    = -1,
+						depth      = f.depth,
+						is_element = false,
+					}); err != nil {
+						b.err = .Memory
+						return false
+					}
+				} else {
+					open_element(b, f.parent_id, kname, val_idx, f.depth) or_return
+				}
+			}
+
+		case .Array:
+			if f.cur >= f.end {
+				close_frame(b, f) or_return
+				continue
+			}
+			item := f.cur
+			b.frames[top_idx].cur = tape.node_after(b.doc, item)
+			open_element(b, f.parent_id, f.tag_name, item, f.depth) or_return
+		}
+	}
+	return true
+}
+
+@(require_results)
+build_tree :: proc(
+	doc: ^tape.Document,
+	start_node: tape.Node_Index,
+	fold: bool,
+	need_ns: bool,
+	budget: tape.Budget,
+	cancel: ^u32,
+	allocator: runtime.Allocator,
+) -> (tree: Xdm_Tree, steps_used: u64, err: Tree_Build_Error) {
+	tree = {
+		doc          = doc,
+		nodes        = make([dynamic]Xdm_Node, allocator),
+		attrs        = make([dynamic]i32, allocator),
+		ns_nodes     = make([dynamic]i32, allocator),
+		id_map       = make(map[string]i32, allocator),
+		owned_strs   = make([dynamic]string, allocator),
+		context_node = 0,
+		fold         = fold,
+		alloc        = allocator,
+	}
+	if doc == nil || len(doc.nodes) == 0 {
+		return tree, 0, .None
+	}
+	if int(start_node) >= len(doc.nodes) {
+		destroy_tree(&tree)
+		return {}, 0, .Invalid_Start
+	}
+
+	// If `start_node` is a grouped `.Array` under an object key, project that array as the tree root
+	// rather than silently falling back to Document Root.
+	root_src := tape.ROOT
+	if start_node != tape.ROOT && doc.nodes[start_node].kind == .Array && doc.nodes[start_node - 1].role == .Key {
+		root_src = start_node
+	}
+
+	eff_depth := int(budget.depth) if budget.depth > 0 else int(tape.DEFAULT_DEPTH)
+	max_steps := budget.steps if budget.steps > 0 else DEFAULT_MAX_STEPS
+
+	b := Tree_Builder {
+		tree                = &tree,
+		doc                 = doc,
+		start_at            = start_node,
+		pending_text_parent = -1,
+		need_ns             = need_ns,
+		is_markup           = doc.format != nil && .Attribute in doc.format.facts,
+		found_start         = start_node == root_src,
+		max_depth           = eff_depth,
+		max_nodes           = budget.nodes,
+		steps               = step_budget_init(max_steps, cancel),
+	}
+	b.ns_stack.allocator = allocator
+	b.attr_scratch.allocator = allocator
+	b.scratch.allocator = allocator
+	b.text_buf.allocator = allocator
+	b.frames.allocator = allocator
+	defer {
+		delete(b.ns_stack)
+		delete(b.attr_scratch)
+		delete(b.scratch)
+		delete(b.text_buf)
+		delete(b.frames)
+	}
+
+	// Node 0: XDM Document Root.
+	root_id, rok := add_node(&b, {
+		kind         = .Root,
+		parent       = -1,
+		first_child  = -1,
+		last_child   = -1,
+		next_sibling = -1,
+		prev_sibling = -1,
+		tape_node    = root_src,
+	})
+	if !rok {
+		destroy_tree(&tree)
+		return {}, b.steps.used, b.err
+	}
+
+	root_facts := tape.facts_of(doc, root_src)
+	if len(root_facts) > 0 {
+		if !emit_misc_children(&b, root_id, root_facts, {.Comment, .Instruction}) {
+			destroy_tree(&tree)
+			return {}, b.steps.used, b.err
+		}
+	}
+
+	rnode := doc.nodes[root_src]
+	ok := true
+	if rnode.kind == .Object || rnode.kind == .Array {
+		fkind := Build_Frame_Kind.Object if rnode.kind == .Object else Build_Frame_Kind.Array
+		if _, aerr := append(&b.frames, Build_Frame{
+			kind       = fkind,
+			tag_name   = "item",
+			parent_id  = root_id,
+			val_idx    = root_src,
+			cur        = root_src + 1,
+			end        = tape.node_after(doc, root_src),
+			ns_mark    = -1,
+			depth      = 0,
+			is_element = false,
+		}); aerr != nil {
+			b.err = .Memory
+			ok = false
+		} else {
+			ok = run_build_frames(&b)
+		}
+	} else if rnode.kind != .Null {
+		txt, tok := decode_node_str(&b, root_src)
+		if !tok {
+			ok = false
+		} else if len(txt) > 0 {
+			tid, aok := add_node(&b, {
+				kind         = .Text,
+				parent       = root_id,
+				first_child  = -1,
+				last_child   = -1,
+				next_sibling = -1,
+				prev_sibling = -1,
+				value        = txt,
+				tape_node    = root_src,
+			})
+			if !aok {
+				ok = false
+			} else {
+				link_child(&tree, root_id, tid)
+			}
+		}
+	}
+	if !ok {
+		destroy_tree(&tree)
+		return {}, b.steps.used, b.err
+	}
+
+	if len(root_facts) > 0 {
+		if !emit_misc_children(&b, root_id, root_facts, {.Comment_Foot, .Instruction_Foot, .Comment_Inline}) {
+			destroy_tree(&tree)
+			return {}, b.steps.used, b.err
+		}
+	}
+	if !b.found_start {
+		destroy_tree(&tree)
+		return {}, b.steps.used, .Invalid_Start
+	}
+	return tree, b.steps.used, .None
+}
+
+@(private)
+ascii_eq_ci :: proc "contextless" (a, b: string) -> bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i in 0 ..< len(a) {
+		x, y := a[i], b[i]
+		if x != y && !(x | 0x20 == y | 0x20 && (x | 0x20) - 'a' < 26) {
+			return false
+		}
+	}
+	return true
+}
+
+// Computes the XPath 1.0 string-value of node `id` (concatenation of descendant Text nodes for Root/Element).
+@(private)
+node_string_value :: proc(tree: ^Xdm_Tree, id: i32, alloc: runtime.Allocator) -> (s: string, owned: bool, err: runtime.Allocator_Error) {
+	if id < 0 || int(id) >= len(tree.nodes) {
+		return "", false, nil
+	}
+	n := &tree.nodes[id]
+	if n.kind != .Root && n.kind != .Element {
+		return n.value, false, nil
+	}
+	// Fast path: single Text child.
+	if n.first_child >= 0 && n.first_child == n.last_child && tree.nodes[n.first_child].kind == .Text {
+		return tree.nodes[n.first_child].value, false, nil
+	}
+	if n.first_child < 0 {
+		return "", false, nil
+	}
+
+	// Iterative DFS concatenation of all descendant Text nodes.
+	b := strings.builder_make(alloc)
+	stack: [dynamic]i32
+	stack.allocator = alloc
+	defer delete(stack)
+
+	cur := n.first_child
+	for cur >= 0 {
+		cn := &tree.nodes[cur]
+		if cn.kind == .Text {
+			if _, werr := append(&b.buf, ..transmute([]u8)cn.value); werr != nil {
+				strings.builder_destroy(&b)
+				return "", false, werr
+			}
+		} else if cn.kind == .Element && cn.first_child >= 0 {
+			if cn.next_sibling >= 0 {
+				if _, aerr := append(&stack, cn.next_sibling); aerr != nil {
+					strings.builder_destroy(&b)
+					return "", false, aerr
+				}
+			}
+			cur = cn.first_child
+			continue
+		}
+		if cn.next_sibling >= 0 {
+			cur = cn.next_sibling
+		} else if len(stack) > 0 {
+			cur = pop(&stack)
+		} else {
+			cur = -1
+		}
+	}
+	return strings.to_string(b), true, nil
+}

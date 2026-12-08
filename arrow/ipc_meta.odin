@@ -7,13 +7,13 @@ import "stury:lib/core/tape"
 
 // Parses an Arrow IPC File or Stream header/footer and batch descriptors without reading column buffers.
 @(private, require_results)
-parse_metadata :: proc(src: []u8, spec: Spec, allocator := context.allocator, max_depth := u64(0), budget := tape.Budget{}) -> (info: File_Info, err: tape.Error) {
+parse_metadata :: proc(src: []u8, spec: Spec, allocator := context.allocator, max_depth := u64(0), budget := tape.Budget{}, mem_used_out: ^u64 = nil) -> (info: File_Info, err: tape.Error) {
 	info.allocator = allocator
 	switch spec {
 	case .File:
-		return parse_file_metadata(src, max_depth, budget, allocator)
+		return parse_file_metadata(src, max_depth, budget, allocator, mem_used_out)
 	case .Stream:
-		return parse_stream_metadata(src, max_depth, budget, allocator)
+		return parse_stream_metadata(src, max_depth, budget, allocator, mem_used_out)
 	}
 	return {}, tape.Bad_Option{"spec"}
 }
@@ -198,11 +198,17 @@ decode_record_batch_table :: proc(
 }
 
 @(private = "file", require_results)
-parse_file_metadata :: proc(src: []u8, max_depth: u64, budget: tape.Budget, allocator: runtime.Allocator) -> (File_Info, tape.Error) {
+parse_file_metadata :: proc(src: []u8, max_depth: u64, budget: tape.Budget, allocator: runtime.Allocator, mem_used_out: ^u64 = nil) -> (File_Info, tape.Error) {
 	info := File_Info{allocator = allocator}
 	ok_ret := false
-	defer if !ok_ret {
-		destroy_file_info(&info)
+	mem_used := u64(0)
+	defer {
+		if mem_used_out != nil {
+			mem_used_out^ = mem_used
+		}
+		if !ok_ret {
+			destroy_file_info(&info)
+		}
 	}
 	ft, footer_buf, footer_off, ferr := open_file_footer(src)
 	if ferr != nil {
@@ -212,7 +218,6 @@ parse_file_metadata :: proc(src: []u8, max_depth: u64, budget: tape.Budget, allo
 	if st_state != .Present {
 		return {}, fault_at(footer_off, .Bad_Flatbuffer if st_state == .Corrupt else .Missing_Schema)
 	}
-	mem_used := u64(0)
 	sch, sch_err := decode_schema_table(st, footer_off, max_depth, budget, &mem_used, allocator)
 	if sch_err != nil {
 		return {}, sch_err
@@ -310,7 +315,7 @@ parse_file_metadata :: proc(src: []u8, max_depth: u64, budget: tape.Budget, allo
 }
 
 @(private = "file", require_results)
-parse_stream_metadata :: proc(src: []u8, max_depth: u64, budget: tape.Budget, allocator: runtime.Allocator) -> (File_Info, tape.Error) {
+parse_stream_metadata :: proc(src: []u8, max_depth: u64, budget: tape.Budget, allocator: runtime.Allocator, mem_used_out: ^u64 = nil) -> (File_Info, tape.Error) {
 	info := File_Info{allocator = allocator}
 	if len(src) < 8 {
 		return {}, fault_at(0, .Truncated)
@@ -321,6 +326,9 @@ parse_stream_metadata :: proc(src: []u8, max_depth: u64, budget: tape.Budget, al
 	batches := make([dynamic]Record_Batch_Meta, allocator)
 	ok_ret := false
 	defer {
+		if mem_used_out != nil {
+			mem_used_out^ = mem_used
+		}
 		if !ok_ret {
 			for b in batches {
 				delete(b.nodes, allocator)

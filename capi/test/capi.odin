@@ -1472,3 +1472,62 @@ capi_overlay_set_raw_rejects_sibling_injection_and_dag_output_respects_budget ::
 		testing.expect_value(t, err.code, capi.Err_Code.Budget)
 	}
 }
+
+@(test)
+capi_html_rewriter_reclaims_unfired_end_tag_bridges :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	a := capi.stury_arena_new()
+	testing.expect(t, a != nil)
+	defer capi.stury_arena_free(a)
+
+	sink_noop :: proc "c" (_: rawptr, _: [^]u8, _: c.size_t) -> bool { return true }
+	on_end :: proc "c" (ctx: rawptr, _: ^engine.Html_Rewriter_End_Tag) -> bool {
+		(^int)(ctx)^ += 1
+		return true
+	}
+	on_void :: proc "c" (ctx: rawptr, el: ^capi.C_Html_El) -> bool {
+		return capi.stury_html_el_on_end_tag(el, on_end, ctx).code == .Ok
+	}
+	on_rm :: proc "c" (ctx: rawptr, el: ^capi.C_Html_El) -> bool {
+		if capi.stury_html_el_on_end_tag(el, on_end, ctx).code != .Ok { return false }
+		capi.stury_html_el_remove(el)
+		return true
+	}
+	on_keep :: proc "c" (ctx: rawptr, el: ^capi.C_Html_El) -> bool {
+		if capi.stury_html_el_on_end_tag(el, on_end, ctx).code != .Ok { return false }
+		capi.stury_html_el_remove_and_keep_content(el)
+		return true
+	}
+	on_rep :: proc "c" (ctx: rawptr, el: ^capi.C_Html_El) -> bool {
+		if capi.stury_html_el_on_end_tag(el, on_end, ctx).code != .Ok { return false }
+		p, n := c_slice("X")
+		return capi.stury_html_el_replace(el, p, n, false).code == .Ok
+	}
+
+	rw: ^capi.C_Html_Rewriter
+	testing.expect_value(t, capi.stury_html_rewriter_new(a, nil, sink_noop, nil, &rw).code, capi.Err_Code.Ok)
+	defer capi.stury_html_rewriter_free(rw)
+
+	hits := 0
+	for pair in ([]struct { sel: string, fn: capi.C_Html_El_Fn }{
+		{"img", on_void},
+		{"br", on_void},
+		{"span.rm", on_rm},
+		{"div.keep", on_keep},
+		{"p.rep", on_rep},
+		{"a.ok", on_void},
+	}) {
+		sp, sn := c_slice(pair.sel)
+		testing.expect_value(t, capi.stury_html_rewriter_on_element(a, rw, sp, sn, pair.fn, &hits).code, capi.Err_Code.Ok)
+	}
+
+	chunk := `<img src="x"><br><span class="rm">x</span><div class="keep">y</div><p class="rep">z</p><a class="ok">w</a>`
+	cp, cn := c_slice(chunk)
+	for _ in 0 ..< 50 {
+		testing.expect_value(t, capi.stury_html_rewriter_write(a, rw, cp, cn).code, capi.Err_Code.Ok)
+		testing.expect(t, rw.end_head == nil)
+	}
+	testing.expect_value(t, capi.stury_html_rewriter_end(a, rw).code, capi.Err_Code.Ok)
+	testing.expect(t, rw.end_head == nil)
+	testing.expect_value(t, hits, 50)
+}

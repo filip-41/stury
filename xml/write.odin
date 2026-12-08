@@ -25,7 +25,8 @@ Refused :: write.Refused
 // own, but for those that hold text of their own. `ascii` escapes non-ASCII code points in text and attribute values as
 // lowercase hexadecimal character references (`&#x...;`). A value with no XML spelling is `Refused` with its node: a root
 // that is no object of one member, a key that is no name, an empty or nested array, a number with no decimal text and a
-// text with a control character. `sort_keys` and `framing` are `Bad_Option`.
+// text with a control character. Passing `Xml_Options{root = name}` wraps any value (including scalars, arrays, and
+// 0- or multi-key objects) in a synthetic `<name>...</name>` element. `sort_keys` and `framing` are `Bad_Option`.
 write :: proc(doc: ^tape.Document, spec := Spec.Xml, opts := Write_Options{}, allocator := context.allocator) -> (text: []u8, dropped: tape.Facts, err: Write_Error) {
 	return write.to_buffer_raw(doc, u8(spec), opts, allocator, write_out)
 }
@@ -43,6 +44,14 @@ write_materialized :: proc(doc: ^tape.Document, allocator: runtime.Allocator) ->
 	return write.to_buffer_raw(doc, u8(Spec.Xml), {}, allocator, write_out_materialized)
 }
 
+// Writes an XML element subtree at `node` under QName `qname` (used internally by XInclude XPointer extraction).
+// Unlike public `Xml_Options.root`, accepts namespace-prefixed QNames (`ns:item`) and omits outer sibling comments.
+@(private)
+write_xpointer_element :: proc(doc: ^tape.Document, node: tape.Node_Index, qname: string, allocator: runtime.Allocator) -> (text: []u8, err: Write_Error) {
+	text, _, err = write.to_buffer_raw(doc, u8(Spec.Xml), {node = node, format = tape.Xml_Options{root = qname}}, allocator, write_out_xpointer)
+	return
+}
+
 // The token writer: a caller writes an XML text one token at a time, the tokens of an object of one member, the root
 // element, as `write` takes it. An element is laid out by all its children, so the tokens are held as a document, the
 // whole text, and `write` lays it out at `writer_end`. A refusal of `token` and of an unfinished text counts every
@@ -55,11 +64,11 @@ Writer :: struct {
 }
 
 // Starts `w` to write a text of `spec` under `opts` into `sink`, or into a buffer from `allocator` when `sink` has no
-// procedure, which `writer_end` returns. `opts.node`, `opts.framing` and `opts.format` are `Bad_Option`, and so are
-// options `write` refuses.
+// procedure, which `writer_end` returns. `opts.node` and `opts.framing` are `Bad_Option`, and so are options `write`
+// refuses (`Xml_Options{root = ...}` is accepted).
 @(require_results)
 writer_start :: proc(w: ^Writer, spec := Spec.Xml, opts := Write_Options{}, sink := io.Writer{}, allocator := context.allocator) -> Write_Error {
-	write_check(u8(spec), opts) or_return
+	write_check_flags(u8(spec), opts, {.Indent, .Ascii, .Xml_Format}) or_return
 	return write.tape_writer_start(&w.tw, u8(spec), opts, sink, allocator, write_out)
 }
 
@@ -85,16 +94,29 @@ writer_drop :: proc(w: ^Writer) {
 	write.tape_writer_drop(&w.tw)
 }
 
+@(private = "file")
+Frame_Flag :: enum u8 {
+	Array,
+	Root,
+	Synthetic_Root,
+	Pretty,
+	Text, // the element holds text, so a line end between its children is text
+}
+
+@(private = "file")
+Frame_Flags :: bit_set[Frame_Flag; u8]
+
 // An open container of the walk: the node whose key names its elements, what it is, and for an element the level its
 // tag stands at and whether its children go each on a line of their own.
 @(private)
 Open_Frame :: struct {
-	name:   tape.Node_Index,
-	level:  int,
-	array:  bool,
-	root:   bool,
-	pretty: bool,
-	text:   bool, // the element holds text, so a line end between its children is text
+	custom_name: string, // synthetic element name (`Xml_Options.root` or `"item"` for wrapped root arrays)
+	level:       int,
+	name:        tape.Node_Index,
+	flags:       Frame_Flags,
+}
+when size_of(rawptr) == 8 {
+	#assert(size_of(Open_Frame) == 32)
 }
 
 // The facts XML writes of any document holding them.
@@ -115,6 +137,7 @@ Writing :: struct {
 	stack:       [^]Open_Frame,
 	stack_n:     int,
 	stack_held:  int,
+	root_name:   string, // non-empty when `Xml_Options.root` synthesizes a `<root_name>...</root_name>` wrapper
 	width:       int, // bytes of indent a level
 	fill:        u64, // eight bytes of indent
 	xml:         bool, // the document is a real XML read, whose names/texts/attributes/instructions are XML's own
@@ -123,23 +146,47 @@ Writing :: struct {
 	has_doctype: bool, // a prolog `<!DOCTYPE ...>` has already been emitted
 	open:        bool, // a start tag is written but for its `>`
 	wrote:       bool,
-	pretty:      bool, // the text is indented
-	ascii:       bool, // escape non-ASCII code points as `&#x...;`
+	pretty:          bool, // the text is indented
+	ascii:           bool, // escape non-ASCII code points as `&#x...;`
+	is_doc_root:     bool, // writing from `tape.ROOT` (epilog foot comments go outside `</root>`)
+	skip_outer_misc: bool, // omit sibling comments/PIs outside the root element (XPointer subtree write)
 }
 
 @(private)
 write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Options, allocator: runtime.Allocator) -> (tape.Facts, write.Error) {
-	return write_out_mode(out, doc, spec, opts, allocator, false)
+	return write_out_mode(out, doc, spec, opts, allocator, false, false)
 }
 
 @(private = "file")
 write_out_materialized :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Options, allocator: runtime.Allocator) -> (tape.Facts, write.Error) {
-	return write_out_mode(out, doc, spec, opts, allocator, true)
+	return write_out_mode(out, doc, spec, opts, allocator, true, false)
 }
 
 @(private = "file")
-write_out_mode :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Options, allocator: runtime.Allocator, force_escaped: bool) -> (tape.Facts, write.Error) {
-	if e := write_check(spec, opts); e != nil {
+write_out_xpointer :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Options, allocator: runtime.Allocator) -> (tape.Facts, write.Error) {
+	return write_out_mode(out, doc, spec, opts, allocator, false, true)
+}
+
+@(private = "file")
+is_qname :: proc "contextless" (s: string) -> bool {
+	if len(s) == 0 || s == TEXT_KEY {
+		return false
+	}
+	for i in 0 ..< len(s) {
+		if s[i] == ':' {
+			return is_name(s[:i]) && is_name(s[i + 1:])
+		}
+	}
+	return is_name(s)
+}
+
+@(private = "file")
+write_out_mode :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Options, allocator: runtime.Allocator, force_escaped: bool, xpointer_elem: bool) -> (tape.Facts, write.Error) {
+	if xpointer_elem {
+		if xo, ok := opts.format.(tape.Xml_Options); !ok || !is_qname(xo.root) {
+			return {}, tape.Bad_Option{"root"}
+		}
+	} else if e := write_check(spec, opts); e != nil {
 		return {}, e
 	}
 	w: write.Tree
@@ -148,7 +195,11 @@ write_out_mode :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Wri
 	if e := write.tree_start(&w, doc, opts, HELD, allocator, frames[:]); e != nil {
 		return {}, e
 	}
-	if doc.nodes[opts.node].kind != .Object || tape.child_count(doc, opts.node, doc.nodes[opts.node]) != 1 {
+	root_name := ""
+	if xo, ok := opts.format.(tape.Xml_Options); ok {
+		root_name = xo.root
+	}
+	if len(root_name) == 0 && (doc.nodes[opts.node].kind != .Object || tape.child_count(doc, opts.node, doc.nodes[opts.node]) != 1) {
 		w.err = write.Refused{opts.node, .No_Spelling}
 	} else {
 		width, fill := int(opts.indent), u64(0x2020202020202020)
@@ -159,11 +210,14 @@ write_out_mode :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Wri
 		s := Writing{
 			out = out, w = &w, doc = doc,
 			stack = &inline_stack[0], stack_held = OPEN_INLINE,
+			root_name = root_name,
 			width = width, fill = fill,
 			xml = x, raw_xml = x && !force_escaped && !opts.ascii && doc.flags & {.Held, .Tolerated} == {},
 			has_misc = doc.present & (tape.COMMENTS + {.Instruction, .Instruction_Foot}) != {},
 			pretty = !write.compact(opts),
 			ascii = opts.ascii,
+			is_doc_root = opts.node == tape.ROOT && !xpointer_elem,
+			skip_outer_misc = xpointer_elem,
 		}
 		defer hook.free_stack(s.stack, s.stack_held, OPEN_INLINE, allocator)
 		facts, tables := write.tree_facts(&w), write.tree_tables(&w)
@@ -212,7 +266,18 @@ push_open :: #force_inline proc(s: ^Writing, frame: Open_Frame) -> bool #no_boun
 // Refuses a `spec` XML does not have and the options XML writes no text under.
 @(private)
 write_check :: proc "contextless" (spec: u8, opts: Write_Options) -> Write_Error {
-	return write.check_options(spec, u8(max(Spec)), opts, {.Indent, .Ascii, .Node})
+	return write_check_flags(spec, opts, {.Indent, .Ascii, .Node, .Xml_Format})
+}
+
+@(private = "file")
+write_check_flags :: proc "contextless" (spec: u8, opts: Write_Options, allowed: write.Option_Flags) -> Write_Error {
+	write.check_options(spec, u8(max(Spec)), opts, allowed) or_return
+	if xo, ok := opts.format.(tape.Xml_Options); ok && len(xo.root) > 0 {
+		if !is_valid_name(xo.root) {
+			return tape.Bad_Option{"root"}
+		}
+	}
+	return nil
 }
 
 @(private = "file")
@@ -255,13 +320,7 @@ xml_room :: #force_inline proc(out: ^write.Out, n: int) -> (p: [^]u8, ok: bool) 
 
 // Writes `</name>` in a single `room` reservation when `len(name) + 3 <= write.ROOM_MAX`.
 @(private = "file")
-put_close_tag :: #force_inline proc(out: ^write.Out, w: ^write.Tree, name_node: tape.Node_Index, cell := false) #no_bounds_check {
-	name: string
-	if cell {
-		name, _ = write.text_of_token(w, w.cell)
-	} else {
-		name, _ = write.text_of(w, name_node)
-	}
+put_close_name :: #force_inline proc(out: ^write.Out, w: ^write.Tree, name: string) #no_bounds_check {
 	n := len(name)
 	if n + 3 <= write.ROOM_MAX {
 		p, ok := xml_room(out, n + 3)
@@ -278,6 +337,17 @@ put_close_tag :: #force_inline proc(out: ^write.Out, w: ^write.Tree, name_node: 
 	put_str(out, "</")
 	put_str(out, name)
 	write.put_byte(out, '>')
+}
+
+@(private = "file")
+put_close_tag :: #force_inline proc(out: ^write.Out, w: ^write.Tree, name_node: tape.Node_Index, cell := false) #no_bounds_check {
+	name: string
+	if cell {
+		name, _ = write.text_of_token(w, w.cell)
+	} else {
+		name, _ = write.text_of(w, name_node)
+	}
+	put_close_name(out, w, name)
 }
 
 // Writes `<name/>` in one room reservation when it fits.
@@ -301,14 +371,15 @@ put_empty_tag :: #force_inline proc(out: ^write.Out, name: string) #no_bounds_ch
 }
 
 @(private = "file")
-emit_open_tag :: #force_inline proc(s: ^Writing, attr_buf: ^[dynamic]u8, name: string, facts: []tape.Fact, $SELF_CLOSE, $FACTS, $ESCAPED: bool) -> bool {
+emit_open_tag :: #force_inline proc(s: ^Writing, attr_buf: ^[dynamic]u8, name: string, facts: []tape.Fact, $SELF_CLOSE, $FACTS, $ESCAPED: bool, allow_prolog := false) -> bool {
 	when FACTS {
 		when ESCAPED {
 			if len(facts) > 0 {
-				return put_open_and_attrs_escaped(s, attr_buf, name, facts, SELF_CLOSE, s.ascii)
+				return put_open_and_attrs_escaped(s, attr_buf, name, facts, SELF_CLOSE, s.ascii, allow_prolog)
 			}
 		} else {
 			_ = attr_buf
+			_ = allow_prolog
 			if s.xml && len(facts) > 0 {
 				put_open_and_attrs(s, name, facts, SELF_CLOSE)
 				return true
@@ -317,6 +388,7 @@ emit_open_tag :: #force_inline proc(s: ^Writing, attr_buf: ^[dynamic]u8, name: s
 	} else {
 		_ = attr_buf
 		_ = facts
+		_ = allow_prolog
 	}
 	when SELF_CLOSE {
 		put_empty_tag(s.out, name)
@@ -350,13 +422,44 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PRETTY, $ESCAPED: bool) {
 		if step.kind == .Close {
 			s.stack_n -= 1
 			top := s.stack[s.stack_n]
-			if top.root {
+			if .Synthetic_Root in top.flags {
+				if !s.is_doc_root {
+					feet := (s.has_misc && has_foot(step.facts)) when FACTS else false
+					if s.open && !feet {
+						put_str(out, "/>")
+						s.open = false
+					} else {
+						if s.has_misc {
+							emit_misc(s, step.facts, {.Comment_Foot, .Instruction_Foot}, top.level + 1, .Pretty in top.flags, false, FACTS)
+						}
+						begin(s, top.level, .Pretty in top.flags, PRETTY)
+						put_close_name(out, w, s.root_name)
+					}
+					if s.has_misc && !s.skip_outer_misc {
+						emit_misc(s, step.facts, {.Comment_Inline}, 0, false, false, FACTS)
+					}
+					continue
+				}
+				if s.open {
+					put_str(out, "/>")
+					s.open = false
+				} else {
+					begin(s, top.level, .Pretty in top.flags, PRETTY)
+					put_close_name(out, w, s.root_name)
+				}
+				if s.has_misc {
+					emit_misc(s, step.facts, {.Comment_Foot, .Instruction_Foot}, 0, PRETTY, true, FACTS)
+					emit_misc(s, step.facts, {.Comment_Inline}, 0, false, false, FACTS)
+				}
+				continue
+			}
+			if .Root in top.flags {
 				if s.has_misc {
 					emit_misc(s, step.facts, {.Comment_Foot, .Instruction_Foot}, 0, PRETTY, true, FACTS)
 				}
 				continue
 			}
-			if top.array {
+			if .Array in top.flags {
 				continue
 			}
 			feet := (s.has_misc && has_foot(step.facts)) when FACTS else false
@@ -365,10 +468,14 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PRETTY, $ESCAPED: bool) {
 				s.open = false
 			} else {
 				if s.has_misc {
-					emit_misc(s, step.facts, {.Comment_Foot, .Instruction_Foot}, top.level + 1, top.pretty, false, FACTS)
+					emit_misc(s, step.facts, {.Comment_Foot, .Instruction_Foot}, top.level + 1, .Pretty in top.flags, false, FACTS)
 				}
-				begin(s, top.level, top.pretty, PRETTY)
-				put_close_tag(out, w, top.name)
+				begin(s, top.level, .Pretty in top.flags, PRETTY)
+				if len(top.custom_name) > 0 {
+					put_close_name(out, w, top.custom_name)
+				} else {
+					put_close_tag(out, w, top.name)
+				}
 			}
 			if s.has_misc {
 				emit_misc(s, step.facts, {.Comment_Inline}, 0, false, false, FACTS)
@@ -379,22 +486,110 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PRETTY, $ESCAPED: bool) {
 		name_node := step.key if step.key != tape.NO_NODE else parent.name
 		is_array := step.kind == .Open && w.nodes[step.node].kind == .Array
 		if s.stack_n == 0 {
-			emit_misc(s, step.facts, {.Comment, .Instruction, .Directive, .Doctype}, 0, PRETTY, false, FACTS)
-			_ = push_open(s, Open_Frame{root = true, pretty = PRETTY, level = -1})
-			continue
-		}
-		if is_array {
-			if parent.array || parent.root || tape.child_count(doc, step.node, w.nodes[step.node]) <= 0 {
+			if !s.skip_outer_misc {
+				emit_misc(s, step.facts, {.Comment, .Instruction, .Directive, .Doctype}, 0, PRETTY, false, FACTS)
+			}
+			if len(s.root_name) == 0 {
+				flags := Frame_Flags{.Root}
+				if PRETTY {
+					flags += {.Pretty}
+				}
+				if !push_open(s, Open_Frame{level = -1, flags = flags}) {
+					return
+				}
+				continue
+			}
+			begin(s, 0, PRETTY, PRETTY)
+			if step.kind == .Scalar {
+				feet := (!s.is_doc_root && s.has_misc && has_foot(step.facts)) when FACTS else false
+				null := w.nodes[step.node].kind == .Null
+				if null && !feet {
+					if !emit_open_tag(s, attr_buf_ptr, s.root_name, step.facts, true, FACTS, ESCAPED, allow_prolog = s.is_doc_root) {
+						fail(w, step.node)
+						return
+					}
+					s.wrote = true
+				} else {
+					if !emit_open_tag(s, attr_buf_ptr, s.root_name, step.facts, false, FACTS, ESCAPED, allow_prolog = s.is_doc_root) {
+						fail(w, step.node)
+						return
+					}
+					write.put_byte(out, '>')
+					if !null {
+						text_ok := put_text_escaped(s, step.node, s.ascii) when ESCAPED else put_text(s, step.node)
+						if !text_ok {
+							fail(w, step.node)
+							return
+						}
+					}
+					if !s.is_doc_root && s.has_misc {
+						emit_misc(s, step.facts, {.Comment_Foot, .Instruction_Foot}, 0, false, false, FACTS)
+					}
+					put_close_name(out, w, s.root_name)
+				}
+				if s.has_misc {
+					if s.is_doc_root {
+						emit_misc(s, step.facts, {.Comment_Foot, .Instruction_Foot}, 0, PRETTY, true, FACTS)
+					}
+					if !s.skip_outer_misc {
+						emit_misc(s, step.facts, {.Comment_Inline}, 0, false, false, FACTS)
+					}
+				}
+				continue
+			}
+			if !emit_open_tag(s, attr_buf_ptr, s.root_name, step.facts, false, FACTS, ESCAPED, allow_prolog = s.is_doc_root) {
 				fail(w, step.node)
 				return
 			}
-			_ = push_open(s, Open_Frame{name = name_node, array = true, pretty = parent.pretty, level = parent.level})
+			text := false
+			if !is_array {
+				when PRETTY || FACTS {
+					text = write.holds_text(w, step.node, s.xml)
+					if w.err != nil {
+						return
+					}
+				}
+			}
+			item_name := "item" if is_array else ""
+			flags := Frame_Flags{.Root, .Synthetic_Root}
+			if is_array {
+				flags += {.Array}
+			}
+			if PRETTY && !text {
+				flags += {.Pretty}
+			}
+			if text {
+				flags += {.Text}
+			}
+			if !push_open(s, Open_Frame{
+				custom_name = item_name,
+				level       = 0,
+				name        = tape.NO_NODE,
+				flags       = flags,
+			}) {
+				return
+			}
+			s.open = true
+			continue
+		}
+		if is_array {
+			if .Array in parent.flags || (.Root in parent.flags && .Synthetic_Root not_in parent.flags) || tape.child_count(doc, step.node, w.nodes[step.node]) <= 0 {
+				fail(w, step.node)
+				return
+			}
+			aflags := Frame_Flags{.Array} + (parent.flags & {.Pretty})
+			if !push_open(s, Open_Frame{level = parent.level, name = name_node, flags = aflags}) {
+				return
+			}
 			continue
 		}
 		is_cell := step.cell when TABLES else false
+		use_custom := !is_cell && .Array in parent.flags && step.key == tape.NO_NODE && len(parent.custom_name) > 0
 		name: string
 		ok: bool
-		if is_cell {
+		if use_custom {
+			name, ok = parent.custom_name, true
+		} else if is_cell {
 			name, ok = write.step_key_text(w, step, parent.name)
 		} else {
 			name, ok = write.text_of(w, name_node)
@@ -402,13 +597,13 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PRETTY, $ESCAPED: bool) {
 		if !ok {
 			return
 		}
-		fail_node := step.node if is_cell else name_node
+		fail_node := step.node if (is_cell || use_custom) else name_node
 		level := parent.level + 1
 		if s.has_misc {
-			emit_misc(s, step.facts, {.Comment, .Instruction}, level, parent.pretty, !step.first && !parent.text, FACTS)
+			emit_misc(s, step.facts, {.Comment, .Instruction}, level, .Pretty in parent.flags, !step.first && .Text not_in parent.flags, FACTS)
 		}
 		if name == TEXT_KEY {
-			if parent.root {
+			if .Root in parent.flags && .Synthetic_Root not_in parent.flags {
 				fail(w, fail_node)
 				return
 			}
@@ -420,11 +615,11 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PRETTY, $ESCAPED: bool) {
 			}
 			continue
 		}
-		if !s.xml && !is_name(name) {
+		if !s.xml && !use_custom && !is_name(name) {
 			fail(w, fail_node)
 			return
 		}
-		begin(s, level, parent.pretty, PRETTY)
+		begin(s, level, .Pretty in parent.flags, PRETTY)
 		when !ESCAPED {
 			if step.kind == .Scalar && len(step.facts) == 0 && !write.in_scratch(w, name) && put_leaf(s, name, step.node) {
 				continue
@@ -459,7 +654,11 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PRETTY, $ESCAPED: bool) {
 			if s.has_misc {
 				emit_misc(s, step.facts, {.Comment_Foot, .Instruction_Foot}, 0, false, false, FACTS)
 			}
-			put_close_tag(out, w, name_node, is_cell)
+			if use_custom {
+				put_close_name(out, w, name)
+			} else {
+				put_close_tag(out, w, name_node, is_cell)
+			}
 			if s.has_misc {
 				emit_misc(s, step.facts, {.Comment_Inline}, 0, false, false, FACTS)
 			}
@@ -471,14 +670,21 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PRETTY, $ESCAPED: bool) {
 		}
 		text := false
 		when PRETTY || FACTS {
-			if parent.pretty || FACTS {
+			if .Pretty in parent.flags || FACTS {
 				text = write.holds_text(w, step.node, s.xml)
 				if w.err != nil {
 					return
 				}
 			}
 		}
-		if !push_open(s, Open_Frame{name = name_node, level = level, pretty = parent.pretty && !text, text = text}) {
+		cflags := Frame_Flags{}
+		if .Pretty in parent.flags && !text {
+			cflags += {.Pretty}
+		}
+		if text {
+			cflags += {.Text}
+		}
+		if !push_open(s, Open_Frame{custom_name = name if use_custom else "", level = level, name = name_node, flags = cflags}) {
 			return
 		}
 		s.open = true

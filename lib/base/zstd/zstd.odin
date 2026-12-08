@@ -5,7 +5,7 @@ import "base:runtime"
 
 // RFC 8878 Zstandard decoder with configurable output, window, and expansion limits.
 
-@(private = "file")
+@(private)
 MAGIC :: u32(0xFD2FB528)
 @(private = "file")
 SKIPPABLE_MAGIC_LO :: u32(0x184D2A50)
@@ -27,20 +27,25 @@ Error :: enum u8 {
 	Checksum_Mismatch,
 	Content_Size_Mismatch,
 	Unsupported_Dictionary,
+	Malformed_Dictionary,
+	Dictionary_Mismatch,
 	Window_Too_Large,
 	Output_Limit_Exceeded,
 	Out_Of_Memory,
+	Io_Error,
 }
 
 Options :: struct {
 	// Maximum total decompressed bytes across all frames (0 = unlimited unless `enforce_output_limit` is true).
 	max_output_size:      u64,
-	// When true, enforces `max_output_size` even when it is 0 (rejecting any non-empty decompressed output).
-	enforce_output_limit: bool,
 	// Maximum permitted window size per frame (0 = `DEFAULT_MAX_WINDOW_SIZE`, 128 MiB).
 	max_window_size:      u64,
 	// Optional maximum expansion ratio `output / input` above a 64 KiB floor (0 = disabled).
 	max_ratio:            u64,
+	// Optional immutable dictionary for decoding dictionary-compressed frames.
+	dict:                 ^Dictionary,
+	// When true, enforces `max_output_size` even when it is 0 (rejecting any non-empty decompressed output).
+	enforce_output_limit: bool,
 }
 
 // Reusable Zstandard decoder holding scratch tables and a lazily grown literal buffer across frames/pages.
@@ -204,8 +209,15 @@ decoder_decompress_into :: proc(d: ^Decoder, out: ^[dynamic]u8, src: []u8, opts 
 			case 3: dict_id = u32(intrinsics.unaligned_load((^u32le)(raw_data(src)[pos:])))
 			}
 			pos += dict_bytes
+			// Note: `dict_id == 0` with `opts.dict != nil` intentionally applies the caller's dictionary
+			// (supporting raw content dictionaries and `--no-dictID` frames per RFC 8878).
 			if dict_id != 0 {
-				return .Unsupported_Dictionary
+				if opts.dict == nil {
+					return .Unsupported_Dictionary
+				}
+				if opts.dict.dict_id != dict_id {
+					return .Dictionary_Mismatch
+				}
 			}
 		}
 
@@ -269,7 +281,7 @@ decoder_decompress_into :: proc(d: ^Decoder, out: ^[dynamic]u8, src: []u8, opts 
 		}
 
 		max_block_out := int(min(window_size, u64(MAX_BLOCK_SIZE)))
-		frame_state_reset(st)
+		frame_state_reset(st, opts.dict)
 
 		// Decode blocks until `Last_Block == 1`.
 		for {

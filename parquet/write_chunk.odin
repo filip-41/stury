@@ -2,23 +2,42 @@ package parquet
 
 import "base:intrinsics"
 import "base:runtime"
+import "core:math"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
-// Contiguous arena-backed RLE_DICTIONARY builder and PLAIN/dictionary Parquet column chunk encoder.
+// Contiguous arena-backed RLE_DICTIONARY (strings, binary, ints, floats), DELTA_BINARY_PACKED,
+// and PLAIN Parquet column chunk encoder supporting flat and arbitrarily nested Dremel levels.
 
 @(private = "file", rodata)
 PLAIN_ENCODINGS := [1]Encoding{.Plain}
 
 @(private = "file", rodata)
+PLAIN_RLE_ENCODINGS := [2]Encoding{.Rle, .Plain}
+
+@(private = "file", rodata)
 DICT_ENCODINGS := [2]Encoding{.Plain, .Rle_Dictionary}
+
+@(private = "file", rodata)
+DICT_RLE_ENCODINGS := [3]Encoding{.Rle, .Plain, .Rle_Dictionary}
+
+@(private = "file", rodata)
+DELTA_ENCODINGS := [1]Encoding{.Delta_Binary_Packed}
+
+@(private = "file", rodata)
+DELTA_RLE_ENCODINGS := [2]Encoding{.Rle, .Delta_Binary_Packed}
+
+@(private = "file")
+MAX_DICT_ENTRIES :: 65_536
 
 @(private)
 Dict_Scratch :: struct {
-	buf:     [dynamic]u8,  // PLAIN-encoded dictionary page: `[u32le len][bytes]...`
-	offs:    [dynamic]u32, // byte offset in `buf` of each unique entry's 4-byte length prefix
-	slots:   [dynamic]u32, // power-of-two open-addressed hash table (0 = empty, id + 1 = entry index)
-	indices: [dynamic]u32, // per-row dictionary IDs
+	buf:        [dynamic]u8,  // PLAIN-encoded dictionary page: `[u32le len][bytes]...` or packed 4B/8B values
+	offs:       [dynamic]u32, // byte offset in `buf` of each unique BYTE_ARRAY entry's 4-byte length prefix
+	slots:      [dynamic]u32, // power-of-two open-addressed hash table (0 = empty, id + 1 = entry index)
+	indices:    [dynamic]u32, // per-value dictionary IDs
+	delta_vals: [dynamic]i64, // reusable i64 buffer for DELTA_BINARY_PACKED
+	delta_buf:  [dynamic]u8,  // reusable encoded DELTA_BINARY_PACKED payload
 }
 
 @(private)
@@ -28,6 +47,8 @@ dict_scratch_init :: proc(ds: ^Dict_Scratch, a: runtime.Allocator) {
 	ds.offs.allocator = a
 	ds.slots.allocator = a
 	ds.indices.allocator = a
+	ds.delta_vals.allocator = a
+	ds.delta_buf.allocator = a
 }
 
 @(private)
@@ -36,13 +57,25 @@ dict_scratch_destroy :: proc(ds: ^Dict_Scratch) {
 	delete(ds.offs)
 	delete(ds.slots)
 	delete(ds.indices)
+	delete(ds.delta_vals)
+	delete(ds.delta_buf)
 	ds^ = {}
 }
 
 @(private = "file")
+hash_u64_key :: #force_inline proc "contextless" (v: u64) -> u32 {
+	x := v ~ (v >> 33)
+	x *= 0xFF51_AFD7_ED55_8CCD
+	x ~= x >> 33
+	return u32(x)
+}
+
+// Invariant for `#no_bounds_check` on `dict_scratch_*`: `len(ds.slots)` is always a non-zero power of two
+// and load factor stays <= 0.5, guaranteeing open-addressed linear probes terminate in-bounds.
+@(private = "file")
 dict_scratch_rehash :: proc(ds: ^Dict_Scratch, new_cap: int) -> runtime.Allocator_Error #no_bounds_check {
 	if new_cap > cap(ds.slots) {
-		reserve(&ds.slots, new_cap) or_return
+		non_zero_reserve(&ds.slots, new_cap) or_return
 	}
 	non_zero_resize(&ds.slots, new_cap) or_return
 	runtime.mem_zero(raw_data(ds.slots), new_cap * size_of(u32))
@@ -54,6 +87,36 @@ dict_scratch_rehash :: proc(ds: ^Dict_Scratch, new_cap: int) -> runtime.Allocato
 	for off, id in offs {
 		elen := u32(intrinsics.unaligned_load((^u32le)(buf[off:])))
 		h := tape.text_hash(buf[off + 4:][:elen])
+		for idx := h & mask; ; idx = (idx + 1) & mask {
+			if slots[idx] == 0 {
+				slots[idx] = u32(id) + 1
+				break
+			}
+		}
+	}
+	return nil
+}
+
+@(private = "file")
+dict_scratch_rehash_fixed :: proc(ds: ^Dict_Scratch, new_cap: int, width: int) -> runtime.Allocator_Error #no_bounds_check {
+	if new_cap > cap(ds.slots) {
+		non_zero_reserve(&ds.slots, new_cap) or_return
+	}
+	non_zero_resize(&ds.slots, new_cap) or_return
+	runtime.mem_zero(raw_data(ds.slots), new_cap * size_of(u32))
+
+	mask := u32(new_cap - 1)
+	slots := raw_data(ds.slots)
+	buf := raw_data(ds.buf)
+	ndict := len(ds.buf) / width
+	for id in 0 ..< ndict {
+		key: u64
+		if width == 4 {
+			key = u64(u32(intrinsics.unaligned_load((^u32le)(buf[id * 4:]))))
+		} else {
+			key = u64(intrinsics.unaligned_load((^u64le)(buf[id * 8:])))
+		}
+		h := hash_u64_key(key)
 		for idx := h & mask; ; idx = (idx + 1) & mask {
 			if slots[idx] == 0 {
 				slots[idx] = u32(id) + 1
@@ -112,6 +175,541 @@ dict_scratch_intern :: #force_inline proc(ds: ^Dict_Scratch, s: string) -> (id: 
 	}
 }
 
+@(private = "file", require_results)
+dict_scratch_intern_fixed :: #force_inline proc(ds: ^Dict_Scratch, key: u64, width: int) -> (id: u32, err: runtime.Allocator_Error) #no_bounds_check {
+	h := hash_u64_key(key)
+	mask := u32(len(ds.slots) - 1)
+	slots := raw_data(ds.slots)
+	buf := raw_data(ds.buf)
+
+	for idx := h & mask; ; idx = (idx + 1) & mask {
+		slot := slots[idx]
+		if slot == 0 {
+			new_id := u32(len(ds.buf) / width)
+			if width == 4 {
+				raw: [4]u8 = ---
+				intrinsics.unaligned_store((^u32le)(&raw[0]), u32le(u32(key)))
+				append(&ds.buf, ..raw[:]) or_return
+			} else {
+				raw: [8]u8 = ---
+				intrinsics.unaligned_store((^u64le)(&raw[0]), u64le(key))
+				append(&ds.buf, ..raw[:]) or_return
+			}
+			slots[idx] = new_id + 1
+			if int(new_id + 1) * 2 >= len(ds.slots) {
+				dict_scratch_rehash_fixed(ds, len(ds.slots) * 2, width) or_return
+			}
+			return new_id, nil
+		}
+		eid := slot - 1
+		existing: u64
+		if width == 4 {
+			existing = u64(u32(intrinsics.unaligned_load((^u32le)(buf[int(eid) * 4:]))))
+		} else {
+			existing = u64(intrinsics.unaligned_load((^u64le)(buf[int(eid) * 8:])))
+		}
+		if existing == key {
+			return eid, nil
+		}
+	}
+}
+
+@(private = "file", require_results)
+dict_prepare_slots :: proc(ds: ^Dict_Scratch, nvals: int) -> runtime.Allocator_Error {
+	clear(&ds.buf)
+	clear(&ds.offs)
+	clear(&ds.indices)
+	if nvals > cap(ds.indices) {
+		non_zero_reserve(&ds.indices, nvals) or_return
+	}
+	init_slots := max(len(ds.slots), 256)
+	if init_slots > 65536 {
+		init_slots = 1024
+	}
+	if init_slots > cap(ds.slots) {
+		non_zero_reserve(&ds.slots, init_slots) or_return
+	}
+	non_zero_resize(&ds.slots, init_slots) or_return
+	runtime.mem_zero(raw_data(ds.slots), init_slots * size_of(u32))
+	non_zero_resize(&ds.indices, nvals) or_return
+	return nil
+}
+
+// Attempts to build a dictionary page + indices in `ds` for `vals`.
+// Returns `use_dict = true` iff cardinality is low enough that `RLE_DICTIONARY` beats `PLAIN`.
+@(private = "file", require_results)
+try_build_dictionary :: proc(
+	doc: ^tape.Document,
+	vals: []tape.Node_Index,
+	se: ^Schema_Element,
+	ds: ^Dict_Scratch,
+	st: ^Statistics,
+	text_scratch: ^[dynamic]u8,
+	a: runtime.Allocator,
+) -> (ndict: int, use_dict: bool, err: Write_Error) #no_bounds_check {
+	nvals := len(vals)
+	if nvals < 2 {
+		return 0, false, nil
+	}
+	nodes := raw_data(doc.nodes)
+	src := doc.src
+	not_held := .Held not_in doc.flags
+	strict_num := not_held && doc.format != nil && doc.format.number == tape.number_strict
+
+	#partial switch se.phys_type {
+	case .Byte_Array:
+		dict_prepare_slots(ds, nvals) or_return
+		idx_dst := raw_data(ds.indices)
+		is_utf8 := schema_element_is_utf8(se)
+		plain_bytes := u64(0)
+		for v, vi in vals {
+			s := read_node_bytes_fast(doc, src, nodes, not_held, v, is_utf8, text_scratch) or_return
+			plain_bytes += 4 + u64(len(s))
+			id := dict_scratch_intern(ds, s) or_return
+			idx_dst[vi] = id
+			cur_dict := len(ds.offs)
+			if cur_dict > MAX_DICT_ENTRIES || (vi >= 64 && u64(cur_dict) * 4 > u64(vi + 1) * 3) {
+				return 0, false, nil
+			}
+		}
+		ndict = len(ds.offs)
+		if ndict == 0 || ndict >= nvals {
+			return 0, false, nil
+		}
+		bw := bit_width_for(u32(max(ndict - 1, 0)))
+		est := u64(len(ds.buf)) + 1 + ((u64(nvals) * u64(bw) + 7) >> 3)
+		if est >= plain_bytes {
+			return 0, false, nil
+		}
+		if !is_decimal_col(se) {
+			mn_off := ds.offs[0]
+			mx_off := ds.offs[0]
+			mn_s := dict_entry_str(ds.buf[:], mn_off)
+			mx_s := dict_entry_str(ds.buf[:], mx_off)
+			for off in ds.offs[1:] {
+				es := dict_entry_str(ds.buf[:], off)
+				if es < mn_s {
+					mn_s = es
+					mn_off = off
+				}
+				if es > mx_s {
+					mx_s = es
+					mx_off = off
+				}
+			}
+			st.min_value = clone_bytes(transmute([]u8)dict_entry_str(ds.buf[:], mn_off), a) or_return
+			st.max_value = clone_bytes(transmute([]u8)dict_entry_str(ds.buf[:], mx_off), a) or_return
+			st.has_min, st.has_max = true, true
+		}
+		st.has_distinct = true
+		st.distinct_count = i64(ndict)
+		return ndict, true, nil
+
+	case .Int32, .Int64, .Float, .Double:
+		width := 4 if (se.phys_type == .Int32 || se.phys_type == .Float) else 8
+		dict_prepare_slots(ds, nvals) or_return
+		idx_dst := raw_data(ds.indices)
+		unsigned := is_unsigned_column(se)
+		int_bw := int_logical_bit_width(se)
+		for v, vi in vals {
+			key: u64
+			#partial switch se.phys_type {
+			case .Int32:
+				x := extract_i64_from_node(doc, src, nodes, strict_num, v, unsigned, true, int_bw) or_return
+				key = u64(u32(i32(x)))
+			case .Int64:
+				x := extract_i64_from_node(doc, src, nodes, strict_num, v, unsigned, false, int_bw) or_return
+				key = u64(x)
+			case .Float:
+				fv := f32(extract_f64_from_node(doc, src, nodes, strict_num, v) or_return)
+				key = u64(transmute(u32)fv)
+			case .Double:
+				fv := extract_f64_from_node(doc, src, nodes, strict_num, v) or_return
+				key = transmute(u64)fv
+			}
+			id := dict_scratch_intern_fixed(ds, key, width) or_return
+			idx_dst[vi] = id
+			cur_dict := len(ds.buf) / width
+			if cur_dict > MAX_DICT_ENTRIES || (vi >= 64 && u64(cur_dict) * 4 > u64(vi + 1) * 3) {
+				return 0, false, nil
+			}
+		}
+		ndict = len(ds.buf) / width
+		if ndict == 0 || ndict >= nvals {
+			return 0, false, nil
+		}
+		plain_bytes := u64(nvals) * u64(width)
+		bw := bit_width_for(u32(max(ndict - 1, 0)))
+		est := u64(len(ds.buf)) + 1 + ((u64(nvals) * u64(bw) + 7) >> 3)
+		if est >= plain_bytes {
+			return 0, false, nil
+		}
+		// Compute min/max statistics from dictionary entries.
+		buf_p := raw_data(ds.buf)
+		distinct_ok := true
+		#partial switch se.phys_type {
+		case .Int32:
+			if unsigned {
+				mn, mx := max(u32), u32(0)
+				for i in 0 ..< ndict {
+					x := u32(intrinsics.unaligned_load((^u32le)(buf_p[i * 4:])))
+					if x < mn { mn = x }
+					if x > mx { mx = x }
+				}
+				set_le32_stats(st, mn, mx, a) or_return
+			} else {
+				mn, mx := max(i32), min(i32)
+				for i in 0 ..< ndict {
+					x := i32(intrinsics.unaligned_load((^i32le)(buf_p[i * 4:])))
+					if x < mn { mn = x }
+					if x > mx { mx = x }
+				}
+				set_le32_stats(st, u32(mn), u32(mx), a) or_return
+			}
+		case .Int64:
+			if unsigned {
+				mn, mx := max(u64), u64(0)
+				for i in 0 ..< ndict {
+					x := u64(intrinsics.unaligned_load((^u64le)(buf_p[i * 8:])))
+					if x < mn { mn = x }
+					if x > mx { mx = x }
+				}
+				set_le64_stats(st, mn, mx, a) or_return
+			} else {
+				mn, mx := max(i64), min(i64)
+				for i in 0 ..< ndict {
+					x := i64(intrinsics.unaligned_load((^i64le)(buf_p[i * 8:])))
+					if x < mn { mn = x }
+					if x > mx { mx = x }
+				}
+				set_le64_stats(st, u64(mn), u64(mx), a) or_return
+			}
+		case .Float:
+			has_mm, has_nan, has_pos0, has_neg0 := false, false, false, false
+			mn, mx: f32
+			for i in 0 ..< ndict {
+				bits := u32(intrinsics.unaligned_load((^u32le)(buf_p[i * 4:])))
+				if bits == 0 { has_pos0 = true }
+				if bits == 0x8000_0000 { has_neg0 = true }
+				fv := transmute(f32)bits
+				if math.is_nan(fv) {
+					has_nan = true
+				} else if !has_mm {
+					mn, mx, has_mm = fv, fv, true
+				} else {
+					if fv < mn { mn = fv }
+					if fv > mx { mx = fv }
+				}
+			}
+			if has_nan || (has_pos0 && has_neg0) { distinct_ok = false }
+			if has_mm && !has_nan {
+				set_f32_stats(st, mn, mx, a) or_return
+			}
+		case .Double:
+			has_mm, has_nan, has_pos0, has_neg0 := false, false, false, false
+			mn, mx: f64
+			for i in 0 ..< ndict {
+				bits := u64(intrinsics.unaligned_load((^u64le)(buf_p[i * 8:])))
+				if bits == 0 { has_pos0 = true }
+				if bits == 0x8000_0000_0000_0000 { has_neg0 = true }
+				fv := transmute(f64)bits
+				if math.is_nan(fv) {
+					has_nan = true
+				} else if !has_mm {
+					mn, mx, has_mm = fv, fv, true
+				} else {
+					if fv < mn { mn = fv }
+					if fv > mx { mx = fv }
+				}
+			}
+			if has_nan || (has_pos0 && has_neg0) { distinct_ok = false }
+			if has_mm && !has_nan {
+				set_f64_stats(st, mn, mx, a) or_return
+			}
+		}
+		if distinct_ok {
+			st.has_distinct = true
+			st.distinct_count = i64(ndict)
+		}
+		return ndict, true, nil
+	}
+	return 0, false, nil
+}
+
+// Encodes INT32 or INT64 non-null values using `DELTA_BINARY_PACKED` when `len(delta_buf) <= plain_bytes`,
+// falling back to `PLAIN` without re-parsing numbers if delta is larger.
+@(private = "file", require_results)
+encode_int_delta_or_plain :: proc(
+	doc: ^tape.Document,
+	vals: []tape.Node_Index,
+	se: ^Schema_Element,
+	ds: ^Dict_Scratch,
+	page_buf: ^[dynamic]u8,
+	st: ^Statistics,
+	a: runtime.Allocator,
+) -> (enc: Encoding, err: Write_Error) #no_bounds_check {
+	nvals := len(vals)
+	is_32 := se.phys_type == .Int32
+	unsigned := is_unsigned_column(se)
+	int_bw := int_logical_bit_width(se)
+	nodes := raw_data(doc.nodes)
+	src := doc.src
+	strict_num := .Held not_in doc.flags && doc.format != nil && doc.format.number == tape.number_strict
+
+	clear(&ds.delta_vals)
+	if nvals > cap(ds.delta_vals) {
+		non_zero_reserve(&ds.delta_vals, nvals) or_return
+	}
+	non_zero_resize(&ds.delta_vals, nvals) or_return
+	dv := raw_data(ds.delta_vals)
+
+	if is_32 {
+		if unsigned {
+			mn, mx := max(u32), u32(0)
+			for v, i in vals {
+				x := extract_i64_from_node(doc, src, nodes, strict_num, v, true, true, int_bw) or_return
+				dv[i] = x
+				u := u32(i32(x))
+				if u < mn { mn = u }
+				if u > mx { mx = u }
+			}
+			set_le32_stats(st, mn, mx, a) or_return
+		} else {
+			mn, mx := max(i32), min(i32)
+			for v, i in vals {
+				x := extract_i64_from_node(doc, src, nodes, strict_num, v, false, true, int_bw) or_return
+				dv[i] = x
+				xi := i32(x)
+				if xi < mn { mn = xi }
+				if xi > mx { mx = xi }
+			}
+			set_le32_stats(st, u32(mn), u32(mx), a) or_return
+		}
+	} else {
+		if unsigned {
+			mn, mx := max(u64), u64(0)
+			for v, i in vals {
+				x := extract_i64_from_node(doc, src, nodes, strict_num, v, true, false, int_bw) or_return
+				dv[i] = x
+				u := u64(x)
+				if u < mn { mn = u }
+				if u > mx { mx = u }
+			}
+			set_le64_stats(st, mn, mx, a) or_return
+		} else {
+			mn, mx := max(i64), min(i64)
+			for v, i in vals {
+				x := extract_i64_from_node(doc, src, nodes, strict_num, v, false, false, int_bw) or_return
+				dv[i] = x
+				if x < mn { mn = x }
+				if x > mx { mx = x }
+			}
+			set_le64_stats(st, u64(mn), u64(mx), a) or_return
+		}
+	}
+
+	clear(&ds.delta_buf)
+	delta_binary_packed_encode(&ds.delta_buf, ds.delta_vals[:nvals], is_32) or_return
+	elem_bytes := 4 if is_32 else 8
+	if nvals > max(int) / elem_bytes {
+		return .Plain, runtime.Allocator_Error.Out_Of_Memory
+	}
+	plain_bytes := nvals * elem_bytes
+	if len(ds.delta_buf) <= plain_bytes {
+		append(page_buf, ..ds.delta_buf[:]) or_return
+		return .Delta_Binary_Packed, nil
+	}
+
+	// Fallback to PLAIN directly from already-parsed `delta_vals`.
+	base := len(page_buf^)
+	if plain_bytes > max(int) - base {
+		return .Plain, runtime.Allocator_Error.Out_Of_Memory
+	}
+	if base + plain_bytes > cap(page_buf^) {
+		non_zero_reserve(page_buf, base + plain_bytes) or_return
+	}
+	non_zero_resize(page_buf, base + plain_bytes) or_return
+	dst := raw_data(page_buf^)[base:]
+	if is_32 {
+		for i in 0 ..< nvals {
+			intrinsics.unaligned_store((^i32le)(dst[i * 4:]), i32le(i32(dv[i])))
+		}
+	} else {
+		for i in 0 ..< nvals {
+			intrinsics.unaligned_store((^i64le)(dst[i * 8:]), i64le(dv[i]))
+		}
+	}
+	return .Plain, nil
+}
+
+@(private = "file", require_results)
+append_v1_rle_levels :: proc(page_buf: ^[dynamic]u8, level_rle: ^[dynamic]u8, levels: []u32, max_level: u32) -> Write_Error {
+	clear(level_rle)
+	rle_encode(level_rle, levels, bit_width_for(max_level)) or_return
+	if len(level_rle^) > int(max(i32)) {
+		return ops_write.Refused{0, .No_Spelling}
+	}
+	lraw: [4]u8 = ---
+	intrinsics.unaligned_store((^u32le)(&lraw[0]), u32le(u32(len(level_rle^))))
+	append(page_buf, ..lraw[:]) or_return
+	if len(level_rle^) > 0 {
+		append(page_buf, ..level_rle[:]) or_return
+	}
+	return nil
+}
+
+// Writes one Parquet leaf `Column_Chunk` from pre-shredded levels and non-null value indices.
+// Used by both the flat fast path (`max_rep == 0, max_def <= 1`) and the nested Dremel writer.
+@(private, require_results)
+write_leaf_chunk :: proc(
+	out: ^ops_write.Out,
+	file_pos: ^i64,
+	doc: ^tape.Document,
+	se: ^Schema_Element,
+	path_slice: []string,
+	num_values: int,
+	null_count: i64,
+	max_def: u32,
+	max_rep: u32,
+	def_levels: []u32,
+	rep_levels: []u32,
+	vals: []tape.Node_Index,
+	codec: Compression_Codec,
+	use_dictionary: bool,
+	use_delta: bool,
+	ds: ^Dict_Scratch,
+	text_scratch: ^[dynamic]u8,
+	tw: ^Thrift_Writer,
+	page_buf: ^[dynamic]u8,
+	comp_scratch: ^[dynamic]u8,
+	level_rle: ^[dynamic]u8,
+	a: runtime.Allocator,
+) -> (cc: Column_Chunk, err: Write_Error) {
+	clear(page_buf)
+
+	st := Statistics{has_null_count = true, null_count = null_count}
+	defer if err != nil {
+		delete(st.min_value, a)
+		delete(st.max_value, a)
+	}
+
+	chunk_start := file_pos^
+	has_dict := false
+	dict_off := i64(0)
+	total_uncomp := i64(0)
+	total_comp := i64(0)
+	data_enc := Encoding.Plain
+
+	if max_rep > 0 && num_values > 0 {
+		append_v1_rle_levels(page_buf, level_rle, rep_levels[:num_values], max_rep) or_return
+	}
+	if max_def > 0 && num_values > 0 {
+		append_v1_rle_levels(page_buf, level_rle, def_levels[:num_values], max_def) or_return
+	}
+
+	if len(vals) > 0 {
+		encoded := false
+		if use_dictionary {
+			ndict, dict_ok := try_build_dictionary(doc, vals, se, ds, &st, text_scratch, a) or_return
+			if dict_ok {
+				dict_comp := compress_page(comp_scratch, codec, ds.buf[:], a) or_return
+				if len(ds.buf) > int(max(i32)) || len(dict_comp) > int(max(i32)) || ndict > int(max(i32)) {
+					return {}, ops_write.Refused{0, .No_Spelling}
+				}
+				dph := Page_Header{
+					type                   = .Dictionary_Page,
+					uncompressed_page_size = i32(len(ds.buf)),
+					compressed_page_size   = i32(len(dict_comp)),
+					has_dict               = true,
+					dict                   = {num_values = i32(ndict), encoding = .Plain},
+				}
+				tw_reset(tw)
+				encode_page_header(tw, &dph)
+				if tw.err != nil { return {}, tw.err }
+
+				dict_off = file_pos^
+				has_dict = true
+				ops_write.put(out, tw.buf[:])
+				ops_write.put(out, dict_comp)
+				file_pos^ += i64(len(tw.buf)) + i64(len(dict_comp))
+				total_uncomp += i64(len(tw.buf)) + i64(len(ds.buf))
+				total_comp += i64(len(tw.buf)) + i64(len(dict_comp))
+
+				bw := bit_width_for(u32(max(ndict - 1, 0)))
+				append(page_buf, bw) or_return
+				rle_encode(page_buf, ds.indices[:], bw) or_return
+				data_enc = .Rle_Dictionary
+				encoded = true
+			}
+		}
+		if !encoded && use_delta && (se.phys_type == .Int32 || se.phys_type == .Int64) {
+			data_enc = encode_int_delta_or_plain(doc, vals, se, ds, page_buf, &st, a) or_return
+			encoded = true
+		}
+		if !encoded {
+			encode_plain_column_values(doc, vals, se, page_buf, &st, text_scratch, a) or_return
+			data_enc = .Plain
+		}
+	}
+
+	data_comp := compress_page(comp_scratch, codec, page_buf[:], a) or_return
+	if len(page_buf^) > int(max(i32)) || len(data_comp) > int(max(i32)) || num_values > int(max(i32)) {
+		return {}, ops_write.Refused{0, .No_Spelling}
+	}
+	ph := Page_Header{
+		type                   = .Data_Page,
+		uncompressed_page_size = i32(len(page_buf^)),
+		compressed_page_size   = i32(len(data_comp)),
+		has_data_v1            = true,
+		data_v1 = {
+			num_values                = i32(num_values),
+			encoding                  = data_enc,
+			definition_level_encoding = .Rle,
+			repetition_level_encoding = .Rle,
+		},
+	}
+	tw_reset(tw)
+	encode_page_header(tw, &ph)
+	if tw.err != nil { return {}, tw.err }
+
+	data_off := file_pos^
+	ops_write.put(out, tw.buf[:])
+	ops_write.put(out, data_comp)
+	file_pos^ += i64(len(tw.buf)) + i64(len(data_comp))
+	total_uncomp += i64(len(tw.buf)) + i64(len(page_buf^))
+	total_comp += i64(len(tw.buf)) + i64(len(data_comp))
+
+	has_levels := max_def > 0 || max_rep > 0
+	encs: []Encoding
+	if has_dict {
+		encs = DICT_RLE_ENCODINGS[:] if has_levels else DICT_ENCODINGS[:]
+	} else if data_enc == .Delta_Binary_Packed {
+		encs = DELTA_RLE_ENCODINGS[:] if has_levels else DELTA_ENCODINGS[:]
+	} else {
+		encs = PLAIN_RLE_ENCODINGS[:] if has_levels else PLAIN_ENCODINGS[:]
+	}
+
+	cc = Column_Chunk{
+		file_offset = chunk_start,
+		has_meta    = true,
+		meta_data = {
+			phys_type               = se.phys_type,
+			encodings               = encs,
+			path_in_schema          = path_slice,
+			codec                   = codec,
+			num_values              = i64(num_values),
+			total_uncompressed_size = total_uncomp,
+			total_compressed_size   = total_comp,
+			data_page_offset        = data_off,
+			dictionary_page_offset  = dict_off,
+			has_dictionary_page     = has_dict,
+			statistics              = st,
+			has_statistics          = true,
+		},
+	}
+	return cc, nil
+}
+
 @(private, require_results)
 write_column_chunk :: proc(
 	out: ^ops_write.Out,
@@ -124,6 +722,7 @@ write_column_chunk :: proc(
 	path_slice: []string,
 	codec: Compression_Codec,
 	use_dictionary: bool,
+	use_delta: bool,
 	uniform_tab: bool,
 	tab_col_idx: int,
 	tab_stride: tape.Node_Index,
@@ -140,18 +739,16 @@ write_column_chunk :: proc(
 	nv := len(rows)
 	is_optional := se.repetition == .Optional
 	clear(def_levels)
-	clear(def_rle)
-	clear(page_buf)
 	clear(vals)
 
 	if is_optional {
 		if nv > cap(def_levels^) {
-			reserve(def_levels, nv) or_return
+			non_zero_reserve(def_levels, nv) or_return
 		}
 		non_zero_resize(def_levels, nv) or_return
 	}
 	if nv > cap(vals^) {
-		reserve(vals, nv) or_return
+		non_zero_reserve(vals, nv) or_return
 	}
 
 	// Gather non-null column cell indices (O(1) positional stride on uniform tabular row groups).
@@ -197,176 +794,28 @@ write_column_chunk :: proc(
 		}
 	}
 
-	// Build Statistics (`min_value`, `max_value`, `null_count`).
-	st := Statistics{has_null_count = true, null_count = null_count}
-	defer if err != nil {
-		delete(st.min_value, a)
-		delete(st.max_value, a)
-	}
-
-	chunk_start := file_pos^
-	has_dict := false
-	dict_off := i64(0)
-	total_uncomp := i64(0)
-	total_comp := i64(0)
-	data_enc := Encoding.Plain
-
-	// Optional RLE_DICTIONARY encoding for `BYTE_ARRAY` columns (contiguous arena, zero per-string allocs).
-	if use_dictionary && se.phys_type == .Byte_Array && len(vals^) > 0 {
-		clear(&ds.buf)
-		clear(&ds.offs)
-		clear(&ds.indices)
-		if len(vals^) > cap(ds.indices) {
-			reserve(&ds.indices, len(vals^)) or_return
-		}
-		init_slots := max(len(ds.slots), 256)
-		if init_slots > 65536 {
-			init_slots = 1024
-		}
-		if init_slots > cap(ds.slots) {
-			reserve(&ds.slots, init_slots) or_return
-		}
-		non_zero_resize(&ds.slots, init_slots) or_return
-		runtime.mem_zero(raw_data(ds.slots), init_slots * size_of(u32))
-
-		non_zero_resize(&ds.indices, len(vals^)) or_return
-		idx_dst := raw_data(ds.indices)
-		not_held := .Held not_in doc.flags
-		src := doc.src
-
-		for v, vi in vals^ {
-			t := nodes[v]
-			s: string
-			if not_held && t.spelling & tape.SPELLING_DECODE == 0 && (t.kind == .String || t.kind == .Plain || t.kind == .Bytes) {
-				s = string(src[t.lo:][:t.n])
-			} else {
-				decoded, dst := tape.decode_text_into(doc, v, text_scratch)
-				if dst == .Out_Of_Memory { return {}, runtime.Allocator_Error.Out_Of_Memory }
-				if dst != .Ok { return {}, ops_write.Refused{v, .No_Spelling} }
-				s = decoded
-			}
-			id := dict_scratch_intern(ds, s) or_return
-			idx_dst[vi] = id
-		}
-
-		ndict := len(ds.offs)
-		if ndict > 0 {
-			mn_off := ds.offs[0]
-			mx_off := ds.offs[0]
-			mn_s := dict_entry_str(ds.buf[:], mn_off)
-			mx_s := dict_entry_str(ds.buf[:], mx_off)
-			for off in ds.offs[1:] {
-				es := dict_entry_str(ds.buf[:], off)
-				if es < mn_s {
-					mn_s = es
-					mn_off = off
-				}
-				if es > mx_s {
-					mx_s = es
-					mx_off = off
-				}
-			}
-			st.min_value = clone_bytes(transmute([]u8)dict_entry_str(ds.buf[:], mn_off), a) or_return
-			st.max_value = clone_bytes(transmute([]u8)dict_entry_str(ds.buf[:], mx_off), a) or_return
-			st.has_min, st.has_max = true, true
-			st.has_distinct = true
-			st.distinct_count = i64(ndict)
-		}
-
-		// `ds.buf` is already the PLAIN-encoded Dictionary Page.
-		dict_comp := compress_page(comp_scratch, codec, ds.buf[:], a) or_return
-		if len(ds.buf) > int(max(i32)) || len(dict_comp) > int(max(i32)) || ndict > int(max(i32)) {
-			return {}, ops_write.Refused{0, .No_Spelling}
-		}
-		dph := Page_Header{
-			type                   = .Dictionary_Page,
-			uncompressed_page_size = i32(len(ds.buf)),
-			compressed_page_size   = i32(len(dict_comp)),
-			has_dict               = true,
-			dict                   = {num_values = i32(ndict), encoding = .Plain},
-		}
-		tw_reset(tw)
-		encode_page_header(tw, &dph)
-		if tw.err != nil { return {}, tw.err }
-
-		dict_off = file_pos^
-		has_dict = true
-		ops_write.put(out, tw.buf[:])
-		ops_write.put(out, dict_comp)
-		file_pos^ += i64(len(tw.buf) + len(dict_comp))
-		total_uncomp += i64(len(tw.buf) + len(ds.buf))
-		total_comp += i64(len(tw.buf) + len(dict_comp))
-
-		// Build Data Page payload: [optional def levels] + [1B bit_width] + [RLE indices].
-		if is_optional {
-			rle_encode(def_rle, def_levels[:], 1) or_return
-			dl_raw: [4]u8 = ---
-			intrinsics.unaligned_store((^u32le)(&dl_raw[0]), u32le(u32(len(def_rle^))))
-			append(page_buf, ..dl_raw[:]) or_return
-			append(page_buf, ..def_rle[:]) or_return
-		}
-		bw := bit_width_for(u32(max(ndict - 1, 0)))
-		append(page_buf, bw) or_return
-		rle_encode(page_buf, ds.indices[:], bw) or_return
-		data_enc = .Rle_Dictionary
-	} else {
-		// PLAIN Data Page payload.
-		if is_optional {
-			rle_encode(def_rle, def_levels[:], 1) or_return
-			dl_raw: [4]u8 = ---
-			intrinsics.unaligned_store((^u32le)(&dl_raw[0]), u32le(u32(len(def_rle^))))
-			append(page_buf, ..dl_raw[:]) or_return
-			append(page_buf, ..def_rle[:]) or_return
-		}
-		encode_plain_column_values(doc, vals[:], se, inf, page_buf, &st, text_scratch, a) or_return
-		data_enc = .Plain
-	}
-
-	data_comp := compress_page(comp_scratch, codec, page_buf[:], a) or_return
-	if len(page_buf^) > int(max(i32)) || len(data_comp) > int(max(i32)) || nv > int(max(i32)) {
-		return {}, ops_write.Refused{0, .No_Spelling}
-	}
-	ph := Page_Header{
-		type                   = .Data_Page,
-		uncompressed_page_size = i32(len(page_buf^)),
-		compressed_page_size   = i32(len(data_comp)),
-		has_data_v1            = true,
-		data_v1 = {
-			num_values                = i32(nv),
-			encoding                  = data_enc,
-			definition_level_encoding = .Rle,
-			repetition_level_encoding = .Rle,
-		},
-	}
-	tw_reset(tw)
-	encode_page_header(tw, &ph)
-	if tw.err != nil { return {}, tw.err }
-
-	data_off := file_pos^
-	ops_write.put(out, tw.buf[:])
-	ops_write.put(out, data_comp)
-	file_pos^ += i64(len(tw.buf) + len(data_comp))
-	total_uncomp += i64(len(tw.buf) + len(page_buf^))
-	total_comp += i64(len(tw.buf) + len(data_comp))
-
-	encs := DICT_ENCODINGS[:] if has_dict else PLAIN_ENCODINGS[:]
-	cc = Column_Chunk{
-		file_offset = chunk_start,
-		has_meta    = true,
-		meta_data = {
-			phys_type               = se.phys_type,
-			encodings               = encs,
-			path_in_schema          = path_slice,
-			codec                   = codec,
-			num_values              = i64(nv),
-			total_uncompressed_size = total_uncomp,
-			total_compressed_size   = total_comp,
-			data_page_offset        = data_off,
-			dictionary_page_offset  = dict_off,
-			has_dictionary_page     = has_dict,
-			statistics              = st,
-			has_statistics          = true,
-		},
-	}
-	return cc, nil
+	return write_leaf_chunk(
+		out,
+		file_pos,
+		doc,
+		se,
+		path_slice,
+		nv,
+		null_count,
+		1 if is_optional else 0,
+		0,
+		def_levels[:],
+		nil,
+		vals[:],
+		codec,
+		use_dictionary,
+		use_delta,
+		ds,
+		text_scratch,
+		tw,
+		page_buf,
+		comp_scratch,
+		def_rle,
+		a,
+	)
 }

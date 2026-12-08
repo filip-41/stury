@@ -8,14 +8,15 @@ import "stury:lib/core/tape"
 // validates `[Content_Types].xml`, resolves `xl/workbook.xml` + `xl/_rels/workbook.xml.rels`,
 // loads optional `sharedStrings.xml`, and dispatches selected worksheets to `xlsx_parse_worksheet`.
 
-@(private = "file")
+@(private)
 Xlsx_Sheet_Ref :: struct {
 	name:   string,
 	rel_id: string,
 	target: string,
+	state:  Sheet_State,
 }
 
-@(private = "file")
+@(private)
 Xlsx_Rel :: struct {
 	id:                string,
 	target:            string,
@@ -37,7 +38,7 @@ Shared_Strings :: struct {
 	allocator: runtime.Allocator,
 }
 
-@(private = "file")
+@(private)
 shared_strings_destroy :: proc(ss: ^Shared_Strings) {
 	if ss == nil {
 		return
@@ -257,7 +258,7 @@ xlsx_parse :: proc(
 	return nil
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 xlsx_parse_workbook_xml :: proc(
 	xml_bytes: []u8,
 	refs: ^[dynamic]Xlsx_Sheet_Ref,
@@ -341,7 +342,21 @@ xlsx_parse_workbook_xml :: proc(
 					delete(name_copy, allocator)
 					return false, rcerr
 				}
-				if _, aerr := append(refs, Xlsx_Sheet_Ref{name = name_copy, rel_id = rid_copy}); aerr != nil {
+				sh_state := Sheet_State.Visible
+				if state_attr, has_state := xml_find_attr(attrs, "state"); has_state {
+					ss_val, serr := xml_attr_value(state_attr, &scratch)
+					if serr != nil {
+						delete(name_copy, allocator)
+						delete(rid_copy, allocator)
+						return false, serr
+					}
+					if ss_val == "hidden" {
+						sh_state = .Hidden
+					} else if ss_val == "veryHidden" {
+						sh_state = .Very_Hidden
+					}
+				}
+				if _, aerr := append(refs, Xlsx_Sheet_Ref{name = name_copy, rel_id = rid_copy, state = sh_state}); aerr != nil {
 					delete(name_copy, allocator)
 					delete(rid_copy, allocator)
 					return false, aerr
@@ -355,7 +370,7 @@ xlsx_parse_workbook_xml :: proc(
 	}
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 xlsx_parse_rels_xml :: proc(
 	xml_bytes: []u8,
 	rels: ^[dynamic]Xlsx_Rel,
@@ -414,7 +429,7 @@ xlsx_parse_rels_xml :: proc(
 }
 
 // Resolves a relationship target relative to `xl/` and normalizes `/` + `..` segments.
-@(private = "file", require_results)
+@(private, require_results)
 xlsx_resolve_target :: proc(raw_target: string, allocator: runtime.Allocator) -> (resolved: string, err: tape.Error) {
 	if len(raw_target) == 0 {
 		return "", fault_at(0, .Bad_Workbook)
@@ -475,7 +490,7 @@ xlsx_resolve_target :: proc(raw_target: string, allocator: runtime.Allocator) ->
 	return string(out), nil
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 xlsx_parse_shared_strings :: proc(
 	xml_bytes: []u8,
 	ss: ^Shared_Strings,

@@ -111,7 +111,7 @@ walk_result_destroy :: proc(wr: ^Walk_Result) {
 
 can_walk_command :: proc "contextless" (cmd: Command, sv: Schema_Verb) -> bool {
 	#partial switch cmd {
-	case .Run, .Check, .Fmt, .Edit:
+	case .Run, .Check, .Fmt, .Edit, .Inspect:
 		return true
 	case .Schema:
 		return sv == .Infer || sv == .Check

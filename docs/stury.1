@@ -18,11 +18,27 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .IR file ]
 [\-L
 .IR dir ]
-[\-\-seq] [\-\-stream|\-\-stream\-errors] [\-\-jsonpath|\-\-sql]
+[\-\-seq] [\-\-stream|\-\-stream\-errors] [\-\-jsonpath|\-\-sql|\-\-xpath [\-\-xpath\-ns
+.IR p=uri ]...|\-\-css]
 [\-\-from
 .IR format ]
 [\-\-to
 .IR format ]
+[\-\-root
+.IR name ]
+[\-\-xinclude [\-\-xinclude\-base
+.IR dir ]]
+[\-\-compress
+.IR mode ]
+[\-\-compress\-level
+.IR 1..9 ]
+[\-\-decompress
+.IR mode ]
+[\-\-zstd\-dict
+.IR file ]
+[\-\-encoding
+.IR name ]
+[\-\-encoding\-lossy]
 [\-\-dups
 .IR policy ]
 [\-\-where] [\-\-with
@@ -194,6 +210,28 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .IR d ]
 [\-\-format\-assert]
 .br
+.B stury inspect
+[\-\-from
+.IR format ]
+[\-\-to
+.IR format ]
+[\-c|\-\-indent
+.IR n |\-\-tab]
+[\-S] [\-a]
+[\-\-decompress
+.IR mode ]
+[\-\-zstd\-dict
+.IR file ]
+[\-\-encoding
+.IR name ]
+[\-\-encoding\-lossy]
+[\-g|\-\-glob
+.IR pat ]...
+[\-\-files\-from
+.IR file ]
+[\-\-no\-ignore]
+[\fIfile\fR...]
+.br
 .B stury schema infer
 [\-\-from
 .IR format ]
@@ -278,8 +316,8 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 \-h | \-V | \-\-build\-configuration
 .SH DESCRIPTION
 .B stury
-evaluates jq 1.8.2 filters, stateless SQL queries, and RFC 9535 JSONPath
-queries over JSON, JSONC, JSON5, NDJSON, RFC 7464 JSON text sequences,
+evaluates jq 1.8.2 filters, stateless SQL queries, RFC 9535 JSONPath
+queries, W3C XPath 1.0 queries, and CSS selector queries over JSON, JSONC, JSON5, NDJSON, RFC 7464 JSON text sequences,
 CSV, TSV, plain DSV, TOML (1.0 and 1.1, defaulting to 1.1), YAML 1.2,
 XML 1.0, HTML5, CBOR, MessagePack, Apache Arrow IPC, Apache Parquet,
 Excel (XLSX), and OpenDocument (ODS).
@@ -293,7 +331,7 @@ This page covers stury's subcommands, options, formats, and differences
 from jq.
 .PP
 A subcommand (\fBcheck\fR, \fBvalidate\fR, \fBfmt\fR, \fBedit\fR,
-\fBdiff\fR, \fBschema\fR, \fBconfig\fR, \fBserve\fR, or \fBcompletions\fR) is recognized when it is the first non\-option
+\fBdiff\fR, \fBinspect\fR, \fBschema\fR, \fBconfig\fR, \fBserve\fR, or \fBcompletions\fR) is recognized when it is the first non\-option
 argument before \-\- (unless \-f or \-\-from\-file appeared earlier).
 With no
 .I file
@@ -374,6 +412,12 @@ condition.
 \fB\-\-new\-schema\fR \fIschema\fR) validates data and reports properties
 present in the data that are not described by the schema.
 .TP
+.B inspect
+Prints schema, column, row\-group, batch, or worksheet metadata as JSON for
+Parquet, Arrow IPC (\fBarrow\fR, \fBarrow:stream\fR), Excel (\fBxlsx\fR),
+OpenDocument (\fBods\fR), and delimited (\fBcsv\fR, \fBtsv\fR, \fBplain\fR)
+files.
+.TP
 .B schema infer
 Infers a Draft 2020\-12 JSON Schema from one or more inputs.
 \fB\-\-ranges\fR records observed numeric and length bounds.
@@ -450,7 +494,8 @@ Without \fB\-\-from\fR, each named file's extension picks the format
 \fB.html\fR/\fB.htm\fR, \fB.cbor\fR, \fB.msgpack\fR/\fB.mpk\fR,
 \fB.arrow\fR/\fB.feather\fR/\fB.ipc\fR, \fB.arrows\fR,
 \fB.parquet\fR/\fB.pq\fR/\fB.parq\fR, \fB.xlsx\fR, \fB.ods\fR, after stripping optional
-\fB.gz\fR or \fB.zst\fR suffixes for transparent decompression); stdin and
+compression suffixes \fB.gz\fR, \fB.zst\fR, \fB.zlib\fR, \fB.lz4\fR,
+\fB.bz2\fR, or \fB.xz\fR for transparent decompression); stdin and
 unrecognized extensions default to \fBjson\fR.
 .TP
 .BI "\-\-to " format
@@ -480,15 +525,27 @@ Cannot combine with \fB\-\-with\fR or \fB\-\-sql\fR.
 .TP
 .B \-\-sql
 Evaluate a read\-only stateless SQL query over any supported format
-(\fBSELECT\fR, \fBFROM input\fR/\fB_\fR/quoted file paths,
-\fB\-\-with\fR/subqueries/\fBUNNEST\fR/\fBLATERAL\fR,
+(\fBWITH [RECURSIVE]\fR, \fBSELECT\fR, \fBFROM input\fR/\fB_\fR/quoted file paths,
+\fB\-\-with\fR/subqueries/\fBUNNEST\fR/\fBLATERAL\fR/\fBPIVOT\fR/\fBUNPIVOT\fR,
 \fBINNER\fR/\fBLEFT\fR/\fBRIGHT\fR/\fBFULL\fR/\fBCROSS\fR/\fBSEMI\fR/\fBANTI JOIN\fR
 with \fBON\fR/\fBUSING\fR, \fBWHERE\fR, \fBGROUP BY\fR, \fBHAVING\fR,
-\fBORDER BY\fR, \fBLIMIT\fR/\fBOFFSET\fR, SQL 3\-valued \fBNULL\fR, and
-\fB~jq\fR/\fB~jsonpath\fR/\fB~css\fR/\fB~sql\fR embeds).
-Cannot combine with \fB\-\-jsonpath\fR, \fB\-\-stream\fR,
+window functions \fBOVER (...)\fR, correlated/scalar/\fBIN\fR/\fBEXISTS\fR
+subqueries, \fBORDER BY\fR, \fBLIMIT\fR/\fBOFFSET\fR, \fBDESCRIBE\fR/\fBSUMMARIZE\fR,
+SQL 3\-valued \fBNULL\fR, and
+\fB~jq\fR/\fB~jsonpath\fR/\fB~css\fR/\fB~xpath\fR/\fB~sql\fR embeds).
+Cannot combine with \fB\-\-jsonpath\fR, \fB\-\-xpath\fR, \fB\-\-css\fR, \fB\-\-stream\fR,
 \fB\-\-raw\-input\fR, \fB\-\-each\fR, or non\-query subcommands other than
 \fBcheck \-\-filter\fR.
+.TP
+.B \-\-xpath\fR, \fB\-\-xpath\-ns \fIprefix=uri\fR
+Evaluate a W3C XPath 1.0 query over XML, HTML, or any parsed document.
+\fB\-\-xpath\-ns\fR (repeatable) binds namespace prefixes.
+Mutually exclusive with \fB\-\-jsonpath\fR, \fB\-\-sql\fR, and \fB\-\-css\fR.
+.TP
+.B \-\-css
+Evaluate a CSS selector query with optional \fBpup\fR\-style display specifiers
+(\fBtext{}\fR, \fBattr{name}\fR, \fBjson{}\fR, \fBhtml{}\fR) over HTML or XML.
+Mutually exclusive with \fB\-\-jsonpath\fR, \fB\-\-sql\fR, and \fB\-\-xpath\fR.
 .TP
 .BI \-\-with " name=[format:]path"
 Load an auxiliary file into jq variable \fB$name\fR (bringing join helpers
@@ -593,9 +650,25 @@ legacy octal, \fB0b\fR binary, numeric underscores, timestamps,
 and automatic \fB<<\fR merge keys, skipping sexagesimal), and explicit
 \fB<<\fR merge key expansion.
 .TP
-\fB\-\-xml\-arrays\fR \fIauto|always|schema\fR, \fB\-\-unread\-entities\fR
-XML repeated\-element array normalization (\fBschema\fR requires
-\fB\-\-schema\fR) and undeclared entity handling.
+\fB\-\-xml\-arrays\fR \fIauto|always|schema\fR, \fB\-\-root\fR \fIname\fR, \fB\-\-xinclude\fR, \fB\-\-xinclude\-base\fR \fIdir\fR, \fB\-\-unread\-entities\fR
+XML options: repeated\-element array normalization (\fBschema\fR requires
+\fB\-\-schema\fR), \fB\-\-root\fR \fIname\fR wrapping XML output in
+\fB<\fIname\fB>...</\fIname\fB>\fR, sandboxed W3C XInclude 1.0 expansion
+(\fB\-\-xinclude\fR, anchored to the input directory or \fB\-\-xinclude\-base\fR;
+URI schemes and symlink escapes are forbidden without fallback), and undeclared
+entity handling.
+.TP
+\fB\-\-compress\fR \fInone|gz|zst|lz4|auto\fR, \fB\-\-compress\-level\fR \fI1..9\fR, \fB\-\-decompress\fR \fIauto|none|gz|zst|zlib|lz4|bz2|xz\fR, \fB\-\-zstd\-dict\fR \fIfile\fR
+Output compression (default \fBnone\fR; refuses writing compressed binary bytes
+to a terminal; \fBauto\fR re\-compresses \fB\-\-in\-place\fR edits to the input's
+codec), input decompression (default \fBauto\fR by magic bytes), and optional
+RFC 8878 formatted or raw Zstandard dictionary for both compression and
+decompression.
+.TP
+\fB\-\-encoding\fR \fIauto|utf\-8|utf\-16|utf\-16le|utf\-16be|utf\-32|utf\-32le|utf\-32be|latin1|windows\-1252\fR, \fB\-\-encoding\-lossy\fR
+Input character transcoding to UTF\-8 (rejected on binary \fB\-\-from\fR
+formats). \fB\-\-encoding\-lossy\fR substitutes U+FFFD for invalid byte
+sequences instead of failing.
 .TP
 \fB\-\-expansion\-limit\fR \fIn\fR
 Cap total expanded bytes from YAML aliases and internal DTD entities
@@ -690,7 +763,7 @@ Usage error, invalid option combination, unreadable file, schema compile
 failure, binary output to a terminal, or I/O write error.
 .TP
 .B 3
-jq, JSONPath, or SQL compile error.
+jq, JSONPath, SQL, XPath, or CSS compile error.
 .TP
 .B 4
 No output produced under \fB\-e\fR.

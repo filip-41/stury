@@ -213,13 +213,15 @@ read_input_view_ci :: proc(
 	is_binary := false,
 	bl_filter: ^Baseline_Filter = nil,
 	suppressed: ^bool = nil,
+	opts: ^Options = nil,
+	spec_hint: engine.Spec = nil,
 ) -> (view: Input_View, ok: bool) {
 	if ci_rep == nil && bl_filter == nil {
-		return read_input_view(path, stdin_override, stderr_w, alloc, allow_mmap = allow_mmap, max_memory = max_memory, is_binary = is_binary)
+		return read_input_view(path, stdin_override, stderr_w, alloc, allow_mmap = allow_mmap, max_memory = max_memory, is_binary = is_binary, opts = opts, spec_hint = spec_hint)
 	}
 	err_sb := strings.builder_make(0, 128, alloc)
 	defer strings.builder_destroy(&err_sb)
-	v, rok := read_input_view(path, stdin_override, strings.to_writer(&err_sb), alloc, allow_mmap = allow_mmap, max_memory = max_memory, is_binary = is_binary)
+	v, rok := read_input_view(path, stdin_override, strings.to_writer(&err_sb), alloc, allow_mmap = allow_mmap, max_memory = max_memory, is_binary = is_binary, opts = opts, spec_hint = spec_hint)
 	if rok { return v, true }
 	captured := strings.to_string(err_sb)
 	if v.data_err {

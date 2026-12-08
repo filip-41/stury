@@ -186,6 +186,20 @@ encode_file_meta_data :: proc(w: ^Thrift_Writer, m: ^File_Meta_Data) {
 		encode_row_group(w, &rg)
 	}
 
+	// 5: key_value_metadata
+	if len(m.key_value_metadata) > 0 {
+		tw_field_header(w, &last, 5, CT_LIST)
+		tw_list_header(w, CT_STRUCT, len(m.key_value_metadata))
+		for kv in m.key_value_metadata {
+			kl := i16(0)
+			tw_field_string(w, &kl, 1, kv.key)
+			if len(kv.value) > 0 {
+				tw_field_string(w, &kl, 2, kv.value)
+			}
+			tw_stop(w)
+		}
+	}
+
 	// 6: created_by
 	if len(m.created_by) > 0 {
 		tw_field_string(w, &last, 6, m.created_by)

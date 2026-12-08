@@ -129,7 +129,7 @@ is_attr_name :: proc "contextless" (s: string) -> bool {
 }
 
 @(private, cold)
-put_open_and_attrs_escaped :: #force_no_inline proc(s: ^Writing, attr_buf: ^[dynamic]u8, name: string, facts: []tape.Fact, self_close, ascii: bool) -> bool {
+put_open_and_attrs_escaped :: #force_no_inline proc(s: ^Writing, attr_buf: ^[dynamic]u8, name: string, facts: []tape.Fact, self_close, ascii: bool, allow_prolog := false) -> bool {
 	out, doc := s.out, s.doc
 	write.put_byte(out, '<')
 	put_str(out, name)
@@ -149,7 +149,9 @@ put_open_and_attrs_escaped :: #force_no_inline proc(s: ^Writing, attr_buf: ^[dyn
 			continue
 		case .Doctype, .Directive:
 			// Prolog-only facts attached to a non-root element cannot be spelled in XML.
-			s.w.dropped += {f.kind}
+			if !allow_prolog {
+				s.w.dropped += {f.kind}
+			}
 			continue
 		case .Attribute:
 		case:

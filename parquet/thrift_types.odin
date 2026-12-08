@@ -175,14 +175,20 @@ Row_Group :: struct {
 	total_compressed_size: i64,
 }
 
+Key_Value :: struct {
+	key:   string,
+	value: string,
+}
+
 @(private)
 File_Meta_Data :: struct {
-	version:    i32,
-	schema:     []Schema_Element,
-	num_rows:   i64,
-	row_groups: []Row_Group,
-	created_by: string,
-	allocator:  runtime.Allocator,
+	version:            i32,
+	schema:             []Schema_Element,
+	num_rows:           i64,
+	row_groups:         []Row_Group,
+	key_value_metadata: []Key_Value,
+	created_by:         string,
+	allocator:          runtime.Allocator,
 }
 
 @(private)
@@ -284,6 +290,11 @@ destroy_file_meta :: proc(m: ^File_Meta_Data) {
 		destroy_row_group(&rg, a)
 	}
 	delete(m.row_groups, a)
+	for kv in m.key_value_metadata {
+		delete(kv.key, a)
+		delete(kv.value, a)
+	}
+	delete(m.key_value_metadata, a)
 	delete(m.created_by, a)
 	m^ = {}
 }

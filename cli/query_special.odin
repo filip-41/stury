@@ -189,7 +189,7 @@ run_jq_special :: proc(
 					has_open_err = true
 					continue
 				}
-				v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = o.budget.memory)
+				v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = o.budget.memory, opts = o)
 				if !rok {
 					if v.data_err { return EXIT_RUNTIME }
 					has_open_err = true
@@ -343,7 +343,7 @@ run_jq_special :: proc(
 
 		is_rec_table := e.tabular || .Columnar_Buffered_Write in e.caps
 		single_doc_mode := is_rec_table || promote_single_framing(e, fr) == .Single
-		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, allow_mmap = !single_doc_mode, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(e))
+		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, allow_mmap = !single_doc_mode, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(e), opts = &file_o, spec_hint = sp)
 		if !rok {
 			if v.data_err { return EXIT_RUNTIME }
 			has_open_err = true

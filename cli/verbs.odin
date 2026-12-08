@@ -23,6 +23,7 @@ commit_file_output :: proc(
 	ci_rule_id := "",
 	ci_rule_name := "",
 	is_binary := false,
+	in_comp := engine.Compression_Kind.None,
 ) -> int {
 	switch {
 	case o.check:
@@ -36,8 +37,29 @@ commit_file_output :: proc(
 			return EXIT_FALSY
 		}
 	case o.in_place:
-		if !bytes.equal(data, orig) {
-			if err := atomic_write_file(path, data, alloc); err != nil {
+		out_comp := compress_mode_to_kind(o.compress)
+		if o.compress == .Auto && (in_comp == .Gzip || in_comp == .Zstd || in_comp == .Lz4) {
+			out_comp = in_comp
+		}
+		if in_comp != .None && out_comp == .None && o.decompress != .None {
+			fmt.wprintf(stderr_w, "stury: error: %s: refusing to overwrite compressed (%s) file with uncompressed output\n", path, engine.compression_name(in_comp))
+			return EXIT_RUNTIME
+		}
+		need_write := !bytes.equal(data, orig) || (o.compress != .None && o.compress != .Auto && out_comp != in_comp)
+		if need_write {
+			write_data := data
+			comp_buf: []u8
+			if out_comp != .None {
+				cb, cerr := engine.compress_bytes(out_comp, data, compress_opts_of(o, out_comp), alloc)
+				if cerr != .None {
+					fmt.wprintf(stderr_w, "stury: error: Could not compress %s (%s)\n", path, engine.compression_name(out_comp))
+					return EXIT_RUNTIME
+				}
+				comp_buf = cb
+				write_data = comp_buf
+			}
+			defer delete(comp_buf, alloc)
+			if err := atomic_write_file(path, write_data, alloc); err != nil {
 				fmt.wprintf(stderr_w, "stury: error: Could not write %s: %s\n", path, os.error_string(err))
 				return EXIT_USAGE
 			}

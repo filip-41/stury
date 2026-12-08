@@ -295,3 +295,52 @@ compile_sql_cmd :: proc(
 	}
 	return prog, true, EXIT_OK
 }
+
+@(private)
+compile_xpath_cmd :: proc(
+	o: ^Options,
+	src_opt: Maybe(string),
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+	stdin_override: Maybe([]u8) = nil,
+) -> (prog: ^stury.Xpath_Program, ok: bool, code: int) {
+	xp_src, xp_raw, xp_disp, xp_owned, lok := load_program_source(src_opt, o.from_file, ".", "<xpath>", stderr_w, alloc, stdin_override)
+	if !lok { return nil, false, EXIT_USAGE }
+	defer if xp_owned { delete(xp_raw, alloc) }
+
+	p, cerr := stury.xpath_compile(xp_src, {max_depth = int(o.budget.depth)}, alloc)
+	prog = p
+	if cerr.kind != .None {
+		print_located_error(stderr_w, "stury: xpath error", xp_disp, transmute([]u8)xp_src, u64(max(cerr.offset, 0)), cerr.message)
+		stury.xpath_destroy(prog)
+		return nil, false, EXIT_COMPILE
+	}
+	return prog, true, EXIT_OK
+}
+
+@(private)
+compile_css_cmd :: proc(
+	o: ^Options,
+	src_opt: Maybe(string),
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+	stdin_override: Maybe([]u8) = nil,
+) -> (handle: rawptr, ok: bool, code: int) {
+	css_src, css_raw, css_disp, css_owned, lok := load_program_source(src_opt, o.from_file, "*", "<css>", stderr_w, alloc, stdin_override)
+	if !lok { return nil, false, EXIT_USAGE }
+	defer if css_owned { delete(css_raw, alloc) }
+
+	prov := engine.css_embed_provider()
+	res, cerr := prov.compile(prov.ctx, {src = css_src, allocator = alloc})
+	if cerr.kind != .None {
+		print_located_error(stderr_w, "stury: css error", css_disp, transmute([]u8)css_src, u64(max(cerr.offset, 0)), cerr.message)
+		if cerr.message_owned && len(cerr.message) > 0 {
+			delete(cerr.message, cerr.allocator if cerr.allocator.procedure != nil else alloc)
+		}
+		if res.handle != nil {
+			prov.destroy(prov.ctx, res.handle, alloc)
+		}
+		return nil, false, EXIT_COMPILE
+	}
+	return res.handle, true, EXIT_OK
+}

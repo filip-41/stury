@@ -12,7 +12,7 @@
 [![Playground](https://img.shields.io/badge/playground-try%20in%20browser-3a56d4)](https://filip-41.github.io/stury/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-`stury` is a jq-compatible CLI and library for JSON, YAML, TOML, XML, HTML, CSV, CBOR, MessagePack, Arrow, Parquet, Excel, and ODS. It runs jq, SQL, JSONPath, and CSS queries across formats, edits files in place without disturbing comments or formatting, and checks data against JSON Schema, SQL DDL, and XSD.
+`stury` is a jq-compatible CLI and library for JSON, YAML, TOML, XML, HTML, CSV, CBOR, MessagePack, Arrow, Parquet, Excel, and ODS. It runs jq, SQL, JSONPath, XPath, and CSS queries across formats, inspects columnar/spreadsheet metadata (`stury inspect`), edits files in place without disturbing comments or formatting, and checks data against JSON Schema, SQL DDL, and XSD.
 
 Try it in the [browser playground](https://filip-41.github.io/stury/) (the real CLI compiled to WebAssembly, running locally in your tab). Every sample file used below lives in [docs/demo/files](docs/demo/files).
 
@@ -81,7 +81,7 @@ Release archives (`darwin`/`linux` `amd64`/`arm64`, `windows-amd64`) are on [Git
 
 ### Query and convert across formats
 
-Run jq, stateless `--sql`, RFC 9535 `--jsonpath`, or CSS selectors on any format, and compose them with `~jq(...)`, `~sql(...)`, and `~css(...)`. Conversions carry comments, tags, and datetimes wherever the target format supports them (`--facts` lists anything dropped).
+Run jq, stateless `--sql` (including window functions `OVER()`, `WITH RECURSIVE`, correlated subqueries, `PIVOT`/`UNPIVOT`, and `DESCRIBE`/`SUMMARIZE`), RFC 9535 `--jsonpath`, W3C XPath 1.0 (`--xpath`), or `--css` (`pup` display specifiers like `json{}`, `text{}`, `attr{href}`, `html{}`) on any format, and compose them with `~jq(...)`, `~sql(...)`, `~jsonpath(...)`, `~css(...)`, and `~xpath(...)`. Conversions carry comments, tags, and datetimes wherever the target format supports them (`--facts` lists anything dropped; `--root NAME` wraps arbitrary values or streams into valid XML, `--xinclude` expands sandboxed XIncludes, and `--to parquet` supports nested structs and lists).
 
 ![Querying CSV with SQL, converting TOML to YAML with comments intact, and round-tripping through Parquet](docs/demo/formats.gif)
 
@@ -289,7 +289,7 @@ project/deploy/worker.yaml:{"image":"worker:2.0","replicas":0}
 </details>
 
 - Multi-record inputs (NDJSON, CSV, Parquet RowGroups, large arrays) and multi-file runs auto-scale across cores (`--threads N` overrides; output order is deterministic).
-- `.gz` and `.zst` inputs decompress on the fly. `--follow` tails growing files, `--each` runs across directories/globs, and `--explain` shows the query plan.
+- `.gz`, `.zst` (including `--zstd-dict`), `.zlib`, `.lz4`, `.bz2`, and `.xz` inputs decompress on the fly (`--decompress`), `--compress gz|zst|lz4|auto` compresses output, and `--encoding` transcodes UTF-16/UTF-32/Latin-1/Windows-1252. `--follow` tails growing files, `--each` runs across directories/globs, `stury inspect` summarizes Parquet/Arrow/XLSX/ODS/CSV metadata, and `--explain` shows the query plan.
 - Untrusted input can be bounded with `--max-memory`, `--max-depth`, `--max-nodes`, and `--max-steps`. `stury serve --socket PATH` keeps compiled filters and schemas warm over a local Unix socket.
 
 ---
@@ -313,7 +313,7 @@ Every format below supports strict `validate`, DOM `build`, `write`, and typed O
 | Spreadsheets (`stury:sheet`) | `xlsx`, `ods` (`--sheet`, `--all-sheets`) | None | Rewrite only | Row scan | ✓ |
 
 - **Output-only renderers:** `--to table` (aligned text table) and `--to markdown` (Markdown pipe table).
-- **Transparent decompression:** `.gz` and `.zst` inputs decompress automatically for all formats (standard Zstandard frames without custom dictionaries; 128 MiB max window, bounded by `--max-memory` / 256 MiB default).
+- **Compression & encoding:** `.gz`, `.zst` (with optional `--zstd-dict`), `.zlib`, `.lz4`, `.bz2`, and `.xz` inputs decompress automatically for all formats (128 MiB max Zstd window, bounded by `--max-memory` / 256 MiB default); `--compress gz|zst|lz4|auto` compresses output, and `--encoding` transcodes UTF-16/UTF-32/Latin-1/Windows-1252.
 - **Edits:** lossless formats splice only changed bytes back into the original input (refusing edits that cannot keep layout unless `--reflow` is set); rewrite-only formats must be written whole via `--to` or `write`.
 
 ---
@@ -417,7 +417,7 @@ main :: proc() {
 <details>
 <summary><b>C99 / C++11 / Python (<code>libstury</code>) and WebAssembly</b></summary>
 
-`capi/stury.h` provides a C99/C11/C\+\+11 ABI with caller-owned arenas and no mutable global state (`make test-capi`; see [docs/capi.md](docs/capi.md)):
+`capi/stury.h` provides a C99/C11/C\+\+11 ABI with caller-owned arenas and no mutable global state — covering multi-format validation/conversion, lossless overlays, JSON Schema, jq/JSONPath/SQL/XPath queries, streaming HTML rewriting (`lol_html`-style), and Zstandard dictionary/frame compression & decompression (`make test-capi`; see [docs/capi.md](docs/capi.md)):
 
 ```c
 #include "capi/stury.h"

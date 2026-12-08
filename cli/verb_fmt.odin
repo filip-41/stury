@@ -260,13 +260,14 @@ fmt_commit_output :: proc(
 	alloc, diff_alloc: runtime.Allocator,
 	changed: ^bool,
 	ci_rep: ^CI_Report,
+	in_comp := engine.Compression_Kind.None,
 ) -> (code: int, open_err: bool, io_fatal: bool) {
 	if o.diff_preview && !write_unified_diff(osink, disp, orig, formatted, diff_binary, diff_alloc, o.budget.memory) {
 		if osink.failed { return EXIT_USAGE, false, true }
 		fmt.wprintln(stderr_w, "stury: error: out of memory")
 		return EXIT_RUNTIME, false, false
 	}
-	ccode := commit_file_output(o, p, disp, orig, formatted, "is not formatted", osink, stderr_w, alloc, changed, ci_rep, "fmt.unformatted", "File is not formatted", is_binary)
+	ccode := commit_file_output(o, p, disp, orig, formatted, "is not formatted", osink, stderr_w, alloc, changed, ci_rep, "fmt.unformatted", "File is not formatted", is_binary, in_comp = in_comp)
 	return ccode, false, ccode == EXIT_USAGE && osink.failed
 }
 
@@ -292,7 +293,7 @@ fmt_one_file :: proc(
 	disp := "<stdin>" if p == "-" else p
 	sp, fr := detect_file_spec(o, p, alloc)
 	e, _ := engine.entry_of_spec(sp)
-	v, rok := read_input_view_ci(ci_rep, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e))
+	v, rok := read_input_view_ci(ci_rep, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e), opts = o, spec_hint = sp)
 	if !rok { return EXIT_RUNTIME if v.data_err else EXIT_OK, !v.data_err, false }
 	defer if !skip_release { input_view_release(&v) }
 	src := v.data
@@ -348,7 +349,8 @@ fmt_one_file :: proc(
 		}
 		defer rec_loop_close(&it)
 
-		if o.to_render != .None || to_e.tabular || .Columnar_Buffered_Write in to_e.caps {
+		is_xml_root := o.to_render == .None && to_e.family == .Xml && o.xml_root != ""
+		if o.to_render != .None || to_e.tabular || .Columnar_Buffered_Write in to_e.caps || is_xml_root {
 			docs, derr := make([dynamic]tape.Document, alloc)
 			if derr != nil {
 				fmt.wprintln(stderr_w, "stury: error: out of memory")
@@ -383,7 +385,7 @@ fmt_one_file :: proc(
 			werr: engine.Write_Error
 			if to_e.tabular {
 				wtxt, wdr, werr = fmt_docs_to_tabular(docs[:], fr, o, to_sp, wopts, alloc)
-			} else if .Columnar_Buffered_Write in to_e.caps {
+			} else if .Columnar_Buffered_Write in to_e.caps || is_xml_root {
 				if to_one_doc && docs_written^ >= 1 {
 					_ = out_stream_flush(osink)
 					fmt.wprintf(stderr_w, "stury: error: --to %s writes one document: the input gave a second text; --in-place writes each file as its own\n", o.to_name)
@@ -409,6 +411,18 @@ fmt_one_file :: proc(
 							cwopts := wopts
 							cwopts.node = tape.Node_Index(1) if len(docs) == 1 else tape.ROOT
 							wtxt, wdr, werr = engine.write(&tdoc, to_sp, cwopts, alloc)
+							if werr == nil && is_xml_root && (len(wtxt) == 0 || wtxt[len(wtxt) - 1] != '\n') {
+								with_nl, aerr := make([]u8, len(wtxt) + 1, alloc)
+								if aerr != nil {
+									delete(wtxt, alloc)
+									wtxt, werr = nil, runtime.Allocator_Error.Out_Of_Memory
+								} else {
+									copy(with_nl, wtxt)
+									with_nl[len(wtxt)] = '\n'
+									delete(wtxt, alloc)
+									wtxt = with_nl
+								}
+							}
 						}
 					}
 				}
@@ -431,7 +445,7 @@ fmt_one_file :: proc(
 			}
 			defer delete(wtxt, alloc)
 			if o.diff_facts && wdr != {} { write_dropped_facts_note(stderr_w, disp, wdr) }
-			return fmt_commit_output(o, p, disp, src, wtxt, e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep)
+			return fmt_commit_output(o, p, disp, src, wtxt, e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, in_comp = v.compressed)
 		}
 
 		// Stream directly to stdout when not `--check`/`--in-place`/`--diff`, so partial output flushes before a later parse error.
@@ -497,7 +511,7 @@ fmt_one_file :: proc(
 		}
 		if o.diff_facts && dropped != {} { write_dropped_facts_note(stderr_w, disp, dropped) }
 		if stream_direct { return EXIT_OK, false, false }
-		return fmt_commit_output(o, p, disp, src, bytes.buffer_to_bytes(&fb_buf), e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep)
+		return fmt_commit_output(o, p, disp, src, bytes.buffer_to_bytes(&fb_buf), e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, in_comp = v.compressed)
 	}
 
 	if sc != nil && validate_schema {
@@ -533,5 +547,5 @@ fmt_one_file :: proc(
 	if o.diff_facts && dropped != {} { write_dropped_facts_note(stderr_w, disp, dropped) }
 	docs_written^ += 1
 	if stream_direct { return EXIT_OK, false, false }
-	return fmt_commit_output(o, p, disp, src, bytes.buffer_to_bytes(&buf), e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep)
+	return fmt_commit_output(o, p, disp, src, bytes.buffer_to_bytes(&buf), e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, in_comp = v.compressed)
 }

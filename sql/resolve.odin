@@ -34,8 +34,23 @@ find_cte :: proc "contextless" (ctes: []Cte, name: string) -> int {
 }
 
 @(private = "file")
-resolve_table_ref :: proc(a: ^Analyzer, tbl: ^Table_Ref, ctes: []Cte, is_join: bool) {
+resolve_nested_table_input :: proc(a: ^Analyzer, inp: ^Table_Ref, ctes: []Cte, is_join: bool, depth: int) {
+	resolve_table_ref(a, inp, ctes, is_join = is_join, depth = depth + 1)
+	if a.err.kind != .None { return }
+	if inp.source == .Subquery {
+		analyze_stmt(a, inp.subquery, ctes, nil, nil)
+	} else if inp.source == .Unnest {
+		resolve_expr(a, a.cur_stmt, inp.unnest_expr, allow_agg = false, allow_alias = false, max_table = 0, allow_whole_row = false)
+	}
+}
+
+@(private = "file")
+resolve_table_ref :: proc(a: ^Analyzer, tbl: ^Table_Ref, ctes: []Cte, is_join: bool, depth := 0) {
 	if tbl == nil {
+		return
+	}
+	if depth > a.max_depth {
+		a_fail(a, .Depth, tbl.offset, "maximum nesting depth exceeded")
 		return
 	}
 	switch tbl.source {
@@ -43,7 +58,60 @@ resolve_table_ref :: proc(a: ^Analyzer, tbl: ^Table_Ref, ctes: []Cte, is_join: b
 		return
 	case .Embed:
 		if tbl.embed_src != nil {
-			resolve_table_ref(a, tbl.embed_src, ctes, is_join = false)
+			resolve_table_ref(a, tbl.embed_src, ctes, is_join = false, depth = depth + 1)
+		}
+		return
+	case .Pivot:
+		if tbl.pivot != nil && tbl.pivot.input != nil {
+			resolve_nested_table_input(a, tbl.pivot.input, ctes, is_join, depth)
+			if a.err.kind != .None { return }
+			// Resolve PIVOT expressions against a synthetic single-table scope wrapping `input`.
+			syn := Select_Stmt{has_from = true, from = tbl.pivot.input^, table_count = 1}
+			prev_stmt := a.cur_stmt
+			prev_outer := a.outer_tables
+			prev_blocked := a.blocked_outer
+			prev_ctes := a.visible_ctes
+			a.cur_stmt = &syn
+			a.outer_tables = nil
+			a.blocked_outer = nil
+			a.visible_ctes = ctes
+			defer {
+				if syn.has_expr_subquery && prev_stmt != nil {
+					prev_stmt.has_expr_subquery = true
+				}
+				a.cur_stmt = prev_stmt
+				a.outer_tables = prev_outer
+				a.blocked_outer = prev_blocked
+				a.visible_ctes = prev_ctes
+			}
+			resolve_expr(a, &syn, tbl.pivot.on_expr, allow_agg = false, allow_alias = false, max_table = 1, allow_win = false)
+			if a.err.kind != .None { return }
+			for &ii in tbl.pivot.in_items {
+				resolve_expr(a, &syn, ii.expr, allow_agg = false, allow_alias = false, max_table = 0, allow_win = false, allow_cols = false)
+				if a.err.kind != .None { return }
+			}
+			for &pa in tbl.pivot.aggs {
+				if pa.expr != nil && pa.expr.kind == .Call {
+					for arg in pa.expr.list {
+						resolve_expr(a, &syn, arg, allow_agg = false, allow_alias = false, max_table = 1, allow_win = false)
+						if a.err.kind != .None { return }
+					}
+				}
+			}
+			for ge in tbl.pivot.group_by {
+				resolve_expr(a, &syn, ge, allow_agg = false, allow_alias = false, max_table = 1, allow_win = false)
+				if a.err.kind != .None { return }
+			}
+		}
+		return
+	case .Unpivot:
+		if tbl.unpivot != nil && tbl.unpivot.input != nil {
+			resolve_nested_table_input(a, tbl.unpivot.input, ctes, is_join, depth)
+		}
+		return
+	case .Describe, .Summarize:
+		if tbl.meta_src != nil {
+			resolve_nested_table_input(a, tbl.meta_src, ctes, false, depth)
 		}
 		return
 	case .Main, .Aux, .Cte:
@@ -97,11 +165,14 @@ Analyzer :: struct {
 	max_depth:     int,
 	err:           Compile_Error,
 	cur_stmt:      ^Select_Stmt,
+	visible_ctes:  []Cte,
 	outer_tables:  []Table_Ref,
 	blocked_outer: []Table_Ref, // outer explicit table aliases forbidden inside non-LATERAL subqueries
 	aggs:          [dynamic]Agg_Spec,
+	windows:       [dynamic]Win_Call_Spec,
 	ref_vars:      [dynamic]string,
 	in_agg:        bool,
+	in_win:        bool,
 }
 
 @(private)
@@ -114,6 +185,201 @@ record_ref_var :: proc(a: ^Analyzer, name: string) {
 	}
 }
 
+@(private = "file")
+table_ref_uses_cte :: proc(tbl: ^Table_Ref, target_idx: int, depth: int, max_depth: int) -> bool {
+	if tbl == nil || depth > max_depth {
+		return false
+	}
+	switch tbl.source {
+	case .Cte:
+		return tbl.cte_idx == target_idx
+	case .Subquery:
+		return stmt_uses_cte(tbl.subquery, target_idx, include_branches = true, depth = depth + 1, max_depth = max_depth)
+	case .Embed:
+		return table_ref_uses_cte(tbl.embed_src, target_idx, depth + 1, max_depth)
+	case .Pivot:
+		if tbl.pivot == nil { return false }
+		if table_ref_uses_cte(tbl.pivot.input, target_idx, depth + 1, max_depth) { return true }
+		if expr_uses_cte(tbl.pivot.on_expr, target_idx, depth + 1, max_depth) { return true }
+		for ii in tbl.pivot.in_items {
+			if expr_uses_cte(ii.expr, target_idx, depth + 1, max_depth) { return true }
+		}
+		for pa in tbl.pivot.aggs {
+			if expr_uses_cte(pa.expr, target_idx, depth + 1, max_depth) { return true }
+		}
+		for ge in tbl.pivot.group_by {
+			if expr_uses_cte(ge, target_idx, depth + 1, max_depth) { return true }
+		}
+		return false
+	case .Unpivot:
+		return tbl.unpivot != nil && table_ref_uses_cte(tbl.unpivot.input, target_idx, depth + 1, max_depth)
+	case .Describe, .Summarize:
+		return table_ref_uses_cte(tbl.meta_src, target_idx, depth + 1, max_depth)
+	case .Unnest:
+		return expr_uses_cte(tbl.unnest_expr, target_idx, depth + 1, max_depth)
+	case .Main, .Aux:
+		return false
+	}
+	return false
+}
+
+@(private = "file")
+expr_uses_cte :: proc(e: ^Expr, target_idx: int, depth: int, max_depth: int) -> bool {
+	if e == nil || depth > max_depth {
+		return false
+	}
+	switch e.kind {
+	case .Literal, .Param, .Path:
+		return false
+	case .Unary, .Is_Null, .Is_Bool, .Cast, .Embed, .Array_Embed, .Exists_Embed:
+		return expr_uses_cte(e.a, target_idx, depth + 1, max_depth)
+	case .Binary, .Like:
+		return expr_uses_cte(e.a, target_idx, depth + 1, max_depth) || expr_uses_cte(e.b, target_idx, depth + 1, max_depth)
+	case .Between:
+		return expr_uses_cte(e.a, target_idx, depth + 1, max_depth) ||
+			expr_uses_cte(e.b, target_idx, depth + 1, max_depth) ||
+			expr_uses_cte(e.c, target_idx, depth + 1, max_depth)
+	case .In_List:
+		if expr_uses_cte(e.a, target_idx, depth + 1, max_depth) { return true }
+		for item in e.list {
+			if expr_uses_cte(item, target_idx, depth + 1, max_depth) { return true }
+		}
+		return false
+	case .Case:
+		if expr_uses_cte(e.a, target_idx, depth + 1, max_depth) || expr_uses_cte(e.b, target_idx, depth + 1, max_depth) {
+			return true
+		}
+		for w in e.whens {
+			if expr_uses_cte(w.cond, target_idx, depth + 1, max_depth) || expr_uses_cte(w.then, target_idx, depth + 1, max_depth) {
+				return true
+			}
+		}
+		return false
+	case .Call:
+		for arg in e.list {
+			if expr_uses_cte(arg, target_idx, depth + 1, max_depth) { return true }
+		}
+		if e.over != nil {
+			for pe in e.over.partition_by {
+				if expr_uses_cte(pe, target_idx, depth + 1, max_depth) { return true }
+			}
+			for oi in e.over.order_by {
+				if expr_uses_cte(oi.expr, target_idx, depth + 1, max_depth) { return true }
+			}
+			if expr_uses_cte(e.over.frame_start.expr, target_idx, depth + 1, max_depth) { return true }
+			if expr_uses_cte(e.over.frame_end.expr, target_idx, depth + 1, max_depth) { return true }
+		}
+		return false
+	case .Subquery, .Exists_Subquery:
+		return stmt_uses_cte(e.subquery, target_idx, include_branches = true, depth = depth + 1, max_depth = max_depth)
+	case .In_Subquery:
+		return expr_uses_cte(e.a, target_idx, depth + 1, max_depth) ||
+			stmt_uses_cte(e.subquery, target_idx, include_branches = true, depth = depth + 1, max_depth = max_depth)
+	}
+	return false
+}
+
+@(private)
+stmt_uses_cte :: proc(stmt: ^Select_Stmt, target_idx: int, include_branches: bool, depth := 0, max_depth := DEFAULT_MAX_DEPTH) -> bool {
+	if stmt == nil || depth > max_depth {
+		return false
+	}
+	for cte in stmt.ctes {
+		if stmt_uses_cte(cte.query, target_idx, include_branches = true, depth = depth + 1, max_depth = max_depth) {
+			return true
+		}
+	}
+	if table_ref_uses_cte(&stmt.from, target_idx, depth, max_depth) {
+		return true
+	}
+	for &j in stmt.joins {
+		if table_ref_uses_cte(&j.table, target_idx, depth, max_depth) { return true }
+		if expr_uses_cte(j.on, target_idx, depth + 1, max_depth) { return true }
+	}
+	for item in stmt.items {
+		if item.kind == .Expr && expr_uses_cte(item.expr, target_idx, depth + 1, max_depth) { return true }
+	}
+	if expr_uses_cte(stmt.where_expr, target_idx, depth + 1, max_depth) { return true }
+	for ge in stmt.group_by {
+		if expr_uses_cte(ge, target_idx, depth + 1, max_depth) { return true }
+	}
+	if expr_uses_cte(stmt.having, target_idx, depth + 1, max_depth) { return true }
+	for oi in stmt.order_by {
+		if oi.ordinal == 0 && expr_uses_cte(oi.expr, target_idx, depth + 1, max_depth) { return true }
+	}
+	if include_branches {
+		for br in stmt.set_branches {
+			if stmt_uses_cte(br.stmt, target_idx, include_branches = true, depth = depth + 1, max_depth = max_depth) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file")
+validate_cte_col_aliases :: proc(a: ^Analyzer, cte: ^Cte) {
+	if len(cte.col_aliases) == 0 || cte.query == nil {
+		return
+	}
+	has_star := false
+	for item in cte.query.items {
+		if item.kind != .Expr {
+			has_star = true
+			break
+		}
+	}
+	if !has_star && len(cte.query.items) != len(cte.col_aliases) {
+		a_fail(a, .Semantic, cte.offset, "CTE column alias count does not match query columns")
+	}
+}
+
+@(private = "file")
+analyze_cte_list :: proc(a: ^Analyzer, ctes: []Cte, outer_ctes: []Cte) -> []Cte {
+	if len(ctes) == 0 {
+		return outer_ctes
+	}
+	base_n := len(outer_ctes)
+	combined, cerr := make([]Cte, base_n + len(ctes), a.prog.allocator)
+	if cerr != nil {
+		a_fail(a, .Memory, ctes[0].offset, "out of memory")
+		return nil
+	}
+	copy(combined[:base_n], outer_ctes)
+	for i in 0 ..< len(ctes) {
+		cte := &ctes[i]
+		self_idx := base_n + i
+		combined[self_idx] = cte^
+		if cte.allow_self {
+			analyze_stmt(a, cte.query, combined[:self_idx + 1], nil)
+			if a.err.kind != .None {
+				return nil
+			}
+			if stmt_uses_cte(cte.query, self_idx, include_branches = false, max_depth = a.max_depth) {
+				a_fail(a, .Semantic, cte.offset, "recursive CTE base term cannot reference itself")
+				return nil
+			}
+			for br in cte.query.set_branches {
+				if stmt_uses_cte(br.stmt, self_idx, include_branches = true, max_depth = a.max_depth) {
+					cte.is_recursive = true
+					break
+				}
+			}
+		} else {
+			analyze_stmt(a, cte.query, combined[:self_idx], nil)
+			if a.err.kind != .None {
+				return nil
+			}
+		}
+		validate_cte_col_aliases(a, cte)
+		if a.err.kind != .None {
+			return nil
+		}
+		combined[self_idx] = cte^
+	}
+	return combined
+}
+
 @(private)
 analyze_and_plan :: proc(prog: ^Program, opts: Compile_Options) -> Compile_Error {
 	a := Analyzer{
@@ -122,6 +388,7 @@ analyze_and_plan :: proc(prog: ^Program, opts: Compile_Options) -> Compile_Error
 		max_depth = compile_depth_limit(opts),
 	}
 	a.aggs.allocator = prog.allocator
+	a.windows.allocator = prog.allocator
 	a.ref_vars.allocator = prog.backing
 	defer delete(a.ref_vars)
 
@@ -136,15 +403,12 @@ analyze_and_plan :: proc(prog: ^Program, opts: Compile_Options) -> Compile_Error
 		}
 	}
 
-	// Analyze CTEs in declaration order; each CTE sees only earlier CTEs.
-	for i in 0 ..< len(prog.stmt.ctes) {
-		cte := &prog.stmt.ctes[i]
-		analyze_stmt(&a, cte.query, prog.stmt.ctes[:i], nil)
-		if a.err.kind != .None {
-			return a.err
-		}
+	// Analyze CTEs in declaration order (recursive CTEs may reference themselves in UNION branches).
+	vis_ctes := analyze_cte_list(&a, prog.stmt.ctes, nil)
+	if a.err.kind != .None {
+		return a.err
 	}
-	analyze_stmt(&a, prog.stmt, prog.stmt.ctes, nil)
+	analyze_stmt(&a, prog.stmt, vis_ctes, nil)
 	if a.err.kind != .None {
 		return a.err
 	}
@@ -181,7 +445,7 @@ stmt_table_at :: proc "contextless" (stmt: ^Select_Stmt, idx: int) -> Table_Ref 
 
 // Concatenates existing ancestor `outer_tables` with `stmt`'s preceding tables `0 ..< count`
 // so nested `LATERAL` subqueries preserve visibility of all enclosing scopes.
-@(private = "file")
+@(private)
 build_outer_tables :: proc(
 	ancestors: []Table_Ref,
 	stmt: ^Select_Stmt,
@@ -298,16 +562,19 @@ synthesize_select_aliases :: proc(a: ^Analyzer, stmt: ^Select_Stmt) {
 	stmt.select_aliases_unique = all_expr && all_unique
 }
 
-@(private = "file")
+@(private)
 analyze_stmt :: proc(a: ^Analyzer, stmt: ^Select_Stmt, visible_ctes: []Cte, outer_tables: []Table_Ref, blocked_outer: []Table_Ref = nil) {
 	prev_stmt := a.cur_stmt
+	prev_ctes := a.visible_ctes
 	prev_outer := a.outer_tables
 	prev_blocked := a.blocked_outer
 	a.cur_stmt = stmt
+	a.visible_ctes = visible_ctes
 	a.outer_tables = outer_tables
 	a.blocked_outer = blocked_outer
 	defer {
 		a.cur_stmt = prev_stmt
+		a.visible_ctes = prev_ctes
 		a.outer_tables = prev_outer
 		a.blocked_outer = prev_blocked
 	}
@@ -316,22 +583,12 @@ analyze_stmt :: proc(a: ^Analyzer, stmt: ^Select_Stmt, visible_ctes: []Cte, oute
 	// Analyze CTEs local to a subquery if any, extending outer `visible_ctes`.
 	sub_ctes := visible_ctes
 	if len(stmt.ctes) > 0 && stmt != a.prog.stmt {
-		combined, cerr := make([]Cte, len(visible_ctes) + len(stmt.ctes), a.prog.allocator)
-		if cerr != nil {
-			a_fail(a, .Memory, stmt.ctes[0].offset, "out of memory")
+		sub_ctes = analyze_cte_list(a, stmt.ctes, visible_ctes)
+		if a.err.kind != .None {
 			return
 		}
-		copy(combined[:len(visible_ctes)], visible_ctes)
-		for i in 0 ..< len(stmt.ctes) {
-			cte := &stmt.ctes[i]
-			analyze_stmt(a, cte.query, combined[:len(visible_ctes) + i], nil)
-			if a.err.kind != .None {
-				return
-			}
-			combined[len(visible_ctes) + i] = cte^
-		}
-		sub_ctes = combined
 	}
+	a.visible_ctes = sub_ctes
 
 	resolve_table_ref(a, &stmt.from, sub_ctes, is_join = false)
 	if a.err.kind != .None {
@@ -426,14 +683,26 @@ analyze_stmt :: proc(a: ^Analyzer, stmt: ^Select_Stmt, visible_ctes: []Cte, oute
 		return
 	}
 
-	// Collect aggregates specific to this `Select_Stmt`.
+	// Collect aggregates and window calls specific to this `Select_Stmt`.
 	local_aggs := make([dynamic]Agg_Spec, 0, 4, a.prog.allocator)
+	local_wins := make([dynamic]Win_Call_Spec, 0, 4, a.prog.allocator)
 	prev_aggs := a.aggs
+	prev_wins := a.windows
+	prev_in_agg := a.in_agg
+	prev_in_win := a.in_win
 	a.aggs = local_aggs
+	a.windows = local_wins
+	a.in_agg = false
+	a.in_win = false
 	defer {
 		stmt.aggregates = a.aggs[:]
 		stmt.has_aggregates = len(stmt.aggregates) > 0 || len(stmt.group_by) > 0 || stmt.having != nil
+		stmt.windows = a.windows[:]
+		stmt.has_windows = len(stmt.windows) > 0
 		a.aggs = prev_aggs
+		a.windows = prev_wins
+		a.in_agg = prev_in_agg
+		a.in_win = prev_in_win
 	}
 
 	// Resolve JOIN ON / USING clauses (no aggregates, no SELECT aliases).
@@ -476,7 +745,7 @@ analyze_stmt :: proc(a: ^Analyzer, stmt: ^Select_Stmt, visible_ctes: []Cte, oute
 
 	for &item in stmt.items {
 		if item.kind == .Expr && item.expr != nil {
-			resolve_expr(a, stmt, item.expr, allow_agg = true, allow_alias = false, max_table = stmt.table_count)
+			resolve_expr(a, stmt, item.expr, allow_agg = true, allow_alias = false, max_table = stmt.table_count, allow_win = true)
 			if a.err.kind != .None {
 				return
 			}
@@ -500,6 +769,10 @@ analyze_stmt :: proc(a: ^Analyzer, stmt: ^Select_Stmt, visible_ctes: []Cte, oute
 				a_fail(a, .Semantic, ge.offset, "aggregate expression is not allowed in GROUP BY")
 				return
 			}
+			if expr_has_win(target.expr, a.max_depth) {
+				a_fail(a, .Semantic, ge.offset, "window function is not allowed in GROUP BY")
+				return
+			}
 			ge = target.expr
 			continue
 		}
@@ -513,6 +786,10 @@ analyze_stmt :: proc(a: ^Analyzer, stmt: ^Select_Stmt, visible_ctes: []Cte, oute
 				}
 				if expr_has_agg(target, a.max_depth) {
 					a_fail(a, .Semantic, ge.offset, "aggregate alias is not allowed in GROUP BY")
+					return
+				}
+				if expr_has_win(target, a.max_depth) {
+					a_fail(a, .Semantic, ge.offset, "window alias is not allowed in GROUP BY")
 					return
 				}
 				ge = target
@@ -546,9 +823,27 @@ analyze_stmt :: proc(a: ^Analyzer, stmt: ^Select_Stmt, visible_ctes: []Cte, oute
 			oi.ordinal = ord
 			continue
 		}
-		resolve_expr(a, stmt, oi.expr, allow_agg = true, allow_alias = true, max_table = stmt.table_count)
+		resolve_expr(a, stmt, oi.expr, allow_agg = true, allow_alias = true, max_table = stmt.table_count, allow_win = true)
 		if a.err.kind != .None {
 			return
+		}
+	}
+
+	// Validate unreferenced named WINDOW definitions without registering their aggregates on `stmt`.
+	if len(stmt.named_windows) > 0 {
+		saved_aggs := a.aggs
+		scratch_aggs := make([dynamic]Agg_Spec, 0, 0, a.prog.allocator)
+		a.aggs = scratch_aggs
+		defer {
+			delete(a.aggs)
+			a.aggs = saved_aggs
+		}
+		for &nw, ni in stmt.named_windows {
+			if nw.spec.ref_name != "" || !nw.spec.part_resolved || !nw.spec.ord_resolved || !nw.spec.frame_resolved {
+				if !resolve_named_window(a, stmt, ni, allow_agg = true, max_table = stmt.table_count) {
+					return
+				}
+			}
 		}
 	}
 

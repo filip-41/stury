@@ -84,7 +84,7 @@ configure_topk :: proc(run: ^Run, s: ^Select_Stmt) {
 	run.topk_verified_partial = nil
 	run.topk_verified_format = nil
 	run.order_seq = 0
-	if run.use_groups || run.stream_limit || s.is_distinct || len(s.order_by) == 0 || !s.has_limit || run.eff_limit <= 0 {
+	if run.use_groups || run.use_windows || s.has_windows || run.stream_limit || s.is_distinct || len(s.order_by) == 0 || !s.has_limit || run.eff_limit <= 0 {
 		return
 	}
 	off := run.eff_offset if s.has_offset else 0
@@ -538,6 +538,58 @@ compare_output_rows :: proc(run: ^Run, order_by: []Order_Item, a, b: Output_Row)
 }
 
 @(private)
+Index_Compare_Proc :: #type proc(ctx: rawptr, a, b: int) -> (cmp: int, end: Run_End)
+
+// Stable iterative bottom-up merge sort over an index slice with immediate abort on budget/comparison errors.
+@(private)
+merge_sort_indices :: proc(run: ^Run, order: []int, ctx: rawptr, cmp_fn: Index_Compare_Proc) -> Run_End {
+	n := len(order)
+	if n <= 1 {
+		return .Done
+	}
+	alloc := query.heap_allocator(run.h)
+	tmp, terr := make([]int, n, alloc)
+	if terr != nil {
+		run.err_msg = "memory budget exceeded"
+		return .Exceeded
+	}
+	defer delete(tmp, alloc)
+
+	src, dst := order, tmp
+	for width := 1; width < n; {
+		for lo := 0; lo < n; {
+			mid := lo + width if width < n - lo else n
+			hi := mid + width if width < n - mid else n
+			i, j, k := lo, mid, lo
+			for i < mid && j < hi {
+				c, cend := cmp_fn(ctx, src[j], src[i])
+				if cend != .Done {
+					return cend
+				}
+				if c < 0 {
+					dst[k], j = src[j], j + 1
+				} else {
+					dst[k], i = src[i], i + 1
+				}
+				k += 1
+			}
+			for ; i < mid; i += 1 { dst[k] = src[i]; k += 1 }
+			for ; j < hi; j += 1 { dst[k] = src[j]; k += 1 }
+			lo = hi
+		}
+		src, dst = dst, src
+		if width >= n - width {
+			break
+		}
+		width *= 2
+	}
+	if raw_data(src) != raw_data(order) {
+		copy(order, src)
+	}
+	return .Done
+}
+
+@(private)
 finalize_output_rows :: proc(
 	run: ^Run,
 	s: ^Select_Stmt,
@@ -548,7 +600,7 @@ finalize_output_rows :: proc(
 	h := run.h
 	alloc := query.heap_allocator(h)
 
-	if s.is_distinct && (len(s.order_by) > 0 || run.use_groups || run.deferred_main) {
+	if s.is_distinct && (len(s.order_by) > 0 || run.use_groups || run.use_windows || run.deferred_main) {
 		dset: Value_Set
 		value_set_init(&dset, h)
 		defer value_set_destroy(&dset)
@@ -579,59 +631,32 @@ finalize_output_rows :: proc(
 
 	n := len(rows^)
 	order: []int
-	tmp_order: []int
-	defer {
-		delete(order, alloc)
-		delete(tmp_order, alloc)
-	}
+	defer delete(order, alloc)
 	if len(s.order_by) > 0 && n > 1 {
-		// Stable iterative bottom-up merge sort over row indices with immediate abort on budget/comparison errors.
 		ord, oerr := make([]int, n, alloc)
 		if oerr != nil {
 			run.err_msg = "memory budget exceeded"
 			return .Exceeded
 		}
 		order = ord
-		tmp, terr := make([]int, n, alloc)
-		if terr != nil {
-			run.err_msg = "memory budget exceeded"
-			return .Exceeded
-		}
-		tmp_order = tmp
 		for i in 0 ..< n {
 			order[i] = i
 		}
-		src, dst := order, tmp_order
-		for width := 1; width < n; width *= 2 {
-			for lo_i := 0; lo_i < n; lo_i += 2 * width {
-				mid := min(lo_i + width, n)
-				hi_i := min(lo_i + 2 * width, n)
-				i, j, k := lo_i, mid, lo_i
-				for i < mid && j < hi_i {
-					cmp: int
-					cend: Run_End
-					if run.topk_cap > 0 {
-						cmp, cend = compare_output_rows_stable(run, s.order_by, rows[src[j]], rows[src[i]])
-					} else {
-						cmp, cend = compare_output_rows(run, s.order_by, rows[src[j]], rows[src[i]])
-					}
-					if cend != .Done {
-						return cend
-					}
-					if cmp < 0 {
-						dst[k], j = src[j], j + 1
-					} else {
-						dst[k], i = src[i], i + 1
-					}
-					k += 1
-				}
-				for ; i < mid; i += 1 { dst[k] = src[i]; k += 1 }
-				for ; j < hi_i; j += 1 { dst[k] = src[j]; k += 1 }
-			}
-			src, dst = dst, src
+		Order_Sort_Ctx :: struct {
+			run:      ^Run,
+			order_by: []Order_Item,
+			rows:     []Output_Row,
 		}
-		if raw_data(src) != raw_data(order) {
-			copy(order, src)
+		sctx := Order_Sort_Ctx{run = run, order_by = s.order_by, rows = rows[:]}
+		cmp :: proc(raw: rawptr, a, b: int) -> (int, Run_End) {
+			c := (^Order_Sort_Ctx)(raw)
+			if c.run.topk_cap > 0 {
+				return compare_output_rows_stable(c.run, c.order_by, c.rows[a], c.rows[b])
+			}
+			return compare_output_rows(c.run, c.order_by, c.rows[a], c.rows[b])
+		}
+		if send := merge_sort_indices(run, order, &sctx, cmp); send != .Done {
+			return send
 		}
 	}
 

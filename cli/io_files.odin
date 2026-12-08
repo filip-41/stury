@@ -174,6 +174,29 @@ plan_pin_apply :: proc(ps: ^Plan_Pin_State, dec: ^engine.Decision, stderr_w: io.
 	return EXIT_OK
 }
 
+@(private = "file")
+probe_file_compression :: proc(p: string, alloc: runtime.Allocator) -> engine.Compression_Kind {
+	f, ferr := open_input_path(p, alloc)
+	if ferr != nil { return .None }
+	defer os.close(f)
+	peek_file :: proc(raw_ctx: rawptr, off: u64, buf: []u8) -> ([]u8, bool) {
+		fh := (^os.File)(raw_ctx)
+		if off > u64(max(i64)) { return nil, false }
+		if off > 0 {
+			if _, serr := os.seek(fh, i64(off), .Start); serr != nil { return nil, false }
+		}
+		got := 0
+		for got < 8 {
+			n, _ := os.read(fh, buf[got:])
+			if n <= 0 { break }
+			got += n
+		}
+		return buf[:got], false
+	}
+	comp, _ := probe_compression_with(peek_file, f)
+	return comp
+}
+
 preflight_in_place :: proc(o: ^Options, check_same_to: bool, stderr_w: io.Writer, alloc: runtime.Allocator) -> bool {
 	if !o.in_place { return true }
 	for p in o.files {
@@ -192,19 +215,25 @@ preflight_in_place :: proc(o: ^Options, check_same_to: bool, stderr_w: io.Writer
 		sp, _ := detect_file_spec(o, p)
 		e, _ := engine.entry_of_spec(sp)
 		_, path_comp := engine.strip_compression_suffix(p)
-		if path_comp != .None {
-			fmt.wprintf(stderr_w, "stury: error: %s: --in-place is not supported on compressed files\n", p)
-			return false
-		}
-		if !e.binary {
-			if f, ferr := open_input_path(p, alloc); ferr == nil {
-				hdr: [16]u8
-				n, _ := os.read(f, hdr[:])
-				os.close(f)
-				if n > 0 && engine.detect_compression(hdr[:n]) != .None {
-					fmt.wprintf(stderr_w, "stury: error: %s: --in-place is not supported on compressed files\n", p)
-					return false
+		in_comp := engine.Compression_Kind.None
+		if o.decompress != .None {
+			if o.decompress != .Auto {
+				in_comp = decompress_mode_to_kind(o.decompress)
+			} else if !entry_skips_magic_decomp(e) || path_comp != .None {
+				in_comp = probe_file_compression(p, alloc)
+				if in_comp == .None {
+					in_comp = path_comp
 				}
+			}
+		}
+		if in_comp != .None && o.decompress != .None {
+			if o.compress == .None {
+				fmt.wprintf(stderr_w, "stury: error: %s: --in-place is not supported on compressed files (pass --compress auto)\n", p)
+				return false
+			}
+			if o.compress == .Auto && in_comp != .Gzip && in_comp != .Zstd && in_comp != .Lz4 {
+				fmt.wprintf(stderr_w, "stury: error: %s: --in-place --compress auto cannot recompress %s files\n", p, engine.compression_name(in_comp))
+				return false
 			}
 		}
 		if check_same_to && o.has_to {

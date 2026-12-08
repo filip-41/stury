@@ -183,7 +183,7 @@ run_jq_each_one_file :: proc(
 				sh.xml_schema_desc = fsc.description
 			}
 		}
-		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(fe))
+		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(fe), opts = file_o, spec_hint = sp)
 		if !rok {
 			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
 			return EXIT_RUNTIME if v.data_err else EXIT_OK, !v.data_err, false, false

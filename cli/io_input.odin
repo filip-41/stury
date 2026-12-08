@@ -221,9 +221,59 @@ read_path_or_stdin :: proc(path: string, allow_stdin: bool, stderr_w: io.Writer,
 }
 
 @(private)
-decompress_input_dyn :: proc(comp: engine.Compression_Kind, src: []u8, disp: string, max_memory: u64, stderr_w: io.Writer, alloc: runtime.Allocator) -> (buf: [dynamic]u8, ok: bool) {
+decompress_mode_to_kind :: proc "contextless" (m: Decompress_Mode) -> engine.Compression_Kind {
+	switch m {
+	case .Auto, .None: return .None
+	case .Gzip:        return .Gzip
+	case .Zstd:        return .Zstd
+	case .Zlib:        return .Zlib
+	case .Lz4:         return .Lz4
+	case .Bzip2:       return .Bzip2
+	case .Xz:          return .Xz
+	}
+	return .None
+}
+
+@(private)
+compress_mode_to_kind :: proc "contextless" (m: Compress_Mode) -> engine.Compression_Kind {
+	switch m {
+	case .None, .Auto: return .None
+	case .Gzip:        return .Gzip
+	case .Zstd:        return .Zstd
+	case .Lz4:         return .Lz4
+	}
+	return .None
+}
+
+@(private)
+compress_opts_of :: proc "contextless" (o: ^Options, comp: engine.Compression_Kind) -> engine.Compress_Options {
+	level := 0
+	if o != nil && o.compress_level_set {
+		level = o.compress_level
+	} else {
+		#partial switch comp {
+		case .Zstd: level = 3
+		case .Gzip: level = 6
+		}
+	}
+	return {
+		level     = level,
+		zstd_dict = o.zstd_dict if (o != nil && comp == .Zstd) else nil,
+	}
+}
+
+@(private)
+decompress_input_dyn :: proc(
+	comp: engine.Compression_Kind,
+	src: []u8,
+	disp: string,
+	max_memory: u64,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+	zstd_dict: ^engine.Zstd_Dict = nil,
+) -> (buf: [dynamic]u8, ok: bool) {
 	buf = make([dynamic]u8, alloc)
-	derr := engine.decompress_into(&buf, comp, src, {max_output = max_memory}, alloc)
+	derr := engine.decompress_into(&buf, comp, src, {max_output = max_memory, zstd_dict = zstd_dict}, alloc)
 	if derr == .None {
 		return buf, true
 	}
@@ -246,8 +296,16 @@ decompress_input_dyn :: proc(comp: engine.Compression_Kind, src: []u8, disp: str
 }
 
 @(private = "file")
-decompress_input_slice :: proc(comp: engine.Compression_Kind, src: []u8, disp: string, max_memory: u64, stderr_w: io.Writer, alloc: runtime.Allocator) -> (out: []u8, ok: bool) {
-	buf, dok := decompress_input_dyn(comp, src, disp, max_memory, stderr_w, alloc)
+decompress_input_slice :: proc(
+	comp: engine.Compression_Kind,
+	src: []u8,
+	disp: string,
+	max_memory: u64,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+	zstd_dict: ^engine.Zstd_Dict = nil,
+) -> (out: []u8, ok: bool) {
+	buf, dok := decompress_input_dyn(comp, src, disp, max_memory, stderr_w, alloc, zstd_dict)
 	if !dok {
 		return nil, false
 	}
@@ -255,9 +313,198 @@ decompress_input_slice :: proc(comp: engine.Compression_Kind, src: []u8, disp: s
 	return buf[:], true
 }
 
+@(private)
+report_transcode_error :: proc(
+	disp: string,
+	enc: engine.Encoding,
+	detected: engine.Encoding,
+	terr: engine.Transcode_Error,
+	stderr_w: io.Writer,
+) {
+	if stderr_w.procedure == nil {
+		return
+	}
+	eff_enc := detected if detected != .Auto else enc
+	ename := engine.encoding_name(eff_enc)
+	switch terr.kind {
+	case .None:
+	case .Invalid_Sequence:
+		fmt.wprintf(stderr_w, "stury: error: %s: invalid %s byte sequence at byte %d\n", disp, ename, terr.offset)
+	case .Truncated_Sequence:
+		fmt.wprintf(stderr_w, "stury: error: %s: truncated %s byte sequence at byte %d\n", disp, ename, terr.offset)
+	case .Output_Limit_Exceeded:
+		fmt.wprintf(stderr_w, "stury: error: %s: transcoded input exceeds memory limit\n", disp)
+	case .Out_Of_Memory:
+		fmt.wprintf(stderr_w, "stury: error: %s: out of memory transcoding %s input\n", disp, ename)
+	}
+}
+
+// Explicit positive output cap from `max_memory`, `opts.budget.memory`, and `opts.budget.expansion`
+// (`0` when none are set). Used directly for uncompressed transcoding.
+effective_transcode_limit :: proc "contextless" (max_memory: u64, opts: ^Options) -> u64 {
+	lim := max_memory
+	if opts != nil {
+		if opts.budget.memory > 0 && (lim == 0 || opts.budget.memory < lim) {
+			lim = opts.budget.memory
+		}
+		if opts.budget.expansion > 0 && (lim == 0 || opts.budget.expansion < lim) {
+			lim = opts.budget.expansion
+		}
+	}
+	return lim
+}
+
+// Effective decompression output cap: smallest explicit limit, or `engine.DEFAULT_MAX_DECOMPRESS_BYTES` (256 MiB).
+@(private)
+effective_decompress_limit :: proc "contextless" (max_memory: u64, opts: ^Options) -> u64 {
+	lim := effective_transcode_limit(max_memory, opts)
+	return lim if lim > 0 else engine.DEFAULT_MAX_DECOMPRESS_BYTES
+}
+
+@(private = "file")
+transcode_input_view :: proc(
+	v: ^Input_View,
+	disp: string,
+	max_output: u64,
+	opts: ^Options,
+	spec_hint: engine.Spec,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+) -> bool {
+	if len(v.data) == 0 {
+		return true
+	}
+	enc := opts.encoding if opts != nil else engine.Encoding.Auto
+	lossy := opts.encoding_lossy if opts != nil else false
+	if enc == .Auto && !lossy {
+		// In auto mode, only transcode when a non-UTF-8 BOM (UTF-16/UTF-32) is present,
+		// leaving UTF-8 (and format-specific BOM/UTF-8 error reporting) untouched.
+		bom_enc, bom_len := engine.detect_bom(v.data)
+		if bom_len == 0 || bom_enc == .Utf_8 {
+			return true
+		}
+	}
+	eff_spec := spec_hint
+	if enc != .Auto || lossy {
+		if eff_spec != nil {
+			if e, ok := engine.entry_of_spec(eff_spec); ok && e.binary {
+				if enc != .Auto {
+					if stderr_w.procedure != nil {
+						fmt.wprintf(stderr_w, "stury: error: %s: --encoding cannot be used with binary format %s\n", disp, e.name)
+					}
+					input_view_release(v)
+					v.data_err = true
+					return false
+				}
+				return true
+			}
+		}
+	}
+	topts := engine.Transcode_Options{
+		replace_invalid  = lossy,
+		max_output_bytes = max_output,
+	}
+	out, detected, owned, terr := engine.maybe_transcode_to_utf8(v.data, eff_spec, enc, topts, alloc)
+	if terr.kind != .None {
+		report_transcode_error(disp, enc, detected, terr, stderr_w)
+		input_view_release(v)
+		v.data_err = true
+		return false
+	}
+	if owned {
+		comp_keep := v.compressed
+		input_view_release(v)
+		v^ = {data = out, backing = .Heap, compressed = comp_keep, alloc = alloc}
+	} else if raw_data(out) != raw_data(v.data) || len(out) != len(v.data) {
+		// Zero-copy subslice (e.g., stripped BOM): clone so `v` retains valid release ownership.
+		cp, aerr := make([]u8, len(out), alloc)
+		if aerr != nil {
+			if stderr_w.procedure != nil {
+				fmt.wprintf(stderr_w, "stury: error: %s: out of memory\n", disp)
+			}
+			input_view_release(v)
+			v.data_err = true
+			return false
+		}
+		copy(cp, out)
+		comp_keep := v.compressed
+		input_view_release(v)
+		v^ = {data = cp, backing = .Heap, compressed = comp_keep, alloc = alloc}
+	}
+	return true
+}
+
+@(private = "file")
+xinclude_is_xml_target :: proc(spec_hint: engine.Spec, data: []u8) -> bool {
+	if spec_hint != nil {
+		if e, ok := engine.entry_of_spec(spec_hint); ok {
+			return e.family == .Xml
+		}
+	}
+	i := 3 if has_utf8_bom(data) else 0
+	for i < len(data) {
+		b := data[i]
+		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+			i += 1
+			continue
+		}
+		return b == '<'
+	}
+	return false
+}
+
+@(private = "file")
+finish_input_view :: proc(
+	v: ^Input_View,
+	path: string,
+	max_memory: u64,
+	check_comp: bool,
+	decomp_mode: Decompress_Mode,
+	zdict: ^engine.Zstd_Dict,
+	opts: ^Options,
+	spec_hint: engine.Spec,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+) -> bool {
+	disp := "<stdin>" if path == "-" else path
+	// 1. Decompress
+	if check_comp && (len(v.data) > 0 || decomp_mode != .Auto) {
+		comp := decompress_mode_to_kind(decomp_mode) if decomp_mode != .Auto else engine.detect_compression(v.data)
+		if comp != .None {
+			decomp, dok := decompress_input_slice(comp, v.data, disp, effective_decompress_limit(max_memory, opts), stderr_w, alloc, zdict)
+			input_view_release(v)
+			if !dok {
+				v.data_err = true
+				return false
+			}
+			v^ = {data = decomp, backing = .Heap, compressed = comp, alloc = alloc}
+		}
+	}
+	// 2. Transcode to UTF-8
+	if !transcode_input_view(v, disp, effective_transcode_limit(max_memory, opts), opts, spec_hint, stderr_w, alloc) {
+		return false
+	}
+	// 3. XInclude (XML only, opt-in via `--xinclude`)
+	if opts != nil && opts.xinclude && len(v.data) > 0 && xinclude_is_xml_target(spec_hint, v.data) {
+		expanded, did_change, xok := expand_xinclude_input(v.data, path, opts, stderr_w, alloc)
+		if !xok {
+			input_view_release(v)
+			v.data_err = true
+			return false
+		}
+		if did_change {
+			comp_keep := v.compressed
+			input_view_release(v)
+			v^ = {data = expanded, backing = .Heap, compressed = comp_keep, alloc = alloc}
+		}
+	}
+	return true
+}
+
 // Reads `path` (or stdin for `"-"`) into an `Input_View`. Regular files >= `MMAP_MIN_BYTES` are
 // memory-mapped read-only when `allow_mmap` is true, falling back to heap reads for stdin,
 // pipes, small/empty files, `--in-place` targets, compressed files, or non-mappable descriptors.
+// Pipeline order: Read/mmap -> Decompress -> Transcode -> XInclude.
 read_input_view :: proc(
 	path: string,
 	stdin_override: Maybe([]u8),
@@ -267,40 +514,18 @@ read_input_view :: proc(
 	max_memory: u64 = 0,
 	allow_compressed := true,
 	is_binary := false,
+	opts: ^Options = nil,
+	spec_hint: engine.Spec = nil,
 ) -> (view: Input_View, ok: bool) {
 	_, path_comp := engine.strip_compression_suffix(path)
-	check_comp := allow_compressed && !(is_binary && path_comp == .None)
-	finish_view :: proc(v: ^Input_View, path: string, max_memory: u64, check_comp: bool, stderr_w: io.Writer, alloc: runtime.Allocator) -> bool {
-		if !check_comp || len(v.data) == 0 {
-			return true
-		}
-		comp := engine.detect_compression(v.data)
-		if comp == .None {
-			return true
-		}
-		disp := "<stdin>" if path == "-" else path
-		if comp != .Gzip && comp != .Zstd {
-			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: error: %s: compressed input not supported (%s)\n", disp, engine.compression_name(comp))
-			}
-			input_view_release(v)
-			v.data_err = true
-			return false
-		}
-		decomp, dok := decompress_input_slice(comp, v.data, disp, max_memory, stderr_w, alloc)
-		input_view_release(v)
-		if !dok {
-			v.data_err = true
-			return false
-		}
-		v^ = {data = decomp, backing = .Heap, compressed = comp, alloc = alloc}
-		return true
-	}
+	decomp_mode := opts.decompress if opts != nil else Decompress_Mode.Auto
+	zdict := opts.zstd_dict if opts != nil else nil
+	check_comp := allow_compressed && decomp_mode != .None && (decomp_mode != .Auto || !(is_binary && path_comp == .None))
 
 	if path == "-" {
 		if sb, has := stdin_override.?; has {
 			view = {data = sb, backing = .Borrowed, alloc = alloc}
-			if !finish_view(&view, path, max_memory, check_comp, stderr_w, alloc) {
+			if !finish_input_view(&view, path, max_memory, check_comp, decomp_mode, zdict, opts, spec_hint, stderr_w, alloc) {
 				return view, false
 			}
 			return view, true
@@ -310,10 +535,10 @@ read_input_view :: proc(
 	if !fok { return {}, false }
 	defer if close_f { os.close(f) }
 
-	if allow_mmap && path_comp == .None && close_f && is_regular && size_hint >= MMAP_MIN_BYTES {
+	if allow_mmap && path_comp == .None && decomp_mode == .Auto && close_f && is_regular && size_hint >= MMAP_MIN_BYTES {
 		if mapped, mh, mok := map_readonly_file(f, size_hint); mok {
 			view = {data = mapped, backing = .Mapped, map_handle = mh, alloc = alloc}
-			if !finish_view(&view, path, max_memory, check_comp, stderr_w, alloc) {
+			if !finish_input_view(&view, path, max_memory, check_comp, decomp_mode, zdict, opts, spec_hint, stderr_w, alloc) {
 				return view, false
 			}
 			return view, true
@@ -332,7 +557,7 @@ read_input_view :: proc(
 		return view, false
 	}
 	view = {data = b, backing = .Heap, alloc = alloc}
-	if !finish_view(&view, path, max_memory, check_comp, stderr_w, alloc) {
+	if !finish_input_view(&view, path, max_memory, check_comp, decomp_mode, zdict, opts, spec_hint, stderr_w, alloc) {
 		return view, false
 	}
 	return view, true

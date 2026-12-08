@@ -259,8 +259,15 @@ columnar_writer_end :: proc(cw: ^Columnar_Writer) -> (err: engine.Write_Error, m
 		if _, is_io := werr.(io.Error); !is_io {
 			return werr, write_error_string_ctx(werr, &doc, cw.to_spec, cw.allocator, wopts.node)
 		}
+		return werr, ""
 	}
-	return werr, ""
+	if te, tok := engine.entry_of_spec(cw.to_spec); tok && !te.binary && wopts.indent == 0 && !wopts.tab {
+		nl := [1]u8{'\n'}
+		if !write_all_to(cw.sink, nl[:]) {
+			return io.Error.Short_Write, ""
+		}
+	}
+	return nil, ""
 }
 
 @(private = "file")
@@ -468,7 +475,7 @@ refusal_reason_text :: proc(e: engine.Write_Refused, doc: ^tape.Document, to: en
 		if nk == .Number { return "number cannot be represented in TOML" }
 		if nk == .String { return "string cannot be represented in TOML" }
 	case .Xml:
-		if e.node == root && nk != .Object { return "XML requires a single-key root object" }
+		if e.node == root { return "XML requires a single-key root object (or pass --root NAME)" }
 		if nk == .Null { return "null cannot be spelled in XML" }
 		if nk == .String { return "invalid XML name or character" }
 	case .Html:
@@ -482,7 +489,11 @@ refusal_reason_text :: proc(e: engine.Write_Refused, doc: ^tape.Document, to: en
 	case .Dsv:
 		if nk == .Null { return "lone null cell cannot be spelled in delimited format" }
 		if nk == .String { return "cell contains characters unspellable in target delimited format" }
-	case .Cbor, .Msgpack, .Arrow, .Parquet, .Sheet:
+	case .Sheet:
+		if depth >= 2 && (nk == .Array || nk == .Object) {
+			return "nested array or object cannot be spelled as a table cell"
+		}
+	case .Cbor, .Msgpack, .Arrow, .Parquet:
 	}
 	return msgs[e.why]
 }

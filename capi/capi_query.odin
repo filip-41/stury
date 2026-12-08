@@ -8,7 +8,7 @@ import schema_check "stury:lib/schema/check"
 import schema_pkg "stury:lib/schema/schema"
 import "stury:stury"
 
-// JSON Schema 2020-12, jq, RFC 9535 JSONPath, and stateless SQL C ABI entry points.
+// JSON Schema (Drafts 4–2020-12), jq, RFC 9535 JSONPath, stateless SQL, and W3C XPath 1.0 C ABI entry points.
 
 // ---- JSON Schema 2020-12 compile and streaming check
 
@@ -501,4 +501,85 @@ stury_sql_eval :: proc "c" (
 	defer stury.sql_eval_result_destroy(&res)
 
 	return err_from_query(a, res.err, res.read_err, res.message, bytes, id, "SQL evaluation halted", "SQL runtime error")
+}
+
+// ---- W3C XPath 1.0 compile and callback evaluation
+
+@(export)
+stury_xpath_compile :: proc "c" (
+	a: ^Arena,
+	src: [^]u8,
+	n: c.size_t,
+	out: ^^stury.Xpath_Program,
+) -> Err {
+	context = runtime.default_context()
+	if out == nil {
+		return err_static(.Invalid_Arg, "null output program pointer")
+	}
+	out^ = nil
+	text, ok := c_string(src, n)
+	if !ok {
+		return err_static(.Invalid_Arg, "invalid XPath source buffer or length")
+	}
+	prog, cerr := stury.xpath_compile(text, {}, runtime.default_allocator())
+	if cerr.kind != .None {
+		if prog != nil {
+			stury.xpath_destroy(prog)
+		}
+		code := Err_Code.Syntax
+		switch cerr.kind {
+		case .None, .Syntax, .Semantic:
+		case .Depth:  code = .Budget
+		case .Memory: code = .No_Memory
+		}
+		return query_compile_err(a, code, cerr.offset, cerr.message, "XPath compile error")
+	}
+	if prog == nil {
+		return err_static(.No_Memory, "out of memory")
+	}
+	out^ = prog
+	return err_ok()
+}
+
+@(export)
+stury_xpath_free :: proc "c" (prog: ^stury.Xpath_Program) {
+	if prog == nil {
+		return
+	}
+	context = runtime.default_context()
+	stury.xpath_destroy(prog)
+}
+
+@(export)
+stury_xpath_eval :: proc "c" (
+	a: ^Arena,
+	prog: ^stury.Xpath_Program,
+	src: [^]u8,
+	n: c.size_t,
+	fmt_id: u32,
+	budget: ^Budget,
+	emit: Emit_Fn,
+	emit_ctx: rawptr,
+) -> Err {
+	context = runtime.default_context()
+	if prog == nil {
+		return err_static(.Invalid_Arg, "null XPath program")
+	}
+	bytes, id, arg_err := parse_input_and_format(src, n, fmt_id)
+	if arg_err.code != .Ok {
+		return arg_err
+	}
+	bridge := Emit_Bridge{fn = emit, ctx = emit_ctx}
+	res := stury.xpath_eval(
+		prog,
+		bytes,
+		engine.spec_of_id(id),
+		c_emit_bridge,
+		&bridge,
+		{budget = budget_from_c(budget)},
+		runtime.default_allocator(),
+	)
+	defer stury.xpath_eval_result_destroy(&res)
+
+	return err_from_query(a, res.err, res.read_err, res.message, bytes, id, "XPath evaluation halted", "XPath runtime error")
 }

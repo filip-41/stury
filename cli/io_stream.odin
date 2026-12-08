@@ -471,59 +471,173 @@ entry_skips_magic_decomp :: #force_inline proc(e: engine.Format_Entry) -> bool {
 	return .Magic_Decomp_Collide in e.caps
 }
 
-@(private)
-byte_stream_decompress_if_needed :: proc(bs: ^Byte_Stream, disp: string, max_memory: u64, stderr_w: io.Writer, is_binary := false, path := "") -> (ok: bool, comp_err: bool) {
-	_, path_comp := engine.strip_compression_suffix(path)
-	if is_binary && path_comp == .None {
-		return true, false
-	}
-	for len(byte_stream_unread(bs)) < 8 && !bs.eof {
-		if !byte_stream_fill(bs) {
-			break
-		}
-	}
-	if bs.err != nil {
-		return false, false
-	}
-	comp := engine.detect_compression(byte_stream_unread(bs))
-	if comp == .None {
-		return true, false
-	}
-	if comp != .Gzip && comp != .Zstd {
-		if stderr_w.procedure != nil {
-			fmt.wprintf(stderr_w, "stury: error: %s: compressed input not supported (%s)\n", disp, engine.compression_name(comp))
-		}
-		return false, true
-	}
-	for !bs.eof {
-		if max_memory > 0 && u64(len(byte_stream_unread(bs))) > max_memory {
+@(private = "file")
+byte_stream_drain :: proc(bs: ^Byte_Stream, disp: string, read_lim: u64, stderr_w: io.Writer) -> (ok: bool, data_err: bool) {
+	for {
+		if read_lim > 0 && u64(len(byte_stream_unread(bs))) > read_lim {
 			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: error: %s: compressed input exceeds memory limit\n", disp)
+				fmt.wprintf(stderr_w, "stury: error: %s: input exceeds memory limit\n", disp)
 			}
 			return false, true
 		}
-		if !byte_stream_fill(bs) {
+		if bs.eof || !byte_stream_fill(bs) {
 			break
 		}
 	}
-	if bs.err != nil {
-		return false, false
+	return bs.err == nil, false
+}
+
+// Walks up to 64 leading Zstd/LZ4 skippable frames (`0x184D2A50..0x184D2A5F`) via `peek_at`,
+// then detects the compression container from magic bytes.
+@(private)
+probe_compression_with :: proc(
+	peek_at: proc(ctx: rawptr, off: u64, buf: []u8) -> (slice: []u8, io_err: bool),
+	ctx: rawptr,
+) -> (comp: engine.Compression_Kind, io_err: bool) {
+	buf: [16]u8
+	off := u64(0)
+	for _ in 0 ..< 64 {
+		hdr, err := peek_at(ctx, off, buf[:])
+		if err { return .None, true }
+		if len(hdr) == 0 { return .None, false }
+		if len(hdr) >= 8 && hdr[1] == 0x2A && hdr[2] == 0x4D && hdr[3] == 0x18 && hdr[0] >= 0x50 && hdr[0] <= 0x5F {
+			step := 8 + (u64(hdr[4]) | (u64(hdr[5]) << 8) | (u64(hdr[6]) << 16) | (u64(hdr[7]) << 24))
+			if off > max(u64) - step { return .None, false }
+			off += step
+			continue
+		}
+		c := engine.detect_compression(hdr)
+		return .None if (off > 0 && c != .Zstd && c != .Lz4) else c, false
 	}
-	raw := byte_stream_unread(bs)
-	decomp_buf, dok := decompress_input_dyn(comp, raw, disp, max_memory, stderr_w, bs.alloc)
-	if !dok {
-		return false, true
-	}
+	hdr, err := peek_at(ctx, off, buf[:])
+	if err { return .None, true }
+	c := engine.detect_compression(hdr)
+	return c if (c == .Zstd || c == .Lz4) else .None, false
+}
+
+@(private = "file")
+byte_stream_replace_buf :: proc(bs: ^Byte_Stream, data: [dynamic]u8) {
 	if bs.close_file && bs.file != nil {
 		os.close(bs.file)
 		bs.close_file = false
 	}
 	bs.file = nil
 	delete(bs.buf)
-	bs.buf = decomp_buf
-	bs.mem_buf = decomp_buf[:]
+	bs.buf = data
+	bs.mem_buf = data[:]
 	bs.mem_off = 0
 	bs.off = 0
 	bs.eof = true
+}
+
+@(private)
+byte_stream_decompress_if_needed :: proc(
+	bs: ^Byte_Stream,
+	disp: string,
+	max_memory: u64,
+	stderr_w: io.Writer,
+	is_binary := false,
+	path := "",
+	opts: ^Options = nil,
+	spec_hint: engine.Spec = nil,
+) -> (ok: bool, comp_err: bool) {
+	_, path_comp := engine.strip_compression_suffix(path)
+	decomp_mode := opts.decompress if opts != nil else Decompress_Mode.Auto
+	zstd_dict := opts.zstd_dict if opts != nil else nil
+	enc := opts.encoding if opts != nil else engine.Encoding.Auto
+	lossy := opts.encoding_lossy if opts != nil else false
+	read_lim := opts.budget.memory if opts != nil else max_memory
+
+	// 1. Decompression (supports gzip, zstd including >8B skippable frames, zlib, lz4, bzip2, xz).
+	check_comp := decomp_mode != .None && (decomp_mode != .Auto || !(is_binary && path_comp == .None))
+	if check_comp {
+		comp := engine.Compression_Kind.None
+		if decomp_mode != .Auto {
+			comp = decompress_mode_to_kind(decomp_mode)
+		} else {
+			Peek_Ctx :: struct { bs: ^Byte_Stream, lim: u64 }
+			peek_stream :: proc(raw_ctx: rawptr, off: u64, _: []u8) -> ([]u8, bool) {
+				c := (^Peek_Ctx)(raw_ctx)
+				if off > u64(max(int)) - 8 || (c.lim > 0 && off >= c.lim) { return nil, false }
+				for need := int(off) + 8; len(byte_stream_unread(c.bs)) < need && !c.bs.eof; {
+					if (c.lim > 0 && u64(len(byte_stream_unread(c.bs))) >= c.lim) || !byte_stream_fill(c.bs) { break }
+				}
+				if c.bs.err != nil { return nil, true }
+				u := byte_stream_unread(c.bs)
+				return u[int(off):] if len(u) > int(off) else nil, false
+			}
+			pctx := Peek_Ctx{bs, read_lim}
+			io_err: bool
+			comp, io_err = probe_compression_with(peek_stream, &pctx)
+			if io_err { return false, false }
+		}
+		if comp != .None {
+			#partial switch comp {
+			case .Gzip, .Zstd, .Zlib, .Lz4, .Bzip2, .Xz:
+			case:
+				if stderr_w.procedure != nil {
+					fmt.wprintf(stderr_w, "stury: error: %s: compressed input not supported (%s)\n", disp, engine.compression_name(comp))
+				}
+				return false, true
+			}
+			if dok, derr := byte_stream_drain(bs, disp, read_lim, stderr_w); !dok {
+				return false, derr
+			}
+			raw := byte_stream_unread(bs)
+			decomp_buf, ok_dec := decompress_input_dyn(comp, raw, disp, effective_decompress_limit(max_memory, opts), stderr_w, bs.alloc, zstd_dict)
+			if !ok_dec {
+				return false, true
+			}
+			byte_stream_replace_buf(bs, decomp_buf)
+		}
+	}
+
+	// 2. Transcoding (UTF-16/UTF-32 BOM auto-detection, explicit `--encoding`, or `--encoding-lossy`).
+	for len(byte_stream_unread(bs)) < 4 && !bs.eof {
+		if !byte_stream_fill(bs) {
+			break
+		}
+	}
+	if bs.err != nil {
+		return false, false
+	}
+	rem0 := byte_stream_unread(bs)
+	if len(rem0) == 0 {
+		return true, false
+	}
+	bom_enc, bom_len := engine.detect_bom(rem0)
+	need_transcode := enc != .Auto || lossy || (bom_len > 0 && bom_enc != .Utf_8)
+	if !need_transcode {
+		return true, false
+	}
+	if dok, derr := byte_stream_drain(bs, disp, read_lim, stderr_w); !dok {
+		return false, derr
+	}
+	raw := byte_stream_unread(bs)
+	topts := engine.Transcode_Options{
+		replace_invalid  = lossy,
+		max_output_bytes = effective_transcode_limit(max_memory, opts),
+	}
+	out, detected, owned, terr := engine.maybe_transcode_to_utf8(raw, spec_hint, enc, topts, bs.alloc)
+	if terr.kind != .None {
+		report_transcode_error(disp, enc, detected, terr, stderr_w)
+		return false, true
+	}
+	if owned {
+		dyn: [dynamic]u8
+		if len(out) > 0 {
+			dyn = transmute([dynamic]u8)runtime.Raw_Dynamic_Array{
+				data      = raw_data(out),
+				len       = len(out),
+				cap       = len(out),
+				allocator = bs.alloc,
+			}
+		} else {
+			delete(out, bs.alloc)
+		}
+		byte_stream_replace_buf(bs, dyn)
+	} else if len(out) < len(raw) {
+		byte_stream_consume(bs, len(raw) - len(out))
+	}
 	return true, false
 }

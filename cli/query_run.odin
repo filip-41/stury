@@ -148,6 +148,7 @@ run_query :: proc(
 	to_e, to_ok := engine.entry_of_spec(o.to_spec)
 	is_json_lines := o.has_to && o.to_render == .None && to_ok && to_e.id == .Json && o.to_framing == .Lines
 	is_json_seq := o.has_to && o.to_render == .None && to_ok && to_e.id == .Json && o.to_framing == .Seq
+	is_xml_root := o.has_to && o.to_render == .None && to_ok && to_e.family == .Xml && o.xml_root != ""
 	cfg := Render_Config{
 		raw          = o.raw,
 		join         = o.join,
@@ -166,10 +167,10 @@ run_query :: proc(
 		to_framing   = o.to_framing,
 		to_name      = o.to_name,
 		to_render    = o.to_render,
-		to_non_json  = o.has_to && o.to_render == .None && !to_e.tabular && .Columnar_Buffered_Write not_in to_e.caps && !(to_e.id == .Json && (o.to_framing == .Single || o.to_framing == .Lines || o.to_framing == .Seq)),
+		to_non_json  = o.has_to && o.to_render == .None && !to_e.tabular && .Columnar_Buffered_Write not_in to_e.caps && !is_xml_root && !(to_e.id == .Json && (o.to_framing == .Single || o.to_framing == .Lines || o.to_framing == .Seq)),
 		to_tabular   = o.has_to && to_ok && to_e.tabular,
-		to_columnar  = o.has_to && to_ok && .Columnar_Buffered_Write in to_e.caps,
-		one_doc      = o.has_to && to_ok && .Single_Doc_Write in to_e.caps,
+		to_columnar  = o.has_to && to_ok && (.Columnar_Buffered_Write in to_e.caps || is_xml_root),
+		one_doc      = o.has_to && to_ok && .Single_Doc_Write in to_e.caps && !is_xml_root,
 		grow_header  = o.grow_header,
 		write_opts   = make_write_opts(o, o.to_spec, o.indent),
 		dsv_out      = o.dsv_out,
@@ -184,6 +185,10 @@ run_query :: proc(
 
 	osink: Out_Stream
 	out_stream_init(&osink, stdout_w, o.unbuffered, cfg.color, rctx_wrote_ptr(rctx))
+
+	if o.xpath || o.css {
+		return run_xpath_css_query(o, &cfg, &osink, stdin_override, stderr_w, base_runner, alloc, fast_exit)
+	}
 
 	jq_prog: ^jq.Program
 	jq_plan: jq.Plan
@@ -384,7 +389,7 @@ run_query :: proc(
 			}
 			return EXIT_USAGE if qw.write_failed else code
 		}
-		if len(paths) == 1 && paths[0] == "-" && stdin_override == nil {
+		if len(paths) == 1 && paths[0] == "-" && stdin_override == nil && !o.xinclude {
 			first_rec: [dynamic]u8
 			if want_tty_hint { first_rec.allocator = alloc }
 			defer delete(first_rec)
@@ -418,7 +423,7 @@ run_query :: proc(
 				if want_tty_hint && len(paths) > 0 && ((pcode == EXIT_OK && sh.merge.total_emitted > 0 && sh.merge.last_falsy) || (pcode == EXIT_RUNTIME && sh.merge.err_kind == .Failed)) {
 					sp0, fr0 := detect_file_spec(o, paths[0])
 					fe0, _ := engine.entry_of_spec(sp0)
-					if v0, rok0 := read_input_view(paths[0], stdin_override, io.Writer{}, alloc, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(fe0)); rok0 {
+					if v0, rok0 := read_input_view(paths[0], stdin_override, io.Writer{}, alloc, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(fe0), opts = o, spec_hint = sp0); rok0 {
 						emit_tty_field_hint(jq_plan.contract.main.paths, v0.data, sp0, fr0, read_opts_of(o, sp0, nil), stderr_w, alloc)
 						input_view_release(&v0)
 					}
@@ -504,7 +509,7 @@ run_query :: proc(
 				sh.xml_schema_desc = fsc.description
 			}
 		}
-		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(fe))
+		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(fe), opts = &file_o, spec_hint = sp)
 		if !rok {
 			if v.data_err {
 				has_exec_err = true

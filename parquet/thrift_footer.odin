@@ -7,10 +7,10 @@ import "stury:lib/core/tape"
 
 // Apache Parquet `FileMetaData` Thrift footer decoder with memory-budget accounting.
 
-@(private = "file")
+@(private)
 DEFAULT_MAX_META_BYTES :: u64(64 * 1024 * 1024)
 
-@(private = "file", require_results)
+@(private, require_results)
 charge_thrift_mem :: #force_inline proc "contextless" (used: ^u64, add: u64, budget: tape.Budget, at: u64) -> tape.Error {
 	cap_mem := budget.memory if budget.memory > 0 else DEFAULT_MAX_META_BYTES
 	if add > max(u64) - used^ || used^ + add > cap_mem {
@@ -22,7 +22,7 @@ charge_thrift_mem :: #force_inline proc "contextless" (used: ^u64, add: u64, bud
 
 // Parses the Parquet footer (`FileMetaData`) without touching any row group pages.
 @(private, require_results)
-parse_footer :: proc(src: []u8, allocator := context.allocator, budget := tape.Budget{}) -> (meta: File_Meta_Data, err: tape.Error) {
+parse_footer :: proc(src: []u8, allocator := context.allocator, budget := tape.Budget{}, mem_used_out: ^u64 = nil) -> (meta: File_Meta_Data, err: tape.Error) {
 	if len(src) < 12 {
 		return {}, fault_at(0, .Bad_Magic)
 	}
@@ -37,6 +37,9 @@ parse_footer :: proc(src: []u8, allocator := context.allocator, budget := tape.B
 	r := Thrift_Reader{buf = src[footer_off:][:int(flen)]}
 	mem_used := u64(0)
 	meta, err = decode_file_meta_data(&r, u64(footer_off), budget, &mem_used, allocator)
+	if mem_used_out != nil {
+		mem_used_out^ = mem_used
+	}
 	return meta, err
 }
 
@@ -84,6 +87,17 @@ decode_file_meta_data :: proc(r: ^Thrift_Reader, base_at: u64, budget: tape.Budg
 			for i in 0 ..< count {
 				m.row_groups[i] = decode_row_group(r, base_at, budget, mem_used, a) or_return
 			}
+		case 5:
+			if ft != CT_LIST || m.key_value_metadata != nil { return {}, fault_at(base_at, .Bad_Thrift) }
+			et, count, lok := tr_list_header(r)
+			if !lok || et != CT_STRUCT || count < 0 || count > len(r.buf) - r.pos { return {}, fault_at(base_at, .Bad_Thrift) }
+			charge_thrift_mem(mem_used, u64(count) * size_of(Key_Value), budget, base_at) or_return
+			kvs, aerr := make([]Key_Value, count, a)
+			if aerr != nil { return {}, aerr }
+			m.key_value_metadata = kvs
+			for i in 0 ..< count {
+				m.key_value_metadata[i] = decode_key_value(r, base_at, budget, mem_used, a) or_return
+			}
 		case 6:
 			if ft != CT_BINARY { return {}, fault_at(base_at, .Bad_Thrift) }
 			raw, bok := tr_bytes(r)
@@ -101,6 +115,49 @@ decode_file_meta_data :: proc(r: ^Thrift_Reader, base_at: u64, budget: tape.Budg
 		return {}, fault_at(base_at, .Bad_Schema)
 	}
 	return m, nil
+}
+
+@(private = "file", require_results)
+decode_key_value :: proc(r: ^Thrift_Reader, base_at: u64, budget: tape.Budget, mem_used: ^u64, a: runtime.Allocator) -> (out: Key_Value, err: tape.Error) {
+	kv: Key_Value
+	defer if err != nil {
+		delete(kv.key, a)
+		delete(kv.value, a)
+	}
+	has_key := false
+	last := i16(0)
+	for {
+		fid, ft, ok := tr_field_header(r, &last)
+		if !ok { return {}, fault_at(base_at, .Bad_Thrift) }
+		if ft == CT_STOP { break }
+		switch fid {
+		case 1:
+			if ft != CT_BINARY { return {}, fault_at(base_at, .Bad_Thrift) }
+			raw, bok := tr_bytes(r)
+			if !bok { return {}, fault_at(base_at, .Bad_Thrift) }
+			charge_thrift_mem(mem_used, u64(len(raw)), budget, base_at) or_return
+			cp, aerr := strings.clone(string(raw), a)
+			if aerr != nil { return {}, aerr }
+			delete(kv.key, a)
+			kv.key = cp
+			has_key = true
+		case 2:
+			if ft != CT_BINARY { return {}, fault_at(base_at, .Bad_Thrift) }
+			raw, bok := tr_bytes(r)
+			if !bok { return {}, fault_at(base_at, .Bad_Thrift) }
+			charge_thrift_mem(mem_used, u64(len(raw)), budget, base_at) or_return
+			cp, aerr := strings.clone(string(raw), a)
+			if aerr != nil { return {}, aerr }
+			delete(kv.value, a)
+			kv.value = cp
+		case:
+			if !tr_skip(r, ft) { return {}, fault_at(base_at, .Bad_Thrift) }
+		}
+	}
+	if !has_key {
+		return {}, fault_at(base_at, .Bad_Thrift)
+	}
+	return kv, nil
 }
 
 @(private = "file", require_results)
@@ -333,7 +390,7 @@ decode_row_group :: proc(r: ^Thrift_Reader, base_at: u64, budget: tape.Budget, m
 		case 2:
 			if ft != CT_I64 { return {}, fault_at(base_at, .Bad_Thrift) }
 			v, vok := tr_i64(r)
-			if !vok { return {}, fault_at(base_at, .Bad_Thrift) }
+			if !vok || v < 0 { return {}, fault_at(base_at, .Bad_Thrift) }
 			rg.total_byte_size = v
 		case 3:
 			if ft != CT_I64 { return {}, fault_at(base_at, .Bad_Thrift) }
@@ -348,7 +405,7 @@ decode_row_group :: proc(r: ^Thrift_Reader, base_at: u64, budget: tape.Budget, m
 		case 6:
 			if ft != CT_I64 { return {}, fault_at(base_at, .Bad_Thrift) }
 			v, vok := tr_i64(r)
-			if !vok { return {}, fault_at(base_at, .Bad_Thrift) }
+			if !vok || v < 0 { return {}, fault_at(base_at, .Bad_Thrift) }
 			rg.total_compressed_size = v
 		case:
 			if !tr_skip(r, ft) { return {}, fault_at(base_at, .Bad_Thrift) }
@@ -448,17 +505,17 @@ decode_column_meta_data :: proc(r: ^Thrift_Reader, base_at: u64, budget: tape.Bu
 		case 5:
 			if ft != CT_I64 { return {}, fault_at(base_at, .Bad_Thrift) }
 			v, vok := tr_i64(r)
-			if !vok { return {}, fault_at(base_at, .Bad_Thrift) }
+			if !vok || v < 0 { return {}, fault_at(base_at, .Bad_Thrift) }
 			cm.num_values = v
 		case 6:
 			if ft != CT_I64 { return {}, fault_at(base_at, .Bad_Thrift) }
 			v, vok := tr_i64(r)
-			if !vok { return {}, fault_at(base_at, .Bad_Thrift) }
+			if !vok || v < 0 { return {}, fault_at(base_at, .Bad_Thrift) }
 			cm.total_uncompressed_size = v
 		case 7:
 			if ft != CT_I64 { return {}, fault_at(base_at, .Bad_Thrift) }
 			v, vok := tr_i64(r)
-			if !vok { return {}, fault_at(base_at, .Bad_Thrift) }
+			if !vok || v < 0 { return {}, fault_at(base_at, .Bad_Thrift) }
 			cm.total_compressed_size = v
 		case 9:
 			if ft != CT_I64 { return {}, fault_at(base_at, .Bad_Thrift) }
@@ -518,13 +575,13 @@ decode_statistics :: proc(r: ^Thrift_Reader, base_at: u64, budget: tape.Budget, 
 		case 3:
 			if ft != CT_I64 { return {}, fault_at(base_at, .Bad_Thrift) }
 			v, vok := tr_i64(r)
-			if !vok { return {}, fault_at(base_at, .Bad_Thrift) }
+			if !vok || v < 0 { return {}, fault_at(base_at, .Bad_Thrift) }
 			st.null_count = v
 			st.has_null_count = true
 		case 4:
 			if ft != CT_I64 { return {}, fault_at(base_at, .Bad_Thrift) }
 			v, vok := tr_i64(r)
-			if !vok { return {}, fault_at(base_at, .Bad_Thrift) }
+			if !vok || v < 0 { return {}, fault_at(base_at, .Bad_Thrift) }
 			st.distinct_count = v
 			st.has_distinct = true
 		case 5:

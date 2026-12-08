@@ -277,8 +277,23 @@ collect_expr_demands :: proc(ds: ^Demand_Set, tmap: ^Table_Need_Map, e: ^Expr, g
 		for arg in e.list {
 			collect_expr_demands(ds, tmap, arg, .Whole, depth + 1)
 		}
+		if e.over != nil {
+			for pe in e.over.partition_by {
+				collect_expr_demands(ds, tmap, pe, .Whole, depth + 1)
+			}
+			for oi in e.over.order_by {
+				collect_expr_demands(ds, tmap, oi.expr, .Whole, depth + 1)
+			}
+			collect_expr_demands(ds, tmap, e.over.frame_start.expr, .Whole, depth + 1)
+			collect_expr_demands(ds, tmap, e.over.frame_end.expr, .Whole, depth + 1)
+		}
 	case .Embed, .Array_Embed, .Exists_Embed:
 		collect_scalar_embed_demand(ds, tmap, e, grain, depth + 1)
+	case .Subquery, .In_Subquery, .Exists_Subquery:
+		if e.kind == .In_Subquery {
+			collect_expr_demands(ds, tmap, e.a, .Whole, depth + 1)
+		}
+		collect_stmt_demands(ds, e.subquery, tmap)
 	}
 }
 
@@ -317,6 +332,62 @@ flush_main_table_slot :: proc(ds: ^Demand_Set, tbl: Table_Ref, slot: ^Source_Col
 }
 
 @(private = "file")
+collect_pivot_demands :: proc(ds: ^Demand_Set, p: ^Pivot_Spec, depth: int) {
+	if p == nil || ds.err != nil || depth > ds.max_depth {
+		return
+	}
+	collect_whole_table_ref_demand(ds, p.input, depth + 1)
+	collect_expr_demands(ds, nil, p.on_expr, .Whole, depth + 1)
+	for ii in p.in_items {
+		collect_expr_demands(ds, nil, ii.expr, .Whole, depth + 1)
+	}
+	for pa in p.aggs {
+		collect_expr_demands(ds, nil, pa.expr, .Whole, depth + 1)
+	}
+	for ge in p.group_by {
+		collect_expr_demands(ds, nil, ge, .Whole, depth + 1)
+	}
+}
+
+@(private = "file")
+collect_whole_table_ref_demand :: proc(ds: ^Demand_Set, tbl: ^Table_Ref, depth := 0) {
+	if tbl == nil || ds.err != nil || depth > ds.max_depth {
+		return
+	}
+	switch tbl.source {
+	case .Main:
+		slot := Source_Collector{whole = true, reason = .Whole_Op}
+		flush_main_table_slot(ds, tbl^, &slot, true)
+	case .Aux:
+		if sc := get_aux_collector(ds, tbl.name, tbl.is_uri); sc != nil {
+			sc.ref_count += 1
+			if len(tbl.path) == 0 {
+				sc.whole, sc.reason = true, .Whole_Op
+			} else {
+				add_source_path(ds, sc, tbl.path, nil, .Whole)
+			}
+		}
+	case .Subquery:
+		collect_stmt_demands(ds, tbl.subquery, nil)
+	case .Pivot:
+		collect_pivot_demands(ds, tbl.pivot, depth)
+	case .Unpivot:
+		if tbl.unpivot != nil {
+			collect_whole_table_ref_demand(ds, tbl.unpivot.input, depth + 1)
+		}
+	case .Describe, .Summarize:
+		collect_whole_table_ref_demand(ds, tbl.meta_src, depth + 1)
+	case .Unnest:
+		collect_expr_demands(ds, nil, tbl.unnest_expr, .Whole, depth + 1)
+		ds.main.whole, ds.main.reason = true, .Whole_Op
+		ds.main_doc.whole, ds.main_doc.reason = true, .Whole_Op
+	case .Cte, .Embed:
+		ds.main.whole, ds.main.reason = true, .Whole_Op
+		ds.main_doc.whole, ds.main_doc.reason = true, .Whole_Op
+	}
+}
+
+@(private = "file")
 collect_stmt_demands :: proc(ds: ^Demand_Set, stmt: ^Select_Stmt, outer_map: ^Table_Need_Map) {
 	if stmt == nil || ds.err != nil {
 		return
@@ -336,7 +407,7 @@ collect_stmt_demands :: proc(ds: ^Demand_Set, stmt: ^Select_Stmt, outer_map: ^Ta
 	for &sc in slots {
 		sc.paths.allocator = ds.scratch
 	}
-	tmap := Table_Need_Map{stmt = stmt, outer_map = outer_map, slots = slots}
+	tmap := Table_Need_Map{stmt = stmt, outer_map = outer_map, slots = slots, visible_slots = len(slots)}
 
 	// Register every referenced aux / URI source even if only COUNT(*) touches it.
 	for i in 0 ..< stmt.table_count {
@@ -364,9 +435,11 @@ collect_stmt_demands :: proc(ds: ^Demand_Set, stmt: ^Select_Stmt, outer_map: ^Ta
 			collect_expr_demands(ds, &tmap, item.expr, .Whole)
 		}
 	}
-	for j in stmt.joins {
+	for j, ji in stmt.joins {
+		tmap.visible_slots = ji + 2
 		collect_expr_demands(ds, &tmap, j.on, .Whole)
 	}
+	tmap.visible_slots = len(slots)
 	collect_expr_demands(ds, &tmap, stmt.where_expr, .Whole)
 	for ge in stmt.group_by {
 		collect_expr_demands(ds, &tmap, ge, .Whole)
@@ -468,11 +541,21 @@ collect_stmt_demands :: proc(ds: ^Demand_Set, stmt: ^Select_Stmt, outer_map: ^Ta
 					add_source_path(ds, &ds.main, nil, ue.steps, .Whole)
 					add_source_path(ds, &ds.main_doc, nil, ue.steps, .Whole, insert_all = true)
 				} else {
+					tmap.visible_slots = i
 					collect_expr_demands(ds, &tmap, ue, .Whole)
+					tmap.visible_slots = len(slots)
 				}
 			}
 		case .Embed:
 			flush_table_embed_demand(ds, stmt, &tmap, i, tbl, slot)
+		case .Pivot:
+			collect_pivot_demands(ds, tbl.pivot, 0)
+		case .Unpivot:
+			if tbl.unpivot != nil {
+				collect_whole_table_ref_demand(ds, tbl.unpivot.input)
+			}
+		case .Describe, .Summarize:
+			collect_whole_table_ref_demand(ds, tbl.meta_src)
 		}
 	}
 }
@@ -508,6 +591,8 @@ build_serial_whys :: proc(prog: ^Program, ds: ^Demand_Set, alloc: runtime.Alloca
 		}
 		if len(s.group_by) > 0 { append(&whys, "sql group by") or_return }
 		if len(s.aggregates) > 0 { append(&whys, "sql aggregate") or_return }
+		if s.has_windows { append(&whys, "sql window") or_return }
+		if s.has_expr_subquery { append(&whys, "sql subquery") or_return }
 		if s.is_distinct { append(&whys, "sql distinct") or_return }
 		if len(s.order_by) > 0 { append(&whys, "sql order by") or_return }
 		if s.has_limit || s.has_offset { append(&whys, "sql limit") or_return }
@@ -526,8 +611,8 @@ is_simple_aux_scan :: proc "contextless" (b: ^Select_Stmt) -> bool {
 	if b == nil || !b.has_from || b.from.source != .Aux || len(b.from.path) > 0 {
 		return false
 	}
-	return len(b.joins) == 0 && b.where_expr == nil && !b.has_aggregates && len(b.group_by) == 0 &&
-		b.having == nil && !b.is_distinct && len(b.order_by) == 0 && len(b.ctes) == 0
+	return len(b.joins) == 0 && b.where_expr == nil && !b.has_aggregates && !b.has_windows && !b.has_expr_subquery &&
+		len(b.group_by) == 0 && b.having == nil && !b.is_distinct && len(b.order_by) == 0 && len(b.ctes) == 0
 }
 
 @(private = "file")

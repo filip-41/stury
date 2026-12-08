@@ -159,7 +159,7 @@ try_parse_join_kind :: proc(p: ^Parser) -> (Join_Kind, bool) {
 	return .Inner, false
 }
 
-@(private = "file")
+@(private)
 p_parse_optional_col_aliases :: proc(p: ^Parser) -> (cols: []string) {
 	if p.cur.kind != .LParen {
 		return nil
@@ -314,6 +314,33 @@ parse_embed_source_ref :: proc(p: ^Parser) -> ^Table_Ref {
 
 @(private)
 parse_table_ref :: proc(p: ^Parser) -> Table_Ref {
+	tbl := parse_table_primary(p)
+	added := 0
+	defer p.depth -= added
+	for p.err.kind == .None {
+		if p_is_kw(p, "PIVOT") {
+			if !p_enter(p) {
+				return {cte_idx = -1, embed_idx = -1}
+			}
+			added += 1
+			tbl = parse_pivot_suffix(p, tbl)
+			continue
+		}
+		if p_is_kw(p, "UNPIVOT") {
+			if !p_enter(p) {
+				return {cte_idx = -1, embed_idx = -1}
+			}
+			added += 1
+			tbl = parse_unpivot_suffix(p, tbl)
+			continue
+		}
+		break
+	}
+	return tbl
+}
+
+@(private = "file")
+parse_table_primary :: proc(p: ^Parser) -> Table_Ref {
 	tok := p.cur
 	is_lateral := p_eat_kw(p, "LATERAL")
 	if is_lateral {

@@ -6,6 +6,7 @@ import "core:strings"
 import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/schema/schema"
+import "stury:stury"
 
 VERSION_DEFINE :: #config(STURY_VERSION, "0.4.0")
 VERSION :: VERSION_DEFINE[1:len(VERSION_DEFINE) - 1] when len(VERSION_DEFINE) >= 2 && (VERSION_DEFINE[0] == '"' || VERSION_DEFINE[0] == '\'') && VERSION_DEFINE[len(VERSION_DEFINE) - 1] == VERSION_DEFINE[0] else VERSION_DEFINE
@@ -23,7 +24,7 @@ SERVE_MAX_CONNS_CAP :: 4096
 @(private = "file")
 OPT_MODE :: "-o:speed" when ODIN_OPTIMIZATION_MODE == .Speed else "-o:aggressive" when ODIN_OPTIMIZATION_MODE == .Aggressive else "-o:size" when ODIN_OPTIMIZATION_MODE == .Size else "-o:minimal" when ODIN_OPTIMIZATION_MODE == .Minimal else "-o:none"
 
-Command :: enum u8 { Run, Check, Fmt, Edit, Schema, Diff, Completions, Config, Serve }
+Command :: enum u8 { Run, Check, Fmt, Edit, Schema, Diff, Inspect, Completions, Config, Serve }
 Schema_Verb :: enum u8 { None, Infer, Sample, Odin, Check, Diff }
 Compat :: enum u8 { None, Backward, Forward, Full }
 Report_Kind :: enum u8 { Lines, Basic, Problem, Json, Sarif, Github, Gitlab, Junit }
@@ -31,6 +32,8 @@ Color_Mode :: enum u8 { Auto, Always, Never }
 Output_Render :: enum u8 { None, Table, Markdown }
 Var_Kind :: enum u8 { Arg, Arg_Json, Raw_File, Slurp_File }
 Rest_Mode :: enum u8 { Files, Args, Json_Args }
+Compress_Mode :: enum u8 { None, Auto, Gzip, Zstd, Lz4 }
+Decompress_Mode :: enum u8 { Auto, None, Gzip, Zstd, Zlib, Lz4, Bzip2, Xz }
 
 @(private, rodata)
 REPORT_CHOICES := [?]string{"lines", "basic", "problem", "json", "sarif", "github", "gitlab", "junit"}
@@ -46,6 +49,12 @@ DUPS_CHOICES := [?]string{"default", "last", "first", "all", "refuse"}
 SCHEMA_DRAFT_CHOICES := [?]string{"4", "6", "7", "2019-09", "2020-12"}
 @(private, rodata)
 SHELL_CHOICES := [?]string{"bash", "zsh", "fish"}
+@(private, rodata)
+COMPRESS_CHOICES := [?]string{"none", "auto", "gz", "zst", "lz4"}
+@(private, rodata)
+DECOMPRESS_CHOICES := [?]string{"auto", "none", "gz", "zst", "zlib", "lz4", "bz2", "xz"}
+@(private, rodata)
+ENCODING_CHOICES := [?]string{"auto", "utf-8", "utf-16", "utf-16le", "utf-16be", "utf-32", "utf-32le", "utf-32be", "latin1", "windows-1252"}
 
 Var_Spec :: struct {
 	name: string,
@@ -109,6 +118,15 @@ Cli_Flag :: enum u8 {
 	Grow_Header,
 	Sheet,
 	All_Sheets,
+	Xml_Root,
+	Xinclude,
+	Xinclude_Base,
+	Compress,
+	Compress_Level,
+	Decompress,
+	Zstd_Dict,
+	Encoding,
+	Encoding_Lossy,
 }
 
 Schema_Ref_Map :: struct {
@@ -121,6 +139,21 @@ Options :: struct {
 	schema_verb:       Schema_Verb,
 	jsonpath:          bool,
 	sql:               bool,
+	xpath:             bool,
+	css:               bool,
+	xpath_ns:          [dynamic]stury.Xpath_Ns_Binding,
+	xml_root:          string,
+	xinclude:          bool,
+	xinclude_base:     string,
+	compress:          Compress_Mode,
+	compress_level:    int,
+	compress_level_set: bool,
+	decompress:        Decompress_Mode,
+	zstd_dict_path:    string,
+	zstd_dict:         ^engine.Zstd_Dict, // non-owning; loaded and freed in `run_with_options`
+	encoding:          engine.Encoding,
+	encoding_set:      bool,
+	encoding_lossy:    bool,
 	compact:           bool,
 	indent_set:        bool,
 	tab:               bool,
@@ -270,6 +303,7 @@ options_destroy :: proc(o: ^Options) {
 	delete(o.positional)
 	delete(o.lib_dirs)
 	delete(o.schema_ref_maps)
+	delete(o.xpath_ns)
 	o^ = {}
 }
 

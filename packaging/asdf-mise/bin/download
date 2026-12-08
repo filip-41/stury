@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo="filip-41/stury"
+version="${ASDF_INSTALL_VERSION:?ASDF_INSTALL_VERSION is required}"
+version="${version#v}"
+download_path="${ASDF_DOWNLOAD_PATH:?ASDF_DOWNLOAD_PATH is required}"
+
+detect_os() {
+  case "$(uname -s)" in
+    Linux)  printf 'linux' ;;
+    Darwin) printf 'darwin' ;;
+    *)
+      printf 'stury asdf plugin: unsupported OS: %s\n' "$(uname -s)" >&2
+      exit 1
+      ;;
+  esac
+}
+
+detect_arch() {
+  case "$(uname -m)" in
+    x86_64|amd64)   printf 'amd64' ;;
+    aarch64|arm64)  printf 'arm64' ;;
+    *)
+      printf 'stury asdf plugin: unsupported architecture: %s\n' "$(uname -m)" >&2
+      exit 1
+      ;;
+  esac
+}
+
+prefer_musl() {
+  if [ "${STURY_LIBC:-}" = "musl" ]; then
+    return 0
+  fi
+  if [ "${STURY_LIBC:-}" = "glibc" ]; then
+    return 1
+  fi
+  if ls /lib/ld-musl-*.so.1 >/dev/null 2>&1; then
+    return 0
+  fi
+  local ldd_ver=""
+  ldd_ver="$(ldd --version 2>&1 || true)"
+  if printf '%s\n' "$ldd_ver" | grep -qi 'musl'; then
+    return 0
+  fi
+  local glibc_ver=""
+  glibc_ver="$(printf '%s\n' "$ldd_ver" | head -n 1 | sed -n 's/.* \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')"
+  if [ -n "$glibc_ver" ]; then
+    local maj="${glibc_ver%%.*}"
+    local min="${glibc_ver#*.}"
+    if [ "$maj" -lt 2 ] || { [ "$maj" -eq 2 ] && [ "$min" -lt 35 ]; }; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+os="$(detect_os)"
+arch="$(detect_arch)"
+platform="${os}-${arch}"
+if [ "$os" = "linux" ] && prefer_musl; then
+  platform="${platform}-musl"
+fi
+
+archive="stury-${version}-${platform}.tar.gz"
+base_url="https://github.com/${repo}/releases/download/v${version}"
+
+auth_hdr=()
+if [ -n "${GITHUB_API_TOKEN:-}" ]; then
+  auth_hdr=(-H "Authorization: Bearer ${GITHUB_API_TOKEN}")
+elif [ -n "${GITHUB_TOKEN:-}" ]; then
+  auth_hdr=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+fi
+
+mkdir -p "$download_path"
+curl -fsSL ${auth_hdr[@]+"${auth_hdr[@]}"} -o "${download_path}/${archive}" "${base_url}/${archive}"
+curl -fsSL ${auth_hdr[@]+"${auth_hdr[@]}"} -o "${download_path}/${archive}.sha256" "${base_url}/${archive}.sha256"
+
+want_sha="$(awk '{ print tolower($1); exit }' "${download_path}/${archive}.sha256" | tr -d '\r')"
+if command -v sha256sum >/dev/null 2>&1; then
+  got_sha="$(sha256sum "${download_path}/${archive}" | awk '{ print tolower($1) }')"
+elif command -v shasum >/dev/null 2>&1; then
+  got_sha="$(shasum -a 256 "${download_path}/${archive}" | awk '{ print tolower($1) }')"
+else
+  got_sha="$(openssl dgst -sha256 "${download_path}/${archive}" | awk '{ print tolower($NF) }')"
+fi
+
+if [ -z "$want_sha" ] || [ "$got_sha" != "$want_sha" ]; then
+  printf 'stury asdf plugin: SHA-256 mismatch for %s (got %s, expected %s)\n' "$archive" "$got_sha" "$want_sha" >&2
+  exit 1
+fi
+
+printf '%s\n' "$archive" > "${download_path}/.archive"

@@ -792,13 +792,18 @@ review_fixes_2026_12_07_regressions :: proc(t: ^testing.T) {
 		testing.expect_value(t, r_bad.code, 2)
 	}
 
-	// 5. `--to parquet` with nested column reports nested-cell error with pointer (not "requires an array of table rows").
+	// 5. `--to xlsx` with nested column reports nested-cell error with pointer (while `--to parquet` now supports nested columns).
 	{
-		r := invoke_str({"--to", "parquet", "."}, `[{"id":1,"tags":[1,2]}]`)
+		r := invoke_str({"--to", "xlsx", "."}, `[{"id":1,"tags":[1,2]}]`)
 		defer run_out_destroy(&r)
-		testing.expect(t, r.code != 0, "nested parquet write must fail")
+		testing.expect(t, r.code != 0, "nested xlsx write must fail")
 		testing.expect(t, strings.contains(r.stderr, "nested array or object cannot be spelled as a table cell"), r.stderr)
 		testing.expect(t, strings.contains(r.stderr, "/0/tags"), r.stderr)
+
+		rpq := invoke_str({"--to", "parquet", "."}, `[{"id":1,"tags":[1,2]}]`)
+		defer run_out_destroy(&rpq)
+		testing.expect_value(t, rpq.code, 0)
+		testing.expect(t, len(rpq.stdout) >= 12 && rpq.stdout[:4] == "PAR1", "nested parquet should emit PAR1")
 	}
 
 	// 6. `--dups all` deduplicates consistently across JSON and `--to yaml` query output (while `fmt` keeps all keys).

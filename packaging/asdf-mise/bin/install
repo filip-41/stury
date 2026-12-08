@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+install_type="${ASDF_INSTALL_TYPE:-version}"
+if [ "$install_type" != "version" ]; then
+  printf 'stury asdf plugin: only release versions are supported (got %s)\n' "$install_type" >&2
+  exit 1
+fi
+
+download_path="${ASDF_DOWNLOAD_PATH:?ASDF_DOWNLOAD_PATH is required}"
+install_path="${ASDF_INSTALL_PATH:?ASDF_INSTALL_PATH is required}"
+
+if [ -f "${download_path}/.archive" ]; then
+  archive="$(cat "${download_path}/.archive")"
+else
+  archive="$(find "$download_path" -maxdepth 1 -type f -name 'stury-*.tar.gz' | head -n 1)"
+  archive="$(basename "$archive")"
+fi
+
+if [ -z "$archive" ] || [ ! -f "${download_path}/${archive}" ]; then
+  printf 'stury asdf plugin: downloaded archive not found in %s\n' "$download_path" >&2
+  exit 1
+fi
+
+tmp_dir="$(mktemp -d)"
+trap 'rm -rf "$tmp_dir"' EXIT
+
+tar -xzf "${download_path}/${archive}" -C "$tmp_dir"
+bin_src="$(find "$tmp_dir" -maxdepth 3 -type f -name 'stury' | head -n 1)"
+if [ -z "$bin_src" ]; then
+  printf 'stury asdf plugin: binary not found in %s\n' "$archive" >&2
+  exit 1
+fi
+
+mkdir -p "${install_path}/bin"
+cp "$bin_src" "${install_path}/bin/stury"
+chmod 755 "${install_path}/bin/stury"
+
+man_src="$(find "$tmp_dir" -maxdepth 4 -type f -name 'stury.1' | head -n 1 || true)"
+if [ -n "$man_src" ]; then
+  mkdir -p "${install_path}/share/man/man1"
+  cp "$man_src" "${install_path}/share/man/man1/stury.1"
+fi
+
+"${install_path}/bin/stury" --version >/dev/null

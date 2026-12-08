@@ -10,7 +10,7 @@ Value_Set :: struct {
 	h:       ^query.Heap,
 	items:   [dynamic]query.Value,
 	hashes:  [dynamic]u64,
-	buckets: []i32, // (item_idx + 1), 0 = empty
+	buckets: []int, // (item_idx + 1), 0 = empty
 }
 
 @(private)
@@ -40,7 +40,7 @@ value_set_destroy :: proc(vs: ^Value_Set) {
 @(private = "file")
 value_set_rehash :: proc(vs: ^Value_Set, new_cap: int) -> query.Status {
 	alloc := query.heap_allocator(vs.h)
-	buckets, err := make([]i32, new_cap, alloc)
+	buckets, err := make([]int, new_cap, alloc)
 	if err != nil {
 		return .Error
 	}
@@ -50,11 +50,41 @@ value_set_rehash :: proc(vs: ^Value_Set, new_cap: int) -> query.Status {
 		for buckets[at] != 0 {
 			at = (at + 1) & mask
 		}
-		buckets[at] = i32(idx + 1)
+		buckets[at] = idx + 1
 	}
 	delete(vs.buckets, alloc)
 	vs.buckets = buckets
 	return .Ok
+}
+
+@(private = "file")
+value_set_probe :: proc(vs: ^Value_Set, v: query.Value, hv: u64) -> (idx: int, found: bool, st: query.Status) {
+	if len(vs.buckets) == 0 {
+		return -1, false, .Ok
+	}
+	mask := len(vs.buckets) - 1
+	for at := int(hv) & mask; ; at = (at + 1) & mask {
+		slot := vs.buckets[at]
+		if slot == 0 {
+			return -1, false, .Ok
+		}
+		cand := slot - 1
+		if vs.hashes[cand] == hv {
+			if sql_group_equal(vs.h, vs.items[cand], v) or_return {
+				return cand, true, .Ok
+			}
+		}
+	}
+}
+
+@(private)
+value_set_find :: proc(vs: ^Value_Set, val: query.Value) -> (idx: int, found: bool, st: query.Status) {
+	if len(vs.buckets) == 0 {
+		return -1, false, .Ok
+	}
+	v := query.NULL if val.kind == .Absent else val
+	hv := query.hash(vs.h, v) or_return
+	return value_set_probe(vs, v, hv)
 }
 
 @(private)
@@ -63,23 +93,14 @@ value_set_insert :: proc(vs: ^Value_Set, val: query.Value, detach := true) -> (a
 	v := query.NULL if val.kind == .Absent else val
 	hv := query.hash(h, v) or_return
 
-	if len(vs.buckets) > 0 {
-		mask := len(vs.buckets) - 1
-		for at := int(hv) & mask; ; at = (at + 1) & mask {
-			slot := vs.buckets[at]
-			if slot == 0 {
-				break
-			}
-			idx := int(slot - 1)
-			if vs.hashes[idx] == hv {
-				if sql_group_equal(h, vs.items[idx], v) or_return {
-					return false, .Ok
-				}
-			}
-		}
+	if _, found := value_set_probe(vs, v, hv) or_return; found {
+		return false, .Ok
 	}
 
-	if (len(vs.items) + 1) * 2 > len(vs.buckets) {
+	if len(vs.items) >= len(vs.buckets) / 2 {
+		if len(vs.buckets) > max(int) / 2 {
+			return false, .Error
+		}
 		value_set_rehash(vs, max(16, len(vs.buckets) * 2)) or_return
 	}
 	dv := query.detach_borrowed(h, v) or_return if detach else query.retain(v)
@@ -96,6 +117,6 @@ value_set_insert :: proc(vs: ^Value_Set, val: query.Value, detach := true) -> (a
 	for vs.buckets[at] != 0 {
 		at = (at + 1) & mask
 	}
-	vs.buckets[at] = i32(len(vs.items))
+	vs.buckets[at] = len(vs.items)
 	return true, .Ok
 }

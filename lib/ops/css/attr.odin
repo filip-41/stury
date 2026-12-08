@@ -59,7 +59,7 @@ attribute_value_slow :: #force_no_inline proc(m: ^Matcher, t: Test, value: tape.
 	return m.err == nil && value_matches(t, val_s, text(m, t.payload.match.value))
 }
 
-@(private = "file")
+@(private)
 value_matches :: proc "contextless" (t: Test, have, want: string) -> bool {
 	fold := .Fold in t.flags
 	switch t.op {

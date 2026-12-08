@@ -53,7 +53,8 @@ canonical_path_of :: proc(path: string, alloc: runtime.Allocator) -> (real: stri
 	// Opening and fstat'ing resolves symlinks on macOS (`F_GETPATH`), Linux (`/proc/self/fd`),
 	// and Windows (`GetFinalPathNameByHandleW`), avoiding `os.get_absolute_path`'s lexical-only
 	// behavior on Windows.
-	if f, ferr := os.open(path, os.O_RDONLY); ferr == nil {
+	open_flags := os.File_Flags{.Read, .Non_Blocking} when ODIN_OS != .Windows else os.O_RDONLY
+	if f, ferr := os.open(path, open_flags); ferr == nil {
 		defer os.close(f)
 		if fi, serr := os.fstat(f, alloc); serr == nil {
 			if fi.fullpath != "" {
@@ -72,20 +73,36 @@ canonical_path_of :: proc(path: string, alloc: runtime.Allocator) -> (real: stri
 	return "", false
 }
 
-@(private = "file")
+@(private)
 path_is_within :: proc(base_raw, target_raw: string) -> bool {
-	base := strings.trim_right(base_raw, "/\\")
-	target := strings.trim_right(target_raw, "/\\")
 	when ODIN_OS == .Windows {
-		if strings.equal_fold(target, base) {
-			return true
+		strip_ext :: proc "contextless" (s: string) -> string {
+			return s[4:] if len(s) >= 4 && s[0] == '\\' && s[1] == '\\' && s[2] == '?' && s[3] == '\\' else s
 		}
-		if len(target) > len(base) && (target[len(base)] == '/' || target[len(base)] == '\\') {
-			return strings.equal_fold(target[:len(base)], base)
+		base := strings.trim_right(strip_ext(base_raw), "/\\")
+		target := strings.trim_right(strip_ext(target_raw), "/\\")
+		if base == "" {
+			return len(target) > 0 && (target[0] == '/' || target[0] == '\\')
 		}
-		return false
+		if len(target) < len(base) {
+			return false
+		}
+		for i in 0 ..< len(base) {
+			ca, cb := target[i], base[i]
+			if ca == '/' { ca = '\\' }
+			if cb == '/' { cb = '\\' }
+			if ca >= 'A' && ca <= 'Z' { ca += 32 }
+			if cb >= 'A' && cb <= 'Z' { cb += 32 }
+			if ca != cb { return false }
+		}
+		return len(target) == len(base) || target[len(base)] == '/' || target[len(base)] == '\\'
 	} else {
-		return target == base || (len(target) > len(base) && (target[len(base)] == '/' || target[len(base)] == '\\') && strings.has_prefix(target, base))
+		base := strings.trim_right(base_raw, "/")
+		target := strings.trim_right(target_raw, "/")
+		if base == "" {
+			return len(target_raw) > 0 && target_raw[0] == '/'
+		}
+		return target == base || (len(target) > len(base) && target[len(base)] == '/' && strings.has_prefix(target, base))
 	}
 }
 

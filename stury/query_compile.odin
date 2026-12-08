@@ -7,6 +7,7 @@ import "stury:jq"
 import "stury:jsonpath"
 import "stury:lib/query"
 import "stury:sql"
+import "stury:xpath"
 
 // Compiled query program lifecycle (`jq`, RFC 9535 `jsonpath`, stateless `sql`),
 // standard 4-language `embed_registry`, relational hash-join helpers, and multi-source auxiliary forwards.
@@ -42,13 +43,14 @@ wrap_jq_program :: proc(inner: ^jq.Program, errors: []jq.Compile_Error, allocato
 	return w, errors
 }
 
-// Builds the standard 4-language `query.Embed_Registry` (`~jq`, `~sql`, `~jsonpath`, `~css`).
+// Builds the standard 5-language `query.Embed_Registry` (`~jq`, `~sql`, `~jsonpath`, `~css`, `~xpath`).
 embed_registry :: proc "contextless" () -> query.Embed_Registry {
 	reg: query.Embed_Registry
 	reg.providers[.Jq] = jq.embed_provider()
 	reg.providers[.Sql] = sql.embed_provider()
 	reg.providers[.Jsonpath] = jsonpath.embed_provider()
 	reg.providers[.Css] = engine.css_embed_provider()
+	reg.providers[.Xpath] = xpath.embed_provider()
 	return reg
 }
 
@@ -163,6 +165,14 @@ execute_with_sources :: engine.execute_with_sources
 Jsonpath_Program :: jsonpath.Program
 jsonpath_compile :: jsonpath.compile
 jsonpath_destroy :: jsonpath.destroy_program
+
+// XPath 1.0 frontend compile/destroy entry points.
+Xpath_Program :: xpath.Program
+Xpath_Compile_Options :: xpath.Compile_Options
+Xpath_Compile_Error :: xpath.Compile_Error
+Xpath_Ns_Binding :: xpath.Ns_Binding
+xpath_compile :: xpath.compile
+xpath_destroy :: xpath.destroy_program
 
 // Stateless SQL frontend compile/destroy entry points.
 Sql_Program :: sql.Program

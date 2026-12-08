@@ -441,6 +441,21 @@ collect_static_expr :: proc(
 		for arg in e.list {
 			collect_static_expr(prog, out, stmt, arg, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
 		}
+		if e.over != nil {
+			for pe in e.over.partition_by {
+				collect_static_expr(prog, out, stmt, pe, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
+			}
+			for oi in e.over.order_by {
+				collect_static_expr(prog, out, stmt, oi.expr, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
+			}
+			collect_static_expr(prog, out, stmt, e.over.frame_start.expr, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
+			collect_static_expr(prog, out, stmt, e.over.frame_end.expr, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
+		}
+	case .Subquery, .Exists_Subquery:
+		collect_static_stmt(prog, out, e.subquery, scratch, depth + 1) or_return
+	case .In_Subquery:
+		collect_static_expr(prog, out, stmt, e.a, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
+		collect_static_stmt(prog, out, e.subquery, scratch, depth + 1) or_return
 	case .Embed, .Array_Embed, .Exists_Embed:
 		if e.embed_idx >= 0 && e.embed_idx < len(prog.embeds) {
 			ep := &prog.embeds[e.embed_idx]
@@ -525,6 +540,19 @@ sql_expr_has_field_num_cmp :: proc "contextless" (e: ^Expr, has_joins: bool, dep
 	for w in e.whens {
 		if sql_expr_has_field_num_cmp(w.cond, has_joins, depth + 1) { return true }
 		if sql_expr_has_field_num_cmp(w.then, has_joins, depth + 1) { return true }
+	}
+	if e.over != nil {
+		for pe in e.over.partition_by {
+			if sql_expr_has_field_num_cmp(pe, has_joins, depth + 1) { return true }
+		}
+		for oi in e.over.order_by {
+			if sql_expr_has_field_num_cmp(oi.expr, has_joins, depth + 1) { return true }
+		}
+		if sql_expr_has_field_num_cmp(e.over.frame_start.expr, has_joins, depth + 1) { return true }
+		if sql_expr_has_field_num_cmp(e.over.frame_end.expr, has_joins, depth + 1) { return true }
+	}
+	if e.subquery != nil && sql_stmt_has_field_num_cmp(e.subquery, depth + 1) {
+		return true
 	}
 	return false
 }

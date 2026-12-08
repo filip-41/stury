@@ -5,23 +5,27 @@
  * - Zero global mutable state. Every operation is thread-safe when operating on
  *   distinct arenas/overlays.
  * - `stury_arena_t` is caller-owned. Output byte buffers (`stury_write`,
- *   `stury_convert`, `stury_overlay_commit`) and formatted error messages
- *   (`stury_err_t.message`) allocated in an arena remain valid until
- *   `stury_arena_reset` or `stury_arena_free`.
+ *   `stury_convert`, `stury_overlay_commit`, `stury_zstd_decompress`,
+ *   `stury_zstd_compress`) and formatted error messages (`stury_err_t.message`)
+ *   allocated in an arena remain valid until `stury_arena_reset` or
+ *   `stury_arena_free`.
  * - Independent handles (`stury_doc_t`, `stury_overlay_t`, `stury_schema_t`,
- *   `stury_jq_t`, `stury_jsonpath_t`, `stury_sql_t`) own their internal storage
+ *   `stury_jq_t`, `stury_jsonpath_t`, `stury_sql_t`, `stury_xpath_t`,
+ *   `stury_html_rewriter_t`, `stury_zstd_dict_t`) own their internal storage
  *   on the library allocator and are freed independently via their matching
  *   `*_free` functions, so resetting or freeing a `stury_arena_t` never
  *   invalidates them.
  * - `stury_doc_t` borrows its input byte slice `src`; the caller must keep `src`
  *   alive for the lifetime of the document, and must keep `doc` alive for the
  *   lifetime of any `stury_overlay_t` created over it.
- * - Compiled schemas, jq programs, JSONPath programs, SQL programs, and built
- *   documents are immutable and safe to share concurrently across threads.
+ * - Compiled schemas, jq programs, JSONPath programs, SQL programs, XPath
+ *   programs, Zstandard dictionaries, and built documents are immutable and
+ *   safe to share concurrently across threads.
  * - Wherever `stury_arena_t *a` is used only for error messages (i.e. all calls
- *   except `stury_write`, `stury_convert`, and `stury_overlay_commit`, which
- *   allocate output buffers in `a`), passing `a == NULL` is allowed and falls
- *   back to static NUL-terminated error strings.
+ *   except `stury_write`, `stury_convert`, `stury_overlay_commit`,
+ *   `stury_zstd_decompress`, and `stury_zstd_compress`, which allocate output
+ *   buffers in `a`), passing `a == NULL` is allowed and falls back to static
+ *   NUL-terminated error strings.
  * - Callback slices (`bytes`, `norm_path`) delivered to `stury_emit_fn` and
  *   `stury_jsonpath_emit_fn` are borrowed only for the duration of the callback
  *   invocation and are NOT guaranteed to be NUL-terminated; callers that keep
@@ -57,6 +61,12 @@ typedef struct stury_schema   stury_schema_t;   /* Compiled JSON Schema plan (Dr
 typedef struct stury_jq       stury_jq_t;       /* Compiled jq program */
 typedef struct stury_jsonpath stury_jsonpath_t; /* Compiled RFC 9535 JSONPath program */
 typedef struct stury_sql      stury_sql_t;      /* Compiled stateless SQL program */
+typedef struct stury_xpath         stury_xpath_t;         /* Compiled W3C XPath 1.0 program */
+typedef struct stury_html_rewriter stury_html_rewriter_t; /* Streaming HTML rewriter */
+typedef struct stury_html_el       stury_html_el_t;       /* Borrowed element handle during callback */
+typedef struct stury_html_text     stury_html_text_t;     /* Borrowed text chunk handle during callback */
+typedef struct stury_html_end_tag  stury_html_end_tag_t;  /* Borrowed end-tag handle during callback */
+typedef struct stury_zstd_dict     stury_zstd_dict_t;     /* Immutable parsed Zstandard dictionary (freed by stury_zstd_dict_free) */
 
 /* Format and specification identifier. */
 typedef uint32_t stury_format_t;
@@ -421,6 +431,164 @@ stury_err_t stury_sql_eval(
     const stury_budget_t *budget,
     stury_emit_fn         emit,
     void                 *emit_ctx
+);
+
+/* -------------------------------------------------------------------------
+ * W3C XPath 1.0 compilation and callback-based evaluation
+ * ------------------------------------------------------------------------- */
+
+/* `a` is optional (used only for formatted error messages). */
+stury_err_t stury_xpath_compile(
+    stury_arena_t  *a,
+    const char     *src,
+    size_t          len,
+    stury_xpath_t **out
+);
+
+void stury_xpath_free(stury_xpath_t *prog);
+
+/* `a`, `budget`, and `emit` are optional. */
+stury_err_t stury_xpath_eval(
+    stury_arena_t        *a,
+    const stury_xpath_t  *prog,
+    const uint8_t        *src,
+    size_t                len,
+    stury_format_t        fmt,
+    const stury_budget_t *budget,
+    stury_emit_fn         emit,
+    void                 *emit_ctx
+);
+
+/* -------------------------------------------------------------------------
+ * Streaming HTML Rewrite API (lol_html-style)
+ * ------------------------------------------------------------------------- */
+
+/* Resource limits for a streaming HTML rewriter (0 = default). */
+typedef struct stury_html_rewriter_opts {
+    size_t max_depth;        /* Default 512 */
+    size_t max_buffer_bytes; /* Default 1 MiB */
+    size_t max_memory;       /* Default 32 MiB */
+} stury_html_rewriter_opts_t;
+
+typedef bool (*stury_html_el_fn)(void *ctx, stury_html_el_t *el);
+typedef bool (*stury_html_text_fn)(void *ctx, stury_html_text_t *tc);
+typedef bool (*stury_html_end_tag_fn)(void *ctx, stury_html_end_tag_t *et);
+
+/* `a` and `opts` are optional. `sink` receives rewritten HTML byte chunks. */
+stury_err_t stury_html_rewriter_new(
+    stury_arena_t                    *a,
+    const stury_html_rewriter_opts_t *opts,
+    stury_emit_fn                     sink,
+    void                             *sink_ctx,
+    stury_html_rewriter_t           **out
+);
+
+void stury_html_rewriter_free(stury_html_rewriter_t *rw);
+
+/* Registers an element handler for a streamable CSS selector (rejects lookahead with STURY_ERR_UNSUPPORTED). */
+stury_err_t stury_html_rewriter_on_element(
+    stury_arena_t         *a,
+    stury_html_rewriter_t *rw,
+    const char            *selector,
+    size_t                 selector_len,
+    stury_html_el_fn       fn,
+    void                  *ctx
+);
+
+/* Registers a text handler for a streamable CSS selector (rejects lookahead with STURY_ERR_UNSUPPORTED). */
+stury_err_t stury_html_rewriter_on_text(
+    stury_arena_t         *a,
+    stury_html_rewriter_t *rw,
+    const char            *selector,
+    size_t                 selector_len,
+    stury_html_text_fn     fn,
+    void                  *ctx
+);
+
+stury_err_t stury_html_rewriter_write(
+    stury_arena_t         *a,
+    stury_html_rewriter_t *rw,
+    const uint8_t         *chunk,
+    size_t                 len
+);
+
+stury_err_t stury_html_rewriter_end(
+    stury_arena_t         *a,
+    stury_html_rewriter_t *rw
+);
+
+/* Element handle accessors and mutations (valid only during `stury_html_el_fn`).
+ * Borrowed slices returned by `stury_html_el_tag_name` are invalidated immediately
+ * by `stury_html_el_set_tag_name`; slices returned by `stury_html_el_get_attr` are
+ * invalidated immediately by `stury_html_el_set_attr` or `stury_html_el_remove_attr`. */
+void        stury_html_el_tag_name(const stury_html_el_t *el, const char **out, size_t *out_len);
+stury_err_t stury_html_el_set_tag_name(stury_html_el_t *el, const char *name, size_t len);
+bool        stury_html_el_has_attr(const stury_html_el_t *el, const char *name, size_t len);
+bool        stury_html_el_get_attr(const stury_html_el_t *el, const char *name, size_t name_len, const char **val, size_t *val_len);
+stury_err_t stury_html_el_set_attr(stury_html_el_t *el, const char *name, size_t name_len, const char *val, size_t val_len);
+stury_err_t stury_html_el_remove_attr(stury_html_el_t *el, const char *name, size_t name_len);
+stury_err_t stury_html_el_before(stury_html_el_t *el, const char *content, size_t len, bool is_html);
+stury_err_t stury_html_el_after(stury_html_el_t *el, const char *content, size_t len, bool is_html);
+stury_err_t stury_html_el_prepend(stury_html_el_t *el, const char *content, size_t len, bool is_html);
+stury_err_t stury_html_el_append(stury_html_el_t *el, const char *content, size_t len, bool is_html);
+stury_err_t stury_html_el_set_inner(stury_html_el_t *el, const char *content, size_t len, bool is_html);
+stury_err_t stury_html_el_replace(stury_html_el_t *el, const char *content, size_t len, bool is_html);
+void        stury_html_el_remove(stury_html_el_t *el);
+void        stury_html_el_remove_and_keep_content(stury_html_el_t *el);
+stury_err_t stury_html_el_on_end_tag(stury_html_el_t *el, stury_html_end_tag_fn fn, void *ctx);
+
+/* Text chunk handle accessors and mutations (valid only during `stury_html_text_fn`). */
+void        stury_html_text_bytes(const stury_html_text_t *tc, const uint8_t **out, size_t *out_len);
+bool        stury_html_text_is_last(const stury_html_text_t *tc);
+stury_err_t stury_html_text_before(stury_html_text_t *tc, const char *content, size_t len, bool is_html);
+stury_err_t stury_html_text_after(stury_html_text_t *tc, const char *content, size_t len, bool is_html);
+stury_err_t stury_html_text_replace(stury_html_text_t *tc, const char *content, size_t len, bool is_html);
+void        stury_html_text_remove(stury_html_text_t *tc);
+
+/* End-tag handle accessors and mutations (valid only during `stury_html_end_tag_fn`). */
+void        stury_html_end_tag_name(const stury_html_end_tag_t *et, const char **out, size_t *out_len);
+stury_err_t stury_html_end_tag_before(stury_html_end_tag_t *et, const char *content, size_t len, bool is_html);
+stury_err_t stury_html_end_tag_after(stury_html_end_tag_t *et, const char *content, size_t len, bool is_html);
+void        stury_html_end_tag_remove(stury_html_end_tag_t *et);
+
+/* -------------------------------------------------------------------------
+ * Zstandard Dictionary, Decompression, and Compression (RFC 8878)
+ * ------------------------------------------------------------------------- */
+
+/* Parses a formatted (RFC 8878 §5) or raw content Zstandard dictionary.
+ * The returned handle is immutable, thread-safe, and freed with `stury_zstd_dict_free`.
+ * `a` is optional (used only for formatted error messages). */
+stury_err_t stury_zstd_dict_new(
+    stury_arena_t      *a,
+    const uint8_t      *dict_bytes,
+    size_t              dict_len,
+    stury_zstd_dict_t **out
+);
+
+void stury_zstd_dict_free(stury_zstd_dict_t *dict);
+
+/* Decompresses one or more concatenated Zstandard frames into `a`.
+ * `dict` and `budget` are optional (NULL = no dictionary / default 256 MiB output limit). */
+stury_err_t stury_zstd_decompress(
+    stury_arena_t           *a,
+    const uint8_t           *src,
+    size_t                   len,
+    const stury_zstd_dict_t *dict,
+    const stury_budget_t    *budget,
+    uint8_t                **out,
+    size_t                  *out_len
+);
+
+/* Compresses `src` into a Zstandard frame allocated in `a`.
+ * `level`: 0 = default (3), or 1..9. `dict` is optional (NULL = no dictionary). */
+stury_err_t stury_zstd_compress(
+    stury_arena_t           *a,
+    const uint8_t           *src,
+    size_t                   len,
+    int                      level,
+    const stury_zstd_dict_t *dict,
+    uint8_t                **out,
+    size_t                  *out_len
 );
 
 #ifdef __cplusplus

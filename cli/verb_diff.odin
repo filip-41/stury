@@ -124,7 +124,7 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		defer file_policy_destroy(&fp)
 		sp, _ := detect_file_spec(&file_o, o.files[0], alloc)
 		e_f, _ := engine.entry_of_spec(sp)
-		v, rok := read_input_view(o.files[0], stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(e_f))
+		v, rok := read_input_view(o.files[0], stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(e_f), opts = &file_o, spec_hint = sp)
 		if !rok { return EXIT_RUNTIME if v.data_err else EXIT_USAGE }
 		defer if !fast_exit { input_view_release(&v) }
 		src := v.data
@@ -195,10 +195,10 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	sp_b, fr_b := detect_file_spec(&file_ob, o.files[1], alloc)
 	ea, _ := engine.entry_of_spec(sp_a)
 	eb, _ := engine.entry_of_spec(sp_b)
-	va, ok_a := read_input_view(o.files[0], stdin_override, stderr_w, alloc, max_memory = file_oa.budget.memory, is_binary = entry_skips_magic_decomp(ea))
+	va, ok_a := read_input_view(o.files[0], stdin_override, stderr_w, alloc, max_memory = file_oa.budget.memory, is_binary = entry_skips_magic_decomp(ea), opts = &file_oa, spec_hint = sp_a)
 	if !ok_a { return EXIT_RUNTIME if va.data_err else EXIT_USAGE }
 	defer if !fast_exit { input_view_release(&va) }
-	vb, ok_b := read_input_view(o.files[1], stdin_override, stderr_w, alloc, max_memory = file_ob.budget.memory, is_binary = entry_skips_magic_decomp(eb))
+	vb, ok_b := read_input_view(o.files[1], stdin_override, stderr_w, alloc, max_memory = file_ob.budget.memory, is_binary = entry_skips_magic_decomp(eb), opts = &file_ob, spec_hint = sp_b)
 	if !ok_b { return EXIT_RUNTIME if vb.data_err else EXIT_USAGE }
 	defer if !fast_exit { input_view_release(&vb) }
 	src_a, src_b := va.data, vb.data

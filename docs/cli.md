@@ -1,13 +1,14 @@
 # stury command line
 
-`stury` runs jq 1.8.2 filters, stateless `--sql` queries, and RFC 9535 `--jsonpath` queries (with `~<lang>(...)` cross-language embedding) over JSON, JSONC, JSON5, NDJSON, RFC 7464 JSON text sequences, CSV, TSV, plain DSV, TOML, YAML, XML, HTML, CBOR, MessagePack, Apache Arrow IPC, Apache Parquet, Excel (XLSX), and OpenDocument (ODS), with transparent `.gz` and `.zst` decompression. Messages start with `stury:` (filter errors use `jq:` where matching jq), and exit codes match jq ([Errors and exit codes](#errors-and-exit-codes)).
+`stury` runs jq 1.8.2 filters, stateless `--sql` queries, RFC 9535 `--jsonpath` queries, W3C XPath 1.0 `--xpath` queries, and `--css` selector queries (with `~<lang>(...)` cross-language embedding) over JSON, JSONC, JSON5, NDJSON, RFC 7464 JSON text sequences, CSV, TSV, plain DSV, TOML, YAML, XML, HTML, CBOR, MessagePack, Apache Arrow IPC, Apache Parquet, Excel (XLSX), and OpenDocument (ODS), with transparent `.gz`, `.zst`, `.zlib`, `.lz4`, `.bz2`, and `.xz` decompression, `--compress` output (`gz`, `zst`, `lz4`), `--zstd-dict` dictionaries, and `--encoding` transcoding. Messages start with `stury:` (filter errors use `jq:` where matching jq), and exit codes match jq ([Errors and exit codes](#errors-and-exit-codes)).
 
-Besides running filters, `stury` has eight subcommands:
+Besides running filters, `stury` has nine subcommands:
 
 - **`stury check`** (alias `validate`): validates syntax, duplicate-key policy, and optional JSON Schema, SQL DDL, XSD, or DTD schemas, with `lines`, `basic`, RFC 9457 `problem`, structured `json`, SARIF v2.1.0 (`sarif`), GitHub Actions (`github`), GitLab Code Quality (`gitlab`), or JUnit XML (`junit`) reports, plus `--baseline` / `--update-baseline` suppression.
 - **`stury fmt`**: reformats or transcodes inputs across formats, optionally validating against a schema first, with `--in-place`, `--check`, and unified `--diff` (`-d`).
 - **`stury edit`**: applies a jq filter (or RFC 6902 / RFC 7396 patch) and splices changes back into the input's own bytes, preserving untouched formatting and comments.
 - **`stury diff`**: compares two documents (structural diff, RFC 6902 JSON Patch, RFC 7396 Merge Patch, or inferred `--shape`), compares two schemas for compatibility (`--compat`), or checks data drift against a schema.
+- **`stury inspect`**: prints schema, column, sheet, batch, and row-group metadata as JSON for Parquet, Arrow IPC, XLSX, ODS, and CSV/TSV/DSV files.
 - **`stury schema`**: infers a JSON Schema from data (`infer`), generates valid or invalid samples (`sample`), generates Odin types (`odin`), or runs `check` and `diff`.
 - **`stury config`**: prints or validates the active project configuration (`stury.toml` / `.stury.toml`).
 - **`stury serve`**: runs a persistent line-delimited JSON (NDJSON) server over a local Unix domain socket with LRU caching for compiled filters and schemas.
@@ -18,7 +19,11 @@ The examples assume `stury` is on `PATH`. Otherwise build `build/stury` with `ma
 ```sh
 stury [-c] [-r] [-j] [--raw-output0] [-a] [-S] [-C|-M] [--tab|--indent N] [--unbuffered] [-b]
       [-n] [-R] [-s] [-e] [-f FILE] [-L DIR] [--seq] [--stream|--stream-errors]
-      [--jsonpath|--sql] [--from FORMAT] [--to FORMAT] [--dups POLICY] [--where]
+      [--jsonpath|--sql|--xpath [--xpath-ns P=URI]...| --css]
+      [--from FORMAT] [--to FORMAT] [--root NAME] [--dups POLICY] [--where]
+      [--xinclude [--xinclude-base DIR]]
+      [--compress MODE] [--compress-level 1..9] [--decompress MODE] [--zstd-dict FILE]
+      [--encoding NAME] [--encoding-lossy]
       [--with NAME=[FORMAT:]PATH]... [--follow] [--each] [--no-filename]
       [-g|--glob GLOB]... [--files-from FILE] [--no-ignore]
       [--skip-bad] [--quarantine FILE] [--explain] [--plan-out FILE] [--plan-file FILE]
@@ -63,6 +68,10 @@ stury diff --old-schema FILE --new-schema FILE
 stury diff --old-schema FILE [--schema-ref DIR] [--schema-draft D] [--format-assert] DATA
 stury diff DATA --new-schema FILE [--schema-ref DIR] [--schema-draft D] [--format-assert]
 
+stury inspect [--from FORMAT] [--to FORMAT] [-c|--indent N|--tab] [-S] [-a]
+              [--decompress MODE] [--zstd-dict FILE] [--encoding NAME] [--encoding-lossy]
+              [-g|--glob GLOB]... [--files-from FILE] [--no-ignore] [FILE...]
+
 stury schema infer [--from FORMAT] [--to FORMAT] [--infer] [--ranges]
                    [-g|--glob GLOB]... [--files-from FILE] [--no-ignore]
                    [--threads N] [LAYOUT] [FILE...]
@@ -93,9 +102,23 @@ echo '{"a": {"b": [1, 2, 3]}}' | stury '.a.b[]'
 echo '{"items": [{"name": "a", "n": 2}, {"name": "b", "n": 8}]}' \
   | stury --jsonpath '$.items[?@.n > 5].name'
 
-# Query any format with stateless SQL (supports JOINs, UNNEST, LATERAL, quoted file paths, and ~jq/~jsonpath/~css embeds)
-stury --infer --sql "SELECT dept, SUM(salary) AS total FROM input GROUP BY dept ORDER BY total DESC" --to markdown employees.csv
+# Query any format with stateless SQL (JOINs, window functions, WITH RECURSIVE, subqueries, PIVOT/UNPIVOT, DESCRIBE/SUMMARIZE, ~jq/~jsonpath/~css/~xpath embeds)
+stury --infer --sql "SELECT dept, SUM(salary) AS total, RANK() OVER (ORDER BY SUM(salary) DESC) AS rnk FROM input GROUP BY dept" --to markdown employees.csv
 stury --sql "SELECT u.name, o.total FROM 'users.json' AS u JOIN 'orders.csv' AS o ON u.id = o.uid" --infer --to table
+
+# Query XML with W3C XPath 1.0 or HTML with CSS pup display specifiers
+stury --xpath --xpath-ns a=http://www.w3.org/2005/Atom '//a:entry/a:title/text()' feed.xml
+stury --css 'a.nav json{}' page.html
+
+# Inspect Parquet, Arrow, XLSX, ODS, or CSV schema & metadata
+stury inspect events.parquet
+
+# Wrap multi-key JSON or query streams into valid XML with --root
+echo '{"a":1,"b":2}' | stury fmt --to xml --root record
+
+# Compress output with Zstd / Gzip / LZ4 or transcode UTF-16/Windows-1252 input
+stury fmt --to json --compress zst --compress-level 6 data.yaml > data.json.zst
+stury --encoding windows-1252 '.[]' legacy.csv
 
 # Validate strict RFC 8259 JSON
 printf '{"foo": 01}' | stury check
@@ -115,7 +138,7 @@ stury --infer --with users=users.json 'left_join($users; .user_id; .id)' events.
 
 ## Positional arguments and subcommands
 
-Subcommands (`check`, `validate`, `fmt`, `edit`, `diff`, `schema`, `config`, `serve`, `completions`) are recognized when one is the first non-option argument before `--` (unless `-f` / `--from-file` appeared earlier, in which case that argument is the filter file).
+Subcommands (`check`, `validate`, `fmt`, `edit`, `diff`, `inspect`, `schema`, `config`, `serve`, `completions`) are recognized when one is the first non-option argument before `--` (unless `-f` / `--from-file` appeared earlier, in which case that argument is the filter file).
 
 For filter execution:
 
@@ -150,7 +173,7 @@ jq's deprecated `--argfile` flag and internal test/debug flags (`--run-tests`, `
 
 #### Supported formats
 
-Format names are case-insensitive. When `--from` is omitted, each named file's extension picks the format after stripping an optional compression suffix (`.gz`, `.zst`, `.bz2`, `.xz`, `.lz4`, `.br`, `.lzma`, `.lz`, `.zlib`). `.gz` gzip and `.zst` Zstandard inputs (standard frames without custom dictionaries, 128 MiB max window, bounded by `--max-memory` / 256 MiB default) are decompressed transparently, while other compression formats are rejected. Unknown extensions and stdin default to `json`.
+Format names are case-insensitive. When `--from` is omitted, each named file's extension picks the format after stripping an optional compression suffix (`.gz`, `.zst`, `.zlib`, `.lz4`, `.bz2`, `.xz`, `.br`, `.lzma`, `.lz`). Under `--decompress auto` (the default), `.gz` (gzip), `.zst` (Zstandard, including `--zstd-dict` formatted or raw dictionaries, 128 MiB max window), `.zlib`, `.lz4` (LZ4 frame), `.bz2` (bzip2), and `.xz` (XZ/LZMA2) inputs are detected by magic bytes (and extension) and decompressed transparently, bounded by `--max-memory` (256 MiB default). Unknown extensions and stdin default to `json`.
 
 | Format | `--from` / `--to` names & aliases | Extensions | Notes |
 | --- | --- | --- | --- |
@@ -175,7 +198,7 @@ Format names are case-insensitive. When `--from` is omitted, each named file's e
 | MessagePack compact | `msgpack:compact`, `msgpack-compact`, `msgpack_compact`, `mpk:compact` | — | Shortest-encoding MessagePack spec. |
 | Apache Arrow IPC | `arrow`, `feather`, `ipc`, `arrow:file` | `.arrow`, `.feather`, `.ipc` | Columnar Arrow IPC file (random-access, LZ4/Zstd body compression, rewrite-only). Streams row objects by default (use `-s` for the full array); `--to arrow` buffers streamed outputs into a single table. |
 | Apache Arrow IPC Stream | `arrow:stream`, `arrows` | `.arrows` | Streaming Arrow IPC encapsulated RecordBatches (rewrite-only). Streams row objects by default (use `-s` for the full array); `--to arrow:stream` buffers streamed outputs into a single stream. |
-| Apache Parquet | `parquet`, `pq`, `parq` | `.parquet`, `.pq`, `.parq` | Columnar Parquet file (Uncompressed/Snappy/Gzip/LZ4_RAW/Zstd, dictionary/delta/nested Dremel, rewrite-only). Streams row objects by default (use `-s` for the full array); `--to parquet` buffers streamed outputs into a single file. |
+| Apache Parquet | `parquet`, `pq`, `parq` | `.parquet`, `.pq`, `.parq` | Columnar Parquet file (Uncompressed/Snappy/Gzip/LZ4_RAW/Zstd, dictionary/delta/nested Dremel structs & lists for both reading and writing, rewrite-only). Streams row objects by default (use `-s` for the full array); `--to parquet` buffers streamed outputs into a single file. |
 | Excel (XLSX) | `xlsx`, `excel` | `.xlsx` | Office Open XML spreadsheet workbook (shared/inline strings, typed numbers/booleans, sparse columns, multi-sheet, rewrite-only). Streams row objects by default (use `-s` for the full array, `--all-sheets` for `{sheet: [rows...]}`); `--to xlsx` buffers streamed outputs into a single workbook. |
 | OpenDocument Spreadsheet | `ods`, `opendocument`, `odf` | `.ods` | OpenDocument Spreadsheet workbook (typed cells, multi-paragraph text, repeated rows/columns, multi-sheet, rewrite-only). Streams row objects by default (use `-s` for the full array, `--all-sheets` for `{sheet: [rows...]}`); `--to ods` buffers streamed outputs into a single workbook. |
 | Aligned table | `table` (`--to` only) | — | Plain-text aligned columns with automatic right-alignment of numeric columns. |
@@ -219,16 +242,33 @@ Passing `--xml-arrays`, `--unread-entities`, `--yaml-schema`, `--merge-keys`, or
 | `--yaml-schema MODE` | YAML input or output (`--to yaml`) | YAML schema dialect: `core` (default, YAML 1.2 Core), `json` (YAML 1.2 JSON), `failsafe` (YAML 1.2 Failsafe), or `1.1` (YAML 1.1 booleans `yes`/`no`/`on`/`off`/`y`/`n`, legacy `0755` octal, `0b` binary, numeric `_` underscores, calendar/ISO timestamps, and automatic `<<` merge keys; skips sexagesimal). Valid whenever input or output is YAML. |
 | `--merge-keys` | YAML input | Enable `<<` YAML merge keys (upgrades `yaml` to `yaml:merge`). |
 | `--xml-arrays MODE` | XML input (`run`, `check`, `fmt`, and single-file `diff --old-schema`/`--new-schema`) | Repeated child element handling: `auto` (default, scalar for single / array for repeated), `always` (every child element becomes an array), or `schema` (use `--schema`/`--old-schema`/`--new-schema FILE` to wrap elements declared as arrays even when only one appears). |
+| `--root NAME` | XML output (`--to xml` or XML `fmt`) | Wrap output in a `<NAME>...</NAME>` root element so multi-key objects, arrays, scalars, and multi-value query streams serialize as valid XML 1.0 (0 values -> `<NAME/>`, 1 value -> wrapped directly, N>1 values -> `<NAME><item>...</item>...</NAME>`). `NAME` must be a valid XML 1.0 name. |
+| `--xinclude` | XML input | Expand W3C XInclude 1.0 `<xi:include>` elements (supports `parse="xml"`/`"text"`, `xpointer(...)` via XPath, `encoding="..."`, and `<xi:fallback>`). Disabled by default; rejects URI schemes (`://`, `file:`, `http:`, etc.) and enforces canonical symlink-resolved path containment (escape returns forbidden and never triggers `<xi:fallback>`). Bounded to depth 16, 256 includes, and `min(budget, 64 MiB)`. |
+| `--xinclude-base DIR` | XML input with `--xinclude` | Override the sandbox root directory for XInclude `href` resolution (defaults to each input file's directory, or the current working directory for stdin). |
 | `--expansion-limit N` | YAML and XML input | Cap total expanded bytes from YAML aliases and internal-subset DTD entities (positive integer; default `max(8 MiB, 100 * input_bytes)`). |
 | `--unread-entities` | XML input | Keep references to undeclared entities as literal text instead of failing. |
 | `--non-finite` | JSON / JSONC input | Tolerate `NaN`, `Infinity`, and `-Infinity` tokens in JSON/JSONC input (also `non_finite = true` in `stury.toml`). |
+
+#### Compression and character encoding options
+
+| Option | Behaviour |
+| --- | --- |
+| `--compress MODE` | Compress output stream: `none` (default), `gz`, `zst`, `lz4`, or `auto` (with `--in-place`, re-compresses back to the input file's `.gz`, `.zst`, or `.lz4` codec). Refuses writing compressed bytes directly to a terminal. |
+| `--compress-level N` | Compression level `1..9` for `--compress gz\|zst\|lz4` (default `3` for `zst`, `6` for `gz`). |
+| `--decompress MODE` | Input decompression mode: `auto` (default: sniffs magic bytes for `gz`, `zst`, `zlib`, `lz4`, `bz2`, `xz`), `none`, `gz`, `zst`, `zlib`, `lz4`, `bz2`, or `xz`. |
+| `--zstd-dict FILE` | Load a formatted (RFC 8878 §5) or raw content Zstandard dictionary for both Zstd decompression and `--compress zst` output. |
+| `--encoding NAME` | Input character encoding: `auto` (default: preserves UTF-8 and auto-transcodes UTF-16/UTF-32 BOM inputs), `utf-8`, `utf-16`, `utf-16le`, `utf-16be`, `utf-32`, `utf-32le`, `utf-32be`, `latin1`/`iso-8859-1`, or `windows-1252`/`cp1252`. Rejected for binary `--from` formats. |
+| `--encoding-lossy` | Replace invalid byte sequences with U+FFFD during decoding instead of failing with a parse/encoding error. |
 
 ### Query modes and diagnostics
 
 | Option | Behaviour |
 | --- | --- |
-| `--jsonpath` | Evaluate an RFC 9535 JSONPath query instead of a jq filter (default query `$`). Supports `length`, `count`, `match`, `search`, `value`, I-Regexp patterns, and normalized paths under `--where`. Cannot combine with `--with`, `--sql`, `-n`, `-R` (outside `--follow`), `-s`, `--stream`, `--each`, `--arg*`, `-L`, or `--skip-bad`/`--quarantine` (outside `--follow`). |
-| `--sql` | Evaluate a read-only stateless SQL query (`WITH` non-recursive CTEs, `SELECT [DISTINCT]`, `FROM input`/`_`/`'file'`/`--with`/subqueries/`UNNEST(...) [WITH ORDINALITY]`/`LATERAL`, `INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS`/`SEMI`/`ANTI` `JOIN` with `ON`/`USING`, `WHERE`, `GROUP BY`, `HAVING`, `UNION [ALL]`, `ORDER BY [NULLS FIRST|LAST]`, `LIMIT` / `OFFSET` with integers or `$param`, strict types with SQL 3-valued `NULL`, aggregate functions including `MEDIAN`, scalar/math/string/ISO-8601 date/JSON functions, `--arg`/`--argjson` `$params`, and embedded `~jq`/`~jsonpath`/`~css`/`~sql`). Framed inputs (CSV, NDJSON, etc.) feed one row object per record into `FROM ~jq(...)`; pass `-s`/`--slurp` to collect rows into a single array first. Cannot combine with `--jsonpath`, `--stream`, `--raw-input`, `--each`, or non-query subcommands other than `check --filter`. |
+| `--jsonpath` | Evaluate an RFC 9535 JSONPath query instead of a jq filter (default query `$`). Supports `length`, `count`, `match`, `search`, `value`, I-Regexp patterns, and normalized paths under `--where`. Cannot combine with `--with`, `--sql`, `--xpath`, `--css`, `-n`, `-R` (outside `--follow`), `-s`, `--stream`, `--each`, `--arg*`, `-L`, or `--skip-bad`/`--quarantine` (outside `--follow`). |
+| `--sql` | Evaluate a read-only stateless SQL query (`WITH [RECURSIVE]` CTEs, `SELECT [DISTINCT]`, `FROM input`/`_`/`'file'`/`--with`/subqueries/`UNNEST(...) [WITH ORDINALITY]`/`LATERAL`/`PIVOT`/`UNPIVOT`, `INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS`/`SEMI`/`ANTI` `JOIN` with `ON`/`USING`, `WHERE`, `GROUP BY`, `HAVING`, window functions `OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS\|RANGE ...])` (`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, `NTILE`, `PERCENT_RANK`, `CUME_DIST`, and aggregate windows), correlated/scalar/`IN`/`EXISTS` subqueries, `UNION`/`INTERSECT`/`EXCEPT`, `ORDER BY [NULLS FIRST|LAST]`, `LIMIT` / `OFFSET`, `DESCRIBE` / `SUMMARIZE`, strict types with SQL 3-valued `NULL`, aggregate functions including `MEDIAN`, scalar/math/string/ISO-8601 date/JSON functions, `--arg`/`--argjson` `$params`, and embedded `~jq`/`~jsonpath`/`~css`/`~xpath`/`~sql`). Framed inputs (CSV, NDJSON, etc.) feed one row object per record into `FROM ~jq(...)`; pass `-s`/`--slurp` to collect rows into a single array first. Cannot combine with `--jsonpath`, `--xpath`, `--css`, `--stream`, `--raw-input`, `--each`, or non-query subcommands other than `check --filter`. |
+| `--xpath` | Evaluate a W3C XPath 1.0 query over XML, HTML, or any parsed document (honoring HTML ASCII case folding, `-c`, `-r`, `--to`, `--root`, `--each`, multi-file, and stdin). Mutually exclusive with `--jsonpath`, `--sql`, and `--css`. |
+| `--xpath-ns P=URI` | Bind XML namespace prefix `P` to `URI` for `--xpath` queries (repeatable). Requires `--xpath`. |
+| `--css` | Evaluate a CSS selector query with optional `pup`-style display specifiers (`text{}`, `attr{name}`, `json{}`, `html{}`) over HTML or XML documents (e.g. `stury --css 'a.nav json{}' page.html`). Mutually exclusive with `--jsonpath`, `--sql`, and `--xpath`. |
 | `--no-file-refs` | Disable SQL quoted file URI table loads (`FROM 'file.json'`) in direct `--sql` and embedded `~sql(...)`. |
 | `--sample N` | Uniformly reservoir-sample `N` records (`N >= 1`) using Li's Algorithm L (skipping unchosen framed records without parsing) and emit winners in original input order. Pair with `--seed N` for reproducible sampling. |
 | `--seed N` | Deterministic PRNG seed for `--sample N` and `schema sample`. |
@@ -275,10 +315,10 @@ The format prefix in `NAME=[FORMAT:]PATH` is optional (e.g. `--with cfg=yaml:mer
 
 ### Cross-language composition (`~<lang>(...)`)
 
-`jq` and `--sql` share a compile-time embedding sigil `~<lang>(...)` for query languages (`~sql`, `~jq`, `~jsonpath`, `~css`; data formats like `~json` are rejected):
+`jq` and `--sql` share a compile-time embedding sigil `~<lang>(...)` for query languages (`~sql`, `~jq`, `~jsonpath`, `~css`, `~xpath`; data formats like `~json` are rejected):
 
-- **Inside `jq`**: `~sql("...")`, `~jsonpath("...")`, `~css("...")`, and `~jq("...")` run as streaming generators on `.`, with lexical `$var`/`--with` capture or an optional 2nd-arg bindings object (`~sql("SELECT o.id, u.name FROM orders o JOIN users u ON o.uid = u.id"; {orders: .orders, users: .users})`).
-- **Inside `--sql`**: `FROM ~jq('.orders[]')`, `JOIN ~jsonpath('$.users[*]', users)`, and `FROM ~css('table tr')` act as table sources; scalar `~<lang>('...' [, expr])`, `ARRAY(~<lang>(...))`, and `EXISTS(~<lang>(...))` work in expressions.
+- **Inside `jq`**: `~sql("...")`, `~jsonpath("...")`, `~css("...")`, `~xpath("...")`, and `~jq("...")` run as streaming generators on `.`, with lexical `$var`/`--with` capture or an optional 2nd-arg bindings object (`~sql("SELECT o.id, u.name FROM orders o JOIN users u ON o.uid = u.id"; {orders: .orders, users: .users})`).
+- **Inside `--sql`**: `FROM ~jq('.orders[]')`, `JOIN ~jsonpath('$.users[*]', users)`, `FROM ~css('table tr')`, and `FROM ~xpath('//item')` act as table sources; scalar `~<lang>('...' [, expr])`, `ARRAY(~<lang>(...))`, and `EXISTS(~<lang>(...))` work in expressions.
 - Demand analysis and `check --filter` propagate paths across language boundaries (visible under `--explain`). RFC 9535 `--jsonpath` remains pure with no `~` extension.
 
 ## Subcommands
@@ -385,6 +425,16 @@ Four modes:
    - `--compat backward|forward|full` sets the exit condition (`0` when the requested direction is proven `Yes`, `1` otherwise). Without `--compat`, exits `0` only when both directions hold and no keyword changed.
 4. **Schema drift against data** (`stury diff --old-schema SCHEMA DATA` or `stury diff DATA --new-schema SCHEMA`): validates `DATA` against `SCHEMA` and reports properties present in `DATA` that are not described by `SCHEMA`.
 
+### `inspect`
+
+Inspects structural and storage metadata of columnar, spreadsheet, and delimited files without decoding full row payloads, emitting structured JSON (honoring `-c`, `--indent`, `--tab`, `-S`, `--to`, directory walks, multi-file input with a `"file"` field, and stdin auto-detection):
+
+- **Parquet**: format version, `created_by`, `num_rows`, `num_row_groups`, total compressed/uncompressed byte counts, per-column schema & statistics (`path`, `physical_type`, `logical_type`, `nullable`, `repeated`, `null_count`, `encodings`, `codec`, `min`, `max`), `row_groups`, and `key_value_metadata`.
+- **Arrow IPC (`arrow`, `arrow:stream`)**: `is_file`, `num_rows`, `num_batches`, column schema tree (`name`, `type`, `nullable`, `null_count`, `children`), and `batches`.
+- **Excel (XLSX) and OpenDocument (ODS)**: `date_1904`, and `sheets` (`name`, `index`, `state`, `hidden`, `row_count`, `col_count`, `headers`, `has_formulas`, `missing_cached_formulas`).
+- **CSV / TSV / Plain DSV**: `delimiter`, `has_header`, `num_rows`, `num_columns`, and `columns` header names.
+- Returns a clear error on non-tabular/non-columnar formats.
+
 ### `schema`
 
 - `stury schema infer [FILE...]`: infers a JSON Schema (Draft 2020-12) from one or more inputs. `--ranges` records observed numeric min/max and string/array length bounds; `--infer` types CSV/TSV/XML/HTML scalars; `--to` writes the inferred schema in any supported format.
@@ -476,7 +526,7 @@ Errors return `{"id":..., "ok":false, "error":{"code":"<CODE>","message":"...","
 
 ### `completions`
 
-Generates shell completion scripts offline to stdout for `bash`, `zsh`, or `fish`, covering all subcommands, schema subverbs, flags, value domains (`--report`, `--compat`, `--dups`, `--xml-arrays`, `--yaml-schema`, `--schema-draft`), and every format registered in the engine (`--from`/`--to`, including `table` and `markdown`):
+Generates shell completion scripts offline to stdout for `bash`, `zsh`, or `fish`, covering all subcommands, schema subverbs, flags, value domains (`--report`, `--compat`, `--dups`, `--xml-arrays`, `--yaml-schema`, `--schema-draft`, `--compress`, `--decompress`, `--encoding`), and every format registered in the engine (`--from`/`--to`, including `table` and `markdown`):
 
 ```sh
 stury completions bash > ~/.local/share/bash-completion/completions/stury
@@ -505,7 +555,7 @@ stury completions fish > ~/.config/fish/completions/stury.fish
 | `0` | Success (valid input, no diff, matching plan, or truthy last output under `-e`). |
 | `1` | Falsy (`false` or `null`) last output under `-e`; schema validation failure in `check`; formatting/edit needed under `--check`; differences or failed `--compat` in `diff`; plan mismatch under `--plan-file`; unsatisfiable `schema sample` or unrepresentable `schema odin`. |
 | `2` | Usage error, invalid option or flag combination, missing/unreadable file, failed schema compilation, binary output to a terminal, or I/O write error on stdout/quarantine. |
-| `3` | jq, JSONPath, or SQL compile error. |
+| `3` | jq, JSONPath, SQL, XPath, or CSS compile error. |
 | `4` | No output produced under `-e`. |
 | `5` | Parse error, runtime filter error, edit refusal, budget exceeded, or skipped bad records under `--skip-bad`. |
 | `N` | Explicit exit code passed to `halt_error(N)`. |

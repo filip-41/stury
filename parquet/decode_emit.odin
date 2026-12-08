@@ -13,7 +13,7 @@ Buf_Span :: struct {
 	n:  u32,
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 time_unit_div :: #force_inline proc "contextless" (unit: Time_Unit) -> (div: i64, fdig: int) {
 	switch unit {
 	case .Millis: return 1_000, 3
@@ -23,7 +23,7 @@ time_unit_div :: #force_inline proc "contextless" (unit: Time_Unit) -> (div: i64
 	return 1_000_000, 6
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 effective_time_unit :: proc "contextless" (se: ^Schema_Element) -> (unit: Time_Unit, is_utc: bool) {
 	if se.logical.kind == .Time || se.logical.kind == .Timestamp {
 		return se.logical.time_unit, se.logical.is_utc
@@ -47,17 +47,17 @@ effective_decimal_precision :: proc "contextless" (se: ^Schema_Element) -> i32 {
 	return se.logical.precision if se.logical.kind == .Decimal else se.precision
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 is_date_col :: proc "contextless" (se: ^Schema_Element) -> bool {
 	return se.logical.kind == .Date || se.converted == .Date
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 is_time_col :: proc "contextless" (se: ^Schema_Element) -> bool {
 	return se.logical.kind == .Time || se.converted == .Time_Millis || se.converted == .Time_Micros
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 is_timestamp_col :: proc "contextless" (se: ^Schema_Element) -> bool {
 	return se.logical.kind == .Timestamp || se.converted == .Timestamp_Millis || se.converted == .Timestamp_Micros
 }

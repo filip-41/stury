@@ -117,9 +117,11 @@ Run :: struct {
 	topk_verified_partial: ^tape.Partial,
 	topk_verified_format:  ^tape.Format,
 	order_seq:             int,
-	// Streaming GROUP BY / aggregates
+	// Streaming GROUP BY / aggregates & window buffering
 	use_groups:              bool,
 	groups:                  Group_Table,
+	use_windows:             bool,
+	win_inputs:              [dynamic]Win_Row_Input,
 	// Buffering pipeline state (ORDER BY / DISTINCT / CTE / FROM aux / RIGHT/FULL join)
 	deferred_main:           bool,
 	main_is_framed:          bool,
@@ -169,7 +171,7 @@ stmt_is_deferred :: proc(prog: ^Program) -> bool {
 		}
 	}
 	from_streams := s.from.source == .Main || s.from.source == .Unnest || table_embed_uses_main(s.from)
-	return len(s.ctes) > 0 || !from_streams
+	return len(s.ctes) > 0 || s.has_windows || s.has_expr_subquery || !from_streams
 }
 
 // True when `prog` is a non-deferred grouped/aggregate pipeline whose aggregates are purely
@@ -377,6 +379,9 @@ expr_safe_for_offset_skip :: proc(e: ^Expr, depth := 0) -> bool {
 		}
 		return true
 	case .Call:
+		if e.over != nil {
+			return false
+		}
 		#partial switch e.func_kind {
 		case .Coalesce, .Nullif, .Ifnull, .Concat, .Concat_Ws, .Typeof:
 			for arg in e.list {
@@ -385,7 +390,7 @@ expr_safe_for_offset_skip :: proc(e: ^Expr, depth := 0) -> bool {
 			return true
 		}
 		return false
-	case .Embed, .Array_Embed, .Exists_Embed:
+	case .Embed, .Array_Embed, .Exists_Embed, .Subquery, .In_Subquery, .Exists_Subquery:
 		return false
 	}
 	return false
@@ -551,8 +556,10 @@ run_init :: proc(run: ^Run, prog: ^Program, h: ^query.Heap, aux: []Aux_Table = n
 		aux  = aux,
 	}
 	eval_ctx_init(&run.ec, prog, h, opts, aux)
+	run.ec.run = run
 	run.main_rows.allocator = alloc
 	run.out_rows.allocator = alloc
+	run.win_inputs.allocator = alloc
 
 	r_buf, rerr := make([]query.Value, max(s.table_count, 1), alloc)
 	if rerr != nil {
@@ -622,6 +629,13 @@ run_destroy :: proc(run: ^Run) {
 		delete(orow.keys, alloc)
 	}
 	delete(run.out_rows)
+	for wi in run.win_inputs {
+		for rv in wi.tuple { query.release(h, rv) }
+		delete(wi.tuple, alloc)
+		for av in wi.agg_vals { query.release(h, av) }
+		delete(wi.agg_vals, alloc)
+	}
+	delete(run.win_inputs)
 	delete(run.row_scratch, alloc)
 	delete(run.select_scratch, alloc)
 	delete(run.agg_scratch, alloc)

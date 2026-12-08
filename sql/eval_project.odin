@@ -8,12 +8,14 @@ import "stury:lib/query"
 // Shared capture helper for CTEs, subqueries, LATERAL derived tables, and table-valued `~<lang>` embeds.
 @(private)
 Row_Capture :: struct {
-	h:           ^query.Heap,
-	dst:         ^[dynamic]query.Value,
-	col_aliases: []string,
-	wrap_single: bool, // wrap every emitted value into `{col_aliases[0]: v}` even if object (for table embeds)
-	oom:         bool,
-	tainted:     bool,
+	h:            ^query.Heap,
+	dst:          ^[dynamic]query.Value,
+	col_aliases:  []string,
+	wrap_single:  bool, // wrap every emitted value into `{col_aliases[0]: v}` even if object (for table embeds)
+	strict_cols:  bool, // reject rows whose column count differs from `len(col_aliases)`
+	col_mismatch: bool,
+	oom:          bool,
+	tainted:      bool,
 }
 
 @(private)
@@ -36,6 +38,16 @@ row_capture_emit :: proc(raw: rawptr, v: query.Value) -> bool {
 			row = obj
 		} else if query.type_of(v) == .Object {
 			n := query.length_of(c.h, v)
+			if c.h.tainted {
+				query.release(c.h, v)
+				c.tainted = true
+				return false
+			}
+			if c.strict_cols && n != len(c.col_aliases) {
+				query.release(c.h, v)
+				c.col_mismatch = true
+				return false
+			}
 			obj, ost := query.make_object(c.h, max(n, len(c.col_aliases)))
 			if ost != .Ok {
 				query.release(c.h, v)
@@ -82,6 +94,10 @@ row_capture_emit :: proc(raw: rawptr, v: query.Value) -> bool {
 			query.cursor_close(&cur)
 			query.release(c.h, v)
 			row = obj
+		} else if c.strict_cols && len(c.col_aliases) != 1 {
+			query.release(c.h, v)
+			c.col_mismatch = true
+			return false
 		} else if len(c.col_aliases) == 1 {
 			obj, ost := query.make_object(c.h, 1)
 			if ost != .Ok {

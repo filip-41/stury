@@ -167,6 +167,7 @@ p_new_expr :: proc(p: ^Parser, e: Expr) -> ^Expr {
 	ptr.table_idx = -1
 	ptr.alias_ref = -1
 	ptr.agg_idx = -1
+	ptr.win_idx = -1
 	if e.kind != .Embed && e.kind != .Array_Embed && e.kind != .Exists_Embed {
 		ptr.embed_idx = -1
 	}
@@ -236,9 +237,13 @@ p_parse_optional_alias :: proc(p: ^Parser) -> (alias: string, has_alias: bool) {
 		name, ok := p_read_ident(p)
 		return name, ok
 	}
-	if p.cur.kind == .Ident && !is_clause_kw(token_raw(p.src, p.cur)) {
-		name, ok := p_read_ident(p)
-		return name, ok
+	if p.cur.kind == .Ident {
+		raw := token_raw(p.src, p.cur)
+		if !is_clause_kw(raw) && !ascii_eq_fold(raw, "FOR") && !ascii_eq_fold(raw, "PIVOT") &&
+		   !ascii_eq_fold(raw, "UNPIVOT") && !ascii_eq_fold(raw, "WINDOW") {
+			name, ok := p_read_ident(p)
+			return name, ok
+		}
 	}
 	return "", false
 }
@@ -271,10 +276,7 @@ parse_query :: proc(p: ^Parser) -> ^Select_Stmt {
 	ctes: [dynamic]Cte
 	ctes.allocator = p.alloc
 	if p_eat_kw(p, "WITH") {
-		if p_is_kw(p, "RECURSIVE") {
-			p_fail(p, .Semantic, "WITH RECURSIVE is not supported in stateless SQL", p.cur)
-			return nil
-		}
+		with_recursive := p_eat_kw(p, "RECURSIVE")
 		for p.err.kind == .None {
 			tok := p.cur
 			cname, cok := p_read_ident(p)
@@ -287,6 +289,10 @@ parse_query :: proc(p: ^Parser) -> ^Select_Stmt {
 					return nil
 				}
 			}
+			col_aliases := p_parse_optional_col_aliases(p)
+			if p.err.kind != .None {
+				return nil
+			}
 			if !p_eat_kw(p, "AS") {
 				p_fail(p, .Syntax, "expected AS after CTE name", p.cur)
 				return nil
@@ -294,14 +300,20 @@ parse_query :: proc(p: ^Parser) -> ^Select_Stmt {
 			if !p_expect(p, .LParen, "expected '(' to start CTE query") {
 				return nil
 			}
-			sub := parse_set_query(p)
+			sub := parse_query(p)
 			if p.err.kind != .None {
 				return nil
 			}
 			if !p_expect(p, .RParen, "expected ')' to close CTE query") {
 				return nil
 			}
-			if _, aerr := append(&ctes, Cte{name = cname, query = sub, offset = int(tok.lo)}); aerr != nil {
+			if _, aerr := append(&ctes, Cte{
+				name        = cname,
+				col_aliases = col_aliases,
+				allow_self  = with_recursive,
+				query       = sub,
+				offset      = int(tok.lo),
+			}); aerr != nil {
 				p_fail(p, .Memory, "out of memory", tok)
 				return nil
 			}
@@ -313,7 +325,19 @@ parse_query :: proc(p: ^Parser) -> ^Select_Stmt {
 		}
 	}
 
-	stmt := parse_set_query(p)
+	stmt: ^Select_Stmt
+	switch {
+	case p_is_kw(p, "PIVOT"):
+		stmt = parse_pivot_stmt(p)
+	case p_is_kw(p, "UNPIVOT"):
+		stmt = parse_unpivot_stmt(p)
+	case p_is_kw(p, "DESCRIBE") || p_is_kw(p, "DESC"):
+		stmt = parse_meta_stmt(p, is_summarize = false)
+	case p_is_kw(p, "SUMMARIZE"):
+		stmt = parse_meta_stmt(p, is_summarize = true)
+	case:
+		stmt = parse_set_query(p)
+	}
 	if stmt != nil && len(ctes) > 0 {
 		if len(stmt.ctes) > 0 {
 			// Isolate inner `WITH` inside a derived subquery so inner CTEs cannot collide with outer CTEs.
@@ -392,7 +416,7 @@ parse_select_items :: proc(p: ^Parser) -> []Select_Item {
 	return items[:]
 }
 
-@(private = "file")
+@(private)
 parse_order_by_and_limit :: proc(
 	p: ^Parser,
 	order_out: ^[]Order_Item,
@@ -408,40 +432,11 @@ parse_order_by_and_limit :: proc(
 			p_fail(p, .Syntax, "expected BY after ORDER", p.cur)
 			return false
 		}
-		oitems := make([dynamic]Order_Item, 0, 4, p.alloc)
-		for p.err.kind == .None {
-			otok := p.cur
-			oe := parse_expr(p)
-			if p.err.kind != .None {
-				return false
-			}
-			oi := Order_Item{expr = oe, offset = int(otok.lo)}
-			if p_eat_kw(p, "DESC") {
-				oi.desc = true
-			} else {
-				_ = p_eat_kw(p, "ASC")
-			}
-			if p_eat_kw(p, "NULLS") {
-				if p_eat_kw(p, "FIRST") {
-					oi.nulls_first = true
-				} else if p_eat_kw(p, "LAST") {
-					oi.nulls_first = false
-				} else {
-					p_fail(p, .Syntax, "expected FIRST or LAST after NULLS", p.cur)
-					return false
-				}
-			}
-			if _, err := append(&oitems, oi); err != nil {
-				p_fail(p, .Memory, "out of memory", otok)
-				return false
-			}
-			if p.cur.kind == .Comma {
-				p_advance(p)
-				continue
-			}
-			break
+		oitems, ook := parse_order_by_list(p)
+		if !ook {
+			return false
 		}
-		order_out^ = oitems[:]
+		order_out^ = oitems
 	}
 
 	// Optional LIMIT / OFFSET (either order)
@@ -710,6 +705,13 @@ parse_select_core :: proc(p: ^Parser) -> ^Select_Stmt {
 		}
 	}
 
+	if p_eat_kw(p, "WINDOW") {
+		stmt.named_windows = parse_named_windows(p)
+		if p.err.kind != .None {
+			return nil
+		}
+	}
+
 	return stmt
 }
 
@@ -759,14 +761,23 @@ default_col_name :: proc(item: Select_Item, idx: int, alloc: runtime.Allocator) 
 		}
 		if e.kind == .Call {
 			#partial switch e.func_kind {
-			case .Count:      return "count", nil
-			case .Sum:        return "sum", nil
-			case .Avg:        return "avg", nil
-			case .Min:        return "min", nil
-			case .Max:        return "max", nil
-			case .Array_Agg:  return "array_agg", nil
-			case .String_Agg: return "string_agg", nil
-			case .Median:     return "median", nil
+			case .Count:       return "count", nil
+			case .Sum:         return "sum", nil
+			case .Avg:         return "avg", nil
+			case .Min:         return "min", nil
+			case .Max:         return "max", nil
+			case .Array_Agg:   return "array_agg", nil
+			case .String_Agg:  return "string_agg", nil
+			case .Median:      return "median", nil
+			case .Row_Number:  return "row_number", nil
+			case .Rank:        return "rank", nil
+			case .Dense_Rank:  return "dense_rank", nil
+			case .Ntile:       return "ntile", nil
+			case .Lag:         return "lag", nil
+			case .Lead:        return "lead", nil
+			case .First_Value: return "first_value", nil
+			case .Last_Value:  return "last_value", nil
+			case .Nth_Value:   return "nth_value", nil
 			}
 		}
 	}

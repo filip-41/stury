@@ -442,6 +442,26 @@ make_group_entry :: proc(
 }
 
 @(private)
+destroy_agg_acc :: proc(h: ^query.Heap, acc: ^Agg_Acc) {
+	alloc := query.heap_allocator(h)
+	query.release(h, acc.ext_val)
+	query.release(h, acc.arr_val)
+	if acc.str_init {
+		strings.builder_destroy(&acc.str_buf)
+	}
+	if acc.med != nil {
+		delete(acc.med.f64s)
+		for mv in acc.med.exact {
+			query.release(h, mv)
+		}
+		delete(acc.med.exact)
+		free(acc.med, alloc)
+	}
+	value_set_destroy(&acc.distinct_set)
+	acc^ = {}
+}
+
+@(private)
 destroy_one_group_entry :: proc(h: ^query.Heap, e: ^Group_Entry) {
 	alloc := query.heap_allocator(h)
 	for k in e.keys { query.release(h, k) }
@@ -449,20 +469,7 @@ destroy_one_group_entry :: proc(h: ^query.Heap, e: ^Group_Entry) {
 	for r in e.sample_rows { query.release(h, r) }
 	delete(e.sample_rows, alloc)
 	for &acc in e.aggs {
-		query.release(h, acc.ext_val)
-		query.release(h, acc.arr_val)
-		if acc.str_init {
-			strings.builder_destroy(&acc.str_buf)
-		}
-		if acc.med != nil {
-			delete(acc.med.f64s)
-			for mv in acc.med.exact {
-				query.release(h, mv)
-			}
-			delete(acc.med.exact)
-			free(acc.med, alloc)
-		}
-		value_set_destroy(&acc.distinct_set)
+		destroy_agg_acc(h, &acc)
 	}
 	delete(e.aggs, alloc)
 	e^ = {}

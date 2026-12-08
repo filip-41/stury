@@ -520,13 +520,12 @@ r4_low13_compression_gzip_and_unsupported :: proc(t: ^testing.T) {
 	testing.expect_value(t, rbad.code, 5)
 	testing.expect(t, len(rbad.stderr) > 0, "expected stderr on corrupt gzip")
 
-	// Unsupported compression formats report "compressed input not supported".
+	// Unsupported compression formats (lzip, lzma-alone) report "compressed input not supported",
+	// while corrupt xz/bzip2/lz4 streams report "invalid <codec> input".
 	Unsupported :: struct { name: string, magic: []u8 }
 	unsup := []Unsupported{
-		{"f.json.xz",  {0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x00, 0x00}},
-		{"f.json.bz2", {'B', 'Z', 'h', '9', '1', 'A', 'Y', '&'}},
-		{"f.json.lz4", {0x04, 0x22, 0x4d, 0x18, 0x00, 0x00, 0x00, 0x00}},
-		{"f.json.zz",  {0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01}},
+		{"f.json.lz",   {'L', 'Z', 'I', 'P', 0x01, 0x0c, 0x00, 0x00}},
+		{"f.json.lzma", {0x5d, 0x00, 0x00, 0x80, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00}},
 	}
 	for u in unsup {
 		uf := write_tmp_file(t, dir, u.name, u.magic); defer delete(uf)
@@ -537,6 +536,21 @@ r4_low13_compression_gzip_and_unsupported :: proc(t: ^testing.T) {
 		ru2 := invoke({"."}, u.magic); defer run_out_destroy(&ru2)
 		testing.expect_value(t, ru2.code, 5)
 		testing.expect(t, strings.contains(ru2.stderr, "compressed input not supported"), ru2.stderr)
+	}
+	corrupt := []Unsupported{
+		{"f.json.xz",  {0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x00, 0x00}},
+		{"f.json.bz2", {'B', 'Z', 'h', '9', '1', 'A', 'Y', '&'}},
+		{"f.json.lz4", {0x04, 0x22, 0x4d, 0x18, 0x00, 0x00, 0x00, 0x00}},
+	}
+	for u in corrupt {
+		uf := write_tmp_file(t, dir, u.name, u.magic); defer delete(uf)
+		ru1 := invoke({".", uf}); defer run_out_destroy(&ru1)
+		testing.expect_value(t, ru1.code, 5)
+		testing.expect(t, strings.contains(ru1.stderr, "invalid"), ru1.stderr)
+
+		ru2 := invoke({"."}, u.magic); defer run_out_destroy(&ru2)
+		testing.expect_value(t, ru2.code, 5)
+		testing.expect(t, strings.contains(ru2.stderr, "invalid"), ru2.stderr)
 	}
 
 	// Raw CBOR without compression suffix is NOT falsely rejected as compressed.

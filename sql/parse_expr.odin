@@ -6,6 +6,27 @@ import "stury:lib/query"
 // Precedence-climbing expression parser: OR, AND, NOT, IS, comparisons/IN/BETWEEN/LIKE,
 // concat, additive, multiplicative, unary, postfix ::CAST, and primary atoms.
 
+@(private = "file")
+starts_subquery :: proc(p: ^Parser) -> bool {
+	if p_is_kw(p, "SELECT") || p_is_kw(p, "WITH") {
+		return true
+	}
+	if !(p_is_kw(p, "PIVOT") || p_is_kw(p, "UNPIVOT") || p_is_kw(p, "DESCRIBE") || p_is_kw(p, "SUMMARIZE")) {
+		return false
+	}
+	pk := p_peek(p)
+	#partial switch pk.kind {
+	case .Quoted_Ident, .LParen, .Tilde:
+		return true
+	case .Ident:
+		raw := token_raw(p.src, pk)
+		return !(ascii_eq_fold(raw, "AND") || ascii_eq_fold(raw, "OR") || ascii_eq_fold(raw, "IS") ||
+			ascii_eq_fold(raw, "IN") || ascii_eq_fold(raw, "NOT") || ascii_eq_fold(raw, "BETWEEN") ||
+			ascii_eq_fold(raw, "LIKE") || ascii_eq_fold(raw, "ILIKE"))
+	}
+	return false
+}
+
 @(private)
 parse_expr :: proc(p: ^Parser) -> ^Expr {
 	if !p_enter(p) {
@@ -127,6 +148,16 @@ parse_comparison :: proc(p: ^Parser) -> ^Expr {
 		if !p_expect(p, .LParen, "expected '(' after IN") {
 			return nil
 		}
+		if starts_subquery(p) {
+			sub := parse_query(p)
+			if p.err.kind != .None {
+				return nil
+			}
+			if !p_expect(p, .RParen, "expected ')' to close IN subquery") {
+				return nil
+			}
+			return p_new_expr(p, {kind = .In_Subquery, offset = int(op_tok.lo), a = lhs, subquery = sub, negated = neg})
+		}
 		list := make([dynamic]^Expr, 0, 4, p.alloc)
 		if p.cur.kind != .RParen {
 			for p.err.kind == .None {
@@ -228,7 +259,7 @@ parse_comparison :: proc(p: ^Parser) -> ^Expr {
 	return lhs
 }
 
-@(private = "file")
+@(private)
 parse_concat :: proc(p: ^Parser) -> ^Expr {
 	lhs := parse_additive(p)
 	added := 0
@@ -404,6 +435,16 @@ parse_primary :: proc(p: ^Parser) -> ^Expr {
 	}
 	if tok.kind == .LParen {
 		p_advance(p)
+		if starts_subquery(p) {
+			sub := parse_query(p)
+			if p.err.kind != .None {
+				return nil
+			}
+			if !p_expect(p, .RParen, "expected ')' after scalar subquery") {
+				return nil
+			}
+			return p_new_expr(p, {kind = .Subquery, offset = int(tok.lo), subquery = sub})
+		}
 		inner := parse_expr(p)
 		if p.err.kind != .None {
 			return nil
@@ -480,19 +521,29 @@ parse_primary :: proc(p: ^Parser) -> ^Expr {
 			is_arr := ascii_eq_fold(raw, "ARRAY")
 			p_advance(p) // ARRAY / EXISTS
 			p_advance(p) // '('
-			if p.cur.kind != .Tilde {
-				p_fail(p, .Syntax, "ARRAY(...) / EXISTS(...) expects an embedded ~<lang>(...) call", p.cur)
-				return nil
+			if p.cur.kind == .Tilde {
+				em := parse_expr_embed(p, .Stream, .Array_Embed if is_arr else .Exists_Embed)
+				if p.err.kind != .None {
+					return nil
+				}
+				if !p_expect(p, .RParen, "expected ')' after embedded call") {
+					return nil
+				}
+				em.offset = int(tok.lo)
+				return em
 			}
-			em := parse_expr_embed(p, .Stream, .Array_Embed if is_arr else .Exists_Embed)
-			if p.err.kind != .None {
-				return nil
+			if !is_arr && (starts_subquery(p) || p_is_kw(p, "DESCRIBE") || p_is_kw(p, "SUMMARIZE")) {
+				sub := parse_query(p)
+				if p.err.kind != .None {
+					return nil
+				}
+				if !p_expect(p, .RParen, "expected ')' after EXISTS subquery") {
+					return nil
+				}
+				return p_new_expr(p, {kind = .Exists_Subquery, offset = int(tok.lo), subquery = sub})
 			}
-			if !p_expect(p, .RParen, "expected ')' after embedded call") {
-				return nil
-			}
-			em.offset = int(tok.lo)
-			return em
+			p_fail(p, .Syntax, "ARRAY(...) expects ~<lang>(...); EXISTS(...) expects a subquery or ~<lang>(...)", p.cur)
+			return nil
 		}
 		if p_peek(p).kind == .LParen {
 			return parse_call(p)

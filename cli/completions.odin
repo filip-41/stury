@@ -15,6 +15,7 @@ Comp_Scope :: enum u8 {
 	Fmt,
 	Edit,
 	Diff,
+	Inspect,
 	Schema_Diff,
 	Infer,
 	Sample,
@@ -27,21 +28,23 @@ Comp_Scope :: enum u8 {
 Comp_Scopes :: bit_set[Comp_Scope]
 
 @(private = "file")
-SC_ALL :: Comp_Scopes{.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer, .Sample, .Odin}
+SC_ALL :: Comp_Scopes{.Root, .Check, .Fmt, .Edit, .Diff, .Inspect, .Schema_Diff, .Infer, .Sample, .Odin}
 @(private = "file")
-SC_WALK :: Comp_Scopes{.Root, .Check, .Fmt, .Edit, .Infer}
+SC_WALK :: Comp_Scopes{.Root, .Check, .Fmt, .Edit, .Inspect, .Infer}
 @(private = "file")
-SC_DSV_IN :: Comp_Scopes{.Root, .Check, .Fmt, .Edit, .Infer}
+SC_DSV_IN :: Comp_Scopes{.Root, .Check, .Fmt, .Edit, .Inspect, .Infer}
 @(private = "file")
 SC_DSV_OUT :: Comp_Scopes{.Root, .Fmt, .Sample}
 @(private = "file")
 SC_YAML_IN :: Comp_Scopes{.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer, .Sample, .Odin}
 @(private = "file")
-SC_LAYOUT :: Comp_Scopes{.Root, .Fmt, .Edit, .Infer, .Sample}
+SC_LAYOUT :: Comp_Scopes{.Root, .Fmt, .Edit, .Inspect, .Infer, .Sample}
 @(private = "file")
-SC_BUDGET :: Comp_Scopes{.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer, .Sample, .Odin}
+SC_BUDGET :: Comp_Scopes{.Root, .Check, .Fmt, .Edit, .Diff, .Inspect, .Schema_Diff, .Infer, .Sample, .Odin}
 @(private = "file")
 SC_SCHEMA_OPTS :: Comp_Scopes{.Root, .Check, .Fmt, .Diff, .Schema_Diff, .Sample, .Odin}
+@(private = "file")
+SC_COMPRESS_OUT :: Comp_Scopes{.Root, .Fmt, .Edit, .Diff, .Inspect, .Schema_Diff, .Infer, .Sample, .Odin}
 
 @(private)
 Comp_Val :: enum u8 {
@@ -57,6 +60,9 @@ Comp_Val :: enum u8 {
 	Yaml_Schema,
 	Dups,
 	Schema_Draft,
+	Compress,
+	Decompress,
+	Encoding,
 	Pair_Any,  // arity 2: NAME VALUE
 	Pair_File, // arity 2: NAME FILE
 }
@@ -84,6 +90,7 @@ COMP_SUBCOMMANDS := [?]Comp_Cmd{
 	{"fmt",         "Format or convert structured data files"},
 	{"edit",        "Edit structured data files in place or via patch"},
 	{"diff",        "Compare structured documents or schemas"},
+	{"inspect",     "Inspect metadata and schema of Parquet, Arrow, XLSX, ODS, or CSV/TSV files"},
 	{"schema",      "Infer, sample, generate, check, or diff schemas"},
 	{"config",      "Print or validate the active project configuration"},
 	{"serve",       "Run persistent NDJSON server over a Unix domain socket"},
@@ -105,7 +112,7 @@ COMP_SCHEMA_VERBS := [?]Comp_Cmd{
 COMP_FLAGS := [?]Comp_Flag{
 	// Formats & framing
 	{"from",            "",  "Input format", .Format_In, SC_ALL, false},
-	{"to",              "",  "Output format", .Format_Out, {.Root, .Fmt, .Edit, .Infer, .Sample}, false},
+	{"to",              "",  "Output format", .Format_Out, {.Root, .Fmt, .Edit, .Inspect, .Infer, .Sample}, false},
 	{"seq",             "",  "Use RFC 7464 JSON text sequences", .None, {.Root, .Check, .Fmt, .Edit, .Diff}, false},
 	{"dups",            "",  "Duplicate object key policy", .Dups, SC_BUDGET + {.Serve}, false},
 	// Query & input modes
@@ -123,6 +130,9 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"jsonargs",        "",  "Remaining arguments as JSON array", .None, {.Root, .Edit}, false},
 	{"jsonpath",        "",  "Evaluate filter as RFC 9535 JSONPath", .None, {.Root, .Check}, false},
 	{"sql",             "",  "Evaluate filter as stateless SQL", .None, {.Root, .Check}, false},
+	{"xpath",           "",  "Evaluate filter as W3C XPath 1.0", .None, {.Root}, false},
+	{"xpath-ns",        "",  "Bind XML namespace prefix=uri for --xpath", .Any, {.Root}, true},
+	{"css",             "",  "Evaluate filter as CSS selector with optional display function", .None, {.Root}, false},
 	{"exit-status",     "e", "Set exit status based on last output", .None, {.Root, .Edit}, false},
 	{"stream",          "",  "Parse input in streaming mode", .None, {.Root}, false},
 	{"stream-errors",   "",  "Parse input in streaming mode with error events", .None, {.Root}, false},
@@ -138,15 +148,22 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"compact-output",  "c", "Compact output", .None, SC_LAYOUT, false},
 	{"indent",          "",  "Spaces per indentation level (-1..7)", .Any, SC_LAYOUT, false},
 	{"tab",             "",  "Use tabs for indentation", .None, SC_LAYOUT, false},
-	{"sort-keys",       "S", "Sort object keys on output", .None, {.Root, .Fmt, .Edit, .Infer, .Sample}, false},
-	{"ascii-output",    "a", "Escape non-ASCII characters in output", .None, {.Root, .Fmt, .Edit, .Infer, .Sample}, false},
+	{"sort-keys",       "S", "Sort object keys on output", .None, {.Root, .Fmt, .Edit, .Inspect, .Infer, .Sample}, false},
+	{"ascii-output",    "a", "Escape non-ASCII characters in output", .None, {.Root, .Fmt, .Edit, .Inspect, .Infer, .Sample}, false},
 	{"color-output",    "C", "Colorize output", .None, {.Root}, false},
 	{"monochrome-output", "M", "Disable colored output", .None, {.Root}, false},
 	{"raw-output",      "r", "Output raw strings without JSON quotes", .None, {.Root}, false},
 	{"join-output",     "j", "Raw output without trailing newline", .None, {.Root}, false},
 	{"raw-output0",     "",  "Raw output terminated by NUL byte", .None, {.Root}, false},
-	{"unbuffered",      "",  "Flush output after each value", .None, {.Root}, false},
+	{"unbuffered",      "",  "Flush output after each value", .None, {.Root, .Inspect}, false},
 	{"binary",          "b", "No-op compatibility flag", .None, {.Root}, false},
+	// Compression & character encoding
+	{"compress",        "",  "Compress output stream (none, auto, gz, zst, lz4)", .Compress, SC_COMPRESS_OUT, false},
+	{"compress-level",  "",  "Output compression level (1..9)", .Any, SC_COMPRESS_OUT, false},
+	{"decompress",      "",  "Input decompression mode (auto, none, gz, zst, zlib, lz4, bz2, xz)", .Decompress, SC_ALL, false},
+	{"zstd-dict",       "",  "Zstandard dictionary file for compress/decompress", .File, SC_ALL, false},
+	{"encoding",        "",  "Input character encoding (auto, utf-8, utf-16le/be, utf-32le/be, latin1, windows-1252)", .Encoding, SC_ALL, false},
+	{"encoding-lossy",  "",  "Replace invalid byte sequences with U+FFFD during transcoding", .None, SC_ALL, false},
 	// Project config
 	{"config",          "",  "Load explicit project configuration file", .File, SC_ALL + {.Config, .Serve}, false},
 	{"no-config",       "",  "Disable project configuration discovery", .None, SC_ALL + {.Config, .Serve}, false},
@@ -158,6 +175,9 @@ COMP_FLAGS := [?]Comp_Flag{
 	// Format-specific options
 	{"non-finite",      "",  "Tolerate NaN and Infinity in JSON/JSONC input", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false},
 	{"xml-arrays",      "",  "XML repeated-element array policy", .Xml_Arrays, {.Root, .Check, .Fmt, .Diff}, false},
+	{"root",            "",  "Wrap XML output in synthetic <NAME> root element", .Any, {.Root, .Fmt, .Edit, .Sample}, false},
+	{"xinclude",        "",  "Expand W3C XInclude 1.0 directives in XML input", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false},
+	{"xinclude-base",   "",  "Sandbox root directory for --xinclude resolution", .Dir, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false},
 	{"unread-entities", "",  "Tolerate unknown XML entities", .None, {.Root, .Check, .Fmt, .Edit}, false},
 	{"yaml-schema",     "",  "YAML tag resolution dialect", .Yaml_Schema, SC_YAML_IN, false},
 	{"merge-keys",      "",  "Resolve YAML 1.1 merge keys", .None, SC_YAML_IN, false},
@@ -316,6 +336,9 @@ Comp_Domains :: struct {
 	yaml_schemas: string,
 	dups:         string,
 	drafts:       string,
+	compress:     string,
+	decompress:   string,
+	encodings:    string,
 	shells:       string,
 }
 
@@ -335,6 +358,9 @@ run_completions :: proc(o: ^Options, stdout_w, stderr_w: io.Writer, alloc: runti
 		yaml_schemas = strings.join(YAML_SCHEMA_CHOICES[:], " ", alloc),
 		dups         = strings.join(DUPS_CHOICES[:], " ", alloc),
 		drafts       = strings.join(SCHEMA_DRAFT_CHOICES[:], " ", alloc),
+		compress     = strings.join(COMPRESS_CHOICES[:], " ", alloc),
+		decompress   = strings.join(DECOMPRESS_CHOICES[:], " ", alloc),
+		encodings    = strings.join(ENCODING_CHOICES[:], " ", alloc),
 		shells       = strings.join(SHELL_CHOICES[:], " ", alloc),
 	}
 	defer {
@@ -346,6 +372,9 @@ run_completions :: proc(o: ^Options, stdout_w, stderr_w: io.Writer, alloc: runti
 		delete(dom.yaml_schemas, alloc)
 		delete(dom.dups, alloc)
 		delete(dom.drafts, alloc)
+		delete(dom.compress, alloc)
+		delete(dom.decompress, alloc)
+		delete(dom.encodings, alloc)
 		delete(dom.shells, alloc)
 	}
 

@@ -9,7 +9,7 @@ import "core:testing"
 import "stury:cli"
 import "stury:testkit"
 
-@(private = "file")
+@(private)
 pipe_stdin_lock: sync.Mutex
 
 @(private = "file")

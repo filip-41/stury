@@ -47,10 +47,26 @@ COMP_SUFFIXES := [?]Comp_Suffix {
 	{"br", .Brotli}, {"lzma", .Lzma}, {"lz", .Lzip},
 }
 
-// Detects the compression container of `data` from magic bytes using `core:compress.which` plus RFC 8878 Zstd framing.
+// Detects the compression container of `data` from magic bytes using `core:compress.which` plus RFC 8878 Zstd framing
+// (including lookahead past Zstd/LZ4 skippable frames `0x184D2A50..0x184D2A5F`).
 detect_compression :: proc "contextless" (data: []u8) -> Compression_Kind {
-	if len(data) >= 4 && data[0] == 0x28 && data[1] == 0xB5 && data[2] == 0x2F && data[3] == 0xFD {
+	view := data
+	// Skip up to 64 leading skippable frames (0x184D2A50..0x184D2A5F LE: 50..5F 2A 4D 18).
+	for _ in 0 ..< 64 {
+		if len(view) < 8 || view[1] != 0x2A || view[2] != 0x4D || view[3] != 0x18 || view[0] < 0x50 || view[0] > 0x5F {
+			break
+		}
+		skip_len := u64(view[4]) | (u64(view[5]) << 8) | (u64(view[6]) << 16) | (u64(view[7]) << 24)
+		if skip_len > u64(len(view) - 8) {
+			break
+		}
+		view = view[8 + int(skip_len):]
+	}
+	if len(view) >= 4 && view[0] == 0x28 && view[1] == 0xB5 && view[2] == 0x2F && view[3] == 0xFD {
 		return .Zstd
+	}
+	if len(view) >= 4 && view[0] == 0x04 && view[1] == 0x22 && view[2] == 0x4D && view[3] == 0x18 {
+		return .Lz4
 	}
 	switch compress.which(data) {
 	case .Gzip:       return .Gzip

@@ -14,19 +14,32 @@ MAX_BLOCK_SIZE :: 128 * 1024 // RFC 8878 §3.1.1.2.3
 // FSE entry arrays are inline at fixed offsets from `st` so the hot sequence loop needs only one base register.
 @(private)
 Frame_State :: struct {
-	huf:         Huf_Table,
-	ll_entries:  [512]FSE_Entry,
-	of_entries:  [256]FSE_Entry,
-	ml_entries:  [512]FSE_Entry,
-	ll_log:      i8, // -1 = not ready; 0..=9 = active accuracy log
-	of_log:      i8, // -1 = not ready; 0..=8 = active accuracy log
-	ml_log:      i8, // -1 = not ready; 0..=9 = active accuracy log
-	rep:         [3]u32,
-	lit_scratch: [dynamic]u8,
+	huf:          Huf_Table,
+	ll_entries:   [512]FSE_Entry,
+	of_entries:   [256]FSE_Entry,
+	ml_entries:   [512]FSE_Entry,
+	ll_log:       i8, // -1 = not ready; 0..=9 = active accuracy log
+	of_log:       i8, // -1 = not ready; 0..=8 = active accuracy log
+	ml_log:       i8, // -1 = not ready; 0..=9 = active accuracy log
+	rep:          [3]u32,
+	dict_content: []u8,
+	lit_scratch:  [dynamic]u8,
 }
 
 @(private)
-frame_state_reset :: proc "contextless" (st: ^Frame_State) {
+frame_state_reset :: proc "contextless" (st: ^Frame_State, dict: ^Dictionary = nil) {
+	st.dict_content = dict.content if dict != nil else nil
+	if dict != nil && dict.has_tables {
+		st.huf = dict.huf
+		st.ll_entries = dict.ll_entries
+		st.of_entries = dict.of_entries
+		st.ml_entries = dict.ml_entries
+		st.ll_log = dict.ll_log
+		st.of_log = dict.of_log
+		st.ml_log = dict.ml_log
+		st.rep = dict.rep
+		return
+	}
 	st.huf.ready = false
 	st.ll_log = -1
 	st.of_log = -1
@@ -261,6 +274,44 @@ copy_match_slow :: #force_no_inline proc "contextless" (dst, src: [^]u8, off, n:
 	}
 }
 
+// Cold helper for dictionary matches and matches straddling the dictionary/frame boundary (RFC 8878 §3.1.1.5).
+@(private = "file")
+copy_from_dict :: #force_no_inline proc "contextless" (
+	dst_base: [^]u8,
+	frame_start: int,
+	dst_pos: int,
+	offset: u64,
+	ml_i: int,
+	window_size: u64,
+	dict_content: []u8,
+) -> bool #no_bounds_check {
+	if len(dict_content) == 0 {
+		return false
+	}
+	frame_written := u64(dst_pos - frame_start)
+	// RFC 8878 §3.1.1.5: dictionary stays accessible (even for offsets > window_size) while frame_written <= window_size.
+	if frame_written > window_size {
+		return false
+	}
+	dict_back := offset - frame_written
+	if dict_back == 0 || dict_back > u64(len(dict_content)) {
+		return false
+	}
+	dict_idx := len(dict_content) - int(dict_back)
+	from_dict := min(ml_i, int(dict_back))
+	intrinsics.mem_copy_non_overlapping(dst_base[dst_pos:], raw_data(dict_content)[dict_idx:], from_dict)
+	if from_dict < ml_i {
+		rem := ml_i - from_dict
+		// Guard against `int(offset)` wrap on 32-bit targets: when `offset >= rem`, the remainder cannot overlap.
+		if offset >= u64(rem) {
+			intrinsics.mem_copy_non_overlapping(dst_base[dst_pos + from_dict:], dst_base[frame_start:], rem)
+		} else {
+			copy_match_slow(dst_base[dst_pos + from_dict:], dst_base[frame_start:], int(offset), rem)
+		}
+	}
+	return true
+}
+
 // Decodes one Compressed_Block and appends its output into `out`, enforcing both `max_block_out` and `max_total_out`.
 @(private)
 decode_compressed_block :: #force_no_inline proc(
@@ -488,12 +539,20 @@ decode_compressed_block :: #force_no_inline proc(
 		}
 
 		// Validate match offset against written frame bytes and window_size, then copy match.
+		// `offset - 1 >= frame_written` catches both `offset == 0` (wraps to max(u64)) and `offset > frame_written` in one branch.
 		frame_written := u64(dst_pos - frame_start)
-		if offset == 0 || offset > frame_written || offset > window_size {
+		ml_i := int(ml)
+		if offset - 1 >= frame_written {
+			if offset == 0 || !copy_from_dict(dst_base, frame_start, dst_pos, offset, ml_i, window_size, st.dict_content) {
+				return .Malformed_Sequences
+			}
+			dst_pos += ml_i
+			continue
+		}
+		if offset > window_size {
 			return .Malformed_Sequences
 		}
 		off_i := int(offset)
-		ml_i := int(ml)
 		dst := dst_base[dst_pos:]
 		src := dst_base[dst_pos - off_i:]
 

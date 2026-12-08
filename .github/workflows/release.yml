@@ -47,18 +47,30 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          # Ubuntu 22.04 sets the Linux binaries' glibc floor at 2.35.
+          # Ubuntu 22.04 sets the Linux glibc binaries' floor at 2.35.
           - os: ubuntu-22.04
             name: linux-amd64
+            musl: false
           - os: ubuntu-22.04-arm
             name: linux-arm64
+            musl: false
+          # Fully static musl binaries (zero dynamic libc dependency, Alpine/distroless/scratch compatible).
+          - os: ubuntu-22.04
+            name: linux-amd64-musl
+            musl: true
+          - os: ubuntu-22.04-arm
+            name: linux-arm64-musl
+            musl: true
           - os: macos-15
             name: darwin-arm64
+            musl: false
           - os: macos-15
             name: darwin-amd64
             target_flags: -target:darwin_amd64
+            musl: false
           - os: windows-2025
             name: windows-amd64
+            musl: false
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     defaults:
@@ -70,9 +82,15 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/setup-odin
+      - name: Install musl toolchain
+        if: matrix.musl
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools
       - name: Build
         env:
           TARGET_FLAGS: ${{ matrix.target_flags }}
+          IS_MUSL: ${{ matrix.musl }}
         run: |
           set -euo pipefail
           ver="${VERSION#v}"
@@ -81,6 +99,11 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then
             odin build cli -collection:stury=. -o:speed -strict-style -warnings-as-errors -resource:cli/stury.rc -extra-linker-flags:/STACK:8388608 -define:STURY_VERSION="$ver" -out:build/stury.exe
             odin build capi -build-mode:shared -collection:stury=. -o:speed -strict-style -warnings-as-errors -define:STURY_VERSION="$ver" -out:build/capi/stury.dll
+          elif [ "$IS_MUSL" = "true" ]; then
+            mkdir -p build/musl-obj
+            odin build cli -build-mode:obj -collection:stury=. -o:speed $TARGET_FLAGS -strict-style -warnings-as-errors -define:STURY_VERSION="$ver" -out:build/musl-obj/stury.o
+            musl-gcc -static -Wl,--as-needed -Wl,--gc-sections -s build/musl-obj/*.o -o build/stury -lm -lpthread
+            odin build capi -build-mode:static -no-entry-point -collection:stury=. -o:speed $TARGET_FLAGS -strict-style -warnings-as-errors -define:STURY_VERSION="$ver" -out:build/capi/libstury.a
           else
             make build-cli STURY_VERSION="$ver" TARGET_FLAGS="$TARGET_FLAGS"
             if [ "$RUNNER_OS" = macOS ]; then
@@ -92,7 +115,70 @@ jobs:
               ln -sf "libstury.so.${maj}" build/capi/libstury.so
             fi
           fi
+      - name: Sign and notarize macOS binaries
+        if: runner.os == 'macOS'
+        env:
+          APPLE_DEVELOPER_ID_CERT: ${{ secrets.APPLE_DEVELOPER_ID_CERT }}
+          APPLE_DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+          APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APPLE_DEVELOPER_ID_CERT:-}" ]; then
+            echo "APPLE_DEVELOPER_ID_CERT not set; skipping macOS codesign and notarization"
+            exit 0
+          fi
+          for var in APPLE_DEVELOPER_ID_CERT_PASSWORD APPLE_NOTARY_APPLE_ID APPLE_NOTARY_PASSWORD APPLE_NOTARY_TEAM_ID; do
+            if [ -z "${!var:-}" ]; then
+              echo "::error::Missing required macOS signing/notarization secret: $var"
+              exit 1
+            fi
+          done
+
+          ver="${VERSION#v}"
+          maj="${ver%%.*}"
+          dylib="build/capi/libstury.${maj}.dylib"
+
+          sign_dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/stury-sign.XXXXXX")
+          keychain="$sign_dir/signing.keychain-db"
+          keychain_pass=$(openssl rand -base64 32)
+          cleanup_sign() {
+            security delete-keychain "$keychain" >/dev/null 2>&1 || true
+            rm -rf "$sign_dir"
+          }
+          trap cleanup_sign EXIT
+
+          printf '%s' "$APPLE_DEVELOPER_ID_CERT" | base64 --decode > "$sign_dir/cert.p12"
+          security create-keychain -p "$keychain_pass" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_pass" "$keychain"
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          security import "$sign_dir/cert.p12" -k "$keychain" -P "$APPLE_DEVELOPER_ID_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_pass" "$keychain"
+
+          identity=$(security find-identity -v -p codesigning "$keychain" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1)
+          [ -n "$identity" ] || { echo "::error::No 'Developer ID Application' identity found in imported certificate"; exit 1; }
+
+          codesign --force --options runtime --timestamp --sign "$identity" --keychain "$keychain" build/stury "$dylib"
+          codesign --verify --strict --verbose=2 build/stury "$dylib"
+
+          # Bare Mach-O binaries cannot be stapled directly by `xcrun stapler`; notarizing the archive
+          # registers both binaries' CDHashes with Apple's online Gatekeeper ticket service.
+          notary_zip="$sign_dir/stury-${ver}-${{ matrix.name }}-notary.zip"
+          mkdir -p "$sign_dir/payload"
+          cp build/stury "$dylib" "$sign_dir/payload/"
+          ditto -c -k --keepParent "$sign_dir/payload" "$notary_zip"
+
+          xcrun notarytool submit "$notary_zip" \
+            --apple-id "$APPLE_NOTARY_APPLE_ID" \
+            --password "$APPLE_NOTARY_PASSWORD" \
+            --team-id "$APPLE_NOTARY_TEAM_ID" \
+            --wait
+          codesign --verify --strict --verbose=2 build/stury "$dylib"
       - name: Smoke the release binary
+        env:
+          IS_MUSL: ${{ matrix.musl }}
         run: |
           set -euo pipefail
           ver="${VERSION#v}"
@@ -104,7 +190,17 @@ jobs:
               "./build/stury$EXE" "$@"
             fi
           }
-          if [ "${{ matrix.name }}" = "darwin-amd64" ]; then
+          if [ "$IS_MUSL" = "true" ]; then
+            ldd_out=$(ldd ./build/stury 2>&1 || true)
+            printf '%s\n' "$ldd_out" | grep -qiE 'not a dynamic executable|statically linked' || {
+              echo "expected static musl binary, got ldd output: $ldd_out" >&2
+              exit 1
+            }
+            if command -v readelf >/dev/null 2>&1; then
+              ! readelf -l ./build/stury | grep -q 'INTERP'
+            fi
+            ar t build/capi/libstury.a | grep -q '\.o'
+          elif [ "${{ matrix.name }}" = "darwin-amd64" ]; then
             file build/stury | grep x86_64 > /dev/null
             file "build/capi/libstury.${maj}.dylib" | grep x86_64 > /dev/null
           else
@@ -165,6 +261,8 @@ jobs:
           printf '{"a":1}\n' | run_bin check --from json --schema "$tmp_dir/schema.json"
           ! printf '{"a":"bad"}\n' | run_bin check --from json --schema "$tmp_dir/schema.json" 2>/dev/null
       - name: Package
+        env:
+          IS_MUSL: ${{ matrix.musl }}
         run: |
           set -euo pipefail
           ver="${VERSION#v}"
@@ -179,6 +277,8 @@ jobs:
             if [ -f build/capi/stury.lib ]; then
               cp build/capi/stury.lib "$d/capi/"
             fi
+          elif [ "$IS_MUSL" = "true" ]; then
+            cp build/capi/libstury.a "$d/capi/"
           elif [ "$RUNNER_OS" = macOS ]; then
             cp -P "build/capi/libstury.${maj}.dylib" build/capi/libstury.dylib "$d/capi/"
           else
@@ -252,12 +352,44 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Build Linux packages (.deb, .rpm, .apk) with nFPM
+        run: |
+          set -euo pipefail
+          ver="${VERSION#v}"
+          nfpm_ver="2.41.3"
+          nfpm_tar="nfpm_${nfpm_ver}_Linux_x86_64.tar.gz"
+          nfpm_dir=$(mktemp -d)
+          trap 'rm -rf "$nfpm_dir"' EXIT
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${nfpm_ver}/${nfpm_tar}" -o "${nfpm_dir}/${nfpm_tar}"
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${nfpm_ver}/checksums.txt" -o "${nfpm_dir}/checksums.txt"
+          (cd "$nfpm_dir" && grep " ${nfpm_tar}\$" checksums.txt | sha256sum -c -)
+          tar -xzf "${nfpm_dir}/${nfpm_tar}" -C "$nfpm_dir" nfpm
+          nfpm="${nfpm_dir}/nfpm"
+          chmod +x "$nfpm"
+
+          python3 tools/packages.py nfpm dist build/nfpm
+          "$nfpm" package --config build/nfpm/nfpm-deb-amd64.yaml --packager deb --target "dist/stury_${ver}_amd64.deb"
+          "$nfpm" package --config build/nfpm/nfpm-deb-arm64.yaml --packager deb --target "dist/stury_${ver}_arm64.deb"
+          "$nfpm" package --config build/nfpm/nfpm-rpm-amd64.yaml --packager rpm --target "dist/stury-${ver}-1.x86_64.rpm"
+          "$nfpm" package --config build/nfpm/nfpm-rpm-arm64.yaml --packager rpm --target "dist/stury-${ver}-1.aarch64.rpm"
+          "$nfpm" package --config build/nfpm/nfpm-apk-amd64.yaml --packager apk --target "dist/stury-${ver}-r0.x86_64.apk"
+          "$nfpm" package --config build/nfpm/nfpm-apk-arm64.yaml --packager apk --target "dist/stury-${ver}-r0.aarch64.apk"
+
+          (
+            cd dist
+            for pkg in stury_*.deb stury-*.rpm stury-*.apk; do
+              sha256sum "$pkg" > "${pkg}.sha256"
+            done
+          )
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             dist/stury-*.tar.gz
             dist/stury-*.zip
+            dist/stury_*.deb
+            dist/stury-*.rpm
+            dist/stury-*.apk
       - name: Notes from the CHANGELOG
         run: |
           # The section under `## <version>`, up to the next `## ` heading; a tag without one is refused.

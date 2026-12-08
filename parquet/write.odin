@@ -7,9 +7,10 @@ import "core:slice"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
-// Apache Parquet writer from any flat `tape.Document`.
-// Supports UNCOMPRESSED, GZIP, and LZ4_RAW compression, configurable row groups, optional RLE_DICTIONARY encoding
-// for string/binary columns, parallel multi-RowGroup encoding, and per-row-group `Statistics`.
+// Apache Parquet writer from any flat or nested `tape.Document` (Struct / 3-level List / Map).
+// Supports UNCOMPRESSED, GZIP, and LZ4_RAW compression, configurable row groups, RLE_DICTIONARY
+// (strings, binary, ints, floats), DELTA_BINARY_PACKED (ints), parallel multi-RowGroup encoding,
+// explicit schemas, and per-row-group `Statistics`.
 
 Write_Options :: ops_write.Options
 Write_Error :: ops_write.Error
@@ -17,11 +18,13 @@ Write_Error :: ops_write.Error
 Encode_Options :: struct {
 	row_group_rows: int,               // rows per RowGroup (0 = default 65,536)
 	codec:          Compression_Codec, // .Uncompressed, .Gzip, or .Lz4_Raw
-	use_dictionary: bool,              // enable RLE_DICTIONARY for BYTE_ARRAY columns when cardinality is modest
+	use_dictionary: bool,              // enable RLE_DICTIONARY for string/binary/int/float leaves when cardinality wins
+	use_delta:      bool,              // enable DELTA_BINARY_PACKED for INT32/INT64 leaves when beneficial
+	schema:         []Schema_Element,  // optional explicit Parquet schema (nil = infer from document; dictates column order over `opts.sort_keys`)
 	runner:         ^tape.Runner,      // optional thread pool for parallel multi-RowGroup encoding
 }
 
-@(private = "file")
+@(private)
 DEFAULT_ROW_GROUP_ROWS :: 65_536
 
 @(require_results)
@@ -37,6 +40,9 @@ write :: proc(
 	}
 	if enc.codec != .Uncompressed && enc.codec != .Gzip && enc.codec != .Lz4_Raw {
 		return nil, {}, tape.Bad_Option{"codec"}
+	}
+	if enc.row_group_rows < 0 {
+		return nil, {}, tape.Bad_Option{"row_group_rows"}
 	}
 	out: ops_write.Out
 	if serr := ops_write.out_start(&out, allocator, {}, 4096); serr != nil {
@@ -67,6 +73,9 @@ write_to :: proc(
 	}
 	if enc.codec != .Uncompressed && enc.codec != .Gzip && enc.codec != .Lz4_Raw {
 		return {}, tape.Bad_Option{"codec"}
+	}
+	if enc.row_group_rows < 0 {
+		return {}, tape.Bad_Option{"row_group_rows"}
 	}
 	out: ops_write.Out
 	if serr := ops_write.out_start(&out, allocator, sink, 0); serr != nil {
@@ -106,7 +115,7 @@ is_uniform_tab_rg :: proc "contextless" (
 	return true
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 write_parquet_footer :: proc(
 	out: ^ops_write.Out,
 	tw: ^Thrift_Writer,
@@ -240,7 +249,24 @@ write_doc_to_out :: proc(
 	text_scratch := make([dynamic]u8, 0, 256, a) or_return
 	defer delete(text_scratch)
 
-	inferred := infer_parquet_columns(doc, rows[:], tab_tbl, tab_keys, &text_scratch, a) or_return
+	// Explicit Parquet schema (flat or nested Struct/List/Map).
+	if len(enc.schema) > 0 {
+		tree := validate_write_schema(enc.schema, a) or_return
+		defer destroy_schema_tree(&tree)
+		return write_nested_doc_to_out(out, doc, rows[:], enc.schema, &tree, enc, &text_scratch, a)
+	}
+
+	inferred, has_nested := infer_parquet_columns(doc, rows[:], tab_tbl, tab_keys, &text_scratch, a) or_return
+	if has_nested {
+		nested_schema := infer_nested_parquet_schema(doc, rows[:], opts.sort_keys, &text_scratch, a) or_return
+		defer {
+			for se in nested_schema { delete(se.name, a) }
+			delete(nested_schema, a)
+		}
+		tree := validate_write_schema(nested_schema, a) or_return
+		defer destroy_schema_tree(&tree)
+		return write_nested_doc_to_out(out, doc, rows[:], nested_schema, &tree, enc, &text_scratch, a)
+	}
 	defer {
 		for c in inferred { delete(c.name, a) }
 		delete(inferred, a)
@@ -409,6 +435,7 @@ write_doc_to_out :: proc(
 				path_names[ci:ci + 1],
 				enc.codec,
 				enc.use_dictionary,
+				enc.use_delta,
 				uniform_tab,
 				tci,
 				tab_stride,

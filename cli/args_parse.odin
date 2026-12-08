@@ -1,5 +1,6 @@
 package cli
 
+import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:strconv"
@@ -7,6 +8,7 @@ import "core:strings"
 import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/schema/schema"
+import "stury:stury"
 
 @(private)
 choice_idx :: proc(val: string, choices: []string) -> (int, bool) {
@@ -47,6 +49,7 @@ opt_arity :: proc(flag: string, cmd := Command.Run, schema_verb := Schema_Verb.N
 	     "--schema", "--schema-ref", "--schema-draft", "--max-errors", "--report", "--baseline", "--update-baseline", "--package", "--redact",
 	     "--filter", "--seed", "--count", "--sample", "--old-schema", "--new-schema", "--compat", "--key", "--with",
 	     "--delimiter", "--comment", "--out-delimiter", "--out-comment", "--xml-arrays", "--yaml-schema", "--sheet",
+	     "--root", "--xpath-ns", "--xinclude-base", "--compress", "--compress-level", "--decompress", "--zstd-dict", "--encoding",
 	     "--socket", "--max-cache", "--max-request-bytes", "--idle-timeout", "--conn-timeout", "--max-conns":
 		return 1
 	case "--arg", "--argjson", "--rawfile", "--slurpfile":
@@ -73,6 +76,7 @@ comp_scope_of :: proc "contextless" (cmd: Command, sv: Schema_Verb) -> Comp_Scop
 	case .Fmt:         return .Fmt
 	case .Edit:        return .Edit
 	case .Diff:        return .Diff
+	case .Inspect:     return .Inspect
 	case .Config:      return .Config
 	case .Serve:       return .Serve
 	case .Completions: return .Root
@@ -141,7 +145,7 @@ suggest_format :: proc "contextless" (val: string, include_renderers: bool) -> s
 }
 
 @(private = "file", rodata)
-SUBCMD_NAMES := [?]string{"check", "validate", "fmt", "edit", "diff", "schema", "config", "serve", "completions", "help"}
+SUBCMD_NAMES := [?]string{"check", "validate", "fmt", "edit", "diff", "inspect", "schema", "config", "serve", "completions", "help"}
 
 @(private = "file", rodata)
 SCHEMA_VERB_NAMES := [?]string{"infer", "sample", "odin", "check", "diff"}
@@ -174,6 +178,7 @@ parse_help_args :: proc(o: ^Options, args: []string, help_idx: int) -> string {
 	case "fmt":               o.command = .Fmt
 	case "edit":              o.command = .Edit
 	case "diff":              o.command = .Diff
+	case "inspect":           o.command = .Inspect
 	case "schema":            o.command = .Schema
 	case "config":            o.command = .Config
 	case "serve":             o.command = .Serve
@@ -235,6 +240,7 @@ detect_subcommand :: proc(args: []string) -> (cmd: Command, idx: int, is_help: b
 		case "edit":              return .Edit, i, false
 		case "schema":            return .Schema, i, false
 		case "diff":              return .Diff, i, false
+		case "inspect":           return .Inspect, i, false
 		case "completions":       return .Completions, i, false
 		case "config":            return .Config, i, false
 		case "serve":             return .Serve, i, false
@@ -267,6 +273,7 @@ parse_args :: proc(args: []string, allocator := context.allocator) -> (o: Option
 		diff_keys_raw = make([dynamic]string, allocator),
 		diff_keys     = make([dynamic]engine.Diff_Key_Rule, allocator),
 		redact_paths  = make([dynamic]string, allocator),
+		xpath_ns      = make([dynamic]stury.Xpath_Ns_Binding, allocator),
 		allocator     = allocator,
 	}
 	sub_cmd, sub_idx, is_help_cmd := detect_subcommand(args)
@@ -336,6 +343,14 @@ parse_args :: proc(args: []string, allocator := context.allocator) -> (o: Option
 }
 
 @(private = "file")
+invalid_choice_err :: proc(prefix, val, expected: string, choices: []string, a: runtime.Allocator) -> string {
+	if cand := engine.did_you_mean(val, choices); cand != "" {
+		return fmt.aprintf("%s %q (expected %s); did you mean %q?", prefix, val, expected, cand, allocator = a)
+	}
+	return fmt.aprintf("%s %q (expected %s)", prefix, val, expected, allocator = a)
+}
+
+@(private = "file")
 apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_Mode) -> string {
 	a := o.allocator
 	if flag == "--help" {
@@ -370,6 +385,71 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		o.baseline_root = val
 	case "jsonpath":            o.jsonpath = true
 	case "sql":                 o.sql = true
+	case "xpath":               o.xpath = true
+	case "css":                 o.css = true
+	case "xpath-ns":
+		eq := strings.index_byte(val, '=')
+		if eq <= 0 || eq + 1 >= len(val) {
+			return fmt.aprintf("invalid --xpath-ns %q (expected PREFIX=URI)", val, allocator = a)
+		}
+		prefix, uri := val[:eq], val[eq + 1:]
+		if !engine.xml_is_valid_name(prefix) {
+			return fmt.aprintf("invalid --xpath-ns prefix %q (must be a valid XML NCName)", prefix, allocator = a)
+		}
+		append(&o.xpath_ns, stury.Xpath_Ns_Binding{prefix = prefix, uri = uri})
+	case "root":
+		if val == "" { return strings.clone("--root takes an XML element name", a) }
+		o.xml_root = val
+		o.cli_set += {.Xml_Root}
+	case "xinclude":            o.xinclude = true; o.cli_set += {.Xinclude}
+	case "xinclude-base":
+		if val == "" { return strings.clone("--xinclude-base takes a directory path", a) }
+		o.xinclude_base = val
+		o.cli_set += {.Xinclude_Base}
+	case "compress":
+		switch {
+		case strings.equal_fold(val, "none"):                       o.compress = .None
+		case strings.equal_fold(val, "auto"):                       o.compress = .Auto
+		case strings.equal_fold(val, "gz") || strings.equal_fold(val, "gzip"): o.compress = .Gzip
+		case strings.equal_fold(val, "zst") || strings.equal_fold(val, "zstd"): o.compress = .Zstd
+		case strings.equal_fold(val, "lz4"):                        o.compress = .Lz4
+		case:
+			return invalid_choice_err("invalid --compress", val, "none, auto, gz, zst, or lz4", COMPRESS_CHOICES[:], a)
+		}
+		o.cli_set += {.Compress}
+	case "compress-level":
+		n, ok := strconv.parse_int(val, 10)
+		if !ok || n < 1 || n > 9 {
+			return strings.clone("--compress-level takes an integer in 1..9", a)
+		}
+		o.compress_level, o.compress_level_set = n, true
+		o.cli_set += {.Compress_Level}
+	case "decompress":
+		switch {
+		case strings.equal_fold(val, "auto"):                                    o.decompress = .Auto
+		case strings.equal_fold(val, "none"):                                    o.decompress = .None
+		case strings.equal_fold(val, "gz") || strings.equal_fold(val, "gzip"):   o.decompress = .Gzip
+		case strings.equal_fold(val, "zst") || strings.equal_fold(val, "zstd"):  o.decompress = .Zstd
+		case strings.equal_fold(val, "zlib"):                                    o.decompress = .Zlib
+		case strings.equal_fold(val, "lz4"):                                     o.decompress = .Lz4
+		case strings.equal_fold(val, "bz2") || strings.equal_fold(val, "bzip2"): o.decompress = .Bzip2
+		case strings.equal_fold(val, "xz"):                                      o.decompress = .Xz
+		case:
+			return invalid_choice_err("invalid --decompress", val, "auto, none, gz, zst, zlib, lz4, bz2, or xz", DECOMPRESS_CHOICES[:], a)
+		}
+		o.cli_set += {.Decompress}
+	case "zstd-dict":
+		if val == "" { return strings.clone("--zstd-dict takes a file path", a) }
+		o.zstd_dict_path = val
+		o.cli_set += {.Zstd_Dict}
+	case "encoding":
+		enc, ok := engine.parse_encoding(val)
+		if !ok {
+			return invalid_choice_err("unknown --encoding", val, "auto, utf-8, utf-16, utf-16le, utf-16be, utf-32, utf-32le, utf-32be, latin1, or windows-1252", ENCODING_CHOICES[:], a)
+		}
+		o.encoding, o.encoding_set = enc, true
+		o.cli_set += {.Encoding}
+	case "encoding-lossy":      o.encoding_lossy = true; o.cli_set += {.Encoding_Lossy}
 	case "compact-output":      o.compact = true; o.cli_set += {.Compact}
 	case "tab":                 o.compact, o.tab, o.indent, o.indent_set = false, true, -1, true; o.cli_set += {.Tab}
 	case "raw-output":          o.raw = true

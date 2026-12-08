@@ -64,7 +64,7 @@ check_stdout_write :: proc(ok: bool, w: io.Writer, stderr_w: io.Writer, wrote_fl
 
 @(private = "file")
 should_init_verb_pool :: proc(opts: ^Options, alloc: runtime.Allocator) -> (use_pool: bool, size_hint: i64) {
-	if opts.threads == 1 || opts.check_filter != nil || opts.command == .Completions || opts.command == .Config || opts.command == .Serve {
+	if opts.threads == 1 || opts.check_filter != nil || opts.command == .Completions || opts.command == .Config || opts.command == .Serve || opts.command == .Inspect {
 		return false, 0
 	}
 	if opts.command == .Schema && (opts.schema_verb == .Sample || opts.schema_verb == .Odin) {
@@ -179,12 +179,25 @@ run_with_options :: proc(
 			return EXIT_USAGE
 		}
 	}
+	if opts.command == .Inspect && len(opts.files) == 0 && opts.files_from == "" && stdin_kind == .Tty && stdout_is_tty {
+		_ = write_help(stderr_w, .Inspect, false)
+		return EXIT_USAGE
+	}
 	if opts.has_to {
 		if te, ok := engine.entry_of_spec(opts.to_spec); ok && te.binary && stdout_is_tty && !opts.in_place && !opts.check && !opts.diff_preview && opts.command != .Check {
 			label := "CBOR" if te.family == .Cbor else "MessagePack" if te.family == .Msgpack else "Arrow" if te.family == .Arrow else "Parquet" if te.family == .Parquet else "XLSX" if te.id == .Xlsx else "ODS" if te.id == .Ods else te.name
 			fmt.wprintf(stderr_w, "stury: binary %s output will not be written to a terminal; redirect stdout or pipe to another program\n", label)
 			return EXIT_USAGE
 		}
+	}
+	out_comp := compress_mode_to_kind(opts.compress)
+	compress_stdout := out_comp != .None && !opts.in_place && !opts.check && !opts.diff_preview && opts.command != .Check && opts.command != .Config && opts.command != .Serve && opts.command != .Completions
+	if compress_stdout && stdout_is_tty {
+		fmt.wprintf(stderr_w, "stury: compressed %s output will not be written to a terminal; redirect stdout or pipe to another program\n", engine.compression_name(out_comp))
+		return EXIT_USAGE
+	}
+	if compress_stdout && opts.color_mode == .Auto {
+		opts.color_mode = .Never
 	}
 	if opts.color_mode == .Auto && stdout_is_tty && !opts.raw {
 		if nc, ok := os.lookup_env("NO_COLOR", alloc); ok {
@@ -202,6 +215,24 @@ run_with_options :: proc(
 	eff := opts^
 	eff.project_config = &cfg if cfg.loaded else nil
 	eff.stderr_is_tty = stderr_is_tty
+	zdict: ^engine.Zstd_Dict
+	if eff.zstd_dict_path != "" {
+		raw_dict, dok := read_path_or_stdin(eff.zstd_dict_path, false, stderr_w, alloc)
+		if !dok {
+			return EXIT_USAGE
+		}
+		parsed_dict, derr := engine.zstd_dict_parse(raw_dict, alloc)
+		delete(raw_dict, alloc)
+		if derr != .None || parsed_dict == nil {
+			fmt.wprintf(stderr_w, "stury: error: Could not parse zstd dictionary %s\n", eff.zstd_dict_path)
+			return EXIT_USAGE
+		}
+		zdict = parsed_dict
+		eff.zstd_dict = zdict
+	}
+	defer if zdict != nil && !fast_exit {
+		engine.zstd_dict_destroy(zdict)
+	}
 	if can_walk_command(eff.command, eff.schema_verb) && !eff.follow && eff.check_filter == nil {
 		if !resolve_input_files(&eff, &wr, stdin_override, stderr_w, alloc) {
 			return EXIT_USAGE
@@ -230,31 +261,58 @@ run_with_options :: proc(
 	}
 	runner := &pool.runner if pool_ready else nil
 
+	comp_cw: engine.Compress_Writer
+	eff_stdout_w := stdout_w
+	if compress_stdout {
+		if cerr := engine.compress_writer_init(&comp_cw, stdout_w, out_comp, compress_opts_of(&eff, out_comp), alloc); cerr != .None {
+			fmt.wprintf(stderr_w, "stury: error: Could not initialize %s compressor\n", engine.compression_name(out_comp))
+			return EXIT_RUNTIME
+		}
+		eff_stdout_w = engine.compress_writer_io(&comp_cw)
+	}
+	defer if compress_stdout && !fast_exit {
+		engine.compress_writer_destroy(&comp_cw)
+	}
+
+	code := EXIT_USAGE
 	switch eff.command {
 	case .Check:
-		return run_check(&eff, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
+		code = run_check(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, rctx)
 	case .Fmt:
-		return run_fmt(&eff, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
+		code = run_fmt(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, rctx)
 	case .Edit:
-		return run_edit(&eff, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
+		code = run_edit(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, rctx)
 	case .Diff:
-		return run_diff(&eff, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
+		code = run_diff(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, rctx)
+	case .Inspect:
+		code = run_inspect(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, rctx)
 	case .Schema:
-		return run_schema(&eff, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
+		code = run_schema(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, rctx)
 	case .Completions:
-		return run_completions(&eff, stdout_w, stderr_w, alloc, rctx)
+		code = run_completions(&eff, eff_stdout_w, stderr_w, alloc, rctx)
 	case .Config:
-		return run_config(&eff, stdout_w, stderr_w, alloc, rctx)
+		code = run_config(&eff, eff_stdout_w, stderr_w, alloc, rctx)
 	case .Serve:
-		return run_serve(&eff, stdout_w, stderr_w, alloc)
+		code = run_serve(&eff, eff_stdout_w, stderr_w, alloc)
 	case .Run:
-		code := run_query(&eff, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
-		if eff.walked_dir && !eff.each && !eff.jsonpath && !eff.sql && (code == EXIT_RUNTIME || code == EXIT_USAGE) && stderr_w.procedure != nil {
+		code = run_query(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, rctx)
+		if eff.walked_dir && !eff.each && !eff.jsonpath && !eff.sql && !eff.xpath && !eff.css && (code == EXIT_RUNTIME || code == EXIT_USAGE) && stderr_w.procedure != nil {
 			fmt.wprintln(stderr_w, "stury: hint: --each runs each file on its own")
 		}
-		return code
 	}
-	return EXIT_USAGE
+	if compress_stdout {
+		if code == EXIT_OK || code == EXIT_FALSY || (eff.exit_status && code == EXIT_NO_OUTPUT) {
+			if cerr := engine.compress_writer_close(&comp_cw); cerr != .None {
+				if comp_cw.io_err != nil {
+					return report_stdout_error(stderr_w, comp_cw.io_err)
+				}
+				fmt.wprintf(stderr_w, "stury: error: Could not finish %s stream\n", engine.compression_name(out_comp))
+				return EXIT_RUNTIME
+			}
+			if wrote_ptr != nil { wrote_ptr^ = true }
+		}
+	}
+	return code
 }
 
 run_cli :: proc(
@@ -335,9 +393,10 @@ run_process :: proc() -> int {
 	need_stdin_kind := !opts.show_help && !opts.show_version && !opts.show_build_config && opts.command != .Completions && opts.command != .Config && opts.command != .Serve &&
 		((opts.command == .Run && opts.filter == nil && !opts.from_file) ||
 		 (is_check_cmd && opts.check_filter == nil && len(opts.files) == 0 && opts.files_from == "") ||
-		 (opts.command == .Fmt && (opts.check || opts.diff_preview) && len(opts.files) == 0 && opts.files_from == ""))
+		 (opts.command == .Fmt && (opts.check || opts.diff_preview) && len(opts.files) == 0 && opts.files_from == "") ||
+		 (opts.command == .Inspect && len(opts.files) == 0 && opts.files_from == ""))
 	need_stdout_tty := !opts.show_help && !opts.show_version && !opts.show_build_config && opts.command != .Completions && opts.command != .Config && opts.command != .Serve &&
-		(need_stdin_kind || opts.has_to || (opts.color_mode == .Auto && !opts.raw))
+		(need_stdin_kind || opts.has_to || opts.compress != .None || (opts.color_mode == .Auto && !opts.raw))
 	stdout_tty := os.is_tty(os.stdout) if need_stdout_tty else false
 	need_stderr_tty := opts.command == .Run && !opts.show_help && !opts.show_version && !opts.show_build_config && !opts.jsonpath && !opts.raw && !opts.exit_status
 	stderr_tty := os.is_tty(os.stderr) if need_stderr_tty else false

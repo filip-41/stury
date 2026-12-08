@@ -5,7 +5,7 @@ import "stury:lib/core/tape"
 
 // Office Open XML (`.xlsx`) worksheet XML parser (`<worksheet><sheetData><row><c>...`).
 
-@(private = "file")
+@(private)
 Xlsx_Cell_Type :: enum u8 {
 	Number,     // "" or "n"
 	Shared,     // "s"
@@ -16,7 +16,7 @@ Xlsx_Cell_Type :: enum u8 {
 	Bool,       // "b"
 }
 
-@(private = "file")
+@(private)
 xlsx_parse_cell_type :: #force_inline proc "contextless" (t: string) -> (kind: Xlsx_Cell_Type, ok: bool) {
 	switch t {
 	case "", "n":      return .Number, true

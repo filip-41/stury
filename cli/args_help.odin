@@ -21,13 +21,16 @@ flag_value_hint :: proc "contextless" (f: Comp_Flag) -> string {
 	case .Yaml_Schema:  return "<schema>"
 	case .Dups:         return "<policy>"
 	case .Schema_Draft: return "<draft>"
+	case .Compress:     return "<codec>"
+	case .Decompress:   return "<codec>"
+	case .Encoding:     return "<enc>"
 	case .Pair_Any:     return "<k> <v>"
 	case .Pair_File:    return "<k> <file>"
 	case .Any:
 		switch f.long {
 		case "indent", "threads", "max-errors", "count", "seed", "sample",
 		     "max-depth", "max-memory", "max-steps", "max-nodes", "expansion-limit",
-		     "max-cache", "max-request-bytes", "max-conns":
+		     "max-cache", "max-request-bytes", "max-conns", "compress-level":
 			return "<N>"
 		case "idle-timeout", "conn-timeout":
 			return "<ms>"
@@ -40,6 +43,8 @@ flag_value_hint :: proc "contextless" (f: Comp_Flag) -> string {
 		case "redact":     return "</ptr>"
 		case "key":        return "<[path=]k>"
 		case "package":    return "<name>"
+		case "root":       return "<name>"
+		case "xpath-ns":   return "<p=uri>"
 		}
 		return "<val>"
 	}
@@ -135,6 +140,9 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 		if !write_scope_flags(w, .Diff) { return false }
 		_, err := io.write_string(w, HELP_DIFF_FOOT)
 		return err == .None
+	case .Inspect:
+		if _, err := io.write_string(w, HELP_INSPECT_HEAD); err != .None { return false }
+		return write_scope_flags(w, .Inspect)
 	case .Completions:
 		_, err := io.write_string(w, HELP_COMPLETIONS)
 		return err == .None
@@ -190,6 +198,8 @@ HELP_MAIN_HEAD :: "stury - JSON, JSONC, JSON5, TOML, XML, CSV/TSV, CBOR, YAML, H
 `Usage:  stury [options] <jq filter> [file...]
         stury --sql [options] <sql> [file...]
         stury --jsonpath [options] <jsonpath> [file...]
+        stury --xpath [options] <xpath> [file...]
+        stury --css [options] <selector> [file...]
         stury <subcommand> [options] ...
         stury help [subcommand [schema_verb]]
 `
@@ -226,6 +236,11 @@ HELP_DIFF_HEAD :: `Usage: stury diff [options] <old> <new>
 
 @(private = "file")
 HELP_DIFF_FOOT :: "Note: --schema/--old-schema/--new-schema accept JSON Schema, SQL DDL (.sql/.ddl), XSD (.xsd), and DTD (.dtd).\n"
+
+@(private = "file")
+HELP_INSPECT_HEAD :: `Usage: stury inspect [options] [file...]
+Inspect schema and metadata of Parquet, Arrow IPC, XLSX, ODS, and CSV/TSV/DSV files without decoding full payloads.
+`
 
 @(private = "file")
 HELP_SCHEMA_INFER_HEAD :: "Usage: stury schema infer [options] [file...]\n"

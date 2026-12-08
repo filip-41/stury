@@ -459,6 +459,26 @@ process_joined_tuple :: proc(run: ^Run, s: ^Select_Stmt, tuple: []query.Value, n
 		return group_table_feed(run, s, &run.groups, tuple)
 	}
 
+	if run.use_windows {
+		h := run.h
+		alloc := query.heap_allocator(h)
+		tcopy, terr := make([]query.Value, len(tuple), alloc)
+		if terr != nil {
+			run.err_msg = "memory budget exceeded"
+			return .Exceeded
+		}
+		for rv, ti in tuple {
+			tcopy[ti] = query.retain(rv)
+		}
+		if _, aerr := append(&run.win_inputs, Win_Row_Input{tuple = tcopy}); aerr != nil {
+			for rv in tcopy { query.release(h, rv) }
+			delete(tcopy, alloc)
+			run.err_msg = "memory budget exceeded"
+			return .Exceeded
+		}
+		return .Done
+	}
+
 	if run.stream_limit {
 		if run.parallel_limit_mode {
 			if run.parallel_limit_cap > 0 && run.parallel_worker_emitted >= run.parallel_limit_cap {

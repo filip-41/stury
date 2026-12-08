@@ -493,7 +493,7 @@ aggregates_scalar_date_json_functions_and_params :: proc(t: ^testing.T) {
 guardrails_and_self_embedded_sql :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// 1. Read-only DDL/DML and unsupported OVER() window function guardrails.
+	// 1. Read-only DDL/DML and invalid OVER() window function guardrails.
 	bad_queries := [?]string{
 		`CREATE TABLE t (id INT)`,
 		`INSERT INTO t VALUES (1)`,
@@ -501,7 +501,7 @@ guardrails_and_self_embedded_sql :: proc(t: ^testing.T) {
 		`DELETE FROM t`,
 		`DROP TABLE t`,
 		`ALTER TABLE t ADD c INT`,
-		`SELECT id, COUNT(*) OVER () FROM input`,
+		`SELECT id, ABS(id) OVER () FROM input`,
 	}
 	for q in bad_queries {
 		p, cerr := sql.compile(q)

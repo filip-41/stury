@@ -412,3 +412,8 @@ is_name :: proc "contextless" (s: string) -> bool {
 	q, fault, colon := name_end_colon(p, end)
 	return fault == .None && q == end && !colon
 }
+
+// Public validator for XML element names used by `--root NAME` and XML writers.
+is_valid_name :: proc "contextless" (s: string) -> bool {
+	return is_name(s) && s != TEXT_KEY
+}

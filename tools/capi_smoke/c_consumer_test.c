@@ -1242,6 +1242,290 @@ static void test_multithreaded_shared_handles(void) {
     stury_doc_free(doc);
 }
 
+typedef struct rw_buf {
+    char data[2048];
+    size_t len;
+} rw_buf_t;
+
+static bool rw_buf_append(void *ctx, const uint8_t *bytes, size_t len) {
+    rw_buf_t *b = (rw_buf_t *)ctx;
+    if (b->len + len >= sizeof(b->data)) {
+        return false;
+    }
+    if (len > 0) {
+        memcpy(b->data + b->len, bytes, len);
+        b->len += len;
+    }
+    b->data[b->len] = '\0';
+    return true;
+}
+
+static bool rw_on_link_end(void *ctx, stury_html_end_tag_t *et) {
+    (void)ctx;
+    stury_html_end_tag_before(et, "!", 1, false);
+    return true;
+}
+
+static bool rw_on_link(void *ctx, stury_html_el_t *el) {
+    (void)ctx;
+    const char *href = NULL;
+    size_t href_len = 0;
+    if (stury_html_el_get_attr(el, "href", 4, &href, &href_len) &&
+        href_len == 7 && memcmp(href, "/legacy", 7) == 0) {
+        stury_html_el_set_attr(el, "href", 4, "/modern", 7);
+        stury_html_el_set_attr(el, "rel", 3, "noopener", 8);
+    }
+    stury_html_el_before(el, "[", 1, false);
+    stury_html_el_after(el, "]", 1, false);
+    stury_html_el_on_end_tag(el, rw_on_link_end, NULL);
+    return true;
+}
+
+static bool rw_on_drop(void *ctx, stury_html_el_t *el) {
+    (void)ctx;
+    stury_html_el_remove(el);
+    return true;
+}
+
+static bool rw_on_em_text(void *ctx, stury_html_text_t *tc) {
+    (void)ctx;
+    const uint8_t *raw = NULL;
+    size_t raw_len = 0;
+    stury_html_text_bytes(tc, &raw, &raw_len);
+    if (stury_html_text_is_last(tc)) {
+        stury_html_text_after(tc, "?", 1, false);
+    }
+    return true;
+}
+
+static bool rw_on_fail_at_zero(void *ctx, stury_html_el_t *el) {
+    (void)ctx;
+    (void)el;
+    return false;
+}
+
+static bool rw_on_end_count(void *ctx, stury_html_end_tag_t *et) {
+    int *cnt = (int *)ctx;
+    (void)et;
+    *cnt += 1;
+    return true;
+}
+
+static bool rw_on_void_or_removed_end(void *ctx, stury_html_el_t *el) {
+    const char *tag = NULL;
+    size_t tag_len = 0;
+    if (stury_html_el_on_end_tag(el, rw_on_end_count, ctx).code != STURY_OK) {
+        return false;
+    }
+    stury_html_el_tag_name(el, &tag, &tag_len);
+    if (tag_len == 4 && memcmp(tag, "span", 4) == 0) {
+        stury_html_el_remove(el);
+    }
+    return true;
+}
+
+static bool rw_on_attach_end_and_check_invalid(void *ctx, stury_html_el_t *el) {
+    stury_err_t e1 = stury_html_el_set_tag_name(el, "div><script>", 12);
+    stury_err_t e2 = stury_html_el_set_attr(el, "x=\"1\" onclick", 13, "1", 1);
+    if (e1.code != STURY_ERR_INVALID_ARG || e2.code != STURY_ERR_INVALID_ARG) {
+        return false;
+    }
+    return stury_html_el_on_end_tag(el, rw_on_end_count, ctx).code == STURY_OK;
+}
+
+static void test_xpath_and_html_rewriter(void) {
+    stury_arena_t *a = stury_arena_new();
+    CHECK(a != NULL);
+
+    /* 1. XPath 1.0 compile + eval over XML */
+    {
+        const char *xp_src = "//book[price > 20]/title/text()";
+        const char *xml_src = "<lib><book><title>A</title><price>10</price></book><book><title>B</title><price>30</price></book></lib>";
+        stury_xpath_t *xp = NULL;
+        rw_buf_t out;
+        stury_err_t err;
+
+        memset(&out, 0, sizeof(out));
+        err = stury_xpath_compile(a, xp_src, strlen(xp_src), &xp);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        CHECK(xp != NULL);
+
+        err = stury_xpath_eval(a, xp, u8_ptr(xml_src), strlen(xml_src), STURY_FORMAT_XML, NULL, rw_buf_append, &out);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        CHECK(strcmp(out.data, "\"B\"") == 0);
+        stury_xpath_free(xp);
+
+        /* Invalid XPath syntax yields STURY_ERR_SYNTAX */
+        err = stury_xpath_compile(a, "///[bad", 7, &xp);
+        CHECK_EQ_U64(err.code, STURY_ERR_SYNTAX);
+        CHECK(xp == NULL);
+    }
+
+    /* 2. Streaming HTML Rewriter: chunked write + end, element/text/end-tag mutations, lookahead rejection, depth bound */
+    {
+        const char *html_in = "<div><a href=\"/legacy\">Go</a><span class=\"ad\">x</span><em>hi</em></div>";
+        const char *want = "<div>[<a href=\"/modern\" rel=\"noopener\">Go!</a>]<em>hi?</em></div>";
+        stury_html_rewriter_t *rw = NULL;
+        rw_buf_t out;
+        stury_err_t err;
+        size_t i;
+        size_t n = strlen(html_in);
+
+        memset(&out, 0, sizeof(out));
+        err = stury_html_rewriter_new(a, NULL, rw_buf_append, &out, &rw);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        CHECK(rw != NULL);
+
+        /* Lookahead pseudo-class eagerly rejected with STURY_ERR_UNSUPPORTED */
+        err = stury_html_rewriter_on_element(a, rw, "div:has(a)", 10, rw_on_drop, NULL);
+        CHECK_EQ_U64(err.code, STURY_ERR_UNSUPPORTED);
+
+        err = stury_html_rewriter_on_element(a, rw, "a[href]", 7, rw_on_link, NULL);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        err = stury_html_rewriter_on_element(a, rw, "span.ad", 7, rw_on_drop, NULL);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        err = stury_html_rewriter_on_text(a, rw, "em", 2, rw_on_em_text, NULL);
+        CHECK_EQ_U64(err.code, STURY_OK);
+
+        /* Feed in 3-byte chunks */
+        for (i = 0; i < n; i += 3) {
+            size_t step = (i + 3 <= n) ? 3 : (n - i);
+            err = stury_html_rewriter_write(a, rw, u8_ptr(html_in + i), step);
+            CHECK_EQ_U64(err.code, STURY_OK);
+        }
+        err = stury_html_rewriter_end(a, rw);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        CHECK(strcmp(out.data, want) == 0);
+        stury_html_rewriter_free(rw);
+
+        /* Depth bound yields STURY_ERR_BUDGET */
+        {
+            stury_html_rewriter_opts_t opts;
+            memset(&opts, 0, sizeof(opts));
+            opts.max_depth = 2;
+            memset(&out, 0, sizeof(out));
+            err = stury_html_rewriter_new(a, &opts, rw_buf_append, &out, &rw);
+            CHECK_EQ_U64(err.code, STURY_OK);
+            err = stury_html_rewriter_write(a, rw, u8_ptr("<a><b><c></c></b></a>"), 21);
+            CHECK_EQ_U64(err.code, STURY_ERR_BUDGET);
+            stury_html_rewriter_free(rw);
+        }
+
+        /* Overflowing size_t options rejected with STURY_ERR_INVALID_ARG */
+        {
+            stury_html_rewriter_opts_t opts;
+            memset(&opts, 0, sizeof(opts));
+            opts.max_depth = (size_t)-1;
+            err = stury_html_rewriter_new(a, &opts, rw_buf_append, &out, &rw);
+            CHECK_EQ_U64(err.code, STURY_ERR_INVALID_ARG);
+            CHECK(rw == NULL);
+        }
+
+        /* Handler failing at byte offset 0 preserves err.at == 0 (not STURY_NO_BYTE) */
+        {
+            memset(&out, 0, sizeof(out));
+            err = stury_html_rewriter_new(a, NULL, rw_buf_append, &out, &rw);
+            CHECK_EQ_U64(err.code, STURY_OK);
+            err = stury_html_rewriter_on_element(a, rw, "div", 3, rw_on_fail_at_zero, NULL);
+            CHECK_EQ_U64(err.code, STURY_OK);
+            err = stury_html_rewriter_write(a, rw, u8_ptr("<div>x</div>"), 12);
+            CHECK_EQ_U64(err.code, STURY_ERR_QUERY_RUNTIME);
+            CHECK_EQ_U64(err.at, 0);
+            stury_html_rewriter_free(rw);
+        }
+
+        /* Streaming many end-tag handlers reclaims C_End_Bridge per closing tag + rejects invalid tag/attr names */
+        {
+            int end_hits = 0;
+            int k;
+            memset(&out, 0, sizeof(out));
+            err = stury_html_rewriter_new(a, NULL, rw_buf_append, &out, &rw);
+            CHECK_EQ_U64(err.code, STURY_OK);
+            err = stury_html_rewriter_on_element(a, rw, "p", 1, rw_on_attach_end_and_check_invalid, &end_hits);
+            CHECK_EQ_U64(err.code, STURY_OK);
+            err = stury_html_rewriter_on_element(a, rw, "img, br, span.rm", 16, rw_on_void_or_removed_end, &end_hits);
+            CHECK_EQ_U64(err.code, STURY_OK);
+            for (k = 0; k < 200; k++) {
+                out.len = 0;
+                err = stury_html_rewriter_write(a, rw, u8_ptr("<img src=\"x\"><br><span class=\"rm\">z</span><p>x</p>"), 50);
+                CHECK_EQ_U64(err.code, STURY_OK);
+            }
+            err = stury_html_rewriter_end(a, rw);
+            CHECK_EQ_U64(err.code, STURY_OK);
+            CHECK_EQ_U64((uint64_t)end_hits, 200);
+            stury_html_rewriter_free(rw);
+        }
+    }
+
+    stury_arena_free(a);
+}
+
+/* -------------------------------------------------------------------------
+ * 11. Zstandard dictionary, compression, and decompression
+ * ------------------------------------------------------------------------- */
+static void test_zstd_capi(void) {
+    stury_arena_t *a = stury_arena_new();
+    const char *sample = "{\"service\":\"checkout\",\"region\":\"eu-central-1\",\"status\":\"ok\",\"items\":[1,2,3,4,5]}";
+    const char *raw_dict = "{\"service\":\"checkout\",\"region\":\"eu-central-1\",\"status\":\"ok\",\"items\":[";
+    uint8_t *comp = NULL;
+    size_t comp_len = 0;
+    uint8_t *decomp = NULL;
+    size_t decomp_len = 0;
+    stury_zstd_dict_t *dict = NULL;
+    stury_err_t err;
+
+    CHECK(a != NULL);
+
+    /* 1. Plain Zstd compress + decompress round-trip */
+    err = stury_zstd_compress(a, u8_ptr(sample), strlen(sample), 3, NULL, &comp, &comp_len);
+    CHECK_EQ_U64(err.code, STURY_OK);
+    CHECK(comp != NULL && comp_len >= 4);
+    CHECK_EQ_U64(comp[0], 0x28);
+    CHECK_EQ_U64(comp[1], 0xB5);
+    CHECK_EQ_U64(comp[2], 0x2F);
+    CHECK_EQ_U64(comp[3], 0xFD);
+
+    err = stury_zstd_decompress(a, comp, comp_len, NULL, NULL, &decomp, &decomp_len);
+    CHECK_EQ_U64(err.code, STURY_OK);
+    CHECK(bytes_eq(decomp, decomp_len, sample));
+
+    /* 2. Budget limit enforcement on decompression */
+    {
+        stury_budget_t lim;
+        memset(&lim, 0, sizeof(lim));
+        lim.memory = 16;
+        err = stury_zstd_decompress(a, comp, comp_len, NULL, &lim, &decomp, &decomp_len);
+        CHECK_EQ_U64(err.code, STURY_ERR_BUDGET);
+    }
+
+    /* 3. Raw content Zstd dictionary compress + decompress round-trip */
+    err = stury_zstd_dict_new(a, u8_ptr(raw_dict), strlen(raw_dict), &dict);
+    CHECK_EQ_U64(err.code, STURY_OK);
+    CHECK(dict != NULL);
+
+    err = stury_zstd_compress(a, u8_ptr(sample), strlen(sample), 3, dict, &comp, &comp_len);
+    CHECK_EQ_U64(err.code, STURY_OK);
+    CHECK(comp != NULL && comp_len > 0);
+
+    err = stury_zstd_decompress(a, comp, comp_len, dict, NULL, &decomp, &decomp_len);
+    CHECK_EQ_U64(err.code, STURY_OK);
+    CHECK(bytes_eq(decomp, decomp_len, sample));
+
+    /* 4. Invalid level, corrupt frame, and NULL safety */
+    err = stury_zstd_compress(a, u8_ptr(sample), strlen(sample), 10, NULL, &comp, &comp_len);
+    CHECK_EQ_U64(err.code, STURY_ERR_INVALID_ARG);
+
+    err = stury_zstd_decompress(a, u8_ptr("not-zstd"), 8, NULL, NULL, &decomp, &decomp_len);
+    CHECK_EQ_U64(err.code, STURY_ERR_SYNTAX);
+
+    err = stury_zstd_dict_new(a, u8_ptr(raw_dict), strlen(raw_dict), NULL);
+    CHECK_EQ_U64(err.code, STURY_ERR_INVALID_ARG);
+
+    stury_zstd_dict_free(dict);
+    stury_zstd_dict_free(NULL);
+    stury_arena_free(a);
+}
+
 int main(void) {
     test_abi_layout();
     test_arena_and_formats();
@@ -1252,6 +1536,8 @@ int main(void) {
     test_null_and_overflow_safety();
     test_yaml_html_msgpack();
     test_multithreaded_shared_handles();
+    test_xpath_and_html_rewriter();
+    test_zstd_capi();
 
     if (g_failures > 0) {
         fprintf(stderr, "c_consumer_test: %d/%d checks FAILED\n", g_failures, g_checks);

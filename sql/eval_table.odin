@@ -70,7 +70,12 @@ collect_table_rows :: proc(
 	tbl: Table_Ref,
 	ctes: []Cte_Table,
 	out: ^[dynamic]query.Value,
+	depth := 0,
 ) -> Run_End {
+	if depth > run.ec.max_depth {
+		run.err_msg = "maximum nesting depth exceeded"
+		return .Failed
+	}
 	h := run.h
 	switch tbl.source {
 	case .Cte:
@@ -79,7 +84,9 @@ collect_table_rows :: proc(
 				if !tick_step(&run.ec) {
 					return run.ec.end
 				}
-				if _, aerr := append(out, query.retain(r)); aerr != nil {
+				rv := query.retain(r)
+				if _, aerr := append(out, rv); aerr != nil {
+					query.release(h, rv)
 					run.err_msg = "memory budget exceeded"
 					return .Exceeded
 				}
@@ -272,6 +279,30 @@ collect_table_rows :: proc(
 		}
 		return .Done
 
+	case .Pivot:
+		if tbl.pivot != nil {
+			return eval_pivot_table(run, tbl.pivot, ctes, out, depth + 1)
+		}
+		return .Done
+
+	case .Unpivot:
+		if tbl.unpivot != nil {
+			return eval_unpivot_table(run, tbl.unpivot, ctes, out, depth + 1)
+		}
+		return .Done
+
+	case .Describe:
+		if tbl.meta_src != nil {
+			return eval_meta_table(run, tbl.meta_src, is_summarize = false, ctes = ctes, out = out, depth = depth + 1)
+		}
+		return .Done
+
+	case .Summarize:
+		if tbl.meta_src != nil {
+			return eval_meta_table(run, tbl.meta_src, is_summarize = true, ctes = ctes, out = out, depth = depth + 1)
+		}
+		return .Done
+
 	case .Aux:
 		val, found := lookup_aux_value(run, tbl.name)
 		if !found {
@@ -329,7 +360,9 @@ collect_table_rows :: proc(
 				}
 			}
 		} else if !is_sql_null(target) {
-			if _, aerr := append(out, query.retain(target)); aerr != nil {
+			tv := query.retain(target)
+			if _, aerr := append(out, tv); aerr != nil {
+				query.release(h, tv)
 				run.err_msg = "memory budget exceeded"
 				return .Exceeded
 			}
@@ -362,7 +395,14 @@ exec_deferred_query :: proc(run: ^Run, emit: Emit_Proc, data: rawptr) -> Run_End
 
 	for cte, ci in s.ctes {
 		ctes[ci].rows.allocator = alloc
-		rcap := Row_Capture{h = h, dst = &ctes[ci].rows}
+		if cte.is_recursive {
+			cend := exec_recursive_cte(run, cte, ctes[:ci + 1], ci)
+			if cend != .Done {
+				return cend
+			}
+			continue
+		}
+		rcap := Row_Capture{h = h, dst = &ctes[ci].rows, col_aliases = cte.col_aliases}
 		cend := exec_materialized_stmt(run, cte.query, ctes[:ci], nil, row_capture_emit, &rcap)
 		if h.tainted || rcap.tainted {
 			return .Tainted
@@ -425,8 +465,17 @@ exec_materialized_stmt :: proc(
 		copy(combined_ctes[:len(ctes)], ctes)
 		for cte, ci in s.ctes {
 			owned_ctes[ci].rows.allocator = alloc
-			rcap := Row_Capture{h = h, dst = &owned_ctes[ci].rows}
-			cend := exec_materialized_stmt(run, cte.query, combined_ctes[:len(ctes) + ci], nil, row_capture_emit, &rcap)
+			self_idx := len(ctes) + ci
+			if cte.is_recursive {
+				cend := exec_recursive_cte(run, cte, combined_ctes[:self_idx + 1], self_idx)
+				if cend != .Done {
+					return cend
+				}
+				owned_ctes[ci].rows = combined_ctes[self_idx].rows
+				continue
+			}
+			rcap := Row_Capture{h = h, dst = &owned_ctes[ci].rows, col_aliases = cte.col_aliases}
+			cend := exec_materialized_stmt(run, cte.query, combined_ctes[:self_idx], nil, row_capture_emit, &rcap)
 			if h.tainted || rcap.tainted {
 				return .Tainted
 			}
@@ -437,10 +486,14 @@ exec_materialized_stmt :: proc(
 			if cend != .Done && cend != .Stopped {
 				return cend
 			}
-			combined_ctes[len(ctes) + ci] = owned_ctes[ci]
+			combined_ctes[self_idx] = owned_ctes[ci]
 		}
 		local_ctes = combined_ctes
 	}
+
+	prev_ctes := run.ec.ctes
+	run.ec.ctes = local_ctes
+	defer run.ec.ctes = prev_ctes
 
 	if len(s.set_branches) > 0 {
 		return exec_union_stmt(run, s, local_ctes, outer_rows, emit, data)
@@ -502,6 +555,7 @@ exec_materialized_stmt :: proc(
 	defer destroy_prepared_joins(h, pjoins)
 
 	sub_uses_groups := s.has_aggregates || len(s.group_by) > 0 || s.having != nil
+	sub_uses_windows := !sub_uses_groups && s.has_windows
 	sub := Run{
 		prog           = run.prog,
 		h              = h,
@@ -510,16 +564,22 @@ exec_materialized_stmt :: proc(
 		main_rows      = run.main_rows, // borrowed read-only view for nested `.Main` / LATERAL subqueries
 		main_is_framed = run.main_is_framed,
 		use_groups     = sub_uses_groups,
-		stream_limit   = !sub_uses_groups && !s.is_distinct && len(s.order_by) == 0 && (s.has_limit || s.has_offset),
+		use_windows    = sub_uses_windows,
+		stream_limit   = !sub_uses_groups && !sub_uses_windows && !s.is_distinct && len(s.order_by) == 0 && (s.has_limit || s.has_offset),
 	}
 	if s != run.prog.stmt {
 		sub.opts.max_outputs = 0
 	}
 	sub.ec = run.ec
+	sub.ec.run = &sub
+	sub.ec.ctes = local_ctes
 	sub.ec.outer_rows = outer_rows
 	sub.out_rows.allocator = alloc
+	sub.win_inputs.allocator = alloc
 	if lend := resolve_run_limit_offset(&sub, s); lend != .Done {
 		run.ec = sub.ec
+		run.ec.run = run
+		run.ec.ctes = prev_ctes
 		run.ec.outer_rows = prev_outer
 		if sub.err_msg != "" { run.err_msg = sub.err_msg }
 		return lend
@@ -527,6 +587,8 @@ exec_materialized_stmt :: proc(
 	configure_topk(&sub, s)
 	defer {
 		run.ec = sub.ec
+		run.ec.run = run
+		run.ec.ctes = prev_ctes
 		run.ec.outer_rows = prev_outer
 		if sub.err_msg != "" { run.err_msg = sub.err_msg }
 		group_table_destroy(&sub.groups)
@@ -537,6 +599,13 @@ exec_materialized_stmt :: proc(
 			delete(orow.keys, alloc)
 		}
 		delete(sub.out_rows)
+		for wi in sub.win_inputs {
+			for rv in wi.tuple { query.release(h, rv) }
+			delete(wi.tuple, alloc)
+			for av in wi.agg_vals { query.release(h, av) }
+			delete(wi.agg_vals, alloc)
+		}
+		delete(sub.win_inputs)
 		delete(sub.row_scratch, alloc)
 		delete(sub.select_scratch, alloc)
 		delete(sub.agg_scratch, alloc)
@@ -618,6 +687,9 @@ exec_materialized_stmt :: proc(
 
 	if sub.use_groups {
 		return finalize_groups_and_emit(&sub, s, &sub.groups, emit, data)
+	}
+	if sub.use_windows {
+		return emit_windowed_rows(&sub, s, sub.win_inputs[:], emit, data)
 	}
 	if need_buf {
 		return finalize_output_rows(&sub, s, &sub.out_rows, emit, data)
