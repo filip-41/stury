@@ -702,4 +702,9 @@ zmij_and_integer_formatting :: proc(t: ^testing.T) {
 	testing.expect(t, ok_plain && s_plain == "10000000000000000")
 	_, ok_tiny_buf := spell.format_f64_layout(1.25, buf[:3], {min_plain_point = -4, max_plain_point = 17, min_exp_digits = 1})
 	testing.expect(t, !ok_tiny_buf)
+
+	// Malformed/non-decimal text passed to `wide_double` must return 0, not fabricated ±Inf.
+	testing.expect_value(t, spell.wide_double(transmute([]u8)string("not_a_number")), 0.0)
+	testing.expect_value(t, spell.wide_double(transmute([]u8)string("-not_a_number")), 0.0)
+	testing.expect_value(t, spell.wide_double(transmute([]u8)string("0xGGGG")), 0.0)
 }

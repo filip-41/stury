@@ -17,7 +17,7 @@ xml_scan_ctrl_and_high :: #force_inline proc "contextless" (b: []u8) -> (bad_pos
 	when !kernel.NO_SIMD {
 		p := raw_data(b)
 		for i + 16 <= n {
-			if kernel.all_zero(kernel.control_or_high16(kernel.load16(p[i:]), false)) {
+			if kernel.all_zero(kernel.control_or_high(kernel.load16(p[i:]), false)) {
 				i += 16
 				continue
 			}

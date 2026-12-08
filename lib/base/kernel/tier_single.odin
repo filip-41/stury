@@ -1,11 +1,10 @@
 #+build !amd64
-// `simd` is used only inside generic `lookup`, which `-vet-unused-imports` does not trace.
+// `simd` is unused when `NO_SIMD` is true, where `lookup` indexes lanes directly.
 #+vet !unused-imports
 package kernel
 
 import "core:simd"
 
-// Single execution tier for non-x86 targets (NEON on arm64, SIMD128 on Wasm, scalar elsewhere).
 Tier :: enum u8 {
 	Base,
 }
@@ -27,9 +26,8 @@ tier :: #force_inline proc "contextless" () -> Tier {
 	return .Base
 }
 
-// Shuffles `t` by `i`, for indices below 16 (arm64 `tbl` and Wasm `i8x16.swizzle` give 0 past 15).
-// `NO_SIMD` targets (all but amd64, arm64 and Wasm simd128) index lanes directly rather than
-// expanding LLVM's scalarized swizzle.
+// Shuffles `t` by `i` (indices < 16; arm64 `tbl` and Wasm `swizzle` zero past 15).
+// Under `NO_SIMD`, direct array indexing avoids LLVM's scalarized swizzle expansion.
 @(private, require_results)
 lookup :: #force_inline proc "contextless" ($T: Tier, t, i: V) -> V {
 	when NO_SIMD {
@@ -50,9 +48,8 @@ scan :: #force_inline proc "contextless" (src: []u8, c: u8, $OP: Scan_Op) -> int
 	return scan_op(.Base, src, c, OP)
 }
 
-// Returns the index of the first byte in `src` belonging to `t`, or -1.
 @(require_results)
-index_set :: #force_inline proc "contextless" (src: []u8, t: Byte_Set) -> int {
+index_set :: proc "contextless" (src: []u8, t: Byte_Set) -> int {
 	return set_loop(.Base, src, t)
 }
 

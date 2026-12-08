@@ -86,8 +86,7 @@ text_next :: proc "contextless" (r: ^Text_Run) -> ([]u8, bool) #no_bounds_check 
 		if k == 0 {
 			return nil, false
 		}
-		spell.base64_encode_tail(&r.scratch[0], &group[0], k)
-		return r.scratch[:4], true
+		return spell.base64_encode(r.scratch[:4], group[:k]), true
 	case .Bytes:
 		if !chunk_next(r) {
 			return nil, false
@@ -123,7 +122,8 @@ decode_room :: proc "contextless" (src: []u8, t: tape.Node, _: ^tape.Format_Ext)
 	case t.kind == .Number:
 		return number_room(src, t)
 	case t.kind == .Bytes && t.role == .Key:
-		return (int(t.n) + 2) / 3 * 4
+		room, _ := spell.base64_room(int(t.n))
+		return room
 	case t.spelling & tape.SPELLING_LAX != 0:
 		return 3 * int(t.n)
 	}

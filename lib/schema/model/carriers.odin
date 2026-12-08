@@ -167,7 +167,8 @@ decode_base64 :: proc(s: string, allocator: runtime.Allocator) -> (Base64, Error
 }
 @(private)
 encode_base64 :: proc(b: []u8, allocator: runtime.Allocator) -> (s: string, err: runtime.Allocator_Error) {
-	room, _ := spell.base64_room(len(b))
+	room, ok := spell.base64_room(len(b))
+	if !ok { return "", .Out_Of_Memory }
 	if room == 0 { return "", nil }
 	dst := make([]u8, room, allocator) or_return
 	return string(spell.base64_encode(dst, b)), nil

@@ -180,7 +180,7 @@ own_decoded_bytes :: proc(decoded: string, mem_buf: []u8, allocator: runtime.All
 @(private = "file", require_results)
 decimal_span_text :: #force_inline proc(raw: string, buf: []u8, allocator: runtime.Allocator) -> (s: string, owned: bool, status: Number_Status) {
 	if valid_decimal_text(raw) { return raw, false, .Ok }
-	ns, nown, nstat := spell.normalize_decimal_text_ex(raw, buf, allocator)
+	ns, nown, nstat := spell.normalize_decimal_text(raw, buf, allocator)
 	switch nstat {
 	case .Ok:            return ns, nown, .Ok
 	case .Out_Of_Memory: return "", false, .Out_Of_Memory
@@ -201,8 +201,8 @@ decode_decimal_node :: proc(doc: ^tape.Document, t: tape.Token, buf: []u8, alloc
 		if !ok { return "", false, .Out_Of_Memory }
 		return out, own, .Ok
 	}
-	// Pass `nil` if `raw_s` aliases `buf` so `normalize_decimal_text_ex` never overwrites its own input.
-	ns, nown, nstat := spell.normalize_decimal_text_ex(raw_s, nil if tape.aliases_buf(raw_s, buf) else buf, allocator)
+	// Pass `nil` if `raw_s` aliases `buf` so `normalize_decimal_text` never overwrites its own input.
+	ns, nown, nstat := spell.normalize_decimal_text(raw_s, nil if tape.aliases_buf(raw_s, buf) else buf, allocator)
 	if raw_buf != nil { delete(raw_buf, allocator) }
 	switch nstat {
 	case .Ok:            return ns, nown, .Ok

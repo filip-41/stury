@@ -308,7 +308,7 @@ html_attr_name_ok :: proc(doc: ^tape.Document, v: tape.Node_Index, attr: string)
 
 @(private = "file")
 spell_html_escaped :: proc(s: string, quote: u8, out: ^[dynamic]u8) -> edit.Error {
-	if _, ok := kernel.utf8_valid_fast(transmute([]u8)s); !ok {
+	if !kernel.utf8_valid(transmute([]u8)s) {
 		return edit.refuse(.Unspellable_Value, "HTML text must be valid UTF-8")
 	}
 	for i := 0; i < len(s); i += 1 {
@@ -337,7 +337,7 @@ spell_scalar_text_into :: proc(txt, ename: string, enclosing_raw, enclosing_keep
 		if enclosing_keeps && strings.has_prefix(txt, "\n") { append(out, '\n') or_return }
 		return spell_html_escaped(txt, 0, out)
 	}
-	if _, ok := kernel.utf8_valid_fast(transmute([]u8)txt); !ok {
+	if !kernel.utf8_valid(transmute([]u8)txt) {
 		return edit.refuse(.Unspellable_Value, "HTML text must be valid UTF-8")
 	}
 	if enclosing_keeps && strings.has_prefix(txt, "\n") { append(out, '\n') or_return }

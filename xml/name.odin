@@ -1,7 +1,7 @@
 package xml
 
 import "base:intrinsics"
-import "stury:lib/base/spell"
+import "stury:lib/base/kernel"
 
 // XML 1.0 Fifth Edition names. A byte below 0x80 is classed by `NAME_BYTE`, and a character past it by the ranges of
 // `name_start_rune` and `name_rune`.
@@ -98,11 +98,11 @@ name_end_high :: #force_no_inline proc "contextless" (p, q, end: [^]u8) -> ([^]u
 		if NAME_BYTE[c] != .High {
 			break
 		}
-		r, kind := spell.utf8_char(q, end)
-		if kind == .Truncated {
+		r, step := kernel.utf8_step(q, end)
+		if step == .Truncated {
 			return end, .Truncated
 		}
-		if kind != .None {
+		if step != .Ok {
 			return q, .Bad_Utf8
 		}
 		cp := rune_at(q, r)
@@ -114,7 +114,7 @@ name_end_high :: #force_no_inline proc "contextless" (p, q, end: [^]u8) -> ([^]u
 	return q, .None
 }
 
-// The code point of the UTF-8 character from `q` to `r`, which `spell.utf8_char` has judged well formed.
+// The code point of the UTF-8 character from `q` to `r`, which `kernel.utf8_step` has judged well formed.
 @(private)
 rune_at :: #force_inline proc "contextless" (q, r: [^]u8) -> u32 #no_bounds_check {
 	switch uintptr(r) - uintptr(q) {

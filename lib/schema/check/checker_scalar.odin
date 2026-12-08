@@ -140,7 +140,9 @@ normalize_token_number :: proc(h: ^Checker, t: tape.Token, raw_text: string, buf
 			if len(raw_text) == 0 { return "", false, false }
 		}
 	}
-	return rules.normalize_decimal_text(raw_text, buf, h.scratch)
+	ns, nown, nst := rules.normalize_decimal_text(raw_text, buf, h.scratch)
+	if nst == .Out_Of_Memory { h.fatal = .No_Memory }
+	return ns, nown, nst == .Ok
 }
 
 @(private)
@@ -247,7 +249,8 @@ judge_scalar_core :: proc(h: ^Checker, l: ^rules.Leaf, token_kind: tape.Kind, te
 							num_text = strconv.write_float(num_buf[:], f, 'g', -1, 64, {})
 							is_int = !l.integer_spelled && rules.integral(rules.decimal_of(num_text))
 						}
-					} else if nt, nown, nok := rules.normalize_decimal_text(num_text, num_buf[:], h.scratch); !nok {
+					} else if nt, nown, nst := rules.normalize_decimal_text(num_text, num_buf[:], h.scratch); nst != .Ok {
+						if nst == .Out_Of_Memory { h.fatal = .No_Memory; return {} }
 						non_finite = true
 					} else {
 						num_text, num_owned = nt, nown
@@ -256,7 +259,8 @@ judge_scalar_core :: proc(h: ^Checker, l: ^rules.Leaf, token_kind: tape.Kind, te
 				case .Wide:
 					if len(num_text) == 0 {
 						unspellable = true
-					} else if nt, nown, nok := rules.normalize_decimal_text(num_text, num_buf[:], h.scratch); !nok {
+					} else if nt, nown, nst := rules.normalize_decimal_text(num_text, num_buf[:], h.scratch); nst != .Ok {
+						if nst == .Out_Of_Memory { h.fatal = .No_Memory; return {} }
 						unspellable = true
 					} else {
 						num_text, num_owned = nt, nown

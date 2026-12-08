@@ -257,7 +257,7 @@ dump_format_carrier :: #force_no_inline proc(
 				}
 				return string(stack_buf[:2 * len(b)]), {}, false, nil
 			}
-		} else if room, _ := spell.base64_room(len(b)); room <= len(stack_buf) {
+		} else if room, ok := spell.base64_room(len(b)); ok && room <= len(stack_buf) {
 			return string(spell.base64_encode(stack_buf[:room], b)), {}, false, nil
 		}
 		s, serr := dump_scratch_ensure(scr, plan, opts, allocator)

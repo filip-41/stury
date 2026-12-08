@@ -5,15 +5,14 @@ import "base:intrinsics"
 import "core:simd"
 import "core:simd/x86"
 
-// x86-64 execution tiers: `.V2` is the x86-64-v2 floor (SSE4.2, 16-byte registers, used by all walks),
-// `.V3` adds AVX2/BMI2/PCLMULQDQ (32-byte registers) for bulk loops. Callers wrap each bulk loop in one
-// `#force_no_inline` procedure per tier carrying `FEATURES[T]` and dispatch via `tier()`.
+// .V2 is the x86-64-v2 floor (16-byte); .V3 adds AVX2/BMI2/PCLMULQDQ (32-byte).
+// Wrap each tiered loop in a `#force_no_inline` proc carrying `FEATURES[T]` and dispatch on `tier()`.
 Tier :: enum u8 {
 	V2,
 	V3,
 }
 
-// Target features for `@(enable_target_feature)`. `-slow-unaligned-mem-32` stops LLVM from splitting 32-byte loads.
+// `-slow-unaligned-mem-32` keeps LLVM from splitting 32-byte unaligned loads.
 FEATURES :: [Tier]string {
 	.V2 = "ssse3,sse4.1,sse4.2,popcnt",
 	.V3 = "avx,avx2,bmi,bmi2,popcnt,pclmul,-slow-unaligned-mem-32",
@@ -29,12 +28,10 @@ VECTOR_BYTES :: [Tier]int {
 FORCED :: #config(TIER, -1)
 #assert(FORCED >= -1 && FORCED < len(Tier), "-define:TIER names no tier")
 
-// Atomic cache: 0 until probed, then `u8(tier) + 1` (1 = `.V2`, 2 = `.V3`).
+// 0 until probed, then `u8(tier) + 1` (1 = .V2, 2 = .V3).
 @(private = "file")
 cached_tier: u8
 
-// Returns the highest supported tier, or `Tier(TIER)` when `-define:TIER` is set.
-// Cached atomically after the first CPUID/`xgetbv(0)` probe.
 @(require_results)
 tier :: #force_inline proc "contextless" () -> Tier {
 	when FORCED >= 0 {
@@ -47,11 +44,10 @@ tier :: #force_inline proc "contextless" () -> Tier {
 	return Tier(raw - 1)
 }
 
-// Probes CPUID and `xgetbv(0)` once for `.V3` support, caches `u8(tier) + 1` in `cached_tier`, and returns it.
-@(private = "file", require_results)
+@(private = "file", cold, require_results)
 detect_tier :: #force_no_inline proc "contextless" () -> u8 {
 	// Leaf 1 ECX: PCLMUL (1), SSSE3 (9), SSE4.1 (19), SSE4.2 (20), POPCNT (23), XSAVE (26), OSXSAVE (27), AVX (28).
-	// Requiring both XSAVE and OSXSAVE before `xgetbv(0)` avoids trapping on partial hypervisors.
+	// Check both XSAVE and OSXSAVE before xgetbv(0) so partial hypervisors don't trap.
 	ECX1_V3 :: u32(1 << 1 | 1 << 9 | 1 << 19 | 1 << 20 | 1 << 23 | 1 << 26 | 1 << 27 | 1 << 28)
 	// Leaf 7 EBX: BMI1 (3), AVX2 (5), BMI2 (8).
 	EBX7_V3 :: u32(1 << 3 | 1 << 5 | 1 << 8)
@@ -73,21 +69,18 @@ detect_tier :: #force_no_inline proc "contextless" () -> u8 {
 	return raw
 }
 
-@(private = "file")
-H :: #simd[32]u8
-
-// Shuffles `t` by `i & 15`. Lanes with `i >= 0x80` zero out (`pshufb`/`vpshufb`, relied on by `ws_other`).
-// Callers must carry `FEATURES[T]` (or the x86-64-v2 floor for `.V2`).
+// Shuffles `t` by `i & 15`; lanes with `i >= 0x80` zero out (`ws_other` relies on this).
+// Callers must carry `FEATURES[T]` (or the x86-64-v2 floor for .V2).
 @(private, require_results)
 lookup :: #force_inline proc "contextless" ($T: Tier, t: V, i: #simd[VECTOR_BYTES[T]]u8) -> #simd[VECTOR_BYTES[T]]u8 {
 	when T == .V3 {
-		return transmute(H)lookup_v3(t, transmute([2]V)i)
+		return transmute(#simd[32]u8)lookup_v3(t, transmute([2]V)i)
 	} else {
 		return lookup_v2(t, i)
 	}
 }
 
-// Concrete feature-boundary shims passing 16-byte vectors so non-inlined `-o:none` calls share the same ABI.
+// 16-byte vector args keep the ABI identical across feature boundaries at `-o:none`.
 @(private = "file", require_results, enable_target_feature = FEATURES[.V2])
 lookup_v2 :: proc "contextless" (t, i: V) -> V {
 	return transmute(V)x86._mm_shuffle_epi8(transmute(x86.__m128i)t, transmute(x86.__m128i)i)
@@ -98,14 +91,14 @@ lookup_v3 :: proc "contextless" (t: V, i: [2]V) -> [2]V {
 	return transmute([2]V)x86._mm256_shuffle_epi8(transmute(x86.__m256i)[2]V{t, t}, transmute(x86.__m256i)i)
 }
 
-// Carry-less multiply by ~0 for `.V3` `prefix_xor`. `"avx,pclmul"` keeps out-of-line builds VEX-encoded.
+// `"avx,pclmul"` keeps out-of-line builds VEX-encoded so .V3 callers take no SSE transition penalty.
 @(private, require_results, enable_target_feature = "avx,pclmul")
 clmul_prefix_xor :: proc "contextless" (x: u64) -> u64 {
 	p := x86._mm_clmulepi64_si128(x86.__m128i{i64(x), 0}, x86.__m128i{-1, -1}, 0)
 	return u64(simd.extract(p, 0))
 }
 
-// Dispatches `scan_op` to the active tier. Inputs under 64 bytes stay inline on the x86-64-v2 floor.
+// < 64 B stays inline on .V2.
 @(private, require_results)
 scan :: #force_inline proc "contextless" (src: []u8, c: u8, $OP: Scan_Op) -> int {
 	if len(src) < 64 {
@@ -127,10 +120,8 @@ scan_v3 :: #force_no_inline proc "contextless" (src: []u8, c: u8, $OP: Scan_Op) 
 	return scan_op(.V3, src, c, OP)
 }
 
-// Returns the index of the first byte in `src` belonging to `t`, or -1.
-// Inputs under 64 bytes stay inline on the x86-64-v2 floor.
 @(require_results)
-index_set :: #force_inline proc "contextless" (src: []u8, t: Byte_Set) -> int {
+index_set :: proc "contextless" (src: []u8, t: Byte_Set) -> int {
 	if len(src) < 64 {
 		return set_loop(.V2, src, t)
 	}
@@ -150,7 +141,6 @@ set_v3 :: #force_no_inline proc "contextless" (src: []u8, t: Byte_Set) -> int {
 	return set_loop(.V3, src, t)
 }
 
-// Dispatches `index_bytes_loop` to the active tier. Short spans (< 64 probe positions) stay inline on the x86-64-v2 floor.
 @(private, require_results)
 scan_bytes :: #force_inline proc "contextless" (haystack, needle: []u8) -> int {
 	if len(haystack) - (len(needle) - 1) < 64 {

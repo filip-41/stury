@@ -499,11 +499,6 @@ normalize_yaml_timestamp_formats_relaxed_forms :: proc(t: ^testing.T) {
 @(test)
 date_epoch_and_civil_i64_helpers :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	y, mo, d, ok := spell.parse_date_only("2024-02-29")
-	testing.expect(t, ok && y == 2024 && mo == 2 && d == 29)
-	_, _, _, ok = spell.parse_date_only("2024-02-29Z")
-	testing.expect(t, !ok)
-
 	// Civil i64 round-trip across negative, epoch, and far-future dates.
 	for days in ([]i64{-4371952, -719529, -719528, -1, 0, 1, 11016, 2932896, 2932897}) {
 		cy, cm, cd := spell.civil_from_days_i64(days)
@@ -519,6 +514,11 @@ date_epoch_and_civil_i64_helpers :: proc(t: ^testing.T) {
 	testing.expect(t, eok && s == 0 && ns == 0)
 	_, _, eok = spell.epoch_to_sec_nsec({max(u64), .Uint})
 	testing.expect(t, !eok)
+	// Rejects year -1 float just below MIN_YEAR0_SEC under default bounds.
+	_, _, eok = spell.epoch_to_sec_nsec({transmute(u64)f64(spell.MIN_YEAR0_SEC - 1), .Float})
+	testing.expect(t, !eok)
+	s, ns, eok = spell.epoch_to_sec_nsec({transmute(u64)f64(spell.MIN_YEAR0_SEC), .Float})
+	testing.expect(t, eok && s == spell.MIN_YEAR0_SEC && ns == 0)
 
 	en, nok := spell.epoch_to_nsec({u64(1), .Int})
 	testing.expect(t, nok && en == 1_000_000_000)

@@ -46,7 +46,18 @@ Exceeded :: struct {
 	kind: Budget_Kind,
 }
 
-Fault_Kind :: spell.Fault_Kind
+// Why a text failed to parse. Exceeded budget limits and failed allocations are not faults.
+Fault_Kind :: enum u8 {
+	None,
+	Truncated, // the text ends inside a construct, or a quoted cell never closes
+	Bad_Char, // a byte that cannot continue the text, or invalid UTF-8
+	Bad_Escape, // an undefined escape, or a lone surrogate half
+	Bad_Number, // the byte that breaks a number
+	Too_Wide, // a token wider than 32 bits, or a record past its size limit
+	Bad_Width, // a record wider or narrower than the first
+	Duplicate_Key, // a repeated key under a refusing duplicate policy
+	Refused, // a value a typed read's type does not take, which its detail names
+}
 
 // Syntax or semantic parse error with its source byte offset and format-specific rule detail.
 Fault :: struct {

@@ -14,13 +14,32 @@ Buf_Span :: struct {
 }
 
 @(private, require_results)
-time_unit_div :: #force_inline proc "contextless" (unit: Time_Unit) -> (div: i64, fdig: int) {
+time_unit_frac_digits :: #force_inline proc "contextless" (unit: Time_Unit) -> int {
 	switch unit {
-	case .Millis: return 1_000, 3
-	case .Micros: return 1_000_000, 6
-	case .Nanos:  return 1_000_000_000, 9
+	case .Millis: return 3
+	case .Micros: return 6
+	case .Nanos:  return 9
 	}
-	return 1_000_000, 6
+	return 6
+}
+
+@(private, require_results)
+format_uuid :: proc "contextless" (raw16: []u8, buf: []u8) -> (n: int, ok: bool) #no_bounds_check {
+	if len(raw16) != 16 || len(buf) < 36 {
+		return 0, false
+	}
+	hex := "0123456789abcdef"
+	p := 0
+	for b, i in raw16 {
+		if i == 4 || i == 6 || i == 8 || i == 10 {
+			buf[p] = '-'
+			p += 1
+		}
+		buf[p] = hex[b >> 4]
+		buf[p + 1] = hex[b & 0x0F]
+		p += 2
+	}
+	return p, true
 }
 
 @(private, require_results)
@@ -106,18 +125,15 @@ emit_int32_node :: proc(val: i32, se: ^Schema_Element, num_sp: u16, slab: ^[dyna
 	}
 	if is_time_col(se) {
 		unit, is_utc := effective_time_unit(se)
-		div, fdig := time_unit_div(unit)
 		tmp: [32]u8
-		k, ok := spell.format_time_of_day(i64(val), div, fdig, is_utc, tmp[:])
+		k, ok := spell.format_time_of_day(i64(val), time_unit_frac_digits(unit), is_utc, tmp[:])
 		if !ok { return {}, fault_at(at, .Bad_Data) }
 		lo := slab_append_checked(slab, tmp[:k], budget, at) or_return
 		return {lo = lo, n = u32(k), kind = .String, role = .Value}, nil
 	}
 	if is_decimal_col(se) {
 		tmp: [192]u8
-		neg := val < 0
-		mag := u128(u64(-i64(val))) if neg else u128(u64(val))
-		k, ok := spell.format_decimal_u128(mag, neg, effective_decimal_scale(se), tmp[:])
+		k, ok := spell.format_decimal_i64(i64(val), effective_decimal_scale(se), tmp[:])
 		if !ok { return {}, fault_at(at, .Bad_Data) }
 		lo := slab_append_checked(slab, tmp[:k], budget, at) or_return
 		return {lo = lo, n = u32(k), kind = .Number, role = .Value, spelling = NUM_TEXT}, nil
@@ -136,27 +152,23 @@ emit_int64_node :: proc(val: i64, se: ^Schema_Element, num_sp: u16, slab: ^[dyna
 	}
 	if is_timestamp_col(se) {
 		unit, is_utc := effective_time_unit(se)
-		div, fdig := time_unit_div(unit)
 		tmp: [64]u8
-		k, ok := spell.format_timestamp(val, div, fdig, is_utc, tmp[:])
+		k, ok := spell.format_timestamp(val, time_unit_frac_digits(unit), is_utc, tmp[:])
 		if !ok { return {}, fault_at(at, .Bad_Data) }
 		lo := slab_append_checked(slab, tmp[:k], budget, at) or_return
 		return {lo = lo, n = u32(k), kind = .String, role = .Value}, nil
 	}
 	if is_time_col(se) {
 		unit, is_utc := effective_time_unit(se)
-		div, fdig := time_unit_div(unit)
 		tmp: [32]u8
-		k, ok := spell.format_time_of_day(val, div, fdig, is_utc, tmp[:])
+		k, ok := spell.format_time_of_day(val, time_unit_frac_digits(unit), is_utc, tmp[:])
 		if !ok { return {}, fault_at(at, .Bad_Data) }
 		lo := slab_append_checked(slab, tmp[:k], budget, at) or_return
 		return {lo = lo, n = u32(k), kind = .String, role = .Value}, nil
 	}
 	if is_decimal_col(se) {
 		tmp: [192]u8
-		neg := val < 0
-		mag := u128((~u64(val)) + 1) if neg else u128(u64(val))
-		k, ok := spell.format_decimal_u128(mag, neg, effective_decimal_scale(se), tmp[:])
+		k, ok := spell.format_decimal_i64(val, effective_decimal_scale(se), tmp[:])
 		if !ok { return {}, fault_at(at, .Bad_Data) }
 		lo := slab_append_checked(slab, tmp[:k], budget, at) or_return
 		return {lo = lo, n = u32(k), kind = .Number, role = .Value, spelling = NUM_TEXT}, nil
@@ -183,7 +195,7 @@ emit_byte_array_node :: proc(
 	}
 	if is_decimal_col(se) {
 		tmp: [256]u8
-		k, ok := spell.format_decimal_be_bytes(bytes, effective_decimal_scale(se), tmp[:])
+		k, ok := spell.format_decimal_bytes(bytes, effective_decimal_scale(se), true, tmp[:])
 		if !ok { return {}, fault_at(at, .Bad_Data) }
 		lo := slab_append_checked(slab, tmp[:k], budget, at) or_return
 		return {lo = lo, n = u32(k), kind = .Number, role = .Value, spelling = NUM_TEXT}, nil
@@ -217,14 +229,14 @@ emit_flba_node :: proc(
 	}
 	if is_decimal_col(se) {
 		tmp: [256]u8
-		k, ok := spell.format_decimal_be_bytes(bytes, effective_decimal_scale(se), tmp[:])
+		k, ok := spell.format_decimal_bytes(bytes, effective_decimal_scale(se), true, tmp[:])
 		if !ok { return {}, fault_at(at, .Bad_Data) }
 		lo := slab_append_checked(slab, tmp[:k], budget, at) or_return
 		return {lo = lo, n = u32(k), kind = .Number, role = .Value, spelling = NUM_TEXT}, nil
 	}
 	if is_uuid_col(se) {
 		tmp: [36]u8
-		k, ok := spell.format_uuid(bytes, tmp[:])
+		k, ok := format_uuid(bytes, tmp[:])
 		if !ok { return {}, fault_at(at, .Bad_Data) }
 		lo := slab_append_checked(slab, tmp[:k], budget, at) or_return
 		return {lo = lo, n = u32(k), kind = .String, role = .Value}, nil

@@ -170,7 +170,7 @@ when !kernel.NO_SIMD {
 		V :: #simd[16]u8
 		return simd.bit_or(
 			simd.bit_or(simd.lanes_eq(v, V('<')), simd.lanes_eq(v, V('&'))),
-			simd.bit_or(simd.lanes_eq(v, V(']')), kernel.control_or_high16(v, false)),
+			simd.bit_or(simd.lanes_eq(v, V(']')), kernel.control_or_high(v, false)),
 		)
 	}
 
@@ -179,7 +179,7 @@ when !kernel.NO_SIMD {
 		V :: #simd[16]u8
 		return simd.bit_or(
 			simd.bit_or(simd.lanes_eq(v, V(quote)), simd.lanes_eq(v, V('<'))),
-			simd.bit_or(simd.lanes_eq(v, V('&')), kernel.control_or_high16(v, false)),
+			simd.bit_or(simd.lanes_eq(v, V('&')), kernel.control_or_high(v, false)),
 		)
 	}
 }
@@ -449,11 +449,11 @@ exact :: #force_no_inline proc "contextless" (p, end: [^]u8, $M: Mode, $quote: u
 // Validates one non-ASCII UTF-8 character at `q`, rejecting XML noncharacters U+FFFE/U+FFFF.
 @(private)
 xml_utf8_step :: #force_inline proc "contextless" (q, end: [^]u8) -> (next: [^]u8, kind: tape.Fault_Kind, detail: Detail) #no_bounds_check {
-	r, k := spell.utf8_char(q, end)
-	if k == .Truncated {
+	r, step := kernel.utf8_step(q, end)
+	if step == .Truncated {
 		return end, .Truncated, .None
 	}
-	if k != .None {
+	if step != .Ok {
 		return q, .Bad_Char, .Invalid_Utf8
 	}
 	if q[0] == 0xef && non_char(q, end) {

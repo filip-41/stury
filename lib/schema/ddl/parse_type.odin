@@ -460,9 +460,9 @@ try_parse_literal :: proc(p: ^Parser) -> (Literal, bool) {
 		text = raw
 	}
 	if !rules.valid_decimal_text(text) || strings.has_prefix(text, ".") || strings.has_prefix(text, "-.") || strings.has_suffix(text, ".") {
-		norm, _, nok := rules.normalize_decimal_text(text, nil, p.a)
-		if !nok {
-			p_oom(p)
+		norm, _, nst := rules.normalize_decimal_text(text, nil, p.a)
+		if nst != .Ok {
+			if nst == .Out_Of_Memory { p_oom(p) }
 			return {}, false
 		}
 		text = norm

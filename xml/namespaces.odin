@@ -1,7 +1,6 @@
 package xml
 
 import "base:intrinsics"
-import "stury:lib/base/spell"
 import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 
@@ -99,8 +98,8 @@ ncname_start :: proc "contextless" (p, end: [^]u8) -> bool #no_bounds_check {
 	case .Start:
 		return true
 	case .High:
-		r, kind := spell.utf8_char(p, end)
-		return kind == .None && name_start_rune(rune_at(p, r))
+		r, step := kernel.utf8_step(p, end)
+		return step == .Ok && name_start_rune(rune_at(p, r))
 	case .No, .Rest, .Colon:
 	}
 	return false

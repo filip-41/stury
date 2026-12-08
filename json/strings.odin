@@ -25,13 +25,13 @@ when !NO_SIMD {
 	// The lanes of `v` holding the closing quote `quote`, `\`, a control byte or a byte past 0x7F.
 	@(private = "file", require_results)
 	string_stops :: #force_inline proc "contextless" (v: V, $quote: u8) -> V {
-		return simd.bit_or(simd.bit_or(simd.lanes_eq(v, V(quote)), simd.lanes_eq(v, V('\\'))), kernel.control_or_high16(v, false))
+		return simd.bit_or(simd.bit_or(simd.lanes_eq(v, V(quote)), simd.lanes_eq(v, V('\\'))), kernel.control_or_high(v, false))
 	}
 
 	@(private = "file", require_results)
 	string_stops32 :: #force_inline proc "contextless" (v: #simd[32]u8, $quote: u8) -> #simd[32]u8 {
 		H :: #simd[32]u8
-		return simd.bit_or(simd.bit_or(simd.lanes_eq(v, H(quote)), simd.lanes_eq(v, H('\\'))), kernel.control_or_high32(v, false))
+		return simd.bit_or(simd.bit_or(simd.lanes_eq(v, H(quote)), simd.lanes_eq(v, H('\\'))), kernel.control_or_high(v, false))
 	}
 
 	@(private = "file", require_results)
@@ -48,13 +48,13 @@ when !NO_SIMD {
 	control_or_high_block :: #force_inline proc "contextless" ($T: kernel.Tier, b: kernel.Block) -> kernel.Block {
 		when ODIN_ARCH == .amd64 && T != STATE_TIER {
 			h := transmute([2]#simd[32]u8)b
-			return transmute(kernel.Block)[2]#simd[32]u8{kernel.control_or_high32(h[0], false), kernel.control_or_high32(h[1], false)}
+			return transmute(kernel.Block)[2]#simd[32]u8{kernel.control_or_high(h[0], false), kernel.control_or_high(h[1], false)}
 		} else {
 			return {
-				kernel.control_or_high16(b[0], false),
-				kernel.control_or_high16(b[1], false),
-				kernel.control_or_high16(b[2], false),
-				kernel.control_or_high16(b[3], false),
+				kernel.control_or_high(b[0], false),
+				kernel.control_or_high(b[1], false),
+				kernel.control_or_high(b[2], false),
+				kernel.control_or_high(b[3], false),
 			}
 		}
 	}

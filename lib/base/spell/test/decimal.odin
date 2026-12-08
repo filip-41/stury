@@ -32,20 +32,23 @@ decimal_valid_and_normalize :: proc(t: ^testing.T) {
 		{"1_000_000.25_0e+1_0", "1000000.250e+10"},
 		{"1.e2", "1.e2"},
 	}) {
-		out, owned, st := spell.normalize_decimal_text_ex(tc.src, buf[:], context.allocator)
+		out, owned, st := spell.normalize_decimal_text(tc.src, buf[:], context.allocator)
 		defer if owned { delete(out) }
 		testing.expectf(t, st == .Ok && out == tc.want, "normalize(%q) = (%q, %v), want %q", tc.src, out, st, tc.want)
 	}
 
 	// Heap fallback + OOM handling.
 	long_num := "1_234_567_890_123_456_789_012"
-	out_h, owned_h, ok_h := spell.normalize_decimal_text(long_num, buf[:4], context.allocator)
-	testing.expect(t, ok_h && owned_h && out_h == "1234567890123456789012")
+	out_h, owned_h, st_h := spell.normalize_decimal_text(long_num, buf[:4], context.allocator)
+	testing.expect(t, st_h == .Ok && owned_h && out_h == "1234567890123456789012")
 	delete(out_h)
 
 	for bad_alloc in ([2]runtime.Allocator{mem.nil_allocator(), {}}) {
-		_, owned_oom, st_oom := spell.normalize_decimal_text_ex(long_num, buf[:4], bad_alloc)
+		_, owned_oom, st_oom := spell.normalize_decimal_text(long_num, buf[:4], bad_alloc)
 		testing.expect(t, st_oom == .Out_Of_Memory && !owned_oom)
+		// Long invalid input must fail validation before allocating, never returning .Out_Of_Memory.
+		_, owned_inv, st_inv := spell.normalize_decimal_text("1_234_567_890_not_a_number_12345", buf[:4], bad_alloc)
+		testing.expect(t, st_inv == .Invalid && !owned_inv)
 	}
 
 	// Regression: trailing dot after exponent MUST be rejected (never stripped).
@@ -54,7 +57,7 @@ decimal_valid_and_normalize :: proc(t: ^testing.T) {
 		"1e2.", "1e+2.", "1e-2.", "1E0.", "1e2_3.",
 		"_1", "1_", "1__2", "1_.2", "1._2", "1e_2", "1e+_2", "1..2",
 	}) {
-		_, owned, st := spell.normalize_decimal_text_ex(bad, buf[:], context.allocator)
+		_, owned, st := spell.normalize_decimal_text(bad, buf[:], context.allocator)
 		testing.expectf(t, st == .Invalid && !owned, "normalize(%q) = %v, want .Invalid", bad, st)
 	}
 }
@@ -63,8 +66,8 @@ decimal_valid_and_normalize :: proc(t: ^testing.T) {
 decimal_parse_compare_and_conversions :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	// Canonical zero across spellings.
-	z0 := spell.decimal_of("0")
-	z1 := spell.decimal_of("-0.000e+999999999999999999999999999999999999")
+	z0 := spell.decimal_parse("0")
+	z1 := spell.decimal_parse("-0.000e+999999999999999999999999999999999999")
 	testing.expect_value(t, spell.decimal_compare(z0, z1), 0)
 	testing.expect(t, spell.decimal_integral(z0) && spell.decimal_integral(z1))
 	testing.expect_value(t, spell.hash_decimal(z0), spell.hash_decimal(z1))
@@ -90,37 +93,37 @@ decimal_parse_compare_and_conversions :: proc(t: ^testing.T) {
 		"1e1000000000000000000000000000000000000",
 	}
 	for i in 0 ..< len(ordered) {
-		di := spell.decimal_of(ordered[i])
+		di := spell.decimal_parse(ordered[i])
 		testing.expect_value(t, spell.decimal_compare(di, di), 0)
 		for j in i + 1 ..< len(ordered) {
-			dj := spell.decimal_of(ordered[j])
+			dj := spell.decimal_parse(ordered[j])
 			testing.expectf(t, spell.decimal_compare(di, dj) == -1, "%s vs %s", ordered[i], ordered[j])
 			testing.expectf(t, spell.decimal_compare(dj, di) == 1, "%s vs %s", ordered[j], ordered[i])
 		}
 	}
 
 	// i64 and u64 conversions.
-	v_i, ok_i := spell.decimal_i64(spell.decimal_of("-9223372036854775808"))
+	v_i, ok_i := spell.decimal_i64(spell.decimal_parse("-9223372036854775808"))
 	testing.expect(t, ok_i && v_i == min(i64))
-	v_i, ok_i = spell.decimal_i64(spell.decimal_of("9223372036854775807.0"))
+	v_i, ok_i = spell.decimal_i64(spell.decimal_parse("9223372036854775807.0"))
 	testing.expect(t, ok_i && v_i == max(i64))
-	_, ok_i = spell.decimal_i64(spell.decimal_of("9223372036854775808"))
+	_, ok_i = spell.decimal_i64(spell.decimal_parse("9223372036854775808"))
 	testing.expect(t, !ok_i)
-	_, ok_i = spell.decimal_i64(spell.decimal_of("-9223372036854775809"))
+	_, ok_i = spell.decimal_i64(spell.decimal_parse("-9223372036854775809"))
 	testing.expect(t, !ok_i)
-	_, ok_i = spell.decimal_i64(spell.decimal_of("1.5"))
+	_, ok_i = spell.decimal_i64(spell.decimal_parse("1.5"))
 	testing.expect(t, !ok_i)
 
-	v_u, ok_u := spell.decimal_u64(spell.decimal_of("18446744073709551615"))
+	v_u, ok_u := spell.decimal_u64(spell.decimal_parse("18446744073709551615"))
 	testing.expect(t, ok_u && v_u == max(u64))
-	_, ok_u = spell.decimal_u64(spell.decimal_of("18446744073709551616"))
+	_, ok_u = spell.decimal_u64(spell.decimal_parse("18446744073709551616"))
 	testing.expect(t, !ok_u)
-	_, ok_u = spell.decimal_u64(spell.decimal_of("-1"))
+	_, ok_u = spell.decimal_u64(spell.decimal_parse("-1"))
 	testing.expect(t, !ok_u)
 
 	// Integral check with wide positive vs negative exponents.
-	testing.expect(t, spell.decimal_integral(spell.decimal_of("1.23e100000000000000000000000000000000")))
-	testing.expect(t, !spell.decimal_integral(spell.decimal_of("123e-100000000000000000000000000000000")))
+	testing.expect(t, spell.decimal_integral(spell.decimal_parse("1.23e100000000000000000000000000000000")))
+	testing.expect(t, !spell.decimal_integral(spell.decimal_parse("123e-100000000000000000000000000000000")))
 }
 
 @(test)
@@ -149,7 +152,7 @@ decimal_multiple_of_and_hash_canonical :: proc(t: ^testing.T) {
 		// Unjudged wide divisor.
 		{"1", "1e100000000000000000000000000000000", false, false},
 	}) {
-		m, ex := spell.decimal_multiple_of(spell.decimal_of(tc.x), spell.decimal_of(tc.y))
+		m, ex := spell.decimal_multiple_of(spell.decimal_parse(tc.x), spell.decimal_parse(tc.y))
 		testing.expectf(t, m == tc.multiple && ex == tc.exact, "multiple_of(%s, %s) = (%v, %v), want (%v, %v)", tc.x, tc.y, m, ex, tc.multiple, tc.exact)
 	}
 
@@ -171,8 +174,8 @@ decimal_multiple_of_and_hash_canonical :: proc(t: ^testing.T) {
 		{"10e-10000000000000000000000000000000000000", "1e-9999999999999999999999999999999999999"},
 	}
 	for p in eq_pairs {
-		da := spell.decimal_of(p[0])
-		db := spell.decimal_of(p[1])
+		da := spell.decimal_parse(p[0])
+		db := spell.decimal_parse(p[1])
 		testing.expectf(t, spell.decimal_compare(da, db) == 0, "compare(%s, %s) != 0", p[0], p[1])
 		testing.expectf(t, spell.hash_decimal(da) == spell.hash_decimal(db), "hash(%s) != hash(%s)", p[0], p[1])
 	}

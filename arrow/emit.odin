@@ -57,14 +57,14 @@ number_spelling_for :: #force_inline proc "contextless" (f: ^Field) -> u16 {
 }
 
 @(private = "file", require_results)
-time_unit_div :: #force_inline proc "contextless" (unit: Time_Unit) -> (div: i64, fdig: int) {
+time_unit_frac_digits :: #force_inline proc "contextless" (unit: Time_Unit) -> int {
 	switch unit {
-	case .Second:      return 1, 0
-	case .Millisecond: return 1_000, 3
-	case .Microsecond: return 1_000_000, 6
-	case .Nanosecond:  return 1_000_000_000, 9
+	case .Second:      return 0
+	case .Millisecond: return 3
+	case .Microsecond: return 6
+	case .Nanosecond:  return 9
 	}
-	return 1, 0
+	return 0
 }
 
 @(private, require_results)
@@ -92,18 +92,13 @@ format_temporal_decimal_cell :: proc "contextless" (
 		} else {
 			tval = i64(intrinsics.unaligned_load((^i64le)(raw_data(backing)[cell_off:])))
 		}
-		div, fdig := time_unit_div(fld.time_unit)
-		fl, fok = spell.format_time_of_day(tval, div, fdig, false, tmp_buf)
+		fl, fok = spell.format_time_of_day(tval, time_unit_frac_digits(fld.time_unit), false, tmp_buf)
 	case .Timestamp:
 		ts := i64(intrinsics.unaligned_load((^i64le)(raw_data(backing)[cell_off:])))
-		div, fdig := time_unit_div(fld.time_unit)
-		fl, fok = spell.format_timestamp(ts, div, fdig, len(fld.timezone) > 0, tmp_buf)
+		fl, fok = spell.format_timestamp(ts, time_unit_frac_digits(fld.time_unit), len(fld.timezone) > 0, tmp_buf)
 	case .Decimal:
-		if fld.bit_width == 128 {
-			fl, fok = spell.format_decimal128_le(backing[cell_off:][:16], fld.dec_scale, tmp_buf)
-		} else {
-			fl, fok = spell.format_decimal256_le(backing[cell_off:][:32], fld.dec_scale, tmp_buf)
-		}
+		width := u64(16 if fld.bit_width == 128 else 32)
+		fl, fok = spell.format_decimal_bytes(backing[cell_off:][:width], fld.dec_scale, false, tmp_buf)
 	}
 	return fl, fok
 }

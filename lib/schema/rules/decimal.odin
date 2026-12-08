@@ -7,7 +7,7 @@ import "stury:lib/base/spell"
 Decimal :: spell.Decimal
 valid_decimal_text :: spell.valid_decimal_text
 normalize_decimal_text :: spell.normalize_decimal_text
-decimal_of :: spell.decimal_of
+decimal_of :: spell.decimal_parse
 decimal_compare :: spell.decimal_compare
 decimal_i64 :: spell.decimal_i64
 decimal_u64 :: spell.decimal_u64

@@ -5,11 +5,7 @@ import "base:intrinsics"
 import "core:simd"
 import "core:simd/arm"
 
-when ODIN_ENDIAN != .Little {
-	#panic("kernel arm64 block ops require little-endian")
-}
-
-// Loads 64 unaligned bytes from `p` (caller guarantees 64 readable bytes).
+// Caller guarantees 64 readable bytes at `p`.
 load :: #force_inline proc "contextless" (p: [^]u8) -> Block {
 	return {
 		load16(p),
@@ -19,13 +15,13 @@ load :: #force_inline proc "contextless" (p: [^]u8) -> Block {
 	}
 }
 
-// Packs 64 lane masks (0x00 or 0xFF) into a u64 bitmask via three rounds of NEON pairwise adds.
+// `m` lanes must be 0x00 or 0xFF.
 pack :: #force_inline proc "contextless" (m: Block) -> u64 {
 	s := fold(m)
 	return (transmute([2]u64)addp(s, s))[0]
 }
 
-// Packs 2..4 lane-mask blocks, sharing the final pairwise add across pairs.
+// Packs 2..4 mask blocks, sharing the final addp across pairs.
 pack_n :: #force_inline proc "contextless" (m: [$N]Block) -> (r: [N]u64) where 2 <= N, N <= 4 {
 	ab := transmute([2]u64)addp(fold(m[0]), fold(m[1]))
 	r[0], r[1] = ab[0], ab[1]
@@ -41,8 +37,7 @@ pack_n :: #force_inline proc "contextless" (m: [$N]Block) -> (r: [N]u64) where 2
 @(private = "file")
 BIT_WEIGHTS :: V{1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128}
 
-// First two rounds of `pack`. `min` applies the bit weights without letting LLVM merge them into `has`
-// (which with `and` breaks `cmtst` into `and` + `cmeq` + `bic`).
+// `min` instead of `and` keeps LLVM from folding weights into `has` and breaking `cmtst`.
 @(private = "file")
 fold :: #force_inline proc "contextless" (m: Block) -> V {
 	return addp(
@@ -59,24 +54,23 @@ is_ascii16 :: #force_inline proc "contextless" (v: V) -> bool {
 	return simd.reduce_max(v) < 0x80
 }
 
-// Narrows 16 lane masks (0x00 or 0xFF) to 4 bits per lane in a u64. Top-bit-only 0x80 masks are invalid.
+// 4 bits per lane via shrn; requires 0x00/0xFF masks (0x80 alone gives wrong bits).
 @(private = "file")
 narrow16 :: #force_inline proc "contextless" (m: V) -> u64 {
 	return transmute(u64)cast(#simd[8]u8)simd.shr(transmute(#simd[8]u16)m, 4)
 }
 
-// Returns the index of the first set lane in `m` (0x00 or 0xFF), or 16 if none.
+// First set lane in 0x00/0xFF mask `m`, or 16 if none.
 first_lane16 :: #force_inline proc "contextless" (m: V) -> u64 {
 	return u64(intrinsics.count_trailing_zeros(narrow16(m))) >> 2
 }
 
-// Returns the index of the last set lane in `m` (0x00 or 0xFF), which needs at least one set lane.
+// Last set lane in 0x00/0xFF mask `m`; caller guarantees at least one lane is set.
 @(private)
 last_lane16 :: #force_inline proc "contextless" (m: V) -> u64 {
 	return (63 - u64(intrinsics.count_leading_zeros(narrow16(m)))) >> 2
 }
 
-// Packs 16 lane masks (0x00 or 0xFF) into a u16 bitmask via three rounds of NEON pairwise adds.
 @(private)
 pack16 :: #force_inline proc "contextless" (m: V) -> u16 {
 	v := simd.min(m, BIT_WEIGHTS)
@@ -85,29 +79,22 @@ pack16 :: #force_inline proc "contextless" (m: V) -> u16 {
 	return (transmute([8]u16)addp(b, b))[0]
 }
 
-// NEON intrinsics without direct `core:simd` equivalents:
-// - `tbl2`: 32-byte table lookup (used by `lookup32` for `byte_set` and `skip_ws`).
-// - `addp`: opaque pairwise add (`simd.pairwise_add` lets LLVM rewrite `pack`'s last round into xtn/uzp2/add, slowing `index_byte`).
+// Opaque addp: `simd.pairwise_add` lets LLVM rewrite the last round into xtn/uzp2/add.
 @(private = "file", default_calling_convention = "none")
 foreign _ {
-	@(link_name = "llvm.aarch64.neon.tbl2.v16i8")
-	tbl2 :: proc(a, b: #simd[16]i8, index: V) -> #simd[16]i8 ---
 	@(link_name = "llvm.aarch64.neon.addp.v16i8")
 	addp :: proc(a, b: V) -> V ---
 }
 
-// True when carry-less multiply (`pmull`) is available on the floor tier (always on Apple Silicon, or with `+aes`).
-@(private)
-PMULL :: ODIN_OS == .Darwin || intrinsics.has_target_feature("aes")
-
-// Carry-less multiply by ~0 for `prefix_xor`, only valid when `PMULL` is true.
+// Only called when `PMULL` is true. Non-#force_inline so Odin accepts the feature boundary;
+// callers carrying `FEATURES[.Base]` inline `pmull` at `-o:speed`.
 @(private, enable_target_feature = PMULL_FEATURES)
 pmull_prefix_xor :: proc "contextless" (x: u64) -> u64 {
 	return u64(arm.vmull_p64(x, ~u64(0)))
 }
 
-// Shuffles the 32-byte table `lo:hi` by `index`, giving 0 past 31.
-@(private, require_results)
-lookup32 :: #force_inline proc "contextless" (lo, hi, index: V) -> V {
-	return transmute(V)tbl2(transmute(#simd[16]i8)lo, transmute(#simd[16]i8)hi, index)
+// 32-byte table shuffle (`lo:hi`); indices >= 32 give 0.
+@(private, require_results, enable_target_feature = "neon")
+lookup32 :: proc "contextless" (lo, hi, index: V) -> V {
+	return arm.vqtbl2q_u8({lo, hi}, index)
 }

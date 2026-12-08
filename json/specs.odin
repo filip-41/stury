@@ -3,7 +3,6 @@ package json
 import "base:intrinsics"
 import "core:simd"
 import "stury:lib/base/kernel"
-import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -29,7 +28,7 @@ GAP_UNLEARNABLE :: max(u64)
 // a `*`, which may close it.
 @(private)
 comment_stops :: #force_inline proc "contextless" (v: V, $star: bool) -> V {
-	m := kernel.control_or_high16(v, false)
+	m := kernel.control_or_high(v, false)
 	when star {
 		m = simd.bit_or(m, simd.lanes_eq(v, V('*')))
 	}
@@ -93,8 +92,10 @@ comment_body :: #force_inline proc "contextless" (p, end: [^]u8, $star: bool, $S
 		}
 		if q[0] < 0x80 {
 			q = q[1:]
-		} else if q, kind = spell.utf8_char(q, end); kind != .None {
-			return
+		} else if r, step := kernel.utf8_step(q, end); step != .Ok {
+			return end if step == .Truncated else q, false, .Truncated if step == .Truncated else .Bad_Char
+		} else {
+			q = r
 		}
 	}
 }

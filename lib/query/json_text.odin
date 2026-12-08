@@ -399,7 +399,7 @@ V16 :: #simd[16]u8
 @(private = "file")
 not_plain16 :: #force_inline proc "contextless" (v: V16) -> V16 {
 	return simd.bit_or(
-		kernel.control_or_high16(v, true),
+		kernel.control_or_high(v, true),
 		simd.bit_or(simd.lanes_eq(v, V16('"')), simd.lanes_eq(v, V16('\\'))),
 	)
 }

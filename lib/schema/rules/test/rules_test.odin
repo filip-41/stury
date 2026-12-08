@@ -720,8 +720,8 @@ decimals_normalize_compare_write_and_multiple_of :: proc(t: ^testing.T) {
 
 	// normalize_decimal_text rejects malformed dots/underscores
 	for bad in ([?]string{"", "+", "-", ".", "-.", "+.", "._", "1__0", "_1", "1_", "1._5", "1_.5", "1e_2", "1e2_", "1.2.", ".5."}) {
-		_, _, ok := rules.normalize_decimal_text(bad, buf[:], context.allocator)
-		testing.expectf(t, !ok, "normalize_decimal_text(%q) should fail", bad)
+		_, _, st := rules.normalize_decimal_text(bad, buf[:], context.allocator)
+		testing.expectf(t, st == .Invalid, "normalize_decimal_text(%q) = %v, want .Invalid", bad, st)
 	}
 
 	// normalize_decimal_text accepts valid spellings (stack & heap & OOM)
@@ -735,13 +735,13 @@ decimals_normalize_compare_write_and_multiple_of :: proc(t: ^testing.T) {
 		{"+1_000_000", "1000000"},
 	}
 	for c in norm_cases {
-		s, own, ok := rules.normalize_decimal_text(c[0], buf[:], context.allocator)
-		testing.expectf(t, ok && !own && s == c[1], "stack normalize(%q) = %q, ok=%v", c[0], s, ok)
-		sh, ownh, okh := rules.normalize_decimal_text(c[0], nil, context.allocator)
-		testing.expectf(t, okh && ownh && sh == c[1], "heap normalize(%q) = %q, ok=%v", c[0], sh, okh)
+		s, own, st := rules.normalize_decimal_text(c[0], buf[:], context.allocator)
+		testing.expectf(t, st == .Ok && !own && s == c[1], "stack normalize(%q) = %q, st=%v", c[0], s, st)
+		sh, ownh, sth := rules.normalize_decimal_text(c[0], nil, context.allocator)
+		testing.expectf(t, sth == .Ok && ownh && sh == c[1], "heap normalize(%q) = %q, st=%v", c[0], sh, sth)
 		if ownh { delete(sh) }
-		_, _, oom_ok := rules.normalize_decimal_text(c[0], nil, mem.nil_allocator())
-		testing.expect(t, !oom_ok)
+		_, _, oom_st := rules.normalize_decimal_text(c[0], nil, mem.nil_allocator())
+		testing.expect(t, oom_st == .Out_Of_Memory)
 	}
 
 	// decimal_compare (plain, zero, negative, wide vs non-wide, wide_neg vs wide_pos, carry across LOW_SCALE)

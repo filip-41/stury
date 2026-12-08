@@ -152,7 +152,7 @@ token_string :: proc(w: ^Writer, kind: write.Token_Kind, text: string, pretty: b
 		saved_cursor := out.cursor
 		p, err := write.sequence_take(&w.seq, kind)
 		if err != nil {
-			if _, ok := kernel.utf8_valid_fast(transmute([]u8)text); !ok {
+			if !kernel.utf8_valid(transmute([]u8)text) {
 				return write.Refused{tape.Node_Index(w.seq.taken), .No_Spelling}
 			}
 			return err
@@ -168,7 +168,7 @@ token_string :: proc(w: ^Writer, kind: write.Token_Kind, text: string, pretty: b
 		return w.out.err
 	}
 
-	if _, ok := kernel.utf8_valid_fast(transmute([]u8)text); !ok {
+	if !kernel.utf8_valid(transmute([]u8)text) {
 		return write.Refused{tape.Node_Index(w.seq.taken), .No_Spelling}
 	}
 	p, err := write.sequence_take(&w.seq, kind)

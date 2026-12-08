@@ -2,7 +2,7 @@ package html
 
 import "base:intrinsics"
 import "base:runtime"
-import "stury:lib/base/spell"
+import "stury:lib/base/kernel"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -248,10 +248,10 @@ judge :: proc "contextless" (t: ^Tokenizer($H, $STREAM), $on: proc "contextless"
 				return 0, true
 			}
 		}
-		r, kind := spell.utf8_char(q, end)
-		if kind != .None {
+		r, step := kernel.utf8_step(q, end)
+		if step != .Ok {
 			flags^ += {.Invalid}
-			return int(intrinsics.ptr_sub(spell.utf8_subpart(q, end), q)), false
+			return int(intrinsics.ptr_sub(r, q)), false
 		}
 		n = int(intrinsics.ptr_sub(r, q))
 		cp := code_point(q, n)
@@ -502,9 +502,9 @@ name_char :: proc "contextless" (src: [^]u8, s: Span, i: ^u32) -> rune {
 		return rune(c | 0x20) if CLASS[c] & C_UPPER != 0 else rune(c)
 	}
 	end := src[s.lo + u64(s.n):]
-	q, kind := spell.utf8_char(p, end)
-	if kind != .None {
-		i^ += u32(intrinsics.ptr_sub(spell.utf8_subpart(p, end), p))
+	q, step := kernel.utf8_step(p, end)
+	if step != .Ok {
+		i^ += u32(intrinsics.ptr_sub(q, p))
 		return 0xFFFD
 	}
 	n := int(intrinsics.ptr_sub(q, p))

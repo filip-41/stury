@@ -134,7 +134,7 @@ cbor_put_container_head :: proc(_: rawptr, is_obj: bool, count: u64, out: ^[dyna
 
 @(private = "file")
 cbor_put_key_dyn :: proc(_: rawptr, key: string, node: tape.Node_Index, out: ^[dynamic]u8) -> edit.Error {
-	if _, vok := kernel.utf8_valid_fast(transmute([]u8)key); !vok {
+	if !kernel.utf8_valid(transmute([]u8)key) {
 		return edit.refuse(.Unspellable_Value, "invalid UTF-8 in CBOR map key", node)
 	}
 	cbor_put_head_raw(3, u64(len(key)), out) or_return
@@ -382,7 +382,7 @@ cbor_spell_value :: proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tape.
 			append(out, ..b[:cnt]) or_return
 			return nil
 		case .String:
-			if _, vok := kernel.utf8_valid_fast(transmute([]u8)n.val.text); !vok {
+			if !kernel.utf8_valid(transmute([]u8)n.val.text) {
 				return edit.refuse(.Unspellable_Value, "invalid UTF-8 in CBOR string", tag_base)
 			}
 			cbor_put_head_raw(3, u64(len(n.val.text)), out) or_return

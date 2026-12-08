@@ -261,7 +261,7 @@ toml_spell_value :: proc(
 			append(out, "nan" if n.val.f != n.val.f else ("inf" if n.val.f > 0 else "-inf")) or_return
 			return nil
 		case .String:
-			if _, ok := kernel.utf8_valid_fast(transmute([]u8)n.val.text); !ok {
+			if !kernel.utf8_valid(transmute([]u8)n.val.text) {
 				return edit.refuse(.Unspellable_Value, "TOML string must be valid UTF-8", ref_base)
 			}
 			if wrote := spell_toml_styled_string(out, n.val.text, eff_style, true) or_return; wrote {

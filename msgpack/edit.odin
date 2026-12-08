@@ -360,7 +360,7 @@ write_base_subtree :: proc(doc: ^tape.Document, spec: Spec, at: tape.Node_Index,
 
 @(private = "file")
 append_msgpack_str :: proc(dst: ^[dynamic]u8, s: string, node: tape.Node_Index) -> Edit_Error {
-	if _, ok := kernel.utf8_valid_fast(transmute([]u8)s); !ok || u64(len(s)) > u64(max(u32)) {
+	if !kernel.utf8_valid(transmute([]u8)s) || u64(len(s)) > u64(max(u32)) {
 		return edit.refuse(.Unspellable_Value, "invalid UTF-8 or oversized string", node)
 	}
 	buf: [5]u8 = ---

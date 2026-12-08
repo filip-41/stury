@@ -1,6 +1,6 @@
 package json
 
-import "stury:lib/base/spell"
+import "stury:lib/base/kernel"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -126,7 +126,7 @@ byte_detail :: proc "contextless" (p, end: [^]u8, other: Detail) -> Detail {
 		return .Control_Char
 	}
 	if p[0] >= 0x80 {
-		if _, kind := spell.utf8_char(p, end); kind == .Bad_Char {
+		if _, step := kernel.utf8_step(p, end); step == .Ill {
 			return .Invalid_Utf8
 		}
 	}

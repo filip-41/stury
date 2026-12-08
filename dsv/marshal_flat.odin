@@ -196,7 +196,7 @@ dsv_put_string_fused_csv :: #force_inline proc(out: ^write.Out, tables: ^Cell_Ta
 		}
 	}
 	if has_non_ascii {
-		if _, valid := kernel.utf8_valid_fast(b); !valid {
+		if !kernel.utf8_valid(b) {
 			return false
 		}
 	}
@@ -432,7 +432,7 @@ marshal_flat_emit :: #force_no_inline proc(
 @(private = "file")
 dsv_put_cell_out :: proc(out: ^write.Out, tables: ^Cell_Tables, cells: Cells, d: tape.Dsv_Options, s: string, col: int, started: bool, keys: int) -> bool #no_bounds_check {
 	b := transmute([]u8)s
-	if _, valid := kernel.utf8_valid_fast(b); !valid {
+	if !kernel.utf8_valid(b) {
 		return false
 	}
 	if len(b) == 0 {

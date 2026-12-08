@@ -1,6 +1,7 @@
 package tape
 
 import "base:intrinsics"
+import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 
 // Shared streaming piece-by-piece text helpers for binary formats (CBOR, MessagePack):
@@ -17,20 +18,20 @@ lax_utf8_piece :: #force_inline proc "contextless" (src: []u8, pos: ^u64, end: u
 			q += 1
 			continue
 		}
-		next, kind := spell.utf8_char(base[q:], end_p)
-		if kind != .None {
+		next, step := kernel.utf8_step(base[q:], end_p)
+		if step != .Ok {
+			if q == pos^ {
+				pos^ = u64(intrinsics.ptr_sub(next, base))
+				scratch[0], scratch[1], scratch[2] = spell.REPLACEMENT[0], spell.REPLACEMENT[1], spell.REPLACEMENT[2]
+				return scratch[:3]
+			}
 			break
 		}
 		q = u64(intrinsics.ptr_sub(next, base))
 	}
-	if q > pos^ {
-		piece := src[pos^:q]
-		pos^ = q
-		return piece
-	}
-	pos^ = u64(intrinsics.ptr_sub(spell.utf8_subpart(base[q:], end_p), base))
-	scratch[0], scratch[1], scratch[2] = spell.REPLACEMENT[0], spell.REPLACEMENT[1], spell.REPLACEMENT[2]
-	return scratch[:3]
+	piece := src[pos^:q]
+	pos^ = q
+	return piece
 }
 
 // Copies every piece produced by `next(r)` into `buf`, returning false when `buf` is too short.

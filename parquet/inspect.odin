@@ -774,9 +774,8 @@ format_stat_value :: proc(
 		}
 		if is_time_col(se) {
 			unit, is_utc := effective_time_unit(se)
-			div, fdig := time_unit_div(unit)
 			tmp: [32]u8
-			if k, tok := spell.format_time_of_day(i64(val), div, fdig, is_utc, tmp[:]); tok {
+			if k, tok := spell.format_time_of_day(i64(val), time_unit_frac_digits(unit), is_utc, tmp[:]); tok {
 				out := clone_budgeted_str(ctx, string(tmp[:k])) or_return
 				return out, true, nil
 			}
@@ -784,9 +783,7 @@ format_stat_value :: proc(
 		}
 		if is_decimal_col(se) {
 			tmp: [192]u8
-			neg := val < 0
-			mag := u128(u64(-i64(val))) if neg else u128(u64(val))
-			if k, dok := spell.format_decimal_u128(mag, neg, effective_decimal_scale(se), tmp[:]); dok {
+			if k, dok := spell.format_decimal_i64(i64(val), effective_decimal_scale(se), tmp[:]); dok {
 				out := clone_budgeted_str(ctx, string(tmp[:k])) or_return
 				return out, true, nil
 			}
@@ -802,9 +799,8 @@ format_stat_value :: proc(
 		val := i64(intrinsics.unaligned_load((^i64le)(raw_data(raw))))
 		if is_timestamp_col(se) {
 			unit, is_utc := effective_time_unit(se)
-			div, fdig := time_unit_div(unit)
 			tmp: [64]u8
-			if k, tok := spell.format_timestamp(val, div, fdig, is_utc, tmp[:]); tok {
+			if k, tok := spell.format_timestamp(val, time_unit_frac_digits(unit), is_utc, tmp[:]); tok {
 				out := clone_budgeted_str(ctx, string(tmp[:k])) or_return
 				return out, true, nil
 			}
@@ -812,9 +808,8 @@ format_stat_value :: proc(
 		}
 		if is_time_col(se) {
 			unit, is_utc := effective_time_unit(se)
-			div, fdig := time_unit_div(unit)
 			tmp: [32]u8
-			if k, tok := spell.format_time_of_day(val, div, fdig, is_utc, tmp[:]); tok {
+			if k, tok := spell.format_time_of_day(val, time_unit_frac_digits(unit), is_utc, tmp[:]); tok {
 				out := clone_budgeted_str(ctx, string(tmp[:k])) or_return
 				return out, true, nil
 			}
@@ -822,9 +817,7 @@ format_stat_value :: proc(
 		}
 		if is_decimal_col(se) {
 			tmp: [192]u8
-			neg := val < 0
-			mag := u128((~u64(val)) + 1) if neg else u128(u64(val))
-			if k, dok := spell.format_decimal_u128(mag, neg, effective_decimal_scale(se), tmp[:]); dok {
+			if k, dok := spell.format_decimal_i64(val, effective_decimal_scale(se), tmp[:]); dok {
 				out := clone_budgeted_str(ctx, string(tmp[:k])) or_return
 				return out, true, nil
 			}
@@ -862,7 +855,7 @@ format_stat_value :: proc(
 	case .Byte_Array:
 		if is_decimal_col(se) {
 			tmp: [256]u8
-			if k, dok := spell.format_decimal_be_bytes(raw, effective_decimal_scale(se), tmp[:]); dok {
+			if k, dok := spell.format_decimal_bytes(raw, effective_decimal_scale(se), true, tmp[:]); dok {
 				out := clone_budgeted_str(ctx, string(tmp[:k])) or_return
 				return out, true, nil
 			}
@@ -878,7 +871,7 @@ format_stat_value :: proc(
 	case .Fixed_Len_Byte_Array:
 		if is_decimal_col(se) {
 			tmp: [256]u8
-			if k, dok := spell.format_decimal_be_bytes(raw, effective_decimal_scale(se), tmp[:]); dok {
+			if k, dok := spell.format_decimal_bytes(raw, effective_decimal_scale(se), true, tmp[:]); dok {
 				out := clone_budgeted_str(ctx, string(tmp[:k])) or_return
 				return out, true, nil
 			}
@@ -886,7 +879,7 @@ format_stat_value :: proc(
 		}
 		if is_uuid_col(se) {
 			tmp: [36]u8
-			if k, uok := spell.format_uuid(raw, tmp[:]); uok {
+			if k, uok := format_uuid(raw, tmp[:]); uok {
 				out := clone_budgeted_str(ctx, string(tmp[:k])) or_return
 				return out, true, nil
 			}

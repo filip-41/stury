@@ -2,7 +2,6 @@ package xml
 
 import "base:intrinsics"
 import "stury:lib/base/kernel"
-import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
@@ -259,8 +258,8 @@ xml_pi_inner :: proc "contextless" (span: []u8) -> (inner: []u8, ok: bool) #no_b
 	for q := t; q < end; {
 		c := q[0]
 		if c >= 0x80 {
-			nq, k := spell.utf8_char(q, end)
-			if k != .None || (c == 0xef && non_char(q, end)) {
+			nq, step := kernel.utf8_step(q, end)
+			if step != .Ok || (c == 0xef && non_char(q, end)) {
 				return nil, false
 			}
 			prev = 0
@@ -289,8 +288,8 @@ comment_holds :: proc "contextless" (body: []u8) -> bool #no_bounds_check {
 	for i := 0; i < len(body); {
 		c := body[i]
 		if c >= 0x80 {
-			q, kind := spell.utf8_char(p[i:], end)
-			if kind != .None || c == 0xef && non_char(p[i:], end) {
+			q, step := kernel.utf8_step(p[i:], end)
+			if step != .Ok || c == 0xef && non_char(p[i:], end) {
 				return false
 			}
 			prev = 0

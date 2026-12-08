@@ -579,7 +579,9 @@ byte_set_boundaries :: proc(t: ^testing.T) {
 	}
 	empty := k.byte_set({})
 	zero: k.Byte_Set
-	testing.expect(t, empty.buckets)
+	when ODIN_ARCH != .arm64 && !k.NO_SIMD {
+		testing.expect(t, empty.buckets)
+	}
 	testing.expect(t, !zero.buckets)
 	testing.expect_value(t, k.index_set(nil, empty), -1)
 	testing.expect_value(t, k.index_set(nil, zero), -1)
@@ -589,7 +591,9 @@ byte_set_boundaries :: proc(t: ^testing.T) {
 	}
 
 	full := k.byte_set({max(u64), max(u64), max(u64), max(u64)})
-	testing.expect(t, full.buckets)
+	when ODIN_ARCH != .arm64 && !k.NO_SIMD {
+		testing.expect(t, full.buckets)
+	}
 	testing.expect_value(t, k.index_set(nil, full), -1)
 	testing.expect_value(t, k.index_set(all[:0], full), -1)
 	for i in 0 ..< 256 {
@@ -603,7 +607,9 @@ byte_set_boundaries :: proc(t: ^testing.T) {
 	nine_bytes := [?]u8{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}
 	eight := k.byte_set(member_bits(eight_bytes[:]))
 	nine := k.byte_set(member_bits(nine_bytes[:]))
-	testing.expect(t, eight.buckets)
+	when ODIN_ARCH != .arm64 && !k.NO_SIMD {
+		testing.expect(t, eight.buckets)
+	}
 	testing.expect(t, !nine.buckets)
 	for b in 0 ..< 256 {
 		want8 := 0 if b < 0x80 && (b >> 4) == (b & 0x0f) else -1
@@ -764,9 +770,9 @@ scans_stop_at_unmapped_memory :: proc(t: ^testing.T) {
 		testing.expect(t, !general.buckets)
 		testing.expectf(t, k.index_set(edge, general) == k.index_set(mid, general), "index_set general %d", n)
 		testing.expectf(t, k.utf8_valid(edge) == k.utf8_valid(mid), "utf8_valid %d", n)
-		ea, eok := k.utf8_valid_fast(edge)
-		ma, mok := k.utf8_valid_fast(mid)
-		testing.expectf(t, ea == ma && eok == mok, "utf8_valid_fast %d", n)
+		eok, ea := k.utf8_valid(edge)
+		mok, ma := k.utf8_valid(mid)
+		testing.expectf(t, ea == ma && eok == mok, "utf8_valid %d", n)
 		testing.expectf(t, k.ascii_prefix(edge) == k.ascii_prefix(mid), "ascii_prefix %d", n)
 		needle2 := [?]u8{'a', 'b'}
 		testing.expectf(t, k.index_bytes(edge, needle2[:]) == k.index_bytes(mid, needle2[:]), "index_bytes 2B %d", n)
@@ -882,8 +888,8 @@ control_or_high16_every_byte_and_lane :: proc(t: ^testing.T) {
 			in_bytes: [16]u8 = 'a'
 			in_bytes[lane] = c
 			v := transmute(#simd[16]u8)in_bytes
-			got_no_del := transmute([16]u8)k.control_or_high16(v, false)
-			got_del := transmute([16]u8)k.control_or_high16(v, true)
+			got_no_del := transmute([16]u8)k.control_or_high(v, false)
+			got_del := transmute([16]u8)k.control_or_high(v, true)
 			for i in 0 ..< 16 {
 				w0 := want_no_del if i == lane else 0
 				w1 := want_del if i == lane else 0
@@ -905,8 +911,8 @@ control_or_high16_every_byte_and_lane :: proc(t: ^testing.T) {
 			in_bytes[i] = u8(base + i)
 		}
 		v := transmute(#simd[16]u8)in_bytes
-		got_no_del := transmute([16]u8)k.control_or_high16(v, false)
-		got_del := transmute([16]u8)k.control_or_high16(v, true)
+		got_no_del := transmute([16]u8)k.control_or_high(v, false)
+		got_del := transmute([16]u8)k.control_or_high(v, true)
 		for i in 0 ..< 16 {
 			c := in_bytes[i]
 			testing.expect_value(t, got_no_del[i], u8(0xFF if (c < 0x20 || c >= 0x80) else 0))
@@ -1241,8 +1247,8 @@ load32_and_control_or_high32 :: proc(t: ^testing.T) {
 			in_bytes[i] = u8(base + i)
 		}
 		v := transmute(#simd[32]u8)in_bytes
-		got_no_del := transmute([32]u8)k.control_or_high32(v, false)
-		got_del := transmute([32]u8)k.control_or_high32(v, true)
+		got_no_del := transmute([32]u8)k.control_or_high(v, false)
+		got_del := transmute([32]u8)k.control_or_high(v, true)
 		for i in 0 ..< 32 {
 			c := in_bytes[i]
 			testing.expect_value(t, got_no_del[i], u8(0xFF if (c < 0x20 || c >= 0x80) else 0))

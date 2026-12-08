@@ -2,20 +2,21 @@ package spell_tests
 
 import "base:intrinsics"
 import "core:testing"
+import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import testkit "stury:test/util"
 
 // Reference Unicode Table 3-7 validation and maximal subpart length for a non-empty byte sequence.
 @(private = "file")
-ref_utf8_table_3_7 :: proc(src: []u8) -> (char_len: int, kind: spell.Fault_Kind, subpart: int) {
+ref_utf8_table_3_7 :: proc(src: []u8) -> (step: kernel.Utf8_Step, subpart: int) {
 	b0 := src[0]
 	if b0 < 0xC2 || b0 > 0xF4 {
-		return 0, .Bad_Char, 1
+		return .Ill, 1
 	}
 	need := 2 if b0 < 0xE0 else 3 if b0 < 0xF0 else 4
 	for i in 1 ..< need {
 		if i >= len(src) {
-			return len(src), .Truncated, len(src)
+			return .Truncated, len(src)
 		}
 		b := src[i]
 		bad := b & 0xC0 != 0x80
@@ -32,13 +33,13 @@ ref_utf8_table_3_7 :: proc(src: []u8) -> (char_len: int, kind: spell.Fault_Kind,
 			}
 		}
 		if bad {
-			return 0, .Bad_Char, i
+			return .Ill, i
 		}
 	}
-	return need, .None, need
+	return .Ok, need
 }
 
-// `utf8_char`, `utf8_subpart`, and `utf8_lax` match Unicode Table 3-7 across every 1- and 2-byte sequence,
+// `kernel.utf8_step` and `spell.utf8_lax` match Unicode Table 3-7 across every 1- and 2-byte sequence,
 // boundary 3- and 4-byte sequences, well-formed UTF-8, overlongs, surrogates, > U+10FFFF, and truncations.
 @(test)
 test_utf8_table_3_7_and_lax :: proc(t: ^testing.T) {
@@ -46,21 +47,14 @@ test_utf8_table_3_7_and_lax :: proc(t: ^testing.T) {
 	testing.expect_value(t, spell.REPLACEMENT, [3]u8{0xEF, 0xBF, 0xBD})
 
 	check_one :: proc(t: ^testing.T, src: []u8) -> bool {
-		want_len, want_kind, want_sub := ref_utf8_table_3_7(src)
+		want_step, want_sub := ref_utf8_table_3_7(src)
 		p := raw_data(src)
 		end := p[len(src):]
 
-		q, kind := spell.utf8_char(p, end)
-		got_len := int(intrinsics.ptr_sub(q, p))
-		if kind != want_kind || got_len != want_len {
-			testing.expectf(t, false, "utf8_char(%x) = (%d, %v), want (%d, %v)", src, got_len, kind, want_len, want_kind)
-			return false
-		}
-
-		sub_q := spell.utf8_subpart(p, end)
-		got_sub := int(intrinsics.ptr_sub(sub_q, p))
-		if got_sub != want_sub {
-			testing.expectf(t, false, "utf8_subpart(%x) = %d, want %d", src, got_sub, want_sub)
+		q, step := kernel.utf8_step(p, end)
+		got_sub := int(intrinsics.ptr_sub(q, p))
+		if step != want_step || got_sub != want_sub {
+			testing.expectf(t, false, "utf8_step(%x) = (%d, %v), want (%d, %v)", src, got_sub, step, want_sub, want_step)
 			return false
 		}
 
@@ -72,9 +66,9 @@ test_utf8_table_3_7_and_lax :: proc(t: ^testing.T) {
 			testing.expectf(t, false, "utf8_lax(%x) read %d, want %d", src, got_read, want_sub)
 			return false
 		}
-		if want_kind == .None {
-			if wn != want_len {
-				testing.expectf(t, false, "utf8_lax(%x) wrote %d, want %d", src, wn, want_len)
+		if want_step == .Ok {
+			if wn != want_sub {
+				testing.expectf(t, false, "utf8_lax(%x) wrote %d, want %d", src, wn, want_sub)
 				return false
 			}
 			for i in 0 ..< wn {
@@ -306,16 +300,10 @@ test_utf8_walks :: proc(t: ^testing.T) {
 			first -= 1
 		}
 		testing.expect_value(t, spell.char_start(s, i), first)
-		past := i
-		for past < len(s) && s[past] >= 0x80 && s[past] < 0xC0 {
-			past += 1
-		}
-		testing.expect_value(t, spell.skip_continuations(s, i), past)
 	}
-	testing.expect_value(t, spell.skip_continuations(s, len(s)), len(s))
 }
 
-// Out-of-range and all-continuation inputs to `char_start` and `skip_continuations` clamp safely without trapping.
+// Out-of-range and all-continuation inputs to `char_start` clamp safely without trapping.
 @(test)
 test_utf8_walks_bounds :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -326,36 +314,22 @@ test_utf8_walks_bounds :: proc(t: ^testing.T) {
 	testing.expect_value(t, spell.char_start(s, len(s)), len(s))
 	testing.expect_value(t, spell.char_start(s, len(s) + 5), len(s))
 
-	testing.expect_value(t, spell.skip_continuations(s, -10), 0)
-	testing.expect_value(t, spell.skip_continuations(s, -1), 0)
-	testing.expect_value(t, spell.skip_continuations(s, len(s)), len(s))
-	testing.expect_value(t, spell.skip_continuations(s, len(s) + 5), len(s))
-
 	testing.expect_value(t, spell.char_start("", -1), 0)
 	testing.expect_value(t, spell.char_start("", 0), 0)
 	testing.expect_value(t, spell.char_start("", 1), 0)
-	testing.expect_value(t, spell.skip_continuations("", -1), 0)
-	testing.expect_value(t, spell.skip_continuations("", 0), 0)
-	testing.expect_value(t, spell.skip_continuations("", 1), 0)
 
 	conts := "\x80\x81\xBFa"
 	testing.expect_value(t, spell.char_start(conts, 2), 0)
 	testing.expect_value(t, spell.char_start(conts, 3), 3)
-	testing.expect_value(t, spell.skip_continuations(conts, -3), 3)
-	testing.expect_value(t, spell.skip_continuations(conts, 0), 3)
-	testing.expect_value(t, spell.skip_continuations(conts, 2), 3)
-	testing.expect_value(t, spell.skip_continuations(conts, 3), 3)
 
 	only_conts := "\x80\x90\xBF"
 	testing.expect_value(t, spell.char_start(only_conts, 2), 0)
-	testing.expect_value(t, spell.skip_continuations(only_conts, -1), 3)
-	testing.expect_value(t, spell.skip_continuations(only_conts, 0), 3)
 }
 
-// `ascii_16`, `text_scan`, and `text_fault` agree across short masked loads, overlapping loads, >128B runs,
+// `ascii_16` and `text_scan` agree across short masked loads, overlapping loads, >128B runs,
 // non-ASCII trailing bytes, and strict vs tolerant ill-formed UTF-8.
 @(test)
-ascii_16_text_scan_and_text_fault :: proc(t: ^testing.T) {
+ascii_16_and_text_scan :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// Short masked path (`n <= 16`) with `q + 16 <= len(src)` vs tail shortfall (`q + 16 > len(src)`).
@@ -368,13 +342,13 @@ ascii_16_text_scan_and_text_fault :: proc(t: ^testing.T) {
 		// Non-ASCII right after `q + n` must not taint `ascii_16` when `n <= 16`.
 		short_buf[n] = 0xFF
 		testing.expect(t, spell.ascii_16(short_buf, 0, n))
-		bad, lax := spell.text_fault(short_buf, 0, n, false)
+		bad, lax := spell.text_scan(short_buf, 0, n, false)
 		testing.expect(t, bad == -1 && !lax)
 		short_buf[n] = 'a'
 	}
-	// When `q + 16 > len(src)`, `ascii_16` declines (returns false) and `text_fault` falls through to `text_scan`.
+	// When `q + 16 > len(src)`, `ascii_16` declines (returns false) and `text_scan` validates the tail.
 	testing.expect(t, !spell.ascii_16(short_buf, 17, 15))
-	bad_tail, lax_tail := spell.text_fault(short_buf, 17, 15, false)
+	bad_tail, lax_tail := spell.text_scan(short_buf, 17, 15, false)
 	testing.expect(t, bad_tail == -1 && !lax_tail)
 
 	// Overlapping loads (`n` in `17..=128`) and `n = 129 > ASCII_RUN_MAX`.
@@ -390,14 +364,14 @@ ascii_16_text_scan_and_text_fault :: proc(t: ^testing.T) {
 		long_buf[n - 1] = 'z'
 	}
 	testing.expect(t, !spell.ascii_16(long_buf, 0, 129))
-	bad_long, lax_long := spell.text_fault(long_buf, 0, 129, false)
+	bad_long, lax_long := spell.text_scan(long_buf, 0, 129, false)
 	testing.expect(t, bad_long == -1 && !lax_long)
 
-	// Valid multi-byte UTF-8 via `text_scan` and `text_fault`.
+	// Valid multi-byte UTF-8 via `text_scan`.
 	utf8_ok := transmute([]u8)string("hello € 😀 world")
 	b1, l1 := spell.text_scan(utf8_ok, 0, u64(len(utf8_ok)), false)
 	testing.expect(t, b1 == -1 && !l1)
-	b2, l2 := spell.text_fault(utf8_ok, 0, u64(len(utf8_ok)), true)
+	b2, l2 := spell.text_scan(utf8_ok, 0, u64(len(utf8_ok)), true)
 	testing.expect(t, b2 == -1 && !l2)
 
 	// Ill-formed UTF-8: strict returns exact first bad byte offset; tolerant accepts with `lax == true`.
@@ -416,7 +390,5 @@ ascii_16_text_scan_and_text_fault :: proc(t: ^testing.T) {
 		testing.expectf(t, sb == c.want_bad && !sl, "strict text_scan(%x): got (%d, %v), want (%d, false)", raw, sb, sl, c.want_bad)
 		tb, tl := spell.text_scan(raw, 0, u64(len(raw)), true)
 		testing.expectf(t, tb == -1 && tl, "tolerant text_scan(%x): got (%d, %v), want (-1, true)", raw, tb, tl)
-		fb, fl := spell.text_fault(raw, 0, u64(len(raw)), false)
-		testing.expectf(t, fb == c.want_bad && !fl, "strict text_fault(%x): got (%d, %v)", raw, fb, fl)
 	}
 }

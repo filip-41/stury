@@ -278,7 +278,7 @@ table_stream_start :: proc(s: ^Table_Stream, header: []string, sort_keys: bool, 
 		table_stream_drop(s)
 	}
 	for k in header {
-		if _, ok := kernel.utf8_valid_fast(transmute([]u8)k); !ok {
+		if !kernel.utf8_valid(transmute([]u8)k) {
 			return tape.Bad_Option{"header"}
 		}
 	}

@@ -403,7 +403,7 @@ when !kernel.NO_SIMD {
 
 	@(private = "file")
 	xml_dirty16 :: #force_inline proc "contextless" (v: XML_V) -> XML_V {
-		return kernel.control_or_high16(v, false) | simd.lanes_eq(v, XML_V('&')) | simd.lanes_eq(v, XML_V('<')) | simd.lanes_eq(v, XML_V('>'))
+		return kernel.control_or_high(v, false) | simd.lanes_eq(v, XML_V('&')) | simd.lanes_eq(v, XML_V('<')) | simd.lanes_eq(v, XML_V('>'))
 	}
 }
 

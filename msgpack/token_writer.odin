@@ -47,7 +47,7 @@ token :: proc(w: ^Writer, kind: Token_Kind, text := "") -> Write_Error {
 	}
 	if kind == .String && w.pending_dt {
 		index := tape.Node_Index(t.seq.taken)
-		if _, ok := kernel.utf8_valid_fast(transmute([]u8)text); !ok {
+		if !kernel.utf8_valid(transmute([]u8)text) {
 			return ops_write.Refused{index, .No_Spelling}
 		}
 		sec, nsec, ok := spell.date_time_utc(text)

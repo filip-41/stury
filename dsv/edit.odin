@@ -162,7 +162,7 @@ dsv_spell_cell :: proc(cx: ^Dsv_Compose_Cx, h: Handle, col: int, out: ^[dynamic]
 				return nil
 			}
 			b := transmute([]u8)n.val.text
-			if _, valid := kernel.utf8_valid_fast(b); !valid {
+			if !kernel.utf8_valid(b) {
 				return edit.refuse(.Unspellable_Value, "value cannot be spelled as a DSV cell")
 			}
 			return append_dsv_cell_bytes(cx, b, col, false, out)

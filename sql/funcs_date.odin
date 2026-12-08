@@ -26,22 +26,25 @@ eval_date_func :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		if !dok || sec < spell.MIN_YEAR0_SEC || sec > spell.MAX_YEAR9999_SEC {
 			return ec_fail(ec, .Failed, "invalid ISO-8601 date/timestamp string")
 		}
-		shifted := u64(sec - spell.MIN_YEAR0_SEC)
-		days0 := u32(shifted / 86400)
-		sod := u32(shifted % 86400)
-		year, month, day := spell.civil_from_days0(days0)
+		days := sec / 86400
+		sod := sec % 86400
+		if sod < 0 {
+			sod += 86400
+			days -= 1
+		}
+		year, month, day := spell.civil_from_days_i64(days)
 		hour := sod / 3600
 		rem := sod % 3600
 		minute := rem / 60
 		second := rem % 60
 		if e.func_kind == .Date_Part {
 			switch {
-			case ascii_eq_fold(part, "year"):   return query.int_value(i64(year)), true
-			case ascii_eq_fold(part, "month"):  return query.int_value(i64(month)), true
-			case ascii_eq_fold(part, "day"):    return query.int_value(i64(day)), true
-			case ascii_eq_fold(part, "hour"):   return query.int_value(i64(hour)), true
-			case ascii_eq_fold(part, "minute"): return query.int_value(i64(minute)), true
-			case ascii_eq_fold(part, "second"): return query.int_value(i64(second)), true
+			case ascii_eq_fold(part, "year"):   return query.int_value(year), true
+			case ascii_eq_fold(part, "month"):  return query.int_value(month), true
+			case ascii_eq_fold(part, "day"):    return query.int_value(day), true
+			case ascii_eq_fold(part, "hour"):   return query.int_value(hour), true
+			case ascii_eq_fold(part, "minute"): return query.int_value(minute), true
+			case ascii_eq_fold(part, "second"): return query.int_value(second), true
 			case ascii_eq_fold(part, "epoch"):  return query.int_value(sec), true
 			}
 			return ec_fail(ec, .Failed, "unsupported DATE_PART unit (supported: year, month, day, hour, minute, second, epoch)")
@@ -49,15 +52,15 @@ eval_date_func :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		trunc_sec: i64
 		switch {
 		case ascii_eq_fold(part, "year"):
-			trunc_sec = spell.days_from_civil(int(year), 1, 1) * 86400
+			trunc_sec = spell.days_from_civil_i64(year, 1, 1) * 86400
 		case ascii_eq_fold(part, "month"):
-			trunc_sec = spell.days_from_civil(int(year), int(month), 1) * 86400
+			trunc_sec = spell.days_from_civil_i64(year, month, 1) * 86400
 		case ascii_eq_fold(part, "day"):
-			trunc_sec = sec - i64(sod)
+			trunc_sec = sec - sod
 		case ascii_eq_fold(part, "hour"):
-			trunc_sec = sec - i64(sod % 3600)
+			trunc_sec = sec - sod % 3600
 		case ascii_eq_fold(part, "minute"):
-			trunc_sec = sec - i64(second)
+			trunc_sec = sec - second
 		case:
 			return ec_fail(ec, .Failed, "unsupported DATE_TRUNC unit (supported: year, month, day, hour, minute)")
 		}
@@ -119,11 +122,13 @@ eval_date_func :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 @(private = "file")
 parse_iso8601_utc_sec :: proc "contextless" (s: string) -> (sec: i64, ok: bool) {
 	if len(s) == 10 {
-		y, mo, d, dok := spell.parse_date_only(s)
-		if !dok {
-			return 0, false
+		buf: [20]u8
+		copy(buf[:10], s)
+		copy(buf[10:], "T00:00:00Z")
+		if u_sec, _, uok := spell.date_time_utc(string(buf[:])); uok {
+			return u_sec, true
 		}
-		return spell.days_from_civil(y, mo, d) * 86400, true
+		return 0, false
 	}
 	if u_sec, _, uok := spell.date_time_utc(s); uok {
 		return u_sec, true

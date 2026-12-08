@@ -145,7 +145,7 @@ when !kernel.NO_SIMD {
 	@(private = "file")
 	plain_stops16 :: #force_inline proc "contextless" (v: #simd[16]u8, $quote: u8) -> #simd[16]u8 {
 		V :: #simd[16]u8
-		stops := kernel.control_or_high16(v, true)
+		stops := kernel.control_or_high(v, true)
 		when quote != 0 {
 			stops = simd.bit_or(stops, simd.lanes_eq(v, V(quote)))
 		}

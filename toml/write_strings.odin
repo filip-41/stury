@@ -215,7 +215,7 @@ when !kernel.NO_SIMD {
 
 	@(private)
 	toml_dirty16 :: #force_inline proc "contextless" (v: Toml_Lanes16) -> Toml_Lanes16 {
-		return kernel.control_or_high16(v, true) | simd.lanes_eq(v, Toml_Lanes16('"')) | simd.lanes_eq(v, Toml_Lanes16('\\'))
+		return kernel.control_or_high(v, true) | simd.lanes_eq(v, Toml_Lanes16('"')) | simd.lanes_eq(v, Toml_Lanes16('\\'))
 	}
 
 	@(private = "file")

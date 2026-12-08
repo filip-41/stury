@@ -246,8 +246,9 @@ eval_value_scalar_leaf :: proc(h: ^Checker, l: ^rules.Leaf, v: rules.Value) -> (
 				num_buf: [64]u8 = ---
 				txt, owned := x.text, false
 				if !rules.valid_decimal_text(txt) {
-					nt, nown, nok := rules.normalize_decimal_text(txt, num_buf[:], h.scratch)
-					if !nok {
+					nt, nown, nst := rules.normalize_decimal_text(txt, num_buf[:], h.scratch)
+					if nst != .Ok {
+						if nst == .Out_Of_Memory { h.fatal = .No_Memory; return }
 						fails += {.Not_A_Member}
 						return
 					}
@@ -261,8 +262,9 @@ eval_value_scalar_leaf :: proc(h: ^Checker, l: ^rules.Leaf, v: rules.Value) -> (
 		num_buf: [64]u8 = ---
 		txt, owned := x.text, false
 		if !rules.valid_decimal_text(txt) {
-			nt, nown, nok := rules.normalize_decimal_text(txt, num_buf[:], h.scratch)
-			if !nok {
+			nt, nown, nst := rules.normalize_decimal_text(txt, num_buf[:], h.scratch)
+			if nst != .Ok {
+				if nst == .Out_Of_Memory { h.fatal = .No_Memory; return }
 				if !want_num { fails += {.Wrong_Kind} }
 				if l.minimum.set { fails += {.Below_Minimum} }
 				if l.maximum.set { fails += {.Above_Maximum} }

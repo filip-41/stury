@@ -314,7 +314,7 @@ next_window :: #force_no_inline proc(o: ^Search_Opt, s: string, at, limit: int, 
 	high^ = max(p - o.dist_min, 0)
 	low := max(p - o.dist_max, 0)
 	if low > at {
-		low = spell.skip_continuations(s, low)
+		low = skip_continuations(s, low)
 	}
 	return max(at, low)
 }
@@ -337,7 +337,7 @@ end_bounds :: proc(o: ^Search_Opt, s: string, start: int) -> (first, last: int) 
 	}
 	if o.anc_max != INFINITE_LEN && min_end - first > o.anc_max {
 		first = min_end - o.anc_max
-		first = spell.skip_continuations(s, first)
+		first = skip_continuations(s, first)
 	}
 	if max_end - (last - 1) < o.anc_min {
 		if max_end + 1 < o.anc_min {
@@ -346,6 +346,15 @@ end_bounds :: proc(o: ^Search_Opt, s: string, start: int) -> (first, last: int) 
 		last = max_end - o.anc_min + 1
 	}
 	return
+}
+
+@(private = "file", require_results)
+skip_continuations :: #force_inline proc "contextless" (s: string, i: int) -> int {
+	j := max(i, 0)
+	for j < len(s) && spell.is_continuation(s[j]) {
+		j += 1
+	}
+	return j
 }
 
 // Adds to `set` every byte a match of `n` can start with. `ok` is false when that is not known, and `empty` is true

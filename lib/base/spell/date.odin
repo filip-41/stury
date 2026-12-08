@@ -3,7 +3,7 @@ package spell
 import "base:intrinsics"
 import "stury:lib/base/kernel"
 
-// RFC 3339 date and time parsing, validation, and UTC formatting.
+// RFC 3339 date/time parsing, validation, UTC formatting, and YAML 1.1 timestamp normalization.
 
 @(private = "file")
 SECOND_NS :: i64(1_000_000_000)
@@ -23,7 +23,6 @@ RFC3339_UTC_MAX :: 30 // `YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ`
 @(private = "file", rodata)
 MONTH_DAYS := [12]u8{31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
 
-// Parsed components of an RFC 3339 date-time (with optional TOML 1.1 omitted seconds).
 @(private = "file")
 Date_Time :: struct {
 	year, month, day:     int,
@@ -32,24 +31,14 @@ Date_Time :: struct {
 	frac:                 i64, // nanoseconds in [0, 999_999_999]
 }
 
-// Whether `s` is an RFC 3339 `date-time`: a `full-date`, `T` or `t`, and a `full-time`. A leap second is the last second
-// of a minute that is 23:59 in UTC.
+// Valid RFC 3339 `date-time` (`T`/`t` separator; leap second allowed only at UTC 23:59).
 @(require_results)
 is_date_time :: proc "contextless" (s: string) -> bool {
 	_, ok := parse_date_time(s, false, false, false)
 	return ok
 }
 
-// Parses an RFC 3339 `full-date` (`YYYY-MM-DD`), validating calendar month lengths and leap years.
-@(require_results)
-parse_date_only :: proc "contextless" (s: string) -> (year, month, day: int, ok: bool) {
-	if len(s) != 10 {
-		return 0, 0, 0, false
-	}
-	return parse_full_date(s)
-}
-
-// Whether `s` is an RFC 3339 `full-date`.
+// Valid RFC 3339 `full-date` (`YYYY-MM-DD`).
 @(require_results)
 is_full_date :: proc "contextless" (s: string) -> bool {
 	if len(s) != 10 {
@@ -59,18 +48,16 @@ is_full_date :: proc "contextless" (s: string) -> bool {
 	return ok
 }
 
-// Whether `s` is an RFC 3339 `full-time`: `HH:MM:SS`, an optional fraction of one or more digits, and a `Z`/`z` or
-// `±HH:MM` offset. A leap second is the last second of a minute that is 23:59 in UTC.
+// Valid RFC 3339 `full-time` (`HH:MM:SS[.frac](Z|z|±HH:MM)`).
 @(require_results)
 is_full_time :: proc "contextless" (s: string) -> bool {
 	_, _, _, _, _, ok := parse_full_time(s, false, false)
 	return ok
 }
 
-// The UTC seconds since the Unix epoch and nanoseconds (`0..=999_999_999`) of the RFC 3339 date-time `text`, covering
-// all years `0000..=9999`. A space is also accepted for `T`, `:SS` is optional when `optional_seconds` is true (with no
-// fraction allowed when seconds are omitted), fractional seconds beyond 9 digits are truncated, and a leap second maps
-// to the next second.
+// Parses RFC 3339 date-time (also allowing `' '` for `T`, and omitted `:SS` when `optional_seconds`)
+// into UTC epoch seconds and nanoseconds (`0..=999_999_999`). Sub-nanosecond digits truncate;
+// a leap second maps to the next second.
 @(require_results)
 date_time_utc :: proc "contextless" (text: string, optional_seconds := false) -> (sec: i64, nsec: u32, ok: bool) {
 	dt, valid := parse_date_time(text, true, optional_seconds, true)
@@ -81,8 +68,7 @@ date_time_utc :: proc "contextless" (text: string, optional_seconds := false) ->
 	return days * 86400 + i64(dt.hour * 3600 + dt.minute * 60 + dt.second - dt.offset * 60), u32(dt.frac), true
 }
 
-// Same parsing rules as `date_time_utc`, returning UTC nanoseconds since the Unix epoch.
-// `spelled` is false for invalid syntax or calendar dates, and `in_range` is false outside `[min(i64), max(i64)]`.
+// Same rules as `date_time_utc`, returning signed epoch nanoseconds (`in_range` false outside `i64`).
 @(require_results)
 date_time_nsec :: proc "contextless" (text: string, optional_seconds := false) -> (nsec: i64, spelled, in_range: bool) {
 	utc_sec, frac_u32, ok := date_time_utc(text, optional_seconds)
@@ -105,10 +91,8 @@ date_time_nsec :: proc "contextless" (text: string, optional_seconds := false) -
 	return utc_sec * SECOND_NS + frac, true, true
 }
 
-// Formats UTC seconds since the Unix epoch (`sec`) and sub-second nanoseconds (`frac` in `0..=999_999_999`) as an
-// RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.frac]Z`) into `dst`, omitting `.frac` when `frac == 0` and trimming
-// trailing fractional zeros otherwise. Returns `(0, false)` if `len(dst) < 30`, `frac >= 1_000_000_000`, or the UTC
-// year falls outside `0000..=9999`.
+// Formats UTC `(sec, frac)` as `YYYY-MM-DDTHH:MM:SS[.frac]Z`, trimming trailing fractional zeros.
+// Needs `len(dst) >= 30`, `frac < 1e9`, and year in `0000..=9999`.
 @(require_results)
 put_rfc3339_utc_sec :: proc "contextless" (dst: []u8, sec: i64, frac: u32 = 0) -> (n: int, ok: bool) #no_bounds_check {
 	if len(dst) < RFC3339_UTC_MAX || sec < MIN_YEAR0_SEC || sec > MAX_YEAR9999_SEC || frac >= u32(SECOND_NS) {
@@ -120,20 +104,7 @@ put_rfc3339_utc_sec :: proc "contextless" (dst: []u8, sec: i64, frac: u32 = 0) -
 	year, month, day := civil_from_days0(days0)
 	hour := sod / 3600
 	rem := sod % 3600
-	minute := rem / 60
-	second := rem % 60
-	put_2d(dst, 0, int(year / 100))
-	put_2d(dst, 2, int(year % 100))
-	dst[4] = '-'
-	put_2d(dst, 5, int(month))
-	dst[7] = '-'
-	put_2d(dst, 8, int(day))
-	dst[10] = 'T'
-	put_2d(dst, 11, int(hour))
-	dst[13] = ':'
-	put_2d(dst, 14, int(minute))
-	dst[16] = ':'
-	put_2d(dst, 17, int(second))
+	put_iso_datetime(dst, int(year), int(month), int(day), int(hour), int(rem / 60), int(rem % 60))
 	o := 19
 	if frac != 0 {
 		dst[19] = '.'
@@ -153,9 +124,7 @@ put_rfc3339_utc_sec :: proc "contextless" (dst: []u8, sec: i64, frac: u32 = 0) -
 	return o + 1, true
 }
 
-// Formats UTC nanoseconds since the Unix epoch (`nsec`, matching `time.Time._nsec`) as an RFC 3339 UTC timestamp into
-// `dst`, omitting fractional seconds when zero and trimming trailing fractional zeros otherwise. Returns `(0, false)`
-// if `len(dst) < 30`.
+// Formats signed UTC epoch nanoseconds as RFC 3339 UTC into `dst` (`len(dst) >= 30`).
 @(require_results)
 put_rfc3339_utc :: proc "contextless" (dst: []u8, nsec: i64) -> (n: int, ok: bool) {
 	sec := nsec / SECOND_NS
@@ -167,18 +136,16 @@ put_rfc3339_utc :: proc "contextless" (dst: []u8, nsec: i64) -> (n: int, ok: boo
 	return put_rfc3339_utc_sec(dst, sec, u32(rem))
 }
 
-// Converts an epoch-seconds `Number` into UTC seconds and nanoseconds (`0..=999_999_999`).
-// Floating-point values are accepted only in `[lo, hi)` (defaulting to the RFC 3339 `0000..=9999` window).
+// Converts epoch-seconds `Number` to `(sec, nsec)` (`0..=999_999_999`).
+// Floats must fall in `[lo, hi)` (defaults to years `0000..=9999`).
 @(require_results)
-epoch_to_sec_nsec :: proc "contextless" (n: Number, lo := f64(MIN_YEAR0_SEC - 1), hi := f64(MAX_YEAR9999_SEC + 1)) -> (sec: i64, nsec: u32, ok: bool) {
-	#partial switch n.kind {
-	case .Int:
-		return i64(n.bits), 0, true
-	case .Uint:
-		if n.bits <= u64(max(i64)) {
-			return i64(n.bits), 0, true
+epoch_to_sec_nsec :: proc "contextless" (n: Number, lo := f64(MIN_YEAR0_SEC), hi := f64(MAX_YEAR9999_SEC + 1)) -> (sec: i64, nsec: u32, ok: bool) {
+	switch n.kind {
+	case .Int, .Uint:
+		if n.kind == .Uint && n.bits > u64(max(i64)) {
+			return 0, 0, false
 		}
-		return 0, 0, false
+		return i64(n.bits), 0, true
 	case .Float:
 		f := transmute(f64)n.bits
 		if !(f >= lo && f < hi) {
@@ -196,41 +163,38 @@ epoch_to_sec_nsec :: proc "contextless" (n: Number, lo := f64(MIN_YEAR0_SEC - 1)
 		if ns >= SECOND_NS {
 			s += 1
 			ns -= SECOND_NS
-		} else if ns < 0 {
-			s -= 1
-			ns += SECOND_NS
 		}
 		return s, u32(ns), true
+	case .Wide:
+		return 0, 0, false
 	}
 	return 0, 0, false
 }
 
-// Converts an epoch-seconds `Number` into signed UTC nanoseconds since the Unix epoch.
-// Returns `false` for non-finite values or values outside `[min(i64), max(i64)]`.
+// Converts epoch-seconds `Number` to signed UTC epoch nanoseconds (false if non-finite or outside `i64`).
 @(require_results)
 epoch_to_nsec :: proc "contextless" (n: Number) -> (nsec: i64, ok: bool) {
-	#partial switch n.kind {
-	case .Int:
-		v, past := intrinsics.overflow_mul(i64(n.bits), SECOND_NS)
-		return v, !past
-	case .Uint:
-		if n.bits > u64(max(i64)) {
+	switch n.kind {
+	case .Int, .Uint:
+		if n.kind == .Uint && n.bits > u64(max(i64)) {
 			return 0, false
 		}
 		v, past := intrinsics.overflow_mul(i64(n.bits), SECOND_NS)
 		return v, !past
 	case .Float:
-		// Written so NaN fails it, and judged on the product, which may round up to 2^63, the float of `max(i64)`.
+		// Check on the scaled product so NaN fails and values rounding to `2^63` (`f64(max(i64))`) are rejected.
 		v := transmute(f64)n.bits * 1e9
 		if !(abs(v) < f64(max(i64))) {
 			return 0, false
 		}
 		return i64(v), true
+	case .Wide:
+		return 0, false
 	}
 	return 0, false
 }
 
-// Parses an RFC 3339 `full-date` from `s[:10]`. Caller proves `len(s) >= 10`.
+// Caller ensures `len(s) >= 10`.
 @(private = "file", require_results)
 parse_full_date :: #force_inline proc "contextless" (s: string) -> (y, m, d: int, ok: bool) #no_bounds_check {
 	p := raw_data(s)
@@ -254,9 +218,6 @@ parse_full_date :: #force_inline proc "contextless" (s: string) -> (y, m, d: int
 	return yv, mv, dv, true
 }
 
-// Parses an RFC 3339 `full-time`: `HH:MM:SS` (or `HH:MM` when `optional_seconds`), an optional fraction of one or more
-// digits (only when seconds are present), and a `Z`/`z` or `±HH:MM` offset. A leap second `60` is accepted only at
-// UTC 23:59.
 @(private = "file", require_results)
 parse_full_time :: #force_inline proc "contextless" (s: string, optional_seconds: bool, $COMPUTE_FRAC: bool) -> (h, mi, sec, offset: int, frac: i64, ok: bool) #no_bounds_check {
 	min_len := 6 if optional_seconds else 9
@@ -307,7 +268,6 @@ parse_full_time :: #force_inline proc "contextless" (s: string, optional_seconds
 			}
 			when COMPUTE_FRAC {
 				if ndigits < 9 {
-					// `ndigits` is in `1..=8`, so `9 - ndigits` is in `1..=8 < len(POW10_U64)`.
 					frac *= i64(POW10_U64[9 - ndigits])
 				}
 			}
@@ -328,16 +288,9 @@ parse_full_time :: #force_inline proc "contextless" (s: string, optional_seconds
 	switch {
 	case rem == 1 && (p[pos] == 'Z' || p[pos] == 'z'):
 	case rem == 6 && (p[pos] == '+' || p[pos] == '-') && p[pos + 3] == ':':
-		d0 := u32(p[pos + 1] ~ '0')
-		d1 := u32(p[pos + 2] ~ '0')
-		d2 := u32(p[pos + 4] ~ '0')
-		d3 := u32(p[pos + 5] ~ '0')
-		if (((d0 + 6) | d0 | (d1 + 6) | d1 | (d2 + 6) | d2 | (d3 + 6) | d3) & ~u32(15)) != 0 {
-			return 0, 0, 0, 0, 0, false
-		}
-		oh := int(d0 * 10 + d1)
-		om := int(d2 * 10 + d3)
-		if oh > 23 || om > 59 {
+		oh, oh_ok := digits2(p[pos + 1], p[pos + 2])
+		om, om_ok := digits2(p[pos + 4], p[pos + 5])
+		if !oh_ok || !om_ok || oh > 23 || om > 59 {
 			return 0, 0, 0, 0, 0, false
 		}
 		offset = oh * 60 + om
@@ -347,18 +300,12 @@ parse_full_time :: #force_inline proc "contextless" (s: string, optional_seconds
 	case:
 		return 0, 0, 0, 0, 0, false
 	}
-	if sec == 60 {
-		// `h*60 + mi` is in `[0, 1439]` and `offset` in `[-1439, 1439]`, so `utc` is in `[-1439, 2878]`.
-		// The only values congruent to `1439 (mod 1440)` in that interval are `1439` and `-1`.
-		utc := h * 60 + mi - offset
-		if utc != 1439 && utc != -1 {
-			return 0, 0, 0, 0, 0, false
-		}
+	if sec == 60 && !valid_leap_second(h, mi, offset) {
+		return 0, 0, 0, 0, 0, false
 	}
 	return h, mi, sec, offset, frac, true
 }
 
-// Parses an RFC 3339 `date-time`: `full-date`, `T`/`t` (or `' '` when `ALLOW_SPACE`), and `full-time`.
 @(private = "file", require_results)
 parse_date_time :: #force_inline proc "contextless" (s: string, $ALLOW_SPACE: bool, optional_seconds: bool, $COMPUTE_FRAC: bool) -> (dt: Date_Time, ok: bool) #no_bounds_check {
 	min_len := 17 if optional_seconds else 20
@@ -386,7 +333,7 @@ parse_date_time :: #force_inline proc "contextless" (s: string, $ALLOW_SPACE: bo
 	return {year = y, month = mo, day = d, hour = h, minute = mi, second = sec, offset = offset, frac = frac}, true
 }
 
-// Days in proleptic Gregorian month `m` of `y`. Caller proves `m` is in `1..=12`.
+// Days in proleptic Gregorian month `m` (`1..=12`) of `y`.
 @(require_results)
 days_in_month :: #force_inline proc "contextless" (y, m: int) -> int #no_bounds_check {
 	if m == 2 {
@@ -395,10 +342,7 @@ days_in_month :: #force_inline proc "contextless" (y, m: int) -> int #no_bounds_
 	return int(MONTH_DAYS[m - 1])
 }
 
-// Validates and optionally normalizes a YAML 1.1 timestamp (`YYYY-MM-DD` or
-// `YYYY-M[M]-D[D](T|t|[ \t]+)H[H]:MM:SS(.frac)?([ \t]*(Z|z|[+-]H[H](:MM)?))?`) into canonical RFC 3339
-// (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS[.frac]`, or `YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`).
-// When `dst` is nil, validates without writing and returns `n = 0`.
+// Validates a YAML 1.1 timestamp and, when `dst != nil`, writes it in canonical RFC 3339 form.
 @(require_results)
 normalize_yaml_timestamp :: proc "contextless" (dst: []u8, s: string) -> (n: int, has_time, has_offset, ok: bool) #no_bounds_check {
 	parse_uint :: proc "contextless" (s: string, at: ^int, lo, hi: int) -> (val, cnt: int, ok: bool) #no_bounds_check {
@@ -473,22 +417,14 @@ normalize_yaml_timestamp :: proc "contextless" (dst: []u8, s: string) -> (n: int
 		if at != len(s) { return }
 		if second == 60 {
 			offset := -(oh * 60 + om) if neg else (oh * 60 + om)
-			utc := hour * 60 + minute - offset
-			if utc != 1439 && utc != -1 { return }
+			if !valid_leap_second(hour, minute, offset) { return }
 		}
 	}
 	if dst == nil { return 0, true, found_offset, true }
 	frac_n := frac_hi - frac_lo
 	zone_n := 0 if !found_offset else (1 if is_z else 6)
-	need := 19 + frac_n + zone_n
-	if len(dst) < need { return }
-	dst[0] = s[0]; dst[1] = s[1]; dst[2] = s[2]; dst[3] = s[3]
-	dst[4] = '-'; put_2d(dst, 5, month)
-	dst[7] = '-'; put_2d(dst, 8, day)
-	dst[10] = 'T'
-	put_2d(dst, 11, hour); dst[13] = ':'
-	put_2d(dst, 14, minute); dst[16] = ':'
-	put_2d(dst, 17, second)
+	if len(dst) < 19 + frac_n + zone_n { return }
+	put_iso_datetime(dst, year, month, day, hour, minute, second)
 	o := 19
 	if frac_n > 0 {
 		copy(dst[o:o + frac_n], s[frac_lo:frac_hi])
@@ -509,14 +445,38 @@ normalize_yaml_timestamp :: proc "contextless" (dst: []u8, s: string) -> (n: int
 	return o, true, found_offset, true
 }
 
-// Writes two decimal digits (`00..=99`) of `v` at `dst[at:at+2]`. Caller guarantees `at + 2 <= len(dst)` and `0 <= v < 100`.
+// Writes `YYYY-MM-DDTHH:MM:SS` into `dst[:19]`. Caller ensures `len(dst) >= 19` and `0 <= year <= 9999`.
+@(private = "file")
+put_iso_datetime :: #force_inline proc "contextless" (dst: []u8, year, month, day, hour, minute, second: int) #no_bounds_check {
+	put_2d(dst, 0, year / 100)
+	put_2d(dst, 2, year % 100)
+	dst[4] = '-'
+	put_2d(dst, 5, month)
+	dst[7] = '-'
+	put_2d(dst, 8, day)
+	dst[10] = 'T'
+	put_2d(dst, 11, hour)
+	dst[13] = ':'
+	put_2d(dst, 14, minute)
+	dst[16] = ':'
+	put_2d(dst, 17, second)
+}
+
+// `h*60 + mi` in `[0, 1439]` and `offset` in `[-1439, 1439]` puts `utc` in `[-1439, 2878]`;
+// only `1439` and `-1` are congruent to `1439 (mod 1440)` (UTC 23:59).
+@(private = "file", require_results)
+valid_leap_second :: #force_inline proc "contextless" (h, mi, offset: int) -> bool {
+	utc := h * 60 + mi - offset
+	return utc == 1439 || utc == -1
+}
+
+// Writes `00..=99` at `dst[at:at+2]`. Caller ensures `at + 2 <= len(dst)` and `0 <= v < 100`.
 @(private)
 put_2d :: #force_inline proc "contextless" (dst: []u8, at: int, v: int) #no_bounds_check {
 	dst[at] = '0' + u8(v / 10)
 	dst[at + 1] = '0' + u8(v % 10)
 }
 
-// Two ASCII digits as `0..=99`, false if either byte is not a digit.
 @(private = "file", require_results)
 digits2 :: #force_inline proc "contextless" (a, b: u8) -> (int, bool) {
 	da := u32(a) - '0'
@@ -524,9 +484,8 @@ digits2 :: #force_inline proc "contextless" (a, b: u8) -> (int, bool) {
 	return int(da * 10 + db), da < 10 && db < 10
 }
 
-// Days since 1970-01-01 in the proleptic Gregorian calendar (Howard Hinnant's `days_from_civil`), shifted by +400
-// years so `year` in `0..=9999` stays positive for unsigned division.
-@(require_results)
+// Howard Hinnant's `days_from_civil` shifted by +400 years so `0..=9999` uses unsigned division.
+@(private = "file", require_results)
 days_from_civil :: #force_inline proc "contextless" (year, month, day: int) -> i64 {
 	y := u32(year) + (399 if month <= 2 else 400)
 	era := y / 400
@@ -537,9 +496,8 @@ days_from_civil :: #force_inline proc "contextless" (year, month, day: int) -> i
 	return i64(era * 146097 + doe) - 865565
 }
 
-// Proleptic Gregorian `(year, month, day)` from `days0` days since `0000-01-01` (Howard Hinnant's `civil_from_days`,
-// shifted by +400 years so `year` in `0..=9999` stays positive for unsigned division).
-@(require_results)
+// Howard Hinnant's `civil_from_days` from `days0` since `0000-01-01`, shifted by +400 years for `0..=9999`.
+@(private, require_results)
 civil_from_days0 :: #force_inline proc "contextless" (days0: u32) -> (year, month, day: u32) {
 	z := days0 + 146037
 	era := z / 146097
@@ -553,7 +511,7 @@ civil_from_days0 :: #force_inline proc "contextless" (days0: u32) -> (year, mont
 	return y - (399 if m <= 2 else 400), m, d
 }
 
-// Days since 1970-01-01 in the proleptic Gregorian calendar for signed `i64` years (`m` in `1..=12`).
+// Proleptic Gregorian days since 1970-01-01 for signed `i64` years (`m` in `1..=12`).
 @(require_results)
 days_from_civil_i64 :: proc "contextless" (y, m, d: i64) -> i64 {
 	yy := y - 1 if m <= 2 else y

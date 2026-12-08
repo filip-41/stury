@@ -2,7 +2,6 @@ package dsv
 
 import "base:intrinsics"
 import "stury:lib/base/kernel"
-import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 // The detail of a delimited text's fault, stored in `tape.Fault.detail`.
@@ -113,8 +112,8 @@ ill_leads :: #force_no_inline proc "contextless" (base: [^]u8, floor, pos, end: 
 			i += 1
 			continue
 		}
-		q, k := spell.utf8_char(base[i:], base[end:])
-		if k == .None {
+		q, step := kernel.utf8_step(base[i:], base[end:])
+		if step == .Ok {
 			i = int(intrinsics.ptr_sub(q, base))
 			continue
 		}
@@ -151,9 +150,9 @@ first_ill_formed :: #force_inline proc "contextless" (base: [^]u8, lo, hi, end: 
 			i += 1
 			continue
 		}
-		q, k := spell.utf8_char(base[i:], base[end:])
-		if k != .None {
-			return i, k
+		q, step := kernel.utf8_step(base[i:], base[end:])
+		if step != .Ok {
+			return i, .Truncated if step == .Truncated else .Bad_Char
 		}
 		i = int(intrinsics.ptr_sub(q, base))
 	}

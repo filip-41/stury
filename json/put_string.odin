@@ -155,7 +155,7 @@ json_dirty16_masked :: #force_inline proc "contextless" (v, live: JSON_V) -> boo
 		m := ((v - JSON_V(0x20)) | simd.lanes_eq(v, JSON_V('"')) | simd.lanes_eq(v, JSON_V('\\'))) & live
 		return simd.reduce_max(m) >= 0x5f
 	} else {
-		m := (kernel.control_or_high16(v, true) | simd.lanes_eq(v, JSON_V('"')) | simd.lanes_eq(v, JSON_V('\\'))) & live
+		m := (kernel.control_or_high(v, true) | simd.lanes_eq(v, JSON_V('"')) | simd.lanes_eq(v, JSON_V('\\'))) & live
 		return kernel.any_lane16(m)
 	}
 }
@@ -167,7 +167,7 @@ json_dirty16 :: #force_inline proc "contextless" (v: JSON_V) -> bool {
 		hit := simd.runtime_swizzle(JSON_ESC_LO, v & JSON_V(0x0f)) & simd.runtime_swizzle(JSON_DIRTY_HI, simd.shr(v, JSON_V(4)))
 		return !kernel.all_zero(hit)
 	} else {
-		return kernel.any_lane16(kernel.control_or_high16(v, true) | simd.lanes_eq(v, JSON_V('"')) | simd.lanes_eq(v, JSON_V('\\')))
+		return kernel.any_lane16(kernel.control_or_high(v, true) | simd.lanes_eq(v, JSON_V('"')) | simd.lanes_eq(v, JSON_V('\\')))
 	}
 }
 
@@ -202,8 +202,8 @@ fast_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string)
 					(simd.lanes_eq(v1, JSON_V('"')) | simd.lanes_eq(v1, JSON_V('\\')))
 				clean := simd.reduce_max(simd.max(v0 - JSON_V(0x20), v1 - JSON_V(0x20)) | eq) < 0x5f
 			} else {
-				d0 := kernel.control_or_high16(v0, true) | simd.lanes_eq(v0, JSON_V('"')) | simd.lanes_eq(v0, JSON_V('\\'))
-				d1 := kernel.control_or_high16(v1, true) | simd.lanes_eq(v1, JSON_V('"')) | simd.lanes_eq(v1, JSON_V('\\'))
+				d0 := kernel.control_or_high(v0, true) | simd.lanes_eq(v0, JSON_V('"')) | simd.lanes_eq(v0, JSON_V('\\'))
+				d1 := kernel.control_or_high(v1, true) | simd.lanes_eq(v1, JSON_V('"')) | simd.lanes_eq(v1, JSON_V('\\'))
 				clean := !kernel.any_lane16(d0 | d1)
 			}
 			if clean {

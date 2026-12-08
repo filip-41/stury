@@ -1,25 +1,24 @@
-// `intrinsics` and `simd` are unused when `NO_SIMD` is true, where scans run byte loops.
+// `intrinsics` and `simd` are unused under `NO_SIMD`.
 #+vet !unused-imports
 package kernel
 
 import "base:intrinsics"
 import "core:simd"
 
-// Returns a bitmask of non-escape bytes immediately following an odd run of `escape` bits.
-// `odd^` must be 0 or 1 and carries an open odd run across 64-byte blocks.
+// Non-escape bytes right after an odd run of `escape` bits.
+// `odd^` must be 0 or 1 and carries an open run across 64-byte blocks.
 @(require_results)
 escaped :: #force_inline proc "contextless" (escape: u64, odd: ^u64) -> u64 {
-	// Borrowing across each run flips the ODD pattern on every opening escape and the byte it escapes.
+	// Borrow across each run flips ODD on every opening escape and the byte it escapes.
 	ODD :: u64(0xAAAA_AAAA_AAAA_AAAA)
-	candidates := escape &~ odd^
+	prev := odd^
+	candidates := escape &~ prev
 	opens := ((candidates << 1 | ODD) - candidates) ~ ODD
-	after := opens ~ (escape | odd^)
 	odd^ = (opens & escape) >> 63
-	return after &~ escape
+	return (opens ~ prev) &~ escape
 }
 
-// Returns a mask where bit `i` is the XOR of bits `0..=i` of `x` (marks quoted spans from quote bits).
-// Uses carry-less multiply on `.V3` and `PMULL` targets, otherwise shift-XOR. Requires `FEATURES[T]`.
+// Bit `i` is XOR of bits `0..=i` (marks quoted spans). Callers must carry `FEATURES[T]`.
 @(require_results)
 prefix_xor :: #force_inline proc "contextless" ($T: Tier, x: u64) -> u64 {
 	when T != Tier(0) {
@@ -38,20 +37,17 @@ prefix_xor :: #force_inline proc "contextless" ($T: Tier, x: u64) -> u64 {
 	}
 }
 
-// Returns the index of the first byte equal to `c` in `src`, or -1.
 @(require_results)
 index_byte :: #force_inline proc "contextless" (src: []u8, c: u8) -> int {
 	return scan(src, c, .Forward)
 }
 
-// Returns the index of the last byte equal to `c` in `src`, or -1.
 @(require_results)
 last_index_byte :: #force_inline proc "contextless" (src: []u8, c: u8) -> int {
 	return scan(src, c, .Back)
 }
 
-// Returns the index of the first occurrence of `needle` in `haystack`, or -1.
-// Returns 0 when `needle` is empty.
+// First occurrence of `needle` in `haystack`, -1 if absent, 0 if `needle` is empty.
 @(require_results)
 index_bytes :: proc "contextless" (haystack, needle: []u8) -> int {
 	nlen := len(needle)
@@ -67,8 +63,7 @@ index_bytes :: proc "contextless" (haystack, needle: []u8) -> int {
 	return scan_bytes(haystack, needle)
 }
 
-// Inner `index_bytes` loop for `2 <= len(needle) <= len(haystack)`.
-// `#no_bounds_check` relies on `0 <= i < limit <= len(haystack)` for the `NO_SIMD` subslice.
+// Precondition: 2 <= len(needle) <= len(haystack).
 @(private, require_results)
 index_bytes_loop :: #force_inline proc "contextless" (haystack, needle: []u8, $BULK: bool) -> int #no_bounds_check {
 	nlen := len(needle)
@@ -149,19 +144,18 @@ bytes_equal :: #force_inline proc "contextless" (a, b: [^]u8, n: int) -> bool {
 	return true
 }
 
-// Returns the number of bytes equal to `c` in `src`.
 @(require_results)
 count_byte :: proc "contextless" (src: []u8, c: u8) -> int {
 	return scan(src, c, .Count)
 }
 
-// Returns the number of non-continuation bytes (`10xxxxxx`) in `src` (the UTF-8 code point count for valid UTF-8).
+// Non-continuation bytes (UTF-8 code point count for valid UTF-8).
 @(require_results)
 count_chars :: proc "contextless" (src: []u8) -> int {
 	return len(src) - scan(src, 0, .Continuations)
 }
 
-// Counts bytes equal to `c` (or UTF-8 continuations when `CONT` is true), flushing byte lanes every 255 blocks.
+// Flushes 8-bit lane accumulators every 255 blocks before they overflow.
 @(private = "file")
 count_lanes :: #force_inline proc "contextless" ($T: Tier, src: []u8, $CONT: bool, c: u8) -> (n: int) {
 	when NO_SIMD {
@@ -187,7 +181,7 @@ count_lanes :: #force_inline proc "contextless" ($T: Tier, src: []u8, $CONT: boo
 				}
 			}
 			when ODIN_ARCH == .amd64 {
-				// Separate per-vector reductions let LLVM emit psadbw/vpsadbw on x86.
+				// Separate per-vector reductions let LLVM emit psadbw/vpsadbw.
 				#unroll for v in acc {
 					n += int(simd.reduce_add_ordered(cast(#simd[N]u16)v))
 				}
@@ -207,7 +201,7 @@ count_lanes :: #force_inline proc "contextless" ($T: Tier, src: []u8, $CONT: boo
 			if v, live, ok := head16(p[at:], len(src) - at); ok {
 				acc -= simd.bit_and(hits(v, CONT, c), live)
 			} else {
-				// Masking with 15 proves trip count < 16 so LLVM does not auto-vectorize this cold tail.
+				// Mask with 15 so LLVM sees trip count < 16 and skips auto-vectorization.
 				for k in 0 ..< ((len(src) - at) & 15) {
 					when CONT {
 						n += int(p[at + k] & 0xC0 == 0x80)
@@ -222,13 +216,12 @@ count_lanes :: #force_inline proc "contextless" ($T: Tier, src: []u8, $CONT: boo
 }
 
 when !NO_SIMD {
-	// Returns 0xFF in lanes matching `c` (or UTF-8 continuations when `CONT` is true).
 	@(private = "file")
 	hits :: #force_inline proc "contextless" (v: #simd[$N]u8, $CONT: bool, c: u8) -> #simd[N]u8 {
 		U :: #simd[N]u8
 		I :: #simd[N]i8
 		when CONT {
-			// Signed < -64 (0xC0) selects 0x80..0xBF (10xxxxxx).
+			// Signed < -64 (0xC0) matches 0x80..0xBF (10xxxxxx).
 			return simd.lanes_lt(transmute(I)v, I(-64))
 		} else {
 			return simd.lanes_eq(v, U(c))
@@ -241,21 +234,18 @@ is_ws :: #force_inline proc "contextless" (c: u8) -> bool {
 	return c == ' ' || c == '\n' || c == '\r' || c == '\t'
 }
 
-// Returns true for markup whitespace (`is_ws` plus '\f').
 @(require_results)
 is_markup_ws :: #force_inline proc "contextless" (c: u8) -> bool {
 	return is_ws(c) || c == '\f'
 }
 
-// Advances `p` past ASCII whitespace up to `end`.
-// Kept inline so walk states avoid register spills. Requires `FEATURES[Tier(0)]` (or x86-64-v2 floor) on amd64.
+// Kept inline so walk states avoid spills. Needs `FEATURES[Tier(0)]` on amd64.
 @(require_results)
 skip_ws :: #force_inline proc "contextless" (p, end: [^]u8) -> [^]u8 {
 	return skip_ws_tier(Tier(0), p, end)
 }
 
-// Advances `p` past ASCII whitespace up to `end` using tier `T`'s register width.
-// Requires `FEATURES[T]` on amd64.
+// Needs `FEATURES[T]` on amd64.
 @(require_results)
 skip_ws_tier :: #force_inline proc "contextless" ($T: Tier, p, end: [^]u8) -> [^]u8 {
 	q := p
@@ -307,7 +297,7 @@ skip_ws_tier :: #force_inline proc "contextless" ($T: Tier, p, end: [^]u8) -> [^
 
 when !NO_SIMD {
 	when ODIN_ARCH == .arm64 {
-		// 32-byte lookup table indexed by `b - 9`: 0xFF at '\t' (0), '\n' (1), '\r' (4), and ' ' (23 = 16 + 7).
+		// Indexed by `b - 9`: 0xFF at '\t' (0), '\n' (1), '\r' (4), and ' ' (23 = 16 + 7).
 		@(private = "file")
 		ws_mask_arm64 :: #force_inline proc "contextless" (b: Block) -> Block {
 			WS_LO :: V{0 = 0xFF, 1 = 0xFF, 4 = 0xFF}
@@ -324,7 +314,7 @@ when !NO_SIMD {
 		@(private = "file", rodata)
 		WS_BY_LOW := V{0 = ' ', 9 = '\t', 10 = '\n', 13 = '\r'}
 
-		// Returns 0 in ASCII whitespace lanes, as each whitespace byte has a unique low nibble.
+		// Zero in whitespace lanes; each whitespace byte has a distinct low nibble.
 		@(private = "file")
 		ws_other :: #force_inline proc "contextless" ($T: Tier, b: Block) -> Block {
 			N :: VECTOR_BYTES[T]
@@ -332,7 +322,7 @@ when !NO_SIMD {
 			w := transmute([64 / N]U)b
 			r: [64 / N]U
 			#unroll for i in 0 ..< 64 / N {
-				// On amd64 `pshufb`/`vpshufb` ignores bits 4..6 and zeroes bytes >= 0x80 (none of which are whitespace).
+				// pshufb/vpshufb ignores bits 4..6 and zeroes >= 0x80 (not whitespace).
 				index := w[i] if ODIN_ARCH == .amd64 else simd.bit_and(w[i], U(0x0f))
 				r[i] = simd.bit_xor(lookup(T, WS_BY_LOW, index), w[i])
 			}

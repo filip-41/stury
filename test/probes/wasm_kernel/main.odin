@@ -115,8 +115,10 @@ check_byte_set :: proc "contextless" () -> i32 {
 	m_bucket['a' / 64] |= 1 << ('a' % 64)
 	m_bucket['z' / 64] |= 1 << ('z' % 64)
 	bs_bucket := k.byte_set(m_bucket)
-	if !bs_bucket.buckets {
-		return 30
+	when !k.NO_SIMD {
+		if !bs_bucket.buckets {
+			return 30
+		}
 	}
 
 	// General 3-lookup form (10 distinct non-empty high-nibble rows).

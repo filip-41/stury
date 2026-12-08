@@ -46,8 +46,8 @@ string_item :: proc "contextless" (src: []u8, i: u64, major: u8, tolerate: bool,
 				s.fault, s.resume, s.lax = fault(n, .Truncated), pos, lax
 				return
 			}
-			if major == 3 {
-				bad, tolerated := spell.text_fault(src, pos + hl, arg, tolerate)
+			if major == 3 && !spell.ascii_16(src, pos + hl, arg) {
+				bad, tolerated := spell.text_scan(src, pos + hl, arg, tolerate)
 				if bad >= 0 {
 					s.fault = fault(pos + hl + u64(bad), .Bad_Char, .Invalid_Utf8)
 					return
@@ -81,8 +81,8 @@ string_item :: proc "contextless" (src: []u8, i: u64, major: u8, tolerate: bool,
 		return
 	}
 	s.lo, s.n, s.end, s.spelling = i + hl, arg, i + hl + arg, head_spelling(hl)
-	if major == 3 {
-		bad, lax := spell.text_fault(src, s.lo, arg, tolerate)
+	if major == 3 && !spell.ascii_16(src, s.lo, arg) {
+		bad, lax := spell.text_scan(src, s.lo, arg, tolerate)
 		if bad >= 0 {
 			s.fault = fault(i + hl + u64(bad), .Bad_Char, .Invalid_Utf8)
 		} else if lax {

@@ -3,7 +3,7 @@ package html
 import "base:intrinsics"
 import "base:runtime"
 import "core:strings"
-import "stury:lib/base/spell"
+import "stury:lib/base/kernel"
 import "stury:lib/core/docbuf"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
@@ -258,8 +258,8 @@ valid_html_bytes :: proc "contextless" (b: []u8) -> bool #no_bounds_check {
 		c := b[i]
 		if c == 0 { return false }
 		if c < 0x80 { i += 1; continue }
-		q, kind := spell.utf8_char(p[i:], end)
-		if kind != .None { return false }
+		q, step := kernel.utf8_step(p[i:], end)
+		if step != .Ok { return false }
 		i = intrinsics.ptr_sub(q, p)
 	}
 	return true

@@ -97,40 +97,6 @@ base64_encode_matches_stdlib :: proc(t: ^testing.T) {
 }
 
 @(test)
-base64_encode_tail_values :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-
-	Case :: struct {
-		raw:  [3]u8,
-		k:    int,
-		want: string,
-	}
-	cases := []Case{
-		{{0x00, 0x00, 0x00}, 3, "AAAA"},
-		{{0xFF, 0xFF, 0xFF}, 3, "////"},
-		{{0xFB, 0xEF, 0xBE}, 3, "++++"},
-		{{'f', 'o', 'o'}, 3, "Zm9v"},
-		{{'b', 'a', 'r'}, 3, "YmFy"},
-		{{0x00, 0x10, 0x83}, 3, "ABCD"},
-		{{0x14, 0xFB, 0x9C}, 3, "FPuc"},
-		{{'f', 0xFF, 0xFF}, 1, "Zg=="},
-		{{'f', 'o', 0xFF}, 2, "Zm8="},
-	}
-	buf: [8]u8
-	for tc in cases {
-		for &b in buf {
-			b = 0xCC
-		}
-		raw := tc.raw
-		spell.base64_encode_tail(&buf[0], &raw[0], tc.k)
-		testing.expect_value(t, string(buf[:4]), tc.want)
-		for i in 4 ..< len(buf) {
-			testing.expect_value(t, buf[i], u8(0xCC))
-		}
-	}
-}
-
-@(test)
 base64_valid_cases :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 

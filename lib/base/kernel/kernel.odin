@@ -3,11 +3,11 @@ package kernel
 import "base:intrinsics"
 import "core:simd"
 
-// Format-neutral SIMD primitives: 64-byte blocks, u64 bitmasks, byte classification, and whole-slice scans.
-// Format walks use 16-byte operations on all targets, and bulk loops may dispatch to a wider tier on x86-64.
+when ODIN_ENDIAN != .Little {
+	#panic("kernel requires little-endian")
+}
 
-// 64 bytes or 64 lane masks (0x00 or 0xFF), stored as four 16-byte vectors so blocks cross tier boundaries
-// in the same registers.
+// Four 16-byte vectors so blocks cross x86 tier boundaries in the same registers.
 Block :: [4]#simd[16]u8
 
 @(private)
@@ -16,13 +16,15 @@ V :: #simd[16]u8
 W :: #simd[64]u8
 @(private)
 IS_WASM :: ODIN_ARCH == .wasm32 || ODIN_ARCH == .wasm64p32
-// Targets whose scans take byte loops: all but amd64, arm64 and Wasm simd128.
+// Scalar fallback targets (everything except amd64, arm64, and Wasm simd128).
 NO_SIMD :: !(ODIN_ARCH == .amd64 || ODIN_ARCH == .arm64 || (IS_WASM && intrinsics.has_target_feature("simd128")))
+// Carry-less multiply on the floor tier: always on Apple Silicon, or arm64 with `+aes`.
+@(private)
+PMULL :: ODIN_ARCH == .arm64 && (ODIN_OS == .Darwin || intrinsics.has_target_feature("aes"))
 
-// Returns 0xFF in each lane of `b` equal to `c`.
 @(require_results)
 eq :: #force_inline proc "contextless" (b: Block, c: u8) -> Block {
-	// Per-register on arm64 (64-lane form hurts walk inlining) and Wasm (folds i8x16.eq into i8x16.bitmask).
+	// Per-register on arm64 (64-lane form hurts walk inlining) and Wasm (folds into i8x16.bitmask).
 	when ODIN_ARCH == .arm64 || IS_WASM {
 		k := V(c)
 		return {simd.lanes_eq(b[0], k), simd.lanes_eq(b[1], k), simd.lanes_eq(b[2], k), simd.lanes_eq(b[3], k)}
@@ -31,10 +33,9 @@ eq :: #force_inline proc "contextless" (b: Block, c: u8) -> Block {
 	}
 }
 
-// Returns 0xFF in each lane of `b` below `c`.
 @(require_results)
 below :: #force_inline proc "contextless" (b: Block, c: u8) -> Block {
-	// Per-register on Wasm so i8x16.lt_u folds straight into i8x16.bitmask without i8x16.lt_s.
+	// Per-register on Wasm so i8x16.lt_u folds straight into i8x16.bitmask.
 	when IS_WASM {
 		k := V(c)
 		return {simd.lanes_lt(b[0], k), simd.lanes_lt(b[1], k), simd.lanes_lt(b[2], k), simd.lanes_lt(b[3], k)}
@@ -51,38 +52,38 @@ either :: #force_inline proc "contextless" (a, b: Block) -> Block {
 @(require_results)
 is_ascii :: #force_inline proc "contextless" (b: Block) -> bool {
 	when ODIN_ARCH == .amd64 {
-		// OR halves into one 32-byte pmovmskb, as 64-lane extract_msbs emits four masks joined in GPRs.
+		// OR halves into one 32-byte pmovmskb; 64-lane extract_msbs splits into four masks.
 		h := transmute([2]#simd[32]u8)b
 		return transmute(u32)simd.extract_msbs(simd.bit_or(h[0], h[1])) == 0
 	} else {
-		// Reduce to 16 bytes (LLVM miscompiles 32-lane extract_msbs on Wasm).
+		// Reduce to 16 bytes; LLVM miscompiles 32-lane extract_msbs on Wasm.
 		return is_ascii16(simd.bit_or(simd.bit_or(b[0], b[1]), simd.bit_or(b[2], b[3])))
 	}
 }
 
-// Returns true if any lane of `m` (0x00 or 0xFF) is set.
+// Checks bit 7 (>= 0x80) of every lane; low bits are ignored.
 @(require_results)
 any_lane :: #force_inline proc "contextless" (m: Block) -> bool {
 	return !is_ascii(m)
 }
 
+// Checks bit 7 (>= 0x80) of every lane; low bits are ignored.
 @(require_results)
 any_lane16 :: #force_inline proc "contextless" (m: V) -> bool {
 	return !is_ascii16(m)
 }
 
-// Sliding mask window: LIVE_LANES[64 - n:] starts with n bytes of 0xFF followed by zeros.
+// LIVE_LANES[64 - n:] starts with n bytes of 0xFF followed by zeros.
 @(private = "file", rodata)
 LIVE_LANES := [128]u8{0 ..< 64 = 0xFF, 64 ..< 128 = 0}
 
-// Returns a 16-byte mask with the first `n` lanes set to 0xFF (0 <= n <= 16).
-// `#no_bounds_check` relies on `64 - n` staying within `LIVE_LANES`.
+// First `n` lanes 0xFF, rest 0 (0 <= n <= 16).
 @(require_results)
 live16 :: #force_inline proc "contextless" (n: int) -> V #no_bounds_check {
 	return load16(raw_data(LIVE_LANES[64 - n:]))
 }
 
-// True when reading `size` bytes at `p` stays within `p`'s 4 KiB page (always false under sanitizers).
+// Stays inside `p`'s 4 KiB page; off under sanitizers.
 @(private = "file", require_results)
 over_read :: #force_inline proc "contextless" (p: [^]u8, $size: uintptr) -> bool where size > 0, size <= 4096 {
 	when ODIN_SANITIZER_FLAGS != {} {
@@ -92,8 +93,7 @@ over_read :: #force_inline proc "contextless" (p: [^]u8, $size: uintptr) -> bool
 	}
 }
 
-// Loads 16 bytes at `src` with a mask for its first `n` lanes (0 < n < 16), or `ok = false` if over-reading
-// could cross a page boundary. Lanes past `n` hold whatever follows in memory.
+// Page-safe 16-byte over-read for 0 < n < 16; lanes past `n` are garbage and masked by `live`.
 @(require_results)
 head16 :: #force_inline proc "contextless" (src: [^]u8, n: int) -> (v, live: V, ok: bool) {
 	if !over_read(src, 16) {
@@ -102,8 +102,7 @@ head16 :: #force_inline proc "contextless" (src: [^]u8, n: int) -> (v, live: V, 
 	return load16(src), live16(n), true
 }
 
-// Loads `src[lo:]` zero-padded to 64 bytes (0 <= lo < len(src), len(src) - lo < 64).
-// Uses a masked page-safe over-read when possible, otherwise copies into a zeroed stack buffer.
+// Zero-padded 64-byte tail load (0 <= lo < len(src), len(src) - lo < 64).
 @(require_results)
 load_padded :: #force_inline proc "contextless" (src: []u8, lo: int) -> Block #no_bounds_check {
 	n := len(src) - lo
@@ -116,38 +115,36 @@ load_padded :: #force_inline proc "contextless" (src: []u8, lo: int) -> Block #n
 	return load(raw_data(buf[:]))
 }
 
-// Loads 64 bytes from `src[lo:]`, zero-padding past `len(src)` (0 <= lo < len(src)).
+// 64 bytes from `src[lo:]`, zero-padded past end (0 <= lo < len(src)).
 @(require_results)
 load_block :: #force_inline proc "contextless" (src: []u8, lo: int) -> Block {
-	// Merge through one 64-lane vector so x86 and Wasm avoid extra register moves/spills.
+	// Merge as one 64-lane vector to avoid extra register moves on x86 and Wasm.
 	w := transmute(W)load(raw_data(src)[lo:]) if len(src) - lo >= 64 else transmute(W)load_padded(src, lo)
 	return transmute(Block)w
 }
 
-// Loads 16 unaligned bytes from `p` (caller guarantees 16 readable bytes).
+// Unaligned loads/stores; callers guarantee the bytes at `p` are readable/writable.
+
 @(require_results)
 load16 :: #force_inline proc "contextless" (p: [^]u8) -> V {
 	return intrinsics.unaligned_load((^V)(p))
 }
 
-// Loads 32 unaligned bytes from `p` (caller guarantees 32 readable bytes).
 @(require_results)
 load32 :: #force_inline proc "contextless" (p: [^]u8) -> #simd[32]u8 {
 	return intrinsics.unaligned_load((^#simd[32]u8)(p))
 }
 
-// Loads 8 unaligned bytes from `p` as a little-endian u64 (caller guarantees 8 readable bytes).
 @(require_results)
 load8 :: #force_inline proc "contextless" (p: [^]u8) -> u64 {
 	return u64(intrinsics.unaligned_load((^u64le)(p)))
 }
 
-// Stores 16 unaligned bytes to `p` (caller guarantees 16 writable bytes).
 store16 :: #force_inline proc "contextless" (p: [^]u8, v: V) {
 	intrinsics.unaligned_store((^V)(p), v)
 }
 
-// Copies `n` non-overlapping bytes from `src` to `dst` (`n >= 0`), using overlapping head/tail loads for <= 32 bytes.
+// Non-overlapping copy using overlapping head/tail loads for <= 32 bytes.
 copy_short :: #force_inline proc "contextless" (dst, src: [^]u8, n: int) {
 	switch {
 	case n > 32:
@@ -188,10 +185,10 @@ copy_short :: #force_inline proc "contextless" (dst, src: [^]u8, n: int) {
 	}
 }
 
-// Returns 0xFF in lanes holding control bytes (< 0x20), bytes >= 0x80, and 0x7F when `del` is true.
+// 0xFF where lane < 0x20, >= 0x80, or 0x7F when `del` is true.
 @(require_results)
-control_or_high16 :: #force_inline proc "contextless" (v: V, $del: bool) -> V {
-	I :: #simd[16]i8
+control_or_high :: #force_inline proc "contextless" (v: #simd[$N]u8, $del: bool) -> #simd[N]u8 {
+	I :: #simd[N]i8
 	when del {
 		return simd.lanes_lt(transmute(I)(v + 1), I(0x21))
 	} else {
@@ -199,26 +196,13 @@ control_or_high16 :: #force_inline proc "contextless" (v: V, $del: bool) -> V {
 	}
 }
 
-// Returns 0xFF in lanes of a 32-byte vector holding control bytes (< 0x20), bytes >= 0x80, and 0x7F when `del` is true.
-@(require_results)
-control_or_high32 :: #force_inline proc "contextless" (v: #simd[32]u8, $del: bool) -> #simd[32]u8 {
-	I :: #simd[32]i8
-	when del {
-		return simd.lanes_lt(transmute(I)(v + 1), I(0x21))
-	} else {
-		return simd.lanes_lt(transmute(I)v, I(0x20))
-	}
-}
-
-// Two 16-byte lookup tables classifying bytes into up to 8 bit-sets via `lo[b & 15] & hi[b >> 4]`.
-// Exact as long as all distinct non-empty (set, low-nibble-subset) buckets fit in 8 bits.
+// Classifies bytes into up to 8 bit-sets via `lo[b & 15] & hi[b >> 4]`.
 Nibble_Table :: struct {
 	lo, hi: V,
 }
 #assert(size_of(Nibble_Table) == 32)
 
-// Classifies each byte of `b` using `t`, one tier-width register at a time.
-// On amd64, callers must carry `@(enable_target_feature = FEATURES[T])` so `lookup` inlines as `pshufb`/`vpshufb`.
+// On amd64, callers need `@(enable_target_feature = FEATURES[T])` so `lookup` inlines.
 @(require_results)
 classes :: #force_inline proc "contextless" ($T: Tier, b: Block, t: Nibble_Table) -> Block {
 	N :: VECTOR_BYTES[T]
@@ -231,10 +215,9 @@ classes :: #force_inline proc "contextless" ($T: Tier, b: Block, t: Nibble_Table
 	return transmute(Block)c
 }
 
-// Returns 0xFF in each lane of `c` sharing at least one bit with `bits`.
 @(require_results)
 has :: #force_inline proc "contextless" (c: Block, bits: u8) -> Block {
-	// 64-lane form lets amd64 `.V3` emit two 32-byte AVX2 ops; per-register on arm64 and Wasm (folds into bitmask).
+	// 64-lane form lets amd64 .V3 emit two 32-byte ops; per-register on arm64/Wasm folds into bitmask.
 	when ODIN_ARCH == .amd64 {
 		return transmute(Block)simd.lanes_ne(simd.bit_and(transmute(W)c, W(bits)), W(0))
 	} else {

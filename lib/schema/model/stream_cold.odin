@@ -401,17 +401,9 @@ stream_number_text :: proc(h: ^Stream_Loader, t: tape.Token, buf: []u8) -> (s: s
 		}
 	}
 	if rules.valid_decimal_text(raw) { return raw, false, true, false }
-	Noted_Alloc :: struct { backing: runtime.Allocator, refused: bool }
-	noted_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, align: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
-		n := (^Noted_Alloc)(data)
-		out, err := n.backing.procedure(n.backing.data, mode, size, align, old, old_size, loc)
-		if err == .Out_Of_Memory { n.refused = true }
-		return out, err
-	}
-	na := Noted_Alloc{backing = h.scratch}
-	ns, nown, nok := rules.normalize_decimal_text(raw, buf, {noted_proc, &na})
-	if !nok && na.refused { h.oom = true }
-	return ns if nok else "", nown if nok else false, nok, false
+	ns, nown, nst := rules.normalize_decimal_text(raw, buf, h.scratch)
+	if nst == .Out_Of_Memory { h.oom = true }
+	return ns, nown, nst == .Ok, false
 }
 
 @(private, cold)

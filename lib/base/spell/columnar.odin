@@ -2,19 +2,16 @@ package spell
 
 import "base:intrinsics"
 
-// Shared temporal, decimal (128-bit and 256-bit), and UUID formatters for columnar formats.
+// Temporal and fixed-scale 64/128/256-bit decimal formatters for columnar formats (Arrow, Parquet).
 
-// Bounds for proleptic Gregorian day numbers that guarantee zero i64 overflow in Howard Hinnant's civil calendar math
-// (covers roughly +/- 1 trillion years).
+// Proleptic Gregorian day bound (~+/-1e12 years) that keeps `civil_from_days_i64` overflow-free.
 @(private = "file")
 MAX_CIVIL_DAYS :: i64(365_242_500_000_000)
 
-// Safe decimal scale bounds to avoid unbounded trailing-zero expansion or silent truncation.
 @(private = "file")
 MAX_DECIMAL_SCALE :: i32(128)
 
-// Formats a proleptic Gregorian date from `days` since 1970-01-01 as `[-]YYYY...-MM-DD`.
-// Years outside 0000..=9999 are formatted with their full decimal digits (no modulo truncation).
+// Formats proleptic Gregorian `days` since 1970-01-01 as `[-]YYYY...-MM-DD`.
 @(require_results)
 format_date_days :: proc "contextless" (days: i64, buf: []u8) -> (n: int, ok: bool) #no_bounds_check {
 	if days < -MAX_CIVIL_DAYS || days > MAX_CIVIL_DAYS {
@@ -39,8 +36,7 @@ format_date_days :: proc "contextless" (days: i64, buf: []u8) -> (n: int, ok: bo
 	ydig: [24]u8 = ---
 	yn := put_u64(&ydig[0], uy)
 	pad := max(4 - yn, 0)
-	need := int(neg) + pad + yn + 6 // "-MM-DD"
-	if len(buf) < need {
+	if len(buf) < int(neg) + pad + yn + 6 {
 		return 0, false
 	}
 	p := 0
@@ -54,80 +50,79 @@ format_date_days :: proc "contextless" (days: i64, buf: []u8) -> (n: int, ok: bo
 	return p, true
 }
 
-// Formats validated seconds-in-day (`0 <= secs_in_day < 86400`) and fractional sub-second units (`0 <= frac < 10^frac_digits`).
+// Caller ensures `secs_in_day < 86400`, `0 <= frac_digits <= 9`, and `frac < 10^frac_digits`.
 @(private = "file", require_results)
-format_time_parts :: proc "contextless" (secs_in_day: i64, frac: i64, frac_digits: int, is_utc: bool, buf: []u8) -> (n: int, ok: bool) #no_bounds_check {
-	if secs_in_day < 0 || secs_in_day >= 86400 || frac < 0 || frac_digits < 0 || frac_digits > 9 {
-		return 0, false
-	}
-	if frac_digits == 0 && frac != 0 {
-		return 0, false
-	}
-	digits: [9]u8
+format_time_parts :: proc "contextless" (secs_in_day, frac: u32, frac_digits: int, is_utc: bool, buf: []u8) -> (n: int, ok: bool) #no_bounds_check {
 	trim := 0
-	if frac_digits > 0 && frac != 0 {
-		f := frac
-		for k := frac_digits - 1; k >= 0; k -= 1 {
-			digits[k] = u8('0' + f % 10)
-			f /= 10
-		}
-		if f != 0 {
-			return 0, false
-		}
+	f := frac
+	if frac_digits > 0 && f != 0 {
 		trim = frac_digits
-		for trim > 0 && digits[trim - 1] == '0' {
+		for f % 10 == 0 {
+			f /= 10
 			trim -= 1
 		}
 	}
-	need := 8 + (1 + trim if trim > 0 else 0) + (1 if is_utc else 0)
+	need := 8 + (1 + trim if trim > 0 else 0) + int(is_utc)
 	if len(buf) < need {
 		return 0, false
 	}
-	h := int(secs_in_day / 3600)
-	m := int((secs_in_day / 60) % 60)
-	s := int(secs_in_day % 60)
-	p := 0
-	put_2d(buf, p, h); p += 2
-	buf[p] = ':'; p += 1
-	put_2d(buf, p, m); p += 2
-	buf[p] = ':'; p += 1
-	put_2d(buf, p, s); p += 2
+	h := secs_in_day / 3600
+	rem := secs_in_day % 3600
+	put_2d(buf, 0, int(h))
+	buf[2] = ':'
+	put_2d(buf, 3, int(rem / 60))
+	buf[5] = ':'
+	put_2d(buf, 6, int(rem % 60))
+	p := 8
 	if trim > 0 {
-		buf[p] = '.'; p += 1
-		copy(buf[p:], digits[:trim]); p += trim
+		buf[8] = '.'
+		for k := trim - 1; k >= 0; k -= 1 {
+			buf[9 + k] = u8('0' + f % 10)
+			f /= 10
+		}
+		p = 9 + trim
 	}
 	if is_utc {
-		buf[p] = 'Z'; p += 1
+		buf[p] = 'Z'
+		p += 1
 	}
 	return p, true
 }
 
-// Formats a time-of-day value `val` in units of `1 / div` seconds (`div` = 1, 1e3, 1e6, or 1e9).
-// Rejects negative values and values >= 86400 seconds instead of silently wrapping.
+// Formats a time-of-day `val` in units of `10^-frac_digits` seconds (`0 <= frac_digits <= 9`).
+// Rejects negative values and values >= 86400 s.
 @(require_results)
-format_time_of_day :: proc "contextless" (val: i64, div: i64, frac_digits: int, is_utc: bool, buf: []u8) -> (n: int, ok: bool) #no_bounds_check {
-	if div <= 0 || val < 0 {
+format_time_of_day :: proc "contextless" (val: i64, frac_digits: int, is_utc: bool, buf: []u8) -> (n: int, ok: bool) {
+	if val < 0 || frac_digits < 0 || frac_digits > 9 {
 		return 0, false
 	}
-	secs := val / div
+	secs, frac := val, i64(0)
+	if frac_digits > 0 {
+		div := i64(POW10_U64[frac_digits])
+		secs = val / div
+		frac = val % div
+	}
 	if secs >= 86400 {
 		return 0, false
 	}
-	frac := val % div
-	return format_time_parts(secs, frac, frac_digits, is_utc, buf)
+	return format_time_parts(u32(secs), u32(frac), frac_digits, is_utc, buf)
 }
 
-// Formats a signed epoch timestamp `val` in units of `1 / div` seconds (`div` = 1, 1e3, 1e6, or 1e9) as ISO-8601/RFC 3339.
+// Formats a signed epoch timestamp `val` in units of `10^-frac_digits` seconds (`0 <= frac_digits <= 9`) as ISO-8601.
 @(require_results)
-format_timestamp :: proc "contextless" (val: i64, div: i64, frac_digits: int, is_utc: bool, buf: []u8) -> (n: int, ok: bool) #no_bounds_check {
-	if div <= 0 {
+format_timestamp :: proc "contextless" (val: i64, frac_digits: int, is_utc: bool, buf: []u8) -> (n: int, ok: bool) #no_bounds_check {
+	if frac_digits < 0 || frac_digits > 9 {
 		return 0, false
 	}
-	secs := val / div
-	frac := val % div
-	if frac < 0 {
-		frac += div
-		secs -= 1
+	secs, frac := val, i64(0)
+	if frac_digits > 0 {
+		div := i64(POW10_U64[frac_digits])
+		secs = val / div
+		frac = val % div
+		if frac < 0 {
+			frac += div
+			secs -= 1
+		}
 	}
 	days := secs / 86400
 	rem := secs % 86400
@@ -140,15 +135,15 @@ format_timestamp :: proc "contextless" (val: i64, div: i64, frac_digits: int, is
 		return 0, false
 	}
 	buf[dn] = 'T'
-	tn, tok := format_time_parts(rem, frac, frac_digits, is_utc, buf[dn + 1:])
+	tn, tok := format_time_parts(u32(rem), u32(frac), frac_digits, is_utc, buf[dn + 1:])
 	if !tok {
 		return 0, false
 	}
 	return dn + 1 + tn, true
 }
 
-// Formats unsigned decimal digits `dig` (with no leading zeros except `"0"`) using sign `neg` and decimal `scale`.
-// When `dig` is `"0"` and `scale <= 0`, always emits `"0"` (never `"000"` or `"-0"`).
+// Formats unsigned digits `dig` (no leading zeros except `"0"`) with sign `neg` and decimal `scale`.
+// Zero with `scale <= 0` always formats as `"0"`.
 @(private = "file", require_results)
 format_decimal_digits :: proc "contextless" (dig: []u8, neg: bool, scale: i32, buf: []u8) -> (n: int, ok: bool) #no_bounds_check {
 	if scale < -MAX_DECIMAL_SCALE || scale > MAX_DECIMAL_SCALE || len(dig) == 0 {
@@ -164,9 +159,9 @@ format_decimal_digits :: proc "contextless" (dig: []u8, neg: bool, scale: i32, b
 	sc := int(scale)
 	need: int
 	switch {
-	case sc <= 0:       need = sign_len + len(dig) - sc
+	case sc <= 0:        need = sign_len + len(dig) - sc
 	case len(dig) <= sc: need = sign_len + 2 + sc
-	case:               need = sign_len + len(dig) + 1
+	case:                need = sign_len + len(dig) + 1
 	}
 	if len(buf) < need { return 0, false }
 	p := 0
@@ -188,8 +183,17 @@ format_decimal_digits :: proc "contextless" (dig: []u8, neg: bool, scale: i32, b
 	return p, true
 }
 
-// Formats an unsigned 128-bit magnitude with sign `neg` and decimal `scale` into `buf`.
+// Formats a signed 64-bit unscaled integer with decimal `scale` into `buf`.
 @(require_results)
+format_decimal_i64 :: proc "contextless" (val: i64, scale: i32, buf: []u8) -> (n: int, ok: bool) #no_bounds_check {
+	neg := val < 0
+	mag := (~u64(val)) + 1 if neg else u64(val)
+	digits: [24]u8 = ---
+	dn := put_u64(&digits[0], mag)
+	return format_decimal_digits(digits[:dn], neg, scale, buf)
+}
+
+@(private = "file", require_results)
 format_decimal_u128 :: proc "contextless" (mag_in: u128, neg: bool, scale: i32, buf: []u8) -> (n: int, ok: bool) #no_bounds_check {
 	CHUNK :: u128(1_000_000_000_000_000_000)
 	digits: [48]u8 = ---
@@ -227,40 +231,6 @@ negate_u256 :: #force_inline proc "contextless" (w: ^[4]u64) {
 	}
 }
 
-// Formats a two's-complement 128-bit little-endian integer with decimal `scale` into `buf`.
-@(require_results)
-format_decimal128_le :: proc "contextless" (raw16: []u8, scale: i32, buf: []u8) -> (n: int, ok: bool) #no_bounds_check {
-	if len(raw16) < 16 {
-		return 0, false
-	}
-	lo := u64(intrinsics.unaligned_load((^u64le)(raw_data(raw16))))
-	hi := u64(intrinsics.unaligned_load((^u64le)(raw_data(raw16)[8:])))
-	val := (u128(hi) << 64) | u128(lo)
-	neg := (hi >> 63) != 0
-	if neg {
-		val = (~val) + 1
-	}
-	return format_decimal_u128(val, neg, scale, buf)
-}
-
-// Formats a two's-complement 256-bit little-endian integer (`[4]u64` limbs) with decimal `scale` into `buf`.
-@(require_results)
-format_decimal256_le :: proc "contextless" (raw32: []u8, scale: i32, buf: []u8) -> (n: int, ok: bool) #no_bounds_check {
-	if len(raw32) < 32 {
-		return 0, false
-	}
-	w: [4]u64
-	w[0] = u64(intrinsics.unaligned_load((^u64le)(raw_data(raw32))))
-	w[1] = u64(intrinsics.unaligned_load((^u64le)(raw_data(raw32)[8:])))
-	w[2] = u64(intrinsics.unaligned_load((^u64le)(raw_data(raw32)[16:])))
-	w[3] = u64(intrinsics.unaligned_load((^u64le)(raw_data(raw32)[24:])))
-	neg := (w[3] >> 63) != 0
-	if neg {
-		negate_u256(&w)
-	}
-	return format_decimal_u256(w, neg, scale, buf)
-}
-
 @(private = "file", require_results)
 format_decimal_u256 :: proc "contextless" (w_in: [4]u64, neg: bool, scale: i32, buf: []u8) -> (n: int, ok: bool) #no_bounds_check {
 	BASE :: u128(1_000_000_000)
@@ -268,7 +238,7 @@ format_decimal_u256 :: proc "contextless" (w_in: [4]u64, neg: bool, scale: i32, 
 	if w[2] == 0 && w[3] == 0 {
 		return format_decimal_u128((u128(w[1]) << 64) | u128(w[0]), neg, scale, buf)
 	}
-	digits: [81]u8 = --- // 9 chunks * 9 digits = 81 >= 78 decimal digits of 2^256
+	digits: [81]u8 = --- // 9 chunks * 9 digits >= 78 digits of 2^256
 	k := len(digits)
 	for w[0] != 0 || w[1] != 0 || w[2] != 0 || w[3] != 0 {
 		rem := u64(0)
@@ -278,10 +248,11 @@ format_decimal_u256 :: proc "contextless" (w_in: [4]u64, neg: bool, scale: i32, 
 			rem = u64(cur % BASE)
 		}
 		if w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == 0 {
-			top: [24]u8 = ---
-			tn := put_u64(&top[0], rem)
-			k -= tn
-			copy(digits[k:], top[:tn])
+			for rem != 0 {
+				k -= 1
+				digits[k] = u8('0' + u8(rem % 10))
+				rem /= 10
+			}
 		} else {
 			for _ in 0 ..< 9 {
 				k -= 1
@@ -293,9 +264,30 @@ format_decimal_u256 :: proc "contextless" (w_in: [4]u64, neg: bool, scale: i32, 
 	return format_decimal_digits(digits[k:], neg, scale, buf)
 }
 
-// Formats a big-endian two's-complement decimal (1..=32 bytes, e.g. Parquet DECIMAL) with `scale` into `buf`.
+// Formats a two's-complement decimal integer with `scale` into `buf`.
+// Big-endian accepts 1..=32 bytes (Parquet); little-endian accepts exactly 16 or 32 bytes (Arrow).
 @(require_results)
-format_decimal_be_bytes :: proc "contextless" (raw: []u8, scale: i32, buf: []u8) -> (n: int, ok: bool) #no_bounds_check {
+format_decimal_bytes :: proc "contextless" (raw: []u8, scale: i32, big_endian: bool, buf: []u8) -> (n: int, ok: bool) #no_bounds_check {
+	if !big_endian {
+		switch len(raw) {
+		case 16:
+			lo := u64(intrinsics.unaligned_load((^u64le)(raw_data(raw))))
+			hi := u64(intrinsics.unaligned_load((^u64le)(raw_data(raw)[8:])))
+			val := (u128(hi) << 64) | u128(lo)
+			neg := (hi >> 63) != 0
+			if neg { val = (~val) + 1 }
+			return format_decimal_u128(val, neg, scale, buf)
+		case 32:
+			w: [4]u64 = ---
+			for limb in 0 ..< 4 {
+				w[limb] = u64(intrinsics.unaligned_load((^u64le)(raw_data(raw)[limb * 8:])))
+			}
+			neg := (w[3] >> 63) != 0
+			if neg { negate_u256(&w) }
+			return format_decimal_u256(w, neg, scale, buf)
+		}
+		return 0, false
+	}
 	if len(raw) == 0 || len(raw) > 32 {
 		return 0, false
 	}
@@ -308,7 +300,7 @@ format_decimal_be_bytes :: proc "contextless" (raw: []u8, scale: i32, buf: []u8)
 		mag := (~acc) + 1 if neg else acc
 		return format_decimal_u128(mag, neg, scale, buf)
 	}
-	// Sign-extend into 32 big-endian bytes, then load 4 little-endian u64 limbs.
+	// Sign-extend to 32 big-endian bytes, then read 4 little-endian u64 limbs.
 	padded: [32]u8 = ---
 	fill := u8(0xFF) if neg else u8(0x00)
 	pad_n := 32 - len(raw)
@@ -316,7 +308,7 @@ format_decimal_be_bytes :: proc "contextless" (raw: []u8, scale: i32, buf: []u8)
 		padded[i] = fill
 	}
 	copy(padded[pad_n:], raw)
-	w: [4]u64
+	w: [4]u64 = ---
 	for limb in 0 ..< 4 {
 		w[limb] = u64(intrinsics.unaligned_load((^u64be)(&padded[(3 - limb) * 8])))
 	}
@@ -324,24 +316,4 @@ format_decimal_be_bytes :: proc "contextless" (raw: []u8, scale: i32, buf: []u8)
 		negate_u256(&w)
 	}
 	return format_decimal_u256(w, neg, scale, buf)
-}
-
-// Formats a 16-byte big-endian RFC 4122 UUID as 36 lowercase hyphenated ASCII bytes.
-@(require_results)
-format_uuid :: proc "contextless" (raw16: []u8, buf: []u8) -> (n: int, ok: bool) #no_bounds_check {
-	if len(raw16) < 16 || len(buf) < 36 {
-		return 0, false
-	}
-	hex := "0123456789abcdef"
-	p := 0
-	for b, i in raw16[:16] {
-		if i == 4 || i == 6 || i == 8 || i == 10 {
-			buf[p] = '-'
-			p += 1
-		}
-		buf[p] = hex[b >> 4]
-		buf[p + 1] = hex[b & 0x0F]
-		p += 2
-	}
-	return p, true
 }

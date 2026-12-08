@@ -56,7 +56,7 @@ cbor_key :: proc "contextless" (name: string, dst: []u8) -> int {
 		return 0
 	}
 	if dst == nil {
-		if _, ok := kernel.utf8_valid_fast(transmute([]u8)name); !ok {
+		if !kernel.utf8_valid(transmute([]u8)name) {
 			return 0
 		}
 	}
@@ -401,7 +401,7 @@ cbor_put_text_inline :: #force_inline proc "contextless" (p: [^]u8, s: string) -
 cbor_make_sort_key :: proc "contextless" (dk: typed.Direct_Key) -> (k: Cbor_Sort_Key, ok: bool) #no_bounds_check {
 	switch dk.kind {
 	case .Text:
-		if _, vok := kernel.utf8_valid_fast(transmute([]u8)dk.text); !vok {
+		if !kernel.utf8_valid(transmute([]u8)dk.text) {
 			return {}, false
 		}
 		k.head_len = u8(cbor_put_head(&k.head[0], 3, u64(len(dk.text))))
@@ -442,7 +442,7 @@ cbor_key_less_bytes :: #force_inline proc "contextless" (a, b: ^Cbor_Sort_Key, $
 cbor_make_text_sort_key :: proc "contextless" (dk: typed.Direct_Key) -> (k: Cbor_Text_Sort_Key, ok: bool) #no_bounds_check {
 	switch dk.kind {
 	case .Text:
-		if _, vok := kernel.utf8_valid_fast(transmute([]u8)dk.text); !vok {
+		if !kernel.utf8_valid(transmute([]u8)dk.text) {
 			return {}, false
 		}
 		k.head_len = u8(cbor_put_head(&k.head[0], 3, u64(len(dk.text))))
@@ -524,7 +524,7 @@ cbor_put_string_sync :: #force_no_inline proc(fc: ^write.Fast_Out, buf, p, limit
 			acc |= tail
 			kernel.store16(dst[n - 16:], tail)
 			if !kernel.is_ascii16(acc) {
-				if _, ok := kernel.utf8_valid_fast(transmute([]u8)s); !ok {
+				if !kernel.utf8_valid(transmute([]u8)s) {
 					return buf, p, limit, false
 				}
 			}
@@ -532,7 +532,7 @@ cbor_put_string_sync :: #force_no_inline proc(fc: ^write.Fast_Out, buf, p, limit
 			return buf, p[2 + n:], limit, true
 		}
 	}
-	if _, ok := kernel.utf8_valid_fast(transmute([]u8)s); !ok {
+	if !kernel.utf8_valid(transmute([]u8)s) {
 		return buf, p, limit, false
 	}
 	if uintptr(p) <= uintptr(limit) && uintptr(9 + n) <= uintptr(limit) - uintptr(p) {

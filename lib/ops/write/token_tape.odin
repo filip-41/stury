@@ -232,7 +232,7 @@ token_tape_push :: #force_inline proc(t: ^Token_Tape, kind: Token_Kind, text: st
 @(private = "file", require_results)
 token_text_ok :: #force_inline proc "contextless" (kind: Token_Kind, text: string, allow_nonfinite := false) -> (spelling: u16, ok: bool) {
 	if kind == .Key || kind == .String {
-		ascii, valid := kernel.utf8_valid_fast(transmute([]u8)text)
+		valid, ascii := kernel.utf8_valid(transmute([]u8)text)
 		return tape.SPELLING_ASCII if ascii else 0, valid
 	}
 	if kind != .Number {

@@ -241,8 +241,8 @@ normalize_xsd_decimal :: proc(c: ^Xsd_Compiler, raw: string) -> (norm: string, o
 	if rules.valid_decimal_text(t) { return t[1:] if t[0] == '+' else t, true }
 	dst, aerr := make([]u8, len(t) + 2, c.b.scratch)
 	if aerr != nil { db_note_alloc_fail(&c.b); return "", false }
-	s, _, nok := rules.normalize_decimal_text(t, dst, {})
-	if !nok { return "", false }
+	s, _, nst := rules.normalize_decimal_text(t, dst, {})
+	if nst != .Ok { return "", false }
 	return s, true
 }
 

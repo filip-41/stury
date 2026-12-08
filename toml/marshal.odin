@@ -519,7 +519,7 @@ toml_put_string_sync :: #force_no_inline proc(ft: ^Fast_Toml, buf, p, _limit: [^
 		return sc, sc, sc, true
 	}
 	ft.out.cursor = int(intrinsics.ptr_sub(p, buf))
-	if _, ok := kernel.utf8_valid_fast(transmute([]u8)s); !ok {
+	if !kernel.utf8_valid(transmute([]u8)s) {
 		return write.fast_resync_fail(&ft.fast)
 	}
 	_ = spell_basic_out(&ft.out, nil, s, false, ft.ascii, true)

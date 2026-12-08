@@ -261,8 +261,11 @@ escape5 :: #force_inline proc "contextless" (e, end: [^]u8, tol: tape.Tolerances
 	case c < 0x80:
 		return q[1:], .None, false
 	}
-	q, kind = spell.utf8_char(q, end)
-	return q, kind, false
+	r, step := kernel.utf8_step(q, end)
+	if step == .Ok {
+		return r, .None, false
+	}
+	return end if step == .Truncated else q, .Truncated if step == .Truncated else .Bad_Char, false
 }
 
 // The state at a single-quoted JSON5 string value.
@@ -468,9 +471,10 @@ ident5_char :: #force_no_inline proc "contextless" (q, end: [^]u8, start: bool) 
 		}
 		return r, true, .None
 	}
-	r, kind = spell.utf8_char(q, end)
-	if kind != .None {
-		return r, false, kind
+	step: kernel.Utf8_Step
+	r, step = kernel.utf8_step(q, end)
+	if step != .Ok {
+		return end if step == .Truncated else q, false, .Truncated if step == .Truncated else .Bad_Char
 	}
 	ch, _ := utf8.decode_rune_in_bytes(q[:intrinsics.ptr_sub(r, q)])
 	if !ident_char(ch, start) {

@@ -421,14 +421,14 @@ ascii_prefix :: proc(t: ^testing.T) {
 	}
 }
 
-// Checks `utf8_valid_fast` across empty/nil, short 1..35B, >64B, all-ASCII, and valid/invalid UTF-8 at every offset.
+// Checks `utf8_valid` (both `(ok, ascii)` and `#optional_ok`) across empty/nil, 1..35B, >64B, ASCII, and UTF-8 at every offset.
 @(test)
-utf8_valid_fast_every_length_and_offset :: proc(t: ^testing.T) {
+utf8_valid_every_length_and_offset :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	a0, ok0 := k.utf8_valid_fast(nil)
+	ok0, a0 := k.utf8_valid(nil)
 	testing.expect(t, a0 && ok0)
 	empty: []u8
-	a1, ok1 := k.utf8_valid_fast(empty)
+	ok1, a1 := k.utf8_valid(empty)
 	testing.expect(t, a1 && ok1)
 
 	lengths := [?]int{
@@ -458,8 +458,8 @@ utf8_valid_fast_every_length_and_offset :: proc(t: ^testing.T) {
 			buf[i] = u8('a' + (i % 26))
 		}
 		s := buf[:n]
-		ascii, ok := k.utf8_valid_fast(s)
-		testing.expectf(t, ascii && ok, "all-ascii len=%d: got (%v, %v)", n, ascii, ok)
+		ok, ascii := k.utf8_valid(s)
+		testing.expectf(t, ascii && ok, "all-ascii len=%d: got (%v, %v)", n, ok, ascii)
 		testing.expectf(t, k.utf8_valid(s), "all-ascii len=%d: utf8_valid false", n)
 
 		for seq in valid_seqs {
@@ -468,8 +468,8 @@ utf8_valid_fast_every_length_and_offset :: proc(t: ^testing.T) {
 			}
 			for pos in 0 ..= n - len(seq) {
 				copy(s[pos:], seq)
-				a, v := k.utf8_valid_fast(s)
-				testing.expectf(t, !a && v, "valid seq % x len=%d pos=%d: got (%v, %v)", seq, n, pos, a, v)
+				v, a := k.utf8_valid(s)
+				testing.expectf(t, !a && v, "valid seq % x len=%d pos=%d: got (%v, %v)", seq, n, pos, v, a)
 				testing.expectf(t, k.utf8_valid(s), "valid seq % x len=%d pos=%d: utf8_valid false", seq, n, pos)
 				for j in 0 ..< len(seq) {
 					s[pos + j] = u8('a' + ((pos + j) % 26))
@@ -483,8 +483,8 @@ utf8_valid_fast_every_length_and_offset :: proc(t: ^testing.T) {
 			}
 			for pos in 0 ..= n - len(seq) {
 				copy(s[pos:], seq)
-				a, v := k.utf8_valid_fast(s)
-				testing.expectf(t, !a && !v, "invalid seq % x len=%d pos=%d: got (%v, %v)", seq, n, pos, a, v)
+				v, a := k.utf8_valid(s)
+				testing.expectf(t, !a && !v, "invalid seq % x len=%d pos=%d: got (%v, %v)", seq, n, pos, v, a)
 				testing.expectf(t, !k.utf8_valid(s), "invalid seq % x len=%d pos=%d: utf8_valid true", seq, n, pos)
 				for j in 0 ..< len(seq) {
 					s[pos + j] = u8('a' + ((pos + j) % 26))

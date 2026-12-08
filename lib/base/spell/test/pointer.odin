@@ -109,12 +109,17 @@ pointer_split_deep_pointer :: proc(t: ^testing.T) {
 @(test)
 array_index_is_strict :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	when size_of(int) == 8 {
+		max_ok_tok, max_over_tok :: "9223372036854775807", "9223372036854775808"
+	} else {
+		max_ok_tok, max_over_tok :: "2147483647", "2147483648"
+	}
 	for tc in ([?]struct { tok: string, idx: int, dash, ok: bool }{
 		{"-", 0, true, true}, {"0", 0, false, true}, {"17", 17, false, true}, {"42", 42, false, true},
-		{"9223372036854775807", max(int), false, true},
+		{max_ok_tok, max(int), false, true},
 		{"00", 0, false, false}, {"01", 0, false, false}, {"-1", 0, false, false}, {"+1", 0, false, false},
 		{"1a", 0, false, false}, {"", 0, false, false}, {"--", 0, false, false},
-		{"9223372036854775808", 0, false, false}, {"99999999999999999999", 0, false, false},
+		{max_over_tok, 0, false, false}, {"99999999999999999999", 0, false, false},
 	}) {
 		idx, dash, ok := spell.array_index(tc.tok)
 		testing.expectf(t, ok == tc.ok && (!ok || (idx == tc.idx && dash == tc.dash)), "array_index(%q)", tc.tok)
@@ -152,4 +157,15 @@ residue_hash_agrees_across_spellings :: proc(t: ^testing.T) {
 	// 2^122: exp = 122 - 52 = 70, 70 % 61 = 9, m = 2^52 => 2^61 ≡ 1 (mod 2^61 - 1).
 	two122 := transmute(f64)(u64(1023 + 122) << 52)
 	testing.expect_value(t, spell.integral_double_hash(two122), spell.residue_hash(false, 1))
+	// Full u128 domain for `residue`: values >= 2^122 + 2^61 - 1 must still reduce below 2^61 - 1.
+	mod :: u128((u64(1) << 61) - 1)
+	for v in ([?]u128{
+		(u128(1) << 122) + mod,
+		(u128(1) << 122) + mod + 1,
+		(u128(1) << 126) - 1,
+		max(u128) - 1,
+		max(u128),
+	}) {
+		testing.expect_value(t, spell.residue(v), u64(v % mod))
+	}
 }

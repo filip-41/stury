@@ -88,7 +88,7 @@ token :: proc(w: ^Writer, kind: Token_Kind, text := "") -> Write_Error {
 	is_bignum := false
 	switch kind {
 	case .Key, .String:
-		if _, ok := kernel.utf8_valid_fast(transmute([]u8)text); !ok {
+		if !kernel.utf8_valid(transmute([]u8)text) {
 			return write.Refused{index, .No_Spelling}
 		}
 	case .Number:

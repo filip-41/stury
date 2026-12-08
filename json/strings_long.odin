@@ -271,16 +271,15 @@ string_exact_on :: #force_inline proc "contextless" ($json5: bool, quote: u8, q,
 			q = q[1:]
 		case:
 			spelling &~= tape.SPELLING_ASCII
-			r, k := spell.utf8_char(q, end)
-			if k == .Bad_Char && .Invalid_Utf8 in tol {
+			r, step := kernel.utf8_step(q, end)
+			if step == .Truncated {
+				return q, spelling, .Truncated
+			}
+			if step == .Ill {
+				if .Invalid_Utf8 not_in tol {
+					return q, 0, .Bad_Char
+				}
 				spelling |= tape.SPELLING_DECODE | tape.SPELLING_LAX
-				r, k = spell.utf8_subpart(q, end), .None
-			}
-			if k == .Truncated {
-				return q, spelling, k
-			}
-			if k != .None {
-				return r, 0, k
 			}
 			q = r
 		}

@@ -1,16 +1,12 @@
-// `simd` is unused when `NO_SIMD` is true, where `compress` runs a byte bit-scan loop.
+// `simd` is unused under `NO_SIMD`.
 #+vet !unused-imports
 package kernel
 
 import "base:intrinsics"
 import "core:simd"
 
-when ODIN_ENDIAN != .Little {
-	#panic("kernel compress requires little-endian")
-}
-
 when !NO_SIMD {
-	// Shuffle indices packing the set bits of each 8-bit mask to the front of an 8-byte half.
+	// Shuffle masks packing the set bits of each 8-bit mask to the front of an 8-byte half.
 	@(private = "file", rodata)
 	KEEP_LANES: [256]u64 = {
 		0x0000000000000000, 0x0000000000000000, 0x0000000000000001, 0x0000000000000100,
@@ -83,9 +79,9 @@ when !NO_SIMD {
 	HI_OFFSET :: V{0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 8, 8, 8, 8}
 }
 
-// Packs bytes of `b` selected by `keep` contiguously into `out` and returns their count.
-// On SIMD targets this performs eight unconditional 8-byte stores (even when `keep == 0`), so `out` must be
-// non-nil with at least 64 writable bytes. Requires `FEATURES[.V2]` (or `.V3`) on amd64.
+// Packs bytes of `b` where `keep` is set into `out`, returning the count written.
+// Does 8 unconditional 8-byte stores (even if `keep == 0`), so `out` needs 64 writable bytes.
+// Requires `FEATURES[.V2]` (or `.V3`) on amd64.
 @(require_results)
 compress :: #force_inline proc "contextless" (b: Block, keep: u64, out: [^]u8) -> int #no_bounds_check {
 	when ODIN_DEBUG {
@@ -103,14 +99,14 @@ compress :: #force_inline proc "contextless" (b: Block, keep: u64, out: [^]u8) -
 		return n
 	} else {
 		counts := transmute(u64)simd.count_ones(transmute(#simd[8]u8)keep)
-		// Byte k of `sums` holds the total kept lanes in groups 0..=k (group 0 starts at 0, byte 7 is total).
+		// Byte k of `sums` is the running kept count for groups 0..=k (byte 7 is the total).
 		ONES :: 0x0101_0101_0101_0101
 		sums := counts * ONES
 		#unroll for k in 0 ..< 4 {
 			shift := 16 * uint(k)
 			lo := keep >> shift & 0xff
 			hi := keep >> (shift + 8) & 0xff
-			// Add 8 to the upper half in vector registers to avoid a slow GPR-to-NEON lane transfer on arm64.
+			// Add 8 in vector regs to avoid GPR-to-NEON lane transfers on arm64.
 			lanes := transmute(V)[2]u64{KEEP_LANES[lo], KEEP_LANES[hi]} + HI_OFFSET
 			packed := transmute([2]u64)lookup(Tier(0), b[k], lanes)
 			lo_off := 0 if k == 0 else int(sums >> (shift - 8) & 0xff)

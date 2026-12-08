@@ -56,7 +56,7 @@ msgpack_key :: proc "contextless" (name: string, dst: []u8) -> int #no_bounds_ch
 	if n > MP_FAST_KEY_MAX {
 		return 0
 	}
-	if _, ok := kernel.utf8_valid_fast(transmute([]u8)name); !ok {
+	if !kernel.utf8_valid(transmute([]u8)name) {
 		return 0
 	}
 	head := 1 if n <= 31 else 2
@@ -300,7 +300,7 @@ mp_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string) -
 			return head + n
 		}
 	}
-	if _, ok := kernel.utf8_valid_fast(transmute([]u8)s); ok {
+	if kernel.utf8_valid(transmute([]u8)s) {
 		return head + n
 	}
 	return 0
@@ -315,7 +315,7 @@ mp_put_string_sync :: #force_no_inline proc(fm: ^write.Fast_Out, buf, p, limit: 
 	if u64(len(s)) > u64(max(u32)) {
 		return buf, p, limit, false
 	}
-	if _, ok := kernel.utf8_valid_fast(transmute([]u8)s); !ok {
+	if !kernel.utf8_valid(transmute([]u8)s) {
 		return buf, p, limit, false
 	}
 	n := len(s)

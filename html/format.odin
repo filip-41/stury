@@ -3,7 +3,7 @@ package html
 import "base:intrinsics"
 import "base:runtime"
 import "core:slice"
-import "stury:lib/base/spell"
+import "stury:lib/base/kernel"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -297,9 +297,9 @@ name_cursor_next :: #force_inline proc "contextless" (c: ^Name_Cursor) -> (u8, b
 		return 0xEF, true
 	}
 	if ch >= 0x80 {
-		q, kind := spell.utf8_char(c.p, c.end)
-		if kind != .None {
-			c.p = spell.utf8_subpart(c.p, c.end)
+		q, step := kernel.utf8_step(c.p, c.end)
+		if step != .Ok {
+			c.p = q
 			c.pend, c.pi, c.pn = {0xEF, 0xBF, 0xBD}, 1, 3
 			return 0xEF, true
 		}
