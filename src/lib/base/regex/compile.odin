@@ -18,10 +18,7 @@ Compiler :: struct {
 	groups:     []^Node, // the group nodes, indexed by group number
 	referenced: []bool, // by group number: true when a backreference or condition reads it
 	undone:     []bool, // by group number: the match undoes its bounds as it backs past them (`mark_undone`), nil for all
-	open:       [dynamic]int, // the groups being emitted, innermost last
-	ecma:       bool, // set under ECMA: no Rep in a look-ahead, an empty iteration fails
 	looking:    int, // the number of look-arounds being emitted, nested
-	leftwards:  bool, // emitting an ECMA look-behind's body, which matches leftwards from where the look-behind is
 	loops:      [dynamic][2]i32, // `Visited.loops`
 	loop_of:    [dynamic]i32, // under ECMA, per instruction: the index into `loops` of its loop, -1 for none
 	loop:       int, // the index into `loops` of the loop being emitted, -1 for none
@@ -29,14 +26,17 @@ Compiler :: struct {
 	counter_of: [dynamic]i32, // under ECMA, per instruction: the index into `counters` of its counter loop, -1 for none
 	counter:    int, // the counter loop being emitted, -1 for none
 	looped:     [dynamic]^Node, // the ECMA repeats that run as counter loops, which a repeat around them emits again
-	// a repeat of more than one iteration, which an ECMA search that reads no bounds counts (`counting_of`)
-	counted:    bool,
 	tuned:      int, // the highest group number Oniguruma's tune_tree has reached by now, as `fixed_length` reads it
 	slots:      int,
 	err:        string,
 	called:     []bool, // by group number: a call reaches it, so it is a subroutine (nil when no calls)
 	recursive:  []bool, // by group number: its body calls itself (nil when no calls)
 	addr:       []int, // by group number: a called group's first instruction, -1 until emitted (nil when no calls)
+	ecma:       bool, // set under ECMA: no Rep in a look-around, an empty iteration fails
+	leftwards:  bool, // emitting an ECMA look-behind's body, which matches leftwards from where the look-behind is
+	in_behind:  bool, // emitting an Oniguruma look-behind's body, whose nested look-behinds are already tuned
+	// a repeat of more than one iteration, which an ECMA search that reads no bounds counts (`counting_of`)
+	counted:    bool,
 }
 
 // Compiles `pattern` under `syntax` and `flags`, or returns why not: `.Syntax` with Oniguruma's message for a pattern
@@ -46,6 +46,7 @@ Compiler :: struct {
 // searches more than a few short texts. With `spans` the two automata that find where a match ends and starts are built
 // too, which is worth it for a regex whose searches read bounds. Building them takes working memory from `scratch` and
 // frees it before returning.
+@(require_results)
 compile :: proc(
 	pattern: string,
 	syntax: Syntax,
@@ -67,16 +68,9 @@ compile :: proc(
 			return {}, {.Syntax, "i-regexp takes no other flag"}
 		}
 		strings.builder_init_len_cap(&translated, 0, len(pattern) + 16, gate_allocator(&tmp))
-		if tmp.failed {
+		if tmp.failed || !translate_iregexp(pattern, syntax == .I_Regexp_Anchored, &translated) {
 			strings.builder_destroy(&translated)
-			return {}, MEMORY_OUT
-		}
-		if !translate_iregexp(pattern, syntax == .I_Regexp_Anchored, &translated) {
-			strings.builder_destroy(&translated)
-			if tmp.failed {
-				return {}, MEMORY_OUT
-			}
-			return {}, {.Syntax, "invalid i-regexp"}
+			return {}, MEMORY_OUT if tmp.failed else {.Syntax, "invalid i-regexp"}
 		}
 		src, compile_syntax = strings.to_string(translated), .Oniguruma
 	}
@@ -99,6 +93,7 @@ compile :: proc(
 // Builds the automaton that `compile` under `automaton = false` left out, into `allocator`, with working memory from
 // `scratch` that it frees before returning. `re.dfa` stays nil for a program the automaton does not run or past a cap.
 // False when an allocation failed, leaving `re` as it was.
+@(require_results)
 build_automaton :: proc(re: ^Regex, allocator, scratch: mem.Allocator) -> bool {
 	spare, spare_scratch: [SPARE_BYTES]byte = ---, ---
 	out := Gate{inner = allocator, spare = spare[:]}
@@ -111,6 +106,7 @@ build_automaton :: proc(re: ^Regex, allocator, scratch: mem.Allocator) -> bool {
 
 // What `compile` returns for `pattern`, with no automaton, the program freed. A message is allocated from `allocator`.
 // The program is built in `scratch`.
+@(require_results)
 refusal :: proc(pattern: string, syntax: Syntax, flags: Flags, allocator, scratch: mem.Allocator) -> (err: Error) {
 	if scratch.procedure == nil {
 		return MEMORY_OUT
@@ -119,8 +115,9 @@ refusal :: proc(pattern: string, syntax: Syntax, flags: Flags, allocator, scratc
 	arena: Scratch_Arena
 	scratch_arena_init(&arena, scratch, block_size = 4096, initial = initial[:])
 	defer scratch_arena_destroy(&arena)
-	_, err = compile(pattern, syntax, flags, scratch_arena_allocator(&arena), scratch, automaton = false)
-	if err.message != "" {
+	arena_alloc := scratch_arena_allocator(&arena)
+	_, err = compile(pattern, syntax, flags, arena_alloc, arena_alloc, automaton = false)
+	if err.kind != .Memory && err.message != "" {
 		if allocator.procedure == nil {
 			return MEMORY_OUT
 		}
@@ -134,7 +131,7 @@ refusal :: proc(pattern: string, syntax: Syntax, flags: Flags, allocator, scratc
 }
 
 // Builds the program of `compile`, without the automaton. Returns `ok` false on allocator failure.
-@(private = "file")
+@(private = "file", require_results)
 program :: proc(
 	pattern: string,
 	syntax: Syntax,
@@ -174,17 +171,14 @@ program :: proc(
 		c.addr = gate_make([]int, len(names)) or_return
 		slice.fill(c.addr, -1)
 	} else if !options.ecma {
-		c.undone = gate_clone(c.referenced) or_return
+		c.undone = gate_make([]bool, len(c.referenced)) or_return
+		copy(c.undone, c.referenced)
 		mark_undone(root, c.undone, false)
 	}
 	for g in 1 ..< len(names) {
 		c.groups[g].used = c.referenced[g] || (c.called != nil && c.called[g])
 	}
-	emit(&c, root)
-	add(&c, .Match)
-	if pat.has_calls && c.err == "" && gate_ok() {
-		emit_subroutines(&c)
-	}
+	emit_program(&c, root, pat.has_calls)
 	if c.err != "" {
 		return {}, c.err, true
 	}
@@ -200,14 +194,14 @@ program :: proc(
 		opt      = new_clone(search_opt(root)),
 		head     = gate_new(Search_Opt) or_return,
 	}
-	if re.opt == nil {
-		return {}, "", false
-	}
 	// A callout that ends the search or counts the starts sees which starts are tried, so no head beyond Oniguruma's
 	// optimizer is built.
 	like_onig := false
 	for co in pat.callouts {
-		like_onig ||= co.kind == .Error || co.kind == .Total_Count
+		if co.kind == .Error || co.kind == .Total_Count {
+			like_onig = true
+			break
+		}
 	}
 	h := re.head
 	if !like_onig {
@@ -241,9 +235,12 @@ program :: proc(
 			opt.lead = kernel.byte_set([4]u64{opt.set[0], opt.set[1], max(u64), max(u64)})
 		}
 	}
-	re.narrowed = o.kind != .None || o.anchored || o.end != .None || o.threshold > 0
+	re.narrowed = o.kind != .None || o.anchored || o.end != .None
 	for ins in re.insts {
-		re.calls_or_limits ||= ins.op >= .Call
+		if ins.op >= .Call {
+			re.calls_or_limits = true
+			break
+		}
 	}
 	re.ecma, re.linear = options.ecma, linear_ops(re.insts, options.ecma, re.opt.anchored)
 	re.longest, re.not_empty = flags.longest, flags.not_empty
@@ -273,7 +270,7 @@ program :: proc(
 			}
 		}
 	}
-	return re, "", true
+	return re, "", gate_ok()
 }
 
 // Marks the groups whose bounds Oniguruma pushes (its backtrack_mem), so that the match undoes them as it backs past:

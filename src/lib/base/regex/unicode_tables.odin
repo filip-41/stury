@@ -17,6 +17,14 @@ TABLE_GCB_JOIN :: 716
 TABLE_GCB_PREPEND :: 717
 TABLE_GCB_ALONE :: 718
 TABLE_GRAPHEME_EXTEND :: 90
+TABLE_ID_START :: 112
+TABLE_ID_CONTINUE :: 108
+TABLE_HAN :: 96
+TABLE_HIRAGANA :: 103
+TABLE_KATAKANA :: 459
+TABLE_GREEK :: 92
+TABLE_HEBREW :: 101
+TABLE_MARK :: 47
 
 RANGE_SPAN_BITS :: 11
 #assert(ODIN_ENDIAN == .Little, "regex tables are little-endian")
@@ -27,17 +35,17 @@ RANGE_SPAN_BITS :: 11
 PROPERTY_NAMES :: #load("tables/names.bin", string)
 @(rodata) PROPERTY_NAME_TABLES := #load("tables/name_tables.bin", []u16)
 
-// ECMA-262's `\p{...}` names as it spells them, General_Category values as `gc=` and scripts as `sc=`, each
-// ended by a NUL, and each one's table.
+// ECMA-262's `\p{...}` names as it spells them, General_Category values as `gc=`, scripts as `sc=`, and script
+// extensions as `scx=`, each ended by a NUL, and each one's table.
 ECMA_NAMES :: #load("tables/ecma_names.bin", string)
 @(rodata) ECMA_NAME_TABLES := #load("tables/ecma_name_tables.bin", []u16)
 
 // The POSIX brackets `[:name:]` and their tables.
 @(rodata)
-POSIX_NAMES := [?]string {"alnum", "alpha", "ascii", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space", "upper", "word", "xdigit",}
+POSIX_NAMES := [?]string{"alnum", "alpha", "ascii", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space", "upper", "word", "xdigit"}
 
 @(rodata)
-POSIX_TABLES := [?]u16 {4, 5, 11, 21, 34, 59, 88, 483, 552, 551, 571, 598, TABLE_CLASS_WORD, 2,}
+POSIX_TABLES := [?]u16{4, 5, 11, 21, 34, 59, 88, 483, 552, 551, 571, 598, TABLE_CLASS_WORD, 2}
 
 // Each character (?i) matches others to, in order, as `c << 2 * FOLD_BITS | next << FOLD_BITS | fold`:
 // the character, the next of those it matches (each one's next in turn gives them all), and the one

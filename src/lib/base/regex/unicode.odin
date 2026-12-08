@@ -5,27 +5,24 @@ package regex
 
 import "core:strings"
 
-// Whether `r` has the Unicode property `name`, spelled as Oniguruma spells `\p{name}`: a general category, a script,
-// or a binary property. Case, spaces, `_`, and `-` are ignored. An unknown name matches no rune. Each call searches the
-// names: a caller that tests many runes uses `in_property_table`.
-@(require_results)
-in_property :: proc "contextless" (name: string, r: rune) -> bool {
-	it, ok := named_prop(name)
-	return ok && in_table(int(it.table), r)
+// Named Unicode properties exported for direct per-rune checks via `in_property`.
+Property :: enum u16 {
+	Han      = TABLE_HAN,
+	Hiragana = TABLE_HIRAGANA,
+	Katakana = TABLE_KATAKANA,
+	Greek    = TABLE_GREEK,
+	Hebrew   = TABLE_HEBREW,
+	Mark     = TABLE_MARK,
 }
 
-// The tables of the properties other packages test per rune, for `in_property_table`. A test checks each against its name.
-PROPERTY_HAN :: 96
-PROPERTY_HIRAGANA :: 103
-PROPERTY_KATAKANA :: 459
-PROPERTY_GREEK :: 92
-PROPERTY_HEBREW :: 101
-PROPERTY_MARK :: 47
-
-// `in_property` for a property named by one of the `PROPERTY_*` constants, which skips the search for its name.
+// Reports whether `r` belongs to the Unicode property `prop`.
 @(require_results)
-in_property_table :: proc "contextless" (table: int, r: rune) -> bool {
-	return in_table(table, r)
+in_property :: proc "contextless" (prop: Property, r: rune) -> bool {
+	t := int(prop)
+	if t < 0 || t + 1 >= len(PROPERTY_TABLES) {
+		return false
+	}
+	return in_table(t, r)
 }
 
 // A character type: a property table, or every character outside it.
@@ -35,35 +32,27 @@ Prop_Item :: struct {
 	neg:   bool,
 }
 
-// Two types derived from a stored one: \w in a class, Oniguruma's POSIX word, which lacks the digits ²³¹ and
-// fractions ¼½¾, and the grapheme break class Extend, Grapheme_Extend with the emoji modifiers.
+// Derived character type: `\w` inside a bracket class (Oniguruma's POSIX word), which excludes ²³¹ and ¼½¾.
 @(private)
 TABLE_CLASS_WORD :: 0xFFFE
-@(private)
-TABLE_GCB_EXTEND :: 0xFFFF
 
-// Whether `r` belongs to generated property table `table` (or one of the derived `TABLE_*` constants).
-// `table` must be a valid index into `PROPERTY_TABLES`.
+// Reports whether `r` belongs to generated property table `table` (`0 <= table < len(PROPERTY_TABLES) - 1`)
+// or `TABLE_CLASS_WORD`.
 @(private, require_results)
 in_table :: #force_inline proc "contextless" (table: int, r: rune) -> bool {
 	if u32(r) > 0x10FFFF {
 		return false
 	}
 	t := table
-	switch t {
-	case TABLE_CLASS_WORD:
+	if t == TABLE_CLASS_WORD {
 		switch r {
 		case 0xB2, 0xB3, 0xB9, 0xBC ..= 0xBE:
 			return false
 		}
 		t = TABLE_WORD
-	case TABLE_GCB_EXTEND:
-		if r >= 0x1F3FB && r <= 0x1F3FF {
-			return true
-		}
-		t = TABLE_GRAPHEME_EXTEND
 	}
-	ranges := PROPERTY_RANGES[PROPERTY_TABLES[t]:PROPERTY_TABLES[t + 1]]
+	// Internal callers pass generated indices < len(PROPERTY_TABLES) - 1; `in_property` bounds-checks public calls.
+	#no_bounds_check ranges := PROPERTY_RANGES[PROPERTY_TABLES[t]:PROPERTY_TABLES[t + 1]]
 	if len(ranges) == 0 {
 		return false
 	}
@@ -90,23 +79,10 @@ is_word :: proc "contextless" (r: rune) -> bool {
 	return in_table(TABLE_WORD, r)
 }
 
-@(private = "file", require_results)
-next_nul :: #force_inline proc "contextless" (rest: ^string) -> (entry: string, ok: bool) {
-	if len(rest^) == 0 {
-		return "", false
-	}
-	if i := strings.index_byte(rest^, 0); i >= 0 {
-		entry, rest^ = rest^[:i], rest^[i + 1:]
-	} else {
-		entry, rest^ = rest^, ""
-	}
-	return entry, true
-}
-
 // `\p{name}`'s type: a name compared as Oniguruma compares them, without case, spaces, `_` or `-`.
 // `PROPERTY_NAMES` has one NUL-terminated entry per slot of `PROPERTY_NAME_TABLES` (generated together).
 @(private, require_results)
-named_prop :: proc "contextless" (name: string) -> (it: Prop_Item, ok: bool) {
+named_prop :: proc(name: string) -> (it: Prop_Item, ok: bool) {
 	buf: [64]byte // no property name exceeds 64 bytes, and all stored names are lowercase ASCII
 	n := 0
 	for c in transmute([]byte)name {
@@ -123,7 +99,7 @@ named_prop :: proc "contextless" (name: string) -> (it: Prop_Item, ok: bool) {
 	}
 	want := string(buf[:n])
 	names, k := PROPERTY_NAMES, 0
-	for each in next_nul(&names) {
+	for each in strings.split_by_byte_iterator(&names, 0) {
 		if each == want {
 			return {table = PROPERTY_NAME_TABLES[k]}, true
 		}
@@ -136,7 +112,7 @@ named_prop :: proc "contextless" (name: string) -> (it: Prop_Item, ok: bool) {
 // `General_Category=`, `gc=`, `Script=`, `sc=`, `Script_Extensions=` or `scx=` and a value.
 // `ECMA_NAMES` has one NUL-terminated entry per slot of `ECMA_NAME_TABLES` (generated together).
 @(private, require_results)
-ecma_prop :: proc "contextless" (name: string) -> (it: Prop_Item, ok: bool) {
+ecma_prop :: proc(name: string) -> (it: Prop_Item, ok: bool) {
 	if len(name) == 0 {
 		return
 	}
@@ -156,7 +132,7 @@ ecma_prop :: proc "contextless" (name: string) -> (it: Prop_Item, ok: bool) {
 		}
 	}
 	names, k := ECMA_NAMES, 0
-	for each in next_nul(&names) {
+	for each in strings.split_by_byte_iterator(&names, 0) {
 		at := strings.index_byte(each, '=')
 		if each[at + 1:] == value && (each[:max(at, 0)] == kind || kind == "" && each[:max(at, 0)] == "gc") {
 			return {table = ECMA_NAME_TABLES[k]}, true
@@ -166,16 +142,14 @@ ecma_prop :: proc "contextless" (name: string) -> (it: Prop_Item, ok: bool) {
 	return
 }
 
-// A group name ECMA takes: an identifier, of ID_Start, `$` and `_`, then ID_Continue, `$`, ZWNJ and ZWJ.
+// A group name ECMA takes: an identifier of ID_Start, `$`, or `_`, then ID_Continue, `$`, ZWNJ, or ZWJ.
 @(private, require_results)
 ecma_identifier :: proc "contextless" (name: string) -> bool {
-	start, _ := ecma_prop("ID_Start")
-	part, _ := ecma_prop("ID_Continue")
 	for r, i in name {
 		if r == '$' || r == '_' || (i > 0 && (r == 0x200C || r == 0x200D)) {
 			continue
 		}
-		if !in_table(int(start.table if i == 0 else part.table), r) {
+		if !in_table(TABLE_ID_START if i == 0 else TABLE_ID_CONTINUE, r) {
 			return false
 		}
 	}

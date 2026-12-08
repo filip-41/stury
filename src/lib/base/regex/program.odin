@@ -1,12 +1,13 @@
 // Regular expression engine supporting Oniguruma syntax (jq), ECMA-262 with the `u` flag (JSON Schema),
-// RFC 9485 I-Regexp (JSONPath), and Unicode property queries (`in_property`).
+// RFC 9485 I-Regexp (JSONPath), and Unicode property queries (`in_property` on `Property`).
 //
 // Patterns pass through parsing, call/look-behind tuning, bytecode lowering, search optimization,
 // optional DFA/counting-automaton construction, and execution (DFA, visited-set linear search, or
 // bounded backtracking VM).
 //
 // The package reaches no OS and keeps no state of its own: every allocation comes from an allocator the caller passes
-// (`compile`, `refusal`, `sample`, `scratch_make`), and a failed allocation comes back as an `Error` of kind `.Memory`.
+// (`compile`, `build_automaton`, `refusal`, `sample`, `scratch_make`), with allocation failure reported as an `Error`
+// of kind `.Memory` (or `false` from `build_automaton`).
 // A search takes the work it may do as `steps`, and keeps to the engine's own limits when the caller gives none. Its
 // memory limits are fixed. The caller maps its own budget onto `steps`: it refuses a spent budget itself and passes
 // what is left.
@@ -30,9 +31,10 @@ Syntax :: enum u8 {
 	I_Regexp_Anchored,
 }
 
-// The pattern's options under Oniguruma's syntax: jq's `i`, `x` and `s` flags. `longest` and `not_empty` change only
-// the search: ONIG_OPTION_FIND_LONGEST takes the longest match of all, not the first, and ONIG_OPTION_FIND_NOT_EMPTY
-// takes no empty match. ECMA-262 and I-Regexp take no flags, and `compile` refuses them.
+// The pattern's options under Oniguruma's syntax: inline `(?imsx)` option letters (`i` = `fold`, `x` = `extend`,
+// `s` = `dotall`, `m` = `multiline`; jq maps its own `m`/`p` modifiers to `dotall`). `longest` and `not_empty` change
+// only the search: ONIG_OPTION_FIND_LONGEST takes the longest match of all, not the first, and
+// ONIG_OPTION_FIND_NOT_EMPTY takes no empty match. ECMA-262 and I-Regexp take no flags, and `compile` refuses them.
 Flags :: struct {
 	fold, extend, dotall, multiline, longest, not_empty: bool,
 }
@@ -91,7 +93,7 @@ Op :: enum u32 {
 	Back, // a runes back, for a look-behind
 	Check, // a loop's body matched empty when slot a is the position: leave the loop, for b, or fail for b -1
 	Unset, // slots a up to b = -1: the groups of an ECMA loop's body, at each iteration
-	Cond, // group a matched: go on, otherwise go to b
+	Cond, // any group in refs[a] matched: go on, otherwise go to b (or fail when b < 0)
 	Linebreak, // \R
 	Grapheme, // \X
 	Rep, // the one-rune instruction after this, a to b times (b -1: no bound), as many as can, then pc+2
@@ -142,17 +144,20 @@ Regex :: struct {
 	not_empty:       bool, // Flags.not_empty
 	calls_or_limits: bool, // holds a subexpression call or an absent operator, whose tracking the match then runs
 	// Whether the automaton has been built or found not to run, by `compile` or by `build_automaton`.
+	// Accessed atomically (Acquire/Release) across threads to publish `dfa` lazily; must stay its own addressable byte.
 	automaton_tried: bool,
 	bytes:           string,
 	classes:         []^Class,
 	refs:            [][]int,
 	callouts:        []^Callout, // those that keep data, each at its index
 	names:           []string, // group n's name at n, "" for none. Index 0 is the whole match
-	slots:           int, // two per group with the whole match, then a mark per loop that can match empty
+	slots:           int, // two per group with the whole match, then empty-loop marks, counter slots, and absent limits
 }
 #assert(size_of(int) != 8 || size_of(Regex) == 152)
+#assert(size_of(int) != 8 || offset_of(Regex, bytes) == 64)
 
 // Each group's name at its number, "" for a group with none. The whole match is group 0.
+@(require_results)
 group_names :: proc "contextless" (re: ^Regex) -> []string {
 	return re.names
 }

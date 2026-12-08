@@ -3,29 +3,35 @@ package regex
 
 // \X's extended grapheme clusters, which the matcher steps over.
 
-import "core:unicode"
 import "stury:lib/base/spell"
 
-// \X, an extended grapheme cluster by UAX #29's rules as Oniguruma 6.9.10 keeps them (no GB9c), over the
-// break classes its \X shows (unicode_tables.odin).
+// \X: an extended grapheme cluster under Oniguruma 6.9.10's UAX #29 rule set (no GB9c),
+// backed by the Unicode 17.0 GCB tables in unicode_tables.odin.
+@(require_results)
 grapheme :: proc(s: string, pos: int, behind: ^Grapheme_Behind) -> int {
 	if pos >= len(s) {
 		return -1
 	}
 	prev, w := decode(s, pos)
 	p := pos + w
-	// Oniguruma's classes fail on a continuation byte, where jq's global search can start: it is no Control,
-	// and its lookbehinds see the whole character it belongs to.
-	inside := spell.is_continuation(s[pos])
-	if !inside && in_table(TABLE_GCB_ALONE, prev) { // GB3, GB4
-		return p + 1 if prev == '\r' && p < len(s) && s[p] == '\n' else p
+	// When `pos` is a continuation byte (e.g. after an empty match in global search), `start` is the
+	// enclosing character's lead byte so GB4, Prepend, Hangul, and lookbehind state read the whole rune.
+	start := pos
+	if spell.is_continuation(s[pos]) {
+		start = spell.char_start(s, pos)
+		prev, _ = decode(s, start)
 	}
-	before_emoji, before_regional := grapheme_behind(behind, s, pos)
+	if in_table(TABLE_GCB_ALONE, prev) { // GB3, GB4
+		return p + 1 if start == pos && prev == '\r' && p < len(s) && s[p] == '\n' else p
+	}
+	before_emoji, before_regional: bool
+	if in_table(TABLE_REGIONAL, prev) || prev == 0x200D || is_gcb_extend(prev) {
+		before_emoji, before_regional = grapheme_behind(behind, s, start)
+	}
 	// An odd count of regional indicators so far, Extended_Pictographic Extend* so far, and a ZWJ after them.
-	whole, _ := decode(s, spell.char_start(s, pos))
 	regional := !before_regional && in_table(TABLE_REGIONAL, prev)
-	emoji := in_table(TABLE_PICTOGRAPHIC, whole) || before_emoji && in_table(TABLE_GCB_EXTEND, whole)
-	zwj := before_emoji && whole == 0x200D
+	emoji := in_table(TABLE_PICTOGRAPHIC, prev) || before_emoji && is_gcb_extend(prev)
+	zwj := before_emoji && prev == 0x200D
 	for p < len(s) {
 		r, rw := decode(s, p)
 		joins: bool
@@ -42,44 +48,54 @@ grapheme :: proc(s: string, pos: int, behind: ^Grapheme_Behind) -> int {
 			break
 		}
 		zwj = emoji && r == 0x200D
-		emoji = in_table(TABLE_PICTOGRAPHIC, r) || emoji && in_table(TABLE_GCB_EXTEND, r)
+		emoji = in_table(TABLE_PICTOGRAPHIC, r) || emoji && is_gcb_extend(r)
 		regional = !regional && in_table(TABLE_REGIONAL, r)
-		prev = r
+		if !spell.is_continuation(s[p]) {
+			prev = r
+		}
 		p += rw
 	}
 	return p
 }
 
-// What Oniguruma's \X reads back over the text before `pos` (GB11, GB12/13): whether the characters before it end in
-// Extended_Pictographic Extend*, and in an odd run of regional indicators. It holds the answer for the last position
-// asked, where a later walk back stops, so positions searched in order walk back over the text once in all.
+// Grapheme_Cluster_Break=Extend: Grapheme_Extend plus emoji skin-tone modifiers (U+1F3FB..=U+1F3FF).
+@(private = "file", require_results)
+is_gcb_extend :: #force_inline proc "contextless" (r: rune) -> bool {
+	return in_table(TABLE_GRAPHEME_EXTEND, r) || r >= 0x1F3FB && r <= 0x1F3FF
+}
+
+// Lookbehind cache for \X (GB11, GB12/13): whether the complete characters before `pos` end in
+// Extended_Pictographic Extend* and in an odd run of Regional_Indicator. `pos` is always a character
+// boundary (or 0), so advancing queries scan each character at most once.
 Grapheme_Behind :: struct {
 	pos:             int, // 0 for none kept
 	emoji, regional: bool,
 }
 
-@(private = "file")
+@(private = "file", require_results)
 grapheme_behind :: proc(b: ^Grapheme_Behind, s: string, pos: int) -> (emoji, regional: bool) {
-	// The characters the walk reads start at stop or after. Those before it are what b kept, the one holding byte
-	// stop among them.
+	// `pos` and `stop` are character boundaries (or 0), so the walk reads complete characters in `s[stop:pos]`
+	// and falls back to `b` for everything strictly before `stop`.
 	stop := b.pos if 0 < b.pos && b.pos <= pos else 0
-	r, _, found := run_back(s, pos, stop, TABLE_GCB_EXTEND)
+	r, _, found := run_back(s, pos, stop, true)
 	emoji = in_table(TABLE_PICTOGRAPHIC, r) if found else stop > 0 && b.emoji
-	_, n, ended := run_back(s, pos, stop, TABLE_REGIONAL)
+	_, n, ended := run_back(s, pos, stop, false)
 	regional = (n & 1 == 1) != (!ended && stop > 0 && b.regional)
 	b^ = {pos, emoji, regional}
 	return
 }
 
-// The characters of `table` that end s[stop:pos], counted back from pos, and the one before them when the walk
-// `found` it.
-@(private = "file")
-run_back :: proc(s: string, pos, stop, table: int) -> (r: rune, n: int, found: bool) {
+// Counts Extend (when `$EXTEND`) or Regional_Indicator runes ending `s[stop:pos]`, and returns the
+// rune immediately preceding them when the walk `found` one at or after `stop`.
+@(private = "file", require_results)
+run_back :: proc(s: string, pos, stop: int, $EXTEND: bool) -> (r: rune, n: int, found: bool) {
 	for q := pos; q > stop; n += 1 {
 		if q = spell.char_start(s, q - 1); q < stop {
 			return
 		}
-		if r, _ = decode(s, q); !in_table(table, r) {
+		r, _ = decode(s, q)
+		match := is_gcb_extend(r) when EXTEND else in_table(TABLE_REGIONAL, r)
+		if !match {
 			return r, n, true
 		}
 	}
@@ -87,20 +103,24 @@ run_back :: proc(s: string, pos, stop, table: int) -> (r: rune, n: int, found: b
 }
 
 // GB6-GB8: L × (L | V | LV | LVT), (LV | V) × (V | T), (LVT | T) × T.
-@(private = "file")
-hangul_joins :: proc(prev, r: rune) -> bool {
-	// Unicode 16 has the Kirat Rai vowel signs V too, which core:unicode's Unicode 17 does not.
-	vowel :: proc(r: rune) -> bool {
-		return unicode.is_hangul_syllable_vowel(r) || r == 0x16D63 || r >= 0x16D67 && r <= 0x16D6A
+@(private = "file", require_results)
+hangul_joins :: proc "contextless" (prev, r: rune) -> bool {
+	leading :: proc "contextless" (c: rune) -> bool {
+		return 0x1100 <= c && c <= 0x115F || 0xA960 <= c && c <= 0xA97C
 	}
-	if unicode.is_hangul_syllable_leading(prev) {
-		return unicode.is_hangul_syllable_leading(r) || vowel(r) || unicode.is_hangul_syllable_lv(
-			r,
-		) || unicode.is_hangul_syllable_lvt(r)
+	// GCB=V includes Hangul Vowel_Jamo plus Kirat Rai vowel signs (Unicode 16/17).
+	vowel :: proc "contextless" (c: rune) -> bool {
+		return 0x1160 <= c && c <= 0x11A7 || 0xD7B0 <= c && c <= 0xD7C6 || c == 0x16D63 || 0x16D67 <= c && c <= 0x16D6A
 	}
-	if unicode.is_hangul_syllable_lv(prev) || vowel(prev) {
-		return vowel(r) || unicode.is_hangul_syllable_trailing(r)
+	trailing :: proc "contextless" (c: rune) -> bool {
+		return 0x11A8 <= c && c <= 0x11FF || 0xD7CB <= c && c <= 0xD7FB
 	}
-	return (unicode.is_hangul_syllable_lvt(prev) || unicode.is_hangul_syllable_trailing(prev)) &&
-		unicode.is_hangul_syllable_trailing(r)
+	if leading(prev) {
+		return leading(r) || vowel(r) || (0xAC00 <= r && r <= 0xD7A3)
+	}
+	syll := 0xAC00 <= prev && prev <= 0xD7A3
+	if vowel(prev) || syll && (prev - 0xAC00) % 28 == 0 {
+		return vowel(r) || trailing(r)
+	}
+	return (trailing(prev) || syll) && trailing(r)
 }

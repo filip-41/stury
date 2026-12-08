@@ -22,40 +22,31 @@ expect_close :: proc(p: ^Parser, body: ^Node) -> ^Node {
 @(private = "file")
 look_node :: proc(p: ^Parser, kind: Look_Kind) -> ^Node {
 	body := parse_alt(p)
-	if p.err != "" {
-		return nil
-	}
-	n := new_node(.Look, body)
-	if n == nil {
-		return fail(p, MEMORY_ERROR)
-	}
+	if p.err != "" || body == nil { return nil }
+	n := make_node(p, .Look, body)
+	if n == nil { return nil }
 	n.look = kind
 	return expect_close(p, n)
 }
 
 @(private = "file")
 capture_node :: proc(p: ^Parser, name: string) -> ^Node {
-	if len(p.names) > MAX_CAPTURES {
-		return fail(p, "too many captures")
-	}
-	n := new_node(.Group)
-	if n == nil {
+	if len(p.names) > MAX_CAPTURES { return fail(p, "too many captures") }
+	n := make_node(p, .Group)
+	if n == nil { return nil }
+	group := len(p.names)
+	if !gate_append(&p.names, name) || !gate_append(&p.groups, n) || !gate_append(&p.open, group) {
 		return fail(p, MEMORY_ERROR)
 	}
-	append(&p.names, name)
-	append(&p.groups, n)
-	n.group = len(p.names) - 1
-	append(&p.open, n.group)
+	n.group = group
 	body := parse_alt(p)
 	pop(&p.open)
-	if p.err != "" {
-		return nil
-	}
-	append(&n.kids, body)
+	if p.err != "" || body == nil { return nil }
+	if !gate_append(&n.kids, body) { return fail(p, MEMORY_ERROR) }
 	return expect_close(p, n)
 }
 
-// Parses the group at `(`, of any form. Returns nil for a comment or an option change.
+// Parses the group at `(`, of any form. Returns nil for an inline option change.
 parse_group :: proc(p: ^Parser) -> ^Node {
 	p.i += 1
 	if peek(p) == '*' && !p.flags.ecma {
@@ -103,15 +94,13 @@ parse_group :: proc(p: ^Parser) -> ^Node {
 	case 'R':
 		// Oniguruma leaves the `)` of (?R) unread, so it closes an outer group or is unmatched.
 		if peek(p) == ')' {
-			n := new_node(.Call)
-			if n == nil {
-				return fail(p, MEMORY_ERROR)
-			}
-			append(&p.calls, n)
+			n := make_node(p, .Call)
+			if n == nil { return nil }
+			if !gate_append(&p.calls, n) { return fail(p, MEMORY_ERROR) }
 			return n
 		}
 	case '0' ..= '9', '-', '+':
-		if c >= '0' || peek(p) >= '0' && peek(p) <= '9' {
+		if c != '-' && c != '+' || peek(p) >= '0' && peek(p) <= '9' {
 			p.i -= 1
 			return parse_call(p, ')')
 		}
@@ -120,9 +109,9 @@ parse_group :: proc(p: ^Parser) -> ^Node {
 	return parse_options(p)
 }
 
-// Reads a group's name up to `close`. Under Oniguruma it must not be empty, start with a digit or `-`, or start with a
-// character that is not a word character, and a backslash in it is literal. Under ECMA it must be an identifier that no
-// other group has, whose characters may be written as `\uXXXX` or `\u{...}`.
+// Reads a group's name up to `close`. Under Oniguruma it must not be empty, start with a digit, `-`, or `+`, or start
+// with a character that is not a word character, and a backslash in it is literal. Under ECMA it must be an identifier
+// that no other group has, whose characters may be written as `\uXXXX` or `\u{...}`.
 @(private = "file")
 group_name :: proc(p: ^Parser, close: byte) -> (name: string, ok: bool) {
 	message := "invalid group name <"
@@ -131,7 +120,7 @@ group_name :: proc(p: ^Parser, close: byte) -> (name: string, ok: bool) {
 		ok = ecma_identifier(name) && !slice.contains(p.names[:], name)
 	} else {
 		first, _ := utf8.decode_rune_in_string(name)
-		numbered := first >= '0' && first <= '9' || first == '-'
+		numbered := first >= '0' && first <= '9' || first == '-' || first == '+'
 		ok = !numbered && is_word(first)
 		if !numbered {
 			message = "invalid char in group name <"
@@ -145,29 +134,28 @@ group_name :: proc(p: ^Parser, close: byte) -> (name: string, ok: bool) {
 }
 
 // Reads a name up to `close`. An empty name is an error. Under ECMA its `\u` escapes are decoded.
-read_name :: proc(p: ^Parser, close: byte) -> (string, bool) {
-	b := strings.builder_make()
+read_name :: proc(p: ^Parser, close: byte) -> (name: string, ok: bool) {
+	start := p.i
+	b: strings.Builder
 	for !at_end(p) && peek(p) != close && (p.flags.ecma || peek(p) != ')') {
 		if !p.flags.ecma || p.src[p.i] != '\\' {
-			strings.write_byte(&b, p.src[p.i])
+			if len(b.buf) > 0 { strings.write_byte(&b, p.src[p.i]) }
 			p.i += 1
 		} else if peek(p, 1) != 'u' {
 			fail(p, "invalid group name")
-			return "", false
+			return
 		} else {
+			if len(b.buf) == 0 { strings.write_string(&b, p.src[start:p.i]) }
 			p.i += 2
-			r, ok := ecma_char(p, 'u')
-			if !ok {
-				return "", false
-			}
+			r := ecma_char(p, 'u') or_return
 			strings.write_rune(&b, r)
 		}
-		if gate_failed(context.allocator) {
+		if !gate_ok() {
 			fail(p, MEMORY_ERROR)
-			return "", false
+			return
 		}
 	}
-	name := strings.to_string(b)
+	name = strings.to_string(b) if len(b.buf) > 0 else p.src[start:p.i]
 	if peek(p) != close {
 		fail(p, "invalid group name" if p.flags.ecma else strings.concatenate({"invalid group name <", name, ">"}))
 		return "", false
@@ -185,48 +173,32 @@ read_name :: proc(p: ^Parser, close: byte) -> (string, bool) {
 // which ends the text there for what follows, and `(?~|)` ends a stopper.
 @(private = "file")
 parse_absent :: proc(p: ^Parser) -> ^Node {
-	n := new_node(.Absent)
-	if n == nil {
-		return fail(p, MEMORY_ERROR)
-	}
-	if at_end(p) {
-		return fail(p, "end pattern in group")
-	}
+	if at_end(p) { return fail(p, "end pattern in group") }
+	n := make_node(p, .Absent)
+	if n == nil { return nil }
 	if peek(p) != '|' {
-		any := new_node(.Any)
-		if any == nil {
-			return fail(p, MEMORY_ERROR)
-		}
+		any := make_node(p, .Any)
+		if any == nil { return nil }
 		any.dotall = true
-		rest := new_node(.Repeat, any)
-		if rest == nil {
-			return fail(p, MEMORY_ERROR)
-		}
+		rest := make_node(p, .Repeat, any)
+		if rest == nil { return nil }
 		rest.min, rest.max, rest.greedy = 0, -1, true
 		p.head = true
 		body := parse_alt(p)
-		if p.err != "" {
-			return nil
-		}
-		append(&n.kids, body, rest)
+		p.head = false
+		if p.err != "" || body == nil { return nil }
+		if !gate_append(&n.kids, body) || !gate_append(&n.kids, rest) { return fail(p, MEMORY_ERROR) }
 		return expect_close(p, n)
 	}
 	p.i += 1
-	if at_end(p) {
-		return fail(p, "end pattern in group")
-	}
+	if at_end(p) { return fail(p, "end pattern in group") }
 	if peek(p) == ')' {
 		p.i += 1
 		return n
 	}
 	first, rest := parse_split(p)
-	if first == nil {
-		return nil
-	}
-	append(&n.kids, first)
-	if rest != nil {
-		append(&n.kids, rest)
-	}
+	if first == nil { return nil }
+	if !gate_append(&n.kids, first) || rest != nil && !gate_append(&n.kids, rest) { return fail(p, MEMORY_ERROR) }
 	return expect_close(p, n)
 }
 
@@ -274,70 +246,72 @@ parse_options :: proc(p: ^Parser) -> ^Node {
 	}
 }
 
-// Parses the condition at `(?(`: `(?(n)yes|no)`, `(?(<name>)yes|no)` or `(?('name')yes|no)`.
+// Parses the condition at `(?(`: `(?(n)yes|no)`, `(?(-n)yes|no)`, `(?(+n)yes|no)`, `(?(<name>)yes|no)`,
+// `(?('name')yes|no)`, or an expression condition `(?(cond)yes|no)`.
 @(private = "file")
 parse_cond :: proc(p: ^Parser) -> ^Node {
 	c := peek(p)
-	if c != '<' && c != '\'' && (c < '0' || c > '9') {
+	n: ^Node
+	if c == '<' || c == '\'' {
+		if n = make_node(p, .Cond); n == nil { return nil }
+		p.i += 1
+		if !read_ref_target(p, n, '>' if c == '<' else '\'') { return nil }
+		if peek(p) != ')' { return fail(p, "end pattern in group") }
+		p.i += 1
+	} else if c >= '0' && c <= '9' || c == '-' || c == '+' {
+		sign := c == '-' || c == '+'
+		j := p.i + int(sign)
+		num, digits := number(p.src, &j, max(int))
+		// Fall back to expression condition when digits don't end at `)`, overflow i32, or sign is ±0.
+		overflow := num > int(max(i32)) || size_of(int) < 8 && num == max(int)
+		if digits == 0 || j >= len(p.src) || p.src[j] != ')' || overflow || sign && num == 0 {
+			return parse_cond_expr(p)
+		}
+		group := relative_group(len(p.names) - 1, c, num)
+		if group <= 0 { return fail(p, "invalid backref number/name") }
+		if n = make_node(p, .Cond); n == nil { return nil }
+		if !gate_append(&n.refs, group) { return fail(p, MEMORY_ERROR) }
+		p.i = j + 1
+	} else {
 		return parse_cond_expr(p)
 	}
-	n := new_node(.Cond)
-	if n == nil {
-		return fail(p, MEMORY_ERROR)
-	}
-	if c == '<' || c == '\'' {
-		p.i += 1
-		ok: bool
-		if n.name, ok = group_name(p, '>' if c == '<' else '\''); !ok || !resolve_name(p, n) {
-			return nil
-		}
-	} else {
-		n.group, _ = number(p.src, &p.i, MAX_CAPTURES + 1)
-	}
-	if peek(p) != ')' {
-		return fail(p, "invalid conditional pattern")
-	}
-	p.i += 1
+	if at_end(p) { return fail(p, "end pattern in group") }
 	add_ref(p, n)
-	yes, no := parse_split(p)
-	if yes == nil {
-		return nil
+	if peek(p) == ')' {
+		// Empty-body group conditional `(?(1))`: 1 kid `[.Empty]` so unset groups fail.
+		empty := make_node(p, .Empty)
+		if empty == nil || !gate_append(&n.kids, empty) { return fail(p, MEMORY_ERROR) }
+		p.i += 1
+		return n
 	}
-	append(&n.kids, yes, no if no != nil else new_node(.Empty))
+	yes, no := parse_split(p)
+	if yes == nil { return nil }
+	if no == nil {
+		if no = make_node(p, .Empty); no == nil { return nil }
+	}
+	if !gate_append(&n.kids, yes) || !gate_append(&n.kids, no) { return fail(p, MEMORY_ERROR) }
 	return expect_close(p, n)
 }
 
-// Parses `(?(cond)yes|no)` where cond is an expression. Oniguruma matches cond atomically and continues with yes, or
-// with no when cond cannot match. This builds `(?>cond)yes|(?!cond)no`.
+// Parses `(?(cond)yes|no)` where `cond` is an expression. Stored as `.Cond` with `len(refs) == 0`
+// and `kids = [cond, yes, no]` so `cond` is evaluated once without duplicating it in the AST.
 @(private = "file")
 parse_cond_expr :: proc(p: ^Parser) -> ^Node {
 	cond := parse_alt(p)
-	if p.err != "" {
-		return nil
-	}
+	if p.err != "" || cond == nil { return nil }
 	if at_end(p) {
 		return fail(p, "end pattern with unmatched parenthesis" if cond.kind == .Alt else "end pattern in group")
 	}
 	p.i += 1
-	if at_end(p) {
-		return fail(p, "end pattern in group")
-	}
+	if at_end(p) { return fail(p, "end pattern in group") }
+	if peek(p) == ')' { return fail(p, "invalid if-else syntax") }
 	yes, no := parse_split(p)
-	if yes == nil {
-		return nil
+	if yes == nil { return nil }
+	if no == nil {
+		if no = make_node(p, .Empty); no == nil { return nil }
 	}
-	atomic, absent := new_node(.Look, cond), new_node(.Look, cond)
-	if atomic == nil || absent == nil {
-		return fail(p, MEMORY_ERROR)
-	}
-	atomic.look, absent.look = .Atomic, .Not_Ahead
-	empty_no := no if no != nil else new_node(.Empty)
-	left, right := new_node(.Cat, atomic, yes), new_node(.Cat, absent, empty_no)
-	alt := new_node(.Alt, left, right) if left != nil && right != nil && empty_no != nil else nil
-	if alt == nil {
-		return fail(p, MEMORY_ERROR)
-	}
-	return expect_close(p, alt)
+	n := make_node(p, .Cond, cond, yes, no)
+	return expect_close(p, n) if n != nil else nil
 }
 
 // Parses an absent or condition body and splits its first alternative from the rest (`rest` nil when none). The
@@ -345,12 +319,13 @@ parse_cond_expr :: proc(p: ^Parser) -> ^Node {
 @(private = "file")
 parse_split :: proc(p: ^Parser) -> (first, rest: ^Node) {
 	p.head = true
+	defer p.head = false
 	body := parse_alt(p)
-	if p.err != "" {
-		return nil, nil
-	}
+	if p.err != "" || body == nil { return nil, nil }
 	if body.kind == .Alt && !body.bag {
-		return body.kids[0], body.kids[1] if len(body.kids) == 2 else new_node(.Alt, ..body.kids[1:])
+		if len(body.kids) == 2 { return body.kids[0], body.kids[1] }
+		rest = make_node(p, .Alt, ..body.kids[1:])
+		return body.kids[0] if rest != nil else nil, rest
 	}
 	return body, nil
 }

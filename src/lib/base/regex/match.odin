@@ -7,12 +7,11 @@ package regex
 import "base:runtime"
 import "core:slice"
 import "core:strings"
-import "stury:lib/base/spell"
 
 Entry_Kind :: enum u8 {
-	Branch, // resume at pc, position a
+	Branch, // resume at pc, position a (under $SET, b holds len(m.log))
 	Restore, // slot a had value b
-	Barrier, // the Look at pc began at position a
+	Barrier, // the Look at pc began at position a (under $SET, b holds len(m.log))
 	Give_Back, // a greedy Rep at pc stopped at a, and may give back to b
 	Take_More, // a lazy Rep at pc stopped at a after b runes, and may take more
 	Retract, // the callout of data a was passed, and counts as the match backs past it (`retract`)
@@ -32,44 +31,47 @@ Entry :: struct {
 	pc:   i32,
 	a, b: int,
 }
+#assert(size_of(Entry) == (24 when size_of(int) == 8 else 16))
+
+// Shrinks a dynamic array's length in place without calling into runtime resize. Caller guarantees `0 <= n <= len(a)`.
+shrink_len :: #force_inline proc "contextless" (a: ^[dynamic]$T, n: int) {
+	(^runtime.Raw_Dynamic_Array)(a).len = n
+}
 
 // Pushes an entry onto the match stack. Growth goes through `grow_stack`, which enforces `MAX_STACK` / `m.room` and
 // reports allocator failure with `MEMORY_OUT`.
+@(require_results)
 push :: #force_inline proc(m: ^Matcher, e: Entry, $SET: bool) -> bool {
 	raw := (^runtime.Raw_Dynamic_Array)(m.stack)
 	if raw.len >= raw.cap {
 		grow_stack(m, SET) or_return
 	}
-	#no_bounds_check ([^]Entry)(raw.data)[raw.len] = e
+	#no_bounds_check ([^]Entry)(raw.data)[raw.len] = e // raw.len < raw.cap after grow_stack
 	raw.len += 1
 	return true
 }
 
+@(require_results)
 save_slot :: #force_inline proc(m: ^Matcher, slot, val: int, $SET: bool) -> bool {
 	push(m, {kind = .Restore, a = slot, b = m.slots[slot]}, SET) or_return
 	m.slots[slot] = val
 	return true
 }
 
-// Pushes an alternative. At MAX_STACK entries it sets Oniguruma's error and returns false. With `$SET` it sets the
-// memory error instead once the stack and the log may take `m.room` bytes, the room beside the sets.
-push_branch :: #force_inline proc(m: ^Matcher, e: Entry, $SET: bool) -> bool {
+// Pushes a backtracking alternative. With `$SET`, fails with `MEMORY_OUT` once stack and log reach half of `m.room`.
+@(private = "file", require_results)
+branch :: #force_inline proc(m: ^Matcher, target: i32, pos: int, $SET: bool) -> bool {
 	when SET {
-		if 2 * (len(m.stack) * size_of(Entry) + len(m.log) * size_of(u32)) >= m.room {
+		if u64(len(m.stack)) * size_of(Entry) + u64(len(m.log)) * size_of(u32) >= u64(m.room >> 1) {
 			m.err = MEMORY_OUT
 			return false
 		}
 	}
-	return push(m, e, SET)
+	return push(m, {kind = .Branch, pc = target, a = pos, b = len(m.log) when SET else 0}, SET)
 }
 
-@(private = "file")
-branch :: #force_inline proc(m: ^Matcher, target: i32, pos: int, $SET: bool) -> bool {
-	return push_branch(m, {kind = .Branch, pc = target, a = pos, b = len(m.log) when SET else 0}, SET)
-}
-
-@(private = "file")
-charge_retry :: #force_inline proc(m: ^Matcher, $SET: bool) -> bool {
+@(private = "file", require_results)
+charge_retry :: #force_inline proc "contextless" (m: ^Matcher, $SET: bool) -> bool {
 	when SET {
 		if m.limited && over_budget(m) {
 			return false
@@ -86,6 +88,7 @@ charge_retry :: #force_inline proc(m: ^Matcher, $SET: bool) -> bool {
 }
 
 // Runs the program from `at`: true on a match (written to m.caps), false on none or on an error in m.err.
+@(require_results)
 run :: proc(m: ^Matcher, at: int, $EXT, $SET: bool) -> bool {
 	re, s := m.re, m.s
 	insts := re.insts
@@ -100,6 +103,7 @@ run :: proc(m: ^Matcher, at: int, $EXT, $SET: bool) -> bool {
 	clear(m.stack)
 	when SET {
 		m.looking = 0
+		skipped_caps, replaying := false, false
 	} else {
 		if m.retries != 0 {
 			m.earlier += u64(m.retries)
@@ -120,15 +124,18 @@ run :: proc(m: ^Matcher, at: int, $EXT, $SET: bool) -> bool {
 		ins := insts[pc]
 		ok := true
 		when SET {
-			if row := row_of(m, pc, pos); !first_visit(m, row, pos) {
-				// A pair that a look-ahead's body is known to match from continues at the body's end. When the caller
-				// reads groups and the body holds some, the path is run again instead, since the groups it sets are the
-				// result. The pairs on it are all known by then.
+			if row := row_of(m, pc, pos); !first_visit(m, row, pos, true) {
+				// A pair that a look-around's body is known to match from jumps straight to its end during search.
+				// When the caller reads groups and the body holds some, replay only the winning start on Match.
 				if m.good != nil && in_good(m, row, pos) {
 					look := int(re.visited.owner[pc])
-					if insts[look + 1].op != .Unset || len(m.caps) <= 2 {
+					has_caps := insts[look + 1].op == .Unset && len(m.caps) > 2
+					if !replaying || !has_caps {
+						skipped_caps ||= has_caps
 						pc = int(insts[look].b)
 						ins = insts[pc]
+					} else {
+						charge_retry(m, SET) or_return
 					}
 				} else {
 					ok = false
@@ -142,36 +149,26 @@ run :: proc(m: ^Matcher, at: int, $EXT, $SET: bool) -> bool {
 					ok = false
 					break
 				}
+				when SET {
+					if skipped_caps {
+						skipped_caps, replaying = false, true
+						reset_replay(m, at)
+						pc, pos = 0, at
+						continue
+					}
+				}
 				// A \K in a look-ahead may keep past the end, where Oniguruma starts the match at its end.
 				if !re.longest {
-					if len(m.caps) > 0 {
-						src := slots[:len(m.caps)]
-						for &dst, i in m.caps {
+					if caps := m.caps; len(caps) > 0 {
+						src := slots[:len(caps)]
+						for &dst, i in caps {
 							dst = src[i]
 						}
-						m.caps[0], m.caps[1] = min(m.caps[0], pos), pos
+						caps[0], caps[1] = min(caps[0], pos), pos
 					}
 					return true
 				}
-				// Oniguruma uses the latest \K on the stack, or where the last match at this start kept from when
-				// there is none (UPDATE_VAR_KEEP_FROM_STACK_LAST), as it backtracks for a longer match.
-				kept := slots[0] != at || m.keep == at
-				for k := len(m.stack) - 1; !kept && k >= 0; k -= 1 {
-					kept = m.stack[k].kind == .Restore && m.stack[k].a == 0
-				}
-				if kept {
-					m.keep = slots[0]
-				}
-				if pos - at > m.best_len {
-					m.best_len = pos - at
-					if len(m.caps) > 0 {
-						src := slots[:len(m.caps)]
-						for &dst, i in m.caps {
-							dst = src[i]
-						}
-						m.caps[0], m.caps[1] = min(m.keep, pos), pos
-					}
-				}
+				record_longest(m, at, pos)
 				ok = false
 			case .Str:
 				if ins.b == 1 {
@@ -240,11 +237,11 @@ run :: proc(m: ^Matcher, at: int, $EXT, $SET: bool) -> bool {
 							ok = re.ecma
 						} else if n := hi - lo; n == 0 {
 							// Empty group matches immediately.
-						} else if pos + n > len(s) {
+						} else if n > len(s) - pos {
 							ok = false
 						} else {
-							#no_bounds_check eq := s[pos] == m.s[lo]
-							if eq && strings.has_prefix(s[pos:], m.s[lo:hi]) {
+							#no_bounds_check eq := s[pos] == m.s[lo] // n > 0 && pos + n <= len(s); lo < hi <= len(m.s)
+							if eq && (n == 1 || strings.has_prefix(s[pos:], m.s[lo:hi])) {
 								pos += n
 							} else {
 								ok = false
@@ -269,10 +266,6 @@ run :: proc(m: ^Matcher, at: int, $EXT, $SET: bool) -> bool {
 				for k >= 0 && m.stack[k].kind != .Barrier {
 					k -= 1
 				}
-				if k < 0 { // the push of the Barrier failed
-					m.err = MEMORY_OUT
-					return false
-				}
 				bar := m.stack[k]
 				when SET {
 					settle(m, bar)
@@ -294,7 +287,11 @@ run :: proc(m: ^Matcher, at: int, $EXT, $SET: bool) -> bool {
 							w += 1
 						}
 					}
-					resize(m.stack, w)
+					when SET {
+						shrink_len(m.stack, w)
+					} else {
+						resize(m.stack, w)
+					}
 					// A look-behind continues where its body ends. Oniguruma's look-behind of one length does not
 					// restore the position, which leaves it where it began, or past that when it began within a
 					// character. ECMA's matches leftwards, so it is restored.
@@ -309,7 +306,7 @@ run :: proc(m: ^Matcher, at: int, $EXT, $SET: bool) -> bool {
 						ok = false
 						break
 					}
-					pos = spell.char_start(s, pos - 1)
+					pos = step_back(s, pos, 0)
 				}
 				pc += 1
 			case .Check:
@@ -324,7 +321,13 @@ run :: proc(m: ^Matcher, at: int, $EXT, $SET: bool) -> bool {
 				unset_slots(m, ins.a, ins.b, SET) or_return
 				pc += 1
 			case .Cond:
-				pc = pc + 1 if slots[2 * ins.a + 1] >= 0 else int(ins.b)
+				if cond_matched(m, ins.a) {
+					pc += 1
+				} else if ins.b >= 0 {
+					pc = int(ins.b)
+				} else {
+					ok = false
+				}
 			case .Linebreak:
 				// Oniguruma's \R is (?>\r\n|[\n\v\f\r\x{85}\x{2028}\x{2029}]), whose second alternative costs a retry.
 				next := linebreak(s, pos)
@@ -342,18 +345,22 @@ run :: proc(m: ^Matcher, at: int, $EXT, $SET: bool) -> bool {
 			case .Rep, .Rep_Lazy:
 				one := insts[pc + 1]
 				count, p := 0, pos
-				if one.op == .Class {
-					cls := re.classes[one.a]
-					ascii := cls.ascii
-					min_n := int(ins.a)
-					for count < min_n && p < len(s) {
-						#no_bounds_check c := s[p]
-						if c < 0x80 {
-							if !has_bit(ascii[:], int(c)) { p = -1; break }
-							p += 1
+				if min_n := int(ins.a); min_n > 0 {
+					if one.op == .Class {
+						cls := re.classes[one.a]
+						for count < min_n && p < len(s) {
+							#no_bounds_check c := s[p] // p < len(s)
+							if c < 0x80 {
+								if !has_bit(cls.ascii[:], int(c)) { break }
+								p += 1
+							} else if p = step_class_non_ascii(cls, s, p); p < 0 {
+								break
+							}
 							count += 1
-						} else {
-							if p = step_class_non_ascii(cls, s, p); p < 0 { break }
+						}
+					} else {
+						for count < min_n {
+							if p = step(re, one, s, p); p < 0 { break }
 							count += 1
 						}
 					}
@@ -361,71 +368,6 @@ run :: proc(m: ^Matcher, at: int, $EXT, $SET: bool) -> bool {
 						ok = false
 						break
 					}
-					if ins.op == .Rep_Lazy {
-						if ins.b < 0 || count < int(ins.b) {
-							push(m, {kind = .Take_More, pc = i32(pc), a = p, b = count}, SET) or_return
-						}
-					} else {
-						lo := p
-						when SET {
-							row := stop_row(m, pc)
-							if ins.b < 0 && p > pos && !first_visit(m, row, p) {
-								ok = false
-								break
-							}
-						}
-						if !SET || ins.b >= 0 {
-							max_n := int(ins.b) if ins.b >= 0 else max(int)
-							for count < max_n && p < len(s) {
-								#no_bounds_check c := s[p]
-								if c < 0x80 {
-									if !has_bit(ascii[:], int(c)) { break }
-									p += 1
-									count += 1
-								} else {
-									next := step_class_non_ascii(cls, s, p)
-									if next < 0 { break }
-									p = next
-									count += 1
-								}
-							}
-						} else {
-							when SET {
-								for p < len(s) {
-									#no_bounds_check c := s[p]
-									next: int
-									if c < 0x80 {
-										if !has_bit(ascii[:], int(c)) { break }
-										next = p + 1
-									} else if next = step_class_non_ascii(cls, s, p); next < 0 {
-										break
-									}
-									if !first_visit(m, row, next) { break }
-									p = next
-									count += 1
-								}
-							}
-						}
-						if p > lo {
-							push(m, {kind = .Give_Back, pc = i32(pc), a = p, b = lo}, SET) or_return
-						}
-						if count < int(ins.b) {
-							charge_retry(m, SET) or_return
-						}
-					}
-					pos = p
-					pc += 2
-					break
-				}
-				for count < int(ins.a) {
-					if p = step(re, one, s, p); p < 0 {
-						break
-					}
-					count += 1
-				}
-				if p < 0 {
-					ok = false
-					break
 				}
 				if ins.op == .Rep_Lazy {
 					if ins.b < 0 || count < int(ins.b) {
@@ -439,23 +381,51 @@ run :: proc(m: ^Matcher, at: int, $EXT, $SET: bool) -> bool {
 					// first.
 					when SET {
 						row := stop_row(m, pc)
-						if ins.b < 0 && p > pos && !first_visit(m, row, p) {
+						if ins.b < 0 && p > pos && !first_visit(m, row, p, false) {
 							ok = false
 							break
 						}
 					}
-					for ins.b < 0 || count < int(ins.b) {
-						next := step(re, one, s, p)
-						if next < 0 {
-							break
-						}
-						when SET {
-							if ins.b < 0 && !first_visit(m, row, next) {
-								break
+					if one.op == .Class {
+						cls := re.classes[one.a]
+						if ins.b < 0 {
+							for p < len(s) {
+								#no_bounds_check c := s[p] // p < len(s)
+								next: int
+								if c < 0x80 {
+									if !has_bit(cls.ascii[:], int(c)) { break }
+									next = p + 1
+								} else if next = step_class_non_ascii(cls, s, p); next < 0 {
+									break
+								}
+								when SET {
+									if !first_visit(m, row, next, false) { break }
+								}
+								p = next
+							}
+						} else {
+							for max_n := int(ins.b); count < max_n && p < len(s); count += 1 {
+								#no_bounds_check c := s[p] // p < len(s)
+								if c < 0x80 {
+									if !has_bit(cls.ascii[:], int(c)) { break }
+									p += 1
+								} else if next := step_class_non_ascii(cls, s, p); next < 0 {
+									break
+								} else {
+									p = next
+								}
 							}
 						}
-						p = next
-						count += 1
+					} else {
+						for ins.b < 0 || count < int(ins.b) {
+							next := step(re, one, s, p)
+							if next < 0 { break }
+							when SET {
+								if ins.b < 0 && !first_visit(m, row, next, false) { break }
+							}
+							p = next
+							count += 1
+						}
 					}
 					if p > lo {
 						push(m, {kind = .Give_Back, pc = i32(pc), a = p, b = lo}, SET) or_return
@@ -538,8 +508,8 @@ undo :: #force_inline proc(m: ^Matcher, e: Entry, $EXT: bool) {
 }
 
 // Whether the retries have used the search's budget, with the error set when they have.
-@(private = "file")
-over_budget :: #force_inline proc(m: ^Matcher) -> bool {
+@(private = "file", require_results)
+over_budget :: #force_inline proc "contextless" (m: ^Matcher) -> bool {
 	if m.retries < m.budget {
 		return false
 	}
@@ -548,14 +518,14 @@ over_budget :: #force_inline proc(m: ^Matcher) -> bool {
 }
 
 // Resumes at the latest alternative, undoing the captures made since. Returns false when none is left.
-@(private = "file")
+@(private = "file", require_results)
 backtrack :: proc(m: ^Matcher, pc, pos: ^int, $EXT, $SET: bool) -> bool {
 	for len(m.stack) > 0 {
 		e := pop(m.stack)
 		#partial switch e.kind {
 		case .Barrier:
 			when SET {
-				resize(m.log, int(e.b))
+				shrink_len(m.log, e.b)
 				m.looking -= 1
 			}
 			look := m.re.insts[e.pc]
@@ -570,7 +540,7 @@ backtrack :: proc(m: ^Matcher, pc, pos: ^int, $EXT, $SET: bool) -> bool {
 				if m.limited && over_budget(m) {
 					return false
 				}
-				resize(m.log, int(e.b))
+				shrink_len(m.log, e.b)
 			}
 			pc^, pos^ = int(e.pc), e.a
 		case .Give_Back:
@@ -581,18 +551,7 @@ backtrack :: proc(m: ^Matcher, pc, pos: ^int, $EXT, $SET: bool) -> bool {
 					return false
 				}
 			}
-			// Gives back a character, checking that the preceding lead actually decodes to `e.a` so lone continuation
-			// bytes in invalid UTF-8 (and repeats started inside a character) step back one byte at a time.
-			p := e.a - 1
-			if spell.is_continuation(m.s[p]) {
-				q := p
-				for q > e.b && spell.is_continuation(m.s[q]) {
-					q -= 1
-				}
-				if _, w := decode(m.s, q); q + w == e.a {
-					p = q
-				}
-			}
+			p := step_back(m.s, e.a, e.b)
 			if p > e.b {
 				push(m, {kind = .Give_Back, pc = e.pc, a = p, b = e.b}, SET) or_return
 			}
@@ -604,13 +563,18 @@ backtrack :: proc(m: ^Matcher, pc, pos: ^int, $EXT, $SET: bool) -> bool {
 				}
 			}
 			rep := m.re.insts[e.pc]
-			next := step(m.re, m.re.insts[e.pc + 1], m.s[:m.limit], e.a)
+			src := m.s[:m.limit] when EXT else m.s
+			next := step(m.re, m.re.insts[e.pc + 1], src, e.a)
 			if next < 0 {
+				charge_retry(m, SET) or_return
 				continue
 			}
 			when SET {
 				// as a greedy repeat marks its stops
-				if rep.b < 0 && !first_visit(m, row_of(m, int(e.pc) + 1, next), next) {
+				if rep.b < 0 && !first_visit(m, stop_row(m, int(e.pc)), next, false) {
+					if m.limited {
+						charge_retry(m, SET) or_return
+					}
 					continue
 				}
 			}

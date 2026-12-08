@@ -331,7 +331,8 @@ def main():
     node = node_properties(aliases)
     found = unicode_17(names, onig, aliases, node)
     report_changes(onig, found)
-    # Two types in_table derives rather than stores (TABLE_CLASS_WORD, TABLE_GCB_EXTEND in unicode.odin).
+    # One type in_table derives rather than stores (TABLE_CLASS_WORD in unicode.odin);
+    # gcb_extend is derived in grapheme.odin from TABLE_GRAPHEME_EXTEND + 0x1F3FB..=0x1F3FF.
     assert found["type class_word"] == found["posix word"] == found["type word"] - SUPERSCRIPTS
     assert found["type gcb_extend"] == found["graphemeextend"] | set(range(0x1F3FB, 0x1F400))
     derived = {"class_word", "gcb_extend"}
@@ -348,8 +349,14 @@ def main():
     multi = multi_folds(onig, full, folds)
     named = [(n, table_of(found[n])) for n in names]
     ecma = [(s, table_of(points(r))) for s, r in node.items()]
+    named_map = dict(named)
+    ecma_map = dict(ecma)
     types = {k: table_of(found["type " + k]) for k in [*TYPES, *GRAPHEME] if k not in derived}
     types["grapheme_extend"] = table_of(found["graphemeextend"])
+    types["id_start"] = ecma_map["ID_Start"]
+    types["id_continue"] = ecma_map["ID_Continue"]
+    for k in ("han", "hiragana", "katakana", "greek", "hebrew", "mark"):
+        types[k] = named_map[k]
     posix = [(k, "TABLE_CLASS_WORD" if k == "word" else table_of(found["posix " + k])) for k in POSIX]
 
     # Each range is one u32, `lo << SPAN_BITS | (hi - lo)`, so a table is searched by lo in place; a range
@@ -409,17 +416,17 @@ def main():
         'PROPERTY_NAMES :: #load("tables/names.bin", string)',
         '@(rodata) PROPERTY_NAME_TABLES := #load("tables/name_tables.bin", []u16)',
         "",
-        "// ECMA-262's `\\p{...}` names as it spells them, General_Category values as `gc=` and scripts as `sc=`, each",
-        "// ended by a NUL, and each one's table.",
+        "// ECMA-262's `\\p{...}` names as it spells them, General_Category values as `gc=`, scripts as `sc=`, and script",
+        "// extensions as `scx=`, each ended by a NUL, and each one's table.",
         'ECMA_NAMES :: #load("tables/ecma_names.bin", string)',
         '@(rodata) ECMA_NAME_TABLES := #load("tables/ecma_name_tables.bin", []u16)',
         "",
         "// The POSIX brackets `[:name:]` and their tables.",
         "@(rodata)",
-        "POSIX_NAMES := [?]string {" + " ".join(f'"{k}",' for k, _ in posix) + "}",
+        "POSIX_NAMES := [?]string{" + ", ".join(f'"{k}"' for k, _ in posix) + "}",
         "",
         "@(rodata)",
-        "POSIX_TABLES := [?]u16 {" + " ".join(f"{t}," for _, t in posix) + "}",
+        "POSIX_TABLES := [?]u16{" + ", ".join(f"{t}" for _, t in posix) + "}",
         "",
         "// Each character (?i) matches others to, in order, as `c << 2 * FOLD_BITS | next << FOLD_BITS | fold`:",
         "// the character, the next of those it matches (each one's next in turn gives them all), and the one",

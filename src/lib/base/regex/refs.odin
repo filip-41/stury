@@ -6,18 +6,17 @@ package regex
 import "core:slice"
 import "core:strings"
 
-// A named reference's groups: those of its name so far, as Oniguruma looks a name up where it meets it.
+// Resolves a named backref or condition against groups defined so far. Oniguruma requires a prior
+// definition at parse time; `.Cond` snapshots these groups, while `.Backref` adds later ones in `resolve_refs`.
+@(private = "file")
 resolve_name :: proc(p: ^Parser, n: ^Node) -> bool {
-	for name, g in p.names {
-		if g > 0 && name == n.name {
-			if n.kind == .Cond {
-				n.group = g
-			} else {
-				append(&n.refs, g)
-			}
+	for g in 1 ..< len(p.names) {
+		if p.names[g] == n.name && !gate_append(&n.refs, g) {
+			fail(p, MEMORY_ERROR)
+			return false
 		}
 	}
-	if len(n.refs) == 0 && n.group == 0 {
+	if len(n.refs) == 0 {
 		fail(p, strings.concatenate({"undefined name <", n.name, "> reference"}))
 		return false
 	}
@@ -33,13 +32,13 @@ add_ref :: proc(p: ^Parser, n: ^Node) {
 	append(&p.refs, n)
 }
 
-// Numbered backreferences and conditions may name groups that come later, so they are checked at the end,
-// and the groups they read marked.
+// Validates numbered backreferences and conditions once every group is known, resolves ECMA named
+// backreferences and later Oniguruma multiplex backref groups, and marks every referenced group.
 resolve_refs :: proc(p: ^Parser, referenced: []bool) {
 	for n in p.refs {
+		if !gate_ok() { fail(p, MEMORY_ERROR); return }
 		if n.name == "" {
-			g := n.group if n.kind == .Cond else n.refs[0]
-			if g <= 0 || g >= len(p.names) {
+			if g := n.refs[0]; g <= 0 || g >= len(p.names) {
 				fail(p, "invalid backref number/name")
 				return
 			}
@@ -49,14 +48,13 @@ resolve_refs :: proc(p: ^Parser, referenced: []bool) {
 				fail(p, "invalid named reference")
 				return
 			}
-			append(&n.refs, g + 1)
+			if !gate_append(&n.refs, g + 1) { fail(p, MEMORY_ERROR); return }
+		} else if n.kind == .Backref {
+			for g in n.refs[len(n.refs) - 1] + 1 ..< len(p.names) {
+				if p.names[g] == n.name && !gate_append(&n.refs, g) { fail(p, MEMORY_ERROR); return }
+			}
 		}
-		if n.kind == .Cond {
-			referenced[n.group] = true
-		}
-		for g in n.refs {
-			referenced[g] = true
-		}
+		for g in n.refs { referenced[g] = true }
 	}
 }
 
@@ -65,8 +63,8 @@ resolve_calls :: proc(p: ^Parser) {
 	for n in p.calls {
 		g := n.group
 		if g < 0 {
-			for name, k in p.names {
-				if k > 0 && name == n.name {
+			for k in 1 ..< len(p.names) {
+				if p.names[k] == n.name {
 					if g >= 0 {
 						fail(p, strings.concatenate({"multiplex definition name <", n.name, "> call"}))
 						return
@@ -83,49 +81,80 @@ resolve_calls :: proc(p: ^Parser) {
 			return
 		}
 		if g == 0 && p.groups[0] == nil {
-			p.groups[0] = new_node(.Group)
-			if p.groups[0] == nil {
-				fail(p, MEMORY_ERROR)
-				return
-			}
+			if p.groups[0] = make_node(p, .Group); p.groups[0] == nil { return }
 		}
 		n.target = p.groups[g]
 	}
 }
 
-// At `<` or `'` after \k: `\k<name>`, `\k<n>` or `\k<-n>`.
+// Resolves a signed (`-`/`+`) or absolute group number against `opened` groups; returns <= 0 on overflow/underflow.
+relative_group :: proc "contextless" (opened: int, first: byte, num: int) -> int {
+	switch first {
+	case '-':
+		return opened + 1 - num
+	case '+':
+		return opened + num if num <= int(max(i32)) - opened else -1
+	}
+	return num
+}
+
+// Resolves a numeric or signed relative group reference (`n`, `-n`, `+n`). `allow_zero` distinguishes
+// calls (group 0 allowed; negative offset reports "undefined group") from backrefs and conditions (<= 0 invalid).
+@(private = "file")
+resolve_group_num :: proc(p: ^Parser, name: string, allow_zero: bool) -> (group: int, ok: bool) {
+	sign := name[0] == '-' || name[0] == '+'
+	j := int(sign)
+	num, digits := number(name, &j, max(int))
+	if digits == 0 || j < len(name) || sign && num == 0 {
+		fail(p, strings.concatenate({"invalid group name <", name, ">"}))
+		return
+	}
+	// A number past an i32 is too big. Where an int is 32 bits, a number held at the largest int is taken as one.
+	if num > int(max(i32)) || size_of(int) < 8 && num == max(int) {
+		fail(p, "too big number")
+		return
+	}
+	group = relative_group(len(p.names) - 1, name[0], num)
+	if allow_zero && group < 0 {
+		fail(p, strings.concatenate({"undefined group <", name, "> reference"}))
+		return
+	}
+	if !allow_zero && group <= 0 {
+		fail(p, "invalid backref number/name")
+		return
+	}
+	return group, true
+}
+
+// Reads a bracketed or quoted backref/condition target (`name`, `n`, `-n`, `+n`) up to `close`,
+// populating `n.refs` (and `n.name` for a named target).
+read_ref_target :: proc(p: ^Parser, n: ^Node, close: byte) -> bool {
+	name := read_name(p, close) or_return
+	switch name[0] {
+	case '0' ..= '9', '-', '+':
+		group := resolve_group_num(p, name, allow_zero = false) or_return
+		if !gate_append(&n.refs, group) { fail(p, MEMORY_ERROR); return false }
+	case:
+		for r in name {
+			if !is_word(r) {
+				fail(p, strings.concatenate({"invalid char in group name <", name, ">"}))
+				return false
+			}
+		}
+		n.name = name
+		return resolve_name(p, n)
+	}
+	return true
+}
+
+// At `<` or `'` after `\k`: `\k<name>`, `\k<n>`, `\k<-n>`, or `\k<+n>`.
 parse_backref_name :: proc(p: ^Parser) -> ^Node {
 	close: byte = '>' if peek(p) == '<' else '\''
 	p.i += 1
-	name, named := read_name(p, close)
-	if !named {
-		return nil
-	}
-	n := new_node(.Backref)
-	if n == nil {
-		return fail(p, MEMORY_ERROR)
-	}
+	n := make_node(p, .Backref)
+	if n == nil { return nil }
 	n.fold = p.flags.fold
-	switch name[0] {
-	case '+':
-		return fail(p, "invalid backref number/name")
-	case '0' ..= '9', '-':
-		rel := name[0] == '-'
-		j := int(rel)
-		num, digits := number(name, &j, MAX_BACKREF + 1)
-		if digits == 0 || j < len(name) || rel && num == 0 {
-			return fail(p, strings.concatenate({"invalid group name <", name, ">"}))
-		}
-		if num = len(p.names) - num if rel else num; num <= 0 {
-			return fail(p, "invalid backref number/name")
-		}
-		append(&n.refs, num)
-	case:
-		n.name = name
-		if !resolve_name(p, n) {
-			return nil
-		}
-	}
+	if !read_ref_target(p, n, close) { return nil }
 	add_ref(p, n)
 	return n
 }
@@ -135,60 +164,31 @@ parse_backref_name :: proc(p: ^Parser) -> ^Node {
 // fetch_name reads one, with its messages. A name of odd characters is still a name, which no group has.
 parse_call :: proc(p: ^Parser, close: rune) -> ^Node {
 	start := p.i
-	if at_end(p) || rune(peek(p)) == close {
-		return fail(p, "group name is empty")
-	}
+	if at_end(p) || rune(peek(p)) == close { return fail(p, "group name is empty") }
 	c := next_rune(p)
 	numeric, sign := c >= '0' && c <= '9', c == '-' || c == '+'
-	if !numeric && !sign && !is_word(c) {
-		return refuse_name(p, start, close, "invalid char in group name <")
-	}
+	if !numeric && !sign && !is_word(c) { return refuse_name(p, start, close, "invalid char in group name <") }
 	numeric ||= sign
 	name_end := len(p.src)
 	for !at_end(p) {
 		name_end = p.i
-		if c = next_rune(p); c == close || c == ')' {
-			break
-		}
+		if c = next_rune(p); c == close || c == ')' { break }
 		numeric &&= c >= '0' && c <= '9'
 	}
 	name := p.src[start:name_end]
-	if c != close {
-		return fail(p, strings.concatenate({"invalid group name <", name, ">"}))
-	}
+	if c != close { return fail(p, strings.concatenate({"invalid group name <", name, ">"})) }
 	if close == ')' && !numeric && name[0] <= '9' {
 		return fail(p, "invalid group name <>") // `(?1x)`, a number of (?n) that runs on, as Oniguruma words it
 	}
-	n := new_node(.Call)
-	if n == nil {
-		return fail(p, MEMORY_ERROR)
+	group := -1
+	if numeric {
+		ok: bool
+		if group, ok = resolve_group_num(p, name, allow_zero = true); !ok { return nil }
 	}
-	n.name, n.group = name, -1
-	append(&p.calls, n)
-	if !numeric {
-		return n
-	}
-	j := int(sign)
-	num, _ := number(name, &j, max(int))
-	// A number past an i32 is too big. Where an int is 32 bits, a number held at the largest int is taken as one.
-	if num > int(max(i32)) || size_of(int) < 8 && num == max(int) {
-		return fail(p, "too big number")
-	}
-	if sign && num == 0 {
-		return fail(p, strings.concatenate({"invalid group name <", name, ">"}))
-	}
-	opened := len(p.names) - 1
-	switch name[0] {
-	case '-':
-		n.group = opened + 1 - num
-	case '+':
-		n.group = opened + num if num <= int(max(i32)) - opened else -1
-	case:
-		n.group = num
-	}
-	if n.group < 0 {
-		return fail(p, strings.concatenate({"undefined group <", name, "> reference"}))
-	}
+	n := make_node(p, .Call)
+	if n == nil { return nil }
+	n.name, n.group = name, group
+	if !gate_append(&p.calls, n) { return fail(p, MEMORY_ERROR) }
 	return n
 }
 

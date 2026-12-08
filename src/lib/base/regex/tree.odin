@@ -37,7 +37,7 @@ Assert_Kind :: enum u8 {
 	Search_Start, // \G
 	Ascii_Boundary, // ECMA's \b: a boundary of ASCII word characters
 	Not_Ascii_Boundary,
-	// The callouts, last.
+	// Callouts are last: Assert_Kind(a) >= .Fail marks a callout (visited.odin, counting.odin).
 	Fail, // (*FAIL)
 	Mismatch, // (*MISMATCH): no match at this start
 	Skip, // (*SKIP): the search's next start is past where it was reached
@@ -58,7 +58,7 @@ Look_Kind :: enum u8 {
 
 Node :: struct {
 	kind:       Node_Kind,
-	fold:       bool, // Char, Class, Backref: under (?i)
+	fold:       bool, // Char, Backref: under (?i); Alt: multi-character fold expansion (fold.odin)
 	dotall:     bool, // Any: also matches "\n"
 	greedy:     bool,
 	possessive: bool,
@@ -70,11 +70,11 @@ Node :: struct {
 	used:       bool, // Group: a backreference, condition or call reads it, so a look-behind is not cut to nothing
 	text:       string, // Str
 	class:      ^Class,
-	kids:       [dynamic]^Node, // Cat and Alt. Group, Repeat and Look have one, Cond its yes and no
+	kids:       [dynamic]^Node, // Cat and Alt; Group, Repeat and Look have 1; Cond has [yes, no], [yes] (empty body), or [cond, yes, no]
 	min, max:   int, // Repeat, max -1 for no bound
-	group:      int, // Group's capture number (0 for none), Cond's group
-	refs:       [dynamic]int, // Backref's groups, which a name may give several of
-	name:       string, // Backref or Cond by name, until resolved
+	group:      int, // Group's capture number (0 for the synthetic whole-pattern group); Call's resolved group (-1 by name)
+	refs:       [dynamic]int, // Backref and group-Cond capture numbers (a name may give several; empty for expr Cond)
+	name:       string, // Backref, Cond, or Call name (and raw numbered Call text) for resolution and diagnostics
 	callout:    ^Callout, // a callout of data
 	target:     ^Node, // Call's group, once resolved (`resolve_calls`)
 }
@@ -95,11 +95,13 @@ new_node :: proc(kind: Node_Kind, kids: ..^Node) -> ^Node {
 		return nil
 	}
 	n.kind = kind
-	append(&n.kids, ..kids)
+	if _, err := append(&n.kids, ..kids); err != nil {
+		return nil
+	}
 	return n
 }
 
-// A character a fold-insensitive comparison sees as only itself.
+// Whether `n` is a `.Str` or a valid-UTF-8 `.Char` that matches only itself (even under `(?i)`).
 literal :: proc(n: ^Node) -> bool {
 	return n.kind == .Str || n.kind == .Char && utf8.valid_rune(n.r) && (!n.fold || fold_next(n.r) == n.r)
 }

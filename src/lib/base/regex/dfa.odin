@@ -34,38 +34,39 @@ Dfa :: struct {
 	// Each state's row has `stride` entries: the address of the next state's row for each symbol, then for a newline
 	// that ends the text, then for the text's end, where a state that matches there goes to the matched row. A row is
 	// named by its address in `table`, so a step is one load and the automaton is not copied after it is built.
-	table:   []uintptr,
-	stride:  u32,
+	table:        [^]uintptr,
 	// The rows before `start_end` are the start rows, those of the thread at the program's start alone. There a search
 	// may skip to the next place a match can start, the next exact prefix or first byte of `head`. 0 when `head` is not known.
-	start_end: uintptr,
-	starts:    [CLASSES]uintptr, // the row a search starts in, by the class of the character before its start
-	final:     u8, // the class of a newline that ends the text
-	anchored:  bool, // a start row is read only where a search starts, so a skip tests that byte and does not scan on
-	// For a program with no loop except Reps: its `splits` two-way choices (packed in the 2-byte pad before `head`)
-	// and `reps` bound a backtracker's retries at one start by the text left. -1 for a program with a loop or >= 64 splits.
-	splits:    i16,
-	head:      ^Search_Opt,
-	ascii:     [128]u8, // each ASCII character's symbol
-	bounds:    []rune, // the first of each run of non-ASCII characters that share a symbol, from 0x80
-	symbols:   []u8, // the symbol of each run
-	classes:   []u8, // each symbol's class
+	start_end:    uintptr,
+	starts:       [CLASSES]uintptr, // the row a search starts in, by the class of the character before its start
+	stride:       u32,
+	// For a program with no loop except Reps: its `splits` two-way choices and `reps` bound a backtracker's retries at
+	// one start by the text left. -1 for a program with a loop or >= 64 splits.
+	splits:       i16,
+	final:        u8, // the class of a newline that ends the text
+	anchored:     bool, // a start row is read only where a search starts, so a skip tests that byte and does not scan on
+	ascii:        [128]u8, // each ASCII character's symbol (64 B aligned at 0x40 for x86 disp8 addressing)
+	head:         ^Search_Opt,
+	bounds:       []rune, // the first of each run of non-ASCII characters that share a symbol, from 0x80
+	symbols:      [^]u8, // the symbol of each run (same length as `bounds`)
+	classes:      []u8, // each symbol's class
 	// The automaton that finds where the first match in the backtracker's order ends. Its rows have the same stride,
 	// and an entry has FIRST_ENDS set when a match ends before the character it reads. Nil when it is not built.
-	first:        []uintptr,
+	first:        [^]uintptr,
 	first_starts: [CLASSES]uintptr,
 	first_end:    uintptr, // the start rows of `first` are the rows before this address
 	// The automaton read backwards from a match's end that finds where the match starts. Its rows have the same
 	// stride and their last column is the text's start. An entry has FIRST_ENDS set when a match starts after the
 	// character it reads. `last_starts` is indexed by the class of the character after the end. Nil when `first` is.
-	last:        []uintptr,
-	last_starts: [CLASSES]uintptr,
+	last:         [^]uintptr,
+	last_starts:  [CLASSES]uintptr,
+	reps:         []i32, // each Rep's maximum count, -1 for unbounded
 	// Largest `left <= max(i32)` for which `retries_bounded(d, left, MAX_RETRIES)` holds, or -1 if none.
-	safe_left:   i32,
-	reps:        []i32, // each Rep's maximum count, -1 for unbounded
+	safe_left:    i32,
 }
 
-#assert(size_of(int) != 8 || size_of(Dfa) == 408)
+#assert(size_of(int) != 8 || size_of(Dfa) == 368)
+#assert(size_of(int) != 8 || offset_of(Dfa, ascii) == 0x40)
 
 // Set on an entry of `Dfa.first` when a match ends where the character the entry reads begins. `Dfa.last` sets it when
 // a match starts after the character. Rows are word aligned, so the low bit of an address is free.
@@ -73,35 +74,26 @@ Dfa :: struct {
 FIRST_ENDS :: uintptr(1)
 
 // Returns the row an entry of `row` names, for the symbol or column `col`.
-@(private = "file")
-step :: #force_inline proc(row: uintptr, col: u32) -> uintptr {
+@(private = "file", require_results)
+step :: #force_inline proc "contextless" (row: uintptr, col: u32) -> uintptr {
 	return (^uintptr)(row + uintptr(col) * size_of(uintptr))^
 }
 
 // The rows of the state with no match left and of the state with a match found.
-@(private = "file")
-dead_row :: #force_inline proc(table: []uintptr) -> uintptr {
-	return uintptr(raw_data(table))
+@(private = "file", require_results)
+dead_row :: #force_inline proc "contextless" (table: [^]uintptr) -> uintptr {
+	return uintptr(table)
 }
 
-@(private = "file")
-matched_row :: #force_inline proc(d: ^Dfa) -> uintptr {
-	return uintptr(raw_data(d.table)) + uintptr(MATCHED * d.stride) * size_of(uintptr)
+@(private = "file", require_results)
+matched_row :: #force_inline proc "contextless" (d: ^Dfa) -> uintptr {
+	return uintptr(d.table) + uintptr(MATCHED * d.stride) * size_of(uintptr)
 }
 
 // Whether `d`'s program matches in `s` at or after byte `start`. `judged` is false when the text holds a byte that does
 // not begin a valid UTF-8 character there, or `start` is inside a character. The backtracker's steps decide then.
-dfa_search :: #force_no_inline proc(d: ^Dfa, s: string, start: int) -> (found: bool, judged: bool) {
-	return dfa_search_in(d, s, start, false, nil)
-}
-
-@(cold)
-dfa_search_budget :: #force_no_inline proc(d: ^Dfa, s: string, start: int, budget: ^Step_Budget) -> (found: bool, judged: bool) {
-	return dfa_search_in(d, s, start, true, budget)
-}
-
-@(private = "file")
-dfa_search_in :: #force_inline proc(d: ^Dfa, s: string, start: int, $BUDGET: bool, budget: ^Step_Budget) -> (found: bool, judged: bool) {
+@(require_results)
+dfa_search :: #force_no_inline proc(d: ^Dfa, s: string, start: int, $BUDGET: bool, budget: ^Step_Budget) -> (found: bool, judged: bool) {
 	if start > len(s) {
 		return false, true
 	}
@@ -130,7 +122,7 @@ dfa_search_in :: #force_inline proc(d: ^Dfa, s: string, start: int, $BUDGET: boo
 // Returns the row a whether search reaches from row `st` at byte `i` of `s` up to byte `end`. It stops early when no
 // match is left or a match is found. With `$SKIP` it jumps from a start row to the next place a match can start.
 // `judged` is false as in `dfa_search`.
-@(private = "file")
+@(private = "file", require_results)
 scan_whether :: #force_no_inline proc(d: ^Dfa, s: string, st: uintptr, i, end: int, $SKIP, $BUDGET: bool, budget: ^Step_Budget) -> (row: uintptr, judged: bool) {
 	st, i := st, i
 	matched := matched_row(d)
@@ -183,6 +175,9 @@ scan_whether :: #force_no_inline proc(d: ^Dfa, s: string, st: uintptr, i, end: i
 			break
 		}
 		stop = end
+		if d.anchored {
+			continue
+		}
 		next, at, done, ok := multi_lanes(d, s, st, i, end)
 		if !ok {
 			return st, false
@@ -197,20 +192,10 @@ scan_whether :: #force_no_inline proc(d: ^Dfa, s: string, st: uintptr, i, end: i
 
 // Returns where the first match in the backtracker's order of `d`'s program at or after byte `start` in `s` ends, -1
 // for none. `reach` is the byte past the last character a thread read, which bounds every place the backtracker's
-// search visits. `first` is the earliest place the match that ends at `end` can start: the place a skip last landed on
-// before that end, since the starts before it were skipped over and over invalid UTF-8 may lie inside a character.
-// `judged` is false as in `dfa_search`.
-dfa_first :: proc(d: ^Dfa, s: string, start: int) -> (end, reach, first: int, judged: bool) {
-	return dfa_first_loop(d, s, start, false, nil)
-}
-
-@(cold)
-dfa_first_budget :: #force_no_inline proc(d: ^Dfa, s: string, start: int, budget: ^Step_Budget) -> (end, reach, first: int, judged: bool) {
-	return dfa_first_loop(d, s, start, true, budget)
-}
-
-@(private = "file")
-dfa_first_loop :: #force_inline proc(d: ^Dfa, s: string, start: int, $BUDGET: bool, budget: ^Step_Budget) -> (end, reach, first: int, judged: bool) {
+// search visits. `first` is the earliest byte where that match can start: the last skip landing before `end` (or
+// `start` if no skip occurred). `judged` is false as in `dfa_search`.
+@(require_results)
+dfa_first :: #force_no_inline proc(d: ^Dfa, s: string, start: int, $BUDGET: bool, budget: ^Step_Budget) -> (end, reach, first: int, judged: bool) {
 	end, first = -1, start
 	landing := start
 	if start > len(s) {
@@ -290,13 +275,14 @@ dfa_first_loop :: #force_inline proc(d: ^Dfa, s: string, start: int, $BUDGET: bo
 }
 
 // Returns where the match of `d`'s program that ends at byte `end` of `s` starts: the earliest such place from byte
-// `from` on, -1 for none. `judged` is false as in `dfa_search`.
-dfa_start :: proc(d: ^Dfa, s: string, from, end: int) -> (start: int, judged: bool) {
+// `from` on, -1 for none. Caller proves `0 <= from <= end <= len(s)`. `judged` is false as in `dfa_search`.
+@(require_results)
+dfa_start :: proc "contextless" (d: ^Dfa, s: string, from, end: int) -> (start: int, judged: bool) {
 	after := EDGE
 	if end < len(s) {
-		#no_bounds_check b := s[end]
+		#no_bounds_check b := s[end] // 0 <= end < len(s)
 		if b < 0x80 {
-			#no_bounds_check after = int(d.classes[d.ascii[b]])
+			#no_bounds_check after = int(d.classes[d.ascii[b]]) // d.ascii[b] < len(d.classes)
 			if end == len(s) - 1 && b == '\n' {
 				after = int(d.final)
 			}
@@ -318,11 +304,11 @@ dfa_start :: proc(d: ^Dfa, s: string, from, end: int) -> (start: int, judged: bo
 			}
 			break
 		}
-		#no_bounds_check b := s[p - 1]
+		#no_bounds_check b := s[p - 1] // 0 < p <= end <= len(s)
 		col: u32
 		w := 1
 		if b < 0x80 {
-			#no_bounds_check col = u32(d.ascii[b])
+			#no_bounds_check col = u32(d.ascii[b]) // b < 0x80
 			if p == len(s) && b == '\n' {
 				col = d.stride - 2
 			}
@@ -348,7 +334,7 @@ dfa_start :: proc(d: ^Dfa, s: string, from, end: int) -> (start: int, judged: bo
 
 // Returns the next place from `i` where a match can start, or -1 for none (or budget exhaustion). Only a program with a
 // known head enters a start row (`start_end` / `first_end` is 0 otherwise).
-@(private = "file")
+@(private = "file", require_results)
 skip_to_lead :: #force_inline proc(d: ^Dfa, s: string, i: int, $BUDGET: bool, budget: ^Step_Budget) -> int {
 	h := d.head
 	if d.anchored {
@@ -356,12 +342,7 @@ skip_to_lead :: #force_inline proc(d: ^Dfa, s: string, i: int, $BUDGET: bool, bu
 		return i if lead else -1
 	}
 	if h.kind == .Exact {
-		k: int
-		when BUDGET {
-			k = skip_exact(s[i:], h.exact) if intrinsics.expect(budget == nil, true) else skip_exact_budget(s[i:], h.exact, budget)
-		} else {
-			k = skip_exact(s[i:], h.exact)
-		}
+		k := skip_exact_budget(s[i:], h.exact, budget) when BUDGET else skip_exact(s[i:], h.exact)
 		return i + k if k >= 0 else -1
 	}
 	return next_head_byte(h, s, i)
@@ -369,8 +350,8 @@ skip_to_lead :: #force_inline proc(d: ^Dfa, s: string, i: int, $BUDGET: bool, bu
 
 // Returns the class of the character before byte `i` of `s`, EDGE at 0. `valid` is false when the bytes before `i` do
 // not end a valid character, which the backtracker reads by other rules.
-@(private = "file")
-class_before :: #force_inline proc(d: ^Dfa, s: string, i: int) -> (class: int, valid: bool) {
+@(private = "file", require_results)
+class_before :: #force_inline proc "contextless" (d: ^Dfa, s: string, i: int) -> (class: int, valid: bool) {
 	if i == 0 {
 		return EDGE, true
 	}
@@ -383,8 +364,8 @@ class_before :: #force_inline proc(d: ^Dfa, s: string, i: int) -> (class: int, v
 
 // Returns the class of the character before byte `start` of `s`, EDGE at 0, and the final class for a newline that ends
 // `s`. `ok` is false when `start` is inside a character or the text before it is not valid UTF-8.
-@(private = "file")
-start_class :: proc(d: ^Dfa, s: string, start: int) -> (before: int, ok: bool) {
+@(private = "file", require_results)
+start_class :: proc "contextless" (d: ^Dfa, s: string, start: int) -> (before: int, ok: bool) {
 	if start == 0 {
 		return EDGE, true
 	}
@@ -398,11 +379,11 @@ start_class :: proc(d: ^Dfa, s: string, start: int) -> (before: int, ok: bool) {
 }
 
 // Fast inline UTF-8 decode for 2-byte and 3-byte sequences (s[i] >= 0x80), falling back to `utf8.decode_rune_in_string`
-// for 4-byte or malformed inputs. Returns w == 1 on invalid UTF-8 (matching `utf8.decode_rune_in_string`).
-@(private = "file")
-decode_non_ascii :: #force_inline proc(s: string, i: int) -> (rune, int) {
+// for 4-byte or malformed inputs. Caller proves `0 <= i < len(s)`. Returns w == 1 on invalid UTF-8.
+@(private = "file", require_results)
+decode_non_ascii :: #force_inline proc "contextless" (s: string, i: int) -> (rune, int) {
 	when DFA_LANES == 4 {
-		#no_bounds_check b0 := s[i]
+		#no_bounds_check b0 := s[i] // caller proves 0 <= i < len(s)
 		if b0 >= 0xC2 && b0 <= 0xDF && i + 1 < len(s) {
 			#no_bounds_check b1 := s[i + 1]
 			if b1 & 0xC0 == 0x80 {
@@ -425,8 +406,8 @@ decode_non_ascii :: #force_inline proc(s: string, i: int) -> (rune, int) {
 	return utf8.decode_rune_in_string(s[i:])
 }
 
-@(private = "file")
-rune_symbol :: #force_inline proc(d: ^Dfa, r: rune) -> u8 {
+@(private = "file", require_results)
+rune_symbol :: #force_inline proc "contextless" (d: ^Dfa, r: rune) -> u8 {
 	bounds, symbols := d.bounds, d.symbols
 	lo, n := 0, len(bounds) // alphabet always emits at least one non-ASCII run starting at 0x80
 	#no_bounds_check for n > 1 {
@@ -437,30 +418,37 @@ rune_symbol :: #force_inline proc(d: ^Dfa, r: rune) -> u8 {
 	#no_bounds_check return symbols[lo]
 }
 
-// Bytes read in a row outside a start row before a search reads the two halves of the rest at once, and the least left to read then.
+// Bytes read in a row outside a start row before switching to parallel lanes, and the minimum bytes left to justify it.
 @(private = "file")
 LANE_RUN :: 48
 @(private = "file")
 LANE_MIN :: 2048
 
-// Where a search that is at byte `i` of `end` should try two lanes: after `LANE_RUN` more bytes if enough would be left.
-@(private = "file")
-lanes_stop :: #force_inline proc(i, end: int) -> int {
+// Where a search at byte `i` of `end` should switch to parallel lanes: after `LANE_RUN` bytes if enough remains.
+@(private = "file", require_results)
+lanes_stop :: #force_inline proc "contextless" (i, end: int) -> int {
 	return i + LANE_RUN if end - i >= LANE_MIN + LANE_RUN else end
 }
 
-// Reads one character at byte `i` of `s` from `row`. Caller proves `0 <= i < len(s)`.
-@(private = "file")
-lane_char :: #force_inline proc(d: ^Dfa, s: string, row: uintptr, i: int) -> (next: uintptr, at: int, ok: bool) {
+// Decodes one character at byte `i` of `s` into its DFA symbol and byte width. Caller proves `0 <= i < len(s)`.
+@(private = "file", require_results)
+char_symbol :: #force_inline proc "contextless" (d: ^Dfa, s: string, i: int) -> (sym: u32, w: int, ok: bool) {
 	#no_bounds_check b := s[i]
 	if b < 0x80 {
-		#no_bounds_check return step(row, u32(d.ascii[b])), i + 1, true
+		#no_bounds_check return u32(d.ascii[b]), 1, true
 	}
-	r, w := decode_non_ascii(s, i)
-	if w == 1 {
-		return row, i, false
+	r: rune
+	if r, w = decode_non_ascii(s, i); w == 1 {
+		return 0, 0, false
 	}
-	return step(row, u32(rune_symbol(d, r))), i + w, true
+	return u32(rune_symbol(d, r)), w, true
+}
+
+// Steps `row` over one character at byte `i` of `s`. Caller proves `0 <= i < len(s)`.
+@(private = "file", require_results)
+lane_char :: #force_inline proc "contextless" (d: ^Dfa, s: string, row: uintptr, i: int) -> (next: uintptr, at: int, ok: bool) {
+	sym, w := char_symbol(d, s, i) or_return
+	return step(row, sym), i + w, true
 }
 
 // Parallel lane count for long DFA scans: 4 lanes overlap four table-row loads in registers on 31-GPR architectures
@@ -471,11 +459,9 @@ DFA_LANES :: 4 when ODIN_ARCH == .arm64 || ODIN_ARCH == .riscv64 else 2
 // Reads bytes `i` to `end` of `s` from row `st` as `DFA_LANES` equal slices running side by side, overlapping
 // independent table-row loads. Each later slice starts at its boundary, finding every match inside it; matches crossing
 // an internal boundary are resolved by replaying the carried state against that slice's start state until they converge.
-@(private = "file")
-multi_lanes :: #force_no_inline proc(d: ^Dfa, s: string, st: uintptr, i, end: int) -> (row: uintptr, at: int, done, ok: bool) {
-	if i < 0 || end > len(s) {
-		return st, i, false, false
-	}
+// Caller (`scan_whether`) proves `0 <= i < end <= len(s)`.
+@(private = "file", require_results)
+multi_lanes :: #force_no_inline proc "contextless" (d: ^Dfa, s: string, st: uintptr, i, end: int) -> (row: uintptr, at: int, done, ok: bool) {
 	matched := matched_row(d)
 	q := (end - i) / DFA_LANES
 	m: [DFA_LANES + 1]int
@@ -532,7 +518,8 @@ multi_lanes :: #force_no_inline proc(d: ^Dfa, s: string, st: uintptr, i, end: in
 			if s2, i2, ok = lane_char(d, s, s2, i2); !ok { return s2, i2, false, false }
 			if s3, i3, ok = lane_char(d, s, s3, i3); !ok { return s3, i3, false, false }
 		}
-		if s0 == matched || s1 == matched || s2 == matched || s3 == matched {
+		// Only lane 0 has UTF-8-validated every byte before its match; later-lane hits validate earlier lanes in drain.
+		if s0 == matched {
 			return matched, i0, true, true
 		}
 		states = {s0, s1, s2, s3}
@@ -541,19 +528,30 @@ multi_lanes :: #force_no_inline proc(d: ^Dfa, s: string, st: uintptr, i, end: in
 		s0, s1 := starts[0], starts[1]
 		i0, i1 := m[0], m[1]
 		e0, e1 := m[1], m[2]
-		#no_bounds_check for s0 > matched && s1 > matched && i0 < e0 && i1 < e1 {
-			c0, c1 := raw[i0], raw[i1]
-			if (c0 | c1) < 0x80 {
+		for s0 > matched && s1 > matched && i0 < e0 && i1 < e1 {
+			run_len := min(e0 - i0, e1 - i1)
+			p0, p1 := raw[i0:], raw[i1:]
+			off := 0
+			#no_bounds_check for off < run_len {
+				c0, c1 := p0[off], p1[off]
+				if (c0 | c1) >= 0x80 {
+					break
+				}
 				s0 = step(s0, u32(ascii[c0]))
 				s1 = step(s1, u32(ascii[c1]))
-				i0 += 1
-				i1 += 1
-				continue
+				off += 1
+				if s0 <= matched || s1 <= matched {
+					break
+				}
+			}
+			i0, i1 = i0 + off, i1 + off
+			if off == run_len || s0 <= matched || s1 <= matched {
+				break
 			}
 			if s0, i0, ok = lane_char(d, s, s0, i0); !ok { return s0, i0, false, false }
 			if s1, i1, ok = lane_char(d, s, s1, i1); !ok { return s1, i1, false, false }
 		}
-		if s0 == matched || s1 == matched {
+		if s0 == matched {
 			return matched, i0, true, true
 		}
 		states = {s0, s1}
@@ -582,19 +580,11 @@ multi_lanes :: #force_no_inline proc(d: ^Dfa, s: string, st: uintptr, i, end: in
 		replay := starts[k]
 		p, stop := m[k], m[k + 1]
 		for p < stop && a != replay {
-			#no_bounds_check c := s[p]
-			sym: u8
-			w := 1
-			if c < 0x80 {
-				#no_bounds_check sym = d.ascii[c]
-			} else {
-				r: rune
-				if r, w = decode_non_ascii(s, p); w == 1 {
-					return a, p, false, false
-				}
-				sym = rune_symbol(d, r)
+			sym, w, valid := char_symbol(d, s, p)
+			if !valid {
+				return a, p, false, false
 			}
-			a, replay = step(a, u32(sym)), step(replay, u32(sym))
+			a, replay = step(a, sym), step(replay, sym)
 			p += w
 			if a <= matched {
 				return a, p, true, true

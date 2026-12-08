@@ -8,13 +8,16 @@ import "core:slice"
 import "core:unicode/utf8"
 
 // Returns a look-behind's body as Oniguruma's tune_look_behind leaves it, or an error message. It checks what the body
-// holds, cuts the repeats that lead each alternative to their least count (alt_reduce_in_look_behind), and replaces by
-// an empty node a body that Oniguruma is sure may match nothing and that holds no \K, no group that is read and no
-// look-behind. The caller then requires the result to have a fixed length.
-tune_behind :: proc(body: ^Node, negative: bool) -> (^Node, string) {
-	keeps := false
-	if !behind_allows(body, negative, &keeps) {
+// holds, tunes nested look-behinds bottom-up, cuts the repeats that lead each alternative to their least count
+// (alt_reduce_in_look_behind), and replaces by an empty node a body that Oniguruma is sure may match nothing and that
+// holds no \K and no group that is read. The caller then requires the result to have a fixed length.
+tune_behind :: proc(c: ^Compiler, body: ^Node, negative: bool, ancestor_neg := false, keeps: ^bool = nil) -> (^Node, string) {
+	local_keeps := false
+	if !behind_allows(body, negative, ancestor_neg, &local_keeps) {
 		return body, "invalid pattern in look-behind"
+	}
+	if err := tune_nested(c, body, negative || ancestor_neg, &local_keeps); err != "" {
+		return body, err
 	}
 	out: ^Node
 	if body.kind == .Alt && !body.bag {
@@ -47,28 +50,62 @@ tune_behind :: proc(body: ^Node, negative: bool) -> (^Node, string) {
 			return body, MEMORY_ERROR
 		}
 	}
-	// Oniguruma tunes the body before checking it, so a look-behind inside the body is measured here too, and one of no
-	// fixed length fails.
-	if least, sure := min_length(out); least == 0 && sure && !keeps {
-		empty := new_node(.Empty)
-		if empty == nil {
-			return body, MEMORY_ERROR
+	if keeps != nil {
+		keeps^ ||= local_keeps
+	}
+	if !local_keeps {
+		if least, sure := min_length(out); least == 0 && sure {
+			empty := new_node(.Empty)
+			if empty == nil {
+				return body, MEMORY_ERROR
+			}
+			return empty, ""
 		}
-		return empty, ""
 	}
 	return out, ""
 }
 
-// Oniguruma's check_node_in_look_behind: no end-of-text anchor or look-ahead in either kind, no negative look-behind
-// in a positive one, and no capture in a negative one. `keeps` is set when the body holds \K, a group that something
-// reads (Oniguruma's `used`), or a nested look-behind.
+// Tunes and fixed-length-checks nested look-behinds bottom-up in tree order, updating `c.tuned` as groups are passed.
 @(private = "file")
-behind_allows :: proc(n: ^Node, negative: bool, keeps: ^bool) -> bool {
+tune_nested :: proc(c: ^Compiler, n: ^Node, ancestor_neg: bool, keeps: ^bool) -> string {
+	#partial switch n.kind {
+	case .Group:
+		c.tuned = max(c.tuned, n.group)
+	case .Look:
+		if n.look == .Behind || n.look == .Not_Behind {
+			tuned, err := tune_behind(c, n.kids[0], n.look == .Not_Behind, ancestor_neg, keeps)
+			if err != "" {
+				return err
+			}
+			_, ok := fixed_length(c, tuned)
+			if !gate_ok() {
+				return MEMORY_ERROR
+			}
+			if !ok {
+				return "invalid pattern in look-behind"
+			}
+			n.kids[0] = tuned
+			return ""
+		}
+	}
+	for k in n.kids {
+		if err := tune_nested(c, k, ancestor_neg, keeps); err != "" {
+			return err
+		}
+	}
+	return ""
+}
+
+// Oniguruma's check_node_in_look_behind: no end-of-text anchor or look-ahead in either kind, no negative look-behind
+// in a positive one, and no capture in a negative one. `keeps` is set when the body holds \K or a group that something
+// reads (Oniguruma's `used`). Nested look-behinds are checked in their own `tune_behind` pass.
+@(private = "file")
+behind_allows :: proc(n: ^Node, negative, ancestor_neg: bool, keeps: ^bool) -> bool {
 	#partial switch n.kind {
 	case .Keep:
 		keeps^ = true
 	case .Group:
-		if negative {
+		if negative || ancestor_neg {
 			return false
 		}
 		keeps^ ||= n.used
@@ -78,14 +115,16 @@ behind_allows :: proc(n: ^Node, negative: bool, keeps: ^bool) -> bool {
 		if n.look == .Ahead || n.look == .Not_Ahead || (n.look == .Not_Behind && !negative) {
 			return false
 		}
-		keeps^ ||= n.look == .Behind || n.look == .Not_Behind
+		if n.look == .Behind || n.look == .Not_Behind {
+			return true
+		}
 	case .Absent:
 		if len(n.kids) < 2 { // a stopper changes where the text ends for what follows the look-behind
 			return false
 		}
 	}
 	for k in n.kids {
-		if !behind_allows(k, negative, keeps) {
+		if !behind_allows(k, negative, ancestor_neg, keeps) {
 			return false
 		}
 	}
@@ -125,12 +164,15 @@ reduce_branch :: proc(n: ^Node) -> (^Node, bool) {
 	if i == len(n.kids) && lead == nil {
 		return n, false
 	}
-	cat := new(Node)
-	if cat == nil {
+	cat, ok := gate_new(Node)
+	if !ok {
 		return n, true
 	}
 	cat^ = n^
 	cat.kids = make([dynamic]^Node, 0, len(n.kids) - i + 1)
+	if !gate_ok() {
+		return n, true
+	}
 	if lead != nil {
 		append(&cat.kids, lead)
 	}
@@ -173,11 +215,7 @@ made_atomic :: proc(n, next: ^Node) -> bool {
 	if !n.greedy || n.max >= 0 || n.min > 1 {
 		return false
 	}
-	t := n.kids[0]
-	if t.kind != .Char && t.kind != .Str && t.kind != .Class && !(t.kind == .Cat && is_string(t)) {
-		return false
-	}
-	x, y := head_literal(t), head_literal(next)
+	x, y := head_literal(n.kids[0]), head_literal(next)
 	return x != nil && y != nil && exclusive(x, y)
 }
 
@@ -249,10 +287,11 @@ folded_string :: proc(n: ^Node) -> bool {
 @(private = "file")
 least_count :: proc(n: ^Node) -> ^Node {
 	if n.min == 0 {
-		return new_node(.Empty)
+		empty := new_node(.Empty)
+		return empty if empty != nil else n
 	}
-	cut := new(Node)
-	if cut == nil {
+	cut, ok := gate_new(Node)
+	if !ok {
 		return n
 	}
 	cut^ = n^
@@ -300,8 +339,15 @@ min_length :: proc(n: ^Node) -> (least: int, sure: bool) {
 		return 0, n.assert >= .Fail
 	case .Cond:
 		// Taken as an alternation. The yes branch follows the condition, so Oniguruma is not sure of its length.
+		if len(n.kids) == 1 {
+			return 0, false
+		}
 		yes, _ := min_length(n.kids[0])
-		no, no_sure := min_length(n.kids[1])
+		if len(n.kids) == 3 {
+			ly, _ := min_length(n.kids[1])
+			yes = max(int) if yes > max(int) - ly else yes + ly
+		}
+		no, no_sure := min_length(n.kids[len(n.kids) - 1])
 		if yes < no {
 			return yes, false
 		}
@@ -317,19 +363,15 @@ min_length :: proc(n: ^Node) -> (least: int, sure: bool) {
 		case .Atomic:
 			return min_length(n.kids[0])
 		case .Behind, .Not_Behind:
-			// Sure only when tune_behind reduces the body to Empty, which Oniguruma takes as always holding or failing.
-			body, err := tune_behind(n.kids[0], n.look == .Not_Behind)
-			return 0, err == "" && body.kind == .Empty
+			// Already tuned bottom-up: sure only when reduced to Empty.
+			return 0, n.kids[0].kind == .Empty
 		}
 		return 0, false
 	case .Call:
 		return 0, false
 	case .Absent:
 		// Oniguruma finds the absent with a repeat of exp's single character when exp is one (is_simple_one_char_repeat),
-		// or of any. That repeat may stop at once, so the fewest is 0 for a stopper and for such an exp.
-		if len(n.kids) < 2 {
-			return 0, true
-		}
+		// or of any. That repeat may stop at once, so the fewest is 0 for such an exp.
 		e := n.kids[1]
 		if e.kind == .Repeat && e.greedy && !e.bag {
 			if x := e.kids[0]; !x.bag && (x.kind == .Char || x.kind == .Class && !word_type(x.class)) {
@@ -345,69 +387,50 @@ min_length :: proc(n: ^Node) -> (least: int, sure: bool) {
 FIXED_WORK_LIMIT :: 1 << 18
 
 @(private = "file")
-Fixed_Kind :: enum u8 { Cat, Alt, Group, Repeat, Backref }
+Fixed_Kind :: enum u8 { Cat, Alt, Cond_0, Cond_1, Group, Repeat, Backref }
 
 @(private = "file")
 Fixed_Frame :: struct {
-	node:     ^Node,
-	kind:     Fixed_Kind,
-	referred: bool,
-	untuned:  bool,
-	index:    int,
-	acc:      int,
-	dep:      int, // shallowest positive dynamic open depth hit in this subtree, 0 for none
+	node:    ^Node,
+	index:   int,
+	acc:     int,
+	kind:    Fixed_Kind,
+	untuned: bool,
 }
 
-@(private = "file")
-Fixed_Cache :: struct {
-	mask: u8, // bit (int(referred) << 1 | int(untuned)) set when cached
-	val:  [4]int,
-}
-
-// Returns the number of runes `root` always matches, as a look-behind needs it, and whether that is fixed. A group that a
-// backreference names is only measured (`start_referred`), as Oniguruma's node_char_len measures it. There an end anchor or
-// look-ahead has length 0, because check_node_in_look_behind refuses them only in the look-behind's own body. A (?i)
-// character in a group past the look-behind is refused when tune_tree has not yet unravelled it (`start_untuned`), as
-// node_char_len refuses it.
-fixed_length :: proc(c: ^Compiler, root: ^Node, start_referred := false, start_untuned := false) -> (int, bool) {
-	st: Small_Stack(Fixed_Frame, 32)
+// Returns the number of runes `root` always matches, as Oniguruma's node_char_len measures a tuned look-behind body,
+// and whether that length is fixed. A (?i) character in a group past `c.tuned` is refused as untuned; dynamic
+// backref/call cycles are rejected, while a static self-referencing backref (`cur.recursion`) has length 0.
+fixed_length :: proc(c: ^Compiler, root: ^Node) -> (int, bool) {
+	st: Small_Stack(Fixed_Frame, 32) = ---
 	stack_init(&st)
 	defer stack_destroy(&st)
 
-	// Per-group open depth: 0 not open, -1 in `c.open` (fixed for this call), > 0 dynamic nesting depth on `st`.
-	open_inline: [32]int
-	cache_inline: [32]Fixed_Cache
-	open_heap: []int
-	cache_heap: []Fixed_Cache
-	defer delete(open_heap)
-	defer delete(cache_heap)
-	open_depth := open_inline[:len(c.groups)] if len(c.groups) <= len(open_inline) else nil
-	cache := cache_inline[:len(c.groups)] if len(c.groups) <= len(cache_inline) else nil
-	if open_depth == nil {
+	// Per-group memo: -1 unvisited, -2 open (cycle), >= 0 cached fixed length.
+	memo_inline: [32]i32 = ---
+	memo_heap: []i32
+	defer delete(memo_heap)
+	memo := memo_inline[:len(c.groups)] if len(c.groups) <= len(memo_inline) else nil
+	if memo == nil {
 		ok: bool
-		if open_heap, ok = gate_make([]int, len(c.groups)); !ok {
+		if memo_heap, ok = gate_make([]i32, len(c.groups)); !ok {
 			return 0, false
 		}
-		if cache_heap, ok = gate_make([]Fixed_Cache, len(c.groups)); !ok {
-			return 0, false
-		}
-		open_depth, cache = open_heap, cache_heap
+		memo = memo_heap
 	}
-	for g in c.open {
-		open_depth[g] = -1
-	}
+	slice.fill(memo, -1)
 
-	cur, referred, untuned := root, start_referred, start_untuned
-	g_depth, steps := 0, 0
+	cur, untuned := root, false
+	steps := 0
 
 	descend: for {
-		val, val_dep := 0, 0
+		val := 0
 		for {
 			if steps += 1; steps > FIXED_WORK_LIMIT {
 				return 0, false
 			}
 			switch cur.kind {
-			case .Empty, .Keep:
+			case .Empty, .Keep, .Assert:
 				val = 0
 			case .Char:
 				if untuned && cur.fold {
@@ -419,12 +442,16 @@ fixed_length :: proc(c: ^Compiler, root: ^Node, start_referred := false, start_u
 			case .Any, .Class:
 				val = 1
 			case .Cat, .Alt, .Cond:
-				is_cat := cur.kind == .Cat
-				if len(cur.kids) == 0 {
-					val = 0 if is_cat else -1
+				if cur.kind == .Cond && len(cur.kids) == 1 {
+					val = 0
+				} else if len(cur.kids) == 0 {
+					if cur.kind != .Cat {
+						return 0, false
+					}
+					val = 0
 				} else {
-					f := Fixed_Frame{cur, .Cat if is_cat else .Alt, referred, untuned, 1, 0 if is_cat else -1, 0}
-					if !stack_push(&st, f) {
+					kind: Fixed_Kind = .Cat if cur.kind == .Cat else (.Cond_0 if cur.kind == .Cond && len(cur.kids) == 3 else .Alt)
+					if !stack_push(&st, Fixed_Frame{node = cur, kind = kind, untuned = untuned, index = 1, acc = 0 if kind == .Cat else -1}) {
 						return 0, false
 					}
 					cur = cur.kids[0]
@@ -432,30 +459,16 @@ fixed_length :: proc(c: ^Compiler, root: ^Node, start_referred := false, start_u
 				}
 			case .Group:
 				g := cur.group
-				prev := open_depth[g]
-				key := (int(referred) << 1) | int(untuned)
-				if prev == 0 && (cache[g].mask & (1 << uint(key))) != 0 {
-					val = cache[g].val[key]
+				if m := memo[g]; m >= 0 {
+					val = int(m)
+				} else if m == -2 {
+					return 0, false
 				} else {
-					my_depth := 0
-					if prev == 0 {
-						g_depth += 1
-						my_depth = g_depth
-						open_depth[g] = my_depth
-					}
-					f := Fixed_Frame{
-						node     = cur,
-						kind     = .Group,
-						referred = referred,
-						untuned  = untuned,
-						index    = prev,
-						acc      = my_depth,
-						dep      = prev if prev > 0 else 0,
-					}
-					if !stack_push(&st, f) {
+					memo[g] = -2
+					if !stack_push(&st, Fixed_Frame{node = cur, kind = .Group}) {
 						return 0, false
 					}
-					cur = cur.kids[0]
+					cur, untuned = cur.kids[0], g > c.tuned
 					continue
 				}
 			case .Repeat:
@@ -463,6 +476,8 @@ fixed_length :: proc(c: ^Compiler, root: ^Node, start_referred := false, start_u
 				// equal or the body has length 0. A repeat with no maximum has none, whatever its body.
 				if cur.max == 0 {
 					val = 0
+				} else if cur.max < 0 {
+					return 0, false
 				} else {
 					if !stack_push(&st, Fixed_Frame{node = cur, kind = .Repeat}) {
 						return 0, false
@@ -470,56 +485,30 @@ fixed_length :: proc(c: ^Compiler, root: ^Node, start_referred := false, start_u
 					cur = cur.kids[0]
 					continue
 				}
-			case .Assert:
-				if !referred && (cur.assert == .End_Buf || cur.assert == .Semi_End_Buf) {
-					return 0, false
-				}
-				val = 0
 			case .Look:
 				if cur.look == .Atomic {
 					cur = cur.kids[0]
 					continue
 				}
-				if !referred && (cur.look == .Ahead || cur.look == .Not_Ahead) {
-					return 0, false
-				}
 				val = 0
 			case .Backref:
-				in_self := false
-				self_dep := 0
-				for g in cur.refs {
-					if d := open_depth[g]; d != 0 {
-						// Oniguruma takes a backreference inside its own group as matching nothing. This also ends the
-						// measuring of a group that refers to itself.
-						in_self = true
-						if d < 0 {
-							self_dep = -1
-							break
-						}
-						if d > self_dep {
-							self_dep = d
-						}
-					}
-				}
-				if in_self {
+				if cur.recursion {
 					val = 0
-					val_dep = 0 if self_dep < 0 else self_dep
 				} else if len(cur.refs) == 0 {
-					val = -1
+					return 0, false
 				} else {
-					if !stack_push(&st, Fixed_Frame{node = cur, kind = .Backref, untuned = untuned, index = 1, acc = -1}) {
+					if !stack_push(&st, Fixed_Frame{node = cur, kind = .Backref, index = 1, acc = -1}) {
 						return 0, false
 					}
-					g0 := cur.refs[0]
-					cur, referred, untuned = c.groups[g0], true, untuned || g0 > c.tuned
+					cur = c.groups[cur.refs[0]]
 					continue
 				}
 			case .Call:
 				g := cur.target.group
-				if open_depth[g] != 0 {
-					return 0, false // a call inside its own group: Oniguruma measures it as unbounded
+				if c.recursive != nil && c.recursive[g] {
+					return 0, false // a recursive call: Oniguruma measures it as unbounded
 				}
-				cur, untuned = cur.target, untuned || g > c.tuned
+				cur = cur.target
 				continue
 			case .Linebreak, .Grapheme, .Absent:
 				return 0, false
@@ -531,29 +520,10 @@ fixed_length :: proc(c: ^Compiler, root: ^Node, start_referred := false, start_u
 			top := stack_top(&st)
 			switch top.kind {
 			case .Group:
-				g := top.node.group
-				prev := top.index
-				d := merge_dep(top.dep, val_dep)
-				if prev == 0 {
-					open_depth[g] = 0
-					g_depth -= 1
-					my_depth := top.acc
-					if d == 0 || d > my_depth {
-						key := (int(top.referred) << 1) | int(top.untuned)
-						cache[g].mask |= 1 << uint(key)
-						cache[g].val[key] = val
-						val_dep = 0
-					} else if d == my_depth {
-						val_dep = 0
-					} else {
-						val_dep = d
-					}
-				} else {
-					val_dep = d
-				}
+				memo[top.node.group] = i32(val)
 			case .Repeat:
 				rep := top.node
-				if rep.max <= 0 || (val != 0 && (rep.min != rep.max || rep.min > int(max(i32)) / val)) {
+				if val != 0 && (rep.min != rep.max || rep.min > int(max(i32)) / val) {
 					return 0, false
 				}
 				val *= rep.min
@@ -562,32 +532,43 @@ fixed_length :: proc(c: ^Compiler, root: ^Node, start_referred := false, start_u
 					return 0, false
 				}
 				top.acc += val
-				top.dep = merge_dep(top.dep, val_dep)
 				if top.index < len(top.node.kids) {
-					cur, referred, untuned = top.node.kids[top.index], top.referred, top.untuned
+					cur, untuned = top.node.kids[top.index], top.untuned
 					top.index += 1
 					continue descend
 				}
-				val, val_dep = top.acc, top.dep
+				val = top.acc
+			case .Cond_0:
+				top.acc = val
+				top.kind = .Cond_1
+				cur, untuned = top.node.kids[1], top.untuned
+				continue descend
+			case .Cond_1:
+				if top.acc > int(max(i32)) - val {
+					return 0, false
+				}
+				top.acc += val
+				top.kind = .Alt
+				top.index = 3
+				cur, untuned = top.node.kids[2], top.untuned
+				continue descend
 			case .Alt, .Backref:
 				if top.acc >= 0 && val != top.acc {
 					return 0, false
 				}
 				top.acc = val
-				top.dep = merge_dep(top.dep, val_dep)
 				if top.kind == .Alt {
 					if top.index < len(top.node.kids) {
-						cur, referred, untuned = top.node.kids[top.index], top.referred, top.untuned
+						cur, untuned = top.node.kids[top.index], top.untuned
 						top.index += 1
 						continue descend
 					}
 				} else if top.index < len(top.node.refs) {
-					g := top.node.refs[top.index]
-					cur, referred, untuned = c.groups[g], true, top.untuned || g > c.tuned
+					cur = c.groups[top.node.refs[top.index]]
 					top.index += 1
 					continue descend
 				}
-				val, val_dep = top.acc, top.dep
+				val = top.acc
 			}
 			stack_pop(&st)
 		}

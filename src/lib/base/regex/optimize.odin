@@ -25,7 +25,7 @@ Mml :: struct {
 @(private = "file")
 Opt_Str :: struct {
 	mm:        Mml,
-	len:       int,
+	len:       u8,
 	reach_end: bool, // the string runs to the node's end, so what follows may extend it
 	s:         [OPT_EXACT_MAXLEN]byte,
 }
@@ -67,11 +67,13 @@ search_opt :: proc(root: ^Node) -> (out: Search_Opt) {
 	use_map := opt.set.value > 0
 	if opt.sb.len > 0 || opt.sm.len > 0 {
 		select_exact(&opt.sb, &opt.sm)
-		use_map &&= compare_distance(opt.sb.mm, opt.set.mm, 60 * opt.sb.len, 200 / opt.set.value) > 0
+		use_map &&= compare_distance(opt.sb.mm, opt.set.mm, 60 * int(opt.sb.len), 200 / opt.set.value) > 0
 		if !use_map {
-			out.kind, out.exact = .Exact, strings.clone(string(opt.sb.s[:opt.sb.len]))
-			out.dist_min, out.dist_max = opt.sb.mm.min, opt.sb.mm.max
-			out.threshold = distance_add(out.dist_min, opt.sb.len)
+			if cloned, err := strings.clone(string(opt.sb.s[:opt.sb.len])); err == nil && len(cloned) == int(opt.sb.len) {
+				out.kind, out.exact = .Exact, cloned
+				out.dist_min, out.dist_max = opt.sb.mm.min, opt.sb.mm.max
+				out.threshold = distance_add(out.dist_min, int(opt.sb.len))
+			}
 		}
 	}
 	if use_map {
@@ -102,11 +104,11 @@ optimize :: proc(n: ^Node, opt: ^Opt_Node, env: Mml) {
 	case .Any:
 		opt.len = {1, MBC_MAXLEN}
 	case .Class:
-		if !ascii_only(n.class) || folds_out_of_ascii(n.class) {
+		if !ascii_only(n.class) {
 			opt.len = {1, MBC_MAXLEN}
 			break
 		}
-		bits := ascii_bits(n.class)
+		bits := n.class.ascii
 		for r in 0 ..< 0x80 {
 			if has_bit(bits[:], r) {
 				add_map_byte(&opt.set, byte(r))
@@ -128,7 +130,7 @@ optimize :: proc(n: ^Node, opt: ^Opt_Node, env: Mml) {
 			concat_left(opt, &xo)
 		}
 	case .Alt:
-		if fold_alternation(n) {
+		if n.fold {
 			fold_strings(n, opt)
 			break
 		}
@@ -143,7 +145,7 @@ optimize :: proc(n: ^Node, opt: ^Opt_Node, env: Mml) {
 	case .Group:
 		optimize(n.kids[0], opt, env)
 	case .Repeat:
-		optimize_repeat(n, opt, env)
+		optimize_repeat(n, opt, &xo, env)
 	case .Assert:
 		#partial switch n.assert {
 		case .Begin_Buf:
@@ -170,12 +172,22 @@ optimize :: proc(n: ^Node, opt: ^Opt_Node, env: Mml) {
 			}
 		}
 	case .Cond:
-		// Oniguruma's if-else: the condition has no length, the yes branch (kids[0]) follows it, and the result is
-		// merged with the no branch (kids[1]).
-		optimize(n.kids[0], &xo, env)
-		concat_left(opt, &xo)
-		optimize(n.kids[1], &xo, env)
-		alt_merge(opt, &xo)
+		// 1 kid: group assertion `(?(1))`; 2 kids: `[yes, no]`; 3 kids: expression `[cond, yes, no]`.
+		switch len(n.kids) {
+		case 1:
+			optimize(n.kids[0], opt, env)
+		case 2:
+			optimize(n.kids[0], opt, env)
+			optimize(n.kids[1], &xo, env)
+			alt_merge(opt, &xo)
+		case 3:
+			optimize(n.kids[0], opt, env)
+			yenv := Mml{distance_add(env.min, opt.len.min), distance_add(env.max, opt.len.max)}
+			optimize(n.kids[1], &xo, yenv)
+			concat_left(opt, &xo)
+			optimize(n.kids[2], &xo, env)
+			alt_merge(opt, &xo)
+		}
 	case .Linebreak:
 		opt.len = {1, 3}
 	case .Grapheme:
@@ -186,14 +198,13 @@ optimize :: proc(n: ^Node, opt: ^Opt_Node, env: Mml) {
 }
 
 @(private = "file")
-optimize_repeat :: proc(n: ^Node, opt: ^Opt_Node, env: Mml) {
+optimize_repeat :: proc(n: ^Node, opt, body: ^Opt_Node, env: Mml) {
 	if n.max == 0 {
 		return
 	}
-	body: Opt_Node
-	optimize(n.kids[0], &body, env)
+	optimize(n.kids[0], body, env)
 	if n.min > 0 {
-		opt^ = body
+		opt^ = body^
 		if body.sb.len > 0 && body.sb.reach_end {
 			i := 2
 			for ; i <= n.min && opt.sb.len < OPT_EXACT_MAXLEN; i += 1 {
@@ -216,6 +227,21 @@ optimize_repeat :: proc(n: ^Node, opt: ^Opt_Node, env: Mml) {
 	opt.len = {distance_multiply(body.len.min, n.min), most}
 }
 
+// Appends whole UTF-8 characters from `text` into `to`. Returns true when `to` filled before `text` ended.
+@(private = "file")
+append_exact :: proc(to: ^Opt_Str, text: string) -> (full: bool) {
+	for p := 0; p < len(text); {
+		w := spell.lead_width(text[p])
+		if int(to.len) + w > OPT_EXACT_MAXLEN || p + w > len(text) {
+			return true
+		}
+		copy(to.s[to.len:], text[p:p + w])
+		to.len += u8(w)
+		p += w
+	}
+	return false
+}
+
 // Optimizes a run of literal nodes as one string node.
 @(private = "file")
 run_string :: proc(run: []^Node, opt: ^Opt_Node, env: Mml) {
@@ -231,42 +257,12 @@ run_string :: proc(run: []^Node, opt: ^Opt_Node, env: Mml) {
 			add_map_byte(&opt.set, text[0])
 		}
 		total += len(text)
-		for p := 0; !full && p < len(text); {
-			w := spell.lead_width(text[p])
-			if e.len + w > OPT_EXACT_MAXLEN || p + w > len(text) {
-				full = true
-				break
-			}
-			copy(e.s[e.len:], text[p:p + w])
-			e.len += w
-			p += w
+		if !full {
+			full = append_exact(e, text)
 		}
 	}
-	e.reach_end = e.len == total
+	e.reach_end = int(e.len) == total
 	opt.len = {total, total}
-}
-
-// Whether `n` is the alternation that expand_folds makes of a (?i) character with a multi-character fold, or of a run
-// of characters that folds to one. Oniguruma unravels it into an alternation of plain strings, one per case variant.
-@(private = "file")
-fold_alternation :: proc(n: ^Node) -> bool {
-	folded :: proc(n: ^Node) -> bool {
-		return n.kind == .Char && n.fold
-	}
-	if len(n.kids) < 2 {
-		return false
-	}
-	if folded(n.kids[0]) {
-		_, multi := multi_fold(n.kids[0].r)
-		return multi
-	}
-	if len(n.kids) != 2 || n.kids[0].kind != .Cat || !folded(n.kids[1]) {
-		return false
-	}
-	for k in n.kids[0].kids {
-		folded(k) or_return
-	}
-	return true
 }
 
 @(private = "file")
@@ -315,7 +311,10 @@ concat_left :: proc(to, add: ^Opt_Node) {
 		to.sb.reach_end, to.sm.reach_end = false, false
 	}
 	if add.sb.len > 0 {
-		if sb_reach {
+		if to.len.max == 0 && to.sb.len == 0 {
+			to.sb = add.sb
+			add.sb = {}
+		} else if sb_reach {
 			concat_exact(&to.sb, &add.sb)
 			add.sb = {}
 		} else if sm_reach {
@@ -328,6 +327,7 @@ concat_left :: proc(to, add: ^Opt_Node) {
 	if to.spr.len > 0 {
 		if add.len.max > 0 {
 			select_exact(&to.sb if to.spr.mm.max == 0 else &to.sm, &to.spr)
+			to.spr = {}
 		}
 	} else if add.spr.len > 0 {
 		select_exact(&to.spr, &add.spr)
@@ -351,18 +351,8 @@ alt_merge :: proc(to, add: ^Opt_Node) {
 // Appends `add` to `to` by whole characters. Returns true when `to` filled first.
 @(private = "file")
 concat_exact :: proc(to, add: ^Opt_Str) -> (full: bool) {
-	p := 0
-	for p < add.len {
-		w := spell.lead_width(add.s[p])
-		if to.len + w > OPT_EXACT_MAXLEN {
-			full = true
-			break
-		}
-		n := min(w, add.len - p)
-		copy(to.s[to.len:], add.s[p:p + n])
-		to.len, p = to.len + n, p + n
-	}
-	to.reach_end = add.reach_end if p == add.len else false
+	full = append_exact(to, string(add.s[:add.len]))
+	to.reach_end = add.reach_end if !full else false
 	return
 }
 
@@ -373,9 +363,10 @@ alt_merge_exact :: proc(to, add: ^Opt_Str) {
 		return
 	}
 	i := 0
-	common: for i < min(to.len, add.len) {
+	bound := int(min(to.len, add.len))
+	common: for i < bound {
 		w := spell.lead_width(to.s[i])
-		if i + w > min(to.len, add.len) {
+		if i + w > bound {
 			break
 		}
 		for j in 0 ..< w {
@@ -385,10 +376,10 @@ alt_merge_exact :: proc(to, add: ^Opt_Str) {
 		}
 		i += w
 	}
-	if !add.reach_end || i < add.len || i < to.len {
+	if !add.reach_end || i < int(add.len) || i < int(to.len) {
 		to.reach_end = false
 	}
-	to.len = i
+	to.len = u8(i)
 }
 
 @(private = "file")
@@ -420,7 +411,7 @@ add_map_byte :: proc(m: ^Opt_Map, b: byte) {
 // strings Oniguruma weighs each by the other's first byte.
 @(private = "file")
 select_exact :: proc(now, alt: ^Opt_Str) {
-	vn, va := now.len, alt.len
+	vn, va := int(now.len), int(alt.len)
 	if va == 0 {
 		return
 	}
@@ -438,7 +429,7 @@ select_exact :: proc(now, alt: ^Opt_Str) {
 			va += 5
 		}
 	}
-	if compare_distance(now.mm, alt.mm, vn * 2, va * 2) > 0 {
+	if compare_distance(now.mm, alt.mm, vn, va) > 0 {
 		now^ = alt^
 	}
 }
@@ -507,6 +498,7 @@ map_position_value :: proc(b: byte) -> int {
 	return int(VALS[b]) if b < 0x80 else 4
 }
 
+// Saturating sum of non-negative distances (requires a >= 0, b >= 0).
 @(private = "file")
 distance_add :: proc(a, b: int) -> int {
 	if a == INFINITE_LEN || b == INFINITE_LEN || a > INFINITE_LEN - b {

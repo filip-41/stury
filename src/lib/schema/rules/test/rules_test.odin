@@ -1133,7 +1133,7 @@ leaf_merge_compile_judge_enum_and_oom :: proc(t: ^testing.T) {
 	full_vals := [3]rules.Value{"alpha", i64(42), long_s}
 	full_node := rules.Node{
 		kinds    = rules.EVERY_KIND,
-		rules    = {minimum = "1.5", maximum = "99.5", multiple_of = "0.5", pattern = `^[a-z]+\d+$`},
+		rules    = {minimum = "1.5", maximum = "99.5", multiple_of = "0.5", pattern = `^([a-z0-9_.-]+@[a-z0-9-]+\.[a-z]{2,10}|\p{Letter}{2,20})$`},
 		has_enum = true,
 		enum_of  = full_vals[:],
 		array    = -1,

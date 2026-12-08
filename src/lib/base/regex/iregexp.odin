@@ -9,12 +9,14 @@ package regex
 import "core:strings"
 import "core:unicode/utf8"
 
-// Cap group nesting so the translated pattern stays safely under `MAX_PARSE_DEPTH`.
+// Cap group nesting so the translated pattern stays under `MAX_PARSE_DEPTH` (Parser.depth adds 2 per
+// `(?:...)` group, plus 2 for the root, 2 for `\A(?:...)\z`, and 1 per quantifier).
 @(private = "file")
 MAX_IREGEXP_DEPTH :: MAX_PARSE_DEPTH / 2 - 12
 
 // Validates `pat` against RFC 9485 and writes the equivalent Oniguruma pattern into `out`.
 // With `anchored`, wraps the output in `\A(?:...)\z` for whole-string matching (RFC 9535 `match`).
+// `out` must be backed by a `gate_allocator`: write failures are detected via `gate_failed(out.buf.allocator)`.
 @(require_results)
 translate_iregexp :: proc(pat: string, anchored: bool, out: ^strings.Builder) -> bool {
 	if anchored {
@@ -82,16 +84,8 @@ translate_iregexp :: proc(pat: string, anchored: bool, out: ^strings.Builder) ->
 			i += 1
 			can_quantify = true
 		case:
-			if c < 0x80 {
-				strings.write_byte(out, c)
-				i += 1
-			} else {
-				r, w := utf8.decode_rune_in_string(pat[i:])
-				if r == utf8.RUNE_ERROR && w == 1 {
-					return false
-				}
-				strings.write_string(out, pat[i:i + w])
-				i += w
+			if _, ok := copy_iregexp_rune(pat, &i, out); !ok {
+				return false
 			}
 			can_quantify = true
 		}
@@ -115,17 +109,14 @@ parse_iregexp_quantifier :: proc(pat: string, idx: ^int, out: ^strings.Builder) 
 	}
 	if pat[i] == ',' {
 		i += 1
-		if i >= n {
-			return false
-		}
-		if pat[i] != '}' {
+		if i < n && pat[i] != '}' {
 			max_val, max_digits := number(pat, &i, MAX_REPEAT + 1)
-			if max_digits == 0 || max_val > MAX_REPEAT || max_val < min_val || i >= n {
+			if max_digits == 0 || max_val > MAX_REPEAT || max_val < min_val {
 				return false
 			}
 		}
 	}
-	if pat[i] != '}' {
+	if i >= n || pat[i] != '}' {
 		return false
 	}
 	strings.write_string(out, pat[idx^:i + 1])
@@ -171,12 +162,7 @@ parse_iregexp_class :: proc(pat: string, idx: ^int, out: ^strings.Builder) -> bo
 		if !ok1 {
 			return false
 		}
-		if i < n && pat[i] == '-' {
-			if i + 1 < n && pat[i + 1] == ']' {
-				strings.write_string(out, `\-`)
-				i += 1
-				break
-			}
+		if i + 1 < n && pat[i] == '-' && pat[i + 1] != ']' {
 			i += 1
 			strings.write_byte(out, '-')
 			r2, ok2 := parse_iregexp_ccchar(pat, &i, out)
@@ -206,7 +192,13 @@ parse_iregexp_ccchar :: proc(pat: string, idx: ^int, out: ^strings.Builder) -> (
 	if c == '\\' {
 		return parse_iregexp_single_char_esc(pat, idx, out)
 	}
-	if c < 0x80 {
+	return copy_iregexp_rune(pat, idx, out)
+}
+
+@(private = "file", require_results)
+copy_iregexp_rune :: proc(pat: string, idx: ^int, out: ^strings.Builder) -> (rune, bool) {
+	i := idx^
+	if c := pat[i]; c < 0x80 {
 		strings.write_byte(out, c)
 		idx^ = i + 1
 		return rune(c), true
@@ -263,7 +255,7 @@ parse_iregexp_prop :: proc(pat: string, idx: ^int, out: ^strings.Builder) -> boo
 	if i + 3 >= len(pat) || pat[i + 2] != '{' {
 		return false
 	}
-	close_idx := strings.index_byte(pat[i + 3:], '}')
+	close_idx := strings.index_byte(pat[i + 3:min(len(pat), i + 6)], '}')
 	if close_idx <= 0 || !is_iregexp_category(pat[i + 3:i + 3 + close_idx]) {
 		return false
 	}

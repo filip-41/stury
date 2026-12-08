@@ -57,33 +57,76 @@ parse :: proc(src: string, flags: Options) -> (pat: Pattern, err: string) {
 			resolve_calls(&p)
 		}
 	}
-	if zero := p.groups[0]; zero != nil {
-		append(&zero.kids, root)
-		root = zero
+	if p.err == "" {
+		if zero := p.groups[0]; zero != nil {
+			append(&zero.kids, root)
+			root = zero
+		}
 	}
+	if !gate_ok() { return {}, MEMORY_ERROR }
 	return {root, p.names[:], p.groups[:], referenced, p.callouts[:], len(p.calls) > 0}, p.err
 }
 
 fail :: proc(p: ^Parser, msg: string) -> ^Node {
-	if p.err == "" {
-		p.err = msg
-	}
+	if p.err == "" { p.err = msg if msg != "" else MEMORY_ERROR }
 	return nil
 }
 
-peek :: proc(p: ^Parser, off := 0) -> byte {
+peek :: proc "contextless" (p: ^Parser, off := 0) -> byte {
 	return p.src[p.i + off] if p.i + off < len(p.src) else 0
 }
 
-at_end :: proc(p: ^Parser) -> bool {
+at_end :: proc "contextless" (p: ^Parser) -> bool {
 	return p.i >= len(p.src)
 }
 
 // Returns the rune at `p.i` and moves `p.i` past it.
-next_rune :: proc(p: ^Parser) -> rune {
+next_rune :: proc "contextless" (p: ^Parser) -> rune {
 	r, w := utf8.decode_rune_in_string(p.src[p.i:])
 	p.i += w
 	return r
+}
+
+// Reads at most `most` digits of `base` at s[j^:] and advances `j^` past them. Returns their value capped at `limit`,
+// and how many.
+number :: proc "contextless" (s: string, j: ^int, limit: int, base := 10, most := max(int)) -> (n: int, digits: int) {
+	for ; digits < most && j^ < len(s); digits += 1 {
+		digit := int(spell.HEX_NIBBLE[s[j^]])
+		if digit >= base { break }
+		n = limit if limit < digit || n > (limit - digit) / base else n * base + digit
+		j^ += 1
+	}
+	return
+}
+
+make_node :: proc(p: ^Parser, kind: Node_Kind, kids: ..^Node) -> ^Node {
+	n := new_node(kind, ..kids)
+	if n == nil { return fail(p, MEMORY_ERROR) }
+	return n
+}
+
+char_node :: proc(p: ^Parser, r: rune) -> ^Node {
+	n := make_node(p, .Char)
+	if n != nil { n.r, n.fold = r, p.flags.fold }
+	return n
+}
+
+assert_node :: proc(p: ^Parser, kind: Assert_Kind) -> ^Node {
+	n := make_node(p, .Assert)
+	if n != nil { n.assert = kind }
+	return n
+}
+
+// Whether `\c` is the character c itself: an escaped ASCII character other than a letter or digit, and under ECMA's
+// `u` flag only a syntax character or `/`. Outside a class no other escape uses these characters. `-` is escaped only
+// in a class, whose parse handles it first.
+escaped_punctuation :: proc "contextless" (c: byte, ecma: bool) -> bool {
+	if ecma { return c == '/' || strings.index_byte("^$\\.*+?()[]{}|", c) >= 0 }
+	switch c {
+	case 'a' ..= 'z', 'A' ..= 'Z', '0' ..= '9':
+		return false
+	}
+	return c < 0x80
 }
 
 // Parses alternatives up to the group's `)` or the pattern's end. A (?i) lasts to the group's end, across `|`.
@@ -92,26 +135,16 @@ parse_alt :: proc(p: ^Parser) -> ^Node {
 	defer p.flags = saved
 	p.depth += 2
 	defer p.depth -= 2
-	if p.depth > MAX_PARSE_DEPTH {
-		return fail(p, "parse depth limit over")
-	}
+	if p.depth > MAX_PARSE_DEPTH { return fail(p, "parse depth limit over") }
 	first := parse_cat(p)
-	if p.err != "" || at_end(p) || peek(p) != '|' {
-		return first
-	}
-	alt := new_node(.Alt, first)
-	if alt == nil {
-		return fail(p, MEMORY_ERROR)
-	}
+	if p.err != "" || at_end(p) || peek(p) != '|' { return first }
+	alt := make_node(p, .Alt, first)
+	if alt == nil { return nil }
 	for !at_end(p) && peek(p) == '|' {
-		if gate_failed(context.allocator) {
-			return fail(p, MEMORY_ERROR)
-		}
+		if !gate_ok() { return fail(p, MEMORY_ERROR) }
 		p.i += 1
 		kid := parse_cat(p)
-		if p.err != "" {
-			return nil
-		}
+		if p.err != "" { return nil }
 		append(&alt.kids, kid)
 	}
 	return alt
@@ -120,17 +153,15 @@ parse_alt :: proc(p: ^Parser) -> ^Node {
 @(private = "file")
 parse_cat :: proc(p: ^Parser) -> ^Node {
 	// A Cat node is made at the second element, so a single element has no Cat around it.
+	defer p.head = false
 	first, cat: ^Node
 	add :: proc(p: ^Parser, first, cat: ^^Node, n: ^Node) -> bool {
 		switch {
 		case first^ == nil:
 			first^ = n
 		case cat^ == nil:
-			cat^ = new_node(.Cat, first^, n)
-			if cat^ == nil {
-				fail(p, MEMORY_ERROR)
-				return false
-			}
+			cat^ = make_node(p, .Cat, first^, n)
+			return cat^ != nil
 		case:
 			append(&cat^.kids, n)
 		}
@@ -138,102 +169,70 @@ parse_cat :: proc(p: ^Parser) -> ^Node {
 	}
 	for {
 		skip_ignored(p)
-		if at_end(p) || peek(p) == '|' || peek(p) == ')' {
-			break
-		}
-		if gate_failed(context.allocator) {
-			fail(p, MEMORY_ERROR)
-			break
-		}
+		if !gate_ok() { return fail(p, MEMORY_ERROR) }
+		if at_end(p) || peek(p) == '|' || peek(p) == ')' { break }
 		if run := plain_run(p); run != nil {
 			p.head = false
-			if !add(p, &first, &cat, run) {
-				return nil
-			}
+			if !add(p, &first, &cat, run) { return nil }
 			continue
 		}
-		if p.err != "" {
-			return nil
-		}
+		if p.err != "" { return nil }
 		// Under ECMA any `(?:...)` group may be repeated, whatever it holds; at `p.head` it also stays unsplit.
 		was_head := p.head
 		head := (was_head || p.flags.ecma) && strings.has_prefix(p.src[p.i:], "(?:")
 		quoted := strings.has_prefix(p.src[p.i:], `\Q`)
 		p.head = false
 		atom := parse_atom(p)
-		if p.err != "" {
-			return nil
-		}
-		if quoted && len(atom.kids) > 1 { // a quantifier after \Q...\E repeats its last character
-			for k in atom.kids[:len(atom.kids) - 1] {
-				if !add(p, &first, &cat, k) {
-					return nil
-				}
-			}
-			atom = atom.kids[len(atom.kids) - 1]
-		}
-		if head && atom != nil {
-			atom.bag = true // makes a repeat of it valid, whatever it holds
-		}
-		if atom == nil { // a comment or an option change
+		if p.err != "" { return nil }
+		if atom == nil { // an inline option change
 			p.head = was_head
 			continue
 		}
+		if quoted && len(atom.kids) > 1 { // a quantifier after \Q...\E repeats its last character
+			for k in atom.kids[:len(atom.kids) - 1] {
+				if !add(p, &first, &cat, k) { return nil }
+			}
+			atom = atom.kids[len(atom.kids) - 1]
+		}
+		if head { atom.bag = true } // makes a repeat of it valid, whatever it holds
 		atom = parse_quantifiers(p, atom)
-		if p.err != "" {
-			return nil
-		}
-		if !add(p, &first, &cat, atom) {
-			return nil
-		}
+		if p.err != "" || !add(p, &first, &cat, atom) { return nil }
 	}
-	if cat != nil {
-		return cat
-	}
-	return first if first != nil else new_node(.Empty)
+	if cat != nil { return cat }
+	return first if first != nil else make_node(p, .Empty)
 }
 
 // Takes the plain characters from here and the escaped ASCII punctuation as a Str node, stopping short of a character
 // that a quantifier follows, which repeats it alone. Returns nil for fewer than two characters, and under (?i) or (?x),
 // where each character is its own node. The text is a slice of the pattern until an escape is met, then a copy.
 @(private = "file")
-plain_run :: proc(p: ^Parser) -> ^Node {
-	if p.flags.fold || p.flags.extend {
-		return nil
-	}
+plain_run :: proc(p: ^Parser) -> (n: ^Node) {
+	if p.flags.fold || p.flags.extend { return nil }
 	copied: [dynamic]byte
-	owned := false
+	defer if n == nil { delete(copied) }
 	seg, end, runes := p.i, p.i, 0
 	last, last_len := p.i, 0 // pattern offset where the last character starts, and the length of the text before it
 	scan: for end < len(p.src) {
 		w := 0
 		switch c := p.src[end]; c {
 		case '\\':
-			if end + 1 >= len(p.src) || !escaped_punctuation(p.src[end + 1], p.flags.ecma) {
-				break scan
-			}
+			if end + 1 >= len(p.src) || !escaped_punctuation(p.src[end + 1], p.flags.ecma) { break scan }
 			w = 2
 		case '(', ')', '[', '.', '^', '$', '|', '*', '+', '?', '{':
 			break scan
 		case ']', '}':
-			if p.flags.ecma {
-				break scan
-			}
+			if p.flags.ecma { break scan }
 			fallthrough
 		case:
 			r: rune
-			if r, w = utf8.decode_rune_in_string(p.src[end:]); r == utf8.RUNE_ERROR {
-				break scan
-			}
+			if r, w = utf8.decode_rune_in_string(p.src[end:]); r == utf8.RUNE_ERROR { break scan }
 		}
 		last, last_len = end, len(copied) + end - seg
-		if w == 2 && p.src[end] == '\\' {
+		if p.src[end] == '\\' {
 			append(&copied, p.src[seg:end])
 			append(&copied, p.src[end + 1])
-			if gate_failed(context.allocator) {
-				return fail(p, MEMORY_ERROR)
-			}
-			owned, seg = true, end + 2
+			if !gate_ok() { return fail(p, MEMORY_ERROR) }
+			seg = end + 2
 		}
 		end += w
 		runes += 1
@@ -241,11 +240,9 @@ plain_run :: proc(p: ^Parser) -> ^Node {
 	after := end
 	if !p.flags.ecma && after < len(p.src) && p.src[after] == '(' {
 		for strings.has_prefix(p.src[after:], "(?#") {
-			close := strings.index_byte(p.src[after:], ')')
-			if close < 0 {
-				break
-			}
-			after += close + 1
+			next := comment_end(p.src, after)
+			if next < 0 { break }
+			after = next
 		}
 	}
 	repeated := false
@@ -256,41 +253,36 @@ plain_run :: proc(p: ^Parser) -> ^Node {
 			runes -= 1
 		}
 	}
-	if runes < 2 {
-		delete(copied)
-		return nil
-	}
-	n := new_node(.Str)
-	if n == nil {
-		delete(copied)
-		return fail(p, MEMORY_ERROR)
-	}
-	if owned {
-		append(&copied, p.src[seg:end])
-		if repeated {
+	if runes < 2 { return nil }
+	if n = make_node(p, .Str); n == nil { return nil }
+	stop := last if repeated else end
+	if len(copied) > 0 {
+		if stop > seg {
+			if _, err := append(&copied, p.src[seg:stop]); err != nil || !gate_ok() { return fail(p, MEMORY_ERROR) }
+		} else if repeated {
 			resize(&copied, last_len)
 		}
 		n.text = string(copied[:])
 	} else {
-		n.text = p.src[p.i:last if repeated else end]
+		n.text = p.src[p.i:stop]
 	}
-	p.i = last if repeated else end
+	p.i = stop
 	n.r, _ = utf8.decode_rune_in_string(n.text)
 	return n
 }
 
-// Whether `\c` is the character c itself: an escaped ASCII character other than a letter or digit, and under ECMA's
-// `u` flag only a syntax character or `/`. Outside a class no other escape uses these characters. `-` is escaped only
-// in a class, whose parse handles it first.
-escaped_punctuation :: proc(c: byte, ecma: bool) -> bool {
-	if ecma {
-		return c == '/' || strings.index_byte("^$\\.*+?()[]{}|", c) >= 0
+// Returns the byte index past the closing `)` of the `(?#...)` comment at `at`, or -1 if unclosed.
+// Backslash escapes the next byte (`\)` stays inside the comment, `\\)` closes it).
+@(private = "file")
+comment_end :: proc "contextless" (src: string, at: int) -> int {
+	for i := at + 3; i < len(src); i += 1 {
+		if src[i] == '\\' {
+			i += 1
+		} else if src[i] == ')' {
+			return i + 1
+		}
 	}
-	switch c {
-	case 'a' ..= 'z', 'A' ..= 'Z', '0' ..= '9':
-		return false
-	}
-	return c < 0x80
+	return -1
 }
 
 // Skips what lies between tokens: `(?#...)` comments, which leave a quantifier after them to the atom before, and
@@ -299,27 +291,54 @@ escaped_punctuation :: proc(c: byte, ecma: bool) -> bool {
 skip_ignored :: proc(p: ^Parser) {
 	for !at_end(p) {
 		if !p.flags.ecma && strings.has_prefix(p.src[p.i:], "(?#") {
-			end := strings.index_byte(p.src[p.i:], ')')
-			if end < 0 {
-				return
-			}
-			p.i += end + 1
+			next := comment_end(p.src, p.i)
+			if next < 0 { return }
+			p.i = next
 			continue
 		}
-		if !p.flags.extend {
-			return
-		}
+		if !p.flags.extend { return }
 		switch peek(p) {
-		case ' ', '\t', '\n', '\r', '\f', '\v':
+		case ' ', '\t', '\n', '\r', '\f':
 			p.i += 1
 		case '#':
-			for !at_end(p) && peek(p) != '\n' {
-				p.i += 1
-			}
+			for !at_end(p) && peek(p) != '\n' { p.i += 1 }
 		case:
 			return
 		}
 	}
+}
+
+@(private = "file")
+parse_atom :: proc(p: ^Parser) -> ^Node {
+	c := peek(p)
+	switch c {
+	case '(':
+		return parse_group(p)
+	case '[':
+		return parse_class(p)
+	case '.':
+		p.i += 1
+		if p.flags.ecma { return class_node(p, LINE_TERMINATORS[:], true) }
+		n := make_node(p, .Any)
+		if n != nil { n.dotall = p.flags.dotall }
+		return n
+	case '^':
+		p.i += 1
+		return assert_node(p, .Begin_Line if p.flags.multiline else .Begin_Buf)
+	case '$':
+		p.i += 1
+		return assert_node(p, .End_Line if p.flags.multiline else .End_Buf if p.flags.ecma else .Semi_End_Buf)
+	case '\\':
+		return parse_escape(p)
+	case '*', '+', '?':
+		return fail(p, "target of repeat operator is not specified")
+	case '{':
+		if _, _, ok := parse_interval(p); ok { return fail(p, "target of repeat operator is not specified") }
+		if p.flags.ecma { return fail(p, "invalid pattern character") }
+	case '}', ']':
+		if p.flags.ecma { return fail(p, "invalid pattern character") }
+	}
+	return char_node(p, next_rune(p))
 }
 
 @(private = "file")
@@ -328,9 +347,7 @@ parse_quantifiers :: proc(p: ^Parser, atom: ^Node) -> ^Node {
 	quantifiers := 0
 	for {
 		skip_ignored(p)
-		if at_end(p) {
-			return atom
-		}
+		if at_end(p) { return atom }
 		c := peek(p)
 		lo, hi: int
 		switch c {
@@ -339,28 +356,16 @@ parse_quantifiers :: proc(p: ^Parser, atom: ^Node) -> ^Node {
 			p.i += 1
 		case '{':
 			ok: bool
-			if lo, hi, ok = parse_interval(p); !ok {
-				return atom
-			}
+			if lo, hi, ok = parse_interval(p); !ok { return atom }
+			if p.err != "" { return nil }
 		case:
 			return atom
 		}
-		if p.err != "" {
-			return nil
-		}
-		if invalid_repeat_target(atom) {
-			return fail(p, "target of repeat operator is invalid")
-		}
-		if quantifiers += 1; p.depth + quantifiers > MAX_PARSE_DEPTH {
-			return fail(p, "parse depth limit over")
-		}
-		if gate_failed(context.allocator) {
-			return fail(p, MEMORY_ERROR)
-		}
-		rep := new_node(.Repeat, atom)
-		if rep == nil {
-			return fail(p, MEMORY_ERROR)
-		}
+		if invalid_repeat_target(atom) { return fail(p, "target of repeat operator is invalid") }
+		if quantifiers += 1; p.depth + quantifiers > MAX_PARSE_DEPTH { return fail(p, "parse depth limit over") }
+		if !gate_ok() { return fail(p, MEMORY_ERROR) }
+		rep := make_node(p, .Repeat, atom)
+		if rep == nil { return nil }
 		rep.min, rep.max, rep.greedy = lo, hi, true
 		if peek(p) == '?' {
 			rep.greedy = false
@@ -369,12 +374,8 @@ parse_quantifiers :: proc(p: ^Parser, atom: ^Node) -> ^Node {
 			rep.possessive = true
 			p.i += 1
 		}
-		if p.flags.ecma { // ECMA takes one quantifier per atom, a second one is not a repeat of the first
-			return rep
-		}
-		if atom.kind == .Repeat && !atom.bag && !atom.possessive {
-			reduce_nested(rep)
-		}
+		if p.flags.ecma { return rep } // ECMA takes one quantifier per atom, a second one is not a repeat of the first
+		if atom.kind == .Repeat && !atom.bag && !atom.possessive { reduce_nested(rep) }
 		atom = rep
 	}
 }
@@ -435,7 +436,7 @@ reduce_nested :: proc(outer: ^Node) {
 
 // Oniguruma's quantifier_type_num: returns 0-5 for ? * + ?? *? +?, -1 for any other repeat.
 @(private = "file")
-simple_repeat :: proc(n: ^Node) -> int {
+simple_repeat :: proc "contextless" (n: ^Node) -> int {
 	lazy := 0 if n.greedy else 3
 	switch {
 	case n.min == 0 && n.max == 1:
@@ -451,7 +452,7 @@ simple_repeat :: proc(n: ^Node) -> int {
 // Oniguruma's is_invalid_quantifier_target: whether `n` is an anchor, a look-around other than an atomic group, \K, or
 // alternatives one of which is. A group other than `(?:...)` or a sequence is a valid target whatever it holds.
 @(private = "file")
-invalid_repeat_target :: proc(n: ^Node) -> bool {
+invalid_repeat_target :: proc "contextless" (n: ^Node) -> bool {
 	if n.bag {
 		return false
 	}
@@ -470,17 +471,6 @@ invalid_repeat_target :: proc(n: ^Node) -> bool {
 	return false
 }
 
-// Reads at most `most` digits of `base` at s[j^:] and advances `j^` past them. Returns their value capped at `cap`,
-// and how many.
-number :: proc(s: string, j: ^int, cap: int, base := 10, most := max(int)) -> (n: int, digits: int) {
-	for ; digits < most && j^ < len(s) && int(spell.HEX_NIBBLE[s[j^]]) < base; digits += 1 {
-		digit := int(spell.HEX_NIBBLE[s[j^]])
-		n = cap if cap < digit || n > (cap - digit) / base else n * base + digit
-		j^ += 1
-	}
-	return
-}
-
 // Reads `{n}`, `{n,}` or `{n,m}` at `{` and moves past it. Anything else returns ok false, and `{` is a literal, or an
 // error under ECMA. Oniguruma limits counts to MAX_REPEAT. ECMA counts have no limit, and one past an i32 is read as
 // the largest i32.
@@ -489,89 +479,36 @@ parse_interval :: proc(p: ^Parser) -> (lo, hi: int, ok: bool) {
 	j := p.i + 1
 	digits: int
 	most := int(max(i32)) if p.flags.ecma else MAX_REPEAT + 1
+	lo_start := j
 	if lo, digits = number(p.src, &j, most); digits == 0 {
 		return
 	}
+	lo_s := p.src[lo_start:j]
 	hi = lo
+	hi_s := ""
 	if j < len(p.src) && p.src[j] == ',' {
 		j += 1
+		hi_start := j
 		if hi, digits = number(p.src, &j, most); digits == 0 {
 			hi = -1
+		} else {
+			hi_s = p.src[hi_start:j]
 		}
 	}
 	if j >= len(p.src) || p.src[j] != '}' {
 		return
 	}
 	p.i = j + 1
+	smaller := hi >= 0 && hi < lo
+	if p.flags.ecma && hi_s != "" && lo == most && hi == most {
+		a, b := strings.trim_left(lo_s, "0"), strings.trim_left(hi_s, "0")
+		smaller = len(b) < len(a) || len(b) == len(a) && b < a
+	}
 	switch {
 	case !p.flags.ecma && (lo > MAX_REPEAT || hi > MAX_REPEAT):
 		fail(p, "too big number for repeat range")
-	case hi >= 0 && hi < lo:
+	case smaller:
 		fail(p, "upper is smaller than lower in repeat range")
 	}
 	return lo, hi, true
-}
-
-char_node :: proc(p: ^Parser, r: rune) -> ^Node {
-	n := new_node(.Char)
-	if n == nil {
-		return fail(p, MEMORY_ERROR)
-	}
-	n.r, n.fold = r, p.flags.fold
-	return n
-}
-
-assert_node :: proc(kind: Assert_Kind) -> ^Node {
-	n := new_node(.Assert)
-	if n == nil {
-		return nil
-	}
-	n.assert = kind
-	return n
-}
-
-@(private = "file")
-parse_atom :: proc(p: ^Parser) -> ^Node {
-	c := peek(p)
-	switch c {
-	case '(':
-		return parse_group(p)
-	case '[':
-		return parse_class(p)
-	case '.':
-		p.i += 1
-		if p.flags.ecma {
-			return class_node(LINE_TERMINATORS[:], true)
-		}
-		n := new_node(.Any)
-		if n == nil {
-			return fail(p, MEMORY_ERROR)
-		}
-		n.dotall = p.flags.dotall
-		return n
-	case '^':
-		p.i += 1
-		return assert_node(.Begin_Line if p.flags.multiline else .Begin_Buf)
-	case '$':
-		p.i += 1
-		return assert_node(.End_Line if p.flags.multiline else .End_Buf if p.flags.ecma else .Semi_End_Buf)
-	case '\\':
-		return parse_escape(p)
-	case '*', '+', '?':
-		return fail(p, "target of repeat operator is not specified")
-	case '{':
-		if _, _, ok := parse_interval(p); ok {
-			return fail(p, "target of repeat operator is not specified")
-		}
-		if p.flags.ecma {
-			return fail(p, "invalid pattern character")
-		}
-		p.i += 1
-		return char_node(p, '{')
-	case '}', ']':
-		if p.flags.ecma {
-			return fail(p, "invalid pattern character")
-		}
-	}
-	return char_node(p, next_rune(p))
 }

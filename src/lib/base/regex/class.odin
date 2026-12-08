@@ -15,7 +15,7 @@ Class :: struct {
 	props:   [dynamic]Prop_Item,
 	negated: bool,
 	fold:    bool,
-	slot:    int, // 1 + the index the compiler last gave it among its classes, 0 before
+	slot:    i32, // 1 + the index the compiler last gave it among its classes, 0 before
 }
 
 @(rodata)
@@ -43,15 +43,14 @@ escape_set :: proc(c: byte) -> ([][2]rune, bool) {
 	return ECMA_SPACE[:], c == 'S'
 }
 
-class_node :: proc(ranges: [][2]rune, negated: bool) -> ^Node {
-	n := new_node(.Class)
+class_node :: proc(p: ^Parser, ranges: [][2]rune, negated: bool) -> ^Node {
+	n := make_node(p, .Class)
 	cls := new(Class)
-	if n == nil || cls == nil {
-		return nil
+	if n == nil || cls == nil { return fail(p, MEMORY_ERROR) }
+	n.class, cls.negated = cls, negated
+	if len(ranges) > 0 {
+		if _, err := append(&cls.ranges, ..ranges); err != nil { return fail(p, MEMORY_ERROR) }
 	}
-	n.class = cls
-	cls.negated = negated
-	append(&cls.ranges, ..ranges)
 	return n
 }
 
@@ -65,7 +64,7 @@ escape_prop :: proc(c: byte) -> Prop_Item {
 	return {table = TABLE_SPACE, neg = c == 'S'}
 }
 
-// Parses the property name at `{` after \p or \P. Under ECMA the `{` must be there.
+// Parses the property name at `{` after \p or \P (ECMA callers may pass non-`{` to get its error message).
 parse_property :: proc(p: ^Parser, neg: bool) -> (Prop_Item, bool) {
 	end := strings.index_byte(p.src[p.i:], '}')
 	if p.flags.ecma && (peek(p) != '{' || end < 0) {
@@ -78,13 +77,17 @@ parse_property :: proc(p: ^Parser, neg: bool) -> (Prop_Item, bool) {
 	}
 	name := p.src[p.i + 1:p.i + end]
 	p.i += end + 1
-	inner := name
 	caret := !p.flags.ecma && strings.has_prefix(name, "^")
 	if caret {
-		inner = name[1:]
+		name = name[1:]
 	}
-	lookup := ecma_prop if p.flags.ecma else named_prop
-	it, ok := lookup(inner)
+	it: Prop_Item
+	ok: bool
+	if p.flags.ecma {
+		it, ok = ecma_prop(name)
+	} else {
+		it, ok = named_prop(name)
+	}
 	if !ok {
 		fail(p, strings.concatenate({"invalid character property name {", name, "}"}))
 		return {}, false
@@ -97,12 +100,9 @@ parse_property :: proc(p: ^Parser, neg: bool) -> (Prop_Item, bool) {
 // `u`.
 parse_class :: proc(p: ^Parser) -> ^Node {
 	p.i += 1
-	n := new_node(.Class)
-	cls := new(Class)
-	if n == nil || cls == nil {
-		return fail(p, MEMORY_ERROR)
-	}
-	n.class = cls
+	n := class_node(p, nil, false)
+	if n == nil { return nil }
+	cls := n.class
 	cls.fold = p.flags.fold
 	if peek(p) == '^' {
 		cls.negated = true
@@ -110,60 +110,36 @@ parse_class :: proc(p: ^Parser) -> ^Node {
 	}
 	// A leading `]` is a character that may start a range (`[]-a]`). Under ECMA it ends an empty class.
 	leading := peek(p) == ']' && !p.flags.ecma
-	if leading && strings.index_byte(p.src[p.i + 1:], ']') < 0 {
-		return fail(p, "empty char-class")
-	}
+	if leading && strings.index_byte(p.src[p.i + 1:], ']') < 0 { return fail(p, "empty char-class") }
 	for {
-		if at_end(p) {
-			return fail(p, "premature end of char-class")
-		}
-		if gate_failed(context.allocator) {
-			return fail(p, MEMORY_ERROR)
-		}
+		if at_end(p) { return fail(p, "premature end of char-class") }
+		if !gate_ok() { return fail(p, MEMORY_ERROR) }
 		c := peek(p)
 		if c == ']' && !leading {
 			p.i += 1
-			if len(cls.ranges) > 1 {
-				resize(&cls.ranges, len(merge_runs(cls.ranges[:])))
-			}
+			if len(cls.ranges) > 1 { resize(&cls.ranges, len(merge_runs(cls.ranges[:]))) }
 			return n
 		}
 		leading = false
 		lo, is_set, lo_lone, ok := class_item(p, cls)
+		if !ok { return nil }
 		ranged := peek(p) == '-' && p.i + 1 < len(p.src) && peek(p, 1) != ']'
-		if !ok {
-			return nil
-		}
-		if is_set && ranged && p.flags.ecma {
-			return fail(p, "char-class value at end of range")
-		}
-		if is_set {
-			continue
-		}
+		if is_set && ranged && p.flags.ecma { return fail(p, "char-class value at end of range") }
+		if is_set { continue }
 		hi, hi_lone := lo, lo_lone
 		if ranged {
 			p.i += 1
 			hi_r, hi_set, hi_r_lone, hi_ok := class_item(p, cls)
-			if !hi_ok {
-				return nil
-			}
-			if hi_set {
-				return fail(p, "char-class value at end of range")
-			}
-			if hi_r < lo {
-				return fail(p, "empty range in char class")
-			}
+			if !hi_ok { return nil }
+			if hi_set { return fail(p, "char-class value at end of range") }
+			if hi_r < lo { return fail(p, "empty range in char class") }
 			hi, hi_lone = hi_r, hi_r_lone
 		}
 		// A lone byte against a character past ASCII keeps the range (`[\x80-\x{10ffff}]`), as Oniguruma reads it.
 		// A range whose ends are each ASCII or a lone byte is cut at 0x7F, since a lone byte matches no character of
 		// the text.
-		if (lo_lone || hi_lone) && (lo_lone || lo < 0x80) && (hi_lone || hi < 0x80) {
-			hi = min(hi, 0x7F)
-		}
-		if lo <= hi {
-			append(&cls.ranges, [2]rune{lo, hi})
-		}
+		if (lo_lone || hi_lone) && (lo_lone || lo < 0x80) && (hi_lone || hi < 0x80) { hi = min(hi, 0x7F) }
+		if lo <= hi { append(&cls.ranges, [2]rune{lo, hi}) }
 	}
 }
 
@@ -199,7 +175,9 @@ parse_posix :: proc(p: ^Parser) -> (it: Prop_Item, matched: bool) {
 class_item :: proc(p: ^Parser, cls: ^Class) -> (r: rune, is_set: bool, lone: bool, ok: bool) {
 	if peek(p) == '[' && peek(p, 1) == ':' && !p.flags.ecma {
 		if posix, matched := parse_posix(p); matched {
-			append(&cls.props, posix)
+			if p.err == "" {
+				append(&cls.props, posix)
+			}
 			return 0, true, false, p.err == ""
 		}
 	}
@@ -217,8 +195,9 @@ class_item :: proc(p: ^Parser, cls: ^Class) -> (r: rune, is_set: bool, lone: boo
 		case 'p', 'P':
 			if peek(p) == '{' || p.flags.ecma {
 				it: Prop_Item
-				it, ok = parse_property(p, c == 'P')
-				append(&cls.props, class_word(it))
+				if it, ok = parse_property(p, c == 'P'); ok {
+					append(&cls.props, class_word(it))
+				}
 				return 0, true, false, ok
 			}
 		case 'b':
@@ -246,9 +225,7 @@ add_ecma_set :: proc(ranges: ^[dynamic][2]rune, c: byte) {
 		append(ranges, ..set)
 		return
 	}
-	rest := complement_runs(set, 0)
-	defer delete(rest)
-	append(ranges, ..rest[:])
+	append_complement_runs(ranges, set, 0)
 }
 
 @(private = "file")
@@ -264,6 +241,7 @@ class_match_slow :: proc(cls: ^Class, r: rune) -> bool {
 	x := r
 	for {
 		if n := len(ranges); n > 0 {
+			// Invariant: base + n <= len(ranges) at every step.
 			base := 0
 			#no_bounds_check for n > 1 {
 				half := n >> 1
@@ -312,12 +290,13 @@ ascii_bits :: proc(cls: ^Class) -> (bits: [2]u64) {
 }
 
 // Bit `i` of a set of bits held in 64-bit words.
-has_bit :: #force_inline proc(words: []u64, i: int) -> bool {
+@(require_results)
+has_bit :: #force_inline proc "contextless" (words: []u64, i: int) -> bool {
 	return words[i >> 6] & (1 << (u64(i) & 63)) != 0
 }
 
 // Sets bit `i` of a set of bits held in 64-bit words, which `has_bit` reads.
-add_bit :: #force_inline proc(words: []u64, i: int) {
+add_bit :: #force_inline proc "contextless" (words: []u64, i: int) {
 	words[i >> 6] |= 1 << (u64(i) & 63)
 }
 
@@ -325,32 +304,18 @@ word_type :: proc(cls: ^Class) -> bool {
 	return !cls.negated && len(cls.ranges) == 0 && len(cls.props) == 1 && cls.props[0].table == TABLE_WORD
 }
 
+// Whether `cls` matches only ASCII runes, including after (?i) case folding (e.g. k/K <-> U+212A, s/S <-> U+017F).
 ascii_only :: proc(cls: ^Class) -> bool {
-	if cls.negated || len(cls.props) > 0 {
-		return false
-	}
+	if cls.negated || len(cls.props) > 0 { return false }
 	for x in cls.ranges {
-		if x[1] >= 0x80 {
-			return false
-		}
-	}
-	return true
-}
-
-// Whether a rune below 0x80 in the ranges of `cls` folds under (?i) to a non-ASCII rune, as k to the Kelvin sign and s
-// to the long s.
-folds_out_of_ascii :: proc(cls: ^Class) -> bool {
-	if !cls.fold {
-		return false
-	}
-	for x in cls.ranges {
-		for r in x[0] ..= min(x[1], 0x7F) {
-			if folds_outside(r) {
-				return true
+		if x[1] >= 0x80 { return false }
+		if cls.fold {
+			for r in x[0] ..= x[1] {
+				if folds_outside(r) { return false }
 			}
 		}
 	}
-	return false
+	return true
 }
 
 // Sorts `keys` in place without indirect comparator callbacks: insertion sort for short slices, `slice.sort` otherwise.
@@ -370,25 +335,27 @@ sort_runs :: proc(keys: []$T) {
 	slice.sort(keys)
 }
 
-// Sorts `runs` and joins the runs that overlap or touch, in place. Returns the shortened slice.
+// Sorts `runs` and joins the runs that overlap or touch, strictly in place. Returns the shortened slice.
 merge_runs :: proc(runs: [][2]rune) -> [][2]rune {
-	inline_keys: [32]u64 = ---
-	heap_keys: []u64
-	defer delete(heap_keys)
-	keys := inline_keys[:len(runs)] if len(runs) <= len(inline_keys) else nil
-	if keys == nil {
-		heap_keys = make([]u64, len(runs))
-		if len(heap_keys) != len(runs) {
-			return nil
+	if len(runs) <= 1 { return runs }
+	less :: #force_inline proc "contextless" (a, b: [2]rune) -> bool {
+		return a[0] < b[0] || a[0] == b[0] && a[1] < b[1]
+	}
+	i := 1
+	for i < len(runs) && !less(runs[i], runs[i - 1]) { i += 1 }
+	if i < len(runs) {
+		if len(runs) <= 32 {
+			for k in i ..< len(runs) {
+				x, j := runs[k], k
+				for j > 0 && less(x, runs[j - 1]) {
+					runs[j] = runs[j - 1]
+					j -= 1
+				}
+				runs[j] = x
+			}
+		} else {
+			slice.sort_by(runs, proc(a, b: [2]rune) -> bool { return a[0] < b[0] || a[0] == b[0] && a[1] < b[1] })
 		}
-		keys = heap_keys
-	}
-	for g, i in runs {
-		keys[i] = u64(g[0]) << 32 | u64(g[1])
-	}
-	sort_runs(keys)
-	for k, i in keys {
-		runs[i] = {rune(k >> 32), rune(u32(k))}
 	}
 	n := 0
 	for g in runs {
@@ -402,24 +369,22 @@ merge_runs :: proc(runs: [][2]rune) -> [][2]rune {
 	return runs[:n]
 }
 
+// Appends to `out` the characters from `floor` up that the sorted runs `runs` leave out.
+@(private = "file")
+append_complement_runs :: proc(out: ^[dynamic][2]rune, runs: [][2]rune, floor: rune) {
+	lo := floor
+	for g in runs {
+		if g[0] > utf8.MAX_RUNE { break }
+		if g[0] > lo { append(out, [2]rune{lo, g[0] - 1}) }
+		if g[1] >= utf8.MAX_RUNE { return }
+		lo = max(lo, g[1] + 1)
+	}
+	if lo <= utf8.MAX_RUNE { append(out, [2]rune{lo, utf8.MAX_RUNE}) }
+}
+
 // Returns, as runs, the characters from `floor` up that the sorted runs `runs` leave out.
 complement_runs :: proc(runs: [][2]rune, floor: rune) -> [dynamic][2]rune {
 	out := make([dynamic][2]rune, 0, len(runs) + 1)
-	lo := floor
-	for g in runs {
-		if g[0] > utf8.MAX_RUNE {
-			break
-		}
-		if g[0] > lo {
-			append(&out, [2]rune{lo, g[0] - 1})
-		}
-		if g[1] >= utf8.MAX_RUNE {
-			return out
-		}
-		lo = max(lo, g[1] + 1)
-	}
-	if lo <= utf8.MAX_RUNE {
-		append(&out, [2]rune{lo, utf8.MAX_RUNE})
-	}
+	append_complement_runs(&out, runs, floor)
 	return out
 }

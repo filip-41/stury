@@ -324,6 +324,9 @@ test_utf8_walks_bounds :: proc(t: ^testing.T) {
 
 	only_conts := "\x80\x90\xBF"
 	testing.expect_value(t, spell.char_start(only_conts, 2), 0)
+
+	long_conts := "\x80\x80\x80\x80\x80\x80\x80\x80"
+	testing.expect_value(t, spell.char_start(long_conts, 7), 4)
 }
 
 // `ascii_16` and `text_scan` agree across short masked loads, overlapping loads, >128B runs,

@@ -10,8 +10,8 @@ package regex
 // around equal, only the smallest is kept. An instruction's set has a bit for each count of each repeat around it
 // short of the innermost one, times the innermost one's least count plus one, the last bit standing for the counts
 // from the least on, whose smallest is kept beside it. A count that the text is too short to pass is not kept, so a
-// repeat around another holds min(most, least + the text's length) + 1 counts and a repeated character min(most, the
-// text's length) + 1, where `{n,}` holds n + 1.
+// counter loop holds min(most, least + the text's length) + 1 counts and a repeated character min(most, the text's
+// length) + 1, where `{n,}` holds n + 1.
 //
 // It decides the program's language, as the automata do (dfa.odin): an iteration that matches empty past a repeat's
 // least count is followed here though ECMA fails it, since the count it reaches is one a thread with an iteration
@@ -33,12 +33,14 @@ Counting :: struct {
 // bound) and the repeat around it, -1 for none.
 @(private = "file")
 Counted :: struct {
-	least, most, outer: int,
+	least, most, outer: i32,
 	rep:                bool,
 }
+#assert(size_of(Counted) == 16)
 
 // The repeats of `insts` for `counting_search`, or nil when the program has an instruction the search does not follow,
 // a look-around or a back reference among them.
+@(require_results)
 counting_of :: proc(insts: []Inst) -> ^Counting {
 	reach := 4
 	for ins in insts {
@@ -55,13 +57,12 @@ counting_of :: proc(insts: []Inst) -> ^Counting {
 			return nil
 		}
 	}
-	c := new(Counting)
-	if c == nil {
+	c, ok := gate_new(Counting)
+	if !ok {
 		return nil
 	}
 	c.reach = reach
-	c.of = make([]i32, len(insts))
-	if len(c.of) < len(insts) {
+	if c.of, ok = gate_make([]i32, len(insts)); !ok {
 		return nil
 	}
 	slice.fill(c.of, -1)
@@ -71,10 +72,14 @@ counting_of :: proc(insts: []Inst) -> ^Counting {
 		case .Count_Reset:
 			c.loops = true
 			loop, bounds := insts[pc + 1], insts[pc + 2]
-			append(&repeats, Counted{int(bounds.a), int(bounds.b), int(c.of[pc]), false})
+			if !gate_append(&repeats, Counted{bounds.a, bounds.b, c.of[pc], false}) {
+				return nil
+			}
 			slice.fill(c.of[pc + 1:int(loop.b)], i32(len(repeats) - 1))
 		case .Rep, .Rep_Lazy:
-			append(&repeats, Counted{int(ins.a), int(ins.b), int(c.of[pc]), true})
+			if !gate_append(&repeats, Counted{ins.a, ins.b, c.of[pc], true}) {
+				return nil
+			}
 			c.of[pc + 1] = i32(len(repeats) - 1)
 		}
 	}
@@ -116,14 +121,16 @@ Threads :: struct {
 COUNTING_WORK :: 1 << 28
 
 // Whether `re`'s program matches in `s` at or after byte `start`, its starts those `search` tries. `judged` is false
-// when the sets the text allows would pass COUNTED_BYTES, or the search would read more than `limit` set words. `work`
-// is the words it read.
+// when the sets the text allows would pass COUNTED_BYTES, on allocator OOM, when `budget` is exhausted, or when the
+// search would read more than `limit` set words. `work` is the set words read plus any skip steps charged to `budget`.
+@(require_results)
 counting_search :: #force_no_inline proc(
 	re: ^Regex,
 	s: string,
 	start: int,
 	scratch: ^Scratch,
 	limit: int,
+	budget: ^Step_Budget = nil,
 ) -> (found, judged: bool, work: int) {
 	st := Starts{at = start, last = len(s), limit = len(s), high = INFINITE_LEN}
 	if re.narrowed {
@@ -134,15 +141,21 @@ counting_search :: #force_no_inline proc(
 	}
 	st.windowed = st.high < st.last
 	st.end = st.at - 1 if st.windowed else st.last
-	t, fit := counting_init(re, max(len(s) - start, 0), scratch)
+	next := next_start(&st, re, s, budget)
+	if budget != nil && budget.exceeded {
+		return false, false, budget.spent
+	}
+	if next > len(s) {
+		return false, true, budget.spent if budget != nil else 0
+	}
+	t, fit := counting_init(re, len(s) - next, scratch)
 	if !fit {
-		return false, false, 0
+		return false, false, budget.spent if budget != nil else 0
 	}
 	n, ring := len(re.insts), re.counting.reach + 1
 	flags := (n + 63) / 64
 
 	m := Matcher{re = re, s = s, start = start, limit = len(s)}
-	next := next_start(&st, re, s)
 	for p := next; p <= len(s); p += 1 {
 		if t.arriving == 0 && p < next {
 			if next > len(s) {
@@ -154,38 +167,49 @@ counting_search :: #force_no_inline proc(
 		if t.arrived[slot] == 0 && p != next {
 			continue
 		}
-		arrive := ring_slot(&t, slot)
-		for pc in t.arrivals[slot * n:][:t.arrived[slot]] {
-			bits := arrive.bits[t.words[pc]:t.words[pc + 1]]
-			for w, i in bits {
-				for x := w; x != 0; x &= x - 1 {
-					o, count := thread(&t, arrive, pc, i * 64 + int(intrinsics.count_trailing_zeros(x)))
-					add(&t, pc, o, count)
+		if t.arrived[slot] > 0 {
+			slot_sets := ring_slot(&t, slot)
+			for pc in t.arrivals[slot * n:][:t.arrived[slot]] {
+				bits := slot_sets.bits[t.words[pc]:t.words[pc + 1]]
+				for w, i in bits {
+					for x := w; x != 0; x &= x - 1 {
+						o, count := thread(&t, slot_sets, pc, i * 64 + int(intrinsics.count_trailing_zeros(x)))
+						add(&t, pc, o, count)
+					}
 				}
+				slice.zero(bits)
+				t.touched[slot * flags + (pc >> 6)] &~= 1 << (u64(pc) & 63)
 			}
-			slice.zero(bits)
-			t.touched[slot * flags + (pc >> 6)] &~= 1 << (u64(pc) & 63)
+			t.arriving -= t.arrived[slot]
+			t.arrived[slot] = 0
 		}
-		t.arriving -= t.arrived[slot]
-		t.arrived[slot] = 0
 		if p == next {
 			add(&t, 0, 0, 0)
-			next = next_start(&st, re, s)
+			if budget != nil {
+				budget.limit = max(limit - t.work, 0)
+			}
+			next = next_start(&st, re, s, budget)
+			if budget != nil && budget.exceeded {
+				return false, false, t.work + budget.spent
+			}
 		}
-		if close_threads(&t, &m, p) {
-			return true, true, t.work
+		work_limit := limit - budget.spent if budget != nil else limit
+		if matched, over := close_threads(&t, &m, p, work_limit); over {
+			return false, false, t.work + (budget.spent if budget != nil else 0)
+		} else if matched {
+			return true, true, t.work + (budget.spent if budget != nil else 0)
 		}
-		read_threads(&t, s, p)
+		over := read_threads(&t, s, p, work_limit)
 		for pc in t.live[:t.lived] {
 			slice.zero(t.cur.bits[t.words[pc]:t.words[pc + 1]])
 			t.live_set[pc >> 6] &~= 1 << (u64(pc) & 63)
 		}
 		t.lived = 0
-		if t.work > limit {
-			return false, false, t.work
+		if over || t.work > work_limit {
+			return false, false, t.work + (budget.spent if budget != nil else 0)
 		}
 	}
-	return false, true, t.work
+	return false, true, t.work + (budget.spent if budget != nil else 0)
 }
 
 @(private = "file")
@@ -196,7 +220,7 @@ take_words :: #force_inline proc(sets: ^[]u64, n: int) -> []u64 {
 }
 
 // Sizes and slices `scratch`'s buffers for `counting_search`, returning ok false past COUNTED_BYTES or on OOM.
-@(private = "file")
+@(private = "file", require_results)
 counting_init :: proc(re: ^Regex, text: int, scratch: ^Scratch) -> (t: Threads, ok: bool) {
 	c := re.counting
 	n, k, ring := len(re.insts), len(c.repeats), c.reach + 1
@@ -206,7 +230,7 @@ counting_init :: proc(re: ^Regex, text: int, scratch: ^Scratch) -> (t: Threads, 
 	if rows_bytes > COUNTED_BYTES {
 		return {}, false
 	}
-	resize(&scratch.held.rows, int(rows_len))
+	non_zero_resize(&scratch.held.rows, int(rows_len))
 	if scratch.held.gate.failed {
 		return {}, false
 	}
@@ -223,20 +247,24 @@ counting_init :: proc(re: ^Regex, text: int, scratch: ^Scratch) -> (t: Threads, 
 	t.arrivals, t.arrived = rows[:ring * n], rows[ring * n:]
 	most_cells := COUNTED_BYTES * 8 + 1
 	for r, i in c.repeats {
-		bound := r.most if r.most >= 0 else r.least
-		span := min(bound, text) if r.rep else (bound if text >= bound - r.least else r.least + text)
-		t.radix[i] = min(span, most_cells - 1) + 1
-		t.slots[i] = min(r.least, t.radix[i] - 1) + 1
-		cells[i] = min(sat_mul(t.radix[i], cells[r.outer] if r.outer >= 0 else 1), most_cells)
+		least, most, outer := int(r.least), int(r.most), int(r.outer)
+		bound := most if most >= 0 else least
+		span := min(bound, text) if r.rep else (bound if text >= bound - least else least + text)
+		if span >= most_cells {
+			return {}, false
+		}
+		t.radix[i] = span + 1
+		t.slots[i] = min(least, span) + 1
+		cells[i] = min(sat_mul(t.radix[i], cells[outer] if outer >= 0 else 1), most_cells)
 	}
 	t.words[0], t.blocks[0] = 0, 0
 	widest := 1
 	for pc in 0 ..< n {
 		blocks, width := 1, 1
-		if k := c.of[pc]; k >= 0 {
-			outer := c.repeats[k].outer
+		if rk := c.of[pc]; rk >= 0 {
+			outer := int(c.repeats[rk].outer)
 			blocks = cells[outer] if outer >= 0 else 1
-			width = min(sat_mul(blocks, t.slots[k]), most_cells)
+			width = min(sat_mul(blocks, t.slots[rk]), most_cells)
 		}
 		widest = max(widest, (width + 63) / 64)
 		t.words[pc + 1] = min(t.words[pc] + (width + 63) / 64, most_cells)
@@ -247,7 +275,7 @@ counting_init :: proc(re: ^Regex, text: int, scratch: ^Scratch) -> (t: Threads, 
 	if rows_bytes + sets_words * size_of(u64) > COUNTED_BYTES {
 		return {}, false
 	}
-	resize(&scratch.held.seen, int(sets_words))
+	non_zero_resize(&scratch.held.seen, int(sets_words))
 	if scratch.held.gate.failed {
 		return {}, false
 	}
@@ -262,23 +290,30 @@ counting_init :: proc(re: ^Regex, text: int, scratch: ^Scratch) -> (t: Threads, 
 	return t, true
 }
 
-// Follows the threads at `pos` through the instructions that read nothing, true once one reaches Match.
-@(private = "file")
-close_threads :: proc(t: ^Threads, m: ^Matcher, pos: int) -> bool {
+// Follows the threads at `pos` through the instructions that read nothing.
+// Returns `matched` once one reaches Match, or `over` if `t.work` passes `limit`.
+@(private = "file", require_results)
+close_threads :: proc(t: ^Threads, m: ^Matcher, pos, limit: int) -> (matched, over: bool) {
 	re := t.re
 	for t.stacked > 0 {
+		if t.work > limit {
+			return false, true
+		}
 		t.stacked -= 1
 		pc := t.stack[t.stacked]
 		t.queued[pc >> 6] &~= 1 << (u64(pc) & 63)
 		ins := re.insts[pc]
 		if ins.op == .Match {
-			return true
+			return true, false
 		}
 		delta := t.delta[t.words[pc]:t.words[pc + 1]]
 		bits := t.tmp[:len(delta)]
 		copy(bits, delta)
 		slice.zero(delta)
 		t.work += len(bits)
+		if t.work > limit {
+			return false, true
+		}
 		for w, i in bits {
 			for x := w; x != 0; x &= x - 1 {
 				o, count := thread(t, t.cur, pc, i * 64 + int(intrinsics.count_trailing_zeros(x)))
@@ -286,7 +321,7 @@ close_threads :: proc(t: ^Threads, m: ^Matcher, pos: int) -> bool {
 			}
 		}
 	}
-	return false
+	return false, false
 }
 
 // Moves the thread at `pc` of counts `o` of the repeats around the innermost one and `count` of that one on through an
@@ -317,20 +352,20 @@ follow :: proc(t: ^Threads, m: ^Matcher, pc: int, ins: Inst, pos, o, count: int)
 		}
 	case .Count, .Count_Lazy:
 		r := c.repeats[c.of[pc]]
-		if count < r.most {
+		if count < int(r.most) {
 			add(t, pc + 2, o, count)
 		}
-		if count >= r.least {
-			leave(t, int(ins.b), r.outer, o)
+		if count >= int(r.least) {
+			leave(t, int(ins.b), int(r.outer), o)
 		}
 	case .Count_Next:
 		if count + 1 < t.radix[c.of[pc]] {
 			add(t, int(ins.b), o, count + 1)
 		}
 	case .Str, .Char_Fold, .Any, .Any_All, .Class:
-		if is_repeated(t.re.insts, pc) {
-			if r := c.repeats[c.of[pc]]; count >= r.least {
-				leave(t, pc + 1, r.outer, o)
+		if k := c.of[pc]; k >= 0 && c.repeats[k].rep {
+			if r := c.repeats[k]; count >= int(r.least) {
+				leave(t, pc + 1, int(r.outer), o)
 			}
 		}
 	}
@@ -347,9 +382,11 @@ leave :: #force_inline proc(t: ^Threads, pc, outer, o: int) {
 }
 
 // The threads at `pos` that read a character send what they become to the place after it.
-@(private = "file")
-read_threads :: proc(t: ^Threads, s: string, pos: int) {
+// Returns true if `t.work` passes `limit`.
+@(private = "file", require_results)
+read_threads :: proc(t: ^Threads, s: string, pos, limit: int) -> bool {
 	re := t.re
+	c := re.counting
 	for pc in t.live[:t.lived] {
 		ins := re.insts[pc]
 		#partial switch ins.op {
@@ -363,32 +400,31 @@ read_threads :: proc(t: ^Threads, s: string, pos: int) {
 		}
 		bits := t.cur.bits[t.words[pc]:t.words[pc + 1]]
 		t.work += len(bits)
-		repeated := is_repeated(re.insts, pc)
+		if t.work > limit {
+			return true
+		}
+		k := c.of[pc]
+		repeated := k >= 0 && c.repeats[k].rep
 		to := pc if repeated else pc + 1
 		for w, i in bits {
 			for x := w; x != 0; x &= x - 1 {
 				o, count := thread(t, t.cur, pc, i * 64 + int(intrinsics.count_trailing_zeros(x)))
 				if !repeated {
 					arrive(t, next, to, o, count)
-				} else if count + 1 < t.radix[re.counting.of[pc]] {
+				} else if count + 1 < t.radix[k] {
 					arrive(t, next, to, o, count + 1) // a repeated character counts one more
-				} else if re.insts[pc - 1].b < 0 {
+				} else if c.repeats[k].most < 0 {
 					arrive(t, next, to, o, count) // `{n,}` holds its count at n
 				}
 			}
 		}
 	}
-}
-
-// Whether the reading instruction at `pc` is a Rep's character.
-@(private = "file")
-is_repeated :: #force_inline proc(insts: []Inst, pc: int) -> bool {
-	return pc > 0 && (insts[pc - 1].op == .Rep || insts[pc - 1].op == .Rep_Lazy)
+	return false
 }
 
 // The thread of bit `bit` of `pc`'s set in `sets`: its counts `o` of the repeats around the innermost one, and `count`
 // of that one.
-@(private = "file")
+@(private = "file", require_results)
 thread :: #force_inline proc(t: ^Threads, sets: Sets, pc, bit: int) -> (o, count: int) {
 	k := t.re.counting.of[pc]
 	if k < 0 {
@@ -404,26 +440,26 @@ thread :: #force_inline proc(t: ^Threads, sets: Sets, pc, bit: int) -> (o, count
 
 // Puts the thread of counts `o` and `count` at `pc` in `sets`. Returns its bit, or -1 when `sets` already had it or
 // one with a smaller count from the least on.
-@(private = "file")
+@(private = "file", require_results)
 put :: #force_inline proc(t: ^Threads, sets: Sets, pc, o, count: int) -> int {
-	bit := 0
-	if k := t.re.counting.of[pc]; k >= 0 {
-		slots := t.slots[k]
+	k := t.re.counting.of[pc]
+	bit, slots := 0, 0
+	if k >= 0 {
+		slots = t.slots[k]
 		bit = o * slots + min(count, slots - 1)
-		if count >= slots - 1 {
-			least := &sets.least[t.blocks[pc] + o]
-			had := has_bit(sets.bits, t.words[pc] * 64 + bit)
-			if had && count >= least^ {
-				return -1
-			}
-			least^ = count
-			if had {
-				return bit
-			}
-		}
 	}
 	at := t.words[pc] * 64 + bit
-	if has_bit(sets.bits, at) {
+	had := has_bit(sets.bits, at)
+	if k >= 0 && count >= slots - 1 {
+		least := &sets.least[t.blocks[pc] + o]
+		if had && count >= least^ {
+			return -1
+		}
+		least^ = count
+		if had {
+			return bit
+		}
+	} else if had {
 		return -1
 	}
 	add_bit(sets.bits, at)
@@ -455,7 +491,7 @@ add :: proc(t: ^Threads, pc, o, count: int) {
 arrive :: proc(t: ^Threads, at, pc, o, count: int) {
 	n := len(t.live)
 	slot := at % (len(t.arrived))
-	put(t, ring_slot(t, slot), pc, o, count)
+	_ = put(t, ring_slot(t, slot), pc, o, count)
 	touched := t.touched[slot * ((n + 63) / 64):]
 	if !has_bit(touched, pc) {
 		add_bit(touched, pc)
@@ -466,7 +502,7 @@ arrive :: proc(t: ^Threads, at, pc, o, count: int) {
 }
 
 // The sets arriving at the ring's `slot`.
-@(private = "file")
+@(private = "file", require_results)
 ring_slot :: #force_inline proc(t: ^Threads, slot: int) -> Sets {
 	words, blocks := t.words[len(t.live)], t.blocks[len(t.live)]
 	return {t.ring.bits[slot * words:][:words], t.ring.least[slot * blocks:][:blocks]}
@@ -480,8 +516,8 @@ Starts :: struct {
 }
 
 // The next start of `st`, as `try_starts` takes them, past the text's end for none.
-@(private = "file")
-next_start :: proc(st: ^Starts, re: ^Regex, s: string) -> int {
+@(private = "file", require_results)
+next_start :: proc(st: ^Starts, re: ^Regex, s: string, budget: ^Step_Budget = nil) -> int {
 	for st.at <= st.last {
 		if st.at > st.end {
 			if !st.windowed {
@@ -492,7 +528,7 @@ next_start :: proc(st: ^Starts, re: ^Regex, s: string) -> int {
 			}
 			st.end = min(st.high, st.last)
 		}
-		at := skip_head(re.head, s, st.at)
+		at := skip_head(re.head, s, st.at, budget)
 		if at < 0 {
 			return len(s) + 1
 		}

@@ -6,8 +6,18 @@ package regex
 import "core:slice"
 import "core:unicode/utf8"
 
+// Emits `root`, its trailing `.Match`, and any unemitted called subroutines into `c`.
+emit_program :: proc(c: ^Compiler, root: ^Node, has_calls: bool) {
+	emit(c, root)
+	add(c, .Match)
+	if has_calls && c.err == "" && gate_ok() {
+		emit_subroutines(c)
+	}
+}
+
 // Emits each called group that no call has emitted in place (as a group under `{0}` is) after the program, then sets
 // each call's address.
+@(private = "file")
 emit_subroutines :: proc(c: ^Compiler) {
 	// By index, because emitting a group grows c.insts and the loop must reach the calls that group emits.
 	for i := 0; i < len(c.insts); i += 1 {
@@ -27,33 +37,56 @@ emit_subroutines :: proc(c: ^Compiler) {
 	}
 }
 
+@(private = "file")
+emit_push :: proc(c: ^Compiler, arr: ^[dynamic]$E, v: E) -> bool {
+	if !gate_append(arr, v) {
+		c.err = MEMORY_ERROR
+		return false
+	}
+	return true
+}
+
+@(private = "file")
 add :: proc(c: ^Compiler, op: Op, a: int = 0, b: int = 0) -> int {
-	if len(c.insts) * size_of(Inst) >= MAX_BYTES || gate_failed(context.allocator) {
+	if c.err != "" {
+		return len(c.insts)
+	}
+	if len(c.insts) * size_of(Inst) >= MAX_BYTES || !gate_ok() {
 		c.err = MEMORY_ERROR
 		return len(c.insts)
 	}
-	append(&c.insts, Inst{op, i32(a), i32(b)})
-	if c.ecma {
-		append(&c.loop_of, i32(c.loop))
-		append(&c.counter_of, i32(c.counter))
+	before := len(c.insts)
+	if !emit_push(c, &c.insts, Inst{op, i32(a), i32(b)}) {
+		return before
 	}
-	return len(c.insts) - 1
+	if c.ecma && (!emit_push(c, &c.loop_of, i32(c.loop)) || !emit_push(c, &c.counter_of, i32(c.counter))) {
+		resize(&c.insts, before)
+		resize(&c.loop_of, min(len(c.loop_of), before))
+		resize(&c.counter_of, min(len(c.counter_of), before))
+		return before
+	}
+	return before
 }
 
 @(private = "file")
 emit_str :: proc(c: ^Compiler, run: []^Node) {
 	at := len(c.bytes)
-	if at >= MAX_BYTES {
-		c.err = MEMORY_ERROR
-		return
-	}
 	for n in run {
 		buf: [4]byte
-		append(&c.bytes, literal_text(n, &buf))
+		text := literal_text(n, &buf)
+		if len(text) > MAX_BYTES - len(c.bytes) {
+			c.err = MEMORY_ERROR
+			return
+		}
+		if _, err := append(&c.bytes, text); err != nil || !gate_ok() {
+			c.err = MEMORY_ERROR
+			return
+		}
 	}
 	add(c, .Str, at, len(c.bytes) - at)
 }
 
+@(private = "file")
 emit :: proc(c: ^Compiler, n: ^Node) {
 	if c.err != "" {
 		return
@@ -80,13 +113,15 @@ emit :: proc(c: ^Compiler, n: ^Node) {
 		add(c, .Any_All if n.dotall else .Any)
 	case .Class:
 		cls := n.class
-		if k := cls.slot - 1; 0 <= k && k < len(c.classes) && c.classes[k] == cls { // a repeat's copies share the class
+		if k := int(cls.slot) - 1; 0 <= k && k < len(c.classes) && c.classes[k] == cls { // a repeat's copies share the class
 			add(c, .Class, k)
 			return
 		}
 		cls.ascii = ascii_bits(cls)
-		cls.slot = len(c.classes) + 1
-		append(&c.classes, cls)
+		if !emit_push(c, &c.classes, cls) {
+			return
+		}
+		cls.slot = i32(len(c.classes))
 		add(c, .Class, len(c.classes) - 1)
 	case .Cat:
 		if c.leftwards {
@@ -152,17 +187,43 @@ emit :: proc(c: ^Compiler, n: ^Node) {
 	case .Look:
 		emit_look(c, n)
 	case .Backref:
-		append(&c.refs, n.refs[:])
+		if !emit_push(c, &c.refs, n.refs[:]) {
+			return
+		}
 		add(c, .Backref, len(c.refs) - 1, int(n.fold || c.leftwards))
 	case .Keep:
 		add(c, .Save, 0)
 	case .Cond:
-		test := add(c, .Cond, n.group)
+		if len(n.kids) == 3 {
+			// Expression conditional `(?(cond)yes|no)`: evaluate `cond` once inside an atomic frame.
+			look := add(c, .Look, int(Look_Kind.Atomic))
+			split := add(c, .Split)
+			emit(c, n.kids[0])
+			add(c, .Look_End)
+			emit(c, n.kids[1])
+			jump := add(c, .Jmp)
+			no_at := len(c.insts)
+			add(c, .Look_End)
+			patch(c, look, int(Look_Kind.Atomic), no_at)
+			patch(c, split, split + 1, no_at)
+			emit(c, n.kids[2])
+			patch(c, jump, len(c.insts))
+			break
+		}
+		if !emit_push(c, &c.refs, n.refs[:]) {
+			return
+		}
+		ref_idx := len(c.refs) - 1
+		test := add(c, .Cond, ref_idx)
 		emit(c, n.kids[0])
-		jump := add(c, .Jmp)
-		patch(c, test, n.group, len(c.insts))
-		emit(c, n.kids[1])
-		patch(c, jump, len(c.insts))
+		if len(n.kids) == 2 {
+			jump := add(c, .Jmp)
+			patch(c, test, ref_idx, len(c.insts))
+			emit(c, n.kids[1])
+			patch(c, jump, len(c.insts))
+		} else {
+			patch(c, test, ref_idx, -1)
+		}
 	case .Linebreak:
 		add(c, .Linebreak)
 	case .Grapheme:
@@ -176,8 +237,6 @@ emit :: proc(c: ^Compiler, n: ^Node) {
 @(private = "file")
 emit_group :: proc(c: ^Compiler, n: ^Node) {
 	g := n.group
-	append(&c.open, g)
-	defer pop(&c.open)
 	switch {
 	case g == 0:
 		emit(c, n.kids[0])
@@ -236,7 +295,7 @@ emit_absent :: proc(c: ^Compiler, n: ^Node) {
 
 @(private = "file")
 patch :: proc(c: ^Compiler, at: int, a: int, b: int = 0) {
-	if at < len(c.insts) {
+	if 0 <= at && at < len(c.insts) {
 		c.insts[at].a, c.insts[at].b = i32(a), i32(b)
 	}
 }
@@ -247,17 +306,14 @@ emit_repeat :: proc(c: ^Compiler, n: ^Node) {
 	if n.max == 0 {
 		return
 	}
-	if n.possessive {
-		look := add(c, .Look, int(Look_Kind.Atomic))
-		n.possessive = false
-		emit_repeat(c, n)
-		n.possessive = true
+	look := add(c, .Look, int(Look_Kind.Atomic)) if n.possessive else -1
+	defer if look >= 0 {
 		patch(c, look, int(Look_Kind.Atomic), add(c, .Look_End))
-		return
 	}
 	c.counted ||= n.min > 1 || n.max > 1
-	// Under ECMA no Rep is used in a look-ahead's body, because the visited set's log does not follow its alternatives
-	// (match.odin).
+	// Under ECMA no Rep is used inside a look-around: for look-aheads the visited set's log does not follow its
+	// alternatives (match.odin), and for look-behinds (`c.leftwards`) `emit(c, x)` emits three instructions rather than
+	// the single instruction Rep expects at pc+1.
 	single := x.kind == .Char || x.kind == .Any || x.kind == .Class
 	if single && (n.max != n.min || c.ecma) && !(c.ecma && c.looking > 0) {
 		add(c, .Rep if n.greedy else .Rep_Lazy, n.min, n.max)
@@ -265,7 +321,8 @@ emit_repeat :: proc(c: ^Compiler, n: ^Node) {
 		return
 	}
 	if n.max >= 0 {
-		emit_counted(c, n)
+		mark := new_slot(c) if (n.max > n.min if c.ecma else n.max > 1) && can_be_empty(x) else -1
+		emit_counted(c, n, n.min, n.max, n.greedy, mark)
 		return
 	}
 	// A body that can match empty ends the loop after an iteration that does match empty, as Oniguruma's empty check
@@ -274,22 +331,10 @@ emit_repeat :: proc(c: ^Compiler, n: ^Node) {
 	// With a minimum of 1 and a body that cannot match empty, the first iteration is entered by a jump into the loop
 	// past its Split, as Oniguruma's OP_JUMP does. A copy of the body would double nested repeats at every level.
 	enter := add(c, .Jmp) if n.min == 1 && !empty else -1
-	if enter < 0 && n.min > 1 && c.ecma && slice.contains(c.looped[:], n) {
-		emit_counter_loop(c, x, n.min, n.min, true, -1)
-	} else {
-		for i in 0 ..< (n.min if enter < 0 else 0) {
-			at := emitted(c)
-			emit_body(c, x, -1)
-			if c.err != "" {
-				return
-			}
-			if i == 0 && len(c.insts) == at.insts {
-				break
-			}
-			if i == 0 && n.min > 1 && c.ecma && i64(len(c.insts) - at.insts) * i64(n.min) > ECMA_WRITTEN_OUT {
-				spill_to_counter_loop(c, at, n, n.min, n.min, true, -1)
-				break
-			}
+	if enter < 0 && n.min > 0 {
+		emit_counted(c, n, n.min, n.min, true, -1)
+		if c.err != "" {
+			return
 		}
 	}
 	loop := add(c, .Split)
@@ -318,54 +363,51 @@ emit_repeat :: proc(c: ^Compiler, n: ^Node) {
 	}
 }
 
-// Emits a repeat with a maximum count. In Oniguruma's counted repeat, once an iteration of a body that can match empty
-// does match empty, the loop ends even short of the least count: `(|a){2}b` matches "ab" with the group empty after the
-// a. In ECMA's, an iteration short of the least count may match empty, and one past it fails when it does, `(a?)?`
-// included.
+// Emits a repeat from `least` to `most` times. In Oniguruma's counted repeat, once an iteration of a body that can
+// match empty does match empty, the loop ends even short of `least`: `(|a){2}b` matches "ab" with the group empty after
+// the a. In ECMA's, an iteration short of `least` may match empty, and one past it fails when it does, `(a?)?` included.
 @(private = "file")
-emit_counted :: proc(c: ^Compiler, n: ^Node) {
+emit_counted :: proc(c: ^Compiler, n: ^Node, least, most: int, greedy: bool, mark: int) {
 	x := n.kids[0]
-	mark := new_slot(c) if (n.max > n.min if c.ecma else n.max > 1) && can_be_empty(x) else -1
-	if c.ecma && n.max > 1 && slice.contains(c.looped[:], n) {
-		emit_counter_loop(c, x, n.min, n.max, n.greedy, mark)
+	if c.ecma && most > 1 && slice.contains(c.looped[:], n) {
+		emit_counter_loop(c, x, least, most, greedy, mark)
 		return
 	}
 	splits, checks := -1, -1
-	start := len(c.insts)
 	at := emitted(c)
-	for i in 0 ..< n.max {
+	for i in 0 ..< most {
 		// Under ECMA a repeat written out past ECMA_WRITTEN_OUT runs as a counter loop instead, whose single body
 		// applies the empty-iteration rule by its count.
-		if i == 1 && c.ecma && i64(len(c.insts) - start) * i64(n.max) > ECMA_WRITTEN_OUT {
-			spill_to_counter_loop(c, at, n, n.min, n.max, n.greedy, mark)
+		if i == 1 && c.ecma && i64(len(c.insts) - at.insts) * i64(most) > ECMA_WRITTEN_OUT {
+			spill_to_counter_loop(c, at, n, least, most, greedy, mark)
 			return
 		}
 		// Calls enter groups again and reuse the slots, so this counter loop is used only in a pattern without calls.
-		if i == 1 && c.addr == nil && !c.ecma && i64(len(c.insts) - start) * i64(n.max) > COUNTED_WRITTEN_OUT {
-			emit_counter_loop(c, x, max(n.min - 1, 0), n.max - 1, n.greedy, mark)
+		if i == 1 && c.addr == nil && !c.ecma && i64(len(c.insts) - at.insts) * i64(most) > COUNTED_WRITTEN_OUT {
+			emit_counter_loop(c, x, max(least - 1, 0), most - 1, greedy, mark)
 			break
 		}
-		if i >= n.min {
+		if i >= least {
 			splits = add(c, .Split, splits)
 		}
-		if k := emit_body(c, x, -1 if c.ecma && i < n.min else mark); k >= 0 && k < len(c.insts) {
+		if k := emit_body(c, x, -1 if c.ecma && i < least else mark); k >= 0 && k < len(c.insts) {
 			c.insts[k].b = i32(checks)
 			checks = k
 		}
 		if c.err != "" {
 			return
 		}
-		if i == 0 && len(c.insts) == start {
+		if i == 0 && len(c.insts) == at.insts {
 			break
 		}
 	}
-	if c.err != "" || gate_failed(context.allocator) {
+	if c.err != "" || !gate_ok() {
 		return
 	}
 	exit := len(c.insts)
 	for s := splits; s >= 0 && s < len(c.insts); {
 		next := int(c.insts[s].a)
-		patch(c, s, s + 1 if n.greedy else exit, exit if n.greedy else s + 1)
+		patch(c, s, s + 1 if greedy else exit, exit if greedy else s + 1)
 		s = next
 	}
 	for k := checks; k >= 0 && k < len(c.insts); {
@@ -392,7 +434,9 @@ emit_body :: proc(c: ^Compiler, x: ^Node, mark: int) -> int {
 	add(c, .Save, mark)
 	outer := c.loop
 	if c.ecma {
-		append(&c.loops, [2]i32{i32(mark), i32(outer)})
+		if !emit_push(c, &c.loops, [2]i32{i32(mark), i32(outer)}) {
+			return -1
+		}
 		c.loop = len(c.loops) - 1
 	}
 	emit(c, x)
@@ -418,19 +462,19 @@ COUNTED_WRITTEN_OUT :: 1024
 @(private = "file")
 ECMA_WRITTEN_OUT :: 1 << 13
 
-// The length of each of the compiler's lists at one point, for `spill_to_counter_loop`.
+// The length of each of the compiler's lists and slot count at one point, for `spill_to_counter_loop`.
 @(private = "file")
 Emitted :: struct {
-	insts, bytes, classes, refs, loops, counters: int,
+	insts, bytes, classes, refs, loops, counters, slots: int,
 }
 
 @(private = "file")
 emitted :: proc(c: ^Compiler) -> Emitted {
-	return {len(c.insts), len(c.bytes), len(c.classes), len(c.refs), len(c.loops), len(c.counters)}
+	return {len(c.insts), len(c.bytes), len(c.classes), len(c.refs), len(c.loops), len(c.counters), c.slots}
 }
 
-// Drops what was emitted since `at` (its slots stay allocated and unread) and emits the repeat `n` as a counter loop,
-// which `c.looped` records.
+// Drops what was emitted since `at` (including slots allocated in the rolled-back body) and emits the repeat `n` as a
+// counter loop, which `c.looped` records.
 @(private = "file")
 spill_to_counter_loop :: proc(c: ^Compiler, at: Emitted, n: ^Node, least, most: int, greedy: bool, mark: int) {
 	resize(&c.insts, at.insts)
@@ -441,7 +485,10 @@ spill_to_counter_loop :: proc(c: ^Compiler, at: Emitted, n: ^Node, least, most: 
 	resize(&c.refs, at.refs)
 	resize(&c.loops, at.loops)
 	resize(&c.counters, at.counters)
-	append(&c.looped, n)
+	c.slots = at.slots
+	if !emit_push(c, &c.looped, n) {
+		return
+	}
 	emit_counter_loop(c, n.kids[0], least, most, greedy, mark)
 }
 
@@ -454,7 +501,9 @@ emit_counter_loop :: proc(c: ^Compiler, x: ^Node, least, most: int, greedy: bool
 	add(c, .Count_Reset, slot)
 	outer := c.counter
 	if c.ecma {
-		append(&c.counters, Counter{slot, least, most, outer})
+		if !emit_push(c, &c.counters, Counter{slot = i32(slot), least = i32(least), most = i32(most), outer = i32(outer)}) {
+			return
+		}
 		c.counter = len(c.counters) - 1
 	}
 	loop := add(c, .Count if greedy else .Count_Lazy, slot)
@@ -479,15 +528,17 @@ emit_look :: proc(c: ^Compiler, n: ^Node) {
 	back := 0
 	behind := n.look == .Behind || n.look == .Not_Behind
 	if behind && !c.ecma {
-		ok: bool
-		body, c.err = tune_behind(body, n.look == .Not_Behind)
-		if c.err != "" {
-			return
+		if !c.in_behind {
+			body, c.err = tune_behind(c, body, n.look == .Not_Behind)
+			if c.err != "" {
+				return
+			}
+			_, hi := group_range(body)
+			c.tuned = max(c.tuned, hi) // tune_look_behind tunes its body before it measures it
 		}
-		_, hi := group_range(body)
-		c.tuned = max(c.tuned, hi) // tune_look_behind tunes its body before it measures it
+		ok: bool
 		back, ok = fixed_length(c, body)
-		if gate_failed(context.allocator) {
+		if !gate_ok() {
 			c.err = MEMORY_ERROR
 			return
 		}
@@ -507,12 +558,13 @@ emit_look :: proc(c: ^Compiler, n: ^Node) {
 			add(c, .Unset, 2 * lo, 2 * hi + 2)
 		}
 	}
-	leftwards := c.leftwards
+	leftwards, in_behind := c.leftwards, c.in_behind
 	c.leftwards = c.ecma && behind
+	c.in_behind ||= behind && !c.ecma
 	c.looking += 1
 	emit(c, body)
 	c.looking -= 1
-	c.leftwards = leftwards
+	c.leftwards, c.in_behind = leftwards, in_behind
 	end := add(c, .Look_End)
 	patch(c, look, int(n.look), end)
 }

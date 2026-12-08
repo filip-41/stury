@@ -8,15 +8,17 @@ import "base:intrinsics"
 import "core:slice"
 import "core:unicode/utf8"
 
-// Limits shared with the automaton builder. A program past any of them gets no automaton and the visited set answers.
+// Build caps. A program past any of them gets no automaton and falls back to the other search tiers.
 DFA_MAX_ITEMS :: 2048
 @(private = "file")
 DFA_MAX_SYMBOLS :: 255
 @(private = "file")
 DFA_MAX_WORK :: 1 << 18 // instructions visited, set entries moved, ranges and cuts swept
+@(private = "file", rodata)
+NON_ASCII_RUN := [1][2]rune{{0x80, utf8.MAX_RUNE}}
 
-// The characters a character test of the program accepts: ASCII characters as bits, non-ASCII ones as sorted runs that
-// neither overlap nor touch.
+// The characters a character test of the program accepts: ASCII characters as bits, non-ASCII ones as sorted runs
+// with `0x80 <= g[0] <= g[1] <= utf8.MAX_RUNE` that neither overlap nor touch.
 @(private = "file")
 Atom :: struct {
 	ascii: [2]u64,
@@ -30,11 +32,11 @@ Atoms :: struct {
 	atom_ids: map[string]i32, // each atom by the test it was made from
 	key:      [dynamic]u8,
 	work:     int,
-	gates:    [2]^Gate, // the allocators of the automaton and of the build
+	gate:     ^Gate, // the build's scratch allocator
 }
 
-// What the automaton reads: the class of each symbol (`classes`) and of the text's end (`final`), which reads the
-// symbol of a newline (`newline_sym`) as the column past the symbols, and the symbols each atom takes.
+// What the automaton reads: the class of each symbol (`classes`) and of a trailing newline (`final`), which reads
+// `newline_sym` at column `syms` (column `syms + 1` is `EDGE`, the text's end), and the symbols each atom takes.
 Alphabet :: struct {
 	classes:     []u8,
 	final:       u8,
@@ -46,8 +48,8 @@ Alphabet :: struct {
 	symbols:     []u8,
 }
 
-// The symbol and class that column `col` of a row reads: the columns 0 to `syms` - 1 are the symbols, `syms` the text's
-// end.
+// The symbol and class that column `col` of a row reads: columns `0..<syms` are the symbols, and `syms` is a
+// newline that ends the text (column `syms + 1` is the text's end).
 column :: #force_inline proc(a: ^Alphabet, col: int) -> (sym, class: int) {
 	if col < a.syms {
 		return col, int(a.classes[col])
@@ -55,10 +57,10 @@ column :: #force_inline proc(a: ^Alphabet, col: int) -> (sym, class: int) {
 	return a.newline_sym, int(a.final)
 }
 
-// Adds `steps` to the build's work, false once it passes DFA_MAX_WORK or an allocation of either gate has failed.
+// Adds `steps` to the build's work, false once it passes DFA_MAX_WORK or a scratch allocation has failed.
 charge :: #force_inline proc(b: ^Atoms, steps: int) -> bool {
 	b.work += steps
-	return b.work <= DFA_MAX_WORK && !b.gates[0].failed && !b.gates[1].failed
+	return b.work <= DFA_MAX_WORK && !b.gate.failed
 }
 
 // Returns the atom of a one-character test, false for a test the automaton does not run.
@@ -78,7 +80,7 @@ inst_atom :: proc(b: ^Atoms, ins: Inst) -> (i32, bool) {
 		if at, seen := b.atom_ids[string(b.key[:])]; seen {
 			return at, true
 		}
-		a := Atom{ascii = {max(u64), max(u64)}, runs = slice.clone([][2]rune{{0x80, utf8.MAX_RUNE}})}
+		a := Atom{ascii = {max(u64), max(u64)}, runs = NON_ASCII_RUN[:]}
 		if ins.op == .Any {
 			a.ascii[0] &~= 1 << '\n'
 		}
@@ -100,7 +102,7 @@ rune_atom :: proc(b: ^Atoms, r: rune) -> (i32, bool) {
 	a: Atom
 	if r < 0x80 {
 		add_bit(a.ascii[:], int(r))
-	} else {
+	} else if r <= utf8.MAX_RUNE {
 		a.runs = slice.clone([][2]rune{{r, r}})
 	}
 	return add_atom(b, a)
@@ -121,7 +123,7 @@ fold_atom :: proc(b: ^Atoms, f: rune) -> (id: i32, ok: bool) {
 	for r := f; true; {
 		if r < 0x80 {
 			add_bit(a.ascii[:], int(r))
-		} else {
+		} else if r <= utf8.MAX_RUNE {
 			append(&runs, [2]rune{r, r})
 		}
 		if r = fold_next(r); r == f {
@@ -145,31 +147,35 @@ word_atom :: proc(b: ^Atoms, ascii_only: bool) -> (id: i32, ok: bool) {
 	if !ascii_only {
 		runs := make([dynamic][2]rune)
 		table_runs(b, &runs, TABLE_WORD, 0x80) or_return
-		a.runs = merge_runs(runs[:])
+		a.runs = runs[:]
 	}
 	append(&b.atoms, a)
-	return i32(len(b.atoms) - 1), true
+	return i32(len(b.atoms) - 1), charge(b, 0)
 }
 
-// Appends the runs of property table `t` at or above `floor`, charging the budget for its entries.
+// Appends the runs of property table `t` at or above `floor`, coalescing touching entries inline.
 @(private = "file")
 table_runs :: proc(b: ^Atoms, runs: ^[dynamic][2]rune, t: int, floor: rune) -> bool {
 	entries := PROPERTY_RANGES[PROPERTY_TABLES[t]:PROPERTY_TABLES[t + 1]]
-	if !charge(b, len(entries)) {
-		return false
-	}
+	charge(b, len(entries)) or_return
+	start := len(runs^)
 	for e in entries {
 		lo := rune(e >> RANGE_SPAN_BITS)
 		hi := lo + rune(e & (1 << RANGE_SPAN_BITS - 1))
-		if hi >= floor {
-			append(runs, [2]rune{max(lo, floor), hi})
+		if hi < floor {
+			continue
+		}
+		lo = max(lo, floor)
+		if len(runs^) > start && runs^[len(runs^) - 1][1] + 1 >= lo {
+			runs^[len(runs^) - 1][1] = max(runs^[len(runs^) - 1][1], hi)
+		} else {
+			append(runs, [2]rune{lo, hi})
 		}
 	}
 	return true
 }
 
-// Returns the atom of class `cls`. Classes with the same ranges, properties and folding share an atom. False for a
-// class that reads a table the automaton does not.
+// Returns the atom of class `cls`. Classes with the same ranges, properties and folding share an atom.
 @(private = "file")
 class_atom :: proc(b: ^Atoms, cls: ^Class) -> (id: i32, ok: bool) {
 	clear(&b.key)
@@ -181,15 +187,10 @@ class_atom :: proc(b: ^Atoms, cls: ^Class) -> (id: i32, ok: bool) {
 		append(&b.key, ..x[:])
 	}
 	for it in cls.props {
-		if int(it.table) == TABLE_GCB_EXTEND {
-			return 0, false
-		}
 		x := transmute([4]u8)(u32(it.table) << 1 | u32(it.neg))
 		append(&b.key, ..x[:])
 	}
-	if !charge(b, len(b.key)) {
-		return 0, false
-	}
+	charge(b, len(b.key)) or_return
 	if at, seen := b.atom_ids[string(b.key[:])]; seen {
 		return at, true
 	}
@@ -198,8 +199,8 @@ class_atom :: proc(b: ^Atoms, cls: ^Class) -> (id: i32, ok: bool) {
 	floor := rune(0) if cls.fold else 0x80
 	runs := make([dynamic][2]rune)
 	for g in cls.ranges {
-		if g[1] >= floor {
-			append(&runs, [2]rune{max(g[0], floor), g[1]})
+		if g[1] >= floor && g[0] <= utf8.MAX_RUNE {
+			append(&runs, [2]rune{max(g[0], floor), min(g[1], utf8.MAX_RUNE)})
 		}
 	}
 	for it in cls.props {
@@ -220,9 +221,7 @@ class_atom :: proc(b: ^Atoms, cls: ^Class) -> (id: i32, ok: bool) {
 			append(&runs, ..sub[:])
 		}
 	}
-	if !charge(b, len(runs)) {
-		return 0, false
-	}
+	charge(b, len(runs)) or_return
 	merged := merge_runs(runs[:])
 	if cls.fold {
 		merged = fold_runs(b, merged) or_return
@@ -240,7 +239,7 @@ class_atom :: proc(b: ^Atoms, cls: ^Class) -> (id: i32, ok: bool) {
 
 // Returns `runs`, sorted and merged, plus every character that folds alike with one in them.
 @(private = "file")
-fold_runs :: proc(b: ^Atoms, runs: [][2]rune) -> ([][2]rune, bool) {
+fold_runs :: proc(b: ^Atoms, runs: [][2]rune) -> (res: [][2]rune, ok: bool) {
 	out := make([dynamic][2]rune)
 	append(&out, ..runs)
 	for g in runs {
@@ -248,14 +247,12 @@ fold_runs :: proc(b: ^Atoms, runs: [][2]rune) -> ([][2]rune, bool) {
 		for k := lo; k < len(FOLDS) && rune(FOLDS[k] >> (2 * FOLD_BITS)) <= g[1]; k += 1 {
 			c := rune(FOLDS[k] >> (2 * FOLD_BITS))
 			for r := fold_next(c); r != c; r = fold_next(r) {
-				if !charge(b, 1) {
-					return nil, false
-				}
+				charge(b, 1) or_return
 				append(&out, [2]rune{r, r})
 			}
 		}
 	}
-	return merge_runs(out[:]), true
+	return merge_runs(out[:]), charge(b, 0)
 }
 
 // Stores atom `a` and maps the key being built to its id.
@@ -264,7 +261,7 @@ add_atom :: proc(b: ^Atoms, a: Atom) -> (i32, bool) {
 	at := i32(len(b.atoms))
 	append(&b.atoms, a)
 	b.atom_ids[string(slice.clone(b.key[:]))] = at
-	return at, true
+	return at, charge(b, 0)
 }
 
 // Builds the automaton's alphabet from the collected atoms plus the assertion classes (newline, word). False past the
@@ -282,14 +279,49 @@ build_alphabet :: proc(b: ^Atoms, lines, word_flag, ascii_word, semi_end: bool) 
 	classes := make([]u8, syms)
 	charge(b, 0) or_return
 	for &c, s in classes {
-		takes :: proc(atom_syms: [][4]u64, atom: i32, s: int) -> bool {
-			return atom >= 0 && has_bit(atom_syms[atom][:], s)
-		}
-		c = NEWLINE if takes(atom_syms, newline, s) else WORD if takes(atom_syms, word, s) else OTHER
+		is_nl := newline >= 0 && has_bit(atom_syms[newline][:], s)
+		is_word_sym := word >= 0 && has_bit(atom_syms[word][:], s)
+		c = NEWLINE if is_nl else WORD if is_word_sym else OTHER
 	}
 	newline_sym := int(ascii['\n'])
 	final := u8(FINAL) if lines || semi_end else classes[newline_sym]
 	return Alphabet{classes, final, syms, newline_sym, atom_syms, ascii, bounds, symbols}, true
+}
+
+@(private = "file")
+symbol64 :: proc(b: ^Atoms, ids: ^map[u64]u8, atom_syms: [][4]u64, mask: u64) -> (s: u8, ok: bool) {
+	charge(b, 1) or_return
+	if known, seen := ids[mask]; seen {
+		return known, true
+	}
+	if len(ids) >= DFA_MAX_SYMBOLS || !charge(b, len(atom_syms)) {
+		return 0, false
+	}
+	s = u8(len(ids))
+	ids[mask] = s
+	for x := mask; x != 0; x &= x - 1 {
+		add_bit(atom_syms[intrinsics.count_trailing_zeros(x)][:], int(s))
+	}
+	return s, true
+}
+
+@(private = "file")
+symbol :: proc(b: ^Atoms, ids: ^map[string]u8, atom_syms: [][4]u64, accepting: []u64) -> (s: u8, ok: bool) {
+	charge(b, len(accepting)) or_return
+	if known, seen := ids[string(slice.to_bytes(accepting))]; seen {
+		return known, true
+	}
+	if len(ids) >= DFA_MAX_SYMBOLS || !charge(b, len(atom_syms)) {
+		return 0, false
+	}
+	s = u8(len(ids))
+	ids[string(slice.to_bytes(slice.clone(accepting)))] = s
+	for a in 0 ..< len(atom_syms) {
+		if has_bit(accepting, a) {
+			add_bit(atom_syms[a][:], int(s))
+		}
+	}
+	return s, true
 }
 
 // Gives the characters that every atom accepts or rejects alike one symbol. Returns `ascii`, the ASCII characters'
@@ -299,9 +331,7 @@ build_alphabet :: proc(b: ^Atoms, lines, word_flag, ascii_word, semi_end: bool) 
 @(private = "file")
 alphabet :: proc(b: ^Atoms) -> (ascii: [128]u8, bounds: []rune, symbols: []u8, atom_syms: [][4]u64, syms: int, ok: bool) {
 	n := len(b.atoms)
-	if !charge(b, 128 * n) {
-		return
-	}
+	charge(b, 128 * n) or_return
 	// An edge holds the character where it falls above ATOM_BITS, and the atom it turns on or off in the low ATOM_BITS.
 	ATOM_BITS :: 11
 	#assert(DFA_MAX_ITEMS <= 1 << ATOM_BITS && utf8.MAX_RUNE < 1 << (32 - ATOM_BITS))
@@ -310,14 +340,16 @@ alphabet :: proc(b: ^Atoms) -> (ascii: [128]u8, bounds: []rune, symbols: []u8, a
 	}
 	atom_syms = make([][4]u64, n)
 	edges := make([dynamic]u32)
-	for a, i in b.atoms {
-		if !charge(b, len(a.runs)) {
-			return
-		}
+	for &a, i in b.atoms {
+		charge(b, len(a.runs)) or_return
 		for g in a.runs {
+			if g[0] > utf8.MAX_RUNE {
+				continue
+			}
+			hi := min(g[1], utf8.MAX_RUNE)
 			append(&edges, u32(g[0]) << ATOM_BITS | u32(i))
-			if g[1] < utf8.MAX_RUNE {
-				append(&edges, u32(g[1] + 1) << ATOM_BITS | u32(i))
+			if hi < utf8.MAX_RUNE {
+				append(&edges, u32(hi + 1) << ATOM_BITS | u32(i))
 			}
 		}
 	}
@@ -328,23 +360,6 @@ alphabet :: proc(b: ^Atoms) -> (ascii: [128]u8, bounds: []rune, symbols: []u8, a
 		// Fast path for <= 64 atoms: u64 bitmask keys avoid per-symbol slice clones and string hashing,
 		// and ctz-scattered ASCII masks avoid an O(128 * n) inner loop.
 		ids := make(map[u64]u8)
-		symbol64 :: proc(b: ^Atoms, ids: ^map[u64]u8, atom_syms: [][4]u64, mask: u64) -> (u8, bool) {
-			if !charge(b, 1) {
-				return 0, false
-			}
-			if s, seen := ids[mask]; seen {
-				return s, true
-			}
-			if len(ids) >= DFA_MAX_SYMBOLS || !charge(b, len(atom_syms)) {
-				return 0, false
-			}
-			s := u8(len(ids))
-			ids[mask] = s
-			for x := mask; x != 0; x &= x - 1 {
-				add_bit(atom_syms[intrinsics.count_trailing_zeros(x)][:], int(s))
-			}
-			return s, true
-		}
 		ascii_masks: [128]u64
 		for &a, i in b.atoms {
 			bit := u64(1) << uint(i)
@@ -357,15 +372,14 @@ alphabet :: proc(b: ^Atoms) -> (ascii: [128]u8, bounds: []rune, symbols: []u8, a
 		}
 		for r in 0 ..< 128 {
 			if r > 0 && ascii_masks[r] == ascii_masks[r - 1] {
-				if !charge(b, 1) { return }
+				charge(b, 1) or_return
 				ascii[r] = ascii[r - 1]
 			} else {
 				ascii[r] = symbol64(b, &ids, atom_syms, ascii_masks[r]) or_return
 			}
 		}
 		mask := u64(0)
-		at, k := rune(0x80), 0
-		for {
+		for at, k := rune(0x80), 0; ; at = rune(edges[k] >> ATOM_BITS) {
 			for k < len(edges) && rune(edges[k] >> ATOM_BITS) == at {
 				mask ~= u64(1) << uint(edges[k] & (1 << ATOM_BITS - 1))
 				k += 1
@@ -378,31 +392,12 @@ alphabet :: proc(b: ^Atoms) -> (ascii: [128]u8, bounds: []rune, symbols: []u8, a
 			if k == len(edges) {
 				break
 			}
-			at = rune(edges[k] >> ATOM_BITS)
 		}
 		return ascii, runs[:], run_syms[:], atom_syms, len(ids), true
 	}
 	ids := make(map[string]u8)
-	accepting := make([]u64, max((n + 63) / 64, 1))
-	symbol :: proc(b: ^Atoms, ids: ^map[string]u8, atom_syms: [][4]u64, accepting: []u64) -> (u8, bool) {
-		if !charge(b, len(accepting)) {
-			return 0, false
-		}
-		if s, seen := ids[string(slice.to_bytes(accepting))]; seen {
-			return s, true
-		}
-		if len(ids) >= DFA_MAX_SYMBOLS || !charge(b, len(atom_syms)) {
-			return 0, false
-		}
-		s := u8(len(ids))
-		ids[string(slice.to_bytes(slice.clone(accepting)))] = s
-		for a in 0 ..< len(atom_syms) {
-			if has_bit(accepting, a) {
-				add_bit(atom_syms[a][:], int(s))
-			}
-		}
-		return s, true
-	}
+	accepting := make([]u64, (n + 63) / 64)
+	charge(b, 0) or_return
 	for r in 0 ..< 128 {
 		slice.zero(accepting)
 		for &a, i in b.atoms {
@@ -413,8 +408,7 @@ alphabet :: proc(b: ^Atoms) -> (ascii: [128]u8, bounds: []rune, symbols: []u8, a
 		ascii[r] = symbol(b, &ids, atom_syms, accepting) or_return
 	}
 	slice.zero(accepting)
-	at, k := rune(0x80), 0
-	for {
+	for at, k := rune(0x80), 0; ; at = rune(edges[k] >> ATOM_BITS) {
 		for k < len(edges) && rune(edges[k] >> ATOM_BITS) == at {
 			i := edges[k] & (1 << ATOM_BITS - 1)
 			accepting[i >> 6] ~= 1 << (u64(i) & 63)
@@ -428,7 +422,6 @@ alphabet :: proc(b: ^Atoms) -> (ascii: [128]u8, bounds: []rune, symbols: []u8, a
 		if k == len(edges) {
 			break
 		}
-		at = rune(edges[k] >> ATOM_BITS)
 	}
 	return ascii, runs[:], run_syms[:], atom_syms, len(ids), true
 }

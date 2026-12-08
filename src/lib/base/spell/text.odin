@@ -82,9 +82,10 @@ lead_width :: #force_inline proc "contextless" (b: byte) -> int {
 	return 1
 }
 
-// Byte index of the start of the UTF-8 character containing byte `i` (clamped to `[0, len(s)]`).
+// Byte index of the start of the UTF-8 character containing byte `i` (clamped to `[0, len(s)]`, bounded to 3
+// continuation bytes back so invalid runs stay O(1)).
 @(require_results)
-char_start :: #force_inline proc "contextless" (s: string, i: int) -> int {
+char_start :: #force_no_inline proc "contextless" (s: string, i: int) -> int {
 	if i <= 0 {
 		return 0
 	}
@@ -92,7 +93,8 @@ char_start :: #force_inline proc "contextless" (s: string, i: int) -> int {
 		return len(s)
 	}
 	i := i
-	for i > 0 && is_continuation(s[i]) {
+	lo := max(0, i - 3)
+	for i > lo && is_continuation(s[i]) {
 		i -= 1
 	}
 	return i

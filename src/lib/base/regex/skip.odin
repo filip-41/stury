@@ -23,10 +23,15 @@ Step_Budget :: struct {
 }
 
 @(private = "file")
-charge_skip_bytes :: #force_inline proc "contextless" (b: ^Step_Budget, work_bytes: int) {
-	total := b.sub + work_bytes
-	b.spent += total / SKIP_BYTES_PER_STEP
-	b.sub = total % SKIP_BYTES_PER_STEP
+charge_skip_bytes :: #force_inline proc "contextless" (b: ^Step_Budget, work_bytes: u64) {
+	total := u64(b.sub) + work_bytes
+	steps := total / SKIP_BYTES_PER_STEP
+	b.sub = int(total % SKIP_BYTES_PER_STEP)
+	if steps > u64(max(int) - b.spent) {
+		b.spent = max(int)
+	} else {
+		b.spent += int(steps)
+	}
 	if b.spent > b.limit {
 		b.exceeded = true
 	}
@@ -47,17 +52,21 @@ End_Anchor :: enum u8 {
 }
 
 // The string or byte set the search skips by, and the anchors, as Oniguruma's regex_t keeps them.
+// Hot dispatch fields stay in the first 64-byte cache line; `lead` sits at offset 96 (16-byte aligned).
 Search_Opt :: struct {
-	lead:               kernel.Byte_Set, // `set` as the kernel scans for it, filled in when kind == .Map
-	set:                [4]u64,
-	exact:              string,
-	dist_min, dist_max: int, // least and greatest distance from the match start to the string or set, or INFINITE_LEN
-	threshold:          int, // the fewest bytes past the search's start a match needs
-	anc_min, anc_max:   int, // under `end`, a match's least and most bytes
 	kind:               Search_Kind,
 	anchored:           bool, // every match starts at \A
 	end:                End_Anchor,
+	exact:              string,
+	set:                [4]u64,
+	threshold:          int, // the fewest bytes past the search's start a match needs
+	dist_min, dist_max: int, // least and greatest distance from the match start to the string or set, or INFINITE_LEN
+	anc_min, anc_max:   int, // under `end`, a match's least and most bytes
+	lead:               kernel.Byte_Set, // `set` as the kernel scans for it, filled in when kind == .Map
 }
+#assert(size_of(int) != 8 || size_of(Search_Opt) == 144)
+#assert(size_of(int) != 8 || offset_of(Search_Opt, dist_min) == 64)
+#assert(size_of(int) != 8 || offset_of(Search_Opt, lead) == 96)
 
 // The bytes a head scan tests one at a time before it scans with the kernel: a candidate within a few bytes is common
 // and the scan's setup costs more than testing them.
@@ -72,13 +81,14 @@ SHORT :: 128
 // reaches, stepping `lead_width` from each byte, as Oniguruma's map search does. Over invalid UTF-8 that steps past
 // bytes that a scan for the set would stop at. So the scan stops at a byte of `h.lead`, which holds every byte from
 // 0x80 too: the bytes before it are ASCII, which the walk reaches one by one, and where it stops at a byte from 0x80
-// the walk takes over. `at` must be a place the walk reaches.
-next_head_byte :: #force_inline proc(h: ^Search_Opt, s: string, at: int) -> int {
+// the walk takes over. Caller guarantees `0 <= at` and `at` is a place the walk reaches.
+@(require_results)
+next_head_byte :: #force_inline proc "contextless" (h: ^Search_Opt, s: string, at: int) -> int {
 	from := at
 	if len(s) - at >= SHORT {
 		near := at + NEAR
 		for from < near {
-			c := s[from]
+			#no_bounds_check c := s[from] // 0 <= at <= from < near <= len(s)
 			if has_bit(h.set[:], int(c)) {
 				return from
 			}
@@ -94,17 +104,22 @@ next_head_byte :: #force_inline proc(h: ^Search_Opt, s: string, at: int) -> int 
 	return walk_head_byte(h, s, from)
 }
 
-@(private = "file")
-walk_head_byte :: #force_inline proc(h: ^Search_Opt, s: string, from: int) -> int {
+// Caller guarantees `0 <= from`.
+@(private = "file", require_results)
+walk_head_byte :: #force_inline proc "contextless" (h: ^Search_Opt, s: string, from: int) -> int {
 	at := from
-	for at < len(s) && !has_bit(h.set[:], int(s[at])) {
-		at += spell.lead_width(s[at])
+	for at < len(s) {
+		#no_bounds_check c := s[at] // 0 <= from <= at < len(s)
+		if has_bit(h.set[:], int(c)) {
+			return at
+		}
+		at += spell.lead_width(c)
 	}
-	return at if at < len(s) else -1
+	return -1
 }
 
-@(private = "file")
-scan_to_head_byte :: #force_no_inline proc(h: ^Search_Opt, s: string, from: int) -> int {
+@(private = "file", require_results)
+scan_to_head_byte :: #force_no_inline proc "contextless" (h: ^Search_Opt, s: string, from: int) -> int {
 	k := kernel.index_set(transmute([]u8)s[from:], h.lead)
 	if k < 0 {
 		return -1
@@ -119,6 +134,7 @@ scan_to_head_byte :: #force_no_inline proc(h: ^Search_Opt, s: string, from: int)
 // Returns the index of the first occurrence of `needle` in `haystack`, or -1.
 // For a 1-byte needle, tests the first `NEAR` bytes before invoking the 64-byte SIMD scan,
 // matching `next_head_byte` so dense single-byte prefixes avoid SIMD setup overhead.
+@(require_results)
 skip_exact :: #force_no_inline proc "contextless" (haystack, needle: string) -> int {
 	if len(needle) == 1 {
 		c := needle[0]
@@ -139,7 +155,8 @@ skip_exact :: #force_no_inline proc "contextless" (haystack, needle: string) -> 
 
 // Like `skip_exact`, but when `budget != nil` bounds scanned bytes and exact-prefix verification comparisons against
 // the caller's step limit (1 step per `SKIP_BYTES_PER_STEP` byte operations) and sets `budget.exceeded` on exhaustion.
-skip_exact_budget :: proc "contextless" (haystack, needle: string, budget: ^Step_Budget) -> int {
+@(cold, require_results)
+skip_exact_budget :: #force_no_inline proc "contextless" (haystack, needle: string, budget: ^Step_Budget) -> int {
 	if budget == nil {
 		return skip_exact(haystack, needle)
 	}
@@ -154,75 +171,58 @@ skip_exact_budget :: proc "contextless" (haystack, needle: string, budget: ^Step
 		budget.exceeded = true
 		return -1
 	}
-	rem_steps := budget.limit - budget.spent
-	max_work := SKIP_BYTES_PER_STEP - budget.sub
-	if rem_steps > 0 {
-		step_bytes := max(int) if rem_steps > max(int) / SKIP_BYTES_PER_STEP else rem_steps * SKIP_BYTES_PER_STEP
-		max_work = max(int) if step_bytes > max(int) - max_work else step_bytes + max_work
+	MAX_WORK :: max(u64) - SKIP_BYTES_PER_STEP
+	rem_steps := u64(budget.limit - budget.spent)
+	max_work := u64(SKIP_BYTES_PER_STEP - budget.sub)
+	if rem_steps > (MAX_WORK - max_work) / SKIP_BYTES_PER_STEP {
+		max_work = MAX_WORK
+	} else {
+		max_work += rem_steps * SKIP_BYTES_PER_STEP
 	}
 	if nlen == 1 {
-		scan_end := min(len(haystack), max_work)
+		scan_end := len(haystack) if max_work >= u64(len(haystack)) else int(max_work)
 		k := skip_exact(haystack[:scan_end], needle)
 		if k >= 0 {
-			charge_skip_bytes(budget, k + 1)
+			charge_skip_bytes(budget, u64(k + 1))
 			return -1 if budget.exceeded else k
 		}
-		charge_skip_bytes(budget, scan_end)
-		if scan_end < len(haystack) {
-			budget.exceeded = true
-		}
+		charge_skip_bytes(budget, u64(scan_end))
 		return -1
 	}
 	first := needle[0]
 	last_off := nlen - 1
 	last := needle[last_off]
 	limit := len(haystack) - last_off
-	work_bytes := 0
+	work_bytes := u64(0)
 	i := 0
 	for i < limit {
 		rem := max_work - work_bytes
-		if rem <= 0 {
-			charge_skip_bytes(budget, work_bytes)
-			budget.exceeded = true
-			return -1
-		}
-		scan_end := i + min(limit - i, rem)
-		rel := kernel.index_byte(transmute([]u8)haystack[i:scan_end], first)
+		scan_len := limit - i if rem >= u64(limit - i) else int(rem)
+		rel := kernel.index_byte(transmute([]u8)haystack[i:i + scan_len], first)
 		if rel < 0 {
-			work_bytes += scan_end - i
-			charge_skip_bytes(budget, work_bytes)
-			if scan_end < limit {
-				budget.exceeded = true
-			}
-			return -1
+			work_bytes += u64(scan_len)
+			break
 		}
 		pos := i + rel
-		work_bytes += rel + 1
+		work_bytes += u64(rel + 1)
 		if haystack[pos + last_off] == last {
 			rem_cmp := max_work - work_bytes
-			stop := min(last_off, 1 + max(rem_cmp, 0))
+			stop := last_off if rem_cmp >= u64(last_off) else 1 + int(rem_cmp)
 			k := 1
 			for k < stop && haystack[pos + k] == needle[k] {
 				k += 1
 			}
-			work_bytes += k
+			work_bytes += u64(k)
 			if k == last_off {
 				charge_skip_bytes(budget, work_bytes)
 				return -1 if budget.exceeded else pos
-			}
-			if work_bytes >= max_work {
-				charge_skip_bytes(budget, work_bytes)
-				budget.exceeded = true
-				return -1
 			}
 		} else {
 			work_bytes += 1
 		}
 		i = pos + 1
-		if work_bytes >= max_work && i < limit {
-			charge_skip_bytes(budget, work_bytes)
-			budget.exceeded = true
-			return -1
+		if work_bytes >= max_work {
+			break
 		}
 	}
 	charge_skip_bytes(budget, work_bytes)
@@ -230,7 +230,8 @@ skip_exact_budget :: proc "contextless" (haystack, needle: string, budget: ^Step
 }
 
 // The next byte at or after `at` where a match of head `h` can start, or -1 for none (or budget exhaustion).
-skip_head :: #force_inline proc(h: ^Search_Opt, s: string, at: int, budget: ^Step_Budget = nil) -> int {
+@(require_results)
+skip_head :: #force_inline proc "contextless" (h: ^Search_Opt, s: string, at: int, budget: ^Step_Budget = nil) -> int {
 	if h.kind == .Exact {
 		k := skip_exact(s[at:], h.exact) if budget == nil else skip_exact_budget(s[at:], h.exact, budget)
 		return at + k if k >= 0 else -1
@@ -242,7 +243,8 @@ skip_head :: #force_inline proc(h: ^Search_Opt, s: string, at: int, budget: ^Ste
 // optimizer finds may reach. `high` is the last start of the first window, or -1 when the windows are found one at a
 // time with `next_window`. Returns ok false when no start can match. Kept out of line so that the matcher inlined into
 // `search` keeps its registers.
-search_starts :: #force_no_inline proc(
+@(require_results)
+search_starts :: #force_no_inline proc "contextless" (
 	o: ^Search_Opt,
 	s: string,
 	start: int,
@@ -255,7 +257,7 @@ search_starts :: #force_no_inline proc(
 		if start != 0 {
 			return
 		}
-		last = min(1, len(s))
+		last = min(1, len(s)) // +1 past byte 0 matches Oniguruma's inclusive range (callout parity & `limit`)
 	} else if o.end != .None && len(s) > 0 {
 		if first, last = end_bounds(o, s, start); first > last {
 			return
@@ -279,7 +281,8 @@ search_starts :: #force_no_inline proc(
 // Oniguruma's forward_search: returns the next start at or past `at`, in a window of starts from low to high that a
 // string or map found at a bounded distance gives, and sets `high^` to that window's last start. Returns -1 when there
 // is none.
-next_window :: #force_no_inline proc(o: ^Search_Opt, s: string, at, limit: int, high: ^int) -> int {
+@(require_results)
+next_window :: #force_no_inline proc "contextless" (o: ^Search_Opt, s: string, at, limit: int, high: ^int) -> int {
 	p := at
 	if o.dist_min != 0 {
 		if len(s) - p <= o.dist_min {
@@ -322,8 +325,8 @@ next_window :: #force_no_inline proc(o: ^Search_Opt, s: string, at, limit: int, 
 // Returns the first and last start of a match that ends at the text's end, or before a newline that ends it, as
 // onig_search's end_buf bounds them. `first` is past `last` when there is none. When the text's final newline is also
 // its first byte, or lies before `start`, the starts stay unbounded, as onig_search then skips end_buf.
-@(private = "file")
-end_bounds :: proc(o: ^Search_Opt, s: string, start: int) -> (first, last: int) {
+@(private = "file", require_results)
+end_bounds :: proc "contextless" (o: ^Search_Opt, s: string, start: int) -> (first, last: int) {
 	first, last = start, len(s)
 	min_end, max_end := len(s), len(s)
 	if o.end == .Semi_End_Buf && s[len(s) - 1] == '\n' {
@@ -340,10 +343,7 @@ end_bounds :: proc(o: ^Search_Opt, s: string, start: int) -> (first, last: int) 
 		first = skip_continuations(s, first)
 	}
 	if max_end - (last - 1) < o.anc_min {
-		if max_end + 1 < o.anc_min {
-			return 1, 0
-		}
-		last = max_end - o.anc_min + 1
+		last = max_end - o.anc_min + 1 // +1 past last matching start matches Oniguruma's inclusive range
 	}
 	return
 }
@@ -394,7 +394,7 @@ first_bytes :: proc(n: ^Node, set: ^[4]u64) -> (empty: bool, ok: bool) {
 	case .Class:
 		set[0] |= n.class.ascii[0] // filled when the class was emitted
 		set[1] |= n.class.ascii[1]
-		if !ascii_only(n.class) || folds_out_of_ascii(n.class) {
+		if !ascii_only(n.class) {
 			set[2], set[3] = max(u64), max(u64)
 		}
 		return false, true
@@ -433,7 +433,9 @@ first_bytes :: proc(n: ^Node, set: ^[4]u64) -> (empty: bool, ok: bool) {
 			return first_bytes(n.kids[0], set)
 		}
 		if n.look == .Ahead {
-			if e, o := first_bytes(n.kids[0], set); o && !e {
+			tmp: [4]u64
+			if e, o := first_bytes(n.kids[0], &tmp); o && !e {
+				set^ |= tmp
 				return false, true // the match starts where the look-ahead's does
 			}
 		}
@@ -442,6 +444,10 @@ first_bytes :: proc(n: ^Node, set: ^[4]u64) -> (empty: bool, ok: bool) {
 	}
 	return false, false
 }
+
+// The most bytes of a literal prefix kept for exact-prefix prefiltering.
+@(private = "file")
+PREFIX_MAXLEN :: 256
 
 // Appends to `out` the literal every match of `n` starts with, capped at `PREFIX_MAXLEN` bytes total.
 // Returns whether `n` is wholly that literal (and fit within the cap).
@@ -477,27 +483,23 @@ literal_prefix :: proc(n: ^Node, out: ^[dynamic]byte) -> bool {
 		if n.min == 0 {
 			return false
 		}
-		one: [dynamic]byte
-		defer delete(one)
-		whole := literal_prefix(n.kids[0], &one)
-		if len(one) == 0 {
+		start := len(out)
+		whole := literal_prefix(n.kids[0], out)
+		unit := len(out) - start
+		if unit == 0 || !whole {
 			return false
 		}
 		rem := PREFIX_MAXLEN - len(out)
-		if !whole {
-			take := min(len(one), rem)
-			append(out, ..one[:take])
-			return false
+		extra := min(n.min - 1, rem / unit)
+		if extra > 0 {
+			if non_zero_resize(out, len(out) + extra * unit) != nil {
+				return false
+			}
+			for j in 0 ..< extra {
+				copy(out[start + (j + 1) * unit:], out[start:start + unit])
+			}
 		}
-		reps := min(n.min, rem / len(one))
-		for _ in 0 ..< reps {
-			append(out, ..one[:])
-		}
-		return reps == n.min && n.max == n.min
+		return extra + 1 == n.min && n.max == n.min
 	}
 	return false
 }
-
-// The most bytes of a literal prefix kept for exact-prefix prefiltering.
-@(private = "file")
-PREFIX_MAXLEN :: 256

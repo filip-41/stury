@@ -15,10 +15,10 @@ MATCH_ITEM :: -1
 
 @(private = "file")
 Item :: struct {
-	pc, k, atom: i32, // instruction, Rep count or Str char index, and atom id or MATCH_ITEM
+	pc, atom: i32, // instruction and atom id (or MATCH_ITEM)
 }
 
-// The at-most-two threads after a reading item reads its character (inline value type, avoiding per-item allocations).
+// The at-most-two threads after a reading item reads its character.
 After :: struct {
 	vals: [2]u32,
 	len:  u8,
@@ -49,9 +49,8 @@ Builder :: struct {
 	used:            [CLASSES]bool, // the classes a character after a place can have, the text's end among them
 	restart_dies:    bool, // a thread at the program's start reaches nothing past the text's start
 	looks:           [dynamic]Leading_Look, // the look-aheads the program begins with (`leading_looks`)
-	stamp:           u32,
+	stamp, walk:     u32,
 	in_set:          []u32, // the stamp of the set that last held each thread
-	walk:            u32,
 	pc_seen:         []u32, // the walk number of the closure that last reached each instruction
 	item_seen:       []u32, // the walk number of the closure that last took each item
 	todo:            [dynamic]int,
@@ -60,7 +59,8 @@ Builder :: struct {
 
 // Returns class `c` of the character before a place, reduced to the classes the program's assertions read. A class
 // none of them reads (including FINAL, which no assertion distinguishes before a place) becomes OTHER, and EDGE stays.
-seen_class :: proc(b: ^Builder, c: int) -> int {
+@(require_results)
+seen_class :: proc "contextless" (b: ^Builder, c: int) -> int {
 	if c == EDGE || c == NEWLINE && b.lines || c == WORD && (b.word || b.ascii_word) {
 		return c
 	}
@@ -72,6 +72,7 @@ seen_class :: proc(b: ^Builder, c: int) -> int {
 // runs. The program's own automaton skips them.
 leading_looks :: proc(b: ^Builder) -> bool {
 	insts := b.re.insts
+	charge(b, len(insts)) or_return
 	anchored := false
 	pc := 0
 	lead: for ; pc < len(insts); pc += 1 {
@@ -113,7 +114,6 @@ leading_looks :: proc(b: ^Builder) -> bool {
 enumerate_items :: proc(b: ^Builder) -> bool {
 	re := b.re
 	insts := re.insts
-	charge(b, len(insts)) or_return
 	b.base = make([]i32, len(insts))
 	slice.fill(b.base, -1)
 	charge(b, 0) or_return
@@ -125,8 +125,8 @@ enumerate_items :: proc(b: ^Builder) -> bool {
 		}
 		first := i32(len(b.items))
 		#partial switch ins.op {
-		case .Match:
-			add_items(b, pc, 1, MATCH_ITEM)
+		case .Match, .Look_End:
+			append(&b.items, Item{i32(pc), MATCH_ITEM})
 		case .Assert:
 			b.asserts = true
 			#partial switch Assert_Kind(ins.a) {
@@ -145,25 +145,28 @@ enumerate_items :: proc(b: ^Builder) -> bool {
 			continue
 		case .Str:
 			lit := re.bytes[ins.a:][:ins.b]
-			if len(lit) > DFA_MAX_ITEMS * utf8.UTF_MAX {
+			if len(lit) > (DFA_MAX_ITEMS - len(b.items)) * utf8.UTF_MAX {
 				return false
 			}
-			k := 0
 			for r in lit {
+				if len(b.items) >= DFA_MAX_ITEMS {
+					return false
+				}
 				atom := rune_atom(b, r) or_return
-				add_items(b, pc, 1, atom, k)
-				k += 1
+				append(&b.items, Item{i32(pc), atom})
 			}
 		case .Class, .Any, .Any_All, .Char_Fold:
 			atom := inst_atom(b, ins) or_return
-			add_items(b, pc, 1, atom)
+			append(&b.items, Item{i32(pc), atom})
 		case .Rep, .Rep_Lazy:
-			atom := inst_atom(b, insts[pc + 1]) or_return
 			count := max(int(ins.a), 1) if ins.b < 0 else int(ins.b)
-			if count > DFA_MAX_ITEMS {
+			if count > DFA_MAX_ITEMS - len(b.items) {
 				return false
 			}
-			add_items(b, pc, count, atom)
+			atom := inst_atom(b, insts[pc + 1]) or_return
+			for _ in 0 ..< count {
+				append(&b.items, Item{i32(pc), atom})
+			}
 			rep_body = true
 		case .Check:
 			b.empty_loops = true
@@ -171,8 +174,6 @@ enumerate_items :: proc(b: ^Builder) -> bool {
 		case .Save:
 			b.keeps ||= ins.a == 0
 			continue
-		case .Look_End:
-			add_items(b, pc, 1, MATCH_ITEM)
 		case .Split, .Split_Head, .Jmp, .Set, .Unset, .Look:
 			continue
 		case:
@@ -186,13 +187,6 @@ enumerate_items :: proc(b: ^Builder) -> bool {
 	return !(b.word && b.ascii_word)
 }
 
-@(private = "file")
-add_items :: proc(b: ^Builder, pc, count: int, atom: i32, k := 0) {
-	for j in 0 ..< count {
-		append(&b.items, Item{i32(pc), i32(k + j), atom})
-	}
-}
-
 add_item :: #force_inline proc(b: ^Builder, set: ^[dynamic]u32, it: u32) {
 	if b.in_set[it] != b.stamp {
 		b.in_set[it] = b.stamp
@@ -201,8 +195,8 @@ add_item :: #force_inline proc(b: ^Builder, set: ^[dynamic]u32, it: u32) {
 }
 
 // Whether assertion `kind` holds between a character of class `before` and one of class `after`.
-@(private = "file")
-holds :: proc(kind: Assert_Kind, before, after: int) -> bool {
+@(private = "file", require_results)
+holds :: proc "contextless" (kind: Assert_Kind, before, after: int) -> bool {
 	#partial switch kind {
 	case .Begin_Buf:
 		return before == EDGE
@@ -212,7 +206,7 @@ holds :: proc(kind: Assert_Kind, before, after: int) -> bool {
 		return after == EDGE || after == FINAL
 	case .Begin_Line:
 		// Oniguruma's `^` does not hold after a newline that ends the text.
-		return before == EDGE || before == NEWLINE
+		return before == EDGE || before == NEWLINE && after != EDGE
 	case .End_Line:
 		return after == EDGE || after == NEWLINE || after == FINAL
 	case .Word_Boundary, .Ascii_Boundary:
@@ -226,14 +220,15 @@ holds :: proc(kind: Assert_Kind, before, after: int) -> bool {
 // Returns the items, Match among them, that a thread at instruction `pc` reaches through instructions that read
 // nothing, between a character of class `before` and one of class `after`. Each visited instruction is charged. The
 // result is cached in `b.closures`.
-closure_of :: proc(b: ^Builder, pc, before, after: int) -> ([]u32, bool) {
+@(require_results)
+closure_of :: proc(b: ^Builder, pc, before, after: int) -> (reach: []u32, ok: bool) {
 	before, after := before, after
 	if !b.asserts {
 		before, after = 0, 0
 	}
 	key := u32((pc * CLASSES + before) * CLASSES + after)
-	if reach, seen := b.closures[key]; seen {
-		return reach, true
+	if cached, seen := b.closures[key]; seen {
+		return cached, true
 	}
 	insts := b.re.insts
 	b.walk += 1
@@ -258,12 +253,10 @@ closure_of :: proc(b: ^Builder, pc, before, after: int) -> ([]u32, bool) {
 			continue
 		}
 		b.pc_seen[at] = b.walk
-		if !charge(b, 1) {
-			return nil, false
-		}
+		charge(b, 1) or_return
 		ins := insts[at]
 		#partial switch ins.op {
-		case .Match, .Str, .Class, .Any, .Any_All, .Char_Fold:
+		case .Match, .Str, .Class, .Any, .Any_All, .Char_Fold, .Look_End:
 			take(b, &set, b.base[at])
 		case .Assert:
 			if holds(Assert_Kind(ins.a), before, after) {
@@ -278,8 +271,6 @@ closure_of :: proc(b: ^Builder, pc, before, after: int) -> ([]u32, bool) {
 		case .Look:
 			// Only a leading look-ahead reaches here. Its body is a part of the product, so the thread skips it.
 			append(&b.todo, int(ins.b) + 1)
-		case .Look_End:
-			take(b, &set, b.base[at])
 		case .Save, .Set, .Unset, .Check:
 			// An empty iteration that Check ends or fails is a path the loop's exit already takes.
 			append(&b.todo, at + 1)
@@ -295,8 +286,9 @@ closure_of :: proc(b: ^Builder, pc, before, after: int) -> ([]u32, bool) {
 			}
 		}
 	}
+	charge(b, 0) or_return
 	b.closures[key] = set[:]
-	return set[:], true
+	return set[:], charge(b, 0)
 }
 
 // Fills `set` with the reading items `threads` reach, in order, between a character of class `before` and one of class
@@ -338,9 +330,10 @@ expand :: proc(
 
 // Returns the threads after reading item `it`'s character, in the order of their alternatives: the next item of the
 // same instruction, or a thread at the instruction that follows.
-after_read :: proc(b: ^Builder, it: int) -> (out: After) {
+@(require_results)
+after_read :: proc "contextless" (b: ^Builder, it: int) -> (out: After) {
 	n := len(b.items)
-	pc, k := int(b.items[it].pc), int(b.items[it].k)
+	pc := int(b.items[it].pc)
 	ins := b.re.insts[pc]
 	#partial switch ins.op {
 	case .Str:
@@ -351,7 +344,7 @@ after_read :: proc(b: ^Builder, it: int) -> (out: After) {
 		}
 		out.len = 1
 	case .Rep, .Rep_Lazy:
-		count := k + 1
+		count := it - int(b.base[pc]) + 1
 		if ins.b < 0 {
 			out.vals[out.len] = u32(int(b.base[pc]) + min(count, max(int(ins.a) - 1, 0)))
 			out.len += 1
@@ -374,8 +367,9 @@ after_read :: proc(b: ^Builder, it: int) -> (out: After) {
 }
 
 // Whether a backtracker's search of `d`'s program over `left` bytes stays within `limit` retries at each start.
-retries_bounded :: proc(d: ^Dfa, left, limit: int) -> bool {
-	if d.splits < 0 || limit < 0 {
+@(require_results)
+retries_bounded :: proc "contextless" (d: ^Dfa, left, limit: int) -> bool {
+	if d.splits < 0 || left < 0 || limit < 0 {
 		return false
 	}
 	most, bound := uint(limit), uint(max(int(d.splits) + len(d.reps), 1))

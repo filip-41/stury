@@ -4,6 +4,7 @@ import "core:mem/virtual"
 import "core:strconv"
 import "core:strings"
 import "core:testing"
+import "core:unicode/utf8"
 import regex "stury:lib/base/regex"
 import testkit "stury:testkit/util"
 
@@ -368,8 +369,8 @@ test_numbers_at_the_edges :: proc(t: ^testing.T) {
 		{`\g<-2147483648>(a)`, false, "too big number"},
 		{`(a)\g<4294967296>`, false, "too big number"},
 		{`(a)\k<2147483647>`, false, "invalid backref number/name"},
-		{`(a)\k<2147483648>`, false, "invalid backref number/name"},
-		{`(a)\k<18446744073709551617>`, false, "invalid backref number/name"},
+		{`(a)\k<2147483648>`, false, "too big number"},
+		{`(a)\k<18446744073709551617>`, false, "too big number"},
 		{`(a)\g<0>`, false, "never ending recursion"},
 		{`(a)\1000`, false, ""},
 		{`(a)\k<2147483648>`, true, "invalid named reference"},
@@ -469,36 +470,41 @@ test_iregexp_and_in_property :: proc(t: ^testing.T) {
 	ok, serr = regex.search(&re_nl, "a\n", 0, nil, &scratch)
 	testing.expect(t, !ok && serr == {})
 
-	// `in_property` matches Oniguruma names (case/space/underscore/hyphen insensitive) and rejects unknown names.
-	testing.expect(t, regex.in_property("Greek", 'α'))
-	testing.expect(t, regex.in_property("greek", 'Ω'))
-	testing.expect(t, !regex.in_property("Greek", 'a'))
-	testing.expect(t, regex.in_property("Hebrew", 'א'))
-	testing.expect(t, regex.in_property("Hiragana", 'あ'))
-	testing.expect(t, regex.in_property("Katakana", 'ア'))
-	testing.expect(t, regex.in_property("Han", '東'))
-	testing.expect(t, regex.in_property("Mark", '\u0301'))
-	testing.expect(t, !regex.in_property("Mark", 'a'))
-	testing.expect(t, regex.in_property("General_Category", 'a') == false)
-	testing.expect(t, !regex.in_property("NoSuchProperty", 'a'))
+	// `in_property` matches each exported `Property` enum value and rejects out-of-range casts.
+	testing.expect(t, regex.in_property(.Greek, 'α'))
+	testing.expect(t, regex.in_property(.Greek, 'Ω'))
+	testing.expect(t, !regex.in_property(.Greek, 'a'))
+	testing.expect(t, regex.in_property(.Hebrew, 'א'))
+	testing.expect(t, regex.in_property(.Hiragana, 'あ'))
+	testing.expect(t, regex.in_property(.Katakana, 'ア'))
+	testing.expect(t, regex.in_property(.Han, '東'))
+	testing.expect(t, regex.in_property(.Mark, '\u0301'))
+	testing.expect(t, !regex.in_property(.Mark, 'a'))
+	testing.expect(t, !regex.in_property(regex.Property(0xFFFF), 'a'))
 
-	// `in_property_table` with each `PROPERTY_*` constant answers as the property's name does.
+	// Each `Property` enum value agrees with the corresponding `\p{Name}` pattern across Unicode.
 	Named :: struct {
-		name:  string,
-		table: int,
+		pat:  string,
+		prop: regex.Property,
 	}
 	named := [?]Named {
-		{"Han", regex.PROPERTY_HAN},
-		{"Hiragana", regex.PROPERTY_HIRAGANA},
-		{"Katakana", regex.PROPERTY_KATAKANA},
-		{"Greek", regex.PROPERTY_GREEK},
-		{"Hebrew", regex.PROPERTY_HEBREW},
-		{"Mark", regex.PROPERTY_MARK},
+		{`^\p{Han}$`, .Han},
+		{`^\p{Hiragana}$`, .Hiragana},
+		{`^\p{Katakana}$`, .Katakana},
+		{`^\p{Greek}$`, .Greek},
+		{`^\p{Hebrew}$`, .Hebrew},
+		{`^\p{Mark}$`, .Mark},
 	}
 	for n in named {
-		for r := rune(0); r <= 0x10FFFF; r += 7 {
-			if regex.in_property(n.name, r) != regex.in_property_table(n.table, r) {
-				testing.expectf(t, false, "%s differs at %U", n.name, r)
+		re_p, perr := regex.compile(n.pat, .Oniguruma, {}, alloc, alloc)
+		testing.expect_value(t, perr, regex.Error{})
+		for r := rune(0); r <= 0x10FFFF; r += 37 {
+			if r >= 0xD800 && r <= 0xDFFF { continue }
+			buf, w := utf8.encode_rune(r)
+			hit, pserr := regex.search(&re_p, string(buf[:w]), 0, nil, &scratch)
+			testing.expect_value(t, pserr, regex.Error{})
+			if hit != regex.in_property(n.prop, r) {
+				testing.expectf(t, false, "%s differs at %U", n.pat, r)
 				break
 			}
 		}
@@ -652,4 +658,136 @@ test_callouts_graphemes_absent_and_search_flags :: proc(t: ^testing.T) {
 	// Search flags: longest and not_empty.
 	testing.expect_value(t, search(`a|ab`, "ab", false, {longest = true}).hi, 2)
 	testing.expect_value(t, search(`a*`, "ba", false, {not_empty = true}).lo, 1)
+}
+
+// Regression tests for bugs fixed during the package review (DoS, invalid UTF-8, UAR/OOM, jq/ECMA parity).
+@(test)
+test_v2_review_bug_regressions :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	arena: virtual.Arena
+	alloc := growing(&arena)
+	defer virtual.arena_destroy(&arena)
+	scratch := scratch_of(context.allocator)
+	defer regex.scratch_destroy(&scratch)
+
+	// 1. Expression conditional DAG DoS (28 levels deep compiles & matches quickly, evaluates cond once, works in look-behind).
+	{
+		b := strings.builder_make(context.temp_allocator)
+		for _ in 0 ..< 28 {
+			strings.write_string(&b, "(?(")
+		}
+		strings.write_string(&b, "a")
+		for _ in 0 ..< 28 {
+			strings.write_string(&b, ")b|c)")
+		}
+		re, err := regex.compile(strings.to_string(b), .Oniguruma, {}, alloc, alloc)
+		testing.expect_value(t, err, regex.Error{})
+		ok, serr := regex.search(&re, "cb", 0, nil, &scratch)
+		testing.expect(t, ok && serr == {})
+	}
+	testing.expect_value(t, search(`(?((*COUNT[c])a)x|(*CMP{c,==,1})y)`, "y", false, {}).hi, 1)
+	testing.expect_value(t, search(`(?<=(?(a)b|cd))e`, "abe", false, {}).lo, 2)
+	testing.expect_value(t, search(`(?<=(?(a)b|cd))e`, "cde", false, {}).lo, 2)
+	testing.expect_value(t, search(`^(a)?(?(1))$`, "", false, {}).lo, -1)
+	testing.expect_value(t, search(`^(a)?(?(1))$`, "a", false, {}).hi, 1)
+	testing.expect_value(t, compile_message(`(?(a))`, {}), "invalid if-else syntax")
+	testing.expect_value(t, search(`^(a)?(?(-1)x|y)$`, "ax", false, {}).hi, 2)
+	testing.expect_value(t, search(`^(a)?(?(-1)x|y)$`, "y", false, {}).hi, 1)
+	testing.expect_value(t, search(`^(a)?(?(<1>)x|y)$`, "ax", false, {}).hi, 2)
+	testing.expect_value(t, search(`^(?<a>x)?(?<a>y)?(?(<a>)1|0)$`, "x1", false, {}).hi, 2)
+	testing.expect_value(t, search(`^(?<a>x)?(?<a>y)?(?(<a>)1|0)$`, "y1", false, {}).hi, 2)
+	testing.expect_value(t, search(`^(?:(?<a>x)|\k<a>|(?<a>y)){2}$`, "yy", false, {}).hi, 2)
+	testing.expect_value(t, search(`^(?:a\k<+1>|(b)){2}$`, "bab", false, {}).hi, 3)
+
+	// 2. Invalid UTF-8 matching: multi_lanes DFA, .Char_Fold continuation byte, folded backref raw bytes, .Back.
+	{
+		re_dfa, err := regex.compile(`a+z|bc`, .Ecma, {}, alloc, alloc)
+		testing.expect_value(t, err, regex.Error{})
+		testing.expect(t, regex.build_automaton(&re_dfa, alloc, alloc))
+		// 4-lane split at 648 and 2-lane split at 1248 across invalid 3-byte UTF-8 lead 0xE2.
+		bad4 := strings.concatenate({strings.repeat("a", 646, context.temp_allocator), "\xE2abc", strings.repeat("d", 1798, context.temp_allocator)}, context.temp_allocator)
+		ok, serr := regex.search(&re_dfa, bad4, 0, nil, &scratch)
+		testing.expect(t, !ok && serr == {})
+		bad2 := strings.concatenate({strings.repeat("a", 1246, context.temp_allocator), "\xE2abc", strings.repeat("d", 1198, context.temp_allocator)}, context.temp_allocator)
+		ok, serr = regex.search(&re_dfa, bad2, 0, nil, &scratch)
+		testing.expect(t, !ok && serr == {})
+	}
+	testing.expect_value(t, search(`(?i)μ`, "\xC3\xB5", false, {}).lo, -1) // 0xB5 inside U+00F5 "õ"
+	testing.expect_value(t, search(`(?i)(.)\1`, "\xFF\xFE", false, {}).lo, -1)
+	testing.expect_value(t, search(`(?i)(.)\1`, "\xFF\uFFFD", false, {}).lo, -1)
+	testing.expect_value(t, search(`(?<=a)b`, "\x80b", false, {}).lo, -1)
+
+	// 3. Oniguruma runes > utf8.MAX_RUNE do not break DFA bounds/matching.
+	{
+		re, err := regex.compile(`[\x{110000}-\x{110010}a]`, .Oniguruma, {}, alloc, alloc)
+		testing.expect_value(t, err, regex.Error{})
+		testing.expect(t, regex.build_automaton(&re, alloc, alloc))
+		ok, serr := regex.search(&re, "a", 0, nil, &scratch)
+		testing.expect(t, ok && serr == {})
+		ok, serr = regex.search(&re, "b", 0, nil, &scratch)
+		testing.expect(t, !ok && serr == {})
+	}
+
+	// 4. fold_alternation panic & false negatives (`(?i)\Q\E|a`).
+	testing.expect_value(t, search(`(?i)\Q\E|a`, "a", false, {}).lo, 0)
+	testing.expect_value(t, search(`(?i)ss|ß`, "SS", false, {}).hi, 2)
+
+	// 5. Look-behind parity (`(?<!(?<!a*))`).
+	testing.expect_value(t, search(`(?<!(?<!a*))b`, "b", false, {}).lo, -1)
+	testing.expect_value(t, search(`(?<!(?<!a))b`, "ab", false, {}).lo, 1)
+	testing.expect_value(t, search(`(?<!(?<!a))b`, "xb", false, {}).lo, -1)
+
+	// 6. Escape, callout, and grapheme parity fixes.
+	testing.expect_value(t, search(`\x{}`, "x{}", false, {}).hi, 3)
+	testing.expect_value(t, search(`\o{}`, "o{}", false, {}).hi, 3)
+	testing.expect_value(t, compile_message(`[\400]`, {}), "too big number")
+	testing.expect_value(t, compile_message(`(?<+a>x)`, {}), "invalid group name <+a>")
+	testing.expect_value(t, compile_message(`(?x)\v`, {}), "")
+	testing.expect_value(t, search(`(?#a\))b`, "b", false, {}).hi, 1)
+	testing.expect_value(t, compile_message(`(*MAX{1,2,3,4,5})`, {}), "invalid callout pattern")
+	testing.expect_value(t, search(`^\X$`, "\x80", false, {}).hi, 1)
+	testing.expect_value(t, search(`^\X$`, "\r\x80", false, {}).lo, -1)
+
+	// 7. Search start > len(s) returns not-found without error; lazy .Take_More respects step budget.
+	{
+		re, err := regex.compile(`a`, .Ecma, {}, alloc, alloc)
+		testing.expect_value(t, err, regex.Error{})
+		ok, serr := regex.search(&re, "abc", 10, nil, &scratch)
+		testing.expect(t, !ok && serr == {})
+	}
+	{
+		re, err := regex.compile(`^(.)a*?\1$`, .Oniguruma, {}, alloc, alloc)
+		testing.expect_value(t, err, regex.Error{})
+		text := strings.concatenate({"x", strings.repeat("a", 500, context.temp_allocator), "y"}, context.temp_allocator)
+		_, serr := regex.search(&re, text, 0, nil, &scratch, 50)
+		testing.expect_value(t, serr.kind, regex.Error_Kind.Steps)
+	}
+
+	// 8. Sample: static error message (no UAR), ECMA properties >= U+3000.
+	{
+		seed := u64(42)
+		_, serr := regex.sample(`[`, &seed, 4, 0, context.allocator, context.allocator)
+		testing.expect_value(t, serr.kind, regex.Error_Kind.Syntax)
+		testing.expect(t, len(serr.message) > 0)
+		s, ok_err := regex.sample(`^\p{sc=Han}+$`, &seed, 4, 0, context.allocator, context.allocator)
+		defer delete(s)
+		testing.expect_value(t, ok_err, regex.Error{})
+		testing.expect(t, len(s) > 0)
+		re_han, herr := regex.compile(`^\p{sc=Han}+$`, .Ecma, {}, alloc, alloc)
+		testing.expect_value(t, herr, regex.Error{})
+		hit, hserr := regex.search(&re_han, s, 0, nil, &scratch)
+		testing.expect(t, hit && hserr == {})
+	}
+
+	// 9. Spill_Arena: room == nil and zero-size allocations do not panic or bad-free.
+	{
+		sa := regex.Spill_Arena{fallback = context.allocator}
+		a := regex.spill_allocator(&sa)
+		p0, e0 := make([]byte, 0, a)
+		testing.expect_value(t, e0, virtual.Allocator_Error.None)
+		delete(p0, a)
+		p1, e1 := make([]byte, 16, a)
+		testing.expect_value(t, e1, virtual.Allocator_Error.None)
+		delete(p1, a)
+	}
 }
