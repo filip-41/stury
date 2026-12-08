@@ -410,6 +410,8 @@ def known(c, kind, detail):
         return "platform: years before 1900, which macOS's strftime pads to four digits and its timegm refuses, as glibc's do not"
     if kind == "outputs" and "strptime" in c.prog:
         return "platform: strptime leaves the weekday and day of the year at jq's sentinels 8 and 367 as glibc does, where macOS computes them"
+    if kind == "outputs" and "scalb(" in c.prog and "null" in detail:
+        return "platform: glibc's scalb returns NaN (null) for finite non-integer exponents, where macOS's scalb and stury truncate to integer"
     if kind == "builtins-extra":
         return "beyond: stury's own builtins and leaf_paths"
     if kind == "last-digit":
