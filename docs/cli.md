@@ -129,7 +129,7 @@ stury fmt --to table config.toml
 stury --from csv 'select(.score | tonumber >= 90)' --to markdown scores.csv
 
 # Edit a JSONC or YAML file in place while keeping comments and untouched layout
-stury edit -i '.version = "0.4.0"' config.jsonc
+stury edit -i '.version = "0.4.1"' config.jsonc
 
 # Join a CSV table against a JSON lookup file (--infer types CSV cells so
 # numeric user_id columns match integer JSON ids; CSV columns are strings by default)
@@ -376,12 +376,12 @@ Validates every named file (or stdin) without running a filter. Prints nothing o
 ```yaml
 repos:
   - repo: https://github.com/filip-41/stury
-    rev: v0.4.0
+    rev: v0.4.1
     hooks:
       - id: stury-check
       - id: stury-fmt-check
       - id: stury-edit-check
-        args: ['.version = "0.4.0"']
+        args: ['.version = "0.4.1"']
 ```
 
 ### `fmt`

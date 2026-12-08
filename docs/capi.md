@@ -29,10 +29,10 @@ python3 tools/test_capi.py
 
 ### Version
 
-`capi/stury.h` defines `STURY_ABI_VERSION` (`1u`), `STURY_VERSION_MAJOR` (`0`), `STURY_VERSION_MINOR` (`4`), `STURY_VERSION_PATCH` (`0`), and `STURY_VERSION_STRING` (`"0.4.0"`), and exports:
+`capi/stury.h` defines `STURY_ABI_VERSION` (`1u`), `STURY_VERSION_MAJOR` (`0`), `STURY_VERSION_MINOR` (`4`), `STURY_VERSION_PATCH` (`1`), and `STURY_VERSION_STRING` (`"0.4.1"`), and exports:
 
 ```c
-const char *stury_version(void);     /* returns static NUL-terminated "0.4.0" */
+const char *stury_version(void);     /* returns static NUL-terminated "0.4.1" */
 uint32_t    stury_abi_version(void); /* returns STURY_ABI_VERSION (1) */
 ```
 

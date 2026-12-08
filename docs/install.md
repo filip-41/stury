@@ -28,22 +28,22 @@ Every GitHub Release attaches native packages built with [nFPM](https://nfpm.gor
 - **Debian / Ubuntu (`.deb`, `amd64` / `arm64`, glibc >= 2.35):**
 
   ```sh
-  curl -fsSLO https://github.com/filip-41/stury/releases/download/v0.4.0/stury_0.4.0_amd64.deb
-  sudo apt install ./stury_0.4.0_amd64.deb
+  curl -fsSLO https://github.com/filip-41/stury/releases/download/v0.4.1/stury_0.4.1_amd64.deb
+  sudo apt install ./stury_0.4.1_amd64.deb
   ```
 
 - **Fedora / RHEL / openSUSE (`.rpm`, `x86_64` / `aarch64`, glibc >= 2.35):**
 
   ```sh
-  curl -fsSLO https://github.com/filip-41/stury/releases/download/v0.4.0/stury-0.4.0-1.x86_64.rpm
-  sudo dnf install ./stury-0.4.0-1.x86_64.rpm
+  curl -fsSLO https://github.com/filip-41/stury/releases/download/v0.4.1/stury-0.4.1-1.x86_64.rpm
+  sudo dnf install ./stury-0.4.1-1.x86_64.rpm
   ```
 
 - **Alpine Linux (`.apk`, `x86_64` / `aarch64`, static `musl` binary):**
 
   ```sh
-  curl -fsSLO https://github.com/filip-41/stury/releases/download/v0.4.0/stury-0.4.0-r0.x86_64.apk
-  sudo apk add --allow-untrusted ./stury-0.4.0-r0.x86_64.apk
+  curl -fsSLO https://github.com/filip-41/stury/releases/download/v0.4.1/stury-0.4.1-r0.x86_64.apk
+  sudo apk add --allow-untrusted ./stury-0.4.1-r0.x86_64.apk
   ```
 
 ### Arch Linux (AUR)
@@ -63,7 +63,7 @@ python3 tools/packages.py pkgbuild dist/ aur/
 For minimal containers, Alpine Linux, or older distributions with glibc < 2.35, use the zero-dependency static `musl` archives (`stury-X.Y.Z-linux-amd64-musl.tar.gz` and `stury-X.Y.Z-linux-arm64-musl.tar.gz`) from [GitHub Releases](https://github.com/filip-41/stury/releases):
 
 ```sh
-ver=0.4.0
+ver=0.4.1
 arch=amd64 # or arm64
 curl -fsSLO "https://github.com/filip-41/stury/releases/download/v${ver}/stury-${ver}-linux-${arch}-musl.tar.gz"
 curl -fsSLO "https://github.com/filip-41/stury/releases/download/v${ver}/stury-${ver}-linux-${arch}-musl.tar.gz.sha256"
@@ -122,7 +122,7 @@ nix develop github:filip-41/stury
 
   ```sh
   mise use -g github:filip-41/stury@latest
-  # or in mise.toml: "github:filip-41/stury" = "0.4.0"
+  # or in mise.toml: "github:filip-41/stury" = "0.4.1"
   ```
 
 - **`asdf`**: see the plugin scripts (`bin/list-all`, `bin/download`, `bin/install`) in [packaging/asdf-mise/](../packaging/asdf-mise/README.md).
@@ -138,7 +138,7 @@ Validate files with inline PR annotations:
 ```yaml
 steps:
   - uses: actions/checkout@v4
-  - uses: filip-41/stury@v0.4.0
+  - uses: filip-41/stury@v0.4.1
     with:
       command: check
       args: "--schema schemas/deploy.schema.json deploy/"
@@ -149,7 +149,7 @@ Upload SARIF results to GitHub Code Scanning:
 ```yaml
 steps:
   - uses: actions/checkout@v4
-  - uses: filip-41/stury@v0.4.0
+  - uses: filip-41/stury@v0.4.1
     id: stury
     with:
       command: check
@@ -165,7 +165,7 @@ Install `stury` only (for custom shell steps):
 
 ```yaml
 steps:
-  - uses: filip-41/stury@v0.4.0
+  - uses: filip-41/stury@v0.4.1
     id: setup-stury
   - run: stury --version
 ```
@@ -177,12 +177,12 @@ The hooks in [.pre-commit-hooks.yaml](../.pre-commit-hooks.yaml) auto-install th
 ```yaml
 repos:
   - repo: https://github.com/filip-41/stury
-    rev: v0.4.0
+    rev: v0.4.1
     hooks:
       - id: stury-check
       - id: stury-fmt-check
       # Optional: pin a specific PyPI wheel version:
-      #   additional_dependencies: ["stury==0.4.0"]
+      #   additional_dependencies: ["stury==0.4.1"]
 ```
 
 For air-gapped environments or Homebrew/Nix/apt installs, use the `-system` variants (`stury-check-system`, `stury-fmt-check-system`, `stury-edit-check-system`).
@@ -192,7 +192,7 @@ For air-gapped environments or Homebrew/Nix/apt installs, use the `-system` vari
 All GitHub Release archives and Linux packages (`.tar.gz`, `.zip`, `.deb`, `.rpm`, `.apk`) include `.sha256` checksum sidecars and GitHub Artifact Attestations:
 
 ```sh
-gh attestation verify stury-0.4.0-linux-amd64-musl.tar.gz --repo filip-41/stury
+gh attestation verify stury-0.4.1-linux-amd64-musl.tar.gz --repo filip-41/stury
 ```
 
 ## Shell completions

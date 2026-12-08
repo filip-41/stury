@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.4.1 (2026-12-08)
+
+### Query Engines (SQL, XPath, CSS)
+
+- SQL analytics extensions: window functions (`OVER` with `PARTITION BY`, `ORDER BY`, `ROWS`/`RANGE` frames, `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, and windowed aggregates), `PIVOT` / `UNPIVOT`, `DESCRIBE` / `SUMMARIZE`, scalar/`IN`/`EXISTS` (including correlated) subqueries, and `WITH RECURSIVE` CTEs.
+- New W3C XPath 1.0 engine (`stury:xpath`, `--xpath` and `~xpath(...)` embedded queries) with all 13 axes, reverse-axis predicates, namespace bindings, HTML case-folding, and core XPath 1.0 functions.
+- `pup`-style trailing CSS display functions (`json{}`, `text{}`, `attr{name}`, `html{}`) in `stury:lib/ops/css` and `--css`.
+
+### Formats, Inspection, Rewriting & Compression
+
+- New `stury inspect` subcommand for schema, metadata, row-group, and sheet inspection across Parquet, Arrow, XLSX/ODS, and structured inputs.
+- Nested Parquet writing (`Struct`, `List`, `Map` schema inference and validation with iterative Dremel shredding across serial and parallel RowGroup writers).
+- Streaming HTML rewriter (`stury:html`, C ABI `capi/capi_rewrite.odin`) over WHATWG tokenization and single-pass CSS selectors, passing untouched tokens through verbatim.
+- W3C XInclude 1.0 expansion (`xml/xinclude.odin`, `--xinclude`).
+- Pure-Odin RFC 8878 Zstandard encoder (`stury:lib/base/zstd`, levels 1–9, optional dictionary and XXH64 checksum; C ABI `capi/capi_zstd.odin`), Bzip2 decoder (`stury:lib/base/bzip2`), XZ/LZMA2 decoder (`stury:lib/base/xz`), non-UTF-8 input transcoding (`stury:lib/base/encoding`), and streaming output compression (`engine/compress.odin`: gzip, zstd, lz4).
+
+### Packaging & Distribution
+
+- Static Linux `musl` release binaries (`linux-amd64-musl`, `linux-arm64-musl`), `musllinux_1_2` PyPI wheels, native Linux `.deb`/`.rpm`/`.apk` packages via nFPM, multi-arch `scratch` OCI images (`Dockerfile` / `ghcr.io/filip-41/stury`), Nix `flake.nix`, `mise`/`asdf` integration, AUR/Scoop/winget manifest generators, auto-installing `pre-commit` hooks (`pyproject.toml`), and installation guide (`docs/install.md`).
+
+### Fixes & Internals
+
+- CLI, format, SQL, diff, and DSV execution fixes; W3C XML conformance improvements.
+- Simplified `stury:lib/base/kernel` and `stury:lib/base/spell` primitives packages (fixing a 128-bit number-hash reduction edge case and tightening decimal/date/UTF-8 handling, with faster short-number and entity parsing).
+
 ## 0.4.0 (2026-12-07)
 
 ### Formats & Compression

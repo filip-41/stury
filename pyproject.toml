@@ -9,7 +9,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stury-pre-commit"
-version = "0.4.0"
+version = "0.4.1"
 description = "pre-commit hook wrapper that installs the prebuilt stury binary wheel from PyPI"
 license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES"]

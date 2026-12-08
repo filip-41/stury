@@ -1,6 +1,6 @@
 # Auto-installing hooks: pre-commit creates an isolated virtualenv and installs
 # the prebuilt `stury` binary wheel from PyPI (macOS, Linux manylinux/musllinux,
-# Windows). To pin a specific wheel version, set `additional_dependencies: ["stury==0.4.0"]`
+# Windows). To pin a specific wheel version, set `additional_dependencies: ["stury==0.4.1"]`
 # in your `.pre-commit-config.yaml`.
 
 - id: stury-check
