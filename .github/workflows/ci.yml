@@ -61,7 +61,7 @@ jobs:
           make release-check
 
   test:
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -70,7 +70,8 @@ jobs:
           - { os: ubuntu-24.04, shard: 1/2, cli_capi: true }
           - { os: ubuntu-24.04, shard: 2/2, cli_capi: false }
           - { os: ubuntu-24.04-arm, shard: 1/1, cli_capi: true }
-          - { os: macos-15, shard: 1/1, cli_capi: true }
+          - { os: macos-15, shard: 1/2, cli_capi: true }
+          - { os: macos-15, shard: 2/2, cli_capi: false }
           - { os: windows-2025, shard: 1/1, cli_capi: true }
     runs-on: ${{ matrix.os }}
     steps:
