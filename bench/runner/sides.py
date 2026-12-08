@@ -79,7 +79,10 @@ def make_side(spec: str, probe_name: str, probe_src: str, role: str) -> Side:
     if tree.rev or tree.is_worktree:
         files = TreeFiles(tree)
         packages, side.deps = closure(files, probe_imports(side.probe_path, side.is_file))
-        side.missing.extend(p for p in packages if not any(f.startswith(p + "/") for f in files.ids()))
+        side.missing.extend(
+            p for p in packages
+            if not any(f.startswith((f"src/{p}/", f"{p}/")) for f in files.ids())
+        )
     return side
 
 
