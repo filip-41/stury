@@ -24,7 +24,7 @@ def _tests_of(pkg: str) -> set[str]:
 class TierNamesTest(unittest.TestCase):
     def test_declared_names_exist(self) -> None:
         declared = {pkg: spec.x86_test_names for pkg, spec in TIER_SPECS.items() if spec.x86_test_names}
-        self.assertIn("lib/base/regex/test", declared)
+        self.assertIn("src/lib/base/regex/test", declared)
         for pkg, names in declared.items():
             if not (REPO_ROOT / pkg).is_dir():
                 continue

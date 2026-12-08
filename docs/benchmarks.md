@@ -85,7 +85,7 @@ stury enforces strict validation and round-trip fidelity by default, and isn't f
 
 ## Detailed Results
 
-<details open>
+<details>
 <summary><b>1. CLI Benchmarks (66 Cases)</b></summary>
 
 Speedup `> 1.00×` means `stury` is faster (`peer_ms / stury_ms`). In the tables below, `auto` means `stury` ran with its default automatic thread scaling (no `--threads 1` flag); `auto (1T)` means default invocation where the workload is below the 4 MiB auto-pool threshold or uses a single-threaded single-document parser (YAML, TOML, HTML, or single-document JSON scan).

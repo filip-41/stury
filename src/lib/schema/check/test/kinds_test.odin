@@ -1,0 +1,341 @@
+package check_test
+
+import "core:testing"
+
+import "stury:lib/core/tape"
+import "stury:lib/schema/check"
+import "stury:lib/schema/rules"
+import "stury:testkit/util"
+import "stury:testkit/mock"
+
+// A byte string judges natively as `Kind.Bytes` (byte-length rules, distinct from UTF-8 `Kind.String`).
+@(test)
+test_bytes_judge_as_bytes :: proc(t: ^testing.T) {
+	util.deadline(t)
+	// Include invalid UTF-8 bytes to verify byte length (not rune count) is measured.
+	src := [4]u8{0xFF, 0xFE, 0x00, 0x80}
+	nodes := [1]tape.Node{{lo = 0, n = 4, kind = .Bytes, role = .Value}}
+	doc := tape.Document{src = src[:], nodes = nodes[:], format = &mock.BINARY_FMT}
+	cases := [?]struct {
+		kinds: rules.Kinds,
+		r:     rules.Rules,
+		valid: bool,
+	}{
+		{{.Integer}, {}, false},
+		{{.Null}, {}, false},
+		{{.Bool}, {}, false},
+		{{.String}, {}, false},
+		{rules.EVERY_JSON_KIND, {}, false},
+		{rules.EVERY_KIND, {}, true},
+		{{.Bytes}, {}, true},
+		{{.Bytes}, {min_length = 4, max_length = u64(4)}, true},
+		{{.Bytes}, {max_length = u64(3)}, false},
+		{{.Bytes}, {min_length = 5}, false},
+		{{.Bytes, .String}, {}, true},
+		{{.Bytes, .Integer}, {}, true},
+	}
+	for c in cases {
+		b := mock.db_init()
+		b.d.root = mock.db_node(&b, mock.make_node(c.kinds, c.r))
+		plan := mock.db_compile(t, &b)
+		defer check.plan_destroy(&plan)
+		r := check.check_document(&doc, &plan)
+		defer check.result_destroy(&r)
+		testing.expectf(t, r.valid == c.valid, "doc bytes against %v %v: valid=%v, want %v", c.kinds, c.r.max_length, r.valid, c.valid)
+		rv := check.check_value(rules.Bytes(src[:]), &plan)
+		defer check.result_destroy(&rv)
+		testing.expectf(t, rv.valid == c.valid, "value bytes against %v %v: valid=%v, want %v", c.kinds, c.r.max_length, rv.valid, c.valid)
+	}
+}
+
+// `Budget.nodes` counts the nodes a document holds, so a container's close is not one.
+@(test)
+test_node_budget_counts_document_nodes :: proc(t: ^testing.T) {
+	util.deadline(t)
+	b := mock.db_init()
+	ints := mock.make_node({.Array})
+	ints.array = mock.db_arr(&b, rules.Array{items = mock.db_node(&b, mock.make_node({.Integer}))})
+	ints_n := mock.db_node(&b, ints)
+	root := mock.db_object(&b, {additional = ints_n, keys = rules.NONE}, kinds = {.Object, .Array})
+	root.array = ints.array
+	b.d.root = mock.db_node(&b, root)
+	plan := mock.db_compile(t, &b)
+	defer check.plan_destroy(&plan)
+	cases := [?]struct {
+		text:     string,
+		nodes:    u32,
+		exceeded: bool,
+	}{
+		{`[1]`, 2, false},
+		{`[1,2]`, 2, true},
+		{`{"a":[]}`, 3, false},
+		{`{"a":[1]}`, 3, true},
+	}
+	for c in cases {
+		opts := check.Options{budget = {nodes = c.nodes}}
+		r := mock.check_text(c.text, &plan, opts = opts)
+		testing.expectf(t, r.err.kind == (.Exceeded if c.exceeded else .None), "stream %s with %d nodes: %v", c.text, c.nodes, r.err.kind)
+		check.result_destroy(&r)
+		doc, derr := mock.build_text(c.text)
+		testing.expect_value(t, derr, tape.Error{})
+		dr := check.check_document(&doc, &plan, opts)
+		testing.expectf(t, dr.err.kind == (.Exceeded if c.exceeded else .None), "document %s with %d nodes: %v", c.text, c.nodes, dr.err.kind)
+		check.result_destroy(&dr)
+		tape.destroy(&doc)
+	}
+}
+
+// A value failing both `type` and `enum` gets an entry for each keyword, in both errors modes, factored or not.
+@(test)
+test_type_and_enum_fail_together :: proc(t: ^testing.T) {
+	util.deadline(t)
+	LEAF :: `{"k":"s","enum":["x"],"has_enum":true,"resource":0}`
+	TAIL :: `"arrays":[],"anchors":[],"names":[],"bases":[]}`
+	MEMBER_A :: `"objects":[{"additional":-1,"keys":-1,"members":[{"name":"a","node":`
+	cases := [?]struct {
+		schema: string,
+		inputs: []string,
+	}{
+		{`{"root":0,"uri":"","nodes":[` + LEAF + `],"objects":[],` + TAIL, {`[]`, `{}`, `1`}},
+		{`{"root":0,"uri":"","nodes":[{"k":"o","object":0,"resource":0},` + LEAF + `],` + MEMBER_A + `1}]}],` + TAIL,
+		 {`{"a":[]}`, `{"a":{}}`, `{"a":1}`}},
+		{`{"root":0,"uri":"","nodes":[{"k":"o","all_of":[1],"resource":0},{"k":"o","object":0,"resource":0},` + LEAF + `],` +
+		 MEMBER_A + `2}]}],` + TAIL, {`{"a":[]}`, `{"a":{}}`, `{"a":1}`}},
+	}
+	for c, i in cases {
+		plan := mock.ir_compile(t, c.schema)
+		defer check.plan_destroy(&plan)
+		for input in c.inputs {
+			for arm_errors in ([?]bool{false, true}) {
+				s: check.Sink
+				check.sink_init(&s)
+				defer check.sink_destroy(&s)
+				r := mock.check_text(input, &plan, &mock.FMT, {arm_errors = arm_errors}, &s)
+				defer check.result_destroy(&r)
+				type_n, enum_n := 0, 0
+				for e in s.entries {
+					if e.keyword == "type" { type_n += 1 }
+					if e.keyword == "enum" { enum_n += 1 }
+				}
+				testing.expectf(t, !r.valid && len(s.entries) == 2 && type_n == 1 && enum_n == 1,
+					"case %d, %s, arm_errors=%v: %d entries, %d type, %d enum", i, input, arm_errors, len(s.entries), type_n, enum_n)
+			}
+		}
+	}
+}
+
+// Primary and composite unique `Key_Constraint`s on `rules.Array` enforce key-tuple uniqueness across streaming,
+// `check_document`, and `check_value`, while keeping SQL NULL/missing distinctness.
+@(test)
+test_array_key_constraints :: proc(t: ^testing.T) {
+	util.deadline(t)
+	b := mock.db_init()
+	id_n := mock.db_node(&b, mock.make_node({.Integer}))
+	org_n := mock.db_node(&b, mock.make_node({.Integer, .Null}))
+	email_n := mock.db_node(&b, mock.make_node({.String, .Null}))
+	name_n := mock.db_node(&b, mock.make_node({.String}))
+	row_obj := mock.db_object(&b, {
+		members = {
+			{name = "id", node = id_n},
+			{name = "org", node = org_n},
+			{name = "email", node = email_n},
+			{name = "name", node = name_n},
+		},
+		additional = rules.NONE,
+		keys       = rules.NONE,
+	})
+	row_n := mock.db_node(&b, row_obj)
+
+	pk_cols := make([]string, 1)
+	pk_cols[0] = "id"
+	uk_cols := make([]string, 2)
+	uk_cols[0], uk_cols[1] = "org", "email"
+	arr_keys := make([]rules.Key_Constraint, 2)
+	arr_keys[0] = {members = pk_cols, primary = true}
+	arr_keys[1] = {members = uk_cols, primary = false}
+	arr := mock.make_node({.Array})
+	arr.array = mock.db_arr(&b, rules.Array{items = row_n, keys = arr_keys})
+	b.d.root = mock.db_node(&b, arr)
+
+	plan := mock.db_compile(t, &b)
+	defer check.plan_destroy(&plan)
+
+	cases := [?]struct {
+		text:  string,
+		valid: bool,
+		kw:    string,
+	}{
+		{`[{"id":1,"org":10,"email":"a@x","name":"Ada"},{"id":2,"org":10,"email":"b@x","name":"Bob"}]`, true, ""},
+		// Duplicate PK with distinct non-key columns MUST fail with primaryKey.
+		{`[{"id":1,"org":10,"email":"a@x","name":"Ada"},{"id":1,"org":20,"email":"b@x","name":"Bob"}]`, false, "primaryKey"},
+		// Composite UNIQUE duplicate with distinct PK and non-key columns MUST fail with uniqueKeys.
+		{`[{"id":1,"org":10,"email":"a@x","name":"Ada"},{"id":2,"org":10,"email":"a@x","name":"Bob"}]`, false, "uniqueKeys"},
+		// SQL NULL distinctness: NULL in either composite key column does not collide.
+		{`[{"id":1,"org":10,"email":null,"name":"Ada"},{"id":2,"org":10,"email":null,"name":"Bob"}]`, true, ""},
+		// Omitted key columns do not collide.
+		{`[{"name":"Ada"},{"name":"Bob"}]`, true, ""},
+	}
+	for c in cases {
+		rs := mock.check_text(c.text, &plan)
+		testing.expectf(t, rs.valid == c.valid, "stream %s: valid=%v want %v", c.text, rs.valid, c.valid)
+		if !c.valid {
+			testing.expect_value(t, rs.err.kind, check.Error_Kind.Not_Unique)
+			testing.expect_value(t, rs.err.keyword, c.kw)
+		}
+		check.result_destroy(&rs)
+
+		doc, derr := mock.build_text(c.text)
+		testing.expect_value(t, derr, tape.Error{})
+		rd := check.check_document(&doc, &plan)
+		testing.expectf(t, rd.valid == c.valid, "doc %s: valid=%v want %v", c.text, rd.valid, c.valid)
+		if !c.valid {
+			testing.expect_value(t, rd.err.kind, check.Error_Kind.Not_Unique)
+			testing.expect_value(t, rd.err.keyword, c.kw)
+		}
+		check.result_destroy(&rd)
+
+		// Programmatic value parity via cloned value from doc (no Node_Ref!).
+		val, verr := rules.clone_value(rules.Node_Ref{doc = &doc, node = tape.ROOT})
+		testing.expect_value(t, verr, nil)
+		rv := check.check_value(val, &plan)
+		testing.expectf(t, rv.valid == c.valid, "value %s: valid=%v want %v", c.text, rv.valid, c.valid)
+		if !c.valid {
+			testing.expect_value(t, rv.err.kind, check.Error_Kind.Not_Unique)
+			testing.expect_value(t, rv.err.keyword, c.kw)
+		}
+		check.result_destroy(&rv)
+		rules.value_destroy(&val)
+		tape.destroy(&doc)
+	}
+}
+
+// Direct `check.check_value` matches `check_document` across combinators, `unevaluatedProperties`, `contains`,
+// `patternProperties`, `dependentRequired`, `const`/`enum`, and `Sink` error collection without `Token_Tape`.
+@(test)
+test_check_value_parity :: proc(t: ^testing.T) {
+	util.deadline(t)
+	IR :: `{"root":0,"uri":"",
+"nodes":[
+  {"k":"o","all_of":[1],"unevaluated_properties":5,"resource":0},
+  {"k":"o","object":0,"resource":0},
+  {"k":"i","minimum":"1","resource":0},
+  {"k":"a","array":0,"unique":true,"resource":0},
+  {"k":"s","min_length":2,"resource":0},
+  {"k":"","resource":0}
+],
+"arrays":[{"items":4,"contains":4,"min_contains":1}],
+"objects":[{"additional":-1,"keys":-1,"members":[{"name":"id","node":2,"required":true},{"name":"tags","node":3}]}],
+"anchors":[],"names":[],"bases":[]}`
+	plan := mock.ir_compile(t, IR)
+	defer check.plan_destroy(&plan)
+
+	inputs := [?]struct {
+		text:  string,
+		valid: bool,
+	}{
+		{`{"id": 1, "tags": ["ab", "cd"]}`, true},
+		{`{"id": 0, "tags": ["ab"]}`, false},
+		{`{"id": 1, "tags": ["ab", "ab"]}`, false},
+		{`{"id": 1, "tags": []}`, false},
+		{`{"id": 1, "extra": 99}`, false},
+		{`{"tags": ["ab"]}`, false},
+	}
+	for inp in inputs {
+		doc, derr := mock.build_text(inp.text)
+		testing.expect_value(t, derr, tape.Error{})
+		val, verr := rules.clone_value(rules.Node_Ref{doc = &doc, node = tape.ROOT})
+		testing.expect_value(t, verr, nil)
+
+		sd, sv: check.Sink
+		check.sink_init(&sd)
+		check.sink_init(&sv)
+		rd := check.check_document(&doc, &plan, {}, &sd)
+		rv := check.check_value(val, &plan, {}, &sv)
+		testing.expectf(t, rd.valid == inp.valid && rv.valid == inp.valid, "%s: doc=%v val=%v want=%v", inp.text, rd.valid, rv.valid, inp.valid)
+		testing.expectf(t, len(sd.entries) == len(sv.entries), "%s: doc entries=%d val entries=%d", inp.text, len(sd.entries), len(sv.entries))
+		for i in 0 ..< min(len(sd.entries), len(sv.entries)) {
+			testing.expectf(
+				t,
+				sd.entries[i].kind == sv.entries[i].kind && sd.entries[i].keyword == sv.entries[i].keyword &&
+					sd.entries[i].keyword_location == sv.entries[i].keyword_location && sd.entries[i].instance_location == sv.entries[i].instance_location,
+				"%s entry %d: doc=%v val=%v",
+				inp.text,
+				i,
+				sd.entries[i],
+				sv.entries[i],
+			)
+		}
+		check.result_destroy(&rd)
+		check.result_destroy(&rv)
+		check.sink_destroy(&sd)
+		check.sink_destroy(&sv)
+		rules.value_destroy(&val)
+		tape.destroy(&doc)
+	}
+}
+
+@(test)
+test_check_value_names_honors_dups_policy :: proc(t: ^testing.T) {
+	util.deadline(t)
+	// Build BOTH a `.Names`-only schema (`kinds = EVERY_KIND`, held `propertyNames: anyOf[{minLength: 2}, {pattern: "^z"}]`)
+	// AND an `.Own + .Names` schema (`kinds = {.Object}` + same held `propertyNames`), verifying:
+	// 1. `.Refuse` rejects duplicates in `.Names`-only (no false PASS!) and emits exactly 1 `.Duplicate_Key` in `.Own + .Names` (no double emit!).
+	// 2. `.Last` and `.First` deduplicate keys so an invalid duplicate key `"x"` emits only 1 name error, not 2.
+	make_names_plan :: proc(t: ^testing.T, with_own: bool) -> check.Plan {
+		b := mock.db_init()
+		arm1 := mock.db_node(&b, mock.make_node({.String}, {min_length = 2}))
+		arm2 := mock.db_node(&b, mock.make_node({.String}, {pattern = "^z"}))
+		held_keys := mock.make_node(rules.EVERY_KIND)
+		held_keys.any_of = mock.db_ids(&b, arm1, arm2)
+		keys_n := mock.db_node(&b, held_keys)
+		root := mock.db_object(&b, {additional = rules.NONE, keys = keys_n}, kinds = {.Object} if with_own else rules.EVERY_KIND)
+		b.d.root = mock.db_node(&b, root)
+		return mock.db_compile(t, &b)
+	}
+
+	ok_members := [?]rules.Member_Value{
+		{key = "aa", value = i64(1)},
+		{key = "aa", value = i64(2)},
+	}
+	bad_members := [?]rules.Member_Value{
+		{key = "x", value = i64(1)},
+		{key = "x", value = i64(2)},
+	}
+
+	for with_own in ([?]bool{false, true}) {
+		plan := make_names_plan(t, with_own)
+		defer check.plan_destroy(&plan)
+
+		// `.Refuse` without Sink: MUST fail with `.Duplicate_Key` even when `.Names`-only!
+		r_ref := check.check_value(rules.Value(ok_members[:]), &plan, {dups = .Refuse})
+		defer check.result_destroy(&r_ref)
+		testing.expectf(t, !r_ref.valid && r_ref.err.kind == .Duplicate_Key, "with_own=%v refuse valid=%v err=%v", with_own, r_ref.valid, r_ref.err)
+
+		// `.Refuse` with Sink: MUST emit exactly 1 `.Duplicate_Key` (no double emission under `.Own + .Names`).
+		s_ref: check.Sink
+		check.sink_init(&s_ref)
+		defer check.sink_destroy(&s_ref)
+		r_ref_s := check.check_value(rules.Value(ok_members[:]), &plan, {dups = .Refuse}, &s_ref)
+		defer check.result_destroy(&r_ref_s)
+		testing.expectf(t, !r_ref_s.valid, "with_own=%v refuse+sink expected invalid", with_own)
+		dup_count := 0
+		for e in s_ref.entries {
+			if e.kind == .Duplicate_Key { dup_count += 1 }
+		}
+		testing.expectf(t, dup_count == 1, "with_own=%v expected 1 Duplicate_Key, got %d (%v)", with_own, dup_count, s_ref.entries)
+
+		// `.Last` and `.First`: valid duplicate passes; invalid duplicate `"x"` emits only 1 error (not 2).
+		for pol in ([?]tape.Duplicates{.Last, .First}) {
+			r_ok := check.check_value(rules.Value(ok_members[:]), &plan, {dups = pol})
+			defer check.result_destroy(&r_ok)
+			testing.expectf(t, r_ok.valid, "with_own=%v pol=%v expected valid", with_own, pol)
+
+			sv: check.Sink
+			check.sink_init(&sv)
+			defer check.sink_destroy(&sv)
+			r_bad := check.check_value(rules.Value(bad_members[:]), &plan, {dups = pol}, &sv)
+			defer check.result_destroy(&r_bad)
+			testing.expectf(t, !r_bad.valid && len(sv.entries) == 1, "with_own=%v pol=%v valid=%v entries=%d", with_own, pol, r_bad.valid, len(sv.entries))
+		}
+	}
+}

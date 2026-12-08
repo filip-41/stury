@@ -186,6 +186,7 @@ def build_probe(
     tmp_dir = out_dir / f".tmp-{os.getpid()}-{secrets.token_hex(4)}"
     tmp_dir.mkdir()
     tmp_bin = tmp_dir / f"probe{EXE_SUFFIX}"
+    stury_col = tree.path / "src" if (tree.path / "src").is_dir() else tree.path
     cmd = [
         odin,
         "build",
@@ -193,7 +194,7 @@ def build_probe(
         # The shipped optimisation without `-debug`, which would set `ODIN_DEBUG` and compile debug-only checks into
         # the measured code. The symbol table stays, so asm and profiles still name every procedure.
         f"-o:{opt}",
-        f"-collection:stury={tree.path}",
+        f"-collection:stury={stury_col}",
         f"-collection:bench={BENCH_ROOT}",
         f"-out:{tmp_bin}",
     ]
@@ -241,12 +242,13 @@ def check_committed_probes(
     jobs: list[tuple[str, list[str]]] = []
     target_list: tuple[str | None, ...] = targets if targets else (None,)
 
+    stury_root = REPO_ROOT / "src" if (REPO_ROOT / "src").is_dir() else REPO_ROOT
     def _base_cmd(path: Path, *, is_file: bool, no_entry: bool, target: str | None) -> list[str]:
         cmd = [
             odin,
             "check",
             str(path),
-            f"-collection:stury={REPO_ROOT}",
+            f"-collection:stury={stury_root}",
             f"-collection:bench={BENCH_ROOT}",
             *VET_FLAGS,
         ]

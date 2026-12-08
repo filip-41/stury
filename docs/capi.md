@@ -1,6 +1,6 @@
 # C API (`libstury`)
 
-`capi/stury.h` exposes a C99/C11/C\+\+11 ABI for the `stury` multi-format engine: validation, document building and inspection, cross-format conversion, lossless overlay editing, JSON Schema (Drafts 4–2020-12, defaulting to 2020-12) streaming validation, jq queries, RFC 9535 JSONPath queries, stateless SQL queries, W3C XPath 1.0 queries, streaming HTML rewriting (`lol_html`-style), and Zstandard dictionary/frame compression & decompression across all 24 registered format specs (with transparent gzip, zstd, zlib, lz4, bzip2, and xz decompression).
+`src/capi/stury.h` exposes a C99/C11/C\+\+11 ABI for the `stury` engine across all supported formats, with caller owned arenas and no mutable global state. It covers validation, document inspection, cross format conversion, lossless overlay editing, JSON Schema checks, jq/JSONPath/SQL/XPath queries, streaming HTML rewriting, and Zstandard compression.
 
 ## Building `libstury`
 
@@ -8,13 +8,13 @@ Build a native shared library with Odin (requires Odin `dev-2026-12` / LLVM 22):
 
 ```sh
 # macOS
-odin build capi -build-mode:shared -no-entry-point -collection:stury=. -o:speed -out:build/libstury.dylib
+odin build src/capi -build-mode:shared -no-entry-point -collection:stury=src -o:speed -out:build/libstury.dylib
 
 # Linux
-odin build capi -build-mode:shared -no-entry-point -collection:stury=. -o:speed -out:build/libstury.so
+odin build src/capi -build-mode:shared -no-entry-point -collection:stury=src -o:speed -out:build/libstury.so
 
 # Windows
-odin build capi -build-mode:shared -no-entry-point -collection:stury=. -o:speed -out:build/stury.dll
+odin build src/capi -build-mode:shared -no-entry-point -collection:stury=src -o:speed -out:build/stury.dll
 ```
 
 For static linking, replace `-build-mode:shared` with `-build-mode:static` (`build/libstury.a` / `build/stury.lib`).
@@ -29,7 +29,7 @@ python3 tools/test_capi.py
 
 ### Version
 
-`capi/stury.h` defines `STURY_ABI_VERSION` (`1u`), `STURY_VERSION_MAJOR` (`0`), `STURY_VERSION_MINOR` (`4`), `STURY_VERSION_PATCH` (`1`), and `STURY_VERSION_STRING` (`"0.4.1"`), and exports:
+`src/capi/stury.h` defines `STURY_ABI_VERSION` (`1u`), `STURY_VERSION_MAJOR` (`0`), `STURY_VERSION_MINOR` (`4`), `STURY_VERSION_PATCH` (`1`), and `STURY_VERSION_STRING` (`"0.4.1"`), and exports:
 
 ```c
 const char *stury_version(void);     /* returns static NUL-terminated "0.4.1" */
@@ -181,7 +181,7 @@ Returned by `stury_format_facts(fmt)`, `stury_doc_facts(doc)`, and the optional 
 ## C99 / C\+\+11 quickstart
 
 ```c
-#include "capi/stury.h"
+#include "src/capi/stury.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -326,5 +326,5 @@ For full C and Python bindings covering every exported symbol, see [c_consumer_t
 ## See also
 
 - [Library guide](guide.md): native Odin API
-- [CLI reference](cli.md): `stury` command-line tool
-- [C API internals](internals/capi.md): internal FFI layout assertions and memory design
+- [CLI reference](cli.md): `stury` command line tool
+- [Architecture](architecture.md): layered design and package layout

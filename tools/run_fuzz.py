@@ -20,7 +20,7 @@ import tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import test_capi  # noqa: E402
 
-FUZZ_DIR = test_capi.REPO_ROOT / "fuzz"
+FUZZ_DIR = test_capi.REPO_ROOT / "test" / "fuzz"
 BUILD_FUZZ_DIR = test_capi.REPO_ROOT / "build" / "fuzz"
 
 TARGETS = {
@@ -120,7 +120,7 @@ def main() -> int:
             str(test_capi.CAPI_DIR),
             "-build-mode:shared",
             "-no-entry-point",
-            f"-collection:stury={test_capi.REPO_ROOT}",
+            f"-collection:stury={test_capi.SRC_ROOT}",
             "-o:minimal",
             "-debug",
             "-sanitize:address",

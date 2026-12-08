@@ -5,10 +5,10 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import bench "bench:harness"
-import "stury:arrow"
-import "stury:dsv"
+import "stury:formats/arrow"
+import "stury:formats/dsv"
 import "stury:host"
-import "stury:json"
+import "stury:formats/json"
 import "stury:lib/core/tape"
 
 // Benchmark probe for `stury:arrow`: IPC File & Stream validation, serial & parallel RecordBatch

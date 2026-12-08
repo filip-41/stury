@@ -80,7 +80,9 @@ def probe_imports(probe_path: Path, is_file: bool) -> set[str]:
 
 def _package_files(ids: dict[str, str], pkg: str) -> list[str]:
     """The files a package compiles from: its own directory's, and those of data subdirectories with no `.odin`."""
-    prefix = pkg.rstrip("/") + "/"
+    clean = pkg.rstrip("/")
+    prefixes = (f"src/{clean}/", f"{clean}/")
+    prefix = next((pf for pf in prefixes if any(p.startswith(pf) for p in ids)), prefixes[0])
     own: list[str] = []
     sub: dict[str, list[str]] = {}
     for path in ids:

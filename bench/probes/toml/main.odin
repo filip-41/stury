@@ -9,7 +9,7 @@ import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
-import "stury:toml"
+import "stury:formats/toml"
 
 // Root TOML benchmark probe covering validate, DOM build/read, find/scan, typed unmarshal/marshal,
 // document write, byte-preserving edit/splice, records, and streaming schema check across

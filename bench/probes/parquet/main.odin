@@ -4,10 +4,10 @@ import "core:bytes"
 import "core:fmt"
 import "core:os"
 import bench "bench:harness"
-import "stury:dsv"
+import "stury:formats/dsv"
 import "stury:host"
 import "stury:lib/core/tape"
-import "stury:parquet"
+import "stury:formats/parquet"
 
 // Benchmark probe for `stury:parquet`: validation, serial & parallel RowGroup DOM build,
 // LZ4_RAW & GZIP compressed reads with RLE_DICTIONARY, column-pruned demand scan,

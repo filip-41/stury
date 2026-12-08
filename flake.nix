@@ -42,8 +42,8 @@
           buildPhase = ''
             runHook preBuild
             mkdir -p build
-            odin build cli \
-              -collection:stury=. \
+            odin build src/cli \
+              -collection:stury=src \
               -out:build/stury \
               -o:speed \
               -define:STURY_VERSION=${version} \

@@ -55,7 +55,7 @@ WORKDIR /src
 COPY . .
 
 RUN mkdir -p build/musl-obj \
-    && odin build cli -build-mode:obj -collection:stury=. -out:build/musl-obj/stury.o \
+    && odin build src/cli -build-mode:obj -collection:stury=src -out:build/musl-obj/stury.o \
        -o:speed -define:STURY_VERSION="${VERSION}" -strict-style -warnings-as-errors \
     && musl-gcc -static -Wl,--as-needed -Wl,--gc-sections -s build/musl-obj/*.o -o build/stury -lm -lpthread \
     && ! readelf -l build/stury | grep -q 'INTERP' \

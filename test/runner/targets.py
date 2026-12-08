@@ -10,6 +10,7 @@ import subprocess
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+SRC_ROOT = REPO_ROOT / "src"
 BUILD_DIR = REPO_ROOT / "build"
 CACHE_DIR = BUILD_DIR / "cache"
 
@@ -29,7 +30,7 @@ VET_FLAGS: tuple[str, ...] = (
 )
 
 LINT_FLAGS: tuple[str, ...] = (
-    f"-collection:stury={REPO_ROOT}",
+    f"-collection:stury={SRC_ROOT}",
     *VET_FLAGS,
     "-warnings-as-errors",
     "-terse-errors",
@@ -100,10 +101,10 @@ DSV_TIER_TESTS: tuple[str, ...] = tuple(f"dsv_tests.{n}" for n in (
 ))
 
 TIER_SPECS: dict[str, TierSpec] = {
-    "lib/base/kernel/test": TierSpec("lib/base/kernel/test"),
-    "lib/base/regex/test": TierSpec("lib/base/regex/test", require="::set_v3", x86_test_names=REGEX_TIER_TESTS),
-    "dsv/test": TierSpec(
-        "dsv/test",
+    "src/lib/base/kernel/test": TierSpec("src/lib/base/kernel/test"),
+    "src/lib/base/regex/test": TierSpec("src/lib/base/regex/test", require="::set_v3", x86_test_names=REGEX_TIER_TESTS),
+    "src/formats/dsv/test": TierSpec(
+        "src/formats/dsv/test",
         require="dsv::pass_default_v3:",
         separate_speed=True,
         inlined_skips=(
@@ -112,17 +113,17 @@ TIER_SPECS: dict[str, TierSpec] = {
         ),
         x86_test_names=DSV_TIER_TESTS,
     ),
-    "cbor/test": TierSpec("cbor/test"),
-    "xml/test": TierSpec("xml/test", require="xml::span_v3:"),
-    "json/test": TierSpec("json/test", require="json::string_span_v3:", run_x86_tests=False),
-    "html/test": TierSpec("html/test", require="::stop_at_v3", run_x86_tests=False),
-    "yaml/test": TierSpec("yaml/test", require="yaml::classify_block_v3:", run_x86_tests=False),
-    "engine/test": TierSpec(
-        "engine/test",
+    "src/formats/cbor/test": TierSpec("src/formats/cbor/test"),
+    "src/formats/xml/test": TierSpec("src/formats/xml/test", require="xml::span_v3:"),
+    "src/formats/json/test": TierSpec("src/formats/json/test", require="json::string_span_v3:", run_x86_tests=False),
+    "src/formats/html/test": TierSpec("src/formats/html/test", require="::stop_at_v3", run_x86_tests=False),
+    "src/formats/yaml/test": TierSpec("src/formats/yaml/test", require="yaml::classify_block_v3:", run_x86_tests=False),
+    "src/engine/test": TierSpec(
+        "src/engine/test",
         require="::spine_quote_run_v3",
         separate_speed=True,
         # Under `-use-separate-modules`, polymorphic `json` wrappers split across CUs cannot inline into `kernel` or
-        # `json` helpers (`json/test` checks all `json::*_v3` procs in single-module `-o:speed`).
+        # `json` helpers (`src/formats/json/test` checks all `json::*_v3` procs in single-module `-o:speed`).
         inlined_skips=(
             "json::count_lines_records_v3:",
             "json::st_string_escaped_utf8_v3:",
@@ -209,7 +210,7 @@ def test_defines(
     names: str | None = None,
 ) -> list[str]:
     flags = [
-        f"-collection:stury={REPO_ROOT}",
+        f"-collection:stury={SRC_ROOT}",
         "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
         f"-define:TEST_TIMEOUT_SECONDS={timeout_seconds}",
     ]

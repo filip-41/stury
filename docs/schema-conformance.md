@@ -2,8 +2,8 @@
 
 stury vendors the official [JSON-Schema-Test-Suite](https://github.com/json-schema-org/JSON-Schema-Test-Suite)
 (commit `245a45abc90190c0bff04d97e6d2b541b4bb9f12`, MIT license) at
-`lib/schema/schema/test/conformance/JSON-Schema-Test-Suite/` and runs it in
-[lib/schema/schema/test/conformance_test.odin](../lib/schema/schema/test/conformance_test.odin) as part of
+`src/lib/schema/schema/test/conformance/JSON-Schema-Test-Suite/` and runs it in
+[src/lib/schema/schema/test/conformance_test.odin](../src/lib/schema/schema/test/conformance_test.odin) as part of
 `make check`, `make test`, and CI.
 
 Every compiled schema is verified across all three validation entry points on every test instance:

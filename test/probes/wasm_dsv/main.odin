@@ -1,9 +1,9 @@
 package wasm_dsv_probe
 
-import "stury:dsv"
+import "stury:formats/dsv"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
-import wu "stury:test/wasmutil"
+import wu "stury:testkit/wasmutil"
 
 @(private = "file")
 TOLERANT :: dsv.Options{

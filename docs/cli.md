@@ -1,6 +1,6 @@
 # stury command line
 
-`stury` runs jq 1.8.2 filters, stateless `--sql` queries, RFC 9535 `--jsonpath` queries, W3C XPath 1.0 `--xpath` queries, and `--css` selector queries (with `~<lang>(...)` cross-language embedding) over JSON, JSONC, JSON5, NDJSON, RFC 7464 JSON text sequences, CSV, TSV, plain DSV, TOML, YAML, XML, HTML, CBOR, MessagePack, Apache Arrow IPC, Apache Parquet, Excel (XLSX), and OpenDocument (ODS), with transparent `.gz`, `.zst`, `.zlib`, `.lz4`, `.bz2`, and `.xz` decompression, `--compress` output (`gz`, `zst`, `lz4`), `--zstd-dict` dictionaries, and `--encoding` transcoding. Messages start with `stury:` (filter errors use `jq:` where matching jq), and exit codes match jq ([Errors and exit codes](#errors-and-exit-codes)).
+`stury` queries, edits, validates, and converts structured data from the command line using jq, SQL, JSONPath, XPath, or CSS across JSON, YAML, TOML, XML, HTML, CSV, CBOR, MessagePack, Arrow, Parquet, and spreadsheet formats. Diagnostic messages start with `stury:` (filter errors use `jq:` where matching jq), and exit codes match jq 1.8.2 ([Errors and exit codes](#errors-and-exit-codes)).
 
 Besides running filters, `stury` has nine subcommands:
 
@@ -15,6 +15,9 @@ Besides running filters, `stury` has nine subcommands:
 - **`stury completions`**: prints shell completion scripts for `bash`, `zsh`, or `fish` to stdout.
 
 The examples assume `stury` is on `PATH`. Otherwise build `build/stury` with `make build-cli`.
+
+<details>
+<summary>Full command synopsis</summary>
 
 ```sh
 stury [-c] [-r] [-j] [--raw-output0] [-a] [-S] [-C|-M] [--tab|--indent N] [--unbuffered] [-b]
@@ -91,6 +94,8 @@ stury completions <bash|zsh|fish>
 
 stury -h | -V | --build-configuration
 ```
+
+</details>
 
 ## Quick examples
 
@@ -562,7 +567,7 @@ stury completions fish > ~/.config/fish/completions/stury.fish
 
 ## Differences from jq 1.8.2
 
-`stury` tracks jq 1.8.2 closely (see `jq/divergences.tsv` for the per-test catalog). The intentional differences are:
+`stury` tracks jq 1.8.2 closely (see `src/lang/jq/divergences.tsv` for the per-test catalog). The intentional differences are:
 
 - **Strict RFC 8259 JSON**: `stury` rejects what jq repairs or extends: leading zeros (`01`), lone UTF-16 surrogate escapes (`\uD800`), `NaN` literals in `fromjson`, and invalid UTF-8. Use `--from jsonc` or `--from json5` when reading relaxed JSON.
 - **Exact integers and IEEE 754 doubles (no decNumber)**: Integers are exact (preserving digits past 2^53 in arithmetic, including `+ 0`), whereas non-integer decimals are IEEE 754 `f64` doubles. Decimals outside the `f64` range become infinities rather than arbitrary-precision decimals (`have_decnum` is `false`). Computed negative zero (`-0.0`) preserves its sign as `-0` (input `-0.0` keeps its verbatim spelling, while integer `0 * -1` evaluates to `0`).
@@ -575,9 +580,10 @@ stury completions fish > ~/.config/fish/completions/stury.fish
 
 ## See also
 
+- [Installing stury](install.md): package managers, containers, and CI setup
 - [Library guide](guide.md): using stury from Odin
 - [C API](capi.md): embedding `libstury` from C, C\+\+, and Python
-- [JSON Schema conformance](schema-conformance.md): JSON-Schema-Test-Suite pass matrix (drafts 4–2020-12)
+- [Architecture](architecture.md): layered design and package layout
+- [JSON Schema conformance](schema-conformance.md): JSON-Schema-Test-Suite pass matrix (drafts 4 to 2020-12)
 - [Benchmarks](benchmarks.md): performance measurements
-- [CLI internals](internals/cli.md): internal architecture of the `cli` package
 - Man page: `man ./docs/stury.1`

@@ -2,8 +2,8 @@ package wasm_yaml_probe
 
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
-import wu "stury:test/wasmutil"
-import "stury:yaml"
+import wu "stury:testkit/wasmutil"
+import "stury:formats/yaml"
 
 @(private = "file")
 Sample :: struct {

@@ -7,7 +7,7 @@ import "core:strings"
 import "core:time"
 import "core:os"
 import bench "bench:harness"
-import "stury:html"
+import "stury:formats/html"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 

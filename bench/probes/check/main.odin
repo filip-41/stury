@@ -8,7 +8,7 @@ import bench "bench:harness"
 import "stury:lib/core/tape"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
-import "stury:test/mock"
+import "stury:testkit/mock"
 
 // Format-free `lib/schema/check` probe over a JSON-like mock format.
 //

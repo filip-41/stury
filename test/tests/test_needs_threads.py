@@ -10,7 +10,7 @@ from runner.graph import REPO_ROOT, affected_by, discover_packages, needs_thread
 
 THREAD_SIGNAL = re.compile(r'import\s+(?:\w+\s+)?"(?:core:thread|core:sync[^"]*|stury:host[^"]*)"|\bRunner\b')
 STURY_IMPORT = re.compile(r'import\s+(?:\w+\s+)?"stury:([^"]+)"')
-EXCLUDED = ("lib/base/regex/test", "lib/base/spell/test")
+EXCLUDED = ("src/lib/base/regex/test", "src/lib/base/spell/test")
 
 
 def _texts(pkg: str) -> list[str]:
@@ -26,7 +26,7 @@ def _closure(pkg: str) -> set[str]:
             continue
         seen.add(cur)
         for text in _texts(cur):
-            todo.extend(STURY_IMPORT.findall(text))
+            todo.extend("src/" + imp for imp in STURY_IMPORT.findall(text))
     return seen
 
 

@@ -23,8 +23,9 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CASES = os.path.join(ROOT, "jq", "test", "cases")
-LEDGER = os.path.join(ROOT, "jq", "divergences.tsv")
+SRC_ROOT = os.path.join(ROOT, "src")
+CASES = os.path.join(SRC_ROOT, "lang", "jq", "test", "cases")
+LEDGER = os.path.join(SRC_ROOT, "lang", "jq", "divergences.tsv")
 ODIN = os.environ.get("ODIN", "odin")
 JQ = os.environ.get("JQ", "jq")
 JOBS = int(os.environ.get("ORACLE_JOBS", "8"))
@@ -266,7 +267,7 @@ def run_stury(cases, workdir):
     if os.path.exists(dst):
         os.remove(dst)
     cmd = os.environ.get("ORACLE_WRAP", "").split() + [
-        ODIN, "test", "jq/test", "-o:minimal", f"-collection:stury={ROOT}", "-define:ODIN_TEST_NAMES=jq_tests.oracle_cases",
+        ODIN, "test", "src/lang/jq/test", "-o:minimal", f"-collection:stury={SRC_ROOT}", "-define:ODIN_TEST_NAMES=jq_tests.oracle_cases",
         "-define:TEST_TIMEOUT_SECONDS=3000", f"-out:{BUILD}/oracle-jq",
     ]
     os.makedirs(BUILD, exist_ok=True)

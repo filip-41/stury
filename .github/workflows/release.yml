@@ -97,21 +97,21 @@ jobs:
           maj="${ver%%.*}"
           mkdir -p build/capi
           if [ "$RUNNER_OS" = Windows ]; then
-            odin build cli -collection:stury=. -o:speed -strict-style -warnings-as-errors -resource:cli/stury.rc -extra-linker-flags:/STACK:8388608 -define:STURY_VERSION="$ver" -out:build/stury.exe
-            odin build capi -build-mode:shared -collection:stury=. -o:speed -strict-style -warnings-as-errors -define:STURY_VERSION="$ver" -out:build/capi/stury.dll
+            odin build src/cli -collection:stury=src -o:speed -strict-style -warnings-as-errors -resource:src/cli/stury.rc -extra-linker-flags:/STACK:8388608 -define:STURY_VERSION="$ver" -out:build/stury.exe
+            odin build src/capi -build-mode:shared -collection:stury=src -o:speed -strict-style -warnings-as-errors -define:STURY_VERSION="$ver" -out:build/capi/stury.dll
           elif [ "$IS_MUSL" = "true" ]; then
             mkdir -p build/musl-obj
-            odin build cli -build-mode:obj -collection:stury=. -o:speed $TARGET_FLAGS -strict-style -warnings-as-errors -define:STURY_VERSION="$ver" -out:build/musl-obj/stury.o
+            odin build src/cli -build-mode:obj -collection:stury=src -o:speed $TARGET_FLAGS -strict-style -warnings-as-errors -define:STURY_VERSION="$ver" -out:build/musl-obj/stury.o
             musl-gcc -static -Wl,--as-needed -Wl,--gc-sections -s build/musl-obj/*.o -o build/stury -lm -lpthread
-            odin build capi -build-mode:static -no-entry-point -collection:stury=. -o:speed $TARGET_FLAGS -strict-style -warnings-as-errors -define:STURY_VERSION="$ver" -out:build/capi/libstury.a
+            odin build src/capi -build-mode:static -no-entry-point -collection:stury=src -o:speed $TARGET_FLAGS -strict-style -warnings-as-errors -define:STURY_VERSION="$ver" -out:build/capi/libstury.a
           else
             make build-cli STURY_VERSION="$ver" TARGET_FLAGS="$TARGET_FLAGS"
             if [ "$RUNNER_OS" = macOS ]; then
-              odin build capi -build-mode:shared -no-entry-point -collection:stury=. -o:speed $TARGET_FLAGS -strict-style -warnings-as-errors -define:STURY_VERSION="$ver" -extra-linker-flags:"-Wl,-exported_symbol,_stury_* -Wl,-install_name,@rpath/libstury.${maj}.dylib" -out:"build/capi/libstury.${maj}.dylib"
+              odin build src/capi -build-mode:shared -no-entry-point -collection:stury=src -o:speed $TARGET_FLAGS -strict-style -warnings-as-errors -define:STURY_VERSION="$ver" -extra-linker-flags:"-Wl,-exported_symbol,_stury_* -Wl,-install_name,@rpath/libstury.${maj}.dylib" -out:"build/capi/libstury.${maj}.dylib"
               ln -sf "libstury.${maj}.dylib" build/capi/libstury.dylib
             else
               printf '{\n  global:\n    stury_*;\n  local:\n    *;\n};\n' > build/capi/libstury.map
-              odin build capi -build-mode:shared -no-entry-point -collection:stury=. -o:speed $TARGET_FLAGS -strict-style -warnings-as-errors -define:STURY_VERSION="$ver" -extra-linker-flags:"-Wl,--version-script=build/capi/libstury.map -Wl,-soname,libstury.so.${maj}" -out:"build/capi/libstury.so.${maj}"
+              odin build src/capi -build-mode:shared -no-entry-point -collection:stury=src -o:speed $TARGET_FLAGS -strict-style -warnings-as-errors -define:STURY_VERSION="$ver" -extra-linker-flags:"-Wl,--version-script=build/capi/libstury.map -Wl,-soname,libstury.so.${maj}" -out:"build/capi/libstury.so.${maj}"
               ln -sf "libstury.so.${maj}" build/capi/libstury.so
             fi
           fi
@@ -271,7 +271,7 @@ jobs:
           mkdir -p "$d/capi"
           cp "build/stury$EXE" LICENSE THIRD_PARTY_NOTICES README.md CHANGELOG.md "$d/"
           cp -R docs "$d/"
-          cp capi/stury.h "$d/capi/"
+          cp src/capi/stury.h "$d/capi/"
           if [ "$RUNNER_OS" = Windows ]; then
             cp build/capi/stury.dll "$d/capi/"
             if [ -f build/capi/stury.lib ]; then

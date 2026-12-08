@@ -1,11 +1,11 @@
 package wasm_sql_probe
 
-import "stury:jq"
-import "stury:json"
-import "stury:jsonpath"
+import "stury:lang/jq"
+import "stury:formats/json"
+import "stury:lang/jsonpath"
 import "stury:lib/query"
-import "stury:sql"
-import wu "stury:test/wasmutil"
+import "stury:lang/sql"
+import wu "stury:testkit/wasmutil"
 
 // Freestanding zero-import WebAssembly runtime probe exercising `sql` (including `POWER`,
 // `UNNEST`, `LATERAL`, joins, aggregates, dates) and cross-language `~jq`/`~jsonpath`/`~sql`

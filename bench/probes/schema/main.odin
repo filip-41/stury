@@ -9,7 +9,7 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
 import "stury:lib/schema/schema"
-import "stury:test/mock"
+import "stury:testkit/mock"
 
 // Format-free `lib/schema/schema` probe over a JSON-like mock format; `lab/v1-probes/schema` is its v1 counterpart.
 //

@@ -12,7 +12,7 @@ import "stury:lib/ops/edit"
 import "stury:lib/schema/check"
 import "stury:lib/schema/model"
 import "stury:lib/schema/rules"
-import "stury:yaml"
+import "stury:formats/yaml"
 
 // Root YAML 1.2 benchmark probe covering validate, DOM build/read/query, find/scan, typed unmarshal/marshal,
 // document write (block and flow), byte-preserving edit/splice, sequential and parallel multi-document records,

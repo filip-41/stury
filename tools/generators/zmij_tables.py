@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-OUT_DIR = REPO_ROOT / "lib" / "base" / "spell" / "zmij"
+OUT_DIR = REPO_ROOT / "src" / "lib" / "base" / "spell" / "zmij"
 
 MASK64 = (1 << 64) - 1
 MIN_EXP = -342

@@ -19,7 +19,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SOURCE = Path(__file__).resolve().parent / "data" / "entities.json"
-OUT_DIR = REPO_ROOT / "lib" / "base" / "spell" / "entities"
+OUT_DIR = REPO_ROOT / "src" / "lib" / "base" / "spell" / "entities"
 DIGEST = "d741d877ac77c4194c4ad526b5b4a19aef8dfe411ab840a466891cdbb9f362e6"
 
 

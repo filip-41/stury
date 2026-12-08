@@ -2,8 +2,8 @@ package wasm_toml_probe
 
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
-import wu "stury:test/wasmutil"
-import "stury:toml"
+import wu "stury:testkit/wasmutil"
+import "stury:formats/toml"
 
 @(private = "file")
 Sample :: struct {

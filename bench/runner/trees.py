@@ -28,7 +28,7 @@ BUILD_ROOT = MAIN_CHECKOUT / "build" / "bench"
 TREES_DIR = BUILD_ROOT / "trees"
 # Top-level directories excluded from archived revisions and `stury:` source scans.
 # `bench/` is archived for `--probe-src each`, but is not part of the `stury:` package collection.
-NON_TREE_DIRS = frozenset({"next", "docs", "examples", "tools", "build", "lab", "tmp"})
+NON_TREE_DIRS = frozenset({"next", "docs", "examples", "tools", "build", "lab", "tmp", "playground", "packaging", "fuzz"})
 NON_SOURCE_DIRS = NON_TREE_DIRS | {"bench"}
 LOAD_RE = re.compile(r'#load\(\s*"([^"]+)"')
 

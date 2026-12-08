@@ -3,8 +3,8 @@ package jsonpath_probe
 import "core:fmt"
 import "core:os"
 import bench "bench:harness"
-import "stury:json"
-import "stury:jsonpath"
+import "stury:formats/json"
+import "stury:lang/jsonpath"
 import "stury:lib/query"
 
 // Benchmark probe for `stury:jsonpath` over `bench/fixtures/logs.json`, `nested.json`, and `wide.json`.

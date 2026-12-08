@@ -1,10 +1,10 @@
 package wasm_html_probe
 
 import "core:time"
-import "stury:html"
+import "stury:formats/html"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
-import wu "stury:test/wasmutil"
+import wu "stury:testkit/wasmutil"
 
 @(private = "file")
 Item :: struct {

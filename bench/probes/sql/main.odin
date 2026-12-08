@@ -5,14 +5,14 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import bench "bench:harness"
-import "stury:dsv"
+import "stury:formats/dsv"
 import "stury:engine"
 import "stury:host"
-import "stury:jq"
-import "stury:json"
+import "stury:lang/jq"
+import "stury:formats/json"
 import "stury:lib/core/tape"
 import "stury:lib/query"
-import "stury:sql"
+import "stury:lang/sql"
 
 // Benchmark probe for `stury:sql`: compilation & planning, SELECT/WHERE filtering over JSON & CSV,
 // GROUP BY + HAVING aggregation, ORDER BY + LIMIT, hash JOIN against auxiliary tables,

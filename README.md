@@ -12,7 +12,7 @@
 [![Playground](https://img.shields.io/badge/playground-try%20in%20browser-3a56d4)](https://filip-41.github.io/stury/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-`stury` is a jq-compatible CLI and library for JSON, YAML, TOML, XML, HTML, CSV, CBOR, MessagePack, Arrow, Parquet, Excel, and ODS. It runs jq, SQL, JSONPath, XPath, and CSS queries across formats, inspects columnar/spreadsheet metadata (`stury inspect`), edits files in place without disturbing comments or formatting, and checks data against JSON Schema, SQL DDL, and XSD.
+Query, losslessly edit, validate, and convert JSON, YAML, TOML, XML, CSV, Parquet, and other formats using one tool.
 
 Try it in the [browser playground](https://filip-41.github.io/stury/) (the real CLI compiled to WebAssembly, running locally in your tab). Every sample file used below lives in [docs/demo/files](docs/demo/files).
 
@@ -73,7 +73,7 @@ uv tool install stury               # or: pipx install stury
 uvx stury '.version' package.json   # run once without installing
 ```
 
-Release archives (`darwin`/`linux` `amd64`/`arm64`, `windows-amd64`) are on [GitHub Releases](https://github.com/filip-41/stury/releases). Shell completions: `stury completions bash|zsh|fish`. To build from source, install [Odin](https://odin-lang.org/docs/install/) `dev-2026-12` on LLVM 22 and run `make build-cli`.
+Release archives are on [GitHub Releases](https://github.com/filip-41/stury/releases). See [docs/install.md](docs/install.md) for Linux packages, Docker, Nix, Windows, CI actions, and building from source.
 
 ---
 
@@ -81,12 +81,14 @@ Release archives (`darwin`/`linux` `amd64`/`arm64`, `windows-amd64`) are on [Git
 
 ### Query and convert across formats
 
-Run jq, stateless `--sql` (including window functions `OVER()`, `WITH RECURSIVE`, correlated subqueries, `PIVOT`/`UNPIVOT`, and `DESCRIBE`/`SUMMARIZE`), RFC 9535 `--jsonpath`, W3C XPath 1.0 (`--xpath`), or `--css` (`pup` display specifiers like `json{}`, `text{}`, `attr{href}`, `html{}`) on any format, and compose them with `~jq(...)`, `~sql(...)`, `~jsonpath(...)`, `~css(...)`, and `~xpath(...)`. Conversions carry comments, tags, and datetimes wherever the target format supports them (`--facts` lists anything dropped; `--root NAME` wraps arbitrary values or streams into valid XML, `--xinclude` expands sandboxed XIncludes, and `--to parquet` supports nested structs and lists).
+Query any supported format with jq, SQL, JSONPath, XPath, or CSS, and convert between formats while keeping comments, tags, and dates where the target allows.
 
 ![Querying CSV with SQL, converting TOML to YAML with comments intact, and round-tripping through Parquet](docs/demo/formats.gif)
 
 <details>
-<summary>Inputs and commands (SQL, JSONPath, XML/HTML, Parquet, Excel)</summary>
+<summary>Details and examples (SQL, JSONPath, XML/HTML, Parquet, joins)</summary>
+
+Supports jq, stateless `--sql` (window functions `OVER()`, `WITH RECURSIVE`, correlated subqueries, `PIVOT`/`UNPIVOT`, `DESCRIBE`/`SUMMARIZE`), RFC 9535 `--jsonpath`, W3C XPath 1.0 (`--xpath`), and `--css` (`pup` display specifiers like `json{}`, `text{}`, `attr{href}`, `html{}`). Compose query languages with `~jq(...)`, `~sql(...)`, `~jsonpath(...)`, `~css(...)`, and `~xpath(...)`. Use `--facts` to list anything dropped during conversion, `--root NAME` to wrap values into XML, and `--xinclude` for sandboxed XIncludes.
 
 ```console
 $ cat cities.csv
@@ -145,12 +147,14 @@ $ stury --with o=owners.csv -c '.services[] | hash_join($o; .team; .team) | {nam
 
 ### Edit configs and HTML without losing comments
 
-`stury edit` writes back only the values your filter (or `--patch` / `--merge-patch`) changed and copies every untouched byte verbatim. Comments, indentation, key order, and unclosed HTML tags stay as written. Use `-i` to edit in place, `--diff` to preview, or `--check` in CI.
+`stury edit` writes back only targeted values and copies every untouched byte verbatim, keeping comments, indentation, key order, and unclosed HTML tags intact.
 
 ![Editing YAML and HTML while preserving comments, spacing, and unclosed tags](docs/demo/edit.gif)
 
 <details>
-<summary>Inputs and commands (YAML, JSONC, HTML, patches, fmt)</summary>
+<summary>Details and examples (YAML, JSONC, HTML, patches)</summary>
+
+Supports jq update filters, `--patch`, and `--merge-patch`. Use `-i` to edit in place, `--diff` to preview, or `--check` in CI.
 
 ```console
 $ cat deploy.yaml
@@ -187,14 +191,16 @@ $ stury edit '(css("a.ad") | .&href) = "/sale"' page.html
 
 </details>
 
-### Validate data, check filters, and catch breaking changes in CI
+### Validate data and catch breaking changes in CI
 
-`stury check` validates any format against JSON Schema (drafts 4–2020-12), SQL `CREATE TABLE` DDL, or XML XSD/DTD. You can also statically check jq, SQL, and JSONPath filters against a schema before data exists (unknown-property checks apply to closed object schemas such as `"additionalProperties": false`, DDL, or XSD), generate fixtures (`schema sample`), infer schemas (`schema infer`), diff documents or inferred shapes (`diff --shape`), and prove backward/forward schema compatibility (`schema diff --compat`).
+`stury check` validates any format against JSON Schema, SQL DDL, or XSD with exact file, line, and column diagnostics, and checks schema compatibility across versions.
 
 ![Validating NDJSON against JSON Schema, catching a typo in a jq filter, and proving schema compatibility](docs/demo/schema.gif)
 
 <details>
-<summary>Inputs and commands (JSON Schema, SQL DDL, XSD, stury.toml, baselines, diff)</summary>
+<summary>Details and examples (JSON Schema, DDL, XSD, filter checks, CI reports, baselines)</summary>
+
+Supports JSON Schema drafts 4 to 2020-12, SQL `CREATE TABLE` DDL, and XML XSD/DTD. Also statically checks jq, SQL, and JSONPath filters against closed schemas (`"additionalProperties": false`, DDL, XSD), generates sample fixtures (`schema sample`), infers schemas (`schema infer`), diffs shapes (`diff --shape`), and checks backward/forward compatibility (`schema diff --compat`).
 
 ```console
 $ cat users.ndjson
@@ -249,14 +255,16 @@ GitHub Action: [action.yml](action.yml). Pre-commit hooks: [.pre-commit-hooks.ya
 
 </details>
 
-### Dirty logs, large streams, and multi-file runs
+### Handle dirty logs and large streams
 
-Input is strict by default. For messy logs, `--skip-bad` reports malformed records and keeps going while `--quarantine FILE` writes the bad records out as structured JSONL. `--explain` prints the scan plan, and `--each` runs across multiple files with filenames prefixed:
+Skip or quarantine malformed records, run across directories, and scale large streams across CPU cores automatically.
 
 ![Skipping and quarantining bad NDJSON records, explaining a partial scan plan, and querying across files](docs/demo/logs.gif)
 
 <details>
-<summary>Inputs and commands (--skip-bad, --quarantine, --explain, --each)</summary>
+<summary>Details and examples (bad records, multi file runs, compression, limits)</summary>
+
+Input is strict by default. Use `--skip-bad` to keep going past malformed records, `--quarantine FILE` to write them out as structured JSONL, `--explain` to inspect the scan plan, and `--each` to run across multiple files.
 
 ```console
 $ cat events.ndjson
@@ -286,41 +294,48 @@ project/deploy/web.yaml:{"image":"web:1.4","replicas":3}
 project/deploy/worker.yaml:{"image":"worker:2.0","replicas":0}
 ```
 
-</details>
-
 - Multi-record inputs (NDJSON, CSV, Parquet RowGroups, large arrays) and multi-file runs auto-scale across cores (`--threads N` overrides; output order is deterministic).
-- `.gz`, `.zst` (including `--zstd-dict`), `.zlib`, `.lz4`, `.bz2`, and `.xz` inputs decompress on the fly (`--decompress`), `--compress gz|zst|lz4|auto` compresses output, and `--encoding` transcodes UTF-16/UTF-32/Latin-1/Windows-1252. `--follow` tails growing files, `--each` runs across directories/globs, `stury inspect` summarizes Parquet/Arrow/XLSX/ODS/CSV metadata, and `--explain` shows the query plan.
+- `.gz`, `.zst` (including `--zstd-dict`), `.zlib`, `.lz4`, `.bz2`, and `.xz` inputs decompress on the fly (`--decompress`), `--compress gz|zst|lz4|auto` compresses output, and `--encoding` transcodes UTF-16/UTF-32/Latin-1/Windows-1252. `--follow` tails growing files, and `stury inspect` summarizes Parquet/Arrow/XLSX/ODS/CSV metadata.
 - Untrusted input can be bounded with `--max-memory`, `--max-depth`, `--max-nodes`, and `--max-steps`. `stury serve --socket PATH` keeps compiled filters and schemas warm over a local Unix socket.
+
+</details>
 
 ---
 
 ## Formats
 
+Supports JSON (JSONC, JSON5, NDJSON), YAML, TOML, XML, HTML, CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS, plus table and Markdown output.
+
+<details>
+<summary>Full format matrix, compression, and edit support</summary>
+
 Every format below supports strict `validate`, DOM `build`, `write`, and typed Odin `unmarshal`/`marshal`. Each row corresponds to an independent Odin package you can import on its own (or access dynamically through `stury:stury`).
 
 | Format (`package`) | Specs (`--from` / `--to`) | Facts | Edit | Scan / Parallel | `unmarshal` / `marshal` |
 | --- | --- | --- | --- | --- | :---: |
-| JSON (`stury:json`) | `json` (`ndjson`, `json-seq`), `jsonc`, `json5` | Comments (`jsonc`, `json5`) | Lossless | Partial scan; parallel lines, seq, arrays | ✓ |
-| YAML (`stury:yaml`) | `yaml` (1.2; `--yaml-schema 1.1`), `yaml:merge` | Comments, tags, anchors, aliases, styles, directives | Lossless (multi-doc) | Partial scan; multi-doc stream | ✓ |
-| TOML (`stury:toml`) | `toml` (1.1), `toml1.0` | Comments, tags (dates/times), styles | Lossless | Full doc | ✓ |
-| XML (`stury:xml`) | `xml` (1.0) | Comments, attributes, namespaces, PIs, doctype, directives | Lossless | Partial scan | ✓ |
-| HTML (`stury:html`) | `html` (HTML5), `html:fragment` | Comments, attributes, namespaces, PIs, doctype | Lossless | Full doc | ✓ |
-| DSV (`stury:dsv`) | `csv`, `tsv`, `plain` | Comments (head/foot with `--comment`) | Lossless | Partial scan; parallel rows | ✓ |
-| CBOR (`stury:cbor`) | `cbor`, `cbor:preferred`, `cbor:deterministic`, `cbor:length_first` | Numeric tags (`tag_number`) | Lossless (multi-doc) | Partial scan; parallel arrays, multi-doc | ✓ |
-| MessagePack (`stury:msgpack`) | `msgpack`, `msgpack:compact` | Ext tags (`tag`, `tag_number`) | Lossless (multi-doc) | Partial scan; multi-doc | ✓ |
-| Arrow IPC (`stury:arrow`) | `arrow` (file), `arrow:stream` | None | Rewrite only | Column-pruned scan | ✓ |
-| Parquet (`stury:parquet`) | `parquet` | None | Rewrite only | Column-pruned scan; parallel RowGroups | ✓ |
-| Spreadsheets (`stury:sheet`) | `xlsx`, `ods` (`--sheet`, `--all-sheets`) | None | Rewrite only | Row scan | ✓ |
+| JSON (`stury:formats/json`) | `json` (`ndjson`, `json-seq`), `jsonc`, `json5` | Comments (`jsonc`, `json5`) | Lossless | Partial scan; parallel lines, seq, arrays | ✓ |
+| YAML (`stury:formats/yaml`) | `yaml` (1.2; `--yaml-schema 1.1`), `yaml:merge` | Comments, tags, anchors, aliases, styles, directives | Lossless (multi-doc) | Partial scan; multi-doc stream | ✓ |
+| TOML (`stury:formats/toml`) | `toml` (1.1), `toml1.0` | Comments, tags (dates/times), styles | Lossless | Full doc | ✓ |
+| XML (`stury:formats/xml`) | `xml` (1.0) | Comments, attributes, namespaces, PIs, doctype, directives | Lossless | Partial scan | ✓ |
+| HTML (`stury:formats/html`) | `html` (HTML5), `html:fragment` | Comments, attributes, namespaces, PIs, doctype | Lossless | Full doc | ✓ |
+| DSV (`stury:formats/dsv`) | `csv`, `tsv`, `plain` | Comments (head/foot with `--comment`) | Lossless | Partial scan; parallel rows | ✓ |
+| CBOR (`stury:formats/cbor`) | `cbor`, `cbor:preferred`, `cbor:deterministic`, `cbor:length_first` | Numeric tags (`tag_number`) | Lossless (multi-doc) | Partial scan; parallel arrays, multi-doc | ✓ |
+| MessagePack (`stury:formats/msgpack`) | `msgpack`, `msgpack:compact` | Ext tags (`tag`, `tag_number`) | Lossless (multi-doc) | Partial scan; multi-doc | ✓ |
+| Arrow IPC (`stury:formats/arrow`) | `arrow` (file), `arrow:stream` | None | Rewrite only | Column-pruned scan | ✓ |
+| Parquet (`stury:formats/parquet`) | `parquet` | None | Rewrite only | Column-pruned scan; parallel RowGroups | ✓ |
+| Spreadsheets (`stury:formats/sheet`) | `xlsx`, `ods` (`--sheet`, `--all-sheets`) | None | Rewrite only | Row scan | ✓ |
 
 - **Output-only renderers:** `--to table` (aligned text table) and `--to markdown` (Markdown pipe table).
 - **Compression & encoding:** `.gz`, `.zst` (with optional `--zstd-dict`), `.zlib`, `.lz4`, `.bz2`, and `.xz` inputs decompress automatically for all formats (128 MiB max Zstd window, bounded by `--max-memory` / 256 MiB default); `--compress gz|zst|lz4|auto` compresses output, and `--encoding` transcodes UTF-16/UTF-32/Latin-1/Windows-1252.
 - **Edits:** lossless formats splice only changed bytes back into the original input (refusing edits that cannot keep layout unless `--reflow` is set); rewrite-only formats must be written whole via `--to` or `write`.
 
+</details>
+
 ---
 
 ## Differences from jq 1.8.2
 
-jq 1.8.2's answers, messages, and exit codes are the baseline ([jq/divergences.tsv](jq/divergences.tsv), [docs/cli.md](docs/cli.md#differences-from-jq-182)):
+jq 1.8.2's answers, messages, and exit codes are the baseline ([src/lang/jq/divergences.tsv](src/lang/jq/divergences.tsv), [docs/cli.md](docs/cli.md#differences-from-jq-182)):
 
 - Strict JSON by default: `01`, `NaN`, lone surrogates, and invalid UTF-8 fail instead of being repaired (pass `--from jsonc` or `--from json5` for relaxed JSON).
 - Exact 64-bit integers beyond `2^53`; other numbers are IEEE 754 doubles (no decNumber).
@@ -331,55 +346,25 @@ jq 1.8.2's answers, messages, and exit codes are the baseline ([jq/divergences.t
 
 ## Performance
 
-Validation does not allocate, selective queries decode only the paths a filter reads, and `stury edit` copies untouched byte ranges directly. Measured on an Apple M5 Max (18 cores, `arm64` NEON, Odin `dev-2026-12:709b1cf` / LLVM 22 `-o:speed`, strict validation, 0 parity diffs).
-
-### CLI (median wall time, lower is better)
-
-Warmed `--version` startup is `1.4 ms` (`jaq` `1.9 ms`, `jq` `2.1 ms`). Single-document YAML, TOML, XML, and HTML queries run on 1 thread; multi-record inputs scale across cores automatically (`--threads 1` forces single-threaded).
-
-| Job | Input | `stury` (1T) | `stury` (18T) | Other tools |
-| --- | ---: | ---: | ---: | --- |
-| Query NDJSON logs | 32 MiB | 31.1 ms | 7.6 ms | `jaq` 232 ms, `jq` 253 ms, `gojq` 415 ms |
-| Validate NDJSON | 32 MiB | 10.5 ms | 4.0 ms | `jaq` 131 ms, `gojq` 211 ms, `jq` 237 ms |
-| Pick 3 keys from wide JSON | 8 MiB | 4.8 ms | — | `jaq` 43.7 ms, `gojq` 87.6 ms, `jq` 96.8 ms |
-| Sparse nested JSON query | 16 MiB | 9.3 ms | — | `jaq` 97.2 ms, `gojq` 140 ms, `jq` 180 ms |
-| Filter CSV rows | 16 MiB | 8.8 ms | 3.9 ms | `qsv` 34.9 ms, `mlr` 174 ms, `jq` 225 ms |
-| Convert CSV to typed JSON | 16 MiB | 20.6 ms | 5.3 ms | `mlr` 261 ms |
-| Query YAML | 7.9 MiB | 19.8 ms | — | `dasel` 380 ms |
-| Query TOML | 3.1 MiB | 4.6 ms | — | `dasel` 41.7 ms |
-| Count XML records | 11.3 MiB | 14.5 ms | — | `xmllint` 66.3 ms |
-| Select HTML table cell | 7.9 MiB | 44.8 ms | — | `htmlq` 146 ms |
-
-### Library (1 thread, higher is better)
-
-| Workload | `stury` | Against peers (geomean) |
-| --- | ---: | --- |
-| JSON DOM build (11 shapes, lazy strings) | 1.6–27.6 GB/s | 2.1× `simdjson` (NEON), 2.3× `yyjson`, 2.3× `sonic-rs` |
-| Streaming NDJSON validate (`logs`) | 6.8 GB/s | 2.3× `simdjson parse_many` (36.7 GB/s at 6T) |
-| JSON Schema check (18 schemas) | up to 3.3 GB/s | 2.7× `Blaze`, 3.6× `jsonschema-rs`, 6.2× `boon` (16 schemas) |
-| TOML / YAML / XML / HTML DOM build | 0.29–2.28 GB/s | 7.1× Rust `toml`, 1.8× `rapidyaml`, 6.3× `libxml2`, 1.14× `lexbor` |
-| CBOR / MessagePack DOM build | 2.5–6.7 GB/s | 4.0× `minicbor`, 6.7× `rmpv`, 8.4× `msgspec` |
-| Lossless byte-preserving edit | 13.4–35.7 GB/s | 43× `toml_edit`, 52× `lol_html` |
-
-Where peers win: `simdjson` builds JSON DOMs faster on AVX-512 x86-64 CPUs (stury dispatches up to AVX2), `html5ever` and `lexbor` serialize HTML faster, and non-validating `pugixml` builds some XML trees faster. Full results, tool versions, and methodology are in [docs/benchmarks.md](docs/benchmarks.md).
+`stury` ships as a single native binary. Validation does not allocate, selective queries skip unread fields, `stury edit` copies untouched byte ranges directly, and large streams scale across cores automatically. Methodology and figures are in [docs/benchmarks.md](docs/benchmarks.md).
 
 ---
 
 ## Library, C ABI, and WebAssembly
 
-Clone stury and pass `-collection:stury=vendor/stury`. Import `stury:stury` for dynamic dispatch across all formats, or individual packages (`stury:json`, `stury:yaml`, `stury:toml`, `stury:parquet`, `stury:sheet`, `stury:jq`, `stury:sql`, `stury:lib/schema/model`, …) for dead-stripping. There is no mutable global state (only read-once CPU/page-size probes), and `validate` does not allocate.
+Clone stury and pass `-collection:stury=vendor/stury/src`. Import `stury:stury` for dynamic dispatch across all formats, or individual packages (`stury:formats/json`, `stury:formats/yaml`, `stury:formats/toml`, `stury:formats/parquet`, `stury:formats/sheet`, `stury:lang/jq`, `stury:lang/sql`, `stury:lib/schema/model`, …) for dead-stripping. There is no mutable global state (only read-once CPU/page-size probes), and `validate` does not allocate.
 
-<details open>
+<details>
 <summary><b>Odin (<code>stury:stury</code>)</b></summary>
 
 ```odin
 package main
 
 import "core:fmt"
-import "stury:json"
+import "stury:formats/json"
 import "stury:lib/core/tape"
 import "stury:stury"
-import "stury:toml"
+import "stury:formats/toml"
 
 main :: proc() {
 	src := transmute([]u8)string("# service\n[server]\nport = 8080\n")
@@ -417,10 +402,10 @@ main :: proc() {
 <details>
 <summary><b>C99 / C++11 / Python (<code>libstury</code>) and WebAssembly</b></summary>
 
-`capi/stury.h` provides a C99/C11/C\+\+11 ABI with caller-owned arenas and no mutable global state — covering multi-format validation/conversion, lossless overlays, JSON Schema, jq/JSONPath/SQL/XPath queries, streaming HTML rewriting (`lol_html`-style), and Zstandard dictionary/frame compression & decompression (`make test-capi`; see [docs/capi.md](docs/capi.md)):
+`src/capi/stury.h` provides a C99/C11/C\+\+11 ABI with caller-owned arenas and no mutable global state — covering multi-format validation/conversion, lossless overlays, JSON Schema, jq/JSONPath/SQL/XPath queries, streaming HTML rewriting (`lol_html`-style), and Zstandard dictionary/frame compression & decompression (`make test-capi`; see [docs/capi.md](docs/capi.md)):
 
 ```c
-#include "capi/stury.h"
+#include "src/capi/stury.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -453,33 +438,36 @@ Core and format packages build for freestanding `wasm32` with SIMD128 (`make tes
 
 | Page | Covers |
 | --- | --- |
+| [docs/install.md](docs/install.md) | Package managers, containers, CI integrations, and building from source |
 | [docs/cli.md](docs/cli.md) | CLI options, subcommands, formats, facts, and differences from jq |
-| [docs/guide.md](docs/guide.md) | Odin library packages and APIs by task and by format |
-| [docs/capi.md](docs/capi.md) | `libstury` C99/C11/C\+\+11 ABI, arena lifetimes, and Python `ctypes` |
-| [docs/benchmarks.md](docs/benchmarks.md) | Full benchmark figures, methodology, peer versions, and trade-offs |
-| [docs/schema-conformance.md](docs/schema-conformance.md) | JSON-Schema-Test-Suite pass matrix (drafts 4–2020-12) |
-| [docs/internals/README.md](docs/internals/README.md) | Tape architecture, SIMD kernels, writers, overlays, query VM, and schema engine |
-| [playground/README.md](playground/README.md) | Browser playground architecture, local server, and WASI build |
-| [docs/releasing.md](docs/releasing.md) | Release process, packaging, and binary distribution |
-| [bench/README.md](bench/README.md) | Deterministic A/B harness (`stury-bench`) and `bench/peer/` cross-tool suite |
-| [fuzz/README.md](fuzz/README.md) | libFuzzer / AFL\+\+ parser, editor, query, and schema fuzzing harnesses |
+| [docs/guide.md](docs/guide.md) | Odin library packages and APIs |
+| [docs/capi.md](docs/capi.md) | `libstury` C99/C11/C\+\+11 ABI and Python `ctypes` |
+| [docs/architecture.md](docs/architecture.md) | Layered design and package layout |
+| [docs/benchmarks.md](docs/benchmarks.md) | Benchmark figures, methodology, and where peers win |
 | [CHANGELOG.md](CHANGELOG.md) | Release history |
 
 ## Development
 
-Requires Odin `dev-2026-12` on LLVM 22 (`ODIN=/path/to/odin` when not on `PATH`). `test/`, `bench/`, and `tools/` are [uv](https://docs.astral.sh/uv/) projects. Run `make help` for all targets.
+Requires Odin `dev-2026-12` on LLVM 22 (`ODIN=/path/to/odin` when not on `PATH`). Run `make help` for all targets.
 
 ```sh
-make build-cli       # optimized CLI at build/stury (-o:speed)
-make check           # fast edit loop (layers, due host tests, cross-checks)
-make lint            # layer rules, multi-target vet, x86 tiers, Wasm, probes, tables
-make test            # host tests, x86-64 tiers (or Rosetta), Wasm runtime
+make build-cli       # build build/stury (-o:speed)
+make check           # fast edit loop
+make test            # full test suite
+```
+
+<details>
+<summary>More development targets</summary>
+
+```sh
+make lint            # layer rules, multi-target vet, x86 tiers, Wasm
 make test-capi       # build libstury and run C/C++/Python/ASan smoke tests
-make test-gates      # bounded-RSS, 100k-deep, and oracle invariant gates
+make test-gates      # bounded-RSS, deep-stack, and oracle invariant gates
 make playground      # browser playground site at build/playground
-make gate            # full merge gate
 make bench-ab        # A/B affected probes across HEAD vs worktree
 ```
+
+</details>
 
 ## License
 

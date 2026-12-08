@@ -1,10 +1,10 @@
 package wasm_cbor_probe
 
-import "stury:cbor"
+import "stury:formats/cbor"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import "stury:lib/schema/model"
-import wu "stury:test/wasmutil"
+import wu "stury:testkit/wasmutil"
 
 @(private = "file")
 TOLERANT :: cbor.Options{

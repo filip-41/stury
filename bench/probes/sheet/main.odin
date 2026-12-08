@@ -4,9 +4,9 @@ import "core:bytes"
 import "core:fmt"
 import "core:os"
 import bench "bench:harness"
-import "stury:dsv"
+import "stury:formats/dsv"
 import "stury:lib/core/tape"
-import "stury:sheet"
+import "stury:formats/sheet"
 
 // Benchmark probe for `stury:sheet`: XLSX and ODS `validate`, `build`, demand `scan`, and `write`.
 // Spreadsheet fixtures are generated in setup via `sheet.write_to` from an inferred prefix of

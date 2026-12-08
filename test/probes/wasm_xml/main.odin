@@ -2,8 +2,8 @@ package wasm_xml_probe
 
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
-import wu "stury:test/wasmutil"
-import "stury:xml"
+import wu "stury:testkit/wasmutil"
+import "stury:formats/xml"
 
 @(private = "file")
 Item :: struct {

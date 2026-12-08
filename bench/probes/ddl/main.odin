@@ -8,7 +8,7 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/check"
 import "stury:lib/schema/ddl"
 import "stury:lib/schema/rules"
-import "stury:test/mock"
+import "stury:testkit/mock"
 
 // `lib/schema/ddl` probe over SQL texts the probe writes: a PostgreSQL application schema with the statements a
 // `pg_dump` puts around it, a MySQL dump whose rows the reader skips, a wide table, many tables with the last one

@@ -1,18 +1,16 @@
-# `git archive` ships the format and query packages (`json/`, `yaml/`, `toml/`, `dsv/`, `xml/`, `html/`, `cbor/`,
-# `msgpack/`, `jq/`, `jsonpath/`), shared libraries and entry points (`lib/`, `engine/`, `stury/`, `capi/`, `cli/`,
-# `render/`, `host/`), the test runner and suites (`test/`, `testkit/`), the benchmark harness (`bench/`), the
-# generators and packaging tools (`tools/`), the docs (`docs/`), the `Makefile`, and the licences. From it `make lint`
+# `git archive` ships the source tree (`src/`), tests (`test/`), benchmarks (`bench/`),
+# tooling (`tools/`), docs (`docs/`), the `Makefile`, and the licences. From it `make lint`
 # and `make test` run.
 /.github/ export-ignore
 # Generated lookup tables are raw binary blobs (`#load`); never convert line endings on checkout.
 *.bin binary
 # Conformance cases and test vectors are compared byte for byte, so a checkout keeps their line ends as committed.
-/json/test/conformance/** -text
-/toml/test/conformance/** -text
-/xml/test/conformance/cases.tsv -text
-/yaml/test/suite/** -text
-/cbor/test/vectors/** -text
-/html/test/conformance/html5lib/** -text
-/html/test/conformance/wpt/** -text
-/jq/test/cases/** -text
+/src/formats/json/test/conformance/** -text
+/src/formats/toml/test/conformance/** -text
+/src/formats/xml/test/conformance/cases.tsv -text
+/src/formats/yaml/test/suite/** -text
+/src/formats/cbor/test/vectors/** -text
+/src/formats/html/test/conformance/html5lib/** -text
+/src/formats/html/test/conformance/wpt/** -text
+/src/lang/jq/test/cases/** -text
 /tools/generators/data/entities.json -text

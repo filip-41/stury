@@ -7,7 +7,6 @@ wheels/
 !dist-docker/
 bench/
 docs/demo/
-fuzz/
 lab/
 playground/
 test/

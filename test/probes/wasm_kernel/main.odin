@@ -2,7 +2,7 @@ package wasm_kernel_probe
 
 import "base:intrinsics"
 import k "stury:lib/base/kernel"
-import wu "stury:test/wasmutil"
+import wu "stury:testkit/wasmutil"
 
 // Freestanding WebAssembly runtime probe exercising `lib/base/kernel` under both `NO_SIMD` (scalar) and `simd128`.
 // Returns 0 on pass or a non-zero step code identifying the first failure.

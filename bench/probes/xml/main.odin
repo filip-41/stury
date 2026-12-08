@@ -9,7 +9,7 @@ import bench "bench:harness"
 import "stury:host"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
-import "stury:xml"
+import "stury:formats/xml"
 
 // Root XML benchmark probe covering validate (seq + par), DOM build/read (seq + par, including external-only
 // `<!DOCTYPE ... SYSTEM>` nasa.xml, attributes-heavy osm-beatty.xml, logs.xml, sitemap, and deep-nested),

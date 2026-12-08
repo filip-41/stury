@@ -1,10 +1,10 @@
 package wasm_arrow_probe
 
-import "stury:arrow"
+import "stury:formats/arrow"
 import "stury:lib/base/zstd"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
-import wu "stury:test/wasmutil"
+import wu "stury:testkit/wasmutil"
 
 @(private = "file")
 Row :: struct {

@@ -9,8 +9,8 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
 import "stury:lib/schema/xsd"
-import "stury:test/mock"
-import "stury:xml"
+import "stury:testkit/mock"
+import "stury:formats/xml"
 
 // `lib/schema/xsd` probe covering XSD 1.0/1.1 compilation (from pre-built XML doc and end-to-end from XML bytes),
 // DTD compilation (with parameter entities, conditional sections, mixed content, and wide schemas), and

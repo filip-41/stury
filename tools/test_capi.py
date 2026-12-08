@@ -16,7 +16,8 @@ import tempfile
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-CAPI_DIR = REPO_ROOT / "capi"
+SRC_ROOT = REPO_ROOT / "src"
+CAPI_DIR = SRC_ROOT / "capi"
 SMOKE_DIR = REPO_ROOT / "tools" / "capi_smoke"
 C_TEST_SRC = SMOKE_DIR / "c_consumer_test.c"
 PY_SMOKE = SMOKE_DIR / "test_pystury.py"
@@ -179,7 +180,7 @@ def main() -> int:
         raise SystemExit("C/C++ compiler (clang/clang++ or cc/c++) not found in PATH")
 
     soname_file, link_file, soname_id = shared_names()
-    collection = f"-collection:stury={REPO_ROOT}"
+    collection = f"-collection:stury={SRC_ROOT}"
     BUILD_CAPI_DIR.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(dir=BUILD_CAPI_DIR, prefix="run-") as tmp_str:

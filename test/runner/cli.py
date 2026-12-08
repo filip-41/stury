@@ -40,6 +40,7 @@ from .targets import (
     HOST_OS,
     LINT_FLAGS,
     REPO_ROOT,
+    SRC_ROOT,
     TIER_SPECS,
     TierSpec,
     find_llvm_tool,
@@ -208,7 +209,15 @@ def _match_pkgs(available: tuple[str, ...], wanted: list[str]) -> tuple[str, ...
     if not wanted:
         return available
     norm = [w.rstrip("/") for w in wanted]
-    return tuple(p for p in available if any(p == w or p.startswith(w + "/") for w in norm))
+    def _hit(p: str, w: str) -> bool:
+        if p == w or p.startswith(w + "/"):
+            return True
+        if p.startswith("src/"):
+            sp = p[4:]
+            if sp == w or sp.startswith(w + "/"):
+                return True
+        return False
+    return tuple(p for p in available if any(_hit(p, w) for w in norm))
 
 
 def _discover_bench_targets() -> list[tuple[str, Path, bool, bool]]:
@@ -287,10 +296,11 @@ def _check_jobs(
         add_check(p, None)
         for tgt in cross_targets:
             add_check(p, tgt)
-        if p.startswith("lib/base/"):
+        sp = p[4:] if p.startswith("src/") else p
+        if sp.startswith("lib/base/"):
             for tgt in FREESTANDING_TARGETS:
                 add_check(p, tgt)
-        elif p.startswith(("lib/core/", "lib/ops/", "lib/schema/", "lib/codec/")) or p in QUERY_FRONTENDS:
+        elif sp.startswith(("lib/core/", "lib/ops/", "lib/schema/", "lib/codec/")) or sp in QUERY_FRONTENDS:
             # Format packages use `#must_tail` (needing `-target-features:tail-call`, which `odin check` does not
             # accept) and are built and executed on wasm32 via `test/probes/wasm_*`.
             add_check(p, "freestanding_wasm32")
@@ -301,10 +311,10 @@ def _check_jobs(
         for tgt in cross_targets:
             add_check(p, tgt)
 
-    if pkgs.has_cli and (not pkg_filter or _match_pkgs(("cli",), pkg_filter)):
-        add_check("cli", None, entry_point=True)
+    if pkgs.has_cli and (not pkg_filter or _match_pkgs(("src/cli",), pkg_filter)):
+        add_check("src/cli", None, entry_point=True)
         for tgt in cross_targets:
-            add_check("cli", tgt, entry_point=True)
+            add_check("src/cli", tgt, entry_point=True)
 
     return jobs
 
@@ -354,7 +364,7 @@ def _tier_check_jobs(odin: str, cid: str, pkgs: RepoPackages, pkg_filter: list[s
         active = [s for s in active if s.pkg in wanted]
 
     # Package vetting is already covered by `_check_jobs` for `linux_amd64`.
-    base_flags = (f"-collection:stury={REPO_ROOT}", "-terse-errors", "-max-error-count:500")
+    base_flags = (f"-collection:stury={SRC_ROOT}", "-terse-errors", "-max-error-count:500")
     jobs: list[Job] = []
     for spec in active:
         slug = spec.pkg.replace("/", "-")

@@ -106,8 +106,14 @@ def iter_root_odin_files(root: Path = REPO_ROOT) -> list[Path]:
     return files
 
 
+def _stury_pkg_path(imp: str, root: Path) -> str:
+    if (root / "src").is_dir() and not imp.startswith("src/"):
+        return "src/" + imp
+    return imp
+
+
 def discover_packages(root: Path = REPO_ROOT) -> RepoPackages:
-    """Discovers Odin packages at root from git-visible `.odin` files, skipping separate collections.
+    """Discovers Odin packages from git-visible `.odin` files, skipping separate collections.
 
     A test package is `<dir>/test`, or `<dir>/test/deep`: a small package holding only the `_in_one_mib` tests of
     `<dir>/test`, so the deep-stack jobs build that package at `-o:speed` instead of the whole suite.
@@ -116,10 +122,11 @@ def discover_packages(root: Path = REPO_ROOT) -> RepoPackages:
     all_sorted = tuple(sorted(pkgs))
     test_pkgs = tuple(p for p in all_sorted if p.endswith(("/test", "/test/deep")) or p == "test")
     probe_pkgs = tuple(p for p in all_sorted if p.startswith("test/probes/"))
-    has_cli = "cli" in pkgs
+    cli_pkg = "src/cli" if "src/cli" in pkgs else "cli"
+    has_cli = cli_pkg in pkgs
     lib_pkgs = tuple(
         p for p in all_sorted
-        if p not in test_pkgs and p not in probe_pkgs and p != "cli"
+        if p not in test_pkgs and p not in probe_pkgs and p != cli_pkg
     )
     return RepoPackages(lib=lib_pkgs, test=test_pkgs, probes=probe_pkgs, has_cli=has_cli, all_pkgs=all_sorted)
 
@@ -238,6 +245,7 @@ def compiler_identity(odin_bin: str) -> str:
 
 def imports_package(root_pkg: str, wanted_pkg: str, *, root: Path = REPO_ROOT) -> bool:
     """Reports whether `root_pkg` transitively imports `stury:<wanted_pkg>`."""
+    wanted = _stury_pkg_path(wanted_pkg, root)
     seen: set[str] = set()
     queue = [root_pkg]
     while queue:
@@ -245,7 +253,7 @@ def imports_package(root_pkg: str, wanted_pkg: str, *, root: Path = REPO_ROOT) -
         if pkg in seen:
             continue
         seen.add(pkg)
-        if pkg == wanted_pkg:
+        if pkg == wanted or pkg == wanted_pkg:
             return True
         pkg_dir = root / pkg
         if not pkg_dir.is_dir():
@@ -254,7 +262,7 @@ def imports_package(root_pkg: str, wanted_pkg: str, *, root: Path = REPO_ROOT) -
             for m in IMPORT_RE.finditer(_stripped_text(odin_file)):
                 imp = m.group(1)
                 if imp.startswith("stury:"):
-                    dst = imp[len("stury:"):]
+                    dst = _stury_pkg_path(imp[len("stury:"):], root)
                     if dst not in seen:
                         queue.append(dst)
     return False
@@ -293,7 +301,7 @@ def needs_threads(root_pkg: str, *, root: Path = REPO_ROOT) -> bool:
         for odin_file in pkg_dir.glob("*.odin"):
             for m in IMPORT_RE.finditer(_stripped_text(odin_file)):
                 if m.group(1).startswith("stury:"):
-                    queue.append(m.group(1)[len("stury:"):])
+                    queue.append(_stury_pkg_path(m.group(1)[len("stury:"):], root))
     return False
 
 
@@ -314,7 +322,7 @@ def _closure_paths(root_pkg: str, root: Path) -> tuple[set[str], set[str]]:
             text = _stripped_text(odin_file)
             for m in IMPORT_RE.finditer(text):
                 if m.group(1).startswith("stury:"):
-                    queue.append(m.group(1)[len("stury:"):])
+                    queue.append(_stury_pkg_path(m.group(1)[len("stury:"):], root))
             for m in LOAD_RE.finditer(text):
                 try:
                     loaded.add((odin_file.parent / m.group(1)).resolve().relative_to(root.resolve()).as_posix())
@@ -434,7 +442,10 @@ def _closure_digests(
                 continue
             src = _source(odin_file)
             files[odin_file.relative_to(root).as_posix()] = src.digest
-            queue.extend(d for d in src.deps if d not in seen_pkgs)
+            for d in src.deps:
+                resolved = d if d.startswith("bench/") else _stury_pkg_path(d, root)
+                if resolved not in seen_pkgs:
+                    queue.append(resolved)
             for loaded in src.loads:
                 files.update(_loaded_digests(loaded, root))
     return tuple(sorted(files.items()))

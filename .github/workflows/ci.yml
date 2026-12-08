@@ -105,7 +105,7 @@ jobs:
           [ -n "$expected_ver" ] || { echo "failed to read STURY_VERSION from Makefile"; exit 1; }
           if [ "$RUNNER_OS" = "Windows" ]; then
             mkdir -p build
-            odin build cli -collection:stury=. -o:minimal -strict-style -warnings-as-errors -resource:cli/stury.rc -extra-linker-flags:/STACK:8388608 -define:STURY_VERSION="$expected_ver" -out:build/stury-minimal.exe
+            odin build src/cli -collection:stury=src -o:minimal -strict-style -warnings-as-errors -resource:src/cli/stury.rc -extra-linker-flags:/STACK:8388608 -define:STURY_VERSION="$expected_ver" -out:build/stury-minimal.exe
             bin="./build/stury-minimal.exe"
           else
             make build-cli-minimal
@@ -123,7 +123,7 @@ jobs:
           set -euo pipefail
           if [ "$RUNNER_OS" = "Windows" ]; then
             mkdir -p build/capi
-            odin build capi -build-mode:shared -collection:stury=. -o:minimal -out:build/capi/stury.dll
+            odin build src/capi -build-mode:shared -collection:stury=src -o:minimal -out:build/capi/stury.dll
             python tools/capi_smoke/test_pystury.py --lib "$(cygpath -w "$(pwd)/build/capi/stury.dll")"
           else
             python3 tools/test_capi.py
@@ -139,8 +139,8 @@ jobs:
         if: matrix.cli_capi && runner.os != 'Windows' && github.event_name != 'pull_request'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          path: xml/test/conformance/files
-          key: xmlts-20130923-${{ hashFiles('xml/test/conformance/fetch.py', 'xml/test/conformance/cases.tsv') }}
+          path: src/formats/xml/test/conformance/files
+          key: xmlts-20130923-${{ hashFiles('src/formats/xml/test/conformance/fetch.py', 'src/formats/xml/test/conformance/cases.tsv') }}
       - name: Run W3C XML Conformance Test Suite
         if: matrix.cli_capi && runner.os != 'Windows' && github.event_name != 'pull_request'
         shell: bash
@@ -148,10 +148,10 @@ jobs:
           STURY_REQUIRE_XML_CONFORMANCE: "1"
         run: |
           set -euo pipefail
-          if [ ! -d xml/test/conformance/files ]; then
-            python3 xml/test/conformance/fetch.py
+          if [ ! -d src/formats/xml/test/conformance/files ]; then
+            python3 src/formats/xml/test/conformance/fetch.py
           fi
-          PYTHONPATH=test python3 -m runner.cli test xml --target host --no-layers --no-deep --force -t conformance_cases
+          PYTHONPATH=test python3 -m runner.cli test src/formats/xml --target host --no-layers --no-deep --force -t conformance_cases
       # Differential jq oracle runs against pinned jq 1.8.2 on main pushes, releases, and manual dispatches.
       - name: Cache pinned jq 1.8.2
         if: matrix.cli_capi && runner.os != 'Windows' && github.event_name != 'pull_request'

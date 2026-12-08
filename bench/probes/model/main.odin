@@ -10,7 +10,7 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/schema/model"
 import "stury:lib/schema/rules"
-import "stury:test/mock"
+import "stury:testkit/mock"
 
 // `lib/schema/model` probe over a JSON-like mock format; `lab/v1-probes/model` is its v1 counterpart.
 //

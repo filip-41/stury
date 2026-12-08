@@ -8,20 +8,32 @@ from .targets import REPO_ROOT
 
 LAYERS = ["lib/base", "lib/core", "lib/ops", "lib/schema", "lib/query"]
 CODECS = frozenset({"lib/codec/binary", "lib/codec/markup"})
-FORMATS = frozenset({"arrow", "cbor", "dsv", "html", "json", "msgpack", "parquet", "sheet", "toml", "xml", "yaml"})
+FORMATS = frozenset({
+    "formats/arrow",
+    "formats/cbor",
+    "formats/dsv",
+    "formats/html",
+    "formats/json",
+    "formats/msgpack",
+    "formats/parquet",
+    "formats/sheet",
+    "formats/toml",
+    "formats/xml",
+    "formats/yaml",
+})
 FORMAT_CODECS = {
-    "cbor": "lib/codec/binary",
-    "msgpack": "lib/codec/binary",
-    "xml": "lib/codec/markup",
-    "html": "lib/codec/markup",
+    "formats/cbor": "lib/codec/binary",
+    "formats/msgpack": "lib/codec/binary",
+    "formats/xml": "lib/codec/markup",
+    "formats/html": "lib/codec/markup",
 }
-QUERY_FRONTENDS = {"jq", "jsonpath", "sql", "xpath"}
+QUERY_FRONTENDS = {"lang/jq", "lang/jsonpath", "lang/sql", "lang/xpath"}
 RENDER = "render"
 RENDER_ALLOWED_LIB = {"lib/core/tape", "lib/ops/write"}
 TOP_EDGES = {
-    "stury": {"engine", "jq", "jsonpath", "sql", "xpath"},
+    "stury": {"engine", "lang/jq", "lang/jsonpath", "lang/sql", "lang/xpath"},
     "engine": {RENDER},
-    "cli": {"stury", "engine", "host", "jq"},
+    "cli": {"stury", "engine", "host", "lang/jq"},
     "capi": {"stury", "engine"},
 }
 CLI_ALLOWED_LIB = {
@@ -33,7 +45,7 @@ CLI_ALLOWED_LIB = {
     "lib/schema/model",
 }
 HOST = "host"
-STDLIB_CLEAN_TOP = frozenset({"stury", "render", "jq", "jsonpath", "sql", "xpath", "engine", "capi"})
+STDLIB_CLEAN_TOP = frozenset({"stury", "render", "lang/jq", "lang/jsonpath", "lang/sql", "lang/xpath", "engine", "capi"})
 TEMP_ALLOC_RE = re.compile(r"\bcontext\.temp_allocator\b")
 DEADLINE_RE = re.compile(r"\b(?:testkit|util)\.deadline\(t\)")
 TOP_VAR_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:(?!:)")
@@ -45,7 +57,12 @@ ALLOWED_LIBRARY_GLOBALS = frozenset({
 })
 
 
+def _pkg_key(rel: str) -> str:
+    return rel[4:] if rel.startswith("src/") else rel
+
+
 def _layer(rel: str) -> int:
+    rel = _pkg_key(rel)
     for i, prefix in enumerate(LAYERS):
         if rel == prefix or rel.startswith(prefix + "/"):
             return i
@@ -53,28 +70,31 @@ def _layer(rel: str) -> int:
 
 
 def _is_test(rel: str) -> bool:
-    parts = rel.split("/")
+    parts = _pkg_key(rel).split("/")
     return "test" in parts or parts[0] == "testkit"
 
 
 def is_format(rel: str) -> bool:
-    return rel in FORMATS
+    return _pkg_key(rel) in FORMATS
 
 
 def is_codec(rel: str) -> bool:
-    return rel in CODECS
+    return _pkg_key(rel) in CODECS
 
 
 def _bans_os_and_temp(src: str) -> bool:
+    src = _pkg_key(src)
     if _is_test(src) or src == "test" or src.startswith("test/"):
         return False
     return src.startswith("lib/") or is_format(src) or src in STDLIB_CLEAN_TOP
 
 
 def _allowed(src: str, dst: str) -> bool:
-    # Keep `test/util` strictly zero-dep on library packages so Layer 0 tests stay tiny and fast.
-    if src == "test/util" or src.startswith("test/util/"):
-        return dst == "test/util" or dst.startswith("test/util/")
+    src = _pkg_key(src)
+    dst = _pkg_key(dst)
+    # Keep `testkit/util` strictly zero-dep on library packages so Layer 0 tests stay tiny and fast.
+    if src == "testkit/util" or src.startswith("testkit/util/"):
+        return dst == "testkit/util" or dst.startswith("testkit/util/")
     if _is_test(src):
         return True
     if dst == "test" or dst.startswith("test/") or dst == "testkit" or dst.startswith("testkit/"):
@@ -130,7 +150,7 @@ def _check_mutable_globals(rel_file: str, stripped: str) -> list[str]:
                 m = TOP_VAR_RE.match(line)
                 if m and m.group(1) not in ("package", "import", "when", "foreign", "case", "default"):
                     name = m.group(1)
-                    if not saw_rodata and (rel_file, name) not in ALLOWED_LIBRARY_GLOBALS:
+                    if not saw_rodata and (_pkg_key(rel_file), name) not in ALLOWED_LIBRARY_GLOBALS:
                         bad.append(f"{rel_file}: mutable package-level global '{name}' is forbidden in library code (use :: constant or @(rodata))")
                 saw_rodata = False
         brace += line.count("{") - line.count("}")

@@ -1,9 +1,9 @@
 package wasm_json_probe
 
-import "stury:json"
+import "stury:formats/json"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
-import wu "stury:test/wasmutil"
+import wu "stury:testkit/wasmutil"
 
 @(private = "file")
 TOLERANT :: json.Options{

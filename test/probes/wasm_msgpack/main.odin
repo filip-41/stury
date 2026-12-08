@@ -4,8 +4,8 @@ import "core:time"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import "stury:lib/schema/model"
-import "stury:msgpack"
-import wu "stury:test/wasmutil"
+import "stury:formats/msgpack"
+import wu "stury:testkit/wasmutil"
 
 @(private = "file")
 TOLERANT :: msgpack.Options {

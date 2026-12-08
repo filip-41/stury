@@ -3,8 +3,8 @@ package jq_probe
 import "core:fmt"
 import "core:os"
 import bench "bench:harness"
-import "stury:jq"
-import "stury:json"
+import "stury:lang/jq"
+import "stury:formats/json"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 

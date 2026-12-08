@@ -8,7 +8,7 @@ Clone `stury` into your project and point a `-collection:stury=` flag at its roo
 
 ```sh
 git clone https://github.com/filip-41/stury vendor/stury
-odin build . -collection:stury=vendor/stury -o:speed
+odin build . -collection:stury=vendor/stury/src -o:speed
 ```
 
 - **Toolchain:** Odin `dev-2026-12` (LLVM 22).
@@ -16,18 +16,18 @@ odin build . -collection:stury=vendor/stury -o:speed
 
 You can import either:
 
-- **Per-format packages** (`stury:json`, `stury:dsv`, `stury:toml`, `stury:yaml`, `stury:xml`, `stury:html`, `stury:cbor`, `stury:msgpack`, `stury:arrow`, `stury:parquet`, `stury:sheet`): each re-exports the document, path, record, error, and typed types you need, and when passed a constant `Spec`, lets the linker dead-strip every other spec and format.
+- **Per-format packages** (`stury:formats/json`, `stury:formats/dsv`, `stury:formats/toml`, `stury:formats/yaml`, `stury:formats/xml`, `stury:formats/html`, `stury:formats/cbor`, `stury:formats/msgpack`, `stury:formats/arrow`, `stury:formats/parquet`, `stury:formats/sheet`): each re-exports the document, path, record, error, and typed types you need, and when passed a constant `Spec`, lets the linker dead-strip every other spec and format.
 - **The unified facade** (`stury:stury`): dynamically dispatches across all registered formats via `stury:engine`, adding format detection, cross-format conversion (`stury.format`), diffing, schema checking, CSS selection, table/Markdown rendering, and jq/JSONPath evaluation.
 
 ## Quick start
 
-Using a single format package (`stury:json`):
+Using a single format package (`stury:formats/json`):
 
 ```odin
 package main
 
 import "core:fmt"
-import "stury:json"
+import "stury:formats/json"
 
 Person :: struct {
 	name: string `json:"name"`,
@@ -63,9 +63,9 @@ Using the unified facade (`stury:stury`) across formats:
 package main
 
 import "core:fmt"
-import "stury:json"
+import "stury:formats/json"
 import "stury:stury"
-import "stury:toml"
+import "stury:formats/toml"
 
 main :: proc() {
 	toml_src := transmute([]u8)string("[user]\nname = \"ada\"\nid = 7\n")
@@ -83,21 +83,21 @@ main :: proc() {
 | Package | Role |
 | --- | --- |
 | `stury:stury` | Unified facade over all formats: `validate`, `build`, `find`, `scan`, `write`, `format`, `unmarshal`, `marshal`, `diff`, `commit`, `check_schema`, `comments`, `attributes`, `namespace`, `css`, `write_table`, `write_markdown`, `jq_run`, `jsonpath_eval`, `sql_eval`, `embed_registry` |
-| `stury:json` | JSON (RFC 8259), JSONC, and JSON5 |
-| `stury:dsv` | CSV (RFC 4180), TSV, and plain delimited text |
-| `stury:toml` | TOML 1.0 and TOML 1.1 |
-| `stury:yaml` | YAML 1.2 and YAML 1.1 (`core`, `json`, `failsafe`, `1.1` dialects; `<<` merge keys; multi-document streams) |
-| `stury:xml` | XML 1.0 5th Ed. with namespaces, internal DTD subsets, and CSS selectors |
-| `stury:html` | WHATWG HTML5 document and fragment parser/serializer with CSS selectors |
-| `stury:cbor` | CBOR (RFC 8949) with preferred, deterministic, and length-first specs |
-| `stury:msgpack` | MessagePack and compact shortest-encoding MessagePack |
-| `stury:arrow` | Apache Arrow IPC File (`.File`) and Stream (`.Stream`) with LZ4/Zstd decompression, column pruning, parallel batches, and `rules.Description` schema mapping |
-| `stury:parquet` | Apache Parquet with Uncompressed/Snappy/Gzip/LZ4_RAW/Zstd decompression, v1/v2/dictionary/delta pages, nested Dremel assembly, row-group statistics pushdown, parallel row-group scans, and `rules.Description` schema mapping |
-| `stury:sheet` | Freestanding Excel (`.xlsx`) and OpenDocument Spreadsheet (`.ods`) workbooks with ZIP/DEFLATE validation, shared/inline strings, sparse columns, multi-sheet selection, and rewrite-only tabular writing |
+| `stury:formats/json` | JSON (RFC 8259), JSONC, and JSON5 |
+| `stury:formats/dsv` | CSV (RFC 4180), TSV, and plain delimited text |
+| `stury:formats/toml` | TOML 1.0 and TOML 1.1 |
+| `stury:formats/yaml` | YAML 1.2 and YAML 1.1 (`core`, `json`, `failsafe`, `1.1` dialects; `<<` merge keys; multi-document streams) |
+| `stury:formats/xml` | XML 1.0 5th Ed. with namespaces, internal DTD subsets, and CSS selectors |
+| `stury:formats/html` | WHATWG HTML5 document and fragment parser/serializer with CSS selectors |
+| `stury:formats/cbor` | CBOR (RFC 8949) with preferred, deterministic, and length-first specs |
+| `stury:formats/msgpack` | MessagePack and compact shortest-encoding MessagePack |
+| `stury:formats/arrow` | Apache Arrow IPC File (`.File`) and Stream (`.Stream`) with LZ4/Zstd decompression, column pruning, parallel batches, and `rules.Description` schema mapping |
+| `stury:formats/parquet` | Apache Parquet with Uncompressed/Snappy/Gzip/LZ4_RAW/Zstd decompression, v1/v2/dictionary/delta pages, nested Dremel assembly, row-group statistics pushdown, parallel row-group scans, and `rules.Description` schema mapping |
+| `stury:formats/sheet` | Freestanding Excel (`.xlsx`) and OpenDocument Spreadsheet (`.ods`) workbooks with ZIP/DEFLATE validation, shared/inline strings, sparse columns, multi-sheet selection, and rewrite-only tabular writing |
 | `stury:lib/base/zstd` | Freestanding pure-Odin RFC 8878 Zstandard decoder with strict decompression-bomb bounds |
-| `stury:jq` | jq 1.8.2 compiler, demand analyzer, VM, relational join helpers, and `~<lang>(...)` embedding |
-| `stury:jsonpath` | RFC 9535 JSONPath compiler, demand analyzer, and evaluator |
-| `stury:sql` | Stateless read-only SQL compiler (`SELECT`/`JOIN`/`UNNEST`/`LATERAL`/`GROUP BY`/`ORDER BY`), demand analyzer, frozen shared hash joins, and `~<lang>(...)` embedding |
+| `stury:lang/jq` | jq 1.8.2 compiler, demand analyzer, VM, relational join helpers, and `~<lang>(...)` embedding |
+| `stury:lang/jsonpath` | RFC 9535 JSONPath compiler, demand analyzer, and evaluator |
+| `stury:lang/sql` | Stateless read-only SQL compiler (`SELECT`/`JOIN`/`UNNEST`/`LATERAL`/`GROUP BY`/`ORDER BY`), demand analyzer, frozen shared hash joins, and `~<lang>(...)` embedding |
 | `stury:engine` | Format registry, path/content detection, demand-driven execution routing, and `--explain` plan serialization |
 | `stury:host` | Adaptive worker thread pool (`host.Pool`) implementing `tape.Runner` |
 | `stury:render` | Aligned plain-text table and GFM Markdown pipe-table renderers |
@@ -114,21 +114,21 @@ Each format package defines a `Spec` enum, all combined in `stury.Spec` (`engine
 
 | Package | `Spec` values |
 | --- | --- |
-| `stury:json` | `.Json` (RFC 8259), `.Jsonc`, `.Json5` |
-| `stury:dsv` | `.Csv`, `.Tsv`, `.Plain` |
-| `stury:toml` | `.Toml_1_0`, `.Toml_1_1` (default) |
-| `stury:yaml` | `.Yaml_1_2`, `.Yaml_Merge` |
-| `stury:xml` | `.Xml` |
-| `stury:html` | `.Html`, `.Fragment` |
-| `stury:cbor` | `.Cbor`, `.Preferred`, `.Deterministic`, `.Length_First` |
-| `stury:msgpack` | `.Msgpack`, `.Compact` |
-| `stury:arrow` | `.File`, `.Stream` |
-| `stury:parquet` | `.Parquet` |
-| `stury:sheet` | `.Xlsx`, `.Ods` |
+| `stury:formats/json` | `.Json` (RFC 8259), `.Jsonc`, `.Json5` |
+| `stury:formats/dsv` | `.Csv`, `.Tsv`, `.Plain` |
+| `stury:formats/toml` | `.Toml_1_0`, `.Toml_1_1` (default) |
+| `stury:formats/yaml` | `.Yaml_1_2`, `.Yaml_Merge` |
+| `stury:formats/xml` | `.Xml` |
+| `stury:formats/html` | `.Html`, `.Fragment` |
+| `stury:formats/cbor` | `.Cbor`, `.Preferred`, `.Deterministic`, `.Length_First` |
+| `stury:formats/msgpack` | `.Msgpack`, `.Compact` |
+| `stury:formats/arrow` | `.File`, `.Stream` |
+| `stury:formats/parquet` | `.Parquet` |
+| `stury:formats/sheet` | `.Xlsx`, `.Ods` |
 
 Format-specific options pass through `tape.Options.format` (`tape.Dsv_Options`, `tape.Xml_Options`, `tape.Yaml_Options` with `dialect` in `.Core`, `.Json`, `.Failsafe`, or `.Yaml_1_1`, and `tape.Sheet_Options` with `sheet`, `no_header`, and `all_sheets`). Passing options belonging to another format family returns `tape.Bad_Option`.
 
-`stury.format_by_name(name)`, `stury.format_of_path(path)`, and `stury.detect_format(bytes)` look up or detect formats dynamically (`toml` and `.toml` map to `toml.Spec.Toml_1_1`, matching the `stury:toml` package default, `stury:engine`, and the CLI).
+`stury.format_by_name(name)`, `stury.format_of_path(path)`, and `stury.detect_format(bytes)` look up or detect formats dynamically (`toml` and `.toml` map to `toml.Spec.Toml_1_1`, matching the `stury:formats/toml` package default, `stury:engine`, and the CLI).
 
 ## Errors
 
@@ -149,7 +149,7 @@ Format any `tape.Error` into a human-readable message with `tape.error_message(b
 Navigate a document with `tape.Reader`, `root`, `member`, `element`, `children`/`next_child`, `node_text`, and `node_number`:
 
 ```odin
-import "stury:json"
+import "stury:formats/json"
 import "stury:lib/core/tape"
 
 doc, err := json.build(src, .Json)
@@ -178,7 +178,7 @@ Syntax-level metadata is stored as `tape.Fact` records attached to document node
 
 ```odin
 import "stury:stury"
-import "stury:xml"
+import "stury:formats/xml"
 
 doc, err := stury.build(xml_src, xml.Spec.Xml)
 if err != nil { return }
@@ -210,10 +210,10 @@ For XML documents, `tape.member(r, node, "{urn:ns}local")` also resolves Clark-n
 When you only need a subset of fields from a large document, avoid building the entire tape:
 
 - **`find`**: extracts the first value reached by a single `[]tape.Step` path (`Name`, `Index`, `All`, `Slice`, `Descend`) with minimal or zero allocation.
-- **`scan`**: compiles multiple paths into a `tape.Demand` with per-path `tape.Grain` (`.Whole`, `.Keys`, `.Exists`) and builds a partial `tape.Document` containing only demanded subtrees while validating skipped regions on row-oriented formats. On columnar formats (`stury:parquet` and `stury:arrow`), a column-pruned `scan` (or projection query) skips unread column chunks without decoding or judging their contents; use `validate` or a full `build` to validate every column.
+- **`scan`**: compiles multiple paths into a `tape.Demand` with per-path `tape.Grain` (`.Whole`, `.Keys`, `.Exists`) and builds a partial `tape.Document` containing only demanded subtrees while validating skipped regions on row-oriented formats. On columnar formats (`stury:formats/parquet` and `stury:formats/arrow`), a column-pruned `scan` (or projection query) skips unread column chunks without decoding or judging their contents; use `validate` or a full `build` to validate every column.
 
 ```odin
-import "stury:json"
+import "stury:formats/json"
 import "stury:lib/core/tape"
 
 p0 := [?]tape.Step{tape.Name("user"), tape.Name("name")}
@@ -243,7 +243,7 @@ for k := 0; ; k += 1 {
 `stury:lib/ops/edit` (forwarded through `stury:stury` and every format package's `commit`/`commit_document`) edits a built `Document` through an `Overlay` and splices only the changed regions back into the original byte slice, keeping comments, key order, number spellings, and untouched formatting intact:
 
 ```odin
-import "stury:json"
+import "stury:formats/json"
 import "stury:lib/core/tape"
 import "stury:stury"
 
@@ -271,7 +271,7 @@ Use `stury.commit_document(&ov)` when you also want an incrementally spliced `ta
 Every format package includes streaming typed `unmarshal` (reading directly into Odin structs, slices, maps, unions, enums, pointers, `bit_set`, `time.Time`, and `typed.Raw` during the walk without building a `Document`) along with `marshal` and `marshal_to`:
 
 ```odin
-import "stury:json"
+import "stury:formats/json"
 
 Config :: struct {
 	host: string `json:"host"`,
@@ -293,7 +293,7 @@ Framed inputs (`.Lines` for NDJSON/DSV, `.Seq` for RFC 7464, `.Concatenated` for
 
 ```odin
 import "stury:host"
-import "stury:json"
+import "stury:formats/json"
 import "stury:lib/core/tape"
 
 pool: host.Pool
@@ -323,7 +323,7 @@ Rules for `host.Pool`:
 - Do not move `pool` in memory between `pool_init` and `pool_destroy`.
 - A pool runs one parallel call at a time; pass `&pool.runner` in `Options.runner` to parallelize large single-document `validate`/`build`/`unmarshal` calls as well as record batches.
 
-## Query frontends (`stury:jq`, `stury:sql`, and `stury:jsonpath`)
+## Query frontends (`stury:lang/jq`, `stury:lang/sql`, and `stury:lang/jsonpath`)
 
 ### High-level execution via `stury:stury`
 
@@ -331,7 +331,7 @@ Rules for `host.Pool`:
 
 ```odin
 import "core:fmt"
-import "stury:json"
+import "stury:formats/json"
 import "stury:stury"
 
 prog, errs := stury.jq_compile(".items[] | select(.n > 5) | .name")
@@ -377,9 +377,9 @@ defer stury.sql_eval_result_destroy(&sres)
 
 For zero-serialization `query.Value` evaluation, custom variables/hooks, cancellation flags, or reusing `jq.Run` / `sql.Run` / `jsonpath.Run` across inputs:
 
-- Import `stury:jq` and `stury:lib/query`: compile once into an immutable `^jq.Program` (safe to share across threads), initialize a per-thread `query.Heap` and `jq.Run` with `jq.run_init`, and call `jq.run_value`.
-- Import `stury:sql` and `stury:lib/query`: compile once into an immutable `^sql.Program`, optionally prebuild a lock-free `sql.Shared_Join_Cache` for parallel joins, and evaluate via `sql.eval` or reusable `sql.Run` (`sql.run_init` / `sql.run_doc` / `sql.run_finish` / `sql.run_destroy`).
-- Import `stury:jsonpath` and `stury:lib/query`: compile once into an immutable `^jsonpath.Program`, then call `jsonpath.eval` or reuse `jsonpath.Run` via `jsonpath.run_init` / `jsonpath.run_value` / `jsonpath.run_destroy`.
+- Import `stury:lang/jq` and `stury:lib/query`: compile once into an immutable `^jq.Program` (safe to share across threads), initialize a per-thread `query.Heap` and `jq.Run` with `jq.run_init`, and call `jq.run_value`.
+- Import `stury:lang/sql` and `stury:lib/query`: compile once into an immutable `^sql.Program`, optionally prebuild a lock-free `sql.Shared_Join_Cache` for parallel joins, and evaluate via `sql.eval` or reusable `sql.Run` (`sql.run_init` / `sql.run_doc` / `sql.run_finish` / `sql.run_destroy`).
+- Import `stury:lang/jsonpath` and `stury:lib/query`: compile once into an immutable `^jsonpath.Program`, then call `jsonpath.eval` or reuse `jsonpath.Run` via `jsonpath.run_init` / `jsonpath.run_value` / `jsonpath.run_destroy`.
 - To enable `~<lang>(...)` in direct low-level callers without importing all frontends, construct a stack `query.Embed_Registry` containing only the providers you want (`jq.embed_provider()`, `sql.embed_provider()`, `jsonpath.embed_provider()`, `engine.css_embed_provider()`) and pass it in `Compile_Options.embed`.
 
 ## Schemas and models
@@ -389,10 +389,10 @@ For zero-serialization `query.Value` evaluation, custom variables/hooks, cancell
 Compile a JSON Schema (Drafts 4, 6, 7, 2019-09, 2020-12), SQL DDL, W3C XSD 1.0/1.1 subset, or XML DTD once and validate any format in streaming mode (zero DOM allocation) or against a built `Document`:
 
 ```odin
-import "stury:cbor"
-import "stury:json"
+import "stury:formats/cbor"
+import "stury:formats/json"
 import "stury:stury"
-import "stury:toml"
+import "stury:formats/toml"
 
 sc, serr := stury.schema_compile(schema_json)
 if serr.kind != .None {
@@ -422,7 +422,7 @@ For schema inference (`schema.Inferred`, `schema.infer_document`, `schema.inferr
 `stury:lib/schema/model` compiles validation rules, field constraints, defaults, custom carriers, redaction rules, and RFC 9457 problem reporting onto an Odin struct type `T`:
 
 ```odin
-import "stury:json"
+import "stury:formats/json"
 import "stury:lib/schema/model"
 
 User :: struct {
@@ -452,7 +452,7 @@ Use `model.Registry` to register naming conventions, default values, factories, 
 
 ```odin
 import "core:fmt"
-import "stury:json"
+import "stury:formats/json"
 import "stury:render"
 import "stury:stury"
 
@@ -475,7 +475,7 @@ if merr == nil {
 
 ## See also
 
-- [CLI reference](cli.md): `stury` command-line reference
+- [CLI reference](cli.md): `stury` command line reference
 - [C API](capi.md): `libstury` C99/C\+\+11/Python embedding guide
+- [Architecture](architecture.md): layered design and package layout
 - [Benchmarks](benchmarks.md): throughput and memory measurements
-- Internal architecture notes: [tape and build](internals/tape-and-build.md), [typed I/O](internals/typed.md), [output](internals/output.md), [engine](internals/engine.md), [schema](internals/schema.md)

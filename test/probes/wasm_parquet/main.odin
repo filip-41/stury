@@ -2,8 +2,8 @@ package wasm_parquet_probe
 
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
-import "stury:parquet"
-import wu "stury:test/wasmutil"
+import "stury:formats/parquet"
+import wu "stury:testkit/wasmutil"
 
 @(private = "file")
 Row :: struct {

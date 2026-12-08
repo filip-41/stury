@@ -2,8 +2,8 @@ package wasm_sheet_probe
 
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
-import "stury:sheet"
-import wu "stury:test/wasmutil"
+import "stury:formats/sheet"
+import wu "stury:testkit/wasmutil"
 
 @(private = "file")
 Row :: struct {

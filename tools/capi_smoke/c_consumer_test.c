@@ -12,7 +12,7 @@
 #define _POSIX_C_SOURCE 200112L
 #endif
 
-#include "../../capi/stury.h"
+#include "../../src/capi/stury.h"
 
 #include <stddef.h>
 #include <stdint.h>

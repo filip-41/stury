@@ -31,7 +31,7 @@ import sys
 import urllib.request
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
-OUTS = [REPO_ROOT / "lib" / "base" / "regex" / "unicode_tables.odin"]
+OUTS = [REPO_ROOT / "src" / "lib" / "base" / "regex" / "unicode_tables.odin"]
 LIBONIG = sys.argv[1] if len(sys.argv) > 1 else "/opt/homebrew/opt/oniguruma/lib/libonig.dylib"
 UCD_DIRECTORIES = sys.argv[2:]
 UCD_URL = "https://www.unicode.org/Public/17.0.0/ucd/"

@@ -119,21 +119,21 @@ endif
 
 build-cli:
 	@mkdir -p build
-	@$(ODIN_BIN) build cli -collection:stury=. -out:build/stury $(OPT) $(TARGET_FLAGS) -define:STURY_VERSION=$(STURY_VERSION) -strict-style -warnings-as-errors $(CLI_LINKER_FLAGS)
+	@$(ODIN_BIN) build src/cli -collection:stury=src -out:build/stury $(OPT) $(TARGET_FLAGS) -define:STURY_VERSION=$(STURY_VERSION) -strict-style -warnings-as-errors $(CLI_LINKER_FLAGS)
 ifeq ($(UNAME_S),Darwin)
 	@strip -x build/stury
 endif
 
 build-cli-minimal:
 	@mkdir -p build
-	@$(ODIN_BIN) build cli -collection:stury=. -out:build/stury-minimal -o:minimal $(TARGET_FLAGS) -define:STURY_VERSION=$(STURY_VERSION) -strict-style -warnings-as-errors $(CLI_LINKER_FLAGS)
+	@$(ODIN_BIN) build src/cli -collection:stury=src -out:build/stury-minimal -o:minimal $(TARGET_FLAGS) -define:STURY_VERSION=$(STURY_VERSION) -strict-style -warnings-as-errors $(CLI_LINKER_FLAGS)
 
 WASM_LD_DIR := $(firstword $(foreach d,/opt/homebrew/opt/lld@22/bin /opt/homebrew/opt/llvm@22/bin /usr/local/opt/lld@22/bin /usr/local/opt/llvm@22/bin /usr/lib/llvm-22/bin,$(if $(wildcard $(d)/wasm-ld),$(d),)))
 WASM_ENV := $(if $(WASM_LD_DIR),PATH="$(WASM_LD_DIR):$$PATH",)
 
 build-cli-wasi:
 	@mkdir -p build
-	@$(WASM_ENV) $(ODIN_BIN) build cli -collection:stury=. -out:build/stury.wasm -o:size -target:wasi_wasm32 -target-features:tail-call,simd128 -define:STURY_VERSION=$(STURY_VERSION) -strict-style -warnings-as-errors -extra-linker-flags:"--strip-all"
+	@$(WASM_ENV) $(ODIN_BIN) build src/cli -collection:stury=src -out:build/stury.wasm -o:size -target:wasi_wasm32 -target-features:tail-call,simd128 -define:STURY_VERSION=$(STURY_VERSION) -strict-style -warnings-as-errors -extra-linker-flags:"--strip-all"
 
 playground: build-cli-wasi
 	@$(MAKE) playground-page
@@ -162,7 +162,7 @@ test-capi:
 	@python3 tools/test_capi.py
 
 test-gates:
-	@$(ODIN_BIN) test tools/gates/test -collection:stury=. -o:minimal -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:TEST_TIMEOUT_SECONDS=120 -define:ODIN_TEST_THREADS=1 $(if $(T),-define:ODIN_TEST_NAMES=$(T),) $(TEST_ARGS)
+	@$(ODIN_BIN) test tools/gates/test -collection:stury=src -o:minimal -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:TEST_TIMEOUT_SECONDS=120 -define:ODIN_TEST_THREADS=1 $(if $(T),-define:ODIN_TEST_NAMES=$(T),) $(TEST_ARGS)
 
 test-packages:
 	@python3 -m unittest discover -s tools -p 'test_packages.py'
@@ -175,14 +175,14 @@ assert len(parts) == 3 and all(p.isdigit() for p in parts), f"bad STURY_VERSION:
 maj, minor, pat = parts; \
 errs = []; \
 check = lambda p, pat_re, desc: (errs.append(f"missing file: {p}") if not pathlib.Path(p).is_file() else (errs.append(f"{p}: expected {desc}") if not re.search(pat_re, pathlib.Path(p).read_text(encoding="utf-8"), re.M) else None)); \
-check("cli/args.odin", rf"#config\(STURY_VERSION,\s*\"{re.escape(ver)}\"\)", f"STURY_VERSION default {ver}"); \
-check("capi/capi.odin", rf"#config\(STURY_VERSION,\s*\"{re.escape(ver)}\"\)", f"STURY_VERSION default {ver}"); \
-check("capi/stury.h", rf"#define\s+STURY_VERSION_MAJOR\s+{maj}\b", f"STURY_VERSION_MAJOR {maj}"); \
-check("capi/stury.h", rf"#define\s+STURY_VERSION_MINOR\s+{minor}\b", f"STURY_VERSION_MINOR {minor}"); \
-check("capi/stury.h", rf"#define\s+STURY_VERSION_PATCH\s+{pat}\b", f"STURY_VERSION_PATCH {pat}"); \
-check("capi/stury.h", rf"#define\s+STURY_VERSION_STRING\s+\"{re.escape(ver)}\"", f"STURY_VERSION_STRING {ver}"); \
-check("capi/test/capi.odin", rf"capi\.STURY_VERSION,\s*\"{re.escape(ver)}\"", f"capi.STURY_VERSION {ver}"); \
-check("capi/test/capi.odin", rf"capi\.stury_version\(\)\),\s*\"{re.escape(ver)}\"", f"stury_version() {ver}"); \
+check("src/cli/args.odin", rf"#config\(STURY_VERSION,\s*\"{re.escape(ver)}\"\)", f"STURY_VERSION default {ver}"); \
+check("src/capi/capi.odin", rf"#config\(STURY_VERSION,\s*\"{re.escape(ver)}\"\)", f"STURY_VERSION default {ver}"); \
+check("src/capi/stury.h", rf"#define\s+STURY_VERSION_MAJOR\s+{maj}\b", f"STURY_VERSION_MAJOR {maj}"); \
+check("src/capi/stury.h", rf"#define\s+STURY_VERSION_MINOR\s+{minor}\b", f"STURY_VERSION_MINOR {minor}"); \
+check("src/capi/stury.h", rf"#define\s+STURY_VERSION_PATCH\s+{pat}\b", f"STURY_VERSION_PATCH {pat}"); \
+check("src/capi/stury.h", rf"#define\s+STURY_VERSION_STRING\s+\"{re.escape(ver)}\"", f"STURY_VERSION_STRING {ver}"); \
+check("src/capi/test/capi.odin", rf"capi\.STURY_VERSION,\s*\"{re.escape(ver)}\"", f"capi.STURY_VERSION {ver}"); \
+check("src/capi/test/capi.odin", rf"capi\.stury_version\(\)\),\s*\"{re.escape(ver)}\"", f"stury_version() {ver}"); \
 check("tools/capi_smoke/c_consumer_test.c", rf"CHECK_EQ_U64\(STURY_VERSION_MAJOR,\s*{maj}\)", f"STURY_VERSION_MAJOR {maj}"); \
 check("tools/capi_smoke/c_consumer_test.c", rf"CHECK_EQ_U64\(STURY_VERSION_MINOR,\s*{minor}\)", f"STURY_VERSION_MINOR {minor}"); \
 check("tools/capi_smoke/c_consumer_test.c", rf"CHECK_EQ_U64\(STURY_VERSION_PATCH,\s*{pat}\)", f"STURY_VERSION_PATCH {pat}"); \

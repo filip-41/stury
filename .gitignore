@@ -22,10 +22,10 @@ __pycache__/
 *.log
 *.out
 *.bin
-!/lib/base/regex/tables/*.bin
-!/lib/base/spell/entities/*.bin
-!/lib/base/spell/zmij/*.bin
-!/lib/schema/rules/tables/*.bin
+!/src/lib/base/regex/tables/*.bin
+!/src/lib/base/spell/entities/*.bin
+!/src/lib/base/spell/zmij/*.bin
+!/src/lib/schema/rules/tables/*.bin
 *.dmp
 
 # Editor and OS droppings
