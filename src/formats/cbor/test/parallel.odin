@@ -352,8 +352,9 @@ parallel_cbor_validate_and_typed :: proc(t: ^testing.T) {
 	u_runner := testkit.counting_runner(4, &u_calls)
 	testing.expect(t, cbor.unmarshal(src, &pgot, .Cbor, {borrow_strings = false}, {runner = &u_runner}, virtual.arena_allocator(&va_par)) == nil)
 	testing.expect_value(t, len(pgot), len(sgot))
-	testing.expectf(t, u_calls >= 2 && va_par.total_used > 0 && va_par.total_used * 10 < va_one.total_used * 18,
-		"cbor parallel typed fell back to serial: calls=%d par_used=%d one_used=%d", u_calls, va_par.total_used, va_one.total_used)
+	par_used, one_used := virtual.arena_total_used(&va_par), virtual.arena_total_used(&va_one)
+	testing.expectf(t, u_calls >= 2 && par_used > 0 && par_used * 10 < one_used * 18,
+		"cbor parallel typed fell back to serial: calls=%d par_used=%d one_used=%d", u_calls, par_used, one_used)
 
 	// M7: Budget.memory respected by `cbor.unmarshal` parallel plan_parts and matches serial behavior.
 	for lim in ([]u64{1024, 64 << 10, 64 << 20}) {

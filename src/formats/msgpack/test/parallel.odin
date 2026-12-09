@@ -153,9 +153,10 @@ builds_on_long_texts_and_pools_agree :: proc(t: ^testing.T) {
 	u_runner := testkit.counting_runner(4, &u_calls)
 	testing.expect_value(t, msgpack.unmarshal(big_encoded, &u_par, .Compact, {borrow_strings = false}, {runner = &u_runner}, virtual.arena_allocator(&va_par)), nil)
 	testing.expect_value(t, len(u_par), len(big_rows))
-	testing.expectf(t, u_calls >= 2 && va_par.total_used > 0 && va_par.total_used * 10 < va_one.total_used * 18,
+	par_used, one_used := virtual.arena_total_used(&va_par), virtual.arena_total_used(&va_one)
+	testing.expectf(t, u_calls >= 2 && par_used > 0 && par_used * 10 < one_used * 18,
 		"msgpack parallel typed fell back to serial: calls=%d par_used=%d one_used=%d",
-		u_calls, va_par.total_used, va_one.total_used)
+		u_calls, par_used, one_used)
 
 	// Verify pool parallel build agrees on multi-megabyte array.
 	big := make([dynamic]u8)

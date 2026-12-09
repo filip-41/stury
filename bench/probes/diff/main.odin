@@ -5,7 +5,7 @@ import "core:os"
 import bench "bench:harness"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
-import "stury:lib/ops/diff"
+import diff "stury:lib/ops/diff"
 
 @(private = "file", cold)
 probe_fail :: proc(msg: string, args: ..any) -> ! {

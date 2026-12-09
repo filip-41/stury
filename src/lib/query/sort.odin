@@ -1,5 +1,6 @@
 package query
 
+import "core:slice"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
@@ -563,28 +564,11 @@ sort_texts :: proc(keys: []$T) where T == Value || T == Entry {
 		}
 		return
 	}
-	sift :: proc(keys: []T, root, end: int) {
-		r := root
-		for {
-			ch := 2 * r + 1
-			if ch >= end {
-				return
-			}
-			if ch + 1 < end && text(keys[ch]) < text(keys[ch + 1]) {
-				ch += 1
-			}
-			if text(keys[r]) >= text(keys[ch]) {
-				return
-			}
-			keys[r], keys[ch] = keys[ch], keys[r]
-			r = ch
+	slice.sort_by(keys, proc(a, b: T) -> bool {
+		when T == Entry {
+			return text_of(a.key) < text_of(b.key)
+		} else {
+			return text_of(a) < text_of(b)
 		}
-	}
-	for i := n / 2 - 1; i >= 0; i -= 1 {
-		sift(keys, i, n)
-	}
-	for end := n - 1; end > 0; end -= 1 {
-		keys[0], keys[end] = keys[end], keys[0]
-		sift(keys, 0, end)
-	}
+	})
 }

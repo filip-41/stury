@@ -1,4 +1,4 @@
-package diff
+package ops_diff
 
 import "stury:lib/core/tape"
 

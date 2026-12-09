@@ -6,7 +6,7 @@ import "core:mem"
 import "core:strings"
 import "core:testing"
 import "stury:lib/core/tape"
-import "stury:lib/ops/diff"
+import diff "stury:lib/ops/diff"
 import "stury:testkit/util"
 
 // Format-free unit tests for `stury:lib/ops/diff` (zero format-package imports).

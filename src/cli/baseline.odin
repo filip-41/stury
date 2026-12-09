@@ -6,6 +6,7 @@ import "core:fmt"
 import "core:io"
 import "core:os"
 import "core:path/filepath"
+import "core:slice"
 import "core:strings"
 import "stury:engine"
 import "stury:lib/core/tape"
@@ -311,31 +312,15 @@ finding_less :: proc "contextless" (a, b: CI_Finding) -> bool {
 	return a.message < b.message
 }
 
-// Compact O(N log N) heapsort over `[]int` indices, avoiding monomorphizing `slice.sort_by` on 184+ byte structs.
+// Stable sort over `[]int` indices, avoiding monomorphizing `slice.sort_by` on 184+ byte structs.
 @(private = "file")
-sort_finding_indices :: proc "contextless" (idxs: []int, findings: []CI_Finding) {
-	n := len(idxs)
-	if n < 2 { return }
-	sift_down :: proc "contextless" (idxs: []int, findings: []CI_Finding, root, end: int) {
-		r := root
-		for {
-			child := 2 * r + 1
-			if child >= end { break }
-			if child + 1 < end && finding_less(findings[idxs[child]], findings[idxs[child + 1]]) {
-				child += 1
-			}
-			if !finding_less(findings[idxs[r]], findings[idxs[child]]) { break }
-			idxs[r], idxs[child] = idxs[child], idxs[r]
-			r = child
-		}
-	}
-	for start := n / 2 - 1; start >= 0; start -= 1 {
-		sift_down(idxs, findings, start, n)
-	}
-	for end := n - 1; end > 0; end -= 1 {
-		idxs[0], idxs[end] = idxs[end], idxs[0]
-		sift_down(idxs, findings, 0, end)
-	}
+sort_finding_indices :: proc(idxs: []int, findings: []CI_Finding) {
+	if len(idxs) < 2 { return }
+	fs := findings
+	slice.sort_by_with_data(idxs, proc(i, j: int, user: rawptr) -> bool {
+		arr := (^[]CI_Finding)(user)^
+		return finding_less(arr[i], arr[j])
+	}, &fs)
 }
 
 // Writes all current findings in `r` to `path` as deterministic sorted JSON (collapsing identical

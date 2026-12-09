@@ -4,7 +4,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:strings"
 import "core:testing"
-import "stury:lib/ops/diff"
+import diff "stury:lib/ops/diff"
 import "stury:lib/query"
 import "stury:testkit/util"
 

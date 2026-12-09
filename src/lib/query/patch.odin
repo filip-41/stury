@@ -4,7 +4,7 @@ import "base:runtime"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
-import "stury:lib/ops/diff"
+import diff "stury:lib/ops/diff"
 
 // RFC 6902 JSON Patch (`apply_patch`). All traversals use explicit heap stacks.
 // `apply_patch` is atomic: any failing op leaves the caller's `target` untouched.
