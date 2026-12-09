@@ -229,7 +229,7 @@ def run_smoke(lib_path: str) -> None:
 
     lib = bind_lib(lib_path)
 
-    assert lib.stury_version() == b"0.4.2", f"unexpected stury_version: {lib.stury_version()!r}"
+    assert lib.stury_version() == b"0.4.3", f"unexpected stury_version: {lib.stury_version()!r}"
     assert lib.stury_abi_version() == 1, f"unexpected stury_abi_version: {lib.stury_abi_version()!r}"
 
     arena = lib.stury_arena_new()

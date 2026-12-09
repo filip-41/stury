@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.3 (2026-12-09)
+
+### Performance & Memory
+
+- JSON and NDJSON query execution: Darwin P-core pool sizing, pipelined chunk-scoped parallel NDJSON workers, compound `Conditional_Whole` fast-eval (`select(.a == X and .b > Y)`), native iterative `walk` and `paths`/`leaf_paths`, mmap trailing zero page with progressive prefix release, parallel piped NDJSON batching, and compact `-s` NDJSON slurping.
+- Streaming stdin for `stury check` and `stury fmt`: piped NDJSON, `--seq`, and plain piped JSON now stream in bounded memory (~4–12 MiB peak RSS on 190 MiB piped NDJSON vs ~212 MiB buffered), with parallel 4 MiB validation batches under `check --from ndjson` and exact cumulative line/column diagnostics.
+- Reduced x86-64 AVX2 `vzeroupper` tail-call tax on short JSON tokens and eliminated `tape.Children` stack spilling.
+
+### Parquet & Arrow Writers
+
+- Added Zstd and Snappy Parquet page compression, Arrow IPC Zstd body compression, and compressed defaults for CLI/engine output (`--to parquet` writes Zstd + dictionary + delta + `column_orders` + DuckDB-compatible row-group `min`/`max` statistics; `--to arrow` writes LZ4_FRAME).
+- Raised Parquet dictionary warmup to 4096 rows with a 1 MiB string-dictionary cap (`MAX_DICT_BYTES`) so medium-cardinality columns stay dictionary-encoded without unbounded memory on large unique strings.
+
+### CLI, Formats & Fixes
+
+- Hardened CLI UX, memory/depth budgets, CSV/TSV/YAML/XML/HTML/Parquet/Arrow fidelity, `--seq` framing in `fmt`, and release/packaging hygiene.
+- Deduplicated shared format helpers and replaced hand-rolled utility code with Odin standard-library internals.
+
 ## 0.4.2 (2026-12-09)
 
 ### Structural Lossless Edits

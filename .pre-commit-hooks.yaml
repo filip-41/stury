@@ -8,7 +8,7 @@
   description: Validate syntax, duplicate keys, and optional JSON Schema, SQL DDL, XSD, or DTD contracts with stury check.
   entry: stury check
   language: python
-  additional_dependencies: ["stury==0.4.2"]
+  additional_dependencies: ["stury==0.4.3"]
   types: [file]
   files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'
 
@@ -17,7 +17,7 @@
   description: Verify canonical formatting of structured data files with stury fmt --check.
   entry: stury fmt --check
   language: python
-  additional_dependencies: ["stury==0.4.2"]
+  additional_dependencies: ["stury==0.4.3"]
   types: [file]
   files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'
 
@@ -26,7 +26,7 @@
   description: Check that structured data files match a configured stury edit filter or patch (pass filter or --patch in args).
   entry: stury edit --check
   language: python
-  additional_dependencies: ["stury==0.4.2"]
+  additional_dependencies: ["stury==0.4.3"]
   types: [file]
   files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'
 

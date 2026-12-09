@@ -256,7 +256,7 @@ if stury.edit_init(&ov, &doc) != nil { return }
 defer stury.edit_destroy(&ov)
 
 path := [?]tape.Step{tape.Name("version")}
-if _, e := stury.set_path(&ov, path[:], stury.val_string("0.4.2")); e != nil { return }
+if _, e := stury.set_path(&ov, path[:], stury.val_string("0.4.3")); e != nil { return }
 
 res, cerr := stury.commit(&ov)
 if cerr != nil { return }

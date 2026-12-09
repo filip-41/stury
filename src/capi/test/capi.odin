@@ -26,8 +26,8 @@ capi_arena_format_lookup_detect_and_caps :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// Library and ABI version.
-	testing.expect_value(t, capi.STURY_VERSION, "0.4.2")
-	testing.expect_value(t, string(capi.stury_version()), "0.4.2")
+	testing.expect_value(t, capi.STURY_VERSION, "0.4.3")
+	testing.expect_value(t, string(capi.stury_version()), "0.4.3")
 	testing.expect_value(t, capi.STURY_ABI_VERSION, u32(1))
 	testing.expect_value(t, capi.stury_abi_version(), capi.STURY_ABI_VERSION)
 
