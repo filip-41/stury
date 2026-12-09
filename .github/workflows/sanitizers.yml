@@ -47,9 +47,9 @@ jobs:
           need-sanitizers: "true"
       - run: PYTHONPATH=test python3 -m runner.cli test -j 2 --asan --force --shard ${{ matrix.shard }}
 
-  # macOS ASan runs on main pushes, nightly schedule, and manual dispatch to avoid starving GitHub's macOS runner pool on PRs.
+  # macOS ASan runs on nightly schedule and manual dispatch to avoid starving GitHub's macOS runner pool on pushes/PRs.
   asan-macos:
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     timeout-minutes: 60
     runs-on: macos-15
     steps:
