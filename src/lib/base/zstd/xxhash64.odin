@@ -1,3 +1,4 @@
+#+private
 package zstd
 
 import "base:intrinsics"
@@ -27,13 +28,27 @@ xxh64_round :: #force_inline proc "contextless" (acc, input: u64) -> u64 {
 	return a * XXH64_PRIME1
 }
 
+// Processes one 32-byte stripe across all four lanes. Precondition: `p` has at least 32 readable bytes.
 @(private = "file")
-xxh64_merge_round :: #force_inline proc "contextless" (acc, val: u64) -> u64 {
-	v := xxh64_round(0, val)
-	a := acc ~ v
-	return a * XXH64_PRIME1 + XXH64_PRIME4
+xxh64_stripe :: #force_inline proc "contextless" (v1, v2, v3, v4: u64, p: [^]u8) -> (u64, u64, u64, u64) #no_bounds_check {
+	return xxh64_round(v1, u64(intrinsics.unaligned_load((^u64le)(p[0:])))),
+		xxh64_round(v2, u64(intrinsics.unaligned_load((^u64le)(p[8:])))),
+		xxh64_round(v3, u64(intrinsics.unaligned_load((^u64le)(p[16:])))),
+		xxh64_round(v4, u64(intrinsics.unaligned_load((^u64le)(p[24:]))))
 }
 
+@(private = "file")
+xxh64_merge :: #force_inline proc "contextless" (v1, v2, v3, v4: u64) -> u64 {
+	h := rotl64(v1, 1) + rotl64(v2, 7) + rotl64(v3, 12) + rotl64(v4, 18)
+	h = (h ~ xxh64_round(0, v1)) * XXH64_PRIME1 + XXH64_PRIME4
+	h = (h ~ xxh64_round(0, v2)) * XXH64_PRIME1 + XXH64_PRIME4
+	h = (h ~ xxh64_round(0, v3)) * XXH64_PRIME1 + XXH64_PRIME4
+	h = (h ~ xxh64_round(0, v4)) * XXH64_PRIME1 + XXH64_PRIME4
+	return h
+}
+
+// Mixes the remaining `0..31` tail bytes and avalanches to the 32-bit digest.
+// Precondition: `p` has at least `n >= 0` readable bytes (`p == nil` permitted only when `n == 0`).
 @(private = "file")
 xxh64_finalize :: #force_inline proc "contextless" (h_in: u64, p: [^]u8, n: int) -> u32 #no_bounds_check {
 	h := h_in
@@ -64,7 +79,7 @@ xxh64_finalize :: #force_inline proc "contextless" (h_in: u64, p: [^]u8, n: int)
 	return u32(h)
 }
 
-@(private)
+@(require_results)
 xxh64_checksum32 :: proc "contextless" (data: []u8) -> u32 #no_bounds_check {
 	n := len(data)
 	p := raw_data(data)
@@ -79,17 +94,10 @@ xxh64_checksum32 :: proc "contextless" (data: []u8) -> u32 #no_bounds_check {
 		v4 := u64(0) - p1
 		limit := n - 32
 		for i <= limit {
-			v1 = xxh64_round(v1, u64(intrinsics.unaligned_load((^u64le)(p[i:]))))
-			v2 = xxh64_round(v2, u64(intrinsics.unaligned_load((^u64le)(p[i + 8:]))))
-			v3 = xxh64_round(v3, u64(intrinsics.unaligned_load((^u64le)(p[i + 16:]))))
-			v4 = xxh64_round(v4, u64(intrinsics.unaligned_load((^u64le)(p[i + 24:]))))
+			v1, v2, v3, v4 = xxh64_stripe(v1, v2, v3, v4, p[i:])
 			i += 32
 		}
-		h = rotl64(v1, 1) + rotl64(v2, 7) + rotl64(v3, 12) + rotl64(v4, 18)
-		h = xxh64_merge_round(h, v1)
-		h = xxh64_merge_round(h, v2)
-		h = xxh64_merge_round(h, v3)
-		h = xxh64_merge_round(h, v4)
+		h = xxh64_merge(v1, v2, v3, v4)
 	} else {
 		h = XXH64_PRIME5
 	}
@@ -97,7 +105,6 @@ xxh64_checksum32 :: proc "contextless" (data: []u8) -> u32 #no_bounds_check {
 	return xxh64_finalize(h + u64(n), p[i:], n - i)
 }
 
-@(private)
 XXH64_State :: struct {
 	total_len:      u64,
 	v1, v2, v3, v4: u64,
@@ -105,7 +112,6 @@ XXH64_State :: struct {
 	mem_len:        int, // invariant: 0 <= mem_len < 32
 }
 
-@(private)
 xxh64_init :: proc "contextless" (s: ^XXH64_State) {
 	p1 := XXH64_PRIME1
 	s.total_len = 0
@@ -116,7 +122,6 @@ xxh64_init :: proc "contextless" (s: ^XXH64_State) {
 	s.mem_len = 0
 }
 
-@(private)
 xxh64_update :: proc "contextless" (s: ^XXH64_State, data: []u8) #no_bounds_check {
 	n := len(data)
 	if n == 0 {
@@ -135,11 +140,7 @@ xxh64_update :: proc "contextless" (s: ^XXH64_State, data: []u8) #no_bounds_chec
 	if s.mem_len > 0 {
 		fill := 32 - s.mem_len
 		intrinsics.mem_copy_non_overlapping(raw_data(s.mem[:])[s.mem_len:], p, fill)
-		mp := raw_data(s.mem[:])
-		s.v1 = xxh64_round(s.v1, u64(intrinsics.unaligned_load((^u64le)(mp[0:]))))
-		s.v2 = xxh64_round(s.v2, u64(intrinsics.unaligned_load((^u64le)(mp[8:]))))
-		s.v3 = xxh64_round(s.v3, u64(intrinsics.unaligned_load((^u64le)(mp[16:]))))
-		s.v4 = xxh64_round(s.v4, u64(intrinsics.unaligned_load((^u64le)(mp[24:]))))
+		s.v1, s.v2, s.v3, s.v4 = xxh64_stripe(s.v1, s.v2, s.v3, s.v4, raw_data(s.mem[:]))
 		i += fill
 		s.mem_len = 0
 	}
@@ -148,10 +149,7 @@ xxh64_update :: proc "contextless" (s: ^XXH64_State, data: []u8) #no_bounds_chec
 		v1, v2, v3, v4 := s.v1, s.v2, s.v3, s.v4
 		limit := n - 32
 		for i <= limit {
-			v1 = xxh64_round(v1, u64(intrinsics.unaligned_load((^u64le)(p[i:]))))
-			v2 = xxh64_round(v2, u64(intrinsics.unaligned_load((^u64le)(p[i + 8:]))))
-			v3 = xxh64_round(v3, u64(intrinsics.unaligned_load((^u64le)(p[i + 16:]))))
-			v4 = xxh64_round(v4, u64(intrinsics.unaligned_load((^u64le)(p[i + 24:]))))
+			v1, v2, v3, v4 = xxh64_stripe(v1, v2, v3, v4, p[i:])
 			i += 32
 		}
 		s.v1, s.v2, s.v3, s.v4 = v1, v2, v3, v4
@@ -164,17 +162,8 @@ xxh64_update :: proc "contextless" (s: ^XXH64_State, data: []u8) #no_bounds_chec
 	}
 }
 
-@(private)
-xxh64_digest32 :: proc "contextless" (s: ^XXH64_State) -> u32 #no_bounds_check {
-	h: u64
-	if s.total_len >= 32 {
-		h = rotl64(s.v1, 1) + rotl64(s.v2, 7) + rotl64(s.v3, 12) + rotl64(s.v4, 18)
-		h = xxh64_merge_round(h, s.v1)
-		h = xxh64_merge_round(h, s.v2)
-		h = xxh64_merge_round(h, s.v3)
-		h = xxh64_merge_round(h, s.v4)
-	} else {
-		h = XXH64_PRIME5
-	}
+@(require_results)
+xxh64_digest32 :: proc "contextless" (s: ^XXH64_State) -> u32 {
+	h := xxh64_merge(s.v1, s.v2, s.v3, s.v4) if s.total_len >= 32 else XXH64_PRIME5
 	return xxh64_finalize(h + s.total_len, raw_data(s.mem[:]), s.mem_len)
 }

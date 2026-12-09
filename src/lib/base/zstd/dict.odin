@@ -10,19 +10,20 @@ import "base:runtime"
 DICT_MAGIC :: u32(0xEC30A437)
 
 // Immutable, thread-safe Zstandard dictionary usable for both decompression and compression.
+// All fields are read-only after `dict_parse`; table and allocator fields are package-internal.
 Dictionary :: struct {
 	dict_id:    u32,
 	has_tables: bool,
+	ll_log:     i8,
+	of_log:     i8,
+	ml_log:     i8,
+	content:    []u8,
+	allocator:  runtime.Allocator,
+	rep:        [3]u32,
 	huf:        Huf_Table,
 	ll_entries: [512]FSE_Entry,
 	of_entries: [256]FSE_Entry,
 	ml_entries: [512]FSE_Entry,
-	ll_log:     i8,
-	of_log:     i8,
-	ml_log:     i8,
-	rep:        [3]u32,
-	content:    []u8,
-	allocator:  runtime.Allocator,
 }
 
 // Parses a formatted (RFC 8878 §5) or raw content Zstandard dictionary into an immutable `Dictionary`.
@@ -104,11 +105,11 @@ dict_parse :: proc(data: []u8, allocator := context.allocator) -> (dict: ^Dictio
 	}
 
 	if len(raw_content) > 0 {
-		buf, cerr := make([]u8, len(raw_content), allocator)
+		buf, cerr := non_zero_make([]u8, len(raw_content), allocator)
 		if cerr != nil || len(buf) != len(raw_content) {
 			return nil, .Out_Of_Memory
 		}
-		intrinsics.mem_copy_non_overlapping(raw_data(buf), raw_data(raw_content), len(raw_content))
+		copy(buf, raw_content)
 		d.content = buf
 	}
 

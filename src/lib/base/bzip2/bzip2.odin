@@ -2,8 +2,8 @@ package bzip2
 
 import "base:runtime"
 
-// Pure-Odin Bzip2 decoder (MTF, canonical Huffman, O(N) inverse BWT, RLE1, block & stream CRC32,
-// concatenated multi-stream support, and strict `max_output_size` / `max_ratio` bomb guardrails).
+// Pure-Odin Bzip2 decoder: MTF, canonical Huffman, O(N) inverse BWT, RLE1,
+// block/stream CRC32, concatenated multi-stream support, and output-size / ratio limits.
 
 @(private = "file")
 BLOCK_MAGIC :: u64(0x314159265359)
@@ -17,8 +17,9 @@ MAX_ALPHA_SIZE :: 258
 MAX_CODE_LEN :: 20
 @(private = "file")
 GROUP_SIZE :: 50
+// 2 + 900_000 / GROUP_SIZE, matching libbzip2's BZ_MAX_SELECTORS.
 @(private = "file")
-MAX_SELECTORS :: 32768
+MAX_SELECTORS :: 18002
 
 Error :: enum u8 {
 	None,
@@ -87,45 +88,44 @@ Bit_Reader :: struct {
 	nbits: uint,
 }
 
+// Caller maintains `0 <= br.pos`; `pos < n` dominates `src[pos]`.
 @(private = "file")
 br_refill :: #force_inline proc "contextless" (br: ^Bit_Reader) #no_bounds_check {
-	for br.nbits <= 56 && br.pos < len(br.src) {
-		br.buf = (br.buf << 8) | u64(br.src[br.pos])
-		br.pos += 1
-		br.nbits += 8
+	src, pos, buf, nbits, n := br.src, br.pos, br.buf, br.nbits, len(br.src)
+	for nbits <= 56 && pos < n {
+		buf = (buf << 8) | u64(src[pos])
+		pos += 1
+		nbits += 8
 	}
+	br.pos, br.buf, br.nbits = pos, buf, nbits
 }
 
-// Reads `n` bits (`n <= 56`) from `br` in MSB-first order.
-@(private = "file")
-br_read :: #force_inline proc "contextless" (br: ^Bit_Reader, n: uint) -> (val: u64, ok: bool) #no_bounds_check {
+// Reads `n` bits (`1 <= n <= 56`) from `br` in MSB-first order.
+@(private = "file", require_results)
+br_read :: #force_inline proc "contextless" (br: ^Bit_Reader, n: uint) -> (val: u64, ok: bool) {
 	if br.nbits < n {
 		br_refill(br)
-		if br.nbits < n {
-			return 0, false
-		}
+		if br.nbits < n { return 0, false }
 	}
-	br.nbits -= n
-	mask := (u64(1) << n) - 1 if n < 64 else ~u64(0)
-	return (br.buf >> br.nbits) & mask, true
+	nbits := br.nbits - n
+	br.nbits = nbits
+	return (br.buf >> (nbits & 63)) & ((u64(1) << (n & 63)) - 1), true
 }
 
-@(private = "file")
-br_read_bit :: #force_inline proc "contextless" (br: ^Bit_Reader) -> (bit: u32, ok: bool) #no_bounds_check {
+@(private = "file", require_results)
+br_read_bit :: #force_inline proc "contextless" (br: ^Bit_Reader) -> (bit: u32, ok: bool) {
 	if br.nbits == 0 {
 		br_refill(br)
-		if br.nbits == 0 {
-			return 0, false
-		}
+		if br.nbits == 0 { return 0, false }
 	}
-	br.nbits -= 1
-	return u32((br.buf >> br.nbits) & 1), true
+	nbits := br.nbits - 1
+	br.nbits = nbits
+	return u32((br.buf >> (nbits & 63)) & 1), true
 }
 
 @(private = "file")
 br_align_byte :: proc "contextless" (br: ^Bit_Reader) {
-	drop := br.nbits & 7
-	br.nbits -= drop
+	br.nbits -= br.nbits & 7
 }
 
 @(private = "file")
@@ -137,29 +137,25 @@ br_eof :: proc "contextless" (br: ^Bit_Reader) -> bool {
 Huf_Group :: struct {
 	min_len: u8,
 	max_len: u8,
-	limit:   [MAX_CODE_LEN + 2]i32,
-	base:    [MAX_CODE_LEN + 2]i32,
+	limit:   [MAX_CODE_LEN + 1]i32,
+	base:    [MAX_CODE_LEN + 1]i32,
 	perm:    [MAX_ALPHA_SIZE]u16,
 }
 
-@(private = "file")
+// Caller guarantees `len(lens) >= alpha_size` and `1 <= alpha_size <= MAX_ALPHA_SIZE`.
+@(private = "file", require_results)
 build_huf_group :: proc "contextless" (g: ^Huf_Group, lens: []u8, alpha_size: int) -> bool #no_bounds_check {
-	min_len := u8(MAX_CODE_LEN + 1)
-	max_len := u8(0)
+	min_len, max_len := u8(MAX_CODE_LEN + 1), u8(0)
 	count: [MAX_CODE_LEN + 1]u32
 	for s in 0 ..< alpha_size {
 		l := lens[s]
-		if l < 1 || l > MAX_CODE_LEN {
-			return false
-		}
-		if l < min_len { min_len = l }
-		if l > max_len { max_len = l }
+		if l < 1 || l > MAX_CODE_LEN { return false }
+		min_len = min(min_len, l)
+		max_len = max(max_len, l)
 		count[l] += 1
 	}
 
-	g.min_len = min_len
-	g.max_len = max_len
-
+	g.min_len, g.max_len = min_len, max_len
 	pp := 0
 	for l in min_len ..= max_len {
 		for s in 0 ..< alpha_size {
@@ -170,8 +166,7 @@ build_huf_group :: proc "contextless" (g: ^Huf_Group, lens: []u8, alpha_size: in
 		}
 	}
 
-	first_code := u32(0)
-	first_perm := i32(0)
+	first_code, first_perm := u32(0), i32(0)
 	for l in 1 ..= int(max_len) {
 		c := count[l]
 		g.limit[l] = i32(first_code) + i32(c) - 1
@@ -179,37 +174,30 @@ build_huf_group :: proc "contextless" (g: ^Huf_Group, lens: []u8, alpha_size: in
 		first_perm += i32(c)
 		first_code = (first_code + c) << 1
 	}
-	// Reject oversubscribed trees.
-	if first_code > (u32(1) << (uint(max_len) + 1)) {
-		return false
-	}
-	return true
+	return first_code <= (u32(1) << (uint(max_len) + 1))
 }
 
-@(private = "file")
-decode_huf_sym :: #force_inline proc "contextless" (br: ^Bit_Reader, g: ^Huf_Group, alpha_size: int) -> (sym: int, ok: bool) #no_bounds_check {
-	l := uint(g.min_len)
-	v, rok := br_read(br, l)
-	if !rok {
-		return 0, false
-	}
-	code := i32(v)
+// Caller guarantees `1 <= g.min_len <= g.max_len <= MAX_CODE_LEN` and `alpha_size <= MAX_ALPHA_SIZE`.
+@(private = "file", require_results)
+decode_huf_sym :: #force_inline proc "contextless" (br: ^Bit_Reader, g: ^Huf_Group, alpha_size: int) -> (sym: int, err: Error) #no_bounds_check {
+	max_len := uint(g.max_len)
+	if br.nbits < max_len { br_refill(br) }
+	l, nbits := uint(g.min_len), br.nbits
+	if nbits < l { return 0, .Truncated_Input }
+	buf := br.buf
+	nbits -= l
+	code := i32((buf >> (nbits & 63)) & ((u64(1) << (l & 63)) - 1))
 	for code > g.limit[l] {
 		l += 1
-		if l > uint(g.max_len) {
-			return 0, false
-		}
-		b, bok := br_read_bit(br)
-		if !bok {
-			return 0, false
-		}
-		code = (code << 1) | i32(b)
+		if l > max_len { return 0, .Malformed_Huffman }
+		if nbits == 0 { return 0, .Truncated_Input }
+		nbits -= 1
+		code = (code << 1) | i32((buf >> (nbits & 63)) & 1)
 	}
+	br.nbits = nbits
 	idx := int(code) + int(g.base[l])
-	if idx < 0 || idx >= alpha_size {
-		return 0, false
-	}
-	return int(g.perm[idx]), true
+	if idx < 0 || idx >= alpha_size { return 0, .Malformed_Huffman }
+	return int(g.perm[idx]), .None
 }
 
 @(private = "file")
@@ -220,8 +208,257 @@ Decoder_Scratch :: struct {
 }
 
 @(private = "file")
-crc32_update :: #force_inline proc "contextless" (crc: u32, b: u8) -> u32 #no_bounds_check {
-	return (crc << 8) ~ CRC32_TABLE[((crc >> 24) ~ u32(b)) & 0xFF]
+crc32_update :: #force_inline proc "contextless" (crc: u32, b: u8) -> u32 {
+	return (crc << 8) ~ CRC32_TABLE[u8(crc >> 24) ~ b]
+}
+
+// Caller guarantees `n_selectors <= MAX_SELECTORS`, `group_idx^ >= -1`,
+// `sc.selectors[:n_selectors]` entries are `< MAX_GROUPS`, and groups are valid for `alpha_size`.
+@(private = "file", require_results)
+next_sym :: #force_inline proc "contextless" (
+	br: ^Bit_Reader, sc: ^Decoder_Scratch, n_selectors, alpha_size: int,
+	group_idx, group_rem: ^int, cur_group: ^^Huf_Group,
+) -> (int, Error) #no_bounds_check {
+	if group_rem^ == 0 {
+		idx := group_idx^ + 1
+		if idx >= n_selectors { return 0, .Malformed_Block }
+		group_idx^ = idx
+		cur_group^ = &sc.groups[sc.selectors[idx]]
+		group_rem^ = GROUP_SIZE
+	}
+	group_rem^ -= 1
+	return decode_huf_sym(br, cur_group^, alpha_size)
+}
+
+// Syncs `tt.len` before growing so prior entries survive realloc; caps growth at `max_block_size`.
+@(private = "file", require_results)
+grow_tt :: #force_no_inline proc(tt: ^[dynamic]u32, pos, need, max_block_size: int) -> ([^]u32, int, Error) {
+	(^runtime.Raw_Dynamic_Array)(tt).len = pos
+	target := max(need, min(max(cap(tt^) * 2, 1024), max_block_size))
+	if rerr := non_zero_reserve(tt, target); rerr != nil || cap(tt^) < need || raw_data(tt^) == nil {
+		return nil, 0, .Out_Of_Memory
+	}
+	return raw_data(tt^), cap(tt^), .None
+}
+
+// Syncs `out.len` before growing so bytes written through `out_base` survive realloc.
+@(private = "file", require_results)
+grow_out :: #force_no_inline proc(out: ^[dynamic]u8, dst_pos, need_extra: int, max_total: u64) -> ([^]u8, int, Error) {
+	if need_extra > max(int) - dst_pos { return nil, 0, .Out_Of_Memory }
+	min_need := dst_pos + need_extra
+	(^runtime.Raw_Dynamic_Array)(out).len = dst_pos
+	cur_cap := cap(out^)
+	doubled := cur_cap * 2 if cur_cap <= max(int) / 2 else max(int)
+	target := max(min_need, 4096, doubled)
+	if max_total < u64(target) { target = max(min_need, int(max_total)) }
+	if rerr := non_zero_reserve(out, target); rerr != nil || cap(out^) < min_need || raw_data(out^) == nil {
+		return nil, 0, .Out_Of_Memory
+	}
+	return raw_data(out^), cap(out^), .None
+}
+
+@(private = "file", require_results)
+decode_block_tables :: proc "contextless" (
+	br: ^Bit_Reader, sc: ^Decoder_Scratch, seq_to_unseq: ^[256]u8,
+) -> (n_in_use, n_selectors: int, err: Error) {
+	// Symbol map (16x16 bitmap).
+	in_use_16, u16ok := br_read(br, 16)
+	if !u16ok { return 0, 0, .Truncated_Input }
+	for i in 0 ..< 16 {
+		if (in_use_16 & (u64(1) << uint(15 - i))) == 0 { continue }
+		bits16, bok := br_read(br, 16)
+		if !bok { return 0, 0, .Truncated_Input }
+		for j in 0 ..< 16 {
+			if (bits16 & (u64(1) << uint(15 - j))) != 0 {
+				seq_to_unseq[n_in_use] = u8(i * 16 + j)
+				n_in_use += 1
+			}
+		}
+	}
+	if n_in_use == 0 { return 0, 0, .Malformed_Block }
+	alpha_size := n_in_use + 2
+
+	n_groups_u64, gok := br_read(br, 3)
+	n_selectors_u64, sok := br_read(br, 15)
+	if !gok || !sok { return 0, 0, .Truncated_Input }
+	n_groups, raw_selectors := int(n_groups_u64), int(n_selectors_u64)
+	if n_groups < 2 || n_groups > MAX_GROUPS || raw_selectors < 1 { return 0, 0, .Malformed_Block }
+
+	// Decode MTF-coded selectors; consume excess bits past MAX_SELECTORS (CVE-2019-12900).
+	sel_mtf: [MAX_GROUPS]u8
+	for g in 0 ..< n_groups { sel_mtf[g] = u8(g) }
+	for i in 0 ..< raw_selectors {
+		idx := 0
+		for {
+			b, bok := br_read_bit(br)
+			if !bok { return 0, 0, .Truncated_Input }
+			if b == 0 { break }
+			idx += 1
+			if idx >= n_groups { return 0, 0, .Malformed_Block }
+		}
+		v := sel_mtf[idx]
+		for k := idx; k > 0; k -= 1 { sel_mtf[k] = sel_mtf[k - 1] }
+		sel_mtf[0] = v
+		if i < MAX_SELECTORS { sc.selectors[i] = v }
+	}
+
+	// Read Huffman code lengths for each group.
+	lens: [MAX_ALPHA_SIZE]u8
+	for g in 0 ..< n_groups {
+		curr_u64, lok := br_read(br, 5)
+		if !lok { return 0, 0, .Truncated_Input }
+		curr := int(curr_u64)
+		for s in 0 ..< alpha_size {
+			for {
+				if curr < 1 || curr > MAX_CODE_LEN { return 0, 0, .Malformed_Huffman }
+				b, bok := br_read_bit(br)
+				if !bok { return 0, 0, .Truncated_Input }
+				if b == 0 { break }
+				dir, dok := br_read_bit(br)
+				if !dok { return 0, 0, .Truncated_Input }
+				curr += -1 if dir != 0 else 1
+			}
+			lens[s] = u8(curr)
+		}
+		if !build_huf_group(&sc.groups[g], lens[:alpha_size], alpha_size) { return 0, 0, .Malformed_Huffman }
+	}
+	return n_in_use, min(raw_selectors, MAX_SELECTORS), .None
+}
+
+@(private = "file", require_results)
+decode_bwt_symbols :: proc(
+	br: ^Bit_Reader, sc: ^Decoder_Scratch, seq_to_unseq: ^[256]u8, cftab: ^[256]u32,
+	n_in_use, n_selectors, max_block_size: int, rem_out: u64,
+) -> (block_len: int, err: Error) {
+	alpha_size := n_in_use + 2
+	eob := alpha_size - 1
+	mtf: [256]u8
+	for i in 0 ..< n_in_use { mtf[i] = u8(i) }
+	group_idx, group_rem := -1, 0
+	cur_group: ^Huf_Group
+	tt_base, tt_cap, tt_len := raw_data(sc.tt), cap(sc.tt), 0
+
+	sym := next_sym(br, sc, n_selectors, alpha_size, &group_idx, &group_rem, &cur_group) or_return
+	for sym != eob {
+		if sym == 0 || sym == 1 {
+			// Bijective base-2 RLE2 run of `seq_to_unseq[mtf[0]]`.
+			run, power := u64(0), u64(1)
+			for sym == 0 || sym == 1 {
+				if power > u64(max_block_size) { return 0, .Malformed_Block }
+				run += u64(sym + 1) * power
+				if run > u64(max_block_size) { return 0, .Malformed_Block }
+				power <<= 1
+				sym = next_sym(br, sc, n_selectors, alpha_size, &group_idx, &group_rem, &cur_group) or_return
+			}
+			next_len := tt_len + int(run)
+			if next_len > max_block_size { return 0, .Malformed_Block }
+			// RLE1 emits at least 4 bytes per 5 BWT bytes; reject bombs before growing `sc.tt`.
+			if (u64(next_len) * 4) / 5 > rem_out { return 0, .Output_Limit_Exceeded }
+			if next_len > tt_cap {
+				tt_base, tt_cap = grow_tt(&sc.tt, tt_len, next_len, max_block_size) or_return
+			}
+			ch := seq_to_unseq[mtf[0]]
+			cftab[ch] += u32(run)
+			ch_u32 := u32(ch)
+			// `next_len <= tt_cap` is enforced above.
+			#no_bounds_check for k in tt_len ..< next_len { tt_base[k] = ch_u32 }
+			tt_len = next_len
+		} else {
+			mtf_idx := sym - 1
+			if mtf_idx >= n_in_use { return 0, .Malformed_Block }
+			// `1 <= mtf_idx < n_in_use <= 256` is guaranteed above.
+			#no_bounds_check v := mtf[mtf_idx]
+			#no_bounds_check for k := mtf_idx; k > 0; k -= 1 { mtf[k] = mtf[k - 1] }
+			mtf[0] = v
+			ch := seq_to_unseq[v]
+			next_len := tt_len + 1
+			if next_len > max_block_size { return 0, .Malformed_Block }
+			if (u64(next_len) * 4) / 5 > rem_out { return 0, .Output_Limit_Exceeded }
+			if next_len > tt_cap {
+				tt_base, tt_cap = grow_tt(&sc.tt, tt_len, next_len, max_block_size) or_return
+			}
+			cftab[ch] += 1
+			// `tt_len < next_len <= tt_cap` is enforced above.
+			#no_bounds_check tt_base[tt_len] = u32(ch)
+			tt_len = next_len
+			sym = next_sym(br, sc, n_selectors, alpha_size, &group_idx, &group_rem, &cur_group) or_return
+		}
+	}
+
+	(^runtime.Raw_Dynamic_Array)(&sc.tt).len = tt_len
+	return tt_len, .None
+}
+
+// Caller guarantees `0 <= orig_ptr < block_len <= len(sc.tt)` and `cftab` holds exact byte counts of `sc.tt[:block_len]`.
+@(private = "file", require_results)
+invert_bwt_rle1 :: proc(
+	out: ^[dynamic]u8, sc: ^Decoder_Scratch, cftab: ^[256]u32,
+	block_len, orig_ptr: int, max_total: u64,
+) -> (block_crc: u32, err: Error) {
+	// O(N) inverse BWT linking.
+	sum := u32(0)
+	for c in 0 ..< 256 {
+		tmp := cftab[c]
+		cftab[c] = sum
+		sum += tmp
+	}
+	tt := sc.tt[:block_len]
+	// `cftab` partitions `[0, block_len)` by byte value, so every `cftab[ch]` stays `< block_len`.
+	#no_bounds_check for i in 0 ..< block_len {
+		ch := tt[i] & 0xFF
+		tt[cftab[ch]] |= u32(i) << 8
+		cftab[ch] += 1
+	}
+
+	// Pre-reserve `out` for this block (clamped by `max_total`) so the RLE1 loop avoids growing mid-block.
+	reserve_add := int(min(u64(block_len), max_total - u64(len(out^))))
+	if reserve_add > 0 && reserve_add <= max(int) - len(out^) && cap(out^) < len(out^) + reserve_add {
+		need := len(out^) + reserve_add
+		if rerr := non_zero_reserve(out, need); rerr != nil || cap(out^) < need { return 0, .Out_Of_Memory }
+	}
+
+	dst_pos, out_base, out_cap := len(out^), raw_data(out^), cap(out^)
+	calc_crc := u32(0xFFFFFFFF)
+	// `orig_ptr < block_len`; linking guarantees every `tt[k] >> 8` is `< block_len`.
+	#no_bounds_check t_pos := tt[orig_ptr] >> 8
+	run_prev, run_count := u8(0), 0
+
+	// `t_pos < u32(block_len)` at every step; `out_base` capacity is checked before each write.
+	#no_bounds_check for _ in 0 ..< block_len {
+		entry := tt[t_pos]
+		b := u8(entry & 0xFF)
+		t_pos = entry >> 8
+		if run_count == 4 {
+			extra := int(b)
+			if extra > 0 {
+				if u64(dst_pos) + u64(extra) > max_total { return 0, .Output_Limit_Exceeded }
+				if extra > out_cap - dst_pos {
+					out_base, out_cap = grow_out(out, dst_pos, extra, max_total) or_return
+				}
+				runtime.memset(out_base[dst_pos:], i32(run_prev), extra)
+				dst_pos += extra
+				for _ in 0 ..< extra { calc_crc = crc32_update(calc_crc, run_prev) }
+			}
+			run_count = 0
+		} else {
+			if u64(dst_pos) >= max_total { return 0, .Output_Limit_Exceeded }
+			if dst_pos >= out_cap {
+				out_base, out_cap = grow_out(out, dst_pos, 1, max_total) or_return
+			}
+			out_base[dst_pos] = b
+			dst_pos += 1
+			calc_crc = crc32_update(calc_crc, b)
+			if run_count == 0 || b != run_prev {
+				run_prev, run_count = b, 1
+			} else {
+				run_count += 1
+			}
+		}
+	}
+	if run_count == 4 { return 0, .Malformed_Block }
+
+	(^runtime.Raw_Dynamic_Array)(out).len = dst_pos
+	return ~calc_crc, .None
 }
 
 // Decompresses one or more concatenated Bzip2 streams from `src` into a newly allocated slice.
@@ -233,7 +470,7 @@ decompress :: proc(src: []u8, opts := Options{}, allocator := context.allocator)
 		delete(buf)
 		return nil, err
 	}
-	shrink(&buf)
+	if cap(buf) > len(buf) { shrink(&buf) }
 	return buf[:], .None
 }
 
@@ -241,44 +478,18 @@ decompress :: proc(src: []u8, opts := Options{}, allocator := context.allocator)
 // On error, `out` is truncated back to its initial length and all scratch memory is freed.
 @(require_results)
 decompress_into :: proc(out: ^[dynamic]u8, src: []u8, opts := Options{}, scratch_allocator := context.allocator) -> (err: Error) {
-	if len(src) == 0 {
-		return .Truncated_Input
-	}
+	if len(src) == 0 { return .Truncated_Input }
 	init_len := len(out^)
-	defer if err != .None {
-		resize(out, init_len)
-	}
+	defer if err != .None { (^runtime.Raw_Dynamic_Array)(out).len = init_len }
 
-	has_limit := opts.enforce_output_limit || opts.max_output_size > 0
-	eff_limit := opts.max_output_size
-	if opts.max_ratio > 0 {
-		RATIO_FLOOR :: u64(64 * 1024)
-		ratio_cap: u64
-		if u64(len(src)) > max(u64) / opts.max_ratio {
-			ratio_cap = max(u64)
-		} else {
-			ratio_cap = max(u64(len(src)) * opts.max_ratio, RATIO_FLOOR)
-		}
-		if !has_limit || ratio_cap < eff_limit {
-			eff_limit = ratio_cap
-			has_limit = true
-		}
+	eff_limit := opts.max_output_size if (opts.enforce_output_limit || opts.max_output_size > 0) else max(u64)
+	if opts.max_ratio > 0 && u64(len(src)) <= max(u64) / opts.max_ratio {
+		eff_limit = min(eff_limit, max(u64(len(src)) * opts.max_ratio, u64(64 * 1024)))
 	}
-	max_total: u64
-	if has_limit {
-		if eff_limit > max(u64) - u64(init_len) {
-			max_total = max(u64)
-		} else {
-			max_total = u64(init_len) + eff_limit
-		}
-	}
+	max_total := u64(init_len) + eff_limit if eff_limit <= max(u64) - u64(init_len) else max(u64)
 
-	sc, aerr := new(Decoder_Scratch, scratch_allocator)
-	if aerr != nil || sc == nil {
-		return .Out_Of_Memory
-	}
-	sc.tt.allocator = scratch_allocator
-	defer {
+	sc: ^Decoder_Scratch
+	defer if sc != nil {
 		delete(sc.tt)
 		free(sc, scratch_allocator)
 	}
@@ -287,281 +498,55 @@ decompress_into :: proc(out: ^[dynamic]u8, src: []u8, opts := Options{}, scratch
 
 	// Loop over concatenated Bzip2 streams.
 	for !br_eof(&br) {
-		h0, ok0 := br_read(&br, 8)
-		h1, ok1 := br_read(&br, 8)
-		h2, ok2 := br_read(&br, 8)
-		h3, ok3 := br_read(&br, 8)
-		if !ok0 || !ok1 || !ok2 || !ok3 {
-			return .Truncated_Input
-		}
-		if h0 != 'B' || h1 != 'Z' || h2 != 'h' {
-			return .Bad_Magic
-		}
-		if h3 < '1' || h3 > '9' {
-			return .Malformed_Header
-		}
-		max_block_size := int(h3 - '0') * 100_000
+		hdr, hok := br_read(&br, 32)
+		if !hok { return .Truncated_Input }
+		if (hdr >> 8) != (('B' << 16) | ('Z' << 8) | 'h') { return .Bad_Magic }
+		lvl := hdr & 0xFF
+		if lvl < '1' || lvl > '9' { return .Malformed_Header }
+		max_block_size := int(lvl - '0') * 100_000
 		stream_crc := u32(0)
 
 		for {
-			m_hi, mok1 := br_read(&br, 24)
-			m_lo, mok2 := br_read(&br, 24)
-			if !mok1 || !mok2 {
-				return .Truncated_Input
-			}
-			magic := (m_hi << 24) | m_lo
+			magic, mok := br_read(&br, 48)
+			if !mok { return .Truncated_Input }
 
 			if magic == EOS_MAGIC {
 				stored_crc_u64, cok := br_read(&br, 32)
-				if !cok {
-					return .Truncated_Input
-				}
-				if u32(stored_crc_u64) != stream_crc {
-					return .Checksum_Mismatch
-				}
+				if !cok { return .Truncated_Input }
+				if u32(stored_crc_u64) != stream_crc { return .Checksum_Mismatch }
 				br_align_byte(&br)
 				break
 			}
-
-			if magic != BLOCK_MAGIC {
-				return .Malformed_Block
-			}
+			if magic != BLOCK_MAGIC { return .Malformed_Block }
 
 			block_crc_u64, bcok := br_read(&br, 32)
 			rand_bit, rok := br_read_bit(&br)
 			orig_ptr_u64, opok := br_read(&br, 24)
-			if !bcok || !rok || !opok {
-				return .Truncated_Input
-			}
-			if rand_bit != 0 {
-				return .Unsupported_Feature
-			}
-			block_crc := u32(block_crc_u64)
-			orig_ptr := int(orig_ptr_u64)
+			if !bcok || !rok || !opok { return .Truncated_Input }
+			if rand_bit != 0 { return .Unsupported_Feature }
+			block_crc, orig_ptr := u32(block_crc_u64), int(orig_ptr_u64)
 
-			// Symbol map (16x16 bitmap).
-			in_use_16, u16ok := br_read(&br, 16)
-			if !u16ok { return .Truncated_Input }
+			if sc == nil {
+				aerr: runtime.Allocator_Error
+				sc, aerr = new(Decoder_Scratch, scratch_allocator)
+				if aerr != nil || sc == nil { return .Out_Of_Memory }
+				sc.tt.allocator = scratch_allocator
+			}
+
 			seq_to_unseq: [256]u8
-			n_in_use := 0
-			for i in 0 ..< 16 {
-				if (in_use_16 & (u64(1) << uint(15 - i))) != 0 {
-					bits16, bok := br_read(&br, 16)
-					if !bok { return .Truncated_Input }
-					for j in 0 ..< 16 {
-						if (bits16 & (u64(1) << uint(15 - j))) != 0 {
-							seq_to_unseq[n_in_use] = u8(i * 16 + j)
-							n_in_use += 1
-						}
-					}
-				}
-			}
-			if n_in_use == 0 { return .Malformed_Block }
-			alpha_size := n_in_use + 2
-			eob := alpha_size - 1
+			n_in_use, n_selectors := decode_block_tables(&br, sc, &seq_to_unseq) or_return
 
-			n_groups_u64, gok := br_read(&br, 3)
-			n_selectors_u64, sok := br_read(&br, 15)
-			if !gok || !sok { return .Truncated_Input }
-			n_groups, n_selectors := int(n_groups_u64), int(n_selectors_u64)
-			if n_groups < 2 || n_groups > MAX_GROUPS || n_selectors < 1 || n_selectors > MAX_SELECTORS {
-				return .Malformed_Block
-			}
-
-			// Decode MTF-coded selectors.
-			sel_mtf: [MAX_GROUPS]u8
-			for g in 0 ..< n_groups { sel_mtf[g] = u8(g) }
-			for i in 0 ..< n_selectors {
-				idx := 0
-				for {
-					b, bok := br_read_bit(&br)
-					if !bok { return .Truncated_Input }
-					if b == 0 { break }
-					idx += 1
-					if idx >= n_groups { return .Malformed_Block }
-				}
-				v := sel_mtf[idx]
-				for k := idx; k > 0; k -= 1 { sel_mtf[k] = sel_mtf[k - 1] }
-				sel_mtf[0] = v
-				sc.selectors[i] = v
-			}
-
-			// Read Huffman code lengths for each group.
-			lens: [MAX_ALPHA_SIZE]u8
-			for g in 0 ..< n_groups {
-				curr_u64, lok := br_read(&br, 5)
-				if !lok { return .Truncated_Input }
-				curr := int(curr_u64)
-				for s in 0 ..< alpha_size {
-					for {
-						if curr < 1 || curr > MAX_CODE_LEN { return .Malformed_Huffman }
-						b, bok := br_read_bit(&br)
-						if !bok { return .Truncated_Input }
-						if b == 0 { break }
-						dir, dok := br_read_bit(&br)
-						if !dok { return .Truncated_Input }
-						curr += -1 if dir != 0 else 1
-					}
-					lens[s] = u8(curr)
-				}
-				if !build_huf_group(&sc.groups[g], lens[:alpha_size], alpha_size) {
-					return .Malformed_Huffman
-				}
-			}
-
-			// Decode BWT symbols (RLE2 + MTF) into `sc.tt`.
-			clear(&sc.tt)
-			mtf: [256]u8
-			for i in 0 ..< n_in_use { mtf[i] = u8(i) }
 			cftab: [256]u32
-			group_idx, group_rem := -1, 0
-			cur_group: ^Huf_Group
+			block_len := decode_bwt_symbols(
+				&br, sc, &seq_to_unseq, &cftab,
+				n_in_use, n_selectors, max_block_size, max_total - u64(len(out^)),
+			) or_return
+			if orig_ptr >= block_len { return .Malformed_Block }
 
-			next_sym :: proc "contextless" (
-				br: ^Bit_Reader, sc: ^Decoder_Scratch, n_selectors, alpha_size: int,
-				group_idx, group_rem: ^int, cur_group: ^^Huf_Group,
-			) -> (int, Error) #no_bounds_check {
-				if group_rem^ == 0 {
-					group_idx^ += 1
-					if group_idx^ >= n_selectors { return 0, .Malformed_Block }
-					cur_group^ = &sc.groups[sc.selectors[group_idx^]]
-					group_rem^ = GROUP_SIZE
-				}
-				group_rem^ -= 1
-				s, ok := decode_huf_sym(br, cur_group^, alpha_size)
-				if !ok { return 0, .Malformed_Huffman }
-				return s, .None
-			}
-
-			rem_out := max_total - u64(len(out^)) if has_limit else max(u64)
-			sym, serr := next_sym(&br, sc, n_selectors, alpha_size, &group_idx, &group_rem, &cur_group)
-			if serr != .None { return serr }
-
-			for sym != eob {
-				if sym == 0 || sym == 1 {
-					// Bijective base-2 RLE2 run of `seq_to_unseq[mtf[0]]`.
-					run, power := u64(0), u64(1)
-					for sym == 0 || sym == 1 {
-						if power > u64(max_block_size) { return .Malformed_Block }
-						run += u64(sym + 1) * power
-						if run > u64(max_block_size) { return .Malformed_Block }
-						power <<= 1
-						sym, serr = next_sym(&br, sc, n_selectors, alpha_size, &group_idx, &group_rem, &cur_group)
-						if serr != .None { return serr }
-					}
-					next_len := len(sc.tt) + int(run)
-					if next_len > max_block_size { return .Malformed_Block }
-					// RLE1 emits at least 4 bytes per 5 BWT bytes; reject bombs before growing `sc.tt`.
-					if has_limit && (u64(next_len) * 4) / 5 > rem_out { return .Output_Limit_Exceeded }
-					ch := seq_to_unseq[mtf[0]]
-					cftab[ch] += u32(run)
-					old_n := len(sc.tt)
-					if rerr := non_zero_resize(&sc.tt, next_len); rerr != nil || len(sc.tt) < next_len {
-						return .Out_Of_Memory
-					}
-					ch_u32 := u32(ch)
-					for k in old_n ..< next_len { sc.tt[k] = ch_u32 }
-				} else {
-					mtf_idx := sym - 1
-					if mtf_idx >= n_in_use { return .Malformed_Block }
-					v := mtf[mtf_idx]
-					for k := mtf_idx; k > 0; k -= 1 { mtf[k] = mtf[k - 1] }
-					mtf[0] = v
-					ch := seq_to_unseq[v]
-					next_len := len(sc.tt) + 1
-					if next_len > max_block_size { return .Malformed_Block }
-					if has_limit && (u64(next_len) * 4) / 5 > rem_out { return .Output_Limit_Exceeded }
-					cftab[ch] += 1
-					old_n := len(sc.tt)
-					if _, perr := append(&sc.tt, u32(ch)); perr != nil || len(sc.tt) != old_n + 1 {
-						return .Out_Of_Memory
-					}
-					sym, serr = next_sym(&br, sc, n_selectors, alpha_size, &group_idx, &group_rem, &cur_group)
-					if serr != .None { return serr }
-				}
-			}
-
-			block_len := len(sc.tt)
-			if orig_ptr < 0 || orig_ptr >= block_len { return .Malformed_Block }
-
-			// O(N) inverse BWT linking.
-			sum := u32(0)
-			for c in 0 ..< 256 {
-				tmp := cftab[c]
-				cftab[c] = sum
-				sum += tmp
-			}
-			tt := sc.tt[:]
-			for i in 0 ..< block_len {
-				ch := tt[i] & 0xFF
-				tt[cftab[ch]] |= u32(i) << 8
-				cftab[ch] += 1
-			}
-
-			// Pre-reserve `out` for this block (clamped by `max_total` when limited) to avoid per-byte realloc checks.
-			reserve_add := block_len
-			if has_limit {
-				rem := max_total - u64(len(out^))
-				if u64(reserve_add) > rem {
-					reserve_add = int(min(rem, u64(max(int))))
-				}
-			}
-			if reserve_add > 0 && reserve_add <= max(int) - len(out^) {
-				need := len(out^) + reserve_add
-				if cap(out^) < need {
-					if rerr := non_zero_reserve(out, need); rerr != nil || cap(out^) < need {
-						return .Out_Of_Memory
-					}
-				}
-			}
-
-			// Traverse inverse BWT + undo RLE1 + verify block CRC32 + enforce output limits.
-			calc_crc := u32(0xFFFFFFFF)
-			t_pos := tt[orig_ptr] >> 8
-			run_prev := u8(0)
-			run_count := 0
-
-			for _ in 0 ..< block_len {
-				b := u8(tt[t_pos] & 0xFF)
-				t_pos = tt[t_pos] >> 8
-				if run_count == 4 {
-					extra := int(b)
-					if extra > 0 {
-						if has_limit && (u64(extra) > max_total || u64(len(out^)) > max_total - u64(extra)) {
-							return .Output_Limit_Exceeded
-						}
-						old_n := len(out^)
-						if extra > max(int) - old_n { return .Out_Of_Memory }
-						if rerr := non_zero_resize(out, old_n + extra); rerr != nil || len(out^) < old_n + extra {
-							return .Out_Of_Memory
-						}
-						runtime.memset(raw_data(out^)[old_n:], i32(run_prev), extra)
-						for _ in 0 ..< extra { calc_crc = crc32_update(calc_crc, run_prev) }
-					}
-					run_count = 0
-				} else {
-					if has_limit && u64(len(out^)) >= max_total { return .Output_Limit_Exceeded }
-					old_n := len(out^)
-					if _, aerr2 := append(out, b); aerr2 != nil || len(out^) != old_n + 1 {
-						return .Out_Of_Memory
-					}
-					calc_crc = crc32_update(calc_crc, b)
-					if run_count == 0 || b != run_prev {
-						run_prev, run_count = b, 1
-					} else {
-						run_count += 1
-					}
-				}
-			}
-			if run_count == 4 { return .Malformed_Block }
-
-			block_calc := ~calc_crc
-			if block_calc != block_crc {
-				return .Checksum_Mismatch
-			}
+			block_calc := invert_bwt_rle1(out, sc, &cftab, block_len, orig_ptr, max_total) or_return
+			if block_calc != block_crc { return .Checksum_Mismatch }
 			stream_crc = ((stream_crc << 1) | (stream_crc >> 31)) ~ block_calc
 		}
 	}
-
 	return .None
 }

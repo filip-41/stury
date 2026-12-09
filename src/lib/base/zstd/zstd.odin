@@ -49,6 +49,7 @@ Options :: struct {
 }
 
 // Reusable Zstandard decoder holding scratch tables and a lazily grown literal buffer across frames/pages.
+// A zero-valued `Decoder` is safe to pass to `decoder_destroy`.
 Decoder :: struct {
 	st:        ^Frame_State,
 	allocator: runtime.Allocator,
@@ -64,10 +65,12 @@ decoder_init :: proc(allocator := context.allocator) -> (d: Decoder, err: Error)
 	return Decoder{st = st, allocator = allocator}, .None
 }
 
+// Frees scratch memory held by `d`. Safe to call on `nil` or a zero-valued `Decoder`.
 decoder_destroy :: proc(d: ^Decoder) {
-	if d.st != nil {
-		delete(d.st.lit_scratch)
-		d.st.lit_scratch = {}
+	if d != nil && d.st != nil {
+		if cap(d.st.lit_scratch) > 0 {
+			delete(d.st.lit_scratch)
+		}
 		free(d.st, d.allocator)
 		d.st = nil
 	}
@@ -76,13 +79,16 @@ decoder_destroy :: proc(d: ^Decoder) {
 // Decompresses one or more concatenated Zstandard frames from `src` into a newly allocated slice.
 @(require_results)
 decompress :: proc(src: []u8, opts := Options{}, allocator := context.allocator) -> (out: []u8, err: Error) {
-	buf := make([dynamic]u8, allocator)
+	buf: [dynamic]u8
+	buf.allocator = allocator
 	err = decompress_into(&buf, src, opts, allocator)
 	if err != .None {
 		delete(buf)
 		return nil, err
 	}
-	shrink(&buf)
+	if cap(buf) > len(buf) {
+		shrink(&buf)
+	}
 	return buf[:], .None
 }
 
@@ -109,7 +115,7 @@ decoder_decompress_into :: proc(d: ^Decoder, out: ^[dynamic]u8, src: []u8, opts 
 	}
 	init_len := len(out^)
 	defer if err != .None {
-		resize(out, init_len)
+		(^runtime.Raw_Dynamic_Array)(out).len = init_len
 	}
 
 	has_limit := opts.enforce_output_limit || opts.max_output_size > 0
@@ -270,7 +276,7 @@ decoder_decompress_into :: proc(d: ^Decoder, out: ^[dynamic]u8, src: []u8, opts 
 					if frame_start > init_len {
 						target = max(needed, cap(out^) * 2 if cap(out^) <= max(int) / 2 else max(int))
 						if has_limit && u64(target) > max_total {
-							target = max(needed, int(min(max_total, u64(max(int)))))
+							target = int(max_total)
 						}
 					}
 					if rerr := non_zero_reserve(out, target); rerr != nil || cap(out^) < needed {
@@ -308,12 +314,16 @@ decoder_decompress_into :: proc(d: ^Decoder, out: ^[dynamic]u8, src: []u8, opts 
 				}
 				if block_size > 0 {
 					old_len := len(out^)
-					if block_size > max(int) - old_len {
-						return .Out_Of_Memory
+					dst_base := raw_data(out^)
+					if block_size > cap(out^) - old_len {
+						ok: bool
+						dst_base, _, ok = grow_out(out, old_len, block_size, has_limit, max_total)
+						if !ok {
+							return .Out_Of_Memory
+						}
 					}
-					if _, aerr := append(out, ..src[pos:][:block_size]); aerr != nil || len(out^) != old_len + block_size {
-						return .Out_Of_Memory
-					}
+					intrinsics.mem_copy_non_overlapping(dst_base[old_len:], raw_data(src)[pos:], block_size)
+					(^runtime.Raw_Dynamic_Array)(out).len = old_len + block_size
 					pos += block_size
 				}
 			case 1: // RLE_Block
@@ -330,16 +340,19 @@ decoder_decompress_into :: proc(d: ^Decoder, out: ^[dynamic]u8, src: []u8, opts 
 				}
 				if block_size > 0 {
 					old_len := len(out^)
-					if block_size > max(int) - old_len {
-						return .Out_Of_Memory
+					dst_base := raw_data(out^)
+					if block_size > cap(out^) - old_len {
+						ok: bool
+						dst_base, _, ok = grow_out(out, old_len, block_size, has_limit, max_total)
+						if !ok {
+							return .Out_Of_Memory
+						}
 					}
-					if rerr := non_zero_resize(out, old_len + block_size); rerr != nil || len(out^) < old_len + block_size {
-						return .Out_Of_Memory
-					}
-					runtime.memset(raw_data(out^)[old_len:], i32(b), block_size)
+					runtime.memset(dst_base[old_len:], i32(b), block_size)
+					(^runtime.Raw_Dynamic_Array)(out).len = old_len + block_size
 				}
 			case 2: // Compressed_Block
-				if block_size > max_block_out || block_size == 0 {
+				if block_size > max_block_out || block_size < 2 {
 					return .Malformed_Block
 				}
 				if block_size > len(src) - pos {
@@ -380,7 +393,8 @@ decoder_decompress_into :: proc(d: ^Decoder, out: ^[dynamic]u8, src: []u8, opts 
 	return .None
 }
 
-// Decompresses a frame whose exact uncompressed size is known up front (e.g. a Parquet or Arrow page).
+// Decompresses one or more concatenated Zstandard frames whose exact total uncompressed size is known up front
+// (e.g. a Parquet or Arrow page).
 @(require_results)
 decompress_exact :: proc(src: []u8, expected_size: int, dst: ^[dynamic]u8, scratch_allocator := context.allocator, opts := Options{}) -> Error {
 	d, derr := decoder_init(scratch_allocator)
@@ -391,7 +405,7 @@ decompress_exact :: proc(src: []u8, expected_size: int, dst: ^[dynamic]u8, scrat
 	return decoder_decompress_exact(&d, src, expected_size, dst, opts)
 }
 
-// Reuses `d` across pages when the exact uncompressed size is known from page metadata.
+// Reuses `d` across pages when the exact total uncompressed size is known from page metadata.
 @(require_results)
 decoder_decompress_exact :: proc(d: ^Decoder, src: []u8, expected_size: int, dst: ^[dynamic]u8, opts := Options{}) -> Error {
 	if expected_size < 0 {
@@ -399,6 +413,9 @@ decoder_decompress_exact :: proc(d: ^Decoder, src: []u8, expected_size: int, dst
 	}
 	if (opts.enforce_output_limit || opts.max_output_size > 0) && u64(expected_size) > opts.max_output_size {
 		return .Output_Limit_Exceeded
+	}
+	if d == nil || d.st == nil {
+		return .Out_Of_Memory
 	}
 	clear(dst)
 	eff := opts

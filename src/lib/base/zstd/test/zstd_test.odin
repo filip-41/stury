@@ -610,3 +610,182 @@ zstd_oom_limits_and_edge_cases :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(out_eb), "AAAA")
 	}
 }
+
+@(test)
+zstd_decoder_streaming_rle_raw_nil_and_1byte_cblk :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Streaming multi-block alternating RLE & Raw blocks (no FCS -> exercises grow_out geometric growth).
+	{
+		frame := make([dynamic]u8)
+		defer delete(frame)
+		want := make([dynamic]u8)
+		defer delete(want)
+
+		// Magic + FHD(0x00: streaming, no FCS) + WD(0x00: 1 KiB window).
+		append(&frame, 0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00)
+		num_blocks :: 12
+		for i in 0 ..< num_blocks {
+			last := u32(1) if i == num_blocks - 1 else u32(0)
+			if (i & 1) == 0 {
+				// RLE block of 512 bytes.
+				b := u8('A' + (i / 2))
+				bh := last | (u32(1) << 1) | (u32(512) << 3)
+				append(&frame, u8(bh), u8(bh >> 8), u8(bh >> 16), b)
+				for _ in 0 ..< 512 {
+					append(&want, b)
+				}
+			} else {
+				// Raw block of 128 bytes.
+				bh := last | (u32(0) << 1) | (u32(128) << 3)
+				append(&frame, u8(bh), u8(bh >> 8), u8(bh >> 16))
+				for k in 0 ..< 128 {
+					b := u8((i * 31 + k) & 0xFF)
+					append(&frame, b)
+					append(&want, b)
+				}
+			}
+		}
+
+		got, err := zstd.decompress(frame[:])
+		testing.expect_value(t, err, zstd.Error.None)
+		defer delete(got)
+		testing.expect(t, bytes.equal(got, want[:]))
+	}
+
+	// 2. decoder_destroy(nil) is nil-safe.
+	zstd.decoder_destroy(nil)
+
+	// 3. 1-byte Compressed_Block rejected cleanly with .Malformed_Block.
+	{
+		one_byte_cblk := [?]u8{
+			0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x10,
+			0x05 | (1 << 3), 0x00, 0x00, // last=1, Compressed_Block(2), block_size=1
+			0x00,
+		}
+		_, err := zstd.decompress(one_byte_cblk[:])
+		testing.expect_value(t, err, zstd.Error.Malformed_Block)
+	}
+
+	// 4. decoder_decompress_exact with zero or nil Decoder fails without clearing dst.
+	{
+		dst := make([dynamic]u8)
+		defer delete(dst)
+		append(&dst, 'K', 'E', 'E', 'P')
+
+		zero_dec: zstd.Decoder
+		testing.expect_value(t, zstd.decoder_decompress_exact(&zero_dec, ZSTD_HELLO[:], 18, &dst), zstd.Error.Out_Of_Memory)
+		testing.expect_value(t, string(dst[:]), "KEEP")
+
+		testing.expect_value(t, zstd.decoder_decompress_exact(nil, ZSTD_HELLO[:], 18, &dst), zstd.Error.Out_Of_Memory)
+		testing.expect_value(t, string(dst[:]), "KEEP")
+	}
+}
+
+@(test)
+zstd_adversarial_fse_and_huffman_headers :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Helper to wrap a single Compressed_Block payload inside a streaming 1 KiB-window frame.
+	wrap_cblk :: proc(payload: []u8, out: ^[dynamic]u8) {
+		clear(out)
+		append(out, 0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00)
+		bh := u32(1) | (u32(2) << 1) | (u32(len(payload)) << 3)
+		append(out, u8(bh), u8(bh >> 8), u8(bh >> 16))
+		append(out, ..payload)
+	}
+
+	buf := make([dynamic]u8)
+	defer delete(buf)
+
+	// 1. FSE accuracy_log > max_log: LL log=10 (> 9) and OF log=9 (> 8).
+	{
+		ll_hi_log := [?]u8{0x00, 0x01, 0x94, 0x05, 0x00, 0x00, 0x01}
+		wrap_cblk(ll_hi_log[:], &buf)
+		_, e1 := zstd.decompress(buf[:])
+		testing.expect_value(t, e1, zstd.Error.Malformed_Fse)
+
+		of_hi_log := [?]u8{0x00, 0x01, 0x64, 0x00, 0x04, 0x00, 0x01}
+		wrap_cblk(of_hi_log[:], &buf)
+		_, e2 := zstd.decompress(buf[:])
+		testing.expect_value(t, e2, zstd.Error.Malformed_Fse)
+	}
+
+	// 2. All-(-1) FSE table: valid log=5 (32 symbols) decodes cleanly; log=6 (64 > 36 LL syms) rejected.
+	{
+		all_neg1_ok := [?]u8{
+			0x08, 'A', 0x01, 0x94,
+			0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 15 zero bytes (116 bits) = log 5, 32 symbols all prob=-1
+			0x00, 0x00, 0x3E, // of_rle=0, ml_rle=0, init LL state=30 (sym=1 -> ll=1)
+		}
+		wrap_cblk(all_neg1_ok[:], &buf)
+		got, err := zstd.decompress(buf[:])
+		testing.expect_value(t, err, zstd.Error.None)
+		defer delete(got)
+		testing.expect_value(t, string(got), "AAAA")
+
+		all_neg1_bad := [?]u8{
+			0x00, 0x01, 0x94,
+			0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+			0x00, 0x00, 0x01,
+		}
+		wrap_cblk(all_neg1_bad[:], &buf)
+		_, e_bad := zstd.decompress(buf[:])
+		testing.expect_value(t, e_bad, zstd.Error.Malformed_Fse)
+	}
+
+	// 3. Single-symbol FSE table with prob == table_size (log=5, probs={32}, num_bits=0) decodes cleanly.
+	{
+		single_sym := [?]u8{
+			0x08, 'A', 0x01, 0x64,
+			0x01,       // ll_rle = 1
+			0xF0, 0x03, // of FSE: log=5, sym 0 prob=32
+			0x00,       // ml_rle = 0
+			0x20,       // init OF state = 0 (5 bits + sentinel)
+		}
+		wrap_cblk(single_sym[:], &buf)
+		got, err := zstd.decompress(buf[:])
+		testing.expect_value(t, err, zstd.Error.None)
+		defer delete(got)
+		testing.expect_value(t, string(got), "AAAA")
+	}
+
+	// 4. Repeat-zero overrun and truncated FSE header.
+	{
+		rep_zero_overrun := [?]u8{0x00, 0x01, 0x94, 0x10, 0xFE, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x01}
+		wrap_cblk(rep_zero_overrun[:], &buf)
+		_, e_rz := zstd.decompress(buf[:])
+		testing.expect_value(t, e_rz, zstd.Error.Malformed_Fse)
+
+		trunc_fse := [?]u8{0x00, 0x01, 0x94, 0x00}
+		wrap_cblk(trunc_fse[:], &buf)
+		_, e_tr := zstd.decompress(buf[:])
+		testing.expect_value(t, e_tr, zstd.Error.Malformed_Fse)
+	}
+
+	// 5. Adversarial Huffman headers: weight > 11, truncated direct, zero weights, bad Kraft sum,
+	// comp_size == 0, truncated FSE weights, and FSE weight accuracy_log > 6.
+	{
+		huf_cases := [?][]u8{
+			{0x80, 0xC0},             // direct weight = 12 > HUF_MAX_LOG
+			{0x87, 0x11, 0x11},       // direct num_weights=8 truncated to 2 bytes
+			{0x80, 0x00},             // all-zero weights (weight_sum == 0)
+			{0x83, 0x31, 0x00},       // Kraft remainder = 3 (not power of two)
+			{0x00, 0x01},             // FSE weights comp_size == 0
+			{0x0A, 0x00, 0x01},       // FSE weights comp_size=10 > payload
+			{0x02, 0x02, 0x01},       // FSE weights accuracy_log = 7 > 6
+		}
+		blk := make([dynamic]u8)
+		defer delete(blk)
+		for tc in huf_cases {
+			clear(&blk)
+			lh := u32(2) | (u32(4) << 4) | (u32(len(tc)) << 14) // Compressed_Literals, 1-stream, regen=4
+			append(&blk, u8(lh), u8(lh >> 8), u8(lh >> 16))
+			append(&blk, ..tc)
+			append(&blk, 0x00) // num_seqs = 0
+			wrap_cblk(blk[:], &buf)
+			_, err := zstd.decompress(buf[:])
+			testing.expect_value(t, err, zstd.Error.Malformed_Huffman)
+		}
+	}
+}

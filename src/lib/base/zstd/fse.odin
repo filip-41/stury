@@ -1,13 +1,14 @@
+#+private
 package zstd
 
 import "base:intrinsics"
 
 // Finite State Entropy (tANS) decoder, prebuilt RFC 8878 Appendix A tables, and 64-bit backward bitstream reader.
 
-@(private = "file")
+FSE_MIN_LOG :: 5
 FSE_MAX_LOG :: 9
+FSE_MAX_TABLE_SIZE :: 1 << FSE_MAX_LOG
 
-@(private)
 FSE_Entry :: bit_field u32 {
 	new_state: u16 | 16,
 	symbol:    u8  | 8,
@@ -17,7 +18,6 @@ FSE_Entry :: bit_field u32 {
 
 // 64-bit refillable backward bitstream reader (RFC 8878 §4.1 / §4.2.2).
 // Streams end with a sentinel `1` bit in the final byte; payload bits are consumed from MSB down to bit 0 of byte 0.
-@(private)
 Bit_Reader :: struct {
 	bits:          u64,   // 64-bit bit window; bit (63 - bits_consumed) is the next unread bit
 	bits_consumed: uint,  // 0..=64 in valid state; > 64 indicates overflow past bit 0
@@ -25,8 +25,8 @@ Bit_Reader :: struct {
 	start:         [^]u8, // base pointer of the bitstream buffer
 }
 
-@(private)
-bit_reader_init :: #force_inline proc "contextless" (src: []u8) -> (br: Bit_Reader, ok: bool) #no_bounds_check {
+@(require_results)
+bit_reader_init :: #force_inline proc "contextless" (src: []u8) -> (br: Bit_Reader, ok: bool) {
 	n := len(src)
 	if n == 0 {
 		return {}, false
@@ -58,10 +58,9 @@ bit_reader_init :: #force_inline proc "contextless" (src: []u8) -> (br: Bit_Read
 	}, true
 }
 
-// Reloads the 64-bit bit window so at least 57 unread bits are buffered while `ptr > start`.
-// Returns false if the reader has already overflowed (`bits_consumed > 64`).
-@(private)
-bit_reader_refill :: #force_inline proc "contextless" (br: ^Bit_Reader) -> bool #no_bounds_check {
+// Reloads the 64-bit bit window so at least 57 unread bits are buffered while `ptr > start` after refill
+// (or the entire remaining stream once `ptr == start`). Returns false on prior overflow (`bits_consumed > 64`).
+bit_reader_refill :: #force_inline proc "contextless" (br: ^Bit_Reader) -> bool {
 	if br.bits_consumed > 64 {
 		return false
 	}
@@ -85,25 +84,26 @@ bit_reader_refill :: #force_inline proc "contextless" (br: ^Bit_Reader) -> bool 
 
 // Reads `n` bits (`0..=56`) from the top of the buffered window and advances `bits_consumed`.
 // Caller must refill beforehand and verify `br.bits_consumed <= 64` afterward to detect underflow.
-@(private)
 bit_reader_read :: #force_inline proc "contextless" (br: ^Bit_Reader, n: uint) -> u64 {
 	bc := br.bits_consumed
 	br.bits_consumed = bc + n
 	return ((br.bits << (bc & 63)) >> 1) >> ((63 - n) & 63)
 }
 
-@(private)
+@(require_results)
 bit_reader_finished :: #force_inline proc "contextless" (br: ^Bit_Reader) -> bool {
 	return br.ptr == br.start && br.bits_consumed == 64
 }
 
-@(private)
+// Returns the 0-based index of the highest set bit. Precondition: `v != 0`.
+@(require_results)
 high_bit32 :: #force_inline proc "contextless" (v: u32) -> u32 {
 	return 31 - intrinsics.count_leading_zeros(v)
 }
 
+// Loads up to 8 little-endian bytes from `src[byte_pos:]`, zero-padded past `len(src)`. Precondition: `byte_pos >= 0`.
 @(private = "file")
-fwd_load :: proc "contextless" (src: []u8, byte_pos: int) -> u64 #no_bounds_check {
+fwd_load :: #force_no_inline proc "contextless" (src: []u8, byte_pos: int) -> u64 #no_bounds_check {
 	rem := len(src) - byte_pos
 	if rem >= 8 {
 		return u64(intrinsics.unaligned_load((^u64le)(raw_data(src)[byte_pos:])))
@@ -119,10 +119,11 @@ fwd_load :: proc "contextless" (src: []u8, byte_pos: int) -> u64 #no_bounds_chec
 }
 
 // Builds an FSE decoding table into `entries[0 ..< 1<<accuracy_log]` from normalized symbol
-// probabilities `probs` (RFC 8878 §4.1.1). Caller guarantees `len(entries) >= 1 << accuracy_log`.
-@(private = "file")
+// probabilities `probs` (RFC 8878 §4.1.1). Internal guards enforce `FSE_MIN_LOG <= accuracy_log <= FSE_MAX_LOG`,
+// `len(probs) <= 256`, and `len(entries) >= 1 << accuracy_log`.
+@(private = "file", require_results)
 fse_build_table :: proc "contextless" (entries: []FSE_Entry, probs: []i16, accuracy_log: u8) -> bool #no_bounds_check {
-	if accuracy_log > FSE_MAX_LOG || len(probs) > 256 {
+	if accuracy_log < FSE_MIN_LOG || accuracy_log > FSE_MAX_LOG || len(probs) > 256 {
 		return false
 	}
 	table_size := u32(1) << accuracy_log
@@ -175,21 +176,20 @@ fse_build_table :: proc "contextless" (entries: []FSE_Entry, probs: []i16, accur
 		return false
 	}
 
-	// Pass 3: compute `num_bits` and `new_state` baseline for every table entry.
+	// Pass 3: compute `num_bits` and `new_state` baseline for every table entry in one 32-bit store.
 	for i in 0 ..< table_size {
 		s := entries[i].symbol
 		next_state := u32(sym_next[s])
 		sym_next[s] += 1
 		nb := u32(accuracy_log) - high_bit32(next_state)
-		entries[i].num_bits = u8(nb)
-		entries[i].new_state = u16((next_state << nb) - table_size)
+		entries[i] = FSE_Entry{new_state = u16((next_state << (nb & 31)) - table_size), symbol = s, num_bits = u8(nb)}
 	}
 	return true
 }
 
 // Parses a compressed FSE distribution header from `src` (RFC 8878 §4.1.1) into `entries`.
-// Returns accuracy log and bytes consumed from `src`.
-@(private)
+// Returns accuracy log and bytes consumed from `src`. Internal guards bound `sym <= max_sym <= 255` and `len(entries)`.
+@(require_results)
 fse_read_table :: proc "contextless" (entries: []FSE_Entry, src: []u8, max_sym: int, max_log: u8) -> (accuracy_log: u8, consumed: int, ok: bool) #no_bounds_check {
 	if len(src) == 0 || max_sym < 0 || max_sym > 255 {
 		return 0, 0, false
@@ -225,10 +225,10 @@ fse_read_table :: proc "contextless" (entries: []FSE_Entry, src: []u8, max_sym: 
 				if i64(byte_pos) * 8 + i64(bit_pos) + 2 > total_bits {
 					return 0, 0, false
 				}
-				rep := int((bits >> uint(bit_pos)) & 3)
+				rep := int((bits >> (uint(bit_pos) & 63)) & 3)
 				bit_pos += 2
 				sym += rep
-				if sym > max_sym + 1 {
+				if sym > max_sym {
 					return 0, 0, false
 				}
 				if rep < 3 {
@@ -236,9 +236,6 @@ fse_read_table :: proc "contextless" (entries: []FSE_Entry, src: []u8, max_sym: 
 				}
 			}
 			prev_zero = false
-			if sym > max_sym {
-				break
-			}
 		}
 
 		if bit_pos >= 32 {
@@ -252,8 +249,8 @@ fse_read_table :: proc "contextless" (entries: []FSE_Entry, src: []u8, max_sym: 
 		if cur_bits + i64(low_bits) > total_bits {
 			return 0, 0, false
 		}
-		window := bits >> uint(bit_pos)
-		small := i32(window & ((u64(1) << low_bits) - 1))
+		window := bits >> (uint(bit_pos) & 63)
+		small := i32(window & u64(threshold - 1))
 		val: i32
 		if small < max_val {
 			val = small
@@ -262,7 +259,7 @@ fse_read_table :: proc "contextless" (entries: []FSE_Entry, src: []u8, max_sym: 
 			if cur_bits + i64(nb_bits) > total_bits {
 				return 0, 0, false
 			}
-			val = i32(window & ((u64(1) << nb_bits) - 1))
+			val = i32(window & u64(2 * threshold - 1))
 			if val >= threshold {
 				val -= max_val
 			}
@@ -302,7 +299,7 @@ fse_read_table :: proc "contextless" (entries: []FSE_Entry, src: []u8, max_sym: 
 }
 
 // Prebuilt RFC 8878 Appendix A predefined FSE tables (LL log=6, ML log=6, OF log=5).
-@(private, rodata)
+@(rodata)
 PREDEF_LL_ENTRIES := [64]FSE_Entry {
 	{new_state = 0, symbol = 0, num_bits = 4}, {new_state = 16, symbol = 0, num_bits = 4}, {new_state = 32, symbol = 1, num_bits = 5}, {new_state = 0, symbol = 3, num_bits = 5}, {new_state = 0, symbol = 4, num_bits = 5}, {new_state = 0, symbol = 6, num_bits = 5}, {new_state = 0, symbol = 7, num_bits = 5}, {new_state = 0, symbol = 9, num_bits = 5},
 	{new_state = 0, symbol = 10, num_bits = 5}, {new_state = 0, symbol = 12, num_bits = 5}, {new_state = 0, symbol = 14, num_bits = 6}, {new_state = 0, symbol = 16, num_bits = 5}, {new_state = 0, symbol = 18, num_bits = 5}, {new_state = 0, symbol = 19, num_bits = 5}, {new_state = 0, symbol = 21, num_bits = 5}, {new_state = 0, symbol = 22, num_bits = 5},
@@ -314,7 +311,7 @@ PREDEF_LL_ENTRIES := [64]FSE_Entry {
 	{new_state = 32, symbol = 20, num_bits = 5}, {new_state = 32, symbol = 21, num_bits = 5}, {new_state = 32, symbol = 23, num_bits = 5}, {new_state = 32, symbol = 24, num_bits = 5}, {new_state = 0, symbol = 35, num_bits = 6}, {new_state = 0, symbol = 34, num_bits = 6}, {new_state = 0, symbol = 33, num_bits = 6}, {new_state = 0, symbol = 32, num_bits = 6},
 }
 
-@(private, rodata)
+@(rodata)
 PREDEF_ML_ENTRIES := [64]FSE_Entry {
 	{new_state = 0, symbol = 0, num_bits = 6}, {new_state = 0, symbol = 1, num_bits = 4}, {new_state = 32, symbol = 2, num_bits = 5}, {new_state = 0, symbol = 3, num_bits = 5}, {new_state = 0, symbol = 5, num_bits = 5}, {new_state = 0, symbol = 6, num_bits = 5}, {new_state = 0, symbol = 8, num_bits = 5}, {new_state = 0, symbol = 10, num_bits = 6},
 	{new_state = 0, symbol = 13, num_bits = 6}, {new_state = 0, symbol = 16, num_bits = 6}, {new_state = 0, symbol = 19, num_bits = 6}, {new_state = 0, symbol = 22, num_bits = 6}, {new_state = 0, symbol = 25, num_bits = 6}, {new_state = 0, symbol = 28, num_bits = 6}, {new_state = 0, symbol = 31, num_bits = 6}, {new_state = 0, symbol = 33, num_bits = 6},
@@ -326,7 +323,7 @@ PREDEF_ML_ENTRIES := [64]FSE_Entry {
 	{new_state = 0, symbol = 29, num_bits = 6}, {new_state = 0, symbol = 52, num_bits = 6}, {new_state = 0, symbol = 51, num_bits = 6}, {new_state = 0, symbol = 50, num_bits = 6}, {new_state = 0, symbol = 49, num_bits = 6}, {new_state = 0, symbol = 48, num_bits = 6}, {new_state = 0, symbol = 47, num_bits = 6}, {new_state = 0, symbol = 46, num_bits = 6},
 }
 
-@(private, rodata)
+@(rodata)
 PREDEF_OF_ENTRIES := [32]FSE_Entry {
 	{new_state = 0, symbol = 0, num_bits = 5}, {new_state = 0, symbol = 6, num_bits = 4}, {new_state = 0, symbol = 9, num_bits = 5}, {new_state = 0, symbol = 15, num_bits = 5}, {new_state = 0, symbol = 21, num_bits = 5}, {new_state = 0, symbol = 3, num_bits = 5}, {new_state = 0, symbol = 7, num_bits = 4}, {new_state = 0, symbol = 12, num_bits = 5},
 	{new_state = 0, symbol = 18, num_bits = 5}, {new_state = 0, symbol = 23, num_bits = 5}, {new_state = 0, symbol = 5, num_bits = 5}, {new_state = 0, symbol = 8, num_bits = 4}, {new_state = 0, symbol = 14, num_bits = 5}, {new_state = 0, symbol = 20, num_bits = 5}, {new_state = 0, symbol = 2, num_bits = 5}, {new_state = 16, symbol = 7, num_bits = 4},
@@ -335,21 +332,21 @@ PREDEF_OF_ENTRIES := [32]FSE_Entry {
 }
 
 // RFC 8878 §3.1.1.3.2.1.1 Literal Length and Match Length base + extra-bit tables.
-@(private, rodata)
+@(rodata)
 LL_BASE := [36]u32 {
 	0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
 	16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096,
 	8192, 16384, 32768, 65536,
 }
 
-@(private, rodata)
+@(rodata)
 LL_BITS := [36]u8 {
 	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 	1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12,
 	13, 14, 15, 16,
 }
 
-@(private, rodata)
+@(rodata)
 ML_BASE := [53]u32 {
 	3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
 	19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
@@ -357,7 +354,7 @@ ML_BASE := [53]u32 {
 	4099, 8195, 16387, 32771, 65539,
 }
 
-@(private, rodata)
+@(rodata)
 ML_BITS := [53]u8 {
 	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,

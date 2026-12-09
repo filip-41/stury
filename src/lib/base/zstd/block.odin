@@ -3,7 +3,7 @@ package zstd
 import "base:intrinsics"
 import "base:runtime"
 
-// Zstandard compressed block decoder: Literals section, Sequences section, repeat-offset history,
+// Zstandard compressed block decoder: per-frame state, Sequences section, repeat-offset history,
 // and bounds-checked sequence execution (RFC 8878 §3.1.1.2 - §3.1.1.5).
 
 @(private)
@@ -11,20 +11,24 @@ MAX_BLOCK_SIZE :: 128 * 1024 // RFC 8878 §3.1.1.2.3
 
 // Persistent per-frame decompression state shared across blocks within one Zstandard frame.
 // Allocated on the caller's allocator so stack usage stays tiny.
-// FSE entry arrays are inline at fixed offsets from `st` so the hot sequence loop needs only one base register.
+// FSE entry tables sit at fixed 64-byte-aligned offsets `< 4096` from `st`; `huf` sits last
+// because it is only touched in `decode_literals`.
 @(private)
 Frame_State :: struct {
-	huf:          Huf_Table,
 	ll_entries:   [512]FSE_Entry,
 	of_entries:   [256]FSE_Entry,
 	ml_entries:   [512]FSE_Entry,
+	rep:          [3]u32,
 	ll_log:       i8, // -1 = not ready; 0..=9 = active accuracy log
 	of_log:       i8, // -1 = not ready; 0..=8 = active accuracy log
 	ml_log:       i8, // -1 = not ready; 0..=9 = active accuracy log
-	rep:          [3]u32,
 	dict_content: []u8,
 	lit_scratch:  [dynamic]u8,
+	huf:          Huf_Table,
 }
+#assert(offset_of(Frame_State, ll_entries) == 0)
+#assert(offset_of(Frame_State, of_entries) == 2048)
+#assert(offset_of(Frame_State, ml_entries) == 3072)
 
 @(private)
 frame_state_reset :: proc "contextless" (st: ^Frame_State, dict: ^Dictionary = nil) {
@@ -47,7 +51,8 @@ frame_state_reset :: proc "contextless" (st: ^Frame_State, dict: ^Dictionary = n
 	st.rep = {1, 4, 8}
 }
 
-@(private = "file")
+// Preconditions: `0 <= pos^ <= len(src)` and `len(dst_buf) >= max(len(predef), 1 << max_log)`.
+@(private = "file", require_results)
 read_seq_table :: proc "contextless" (
 	dst_buf: []FSE_Entry,
 	tbl_log: ^i8,
@@ -90,132 +95,8 @@ read_seq_table :: proc "contextless" (
 	return false
 }
 
-@(private = "file")
-ensure_lit_scratch :: proc(st: ^Frame_State, regen: int) -> ([]u8, Error) {
-	if len(st.lit_scratch) < regen {
-		if rerr := non_zero_resize(&st.lit_scratch, regen); rerr != nil || len(st.lit_scratch) < regen {
-			return nil, .Out_Of_Memory
-		}
-	}
-	return st.lit_scratch[:regen], .None
-}
-
-// Decodes the Literals section of a Compressed_Block and returns a slice into either `block` (Raw) or `st.lit_scratch`.
-@(private = "file")
-decode_literals :: proc(
-	st: ^Frame_State,
-	block: []u8,
-	max_block_out: int,
-) -> (literals: []u8, consumed: int, err: Error) #no_bounds_check {
-	if len(block) == 0 {
-		return nil, 0, .Truncated_Input
-	}
-	lh0 := block[0]
-	lit_type := lh0 & 3
-	size_fmt := (lh0 >> 2) & 3
-
-	switch lit_type {
-	case 0, 1: // Raw_Literals_Block (0) or RLE_Literals_Block (1)
-		regen: int
-		hdr_len: int
-		switch size_fmt {
-		case 0, 2:
-			regen = int(lh0 >> 3)
-			hdr_len = 1
-		case 1:
-			if len(block) < 2 { return nil, 0, .Truncated_Input }
-			regen = int(u32(lh0 >> 4) | (u32(block[1]) << 4))
-			hdr_len = 2
-		case 3:
-			if len(block) < 3 { return nil, 0, .Truncated_Input }
-			regen = int(u32(lh0 >> 4) | (u32(block[1]) << 4) | (u32(block[2]) << 12))
-			hdr_len = 3
-		}
-		if regen > max_block_out {
-			return nil, 0, .Malformed_Literals
-		}
-		if lit_type == 0 {
-			if hdr_len + regen > len(block) {
-				return nil, 0, .Truncated_Input
-			}
-			return block[hdr_len:][:regen], hdr_len + regen, .None
-		}
-		// RLE literals: 1 byte repeated `regen` times.
-		if hdr_len + 1 > len(block) {
-			return nil, 0, .Truncated_Input
-		}
-		dst, serr := ensure_lit_scratch(st, regen)
-		if serr != .None {
-			return nil, 0, serr
-		}
-		if regen > 0 {
-			runtime.memset(raw_data(dst), i32(block[hdr_len]), regen)
-		}
-		return dst, hdr_len + 1, .None
-
-	case 2, 3: // Compressed_Literals_Block (2) or Treeless_Literals_Block (3)
-		regen, comp, hdr_len: int
-		four_streams := size_fmt != 0
-		switch size_fmt {
-		case 0, 1:
-			if len(block) < 3 { return nil, 0, .Truncated_Input }
-			v := u32(lh0) | (u32(block[1]) << 8) | (u32(block[2]) << 16)
-			regen = int((v >> 4) & 0x3FF)
-			comp = int((v >> 14) & 0x3FF)
-			hdr_len = 3
-		case 2:
-			if len(block) < 4 { return nil, 0, .Truncated_Input }
-			v := u32(intrinsics.unaligned_load((^u32le)(raw_data(block))))
-			regen = int((v >> 4) & 0x3FFF)
-			comp = int((v >> 18) & 0x3FFF)
-			hdr_len = 4
-		case 3:
-			if len(block) < 5 { return nil, 0, .Truncated_Input }
-			v := u64(u32(intrinsics.unaligned_load((^u32le)(raw_data(block))))) | (u64(block[4]) << 32)
-			regen = int((v >> 4) & 0x3FFFF)
-			comp = int((v >> 22) & 0x3FFFF)
-			hdr_len = 5
-		}
-		if regen > max_block_out || comp == 0 {
-			return nil, 0, .Malformed_Literals
-		}
-		if hdr_len + comp > len(block) {
-			return nil, 0, .Truncated_Input
-		}
-		payload := block[hdr_len:][:comp]
-		tree_used := 0
-		if lit_type == 2 {
-			tu, ok := huf_read_table(&st.huf, payload)
-			if !ok {
-				return nil, 0, .Malformed_Huffman
-			}
-			tree_used = tu
-		} else {
-			if !st.huf.ready {
-				return nil, 0, .Malformed_Huffman
-			}
-		}
-		streams := payload[tree_used:]
-		dst, serr := ensure_lit_scratch(st, regen)
-		if serr != .None {
-			return nil, 0, serr
-		}
-		if four_streams {
-			if !huf_decode_4streams(&st.huf, streams, dst) {
-				return nil, 0, .Malformed_Huffman
-			}
-		} else {
-			if !huf_decode_stream(&st.huf, streams, dst) {
-				return nil, 0, .Malformed_Huffman
-			}
-		}
-		return dst, hdr_len + comp, .None
-	}
-	return nil, 0, .Malformed_Literals
-}
-
 // Syncs `out.len` to `dst_pos` before growing so bytes written through the raw pointer survive realloc.
-@(private = "file")
+@(private, require_results)
 grow_out :: #force_no_inline proc(
 	out: ^[dynamic]u8,
 	dst_pos: int,
@@ -252,6 +133,7 @@ grow_out :: #force_no_inline proc(
 }
 
 // Cold fallback for overlapping matches with `offset < 16` or copies near the end of buffer capacity.
+// Preconditions: `off >= 1`, `n >= 1`, `dst == src + off`, and `[src, dst + n)` is valid.
 @(private = "file")
 copy_match_slow :: #force_no_inline proc "contextless" (dst, src: [^]u8, off, n: int) #no_bounds_check {
 	if off >= n {
@@ -262,10 +144,9 @@ copy_match_slow :: #force_no_inline proc "contextless" (dst, src: [^]u8, off, n:
 		runtime.memset(dst, i32(src[0]), n)
 		return
 	}
-	// Copy initial period, then double with non-overlapping copies so large low-offset runs stay fast.
-	for k in 0 ..< off {
-		dst[k] = src[k]
-	}
+	// Copy initial period (`dst == src + off`, so `[src, src + off)` and `[dst, dst + off)` are disjoint),
+	// then double with non-overlapping copies so large low-offset runs stay fast.
+	intrinsics.mem_copy_non_overlapping(dst, src, off)
 	copied := off
 	for copied < n {
 		step := min(copied, n - copied)
@@ -275,7 +156,8 @@ copy_match_slow :: #force_no_inline proc "contextless" (dst, src: [^]u8, off, n:
 }
 
 // Cold helper for dictionary matches and matches straddling the dictionary/frame boundary (RFC 8878 §3.1.1.5).
-@(private = "file")
+// Preconditions: `0 <= frame_start <= dst_pos`, `dst_pos + ml_i <= cap(out)`, `ml_i >= 1`, `offset > u64(dst_pos - frame_start)`.
+@(private = "file", require_results)
 copy_from_dict :: #force_no_inline proc "contextless" (
 	dst_base: [^]u8,
 	frame_start: int,
@@ -312,98 +194,61 @@ copy_from_dict :: #force_no_inline proc "contextless" (
 	return true
 }
 
-// Decodes one Compressed_Block and appends its output into `out`, enforcing both `max_block_out` and `max_total_out`.
-@(private)
-decode_compressed_block :: #force_no_inline proc(
-	st: ^Frame_State,
-	block: []u8,
-	out: ^[dynamic]u8,
-	frame_start: int,
-	window_size: u64,
+// Cold block/output metadata passed by pointer to `execute_sequences` so the hot loop stays off the stack.
+@(private = "file")
+Block_Exec_Ctx :: struct {
+	out:           ^[dynamic]u8,
+	frame_start:   int,
+	block_start:   int,
+	window_size:   u64,
 	max_block_out: int,
-	has_limit: bool,
+	eff_end:       u64,
 	max_total_out: u64,
+	has_limit:     bool,
+}
+
+// Appends remaining literals at `dst_pos`, checking block/total output limits, growing `out` if needed,
+// and committing `out.len`. Preconditions: `0 <= block_start <= dst_pos <= cap(out^)`, `lit_rem >= 0`.
+@(private = "file", require_results)
+append_literals_tail :: #force_no_inline proc(
+	ctx: ^Block_Exec_Ctx,
+	dst_pos: int,
+	lit_ptr: [^]u8,
+	lit_rem: int,
 ) -> Error #no_bounds_check {
-	literals, pos, lerr := decode_literals(st, block, max_block_out)
-	if lerr != .None {
-		return lerr
-	}
-	if pos >= len(block) {
-		return .Truncated_Input
-	}
-
-	// Parse Number_of_Sequences (RFC 8878 §3.1.1.3.2).
-	seq_b0 := int(block[pos])
-	pos += 1
-	num_seqs: int
-	if seq_b0 == 0 {
-		num_seqs = 0
-	} else if seq_b0 < 128 {
-		num_seqs = seq_b0
-	} else if seq_b0 < 255 {
-		if pos >= len(block) { return .Truncated_Input }
-		num_seqs = ((seq_b0 - 128) << 8) + int(block[pos])
-		pos += 1
-	} else {
-		if pos + 2 > len(block) { return .Truncated_Input }
-		num_seqs = int(block[pos]) + (int(block[pos + 1]) << 8) + 0x7F00
-		pos += 2
-	}
-
-	block_start := len(out)
-	if num_seqs == 0 {
-		if pos != len(block) {
-			return .Malformed_Sequences
-		}
-		lit_n := len(literals)
-		if has_limit && (u64(lit_n) > max_total_out || u64(block_start) > max_total_out - u64(lit_n)) {
+	if lit_rem > 0 {
+		rem_u := u64(lit_rem)
+		if rem_u > ctx.eff_end || u64(dst_pos) > ctx.eff_end - rem_u {
+			if (dst_pos - ctx.block_start) + lit_rem > ctx.max_block_out {
+				return .Malformed_Block
+			}
 			return .Output_Limit_Exceeded
 		}
-		if lit_n > 0 {
-			dst_base := raw_data(out^)
-			if cap(out^) - block_start < lit_n {
-				ok: bool
-				dst_base, _, ok = grow_out(out, block_start, lit_n, has_limit, max_total_out)
-				if !ok {
-					return .Out_Of_Memory
-				}
+		dst_base := raw_data(ctx.out^)
+		if lit_rem > cap(ctx.out^) - dst_pos {
+			ok: bool
+			dst_base, _, ok = grow_out(ctx.out, dst_pos, lit_rem, ctx.has_limit, ctx.max_total_out)
+			if !ok {
+				return .Out_Of_Memory
 			}
-			intrinsics.mem_copy_non_overlapping(dst_base[block_start:], raw_data(literals), lit_n)
-			(^runtime.Raw_Dynamic_Array)(out).len = block_start + lit_n
 		}
-		return .None
+		intrinsics.mem_copy_non_overlapping(dst_base[dst_pos:], lit_ptr, lit_rem)
 	}
+	(^runtime.Raw_Dynamic_Array)(ctx.out).len = dst_pos + lit_rem
+	return .None
+}
 
-	// Parse Symbol_Compression_Modes.
-	if pos >= len(block) {
-		return .Truncated_Input
-	}
-	modes := block[pos]
-	pos += 1
-	if (modes & 0x03) != 0 {
-		return .Malformed_Sequences
-	}
-	ll_mode := (modes >> 6) & 3
-	of_mode := (modes >> 4) & 3
-	ml_mode := (modes >> 2) & 3
-
-	if !read_seq_table(st.ll_entries[:], &st.ll_log, ll_mode, block, &pos, 35, 9, PREDEF_LL_ENTRIES[:], 6) {
-		return .Malformed_Fse
-	}
-	if !read_seq_table(st.of_entries[:], &st.of_log, of_mode, block, &pos, 31, 8, PREDEF_OF_ENTRIES[:], 5) {
-		return .Malformed_Fse
-	}
-	if !read_seq_table(st.ml_entries[:], &st.ml_log, ml_mode, block, &pos, 52, 9, PREDEF_ML_ENTRIES[:], 6) {
-		return .Malformed_Fse
-	}
-
-	if pos >= len(block) {
-		return .Truncated_Input
-	}
-	br, bok := bit_reader_init(block[pos:])
-	if !bok {
-		return .Malformed_Sequences
-	}
+// Hot sequence-decoding and execution loop isolated from block/literals setup to keep register pressure low.
+// Preconditions: `num_seqs >= 1`, active FSE tables validated by `read_seq_table`, `0 <= ctx.frame_start <= ctx.block_start == len(ctx.out^)`.
+@(private = "file", require_results)
+execute_sequences :: #force_no_inline proc(
+	st: ^Frame_State,
+	br_ptr: ^Bit_Reader,
+	num_seqs: int,
+	literals: []u8,
+	ctx: ^Block_Exec_Ctx,
+) -> Error #no_bounds_check {
+	br := br_ptr^
 
 	// Initialize FSE states in order: LL, OF, ML (max 9 + 8 + 9 = 26 <= 56 bits -> single refill).
 	_ = bit_reader_refill(&br)
@@ -414,28 +259,22 @@ decode_compressed_block :: #force_no_inline proc(
 		return .Malformed_Sequences
 	}
 
-	// Combine block-size cap and global output cap into one per-sequence upper bound.
-	eff_end := u64(block_start) + u64(max_block_out)
-	if has_limit && max_total_out < eff_end {
-		eff_end = max_total_out
-	}
-
-	dst_base := raw_data(out^)
-	dst_pos := block_start
-	dst_cap := cap(out^)
+	dst_base := raw_data(ctx.out^)
+	dst_pos := ctx.block_start
+	dst_cap := cap(ctx.out^)
+	eff_cap := int(min(u64(dst_cap), ctx.eff_end))
+	frame_start := ctx.frame_start
+	window_size := ctx.window_size
 	lit_ptr := raw_data(literals)
 	lit_rem := len(literals)
 	rep0, rep1, rep2 := st.rep[0], st.rep[1], st.rep[2]
-	ll_entries := &st.ll_entries
-	of_entries := &st.of_entries
-	ml_entries := &st.ml_entries
 
-	for i in 0 ..< num_seqs {
+	for rem := num_seqs; rem > 0; rem -= 1 {
 		// Invariant: `read_seq_table` enforces `symbol <= max_sym` (35 / 31 / 52) and
 		// `fse_build_table` guarantees every next state stays within `0 ..< 1 << tbl_log`.
-		ll_e := ll_entries[ll_state]
-		of_e := of_entries[of_state]
-		ml_e := ml_entries[ml_state]
+		ll_e := st.ll_entries[ll_state]
+		of_e := st.of_entries[of_state]
+		ml_e := st.ml_entries[ml_state]
 		ll_code := ll_e.symbol
 		of_code := of_e.symbol
 		ml_code := ml_e.symbol
@@ -458,7 +297,7 @@ decode_compressed_block :: #force_no_inline proc(
 		}
 
 		// Update FSE states for all but the last sequence in order: LL -> ML -> OF (max 9 + 9 + 8 = 26 bits).
-		if i + 1 < num_seqs {
+		if rem > 1 {
 			_ = bit_reader_refill(&br)
 			ll_state = u32(ll_e.new_state) + u32(bit_reader_read(&br, uint(ll_e.num_bits)))
 			ml_state = u32(ml_e.new_state) + u32(bit_reader_read(&br, uint(ml_e.num_bits)))
@@ -468,7 +307,7 @@ decode_compressed_block :: #force_no_inline proc(
 			}
 		}
 
-		// Resolve offset with repeat-offset history in registers (RFC 8878 §3.1.1.5).
+		// Resolve offset with repeat-offset history (RFC 8878 §3.1.1.5).
 		offset: u64
 		if of_code > 1 {
 			offset = of_val - 3
@@ -500,29 +339,27 @@ decode_compressed_block :: #force_no_inline proc(
 				rep2 = rep1
 				rep1 = rep0
 				rep0 = u32(offset)
-			case:
-				return .Malformed_Sequences
 			}
 		}
 
-		// Check literal, block, and total output limits and grow `dst` if needed.
+		// Check literal count and combined block/output/capacity cap (`eff_cap = min(dst_cap, eff_end)`).
 		if ll > u64(lit_rem) {
 			return .Malformed_Sequences
 		}
 		add_bytes := ll + ml
-		if add_bytes > eff_end || u64(dst_pos) > eff_end - add_bytes {
-			if u64(dst_pos - block_start) + add_bytes > u64(max_block_out) {
-				return .Malformed_Block
+		if add_bytes > u64(eff_cap - dst_pos) {
+			if add_bytes > ctx.eff_end || u64(dst_pos) > ctx.eff_end - add_bytes {
+				if u64(dst_pos - ctx.block_start) + add_bytes > u64(ctx.max_block_out) {
+					return .Malformed_Block
+				}
+				return .Output_Limit_Exceeded
 			}
-			return .Output_Limit_Exceeded
-		}
-		add_i := int(add_bytes)
-		if add_i > dst_cap - dst_pos {
 			ok: bool
-			dst_base, dst_cap, ok = grow_out(out, dst_pos, add_i, has_limit, max_total_out)
+			dst_base, dst_cap, ok = grow_out(ctx.out, dst_pos, int(add_bytes), ctx.has_limit, ctx.max_total_out)
 			if !ok {
 				return .Out_Of_Memory
 			}
+			eff_cap = int(min(u64(dst_cap), ctx.eff_end))
 		}
 
 		ll_i := int(ll)
@@ -593,26 +430,102 @@ decode_compressed_block :: #force_no_inline proc(
 		return .Malformed_Sequences
 	}
 
-	if lit_rem > 0 {
-		rem_u := u64(lit_rem)
-		if rem_u > eff_end || u64(dst_pos) > eff_end - rem_u {
-			if (dst_pos - block_start) + lit_rem > max_block_out {
-				return .Malformed_Block
-			}
-			return .Output_Limit_Exceeded
-		}
-		if lit_rem > dst_cap - dst_pos {
-			ok: bool
-			dst_base, dst_cap, ok = grow_out(out, dst_pos, lit_rem, has_limit, max_total_out)
-			if !ok {
-				return .Out_Of_Memory
-			}
-		}
-		intrinsics.mem_copy_non_overlapping(dst_base[dst_pos:], lit_ptr, lit_rem)
-		dst_pos += lit_rem
+	if err := append_literals_tail(ctx, dst_pos, lit_ptr, lit_rem); err != .None {
+		return err
+	}
+	st.rep = {rep0, rep1, rep2}
+	return .None
+}
+
+// Decodes one Compressed_Block and appends its output into `out`, enforcing both `max_block_out` and `max_total_out`.
+// Preconditions: `0 <= frame_start <= len(out^)` and `0 <= max_block_out <= MAX_BLOCK_SIZE`.
+@(private, require_results)
+decode_compressed_block :: #force_no_inline proc(
+	st: ^Frame_State,
+	block: []u8,
+	out: ^[dynamic]u8,
+	frame_start: int,
+	window_size: u64,
+	max_block_out: int,
+	has_limit: bool,
+	max_total_out: u64,
+) -> Error #no_bounds_check {
+	literals, pos, lerr := decode_literals(st, block, max_block_out)
+	if lerr != .None {
+		return lerr
+	}
+	if pos >= len(block) {
+		return .Truncated_Input
 	}
 
-	st.rep = {rep0, rep1, rep2}
-	(^runtime.Raw_Dynamic_Array)(out).len = dst_pos
-	return .None
+	// Parse Number_of_Sequences (RFC 8878 §3.1.1.3.2).
+	seq_b0 := int(block[pos])
+	pos += 1
+	num_seqs: int
+	if seq_b0 < 128 {
+		num_seqs = seq_b0
+	} else if seq_b0 < 255 {
+		if pos >= len(block) { return .Truncated_Input }
+		num_seqs = ((seq_b0 - 128) << 8) + int(block[pos])
+		pos += 1
+	} else {
+		if pos + 2 > len(block) { return .Truncated_Input }
+		num_seqs = int(block[pos]) + (int(block[pos + 1]) << 8) + 0x7F00
+		pos += 2
+	}
+
+	block_start := len(out^)
+	eff_end := u64(block_start) + u64(max_block_out)
+	if has_limit && max_total_out < eff_end {
+		eff_end = max_total_out
+	}
+	ctx := Block_Exec_Ctx{
+		out           = out,
+		frame_start   = frame_start,
+		block_start   = block_start,
+		window_size   = window_size,
+		max_block_out = max_block_out,
+		eff_end       = eff_end,
+		max_total_out = max_total_out,
+		has_limit     = has_limit,
+	}
+
+	if num_seqs == 0 {
+		if pos != len(block) {
+			return .Malformed_Sequences
+		}
+		return append_literals_tail(&ctx, block_start, raw_data(literals), len(literals))
+	}
+
+	// Parse Symbol_Compression_Modes.
+	if pos >= len(block) {
+		return .Truncated_Input
+	}
+	modes := block[pos]
+	pos += 1
+	if (modes & 0x03) != 0 {
+		return .Malformed_Sequences
+	}
+	ll_mode := (modes >> 6) & 3
+	of_mode := (modes >> 4) & 3
+	ml_mode := (modes >> 2) & 3
+
+	if !read_seq_table(st.ll_entries[:], &st.ll_log, ll_mode, block, &pos, 35, 9, PREDEF_LL_ENTRIES[:], 6) {
+		return .Malformed_Fse
+	}
+	if !read_seq_table(st.of_entries[:], &st.of_log, of_mode, block, &pos, 31, 8, PREDEF_OF_ENTRIES[:], 5) {
+		return .Malformed_Fse
+	}
+	if !read_seq_table(st.ml_entries[:], &st.ml_log, ml_mode, block, &pos, 52, 9, PREDEF_ML_ENTRIES[:], 6) {
+		return .Malformed_Fse
+	}
+
+	if pos >= len(block) {
+		return .Truncated_Input
+	}
+	br, bok := bit_reader_init(block[pos:])
+	if !bok {
+		return .Malformed_Sequences
+	}
+	return execute_sequences(st, &br, num_seqs, literals, &ctx)
 }

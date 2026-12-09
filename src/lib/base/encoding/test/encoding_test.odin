@@ -44,13 +44,36 @@ encoding_parse_and_names :: proc(t: ^testing.T) {
 		testing.expect_value(t, got, c.want)
 	}
 
-	for bad in ([?]string{"", "---", "shift_jis", "ebcdic", "utf-7", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}) {
+	for bad in ([?]string{"", "---", " \t\r\n", "shift_jis", "ebcdic", "utf-7", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}) {
 		_, ok := encoding.parse_encoding(bad)
 		testing.expectf(t, !ok, "expected parse_encoding(%q) to fail", bad)
 	}
 
-	testing.expect_value(t, encoding.encoding_name(.Utf_8), "utf-8")
-	testing.expect_value(t, encoding.encoding_name(.Windows_1252), "windows-1252")
+	// Whitespace including CR/LF is ignored.
+	ws_enc, ws_ok := encoding.parse_encoding(" \tutf-8\r\n")
+	testing.expect(t, ws_ok)
+	testing.expect_value(t, ws_enc, encoding.Encoding.Utf_8)
+
+	Name_Case :: struct {
+		enc:  encoding.Encoding,
+		want: string,
+	}
+	name_cases := [?]Name_Case {
+		{.Auto,         "auto"},
+		{.Utf_8,        "utf-8"},
+		{.Utf_16,       "utf-16"},
+		{.Utf_16_Le,    "utf-16le"},
+		{.Utf_16_Be,    "utf-16be"},
+		{.Utf_32,       "utf-32"},
+		{.Utf_32_Le,    "utf-32le"},
+		{.Utf_32_Be,    "utf-32be"},
+		{.Latin1,       "latin1"},
+		{.Windows_1252, "windows-1252"},
+		{encoding.Encoding(255), "unknown"},
+	}
+	for nc in name_cases {
+		testing.expect_value(t, encoding.encoding_name(nc.enc), nc.want)
+	}
 }
 
 @(test)
@@ -367,5 +390,368 @@ encoding_regression_edges :: proc(t: ^testing.T) {
 		cp := [?]u8{0x80, '1'}
 		_, _, _, e5 := encoding.transcode_to_utf8(cp[:], .Windows_1252, {}, runtime.nil_allocator())
 		testing.expect_value(t, e5.kind, encoding.Error_Kind.Out_Of_Memory)
+	}
+}
+
+@(private = "file")
+One_Shot_Allocator :: struct {
+	backing: runtime.Allocator,
+	budget:  int,
+}
+
+@(private = "file")
+one_shot_alloc_proc :: proc(
+	allocator_data: rawptr,
+	mode: runtime.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	location := #caller_location,
+) -> ([]byte, runtime.Allocator_Error) {
+	s := (^One_Shot_Allocator)(allocator_data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if s.budget <= 0 {
+			return nil, .Out_Of_Memory
+		}
+		s.budget -= 1
+	}
+	return s.backing.procedure(s.backing.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+@(test)
+encoding_empty_bom_and_explicit_utf16_utf32 :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Empty input is zero-copy (owned == false) across all encodings, even under nil_allocator.
+	Empty_Case :: struct {
+		enc:  encoding.Encoding,
+		want: encoding.Encoding,
+	}
+	empty_cases := [?]Empty_Case {
+		{.Auto,         .Utf_8},
+		{.Utf_8,        .Utf_8},
+		{.Utf_16,       .Utf_16_Be},
+		{.Utf_16_Le,    .Utf_16_Le},
+		{.Utf_16_Be,    .Utf_16_Be},
+		{.Utf_32,       .Utf_32_Be},
+		{.Utf_32_Le,    .Utf_32_Le},
+		{.Utf_32_Be,    .Utf_32_Be},
+		{.Latin1,       .Latin1},
+		{.Windows_1252, .Windows_1252},
+	}
+	for c in empty_cases {
+		for keep in ([?]bool{false, true}) {
+			out, det, owned, err := encoding.transcode_to_utf8(nil, c.enc, {keep_bom = keep}, runtime.nil_allocator())
+			testing.expect_value(t, err.kind, encoding.Error_Kind.None)
+			testing.expect_value(t, det, c.want)
+			testing.expect(t, !owned)
+			testing.expect_value(t, len(out), 0)
+		}
+	}
+
+	// 2. BOM-only inputs: keep_bom = false -> zero-copy empty under nil_allocator; keep_bom = true -> U+FEFF.
+	Bom_Case :: struct {
+		bytes:          []u8,
+		enc:            encoding.Encoding,
+		want_det:       encoding.Encoding,
+		keep_bom_owned: bool,
+	}
+	bom_u8 := [?]u8{0xEF, 0xBB, 0xBF}
+	bom_u16le := [?]u8{0xFF, 0xFE}
+	bom_u16be := [?]u8{0xFE, 0xFF}
+	bom_u32le := [?]u8{0xFF, 0xFE, 0x00, 0x00}
+	bom_u32be := [?]u8{0x00, 0x00, 0xFE, 0xFF}
+	bom_cases := [?]Bom_Case {
+		{bom_u8[:],    .Auto,      .Utf_8,     false},
+		{bom_u8[:],    .Utf_8,     .Utf_8,     false},
+		{bom_u16le[:], .Auto,      .Utf_16_Le, true},
+		{bom_u16le[:], .Utf_16,    .Utf_16_Le, true},
+		{bom_u16le[:], .Utf_16_Le, .Utf_16_Le, true},
+		{bom_u16be[:], .Auto,      .Utf_16_Be, true},
+		{bom_u16be[:], .Utf_16,    .Utf_16_Be, true},
+		{bom_u16be[:], .Utf_16_Be, .Utf_16_Be, true},
+		{bom_u32le[:], .Auto,      .Utf_32_Le, true},
+		{bom_u32le[:], .Utf_32,    .Utf_32_Le, true},
+		{bom_u32le[:], .Utf_32_Le, .Utf_32_Le, true},
+		{bom_u32be[:], .Auto,      .Utf_32_Be, true},
+		{bom_u32be[:], .Utf_32,    .Utf_32_Be, true},
+		{bom_u32be[:], .Utf_32_Be, .Utf_32_Be, true},
+	}
+	for bc in bom_cases {
+		out, det, owned, err := encoding.transcode_to_utf8(bc.bytes, bc.enc, {}, runtime.nil_allocator())
+		testing.expect_value(t, err.kind, encoding.Error_Kind.None)
+		testing.expect_value(t, det, bc.want_det)
+		testing.expect(t, !owned)
+		testing.expect_value(t, len(out), 0)
+
+		kout, kdet, kowned, kerr := encoding.transcode_to_utf8(bc.bytes, bc.enc, {keep_bom = true})
+		testing.expect_value(t, kerr.kind, encoding.Error_Kind.None)
+		testing.expect_value(t, kdet, bc.want_det)
+		testing.expect_value(t, kowned, bc.keep_bom_owned)
+		testing.expect_value(t, string(kout), "\uFEFF")
+		if kowned {
+			delete(kout)
+		}
+	}
+
+	// 3. Explicit .Utf_16 / .Utf_16_Le on FF FE 00 00 strips only 2 bytes and preserves U+0000.
+	for enc in ([?]encoding.Encoding{.Utf_16, .Utf_16_Le}) {
+		out, det, owned, err := encoding.transcode_to_utf8(bom_u32le[:], enc)
+		testing.expect_value(t, err.kind, encoding.Error_Kind.None)
+		testing.expect_value(t, det, encoding.Encoding.Utf_16_Le)
+		testing.expect(t, owned)
+		testing.expect_value(t, len(out), 1)
+		testing.expect_value(t, out[0], u8(0))
+		delete(out)
+	}
+
+	// 4. BOM-less .Utf_16 and .Utf_32 default to big-endian.
+	{
+		u16_be_nobom := [?]u8{0x00, 'H', 0x00, 'i'}
+		out, det, owned, err := encoding.transcode_to_utf8(u16_be_nobom[:], .Utf_16)
+		testing.expect_value(t, err.kind, encoding.Error_Kind.None)
+		testing.expect_value(t, det, encoding.Encoding.Utf_16_Be)
+		testing.expect(t, owned)
+		testing.expect_value(t, string(out), "Hi")
+		delete(out)
+
+		u32_be_nobom := [?]u8{0x00, 0x00, 0x00, 'Z'}
+		out, det, owned, err = encoding.transcode_to_utf8(u32_be_nobom[:], .Utf_32)
+		testing.expect_value(t, err.kind, encoding.Error_Kind.None)
+		testing.expect_value(t, det, encoding.Encoding.Utf_32_Be)
+		testing.expect(t, owned)
+		testing.expect_value(t, string(out), "Z")
+		delete(out)
+	}
+
+	// 5. Opposite-endian BOM under explicit UTF-16LE / UTF-16BE is preserved as U+FFFE, not stripped.
+	{
+		be_bom_in_le := [?]u8{0xFE, 0xFF, 'A', 0x00}
+		out, det, owned, err := encoding.transcode_to_utf8(be_bom_in_le[:], .Utf_16_Le)
+		testing.expect_value(t, err.kind, encoding.Error_Kind.None)
+		testing.expect_value(t, det, encoding.Encoding.Utf_16_Le)
+		testing.expect(t, owned)
+		testing.expect_value(t, string(out), "\uFFFEA")
+		delete(out)
+
+		le_bom_in_be := [?]u8{0xFF, 0xFE, 0x00, 'A'}
+		out, det, owned, err = encoding.transcode_to_utf8(le_bom_in_be[:], .Utf_16_Be)
+		testing.expect_value(t, err.kind, encoding.Error_Kind.None)
+		testing.expect_value(t, det, encoding.Encoding.Utf_16_Be)
+		testing.expect(t, owned)
+		testing.expect_value(t, string(out), "\uFFFEA")
+		delete(out)
+	}
+}
+
+@(test)
+encoding_malformed_subparts_and_utf32_edges :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. UTF-16 3-byte [high_surrogate, odd_byte] in strict and lossy modes (LE and BE).
+	{
+		le_hi_odd := [?]u8{0x3D, 0xD8, 0x41}
+		_, _, _, err := encoding.transcode_to_utf8(le_hi_odd[:], .Utf_16_Le)
+		testing.expect_value(t, err.kind, encoding.Error_Kind.Truncated_Sequence)
+		testing.expect_value(t, err.offset, 0)
+
+		out, _, owned, rerr := encoding.transcode_to_utf8(le_hi_odd[:], .Utf_16_Le, {replace_invalid = true})
+		testing.expect_value(t, rerr.kind, encoding.Error_Kind.None)
+		testing.expect(t, owned)
+		testing.expect_value(t, string(out), "\uFFFD\uFFFD")
+		delete(out)
+
+		be_hi_odd := [?]u8{0xD8, 0x3D, 0x41}
+		_, _, _, berr := encoding.transcode_to_utf8(be_hi_odd[:], .Utf_16_Be)
+		testing.expect_value(t, berr.kind, encoding.Error_Kind.Truncated_Sequence)
+		testing.expect_value(t, berr.offset, 0)
+
+		bout, _, bowned, brerr := encoding.transcode_to_utf8(be_hi_odd[:], .Utf_16_Be, {replace_invalid = true})
+		testing.expect_value(t, brerr.kind, encoding.Error_Kind.None)
+		testing.expect(t, bowned)
+		testing.expect_value(t, string(bout), "\uFFFD\uFFFD")
+		delete(bout)
+	}
+
+	// 2. UTF-32 trailing 1, 2, 3 bytes, 0xFFFFFFFF (high-bit), and max valid 0x0010FFFF.
+	{
+		full := [?]u8{'A', 0, 0, 0, 0x42, 0x00, 0x00}
+		for tail_len in 1 ..= 3 {
+			slice := full[:4 + tail_len]
+			_, _, _, err := encoding.transcode_to_utf8(slice, .Utf_32_Le)
+			testing.expect_value(t, err.kind, encoding.Error_Kind.Truncated_Sequence)
+			testing.expect_value(t, err.offset, 4)
+
+			out, _, owned, rerr := encoding.transcode_to_utf8(slice, .Utf_32_Le, {replace_invalid = true})
+			testing.expect_value(t, rerr.kind, encoding.Error_Kind.None)
+			testing.expect(t, owned)
+			testing.expect_value(t, string(out), "A\uFFFD")
+			delete(out)
+		}
+
+		all_ff := [?]u8{0xFF, 0xFF, 0xFF, 0xFF}
+		for enc in ([?]encoding.Encoding{.Utf_32_Le, .Utf_32_Be}) {
+			_, _, _, err := encoding.transcode_to_utf8(all_ff[:], enc)
+			testing.expect_value(t, err.kind, encoding.Error_Kind.Invalid_Sequence)
+			testing.expect_value(t, err.offset, 0)
+
+			out, _, owned, rerr := encoding.transcode_to_utf8(all_ff[:], enc, {replace_invalid = true})
+			testing.expect_value(t, rerr.kind, encoding.Error_Kind.None)
+			testing.expect(t, owned)
+			testing.expect_value(t, string(out), "\uFFFD")
+			delete(out)
+		}
+
+		max_le := [?]u8{0xFF, 0xFF, 0x10, 0x00}
+		out_le, _, owned_le, ele := encoding.transcode_to_utf8(max_le[:], .Utf_32_Le)
+		testing.expect_value(t, ele.kind, encoding.Error_Kind.None)
+		testing.expect(t, owned_le)
+		testing.expect_value(t, string(out_le), "\U0010FFFF")
+		delete(out_le)
+
+		max_be := [?]u8{0x00, 0x10, 0xFF, 0xFF}
+		out_be, _, owned_be, ebe := encoding.transcode_to_utf8(max_be[:], .Utf_32_Be)
+		testing.expect_value(t, ebe.kind, encoding.Error_Kind.None)
+		testing.expect(t, owned_be)
+		testing.expect_value(t, string(out_be), "\U0010FFFF")
+		delete(out_be)
+	}
+
+	// 3. UTF-8 multi-byte maximal-subpart lossy replacement.
+	Subpart_Case :: struct {
+		src:  []u8,
+		want: string,
+	}
+	s_trunc := [?]u8{0xE2, 0x82}
+	s_overlong := [?]u8{0xE0, 0x80, 0xAF}
+	s_surr := [?]u8{0xED, 0xA0, 0x80}
+	s_above := [?]u8{0xF4, 0x90, 0x80, 0x80}
+	s_mixed := [?]u8{'x', 0xC3, 0xA9, 0xE2, 0x82, 'a', 'b', 'c', 0xF0, 0x9F, 0x9A, 0x80}
+	subparts := [?]Subpart_Case {
+		{s_trunc[:],    "\uFFFD"},
+		{s_overlong[:], "\uFFFD\uFFFD\uFFFD"},
+		{s_surr[:],     "\uFFFD\uFFFD\uFFFD"},
+		{s_above[:],    "\uFFFD\uFFFD\uFFFD\uFFFD"},
+		{s_mixed[:],    "xé\uFFFDabc🚀"},
+	}
+	for sc in subparts {
+		out, _, owned, err := encoding.transcode_to_utf8(sc.src, .Utf_8, {replace_invalid = true})
+		testing.expect_value(t, err.kind, encoding.Error_Kind.None)
+		testing.expect(t, owned)
+		testing.expect_value(t, string(out), sc.want)
+		delete(out)
+	}
+}
+
+@(test)
+encoding_limits_and_partial_oom :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Exact equality passes and limit-1 fails with exact byte offsets (including bulk ASCII runs).
+	{
+		// UTF-8 valid fast path with BOM.
+		bom_abc := [?]u8{0xEF, 0xBB, 0xBF, 'a', 'b', 'c'}
+		out, _, owned, err := encoding.transcode_to_utf8(bom_abc[:], .Utf_8, {max_output_bytes = 3})
+		testing.expect_value(t, err.kind, encoding.Error_Kind.None)
+		testing.expect(t, !owned)
+		testing.expect_value(t, string(out), "abc")
+
+		_, _, _, err = encoding.transcode_to_utf8(bom_abc[:], .Utf_8, {max_output_bytes = 2})
+		testing.expect_value(t, err.kind, encoding.Error_Kind.Output_Limit_Exceeded)
+		testing.expect_value(t, err.offset, 5)
+
+		// UTF-8 lossy: prefix bulk copy and post-replacement bulk ASCII run report exact offsets.
+		bad_run := [?]u8{'a', 'b', 0xFF, 'c', 'd', 'e'}
+		// "ab" (2) + U+FFFD (3) + "cde" (3) = 8 bytes.
+		out, _, owned, err = encoding.transcode_to_utf8(bad_run[:], .Utf_8, {replace_invalid = true, max_output_bytes = 8})
+		testing.expect_value(t, err.kind, encoding.Error_Kind.None)
+		testing.expect(t, owned)
+		testing.expect_value(t, string(out), "ab\uFFFDcde")
+		delete(out)
+
+		// Fails inside initial valid prefix at index 1 ('b').
+		_, _, _, err = encoding.transcode_to_utf8(bad_run[:], .Utf_8, {replace_invalid = true, max_output_bytes = 1})
+		testing.expect_value(t, err.kind, encoding.Error_Kind.Output_Limit_Exceeded)
+		testing.expect_value(t, err.offset, 1)
+
+		// Fails inside trailing ASCII run "cde" at index 4 ('d'): 2 + 3 + 1 = 6 allowed, 'd' is 7th byte.
+		_, _, _, err = encoding.transcode_to_utf8(bad_run[:], .Utf_8, {replace_invalid = true, max_output_bytes = 6})
+		testing.expect_value(t, err.kind, encoding.Error_Kind.Output_Limit_Exceeded)
+		testing.expect_value(t, err.offset, 4)
+
+		// UTF-16 exact boundary vs exceeded.
+		u16 := [?]u8{'a', 0, 0xAC, 0x20} // "a€" = 4 UTF-8 bytes.
+		out, _, owned, err = encoding.transcode_to_utf8(u16[:], .Utf_16_Le, {max_output_bytes = 4})
+		testing.expect_value(t, err.kind, encoding.Error_Kind.None)
+		testing.expect(t, owned)
+		testing.expect_value(t, string(out), "a€")
+		delete(out)
+
+		_, _, _, err = encoding.transcode_to_utf8(u16[:], .Utf_16_Le, {max_output_bytes = 3})
+		testing.expect_value(t, err.kind, encoding.Error_Kind.Output_Limit_Exceeded)
+		testing.expect_value(t, err.offset, 2)
+
+		// UTF-32 exact boundary vs exceeded.
+		u32 := [?]u8{'a', 0, 0, 0, 0x80, 0xF6, 0x01, 0x00} // "a🚀" = 5 UTF-8 bytes.
+		out, _, owned, err = encoding.transcode_to_utf8(u32[:], .Utf_32_Le, {max_output_bytes = 5})
+		testing.expect_value(t, err.kind, encoding.Error_Kind.None)
+		testing.expect(t, owned)
+		testing.expect_value(t, string(out), "a🚀")
+		delete(out)
+
+		_, _, _, err = encoding.transcode_to_utf8(u32[:], .Utf_32_Le, {max_output_bytes = 4})
+		testing.expect_value(t, err.kind, encoding.Error_Kind.Output_Limit_Exceeded)
+		testing.expect_value(t, err.offset, 4)
+
+		// Windows-1252: exact boundary + exact offset on bulk ASCII runs before and after C1 byte.
+		cp := [?]u8{'a', 'b', 0x80, 'c', 'd', 'e'} // "ab" (2) + "€" (3) + "cde" (3) = 8 bytes.
+		out, _, owned, err = encoding.transcode_to_utf8(cp[:], .Windows_1252, {max_output_bytes = 8})
+		testing.expect_value(t, err.kind, encoding.Error_Kind.None)
+		testing.expect(t, owned)
+		testing.expect_value(t, string(out), "ab€cde")
+		delete(out)
+
+		// Initial ASCII prefix crossing limit at index 1 ('b').
+		_, _, _, err = encoding.transcode_to_utf8(cp[:], .Windows_1252, {max_output_bytes = 1})
+		testing.expect_value(t, err.kind, encoding.Error_Kind.Output_Limit_Exceeded)
+		testing.expect_value(t, err.offset, 1)
+
+		// Trailing ASCII run "cde" crossing limit at index 4 ('d').
+		_, _, _, err = encoding.transcode_to_utf8(cp[:], .Windows_1252, {max_output_bytes = 6})
+		testing.expect_value(t, err.kind, encoding.Error_Kind.Output_Limit_Exceeded)
+		testing.expect_value(t, err.offset, 4)
+	}
+
+	// 2. Partial OOM: make_transcode_buf succeeds (alloc #1), growth during append fails (alloc #2);
+	// defer delete(dst) must roll back with zero leaks under the test tracking allocator.
+	{
+		Oom_Case :: struct {
+			src:  []u8,
+			enc:  encoding.Encoding,
+			opts: encoding.Options,
+		}
+		// Each input expands past its initial capacity estimate to force a second allocation.
+		u8_bad := [16]u8{
+			0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+			0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+		}
+		u16_euro := [?]u8{0xAC, 0x20, 0xAC, 0x20, 0xAC, 0x20, 0xAC, 0x20}
+		u32_emoji := [?]u8{0x80, 0xF6, 0x01, 0x00, 0x80, 0xF6, 0x01, 0x00}
+		cp_euro := [?]u8{0x80, 0x80, 0x80, 0x80}
+		cases := [?]Oom_Case {
+			{u8_bad[:],    .Utf_8,        {replace_invalid = true}},
+			{u16_euro[:],  .Utf_16_Le,    {}},
+			{u32_emoji[:], .Utf_32_Le,    {}},
+			{cp_euro[:],   .Windows_1252, {}},
+		}
+		for c in cases {
+			state := One_Shot_Allocator{backing = context.allocator, budget = 1}
+			alloc := runtime.Allocator{procedure = one_shot_alloc_proc, data = &state}
+			_, _, owned, err := encoding.transcode_to_utf8(c.src, c.enc, c.opts, alloc)
+			testing.expect(t, !owned)
+			testing.expect_value(t, err.kind, encoding.Error_Kind.Out_Of_Memory)
+			testing.expect_value(t, state.budget, 0)
+		}
 	}
 }

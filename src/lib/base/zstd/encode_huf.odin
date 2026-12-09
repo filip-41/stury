@@ -1,46 +1,50 @@
 package zstd
 
+import "base:intrinsics"
+import "base:runtime"
+
 // Canonical length-limited Huffman encoder (RFC 8878 §4.2) with direct 4-bit and
 // 2-state FSE-compressed weight headers, 1-stream and 4-stream emission, and treeless reuse.
 
 @(private = "file")
-ENC_HUF_MAX_BITS :: 11
+Huf_Enc_Sym :: bit_field u16 {
+	code: u16 | 12,
+	bits: u16 | 4,
+}
+#assert(size_of(Huf_Enc_Sym) == 2)
 
 @(private)
 Huf_Enc_Table :: struct {
-	codes:    [256]u16,
-	bits:     [256]u8,
-	weights:  [256]u8,
-	max_sym:  int,
-	max_bits: u8,
-	ready:    bool,
+	syms:  [256]Huf_Enc_Sym,
+	ready: bool,
 }
 
 @(private = "file")
 Huf_Node :: struct {
-	freq:   u64,
+	freq:   u32,
 	parent: i16,
 	sym:    i16, // >= 0 for leaf, -1 for internal
 }
 
-// Builds a canonical length-limited (`<= 11` bits) Huffman table from symbol frequencies `freqs[0..255]`.
-// Returns false if fewer than 2 distinct symbols are present.
-@(private)
-huf_build_enc_table :: proc "contextless" (tbl: ^Huf_Enc_Table, freqs: []u32) -> bool #no_bounds_check {
+// Builds a canonical length-limited (`<= HUF_MAX_LOG` bits) Huffman table from `freqs[0..255]`
+// and writes RFC 8878 weights into `weights`. Returns false if fewer than 2 symbols are present.
+// Caller invariant: `sum(freqs) <= max(u32)` (blocks are capped at `MAX_BLOCK_SIZE = 128 KiB`).
+@(private = "file")
+huf_build_enc_table :: proc "contextless" (tbl: ^Huf_Enc_Table, weights: ^[256]u8, freqs: ^[256]u32) -> (max_sym: int, ok: bool) #no_bounds_check {
 	tbl^ = {}
-	nodes: [512]Huf_Node
+	nodes: [512]Huf_Node = ---
 	leaf_count := 0
-	max_sym := 0
 
-	for s in 0 ..< min(len(freqs), 256) {
+	for s in 0 ..< 256 {
+		weights[s] = 0
 		if freqs[s] > 0 {
-			nodes[leaf_count] = Huf_Node{freq = u64(freqs[s]), parent = -1, sym = i16(s)}
+			nodes[leaf_count] = Huf_Node{freq = freqs[s], parent = -1, sym = i16(s)}
 			leaf_count += 1
 			max_sym = s
 		}
 	}
 	if leaf_count < 2 {
-		return false
+		return 0, false
 	}
 
 	// Sort leaves by ascending frequency (insertion sort on <= 256 elements).
@@ -54,7 +58,7 @@ huf_build_enc_table :: proc "contextless" (tbl: ^Huf_Enc_Table, freqs: []u32) ->
 		nodes[j + 1] = key
 	}
 
-	// Build Huffman tree using two-queue merge (O(N), zero heap allocations).
+	// Build the Huffman tree via two-queue merge (O(N), no heap allocation).
 	leaf_idx := 0
 	int_read := leaf_count
 	int_write := leaf_count
@@ -62,8 +66,7 @@ huf_build_enc_table :: proc "contextless" (tbl: ^Huf_Enc_Table, freqs: []u32) ->
 	for (leaf_count - leaf_idx) + (int_write - int_read) > 1 {
 		pick: [2]int
 		for k in 0 ..< 2 {
-			use_leaf := leaf_idx < leaf_count && (int_read >= int_write || nodes[leaf_idx].freq <= nodes[int_read].freq)
-			if use_leaf {
+			if leaf_idx < leaf_count && (int_read >= int_write || nodes[leaf_idx].freq <= nodes[int_read].freq) {
 				pick[k] = leaf_idx
 				leaf_idx += 1
 			} else {
@@ -72,18 +75,13 @@ huf_build_enc_table :: proc "contextless" (tbl: ^Huf_Enc_Table, freqs: []u32) ->
 			}
 		}
 		parent_idx := int_write
-		nodes[parent_idx] = Huf_Node{
-			freq   = nodes[pick[0]].freq + nodes[pick[1]].freq,
-			parent = -1,
-			sym    = -1,
-		}
+		nodes[parent_idx] = Huf_Node{freq = nodes[pick[0]].freq + nodes[pick[1]].freq, parent = -1, sym = -1}
 		nodes[pick[0]].parent = i16(parent_idx)
 		nodes[pick[1]].parent = i16(parent_idx)
 		int_write += 1
 	}
 
-	// Compute bit lengths for each leaf.
-	lengths: [256]u8
+	lengths: [256]u8 = ---
 	max_len := u8(0)
 	for i in 0 ..< leaf_count {
 		depth := u8(0)
@@ -98,40 +96,35 @@ huf_build_enc_table :: proc "contextless" (tbl: ^Huf_Enc_Table, freqs: []u32) ->
 		}
 	}
 
-	// Enforce `max_len <= ENC_HUF_MAX_BITS` (11) while keeping exact Kraft sum `1 << 11`.
-	if max_len > ENC_HUF_MAX_BITS {
+	// Enforce `max_len <= HUF_MAX_LOG` (11) while keeping exact Kraft sum `1 << 11`.
+	if max_len > HUF_MAX_LOG {
 		kraft := u32(0)
-		limit := u32(1) << ENC_HUF_MAX_BITS
+		limit := u32(1) << HUF_MAX_LOG
 		for i in 0 ..< leaf_count {
-			if lengths[i] > ENC_HUF_MAX_BITS {
-				lengths[i] = ENC_HUF_MAX_BITS
+			if lengths[i] > HUF_MAX_LOG {
+				lengths[i] = HUF_MAX_LOG
 			}
-			kraft += u32(1) << (ENC_HUF_MAX_BITS - lengths[i])
+			kraft += u32(1) << (HUF_MAX_LOG - lengths[i])
 		}
-		// `kraft > limit` because clamping long codes increased their Kraft weight.
-		// Lengthen the lowest-frequency symbol with `length < 11` until `kraft <= limit`.
+		// Clamping long codes increases Kraft weight; lengthen the lowest-frequency code until `kraft <= limit`.
 		for kraft > limit {
 			for i in 0 ..< leaf_count {
-				if lengths[i] < ENC_HUF_MAX_BITS {
-					kraft -= u32(1) << (ENC_HUF_MAX_BITS - lengths[i] - 1)
+				if lengths[i] < HUF_MAX_LOG {
+					kraft -= u32(1) << (HUF_MAX_LOG - lengths[i] - 1)
 					lengths[i] += 1
-					if kraft <= limit {
-						break
-					}
+					if kraft <= limit { break }
 				}
 			}
 		}
-		// If we overshot (`kraft < limit`), shorten the highest-frequency symbol whose gain fits.
+		// If lengthening overshot (`kraft < limit`), shorten the highest-frequency symbol whose gain fits.
 		for kraft < limit {
 			for i := leaf_count - 1; i >= 0; i -= 1 {
 				if lengths[i] > 1 {
-					gain := u32(1) << (ENC_HUF_MAX_BITS - lengths[i])
+					gain := u32(1) << (HUF_MAX_LOG - lengths[i])
 					if kraft + gain <= limit {
 						lengths[i] -= 1
 						kraft += gain
-						if kraft == limit {
-							break
-						}
+						if kraft == limit { break }
 					}
 				}
 			}
@@ -144,54 +137,50 @@ huf_build_enc_table :: proc "contextless" (tbl: ^Huf_Enc_Table, freqs: []u32) ->
 		}
 	}
 
-	// Convert lengths to RFC 8878 weights (`w = max_len + 1 - nb`) and build canonical codes.
-	rank_count: [ENC_HUF_MAX_BITS + 1]u32
+	// Convert bit lengths to RFC 8878 weights (`w = max_len + 1 - nb`) and assign canonical codes.
+	rank_count: [HUF_MAX_LOG + 1]u32
 	for i in 0 ..< leaf_count {
 		s := int(nodes[i].sym)
-		nb := lengths[i]
-		w := max_len + 1 - nb
-		tbl.bits[s] = nb
-		tbl.weights[s] = w
+		w := max_len + 1 - lengths[i]
+		weights[s] = w
 		rank_count[w] += 1
 	}
 
-	rank_start: [ENC_HUF_MAX_BITS + 2]u32
+	rank_start: [HUF_MAX_LOG + 1]u32 = ---
 	cur := u32(0)
 	for w in 1 ..= uint(max_len) {
 		rank_start[w] = cur
 		cur += rank_count[w] << (w - 1)
 	}
 	if cur != (u32(1) << max_len) {
-		return false
+		return 0, false
 	}
 
 	for s in 0 ..= max_sym {
-		w := tbl.weights[s]
+		w := weights[s]
 		if w == 0 {
 			continue
 		}
 		start := rank_start[w]
 		rank_start[w] = start + (u32(1) << (w - 1))
-		tbl.codes[s] = u16(start >> (w - 1))
+		tbl.syms[s] = Huf_Enc_Sym{code = u16(start >> (w - 1)), bits = u16(max_len + 1 - w)}
 	}
 
-	tbl.max_sym = max_sym
-	tbl.max_bits = max_len
 	tbl.ready = true
-	return true
+	return max_sym, true
 }
 
-// Encodes Huffman weights using 2-state interleaved FSE (`header < 128`, RFC 8878 §4.2.1.2).
+// Encodes Huffman weights into `scratch` using 2-state interleaved FSE (`header < 128`, RFC 8878 §4.2.1.2).
 @(private = "file")
-huf_write_weights_fse :: proc(dst: ^[dynamic]u8, weights: []u8, scratch: ^[dynamic]u8) -> bool #no_bounds_check {
+huf_write_weights_fse :: proc(weights: []u8, scratch: ^[dynamic]u8) -> bool #no_bounds_check {
 	n := len(weights)
 	if n < 2 || n > 255 {
 		return false
 	}
-	counts: [13]u32
+	counts: [HUF_MAX_LOG + 1]u32
 	max_w := 0
 	for w in weights {
-		if int(w) > ENC_HUF_MAX_BITS {
+		if int(w) > HUF_MAX_LOG {
 			return false
 		}
 		counts[w] += 1
@@ -200,8 +189,8 @@ huf_write_weights_fse :: proc(dst: ^[dynamic]u8, weights: []u8, scratch: ^[dynam
 		}
 	}
 
-	probs: [13]i16
-	fse_log, nok := fse_normalize_counts(probs[:], counts[:], u32(n), max_w, 5, 6)
+	probs: [HUF_MAX_LOG + 1]i16
+	fse_log, nok := fse_normalize_counts(probs[:], counts[:], u32(n), max_w, 6)
 	if !nok {
 		return false
 	}
@@ -211,7 +200,7 @@ huf_write_weights_fse :: proc(dst: ^[dynamic]u8, weights: []u8, scratch: ^[dynam
 	}
 
 	clear(scratch)
-	if !fse_write_header(scratch, probs[:max_w + 1], max_w, fse_log) {
+	if !fse_write_header(scratch, probs[:max_w + 1], fse_log) {
 		return false
 	}
 
@@ -220,31 +209,23 @@ huf_write_weights_fse :: proc(dst: ^[dynamic]u8, weights: []u8, scratch: ^[dynam
 	idx: int
 
 	// Pair symbols in reverse so side 0 decodes even indices and side 1 decodes odd indices.
-	// Since `fse_normalize_counts` requires `n_present >= 2`, every present symbol has `prob[s] <= table_size - 1`,
-	// so `init_state` guarantees `num_bits >= 1` on the second-to-last weight and the decoder stops at exact count `n`.
+	// `fse_normalize_counts` requires `n_present >= 2`, so every present symbol has `prob <= table_size - 1`
+	// and `fse_init_state` guarantees `num_bits >= 1` on the penultimate weight, stopping the decoder at `n`.
 	if (n & 1) == 0 {
-		st1 = fse_tbl.init_state[weights[n - 2]]
-		st2 = fse_tbl.init_state[weights[n - 1]]
+		st1 = fse_init_state(&fse_tbl, weights[n - 2])
+		st2 = fse_init_state(&fse_tbl, weights[n - 1])
 		idx = n - 3
-		// Loop invariant: emit pairs `(side 1: idx, side 0: idx-1)` in reverse.
-		for idx >= 1 {
-			fse_encode_symbol(&bw, &fse_tbl, &st2, weights[idx])
-			fse_encode_symbol(&bw, &fse_tbl, &st1, weights[idx - 1])
-			idx -= 2
-		}
 	} else {
-		st1 = fse_tbl.init_state[weights[n - 1]]
-		st2 = fse_tbl.init_state[weights[n - 2]]
-		// Decoder order for odd n:
-		// ... side0(n-3), side1(n-2) [overflow -> emit st1 = n-1].
-		// So before st2=n-2 is read, side0(n-3) updated st1 into init_state[n-1]!
+		// Odd `n`: decoder reads side0(n-3), side1(n-2), then emits final st1 = n-1 on overflow.
+		st1 = fse_init_state(&fse_tbl, weights[n - 1])
+		st2 = fse_init_state(&fse_tbl, weights[n - 2])
 		fse_encode_symbol(&bw, &fse_tbl, &st1, weights[n - 3])
 		idx = n - 4
-		for idx >= 1 {
-			fse_encode_symbol(&bw, &fse_tbl, &st2, weights[idx])
-			fse_encode_symbol(&bw, &fse_tbl, &st1, weights[idx - 1])
-			idx -= 2
-		}
+	}
+	for idx >= 1 {
+		fse_encode_symbol(&bw, &fse_tbl, &st2, weights[idx])
+		fse_encode_symbol(&bw, &fse_tbl, &st1, weights[idx - 1])
+		idx -= 2
 	}
 
 	// Decoder initializes `st1` then `st2`, so write `st2` then `st1`.
@@ -253,88 +234,145 @@ huf_write_weights_fse :: proc(dst: ^[dynamic]u8, weights: []u8, scratch: ^[dynam
 	if !bit_writer_close(&bw) {
 		return false
 	}
-
-	if len(scratch^) == 0 || len(scratch^) >= 128 {
-		return false
-	}
-	if !append_byte(dst, u8(len(scratch^))) {
-		return false
-	}
-	return append_bytes(dst, scratch^[:])
+	return len(scratch^) > 0 && len(scratch^) < 128
 }
 
-// Writes Huffman tree description to `dst`, choosing the smaller of direct 4-bit (when `max_sym <= 128`)
-// and 2-state FSE-compressed weights.
-@(private)
-huf_write_table_header :: proc(dst: ^[dynamic]u8, tbl: ^Huf_Enc_Table, scratch: ^[dynamic]u8) -> bool #no_bounds_check {
-	if !tbl.ready || tbl.max_sym < 1 || tbl.max_sym > 255 {
-		return false
+// Serializes the Huffman tree description into `out`, picking the smaller of direct 4-bit
+// (`len(weights) <= 128`) and 2-state FSE-compressed weights. Caller passes `weights[:max_sym]`.
+@(private = "file")
+huf_write_table_header :: proc(out: ^[128]u8, weights: []u8, scratch: ^[dynamic]u8) -> (int, bool) #no_bounds_check {
+	num_weights := len(weights)
+	if num_weights < 1 || num_weights > 255 {
+		return 0, false
 	}
-	num_weights := tbl.max_sym // symbol `max_sym` is implicit
 	direct_ok := num_weights <= 128
 	direct_size := 1 + (num_weights + 1) / 2
 
-	// Try FSE when required (`num_weights > 128`) or potentially smaller (`num_weights >= 16`).
+	// Try FSE when required (`num_weights > 128`) or likely smaller (`num_weights >= 16`).
 	if !direct_ok || num_weights >= 16 {
-		init_len := len(dst^)
-		if huf_write_weights_fse(dst, tbl.weights[:num_weights], scratch) {
-			fse_total := len(dst^) - init_len
+		if huf_write_weights_fse(weights, scratch) {
+			fse_total := 1 + len(scratch^)
 			if !direct_ok || fse_total < direct_size {
-				return true
+				out[0] = u8(len(scratch^))
+				copy(out[1:], scratch^[:])
+				return fse_total, true
 			}
-			resize(dst, init_len)
-		} else {
-			resize(dst, init_len)
 		}
 	}
 
 	if !direct_ok {
-		return false
+		return 0, false
 	}
-	if !append_byte(dst, u8(127 + num_weights)) {
-		return false
-	}
+	out[0] = u8(127 + num_weights)
+	pos := 1
 	for i := 0; i < num_weights; i += 2 {
-		hi := tbl.weights[i] << 4
-		lo := tbl.weights[i + 1] if i + 1 < num_weights else u8(0)
-		if !append_byte(dst, hi | lo) {
-			return false
-		}
+		hi := weights[i] << 4
+		lo := weights[i + 1] if i + 1 < num_weights else u8(0)
+		out[pos] = hi | lo
+		pos += 1
 	}
-	return true
+	return pos, true
 }
 
-@(private)
-huf_table_covers :: proc "contextless" (tbl: ^Huf_Enc_Table, freqs: []u32) -> bool #no_bounds_check {
+// Verifies `tbl` covers every symbol with `freqs[s] > 0` and returns the total encoded bit count.
+@(private = "file")
+huf_table_covers :: proc "contextless" (tbl: ^Huf_Enc_Table, freqs: ^[256]u32) -> (bits: u64, ok: bool) #no_bounds_check {
 	if !tbl.ready {
-		return false
+		return 0, false
 	}
 	for f, s in freqs {
-		if f > 0 && tbl.bits[s] == 0 {
+		if f > 0 {
+			nb := tbl.syms[s].bits
+			if nb == 0 {
+				return 0, false
+			}
+			bits += u64(f) * u64(nb)
+		}
+	}
+	return bits, true
+}
+
+@(private = "file", require_results)
+huf_reserve :: proc(dst: ^[dynamic]u8, extra: int) -> bool {
+	start := len(dst^)
+	if extra < 0 || extra > max(int) - start {
+		return false
+	}
+	need := start + extra
+	if cap(dst^) < need {
+		if rerr := non_zero_reserve(dst, need); rerr != nil || cap(dst^) < need || raw_data(dst^) == nil {
 			return false
 		}
 	}
 	return true
 }
 
-@(private)
+// Encodes `literals` in reverse into a backward Huffman bitstream appended to `dst`.
+// Caller invariant: every byte in `literals` has a valid code in `tbl` (`1 <= bits <= 11`),
+// and `len(literals) <= MAX_BLOCK_SIZE`.
+@(private = "file")
 huf_encode_stream :: proc(dst: ^[dynamic]u8, tbl: ^Huf_Enc_Table, literals: []u8) -> bool #no_bounds_check {
-	bw := bit_writer_init(dst)
-	for i := len(literals) - 1; i >= 0; i -= 1 {
-		s := literals[i]
-		nb := tbl.bits[s]
-		if nb == 0 {
-			return false
-		}
-		bit_writer_add(&bw, u64(tbl.codes[s]), uint(nb))
+	n := len(literals)
+	if n > MAX_BLOCK_SIZE {
+		return false
 	}
-	return bit_writer_close(&bw)
+	// Worst case: 11 bits/symbol + 1 sentinel bit + 8 B slack for unaligned u64le stores.
+	if !huf_reserve(dst, (n * HUF_MAX_LOG) / 8 + 16) {
+		return false
+	}
+
+	out := raw_data(dst^)
+	pos := len(dst^)
+	syms := &tbl.syms
+	bits := u64(0)
+	nbits := uint(0)
+
+	// 4 symbols add at most 44 bits; with `nbits < 8` after each flush, `nbits <= 51 < 64`.
+	i := n
+	for i >= 4 {
+		i -= 4
+		s0 := syms[literals[i + 3]]
+		s1 := syms[literals[i + 2]]
+		s2 := syms[literals[i + 1]]
+		s3 := syms[literals[i + 0]]
+		bits |= u64(s0.code) << (nbits & 63)
+		nbits += uint(s0.bits)
+		bits |= u64(s1.code) << (nbits & 63)
+		nbits += uint(s1.bits)
+		bits |= u64(s2.code) << (nbits & 63)
+		nbits += uint(s2.bits)
+		bits |= u64(s3.code) << (nbits & 63)
+		nbits += uint(s3.bits)
+
+		intrinsics.unaligned_store((^u64le)(out[pos:]), u64le(bits))
+		bytes := nbits >> 3
+		pos += int(bytes)
+		bits >>= (bytes << 3) & 63
+		nbits &= 7
+	}
+	for i > 0 {
+		i -= 1
+		s := syms[literals[i]]
+		bits |= u64(s.code) << (nbits & 63)
+		nbits += uint(s.bits)
+	}
+
+	// Append the sentinel `1` bit and flush remaining bytes (`nbits <= 7 + 33 + 1 = 41`).
+	bits |= u64(1) << (nbits & 63)
+	nbits += 1
+	intrinsics.unaligned_store((^u64le)(out[pos:]), u64le(bits))
+	pos += int((nbits + 7) >> 3)
+
+	(^runtime.Raw_Dynamic_Array)(dst).len = pos
+	return true
 }
 
-@(private)
+// Encodes `literals` as 4 independent Huffman streams prefixed by the 6-byte jump table.
+// Caller invariant: every byte in `literals` has a valid code in `tbl`, and `len(literals) <= MAX_BLOCK_SIZE`.
+@(private = "file")
 huf_encode_4streams :: proc(dst: ^[dynamic]u8, tbl: ^Huf_Enc_Table, literals: []u8) -> bool #no_bounds_check {
 	regen := len(literals)
-	if regen < 6 {
+	if regen < 6 || regen > MAX_BLOCK_SIZE {
 		return false
 	}
 	seg := (regen + 3) / 4
@@ -342,6 +380,9 @@ huf_encode_4streams :: proc(dst: ^[dynamic]u8, tbl: ^Huf_Enc_Table, literals: []
 		return false
 	}
 	jump_pos := len(dst^)
+	if !huf_reserve(dst, 6 + (regen * HUF_MAX_LOG) / 8 + 64) {
+		return false
+	}
 	zeros := [6]u8{}
 	if !append_bytes(dst, zeros[:]) {
 		return false
@@ -363,76 +404,75 @@ huf_encode_4streams :: proc(dst: ^[dynamic]u8, tbl: ^Huf_Enc_Table, literals: []
 	if s1 == 0 || s2 == 0 || s3 == 0 || s4 == 0 || s1 > 65535 || s2 > 65535 || s3 > 65535 {
 		return false
 	}
-	dst^[jump_pos + 0] = u8(s1)
-	dst^[jump_pos + 1] = u8(s1 >> 8)
-	dst^[jump_pos + 2] = u8(s2)
-	dst^[jump_pos + 3] = u8(s2 >> 8)
-	dst^[jump_pos + 4] = u8(s3)
-	dst^[jump_pos + 5] = u8(s3 >> 8)
+	jp := raw_data(dst^)[jump_pos:]
+	intrinsics.unaligned_store((^u16le)(jp[0:]), u16le(s1))
+	intrinsics.unaligned_store((^u16le)(jp[2:]), u16le(s2))
+	intrinsics.unaligned_store((^u16le)(jp[4:]), u16le(s3))
 	return true
 }
 
 @(private = "file")
+comp_lit_hdr_len :: proc "contextless" (four_streams: bool, regen, comp: int) -> (int, bool) {
+	if regen < 0 || comp < 0 { return 0, false }
+	if regen < 1024 && comp < 1024 { return 3, true }
+	if !four_streams { return 0, false }
+	if regen < 16384 && comp < 16384 { return 4, true }
+	if regen < (1 << 18) && comp < (1 << 18) { return 5, true }
+	return 0, false
+}
+
+@(private = "file", require_results)
 append_raw_or_rle_lit_header :: proc(dst: ^[dynamic]u8, lit_type: u8, regen: int) -> bool {
+	if regen < 0 || regen >= (1 << 20) {
+		return false
+	}
 	if regen < 32 {
 		return append_byte(dst, lit_type | u8(regen << 3))
 	}
 	if regen < 4096 {
-		b := [2]u8{
-			lit_type | (1 << 2) | u8((regen & 0x0F) << 4),
-			u8(regen >> 4),
-		}
+		b := [2]u8{lit_type | (1 << 2) | u8((regen & 0x0F) << 4), u8(regen >> 4)}
 		return append_bytes(dst, b[:])
 	}
-	b := [3]u8{
-		lit_type | (3 << 2) | u8((regen & 0x0F) << 4),
-		u8((regen >> 4) & 0xFF),
-		u8((regen >> 12) & 0xFF),
-	}
+	b := [3]u8{lit_type | (3 << 2) | u8((regen & 0x0F) << 4), u8((regen >> 4) & 0xFF), u8((regen >> 12) & 0xFF)}
 	return append_bytes(dst, b[:])
 }
 
-@(private = "file")
-append_comp_lit_header :: proc(dst: ^[dynamic]u8, lit_type: u8, four_streams: bool, regen: int, comp: int) -> bool {
-	if !four_streams {
-		if regen >= 1024 || comp >= 1024 {
-			return false
-		}
-		v := u32(lit_type) | (u32(regen) << 4) | (u32(comp) << 14)
-		b := [3]u8{u8(v), u8(v >> 8), u8(v >> 16)}
-		return append_bytes(dst, b[:])
+@(private = "file", require_results)
+append_comp_lit_header :: proc(dst: ^[dynamic]u8, lit_type: u8, four_streams: bool, regen, comp: int) -> bool {
+	hdr_len, ok := comp_lit_hdr_len(four_streams, regen, comp)
+	if !ok {
+		return false
 	}
-	if regen < 1024 && comp < 1024 {
-		v := u32(lit_type) | (1 << 2) | (u32(regen) << 4) | (u32(comp) << 14)
-		b := [3]u8{u8(v), u8(v >> 8), u8(v >> 16)}
-		return append_bytes(dst, b[:])
+	v: u64
+	switch hdr_len {
+	case 3:
+		size_fmt := u64(1 << 2) if four_streams else u64(0)
+		v = u64(lit_type) | size_fmt | (u64(regen) << 4) | (u64(comp) << 14)
+	case 4:
+		v = u64(lit_type) | (2 << 2) | (u64(regen) << 4) | (u64(comp) << 18)
+	case:
+		v = u64(lit_type) | (3 << 2) | (u64(regen) << 4) | (u64(comp) << 22)
 	}
-	if regen < 16384 && comp < 16384 {
-		v := u32(lit_type) | (2 << 2) | (u32(regen) << 4) | (u32(comp) << 18)
-		b := [4]u8{u8(v), u8(v >> 8), u8(v >> 16), u8(v >> 24)}
-		return append_bytes(dst, b[:])
-	}
-	v := u64(lit_type) | (3 << 2) | (u64(regen) << 4) | (u64(comp) << 22)
 	b := [5]u8{u8(v), u8(v >> 8), u8(v >> 16), u8(v >> 24), u8(v >> 32)}
-	return append_bytes(dst, b[:])
+	return append_bytes(dst, b[:hdr_len])
 }
 
 // Encodes the Literals section into `dst`, choosing the smallest among RLE, Compressed/Treeless Huffman, and Raw.
-// Updates `prev_huf` only when a new Huffman tree is actually emitted.
+// Updates `prev_huf` only when a fresh Huffman tree is actually emitted.
+// Caller invariant: `len(literals) <= MAX_BLOCK_SIZE`.
 @(private)
 encode_literals_section :: proc(
 	dst: ^[dynamic]u8,
 	literals: []u8,
 	prev_huf: ^Huf_Enc_Table,
-	huf_buf: ^[dynamic]u8,
-	scratch: ^[dynamic]u8,
+	huf_buf, scratch: ^[dynamic]u8,
 ) -> bool #no_bounds_check {
 	n := len(literals)
 	if n == 0 {
 		return append_byte(dst, u8(0))
 	}
 
-	// Check RLE literals fast path.
+	// RLE literals fast path.
 	if n >= 4 {
 		b0 := literals[0]
 		all_same := true
@@ -443,14 +483,11 @@ encode_literals_section :: proc(
 			}
 		}
 		if all_same {
-			if !append_raw_or_rle_lit_header(dst, 1, n) {
-				return false
-			}
-			return append_byte(dst, b0)
+			return append_raw_or_rle_lit_header(dst, 1, n) && append_byte(dst, b0)
 		}
 	}
 
-	// Try Huffman compression when there are enough literals to amortize the header.
+	// Score treeless reuse vs a fresh table from symbol frequencies, then encode at most once.
 	if n >= 32 {
 		freqs: [256]u32
 		for b in literals {
@@ -459,82 +496,68 @@ encode_literals_section :: proc(
 
 		four_streams := n >= 256
 		raw_total := n + (2 if n < 4096 else 3)
+		stream_overhead := 6 if four_streams else 0
+		pad_bits := u64(20) if four_streams else u64(8)
 
-		// Evaluate treeless reuse if `prev_huf` covers all symbols.
 		best_type := u8(0) // 0 = raw, 2 = compressed, 3 = treeless
-		best_size := raw_total
-		best_comp := 0
-		new_tbl: Huf_Enc_Table
+		best_est := raw_total
 
-		clear(huf_buf)
-		if huf_table_covers(prev_huf, freqs[:]) {
-			ok := huf_encode_4streams(huf_buf, prev_huf, literals) if four_streams else huf_encode_stream(huf_buf, prev_huf, literals)
-			if ok && len(huf_buf^) > 0 {
-				c := len(huf_buf^)
-				hdr_len := 3 if (n < 1024 && c < 1024) else (4 if (n < 16384 && c < 16384) else 5)
-				if hdr_len + c < best_size {
-					best_size = hdr_len + c
-					best_type = 3
-					best_comp = c
-				}
+		if prev_bits, pok := huf_table_covers(prev_huf, &freqs); pok {
+			prev_comp := stream_overhead + int((prev_bits + pad_bits) >> 3)
+			if hdr_len, hok := comp_lit_hdr_len(four_streams, n, prev_comp); hok && hdr_len + prev_comp < best_est {
+				best_est = hdr_len + prev_comp
+				best_type = 3
 			}
 		}
 
-		// Evaluate building a fresh Huffman tree.
-		if huf_build_enc_table(&new_tbl, freqs[:]) {
-			// Estimate savings before encoding to save time if treeless is already great.
-			est_bits := u64(0)
+		new_tbl: Huf_Enc_Table
+		weights: [256]u8 = ---
+		hdr_buf: [128]u8 = ---
+		tree_hdr_len := 0
+		if max_sym, bok := huf_build_enc_table(&new_tbl, &weights, &freqs); bok {
+			new_bits := u64(0)
 			for f, s in freqs {
-				est_bits += u64(f) * u64(new_tbl.bits[s])
+				new_bits += u64(f) * u64(new_tbl.syms[s].bits)
 			}
-			est_bytes := int((est_bits + 7) >> 3) + 16
-			if est_bytes < best_size {
-				prev_len := len(huf_buf^) if best_type == 3 else 0
-				if best_type != 3 {
-					clear(huf_buf)
-				}
-				start_new := len(huf_buf^)
-				ok := huf_write_table_header(huf_buf, &new_tbl, scratch)
-				if ok {
-					ok = huf_encode_4streams(huf_buf, &new_tbl, literals) if four_streams else huf_encode_stream(huf_buf, &new_tbl, literals)
-				}
-				comp_new := len(huf_buf^) - start_new
-				if ok && comp_new > 0 {
-					hdr_len := 3 if (n < 1024 && comp_new < 1024) else (4 if (n < 16384 && comp_new < 16384) else 5)
-					if hdr_len + comp_new < best_size {
-						best_size = hdr_len + comp_new
+			new_stream_est := stream_overhead + int((new_bits + pad_bits) >> 3)
+			// Minimum tree header is 2 B and minimum compressed-literals header is 3 B.
+			if new_stream_est + 5 < best_est {
+				if thl, thok := huf_write_table_header(&hdr_buf, weights[:max_sym], scratch); thok {
+					new_comp := thl + new_stream_est
+					if hdr_len, cok := comp_lit_hdr_len(four_streams, n, new_comp); cok && hdr_len + new_comp < best_est {
+						best_est = hdr_len + new_comp
 						best_type = 2
-						best_comp = comp_new
-						// Shift new payload to front if treeless was stored before it.
-						if start_new > 0 {
-							copy(huf_buf^[:comp_new], huf_buf^[start_new:start_new + comp_new])
-							resize(huf_buf, comp_new)
-						}
-					} else if best_type == 3 {
-						resize(huf_buf, prev_len)
+						tree_hdr_len = thl
 					}
-				} else if best_type == 3 {
-					resize(huf_buf, prev_len)
 				}
 			}
 		}
 
 		if best_type != 0 {
-			if append_comp_lit_header(dst, best_type, four_streams, n, best_comp) {
-				if append_bytes(dst, huf_buf^[:best_comp]) {
+			tbl := &new_tbl if best_type == 2 else prev_huf
+			clear(huf_buf)
+			enc_ok := huf_encode_4streams(huf_buf, tbl, literals) if four_streams else huf_encode_stream(huf_buf, tbl, literals)
+			if enc_ok && len(huf_buf^) > 0 {
+				comp := (tree_hdr_len if best_type == 2 else 0) + len(huf_buf^)
+				if hdr_len, hok := comp_lit_hdr_len(four_streams, n, comp); hok && hdr_len + comp < raw_total {
+					if !append_comp_lit_header(dst, best_type, four_streams, n, comp) {
+						return false
+					}
+					if best_type == 2 && !append_bytes(dst, hdr_buf[:tree_hdr_len]) {
+						return false
+					}
+					if !append_bytes(dst, huf_buf^[:]) {
+						return false
+					}
 					if best_type == 2 {
 						prev_huf^ = new_tbl
 					}
 					return true
 				}
-				return false
 			}
 		}
 	}
 
 	// Fallback: Raw literals.
-	if !append_raw_or_rle_lit_header(dst, 0, n) {
-		return false
-	}
-	return append_bytes(dst, literals)
+	return append_raw_or_rle_lit_header(dst, 0, n) && append_bytes(dst, literals)
 }

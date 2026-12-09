@@ -1,25 +1,11 @@
 package zstd
 
-import "base:intrinsics"
-import "base:runtime"
 import "core:io"
 
-// Pure-Odin RFC 8878 Zstandard encoder: one-shot `compress`/`compress_into` and
-// bounded-memory streaming `Stream_Writer` (`io.Writer`), supporting levels 1..9,
-// optional XXH64 content checksum, and optional formatted/raw `Dictionary`.
+// Pure-Odin RFC 8878 Zstandard encoder: one-shot `compress` and bounded-memory streaming
+// `Stream_Writer`, supporting levels 1..9, optional XXH64 content checksum, and optional
+// formatted/raw `Dictionary`. LZ77 match finding and window management live in `encode_lz77.odin`.
 
-@(private = "file")
-ENC_HASH_LOG :: 15
-@(private = "file")
-ENC_HASH_SIZE :: 1 << ENC_HASH_LOG
-@(private = "file")
-ENC_HASH_MASK :: ENC_HASH_SIZE - 1
-@(private = "file")
-ENC_CHAIN_LOG :: 17
-@(private = "file")
-ENC_CHAIN_SIZE :: 1 << ENC_CHAIN_LOG
-@(private = "file")
-ENC_CHAIN_MASK :: ENC_CHAIN_SIZE - 1
 @(private = "file")
 ENC_DEFAULT_WINDOW_LOG :: u8(18) // 256 KiB
 @(private = "file")
@@ -34,381 +20,14 @@ Compress_Options :: struct {
 	window_log: u8,          // 0 = default (18 = 256 KiB), clamped to 10..=22
 }
 
-@(private = "file")
-Seq :: struct {
-	ll:     u32,
-	ml:     u32,
-	of_val: u32,
-}
-
-@(private = "file")
-Encoder_State :: struct {
-	hash:           [ENC_HASH_SIZE]i32,
-	chain:          []u16, // allocated lazily for levels >= 4
-	rep:            [3]u32,
-	prev_huf:       Huf_Enc_Table,
-	literals:       [dynamic]u8,
-	seqs:           [dynamic]Seq,
-	block_buf:      [dynamic]u8,
-	huf_buf:        [dynamic]u8,
-	scratch:        [dynamic]u8,
-	win_buf:        [dynamic]u8,
-	hist_len:       int,
-	window_size:    int,
-	level:          int,
-	single_segment: bool,
-	allocator:      runtime.Allocator,
-}
-
-@(private = "file")
-hash4 :: #force_inline proc "contextless" (p: [^]u8) -> u32 #no_bounds_check {
-	v := u32(intrinsics.unaligned_load((^u32le)(p)))
-	return (v * 2654435761) >> (32 - ENC_HASH_LOG)
-}
-
-@(private = "file")
-encoder_state_init :: proc(opts: Compress_Options, single_segment: bool, allocator: runtime.Allocator) -> (es: ^Encoder_State, err: Error) {
-	s, aerr := new(Encoder_State, allocator)
-	if aerr != nil || s == nil {
-		return nil, .Out_Of_Memory
-	}
-	s.allocator = allocator
-	s.literals.allocator = allocator
-	s.seqs.allocator = allocator
-	s.block_buf.allocator = allocator
-	s.huf_buf.allocator = allocator
-	s.scratch.allocator = allocator
-	s.win_buf.allocator = allocator
-
-	lvl := opts.level if opts.level != 0 else 3
-	s.level = clamp(lvl, 1, 9)
-	wlog := opts.window_log if opts.window_log != 0 else ENC_DEFAULT_WINDOW_LOG
-	wlog = clamp(wlog, ENC_MIN_WINDOW_LOG, ENC_MAX_WINDOW_LOG)
-	s.window_size = 1 << wlog
-	s.single_segment = single_segment
-
-	if s.level >= 4 {
-		chain, cerr := make([]u16, ENC_CHAIN_SIZE, allocator)
-		if cerr != nil || len(chain) != ENC_CHAIN_SIZE {
-			encoder_state_destroy(s)
-			return nil, .Out_Of_Memory
-		}
-		s.chain = chain
-	}
-
-	for i in 0 ..< ENC_HASH_SIZE {
-		s.hash[i] = -1
-	}
-
-	if opts.dict != nil && opts.dict.has_tables {
-		s.rep = opts.dict.rep
-	} else {
-		s.rep = {1, 4, 8}
-	}
-
-	// Preload dictionary content into window history and seed hash table.
-	if opts.dict != nil && len(opts.dict.content) > 0 {
-		dict_content := opts.dict.content
-		take := len(dict_content)
-		if !single_segment && take > s.window_size {
-			take = s.window_size
-		}
-		// Keep dictionary prefix bounded so single-segment hash indexing stays fast and memory-bounded.
-		if single_segment && take > max(s.window_size, 256 * 1024) {
-			take = max(s.window_size, 256 * 1024)
-		}
-		if take > 0 {
-			if !append_bytes(&s.win_buf, dict_content[len(dict_content) - take:]) {
-				encoder_state_destroy(s)
-				return nil, .Out_Of_Memory
-			}
-			s.hist_len = take
-			index_range(s, 0, take)
-		}
-	}
-
-	return s, .None
-}
-
-@(private = "file")
-encoder_state_destroy :: proc(es: ^Encoder_State) {
-	if es == nil {
-		return
-	}
-	alloc := es.allocator
-	if len(es.chain) > 0 {
-		delete(es.chain, alloc)
-	}
-	delete(es.literals)
-	delete(es.seqs)
-	delete(es.block_buf)
-	delete(es.huf_buf)
-	delete(es.scratch)
-	delete(es.win_buf)
-	free(es, alloc)
-}
-
-// Precondition: `pos + 4 <= len(es.win_buf)` and `len(es.win_buf) <= max(i32)`.
-@(private = "file")
-index_pos :: #force_inline proc "contextless" (es: ^Encoder_State, base: [^]u8, pos: int) #no_bounds_check {
-	h := hash4(base[pos:])
-	prev := es.hash[h]
-	es.hash[h] = i32(pos)
-	if len(es.chain) > 0 {
-		delta := pos - int(prev)
-		es.chain[pos & ENC_CHAIN_MASK] = u16(delta) if (prev >= 0 && delta > 0 && delta <= 65535) else 0
-	}
-}
-
-@(private = "file")
-index_range :: proc "contextless" (es: ^Encoder_State, start, end: int) #no_bounds_check {
-	if end - start < 4 {
-		return
-	}
-	base := raw_data(es.win_buf)
-	limit := end - 3
-	for p := start; p < limit; p += 1 {
-		index_pos(es, base, p)
-	}
-}
-
-@(private = "file")
-match_len_at :: #force_inline proc "contextless" (base: [^]u8, a, b, end: int) -> int #no_bounds_check {
-	k := 0
-	rem := end - b
-	for k + 8 <= rem {
-		va := intrinsics.unaligned_load((^u64le)(base[a + k:]))
-		vb := intrinsics.unaligned_load((^u64le)(base[b + k:]))
-		diff := u64(va ~ vb)
-		if diff != 0 {
-			return k + int(intrinsics.count_trailing_zeros(diff) >> 3)
-		}
-		k += 8
-	}
-	for k < rem && base[a + k] == base[b + k] {
-		k += 1
-	}
-	return k
-}
-
-@(private = "file")
-find_best_match :: proc "contextless" (
-	es: ^Encoder_State,
-	base: [^]u8,
-	pos: int,
-	block_end: int,
-	max_dist: int,
-	max_probes: int,
-) -> (best_len: int, best_off: int) #no_bounds_check {
-	if pos + 4 > block_end || max_dist <= 0 {
-		return 0, 0
-	}
-	min_pos := pos - max_dist
-	if min_pos < 0 {
-		min_pos = 0
-	}
-
-	h := hash4(base[pos:])
-	cand := int(es.hash[h])
-	if cand < min_pos || cand >= pos {
-		return 0, 0
-	}
-
-	// Level 1..3: single hash-table probe.
-	if es.level < 4 {
-		if intrinsics.unaligned_load((^u32le)(base[cand:])) == intrinsics.unaligned_load((^u32le)(base[pos:])) {
-			ml := 4 + match_len_at(base, cand + 4, pos + 4, block_end)
-			return ml, pos - cand
-		}
-		return 0, 0
-	}
-
-	// Level 4..9: walk hash chain up to `max_probes`.
-	target4 := intrinsics.unaligned_load((^u32le)(base[pos:]))
-	probes := 0
-	for cand >= min_pos && cand < pos && probes < max_probes {
-		if intrinsics.unaligned_load((^u32le)(base[cand:])) == target4 {
-			if best_len < 4 || base[cand + best_len - 1] == base[pos + best_len - 1] {
-				ml := 4 + match_len_at(base, cand + 4, pos + 4, block_end)
-				if ml > best_len {
-					best_len = ml
-					best_off = pos - cand
-					if pos + best_len >= block_end || best_len >= 128 {
-						break
-					}
-				}
-			}
-		}
-		delta := int(es.chain[cand & ENC_CHAIN_MASK])
-		if delta == 0 {
-			break
-		}
-		cand -= delta
-		probes += 1
-	}
-	return best_len, best_off
-}
-
-// Encodes repeat-offset value (1..3 for repeat, else off + 3) and updates `rep` per RFC 8878 §3.1.1.5.
-@(private = "file")
-encode_offset_and_update_rep :: proc "contextless" (rep: ^[3]u32, ll: u32, off: u32) -> u32 #no_bounds_check {
-	if ll > 0 {
-		if off == rep[0] {
-			return 1
-		}
-		if off == rep[1] {
-			rep[1] = rep[0]
-			rep[0] = off
-			return 2
-		}
-		if off == rep[2] {
-			rep[2] = rep[1]
-			rep[1] = rep[0]
-			rep[0] = off
-			return 3
-		}
-	} else {
-		if off == rep[1] {
-			rep[1] = rep[0]
-			rep[0] = off
-			return 1
-		}
-		if off == rep[2] {
-			rep[2] = rep[1]
-			rep[1] = rep[0]
-			rep[0] = off
-			return 2
-		}
-		if rep[0] > 1 && off == rep[0] - 1 {
-			rep[2] = rep[1]
-			rep[1] = rep[0]
-			rep[0] = off
-			return 3
-		}
-	}
-	rep[2] = rep[1]
-	rep[1] = rep[0]
-	rep[0] = off
-	return off + 3
-}
-
-@(private = "file")
-lz77_parse_block :: proc(es: ^Encoder_State, block_start, block_len: int) -> bool #no_bounds_check {
-	clear(&es.literals)
-	clear(&es.seqs)
-	if block_len == 0 {
-		return true
-	}
-
-	base := raw_data(es.win_buf)
-	block_end := block_start + block_len
-	anchor := block_start
-	pos := block_start
-
-	max_probes: int
-	use_lazy: bool
-	switch es.level {
-	case 1, 2, 3: max_probes = 1;  use_lazy = false
-	case 4:       max_probes = 4;  use_lazy = false
-	case 5:       max_probes = 8;  use_lazy = true
-	case 6:       max_probes = 16; use_lazy = true
-	case 7:       max_probes = 32; use_lazy = true
-	case 8:       max_probes = 48; use_lazy = true
-	case:         max_probes = 64; use_lazy = true
-	}
-
-	step_shift := uint(7) if es.level == 1 else (uint(6) if es.level == 2 else uint(0))
-
-	for pos + 4 <= block_end {
-		max_dist := pos if es.single_segment else min(pos, es.window_size)
-
-		// Quick repeat-offset check at `rep[0]` (or `rep[1]` when `ll == 0`).
-		ml, off := 0, 0
-		cur_ll := pos - anchor
-		rep_cand := int(es.rep[0]) if cur_ll > 0 else int(es.rep[1])
-		if rep_cand > 0 && rep_cand <= max_dist && intrinsics.unaligned_load((^u32le)(base[pos - rep_cand:])) == intrinsics.unaligned_load((^u32le)(base[pos:])) {
-			ml = 4 + match_len_at(base, pos - rep_cand + 4, pos + 4, block_end)
-			off = rep_cand
-		}
-
-		if ml < 32 {
-			hml, hoff := find_best_match(es, base, pos, block_end, max_dist, max_probes)
-			if hml >= 4 && (hml > ml + 1 || ml == 0) {
-				ml = hml
-				off = hoff
-			}
-		}
-
-		index_pos(es, base, pos)
-
-		if ml < 4 {
-			if step_shift > 0 {
-				skip := 1 + ((pos - anchor) >> step_shift)
-				pos += skip
-			} else {
-				pos += 1
-			}
-			continue
-		}
-
-		// Lazy matching: check if `pos + 1` yields a meaningfully longer match.
-		if use_lazy && pos + 5 <= block_end && ml < 64 {
-			next_max := (pos + 1) if es.single_segment else min(pos + 1, es.window_size)
-			nml, noff := find_best_match(es, base, pos + 1, block_end, next_max, max_probes / 2)
-			if nml >= ml + 2 {
-				pos += 1
-				index_pos(es, base, pos)
-				ml = nml
-				off = noff
-			}
-		}
-
-		// Emit literal run `[anchor ..< pos]` + match `(ml, off)`.
-		ll := pos - anchor
-		if ll > 0 {
-			if !append_bytes(&es.literals, es.win_buf[anchor:pos]) {
-				return false
-			}
-		}
-		of_val := encode_offset_and_update_rep(&es.rep, u32(ll), u32(off))
-		old_seqs := len(es.seqs)
-		if _, aerr := append(&es.seqs, Seq{ll = u32(ll), ml = u32(ml), of_val = of_val}); aerr != nil || len(es.seqs) != old_seqs + 1 {
-			return false
-		}
-
-		// Index positions inside the matched region (capped at higher levels for speed).
-		match_end := pos + ml
-		idx_limit := min(match_end, block_end - 3)
-		if es.level <= 3 {
-			if pos + 1 < idx_limit {
-				index_pos(es, base, pos + 1)
-			}
-			if match_end - 2 > pos + 1 && match_end - 2 < idx_limit {
-				index_pos(es, base, match_end - 2)
-			}
-		} else {
-			max_idx := pos + min(ml, 64 if es.level <= 6 else 256)
-			if max_idx > idx_limit {
-				max_idx = idx_limit
-			}
-			for ip := pos + 1; ip < max_idx; ip += 1 {
-				index_pos(es, base, ip)
-			}
-		}
-
-		pos = match_end
-		anchor = pos
-	}
-
-	if anchor < block_end {
-		if !append_bytes(&es.literals, es.win_buf[anchor:block_end]) {
-			return false
-		}
-	}
-	return true
+@(private)
+effective_window_log :: proc "contextless" (wlog: u8) -> u8 {
+	w := wlog if wlog != 0 else ENC_DEFAULT_WINDOW_LOG
+	return clamp(w, ENC_MIN_WINDOW_LOG, ENC_MAX_WINDOW_LOG)
 }
 
 // Chooses table mode (0 = Predefined, 1 = RLE, 2 = FSE_Compressed) for one sequence stream.
+// Precondition: `max_sym_limit < len(counts)` and `max_sym_limit < len(out_probs)`.
 @(private = "file")
 choose_seq_table :: proc(
 	counts: []u32,
@@ -419,6 +38,9 @@ choose_seq_table :: proc(
 	out_tbl: ^FSE_Enc_Table,
 	out_probs: []i16,
 ) -> (mode: u8, rle_sym: u8, fse_max_sym: int, fse_log: u8) #no_bounds_check {
+	// Ensures `of_to_code` stays within `PREDEF_OF_ENC.max_sym` (28) whenever predefined fallback is used.
+	#assert(ENC_MAX_WINDOW_LOG <= 28)
+
 	n_present := 0
 	only_sym := u8(0)
 	max_sym := 0
@@ -439,7 +61,7 @@ choose_seq_table :: proc(
 
 	// Build a normalized FSE table when sequence count justifies header overhead or predefined lacks a symbol.
 	if total >= 128 || !can_predef {
-		tlog, ok := fse_normalize_counts(out_probs, counts, total, max_sym, 5, max_log)
+		tlog, ok := fse_normalize_counts(out_probs, counts, total, max_sym, max_log)
 		if ok && fse_build_enc_table(out_tbl, out_probs[:max_sym + 1], tlog) {
 			return 2, 0, max_sym, tlog
 		}
@@ -449,6 +71,8 @@ choose_seq_table :: proc(
 	return 0, 0, 0, 0
 }
 
+// Encodes `es.seqs` into `dst` (RFC 8878 §3.1.1.3.2).
+// Precondition: every sequence has `ll <= MAX_BLOCK_SIZE`, `3 <= ml <= MAX_BLOCK_SIZE + 3`, and `of_val >= 1`.
 @(private = "file")
 encode_sequences_section :: proc(es: ^Encoder_State, dst: ^[dynamic]u8) -> bool #no_bounds_check {
 	n := len(es.seqs)
@@ -497,15 +121,15 @@ encode_sequences_section :: proc(es: ^Encoder_State, dst: ^[dynamic]u8) -> bool 
 	// Write table headers in decoder read order: LL, OF, ML.
 	switch ll_mode {
 	case 1: if !append_byte(dst, ll_rle) { return false }
-	case 2: if !fse_write_header(dst, ll_probs[:ll_max + 1], ll_max, ll_log) { return false }
+	case 2: if !fse_write_header(dst, ll_probs[:ll_max + 1], ll_log) { return false }
 	}
 	switch of_mode {
 	case 1: if !append_byte(dst, of_rle) { return false }
-	case 2: if !fse_write_header(dst, of_probs[:of_max + 1], of_max, of_log) { return false }
+	case 2: if !fse_write_header(dst, of_probs[:of_max + 1], of_log) { return false }
 	}
 	switch ml_mode {
 	case 1: if !append_byte(dst, ml_rle) { return false }
-	case 2: if !fse_write_header(dst, ml_probs[:ml_max + 1], ml_max, ml_log) { return false }
+	case 2: if !fse_write_header(dst, ml_probs[:ml_max + 1], ml_log) { return false }
 	}
 
 	// Encode sequences bitstream in exact reverse of decoder read order.
@@ -515,9 +139,9 @@ encode_sequences_section :: proc(es: ^Encoder_State, dst: ^[dynamic]u8) -> bool 
 	ofc, ofex, ofb := of_to_code(last.of_val)
 	mlc, mlex, mlb := ml_to_code(last.ml)
 
-	ll_state := ll_tbl.init_state[llc]
-	of_state := of_tbl.init_state[ofc]
-	ml_state := ml_tbl.init_state[mlc]
+	ll_state := fse_init_state(&ll_tbl, llc)
+	of_state := fse_init_state(&of_tbl, ofc)
+	ml_state := fse_init_state(&ml_tbl, mlc)
 
 	// Last sequence extra bits: LL, ML, OF (reverse of decoder's OF, ML, LL).
 	bit_writer_add(&bw, u64(llex), uint(llb))
@@ -557,7 +181,8 @@ append_block_header :: proc(dst: ^[dynamic]u8, last_block: bool, block_type: u32
 }
 
 // Encodes `block_len` bytes currently appended at `es.win_buf[es.hist_len : es.hist_len + block_len]`,
-// writing the complete block (3-byte header + payload) into `dst`, then slides `win_buf`.
+// writing the complete block (3-byte header + payload) into `dst`, then slides `win_buf` unless `last_block`.
+// Precondition: `es.hist_len + block_len == len(es.win_buf)` and `block_len <= MAX_BLOCK_SIZE`.
 @(private = "file")
 encode_current_block :: proc(es: ^Encoder_State, dst: ^[dynamic]u8, block_len: int, last_block: bool) -> Error #no_bounds_check {
 	block_start := es.hist_len
@@ -587,8 +212,12 @@ encode_current_block :: proc(es: ^Encoder_State, dst: ^[dynamic]u8, block_len: i
 		if !append_byte(dst, b0) {
 			return .Out_Of_Memory
 		}
-		index_range(es, block_start, block_start + min(block_len, 256))
-		slide_window(es, block_len)
+		if !last_block {
+			// Index the tail so matches in the next block use small offsets (1..256).
+			tail := min(block_len, 256)
+			index_range(es, block_start + block_len - tail, block_start + block_len)
+			slide_window(es, block_len)
+		}
 		return .None
 	}
 
@@ -625,30 +254,10 @@ encode_current_block :: proc(es: ^Encoder_State, dst: ^[dynamic]u8, block_len: i
 		}
 	}
 
-	slide_window(es, block_len)
-	return .None
-}
-
-@(private = "file")
-slide_window :: proc(es: ^Encoder_State, block_len: int) #no_bounds_check {
-	total := es.hist_len + block_len
-	keep := min(total, es.window_size)
-	shift := total - keep
-	if shift > 0 {
-		if keep > 0 {
-			intrinsics.mem_copy(raw_data(es.win_buf), raw_data(es.win_buf)[shift:], keep)
-		}
-		resize(&es.win_buf, keep)
-		s32 := i32(shift)
-		for i in 0 ..< ENC_HASH_SIZE {
-			v := es.hash[i]
-			es.hash[i] = v - s32 if v >= s32 else -1
-		}
-		if len(es.chain) > 0 && (shift & ENC_CHAIN_MASK) != 0 {
-			intrinsics.mem_zero(raw_data(es.chain), len(es.chain) * size_of(u16))
-		}
+	if !last_block {
+		slide_window(es, block_len)
 	}
-	es.hist_len = keep
+	return .None
 }
 
 @(private = "file")
@@ -741,32 +350,32 @@ compress :: proc(src: []u8, opts := Compress_Options{}, allocator := context.all
 
 // Compresses `src` into a Zstandard frame, appending to `dst`.
 // On error, `dst` is truncated back to its initial length.
-@(require_results)
+@(private, require_results)
 compress_into :: proc(dst: ^[dynamic]u8, src: []u8, opts := Compress_Options{}, scratch_allocator := context.allocator) -> (err: Error) {
 	init_len := len(dst^)
 	defer if err != .None {
 		resize(dst, init_len)
 	}
 
-	wlog := opts.window_log if opts.window_log != 0 else ENC_DEFAULT_WINDOW_LOG
-	wlog = clamp(wlog, ENC_MIN_WINDOW_LOG, ENC_MAX_WINDOW_LOG)
-	// Use single-segment when input fits within DEFAULT_MAX_WINDOW_SIZE, unless caller explicitly capped window_log below len(src).
-	single_seg := u64(len(src)) <= DEFAULT_MAX_WINDOW_SIZE
-	if opts.window_log > 0 && u64(len(src)) > (u64(1) << wlog) {
-		single_seg = false
-	}
+	wlog := effective_window_log(opts.window_log)
+	// RFC 8878 §3.1.1.1.2: only set Single_Segment when input fits within the encoder's declared window.
+	single_seg := u64(len(src)) <= (u64(1) << wlog)
 	dict_id := opts.dict.dict_id if opts.dict != nil else u32(0)
 
 	if !write_frame_header(dst, single_seg, true, u64(len(src)), wlog, opts.checksum, dict_id) {
 		return .Out_Of_Memory
 	}
 
-	if len(src) == 0 {
-		if !append_block_header(dst, true, 0, 0) {
+	// Inputs < 4 bytes cannot form RLE or LZ77 matches; emit a single Raw block without allocating `Encoder_State`.
+	if len(src) < 4 {
+		if !append_block_header(dst, true, 0, len(src)) {
+			return .Out_Of_Memory
+		}
+		if len(src) > 0 && !append_bytes(dst, src) {
 			return .Out_Of_Memory
 		}
 		if opts.checksum {
-			if !append_u32le(dst, xxh64_checksum32(nil)) {
+			if !append_u32le(dst, xxh64_checksum32(src)) {
 				return .Out_Of_Memory
 			}
 		}
@@ -780,7 +389,7 @@ compress_into :: proc(dst: ^[dynamic]u8, src: []u8, opts := Compress_Options{}, 
 	defer encoder_state_destroy(es)
 
 	// RFC 8878 §3.1.1.2.3: Block_Maximum_Size = min(Window_Size, 128 KB).
-	max_block := MAX_BLOCK_SIZE if single_seg else min(MAX_BLOCK_SIZE, es.window_size)
+	max_block := min(MAX_BLOCK_SIZE, es.window_size)
 	pos := 0
 	for pos < len(src) {
 		chunk_len := min(len(src) - pos, max_block)
@@ -802,14 +411,13 @@ compress_into :: proc(dst: ^[dynamic]u8, src: []u8, opts := Compress_Options{}, 
 	return .None
 }
 
-// Bounded-memory streaming Zstandard frame writer implementing `io.Writer`.
+// Bounded-memory streaming Zstandard frame writer.
 Stream_Writer :: struct {
 	w:           io.Writer,
 	es:          ^Encoder_State,
 	out_buf:     [dynamic]u8,
 	pending:     int,
 	xxh:         XXH64_State,
-	allocator:   runtime.Allocator,
 	dict_id:     u32,
 	window_log:  u8,
 	checksum:    bool,
@@ -827,8 +435,7 @@ stream_writer_init :: proc(
 	allocator := context.allocator,
 ) -> Error {
 	sw^ = {}
-	wlog := opts.window_log if opts.window_log != 0 else ENC_DEFAULT_WINDOW_LOG
-	wlog = clamp(wlog, ENC_MIN_WINDOW_LOG, ENC_MAX_WINDOW_LOG)
+	wlog := effective_window_log(opts.window_log)
 
 	es, eerr := encoder_state_init(opts, false, allocator)
 	if eerr != .None {
@@ -840,7 +447,6 @@ stream_writer_init :: proc(
 	sw.checksum = opts.checksum
 	sw.dict_id = opts.dict.dict_id if opts.dict != nil else u32(0)
 	sw.window_log = wlog
-	sw.allocator = allocator
 	if opts.checksum {
 		xxh64_init(&sw.xxh)
 	}
@@ -858,6 +464,11 @@ stream_writer_destroy :: proc(sw: ^Stream_Writer) {
 }
 
 @(private = "file")
+sw_io_error :: proc "contextless" (sw: ^Stream_Writer) -> io.Error {
+	return sw.io_err if sw.io_err != nil else .Short_Write
+}
+
+@(private = "file")
 sw_write_all :: proc(sw: ^Stream_Writer, data: []u8) -> Error {
 	rem := data
 	for len(rem) > 0 {
@@ -867,7 +478,7 @@ sw_write_all :: proc(sw: ^Stream_Writer, data: []u8) -> Error {
 			sw.err = .Io_Error
 			return .Io_Error
 		}
-		if n <= 0 {
+		if n <= 0 || n > len(rem) {
 			sw.io_err = .Short_Write
 			sw.err = .Io_Error
 			return .Io_Error
@@ -901,12 +512,13 @@ sw_flush_block :: proc(sw: ^Stream_Writer, last_block: bool) -> Error {
 	return sw_write_all(sw, sw.out_buf[:])
 }
 
+@(require_results)
 stream_writer_write :: proc(sw: ^Stream_Writer, data: []u8) -> (written: int, err: io.Error) {
 	if sw == nil || sw.es == nil || sw.closed {
 		return 0, .Closed
 	}
 	if sw.err != .None {
-		return 0, sw.io_err if sw.io_err != nil else .Unexpected_EOF
+		return 0, sw_io_error(sw)
 	}
 	if len(data) == 0 {
 		return 0, nil
@@ -919,10 +531,12 @@ stream_writer_write :: proc(sw: ^Stream_Writer, data: []u8) -> (written: int, er
 	max_block := min(MAX_BLOCK_SIZE, sw.es.window_size)
 	rem := data
 	for len(rem) > 0 {
-		// Flush a full buffered block only when more data arrives so the final block can set Last_Block=1 cleanly.
+		// Flush full blocks lazily when more bytes arrive so the final block carries Last_Block=1.
+		// Keeping non-final blocks equal to `max_block` (which divides power-of-two `window_size`)
+		// also guarantees dictionary bytes in `win_buf` shift out right at `frame_written == window_size` (RFC 8878 §3.1.1.5).
 		if sw.pending == max_block {
 			if ferr := sw_flush_block(sw, false); ferr != .None {
-				return written, sw.io_err if sw.io_err != nil else .Short_Write
+				return written, sw_io_error(sw)
 			}
 		}
 		take := min(len(rem), max_block - sw.pending)
@@ -951,34 +565,4 @@ stream_writer_close :: proc(sw: ^Stream_Writer) -> Error {
 		return sw.err
 	}
 	return sw_flush_block(sw, true)
-}
-
-@(private = "file")
-sw_io_proc :: proc(stream_data: rawptr, mode: io.Stream_Mode, p: []u8, offset: i64, whence: io.Seek_From) -> (n: i64, err: io.Error) {
-	_ = offset
-	_ = whence
-	sw := (^Stream_Writer)(stream_data)
-	#partial switch mode {
-	case .Write:
-		wn, werr := stream_writer_write(sw, p)
-		return i64(wn), werr
-	case .Close:
-		cerr := stream_writer_close(sw)
-		if cerr != .None {
-			return 0, sw.io_err if sw.io_err != nil else .Short_Write
-		}
-		return 0, nil
-	case .Query:
-		return io.query_utility({.Write, .Close})
-	}
-	return 0, .Empty
-}
-
-// Returns an `io.Writer` backed by `sw`. Caller must still call `stream_writer_close` and `stream_writer_destroy`.
-@(require_results)
-stream_writer_io :: proc "contextless" (sw: ^Stream_Writer) -> io.Writer {
-	return io.Writer{
-		data      = sw,
-		procedure = sw_io_proc,
-	}
 }
