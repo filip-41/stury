@@ -24,6 +24,8 @@ Byte_Stream :: struct {
 	off:               int,
 	eof:               bool,
 	bulk_read:         bool,
+	budget_exceeded:   bool,
+	max_buf:           u64,
 	err:               os.Error,
 	flush_before_read: ^Out_Stream,
 	before_read_fn:    proc(rawptr),
@@ -112,7 +114,27 @@ byte_stream_fill :: proc(bs: ^Byte_Stream, no_flush := false) -> bool {
 	}
 	byte_stream_compact(bs, force = true)
 	old_len := len(bs.buf)
+	if bs.max_buf > 0 && u64(old_len) >= bs.max_buf {
+		probe: [1]u8
+		n, err := os.read(bs.file, probe[:])
+		if n > 0 {
+			bs.budget_exceeded = true
+			bs.eof = true
+			return false
+		}
+		if err != nil && err != io.Error.EOF && err != os.General_Error.Broken_Pipe {
+			bs.err = err
+		}
+		bs.eof = true
+		return false
+	}
 	want := (1 << 20) if bs.bulk_read else (64 * 1024)
+	if bs.max_buf > 0 {
+		rem_lim := bs.max_buf - u64(old_len)
+		if rem_lim < u64(want) {
+			want = int(rem_lim)
+		}
+	}
 	if rerr := non_zero_reserve(&bs.buf, old_len + want); rerr != nil {
 		bs.err = rerr
 		bs.eof = true
@@ -191,7 +213,7 @@ byte_stream_next_json_value :: proc(bs: ^Byte_Stream, out: ^[dynamic]u8, lines_b
 	first := byte_stream_unread(bs)[0]
 	is_json_delim :: proc "contextless" (c: u8) -> bool {
 		return c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
-			c == '{' || c == '}' || c == '[' || c == ']' || c == ':' || c == ',' || c == '"'
+			c == '{' || c == '[' || c == '"'
 	}
 
 	scan_pos := 0
@@ -237,7 +259,7 @@ byte_stream_next_json_value :: proc(bs: ^Byte_Stream, out: ^[dynamic]u8, lines_b
 				}
 			}
 			if !byte_stream_fill(bs) {
-				if bs.err != nil { return false, start_line, start_col, bs.err }
+				if bs.err != nil || bs.budget_exceeded { return false, start_line, start_col, bs.err }
 				rem = byte_stream_unread(bs)
 				if _, aerr := append(out, ..rem); aerr != nil {
 					return false, start_line, start_col, aerr
@@ -274,7 +296,7 @@ byte_stream_next_json_value :: proc(bs: ^Byte_Stream, out: ^[dynamic]u8, lines_b
 				}
 			}
 			if !byte_stream_fill(bs) {
-				if bs.err != nil { return false, start_line, start_col, bs.err }
+				if bs.err != nil || bs.budget_exceeded { return false, start_line, start_col, bs.err }
 				rem = byte_stream_unread(bs)
 				if _, aerr := append(out, ..rem); aerr != nil {
 					return false, start_line, start_col, aerr
@@ -308,7 +330,7 @@ byte_stream_next_json_value :: proc(bs: ^Byte_Stream, out: ^[dynamic]u8, lines_b
 				scan_pos += 1
 			}
 			if !byte_stream_fill(bs) {
-				if bs.err != nil { return false, start_line, start_col, bs.err }
+				if bs.err != nil || bs.budget_exceeded { return false, start_line, start_col, bs.err }
 				rem = byte_stream_unread(bs)
 				if _, aerr := append(out, ..rem); aerr != nil {
 					return false, start_line, start_col, aerr
@@ -470,6 +492,67 @@ byte_stream_next_delim_span :: proc(bs: ^Byte_Stream, delim: u8, span_out: ^[]u8
 	}
 }
 
+@(private)
+STREAM_BATCH_TARGET :: 4 << 20
+
+// Returns the next zero-copy delimiter-aligned batch from `bs` (up to `STREAM_BATCH_TARGET`, or a
+// single longer record) without consuming it; caller calls `byte_stream_consume(bs, len(batch))`.
+// For `delim == '\n'`, the batch ends immediately after the last LF; for `delim == 0x1e` (RFC 7464),
+// the batch ends immediately before the last RS at index > 0 so the next batch starts with RS.
+@(private)
+byte_stream_next_delim_batch :: proc(bs: ^Byte_Stream, delim: u8) -> (batch: []u8, has: bool) {
+	byte_stream_compact(bs)
+	min_idx := 1 if delim == 0x1e else 0
+	target := int(min(u64(STREAM_BATCH_TARGET), bs.max_buf)) if bs.max_buf > 0 else STREAM_BATCH_TARGET
+	if target <= min_idx { target = min_idx + 1 }
+	scan_pos := min_idx
+	for {
+		rem := byte_stream_unread(bs)
+		for !bs.eof && len(rem) < target {
+			have_cut := len(rem) > min_idx && bytes.index_byte(rem[min_idx:], delim) >= 0
+			if have_cut && !fd_has_buffered_data(bs.file) {
+				break
+			}
+			filled := byte_stream_fill(bs, no_flush = have_cut)
+			rem = byte_stream_unread(bs)
+			if !filled {
+				break
+			}
+		}
+		if bs.err != nil || bs.budget_exceeded {
+			return nil, false
+		}
+		if len(rem) == 0 {
+			return nil, false
+		}
+		if bs.eof {
+			return rem, true
+		}
+		win := min(len(rem), target)
+		if scan_pos <= win && win > min_idx {
+			if rel := bytes.last_index_byte(rem[min_idx:win], delim); rel >= 0 {
+				cut := min_idx + rel + (1 if delim == '\n' else 0)
+				return rem[:cut], true
+			}
+		}
+		from := max(win, scan_pos)
+		if len(rem) > from {
+			if rel := bytes.index_byte(rem[from:], delim); rel >= 0 {
+				cut := from + rel + (1 if delim == '\n' else 0)
+				return rem[:cut], true
+			}
+		}
+		scan_pos = max(min_idx, len(rem))
+		if !byte_stream_fill(bs, no_flush = false) {
+			if bs.err != nil || bs.budget_exceeded {
+				return nil, false
+			}
+			rem = byte_stream_unread(bs)
+			return rem, len(rem) > 0
+		}
+	}
+}
+
 // Binary formats whose valid payloads can start with gzip (`1F 8B`) or zstd (`28 B5 2F FD`) bytes
 // (CBOR / MessagePack) skip magic-byte decompression unless the filename carries a compression suffix.
 // Arrow IPC and Parquet headers (`PAR1`, `ARROW1`, IPC continuation/length) never collide with those magics.
@@ -490,6 +573,12 @@ byte_stream_drain :: proc(bs: ^Byte_Stream, disp: string, read_lim: u64, stderr_
 		if bs.eof || !byte_stream_fill(bs) {
 			break
 		}
+	}
+	if bs.budget_exceeded {
+		if stderr_w.procedure != nil {
+			fmt.wprintf(stderr_w, "stury: budget exceeded (%s): input exceeds memory limit (--max-memory)\n", disp)
+		}
+		return false, true
 	}
 	return bs.err == nil, false
 }
@@ -536,6 +625,7 @@ byte_stream_replace_buf :: proc(bs: ^Byte_Stream, data: [dynamic]u8) {
 	bs.mem_off = 0
 	bs.off = 0
 	bs.eof = true
+	bs.budget_exceeded = false
 }
 
 @(private)

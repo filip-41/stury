@@ -83,13 +83,14 @@ Rec_Loop :: struct {
 	buf:        [64]tape.Record,
 	ans:        [64]tape.Span_Answer,
 	n, i:       int,
-	open_err:   tape.Error,
-	tail_err:   tape.Error,
-	no_snippet: bool,
-	alloc:      runtime.Allocator,
+	open_err:    tape.Error,
+	tail_err:    tape.Error,
+	no_snippet:  bool,
+	line_offset: i64,
+	alloc:       runtime.Allocator,
 }
 
-rec_loop_open :: proc(src: []u8, sp: engine.Spec, fr: engine.Framing, ro: tape.Options, skip_bad: bool, display: string, stderr_w: io.Writer, alloc: runtime.Allocator, no_snippet := false) -> (Rec_Loop, bool) {
+rec_loop_open :: proc(src: []u8, sp: engine.Spec, fr: engine.Framing, ro: tape.Options, skip_bad: bool, display: string, stderr_w: io.Writer, alloc: runtime.Allocator, no_snippet := false, line_offset: i64 = 0, allow_bom := true) -> (Rec_Loop, bool) {
 	tf, _ := engine.to_tape_framing(fr)
 	open_ro := ro
 	if e, ok := engine.entry_of_spec(sp); ok && e.format != nil && !tape.path_dups(e.format, open_ro) {
@@ -98,12 +99,15 @@ rec_loop_open :: proc(src: []u8, sp: engine.Spec, fr: engine.Framing, ro: tape.O
 	recs, rerr := engine.records_open(src, sp, tf, open_ro, nil, alloc)
 	if rerr != nil {
 		if stderr_w.procedure != nil {
-			_ = print_tape_error(stderr_w, display, rerr, src, sp, no_snippet = no_snippet)
+			_ = print_tape_error(stderr_w, display, rerr, src, sp, no_snippet = no_snippet, line_offset = line_offset)
 		}
 		return {open_err = rerr}, false
 	}
+	if !allow_bom && recs.pos > 0 {
+		recs.pos = 0
+	}
 	recs.skip_bad = skip_bad
-	return {recs = recs, src = src, sp = sp, display = display, stderr_w = stderr_w, no_snippet = no_snippet, alloc = alloc}, true
+	return {recs = recs, src = src, sp = sp, display = display, stderr_w = stderr_w, no_snippet = no_snippet, line_offset = line_offset, alloc = alloc}, true
 }
 
 rec_loop_next :: proc(it: ^Rec_Loop) -> (rec: []u8, rinfo: tape.Record, err: tape.Error, has: bool) {
@@ -114,7 +118,7 @@ rec_loop_next :: proc(it: ^Rec_Loop) -> (rec: []u8, rinfo: tape.Record, err: tap
 		if it.n == 0 {
 			it.tail_err = it.recs.err
 			if it.tail_err != nil && it.stderr_w.procedure != nil {
-				_ = print_tape_error(it.stderr_w, it.display, it.tail_err, it.src, it.sp, no_snippet = it.no_snippet)
+				_ = print_tape_error(it.stderr_w, it.display, it.tail_err, it.src, it.sp, no_snippet = it.no_snippet, line_offset = it.line_offset)
 			}
 			return nil, {}, nil, false
 		}

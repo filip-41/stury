@@ -29,7 +29,7 @@ arrow_file_and_stream_flat_roundtrip :: proc(t: ^testing.T) {
 	defer tape.destroy(&jdoc)
 
 	for spec in ([?]arrow.Spec{.File, .Stream}) {
-		for comp in ([?]arrow.Compression_Codec{.None, .LZ4_Frame}) {
+		for comp in ([?]arrow.Compression_Codec{.None, .LZ4_Frame, .Zstd}) {
 			ipc, _, werr := arrow.write(&jdoc, spec, {}, {batch_rows = 2, compression = comp})
 			testing.expectf(t, werr == nil, "spec=%v comp=%v werr=%v", spec, comp, werr)
 			defer delete(ipc)
@@ -630,5 +630,56 @@ arrow_empty_output_has_non_null_flatbuffer_vectors :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(info.columns), 2)
 		testing.expect_value(t, info.columns[0].name, "id")
 		testing.expect_value(t, info.columns[1].name, "name")
+	}
+}
+
+@(test)
+arrow_zstd_and_lz4_compress_large_table :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	b := make([dynamic]u8, 0, 128 * 1024)
+	defer delete(b)
+	append(&b, '[')
+	for i in 0 ..< 1500 {
+		if i > 0 { append(&b, ',') }
+		append(&b, `{"id":`)
+		digits: [20]u8
+		k := len(digits)
+		x := i
+		for {
+			k -= 1
+			digits[k] = u8('0' + x % 10)
+			x /= 10
+			if x == 0 { break }
+		}
+		append(&b, ..digits[k:])
+		append(&b, `,"svc":"payments-eu-central-1","msg":"repeated compressible payload 0123456789abcdef"}`)
+	}
+	append(&b, ']')
+
+	jdoc, jerr := json.build(b[:])
+	testing.expect_value(t, jerr, nil)
+	defer tape.destroy(&jdoc)
+
+	raw_ipc, _, rerr := arrow.write(&jdoc, .File, {}, {compression = .None})
+	testing.expect_value(t, rerr, nil)
+	defer delete(raw_ipc)
+
+	for spec in ([?]arrow.Spec{.File, .Stream}) {
+		for comp in ([?]arrow.Compression_Codec{.LZ4_Frame, .Zstd}) {
+			ipc, _, werr := arrow.write(&jdoc, spec, {}, {compression = comp})
+			testing.expectf(t, werr == nil, "spec=%v comp=%v werr=%v", spec, comp, werr)
+			defer delete(ipc)
+			testing.expectf(t, len(ipc) < len(raw_ipc) / 2, "expected %v (%d B) < 50%% of raw (%d B)", comp, len(ipc), len(raw_ipc))
+			testing.expect_value(t, arrow.validate(ipc, spec), nil)
+			adoc, berr := arrow.build(ipc, spec)
+			testing.expect_value(t, berr, nil)
+			defer tape.destroy(&adoc)
+			r := tape.Reader{doc = &adoc}
+			row, rp := tape.element(r, tape.ROOT, 1499)
+			testing.expect_value(t, rp, tape.Presence.Found)
+			id_n, _ := tape.member(r, row, "id")
+			num, nok := tape.node_number(&adoc, id_n)
+			testing.expect(t, nok && num.bits == 1499)
+		}
 	}
 }

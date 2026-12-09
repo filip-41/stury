@@ -137,6 +137,7 @@ Statistics :: struct {
 	has_null_count:  bool,
 	has_distinct:    bool,
 	is_legacy:       bool, // true when populated from deprecated `min`/`max` (fields 2/1) rather than `min_value`/`max_value` (6/5)
+	legacy_minmax:   bool, // writer flag: also emit legacy `max`/`min` (fields 1/2) alongside `max_value`/`min_value` (omitted for unsigned ints)
 	min_value:       []u8,
 	max_value:       []u8,
 	null_count:      i64,

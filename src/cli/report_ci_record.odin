@@ -140,6 +140,8 @@ ci_record_tape_error :: proc(
 	place_off: u64 = 0,
 	lidx: ^tape.Line_Index = nil,
 	no_snippet := false,
+	line_offset: i64 = 0,
+	col_offset: i64 = 0,
 ) -> bool {
 	e, _ := engine.entry_of_spec(sp)
 	psrc := place_src if len(place_src) > 0 else src
@@ -154,7 +156,8 @@ ci_record_tape_error :: proc(
 	if has_place && at != tape.NO_BYTE && !e.binary && len(psrc) > 0 {
 		off := min(place_off + at, u64(len(psrc)))
 		pl := tape.offset_place(psrc, lidx, off, 0, 1, r.alloc if lidx != nil else context.allocator)
-		line, col = int(pl.line), int(pl.col)
+		line = int(pl.line) + int(line_offset)
+		col = int(pl.col) + (int(col_offset) if pl.line == 1 else 0)
 		if r.keep_snippets && !no_snippet {
 			if s, sok := tape.error_snippet(snip_buf[:], psrc, off); sok {
 				snippet = s
@@ -191,6 +194,8 @@ report_tape_error :: proc(
 	max_errors := 0,
 	errs_shown: ^int = nil,
 	no_snippet := false,
+	line_offset: i64 = 0,
+	col_offset: i64 = 0,
 ) -> bool {
 	if max_errors > 0 && errs_shown != nil {
 		if errs_shown^ >= max_errors {
@@ -203,10 +208,130 @@ report_tape_error :: proc(
 		errs_shown^ += 1
 	}
 	if ci_rep != nil {
-		return ci_record_tape_error(ci_rep, file, err, src, sp, place_src, place_off, lidx, no_snippet = no_snippet)
+		return ci_record_tape_error(ci_rep, file, err, src, sp, place_src, place_off, lidx, no_snippet = no_snippet, line_offset = line_offset, col_offset = col_offset)
 	}
-	_ = print_tape_error(stderr_w, file, err, src, sp, ignoring = ignoring, place_src = place_src, place_off = place_off, no_snippet = no_snippet)
+	_ = print_tape_error(stderr_w, file, err, src, sp, ignoring = ignoring, place_src = place_src, place_off = place_off, no_snippet = no_snippet, line_offset = line_offset, col_offset = col_offset)
 	return true
+}
+
+@(private)
+record_input_err_ci :: proc(
+	ci_rep: ^CI_Report,
+	bl_filter: ^Baseline_Filter,
+	disp: string,
+	captured: string,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+	suppressed: ^bool = nil,
+) {
+	msg := strings.trim_space(captured)
+	if strings.has_prefix(msg, "stury: error: ") {
+		msg = msg[len("stury: error: "):]
+	} else if strings.has_prefix(msg, "stury: budget exceeded ") {
+		msg = msg[len("stury: budget exceeded "):]
+	}
+	if msg == "" { msg = "input read or decompression error" }
+	if bl_filter != nil {
+		norm, nerr := ci_normalize_path(disp, alloc, bl_filter.base_dir)
+		if nerr == nil {
+			defer delete(norm, alloc)
+			fp_buf: [64]u8
+			fp := ci_compute_fingerprint({code = "io.read_error", file = norm, detail_key = msg, message = msg}, &fp_buf)
+			if baseline_filter_take(bl_filter, fp) {
+				if suppressed != nil { suppressed^ = true }
+				return
+			}
+		}
+		if len(captured) > 0 && stderr_w.procedure != nil {
+			_, _ = io.write_string(stderr_w, captured)
+		}
+	} else if ci_rep != nil {
+		_ = ci_report_push(ci_rep, {
+			code       = "io.read_error",
+			rule_name  = "Input read or decompression error",
+			level      = .Error,
+			file       = disp,
+			detail_key = msg,
+			message    = msg,
+			exit_code  = EXIT_RUNTIME,
+		})
+	}
+}
+
+@(private)
+report_stream_budget_ci :: proc(ci_rep: ^CI_Report, bl_filter: ^Baseline_Filter, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
+	msg := "stury: budget exceeded (<stdin>): input exceeds memory limit (--max-memory)\n"
+	if ci_rep != nil || bl_filter != nil {
+		sup := false
+		record_input_err_ci(ci_rep, bl_filter, "<stdin>", msg, stderr_w, alloc, &sup)
+		return EXIT_OK if sup else EXIT_RUNTIME
+	}
+	if stderr_w.procedure != nil { _, _ = io.write_string(stderr_w, msg) }
+	return EXIT_RUNTIME
+}
+
+@(private)
+open_stdin_byte_stream_ci :: proc(
+	ci_rep: ^CI_Report,
+	bl_filter: ^Baseline_Filter,
+	o: ^Options,
+	sp: engine.Spec,
+	is_pipe: bool,
+	osink: ^Out_Stream,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+	suppressed: ^bool = nil,
+) -> (bs: Byte_Stream, ok: bool, data_err: bool) {
+	capture := ci_rep != nil || bl_filter != nil
+	err_sb: strings.Builder
+	if capture { err_sb = strings.builder_make(0, 128, alloc) }
+	defer if capture { strings.builder_destroy(&err_sb) }
+	err_w := strings.to_writer(&err_sb) if capture else stderr_w
+
+	bok: bool
+	bs, bok = byte_stream_open("-", nil, err_w, alloc)
+	if !bok {
+		if capture && strings.builder_len(err_sb) > 0 && stderr_w.procedure != nil {
+			_, _ = io.write_string(stderr_w, strings.to_string(err_sb))
+		}
+		return {}, false, false
+	}
+	if is_pipe { bs.flush_before_read = osink }
+	if o.budget.memory > 0 { bs.max_buf = o.budget.memory }
+	if dok, comp_err := byte_stream_decompress_if_needed(&bs, "<stdin>", o.budget.memory, err_w, false, "-", opts = o, spec_hint = sp); !dok {
+		read_err := bs.err
+		byte_stream_close(&bs)
+		if capture {
+			if comp_err {
+				record_input_err_ci(ci_rep, bl_filter, "<stdin>", strings.to_string(err_sb), stderr_w, alloc, suppressed)
+			} else if strings.builder_len(err_sb) > 0 && stderr_w.procedure != nil {
+				_, _ = io.write_string(stderr_w, strings.to_string(err_sb))
+			} else if read_err != nil && stderr_w.procedure != nil {
+				fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(read_err))
+			}
+		} else if !comp_err && read_err != nil && stderr_w.procedure != nil {
+			fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(read_err))
+		}
+		return {}, false, comp_err
+	}
+	if berr := byte_stream_strip_leading_bom(&bs); berr != nil {
+		byte_stream_close(&bs)
+		if stderr_w.procedure != nil {
+			fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(berr))
+		}
+		return {}, false, false
+	}
+	if bs.budget_exceeded {
+		byte_stream_close(&bs)
+		msg := "stury: budget exceeded (<stdin>): input exceeds memory limit (--max-memory)\n"
+		if capture {
+			record_input_err_ci(ci_rep, bl_filter, "<stdin>", msg, stderr_w, alloc, suppressed)
+		} else if stderr_w.procedure != nil {
+			_, _ = io.write_string(stderr_w, msg)
+		}
+		return {}, false, true
+	}
+	return bs, true, false
 }
 
 @(private)
@@ -234,38 +359,7 @@ read_input_view_ci :: proc(
 	captured := strings.to_string(err_sb)
 	if v.data_err {
 		disp := "<stdin>" if path == "-" else path
-		msg := strings.trim_space(captured)
-		if strings.has_prefix(msg, "stury: error: ") {
-			msg = msg[len("stury: error: "):]
-		} else if strings.has_prefix(msg, "stury: budget exceeded ") {
-			msg = msg[len("stury: budget exceeded "):]
-		}
-		if msg == "" { msg = "input read or decompression error" }
-		if bl_filter != nil {
-			norm, nerr := ci_normalize_path(disp, alloc, bl_filter.base_dir)
-			if nerr == nil {
-				defer delete(norm, alloc)
-				fp_buf: [64]u8
-				fp := ci_compute_fingerprint({code = "io.read_error", file = norm, detail_key = msg, message = msg}, &fp_buf)
-				if baseline_filter_take(bl_filter, fp) {
-					if suppressed != nil { suppressed^ = true }
-					return v, false
-				}
-			}
-			if len(captured) > 0 && stderr_w.procedure != nil {
-				_, _ = io.write_string(stderr_w, captured)
-			}
-		} else {
-			_ = ci_report_push(ci_rep, {
-				code       = "io.read_error",
-				rule_name  = "Input read or decompression error",
-				level      = .Error,
-				file       = disp,
-				detail_key = msg,
-				message    = msg,
-				exit_code  = EXIT_RUNTIME,
-			})
-		}
+		record_input_err_ci(ci_rep, bl_filter, disp, captured, stderr_w, alloc, suppressed)
 	} else if len(captured) > 0 && stderr_w.procedure != nil {
 		_, _ = io.write_string(stderr_w, captured)
 	}
@@ -285,6 +379,8 @@ ci_record_schema_errors :: proc(
 	lidx: ^tape.Line_Index = nil,
 	record_id: i64 = 0,
 	redact_spans: ^Redact_Spans = nil,
+	line_offset: i64 = 0,
+	col_offset: i64 = 0,
 ) -> bool {
 	if len(entries) == 0 { return true }
 	me, owned_ptrs, me_ok := make_problem_entries(entries, alloc)
@@ -317,7 +413,8 @@ ci_record_schema_errors :: proc(
 			if !is_binary && len(psrc) > 0 {
 				off := min(place_off + ce.at, u64(len(psrc)))
 				pl := tape.offset_place(psrc, use_lidx, off, 0, 1, alloc)
-				line, col = int(pl.line), int(pl.col)
+				line = int(pl.line) + int(line_offset)
+				col = int(pl.col) + (int(col_offset) if pl.line == 1 else 0)
 				if r.keep_snippets && !(len(redact_paths) > 0 && pointer_matches_redact(inst_loc, redact_paths)) && !snippet_overlaps_redacted(redact_spans, psrc, place_off, off) {
 					if s, sok := tape.error_snippet(snip_buf[:], psrc, off); sok {
 						snippet = s

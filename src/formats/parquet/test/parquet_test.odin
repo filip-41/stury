@@ -30,7 +30,7 @@ parquet_codecs_plain_and_dictionary_roundtrip :: proc(t: ^testing.T) {
 	testing.expect_value(t, jerr, nil)
 	defer tape.destroy(&jdoc)
 
-	for codec in ([?]parquet.Compression_Codec{.Uncompressed, .Gzip, .Lz4_Raw}) {
+	for codec in ([?]parquet.Compression_Codec{.Uncompressed, .Snappy, .Gzip, .Lz4_Raw, .Zstd}) {
 		for use_dict in ([?]bool{false, true}) {
 			pq, _, werr := parquet.write(&jdoc, .Parquet, {}, {row_group_rows = 3, codec = codec, use_dictionary = use_dict})
 			testing.expectf(t, werr == nil, "codec=%v dict=%v werr=%v", codec, use_dict, werr)
@@ -454,6 +454,101 @@ parquet_empty_input_refuses_zero_columns_and_allows_explicit_schema :: proc(t: ^
 	defer delete(jout)
 	testing.expect_value(t, joerr, nil)
 	testing.expect_value(t, string(jout), "[]")
+}
+
+@(test)
+parquet_snappy_multiblock_zstd_and_default_encode :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Build a >64 KiB page payload (spanning multiple Snappy 64 KiB compression blocks) with repetitive and varied strings,
+	// signed/unsigned ints, floats, and nulls, and verify Snappy, Zstd, and DEFAULT_ENCODE_OPTIONS round-trip cleanly.
+	b := make([dynamic]u8)
+	defer delete(b)
+	append(&b, '[')
+	for i in 0 ..< 4000 {
+		if i > 0 { append(&b, ',') }
+		append(&b, `{"id":`)
+		append_int(&b, i)
+		append(&b, `,"svc":"service-name-`)
+		append_int(&b, i % 12)
+		append(&b, `","u":`)
+		append(&b, "18446744073709551610" if i % 2 == 0 else "18446744073709551615")
+		append(&b, `,"pad":"abcdefghijklmnopqrstuvwxyz0123456789"}`)
+	}
+	append(&b, ']')
+
+	jdoc, jerr := json.build(b[:])
+	testing.expect_value(t, jerr, nil)
+	defer tape.destroy(&jdoc)
+
+	pq_raw, _, rerr := parquet.write(&jdoc, .Parquet, {}, {codec = .Uncompressed})
+	testing.expect_value(t, rerr, nil)
+	defer delete(pq_raw)
+
+	for enc in ([?]parquet.Encode_Options{
+		{codec = .Snappy},
+		{codec = .Snappy, use_dictionary = true, use_delta = true},
+		parquet.DEFAULT_ENCODE_OPTIONS,
+	}) {
+		pq, _, werr := parquet.write(&jdoc, .Parquet, {}, enc)
+		testing.expectf(t, werr == nil, "enc=%v werr=%v", enc, werr)
+		defer delete(pq)
+		testing.expectf(t, len(pq) < len(pq_raw) / 2, "expected %v (%d B) < 50%% of uncompressed (%d B)", enc.codec, len(pq), len(pq_raw))
+		testing.expect_value(t, parquet.validate(pq), nil)
+
+		info, ierr := parquet.inspect(pq)
+		testing.expect_value(t, ierr, nil)
+		defer parquet.inspect_destroy(&info)
+		testing.expect_value(t, info.num_rows, i64(4000))
+		testing.expect_value(t, len(info.columns), 4)
+		testing.expect(t, info.columns[0].has_min && info.columns[0].has_max)
+		testing.expect_value(t, info.columns[0].min_value, "0")
+		testing.expect_value(t, info.columns[0].max_value, "3999")
+		testing.expect(t, info.columns[2].has_min && info.columns[2].has_max)
+		testing.expect_value(t, info.columns[2].min_value, "18446744073709551610")
+		testing.expect_value(t, info.columns[2].max_value, "18446744073709551615")
+
+		pdoc, berr := parquet.build(pq)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy(&pdoc)
+		r := tape.Reader{doc = &pdoc}
+		last_row, lp := tape.element(r, tape.ROOT, 3999)
+		testing.expect_value(t, lp, tape.Presence.Found)
+		id_n, _ := tape.member(r, last_row, "id")
+		num, nok := tape.node_number(&pdoc, id_n)
+		testing.expect(t, nok && num.bits == 3999)
+	}
+
+	// Snappy edge cases: <15B payload, overlapping RLE (`off == 1`, `mlen > 64`), and >64 KiB incompressible block.
+	edge_buf := make([dynamic]u8, 0, 140 * 1024)
+	defer delete(edge_buf)
+	append(&edge_buf, `[{"s":"tiny"},{"s":"`)
+	for _ in 0 ..< 512 { append(&edge_buf, 'A') }
+	append(&edge_buf, `"},{"s":"`)
+	state := u32(0x12345678)
+	for _ in 0 ..< 70000 {
+		state = state * 1664525 + 1013904223
+		ch := u8(0x23 + (state >> 26))
+		append(&edge_buf, '_' if ch == '\\' else ch)
+	}
+	append(&edge_buf, `"}]`)
+	edoc, ederr := json.build(edge_buf[:])
+	testing.expect_value(t, ederr, nil)
+	defer tape.destroy(&edoc)
+	for codec in ([?]parquet.Compression_Codec{.Snappy, .Zstd}) {
+		epq, _, ewerr := parquet.write(&edoc, .Parquet, {}, {codec = codec})
+		testing.expect_value(t, ewerr, nil)
+		defer delete(epq)
+		testing.expect_value(t, parquet.validate(epq), nil)
+		epdoc, epberr := parquet.build(epq)
+		testing.expect_value(t, epberr, nil)
+		defer tape.destroy(&epdoc)
+		r := tape.Reader{doc = &epdoc}
+		row2, p2 := tape.element(r, tape.ROOT, 2)
+		testing.expect_value(t, p2, tape.Presence.Found)
+		sn, _ := tape.member(r, row2, "s")
+		sv, svok := tape.node_text(&epdoc, sn, nil)
+		testing.expect(t, svok && len(sv) == 70000)
+	}
 }
 
 @(private = "file")

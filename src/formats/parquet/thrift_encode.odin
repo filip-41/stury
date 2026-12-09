@@ -204,6 +204,24 @@ encode_file_meta_data :: proc(w: ^Thrift_Writer, m: ^File_Meta_Data) {
 	if len(m.created_by) > 0 {
 		tw_field_string(w, &last, 6, m.created_by)
 	}
+
+	// 7: column_orders (one `TYPE_DEFINED_ORDER` per leaf column so readers honor `min_value`/`max_value` stats).
+	leaf_count := 0
+	for &se in m.schema {
+		if se.has_type && !se.has_children {
+			leaf_count += 1
+		}
+	}
+	if leaf_count > 0 {
+		tw_field_header(w, &last, 7, CT_LIST)
+		tw_list_header(w, CT_STRUCT, leaf_count)
+		for _ in 0 ..< leaf_count {
+			co_last := i16(0)
+			tw_field_header(w, &co_last, 1, CT_STRUCT) // 1: TypeDefinedOrder TYPE_ORDER
+			tw_stop(w)
+			tw_stop(w)
+		}
+	}
 	tw_stop(w)
 }
 
@@ -376,6 +394,14 @@ encode_column_meta_data :: proc(w: ^Thrift_Writer, cm: ^Column_Meta_Data) {
 @(private = "file")
 encode_statistics :: proc(w: ^Thrift_Writer, st: ^Statistics) {
 	last := i16(0)
+	if st.legacy_minmax {
+		if st.has_max {
+			tw_field_bytes(w, &last, 1, st.max_value)
+		}
+		if st.has_min {
+			tw_field_bytes(w, &last, 2, st.min_value)
+		}
+	}
 	if st.has_null_count {
 		tw_field_i64(w, &last, 3, st.null_count)
 	}
@@ -387,6 +413,12 @@ encode_statistics :: proc(w: ^Thrift_Writer, st: ^Statistics) {
 	}
 	if st.has_min {
 		tw_field_bytes(w, &last, 6, st.min_value)
+	}
+	if st.has_max {
+		tw_field_bool(w, &last, 7, true)
+	}
+	if st.has_min {
+		tw_field_bool(w, &last, 8, true)
 	}
 	tw_stop(w)
 }

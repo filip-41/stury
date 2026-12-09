@@ -102,14 +102,16 @@ report_format_error :: proc(
 	no_snippet := false,
 	ref_doc: ^tape.Document = nil,
 	ref_root := tape.ROOT,
+	line_offset: i64 = 0,
+	col_offset: i64 = 0,
 ) -> int {
 	switch err in ferr {
 	case tape.Error:
 		if ci_rep != nil {
-			_ = ci_record_tape_error(ci_rep, display, err, src, sp, place_src, place_off, no_snippet = no_snippet)
+			_ = ci_record_tape_error(ci_rep, display, err, src, sp, place_src, place_off, no_snippet = no_snippet, line_offset = line_offset, col_offset = col_offset)
 			return EXIT_RUNTIME
 		}
-		return print_tape_error(stderr_w, display, err, src, sp, false, place_src, place_off, no_snippet = no_snippet)
+		return print_tape_error(stderr_w, display, err, src, sp, false, place_src, place_off, no_snippet = no_snippet, line_offset = line_offset, col_offset = col_offset)
 	case engine.Write_Error:
 		if ioe, is_io := err.(io.Error); is_io {
 			osink.failed, osink.io_err = true, ioe

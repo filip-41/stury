@@ -8,8 +8,7 @@ import "core:compress/lz4"
 import "stury:lib/base/zstd"
 import "stury:lib/core/tape"
 
-// Parquet page decompression (UNCOMPRESSED, SNAPPY, GZIP, LZ4_RAW, ZSTD)
-// and compression (UNCOMPRESSED, GZIP, LZ4_RAW).
+// Parquet page decompression and compression (UNCOMPRESSED, SNAPPY, GZIP, LZ4_RAW, ZSTD).
 
 // Default per-page decompressed cap when `Budget.memory == 0` (256 MiB against malformed length bombs).
 @(private = "file")
@@ -130,6 +129,10 @@ compress_page :: proc(
 	#partial switch codec {
 	case .Uncompressed:
 		return src, nil
+	case .Snappy:
+		clear(out)
+		snappy_compress(out, src) or_return
+		return out[:], nil
 	case .Gzip:
 		clear(out)
 		if cerr := deflate.compress_gzip(out, src, allocator = allocator); cerr != nil {
@@ -145,8 +148,113 @@ compress_page :: proc(
 			return nil, .Out_Of_Memory
 		}
 		return out[:], nil
+	case .Zstd:
+		clear(out)
+		if zerr := zstd.compress_into(out, src, {level = 1}, allocator); zerr != .None {
+			return nil, .Out_Of_Memory
+		}
+		return out[:], nil
 	}
 	return src, nil
+}
+
+// Snappy raw block compressor (hash-table LZ77 in 64 KiB blocks, matching Google Snappy format).
+@(private = "file", require_results)
+snappy_compress :: proc(out: ^[dynamic]u8, src: []u8) -> runtime.Allocator_Error #no_bounds_check {
+	// Write uncompressed length varint.
+	u := u64(len(src))
+	for {
+		b := u8(u & 0x7F)
+		u >>= 7
+		if u != 0 {
+			append(out, b | 0x80) or_return
+		} else {
+			append(out, b) or_return
+			break
+		}
+	}
+	if len(src) == 0 {
+		return nil
+	}
+	emit_lit :: proc(out: ^[dynamic]u8, lit: []u8) -> runtime.Allocator_Error {
+		n := len(lit)
+		if n == 0 { return nil }
+		nm1 := n - 1
+		if nm1 < 60 {
+			append(out, u8(nm1 << 2)) or_return
+		} else if nm1 < 256 {
+			hdr := [2]u8{60 << 2, u8(nm1)}
+			append(out, ..hdr[:]) or_return
+		} else {
+			hdr := [3]u8{61 << 2, u8(nm1 & 0xFF), u8((nm1 >> 8) & 0xFF)}
+			append(out, ..hdr[:]) or_return
+		}
+		append(out, ..lit) or_return
+		return nil
+	}
+	emit_copy :: proc(out: ^[dynamic]u8, off, length: int) -> runtime.Allocator_Error {
+		rem := length
+		for rem > 0 {
+			chunk := min(rem, 64)
+			if chunk >= 4 && chunk <= 11 && off < 2048 {
+				hdr := [2]u8{u8(1 | ((chunk - 4) << 2) | ((off >> 8) << 5)), u8(off & 0xFF)}
+				append(out, ..hdr[:]) or_return
+			} else {
+				hdr := [3]u8{u8(2 | ((chunk - 1) << 2)), u8(off & 0xFF), u8((off >> 8) & 0xFF)}
+				append(out, ..hdr[:]) or_return
+			}
+			rem -= chunk
+		}
+		return nil
+	}
+
+	HASH_BITS :: 12
+	HASH_SIZE :: 1 << HASH_BITS
+	BLOCK_SIZE :: 65536
+	table: [HASH_SIZE]u16 = ---
+
+	for blk_start := 0; blk_start < len(src); blk_start += BLOCK_SIZE {
+		blk := src[blk_start:min(blk_start + BLOCK_SIZE, len(src))]
+		blen := len(blk)
+		if blen < 15 {
+			emit_lit(out, blk) or_return
+			continue
+		}
+		runtime.mem_zero(&table[0], size_of(table))
+		bp := raw_data(blk)
+		ip_limit := blen - 4
+		next_emit := 0
+		ip := 1
+		for ip <= ip_limit {
+			v := u32(intrinsics.unaligned_load((^u32le)(bp[ip:])))
+			h := (v * 0x1e35a7bd) >> (32 - HASH_BITS)
+			cand := int(table[h])
+			table[h] = u16(ip)
+			if cand >= ip || u32(intrinsics.unaligned_load((^u32le)(bp[cand:]))) != v {
+				ip += 1
+				continue
+			}
+			emit_lit(out, blk[next_emit:ip]) or_return
+			off := ip - cand
+			mlen := 4
+			for ip + mlen + 8 <= blen &&
+				u64(intrinsics.unaligned_load((^u64le)(bp[cand + mlen:]))) == u64(intrinsics.unaligned_load((^u64le)(bp[ip + mlen:]))) {
+				mlen += 8
+			}
+			for ip + mlen < blen && bp[cand + mlen] == bp[ip + mlen] {
+				mlen += 1
+			}
+			emit_copy(out, off, mlen) or_return
+			ip += mlen
+			next_emit = ip
+			if ip <= ip_limit {
+				pv := u32(intrinsics.unaligned_load((^u32le)(bp[ip - 1:])))
+				table[(pv * 0x1e35a7bd) >> (32 - HASH_BITS)] = u16(ip - 1)
+			}
+		}
+		emit_lit(out, blk[next_emit:blen]) or_return
+	}
+	return nil
 }
 
 // Snappy raw block decompressor with output cap and bounds checks.

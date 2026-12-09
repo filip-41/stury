@@ -14,8 +14,13 @@ Write_Error :: ops_write.Error
 // Columnar-specific tuning options for Arrow IPC writing.
 Encode_Options :: struct {
 	batch_rows:  int, // rows per RecordBatch (0 = default 65,536)
-	compression: Compression_Codec, // .None or .LZ4_Frame
+	compression: Compression_Codec, // .None, .LZ4_Frame, or .Zstd
 	schema:      ^Schema, // optional explicit schema (nil = infer from document)
+}
+
+// Recommended default encoding for CLI/engine Arrow IPC output: LZ4_FRAME body compression.
+DEFAULT_ENCODE_OPTIONS :: Encode_Options{
+	compression = .LZ4_Frame,
 }
 
 @(private = "file")
@@ -35,7 +40,7 @@ write :: proc(
 	if cerr := ops_write.check_options(u8(spec), u8(max(Spec)), opts, {.Sort_Keys, .Node}); cerr != nil {
 		return nil, {}, cerr
 	}
-	if enc.compression > max(Compression_Codec) || enc.compression == .Zstd {
+	if enc.compression > max(Compression_Codec) {
 		return nil, {}, tape.Bad_Option{"compression"}
 	}
 	out: ops_write.Out
@@ -70,7 +75,7 @@ write_to :: proc(
 	if cerr := ops_write.check_options(u8(spec), u8(max(Spec)), opts, {.Sort_Keys, .Node}); cerr != nil {
 		return {}, cerr
 	}
-	if enc.compression > max(Compression_Codec) || enc.compression == .Zstd {
+	if enc.compression > max(Compression_Codec) {
 		return {}, tape.Bad_Option{"compression"}
 	}
 	out: ops_write.Out

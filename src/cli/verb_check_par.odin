@@ -25,6 +25,7 @@ Check_Chunk_Slot :: struct {
 	err_sb:        strings.Builder,
 	worst:         int,
 	stopped_fatal: bool,
+	had_records:   bool,
 	oom:           bool,
 }
 
@@ -35,6 +36,7 @@ check_slot_reset :: proc(s: ^Check_Chunk_Slot, ci: ^CI_Report) {
 	if ci != nil { ci_report_reset(ci) }
 	s.worst = EXIT_OK
 	s.stopped_fatal = false
+	s.had_records = false
 	s.oom = false
 }
 
@@ -54,6 +56,11 @@ check_lines_parallel :: proc(
 	skip_release := false,
 	ci_rep: ^CI_Report = nil,
 	is_mapped := false,
+	line_offset: i64 = 0,
+	byte_offset: u64 = 0,
+	allow_bom := true,
+	had_records_out: ^bool = nil,
+	stopped_fatal_out: ^bool = nil,
 ) -> (code: int, handled: bool) {
 	if len(src) < CHECK_PARALLEL_MIN_BYTES {
 		return EXIT_OK, false
@@ -121,6 +128,9 @@ check_lines_parallel :: proc(
 		lalloc:       runtime.Allocator,
 		include_file: bool,
 		use_ci:       bool,
+		allow_bom:    bool,
+		line_offset:  i64,
+		byte_offset:  u64,
 		released_val: u64,
 		release_mu:   ^sync.Mutex,
 		restored:     ^bool,
@@ -146,6 +156,9 @@ check_lines_parallel :: proc(
 		lalloc       = balloc,
 		include_file = include_file,
 		use_ci       = ci_rep != nil,
+		allow_bom    = allow_bom,
+		line_offset  = line_offset,
+		byte_offset  = byte_offset,
 		release_mu   = &release_mu,
 		restored     = &restored,
 	}
@@ -174,13 +187,10 @@ check_lines_parallel :: proc(
 		defer tape.destroy_line_index(&chunk_lidx)
 
 		no_snip := len(j.o.redact_paths) > 0
-		it, ok := rec_loop_open(chunk_src, j.sp, .Lines, j.ro, j.o.skip_bad, j.disp, io.Writer{}, j.lalloc)
-		if ok && c.lo > 0 && it.recs != nil && it.recs.pos > 0 {
-			it.recs.pos = 0
-		}
+		it, ok := rec_loop_open(chunk_src, j.sp, .Lines, j.ro, j.o.skip_bad, j.disp, io.Writer{}, j.lalloc, line_offset = j.line_offset, allow_bom = j.allow_bom && c.lo == 0)
 		if !ok {
 			ensure_src_readable(j)
-			if !report_tape_error(slot_ci, err_w, j.disp, it.open_err, chunk_src, j.sp, false, j.src, c.lo, &chunk_lidx, no_snippet = no_snip) { slot.oom = true }
+			if !report_tape_error(slot_ci, err_w, j.disp, it.open_err, chunk_src, j.sp, false, j.src, c.lo, &chunk_lidx, no_snippet = no_snip, line_offset = j.line_offset) { slot.oom = true }
 			slot.worst = max(slot.worst, EXIT_RUNTIME)
 			slot.stopped_fatal = !j.o.skip_bad
 			return
@@ -188,20 +198,21 @@ check_lines_parallel :: proc(
 		defer rec_loop_close(&it)
 
 		for rec, rinfo, err in rec_loop_next(&it) {
+			slot.had_records = true
 			if slot_ci != nil && slot_ci.oom {
 				slot.oom = true
 				return
 			}
 			if err != nil {
 				ensure_src_readable(j)
-				if !report_tape_error(slot_ci, err_w, j.disp, err, chunk_src, j.sp, j.o.skip_bad, j.src, c.lo, &chunk_lidx, no_snippet = no_snip) { slot.oom = true; return }
+				if !report_tape_error(slot_ci, err_w, j.disp, err, chunk_src, j.sp, j.o.skip_bad, j.src, c.lo, &chunk_lidx, no_snippet = no_snip, line_offset = j.line_offset) { slot.oom = true; return }
 				slot.worst = max(slot.worst, EXIT_RUNTIME)
 				continue
 			}
 			if j.sc != nil {
 				// 1-based file byte offset is unique across all chunks and waves (>8 MiB files).
-				rec_id := i64(c.lo + rinfo.lo) + 1
-				rc := check_bytes_schema(j.o, j.sc, j.disp, rec, j.sp, rec_id, nil, &slot_osink, err_w, j.lalloc, j.src, c.lo + rinfo.lo, include_file = j.include_file, ci_rep = slot_ci, lidx = &chunk_lidx)
+				rec_id := i64(j.byte_offset + c.lo + rinfo.lo) + 1
+				rc := check_bytes_schema(j.o, j.sc, j.disp, rec, j.sp, rec_id, nil, &slot_osink, err_w, j.lalloc, j.src, c.lo + rinfo.lo, include_file = j.include_file, ci_rep = slot_ci, lidx = &chunk_lidx, line_offset = j.line_offset)
 				slot.worst = max(slot.worst, rc)
 				if slot_osink.failed || (slot_ci != nil && slot_ci.oom) {
 					slot.oom = true
@@ -210,7 +221,7 @@ check_lines_parallel :: proc(
 			} else if j.o.dups == .Refuse {
 				if doc, berr := engine.build(rec, j.sp, j.ro, j.lalloc); berr != nil {
 					ensure_src_readable(j)
-					if !report_tape_error(slot_ci, err_w, j.disp, berr, rec, j.sp, false, j.src, c.lo + rinfo.lo, &chunk_lidx, no_snippet = no_snip) { slot.oom = true; return }
+					if !report_tape_error(slot_ci, err_w, j.disp, berr, rec, j.sp, false, j.src, c.lo + rinfo.lo, &chunk_lidx, no_snippet = no_snip, line_offset = j.line_offset) { slot.oom = true; return }
 					slot.worst = max(slot.worst, EXIT_RUNTIME)
 				} else {
 					tape.destroy_document(&doc)
@@ -219,7 +230,7 @@ check_lines_parallel :: proc(
 		}
 		if it.tail_err != nil {
 			ensure_src_readable(j)
-			if !report_tape_error(slot_ci, err_w, j.disp, it.tail_err, chunk_src, j.sp, false, j.src, c.lo, &chunk_lidx, no_snippet = no_snip) { slot.oom = true }
+			if !report_tape_error(slot_ci, err_w, j.disp, it.tail_err, chunk_src, j.sp, false, j.src, c.lo, &chunk_lidx, no_snippet = no_snip, line_offset = j.line_offset) { slot.oom = true }
 			slot.worst = max(slot.worst, EXIT_RUNTIME)
 			slot.stopped_fatal = !j.o.skip_bad
 		}
@@ -263,8 +274,12 @@ check_lines_parallel :: proc(
 				}
 				return EXIT_RUNTIME, true
 			}
+			if slot.had_records && had_records_out != nil {
+				had_records_out^ = true
+			}
 			worst = max(worst, slot.worst)
 			if slot.stopped_fatal {
+				if stopped_fatal_out != nil { stopped_fatal_out^ = true }
 				return worst, true
 			}
 		}
@@ -288,6 +303,8 @@ bl_filter_tape_error :: proc(
 	place_off: u64 = 0,
 	alloc: runtime.Allocator = context.allocator,
 	no_snippet := false,
+	line_offset: i64 = 0,
+	col_offset: i64 = 0,
 ) -> int {
 	err_buf: [512]u8
 	note_buf: [1024]u8
@@ -304,7 +321,7 @@ bl_filter_tape_error :: proc(
 	if baseline_filter_take(bf, fp) {
 		return EXIT_OK
 	}
-	_ = report_tape_error(nil, stderr_w, disp, err, src, sp, ignoring = ignoring, place_src = place_src, place_off = place_off, no_snippet = no_snippet)
+	_ = report_tape_error(nil, stderr_w, disp, err, src, sp, ignoring = ignoring, place_src = place_src, place_off = place_off, no_snippet = no_snippet, line_offset = line_offset, col_offset = col_offset)
 	return EXIT_RUNTIME
 }
 

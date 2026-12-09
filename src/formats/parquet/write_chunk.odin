@@ -235,6 +235,9 @@ dict_prepare_slots :: proc(ds: ^Dict_Scratch, nvals: int) -> runtime.Allocator_E
 	return nil
 }
 
+@(private = "file")
+MAX_DICT_BYTES :: 1 << 20 // 1 MiB cap on string dictionary buffer (matches Arrow/DuckDB)
+
 // Attempts to build a dictionary page + indices in `ds` for `vals`.
 // Returns `use_dict = true` iff cardinality is low enough that `RLE_DICTIONARY` beats `PLAIN`.
 @(private = "file", require_results)
@@ -268,7 +271,7 @@ try_build_dictionary :: proc(
 			id := dict_scratch_intern(ds, s) or_return
 			idx_dst[vi] = id
 			cur_dict := len(ds.offs)
-			if cur_dict > MAX_DICT_ENTRIES || (vi >= 64 && u64(cur_dict) * 4 > u64(vi + 1) * 3) {
+			if cur_dict > MAX_DICT_ENTRIES || len(ds.buf) > MAX_DICT_BYTES || (vi >= 4096 && u64(cur_dict) * 4 > u64(vi + 1) * 3) {
 				return 0, false, nil
 			}
 		}
@@ -330,7 +333,7 @@ try_build_dictionary :: proc(
 			id := dict_scratch_intern_fixed(ds, key, width) or_return
 			idx_dst[vi] = id
 			cur_dict := len(ds.buf) / width
-			if cur_dict > MAX_DICT_ENTRIES || (vi >= 64 && u64(cur_dict) * 4 > u64(vi + 1) * 3) {
+			if cur_dict > MAX_DICT_ENTRIES || (vi >= 4096 && u64(cur_dict) * 4 > u64(vi + 1) * 3) {
 				return 0, false, nil
 			}
 		}
@@ -587,7 +590,9 @@ write_leaf_chunk :: proc(
 ) -> (cc: Column_Chunk, err: Write_Error) {
 	clear(page_buf)
 
-	st := Statistics{has_null_count = true, null_count = null_count}
+	// Emit legacy `min`/`max` alongside `min_value`/`max_value` + `column_orders` on non-unsigned columns
+	// (matching DuckDB's writer so `parquet_metadata()` populates `stats_min`/`stats_max` without emitting signed bounds for `UINT_*`).
+	st := Statistics{has_null_count = true, null_count = null_count, legacy_minmax = !is_unsigned_column(se)}
 	defer if err != nil {
 		delete(st.min_value, a)
 		delete(st.max_value, a)

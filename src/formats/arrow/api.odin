@@ -242,8 +242,9 @@ marshal :: proc(
 	opts := Write_Options{},
 	plan: ^Plan = nil,
 	allocator := context.allocator,
+	enc := Encode_Options{},
 ) -> (out: []u8, err: Write_Error) {
-	return marshal_run({}, value, T, spec, opts, plan, allocator)
+	return marshal_run({}, value, T, spec, opts, enc, plan, allocator)
 }
 
 // Marshals an Odin value into Arrow IPC File or Stream and writes to `sink`.
@@ -255,11 +256,12 @@ marshal_to :: proc(
 	opts := Write_Options{},
 	plan: ^Plan = nil,
 	allocator := context.allocator,
+	enc := Encode_Options{},
 ) -> Write_Error {
 	if sink.procedure == nil {
 		return tape.Bad_Option{"sink"}
 	}
-	_, err := marshal_run(sink, value, T, spec, opts, plan, allocator)
+	_, err := marshal_run(sink, value, T, spec, opts, enc, plan, allocator)
 	return err
 }
 
@@ -270,6 +272,7 @@ marshal_run :: proc(
 	T: typeid,
 	spec: Spec,
 	opts: Write_Options,
+	enc: Encode_Options,
 	plan: ^Plan,
 	allocator: runtime.Allocator,
 ) -> (out: []u8, err: Write_Error) {
@@ -296,9 +299,9 @@ marshal_run :: proc(
 		return nil, derr
 	}
 	if sink.procedure != nil {
-		_, aerr := write_to(sink, &doc, spec, opts, {}, allocator)
+		_, aerr := write_to(sink, &doc, spec, opts, enc, allocator)
 		return nil, aerr
 	}
-	bytes, _, aerr := write(&doc, spec, opts, {}, allocator)
+	bytes, _, aerr := write(&doc, spec, opts, enc, allocator)
 	return bytes, aerr
 }

@@ -350,7 +350,7 @@ compress :: proc(src: []u8, opts := Compress_Options{}, allocator := context.all
 
 // Compresses `src` into a Zstandard frame, appending to `dst`.
 // On error, `dst` is truncated back to its initial length.
-@(private, require_results)
+@(require_results)
 compress_into :: proc(dst: ^[dynamic]u8, src: []u8, opts := Compress_Options{}, scratch_allocator := context.allocator) -> (err: Error) {
 	init_len := len(dst^)
 	defer if err != .None {

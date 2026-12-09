@@ -573,7 +573,7 @@ validate_write_schema :: proc(schema: []Schema_Element, a: runtime.Allocator) ->
 		return {}, tape.Bad_Option{"schema"}
 	}
 	for se in schema[1:] {
-		if se.repetition == .None {
+		if se.repetition == .None || (se.has_type && se.has_children) {
 			return {}, tape.Bad_Option{"schema"}
 		}
 	}

@@ -61,7 +61,7 @@ parquet_write_nested_structs_and_heterogeneous_nulls :: proc(t: ^testing.T) {
 	]`
 	expected := `[{"id":1,"user":{"name":"alice","addr":{"city":"Prague","zip":"11000","extra":null}}},{"id":2,"user":{"name":"bob","addr":null}},{"id":3,"user":null},{"id":4,"user":{"name":null,"addr":{"city":"Oslo","zip":null,"extra":true}}}]`
 
-	for codec in ([?]parquet.Compression_Codec{.Uncompressed, .Gzip, .Lz4_Raw}) {
+	for codec in ([?]parquet.Compression_Codec{.Uncompressed, .Snappy, .Gzip, .Lz4_Raw, .Zstd}) {
 		pq := roundtrip_json_via_parquet(t, src, expected, {}, {row_group_rows = 2, codec = codec, use_dictionary = true})
 		defer delete(pq)
 

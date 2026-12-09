@@ -4,6 +4,7 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:compress/lz4"
 import "stury:lib/base/spell"
+import "stury:lib/base/zstd"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
@@ -508,11 +509,26 @@ collect_builder_buffers :: proc(
 			append(bufs_out, Buffer_Desc{offset = off, length = i64(len(raw))}) or_return
 			return nil
 		}
-		// Arrow IPC LZ4_FRAME: 8-byte i64le uncompressed length (or -1 if stored raw) + LZ4 frame.
+		// Arrow IPC compressed buffer: 8-byte i64le uncompressed length (or -1 if stored raw) + compressed payload.
 		clear(comp_buf)
-		cerr := lz4.compress_frame(comp_buf, raw, allocator = a)
+		comp_ok := false
+		#partial switch comp {
+		case .LZ4_Frame:
+			if lerr := lz4.compress_frame(comp_buf, raw, allocator = a); lerr == nil {
+				comp_ok = true
+			} else if _, is_oom := lerr.(runtime.Allocator_Error); is_oom {
+				return .Out_Of_Memory
+			}
+		case .Zstd:
+			zerr := zstd.compress_into(comp_buf, raw, {level = 1}, a)
+			if zerr == .None {
+				comp_ok = true
+			} else if zerr == .Out_Of_Memory {
+				return .Out_Of_Memory
+			}
+		}
 		hdr: [8]u8 = ---
-		if cerr != nil || len(comp_buf^) >= len(raw) {
+		if !comp_ok || len(comp_buf^) >= len(raw) {
 			// Store uncompressed with -1 header when compression does not shrink.
 			intrinsics.unaligned_store((^i64le)(&hdr[0]), i64le(-1))
 			append(body, ..hdr[:]) or_return

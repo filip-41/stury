@@ -204,7 +204,7 @@ normalize_json_write_opts :: #force_inline proc "contextless" (opts: ops_write.O
 }
 
 @(require_results)
-write :: proc(doc: ^tape.Document, to: Spec, opts := ops_write.Options{}, allocator := context.allocator) -> (text: []u8, dropped: tape.Facts, err: ops_write.Error) {
+write :: proc(doc: ^tape.Document, to: Spec, opts := ops_write.Options{}, allocator := context.allocator, runner: ^tape.Runner = nil) -> (text: []u8, dropped: tape.Facts, err: ops_write.Error) {
 	switch target in to {
 	case json.Spec:    return json.write(doc, target, normalize_json_write_opts(opts), allocator)
 	case toml.Spec:    return toml.write(doc, target, opts, allocator)
@@ -214,8 +214,11 @@ write :: proc(doc: ^tape.Document, to: Spec, opts := ops_write.Options{}, alloca
 	case yaml.Spec:    return yaml.write(doc, target, opts, allocator)
 	case html.Spec:    return html.write(doc, target, opts, allocator)
 	case msgpack.Spec: return msgpack.write(doc, target, opts, allocator)
-	case arrow.Spec:   return arrow.write(doc, target, opts, {}, allocator)
-	case parquet.Spec: return parquet.write(doc, target, opts, {}, allocator)
+	case arrow.Spec:   return arrow.write(doc, target, opts, arrow.DEFAULT_ENCODE_OPTIONS, allocator)
+	case parquet.Spec:
+		enc := parquet.DEFAULT_ENCODE_OPTIONS
+		enc.runner = runner
+		return parquet.write(doc, target, opts, enc, allocator)
 	case sheet.Spec:   return sheet.write(doc, target, opts, allocator)
 	case nil:
 	}
@@ -223,7 +226,7 @@ write :: proc(doc: ^tape.Document, to: Spec, opts := ops_write.Options{}, alloca
 }
 
 @(require_results)
-write_to :: proc(sink: io.Writer, doc: ^tape.Document, to: Spec, opts := ops_write.Options{}, allocator := context.allocator) -> (dropped: tape.Facts, err: ops_write.Error) {
+write_to :: proc(sink: io.Writer, doc: ^tape.Document, to: Spec, opts := ops_write.Options{}, allocator := context.allocator, runner: ^tape.Runner = nil) -> (dropped: tape.Facts, err: ops_write.Error) {
 	switch target in to {
 	case json.Spec:    return json.write_to(sink, doc, target, normalize_json_write_opts(opts), allocator)
 	case toml.Spec:    return toml.write_to(sink, doc, target, opts, allocator)
@@ -233,8 +236,11 @@ write_to :: proc(sink: io.Writer, doc: ^tape.Document, to: Spec, opts := ops_wri
 	case yaml.Spec:    return yaml.write_to(sink, doc, target, opts, allocator)
 	case html.Spec:    return html.write_to(sink, doc, target, opts, allocator)
 	case msgpack.Spec: return msgpack.write_to(sink, doc, target, opts, allocator)
-	case arrow.Spec:   return arrow.write_to(sink, doc, target, opts, {}, allocator)
-	case parquet.Spec: return parquet.write_to(sink, doc, target, opts, {}, allocator)
+	case arrow.Spec:   return arrow.write_to(sink, doc, target, opts, arrow.DEFAULT_ENCODE_OPTIONS, allocator)
+	case parquet.Spec:
+		enc := parquet.DEFAULT_ENCODE_OPTIONS
+		enc.runner = runner
+		return parquet.write_to(sink, doc, target, opts, enc, allocator)
 	case sheet.Spec:   return sheet.write_to(sink, doc, target, opts, allocator)
 	case nil:
 	}
@@ -296,8 +302,8 @@ marshal :: proc(
 	case yaml.Spec:    return yaml.marshal(value, s, opts, plan, allocator)
 	case html.Spec:    return html.marshal(value, s, opts, plan, allocator)
 	case msgpack.Spec: return msgpack.marshal(value, s, opts, plan, allocator)
-	case arrow.Spec:   return arrow.marshal(value, s, opts, plan, allocator)
-	case parquet.Spec: return parquet.marshal(value, s, opts, {}, plan, allocator)
+	case arrow.Spec:   return arrow.marshal(value, s, opts, plan, allocator, arrow.DEFAULT_ENCODE_OPTIONS)
+	case parquet.Spec: return parquet.marshal(value, s, opts, parquet.DEFAULT_ENCODE_OPTIONS, plan, allocator)
 	case sheet.Spec:   return sheet.marshal(value, s, opts, plan, allocator)
 	case nil:
 	}
@@ -322,8 +328,8 @@ marshal_to :: proc(
 	case yaml.Spec:    return yaml.marshal_to(sink, value, s, opts, plan, allocator)
 	case html.Spec:    return html.marshal_to(sink, value, s, opts, plan, allocator)
 	case msgpack.Spec: return msgpack.marshal_to(sink, value, s, opts, plan, allocator)
-	case arrow.Spec:   return arrow.marshal_to(sink, value, s, opts, plan, allocator)
-	case parquet.Spec: return parquet.marshal_to(sink, value, s, opts, {}, plan, allocator)
+	case arrow.Spec:   return arrow.marshal_to(sink, value, s, opts, plan, allocator, arrow.DEFAULT_ENCODE_OPTIONS)
+	case parquet.Spec: return parquet.marshal_to(sink, value, s, opts, parquet.DEFAULT_ENCODE_OPTIONS, plan, allocator)
 	case sheet.Spec:   return sheet.marshal_to(sink, value, s, opts, plan, allocator)
 	case nil:
 	}
@@ -337,7 +343,7 @@ format :: proc(src: []u8, from, to: Spec, read := tape.Options{}, opts := ops_wr
 	doc, rerr := build(src, from, read, allocator)
 	if rerr != nil { return nil, {}, rerr }
 	defer tape.destroy(&doc)
-	wtext, wdropped, werr := write(&doc, to, opts, allocator)
+	wtext, wdropped, werr := write(&doc, to, opts, allocator, read.runner)
 	if werr != nil { return nil, {}, werr }
 	return wtext, wdropped, nil
 }
@@ -349,7 +355,7 @@ format_to :: proc(sink: io.Writer, src: []u8, from, to: Spec, read := tape.Optio
 	doc, rerr := build(src, from, read, allocator)
 	if rerr != nil { return {}, rerr }
 	defer tape.destroy(&doc)
-	wdropped, werr := write_to(sink, &doc, to, opts, allocator)
+	wdropped, werr := write_to(sink, &doc, to, opts, allocator, read.runner)
 	if werr != nil { return {}, werr }
 	return wdropped, nil
 }

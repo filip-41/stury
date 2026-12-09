@@ -900,3 +900,187 @@ cli_perf_slurp_compact_ndjson :: proc(t: ^testing.T) {
 		testing.expect_value(t, rbbad.code, 5)
 	}
 }
+
+@(test)
+cli_check_and_fmt_piped_stdin_streaming :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	dir := make_tmp_dir(t)
+	defer drop_tmp_dir(dir)
+
+	sch := write_tmp_file(t, dir, "s.json", transmute([]u8)string(`{"type":"object","required":["a"],"properties":{"a":{"type":"integer"}}}`))
+	defer delete(sch)
+
+	// Build > 4.2 MiB NDJSON with a single bad line past the 4 MiB streaming batch boundary.
+	good_line := "{\"a\":1,\"pad\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}\n"
+	n_pre := (4 * 1024 * 1024 + 256 * 1024) / len(good_line)
+	expected_line := fmt.aprintf(":%d:", n_pre + 1)
+	defer delete(expected_line)
+
+	sb := strings.builder_make(0, (n_pre + 4) * len(good_line), context.allocator)
+	defer strings.builder_destroy(&sb)
+	for _ in 0 ..< n_pre {
+		strings.write_string(&sb, good_line)
+	}
+	pre_len := strings.builder_len(sb)
+
+	// 1. Valid multi-batch NDJSON streams through `check` and `fmt` (both `--from ndjson` and plain pipe).
+	{
+		valid_bytes := transmute([]u8)strings.to_string(sb)
+		r1 := invoke_pipe_stdin_async(t, {"check", "--from", "ndjson"}, valid_bytes)
+		defer run_out_destroy(&r1)
+		testing.expect_value(t, r1.code, 0)
+
+		r2 := invoke_pipe_stdin_async(t, {"check"}, valid_bytes)
+		defer run_out_destroy(&r2)
+		testing.expect_value(t, r2.code, 0)
+
+		rf := invoke_pipe_stdin_async(t, {"fmt", "--from", "ndjson"}, valid_bytes[:1024 * len(good_line)])
+		defer run_out_destroy(&rf)
+		testing.expect_value(t, rf.code, 0)
+		testing.expect_value(t, len(rf.stdout), 1024 * len(good_line))
+	}
+
+	// 2. Parse error past 4 MiB reports the exact cumulative 1-based line number in both `check` and `fmt`.
+	{
+		strings.write_string(&sb, "{\"a\": bad}\n")
+		strings.write_string(&sb, good_line)
+		bad_parse := transmute([]u8)strings.to_string(sb)
+
+		for args in ([][]string{
+			{"check", "--from", "ndjson"},
+			{"check"},
+			{"fmt", "--from", "ndjson"},
+			{"fmt"},
+		}) {
+			r := invoke_pipe_stdin_async(t, args, bad_parse)
+			defer run_out_destroy(&r)
+			testing.expect_value(t, r.code, 5)
+			testing.expectf(t, strings.contains(r.stderr, expected_line), "args=%v expected %s in %s", args, expected_line, r.stderr)
+		}
+
+		// `--skip-bad` continues past the bad line in streaming mode.
+		rskip := invoke_pipe_stdin_async(t, {"check", "--from", "ndjson", "--skip-bad"}, bad_parse)
+		defer run_out_destroy(&rskip)
+		testing.expect_value(t, rskip.code, 5)
+		testing.expect(t, strings.contains(rskip.stderr, expected_line), rskip.stderr)
+		testing.expect(t, strings.contains(rskip.stderr, "1 bad record skipped"), rskip.stderr)
+	}
+
+	// 3. Schema failure & `--dups=refuse` past 4 MiB report exact cumulative line numbers.
+	{
+		resize(&sb.buf, pre_len)
+		strings.write_string(&sb, "{\"a\":\"oops\"}\n")
+		bad_sch := transmute([]u8)strings.to_string(sb)
+		for args in ([][]string{
+			{"check", "--from", "ndjson", "--schema", sch},
+			{"check", "--schema", sch},
+			{"fmt", "--from", "ndjson", "--schema", sch},
+		}) {
+			r := invoke_pipe_stdin_async(t, args, bad_sch)
+			defer run_out_destroy(&r)
+			testing.expect_value(t, r.code, 1)
+			testing.expectf(t, strings.contains(r.stderr, expected_line), "args=%v expected %s in %s", args, expected_line, r.stderr)
+		}
+
+		resize(&sb.buf, pre_len)
+		strings.write_string(&sb, "{\"a\":1,\"a\":2}\n")
+		bad_dup := transmute([]u8)strings.to_string(sb)
+		rdup := invoke_pipe_stdin_async(t, {"check", "--from", "ndjson", "--dups=refuse"}, bad_dup)
+		defer run_out_destroy(&rdup)
+		testing.expect_value(t, rdup.code, 5)
+		testing.expect(t, strings.contains(rdup.stderr, expected_line), rdup.stderr)
+	}
+
+	// 4. Leading BOM, mid-stream BOM, empty stdin, `--seq`, multi-line pretty JSON, `--to yaml`/`toml`, and `--max-memory`.
+	{
+		bom_ok := transmute([]u8)string("\xEF\xBB\xBF{\"a\":1}\n{\"a\":2}\n")
+		rc_bom := invoke_pipe_stdin_async(t, {"check", "--from", "ndjson"}, bom_ok)
+		defer run_out_destroy(&rc_bom)
+		testing.expect_value(t, rc_bom.code, 0)
+
+		rf_bom := invoke_pipe_stdin_async(t, {"fmt", "--from", "ndjson"}, bom_ok)
+		defer run_out_destroy(&rf_bom)
+		testing.expect_value(t, rf_bom.code, 0)
+		testing.expect_value(t, rf_bom.stdout, "{\"a\":1}\n{\"a\":2}\n")
+
+		bom_mid := transmute([]u8)string("{\"a\":1}\n\xEF\xBB\xBF{\"a\":2}\n")
+		rc_mid := invoke_pipe_stdin_async(t, {"check", "--from", "ndjson"}, bom_mid)
+		defer run_out_destroy(&rc_mid)
+		testing.expect_value(t, rc_mid.code, 5)
+
+		rc_emp := invoke_pipe_stdin_async(t, {"check"}, nil)
+		defer run_out_destroy(&rc_emp)
+		testing.expect_value(t, rc_emp.code, 5)
+
+		rf_emp := invoke_pipe_stdin_async(t, {"fmt"}, nil)
+		defer run_out_destroy(&rf_emp)
+		testing.expect_value(t, rf_emp.code, 5)
+
+		rf_emp_nd := invoke_pipe_stdin_async(t, {"fmt", "--from", "ndjson"}, nil)
+		defer run_out_destroy(&rf_emp_nd)
+		testing.expect_value(t, rf_emp_nd.code, 0)
+
+		seq_in := transmute([]u8)string("\x1e{\"a\": 1}\n\x1e{\"a\": 2}\n")
+		rc_seq := invoke_pipe_stdin_async(t, {"check", "--seq"}, seq_in)
+		defer run_out_destroy(&rc_seq)
+		testing.expect_value(t, rc_seq.code, 0)
+
+		rf_seq := invoke_pipe_stdin_async(t, {"fmt", "--seq"}, seq_in)
+		defer run_out_destroy(&rf_seq)
+		testing.expect_value(t, rf_seq.code, 0)
+		testing.expect_value(t, rf_seq.stdout, "\x1e{\n  \"a\": 1\n}\n\x1e{\n  \"a\": 2\n}\n")
+
+		pretty_in := transmute([]u8)string("{\n  \"a\": 1\n}\n{\n  \"a\": 2\n}\n")
+		rf_pretty := invoke_pipe_stdin_async(t, {"fmt", "-c"}, pretty_in)
+		defer run_out_destroy(&rf_pretty)
+		testing.expect_value(t, rf_pretty.code, 0)
+		testing.expect_value(t, rf_pretty.stdout, "{\"a\":1}\n{\"a\":2}\n")
+
+		rf_yaml := invoke_pipe_stdin_async(t, {"fmt", "--from", "ndjson", "--to", "yaml"}, transmute([]u8)string("{\"a\":1}\n{\"b\":2}\n"))
+		defer run_out_destroy(&rf_yaml)
+		testing.expect_value(t, rf_yaml.code, 0)
+		testing.expect_value(t, rf_yaml.stdout, "a: 1\n---\nb: 2\n")
+
+		rf_toml := invoke_pipe_stdin_async(t, {"fmt", "--from", "ndjson", "--to", "toml"}, transmute([]u8)string("{\"a\":1}\n{\"b\":2}\n"))
+		defer run_out_destroy(&rf_toml)
+		testing.expect_value(t, rf_toml.code, 5)
+
+		// `--seq --to yaml` emits YAML `---` without raw `0x1e` prefix.
+		rf_seq_yaml := invoke_pipe_stdin_async(t, {"fmt", "--seq", "--to", "yaml"}, seq_in)
+		defer run_out_destroy(&rf_seq_yaml)
+		testing.expect_value(t, rf_seq_yaml.code, 0)
+		testing.expect_value(t, rf_seq_yaml.stdout, "a: 1\n---\na: 2\n")
+
+		// Scalar followed by `,` (`1,2`) must NOT emit `1\n` before failing on piped `fmt`.
+		rf_comma := invoke_pipe_stdin_async(t, {"fmt"}, transmute([]u8)string("1,2\n"))
+		defer run_out_destroy(&rf_comma)
+		testing.expect_value(t, rf_comma.code, 5)
+		testing.expect_value(t, rf_comma.stdout, "")
+
+		// Multi-record NDJSON larger than `--max-memory` succeeds when each record fits, while a single >limit line fails.
+		multi_small := strings.builder_make(0, 4096, context.allocator)
+		defer strings.builder_destroy(&multi_small)
+		for _ in 0 ..< 80 { strings.write_string(&multi_small, "{\"k\":1234567890}\n") }
+		multi_bytes := transmute([]u8)strings.to_string(multi_small)
+		rc_mem_ok := invoke_pipe_stdin_async(t, {"check", "--from", "ndjson", "--max-memory", "512"}, multi_bytes)
+		defer run_out_destroy(&rc_mem_ok)
+		testing.expectf(t, rc_mem_ok.code == 0, "multi-record --max-memory failed: %s", rc_mem_ok.stderr)
+
+		rf_mem_ok := invoke_pipe_stdin_async(t, {"fmt", "--from", "ndjson", "--max-memory", "512"}, multi_bytes)
+		defer run_out_destroy(&rf_mem_ok)
+		testing.expectf(t, rf_mem_ok.code == 0, "fmt multi-record --max-memory failed: %s", rf_mem_ok.stderr)
+		testing.expect_value(t, len(rf_mem_ok.stdout), len(multi_bytes))
+
+		oversized := make([]u8, 4096)
+		defer delete(oversized)
+		oversized[0] = '"'
+		for i in 1 ..< len(oversized) - 2 { oversized[i] = 'a' }
+		oversized[len(oversized) - 2] = '"'
+		oversized[len(oversized) - 1] = '\n'
+		rc_mem := invoke_pipe_stdin_async(t, {"check", "--from", "ndjson", "--max-memory", "1024"}, oversized)
+		defer run_out_destroy(&rc_mem)
+		testing.expect_value(t, rc_mem.code, 5)
+		testing.expect(t, strings.contains(rc_mem.stderr, "memory limit"), rc_mem.stderr)
+	}
+}

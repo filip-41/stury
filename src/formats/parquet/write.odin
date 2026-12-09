@@ -8,20 +8,32 @@ import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
 // Apache Parquet writer from any flat or nested `tape.Document` (Struct / 3-level List / Map).
-// Supports UNCOMPRESSED, GZIP, and LZ4_RAW compression, configurable row groups, RLE_DICTIONARY
-// (strings, binary, ints, floats), DELTA_BINARY_PACKED (ints), parallel multi-RowGroup encoding,
-// explicit schemas, and per-row-group `Statistics`.
+// Supports UNCOMPRESSED, SNAPPY, GZIP, LZ4_RAW, and ZSTD compression, configurable row groups,
+// RLE_DICTIONARY (strings, binary, ints, floats), DELTA_BINARY_PACKED (ints), parallel multi-RowGroup
+// encoding, explicit schemas, `column_orders`, and per-row-group `Statistics`.
 
 Write_Options :: ops_write.Options
 Write_Error :: ops_write.Error
 
 Encode_Options :: struct {
 	row_group_rows: int,               // rows per RowGroup (0 = default 65,536)
-	codec:          Compression_Codec, // .Uncompressed, .Gzip, or .Lz4_Raw
+	codec:          Compression_Codec, // .Uncompressed, .Snappy, .Gzip, .Lz4_Raw, or .Zstd
 	use_dictionary: bool,              // enable RLE_DICTIONARY for string/binary/int/float leaves when cardinality wins
 	use_delta:      bool,              // enable DELTA_BINARY_PACKED for INT32/INT64 leaves when beneficial
 	schema:         []Schema_Element,  // optional explicit Parquet schema (nil = infer from document; dictates column order over `opts.sort_keys`)
 	runner:         ^tape.Runner,      // optional thread pool for parallel multi-RowGroup encoding
+}
+
+// Recommended default encoding for CLI/engine Parquet output: Zstandard compression with dictionary + delta encoding.
+DEFAULT_ENCODE_OPTIONS :: Encode_Options{
+	codec          = .Zstd,
+	use_dictionary = true,
+	use_delta      = true,
+}
+
+@(private = "file")
+valid_write_codec :: proc "contextless" (c: Compression_Codec) -> bool {
+	return c == .Uncompressed || c == .Snappy || c == .Gzip || c == .Lz4_Raw || c == .Zstd
 }
 
 @(private)
@@ -38,7 +50,7 @@ write :: proc(
 	if cerr := ops_write.check_options(u8(spec), u8(max(Spec)), opts, {.Sort_Keys, .Node}); cerr != nil {
 		return nil, {}, cerr
 	}
-	if enc.codec != .Uncompressed && enc.codec != .Gzip && enc.codec != .Lz4_Raw {
+	if !valid_write_codec(enc.codec) {
 		return nil, {}, tape.Bad_Option{"codec"}
 	}
 	if enc.row_group_rows < 0 {
@@ -71,7 +83,7 @@ write_to :: proc(
 	if cerr := ops_write.check_options(u8(spec), u8(max(Spec)), opts, {.Sort_Keys, .Node}); cerr != nil {
 		return {}, cerr
 	}
-	if enc.codec != .Uncompressed && enc.codec != .Gzip && enc.codec != .Lz4_Raw {
+	if !valid_write_codec(enc.codec) {
 		return {}, tape.Bad_Option{"codec"}
 	}
 	if enc.row_group_rows < 0 {

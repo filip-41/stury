@@ -28,16 +28,18 @@ check_bytes_schema :: proc(
 	ci_rep: ^CI_Report = nil,
 	lidx: ^tape.Line_Index = nil,
 	bl_filter: ^Baseline_Filter = nil,
+	line_offset: i64 = 0,
+	col_offset: i64 = 0,
 ) -> int {
 	cap_ci_errs := o.max_errors if (ci_rep != nil && o.baseline_file == "" && o.update_baseline_file == "") else 0
 	no_snip := len(o.redact_paths) > 0
-	fail_walk :: proc(err: tape.Error, display: string, src: []u8, sp: engine.Spec, rec_no: i64, qw: ^Quarantine_Writer, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator, place_src: []u8, place_off: u64, ignoring: bool, ci_rep: ^CI_Report, lidx: ^tape.Line_Index, bl_filter: ^Baseline_Filter, cap_ci_errs: int, errs_shown: ^int, no_snippet: bool) -> int {
+	fail_walk :: proc(err: tape.Error, display: string, src: []u8, sp: engine.Spec, rec_no: i64, qw: ^Quarantine_Writer, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator, place_src: []u8, place_off: u64, ignoring: bool, ci_rep: ^CI_Report, lidx: ^tape.Line_Index, bl_filter: ^Baseline_Filter, cap_ci_errs: int, errs_shown: ^int, no_snippet: bool, line_offset: i64, col_offset: i64) -> int {
 		if osink != nil { _ = out_stream_flush(osink) }
 		if bl_filter != nil {
-			return bl_filter_tape_error(bl_filter, stderr_w, display, err, src, sp, ignoring, place_src, place_off, alloc, no_snippet = no_snippet)
+			return bl_filter_tape_error(bl_filter, stderr_w, display, err, src, sp, ignoring, place_src, place_off, alloc, no_snippet = no_snippet, line_offset = line_offset, col_offset = col_offset)
 		}
-		_ = report_tape_error(ci_rep, stderr_w, display, err, src, sp, ignoring, place_src, place_off, lidx, cap_ci_errs, errs_shown, no_snippet = no_snippet)
-		if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, display, err, src, sp, alloc, place_src, place_off) }
+		_ = report_tape_error(ci_rep, stderr_w, display, err, src, sp, ignoring, place_src, place_off, lidx, cap_ci_errs, errs_shown, no_snippet = no_snippet, line_offset = line_offset, col_offset = col_offset)
+		if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, display, err, src, sp, alloc, place_src, place_off, line_offset = line_offset, col_offset = col_offset) }
 		return EXIT_RUNTIME
 	}
 
@@ -53,11 +55,11 @@ check_bytes_schema :: proc(
 	res: engine.Check_Result
 	if use_doc {
 		doc, berr := engine.build(src, sp, read_opts_of(o, sp, nil), alloc)
-		if berr != nil { return fail_walk(berr, display, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, o.skip_bad, ci_rep, lidx, bl_filter, cap_ci_errs, errs_shown, no_snip) }
+		if berr != nil { return fail_walk(berr, display, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, o.skip_bad, ci_rep, lidx, bl_filter, cap_ci_errs, errs_shown, no_snip, line_offset, col_offset) }
 		defer tape.destroy_document(&doc)
 		if is_xml && o.xml_arrays == .Schema {
 			if nerr := engine.apply_xml_arrays(&doc, .Schema, sc.description, alloc); nerr != nil {
-				return fail_walk(nerr, display, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, o.skip_bad, ci_rep, lidx, bl_filter, cap_ci_errs, errs_shown, no_snip)
+				return fail_walk(nerr, display, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, o.skip_bad, ci_rep, lidx, bl_filter, cap_ci_errs, errs_shown, no_snip, line_offset, col_offset)
 			}
 		}
 		check_dups := tape.Duplicates.All if (is_xml && o.xml_arrays != .Auto && (o.dups == .Default || o.dups == .Group)) else o.dups
@@ -72,7 +74,7 @@ check_bytes_schema :: proc(
 	defer engine.check_result_destroy(&res)
 
 	if res.err.walk_err != nil {
-		return fail_walk(res.err.walk_err, display, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, o.skip_bad, ci_rep, lidx, bl_filter, cap_ci_errs, errs_shown, no_snip)
+		return fail_walk(res.err.walk_err, display, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, o.skip_bad, ci_rep, lidx, bl_filter, cap_ci_errs, errs_shown, no_snip, line_offset, col_offset)
 	}
 	if res.err.kind != .None {
 		err_val: tape.Error
@@ -92,7 +94,7 @@ check_bytes_schema :: proc(
 			err_val = tape.Bad_Option{res.err.keyword}
 		}
 		if err_val != nil {
-			return fail_walk(err_val, display, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, o.skip_bad, ci_rep, lidx, bl_filter, cap_ci_errs, errs_shown, no_snip)
+			return fail_walk(err_val, display, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, o.skip_bad, ci_rep, lidx, bl_filter, cap_ci_errs, errs_shown, no_snip, line_offset, col_offset)
 		}
 	}
 	if res.valid {
@@ -102,7 +104,7 @@ check_bytes_schema :: proc(
 
 	if qw != nil && qw.active {
 		if osink != nil { _ = out_stream_flush(osink) }
-		_ = quarantine_write_invalid(qw, rec_no, display, sink.entries[:], src, sp, read_opts_of(o, sp, nil), alloc, place_src, place_off, o.redact_paths[:])
+		_ = quarantine_write_invalid(qw, rec_no, display, sink.entries[:], src, sp, read_opts_of(o, sp, nil), alloc, place_src, place_off, o.redact_paths[:], line_offset = line_offset, col_offset = col_offset)
 	}
 
 	cap_check_errors :: proc(list: []engine.Check_Error, max_errors: int, shown: ^int) -> ([]engine.Check_Error, bool) {
@@ -187,7 +189,7 @@ check_bytes_schema :: proc(
 			rs = redact_spans_collect(src, sp, read_opts_of(o, sp, nil), o.redact_paths[:], alloc)
 		}
 		defer redact_spans_destroy(&rs)
-		if !ci_record_schema_errors(ci_rep, display, entries, psrc, place_off, e.binary, o.redact_paths[:], alloc, lidx, rec_no, &rs) {
+		if !ci_record_schema_errors(ci_rep, display, entries, psrc, place_off, e.binary, o.redact_paths[:], alloc, lidx, rec_no, &rs, line_offset = line_offset, col_offset = col_offset) {
 			ci_rep.oom = true
 			return EXIT_RUNTIME
 		}
@@ -212,6 +214,8 @@ check_bytes_schema :: proc(
 			for ce, idx in entries {
 				off := min(place_off + ce.at, u64(len(psrc)))
 				pl := tape.offset_place(psrc, use_lidx, off, 0, 1, alloc)
+				disp_line := pl.line + u64(line_offset)
+				disp_col := pl.col + (u64(col_offset) if pl.line == 1 else 0)
 				loc := ce.instance_location if ce.instance_location != "" else "/"
 				redacted := len(o.redact_paths) > 0 && pointer_matches_redact(loc, o.redact_paths[:])
 				msg: string
@@ -228,12 +232,12 @@ check_bytes_schema :: proc(
 				}
 				if !e.binary && !redacted && !snippet_overlaps_redacted(&rs, psrc, place_off, off) && len(psrc) > 0 {
 					if snip, has_snip := tape.error_snippet(snip_buf[:], psrc, off); has_snip {
-						fmt.wprintf(stderr_w, "%s:%d:%d: %s at %s\n%s", display, pl.line, pl.col, msg, loc, snip)
+						fmt.wprintf(stderr_w, "%s:%d:%d: %s at %s\n%s", display, disp_line, disp_col, msg, loc, snip)
 						delete(msg, alloc)
 						continue
 					}
 				}
-				fmt.wprintf(stderr_w, "%s:%d:%d: %s at %s\n", display, pl.line, pl.col, msg, loc)
+				fmt.wprintf(stderr_w, "%s:%d:%d: %s at %s\n", display, disp_line, disp_col, msg, loc)
 				delete(msg, alloc)
 			}
 		}
@@ -250,7 +254,7 @@ check_bytes_schema :: proc(
 		local_ci: CI_Report
 		ci_report_init(&local_ci, alloc)
 		defer ci_report_destroy(&local_ci)
-		if !ci_record_schema_errors(&local_ci, display, entries, psrc, place_off, e.binary, o.redact_paths[:], alloc, lidx, rec_no) ||
+		if !ci_record_schema_errors(&local_ci, display, entries, psrc, place_off, e.binary, o.redact_paths[:], alloc, lidx, rec_no, line_offset = line_offset, col_offset = col_offset) ||
 		   !emit_problem_object(osink, display, local_ci.findings[:], truncated, false, alloc) {
 			if osink.failed { return EXIT_USAGE }
 			fmt.wprintln(stderr_w, "stury: error: out of memory")

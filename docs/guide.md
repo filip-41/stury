@@ -91,10 +91,10 @@ main :: proc() {
 | `stury:formats/html` | WHATWG HTML5 document and fragment parser/serializer with CSS selectors |
 | `stury:formats/cbor` | CBOR (RFC 8949) with preferred, deterministic, and length-first specs |
 | `stury:formats/msgpack` | MessagePack and compact shortest-encoding MessagePack |
-| `stury:formats/arrow` | Apache Arrow IPC File (`.File`) and Stream (`.Stream`) with LZ4/Zstd decompression, column pruning, parallel batches, and `rules.Description` schema mapping |
-| `stury:formats/parquet` | Apache Parquet with Uncompressed/Snappy/Gzip/LZ4_RAW/Zstd decompression, v1/v2/dictionary/delta pages, nested Dremel assembly, row-group statistics pushdown, parallel row-group scans, and `rules.Description` schema mapping |
+| `stury:formats/arrow` | Apache Arrow IPC File (`.File`) and Stream (`.Stream`) with LZ4/Zstd compression and decompression, column pruning, parallel batches, and `rules.Description` schema mapping |
+| `stury:formats/parquet` | Apache Parquet with Uncompressed/Snappy/Gzip/LZ4_RAW/Zstd compression and decompression, v1/v2/dictionary/delta pages, nested Dremel assembly, row-group statistics pushdown, parallel row-group scans, and `rules.Description` schema mapping |
 | `stury:formats/sheet` | Freestanding Excel (`.xlsx`) and OpenDocument Spreadsheet (`.ods`) workbooks with ZIP/DEFLATE validation, shared/inline strings, sparse columns, multi-sheet selection, and rewrite-only tabular writing |
-| `stury:lib/base/zstd` | Freestanding pure-Odin RFC 8878 Zstandard decoder with strict decompression-bomb bounds |
+| `stury:lib/base/zstd` | Freestanding pure-Odin RFC 8878 Zstandard codec with strict decompression-bomb bounds |
 | `stury:lang/jq` | jq 1.8.2 compiler, demand analyzer, VM, relational join helpers, and `~<lang>(...)` embedding |
 | `stury:lang/jsonpath` | RFC 9535 JSONPath compiler, demand analyzer, and evaluator |
 | `stury:lang/sql` | Stateless read-only SQL compiler (`SELECT`/`JOIN`/`UNNEST`/`LATERAL`/`GROUP BY`/`ORDER BY`), demand analyzer, frozen shared hash joins, and `~<lang>(...)` embedding |

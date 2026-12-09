@@ -661,6 +661,8 @@ quarantine_write_invalid :: proc(
 	place_src: []u8 = nil,
 	place_off: u64 = 0,
 	redact_paths: []string = nil,
+	line_offset: i64 = 0,
+	col_offset: i64 = 0,
 ) -> bool {
 	if qw == nil || !qw.active || qw.write_failed { return false }
 	psrc := place_src if len(place_src) > 0 else src
@@ -669,9 +671,9 @@ quarantine_write_invalid :: proc(
 	at_str: string
 	if len(entries) > 0 {
 		pl := tape.offset_place(psrc, &lidx, min(place_off + entries[0].at, u64(len(psrc))), 0, 1, alloc)
-		at_str = fmt.aprintf("%s:%d:%d", display, pl.line, pl.col, allocator = alloc)
+		at_str = fmt.aprintf("%s:%d:%d", display, pl.line + u64(line_offset), pl.col + (u64(col_offset) if pl.line == 1 else 0), allocator = alloc)
 	} else {
-		at_str = fmt.aprintf("%s:1:1", display, allocator = alloc)
+		at_str = fmt.aprintf("%s:%d:%d", display, 1 + line_offset, 1 + col_offset, allocator = alloc)
 	}
 	defer delete(at_str, alloc)
 
