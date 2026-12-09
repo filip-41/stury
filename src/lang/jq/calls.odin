@@ -40,9 +40,19 @@ eval_call :: proc(m: ^Machine, r: ^Regs) {
 		return
 	case .Def:
 		fn := n.callee
-		if fn.prelude && !r.track && (len(n.args) == 2 || len(n.args) == 3) && (fn.name == "gsub" || fn.name == "sub") {
-			if eval_sub_fast(m, r, fn, n) {
-				return
+		if fn.prelude && !r.track {
+			if (len(n.args) == 2 || len(n.args) == 3) && (fn.name == "gsub" || fn.name == "sub") {
+				if eval_sub_fast(m, r, fn, n) {
+					return
+				}
+			} else if len(n.args) == 1 && fn.name == "walk" {
+				if eval_walk_fast(m, r, n) {
+					return
+				}
+			} else if len(n.args) <= 1 && fn.name == "paths" {
+				if eval_paths_fast(m, r, n) {
+					return
+				}
 			}
 		}
 		base := env_up(r.env, n.ref.hops)

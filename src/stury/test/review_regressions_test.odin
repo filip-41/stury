@@ -348,6 +348,24 @@ regression_review_spine_collect_and_parallel_sql_pred_tsan :: proc(t: ^testing.T
 			}
 		}
 		testing.expect_value(t, len(col.items), want)
+
+		// 3. Parallel jq `select(.a + .b == 11)` uses chunk-scoped `pred_eval_worker` across parallel workers.
+		jp, jerrs := stury.jq_compile(`select(.a + .b == 11)`)
+		testing.expect_value(t, len(jerrs), 0)
+		defer stury.jq_destroy(jp)
+
+		jcol: Collect_Out
+		defer {
+			for s in jcol.items { delete(s) }
+			delete(jcol.items)
+		}
+		jres := stury.jq_run(jp, ndjson, json.Spec.Json, collect_out_emit, &jcol, {
+			read    = {runner = runner},
+			framing = .Lines,
+		})
+		defer stury.jq_run_result_destroy(&jres)
+		testing.expect_value(t, jres.err, stury.Query_Error.None)
+		testing.expect_value(t, len(jcol.items), want)
 	}
 }
 

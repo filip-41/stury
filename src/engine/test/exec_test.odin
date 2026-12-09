@@ -1,5 +1,6 @@
 package engine_tests
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
 import "core:strings"
@@ -2486,5 +2487,187 @@ exec_budget_nodes_enforced_on_flat_arrays :: proc(t: ^testing.T) {
 		testing.expect_value(t, r_idx_ok.err, engine.Exec_Error.None)
 		testing.expect_value(t, len(l_idx_ok.lines), 1)
 		testing.expect_value(t, l_idx_ok.lines[0], "0")
+	}
+}
+
+@(test)
+exec_pipeline_release_input_early_stop_and_pred_worker :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	pool: host.Pool
+	if perr := host.pool_init(&pool, 4); perr != nil {
+		testing.fail(t)
+		return
+	}
+	defer host.pool_destroy(&pool)
+	runner := &pool.runner
+
+	// Build a ~9.5 MiB NDJSON stream (> 8 MiB release_input step and > 4 MiB pipeline threshold).
+	pad := strings.repeat("x", 960)
+	defer delete(pad)
+	n_recs :: 9800
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	strings.builder_grow(&sb, n_recs * 1024)
+	for i in 0 ..< n_recs {
+		fmt.sbprintf(&sb, "{{\"id\":%d,\"k\":%d,\"p\":\"%s\"}}\n", i, i % 10, pad)
+	}
+	big := transmute([]u8)strings.to_string(sb)
+
+	Rel_Track :: struct {
+		calls: int,
+		last:  u64,
+		bad:   bool,
+		limit: u64,
+	}
+	on_rel :: proc(ctx: rawptr, upto: u64) {
+		rt := (^Rel_Track)(ctx)
+		if upto <= rt.last || upto > rt.limit {
+			rt.bad = true
+		}
+		rt.last = upto
+		rt.calls += 1
+	}
+
+	// 1. `.Projection_Direct` pipelined NDJSON invokes `release_input` monotonically and emits every row.
+	{
+		prog, _ := jq.compile(`.id`)
+		defer jq.destroy_program(prog)
+		plan := jq.analyze(prog)
+		defer jq.destroy_plan(&plan)
+		dec := engine.decide(&plan.contract, json.Spec.Json, .Lines, {input_bytes = len(big), runner = runner})
+		testing.expect_value(t, dec.kind, engine.Route_Kind.Projection_Direct)
+
+		Count_Emit :: struct {
+			lines: u64,
+		}
+		count_fn :: proc(ctx: rawptr, bytes: []u8) -> bool {
+			ce := (^Count_Emit)(ctx)
+			for b in bytes {
+				if b == '\n' { ce.lines += 1 }
+			}
+			return true
+		}
+		ce: Count_Emit
+		rt := Rel_Track{limit = u64(len(big))}
+		res := engine.execute(&plan.contract, &dec, big, {
+			runner            = runner,
+			direct_out        = .Json,
+			direct_append_nl  = true,
+			coalesce_emit     = true,
+			emit              = {fn = count_fn, data = &ce},
+			release_input     = on_rel,
+			release_input_ctx = &rt,
+		})
+		testing.expect_value(t, res.err, engine.Exec_Error.None)
+		testing.expect_value(t, res.records, u64(n_recs))
+		testing.expect_value(t, ce.lines, u64(n_recs))
+		testing.expect(t, rt.calls >= 1 && !rt.bad)
+	}
+
+	// 2. `.Conditional_Whole` pipelined NDJSON: `pred_eval_worker` uses chunk-scoped `wctx` (not per-record `pred_eval`),
+	//    fires `release_input`, and cleanly stops early when emitter returns false.
+	{
+		prog, _ := jq.compile(`select(.k + 0 == 3)`)
+		defer jq.destroy_program(prog)
+		plan := jq.analyze(prog)
+		defer jq.destroy_plan(&plan)
+		dec := engine.decide(&plan.contract, json.Spec.Json, .Lines, {input_bytes = len(big), runner = runner})
+		testing.expect_value(t, dec.kind, engine.Route_Kind.Conditional_Whole)
+
+		PW_Ctx :: struct {
+			init_calls:        int,
+			fini_calls:        int,
+			fallback_pred_hit: int,
+			worker_pred_hit:   int,
+		}
+		pw_init :: proc(pctx: rawptr, _: int, _: runtime.Allocator) -> rawptr {
+			c := (^PW_Ctx)(pctx)
+			intrinsics.atomic_add_explicit(&c.init_calls, 1, .Relaxed)
+			return pctx
+		}
+		pw_fini :: proc(pctx: rawptr, _: int, _: rawptr) {
+			c := (^PW_Ctx)(pctx)
+			intrinsics.atomic_add_explicit(&c.fini_calls, 1, .Relaxed)
+		}
+		pw_pred_fallback :: proc(ctx: rawptr, _: ^tape.Document, _: engine.Record_Meta) -> (bool, engine.Exec_Error) {
+			c := (^PW_Ctx)(ctx)
+			intrinsics.atomic_add_explicit(&c.fallback_pred_hit, 1, .Relaxed)
+			return false, .None
+		}
+		pw_pred_worker :: proc(ctx: rawptr, doc: ^tape.Document, _: engine.Record_Meta) -> (bool, engine.Exec_Error) {
+			c := (^PW_Ctx)(ctx)
+			intrinsics.atomic_add_explicit(&c.worker_pred_hit, 1, .Relaxed)
+			r := tape.Reader{doc = doc}
+			kn, kp := tape.member(r, tape.ROOT, "k")
+			if kp != .Found { return false, .None }
+			num, ok := tape.node_number(doc, kn)
+			return ok && num.kind == .Int && i64(num.bits) == 3, .None
+		}
+		pw_eval :: proc(_: rawptr, _: ^tape.Document, _: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
+			return .None if engine.emit_bytes(emit, transmute([]u8)string("1\n")) else .Stopped
+		}
+
+		pw: PW_Ctx
+		rt := Rel_Track{limit = u64(len(big))}
+		Count_Emit :: struct {
+			lines: u64,
+		}
+		count_fn :: proc(ctx: rawptr, bytes: []u8) -> bool {
+			ce := (^Count_Emit)(ctx)
+			for b in bytes {
+				if b == '\n' { ce.lines += 1 }
+			}
+			return true
+		}
+		ce: Count_Emit
+		res := engine.execute(&plan.contract, &dec, big, {
+			eval                 = pw_eval,
+			eval_ctx             = &pw,
+			pred_eval            = pw_pred_fallback,
+			pred_ctx             = &pw,
+			pred_eval_worker     = pw_pred_worker,
+			workers              = {init = pw_init, fini = pw_fini},
+			eval_ctx_thread_safe = true,
+			runner               = runner,
+			coalesce_emit        = true,
+			emit                 = {fn = count_fn, data = &ce},
+			release_input        = on_rel,
+			release_input_ctx    = &rt,
+		})
+		testing.expect_value(t, res.err, engine.Exec_Error.None)
+		testing.expect_value(t, res.records, u64(n_recs))
+		testing.expect_value(t, ce.lines, u64(n_recs / 10))
+		testing.expect_value(t, pw.fallback_pred_hit, 0)
+		testing.expect_value(t, pw.worker_pred_hit, n_recs)
+		testing.expect(t, pw.init_calls > 0 && pw.init_calls == pw.fini_calls && pw.init_calls < 128)
+		testing.expect(t, rt.calls >= 1 && !rt.bad)
+
+		// Early stop after 5 emits must not hang, leak, or fail.
+		Stop_Emit :: struct {
+			emits: int,
+		}
+		stop_fn :: proc(ctx: rawptr, _: []u8) -> bool {
+			se := (^Stop_Emit)(ctx)
+			if se.emits >= 5 { return false }
+			se.emits += 1
+			return true
+		}
+		se: Stop_Emit
+		pw2: PW_Ctx
+		res_stop := engine.execute(&plan.contract, &dec, big, {
+			eval                 = pw_eval,
+			eval_ctx             = &pw2,
+			pred_eval            = pw_pred_fallback,
+			pred_ctx             = &pw2,
+			pred_eval_worker     = pw_pred_worker,
+			workers              = {init = pw_init, fini = pw_fini},
+			eval_ctx_thread_safe = true,
+			runner               = runner,
+			coalesce_emit        = false,
+			emit                 = {fn = stop_fn, data = &se},
+		})
+		testing.expect_value(t, res_stop.err, engine.Exec_Error.Stopped)
+		testing.expect_value(t, se.emits, 5)
+		testing.expect_value(t, pw2.init_calls, pw2.fini_calls)
 	}
 }

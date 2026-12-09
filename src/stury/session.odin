@@ -351,7 +351,7 @@ session_init_jq :: proc(s: ^Query_Session, prog: ^jq.Program, plan: ^jq.Plan, cf
 				s.tail_prog = clone_jq_program_shallow(s, s.ident_prog, alloc)
 			}
 		}
-		if plan.hints.conditional.active && plan.hints.conditional.cmp.op == .None && plan.pred_body != nil {
+		if plan.hints.conditional.active && !query.conditional_has_fast_pred(&plan.hints.conditional) && plan.pred_body != nil {
 			s.pred_prog = clone_jq_program_body(s, prog, plan.pred_body, alloc)
 		}
 	}

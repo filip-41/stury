@@ -153,32 +153,32 @@ session_eval_sql_each :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Rec
 	return eval_sql_with((^Query_Worker)(ctx), true, doc, meta, emit)
 }
 
-@(private)
-session_eval_sql_pred :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta) -> (matched: bool, err: engine.Exec_Error) {
-	s := (^Query_Session)(ctx)
+@(private = "file")
+eval_sql_pred_with :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.Record_Meta) -> (matched: bool, err: engine.Exec_Error) {
+	if w == nil { return false, .No_Memory }
+	s := w.session
 	if s == nil || s.sql_prog == nil { return false, .Unsupported }
-	w, ok := session_acquire_worker(s)
-	if !ok { return false, .No_Memory }
-	defer session_release_worker(s, w)
-	_, _, perr := prepare_worker_doc(w, doc, meta)
+	cur_w, acquired, perr := prepare_worker_doc(w, doc, meta)
+	if cur_w == nil { return false, perr }
+	defer if acquired { session_release_worker(s, cur_w) }
 	if perr != .None {
-		session_merge_outcome(s, w, order_key_of(meta), perr, false)
+		session_merge_outcome(s, cur_w, order_key_of(meta), perr, false)
 		return false, perr
 	}
 	inp := query.NULL
 	if doc != nil && len(doc.nodes) > 0 {
 		st: query.Status
-		inp, st = query.document_value(&w.h, doc^, owned = false)
+		inp, st = query.document_value(&cur_w.h, doc^, owned = false)
 		if st != .Ok {
-			return false, doc_value_fail(s, w, order_key_of(meta), false)
+			return false, doc_value_fail(s, cur_w, order_key_of(meta), false)
 		}
 	}
-	defer query.release(&w.h, inp)
-	m, end := sql.eval_where(s.sql_prog, &w.h, inp, {
+	defer query.release(&cur_w.h, inp)
+	m, end := sql.eval_where(s.sql_prog, &cur_w.h, inp, {
 		budget     = s.budget,
-		params     = w.sql_params,
+		params     = cur_w.sql_params,
 		cancel     = s.cancel,
-		embed_host = &w.embed_host,
+		embed_host = &cur_w.embed_host,
 	})
 	ee: engine.Exec_Error
 	switch end {
@@ -189,18 +189,33 @@ session_eval_sql_pred :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Rec
 	case .Tainted:
 		return false, .Tainted
 	case .Exceeded:
-		w.err_query_kind = .Exceeded
+		cur_w.err_query_kind = .Exceeded
 		ee = .No_Memory if is_budget_exceeded(s) else .Failed
 		if ee == .Failed {
-			w.err_msg = strings.clone("SQL budget exceeded", w.alloc)
+			cur_w.err_msg = strings.clone("SQL budget exceeded", cur_w.alloc)
 		}
 	case .Failed:
-		w.err_query_kind = .Failed
-		w.err_msg = strings.clone("SQL runtime error", w.alloc)
+		cur_w.err_query_kind = .Failed
+		cur_w.err_msg = strings.clone("SQL runtime error", cur_w.alloc)
 		ee = .Failed
 	}
-	session_merge_outcome(s, w, order_key_of(meta), ee, false)
+	session_merge_outcome(s, cur_w, order_key_of(meta), ee, false)
 	return false, ee
+}
+
+@(private)
+session_eval_sql_pred :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta) -> (matched: bool, err: engine.Exec_Error) {
+	s := (^Query_Session)(ctx)
+	if s == nil || s.sql_prog == nil { return false, .Unsupported }
+	w, ok := session_acquire_worker(s)
+	if !ok { return false, .No_Memory }
+	defer session_release_worker(s, w)
+	return eval_sql_pred_with(w, doc, meta)
+}
+
+@(private)
+session_eval_sql_pred_worker :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta) -> (matched: bool, err: engine.Exec_Error) {
+	return eval_sql_pred_with((^Query_Worker)(ctx), doc, meta)
 }
 
 session_finish_sql_pipeline :: proc(w: ^Query_Worker, emit: engine.Emitter, file_path := "") -> (emitted: u64, err: engine.Exec_Error) {

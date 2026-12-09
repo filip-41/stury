@@ -3,7 +3,10 @@ package cli_tests
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:testing"
+import "core:thread"
+import "stury:cli"
 import "stury:engine"
 import "stury:testkit"
 
@@ -548,4 +551,352 @@ cli_parallel_csv_parity_and_explain :: proc(t: ^testing.T) {
 	defer run_out_destroy(&rm)
 	testing.expect_value(t, rm.code, 0)
 	testing.expect_value(t, rm.stdout, "id,qty\n1,9500\n3,9800\n")
+}
+
+@(test)
+cli_perf_mmap_prefix_release :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	dir := make_tmp_dir(t)
+	defer drop_tmp_dir(dir)
+
+	// Build a >17 MiB valid NDJSON file (> 2 * MMAP_RELEASE_STEP) to exercise real mmap prefix release
+	// across parallel `check`, `.Projection_Direct`, `.Conditional_Whole` (compound pred), parse errors,
+	// and coordinator `.Wrong_Kind` jq runtime errors past 16 MiB without faulting.
+	line := `{"id":1,"service":"edge","msg":"mmap wave release check payload 0123456789abcdef0123456789abcdef0123456789abcdef"}` + "\n"
+	target := 17 << 20
+	n_lines := target / len(line) + 1
+	sb := strings.builder_make(0, n_lines * len(line) + 128, context.allocator)
+	defer strings.builder_destroy(&sb)
+	for _ in 0 ..< n_lines {
+		strings.write_string(&sb, line)
+	}
+	valid_p := write_tmp_file(t, dir, "mmap_17m.ndjson", transmute([]u8)strings.to_string(sb))
+	defer delete(valid_p)
+
+	// 1. Parallel `stury check` on >17 MiB mmapped NDJSON.
+	{
+		rv := invoke({"--threads", "4", "check", valid_p})
+		defer run_out_destroy(&rv)
+		testing.expectf(t, rv.code == 0, "17 MiB parallel check failed: %s", rv.stderr)
+	}
+
+	// 2. Parallel `.Projection_Direct` (`.id`) and compound `.Conditional_Whole` (`select(...)`) on >17 MiB mmapped NDJSON.
+	{
+		rp := invoke({"--threads", "4", "-c", `.id`, valid_p})
+		defer run_out_destroy(&rp)
+		testing.expectf(t, rp.code == 0, "17 MiB parallel .id failed: %s", rp.stderr)
+		testing.expect_value(t, strings.count(rp.stdout, "\n"), n_lines)
+
+		rc := invoke({"--threads", "4", "-c", `select(.service == "edge" and (.msg | contains("missing")))`, valid_p})
+		defer run_out_destroy(&rc)
+		testing.expectf(t, rc.code == 0, "17 MiB parallel compound select failed: %s", rc.stderr)
+		testing.expect_value(t, rc.stdout, "")
+	}
+
+	// 3. Coordinator `.Wrong_Kind` jq runtime error past 17 MiB (`123` under `.id`) restores released prefix for line count.
+	{
+		err_sb := strings.builder_make(0, strings.builder_len(sb) + 16, context.allocator)
+		defer strings.builder_destroy(&err_sb)
+		strings.write_string(&err_sb, strings.to_string(sb))
+		strings.write_string(&err_sb, "123\n")
+		wk_p := write_tmp_file(t, dir, "mmap_17m_wk.ndjson", transmute([]u8)strings.to_string(err_sb))
+		defer delete(wk_p)
+
+		rwk := invoke({"--threads", "4", "-c", `.id`, wk_p})
+		defer run_out_destroy(&rwk)
+		testing.expect_value(t, rwk.code, 5)
+		want_loc := fmt.aprintf(":%d)", n_lines + 1)
+		defer delete(want_loc)
+		testing.expectf(t, strings.contains(rwk.stderr, want_loc), "expected line %d in runtime error stderr, got: %s", n_lines + 1, rwk.stderr)
+	}
+
+	// 4. Parse error past 17 MiB in both `check` and parallel query reports exact line number with no fault.
+	{
+		strings.write_string(&sb, `{"bad": }` + "\n")
+		bad_p := write_tmp_file(t, dir, "mmap_17m_bad.ndjson", transmute([]u8)strings.to_string(sb))
+		defer delete(bad_p)
+
+		rb := invoke({"--threads", "4", "check", bad_p})
+		defer run_out_destroy(&rb)
+		testing.expect_value(t, rb.code, 5)
+		want_loc := fmt.aprintf(":%d:", n_lines + 1)
+		defer delete(want_loc)
+		testing.expectf(t, strings.contains(rb.stderr, want_loc), "expected line %d in check stderr, got: %s", n_lines + 1, rb.stderr)
+
+		rqb := invoke({"--threads", "4", "-c", `.id`, bad_p})
+		defer run_out_destroy(&rqb)
+		testing.expect_value(t, rqb.code, 5)
+		testing.expectf(t, strings.contains(rqb.stderr, want_loc), "expected line %d in query stderr, got: %s", n_lines + 1, rqb.stderr)
+	}
+}
+
+@(private = "file")
+invoke_pipe_stdin_async :: proc(t: ^testing.T, args: []string, input: []u8) -> Run_Out {
+	Pipe_Feed :: struct {
+		w:    ^os.File,
+		data: []u8,
+	}
+	feed_proc :: proc(th: ^thread.Thread) {
+		pf := (^Pipe_Feed)(th.data)
+		for off := 0; off < len(pf.data); {
+			end := min(off + 64 * 1024, len(pf.data))
+			n, werr := os.write(pf.w, pf.data[off:end])
+			if werr != nil || n <= 0 { break }
+			off += n
+		}
+		_ = os.close(pf.w)
+	}
+
+	sync.mutex_guard(&pipe_stdin_lock)
+	r, w, perr := os.pipe()
+	testing.expectf(t, perr == nil && r != nil && w != nil, "os.pipe failed: %v", perr)
+	if perr != nil || r == nil || w == nil {
+		return {}
+	}
+	pf := Pipe_Feed{w = w, data = input}
+	th := thread.create(feed_proc)
+	th.data = &pf
+	thread.start(th)
+
+	prev_stdin := os.stdin
+	os.stdin = r
+	ob := strings.builder_make(context.allocator)
+	eb := strings.builder_make(context.allocator)
+	code := cli.run_cli(args, nil, strings.to_writer(&ob), strings.to_writer(&eb), false, false, context.allocator)
+	os.stdin = prev_stdin
+
+	// Drain unread pipe bytes so the writer thread exits cleanly without triggering SIGPIPE.
+	drain_buf: [8192]u8
+	for {
+		n, derr := os.read(r, drain_buf[:])
+		if derr != nil || n <= 0 { break }
+	}
+	_ = os.close(r)
+	thread.join(th)
+	thread.destroy(th)
+	return {code = code, stdout = strings.to_string(ob), stderr = strings.to_string(eb)}
+}
+
+@(test)
+cli_perf_piped_ndjson_parallel_batching :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Build a >= 320 KiB NDJSON stream with a trailing non-newline-terminated last record.
+	sb := strings.builder_make(0, 360 * 1024, context.allocator)
+	defer strings.builder_destroy(&sb)
+	svcs := [?]string{"auth", "api", "db", "edge"}
+	n_recs := 0
+	for strings.builder_len(sb) < 320 * 1024 {
+		fmt.sbprintf(&sb, "{{\"id\":%d,\"service\":\"%s\",\"ok\":%s,\"msg\":\"pipe batch payload %d 0123456789abcdef\"}}\n",
+			n_recs, svcs[n_recs % len(svcs)], "true" if n_recs % 2 == 0 else "false", n_recs)
+		n_recs += 1
+	}
+	fmt.sbprintf(&sb, "{{\"id\":%d,\"service\":\"tail\",\"ok\":false,\"msg\":\"no trailing newline\"}}", n_recs)
+	n_recs += 1
+	big_nd := strings.to_string(sb)
+	big_bytes := transmute([]u8)big_nd
+
+	// 1. Large piped NDJSON (`Projection_Direct` + general parallel) matches `--threads 1` and file mode byte-for-byte.
+	dir := make_tmp_dir(t)
+	defer drop_tmp_dir(dir)
+	nd_file := write_tmp_file(t, dir, "pipe_big.ndjson", big_bytes)
+	defer delete(nd_file)
+
+	for filter in ([?]string{`.id`, `{id, s: .service}`}) {
+		rf := invoke({"--from", "ndjson", "-c", filter, nd_file})
+		defer run_out_destroy(&rf)
+		testing.expect_value(t, rf.code, 0)
+
+		rp1 := invoke_pipe_stdin_async(t, {"--threads", "1", "--from", "ndjson", "-c", filter}, big_bytes)
+		defer run_out_destroy(&rp1)
+		testing.expect_value(t, rp1.code, 0)
+		testing.expect_value(t, rp1.stdout, rf.stdout)
+
+		rp4 := invoke_pipe_stdin_async(t, {"--threads", "4", "--from", "ndjson", "-c", filter}, big_bytes)
+		defer run_out_destroy(&rp4)
+		testing.expect_value(t, rp4.code, 0)
+		testing.expect_value(t, rp4.stdout, rf.stdout)
+
+		rpa := invoke_pipe_stdin_async(t, {"--from", "ndjson", "-c", filter}, big_bytes)
+		defer run_out_destroy(&rpa)
+		testing.expect_value(t, rpa.code, 0)
+		testing.expect_value(t, rpa.stdout, rf.stdout)
+	}
+
+	// 2. Small pipe (< 64 KiB) falls straight through to line-by-line cleanly.
+	{
+		small := "{\"id\":1}\n{\"id\":2}\n"
+		rs := invoke_pipe_stdin_async(t, {"--threads", "4", "--from", "ndjson", "-c", `.id`}, transmute([]u8)small)
+		defer run_out_destroy(&rs)
+		testing.expect_value(t, rs.code, 0)
+		testing.expect_value(t, rs.stdout, "1\n2\n")
+	}
+
+	// 3. Parse error in the middle of a large piped batch exits 5 with exact line number.
+	{
+		bad_sb := strings.builder_make(0, 260 * 1024, context.allocator)
+		defer strings.builder_destroy(&bad_sb)
+		ok_lines := 0
+		for strings.builder_len(bad_sb) < 160 * 1024 {
+			fmt.sbprintf(&bad_sb, "{{\"id\":%d,\"msg\":\"valid prefix line 0123456789abcdef0123456789abcdef\"}}\n", ok_lines)
+			ok_lines += 1
+		}
+		bad_line_no := ok_lines + 1
+		strings.write_string(&bad_sb, "{\"id\": broken}\n")
+		for i in 0 ..< 1000 {
+			fmt.sbprintf(&bad_sb, "{{\"id\":%d,\"msg\":\"trailing suffix 0123456789abcdef0123456789abcdef\"}}\n", ok_lines + i)
+		}
+		rb := invoke_pipe_stdin_async(t, {"--threads", "4", "--from", "ndjson", "-c", `.id`}, transmute([]u8)strings.to_string(bad_sb))
+		defer run_out_destroy(&rb)
+		testing.expect_value(t, rb.code, 5)
+		want_loc := fmt.aprintf("<stdin>:%d:", bad_line_no)
+		defer delete(want_loc)
+		testing.expectf(t, strings.contains(rb.stderr, want_loc), "expected %q in stderr, got: %s", want_loc, rb.stderr)
+	}
+
+	// 4. `halt_error(7)` and `halt` stop cleanly in large piped NDJSON.
+	{
+		rh := invoke_pipe_stdin_async(t, {"--threads", "4", "--from", "ndjson", "-c", `if .id == 5 then halt_error(7) else .id end`}, big_bytes)
+		defer run_out_destroy(&rh)
+		testing.expect_value(t, rh.code, 7)
+		testing.expect_value(t, rh.stdout, "0\n1\n2\n3\n4\n")
+
+		rh0 := invoke_pipe_stdin_async(t, {"--threads", "4", "--from", "ndjson", "-c", `if .id == 5 then halt else .id end`}, big_bytes)
+		defer run_out_destroy(&rh0)
+		testing.expect_value(t, rh0.code, 0)
+		testing.expect_value(t, rh0.stdout, "0\n1\n2\n3\n4\n")
+	}
+
+	// 5. `-e` exit status on large piped NDJSON (falsy last -> 1, truthy last -> 0, empty stdin -> 4).
+	{
+		re_false := invoke_pipe_stdin_async(t, {"--threads", "4", "--from", "ndjson", "-ec", `.ok`}, big_bytes)
+		defer run_out_destroy(&re_false)
+		testing.expect_value(t, re_false.code, 1)
+
+		re_true := invoke_pipe_stdin_async(t, {"--threads", "4", "--from", "ndjson", "-ec", `.ok | not`}, big_bytes)
+		defer run_out_destroy(&re_true)
+		testing.expect_value(t, re_true.code, 0)
+
+		re_empty := invoke_pipe_stdin_async(t, {"--threads", "4", "--from", "ndjson", "-ec", `.id`}, nil)
+		defer run_out_destroy(&re_empty)
+		testing.expect_value(t, re_empty.code, 4)
+		testing.expect_value(t, re_empty.stdout, "")
+	}
+
+	// 6. Empty stdin without `-e` exits 0 with empty stdout.
+	{
+		r0 := invoke_pipe_stdin_async(t, {"--threads", "4", "--from", "ndjson", "-c", `.id`}, nil)
+		defer run_out_destroy(&r0)
+		testing.expect_value(t, r0.code, 0)
+		testing.expect_value(t, r0.stdout, "")
+	}
+}
+
+@(test)
+cli_perf_slurp_compact_ndjson :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	dir := make_tmp_dir(t)
+	defer drop_tmp_dir(dir)
+
+	// 1. Multi-thousand-line NDJSON `-s` slurp (`map(.bytes) | add` and `length`) across `.ndjson` and `.json`.
+	{
+		sb := strings.builder_make(0, 256 * 1024, context.allocator)
+		defer strings.builder_destroy(&sb)
+		n := 3000
+		want_sum := 0
+		for i in 0 ..< n {
+			b := (i * 13) % 500 + 1
+			want_sum += b
+			fmt.sbprintf(&sb, "{{\"id\":%d,\"bytes\":%d,\"svc\":\"api\"}}\n", i, b)
+		}
+		nd_p := write_tmp_file(t, dir, "slurp.ndjson", transmute([]u8)strings.to_string(sb))
+		defer delete(nd_p)
+		concat_p := write_tmp_file(t, dir, "slurp_concat.json", transmute([]u8)strings.to_string(sb))
+		defer delete(concat_p)
+
+		want_sum_s := fmt.aprintf("%d\n", want_sum)
+		defer delete(want_sum_s)
+		want_len_s := fmt.aprintf("%d\n", n)
+		defer delete(want_len_s)
+
+		for path in ([2]string{nd_p, concat_p}) {
+			rs := invoke({"-s", `map(.bytes) | add`, path})
+			defer run_out_destroy(&rs)
+			testing.expectf(t, rs.code == 0, "slurp sum %s failed: %s", path, rs.stderr)
+			testing.expect_value(t, rs.stdout, want_sum_s)
+
+			rl := invoke({"-s", `length`, path})
+			defer run_out_destroy(&rl)
+			testing.expectf(t, rl.code == 0, "slurp len %s failed: %s", path, rl.stderr)
+			testing.expect_value(t, rl.stdout, want_len_s)
+		}
+	}
+
+	// 2. Empty and whitespace-only NDJSON produce `[]` / length 0.
+	{
+		ws_p := write_tmp_file(t, dir, "ws.ndjson", transmute([]u8)string("\n  \t \r\n\n"))
+		defer delete(ws_p)
+		rws := invoke({"-sc", `.`, ws_p})
+		defer run_out_destroy(&rws)
+		testing.expect_value(t, rws.code, 0)
+		testing.expect_value(t, rws.stdout, "[]\n")
+
+		emp_p := write_tmp_file(t, dir, "empty.ndjson", nil)
+		defer delete(emp_p)
+		remp := invoke({"-sc", `.`, emp_p})
+		defer run_out_destroy(&remp)
+		testing.expect_value(t, remp.code, 0)
+		testing.expect_value(t, remp.stdout, "[]\n")
+	}
+
+	// 3. Invalid NDJSON (comma on one line `1,2`, syntax error mid-file, `--dups refuse`) must fail cleanly via fallback.
+	{
+		comma_p := write_tmp_file(t, dir, "comma.ndjson", transmute([]u8)string("1,2\n"))
+		defer delete(comma_p)
+		rc := invoke({"-sc", `.`, comma_p})
+		defer run_out_destroy(&rc)
+		testing.expect_value(t, rc.code, 5)
+
+		mid_p := write_tmp_file(t, dir, "mid_bad.ndjson", transmute([]u8)string("{\"a\":1}\n{\"a\":}\n{\"a\":3}\n"))
+		defer delete(mid_p)
+		rmid := invoke({"-sc", `.`, mid_p})
+		defer run_out_destroy(&rmid)
+		testing.expect_value(t, rmid.code, 5)
+		testing.expect(t, strings.contains(rmid.stderr, ":2:"), rmid.stderr)
+
+		dup_p := write_tmp_file(t, dir, "dup.ndjson", transmute([]u8)string("{\"a\":1}\n{\"a\":1,\"a\":2}\n"))
+		defer delete(dup_p)
+		rdup := invoke({"--dups", "refuse", "-sc", `.`, dup_p})
+		defer run_out_destroy(&rdup)
+		testing.expect_value(t, rdup.code, 5)
+		testing.expect(t, strings.contains(rdup.stderr, ":2:"), rdup.stderr)
+	}
+
+	// 4. `--max-depth 2` skips the outer-array wrapper so depth is NOT off-by-one.
+	{
+		depth_p := write_tmp_file(t, dir, "depth.ndjson", transmute([]u8)string("{\"a\":{\"b\":1}}\n{\"c\":2}\n"))
+		defer delete(depth_p)
+		rdep := invoke({"--max-depth", "2", "-sc", `length`, depth_p})
+		defer run_out_destroy(&rdep)
+		testing.expectf(t, rdep.code == 0, "expected --max-depth 2 slurp to pass, got: %s", rdep.stderr)
+		testing.expect_value(t, rdep.stdout, "2\n")
+	}
+
+	// 5. Leading UTF-8 BOM passes; embedded BOM on line 2 fails.
+	{
+		bom_ok := write_tmp_file(t, dir, "bom_ok.ndjson", transmute([]u8)string("\xEF\xBB\xBF{\"a\":1}\n{\"a\":2}\n"))
+		defer delete(bom_ok)
+		rbok := invoke({"-sc", `length`, bom_ok})
+		defer run_out_destroy(&rbok)
+		testing.expect_value(t, rbok.code, 0)
+		testing.expect_value(t, rbok.stdout, "2\n")
+
+		bom_bad := write_tmp_file(t, dir, "bom_bad.ndjson", transmute([]u8)string("{\"a\":1}\n\xEF\xBB\xBF{\"a\":2}\n"))
+		defer delete(bom_bad)
+		rbbad := invoke({"-sc", `length`, bom_bad})
+		defer run_out_destroy(&rbbad)
+		testing.expect_value(t, rbbad.code, 5)
+	}
 }

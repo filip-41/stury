@@ -27,6 +27,8 @@ Session_Exec_Options :: struct {
 	disable_workers:       bool,
 	file_index:            int,
 	file_path:             string,
+	release_input:         proc(ctx: rawptr, upto: u64),
+	release_input_ctx:     rawptr,
 }
 
 // Builds `engine.Exec_Options` uniformly for jq, JSONPath, and SQL over `s` and `worker`.
@@ -46,6 +48,8 @@ session_make_exec_opts :: proc(
 		eval_ctx             = worker,
 		workers              = wh,
 		emit                 = opts.emit,
+		release_input        = opts.release_input,
+		release_input_ctx    = opts.release_input_ctx,
 		read                 = opts.read,
 		runner               = opts.runner,
 		direct_out           = opts.direct_out,
@@ -69,7 +73,7 @@ session_make_exec_opts :: proc(
 
 	case .Sql:
 		has_each := s.sql_prog != nil && s.sql_prog.doc_plan.hints.split.kind == .Stream
-		has_pred := plan != nil && plan.hints.conditional.active && plan.hints.conditional.cmp.op == .None
+		has_pred := plan != nil && plan.hints.conditional.active && !query.conditional_has_fast_pred(&plan.hints.conditional)
 		is_par_grp := s.sql_prog != nil && sql.is_parallel_algebraic_group(s.sql_prog) && !opts.disable_workers
 		is_par_topk := s.sql_prog != nil && sql.is_parallel_topk(s.sql_prog) && !opts.disable_workers
 		is_par_lim := s.sql_prog != nil && sql.is_parallel_stream_limit(s.sql_prog) && !opts.disable_workers
@@ -81,11 +85,12 @@ session_make_exec_opts :: proc(
 		eopts.eval_each_ctx = worker if has_each else nil
 		eopts.pred_eval = session_eval_sql_pred if has_pred else nil
 		eopts.pred_ctx = s if has_pred else nil
+		eopts.pred_eval_worker = session_eval_sql_pred_worker if (has_pred && !opts.disable_workers) else nil
 		eopts.direct_tabular_cond = opts.direct_tabular_cond
 		eopts.on_bad_record = bad_cb if opts.skip_bad else nil
 		eopts.bad_ctx = bad_ctx
 		eopts.skip_bad = opts.skip_bad
-		eopts.fast_json = s.fast_json if (s.sql_prog != nil && s.sql_prog.is_select_star && plan != nil && plan.hints.conditional.active && plan.hints.conditional.cmp.op != .None) else .None
+		eopts.fast_json = s.fast_json if (s.sql_prog != nil && s.sql_prog.is_select_star && plan != nil && plan.hints.conditional.active && query.conditional_has_fast_pred(&plan.hints.conditional)) else .None
 		eopts.coalesce_emit = false if is_par_lim else opts.coalesce_emit
 
 	case .Jq:
@@ -98,12 +103,13 @@ session_make_exec_opts :: proc(
 		eopts.emit_spine_length = session_emit_jq_spine_length if has_count else nil
 		eopts.pred_eval = session_eval_jq_pred if s.pred_prog != nil else nil
 		eopts.pred_ctx = s if s.pred_prog != nil else nil
+		eopts.pred_eval_worker = session_eval_jq_pred_worker if (s.pred_prog != nil && !opts.disable_workers) else nil
 		eopts.direct_tabular_cond = opts.direct_tabular_cond
 		eopts.spine_collect = session_eval_spine_collect if s.tail_prog != nil else nil
 		eopts.on_bad_record = bad_cb if opts.skip_bad else nil
 		eopts.bad_ctx = bad_ctx
 		eopts.skip_bad = opts.skip_bad
-		eopts.fast_json = s.fast_json if (s.ident_main || (plan != nil && plan.hints.conditional.active && (plan.hints.conditional.cmp.op != .None || plan.hints.conditional.num_pred.active))) else .None
+		eopts.fast_json = s.fast_json if (s.ident_main || (plan != nil && plan.hints.conditional.active && (query.conditional_has_fast_pred(&plan.hints.conditional) || plan.hints.conditional.num_pred.active))) else .None
 		eopts.fast_json_each = s.fast_json if (sp_hint != nil && (sp_hint.kind == .Stream || (sp_hint.kind == .Collect && !sp_hint.has_tail)) && !sp_hint.has_each) else .None
 		eopts.coalesce_emit = opts.coalesce_emit
 		eopts.spine_collect_compact = opts.spine_collect_compact
@@ -308,6 +314,12 @@ session_execute_bytes :: proc(
 	}
 	if eff_dec.kind == .Projection_Direct {
 		session_record_direct_outcome(s, res, opts.file_index, src)
+	} else if eopts.fast_json != .None && res.emitted > 0 && (res.err == .None || res.err == .Stopped) {
+		sync.mutex_lock(&s.merge_lock)
+		if s.merge.has_last_rec && s.merge.last_was_err && s.merge.last_rec_key.file_idx < opts.file_index {
+			s.merge.last_was_err = false
+		}
+		sync.mutex_unlock(&s.merge_lock)
 	}
 	return res
 }

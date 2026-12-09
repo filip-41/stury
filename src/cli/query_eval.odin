@@ -488,6 +488,7 @@ cli_worker_prep :: proc(ctx: rawptr, cur_w: ^Query_Worker, doc: ^tape.Document, 
 	} else if !sh.need_record_index {
 		ex.hook_ctx.line_number = 0
 	} else if len(ex.cur_src) > 0 && cur_w == sh.serial_worker {
+		mmap_releaser_restore(ex.mmap_releaser)
 		ex.hook_ctx.line_number = compute_input_line_number(ex.cur_src, meta.hi, ex.cur_src_last_nl, &ex.line_scan_pos, &ex.line_scan_nl)
 	} else if len(meta.raw_bytes) > 0 {
 		ex.hook_ctx.line_number = i64(meta.record_index) + 1
@@ -522,19 +523,25 @@ cli_post_eval :: proc(ctx: rawptr, cur_w: ^Query_Worker, was_unwritten: bool, ee
 }
 
 @(private = "file")
-record_error_line_no :: proc(cur_w: ^Query_Worker, meta: engine.Record_Meta) -> i64 {
+record_error_line_no :: proc(sh: ^Shared_Query_State, cur_w: ^Query_Worker, meta: engine.Record_Meta) -> i64 {
 	ex := cw_extra(cur_w)
 	if ex.has_pipe_line {
 		return ex.hook_ctx.line_number if ex.hook_ctx.line_number > 0 else i64(meta.record_index) + 1
 	}
+	sex := cw_extra(sh.serial_worker) if sh != nil && sh.serial_worker != nil else ex
 	if len(ex.cur_src) > 0 {
+		mmap_releaser_restore(ex.mmap_releaser)
 		lo := min(meta.lo, u64(len(ex.cur_src)))
-		return 1 + count_newlines(ex.cur_src[:lo])
+		return sex.line_offset + 1 + count_newlines(ex.cur_src[:lo])
+	}
+	if sex.line_offset > 0 && len(sex.cur_src) > 0 && sex.mmap_releaser == nil {
+		lo := min(meta.lo, u64(len(sex.cur_src)))
+		return sex.line_offset + 1 + count_newlines(sex.cur_src[:lo])
 	}
 	if ex.hook_ctx.line_number > 0 {
 		return ex.hook_ctx.line_number
 	}
-	return i64(meta.record_index) + 1
+	return sex.line_offset + i64(meta.record_index) + 1
 }
 
 @(private)
@@ -544,7 +551,7 @@ report_jq_record_error :: proc(sh: ^Shared_Query_State, cur_w: ^Query_Worker, me
 	fdisp := meta.file_path if meta.file_path != "" else ex.file_name
 	if fdisp == "" { fdisp = "<stdin>" }
 	msg := cur_w.err_msg if cur_w.err_msg != "" else "execution failed"
-	loc_num := record_error_line_no(cur_w, meta)
+	loc_num := record_error_line_no(sh, cur_w, meta)
 	if cur_w == sh.serial_worker {
 		if sh.osink != nil { _ = out_stream_flush(sh.osink) }
 		if sh.stderr_w.procedure != nil {

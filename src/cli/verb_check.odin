@@ -91,7 +91,7 @@ check_one_file :: proc(
 	if eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated {
 		if eff_fr == .Lines && can_parallel && cur_runner != nil && cur_runner.threads > 0 {
 			prev_f := len(ci_rep.findings) if ci_rep != nil else 0
-			if pcode, handled := check_lines_parallel(o, sc, disp, src, sp, ro, osink, stderr_w, cur_runner, alloc, include_file, skip_release, ci_rep); handled {
+			if pcode, handled := check_lines_parallel(o, sc, disp, src, sp, ro, osink, stderr_w, cur_runner, alloc, include_file, skip_release, ci_rep, is_mapped = v.backing == .Mapped); handled {
 				note_unrecorded(ci_rep, cap_ci_errs, prev_f, pcode, unrecorded_worst)
 				return pcode, false
 			}

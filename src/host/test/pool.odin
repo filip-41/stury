@@ -1,6 +1,7 @@
 package host_test
 
 import "base:intrinsics"
+import "core:os"
 import "core:sync"
 import "core:testing"
 import "core:thread"
@@ -918,4 +919,12 @@ cgroup_subpath_helpers_cases :: proc(t: ^testing.T) {
 		testing.expect(t, !has)
 		testing.expect_value(t, par, "")
 	}
+}
+
+@(test)
+effective_core_count_within_host_bounds :: proc(t: ^testing.T) {
+	util.deadline(t)
+	cores := host.effective_core_count()
+	raw := max(os.get_processor_core_count(), 1)
+	testing.expect(t, cores >= 1 && cores <= raw)
 }

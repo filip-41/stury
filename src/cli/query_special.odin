@@ -407,6 +407,49 @@ run_jq_special :: proc(
 		}
 
 		eff_fr := promote_single_framing(e, fr)
+		if o.slurp && !o.stream && !o.raw_input && !o.where_mode && !file_o.skip_bad &&
+		   e.id == .Json && (eff_fr == .Lines || eff_fr == .Concatenated) &&
+		   ro.budget == {} && len(paths) == 1 && !has_open_err && len(b) > 0 && file_o.json_tolerate == {} {
+			if fit, fiok := rec_loop_open(b, sp, eff_fr, ro, false, disp, io.Writer{}, alloc); fiok {
+				combined, cerr := make([dynamic]u8, 0, len(b) + 2, alloc)
+				fast_ok := cerr == nil
+				if fast_ok {
+					if _, aerr := append(&combined, '['); aerr != nil { fast_ok = false }
+				}
+				n_fast := 0
+				if fast_ok {
+					for rec, _, rerr in rec_loop_next(&fit) {
+						if rerr != nil {
+							fast_ok = false
+							break
+						}
+						if n_fast > 0 {
+							if _, aerr := append(&combined, ','); aerr != nil { fast_ok = false; break }
+						}
+						if _, aerr := append(&combined, ..rec); aerr != nil { fast_ok = false; break }
+						n_fast += 1
+					}
+					if fit.tail_err != nil { fast_ok = false }
+				}
+				rec_loop_close(&fit)
+				if fast_ok {
+					if _, aerr := append(&combined, ']'); aerr != nil { fast_ok = false }
+				}
+				src_taken := false
+				if fast_ok {
+					dv, berr, bok := build_doc_val(&w.h, combined[:], sp, ro, alloc, owns_src = true, src_taken = &src_taken)
+					if berr == nil && bok {
+						if !src_taken { delete(combined) }
+						if arr.kind != .Absent { query.release(&w.h, arr) }
+						arr = dv
+						input_view_release(&v)
+						continue
+					}
+				}
+				if !src_taken { delete(combined) }
+			}
+		}
+
 		it, iok := rec_loop_open(b, sp, eff_fr, ro, file_o.skip_bad || (eff_fr == .Seq && !serr_mode), disp, io.Writer{} if serr_mode else stderr_w, alloc)
 		if !iok {
 			if serr_mode { emit_stream_err(w, it.open_err, disp, b, e.format, emit, cfg, &arr if collect_slurp else nil); input_view_release(&v); continue }

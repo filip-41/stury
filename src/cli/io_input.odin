@@ -8,11 +8,46 @@ import "stury:engine"
 import "stury:lib/core/tape"
 
 MMAP_MIN_BYTES :: 16 * 1024
+MMAP_RELEASE_STEP :: u64(8 << 20)
 
 Input_Backing :: enum u8 {
 	Borrowed,
 	Heap,
 	Mapped,
+}
+
+// Coordinator-thread helper releasing consumed page-aligned prefixes of a `.Mapped` `Input_View`.
+@(private)
+Mmap_Releaser :: struct {
+	data:     []u8,
+	released: u64,
+}
+
+@(private)
+mmap_releaser_init :: proc "contextless" (v: ^Input_View) -> Mmap_Releaser {
+	if v == nil || v.backing != .Mapped || len(v.data) == 0 {
+		return {}
+	}
+	return {data = v.data}
+}
+
+@(private)
+mmap_releaser_cb :: proc(ctx: rawptr, upto: u64) {
+	r := (^Mmap_Releaser)(ctx)
+	if r == nil || len(r.data) == 0 {
+		return
+	}
+	release_readonly_file_prefix(r.data, &r.released, upto)
+}
+
+@(private)
+mmap_releaser_restore :: proc(r: ^Mmap_Releaser) {
+	if r == nil || len(r.data) == 0 || r.released == 0 {
+		return
+	}
+	restore_readonly_file_prefix(r.data, r.released)
+	r.released = 0
+	r.data = nil
 }
 
 Input_View :: struct {

@@ -124,11 +124,38 @@ Numeric_Pred :: struct {
 	ci:             bool,
 }
 
+// Maximum operators in a `Conditional_Whole.pred_ops` compound predicate tree.
+MAX_COND_OPS :: 32
+
+// Compound predicate operator evaluated directly on `tape.Document` in `.Conditional_Whole`.
+Cond_Op_Kind :: enum u8 {
+	None,
+	Compare,  // uses `cmp`
+	Contains, // string path `cmp.path` contains literal string `cmp.literal`
+	Truthy,   // path `cmp.path` is jq-truthy (not null/false/missing)
+	And,      // short-circuit `ops[left] && ops[right]`
+	Or,       // short-circuit `ops[left] || ops[right]`
+	Not,      // `!ops[left]`
+}
+
+Cond_Op :: struct {
+	kind:  Cond_Op_Kind,
+	left:  u16,
+	right: u16,
+	cmp:   Simple_Compare, // used by .Compare, .Contains (path + literal string), .Truthy (path)
+}
+
 Conditional_Whole :: struct {
 	active:      bool,
 	pred_demand: Source_Demand,
 	cmp:         Simple_Compare,
+	pred_ops:    []Cond_Op, // post-order compound predicate; root is `pred_ops[len(pred_ops) - 1]`
 	num_pred:    Numeric_Pred,
+}
+
+// Whether `cw` has a direct tape-level predicate evaluator (single comparison or compound `pred_ops`).
+conditional_has_fast_pred :: proc "contextless" (cw: ^Conditional_Whole) -> bool {
+	return cw != nil && (cw.cmp.op != .None || len(cw.pred_ops) > 0)
 }
 
 // Conjunctive top-level scalar column filter (`col <op> literal`) for columnar RowGroup/RecordBatch pruning.
@@ -338,6 +365,10 @@ destroy_plan :: proc(p: ^Plan) {
 	delete(p.hints.projection.fields, p.allocator)
 	destroy_source_demand(&p.hints.conditional.pred_demand)
 	delete(p.hints.conditional.cmp.path, p.allocator)
+	for op in p.hints.conditional.pred_ops {
+		delete(op.cmp.path, p.allocator)
+	}
+	delete(p.hints.conditional.pred_ops, p.allocator)
 	delete(p.hints.column_preds, p.allocator)
 	p^ = {}
 }

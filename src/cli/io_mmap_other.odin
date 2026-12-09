@@ -24,6 +24,17 @@ map_readonly_file :: proc(_: ^os.File, _: int) -> (data: []u8, handle: rawptr, o
 unmap_readonly_file :: proc(_: []u8, _: rawptr) {}
 
 @(private)
+release_readonly_file_prefix :: proc(_: []u8, _: ^u64, _: u64) {}
+
+@(private)
+restore_readonly_file_prefix :: proc(_: []u8, _: u64) {}
+
+@(private)
+fd_has_buffered_data :: proc(_: ^os.File) -> bool {
+	return false
+}
+
+@(private)
 open_input_path :: proc(path: string, _: runtime.Allocator) -> (^os.File, os.Error) {
 	return os.open(path)
 }

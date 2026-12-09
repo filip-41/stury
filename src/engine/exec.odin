@@ -94,6 +94,7 @@ Exec_Options :: struct {
 	emit_spine_length:       Emit_Total_Proc,
 	pred_eval:               Pred_Doc_Proc,
 	pred_ctx:                rawptr,
+	pred_eval_worker:        Pred_Doc_Proc,
 	direct_num_pred:         Numeric_Pred,
 	direct_tabular_cond:     bool,
 	spine_collect:           Spine_Collect_Proc,
@@ -102,6 +103,8 @@ Exec_Options :: struct {
 	bad_ctx:                 rawptr,
 	workers:                 Worker_Hooks,
 	emit:                    Emitter,
+	release_input:           proc(ctx: rawptr, upto: u64),
+	release_input_ctx:       rawptr,
 	read:                    tape.Options,
 	runner:                  ^tape.Runner,
 	direct_out:              Direct_Output,
@@ -314,6 +317,20 @@ adjust_rec_offset :: proc "contextless" (r: tape.Record, base_off: u64) -> tape.
 }
 
 @(private)
+chunk_read_opts :: #force_inline proc "contextless" (ro: tape.Options, locked_scratch, chunk_alloc: runtime.Allocator, use_arena: bool) -> tape.Options {
+	out := ro
+	out.runner = nil
+	if locked_scratch.procedure != nil {
+		out.scratch = locked_scratch
+	} else if use_arena {
+		out.scratch = chunk_alloc
+	}
+	return out
+}
+
+// Opens a parallel JSON chunk (`tf` in `{.Lines, .Seq}`) without touching bytes before `c.lo`
+// when `k > 0`, so consumed prefixes released via `release_input` are never re-read.
+@(private)
 open_json_chunk_records :: proc(
 	src: []u8,
 	c: tape.Record_Chunk,
@@ -329,16 +346,21 @@ open_json_chunk_records :: proc(
 	err_val: tape.Error,
 ) {
 	chunk_src := src[:c.hi]
-	if tf == .Seq && k > 0 {
-		base_off = c.lo - 1
-		chunk_src = src[base_off:c.hi]
+	if k > 0 {
+		if tf == .Seq {
+			base_off = c.lo - 1
+			chunk_src = src[base_off:c.hi]
+		} else if tf == .Lines {
+			base_off = c.lo
+			chunk_src = src[base_off:c.hi]
+		}
 	}
 	lr = json.records_open(chunk_src, tf, jspec, ro)
 	lr.skip_bad = opts.skip_bad
 	lr.max_bytes = opts.max_bytes
-	if tf == .Lines && k > 0 {
-		lr.pos = c.lo
-		lr.at = .Open
+	// Only chunk 0 may strip a leading UTF-8 BOM; mid-file BOM bytes at `c.lo` must be rejected.
+	if tf == .Lines && k > 0 && lr.pos > 0 {
+		lr.pos = 0
 	}
 	if lr.err != nil {
 		err_val = adjust_err_offset(lr.err, base_off)

@@ -105,7 +105,7 @@ route_opts_for :: proc "contextless" (
 		serial_eval_ctx           = cfg.one_doc || cfg.to_columnar || to_is_yaml || cfg.to_render != .None || (cfg.to_tabular && !par_tabular_ok && !can_direct_tabular_route(o, cfg, plan, sp, total_files)) || (o.sql && (o.budget.steps > 0 || o.budget.memory > 0)),
 		disable_projection_direct = disable_direct_extra || projection_direct_blocked(o, cfg, plan, total_files),
 		disable_spine_parallel    = !has_each_cb,
-		disable_conditional_whole = plan != nil && plan.hints.conditional.cmp.op == .None && !has_pred_cb,
+		disable_conditional_whole = plan != nil && !query.conditional_has_fast_pred(&plan.hints.conditional) && !has_pred_cb,
 	}
 }
 
@@ -162,6 +162,8 @@ make_session_exec_opts :: proc(
 	fidx: int,
 	disp: string,
 	allow_direct_tab := true,
+	release_input: proc(ctx: rawptr, upto: u64) = nil,
+	release_input_ctx: rawptr = nil,
 ) -> stury.Session_Exec_Options {
 	direct_tab_ok := allow_direct_tab && cfg.to_tabular && can_direct_tabular(o, cfg, cfg.to_spec) && !o.exit_status && !o.where_mode
 	direct_tab_cond := direct_tab_ok && !o.dsv_in.no_header && !o.dsv_in.infer && o.dsv_in.comment == 0
@@ -183,6 +185,8 @@ make_session_exec_opts :: proc(
 		bad_ctx               = bad_ctx,
 		file_index            = fidx,
 		file_path             = disp,
+		release_input         = release_input,
+		release_input_ctx     = release_input_ctx,
 		disable_workers       = sh.lang == .Sql && sh.sql_prog != nil && sh.sql_prog.exec_mode == .Pipeline && (o.budget.steps > 0 || o.budget.memory > 0),
 	}
 }
@@ -378,6 +382,8 @@ exec_query_on_bytes :: proc(
 	pin: ^Plan_Pin_State,
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
+	releaser: ^Mmap_Releaser = nil,
+	line_offset: i64 = 0,
 ) -> (res: engine.Exec_Result, pin_code: int) {
 	ro := read_opts_of(o, sp, runner)
 	if o.budget.memory > 0 { ro.scratch = sh.budget_alloc }
@@ -387,6 +393,13 @@ exec_query_on_bytes :: proc(
 	ex.cur_src_last_nl = bytes.last_index_byte(b, '\n') if sh.need_record_index else -1
 	ex.line_scan_pos = 0
 	ex.line_scan_nl = 0
+	ex.line_offset = line_offset
+	ex.mmap_releaser = releaser
+	defer {
+		ex.cur_src = nil
+		ex.mmap_releaser = nil
+		ex.line_offset = 0
+	}
 	if sh.lang == .Jq {
 		ex.hook_ctx = {o = o, file_path = disp, xml_schema_desc = sh.xml_schema_desc, stderr_w = stderr_w, alloc = sh.locked_alloc}
 	}
@@ -397,7 +410,7 @@ exec_query_on_bytes :: proc(
 		is_rec_fr := fr == .Lines || fr == .Seq || fr == .Elements || fr == .Members
 		eff_plan = stury.sql_plan_for_framing(sh.sql_prog, is_rec_fr)
 		has_each_cb = sh.sql_prog.doc_plan.hints.split.kind == .Stream
-		has_pred_cb = eff_plan.hints.conditional.active && eff_plan.hints.conditional.cmp.op == .None
+		has_pred_cb = eff_plan.hints.conditional.active && !query.conditional_has_fast_pred(&eff_plan.hints.conditional)
 	}
 	tab_headed := cfg.to_tabular && ex.tw != nil && engine.dsv_writer_headed(ex.tw)
 	is_par_sql_merge := sh.lang == .Sql && stury.sql_is_parallel_merge_pipeline(sh.sql_prog)
@@ -486,7 +499,8 @@ exec_query_on_bytes :: proc(
 		sh.static_tab_active = true
 		eff_emit = {fn = static_tab_emit, data = &sh.static_tab_sink}
 	}
-	sopts := make_session_exec_opts(o, cfg, eff_plan, sh, eff_emit, ro, runner, bad_cb, bad_ctx, skip_active, fidx, disp, allow_direct_tab = direct_tab_ok || use_static_tab)
+	can_release_input := releaser != nil && len(releaser.data) > 0 && !skip_active && !sh.need_record_index && !o.where_mode && !can_fallback_concat
+	sopts := make_session_exec_opts(o, cfg, eff_plan, sh, eff_emit, ro, runner, bad_cb, bad_ctx, skip_active, fidx, disp, allow_direct_tab = direct_tab_ok || use_static_tab, release_input = mmap_releaser_cb if can_release_input else nil, release_input_ctx = releaser if can_release_input else nil)
 	res = stury.session_execute_bytes(&sh.session, worker, eff_plan, &dec, b, sopts)
 	sh.direct_tab_active, sh.direct_tab.suppress_next_hdr = false, false
 	sh.static_tab_active = false

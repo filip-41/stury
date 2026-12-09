@@ -7,6 +7,7 @@ import "core:io"
 import "core:os"
 import "core:sync"
 import "stury:engine"
+import "stury:host"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:stury"
@@ -254,6 +255,11 @@ stream_stdin_dsv :: proc(
 	return true, false, EXIT_RUNTIME if had_runtime_err else EXIT_OK
 }
 
+@(private = "file")
+PIPE_BATCH_MIN :: 64 * 1024
+@(private = "file")
+PIPE_BATCH_TARGET :: 4 << 20
+
 @(private)
 stream_stdin_delim :: proc(
 	o: ^Options,
@@ -267,6 +273,11 @@ stream_stdin_delim :: proc(
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 	first_rec_out: ^[dynamic]u8 = nil,
+	runner: ^tape.Runner = nil,
+	base_runner: ^tape.Runner = nil,
+	lazy_pool: ^host.Pool = nil,
+	has_lazy_pool: ^bool = nil,
+	parallel_allowed := false,
 ) -> (handled, had_bad: bool, exit_code: int) {
 	if o.each || o.null_input || o.raw_input || o.slurp || o.stream { return false, false, EXIT_OK }
 	sh := sh_of(worker)
@@ -336,14 +347,116 @@ stream_stdin_delim :: proc(
 	defer delete(stage_buf)
 
 	rec_no, line_base, bad_cnt := i64(0), i64(1), 0
+	batch_idx := 0
+	ran_serial_in_batch := false
 	lines_before := i64(0)
 	col_before := i64(0)
 	nl_inc := i64(1 if fr == .Lines else 0)
 	last_had_err := false
-	wex.has_pipe_line = true
+	cur_runner := runner
+	can_par_batch := fr == .Lines && !is_json_pipe && (cur_runner != nil || (parallel_allowed && lazy_pool != nil)) &&
+		!o.where_mode && !o.skip_bad && !o.unbuffered &&
+		o.dups != .All && o.dups != .Refuse && o.dups != .First &&
+		!cfg.to_tabular && cfg.to_render == .None && !cfg.to_columnar && !cfg.one_doc && !cfg.to_non_json &&
+		!o.explain && o.plan_out == "" && o.plan_file == "" &&
+		o.budget.memory == 0 && (plan == nil || len(plan.serial_why) == 0)
 	defer wex.has_pipe_line = false
 
 	for {
+		if can_par_batch {
+			for !bs.eof {
+				rem := byte_stream_unread(&bs)
+				if len(rem) >= PIPE_BATCH_TARGET {
+					break
+				}
+				if len(rem) > 0 && !fd_has_buffered_data(bs.file) {
+					break
+				}
+				if !byte_stream_fill(&bs, no_flush = len(rem) > 0) {
+					break
+				}
+			}
+			if tab_flush_ctx.err_code != EXIT_OK {
+				return true, bad_cnt > 0, tab_flush_ctx.err_code
+			}
+			if bs.err != nil {
+				_ = out_stream_flush(osink)
+				fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(bs.err))
+				return true, bad_cnt > 0, EXIT_USAGE
+			}
+			rem := byte_stream_unread(&bs)
+			if len(rem) == 0 && bs.eof {
+				break
+			}
+			if len(rem) >= PIPE_BATCH_MIN {
+				slice_cap := min(len(rem), PIPE_BATCH_TARGET)
+				if last_nl := bytes.last_index_byte(rem[:slice_cap], '\n'); last_nl >= 0 {
+					batch := rem[:last_nl + 1]
+					if !has_utf8_bom(batch) {
+						if cur_runner == nil && parallel_allowed && lazy_pool != nil {
+							cur_runner = ensure_lazy_pool(base_runner, lazy_pool, has_lazy_pool, o)
+						}
+						if cur_runner != nil && cur_runner.threads > 0 {
+							if first_rec_out != nil && len(first_rec_out^) == 0 {
+								for p := 0; p < len(batch); {
+									nl := bytes.index_byte(batch[p:], '\n')
+									end := (p + nl) if nl >= 0 else len(batch)
+									line := batch[p:end]
+									if len(line) > 0 && line[len(line) - 1] == '\r' {
+										line = line[:len(line) - 1]
+									}
+									if len(bytes.trim_space(line)) > 0 {
+										if len(line) <= 65536 {
+											_, _ = append(first_rec_out, ..line)
+										}
+										break
+									}
+									p = (end + 1) if nl >= 0 else len(batch)
+								}
+							}
+							if ran_serial_in_batch {
+								batch_idx += 1
+								ran_serial_in_batch = false
+							}
+							wex.has_pipe_line = false
+							res, _ := exec_query_on_bytes(o, cfg, plan, sh, worker, osink, emit, qw, cur_runner, batch, "<stdin>", sp, .Lines, batch_idx, 1, nil, nil, stderr_w, alloc, line_offset = line_base - 1)
+							flush_deferred_errs(sh, osink, stderr_w)
+							if osink.failed {
+								return true, bad_cnt > 0, report_out_stream_error(osink, stderr_w)
+							}
+							if res.err == .Halted {
+								return true, bad_cnt > 0, emit_halt_outcome(sh, worker, osink, stderr_w)
+							}
+							if res.err == .Stopped {
+								return true, bad_cnt > 0, EXIT_OK
+							}
+							if res.err == .Read_Error {
+								_ = out_stream_flush(osink)
+								rerr := res.read_err
+								if rerr == nil {
+									sync.mutex_lock(&sh.merge_lock)
+									rerr = sh.merge.read_err
+									sync.mutex_unlock(&sh.merge_lock)
+								}
+								_ = print_tape_error(stderr_w, "<stdin>", rerr, batch, sp, line_offset = line_base - 1)
+								return true, bad_cnt > 0, EXIT_RUNTIME
+							}
+							if res.err != .None {
+								_ = out_stream_flush(osink)
+								return true, bad_cnt > 0, handle_shared_result(o, sh, res, "<stdin>", batch, sp, stderr_w, alloc)
+							}
+							line_base += count_newlines(batch)
+							rec_no += i64(res.records)
+							batch_idx += 1
+							last_had_err = false
+							byte_stream_consume(&bs, len(batch))
+							continue
+						}
+					}
+				}
+			}
+		}
+
 		span: []u8
 		has, had_delim: bool
 		rerr: os.Error
@@ -403,7 +516,9 @@ stream_stdin_delim :: proc(
 		} else {
 			cur_line = line_base if had_delim else (line_base - 1)
 		}
-		meta := engine.Record_Meta{file_index = 0, file_path = "<stdin>", record_index = u64(rec_no - 1), raw_bytes = span}
+		ran_serial_in_batch = true
+		meta := engine.Record_Meta{file_index = batch_idx, file_path = "<stdin>", record_index = u64(rec_no - 1), raw_bytes = span}
+		wex.has_pipe_line = true
 		wex.file_name, wex.hook_ctx.file_path, wex.hook_ctx.line_number = "<stdin>", "<stdin>", cur_line
 
 		if fr == .Seq && len(span) > 0 {

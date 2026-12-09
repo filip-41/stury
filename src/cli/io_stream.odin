@@ -23,6 +23,7 @@ Byte_Stream :: struct {
 	buf:               [dynamic]u8,
 	off:               int,
 	eof:               bool,
+	bulk_read:         bool,
 	err:               os.Error,
 	flush_before_read: ^Out_Stream,
 	before_read_fn:    proc(rawptr),
@@ -99,23 +100,29 @@ byte_stream_consume :: proc(bs: ^Byte_Stream, n: int) {
 }
 
 @(private)
-byte_stream_fill :: proc(bs: ^Byte_Stream) -> bool {
+byte_stream_fill :: proc(bs: ^Byte_Stream, no_flush := false) -> bool {
 	if bs.eof || bs.file == nil { return false }
-	if bs.before_read_fn != nil {
-		bs.before_read_fn(bs.before_read_data)
-	}
-	if bs.flush_before_read != nil && bs.flush_before_read.cursor > 0 {
-		_ = out_stream_flush(bs.flush_before_read)
+	if !no_flush {
+		if bs.before_read_fn != nil {
+			bs.before_read_fn(bs.before_read_data)
+		}
+		if bs.flush_before_read != nil && bs.flush_before_read.cursor > 0 {
+			_ = out_stream_flush(bs.flush_before_read)
+		}
 	}
 	byte_stream_compact(bs, force = true)
 	old_len := len(bs.buf)
-	if rerr := non_zero_reserve(&bs.buf, old_len + 65536); rerr != nil {
+	want := (1 << 20) if bs.bulk_read else (64 * 1024)
+	if rerr := non_zero_reserve(&bs.buf, old_len + want); rerr != nil {
 		bs.err = rerr
 		bs.eof = true
 		return false
 	}
-	n, err := os.read(bs.file, raw_data(bs.buf)[old_len:old_len + 65536])
+	n, err := os.read(bs.file, raw_data(bs.buf)[old_len:old_len + want])
 	if n > 0 {
+		if n >= 64 * 1024 {
+			bs.bulk_read = true
+		}
 		non_zero_resize(&bs.buf, old_len + n)
 		return true
 	}

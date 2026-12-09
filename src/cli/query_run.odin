@@ -413,7 +413,7 @@ run_query :: proc(
 			first_rec: [dynamic]u8
 			if want_tty_hint { first_rec.allocator = alloc }
 			defer delete(first_rec)
-			if handled, bad_s, scode := stream_stdin_delim(o, &cfg, plan_ptr, worker, &osink, emit, &qw, &pin, stderr_w, alloc, &first_rec if want_tty_hint else nil); handled {
+			if handled, bad_s, scode := stream_stdin_delim(o, &cfg, plan_ptr, worker, &osink, emit, &qw, &pin, stderr_w, alloc, &first_rec if want_tty_hint else nil, runner, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed); handled {
 				scode = flush_and_teardown(worker, &osink, stderr_w, alloc, scode, scode == EXIT_OK && !(bad_s && o.skip_bad))
 				if qw.write_failed { return EXIT_USAGE }
 				if scode != EXIT_OK {
@@ -556,7 +556,11 @@ run_query :: proc(
 		cur_runner := ensure_lazy_pool(base_runner, &lazy_pool, &has_lazy_pool, &file_o, size_hint) if (runner == nil && parallel_allowed && len(b) >= eff_min_bytes) else runner
 		skip_release := fast_exit && fidx == len(paths) - 1
 
-		res, pin_code := exec_query_on_bytes(&file_o, &cfg, plan_ptr, sh, worker, &osink, emit, &qw, cur_runner, b, disp, sp, fr, fidx, len(paths), &bad_ctx, &pin, stderr_w, alloc)
+		releaser := mmap_releaser_init(&v)
+		res, pin_code := exec_query_on_bytes(&file_o, &cfg, plan_ptr, sh, worker, &osink, emit, &qw, cur_runner, b, disp, sp, fr, fidx, len(paths), &bad_ctx, &pin, stderr_w, alloc, releaser = &releaser)
+		if releaser.released > 0 && (want_tty_hint || (res.err != .None && res.err != .Stopped)) {
+			mmap_releaser_restore(&releaser)
+		}
 		flush_deferred_errs(sh, &osink, stderr_w)
 		if pin_code != EXIT_OK {
 			if !skip_release { input_view_release(&v) }

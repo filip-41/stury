@@ -470,6 +470,106 @@ extract_numeric_pred :: proc "contextless" (pred: ^Node) -> query.Numeric_Pred {
 }
 
 @(private = "file")
+extract_scalar_literal :: proc "contextless" (n: ^Node) -> (v: query.Value, ok: bool) {
+	if n == nil {
+		return
+	}
+	if n.kind == .Literal {
+		t := query.type_of(n.value)
+		if t != .Array && t != .Object {
+			return n.value, true
+		}
+		return
+	}
+	if n.kind == .Neg {
+		iv, fv, is_int, nok := extract_const_number(n)
+		if nok {
+			return query.int_value(iv) if is_int else query.double_value(fv), true
+		}
+	}
+	return
+}
+
+@(private = "file")
+is_builtin_fn :: proc "contextless" (n: ^Node, fn: Value_Fn, arity: int) -> bool {
+	return n != nil && n.kind == .Call && n.ref.kind == .None && n.builtin != nil && n.builtin.fn == fn && len(n.args) == arity
+}
+
+// Extracts a compound boolean predicate into post-order `ops` (in `scratch`), returning root index.
+@(private = "file")
+extract_cond_op :: proc(n: ^Node, ops: ^[dynamic]query.Cond_Op, scratch: runtime.Allocator) -> (idx: u16, ok: bool) {
+	if n == nil || len(ops) >= query.MAX_COND_OPS {
+		return 0, false
+	}
+	#partial switch n.kind {
+	case .And, .Or:
+		l, lok := extract_cond_op(n.a, ops, scratch)
+		if !lok {
+			return 0, false
+		}
+		r, rok := extract_cond_op(n.b, ops, scratch)
+		if !rok || len(ops) >= query.MAX_COND_OPS {
+			return 0, false
+		}
+		append(ops, query.Cond_Op{kind = .And if n.kind == .And else .Or, left = l, right = r})
+		return u16(len(ops) - 1), true
+	case .Pipe:
+		if is_builtin_fn(n.b, v_not, 0) {
+			sub, sok := extract_cond_op(n.a, ops, scratch)
+			if !sok || len(ops) >= query.MAX_COND_OPS {
+				return 0, false
+			}
+			append(ops, query.Cond_Op{kind = .Not, left = sub})
+			return u16(len(ops) - 1), true
+		}
+		if is_builtin_fn(n.b, v_contains, 1) && n.b.args[0] != nil && n.b.args[0].kind == .Literal && query.type_of(n.b.args[0].value) == .String {
+			steps := make([dynamic]tape.Step, 0, 4, scratch)
+			if collect_static_steps(n.a, &steps, .Any_Idx) {
+				append(ops, query.Cond_Op{kind = .Contains, cmp = {path = steps[:], literal = n.b.args[0].value}})
+				return u16(len(ops) - 1), true
+			}
+		}
+		return 0, false
+	case .Call:
+		if is_builtin_fn(n, v_contains, 1) && n.args[0] != nil && n.args[0].kind == .Literal && query.type_of(n.args[0].value) == .String {
+			append(ops, query.Cond_Op{kind = .Contains, cmp = {literal = n.args[0].value}})
+			return u16(len(ops) - 1), true
+		}
+		if is_builtin_fn(n, v_not, 0) && len(ops) + 2 <= query.MAX_COND_OPS {
+			append(ops, query.Cond_Op{kind = .Truthy})
+			t_idx := u16(len(ops) - 1)
+			append(ops, query.Cond_Op{kind = .Not, left = t_idx})
+			return u16(len(ops) - 1), true
+		}
+		return 0, false
+	case .Binary:
+		if n.op < .Eq || n.op > .Ge {
+			return 0, false
+		}
+		cmp_op := query.Compare_Op(int(n.op) - int(Op.Eq) + int(query.Compare_Op.Eq))
+		steps := make([dynamic]tape.Step, 0, 4, scratch)
+		if lit, lok := extract_scalar_literal(n.b); lok && collect_static_steps(n.a, &steps, .Any_Idx) {
+			append(ops, query.Cond_Op{kind = .Compare, cmp = {path = steps[:], op = cmp_op, literal = lit}})
+			return u16(len(ops) - 1), true
+		}
+		clear(&steps)
+		if lit, lok := extract_scalar_literal(n.a); lok && collect_static_steps(n.b, &steps, .Any_Idx) {
+			append(ops, query.Cond_Op{kind = .Compare, cmp = {path = steps[:], op = flip_compare_op(cmp_op), literal = lit}})
+			return u16(len(ops) - 1), true
+		}
+		return 0, false
+	case .Field, .Index:
+		steps := make([dynamic]tape.Step, 0, 4, scratch)
+		if collect_static_steps(n, &steps, .Any_Idx) && len(steps) > 0 {
+			append(ops, query.Cond_Op{kind = .Truthy, cmp = {path = steps[:]}})
+			return u16(len(ops) - 1), true
+		}
+		return 0, false
+	}
+	return 0, false
+}
+
+@(private = "file")
 extract_conditional :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, allocator: runtime.Allocator) {
 	if body.kind != .Call || body.ref.kind != .None || body.builtin == nil || body.builtin.op != .Select || len(body.args) != 1 {
 		return
@@ -478,21 +578,36 @@ extract_conditional :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, allocator: r
 	plan.hints.conditional.active = true
 	plan.hints.conditional.pred_demand = finalize_need(a, demand_node(a, pred, grain_need(a, .Exists), nil), allocator)
 	plan.pred_body = pred
-	if pred.kind == .Binary && pred.op >= .Eq && pred.op <= .Ge && pred.b.kind == .Literal {
-		if t := query.type_of(pred.b.value); t != .Array && t != .Object {
-			steps := make([dynamic]tape.Step, 0, 4, a.scratch)
-			if collect_static_steps(pred.a, &steps, .Any_Idx) && len(steps) > 0 {
-				if cloned, cerr := slice.clone(steps[:], allocator); cerr == nil {
-					plan.hints.conditional.cmp = {
-						path    = cloned,
-						op      = query.Compare_Op(int(pred.op) - int(Op.Eq) + int(query.Compare_Op.Eq)),
-						literal = pred.b.value,
+	ops := make([dynamic]query.Cond_Op, 0, 8, a.scratch)
+	if _, ok := extract_cond_op(pred, &ops, a.scratch); ok && len(ops) > 0 {
+		if len(ops) == 1 && ops[0].kind == .Compare && len(ops[0].cmp.path) > 0 {
+			if cloned, cerr := slice.clone(ops[0].cmp.path, allocator); cerr == nil {
+				plan.hints.conditional.cmp = ops[0].cmp
+				plan.hints.conditional.cmp.path = cloned
+			}
+		} else if out, oerr := make([]query.Cond_Op, len(ops), allocator); oerr == nil {
+			cloned_ok := true
+			for op, i in ops {
+				out[i] = op
+				if len(op.cmp.path) > 0 {
+					cloned, cerr := slice.clone(op.cmp.path, allocator)
+					if cerr != nil {
+						for j in 0 ..< i {
+							delete(out[j].cmp.path, allocator)
+						}
+						delete(out, allocator)
+						cloned_ok = false
+						break
 					}
+					out[i].cmp.path = cloned
 				}
+			}
+			if cloned_ok {
+				plan.hints.conditional.pred_ops = out
 			}
 		}
 	}
-	if plan.hints.conditional.cmp.op == .None {
+	if !query.conditional_has_fast_pred(&plan.hints.conditional) {
 		plan.hints.conditional.num_pred = extract_numeric_pred(pred)
 	}
 }

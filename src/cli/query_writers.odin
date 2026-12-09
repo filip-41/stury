@@ -326,7 +326,7 @@ try_run_files_parallel :: proc(
 	runner := ensure_lazy_pool(base_runner, lazy_pool, has_lazy_pool, o)
 	if o.explain || o.plan_out != "" || o.plan_file != "" {
 		has_each_cb := sh.sql_prog.doc_plan.hints.split.kind == .Stream if sh.lang == .Sql else (sh.each_prog != nil)
-		has_pred_cb := (plan_ptr.hints.conditional.active && plan_ptr.hints.conditional.cmp.op == .None) if sh.lang == .Sql else (sh.pred_prog != nil)
+		has_pred_cb := (plan_ptr.hints.conditional.active && !query.conditional_has_fast_pred(&plan_ptr.hints.conditional)) if sh.lang == .Sql else (sh.pred_prog != nil)
 		fdec, _ := decide_file_route(o, cfg, plan_ptr, finputs[0].spec, finputs[0].framing, len(finputs[0].src), runner, len(finputs), has_each_cb, has_pred_cb, stderr_w, alloc)
 		if pcode := plan_pin_apply(pin, &fdec, stderr_w, alloc); pcode != EXIT_OK { return pcode, true }
 	}

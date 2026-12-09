@@ -2,6 +2,7 @@ package engine
 
 import "base:intrinsics"
 import "base:runtime"
+import "core:bytes"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
@@ -17,7 +18,7 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 	cw := &plan.hints.conditional
 	num_pred := opts.direct_num_pred if opts.direct_num_pred.active else cw.num_pred
 	can_dsv_num := num_pred.active && .Tabular_Header in dec.entry.caps && dec.framing == .Lines && opts.coalesce_emit && (opts.direct_tabular_cond || opts.fast_json != .None)
-	if !cw.active || (cw.cmp.op == .None && opts.pred_eval == nil && !can_dsv_num) || dec.keep_origins || dups_needs_build(dec.entry, opts.read.dups) {
+	if !cw.active || (!query.conditional_has_fast_pred(cw) && opts.pred_eval == nil && !can_dsv_num) || dec.keep_origins || dups_needs_build(dec.entry, opts.read.dups) {
 		fb := opts^
 		fb.fast_json = .None
 		return exec_whole(dec, src, &fb) if dec.framing == .Single else exec_records(plan, dec, src, &fb, dec.parallel)
@@ -138,10 +139,17 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 
 			sub: Exec_Result
 			ok: bool
+			eff_opts := opts
+			fb_opts: Exec_Options = ---
+			if intrinsics.expect(wrong || is_tainted, false) {
+				fb_opts = opts^
+				fb_opts.fast_json = .None
+				eff_opts = &fb_opts
+			}
 			if .Tabular_Header in dec.entry.caps && len(raw) > 0 {
-				sub, ok = exec_single_dsv_row_reused(&dsv_reb, dec, src, dsv_header_end, r_info, raw, meta, opts), true
+				sub, ok = exec_single_dsv_row_reused(&dsv_reb, dec, src, dsv_header_end, r_info, raw, meta, eff_opts), true
 			} else {
-				sub, ok = rerun_record_whole(dec, src, dsv_header_end, raw, nil, meta, opts)
+				sub, ok = rerun_record_whole(dec, src, dsv_header_end, raw, nil, meta, eff_opts)
 			}
 			if !ok {
 				res.err = .Failed if (wrong || is_tainted) else .Unsupported
@@ -163,6 +171,29 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 	return res
 }
 
+@(private = "file")
+ensure_pred_heap :: #force_inline proc(pred_heap: ^query.Heap, ready: ^bool, alloc: runtime.Allocator) {
+	if !ready^ {
+		query.heap_init(pred_heap, alloc)
+		ready^ = true
+	}
+}
+
+@(private = "file")
+eval_compare_doc :: #force_inline proc(
+	doc: ^tape.Document,
+	cmp: ^query.Simple_Compare,
+	opts: ^Exec_Options,
+	pred_heap: ^query.Heap,
+	pred_heap_ready: ^bool,
+) -> (matched: bool, wrong_kind: bool, err: Exec_Error) {
+	if m, w, e, handled := eval_simple_compare_fast(doc, cmp, opts.read.dups, opts.allocator); handled {
+		return m, w, e
+	}
+	ensure_pred_heap(pred_heap, pred_heap_ready, opts.allocator)
+	return eval_simple_compare(pred_heap, doc, cmp^)
+}
+
 @(private)
 eval_predicate_doc :: proc(
 	doc: ^tape.Document,
@@ -173,6 +204,9 @@ eval_predicate_doc :: proc(
 	pred_heap_ready: ^bool,
 ) -> (matched: bool, wrong_kind: bool, err: Exec_Error) {
 	if cw.cmp.op == .None {
+		if len(cw.pred_ops) > 0 {
+			return eval_cond_op(doc, cw.pred_ops, len(cw.pred_ops) - 1, opts, pred_heap, pred_heap_ready)
+		}
 		if opts.pred_eval == nil {
 			if opts.direct_num_pred.active || cw.num_pred.active {
 				return false, true, .None
@@ -182,14 +216,7 @@ eval_predicate_doc :: proc(
 		m, e := opts.pred_eval(opts.pred_ctx, doc, meta)
 		return m, false, e
 	}
-	if m, w, e, handled := eval_simple_compare_fast(doc, cw.cmp, opts.read.dups, opts.allocator); handled {
-		return m, w, e
-	}
-	if !pred_heap_ready^ {
-		query.heap_init(pred_heap, opts.allocator)
-		pred_heap_ready^ = true
-	}
-	return eval_simple_compare(pred_heap, doc, cw.cmp)
+	return eval_compare_doc(doc, &cw.cmp, opts, pred_heap, pred_heap_ready)
 }
 
 @(private)
@@ -259,18 +286,17 @@ find_object_member_ci :: proc(doc: ^tape.Document, obj: tape.Node_Index, name: s
 }
 
 @(private = "file")
-eval_simple_compare_fast :: proc(
+resolve_simple_path :: #force_inline proc(
 	doc: ^tape.Document,
-	cmp: query.Simple_Compare,
-	dups: tape.Duplicates = .Default,
-	alloc := context.allocator,
-) -> (matched: bool, wrong_kind: bool, err: Exec_Error, handled: bool) {
-	if len(doc.nodes) == 0 || doc.format == nil || .Binary in doc.format.caps {
-		return false, false, .None, false
+	cmp: ^query.Simple_Compare,
+	dups: tape.Duplicates,
+	alloc: runtime.Allocator,
+) -> (cur: tape.Node_Index, is_null: bool, wrong_kind: bool, err: Exec_Error, handled: bool) {
+	if len(doc.nodes) == 0 || doc.format == nil || .Binary in doc.format.caps || doc.format.dups == .Group {
+		return 0, false, false, .None, false
 	}
 	r := tape.Reader{doc = doc}
-	cur := tape.ROOT
-	is_null := false
+	cur = tape.ROOT
 	for step in cmp.path {
 		if is_null {
 			break
@@ -285,16 +311,16 @@ eval_simple_compare_fast :: proc(
 		switch s in step {
 		case tape.Name:
 			if k != .Object {
-				return false, true, .None, true
+				return 0, false, true, .None, true
 			}
 			next, p = tape.member(r, cur, string(s), dups)
 		case tape.Index:
 			if k != .Array {
-				return false, true, .None, true
+				return 0, false, true, .None, true
 			}
 			next, p = tape.element(r, cur, int(s))
 		case tape.All, tape.Slice, tape.Descend:
-			return false, true, .None, true
+			return 0, false, true, .None, true
 		}
 		switch p {
 		case .Found:
@@ -307,25 +333,159 @@ eval_simple_compare_fast :: proc(
 						continue
 					}
 					if cmp.strict_columns {
-						return false, true, .None, true
+						return 0, false, true, .None, true
 					}
 					is_null = true
 					continue
 				}
 			}
 			if cmp.strict_columns || cmp.ci {
-				return false, true, .None, true
+				return 0, false, true, .None, true
 			}
 			is_null = true
 		case .Wrong_Kind:
-			return false, true, .None, true
+			return 0, false, true, .None, true
 		case .Not_Loaded:
-			return false, false, .Tainted, true
+			return 0, false, false, .Tainted, true
 		}
+	}
+	return cur, is_null, false, .None, true
+}
+
+@(private = "file")
+eval_cond_op :: proc(
+	doc: ^tape.Document,
+	ops: []query.Cond_Op,
+	idx: int,
+	opts: ^Exec_Options,
+	pred_heap: ^query.Heap,
+	pred_heap_ready: ^bool,
+	depth := 0,
+) -> (matched: bool, wrong_kind: bool, err: Exec_Error) {
+	if idx < 0 || idx >= len(ops) || depth > query.MAX_COND_OPS {
+		return false, true, .None
+	}
+	op := &ops[idx]
+	switch op.kind {
+	case .None:
+		return false, true, .None
+	case .Compare:
+		return eval_compare_doc(doc, &op.cmp, opts, pred_heap, pred_heap_ready)
+	case .Contains:
+		if m, w, e, handled := eval_cond_contains_fast(doc, &op.cmp, opts.read.dups, opts.allocator); handled {
+			return m, w, e
+		}
+		ensure_pred_heap(pred_heap, pred_heap_ready, opts.allocator)
+		return eval_cond_contains_slow(pred_heap, doc, op.cmp)
+	case .Truthy:
+		if m, w, e, handled := eval_cond_truthy_fast(doc, &op.cmp, opts.read.dups, opts.allocator); handled {
+			return m, w, e
+		}
+		ensure_pred_heap(pred_heap, pred_heap_ready, opts.allocator)
+		return eval_cond_truthy_slow(pred_heap, doc, op.cmp)
+	case .And:
+		lm, lw, le := eval_cond_op(doc, ops, int(op.left), opts, pred_heap, pred_heap_ready, depth + 1)
+		if lw || le != .None || !lm {
+			return false, lw, le
+		}
+		return eval_cond_op(doc, ops, int(op.right), opts, pred_heap, pred_heap_ready, depth + 1)
+	case .Or:
+		lm, lw, le := eval_cond_op(doc, ops, int(op.left), opts, pred_heap, pred_heap_ready, depth + 1)
+		if lw || le != .None || lm {
+			return lm, lw, le
+		}
+		return eval_cond_op(doc, ops, int(op.right), opts, pred_heap, pred_heap_ready, depth + 1)
+	case .Not:
+		lm, lw, le := eval_cond_op(doc, ops, int(op.left), opts, pred_heap, pred_heap_ready, depth + 1)
+		if lw || le != .None {
+			return false, lw, le
+		}
+		return !lm, false, .None
+	}
+	return false, true, .None
+}
+
+@(private = "file")
+eval_cond_contains_fast :: proc(
+	doc: ^tape.Document,
+	cmp: ^query.Simple_Compare,
+	dups: tape.Duplicates,
+	alloc: runtime.Allocator,
+) -> (matched: bool, wrong_kind: bool, err: Exec_Error, handled: bool) {
+	cur, is_null, wk, rerr, ok := resolve_simple_path(doc, cmp, dups, alloc)
+	if !ok {
+		return false, false, .None, false
+	}
+	if wk || rerr != .None {
+		return false, wk, rerr, true
+	}
+	if is_null {
+		return false, true, .None, true
+	}
+	t := doc.nodes[cur]
+	if t.kind != .String && t.kind != .Plain {
+		return false, true, .None, true
+	}
+	needle := transmute([]u8)query.text_of(cmp.literal)
+	if t.spelling & tape.SPELLING_DECODE == 0 {
+		return bytes.contains(tape.span_bytes(doc, t.lo, t.n), needle), false, .None, true
+	}
+	stack_buf: [512]u8 = ---
+	if s, dok := tape.node_text(doc, cur, stack_buf[:]); dok {
+		return bytes.contains(transmute([]u8)s, needle), false, .None, true
+	}
+	room := tape.text_room(doc, cur)
+	if room > 0 {
+		buf, aerr := make([]u8, room, alloc)
+		if aerr != nil {
+			return false, false, .No_Memory, true
+		}
+		defer delete(buf, alloc)
+		if s, dok := tape.node_text(doc, cur, buf); dok {
+			return bytes.contains(transmute([]u8)s, needle), false, .None, true
+		}
+	}
+	return false, false, .None, false
+}
+
+@(private = "file")
+eval_cond_truthy_fast :: proc(
+	doc: ^tape.Document,
+	cmp: ^query.Simple_Compare,
+	dups: tape.Duplicates,
+	alloc: runtime.Allocator,
+) -> (matched: bool, wrong_kind: bool, err: Exec_Error, handled: bool) {
+	cur, is_null, wk, rerr, ok := resolve_simple_path(doc, cmp, dups, alloc)
+	if !ok {
+		return false, false, .None, false
+	}
+	if wk || rerr != .None {
+		return false, wk, rerr, true
+	}
+	if is_null {
+		return false, false, .None, true
+	}
+	k := doc.nodes[cur].kind
+	return k != .Null && k != .False, false, .None, true
+}
+
+@(private = "file")
+eval_simple_compare_fast :: proc(
+	doc: ^tape.Document,
+	cmp: ^query.Simple_Compare,
+	dups: tape.Duplicates = .Default,
+	alloc := context.allocator,
+) -> (matched: bool, wrong_kind: bool, err: Exec_Error, handled: bool) {
+	cur, is_null, wk, rerr, ok := resolve_simple_path(doc, cmp, dups, alloc)
+	if !ok {
+		return false, false, .None, false
+	}
+	if wk || rerr != .None {
+		return false, wk, rerr, true
 	}
 
 	lit_type := query.type_of(cmp.literal)
-	if nm, slow, nh := compare_null_prologue(is_null || doc.nodes[cur].kind == .Null, lit_type, cmp); nh {
+	if nm, slow, nh := compare_null_prologue(is_null || doc.nodes[cur].kind == .Null, lit_type, cmp^); nh {
 		return nm, false, .None, !slow
 	}
 
@@ -383,28 +543,28 @@ eval_simple_compare_fast :: proc(
 }
 
 @(private = "file")
-eval_simple_compare :: proc(
+resolve_heap_path :: proc(
 	h: ^query.Heap,
 	doc: ^tape.Document,
 	cmp: query.Simple_Compare,
-) -> (matched: bool, wrong_kind: bool, err: Exec_Error) {
+) -> (cur: query.Value, wrong_kind: bool, err: Exec_Error) {
 	h.tainted = false
 	query.clear_error(h)
 
-	cur, st := query.document_value(h, doc^, owned = false)
+	v, st := query.document_value(h, doc^, owned = false)
 	if st != .Ok {
-		return false, false, .Failed
+		return query.ABSENT, false, .Failed
 	}
-	defer query.release(h, cur)
 	if h.tainted {
-		return false, false, .Tainted
+		query.release(h, v)
+		return query.ABSENT, false, .Tainted
 	}
 
 	for step in cmp.path {
-		tt := query.type_of(cur)
+		tt := query.type_of(v)
 		if tt == .Null || tt == .Absent {
-			query.release(h, cur)
-			cur = query.NULL
+			query.release(h, v)
+			v = query.NULL
 			break
 		}
 		next: query.Value
@@ -412,36 +572,87 @@ eval_simple_compare :: proc(
 		switch s in step {
 		case tape.Name:
 			if tt != .Object {
-				return false, true, .None
+				query.release(h, v)
+				return query.ABSENT, true, .None
 			}
-			next, nst = query.member(h, cur, string(s))
+			next, nst = query.member(h, v, string(s))
 		case tape.Index:
 			if tt != .Array {
-				return false, true, .None
+				query.release(h, v)
+				return query.ABSENT, true, .None
 			}
-			next, nst = query.element(h, cur, int(s))
+			next, nst = query.element(h, v, int(s))
 		case tape.All, tape.Slice, tape.Descend:
-			return false, true, .None
+			query.release(h, v)
+			return query.ABSENT, true, .None
 		}
-		query.release(h, cur)
-		cur = next
+		query.release(h, v)
+		v = next
 		if h.tainted {
-			return false, false, .Tainted
+			query.release(h, v)
+			return query.ABSENT, false, .Tainted
 		}
 		if nst != .Ok {
 			query.clear_error(h)
-			return false, true, .None
+			query.release(h, v)
+			return query.ABSENT, true, .None
 		}
-		if cur.kind == .Absent {
+		if v.kind == .Absent {
 			if cmp.strict_columns || cmp.ci {
-				query.release(h, cur)
-				return false, true, .None
+				query.release(h, v)
+				return query.ABSENT, true, .None
 			}
-			query.release(h, cur)
-			cur = query.NULL
+			query.release(h, v)
+			v = query.NULL
 			break
 		}
 	}
+	return v, false, .None
+}
+
+@(private = "file")
+eval_cond_contains_slow :: proc(
+	h: ^query.Heap,
+	doc: ^tape.Document,
+	cmp: query.Simple_Compare,
+) -> (matched: bool, wrong_kind: bool, err: Exec_Error) {
+	cur, wk, rerr := resolve_heap_path(h, doc, cmp)
+	if wk || rerr != .None {
+		return false, wk, rerr
+	}
+	defer query.release(h, cur)
+	if query.type_of(cur) != .String {
+		return false, true, .None
+	}
+	return bytes.contains(transmute([]u8)query.text_of(cur), transmute([]u8)query.text_of(cmp.literal)), false, .None
+}
+
+@(private = "file")
+eval_cond_truthy_slow :: proc(
+	h: ^query.Heap,
+	doc: ^tape.Document,
+	cmp: query.Simple_Compare,
+) -> (matched: bool, wrong_kind: bool, err: Exec_Error) {
+	cur, wk, rerr := resolve_heap_path(h, doc, cmp)
+	if wk || rerr != .None {
+		return false, wk, rerr
+	}
+	defer query.release(h, cur)
+	t := query.type_of(cur)
+	return t != .Null && t != .Absent && t != .False, false, .None
+}
+
+@(private = "file")
+eval_simple_compare :: proc(
+	h: ^query.Heap,
+	doc: ^tape.Document,
+	cmp: query.Simple_Compare,
+) -> (matched: bool, wrong_kind: bool, err: Exec_Error) {
+	cur, wk, rerr := resolve_heap_path(h, doc, cmp)
+	if wk || rerr != .None {
+		return false, wk, rerr
+	}
+	defer query.release(h, cur)
 
 	if intrinsics.expect(cmp.sql_nulls, false) {
 		ct, lt := query.type_of(cur), query.type_of(cmp.literal)

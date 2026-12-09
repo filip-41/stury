@@ -1,0 +1,324 @@
+package jq_tests
+
+import "core:mem/virtual"
+import "core:testing"
+import "stury:formats/json"
+import "stury:lang/jq"
+import "stury:lib/core/tape"
+import "stury:lib/query"
+import "stury:testkit"
+
+@(private = "file")
+analyze_walk_src :: proc(t: ^testing.T, src: string) -> (^jq.Program, jq.Plan) {
+	prog, errs := jq.compile(src)
+	testing.expectf(t, len(errs) == 0, "compile %q failed: %v", src, errs)
+	return prog, jq.analyze(prog)
+}
+
+@(test)
+plan_compound_conditional_ops :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	arena: virtual.Arena
+	testing.expect(t, suite_arena(&arena) == nil)
+	defer virtual.arena_destroy(&arena)
+	context.allocator = virtual.arena_allocator(&arena)
+
+	// Single comparisons (including flipped and negative literals) promote directly into `cw.cmp`.
+	Single_Case :: struct {
+		src: string,
+		op:  query.Compare_Op,
+	}
+	for c in ([?]Single_Case{
+		{`select(.status == "ok")`, .Eq},
+		{`select(400 <= .status)`, .Ge},
+		{`select(.temp < -10)`, .Lt},
+	}) {
+		prog, plan := analyze_walk_src(t, c.src)
+		cw := &plan.hints.conditional
+		testing.expect(t, cw.active)
+		testing.expect(t, query.conditional_has_fast_pred(cw))
+		testing.expect_value(t, cw.cmp.op, c.op)
+		testing.expect_value(t, len(cw.pred_ops), 0)
+		jq.destroy_plan(&plan)
+		jq.destroy_program(prog)
+	}
+
+	// Compound `and`, `or`, `contains`, and `not` extract into `pred_ops`.
+	Extract_Case :: struct {
+		src:       string,
+		root_kind: query.Cond_Op_Kind,
+		min_ops:   int,
+	}
+	cases := [?]Extract_Case{
+		{`select(.service == "shipping" and .status >= 400)`, .And, 3},
+		{`select(.service == "shipping" or .service == "payments")`, .Or, 3},
+		{`select(.msg | contains("timeout"))`, .Contains, 1},
+		{`select(contains("timeout"))`, .Contains, 1},
+		{`select(.ok | not)`, .Not, 2},
+		{`select(not)`, .Not, 2},
+		{`select((.ok | not) and .status >= 500)`, .And, 4},
+		{`select(.a == 1 and (.bad | contains("x")))`, .And, 3},
+	}
+	for c in cases {
+		prog, plan := analyze_walk_src(t, c.src)
+		cw := &plan.hints.conditional
+		testing.expectf(t, cw.active, "%s: expected conditional active", c.src)
+		testing.expectf(t, query.conditional_has_fast_pred(cw), "%s: expected fast pred", c.src)
+		testing.expectf(t, cw.cmp.op == .None, "%s: expected cmp.op == .None", c.src)
+		testing.expectf(t, len(cw.pred_ops) >= c.min_ops, "%s: got %d ops, want >= %d", c.src, len(cw.pred_ops), c.min_ops)
+		if len(cw.pred_ops) > 0 {
+			testing.expectf(t, cw.pred_ops[len(cw.pred_ops) - 1].kind == c.root_kind, "%s: got root %v, want %v", c.src, cw.pred_ops[len(cw.pred_ops) - 1].kind, c.root_kind)
+		}
+		jq.destroy_plan(&plan)
+		jq.destroy_program(prog)
+	}
+
+	// Non-extractable predicates leave `pred_ops` empty and `conditional_has_fast_pred == false`.
+	for src in ([?]string{
+		`select(.a == .b)`,
+		`select(.msg | contains(.pat))`,
+		`select(.ok? and .x == 1)`,
+		`select(.qty | tonumber >= 9000)`,
+	}) {
+		prog, plan := analyze_walk_src(t, src)
+		testing.expectf(t, !query.conditional_has_fast_pred(&plan.hints.conditional), "%s: unexpected fast pred", src)
+		jq.destroy_plan(&plan)
+		jq.destroy_program(prog)
+	}
+}
+
+@(test)
+native_walk_semantics_and_edge_cases :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	arena: virtual.Arena
+	testing.expect(t, suite_arena(&arena) == nil)
+	defer virtual.arena_destroy(&arena)
+	context.allocator = virtual.arena_allocator(&arena)
+
+	Case_Pair :: struct {
+		prog:  string,
+		input: string,
+		want:  string,
+	}
+	cases := [?]Case_Pair{
+		// Type-guard skip + boolean flip on mixed nested JSON (both untouched subtrees and dirty paths).
+		{
+			`walk(if type == "boolean" then not else . end)`,
+			`{"a":{"s":"hello","n":42,"arr":[1,2,3]},"b":[true,{"k":false,"keep":{"x":"y"}}],"c":null}`,
+			`{"a":{"s":"hello","n":42,"arr":[1,2,3]},"b":[false,{"k":true,"keep":{"x":"y"}}],"c":null}`,
+		},
+		// Omitted `else` branch.
+		{
+			`walk(if type == "boolean" then not end)`,
+			`[true,false,1,"x",{"ok":true}]`,
+			`[false,true,1,"x",{"ok":false}]`,
+		},
+		// Chained elif + type guard.
+		{
+			`walk(if type == "number" then . + 1 elif type == "string" then ascii_upcase else . end)`,
+			`{"a":[1,"hi",true],"b":{"c":"ok","d":9}}`,
+			`{"a":[2,"HI",true],"b":{"c":"OK","d":10}}`,
+		},
+		// Compound `or` type guard.
+		{
+			`walk(if type == "boolean" or type == "number" then tostring else . end)`,
+			`{"a":1,"b":false,"c":"keep","d":[2,true,null]}`,
+			`{"a":"1","b":"false","c":"keep","d":["2","true",null]}`,
+		},
+		// `empty` omits array elements and deletes object keys.
+		{
+			`walk(if type == "number" then empty else . end)`,
+			`{"a":[1,"x",2,{"k":3,"m":"y"}],"n":4}`,
+			`{"a":["x",{"m":"y"}]}`,
+		},
+		// `empty` on root yields nothing.
+		{`walk(empty)`, `{"a":1}`, ``},
+		{`walk(if type == "number" then empty else . end)`, `42`, ``},
+		// Modifying containers bottom-up (including empty containers).
+		{`walk(if type == "array" then . + [1] else . end)`, `[[], [2]]`, `[[1],[2,1],1]`},
+		{`walk(if type == "object" then . + {"seen": true} else . end)`, `{"a":{}}`, `{"a":{"seen":true},"seen":true}`},
+		// Scalars and empty containers.
+		{`walk(. + 1)`, `1`, `2`},
+		{`walk(.)`, `{"a":[1,2],"b":{}}`, `{"a":[1,2],"b":{}}`},
+		{`walk(.)`, `[]`, `[]`},
+		{`walk(.)`, `{}`, `{}`},
+		// Built container input (constructed in jq, not raw `.Node`).
+		{
+			`{a: [true, {b: false}], c: {d: "unchanged"}} | walk(if type == "boolean" then not else . end)`,
+			`null`,
+			`{"a":[false,{"b":true}],"c":{"d":"unchanged"}}`,
+		},
+		// Closure variable capture.
+		{
+			`10 as $x | walk(if type == "number" then . + $x else . end)`,
+			`{"a":[1,2],"b":"ok"}`,
+			`{"a":[11,12],"b":"ok"}`,
+		},
+		// Multi-output `f` falls back cleanly to jq `walk`.
+		{
+			`walk(if type == "number" then ., . + 1 else . end)`,
+			`[1, [2]]`,
+			`[1,2,[2,3]]`,
+		},
+		// Non-native `f` (`with_entries`) falls back cleanly.
+		{
+			`walk(if type == "object" then with_entries(.key |= ascii_upcase) else . end)`,
+			`{"a":{"b":1}}`,
+			`{"A":{"B":1}}`,
+		},
+		// User shadowing disables native `walk`.
+		{`def walk(f): "shadowed"; walk(.)`, `{"a":1}`, `"shadowed"`},
+		// Duplicate-key JSON objects respect `.Last` policy.
+		{
+			`walk(if type == "boolean" then not else . end)`,
+			`{"a":true,"b":1,"a":false}`,
+			`{"a":true,"b":1}`,
+		},
+		{
+			`walk(if type == "boolean" then not else . end)`,
+			`{"a":true,"b":1,"a":2}`,
+			`{"a":2,"b":1}`,
+		},
+		// Error propagation inside `walk`.
+		{
+			`try walk(if type == "string" then error("boom") else . end) catch .`,
+			`{"a":[1,"bad",true]}`,
+			`"boom"`,
+		},
+		// Deeply nested walk without recursion overflow.
+		{
+			`reduce range(500) as $_ (true; [.]) | walk(if type == "boolean" then not else . end) | .. | booleans`,
+			`null`,
+			`false`,
+		},
+	}
+	for c in cases {
+		res := eval_jq(t, c.prog, {input_json = c.input})
+		testing.expectf(t, res.end == .Done, "%s on %s: end=%v err=%q", c.prog, c.input, res.end, res.err_msg)
+		testing.expectf(t, res.out == c.want, "%s on %s:\n  got:  %s\n  want: %s", c.prog, c.input, res.out, c.want)
+	}
+
+	// Step budget exhaustion inside native `walk` stops cleanly with `.Budget` and zero leaks.
+	{
+		res := eval_jq(t, `walk(if type == "boolean" then not else . end)`, {
+			input_json = `[true,false,true,false,true,false,true,false,true,false]`,
+			steps      = 4,
+		})
+		testing.expect_value(t, res.end, jq.Run_End.Failed)
+		testing.expect_value(t, res.err_kind, query.Error_Kind.Budget)
+	}
+
+	// Partial document taint inside native `walk(.)` triggers `.Tainted`.
+	{
+		src := transmute([]u8)string(`{"a":1,"b":{"c":2}}`)
+		d, derr := tape.demand_of({{tape.Name("a")}}, {.Whole}, {0}, false, context.allocator)
+		testing.expect(t, derr == nil)
+		defer tape.destroy_demand(&d)
+		doc, serr := json.scan(src, &d, .Json, {}, {}, context.allocator)
+		testing.expect(t, serr == nil)
+		defer tape.destroy(&doc)
+		res := eval_jq(t, `walk(.)`, {doc = &doc})
+		testing.expect_value(t, res.end, jq.Run_End.Tainted)
+	}
+}
+
+@(test)
+native_paths_semantics_and_edge_cases :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	arena: virtual.Arena
+	testing.expect(t, suite_arena(&arena) == nil)
+	defer virtual.arena_destroy(&arena)
+	context.allocator = virtual.arena_allocator(&arena)
+
+	sample := `{"a":[1,false,null,true,"",0],"b":{"c":"hi","d":[]},"e":{}}`
+
+	Case_Pair :: struct {
+		prog:  string,
+		input: string,
+		want:  string,
+	}
+	cases := [?]Case_Pair{
+		// 0-arg `paths` (pre-order, root `[]` excluded) and `.Tally` count parity.
+		{`[paths]`, `{"a":[1,2],"b":{"c":3}}`, `[["a"],["a",0],["a",1],["b"],["b","c"]]`},
+		{`[paths] | length`, `{"a":[1,2],"b":{"c":3}}`, `5`},
+		{`[paths]`, `1`, `[]`},
+		{`[paths]`, `[]`, `[]`},
+		{`[paths]`, `{}`, `[]`},
+		{`[paths] | length`, `{}`, `0`},
+		// `paths(scalars)`: jq drops `null` and `false`, keeps `true`, `0`, `""`, numbers, strings!
+		{`[paths(scalars)]`, sample, `[["a",0],["a",3],["a",4],["a",5],["b","c"]]`},
+		{`[paths(scalars)] | length`, sample, `5`},
+		// `paths(nulls)` is always empty; `paths(type == "null")` includes nulls!
+		{`[paths(nulls)]`, sample, `[]`},
+		{`[paths(nulls)] | length`, sample, `0`},
+		{`[paths(type == "null")]`, sample, `[["a",2]]`},
+		{`[paths(type == "null")] | length`, sample, `1`},
+		// `paths(booleans)` keeps only `true`; `paths(type == "boolean")` keeps `false` and `true`!
+		{`[paths(booleans)]`, sample, `[["a",3]]`},
+		{`[paths(booleans)] | length`, sample, `1`},
+		{`[paths(type == "boolean")]`, sample, `[["a",1],["a",3]]`},
+		{`[paths(type == "boolean")] | length`, sample, `2`},
+		// Other kind filters and type predicates (both `.Collect` and `.Tally`).
+		{`[paths(arrays)]`, sample, `[["a"],["b","d"]]`},
+		{`[paths(arrays)] | length`, sample, `2`},
+		{`[paths(objects)]`, sample, `[["b"],["e"]]`},
+		{`[paths(objects)] | length`, sample, `2`},
+		{`[paths(iterables)] | length`, sample, `4`},
+		{`[paths(numbers)]`, sample, `[["a",0],["a",5]]`},
+		{`[paths(numbers)] | length`, sample, `2`},
+		{`[paths(strings)]`, sample, `[["a",4],["b","c"]]`},
+		{`[paths(strings)] | length`, sample, `2`},
+		{`[paths(values)] | length`, sample, `9`},
+		// `normals` (drops 0) and `finites` (keeps 0 and nan, drops infinite).
+		{`[paths(normals)]`, `[0, 1, -2.5, "x"]`, `[[1],[2]]`},
+		{`[paths(normals)] | length`, `[0, 1, -2.5, "x"]`, `2`},
+		{`[0, 1, infinite, nan, "x"] | [paths(finites)]`, `null`, `[[0],[1],[3]]`},
+		{`[0, 1, infinite, nan, "x"] | [paths(finites)] | length`, `null`, `3`},
+		// Compound type predicates and custom native predicates.
+		{`[paths(type == "number" or type == "string")] | length`, sample, `4`},
+		{`[paths(type != "object")] | length`, sample, `9`},
+		{`[paths(numbers | select(. > 0))]`, sample, `[["a",0]]`},
+		{`[paths(numbers | select(. > 0))] | length`, sample, `1`},
+		// Built container input (constructed in jq, not raw `.Node`).
+		{`{x: [1, false, null, "ok"], y: {z: true}} | [paths(scalars)]`, `null`, `[["x",0],["x",3],["y","z"]]`},
+		{`{x: [1, false, null, "ok"], y: {z: true}} | [paths(scalars)] | length`, `null`, `3`},
+		// Duplicate-key JSON objects deduplicate according to `.Last`.
+		{`[paths]`, `{"a":1,"b":2,"a":3}`, `[["a"],["b"]]`},
+		{`[paths] | length`, `{"a":1,"b":2,"a":3}`, `2`},
+		{`[paths(numbers | select(. > 2))]`, `{"a":1,"b":2,"a":3}`, `[["a"]]`},
+		{`[paths(numbers | select(. > 2))]`, `{"a":3,"b":2,"a":1}`, `[]`},
+		// Early stop via `limit(n; paths...)` (both `.Collect`, top-level stream, and `.Tally`).
+		{`[limit(3; paths)]`, `{"a":[1,2],"b":{"c":3}}`, `[["a"],["a",0],["a",1]]`},
+		{`[limit(2; paths(scalars))]`, sample, `[["a",0],["a",3]]`},
+		{`[limit(2; paths(scalars))] | length`, sample, `2`},
+		{`[limit(100; paths(scalars))] | length`, sample, `5`},
+		{`limit(2; paths)`, `{"a":[1,2],"b":3}`, "[\"a\"]\n[\"a\",0]"},
+		// Errors in `f` (including on root!).
+		{`try paths(error("boom")) catch .`, `1`, `"boom"`},
+		{`try [paths(if type == "string" then error("bad") else true end)] catch .`, `[1,"x",2]`, `"bad"`},
+		// Non-native `f` fallback and `.Pipe` sink fallback.
+		{`[paths(def f: . == 1; f)]`, `[1,2,[1]]`, `[[0],[2,0]]`},
+		{`[paths | length]`, `{"a":[1,2]}`, `[1,2,2]`},
+		// User shadowing disables native `paths`.
+		{`def paths: "shadowed"; [paths]`, `{"a":1}`, `["shadowed"]`},
+		{`def paths(f): "shadowed"; [paths(scalars)]`, `{"a":1}`, `["shadowed"]`},
+		// Deeply nested input without stack overflow.
+		{`reduce range(500) as $_ (1; [.]) | [paths] | length`, `null`, `500`},
+		{`reduce range(500) as $_ (1; [.]) | [paths(scalars)] | length`, `null`, `1`},
+	}
+	for c in cases {
+		res := eval_jq(t, c.prog, {input_json = c.input})
+		testing.expectf(t, res.end == .Done, "%s on %s: end=%v err=%q", c.prog, c.input, res.end, res.err_msg)
+		testing.expectf(t, res.out == c.want, "%s on %s:\n  got:  %s\n  want: %s", c.prog, c.input, res.out, c.want)
+	}
+
+	// Step budget exhaustion inside native `paths` stops cleanly with `.Budget`.
+	{
+		res := eval_jq(t, `[paths(scalars)]`, {
+			input_json = `[1,2,3,4,5,6,7,8,9,10]`,
+			steps      = 4,
+		})
+		testing.expect_value(t, res.end, jq.Run_End.Failed)
+		testing.expect_value(t, res.err_kind, query.Error_Kind.Budget)
+	}
+}

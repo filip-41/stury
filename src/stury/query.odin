@@ -182,7 +182,7 @@ query_route :: proc(
 		allow_rerun_whole         = true,
 		disable_projection_direct = disable_direct_extra || eff_read.budget.steps > 0 || eff_read.budget.memory > 0,
 		disable_spine_parallel    = disable_spine_parallel,
-		disable_conditional_whole = !has_pred_cb && plan != nil && plan.hints.conditional.cmp.op == .None,
+		disable_conditional_whole = !has_pred_cb && plan != nil && !query.conditional_has_fast_pred(&plan.hints.conditional),
 	}
 	dec = engine.decide(plan, spec, framing, route_opts)
 	return

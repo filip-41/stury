@@ -74,6 +74,8 @@ Cli_Worker_Extra :: struct {
 	cur_src_last_nl: int,
 	line_scan_pos:   u64,
 	line_scan_nl:    i64,
+	line_offset:     i64,
+	mmap_releaser:   ^Mmap_Releaser,
 	has_pipe_line:   bool,
 }
 

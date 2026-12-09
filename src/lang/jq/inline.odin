@@ -37,7 +37,7 @@ inlinable :: proc(fn: ^Func) -> bool {
 		return fn.inline == .Yes
 	}
 	fn.inline = .No
-	if !fn.prelude || fn.body == nil {
+	if !fn.prelude || fn.body == nil || fn.name == "paths" {
 		return false
 	}
 	stack := make([dynamic]^Node)

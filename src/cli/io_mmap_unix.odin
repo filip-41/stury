@@ -19,6 +19,17 @@ foreign _cli_libc {
 	_cli_ioctl :: proc "c" (fd: c.int, request: c.ulong, #c_vararg args: ..any) -> c.int ---
 }
 
+when ODIN_OS == .Linux {
+	@(private = "file")
+	_MADV_DONTNEED :: c.int(4)
+
+	@(private = "file")
+	foreign _cli_libc {
+		@(link_name = "madvise")
+		_cli_madvise :: proc "c" (addr: rawptr, length: c.size_t, advice: c.int) -> c.int ---
+	}
+}
+
 @(private = "file")
 _Winsize :: struct {
 	ws_row:    u16,
@@ -37,6 +48,12 @@ stdout_terminal_width :: proc() -> int {
 		return int(ws.ws_col)
 	}
 	return 0
+}
+
+@(private = "file")
+unix_page_size :: proc() -> int {
+	p := posix.sysconf(._PAGESIZE)
+	return int(p) if p > 0 else 4096
 }
 
 @(private)
@@ -58,7 +75,57 @@ unmap_readonly_file :: proc(data: []u8, _: rawptr) {
 	if len(data) == 0 {
 		return
 	}
-	_ = posix.munmap(raw_data(data), c.size_t(len(data)))
+	_ = posix.munmap(rawptr(raw_data(data)), c.size_t(len(data)))
+}
+
+// Drops RSS for page-aligned consumed prefixes once at least `MMAP_RELEASE_STEP` new bytes are dead.
+// Darwin uses `mprotect(PROT_NONE)` (restored on error/fallback); Linux uses `madvise(MADV_DONTNEED)`
+// directly so prefix pages can still re-fault cleanly without revoking read permissions.
+@(private)
+release_readonly_file_prefix :: proc(data: []u8, prev_released: ^u64, upto: u64) {
+	if prev_released == nil || len(data) == 0 {
+		return
+	}
+	prev := prev_released^
+	if upto <= prev || upto - prev < MMAP_RELEASE_STEP {
+		return
+	}
+	page := u64(unix_page_size())
+	from := ((prev + page - 1) / page) * page
+	capped := min(upto, u64(len(data)))
+	to := (capped / page) * page
+	if to <= from {
+		return
+	}
+	p := raw_data(data[from:])
+	n := c.size_t(to - from)
+	when ODIN_OS == .Darwin {
+		_ = posix.mprotect(p, n, {})
+	} else when ODIN_OS == .Linux {
+		_ = _cli_madvise(p, n, _MADV_DONTNEED)
+	}
+	prev_released^ = to
+}
+
+@(private)
+restore_readonly_file_prefix :: proc(data: []u8, released: u64) {
+	when ODIN_OS == .Darwin {
+		if released == 0 || len(data) == 0 {
+			return
+		}
+		n := min(released, u64(len(data)))
+		_ = posix.mprotect(raw_data(data), c.size_t(n), {.READ})
+	}
+}
+
+@(private)
+fd_has_buffered_data :: proc(f: ^os.File) -> bool {
+	if f == nil {
+		return false
+	}
+	pfd := posix.pollfd{fd = posix.FD(os.fd(f)), events = {.IN}}
+	r := posix.poll(&pfd, 1, 0)
+	return r > 0 && (.IN in pfd.revents || .HUP in pfd.revents)
 }
 
 // Opens a path for reading, handling pipes/sockets reached via `/dev/stdin` or `/dev/fd/N`
