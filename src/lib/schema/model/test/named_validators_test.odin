@@ -2,6 +2,7 @@
 package model_test
 
 import "base:runtime"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import "stury:lib/core/tape"
@@ -581,4 +582,39 @@ validator_walk_is_bounded_by_the_budget :: proc(t: ^testing.T) {
 	defer model.destroy(&sv_ok)
 	testing.expect_value(t, err_ok, nil)
 	testing.expect_value(t, len(sv_ok.bindings), 3)
+}
+
+@(test)
+extract_schema_validators_bad_tag_oom_no_leak :: proc(t: ^testing.T) {
+	util.deadline(t)
+	doc := built(t, `{"type":"object","properties":{"a":{"type":"string","x-stury-validators":123}}}`)
+	defer tape.destroy(&doc)
+
+	for budget_allocs in 0 ..< 15 {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		defer mem.tracking_allocator_destroy(&track)
+		fa := util.Failing{backing = mem.tracking_allocator(&track), fail_at = budget_allocs, sticky = true}
+		alloc := util.failing_allocator(&fa)
+
+		res, err := model.extract_schema_validators(&doc, alloc)
+		if err == nil {
+			model.schema_validators_destroy(&res)
+		} else {
+			if me, is_me := err.(model.Model_Error); is_me {
+				testing.expect_value(t, me.kind, model.Error_Kind.Bad_Tag)
+				testing.expect_value(t, me.pointer, "/a")
+				testing.expect_value(t, me.want.text, "x-stury-validators")
+			} else {
+				_, is_oom := err.(runtime.Allocator_Error)
+				testing.expectf(t, is_oom, "budget=%d: expected OOM or complete Bad_Tag, got %v", budget_allocs, err)
+			}
+			model.error_destroy(err, alloc)
+		}
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		if !fa.failed {
+			break
+		}
+	}
 }

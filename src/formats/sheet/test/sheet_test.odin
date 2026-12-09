@@ -1167,7 +1167,7 @@ ods_long_space_run_chunks_cleanly :: proc(t: ^testing.T) {
 }
 
 @(test)
-audit_bug_fixes_numbers_xml_eocd_depth_and_ods_covered :: proc(t: ^testing.T) {
+sheet_numbers_xml_eocd_depth_and_ods_covered :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// B1: Double signs like `+-5`, `+-3.14`, `++1` must be rejected cleanly in XLSX and ODS.
@@ -1299,7 +1299,7 @@ audit_bug_fixes_numbers_xml_eocd_depth_and_ods_covered :: proc(t: ^testing.T) {
 }
 
 @(test)
-audit_nil_allocator_oom_and_atomic_write_to :: proc(t: ^testing.T) {
+sheet_nil_allocator_oom_and_atomic_write_to :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	src_json := `[{"id":1,"name":"Ada"},{"id":2,"name":"Bob"}]`
 	jdoc, je := json.build(transmute([]u8)src_json)

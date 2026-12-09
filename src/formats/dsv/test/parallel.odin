@@ -537,19 +537,19 @@ parallel_dsv_typed_unmarshal :: proc(t: ^testing.T) {
 	testing.expectf(t, perr == serr && perr != nil, "dsv bad parallel typed: perr=%v serr=%v", perr, serr)
 }
 
-// Regression tests for Phase 1B adversarial review findings in DSV:
-// - H4: `dsv.records_scan` under `no_header` when record 0 has a fault (`Lone_Cr` / `Invalid_Utf8`) and a different
+// Parallel DSV scan edge cases:
+// - `dsv.records_scan` under `no_header` when record 0 has a fault (`Lone_Cr` / `Invalid_Utf8`) and a different
 //   column count than rows 1..N must match serial bit-for-bit without corrupting `r.width`.
-// - C2: parallel `dsv.records_scan` with a shared non-thread-safe `opts.scratch` arena is data-race-free.
+// - parallel `dsv.records_scan` with a shared non-thread-safe `opts.scratch` arena is data-race-free.
 @(test)
-parallel_dsv_review_regressions :: proc(t: ^testing.T) {
+parallel_dsv_scan_fault_width_scratch_and_comments :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	pool: host.Pool
 	_ = host.pool_init(&pool, 4)
 	defer host.pool_destroy(&pool)
 
-	// H4: `no_header` CSV & TSV where record 0 faults (2 cells) and rows 1..400 are valid (3 cells).
+	// `no_header` CSV & TSV where record 0 faults (2 cells) and rows 1..400 are valid (3 cells).
 	for spec in ([]dsv.Spec{.Csv, .Tsv}) {
 		sep := "\t" if spec == .Tsv else ","
 		for fault_row in ([]string{
@@ -587,17 +587,17 @@ parallel_dsv_review_regressions :: proc(t: ^testing.T) {
 			ns := dsv.records_scan(&rs, &demand, out_s, docs_s)
 			np := dsv.records_scan(&rp, &demand, out_p, docs_p)
 			testing.expectf(t, ns == np && rs.err == rp.err && rs.width == rp.width && rs.width == 3,
-				"H4 %v: ns=%d np=%d width s=%d p=%d err s=%v p=%v", spec, ns, np, rs.width, rp.width, rs.err, rp.err)
+				"no_header fault width %v: ns=%d np=%d width s=%d p=%d err s=%v p=%v", spec, ns, np, rs.width, rp.width, rs.err, rp.err)
 			for i in 0 ..< min(ns, np) {
 				if out_s[i] != out_p[i] {
-					testing.expectf(t, false, "H4 %v rec[%d]: got=%v want=%v", spec, i, out_p[i], out_s[i])
+					testing.expectf(t, false, "no_header fault width %v rec[%d]: got=%v want=%v", spec, i, out_p[i], out_s[i])
 					break
 				}
 			}
 		}
 	}
 
-	// C2: Shared non-thread-safe `mem.Arena` as `opts.scratch` under parallel `dsv.records_scan` (TSan-verified).
+	// Shared non-thread-safe `mem.Arena` as `opts.scratch` under parallel `dsv.records_scan` (TSan-verified).
 	{
 		src := make_large_dsv(2000, .Csv, false, false)
 		defer delete(src)
@@ -622,7 +622,7 @@ parallel_dsv_review_regressions :: proc(t: ^testing.T) {
 				break
 			}
 		}
-		testing.expectf(t, total == 2000 && rp.err == nil, "C2 dsv scan: total=%d err=%v", total, rp.err)
+		testing.expectf(t, total == 2000 && rp.err == nil, "shared scratch dsv scan: total=%d err=%v", total, rp.err)
 	}
 
 	// Parallel `dsv.records_scan` with `comment = '#'` preserves identical `.Comment` facts as serial scan.

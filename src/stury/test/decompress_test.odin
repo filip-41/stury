@@ -1,6 +1,7 @@
 package stury_tests
 
 import "base:intrinsics"
+import "core:bytes"
 import "core:encoding/endian"
 import "core:hash"
 import "core:strings"
@@ -14,7 +15,7 @@ import "stury:stury"
 import "stury:testkit"
 import "stury:formats/yaml"
 
-@(private)
+@(private = "file")
 make_gzip :: proc(raw: []u8, alloc := context.allocator) -> []u8 {
 	out := make([dynamic]u8, 0, len(raw) + 32, alloc)
 	append(&out, 0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff)
@@ -70,10 +71,15 @@ stury_transparent_gzip_and_zstd_decompression :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	plain := `{"name":"alice","score":42}`
+	plain_b := `{"name":"alice","score":99}`
 	gz := make_gzip(transmute([]u8)plain)
 	defer delete(gz)
+	gz_b := make_gzip(transmute([]u8)plain_b)
+	defer delete(gz_b)
 	zs := make_zstd(transmute([]u8)plain)
 	defer delete(zs)
+	zs_b := make_zstd(transmute([]u8)plain_b)
+	defer delete(zs_b)
 
 	sc, serr := stury.schema_compile(transmute([]u8)string(`{"type":"object","required":["name","score"],"properties":{"name":{"type":"string"},"score":{"type":"integer"}}}`))
 	testing.expect(t, serr.kind == .None)
@@ -97,11 +103,12 @@ stury_transparent_gzip_and_zstd_decompression :: proc(t: ^testing.T) {
 	}
 
 	payloads := [2]struct {
-		label: string,
-		data:  []u8,
+		label:  string,
+		data:   []u8,
+		data_b: []u8,
 	}{
-		{"gzip", gz},
-		{"zstd", zs},
+		{"gzip", gz, gz_b},
+		{"zstd", zs, zs_b},
 	}
 
 	for p in payloads {
@@ -131,10 +138,20 @@ stury_transparent_gzip_and_zstd_decompression :: proc(t: ^testing.T) {
 		testing.expectf(t, uerr == nil && row.name == "alice" && row.score == 42, "%s unmarshal: %v %v", p.label, uerr, row)
 		delete(row.name)
 
-		// 5. format
+		// 5. format (buffer + io.Writer) and diff
 		yml, _, ferr := stury.format(p.data, json.Spec.Json, yaml.Spec.Yaml_1_2)
 		testing.expectf(t, ferr == nil && strings.contains(string(yml), "alice"), "%s format: %v %q", p.label, ferr, string(yml))
-		delete(yml)
+		defer delete(yml)
+
+		wb: bytes.Buffer
+		bytes.buffer_init_allocator(&wb, 0, 64)
+		defer bytes.buffer_destroy(&wb)
+		_, fwerr := stury.format(bytes.buffer_to_stream(&wb), p.data, json.Spec.Json, yaml.Spec.Yaml_1_2)
+		testing.expectf(t, fwerr == nil && bytes.buffer_to_string(&wb) == string(yml), "%s format writer: %v", p.label, fwerr)
+
+		dres, differr := stury.diff(p.data, json.Spec.Json, p.data_b, json.Spec.Json)
+		testing.expectf(t, differr == nil && len(dres.changes) == 1, "%s diff: %v len=%d", p.label, differr, len(dres.changes))
+		stury.destroy(&dres)
 
 		// 6. check_schema
 		cres := stury.check_schema(p.data, json.Spec.Json, sc)
@@ -257,7 +274,7 @@ stury_decompress_negative_and_unmarshal_safety :: proc(t: ^testing.T) {
 	_, _, owned_zt, derr_zt := engine.maybe_decompress(zs_trail, json.Spec.Json)
 	testing.expect(t, derr_zt == .Invalid && !owned_zt)
 
-	// 4. Truncated bzip2/xz streams now fail as `.Invalid` / `tape.Fault`, while unsupported compression magic (lzip)
+	// 4. Truncated bzip2/xz streams fail as `.Invalid` / `tape.Fault`, while unsupported compression magic (lzip)
 	// returns `.Unsupported` / `tape.Bad_Option`.
 	bz2 := [?]u8{'B', 'Z', 'h', '9', 0x31, 0x41, 0x59, 0x26, 0x53, 0x59}
 	xz := [?]u8{0xfd, '7', 'z', 'X', 'Z', 0x00, 0x00, 0x01}

@@ -214,4 +214,47 @@ demand_flat_names_dups_extremes_and_oom :: proc(t: ^testing.T) {
 	_, oom_err := tape.demand_of({long_path}, allocator = {procedure = fail_proc, data = &fa})
 	testing.expect_value(t, oom_err, runtime.Allocator_Error.Out_Of_Memory)
 	testing.expect_value(t, len(track.allocation_map), 0)
+
+	// 4. `demand_of` under `nil_allocator` returns `Out_Of_Memory`, and sized frees match allocated bytes for stack and heap scratch.
+	one_step := [1]tape.Step{N("a")}
+	one_path := [1][]tape.Step{one_step[:]}
+	_, derr := tape.demand_of(one_path[:], nil, nil, false, mem.nil_allocator())
+	testing.expect_value(t, derr, runtime.Allocator_Error.Out_Of_Memory)
+
+	Sized_Tracker :: struct {
+		backing: runtime.Allocator,
+		held:    int,
+	}
+	tracker := Sized_Tracker{backing = context.allocator}
+	track_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
+		tr := (^Sized_Tracker)(data)
+		res, err := tr.backing.procedure(tr.backing.data, mode, size, alignment, old_memory, old_size, loc)
+		if err == nil {
+			#partial switch mode {
+			case .Alloc, .Alloc_Non_Zeroed:
+				tr.held += len(res)
+			case .Free:
+				tr.held -= old_size
+			}
+		}
+		return res, err
+	}
+	talloc := runtime.Allocator{track_proc, &tracker}
+
+	d_small, err_s := tape.demand_of(one_path[:], nil, nil, false, talloc)
+	testing.expect_value(t, err_s, nil)
+	testing.expect(t, tracker.held > 0)
+	tape.destroy_demand(&d_small)
+	testing.expect_value(t, tracker.held, 0)
+
+	deep_steps: [120]tape.Step
+	for i in 0 ..< len(deep_steps) {
+		deep_steps[i] = N("k")
+	}
+	deep_paths := [1][]tape.Step{deep_steps[:]}
+	d_big, err_b := tape.demand_of(deep_paths[:], nil, nil, false, talloc)
+	testing.expect_value(t, err_b, nil)
+	testing.expect_value(t, len(d_big.nodes), 121)
+	tape.destroy_demand(&d_big)
+	testing.expect_value(t, tracker.held, 0)
 }

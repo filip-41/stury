@@ -288,3 +288,26 @@ facts_computed_paths_demands_and_write_seam :: proc(t: ^testing.T) {
 		testing.expect_value(t, rec.val, "null")
 	}
 }
+
+@(test)
+fact_writes_on_constructed_values_preserve_facts :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	arena: virtual.Arena
+	testing.expect(t, suite_arena(&arena) == nil)
+	defer virtual.arena_destroy(&arena)
+	context.allocator = virtual.arena_allocator(&arena)
+
+	cases := [?][3]string{
+		{`5 | .@comment = "five" | [., .@comment]`, `null`, `[5,["five"]]`},
+		{`"2020-01-01" | .@tag = "date-local" | [., .@tag]`, `null`, `["2020-01-01","date-local"]`},
+		{`{a: 1} | .a.@comment = "one" | .a.@style = "hex" | .a.&id = "x" | [.a, .a.@comment, .a.@style, .a.&id]`, `null`, `[1,["one"],"hex","x"]`},
+		{`5 | .@comment = "a" | del(.@comment) | [., .@comment]`, `null`, `[5,null]`},
+		{`5 | setpath([{"fact": "comment"}]; "five") | [., .@comment]`, `null`, `[5,["five"]]`},
+		{`5 | [., (.@comment = "five")] | map(.@comment)`, `null`, `[null,["five"]]`},
+	}
+	for c in cases {
+		out, end, _ := eval_expr(t, c[0], c[1])
+		testing.expect_value(t, end, jq.Run_End.Done)
+		testing.expectf(t, out == c[2], "%s: got %s, want %s", c[0], out, c[2])
+	}
+}

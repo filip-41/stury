@@ -811,14 +811,14 @@ capped_scratch_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, al
 	return out, nil
 }
 
-// Regression tests:
+// Parallel unmarshal allocator, fallback cleanup, undo, and plan-tag edge cases:
 // 1. Nil caller allocator (`borrow_strings = false`) in `copy_span` / `store_string` (with & without memory budget).
 // 2. `Refusing_Reader` early spine fallback leak check (`Tracking_Allocator` on `opts.scratch`).
 // 3. `undo_target` restoring pre-populated `map` / `^T` when `pool.limit` is exhausted during parallel fallback.
 // 4. `.Direct` failure cleanup under tiny `opts.scratch` without partial-release retry double-free.
 // 5. Mismatched `uopts.plan` tag rejection in `parallel_list_ready` / `read`.
 @(test)
-typed_parallel_review_regressions :: proc(t: ^testing.T) {
+typed_parallel_allocator_undo_and_plan_edges :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// 1. Nil caller allocator with pre-made plan and `borrow_strings = false`.

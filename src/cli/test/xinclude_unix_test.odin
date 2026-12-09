@@ -8,10 +8,9 @@ import "core:sys/posix"
 import "core:testing"
 import "stury:testkit"
 
-// Unix-specific security regressions for `cli/xinclude_fs.odin`:
-// backslash sibling escape (`box\secret.xml`) and non-blocking FIFO rejection.
+// Unix-specific XInclude sandbox guards: backslash sibling escape, FIFO refusal, and dangling symlink ancestor refusal.
 @(test)
-cli_xinclude_unix_security_regressions :: proc(t: ^testing.T) {
+cli_xinclude_unix_sandbox_guards :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
@@ -20,7 +19,7 @@ cli_xinclude_unix_security_regressions :: proc(t: ^testing.T) {
 	defer delete(box)
 	testing.expect_value(t, os.make_directory(box), nil)
 
-	// (a) Unix sibling file named `box\secret.xml` must NOT satisfy `path_is_within(box, ...)`.
+	// 1. Unix sibling file named `box\secret.xml` must not satisfy `path_is_within(box, ...)`.
 	sib := write_tmp_file(t, dir, `box\secret.xml`, transmute([]u8)string(`<sec>LEAK</sec>`)); defer delete(sib)
 	doc_sib := strings.concatenate({
 		`<root xmlns:xi="http://www.w3.org/2001/XInclude"><xi:include href="`, sib,
@@ -34,7 +33,7 @@ cli_xinclude_unix_security_regressions :: proc(t: ^testing.T) {
 	testing.expect(t, !strings.contains(r.stdout, "LEAK"), r.stdout)
 	testing.expect(t, !strings.contains(r.stdout, "NO"), "fallback must not swallow security refusal")
 
-	// (b) FIFO inside `box` must be rejected immediately without blocking or falling back.
+	// 2. FIFO inside `box` must be rejected immediately without blocking or falling back.
 	fifo_path, fjerr := filepath.join({box, "pipe.xml"}, context.allocator)
 	testing.expect_value(t, fjerr, nil)
 	defer delete(fifo_path)
@@ -50,7 +49,7 @@ cli_xinclude_unix_security_regressions :: proc(t: ^testing.T) {
 		testing.expect(t, !strings.contains(rf.stdout, "ok"), "fallback must not swallow FIFO refusal")
 	}
 
-	// (c) Dangling symlink directory inside `box` must return `.Forbidden` (never trigger `<xi:fallback>`).
+	// 3. Dangling symlink directory inside `box` must return `.Forbidden` (never trigger `<xi:fallback>`).
 	dangling_target, dt_err := filepath.join({dir, "missing_outside_dir"}, context.allocator)
 	testing.expect_value(t, dt_err, nil)
 	defer delete(dangling_target)

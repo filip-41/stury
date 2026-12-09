@@ -491,3 +491,28 @@ cli_parquet_arrow_streaming_write_and_record_roundtrip :: proc(t: ^testing.T) {
 		testing.expect_value(t, rback.stdout, "\"a\"\n\"b\"\n")
 	}
 }
+
+@(test)
+cli_nested_parquet_roundtrip :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	nested := `[{"id":1,"user":{"name":"ada","scores":[10,20]},"tags":["a","b"]},{"id":2,"user":{"name":"grace","scores":[30]},"tags":[]}]`
+	rpq := invoke_str({"--to", "parquet", "."}, nested); defer run_out_destroy(&rpq)
+	testing.expectf(t, rpq.code == 0, "nested --to parquet failed: %s", rpq.stderr)
+	testing.expect(t, len(rpq.stdout) >= 12 && rpq.stdout[:4] == "PAR1")
+
+	pq_f := write_tmp_file(t, dir, "nested.parquet", transmute([]u8)rpq.stdout); defer delete(pq_f)
+
+	// Round-trip query back to JSON
+	rback := invoke({"-c", "-s", ".", pq_f}); defer run_out_destroy(&rback)
+	testing.expectf(t, rback.code == 0, "nested parquet read failed: %s", rback.stderr)
+	testing.expect(t, strings.contains(rback.stdout, `"name":"ada"`), rback.stdout)
+	testing.expect(t, strings.contains(rback.stdout, `[10,20]`), rback.stdout)
+	testing.expect(t, strings.contains(rback.stdout, `"tags":["a","b"]`), rback.stdout)
+
+	// Inspect shows nested leaf paths
+	rinsp := invoke({"inspect", "-c", pq_f}); defer run_out_destroy(&rinsp)
+	testing.expect_value(t, rinsp.code, 0)
+	testing.expect(t, strings.contains(rinsp.stdout, `"user.name"`), rinsp.stdout)
+}

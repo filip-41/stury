@@ -1,5 +1,7 @@
 package check_test
 
+import "core:slice"
+import "core:strings"
 import "core:testing"
 
 import "stury:lib/core/tape"
@@ -338,4 +340,90 @@ test_check_value_names_honors_dups_policy :: proc(t: ^testing.T) {
 			testing.expectf(t, !r_bad.valid && len(sv.entries) == 1, "with_own=%v pol=%v valid=%v entries=%d", with_own, pol, r_bad.valid, len(sv.entries))
 		}
 	}
+}
+
+// `check_value` disjoint-kind redirect reports `"oneOf"` (not hardcoded `"anyOf"`).
+@(test)
+test_check_value_disjoint_oneof_keyword :: proc(t: ^testing.T) {
+	util.deadline(t)
+	b := mock.db_init()
+	oa_m := [1]rules.Member{{name = "a", node = mock.db_node(&b, mock.make_node({.Integer}))}}
+	obj_arm := mock.db_node(&b, mock.db_object(&b, {members = oa_m[:], additional = rules.NONE, keys = rules.NONE}, kinds = {.Object}))
+	str_arm := mock.db_node(&b, mock.make_node({.String}))
+	root := mock.make_node(rules.EVERY_KIND)
+	root.one_of = slice.clone([]rules.Node_Index{obj_arm, str_arm})
+	b.d.root = mock.db_node(&b, root)
+
+	plan := mock.db_compile(t, &b)
+	defer check.plan_destroy(&plan)
+
+	arr := []rules.Value{}
+	rv := check.check_value(arr, &plan)
+	defer check.result_destroy(&rv)
+	testing.expect(t, !rv.valid, "expected array rejected by oneOf[object, string]")
+	testing.expect_value(t, rv.err.kind, check.Error_Kind.No_Arm)
+	testing.expect_value(t, rv.err.keyword, "oneOf")
+}
+
+// `check_value` on numeric values with `!want_num && !want_int && l.has_enum` checks `enum_has` instead of
+// unconditionally adding `.Not_A_Member`.
+@(test)
+test_check_value_numeric_wrong_kind_with_enum :: proc(t: ^testing.T) {
+	util.deadline(t)
+	b := mock.db_init()
+	n := mock.make_node({.String})
+	n.has_enum = true
+	n.enum_of = slice.clone([]rules.Value{i64(1), "a"})
+	b.d.root = mock.db_node(&b, n)
+
+	plan := mock.db_compile(t, &b)
+	defer check.plan_destroy(&plan)
+
+	in_enum := [?]rules.Value{i64(1), u64(1), f64(1.0), rules.Number_Text{text = "1"}}
+	for val in in_enum {
+		s: check.Sink
+		check.sink_init(&s)
+		defer check.sink_destroy(&s)
+		r := check.check_value(val, &plan, {}, &s)
+		defer check.result_destroy(&r)
+		testing.expect(t, !r.valid, "expected Wrong_Kind")
+		testing.expect_value(t, len(s.entries), 1)
+		if len(s.entries) == 1 {
+			testing.expect_value(t, s.entries[0].kind, check.Error_Kind.Wrong_Kind)
+		}
+	}
+
+	out_enum := [?]rules.Value{i64(2), u64(2), f64(2.5), rules.Number_Text{text = "2"}}
+	for val in out_enum {
+		s: check.Sink
+		check.sink_init(&s)
+		defer check.sink_destroy(&s)
+		r := check.check_value(val, &plan, {}, &s)
+		defer check.result_destroy(&r)
+		testing.expect(t, !r.valid, "expected Wrong_Kind + Not_A_Member")
+		testing.expect_value(t, len(s.entries), 2)
+	}
+}
+
+// `check_value` without a `Sink` preserves the outer owner's schema site in `Result.err.keyword_location`.
+@(test)
+test_check_value_first_error_preserves_owner_site :: proc(t: ^testing.T) {
+	util.deadline(t)
+	b := mock.db_init()
+	int_n := mock.db_node(&b, mock.make_node({.Integer}))
+	min_n := mock.db_node(&b, mock.make_node(rules.EVERY_KIND, {minimum = "0"}))
+	foo_all := mock.make_node(rules.EVERY_KIND)
+	foo_all.all_of = slice.clone([]rules.Node_Index{int_n, min_n})
+	foo_n := mock.db_node(&b, foo_all)
+	m := [1]rules.Member{{name = "foo", node = foo_n}}
+	b.d.root = mock.db_node(&b, mock.db_object(&b, {members = m[:], additional = rules.NONE, keys = rules.NONE}, kinds = {.Object}))
+
+	plan := mock.db_compile(t, &b)
+	defer check.plan_destroy(&plan)
+
+	val := []rules.Member_Value{{key = "foo", value = "bad"}}
+	rv := check.check_value(val, &plan)
+	defer check.result_destroy(&rv)
+	testing.expect(t, !rv.valid, "expected invalid")
+	testing.expectf(t, strings.contains(rv.err.keyword_location, "/properties/foo"), "expected /properties/foo in keyword_location, got %q", rv.err.keyword_location)
 }

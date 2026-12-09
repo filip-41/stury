@@ -156,6 +156,17 @@ eval_jq :: proc(t: ^testing.T, src: string, opts := Eval_Options{}, loc := #call
 	return res
 }
 
+eval_expr :: proc(t: ^testing.T, src, input_json: string, hooks: ^jq.Hooks = nil, steps := 0, mem_limit := u64(0), loc := #caller_location) -> (out: string, end: jq.Run_End, err_kind: query.Error_Kind) {
+	r := eval_jq(t, src, {
+		input_json = input_json,
+		hooks      = hooks,
+		steps      = steps,
+		mem_limit  = mem_limit,
+		append_err = true,
+	}, loc = loc)
+	return r.out, r.end, r.err_kind
+}
+
 run_case_table :: proc(t: ^testing.T, file: string, cases: [][3]string, loc := #caller_location) {
 	arena: virtual.Arena
 	testing.expect(t, suite_arena(&arena) == nil, loc = loc)
@@ -406,4 +417,39 @@ corpus_programs_give_jqs_outputs_2 :: proc(t: ^testing.T) {
 corpus_programs_give_jqs_outputs_3 :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	run_corpus_shard(t, 3, 4)
+}
+
+@(test)
+run_reuse_after_halt_error_does_not_leak :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	arena: virtual.Arena
+	testing.expect(t, suite_arena(&arena) == nil)
+	defer virtual.arena_destroy(&arena)
+	context.allocator = virtual.arena_allocator(&arena)
+
+	prog, errors := jq.compile(`if . == 1 then "boom" | halt_error(7) else . + 10 end`)
+	defer jq.destroy_program(prog)
+	testing.expect_value(t, len(errors), 0)
+
+	h: query.Heap
+	query.heap_init(&h, runtime.heap_allocator())
+	defer query.heap_destroy(&h)
+	run: jq.Run
+	jq.run_init(&run, prog, &h, nil)
+
+	outs := Outputs{h = &h}
+	testing.expect_value(t, jq.run_value(&run, query.int_value(1), collect, &outs), jq.Run_End.Halted)
+	hs := jq.run_halt(&run)
+	testing.expect(t, hs.halted)
+	testing.expect_value(t, hs.code, 7)
+	testing.expect_value(t, query.text_of(hs.value), "boom")
+
+	// Second run on the same Run must release prior halt.value and reset halt state.
+	testing.expect_value(t, jq.run_value(&run, query.int_value(2), collect, &outs), jq.Run_End.Done)
+	testing.expect(t, !jq.run_halt(&run).halted)
+	testing.expect_value(t, len(outs.vals), 1)
+	testing.expect_value(t, outs.vals[0].i, i64(12))
+	query.release(&h, outs.vals[0])
+	jq.run_destroy(&run)
+	testing.expect_value(t, query.heap_live(&h), u64(0))
 }

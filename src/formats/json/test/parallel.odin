@@ -861,16 +861,16 @@ parallel_json_typed_root_and_spine :: proc(t: ^testing.T) {
 	}
 }
 
-// Regression tests for Phase 1B adversarial review findings:
-// - C1: `records_scan_chunks` OOM during `r.block.outgrown` adoption must not UAF or drop OOM.
-// - C2: shared non-thread-safe `opts.scratch` arena under parallel `records_scan`/`records_find`/`records_validate`.
-// - H3: `records_validate_chunks` `quarantine` OOM preserves exact `r.index`/`r.pos` consistency.
-// - M7: JSON5 `.Seq` `cut_number` handles hex, `Infinity`, and `NaN`.
+// Parallel records edge cases:
+// - `records_scan_chunks` OOM during `r.block.outgrown` adoption must not UAF or drop OOM.
+// - shared non-thread-safe `opts.scratch` arena under parallel `records_scan`/`records_find`/`records_validate`.
+// - `records_validate_chunks` `quarantine` OOM preserves exact `r.index`/`r.pos` consistency.
+// - JSON5 `.Seq` `cut_number` handles hex, `Infinity`, and `NaN`.
 @(test)
-parallel_records_review_regressions :: proc(t: ^testing.T) {
+parallel_records_scratch_oom_quarantine_and_json5_seq :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// M7: JSON5 `.Seq` cut_number on hex, Infinity, NaN (without vs with trailing whitespace).
+	// JSON5 `.Seq` cut_number on hex, Infinity, NaN (without vs with trailing whitespace).
 	{
 		seq5 := "\x1e0x1f\x1e0x1f\n\x1eInfinity\x1e-Infinity \x1eNaN\x1e+NaN\n"
 		r := json.records_open(transmute([]u8)seq5, .Seq, .Json5)
@@ -913,7 +913,7 @@ parallel_records_review_regressions :: proc(t: ^testing.T) {
 	_ = host.pool_init(&pool, 4)
 	defer host.pool_destroy(&pool)
 
-	// C2: Shared non-thread-safe `mem.Arena` as `opts.scratch` across parallel scan/find/validate (TSan-verified).
+	// Shared non-thread-safe `mem.Arena` as `opts.scratch` across parallel scan/find/validate (TSan-verified).
 	{
 		scratch_buf := make([]u8, 4 << 20)
 		defer delete(scratch_buf)
@@ -942,7 +942,7 @@ parallel_records_review_regressions :: proc(t: ^testing.T) {
 		for {
 			ns := json.records_scan(&rs, &demand, out_s, docs_s)
 			np := json.records_scan(&rp, &demand, out_p, docs_p)
-			testing.expectf(t, ns == np && rs.err == rp.err && rs.index == rp.index && rs.pos == rp.pos, "C2 scan mismatch: ns=%d np=%d", ns, np)
+			testing.expectf(t, ns == np && rs.err == rp.err && rs.index == rp.index && rs.pos == rp.pos, "shared scratch scan mismatch: ns=%d np=%d", ns, np)
 			if ns == 0 {
 				break
 			}
@@ -961,7 +961,7 @@ parallel_records_review_regressions :: proc(t: ^testing.T) {
 		for {
 			ns := json.records_find(&rfs, path, out_s, ans_s)
 			np := json.records_find(&rfp, path, out_p, ans_p)
-			testing.expectf(t, ns == np && rfs.err == rfp.err && rfs.index == rfp.index, "C2 find mismatch: ns=%d np=%d", ns, np)
+			testing.expectf(t, ns == np && rfs.err == rfp.err && rfs.index == rfp.index, "shared scratch find mismatch: ns=%d np=%d", ns, np)
 			if ns == 0 {
 				break
 			}
@@ -975,10 +975,10 @@ parallel_records_review_regressions :: proc(t: ^testing.T) {
 		defer tape.destroy_records(&rvp)
 		ns := json.records_validate(&rvs, out_s)
 		np := json.records_validate(&rvp, out_p)
-		testing.expectf(t, ns == np && rvs.err == rvp.err && rvs.index == rvp.index, "C2 validate mismatch: ns=%d np=%d", ns, np)
+		testing.expectf(t, ns == np && rvs.err == rvp.err && rvs.index == rvp.index, "shared scratch validate mismatch: ns=%d np=%d", ns, np)
 	}
 
-	// C1: OOM during `r.block.outgrown` reserve in `records_scan_chunks` must not UAF, leak, or silently drop OOM.
+	// OOM during `r.block.outgrown` reserve in `records_scan_chunks` must not UAF, leak, or silently drop OOM.
 	{
 		Fail_On_Slice :: struct {
 			backing:  runtime.Allocator,
@@ -1023,17 +1023,17 @@ parallel_records_review_regressions :: proc(t: ^testing.T) {
 		defer delete(docs)
 		n := json.records_scan(&r, &demand, out, docs, allocator = f_alloc)
 		tape.destroy_records(&r)
-		testing.expectf(t, fa.tripped && n == 0 && r.err == runtime.Allocator_Error.Out_Of_Memory, "C1 oom: tripped=%v n=%d err=%v", fa.tripped, n, r.err)
+		testing.expectf(t, fa.tripped && n == 0 && r.err == runtime.Allocator_Error.Out_Of_Memory, "outgrown oom: tripped=%v n=%d err=%v", fa.tripped, n, r.err)
 		for d, i in docs {
 			if d.nodes != nil || d.allocator.procedure != nil {
-				testing.expectf(t, false, "C1 doc[%d] not zeroed on OOM", i)
+				testing.expectf(t, false, "outgrown doc[%d] not zeroed on OOM", i)
 				break
 			}
 		}
-		testing.expectf(t, len(track.allocation_map) == 0 && len(track.bad_free_array) == 0, "C1 leaks=%d bad_frees=%d", len(track.allocation_map), len(track.bad_free_array))
+		testing.expectf(t, len(track.allocation_map) == 0 && len(track.bad_free_array) == 0, "outgrown oom leaks=%d bad_frees=%d", len(track.allocation_map), len(track.bad_free_array))
 	}
 
-	// H3: `quarantine` OOM mid-batch in `records_validate_chunks` keeps `r.index`/`r.pos` synced with `out[:n]`.
+	// `quarantine` OOM mid-batch in `records_validate_chunks` keeps `r.index`/`r.pos` synced with `out[:n]`.
 	{
 		ca := testkit.Failing{backing = context.allocator, fail_at = 1, sticky = true}
 		q := make([dynamic]json.Bad_Record, 0, 2, testkit.failing_allocator(&ca))
@@ -1043,9 +1043,9 @@ parallel_records_review_regressions :: proc(t: ^testing.T) {
 		defer tape.destroy_records(&r)
 		out: [32]tape.Record
 		n := json.records_validate(&r, out[:])
-		testing.expectf(t, r.err == runtime.Allocator_Error.Out_Of_Memory && len(q) == n, "H3 quarantine OOM: n=%d len(q)=%d err=%v", n, len(q), r.err)
+		testing.expectf(t, r.err == runtime.Allocator_Error.Out_Of_Memory && len(q) == n, "quarantine OOM: n=%d len(q)=%d err=%v", n, len(q), r.err)
 		if n > 0 {
-			testing.expectf(t, r.pos >= out[n - 1].hi && r.index > 0, "H3 cursor desync: pos=%d last_hi=%d idx=%d", r.pos, out[n - 1].hi, r.index)
+			testing.expectf(t, r.pos >= out[n - 1].hi && r.index > 0, "quarantine cursor desync: pos=%d last_hi=%d idx=%d", r.pos, out[n - 1].hi, r.index)
 		}
 	}
 }
@@ -1054,7 +1054,7 @@ parallel_records_review_regressions :: proc(t: ^testing.T) {
 // release `PARALLEL_RECORDS_FROM` threshold) with multiple bad records inside chunk 0, chunk 1, and later chunks,
 // checking exact bad-record, `r.index`, `r.pos`, and `quarantine` parity with serial `records_validate`.
 @(test)
-perf4_records_parallel_validate_mid_chunk_split :: proc(t: ^testing.T) {
+parallel_records_validate_mid_chunk_split :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 	pool: host.Pool
@@ -1179,4 +1179,37 @@ parallel_json_multiline_cut_snapping :: proc(t: ^testing.T) {
 		_, bd_err := json.build(bad, .Json, {runner = &pool.runner})
 		testing.expectf(t, bd_err == want, "unescaped newline build frac=%d: got=%v want=%v", frac, bd_err, want)
 	}
+}
+
+@(test)
+parallel_nil_scratch_falls_back_cleanly :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Build a payload larger than `tape.PARALLEL_FROM` so parallel paths engage,
+	// then pass `scratch = mem.nil_allocator()` to verify clean fallback to single-thread.
+	sb: strings.Builder
+	defer strings.builder_destroy(&sb)
+	strings.write_byte(&sb, '[')
+	for i in 0 ..< 8000 {
+		if i > 0 {
+			strings.write_byte(&sb, ',')
+		}
+		strings.write_string(&sb, `{"id":12345,"name":"alpha","ok":true}`)
+	}
+	strings.write_byte(&sb, ']')
+	payload := transmute([]u8)strings.to_string(sb)
+
+	pool: host.Pool
+	if host.pool_init(&pool, 2) != nil {
+		return
+	}
+	defer host.pool_destroy(&pool)
+
+	verr := json.validate(payload, .Json, {runner = &pool.runner, scratch = mem.nil_allocator()})
+	testing.expect_value(t, verr, nil)
+
+	doc, berr := json.build(payload, .Json, {runner = &pool.runner, scratch = mem.nil_allocator()})
+	defer tape.destroy(&doc)
+	testing.expect_value(t, berr, nil)
+	testing.expect(t, len(doc.nodes) > 0)
 }

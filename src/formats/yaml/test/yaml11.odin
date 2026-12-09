@@ -635,13 +635,13 @@ yaml11_write_roundtrip_check_and_edit :: proc(t: ^testing.T) {
 }
 
 @(test)
-yaml11_review_regressions :: proc(t: ^testing.T) {
+yaml11_wide_numbers_timestamps_and_exponents :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 
 	opts11 := yaml.Options{format = yaml.Yaml_Options{.Yaml_1_1}}
 
-	// Bug #1: >308-digit YAML 1.1 integers must emit exact decimal digits (never `.inf`/`-.inf`),
+	// >308-digit YAML 1.1 integers must emit exact decimal digits (never `.inf`/`-.inf`),
 	// while genuine `.inf`/`-.inf`/`.nan` keep emitting `.inf`/`-.inf`/`.nan` in YAML 1.1 & Core.
 	{
 		big_hex := strings.concatenate({"h: 0x1", strings.repeat("0", 300, context.temp_allocator), "\nnh: -0x1", strings.repeat("0", 300, context.temp_allocator), "\no: 07", strings.repeat("0", 380, context.temp_allocator), "\nd: 1_", strings.repeat("0", 320, context.temp_allocator), "\ninf: .inf\nninf: -.inf\nnan: .nan\n"}, context.temp_allocator)
@@ -673,7 +673,7 @@ yaml11_review_regressions :: proc(t: ^testing.T) {
 		testing.expect(t, !strings.contains(string(out11), "h: .inf") && !strings.contains(string(out11), "d: .inf"))
 	}
 
-	// Bug #2: YAML 1.1 -> YAML 1.1 write preserves odd `Number_Spelling` values (`Decimal=1`, `Octal=3`, `Inf=5`)
+	// YAML 1.1 -> YAML 1.1 write preserves odd `Number_Spelling` values (`Decimal=1`, `Octal=3`, `Inf=5`)
 	// verbatim (`1_000_000`, `-0644`, `+.Inf`, `.5`, `0644`, `0b1010_01`).
 	{
 		src := transmute([]u8)string("u: 1_000_000\no: 0644\nnego: -0644\ni: +.Inf\nf: .5\nb: 0b1010_01\n")
@@ -687,7 +687,7 @@ yaml11_review_regressions :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(out), string(src))
 	}
 
-	// Bug #4: Tab-separated YAML 1.1 timestamp keeps timestamp fact on YAML 1.1 -> YAML 1.1 write.
+	// Tab-separated YAML 1.1 timestamp keeps timestamp fact on YAML 1.1 -> YAML 1.1 write.
 	{
 		src := transmute([]u8)string("ts: 2024-01-15\t10:20:30Z\n")
 		doc, err := yaml.build(src, .Yaml_1_2, opts11)
@@ -712,7 +712,7 @@ yaml11_review_regressions :: proc(t: ^testing.T) {
 		testing.expectf(t, has_ts_tag, "tab ts lost timestamp tag after round-trip: %q", string(out))
 	}
 
-	// Bug #5: Explicit plain `!!timestamp` in YAML 1.1 sets `date_kind` and writes tag ONCE (no duplication).
+	// Explicit plain `!!timestamp` in YAML 1.1 sets `date_kind` and writes tag ONCE (no duplication).
 	{
 		src := transmute([]u8)string("d: !!timestamp 2024-01-15\nt: !!timestamp 2001-12-15 2:59:43.10 -5\nq: !!timestamp '2024-01-15'\n")
 		doc, err := yaml.build(src, .Yaml_1_2, opts11)
@@ -737,7 +737,7 @@ yaml11_review_regressions :: proc(t: ^testing.T) {
 		}
 	}
 
-	// Bug #6: >4,100-digit and >4,400-digit underscored YAML 1.1 integers and floats serialize cleanly with `_` stripped.
+	// >4,100-digit and >4,400-digit underscored YAML 1.1 integers and floats serialize cleanly with `_` stripped.
 	{
 		zeros4400 := strings.repeat("0", 4400, context.temp_allocator)
 		src := strings.concatenate({"wi: 1_", zeros4400, "\nwf: 1_", zeros4400, ".5\nwfp: +1_", zeros4400, ".25\n"}, context.temp_allocator)
@@ -760,7 +760,7 @@ yaml11_review_regressions :: proc(t: ^testing.T) {
 		testing.expect(t, !strings.contains(string(outj), "_"), "underscores leaked into YAML JSON output")
 	}
 
-	// Bug #7: Underscores inside exponents (`1e2_`, `1e1_0`, `1E-1_0`, `2.5e+1_`) must stay `.String` in YAML 1.1
+	// Underscores inside exponents (`1e2_`, `1e1_0`, `1E-1_0`, `2.5e+1_`) must stay `.String` in YAML 1.1
 	// and must NOT be spuriously quoted by `looks_numeric_11` when written from YAML 1.2 to YAML 1.1.
 	{
 		src := transmute([]u8)string("a: 1e2_\nb: 1e1_0\nc: 1E-1_0\nd: 2.5e+1_\n")

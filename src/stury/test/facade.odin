@@ -9,6 +9,7 @@ import "stury:formats/dsv"
 import "stury:engine"
 import "stury:formats/html"
 import "stury:formats/json"
+import "stury:lang/jq"
 import "stury:lib/core/tape"
 import "stury:formats/msgpack"
 import "stury:stury"
@@ -904,4 +905,132 @@ jq_plan_sources_and_jsonpath_projection_direct :: proc(t: ^testing.T) {
 	expect_jp(t, "$['a','b']", obj, json.Spec.Json, {"1", "2"}, {"$['a']", "$['b']"}, {want_paths = true})
 	ndjson := transmute([]u8)string("{\"a\":1}\n{\"b\":2}\n{\"a\":3}\n")
 	expect_jp(t, "$.a", ndjson, json.Spec.Json, {"1", "3"}, nil, {framing = .Lines}, 0, .None, 2, true)
+}
+
+@(test)
+explain_route_and_compression_detection :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Magic-byte compression detection and path suffix stripping.
+	gzip_hdr := [?]u8{0x1F, 0x8B, 0x08, 0x00}
+	zstd_hdr := [?]u8{0x28, 0xB5, 0x2F, 0xFD}
+	zlib_hdr := [?]u8{0x78, 0x9C, 0x03, 0x00}
+	testing.expect_value(t, stury.detect_compression(gzip_hdr[:]), stury.Compression_Kind.Gzip)
+	testing.expect_value(t, stury.detect_compression(zstd_hdr[:]), stury.Compression_Kind.Zstd)
+	testing.expect_value(t, stury.detect_compression(zlib_hdr[:]), stury.Compression_Kind.Zlib)
+	testing.expect_value(t, stury.detect_compression(transmute([]u8)string(`{"a":1}`)), stury.Compression_Kind.None)
+
+	stripped, comp := stury.strip_compression_suffix("events.ndjson.zst")
+	testing.expect_value(t, stripped, "events.ndjson")
+	testing.expect_value(t, comp, stury.Compression_Kind.Zstd)
+
+	// `decide`, `explain`, `explain_plan`, `route_kind_name`, `route_why_text`, and plan pin round-trip.
+	prog, errs := stury.jq_compile(".user.name")
+	testing.expect_value(t, len(errs), 0)
+	defer stury.destroy(prog)
+
+	testing.expect(t, prog.has_plan)
+	plan := jq.analyze(prog.prog, {}, context.allocator)
+	defer jq.destroy_plan(&plan)
+
+	dec: stury.Decision = stury.decide(&plan.contract, json.Spec.Json, .Single, stury.Route_Options{input_bytes = 256})
+	testing.expect(t, len(stury.route_kind_name(dec.kind)) > 0)
+	testing.expect(t, len(stury.route_why_text(dec.primary_why)) > 0)
+
+	plan_text := stury.explain_plan(&plan.contract)
+	defer delete(plan_text)
+	testing.expectf(t, strings.contains(plan_text, ".user.name"), "explain_plan: %q", plan_text)
+
+	full_text := stury.explain(&plan.contract, &dec)
+	defer delete(full_text)
+	testing.expectf(t, strings.contains(full_text, "format: JSON") && strings.contains(full_text, "route: "), "explain: %q", full_text)
+
+	pin_json := stury.explain_pin_json(&dec)
+	defer delete(pin_json)
+	parsed_pin, pok := stury.parse_plan_pin_json(pin_json)
+	testing.expect(t, pok)
+	defer stury.destroy(&parsed_pin)
+	testing.expect(t, stury.compare_plan_pin(parsed_pin, stury.plan_pin_of(&dec)))
+}
+
+@(test)
+html_fragment_parity_all_six_ops :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	frag := transmute([]u8)string(`<div><p>hello</p><span>world</span></div>`)
+
+	// 1. `validate`
+	testing.expect_value(t, stury.validate(frag, html.Spec.Fragment), stury.Error(nil))
+
+	// 2. `build` (fragment root has `div` directly, unlike full `.Html` which wraps in `html -> body`).
+	fdoc, ferr := stury.build(frag, html.Spec.Fragment)
+	testing.expect_value(t, ferr, stury.Error(nil))
+	defer stury.destroy(&fdoc)
+	fjson, _, fwerr := stury.write(&fdoc, json.Spec.Json)
+	testing.expect_value(t, fwerr, stury.Write_Error(nil))
+	defer delete(fjson)
+	testing.expect_value(t, string(fjson), `{"div":{"p":"hello","span":"world"}}`)
+
+	// 3. `find`
+	path := [?]tape.Step{tape.Name("div"), tape.Name("p")}
+	ans, find_err := stury.find(frag, path[:], html.Spec.Fragment)
+	testing.expect_value(t, find_err, stury.Error(nil))
+	testing.expect_value(t, ans.outcome, tape.Presence.Found)
+	testing.expect_value(t, string(frag[ans.lo:ans.hi]), "hello")
+
+	// 4. `scan`
+	paths := [?][]tape.Step{path[:]}
+	dem, derr := tape.demand_of(paths[:])
+	testing.expect_value(t, derr, nil)
+	defer stury.destroy(&dem)
+	sdoc, serr := stury.scan(frag, &dem, html.Spec.Fragment)
+	testing.expect_value(t, serr, stury.Error(nil))
+	defer stury.destroy(&sdoc)
+	snode, spres, shas := tape.answer(tape.Reader{doc = &sdoc}, 0, 0)
+	testing.expect(t, shas && spres == .Found)
+	testing.expect_value(t, string(tape.span_bytes(&sdoc, sdoc.nodes[snode].lo, sdoc.nodes[snode].n)), "hello")
+
+	// 5. `unmarshal`
+	Frag_Card :: struct {
+		p:    string `stury:"p"`,
+		span: string `stury:"span"`,
+	}
+	Frag_Root :: struct {
+		div: Frag_Card `stury:"div"`,
+	}
+	parsed: Frag_Root
+	uerr := stury.unmarshal(frag, &parsed, html.Spec.Fragment)
+	testing.expect_value(t, uerr, stury.Error(nil))
+	defer {
+		delete(parsed.div.p)
+		delete(parsed.div.span)
+	}
+	testing.expect_value(t, parsed.div.p, "hello")
+	testing.expect_value(t, parsed.div.span, "world")
+
+	// 6. `check_schema`
+	sc, sc_err := stury.schema_compile(transmute([]u8)string(`{
+		"type": "object",
+		"required": ["div"],
+		"properties": {
+			"div": {
+				"type": "object",
+				"required": ["p", "span"],
+				"properties": {
+					"p": {"type": "string"},
+					"span": {"type": "string"}
+				}
+			}
+		}
+	}`))
+	testing.expect_value(t, sc_err.kind, .None)
+	defer stury.destroy(sc)
+
+	chk_ok := stury.check_schema(frag, html.Spec.Fragment, sc)
+	defer stury.destroy(&chk_ok)
+	testing.expect(t, chk_ok.valid)
+
+	chk_bad := stury.check_schema(transmute([]u8)string(`<section><p>nope</p></section>`), html.Spec.Fragment, sc)
+	defer stury.destroy(&chk_bad)
+	testing.expect(t, !chk_bad.valid)
 }

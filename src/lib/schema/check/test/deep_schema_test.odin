@@ -374,3 +374,25 @@ test_deep_single_arm_any_of_and_one_of_chains :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// `opts.budget.depth` is enforced on the streaming `checker_hook` path even when `opts.budget.nodes == 0`.
+@(test)
+test_hook_direct_depth_budget :: proc(t: ^testing.T) {
+	util.deadline(t)
+	b := mock.db_init()
+	root_idx := rules.Node_Index(len(b.d.nodes))
+	m := [1]rules.Member{{name = "next", node = root_idx}}
+	b.d.root = mock.db_node(&b, mock.db_object(&b, {members = m[:], additional = rules.NONE, keys = rules.NONE}, kinds = {.Object}))
+
+	plan := mock.db_compile(t, &b)
+	defer check.plan_destroy(&plan)
+
+	ok_r := mock.check_text(`{"next":{}}`, &plan, nil, {budget = {depth = 2}})
+	defer check.result_destroy(&ok_r)
+	testing.expect(t, ok_r.valid, "depth 2 should pass within budget.depth = 2")
+
+	fail_r := mock.check_text(`{"next":{"next":{}}}`, &plan, nil, {budget = {depth = 2}})
+	defer check.result_destroy(&fail_r)
+	testing.expect(t, !fail_r.valid, "depth 3 must fail within budget.depth = 2")
+	testing.expect_value(t, fail_r.err.kind, check.Error_Kind.Exceeded)
+}

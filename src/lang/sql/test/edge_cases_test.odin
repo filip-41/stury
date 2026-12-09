@@ -1114,7 +1114,7 @@ sql_spine_demand_atomic_taint_and_semantics :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_review_bug_regressions :: proc(t: ^testing.T) {
+test_like_round_ordinal_merge_and_join_pushdown_edges :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	// 1. LIKE / ILIKE with ESCAPE '%' (escaped '%' must match literal '%', not wildcard).
 	{

@@ -115,7 +115,7 @@ css_pup_display_functions :: proc(t: ^testing.T) {
 }
 
 @(test)
-css_pup_display_regressions :: proc(t: ^testing.T) {
+css_pup_display_rawtext_and_deep_nesting :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	Collect :: struct { items: [dynamic]string }

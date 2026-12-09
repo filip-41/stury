@@ -145,6 +145,10 @@ test_model_dump_spill_and_errors :: proc(t: ^testing.T) {
 	_, is_bad := berr.(yaml.Write_Error)
 	testing.expect(t, is_bad)
 
+	// Under `nil_allocator`, `yaml.dump` returns OOM cleanly without dangling `oom_scratch`.
+	_, oom_err := yaml.dump(&m, &big, wopts = {indent = 2}, allocator = runtime.nil_allocator())
+	testing.expect(t, oom_err != nil)
+
 	// Shared cycle-depth refusal check.
 	testkit.model_expect_cycle_depth(t, proc(m: ^model.Model(testkit.Model_Cycle), v: ^testkit.Model_Cycle) -> ([]u8, model.Error) {
 		return yaml.dump(m, v, wopts = {indent = 2})

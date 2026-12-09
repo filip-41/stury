@@ -261,7 +261,7 @@ apply_xml_arrays_end_to_end_modes_and_errors :: proc(t: ^testing.T) {
 		testing.expect_value(t, j2, `{"root":{"a":["1"]}}`)
 	}
 
-	// B1: `apply_xml_arrays` refuses partial `xml.scan` docs and non-XML (`json`/`dsv`) docs cleanly.
+	// `apply_xml_arrays` refuses partial `xml.scan` docs and non-XML (`json`/`dsv`) docs cleanly.
 	{
 		steps := [?]tape.Step{tape.Name("root"), tape.Name("title")}
 		paths := [?][]tape.Step{steps[:]}

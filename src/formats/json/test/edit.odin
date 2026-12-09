@@ -1620,3 +1620,77 @@ json_edit_empty_root_compact_spacing :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(res.bytes), `{a: 0xFE}`)
 	}
 }
+
+@(test)
+edit_layout_and_dups_oom_and_tail_insert :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Multiline tail insert after inline comment.
+	{
+		src := transmute([]u8)string("{\n  \"a\": 1 // keep\n}\n")
+		doc, berr := json.build(src, .Jsonc)
+		defer tape.destroy(&doc)
+		testing.expect_value(t, berr, nil)
+
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc), nil)
+		defer json.edit_destroy(&ov)
+
+		_, serr := edit.set_path(&ov, {tape.Name("b")}, edit.val_int(2))
+		testing.expect_value(t, serr, nil)
+
+		res, cerr := json.commit(&ov, .Jsonc)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, string(res.bytes), "{\n  \"a\": 1, // keep\n  \"b\": 2\n}\n")
+	}
+
+	// 2. Empty multiline container insert under OOM fails cleanly without corrupting layout.
+	{
+		Fail_After :: struct {
+			backing: runtime.Allocator,
+			left:    int,
+		}
+		fail_proc :: proc(
+			data: rawptr,
+			mode: runtime.Allocator_Mode,
+			size, alignment: int,
+			old_memory: rawptr,
+			old_size: int,
+			location := #caller_location,
+		) -> ([]byte, runtime.Allocator_Error) {
+			f := (^Fail_After)(data)
+			if mode == .Alloc || mode == .Alloc_Non_Zeroed || mode == .Resize || mode == .Resize_Non_Zeroed {
+				if f.left <= 0 {
+					return nil, .Out_Of_Memory
+				}
+				f.left -= 1
+			}
+			return f.backing.procedure(f.backing.data, mode, size, alignment, old_memory, old_size, location)
+		}
+
+		src := transmute([]u8)string("{\n}\n")
+		doc, berr := json.build(src)
+		defer tape.destroy(&doc)
+		testing.expect_value(t, berr, nil)
+
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc), nil)
+		defer json.edit_destroy(&ov)
+
+		_, serr := edit.set_path(&ov, {tape.Name("k")}, edit.val_int(7))
+		testing.expect_value(t, serr, nil)
+
+		for limit in 0 ..= 6 {
+			fa := Fail_After{backing = context.allocator, left = limit}
+			alloc := runtime.Allocator{procedure = fail_proc, data = &fa}
+			res, cerr := json.commit(&ov, .Json, {}, alloc)
+			if cerr == nil {
+				edit.destroy_commit_result(&res)
+				break
+			}
+			testing.expect(t, res.bytes == nil)
+			testing.expect(t, cerr == runtime.Allocator_Error.Out_Of_Memory)
+		}
+	}
+}

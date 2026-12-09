@@ -322,7 +322,7 @@ eval_jq_overlay_json :: proc(
 }
 
 @(test)
-jq_overlay_same_ov_cow_facts_decode_css_and_reconcile_regressions :: proc(t: ^testing.T) {
+jq_overlay_same_ov_cow_facts_decode_css_and_reconcile_edges :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	alloc := runtime.heap_allocator()
 

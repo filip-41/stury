@@ -1012,7 +1012,7 @@ xsd_simple_types_lists_temporals_and_facets :: proc(t: ^testing.T) {
 }
 
 @(test)
-xsd_review_regression_edges :: proc(t: ^testing.T) {
+xsd_pattern_particle_attr_ns_and_budget_edges :: proc(t: ^testing.T) {
 	util.deadline(t)
 
 	// 1. Multi-byte UTF-8 atoms before `?`, `*`, `{0,...}` are nullable so empty `<v/>` matches.

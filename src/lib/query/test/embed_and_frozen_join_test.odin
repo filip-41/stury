@@ -1,13 +1,17 @@
 package query_test
 
+import "base:runtime"
 import "core:slice"
+import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:thread"
 import "stury:formats/json"
+import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:testkit"
+import "stury:testkit/util"
 
 @(test)
 embed_registry_tags_brief_and_depth_cap :: proc(t: ^testing.T) {
@@ -276,4 +280,143 @@ detach_borrowed_survives_document_and_source_free :: proc(t: ^testing.T) {
 	defer delete(buf)
 	testing.expect_value(t, query.write_json(&h, &buf, detached), query.Status.Ok)
 	testing.expect_value(t, string(buf[:]), `{"id":42,"msg":"a long borrowed string value past inline","tags":["alpha","beta"],"nested":{"ok":true,"n":3.5}}`)
+}
+
+@(test)
+detach_borrowed_handles_deep_nesting_iteratively :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	h.depth = 20000
+
+	// Build a temporary unowned document and nest its root 15,000 levels deep in built arrays.
+	doc, err := build_text(`"borrowed-leaf"`, allocator = context.allocator)
+	testing.expect(t, err == nil)
+	leaf, ls := query.document_value(h, doc, owned = false)
+	testing.expect_value(t, ls, query.Status.Ok)
+
+	cur := leaf
+	DEPTH :: 15000
+	for _ in 0 ..< DEPTH {
+		arr, as := query.make_array(h, 1)
+		testing.expect_value(t, as, query.Status.Ok)
+		testing.expect_value(t, query.append_owned(h, &arr, cur), query.Status.Ok)
+		cur = arr
+	}
+
+	detached, ds := query.detach_borrowed(h, cur)
+	testing.expect_value(t, ds, query.Status.Ok)
+	query.release(h, cur)
+
+	// Destroy the backing tape.Document; `detached` must remain completely valid and self-contained.
+	tape.destroy_document(&doc)
+
+	walk := query.retain(detached)
+	for _ in 0 ..< DEPTH {
+		next, es := query.element(h, walk, 0)
+		testing.expect_value(t, es, query.Status.Ok)
+		query.release(h, walk)
+		walk = next
+	}
+	testing.expect_value(t, query.text_of(walk), "borrowed-leaf")
+	query.release(h, walk)
+	query.release(h, detached)
+}
+
+@(test)
+hash_index_freeze_handles_deep_keys_and_oom :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	h.depth = 15000
+
+	// Build a deep nested array key and verify `hash_index_freeze` works iteratively (zero native recursion).
+	key, ks := query.text_value(h, "deep-key")
+	testing.expect_value(t, ks, query.Status.Ok)
+	DEPTH :: 10000
+	for _ in 0 ..< DEPTH {
+		arr, as := query.make_array(h, 1)
+		testing.expect_value(t, as, query.Status.Ok)
+		testing.expect_value(t, query.append_owned(h, &arr, key), query.Status.Ok)
+		key = arr
+	}
+	defer query.release(h, key)
+
+	idx: query.Hash_Index
+	query.hash_index_init(&idx, h)
+	defer query.hash_index_destroy(&idx)
+	testing.expect_value(t, query.hash_index_add_ordinal(&idx, key, query.int_value(7), 42), query.Status.Ok)
+	testing.expect_value(t, query.hash_index_freeze(&idx, drop_packed_rows = true), query.Status.Ok)
+
+	probe_h: query.Heap
+	query.heap_init(&probe_h, h.allocator, depth = 15000)
+	defer {
+		testing.expect_value(t, query.heap_live(&probe_h), u64(0))
+		query.heap_destroy(&probe_h)
+	}
+	hits, hs := query.hash_index_lookup_indices(&idx, &probe_h, key)
+	testing.expect_value(t, hs, query.Status.Ok)
+	testing.expect_value(t, len(hits), 1)
+	testing.expect_value(t, hits[0], u32(42))
+
+	// Sweep OOM during `hash_index_freeze` with nested object/array keys; must never leak or double-free.
+	run_freeze :: proc(data: rawptr, alloc: runtime.Allocator) {
+		leaked := (^int)(data)
+		fh: query.Heap
+		query.heap_init(&fh, alloc)
+		defer query.heap_destroy(&fh)
+
+		doc, err := build_text(`{"a":[1,"two",{"b":"three"}]}`, allocator = alloc)
+		if err != nil {
+			return
+		}
+		kobj, kst := query.document_value(&fh, doc, true)
+		if kst != .Ok {
+			tape.destroy_document(&doc)
+			query.clear_error(&fh)
+			return
+		}
+		defer query.release(&fh, kobj)
+
+		fidx: query.Hash_Index
+		query.hash_index_init(&fidx, &fh)
+		if query.hash_index_add(&fidx, kobj, query.int_value(1)) == .Ok {
+			_ = query.hash_index_freeze(&fidx, drop_packed_rows = true)
+		}
+		query.hash_index_destroy(&fidx)
+		query.clear_error(&fh)
+		query.release(&fh, kobj)
+		kobj = query.ABSENT
+		leaked^ += int(query.heap_live(&fh))
+	}
+	leaked: int
+	sweep := util.sweep_failures(run_freeze, &leaked)
+	testing.expect(t, sweep.runs > 5)
+	testing.expect_value(t, sweep.bad, 0)
+	testing.expect_value(t, leaked, 0)
+}
+
+@(test)
+embed_brief_preserves_valid_utf8_at_truncation_boundary :: proc(t: ^testing.T) {
+	util.deadline(t)
+	cases := [?]string{
+		// 2-byte UTF-8 ('é' = C3 A9) straddling byte 57.
+		strings.concatenate({strings.repeat("a", 56, context.temp_allocator), "ééé"}, context.temp_allocator),
+		// 3-byte UTF-8 ('中' = E4 B8 AD) straddling byte 57.
+		strings.concatenate({strings.repeat("a", 55, context.temp_allocator), "中文测试"}, context.temp_allocator),
+		// 4-byte UTF-8 ('😀' = F0 9F 98 80) straddling byte 57.
+		strings.concatenate({strings.repeat("a", 54, context.temp_allocator), "😀😀😀"}, context.temp_allocator),
+	}
+	for s in cases {
+		brief, err := query.embed_brief(s, context.allocator)
+		testing.expect(t, err == nil)
+		defer delete(brief)
+		testing.expectf(t, len(brief) <= 60, "brief too long: %d", len(brief))
+		testing.expectf(t, strings.has_suffix(brief, "..."), "expected ellipsis: %q", brief)
+		testing.expectf(t, kernel.utf8_valid(transmute([]u8)brief), "invalid UTF-8 in brief: %x", transmute([]u8)brief)
+	}
 }

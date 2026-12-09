@@ -616,10 +616,10 @@ test_concurrent_shared_plan :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_review_regressions_part_a :: proc(t: ^testing.T) {
+test_decimal_cycles_formats_group_and_budget_edges :: proc(t: ^testing.T) {
 	util.deadline(t)
 
-	// A-C1: Heap-allocated Decimal bounds freed immediately after `compile` (caught under ASan if dangling!)
+	// Heap-allocated Decimal bounds freed immediately after `compile` (caught under ASan if dangling).
 	{
 		b := mock.db_init()
 		min_s := strings.clone("0.5")
@@ -638,7 +638,7 @@ test_review_regressions_part_a :: proc(t: ^testing.T) {
 		expect_check(t, &plan, `1.1`, false)
 	}
 
-	// A-C2: Cyclic `$ref` through held `contains` and mutually recursive `anyOf`/`allOf`
+	// Cyclic `$ref` through held `contains` and mutually recursive `anyOf`/`allOf`.
 	{
 		b := mock.db_init()
 		root := mock.db_node(&b, mock.make_node({.Array}))
@@ -664,7 +664,7 @@ test_review_regressions_part_a :: proc(t: ^testing.T) {
 		expect_check(t, &plan, `{"next": 42}`, false)
 	}
 
-	// A-C3: Cyclic `$ref` + `unevaluatedProperties: false` must NOT drop evaluated properties
+	// Cyclic `$ref` + `unevaluatedProperties: false` must not drop evaluated properties.
 	{
 		b := mock.db_init()
 		false_n := mock.db_node(&b, mock.make_node({}))
@@ -680,7 +680,7 @@ test_review_regressions_part_a :: proc(t: ^testing.T) {
 		expect_check(t, &plan, `{"val": 1, "extra": 9}`, false)
 	}
 
-	// A-C4: `allOf` with conflicting asserted formats must enforce BOTH (never silently drop one!)
+	// `allOf` with conflicting asserted formats must enforce both.
 	{
 		b := mock.db_init()
 		f1 := mock.db_node(&b, mock.make_node({.String}, {format = "email", assert_format = true}))
@@ -693,7 +693,7 @@ test_review_regressions_part_a :: proc(t: ^testing.T) {
 		expect_check(t, &plan, `"192.168.0.1"`, false)
 	}
 
-	// A-C5: `.Group` repeated sibling elements in `uniqueItems` and `const`
+	// `.Group` repeated sibling elements in `uniqueItems` and `const`.
 	{
 		b := mock.db_init()
 		item_arr := mock.db_node(&b, mock.make_node({.Array}, {unique = true}))
@@ -713,7 +713,7 @@ test_review_regressions_part_a :: proc(t: ^testing.T) {
 		expect_verdict(t, &pc, `{"x":["1","2"]}`, true, msg = "expected the array spelling to equal the grouped names")
 	}
 
-	// A-H1: Non-finite numbers and lax spellings through `Format.number`
+	// Non-finite numbers and lax spellings through `Format.number`.
 	{
 		plan := compile_single(t, mock.make_node({.Number}, {minimum = "0", maximum = "2000"}))
 		defer check.plan_destroy(&plan)
@@ -736,7 +736,7 @@ test_review_regressions_part_a :: proc(t: ^testing.T) {
 		expect_check(t, &plan, `{"v": 1000.5}`, false, format = &mock.BINARY_FMT)
 	}
 
-	// A-H4: `.Refuse` with a tight `Budget.memory` maps to `.Exceeded` (NOT `.Duplicate_Key`)
+	// `.Refuse` with a tight `Budget.memory` maps to `.Exceeded` (not `.Duplicate_Key`).
 	{
 		plan := compile_single(t, mock.make_node({.Array}))
 		defer check.plan_destroy(&plan)
@@ -754,19 +754,19 @@ test_review_regressions_part_a :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_review_regressions_part_b :: proc(t: ^testing.T) {
+test_factored_refuse_unevaluated_dynamic_ref_and_annotation_edges :: proc(t: ^testing.T) {
 	util.deadline(t)
 
-	// B-C1 & B-C2: Factored object under `dups = .Refuse` with `sink != nil`, plus early-doomed `err.kind == .No_Arm`!
+	// Factored object under `dups = .Refuse` with `sink != nil`, plus early-doomed `err.kind == .No_Arm`.
 	{
 		plan := make_discriminated_plan(t, "k")
 		testing.expect(t, plan.uses[0].factor != nil)
 		defer check.plan_destroy(&plan)
 
-		// B-C2: early-doomed factored failure records `.No_Arm` (NOT `.None`!)
+		// Early-doomed factored failure records `.No_Arm` (not `.None`).
 		expect_err_kind(t, &plan, `{"k": "unknown", "x": 1}`, .No_Arm)
 
-		// B-C1: Refusing_Checker + sink != nil on factored failure rereads cleanly without UAF/crash
+		// Refusing_Checker + sink != nil on factored failure rereads cleanly without UAF/crash.
 		sink: check.Sink
 		check.sink_init(&sink)
 		defer check.sink_destroy(&sink)
@@ -775,12 +775,12 @@ test_review_regressions_part_b :: proc(t: ^testing.T) {
 		testing.expect(t, !r_ref.valid)
 		testing.expect(t, len(sink.entries) > 0)
 
-		// B-C1: Refusing_Checker + sink != nil with duplicate key inside factored object reports `.Duplicate_Key`
+		// Refusing_Checker + sink != nil with duplicate key inside factored object reports `.Duplicate_Key`.
 		check.sink_clear(&sink)
 		expect_err_kind(t, &plan, `{"k": "a", "x": 1, "x": 2}`, .Duplicate_Key, &mock.FMT, {dups = .Refuse}, &sink)
 	}
 
-	// B-C3: Inner `unevaluatedProperties: false` must NOT leak sibling arm's `additionalProperties` `eval_all`!
+	// Inner `unevaluatedProperties: false` must not leak sibling arm's `additionalProperties` `eval_all`.
 	{
 		b := mock.db_init()
 		false_n := mock.db_node(&b, mock.make_node({}))
@@ -801,7 +801,7 @@ test_review_regressions_part_b :: proc(t: ^testing.T) {
 		expect_check(t, &plan, `{"a": 1, "extra": "ok"}`, false)
 	}
 
-	// B-C5: Sequential `.Expects` nested `instance_location` must preserve ancestor keys (`/user/age`, NOT `/age`)!
+	// Sequential `.Expects` nested `instance_location` must preserve ancestor keys (`/user/age`, not `/age`).
 	{
 		b := mock.db_init()
 		age_n := mock.db_node(&b, mock.make_node({.Integer}))
@@ -815,7 +815,7 @@ test_review_regressions_part_b :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.err.instance_location, "/user/age")
 	}
 
-	// B-C7: Sibling `unevaluatedProperties: false` and `unevaluatedItems: false` do not alias in `Evaluates` cache
+	// Sibling `unevaluatedProperties: false` and `unevaluatedItems: false` do not alias in `Evaluates` cache.
 	{
 		b := mock.db_init()
 		false_n := mock.db_node(&b, mock.make_node({}))
@@ -833,7 +833,7 @@ test_review_regressions_part_b :: proc(t: ^testing.T) {
 		expect_check(t, &plan, `[1, 2]`, false)
 	}
 
-	// B-C6: `$ref` + `$dynamicRef` inside a factored arm preserves dynamic scope!
+	// `$ref` + `$dynamicRef` inside a factored arm preserves dynamic scope.
 	{
 		b := mock.db_init()
 		false_n := mock.db_node(&b, mock.make_node({}))
@@ -874,7 +874,7 @@ test_review_regressions_part_b :: proc(t: ^testing.T) {
 		expect_check(t, &plan, `{"k": "b", "v": true}`, true)
 	}
 
-	// B-C8: Mixed-type `enum` inside factored object must accept all types in the enum!
+	// Mixed-type `enum` inside factored object accepts all types in the enum.
 	{
 		b := mock.db_init()
 		false_n := mock.db_node(&b, mock.make_node({}))
@@ -894,14 +894,14 @@ test_review_regressions_part_b :: proc(t: ^testing.T) {
 		expect_check(t, &plan, `{"v": 2}`, false)
 	}
 
-	// B-C9: `Budget.memory` enforced on `Sink` and `first_arena`
+	// `Budget.memory` enforced on `Sink` and `first_arena`.
 	{
 		plan := compile_single(t, mock.make_node({.Integer}))
 		defer check.plan_destroy(&plan)
 		expect_err_kind(t, &plan, `"bad"`, .Exceeded, &mock.FMT, {budget = {memory = 16}})
 	}
 
-	// B-C10: `check_document` refuses partial documents cleanly
+	// `check_document` refuses partial documents cleanly.
 	{
 		plan := compile_single(t, mock.make_node({.Integer}))
 		defer check.plan_destroy(&plan)
@@ -918,7 +918,7 @@ test_review_regressions_part_b :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.err.kind, check.Error_Kind.Unsupported)
 	}
 
-	// B-H6: `oneOf` matching 2 arms & `contains` failing `minContains` must NOT export annotations!
+	// `oneOf` matching 2 arms & `contains` failing `minContains` must not export annotations.
 	{
 		b := mock.db_init()
 		false_n := mock.db_node(&b, mock.make_node({}))
@@ -953,7 +953,7 @@ test_review_regressions_part_b :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_phase2_regressions :: proc(t: ^testing.T) {
+test_skip_held_nested_factored_group_and_disjoint_edges :: proc(t: ^testing.T) {
 	util.deadline(t)
 
 	// 1. Container `.Skip` + `.End` lockstep (`twitter` / `citm`): trivial array & trivial object before required siblings!
@@ -1099,10 +1099,10 @@ test_phase2_regressions :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_audit_regressions :: proc(t: ^testing.T) {
+test_group_deep_factored_verdict_loc_and_fatal_edges :: proc(t: ^testing.T) {
 	util.deadline(t)
 
-	// Audit #1: Repeated unnamed names under `.Group` must NEVER silently return `valid = true`!
+	// 1. Repeated unnamed names under `.Group` must never silently return `valid = true`.
 	{
 		b := mock.db_init()
 		digit_str := mock.db_node(&b, mock.make_node({.String}, {pattern = "^[0-9]+$"}))
@@ -1126,7 +1126,7 @@ test_audit_regressions :: proc(t: ^testing.T) {
 		expect_group(t, &plan, `{"r":{"x":"1","x":"2"}}`, false)
 	}
 
-	// Audit #2: Deep nested factored objects (`h.nf > INLINE_FACTORED == 4`) growing `h.pool.factored` across `subcheck_node` (ASan UAF test)!
+	// 2. Deep nested factored objects (`h.nf > INLINE_FACTORED == 4`) growing `h.pool.factored` across `subcheck_node`.
 	{
 		b := mock.db_init()
 		int_n := mock.db_node(&b, mock.make_node({.Integer}))
@@ -1153,7 +1153,7 @@ test_audit_regressions :: proc(t: ^testing.T) {
 		expect_check(t, &plan, `{"k":1,"n":{"k":1,"n":{"k":1,"n":{"k":1,"n":{"k":1,"n":{"k":1,"n":{"x":"bad"}}}}}}}`, false)
 	}
 
-	// Audit #3: `verdict_rec` and `obj_arm`/`arr_arm` must preserve `Result.err` locations when `sink == nil`!
+	// 3. `verdict_rec` and `obj_arm`/`arr_arm` preserve `Result.err` locations when `sink == nil`.
 	{
 		b := mock.db_init()
 		str_n := mock.db_node(&b, mock.make_node({.String}))
@@ -1187,7 +1187,7 @@ test_audit_regressions :: proc(t: ^testing.T) {
 		expect_err_loc(t, &plan, `{"tags": [0]}`, "/tags/0", "/properties/tags/")
 	}
 	{
-		// Audit #3b: `obj_arm` pointing to a STILL-`.Held` arm (`not: {required: ["b"]}`) and to a `.Factored` arm!
+		// 3b. `obj_arm` pointing to a still-`.Held` arm (`not: {required: ["b"]}`) and to a `.Factored` arm.
 		b := mock.db_init()
 		str_n := mock.db_node(&b, mock.make_node({.String}))
 		int_n := mock.db_node(&b, mock.make_node({.Integer}))
@@ -1218,7 +1218,7 @@ test_audit_regressions :: proc(t: ^testing.T) {
 		expect_err_loc(t, &plan, `{"fac": {"x": "bad", "y": 99}}`, "/fac", "/properties/fac")
 	}
 
-	// Audit #4: `.Group` with `.Held` array schemas, multi-kind `{type: ["array", "string"]}`, `.Factored` objects, and `minProperties`/`maxProperties`!
+	// 4. `.Group` with `.Held` array schemas, multi-kind `{type: ["array", "string"]}`, `.Factored` objects, and `minProperties`/`maxProperties`.
 	{
 		// 4a. `.Held` array schema
 		b := mock.db_init()
@@ -1292,7 +1292,7 @@ test_audit_regressions :: proc(t: ^testing.T) {
 		expect_group(t, &plan, `{"r":{"x":"1","y":"2"}}`, true)
 	}
 
-	// Audit #5: `scalar_passes_leaf` must return `false` when `h.fatal != .None` (no bogus `.Not_Allowed` in `sink.entries`)!
+	// 5. `scalar_passes_leaf` returns `false` when `h.fatal != .None` (no bogus `.Not_Allowed` in `sink.entries`).
 	{
 		b := mock.db_init()
 		pat_n := mock.db_node(&b, mock.make_node({.String}, {pattern = "^(a+)\\1+b$"}))
@@ -1310,10 +1310,10 @@ test_audit_regressions :: proc(t: ^testing.T) {
 }
 
 @(test)
-polish_b_regression_tests :: proc(t: ^testing.T) {
+test_const_enum_group_held_parity_and_wide_factored_edges :: proc(t: ^testing.T) {
 	util.deadline(t)
 
-	// 1. [HIGH] Combined `const` + `enum` with container operands: `{const: {"a": 1}, enum: [{"a": 1}, {"b": 2}]}`.
+	// 1. Combined `const` + `enum` with container operands: `{const: {"a": 1}, enum: [{"a": 1}, {"b": 2}]}`.
 	{
 		b := mock.db_init()
 		obj_a := [1]rules.Member_Value{{key = "a", value = i64(1)}}
@@ -1330,7 +1330,7 @@ polish_b_regression_tests :: proc(t: ^testing.T) {
 		expect_check(t, &plan, `{"a": 2}`, false)
 	}
 
-	// 2. [HIGH] `.Group` synthetic array builder preserves `facts` & `present` (attributes/namespaces on grouped elements).
+	// 2. `.Group` synthetic array builder preserves `facts` & `present` (attributes/namespaces on grouped elements).
 	{
 		b := mock.db_init()
 		str_n := mock.db_node(&b, mock.make_node({.String}, {min_length = 1}))
@@ -1344,7 +1344,7 @@ polish_b_regression_tests :: proc(t: ^testing.T) {
 		expect_group(t, &plan, `{"r":{"item":{"v":"ok"},"item":{"v":""}}}`, false)
 	}
 
-	// 3. [HIGH] Verdict (`sink == nil`) vs Error (`sink != nil`) parity on deterministic `.Held` `Apply` subchecks.
+	// 3. Verdict (`sink == nil`) vs Error (`sink != nil`) parity on deterministic `.Held` `Apply` subchecks.
 	{
 		// 3a. `if`/`then`/`else` deterministic body subcheck (scalar -> non-factored `.Held`)
 		{
@@ -1449,7 +1449,7 @@ polish_b_regression_tests :: proc(t: ^testing.T) {
 		}
 	}
 
-	// 7. [MEDIUM] Wide (>64 members) factored objects in a long array reuse pooled `seen_wide` without linear growth!
+	// 4. Wide (>64 members) factored objects in a long array reuse pooled `seen_wide` without linear growth.
 	{
 		b := mock.db_init()
 		int_n := mock.db_node(&b, mock.make_node({.Integer}))
@@ -1773,5 +1773,58 @@ test_false_subschemas_report_not_allowed_at_keyword_path :: proc(t: ^testing.T) 
 		defer check.plan_destroy(&plan)
 
 		expect_verdict_error_parity(t, &plan, `"hi"`, .Wrong_Kind, "type", "")
+	}
+}
+
+@(test)
+test_pattern_properties_with_required_and_dependent_required :: proc(t: ^testing.T) {
+	util.deadline(t)
+	// 1. `required: ["foo"]` + `patternProperties: {"^foo": {"type": "integer"}}` must reject non-integer `"foo"`.
+	{
+		b := mock.db_init()
+		int_n := mock.db_node(&b, {kinds = {.Integer}, object = -1, array = -1})
+		req_m := [1]rules.Member{{name = "foo", node = rules.NONE, required = true, only_required = true}}
+		pats := [1]rules.Pattern{{expression = "^foo", node = int_n}}
+		b.d.root = mock.db_node(&b, mock.db_object(&b, {members = req_m[:], patterns = pats[:], additional = rules.NONE, keys = rules.NONE}, kinds = {.Object}))
+		plan := mock.db_compile(t, &b)
+		defer check.plan_destroy(&plan)
+
+		bad := mock.check_text(`{"foo":"not-an-int"}`, &plan)
+		defer check.result_destroy(&bad)
+		testing.expect(t, !bad.valid, "patternProperties must still apply to required-only member")
+
+		good := mock.check_text(`{"foo":42}`, &plan)
+		defer check.result_destroy(&good)
+		testing.expect(t, good.valid, "matching integer required member must pass")
+	}
+	// 2. With `additionalProperties: false`, valid `{"foo": 42}` matching `patternProperties` must not be falsely rejected.
+	{
+		b := mock.db_init()
+		int_n := mock.db_node(&b, {kinds = {.Integer}, object = -1, array = -1})
+		false_n := mock.db_node(&b, {kinds = {}, object = -1, array = -1})
+		req_m := [1]rules.Member{{name = "foo", node = rules.NONE, required = true, only_required = true}}
+		pats := [1]rules.Pattern{{expression = "^foo", node = int_n}}
+		b.d.root = mock.db_node(&b, mock.db_object(&b, {members = req_m[:], patterns = pats[:], additional = false_n, keys = rules.NONE}, kinds = {.Object}))
+		plan := mock.db_compile(t, &b)
+		defer check.plan_destroy(&plan)
+
+		good := mock.check_text(`{"foo":42}`, &plan)
+		defer check.result_destroy(&good)
+		testing.expect(t, good.valid, "required member matched by patternProperties must pass under additionalProperties:false")
+	}
+	// 3. `dependentRequired: {"a": ["foo"]}` + `patternProperties: {"^foo": {"type": "integer"}}` must reject non-integer `"foo"`.
+	{
+		b := mock.db_init()
+		int_n := mock.db_node(&b, {kinds = {.Integer}, object = -1, array = -1})
+		req_names := [1]string{"foo"}
+		deps := [1]rules.Dependent{{name = "a", required = req_names[:]}}
+		pats := [1]rules.Pattern{{expression = "^foo", node = int_n}}
+		b.d.root = mock.db_node(&b, mock.db_object(&b, {patterns = pats[:], dependents = deps[:], additional = rules.NONE, keys = rules.NONE}, kinds = {.Object}))
+		plan := mock.db_compile(t, &b)
+		defer check.plan_destroy(&plan)
+
+		bad := mock.check_text(`{"a":1,"foo":"not-an-int"}`, &plan)
+		defer check.result_destroy(&bad)
+		testing.expect(t, !bad.valid, "patternProperties must still apply to dependentRequired member")
 	}
 }

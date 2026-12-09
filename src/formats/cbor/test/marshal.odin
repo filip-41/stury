@@ -270,7 +270,7 @@ cbor_marshal_order_edges_errors_and_oom :: proc(t: ^testing.T) {
 }
 
 @(test)
-cbor_marshal_wave2b_regressions :: proc(t: ^testing.T) {
+cbor_marshal_cyclic_and_long_key_edges :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	heap_alloc := context.allocator
 	context.allocator = context.temp_allocator

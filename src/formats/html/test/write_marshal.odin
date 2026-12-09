@@ -5,6 +5,7 @@ import "base:runtime"
 import "core:mem"
 import "core:strings"
 import "core:testing"
+import "core:time"
 import "stury:formats/dsv"
 import "stury:formats/html"
 import "stury:formats/json"
@@ -1107,4 +1108,52 @@ xml_html_roundtrip_preserves_markup_facts :: proc(t: ^testing.T) {
 		testing.expectf(t, herr == nil && dropped == {.Doctype}, "xml frag->html: err=%v dropped=%v out=%q", herr, dropped, string(htxt))
 		testing.expect_value(t, string(htxt), `<?ok frag?><r><p>x</p></r>`)
 	}
+}
+
+@(test)
+unmarshal_time_and_required_tags :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	Event :: struct {
+		id:    string    `html:"id,required"`,
+		when_: time.Time `html:"when,required"`,
+		at:    time.Time `html:"at"`,
+		note:  string    `html:"note"`,
+	}
+	Doc :: struct {
+		event: Event `html:"event,required"`,
+	}
+
+	// Valid RFC 3339 in both attribute (`at`) and element (`when`), plus all required fields present.
+	ok_src := transmute([]u8)string(`<event id="e1" at="2024-06-15T12:30:00Z"><when>2024-01-02T03:04:05+02:00</when><note>hi</note></event>`)
+	d: Doc
+	err := html.unmarshal(ok_src, &d, .Fragment, {}, {}, context.temp_allocator)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, d.event.id, "e1")
+	testing.expect_value(t, d.event.note, "hi")
+	testing.expect(t, d.event.when_._nsec != 0)
+	testing.expect(t, d.event.at._nsec != 0)
+	testing.expect(t, d.event.at._nsec > d.event.when_._nsec)
+
+	// Missing required child field returns `.Missing_Field`.
+	miss_src := transmute([]u8)string(`<event id="e1"><note>no time</note></event>`)
+	d2: Doc
+	merr := html.unmarshal(miss_src, &d2, .Fragment, {}, {}, context.temp_allocator)
+	mf, is_mf := merr.(tape.Fault)
+	testing.expectf(t, is_mf && mf.kind == .Refused && typed.Typed_Refusal(mf.detail) == .Missing_Field, "got %v", merr)
+
+	// Missing required attribute on empty leaf element returns `.Missing_Field`.
+	miss_leaf := transmute([]u8)string(`<event></event>`)
+	d3: Doc
+	lerr := html.unmarshal(miss_leaf, &d3, .Fragment, {}, {}, context.temp_allocator)
+	lf, is_lf := lerr.(tape.Fault)
+	testing.expectf(t, is_lf && lf.kind == .Refused && typed.Typed_Refusal(lf.detail) == .Missing_Field, "got %v", lerr)
+
+	// Invalid date-time string returns `.Bad_Date_Time`.
+	bad_time := transmute([]u8)string(`<event id="e1"><when>not-a-date</when></event>`)
+	d4: Doc
+	berr := html.unmarshal(bad_time, &d4, .Fragment, {}, {}, context.temp_allocator)
+	bf, is_bf := berr.(tape.Fault)
+	testing.expectf(t, is_bf && bf.kind == .Refused && typed.Typed_Refusal(bf.detail) == .Bad_Date_Time, "got %v", berr)
 }

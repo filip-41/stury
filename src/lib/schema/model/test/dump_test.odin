@@ -696,3 +696,107 @@ dump_direct_needs_count_exact_counts :: proc(t: ^testing.T) {
 		`O6{"m_empty":O0{},"m_full":O2{"a":1,"b":2},"bs0":A0[],"bs1":A2["A","E"],"rv":O2{"arr":A3[1,A0[],O1{"k":true}],"empty":O0{}},"nr":O3{"k":42,"arr":A2[1,2],"empty_arr":A0[]}}`,
 	)
 }
+
+@(test)
+map_enum_keys_respect_enum_info :: proc(t: ^testing.T) {
+	util.deadline(t)
+	Status :: enum u8 {
+		Not_Started = 0,
+		In_Progress = 1,
+		Done        = 2,
+	}
+	Holder :: struct {
+		counts: map[Status]i64,
+	}
+
+	// 1. Renamed enum members + Naming.enum_members.
+	{
+		reg: model.Registry
+		defer model.destroy(&reg)
+		reg.naming.enum_members = .Snake
+		testing.expect_value(t, model.register_enum(&reg, {
+			type    = Status,
+			renames = {{"Done", "finished"}},
+		}), nil)
+		m, cerr := model.compile(&reg, Holder)
+		defer model.destroy(&m)
+		testing.expect_value(t, cerr, nil)
+
+		v := Holder{counts = make(map[Status]i64)}
+		defer delete(v.counts)
+		v.counts[.In_Progress] = 3
+		v.counts[.Done] = 9
+
+		text, derr := dumped(&m, &v)
+		testing.expect_value(t, derr, nil)
+		testing.expect_value(t, text, `{"counts":{"finished":9,"in_progress":3}}`)
+
+		back: Holder
+		defer model.free_value(&back, type_info_of(Holder), context.allocator)
+		testing.expect_value(t, both_load(t, &m, text, &back), nil)
+		testing.expect_value(t, back.counts[.In_Progress], i64(3))
+		testing.expect_value(t, back.counts[.Done], i64(9))
+	}
+
+	// 2. Numeric enum spelling (`by_number = true`) on unsigned backing enum.
+	{
+		reg: model.Registry
+		defer model.destroy(&reg)
+		testing.expect_value(t, model.register_enum(&reg, {type = Status, by_number = true}), nil)
+		m, cerr := model.compile(&reg, Holder)
+		defer model.destroy(&m)
+		testing.expect_value(t, cerr, nil)
+
+		v := Holder{counts = make(map[Status]i64)}
+		defer delete(v.counts)
+		v.counts[.Not_Started] = 1
+		v.counts[.Done] = 2
+
+		text, derr := dumped(&m, &v)
+		testing.expect_value(t, derr, nil)
+		testing.expect_value(t, text, `{"counts":{"0":1,"2":2}}`)
+
+		back: Holder
+		defer model.free_value(&back, type_info_of(Holder), context.allocator)
+		testing.expect_value(t, both_load(t, &m, text, &back), nil)
+		testing.expect_value(t, back.counts[.Not_Started], i64(1))
+		testing.expect_value(t, back.counts[.Done], i64(2))
+	}
+}
+
+@(test)
+dump_exclude_defaults_oom_no_leak :: proc(t: ^testing.T) {
+	util.deadline(t)
+	Cfg :: struct {
+		host: string `model:"optional"`,
+		port: i64    `model:"optional"`,
+	}
+	reg: model.Registry
+	defer model.destroy(&reg)
+	testing.expect_value(t, model.register(&reg, Cfg, "host", "localhost"), nil)
+	testing.expect_value(t, model.register(&reg, Cfg, "port", i64(8080)), nil)
+	m, cerr := model.compile(&reg, Cfg)
+	defer model.destroy(&m)
+	testing.expect_value(t, cerr, nil)
+
+	v := Cfg{host = "localhost", port = 9090}
+	for budget_allocs in 0 ..< 25 {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		defer mem.tracking_allocator_destroy(&track)
+		fa := util.Failing{backing = mem.tracking_allocator(&track), fail_at = budget_allocs, sticky = true}
+		alloc := util.failing_allocator(&fa)
+
+		doc, derr := model.dump_document(&m, &v, {exclude_defaults = true}, allocator = alloc)
+		if derr == nil {
+			tape.destroy(&doc)
+		} else {
+			model.error_destroy(derr, alloc)
+		}
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		if !fa.failed {
+			break
+		}
+	}
+}

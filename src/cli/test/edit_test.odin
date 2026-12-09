@@ -1,0 +1,958 @@
+package cli_tests
+
+import "core:os"
+import "core:strings"
+import "core:testing"
+import "stury:testkit"
+
+@(test)
+edit_yaml_sequence_comments :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	src :=
+		"items:\n" +
+		"  # alpha item\n" +
+		"  - name: a\n" +
+		"    v: 1 # v1\n" +
+		"  # beta item\n" +
+		"  - name: b\n" +
+		"    v: 2 # v2\n"
+
+	// Reverse moves both leading and inline comments with their sequence items.
+	rrev := invoke_str({"--from", "yaml", "edit", ".items |= reverse"}, src)
+	defer run_out_destroy(&rrev)
+	testing.expect_value(t, rrev.code, 0)
+	testing.expect_value(t, rrev.stdout,
+		"items:\n" +
+		"  # beta item\n" +
+		"  - name: b\n" +
+		"    v: 2 # v2\n" +
+		"  # alpha item\n" +
+		"  - name: a\n" +
+		"    v: 1 # v1\n")
+
+	// sort_by moves both leading and inline comments with their sequence items.
+	rsort_src :=
+		"items:\n" +
+		"  # beta item\n" +
+		"  - name: b\n" +
+		"    v: 2 # v2\n" +
+		"  # alpha item\n" +
+		"  - name: a\n" +
+		"    v: 1 # v1\n"
+	rsort := invoke_str({"--from", "yaml", "edit", ".items |= sort_by(.v)"}, rsort_src)
+	defer run_out_destroy(&rsort)
+	testing.expect_value(t, rsort.code, 0)
+	testing.expect_value(t, rsort.stdout, src)
+
+	// Deleting item 0 removes `# alpha item` and keeps `# beta item` on item b.
+	rdel := invoke_str({"--from", "yaml", "edit", "del(.items[0])"}, src)
+	defer run_out_destroy(&rdel)
+	testing.expect_value(t, rdel.code, 0)
+	testing.expect_value(t, rdel.stdout,
+		"items:\n" +
+		"  # beta item\n" +
+		"  - name: b\n" +
+		"    v: 2 # v2\n")
+
+	// Container header comment separated by a blank line stays above the sequence on reorder and delete.
+	hdr_src :=
+		"items:\n" +
+		"  # header\n" +
+		"\n" +
+		"  # alpha item\n" +
+		"  - name: a\n" +
+		"    v: 1\n" +
+		"  # beta item\n" +
+		"  - name: b\n" +
+		"    v: 2\n"
+	rhrev := invoke_str({"--from", "yaml", "edit", ".items |= reverse"}, hdr_src)
+	defer run_out_destroy(&rhrev)
+	testing.expect_value(t, rhrev.code, 0)
+	testing.expect_value(t, rhrev.stdout,
+		"items:\n" +
+		"  # header\n" +
+		"\n" +
+		"  # beta item\n" +
+		"  - name: b\n" +
+		"    v: 2\n" +
+		"  # alpha item\n" +
+		"  - name: a\n" +
+		"    v: 1\n")
+
+	rhdel := invoke_str({"--from", "yaml", "edit", "del(.items[0])"}, hdr_src)
+	defer run_out_destroy(&rhdel)
+	testing.expect_value(t, rhdel.code, 0)
+	testing.expect_value(t, rhdel.stdout,
+		"items:\n" +
+		"  # header\n" +
+		"\n" +
+		"  # beta item\n" +
+		"  - name: b\n" +
+		"    v: 2\n")
+}
+
+@(test)
+edit_key_rename_order_and_comments :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// XML: renaming key `a -> z` via `with_entries` keeps `<z>` in slot 0 before `<b>` and `<c>`, preserving attributes.
+	rxml := invoke_str(
+		{"--from", "xml", "edit", `.config |= with_entries(if .key == "a" then .key = "z" else . end)`},
+		"<config><a id=\"1\">1</a><b>2</b><c>3</c></config>\n",
+	)
+	defer run_out_destroy(&rxml)
+	testing.expect_value(t, rxml.code, 0)
+	testing.expect_value(t, rxml.stdout, "<config><z id=\"1\">1</z><b>2</b><c>3</c></config>\n")
+
+	// XML: renaming key + changing value still preserves slot 0 ordering.
+	rxml2 := invoke_str(
+		{"--from", "xml", "edit", `.config |= with_entries(if .key == "a" then .key = "z" | .value = "9" else . end)`},
+		"<config><a>1</a><b>2</b><c>3</c></config>\n",
+	)
+	defer run_out_destroy(&rxml2)
+	testing.expect_value(t, rxml2.code, 0)
+	testing.expect_value(t, rxml2.stdout, "<config><z>9</z><b>2</b><c>3</c></config>\n")
+
+	// XML: reversing sibling entries via `to_entries | reverse | from_entries` reorders elements in place.
+	rxml_rev := invoke_str(
+		{"--from", "xml", "edit", `.config |= (to_entries | reverse | from_entries)`},
+		"<config><a>1</a><b>2</b><c>3</c></config>\n",
+	)
+	defer run_out_destroy(&rxml_rev)
+	testing.expect_value(t, rxml_rev.code, 0)
+	testing.expect_value(t, rxml_rev.stdout, "<config><c>3</c><b>2</b><a>1</a></config>\n")
+
+	// HTML: renaming sibling element via `with_entries` preserves sibling position.
+	rhtml := invoke_str(
+		{"--from", "html", "edit", `.html.body.div |= with_entries(if .key == "span" then .key = "em" else . end)`},
+		"<div><span>1</span><b>2</b><i>3</i></div>\n",
+	)
+	defer run_out_destroy(&rhtml)
+	testing.expect_value(t, rhtml.code, 0)
+	testing.expect_value(t, rhtml.stdout, "<div><em>1</em><b>2</b><i>3</i></div>\n")
+
+	// YAML: `with_entries` key rename preserves both leading and inline comments and position.
+	ryaml := invoke_str(
+		{"--from", "yaml", "edit", `with_entries(if .key == "a" then .key = "z" else . end)`},
+		"# lead a\na: 1 # inline a\nb: 2\n",
+	)
+	defer run_out_destroy(&ryaml)
+	testing.expect_value(t, ryaml.code, 0)
+	testing.expect_value(t, ryaml.stdout, "# lead a\nz: 1 # inline a\nb: 2\n")
+
+	// JSONC: `with_entries` key rename preserves both leading and inline comments and position.
+	rjsonc := invoke_str(
+		{"--from", "jsonc", "edit", `with_entries(if .key == "a" then .key = "z" else . end)`},
+		"{\n  // lead a\n  \"a\": 1, // inline a\n  \"b\": 2\n}\n",
+	)
+	defer run_out_destroy(&rjsonc)
+	testing.expect_value(t, rjsonc.code, 0)
+	testing.expect_value(t, rjsonc.stdout, "{\n  // lead a\n  \"z\": 1, // inline a\n  \"b\": 2\n}\n")
+
+	// TOML: `with_entries` key rename preserves both leading and inline comments and position.
+	rtoml := invoke_str(
+		{"--from", "toml", "edit", `with_entries(if .key == "a" then .key = "z" else . end)`},
+		"# lead a\na = 1 # inline a\nb = 2\n",
+	)
+	defer run_out_destroy(&rtoml)
+	testing.expect_value(t, rtoml.code, 0)
+	testing.expect_value(t, rtoml.stdout, "# lead a\nz = 1 # inline a\nb = 2\n")
+
+	// Explicit delete + append (`del(.a) | .z = 99`) must NOT steal `a`'s comments.
+	rdeladd := invoke_str(
+		{"--from", "yaml", "edit", `del(.a) | .z = 99`},
+		"# lead a\na: 1 # inline a\nb: 2\n",
+	)
+	defer run_out_destroy(&rdeladd)
+	testing.expect_value(t, rdeladd.code, 0)
+	testing.expect_value(t, rdeladd.stdout, "b: 2\nz: 99\n")
+}
+
+@(test)
+edit_yaml_anchor_delete_and_rename :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	src :=
+		"defaults: &def\n" +
+		"  x: 1\n" +
+		"  y: 2\n" +
+		"service:\n" +
+		"  cfg: *def\n"
+
+	// Without `--reflow`, deleting an anchor site with live aliases returns a clear refusal (never "invalid edit target or syntax").
+	rno := invoke_str({"--from", "yaml", "edit", "del(.defaults)"}, src)
+	defer run_out_destroy(&rno)
+	testing.expect(t, rno.code != 0)
+	testing.expect(t, strings.contains(rno.stderr, "anchored") && strings.contains(rno.stderr, "--reflow"), rno.stderr)
+	testing.expect(t, !strings.contains(rno.stderr, "invalid edit target or syntax"), rno.stderr)
+
+	// With `--reflow`, deleting the anchor site cleanly unshares and inlines into the surviving alias.
+	rref := invoke_str({"--from", "yaml", "edit", "--reflow", "del(.defaults)"}, src)
+	defer run_out_destroy(&rref)
+	testing.expect_value(t, rref.code, 0)
+	testing.expect_value(t, rref.stdout,
+		"service:\n" +
+		"  cfg:\n" +
+		"    x: 1\n" +
+		"    y: 2\n")
+
+	// With 2 surviving aliases under `--reflow`, `&def` moves to the first alias and the second keeps `*def`.
+	src2 :=
+		"defaults: &def\n" +
+		"  x: 1\n" +
+		"  y: 2\n" +
+		"service:\n" +
+		"  c1: *def\n" +
+		"  c2: *def\n"
+	rref2 := invoke_str({"--from", "yaml", "edit", "--reflow", "del(.defaults)"}, src2)
+	defer run_out_destroy(&rref2)
+	testing.expect_value(t, rref2.code, 0)
+	testing.expect_value(t, rref2.stdout,
+		"service:\n" +
+		"  c1: &def\n" +
+		"    x: 1\n" +
+		"    y: 2\n" +
+		"  c2: *def\n")
+
+	// Renaming the anchored mapping key via `with_entries` keeps `&def` in place and `*def` intact.
+	rren := invoke_str({"--from", "yaml", "edit", `with_entries(if .key == "defaults" then .key = "base" else . end)`}, src)
+	defer run_out_destroy(&rren)
+	testing.expect_value(t, rren.code, 0)
+	testing.expect_value(t, rren.stdout,
+		"base: &def\n" +
+		"  x: 1\n" +
+		"  y: 2\n" +
+		"service:\n" +
+		"  cfg: *def\n")
+
+	// Merge-key (`<<: *def`) anchor deletion refuses cleanly without `--reflow` and unshares under `--reflow`.
+	msrc :=
+		"defaults: &def\n" +
+		"  x: 1\n" +
+		"service:\n" +
+		"  <<: *def\n" +
+		"  y: 2\n"
+	rmno := invoke_str({"--from", "yaml-merge", "edit", "del(.defaults)"}, msrc)
+	defer run_out_destroy(&rmno)
+	testing.expect(t, rmno.code != 0)
+	testing.expect(t, strings.contains(rmno.stderr, "anchored") && strings.contains(rmno.stderr, "--reflow"), rmno.stderr)
+
+	rmref := invoke_str({"--from", "yaml-merge", "edit", "--reflow", "del(.defaults)"}, msrc)
+	defer run_out_destroy(&rmref)
+	testing.expect_value(t, rmref.code, 0)
+	testing.expect_value(t, rmref.stdout,
+		"service:\n" +
+		"  <<:\n" +
+		"    x: 1\n" +
+		"  y: 2\n")
+}
+
+@(test)
+edit_multidoc_yaml_patch :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	p7396 := write_tmp_file(t, dir, "merge.json", transmute([]u8)string(`{"b": 3}`)); defer delete(p7396)
+	p6902 := write_tmp_file(t, dir, "patch.json", transmute([]u8)string(`[{"op":"add","path":"/b","value":9}]`)); defer delete(p6902)
+	pnoop := write_tmp_file(t, dir, "noop.json", transmute([]u8)string(`{}`)); defer delete(pnoop)
+
+	// RFC 7396 `--merge-patch` on multi-document YAML with explicit `---` and comments.
+	ym1 := "---\n# d1\na: 1\n---\n# d2\na: 2\n"
+	rmp := invoke_str({"--from", "yaml", "edit", "--merge-patch", p7396}, ym1)
+	defer run_out_destroy(&rmp)
+	testing.expect_value(t, rmp.code, 0)
+	testing.expect_value(t, rmp.stdout, "---\n# d1\na: 1\nb: 3\n---\n# d2\na: 2\nb: 3\n")
+
+	// RFC 6902 `--patch` on multi-document YAML without leading `---`.
+	ym2 := "a: 1\n---\na: 2\n"
+	rp := invoke_str({"--from", "yaml", "edit", "--patch", p6902}, ym2)
+	defer run_out_destroy(&rp)
+	testing.expect_value(t, rp.code, 0)
+	testing.expect_value(t, rp.stdout, "a: 1\nb: 9\n---\na: 2\nb: 9\n")
+
+	// `--check` exits 0 on no-op and 1 on change for multi-doc YAML.
+	rchk0 := invoke_str({"--from", "yaml", "edit", "--check", "--merge-patch", pnoop}, ym1)
+	defer run_out_destroy(&rchk0)
+	testing.expect_value(t, rchk0.code, 0)
+
+	rchk1 := invoke_str({"--from", "yaml", "edit", "--check", "--merge-patch", p7396}, ym1)
+	defer run_out_destroy(&rchk1)
+	testing.expect_value(t, rchk1.code, 1)
+
+	// `edit -s` and `--from yaml --to yaml` on multi-doc YAML do not duplicate `---`.
+	mf := write_tmp_file(t, dir, "multi.yaml", transmute([]u8)string("---\na: 1\n---\nb: 2\n")); defer delete(mf)
+	r1 := invoke({"edit", "-s", ".", mf})
+	defer run_out_destroy(&r1)
+	testing.expect_value(t, r1.code, 0)
+	testing.expect_value(t, r1.stdout, "---\na: 1\n---\nb: 2\n")
+
+	r2 := invoke({"--from", "yaml", "--to", "yaml", ".", mf})
+	defer run_out_destroy(&r2)
+	testing.expect_value(t, r2.code, 0)
+	testing.expect_value(t, r2.stdout, "---\na: 1\n---\nb: 2\n")
+
+	// YAML flow-mapping replacement preserves inserted keys.
+	yf := write_tmp_file(t, dir, "flow.yaml", transmute([]u8)string("a: {b: 1}\n")); defer delete(yf)
+	rf := invoke({"edit", `.a = {c: 1, d: 2}`, yf})
+	defer run_out_destroy(&rf)
+	testing.expect_value(t, rf.code, 0)
+	testing.expect_value(t, rf.stdout, "a: {c: 1, d: 2}\n")
+}
+
+@(test)
+edit_toml_table_insert_spacing :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Table followed by blank line + next header: insert directly under `[a]`, keep blank line before `[b]`.
+	r1 := invoke_str({"--from", "toml", "edit", ".a.z = 3"}, "[a]\nx = 1\n\n[b]\ny = 2\n")
+	defer run_out_destroy(&r1)
+	testing.expect_value(t, r1.code, 0)
+	testing.expect_value(t, r1.stdout, "[a]\nx = 1\nz = 3\n\n[b]\ny = 2\n")
+
+	// Table followed directly by next header (no blank line): stay compact.
+	r2 := invoke_str({"--from", "toml", "edit", ".a.z = 3"}, "[a]\nx = 1\n[b]\ny = 2\n")
+	defer run_out_destroy(&r2)
+	testing.expect_value(t, r2.code, 0)
+	testing.expect_value(t, r2.stdout, "[a]\nx = 1\nz = 3\n[b]\ny = 2\n")
+
+	// Table followed by blank line + section comment + `[b]`: keep blank line and comment attached to `[b]`.
+	r3 := invoke_str({"--from", "toml", "edit", ".a.z = 3"}, "[a]\nx = 1\n\n# comment for b\n[b]\ny = 2\n")
+	defer run_out_destroy(&r3)
+	testing.expect_value(t, r3.code, 0)
+	testing.expect_value(t, r3.stdout, "[a]\nx = 1\nz = 3\n\n# comment for b\n[b]\ny = 2\n")
+
+	// Empty table `[a]` followed by blank line + `[b]`.
+	r4 := invoke_str({"--from", "toml", "edit", ".a.z = 3"}, "[a]\n\n[b]\ny = 2\n")
+	defer run_out_destroy(&r4)
+	testing.expect_value(t, r4.code, 0)
+	testing.expect_value(t, r4.stdout, "[a]\nz = 3\n\n[b]\ny = 2\n")
+
+	// Root key inserted before blank line + `[a]`.
+	r5 := invoke_str({"--from", "toml", "edit", ".m = 2"}, "k = 1\n\n[a]\nx = 1\n")
+	defer run_out_destroy(&r5)
+	testing.expect_value(t, r5.code, 0)
+	testing.expect_value(t, r5.stdout, "k = 1\nm = 2\n\n[a]\nx = 1\n")
+
+	// Implicit table `[a]` inserted after `[a.sub]` before blank line + `[b]`.
+	r6 := invoke_str({"--from", "toml", "edit", ".a.z = 3"}, "[a.sub]\nx = 1\n\n[b]\ny = 2\n")
+	defer run_out_destroy(&r6)
+	testing.expect_value(t, r6.code, 0)
+	testing.expect_value(t, r6.stdout, "[a.sub]\nx = 1\n\n[a]\nz = 3\n\n[b]\ny = 2\n")
+
+	// New table appended to file ending with a trailing blank line avoids double blank lines.
+	r7 := invoke_str({"--from", "toml", "edit", ".b = {y: 2}"}, "[a]\nx = 1\n\n")
+	defer run_out_destroy(&r7)
+	testing.expect_value(t, r7.code, 0)
+	testing.expect_value(t, r7.stdout, "[a]\nx = 1\n\n[b]\ny = 2\n")
+
+	// Array-of-tables append before blank line + `[other]` keeps blank-line separation on both sides.
+	r8 := invoke_str({"--from", "toml", "edit", ".items += [{a: 2}]"}, "[[items]]\na = 1\n\n[other]\nb = 2\n")
+	defer run_out_destroy(&r8)
+	testing.expect_value(t, r8.code, 0)
+	testing.expect_value(t, r8.stdout, "[[items]]\na = 1\n\n[[items]]\na = 2\n\n[other]\nb = 2\n")
+}
+
+@(test)
+edit_array_reconciler_matches_query_mode :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	Case :: struct {
+		filter: string,
+		input:  string,
+	}
+	cases := [?]Case{
+		{`del(.b[1]) | .b += [9]`, `{"b":[1,2,3]}` + "\n"},
+		{`del(.b[0]) | .b = [9] + .b`, `{"b":[1,2,3]}` + "\n"},
+		{`del(.[1]) | [0] + . + [9]`, `[1,2,3]` + "\n"},
+		{`sort | .[0] = 0`, `[3,2,1,5,4]` + "\n"},
+		{`reverse | .[0] = 99`, `[1,2,3,4]` + "\n"},
+		{`unique`, `[3,1,3,2]` + "\n"},
+		{`unique_by(.k)`, `[{"k":3,"v":"a"},{"k":1,"v":"b"},{"k":3,"v":"c"},{"k":2,"v":"d"}]` + "\n"},
+		{`sort_by(.k) | .[0].v = "z"`, `[{"k":3,"v":"a"},{"k":1,"v":"b"},{"k":2,"v":"c"}]` + "\n"},
+		{`.[1:3]`, `[10,20,30,40]` + "\n"},
+		{`.a |= (del(.[1]) | . + [99]) | .b |= (sort | .[0] = 0)`, `{"a":[1,2,3],"b":[3,1,2]}` + "\n"},
+	}
+
+	for c in cases {
+		re := invoke_str({"edit", c.filter}, c.input)
+		defer run_out_destroy(&re)
+		testing.expect_value(t, re.code, 0)
+
+		// Compare edited output parsed via compact JSON against direct query mode.
+		rq := invoke_str({"-c", c.filter}, c.input)
+		defer run_out_destroy(&rq)
+		testing.expect_value(t, rq.code, 0)
+
+		rnorm := invoke_str({"-c", "."}, re.stdout)
+		defer run_out_destroy(&rnorm)
+		testing.expect_value(t, rnorm.code, 0)
+		testing.expect_value(t, rnorm.stdout, rq.stdout)
+	}
+}
+
+@(test)
+edit_xml_pi_cdata_entity_and_comments :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// PI before element: attribute edit, value edit, and --reflow all preserve text.
+	pi_src := `<r><?pi x?><a k="v">text</a><b>z</b></r>`
+	r1 := invoke_str({"--from", "xml", "edit", `.r.a.&k = "w"`}, pi_src)
+	defer run_out_destroy(&r1)
+	testing.expect_value(t, r1.code, 0)
+	testing.expect_value(t, r1.stdout, `<r><?pi x?><a k="w">text</a><b>z</b></r>`)
+
+	r2 := invoke_str({"--from", "xml", "edit", "--reflow", `.r.a.&k = "w"`}, pi_src)
+	defer run_out_destroy(&r2)
+	testing.expect_value(t, r2.code, 0)
+	testing.expect_value(t, r2.stdout, `<r><?pi x?><a k="w">text</a><b>z</b></r>`)
+
+	// PI before root, PI after element, sibling PIs, and interior foot PI.
+	r3 := invoke_str({"--from", "xml", "edit", `.r.a.&k = "w"`}, `<?pi root?><r><?pi1?><?pi2?><a k="v">text<?pi foot?></a><?pi after?><b>z</b></r>`)
+	defer run_out_destroy(&r3)
+	testing.expect_value(t, r3.code, 0)
+	testing.expect_value(t, r3.stdout, `<?pi root?><r><?pi1?><?pi2?><a k="w">text<?pi foot?></a><?pi after?><b>z</b></r>`)
+
+	// CDATA and numeric entity spellings survive attribute and sibling edits.
+	r4 := invoke_str({"--from", "xml", "edit", `.r.a.&k = "w"`}, `<r><a k="v"><![CDATA[x<y]]></a><b>1</b></r>`)
+	defer run_out_destroy(&r4)
+	testing.expect_value(t, r4.code, 0)
+	testing.expect_value(t, r4.stdout, `<r><a k="w"><![CDATA[x<y]]></a><b>1</b></r>`)
+
+	r5 := invoke_str({"--from", "xml", "edit", `.r.a.&k = "w"`}, `<r><a k="v">caf&#233;</a><b>1</b></r>`)
+	defer run_out_destroy(&r5)
+	testing.expect_value(t, r5.code, 0)
+	testing.expect_value(t, r5.stdout, `<r><a k="w">caf&#233;</a><b>1</b></r>`)
+
+	// Delete middle element + reorder surviving elements must not resurrect the deleted element.
+	r6 := invoke_str({"--from", "xml", "edit", `.r |= {c, a}`}, `<r><a>1</a><b>2</b><c>3</c></r>`)
+	defer run_out_destroy(&r6)
+	testing.expect_value(t, r6.code, 0)
+	testing.expect_value(t, r6.stdout, `<r><c>3</c><a>1</a></r>`)
+
+	// Whole-number float values (e.g. `2.0`, `0.0`) round-trip through XML edit verification cleanly.
+	r7 := invoke_str({"--from", "xml", "edit", `.r.a = (1.5 + 0.5)`}, `<r><a>1</a></r>`)
+	defer run_out_destroy(&r7)
+	testing.expect_value(t, r7.code, 0)
+	testing.expect_value(t, r7.stdout, `<r><a>2</a></r>`)
+
+	// Deleting nested child + editing `#text` on an attributed element passes verification.
+	r8 := invoke_str({"--from", "xml", "edit", `del(.r.a.b) | .r.a."#text" = "ok"`}, `<r><a id="1">old<b>drop</b></a></r>`)
+	defer run_out_destroy(&r8)
+	testing.expect_value(t, r8.code, 0)
+	testing.expect_value(t, r8.stdout, `<r><a id="1">ok</a></r>`)
+}
+
+@(test)
+edit_comment_ownership_and_file_headers :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Delete-last + insert never moves deleted inline comment onto newcomer.
+	ry1 := invoke_str({"--from", "yaml", "edit", `del(.b) | .c = 3`}, "a: 1\nb: 2 # b comment\n")
+	defer run_out_destroy(&ry1)
+	testing.expect_value(t, ry1.code, 0)
+	testing.expect_value(t, ry1.stdout, "a: 1\nc: 3\n")
+
+	// YAML file header directive survives deleting the first key.
+	ry2 := invoke_str({"--from", "yaml", "edit", `del(.apiVersion)`}, "# yaml-language-server: $schema=https://example/schema.json\napiVersion: v1\nkind: Config\n")
+	defer run_out_destroy(&ry2)
+	testing.expect_value(t, ry2.code, 0)
+	testing.expect_value(t, ry2.stdout, "# yaml-language-server: $schema=https://example/schema.json\nkind: Config\n")
+
+	// TOML file header directive survives deleting the first key and first section.
+	rt1 := invoke_str({"--from", "toml", "edit", `del(.a)`}, "#:schema https://example/schema.json\na = 1\nb = 2\n")
+	defer run_out_destroy(&rt1)
+	testing.expect_value(t, rt1.code, 0)
+	testing.expect_value(t, rt1.stdout, "#:schema https://example/schema.json\nb = 2\n")
+
+	rt2 := invoke_str({"--from", "toml", "edit", `del(.a)`}, "#:schema https://example/schema.json\n[a]\nx = 1\n[b]\ny = 2\n")
+	defer run_out_destroy(&rt2)
+	testing.expect_value(t, rt2.code, 0)
+	testing.expect_value(t, rt2.stdout, "#:schema https://example/schema.json\n[b]\ny = 2\n")
+
+	// TOML mid-file `# Copyright` comment belongs to the member it precedes, never stolen into file header.
+	rt3 := invoke_str({"--from", "toml", "edit", `del(.b)`}, "a = 1\n# Copyright note for b\nb = 2\nc = 3\n")
+	defer run_out_destroy(&rt3)
+	testing.expect_value(t, rt3.code, 0)
+	testing.expect_value(t, rt3.stdout, "a = 1\nc = 3\n")
+
+	// TOML & YAML directives placed after a title comment + blank line still survive deleting the first key.
+	rt4 := invoke_str({"--from", "toml", "edit", `del(.a)`}, "# Title\n\n#:schema https://example/schema.json\na = 1\nb = 2\n")
+	defer run_out_destroy(&rt4)
+	testing.expect_value(t, rt4.code, 0)
+	testing.expect(t, strings.contains(rt4.stdout, "#:schema https://example/schema.json"), rt4.stdout)
+
+	ry3 := invoke_str({"--from", "yaml", "edit", `del(.a)`}, "# Title\n\n# yaml-language-server: $schema=https://example/schema.json\na: 1\nb: 2\n")
+	defer run_out_destroy(&ry3)
+	testing.expect_value(t, ry3.code, 0)
+	testing.expect(t, strings.contains(ry3.stdout, "# yaml-language-server:"), ry3.stdout)
+
+	// JSONC/JSON5: deleting a member removes its own leading comment and never transfers inline comment to newcomer.
+	rj1 := invoke_str({"--from", "jsonc", "edit", `del(.b)`}, "{\n  \"a\": 1,\n  // b comment\n  \"b\": 2,\n  \"c\": 3\n}\n")
+	defer run_out_destroy(&rj1)
+	testing.expect_value(t, rj1.code, 0)
+	testing.expect_value(t, rj1.stdout, "{\n  \"a\": 1,\n  \"c\": 3\n}\n")
+
+	rj2 := invoke_str({"--from", "jsonc", "edit", `del(.b) | .c = 3`}, "{\n  \"a\": 1,\n  \"b\": 2 // b comment\n}\n")
+	defer run_out_destroy(&rj2)
+	testing.expect_value(t, rj2.code, 0)
+	testing.expect_value(t, rj2.stdout, "{\n  \"a\": 1,\n  \"c\": 3\n}\n")
+
+	// XML: deleting an element removes its own leading and inline comments.
+	rx1 := invoke_str({"--from", "xml", "edit", `del(.r.a)`}, `<r><!-- a lead --><a>1</a><!-- a inline --><b>2</b></r>`)
+	defer run_out_destroy(&rx1)
+	testing.expect_value(t, rx1.code, 0)
+	testing.expect_value(t, rx1.stdout, `<r><b>2</b></r>`)
+}
+
+@(test)
+edit_csv_tsv_raw_slurp_and_seq :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// Surgical CSV edit preserves BOM, header quotes, CRLF, and comments.
+	orig_csv := "\xef\xbb\xbf\"name\",\"note\"\r\nann,x\r\n"
+	ecsv := write_tmp_file(t, dir, "e.csv", transmute([]u8)orig_csv); defer delete(ecsv)
+
+	rc := invoke({"edit", "--check", "--from", "csv", ".", ecsv}); defer run_out_destroy(&rc)
+	testing.expect_value(t, rc.code, 0)
+	testing.expect_value(t, rc.stderr, "")
+
+	ri := invoke({"edit", "--from", "csv", ".", ecsv}); defer run_out_destroy(&ri)
+	testing.expect_value(t, ri.code, 0)
+	testing.expect_value(t, ri.stdout, orig_csv)
+
+	orig_c := "\xef\xbb\xbf# lead comment\r\n\"name\",\"note\"\r\nann,x\r\nbob,\"hello\"\r\n"
+	ccsv := write_tmp_file(t, dir, "c.csv", transmute([]u8)orig_c); defer delete(ccsv)
+	re := invoke({"edit", "--from", "csv", "--comment", "#", `if .name == "ann" then .note = "y" else . end`, ccsv}); defer run_out_destroy(&re)
+	testing.expect_value(t, re.code, 0)
+	testing.expect_value(t, re.stdout, "\xef\xbb\xbf# lead comment\r\n\"name\",\"note\"\r\nann,y\r\nbob,\"hello\"\r\n")
+
+	// TSV identity edit preserves BOM and CRLF.
+	orig_tsv := "\xef\xbb\xbfa\tb\r\n1\t2\r\n"
+	etsv := write_tmp_file(t, dir, "e.tsv", transmute([]u8)orig_tsv); defer delete(etsv)
+	rt_chk := invoke({"edit", "--check", "--from", "tsv", ".", etsv}); defer run_out_destroy(&rt_chk)
+	testing.expect_value(t, rt_chk.code, 0)
+
+	// `--no-header` and custom `--delimiter` identity edits preserve bytes.
+	rnh := invoke_str({"edit", "--from", "csv", "--no-header", "."}, "1,2\r\n3,4\r\n"); defer run_out_destroy(&rnh)
+	testing.expect_value(t, rnh.code, 0)
+	testing.expect_value(t, rnh.stdout, "1,2\r\n3,4\r\n")
+
+	rdel := invoke_str({"edit", "--from", "csv", "--delimiter", ";", "."}, "a;b\r\n1;2\r\n"); defer run_out_destroy(&rdel)
+	testing.expect_value(t, rdel.code, 0)
+	testing.expect_value(t, rdel.stdout, "a;b\r\n1;2\r\n")
+
+	// Row deletion and slurp sort_by work cleanly without aliasing overlay handles.
+	rsel := invoke_str({"edit", "--from", "csv", `select(.a != "1")`}, "a,b\n1,9\n2,5\n"); defer run_out_destroy(&rsel)
+	testing.expect_value(t, rsel.code, 0)
+	testing.expect_value(t, rsel.stdout, "a,b\n2,5\n")
+
+	rsort := invoke_str({"edit", "--from", "csv", "-s", "sort_by(.b)"}, "a,b\n1,9\n2,5\n"); defer run_out_destroy(&rsort)
+	testing.expect_value(t, rsort.code, 0)
+	testing.expect_value(t, rsort.stdout, "a,b\n2,5\n1,9\n")
+
+	// CSV per-row edit with quoting, embedded newlines, array row output, and `input`.
+	rcq := invoke_str({"--from", "csv", "edit", `.a = "x\ny" | .b = "say \"hi\""`}, "a,b\n1,2\n3,4\n"); defer run_out_destroy(&rcq)
+	testing.expect_value(t, rcq.code, 0)
+	testing.expect_value(t, rcq.stdout, "a,b\n\"x\ny\",\"say \"\"hi\"\"\"\n\"x\ny\",\"say \"\"hi\"\"\"\n")
+
+	rca := invoke_str({"--from", "csv", "edit", "[.b, .a]"}, "a,b\n1,2\n"); defer run_out_destroy(&rca)
+	testing.expect_value(t, rca.code, 0)
+	testing.expect_value(t, rca.stdout, "a,b\n2,1\n")
+
+	rci := invoke_str({"--from", "csv", "edit", ".b = input.b"}, "a,b\n1,2\n3,4\n"); defer run_out_destroy(&rci)
+	testing.expect_value(t, rci.code, 0)
+	testing.expect_value(t, rci.stdout, "a,b\n1,4\n")
+
+	// TSV per-row edit.
+	rt := invoke_str({"--from", "tsv", "edit", `.a = "abc"`}, "a\tb\n1\t2\n3\t4\n"); defer run_out_destroy(&rt)
+	testing.expect_value(t, rt.code, 0)
+	testing.expect_value(t, rt.stdout, "a\tb\nabc\t2\nabc\t4\n")
+
+	// Raw-input `-R` edit (line-by-line, multi-output, and slurped).
+	rr1 := invoke_str({"-R", "edit", `select(. != "y")`}, "x\ny\nz\n"); defer run_out_destroy(&rr1)
+	testing.expect_value(t, rr1.code, 0)
+	testing.expect_value(t, rr1.stdout, "x\nz\n")
+
+	rr2 := invoke_str({"-R", "edit", `ascii_upcase, "more"`}, "x\ny\n"); defer run_out_destroy(&rr2)
+	testing.expect_value(t, rr2.code, 0)
+	testing.expect_value(t, rr2.stdout, "X\nmore\nY\nmore\n")
+
+	rrs := invoke_str({"-R", "-s", "edit", "ascii_upcase"}, "x\ny\n"); defer run_out_destroy(&rrs)
+	testing.expect_value(t, rrs.code, 0)
+	testing.expect_value(t, rrs.stdout, "X\nY\n")
+
+	// NDJSON `-s` edit and non-array refusal.
+	rnds := invoke_str({"--from", "ndjson", "-s", "edit", "reverse"}, "{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n"); defer run_out_destroy(&rnds)
+	testing.expect_value(t, rnds.code, 0)
+	testing.expect_value(t, rnds.stdout, "{\"a\":3}\n{\"a\":2}\n{\"a\":1}\n")
+
+	rndbad := invoke_str({"--from", "ndjson", "-s", "edit", "1"}, "{\"a\":1}\n"); defer run_out_destroy(&rndbad)
+	testing.expect_value(t, rndbad.code, 5)
+	testing.expect(t, strings.contains(rndbad.stderr, "array of records"), rndbad.stderr)
+
+	// `--seq` edit without doubled newlines or doubled RS bytes.
+	rseq := invoke_str({"--seq", "edit", ".a += 10"}, "\x1e{\"a\":1}\n\x1e{\"a\":2}\n"); defer run_out_destroy(&rseq)
+	testing.expect_value(t, rseq.code, 0)
+	testing.expect_value(t, rseq.stdout, "\x1e{\"a\":11}\n\x1e{\"a\":12}\n")
+
+	rseq2 := invoke_str({"--seq", "edit", "., {c: 1}"}, "\x1e{\"a\":1}\n"); defer run_out_destroy(&rseq2)
+	testing.expect_value(t, rseq2.code, 0)
+	testing.expect_value(t, rseq2.stdout, "\x1e{\"a\":1}\n\x1e{\"c\":1}\n")
+}
+
+@(test)
+edit_in_place_mode_preservation :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	when ODIN_OS != .Windows {
+		dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+		p := write_tmp_file(t, dir, "m.json", transmute([]u8)string("{\"a\":1}\n")); defer delete(p)
+		pm := write_tmp_file(t, dir, "pm.json", transmute([]u8)string("{\"a\":3}")); defer delete(pm)
+
+		testing.expect_value(t, os.chmod(p, {.Read_User, .Write_User, .Read_Group}), os.ERROR_NONE)
+		r1 := invoke({"edit", "-i", ".a = 2", p}); defer run_out_destroy(&r1)
+		testing.expect_value(t, r1.code, 0)
+		fi1, serr1 := os.stat(p, context.allocator)
+		testing.expect_value(t, serr1, os.ERROR_NONE)
+		defer os.file_info_delete(fi1, context.allocator)
+		testing.expect_value(t, fi1.mode & os.Permissions_All, os.Permissions{.Read_User, .Write_User, .Read_Group})
+
+		testing.expect_value(t, os.chmod(p, {.Read_User, .Write_User}), os.ERROR_NONE)
+		r2 := invoke({"edit", "-i", "--merge-patch", pm, p}); defer run_out_destroy(&r2)
+		testing.expect_value(t, r2.code, 0)
+		fi2, serr2 := os.stat(p, context.allocator)
+		testing.expect_value(t, serr2, os.ERROR_NONE)
+		defer os.file_info_delete(fi2, context.allocator)
+		testing.expect_value(t, fi2.mode & os.Permissions_All, os.Permissions{.Read_User, .Write_User})
+	}
+}
+
+@(test)
+edit_and_diff_patch_and_merge_patch :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	jc := write_tmp_file(t, dir, "c.jsonc", transmute([]u8)string("{\n  // keep\n  \"a\": 1,\n  \"b\": 2\n}\n")); defer delete(jc)
+	yf := write_tmp_file(t, dir, "c.yaml", transmute([]u8)string("# keep\na: 1\nb: 2\n")); defer delete(yf)
+	tf := write_tmp_file(t, dir, "c.toml", transmute([]u8)string("# keep\na = 1\nb = 2\n")); defer delete(tf)
+	cf := write_tmp_file(t, dir, "c.csv", transmute([]u8)string("\xef\xbb\xbf\"a\",\"b\"\r\n1,2\r\n3,4\r\n")); defer delete(cf)
+
+	p6902 := write_tmp_file(t, dir, "p6902.json", transmute([]u8)string(`[{"op":"replace","path":"/b","value":20},{"op":"add","path":"/c","value":3}]`)); defer delete(p6902)
+	p7396 := write_tmp_file(t, dir, "p7396.json", transmute([]u8)string(`{"b":null,"c":99}`)); defer delete(p7396)
+	pcsv := write_tmp_file(t, dir, "pcsv.json", transmute([]u8)string(`[{"op":"replace","path":"/0/b","value":"99"}]`)); defer delete(pcsv)
+	pfail := write_tmp_file(t, dir, "pfail.json", transmute([]u8)string(`[{"op":"replace","path":"/a","value":99},{"op":"test","path":"/b","value":999}]`)); defer delete(pfail)
+	pnoop := write_tmp_file(t, dir, "pnoop.json", transmute([]u8)string(`{"a":1}`)); defer delete(pnoop)
+
+	// RFC 6902 on JSONC preserves comments.
+	r1 := invoke({"edit", "--patch", p6902, jc}); defer run_out_destroy(&r1)
+	testing.expect_value(t, r1.code, 0)
+	testing.expect(t, strings.contains(r1.stdout, "// keep"), r1.stdout)
+	testing.expect(t, strings.contains(r1.stdout, "\"b\": 20"), r1.stdout)
+	testing.expect(t, strings.contains(r1.stdout, "\"c\": 3"), r1.stdout)
+
+	// RFC 6902 on CSV preserves BOM, header quotes, CRLF.
+	rcsv := invoke({"edit", "--patch", pcsv, cf}); defer run_out_destroy(&rcsv)
+	testing.expect_value(t, rcsv.code, 0)
+	testing.expect_value(t, rcsv.stdout, "\xef\xbb\xbf\"a\",\"b\"\r\n1,99\r\n3,4\r\n")
+
+	// Failing `test` op is atomic on `--in-place`.
+	orig_jc, _ := os.read_entire_file(jc, context.allocator); defer delete(orig_jc)
+	rfail := invoke({"edit", "-i", "--patch", pfail, jc}); defer run_out_destroy(&rfail)
+	testing.expect_value(t, rfail.code, 5)
+	after_jc, _ := os.read_entire_file(jc, context.allocator); defer delete(after_jc)
+	testing.expect_value(t, string(after_jc), string(orig_jc))
+
+	// RFC 7396 on YAML & TOML preserves comments.
+	ry := invoke({"edit", "--merge-patch", p7396, yf}); defer run_out_destroy(&ry)
+	testing.expect_value(t, ry.code, 0)
+	testing.expect(t, strings.contains(ry.stdout, "# keep"), ry.stdout)
+	testing.expect(t, !strings.contains(ry.stdout, "b:"), ry.stdout)
+	testing.expect(t, strings.contains(ry.stdout, "c: 99"), ry.stdout)
+
+	rt := invoke({"edit", "--merge-patch", p7396, tf}); defer run_out_destroy(&rt)
+	testing.expect_value(t, rt.code, 0)
+	testing.expect(t, strings.contains(rt.stdout, "# keep"), rt.stdout)
+	testing.expect(t, !strings.contains(rt.stdout, "b ="), rt.stdout)
+	testing.expect(t, strings.contains(rt.stdout, "c = 99"), rt.stdout)
+
+	// Cross-format `--to yaml`, `--check`, `--diff`, stdin patch, stdin doc.
+	rx := invoke({"edit", "--merge-patch", p7396, "--to", "yaml", jc}); defer run_out_destroy(&rx)
+	testing.expect_value(t, rx.code, 0)
+	testing.expect(t, strings.contains(rx.stdout, "c: 99"), rx.stdout)
+
+	rchk1 := invoke({"edit", "--check", "--merge-patch", p7396, jc}); defer run_out_destroy(&rchk1)
+	testing.expect_value(t, rchk1.code, 1)
+	rchk0 := invoke({"edit", "--check", "--merge-patch", pnoop, jc}); defer run_out_destroy(&rchk0)
+	testing.expect_value(t, rchk0.code, 0)
+
+	rdiff := invoke({"edit", "--diff", "--merge-patch", p7396, jc}); defer run_out_destroy(&rdiff)
+	testing.expect_value(t, rdiff.code, 0)
+	testing.expect(t, strings.contains(rdiff.stdout, "- .b"), rdiff.stdout)
+	testing.expect(t, strings.contains(rdiff.stdout, "+ .c"), rdiff.stdout)
+
+	rpin := invoke_str({"edit", "--patch", "-", jc}, `[{"op":"replace","path":"/a","value":42}]`); defer run_out_destroy(&rpin)
+	testing.expect_value(t, rpin.code, 0)
+	testing.expect(t, strings.contains(rpin.stdout, "\"a\": 42"), rpin.stdout)
+
+	rdin := invoke_str({"edit", "--patch", p6902}, `{"a":1,"b":2}`); defer run_out_destroy(&rdin)
+	testing.expect_value(t, rdin.code, 0)
+	testing.expect(t, strings.contains(rdin.stdout, "\"b\":20"), rdin.stdout)
+
+	// Mutually exclusive flags rejected.
+	rmut := invoke({"edit", "--patch", p6902, "--merge-patch", p7396, jc}); defer run_out_destroy(&rmut)
+	testing.expect_value(t, rmut.code, 2)
+
+	// `stury diff --merge-patch` and round-trip.
+	da := write_tmp_file(t, dir, "da.json", transmute([]u8)string(`{"a":1,"b":2}`)); defer delete(da)
+	db := write_tmp_file(t, dir, "db.json", transmute([]u8)string(`{"a":1,"c":99}`)); defer delete(db)
+	dnull := write_tmp_file(t, dir, "dnull.json", transmute([]u8)string(`{"a":null,"b":2}`)); defer delete(dnull)
+
+	dmp := invoke({"diff", "--merge-patch", "-c", da, db}); defer run_out_destroy(&dmp)
+	testing.expect_value(t, dmp.code, 1)
+	testing.expect_value(t, dmp.stdout, "{\"b\":null,\"c\":99}\n")
+
+	dmp0 := invoke({"diff", "--merge-patch", "-c", da, da}); defer run_out_destroy(&dmp0)
+	testing.expect_value(t, dmp0.code, 0)
+	testing.expect_value(t, dmp0.stdout, "{}\n")
+
+	dmp_null := invoke({"diff", "--merge-patch", da, dnull}); defer run_out_destroy(&dmp_null)
+	testing.expect_value(t, dmp_null.code, 5)
+
+	// Round-trip `diff --merge-patch` -> `edit --merge-patch`.
+	mp_rt := write_tmp_file(t, dir, "mp_rt.json", transmute([]u8)dmp.stdout); defer delete(mp_rt)
+	rapplied := invoke({"edit", "--merge-patch", mp_rt, da}); defer run_out_destroy(&rapplied)
+	testing.expect_value(t, rapplied.code, 0)
+	rverify := invoke_str({"diff", db, "-"}, rapplied.stdout); defer run_out_destroy(&rverify)
+	testing.expect_value(t, rverify.code, 0)
+
+	// Round-trip `diff --patch` -> `edit --patch`.
+	dp := invoke({"diff", "--patch", da, db}); defer run_out_destroy(&dp)
+	testing.expect_value(t, dp.code, 1)
+	p_rt := write_tmp_file(t, dir, "p_rt.json", transmute([]u8)dp.stdout); defer delete(p_rt)
+	rapplied2 := invoke({"edit", "--patch", p_rt, da}); defer run_out_destroy(&rapplied2)
+	testing.expect_value(t, rapplied2.code, 0)
+	rverify2 := invoke_str({"diff", db, "-"}, rapplied2.stdout); defer run_out_destroy(&rverify2)
+	testing.expect_value(t, rverify2.code, 0)
+
+	// Help text mentions `--patch` and `--merge-patch`.
+	rh1 := invoke({"edit", "--help"}); defer run_out_destroy(&rh1)
+	testing.expect(t, strings.contains(rh1.stdout, "--patch") && strings.contains(rh1.stdout, "--merge-patch"), rh1.stdout)
+	rh2 := invoke({"diff", "--help"}); defer run_out_destroy(&rh2)
+	testing.expect(t, strings.contains(rh2.stdout, "--merge-patch"), rh2.stdout)
+}
+
+@(test)
+edit_encoding_preservation_and_multirecord :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// UTF-16LE BOM preserved on `edit -i`; identity edit leaves file untouched; Latin-1 preserved.
+	u16_orig := []u8{0xFF, 0xFE, '{', 0, '"', 0, 'a', 0, '"', 0, ':', 0, '1', 0, '}', 0, '\n', 0}
+	u16_f := write_tmp_file(t, dir, "u16.json", u16_orig); defer delete(u16_f)
+	{
+		r := invoke({"edit", "-i", ".", u16_f}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		got, gerr := os.read_entire_file(u16_f, context.allocator); defer delete(got)
+		testing.expect_value(t, gerr, nil)
+		testing.expect_value(t, string(got), string(u16_orig))
+	}
+	{
+		r := invoke({"edit", "-i", ".a = 2", u16_f}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		got, gerr := os.read_entire_file(u16_f, context.allocator); defer delete(got)
+		testing.expect_value(t, gerr, nil)
+		want := []u8{0xFF, 0xFE, '{', 0, '"', 0, 'a', 0, '"', 0, ':', 0, '2', 0, '}', 0, '\n', 0}
+		testing.expect_value(t, string(got), string(want))
+	}
+
+	l1_orig := []u8{'{', '"', 'a', '"', ':', '1', ',', '"', 's', '"', ':', '"', 'c', 'a', 'f', 0xE9, '"', '}', '\n'}
+	l1_f := write_tmp_file(t, dir, "l1.json", l1_orig); defer delete(l1_f)
+	{
+		r := invoke({"edit", "-i", "--encoding", "latin1", ".a = 9", l1_f}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		got, gerr := os.read_entire_file(l1_f, context.allocator); defer delete(got)
+		testing.expect_value(t, gerr, nil)
+		want := []u8{'{', '"', 'a', '"', ':', '9', ',', '"', 's', '"', ':', '"', 'c', 'a', 'f', 0xE9, '"', '}', '\n'}
+		testing.expect_value(t, string(got), string(want))
+	}
+
+	// Concatenated JSON, JSONC with comments/separators, NDJSON `--patch`, and multi-item CBOR/MessagePack succeed in `edit`.
+	{
+		r := invoke_str({"edit", ".a += 1"}, `{"a":1}{"a":2}`); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, `{"a":2}{"a":3}`)
+	}
+	{
+		jc := "// lead\n{\"a\":1}\n// mid\n{\"a\":2}\n// tail\n"
+		r_chk := invoke_str({"edit", "--from", "jsonc", "--check", "."}, jc); defer run_out_destroy(&r_chk)
+		testing.expect_value(t, r_chk.code, 0)
+		r_ed := invoke_str({"edit", "--from", "jsonc", ".a += 1"}, jc); defer run_out_destroy(&r_ed)
+		testing.expect_value(t, r_ed.code, 0)
+		testing.expect_value(t, r_ed.stdout, "// lead\n{\"a\":2}\n// mid\n{\"a\":3}\n// tail\n")
+	}
+	{
+		pf := write_tmp_file(t, dir, "patch.json", transmute([]u8)string(`[{"op":"replace","path":"/a","value":9}]`)); defer delete(pf)
+		r := invoke_str({"edit", "--from", "ndjson", "--patch", pf}, "{\"a\":1}\n{\"a\":2}\n"); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"a\":9}\n{\"a\":9}\n")
+	}
+	{
+		r_mk := invoke_str({"fmt", "--from", "ndjson", "--to", "cbor"}, "{\"a\":1}\n{\"a\":2}\n"); defer run_out_destroy(&r_mk)
+		testing.expect_value(t, r_mk.code, 0)
+		r_ed := invoke({"edit", "--from", "cbor", ".a += 10"}, transmute([]u8)r_mk.stdout); defer run_out_destroy(&r_ed)
+		testing.expect_value(t, r_ed.code, 0)
+		r_rd := invoke({"--from", "cbor", "-c", "."}, transmute([]u8)r_ed.stdout); defer run_out_destroy(&r_rd)
+		testing.expect_value(t, r_rd.code, 0)
+		testing.expect_value(t, r_rd.stdout, "{\"a\":11}\n{\"a\":12}\n")
+	}
+	{
+		r_mk := invoke_str({"fmt", "--from", "ndjson", "--to", "msgpack"}, "{\"a\":1}\n{\"a\":2}\n"); defer run_out_destroy(&r_mk)
+		testing.expect_value(t, r_mk.code, 0)
+		r_ed := invoke({"edit", "--from", "msgpack", ".a += 20"}, transmute([]u8)r_mk.stdout); defer run_out_destroy(&r_ed)
+		testing.expect_value(t, r_ed.code, 0)
+		r_rd := invoke({"--from", "msgpack", "-c", "."}, transmute([]u8)r_ed.stdout); defer run_out_destroy(&r_rd)
+		testing.expect_value(t, r_rd.code, 0)
+		testing.expect_value(t, r_rd.stdout, "{\"a\":21}\n{\"a\":22}\n")
+	}
+}
+
+@(test)
+edit_and_query_preserve_spelling_style :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 1. YAML: `edit` and query `--to yaml` both keep quote, block-scalar, radix, and flow styles; `.@style` reflects inheritance.
+	yfile := write_tmp_file(t, dir, "styles.yaml", transmute([]u8)string(
+		"sq: 'hello'\n" +
+		"dq: \"world\"\n" +
+		"lit: |-\n  one\n  two\n" +
+		"lit1: |-\n  solo\n" +
+		"fld1: >-\n  fold\n" +
+		"hex: 0x10\n" +
+		"oct: 0o10\n" +
+		"arr: [1, 2]\n",
+	))
+	defer delete(yfile)
+
+	yexpr := `.sq |= . + "!" | .dq |= . + "!" | .lit |= . + "!" | .lit1 |= . + "!" | .fld1 |= . + "!" | .hex |= . + 1 | .oct |= . + 1 | .arr[0] |= . + 1`
+	ywant :=
+		"sq: 'hello!'\n" +
+		"dq: \"world!\"\n" +
+		"lit: |-\n  one\n  two!\n" +
+		"lit1: |-\n  solo!\n" +
+		"fld1: >-\n  fold!\n" +
+		"hex: 0x11\n" +
+		"oct: 0o11\n" +
+		"arr: [2, 2]\n"
+
+	ry_edit := invoke({"edit", yexpr, yfile})
+	defer run_out_destroy(&ry_edit)
+	testing.expect_value(t, ry_edit.code, 0)
+	testing.expect_value(t, ry_edit.stdout, ywant)
+
+	ry_query := invoke({"--to", "yaml", yexpr, yfile})
+	defer run_out_destroy(&ry_query)
+	testing.expect_value(t, ry_query.code, 0)
+	testing.expect_value(t, ry_query.stdout, ywant)
+
+	// `.@style` on an updated value reads the inherited style; `.@style = null` clears it in both `edit` and `--to yaml`.
+	ry_st := invoke({"-c", `(.sq |= . + "!") | [.sq.@style, .hex.@style]`, yfile})
+	defer run_out_destroy(&ry_st)
+	testing.expect_value(t, ry_st.code, 0)
+	testing.expect_value(t, ry_st.stdout, "[\"single\",\"hex\"]\n")
+
+	ry_clr_edit := invoke({"edit", `.sq |= . + "!" | .sq.@style = null | .hex |= . + 1 | .hex.@style = null`, yfile})
+	defer run_out_destroy(&ry_clr_edit)
+	testing.expect_value(t, ry_clr_edit.code, 0)
+	testing.expect(t, strings.contains(ry_clr_edit.stdout, "sq: hello!\n"), ry_clr_edit.stdout)
+	testing.expect(t, strings.contains(ry_clr_edit.stdout, "hex: 17\n"), ry_clr_edit.stdout)
+
+	ry_clr_q := invoke({"--to", "yaml", `.sq |= . + "!" | .sq.@style = null | .hex |= . + 1 | .hex.@style = null`, yfile})
+	defer run_out_destroy(&ry_clr_q)
+	testing.expect_value(t, ry_clr_q.code, 0)
+	testing.expect(t, strings.contains(ry_clr_q.stdout, "sq: hello!\n"), ry_clr_q.stdout)
+	testing.expect(t, strings.contains(ry_clr_q.stdout, "hex: 17\n"), ry_clr_q.stdout)
+
+	// Incompatible updates fall back cleanly without errors.
+	ry_fb_edit := invoke({"edit", `.sq |= 42 | .hex |= -5 | .lit1 |= "a\u0001b"`, yfile})
+	defer run_out_destroy(&ry_fb_edit)
+	testing.expect_value(t, ry_fb_edit.code, 0)
+	testing.expect(t, strings.contains(ry_fb_edit.stdout, "sq: 42\n"), ry_fb_edit.stdout)
+	testing.expect(t, strings.contains(ry_fb_edit.stdout, "hex: -5\n"), ry_fb_edit.stdout)
+	testing.expect(t, strings.contains(ry_fb_edit.stdout, "lit1: \"a\\x01b\"\n"), ry_fb_edit.stdout)
+
+	ry_fb_q := invoke({"--to", "yaml", `.sq |= 42 | .hex |= -5 | .lit1 |= "a\u0001b"`, yfile})
+	defer run_out_destroy(&ry_fb_q)
+	testing.expect_value(t, ry_fb_q.code, 0)
+	testing.expect(t, strings.contains(ry_fb_q.stdout, "sq: 42\n"), ry_fb_q.stdout)
+	testing.expect(t, strings.contains(ry_fb_q.stdout, "hex: -5\n"), ry_fb_q.stdout)
+	testing.expect(t, strings.contains(ry_fb_q.stdout, "lit1: \"a\\x01b\"\n"), ry_fb_q.stdout)
+
+	// 2. TOML: `edit` and query `--to toml` both keep literal, multiline, and hex/octal/binary styles.
+	tfile := write_tmp_file(t, dir, "styles.toml", transmute([]u8)string(
+		"lit = 'hello'\n" +
+		"mlit = '''\nline1\n'''\n" +
+		"mbas = \"\"\"\nalpha\n\"\"\"\n" +
+		"hex = 0xff\n" +
+		"oct = 0o77\n" +
+		"bin = 0b101\n",
+	))
+	defer delete(tfile)
+
+	texpr := `.lit |= . + "!" | .mlit |= . + "line2" | .mbas |= . + "beta" | .hex |= . + 1 | .oct |= . + 1 | .bin |= . + 1`
+	twant :=
+		"lit = 'hello!'\n" +
+		"mlit = '''\nline1\nline2'''\n" +
+		"mbas = \"\"\"\nalpha\nbeta\"\"\"\n" +
+		"hex = 0x100\n" +
+		"oct = 0o100\n" +
+		"bin = 0b110\n"
+
+	rt_edit := invoke({"edit", texpr, tfile})
+	defer run_out_destroy(&rt_edit)
+	testing.expect_value(t, rt_edit.code, 0)
+	testing.expect_value(t, rt_edit.stdout, twant)
+
+	rt_query := invoke({"--to", "toml", texpr, tfile})
+	defer run_out_destroy(&rt_query)
+	testing.expect_value(t, rt_query.code, 0)
+	testing.expect_value(t, rt_query.stdout, twant)
+
+	// TOML incompatible fallbacks (`'` in literal string, negative int on hex).
+	rt_fb := invoke({"edit", `.lit |= "it's" | .hex |= -5`, tfile})
+	defer run_out_destroy(&rt_fb)
+	testing.expect_value(t, rt_fb.code, 0)
+	testing.expect(t, strings.contains(rt_fb.stdout, "lit = \"it's\"\n"), rt_fb.stdout)
+	testing.expect(t, strings.contains(rt_fb.stdout, "hex = -5\n"), rt_fb.stdout)
+
+	// 3. JSON5: `edit` keeps single quotes and hex ints (including hex + inline comment override).
+	j5file := write_tmp_file(t, dir, "styles.json5", transmute([]u8)string("{a: 'hello', h: 0x10}\n"))
+	defer delete(j5file)
+
+	rj5 := invoke({"edit", `.a |= . + "!" | .h |= . + 1`, j5file})
+	defer run_out_destroy(&rj5)
+	testing.expect_value(t, rj5.code, 0)
+	testing.expect_value(t, rj5.stdout, "{a: 'hello!', h: 0x11}\n")
+
+	j5ml := write_tmp_file(t, dir, "styles_ml.json5", transmute([]u8)string("{\n  h: 0x10\n}\n"))
+	defer delete(j5ml)
+	rj5c := invoke({"edit", `.h |= . + 1 | .h.@comment_inline = "note"`, j5ml})
+	defer run_out_destroy(&rj5c)
+	testing.expect_value(t, rj5c.code, 0)
+	testing.expect_value(t, rj5c.stdout, "{\n  h: 0x11 // note\n}\n")
+
+	// 4. Whole `.Flow` YAML array replacement keeps flow style in `--to yaml`.
+	ry_flow := invoke({"--to", "yaml", `.arr = [3, 4]`, yfile})
+	defer run_out_destroy(&ry_flow)
+	testing.expect_value(t, ry_flow.code, 0)
+	testing.expect(t, strings.contains(ry_flow.stdout, "arr: [3, 4]\n"), ry_flow.stdout)
+
+	// 5. `edit` preserves wide integers and high-precision decimals when materializing sibling containers.
+	in_json := `{"obj":{"wide":123456789012345678901234567890,"dec":0.123456789012345678901234567890,"x":1}}`
+	rwide := invoke({"edit", `.copy = .obj`, "-"}, transmute([]u8)in_json)
+	defer run_out_destroy(&rwide)
+	testing.expect_value(t, rwide.code, 0)
+	testing.expect(t, strings.count(rwide.stdout, `"wide":123456789012345678901234567890`) == 2, rwide.stdout)
+	testing.expect(t, strings.count(rwide.stdout, `"dec":0.123456789012345678901234567890`) == 2, rwide.stdout)
+}

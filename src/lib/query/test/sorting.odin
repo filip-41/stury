@@ -2,6 +2,7 @@ package query_test
 
 import "base:runtime"
 import "core:fmt"
+import "core:math"
 import "core:strings"
 import "core:testing"
 import "stury:lib/core/tape"
@@ -220,6 +221,193 @@ sort_and_compare_wide_node_against_big_propagates_oom :: proc(t: ^testing.T) {
 
 	eq := query.numbers_equal(h, node_a, big_b)
 	testing.expect(t, !eq)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
+	query.clear_error(h)
+	h.limit = 0
+}
+
+@(test)
+radix_sort_signed_integers_ascending_and_descending :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	// Multi-byte signed integer radix sort (n >= 64) including min(i64) and max(i64), ascending and descending.
+	vals := make([]query.Value, 128)
+	defer delete(vals)
+	for i in 0 ..< 128 {
+		switch i {
+		case 0:
+			vals[i] = query.int_value(max(i64))
+		case 1:
+			vals[i] = query.int_value(min(i64))
+		case 2:
+			vals[i] = query.int_value(-1)
+		case 3:
+			vals[i] = query.int_value(0)
+		case:
+			vals[i] = query.int_value(i64((i * 7919) % 100000 - 50000))
+		}
+	}
+	testing.expect_value(t, query.sort_values(h, vals), query.Status.Ok)
+	for i in 1 ..< len(vals) {
+		testing.expect(t, vals[i - 1].i <= vals[i].i)
+	}
+	testing.expect_value(t, query.sort_values(h, vals, descending = true), query.Status.Ok)
+	for i in 1 ..< len(vals) {
+		testing.expect(t, vals[i - 1].i >= vals[i].i)
+	}
+}
+
+@(test)
+sort_by_keys_of_another_length_is_a_range_error :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	items := read_text(t, h, `[3,1,2]`)
+	short := read_text(t, h, `[1,2]`)
+	long := read_text(t, h, `[1,2,3,4]`)
+	defer query.release(h, items)
+	defer query.release(h, short)
+	defer query.release(h, long)
+	for keys in ([?]query.Value{short, long}) {
+		_, s := query.sort_by(h, items, keys)
+		testing.expect_value(t, s, query.Status.Error)
+		e := query.take_error(h)
+		testing.expect_value(t, e.kind, query.Error_Kind.Range)
+		query.destroy_error(h, &e)
+	}
+}
+
+@(test)
+radix_number_sort_edge_cases :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	// 80 elements (>= RADIX_MIN) mixing null, bools, NaN, -Inf, negative/positive floats, -0.0/0/0.0 ties, exact 2^53, +Inf.
+	vals, vs := query.make_array(h, 80)
+	testing.expect_value(t, vs, query.Status.Ok)
+	defer query.release(h, vals)
+	keys, ks := query.make_array(h, 80)
+	testing.expect_value(t, ks, query.Status.Ok)
+	defer query.release(h, keys)
+
+	nan := query.double_value(math.nan_f64())
+	ninf := query.double_value(math.inf_f64(-1))
+	pinf := query.double_value(math.inf_f64(1))
+	nzero := query.double_value(math.copy_sign(f64(0), -1))
+	specials := [?]query.Value{
+		pinf, query.int_value(1 << 53), query.double_value(1.5), query.double_value(1.0), query.int_value(1),
+		query.double_value(0.0), query.int_value(0), nzero, query.double_value(-1.5), ninf,
+		nan, query.TRUE, query.FALSE, query.NULL, nan,
+	}
+	for i in 0 ..< 80 {
+		k := specials[i] if i < len(specials) else query.double_value(f64(50 - i) * 0.25)
+		testing.expect_value(t, query.append_owned(h, &vals, query.int_value(i64(i))), query.Status.Ok)
+		testing.expect_value(t, query.append_owned(h, &keys, k), query.Status.Ok)
+	}
+
+	sorted, ss := query.sort_by(h, vals, keys)
+	testing.expect_value(t, ss, query.Status.Ok)
+	defer query.release(h, sorted)
+	items := query.items_of(sorted)
+	key_items := query.items_of(keys)
+	for i in 1 ..< len(items) {
+		a_idx, _ := query.as_i64(items[i - 1])
+		b_idx, _ := query.as_i64(items[i])
+		c, cs := query.compare(h, key_items[a_idx], key_items[b_idx])
+		testing.expect_value(t, cs, query.Status.Ok)
+		testing.expect(t, c <= 0)
+		if c == 0 {
+			testing.expect(t, a_idx < b_idx) // stability preserved
+		}
+	}
+
+	// runs_by(.Group) verifies ties across -0.0, 0, 0.0 and duplicate NaNs.
+	grouped, gs := query.runs_by(h, vals, keys, .Group)
+	testing.expect_value(t, gs, query.Status.Ok)
+	defer query.release(h, grouped)
+	total := 0
+	for g in query.items_of(grouped) {
+		gitems := query.items_of(g)
+		testing.expect(t, len(gitems) > 0)
+		total += len(gitems)
+		first_idx, _ := query.as_i64(gitems[0])
+		for k in 1 ..< len(gitems) {
+			idx, _ := query.as_i64(gitems[k])
+			c, cs := query.compare(h, key_items[first_idx], key_items[idx])
+			testing.expect_value(t, cs, query.Status.Ok)
+			testing.expect_value(t, c, 0)
+		}
+	}
+	testing.expect_value(t, total, 80)
+
+	// Descending sort preserves stability and exact reverse order.
+	desc_v, dvs := query.built(h, vals)
+	testing.expect_value(t, dvs, query.Status.Ok)
+	defer query.release(h, desc_v)
+	testing.expect_value(t, query.own_array(h, &desc_v, 0), query.Status.Ok)
+	desc_k, dks := query.built(h, keys)
+	testing.expect_value(t, dks, query.Status.Ok)
+	defer query.release(h, desc_k)
+	testing.expect_value(t, query.own_array(h, &desc_k, 0), query.Status.Ok)
+	testing.expect_value(t, query.sort_values(h, query.items_of(desc_v), query.items_of(desc_k), descending = true), query.Status.Ok)
+	di, dk := query.items_of(desc_v), query.items_of(desc_k)
+	for i in 1 ..< len(di) {
+		c, cs := query.compare(h, dk[i - 1], dk[i])
+		testing.expect_value(t, cs, query.Status.Ok)
+		testing.expect(t, c >= 0)
+		if c == 0 {
+			a_idx, _ := query.as_i64(di[i - 1])
+			b_idx, _ := query.as_i64(di[i])
+			testing.expect(t, a_idx < b_idx)
+		}
+	}
+
+	// Exact i64 past 2^53 falls back cleanly without losing low-bit precision.
+	big_k, bks := query.make_array(h, 70)
+	testing.expect_value(t, bks, query.Status.Ok)
+	defer query.release(h, big_k)
+	base_i := i64(1) << 53
+	for i in 0 ..< 70 {
+		testing.expect_value(t, query.append_owned(h, &big_k, query.int_value(base_i + i64(69 - i))), query.Status.Ok)
+	}
+	big_sorted, bss := query.sort_by(h, big_k)
+	testing.expect_value(t, bss, query.Status.Ok)
+	defer query.release(h, big_sorted)
+	for v, i in query.items_of(big_sorted) {
+		got, ok := query.as_i64(v)
+		testing.expect(t, ok)
+		testing.expect_value(t, got, base_i + i64(i))
+	}
+
+	// Document nodes holding >u64 big integers (parsed as .Float with no point/exp) must fall back to exact order.
+	big_doc_b := strings.builder_make()
+	defer strings.builder_destroy(&big_doc_b)
+	strings.write_byte(&big_doc_b, '[')
+	for i in 0 ..< 70 {
+		if i > 0 { strings.write_byte(&big_doc_b, ',') }
+		strings.write_string(&big_doc_b, "100000000000000000001" if i % 2 == 0 else "100000000000000000000")
+	}
+	strings.write_byte(&big_doc_b, ']')
+	big_doc := read_text(t, h, strings.to_string(big_doc_b))
+	defer query.release(h, big_doc)
+	big_uniq, bus := query.runs_by(h, big_doc, query.ABSENT, .First)
+	testing.expect_value(t, bus, query.Status.Ok)
+	defer query.release(h, big_uniq)
+	testing.expect_value(t, as_json(h, big_uniq), `[100000000000000000000,100000000000000000001]`)
+
+	// Tight memory budget fails cleanly with .Memory.
+	h.limit = h.used + 16
+	_, oom_s := query.sort_by(h, vals, keys)
+	testing.expect_value(t, oom_s, query.Status.Error)
 	testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
 	query.clear_error(h)
 	h.limit = 0

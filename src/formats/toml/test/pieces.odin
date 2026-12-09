@@ -1,5 +1,6 @@
 package toml_tests
 
+import "base:runtime"
 import "core:fmt"
 import "core:math/rand"
 import "core:strings"
@@ -186,4 +187,18 @@ records_in_pieces_agree_with_whole_records :: proc(t: ^testing.T) {
 	out: [2]tape.Record
 	testing.expect_value(t, toml.records_validate(&r, out[:]), 0)
 	testing.expect_value(t, testkit.code_of(r.err), "bad option pieces")
+}
+
+@(test)
+pieces_oom_sweep_no_leak :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Pieces OOM sweep: catches partial `parser_init` leaks when `s.begun` is still false.
+	pieces_src := transmute([]u8)string("title = \"demo\"\n[a.b]\nx = [1, 2, 3]\n")
+	swp := testkit.sweep_failures(proc(data: rawptr, a: runtime.Allocator) {
+		src := (^[]u8)(data)^
+		p := toml.Pieces{last = true}
+		defer toml.destroy(&p)
+		_ = toml.validate(src, .Toml_1_1, {pieces = &p, scratch = a}, a)
+	}, &pieces_src)
+	testing.expectf(t, swp.bad == 0 && swp.refused >= 1, "pieces OOM sweep: %v", swp)
 }

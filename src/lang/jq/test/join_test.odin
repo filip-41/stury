@@ -1,6 +1,7 @@
 package jq_tests
 
 import "base:runtime"
+import "core:mem"
 import "core:mem/virtual"
 import "core:testing"
 import "stury:lang/jq"
@@ -246,7 +247,7 @@ analyze_with_vars_oom_sweep :: proc(t: ^testing.T) {
 }
 
 @(test)
-jq_join_nan_empty_inf_compound_and_preamble_regressions :: proc(t: ^testing.T) {
+jq_join_nan_empty_inf_compound_and_preamble_edges :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	arena: virtual.Arena
 	testing.expect(t, suite_arena(&arena) == nil)
@@ -400,4 +401,40 @@ jq_join_nan_empty_inf_compound_and_preamble_regressions :: proc(t: ^testing.T) {
 		un, unok := query.aux_demand_for(&plan, "unused")
 		testing.expect(t, unok && un.mode == .None && !un.facts)
 	}
+}
+
+// `analyze_with_vars` does not leak `jq_plan.sources` when returning a standalone `query.Plan`.
+@(test)
+analyze_with_vars_does_not_leak_sources :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	alloc := mem.tracking_allocator(&track)
+
+	Case :: struct {
+		expr: string,
+		opts: jq.Analyze_Options,
+	}
+	cases := [?]Case{
+		{`[inputs | .a] + [$users.x]`, {}},
+		{`[.[].a] + [$users.x]`, {slurp = true}},
+		{`. + $users.x`, {raw_input = true}},
+	}
+	for c in cases {
+		prog, errs := jq.compile(c.expr, {variables = {"users"}})
+		testing.expectf(t, len(errs) == 0, "%s: %v", c.expr, errs)
+		defer jq.destroy_program(prog)
+		plan, ok := jq.analyze_with_vars(prog, {"users"}, alloc, c.opts)
+		testing.expect(t, ok)
+		testing.expect_value(t, len(plan.extra), 0)
+		query.destroy_plan(&plan)
+	}
+	testing.expectf(
+		t,
+		len(track.allocation_map) == 0 && len(track.bad_free_array) == 0,
+		"leaks=%d bad_frees=%d",
+		len(track.allocation_map),
+		len(track.bad_free_array),
+	)
 }

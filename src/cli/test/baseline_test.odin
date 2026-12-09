@@ -262,7 +262,7 @@ baseline_filter_and_error_handling :: proc(t: ^testing.T) {
 }
 
 @(test)
-baseline_review_regressions_max_errors_parity_redact_cbor_and_gzip :: proc(t: ^testing.T) {
+baseline_max_errors_parity_redact_cbor_and_gzip :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 

@@ -1,6 +1,7 @@
 package cli_tests
 
 import "core:fmt"
+import "core:io"
 import "core:os"
 import "core:strings"
 import "core:testing"
@@ -356,5 +357,207 @@ tty_gated_plain_filter_did_you_mean :: proc(t: ^testing.T) {
 		defer run_out_destroy(&r_pipe)
 		testing.expect_value(t, r_pipe.code, 0)
 		testing.expect_value(t, r_pipe.stderr, "")
+	}
+
+	// 7. Tabular CSV and TSV header-keyed row objects also emit TTY-gated suggestions.
+	{
+		csv_in := transmute([]u8)string("user,role\nalice,admin\n")
+		r_csv_tty := invoke_tty({"--from", "csv", ".usre"}, csv_in, stderr_tty = true)
+		defer run_out_destroy(&r_csv_tty)
+		testing.expect_value(t, r_csv_tty.code, 0)
+		testing.expect_value(t, r_csv_tty.stdout, "null\n")
+		testing.expect(t, strings.contains(r_csv_tty.stderr, `did you mean ".user"`), r_csv_tty.stderr)
+
+		r_csv_pipe := invoke_tty({"--from", "csv", ".usre"}, csv_in, stderr_tty = false)
+		defer run_out_destroy(&r_csv_pipe)
+		testing.expect_value(t, r_csv_pipe.code, 0)
+		testing.expect_value(t, r_csv_pipe.stderr, "")
+
+		tsv_in := transmute([]u8)string("user\trole\nalice\tadmin\n")
+		r_tsv_tty := invoke_tty({"--from", "tsv", ".rol"}, tsv_in, stderr_tty = true)
+		defer run_out_destroy(&r_tsv_tty)
+		testing.expect_value(t, r_tsv_tty.code, 0)
+		testing.expect_value(t, r_tsv_tty.stdout, "null\n")
+		testing.expect(t, strings.contains(r_tsv_tty.stderr, `did you mean ".role"`), r_tsv_tty.stderr)
+	}
+}
+
+@(test)
+redact_sibling_snippet_and_malformed_quarantine_no_leak :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	sch := write_tmp_file(t, dir, "user.schema.json", transmute([]u8)string(`{
+		"type": "object",
+		"properties": {
+			"user": {
+				"type": "object",
+				"properties": {
+					"name": {"type": "string"},
+					"password": {"type": "string", "minLength": 3},
+					"creds": {"type": "object"}
+				}
+			},
+			"count": {"type": "integer"}
+		}
+	}`)); defer delete(sch)
+
+	// 1. Single-line JSON: sibling diagnostic on `/user/name` must not leak `/user/password` in its snippet.
+	same_line := `{"user":{"name":123,"password":"SUPER_SECRET_PASSWORD"}}`
+	{
+		r := invoke_str({"check", "--schema", sch, "--redact", "/user/password"}, same_line); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 1)
+		testing.expect(t, strings.contains(r.stderr, "/user/name"), r.stderr)
+		testing.expect(t, !strings.contains(r.stderr, "SUPER_SECRET_PASSWORD"), r.stderr)
+	}
+
+	// 2. Same check with `--baseline --report lines`.
+	empty_bl := write_tmp_file(t, dir, "empty_bl.json", transmute([]u8)string(`{"version":1,"entries":[]}`)); defer delete(empty_bl)
+	same_f := write_tmp_file(t, dir, "same.json", transmute([]u8)same_line); defer delete(same_f)
+	{
+		r := invoke({"check", "--schema", sch, "--baseline", empty_bl, "--report", "lines", "--redact", "/user/password", same_f}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 1)
+		testing.expect(t, strings.contains(r.stderr, "/user/name"), r.stderr)
+		testing.expect(t, !strings.contains(r.stderr, "SUPER_SECRET_PASSWORD"), r.stderr)
+	}
+
+	// 3. Multi-line JSON: sibling on a different line still gets its safe snippet, while password line never leaks.
+	multi_line := "{\n  \"user\": {\n    \"name\": 123,\n    \"password\": \"SUPER_SECRET_PASSWORD\"\n  }\n}\n"
+	{
+		r := invoke_str({"check", "--schema", sch, "--redact", "/user/password"}, multi_line); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 1)
+		testing.expect(t, strings.contains(r.stderr, "/user/name"), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, `"name": 123`), r.stderr)
+		testing.expect(t, !strings.contains(r.stderr, "SUPER_SECRET_PASSWORD"), r.stderr)
+	}
+
+	// 4. Container redaction (`--redact /user/creds`) suppresses sibling snippet on the same line as a redacted subtree,
+	//    while preserving a safe snippet on an unrelated line (`/count`).
+	container_doc := "{\n  \"user\": {\"name\": 123, \"creds\": {\"token\": \"TOP_SECRET_TOKEN\"}},\n  \"count\": \"bad\"\n}\n"
+	{
+		r := invoke_str({"check", "--schema", sch, "--redact", "/user/creds"}, container_doc); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 1)
+		testing.expect(t, strings.contains(r.stderr, "/user/name"), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, "/count"), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, `"count": "bad"`), r.stderr)
+		testing.expect(t, !strings.contains(r.stderr, "TOP_SECRET_TOKEN"), r.stderr)
+	}
+
+	// 5. Wildcard redaction (`--redact /users/*/password`) on NDJSON suppresses secret line but keeps safe record's snippet.
+	wsch := write_tmp_file(t, dir, "users.schema.json", transmute([]u8)string(`{
+		"type": "object",
+		"properties": {
+			"users": {
+				"type": "array",
+				"items": {
+					"type": "object",
+					"properties": {
+						"name": {"type": "string"},
+						"password": {"type": "string"}
+					}
+				}
+			}
+		}
+	}`)); defer delete(wsch)
+	nd_body := "{\"users\":[{\"name\":1,\"password\":\"WILD_SECRET_99\"}]}\n{\"users\":[{\"name\":2}]}\n"
+	nd_f := write_tmp_file(t, dir, "users.ndjson", transmute([]u8)nd_body); defer delete(nd_f)
+	{
+		r := invoke({"check", "--schema", wsch, "--redact", "/users/*/password", nd_f}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 1)
+		testing.expect(t, !strings.contains(r.stderr, "WILD_SECRET_99"), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, `"name":2`), r.stderr)
+	}
+
+	// 6. Malformed JSON with `--redact` fails closed (omits parse error snippet and redacts quarantine record).
+	bad_json := `{"user":{"password":"BROKEN_LINE_SECRET","name":bad}}`
+	{
+		r := invoke_str({"check", "--schema", sch, "--redact", "/user/password"}, bad_json); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 5)
+		testing.expect(t, !strings.contains(r.stderr, "BROKEN_LINE_SECRET"), r.stderr)
+	}
+	{
+		q_path := join_path(t, dir, "bad.jsonl"); defer delete(q_path)
+		inp := "{\"secret\":\"TOP_SECRET\", broken\n"
+		r := invoke({"check", "--schema", sch, "--from", "ndjson", "--skip-bad", "--redact", "/secret", "--quarantine", q_path}, transmute([]u8)inp)
+		defer run_out_destroy(&r)
+		qbytes, qerr := os.read_entire_file(q_path, context.allocator)
+		testing.expect(t, qerr == nil)
+		defer delete(qbytes)
+		testing.expect(t, !strings.contains(string(qbytes), "TOP_SECRET"), string(qbytes))
+		testing.expect(t, strings.contains(string(qbytes), "[REDACTED: unable to redact record]"), string(qbytes))
+	}
+}
+
+@(test)
+runtime_error_record_number_and_line_relative_columns :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 1. Runtime errors on multi-record streams include record/line number `(at file:N)`.
+	nd := "{\"a\":1}\n{\"a\":\"x\"}\n"
+	f := write_tmp_file(t, dir, "rt.ndjson", transmute([]u8)nd); defer delete(f)
+
+	for args in ([][]string{
+		{".a + 1", f},
+		{"--threads", "1", ".a + 1", f},
+		{"--threads", "4", ".a + 1", f},
+	}) {
+		r := invoke(args); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 5)
+		testing.expect(t, strings.contains(r.stderr, ":2):"), r.stderr)
+	}
+
+	rs := invoke_str({"--from", "ndjson", ".a + 1"}, nd); defer run_out_destroy(&rs)
+	testing.expect_value(t, rs.code, 5)
+	testing.expect(t, strings.contains(rs.stderr, ":2):"), rs.stderr)
+
+	rr := invoke_str({"-R", `if . == "b" then error("bad") else . end`}, "a\nb\n"); defer run_out_destroy(&rr)
+	testing.expect_value(t, rr.code, 5)
+	testing.expect(t, strings.contains(rr.stderr, ":2):"), rr.stderr)
+
+	// `-n` should not print `<null>:0`.
+	rn := invoke({"-n", `error("boom")`}); defer run_out_destroy(&rn)
+	testing.expect_value(t, rn.code, 5)
+	testing.expect(t, !strings.contains(rn.stderr, ":0"), rn.stderr)
+
+	// 2. Parse-error column on stdin and streaming JSON values is line-relative, not record-relative.
+	r1 := invoke_str({"."}, "1 2 xyz"); defer run_out_destroy(&r1)
+	testing.expect_value(t, r1.code, 5)
+	testing.expect(t, strings.contains(r1.stderr, ":1:5:"), r1.stderr)
+
+	r2 := invoke_str({"."}, "1\n2 3 xyz"); defer run_out_destroy(&r2)
+	testing.expect_value(t, r2.code, 5)
+	testing.expect(t, strings.contains(r2.stderr, ":2:5:"), r2.stderr)
+
+	r3 := invoke_str({"."}, `{"a":1} {"b":}`); defer run_out_destroy(&r3)
+	testing.expect_value(t, r3.code, 5)
+	testing.expect(t, strings.contains(r3.stderr, ":1:14:"), r3.stderr)
+
+	// Verify `Byte_Stream` streaming JSON value reader tracks line-relative `start_col` directly.
+	sf := write_tmp_file(t, dir, "stream_cols.json", transmute([]u8)string("1 2 xyz\n  [1] bad")); defer delete(sf)
+	bs, ok := cli.byte_stream_open(sf, nil, io.Writer{}, context.allocator)
+	testing.expect(t, ok, "byte_stream_open")
+	defer cli.byte_stream_close(&bs)
+
+	rec := make([dynamic]u8); defer delete(rec)
+	lines_before, col_before := i64(0), i64(0)
+	Want :: struct {
+		text:      string,
+		line, col: i64,
+	}
+	wants := []Want{
+		{"1", 0, 0},
+		{"2", 0, 2},
+		{"xyz", 0, 4},
+		{"[1]", 1, 2},
+		{"bad", 1, 6},
+	}
+	for w in wants {
+		has, sl, sc, err := cli.byte_stream_next_json_value(&bs, &rec, &lines_before, &col_before)
+		testing.expect_value(t, err, os.Error(nil))
+		testing.expect(t, has, "expected token")
+		testing.expect_value(t, string(rec[:]), w.text)
+		testing.expect_value(t, sl, w.line)
+		testing.expect_value(t, sc, w.col)
 	}
 }

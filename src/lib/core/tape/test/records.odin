@@ -285,6 +285,70 @@ records_window_end_and_path_refused :: proc(t: ^testing.T) {
 	testing.expect_value(t, tape.records_path_refused(&plain_fmt, .Elements, ok_path[:], {dups = .Refuse}), tape.Error(tape.Bad_Option{"dups"}))
 	testing.expect_value(t, tape.records_path_refused(nil, .Elements, ok_path[:], {dups = .Refuse}), tape.Error(tape.Bad_Option{"dups"}))
 	testing.expect_value(t, tape.records_path_refused(&ahead_fmt, .Elements, ok_path[:], {dups = .Refuse}), nil)
+
+	// piece_window overflow guard & records nil guards.
+	ovf_p := tape.Pieces{from = u64(max(int)), keep = u64(max(int))}
+	_, werr := tape.piece_window(&ovf_p, []u8{1, 2, 3, 4})
+	testing.expect_value(t, werr, tape.Error(tape.Exceeded{at = u64(max(int)), kind = .Memory}))
+	out: [2]tape.Record
+	testing.expect_value(t, tape.records_validate(nil, out[:]), 0)
+	testing.expect_value(t, tape.records_window(nil, nil), tape.Error(tape.Bad_Option{"pieces"}))
+}
+
+@(test)
+runner_fan_and_fan_each_edges :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	Counter :: struct {
+		calls:  int,
+		sum:    int,
+		starts: int,
+		max_n:  int,
+	}
+	c := Counter{}
+	one :: proc(arg: rawptr) {
+		(^Counter)(arg).calls += 1
+	}
+	each :: proc(arg: rawptr, k: int) {
+		p := (^Counter)(arg)
+		p.calls += 1
+		p.sum += k + 1
+	}
+
+	// nil runner and zero Runner{} run safely on the caller thread.
+	tape.fan(nil, one, &c)
+	zero := tape.Runner{}
+	tape.fan(&zero, one, &c)
+	testing.expect_value(t, c.calls, 2)
+
+	// Mock runner verifies start is skipped for count <= 1 and capped to min(threads, count - 1).
+	mock := tape.Runner {
+		data = &c,
+		threads = 8,
+		start = proc(data: rawptr, n: int, task: proc(arg: rawptr), arg: rawptr) {
+			p := (^Counter)(data)
+			p.starts += 1
+			p.max_n = max(p.max_n, n)
+			_ = task
+			_ = arg
+		},
+		finish = proc(data: rawptr) {
+			_ = data
+		},
+	}
+	c.calls, c.sum = 0, 0
+	tape.fan_each(&mock, 0, each, &c)
+	tape.fan_each(&mock, -5, each, &c)
+	tape.fan_each(&mock, 1, each, &c)
+	testing.expect_value(t, c.starts, 0)
+	testing.expect_value(t, c.calls, 1)
+	testing.expect_value(t, c.sum, 1)
+
+	tape.fan_each(&mock, 3, each, &c)
+	testing.expect_value(t, c.starts, 1)
+	testing.expect_value(t, c.max_n, 2)
+	testing.expect_value(t, c.calls, 4)
+	testing.expect_value(t, c.sum, 7)
 }
 
 @(test)

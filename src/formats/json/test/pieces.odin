@@ -1,8 +1,10 @@
 package json_tests
 
+import "base:runtime"
 import "core:fmt"
 import "core:log"
 import "core:math/rand"
+import "core:mem"
 import "core:os"
 import "core:slice"
 import "core:strings"
@@ -913,4 +915,26 @@ records_in_pieces_read_a_window_at_a_time :: proc(t: ^testing.T) {
 	}
 	testing.expectf(t, r.err == nil && slice.equal(got[:], []string{"1", "[2]", "missing"}), "%v %q", r.err, got[:])
 	testing.expectf(t, len(keeps) > 2 && keeps[len(keeps) - 1] >= 600, "keeps %v", keeps[:])
+}
+
+@(test)
+pieces_nil_allocator_no_crash :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Opening a container with `Pieces{allocator = mem.nil_allocator()}` hits `piece_open_grow`.
+	{
+		p := tape.Pieces{allocator = mem.nil_allocator(), more = true}
+		defer tape.destroy(&p)
+		err := json.validate(transmute([]u8)string(`[1, 2`), .Json, {pieces = &p}, mem.nil_allocator())
+		testing.expect(t, err == runtime.Allocator_Error.Out_Of_Memory)
+	}
+
+	// 2. JSONC comment run cut across a piece boundary with `mem.nil_allocator()` hits `s.comments` append.
+	{
+		p := tape.Pieces{allocator = mem.nil_allocator(), more = true}
+		defer tape.destroy(&p)
+		doc, err := json.build(transmute([]u8)string(`/* c1 */ /* c2`), .Jsonc, {pieces = &p})
+		defer tape.destroy(&doc)
+		testing.expect(t, err == runtime.Allocator_Error.Out_Of_Memory)
+	}
 }

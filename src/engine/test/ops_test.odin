@@ -1073,13 +1073,13 @@ ops_jq_update_preserves_spelling_style_on_document_value :: proc(t: ^testing.T) 
 }
 
 @(test)
-ops_yaml11_cross_format_and_edit_regressions :: proc(t: ^testing.T) {
+ops_yaml11_cross_format_and_edit :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 
 	opts11 := tape.Options{format = tape.Yaml_Options{.Yaml_1_1}}
 
-	// Bug #1 (TOML): >308-digit YAML 1.1 integers must refuse in TOML (never corrupt to `inf`/`-inf`),
+	// >308-digit YAML 1.1 integers refuse in TOML (never corrupt to `inf`/`-inf`),
 	// while genuine `.inf`/`-.inf` still write `inf`/`-inf`.
 	{
 		big_src := strings.concatenate({"x: 0x1", strings.repeat("0", 300, context.temp_allocator), "\n"}, context.temp_allocator)
@@ -1100,7 +1100,7 @@ ops_yaml11_cross_format_and_edit_regressions :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(string(iout), "a = inf\n") && strings.contains(string(iout), "b = -inf\n"), string(iout))
 	}
 
-	// Bug #3 & #5: Relaxed YAML 1.1 timestamps (implicit and explicit `!!timestamp` / `!<tag:yaml.org,2002:timestamp>`)
+	// Relaxed YAML 1.1 timestamps (implicit and explicit `!!timestamp` / `!<tag:yaml.org,2002:timestamp>`)
 	// convert cleanly to TOML, CBOR, and MsgPack with zero dropped facts.
 	{
 		ts_src := transmute([]u8)string(
@@ -1154,7 +1154,7 @@ ops_yaml11_cross_format_and_edit_regressions :: proc(t: ^testing.T) {
 		c_rel_txt, _ := tape.node_text(&cbor_doc, c_rel, cbuf[:])
 		testing.expect_value(t, c_rel_txt, "2001-12-15T02:59:43.10-05:00")
 
-		// Bug #4: Foreign CBOR (Tag 0, Tag 1004) & TOML dates -> YAML 1.1 write bare without `!!timestamp`.
+		// Foreign CBOR (Tag 0, Tag 1004) & TOML dates -> YAML 1.1 write bare without `!!timestamp`.
 		c2y, c2y_drop, c2y_err := engine.write(&cbor_doc, yaml.Spec.Yaml_1_2, {indent = 2, format = tape.Yaml_Options{.Yaml_1_1}})
 		testing.expectf(t, c2y_err == nil && c2y_drop == {}, "cbor->yaml11: err=%v drop=%v out=%q", c2y_err, c2y_drop, string(c2y))
 		defer delete(c2y)
@@ -1222,7 +1222,7 @@ ops_yaml11_cross_format_and_edit_regressions :: proc(t: ^testing.T) {
 		testing.expect_value(t, tape.date_kind(&mp_new_doc, mp_ts2), tape.Date_Kind.Datetime)
 	}
 
-	// Bug #8: `engine.edit_commit` & `engine.edit_commit_document` cross-format forward `yaml_opts` to YAML writer & builder.
+	// `engine.edit_commit` & `engine.edit_commit_document` cross-format forward `yaml_opts` to YAML writer & builder.
 	{
 		jdoc, jerr := engine.build(transmute([]u8)string(`{"flag":"yes","mode":"0755","ok":true}`), json.Spec.Json)
 		testing.expect_value(t, jerr, tape.Error(nil))
@@ -1325,5 +1325,161 @@ ops_check_schema_html_infer_mismatch_expansion_and_cross_edit :: proc(t: ^testin
 		_, _, berr := engine.edit_commit_document(&ov, toml.Spec.Toml_1_0, {budget = {nodes = 1}})
 		_, is_exc := berr.(tape.Exceeded)
 		testing.expectf(t, is_exc, "expected tape.Exceeded on tight budget, got %v", berr)
+	}
+}
+
+@(test)
+ndjson_write_normalizes_indent :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	doc, derr := engine.build(transmute([]u8)string(`[{"a":1},{"b":2}]`), json.Spec.Json)
+	defer tape.destroy(&doc)
+	testing.expect_value(t, derr, nil)
+
+	wopts := write.Options{framing = .Lines, indent = 2, tab = true}
+
+	text, _, werr := engine.write(&doc, json.Spec.Json, wopts)
+	defer delete(text)
+	testing.expect_value(t, werr, nil)
+	testing.expect_value(t, string(text), "[{\"a\":1},{\"b\":2}]\n")
+
+	var_buf: bytes.Buffer
+	bytes.buffer_init_allocator(&var_buf, 0, 64)
+	defer bytes.buffer_destroy(&var_buf)
+	_, wterr := engine.write_to(bytes.buffer_to_stream(&var_buf), &doc, json.Spec.Json, wopts)
+	testing.expect_value(t, wterr, nil)
+	testing.expect_value(t, bytes.buffer_to_string(&var_buf), "[{\"a\":1},{\"b\":2}]\n")
+
+	Row :: struct {
+		a: int,
+	}
+	rows := []Row{{a = 1}, {a = 2}}
+	m_out, merr := engine.marshal(&rows, json.Spec.Json, wopts)
+	defer delete(m_out)
+	testing.expect_value(t, merr, nil)
+	testing.expect_value(t, string(m_out), "[{\"a\":1},{\"a\":2}]\n")
+
+	bytes.buffer_reset(&var_buf)
+	mterr := engine.marshal_to(bytes.buffer_to_stream(&var_buf), &rows, json.Spec.Json, wopts)
+	testing.expect_value(t, mterr, nil)
+	testing.expect_value(t, bytes.buffer_to_string(&var_buf), "[{\"a\":1},{\"a\":2}]\n")
+}
+
+@(test)
+overlay_xml_repeated_attr_and_value_to_document_facts :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Repeated XML element attribute edit preserves both the new attribute and existing base attributes.
+	{
+		xsrc := transmute([]u8)string(`<r><e keep="a"><c>1</c></e><e keep="b"><c>2</c></e></r>`)
+		xdoc, xerr := xml.build(xsrc, .Xml, {}, context.allocator)
+		testing.expect(t, xerr == nil)
+		defer tape.destroy_document(&xdoc)
+
+		prog, errs := jq.compile(`(.r.e[1].&id = "3") | [.r.e[1].&id, .r.e[1].&keep, .r.e[1].c]`)
+		testing.expect_value(t, len(errs), 0)
+		defer jq.destroy_program(prog)
+
+		h: query.Heap
+		query.heap_init(&h, context.allocator)
+		defer query.heap_destroy(&h)
+		ov_val, _, ost := query.overlay_from_doc(&h, xdoc, doc_owned = false)
+		testing.expect_value(t, ost, query.Status.Ok)
+
+		run: jq.Run
+		jq.run_init(&run, prog, &h, nil)
+		defer jq.run_destroy(&run)
+
+		out_buf := make([dynamic]u8, context.allocator)
+		defer delete(out_buf)
+		end := jq.run_value(&run, ov_val, proc(data: rawptr, v: query.Value, h: ^query.Heap) -> bool {
+			buf := (^[dynamic]u8)(data)
+			_ = query.write_json(h, buf, v)
+			query.release(h, v)
+			return true
+		}, &out_buf)
+		testing.expect_value(t, end, jq.Run_End.Done)
+		testing.expect_value(t, string(out_buf[:]), `["3","b","2"]`)
+	}
+
+	// 2. `value_to_document` preserves overlay facts (attributes -> XML, comments -> JSON5).
+	{
+		jsrc := transmute([]u8)string(`{"r":{"a":1}}`)
+		jdoc, jerr := json.build(jsrc, .Json, {}, context.allocator)
+		testing.expect(t, jerr == nil)
+		defer tape.destroy_document(&jdoc)
+
+		h: query.Heap
+		query.heap_init(&h, context.allocator)
+		defer query.heap_destroy(&h)
+
+		// Add attribute `.r.&x = "1"` and materialize to XML.
+		v_xml, _ := eval_first_overlay(t, &h, jdoc, `.r.&x = "1"`)
+		defer query.release(&h, v_xml)
+
+		mat_xml, merr1 := engine.value_to_document(&h, v_xml, false, 0, nil, context.allocator)
+		testing.expect(t, merr1 == nil)
+		defer tape.destroy_document(&mat_xml)
+		xml_bytes, _, xwerr := xml.write(&mat_xml, .Xml, {}, context.allocator)
+		testing.expect(t, xwerr == nil)
+		defer delete(xml_bytes)
+		testing.expect_value(t, string(xml_bytes), `<r x="1"><a>1</a></r>`)
+
+		// Add comment `.r.a.@comment = "hi"` and materialize to JSON5.
+		v_j5, _ := eval_first_overlay(t, &h, jdoc, `.r.a.@comment = "hi"`)
+		defer query.release(&h, v_j5)
+
+		mat_j5, merr2 := engine.value_to_document(&h, v_j5, false, 0, nil, context.allocator)
+		testing.expect(t, merr2 == nil)
+		defer tape.destroy_document(&mat_j5)
+		j5_bytes, _, jwerr := json.write(&mat_j5, .Json5, {indent = 2}, context.allocator)
+		testing.expect(t, jwerr == nil)
+		defer delete(j5_bytes)
+		testing.expectf(t, strings.contains(string(j5_bytes), "// hi"), "expected JSON5 comment, got %q", string(j5_bytes))
+	}
+}
+
+@(test)
+cbor_integer_key_map_overlay_to_entries_yaml_and_deterministic_cbor :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Right-aligned CBOR key decode for {"": 1, 65535: 2} through overlay (`to_entries` -> YAML and `.` -> CBOR deterministic).
+	src := []u8{0xa2, 0x60, 0x01, 0x19, 0xff, 0xff, 0x02}
+	cdoc, cerr := cbor.build(src, .Cbor)
+	testing.expect_value(t, cerr, nil)
+	defer cbor.destroy(&cdoc)
+
+	h: query.Heap
+	query.heap_init(&h, context.allocator)
+	defer query.heap_destroy(&h)
+
+	// 1. `to_entries` over CBOR overlay -> YAML emits key "65535" and value 2 (never NUL bytes).
+	{
+		v_ent, _ := eval_first_overlay(t, &h, cdoc, `to_entries`)
+		defer query.release(&h, v_ent)
+
+		mat, merr := engine.value_to_document(&h, v_ent, false, 0, nil, context.allocator)
+		testing.expect_value(t, merr, nil)
+		defer tape.destroy_document(&mat)
+		ybytes, _, ywerr := yaml.write(&mat, .Yaml_1_2, {indent = 2}, context.allocator)
+		testing.expect_value(t, ywerr, nil)
+		defer delete(ybytes)
+		ys := string(ybytes)
+		testing.expectf(t, !strings.contains_any(ys, "\x00"), "NUL corruption in YAML output: %q", ys)
+		testing.expectf(t, strings.contains(ys, "'65535'") && strings.contains(ys, "value: 2"), "unexpected YAML output: %q", ys)
+	}
+
+	// 2. Identity `.` over CBOR overlay -> `value_to_document` -> `cbor:deterministic` emits text key "65535" (`65 36 35 35 33 35`), never NULs.
+	{
+		v_id, _ := eval_first_overlay(t, &h, cdoc, `.`)
+		defer query.release(&h, v_id)
+
+		mat, merr := engine.value_to_document(&h, v_id, false, 0, nil, context.allocator)
+		testing.expect_value(t, merr, nil)
+		defer tape.destroy_document(&mat)
+		cbytes, _, cwerr := cbor.write(&mat, .Deterministic, {}, context.allocator)
+		testing.expect_value(t, cwerr, nil)
+		defer delete(cbytes)
+		want := []u8{0xa2, 0x60, 0x01, 0x65, '6', '5', '5', '3', '5', 0x02}
+		testing.expectf(t, bytes.equal(cbytes, want), "got % x, want % x", cbytes, want)
+		testing.expect_value(t, cbor.validate(cbytes, .Deterministic), nil)
 	}
 }

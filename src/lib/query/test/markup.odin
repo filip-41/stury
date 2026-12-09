@@ -1,5 +1,6 @@
 package query_test
 
+import "core:strings"
 import "core:testing"
 import "stury:lib/core/tape"
 import "stury:lib/query"
@@ -284,4 +285,41 @@ a_grouped_name_has_a_length_bounds_and_nested_groups :: proc(t: ^testing.T) {
 	testing.expect_value(t, s, query.Status.Ok)
 	defer query.release(h, flat)
 	testing.expect_value(t, as_json(h, flat), `{"r":{"a":["1",{"b":["x","y"]},"3"]}}`)
+}
+
+@(test)
+grouped_propagates_partial_flag :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	src := `{"root": {"x": {"a": null}, "x": {"b": null}}}`
+	doc, err := build_text(src, &MOCK_MARKUP, allocator = h.allocator)
+	testing.expectf(t, err == nil, "build failed: %v", err)
+	part, perr := tape.partial_block(0, 0, 0, 0, 0, .Group, h.allocator)
+	testing.expect(t, perr == nil)
+	doc.partial = part
+	// Mark the second `x` object as partial while keeping the first complete.
+	second := u64(strings.last_index(src, "{"))
+	marked := 0
+	for &n in doc.nodes {
+		if n.kind == .Object && n.lo == second {
+			n.spelling |= tape.CONTAINER_PARTIAL
+			marked += 1
+		}
+	}
+	testing.expect_value(t, marked, 1)
+	root, rs := query.document_value(h, doc, true)
+	testing.expect_value(t, rs, query.Status.Ok)
+	defer query.release(h, root)
+
+	el, es := query.member(h, root, "root")
+	testing.expect_value(t, es, query.Status.Ok)
+	defer query.release(h, el)
+	built_el, bs := query.built(h, el)
+	testing.expect_value(t, bs, query.Status.Ok)
+	defer query.release(h, built_el)
+	testing.expect(t, query.value_has_partial(built_el))
 }

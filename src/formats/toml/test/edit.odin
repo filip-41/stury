@@ -1621,3 +1621,24 @@ toml_edit_preserves_inline_comment_spacing_and_hex_case :: proc(t: ^testing.T) {
 	defer edit.destroy_commit_result(&res)
 	testing.expect_value(t, string(res.bytes), "a = 9   # keep gap\nb = 20\t\t# updated\nh = 0xFE\nl = 0xff\n")
 }
+
+@(test)
+toml_edit_escaped_header_path :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Exercises `normalize_toml_header_path` via `escape_at` for `\u`, `\x`, `\e`, `\"`, `\\`.
+	hdr_src := transmute([]u8)string("[\"a\\u0020b\".\"c\\x21\\e\\\"\\\\\"]\nk = 1\n")
+	doc, berr := toml.build(hdr_src, .Toml_1_1)
+	defer toml.destroy(&doc)
+	testing.expect_value(t, berr, nil)
+
+	ov: toml.Overlay
+	testing.expect_value(t, toml.edit_init(&ov, &doc), nil)
+	defer toml.edit_destroy(&ov)
+	p := []toml.Step{toml.Name("a b"), toml.Name("c!\x1b\"\\"), toml.Name("k")}
+	_, serr := edit.set_path(&ov, p, edit.Edit_Value{kind = .Int, i = 99})
+	testing.expect_value(t, serr, nil)
+	res, cerr := toml.commit(&ov, toml.Spec.Toml_1_1)
+	defer edit.destroy_commit_result(&res)
+	testing.expect_value(t, cerr, nil)
+	testing.expect_value(t, toml.validate(res.bytes, .Toml_1_1), nil)
+}

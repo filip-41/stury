@@ -1159,3 +1159,32 @@ stream_oom_regex_format_and_long_number :: proc(t: ^testing.T) {
 	_, is_oom := err.(runtime.Allocator_Error)
 	testing.expectf(t, is_oom, "expected Out_Of_Memory for regex format OOM, got %v", err)
 }
+
+@(test)
+high_field_zero_default_stream_load :: proc(t: ^testing.T) {
+	util.deadline(t)
+	Wide :: struct {
+		f00, f01, f02, f03, f04, f05, f06, f07: i64 `model:"optional"`,
+		f08, f09, f10, f11, f12, f13, f14, f15: i64 `model:"optional"`,
+		f16, f17, f18, f19, f20, f21, f22, f23: i64 `model:"optional"`,
+		f24, f25, f26, f27, f28, f29, f30, f31: i64 `model:"optional"`,
+		f32, f33, f34, f35, f36, f37, f38, f39: i64 `model:"optional"`,
+		f40, f41, f42, f43, f44, f45, f46, f47: i64 `model:"optional"`,
+		f48, f49, f50, f51, f52, f53, f54, f55: i64 `model:"optional"`,
+		f56, f57, f58, f59, f60, f61, f62, f63: i64 `model:"optional"`,
+		hi_zero:    i64 `model:"optional"`,
+		hi_nonzero: i64,
+	}
+	reg: model.Registry
+	defer model.destroy(&reg)
+	testing.expect_value(t, model.register(&reg, Wide, "hi_zero", i64(0)), nil)
+	testing.expect_value(t, model.register(&reg, Wide, "hi_nonzero", i64(42)), nil)
+	m, cerr := model.compile(&reg, Wide)
+	defer model.destroy(&m)
+	testing.expect_value(t, cerr, nil)
+
+	out: Wide
+	testing.expect_value(t, both_load(t, &m, `{}`, &out), nil)
+	testing.expect_value(t, out.hi_zero, i64(0))
+	testing.expect_value(t, out.hi_nonzero, i64(42))
+}

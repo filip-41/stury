@@ -1,5 +1,7 @@
 package parquet_tests
 
+import "base:runtime"
+import "core:bytes"
 import "core:testing"
 import "stury:formats/arrow"
 import "stury:formats/cbor"
@@ -549,6 +551,139 @@ parquet_snappy_multiblock_zstd_and_default_encode :: proc(t: ^testing.T) {
 		sv, svok := tape.node_text(&epdoc, sn, nil)
 		testing.expect(t, svok && len(sv) == 70000)
 	}
+}
+
+// `write`, `write_to`, and `marshal` must reject unsupported `Write_Options` with `tape.Bad_Option`.
+@(test)
+parquet_write_and_marshal_bad_options :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	jdoc, jerr := json.build(transmute([]u8)string(`[{"a":1},{"a":2}]`))
+	testing.expect_value(t, jerr, nil)
+	defer json.destroy(&jdoc)
+
+	// `write` refuses unsupported `indent`, `ascii`, `header`, and `framing`.
+	_, _, werr1 := parquet.write(&jdoc, .Parquet, {indent = 2})
+	_, is_bo1 := werr1.(tape.Bad_Option)
+	testing.expect(t, is_bo1, "write indent should fail with Bad_Option")
+
+	_, _, werr2 := parquet.write(&jdoc, .Parquet, {ascii = true})
+	_, is_bo2 := werr2.(tape.Bad_Option)
+	testing.expect(t, is_bo2, "write ascii should fail with Bad_Option")
+
+	hdrs := []string{"a"}
+	_, _, werr3 := parquet.write(&jdoc, .Parquet, {header = hdrs})
+	_, is_bo3 := werr3.(tape.Bad_Option)
+	testing.expect(t, is_bo3, "write header should fail with Bad_Option")
+
+	_, _, werr4 := parquet.write(&jdoc, .Parquet, {framing = .Lines})
+	_, is_bo4 := werr4.(tape.Bad_Option)
+	testing.expect(t, is_bo4, "write framing should fail with Bad_Option")
+
+	// `write_to` enforces the same option check.
+	buf: bytes.Buffer
+	bytes.buffer_init_allocator(&buf, 0, 64)
+	defer bytes.buffer_destroy(&buf)
+	_, wterr := parquet.write_to(bytes.buffer_to_stream(&buf), &jdoc, .Parquet, {indent = 4})
+	_, is_bo5 := wterr.(tape.Bad_Option)
+	testing.expect(t, is_bo5, "write_to indent should fail with Bad_Option")
+
+	// `marshal` rejects `.Node` (since it marshals an Odin value, not a tape node) and `.Indent`.
+	Row :: struct { a: i64 }
+	rows := []Row{{a = 1}}
+	_, merr1 := parquet.marshal(&rows, .Parquet, {indent = 2})
+	_, is_bo6 := merr1.(tape.Bad_Option)
+	testing.expect(t, is_bo6, "marshal indent should fail with Bad_Option")
+
+	_, merr2 := parquet.marshal(&rows, .Parquet, {node = 1})
+	_, is_bo7 := merr2.(tape.Bad_Option)
+	testing.expect(t, is_bo7, "marshal node should fail with Bad_Option")
+}
+
+// `parquet.write` handles `doc.format == nil` and huge `enc.row_group_rows` without crashing or overflowing.
+@(test)
+parquet_write_nil_format_and_huge_rg_rows :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	jdoc, jerr := json.build(transmute([]u8)string(`[{"a":1,"b":"hi"},{"a":2,"b":"yo"}]`))
+	testing.expect_value(t, jerr, nil)
+	defer json.destroy(&jdoc)
+
+	// Huge `row_group_rows = max(int)` must not overflow `n_rgs` calculation.
+	pq1, _, werr1 := parquet.write(&jdoc, .Parquet, {}, {row_group_rows = max(int)})
+	testing.expect_value(t, werr1, nil)
+	defer delete(pq1)
+	testing.expect_value(t, parquet.validate(pq1), nil)
+
+	// Document with `doc.format == nil` must refuse cleanly instead of nil-dereferencing.
+	sdoc, sjerr := json.build(transmute([]u8)string(`[{"s":"ok","b":true}]`))
+	testing.expect_value(t, sjerr, nil)
+	defer json.destroy(&sdoc)
+	saved_fmt := sdoc.format
+	sdoc.format = nil
+	_, _, werr2 := parquet.write(&sdoc)
+	sdoc.format = saved_fmt
+	testing.expect(t, werr2 != nil, "expected error when doc.format == nil")
+}
+
+// `.Lz4_Raw` codec round-trips an all-null column cleanly.
+@(test)
+parquet_lz4_raw_all_null_roundtrip :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	jdoc, jerr := json.build(transmute([]u8)string(`[{"a":null},{"a":null}]`))
+	testing.expect_value(t, jerr, nil)
+	defer json.destroy(&jdoc)
+
+	pq, _, werr := parquet.write(&jdoc, .Parquet, {}, {codec = .Lz4_Raw})
+	testing.expect_value(t, werr, nil)
+	defer delete(pq)
+
+	testing.expect_value(t, parquet.validate(pq), nil)
+	doc, berr := parquet.build(pq)
+	testing.expect_value(t, berr, nil)
+	defer parquet.destroy(&doc)
+	r := tape.Reader{doc = &doc}
+	row0, p0 := tape.element(r, tape.ROOT, 0)
+	testing.expect_value(t, p0, tape.Presence.Found)
+	v0, vp0 := tape.member(r, row0, "a")
+	testing.expect_value(t, vp0, tape.Presence.Found)
+	testing.expect_value(t, doc.nodes[v0].kind, tape.Kind.Null)
+}
+
+// `validate`, `build`, `scan`, `write`, and `from_rules_description` return `Out_Of_Memory` cleanly under `nil_allocator`.
+@(test)
+parquet_nil_allocator_oom_safety :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	jdoc, jerr := json.build(transmute([]u8)string(`[{"id":1,"name":"alice"},{"id":2,"name":"bob"}]`))
+	testing.expect_value(t, jerr, nil)
+	defer json.destroy(&jdoc)
+	pq, _, werr := parquet.write(&jdoc)
+	testing.expect_value(t, werr, nil)
+	defer delete(pq)
+
+	nil_alloc := runtime.nil_allocator()
+	testing.expect(t, parquet.validate(pq, .Parquet, {}, nil_alloc) != nil, "validate OOM")
+	_, berr := parquet.build(pq, .Parquet, {}, nil_alloc)
+	testing.expect(t, berr != nil, "build OOM")
+
+	dem, derr := tape.demand_of({{tape.All{}, tape.Name("id")}})
+	testing.expect_value(t, derr, nil)
+	defer tape.destroy(&dem)
+	_, serr := parquet.scan(pq, &dem, .Parquet, {}, {}, nil_alloc)
+	testing.expect(t, serr != nil, "scan OOM")
+
+	_, _, woerr := parquet.write(&jdoc, .Parquet, {}, {}, nil_alloc)
+	testing.expect(t, woerr != nil, "write OOM")
+
+	schema := []parquet.Schema_Element{
+		{name = "schema", num_children = 2, has_children = true},
+		{name = "id", phys_type = .Int64, has_type = true, repetition = .Required},
+		{name = "label", phys_type = .Byte_Array, has_type = true, repetition = .Optional, converted = .Utf8},
+	}
+	desc, desc_err := parquet.to_rules_description(schema)
+	testing.expect_value(t, desc_err, nil)
+	defer rules.description_destroy(&desc)
+
+	elems, ferr := parquet.from_rules_description(&desc, nil_alloc)
+	testing.expect(t, ferr == .Out_Of_Memory && elems == nil, "expected OOM error from from_rules_description")
 }
 
 @(private = "file")

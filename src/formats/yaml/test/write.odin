@@ -592,3 +592,128 @@ gen_json :: proc(b: ^strings.Builder, depth: int) {
 		strings.write_byte(b, '}')
 	}
 }
+
+// Block-scalar tagged numbers (`a: !!int |\n  42\n`) must not emit a spurious extra newline in `yaml.write`.
+@(test)
+block_tagged_number_write_no_spurious_newline :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	src := transmute([]u8)string("a: !!int |-\n  42\nc: !!int \"\\x34\\x32\"\nb: 1\n")
+	doc, err := yaml.build(src)
+	defer yaml.destroy(&doc)
+	expect_nil(t, err)
+
+	out, _, werr := yaml.write(&doc, .Yaml_1_2, {indent = 2}, context.temp_allocator)
+	testing.expect_value(t, werr, nil)
+	got := string(out)
+	testing.expectf(t, !strings.contains(got, "\n\nc:") && !strings.contains(got, "\n\nb:"), "spurious blank line in output: %q", got)
+
+	again, aerr := yaml.build(out, .Yaml_1_2, {}, context.temp_allocator)
+	defer yaml.destroy(&again)
+	expect_nil(t, aerr)
+	testing.expect(t, testkit.values_agree(t, &doc, yaml.ROOT, &again, yaml.ROOT, {number_values = true}, "block tagged int"))
+}
+
+// `yaml.write` OOM safety in `put_run` and `put_single_quoted_fast` under `nil_allocator` and failing-allocator sweep.
+@(test)
+write_oom_safety_and_sweep :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	src := transmute([]u8)string(
+		"outer:\n" +
+		"  inner:\n" +
+		"    a: 'single quoted scalar'\n" +
+		"    b: 'another single quoted value'\n" +
+		"    items:\n" +
+		"      - 'item one'\n" +
+		"      - 'item two'\n",
+	)
+	doc, err := yaml.build(src)
+	defer yaml.destroy(&doc)
+	expect_nil(t, err)
+
+	{
+		_, _, werr := yaml.write(&doc, .Yaml_1_2, {indent = 4}, runtime.nil_allocator())
+		_, is_oom := werr.(runtime.Allocator_Error)
+		testing.expectf(t, is_oom, "nil_allocator write: %v", werr)
+	}
+
+	Sweep_Doc :: struct { doc: ^yaml.Document }
+	run_write := proc(data: rawptr, a: runtime.Allocator) {
+		sd := (^Sweep_Doc)(data)
+		out, _, werr := yaml.write(sd.doc, .Yaml_1_2, {indent = 4}, a)
+		if werr == nil {
+			delete(out, a)
+		}
+	}
+	sd := Sweep_Doc{&doc}
+	sw := testkit.sweep_failures(run_write, &sd)
+	testing.expectf(t, sw.bad == 0 && sw.refused >= 1, "write OOM sweep: %v", sw)
+}
+
+// Foreign doc facts containing non-ASCII YAML-unprintable runes (C1 U+0080, BOM U+FEFF) are skipped so output validates.
+@(test)
+foreign_non_printable_facts_skipped :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// Build a JSON document (foreign to YAML) and attach synthetic facts with invalid C1/BOM runes.
+	jdoc, jerr := json.build(transmute([]u8)string(`{"a": 1}`))
+	defer json.destroy(&jdoc)
+	expect_nil(t, jerr)
+
+	// Append bad comment (`\u0080`), bad anchor (`\u0080`), and bad directive (`%FOO \ufeff`) into a cloned src.
+	bad_comment := " # bad\xc2\x80"
+	bad_anchor := "&anch\xc2\x80"
+	bad_dir := "%FOO \xef\xbb\xbfbar"
+	buf := make([dynamic]u8, context.temp_allocator)
+	append(&buf, ..jdoc.src)
+	c_lo := u64(len(buf))
+	append(&buf, ..transmute([]u8)bad_comment)
+	a_lo := u64(len(buf))
+	append(&buf, ..transmute([]u8)bad_anchor)
+	d_lo := u64(len(buf))
+	append(&buf, ..transmute([]u8)bad_dir)
+
+	facts := [3]tape.Fact{
+		{node = tape.ROOT, kind = .Directive, lo = d_lo, n = u32(len(bad_dir))},
+		{node = tape.ROOT, kind = .Comment,   lo = c_lo, n = u32(len(bad_comment))},
+		{node = tape.ROOT, kind = .Anchor,    lo = a_lo, n = u32(len(bad_anchor))},
+	}
+	fdoc := jdoc
+	fdoc.src = buf[:]
+	fdoc.facts = facts[:]
+	fdoc.present = {.Directive, .Comment, .Anchor}
+
+	out, dropped, werr := yaml.write(&fdoc, .Yaml_1_2, {indent = 2}, context.temp_allocator)
+	testing.expect_value(t, werr, nil)
+	testing.expectf(t, {.Directive, .Comment, .Anchor} <= dropped, "expected invalid foreign facts dropped, got %v", dropped)
+	testing.expectf(t, yaml.validate(out) == nil, "output with skipped bad facts failed validation: %v\n%s", yaml.validate(out), string(out))
+}
+
+// Token writer `yaml.put` round-trip.
+@(test)
+token_writer_put_roundtrip :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	src := transmute([]u8)string("name: stury\nlist:\n  - 1\n  - true\n  - null\n  - nested: ok\n")
+	doc, err := yaml.build(src)
+	defer yaml.destroy(&doc)
+	expect_nil(t, err)
+
+	w: yaml.Writer
+	testing.expect_value(t, yaml.writer_start(&w, .Yaml_1_2, {indent = 2}), nil)
+	defer yaml.writer_drop(&w)
+	testing.expect_value(t, yaml.put(&w, &doc), nil)
+	out, eerr := yaml.writer_end(&w)
+	defer delete(out)
+	testing.expect_value(t, eerr, nil)
+
+	again, aerr := yaml.build(out)
+	defer yaml.destroy(&again)
+	expect_nil(t, aerr)
+	testing.expect(t, testkit.values_agree(t, &doc, yaml.ROOT, &again, yaml.ROOT, {}, "yaml.put roundtrip"))
+}

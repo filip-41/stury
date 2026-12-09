@@ -3,6 +3,7 @@ package check_test
 import "base:runtime"
 import "core:fmt"
 import "core:mem"
+import "core:slice"
 import "core:strings"
 import "core:testing"
 
@@ -701,4 +702,99 @@ test_ready_automaton_no_plan_arena_leak_on_tight_scratch :: proc(t: ^testing.T) 
 
 	expect_check(t, &plan, `"abababab12"`, true)
 	expect_check(t, &plan, `"nope"`, false)
+}
+
+// `uniqueItems` and `primaryKey` hash-table inserts must not drop entries on OOM (never falsely accept a duplicate).
+@(test)
+test_unique_and_keys_value_oom_soundness :: proc(t: ^testing.T) {
+	util.deadline(t)
+	b1 := mock.db_init()
+	b1.d.root = mock.db_node(&b1, mock.make_node({.Array}, {unique = true}))
+	plan_u := mock.db_compile(t, &b1)
+	defer check.plan_destroy(&plan_u)
+
+	elems: [20]rules.Value
+	for i in 0 ..< 19 { elems[i] = i64(i) }
+	elems[19] = i64(0)
+
+	for fail_at in 0 ..< 60 {
+		f := util.Failing{backing = context.allocator, fail_at = fail_at, sticky = true}
+		fa := util.failing_allocator(&f)
+		r := check.check_value(elems[:], &plan_u, {scratch = fa})
+		testing.expectf(t, !r.valid, "uniqueItems value OOM fail_at=%d falsely accepted duplicate", fail_at)
+		testing.expectf(t, r.err.kind == .No_Memory || r.err.kind == .Not_Unique, "uniqueItems value OOM fail_at=%d unexpected %v", fail_at, r.err.kind)
+		check.result_destroy(&r)
+		if !f.failed { break }
+	}
+
+	b2 := mock.db_init()
+	k_cons := slice.clone([]rules.Key_Constraint{{members = slice.clone([]string{"id"}), primary = true}})
+	k_node := mock.make_node({.Array})
+	k_node.array = mock.db_arr(&b2, rules.Array{items = rules.NONE, keys = k_cons})
+	b2.d.root = mock.db_node(&b2, k_node)
+	plan_k := mock.db_compile(t, &b2)
+	defer check.plan_destroy(&plan_k)
+
+	rows_mem: [20][1]rules.Member_Value
+	rows: [20]rules.Value
+	for i in 0 ..< 19 {
+		rows_mem[i][0] = {key = "id", value = i64(i)}
+		rows[i] = rows_mem[i][:]
+	}
+	rows_mem[19][0] = {key = "id", value = i64(0)}
+	rows[19] = rows_mem[19][:]
+
+	for fail_at in 0 ..< 80 {
+		f := util.Failing{backing = context.allocator, fail_at = fail_at, sticky = true}
+		fa := util.failing_allocator(&f)
+		r := check.check_value(rows[:], &plan_k, {scratch = fa})
+		testing.expectf(t, !r.valid, "primaryKey value OOM fail_at=%d falsely accepted duplicate", fail_at)
+		testing.expectf(t, r.err.kind == .No_Memory || r.err.kind == .Not_Unique, "primaryKey value OOM fail_at=%d unexpected %v", fail_at, r.err.kind)
+		check.result_destroy(&r)
+		if !f.failed { break }
+	}
+}
+
+// `check_stream` `.Last` fallback preserves the budgeted scratch allocator when `opts.scratch` is nil.
+@(test)
+test_stream_last_fallback_preserves_budgeted_scratch :: proc(t: ^testing.T) {
+	util.deadline(t)
+	b := mock.db_init()
+	m := [1]rules.Member{{name = "a", node = mock.db_node(&b, mock.make_node({.Integer}))}}
+	b.d.root = mock.db_node(&b, mock.db_object(&b, {members = m[:], additional = rules.NONE, keys = rules.NONE}, kinds = {.Object}))
+	plan := mock.db_compile(t, &b)
+	defer check.plan_destroy(&plan)
+
+	r := mock.check_text(`{"a":"bad","a":42}`, &plan, nil, {dups = .Last, budget = {memory = 1 << 20}})
+	defer check.result_destroy(&r)
+	testing.expect(t, r.valid, "expected .Last duplicate override to pass under memory budget")
+}
+
+// Factored object compile with `patternProperties` handles OOM in `regex.scratch_make` / `regex.search` cleanly.
+@(test)
+test_factor_compile_patterns_oom :: proc(t: ^testing.T) {
+	util.deadline(t)
+	IR :: `{"root":0,"uri":"",
+"nodes":[{"k":"o","any_of":[1,4],"resource":0},
+{"k":"o","object":0,"resource":0},
+{"k":"i","resource":0},
+{"k":"s","resource":0},
+{"k":"o","object":1,"resource":0}],
+"arrays":[],
+"objects":[{"additional":-1,"keys":-1,"members":[{"name":"a","node":2}],"patterns":[{"expression":"^x_","node":3}]},
+{"additional":-1,"keys":-1,"members":[{"name":"b","node":3}]}],
+"anchors":[],"names":[],"bases":[]}`
+	l, loaded := mock.load_ir(IR)
+	testing.expect(t, loaded)
+	defer mock.loaded_destroy(&l)
+	for fail_at in 0 ..< 120 {
+		f := util.Failing{backing = context.allocator, fail_at = fail_at, sticky = true}
+		p, err := check.compile(&l.d, util.failing_allocator(&f))
+		if err.kind == .None {
+			check.plan_destroy(&p)
+		} else {
+			testing.expect_value(t, err.kind, check.Error_Kind.No_Memory)
+		}
+		if !f.failed { break }
+	}
 }

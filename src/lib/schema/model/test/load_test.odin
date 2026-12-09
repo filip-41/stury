@@ -1664,3 +1664,64 @@ bytes_length_error_uses_byte_noun :: proc(t: ^testing.T) {
 	me_binl, ok_binl := err_bin_long.(model.Model_Error)
 	testing.expectf(t, ok_binl && me_binl.kind == .Too_Long && me_binl.operand == "at most 6 bytes", "bin long: %v", err_bin_long)
 }
+
+@(test)
+load_deep_nesting_stack_reallocation :: proc(t: ^testing.T) {
+	util.deadline(t)
+	Node :: struct {
+		items: []Node `model:"optional"`,
+		m:     map[string]Node `model:"optional"`,
+		extra: map[string]i64 `stury:",unknown"`,
+		val:   i64 `model:"optional"`,
+	}
+	reg: model.Registry
+	defer model.destroy(&reg)
+	m, cerr := model.compile(&reg, Node)
+	defer model.destroy(&m)
+	testing.expect_value(t, cerr, nil)
+
+	// Build a 22-level nested document combining structs, lists, maps, and capture fields,
+	// forcing `load_loop` stack growth past its initial cap of 16.
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	alloc := mem.tracking_allocator(&track)
+
+	buf: [dynamic]u8
+	defer delete(buf)
+	DEPTH :: 22
+	for i in 0 ..< DEPTH {
+		if i % 2 == 0 {
+			append(&buf, `{"x":1,"items":[`)
+		} else {
+			append(&buf, `{"m":{"k":`)
+		}
+	}
+	append(&buf, `{"val":99,"z":7}`)
+	for i := DEPTH - 1; i >= 0; i -= 1 {
+		if i % 2 == 0 {
+			append(&buf, `]}`)
+		} else {
+			append(&buf, `}}`)
+		}
+	}
+
+	out: Node
+	err := doc_load(&m, string(buf[:]), &out, allocator = alloc)
+	defer model.free_value(&out, type_info_of(Node), alloc)
+	testing.expect_value(t, err, nil)
+
+	cur := &out
+	for i in 0 ..< DEPTH {
+		if i % 2 == 0 {
+			testing.expect_value(t, cur.extra["x"], i64(1))
+			testing.expect_value(t, len(cur.items), 1)
+			cur = &cur.items[0]
+		} else {
+			testing.expect(t, "k" in cur.m)
+			cur = &cur.m["k"]
+		}
+	}
+	testing.expect_value(t, cur.val, i64(99))
+	testing.expect_value(t, cur.extra["z"], i64(7))
+}

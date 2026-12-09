@@ -304,3 +304,39 @@ dense_texts_fit_the_node_bound :: proc(t: ^testing.T) {
 		toml.destroy(&doc)
 	}
 }
+
+@(test)
+find_respells_all_toml_number_forms :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Exercises `respell` (`scan_num_or_dt(..., false)`) on all TOML number forms via `find`.
+	num_src := transmute([]u8)string(
+		"i = 42\nneg = -7\nneg0 = -0\nf = 3.14\ne = 1e-5\nu = 1_000\np = +9\nh = 0x1a\no = 0o77\nb = 0b101\ninfv = inf\nnanv = nan\n",
+	)
+	Case :: struct {
+		key:  string,
+		kind: toml.Number_Kind,
+		bits: u64,
+	}
+	cases := [?]Case{
+		{"i", .Int, 42},
+		{"neg", .Int, transmute(u64)i64(-7)},
+		{"neg0", .Int, 0},
+		{"u", .Int, 1000},
+		{"p", .Int, 9},
+		{"h", .Int, 0x1a},
+		{"o", .Int, 0o77},
+		{"b", .Int, 0b101},
+	}
+	for tc in cases {
+		ans, ferr := toml.find(num_src, {toml.Name(tc.key)})
+		testing.expectf(t, ferr == nil && ans.outcome == .Found, "find %s: %v", tc.key, ferr)
+		num, ok := toml.node_number(toml.as(.Toml_1_1), num_src, toml.answer_node(ans))
+		testing.expectf(t, ok && num.kind == tc.kind && num.bits == tc.bits, "respell %s: got %v", tc.key, num)
+	}
+	for k in ([?]string{"f", "e", "infv", "nanv"}) {
+		ans, ferr := toml.find(num_src, {toml.Name(k)})
+		testing.expectf(t, ferr == nil && ans.outcome == .Found, "find %s: %v", k, ferr)
+		num, ok := toml.node_number(toml.as(.Toml_1_1), num_src, toml.answer_node(ans))
+		testing.expectf(t, ok && num.kind == .Float, "respell float %s: got %v", k, num)
+	}
+}

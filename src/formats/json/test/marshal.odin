@@ -531,7 +531,7 @@ marshal_sort_keys_fast_paths_and_edges :: proc(t: ^testing.T) {
 }
 
 @(test)
-json_marshal_wave2b_regressions :: proc(t: ^testing.T) {
+json_marshal_cyclic_omitempty_and_option_edges :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	heap_alloc := context.allocator
 	context.allocator = context.temp_allocator

@@ -1,6 +1,7 @@
 package tape_test
 
 import "base:runtime"
+import "core:mem"
 import "core:testing"
 import "stury:lib/core/tape"
 import testkit "stury:testkit/util"
@@ -730,4 +731,13 @@ tabular_make_ext_row_length_multitable_and_empty_key :: proc(t: ^testing.T) {
 	testing.expect(t, mp == .Found && mv == 10)
 	_, mp = tape.member(mr, 9, "x")
 	testing.expect_value(t, mp, tape.Presence.Missing)
+
+	// make_tabular_ext (>= 8 columns) under mem.nil_allocator() returns Out_Of_Memory cleanly.
+	oom_src := transmute([]u8)string("a,b,c,d,e,f,g,h")
+	oom_keys: [8]tape.Node
+	for i in 0 ..< 8 {
+		oom_keys[i] = {lo = u64(i * 2), n = 1, kind = .Plain, role = .Key}
+	}
+	_, nil_err := tape.make_tabular_ext(oom_src, oom_keys[:], .Last, 1, mem.nil_allocator())
+	testing.expect_value(t, nil_err, runtime.Allocator_Error.Out_Of_Memory)
 }

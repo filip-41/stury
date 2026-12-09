@@ -528,7 +528,7 @@ streaming_large_primary_with_indexed_aux_parallel_and_oom :: proc(t: ^testing.T)
 prepare_single_aux_demand_non_zero_path_and_conditional_whole_workers :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// 1. Regression #1: `paths[0]` is a shallow field (`.m`) while `paths[1]` walks `.data.rows[]`.
+	// 1. `paths[0]` is a shallow field (`.m`) while `paths[1]` walks `.data.rows[]`.
 	// `prepare_single_aux_demand` MUST slice from the matched path index, never `paths[0]`.
 	{
 		aux_json := transmute([]u8)string(`{"m":1,"drop":99,"data":{"rows":[{"id":1,"name":"ada","secret":"s"}]}}`)
@@ -604,7 +604,7 @@ prepare_single_aux_demand_non_zero_path_and_conditional_whole_workers :: proc(t:
 		testing.expect_value(t, sink.lines[0], `{"meta":1,"item":"ada"}`)
 	}
 
-	// 2. Regression #3a: `.Conditional_Whole` (`aux_pred` + `aux_eval`) with `workers.init != nil`:
+	// 2. `.Conditional_Whole` (`aux_pred` + `aux_eval`) with `workers.init != nil`:
 	//    tests BOTH shared worker-initialized `aux_pred` (`pred_ctx == nil`) AND explicit `exec.pred_ctx != nil`.
 	{
 		ndjson_src := transmute([]u8)string(
@@ -775,7 +775,7 @@ prepare_single_aux_demand_non_zero_path_and_conditional_whole_workers :: proc(t:
 spine_parallel_collect_with_aux_and_workers :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// Regression #3b: `.Spine_Parallel` `.Collect` with `workers.init != nil` and `spine_collect != nil`.
+	// `.Spine_Parallel` `.Collect` with `workers.init != nil` and `spine_collect != nil`.
 	// 65 elements exercises BOTH a 64-element parallel batch (`workers.init`) AND a 1-element trailing
 	// serial batch (`eval_spine_batch_serial`), AND `spine_collect` receives user's `eval_ctx` (never raw adapter).
 	num_items :: 65

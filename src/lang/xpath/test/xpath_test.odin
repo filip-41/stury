@@ -294,7 +294,7 @@ xpath_html_fold_budget_cancel_and_errors :: proc(t: ^testing.T) {
 }
 
 @(test)
-xpath_regressions_p0_p1 :: proc(t: ^testing.T) {
+xpath_depth_cbor_embed_and_ieee754_edges :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// 1. Iterative tree build handles deep documents without stack overflow, and depth budget returns `.Exceeded` (no silent truncation).

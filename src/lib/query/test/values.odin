@@ -1,6 +1,9 @@
 package query_test
 
+import "base:runtime"
 import "core:math"
+import "core:mem"
+import "core:strings"
 import "core:testing"
 import "stury:lib/query"
 import "stury:testkit/util"
@@ -394,4 +397,306 @@ container_edges_replace_refuse_and_stay_bounded :: proc(t: ^testing.T) {
 	testing.expect_value(t, ds, query.Status.Error)
 	testing.expect_value(t, h.err.kind, query.Error_Kind.Depth)
 	query.clear_error(h)
+}
+
+@(private = "file")
+refusing_allocator :: proc(_: rawptr, _: mem.Allocator_Mode, _: int, _: int, _: rawptr, _: int, _: runtime.Source_Code_Location = #caller_location) -> ([]byte, mem.Allocator_Error) {
+	return nil, .Out_Of_Memory
+}
+
+@(test)
+node_integer_arithmetic_stays_an_integer_until_it_overflows :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	a := read_text(t, h, "300")
+	defer query.release(h, a)
+	b := read_text(t, h, "4000000000")
+	defer query.release(h, b)
+	before := x.track.total_allocation_count
+	for op in ([]proc(h: ^query.Heap, a, b: query.Value) -> (query.Value, query.Status){query.num_add, query.num_sub, query.num_mul}) {
+		v, s := op(h, a, b)
+		testing.expect_value(t, s, query.Status.Ok)
+		testing.expect_value(t, v.kind, query.Kind.Int)
+	}
+	neg, ns := query.num_neg(h, a)
+	testing.expect_value(t, ns, query.Status.Ok)
+	testing.expect_value(t, neg.i, -300)
+	testing.expect_value(t, x.track.total_allocation_count, before)
+
+	huge := read_text(t, h, "9000000000000000000")
+	defer query.release(h, huge)
+	over, os := query.num_mul(h, huge, huge)
+	testing.expect_value(t, os, query.Status.Ok)
+	defer query.release(h, over)
+	testing.expect_value(t, over.kind, query.Kind.Big)
+}
+
+@(test)
+a_long_binary_number_reads_without_the_context_allocator :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	text := strings.concatenate({"1", strings.repeat("0", 599, context.temp_allocator)}, context.temp_allocator)
+	v := read_text(t, h, text, &MOCK_BINARY)
+	defer query.release(h, v)
+	context.allocator = mem.Allocator{procedure = refusing_allocator}
+	testing.expect_value(t, query.as_f64(v), math.inf_f64(1))
+	testing.expect(t, query.is_integer(v))
+}
+
+@(test)
+exact_big_int_compare_hash_and_divide :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	// .Node integers past i64 compare and hash distinctly and match .Big.
+	a_node := read_text(t, h, "100000000000000000000")
+	defer query.release(h, a_node)
+	b_node := read_text(t, h, "100000000000000000001")
+	defer query.release(h, b_node)
+	testing.expect(t, query.compare_numbers(h, a_node, b_node) < 0)
+	testing.expect(t, !query.numbers_equal(h, a_node, b_node))
+
+	a_big, sa := query.num_add(h, a_node, query.int_value(0))
+	testing.expect_value(t, sa, query.Status.Ok)
+	defer query.release(h, a_big)
+	testing.expect(t, query.numbers_equal(h, a_node, a_big))
+	ha, hsa := query.hash(h, a_node)
+	hb, hsb := query.hash(h, a_big)
+	testing.expect_value(t, hsa, query.Status.Ok)
+	testing.expect_value(t, hsb, query.Status.Ok)
+	testing.expect_value(t, ha, hb)
+
+	// Exact integer Big(2^64) == Double(2^64) MUST have identical hashes.
+	two64_node := read_text(t, h, "18446744073709551616")
+	defer query.release(h, two64_node)
+	two64_big, s64 := query.num_add(h, two64_node, query.int_value(0))
+	testing.expect_value(t, s64, query.Status.Ok)
+	defer query.release(h, two64_big)
+	two64_dbl := query.double_value(18446744073709551616.0)
+	testing.expect(t, query.numbers_equal(h, two64_big, two64_dbl))
+	h_big, _ := query.hash(h, two64_big)
+	h_dbl, _ := query.hash(h, two64_dbl)
+	h_nod, _ := query.hash(h, two64_node)
+	testing.expect_value(t, h_big, h_dbl)
+	testing.expect_value(t, h_big, h_nod)
+
+	// +/-Inf vs +/-10^310.
+	huge_zeros := strings.repeat("0", 310, context.temp_allocator)
+	huge_str := strings.concatenate({"1", huge_zeros}, context.temp_allocator)
+	huge_node := read_text(t, h, huge_str)
+	defer query.release(h, huge_node)
+	huge_big, sh := query.num_add(h, huge_node, query.int_value(0))
+	testing.expect_value(t, sh, query.Status.Ok)
+	defer query.release(h, huge_big)
+	pos_inf := query.double_value(math.inf_f64(1))
+	neg_inf := query.double_value(math.inf_f64(-1))
+	testing.expect(t, query.compare_numbers(h, pos_inf, huge_big) > 0)
+	testing.expect(t, query.compare_numbers(h, huge_big, pos_inf) < 0)
+	testing.expect(t, query.compare_numbers(h, neg_inf, huge_big) < 0)
+	testing.expect(t, query.compare_numbers(h, pos_inf, huge_node) > 0)
+
+	// Big division when both operands exceed f64 max (10^400 / 10^399 == 10.0, not NaN).
+	d400_str := strings.concatenate({"1", strings.repeat("0", 400, context.temp_allocator)}, context.temp_allocator)
+	d399_str := strings.concatenate({"1", strings.repeat("0", 399, context.temp_allocator)}, context.temp_allocator)
+	d400_node := read_text(t, h, d400_str)
+	defer query.release(h, d400_node)
+	d399_node := read_text(t, h, d399_str)
+	defer query.release(h, d399_node)
+	q, sq := query.num_div(h, d400_node, d399_node)
+	testing.expect_value(t, sq, query.Status.Ok)
+	defer query.release(h, q)
+	testing.expect(t, !math.is_nan(query.as_f64(q)))
+	testing.expect(t, abs(query.as_f64(q) - 10.0) < 1e-12)
+}
+
+@(test)
+binary_negative_ints_and_bignum_query_and_json :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	root := read_text(t, h, `[-17, -24, -49, 18446744073709551616, 18446744073709551617]`, &MOCK_BINARY)
+	defer query.release(h, root)
+
+	out := make([dynamic]u8, h.allocator)
+	defer delete(out)
+	testing.expect_value(t, query.write_json(h, &out, root), query.Status.Ok)
+	testing.expect_value(t, string(out[:]), "[-17,-24,-49,18446744073709551616,18446744073709551617]")
+
+	for idx in 3 ..= 4 {
+		big_elem, es := query.element(h, root, idx)
+		testing.expect_value(t, es, query.Status.Ok)
+		defer query.release(h, big_elem)
+		testing.expect(t, query.is_integer(big_elem))
+		testing.expect(t, abs(query.as_f64(big_elem) - 18446744073709551616.0) == 0)
+		num, ns := query.number_of(h, big_elem)
+		testing.expect_value(t, ns, query.Status.Ok)
+		defer query.release(h, num)
+		testing.expect_value(t, num.kind, query.Kind.Big)
+	}
+}
+
+@(test)
+hash_of_arrays_nested_past_the_depth_limit_is_a_depth_error :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	h.depth = 20
+	deep := query.int_value(1)
+	for _ in 0 ..< 100 {
+		a, s := query.make_array(h, 1)
+		testing.expect_value(t, s, query.Status.Ok)
+		testing.expect_value(t, query.append_owned(h, &a, deep), query.Status.Ok)
+		deep = a
+	}
+	defer query.release(h, deep)
+	_, hs := query.hash(h, deep)
+	testing.expect_value(t, hs, query.Status.Error)
+	e := query.take_error(h)
+	testing.expect_value(t, e.kind, query.Error_Kind.Depth)
+	query.destroy_error(h, &e)
+}
+
+// A compare or equal reports only a failure of its own call, not a memory error an earlier call left on the heap.
+@(test)
+a_compare_after_an_earlier_memory_failure_succeeds :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	_ = query.fail(h, .Memory, .Sort)
+	r, s := query.compare(h, query.int_value(1), query.int_value(2))
+	testing.expect_value(t, s, query.Status.Ok)
+	testing.expect_value(t, r, -1)
+	same, es := query.equal(h, query.int_value(1), query.int_value(1))
+	testing.expect_value(t, es, query.Status.Ok)
+	testing.expect(t, same)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
+	query.clear_error(h)
+}
+
+@(test)
+compare_and_write_json_budget_and_bounds :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	// Build a 12-level nested array so Small_Stack (N=8) in equal and stack in compare / write_json allocate via heap_allocator(h).
+	make_nested :: proc(t: ^testing.T, h: ^query.Heap, depth: int) -> query.Value {
+		v := query.int_value(1)
+		for _ in 0 ..< depth {
+			a, s := query.make_array(h, 1)
+			testing.expect_value(t, s, query.Status.Ok)
+			testing.expect_value(t, query.append_owned(h, &a, v), query.Status.Ok)
+			v = a
+		}
+		return v
+	}
+	a := make_nested(t, h, 12)
+	defer query.release(h, a)
+	b := make_nested(t, h, 12)
+	defer query.release(h, b)
+
+	// Tight budget forces Small_Stack spill / Compare_Frame stack / Write_Frame stack to fail with .Memory.
+	h.limit = h.used + 16
+	_, cs := query.compare(h, a, b)
+	testing.expect_value(t, cs, query.Status.Error)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
+	query.clear_error(h)
+
+	_, es := query.equal(h, a, b)
+	testing.expect_value(t, es, query.Status.Error)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
+	query.clear_error(h)
+
+	buf := make([dynamic]u8, context.allocator)
+	defer delete(buf)
+	ws := query.write_json(h, &buf, a)
+	testing.expect_value(t, ws, query.Status.Error)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
+	query.clear_error(h)
+	h.limit = 0
+}
+
+@(test)
+equal_on_identical_container_with_nan_is_false :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	nan := query.double_value(math.nan_f64())
+
+	// Flat array containing NaN: x == x must be false, while non-NaN x == x stays true.
+	arr_nan, s1 := query.make_array(h, 2)
+	testing.expect_value(t, s1, query.Status.Ok)
+	testing.expect_value(t, query.append_owned(h, &arr_nan, query.int_value(1)), query.Status.Ok)
+	testing.expect_value(t, query.append_owned(h, &arr_nan, nan), query.Status.Ok)
+	defer query.release(h, arr_nan)
+	eq_arr, es1 := query.equal(h, arr_nan, arr_nan)
+	testing.expect(t, es1 == .Ok && !eq_arr)
+
+	arr_ok, s2 := query.make_array(h, 2)
+	testing.expect_value(t, s2, query.Status.Ok)
+	testing.expect_value(t, query.append_owned(h, &arr_ok, query.int_value(1)), query.Status.Ok)
+	testing.expect_value(t, query.append_owned(h, &arr_ok, query.double_value(2.5)), query.Status.Ok)
+	defer query.release(h, arr_ok)
+	eq_arr_ok, es2 := query.equal(h, arr_ok, arr_ok)
+	testing.expect(t, es2 == .Ok && eq_arr_ok)
+
+	// Flat object containing NaN: x == x must be false.
+	obj_nan, s3 := query.make_object(h, 1)
+	testing.expect_value(t, s3, query.Status.Ok)
+	testing.expect_value(t, query.object_put(h, &obj_nan, query.text_borrowed("a"), nan), query.Status.Ok)
+	defer query.release(h, obj_nan)
+	eq_obj, es3 := query.equal(h, obj_nan, obj_nan)
+	testing.expect(t, es3 == .Ok && !eq_obj)
+
+	// Nested containers holding NaN (array-in-array, array-in-object): x == x must be false.
+	nested_arr, s4 := query.make_array(h, 1)
+	testing.expect_value(t, s4, query.Status.Ok)
+	testing.expect_value(t, query.append_owned(h, &nested_arr, query.retain(arr_nan)), query.Status.Ok)
+	defer query.release(h, nested_arr)
+	eq_nested_arr, es4 := query.equal(h, nested_arr, nested_arr)
+	testing.expect(t, es4 == .Ok && !eq_nested_arr)
+
+	nested_obj, s5 := query.make_object(h, 1)
+	testing.expect_value(t, s5, query.Status.Ok)
+	testing.expect_value(t, query.object_put(h, &nested_obj, query.text_borrowed("k"), query.retain(arr_nan)), query.Status.Ok)
+	defer query.release(h, nested_obj)
+	eq_nested_obj, es5 := query.equal(h, nested_obj, nested_obj)
+	testing.expect(t, es5 == .Ok && !eq_nested_obj)
+
+	// Overlay holding a NaN mutation: x == x must be false.
+	doc, berr := build_text(`{"a":1}`, allocator = h.allocator)
+	testing.expect(t, berr == nil)
+	ov, _, ovs := query.overlay_from_doc(h, doc, doc_owned = true)
+	testing.expect_value(t, ovs, query.Status.Ok)
+	p_arr, ps := query.make_array(h, 1)
+	testing.expect_value(t, ps, query.Status.Ok)
+	defer query.release(h, p_arr)
+	testing.expect_value(t, query.append_owned(h, &p_arr, query.text_borrowed("a")), query.Status.Ok)
+	ov2, ss := query.set_path(h, ov, p_arr, nan)
+	testing.expect_value(t, ss, query.Status.Ok)
+	defer query.release(h, ov2)
+	eq_ov, es6 := query.equal(h, ov2, ov2)
+	testing.expect(t, es6 == .Ok && !eq_ov)
 }

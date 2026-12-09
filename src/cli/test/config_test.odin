@@ -1036,3 +1036,48 @@ config_rules_everywhere_include_negation_and_sql_filters :: proc(t: ^testing.T) 
 		testing.expect(t, strings.contains(r_inf.stdout, `"type": "integer"`), r_inf.stdout)
 	}
 }
+
+@(test)
+config_no_ignore_preserves_exclude :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	repo := make_tmp_dir(t); defer drop_tmp_dir(repo)
+
+	git_dir := make_subdir(t, repo, ".git"); defer delete(git_dir)
+	vendor_dir := make_subdir(t, repo, "vendor"); defer delete(vendor_dir)
+	delete(write_tmp_file(t, git_dir, "config", transmute([]u8)string("[core]\n")))
+	delete(write_tmp_file(t, repo, ".gitignore", transmute([]u8)string("gitignored.json\n")))
+	delete(write_tmp_file(t, repo, "stury.toml", transmute([]u8)string("version = 1\n[files]\nexclude = [\"vendor/**\"]\n")))
+	delete(write_tmp_file(t, repo, "good.json", transmute([]u8)string(`{"ok":true}`)))
+	gi_f := write_tmp_file(t, repo, "gitignored.json", transmute([]u8)string(`{broken_gitignored`)); defer delete(gi_f)
+	delete(write_tmp_file(t, vendor_dir, "vendored.json", transmute([]u8)string(`{broken_vendor`)))
+
+	// Default walk honors both `.gitignore` and `[files].exclude`.
+	{
+		r := invoke_cfg({"check", repo}, repo); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stderr, "")
+	}
+
+	// `--no-ignore` disables `.gitignore` (catches `gitignored.json`) while still honoring `[files].exclude` (skips `vendor/`).
+	{
+		r := invoke_cfg({"check", "--no-ignore", repo}, repo); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 5)
+		testing.expect(t, strings.contains(r.stderr, "gitignored.json"), r.stderr)
+		testing.expect(t, !strings.contains(r.stderr, "vendored.json"), r.stderr)
+	}
+
+	// Fixing `gitignored.json` makes `check --no-ignore` pass cleanly because `vendor/` stays excluded by `stury.toml`.
+	testing.expect_value(t, os.write_entire_file(gi_f, transmute([]u8)string(`{"ok":true}`)), nil)
+	{
+		r := invoke_cfg({"check", "--no-ignore", repo}, repo); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stderr, "")
+	}
+
+	// `--no-ignore --no-config` disables both gitignore and `stury.toml`, so `vendor/vendored.json` is checked.
+	{
+		r := invoke_cfg({"check", "--no-ignore", "--no-config", repo}, repo); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 5)
+		testing.expect(t, strings.contains(r.stderr, "vendored.json"), r.stderr)
+	}
+}

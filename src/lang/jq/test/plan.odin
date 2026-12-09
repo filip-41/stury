@@ -613,7 +613,7 @@ jq_fast_paths_sub_group_by_and_tally_parity :: proc(t: ^testing.T) {
 
 // Regression (B6): `used_globals_of` and `analyze_with_vars` run iteratively without stack overflow on 20,000+ deep filters.
 @(test)
-regression_used_globals_iterative_deep_filter :: proc(t: ^testing.T) {
+plan_used_globals_iterative_deep_filter :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	sb := strings.builder_make()
@@ -740,4 +740,93 @@ read_owned_json :: proc(h: ^query.Heap, text: string) -> (query.Value, bool) {
 	doc.flags += {.Owns_Src}
 	v, s := query.document_value(h, doc, true)
 	return v, s == .Ok
+}
+
+// `~ident` is rejected in object keys and `def` parameters; `jq.embed_provider().compose_plan`
+// only emits Hint 1 `Per_Element_Split` for pure prefix iterations (`.items[]`), never bypassing post-filters.
+@(test)
+embed_tilde_guardrails_and_split_purity :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	for bad in ([?]string{
+		`{~sql: 1}`,
+		`{~sql}`,
+		`def f(~sql): .; f(1)`,
+		`def ~sql: .; 1`,
+		`{~sql: $x} | $x`,
+	}) {
+		p, errs := jq.compile(bad)
+		defer jq.destroy_program(p)
+		testing.expectf(t, len(errs) > 0, "expected compile error for %s", bad)
+	}
+
+	// Verify `compose_plan` emits `.Stream` split for `.items[]`, not for `.items[] | select(.ok)`.
+	reg: query.Embed_Registry
+	reg.providers[.Jq] = jq.embed_provider()
+
+	ep_pure, err_pure := query.compile_embed(&reg, .Jq, {mode = .Stream, src = ".items[]", allocator = context.allocator})
+	defer query.destroy_embed_compile_error(&err_pure)
+	testing.expect_value(t, err_pure.kind, query.Embed_Error_Kind.None)
+	defer query.destroy_embed_program(&ep_pure)
+	plan_pure, ok_pure := ep_pure.provider.compose_plan(ep_pure.provider.ctx, ep_pure.handle, query.whole_demand(false, .Identity), nil, context.allocator)
+	defer query.destroy_plan(&plan_pure)
+	testing.expect(t, ok_pure)
+	testing.expect_value(t, plan_pure.hints.split.kind, query.Split_Kind.Stream)
+	testing.expect(t, plan_pure.hints.split.has_each)
+
+	ep_filt, err_filt := query.compile_embed(&reg, .Jq, {mode = .Stream, src = ".items[] | select(.ok)", allocator = context.allocator})
+	defer query.destroy_embed_compile_error(&err_filt)
+	testing.expect_value(t, err_filt.kind, query.Embed_Error_Kind.None)
+	defer query.destroy_embed_program(&ep_filt)
+	plan_filt, ok_filt := ep_filt.provider.compose_plan(ep_filt.provider.ctx, ep_filt.handle, query.whole_demand(false, .Identity), nil, context.allocator)
+	defer query.destroy_plan(&plan_filt)
+	testing.expect(t, ok_filt)
+	testing.expect_value(t, plan_filt.hints.split.kind, query.Split_Kind.None)
+
+	// Runtime embed depth cap in `start_embed` aborts cleanly with `.Failed` + `.Budget`.
+	p_emb, errs_emb := jq.compile(`~jq(". + 1")`, {embed = &reg})
+	testing.expect_value(t, len(errs_emb), 0)
+	defer jq.destroy_program(p_emb)
+	h: query.Heap
+	query.heap_init(&h, context.allocator)
+	defer query.heap_destroy(&h)
+	r: jq.Run
+	jq.run_init(&r, p_emb, &h, nil, jq.Run_Options{embed_depth = 8, max_embed_depth = 8})
+	defer jq.run_destroy(&r)
+	end := jq.run_value(&r, query.int_value(1), proc(_: rawptr, v: query.Value, hh: ^query.Heap) -> bool {
+		query.release(hh, v)
+		return true
+	}, nil)
+	testing.expect_value(t, end, jq.Run_End.Failed)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Budget)
+
+	// Embedded `halt_error(3)` surfaces `.Failed` while `halt` (`code == 0`) stops cleanly.
+	{
+		ep_err, e1 := query.compile_embed(&reg, .Jq, {mode = .Stream, src = `halt_error(3)`, allocator = context.allocator})
+		defer query.destroy_embed_compile_error(&e1)
+		testing.expect_value(t, e1.kind, query.Embed_Error_Kind.None)
+		defer query.destroy_embed_program(&ep_err)
+		err_s := ""
+		err_owned := false
+		end_err := ep_err.provider.run(ep_err.provider.ctx, {
+			handle        = ep_err.handle,
+			h             = &h,
+			input         = query.NULL,
+			err_msg       = &err_s,
+			err_msg_owned = &err_owned,
+		}, proc(_: rawptr, v: query.Value) -> bool { return true }, nil)
+		if err_owned && len(err_s) > 0 { delete(err_s, query.heap_allocator(&h)) }
+		testing.expect_value(t, end_err, query.Embed_End.Failed)
+
+		ep_ok, e2 := query.compile_embed(&reg, .Jq, {mode = .Stream, src = `halt`, allocator = context.allocator})
+		defer query.destroy_embed_compile_error(&e2)
+		testing.expect_value(t, e2.kind, query.Embed_Error_Kind.None)
+		defer query.destroy_embed_program(&ep_ok)
+		end_ok := ep_ok.provider.run(ep_ok.provider.ctx, {
+			handle = ep_ok.handle,
+			h      = &h,
+			input  = query.NULL,
+		}, proc(_: rawptr, v: query.Value) -> bool { return true }, nil)
+		testing.expect_value(t, end_ok, query.Embed_End.Stopped)
+	}
 }

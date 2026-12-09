@@ -1,6 +1,7 @@
 // The document an HTML5 text builds, entry points via `as`/`reads`, inference, attributes, namespaces, and diff parity with XML.
 package html_tests
 
+import "core:fmt"
 import "core:strings"
 import "core:testing"
 import "stury:formats/html"
@@ -314,4 +315,149 @@ an_html_document_and_xml_compare_equal :: proc(t: ^testing.T) {
 	xdoc, xerr := xml.build(transmute([]u8)text, .Xml, {}, context.temp_allocator)
 	testing.expect_value(t, xerr, nil)
 	testkit.values_agree(t, &doc, html.ROOT, &xdoc, xml.ROOT, {facts = {.Attribute, .Comment}}, "html vs xml")
+}
+
+@(test)
+attribute_keys_and_values_decode_with_html_rules :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// Attribute values use Mode.Value: `&copy=2` must NOT expand `&copy` before `=`.
+	doc, ok := built(t, `<a href="x?a=1&copy=2&amp;b=3" data-n="a` + "\x00" + `b" A` + "\x00" + `B="1" C` + "\xE9" + `="2" café="3">ok</a>`, .Fragment)
+	if !ok {
+		return
+	}
+	a, found := testkit.member_at(&doc, {"a"})
+	testing.expect(t, found)
+	attrs := testkit.attributes_of(&doc, a)
+	testing.expect_value(t, len(attrs), 5)
+	if len(attrs) == 5 {
+		testing.expect_value(t, attrs[0].name, "href")
+		testing.expect_value(t, attrs[0].value, "x?a=1&copy=2&b=3")
+		testing.expect_value(t, attrs[1].name, "data-n")
+		testing.expect_value(t, attrs[1].value, "a\uFFFDb")
+		testing.expect_value(t, attrs[2].name, "a\uFFFDb")
+		testing.expect_value(t, attrs[2].value, "1")
+		testing.expect_value(t, attrs[3].name, "c\uFFFD")
+		testing.expect_value(t, attrs[3].value, "2")
+		testing.expect_value(t, attrs[4].name, "café")
+		testing.expect_value(t, attrs[4].value, "3")
+	}
+
+	// Valid multi-byte UTF-8 tag names match identically via `same_text` and `key_hash`.
+	u_doc, u_ok := built(t, `<CAFé>one</CAFé><café>two</café>`, .Fragment)
+	if u_ok {
+		first, f1 := html.member(reader(&u_doc), html.ROOT, "café", .First)
+		last, f2 := html.member(reader(&u_doc), html.ROOT, "café", .Last)
+		testing.expect_value(t, f1, tape.Presence.Found)
+		testing.expect_value(t, f2, tape.Presence.Found)
+		testing.expect_value(t, testkit.scalar_text(&u_doc, first), "one")
+		testing.expect_value(t, testkit.scalar_text(&u_doc, last), "two")
+	}
+}
+
+@(test)
+sparse_namespace_facts_preserve_html_svg_math_and_xmlns :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	src := `<!DOCTYPE html><html><body><div xmlns="http://example.com"><p>1</p><foo:bar>2</foo:bar><svg VIEWBOX="0 0 1 1"><rect/><foreignObject><span></span></foreignObject></svg><math definitionurl="u"><mi>x</mi></math></div></body></html>`
+	doc, ok := built(t, src, .Html)
+	if !ok {
+		return
+	}
+	testing.expect(t, .Namespace in doc.present)
+
+	ns_count := 0
+	for f in doc.facts {
+		if f.kind == .Namespace {
+			ns_count += 1
+		}
+	}
+	// Sparse: html (root), div (xmlns override), foo:bar (prefixed), svg (transition), span (transition back to html), math (transition).
+	testing.expectf(t, ns_count == 6, "expected 6 sparse .Namespace facts, got %d", ns_count)
+
+	expect_ns :: proc(t: ^testing.T, doc: ^tape.Document, path: []string, want: string, loc := #caller_location) {
+		node, found := testkit.member_at(doc, path)
+		testing.expectf(t, found, "missing %v", path, loc = loc)
+		if found {
+			ns, p := tape.namespace(doc, node)
+			testing.expect_value(t, p, tape.Presence.Found, loc = loc)
+			testing.expect_value(t, ns, want, loc = loc)
+		}
+	}
+
+	HTML_NS :: "http://www.w3.org/1999/xhtml"
+	SVG_NS :: "http://www.w3.org/2000/svg"
+	MATH_NS :: "http://www.w3.org/1998/Math/MathML"
+	expect_ns(t, &doc, {"html"}, HTML_NS)
+	expect_ns(t, &doc, {"html", "body", "div"}, HTML_NS)
+	expect_ns(t, &doc, {"html", "body", "div", "p"}, HTML_NS)
+	expect_ns(t, &doc, {"html", "body", "div", "foo:bar"}, HTML_NS)
+	expect_ns(t, &doc, {"html", "body", "div", "svg"}, SVG_NS)
+	expect_ns(t, &doc, {"html", "body", "div", "svg", "rect"}, SVG_NS)
+	expect_ns(t, &doc, {"html", "body", "div", "svg", "foreignObject"}, SVG_NS)
+	expect_ns(t, &doc, {"html", "body", "div", "svg", "foreignObject", "span"}, HTML_NS)
+	expect_ns(t, &doc, {"html", "body", "div", "math"}, MATH_NS)
+	expect_ns(t, &doc, {"html", "body", "div", "math", "mi"}, MATH_NS)
+}
+
+@(test)
+merge_attrs_reallocation_does_not_use_after_free :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// Minimal repro: `merge_attrs` relocates `<body>`'s attrs past `<a>`'s attr while reallocating `t.attrs`.
+	doc, ok := built(t, `<body a b c d><a a><body e f>`, .Html)
+	if !ok {
+		return
+	}
+	body, found := testkit.member_at(&doc, {"html", "body"})
+	testing.expect(t, found)
+	attrs := testkit.attributes_of(&doc, body)
+	testing.expect_value(t, len(attrs), 6)
+	want := [6]string{"a", "b", "c", "d", "e", "f"}
+	for w, i in want {
+		if i < len(attrs) {
+			testing.expect_value(t, attrs[i].name, w)
+		}
+	}
+
+	// Larger attribute counts forcing multiple dynamic array growths during `merge_attrs` on both `<html>` and `<body>`.
+	sb := strings.builder_make(context.temp_allocator)
+	strings.write_string(&sb, "<html")
+	for i in 0 ..< 24 {
+		fmt.sbprintf(&sb, " h%d=\"%d\"", i, i)
+	}
+	strings.write_string(&sb, "><body")
+	for i in 0 ..< 32 {
+		fmt.sbprintf(&sb, " a%d=\"%d\"", i, i)
+	}
+	strings.write_string(&sb, "><a x=\"1\" y=\"2\"></a><body")
+	for i in 0 ..< 32 {
+		fmt.sbprintf(&sb, " b%d=\"%d\"", i, i)
+	}
+	strings.write_string(&sb, "><html")
+	for i in 0 ..< 24 {
+		fmt.sbprintf(&sb, " g%d=\"%d\"", i, i)
+	}
+	strings.write_string(&sb, ">")
+
+	big, bok := built(t, strings.to_string(sb), .Html)
+	if !bok {
+		return
+	}
+	big_html, hfound := testkit.member_at(&big, {"html"})
+	testing.expect(t, hfound)
+	testing.expect_value(t, len(testkit.attributes_of(&big, big_html)), 48)
+	big_body, bfound := testkit.member_at(&big, {"html", "body"})
+	testing.expect(t, bfound)
+	big_attrs := testkit.attributes_of(&big, big_body)
+	testing.expect_value(t, len(big_attrs), 64)
+	if len(big_attrs) == 64 {
+		testing.expect_value(t, big_attrs[0].name, "a0")
+		testing.expect_value(t, big_attrs[31].name, "a31")
+		testing.expect_value(t, big_attrs[32].name, "b0")
+		testing.expect_value(t, big_attrs[63].name, "b31")
+	}
 }

@@ -602,7 +602,7 @@ test_repeated_key_shared_held_branch_site :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_factored_uneval_edge_regressions :: proc(t: ^testing.T) {
+test_factored_unevaluated_nested_and_closing_edges :: proc(t: ^testing.T) {
 	util.deadline(t)
 
 	// 1. Nested `unevaluatedItems` marks array prefix indices `0 ..< len(fa.prefix)` as evaluated.

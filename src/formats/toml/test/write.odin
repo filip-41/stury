@@ -1,5 +1,6 @@
 package toml_tests
 
+import "base:runtime"
 import "core:fmt"
 import "core:slice"
 import "core:strings"
@@ -723,4 +724,23 @@ token_tape_extended_nonfinite_refused_by_json_accepted_by_toml :: proc(t: ^testi
 	defer delete(tout)
 	testing.expectf(t, terr == nil && string(tout) == "a = nan\nb = inf\nc = -inf\n", "toml.write: err=%v out=%q", terr, tout)
 	testing.expect_value(t, toml.validate(tout), nil)
+}
+
+@(test)
+dotted_inline_write_oom_sweep :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Dotted-key + inline container write OOM sweep: catches `put_inline` `t.dots`/`frame.outer` leak.
+	dotted_src := transmute([]u8)string("a.b.c = { x = [1, 2], y = { z = \"hi\" } }\na.b.d = [3, 4]\n")
+	doc, derr := toml.build(dotted_src)
+	defer toml.destroy(&doc)
+	testing.expect_value(t, derr, nil)
+
+	sww := testkit.sweep_failures(proc(data: rawptr, a: runtime.Allocator) {
+		d := (^tape.Document)(data)
+		out, _, err := toml.write(d, .Toml_1_1, {indent = 2}, a)
+		if err == nil {
+			delete(out, a)
+		}
+	}, &doc)
+	testing.expectf(t, sww.bad == 0 && sww.refused >= 1, "dotted inline write OOM sweep: %v", sww)
 }

@@ -662,3 +662,199 @@ cli_sql_parallel_join_and_budget_parity :: proc(t: ^testing.T) {
 	testing.expect(t, rs1.code != 0)
 	testing.expect_value(t, rs4.code, rs1.code)
 }
+
+@(test)
+cli_sql_strictness_and_duckdb_parity :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	emp_f := write_tmp_file(t, dir, "emp.csv", transmute([]u8)string("id,name,salary\n1,Ada,100\n2,Bob,200\n")); defer delete(emp_f)
+
+	// 1. Unknown column & unknown table fail closed by default; `--permissive` restores JSON absent-key NULL.
+	{
+		r := invoke({"--sql", "SELECT nope FROM _", emp_f}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 5)
+		testing.expect(t, strings.contains(r.stderr, "unknown column: nope"), r.stderr)
+	}
+	{
+		r := invoke({"--sql", "SELECT * FROM ghost", emp_f}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 3)
+		testing.expect(t, strings.contains(r.stderr, "unknown table"), r.stderr)
+	}
+	{
+		r := invoke({"--sql", "SELECT _.* FROM _ JOIN ghost ON _.id = ghost.id", emp_f}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 3)
+		testing.expect(t, strings.contains(r.stderr, "unknown table"), r.stderr)
+	}
+	{
+		r := invoke_str({"-c", `~sql("SELECT id FROM nope")`}, `[{"id":1}]`); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 3)
+		testing.expect(t, strings.contains(r.stderr, "unknown table"), r.stderr)
+	}
+	{
+		r := invoke_str({"--sql", "--permissive", "-c", "SELECT nope FROM _"}, `{"id":1}`); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"nope\":null}\n")
+	}
+
+	// 2. Case-insensitive unquoted identifiers, alias visibility in WHERE, NULLS LAST default, round-on-cast.
+	{
+		r := invoke({"--sql", "-c", "SELECT ID, NAME FROM _ WHERE ID = '1'", emp_f}); defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 0, "CI SELECT failed: code=%d stderr=%s", r.code, r.stderr)
+		testing.expect_value(t, r.stdout, "{\"ID\":\"1\",\"NAME\":\"Ada\"}\n")
+	}
+	{
+		r := invoke({"--sql", "--infer", "-c", "SELECT name, salary * 2 AS doubled FROM _ WHERE doubled > 300", emp_f}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"name\":\"Bob\",\"doubled\":400}\n")
+	}
+	{
+		nd := `{"x":2}` + "\n" + `{"x":null}` + "\n" + `{"x":1}` + "\n"
+		r_asc := invoke_str({"--sql", "-c", "SELECT x FROM _ ORDER BY x ASC"}, nd); defer run_out_destroy(&r_asc)
+		testing.expect_value(t, r_asc.code, 0)
+		testing.expect_value(t, r_asc.stdout, "{\"x\":1}\n{\"x\":2}\n{\"x\":null}\n")
+
+		r_desc := invoke_str({"--sql", "-c", "SELECT x FROM _ ORDER BY x DESC"}, nd); defer run_out_destroy(&r_desc)
+		testing.expect_value(t, r_desc.code, 0)
+		testing.expect_value(t, r_desc.stdout, "{\"x\":2}\n{\"x\":1}\n{\"x\":null}\n")
+	}
+	{
+		r := invoke_str({"--sql", "-c", "SELECT CAST(12.9 AS INTEGER) AS n"}, `{}`); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"n\":13}\n")
+	}
+
+	// 3. Exact integer SUM above 2^53 and 2^63, SELECT * duplicate disambiguation, SELECT 1 single row, LIMIT/OFFSET $param.
+	{
+		big := `{"v":9007199254740992}` + "\n" + `{"v":1}` + "\n"
+		r := invoke_str({"--sql", "-c", "SELECT SUM(v) AS s FROM _"}, big); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"s\":9007199254740993}\n")
+	}
+	{
+		huge := `{"v":9223372036854775807}` + "\n" + `{"v":1}` + "\n"
+		r := invoke_str({"--sql", "-c", "SELECT SUM(v) AS s FROM _"}, huge); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"s\":9223372036854775808}\n")
+	}
+	{
+		r := invoke({"--sql", "-c", "SELECT 1 AS one", emp_f}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"one\":1}\n")
+	}
+	{
+		r := invoke({"--sql", "--arg", "lim", "1", "-c", "SELECT id FROM _ LIMIT $lim", emp_f}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"id\":\"1\"}\n")
+	}
+	{
+		r := invoke_str({"--sql", "-c", "--argjson", "lim", "2", "--argjson", "off", "1", "SELECT id FROM input ORDER BY id LIMIT $lim OFFSET $off"}, `[{"id":1},{"id":2},{"id":3},{"id":4}]`)
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"id\":2}\n{\"id\":3}\n")
+	}
+	{
+		r := invoke_str({"--sql", "-c", "SELECT 1 AS a, 2 AS a"}, `{}`); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"a\":1,\"a_2\":2}\n")
+	}
+
+	// 4. Long (>126B) duplicate aliases, LEFT JOIN NULL row unqualified lookup, NDJSON duplicate aliases,
+	//    mixed quoted/unquoted nested path, TO_TIMESTAMP truncation, `--permissive` without `--sql`, and `--no-file-refs`.
+	{
+		long_k := strings.repeat("k", 130); defer delete(long_k)
+		q := strings.concatenate({"SELECT 1 AS ", long_k, ", 2 AS ", long_k}); defer delete(q)
+		r := invoke_str({"--sql", "-c", q}, `{}`); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect(t, strings.contains(r.stdout, "_2\":2"), r.stdout)
+	}
+	{
+		r_f := write_tmp_file(t, dir, "depts.json", transmute([]u8)string(`[{"id":1,"dept":"eng"}]`)); defer delete(r_f)
+		with_arg := strings.concatenate({"depts=", r_f}); defer delete(with_arg)
+		r := invoke_str({"--sql", "--with", with_arg, "-c", "SELECT id, dept FROM _ LEFT JOIN depts ON _.id = depts.id"}, `[{"id":1},{"id":2}]`)
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"id\":1,\"dept\":\"eng\"}\n{\"id\":2,\"dept\":null}\n")
+	}
+	{
+		r := invoke_str({"--sql", "--from", "ndjson", "-c", "SELECT a AS x, b AS x FROM _"}, "{\"a\":1,\"b\":2}\n")
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"x\":1,\"x_2\":2}\n")
+	}
+	{
+		// Mixed unquoted/quoted nested path (`meta."CITY"`): quoted nested step stays case-sensitive.
+		r := invoke_str({"--sql", "--from", "ndjson", "-c", `SELECT * FROM _ WHERE meta."CITY" = 'nyc'`}, "{\"meta\":{\"city\":\"nyc\"}}\n{\"meta\":{\"CITY\":\"nyc\"}}\n")
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"meta\":{\"CITY\":\"nyc\"}}\n")
+	}
+	{
+		r := invoke_str({"--sql", "--permissive", "--from", "ndjson", "-c", `SELECT * FROM _ WHERE meta."CITY" = 'nyc'`}, "{\"meta\":{\"city\":\"nyc\"}}\n{\"meta\":{\"CITY\":\"nyc\"}}\n")
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"meta\":{\"CITY\":\"nyc\"}}\n")
+	}
+	{
+		r := invoke_str({"--sql", "-c", "SELECT TO_TIMESTAMP(0.9) AS ts"}, `{}`); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"ts\":\"1970-01-01T00:00:00Z\"}\n")
+	}
+	{
+		r := invoke_str({"--permissive", "."}, `{}`); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 2)
+		testing.expect(t, strings.contains(r.stderr, "--permissive requires --sql"), r.stderr)
+	}
+	{
+		// `--no-file-refs` disables SQL quoted file URI loading (direct SQL and jq `~sql(...)`).
+		r1 := invoke({"--sql", "--no-file-refs", "SELECT a FROM 'u.json'"}, transmute([]u8)string(`[]`))
+		defer run_out_destroy(&r1)
+		testing.expect_value(t, r1.code, 2)
+		testing.expect(t, strings.contains(r1.stderr, "--no-file-refs"), r1.stderr)
+
+		r2 := invoke({"--no-file-refs", `~sql("SELECT a FROM 'u.json'")`}, transmute([]u8)string(`[]`))
+		defer run_out_destroy(&r2)
+		testing.expect_value(t, r2.code, 2)
+		testing.expect(t, strings.contains(r2.stderr, "--no-file-refs"), r2.stderr)
+	}
+}
+
+@(test)
+cli_sql_window_recursive_subquery_pivot_describe :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	rows := `[{"dept":"eng","name":"ada","sal":100},{"dept":"eng","name":"grace","sal":120},{"dept":"ops","name":"linus","sal":90}]`
+
+	// Window function OVER()
+	rw := invoke_str({"-c", "--sql", "SELECT name, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY sal DESC) AS rn FROM input ORDER BY name"}, rows); defer run_out_destroy(&rw)
+	testing.expectf(t, rw.code == 0, "SQL OVER() failed: %s", rw.stderr)
+	testing.expect_value(t, rw.stdout, "{\"name\":\"ada\",\"rn\":2}\n{\"name\":\"grace\",\"rn\":1}\n{\"name\":\"linus\",\"rn\":1}\n")
+
+	// WITH RECURSIVE
+	rr := invoke_str({"-c", "-n", "--sql", "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 4) SELECT x FROM cnt"}, ""); defer run_out_destroy(&rr)
+	testing.expectf(t, rr.code == 0, "SQL WITH RECURSIVE failed: %s", rr.stderr)
+	testing.expect_value(t, rr.stdout, "{\"x\":1}\n{\"x\":2}\n{\"x\":3}\n{\"x\":4}\n")
+
+	// Correlated subquery
+	rsub := invoke_str({"-c", "--sql", "SELECT e.name FROM input e WHERE e.sal > (SELECT AVG(e2.sal) FROM input e2 WHERE e2.dept = e.dept)"}, rows); defer run_out_destroy(&rsub)
+	testing.expectf(t, rsub.code == 0, "SQL correlated subquery failed: %s", rsub.stderr)
+	testing.expect_value(t, rsub.stdout, "{\"name\":\"grace\"}\n")
+
+	// PIVOT
+	piv_in := `[{"dept":"eng","q":"Q1","v":10},{"dept":"eng","q":"Q2","v":20},{"dept":"ops","q":"Q1","v":5}]`
+	rpiv := invoke_str({"-c", "--sql", "PIVOT input ON q USING SUM(v) GROUP BY dept"}, piv_in); defer run_out_destroy(&rpiv)
+	testing.expectf(t, rpiv.code == 0, "SQL PIVOT failed: %s", rpiv.stderr)
+	testing.expect(t, strings.contains(rpiv.stdout, `"dept":"eng"`), rpiv.stdout)
+	testing.expect(t, strings.contains(rpiv.stdout, `"Q1":10`), rpiv.stdout)
+	testing.expect(t, strings.contains(rpiv.stdout, `"Q2":20`), rpiv.stdout)
+
+	// DESCRIBE & SUMMARIZE
+	rdesc := invoke_str({"-c", "--sql", "DESCRIBE input"}, rows); defer run_out_destroy(&rdesc)
+	testing.expectf(t, rdesc.code == 0, "SQL DESCRIBE failed: %s", rdesc.stderr)
+	testing.expect(t, strings.contains(rdesc.stdout, `"column_name":"sal"`), rdesc.stdout)
+
+	rsumm := invoke_str({"-c", "--sql", "SUMMARIZE input"}, rows); defer run_out_destroy(&rsumm)
+	testing.expectf(t, rsumm.code == 0, "SQL SUMMARIZE failed: %s", rsumm.stderr)
+	testing.expect(t, strings.contains(rsumm.stdout, `"column_name":"sal"`), rsumm.stdout)
+	testing.expect(t, strings.contains(rsumm.stdout, `"max":120`), rsumm.stdout)
+}

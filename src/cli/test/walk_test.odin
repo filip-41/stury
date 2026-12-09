@@ -4,6 +4,7 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import "core:testing"
+import "core:time"
 import "stury:cli"
 import "stury:engine"
 import "stury:testkit"
@@ -111,6 +112,21 @@ walk_glob_matcher_unit :: proc(t: ^testing.T) {
 	// Empty / degenerate patterns match nothing
 	testing.expect(t, !cli.glob_matches(cli.glob_of("/"), "a", false, false))
 	testing.expect(t, !cli.glob_matches(cli.glob_of("!"), "a", false, false))
+
+	// Adversarial multi-star and multi-globstar patterns must finish in microseconds (O(|p|*|s|)), never O(2^n).
+	t0 := time.tick_now()
+	testing.expect(t, !cli.glob_match("*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", false))
+	testing.expect(t, !cli.glob_match("**/a/**/a/**/a/**/a/**/a/**/a/**/a/**/a/**/b", "a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/c", false))
+	testing.expect(t, !cli.glob_match("**/**/**/**/**/**/**/**/**/x*x*x*x*x*y", "x/x/x/x/x/x/x/x/x/xxxxxxxxxxxxxxxxxxxxxxxx", false))
+	elapsed := time.tick_since(t0)
+	testing.expectf(t, elapsed < 200 * time.Millisecond, "adversarial glob_match took too long: %v", elapsed)
+
+	// Multi-segment + single-segment wildcard combinations.
+	testing.expect(t, cli.glob_match("**/a*b/c*d", "a1b/c2x/a3b/c4d", false))
+	testing.expect(t, cli.glob_match("a/**/b*c/d", "a/b1c/x/b2c/d", false))
+	testing.expect(t, cli.glob_match("**/a*b/c", "a1b2b/c", false))
+	testing.expect(t, !cli.glob_match("*a", "a/a", false))
+	testing.expect(t, !cli.glob_match("a/*", "a/b/c", false))
 }
 
 @(test)

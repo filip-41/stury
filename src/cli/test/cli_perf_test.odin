@@ -179,14 +179,14 @@ cli_perf_fast_json_and_coarse_parallel_parity :: proc(t: ^testing.T) {
 }
 
 @(test)
-cli_review_regressions_b1_b3_b4_b6_b7 :: proc(t: ^testing.T) {
+cli_parallel_localtime_where_depth_and_plan_pinning :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	min_bytes := max(int(engine.RECORDS_PARALLEL_FROM), int(engine.SPINE_PARALLEL_FROM), 140 * 1024)
 	dir := make_tmp_dir(t)
 	defer drop_tmp_dir(dir)
 
-	// 1. B1: concurrent `strflocaltime` across parallel workers (TSan) and pre-1970 `-1 | strflocaltime("%Y")`.
+	// 1. Concurrent `strflocaltime` across parallel workers (TSan) and pre-1970 `-1 | strflocaltime("%Y")`.
 	{
 		r_pre := invoke_str({"-c", `strflocaltime("%Y")`}, "-1\n")
 		defer run_out_destroy(&r_pre)
@@ -215,7 +215,7 @@ cli_review_regressions_b1_b3_b4_b6_b7 :: proc(t: ^testing.T) {
 		testing.expect_value(t, r4.stdout, r1.stdout)
 	}
 
-	// 2. B3: `--where '.logs[] | .a'` real source offsets, `input_line_number` sequential ordering, and `--max-depth 4` on deep spine element.
+	// 2. `--where '.logs[] | .a'` real source offsets, `input_line_number` sequential ordering, and `--max-depth 4` on deep spine element.
 	{
 		sb := strings.builder_make()
 		defer strings.builder_destroy(&sb)
@@ -279,19 +279,27 @@ cli_review_regressions_b1_b3_b4_b6_b7 :: proc(t: ^testing.T) {
 		testing.expect_value(t, rd4.code, 5)
 	}
 
-	// 3. B4: `--dups all -c '.'` deduplicates keys identically to `--dups all -c '. | .'`.
+	// 3. `--dups all` deduplicates consistently across JSON and `--to yaml` query output while `fmt` preserves all keys.
 	{
 		r_dot := invoke_str({"--dups", "all", "-c", `.`}, `{"a":1,"a":2}`)
 		defer run_out_destroy(&r_dot)
 		r_pipe := invoke_str({"--dups", "all", "-c", `. | .`}, `{"a":1,"a":2}`)
 		defer run_out_destroy(&r_pipe)
+		r_yaml := invoke_str({"--dups", "all", "--to", "yaml", `.`}, `{"a":1,"a":2}`)
+		defer run_out_destroy(&r_yaml)
+		r_fmt := invoke_str({"fmt", "--dups", "all", "-c"}, `{"a":1,"a":2}`)
+		defer run_out_destroy(&r_fmt)
 		testing.expect_value(t, r_dot.code, 0)
 		testing.expect_value(t, r_pipe.code, 0)
+		testing.expect_value(t, r_yaml.code, 0)
+		testing.expect_value(t, r_fmt.code, 0)
 		testing.expect_value(t, r_dot.stdout, "{\"a\":2}\n")
 		testing.expect_value(t, r_dot.stdout, r_pipe.stdout)
+		testing.expect_value(t, r_yaml.stdout, "a: 2\n")
+		testing.expect_value(t, r_fmt.stdout, "{\"a\":1,\"a\":2}\n")
 	}
 
-	// 4. B6: 20,000-level deep `.a.a...` filter succeeds cleanly in CLI without stack overflow.
+	// 4. 20,000-level deep `.a.a...` filter succeeds cleanly in CLI without stack overflow.
 	{
 		fb := strings.builder_make()
 		defer strings.builder_destroy(&fb)
@@ -304,7 +312,7 @@ cli_review_regressions_b1_b3_b4_b6_b7 :: proc(t: ^testing.T) {
 		testing.expect_value(t, r_deep.stdout, "null\n")
 	}
 
-	// 5. B7: `--explain`, `--plan-out`, and `--plan-file` match actual route on large single JSON file.
+	// 5. `--explain`, `--plan-out`, and `--plan-file` match actual route on large single JSON file.
 	{
 		wb := strings.builder_make()
 		defer strings.builder_destroy(&wb)
@@ -551,6 +559,190 @@ cli_parallel_csv_parity_and_explain :: proc(t: ^testing.T) {
 	defer run_out_destroy(&rm)
 	testing.expect_value(t, rm.code, 0)
 	testing.expect_value(t, rm.stdout, "id,qty\n1,9500\n3,9800\n")
+
+	// CSV `--infer` parallel conditional parity and CSV -> NDJSON query/fmt parity.
+	{
+		csb := strings.builder_make()
+		defer strings.builder_destroy(&csb)
+		strings.write_string(&csb, "id,score,flag\n")
+		for i in 0 ..< 5000 {
+			fmt.sbprintf(&csb, "%d,%d,%s\n", i, i % 1000, "true" if i % 2 == 0 else "false")
+		}
+		cf := write_tmp_file(t, dir, "scores.csv", transmute([]u8)strings.to_string(csb))
+		defer delete(cf)
+
+		r_1t := invoke({"--infer", "--threads", "1", "-c", "select(.score > 995)", cf})
+		r_par := invoke({"--infer", "--threads", "4", "-c", "select(.score > 995)", cf})
+		defer { run_out_destroy(&r_1t); run_out_destroy(&r_par) }
+		testing.expect_value(t, r_1t.code, 0)
+		testing.expect_value(t, r_par.code, 0)
+		testing.expect_value(t, r_1t.stdout, r_par.stdout)
+
+		r_q := invoke({"--from", "csv", "--to", "ndjson", ".", cf})
+		r_f := invoke({"fmt", "--from", "csv", "--to", "ndjson", cf})
+		defer { run_out_destroy(&r_q); run_out_destroy(&r_f) }
+		testing.expect_value(t, r_q.code, 0)
+		testing.expect_value(t, r_f.code, 0)
+		testing.expect_value(t, r_q.stdout, r_f.stdout)
+	}
+}
+
+@(test)
+cli_parallel_shared_memory_budget_and_spine_error :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// Build a ~2.2 MiB JSON array so `--threads 4` uses parallel paths and exceeds a 400 KiB limit.
+	sb := strings.builder_make(context.allocator); defer strings.builder_destroy(&sb)
+	strings.write_byte(&sb, '[')
+	pad := strings.repeat("x", 180, context.allocator); defer delete(pad)
+	for i in 0 ..< 10000 {
+		if i > 0 { strings.write_byte(&sb, ',') }
+		fmt.sbprintf(&sb, "{{\"id\":%d,\"text\":\"%s\"}}", i, pad)
+	}
+	strings.write_byte(&sb, ']')
+	big := write_tmp_file(t, dir, "big.json", transmute([]u8)strings.to_string(sb)); defer delete(big)
+
+	// Whole-doc parallel build (`--threads 4`) and serial build (`--threads 1`) both fail with `"Exceeds the memory limit"`.
+	for th in ([2]string{"1", "4"}) {
+		r := invoke({"--threads", th, "--max-memory", "400000", ".", big}); defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 5, "threads=%s '.': code=%d stderr=%q", th, r.code, r.stderr)
+		testing.expectf(t, strings.contains(r.stderr, "Exceeds the memory limit"), "threads=%s '.': stderr=%q", th, r.stderr)
+		testing.expectf(t, !strings.contains(r.stderr, ": parse error\n"), "threads=%s '.': bare parse error: %q", th, r.stderr)
+	}
+
+	// Parallel spine collect (`map(.id)`) under `--threads 4` with tight `--max-memory` reports `"Exceeds the memory limit"`.
+	for th in ([2]string{"1", "4"}) {
+		rm := invoke({"--threads", th, "--max-memory", "100000", "map(.id)", big}); defer run_out_destroy(&rm)
+		testing.expectf(t, rm.code == 5, "threads=%s map: code=%d stderr=%q", th, rm.code, rm.stderr)
+		testing.expectf(t, strings.contains(rm.stderr, "Exceeds the memory limit"), "threads=%s map: stderr=%q", th, rm.stderr)
+		testing.expectf(t, !strings.contains(rm.stderr, ": parse error\n"), "threads=%s map: bare parse error: %q", th, rm.stderr)
+	}
+}
+
+@(test)
+dsv_direct_projection_fallback_matches_ndjson :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	td := make_tmp_dir(t)
+	defer drop_tmp_dir(td)
+
+	csv_path := write_tmp_file(t, td, "m.csv", transmute([]u8)string("a,b\n,1\n5,2\n,3\n"))
+	defer delete(csv_path)
+	tsv_path := write_tmp_file(t, td, "m.tsv", transmute([]u8)string("a\tb\n\t1\n5\t2\n\t3\n"))
+	defer delete(tsv_path)
+	nd_path := write_tmp_file(t, td, "m.ndjson", transmute([]u8)string("{\"a\":null,\"b\":1}\n{\"a\":5,\"b\":2}\n{\"a\":null,\"b\":3}\n"))
+	defer delete(nd_path)
+
+	// 1. `-c --infer '.a.x' m.csv` matches NDJSON/jq 1.8.2: emits null, real error at line 3, null, exit 0.
+	{
+		r_nd := invoke({"-c", ".a.x", nd_path})
+		defer run_out_destroy(&r_nd)
+		testing.expect_value(t, r_nd.code, 0)
+		testing.expect_value(t, r_nd.stdout, "null\nnull\n")
+		testing.expect(t, strings.contains(r_nd.stderr, `Cannot index number with string ("x")`), r_nd.stderr)
+
+		r_csv := invoke({"-c", "--infer", ".a.x", csv_path})
+		defer run_out_destroy(&r_csv)
+		testing.expect_value(t, r_csv.code, 0)
+		testing.expect_value(t, r_csv.stdout, "null\nnull\n")
+		testing.expect(t, strings.contains(r_csv.stderr, `Cannot index number with string ("x")`), r_csv.stderr)
+		testing.expect(t, strings.contains(r_csv.stderr, ":3):"), r_csv.stderr)
+		testing.expect(t, !strings.contains(r_csv.stderr, "execution failed"), r_csv.stderr)
+
+		r_tsv := invoke({"-c", "--infer", ".a.x", tsv_path})
+		defer run_out_destroy(&r_tsv)
+		testing.expect_value(t, r_tsv.code, 0)
+		testing.expect_value(t, r_tsv.stdout, "null\nnull\n")
+		testing.expect(t, strings.contains(r_tsv.stderr, `Cannot index number with string ("x")`), r_tsv.stderr)
+		testing.expect(t, strings.contains(r_tsv.stderr, ":3):"), r_tsv.stderr)
+	}
+
+	// 2. Without `--infer`, direct route emits real per-row errors with line numbers (never generic `execution failed`).
+	{
+		r_m := invoke({"-c", ".a.x", csv_path})
+		defer run_out_destroy(&r_m)
+		testing.expect_value(t, r_m.code, 0)
+		testing.expect_value(t, r_m.stdout, "null\nnull\n")
+		testing.expect(t, strings.contains(r_m.stderr, `Cannot index string with string ("x")`), r_m.stderr)
+		testing.expect(t, strings.contains(r_m.stderr, ":3):"), r_m.stderr)
+		testing.expect(t, !strings.contains(r_m.stderr, "execution failed"), r_m.stderr)
+
+		all_str_path := write_tmp_file(t, td, "s.csv", transmute([]u8)string("a,b\nx,1\ny,2\nz,3\n"))
+		defer delete(all_str_path)
+		r := invoke({"-c", ".a.x", all_str_path})
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 5)
+		testing.expect_value(t, r.stdout, "")
+		testing.expect_value(t, strings.count(r.stderr, `Cannot index string with string ("x")`), 3)
+		testing.expect(t, strings.contains(r.stderr, ":2):"), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, ":3):"), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, ":4):"), r.stderr)
+		testing.expect(t, !strings.contains(r.stderr, "execution failed"), r.stderr)
+	}
+
+	// 3. `--sql 'select a.x from input'` matches NDJSON (3 rows, exit 0) on CSV and TSV, with and without `--infer`.
+	{
+		r_nd := invoke({"-c", "--sql", "select a.x from input", nd_path})
+		defer run_out_destroy(&r_nd)
+		testing.expect_value(t, r_nd.code, 0)
+
+		for args in ([?][]string{
+			{"-c", "--infer", "--sql", "select a.x from input", csv_path},
+			{"-c", "--sql", "select a.x from input", csv_path},
+			{"-c", "--infer", "--sql", "select a.x from input", tsv_path},
+			{"-c", "--sql", "select a.x from input", tsv_path},
+		}) {
+			r := invoke(args)
+			defer run_out_destroy(&r)
+			testing.expect_value(t, r.code, r_nd.code)
+			testing.expect_value(t, r.stdout, r_nd.stdout)
+			testing.expect_value(t, r.stderr, "")
+		}
+	}
+
+	// 4. `--jsonpath '$.a.x'` matches NDJSON (empty result, exit 0) on CSV and TSV, with and without `--infer`.
+	{
+		r_nd := invoke({"-c", "--jsonpath", "$.a.x", nd_path})
+		defer run_out_destroy(&r_nd)
+		testing.expect_value(t, r_nd.code, 0)
+
+		for args in ([?][]string{
+			{"-c", "--infer", "--jsonpath", "$.a.x", csv_path},
+			{"-c", "--jsonpath", "$.a.x", csv_path},
+			{"-c", "--infer", "--jsonpath", "$.a.x", tsv_path},
+			{"-c", "--jsonpath", "$.a.x", tsv_path},
+		}) {
+			r := invoke(args)
+			defer run_out_destroy(&r)
+			testing.expect_value(t, r.code, r_nd.code)
+			testing.expect_value(t, r.stdout, r_nd.stdout)
+			testing.expect_value(t, r.stderr, "")
+		}
+	}
+
+	// 5. Large CSV with `--threads 2` and a middle error row reports the exact line and keeps all trailing rows.
+	{
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, "a,b,pad\n")
+		for i in 0 ..< 6000 {
+			if i == 3000 {
+				fmt.sbprintf(&sb, "5,%d,xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n", i)
+			} else {
+				fmt.sbprintf(&sb, ",%d,xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n", i)
+			}
+		}
+		big_path := write_tmp_file(t, td, "big.csv", transmute([]u8)strings.to_string(sb))
+		defer delete(big_path)
+
+		r := invoke({"-c", "--threads", "2", "--infer", ".a.x", big_path})
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, strings.count(r.stdout, "null\n"), 5999)
+		testing.expect(t, strings.contains(r.stderr, `Cannot index number with string ("x")`), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, ":3002):"), r.stderr)
+	}
 }
 
 @(test)

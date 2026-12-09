@@ -89,4 +89,13 @@ cli_xlsx_ods_convert_query_sheet_selection_and_streaming :: proc(t: ^testing.T) 
 	rcfg := invoke({"-c", "--config", cfg_f, "--all-sheets", ".", dat_f}); defer run_out_destroy(&rcfg)
 	testing.expectf(t, rcfg.code == 0, "config rule + --all-sheets failed: %s", rcfg.stderr)
 	testing.expect_value(t, rcfg.stdout, MULTI_SRC + "\n")
+
+	// 9. `--to xlsx` with a nested column reports nested-cell refusal with JSON pointer.
+	{
+		rn := invoke_str({"--to", "xlsx", "."}, `[{"id":1,"tags":[1,2]}]`)
+		defer run_out_destroy(&rn)
+		testing.expect(t, rn.code != 0, "nested xlsx write must fail")
+		testing.expect(t, strings.contains(rn.stderr, "nested array or object cannot be spelled as a table cell"), rn.stderr)
+		testing.expect(t, strings.contains(rn.stderr, "/0/tags"), rn.stderr)
+	}
 }

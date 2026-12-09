@@ -400,3 +400,36 @@ parallel_each_stury_toml_and_rawfile_regression :: proc(t: ^testing.T) {
 	testing.expect_value(t, rr4.stdout, rr1.stdout)
 	testing.expect_value(t, rr4.stderr, rr1.stderr)
 }
+
+@(test)
+parallel_each_yaml_deterministic :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	files := make([dynamic]string, 0, 6)
+	defer {
+		for p in files { delete(p) }
+		delete(files)
+	}
+	for i in 0 ..< 6 {
+		name := fmt.aprintf("f%d.json", i); defer delete(name)
+		body := fmt.aprintf(`{{"id":%d,"k":"v%d"}}`, i, i); defer delete(body)
+		append(&files, write_tmp_file(t, dir, name, transmute([]u8)body))
+	}
+
+	args1 := make([dynamic]string, 0, 14); defer delete(args1)
+	append(&args1, "--threads", "1", "--each", "--no-filename", "--to", "yaml", ".")
+	append(&args1, ..files[:])
+	r1 := invoke(args1[:]); defer run_out_destroy(&r1)
+	testing.expect_value(t, r1.code, 0)
+	testing.expect(t, !strings.has_prefix(r1.stdout, "---\n"), r1.stdout)
+
+	args4 := make([dynamic]string, 0, 14); defer delete(args4)
+	append(&args4, "--threads", "4", "--each", "--no-filename", "--to", "yaml", ".")
+	append(&args4, ..files[:])
+	for _ in 0 ..< 5 {
+		r4 := invoke(args4[:]); defer run_out_destroy(&r4)
+		testing.expect_value(t, r4.code, 0)
+		testing.expect_value(t, r4.stdout, r1.stdout)
+	}
+}

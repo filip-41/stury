@@ -889,3 +889,59 @@ yaml_edit_update_preserves_spelling_style :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(res.bytes), "hi: 0xFE\nlo: 0xff\n")
 	}
 }
+
+@(test)
+flow_mapping_replace_all_keys :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// Replacing all keys in a single-line flow mapping must emit the new keys (never `a: {}`).
+	{
+		src := transmute([]u8)string("a: {b: 1}\n")
+		doc, berr := yaml.build(src)
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+		defer yaml.edit_destroy(&ov)
+		ah, herr := edit.handle_for_base(&ov, base_at(&doc, "a"))
+		testing.expect_value(t, herr, nil)
+		testing.expect_value(t, edit.del_member(&ov, ah, "b"), nil)
+		_, serr1 := edit.set_member(&ov, ah, "c", edit.val_int(1))
+		testing.expect_value(t, serr1, nil)
+		_, serr2 := edit.set_member(&ov, ah, "d", edit.val_int(2))
+		testing.expect_value(t, serr2, nil)
+
+		res, cerr := yaml.commit(&ov)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, string(res.bytes), "a: {c: 1, d: 2}\n")
+	}
+
+	// Multiline flow mapping replacing all keys keeps comments and emits inserted entries on lines.
+	{
+		src := transmute([]u8)string("a: {\n  # keep\n  b: 1\n }\n")
+		doc, berr := yaml.build(src)
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+		defer yaml.edit_destroy(&ov)
+		ah, herr := edit.handle_for_base(&ov, base_at(&doc, "a"))
+		testing.expect_value(t, herr, nil)
+		testing.expect_value(t, edit.del_member(&ov, ah, "b"), nil)
+		_, serr := edit.set_member(&ov, ah, "c", edit.val_int(7))
+		testing.expect_value(t, serr, nil)
+
+		res, cerr := yaml.commit(&ov)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		got := string(res.bytes)
+		testing.expect(t, strings.contains(got, "# keep") && strings.contains(got, "c: 7"), got)
+		rebuilt, rerr := yaml.build(res.bytes)
+		defer yaml.destroy(&rebuilt)
+		expect_nil(t, rerr)
+	}
+}

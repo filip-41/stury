@@ -1032,7 +1032,7 @@ json_partial_wide_struct_window_overwrite_and_oom :: proc(t: ^testing.T) {
 }
 
 @(test)
-json_partial_review_regressions :: proc(t: ^testing.T) {
+json_partial_edge_cases_cleanup_and_errors :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	track: mem.Tracking_Allocator

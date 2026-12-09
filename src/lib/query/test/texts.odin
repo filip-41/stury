@@ -3,6 +3,7 @@ package query_test
 import "core:mem"
 import "core:strings"
 import "core:testing"
+import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:testkit/util"
 
@@ -654,4 +655,155 @@ json_text_matches_a_byte_by_byte_writer_at_every_length :: proc(t: ^testing.T) {
 			}
 		}
 	}
+}
+
+@(test)
+encode_and_fact_errors_honor_heap_memory_limit :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	// Tight memory limit: temporary scratch in decode_base, decode_hex, text_lossy, fail_unknown_fact must fail cleanly.
+	h.limit = 32
+	defer { h.limit = 0 }
+
+	big_b64 := strings.repeat("AAAA", 64, context.temp_allocator)
+	_, _, s1 := query.decode_base(h, big_b64, .Base64)
+	testing.expect_value(t, s1, query.Status.Error)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
+	query.clear_error(h)
+
+	big_hex := strings.repeat("41", 128, context.temp_allocator)
+	_, _, s2 := query.decode_hex(h, big_hex)
+	testing.expect_value(t, s2, query.Status.Error)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
+	query.clear_error(h)
+
+	bad_utf8 := make([]u8, 64, context.temp_allocator)
+	for i in 0 ..< len(bad_utf8) {
+		bad_utf8[i] = 0xFF
+	}
+	_, s3 := query.text_lossy(h, bad_utf8)
+	testing.expect_value(t, s3, query.Status.Error)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
+	query.clear_error(h)
+
+	s4 := query.fail_unknown_fact(h, strings.repeat("x", 64, context.temp_allocator))
+	testing.expect_value(t, s4, query.Status.Error)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
+	query.clear_error(h)
+}
+
+@(test)
+write_node_json_direct_edge_cases :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	src := `[{"a":"plain","b":"line\n\"q\"\\b\u007f","u":"caf\u00e9","n":123.45,"t":true,"f":false,"z":null,"e":{},"l":[]},{"k":1,"k":2,"nested":{"x":[1,{"y":"ok"}]}}]`
+	doc_v := read_text(t, h, src)
+	defer query.release(h, doc_v)
+	deep_v, ds := query.built_deep(h, doc_v)
+	testing.expect_value(t, ds, query.Status.Ok)
+	defer query.release(h, deep_v)
+
+	opts_list := [?]query.Json_Options{
+		{},
+		{ascii = true},
+		{indent = 2},
+		{tab = true, ascii = true},
+	}
+	for opts in opts_list {
+		a_buf, b_buf := make([dynamic]u8), make([dynamic]u8)
+		defer {
+			delete(a_buf)
+			delete(b_buf)
+		}
+		testing.expect_value(t, query.write_json(h, &a_buf, doc_v, opts), query.Status.Ok)
+		testing.expect_value(t, query.write_json(h, &b_buf, deep_v, opts), query.Status.Ok)
+		testing.expect_value(t, string(a_buf[:]), string(b_buf[:]))
+	}
+
+	// Depth limit on flat object's empty container and nested containers matches generic path.
+	h.depth = 2
+	defer { h.depth = 0 }
+	a_deep, b_deep := make([dynamic]u8), make([dynamic]u8)
+	defer {
+		delete(a_deep)
+		delete(b_deep)
+	}
+	testing.expect_value(t, query.write_json(h, &a_deep, doc_v, {too_deep = "<deep>"}), query.Status.Ok)
+	testing.expect_value(t, query.write_json(h, &b_deep, deep_v, {too_deep = "<deep>"}), query.Status.Ok)
+	testing.expect_value(t, string(a_deep[:]), string(b_deep[:]))
+
+	err_buf := make([dynamic]u8)
+	defer delete(err_buf)
+	testing.expect_value(t, query.write_json(h, &err_buf, doc_v), query.Status.Error)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Depth)
+	query.clear_error(h)
+}
+
+@(test)
+token_text_value_right_aligned_decode_no_uaf :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	// Mock format whose `decode` writes right-aligned inside `dst` for both small (slab) and >64KiB (direct heap) buffers.
+	right_room :: proc "contextless" (src: []u8, tok: tape.Token, ext: ^tape.Format_Ext) -> int {
+		_, _ = src, ext
+		return 70000 if tok.n == 2 else 32
+	}
+	right_decode :: proc "contextless" (src: []u8, tok: tape.Token, dst: []u8, ext: ^tape.Format_Ext) -> (string, bool) {
+		_, _ = src, ext
+		val := "65535" if tok.n == 1 else "99999999999999999999"
+		if len(dst) < len(val) {
+			return "", false
+		}
+		start := len(dst) - len(val)
+		copy(dst[start:], val)
+		return string(dst[start:]), true
+	}
+	fmt_right := MOCK
+	fmt_right.name = "mock_right"
+	fmt_right.room = right_room
+	fmt_right.decode = right_decode
+
+	// Object with 2 right-aligned keys: small (32 B slab) and large (70000 B direct heap block).
+	nodes, nerr := make([]tape.Node, 5, h.allocator)
+	testing.expect_value(t, nerr, nil)
+	src, serr := make([]u8, 4, h.allocator)
+	testing.expect_value(t, serr, nil)
+	nodes[0] = {lo = 0, n = 5, kind = .Object, role = .Value, spelling = 2}
+	nodes[1] = {lo = 0, n = 1, kind = .Number, role = .Key, spelling = tape.SPELLING_DECODE}
+	nodes[2] = {lo = 0, n = 1, kind = .True, role = .Value}
+	nodes[3] = {lo = 1, n = 2, kind = .Number, role = .Key, spelling = tape.SPELLING_DECODE}
+	nodes[4] = {lo = 0, n = 1, kind = .False, role = .Value}
+	doc := tape.Document{src = src, nodes = nodes, format = &fmt_right, flags = {.Owns_Src}, allocator = h.allocator}
+
+	root, rs := query.document_value(h, doc, true)
+	testing.expect_value(t, rs, query.Status.Ok)
+	defer query.release(h, root)
+
+	c, cs := query.cursor_open(h, root)
+	testing.expect_value(t, cs, query.Status.Ok)
+	defer query.cursor_close(&c)
+
+	k0, v0, m0, s0 := query.cursor_next(h, &c)
+	testing.expect(t, s0 == .Ok && m0)
+	testing.expect_value(t, query.text_of(k0), "65535")
+	query.release(h, k0)
+	query.release(h, v0)
+
+	k1, v1, m1, s1 := query.cursor_next(h, &c)
+	testing.expect(t, s1 == .Ok && m1)
+	testing.expect_value(t, query.text_of(k1), "99999999999999999999")
+	query.release(h, k1)
+	query.release(h, v1)
 }

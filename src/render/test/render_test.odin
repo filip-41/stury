@@ -470,7 +470,7 @@ token_tape_render_sweep_one :: proc(data: rawptr, a: runtime.Allocator) {
 }
 
 @(test)
-render_audit_regressions :: proc(t: ^testing.T) {
+render_oom_dsv_row_and_non_string_keys :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	for md in ([?]bool{false, true}) {

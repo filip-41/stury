@@ -206,3 +206,52 @@ scratch_respects_memory_budget_and_leaves_caller_budget_alone :: proc(t: ^testin
 	testing.expect(t, caller_m.peer == nil && !caller_m.refused)
 	toml.destroy(&doc2)
 }
+
+@(test)
+nil_allocator_fails_cleanly_without_crash :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := transmute([]u8)string("a = 1\nb.c = { d = [1, 2] }\n[[rows]]\nname = \"x\"\nvalue = 42\n")
+	nil_alloc := mem.nil_allocator()
+	opts := toml.Options{scratch = nil_alloc}
+
+	verr := toml.validate(src, .Toml_1_1, opts, nil_alloc)
+	testing.expect(t, verr != nil)
+
+	doc, berr := toml.build(src, .Toml_1_1, opts, nil_alloc)
+	defer toml.destroy(&doc)
+	testing.expect(t, berr != nil && len(doc.nodes) == 0)
+
+	_, ferr := toml.find(src, {toml.Name("a")}, .Toml_1_1, {}, opts, nil_alloc)
+	testing.expect(t, ferr != nil)
+
+	d, derr := toml.demand_of({{toml.Name("a")}})
+	defer toml.destroy(&d)
+	testing.expect_value(t, derr, nil)
+	sdoc, serr := toml.scan(src, &d, .Toml_1_1, {}, opts, nil_alloc)
+	defer toml.destroy(&sdoc)
+	testing.expect(t, serr != nil)
+
+	Row :: struct {
+		name:  string,
+		value: i64,
+	}
+	Doc :: struct {
+		rows: []Row,
+	}
+	out: Doc
+	uerr := toml.unmarshal(src, &out, .Toml_1_1, {}, opts, nil_alloc)
+	testing.expect(t, uerr != nil)
+
+	r := toml.records_open(src, .Members, .Toml_1_1, opts)
+	defer toml.destroy(&r)
+	recs: [4]tape.Record
+	n := toml.records_validate(&r, recs[:], nil_alloc)
+	testing.expect(t, n == 0 && r.err != nil)
+
+	// Build with real allocator, then write with nil_allocator.
+	good_doc, gerr := toml.build(src)
+	defer toml.destroy(&good_doc)
+	testing.expect_value(t, gerr, nil)
+	wbytes, _, werr := toml.write(&good_doc, .Toml_1_1, {}, nil_alloc)
+	testing.expect(t, werr != nil && len(wbytes) == 0)
+}

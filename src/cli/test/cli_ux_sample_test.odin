@@ -25,6 +25,7 @@ help_subcommand_descriptions_and_typos :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(r.stdout, "--non-finite"), r.stdout)
 	testing.expect(t, strings.contains(r.stdout, "Tolerate NaN and Infinity"), r.stdout)
 	testing.expect(t, strings.contains(r.stdout, "Evaluate filter as stateless SQL"), r.stdout)
+	testing.expect(t, strings.contains(r.stdout, "CSV/TSV cells are strings by default") && strings.contains(r.stdout, "--infer"), r.stdout)
 
 	// `stury help` and `stury help <subcommand>` match `<subcommand> --help`.
 	rh := invoke({"help"}); defer run_out_destroy(&rh)

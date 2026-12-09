@@ -1,4 +1,4 @@
-// Tests over descriptions read from IR text (written from JSON Schemas by `next/tools/check_ir`):
+// Tests over factored check plans built from IR descriptions:
 // 1. `$dynamicRef` members & OpenAPI `components`-style factored objects (`keys_site` + scope safety)
 // 2. `dependentRequired` & Draft 4/7 array `dependencies` in factored objects
 // 3. Factored held arrays (`Factor_Array`: `uniqueItems`, `contains`, `unevaluatedItems`, combinators, per-part counts)
@@ -53,7 +53,7 @@ destroy_cloned_plan :: proc(p: ^check.Plan, allocator := context.allocator) {
 }
 
 @(test)
-wave_b3_dynamic_ref_and_components_test :: proc(t: ^testing.T) {
+test_factored_dynamic_ref_and_components :: proc(t: ^testing.T) {
 	util.deadline(t)
 
 	// 1. Recursive `$dynamicRef` inside sequential `.Expects` chain (`bar` -> `baz` -> `$dynamicRef: extended#meta`).
@@ -209,7 +209,7 @@ wave_b3_dynamic_ref_and_components_test :: proc(t: ^testing.T) {
 }
 
 @(test)
-wave_b3_dependent_required_test :: proc(t: ^testing.T) {
+test_factored_dependent_required :: proc(t: ^testing.T) {
 	util.deadline(t)
 
 	// 1. `dependentRequired` across `allOf` + `anyOf` + `oneOf` + quoted/special keys.
@@ -299,7 +299,7 @@ wave_b3_dependent_required_test :: proc(t: ^testing.T) {
 }
 
 @(test)
-wave_b3_factored_arrays_test :: proc(t: ^testing.T) {
+test_factored_arrays :: proc(t: ^testing.T) {
 	util.deadline(t)
 
 	// 1. `applicator`'s `tags`-style held array: `uniqueItems`, `contains`, `minContains`, `maxContains`, `items`, `unevaluatedItems: false`.
@@ -477,7 +477,7 @@ wave_b3_factored_arrays_test :: proc(t: ^testing.T) {
 }
 
 @(test)
-wave_b3_part_counts_and_const_enum_test :: proc(t: ^testing.T) {
+test_factored_part_counts_and_const_enum :: proc(t: ^testing.T) {
 	util.deadline(t)
 
 	// Per-part `minProperties` / `maxProperties`, container `const` / `enum`, and single-candidate `enum` keyword fidelity.
@@ -562,7 +562,7 @@ wave_b3_part_counts_and_const_enum_test :: proc(t: ^testing.T) {
 }
 
 @(test)
-wave_b3_single_pass_errors_and_repeated_keys_test :: proc(t: ^testing.T) {
+test_factored_single_pass_errors_and_repeated_keys :: proc(t: ^testing.T) {
 	util.deadline(t)
 
 	// 1. Single-pass direct error emission + localized replay on an object with prefix & suffix siblings:
@@ -612,7 +612,7 @@ wave_b3_single_pass_errors_and_repeated_keys_test :: proc(t: ^testing.T) {
 		expect_entries_equal(t, s_fac.entries[:], s_unfac.entries[:], "prefix/suffix offset & continuation", compare_at = true)
 	}
 
-	// 2. `decisions.md` #3: repeated keys inside a shared subschema (`then/if/$ref` & `then/else/$ref`).
+	// 2. Repeated keys inside a shared subschema (`then/if/$ref` & `then/else/$ref`).
 	// Verifies `.First`, `.Last`, `.Refuse`, escaped keys, and factored vs unfactored exact branch path match!
 	{
 		sch2 :: `{"root":0,"uri":"",
@@ -818,10 +818,10 @@ wave_b3_single_pass_errors_and_repeated_keys_test :: proc(t: ^testing.T) {
 }
 
 @(test)
-wave_b3_neon_regressions_test :: proc(t: ^testing.T) {
+test_factored_empty_key_property_names_counts_and_replay_edges :: proc(t: ^testing.T) {
 	util.deadline(t)
 
-	// B1: Empty-string key `""` in Tier 1 `unevaluatedProperties: false`, nested `""` property paths, and `in_seq`.
+	// 1. Empty-string key `""` in Tier 1 `unevaluatedProperties: false`, nested `""` property paths, and `in_seq`.
 	{
 		sch :: `{"root":0,"uri":"",
 "nodes":[{"k":"o","all_of":[1],"unevaluated_properties":3,"resource":0},
@@ -878,7 +878,7 @@ wave_b3_neon_regressions_test :: proc(t: ^testing.T) {
 		testing.expect_value(t, r_emp.err.instance_location, "//nested")
 	}
 
-	// B2: Do NOT merge `propertyNames` onto non-object / constrained value schemas (`can_merge` guard).
+	// 2. Do NOT merge `propertyNames` onto non-object / constrained value schemas (`can_merge` guard).
 	{
 		// `properties.a` is `{type: array}`, then `{type: array, items: integer}`, then `{const: {BAD: 1}}`, each beside
 		// `patternProperties: {"^a$": {propertyNames: {pattern: "^[a-z]+$"}}}`.
@@ -971,7 +971,7 @@ wave_b3_neon_regressions_test :: proc(t: ^testing.T) {
 		testing.expect(t, saw_type && saw_pn)
 	}
 
-	// B3: `finish_choice_leaf_counts` counts unnamed keys (stream + doc, with & without Sink, plus repeated unnamed keys under `.Last`).
+	// 3. `finish_choice_leaf_counts` counts unnamed keys (stream + doc, with & without Sink, plus repeated unnamed keys under `.Last`).
 	{
 		sch_min :: `{"root":0,"uri":"",
 "nodes":[{"k":"o","all_of":[1,3],"resource":0},
@@ -1051,9 +1051,9 @@ wave_b3_neon_regressions_test :: proc(t: ^testing.T) {
 		expect_entries_equal(t, s_fac.entries[:], s_unfac.entries[:], "maxProperties choice_rec", compare_at = true)
 	}
 
-	// B4: Document-backed `on_end_cold` preserves redirected `inst_owner` (`replay_doc_factored`), matching streaming verdict!
+	// 4. Document-backed `on_end_cold` preserves redirected `inst_owner` (`replay_doc_factored`), matching streaming verdict!
 	{
-		// Case 1: Redirected conjoinable `obj_arm` schema from review report (`sink = nil` in both doc and streaming modes).
+		// Case 1: Redirected conjoinable `obj_arm` schema (`sink = nil` in both doc and streaming modes).
 		sch :: `{"root":0,"uri":"",
 "nodes":[{"k":"o","object":2,"resource":0},
 {"k":"i","resource":0},
@@ -1196,7 +1196,7 @@ wave_b3_neon_regressions_test :: proc(t: ^testing.T) {
 		}
 	}
 
-	// H3: Nested replay (`replay_stream_factored`) preserves `budget.nodes` and subtracts `h.sp + h.nest_depth` from `depth`.
+	// 5. Nested replay (`replay_stream_factored`) preserves `budget.nodes` and subtracts `h.sp + h.nest_depth` from `depth`.
 	{
 		sch :: `{"root":0,"uri":"",
 "nodes":[{"k":"o","object":2,"resource":0},
@@ -1742,5 +1742,339 @@ test_wide_anyof_oneof_no_oom :: proc(t: ^testing.T) {
 		testing.expectf(t, !r_mem.valid && r_mem.err.kind == .Exceeded, "%s mem budget: %v", want_kw, r_mem.err.kind)
 		check.result_destroy(&r_mem)
 		check.sink_destroy(&msink)
+	}
+}
+
+// Replaying a factored `Choice_Span` error inside a nested sub-walk (`at_bias > 0`) must not double-add `h.at_bias`.
+@(test)
+test_factored_choice_span_at_bias :: proc(t: ^testing.T) {
+	util.deadline(t)
+	b := mock.db_init()
+	int_n := mock.db_node(&b, mock.make_node({.Integer}))
+	str_n := mock.db_node(&b, mock.make_node({.String}))
+	val_choice := mock.make_node(rules.EVERY_KIND)
+	val_choice.one_of = slice.clone([]rules.Node_Index{int_n, str_n})
+	val_choice_n := mock.db_node(&b, val_choice)
+
+	p1_m := [1]rules.Member{{name = "v", node = val_choice_n, required = true}}
+	p1 := mock.db_node(&b, mock.db_object(&b, {members = p1_m[:], additional = rules.NONE, keys = rules.NONE}, kinds = {.Object}))
+	p2_m := [1]rules.Member{{name = "tag", node = str_n}}
+	p2 := mock.db_node(&b, mock.db_object(&b, {members = p2_m[:], additional = rules.NONE, keys = rules.NONE}, kinds = {.Object}))
+	inner_fac := mock.make_node({.Object})
+	inner_fac.all_of = slice.clone([]rules.Node_Index{p1, p2})
+	inner_fac_n := mock.db_node(&b, inner_fac)
+
+	oa_m := [2]rules.Member{{name = "pad", node = str_n}, {name = "inner", node = inner_fac_n, required = true}}
+	outer_a := mock.db_node(&b, mock.db_object(&b, {members = oa_m[:], additional = rules.NONE, keys = rules.NONE}, kinds = {.Object}))
+	ob_m := [1]rules.Member{{name = "other", node = int_n, required = true}}
+	outer_b := mock.db_node(&b, mock.db_object(&b, {members = ob_m[:], additional = rules.NONE, keys = rules.NONE}, kinds = {.Object}))
+	root := mock.make_node({.Object})
+	root.one_of = slice.clone([]rules.Node_Index{outer_a, outer_b})
+	b.d.root = mock.db_node(&b, root)
+
+	plan := mock.db_compile(t, &b)
+	defer check.plan_destroy(&plan)
+
+	input := `{"pad":"0123456789abcdef","inner":{"v":true,"tag":"ok"}}`
+	opts := check.Options{arm_errors = true}
+
+	sink_stream: check.Sink
+	check.sink_init(&sink_stream)
+	defer check.sink_destroy(&sink_stream)
+	rs := mock.check_text(input, &plan, nil, opts, &sink_stream)
+	defer check.result_destroy(&rs)
+	testing.expect(t, !rs.valid, "expected invalid")
+
+	doc, berr := mock.build_text(input)
+	testing.expect(t, berr == nil, "build failed")
+	defer tape.destroy(&doc)
+	sink_doc: check.Sink
+	check.sink_init(&sink_doc)
+	defer check.sink_destroy(&sink_doc)
+	rd := check.check_document(&doc, &plan, opts, &sink_doc)
+	defer check.result_destroy(&rd)
+	testing.expect(t, !rd.valid, "expected invalid doc")
+
+	expect_entries_equal(t, sink_stream.entries[:], sink_doc.entries[:], "choice_span at_bias", compare_at = true)
+}
+
+// Factored `uniqueItems` / `contains` arrays taking the `for_elem` path must evaluate `fm.table`
+// (scalar `enum`/`const`, through `$ref`, `allOf`, `prefixItems`, etc.) on container elements, and non-`for_elem`
+// factored array containers must still apply `fm.refuse`.
+@(test)
+test_factored_array_unique_items_scalar_enum_const :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	Case :: struct {
+		input:   string,
+		valid:   bool,
+		err_kw:  string,
+		err_cnt: int, // >0 to assert exact sink entry count
+	}
+
+	verify_all_modes :: proc(t: ^testing.T, label: string, plan: ^check.Plan, cases: []Case) {
+		testing.expectf(t, .Factored in plan.records[0].flags, "%s: expected factored root", label)
+		for tc in cases {
+			// 1. Streaming verdict (`sink == nil`)
+			rs := mock.check_text(tc.input, plan)
+			defer check.result_destroy(&rs)
+			testing.expectf(t, rs.valid == tc.valid, "%s stream verdict on %s: got valid=%v, want %v", label, tc.input, rs.valid, tc.valid)
+			if !tc.valid && tc.err_kw != "" {
+				testing.expectf(t, rs.err.keyword == tc.err_kw, "%s stream verdict on %s: got kw=%q, want %q", label, tc.input, rs.err.keyword, tc.err_kw)
+			}
+
+			// 2. Streaming all-errors (`sink != nil`)
+			sink_s: check.Sink
+			check.sink_init(&sink_s)
+			defer check.sink_destroy(&sink_s)
+			rse := mock.check_text(tc.input, plan, nil, {}, &sink_s)
+			defer check.result_destroy(&rse)
+			testing.expectf(t, rse.valid == tc.valid, "%s stream sink on %s: got valid=%v, want %v", label, tc.input, rse.valid, tc.valid)
+			if tc.valid {
+				testing.expect_value(t, len(sink_s.entries), 0)
+			} else {
+				testing.expectf(t, len(sink_s.entries) > 0, "%s stream sink on %s: expected error entries", label, tc.input)
+				if tc.err_cnt > 0 {
+					testing.expectf(t, len(sink_s.entries) == tc.err_cnt, "%s stream sink on %s: got %d entries, want %d", label, tc.input, len(sink_s.entries), tc.err_cnt)
+				}
+			}
+
+			// 3. Built document (both verdict and all-errors sink)
+			doc, berr := mock.build_text(tc.input)
+			testing.expectf(t, berr == nil, "%s build %s failed", label, tc.input)
+			defer tape.destroy(&doc)
+
+			rd := check.check_document(&doc, plan)
+			defer check.result_destroy(&rd)
+			testing.expectf(t, rd.valid == tc.valid, "%s doc verdict on %s: got valid=%v, want %v", label, tc.input, rd.valid, tc.valid)
+			if !tc.valid && tc.err_kw != "" {
+				testing.expectf(t, rd.err.keyword == tc.err_kw, "%s doc verdict on %s: got kw=%q, want %q", label, tc.input, rd.err.keyword, tc.err_kw)
+			}
+
+			sink_d: check.Sink
+			check.sink_init(&sink_d)
+			defer check.sink_destroy(&sink_d)
+			rde := check.check_document(&doc, plan, {}, &sink_d)
+			defer check.result_destroy(&rde)
+			testing.expectf(t, rde.valid == tc.valid, "%s doc sink on %s: got valid=%v, want %v", label, tc.input, rde.valid, tc.valid)
+			expect_entries_equal(t, sink_s.entries[:], sink_d.entries[:], label, compare_at = true)
+		}
+	}
+
+	// 1. Direct `items: {"enum": [1]}` + `uniqueItems: true`.
+	{
+		b := mock.db_init()
+		en := mock.make_node(rules.EVERY_KIND)
+		en.has_enum = true
+		en.enum_of = slice.clone([]rules.Value{i64(1)})
+		item_n := mock.db_node(&b, en)
+		root := mock.make_node({.Array}, {unique = true})
+		root.array = mock.db_arr(&b, {items = item_n})
+		b.d.root = mock.db_node(&b, root)
+		plan := mock.db_compile(t, &b)
+		defer check.plan_destroy(&plan)
+
+		verify_all_modes(t, "enum+uniqueItems", &plan, {
+			{`[{}]`, false, "enum", 1},
+			{`[[]]`, false, "enum", 1},
+			{`["1"]`, false, "enum", 1},
+			{`[1,{}]`, false, "enum", 1},
+			{`[1,[]]`, false, "enum", 1},
+			{`[1,1]`, false, "uniqueItems", 1},
+			{`[1,2]`, false, "enum", 1},
+			{`[{},{}]`, false, "", 3}, // uniqueItems + /0 enum + /1 enum
+			{`[1]`, true, "", 0},
+			{`[]`, true, "", 0},
+		})
+	}
+
+	// 2. Direct `items: {"const": 1}` + `uniqueItems: true`.
+	{
+		b := mock.db_init()
+		cn := mock.make_node(rules.EVERY_KIND)
+		cn.const_of = i64(1)
+		item_n := mock.db_node(&b, cn)
+		root := mock.make_node({.Array}, {unique = true})
+		root.array = mock.db_arr(&b, {items = item_n})
+		b.d.root = mock.db_node(&b, root)
+		plan := mock.db_compile(t, &b)
+		defer check.plan_destroy(&plan)
+
+		verify_all_modes(t, "const+uniqueItems", &plan, {
+			{`[{}]`, false, "const", 1},
+			{`[[]]`, false, "const", 1},
+			{`["1"]`, false, "const", 1},
+			{`[1,{}]`, false, "const", 1},
+			{`[1,1]`, false, "uniqueItems", 1},
+			{`[1]`, true, "", 0},
+		})
+	}
+
+	// 3. Through `$ref` to scalar `enum` + `uniqueItems: true`.
+	{
+		b := mock.db_init()
+		en := mock.make_node(rules.EVERY_KIND)
+		en.has_enum = true
+		en.enum_of = slice.clone([]rules.Value{i64(1), "ok"})
+		def_n := mock.db_node(&b, en)
+		ref_n := mock.make_node(rules.EVERY_KIND)
+		ref_n.ref = def_n
+		item_n := mock.db_node(&b, ref_n)
+		root := mock.make_node({.Array}, {unique = true})
+		root.array = mock.db_arr(&b, {items = item_n})
+		b.d.root = mock.db_node(&b, root)
+		plan := mock.db_compile(t, &b)
+		defer check.plan_destroy(&plan)
+
+		verify_all_modes(t, "ref-enum+uniqueItems", &plan, {
+			{`[{}]`, false, "enum", 1},
+			{`[[]]`, false, "enum", 1},
+			{`["ok",{}]`, false, "enum", 1},
+			{`[1,"ok"]`, true, "", 0},
+			{`["ok","ok"]`, false, "uniqueItems", 1},
+		})
+	}
+
+	// 4. Across `allOf` branches (one branch sets `items: {enum: [1]}`, another sets `uniqueItems: true`).
+	{
+		b := mock.db_init()
+		en := mock.make_node(rules.EVERY_KIND)
+		en.has_enum = true
+		en.enum_of = slice.clone([]rules.Value{i64(1)})
+		item_n := mock.db_node(&b, en)
+		a0 := mock.make_node({.Array})
+		a0.array = mock.db_arr(&b, {items = item_n})
+		a0_n := mock.db_node(&b, a0)
+		a1_n := mock.db_node(&b, mock.make_node({.Array}, {unique = true}))
+		root := mock.make_node({.Array})
+		root.all_of = slice.clone([]rules.Node_Index{a0_n, a1_n})
+		b.d.root = mock.db_node(&b, root)
+		plan := mock.db_compile(t, &b)
+		defer check.plan_destroy(&plan)
+
+		verify_all_modes(t, "allOf-enum+uniqueItems", &plan, {
+			{`[{}]`, false, "enum", 1},
+			{`[[]]`, false, "enum", 1},
+			{`[1,{}]`, false, "enum", 1},
+			{`[1,1]`, false, "uniqueItems", 1},
+			{`[1]`, true, "", 0},
+		})
+	}
+
+	// 5. `prefixItems: [{"enum": [1]}, {"const": "a"}]` + `uniqueItems: true`.
+	{
+		b := mock.db_init()
+		p0 := mock.make_node(rules.EVERY_KIND)
+		p0.has_enum = true
+		p0.enum_of = slice.clone([]rules.Value{i64(1)})
+		p1 := mock.make_node(rules.EVERY_KIND)
+		p1.const_of = "a"
+		p0_n, p1_n := mock.db_node(&b, p0), mock.db_node(&b, p1)
+		root := mock.make_node({.Array}, {unique = true})
+		pref := [2]rules.Node_Index{p0_n, p1_n}
+		root.array = mock.db_arr(&b, {prefix = pref[:], items = rules.NONE})
+		b.d.root = mock.db_node(&b, root)
+		plan := mock.db_compile(t, &b)
+		defer check.plan_destroy(&plan)
+
+		verify_all_modes(t, "prefixItems-enum-const+uniqueItems", &plan, {
+			{`[{}]`, false, "enum", 1},
+			{`[1,{}]`, false, "const", 1},
+			{`[1,[]]`, false, "const", 1},
+			{`[1,"a"]`, true, "", 0},
+			{`[1,"a",{}]`, true, "", 0},
+			{`[1,"a",1]`, false, "uniqueItems", 1},
+		})
+	}
+
+	// 6. `items: {"enum": [1]}` + `contains: {"type": "object"}` (non-unique `for_elem` path).
+	{
+		b := mock.db_init()
+		en := mock.make_node(rules.EVERY_KIND)
+		en.has_enum = true
+		en.enum_of = slice.clone([]rules.Value{i64(1)})
+		item_n := mock.db_node(&b, en)
+		obj_n := mock.db_node(&b, mock.make_node({.Object}))
+		root := mock.make_node({.Array})
+		root.array = mock.db_arr(&b, {items = item_n, contains = obj_n})
+		b.d.root = mock.db_node(&b, root)
+		plan := mock.db_compile(t, &b)
+		defer check.plan_destroy(&plan)
+
+		verify_all_modes(t, "enum+contains", &plan, {
+			{`[{}]`, false, "enum", 1},
+			{`[1,{}]`, false, "enum", 1},
+			{`[1]`, false, "contains", 1},
+		})
+	}
+
+	// 7. `anyOf` combining scalar `enum` items with object items under `uniqueItems: true`.
+	{
+		b := mock.db_init()
+		en := mock.make_node(rules.EVERY_KIND)
+		en.has_enum = true
+		en.enum_of = slice.clone([]rules.Value{i64(1)})
+		item_en := mock.db_node(&b, en)
+		arm0 := mock.make_node({.Array})
+		arm0.array = mock.db_arr(&b, {items = item_en})
+		arm0_n := mock.db_node(&b, arm0)
+
+		m := [1]rules.Member{{name = "a", node = mock.db_node(&b, mock.make_node({.Integer})), required = true}}
+		item_obj := mock.db_node(&b, mock.db_object(&b, {members = m[:], additional = rules.NONE, keys = rules.NONE}, kinds = {.Object}))
+		arm1 := mock.make_node({.Array})
+		arm1.array = mock.db_arr(&b, {items = item_obj})
+		arm1_n := mock.db_node(&b, arm1)
+
+		root := mock.make_node({.Array}, {unique = true})
+		root.any_of = slice.clone([]rules.Node_Index{arm0_n, arm1_n})
+		b.d.root = mock.db_node(&b, root)
+		plan := mock.db_compile(t, &b)
+		defer check.plan_destroy(&plan)
+
+		verify_all_modes(t, "anyOf-enum-obj+uniqueItems", &plan, {
+			{`[{}]`, false, "anyOf", 1},
+			{`[{"a":1}]`, true, "", 0},
+			{`[1]`, true, "", 0},
+			{`[{"a":1},{"a":1}]`, false, "uniqueItems", 1},
+		})
+	}
+
+	// 8. Non-`for_elem` factored array container with `fm.refuse` (`allOf: [{items: false}, {minItems: 1}]`,
+	// and `prefixItems: [true, true, false]` + `uniqueItems: true` after duplicate already tripped `uniqueItems`).
+	{
+		b := mock.db_init()
+		false_n := mock.db_node(&b, mock.make_node({}))
+		a0 := mock.make_node({.Array})
+		a0.array = mock.db_arr(&b, {items = false_n})
+		a0_n := mock.db_node(&b, a0)
+		a1_n := mock.db_node(&b, mock.make_node({.Array}, {min_items = 1}))
+		root := mock.make_node({.Array})
+		root.all_of = slice.clone([]rules.Node_Index{a0_n, a1_n})
+		b.d.root = mock.db_node(&b, root)
+		plan := mock.db_compile(t, &b)
+		defer check.plan_destroy(&plan)
+
+		verify_all_modes(t, "allOf-minItems+items-false", &plan, {
+			{`[{}]`, false, "false", 1},
+			{`[[]]`, false, "false", 1},
+			{`[1]`, false, "false", 1},
+		})
+	}
+	{
+		b := mock.db_init()
+		any_n := mock.db_node(&b, mock.make_node(rules.EVERY_KIND))
+		false_n := mock.db_node(&b, mock.make_node({}))
+		pref := [3]rules.Node_Index{any_n, any_n, false_n}
+		root := mock.make_node({.Array}, {unique = true})
+		root.array = mock.db_arr(&b, {prefix = pref[:], items = rules.NONE})
+		b.d.root = mock.db_node(&b, root)
+		plan := mock.db_compile(t, &b)
+		defer check.plan_destroy(&plan)
+
+		verify_all_modes(t, "prefixItems-false-after-dup", &plan, {
+			{`[1,1,{}]`, false, "", 2}, // uniqueItems + /2 false
+			{`[1,2,{}]`, false, "false", 1},
+			{`[1,2]`, true, "", 0},
+		})
 	}
 }

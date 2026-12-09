@@ -351,9 +351,12 @@ error_snippet_eof_windowing_and_binary_guards :: proc(t: ^testing.T) {
 }
 
 @(test)
-place_and_error_regressions :: proc(t: ^testing.T) {
+place_and_error_edges :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	alloc := runtime.heap_allocator()
+
+	// `place_at(nil, ...)` returns cleanly without nil deref.
+	testing.expect(t, !tape.place_at(nil, nil, 0).ok)
 
 	// `place_at(..., NO_BYTE)` returns `{}` on `.Binary`, `.Held`, empty-src (with origin), and normal docs.
 	bin_fmt := tape.Format{name = "bin", caps = {.Binary}}
@@ -443,10 +446,35 @@ place_and_error_regressions :: proc(t: ^testing.T) {
 	testing.expect(t, tape.error_message(buf[:], runtime.Allocator_Error.Invalid_Pointer, nil) != "Out of memory")
 	testing.expect(t, tape.error_message(buf[:], runtime.Allocator_Error.Mode_Not_Implemented, nil) != "Out of memory")
 	testing.expect_value(t, tape.error_message(buf[:], tape.Fault{at = 42, kind = .Bad_Char}, nil, &bin_fmt), "byte 42: Unexpected character")
+
+	// Fault with NO_BYTE omits line:col prefix.
+	msg := tape.error_message(buf[:], tape.Fault{at = tape.NO_BYTE, kind = .Bad_Char}, transmute([]u8)string("abc"))
+	testing.expect_value(t, msg, "Unexpected character")
+
+	// Multi-byte control_char uses "byte 0x.." instead of "U+00.."; ASCII keeps "U+00..".
+	rules := tape.Rules {
+		format = "yaml",
+		details = {
+			1 = {code = "control_char", message = "Character not allowed"},
+		},
+	}
+	ascii_src := []u8{0x01}
+	testing.expect_value(t, tape.error_message(buf[:], tape.Fault{at = 0, rules = &rules, kind = .Bad_Char, detail = 1}, ascii_src), "1:1: Character not allowed U+0001")
+	mb_src := []u8{0xC2, 0x80}
+	testing.expect_value(t, tape.error_message(buf[:], tape.Fault{at = 0, rules = &rules, kind = .Bad_Char, detail = 1}, mb_src), "1:1: Character not allowed byte 0xC2")
+
+	// Out-of-range enum kinds & Budget_Kind.None do not panic or return empty string.
+	testing.expect_value(t, tape.error_message(buf[:], tape.Exceeded{at = tape.NO_BYTE, kind = .None}, nil), "Exceeds limit")
+	testing.expect_value(t, tape.error_message(buf[:], tape.Exceeded{at = tape.NO_BYTE, kind = tape.Budget_Kind(99)}, nil), "Exceeds limit")
+	testing.expect_value(t, tape.fault_rule(tape.Fault{kind = tape.Fault_Kind(99)}).code, "none")
+
+	// default_expansion overflow safety.
+	testing.expect_value(t, tape.default_expansion(0), u64(8 << 20))
+	testing.expect_value(t, tape.default_expansion(max(u64)), max(u64))
 }
 
 @(test)
-token_fact_and_read_regressions :: proc(t: ^testing.T) {
+token_fact_and_read_edges :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	alloc := runtime.heap_allocator()
 
@@ -470,6 +498,8 @@ token_fact_and_read_regressions :: proc(t: ^testing.T) {
 	testing.expect(t, tape.key_word(3) != tape.key_word((u64(1) << 32) | 3))
 	testing.expect(t, tape.key_word(3) != tape.key_word((u64(0x105) << 32) | 3))
 	testing.expect_value(t, tape.number_spelling(0xFF, 2, 3), tape.number_spelling(0xF, 2, 3))
+	testing.expect_value(t, tape.number_respell(nil, 0, 0), u16(0))
+	testing.expect_value(t, tape.number_respell(transmute([]u8)string("12"), 1, 5), u16(0))
 	testing.expect_value(t, tape.number_respell(transmute([]u8)string("123abc"), 0, 6), u16(0))
 	testing.expect_value(t, tape.number_respell(transmute([]u8)string("123.45e6"), 0, 8), tape.number_spelling(0, 3, 2) | tape.NUMBER_EXP)
 

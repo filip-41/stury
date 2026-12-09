@@ -1,6 +1,8 @@
 package arrow_tests
 
 import "base:intrinsics"
+import "base:runtime"
+import "core:bytes"
 import "core:testing"
 import "stury:formats/arrow"
 import "stury:formats/cbor"
@@ -10,6 +12,7 @@ import "stury:formats/json"
 import "stury:lang/jsonpath"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
+import ops_write "stury:lib/ops/write"
 import "stury:lib/query"
 import "stury:lib/schema/rules"
 import "stury:testkit"
@@ -484,9 +487,18 @@ arrow_cross_format_jq_jsonpath_csv_pipeline :: proc(t: ^testing.T) {
 @(test)
 arrow_rejects_malformed_inputs :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	testing.expect(t, arrow.validate(transmute([]u8)string("not arrow"), .File) != nil)
+	bad := transmute([]u8)string("not arrow")
+	verr := arrow.validate(bad, .File)
+	testing.expect(t, verr != nil)
+	buf: [256]u8
+	testing.expect(t, len(arrow.error_message(buf[:], verr, bad)) > 0)
+
 	testing.expect(t, arrow.validate(transmute([]u8)string("ARROW1\x00\x00ARROW1"), .File) != nil)
-	testing.expect(t, arrow.validate(transmute([]u8)string("\xff\xff\xff\xff\x00\x00\x00\x00"), .Stream) != nil)
+
+	bad_s := transmute([]u8)string("\xff\xff\xff\xff\x00\x00\x00\x00")
+	verr_s := arrow.validate(bad_s, .Stream)
+	testing.expect(t, verr_s != nil)
+	testing.expect(t, len(arrow.error_message(buf[:], verr_s, bad_s)) > 0)
 }
 
 @(test)
@@ -682,4 +694,205 @@ arrow_zstd_and_lz4_compress_large_table :: proc(t: ^testing.T) {
 			testing.expect(t, nok && num.bits == 1499)
 		}
 	}
+}
+
+@(test)
+arrow_nil_allocator_oom_safety :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	nil_a := runtime.nil_allocator()
+
+	src_json := `[{"id": 1, "name": "alice"}, {"id": 2, "name": "bob"}]`
+	jdoc, jerr := json.build(transmute([]u8)src_json)
+	testing.expect_value(t, jerr, nil)
+	defer tape.destroy(&jdoc)
+
+	ipc, _, werr := arrow.write(&jdoc, .File)
+	testing.expect_value(t, werr, nil)
+	defer delete(ipc)
+
+	// Read / metadata / scan / find paths must return Out_Of_Memory cleanly under nil_allocator.
+	testing.expect_value(t, arrow.validate(ipc, .File, {}, nil_a), tape.Error(runtime.Allocator_Error.Out_Of_Memory))
+	_, berr := arrow.build(ipc, .File, {}, nil_a)
+	testing.expect_value(t, berr, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
+
+	path := [?]tape.Step{tape.Index(0), tape.Name("id")}
+	_, ferr := arrow.find(ipc, path[:], .File, {}, {}, nil_a)
+	testing.expect_value(t, ferr, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
+
+	dem, derr := tape.demand_of({{tape.Index(0), tape.Name("id")}})
+	testing.expect_value(t, derr, nil)
+	defer tape.destroy(&dem)
+	_, serr := arrow.scan(ipc, &dem, .File, {}, {}, nil_a)
+	testing.expect_value(t, serr, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
+
+	// Write / marshal / rules paths must return Out_Of_Memory cleanly under nil_allocator.
+	_, _, wwerr := arrow.write(&jdoc, .File, {}, {}, nil_a)
+	testing.expect_value(t, wwerr, arrow.Write_Error(runtime.Allocator_Error.Out_Of_Memory))
+
+	buf: bytes.Buffer
+	bytes.buffer_init_allocator(&buf, 0, 64, context.allocator)
+	defer bytes.buffer_destroy(&buf)
+	_, wterr := arrow.write_to(bytes.buffer_to_stream(&buf), &jdoc, .File, {}, {}, nil_a)
+	testing.expect_value(t, wterr, arrow.Write_Error(runtime.Allocator_Error.Out_Of_Memory))
+
+	Row :: struct { id: i64 `arrow:"id"` }
+	rows := [1]Row{{id = 7}}
+	s := rows[:]
+	_, merr := arrow.marshal(&s, .File, {}, nil, nil_a)
+	testing.expect_value(t, merr, arrow.Write_Error(runtime.Allocator_Error.Out_Of_Memory))
+
+	_, sderr := arrow.schema_description(ipc, .File, true, nil_a)
+	testing.expect_value(t, sderr, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
+
+	sch := arrow.Schema{
+		fields = []arrow.Field{{name = "id", kind = .Int, bit_width = 64, is_signed = true}},
+	}
+	_, trerr := arrow.to_rules_description(&sch, true, nil_a)
+	testing.expect_value(t, trerr, runtime.Allocator_Error.Out_Of_Memory)
+
+	desc, ok_sd := arrow.schema_description(ipc, .File)
+	testing.expect_value(t, ok_sd, nil)
+	defer rules.description_destroy(&desc)
+	_, frerr := arrow.from_rules_description(&desc, nil_a)
+	testing.expect_value(t, frerr, arrow.Schema_Map_Error(runtime.Allocator_Error.Out_Of_Memory))
+}
+
+@(test)
+arrow_flatbuf_corrupt_vtable_slot_rejected :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Craft a minimal Flatbuffer root table whose vtable slot 0 has offset 2 (< 4, overlapping soffset32).
+	fb := [20]u8{}
+	intrinsics.unaligned_store((^u32le)(&fb[0]), u32le(12))
+	intrinsics.unaligned_store((^u16le)(&fb[4]), u16le(8))  // vtable_len
+	intrinsics.unaligned_store((^u16le)(&fb[6]), u16le(8))  // object_len
+	intrinsics.unaligned_store((^u16le)(&fb[8]), u16le(2))  // slot 0 = 2 (< 4: corrupt!)
+	intrinsics.unaligned_store((^u16le)(&fb[10]), u16le(0)) // slot 1 = absent
+	intrinsics.unaligned_store((^i32le)(&fb[12]), i32le(8)) // soffset -> byte 4
+
+	msg := make([dynamic]u8)
+	defer delete(msg)
+	hdr := [8]u8{}
+	intrinsics.unaligned_store((^u32le)(&hdr[0]), u32le(0xFFFFFFFF))
+	intrinsics.unaligned_store((^i32le)(&hdr[4]), i32le(24))
+	append(&msg, ..hdr[:])
+	append(&msg, ..fb[:])
+	pad := [4]u8{}
+	append(&msg, ..pad[:])
+	eos := [8]u8{0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0}
+	append(&msg, ..eos[:])
+
+	verr := arrow.validate(msg[:], .Stream)
+	testing.expect(t, verr != nil)
+	_, berr := arrow.build(msg[:], .Stream)
+	testing.expect(t, berr != nil)
+	testing.expect_value(t, berr, verr)
+}
+
+@(test)
+arrow_write_options_nullable_and_number_edges :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Unsupported write options are rejected with Bad_Option.
+	jdoc, jerr := json.build(transmute([]u8)string(`[{"a": 1}]`))
+	testing.expect_value(t, jerr, nil)
+	defer tape.destroy(&jdoc)
+
+	_, _, e_indent := arrow.write(&jdoc, .File, {indent = 2})
+	_, is_bo_indent := e_indent.(tape.Bad_Option)
+	testing.expect(t, is_bo_indent)
+	_, _, e_ascii := arrow.write(&jdoc, .File, {ascii = true})
+	_, is_bo_ascii := e_ascii.(tape.Bad_Option)
+	testing.expect(t, is_bo_ascii)
+	_, _, e_frame := arrow.write(&jdoc, .Stream, {framing = .Lines})
+	_, is_bo_frame := e_frame.(tape.Bad_Option)
+	testing.expect(t, is_bo_frame)
+
+	Row :: struct { a: i64 `arrow:"a"` }
+	rows := [1]Row{{a = 1}}
+	rs := rows[:]
+	_, m_indent := arrow.marshal(&rs, .File, {indent = 2})
+	_, is_bo_m := m_indent.(tape.Bad_Option)
+	testing.expect(t, is_bo_m)
+
+	// 2. Explicit non-nullable schema refuses missing fields across generic JSON, uniform CSV, and nested Structs.
+	req_fields := [2]arrow.Field{
+		{name = "a", kind = .Int, bit_width = 64, is_signed = true, nullable = false},
+		{name = "b", kind = .Int, bit_width = 64, is_signed = true, nullable = false},
+	}
+	req_schema := arrow.Schema{fields = req_fields[:]}
+	_, _, e_miss_json := arrow.write(&jdoc, .File, {}, {schema = &req_schema})
+	_, is_ref_json := e_miss_json.(ops_write.Refused)
+	testing.expect(t, is_ref_json)
+
+	csv_doc, cerr := dsv.build(transmute([]u8)string("a\n1\n2\n"), .Csv, {format = tape.Dsv_Options{infer = true}})
+	testing.expect_value(t, cerr, nil)
+	defer tape.destroy(&csv_doc)
+	_, _, e_miss_csv := arrow.write(&csv_doc, .File, {}, {schema = &req_schema})
+	_, is_ref_csv := e_miss_csv.(ops_write.Refused)
+	testing.expect(t, is_ref_csv)
+
+	// Missing nested Struct field when nullable = false must also be refused.
+	nested_doc, nerr := json.build(transmute([]u8)string(`[{"s": {"x": 1}}]`))
+	testing.expect_value(t, nerr, nil)
+	defer tape.destroy(&nested_doc)
+	st_children := [2]arrow.Field{
+		{name = "x", kind = .Int, bit_width = 64, is_signed = true, nullable = false},
+		{name = "y", kind = .Int, bit_width = 64, is_signed = true, nullable = false},
+	}
+	st_fields := [1]arrow.Field{{name = "s", kind = .Struct, nullable = false, children = st_children[:]}}
+	st_schema := arrow.Schema{fields = st_fields[:], has_nested = true}
+	_, _, e_miss_struct := arrow.write(&nested_doc, .File, {}, {schema = &st_schema})
+	_, is_ref_struct := e_miss_struct.(ops_write.Refused)
+	testing.expect(t, is_ref_struct)
+
+	// 3. Bit-exact parity for fast-path i64 / f64 edge numbers (CSV uniform tabular + JSON).
+	csv_pure := "id,val\n0,-0.0\n-0,0.0\n-9223372036854775808,-67.54717\n9223372036854775807,0.00000000000001\n123456789012345678,1e300\n-123456789012345678,1e-300\n"
+	pdoc, perr := dsv.build(transmute([]u8)csv_pure, .Csv, {format = tape.Dsv_Options{infer = true}})
+	testing.expect_value(t, perr, nil)
+	defer tape.destroy(&pdoc)
+
+	for spec in ([2]arrow.Spec{.File, .Stream}) {
+		ipc, _, werr := arrow.write(&pdoc, spec, {}, {batch_rows = 2})
+		testing.expect_value(t, werr, nil)
+		defer delete(ipc)
+		testing.expect_value(t, arrow.validate(ipc, spec), nil)
+
+		adoc, berr := arrow.build(ipc, spec)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy(&adoc)
+
+		r := tape.Reader{doc = &adoc}
+		expected_ids := [6]i64{0, 0, min(i64), max(i64), 123456789012345678, -123456789012345678}
+		expected_vals := [6]u64{
+			u64(1) << 63, // -0.0
+			0,            // +0.0
+			transmute(u64)f64(-67.54717),
+			transmute(u64)f64(0.00000000000001),
+			transmute(u64)f64(1e300),
+			transmute(u64)f64(1e-300),
+		}
+		for i in 0 ..< 6 {
+			row, rp := tape.element(r, tape.ROOT, i)
+			testing.expect_value(t, rp, tape.Presence.Found)
+			id_n, idp := tape.member(r, row, "id")
+			val_n, valp := tape.member(r, row, "val")
+			testing.expect_value(t, idp, tape.Presence.Found)
+			testing.expect_value(t, valp, tape.Presence.Found)
+			id_num, ok1 := tape.node_number(&adoc, id_n)
+			val_num, ok2 := tape.node_number(&adoc, val_n)
+			testing.expect(t, ok1 && ok2)
+			testing.expect_value(t, id_num.kind, spell.Number_Kind.Int)
+			testing.expect_value(t, i64(id_num.bits), expected_ids[i])
+			testing.expect_value(t, val_num.kind, spell.Number_Kind.Float)
+			testing.expect_value(t, val_num.bits, expected_vals[i])
+		}
+	}
+
+	// Wide float (1e400) must still be refused cleanly during inference.
+	wdoc, wjerr := json.build(transmute([]u8)string(`[{"x": 1.5}, {"x": 1e400}]`))
+	testing.expect_value(t, wjerr, nil)
+	defer tape.destroy(&wdoc)
+	_, _, w_wide_err := arrow.write(&wdoc, .File)
+	_, is_wide_ref := w_wide_err.(ops_write.Refused)
+	testing.expect(t, is_wide_ref)
 }

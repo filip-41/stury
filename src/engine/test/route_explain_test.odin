@@ -1,5 +1,6 @@
 package engine_tests
 
+import "core:fmt"
 import "core:strings"
 import "core:testing"
 import "stury:formats/cbor"
@@ -630,5 +631,64 @@ route_hint_disable_options_preserve_explain_and_fallback :: proc(t: ^testing.T) 
 		})
 		testing.expect_value(t, d_single.kind, engine.Route_Kind.Whole)
 		testing.expect_value(t, d_single.active_hint, engine.Active_Hint.None)
+	}
+}
+
+@(test)
+spine_parallel_rejects_where_and_serial_and_iterative_explain_embeds :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	pool: host.Pool
+	testing.expect(t, host.pool_init(&pool, 4) == nil)
+	defer host.pool_destroy(&pool)
+	runner := &pool.runner
+
+	// 1. `can_use_spine_parallel` rejects `where_mode = true` and `plan.serial != {}`.
+	{
+		p_wh, pl_wh := plan_for(t, `.logs[] | .a`)
+		defer jq.destroy_program(p_wh)
+		defer jq.destroy_plan(&pl_wh)
+		dw := engine.decide(&pl_wh.contract, json.Spec.Json, .Single, {runner = runner, input_bytes = 1 << 20, where_mode = true})
+		testing.expect(t, dw.kind != .Spine_Parallel)
+		testing.expect_value(t, dw.kind, engine.Route_Kind.Scan)
+
+		p_ln, pl_ln := plan_for(t, `.logs[] | input_line_number`)
+		defer jq.destroy_program(p_ln)
+		defer jq.destroy_plan(&pl_ln)
+		dl := engine.decide(&pl_ln.contract, json.Spec.Json, .Single, {runner = runner, input_bytes = 1 << 20})
+		testing.expect(t, dl.kind != .Spine_Parallel)
+	}
+
+	// 2. `explain_to` formats nested `Embed_Plan_Summary` chains iteratively without native recursion.
+	{
+		DEPTH :: 16
+		nodes: [DEPTH]query.Embed_Plan_Summary
+		names: [DEPTH]string
+		for i := DEPTH - 1; i >= 0; i -= 1 {
+			names[i] = fmt.aprintf("lvl_%d", i)
+			nodes[i] = query.Embed_Plan_Summary{
+				role      = .Transform,
+				lang      = .Jq,
+				target    = names[i],
+				src_brief = names[i],
+				demand    = {mode = .Whole},
+				children  = nodes[i + 1 : i + 2] if i + 1 < DEPTH else nil,
+			}
+		}
+		defer for s in names {
+			delete(s)
+		}
+		p := query.Plan{
+			main   = {mode = .Whole},
+			embeds = nodes[0:1],
+		}
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		dec := engine.decide(&p, json.Spec.Json, .Single, {})
+		engine.explain_to(&sb, &p, &dec)
+		out := strings.to_string(sb)
+		testing.expect(t, strings.contains(out, "embed [transform lvl_0]"))
+		testing.expect(t, strings.contains(out, "  embed [transform lvl_1]"))
+		testing.expect(t, strings.contains(out, "embed [transform lvl_15]"))
 	}
 }

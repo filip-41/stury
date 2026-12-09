@@ -244,3 +244,54 @@ cbor_edit_integer_key_decode_and_materialize_no_uaf :: proc(t: ^testing.T) {
 	n, nok := tape.node_number(&mat, vn)
 	testing.expect(t, nok && n.kind == .Int && i64(n.bits) == 2)
 }
+
+// `cbor.commit` validates UTF-8 on inserted map keys, preserves indefinite byte-string keys, and preserves `-2^64` integer keys.
+@(test)
+edit_key_utf8_indef_bytes_and_neg_2_64 :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Invalid UTF-8 inserted key is refused with `.Unspellable_Value`.
+	{
+		doc, err := cbor.build([]u8{0xA0})
+		defer cbor.destroy(&doc)
+		testing.expect_value(t, err, nil)
+		ov: cbor.Overlay
+		testing.expect_value(t, cbor.edit_init(&ov, &doc), nil)
+		defer cbor.edit_destroy(&ov)
+		bad_bytes := [2]u8{0xFF, 0xFE}
+		bad_key := string(bad_bytes[:])
+		_, serr := edit.set_path(&ov, {tape.Name(bad_key)}, edit.val_int(1))
+		testing.expect_value(t, serr, nil)
+		_, cerr := cbor.commit(&ov, .Cbor)
+		ref, is_ref := cerr.(edit.Refusal)
+		testing.expectf(t, is_ref && ref.kind == .Unspellable_Value, "bad utf8 key: got %v", cerr)
+	}
+
+	// Indefinite byte-string key + `-2^64` integer key survive map edit in `.Preferred`.
+	{
+		// `{ (_ h'01', h'02'): 1, -18446744073709551616: 2 }`
+		src := []u8{
+			0xA2,
+			0x5F, 0x41, 0x01, 0x41, 0x02, 0xFF, 0x01,
+			0x3B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02,
+		}
+		doc, err := cbor.build(src, .Cbor)
+		defer cbor.destroy(&doc)
+		testing.expect_value(t, err, nil)
+		ov: cbor.Overlay
+		testing.expect_value(t, cbor.edit_init(&ov, &doc), nil)
+		defer cbor.edit_destroy(&ov)
+		_, serr := edit.set_path(&ov, {tape.Name("k")}, edit.val_int(3))
+		testing.expect_value(t, serr, nil)
+		res, cerr := cbor.commit(&ov, .Preferred)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cbor.validate(res.bytes, .Preferred), nil)
+		want := []u8{
+			0xA3,
+			0x42, 0x01, 0x02, 0x01,
+			0x3B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02,
+			0x61, 'k', 0x03,
+		}
+		testing.expectf(t, string(res.bytes) == string(want), "edited bstr/-2^64 map: got=% x want=% x", res.bytes, want)
+	}
+}

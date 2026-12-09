@@ -1075,7 +1075,7 @@ json_spine_finds_bulk_array :: proc(t: ^testing.T) {
 
 // Verifies runtime-selected `spec` and `lax` (`len(path) < 8` fast path vs `len(path) >= 8` `frame_init`) in `records_open`.
 @(test)
-perf4_records_dynamic_spec_and_path_lengths :: proc(t: ^testing.T) {
+records_dynamic_spec_and_path_lengths :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 	line_src := "{\"k\":\"v1\"}\n{\"k\":\"v2\"}\n"

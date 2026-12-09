@@ -732,3 +732,39 @@ multiline_flow_head_comments_on_reorder :: proc(t: ^testing.T) {
 	}
 	expect_edit_rules(t, refuse_rules)
 }
+
+// `edit.set_style` on a `<<:` merge mapping requires reflow and cleanly expands + restyles under `reflow = true`.
+@(test)
+edit_set_style_on_merge_mapping :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	src := transmute([]u8)string("base: &b\n  x: 1\n  y: 2\nchild:\n  <<: *b\n  y: 9\n")
+	doc, berr := yaml.build(src, .Yaml_Merge)
+	defer yaml.destroy(&doc)
+	expect_nil(t, berr)
+
+	ov: yaml.Overlay
+	testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+	defer yaml.edit_destroy(&ov)
+	ch, herr := edit.handle_for_base(&ov, base_at(&doc, "child"))
+	testing.expect_value(t, herr, nil)
+	testing.expect_value(t, edit.set_style(&ov, ch, .Flow), nil)
+
+	_, e_no := yaml.commit(&ov, .Yaml_Merge, {reflow = false})
+	ref, is_ref := e_no.(edit.Refusal)
+	testing.expectf(t, is_ref && ref.kind == .Alias_Edit_Requires_Reflow, "set_style merge no reflow: %v", e_no)
+
+	res, e_yes := yaml.commit(&ov, .Yaml_Merge, {reflow = true})
+	defer edit.destroy_commit_result(&res)
+	testing.expect_value(t, e_yes, nil)
+	got := string(res.bytes)
+	testing.expectf(t, !strings.contains(got, "<<:") && strings.contains(got, "{"), "expected expanded flow child: %q", got)
+
+	rebuilt, rerr := yaml.build(res.bytes, .Yaml_Merge)
+	defer yaml.destroy(&rebuilt)
+	expect_nil(t, rerr)
+	want_doc, _ := yaml.build(transmute([]u8)string("base: {x: 1, y: 2}\nchild: {y: 9, x: 1}\n"))
+	defer yaml.destroy(&want_doc)
+	testing.expect(t, testkit.values_agree(t, &rebuilt, yaml.ROOT, &want_doc, yaml.ROOT, {}, "merge set_style flow"))
+}

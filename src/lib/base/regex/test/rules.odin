@@ -387,9 +387,9 @@ test_numbers_at_the_edges :: proc(t: ^testing.T) {
 	}
 }
 
-// Parser, look-behind, escape, property, and backref parity/overflow regression cases.
+// Parser, look-behind, escape, property, and backref edge cases.
 @(test)
-test_review_regression_cases :: proc(t: ^testing.T) {
+test_parser_lookbehind_escape_and_backref_edges :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	// Look-behind overflow & empty \Q\E.
 	testing.expect(t, compile_message(`(?<=((((a{65536}){65536}){65536}){65536}))`, {}) != "")
@@ -660,9 +660,9 @@ test_callouts_graphemes_absent_and_search_flags :: proc(t: ^testing.T) {
 	testing.expect_value(t, search(`a*`, "ba", false, {not_empty = true}).lo, 1)
 }
 
-// Regression tests for bugs fixed during the package review (DoS, invalid UTF-8, UAR/OOM, jq/ECMA parity).
+// Edge cases for expression conditionals, invalid UTF-8, look-behind, callouts, sampling, and Spill_Arena.
 @(test)
-test_v2_review_bug_regressions :: proc(t: ^testing.T) {
+test_conditional_utf8_callout_sample_and_spill_edges :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	arena: virtual.Arena
 	alloc := growing(&arena)

@@ -1122,7 +1122,7 @@ serve_xlsx_ods_convert_and_check :: proc(t: ^testing.T) {
 }
 
 @(test)
-serve_review_regressions_stream_ndjson_mode_and_budget :: proc(t: ^testing.T) {
+serve_stream_ndjson_mode_and_budget :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 	sock_path, owned_tmp := make_test_sock_path(t, dir)
@@ -1315,6 +1315,78 @@ serve_request_timeout_cancels_and_recovers :: proc(t: ^testing.T) {
 			}
 
 			cli.serve_request_stop()
+		},
+	)
+	testing.expect_value(t, code, 0)
+}
+
+@(test)
+serve_rejects_duplicate_request_fields :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+	sock_path, owned_tmp := make_test_sock_path(t, dir)
+	defer {
+		if owned_tmp { _ = os.remove(sock_path) }
+		delete(sock_path)
+	}
+
+	code := run_serve_live(
+		t,
+		{"serve", "--socket", sock_path},
+		sock_path,
+		dir,
+		proc(ctx: ^Serve_Driver_Ctx) {
+			defer cli.serve_request_stop()
+
+			fd := unix_connect(ctx.sock_path)
+			if fd < 0 { serve_fail(ctx, "failed to connect to serve socket"); return }
+			defer posix.close(fd)
+			rbuf := make([dynamic]u8, ctx.alloc)
+			defer delete(rbuf)
+
+			Case :: struct {
+				label: string,
+				req:   string,
+				want:  string,
+			}
+			cases := [?]Case{
+				{"dup id", `{"id":1,"id":2,"op":"ping"}`, `"duplicate field \"id\""`},
+				{"dup op", `{"id":2,"op":"ping","op":"stats"}`, `"duplicate field \"op\""`},
+				{"dup query filter", `{"id":3,"op":"query","lang":"jq","filter":".a","filter":".b","data":{"a":1,"b":2}}`, `"duplicate field \"filter\""`},
+				{"dup check data", `{"id":4,"op":"check","data":{},"data":{"a":1}}`, `"duplicate field \"data\""`},
+				{"dup convert to", `{"id":5,"op":"convert","to":"yaml","to":"toml","data":{"a":1}}`, `"duplicate field \"to\""`},
+				{"dup compile source", `{"id":6,"op":"compile","kind":"jq","source":".a","source":".b"}`, `"duplicate field \"source\""`},
+				{"dup budget field", `{"id":7,"op":"query","lang":"jq","filter":".","data":{},"budget":{"max_steps":10,"max_steps":20}}`, `"duplicate budget field \"max_steps\""`},
+				{"dup compile jq opts.vars", `{"id":8,"op":"compile","kind":"jq","source":"$x","opts":{"vars":["x"],"vars":["y"]}}`, `"duplicate option \"vars\""`},
+				{"dup compile schema opts.draft", `{"id":9,"op":"compile","kind":"schema","source":{},"opts":{"draft":"7","draft":"2020-12"}}`, `"duplicate compile option \"draft\""`},
+				{"dup query vars", `{"id":10,"op":"query","lang":"jq","filter":"$x","data":{},"vars":{"x":1,"x":2}}`, `"duplicate variable name in \"vars\""`},
+			}
+			for c in cases {
+				resp, ok := sock_rpc(fd, &rbuf, c.req, ctx.alloc)
+				defer delete(resp, ctx.alloc)
+				if !ok || !strings.contains(resp, `"code":"INVALID_REQUEST"`) || !strings.contains(resp, c.want) {
+					serve_fail(ctx, fmt.aprintf("%s: expected INVALID_REQUEST containing %s, got: %s", c.label, c.want, resp, allocator = ctx.alloc))
+					return
+				}
+			}
+
+			// Inline `data` duplicate keys must still be preserved so per-request `dups` policy works.
+			{
+				resp, ok := sock_rpc(fd, &rbuf, `{"id":11,"op":"check","dups":"refuse","data":{"a":1,"a":2}}`, ctx.alloc)
+				defer delete(resp, ctx.alloc)
+				if !ok || !strings.contains(resp, `"code":"PARSE_ERROR"`) {
+					serve_fail(ctx, fmt.aprintf("inline data dups refuse: expected PARSE_ERROR, got: %s", resp, allocator = ctx.alloc))
+					return
+				}
+			}
+			{
+				resp, ok := sock_rpc(fd, &rbuf, `{"id":12,"op":"query","lang":"jq","filter":".a","dups":"first","data":{"a":1,"a":2}}`, ctx.alloc)
+				defer delete(resp, ctx.alloc)
+				if !ok || !strings.contains(resp, `"results":[1]`) {
+					serve_fail(ctx, fmt.aprintf("inline data dups first: expected results:[1], got: %s", resp, allocator = ctx.alloc))
+					return
+				}
+			}
 		},
 	)
 	testing.expect_value(t, code, 0)

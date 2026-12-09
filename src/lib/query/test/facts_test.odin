@@ -591,3 +591,34 @@ validate_path_facts_refuses_unknown_names_and_a_fact_before_the_end :: proc(t: ^
 	testing.expect_value(t, query.text_of(h.err.a), "unknown fact .@nope, the facts are " + query.FACT_LIST)
 	query.clear_error(h)
 }
+
+@(test)
+fact_write_comment_propagates_oom_as_memory_error :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	doc, err := build_text(`{"a": 1}`, allocator = h.allocator)
+	testing.expect(t, err == nil)
+	root, _, st := query.overlay_from_doc(h, doc, doc_owned = true)
+	testing.expect_value(t, st, query.Status.Ok)
+	defer query.release(h, root)
+
+	// Comment array with an escaped string that must allocate when decoded by `valid_comment_value`.
+	long_escaped := strings.concatenate({`["`, strings.repeat(`\n`, 64, context.temp_allocator), `"]`}, context.temp_allocator)
+	comments := read_text(t, h, long_escaped)
+	defer query.release(h, comments)
+
+	a, as := query.member(h, root, "a")
+	testing.expect_value(t, as, query.Status.Ok)
+
+	// Cap heap memory right at current usage so decoding inside `valid_comment_value` hits `.Memory`.
+	h.limit = h.used + 8
+	defer { h.limit = 0 }
+	_, ws := query.fact_write(h, a, .Comment, "", false, query.retain(comments))
+	testing.expect_value(t, ws, query.Status.Error)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
+	query.clear_error(h)
+}

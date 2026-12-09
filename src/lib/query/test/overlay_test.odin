@@ -843,3 +843,35 @@ overlay_grouped_container_preserves_facts :: proc(t: ^testing.T) {
 	defer query.release(h, got_c)
 	testing.expect_value(t, as_json(h, got_c), `"b"`)
 }
+
+@(test)
+overlay_preserves_unsigned_tag_number_when_adding_other_fact :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	// `#42` parses as `spell.Number{kind = .Uint, bits = 42}`. Adding a comment on `"a"` copies base facts into the overlay;
+	// `copy_base_node_facts` must preserve the `.Tag_Number` fact instead of dropping `.Uint` tag numbers.
+	doc, err := build_text(`{"a": #42 1}`, &MOCK_BINARY, allocator = h.allocator)
+	testing.expect(t, err == nil)
+	root, _, st := query.overlay_from_doc(h, doc, doc_owned = true)
+	testing.expect_value(t, st, query.Status.Ok)
+	defer query.release(h, root)
+
+	a, as := query.member(h, root, "a")
+	testing.expect_value(t, as, query.Status.Ok)
+	note, ns := query.text_value(h, "hello")
+	testing.expect_value(t, ns, query.Status.Ok)
+	updated, ws := query.fact_write(h, a, .Comment, "", false, note)
+	testing.expect_value(t, ws, query.Status.Ok)
+	defer query.release(h, updated)
+
+	tag, ts := query.fact_read(h, updated, .Tag)
+	testing.expect_value(t, ts, query.Status.Ok)
+	defer query.release(h, tag)
+	n, ok := query.as_i64(tag)
+	testing.expect(t, ok)
+	testing.expect_value(t, n, i64(42))
+}

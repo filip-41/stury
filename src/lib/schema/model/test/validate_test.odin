@@ -350,3 +350,87 @@ validate_scratch_follows_depth_not_data :: proc(t: ^testing.T) {
 	defer model.error_destroy(err)
 	testing.expect_value(t, err, nil)
 }
+
+@(test)
+validate_fast_leaf_bounds_edge_cases :: proc(t: ^testing.T) {
+	util.deadline(t)
+	Nums :: struct {
+		si:   i64 `model:">=0,<100"`,
+		su:   u64 `model:">0,<=10000000000000000000"`,
+		big:  i64 `model:">=36028797018963968"`, // 2^55 > F64_EXACT_INT_MAX
+		flt:  f64 `model:">0,<=1.5"`,
+		f32v: f32 `model:">=0,<10"`,
+		mul:  f64 `model:"multiple_of=0.5"`,
+	}
+	reg: model.Registry
+	defer model.destroy(&reg)
+	m, cerr := model.compile(&reg, Nums)
+	defer model.destroy(&m)
+	testing.expect_value(t, cerr, nil)
+
+	ok_v := Nums{si = 0, su = 10_000_000_000_000_000_000, big = 1 << 55, flt = 1.5, f32v = 0, mul = 2.5}
+	testing.expect_value(t, model.validate(&m, &ok_v), nil)
+
+	// Exclusive minimum 0 rejects 0.0 and -0.0.
+	{
+		v := ok_v
+		v.flt = math.copy_sign_f64(0.0, -1.0)
+		err := model.validate(&m, &v)
+		defer model.error_destroy(err)
+		expect_kind(t, err, .Below_Minimum)
+	}
+	// Non-finite f64 / f32 rejected.
+	for bad in ([3]f64{math.nan_f64(), math.inf_f64(1), math.inf_f64(-1)}) {
+		v := ok_v
+		v.flt = bad
+		err := model.validate(&m, &v)
+		defer model.error_destroy(err)
+		expect_kind(t, err, .Non_Finite)
+	}
+	{
+		v := ok_v
+		v.f32v = math.inf_f32(1)
+		err := model.validate(&m, &v)
+		defer model.error_destroy(err)
+		expect_kind(t, err, .Non_Finite)
+	}
+	// Exclusive max on int and float.
+	{
+		v := ok_v
+		v.si = 100
+		err := model.validate(&m, &v)
+		defer model.error_destroy(err)
+		expect_kind(t, err, .Above_Maximum)
+	}
+	{
+		v := ok_v
+		v.f32v = 10.0
+		err := model.validate(&m, &v)
+		defer model.error_destroy(err)
+		expect_kind(t, err, .Above_Maximum)
+	}
+	// Large i64 outside f64 exact range must not lose precision (2^55 - 1 < 2^55).
+	{
+		v := ok_v
+		v.big = (1 << 55) - 1
+		err := model.validate(&m, &v)
+		defer model.error_destroy(err)
+		expect_kind(t, err, .Below_Minimum)
+	}
+	// Large u64 > max(i64) exceeding bound fails.
+	{
+		v := ok_v
+		v.su = 10_000_000_000_000_000_001
+		err := model.validate(&m, &v)
+		defer model.error_destroy(err)
+		expect_kind(t, err, .Above_Maximum)
+	}
+	// multiple_of still enforced.
+	{
+		v := ok_v
+		v.mul = 2.25
+		err := model.validate(&m, &v)
+		defer model.error_destroy(err)
+		expect_kind(t, err, .Not_Multiple)
+	}
+}

@@ -636,7 +636,7 @@ dialect_bad_format_options_refused :: proc(t: ^testing.T) {
 }
 
 @(test)
-dialect_audit_regressions :: proc(t: ^testing.T) {
+dialect_edit_and_unspellable_edges :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 

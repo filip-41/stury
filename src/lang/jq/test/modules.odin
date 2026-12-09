@@ -157,3 +157,36 @@ callers_name_variables_programs_and_modules_see :: proc(t: ^testing.T) {
 	testing.expect_value(t, eval(t, `import "v" as m; m::v, env.A`, mods, {"x"}, globals), "111 100")
 	testing.expect_value(t, eval(t, `$y`, mods, {"x"}, globals), "jq: error: $y is not defined at <top-level>, line 1, column 1:")
 }
+
+@(test)
+module_data_sequence_and_locate_error_ownership :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	arena: virtual.Arena
+	testing.expect(t, suite_arena(&arena) == nil)
+	defer virtual.arena_destroy(&arena)
+	context.allocator = virtual.arena_allocator(&arena)
+
+	// import "data" as $d with multi-value JSON sequence.
+	files := Memory_Files {
+		"/m/seq.json" = "1\n2 {\"a\":3}\n",
+	}
+	mods := jq.Modules {
+		loader = {data = &files, read = read_memory, parse_json = parse_json_hook},
+		search = {"/m"},
+	}
+	testing.expect_value(t, eval(t, `import "seq" as $s; $s`, mods), `[1,2,{"a":3}]`)
+
+	// `jq.locate` always returns a caller-owned allocation, even for non-`.Located` module errors.
+	empty_files: Memory_Files
+	empty_mods := jq.Modules{
+		loader = {data = &empty_files, read = read_memory, parse_json = parse_json_hook},
+		search = {"/m"},
+	}
+	prog, errs := jq.compile(`import "nope" as n; 1`, {modules = empty_mods})
+	testing.expect(t, len(errs) > 0)
+	testing.expect(t, errs[0].kind != .Located)
+	msg := jq.locate(errs[0], runtime.heap_allocator())
+	testing.expect(t, strings.contains(msg, "module not found: nope"))
+	jq.destroy_program(prog)
+	delete(msg, runtime.heap_allocator())
+}

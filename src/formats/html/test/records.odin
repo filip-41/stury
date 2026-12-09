@@ -225,3 +225,32 @@ members_path_duplicate_policies :: proc(t: ^testing.T) {
 	f, is_fault := r.err.(tape.Fault)
 	testing.expectf(t, is_fault && f.kind == .Duplicate_Key, "expected Duplicate_Key under .Last, got %v", r.err)
 }
+
+@(test)
+records_members_preserve_attribute_marks :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	src := transmute([]u8)string(`<wrap><svg VIEWBOX="0 0 1 1" data-x="a&amp;b"><rect/></svg></wrap>`)
+	path := [1]html.Step{html.Name("wrap")}
+	r := html.records_open(src, .Members, .Fragment, {}, path[:])
+	defer html.destroy(&r)
+
+	demand, derr := html.demand_of({{}}, facts = true, allocator = context.temp_allocator)
+	testing.expect_value(t, derr, nil)
+	recs: [4]html.Record
+	docs: [4]html.Document
+	n := html.records_scan(&r, &demand, recs[:], docs[:], {}, context.temp_allocator)
+	testing.expect_value(t, n, 1)
+	if n == 1 {
+		testing.expect_value(t, recs[0].err, nil)
+		attrs := testkit.attributes_of(&docs[0], html.ROOT)
+		testing.expect_value(t, len(attrs), 2)
+		if len(attrs) == 2 {
+			testing.expect_value(t, attrs[0].name, "viewBox")
+			testing.expect_value(t, attrs[0].value, "0 0 1 1")
+			testing.expect_value(t, attrs[1].name, "data-x")
+			testing.expect_value(t, attrs[1].value, "a&b")
+		}
+	}
+}

@@ -639,7 +639,7 @@ sql_parallel_algebraic_group_by_and_wave_limit_parity :: proc(t: ^testing.T) {
 }
 
 @(test)
-sql_parallel_wave_fallback_offset_and_taint_regressions :: proc(t: ^testing.T) {
+sql_parallel_wave_fallback_offset_and_taint :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	pool: host.Pool
@@ -966,5 +966,109 @@ sql_parallel_wave_fallback_offset_and_taint_regressions :: proc(t: ^testing.T) {
 		for i in 0 ..< min(len(ser_out.lines), len(par_out.lines)) {
 			testing.expect_value(t, par_out.lines[i], ser_out.lines[i])
 		}
+	}
+}
+
+@(test)
+parallel_spine_collect_and_sql_pred_tsan :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	pool: host.Pool
+	testing.expect(t, host.pool_init(&pool, 4) == nil)
+	defer host.pool_destroy(&pool)
+	runner := &pool.runner
+
+	// 1. Parallel spine-collect (`[.[] | .v + 1]`) exercises single-alloc `session_eval_spine_collect`.
+	{
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		pad_each := (int(engine.SPINE_PARALLEL_FROM) + 39) / 40
+		pad := make([]u8, pad_each)
+		defer delete(pad)
+		for &b in pad { b = 'p' }
+		strings.write_byte(&sb, '[')
+		for i in 0 ..< 40 {
+			if i > 0 { strings.write_byte(&sb, ',') }
+			fmt.sbprintf(&sb, "{{\"v\":%d,\"pad\":\"%s\"}}", i, string(pad))
+		}
+		strings.write_byte(&sb, ']')
+		arr_src := transmute([]u8)strings.to_string(sb)
+
+		jp, jerrs := stury.jq_compile(`[.[] | .v + 1]`)
+		testing.expect_value(t, len(jerrs), 0)
+		defer stury.jq_destroy(jp)
+
+		col: Collect_Lines
+		defer collect_lines_destroy(&col)
+		res := stury.jq_run(jp, arr_src, json.Spec.Json, collect_jq_emit, &col, {
+			read = {runner = runner},
+		})
+		defer stury.jq_run_result_destroy(&res)
+		testing.expect_value(t, res.err, stury.Query_Error.None)
+		testing.expect_value(t, len(col.lines), 1)
+		if len(col.lines) == 1 {
+			testing.expect(t, strings.has_prefix(col.lines[0], "[1,2,3,4,5,"))
+			testing.expect(t, strings.has_suffix(col.lines[0], ",39,40]"))
+		}
+
+		// Tight node budget during spine-collect propagates `.Exceeded` (via `s.merge.read_err`), not `.Read_Error`.
+		col2: Collect_Lines
+		defer collect_lines_destroy(&col2)
+		res_exc := stury.jq_run(jp, arr_src, json.Spec.Json, collect_jq_emit, &col2, {
+			read   = {runner = runner},
+			budget = {nodes = 5},
+		})
+		defer stury.jq_run_result_destroy(&res_exc)
+		testing.expect_value(t, res_exc.err, stury.Query_Error.Exceeded)
+	}
+
+	// 2. Parallel SQL `WHERE` complex predicate (`session_eval_sql_pred`) + pooled worker reuse under TSan.
+	{
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		pad := strings.repeat("z", 128)
+		defer delete(pad)
+		n_rows := (int(engine.RECORDS_PARALLEL_FROM) / 140) + 32
+		for i in 0 ..< n_rows {
+			fmt.sbprintf(&sb, "{{\"id\":%d,\"a\":%d,\"b\":%d,\"p\":\"%s\"}}\n", i, i % 10, (i + 3) % 10, pad)
+		}
+		ndjson := transmute([]u8)strings.to_string(sb)
+
+		// `a + b = 11` triggers `.Conditional_Whole` `pred_eval` (`session_eval_sql_pred`) across parallel workers.
+		sp, serr := stury.sql_compile(`SELECT id FROM _ WHERE a + b = 11`)
+		testing.expect(t, serr.kind == .None)
+		defer stury.sql_destroy(sp)
+
+		col: Collect_Lines
+		defer collect_lines_destroy(&col)
+		sres := stury.sql_eval(sp, ndjson, json.Spec.Json, collect_jq_emit, &col, {
+			read    = {runner = runner},
+			framing = .Lines,
+		})
+		defer stury.sql_eval_result_destroy(&sres)
+		testing.expect_value(t, sres.err, stury.Query_Error.None)
+
+		want := 0
+		for i in 0 ..< n_rows {
+			if (i % 10) + ((i + 3) % 10) == 11 {
+				want += 1
+			}
+		}
+		testing.expect_value(t, len(col.lines), want)
+
+		// 3. Parallel jq `select(.a + .b == 11)` uses chunk-scoped `pred_eval_worker` across parallel workers.
+		jp, jerrs := stury.jq_compile(`select(.a + .b == 11)`)
+		testing.expect_value(t, len(jerrs), 0)
+		defer stury.jq_destroy(jp)
+
+		jcol: Collect_Lines
+		defer collect_lines_destroy(&jcol)
+		jres := stury.jq_run(jp, ndjson, json.Spec.Json, collect_jq_emit, &jcol, {
+			read    = {runner = runner},
+			framing = .Lines,
+		})
+		defer stury.jq_run_result_destroy(&jres)
+		testing.expect_value(t, jres.err, stury.Query_Error.None)
+		testing.expect_value(t, len(jcol.lines), want)
 	}
 }

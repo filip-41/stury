@@ -17,7 +17,6 @@ import "stury:testkit"
 // Minimal Pure-Odin Parquet Fixture Builders (ZSTD, Snappy, V2, Delta, Nested)
 // ============================================================================
 
-@(private = "file")
 tw_uvarint :: proc(buf: ^[dynamic]u8, v: u64) {
 	u := v
 	for {
@@ -32,17 +31,14 @@ tw_uvarint :: proc(buf: ^[dynamic]u8, v: u64) {
 	}
 }
 
-@(private = "file")
 tw_zz32 :: proc(buf: ^[dynamic]u8, v: i32) {
 	tw_uvarint(buf, u64(u32(v << 1) ~ u32(v >> 31)))
 }
 
-@(private = "file")
 tw_zz64 :: proc(buf: ^[dynamic]u8, v: i64) {
 	tw_uvarint(buf, u64(v << 1) ~ u64(v >> 63))
 }
 
-@(private = "file")
 tw_fh :: proc(buf: ^[dynamic]u8, last: ^i16, fid: i16, ft: u8) {
 	d := fid - last^
 	if d > 0 && d <= 15 {
@@ -54,7 +50,6 @@ tw_fh :: proc(buf: ^[dynamic]u8, last: ^i16, fid: i16, ft: u8) {
 	last^ = fid
 }
 
-@(private = "file")
 tw_list :: proc(buf: ^[dynamic]u8, et: u8, n: int) {
 	if n < 15 {
 		append(buf, (u8(n) << 4) | (et & 0x0F))
@@ -64,25 +59,21 @@ tw_list :: proc(buf: ^[dynamic]u8, et: u8, n: int) {
 	}
 }
 
-@(private = "file")
 tw_str :: proc(buf: ^[dynamic]u8, s: string) {
 	tw_uvarint(buf, u64(len(s)))
 	append(buf, ..transmute([]u8)s)
 }
 
-@(private = "file")
 tw_i32 :: proc(buf: ^[dynamic]u8, last: ^i16, fid: i16, v: i32) {
 	tw_fh(buf, last, fid, 5)
 	tw_zz32(buf, v)
 }
 
-@(private = "file")
 tw_i64 :: proc(buf: ^[dynamic]u8, last: ^i16, fid: i16, v: i64) {
 	tw_fh(buf, last, fid, 6)
 	tw_zz64(buf, v)
 }
 
-@(private = "file")
 tw_fstr :: proc(buf: ^[dynamic]u8, last: ^i16, fid: i16, s: string) {
 	tw_fh(buf, last, fid, 8)
 	tw_str(buf, s)

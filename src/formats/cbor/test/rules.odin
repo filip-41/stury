@@ -399,3 +399,30 @@ a_repeat_before_a_fault_comes_first :: proc(t: ^testing.T) {
 		testing.expectf(t, testkit.code_of(err) == c.other, "%s: %s", c.text, testkit.code_of(err))
 	}
 }
+
+// Tags 2..5 must reject non-preferred inner byte-string, array, and nested bignum tag heads under strict specs.
+@(test)
+preferred_refuses_non_shortest_inner_tag_heads :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	cases := [?]Case{
+		// Tag 2 with 9-byte bignum using 2-byte length `58 09` instead of `49`.
+		{"c2 58 09 01 00 00 00 00 00 00 00 00", "not_preferred"},
+		// Tag 3 with 9-byte bignum using 2-byte length `58 09` instead of `49`.
+		{"c3 58 09 01 00 00 00 00 00 00 00 00", "not_preferred"},
+		// Tag 4 decimal fraction using 2-byte array header `98 02` instead of `82`.
+		{"c4 98 02 00 01", "not_preferred"},
+		// Tag 5 bigfloat using 2-byte array header `98 02` instead of `82`.
+		{"c5 98 02 00 01", "not_preferred"},
+		// Tag 4 decimal fraction with non-preferred 2-byte nested tag 2 header `d8 02` instead of `c2`.
+		{"c4 82 00 d8 02 49 01 00 00 00 00 00 00 00 00", "not_preferred"},
+		// Tag 5 bigfloat with non-preferred 2-byte nested tag 3 header `d8 03` instead of `c3`.
+		{"c5 82 00 d8 03 49 01 00 00 00 00 00 00 00 00", "not_preferred"},
+	}
+	for c in cases {
+		// Well-formed under `.Cbor`, refused under strict specs.
+		expect_read(t, c.hex, .Cbor)
+		for spec in ([?]cbor.Spec{.Preferred, .Deterministic, .Length_First}) {
+			expect_refused(t, c, spec)
+		}
+	}
+}

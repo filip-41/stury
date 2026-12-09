@@ -211,7 +211,7 @@ xinclude_cycles_limits_transcode_and_element_scheme :: proc(t: ^testing.T) {
 }
 
 @(test)
-xinclude_regressions_p0_p1 :: proc(t: ^testing.T) {
+xinclude_ns_stack_xpointer_budgets_and_text_edges :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	fs := Mock_Fs{

@@ -4,6 +4,7 @@ package json_tests
 
 import "base:runtime"
 import "core:io"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import "stury:formats/json"
@@ -329,4 +330,29 @@ json_dump_stack_spill_non_struct_roots_capture_custom_and_temp_alloc :: proc(t: 
 	testkit.model_expect_cycle_depth(t, proc(m: ^model.Model(testkit.Model_Cycle), v: ^testkit.Model_Cycle) -> ([]u8, model.Error) {
 		return json.dump(m, v)
 	})
+}
+
+@(test)
+model_dump_nil_allocator_and_oom_scratch :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	Item :: struct {
+		name:  string,
+		count: i64,
+		extra: map[string]i32 `stury:",unknown"`,
+	}
+	m, cerr := model.compile(nil, Item)
+	defer model.destroy(&m)
+	testing.expect_value(t, cerr, nil)
+
+	extra := make(map[string]i32)
+	defer delete(extra)
+	extra["k1"] = 1
+	extra["k2"] = 2
+	v := Item{name = "hello", count = 42, extra = extra}
+
+	// `mem.nil_allocator()` must return clean OOM and clear `oom_scratch` on return.
+	text, err := json.dump(&m, &v, {}, {}, nil, mem.nil_allocator())
+	testing.expect(t, text == nil)
+	testing.expect(t, err == runtime.Allocator_Error.Out_Of_Memory)
 }

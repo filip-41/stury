@@ -871,3 +871,266 @@ namespace_html_decoded_invalid_and_element_key_edges :: proc(t: ^testing.T) {
 		testing.expect(t, ok1 && ok2 && k1 == 1 && k2 == 1 && np == .Missing)
 	}
 }
+
+@(test)
+node_text_decode_and_small_key_clash_edges :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// node_text_read rejects negative room without slice panic.
+	neg_fmt := tape.Format {
+		room = proc "contextless" (_: []u8, _: tape.Node, _: ^tape.Format_Ext) -> int { return -1 },
+	}
+	neg_tok := tape.Node{lo = 0, n = 1, kind = .String, role = .Value, spelling = tape.SPELLING_DECODE}
+	_, neg_ok := tape.node_text_read(&neg_fmt, []u8{'x'}, neg_tok, context.allocator)
+	testing.expect(t, !neg_ok)
+
+	// node_text / text_room handle synthetic documents with `format == nil` without nil-deref.
+	nil_src := []u8{'4', '2'}
+	nil_nodes := [2]tape.Node{
+		{lo = 0, n = 2, kind = .Number, role = .Value},
+		{lo = 0, n = 2, kind = .Number, role = .Key},
+	}
+	nil_doc := tape.Document{src = nil_src, nodes = nil_nodes[:]}
+	s_nil, ok_nil := tape.node_text(&nil_doc, tape.Node_Index(0), nil)
+	testing.expect(t, ok_nil && s_nil == "42")
+	testing.expect_value(t, tape.text_room(&nil_doc, nil_nodes[0]), 0)
+	_, ok_nkey := tape.node_text(&nil_doc, tape.Node_Index(1), nil)
+	testing.expect(t, !ok_nkey)
+	testing.expect_value(t, tape.text_room(&nil_doc, nil_nodes[1]), -1)
+	nil_esc := tape.Node{lo = 0, n = 2, kind = .String, role = .Value, spelling = tape.SPELLING_DECODE}
+	_, ok_esc := tape.node_text(&nil_doc, nil_esc, nil)
+	testing.expect(t, !ok_esc)
+	testing.expect_value(t, tape.text_room(&nil_doc, nil_esc), -1)
+
+	// decode_text / decode_text_into under mem.nil_allocator().
+	dec_fmt := tape.Format {
+		room = proc "contextless" (_: []u8, _: tape.Node, _: ^tape.Format_Ext) -> int { return 32 },
+		decode = proc "contextless" (_: []u8, _: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (string, bool) {
+			if len(buf) < 32 {
+				return "", false
+			}
+			buf[0] = 'x'
+			return string(buf[:1]), true
+		},
+	}
+	dec_tok := tape.Node{lo = 0, n = 1, kind = .String, role = .Value, spelling = tape.SPELLING_DECODE}
+	dec_nodes := [1]tape.Node{dec_tok}
+	dec_doc := tape.Document{src = []u8{'x'}, nodes = dec_nodes[:], format = &dec_fmt}
+	_, owned, dstatus := tape.decode_text(&dec_doc, dec_tok, nil, mem.nil_allocator())
+	testing.expect_value(t, dstatus, tape.Text_Decode_Status.Out_Of_Memory)
+	testing.expect(t, owned == nil)
+
+	nil_scratch: [dynamic]u8
+	nil_scratch.allocator = mem.nil_allocator()
+	_, istatus := tape.decode_text_into(&dec_doc, dec_tok, &nil_scratch)
+	testing.expect_value(t, istatus, tape.Text_Decode_Status.Out_Of_Memory)
+
+	// small_repeats detects a numeric key colliding in text with a string key (e.g. YAML/CBOR `1` and `"1"`).
+	num_str_fmt := tape.Format {
+		dups = .Last,
+		same_text = proc "contextless" (src: []u8, a: tape.Token, other: []u8, b: tape.Token) -> bool {
+			return a.n == b.n && string(src[a.lo:][:a.n]) == string(other[b.lo:][:b.n])
+		},
+	}
+	ns_src := transmute([]u8)string("1a1b")
+	ns_nodes := [5]tape.Node {
+		container(0, 5, 2, .Object),
+		{lo = 0, n = 1, kind = .Number, role = .Key},
+		scalar(1, 1, .String),
+		{lo = 2, n = 1, kind = .String, role = .Key},
+		scalar(3, 1, .String),
+	}
+	ns_doc := tape.Document{src = ns_src, nodes = ns_nodes[:], format = &num_str_fmt}
+	ns_idx := tape.Doc_Index{allocator = context.allocator}
+	defer tape.destroy_index(&ns_idx)
+	ns_r := tape.Reader{doc = &ns_doc, index = &ns_idx}
+	// With `.Last`, member("1") must resolve to the second value (`b` at node 4), not short-circuit on node 2.
+	got_v, got_p := tape.member(ns_r, tape.ROOT, "1", .Last)
+	testing.expect_value(t, got_p, tape.Presence.Found)
+	testing.expect_value(t, got_v, tape.Node_Index(4))
+	// And iterating children must also keep both distinct keys (Number `1` and String `"1"`).
+	ch, ch_p, ch_err := tape.children(ns_r, tape.ROOT, context.allocator)
+	testing.expect(t, ch_err == nil && ch_p == .Found)
+	defer tape.destroy_children(&ch)
+	k1, v1, p1 := tape.next_child(ns_r, &ch)
+	k2, v2, p2 := tape.next_child(ns_r, &ch)
+	_, _, p3 := tape.next_child(ns_r, &ch)
+	testing.expect(t, p1 == .Found && k1 == 1 && v1 == 2)
+	testing.expect(t, p2 == .Found && k2 == 3 && v2 == 4)
+	testing.expect_value(t, p3, tape.Presence.Missing)
+
+	// length / children / named on empty document or out-of-range node index return .Missing safely.
+	empty_doc := tape.Document{}
+	empty_r := tape.Reader{doc = &empty_doc}
+	ln, lp, lerr := tape.length(empty_r, tape.ROOT, context.allocator)
+	testing.expect(t, lerr == nil && ln == 0 && lp == .Missing)
+	ech, cp, cerr := tape.children(empty_r, tape.Node_Index(5), context.allocator)
+	testing.expect(t, cerr == nil && cp == .Missing)
+	tape.destroy_children(&ech)
+	nc, np := tape.named(empty_r, tape.ROOT, "x")
+	testing.expect_value(t, np, tape.Presence.Missing)
+	tape.destroy_children(&nc)
+
+	// Doc_Index lazy table: 1st indexed container uses MRU cache without table; 2nd allocates table & preserves both.
+	wide_src: [dynamic]u8
+	defer delete(wide_src)
+	wide_nodes: [dynamic]tape.Node
+	defer delete(wide_nodes)
+	append(&wide_nodes, tape.Node{kind = .Array, spelling = 2})
+	obj_idxs: [2]tape.Node_Index
+	for oi in 0 ..< 2 {
+		obj_idxs[oi] = tape.Node_Index(len(wide_nodes))
+		append(&wide_nodes, tape.Node{kind = .Object, n = 1 + 2 * 10, spelling = 10})
+		for ki in 0 ..< 10 {
+			klo := u64(len(wide_src))
+			append(&wide_src, 'k', u8('0' + oi), '_', u8('0' + ki))
+			vlo := u64(len(wide_src))
+			append(&wide_src, u8('a' + ki))
+			append(&wide_nodes, tape.Node{lo = klo, n = 4, kind = .String, role = .Key})
+			append(&wide_nodes, tape.Node{lo = vlo, n = 1, kind = .String, role = .Value})
+		}
+	}
+	wide_nodes[0].n = u32(len(wide_nodes))
+	wfmt := tape.Format {
+		dups = .Last,
+		same_text = proc "contextless" (a: []u8, ta: tape.Token, b: []u8, tb: tape.Token) -> bool {
+			return ta.n == tb.n && string(a[ta.lo:][:ta.n]) == string(b[tb.lo:][:tb.n])
+		},
+		key_hash = proc "contextless" (a: []u8, ta: tape.Token) -> u32 {
+			return tape.text_hash(a[ta.lo:][:ta.n])
+		},
+	}
+	wdoc := tape.Document{src = wide_src[:], nodes = wide_nodes[:], format = &wfmt}
+	widx := tape.Doc_Index{allocator = context.allocator}
+	defer tape.destroy_index(&widx)
+	wr := tape.Reader{doc = &wdoc, index = &widx}
+	v0, p0 := tape.member(wr, obj_idxs[0], "k0_7")
+	testing.expect(t, p0 == .Found && v0 == obj_idxs[0] + 1 + 2 * 7 + 1)
+	testing.expect_value(t, len(widx.table), 0)
+	_, pm := tape.member(wr, obj_idxs[0], "missing")
+	testing.expect_value(t, pm, tape.Presence.Missing)
+	v1b, p1b := tape.member(wr, obj_idxs[1], "k1_3")
+	testing.expect(t, p1b == .Found && v1b == obj_idxs[1] + 1 + 2 * 3 + 1)
+	testing.expect(t, len(widx.table) >= 16)
+	v0b, p0b := tape.member(wr, obj_idxs[0], "k0_9")
+	testing.expect(t, p0b == .Found && v0b == obj_idxs[0] + 1 + 2 * 9 + 1)
+}
+
+@(test)
+markup_content_pure_guards :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	empty_doc := tape.Document{}
+	s0, ok0 := tape.markup_content(&empty_doc, tape.ROOT, context.allocator)
+	testing.expect(t, ok0 && s0 == "")
+	s1, ok1 := tape.markup_content(&empty_doc, tape.NO_NODE, context.allocator)
+	testing.expect(t, ok1 && s1 == "")
+	s2, ok2 := tape.markup_content(&empty_doc, tape.Node_Index(99), context.allocator)
+	testing.expect(t, ok2 && s2 == "")
+
+	ovf_fmt := tape.Format {
+		room = proc "contextless" (_: []u8, _: tape.Node, _: ^tape.Format_Ext) -> int { return max(int) },
+	}
+	ovf_nodes := [3]tape.Token {
+		{kind = .Object, role = .Value, n = 3},
+		{lo = 0, n = 1, kind = .String, role = .Value, spelling = tape.SPELLING_DECODE},
+		{lo = 0, n = 1, kind = .String, role = .Value, spelling = tape.SPELLING_DECODE},
+	}
+	ovf_src := []u8{'x'}
+	ovf_doc := tape.Document{src = ovf_src, nodes = ovf_nodes[:], format = &ovf_fmt}
+	s_ovf, ok_ovf := tape.markup_content(&ovf_doc, tape.ROOT, context.allocator)
+	testing.expect(t, !ok_ovf && s_ovf == "")
+
+	fail_fmt := tape.Format {
+		room = proc "contextless" (_: []u8, _: tape.Node, _: ^tape.Format_Ext) -> int { return 4 },
+		decode = proc "contextless" (_: []u8, _: tape.Node, _: []u8, _: ^tape.Format_Ext) -> (string, bool) { return "", false },
+	}
+	fail_nodes := [1]tape.Token {
+		{lo = 0, n = 1, kind = .String, role = .Value, spelling = tape.SPELLING_DECODE},
+	}
+	fail_doc := tape.Document{src = ovf_src, nodes = fail_nodes[:], format = &fail_fmt}
+	s_fail, ok_fail := tape.markup_content(&fail_doc, tape.ROOT, context.allocator)
+	testing.expect(t, !ok_fail && s_fail == "")
+}
+
+@(test)
+text_is_ascii_fast_path_and_options_seams :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	non_ascii := []u8{0xC3, 0xA9, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'}
+	nodes := [?]tape.Token {
+		{lo = 0, n = u32(len(non_ascii)), kind = .String, role = .Value, spelling = tape.SPELLING_ASCII},
+		{lo = 0, n = u32(len(non_ascii)), kind = .Plain, role = .Value, spelling = tape.SPELLING_ASCII},
+		{lo = 0, n = u32(len(non_ascii)), kind = .String, role = .Value, spelling = 0},
+		{lo = 2, n = 8, kind = .String, role = .Value, spelling = 0},
+		{lo = 0, n = 2, kind = .Number, role = .Value, spelling = tape.number_spelling(0, 1, 0)},
+		{lo = 0, n = 4, kind = .Null, role = .Value, spelling = tape.SPELLING_ASCII},
+	}
+	fmt := tape.Format{}
+	doc := tape.Document{src = non_ascii, nodes = nodes[:], format = &fmt}
+
+	ascii, ok := tape.text_is_ascii(&doc, 0, nil)
+	testing.expect(t, ok && ascii)
+	ascii, ok = tape.text_is_ascii(&doc, 1, nil)
+	testing.expect(t, ok && ascii)
+	ascii, ok = tape.text_is_ascii(&doc, 2, nil)
+	testing.expect(t, ok && !ascii)
+	ascii, ok = tape.text_is_ascii(&doc, 3, nil)
+	testing.expect(t, ok && ascii)
+	ascii, ok = tape.text_is_ascii(&doc, 4, nil)
+	testing.expect(t, ok && !ascii)
+	ascii, ok = tape.text_is_ascii(&doc, 5, nil)
+	testing.expect(t, !ok && !ascii)
+	ascii, ok = tape.text_is_ascii(&doc, tape.NO_NODE, nil)
+	testing.expect(t, !ok && !ascii)
+}
+
+@(test)
+spelling_budget_attribute_facts_and_namespace_edges :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Bits 5..10 are reclaimed from `SPELLING_SHARED` (0x001F), keeping them free for formats (e.g. YAML block indent).
+	testing.expect_value(t, tape.SPELLING_SHARED, u16(0x001F))
+	testing.expect_value(t, u16(0x3F << 5) & tape.SPELLING_SHARED, u16(0))
+
+	// attribute propagates format bits to name when Name_Decodes is set, guards EOF unclosed quote, and handles DTD defaults.
+	src := transmute([]u8)string(`VIEWBOX="0 0" a="xy x CDATA "def"`)
+	doc := tape.Document{src = src}
+	f_foreign := tape.Fact{lo = 0, n = 13, spelling = 7, kind = .Attribute, marks = transmute(tape.Fact_Marks)(transmute(u8)tape.Fact_Marks{.Name_Decodes} | u8(1 << 4))}
+	n1, v1 := tape.attribute(&doc, f_foreign)
+	testing.expect_value(t, n1.spelling, tape.SPELLING_DECODE | (u16(1 << 4) << 8))
+	testing.expect_value(t, string(src[v1.lo:][:v1.n]), "0 0")
+
+	f_eof := tape.Fact{lo = 14, n = 5, spelling = 1, kind = .Attribute}
+	_, v2 := tape.attribute(&doc, f_eof)
+	testing.expect_value(t, string(src[v2.lo:][:v2.n]), "xy")
+
+	f_dtd := tape.Fact{lo = 20, n = 13, spelling = 1, kind = .Attribute}
+	n3, v3 := tape.attribute(&doc, f_dtd)
+	testing.expect_value(t, string(src[n3.lo:][:n3.n]), "x")
+	testing.expect_value(t, string(src[v3.lo:][:v3.n]), "def")
+
+	// namespace on nil doc returns cleanly; ROOT returns .Not_Loaded for partial docs without whole Markup_Ext, .Missing otherwise.
+	ns_u, ns_p := tape.namespace(nil, tape.Node_Index(1))
+	testing.expect(t, ns_u == "" && ns_p == .Missing)
+	partial := tape.Partial{}
+	pdoc := tape.Document{partial = &partial}
+	_, p := tape.namespace(&pdoc, tape.ROOT)
+	testing.expect_value(t, p, tape.Presence.Not_Loaded)
+	ext := tape.Doc_Ext{format = tape.Markup_Ext{whole = true}}
+	pdoc.ext = &ext
+	_, p = tape.namespace(&pdoc, tape.ROOT)
+	testing.expect_value(t, p, tape.Presence.Missing)
+
+	// Fact guards: attribute_fact range, tag_number_fact u64 wrap, style out-of-range value_at.
+	_, aok1 := tape.attribute_fact(tape.ROOT, 10, 1, 5)
+	testing.expect(t, !aok1)
+	_, aok2 := tape.attribute_fact(tape.ROOT, 0, 1, u64(max(u32)) + 1)
+	testing.expect(t, !aok2)
+	dummy_fmt := tape.Format{}
+	wrapped_f := tape.tag_number_fact([]u8{1, 2}, &dummy_fmt, tape.Fact{lo = max(u64), n = 1, kind = .Tag_Number})
+	testing.expect_value(t, wrapped_f.value_at, u32(0))
+	dummy_nodes := [1]tape.Node{{lo = 0, n = 1, kind = .String, role = .Value}}
+	bad_style_facts := [1]tape.Fact{{node = tape.ROOT, kind = .Style, value_at = 999}}
+	bad_style_doc := tape.Document{nodes = dummy_nodes[:], facts = bad_style_facts[:], present = {.Style}}
+	testing.expect_value(t, tape.style(&bad_style_doc, tape.ROOT), tape.Style.None)
+}

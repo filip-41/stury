@@ -3,6 +3,7 @@ package json_tests
 import "base:runtime"
 import "core:io"
 import "core:math/rand"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import "stury:formats/json"
@@ -239,7 +240,7 @@ tokens_into_a_sink_are_the_text_of_the_document :: proc(t: ^testing.T) {
 // Deep nesting past `ROW_LEVELS` (64) must grow the `write_rows` container stack cleanly across compact, indented,
 // tabbed, ASCII, and comment-preserving JSON/JSONC/JSON5 modes, matching sink output byte for byte.
 @(test)
-perf4_write_rows_deep_nesting_past_stack_limit :: proc(t: ^testing.T) {
+write_rows_deep_nesting_past_stack_limit :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 	depth :: 150
@@ -319,7 +320,7 @@ perf4_write_rows_deep_nesting_past_stack_limit :: proc(t: ^testing.T) {
 // non-finite numbers in `put_number`, ASCII/astral escapes in `put_string`, and comment fallbacks in
 // `inline_comments` / `put_comment`.
 @(test)
-perf4_write_held_span_ascii_and_comments :: proc(t: ^testing.T) {
+write_held_span_ascii_and_comments :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 
@@ -384,7 +385,7 @@ perf4_write_held_span_ascii_and_comments :: proc(t: ^testing.T) {
 
 // Verifies `write_as`'s pre-Tree `dense_route` fast bypass and non-bypass edge cases (partial, cut, sub-node, key node).
 @(test)
-perf4_write_dense_bypass_and_refusals :: proc(t: ^testing.T) {
+write_dense_bypass_and_refusals :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 	src := `{"a":[1,2,3],"b":{"nested":"val"},"c":"plain"}`
@@ -622,4 +623,65 @@ json5_writer_preserves_lead_comments_and_non_finite_from_non_json5_docs :: proc(
 	defer delete(out5, alloc)
 	testing.expect_value(t, drop5, tape.Facts{})
 	testing.expect_value(t, string(out5), "{\n  // note\n  \"a\": 1,\n  \"inf\": Infinity,\n  \"nan\": NaN\n}")
+}
+
+@(test)
+token_writer_put_and_drop :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	src := transmute([]u8)string(`{"a":[1,true,null],"b":{"nested":"ok"}}`)
+	doc, berr := json.build(src)
+	defer tape.destroy(&doc)
+	testing.expect_value(t, berr, nil)
+
+	// Buffer writer: `json.put` whole root and subnode inside a wrapper object.
+	w: json.Writer
+	testing.expect_value(t, json.writer_start(&w), nil)
+	testing.expect_value(t, json.token(&w, .Object), nil)
+	testing.expect_value(t, json.token(&w, .Key, "whole"), nil)
+	testing.expect_value(t, json.put(&w, &doc), nil)
+	testing.expect_value(t, json.token(&w, .Key, "sub"), nil)
+	r := tape.Reader{&doc, nil}
+	sub, p := tape.member(r, tape.ROOT, "b")
+	testing.expect_value(t, p, tape.Presence.Found)
+	testing.expect_value(t, json.put(&w, &doc, sub), nil)
+	testing.expect_value(t, json.token(&w, .Close), nil)
+	text, err := json.writer_end(&w)
+	defer delete(text)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, string(text), `{"whole":{"a":[1,true,null],"b":{"nested":"ok"}},"sub":{"nested":"ok"}}`)
+
+	// Sink writer: `json.put` into a strings.Builder sink.
+	sb: strings.Builder
+	defer strings.builder_destroy(&sb)
+	sw: json.Writer
+	testing.expect_value(t, json.writer_start(&sw, {indent = 2}, strings.to_writer(&sb)), nil)
+	testing.expect_value(t, json.put(&sw, &doc, sub), nil)
+	_, serr := json.writer_end(&sw)
+	testing.expect_value(t, serr, nil)
+	testing.expect_value(t, strings.to_string(sb), "{\n  \"nested\": \"ok\"\n}")
+
+	// `json.writer_drop` aborts mid-stream cleanly with zero leaks.
+	dw: json.Writer
+	testing.expect_value(t, json.writer_start(&dw), nil)
+	testing.expect_value(t, json.token(&dw, .Object), nil)
+	testing.expect_value(t, json.token(&dw, .Key, "aborted"), nil)
+	testing.expect_value(t, json.token(&dw, .Array), nil)
+	json.writer_drop(&dw)
+}
+
+@(test)
+write_rows_facts_nil_allocator_no_crash :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	src := transmute([]u8)string("{\n  // foot comment\n  \"a\": 1\n  // inside foot\n}\n")
+	doc, berr := json.build(src, .Jsonc)
+	defer tape.destroy(&doc)
+	testing.expect_value(t, berr, nil)
+
+	// Sink writer with `mem.nil_allocator()` must fail cleanly with OOM without corrupting `f.frames`.
+	sb: strings.Builder
+	defer strings.builder_destroy(&sb)
+	_, werr := json.write_to(strings.to_writer(&sb), &doc, .Jsonc, {indent = 2}, mem.nil_allocator())
+	testing.expect(t, werr != nil)
 }

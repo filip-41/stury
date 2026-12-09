@@ -554,7 +554,7 @@ oom_alloc_proc :: proc(
 }
 
 @(test)
-review_regressions_big_nan_oom_and_iregexp_depth :: proc(t: ^testing.T) {
+jsonpath_big_nan_oom_and_iregexp_depth :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// 1. Big-integer filter literal (`> max(i64)`) must NOT leak `big.Int.digit` on `prog.backing`.
@@ -690,7 +690,7 @@ review_regressions_big_nan_oom_and_iregexp_depth :: proc(t: ^testing.T) {
 }
 
 @(test)
-review_regressions_compile_allocator_fast_descend_and_slices :: proc(t: ^testing.T) {
+jsonpath_compile_allocator_fast_descend_and_slices :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// 1. `compile` must use ONLY its explicit `allocator` argument, never `context.allocator`

@@ -1,8 +1,12 @@
 package jq_tests
 
+import "base:runtime"
 import "core:mem/virtual"
 import "core:strings"
 import "core:testing"
+import "stury:lang/jq"
+import "stury:lib/core/tape"
+import "stury:lib/query"
 import "stury:testkit"
 
 // `css(selector)` over XML documents, which a case's input gives as text that starts with `<`. A name that repeats
@@ -94,4 +98,38 @@ css_matches_a_deep_document_without_recursion :: proc(t: ^testing.T) {
 		k := Case{file = "css deep", line = i, prog = prog, input = text, want = want[i:i + 1]}
 		testing.expectf(t, run_case(k, true) == .Pass, "%s", prog)
 	}
+}
+
+@(test)
+css_on_partial_xml_taints_heap_uncatchably :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	arena: virtual.Arena
+	testing.expect(t, suite_arena(&arena) == nil)
+	defer virtual.arena_destroy(&arena)
+	context.allocator = virtual.arena_allocator(&arena)
+
+	prog, perrs := jq.compile(`[try css("li") catch "err"]`)
+	defer jq.destroy_program(prog)
+	testing.expect_value(t, len(perrs), 0)
+	h: query.Heap
+	query.heap_init(&h, runtime.heap_allocator())
+	defer query.heap_destroy(&h)
+	src := transmute([]u8)strings.clone(`<ul><li>a</li><li>b</li></ul>`, runtime.heap_allocator())
+	doc, derr := mock_xml_build(src, runtime.heap_allocator())
+	testing.expect(t, derr == nil)
+	doc.flags += {.Owns_Src}
+	part := new(tape.Partial, runtime.heap_allocator())
+	doc.partial = part
+	inp, is := query.document_value(&h, doc, true)
+	testing.expect_value(t, is, query.Status.Ok)
+	run: jq.Run
+	css_hooks := jq.Hooks{markup = xml_markup}
+	jq.run_init(&run, prog, &h, nil, &css_hooks)
+	outs := Outputs{h = &h}
+	rend := jq.run_value(&run, inp, collect, &outs)
+	testing.expect_value(t, rend, jq.Run_End.Tainted)
+	testing.expect(t, h.tainted)
+	testing.expect_value(t, len(outs.vals), 0)
+	jq.run_destroy(&run)
+	testing.expect_value(t, query.heap_live(&h), u64(0))
 }

@@ -402,7 +402,7 @@ engine_maybe_transcode_skips_binary_and_transcodes_text :: proc(t: ^testing.T) {
 }
 
 @(test)
-engine_compress_decompress_edge_regressions :: proc(t: ^testing.T) {
+engine_compress_decompress_edge_cases :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// 1. Compress_Writer `.Zstd` close propagates underlying `io.Error` (e.g. `.Broken_Pipe`).
