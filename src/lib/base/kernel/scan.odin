@@ -37,6 +37,58 @@ prefix_xor :: #force_inline proc "contextless" ($T: Tier, x: u64) -> u64 {
 	}
 }
 
+// Dummy 16-byte predicate for `clean_prefix` callers compiling under `NO_SIMD`.
+no_hits16 :: #force_inline proc "contextless" (v: V) -> bool {
+	_ = v
+	return false
+}
+
+// Longest prefix of `b` with no byte flagged by `table` (`hits16` tests 16 bytes under SIMD, `hits8` tests 8 bytes).
+// Invariant: all loads stay within `b[0 ..< len(b)]`.
+@(require_results)
+clean_prefix :: #force_inline proc "contextless" (
+	b: []u8,
+	table: ^[256]bool,
+	$hits16: proc "contextless" (v: V) -> bool,
+	$hits8: proc "contextless" (w: u64) -> bool,
+) -> int #no_bounds_check {
+	p := raw_data(b)
+	i := 0
+	when !NO_SIMD {
+		for ; i + 16 <= len(b); i += 16 {
+			if hits16(load16(p[i:])) {
+				break
+			}
+		}
+		if i < len(b) {
+			if len(b) >= 16 {
+				if i + 16 > len(b) && !hits16(load16(p[len(b) - 16:])) {
+					return len(b)
+				}
+			} else if len(b) >= 8 {
+				if !hits8(load8(p)) && !hits8(load8(p[len(b) - 8:])) {
+					return len(b)
+				}
+			}
+		}
+	} else {
+		for ; i + 8 <= len(b); i += 8 {
+			if hits8(load8(p[i:])) {
+				break
+			}
+		}
+		if i < len(b) && len(b) >= 8 && i + 8 > len(b) && !hits8(load8(p[len(b) - 8:])) {
+			return len(b)
+		}
+	}
+	for ; i < len(b); i += 1 {
+		if table[p[i]] {
+			break
+		}
+	}
+	return i
+}
+
 @(require_results)
 index_byte :: #force_inline proc "contextless" (src: []u8, c: u8) -> int {
 	return scan(src, c, .Forward)

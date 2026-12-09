@@ -8,6 +8,7 @@ import "base:runtime"
 import "core:simd"
 import "core:unicode/utf8"
 import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
 
 @(private)
 Token_Kind :: enum u8 {
@@ -404,19 +405,8 @@ token_raw :: proc "contextless" (src: []u8, tok: Token) -> string {
 }
 
 @(private)
-ascii_eq_fold :: proc "contextless" (a, b: string) -> bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i in 0 ..< len(a) {
-		ca, cb := a[i], b[i]
-		if ca >= 'a' && ca <= 'z' { ca -= 32 }
-		if cb >= 'a' && cb <= 'z' { cb -= 32 }
-		if ca != cb {
-			return false
-		}
-	}
-	return true
+ascii_eq_fold :: #force_inline proc "contextless" (a, b: string) -> bool {
+	return spell.ascii_eq_fold(a, b)
 }
 
 // Compares `a` case-insensitively against an already-uppercase ASCII string `upper`.

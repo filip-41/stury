@@ -1,6 +1,7 @@
 package html
 
 import "core:strings"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/css"
 
@@ -8,17 +9,8 @@ import "stury:lib/ops/css"
 // for `html.Rewriter`.
 
 @(private)
-rw_ascii_eq_ci :: proc "contextless" (a, b: string) -> bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i in 0 ..< len(a) {
-		x, y := a[i], b[i]
-		if x != y && !(x | 0x20 == y | 0x20 && (x | 0x20) - 'a' < 26) {
-			return false
-		}
-	}
-	return true
+rw_ascii_eq_ci :: #force_inline proc "contextless" (a, b: string) -> bool {
+	return spell.ascii_eq_fold(a, b)
 }
 
 @(private)

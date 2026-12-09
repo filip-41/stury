@@ -127,29 +127,6 @@ validate :: proc(src: []u8, spec := Spec.Parquet, opts := Options{}, allocator :
 	return nil
 }
 
-@(private, require_results)
-alloc_flat_counts :: proc(nrows, ncols: int, allocator: runtime.Allocator) -> (counts: []tape.Child_Count, err: runtime.Allocator_Error) {
-	need := (1 if nrows >= int(tape.MAX_CHILDREN) else 0) + (nrows if ncols >= int(tape.MAX_CHILDREN) else 0)
-	if need == 0 {
-		return nil, nil
-	}
-	craw := tape.alloc_exact(need * size_of(tape.Child_Count), align_of(tape.Child_Count), allocator) or_return
-	counts = ([^]tape.Child_Count)(raw_data(craw))[:need]
-	ci := 0
-	if nrows >= int(tape.MAX_CHILDREN) {
-		counts[ci] = {node = tape.ROOT, count = u32(nrows)}
-		ci += 1
-	}
-	if ncols >= int(tape.MAX_CHILDREN) {
-		stride := 1 + ncols
-		for r in 0 ..< nrows {
-			counts[ci] = {node = tape.Node_Index(1 + r * stride), count = u32(ncols)}
-			ci += 1
-		}
-	}
-	return counts, nil
-}
-
 // Builds a `tape.Document` from a Parquet buffer.
 @(require_results)
 build :: proc(src: []u8, spec := Spec.Parquet, opts := Options{}, allocator := context.allocator) -> (doc: tape.Document, err: tape.Error) {
@@ -203,7 +180,7 @@ build :: proc(src: []u8, spec := Spec.Parquet, opts := Options{}, allocator := c
 	nodes := ([^]tape.Node)(raw_data(nodes_raw))[:total_nodes]
 	defer if err != nil { free(raw_data(nodes), allocator) }
 
-	counts, cerr := alloc_flat_counts(nrows, ncols, allocator)
+	counts, cerr := tape.alloc_flat_counts(nrows, ncols, allocator)
 	if cerr != nil { return {}, cerr }
 	defer if err != nil && raw_data(counts) != nil { free(raw_data(counts), allocator) }
 

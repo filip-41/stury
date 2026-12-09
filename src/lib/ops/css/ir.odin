@@ -1,6 +1,7 @@
 package css
 
 import "base:runtime"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 // CSS selectors over a markup document: the static part of Selectors Level 4, compiled once by `compile` and matched by
@@ -149,17 +150,8 @@ MAX_COMPOUNDS :: 256
 
 // Whether `a` and `b` are the same text but for the case of ASCII letters.
 @(private)
-fold_equal :: proc "contextless" (a, b: string) -> bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i in 0 ..< len(a) {
-		x, y := a[i], b[i]
-		if x != y && !(x | 0x20 == y | 0x20 && (x | 0x20) - 'a' < 26) {
-			return false
-		}
-	}
-	return true
+fold_equal :: #force_inline proc "contextless" (a, b: string) -> bool {
+	return spell.ascii_eq_fold(a, b)
 }
 
 // Shrinks dynamic array `arr` to `n` (`0 <= n <= len(arr)`) without calling `runtime._resize_dynamic_array`.

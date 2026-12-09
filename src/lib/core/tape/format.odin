@@ -48,6 +48,23 @@ FORMAT_ID_ARROW   :: Format_Id(20) // 20..21: File, Stream
 FORMAT_ID_PARQUET :: Format_Id(22) // 22: Parquet
 FORMAT_ID_SHEET   :: Format_Id(23) // 23..24: Xlsx, Ods
 
+// Reports whether `f`'s plain unflagged `.Number` tokens use standard ASCII decimal spelling
+// (safe for fast decimal classification without calling `f.number`).
+@(require_results)
+is_standard_decimal_format :: #force_inline proc "contextless" (f: ^Format) -> bool {
+	if f == nil || .Binary in f.caps || .Json_Numbers not_in f.caps {
+		return false
+	}
+	if f.number == number_strict {
+		return true
+	}
+	id := f.id
+	return (id >= FORMAT_ID_JSON && id <= FORMAT_ID_JSON + 2) ||
+		(id >= FORMAT_ID_DSV && id <= FORMAT_ID_DSV + 2) ||
+		(id >= FORMAT_ID_TOML && id <= FORMAT_ID_TOML + 1) ||
+		(id >= FORMAT_ID_YAML && id <= FORMAT_ID_YAML + 1)
+}
+
 // Common options accepted by every format's read entry points (`validate`, `build`, `find`, `scan`, `records`).
 Options :: struct {
 	budget:     Budget,

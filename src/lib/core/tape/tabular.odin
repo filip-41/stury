@@ -5,6 +5,31 @@ import "base:runtime"
 
 // Readers and builder (`make_tabular_ext`) for `Tabular_Ext` tables (DSV, Arrow, Parquet, Sheet) and their header-named rows.
 
+// Allocates saturated `Child_Count` side-table entries for a flat `nrows × ncols` tabular document
+// (root array at `ROOT`, row objects at `1 + r * (1 + ncols)`). Returns `(nil, nil)` when neither saturates.
+@(require_results)
+alloc_flat_counts :: proc(nrows, ncols: int, allocator: runtime.Allocator) -> (counts: []Child_Count, err: runtime.Allocator_Error) {
+	need := (1 if nrows >= int(MAX_CHILDREN) else 0) + (nrows if ncols >= int(MAX_CHILDREN) else 0)
+	if need == 0 {
+		return nil, nil
+	}
+	craw := alloc_exact(need * size_of(Child_Count), align_of(Child_Count), allocator) or_return
+	counts = ([^]Child_Count)(raw_data(craw))[:need]
+	ci := 0
+	if nrows >= int(MAX_CHILDREN) {
+		counts[ci] = {node = ROOT, count = u32(nrows)}
+		ci += 1
+	}
+	if ncols >= int(MAX_CHILDREN) {
+		stride := 1 + ncols
+		for r in 0 ..< nrows {
+			counts[ci] = {node = Node_Index(1 + r * stride), count = u32(ncols)}
+			ci += 1
+		}
+	}
+	return counts, nil
+}
+
 // Returns the table whose subtree `[t.node, t.node + n)` contains `at`, or false if `at` is outside every table.
 @(private)
 row_of :: #force_inline proc "contextless" (doc: ^Document, at: Node_Index) -> (Table, bool) {

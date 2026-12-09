@@ -2,6 +2,7 @@ package sql
 
 import "base:runtime"
 import "core:slice"
+import "stury:lib/base/spell"
 
 // Zero-allocation stateless SQL lexer.
 // Supports case-insensitive ASCII keywords, `--` line comments, nested `/* ... */` block comments,
@@ -266,23 +267,8 @@ token_raw :: #force_inline proc "contextless" (src: []u8, tok: Token) -> string 
 }
 
 @(private)
-ascii_eq_fold :: proc "contextless" (a, b: string) -> bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i in 0 ..< len(a) {
-		ca, cb := a[i], b[i]
-		if ca >= 'a' && ca <= 'z' {
-			ca -= 32
-		}
-		if cb >= 'a' && cb <= 'z' {
-			cb -= 32
-		}
-		if ca != cb {
-			return false
-		}
-	}
-	return true
+ascii_eq_fold :: #force_inline proc "contextless" (a, b: string) -> bool {
+	return spell.ascii_eq_fold(a, b)
 }
 
 @(private)

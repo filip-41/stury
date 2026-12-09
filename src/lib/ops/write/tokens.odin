@@ -73,6 +73,25 @@ sequence_done :: proc "contextless" (s: ^Sequence) -> bool {
 	return s.depth == 0 && (s.has_root || s.framed)
 }
 
+// Finishes a direct `Sequence` + `Out` writer, returning the output buffer or `.Malformed` if incomplete.
+@(require_results)
+sequence_end :: proc(s: ^Sequence, out: ^Out) -> (text: []u8, err: Error) {
+	whole := sequence_done(s)
+	taken := s.taken
+	sequence_drop(s)
+	if !whole {
+		out_drop(out)
+		return nil, Refused{tape.Node_Index(taken), .Malformed}
+	}
+	return out_finish(out)
+}
+
+// Aborts a direct `Sequence` + `Out` writer and frees its buffers without flushing.
+sequence_out_drop :: proc(s: ^Sequence, out: ^Out) {
+	sequence_drop(s)
+	out_drop(out)
+}
+
 @(require_results)
 sequence_mark :: #force_inline proc "contextless" (s: ^Sequence) -> Sequence_Mark {
 	top: Level_Flags

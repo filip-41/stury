@@ -19,21 +19,6 @@ Col_Infer :: struct {
 	seen:        bool,
 }
 
-@(private, require_results)
-is_standard_decimal_format :: #force_inline proc "contextless" (f: ^tape.Format) -> bool {
-	if f == nil || .Binary in f.caps || .Json_Numbers not_in f.caps {
-		return false
-	}
-	if f.number == tape.number_strict {
-		return true
-	}
-	id := f.id
-	return (id >= tape.FORMAT_ID_JSON && id <= tape.FORMAT_ID_JSON + 2) ||
-		(id >= tape.FORMAT_ID_DSV && id <= tape.FORMAT_ID_DSV + 2) ||
-		(id >= tape.FORMAT_ID_TOML && id <= tape.FORMAT_ID_TOML + 1) ||
-		(id >= tape.FORMAT_ID_YAML && id <= tape.FORMAT_ID_YAML + 1)
-}
-
 // Fast classification of unheld ASCII decimal numbers during schema inference.
 // Uses pre-scanned `tape.number_digits(t.spelling)` (zero reads from `src` on spelled tokens)
 // and falls back to a short ASCII scan for unspelled tokens (`t.spelling == 0`).
@@ -225,7 +210,7 @@ infer_parquet_columns :: proc(
 	text_scratch: ^[dynamic]u8,
 	a: runtime.Allocator,
 ) -> (cols: []Col_Infer, has_nested: bool, err: Write_Error) {
-	fast_text_num := .Held not_in doc.flags && is_standard_decimal_format(doc.format)
+	fast_text_num := .Held not_in doc.flags && tape.is_standard_decimal_format(doc.format)
 	list := make([dynamic]Col_Infer, 0, len(tab_keys) if tab_tbl != nil else 16, a) or_return
 	defer if err != nil || has_nested {
 		for c in list { delete(c.name, a) }

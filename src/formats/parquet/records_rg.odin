@@ -9,70 +9,14 @@ import "stury:lib/ops/build"
 
 @(private, require_results)
 analyze_row_demand_tree :: proc(demand: ^tape.Demand, tree: ^Schema_Tree, keep_cols: []bool, missing_names: ^[dynamic]string) -> (all_cols: bool, err: tape.Error) {
-	clear(missing_names)
-	ncols := len(keep_cols)
-	if demand == nil || len(demand.nodes) == 0 || demand.deep {
-		for i in 0 ..< ncols { keep_cols[i] = true }
-		return true, nil
+	col_bad :: #force_inline proc "contextless" (t: ^Schema_Tree, ci: int) -> bool {
+		return t.nodes[t.nodes[t.root].children[ci]].name_invalid_utf8
 	}
-	root := &demand.nodes[0]
-	if root.n_ends > 0 || root.descend != 0 {
-		for i in 0 ..< ncols { keep_cols[i] = true }
-		return true, nil
+	col_eq :: #force_inline proc "contextless" (t: ^Schema_Tree, ci: int, name: string) -> bool {
+		sn := &t.nodes[t.nodes[t.root].children[ci]]
+		return name_equals(sn.name, sn.name_invalid_utf8, name)
 	}
-	schema_root := &tree.nodes[tree.root]
-	for cidx, ci in schema_root.children {
-		if tree.nodes[cidx].name_invalid_utf8 {
-			keep_cols[ci] = true
-		}
-	}
-	if root.n_edges == 0 {
-		for k in keep_cols {
-			if !k {
-				return false, nil
-			}
-		}
-		return true, nil
-	}
-	for ei in root.edges ..< root.edges + root.n_edges {
-		e := demand.edges[ei]
-		if name, is_name := e.step.(tape.Name); is_name {
-			sname := string(name)
-			matched := false
-			for cidx, ci in schema_root.children {
-				sn := &tree.nodes[cidx]
-				if name_equals(sn.name, sn.name_invalid_utf8, sname) {
-					keep_cols[ci] = true
-					matched = true
-				}
-			}
-			if !matched {
-				seen := false
-				for prev in missing_names^ {
-					if prev == sname {
-						seen = true
-						break
-					}
-				}
-				if !seen {
-					if _, aerr := append(missing_names, sname); aerr != nil {
-						return false, aerr
-					}
-				}
-			}
-		} else {
-			for i in 0 ..< ncols { keep_cols[i] = true }
-			clear(missing_names)
-			return true, nil
-		}
-	}
-	for k in keep_cols {
-		if !k {
-			return false, nil
-		}
-	}
-	clear(missing_names)
-	return true, nil
+	return build.analyze_row_demand(demand, tree, keep_cols, missing_names, col_bad, col_eq)
 }
 
 @(private)

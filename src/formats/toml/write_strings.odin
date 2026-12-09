@@ -224,44 +224,14 @@ when !kernel.NO_SIMD {
 	}
 }
 
-// Longest prefix of `b` with no byte in `TOML_ESCAPED`. Invariant: all loads stay within `b[0 ..< len(b)]`.
+// Longest prefix of `b` with no byte in `TOML_ESCAPED`.
 @(private = "file", require_results)
-toml_clean_prefix :: proc "contextless" (b: []u8) -> int #no_bounds_check {
-	p := raw_data(b)
-	i := 0
+toml_clean_prefix :: proc "contextless" (b: []u8) -> int {
 	when !kernel.NO_SIMD {
-		for ; i + 16 <= len(b); i += 16 {
-			if toml_hits(kernel.load16(p[i:])) {
-				break
-			}
-		}
-		if i < len(b) {
-			if len(b) >= 16 {
-				if i + 16 > len(b) && !toml_hits(kernel.load16(p[len(b) - 16:])) {
-					return len(b)
-				}
-			} else if len(b) >= 8 {
-				if !toml_word_hits(kernel.load8(p)) && !toml_word_hits(kernel.load8(p[len(b) - 8:])) {
-					return len(b)
-				}
-			}
-		}
+		return kernel.clean_prefix(b, &TOML_ESCAPED, toml_hits, toml_word_hits)
 	} else {
-		for ; i + 8 <= len(b); i += 8 {
-			if toml_word_hits(kernel.load8(p[i:])) {
-				break
-			}
-		}
-		if i < len(b) && len(b) >= 8 && i + 8 > len(b) && !toml_word_hits(kernel.load8(p[len(b) - 8:])) {
-			return len(b)
-		}
+		return kernel.clean_prefix(b, &TOML_ESCAPED, kernel.no_hits16, toml_word_hits)
 	}
-	for ; i < len(b); i += 1 {
-		if TOML_ESCAPED[p[i]] {
-			break
-		}
-	}
-	return i
 }
 
 // Writes the indent of `level` levels.

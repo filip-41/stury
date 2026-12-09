@@ -532,3 +532,80 @@ keep_cols_covered :: proc "contextless" (loaded: []bool, want: []bool, want_all:
 	}
 	return true
 }
+
+// Projects top-level row `demand` onto a columnar schema of `len(keep_cols)` columns.
+// Marks columns with invalid UTF-8 names (via `col_invalid_utf8`) and matching `tape.Name` steps (via `col_equals`)
+// in `keep_cols`, collects unmatched demanded names in `missing_names`, and returns `all_cols = true` when every
+// column must be kept (or when demand uses a non-Name step / deep descent).
+@(require_results)
+analyze_row_demand :: proc(
+	demand: ^tape.Demand,
+	ctx: $C,
+	keep_cols: []bool,
+	missing_names: ^[dynamic]string,
+	$col_invalid_utf8: proc "contextless" (ctx: C, ci: int) -> bool,
+	$col_equals: proc "contextless" (ctx: C, ci: int, name: string) -> bool,
+) -> (all_cols: bool, err: tape.Error) {
+	clear(missing_names)
+	ncols := len(keep_cols)
+	if demand == nil || len(demand.nodes) == 0 || demand.deep {
+		for i in 0 ..< ncols { keep_cols[i] = true }
+		return true, nil
+	}
+	root := &demand.nodes[0]
+	if root.n_ends > 0 || root.descend != 0 {
+		for i in 0 ..< ncols { keep_cols[i] = true }
+		return true, nil
+	}
+	for ci in 0 ..< ncols {
+		if col_invalid_utf8(ctx, ci) {
+			keep_cols[ci] = true
+		}
+	}
+	if root.n_edges == 0 {
+		for k in keep_cols {
+			if !k {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
+	for ei in root.edges ..< root.edges + root.n_edges {
+		e := demand.edges[ei]
+		if name, is_name := e.step.(tape.Name); is_name {
+			sname := string(name)
+			matched := false
+			for ci in 0 ..< ncols {
+				if col_equals(ctx, ci, sname) {
+					keep_cols[ci] = true
+					matched = true
+				}
+			}
+			if !matched {
+				seen := false
+				for prev in missing_names^ {
+					if prev == sname {
+						seen = true
+						break
+					}
+				}
+				if !seen {
+					if _, aerr := append(missing_names, sname); aerr != nil {
+						return false, aerr
+					}
+				}
+			}
+		} else {
+			for i in 0 ..< ncols { keep_cols[i] = true }
+			clear(missing_names)
+			return true, nil
+		}
+	}
+	for k in keep_cols {
+		if !k {
+			return false, nil
+		}
+	}
+	clear(missing_names)
+	return true, nil
+}

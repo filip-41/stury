@@ -27,6 +27,21 @@ utf8_lax :: #force_inline proc "contextless" (p, end, out: [^]u8) -> (n: int, q:
 	return
 }
 
+// Whether `a` and `b` match up to ASCII letter case (`'A'..'Z'` vs `'a'..'z'`).
+@(require_results)
+ascii_eq_fold :: #force_inline proc "contextless" (a, b: string) -> bool #no_bounds_check {
+	if len(a) != len(b) {
+		return false
+	}
+	for i in 0 ..< len(a) {
+		x, y := a[i], b[i]
+		if x != y && !(x | 0x20 == y | 0x20 && (x | 0x20) - 'a' < 26) {
+			return false
+		}
+	}
+	return true
+}
+
 // Length of a leading UTF-8 BOM (3 or 0).
 @(require_results)
 bom_length :: #force_inline proc "contextless" (src: []u8) -> int {

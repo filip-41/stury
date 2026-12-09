@@ -196,19 +196,11 @@ put :: proc(w: ^Writer, doc: ^tape.Document, node := tape.ROOT) -> Write_Error {
 // `Refused{index, .Malformed}`, which leaves no text, though a sink holds what it was given. `w` is not used again.
 @(require_results)
 writer_end :: proc(w: ^Writer) -> (text: []u8, err: Write_Error) {
-	whole := write.sequence_done(&w.seq)
-	taken := w.seq.taken
-	write.sequence_drop(&w.seq)
-	if !whole {
-		write.out_drop(&w.out)
-		return nil, write.Refused{tape.Node_Index(taken), .Malformed}
-	}
-	return write.out_finish(&w.out)
+	return write.sequence_end(&w.seq, &w.out)
 }
 
 // Aborts `w` and frees its buffers without flushing or returning text. `w` is not used again.
 writer_drop :: proc(w: ^Writer) {
-	write.sequence_drop(&w.seq)
-	write.out_drop(&w.out)
+	write.sequence_out_drop(&w.seq, &w.out)
 	w^ = {}
 }

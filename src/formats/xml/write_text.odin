@@ -289,44 +289,14 @@ when !kernel.NO_SIMD {
 	}
 }
 
-// Longest prefix of `b` with no byte in `XML_ESCAPED`. Invariant: all loads stay within `b[0 ..< len(b)]`.
+// Longest prefix of `b` with no byte in `XML_ESCAPED`.
 @(private = "file", require_results)
-xml_clean_prefix :: proc "contextless" (b: []u8) -> int #no_bounds_check {
-	p := raw_data(b)
-	i := 0
+xml_clean_prefix :: proc "contextless" (b: []u8) -> int {
 	when !kernel.NO_SIMD {
-		for ; i + 16 <= len(b); i += 16 {
-			if xml_hits(kernel.load16(p[i:])) {
-				break
-			}
-		}
-		if i < len(b) {
-			if len(b) >= 16 {
-				if i + 16 > len(b) && !xml_hits(kernel.load16(p[len(b) - 16:])) {
-					return len(b)
-				}
-			} else if len(b) >= 8 {
-				if !xml_word_hits(kernel.load8(p)) && !xml_word_hits(kernel.load8(p[len(b) - 8:])) {
-					return len(b)
-				}
-			}
-		}
+		return kernel.clean_prefix(b, &XML_ESCAPED, xml_hits, xml_word_hits)
 	} else {
-		for ; i + 8 <= len(b); i += 8 {
-			if xml_word_hits(kernel.load8(p[i:])) {
-				break
-			}
-		}
-		if i < len(b) && len(b) >= 8 && i + 8 > len(b) && !xml_word_hits(kernel.load8(p[len(b) - 8:])) {
-			return len(b)
-		}
+		return kernel.clean_prefix(b, &XML_ESCAPED, kernel.no_hits16, xml_word_hits)
 	}
-	for ; i < len(b); i += 1 {
-		if XML_ESCAPED[p[i]] {
-			break
-		}
-	}
-	return i
 }
 
 // Copies `b` into `dst[0 ..< len(b)]` and returns whether it holds no byte in `XML_ESCAPED`. Invariant: `dst` fits `len(b)`.

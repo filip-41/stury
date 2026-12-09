@@ -3,6 +3,7 @@ package xml
 import "base:runtime"
 import "core:strings"
 import "core:unicode/utf8"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 // Pure, dependency-injected W3C XInclude 1.0 expansion pass (`expand_xinclude`).
@@ -1191,15 +1192,8 @@ extract_xpointer :: proc(
 }
 
 @(private = "file")
-xi_ascii_eq_ci :: proc "contextless" (a, b: string) -> bool {
-	if len(a) != len(b) { return false }
-	for i in 0 ..< len(a) {
-		x, y := a[i], b[i]
-		if x != y && !(x | 0x20 == y | 0x20 && (x | 0x20) - 'a' < 26) {
-			return false
-		}
-	}
-	return true
+xi_ascii_eq_ci :: #force_inline proc "contextless" (a, b: string) -> bool {
+	return spell.ascii_eq_fold(a, b)
 }
 
 @(private = "file")

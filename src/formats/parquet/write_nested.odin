@@ -484,7 +484,7 @@ infer_nested_parquet_schema :: proc(
 	key_scratch: ^[dynamic]u8,
 	a: runtime.Allocator,
 ) -> (schema: []Schema_Element, err: Write_Error) {
-	fast_text_num := .Held not_in doc.flags && is_standard_decimal_format(doc.format)
+	fast_text_num := .Held not_in doc.flags && tape.is_standard_decimal_format(doc.format)
 	root, rerr := alloc_inferred_node("schema", false, a)
 	if rerr != nil { return nil, rerr }
 	root.kind = .Struct

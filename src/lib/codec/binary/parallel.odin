@@ -121,6 +121,199 @@ guess_start :: proc(
 	return 0
 }
 
+// Guesses a synchronized start byte in `src[cut:stop]` for a speculative single-pass validating worker,
+// settling out of a nested container (`stop_below_d = 1`) when `sm.d > 0`.
+@(private = "file")
+val_guess_start :: proc(
+	src: []u8,
+	sm: ^$Rel_Pass,
+	cut, stop: u64,
+	lax_utf8: bool,
+	$is_container: proc "contextless" (b: u8) -> bool,
+	$start_rel: proc "contextless" (st: ^Rel_Pass, i: u64),
+	$run_rel: proc(src: []u8, st: ^Rel_Pass, stop: u64, lax_utf8: bool, stop_below_d: u64) -> Pass_End,
+) -> u64 #no_bounds_check {
+	end := min(cut + GUESS_BYTES, stop)
+	tries := 0
+	for at in cut ..< end {
+		if is_container(src[at]) {
+			start_rel(sm, at)
+			if run_rel(src, sm, min(at + WARM_BYTES, stop), lax_utf8, 0) == .Stopped {
+				if sm.d > 0 {
+					_ = run_rel(src, sm, min(sm.i + GUESS_BYTES, stop), lax_utf8, 1)
+				}
+				return sm.i
+			}
+			tries += 1
+			if tries == WARM_TRIES {
+				break
+			}
+		}
+	}
+	tries_left := min(u64(WARM_TRIES), stop - cut) if stop > cut else u64(0)
+	for t in 0 ..< tries_left {
+		start_rel(sm, cut + t)
+		if run_rel(src, sm, min(cut + t + WARM_BYTES, stop), lax_utf8, 0) == .Stopped {
+			return sm.i
+		}
+	}
+	return 0
+}
+
+// Single-pass speculative parallel validator shared by binary formats: validates all chunks in one pass
+// and returns `true` only when every chunk reconciles to a valid whole item.
+// Any fault, depth-limit hit, or unverified seam returns `false` so the caller runs exact fault reporting.
+validate_single_pass :: #force_no_inline proc(
+	src: []u8,
+	opts: tape.Options,
+	caller: runtime.Allocator,
+	$Abs_Pass: typeid,
+	$Rel_Pass: typeid,
+	$MAX_LEVELS: u64,
+	$VAL_LEVELS: u64,
+	$is_container: proc "contextless" (b: u8) -> bool,
+	$start_abs: proc "contextless" (st: ^Abs_Pass, i: u64),
+	$start_rel: proc "contextless" (st: ^Rel_Pass, i: u64),
+	$run_abs: proc(src: []u8, st: ^Abs_Pass, stop: u64, lax_utf8: bool) -> Pass_End,
+	$run_rel: proc(src: []u8, st: ^Rel_Pass, stop: u64, lax_utf8: bool, stop_below_d: u64) -> Pass_End,
+	$carry_safe: proc(src: []u8, st: ^Abs_Pass, sm: ^Rel_Pass, limit: u64, lax_utf8: bool) -> (ok, closed: bool),
+) -> bool {
+	INLINE_META :: 16
+	workers := min(opts.runner.threads, max(int) - 1) + 1
+	want := min(workers, len(src) / max(tape.PARALLEL_FROM, 1))
+	if want < 2 {
+		return false
+	}
+	limit := min(tape.read_depth(opts), MAX_LEVELS)
+	lax_utf8 := .Invalid_Utf8 in opts.tolerate
+	alloc := opts.scratch if opts.scratch.procedure != nil else caller
+
+	st0: Abs_Pass = ---
+	sums_raw, serr := runtime.mem_alloc_non_zeroed(want * size_of(Rel_Pass), align_of(Rel_Pass), alloc)
+	if serr != nil || len(sums_raw) < want * size_of(Rel_Pass) {
+		if sums_raw != nil {
+			runtime.mem_free_with_size(raw_data(sums_raw), len(sums_raw), alloc)
+		}
+		return false
+	}
+	defer runtime.mem_free_with_size(raw_data(sums_raw), len(sums_raw), alloc)
+	sums := ([^]Rel_Pass)(raw_data(sums_raw))[:want]
+
+	starts_buf: [INLINE_META]u64 = ---
+	ends_buf: [INLINE_META]Pass_End = ---
+	starts: []u64
+	ends: []Pass_End
+	heap_starts: []u64
+	heap_ends: []u8
+	defer {
+		if heap_starts != nil {
+			delete(heap_starts, alloc)
+		}
+		if heap_ends != nil {
+			runtime.mem_free_with_size(raw_data(heap_ends), len(heap_ends), alloc)
+		}
+	}
+	if want <= INLINE_META {
+		starts = starts_buf[:want]
+		ends = ends_buf[:want]
+	} else {
+		terr, eerr: runtime.Allocator_Error
+		heap_starts, terr = make([]u64, want, alloc)
+		if terr != nil || len(heap_starts) < want {
+			return false
+		}
+		heap_ends, eerr = runtime.mem_alloc_non_zeroed(want * size_of(Pass_End), align_of(Pass_End), alloc)
+		if eerr != nil || len(heap_ends) < want * size_of(Pass_End) {
+			return false
+		}
+		starts = heap_starts
+		ends = ([^]Pass_End)(raw_data(heap_ends))[:want]
+	}
+
+	Job :: struct {
+		src:      []u8,
+		want:     int,
+		lax_utf8: bool,
+		st0:      ^Abs_Pass,
+		sums:     []Rel_Pass,
+		starts:   []u64,
+		ends:     []Pass_End,
+	}
+	job := Job{
+		src      = src,
+		want     = want,
+		lax_utf8 = lax_utf8,
+		st0      = &st0,
+		sums     = sums,
+		starts   = starts,
+		ends     = ends,
+	}
+	tape.fan_each(opts.runner, want, proc(raw: rawptr, k: int) {
+		j := (^Job)(raw)
+		cut := u64(len(j.src) / j.want * k)
+		stop := u64(len(j.src) / j.want * (k + 1)) if k + 1 < j.want else u64(len(j.src))
+		if k == 0 {
+			start_abs(j.st0, 0)
+			j.ends[0] = run_abs(j.src, j.st0, stop, j.lax_utf8)
+			return
+		}
+		sm := &j.sums[k]
+		start := val_guess_start(j.src, sm, cut, stop, j.lax_utf8, is_container, start_rel, run_rel)
+		j.starts[k] = start
+		if start == 0 {
+			j.ends[k] = .Failed
+			return
+		}
+		start_rel(sm, start)
+		j.ends[k] = run_rel(j.src, sm, stop, j.lax_utf8, 0)
+	}, &job)
+
+	if u64(st0.c) > limit {
+		return false
+	}
+	if ends[0] != .Stopped {
+		return ends[0] == .Ended && st0.d == 0 && st0.i == u64(len(src))
+	}
+	n := u64(len(src))
+	for k in 1 ..< want {
+		if starts[k] == 0 || ends[k] != .Stopped {
+			return false
+		}
+		if st0.i < starts[k] {
+			if run_abs(src, &st0, starts[k], lax_utf8) != .Stopped || u64(st0.c) > limit {
+				return false
+			}
+		}
+		if st0.i != starts[k] {
+			return false
+		}
+		sm := &sums[k]
+		if st0.d + u64(sm.c) > limit {
+			return false
+		}
+		ok, closed := carry_safe(src, &st0, sm, limit, lax_utf8)
+		if !ok {
+			return false
+		}
+		for j in 0 ..< sm.d {
+			if st0.d >= min(limit, VAL_LEVELS) {
+				return false
+			}
+			frame := sm.stack[j + 1].frame if j + 1 < sm.d else sm.top
+			lv := sm.stack[j]
+			lv.frame = st0.top
+			st0.stack[st0.d] = lv
+			st0.d += 1
+			st0.top = frame
+		}
+		st0.i = sm.i
+		if closed {
+			return st0.d == 0 && st0.i == n
+		}
+	}
+	return st0.d == 0 && st0.i == n
+}
+
 // Gives `m` completed items to the innermost level of absolute pass `st`, closing each exhausted frame.
 pass_complete :: proc "contextless" (st: ^$Abs_Pass, m: u64, $COUNT_MASK: u64, $FLAG_TAG: u64) -> (r: Receipt) {
 	rem := m

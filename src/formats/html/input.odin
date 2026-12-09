@@ -1,5 +1,6 @@
 package html
 
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 // Encoding sniffing of section 13.2.3: a byte order mark, else a `meta` in the first 1024 bytes, else the first `meta`
@@ -250,19 +251,8 @@ meta :: proc "contextless" (b: []u8, i: ^int) -> (enc: Encoding, at: u64, ok, en
 }
 
 @(private)
-ascii_fold_equal :: proc "contextless" (a, b: string) -> bool #no_bounds_check {
-	if len(a) != len(b) {
-		return false
-	}
-	for i in 0 ..< len(a) {
-		ca, cb := a[i], b[i]
-		if ca != cb {
-			if ca | 0x20 != cb | 0x20 || (ca | 0x20) - 'a' >= 26 {
-				return false
-			}
-		}
-	}
-	return true
+ascii_fold_equal :: #force_inline proc "contextless" (a, b: string) -> bool {
+	return spell.ascii_eq_fold(a, b)
 }
 
 @(private)

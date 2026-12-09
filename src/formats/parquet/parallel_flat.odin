@@ -340,7 +340,7 @@ build_flat_parallel :: proc(
 	}
 	owned_src := merged[:int(total_slab)]
 
-	counts, cerr := alloc_flat_counts(nrows, ncols, allocator)
+	counts, cerr := tape.alloc_flat_counts(nrows, ncols, allocator)
 	if cerr != nil { return {}, cerr }
 	defer if err != nil && raw_data(counts) != nil { free(raw_data(counts), allocator) }
 

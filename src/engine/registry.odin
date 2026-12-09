@@ -5,6 +5,7 @@ import "stury:formats/cbor"
 import "stury:formats/dsv"
 import "stury:formats/html"
 import "stury:formats/json"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:formats/msgpack"
 import "stury:formats/parquet"
@@ -332,19 +333,8 @@ supports_scan :: proc "contextless" (spec: Spec) -> bool {
 }
 
 @(private)
-ascii_eq_fold :: proc "contextless" (a, b: string) -> bool #no_bounds_check {
-	if len(a) != len(b) {
-		return false
-	}
-	for i in 0 ..< len(a) {
-		ca, cb := a[i], b[i]
-		if ca >= 'A' && ca <= 'Z' { ca += 'a' - 'A' }
-		if cb >= 'A' && cb <= 'Z' { cb += 'a' - 'A' }
-		if ca != cb {
-			return false
-		}
-	}
-	return true
+ascii_eq_fold :: #force_inline proc "contextless" (a, b: string) -> bool {
+	return spell.ascii_eq_fold(a, b)
 }
 
 @(private)

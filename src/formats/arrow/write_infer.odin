@@ -59,21 +59,6 @@ alloc_inferred_field :: proc(name: string, nullable: bool, a: runtime.Allocator)
 	return nf, nil
 }
 
-@(private = "file", require_results)
-is_standard_decimal_format :: #force_inline proc "contextless" (f: ^tape.Format) -> bool {
-	if f == nil || .Binary in f.caps || .Json_Numbers not_in f.caps {
-		return false
-	}
-	if f.number == tape.number_strict {
-		return true
-	}
-	id := f.id
-	return (id >= tape.FORMAT_ID_JSON && id <= tape.FORMAT_ID_JSON + 2) ||
-		(id >= tape.FORMAT_ID_DSV && id <= tape.FORMAT_ID_DSV + 2) ||
-		(id >= tape.FORMAT_ID_TOML && id <= tape.FORMAT_ID_TOML + 1) ||
-		(id >= tape.FORMAT_ID_YAML && id <= tape.FORMAT_ID_YAML + 1)
-}
-
 // Fast classification of short unheld ASCII decimal numbers (`1..18` bytes) during schema inference,
 // avoiding full float/int parsing when only `.Int`/`.Float` and sign matter.
 @(private, require_results)
@@ -391,7 +376,7 @@ infer_table_schema :: proc(
 	a: runtime.Allocator,
 ) -> (schema: Schema, err: Write_Error) {
 	schema.allocator = a
-	fast_text_num := .Held not_in doc.flags && is_standard_decimal_format(doc.format)
+	fast_text_num := .Held not_in doc.flags && tape.is_standard_decimal_format(doc.format)
 
 	cols, cerr := make([dynamic]^Inferred_Field, 0, len(tab_keys) if tab_tbl != nil else 16, a)
 	if cerr != nil { return {}, cerr }

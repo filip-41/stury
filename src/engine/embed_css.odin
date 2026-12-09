@@ -4,6 +4,7 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:strconv"
 import "core:strings"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/css"
 import "stury:lib/query"
@@ -118,19 +119,7 @@ css_embed_output_prefix :: proc(_: rawptr, _: rawptr, _: runtime.Allocator) -> (
 
 @(private = "file")
 ascii_eq_fold :: proc "contextless" (a, b: string, fold: bool) -> bool {
-	if len(a) != len(b) {
-		return false
-	}
-	if !fold {
-		return a == b
-	}
-	for i in 0 ..< len(a) {
-		x, y := a[i], b[i]
-		if x != y && !(x | 0x20 == y | 0x20 && (x | 0x20) - 'a' < 26) {
-			return false
-		}
-	}
-	return true
+	return spell.ascii_eq_fold(a, b) if fold else a == b
 }
 
 @(private = "file")

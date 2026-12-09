@@ -176,19 +176,11 @@ token :: proc(w: ^Writer, kind: Token_Kind, text := "") -> Write_Error {
 // Ends the item, as `json.writer_end` ends a text.
 @(require_results)
 writer_end :: proc(w: ^Writer) -> (item: []u8, err: Write_Error) {
-	whole := write.sequence_done(&w.seq)
-	taken := w.seq.taken
-	write.sequence_drop(&w.seq)
-	if !whole {
-		write.out_drop(&w.out)
-		return nil, write.Refused{tape.Node_Index(taken), .Malformed}
-	}
-	return write.out_finish(&w.out)
+	return write.sequence_end(&w.seq, &w.out)
 }
 
 // Aborts `w` and frees its buffers without flushing or returning an item. `w` is not used again.
 writer_drop :: proc(w: ^Writer) {
-	write.sequence_drop(&w.seq)
-	write.out_drop(&w.out)
+	write.sequence_out_drop(&w.seq, &w.out)
 	w^ = {}
 }

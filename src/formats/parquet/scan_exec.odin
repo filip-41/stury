@@ -398,7 +398,7 @@ build_scan_full_doc :: proc(
 	nodes := ([^]tape.Node)(raw_data(nodes_raw))[:total_nodes]
 	defer if err != nil { free(raw_data(nodes), allocator) }
 
-	counts, cerr := alloc_flat_counts(total_surviving_rows, ncols, allocator)
+	counts, cerr := tape.alloc_flat_counts(total_surviving_rows, ncols, allocator)
 	if cerr != nil { return {}, cerr }
 	defer if err != nil && raw_data(counts) != nil { free(raw_data(counts), allocator) }
 
