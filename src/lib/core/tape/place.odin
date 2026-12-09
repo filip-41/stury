@@ -1,4 +1,4 @@
-// `intrinsics` and `simd` are unused when `kernel.NO_SIMD` is true, where scans run byte loops.
+// `simd` is unused when `kernel.NO_SIMD` is true, where scans run byte loops.
 #+vet !unused-imports
 package tape
 
@@ -9,11 +9,12 @@ import "stury:lib/base/kernel"
 
 // Source positions (`Place`) and a lazy block-checkpoint line table (`Line_Index`) stored on `Doc_Index`.
 // Sequential lookups advance a cursor in O(1) amortized time without allocating checkpoints; out-of-order lookups build
-// cumulative `\n` checkpoints once and scan at most half a block from the nearer block end.
+// cumulative `\n` checkpoints once and scan within the target block (or back to the preceding `\n` on multi-block lines).
 
 // Bytes of source covered by each checkpoint in `Line_Index.blocks` (1.56% lazy overhead, allocated only on jumps).
 @(private = "file")
 LINE_BLOCK :: 512
+#assert(LINE_BLOCK <= 64 * 255)
 
 // Where a document's `src[0]` stands in a larger source text (for framed records or sub-documents).
 // `byte` is the 0-based byte offset of `src[0]`, `line` is the 0-based count of `\n` before `src[0]`
@@ -35,7 +36,7 @@ Place :: struct {
 // Lazy line-checkpoint index and monotonic cursor for a document's source bytes.
 // Zero-initialized; `destroy_line_index` frees `blocks`.
 Line_Index :: struct {
-	blocks:    []u64, // len == n_blocks + 1 when built; `blocks[b]` is `\n` count in `src[:b * LINE_BLOCK]`
+	blocks:    []u64, // len == n_blocks + 1 when built; `blocks[b]` is `\n` count in `src[:min(b * LINE_BLOCK, len(src))]`
 	at:        u64,   // cursor byte offset
 	line:      u64,   // 0-based `\n` count before `at`
 	line_lo:   u64,   // byte offset of start of `at`'s line
@@ -60,6 +61,7 @@ destroy_line_index :: proc(lines: ^Line_Index) {
 // Returns the `Place` of byte `offset` in `src`, adding `base_byte` (0-based) and `base_line` (1-based).
 // When `lines` is non-nil, uses its cursor for sequential / same-line lookups and lazily builds block checkpoints
 // on out-of-order jumps (using `lines.allocator` if set, else `allocator`).
+// Invariant: if non-nil, `lines` belongs to `src` (`0 <= lines.line_lo <= lines.at <= len(src)`, and `len(lines.blocks) >= 2` when built).
 @(require_results)
 offset_place :: proc(
 	src: []u8,
@@ -85,7 +87,7 @@ offset_place :: proc(
 	// Fast path 2: forward sequential advance without a large jump across an already-built block table.
 	if off > lines.at && (len(lines.blocks) == 0 || off - lines.at <= LINE_BLOCK) {
 		span := src[lines.at:off]
-		added, last_nl, tail_conts := scan_tail(span, true)
+		added, last_nl, tail_conts := scan_tail(span, true, true)
 		if last_nl < 0 {
 			lines.col += u64(len(span)) - tail_conts
 		} else {
@@ -116,17 +118,17 @@ offset_place :: proc(
 	tail_conts: u64
 	if off - blk_lo <= blk_hi - off {
 		added: u64
-		added, last_nl, tail_conts = scan_tail(src[blk_lo:off], true)
+		added, last_nl, tail_conts = scan_tail(src[blk_lo:off], true, false)
+		if last_nl < 0 {
+			return place_prev_line(src, lines, offset, base_byte, base_line, off, b)
+		}
 		nl = base_nl + added
 	} else {
-		nl = next_nl - count_nl(src[off:blk_hi])
+		nl = next_nl - count_nl(src[off:blk_hi], true, false)
 		if nl == base_nl {
 			return place_prev_line(src, lines, offset, base_byte, base_line, off, b)
 		}
-		_, last_nl, tail_conts = scan_tail(src[blk_lo:off], false)
-	}
-	if last_nl < 0 {
-		return place_prev_line(src, lines, offset, base_byte, base_line, off, b)
+		_, last_nl, tail_conts = scan_tail(src[blk_lo:off], false, false)
 	}
 
 	line_lo := blk_lo + u64(last_nl + 1)
@@ -145,6 +147,7 @@ make_place :: #force_inline proc "contextless" (base_byte, offset, base_line, nl
 	}
 }
 
+// Invariant: `0 <= line_lo <= off <= len(src)` and `line_lo <= at <= len(src)`.
 @(private = "file")
 same_line_col :: #force_inline proc "contextless" (src: []u8, line_lo, at, col, off: u64) -> u64 #no_bounds_check {
 	if off >= at {
@@ -157,8 +160,10 @@ same_line_col :: #force_inline proc "contextless" (src: []u8, line_lo, at, col, 
 }
 
 // Inline `\n` counter so `offset_place` avoids out-of-line `kernel.count_byte` calls and callee-saved register spills.
+// `WIDE` enables the 64-byte loop (omit when `len(span) < 64`); `FLUSH` enables the outer 255-block (`16,320`-byte)
+// accumulator flush loop (omit when `len(span) <= LINE_BLOCK`).
 @(private = "file")
-count_nl :: #force_inline proc "contextless" (span: []u8) -> (total: u64) #no_bounds_check {
+count_nl :: #force_inline proc "contextless" (span: []u8, $WIDE, $FLUSH: bool) -> (total: u64) #no_bounds_check {
 	when kernel.NO_SIMD {
 		for b in span {
 			total += u64(b == '\n')
@@ -169,21 +174,28 @@ count_nl :: #force_inline proc "contextless" (span: []u8) -> (total: u64) #no_bo
 		p := raw_data(span)
 		n := len(span)
 		at := 0
-		for whole := n &~ 63; at < whole; {
-			acc: [4]V
-			for end := at + min(64 * 255, whole - at); at < end; at += 64 {
-				b := kernel.load(p[at:])
-				#unroll for k in 0 ..< 4 {
-					acc[k] -= simd.lanes_eq(b[k], V('\n'))
+		when WIDE {
+			whole := n &~ 63
+			for at < whole {
+				acc: [4]V
+				end := at + min(64 * 255, whole - at) when FLUSH else whole
+				for ; at < end; at += 64 {
+					b := kernel.load(p[at:])
+					#unroll for k in 0 ..< 4 {
+						acc[k] -= simd.lanes_eq(b[k], V('\n'))
+					}
 				}
-			}
-			when ODIN_ARCH == .amd64 {
-				#unroll for v in acc {
-					total += u64(simd.reduce_add_ordered(cast(#simd[16]u16)v))
+				when ODIN_ARCH == .amd64 {
+					#unroll for v in acc {
+						total += u64(simd.reduce_add_ordered(cast(#simd[16]u16)v))
+					}
+				} else {
+					sum := cast(#simd[16]u16)acc[0] + cast(#simd[16]u16)acc[1] + cast(#simd[16]u16)acc[2] + cast(#simd[16]u16)acc[3]
+					total += u64(simd.reduce_add_ordered(sum))
 				}
-			} else {
-				sum := cast(#simd[16]u16)acc[0] + cast(#simd[16]u16)acc[1] + cast(#simd[16]u16)acc[2] + cast(#simd[16]u16)acc[3]
-				total += u64(simd.reduce_add_ordered(sum))
+				when !FLUSH {
+					break
+				}
 			}
 		}
 		acc16: V
@@ -213,8 +225,8 @@ when !kernel.NO_SIMD {
 			ct_n := transmute(u64)cast(#simd[8]u8)simd.shr(transmute(#simd[8]u16)cont, 4)
 			last_bit = (63 - u64(intrinsics.count_leading_zeros(eq_n))) >> 2
 			nl = u64(intrinsics.count_ones(eq_n)) >> 2
-			// Two shifts avoid shifting by 64 when `last_bit == 15`.
-			cont_after = u64(intrinsics.count_ones((ct_n >> 4) >> (last_bit << 2))) >> 2
+			// Two shifts avoid shifting by 64 when `last_bit == 15`; `& 15` lets LLVM drop the shift-bounds guard.
+			cont_after = u64(intrinsics.count_ones((ct_n >> 4) >> ((last_bit & 15) << 2))) >> 2
 			return
 		} else {
 			eq_m := u32(transmute(u16)simd.extract_msbs(eq))
@@ -229,8 +241,9 @@ when !kernel.NO_SIMD {
 
 // Backward fused scan finding the last `\n` in `span` (`-1` if none), the UTF-8 continuation byte count after
 // it (or across all of `span` when none), and when `COUNT_NL` is set the total `\n` count in `span`.
+// Pass `FLUSH = false` only when `len(span) <= LINE_BLOCK`.
 @(private = "file")
-scan_tail :: #force_inline proc "contextless" (span: []u8, $COUNT_NL: bool) -> (nl: u64, last_nl: int, tail_conts: u64) #no_bounds_check {
+scan_tail :: #force_inline proc "contextless" (span: []u8, $COUNT_NL, $FLUSH: bool) -> (nl: u64, last_nl: int, tail_conts: u64) #no_bounds_check {
 	p := raw_data(span)
 	i := len(span)
 	when !kernel.NO_SIMD {
@@ -252,7 +265,7 @@ scan_tail :: #force_inline proc "contextless" (span: []u8, $COUNT_NL: bool) -> (
 				last_bit := 63 - u64(intrinsics.count_leading_zeros(nl_bits))
 				tail_conts += u64(intrinsics.count_ones((cont_bits >> 1) >> last_bit))
 				when COUNT_NL {
-					nl = u64(intrinsics.count_ones(nl_bits)) + (count_nl(span[:i]) if i > 0 else 0)
+					nl = u64(intrinsics.count_ones(nl_bits)) + (count_nl(span[:i], true, FLUSH) if i > 0 else 0)
 				}
 				return nl, i + int(last_bit), tail_conts
 			}
@@ -269,7 +282,7 @@ scan_tail :: #force_inline proc "contextless" (span: []u8, $COUNT_NL: bool) -> (
 				hit_nl, last_bit, cont_after := hit_tail16(eq, cont)
 				tail_conts += u64(simd.reduce_add_ordered(cast(#simd[16]u16)acc_cont)) + cont_after
 				when COUNT_NL {
-					nl = hit_nl + (count_nl(span[:i]) if i > 0 else 0)
+					nl = hit_nl + (count_nl(span[:i], false, false) if i > 0 else 0)
 				} else {
 					_ = hit_nl
 				}
@@ -296,23 +309,26 @@ scan_tail :: #force_inline proc "contextless" (span: []u8, $COUNT_NL: bool) -> (
 			return 0, -1, tail_conts + u64(simd.reduce_add_ordered(cast(#simd[16]u16)(V(0) - cont)))
 		}
 	}
-	for i > 0 {
-		i -= 1
-		b := p[i]
+	// Single forward scalar tail (under SIMD, `i < 16` only on page-boundary `head16` fallback).
+	last_nl = -1
+	local_conts: u64
+	limit := i when kernel.NO_SIMD else (i & 15)
+	for j := 0; j < limit; j += 1 {
+		b := p[j]
 		if b == '\n' {
 			when COUNT_NL {
-				nl = 1
-				for j := 0; j < i; j += 1 {
-					nl += u64(p[j] == '\n')
-				}
+				nl += 1
 			}
-			return nl, i, tail_conts
+			last_nl = j
+			local_conts = 0
+		} else {
+			local_conts += u64(b & 0xC0 == 0x80)
 		}
-		tail_conts += u64(b & 0xC0 == 0x80)
 	}
-	return 0, -1, tail_conts
+	return nl, last_nl, tail_conts + local_conts
 }
 
+// Invariant: `lines != nil` and `0 <= lines.line_lo <= off <= lines.at <= len(src)`.
 @(private = "file", cold, require_results)
 place_same_line :: #force_no_inline proc "contextless" (
 	src: []u8,
@@ -324,6 +340,8 @@ place_same_line :: #force_no_inline proc "contextless" (
 	return make_place(base_byte, offset, base_line, lines.line, lines.col)
 }
 
+// Invariant: `lines != nil`, `blocks[0] == 0`, and `0 <= b <= len(blocks) - 2`, so `nl > 0` implies `1 <= lo <= b`
+// (`u64(lo) * LINE_BLOCK <= len(src)` and `src[prev_lo:u64(lo) * LINE_BLOCK]` contains at least one `\n`).
 @(private = "file", cold, require_results)
 place_prev_line :: #force_no_inline proc "contextless" (
 	src: []u8,
@@ -363,23 +381,28 @@ place_cold :: #force_no_inline proc(
 	base_byte: u64,
 	base_line: u64,
 	allocator: runtime.Allocator,
-) -> Place #no_bounds_check {
+) -> Place {
 	off := min(offset, u64(len(src)))
 	if lines == nil || !build_line_blocks(src, lines, allocator) {
-		return stateless_place(src, off, offset, base_byte, base_line)
+		return stateless_place(src, lines, off, offset, base_byte, base_line)
 	}
 	return offset_place(src, lines, offset, base_byte, base_line, allocator)
 }
 
-@(private = "file", cold)
-stateless_place :: #force_no_inline proc "contextless" (src: []u8, off, raw_offset, base_byte, base_line: u64) -> Place #no_bounds_check {
+// Invariant: `off <= u64(len(src))`.
+@(private = "file", cold, require_results)
+stateless_place :: #force_no_inline proc "contextless" (src: []u8, lines: ^Line_Index, off, raw_offset, base_byte, base_line: u64) -> Place #no_bounds_check {
 	head := src[:off]
-	nl, last_nl, tail_conts := scan_tail(head, true)
-	col := (u64(len(head)) if last_nl < 0 else u64(len(head) - (last_nl + 1))) - tail_conts
+	nl, last_nl, tail_conts := scan_tail(head, true, true)
+	line_lo := u64(0) if last_nl < 0 else u64(last_nl + 1)
+	col := (off - line_lo) - tail_conts
+	if lines != nil {
+		lines.at, lines.line, lines.line_lo, lines.col = off, nl, line_lo, col
+	}
 	return make_place(base_byte, raw_offset, base_line, nl, col)
 }
 
-@(private = "file", cold)
+@(private = "file", cold, require_results)
 build_line_blocks :: #force_no_inline proc(src: []u8, lines: ^Line_Index, fallback: runtime.Allocator) -> bool #no_bounds_check {
 	if len(src) == 0 {
 		return false
@@ -425,19 +448,19 @@ node_offset :: proc "contextless" (doc: ^Document, at: Node_Index) -> (off: u64,
 			}
 		}
 	}
-	if .Alias in doc.present {
+	if doc.present & {.Alias, .Tag_Number} != {} {
+		min_tag := NO_BYTE
+		seen_alias := false
 		for f in facts_of(doc, at) {
-			if f.kind == .Alias {
+			if f.kind == .Alias && !seen_alias {
 				off = f.lo
-				break
+				seen_alias = true
+			} else if f.kind == .Tag_Number && f.lo < min_tag {
+				min_tag = f.lo
 			}
 		}
-	}
-	if .Tag_Number in doc.present {
-		for f in facts_of(doc, at) {
-			if f.kind == .Tag_Number && f.lo < off {
-				off = f.lo
-			}
+		if min_tag < off {
+			off = min_tag
 		}
 	}
 	return off, true
@@ -447,7 +470,7 @@ node_offset :: proc "contextless" (doc: ^Document, at: Node_Index) -> (off: u64,
 // Binary formats (`.Binary` in `doc.format.caps`) and `.Held` documents return `line = 0, col = 0` with `byte`.
 @(require_results)
 place_at :: proc(doc: ^Document, idx: ^Doc_Index, off: u64) -> Place {
-	if doc == nil {
+	if doc == nil || off == NO_BYTE {
 		return {}
 	}
 	origin := doc.ext.origin if doc.ext != nil else {}

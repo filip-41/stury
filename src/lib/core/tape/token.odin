@@ -20,8 +20,10 @@ Kind :: enum u8 {
 	End, // closes the innermost open container; never stored in a `Document`
 }
 
-// Ordering invariant: scalars < containers < `End`, so hooks distinguish them with a single comparison.
-#assert(Kind.Plain < Kind.Array && Kind.Array < Kind.Object && Kind.Object < Kind.End)
+// Ordering invariant: scalars < containers < `End`, with `.String`/`.Plain` adjacent so hot key checks use one mask.
+#assert(Kind.True < Kind.Number && Kind.Number < Kind.Bytes && Kind.Bytes < Kind.String)
+#assert(u8(Kind.Plain) - u8(Kind.String) == 1 && u8(Kind.Array) == u8(Kind.Plain) + 1)
+#assert(Kind.Array < Kind.Object && Kind.Object < Kind.End)
 
 // Semantic role of a token inside its parent container. All metadata roles follow `Key`.
 Role :: enum u8 {
@@ -42,11 +44,13 @@ Role :: enum u8 {
 	Namespace,        // no span: the namespace a read gives the next element, a `Known_Namespace` in its `spelling`
 }
 
-// Ordering invariant: metadata facts follow `Key`, so hooks tell values/keys apart from facts in one comparison.
-#assert(Role.Value < Role.Key && Role.Key < Role.Comment)
+// Ordering invariant: metadata facts immediately follow `Key`, so hooks tell values/keys apart from facts in one comparison.
+#assert(Role.Value < Role.Key && u8(Role.Comment) == u8(Role.Key) + 1)
 
 // A 16-byte walk event, stored directly as a node in `Document.nodes`.
 Token :: struct {
+	// Source byte offset (or original input offset under `.Held`); 1-based column/index on `SPELLING_PLACED` synthetic
+	// keys (`n == 0`); opening delimiter offset on containers; unused on `.Namespace`.
 	lo:       u64,
 	// Byte length for scalars; for containers in a `Document`, total node count of the subtree (so next sibling is `i + n`).
 	n:        u32,
@@ -59,24 +63,30 @@ Token :: struct {
 
 Node :: Token
 
-#assert(size_of(Token) == 16)
+#assert(size_of(Token) == 16 && offset_of(Token, n) == 8)
+#assert(offset_of(Token, kind) == 12 && offset_of(Token, role) == 13 && offset_of(Token, spelling) == 14)
 
 // Packs the upper 64-bit word (`n`, `.String`, `.Key`, `spelling = 0`) of an unescaped key token.
+// XOR (`~`) is bijective on all `u64`s so lengths past `max(u32)` never alias valid key lengths.
+@(require_results)
 key_word :: #force_inline proc "contextless" (n: u64) -> u64 {
-	return n | u64(Kind.String) << 32 | u64(Role.Key) << 40
+	when ODIN_ENDIAN != .Little {
+		#panic("tape.key_word assumes little-endian Token layout")
+	}
+	return n ~ (u64(Kind.String) << 32 | u64(Role.Key) << 40)
 }
 
 // Reads key token `kp` in one 64-bit header load on little-endian targets, returning its byte length, raw kind, and
 // `ok = true` when it is an unescaped `.String` or `.Plain` key (otherwise `ok = false`).
+// Precondition: `kp` points to a `.Key` token.
 @(private, require_results)
 plain_key_hdr :: #force_inline proc "contextless" (kp: ^Token) -> (key_n: u32, key_kind: u8, ok: bool) {
-	#assert(size_of(Token) == 16 && offset_of(Token, n) == 8)
-	#assert(offset_of(Token, kind) == 12 && offset_of(Token, role) == 13 && offset_of(Token, spelling) == 14)
-	#assert(u8(Kind.Plain) - u8(Kind.String) == 1 && SPELLING_DECODE == 1)
+	#assert(SPELLING_DECODE == 1)
 	when ODIN_ENDIAN == .Little {
 		hdr := (^u64)(uintptr(kp) + 8)^
 		hi := u32(hdr >> 32)
-		if intrinsics.expect(((hi - u32(Kind.String)) & 0x0001_00FE) != 0, false) {
+		// `(kind - .String) & 0xFE == 0` accepts only `{.String, .Plain}` with no borrow into `spelling` bit 0.
+		if intrinsics.expect(((hi - u32(Kind.String)) & (u32(SPELLING_DECODE) << 16 | 0xFE)) != 0, false) {
 			return 0, 0, false
 		}
 		return u32(hdr), u8(hi), true
@@ -113,6 +123,8 @@ CONTAINER_STYLE :: u16(0x6000)
 // Its `n` spans only kept nodes, while its child count reflects the full container; if the count is saturated with no
 // entry in `Document.counts`, the true count is unknown (e.g. skipped unread or cut short by early stop).
 CONTAINER_PARTIAL :: u16(0x8000)
+#assert((MAX_CHILDREN | CONTAINER_STYLE | CONTAINER_PARTIAL) == max(u16))
+#assert(MAX_CHILDREN & CONTAINER_STYLE == 0 && MAX_CHILDREN & CONTAINER_PARTIAL == 0 && CONTAINER_STYLE & CONTAINER_PARTIAL == 0)
 
 // Exact child count for a container whose 13-bit inline count in `spelling` saturated at `MAX_CHILDREN`.
 Child_Count :: struct {
@@ -129,15 +141,15 @@ Child_Count :: struct {
 // - Bits 11..15 are format-defined (`SPELLING_TEXT_KEY` = bit 11, `TEXT_STYLE` = bits 11..13, binary headers, etc.).
 SPELLING_DECODE :: u16(1)
 SPELLING_QUOTED :: u16(2)
-// Combined with `SPELLING_DECODE` on synthetic positional keys: `n == 0` and `lo` is the 1-based column/index
-// formatted on decode (e.g. ragged DSV cells beyond the header).
-SPELLING_PLACED :: u16(8)
 // Combined with `SPELLING_DECODE` when a tolerated rule was triggered (e.g. ill-formed UTF-8 replaced by U+FFFD),
 // so decoded text may be longer than the raw source span (`text_room` returns the true bound).
 // Invariant, whatever the format: a `.String` or `.Plain` node with no `SPELLING_LAX` holds valid UTF-8 text, as its
 // bytes or once decoded. A read refuses ill-formed text or sets this flag, so a reader of node text may skip validating.
 SPELLING_LAX :: u16(4)
-// Set on quoted strings known to be pure unescaped ASCII (< 0x80). Advisory: its absence does not prove non-ASCII.
+// Combined with `SPELLING_DECODE` on synthetic positional keys: `n == 0` and `lo` is the 1-based column/index
+// formatted on decode (e.g. ragged DSV cells beyond the header).
+SPELLING_PLACED :: u16(8)
+// Set on `.String`/`.Plain` scalars known to be pure unescaped ASCII (< 0x80). Advisory: absence does not prove non-ASCII.
 SPELLING_ASCII :: u16(16)
 SPELLING_SHARED :: u16(0x001F) // bits 0..4 reserved across formats; bits 5..10 free reserve; bits 11..15 format-defined
 #assert((SPELLING_DECODE | SPELLING_QUOTED | SPELLING_LAX | SPELLING_PLACED | SPELLING_ASCII) == SPELLING_SHARED)
@@ -145,19 +157,28 @@ SPELLING_SHARED :: u16(0x001F) // bits 0..4 reserved across formats; bits 5..10 
 // Synthetic member key for character data between child elements in markup formats (`#` cannot start a markup name).
 TEXT_KEY :: "#text"
 
-// Combined with `SPELLING_DECODE` on synthetic `#text` keys (zero-byte source span). Bit 11 is the first format bit,
-// reserved for this meaning by all markup formats.
+// Marks synthetic `#text` keys in markup documents (combined with `SPELLING_DECODE` on zero-byte walk tokens, or set
+// alone on materialized `"#text"` spans). Bit 11 is format-defined and shared with `TEXT_STYLE` in `.Styles` documents.
 SPELLING_TEXT_KEY :: u16(1 << 11)
 #assert(SPELLING_TEXT_KEY & SPELLING_SHARED == 0)
 
-// Reports whether `t` is a synthetic markup `#text` key.
+// Reports whether `t` is a synthetic markup `#text` key. Format-agnostic callers over arbitrary documents must use
+// `is_doc_text_key` because `.Styles` documents (YAML/TOML) share bit 11 with `TEXT_STYLE`.
 @(require_results)
 is_text_key :: #force_inline proc "contextless" (t: Token) -> bool {
-	return t.role == .Key && t.spelling & SPELLING_TEXT_KEY != 0
+	return t.kind == .String && t.role == .Key && t.spelling & SPELLING_TEXT_KEY != 0
+}
+
+// Reports whether `t` in `doc` is a synthetic markup `#text` key (false for `.Styles` documents and non-markup formats
+// that repurpose bit 11 of `Token.spelling`).
+@(require_results)
+is_doc_text_key :: #force_inline proc "contextless" (doc: ^Document, t: Token) -> bool {
+	return doc != nil && .Styles not_in doc.flags && (doc.format == nil || .Attribute in doc.format.facts) && is_text_key(t)
 }
 
 // Reports whether scalar `t` must be decoded via `Format.decode` / `Format.same_text` rather than read as raw bytes.
 // Numbers reuse bit 0 for `NUMBER_KIND`, so number values read as raw bytes while number keys always go through the format.
+@(require_results)
 text_decodes :: #force_inline proc "contextless" (t: Token) -> bool {
 	return t.spelling & SPELLING_DECODE != 0 if t.kind != .Number else t.role == .Key
 }
@@ -183,21 +204,26 @@ Tolerances :: bit_set[Tolerance; u16]
 NUMBER_KIND :: u16(0xF) // format-specific number kind (0 = plain decimal)
 NUMBER_EXP :: u16(1 << 14) // number contains an exponent
 NUMBER_POINT :: u16(1 << 15) // trailing decimal point with no fraction digits (e.g. `5.`), marking it as a float
+#assert((NUMBER_KIND | (31 << 4) | (31 << 9) | NUMBER_EXP | NUMBER_POINT) == max(u16))
+#assert(NUMBER_KIND & (31 << 4) == 0 && (31 << 4) & (31 << 9) == 0 && (31 << 9) & (NUMBER_EXP | NUMBER_POINT) == 0 && NUMBER_EXP & NUMBER_POINT == 0)
 
 // Packs a number's format kind (bits 0..3) and integer/fraction digit counts (bits 4..8 and 9..13, saturated at 31).
+@(require_results)
 number_spelling :: #force_inline proc "contextless" (kind: u16, int_digits, frac_digits: u64) -> u16 {
-	return kind | u16(min(int_digits, 31)) << 4 | u16(min(frac_digits, 31)) << 9
+	return (kind & NUMBER_KIND) | u16(min(int_digits, 31)) << 4 | u16(min(frac_digits, 31)) << 9
 }
 
 // Unpacks the integer and fraction digit counts (each saturated at 31) from a number token's spelling.
+@(require_results)
 number_digits :: #force_inline proc "contextless" (spelling: u16) -> (int_digits, frac_digits: int) {
 	return int(spelling >> 4 & 31), int(spelling >> 9 & 31)
 }
 
-// Scans an RFC 8259 number starting at `p` (`p < end`, `p[0]` is `-` or `'0'..'9'`). Returns the first byte past the
-// number, its spelling (0 unless `SPELLED`), and any fault. With `HEX_REFUSED`, rejects `0x`/`0X` so callers can hand
-// hex numbers to a dedicated parser. `spelling` is `u64` (not `u16`) so the 3-value return exceeds 16 bytes and avoids
-// word-packing `(spelling, kind)` on arm64/amd64 hot paths.
+// Scans an RFC 8259 number starting at `p` (`p < end`). Returns the first byte past the number, its spelling
+// (0 unless `SPELLED`), and any fault. With `HEX_REFUSED`, rejects `0x`/`0X` so callers can hand hex numbers to a
+// dedicated parser. `spelling` is `u64` (not `u16`) so the 3-value return exceeds 16 bytes and avoids word-packing
+// `(spelling, kind)` on arm64/amd64 hot paths.
+@(require_results)
 number_scan :: #force_inline proc "contextless" (p, end: [^]u8, $SPELLED, $HEX_REFUSED: bool) -> (q: [^]u8, spelling: u64, kind: Fault_Kind) #no_bounds_check {
 	q = p
 	if q[0] == '-' {
@@ -209,8 +235,14 @@ number_scan :: #force_inline proc "contextless" (p, end: [^]u8, $SPELLED, $HEX_R
 	int_at := q
 	if q[0] == '0' {
 		q = q[1:]
-		if q < end && (q[0] - '0' < 10 || HEX_REFUSED && q[0] | 0x20 == 'x') {
-			return q, 0, .Bad_Number
+		if q < end {
+			bad := q[0] - '0' < 10
+			when HEX_REFUSED {
+				bad = bad || q[0] | 0x20 == 'x'
+			}
+			if bad {
+				return q, 0, .Bad_Number
+			}
 		}
 	} else {
 		r := spell.digit_end(q, end)
@@ -253,17 +285,20 @@ number_scan :: #force_inline proc "contextless" (p, end: [^]u8, $SPELLED, $HEX_R
 	return q, u64(digit_spelling(int_digits, frac_digits, SPELLED)), .None
 }
 
-// Recomputes the spelling of an already-validated RFC 8259 number slice `src[lo:hi]`.
+// Recomputes the spelling of an RFC 8259 number slice `src[lo:hi]` (0 if invalid or out of range).
+@(require_results)
 number_respell :: proc "contextless" (src: []u8, lo, hi: u64) -> u16 {
 	if lo >= hi || hi > u64(len(src)) {
 		return 0
 	}
-	_, spelling, _ := number_scan(raw_data(src)[lo:], raw_data(src)[hi:], true, false)
-	return u16(spelling)
+	end := raw_data(src)[hi:]
+	q, spelling, kind := number_scan(raw_data(src)[lo:], end, true, false)
+	return u16(spelling) if kind == .None && q == end else 0
 }
 
 // Infers a scalar token kind for an unescaped text span (`base[lo:][:n]`, `n > 0`): `true`/`false` become booleans,
 // strict RFC 8259 numbers become `.Number` with digit spellings, and everything else stays `.String`.
+@(require_results)
 infer_token :: #force_inline proc "contextless" (base: [^]u8, lo: u64, n: u32) -> Token {
 	t := Token{lo, n, .String, .Value, 0}
 	switch base[lo] {
@@ -285,6 +320,7 @@ infer_token :: #force_inline proc "contextless" (base: [^]u8, lo: u64, n: u32) -
 }
 
 // Classifies a missing digit after `.` or `e` as `.Truncated` at `end` or `.Bad_Number` at `q`.
+@(require_results)
 number_fault :: #force_inline proc "contextless" (q, end: [^]u8) -> ([^]u8, Fault_Kind) {
 	if q >= end {
 		return end, .Truncated

@@ -420,12 +420,33 @@ layout_sizes :: proc(t: ^testing.T) {
 mapped_nodes_reserve_trim_clone_destroy :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
+	// Invalid `nodes_reserve` sizes fail cleanly without panicking or allocating.
+	for bad_n in ([]int{0, -1, min(int), max(int), max(int) / size_of(tape.Node)}) {
+		nbuf, nres, nok := tape.nodes_reserve(bad_n)
+		testing.expect(t, !nok && nbuf == nil && nres == 0)
+	}
+	tape.nodes_unmap(nil)
+
 	buf, reserved, ok := tape.nodes_reserve(262_144)
 	when size_of(uintptr) == 8 && (ODIN_OS == .Linux || ODIN_OS == .Darwin || ODIN_OS == .FreeBSD || ODIN_OS == .OpenBSD || ODIN_OS == .NetBSD || ODIN_OS == .Windows) {
 		testing.expect(t, ok && len(buf) == 262_144 && reserved >= 262_144 * size_of(tape.Node))
+	} else {
+		testing.expect(t, !ok && buf == nil && reserved == 0)
+		testing.expect_value(t, tape.nodes_mapped_bytes(1024), 0)
+		dummy := [4]tape.Node{}
+		testing.expect(t, tape.nodes_commit(dummy[:], nil, 0))
+		testing.expect(t, !tape.nodes_commit(dummy[:], nil, 1))
+		testing.expect(t, tape.nodes_trim_tail(dummy[:], 2, 0) == nil)
+		testing.expect(t, tape.nodes_trim_tail(dummy[:0], 2, 4096) == nil)
 	}
 	if ok {
 		committed := 0
+		testing.expect(t, tape.nodes_commit(buf, nil, 0))
+		testing.expect(t, !tape.nodes_commit(buf, nil, 64))
+		when ODIN_OS == .Windows {
+			neg_committed := -4096
+			testing.expect(t, !tape.nodes_commit(buf, &neg_committed, 64))
+		}
 		testing.expect(t, tape.nodes_commit(buf, &committed, 1024))
 		testing.expect(t, committed >= 1024 * size_of(tape.Node))
 		testing.expect(t, !tape.nodes_commit(buf, &committed, len(buf) + 1))
@@ -440,16 +461,22 @@ mapped_nodes_reserve_trim_clone_destroy :: proc(t: ^testing.T) {
 		testing.expect_value(t, trimmed[0].n, u32(used))
 		testing.expect_value(t, trimmed[used - 1].lo, u64(used - 1))
 
+		// Chained trim with default `committed_bytes = 0` (`dups.odin` path).
+		trimmed_bytes := tape.nodes_mapped_bytes(len(trimmed))
+		trimmed2 := tape.nodes_trim_tail(trimmed, 256, trimmed_bytes)
+		testing.expect_value(t, len(trimmed2), 256)
+		testing.expect_value(t, trimmed2[255].lo, u64(255))
+
 		mapped_doc := tape.Document {
-			nodes     = trimmed,
+			nodes     = trimmed2,
 			flags     = {.Mapped_Nodes},
 			allocator = context.allocator,
 		}
 		cloned, cerr := tape.clone_document(&mapped_doc, context.allocator)
 		testing.expect_value(t, cerr, nil)
 		testing.expect(t, .Mapped_Nodes not_in cloned.flags)
-		testing.expect_value(t, len(cloned.nodes), used)
-		testing.expect_value(t, cloned.nodes[used - 1].lo, u64(used - 1))
+		testing.expect_value(t, len(cloned.nodes), 256)
+		testing.expect_value(t, cloned.nodes[255].lo, u64(255))
 
 		tape.destroy_document(&mapped_doc)
 		testing.expect(t, raw_data(mapped_doc.nodes) == nil && mapped_doc.flags == {})
@@ -463,6 +490,13 @@ mapped_nodes_reserve_trim_clone_destroy :: proc(t: ^testing.T) {
 		testing.expect(t, tape.nodes_commit(zbuf, &zcom, 64))
 		ztrimmed := tape.nodes_trim_tail(zbuf, 0, zres, zcom)
 		testing.expect(t, ztrimmed == nil && raw_data(ztrimmed) == nil)
+	}
+
+	// `len(buf) == 0 && used_nodes > 0` must unmap/release and return nil instead of leaking.
+	ebuf, eres, eok := tape.nodes_reserve(65_536)
+	if eok {
+		etrimmed := tape.nodes_trim_tail(ebuf[:0], 5, eres)
+		testing.expect(t, etrimmed == nil && raw_data(etrimmed) == nil)
 	}
 }
 
@@ -622,4 +656,116 @@ wave2_bug_fixes_and_edges :: proc(t: ^testing.T) {
 	testing.expect(t, len(widx.table) >= 16)
 	v0b, p0b := tape.member(wr, obj_idxs[0], "k0_9")
 	testing.expect(t, p0b == .Found && v0b == obj_idxs[0] + 1 + 2 * 9 + 1)
+}
+
+@(test)
+document_clone_oom_borrowed_and_ext_edges :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// clone_document(nil) is a safe no-op; double-destroy is idempotent.
+	nil_clone, nil_err := tape.clone_document(nil, context.allocator)
+	testing.expect(t, nil_err == nil && nil_clone.nodes == nil && nil_clone.partial == nil)
+	tape.destroy_document(&nil_clone)
+	tape.destroy_document(&nil_clone)
+
+	// Mid-clone OOM rollback must leave zero leaked allocations.
+	Fail_After :: struct {
+		backing: runtime.Allocator,
+		allow:   int,
+	}
+	fail_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
+		f := (^Fail_After)(data)
+		if mode == .Alloc || mode == .Alloc_Non_Zeroed {
+			if f.allow <= 0 {
+				return nil, .Out_Of_Memory
+			}
+			f.allow -= 1
+		}
+		return f.backing.procedure(f.backing.data, mode, size, alignment, old_memory, old_size, loc)
+	}
+
+	src_bytes := make([]u8, 4, context.allocator)
+	copy(src_bytes, "true")
+	nodes := make([]tape.Node, 1, context.allocator)
+	nodes[0] = {lo = 0, n = 4, kind = .True, role = .Value}
+	facts := make([]tape.Fact, 1, context.allocator)
+	facts[0] = {node = tape.ROOT, kind = .Comment, lo = 0, n = 1}
+	counts := make([]tape.Child_Count, 1, context.allocator)
+	counts[0] = {node = tape.ROOT, count = 1}
+	ext, ext_err := tape.ext_make({
+		format = tape.Markup_Ext {
+			scopes   = []tape.Markup_Scope{{node = tape.ROOT, end = 1, parent = tape.NO_SCOPE}},
+			uris     = []tape.Markup_Uri{{fact = 0, lo = 0, n = 1}},
+			uri_text = []u8{'u'},
+			dtd      = {bytes = []u8{'d'}},
+		},
+	}, context.allocator)
+	testing.expect(t, ext_err == nil && ext != nil)
+	part, part_err := tape.partial_block(1, 1, 1, 1, 2, .Last, context.allocator)
+	testing.expect(t, part_err == nil && part != nil)
+	part.starts[0], part.starts[1] = 0, 1
+
+	orig := tape.Document {
+		src       = src_bytes,
+		nodes     = nodes,
+		facts     = facts,
+		counts    = counts,
+		ext       = ext,
+		partial   = part,
+		flags     = {.Owns_Src},
+		allocator = context.allocator,
+	}
+	defer tape.destroy_document(&orig)
+
+	for limit in 0 ..< 6 {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		fa := Fail_After{backing = mem.tracking_allocator(&track), allow = limit}
+		cloned, cerr := tape.clone_document(&orig, {fail_proc, &fa})
+		testing.expect_value(t, cerr, runtime.Allocator_Error.Out_Of_Memory)
+		testing.expect(t, cloned.nodes == nil && cloned.partial == nil && cloned.ext == nil)
+		testing.expect_value(t, len(track.allocation_map), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+
+	// Full `.Owns_Src` clone copies `src` and destroys cleanly.
+	full_clone, ferr := tape.clone_document(&orig, context.allocator)
+	testing.expect(t, ferr == nil && raw_data(full_clone.src) != raw_data(orig.src) && string(full_clone.src) == "true")
+	tape.destroy_document(&full_clone)
+	tape.destroy_document(&full_clone)
+
+	// `.Borrowed` + non-nil `partial` clone preserves `.Borrowed`, borrows backing slices, and clones only `partial`.
+	bpart, bperr := tape.partial_block(1, 1, 0, 0, 0, .Last, context.allocator)
+	testing.expect(t, bperr == nil && bpart != nil)
+	bpart.starts[0], bpart.starts[1] = 0, 1
+	bpart.kept, bpart.missing, bpart.names = orig.partial.kept, orig.partial.missing, orig.partial.names
+	borrowed := tape.Document {
+		src       = orig.src,
+		nodes     = orig.nodes,
+		facts     = orig.facts,
+		counts    = orig.counts,
+		ext       = orig.ext,
+		partial   = bpart,
+		flags     = {.Borrowed},
+		allocator = context.allocator,
+	}
+	defer tape.destroy_document(&borrowed)
+	bclone, bcerr := tape.clone_document(&borrowed, context.allocator)
+	testing.expect(t, bcerr == nil && .Borrowed in bclone.flags)
+	testing.expect(t, raw_data(bclone.nodes) == raw_data(orig.nodes) && bclone.ext == orig.ext)
+	testing.expect(t, bclone.partial != nil && bclone.partial != borrowed.partial)
+	testing.expect(t, raw_data(bclone.partial.kept) == raw_data(orig.partial.kept))
+	tape.destroy_document(&bclone)
+	tape.destroy_document(&bclone)
+
+	// `ext_make` across `Html_Ext` and `Tabular_Ext`, plus `nil_allocator` failure.
+	hext, herr := tape.ext_make({
+		format = tape.Html_Ext{ends = []tape.Html_End{{node = tape.ROOT, end = 4}}, infer = true},
+	}, context.allocator)
+	testing.expect(t, herr == nil && hext != nil)
+	free(hext, context.allocator)
+	_, nil_ext_err := tape.ext_make({
+		format = tape.Tabular_Ext{tables = []tape.Table{{node = tape.ROOT, width = 1}}},
+	}, mem.nil_allocator())
+	testing.expect_value(t, nil_ext_err, runtime.Allocator_Error.Out_Of_Memory)
 }

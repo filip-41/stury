@@ -98,7 +98,7 @@ text_next :: proc "contextless" (r: ^Text_Run) -> ([]u8, bool) #no_bounds_check 
 		if !chunk_next(r) {
 			return nil, false
 		}
-		return tape.lax_utf8_piece(r.src, &r.pos, r.end, r.scratch[:]), true
+		return tape.lax_utf8_piece(r.src, &r.pos, r.end), true
 	}
 	return nil, false
 }

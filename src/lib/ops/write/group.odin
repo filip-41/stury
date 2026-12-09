@@ -131,7 +131,7 @@ group_members :: proc(
 			key_node := doc.nodes[g.first_key]
 			_ = gb_emit_node(&st, g.first_key, key_node) or_return
 
-			is_text := tape.is_text_key(key_node)
+			is_text := tape.is_doc_text_key(doc, key_node)
 			pushed_seg := false
 			if need_path && !is_text {
 				gb_push_path_key(doc, key_node, &st.gs.key_a, &path_text, &path_spans) or_return

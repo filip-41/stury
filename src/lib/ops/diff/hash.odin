@@ -48,7 +48,7 @@ Hash_Frame :: struct {
 }
 
 when size_of(int) == 8 {
-	#assert(size_of(Hash_Frame) == 136)
+	#assert(size_of(Hash_Frame) == 112)
 }
 
 @(private = "file")

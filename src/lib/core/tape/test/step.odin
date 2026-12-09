@@ -372,4 +372,242 @@ a_paths_pointer_escapes_its_names :: proc(t: ^testing.T) {
 	oom_ptr, oom_err := tape.pointer_of(steps[:], runtime.nil_allocator())
 	testing.expect_value(t, oom_err, runtime.Allocator_Error.Out_Of_Memory)
 	testing.expect_value(t, oom_ptr, "")
+
+	// Extra `pointer_of` boundaries: `Index(min(int))`, `Slice`, `Descend`.
+	edge_steps := [?]tape.Step{tape.Index(min(int)), tape.Slice{lo = 1, hi = 3}, tape.Descend{}}
+	eptr, eerr := tape.pointer_of(edge_steps[:], context.allocator)
+	defer delete(eptr)
+	testing.expect_value(t, eerr, nil)
+	when size_of(int) == 8 {
+		testing.expect_value(t, eptr, "/-9223372036854775808//")
+	} else {
+		testing.expect_value(t, eptr, "/-2147483648//")
+	}
+}
+
+@(test)
+step_path_and_dups_regressions :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Extreme `index_in` and `slice_cut` boundaries.
+	at_min, ok_min := tape.index_in(min(i64), max(u64))
+	testing.expect(t, ok_min && at_min == max(u64) - (u64(1) << 63))
+	_, ok_min_oob := tape.index_in(min(i64), (u64(1) << 63) - 1)
+	testing.expect(t, !ok_min_oob)
+	testing.expect_value(t, tape.slice_cut(tape.Slice{lo = max(i32), hi = nil, limit = max(i32)}), u64(max(i32)) * 2)
+	testing.expect_value(t, tape.slice_cut(tape.Slice{lo = 2, hi = nil, limit = -5}), max(u64))
+
+	// Out-of-range `Duplicates` rejected by `validate_dups`/`path_dups` and clamped to `.Last` by `read_dups`.
+	ahead := tape.Format{name = "ahead", caps = {.Names_Ahead}, dups = .First}
+	bad_opts := tape.Options{dups = tape.Duplicates(99)}
+	testing.expect(t, !tape.validate_dups(&ahead, bad_opts))
+	testing.expect(t, !tape.validate_dups(nil, bad_opts))
+	testing.expect(t, !tape.path_dups(&ahead, bad_opts))
+
+	// `answer_node` handles valid `.Found`, non-`.Found`, and underflow spans without wrapping `Node.n`.
+	good := tape.Span_Answer{lo = 10, hi = 17, kind = .String, outcome = .Found, spelling = tape.SPELLING_DECODE, head = 1, tail = 1}
+	gn := tape.answer_node(good)
+	testing.expect(t, gn.lo == 11 && gn.n == 5 && gn.kind == .String && gn.role == .Value && gn.spelling == tape.SPELLING_DECODE)
+	testing.expect_value(t, tape.answer_node({lo = 10, hi = 17, kind = .String, outcome = .Missing}), tape.Node{})
+	testing.expect_value(t, tape.answer_node({lo = 10, hi = 17, kind = .String, outcome = .Wrong_Kind}), tape.Node{})
+	testing.expect_value(t, tape.answer_node({lo = 20, hi = 10, kind = .String, outcome = .Found}), tape.Node{})
+	testing.expect_value(t, tape.answer_node({lo = 10, hi = 11, kind = .String, outcome = .Found, head = 1, tail = 1}), tape.Node{})
+
+	// `steps_equal` and `steps_prefix` across all 5 `Step` variants and `Maybe(i32)` nil vs 0.
+	a := []tape.Step{tape.Name("k"), tape.Index(-1), tape.All{limit = 2}, tape.Slice{lo = 0, hi = nil, limit = 1}, tape.Descend{}}
+	b := []tape.Step{tape.Name("k"), tape.Index(-1), tape.All{limit = 2}, tape.Slice{lo = 0, hi = nil, limit = 1}, tape.Descend{}}
+	c := []tape.Step{tape.Name("k"), tape.Index(-1), tape.All{limit = 2}, tape.Slice{lo = 0, hi = 0, limit = 1}, tape.Descend{}}
+	testing.expect(t, tape.steps_equal(nil, nil))
+	testing.expect(t, tape.steps_equal(a, b))
+	testing.expect(t, !tape.steps_equal(a, c))
+	testing.expect(t, !tape.steps_equal(a, a[:4]))
+	testing.expect(t, tape.steps_prefix(nil, a))
+	testing.expect(t, tape.steps_prefix(a[:3], a))
+	testing.expect(t, tape.steps_prefix(a, b))
+	testing.expect(t, !tape.steps_prefix(a, a[:3]))
+	testing.expect(t, !tape.steps_prefix(c[:4], a))
+}
+
+@(test)
+stream_text_and_lax_helpers :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. `lax_utf8_piece`: long ASCII (>32 B), valid UTF-8, leading/mid/trailing/consecutive bad bytes, truncated sequence.
+	raw := []u8{
+		0xFF, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p',
+		'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5', '6',
+		0xC3, 0xA9, // U+00E9
+		0x80, 0xFE, // consecutive invalid bytes
+		0xE2, 0x82, // truncated 3-byte sequence at end
+	}
+	want := "\uFFFDabcdefghijklmnopqrstuvwxyz0123456\u00E9\uFFFD\uFFFD\uFFFD"
+	pos := u64(0)
+	out: [128]u8
+	w := 0
+	for pos < u64(len(raw)) {
+		piece := tape.lax_utf8_piece(raw, &pos, u64(len(raw)))
+		w += copy(out[w:], piece)
+	}
+	testing.expect_value(t, string(out[:w]), want)
+
+	// 2. `lax_text_decode`, `lax_same_text`, `lax_key_hash` (including `SPELLING_LAX` alone without `SPELLING_DECODE` and OOB spans).
+	tok_lax := tape.Token{lo = 0, n = u32(len(raw)), kind = .String, spelling = tape.SPELLING_LAX}
+	tok_want := tape.Token{lo = 0, n = u32(len(want)), kind = .String}
+	dec, ok := tape.lax_text_decode(raw, tok_lax, out[:len(want)])
+	testing.expect(t, ok && dec == want)
+	_, short_ok := tape.lax_text_decode(raw, tok_lax, out[:len(want) - 1])
+	testing.expect(t, !short_ok)
+	_, oob_ok := tape.lax_text_decode(raw, {lo = 0, n = u32(len(raw) + 1), kind = .String}, out[:])
+	testing.expect(t, !oob_ok)
+	testing.expect(t, tape.lax_same_text(raw, tok_lax, transmute([]u8)want, tok_want))
+	testing.expect(t, !tape.lax_same_text(raw, tok_lax, transmute([]u8)want[:len(want) - 1], {n = u32(len(want) - 1), kind = .String}))
+	testing.expect_value(t, tape.lax_key_hash(raw, tok_lax), tape.text_hash(transmute([]u8)want))
+	testing.expect_value(t, tape.lax_key_hash(raw, {lo = u64(len(raw) + 1), n = 1, kind = .String}), tape.text_hash(nil))
+
+	// 3. `stream_text_decoded`, `stream_same_text`, `stream_key_hash` across chunk splits and prefix mismatches.
+	Stream :: struct {
+		chunks: [][]u8,
+		i:      int,
+	}
+	s_init :: proc "contextless" (src: []u8, tok: tape.Token) -> Stream {
+		_ = src
+		switch tok.lo {
+		case 0:
+			@(static) c0 := [4][]u8{{}, {'a', 'b'}, {}, {'c'}}
+			return {chunks = c0[:]}
+		case 1:
+			@(static) c1 := [3][]u8{{'a'}, {'b', 'c'}, {}}
+			return {chunks = c1[:]}
+		case 2:
+			@(static) c2 := [2][]u8{{'a'}, {'b'}}
+			return {chunks = c2[:]}
+		}
+		return {}
+	}
+	s_next :: proc "contextless" (r: ^Stream) -> ([]u8, bool) {
+		if r.i >= len(r.chunks) {
+			return nil, false
+		}
+		c := r.chunks[r.i]
+		r.i += 1
+		return c, true
+	}
+	r0 := s_init(nil, {lo = 0})
+	exact: [3]u8
+	s_ok_str, s_ok := tape.stream_text_decoded(&r0, exact[:], s_next)
+	testing.expect(t, s_ok && s_ok_str == "abc")
+	r0_short := s_init(nil, {lo = 0})
+	_, s_short := tape.stream_text_decoded(&r0_short, exact[:2], s_next)
+	testing.expect(t, !s_short)
+	r_empty := s_init(nil, {lo = 9})
+	s_emp, s_emp_ok := tape.stream_text_decoded(&r_empty, nil, s_next)
+	testing.expect(t, s_emp_ok && s_emp == "")
+
+	d0 := tape.Token{lo = 0, n = 3, kind = .String, spelling = tape.SPELLING_DECODE}
+	d1 := tape.Token{lo = 1, n = 3, kind = .String, spelling = tape.SPELLING_DECODE}
+	d2 := tape.Token{lo = 2, n = 2, kind = .String, spelling = tape.SPELLING_DECODE}
+	testing.expect(t, tape.stream_same_text(nil, d0, nil, d1, s_init, s_next))
+	testing.expect(t, !tape.stream_same_text(nil, d0, nil, d2, s_init, s_next))
+	testing.expect(t, !tape.stream_same_text(nil, d2, nil, d0, s_init, s_next))
+	testing.expect_value(t, tape.stream_key_hash(nil, d0, s_init, s_next), tape.text_hash(transmute([]u8)string("abc")))
+	testing.expect_value(t, tape.stream_key_hash(nil, d1, s_init, s_next), tape.text_hash(transmute([]u8)string("abc")))
+}
+
+@(test)
+format_options_refused_and_format_reads_guards :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. `options_refused`: nil format, out-of-range `dups`, `refuses`, and every `Options_Family` arm including `.Html`.
+	testing.expect_value(t, tape.options_refused(nil, {}), tape.Error(tape.Bad_Option{"spec"}))
+	f_none := tape.Format{options = .None, refuses = {.Invalid_Utf8}}
+	f_dsv := tape.Format{options = .Dsv}
+	f_xml := tape.Format{options = .Xml}
+	f_html := tape.Format{options = .Html}
+	f_yaml := tape.Format{options = .Yaml}
+	f_sheet := tape.Format{options = .Sheet}
+
+	testing.expect_value(t, tape.options_refused(&f_none, {dups = tape.Duplicates(99)}), tape.Error(tape.Bad_Option{"dups"}))
+	testing.expect_value(t, tape.options_refused(&f_none, {tolerate = {.Invalid_Utf8}}), tape.Error(tape.Bad_Option{"tolerate"}))
+	testing.expect_value(t, tape.options_refused(&f_none, {}), nil)
+	testing.expect_value(t, tape.options_refused(&f_none, {format = tape.Dsv_Options{}}), tape.Error(tape.Bad_Option{"format"}))
+
+	testing.expect_value(t, tape.options_refused(&f_dsv, {format = tape.Dsv_Options{}}), nil)
+	testing.expect_value(t, tape.options_refused(&f_dsv, {format = tape.Xml_Options{}}), tape.Error(tape.Bad_Option{"format"}))
+
+	testing.expect_value(t, tape.options_refused(&f_xml, {format = tape.Xml_Options{infer = true, arrays = .Always}}), nil)
+	testing.expect_value(t, tape.options_refused(&f_xml, {format = tape.Xml_Options{root = "r"}}), tape.Error(tape.Bad_Option{"format"}))
+	testing.expect_value(t, tape.options_refused(&f_xml, {format = tape.Xml_Options{arrays = tape.Xml_Arrays(99)}}), tape.Error(tape.Bad_Option{"format"}))
+
+	testing.expect_value(t, tape.options_refused(&f_html, {format = tape.Xml_Options{infer = true, arrays = .Auto}}), nil)
+	testing.expect_value(t, tape.options_refused(&f_html, {format = tape.Xml_Options{arrays = .Always}}), tape.Error(tape.Bad_Option{"format"}))
+	testing.expect_value(t, tape.options_refused(&f_html, {format = tape.Xml_Options{arrays = .Schema}}), tape.Error(tape.Bad_Option{"format"}))
+	testing.expect_value(t, tape.options_refused(&f_html, {format = tape.Xml_Options{root = "r"}}), tape.Error(tape.Bad_Option{"format"}))
+
+	testing.expect_value(t, tape.options_refused(&f_yaml, {format = tape.Yaml_Options{dialect = .Yaml_1_1}}), nil)
+	testing.expect_value(t, tape.options_refused(&f_yaml, {format = tape.Yaml_Options{dialect = tape.Yaml_Dialect(99)}}), tape.Error(tape.Bad_Option{"format"}))
+
+	testing.expect_value(t, tape.options_refused(&f_sheet, {format = tape.Sheet_Options{no_header = true}}), nil)
+	testing.expect_value(t, tape.options_refused(&f_sheet, {format = tape.Yaml_Options{}}), tape.Error(tape.Bad_Option{"format"}))
+
+	// 2. `format_reads`: nil format, below `first`, and `first + 256` (16-bit truncation regression) all return `Bad_Option{"spec"}`.
+	Test_Spec :: enum u8 { A, B }
+	Test_Recs :: struct {
+		using records: tape.Records,
+		spec:          Test_Spec,
+	}
+	FIRST :: tape.Format_Id(10)
+	v_fn :: proc(src: []u8, spec: Test_Spec, opts: tape.Options, a: runtime.Allocator) -> tape.Error {
+		_, _, _, _ = src, spec, opts, a
+		return nil
+	}
+	b_fn :: proc(src: []u8, spec: Test_Spec, opts: tape.Options, a: runtime.Allocator) -> (tape.Document, tape.Error) {
+		_, _, _, _ = src, spec, opts, a
+		return {}, nil
+	}
+	f_fn :: proc(src: []u8, path: []tape.Step, spec: Test_Spec, read: tape.Read_Options, opts: tape.Options, a: runtime.Allocator) -> (tape.Span_Answer, tape.Error) {
+		_, _, _, _, _, _ = src, path, spec, read, opts, a
+		return {outcome = .Found}, nil
+	}
+	s_fn :: proc(src: []u8, demand: ^tape.Demand, spec: Test_Spec, read: tape.Read_Options, opts: tape.Options, a: runtime.Allocator) -> (tape.Document, tape.Error) {
+		_, _, _, _, _, _ = src, demand, spec, read, opts, a
+		return {}, nil
+	}
+	ro_fn :: proc(src: []u8, framing: tape.Framing, spec: Test_Spec, opts: tape.Options, path: []tape.Step) -> Test_Recs {
+		_, _, _, _ = src, framing, opts, path
+		return {spec = spec}
+	}
+	rv_fn :: proc(r: ^Test_Recs, out: []tape.Record, a: runtime.Allocator) -> int {
+		_, _, _ = r, out, a
+		return 0
+	}
+	rf_fn :: proc(r: ^Test_Recs, path: []tape.Step, out: []tape.Record, ans: []tape.Span_Answer, read: tape.Read_Options, a: runtime.Allocator) -> int {
+		_, _, _, _, _, _ = r, path, out, ans, read, a
+		return 0
+	}
+	rs_fn :: proc(r: ^Test_Recs, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read: tape.Read_Options, a: runtime.Allocator) -> int {
+		_, _, _, _, _, _ = r, demand, out, docs, read, a
+		return 0
+	}
+	reads := tape.format_reads(Test_Spec, FIRST, v_fn, b_fn, f_fn, s_fn, Test_Recs, ro_fn, rv_fn, rf_fn, rs_fn)
+
+	bad_low := tape.Format{id = FIRST - 1}
+	bad_hi := tape.Format{id = FIRST + 2}
+	bad_trunc := tape.Format{id = FIRST + 256} // u8(256) == 0 would previously truncate to `.A`
+	good_b := tape.Format{id = FIRST + 1}
+
+	for bad in ([]^tape.Format{nil, &bad_low, &bad_hi, &bad_trunc}) {
+		testing.expect_value(t, reads.validate(bad, nil, {}, context.allocator), tape.Error(tape.Bad_Option{"spec"}))
+		_, berr := reads.build(bad, nil, {}, context.allocator)
+		testing.expect_value(t, berr, tape.Error(tape.Bad_Option{"spec"}))
+		_, ferr := reads.find(bad, nil, nil, {}, {}, context.allocator)
+		testing.expect_value(t, ferr, tape.Error(tape.Bad_Option{"spec"}))
+		_, serr := reads.scan(bad, nil, nil, {}, {}, context.allocator)
+		testing.expect_value(t, serr, tape.Error(tape.Bad_Option{"spec"}))
+		recs, rerr := reads.records(bad, nil, .Lines, {}, nil, context.allocator)
+		testing.expect(t, rerr == nil && recs != nil && recs.at == .Done && recs.err == tape.Error(tape.Bad_Option{"spec"}))
+		tape.destroy_records(recs)
+	}
+	testing.expect_value(t, reads.validate(&good_b, nil, {}, context.allocator), nil)
+	_, oom_rerr := reads.records(&good_b, nil, .Lines, {}, nil, runtime.nil_allocator())
+	testing.expect_value(t, oom_rerr, runtime.Allocator_Error.Out_Of_Memory)
 }

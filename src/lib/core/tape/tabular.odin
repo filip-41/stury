@@ -3,7 +3,7 @@ package tape
 import "base:intrinsics"
 import "base:runtime"
 
-// Readers for `Tabular_Ext` (CSV/TSV) tables and their header-named rows.
+// Readers and builder (`make_tabular_ext`) for `Tabular_Ext` tables (DSV, Arrow, Parquet, Sheet) and their header-named rows.
 
 // Returns the table whose subtree `[t.node, t.node + n)` contains `at`, or false if `at` is outside every table.
 @(private)
@@ -156,8 +156,8 @@ row_cells :: #force_inline proc "contextless" (doc: ^Document, keys: u32, at: No
 }
 
 // Fast leaf lookup of a header-named cell in row `at` of table `t`, given the already-extracted `Tabular_Ext`.
-// Skips `row_policy` when `t.unique_keys` is set, defers `row_cells` until a match to keep register pressure low and
-// avoid loading `doc.nodes[at]` on misses, and tail-calls `row_member_linear` (unslotted) or `row_member_slow`.
+// Skips `row_policy` when `t.unique_keys` is set, defers `doc.nodes[at].n` until a match to keep register pressure
+// low and avoid loading `doc.nodes[at]` on misses, and tail-calls `row_member_linear` (unslotted) or `row_member_slow`.
 // Invariant: `t.slots_len` is 0 or a power of two with an empty slot, and slot entries `1..=t.keys_n` index `ext.keys[t.keys_lo:]`.
 @(private)
 row_member_ext :: #force_inline proc "contextless" (doc: ^Document, ext: ^Tabular_Ext, t: ^Table, at: Node_Index, name: string, dups: Duplicates) -> (Node_Index, Presence) #no_bounds_check {
@@ -185,8 +185,8 @@ row_member_ext :: #force_inline proc "contextless" (doc: ^Document, ext: ^Tabula
 					return row_member_slow(doc, t, at, name, dups)
 				}
 				if int(key_n) == name_len && raw_key_eq_short(src[kp.lo:], name_p, name_len) {
-					if int(col) < row_cells(doc, t.keys_n, at) {
-						return at + 1 + col, .Found
+					if slot < doc.nodes[at].n {
+						return at + Node_Index(slot), .Found
 					}
 					return NO_NODE, .Missing
 				}
@@ -213,7 +213,7 @@ row_member_linear :: #force_no_inline proc "contextless" (doc: ^Document, t: ^Ta
 			return row_member_slow(doc, t, at, name, dups)
 		}
 		if int(key_n) == name_len && raw_key_eq_short(src[kp.lo:], name_p, name_len) {
-			if col < row_cells(doc, t.keys_n, at) {
+			if u32(col) + 1 < doc.nodes[at].n {
 				return at + 1 + Node_Index(col), .Found
 			}
 			return NO_NODE, .Missing
@@ -228,53 +228,76 @@ row_member_slow :: #force_no_inline proc "contextless" (doc: ^Document, t: ^Tabl
 	return row_member(doc, t^, at, name, row_policy(doc, dups))
 }
 
-// Looks up header `name` in row `at` of table `t` under `dups`, using the table's hash slots when they are sufficient.
+// Looks up header `name` in row `at` of table `t` under `dups`, using the table's hash slots when present.
 // Invariant: `doc.ext.format` holds `Tabular_Ext`, `t.slots_len` is 0 or a power of two with an empty slot, and `cells <= t.keys_n`.
 @(private)
 row_member :: proc "contextless" (doc: ^Document, t: Table, at: Node_Index, name: string, dups: Duplicates) -> (Node_Index, Presence) #no_type_assert #no_bounds_check {
 	cells := row_cells(doc, t.keys_n, at)
 	keys := table_keys_at(doc, t.keys_lo, t.keys_n)
-	// Hash slots map each key to its first column, which is authoritative whenever keys are unique or policy != .Last.
-	if t.slots_len != 0 && (t.unique_keys || dups != .Last) {
+	// Hash slots map each distinct key to its first column; under `.Last` on duplicate headers, a hit bounds the reverse scan.
+	if t.slots_len != 0 {
 		slots := doc.ext.format.(Tabular_Ext).slots[t.slots_lo:][:t.slots_len]
 		mask := t.slots_len - 1
 		for i := text_hash(transmute([]u8)name) & mask; slots[i] != 0; i = (i + 1) & mask {
 			col := Node_Index(slots[i]) - 1
 			if doc_names(doc, keys[col], name) {
-				if int(col) < cells {
+				if int(col) >= cells {
+					return NO_NODE, .Missing
+				}
+				if t.unique_keys || dups != .Last {
 					return at + 1 + col, .Found
 				}
-				break
+				for j := cells - 1; j > int(col); j -= 1 {
+					if doc_names(doc, keys[j], name) {
+						return at + 1 + Node_Index(j), .Found
+					}
+				}
+				return at + 1 + col, .Found
 			}
 		}
 		return NO_NODE, .Missing
 	}
-	found := NO_NODE
-	for j in 0 ..< cells {
-		if doc_names(doc, keys[j], name) {
-			found = at + 1 + Node_Index(j)
-			if dups != .Last || t.unique_keys {
-				break
+	if dups == .Last && !t.unique_keys {
+		for j := cells - 1; j >= 0; j -= 1 {
+			if doc_names(doc, keys[j], name) {
+				return at + 1 + Node_Index(j), .Found
 			}
 		}
+		return NO_NODE, .Missing
 	}
-	return found, .Found if found != NO_NODE else .Missing
+	for j in 0 ..< cells {
+		if doc_names(doc, keys[j], name) {
+			return at + 1 + Node_Index(j), .Found
+		}
+	}
+	return NO_NODE, .Missing
 }
 
 // Counts the distinct keys visible in row `at` of table `t`. Invariant: `at` is a valid row of `t` in `doc.nodes`.
 @(private)
-row_length :: proc "contextless" (doc: ^Document, t: Table, at: Node_Index) -> int #no_bounds_check {
+row_length :: proc "contextless" (doc: ^Document, t: Table, at: Node_Index) -> int #no_type_assert #no_bounds_check {
 	cells := row_cells(doc, t.keys_n, at)
-	if t.unique_keys {
+	if t.unique_keys || row_policy(doc, .Default) == .Group {
 		return cells
 	}
-	c := Children{container = at, next = at + 1, keys_lo = t.keys_lo, keys_n = t.keys_n}
-	policy := row_policy(doc, .Default)
-	for {
-		if _, p := next_cell(doc, &c, policy); p != .Found {
-			return int(c.place)
+	if t.slots_len != 0 {
+		slots := doc.ext.format.(Tabular_Ext).slots[t.slots_lo:][:t.slots_len]
+		count := 0
+		for slot in slots {
+			if slot != 0 && int(slot - 1) < cells {
+				count += 1
+			}
+		}
+		return count
+	}
+	keys := table_keys_at(doc, t.keys_lo, t.keys_n)
+	count := 0
+	for j in 0 ..< cells {
+		if !cell_dropped(doc, keys, j, cells, .First) {
+			count += 1
 		}
 	}
+	return count
 }
 
 // Advances a `Children` cursor over a tabular row, yielding each cell directly when headers are unique and unnamed,
@@ -310,24 +333,25 @@ next_cell_slow :: #force_no_inline proc "contextless" (doc: ^Document, c: ^Child
 	keys := table_keys_at(doc, c.keys_lo, c.keys_n)
 	cells := Node_Index(row_cells(doc, c.keys_n, c.container))
 	kept := table_kept(doc)
+	policy := row_policy(doc, dups)
 	for c.next < c.container + 1 + cells {
 		j := c.next - c.container - 1
 		value = c.next
 		k := keys[j]
 		c.next += 1
 		if c.named {
-			if !doc_names(doc, k, c.name) || !c.once && kept != .All && cell_dropped(doc, keys, int(j), int(cells), kept) {
+			if !doc_names(doc, k, c.name) || kept != .All && cell_dropped(doc, keys, int(j), int(cells), kept) {
 				continue
 			}
-		} else if !c.once && kept == .Last {
+		} else if kept == .Last {
 			if cell_dropped(doc, keys, int(j), int(cells), kept) {
 				continue
 			}
-		} else if !c.once && dups != .Group {
+		} else if policy != .Group {
 			if cell_dropped(doc, keys, int(j), int(cells), .First) {
 				continue
 			}
-			if dups != .First {
+			if policy != .First {
 				for o in j + 1 ..< cells {
 					if doc_same_keys(doc, keys[o], k) {
 						value = c.container + 1 + o
@@ -348,59 +372,10 @@ cell_key :: proc "contextless" (r: Reader, c: Children) -> Token #no_bounds_chec
 	return table_keys_at(r.doc, c.keys_lo, c.keys_n)[c.next - c.container - 2]
 }
 
-@(private = "file")
-Tabular_Text_Run :: struct {
-	src:     []u8,
-	pos:     u64,
-	end:     u64,
-	lax:     bool,
-	scratch: [4]u8,
-}
-
-@(private = "file")
-tabular_text_run :: proc "contextless" (src: []u8, t: Token) -> Tabular_Text_Run {
-	if t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo {
-		return {}
-	}
-	return Tabular_Text_Run{
-		src = src,
-		pos = t.lo,
-		end = t.lo + u64(t.n),
-		lax = t.spelling & SPELLING_LAX != 0,
-	}
-}
-
-@(private = "file")
-tabular_text_next :: proc "contextless" (r: ^Tabular_Text_Run) -> ([]u8, bool) #no_bounds_check {
-	if r.pos >= r.end {
-		return nil, false
-	}
-	if r.lax {
-		return lax_utf8_piece(r.src, &r.pos, r.end, r.scratch[:]), true
-	}
-	piece := r.src[r.pos:r.end]
-	r.pos = r.end
-	return piece, true
-}
-
-@(private = "file")
-tabular_key_hash :: proc "contextless" (backing: []u8, k: Node) -> u32 {
-	if k.spelling & SPELLING_LAX == 0 {
-		return text_hash(backing[k.lo:][:k.n])
-	}
-	return stream_key_hash(backing, k, tabular_text_run, tabular_text_next)
-}
-
-@(private = "file")
-tabular_key_same :: proc "contextless" (backing: []u8, a, b: Node) -> bool {
-	if (a.spelling | b.spelling) & SPELLING_LAX == 0 {
-		return string(backing[a.lo:][:a.n]) == string(backing[b.lo:][:b.n])
-	}
-	return stream_same_text(backing, a, backing, b, tabular_text_run, tabular_text_next)
-}
-
-// Builds a single-table `Tabular_Ext` (with an optional linear-probing hash table for >= 8 columns)
+// Builds a single-table `Tabular_Ext` (with a linear-probing hash table for >= `SMALL_OBJECT` columns)
 // from pre-built header `keys` whose byte spans lie in `backing`.
+// Preconditions: `keys` are raw byte spans or `SPELLING_DECODE | SPELLING_LAX` (tolerated UTF-8; format-escaped
+// keys are not decoded here). Records `dups` and `unique_keys`, but does not enforce `.Refuse` (callers check beforehand).
 @(require_results)
 make_tabular_ext :: proc(
 	backing: []u8,
@@ -414,36 +389,58 @@ make_tabular_ext :: proc(
 		return nil, .Out_Of_Memory
 	}
 	slots_len := 0
-	if ncols >= 8 {
+	if ncols >= SMALL_OBJECT {
 		slots_len = table_size(ncols)
 		if slots_len == 0 || u64(slots_len) > u64(max(u32)) {
 			return nil, .Out_Of_Memory
 		}
 	}
-	slots: []u32
-	if slots_len > 0 {
-		slots = alloc_slice(u32, slots_len, allocator) or_return
+	#assert(align_of(Node) >= align_of(Table) && align_of(Table) >= align_of(u32))
+	#assert(size_of(Node) % align_of(Table) == 0 && size_of(Table) % align_of(u32) == 0)
+	align := max(align_of(Doc_Ext), align_of(Node))
+	keys_at := (size_of(Doc_Ext) + align_of(Node) - 1) & ~int(align_of(Node) - 1)
+	if ncols > (max(int) - keys_at - size_of(Table)) / size_of(Node) {
+		return nil, .Out_Of_Memory
 	}
-	defer delete(slots, allocator)
+	table_at := keys_at + ncols * size_of(Node)
+	slots_at := table_at + size_of(Table)
+	if slots_len > (max(int) - slots_at) / size_of(u32) {
+		return nil, .Out_Of_Memory
+	}
+	size := slots_at + slots_len * size_of(u32)
+	raw := alloc_exact(size, align, allocator) or_return
+	base := raw_data(raw)
+	ext = (^Doc_Ext)(base)
+	ext^ = {}
+	placed_keys: []Node
+	if ncols > 0 {
+		placed_keys = ([^]Node)(base[keys_at:])[:ncols]
+		copy(placed_keys, keys)
+	}
+	placed_slots: []u32
+	if slots_len > 0 {
+		placed_slots = ([^]u32)(base[slots_at:])[:slots_len]
+		runtime.mem_zero(raw_data(placed_slots), slots_len * size_of(u32))
+	}
 
 	unique := true
 	if slots_len > 0 {
 		mask := u32(slots_len - 1)
-		next_k: for k, ci in keys {
-			h := tabular_key_hash(backing, k) & mask
-			for ; slots[h] != 0; h = (h + 1) & mask {
-				other := keys[slots[h] - 1]
-				if tabular_key_same(backing, k, other) {
+		next_k: for k, ci in placed_keys {
+			h := lax_key_hash(backing, k) & mask
+			for ; placed_slots[h] != 0; h = (h + 1) & mask {
+				other := placed_keys[placed_slots[h] - 1]
+				if lax_same_text(backing, k, backing, other) {
 					unique = false
 					continue next_k
 				}
 			}
-			slots[h] = u32(ci + 1)
+			placed_slots[h] = u32(ci + 1)
 		}
 	} else {
 		outer: for i in 0 ..< ncols {
 			for j in 0 ..< i {
-				if tabular_key_same(backing, keys[i], keys[j]) {
+				if lax_same_text(backing, placed_keys[i], backing, placed_keys[j]) {
 					unique = false
 					break outer
 				}
@@ -451,7 +448,8 @@ make_tabular_ext :: proc(
 		}
 	}
 
-	tbl := [1]Table{{
+	placed_tables := ([^]Table)(base[table_at:])[:1]
+	placed_tables[0] = Table{
 		node        = ROOT,
 		keys_lo     = 0,
 		keys_n      = u32(ncols),
@@ -460,13 +458,12 @@ make_tabular_ext :: proc(
 		slots_lo    = 0,
 		slots_len   = u32(slots_len),
 		unique_keys = b32(ncols > 0 && unique),
-	}}
-	return ext_make({
-		format = Tabular_Ext{
-			tables = tbl[:],
-			keys   = keys,
-			slots  = slots,
-			dups   = dups,
-		},
-	}, allocator)
+	}
+	ext.format = Tabular_Ext{
+		tables = placed_tables,
+		keys   = placed_keys,
+		slots  = placed_slots,
+		dups   = dups,
+	}
+	return ext, nil
 }

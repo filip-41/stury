@@ -15,7 +15,7 @@ Document :: struct {
 	format:     ^Format,
 	partial:    ^Partial, // path-scan metadata (answers, kept indices, missing names); nil for full builds
 	ext:        ^Doc_Ext, // optional per-format side tables, held spans, and origin; nil when unused
-	present:    Facts, // bitset of fact kinds present in `facts`
+	present:    Facts, // bitset of fact kinds present in `facts` (plus `.Namespace` when names are namespaced)
 	flags:      Doc_Flags,
 	facts:      []Fact, // sorted by node, then source order
 	counts:     []Child_Count, // sorted by node; only for containers whose inline `spelling` count saturated
@@ -23,8 +23,9 @@ Document :: struct {
 	allocator:  runtime.Allocator,
 }
 
-// 120 B on 64-bit targets, with `partial` and `counts` held inline, by decision.
+// 120 B on 64-bit targets, with hot read fields in cache line 0 (0..63) and `facts` starting cache line 1.
 #assert(size_of(rawptr) != 8 || size_of(Document) == 120)
+#assert(size_of(rawptr) != 8 || offset_of(Document, facts) == 64)
 
 destroy :: proc {
 	destroy_document,
@@ -77,28 +78,32 @@ destroy_document :: proc(doc: ^Document) {
 
 // Deep-copies `doc` into `allocator` (including `src` when `.Owns_Src` is set). A `.Borrowed` query document
 // continues borrowing its backing nodes and clones only its `partial` answers. Leaves nothing allocated on error.
+@(require_results)
 clone_document :: proc(doc: ^Document, allocator := context.allocator) -> (c: Document, err: runtime.Allocator_Error) {
-	c = doc^
-	c.allocator, c.partial = allocator, nil
+	if doc == nil {
+		return {}, nil
+	}
+	out := doc^
+	out.allocator, out.partial = allocator, nil
 	if .Borrowed not_in doc.flags {
-		c.flags -= {.Mapped_Nodes}
-		c.nodes, c.facts, c.counts, c.ext = nil, nil, nil, nil
+		out.flags -= {.Mapped_Nodes}
+		out.nodes, out.facts, out.counts, out.ext = nil, nil, nil, nil
 		if .Owns_Src in doc.flags {
-			c.src = nil
+			out.src = nil
 		}
 	}
 	defer if err != nil {
-		destroy_document(&c)
+		destroy_document(&out)
 	}
 	if .Borrowed not_in doc.flags {
-		c.nodes = clone_list(doc.nodes, allocator) or_return
-		c.facts = clone_list(doc.facts, allocator) or_return
-		c.counts = clone_list(doc.counts, allocator) or_return
+		out.nodes = clone_list(doc.nodes, allocator) or_return
+		out.facts = clone_list(doc.facts, allocator) or_return
+		out.counts = clone_list(doc.counts, allocator) or_return
 		if .Owns_Src in doc.flags {
-			c.src = clone_list(doc.src, allocator) or_return
+			out.src = clone_list(doc.src, allocator) or_return
 		}
 		if doc.ext != nil {
-			c.ext = ext_make(doc.ext^, allocator) or_return
+			out.ext = ext_make(doc.ext^, allocator) or_return
 		}
 	}
 	if x := doc.partial; x != nil {
@@ -114,23 +119,34 @@ clone_document :: proc(doc: ^Document, allocator := context.allocator) -> (c: Do
 		} else {
 			y.kept, y.missing, y.names = x.kept, x.missing, x.names
 		}
-		c.partial = y
+		out.partial = y
 	}
-	return
+	return out, nil
 }
 
 // Allocates a `Partial` and all of its backing slices in one contiguous block (freed whole by `destroy_document`).
 // Zeroes `starts`; leaves the other slices uninitialized for the caller to fill.
+@(require_results)
 partial_block :: proc(paths, answers, kept, missing, names: int, dups: Duplicates, allocator: runtime.Allocator) -> (x: ^Partial, err: runtime.Allocator_Error) {
+	#assert(align_of(Partial) >= 4 && size_of(Partial) % 4 == 0)
+	#assert(align_of(Answer) == 4 && size_of(Answer) % 4 == 0)
+	#assert(align_of(Kept_Child) == 4 && size_of(Kept_Child) % 4 == 0)
+	#assert(align_of(Missing_Name) == 4 && size_of(Missing_Name) % 4 == 0)
 	if paths < 0 || answers < 0 || kept < 0 || missing < 0 || names < 0 {
 		return nil, .Invalid_Argument
+	}
+	if answers > max(int) / size_of(Answer) ||
+	   paths >= max(int) / size_of(u32) ||
+	   kept > max(int) / size_of(Kept_Child) ||
+	   missing > max(int) / size_of(Missing_Name) {
+		return nil, .Out_Of_Memory
 	}
 	starts_at := u64(size_of(Partial)) + u64(answers) * size_of(Answer)
 	kept_at := starts_at + (u64(paths) + 1) * size_of(u32)
 	missing_at := kept_at + u64(kept) * size_of(Kept_Child)
 	names_at := missing_at + u64(missing) * size_of(Missing_Name)
 	total := names_at + u64(names)
-	if answers > max(int) / size_of(Answer) || paths >= max(int) / size_of(u32) || kept > max(int) / size_of(Kept_Child) || missing > max(int) / size_of(Missing_Name) || total > u64(max(int)) || total < names_at || names_at < missing_at || missing_at < kept_at || kept_at < starts_at {
+	if total > u64(max(int)) || total < names_at || names_at < missing_at || missing_at < kept_at || kept_at < starts_at {
 		return nil, .Out_Of_Memory
 	}
 	block := alloc_exact(int(total), align_of(Partial), allocator) or_return
@@ -152,8 +168,10 @@ clone_list :: proc(list: []$T, allocator: runtime.Allocator) -> (out: []T, err: 
 	if len(list) == 0 {
 		return nil, nil
 	}
-	if size_of(T) > 0 && len(list) > max(int) / size_of(T) {
-		return nil, .Out_Of_Memory
+	when size_of(T) > 1 {
+		if len(list) > max(int) / size_of(T) {
+			return nil, .Out_Of_Memory
+		}
 	}
 	need := len(list) * size_of(T)
 	data := alloc_exact(need, align_of(T), allocator) or_return
@@ -163,6 +181,7 @@ clone_list :: proc(list: []$T, allocator: runtime.Allocator) -> (out: []T, err: 
 }
 
 // Allocates a copy of `from` and of all the lists it holds in one contiguous block (freed whole by `destroy_document`).
+@(require_results)
 ext_make :: proc(from: Doc_Ext, allocator: runtime.Allocator) -> (ext: ^Doc_Ext, err: runtime.Allocator_Error) {
 	sized := from
 	size := ext_lists(nil, &sized)
@@ -200,6 +219,7 @@ ext_lists :: proc "contextless" (base: [^]u8, ext: ^Doc_Ext) -> int {
 // Places a copy of `list` in `base`, aligned for its entries, or only advances `size^` when `base == nil`.
 @(private = "file")
 ext_list :: proc "contextless" (size: ^int, base: [^]u8, list: []$T) -> []T {
+	#assert(align_of(T) <= align_of(Doc_Ext))
 	if len(list) == 0 || size^ < 0 {
 		return nil
 	}
@@ -369,8 +389,8 @@ Markup_Entity_Flag :: enum u16 {
 Markup_Entity_Flags :: bit_set[Markup_Entity_Flag; u16]
 
 // An attribute an attribute-list declaration names. A default's fact spans the text from the attribute's name through
-// the default's closing quote, as an attribute in a tag spans its name through its value, and `lead` is the fact's
-// lead, the bytes before the default's value, saturated at 255. `size` bounds the bytes the default's value decodes to.
+// the default's closing quote, as an attribute in a tag spans its name through its value; `decodes` reports whether
+// the default's value needs entity decoding or tokenized whitespace collapsing. `size` bounds the decoded byte length.
 Markup_Attribute :: struct {
 	fact_lo:    u64,
 	size:       u64,
@@ -383,7 +403,7 @@ Markup_Attribute :: struct {
 	tokenized:  bool, // a type other than `CDATA`, whose value collapses its spaces
 	defaulted:  bool,
 	qualified:  bool, // the name has a prefix, so a tag it is a default of has its names judged again
-	lead:       u8,
+	decodes:    bool, // default value needs entity decoding or tokenized whitespace collapsing
 }
 
 #assert(size_of(Markup_Attribute) == 40)
@@ -433,6 +453,8 @@ Table :: struct {
 	unique_keys: b32, // true when all header keys decode distinctly, allowing O(1) first-match lookups
 }
 
+#assert(size_of(Table) == 32)
+
 // Side metadata attached to a partial (path-scanned) document, allocated in one block with its slices.
 Partial :: struct {
 	answers: []Answer, // grouped by path, each path's answers in document order
@@ -479,17 +501,21 @@ Missing_Name :: struct {
 	n:    u32,
 }
 
-// Rounds non-negative `n` up to a multiple of power-of-two `page`, returning false on negative input or overflow.
-@(private)
+// Rounds non-negative `n` up to a multiple of power-of-two `page`, returning false on invalid input or overflow.
+@(private, require_results)
 align_up :: #force_inline proc "contextless" (n, page: int) -> (aligned: int, ok: bool) {
+	if page <= 0 || n < 0 {
+		return 0, false
+	}
 	mask := page - 1
-	if n < 0 || n > max(int) - mask {
+	if (page & mask) != 0 || n > max(int) - mask {
 		return 0, false
 	}
 	return (n + mask) &~ mask, true
 }
 
 // Page-aligned byte length backing `n` nodes, or 0 on targets without OS reservation or for invalid/overflowing counts.
+@(require_results)
 nodes_mapped_bytes :: proc "contextless" (n: int) -> int {
 	page := nodes_page_size()
 	if page <= 0 || n <= 0 || n > max(int) / size_of(Node) {

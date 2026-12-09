@@ -143,7 +143,7 @@ materialize_subtree :: proc(
 				} else if fr.children.keys_n != 0 {
 					kt = mat_decode_token(&cx, ov.base, tape.cell_key(base_reader(ov), fr.children)) or_return
 				}
-				ksp := tape.SPELLING_TEXT_KEY if (.Attributes in opts.flags && kn != tape.NO_NODE && tape.is_text_key(ov.base.nodes[kn])) else u16(0)
+				ksp := tape.SPELLING_TEXT_KEY if (.Attributes in opts.flags && kn != tape.NO_NODE && tape.is_doc_text_key(ov.base, ov.base.nodes[kn])) else u16(0)
 				docbuf.append_text_node(&cx.buf, kt, .String, .Key, ksp) or_return
 			}
 			ch := (ov.by_base[vn] or_else NO_HANDLE) if fr.check_by_base else NO_HANDLE
@@ -184,7 +184,7 @@ materialize_subtree :: proc(
 					fr.base_cur = tape.node_after(ov.base, vn)
 					if fr.is_obj {
 						kt := mat_decode_node(&cx, ov.base, kn) or_return
-						ksp := tape.SPELLING_TEXT_KEY if (.Attributes in opts.flags && tape.is_text_key(ov.base.nodes[kn])) else u16(0)
+						ksp := tape.SPELLING_TEXT_KEY if (.Attributes in opts.flags && tape.is_doc_text_key(ov.base, ov.base.nodes[kn])) else u16(0)
 						docbuf.append_text_node(&cx.buf, kt, .String, .Key, ksp) or_return
 					}
 					ch := (ov.by_base[vn] or_else NO_HANDLE) if fr.check_by_base else NO_HANDLE

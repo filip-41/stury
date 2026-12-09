@@ -87,7 +87,7 @@ group_key_hash :: proc(doc: ^tape.Document, k: tape.Node, buf: ^[dynamic]u8) -> 
 	if .Held not_in doc.flags && doc.format != nil && doc.format.key_hash != nil {
 		return doc.format.key_hash(doc.src, k), nil
 	}
-	if tape.is_text_key(k) {
+	if tape.is_doc_text_key(doc, k) {
 		return tape.text_hash(transmute([]u8)string(tape.TEXT_KEY)), nil
 	}
 	s := group_key_text(doc, k, buf) or_return
@@ -106,7 +106,7 @@ group_keys_equal :: proc(doc: ^tape.Document, a, b: tape.Node, buf_a, buf_b: ^[d
 
 @(private)
 group_key_text :: proc(doc: ^tape.Document, k: tape.Node, buf: ^[dynamic]u8) -> (s: string, err: runtime.Allocator_Error) {
-	if tape.is_text_key(k) {
+	if tape.is_doc_text_key(doc, k) {
 		return tape.TEXT_KEY, nil
 	}
 	if k.kind > .Plain {

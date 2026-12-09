@@ -9,43 +9,55 @@ import "base:runtime"
 Child_Fast :: enum u8 {
 	Slow = 0,    // zero-initialized cursor, partial, tabular, named, or duplicate-key object
 	Array,       // whole non-partial array with cached `end`
-	Object,      // whole non-tabular, non-named unique-key object with cached `end`
-	Object_Flat, // whole unique-key object whose every value is a 1-node scalar (or empty container)
+	Object,      // whole non-tabular, non-named source-order object (unique keys or opened with `.Group`)
+	Object_Flat, // whole source-order object whose every value is a 1-node scalar (or empty container)
 }
 
 @(private = "file")
 object_fast :: #force_inline proc "contextless" (node: Node) -> Child_Fast {
 	// Whole non-tabular objects hold >= 2 nodes per member, so `node.n == 1 + 2 * (spelling & MAX_CHILDREN)`
-	// holds iff every member's value is 1 node (including at `MAX_CHILDREN`; saturated counts have `node.n >= 16385`).
+	// holds iff every member's value is 1 node (`count == MAX_CHILDREN` has `node.n >= 16383`; `> MAX_CHILDREN` >= 16385).
 	return .Object_Flat if node.n == 1 + 2 * u32(node.spelling & MAX_CHILDREN) else .Object
 }
 
 // Cursor over a container's children, initialized by `children`/`named`, stepped by `next_child`, and freed by `destroy_children`.
-// `next`, `place`, and `end` are separated so LLVM emits matched 32-bit loads/stores rather than paired `ldp`/`stp`
-// that trigger partial store-forwarding stalls on ARM64.
+// `container`, `next`, `end`, and `place` are separated so LLVM emits matched 32-bit loads/stores rather than paired
+// 64-bit stores that trigger partial store-forwarding stalls on ARM64.
 Children :: struct {
 	container: Node_Index,
-	next:      Node_Index, // next member key or array element
 	fast:      Child_Fast,
-	once:      bool, // true when object keys are known unique, so members yield directly in source order
+	once:      bool, // true when object keys yield directly in source order (unique keys or opened with `.Group`)
 	owned:     bool,
-	expanded:  bool, // with `named`, target name uses expanded `{uri}local` namespace matching
-	end:       Node_Index, // one past the container's subtree when `fast != .Slow`
-	// Distinct keys in source order for a wide object that may repeat keys, or nil.
-	members:   []Distinct_Member,
-	place:     u32, // next element index, or next entry index in `members`
-	kept:      u32, // in a partial array, cursor into `Partial.kept`
-	keys_lo:   u32, // for a tabular row, its table's `Table.keys_lo`
-	keys_n:    u32, // for a tabular row, header column count (0 for non-tabular containers)
-	allocator: runtime.Allocator, // allocator owning `members` when `owned` is true
-	name:      string, // with `named`, key name being matched
-	room_len:  u32, // allocated slice capacity backing `members` when `owned`, freed whole by `destroy_children`
 	named:     bool,
+	next:      Node_Index, // next member key or array element
+	keys_n:    u32, // for a tabular row, header column count (0 for non-tabular containers)
+	end:       Node_Index, // one past the container's subtree when `fast != .Slow`
+	room_len:  u32, // allocated slice capacity backing `members` when `owned`, freed whole by `destroy_children`
+	place:     u32, // next element index, or next entry index in `members`
+	using _: struct #raw_union {
+		kept:     u32,  // in a partial array, cursor into `Partial.kept`
+		keys_lo:  u32,  // for a tabular row, its table's `Table.keys_lo`
+		expanded: bool, // with non-tabular `named`, target name uses expanded `{uri}local` namespace matching
+	},
+	using _: struct #raw_union {
+		// Distinct keys in source order for a wide object that may repeat keys, or nil.
+		members: []Distinct_Member,
+		name:    string, // with `named`, key name being matched
+	},
+	allocator: runtime.Allocator, // allocator owning `members` when `owned` is true
 }
 
 when size_of(int) == 8 {
-	#assert(size_of(Children) == 88)
+	#assert(size_of(Children) == 64)
+} else {
+	#assert(size_of(Children) == 48)
 }
+#assert(
+	offset_of(Children, container) == 0 &&
+	offset_of(Children, next) == 8 &&
+	offset_of(Children, end) == 16 &&
+	offset_of(Children, place) == 24,
+)
 
 // Returns the length of container `at` (array elements or distinct object keys), 0 for null, and `.Wrong_Kind` for
 // other scalars. Unindexed wide objects that may repeat keys use a temporary hash table (on stack up to `WIDE_ROOM`,
@@ -65,8 +77,11 @@ length :: proc(r: Reader, at: Node_Index, allocator: runtime.Allocator) -> (n: i
 		return 0, .Wrong_Kind, nil
 	}
 	count := child_count(doc, at, node)
+	if count < 0 {
+		return 0, .Not_Loaded, nil
+	}
 	if node.kind == .Array || count <= 1 {
-		return count, .Found if count >= 0 else .Not_Loaded, nil
+		return count, .Found, nil
 	}
 	if t, row := row_of(doc, at); row {
 		return row_length(doc, t, at), .Found, nil
@@ -75,15 +90,10 @@ length :: proc(r: Reader, at: Node_Index, allocator: runtime.Allocator) -> (n: i
 	if node.spelling & CONTAINER_PARTIAL != 0 {
 		return 0, .Not_Loaded, nil
 	}
-	if r.index != nil && count > SMALL_OBJECT {
-		if e := object_entry(r, at, count); e != nil {
-			return len(e.members), .Found, nil
-		}
-	}
-	if keys_once(r, at) {
-		return count, .Found, nil
-	}
 	if count <= SMALL_OBJECT {
+		if r.index != nil && keys_once(r, at) {
+			return count, .Found, nil
+		}
 		c := Children{container = at, next = at + 1}
 		for {
 			if _, _, p = next_key(doc, &c, at + Node_Index(node.n), .First); p == .Missing {
@@ -91,8 +101,16 @@ length :: proc(r: Reader, at: Node_Index, allocator: runtime.Allocator) -> (n: i
 			}
 		}
 	}
+	if r.index != nil {
+		if e := object_entry(r, at, count); e != nil {
+			return len(e.members), .Found, nil
+		}
+	}
 	room: [WIDE_ROOM]Key_Slot = ---
-	slots := key_table(count, room[:], allocator) or_return
+	slots, kerr := key_table(count, room[:], allocator)
+	if kerr != nil {
+		return 0, .Missing, kerr
+	}
 	defer if len(slots) > len(room) {
 		delete(slots, allocator)
 	}
@@ -103,7 +121,7 @@ length :: proc(r: Reader, at: Node_Index, allocator: runtime.Allocator) -> (n: i
 // Opens a cursor over the children of container `at`, stepped by `next_child` and released by `destroy_children`.
 // Returns `.Wrong_Kind` for scalars (including null) and `.Not_Loaded` for partial objects.
 // For unindexed objects with duplicate keys, allocates a distinct-key table in `allocator` held until `destroy_children`;
-// passing `dups = .Group` walks every member in source order without duplicate-key checks or table allocation.
+// passing `dups = .Group` locks the cursor to source-order iteration regardless of the `dups` later passed to `next_child`.
 @(require_results)
 children :: #force_inline proc(r: Reader, at: Node_Index, allocator: runtime.Allocator, dups := Duplicates.Default) -> (c: Children, p: Presence, err: runtime.Allocator_Error) #no_bounds_check {
 	doc := r.doc
@@ -181,7 +199,18 @@ children_slow :: #force_no_inline proc(r: Reader, at: Node_Index, allocator: run
 		return c, .Found, nil
 	}
 	count := child_count(doc, at, node)
-	if r.index != nil && count > SMALL_OBJECT {
+	if count < 0 {
+		return {}, .Not_Loaded, nil
+	}
+	if count <= SMALL_OBJECT {
+		// With no index a small object's keys are compared once here, so a walk over it takes its members as written.
+		c.once = (keys_known_once(r, at) || keys_once(r, at)) if r.index != nil else !small_repeats(doc, at)
+		if c.once {
+			c.fast = object_fast(node)
+		}
+		return c, .Found, nil
+	}
+	if r.index != nil {
 		if e := object_entry(r, at, count); e != nil {
 			if c.once = len(e.members) == count; !c.once {
 				c.members = e.members
@@ -191,25 +220,11 @@ children_slow :: #force_no_inline proc(r: Reader, at: Node_Index, allocator: run
 			return c, .Found, nil
 		}
 	}
-	// With no index a small object's keys are compared once here, so a walk over it takes its members as written.
-	if r.index == nil && count <= SMALL_OBJECT {
-		c.once = !small_repeats(doc, at)
-		if c.once {
-			c.fast = object_fast(node)
-		}
-		return c, .Found, nil
-	}
-	if c.once = r.index != nil && (keys_known_once(r, at) || keys_once(r, at)); c.once || count <= SMALL_OBJECT {
-		if c.once {
-			c.fast = object_fast(node)
-		}
-		return c, .Found, nil
-	}
 	room: []Distinct_Member
 	werr: runtime.Allocator_Error
 	c.members, room, werr = wide_members(doc, at, count, allocator)
 	if werr != nil {
-		return c, {}, werr
+		return {}, .Missing, werr
 	}
 	c.room_len = u32(len(room))
 	c.once, c.owned = c.members == nil, c.members != nil
@@ -260,8 +275,8 @@ next_child :: #force_inline proc "contextless" (r: Reader, c: ^Children, dups :=
 		}
 		if c.fast == .Array {
 			v := raw_data(r.doc.nodes)[at]
-			c.next = at + (Node_Index(v.n) if v.kind > .Plain else 1)
 			c.place += 1
+			c.next = at + (Node_Index(v.n) if v.kind > .Plain else 1)
 			return NO_NODE, at, .Found
 		}
 		val := at + 1
@@ -288,8 +303,12 @@ subtree_step :: #force_no_inline proc "contextless" (at: Node_Index, n: u32) -> 
 	return at + Node_Index(n)
 }
 
+// Invariant: when `c.next != 0`, `c` was opened on `doc` (`c.container < len(doc.nodes)`).
 @(private = "file", cold, require_results)
 next_child_slow :: #force_no_inline proc "contextless" (doc: ^Document, c: ^Children, dups: Duplicates) -> (key, value: Node_Index, p: Presence) #no_bounds_check {
+	if c.next == 0 {
+		return NO_NODE, NO_NODE, .Missing
+	}
 	nodes := raw_data(doc.nodes)
 	node := nodes[c.container]
 	end := c.container + Node_Index(node.n)
@@ -302,17 +321,7 @@ next_child_slow :: #force_no_inline proc "contextless" (doc: ^Document, c: ^Chil
 			return next_child_named(doc, c, end)
 		}
 		if c.members == nil {
-			if !c.once {
-				return next_key(doc, c, end, policy)
-			}
-			if c.next >= end {
-				return NO_NODE, NO_NODE, .Missing
-			}
-			key = c.next
-			v := nodes[key + 1]
-			c.next = key + 1 + (Node_Index(v.n) if v.kind > .Plain else 1)
-			c.place += 1
-			return key, key + 1, .Found
+			return next_key(doc, c, end, policy)
 		}
 		if int(c.place) == len(c.members) {
 			return NO_NODE, NO_NODE, .Missing
@@ -321,26 +330,17 @@ next_child_slow :: #force_no_inline proc "contextless" (doc: ^Document, c: ^Chil
 		c.place += 1
 		return m.key, m.first if policy != .Last else m.last, .Found
 	}
-	if intrinsics.expect(node.spelling & CONTAINER_PARTIAL != 0, false) {
-		return next_child_partial_array(doc, node, c, end)
-	}
-	if c.next >= end {
-		return NO_NODE, NO_NODE, .Missing
-	}
-	value = c.next
-	intrinsics.prefetch_read_data(&nodes[value + NTH_AHEAD], 3)
-	v := nodes[value]
-	c.next = value + (Node_Index(v.n) if v.kind > .Plain else 1)
-	c.place += 1
-	return NO_NODE, value, .Found
+	return next_child_partial_array(doc, node, c, end)
 }
 
+// Invariant: `c.container` is a valid tabular row node in `doc.nodes` with `c.keys_n` matching its table.
 @(private = "file", cold, require_results)
 next_child_cell :: #force_no_inline proc "contextless" (doc: ^Document, c: ^Children, dups: Duplicates) -> (Node_Index, Node_Index, Presence) #no_bounds_check {
-	value, p := next_cell(doc, c, row_policy(doc, dups))
+	value, p := next_cell(doc, c, dups)
 	return NO_NODE, value, p
 }
 
+// Invariant: `c.container` is a valid non-tabular object in `doc.nodes` and `end <= len(doc.nodes)`.
 @(private = "file", cold, require_results)
 next_child_named :: #force_no_inline proc "contextless" (doc: ^Document, c: ^Children, end: Node_Index) -> (key, value: Node_Index, p: Presence) #no_bounds_check {
 	for c.next < end {
@@ -358,10 +358,11 @@ next_child_named :: #force_no_inline proc "contextless" (doc: ^Document, c: ^Chi
 	return NO_NODE, NO_NODE, .Missing
 }
 
+// Invariant: `c.container` is a valid partial array in `doc.nodes` and `end <= len(doc.nodes)`.
 @(private = "file", cold, require_results)
 next_child_partial_array :: #force_no_inline proc "contextless" (doc: ^Document, node: Node, c: ^Children, end: Node_Index) -> (key, value: Node_Index, p: Presence) #no_bounds_check {
 	count := child_count(doc, c.container, node)
-	if count >= 0 && int(c.place) >= count {
+	if count >= 0 && c.place >= u32(count) {
 		return NO_NODE, NO_NODE, .Missing
 	}
 	if doc.partial == nil || c.next >= end {
@@ -373,7 +374,7 @@ next_child_partial_array :: #force_no_inline proc "contextless" (doc: ^Document,
 		return NO_NODE, NO_NODE, .Not_Loaded
 	}
 	value = c.next
-	intrinsics.prefetch_read_data(&raw_data(doc.nodes)[value + NTH_AHEAD], 3)
+	intrinsics.prefetch_read_data(&raw_data(doc.nodes)[uint(value) + NTH_AHEAD], 3)
 	c.next = node_after(doc, value)
 	c.place += 1
 	return NO_NODE, value, .Found
@@ -392,7 +393,7 @@ named :: proc "contextless" (r: Reader, at: Node_Index, name: string) -> (c: Chi
 	if node.kind != .Object {
 		return {}, step_refused(node.kind)
 	}
-	c = Children{container = at, next = at + 1, name = name, named = true, expanded = names_expanded(doc, name)}
+	c = Children{container = at, next = at + 1, name = name, named = true}
 	if t, row := row_of(doc, at); row {
 		c.keys_lo, c.keys_n, c.once = t.keys_lo, t.keys_n, bool(t.unique_keys)
 		found: Node_Index
@@ -405,6 +406,7 @@ named :: proc "contextless" (r: Reader, at: Node_Index, name: string) -> (c: Chi
 		}
 		return c, .Found
 	}
+	c.expanded = names_expanded(doc, name)
 	unknown := false
 	hit := false
 	end := at + Node_Index(node.n)
@@ -429,8 +431,8 @@ named :: proc "contextless" (r: Reader, at: Node_Index, name: string) -> (c: Chi
 }
 
 // The next key of the whole object ending at `end` that no member before it has, and its value under `dups`, by
-// comparing keys, for an object of at most `SMALL_OBJECT` members.
-@(private = "file", cold)
+// comparing keys, for an object of at most `SMALL_OBJECT` members. Invariant: `end <= len(doc.nodes)`.
+@(private = "file", cold, require_results)
 next_key :: #force_no_inline proc "contextless" (doc: ^Document, c: ^Children, end: Node_Index, dups: Duplicates) -> (key, value: Node_Index, p: Presence) #no_bounds_check {
 	next: for c.next < end {
 		key = c.next

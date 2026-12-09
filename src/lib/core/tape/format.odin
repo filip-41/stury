@@ -30,7 +30,8 @@ Cap :: enum u8 {
 
 Caps :: bit_set[Cap; u32]
 
-// Stable identifier for one format specification, unique across all linked formats.
+// Stable identifier for one format specification, unique across all linked formats. `0` is reserved for synthetic
+// non-wire documents.
 Format_Id :: distinct u16
 
 // Central base `Format_Id` assignments for built-in format families. Each format claims `len(Spec)` consecutive IDs
@@ -46,14 +47,13 @@ FORMAT_ID_MSGPACK :: Format_Id(18) // 18..19: Msgpack, Compact
 FORMAT_ID_ARROW   :: Format_Id(20) // 20..21: File, Stream
 FORMAT_ID_PARQUET :: Format_Id(22) // 22: Parquet
 FORMAT_ID_SHEET   :: Format_Id(23) // 23..24: Xlsx, Ods
-FORMAT_ID_XLSX    :: FORMAT_ID_SHEET + 0
-FORMAT_ID_ODS     :: FORMAT_ID_SHEET + 1
 
 // Common options accepted by every format's read entry points (`validate`, `build`, `find`, `scan`, `records`).
 Options :: struct {
 	budget:     Budget,
 	// Duplicate-key policy for objects. Builds honor `.First`/`.Last`/`.Refuse` and keep all members otherwise;
-	// path reads honor `.First`/`.Last`/`.Group` (`.Default` uses `Format.dups`) and refuse `.All`/`.Refuse`.
+	// path reads honor `.First`/`.Last`/`.Group` (`.Default` uses `Format.dups`), refuse `.All`, and refuse
+	// `.Refuse` unless the format has `.Names_Ahead`.
 	// Use `.First` to let a path read stop at the first matching key; `.Last` must scan to the closing brace.
 	// `validate` refuses `.Refuse` unless the format has `.Names_Ahead`.
 	dups:       Duplicates,
@@ -71,8 +71,8 @@ Options :: struct {
 	scratch:    runtime.Allocator,
 }
 
-// The options of a read that one format family alone has, an arm per family. The union is closed and frozen before the C
-// API, so a family with no options has no arm, and an arm is added with its first option.
+// Options specific to one format family, shared by read (`Options.format`) and write (`write.Options.format`).
+// Closed union; families with no options have no arm.
 Format_Options :: union {
 	Dsv_Options,
 	Xml_Options,
@@ -86,15 +86,22 @@ Options_Family :: enum u8 {
 	None,
 	Dsv,
 	Xml,
+	Html,
 	Yaml,
 	Sheet,
 }
 
-// `Bad_Option{"format"}` when `opts.format` holds the options of a family other than `f`'s, and
-// `Bad_Option{"tolerate"}` for a rule `f` refuses, else nil. Every read of a format passes it, so a format cannot take
-// another family's options.
+// Returns `Bad_Option` when `f == nil`, `opts.dups` is out of range, `opts.tolerate` requests a rule `f` refuses,
+// or `opts.format` holds another family's options, write-only `Xml_Options.root`, HTML `Xml_Options.arrays != .Auto`,
+// or an out-of-range option enum; else nil.
 @(require_results)
 options_refused :: #force_inline proc "contextless" (f: ^Format, opts: Options) -> Error {
+	if f == nil {
+		return Bad_Option{"spec"}
+	}
+	if opts.dups > max(Duplicates) {
+		return Bad_Option{"dups"}
+	}
 	if opts.tolerate & f.refuses != {} {
 		return Bad_Option{"tolerate"}
 	}
@@ -106,7 +113,7 @@ options_refused :: #force_inline proc "contextless" (f: ^Format, opts: Options) 
 			return nil
 		}
 	case Xml_Options:
-		if f.options == .Xml && len(o.root) == 0 && o.arrays <= max(Xml_Arrays) {
+		if len(o.root) == 0 && (f.options == .Xml && o.arrays <= max(Xml_Arrays) || f.options == .Html && o.arrays == .Auto) {
 			return nil
 		}
 	case Yaml_Options:
@@ -138,7 +145,8 @@ Xml_Arrays :: enum u8 {
 	Schema, // child elements whose schema expects an array become arrays even when single
 }
 
-// The options of an XML text. They change what reads or writes give, so a document records none of them.
+// Options for XML reads and writes. XML documents record none of them; HTML reads also accept `infer`
+// (recording it in `Html_Ext.infer`) and refuse `arrays != .Auto` and `root`.
 Xml_Options :: struct {
 	// Write-only: synthesize `<root>...</root>` wrapper around any value (valid XML NCName, not `#text`).
 	// Rejected on reads with `Bad_Option{"format"}`.
@@ -174,7 +182,7 @@ Yaml_Dialect :: enum u8 {
 	Yaml_1_1,
 }
 
-// The options of a YAML text. They change how scalars resolve during reads, so a document records none of them.
+// Options for YAML reads and writes (`dialect` governs plain scalar resolution on reads and quoting on writes).
 Yaml_Options :: struct {
 	dialect: Yaml_Dialect,
 }
@@ -189,30 +197,33 @@ Sheet_Options :: struct {
 // Static descriptor for one format specification (e.g. JSON, JSONC, JSON5), stored in rodata.
 // Provides everything needed to read an already-built `Document`; entry points for parsing live on `Reads` so
 // document-only consumers do not link unused parsers.
+// Hot metadata and callbacks sit in the first 64 bytes; cold fields (`name`, `text_ext`, `close_end`) sit past byte 64.
+// Optional callbacks (`bounds`, `decode`, `room`, `text_ext`, `close_end`) are nil-guarded by callers;
+// `number`, `same_text`, and `key_hash` must be non-nil whenever a document holds numbers or decoded/mixed-kind keys.
 Format :: struct {
-	name:      string,
-	id:        Format_Id,
-	facts:     Facts,          // fact kinds this format's read produces and its write spells
 	caps:      Caps,
+	facts:     Facts,          // fact kinds this format's read produces and its write spells
+	id:        Format_Id,
+	refuses:   Tolerances,     // tolerances unsupported by this format (rejected with `Bad_Option{"tolerate"}`)
 	options:   Options_Family, // `Options.format` family accepted by this format
 	dups:      Duplicates,     // default duplicate-key policy when caller passes `.Default` (never `.Default`)
-	refuses:   Tolerances,     // tolerances unsupported by this format (rejected with `Bad_Option{"tolerate"}`)
-	// Leading and trailing delimiter byte counts around a scalar token's payload (e.g. quotes).
-	bounds:    proc "contextless" (src: []u8, t: Token) -> (head, tail: u8),
-	// Decodes a scalar with `SPELLING_DECODE` into `buf` without allocating (`ext` is nil outside a document).
+	// Optional: decodes a scalar with `SPELLING_DECODE` into `buf` without allocating (`ext` is nil outside a document).
 	// Returns false if `buf` is smaller than `room` or if decoding requires document-only state (e.g. XML DTD).
 	decode:    proc "contextless" (src: []u8, t: Node, buf: []u8, ext: ^Format_Ext) -> (s: string, ok: bool),
-	// Upper bound in bytes required to decode scalar `t` (may exceed `t.n`, e.g. CBOR int keys or U+FFFD replacement).
-	room:      proc "contextless" (src: []u8, t: Node, ext: ^Format_Ext) -> int,
-	// Optional standalone `Doc_Ext` loader for decoding a token outside a document (e.g. XML DTD entities).
-	text_ext:  proc(src: []u8, allocator: runtime.Allocator) -> (ext: ^Doc_Ext, ok: bool),
 	// Parses a `.Number` node into a `spell.Number`.
 	number:    proc "contextless" (src: []u8, t: Node) -> spell.Number,
 	// Allocation-free decoded-text equality between two keys (ignoring token kind).
 	same_text: proc "contextless" (src: []u8, t: Token, other: []u8, o: Token) -> bool,
 	// Allocation-free `text_hash` over a key's decoded text; must agree with `same_text` and raw `text_hash`.
 	key_hash:  proc "contextless" (src: []u8, t: Token) -> u32,
-	// Byte offset just past container `at`'s closing delimiter, or false when unavailable (e.g. `.Held` subtrees).
+	// Optional: upper bound in bytes required to decode scalar `t` (may exceed `t.n`, e.g. CBOR int keys or U+FFFD).
+	room:      proc "contextless" (src: []u8, t: Node, ext: ^Format_Ext) -> int,
+	// Optional: leading and trailing delimiter byte counts around a scalar token's payload (e.g. quotes).
+	bounds:    proc "contextless" (src: []u8, t: Token) -> (head, tail: u8),
+	name:      string,
+	// Optional standalone `Doc_Ext` loader for decoding a token outside a document (e.g. XML DTD entities).
+	text_ext:  proc(src: []u8, allocator: runtime.Allocator) -> (ext: ^Doc_Ext, ok: bool),
+	// Optional: byte offset just past container `at`'s closing delimiter, or false when unavailable (e.g. `.Held`).
 	close_end: proc "contextless" (doc: ^Document, at: Node_Index) -> (end: u64, ok: bool),
 }
 
@@ -229,23 +240,59 @@ Reads :: struct {
 
 // Builds a shared static `Reads` dispatch table for a format family whose specs map sequentially from `first`.
 // `R` must embed `Records` as its first field (`offset_of(R, records) == 0`).
-format_reads :: proc "contextless" ($Spec: typeid, $first: Format_Id, $validate: proc(src: []u8, spec: Spec, opts: Options, allocator: runtime.Allocator) -> Error, $build: proc(src: []u8, spec: Spec, opts: Options, allocator: runtime.Allocator) -> (Document, Error), $find: proc(src: []u8, path: []Step, spec: Spec, read: Read_Options, opts: Options, allocator: runtime.Allocator) -> (Span_Answer, Error), $scan: proc(src: []u8, demand: ^Demand, spec: Spec, read: Read_Options, opts: Options, allocator: runtime.Allocator) -> (Document, Error), $R: typeid, $records_open: proc(src: []u8, framing: Framing, spec: Spec, opts: Options, path: []Step) -> R, $records_validate: proc(r: ^R, out: []Record, allocator: runtime.Allocator) -> int, $records_find: proc(r: ^R, path: []Step, out: []Record, answers: []Span_Answer, read: Read_Options, allocator: runtime.Allocator) -> int, $records_scan: proc(r: ^R, demand: ^Demand, out: []Record, docs: []Document, read: Read_Options, allocator: runtime.Allocator) -> int) -> ^Reads {
+@(require_results)
+format_reads :: proc "contextless" (
+	$Spec: typeid,
+	$first: Format_Id,
+	$validate: proc(src: []u8, spec: Spec, opts: Options, allocator: runtime.Allocator) -> Error,
+	$build: proc(src: []u8, spec: Spec, opts: Options, allocator: runtime.Allocator) -> (Document, Error),
+	$find: proc(src: []u8, path: []Step, spec: Spec, read: Read_Options, opts: Options, allocator: runtime.Allocator) -> (Span_Answer, Error),
+	$scan: proc(src: []u8, demand: ^Demand, spec: Spec, read: Read_Options, opts: Options, allocator: runtime.Allocator) -> (Document, Error),
+	$R: typeid,
+	$records_open: proc(src: []u8, framing: Framing, spec: Spec, opts: Options, path: []Step) -> R,
+	$records_validate: proc(r: ^R, out: []Record, allocator: runtime.Allocator) -> int,
+	$records_find: proc(r: ^R, path: []Step, out: []Record, answers: []Span_Answer, read: Read_Options, allocator: runtime.Allocator) -> int,
+	$records_scan: proc(r: ^R, demand: ^Demand, out: []Record, docs: []Document, read: Read_Options, allocator: runtime.Allocator) -> int,
+) -> ^Reads {
 	#assert(offset_of(R, records) == 0)
-	spec_of :: #force_inline proc "contextless" (f: ^Format) -> Spec {
-		return Spec(f.id - first)
+	spec_of :: #force_inline proc "contextless" (f: ^Format) -> (Spec, bool) {
+		if f == nil || f.id < first {
+			return {}, false
+		}
+		delta := u16(f.id - first)
+		if delta > u16(max(Spec)) {
+			return {}, false
+		}
+		return Spec(delta), true
 	}
 	@(static, rodata) reads := Reads {
 		validate = proc(f: ^Format, src: []u8, opts: Options, allocator: runtime.Allocator) -> Error {
-			return validate(src, spec_of(f), opts, allocator)
+			spec, ok := spec_of(f)
+			if !ok {
+				return Bad_Option{"spec"}
+			}
+			return validate(src, spec, opts, allocator)
 		},
 		build = proc(f: ^Format, src: []u8, opts: Options, allocator: runtime.Allocator) -> (Document, Error) {
-			return build(src, spec_of(f), opts, allocator)
+			spec, ok := spec_of(f)
+			if !ok {
+				return {}, Bad_Option{"spec"}
+			}
+			return build(src, spec, opts, allocator)
 		},
 		find = proc(f: ^Format, src: []u8, path: []Step, read: Read_Options, opts: Options, allocator: runtime.Allocator) -> (Span_Answer, Error) {
-			return find(src, path, spec_of(f), read, opts, allocator)
+			spec, ok := spec_of(f)
+			if !ok {
+				return {}, Bad_Option{"spec"}
+			}
+			return find(src, path, spec, read, opts, allocator)
 		},
 		scan = proc(f: ^Format, src: []u8, demand: ^Demand, read: Read_Options, opts: Options, allocator: runtime.Allocator) -> (Document, Error) {
-			return scan(src, demand, spec_of(f), read, opts, allocator)
+			spec, ok := spec_of(f)
+			if !ok {
+				return {}, Bad_Option{"spec"}
+			}
+			return scan(src, demand, spec, read, opts, allocator)
 		},
 		records = proc(f: ^Format, src: []u8, framing: Framing, opts: Options, path: []Step, allocator: runtime.Allocator) -> (records: ^Records, err: runtime.Allocator_Error) {
 			@(static, rodata) rreads := Records_Reads {
@@ -263,8 +310,12 @@ format_reads :: proc "contextless" ($Spec: typeid, $first: Format_Id, $validate:
 			if r == nil {
 				return nil, .Out_Of_Memory
 			}
-			context.allocator = allocator
-			r^ = records_open(src, framing, spec_of(f), opts, path)
+			if spec, ok := spec_of(f); ok {
+				context.allocator = allocator
+				r^ = records_open(src, framing, spec, opts, path)
+			} else {
+				r.err, r.at = Bad_Option{"spec"}, .Done
+			}
 			r.reads, r.allocator = &rreads, allocator
 			return r, nil
 		},
@@ -281,11 +332,20 @@ format_reads :: proc "contextless" ($Spec: typeid, $first: Format_Id, $validate:
 //	  happens-before `finish` returns.
 //	- `start` and `finish` alternate, and both run on the calling thread. A runner runs one call at a time; callers
 //	  must not share one concurrently across threads.
+//	- Implementations (e.g. `host.Pool`) may update `threads` atomically; readers load it with `.Relaxed`.
 Runner :: struct {
 	data:    rawptr,
 	threads: int,
 	start:   proc(data: rawptr, n: int, task: proc(arg: rawptr), arg: rawptr),
 	finish:  proc(data: rawptr),
+}
+
+when size_of(rawptr) == 8 {
+	#assert(size_of(Format_Options) == 32)
+	#assert(size_of(Options) == 104)
+	#assert(size_of(Format) == 96 && offset_of(Format, name) == 64)
+	#assert(size_of(Reads) == 40)
+	#assert(size_of(Runner) == 32)
 }
 
 // What `fan_each` shares: the next index to claim, the count of them and the argument given to each task.
@@ -310,7 +370,7 @@ fan_each :: proc(runner: ^Runner, count: int, $task: proc(arg: rawptr, k: int), 
 	run :: proc(arg: rawptr) {
 		e := (^Fan_Each)(arg)
 		for {
-			k := intrinsics.atomic_add(&e.next, 1)
+			k := intrinsics.atomic_add_explicit(&e.next, 1, .Relaxed)
 			if k >= e.count {
 				return
 			}

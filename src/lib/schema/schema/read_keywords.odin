@@ -172,18 +172,11 @@ clone_base_steps :: proc(r: ^Reader, src: []tape.Step) -> ([]tape.Step, runtime.
 	return steps, nil
 }
 
-@(private = "file")
-steps_equal :: proc "contextless" (a, b: []tape.Step) -> bool {
-	if len(a) != len(b) { return false }
-	for s, i in a { if s != b[i] { return false } }
-	return true
-}
-
 @(private)
 add_base :: proc(r: ^Reader, owner: string, path_steps: []tape.Step, uri: string, target_steps: []tape.Step = nil) {
 	if len(path_steps) == 0 || uri == "" { return }
 	for existing in r.d.bases {
-		if existing.owner == owner && steps_equal(existing.steps, path_steps) { return }
+		if existing.owner == owner && tape.steps_equal(existing.steps, path_steps) { return }
 	}
 	steps, err := clone_base_steps(r, path_steps)
 	if err != nil { return }

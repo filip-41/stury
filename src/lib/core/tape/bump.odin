@@ -12,7 +12,11 @@ import "stury:lib/base/kernel"
 Bump_Block :: struct {
 	chunk: []u8,
 	used:  int,
-	last:  int, // where the last allocation starts, which grows in place (-1 for none)
+	last:  int, // start offset of the last allocation for in-place resize (-1 for none; set -1 when attaching a chunk)
+}
+
+when size_of(int) == 8 {
+	#assert(size_of(Bump_Block) == 32)
 }
 
 // The memory the documents of a batch of a scan of records are in, which the next batch reuses: a document a batch
@@ -28,17 +32,21 @@ Record_Block :: struct {
 	borrowed:   bool, // when true, `chunk` is a sub-slice of a parent slab and must not be freed or pushed to `outgrown`
 }
 
-// Frees the chunks of `b` and leaves it zero.
-record_block_free :: proc(b: ^Record_Block) {
-	if b.backing.procedure == nil {
-		return
-	}
+@(private = "file")
+record_block_release_chunks :: proc(b: ^Record_Block) {
 	for c in b.outgrown {
 		runtime.mem_free_with_size(raw_data(c), len(c), b.backing)
 	}
-	delete(b.outgrown)
 	if b.chunk != nil && !b.borrowed {
 		runtime.mem_free_with_size(raw_data(b.chunk), len(b.chunk), b.backing)
+	}
+}
+
+// Frees the chunks of `b` and leaves it zero.
+record_block_free :: proc(b: ^Record_Block) {
+	if b.backing.procedure != nil {
+		record_block_release_chunks(b)
+		delete(b.outgrown)
 	}
 	b^ = {}
 }
@@ -53,16 +61,11 @@ record_block_batch :: proc(b: ^Record_Block, caller: runtime.Allocator) -> runti
 	}
 	if len(b.outgrown) > 0 {
 		want := max(int) if b.used > max(int) - b.spent else b.spent + b.used
-		for c in b.outgrown {
-			runtime.mem_free_with_size(raw_data(c), len(c), b.backing)
-		}
+		record_block_release_chunks(b)
 		clear(&b.outgrown)
-		if b.chunk != nil && !b.borrowed {
-			runtime.mem_free_with_size(raw_data(b.chunk), len(b.chunk), b.backing)
-		}
-		b.chunk, b.spent, b.want, b.borrowed = nil, 0, want, false
+		b.chunk, b.want, b.borrowed = nil, want, false
 	}
-	b.used, b.last = 0, -1
+	b.used, b.last, b.spent = 0, -1, 0
 	return bump_allocator(b, record_block_grow)
 }
 
@@ -121,7 +124,9 @@ when !kernel.NO_SIMD {
 	}
 }
 
-// Fast in-chunk bump allocation for positive `size`; returns the aligned pointer when the chunk has room, else nil.
+// Fast in-chunk bump allocation for positive `size`, power-of-two `alignment` (or <= 1), and `b.used >= 0`; returns
+// the aligned pointer when the chunk has room, else nil.
+@(require_results)
 bump_take_fast :: #force_inline proc "contextless" (b: ^$B, size, alignment: int) -> [^]u8 #no_bounds_check {
 	if b.chunk == nil {
 		return nil
@@ -148,6 +153,7 @@ bump_take_fast :: #force_inline proc "contextless" (b: ^$B, size, alignment: int
 // Returns a bump `runtime.Allocator` for `b` (embedding `Bump_Block`), refilling via cold `$grow`.
 @(require_results)
 bump_allocator :: proc "contextless" (b: ^$B, $grow: proc(b: ^B, size, align: int) -> ([]u8, runtime.Allocator_Error)) -> runtime.Allocator {
+	// `bump_take_fast` guarantees `0 < size <= len(b.chunk) - at`, so `out[:size]` is in bounds.
 	p :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) #no_bounds_check {
 		b := (^B)(data)
 		if mode == .Alloc {
@@ -171,21 +177,15 @@ bump_allocator :: proc "contextless" (b: ^$B, $grow: proc(b: ^B, size, align: in
 
 @(private = "file", cold)
 bump_slow :: #force_no_inline proc(b: ^$B, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, $grow: proc(b: ^B, size, align: int) -> ([]u8, runtime.Allocator_Error)) -> ([]u8, runtime.Allocator_Error) {
-	#partial switch mode {
-	case .Alloc, .Alloc_Non_Zeroed:
+	if mode == .Alloc || mode == .Alloc_Non_Zeroed || ((mode == .Resize || mode == .Resize_Non_Zeroed) && old_memory == nil) {
 		out, err := bump_take(b, size, alignment, grow)
-		if err == nil && mode == .Alloc && size > 0 {
+		if err == nil && (mode == .Alloc || mode == .Resize) && size > 0 {
 			runtime.mem_zero(raw_data(out), size)
 		}
 		return out, err
+	}
+	#partial switch mode {
 	case .Resize, .Resize_Non_Zeroed:
-		if old_memory == nil {
-			out, err := bump_take(b, size, alignment, grow)
-			if err == nil && mode == .Resize && size > 0 {
-				runtime.mem_zero(raw_data(out), size)
-			}
-			return out, err
-		}
 		if size <= 0 {
 			return nil, nil
 		}
@@ -231,7 +231,7 @@ bump_slow :: #force_no_inline proc(b: ^$B, mode: runtime.Allocator_Mode, size, a
 
 // Takes `size` bytes aligned to power-of-two `alignment` from `b`, refilling via `$grow` when full.
 @(private = "file")
-bump_take :: #force_inline proc(b: ^$B, size, alignment: int, $grow: proc(b: ^B, size, align: int) -> ([]u8, runtime.Allocator_Error)) -> ([]u8, runtime.Allocator_Error) #no_bounds_check {
+bump_take :: proc(b: ^$B, size, alignment: int, $grow: proc(b: ^B, size, align: int) -> ([]u8, runtime.Allocator_Error)) -> ([]u8, runtime.Allocator_Error) #no_bounds_check {
 	if size <= 0 {
 		return nil, nil
 	}
@@ -255,6 +255,9 @@ record_block_grow :: proc(b: ^Record_Block, size, align: int) -> ([]u8, runtime.
 	}
 	if b.chunk != nil {
 		if !b.borrowed {
+			if b.outgrown.allocator.procedure == nil {
+				b.outgrown.allocator = b.backing
+			}
 			if _, err = append(&b.outgrown, b.chunk); err != nil {
 				runtime.mem_free_with_size(raw_data(data), len(data), b.backing)
 				return nil, err
@@ -263,6 +266,6 @@ record_block_grow :: proc(b: ^Record_Block, size, align: int) -> ([]u8, runtime.
 		b.spent = max(int) if b.used > max(int) - b.spent else b.spent + b.used
 	}
 	b.chunk, b.last, b.used, b.want, b.borrowed = data, 0, size, 0, false
-	// Guarded by `0 < size <= len(data)` checked above.
+	// Caller `bump_take` guarantees `size > 0`; `len(data) >= size` is checked above.
 	#no_bounds_check return b.chunk[:size], nil
 }

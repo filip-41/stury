@@ -15,7 +15,7 @@ Index :: distinct int
 // Under `.Last`, an object member is not final until the object closes, so `limit` only truncates objects under `.First`.
 // Whole-path answer limits (like jq's `first(f)`) are configured on `demand_of` instead.
 All :: struct {
-	limit: i32, // 0 means no limit
+	limit: i32, // <= 0 means no limit
 }
 
 // Selects array elements in `[lo, hi)` (either end may be negative to count from the end; `hi == nil` runs to the end),
@@ -23,7 +23,7 @@ All :: struct {
 Slice :: struct {
 	lo:    i32,
 	hi:    Maybe(i32),
-	limit: i32, // 0 means no limit
+	limit: i32, // <= 0 means no limit
 }
 
 #assert(size_of(Slice) == 16)
@@ -42,8 +42,15 @@ Step :: union #no_nil {
 	Descend,
 }
 
-// The RFC 6901 pointer of the `Name` and `Index` steps of `steps`, `""` for none, owned by the caller.
+#assert(size_of(Step) == (24 when size_of(rawptr) == 8 else 20))
+
+// Formats an RFC 6901 pointer for `steps` (`""` when empty), owned by the caller.
+// Escapes `~` and `/` in `Name`, formats `Index` as signed decimal, and emits an empty `"/"` segment for other steps.
+@(require_results)
 pointer_of :: proc(steps: []Step, allocator: runtime.Allocator) -> (ptr: string, err: runtime.Allocator_Error) {
+	if len(steps) == 0 {
+		return "", nil
+	}
 	ibuf: [24]u8 = ---
 	total: u64
 	has_escapes := false
@@ -64,7 +71,6 @@ pointer_of :: proc(steps: []Step, allocator: runtime.Allocator) -> (ptr: string,
 			return "", .Out_Of_Memory
 		}
 	}
-	if total == 0 { return "", nil }
 	buf := alloc_exact(int(total), 1, allocator) or_return
 	w := 0
 	for s in steps {
@@ -88,8 +94,8 @@ Grain :: enum u8 {
 // Policy for duplicate keys within one object:
 // - `.Default`: use the format's own policy (`Format.dups`, e.g. `.Last` for JSON).
 // - `.First` / `.Last`: builds keep one member per key; path reads select the first or last occurrence.
-// - `.All`: builds keep every member; path reads treat `.All` as `.Last`.
-// - `.Refuse`: builds fail on the second occurrence; path reads treat `.Refuse` as `.Last`.
+// - `.All`: builds keep every member; path reads refuse `.All`; document readers treat `.All` as `.Last`.
+// - `.Refuse`: builds fail on the second occurrence; path reads refuse `.Refuse` unless `.Names_Ahead`; document readers treat `.Refuse` as `.Last`.
 // - `.Group`: builds keep every member; path reads yield every occurrence in document order (e.g. repeated XML elements).
 // Tabular rows follow the same rules via their header names: dropped cells stay stored in the row but are skipped by readers,
 // and under `.Last` the header name resolves to its final column.
@@ -120,9 +126,16 @@ Span_Answer :: struct {
 
 #assert(size_of(Span_Answer) == 24)
 
-// Builds a scalar `Node` from a `Span_Answer` so format readers (`node_text`, `node_number`) can decode it directly.
+// Builds a scalar `Node` from a `.Found` scalar `Span_Answer` (`a.kind <= .Plain`, payload <= `max(u32)`) so format
+// readers (`node_text`, `node_number`) can decode it directly. Returns a zero `Node` if `a` is not `.Found` or its
+// delimiters exceed `a.hi - a.lo`.
+@(require_results)
 answer_node :: proc "contextless" (a: Span_Answer) -> Node {
-	return {lo = a.lo + u64(a.head), n = u32(a.hi - a.lo - u64(a.head) - u64(a.tail)), kind = a.kind, role = .Value, spelling = a.spelling}
+	delims := u64(a.head) + u64(a.tail)
+	if a.outcome != .Found || a.hi < a.lo || a.hi - a.lo < delims {
+		return {}
+	}
+	return {lo = a.lo + u64(a.head), n = u32(a.hi - a.lo - delims), kind = a.kind, role = .Value, spelling = a.spelling}
 }
 
 // Reports whether path `prefix` is the first steps of `full`.

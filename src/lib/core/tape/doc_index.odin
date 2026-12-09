@@ -11,20 +11,27 @@ import "base:runtime"
 // - per-object duplicate-key bitsets (`examined` / `repeats`)
 // - lazy line-checkpoint table (`lines`) for `node_place`
 // Allocation failures degrade cleanly to linear walks. Zero-initialized with `allocator` set; free with `destroy_index`.
-// One reader at a time: every lookup may write it. Threads that share a `Document` each keep their own `Doc_Index`.
+// Bound to one `Document` until `destroy_index`. One reader at a time: every lookup may write it.
+// Threads that share a `Document` each keep their own `Doc_Index`.
+// Grouped into three 64-byte cache lines on 64-bit: `index_entry` (0), bitsets/allocator/group cache (64), `lines` (128).
 Doc_Index :: struct {
-	examined:   []u64, // 1 bit per node: set once a whole object's keys have been checked for duplicates
-	repeats:    []u64, // 1 bit per node: set when an examined object has duplicate or clashing keys
-	entries:    [dynamic]Index_Entry,
-	table:      []u32, // open-addressing map from node hash to 1-based `entries` index (0 = empty, <= 50% load)
-	lines:      Line_Index, // lazy block-checkpoint line table and cursor for `node_place`
-	allocator:  runtime.Allocator,
 	last_node:  Node_Index, // 1-slot MRU cache of the last looked-up container node
 	last_entry: u32, // 1-based index into `entries`, 0 when empty
-	// The grouped array `element_key` last resolved: its key, the element that follows the last one read, and its end.
+	entries:    [dynamic]Index_Entry,
+	table:      []u32, // open-addressing map from node hash to 1-based `entries` index (0 = empty, <= 50% load)
+	examined:   []u64, // 1 bit per node: set once a whole object's keys have been checked for duplicates
+	repeats:    []u64, // 1 bit per node: set when an examined object has duplicate or clashing keys
+	allocator:  runtime.Allocator,
+	// The grouped array `element_key` last resolved: its key, the last element read, the next element, and its end.
 	group_key:  Node_Index,
+	group_at:   Node_Index,
 	group_next: Node_Index,
 	group_end:  Node_Index,
+	lines:      Line_Index, // lazy block-checkpoint line table and cursor for `node_place`
+}
+
+when size_of(rawptr) == 8 {
+	#assert(size_of(Doc_Index) == 192 && offset_of(Doc_Index, lines) == 128)
 }
 
 // Per-container tables stored in a `Doc_Index` (either an array's element table or an object's distinct-key table).
@@ -79,7 +86,8 @@ destroy_index :: proc(x: ^Doc_Index) {
 }
 
 // Whether the index found the whole object at `at` holding each key once, without examining an object it did not.
-@(private)
+// Invariant: `uint(at) < uint(len(r.doc.nodes))` and `r.index` belongs to `r.doc`.
+@(private, require_results)
 keys_known_once :: #force_inline proc "contextless" (r: Reader, at: Node_Index) -> bool #no_bounds_check {
 	x := r.index
 	return x != nil && x.examined != nil && x.examined[at / 64] & (1 << uint(at % 64)) != 0 && x.repeats[at / 64] & (1 << uint(at % 64)) == 0
@@ -87,7 +95,8 @@ keys_known_once :: #force_inline proc "contextless" (r: Reader, at: Node_Index) 
 
 // Whether the whole object at `at` holds each key once, which the index examines once and keeps. False with no index,
 // and when the index cannot keep its verdict, which leaves the readers comparing keys.
-@(private)
+// Invariant: `uint(at) < uint(len(r.doc.nodes))` and `r.index` belongs to `r.doc`.
+@(private, require_results)
 keys_once :: proc(r: Reader, at: Node_Index) -> bool #no_bounds_check {
 	x := r.index
 	node := r.doc.nodes[at]
@@ -100,27 +109,29 @@ keys_once :: proc(r: Reader, at: Node_Index) -> bool #no_bounds_check {
 	}
 	if count := child_count(r.doc, at, node); count > SMALL_OBJECT {
 		e := object_entry(r, at, count)
-		return e != nil && len(e.members) == count
+		return e != nil && len(e.members) == count && !e.clash
 	}
 	repeats := small_repeats(r.doc, at)
 	return index_mark(r, at, repeats) && !repeats
 }
 
 // The elements of the whole array at `at` of `count` elements, listed in the reader's index the first time, nil when
-// the index cannot hold them.
-@(private)
+// the index cannot hold them. Invariant: `r.index != nil` and `at` is a valid array of `count` elements starting at `first`.
+@(private, require_results)
 array_entry :: proc(r: Reader, at, first: Node_Index, count: int) -> ^Index_Entry #no_bounds_check {
 	x := r.index
 	if e := index_entry(x, at); e != nil {
 		return e
 	}
-	elements, err := alloc_slice(Node_Index, count, x.allocator)
+	elements, err := alloc_slice(Node_Index, count, x.allocator, zero = false)
 	if err != nil {
 		return nil
 	}
+	nodes := raw_data(r.doc.nodes)
 	for k, j := first, 0; j < count; j += 1 {
 		elements[j] = k
-		k = node_after(r.doc, k)
+		n := nodes[k]
+		k += Node_Index(n.n) if n.kind > .Plain else 1
 	}
 	if added := index_add(x, {node = at, elements = elements}); added != nil {
 		return added
@@ -130,8 +141,8 @@ array_entry :: proc(r: Reader, at, first: Node_Index, count: int) -> ^Index_Entr
 }
 
 // The kept direct children of the partial array at `at`, listed in the reader's index the first time, nil when the
-// index cannot hold them.
-@(private)
+// index cannot hold them. Invariant: `r.index != nil` and `at` is a valid partial array in `r.doc`.
+@(private, require_results)
 partial_array_entry :: proc(r: Reader, at: Node_Index, node: Node) -> ^Index_Entry #no_bounds_check {
 	x := r.index
 	if e := index_entry(x, at); e != nil {
@@ -151,7 +162,7 @@ partial_array_entry :: proc(r: Reader, at: Node_Index, node: Node) -> ^Index_Ent
 	kept: []Kept_Child
 	if n > 0 {
 		err: runtime.Allocator_Error
-		kept, err = alloc_slice(Kept_Child, n, x.allocator)
+		kept, err = alloc_slice(Kept_Child, n, x.allocator, zero = false)
 		if err != nil {
 			return nil
 		}
@@ -173,17 +184,21 @@ partial_array_entry :: proc(r: Reader, at: Node_Index, node: Node) -> ^Index_Ent
 
 // The distinct keys of the whole object at `at` of `count` members and their table, listed in the reader's index the
 // first time, nil when the index cannot hold them. `slots` and `members` share one allocation whose `slots` prefix is
-// zeroed and whose `members` tail is written by `distinct_keys`.
-@(private)
+// zeroed and whose `members` tail is written by `distinct_keys`. Invariant: `r.index != nil`.
+@(private, require_results)
 object_entry :: proc(r: Reader, at: Node_Index, count: int) -> ^Index_Entry #no_bounds_check {
 	x := r.index
 	if e := index_entry(x, at); e != nil {
 		return e
 	}
-	slot_n := table_size(count)
-	if slot_n == 0 || count < 0 {
+	if count < 0 {
 		return nil
 	}
+	slot_n := table_size(count)
+	if slot_n == 0 {
+		return nil
+	}
+	#assert(align_of(Key_Slot) >= align_of(Distinct_Member) && size_of(Key_Slot) % align_of(Distinct_Member) == 0)
 	slots_bytes := slot_n * size_of(Key_Slot)
 	if count > (max(int) - slots_bytes) / size_of(Distinct_Member) {
 		return nil
@@ -210,7 +225,8 @@ object_entry :: proc(r: Reader, at: Node_Index, count: int) -> ^Index_Entry #no_
 
 // The member `name` of the indexed object `e` under `dups`. Fast leaf path for unescaped `.String`/`.Plain` keys of at
 // most 16 bytes on non-`.Held` documents; rare cases tail-call `index_member_slow`.
-@(private)
+// Invariant: `e` is an object entry with non-empty power-of-two `e.slots` at <= 50% load.
+@(private, require_results)
 index_member :: #force_inline proc "contextless" (doc: ^Document, e: ^Index_Entry, name: string, dups: Duplicates) -> (Node_Index, Presence) #no_bounds_check {
 	if intrinsics.expect(.Held in doc.flags || len(name) > 16, false) {
 		return index_member_slow(doc, e, name, dups)
@@ -245,7 +261,7 @@ index_member :: #force_inline proc "contextless" (doc: ^Document, e: ^Index_Entr
 	}
 }
 
-@(private = "file", cold)
+@(private = "file", cold, require_results)
 index_member_slow :: #force_no_inline proc "contextless" (doc: ^Document, e: ^Index_Entry, name: string, dups: Duplicates) -> (Node_Index, Presence) #no_bounds_check {
 	slots, members := e.slots, e.members
 	h := text_hash(transmute([]u8)name)
@@ -266,11 +282,12 @@ index_member_slow :: #force_no_inline proc "contextless" (doc: ^Document, e: ^In
 }
 
 // Keeps in the reader's index whether the whole object at `at` repeats a key, false when memory is refused.
-@(private = "file")
+// Invariant: `r.index != nil`, `uint(at) < uint(len(r.doc.nodes))`, and `r.index` belongs to `r.doc`.
+@(private = "file", require_results)
 index_mark :: proc(r: Reader, at: Node_Index, repeats: bool) -> bool #no_bounds_check {
 	x := r.index
 	if x.examined == nil {
-		words := (len(r.doc.nodes) + 63) / 64
+		words := int((uint(len(r.doc.nodes)) + 63) >> 6)
 		bits, err := alloc_slice(u64, 2 * words, x.allocator)
 		if err != nil {
 			return false
@@ -284,8 +301,8 @@ index_mark :: proc(r: Reader, at: Node_Index, repeats: bool) -> bool #no_bounds_
 	return true
 }
 
-// The entry of the container at `at` in `x`, nil for one it lists no table of.
-@(private)
+// The entry of the container at `at` in `x`, nil for one it lists no table of. Invariant: `x != nil`.
+@(private, require_results)
 index_entry :: #force_inline proc "contextless" (x: ^Doc_Index, at: Node_Index) -> ^Index_Entry #no_bounds_check {
 	if intrinsics.expect(x.last_entry != 0 && x.last_node == at, true) {
 		return &x.entries[x.last_entry - 1]
@@ -308,14 +325,19 @@ index_entry :: #force_inline proc "contextless" (x: ^Doc_Index, at: Node_Index) 
 
 // Adds `e` to `x`, returning its entry pointer or nil when memory is refused.
 // Allocates `x.table` lazily on the second entry; a single-entry index resolves directly via the 1-slot MRU cache.
-@(private = "file")
+// Invariant: `x != nil`.
+@(private = "file", require_results)
 index_add :: proc(x: ^Doc_Index, e: Index_Entry) -> ^Index_Entry #no_bounds_check {
-	if u64(len(x.entries)) + 1 > u64(max(u32)) {
+	if x.allocator.procedure == nil {
+		return nil
+	}
+	// `node_hash` and `mask` are 32-bit, capping `x.table` at 2^32 slots (<= 50% load -> 2^31 entries).
+	if u64(len(x.entries)) + 1 > u64(1) << 31 {
 		return nil
 	}
 	if len(x.entries) > 0 && 2 * (u64(len(x.entries)) + 1) > u64(len(x.table)) {
 		want := max(u64(16), 2 * u64(len(x.table)))
-		if want > u64(max(int) / size_of(u32)) {
+		if want > u64(1) << 32 || want > u64(max(int) / size_of(u32)) {
 			return nil
 		}
 		table, err := alloc_slice(u32, int(want), x.allocator)
@@ -351,7 +373,7 @@ index_add :: proc(x: ^Doc_Index, e: Index_Entry) -> ^Index_Entry #no_bounds_chec
 	return &x.entries[len(x.entries) - 1]
 }
 
-@(private = "file")
+@(private = "file", require_results)
 node_hash :: #force_inline proc "contextless" (at: Node_Index) -> u32 {
 	return u32((u64(at) * 0x9E3779B97F4A7C15) >> 32)
 }
@@ -359,6 +381,9 @@ node_hash :: #force_inline proc "contextless" (at: Node_Index) -> u32 {
 // Allocates at least `size` bytes aligned to `align`, zeroed when `zero`, treating a nil or short block as `.Out_Of_Memory`.
 @(require_results)
 alloc_exact :: #force_inline proc(size, align: int, allocator: runtime.Allocator, zero := false) -> ([]u8, runtime.Allocator_Error) {
+	if size < 0 {
+		return nil, .Invalid_Argument
+	}
 	raw: []u8
 	err: runtime.Allocator_Error
 	if zero {
@@ -373,13 +398,23 @@ alloc_exact :: #force_inline proc(size, align: int, allocator: runtime.Allocator
 	return raw, nil
 }
 
-// Allocates a zeroed slice of `n` elements of `T` in `allocator`, treating a nil or short allocation as `.Out_Of_Memory`.
+// Allocates a slice of `n` elements of `T` in `allocator` (zeroed when `zero`), treating a nil or short allocation as `.Out_Of_Memory`.
 @(private, require_results)
-alloc_slice :: proc($T: typeid, n: int, allocator: runtime.Allocator) -> ([]T, runtime.Allocator_Error) {
-	s, err := make([]T, n, allocator)
-	if err != nil || len(s) < n || n > 0 && raw_data(s) == nil {
-		delete(s, allocator)
-		return nil, err if err != nil else .Out_Of_Memory
+alloc_slice :: proc($T: typeid, n: int, allocator: runtime.Allocator, zero := true) -> ([]T, runtime.Allocator_Error) {
+	if n < 0 {
+		return nil, .Invalid_Argument
 	}
-	return s, nil
+	if n == 0 {
+		return nil, nil
+	}
+	when size_of(T) > 0 {
+		if n > max(int) / size_of(T) {
+			return nil, .Out_Of_Memory
+		}
+	}
+	raw, err := alloc_exact(n * size_of(T), align_of(T), allocator, zero = zero)
+	if err != nil {
+		return nil, err
+	}
+	return ([^]T)(raw_data(raw))[:n], nil
 }

@@ -34,7 +34,7 @@ ALL_FRAMINGS :: Framings{.Lines, .Seq, .Elements, .Members, .Concatenated}
 
 // Common validation and initialization for format `records_open` entry points.
 // Validates `spec <= max_spec`, `options_refused`, `allowed` framings, `records_path_refused`, and `pieces` framing
-// restrictions (plus `piece_window` when `check_window` is true). Sets `r.err` and `r.at = .Done` on refusal.
+// restrictions plus `piece_window`. Sets `r.err` and `r.at = .Done` on refusal.
 @(require_results)
 records_init_common :: proc(
 	r: ^tape.Records,
@@ -47,7 +47,6 @@ records_init_common :: proc(
 	allowed: Framings,
 	pieces_allowed: Framings = ALL_FRAMINGS,
 	release: proc(r: ^tape.Records) = nil,
-	check_window := false,
 ) -> bool {
 	r.src, r.framing, r.opts, r.path, r.release = src, framing, opts, path, release
 	if spec > max_spec || format == nil {
@@ -71,11 +70,9 @@ records_init_common :: proc(
 			r.err, r.at = tape.Bad_Option{"pieces"}, .Done
 			return false
 		}
-		if check_window {
-			if _, werr := tape.piece_window(opts.pieces, src); werr != nil {
-				r.err, r.at = werr, .Done
-				return false
-			}
+		if _, werr := tape.piece_window(opts.pieces, src); werr != nil {
+			r.err, r.at = werr, .Done
+			return false
 		}
 		r.src = tape.piece_src(src, opts.pieces.from)
 	}

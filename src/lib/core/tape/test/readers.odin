@@ -1,5 +1,6 @@
 package tape_test
 
+import "core:mem"
 import "core:testing"
 import "core:thread"
 import "stury:lib/base/spell"
@@ -568,4 +569,305 @@ member_element_and_node_text_guard_oob_indices :: proc(t: ^testing.T) {
 	testing.expect(t, v == 2 && vp == .Found)
 	s, ok := tape.node_text(&doc, v, buf[:])
 	testing.expect(t, ok && s == "b")
+}
+
+// Stepping a zero-initialized, failed, or destroyed `Children` cursor safely returns `.Missing` on any document.
+@(test)
+zero_and_destroyed_children_cursor_is_safe :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	empty := tape.Document{}
+	c: tape.Children
+	k, v, p := tape.next_child({&empty, nil}, &c)
+	testing.expect(t, k == tape.NO_NODE && v == tape.NO_NODE && p == .Missing)
+
+	// Scalar root (`node.n` is a byte length, not a node count).
+	scalar_nodes := [1]tape.Node{scalar(0, 100, .String)}
+	sdoc := tape.Document{nodes = scalar_nodes[:]}
+	c = {}
+	k, v, p = tape.next_child({&sdoc, nil}, &c)
+	testing.expect(t, k == tape.NO_NODE && v == tape.NO_NODE && p == .Missing)
+
+	// Container root: zero cursor and destroyed cursor both yield `.Missing`.
+	nodes := [3]tape.Node{container(0, 3, 2, .Array), scalar(0, 1, .Number), scalar(1, 1, .Number)}
+	doc := tape.Document{src = transmute([]u8)string("12"), nodes = nodes[:]}
+	r := tape.Reader{&doc, nil}
+	c = {}
+	k, v, p = tape.next_child(r, &c)
+	testing.expect(t, k == tape.NO_NODE && v == tape.NO_NODE && p == .Missing)
+
+	opened, op, err := tape.children(r, tape.ROOT, context.allocator)
+	testing.expect(t, err == nil && op == .Found)
+	tape.destroy_children(&opened)
+	k, v, p = tape.next_child(r, &opened)
+	testing.expect(t, k == tape.NO_NODE && v == tape.NO_NODE && p == .Missing)
+}
+
+// `length` returns `(0, .Not_Loaded, nil)` on unknown-count partial containers, and `length`/`children` report
+// `.Missing` (never `.Found`) on allocation failure; `wide_members` deduplicates exact distinct keys.
+@(test)
+length_children_unknown_count_oom_and_wide_dupes :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Saturated partial array with no `counts` entry (`child_count == -1`).
+	pnodes := [1]tape.Node{{lo = 0, n = 1, kind = .Array, spelling = tape.MAX_CHILDREN | tape.CONTAINER_PARTIAL}}
+	partial := tape.Partial{}
+	pdoc := tape.Document{nodes = pnodes[:], partial = &partial}
+	n, lp, lerr := tape.length({&pdoc, nil}, tape.ROOT, context.allocator)
+	testing.expect(t, n == 0 && lp == .Not_Loaded && lerr == nil)
+
+	// Saturated non-partial array missing from `counts` degrades to `.Not_Loaded` in `element`.
+	bad_sat := [1]tape.Node{{lo = 0, n = 1, kind = .Array, spelling = tape.MAX_CHILDREN}}
+	bdoc := tape.Document{nodes = bad_sat[:]}
+	en, ep := tape.element({&bdoc, nil}, tape.ROOT, 0)
+	testing.expect(t, en == tape.NO_NODE && ep == .Not_Loaded)
+
+	// Wide object with 70 members (exceeds stack `WIDE_ROOM` so `key_table` allocates) and heavy duplication (3 distinct keys).
+	src := make([dynamic]u8, context.allocator)
+	defer delete(src)
+	nodes := make([dynamic]tape.Node, context.allocator)
+	defer delete(nodes)
+	total :: 70
+	unique_keys := [3]string{"alpha", "beta", "gamma"}
+	append(&nodes, container(0, 1 + 2 * total, total, .Object))
+	for i in 0 ..< total {
+		name := unique_keys[i % len(unique_keys)]
+		lo := len(src)
+		append(&src, ..transmute([]u8)name)
+		append(&nodes, scalar(lo, len(name), .String, .Key))
+		vlo := len(src)
+		append(&src, u8('0' + (i % 10)))
+		append(&nodes, scalar(vlo, 1, .Number))
+	}
+	doc := tape.Document{src = src[:], nodes = nodes[:], format = &TWICE}
+	r := tape.Reader{&doc, nil}
+
+	// OOM in `length` and `children` returns `.Missing` and a zero cursor.
+	ln, lp2, err2 := tape.length(r, tape.ROOT, mem.nil_allocator())
+	testing.expect(t, ln == 0 && lp2 == .Missing && err2 == .Out_Of_Memory)
+	oc, ocp, oerr := tape.children(r, tape.ROOT, mem.nil_allocator())
+	testing.expect(t, ocp == .Missing && oerr == .Out_Of_Memory && oc.next == 0 && oc.container == 0 && !oc.owned)
+	_, _, np := tape.next_child(r, &oc)
+	testing.expect_value(t, np, tape.Presence.Missing)
+
+	// Succeeding unindexed `children` uses `wide_members` exact `n` allocation and yields the 3 distinct keys.
+	ln, lp2, err2 = tape.length(r, tape.ROOT, context.allocator)
+	testing.expect(t, ln == 3 && lp2 == .Found && err2 == nil)
+	wc, wcp, werr := tape.children(r, tape.ROOT, context.allocator)
+	testing.expect(t, wcp == .Found && werr == nil)
+	defer tape.destroy_children(&wc)
+	seen := 0
+	for {
+		_, val, step_p := tape.next_child(r, &wc, .Last)
+		if step_p == .Missing {
+			break
+		}
+		testing.expect(t, step_p == .Found && val >= tape.Node_Index(1 + 2 * (total - 3)))
+		seen += 1
+	}
+	testing.expect_value(t, seen, 3)
+}
+
+// `alloc_exact` rejects negative sizes; zero-allocator `Doc_Index` does not fall back to `context.allocator`;
+// `keys_once` respects cross-kind `clash` on wide objects; `answer` guards `max(int)`.
+@(test)
+doc_index_alloc_clash_and_answer_edges :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Negative size in `alloc_exact` fails with `.Invalid_Argument` for both nil and real allocators.
+	raw, err := tape.alloc_exact(-1, 1, {})
+	testing.expect(t, raw == nil && err == .Invalid_Argument)
+	raw, err = tape.alloc_exact(-8, 8, context.allocator, zero = true)
+	testing.expect(t, raw == nil && err == .Invalid_Argument)
+
+	// Zero-initialized `Doc_Index{}` on a partial array with 0 kept children must not fall back to `context.allocator`.
+	pnodes := [1]tape.Node{{lo = 0, n = 1, kind = .Array, spelling = 32 | tape.CONTAINER_PARTIAL}}
+	partial := tape.Partial{starts = []u32{0, 1}, answers = {{node = 0, outcome = .Found}}}
+	pdoc := tape.Document{nodes = pnodes[:], partial = &partial}
+	zero_idx: tape.Doc_Index
+	saved_alloc := context.allocator
+	context.allocator = mem.nil_allocator()
+	en, ep := tape.element({&pdoc, &zero_idx}, tape.ROOT, 20)
+	context.allocator = saved_alloc
+	testing.expect(t, en == tape.NO_NODE && ep == .Not_Loaded)
+	tape.destroy_index(&zero_idx)
+
+	// `answer` guards `path == max(int)` and empty `starts` without signed overflow.
+	an, ap, aok := tape.answer({&pdoc, nil}, max(int), 0)
+	testing.expect(t, !aok && an == tape.NO_NODE && ap == .Missing)
+	empty_partial := tape.Partial{}
+	pdoc.partial = &empty_partial
+	an, ap, aok = tape.answer({&pdoc, nil}, 0, 0)
+	testing.expect(t, !aok && an == tape.NO_NODE && ap == .Missing)
+
+	// Wide object (> SMALL_OBJECT) with all distinct keys including clashing `.Number` `1` and `.String` `"1"`.
+	src := transmute([]u8)string("k0k1k2k3k4k5k6k7110123456789")
+	nodes := make([dynamic]tape.Node, context.allocator)
+	defer delete(nodes)
+	append(&nodes, container(0, 1 + 20, 10, .Object))
+	for i in 0 ..< 8 {
+		append(&nodes, scalar(2 * i, 2, .String, .Key))
+		append(&nodes, scalar(18 + i, 1, .Number))
+	}
+	// Key 8: `.Number` "1" -> value node 18; Key 9: `.String` "1" -> value node 20.
+	append(&nodes, scalar(16, 1, .Number, .Key))
+	append(&nodes, scalar(26, 1, .Number))
+	append(&nodes, scalar(17, 1, .String, .Key))
+	append(&nodes, scalar(27, 1, .Number))
+	doc := tape.Document{src = src, nodes = nodes[:], format = &TWICE}
+	idx := tape.Doc_Index{allocator = context.allocator}
+	defer tape.destroy_index(&idx)
+	r := tape.Reader{&doc, &idx}
+	// First call populates `object_entry` with `len(members) == 10` and `clash == true`.
+	vf, pf := tape.member(r, tape.ROOT, "1", .First)
+	vl, pl := tape.member(r, tape.ROOT, "1", .Last)
+	testing.expect(t, pf == .Found && vf == 18 && pl == .Found && vl == 20)
+	// Repeated lookups must keep honoring `.Last` (not short-circuited by `keys_once`).
+	vl2, pl2 := tape.member(r, tape.ROOT, "1", .Last)
+	testing.expect(t, pl2 == .Found && vl2 == 20)
+	// Saturated flat array O(1) fast path works both plain and with non-tabular `Doc_Ext`.
+	flat_n :: int(tape.MAX_CHILDREN) + 5
+	fnodes := make([]tape.Node, 1 + flat_n, context.allocator)
+	defer delete(fnodes)
+	fnodes[0] = {lo = 0, n = u32(len(fnodes)), kind = .Array, spelling = tape.MAX_CHILDREN}
+	for i in 1 ..< len(fnodes) {
+		fnodes[i] = scalar(0, 1, .Number)
+	}
+	counts := [1]tape.Child_Count{{node = 0, count = u32(flat_n)}}
+	mext := tape.Doc_Ext{format = tape.Markup_Ext{}}
+	fdoc := tape.Document{src = transmute([]u8)string("1"), nodes = fnodes, counts = counts[:]}
+	got, gp := tape.element({&fdoc, nil}, tape.ROOT, flat_n - 1)
+	testing.expect(t, gp == .Found && got == tape.Node_Index(flat_n))
+	fdoc.ext = &mext
+	got, gp = tape.element({&fdoc, nil}, tape.ROOT, flat_n - 2)
+	testing.expect(t, gp == .Found && got == tape.Node_Index(flat_n - 1))
+}
+
+// `member_expanded` honors `.Last` across aliased prefixes under `Doc_Index` and propagates `.Not_Loaded`
+// whenever an unresolved key precedes `.First` or follows `.Last`.
+@(test)
+member_expanded_aliases_and_not_loaded :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// <r xmlns:a="urn:x" xmlns:b="urn:x"><a:item>1</a:item><b:item>2</b:item></r>
+	text := `a:item1b:item2 xmlns:a="urn:x" xmlns:b="urn:x"`
+	src := transmute([]u8)string(text)
+	nodes := [5]tape.Node{
+		container(0, 5, 2, .Object),
+		scalar(0, 6, .String, .Key), scalar(6, 1, .Number),
+		scalar(7, 6, .String, .Key), scalar(13, 1, .Number),
+	}
+	da, oka := tape.attribute_fact(0, 15, 7, 30)
+	db, okb := tape.attribute_fact(0, 31, 7, 46)
+	testing.expect(t, oka && okb)
+	facts := [2]tape.Fact{da, db}
+	doc := tape.Document{src = src, nodes = nodes[:], facts = facts[:], present = {.Attribute, .Namespace}, format = &TWICE}
+	idx := tape.Doc_Index{allocator = context.allocator}
+	defer tape.destroy_index(&idx)
+	r := tape.Reader{&doc, &idx}
+	// Examine root via `length` so `Doc_Index` marks raw keys `"a:item"` and `"b:item"` unique (`keys_known_once`).
+	n, lp, lerr := tape.length(r, tape.ROOT, context.allocator)
+	testing.expect(t, n == 2 && lp == .Found && lerr == nil)
+	vf, pf := tape.member(r, tape.ROOT, "{urn:x}item", .First)
+	vl, pl := tape.member(r, tape.ROOT, "{urn:x}item", .Last)
+	testing.expect(t, pf == .Found && vf == 2 && pl == .Found && vl == 4)
+
+	// Partial doc with `xmlns:b="urn:x"` present and `xmlns:a` missing (`a:item` is `.Not_Loaded`, `b:item` is `.Found`).
+	partial := tape.Partial{}
+	pdoc := tape.Document{src = src, nodes = nodes[:], facts = facts[1:], present = {.Attribute, .Namespace}, partial = &partial, format = &TWICE}
+	pr := tape.Reader{&pdoc, nil}
+	// `a:item` (.Not_Loaded) precedes `b:item` (.Found): `.First` must return `.Not_Loaded`, `.Last` returns `b:item`.
+	_, p1 := tape.member(pr, tape.ROOT, "{urn:x}item", .First)
+	testing.expect_value(t, p1, tape.Presence.Not_Loaded)
+	v2, p2 := tape.member(pr, tape.ROOT, "{urn:x}item", .Last)
+	testing.expect(t, p2 == .Found && v2 == 4)
+
+	// Flip: `xmlns:a="urn:x"` present and `xmlns:b` missing (`a:item` is `.Found`, `b:item` is `.Not_Loaded`).
+	pdoc.facts = facts[:1]
+	v3, p3 := tape.member(pr, tape.ROOT, "{urn:x}item", .First)
+	testing.expect(t, p3 == .Found && v3 == 2)
+	_, p4 := tape.member(pr, tape.ROOT, "{urn:x}item", .Last)
+	testing.expect_value(t, p4, tape.Presence.Not_Loaded)
+}
+
+// Namespace edge cases: HTML `<xml:foo>` honors its `.Namespace` fact, `SPELLING_DECODE` keys decode in
+// `expanded`/`namespace`, out-of-range `Known_Namespace` returns `.Missing`, partial grouped arrays return
+// `.Not_Loaded`, and `element_key` rejects `.Key`/`#text` and caches repeated reads via `group_at`.
+@(test)
+namespace_html_decoded_invalid_and_element_key_edges :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Node layout:
+	// 0: root object (6 members)
+	// 1,2: "xml:foo" (own `.Namespace` = .Html)
+	// 3,4: "d" (SPELLING_DECODE -> "dd" under TWICE, own `.Namespace` = .Html)
+	// 5,6: "bad" (own `.Namespace` = out-of-range 99)
+	// 7,8: "grp" -> partial grouped array [9] (node 9 has known .Html ns, does not match urn:missing)
+	// 10,11: "#text" (SPELLING_TEXT_KEY) -> "hi"
+	// 12,13: "x:a" (SPELLING_DECODE -> "xx::aa" under TWICE, prefix "xx" bound by xmlns:xx on root)
+	src := transmute([]u8)string(`xml:foodbadgrphix:a xmlns:xx="urn:xx"`)
+	nodes := [14]tape.Node{
+		container(0, 14, 6, .Object),
+		scalar(0, 7, .String, .Key), scalar(0, 0, .Null),
+		scalar(7, 1, .String, .Key, tape.SPELLING_DECODE), scalar(7, 0, .Null),
+		scalar(8, 3, .String, .Key), scalar(8, 0, .Null),
+		scalar(11, 3, .String, .Key), {lo = 11, n = 2, kind = .Array, spelling = 2 | tape.CONTAINER_PARTIAL},
+		scalar(11, 0, .Null),
+		scalar(14, 0, .String, .Key, tape.SPELLING_DECODE | tape.SPELLING_TEXT_KEY), scalar(14, 2, .String),
+		scalar(16, 3, .String, .Key, tape.SPELLING_DECODE), scalar(16, 0, .Null),
+	}
+	dxx, okxx := tape.attribute_fact(0, 20, 8, 37)
+	testing.expect(t, okxx)
+	facts := [5]tape.Fact{
+		dxx,
+		{node = 2, kind = .Namespace, spelling = u16(tape.Known_Namespace.Html)},
+		{node = 4, kind = .Namespace, spelling = u16(tape.Known_Namespace.Html)},
+		{node = 6, kind = .Namespace, spelling = 99},
+		{node = 9, kind = .Namespace, spelling = u16(tape.Known_Namespace.Html)},
+	}
+	doc := tape.Document{src = src, nodes = nodes[:], facts = facts[:], present = {.Attribute, .Namespace}, format = &TWICE}
+
+	// HTML `<xml:foo>` honors its `.Namespace` fact (.Html), not XML_NAMESPACE.
+	uri, p := tape.namespace(&doc, 2)
+	testing.expect(t, p == .Found && uri == tape.KNOWN_NAMESPACES[.Html])
+
+	// Without a `.Namespace` fact on node 2, `<xml:foo>` still resolves to XML_NAMESPACE.
+	doc.facts = facts[2:]
+	uri, p = tape.namespace(&doc, 2)
+	testing.expect(t, p == .Found && uri == tape.XML_NAMESPACE)
+	doc.facts = facts[:]
+
+	// Decoded key ("d" -> "dd") matches Clark `{html}dd`, and decoded prefix ("x:a" -> "xx::aa") resolves `xmlns:xx`.
+	r := tape.Reader{&doc, nil}
+	dv, dp := tape.member(r, tape.ROOT, "{http://www.w3.org/1999/xhtml}dd")
+	testing.expect(t, dp == .Found && dv == 4)
+	uri, p = tape.namespace(&doc, 13)
+	testing.expect(t, p == .Found && uri == "urn:xx")
+
+	// Out-of-range `Known_Namespace` returns `"", .Missing` (never clamped to MathML).
+	uri, p = tape.namespace(&doc, 6)
+	testing.expect(t, p == .Missing && uri == "")
+
+	// Partial grouped array whose kept element has a known non-matching namespace still returns `.Not_Loaded`.
+	_, gp := tape.member(r, tape.ROOT, "{urn:missing}grp")
+	testing.expect_value(t, gp, tape.Presence.Not_Loaded)
+
+	// `element_key` rejects `.Key` nodes and `#text` values consistently with `NO_NODE, false`.
+	ek, eok := tape.element_key(&doc, 1)
+	testing.expect(t, !eok && ek == tape.NO_NODE)
+	ek, eok = tape.element_key(&doc, 11)
+	testing.expect(t, !eok && ek == tape.NO_NODE)
+
+	// Repeated `element_key` + `namespace` on the same grouped element hits `group_at` without breaking `group_next`.
+	gnodes := [5]tape.Node{
+		container(0, 5, 1, .Object),
+		scalar(0, 1, .String, .Key),
+		container(0, 3, 2, .Array),
+		scalar(0, 1, .Number),
+		scalar(0, 1, .Number),
+	}
+	gdoc := tape.Document{src = transmute([]u8)string("a"), nodes = gnodes[:]}
+	idx := tape.Doc_Index{allocator = context.allocator}
+	defer tape.destroy_index(&idx)
+	for at in ([2]tape.Node_Index{3, 4}) {
+		k1, ok1 := tape.element_key(&gdoc, at, &idx)
+		k2, ok2 := tape.element_key(&gdoc, at, &idx)
+		_, np := tape.namespace(&gdoc, at, &idx)
+		testing.expect(t, ok1 && ok2 && k1 == 1 && k2 == 1 && np == .Missing)
+	}
 }

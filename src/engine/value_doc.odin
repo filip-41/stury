@@ -203,7 +203,7 @@ value_to_document :: proc(
 			}
 			ksp: u16
 			if t.k.kind == .Node {
-				if kd := (^query.Doc_Block)(t.k.p); kd != nil && uint(t.k.n) < uint(len(kd.doc.nodes)) && tape.is_text_key(kd.doc.nodes[t.k.n]) {
+				if kd := (^query.Doc_Block)(t.k.p); kd != nil && uint(t.k.n) < uint(len(kd.doc.nodes)) && tape.is_doc_text_key(&kd.doc, kd.doc.nodes[t.k.n]) {
 					ksp = tape.SPELLING_TEXT_KEY
 				}
 			} else if len(open) > 0 && open[len(open) - 1].markup && ks == tape.TEXT_KEY {

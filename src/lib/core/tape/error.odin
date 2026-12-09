@@ -17,6 +17,7 @@ Budget :: struct {
 	// (0 = `default_expansion(len(src))`).
 	expansion: u64,
 }
+#assert(size_of(Budget) == 32)
 
 // Identifies which `Budget` limit an `Exceeded` error hit.
 Budget_Kind :: enum u8 {
@@ -47,6 +48,7 @@ Exceeded :: struct {
 }
 
 // Why a text failed to parse. Exceeded budget limits and failed allocations are not faults.
+// Packed into the low byte of `hook.Walk_Result` (`0` = `.None`, high values `0xFA..0xFF` reserved for walk sentinels).
 Fault_Kind :: enum u8 {
 	None,
 	Truncated, // the text ends inside a construct, or a quoted cell never closes
@@ -91,6 +93,11 @@ Error :: union {
 	Piece_Gap,
 	Bad_Option,
 }
+when size_of(uintptr) == 8 {
+	#assert(size_of(Exceeded) == 16)
+	#assert(size_of(Fault) == 24)
+	#assert(size_of(Error) == 40)
+}
 
 @(private = "file", rodata)
 KIND_RULES := [Fault_Kind]Rule {
@@ -115,8 +122,17 @@ BUDGET_MESSAGES := [Budget_Kind]string {
 	.Expansion = "Exceeds the expansion limit",
 }
 
+@(private = "file", rodata)
+ALLOCATOR_MESSAGES := [runtime.Allocator_Error]string {
+	.None                 = "",
+	.Out_Of_Memory        = "Out of memory",
+	.Invalid_Pointer      = "Invalid pointer",
+	.Invalid_Argument     = "Invalid allocator argument",
+	.Mode_Not_Implemented = "Allocator mode not implemented",
+}
+
 // Returns the format-specific rule for fault `f`, falling back to its generic `Fault_Kind` rule.
-@(require_results)
+@(cold, require_results)
 fault_rule :: proc "contextless" (f: Fault) -> Rule {
 	if f.detail != 0 && f.rules != nil && int(f.detail) < len(f.rules.details) {
 		return f.rules.details[f.detail]
@@ -127,8 +143,8 @@ fault_rule :: proc "contextless" (f: Fault) -> Rule {
 // Formats `err` into `buf` (truncated to `len(buf)`) for an input `src` of `format`.
 // Positioned errors are prefixed with 1-based `line:col: ` (byte column after LF), or 0-based `byte N: ` for `.Binary`
 // formats. Returns `""` when `err == nil`.
-@(require_results)
-error_message :: proc "contextless" (buf: []u8, err: Error, src: []u8, format: ^Format = nil) -> string {
+@(cold, require_results)
+error_message :: #force_no_inline proc "contextless" (buf: []u8, err: Error, src: []u8, format: ^Format = nil) -> string {
 	m := Message{buf = buf}
 	binary := format != nil && .Binary in format.caps
 	switch e in err {
@@ -151,7 +167,7 @@ error_message :: proc "contextless" (buf: []u8, err: Error, src: []u8, format: ^
 		}
 		message_text(&m, BUDGET_MESSAGES[e.kind if e.kind <= max(Budget_Kind) else .None])
 	case runtime.Allocator_Error:
-		message_text(&m, "Out of memory")
+		message_text(&m, ALLOCATOR_MESSAGES[e if e <= max(runtime.Allocator_Error) else .None])
 	case Piece_Gap:
 		message_text(&m, "The window holds bytes ")
 		message_number(&m, e.from)
@@ -174,47 +190,49 @@ Message :: struct {
 	n:   int,
 }
 
-@(private = "file")
-message_text :: proc "contextless" (m: ^Message, s: string) {
+@(private = "file", cold)
+message_text :: #force_no_inline proc "contextless" (m: ^Message, s: string) {
 	k := copy(m.buf[m.n:], s)
 	m.n += k
 }
 
-@(private = "file")
+@(private = "file", cold)
 message_number :: proc "contextless" (m: ^Message, v: u64) {
 	digits: [24]u8 = ---
 	n := spell.put_u64(&digits[0], v)
 	message_text(m, string(digits[:n]))
 }
 
-// Writes `line:col: ` of byte `at` of `src`, clamped to its length, or of a `binary` text `byte at: `.
-@(private = "file")
+// Writes `line:col: ` for byte `at` of `src` (clamped to `len(src)`), or `byte at: ` when `binary` is true.
+@(private = "file", cold)
 message_place :: proc "contextless" (m: ^Message, src: []u8, at: u64, binary: bool) {
 	if binary {
 		message_text(m, "byte ")
-		message_number(m, min(at, u64(len(src))))
+		message_number(m, at)
 		message_text(m, ": ")
 		return
 	}
-	at := int(min(at, u64(len(src))))
-	head := src[:at]
+	off := int(min(at, u64(len(src))))
+	head := src[:off]
 	message_number(m, u64(kernel.count_byte(head, '\n')) + 1)
 	message_text(m, ":")
-	message_number(m, u64(at - (kernel.last_index_byte(head, '\n') + 1)) + 1)
+	message_number(m, u64(off - (kernel.last_index_byte(head, '\n') + 1)) + 1)
 	message_text(m, ": ")
 }
 
 @(private = "file")
-SNIPPET_TAB_WIDTH :: 4
+SNIPPET_TAB_SPACES :: "    "
+@(private = "file")
+SNIPPET_TAB_WIDTH :: len(SNIPPET_TAB_SPACES)
 
 // Formats a bounded two-line source snippet with a column-aligned `^` caret pointing at byte offset `at` in `src`:
 //   <source line>
 //   <spaces>^
 // Expands tabs to 4 spaces, strips `\r\n`/`\n`, windows long lines around `at` with `...`, handles EOF
 // (`at == u64(len(src))`), and returns `ok = false` for empty, binary, or non-UTF8 inputs (or if `buf` is too small).
-@(require_results)
-error_snippet :: proc "contextless" (buf: []u8, src: []u8, at: u64, max_cols := 120) -> (snippet: string, ok: bool) #no_bounds_check {
-	if len(src) == 0 || at == NO_BYTE || len(buf) < 6 {
+@(cold, require_results)
+error_snippet :: #force_no_inline proc "contextless" (buf: []u8, src: []u8, at: u64, max_cols := 120) -> (snippet: string, ok: bool) {
+	if len(src) == 0 || at == NO_BYTE || len(buf) < 7 {
 		return "", false
 	}
 	cap_cols := clamp(max_cols, 16, 4096) if max_cols > 0 else 120
@@ -234,7 +252,7 @@ error_snippet :: proc "contextless" (buf: []u8, src: []u8, at: u64, max_cols := 
 	}
 	left_cut := scan_lo > 0 && src[scan_lo - 1] != '\n'
 	if left_cut {
-		for scan_lo < pos && spell.is_continuation(src[scan_lo]) {
+		for skipped := 0; skipped < 3 && scan_lo < pos && spell.is_continuation(src[scan_lo]); skipped += 1 {
 			scan_lo += 1
 		}
 	}
@@ -245,9 +263,9 @@ error_snippet :: proc "contextless" (buf: []u8, src: []u8, at: u64, max_cols := 
 	}
 	right_cut := scan_hi < len(src) && src[scan_hi] != '\n'
 	if right_cut {
-		scan_hi = trim_trailing_partial_utf8(src, scan_lo, scan_hi, pos)
+		scan_hi = trim_trailing_partial_utf8(src, scan_lo, scan_hi)
 	}
-	for scan_hi > scan_lo && src[scan_hi - 1] == '\r' {
+	if !right_cut && scan_hi > scan_lo && scan_hi < len(src) && src[scan_hi] == '\n' && src[scan_hi - 1] == '\r' {
 		scan_hi -= 1
 	}
 	if pos > scan_hi {
@@ -331,7 +349,7 @@ error_snippet :: proc "contextless" (buf: []u8, src: []u8, at: u64, max_cols := 
 		if line[i] == '\t' {
 			lo_k := max(win_lo - col, 0)
 			hi_k := min(win_hi - col, SNIPPET_TAB_WIDTH)
-			spaces := "    "
+			spaces := SNIPPET_TAB_SPACES
 			if hi_k > lo_k && !buf_put(buf, &n, spaces[:hi_k - lo_k]) {
 				return "", false
 			}
@@ -352,7 +370,7 @@ error_snippet :: proc "contextless" (buf: []u8, src: []u8, at: u64, max_cols := 
 	if has_right && !buf_put(buf, &n, "...") {
 		return "", false
 	}
-	if n + 3 + caret_col + 2 > len(buf) {
+	if caret_col + 5 > len(buf) - n {
 		return "", false
 	}
 	buf[n], buf[n + 1], buf[n + 2] = '\n', ' ', ' '
@@ -366,8 +384,8 @@ error_snippet :: proc "contextless" (buf: []u8, src: []u8, at: u64, max_cols := 
 	return string(buf[:n]), true
 }
 
-@(private = "file")
-buf_put :: #force_inline proc "contextless" (buf: []u8, n: ^int, s: string) -> bool #no_bounds_check {
+@(private = "file", cold)
+buf_put :: proc "contextless" (buf: []u8, n: ^int, s: string) -> bool {
 	if len(s) > len(buf) - n^ {
 		return false
 	}
@@ -376,19 +394,19 @@ buf_put :: #force_inline proc "contextless" (buf: []u8, n: ^int, s: string) -> b
 	return true
 }
 
-@(private = "file")
-trim_trailing_partial_utf8 :: proc "contextless" (src: []u8, lo, hi, min_hi: int) -> int #no_bounds_check {
+@(private = "file", cold)
+trim_trailing_partial_utf8 :: proc "contextless" (src: []u8, lo, hi: int) -> int {
 	// Walk back at most 3 bytes from `hi` to find any multi-byte leader cut short by the scan cap.
 	k := hi
 	back := 0
-	for k > lo && back < 4 {
+	for k > lo && back < 3 {
 		k -= 1
 		back += 1
 		b := src[k]
 		if !spell.is_continuation(b) {
 			// A lead byte no character starts with is left in, so the snippet is refused.
 			need := spell.lead_width(b) if b >= 0xC2 && b <= 0xF4 else 0
-			if need > 0 && k + need > hi && k >= min_hi {
+			if need > 0 && k + need > hi {
 				return k
 			}
 			break

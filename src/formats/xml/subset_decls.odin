@@ -99,7 +99,7 @@ attlist_declaration :: proc "contextless" (d: ^Dtd, rw: ^Walk(hook.No_Hooks, fal
 			a.defaulted = true
 			a.fact_lo = u64(intrinsics.ptr_sub(name_at, raw_data(d.src)))
 			a.fact_n = u32(intrinsics.ptr_sub(value_end, name_at))
-			a.lead = 1 if (r.decode || (tokenized && !collapsed(val_span))) else 0
+			a.decodes = r.decode || (tokenized && !collapsed(val_span))
 			a.size = expansion_room(&d.view, d.src, name_at[:a.fact_n], 0, d.limit)
 			if a.size > d.limit && a.size > u64(a.fact_n) {
 				return name_at, {name_at, EXPANSION, .None}

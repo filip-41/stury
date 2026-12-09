@@ -11,16 +11,9 @@ import "stury:lib/ops/css"
 @(private)
 READ_STACK :: 48 * 1024
 
-@(private)
-html_arrays_refused :: #force_inline proc "contextless" (opts: Options) -> bool {
-	xo, ok := opts.format.(tape.Xml_Options)
-	return ok && xo.arrays != .Auto
-}
-
 @(require_results)
 validate :: #force_inline proc(src: []u8, spec := Spec.Html, opts := Options{}, allocator := context.allocator) -> tape.Error {
 	hook.probe_stack(READ_STACK)
-	if html_arrays_refused(opts) { return tape.Bad_Option{"format"} }
 	switch spec {
 	case .Html:     return validate_pieces(src, .Html, opts, {}, allocator) if opts.pieces != nil else validate_as(src, .Html, opts, {}, allocator)
 	case .Fragment: return validate_pieces(src, .Fragment, opts, {}, allocator) if opts.pieces != nil else validate_as(src, .Fragment, opts, {}, allocator)
@@ -31,7 +24,6 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Html, opts := Options{}, 
 @(require_results)
 validate_fragment :: proc(src: []u8, fopts := Fragment_Options{}, opts := Options{}, allocator := context.allocator) -> tape.Error {
 	hook.probe_stack(READ_STACK)
-	if html_arrays_refused(opts) { return tape.Bad_Option{"format"} }
 	return validate_pieces(src, .Fragment, opts, fopts, allocator) if opts.pieces != nil else validate_as(src, .Fragment, opts, fopts, allocator)
 }
 
@@ -39,7 +31,6 @@ validate_fragment :: proc(src: []u8, fopts := Fragment_Options{}, opts := Option
 build :: #force_inline proc(src: []u8, spec := Spec.Html, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
 	hook.probe_stack(READ_STACK)
 	if spec > max(Spec) { return {}, tape.Bad_Option{"spec"} }
-	if html_arrays_refused(opts) { return {}, tape.Bad_Option{"format"} }
 	if opts.pieces != nil {
 		if spec == .Html { return build_pieces(src, .Html, opts, {}, allocator) }
 		return build_pieces(src, .Fragment, opts, {}, allocator)
@@ -50,7 +41,6 @@ build :: #force_inline proc(src: []u8, spec := Spec.Html, opts := Options{}, all
 @(require_results)
 build_fragment :: proc(src: []u8, fopts := Fragment_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
 	hook.probe_stack(READ_STACK)
-	if html_arrays_refused(opts) { return {}, tape.Bad_Option{"format"} }
 	if opts.pieces != nil { return build_pieces(src, .Fragment, opts, fopts, allocator) }
 	return build_as_inner(src, .Fragment, opts, fopts, allocator)
 }
@@ -58,7 +48,6 @@ build_fragment :: proc(src: []u8, fopts := Fragment_Options{}, opts := Options{}
 @(require_results)
 find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Html, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Span_Answer, tape.Error) {
 	hook.probe_stack(READ_STACK)
-	if html_arrays_refused(opts) { return {}, tape.Bad_Option{"format"} }
 	lax := tape.read_lax(opts)
 	switch spec {
 	case .Html:
@@ -77,7 +66,6 @@ find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Html, read
 scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Html, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
 	hook.probe_stack(READ_STACK)
 	if spec > max(Spec) { return {}, tape.Bad_Option{"spec"} }
-	if html_arrays_refused(opts) { return {}, tape.Bad_Option{"format"} }
 	if opts.pieces != nil {
 		if spec == .Html { return scan_pieces(src, demand, .Html, read, opts, {}, allocator) }
 		return scan_pieces(src, demand, .Fragment, read, opts, {}, allocator)
@@ -122,7 +110,6 @@ walk :: proc(
 	#assert(.Walk not_in intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0))
 	hook.probe_stack(READ_STACK)
 	if err = tape.options_refused(&FORMATS[S], opts); err != nil { return }
-	if html_arrays_refused(opts) { err = tape.Bad_Option{"format"}; return }
 	ctx := context
 	if opts.pieces != nil { return piece_read(src, S, opts, fopts, h, regs, allocator, &ctx, on) }
 	m: hook.Read_Budget

@@ -247,7 +247,7 @@ st_defaults :: #force_no_inline proc "preserve/none" (p, end: [^]u8, e: u64, w: 
 			return fault(w, hs, tag, EXPANSION)
 		}
 		marks: tape.Fact_Marks
-		if a.lead != 0 {
+		if a.decodes {
 			marks = {.Decodes} | ATTR_MARK_ATTRIBUTE
 			if dtd_decodes(t) {
 				marks |= ATTR_MARK_DTD

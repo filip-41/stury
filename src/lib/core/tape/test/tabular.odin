@@ -1,5 +1,6 @@
 package tape_test
 
+import "base:runtime"
 import "core:testing"
 import "stury:lib/core/tape"
 import testkit "stury:testkit/util"
@@ -20,14 +21,14 @@ tab_build_slots :: proc(src: []u8, keys: []tape.Node, slots_len: int) -> []u32 {
 	mask := u32(slots_len - 1)
 	for k, col in keys {
 		// Record first occurrence per key (matching builder semantics).
-		h := tape.text_hash(src[k.lo:][:k.n])
+		h := twice_hash(src, k)
 		for i := h & mask; ; i = (i + 1) & mask {
 			if slots[i] == 0 {
 				slots[i] = u32(col + 1)
 				break
 			}
 			existing := keys[slots[i] - 1]
-			if existing.n == k.n && string(src[existing.lo:][:existing.n]) == string(src[k.lo:][:k.n]) {
+			if twice_same(src, existing, src, k) {
 				break
 			}
 		}
@@ -565,4 +566,168 @@ tabular_named_unique_and_duplicate_rows :: proc(t: ^testing.T) {
 		_, _, end_p := tape.next_child(rd, &cd)
 		testing.expect_value(t, end_p, tape.Presence.Missing)
 	}
+}
+
+@(test)
+tabular_make_ext_row_length_multitable_and_empty_key :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. `make_tabular_ext`: 0 cols, 0 rows, OOM, unslotted (<8) vs slotted (>=8), duplicates, and `SPELLING_LAX`.
+	ext0, err0 := tape.make_tabular_ext(nil, nil, .Last, 0, context.allocator)
+	testing.expect(t, err0 == nil && ext0 != nil)
+	te0 := &ext0.format.(tape.Tabular_Ext)
+	testing.expect(t, len(te0.tables) == 1 && te0.tables[0].keys_n == 0 && te0.tables[0].width == 0 && !bool(te0.tables[0].unique_keys) && len(te0.slots) == 0)
+	free(ext0, context.allocator)
+
+	// OOM on `nil_allocator()`.
+	_, oom_err := tape.make_tabular_ext(nil, nil, .Last, 1, runtime.nil_allocator())
+	testing.expect_value(t, oom_err, runtime.Allocator_Error.Out_Of_Memory)
+
+	// Unslotted 4-col with empty `""` key and duplicate `""` key: `["", "a", "", "b"]`.
+	src_e := transmute([]u8)string("ab")
+	keys_e := []tape.Node{
+		tab_node(0, 0, .String, .Key),
+		tab_node(0, 1, .String, .Key),
+		tab_node(1, 0, .String, .Key),
+		tab_node(1, 1, .String, .Key),
+	}
+	ext_e, err_e := tape.make_tabular_ext(src_e, keys_e, .All, 2, context.allocator)
+	testing.expect(t, err_e == nil && ext_e != nil)
+	defer free(ext_e, context.allocator)
+	te_e := &ext_e.format.(tape.Tabular_Ext)
+	testing.expect(t, len(te_e.slots) == 0 && !bool(te_e.tables[0].unique_keys) && te_e.tables[0].width == 4)
+
+	nodes_e := []tape.Node{
+		tab_box(0, 9, 2, .Array),
+		tab_box(0, 5, 4, .Object),
+		tab_node(0, 1), tab_node(0, 1), tab_node(1, 1), tab_node(1, 1),
+		tab_box(0, 3, 2, .Object), // ragged row: only cols 0 ("") and 1 ("a")
+		tab_node(0, 1), tab_node(0, 1),
+	}
+	lax_fmt := tape.Format{dups = .Last, same_text = tape.lax_same_text, key_hash = tape.lax_key_hash}
+	doc_e := tape.Document{src = src_e, nodes = nodes_e, format = &lax_fmt, ext = ext_e}
+	re := tape.Reader{&doc_e, nil}
+	// Empty `""` key lookup under `.First` (col 0 -> node 2) and `.Last` (col 2 -> node 4), and ragged row (col 0 -> node 7).
+	v, p := tape.member(re, 1, "", .First)
+	testing.expect(t, p == .Found && v == 2)
+	v, p = tape.member(re, 1, "", .Last)
+	testing.expect(t, p == .Found && v == 4)
+	v, p = tape.member(re, 6, "", .Last)
+	testing.expect(t, p == .Found && v == 7)
+	// `tape.length` (`row_length`) on unslotted duplicate row (3 distinct keys) and ragged row (2 distinct keys).
+	n_full, lp1, lerr1 := tape.length(re, 1, context.allocator)
+	testing.expect(t, lerr1 == nil && lp1 == .Found && n_full == 3)
+	n_rag, lp2, lerr2 := tape.length(re, 6, context.allocator)
+	testing.expect(t, lerr2 == nil && lp2 == .Found && n_rag == 2)
+	// Under `.Group` format policy with `ext.dups == .All`, `row_length` returns all cells (4).
+	grp_fmt := tape.Format{dups = .Group, same_text = tape.lax_same_text, key_hash = tape.lax_key_hash}
+	doc_e.format = &grp_fmt
+	n_grp, lp3, lerr3 := tape.length(re, 1, context.allocator)
+	testing.expect(t, lerr3 == nil && lp3 == .Found && n_grp == 4)
+	doc_e.format = &lax_fmt
+
+	// 2. Slotted 9-col with `SPELLING_DECODE | SPELLING_LAX` invalid UTF-8 keys and duplicate col 8 == col 0 ("a\xFF" -> "a\uFFFD").
+	lax_src := []u8{'a', 0xFF, 'k', '1', 'k', '2', 'k', '3', 'k', '4', 'k', '5', 'k', '6', 'k', '7', 'a', 0xFE}
+	keys_l := []tape.Node{
+		tab_node(0, 2, .String, .Key, tape.SPELLING_DECODE | tape.SPELLING_LAX),
+		tab_node(2, 2, .String, .Key),
+		tab_node(4, 2, .String, .Key),
+		tab_node(6, 2, .String, .Key),
+		tab_node(8, 2, .String, .Key),
+		tab_node(10, 2, .String, .Key),
+		tab_node(12, 2, .String, .Key),
+		tab_node(14, 2, .String, .Key),
+		tab_node(16, 2, .String, .Key, tape.SPELLING_DECODE | tape.SPELLING_LAX), // decodes to same "a\uFFFD"
+	}
+	ext_l, err_l := tape.make_tabular_ext(lax_src, keys_l, .All, 2, context.allocator)
+	testing.expect(t, err_l == nil && ext_l != nil)
+	defer free(ext_l, context.allocator)
+	te_l := &ext_l.format.(tape.Tabular_Ext)
+	testing.expect(t, len(te_l.slots) >= 16 && !bool(te_l.tables[0].unique_keys))
+
+	nodes_l := make([]tape.Node, 1 + 10 + 5)
+	defer delete(nodes_l)
+	nodes_l[0] = tab_box(0, len(nodes_l), 2, .Array)
+	nodes_l[1] = tab_box(0, 10, 9, .Object)
+	for i in 0 ..< 9 {
+		nodes_l[2 + i] = tab_node(0, 1)
+	}
+	nodes_l[11] = tab_box(0, 5, 4, .Object) // ragged 4-cell row
+	for i in 0 ..< 4 {
+		nodes_l[12 + i] = tab_node(0, 1)
+	}
+	doc_l := tape.Document{src = lax_src, nodes = nodes_l, format = &lax_fmt, ext = ext_l}
+	rl := tape.Reader{&doc_l, nil}
+
+	// Slotted `.First` -> col 0 (node 2), slotted `.Last` -> col 8 (node 10), absent -> `.Missing`, ragged `.Last` -> col 0 (node 12).
+	v, p = tape.member(rl, 1, "a\uFFFD", .First)
+	testing.expect(t, p == .Found && v == 2)
+	v, p = tape.member(rl, 1, "a\uFFFD", .Last)
+	testing.expect(t, p == .Found && v == 10)
+	v, p = tape.member(rl, 1, "k4", .Last)
+	testing.expect(t, p == .Found && v == 6)
+	_, p = tape.member(rl, 1, "absent", .Last)
+	testing.expect_value(t, p, tape.Presence.Missing)
+	v, p = tape.member(rl, 11, "a\uFFFD", .Last)
+	testing.expect(t, p == .Found && v == 12)
+	_, p = tape.member(rl, 11, "k5", .Last)
+	testing.expect_value(t, p, tape.Presence.Missing)
+
+	// Slotted `row_length`: 8 distinct keys in full row, 4 in ragged row.
+	nl1, pl1, el1 := tape.length(rl, 1, context.allocator)
+	testing.expect(t, el1 == nil && pl1 == .Found && nl1 == 8)
+	nl2, pl2, el2 := tape.length(rl, 11, context.allocator)
+	testing.expect(t, el2 == nil && pl2 == .Found && nl2 == 4)
+
+	// 3. Multi-table `Tabular_Ext` (`table_around` binary search across 3 sibling tables + gap node).
+	msrc := transmute([]u8)string("x y z ")
+	mnodes := []tape.Node{
+		tab_box(0, 12, 4, .Array), // 0: outer
+		tab_box(0, 3, 1, .Array),  // 1: table 0 [1..4)
+		tab_box(0, 2, 1, .Object), // 2: row of table 0
+		tab_node(0, 1),            // 3: cell
+		tab_box(2, 3, 1, .Array),  // 4: table 1 [4..7)
+		tab_box(2, 2, 1, .Object), // 5: row of table 1
+		tab_node(2, 1),            // 6: cell
+		tab_box(4, 1, 0, .Object), // 7: gap node outside every table
+		tab_box(4, 3, 1, .Array),  // 8: table 2 [8..11)
+		tab_box(4, 2, 1, .Object), // 9: row of table 2
+		tab_node(4, 1),            // 10: cell
+		tab_node(5, 1),            // 11: trailing scalar outside every table
+	}
+	mkeys := []tape.Node{
+		tab_node(0, 1, .Plain, .Key),
+		tab_node(2, 1, .Plain, .Key),
+		tab_node(4, 1, .Plain, .Key),
+	}
+	mext := tape.Doc_Ext{
+		format = tape.Tabular_Ext{
+			tables = {
+				{node = 1, keys_lo = 0, keys_n = 1, first_row = 2, unique_keys = true},
+				{node = 4, keys_lo = 1, keys_n = 1, first_row = 5, unique_keys = true},
+				{node = 8, keys_lo = 2, keys_n = 1, first_row = 9, unique_keys = true},
+			},
+			keys = mkeys,
+		},
+	}
+	mdoc := tape.Document{src = msrc, nodes = mnodes, format = &lax_fmt, ext = &mext}
+	mr := tape.Reader{&mdoc, nil}
+
+	tk0, ok0 := tape.row_table_keys(&mdoc, 2)
+	testing.expect(t, ok0 && len(tk0) == 1 && tk0[0] == mkeys[0])
+	tk1, ok1 := tape.row_table_keys(&mdoc, 5)
+	testing.expect(t, ok1 && len(tk1) == 1 && tk1[0] == mkeys[1])
+	tk2, ok2 := tape.row_table_keys(&mdoc, 9)
+	testing.expect(t, ok2 && len(tk2) == 1 && tk2[0] == mkeys[2])
+	_, ok_gap := tape.row_table_keys(&mdoc, 7)
+	testing.expect(t, !ok_gap)
+	_, ok_tail := tape.row_table_keys(&mdoc, 11)
+	testing.expect(t, !ok_tail)
+
+	mv, mp := tape.member(mr, 5, "y")
+	testing.expect(t, mp == .Found && mv == 6)
+	mv, mp = tape.member(mr, 9, "z")
+	testing.expect(t, mp == .Found && mv == 10)
+	_, mp = tape.member(mr, 9, "x")
+	testing.expect_value(t, mp, tape.Presence.Missing)
 }

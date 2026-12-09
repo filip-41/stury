@@ -218,7 +218,7 @@ Query_Frame :: struct {
 }
 
 when size_of(int) == 8 {
-	#assert(size_of(Query_Frame) == 128)
+	#assert(size_of(Query_Frame) == 104)
 }
 
 @(private)

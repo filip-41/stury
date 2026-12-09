@@ -88,8 +88,8 @@ FORMATS := [Spec]tape.Format{
 		decode    = text_decoded,
 		room      = decode_room,
 		number    = number_value,
-		same_text = same_text,
-		key_hash  = key_hash,
+		same_text = tape.lax_same_text,
+		key_hash  = tape.lax_key_hash,
 		close_end = close_end,
 	},
 	.Stream = {
@@ -101,8 +101,8 @@ FORMATS := [Spec]tape.Format{
 		decode    = text_decoded,
 		room      = decode_room,
 		number    = number_value,
-		same_text = same_text,
-		key_hash  = key_hash,
+		same_text = tape.lax_same_text,
+		key_hash  = tape.lax_key_hash,
 		close_end = close_end,
 	},
 }
@@ -205,25 +205,7 @@ text_decoded :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape
 			return "", false
 		}
 	}
-	if t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo {
-		return "", false
-	}
-	if t.spelling & tape.SPELLING_LAX != 0 {
-		pos := t.lo
-		end := t.lo + u64(t.n)
-		w := 0
-		scratch: [4]u8
-		for pos < end {
-			piece := tape.lax_utf8_piece(src, &pos, end, scratch[:])
-			if w + len(piece) > len(buf) {
-				return "", false
-			}
-			copy(buf[w:], piece)
-			w += len(piece)
-		}
-		return string(buf[:w]), true
-	}
-	return string(src[t.lo:][:t.n]), true
+	return tape.lax_text_decode(src, t, buf)
 }
 
 @(private)
@@ -242,64 +224,14 @@ decode_room :: proc "contextless" (src: []u8, t: tape.Node, _: ^tape.Format_Ext)
 	return int(t.n)
 }
 
-@(private = "file")
-Text_Run :: struct {
-	src:     []u8,
-	pos:     u64,
-	end:     u64,
-	lax:     bool,
-	scratch: [4]u8,
-}
-
-@(private = "file")
-text_run :: proc "contextless" (src: []u8, t: tape.Token) -> Text_Run {
-	if t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo {
-		return {}
-	}
-	return Text_Run{
-		src = src,
-		pos = t.lo,
-		end = t.lo + u64(t.n),
-		lax = t.spelling & tape.SPELLING_LAX != 0,
-	}
-}
-
-@(private = "file")
-text_next :: proc "contextless" (r: ^Text_Run) -> ([]u8, bool) #no_bounds_check {
-	if r.pos >= r.end {
-		return nil, false
-	}
-	if r.lax {
-		return tape.lax_utf8_piece(r.src, &r.pos, r.end, r.scratch[:]), true
-	}
-	piece := r.src[r.pos:r.end]
-	r.pos = r.end
-	return piece, true
+@(private)
+same_text :: #force_inline proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.Token) -> bool {
+	return tape.lax_same_text(src, t, other, o)
 }
 
 @(private)
-same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.Token) -> bool {
-	if t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo {
-		return false
-	}
-	if o.lo > u64(len(other)) || u64(o.n) > u64(len(other)) - o.lo {
-		return false
-	}
-	if (t.spelling | o.spelling) & tape.SPELLING_LAX == 0 {
-		return string(src[t.lo:][:t.n]) == string(other[o.lo:][:o.n])
-	}
-	return tape.stream_same_text(src, t, other, o, text_run, text_next)
-}
-
-@(private)
-key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
-	if t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo {
-		return tape.text_hash(nil)
-	}
-	if t.spelling & tape.SPELLING_LAX == 0 {
-		return tape.text_hash(src[t.lo:][:t.n])
-	}
-	return tape.stream_key_hash(src, t, text_run, text_next)
+key_hash :: #force_inline proc "contextless" (src: []u8, t: tape.Token) -> u32 {
+	return tape.lax_key_hash(src, t)
 }
 
 @(private)

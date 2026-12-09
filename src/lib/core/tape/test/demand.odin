@@ -1,5 +1,7 @@
 package tape_test
 
+import "base:runtime"
+import "core:mem"
 import "core:testing"
 import "stury:lib/core/tape"
 import testkit "stury:testkit/util"
@@ -118,4 +120,98 @@ demand_cuts_deep_back_alike_and_reach :: proc(t: ^testing.T) {
 		testing.expectf(t, d.reach == c.reach, "reach %v: got %d, want %d", c.paths, d.reach, c.reach)
 		tape.destroy_demand(&d)
 	}
+}
+
+@(test)
+demand_flat_names_dups_extremes_and_oom :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	N :: tape.Name
+	I :: tape.Index
+	S :: tape.Slice
+	D :: tape.Descend
+
+	// 1. `demand_flat_names_count` & `demand_flat_name`: nil, empty, root-only, single/multi, duplicate flat paths, disqualifiers.
+	n, ok := tape.demand_flat_names_count(nil)
+	testing.expect(t, !ok && n == 0)
+
+	Flat_Case :: struct {
+		paths:  [][]tape.Step,
+		limits: []int,
+		facts:  bool,
+		ok:     bool,
+		want_n: int,
+	}
+	flat_cases := [?]Flat_Case{
+		{{}, nil, false, false, 0},
+		{{{}}, nil, false, false, 0},
+		{{{N("a")}}, nil, false, true, 1},
+		{{{N("a")}, {N("b")}, {N("a")}}, nil, false, true, 2},
+		{{{N("")}}, nil, false, true, 1},
+		{{{N("a"), N("b")}}, nil, false, false, 0},
+		{{{N("a")}, {N("a"), N("b")}}, nil, false, false, 0},
+		{{{N("a")}, {I(0)}}, nil, false, false, 0},
+		{{{N("a")}, {}}, nil, false, false, 0},
+		{{{N("a")}}, {1}, false, false, 0},
+		{{{D{}}}, nil, false, false, 0},
+		{{{N("a")}}, nil, true, false, 0},
+	}
+	for c in flat_cases {
+		d, err := tape.demand_of(c.paths, nil, c.limits, c.facts)
+		testing.expect_value(t, err, nil)
+		got_n, got_ok := tape.demand_flat_names_count(&d)
+		testing.expectf(t, got_ok == c.ok && got_n == c.want_n, "flat %v: got (%d, %v), want (%d, %v)", c.paths, got_n, got_ok, c.want_n, c.ok)
+		tape.destroy_demand(&d)
+	}
+
+	// Verify `demand_flat_name` returns merged terminating path indices in ascending order for duplicate flat paths.
+	d_dup, err_dup := tape.demand_of({{N("x")}, {N("y")}, {N("x")}}, {.Exists, .Keys, .Whole})
+	testing.expect_value(t, err_dup, nil)
+	defer tape.destroy_demand(&d_dup)
+	fn, fok := tape.demand_flat_names_count(&d_dup)
+	testing.expect(t, fok && fn == 2)
+	nm0, p0 := tape.demand_flat_name(&d_dup, 0)
+	nm1, p1 := tape.demand_flat_name(&d_dup, 1)
+	testing.expect(t, nm0 == "x" && len(p0) == 2 && p0[0] == 0 && p0[1] == 2)
+	testing.expect(t, nm1 == "y" && len(p1) == 1 && p1[0] == 1)
+
+	// 2. Empty `Name("")` and extreme `Index`/`Slice`/`limits` bounds compile and destroy cleanly.
+	ext_paths := [][]tape.Step{
+		{N("")},
+		{I(min(int))},
+		{I(max(int))},
+		{S{lo = min(i32), hi = min(i32)}},
+	}
+	d_ext, err_ext := tape.demand_of(ext_paths, nil, {max(int), 0, 0, 0})
+	testing.expect_value(t, err_ext, nil)
+	testing.expect(t, d_ext.limited)
+	tape.destroy_demand(&d_ext)
+	tape.destroy_demand(&d_ext) // double destroy is a safe no-op
+
+	// 3. Partial OOM: large path (>50 steps) allocates heap scratch, then final CSR allocation fails -> zero leaks.
+	long_path := make([]tape.Step, 64)
+	defer delete(long_path)
+	for i in 0 ..< len(long_path) {
+		long_path[i] = I(i)
+	}
+	Fail_After :: struct {
+		backing: runtime.Allocator,
+		allow:   int,
+	}
+	fail_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
+		f := (^Fail_After)(data)
+		if mode == .Alloc || mode == .Alloc_Non_Zeroed {
+			if f.allow == 0 {
+				return nil, .Out_Of_Memory
+			}
+			f.allow -= 1
+		}
+		return f.backing.procedure(f.backing.data, mode, size, alignment, old_memory, old_size, loc)
+	}
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	fa := Fail_After{backing = mem.tracking_allocator(&track), allow = 1}
+	_, oom_err := tape.demand_of({long_path}, allocator = {procedure = fail_proc, data = &fa})
+	testing.expect_value(t, oom_err, runtime.Allocator_Error.Out_Of_Memory)
+	testing.expect_value(t, len(track.allocation_map), 0)
 }

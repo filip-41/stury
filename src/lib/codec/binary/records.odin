@@ -240,7 +240,7 @@ records_init :: proc(
 	path: []tape.Step,
 	release: proc(r: ^tape.Records),
 ) {
-	if !build.records_init_common(r, src, framing, spec, max_spec, f, opts, path, {.Concatenated, .Elements, .Members}, build.ALL_FRAMINGS, release, check_window = true) {
+	if !build.records_init_common(r, src, framing, spec, max_spec, f, opts, path, {.Concatenated, .Elements, .Members}, build.ALL_FRAMINGS, release) {
 		return
 	}
 	if e := build.frame_init(frame, path); e != nil {

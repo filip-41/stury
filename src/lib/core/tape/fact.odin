@@ -24,7 +24,8 @@ Fact :: struct {
 
 #assert(size_of(Fact) == 24)
 
-// What a fact holds past its span. Bits 4..7 are the format's: an attribute's are its value token's bits 12..15.
+// What a fact holds past its span. Bits 4..7 are the format's: on an attribute, they map to bits 12..15 of its
+// value token (and of its name token when `.Name_Decodes` is set).
 Fact_Mark :: enum u8 {
 	Decodes,      // an attribute's value text is a decode of its bytes, read through `Format.decode`
 	Negative,     // a `.Tag_Number`'s number is `value_at` read as an `i32`
@@ -36,8 +37,9 @@ Fact_Marks :: bit_set[Fact_Mark; u8]
 
 // The bits of `Fact.marks` a format defines.
 FACT_MARKS_FORMAT :: u8(0xF0)
+#assert(((u8(1) << (u8(max(Fact_Mark)) + 1)) - 1) & FACT_MARKS_FORMAT == 0)
 
-// Metadata kinds that describe a value. Span-bearing kinds come first in the same order as `Role`.
+// Metadata kinds that describe a value. Token-emitted kinds (`Role.Comment ..= Role.Namespace`) come first in the same order as `Role`.
 Fact_Kind :: enum u8 {
 	Comment,
 	Comment_Inline,
@@ -62,59 +64,91 @@ Fact_Kind :: enum u8 {
 }
 
 // Packs the opening (`lead`) and closing (`tail`) delimiter byte lengths of a fact span (e.g. `<!--` and `-->`).
+@(require_results)
 fact_spelling :: #force_inline proc "contextless" (lead, tail: u8) -> u16 {
 	return u16(lead) | u16(tail) << 8
 }
 
 // Returns the opening delimiter byte length packed by `fact_spelling`.
+@(require_results)
 fact_lead :: #force_inline proc "contextless" (spelling: u16) -> u64 {
 	return u64(spelling & 0xFF)
 }
 
 // Returns the closing delimiter byte length packed by `fact_spelling`.
+@(require_results)
 fact_tail :: #force_inline proc "contextless" (spelling: u16) -> u64 {
 	return u64(spelling >> 8)
+}
+
+// The number of `fact` of `doc`, a fact of kind `.Tag_Number`: from `value_at`, or for a `.Wide` one from the
+// document's `Doc_Ext.tag_numbers`. False for another fact.
+@(require_results)
+fact_number :: proc "contextless" (doc: ^Document, fact: Fact) -> (spell.Number, bool) {
+	if fact.kind != .Tag_Number {
+		return {}, false
+	}
+	if .Wide in fact.marks {
+		if doc == nil || doc.ext == nil || u64(fact.value_at) >= u64(len(doc.ext.tag_numbers)) {
+			return {}, false
+		}
+		return doc.ext.tag_numbers[fact.value_at], true
+	}
+	v := i64(i32(fact.value_at)) if .Negative in fact.marks else i64(fact.value_at)
+	return {bits = u64(v), kind = .Int}, true
+}
+
+// Body bytes of fact `f` between its opening and closing delimiters (`fact_lead`/`fact_tail`).
+// Invariant: `doc != nil` and `(f.lo, f.n)` is a valid span of `doc`.
+@(require_results)
+fact_body :: #force_inline proc "contextless" (doc: ^Document, f: Fact) -> []u8 #no_bounds_check {
+	raw := span_bytes(doc, f.lo, f.n)
+	lead := min(int(fact_lead(f.spelling)), len(raw))
+	tail := min(int(fact_tail(f.spelling)), len(raw) - lead)
+	return raw[lead : len(raw) - tail]
 }
 
 // The longest name an attribute fact holds.
 ATTRIBUTE_NAME_MAX :: u32(max(u16))
 
-// The attribute fact on `node` spanning `lo ..< hi` with a name of `name_n` bytes. False for a name past
-// `ATTRIBUTE_NAME_MAX`.
+// The attribute fact on `node` spanning `lo ..< hi` with a name of `name_n` bytes. False if `name_n` exceeds
+// `ATTRIBUTE_NAME_MAX` or the span length, or if `hi < lo` or `hi - lo > max(u32)`.
 @(require_results)
 attribute_fact :: proc "contextless" (node: Node_Index, lo: u64, name_n: u32, hi: u64, marks: Fact_Marks = {}) -> (f: Fact, ok: bool) {
-	if name_n > ATTRIBUTE_NAME_MAX || hi < lo || hi - lo > u64(max(u32)) {
+	if name_n > ATTRIBUTE_NAME_MAX || hi < lo || hi - lo > u64(max(u32)) || u64(name_n) > hi - lo {
 		return {}, false
 	}
 	return {lo = lo, node = node, n = u32(hi - lo), spelling = u16(name_n), kind = .Attribute, marks = marks}, true
 }
 
 // The token of an attribute spanning `n` bytes at `lo` with a name of `name_n` bytes, whose value and name `marks`
-// describes, for a walk to give a builder. False for a name past `ATTRIBUTE_NAME_MAX`.
+// describes, for a walk to give a builder. False if `name_n` is negative or exceeds `ATTRIBUTE_NAME_MAX` or `n`.
 @(require_results)
 attribute_token :: #force_inline proc "contextless" (lo: u64, n: u32, name_n: int, marks: Fact_Marks = {}) -> (t: Token, ok: bool) {
-	if u64(name_n) > u64(ATTRIBUTE_NAME_MAX) {
+	if name_n < 0 || u64(name_n) > u64(ATTRIBUTE_NAME_MAX) || u64(name_n) > u64(n) {
 		return {}, false
 	}
 	return {lo = lo, n = n, kind = Kind(transmute(u8)marks), role = .Attribute, spelling = u16(name_n)}, true
 }
 
 // The marks attribute token `t` gives its fact.
+@(require_results)
 token_marks :: #force_inline proc "contextless" (t: Token) -> Fact_Marks {
 	return transmute(Fact_Marks)u8(t.kind)
 }
 
 // The name of attribute fact `f` of `doc` as a key token and its value as a string token, which `node_text` reads with
-// the document. The value starts past the gap after the name, white space, `=`, white space and an opening quote, and
-// ends before the closing quote. The gap is read here rather than stored, as a walk's attribute token holds the name's
-// length alone.
+// the document. The value starts past the gap after the name (whitespace, `=`, whitespace, opening quote) and ends
+// before the closing quote; also handles boolean attributes (no `=`) and XML DTD defaulted spans (`<!ATTLIST ...>`).
+// Invariant: `doc != nil` and `(f.lo, f.n)` is a valid span of `doc`.
 @(require_results)
 attribute :: proc "contextless" (doc: ^Document, f: Fact) -> (name, value: Token) #no_bounds_check {
 	bits := transmute(u8)f.marks
 	fmt_bits := u16(bits & FACT_MARKS_FORMAT) << 8
-	name = {lo = f.lo, n = u32(f.spelling), kind = .String, role = .Key, spelling = (SPELLING_DECODE | fmt_bits) if .Name_Decodes in f.marks else 0}
 	span := span_bytes(doc, f.lo, f.n)
-	p, hi := int(f.spelling), len(span)
+	name_n := min(int(f.spelling), len(span))
+	name = {lo = f.lo, n = u32(name_n), kind = .String, role = .Key, spelling = (SPELLING_DECODE | fmt_bits) if .Name_Decodes in f.marks else 0}
+	p, hi := name_n, len(span)
 	for p < hi && kernel.is_markup_ws(span[p]) {
 		p += 1
 	}
@@ -130,7 +164,7 @@ attribute :: proc "contextless" (doc: ^Document, f: Fact) -> (name, value: Token
 				hi -= 1
 			}
 		}
-	} else if hi > p + 1 && (span[hi - 1] == '"' || span[hi - 1] == '\'') {
+	} else if hi - p > 1 && (span[hi - 1] == '"' || span[hi - 1] == '\'') {
 		// XML DTD `<!ATTLIST ... a TYPE "default">` defaulted attribute spans hold the quoted default at the tail.
 		q := span[hi - 1]
 		open := hi - 2
@@ -146,7 +180,7 @@ attribute :: proc "contextless" (doc: ^Document, f: Fact) -> (name, value: Token
 	} else {
 		p = hi
 	}
-	value = {lo = f.lo + u64(p), n = u32(max(hi - p, 0)), kind = .String, spelling = (SPELLING_DECODE if .Decodes in f.marks else 0) | fmt_bits}
+	value = {lo = f.lo + u64(p), n = u32(hi - p), kind = .String, spelling = (SPELLING_DECODE if .Decodes in f.marks else 0) | fmt_bits}
 	return
 }
 
@@ -175,6 +209,7 @@ tag_number_marks :: proc "contextless" (num: spell.Number) -> (value_at: u32, ma
 }
 
 // Returns all facts attached to node `at` in source order.
+@(require_results)
 facts_of :: proc "contextless" (doc: ^Document, at: Node_Index) -> []Fact #no_bounds_check {
 	lo, hi := 0, len(doc.facts)
 	for lo < hi {
@@ -192,15 +227,25 @@ facts_of :: proc "contextless" (doc: ^Document, at: Node_Index) -> []Fact #no_bo
 	return doc.facts[lo:hi]
 }
 
-// Converts a fact-bearing token `Role` to its matching `Fact_Kind`.
+// Converts a fact-bearing token `Role` (`role >= .Comment`) to its matching `Fact_Kind`.
+// Precondition: `role >= .Comment`; `.Value`/`.Key` wrap past `Fact_Kind.Namespace`.
+@(require_results)
 fact_kind :: #force_inline proc "contextless" (role: Role) -> Fact_Kind {
 	return Fact_Kind(u8(role) - u8(Role.Comment))
 }
 
+#assert(max(Role) == .Namespace)
+#assert(u8(Role.Comment) - u8(Role.Comment) == u8(Fact_Kind.Comment))
+#assert(u8(Role.Comment_Inline) - u8(Role.Comment) == u8(Fact_Kind.Comment_Inline))
 #assert(u8(Role.Comment_Foot) - u8(Role.Comment) == u8(Fact_Kind.Comment_Foot))
+#assert(u8(Role.Tag) - u8(Role.Comment) == u8(Fact_Kind.Tag))
 #assert(u8(Role.Tag_Number) - u8(Role.Comment) == u8(Fact_Kind.Tag_Number))
+#assert(u8(Role.Anchor) - u8(Role.Comment) == u8(Fact_Kind.Anchor))
 #assert(u8(Role.Alias) - u8(Role.Comment) == u8(Fact_Kind.Alias))
+#assert(u8(Role.Instruction) - u8(Role.Comment) == u8(Fact_Kind.Instruction))
 #assert(u8(Role.Instruction_Foot) - u8(Role.Comment) == u8(Fact_Kind.Instruction_Foot))
+#assert(u8(Role.Doctype) - u8(Role.Comment) == u8(Fact_Kind.Doctype))
+#assert(u8(Role.Directive) - u8(Role.Comment) == u8(Fact_Kind.Directive))
 #assert(u8(Role.Attribute) - u8(Role.Comment) == u8(Fact_Kind.Attribute))
 #assert(u8(Role.Namespace) - u8(Role.Comment) == u8(Fact_Kind.Namespace))
 
@@ -259,10 +304,12 @@ NUMBER_BINARY :: u16(4)
 NUMBER_TEXT :: u16(8)
 
 #assert(TEXT_STYLE & SPELLING_SHARED == 0 && NUMBER_TEXT & ~NUMBER_KIND == 0)
-#assert(int(Style.Multiline_Single) - int(Style.Plain) < int(STYLE_DATED >> TEXT_STYLE_SHIFT))
+#assert(CONTAINER_STYLE == u16(3) << 13)
+#assert(int(Style.Multiline_Single) - int(Style.Plain) == int(STYLE_DATED >> TEXT_STYLE_SHIFT) - 1)
 #assert(int(Style.Implicit) - int(Style.Block) == int(CONTAINER_STYLE >> 13))
 
 // The spelling bits of a scalar of text style `s`, from `.Plain` to `.Multiline_Single`, in a `.Styles` document.
+@(require_results)
 text_style_bits :: #force_inline proc "contextless" (s: Style) -> u16 {
 	return u16(u8(s) - u8(Style.Plain)) << TEXT_STYLE_SHIFT
 }
@@ -291,7 +338,7 @@ style :: proc "contextless" (doc: ^Document, at: Node_Index) -> Style #no_bounds
 spelled_style :: proc "contextless" (t: Token) -> Style {
 	s := t.spelling
 	if t.kind > .Plain {
-		return Style(u16(Style.Block) + (s & CONTAINER_STYLE) >> 13)
+		return Style(u16(Style.Block) + ((s & CONTAINER_STYLE) >> 13))
 	}
 	if t.kind == .Number && s & NUMBER_TEXT == 0 {
 		switch s & NUMBER_KIND {
@@ -307,7 +354,7 @@ spelled_style :: proc "contextless" (t: Token) -> Style {
 	if s & TEXT_STYLE == STYLE_DATED {
 		return .Plain
 	}
-	return Style(u16(Style.Plain) + (s & TEXT_STYLE) >> TEXT_STYLE_SHIFT)
+	return Style(u16(Style.Plain) + ((s & TEXT_STYLE) >> TEXT_STYLE_SHIFT))
 }
 
 // The type of date a string value is. A document flagged `.Dates` keeps it in the value's spelling: `STYLE_DATED` in
@@ -331,9 +378,10 @@ DATE_NAMES := [Date_Kind]string {
 
 DATE_SHIFT :: 14
 
-#assert(int(max(Date_Kind)) - 1 < 1 << (16 - DATE_SHIFT))
+#assert(int(max(Date_Kind)) - 1 == (1 << (16 - DATE_SHIFT)) - 1)
 
 // The spelling bits of a string value that is a date of kind `d`, past `.None`, in a `.Dates` document.
+@(require_results)
 date_bits :: #force_inline proc "contextless" (d: Date_Kind) -> u16 {
 	return STYLE_DATED | u16(u8(d) - u8(Date_Kind.Datetime)) << DATE_SHIFT
 }
@@ -348,17 +396,23 @@ date_kind :: proc "contextless" (doc: ^Document, at: Node_Index) -> Date_Kind #n
 	if t.kind != .String || t.role != .Value || t.spelling & TEXT_STYLE != STYLE_DATED {
 		return .None
 	}
-	return Date_Kind(u16(Date_Kind.Datetime) + t.spelling >> DATE_SHIFT)
+	return Date_Kind(u16(Date_Kind.Datetime) + (t.spelling >> DATE_SHIFT))
 }
 
 // The kinds of fact node `at` of `doc` holds in its spelling rather than in `doc.facts`.
 @(require_results)
-spelled_facts :: proc "contextless" (doc: ^Document, at: Node_Index) -> (kinds: Facts) {
-	if .Styles in doc.flags && uint(at) < uint(len(doc.nodes)) {
+spelled_facts :: proc "contextless" (doc: ^Document, at: Node_Index) -> (kinds: Facts) #no_bounds_check {
+	if doc.flags & {.Styles, .Dates} == {} || uint(at) >= uint(len(doc.nodes)) {
+		return {}
+	}
+	if .Styles in doc.flags {
 		kinds += {.Style}
 	}
-	if date_kind(doc, at) != .None {
-		kinds += {.Tag}
+	if .Dates in doc.flags {
+		t := doc.nodes[at]
+		if t.kind == .String && t.role == .Value && t.spelling & TEXT_STYLE == STYLE_DATED {
+			kinds += {.Tag}
+		}
 	}
 	return
 }

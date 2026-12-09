@@ -19,6 +19,8 @@ Demand :: struct {
 	allocator: runtime.Allocator,
 }
 
+#assert(size_of(Demand) == (96 when size_of(rawptr) == 8 else 56))
+
 @(private = "file")
 Demand_Node_Flag :: enum u8 { Alls, Others, Whole, Keys, Sliced, Deep, Bounded }
 
@@ -26,7 +28,7 @@ Demand_Node_Flag :: enum u8 { Alls, Others, Whole, Keys, Sliced, Deep, Bounded }
 Demand_Node_Flags :: bit_set[Demand_Node_Flag; u8]
 
 // A prefix of some paths: the steps that go on from it and the paths it ends. Common and object fields fit in the first
-// 64-byte cache line; array-only fields (`neg`, `fills`, `places`) sit in the second.
+// 64 bytes; array-only fields (`neg`, `fills`, `places`) sit in the tail 24 bytes.
 // `flags`: `.Alls` has `All`; `.Others` has `All`, non-negative `Index`, or from-start `Slice`; `.Whole`/`.Keys` grain
 // of ended paths (`.Whole` wins); `.Sliced` has any `Slice`; `.Deep` reached via `Descend`;
 // `.Bounded` has limited `All` or non-universal from-start `Slice`.
@@ -69,13 +71,16 @@ Demand_Path :: struct {
 	grain:      Grain, // what it keeps of each value it ends at
 }
 
+#assert(align_of(Demand_Node) >= align_of(Demand_Edge) && align_of(Demand_Edge) >= align_of(Demand_Path) && align_of(Demand_Path) >= align_of(u32))
+#assert(size_of(Demand_Node) % align_of(Demand_Edge) == 0 && size_of(Demand_Edge) % align_of(Demand_Path) == 0 && size_of(Demand_Path) % align_of(u32) == 0)
+
 // Reports whether every root edge of `d` is an unbounded `All`, meaning every root child follows the same demand.
 @(require_results)
 demand_children_alike :: proc "contextless" (d: ^Demand) -> bool {
 	if d == nil || len(d.nodes) == 0 || d.nodes[0].n_edges == 0 {
 		return false
 	}
-	root := d.nodes[0]
+	root := &d.nodes[0]
 	for e in d.edges[root.edges:][:root.n_edges] {
 		if all, ok := e.step.(All); !ok || all.limit > 0 {
 			return false
@@ -87,19 +92,13 @@ demand_children_alike :: proc "contextless" (d: ^Demand) -> bool {
 // Reports whether every path in `d` is a single top-level `Name` step ending at a leaf with no limits,
 // `Descend`, or facts. When true, returns the number of distinct root `Name` edges.
 @(require_results)
-demand_flat_names_count :: proc "contextless" (d: ^Demand) -> (n: int, ok: bool) #no_bounds_check {
+demand_flat_names_count :: proc "contextless" (d: ^Demand) -> (n: int, ok: bool) {
 	if d == nil || len(d.nodes) < 2 || len(d.paths) == 0 || d.limited || d.deep || d.facts {
 		return 0, false
 	}
-	root := d.nodes[0]
-	if root.n_ends != 0 || root.descend != 0 || root.n_edges == 0 || root.n_edges != root.names {
+	root := &d.nodes[0]
+	if root.n_ends != 0 || root.n_edges == 0 || root.n_edges != root.names || len(d.nodes) != 1 + int(root.n_edges) {
 		return 0, false
-	}
-	for e in d.edges[root.edges:][:root.n_edges] {
-		to := d.nodes[e.to]
-		if to.n_edges != 0 || to.descend != 0 || to.n_ends == 0 {
-			return 0, false
-		}
 	}
 	return int(root.n_edges), true
 }
@@ -132,6 +131,11 @@ demand_of :: proc(paths: [][]Step, grains: []Grain = nil, limits: []int = nil, f
 		to:   u32,
 		next: u32,
 	}
+	#assert(align_of(u64) >= align_of(Trie_Edge) && align_of(Trie_Edge) >= align_of(Trie_Node) && align_of(Trie_Node) >= align_of(u32))
+	#assert(size_of(Trie_Edge) % align_of(Trie_Node) == 0 && size_of(Trie_Node) % align_of(u32) == 0)
+	when size_of(rawptr) == 8 {
+		#assert(size_of(Trie_Edge) == size_of(Demand_Edge))
+	}
 	total_steps := 0
 	for path in paths {
 		if len(path) > max(int) - total_steps {
@@ -141,6 +145,11 @@ demand_of :: proc(paths: [][]Step, grains: []Grain = nil, limits: []int = nil, f
 	}
 	if u64(total_steps) * 2 >= u64(max(u32)) || u64(len(paths)) >= u64(max(u32)) {
 		return {}, .Out_Of_Memory
+	}
+	when size_of(int) < 8 {
+		if total_steps > max(int) / size_of(Trie_Edge) {
+			return {}, .Out_Of_Memory
+		}
 	}
 	max_nodes := total_steps + 1
 	if total_steps > max(int) / size_of(Trie_Edge) || max_nodes > max(int) / size_of(Trie_Node) ||

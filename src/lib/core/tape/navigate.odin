@@ -28,7 +28,7 @@ root :: proc "contextless" (r: Reader) -> (Node_Index, Presence) {
 @(require_results)
 answer :: proc "contextless" (r: Reader, path, k: int) -> (node: Node_Index, p: Presence, ok: bool) #no_bounds_check {
 	x := r.doc.partial
-	if x == nil || path < 0 || path + 1 >= len(x.starts) {
+	if x == nil || path < 0 || path >= len(x.starts) - 1 {
 		return NO_NODE, .Missing, false
 	}
 	lo, hi := int(x.starts[path]), int(x.starts[path + 1])
@@ -84,11 +84,12 @@ member_plain :: #force_inline proc(r: Reader, at: Node_Index, node: Node, name: 
 	// A whole object with `node.n == 1 + 2 * child_n` has only unit-sized values (scalars or empty containers), so
 	// every key lies at fixed stride 2 (`at + 1 + 2*j`) with no value loads needed. `.First`/unique scans forward
 	// (+2) and `.Last` scans backward (-2), both returning on the first match.
-	if intrinsics.expect(!partial && child_n < u32(MAX_CHILDREN) && node.n == 1 + 2 * child_n, true) {
+	if intrinsics.expect(!partial && node.n == 1 + 2 * child_n, true) {
 		if child_n == 0 {
 			return NO_NODE, .Missing
 		}
-		kp := nodes[at + 1:] if first else nodes[at + Node_Index(node.n) - 2:]
+		idx := uint(at) + 1 if first else uint(at) + uint(node.n) - 2
+		kp := nodes[idx:]
 		step := 2 if first else -2
 		for rem := child_n; rem > 0; rem -= 1 {
 			key_n, plain := plain_key_len(&kp[0])
@@ -120,11 +121,11 @@ member_scan_nested :: #force_no_inline proc "contextless" (doc: ^Document, at: N
 	src := raw_data(doc.src)
 	node := nodes[at]
 	partial := node.spelling & CONTAINER_PARTIAL != 0
-	end_p := nodes[at + Node_Index(node.n):]
+	end_p := nodes[uint(at) + uint(node.n):]
 	name_len := len(name)
 	name_p := raw_data(name)
 	found: [^]Node = nil
-	for kp := nodes[at + 1:]; kp < end_p; {
+	for kp := nodes[uint(at) + 1:]; kp < end_p; {
 		key_n, plain := plain_key_len(&kp[0])
 		if intrinsics.expect(!plain, false) {
 			found_idx := Node_Index((uintptr(found) - uintptr(nodes)) >> 4) if found != nil else NO_NODE
@@ -146,7 +147,7 @@ member_scan_nested :: #force_no_inline proc "contextless" (doc: ^Document, at: N
 			}
 		}
 		if intrinsics.expect(kp[1].kind > .Plain, false) {
-			kp = kp[1 + kp[1].n:]
+			kp = kp[1 + uint(kp[1].n):]
 		} else {
 			kp = kp[2:]
 		}
@@ -224,21 +225,26 @@ member_expanded :: #force_no_inline proc "contextless" (r: Reader, at: Node_Inde
 	node := doc.nodes[at]
 	policy := read_dups(doc.format, dups)
 	partial := node.spelling & CONTAINER_PARTIAL != 0
-	first := policy != .Last || !partial && keys_known_once(r, at)
+	first := policy != .Last
 	found := NO_NODE
 	unknown := false
 	end := at + Node_Index(node.n)
 	for k := at + 1; k < end; k = node_after(doc, k + 1) {
 		p := expanded(doc, k, name)
-		unknown ||= p == .Not_Loaded
-		if p == .Found {
+		if p == .Not_Loaded {
+			if first {
+				return NO_NODE, .Not_Loaded
+			}
+			unknown = true
+		} else if p == .Found {
 			found = k
+			unknown = false
 			if first {
 				break
 			}
 		}
 	}
-	if found == NO_NODE && unknown {
+	if unknown {
 		return NO_NODE, .Not_Loaded
 	}
 	if partial {
@@ -304,7 +310,7 @@ element :: proc(r: Reader, at: Node_Index, index: int) -> (Node_Index, Presence)
 	}
 	raw_count := node.spelling & MAX_CHILDREN
 	if intrinsics.expect(raw_count == MAX_CHILDREN, false) {
-		return element_saturated(r, at, node, index)
+		return element_saturated(r, at, index)
 	}
 	count := int(raw_count)
 	place, in_array := index_in(i64(index), u64(count))
@@ -313,7 +319,7 @@ element :: proc(r: Reader, at: Node_Index, index: int) -> (Node_Index, Presence)
 	}
 	i := int(place)
 	if intrinsics.expect(node.spelling & CONTAINER_PARTIAL != 0, false) {
-		return element_partial(r, at, node, i)
+		return element_partial(r, at, i)
 	}
 	if intrinsics.expect(doc.ext != nil, false) {
 		return element_with_ext(r, at, count, i)
@@ -332,9 +338,10 @@ element :: proc(r: Reader, at: Node_Index, index: int) -> (Node_Index, Presence)
 }
 
 @(private = "file", cold, require_results)
-element_saturated :: #force_no_inline proc(r: Reader, at: Node_Index, node: Node, index: int) -> (Node_Index, Presence) #no_bounds_check {
+element_saturated :: #force_no_inline proc(r: Reader, at: Node_Index, index: int) -> (Node_Index, Presence) #no_bounds_check {
 	doc := r.doc
-	count := saturated_count(doc, at)
+	node := doc.nodes[at]
+	count := saturated_count_body(doc, at)
 	if index < 0 && count < 0 {
 		return NO_NODE, .Not_Loaded
 	}
@@ -344,10 +351,16 @@ element_saturated :: #force_no_inline proc(r: Reader, at: Node_Index, node: Node
 	}
 	i := int(place)
 	if node.spelling & CONTAINER_PARTIAL != 0 {
-		return element_partial(r, at, node, i)
+		return element_partial(r, at, i)
+	}
+	if count < 0 {
+		return NO_NODE, .Not_Loaded
 	}
 	if doc.ext != nil {
 		return element_with_ext(r, at, count, i)
+	}
+	if u64(node.n) == 1 + u64(count) {
+		return at + 1 + Node_Index(i), .Found
 	}
 	if r.index != nil && i >= INDEX_ELEMENTS {
 		if e := array_entry(r, at, at + 1, count); e != nil {
@@ -366,6 +379,8 @@ element_with_ext :: #force_no_inline proc(r: Reader, at: Node_Index, count, i: i
 			return t.first_row + Node_Index(i) * Node_Index(t.width + 1), .Found
 		}
 		first = t.first_row
+	} else if count >= 0 && u64(doc.nodes[at].n) == 1 + u64(count) {
+		return first + Node_Index(i), .Found
 	}
 	if r.index != nil && i >= INDEX_ELEMENTS {
 		if e := array_entry(r, at, first, count); e != nil {
@@ -384,7 +399,7 @@ element_array_build :: #force_no_inline proc(r: Reader, at, first: Node_Index, c
 }
 
 @(private = "file", cold, require_results)
-element_partial :: #force_no_inline proc(r: Reader, at: Node_Index, node: Node, i: int) -> (Node_Index, Presence) #no_bounds_check {
+element_partial :: #force_no_inline proc(r: Reader, at: Node_Index, i: int) -> (Node_Index, Presence) #no_bounds_check {
 	doc := r.doc
 	if doc.partial == nil {
 		return NO_NODE, .Not_Loaded
@@ -394,6 +409,7 @@ element_partial :: #force_no_inline proc(r: Reader, at: Node_Index, node: Node, 
 			return NO_NODE, .Not_Loaded
 		}
 	}
+	node := doc.nodes[at]
 	if r.index != nil && i >= INDEX_ELEMENTS {
 		if e := partial_array_entry(r, at, node); e != nil {
 			return kept_lookup(e.kept, u32(i))
@@ -436,21 +452,27 @@ kept_lookup :: #force_inline proc "contextless" (kept: []Kept_Child, want: u32) 
 }
 
 // The child count of the container `node` at `at`, -1 when a partial document does not know it.
+@(require_results)
 child_count :: #force_inline proc "contextless" (doc: ^Document, at: Node_Index, node: Node) -> int {
 	count := node.spelling & MAX_CHILDREN
-	if count < MAX_CHILDREN {
+	if intrinsics.expect(count < MAX_CHILDREN, true) {
 		return int(count)
 	}
 	return saturated_count(doc, at)
 }
 
 @(private = "file")
-saturated_count :: proc "contextless" (doc: ^Document, at: Node_Index) -> int #no_bounds_check {
+saturated_count_body :: #force_inline proc "contextless" (doc: ^Document, at: Node_Index) -> int #no_bounds_check {
 	lo := by_node(doc.counts, at, false)
 	if lo < len(doc.counts) && doc.counts[lo].node == at {
 		return int(doc.counts[lo].count)
 	}
 	return -1
+}
+
+@(private = "file", cold)
+saturated_count :: #force_no_inline proc "contextless" (doc: ^Document, at: Node_Index) -> int #no_bounds_check {
+	return saturated_count_body(doc, at)
 }
 
 // The first entry of `list`, a list sorted by node, whose node is at or past `at`, or past it under `PAST`.
@@ -477,7 +499,7 @@ nth_child :: proc "contextless" (doc: ^Document, first: Node_Index, i: int) -> N
 	k := first
 	for _ in 0 ..< i {
 		t := nodes[k]
-		intrinsics.prefetch_read_data(&nodes[k + NTH_AHEAD], 3)
+		intrinsics.prefetch_read_data(&nodes[uint(k) + NTH_AHEAD], 3)
 		if intrinsics.expect(t.kind > .Plain, true) {
 			k += Node_Index(t.n)
 		} else {
@@ -490,7 +512,8 @@ nth_child :: proc "contextless" (doc: ^Document, first: Node_Index, i: int) -> N
 @(private)
 NTH_AHEAD :: 64
 
-// The node after the value at `at` and its subtree.
+// The node after the value at `at` and its subtree. Caller guarantees `uint(at) < uint(len(doc.nodes))`.
+@(require_results)
 node_after :: #force_inline proc "contextless" (doc: ^Document, at: Node_Index) -> Node_Index #no_bounds_check {
 	n := doc.nodes[at]
 	return at + Node_Index(n.n) if n.kind > .Plain else at + 1
@@ -524,7 +547,7 @@ kept_from :: proc "contextless" (x: ^Partial, at: Node_Index) -> u32 #no_bounds_
 	return u32(by_node(x.kept, at, true))
 }
 
-// The index of the kept element `c.next` of a partial array, which moves `c.kept` past it. A read that keeps only some
+// The index of the kept element `c.next` of a partial array, advancing `c.kept` to it. A read that keeps only some
 // elements of an array gives each it keeps a `kept` entry, so one with none has no known index.
 @(private)
 kept_place :: proc "contextless" (x: ^Partial, c: ^Children) -> (index: u32, ok: bool) #no_bounds_check {
@@ -557,11 +580,27 @@ doc_same_keys :: #force_inline proc "contextless" (doc: ^Document, a, b: Token) 
 doc_same_text :: #force_inline proc "contextless" (doc: ^Document, a, b: Token) -> bool {
 	src_a, at_a := node_src(doc, a)
 	src_b, at_b := node_src(doc, b)
+	if doc.format == nil || doc.format.same_text == nil {
+		if text_decodes(at_a) || text_decodes(at_b) || at_a.n != at_b.n {
+			return false
+		}
+		if at_a.lo > u64(len(src_a)) || u64(at_a.n) > u64(len(src_a)) - at_a.lo ||
+			at_b.lo > u64(len(src_b)) || u64(at_b.n) > u64(len(src_b)) - at_b.lo {
+			return false
+		}
+		return string(src_a[at_a.lo:][:at_a.n]) == string(src_b[at_b.lo:][:at_b.n])
+	}
 	return doc.format.same_text(src_a, at_a, src_b, at_b)
 }
 
 @(private)
 doc_key_hash :: #force_inline proc "contextless" (doc: ^Document, t: Token) -> u32 {
 	src, at := node_src(doc, t)
+	if doc.format == nil || doc.format.key_hash == nil {
+		if text_decodes(at) || at.lo > u64(len(src)) || u64(at.n) > u64(len(src)) - at.lo {
+			return 0
+		}
+		return text_hash(src[at.lo:][:at.n])
+	}
 	return doc.format.key_hash(src, at)
 }

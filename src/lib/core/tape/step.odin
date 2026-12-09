@@ -2,9 +2,9 @@ package tape
 
 import "base:intrinsics"
 
-// Shared path-step and key-comparison semantics used by document readers, `demand`, and `build`.
+// Shared path-step math, key comparison, key hashing, and read-option/budget gates used by readers, `demand`, and `build`.
 
-// Result when a step cannot enter a scalar of `kind`: `.Missing` for null (matching jq), `.Wrong_Kind` for other scalars.
+// Result when a step cannot enter a value of `kind`: `.Missing` for null (matching jq), `.Wrong_Kind` otherwise.
 @(require_results)
 step_refused :: #force_inline proc "contextless" (kind: Kind) -> Presence {
 	return .Missing if kind == .Null else .Wrong_Kind
@@ -34,7 +34,8 @@ slice_cut :: proc "contextless" (s: Slice) -> u64 {
 	return cut
 }
 
-// Effective duplicate-key policy for path reads: resolves `.Default` via `f.dups`, and maps build-only `.All`/`.Refuse` to `.Last`.
+// Effective duplicate-key policy for path and document reads: resolves `.Default` via `f.dups`, and maps build-only
+// (`.All`/`.Refuse`) or out-of-range values to `.Last`. Caller guarantees `f != nil` when `dups == .Default`.
 @(require_results)
 read_dups :: #force_inline proc "contextless" (f: ^Format, dups: Duplicates) -> Duplicates {
 	d := f.dups if dups == .Default else dups
@@ -42,19 +43,21 @@ read_dups :: #force_inline proc "contextless" (f: ^Format, dups: Duplicates) -> 
 }
 
 // Depth past which unwinding out of a container settles all answers for path `x` (no more can arrive).
+// Caller guarantees `dups` is resolved via `read_dups` (`.First`, `.Last`, or `.Group`).
 @(require_results)
 path_settles :: #force_inline proc "contextless" (x: Demand_Path, dups: Duplicates) -> u32 {
 	return x.repeats if dups == .First else min(x.repeats, x.named)
 }
 
 // Depth past which unwinding makes all answers emitted so far for path `x` final (though more may still follow).
+// Caller guarantees `dups` is resolved via `read_dups` (`.First`, `.Last`, or `.Group`).
 @(require_results)
 path_final :: #force_inline proc "contextless" (x: Demand_Path, dups: Duplicates) -> u32 {
 	return x.takes_back if dups != .Last else min(x.takes_back, x.named)
 }
 
 // Reports whether scalar key `t` in `src` decodes to `name`. Matches any scalar kind by text (e.g. YAML `1` and `"1"`).
-// Caller guarantees `t.lo + u64(t.n) <= u64(len(src))` when `!text_decodes(t)`.
+// Caller guarantees `t.lo + u64(t.n) <= u64(len(src))` when `!text_decodes(t)`, and `f != nil && f.same_text != nil` when it decodes.
 @(require_results)
 key_names :: #force_inline proc "contextless" (f: ^Format, src: []u8, t: Token, name: string) -> bool #no_bounds_check {
 	if t.kind > .Plain {
@@ -70,23 +73,24 @@ key_names :: #force_inline proc "contextless" (f: ^Format, src: []u8, t: Token, 
 	if int(t.n) != n {
 		return false
 	}
-	return raw_key_eq(raw_data(src[t.lo:]), raw_data(name), n)
+	return raw_key_eq(raw_data(src)[t.lo:], raw_data(name), n)
 }
 
-// Inline equality check for two equal-length raw byte spans of at most 16 bytes, using overlapping word loads.
+// Inline equality check for two equal-length raw byte spans of at most 16 bytes, using branchless overlapping word loads.
 // Split out from `raw_key_eq` so leaf lookup loops never emit SIMD `> 16` setup or stack spills.
 // Caller guarantees `0 <= n <= 16` and that `a[:n]` and `b[:n]` are readable.
 @(require_results)
 raw_key_eq_short :: #force_inline proc "contextless" (a, b: [^]u8, n: int) -> bool #no_bounds_check {
 	switch {
 	case n >= 8:
-		return intrinsics.unaligned_load((^u64)(a)) == intrinsics.unaligned_load((^u64)(b)) &&
-			intrinsics.unaligned_load((^u64)(a[n - 8:])) == intrinsics.unaligned_load((^u64)(b[n - 8:]))
+		return ((intrinsics.unaligned_load((^u64)(a)) ~ intrinsics.unaligned_load((^u64)(b))) |
+			(intrinsics.unaligned_load((^u64)(a[n - 8:])) ~ intrinsics.unaligned_load((^u64)(b[n - 8:])))) == 0
 	case n >= 4:
-		return intrinsics.unaligned_load((^u32)(a)) == intrinsics.unaligned_load((^u32)(b)) &&
-			intrinsics.unaligned_load((^u32)(a[n - 4:])) == intrinsics.unaligned_load((^u32)(b[n - 4:]))
+		return ((intrinsics.unaligned_load((^u32)(a)) ~ intrinsics.unaligned_load((^u32)(b))) |
+			(intrinsics.unaligned_load((^u32)(a[n - 4:])) ~ intrinsics.unaligned_load((^u32)(b[n - 4:])))) == 0
 	case n >= 2:
-		return intrinsics.unaligned_load((^u16)(a)) == intrinsics.unaligned_load((^u16)(b)) && a[n - 1] == b[n - 1]
+		return u32(intrinsics.unaligned_load((^u16)(a)) ~ intrinsics.unaligned_load((^u16)(b))) |
+			u32(a[n - 1] ~ b[n - 1]) == 0
 	}
 	return n == 0 || a[0] == b[0]
 }
@@ -109,7 +113,8 @@ raw_key_eq_long :: #force_no_inline proc "contextless" (a, b: [^]u8, n: int) -> 
 
 // Reports whether keys `a` and `b` represent the same object key (matching both kind and decoded text,
 // so YAML `1` and `"1"` are distinct keys).
-// Caller guarantees `a.lo + u64(a.n) <= u64(len(src))` and `b.lo + u64(b.n) <= u64(len(other))` when undecoded.
+// Caller guarantees `a.lo + u64(a.n) <= u64(len(src))` and `b.lo + u64(b.n) <= u64(len(other))` when undecoded,
+// and `f != nil && f.same_text != nil` when either key decodes.
 @(require_results)
 same_keys :: #force_inline proc "contextless" (f: ^Format, src: []u8, a: Token, other: []u8, b: Token) -> bool #no_bounds_check {
 	if a.kind != b.kind {
@@ -256,10 +261,5 @@ path_dups :: #force_inline proc "contextless" (format: ^Format, opts: Options) -
 // Reports whether `validate` of `format` accepts `opts.dups` (`.Refuse` requires `.Names_Ahead`).
 @(require_results)
 validate_dups :: #force_inline proc "contextless" (format: ^Format, opts: Options) -> bool {
-	return opts.dups != .Refuse || names_ahead(format)
-}
-
-@(private = "file", require_results)
-names_ahead :: #force_inline proc "contextless" (format: ^Format) -> bool {
-	return format != nil && .Names_Ahead in format.caps
+	return opts.dups <= max(Duplicates) && (opts.dups != .Refuse || format != nil && .Names_Ahead in format.caps)
 }

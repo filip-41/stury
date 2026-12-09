@@ -131,6 +131,113 @@ cut_delim_chunks_boundaries :: proc(t: ^testing.T) {
 	nc_wide := tape.cut_delim_chunks(wide_src, 0, '\n', &rmany, wide_chunks)
 	testing.expect(t, nc_wide > tape.MAX_RECORD_CHUNKS && nc_wide <= wide_cap)
 	verify_chunks(t, wide_src, 0, '\n', wide_chunks[:nc_wide])
+
+	// Bounded `limit > 0` sizing path (`record_chunk_count` branch).
+	nc_lim := tape.cut_delim_chunks(lines_buf[:], 3, '\n', &r, chunks[:], limit = 64)
+	testing.expect(t, nc_lim >= 2 && nc_lim <= 2)
+	verify_chunks(t, lines_buf[:], 3, '\n', chunks[:nc_lim])
+}
+
+@(test)
+record_chunk_count_and_streaming_edges :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// record_chunk_count: nil/non-positive guards, small-pool vs large-pool multiplier, limit cap, huge threads.
+	unit := max(tape.PARALLEL_RECORDS_FROM / 16, 1)
+	testing.expect_value(t, tape.record_chunk_count(nil, unit * 100, 0), 0)
+	r0 := tape.Runner{threads = 0}
+	testing.expect_value(t, tape.record_chunk_count(&r0, unit * 100, 0), 0)
+	rneg := tape.Runner{threads = -1}
+	testing.expect_value(t, tape.record_chunk_count(&rneg, unit * 100, 0), 0)
+	r7 := tape.Runner{threads = 7} // workers = 8 -> SMALL_POOL_CHUNKS (6) => 48
+	testing.expect_value(t, tape.record_chunk_count(&r7, 0, 0), 0)
+	testing.expect_value(t, tape.record_chunk_count(&r7, -5, 0), 0)
+	testing.expect_value(t, tape.record_chunk_count(&r7, unit * 100, 0), 48)
+	r8 := tape.Runner{threads = 8} // workers = 9 -> CHUNKS_PER_THREAD (4) => 36
+	testing.expect_value(t, tape.record_chunk_count(&r8, unit * 100, 0), 36)
+	testing.expect_value(t, tape.record_chunk_count(&r7, unit * 100, 1), 2)
+	testing.expect_value(t, tape.record_chunk_count(&r7, unit * 100, 160), 5)
+	rhuge := tape.Runner{threads = max(int)}
+	testing.expect_value(t, tape.record_chunk_count(&rhuge, unit * 10, 0), 10)
+
+	// piece_window: nil, overflow, Piece_Gap, and empty final window.
+	_, wnil := tape.piece_window(nil, []u8{1, 2})
+	testing.expect_value(t, wnil, tape.Error(tape.Bad_Option{"pieces"}))
+	pov := tape.Pieces{from = u64(max(int)), keep = u64(max(int))}
+	_, wov := tape.piece_window(&pov, []u8{1})
+	_, is_exc := wov.(tape.Exceeded)
+	testing.expect(t, is_exc)
+	pgap_lo := tape.Pieces{from = 10, keep = 4, at = 8}
+	_, wgap1 := tape.piece_window(&pgap_lo, []u8{1, 2})
+	_, is_gap1 := wgap1.(tape.Piece_Gap)
+	testing.expect(t, is_gap1)
+	pgap_hi := tape.Pieces{from = 4, keep = 4, at = 10}
+	_, wgap2 := tape.piece_window(&pgap_hi, []u8{1, 2})
+	_, is_gap2 := wgap2.(tape.Piece_Gap)
+	testing.expect(t, is_gap2)
+	pempty := tape.Pieces{from = 8, keep = 8, at = 8, last = true}
+	to_empty, wempty := tape.piece_window(&pempty, nil)
+	testing.expect(t, wempty == nil && to_empty == 8)
+
+	// records_window: nil/missing pieces, gap/overflow refusal, and valid rebase.
+	testing.expect_value(t, tape.records_window(nil, nil), tape.Error(tape.Bad_Option{"pieces"}))
+	r_nop := tape.Records{}
+	testing.expect_value(t, tape.records_window(&r_nop, nil), tape.Error(tape.Bad_Option{"pieces"}))
+	pw := tape.Pieces{from = 4, keep = 4, at = 6}
+	rw := tape.Records{opts = {pieces = &pw}}
+	win_bytes := [4]u8{'w', 'x', 'y', 'z'}
+	testing.expect_value(t, tape.records_window(&rw, win_bytes[:]), nil)
+	testing.expect_value(t, len(rw.src), 8)
+	testing.expect_value(t, rw.src[4], u8('w'))
+	testing.expect_value(t, rw.src[7], u8('z'))
+	pw.at = 20
+	_, rw_is_gap := tape.records_window(&rw, win_bytes[:]).(tape.Piece_Gap)
+	testing.expect(t, rw_is_gap)
+
+	// records_skip: nil, unset callback, and custom callback.
+	_, sk_nil := tape.records_skip(nil)
+	testing.expect(t, !sk_nil)
+	r_noskip := tape.Records{}
+	_, sk_none := tape.records_skip(&r_noskip)
+	testing.expect(t, !sk_none)
+	r_skip := tape.Records {
+		skip = proc(r: ^tape.Records) -> (tape.Bad_Record, bool) {
+			r.pos = 9
+			return {lo = 2, hi = 9}, true
+		},
+	}
+	bad, sk_ok := tape.records_skip(&r_skip)
+	testing.expect(t, sk_ok && bad.lo == 2 && bad.hi == 9 && r_skip.pos == 9)
+
+	// destroy_pieces (via tape.destroy): nil, release + text free, and double-destroy idempotence.
+	rel_calls := 0
+	p_owned := tape.Pieces {
+		allocator = context.allocator,
+		text      = make([]u8, 8, context.allocator),
+		state     = &rel_calls,
+		release   = proc(p: ^tape.Pieces) {
+			(^int)(p.state)^ += 1
+			p.state = nil
+		},
+	}
+	tape.destroy((^tape.Pieces)(nil))
+	tape.destroy(&p_owned)
+	tape.destroy(&p_owned)
+	testing.expect_value(t, rel_calls, 1)
+	testing.expect(t, p_owned.text == nil && p_owned.release == nil)
+
+	// Stack destroy_records: nil and double-destroy invoke `release` once.
+	rec_rel_calls := 0
+	stack_rec := tape.Records {
+		quarantine = cast(^[dynamic]tape.Bad_Record)(&rec_rel_calls),
+		release = proc(r: ^tape.Records) {
+			(^int)(r.quarantine)^ += 1
+		},
+	}
+	tape.destroy_records(nil)
+	tape.destroy_records(&stack_rec)
+	tape.destroy_records(&stack_rec)
+	testing.expect_value(t, rec_rel_calls, 1)
 }
 
 @(test)
@@ -267,4 +374,61 @@ record_block_and_bump_allocator_edges :: proc(t: ^testing.T) {
 	features: runtime.Allocator_Mode_Set
 	_, qerr := alloc2.procedure(alloc2.data, .Query_Features, 0, 0, &features, 0)
 	testing.expect(t, qerr == nil && .Alloc in features && .Alloc_Non_Zeroed in features && .Resize in features)
+
+	// Resize with old_memory == nil (zeroed & non-zeroed), in-place/non-last shrink, and stricter-alignment realloc.
+	rn0, rn0_err := runtime.mem_resize(nil, 0, 24, 8, alloc2)
+	testing.expect(t, rn0_err == nil && len(rn0) == 24)
+	for b in rn0 {
+		testing.expect_value(t, b, u8(0))
+	}
+	rnz, rnz_err := alloc2.procedure(alloc2.data, .Resize_Non_Zeroed, 16, 8, nil, 0)
+	testing.expect(t, rnz_err == nil && len(rnz) == 16)
+	rnz[0] = 0x5A
+	// In-place shrink of last allocation reuses pointer.
+	shrunk, sh_err := runtime.mem_resize(raw_data(rnz), 16, 8, 8, alloc2)
+	testing.expect(t, sh_err == nil && len(shrunk) == 8 && raw_data(shrunk) == raw_data(rnz) && shrunk[0] == 0x5A)
+	// Stricter-alignment resize of an unaligned allocation must relocate to meet new alignment.
+	unaligned, uerr := runtime.mem_alloc_non_zeroed(3, 1, alloc2)
+	testing.expect(t, uerr == nil)
+	if (uintptr(raw_data(unaligned)) & 63) == 0 {
+		unaligned, uerr = runtime.mem_alloc_non_zeroed(3, 1, alloc2)
+		testing.expect(t, uerr == nil)
+	}
+	unaligned[0], unaligned[1], unaligned[2] = 7, 8, 9
+	realigned, ra_err := runtime.mem_resize(raw_data(unaligned), 3, 16, 64, alloc2)
+	testing.expect(t, ra_err == nil && len(realigned) == 16 && (uintptr(raw_data(realigned)) & 63) == 0)
+	testing.expect(t, realigned[0] == 7 && realigned[1] == 8 && realigned[2] == 9 && realigned[15] == 0)
+
+	// Borrowed chunk overflow must not push borrowed slab to `outgrown`, `record_block_batch` resets `spent`
+	// unconditionally, and `record_block_free` zeroes `b^` even when `backing.procedure == nil`.
+	slab: [32]u8
+	bb := tape.Record_Block {
+		bump     = {chunk = slab[:], used = 16, last = -1},
+		backing  = context.allocator,
+		borrowed = true,
+	}
+	balloc := tape.record_block_allocator(&bb)
+	_, bover_err := runtime.mem_alloc_non_zeroed(64, 8, balloc)
+	testing.expect(t, bover_err == nil && len(bb.outgrown) == 0 && bb.spent == 16 && !bb.borrowed)
+	_ = tape.record_block_batch(&bb, context.allocator)
+	testing.expect_value(t, bb.spent, 0)
+	tape.record_block_free(&bb)
+	testing.expect(t, bb.chunk == nil && bb.backing.procedure == nil)
+
+	unbacked := tape.Record_Block{bump = {chunk = slab[:], used = 8, last = 0}, want = 128, borrowed = true}
+	tape.record_block_free(&unbacked)
+	testing.expect(t, unbacked.chunk == nil && unbacked.used == 0 && unbacked.last == 0 && unbacked.want == 0 && !unbacked.borrowed)
+
+	// Lazy `outgrown.allocator` sync when caller sets only `b.backing` before `record_block_allocator`.
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	lazy := tape.Record_Block{backing = mem.tracking_allocator(&track)}
+	lalloc := tape.record_block_allocator(&lazy)
+	_, lerr1 := runtime.mem_alloc_non_zeroed(1024, 8, lalloc)
+	_, lerr2 := runtime.mem_alloc_non_zeroed(70 * 1024, 8, lalloc)
+	testing.expect(t, lerr1 == nil && lerr2 == nil && len(lazy.outgrown) == 1)
+	testing.expect(t, lazy.outgrown.allocator.procedure == lazy.backing.procedure)
+	tape.record_block_free(&lazy)
+	testing.expect_value(t, len(track.allocation_map), 0)
 }

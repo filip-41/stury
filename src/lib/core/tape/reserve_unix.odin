@@ -11,20 +11,20 @@ import "core:sys/posix"
 // so `Builder` can grow its node buffer in place without copying, then `nodes_trim_tail` unmaps the unused
 // page-aligned tail and `nodes_unmap` releases the kept pages when `destroy_document` runs.
 
-// Linux `MAP_NORESERVE` bit (`1 << 14`), matching `core:sys/linux.Map_Flags_Bits.NORESERVE` on amd64, arm64, riscv64.
-@(private = "file")
-LINUX_MAP_NORESERVE :: c.int(0x4000)
-
-// Linux `MADV_HUGEPAGE` advice (`14`), matching `core:sys/linux.MAdvice.HUGEPAGE` on amd64, arm64, riscv64.
-@(private = "file")
-LINUX_MADV_HUGEPAGE :: c.int(14)
-
 when ODIN_OS == .Linux {
+	// Linux `MAP_NORESERVE` bit (`1 << 14`), matching `core:sys/linux.Map_Flags_Bits.NORESERVE` on amd64, arm64, riscv64.
+	@(private = "file")
+	LINUX_MAP_NORESERVE :: c.int(0x4000)
+
+	// Linux `MADV_HUGEPAGE` advice (`14`), matching `core:sys/linux.MAdvice.HUGEPAGE` on amd64, arm64, riscv64.
+	@(private = "file")
+	LINUX_MADV_HUGEPAGE :: c.int(14)
+
 	foreign import libc "system:c"
 
-	@(private = "file", default_calling_convention = "c")
+	@(default_calling_convention = "c")
 	foreign libc {
-		@(link_name = "madvise")
+		@(private = "file", link_name = "madvise")
 		linux_madvise :: proc(addr: rawptr, length: c.size_t, advice: c.int) -> c.int ---
 	}
 }
@@ -32,7 +32,7 @@ when ODIN_OS == .Linux {
 @(private = "file")
 cached_page_size: int
 
-@(private)
+@(private, require_results)
 nodes_page_size :: proc "contextless" () -> int {
 	if p := intrinsics.atomic_load_explicit(&cached_page_size, .Relaxed); p > 0 {
 		return p
@@ -46,6 +46,7 @@ nodes_page_size :: proc "contextless" () -> int {
 }
 
 // Reserves virtual address space for up to `max_nodes` nodes via anonymous `mmap`.
+@(require_results)
 nodes_reserve :: proc "contextless" (max_nodes: int) -> (buf: []Node, reserved_bytes: int, ok: bool) {
 	when size_of(uintptr) < 8 {
 		_ = max_nodes
@@ -72,12 +73,13 @@ nodes_reserve :: proc "contextless" (max_nodes: int) -> (buf: []Node, reserved_b
 
 // Checks that at least `need_nodes` of a reserved `buf` are readable and writable. On Unix the mapping is already
 // `PROT_READ | PROT_WRITE` (demand-paged by the kernel), so this only validates bounds and updates `committed_bytes`
-// without syscalls.
+// (which must be non-nil when `need_nodes > 0`) without syscalls.
+@(require_results)
 nodes_commit :: proc "contextless" (buf: []Node, committed_bytes: ^int, need_nodes: int) -> bool {
 	if need_nodes <= 0 {
 		return true
 	}
-	if raw_data(buf) == nil || need_nodes > len(buf) {
+	if raw_data(buf) == nil || committed_bytes == nil || need_nodes > len(buf) {
 		return false
 	}
 	max_bytes := nodes_mapped_bytes(len(buf))
@@ -85,25 +87,27 @@ nodes_commit :: proc "contextless" (buf: []Node, committed_bytes: ^int, need_nod
 	if need_bytes == 0 || need_bytes > max_bytes {
 		return false
 	}
-	if committed_bytes != nil && need_bytes > committed_bytes^ {
+	if need_bytes > committed_bytes^ {
 		committed_bytes^ = need_bytes
 	}
 	return true
 }
 
-// Unmaps the page-aligned unused tail past `used_nodes` from a `reserved_bytes` mapping, returning `buf[:used_nodes]`.
-// When `used_nodes <= 0`, unmaps all `reserved_bytes` and returns `nil`.
+// Unmaps the page-aligned unused tail past `used_nodes` from a `reserved_bytes` mapping, returning `buf[:used]`.
+// `buf` must start at the page-aligned base returned by `nodes_reserve` and `reserved_bytes` must be its exact mapped
+// length. When `used <= 0`, unmaps all `reserved_bytes` and returns `nil`.
+@(require_results)
 nodes_trim_tail :: proc "contextless" (buf: []Node, used_nodes, reserved_bytes: int, committed_bytes := 0) -> []Node {
 	_ = committed_bytes
 	p := raw_data(buf)
 	if p == nil || reserved_bytes <= 0 {
 		return nil
 	}
-	if used_nodes <= 0 {
+	used := min(used_nodes, len(buf))
+	if used <= 0 {
 		_ = posix.munmap(p, c.size_t(reserved_bytes))
 		return nil
 	}
-	used := min(used_nodes, len(buf))
 	aligned_used := nodes_mapped_bytes(used)
 	if aligned_used > 0 && aligned_used < reserved_bytes {
 		base := ([^]u8)(p)
@@ -112,7 +116,8 @@ nodes_trim_tail :: proc "contextless" (buf: []Node, used_nodes, reserved_bytes: 
 	return buf[:used]
 }
 
-// Releases a tail-trimmed mapped node slice via `munmap`.
+// Releases a tail-trimmed mapped node slice via `munmap`. Sizes the unmap from `len(nodes)` via `nodes_mapped_bytes`,
+// so callers must not shorten a `.Mapped_Nodes` slice without calling `nodes_trim_tail` first.
 nodes_unmap :: proc "contextless" (nodes: []Node) {
 	p := raw_data(nodes)
 	if p == nil || len(nodes) == 0 {

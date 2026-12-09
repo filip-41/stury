@@ -357,7 +357,7 @@ Eq_Frame :: struct {
 }
 
 when size_of(int) == 8 {
-	#assert(size_of(Eq_Frame) == 240)
+	#assert(size_of(Eq_Frame) == 192)
 }
 
 @(private = "file")
