@@ -95,6 +95,7 @@ exec_spine_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: 
 		return spine_fallback_whole(dec, src, opts)
 	}
 	if opts.runner == nil || opts.runner.threads <= 0 || len(src) < SPINE_PARALLEL_FROM ||
+	   opts.read.budget.nodes != 0 ||
 	   (sp.kind == .Collect && gather_cb == nil && !opts.spine_collect_compact) ||
 	   (sp.kind == .Reduce && gather_cb == nil) ||
 	   (is_length && (opts.eval_each_count == nil || opts.emit_spine_length == nil)) {

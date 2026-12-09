@@ -154,12 +154,12 @@ col_index_to_letters :: proc "contextless" (col: int, buf: []u8) -> string {
 	return string(buf[:k])
 }
 
-// Decodes an Excel cell reference like "C2" or "AA15" into 0-based column index.
+// Decodes an Excel cell reference like "C2" or "AA15" into 0-based column index and 1-based row number.
 @(private)
-parse_col_ref :: proc "contextless" (ref: string) -> (col: int, ok: bool) #no_bounds_check {
+parse_cell_ref :: proc "contextless" (ref: string) -> (col: int, row: u64, ok: bool) #no_bounds_check {
 	n := len(ref)
 	if n < 2 {
-		return 0, false
+		return 0, 0, false
 	}
 	i := 0
 	acc := 0
@@ -172,32 +172,35 @@ parse_col_ref :: proc "contextless" (ref: string) -> (col: int, ok: bool) #no_bo
 			break
 		}
 		if i >= 3 {
-			return 0, false
+			return 0, 0, false
 		}
 		acc = acc * 26 + int(c - 'A' + 1)
 		i += 1
 	}
 	if i == 0 || i >= n {
-		return 0, false
+		return 0, 0, false
 	}
-	row_nz := false
+	racc := u64(0)
 	for j in i ..< n {
 		c := ref[j]
 		if c < '0' || c > '9' {
-			return 0, false
+			return 0, 0, false
 		}
-		if c != '0' {
-			row_nz = true
+		d := u64(c - '0')
+		if racc <= (max(u64) - d) / 10 {
+			racc = racc * 10 + d
+		} else {
+			racc = max(u64)
 		}
 	}
-	if !row_nz {
-		return 0, false
+	if racc == 0 {
+		return 0, 0, false
 	}
 	col = acc - 1
 	if col < 0 || col >= MAX_SHEET_COLS {
-		return 0, false
+		return 0, 0, false
 	}
-	return col, true
+	return col, racc, true
 }
 
 @(private)

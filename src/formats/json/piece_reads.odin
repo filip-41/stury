@@ -33,7 +33,7 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 		}
 		start = kernel.skip_ws(start[spell.bom_length(text):], start[to:])
 	}
-	r, took := walk_value(text, start, S, true, opts.tolerate, tape.read_depth(opts), opts.budget.steps, h, regs, allocator, ctx, &pw, on)
+	r, took := walk_value(text, start, S, true, opts.tolerate, tape.read_depth(opts), opts.budget.steps, h, regs, allocator, ctx, &pw, on, opts.budget.nodes)
 	root_close, err, _ = hook.walk_error(r, &RULES)
 	p.more, p.at = pw.ended, to
 	if pw.ended {

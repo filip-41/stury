@@ -200,7 +200,7 @@ section_frag_check :: proc(user: rawptr, out: []u8, recs: []edit.Splice_Record, 
 }
 
 @(private = "file")
-append_toml_comments :: proc(cx: ^Section_Cx, values: []string, padded, inline: bool, out: ^[dynamic]u8, node: tape.Node_Index, lo: u64 = 0) -> edit.Error {
+append_toml_comments :: proc(cx: ^Section_Cx, values: []string, padded, inline: bool, out: ^[dynamic]u8, node: tape.Node_Index, lo: u64 = 0, lead_space := true) -> edit.Error {
 	if inline && len(values) > 1 {
 		return edit.refuse(.Fact_No_Place, "a TOML line holds at most one inline comment", node, lo)
 	}
@@ -210,7 +210,7 @@ append_toml_comments :: proc(cx: ^Section_Cx, values: []string, padded, inline: 
 				return edit.refuse(.Fact_No_Place, "TOML comment contains disallowed control byte", node, lo)
 			}
 		}
-		append(out, " #" if inline else "#") or_return
+		append(out, " #" if (inline && lead_space) else "#") or_return
 		if padded && len(line) > 0 {
 			append(out, ' ') or_return
 		}
@@ -554,11 +554,12 @@ emit_toml_comment :: proc(cx: ^Section_Cx, node: tape.Node_Index, f: edit.Fact_O
 		}
 	}
 	buf := make([dynamic]u8, 0, 64, cx.allocator) or_return
-	append_toml_comments(cx, f.values, f.padded, inline, &buf, node, anchor) or_return
+	has_existing := len(existing) > 0
+	append_toml_comments(cx, f.values, f.padded, inline, &buf, node, anchor, lead_space = !has_existing) or_return
 	lo, hi := anchor, anchor
-	if len(existing) > 0 {
+	if has_existing {
 		last := existing[len(existing) - 1]
-		lo = edit.trim_left_hws(cx.src, existing[0].lo) if inline else edit.line_start(cx.src, existing[0].lo)
+		lo = existing[0].lo if inline else edit.line_start(cx.src, existing[0].lo)
 		hi = last.lo + u64(last.n) if inline else edit.next_line(cx.src, last.lo + u64(last.n))
 	}
 	edit.push_splice(cx.splices, lo, hi, buf[:], node, full_rewalk = true) or_return

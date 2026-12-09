@@ -477,7 +477,20 @@ refusal_reason_text :: proc(e: engine.Write_Refused, doc: ^tape.Document, to: en
 	case .Xml:
 		if e.node == root { return "XML requires a single-key root object (or pass --root NAME)" }
 		if nk == .Null { return "null cannot be spelled in XML" }
-		if nk == .String { return "invalid XML name or character" }
+		if nk == .String {
+			if doc.nodes[e.node].role == .Key {
+				kbuf: [256]u8 = ---
+				if ktext, kok := tape.node_text(doc, e.node, kbuf[:]); kok {
+					if colon := strings.index_byte(ktext, ':'); colon > 0 && colon + 1 < len(ktext) {
+						pfx := ktext[:colon]
+						if pfx != "xml" && pfx != "xmlns" {
+							return "XML namespace prefix has no xmlns binding (namespace declarations are lost when converting through non-XML formats)"
+						}
+					}
+				}
+			}
+			return "invalid XML name or character"
+		}
 	case .Html:
 		if e.node == root && nk != .Object { return "HTML requires a root object" }
 	case .Json:
@@ -493,7 +506,11 @@ refusal_reason_text :: proc(e: engine.Write_Refused, doc: ^tape.Document, to: en
 		if depth >= 2 && (nk == .Array || nk == .Object) {
 			return "nested array or object cannot be spelled as a table cell"
 		}
-	case .Cbor, .Msgpack, .Arrow, .Parquet:
+	case .Parquet:
+		if e.node == root && (nk == .Array || nk == .Object) {
+			return "Parquet requires at least one column (cannot infer schema from empty input)"
+		}
+	case .Cbor, .Msgpack, .Arrow:
 	}
 	return msgs[e.why]
 }

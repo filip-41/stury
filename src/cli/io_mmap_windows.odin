@@ -7,6 +7,18 @@ import "core:strings"
 import "core:sys/windows"
 
 @(private)
+stdout_terminal_width :: proc() -> int {
+	info: windows.CONSOLE_SCREEN_BUFFER_INFO
+	if windows.GetConsoleScreenBufferInfo(windows.HANDLE(os.fd(os.stdout)), &info) {
+		cols := int(info.srWindow.Right) - int(info.srWindow.Left) + 1
+		if cols > 0 {
+			return cols
+		}
+	}
+	return 0
+}
+
+@(private)
 map_readonly_file :: proc(f: ^os.File, size: int) -> (data: []u8, handle: rawptr, ok: bool) {
 	if size <= 0 {
 		return nil, nil, false

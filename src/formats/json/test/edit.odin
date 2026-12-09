@@ -1393,3 +1393,230 @@ json_edit_escapes_del_byte_in_keys_and_values :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(string(res.bytes), `'keep\u007f'`))
 	}
 }
+
+@(test)
+json5_edit_preserves_hex_case_and_prefix :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// 1. Preserve `0x` vs `0X` prefix and uppercase `A-F` vs lowercase `a-f` hex digits.
+	{
+		src := transmute([]u8)string(`{u: 0xFF, p: 0XFF, l: 0xab, s: +0xFF}`)
+		doc, err := json.build(src, .Json5, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc, alloc), nil)
+		defer json.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Name("u")}, edit.val_int(254))
+		_, _ = edit.set_path(&ov, {tape.Name("p")}, edit.val_int(16))
+		_, _ = edit.set_path(&ov, {tape.Name("l")}, edit.val_int(255))
+		_, _ = edit.set_path(&ov, {tape.Name("s")}, edit.val_int(254))
+
+		res, cerr := json.commit(&ov, .Json5, {}, alloc)
+		testing.expectf(t, cerr == nil, "json5 hex case commit failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `{u: 0xFE, p: 0X10, l: 0xff, s: 0xFE}`)
+
+		// Second edit on `0X10` (no hex letters, uppercase `0X`) still produces `0XFF`.
+		doc2, err2 := json.build(res.bytes, .Json5, {}, alloc)
+		testing.expect_value(t, err2, nil)
+		defer tape.destroy_document(&doc2)
+
+		ov2: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov2, &doc2, alloc), nil)
+		defer json.edit_destroy(&ov2)
+		_, _ = edit.set_path(&ov2, {tape.Name("p")}, edit.val_int(255))
+
+		res2, cerr2 := json.commit(&ov2, .Json5, {}, alloc)
+		testing.expectf(t, cerr2 == nil, "json5 0X10 -> 0XFF failed: %v", cerr2)
+		defer edit.destroy_commit_result(&res2)
+		testing.expect_value(t, string(res2.bytes), `{u: 0xFE, p: 0XFF, l: 0xff, s: 0xFE}`)
+	}
+
+	// 2. Multi-step edit in the same overlay (`0xFF` -> `16` -> `255`) and hex+comment keep uppercase.
+	{
+		src := transmute([]u8)string("{\n  h: 0xFF,\n  c: 0xDEAD\n}\n")
+		doc, err := json.build(src, .Json5, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc, alloc), nil)
+		defer json.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Name("h")}, edit.val_int(16))
+		_, _ = edit.set_path(&ov, {tape.Name("h")}, edit.val_int(255))
+		hc, _ := edit.set_path(&ov, {tape.Name("c")}, edit.val_int(0xBEEF))
+		testing.expect_value(t, edit.set_fact(&ov, hc, .Comment_Inline, {"tag"}), nil)
+
+		res, cerr := json.commit(&ov, .Json5, {}, alloc)
+		testing.expectf(t, cerr == nil, "json5 hex overlay roundtrip failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "{\n  h: 0xFF,\n  c: 0xBEEF // tag\n}\n")
+	}
+}
+
+@(test)
+json_edit_preserves_inline_comment_spacing :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// 1. JSONC preserves wide space gap between comma/value and inline comment on rewrite.
+	{
+		src := transmute([]u8)string("{\n  \"a\": 1,   // keep\n  \"b\": 2\n}\n")
+		doc, err := json.build(src, .Jsonc, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc, alloc), nil)
+		defer json.edit_destroy(&ov)
+		ha, _ := edit.set_path(&ov, {tape.Name("a")}, edit.val_int(9))
+		testing.expect_value(t, edit.set_fact(&ov, ha, .Comment_Inline, {"keep"}), nil)
+
+		res, cerr := json.commit(&ov, .Jsonc, {}, alloc)
+		testing.expectf(t, cerr == nil, "jsonc inline comment gap failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "{\n  \"a\": 9,   // keep\n  \"b\": 2\n}\n")
+	}
+
+	// 2. JSON5 preserves multi-space and tab gaps before inline comments.
+	{
+		src := transmute([]u8)string("{\n  a: 1,   // note\n  b: 2,\t\t// tab\n}\n")
+		doc, err := json.build(src, .Json5, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc, alloc), nil)
+		defer json.edit_destroy(&ov)
+		ha, _ := edit.set_path(&ov, {tape.Name("a")}, edit.val_int(10))
+		testing.expect_value(t, edit.set_fact(&ov, ha, .Comment_Inline, {"note"}), nil)
+		hb, _ := edit.set_path(&ov, {tape.Name("b")}, edit.val_int(20))
+		testing.expect_value(t, edit.set_fact(&ov, hb, .Comment_Inline, {"updated"}), nil)
+
+		res, cerr := json.commit(&ov, .Json5, {}, alloc)
+		testing.expectf(t, cerr == nil, "json5 inline comment gap failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "{\n  a: 10,   // note\n  b: 20,\t\t// updated\n}\n")
+	}
+}
+
+@(test)
+json_edit_empty_root_compact_spacing :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// 1. Compact `{}` root with nested object insertion uses consistent compact `:` spacing.
+	{
+		src := transmute([]u8)string(`{}`)
+		doc, err := json.build(src, .Json, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc, alloc), nil)
+		defer json.edit_destroy(&ov)
+		c_val, _ := edit.new_node(&ov, edit.val_int(1))
+		c_entries := [1]edit.Object_Entry{{key = "c", value = c_val}}
+		b_val, _ := edit.new_node(&ov, edit.val_object(c_entries[:]))
+		b_entries := [1]edit.Object_Entry{{key = "b", value = b_val}}
+		_, _ = edit.set_path(&ov, {tape.Name("a")}, edit.val_object(b_entries[:]))
+
+		res, cerr := json.commit(&ov, .Json, {indent = 2}, alloc)
+		testing.expectf(t, cerr == nil, "empty root insert failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `{"a":{"b":{"c":1}}}`)
+	}
+
+	// 2. Compact `{}\n` and `[]` roots stay compact across multiple insertions, while spaced `{"x": {}}` keeps `: `.
+	{
+		src := transmute([]u8)string("{}\n")
+		doc, err := json.build(src, .Json, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc, alloc), nil)
+		defer json.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Name("a")}, edit.val_int(1))
+		_, _ = edit.set_path(&ov, {tape.Name("b")}, edit.val_int(2))
+
+		res, cerr := json.commit(&ov, .Json, {indent = 2}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "{\"a\":1,\"b\":2}\n")
+	}
+	{
+		src := transmute([]u8)string(`[]`)
+		doc, err := json.build(src, .Json, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc, alloc), nil)
+		defer json.edit_destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		_, _ = edit.insert_element(&ov, rh, -1, edit.val_int(1))
+		_, _ = edit.insert_element(&ov, rh, -1, edit.val_int(2))
+
+		res, cerr := json.commit(&ov, .Json, {indent = 2}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `[1,2]`)
+	}
+	{
+		src := transmute([]u8)string(`{"x": {}}`)
+		doc, err := json.build(src, .Json, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc, alloc), nil)
+		defer json.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Name("x"), tape.Name("a")}, edit.val_int(1))
+
+		res, cerr := json.commit(&ov, .Json, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `{"x": {"a": 1}}`)
+	}
+	// 3. String payloads containing `", "` or `": "` do not fool compact empty-container layout detection,
+	//    and negative JSON5 hex `-0xFF` keeps hex style and uppercase case on replacement.
+	{
+		src := transmute([]u8)string(`{"msg":"hello, world: ok","items":[]}`)
+		doc, err := json.build(src, .Json, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc, alloc), nil)
+		defer json.edit_destroy(&ov)
+		in_idx, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "items")
+		ih, _ := edit.handle_for_base(&ov, in_idx)
+		_, _ = edit.insert_element(&ov, ih, -1, edit.val_int(1))
+		_, _ = edit.insert_element(&ov, ih, -1, edit.val_int(2))
+
+		res, cerr := json.commit(&ov, .Json, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `{"msg":"hello, world: ok","items":[1,2]}`)
+	}
+	{
+		src := transmute([]u8)string(`{a: -0xFF}`)
+		doc, err := json.build(src, .Json5, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc, alloc), nil)
+		defer json.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Name("a")}, edit.val_int(254))
+
+		res, cerr := json.commit(&ov, .Json5, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `{a: 0xFE}`)
+	}
+}

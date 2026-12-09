@@ -118,14 +118,18 @@ piece_feed_tree :: proc(
 
 	s.tree.src = text
 	s.tree.src_from = p.from
+	s.tree.in_pieces = !p.last
 
 	scan_from := max(s.seen_to, p.from)
 	if s.deferred_depth {
 		if scan_from < to {
-			scan_encoding_bytes(text[scan_from:to], &s.tree.seen_high, &s.tree.seen_esc)
+			scan_encoding_bytes(text[scan_from:to], &s.tree.seen_high, &s.tree.seen_esc, &s.tree.seen_bad_utf8, &s.tree.utf8_tail, &s.tree.utf8_tail_n)
 			s.seen_to = to
 		}
-		if !encoding_ok_seen(s.tree.encoding, s.tree.seen_high, s.tree.seen_esc) {
+		if p.last && s.tree.utf8_tail_n > 0 {
+			s.tree.seen_bad_utf8 = true
+		}
+		if !encoding_ok_seen(s.tree.encoding, s.tree.seen_high, s.tree.seen_esc, s.tree.seen_bad_utf8) {
 			return piece_fail(p, s, tape.Fault{at = s.tree.enc_at, rules = &RULES, kind = .Bad_Char, detail = u8(Detail.Encoding)})
 		}
 		if !p.last {
@@ -136,11 +140,24 @@ piece_feed_tree :: proc(
 	}
 
 	if !s.tree.tentative && s.tree.encoding != .Utf_8 {
-		if scan_from < to && !reads_as_utf8(text[scan_from:to], s.tree.encoding) {
+		if s.tree.encoding == .Windows_1252 {
+			if scan_from < to {
+				scan_encoding_bytes(text[scan_from:to], &s.tree.seen_high, &s.tree.seen_esc, &s.tree.seen_bad_utf8, &s.tree.utf8_tail, &s.tree.utf8_tail_n)
+				s.seen_to = to
+				scan_from = to
+			}
+			if p.last && s.tree.utf8_tail_n > 0 {
+				s.tree.seen_bad_utf8 = true
+			}
+			if s.tree.seen_bad_utf8 {
+				return piece_fail(p, s, tape.Fault{at = s.tree.enc_at, rules = &RULES, kind = .Bad_Char, detail = u8(Detail.Encoding)})
+			}
+		} else if scan_from < to && !reads_as_utf8(text[scan_from:to], s.tree.encoding) {
 			return piece_fail(p, s, tape.Fault{at = s.tree.enc_at, rules = &RULES, kind = .Bad_Char, detail = u8(Detail.Encoding)})
 		}
 	}
 
+	s.tree.seen_to = scan_from
 	tok_err := tokenize_chunk(text, &s.tree, &s.stream, to, p.last, lists)
 	if s.tree.misread {
 		return piece_fail(p, s, tape.Fault{at = s.tree.at, rules = &RULES, kind = .Bad_Char, detail = u8(Detail.Encoding)})
@@ -162,7 +179,7 @@ piece_feed_tree :: proc(
 			s.deferred_depth = true
 			s.deferred_err_at = s.tree.at
 			if scan_from < to {
-				scan_encoding_bytes(text[scan_from:to], &s.tree.seen_high, &s.tree.seen_esc)
+				scan_encoding_bytes(text[scan_from:to], &s.tree.seen_high, &s.tree.seen_esc, &s.tree.seen_bad_utf8, &s.tree.utf8_tail, &s.tree.utf8_tail_n)
 				s.seen_to = to
 			}
 			p.more, p.at, p.keep, p.open = true, to, to if s.release_src else 0, nil
@@ -182,13 +199,13 @@ piece_feed_tree :: proc(
 				return piece_fail(p, s, runtime.Allocator_Error.Out_Of_Memory)
 			}
 			if scan_from < keep {
-				scan_encoding_bytes(text[scan_from:keep], &s.tree.seen_high, &s.tree.seen_esc)
+				scan_encoding_bytes(text[scan_from:keep], &s.tree.seen_high, &s.tree.seen_esc, &s.tree.seen_bad_utf8, &s.tree.utf8_tail, &s.tree.utf8_tail_n)
 				s.seen_to = max(s.seen_to, keep)
 			}
 			p.more, p.at, p.keep, p.open = true, to, keep, nil
 		} else {
 			if scan_from < s.stream.pos {
-				scan_encoding_bytes(text[scan_from:s.stream.pos], &s.tree.seen_high, &s.tree.seen_esc)
+				scan_encoding_bytes(text[scan_from:s.stream.pos], &s.tree.seen_high, &s.tree.seen_esc, &s.tree.seen_bad_utf8, &s.tree.utf8_tail, &s.tree.utf8_tail_n)
 				s.seen_to = max(s.seen_to, s.stream.pos)
 			}
 			p.more, p.at, p.keep, p.open = true, to, 0, nil

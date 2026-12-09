@@ -994,7 +994,8 @@ plan_pinning_out_and_file_verification :: proc(t: ^testing.T) {
 		f1 := write_tmp_file(t, dir, "en1.json", transmute([]u8)string(`{"x":1}`)); defer delete(f1)
 		r1 := invoke({"--each", "-n", "--plan-out", en_pin, "1", f1}); defer run_out_destroy(&r1)
 		testing.expect_value(t, r1.code, 0)
-		testing.expect_value(t, r1.stdout, "1\n")
+		want_r1 := fmt.aprintf("%s:1\n", f1); defer delete(want_r1)
+		testing.expect_value(t, r1.stdout, want_r1)
 
 		r2 := invoke({"--each", "-n", "--plan-file", en_pin, "1", f1}); defer run_out_destroy(&r2)
 		testing.expect_value(t, r2.code, 0)
@@ -1880,7 +1881,7 @@ cli_flag_validation_yaml_output_and_help_parity :: proc(t: ^testing.T) {
 		testing.expect_value(t, r1.code, 2)
 		testing.expect(t, strings.contains(r1.stderr, "--redact only applies to check"), r1.stderr)
 
-		r2 := invoke_str({"fmt", "--redact", "/a"}, `{"a":1}`); defer run_out_destroy(&r2)
+		r2 := invoke_str({"inspect", "--redact", "/a"}, `{"a":1}`); defer run_out_destroy(&r2)
 		testing.expect_value(t, r2.code, 2)
 		testing.expect(t, strings.contains(r2.stderr, "--redact only applies to check"), r2.stderr)
 

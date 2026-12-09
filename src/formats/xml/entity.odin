@@ -103,12 +103,15 @@ budget :: #force_inline proc "contextless" (d: ^Dtd, size: u64) -> bool {
 // DTD was read whole, or that says it is standalone, declares every entity it refers to.
 @(private)
 unread :: proc "contextless" (d: ^Dtd, undeclared: bool) -> (tape.Fault_Kind, Detail) {
-	if undeclared && d.flags & {.Complete, .Standalone} != {} {
+	if undeclared && .Standalone in d.flags {
 		return .Bad_Char, .Undeclared_Entity
 	}
 	if d.tolerate {
 		d.took = true
 		return .None, .None
+	}
+	if undeclared && .Complete in d.flags {
+		return .Bad_Char, .Undeclared_Entity
 	}
 	return .Bad_Char, .Unread_Entity
 }

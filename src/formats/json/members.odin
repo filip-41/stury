@@ -201,6 +201,11 @@ gap_key :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), $on: pr
 			}
 			e^ = {m, hs.b}
 		}
+		when LAX {
+			if !take_node(w, key.lo) {
+				return .Stop
+			}
+		}
 		hs.b += hook.EXPECTED_STRIDE
 		return .Next
 	} else {

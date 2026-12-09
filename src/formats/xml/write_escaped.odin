@@ -115,15 +115,19 @@ put_xml_escaped :: #force_no_inline proc(out: ^write.Out, text: string, attr: bo
 }
 
 @(private = "file")
-is_attr_name :: proc "contextless" (s: string) -> bool {
-	if is_name(s) {
+is_attr_name :: proc "contextless" (s: ^Writing, name: string) -> bool {
+	if is_name(name) {
 		return true
 	}
-	if len(s) > 4 && s[:4] == "xml:" {
-		return is_name(s[4:])
+	if len(name) > 4 && name[:4] == "xml:" {
+		return is_name(name[4:])
 	}
-	if len(s) > 6 && s[:6] == "xmlns:" {
-		return is_name(s[6:])
+	if len(name) > 6 && name[:6] == "xmlns:" {
+		pfx := name[6:]
+		return is_name(pfx) && pfx != "xml" && pfx != "xmlns"
+	}
+	if prefix, ok := qname_prefix(name); ok && prefix != "xmlns" {
+		return write_ns_bound(s, prefix)
 	}
 	return false
 }
@@ -174,7 +178,7 @@ put_open_and_attrs_escaped :: #force_no_inline proc(s: ^Writing, attr_buf: ^[dyn
 			}
 			return false
 		}
-		if !s.xml && !is_attr_name(aname) {
+		if !s.xml && (!is_attr_name(s, aname) || (len(aname) > 6 && aname[:6] == "xmlns:" && len(aval) == 0)) {
 			delete(aname_own, s.w.allocator)
 			return false
 		}

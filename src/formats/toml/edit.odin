@@ -236,21 +236,18 @@ toml_spell_value :: proc(
 		case .False:
 			append(out, "false") or_return
 			return nil
-		case .Int:
-			if wrote := edit.append_radix_int(out, n.val, eff_style) or_return; wrote {
-				return nil
-			}
-			ln := spell.put_i64(&nbuf[0], n.val.i)
-			append(out, ..nbuf[:ln]) or_return
-			return nil
-		case .Uint:
-			if n.val.u > u64(max(i64)) {
+		case .Int, .Uint:
+			if n.val.kind == .Uint && n.val.u > u64(max(i64)) {
 				return edit.refuse(.Unspellable_Value, "TOML integer exceeds max(i64)", ref_base)
 			}
-			if wrote := edit.append_radix_int(out, n.val, eff_style) or_return; wrote {
+			hex_upper := false
+			if eff_style == .Hex {
+				_, hex_upper = edit.base_hex_case(ov.base, n.base)
+			}
+			if wrote := edit.append_radix_int(out, n.val, eff_style, hex_upper = hex_upper) or_return; wrote {
 				return nil
 			}
-			ln := spell.put_u64(&nbuf[0], n.val.u)
+			ln := spell.put_i64(&nbuf[0], n.val.i) if n.val.kind == .Int else spell.put_u64(&nbuf[0], n.val.u)
 			append(out, ..nbuf[:ln]) or_return
 			return nil
 		case .Float:

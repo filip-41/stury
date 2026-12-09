@@ -89,7 +89,7 @@ build_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocato
 	}
 	want := tape.chunk_count(opts.runner, len(src))
 	dt := prolog_doctype_kind(src)
-	if want < 2 || dt == .Full || (dt == .External_Only && .Unread_Entity in opts.tolerate) {
+	if want < 2 || dt == .Full || .Unread_Entity in opts.tolerate {
 		return {}, nil, false
 	}
 	m: hook.Read_Budget
@@ -369,9 +369,10 @@ walk_part :: proc(src: []u8, parts: []build.Part, k: int, s: ^build.Segment, opt
 	r: u64
 	if k == 0 {
 		r = prolog(&w, text, 0, s.regs.a, s.regs.b, s.regs.c, build.builder_hook_facts)
-		// An ASCII-compatible encoding declaration (`ISO-8859-1` / `US-ASCII`) only scanned `src[:p.to]` in part 0;
-		// reject non-ASCII bytes in later parts via serial fallback to preserve the exact `.Encoding` fault.
-		if w.ascii_encoding && !bytes_all_ascii(end, raw_data(src)[len(src):]) {
+		// An ASCII-only (`US-ASCII`) or declared non-UTF-8 encoding declaration only checked `src[:p.to]` in part 0;
+		// reject non-ASCII / invalid-UTF-8 bytes in later parts via serial fallback to preserve the exact `.Encoding` fault.
+		if (w.ascii_encoding && !bytes_all_ascii(end, raw_data(src)[len(src):])) ||
+			(w.declared_encoding && !kernel.utf8_valid(src[p.to:])) {
 			p.astray = true
 			return
 		}

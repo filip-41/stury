@@ -177,8 +177,12 @@ Walk :: struct($H: typeid, $LAX: bool) {
 	in_subset:      bool,
 	// Walking a respelled markup entity replacement text inside `dtd.bytes` rather than `base`.
 	in_stored:      bool,
-	// The XML declaration named an ASCII-compatible single-byte encoding (`ISO-8859-1` / `US-ASCII`).
-	ascii_encoding: bool,
+	// The XML declaration named `US-ASCII`.
+	ascii_encoding:    bool,
+	// The XML declaration named a transcodable non-UTF-8 encoding (`ISO-8859-1`, `windows-1252`, `UTF-16`, `UTF-32`) in UTF-8 bytes.
+	declared_encoding: bool,
+	// The XML declaration said `standalone="yes"`.
+	standalone:        bool,
 }
 
 
@@ -241,7 +245,7 @@ walk_bind :: #force_inline proc "contextless" (w: ^Walk($H, $LAX), base: [^]u8, 
 walk_end :: proc "contextless" (w: ^Walk($H, $LAX), r: u64) -> u64 {
 	r := r
 	if w.dtd != nil {
-		w.tolerated = w.dtd.took
+		w.tolerated ||= w.dtd.took
 		r = dtd_end(w, r)
 	}
 	if w.owned {

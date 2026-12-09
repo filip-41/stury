@@ -63,6 +63,10 @@ Walk :: struct($S: Spec, $H: typeid, $LAX: bool, $C: hook.Capabilities) {
 	_:         u8,
 	// With `LAX`, one more than the containers the walk may still open, 0 once it opened one past `Budget.steps`.
 	steps:     [int(LAX)]u64,
+	// With `LAX`, one more than the nodes the walk may still visit, 0 once it visited one past `Budget.nodes`.
+	nodes:     [int(LAX)]u64,
+	// With `LAX`, the byte offset of the node that exhausted `nodes`.
+	node_at:   [int(LAX)]u64,
 	ctx:       ^runtime.Context, // the caller's, for the calls of `allocator`, nil only when the frame's levels suffice
 	// With `LAX`, the text in pieces the walk reads a window of, nil for a whole text.
 	piece:     [int(LAX)]^Piece_Walk,
@@ -92,8 +96,41 @@ WALK_TAIL_BYTES :: 3 * size_of(bool) + size_of(kernel.Tier) + size_of(tape.Toler
 )
 #assert(
 	size_of(Walk(.Json, hook.No_Hooks, true, hook.NO_HOOKS_CAPS)) ==
-	8 * size_of(rawptr) + 8 * size_of(u64) + size_of(runtime.Allocator) + size_of(Gaps) + WALK_TAIL_BYTES,
+	8 * size_of(rawptr) + 10 * size_of(u64) + size_of(runtime.Allocator) + size_of(Gaps) + WALK_TAIL_BYTES,
 )
+
+// Reports whether a JSON read under `opts` needs the `LAX` walk (counting `Budget.steps`, `Budget.nodes`, or pieces).
+@(private, require_results)
+json_lax :: #force_inline proc "contextless" (opts: Options) -> bool {
+	return opts.budget.steps != 0 || opts.budget.nodes != 0 || opts.pieces != nil
+}
+
+// Accounts for one visited node at byte offset `lo` under `LAX`. Returns false once `Budget.nodes` is exceeded.
+@(private, require_results)
+take_node :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo: u64) -> bool {
+	when LAX {
+		w.nodes[0] -= 1
+		if w.nodes[0] == 0 {
+			w.node_at[0] = lo
+			return false
+		}
+	}
+	return true
+}
+
+// Converts a `WALK_STOPPED` result to `WALK_NODES` or `WALK_STEPS` when the corresponding `LAX` budget ran out.
+@(private, require_results)
+budget_result :: #force_inline proc "contextless" (r: hook.Walk_Result, steps, nodes, node_at: u64) -> hook.Walk_Result {
+	if u8(r) == hook.WALK_STOPPED {
+		if nodes == 0 {
+			return hook.walk_result(node_at, hook.WALK_NODES)
+		}
+		if steps == 0 {
+			return hook.walk_result(u64(r) >> 16, hook.WALK_STEPS)
+		}
+	}
+	return r
+}
 
 // On AMD64, `ind` lives in `Walk.ind` so `preserve/none` states take 8 register arguments instead of 9, avoiding
 // register exhaustion and red-zone spills. On ARM64 and WASM32, registers/locals are plentiful so `ind` stays a live
@@ -135,13 +172,13 @@ STATE_FEATURES :: kernel.FEATURES[STATE_TIER]
 // `allocator` past its frame, called in context `ctx`, and whether it took a rule of `tolerate`. A hook with `.Walk` is given the walk, which its replays borrow. Its offset is where the root value
 // ends, unless the walk stopped or faulted.
 @(private)
-walk_value :: #force_inline proc "contextless" (src: []u8, p: [^]u8, $S: Spec, $LAX: bool, tolerate: tape.Tolerances, limit, steps: u64, h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, pw: ^Piece_Walk, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (hook.Walk_Result, bool) {
+walk_value :: #force_inline proc "contextless" (src: []u8, p: [^]u8, $S: Spec, $LAX: bool, tolerate: tape.Tolerances, limit, steps: u64, h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, pw: ^Piece_Walk, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), nodes: u32 = 0) -> (hook.Walk_Result, bool) {
 	hook.check(H)
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
 	stack: [WALK_LEVELS]u32 = ---
 	// Left unzeroed, as `gap_new_row` zeroes each row's `child` it makes and `gap_row_live` its slots.
 	w: Walk(S, H, LAX, C) = ---
-	walk_init(&w, src, raw_data(stack[:]), h, regs, allocator, ctx, limit, tolerate, steps)
+	walk_init(&w, src, raw_data(stack[:]), h, regs, allocator, ctx, limit, tolerate, steps, nodes)
 	w.depth = hook.held_depth(h, regs, min(w.limit, WALK_LEVELS))
 	when .Walk in C {
 		h.walk = &w
@@ -172,7 +209,7 @@ walk_value :: #force_inline proc "contextless" (src: []u8, p: [^]u8, $S: Spec, $
 		h.walk = nil
 	}
 	when LAX {
-		r = hook.steps_result(r, w.steps[0])
+		r = budget_result(r, w.steps[0], w.nodes[0], w.node_at[0])
 		if pw != nil {
 			r = piece_end(&w, pw, r)
 		}
@@ -187,15 +224,15 @@ walk_value :: #force_inline proc "contextless" (src: []u8, p: [^]u8, $S: Spec, $
 // `limit` levels, the rules of `tolerate` and with `LAX` `steps` containers, with an empty gap table. The caller
 // sets its depth.
 @(private)
-walk_init :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), src: []u8, stack: [^]u32, h: ^H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, limit: u64, tolerate: tape.Tolerances, steps: u64) {
-	walk_start(w, src, stack, h, regs, allocator, ctx, limit, tolerate, steps)
+walk_init :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), src: []u8, stack: [^]u32, h: ^H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, limit: u64, tolerate: tape.Tolerances, steps: u64, nodes: u32 = 0) {
+	walk_start(w, src, stack, h, regs, allocator, ctx, limit, tolerate, steps, nodes)
 	w.gaps.rows, w.gaps.live, w.gaps.misses = 1, 0, 0
 	intrinsics.mem_zero(&w.gaps.child[0], GAP_MEMBERS)
 }
 
 // `walk_init` with the gap table kept as it is, which the walk of a text's next record goes on learning in.
 @(private)
-walk_start :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), src: []u8, stack: [^]u32, h: ^H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, limit: u64, tolerate: tape.Tolerances, steps: u64) {
+walk_start :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), src: []u8, stack: [^]u32, h: ^H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, limit: u64, tolerate: tape.Tolerances, steps: u64, nodes: u32 = 0) {
 	w.base, w.hooks, w.stack, w.regs, w.allocator, w.ctx = raw_data(src), h, stack, regs, allocator, ctx
 	w.ind, w.limit, w.room, w.grow, w.skip_len, w.owned = INDENT_START, min(limit, MAX_LEVELS), WALK_LEVELS, 0, 0, false
 	when S == .Json5 {
@@ -210,6 +247,8 @@ walk_start :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), src:
 	w.tolerate, w.tolerated = tolerate, false
 	when LAX {
 		w.steps[0] = steps + 1 if steps != 0 && steps < max(u64) else max(u64)
+		w.nodes[0] = u64(nodes) + 1 if nodes != 0 else max(u64)
+		w.node_at[0] = 0
 	}
 	when .Rooms in C {
 		w.rooms = hook.rooms_end(h)
@@ -287,9 +326,11 @@ walk_again :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), src: []u8, lo: u64
 	saved := hook.levels_scope(w, 0)
 	wregs, resume, ind, gap_lo, grow, skip_len := w.regs, w.resume, w.ind, w.gap_lo, w.grow, w.skip_len
 	when LAX {
-		saved_steps := w.steps[0]
-		w.steps[0] = max(u64)
-		defer w.steps[0] = saved_steps
+		saved_steps, saved_nodes, saved_node_at := w.steps[0], w.nodes[0], w.node_at[0]
+		w.steps[0], w.nodes[0], w.node_at[0] = max(u64), max(u64), 0
+		defer {
+			w.steps[0], w.nodes[0], w.node_at[0] = saved_steps, saved_nodes, saved_node_at
+		}
 	}
 	w.stack, w.regs, w.limit, w.room, w.skip_len = raw_data(levels[:]), regs, MAX_LEVELS, REWALK_LEVELS, 0
 	w.depth = hook.held_depth(w.hooks, regs, REWALK_LEVELS)
@@ -384,6 +425,7 @@ pass_over :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), p,
 	#assert(size_of(Walk(S, H, LAX, C)) == size_of(Walk(S, hook.No_Hooks, LAX, hook.NO_HOOKS_CAPS)))
 	when LAX {
 		w.steps[0] += u64(given) // the container's step, taken again as its bracket is read again
+		w.nodes[0] += u64(given) // the container's node, taken again as its bracket is read again
 	}
 	when IND_IN_WALK {
 		saved_ind := w.ind
@@ -429,6 +471,7 @@ keep_through :: #force_no_inline proc "contextless" ($Inner: typeid, $of: proc "
 	inner.hooks = (^Inner)(of(hooks))
 	when LAX {
 		w.steps[0] += 1 // the container's step, taken again as its bracket is read again
+		w.nodes[0] += 1 // the container's node, taken again as its bracket is read again
 	}
 	when .Rooms in IC {
 		w.rooms = hook.rooms_end(inner.hooks)
@@ -470,6 +513,11 @@ give :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), $on: proc 
 	when LAX {
 		if w.piece[0] != nil {
 			return give_piece(w, w.piece[0], on, hs, t)
+		}
+		if t.kind != .End && t.role <= .Key {
+			if !take_node(w, t.lo) {
+				return .Stop
+			}
 		}
 		if t.kind > .Plain && t.kind != .End {
 			w.steps[0] -= 1

@@ -141,7 +141,11 @@ spell_overlay_value :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, style: tape.
 		}
 	}
 	if prefix, _, rok := yaml_radix_spec(cx.yaml_opts.dialect, style); rok && (skip_root_tags || len(n.facts) <= 1) {
-		if wrote := edit.append_radix_int(out, n.val, style, prefix if style == .Octal else "0o") or_return; wrote {
+		hex_upper := false
+		if style == .Hex {
+			_, hex_upper = edit.base_hex_case(cx.doc, n.base)
+		}
+		if wrote := edit.append_radix_int(out, n.val, style, prefix if style == .Octal else "0o", hex_upper = hex_upper) or_return; wrote {
 			return nil
 		}
 	}

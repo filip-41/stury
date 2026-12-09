@@ -57,10 +57,10 @@ quotes :: proc "contextless" (src: []u8, t: tape.Token) -> (head, tail: u8) {
 @(require_results)
 validate :: #force_inline proc(src: []u8, spec := Spec.Json, opts := Options{}, allocator := context.allocator) -> tape.Error {
 	hook.probe_stack(READ_STACK)
-	if opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && opts.format == nil && opts.budget.steps == 0 && len(src) >= tape.PARALLEL_FROM {
+	if opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && opts.format == nil && opts.budget.steps == 0 && opts.budget.nodes == 0 && len(src) >= tape.PARALLEL_FROM {
 		return validate_on_threads(src, spec, opts, allocator)
 	}
-	lax := tape.read_lax(opts)
+	lax := json_lax(opts)
 	switch spec {
 	case .Json:  return validate_as(src, .Json, true, opts, allocator) if lax else validate_as(src, .Json, false, opts, allocator)
 	case .Jsonc: return validate_as(src, .Jsonc, true, opts, allocator) if lax else validate_as(src, .Jsonc, false, opts, allocator)
@@ -99,7 +99,7 @@ build :: #force_inline proc(src: []u8, spec := Spec.Json, opts := Options{}, all
 @(require_results)
 find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Json, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Span_Answer, tape.Error) {
 	hook.probe_stack(READ_STACK)
-	lax := tape.read_lax(opts)
+	lax := json_lax(opts)
 	switch spec {
 	case .Json:  if lax { return find_as(src, path, .Json, true, read, opts, allocator) }; return find_as(src, path, .Json, false, read, opts, allocator)
 	case .Jsonc: if lax { return find_as(src, path, .Jsonc, true, read, opts, allocator) }; return find_as(src, path, .Jsonc, false, read, opts, allocator)
@@ -116,7 +116,7 @@ find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Json, read
 @(require_results)
 scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Json, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
 	hook.probe_stack(READ_STACK)
-	lax := tape.read_lax(opts)
+	lax := json_lax(opts)
 	switch spec {
 	case .Json:  if lax { return scan_as(src, demand, .Json, true, read, opts, allocator) }; return scan_as(src, demand, .Json, false, read, opts, allocator)
 	case .Jsonc: if lax { return scan_as(src, demand, .Jsonc, true, read, opts, allocator) }; return scan_as(src, demand, .Jsonc, false, read, opts, allocator)
@@ -139,7 +139,7 @@ walk :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, $on: 
 	if opts.pieces != nil {
 		return piece_read(src, S, opts, h, regs, allocator, &ctx, on)
 	}
-	if opts.budget.steps != 0 {
+	if opts.budget.steps != 0 || opts.budget.nodes != 0 {
 		return walk_text(src, S, true, opts, h, regs, allocator, &ctx, on)
 	}
 	return walk_text(src, S, false, opts, h, regs, allocator, &ctx, on)
@@ -219,7 +219,7 @@ node_bound :: #force_inline proc "contextless" (src: []u8, depth: u64) -> u64 {
 walk_text :: #force_inline proc "contextless" (src: []u8, $S: Spec, $LAX: bool, opts: Options, h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (root_close: u64, err: tape.Error, tolerated: bool) {
 	p := raw_data(src)
 	p = kernel.skip_ws(p[spell.bom_length(src):], p[len(src):])
-	r, took := walk_value(src, p, S, LAX, opts.tolerate, tape.read_depth(opts), opts.budget.steps, h, regs, allocator, ctx, nil, on)
+	r, took := walk_value(src, p, S, LAX, opts.tolerate, tape.read_depth(opts), opts.budget.steps, h, regs, allocator, ctx, nil, on, opts.budget.nodes)
 	at, e, _ := hook.walk_error(r, &RULES)
 	return at, e, took
 }

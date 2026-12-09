@@ -586,7 +586,7 @@ validate_write_schema :: proc(schema: []Schema_Element, a: runtime.Allocator) ->
 		return {}, tape.Bad_Option{"schema"}
 	}
 	defer if err != nil { destroy_schema_tree(&t) }
-	if tree_has_duplicate_column(&t) {
+	if tree_has_duplicate_column(&t) || len(t.leaves) == 0 {
 		return {}, tape.Bad_Option{"schema"}
 	}
 	for &n, idx in t.nodes {

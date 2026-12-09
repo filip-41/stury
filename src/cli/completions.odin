@@ -91,7 +91,7 @@ COMP_SUBCOMMANDS := [?]Comp_Cmd{
 	{"edit",        "Edit structured data files in place or via patch"},
 	{"diff",        "Compare structured documents or schemas"},
 	{"inspect",     "Inspect metadata and schema of Parquet, Arrow, XLSX, ODS, or CSV/TSV files"},
-	{"schema",      "Infer, sample, generate, check, or diff schemas"},
+	{"schema",      "Infer, sample, emit Odin (odin), check, or diff schemas"},
 	{"config",      "Print or validate the active project configuration"},
 	{"serve",       "Run persistent NDJSON server over a Unix domain socket"},
 	{"completions", "Generate shell completion scripts"},
@@ -147,7 +147,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"plan-file",       "",  "Verify execution against plan pin file", .File, {.Root}, false},
 	// Output layout & rendering
 	{"compact-output",  "c", "Compact output", .None, SC_LAYOUT, false},
-	{"indent",          "",  "Spaces per indentation level (-1..7)", .Any, SC_LAYOUT, false},
+	{"indent",          "",  "Spaces per indent level (0..7, or -1 for tabs)", .Any, SC_LAYOUT, false},
 	{"tab",             "",  "Use tabs for indentation", .None, SC_LAYOUT, false},
 	{"sort-keys",       "S", "Sort object keys on output", .None, {.Root, .Fmt, .Edit, .Inspect, .Infer, .Sample}, false},
 	{"ascii-output",    "a", "Escape non-ASCII characters in output", .None, {.Root, .Fmt, .Edit, .Inspect, .Infer, .Sample}, false},
@@ -206,7 +206,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"format-assert",   "",  "Enforce JSON Schema format assertions", .None, SC_SCHEMA_OPTS + {.Serve}, false},
 	{"max-errors",      "",  "Maximum validation errors to report", .Any, {.Check, .Fmt}, false},
 	{"report",          "",  "Diagnostic report format", .Report, {.Check, .Fmt, .Edit, .Diff, .Schema_Diff}, false},
-	{"redact",          "",  "Redact values at RFC 6901 JSON Pointer", .Any, {.Check}, true},
+	{"redact",          "",  "Redact values at RFC 6901 JSON Pointer", .Any, {.Check, .Fmt, .Edit, .Diff}, true},
 	{"baseline",        "",  "Suppress findings recorded in baseline file", .File, {.Check}, false},
 	{"update-baseline", "",  "Write current findings to baseline file", .File, {.Check}, false},
 	{"no-baseline",     "",  "Ignore configured baseline for this run", .None, {.Check}, false},
@@ -391,9 +391,9 @@ run_completions :: proc(o: ^Options, stdout_w, stderr_w: io.Writer, alloc: runti
 	case "fish": ok = write_completions_fish(&osink, dom, alloc)
 	case:
 		if cand := engine.did_you_mean(shell, SHELL_CHOICES[:]); cand != "" {
-			fmt.wprintf(stderr_w, "stury: unknown shell %q (expected bash, zsh, or fish); did you mean %q?\n", shell, cand)
+			fmt.wprintf(stderr_w, "stury: unknown shell %q (one of bash, zsh, fish); did you mean %q?\n", shell, cand)
 		} else {
-			fmt.wprintf(stderr_w, "stury: unknown shell %q (expected bash, zsh, or fish)\n", shell)
+			fmt.wprintf(stderr_w, "stury: unknown shell %q (one of bash, zsh, fish)\n", shell)
 		}
 		return EXIT_USAGE
 	}

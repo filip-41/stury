@@ -869,4 +869,23 @@ yaml_edit_update_preserves_spelling_style :: proc(t: ^testing.T) {
 		defer delete(out, alloc)
 		testing.expect_value(t, string(out), "arr: [3, 4]\n")
 	}
+
+	// 5. Hex integers preserve uppercase vs lowercase digit case on replace.
+	{
+		src := transmute([]u8)string("hi: 0xFF\nlo: 0xab\n")
+		doc, berr := yaml.build(src, .Yaml_1_2, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc, alloc), nil)
+		defer yaml.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Name("hi")}, edit.val_int(254))
+		_, _ = edit.set_path(&ov, {tape.Name("lo")}, edit.val_int(255))
+
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {}, alloc)
+		testing.expectf(t, cerr == nil, "yaml hex digit case failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "hi: 0xFE\nlo: 0xff\n")
+	}
 }

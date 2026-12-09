@@ -81,6 +81,11 @@ do_skip_value :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind:
 			}
 			return #must_tail go_skip_string(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 		}
+		when LAX {
+			if !take_node(w, at(w, p[1:])) {
+				return stopped(w, hs, q)
+			}
+		}
 		// While values repeat a length this branch is predicted, so the next state starts on `guess` without waiting on the load.
 		guess := p[w.skip_len:]
 		if q == guess {
@@ -90,6 +95,11 @@ do_skip_value :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind:
 		return #must_tail go_after(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 	case .Number:
 		if q, _, kind := tape.number_scan(p, end, false, S == .Json5); kind == .None && !too_wide(p, q) {
+			when LAX {
+				if !take_node(w, at(w, p)) {
+					return stopped(w, hs, q)
+				}
+			}
 			if gaps_on(m) {
 				return #must_tail go_after(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 			}
@@ -97,6 +107,11 @@ do_skip_value :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind:
 		}
 	case .Literal:
 		if q, _ := literal(p, end); q != nil {
+			when LAX {
+				if !take_node(w, at(w, p)) {
+					return stopped(w, hs, q)
+				}
+			}
 			return #must_tail go_after(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 		}
 	case .Map, .Array:
@@ -155,6 +170,11 @@ do_skip_string :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind
 	if too_wide(p, q) {
 		return fault(w, hs, p, .Too_Wide)
 	}
+	when LAX {
+		if !take_node(w, at(w, p[1:])) {
+			return stopped(w, hs, q)
+		}
+	}
 	return #must_tail go_after(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 }
 
@@ -187,6 +207,11 @@ do_skip_string_escaped :: #force_inline proc "preserve/none" (p, end: [^]u8, d: 
 	if too_wide(p, q) {
 		return fault(w, hs, p, .Too_Wide)
 	}
+	when LAX {
+		if !take_node(w, at(w, p[1:])) {
+			return stopped(w, hs, q)
+		}
+	}
 	return #must_tail go_after(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 }
 
@@ -207,6 +232,11 @@ do_skip_string_escaped_utf8 :: #force_inline proc "preserve/none" (p, end: [^]u8
 		if too_wide(p, q) {
 			return fault(w, hs, p, .Too_Wide)
 		}
+		when LAX {
+			if !take_node(w, at(w, p[1:])) {
+				return stopped(w, hs, q)
+			}
+		}
 		return #must_tail go_after(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 	} else {
 		return #must_tail st_skip_string_long(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
@@ -226,6 +256,11 @@ do_skip_string_utf8 :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u64
 	if !ok {
 		return #must_tail st_skip_string_long(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 	}
+	when LAX {
+		if !take_node(w, at(w, p[1:])) {
+			return stopped(w, hs, q)
+		}
+	}
 	return #must_tail go_after(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 }
 
@@ -239,6 +274,11 @@ st_skip_string_long :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: 
 	}
 	if too_wide(p, q) {
 		return fault(w, hs, p, .Too_Wide)
+	}
+	when LAX {
+		if !take_node(w, at(w, p[1:])) {
+			return stopped(w, hs, q)
+		}
 	}
 	return #must_tail go_after(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 }
@@ -282,6 +322,7 @@ st_rest :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: In
 	#assert(size_of(Walk(S, H, LAX, C)) == size_of(Walk(S, hook.No_Hooks, LAX, hook.NO_HOOKS_CAPS)))
 	when LAX {
 		w.steps[0] += 1 // the container's step, taken again as its bracket is read again
+		w.nodes[0] += 1 // the container's node, taken again as its bracket is read again
 	}
 	w.rested = true
 	when ODIN_ARCH == .amd64 && !LAX && T != STATE_TIER {

@@ -25,6 +25,8 @@ uvx stury '.version' package.json   # run once without installing
 
 Prebuilt archives and checksums for macOS, Linux, and Windows are on [GitHub Releases](https://github.com/filip-41/stury/releases).
 
+> **Note (unsigned binaries):** Prebuilt macOS and Windows release binaries are currently unsigned/unnotarized, so macOS Gatekeeper or Windows SmartScreen may warn on first run. On macOS, install via Homebrew (`brew install filip-41/tap/stury`), clear the quarantine attribute (`xattr -dr com.apple.quarantine ./stury`), or build from source.
+
 ---
 
 ## Other published installation methods

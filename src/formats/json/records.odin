@@ -94,7 +94,7 @@ records_open :: #force_inline proc(src: []u8, framing := tape.Framing.Lines, spe
 		r.skip = records_skip_proc
 	}
 	walk_init(&r.walk, src, nil, (^hook.No_Hooks)(nil), nil, {}, nil, tape.read_depth(opts), opts.tolerate, opts.budget.steps)
-	lax := tape.read_lax(opts)
+	lax := json_lax(opts)
 	chosen: Records_Reads
 	switch spec {
 	case .Json:  chosen = records_reads_of(.Json, true) if lax else records_reads_of(.Json, false)
@@ -240,17 +240,17 @@ record_first :: #force_inline proc(r: ^Records, w: ^Walk($S, $H, $LAX, $C), lo, 
 		if r.framing == .Seq && r.seq_unframed {
 			return hook.walk_result(lo, u8(tape.Fault_Kind.Bad_Char), u8(Detail.Unframed)), cut, false, true
 		}
-		res = record_walk(r, w, lo, base[min(n, cut + RECORD_AHEAD):], tape.read_depth(r.opts), h, regs, allocator, ctx, false, on)
+		res = record_walk(r, w, lo, base[min(n, cut + RECORD_AHEAD):], tape.read_depth(r.opts), h, regs, allocator, ctx, false, on, r.opts.budget.nodes)
 		return res, cut, !line_read(r.src, res, cut, r.framing == .Seq), true
 	}
 	when LAX {
 		left := w.steps[0]
 	}
 	depth := tape.read_depth(r.opts) if r.framing == .Concatenated else tape.read_depth(r.opts) - 1 - u64(len(r.path))
-	res = record_walk(r, w, lo, base[n:], depth, h, regs, allocator, ctx, false, on)
+	res = record_walk(r, w, lo, base[n:], depth, h, regs, allocator, ctx, false, on, r.opts.budget.nodes)
 	end := res
-	if u8(res) == hook.WALK_STOPPED {
-		// The hook refused the value, which leaves the walk short of its end, so a walk with no hook finds it.
+	if u8(res) == hook.WALK_STOPPED || u8(res) == hook.WALK_NODES {
+		// The hook or node budget refused the value, which leaves the walk short of its end, so a walk with no hook finds it.
 		// The refusal is the record's error, as it is for a line.
 		when LAX {
 			w.steps[0] = left
@@ -258,7 +258,7 @@ record_first :: #force_inline proc(r: ^Records, w: ^Walk($S, $H, $LAX, $C), lo, 
 		plain := (^Walk(S, hook.No_Hooks, LAX, hook.NO_HOOKS_CAPS))(w)
 		none: hook.No_Hooks
 		none_regs: hook.Regs
-		end = record_walk(r, plain, lo, base[n:], depth, &none, &none_regs, allocator, ctx, false, hook.no_hook)
+		end = record_walk(r, plain, lo, base[n:], depth, &none, &none_regs, allocator, ctx, false, hook.no_hook, 0)
 	}
 	if r.framing == .Concatenated && u8(end) == 0 && !(window_more(r) && u64(end) >> 16 == n) {
 		if concat_runs_on(r.src, lo, u64(end) >> 16, S) {
@@ -280,7 +280,7 @@ record_first :: #force_inline proc(r: ^Records, w: ^Walk($S, $H, $LAX, $C), lo, 
 // Walks the record from `lo` to `cut` as a text of those bytes alone, and returns the walk's result.
 @(private = "file", cold)
 record_alone :: #force_no_inline proc(r: ^Records, w: ^Walk($S, $H, $LAX, $C), lo, cut: u64, h: ^H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
-	return record_walk(r, w, lo, raw_data(r.src)[cut:], tape.read_depth(r.opts), h, regs, allocator, ctx, true, on)
+	return record_walk(r, w, lo, raw_data(r.src)[cut:], tape.read_depth(r.opts), h, regs, allocator, ctx, true, on, r.opts.budget.nodes)
 }
 
 // Whether the walk in the whole text with result `res` read the record that ends at `cut` as a walk of its bytes alone
@@ -413,12 +413,12 @@ records_skip_proc :: proc(base_r: ^tape.Records) -> (bad: tape.Bad_Record, ok: b
 // Walks the value at `lo` to `end` for hook `h` from registers `regs`, in the walk of `r` with its gap table, within
 // `limit` levels. With `TAIL` what follows the value up to `end` is judged as a text's tail.
 @(private)
-record_walk :: #force_inline proc "contextless" (r: ^Records, w: ^Walk($S, $H, $LAX, $C), lo: u64, end: [^]u8, limit: u64, h: ^H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $TAIL: bool, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+record_walk :: #force_inline proc "contextless" (r: ^Records, w: ^Walk($S, $H, $LAX, $C), lo: u64, end: [^]u8, limit: u64, h: ^H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $TAIL: bool, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), nodes: u32 = 0) -> hook.Walk_Result {
 	stack: [WALK_LEVELS]u32 = ---
 	when LAX {
 		left := w.steps[0]
 	}
-	walk_start(w, r.src, raw_data(stack[:]), h, regs, allocator, ctx, limit, r.opts.tolerate, r.opts.budget.steps)
+	walk_start(w, r.src, raw_data(stack[:]), h, regs, allocator, ctx, limit, r.opts.tolerate, r.opts.budget.steps, nodes)
 	when LAX {
 		w.piece[0] = nil
 		if r.framing == .Elements || r.framing == .Members {
@@ -437,7 +437,7 @@ record_walk :: #force_inline proc "contextless" (r: ^Records, w: ^Walk($S, $H, $
 		h.walk = nil
 	}
 	when LAX {
-		res = hook.steps_result(res, w.steps[0])
+		res = budget_result(res, w.steps[0], w.nodes[0], w.node_at[0])
 	}
 	if w.owned {
 		hook.levels_free(w)

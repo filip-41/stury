@@ -202,6 +202,11 @@ do_key :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent
 		q = expected_at(hs.b, p, end)
 	}
 	if q != nil {
+		when LAX {
+			if !take_node(w, at(w, p[1:])) {
+				return stopped(w, hs, q)
+			}
+		}
 		hs.b += hook.EXPECTED_STRIDE
 	} else {
 		stop: [^]u8

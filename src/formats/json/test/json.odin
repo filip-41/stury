@@ -677,3 +677,147 @@ query_budget :: proc(t: ^testing.T) {
 	testing.expectf(t, err == nil && q.allocator == context.allocator && len(q.partial.answers) == 5000, "memory: %v", err)
 	tape.destroy(&q)
 }
+
+// `Budget.nodes` bounds every visited node (including flat scalar array elements and skipped siblings) across
+// `validate`, `build`, `scan`, `find`, `unmarshal`, and `pieces` for both small and >256 KiB parallel inputs,
+// while `budget.nodes == 0` stays unlimited.
+@(test)
+budget_nodes_enforced_on_flat_arrays_and_skipped_siblings :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	expect_nodes_at :: proc(t: ^testing.T, err: tape.Error, want_at: u64, label: string, loc := #caller_location) {
+		e, ok := err.(tape.Exceeded)
+		testing.expectf(t, ok && e.kind == .Nodes && e.at == want_at, "%s: got %v, want Exceeded{at=%d, kind=.Nodes}", label, err, want_at, loc = loc)
+	}
+
+	// 1. Small flat array `[0,1,...,2047]` (2049 nodes: root array + 2048 numbers).
+	sb := strings.builder_make(context.temp_allocator)
+	strings.write_byte(&sb, '[')
+	join_each(&sb, 2048, ",", "%[0]d")
+	strings.write_byte(&sb, ']')
+	small := transmute([]u8)strings.to_string(sb)
+
+	// Reference byte offset from `json.build` at `nodes = 1000`.
+	ref_doc, ref_err := json.build(small, .Json, {budget = {nodes = 1000}})
+	tape.destroy(&ref_doc)
+	ref_ex, ref_ok := ref_err.(tape.Exceeded)
+	testing.expectf(t, ref_ok && ref_ex.kind == .Nodes, "ref build: %v", ref_err)
+	want_at := ref_ex.at
+
+	// Exact boundary: 2049 succeeds, 2048 fails, 1000 fails at `want_at`.
+	d_keys, _ := tape.demand_of([][]tape.Step{{}}, []tape.Grain{.Keys}, allocator = context.temp_allocator)
+	d_idx0, _ := tape.demand_of([][]tape.Step{{tape.Index(0)}}, allocator = context.temp_allocator)
+	p_idx0 := []tape.Step{tape.Index(0)}
+	p_idx1500 := []tape.Step{tape.Index(1500)}
+
+	for spec in ([]json.Spec{.Json, .Jsonc, .Json5}) {
+		expect_nodes_at(t, json.validate(small, spec, {budget = {nodes = 1000}}), want_at, "validate small")
+		testing.expect_value(t, json.validate(small, spec, {budget = {nodes = 2049}}), nil)
+		testing.expect_value(t, json.validate(small, spec, {budget = {nodes = 0}}), nil)
+
+		sd_k, serr_k := json.scan(small, &d_keys, spec, {}, {budget = {nodes = 1000}})
+		tape.destroy(&sd_k)
+		expect_nodes_at(t, serr_k, want_at, "scan keys small")
+
+		sd_k_ok, serr_k_ok := json.scan(small, &d_keys, spec, {}, {budget = {nodes = 2049}})
+		testing.expectf(t, serr_k_ok == nil && len(sd_k_ok.nodes) == 1, "scan keys exact: %v", serr_k_ok)
+		tape.destroy(&sd_k_ok)
+
+		sd_0, serr_0 := json.scan(small, &d_idx0, spec, {}, {budget = {nodes = 1000}})
+		tape.destroy(&sd_0)
+		expect_nodes_at(t, serr_0, want_at, "scan .[0] small")
+
+		_, ferr_0 := json.find(small, p_idx0, spec, {}, {budget = {nodes = 1000}})
+		expect_nodes_at(t, ferr_0, want_at, "find .[0] full small")
+
+		_, ferr_1500 := json.find(small, p_idx1500, spec, {stop_early = true}, {budget = {nodes = 1000}})
+		expect_nodes_at(t, ferr_1500, want_at, "find .[1500] stop_early small")
+
+		// `stop_early = true` on `.[0]` visits only 2 nodes (`[` and `0`) and succeeds under `nodes = 1000`.
+		ans_early, ferr_early := json.find(small, p_idx0, spec, {stop_early = true}, {budget = {nodes = 1000}})
+		testing.expectf(t, ferr_early == nil && ans_early.outcome == .Found, "find .[0] stop_early: %v %v", ans_early, ferr_early)
+
+		// `unmarshal` enforces `budget.nodes` on flat arrays.
+		nums: []i64
+		defer delete(nums)
+		uerr := json.unmarshal(small, &nums, spec, {}, {budget = {nodes = 1000}})
+		expect_nodes_at(t, uerr, want_at, "unmarshal small")
+	}
+
+	// Comments in JSONC do not count toward `budget.nodes`.
+	commented := transmute([]u8)string(`[/* a */ 1, /* b */ 2, /* c */ 3]`)
+	testing.expect_value(t, json.validate(commented, .Jsonc, {budget = {nodes = 4}}), nil)
+	c_err := json.validate(commented, .Jsonc, {budget = {nodes = 3}})
+	c_ex, c_ok := c_err.(tape.Exceeded)
+	testing.expectf(t, c_ok && c_ex.kind == .Nodes, "jsonc commented flat array: %v", c_err)
+
+	// 2. Skipped object siblings across every skipped-scalar fast path (number, short/long/escaped/utf8 string, literal, nested array).
+	obj_src := transmute([]u8)string(
+		`{"k0":1,"k1":"short","k2":"long_string_exceeding_32_bytes_for_skip_string","k3":"esc\"val","k4":"caf\u00e9","k5":"utf8_café","k6":true,"k7":[1,2,3],"target":42}`,
+	)
+	d_target, _ := tape.demand_of([][]tape.Step{{tape.Name("target")}}, allocator = context.temp_allocator)
+	for limit in ([]u32{4, 8, 12, 16, 18}) {
+		bd, berr := json.build(obj_src, .Json, {budget = {nodes = limit}})
+		tape.destroy(&bd)
+		be, bok := berr.(tape.Exceeded)
+		testing.expectf(t, bok && be.kind == .Nodes, "obj build limit=%d: %v", limit, berr)
+
+		sd, serr := json.scan(obj_src, &d_target, .Json, {}, {budget = {nodes = limit}})
+		tape.destroy(&sd)
+		expect_nodes_at(t, serr, be.at, fmt.tprintf("obj scan limit=%d", limit))
+
+		expect_nodes_at(t, json.validate(obj_src, .Json, {budget = {nodes = limit}}), be.at, fmt.tprintf("obj validate limit=%d", limit))
+	}
+
+	// 3. Piece-wise streaming `validate` and `scan` enforce `budget.nodes` across window cuts.
+	{
+		p_val: tape.Pieces
+		defer tape.destroy(&p_val)
+		got_err: tape.Error
+		for off := 0; off < len(small); off += 37 {
+			hi := min(off + 37, len(small))
+			p_val.from, p_val.last = u64(off), hi == len(small)
+			if e := json.validate(small[off:hi], .Json, {budget = {nodes = 1000}, pieces = &p_val}); e != nil {
+				got_err = e
+				break
+			}
+			if !p_val.more {
+				break
+			}
+			off = int(p_val.keep) - 37
+		}
+		expect_nodes_at(t, got_err, want_at, "validate pieces")
+	}
+
+	// 4. Large (>256 KiB) flat array with parallel runner: enforces `budget.nodes` on validate/build/scan/find and
+	// succeeds when `budget.nodes == 0`.
+	big_sb := strings.builder_make(context.temp_allocator)
+	strings.write_byte(&big_sb, '[')
+	join_each(&big_sb, 60_000, ",", "%[0]d")
+	strings.write_byte(&big_sb, ']')
+	big := transmute([]u8)strings.to_string(big_sb)
+	testing.expect(t, len(big) > tape.PARALLEL_FROM)
+
+	runner := testkit.serial_runner(4)
+	par_lim := json.Options{budget = {nodes = 1000}, runner = &runner}
+	par_unlim := json.Options{runner = &runner}
+
+	expect_nodes_at(t, json.validate(big, .Json, par_lim), want_at, "validate big parallel")
+	bdoc, berr := json.build(big, .Json, par_lim)
+	tape.destroy(&bdoc)
+	expect_nodes_at(t, berr, want_at, "build big parallel")
+	sdoc_k, serr_k := json.scan(big, &d_keys, .Json, {}, par_lim)
+	tape.destroy(&sdoc_k)
+	expect_nodes_at(t, serr_k, want_at, "scan keys big parallel")
+	sdoc_0, serr_0 := json.scan(big, &d_idx0, .Json, {}, par_lim)
+	tape.destroy(&sdoc_0)
+	expect_nodes_at(t, serr_0, want_at, "scan .[0] big parallel")
+	_, ferr_big := json.find(big, p_idx0, .Json, {}, par_lim)
+	expect_nodes_at(t, ferr_big, want_at, "find .[0] big parallel")
+
+	// Unlimited (`budget.nodes == 0`) succeeds on >256 KiB parallel flat array.
+	testing.expect_value(t, json.validate(big, .Json, par_unlim), nil)
+	sdoc_ok, serr_ok := json.scan(big, &d_keys, .Json, {}, par_unlim)
+	testing.expectf(t, serr_ok == nil && len(sdoc_ok.nodes) == 1, "scan keys big unlimited: %v", serr_ok)
+	tape.destroy(&sdoc_ok)
+}

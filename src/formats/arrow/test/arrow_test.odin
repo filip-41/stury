@@ -1,5 +1,6 @@
 package arrow_tests
 
+import "base:intrinsics"
 import "core:testing"
 import "stury:formats/arrow"
 import "stury:formats/cbor"
@@ -522,4 +523,112 @@ arrow_write_yaml_forced_float_roundtrip :: proc(t: ^testing.T) {
 	testing.expect_value(t, n1.kind, spell.Number_Kind.Float)
 	testing.expect_value(t, transmute(f64)n0.bits, f64(1.0))
 	testing.expect_value(t, n1.bits, u64(1) << 63) // -0.0 preserves sign bit
+}
+
+@(test)
+arrow_empty_output_has_non_null_flatbuffer_vectors :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	read_u16le :: proc(b: []u8, off: int) -> u16 {
+		return u16(intrinsics.unaligned_load((^u16le)(&b[off])))
+	}
+	read_i32le :: proc(b: []u8, off: int) -> i32 {
+		return i32(intrinsics.unaligned_load((^i32le)(&b[off])))
+	}
+	read_u32le :: proc(b: []u8, off: int) -> u32 {
+		return u32(intrinsics.unaligned_load((^u32le)(&b[off])))
+	}
+	table_slot_offset :: proc(buf: []u8, tpos: int, slot: int) -> (off: int, present: bool) {
+		soff := int(read_i32le(buf, tpos))
+		vt := tpos - soff
+		vlen := int(read_u16le(buf, vt))
+		slot_off := 4 + slot * 2
+		if slot_off + 2 > vlen {
+			return 0, false
+		}
+		foff := int(read_u16le(buf, vt + slot_off))
+		if foff == 0 {
+			return 0, false
+		}
+		return tpos + foff, true
+	}
+
+	// 1. Empty array `[]` with inferred 0-column schema emits non-null empty `Schema.fields`, `Footer.dictionaries`,
+	//    and `Footer.recordBatches` FlatBuffers vectors (required by `pyarrow`), and round-trips cleanly.
+	jdoc, jerr := json.build(transmute([]u8)string("[]"))
+	testing.expect_value(t, jerr, nil)
+	defer tape.destroy(&jdoc)
+
+	for spec in ([?]arrow.Spec{.File, .Stream}) {
+		ipc, _, werr := arrow.write(&jdoc, spec)
+		testing.expectf(t, werr == nil, "spec=%v err=%v", spec, werr)
+		defer delete(ipc)
+
+		testing.expect_value(t, arrow.validate(ipc, spec), nil)
+		info, ierr := arrow.inspect(ipc)
+		testing.expect_value(t, ierr, nil)
+		defer arrow.inspect_destroy(&info)
+		testing.expect_value(t, info.num_rows, i64(0))
+		testing.expect_value(t, len(info.columns), 0)
+
+		adoc, berr := arrow.build(ipc, spec)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy(&adoc)
+		jout, _, joerr := json.write(&adoc)
+		defer delete(jout)
+		testing.expect_value(t, joerr, nil)
+		testing.expect_value(t, string(jout), "[]")
+
+		// Verify FlatBuffer `Schema.fields` vector is explicitly present (non-null, length 0).
+		msg_off := 8 if spec == .File else 0
+		meta_len := int(read_i32le(ipc, msg_off + 4))
+		msg_buf := ipc[msg_off + 8:][:meta_len]
+		msg_root := int(read_u32le(msg_buf, 0))
+		hdr_field, hdr_ok := table_slot_offset(msg_buf, msg_root, 2)
+		testing.expect(t, hdr_ok)
+		schema_pos := hdr_field + int(read_u32le(msg_buf, hdr_field))
+		fields_slot, fields_present := table_slot_offset(msg_buf, schema_pos, 1)
+		testing.expectf(t, fields_present, "spec=%v: Schema.fields must not be null", spec)
+		if fields_present {
+			vec_pos := fields_slot + int(read_u32le(msg_buf, fields_slot))
+			testing.expect_value(t, read_u32le(msg_buf, vec_pos), u32(0))
+		}
+
+		if spec == .File {
+			flen := int(read_i32le(ipc, len(ipc) - 10))
+			fbuf := ipc[len(ipc) - 10 - flen:][:flen]
+			froot := int(read_u32le(fbuf, 0))
+			fs_slot, fs_ok := table_slot_offset(fbuf, froot, 1)
+			testing.expect(t, fs_ok)
+			fschema_pos := fs_slot + int(read_u32le(fbuf, fs_slot))
+			ff_slot, ff_present := table_slot_offset(fbuf, fschema_pos, 1)
+			testing.expect(t, ff_present)
+			if ff_present {
+				testing.expect_value(t, read_u32le(fbuf, ff_slot + int(read_u32le(fbuf, ff_slot))), u32(0))
+			}
+			_, dicts_present := table_slot_offset(fbuf, froot, 2)
+			_, batches_present := table_slot_offset(fbuf, froot, 3)
+			testing.expect(t, dicts_present && batches_present)
+		}
+	}
+
+	// 2. Empty array `[]` with explicit schema emits valid 0-row Arrow IPC preserving column definitions.
+	fields := [2]arrow.Field{
+		{name = "id", kind = .Int, bit_width = 64, is_signed = true, nullable = false},
+		{name = "name", kind = .Utf8, nullable = true},
+	}
+	sch := arrow.Schema{fields = fields[:]}
+	for spec in ([?]arrow.Spec{.File, .Stream}) {
+		ipc, _, werr := arrow.write(&jdoc, spec, {}, {schema = &sch})
+		testing.expect_value(t, werr, nil)
+		defer delete(ipc)
+		testing.expect_value(t, arrow.validate(ipc, spec), nil)
+		info, ierr := arrow.inspect(ipc)
+		testing.expect_value(t, ierr, nil)
+		defer arrow.inspect_destroy(&info)
+		testing.expect_value(t, info.num_rows, i64(0))
+		testing.expect_value(t, len(info.columns), 2)
+		testing.expect_value(t, info.columns[0].name, "id")
+		testing.expect_value(t, info.columns[1].name, "name")
+	}
 }

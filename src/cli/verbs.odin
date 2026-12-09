@@ -99,24 +99,31 @@ report_format_error :: proc(
 	to_sp: engine.Spec = nil,
 	ro: tape.Options = {},
 	ci_rep: ^CI_Report = nil,
+	no_snippet := false,
+	ref_doc: ^tape.Document = nil,
+	ref_root := tape.ROOT,
 ) -> int {
 	switch err in ferr {
 	case tape.Error:
 		if ci_rep != nil {
-			_ = ci_record_tape_error(ci_rep, display, err, src, sp, place_src, place_off)
+			_ = ci_record_tape_error(ci_rep, display, err, src, sp, place_src, place_off, no_snippet = no_snippet)
 			return EXIT_RUNTIME
 		}
-		return print_tape_error(stderr_w, display, err, src, sp, false, place_src, place_off)
+		return print_tape_error(stderr_w, display, err, src, sp, false, place_src, place_off, no_snippet = no_snippet)
 	case engine.Write_Error:
 		if ioe, is_io := err.(io.Error); is_io {
 			osink.failed, osink.io_err = true, ioe
 			return EXIT_USAGE
 		}
 		msg: string
-		if _, is_ref := err.(engine.Write_Refused); is_ref && sp != nil && len(src) > 0 {
-			if doc, berr := engine.build(src, sp, ro, alloc); berr == nil {
-				defer tape.destroy_document(&doc)
-				msg = write_error_string_ctx(err, &doc, to_sp, alloc)
+		if _, is_ref := err.(engine.Write_Refused); is_ref {
+			if ref_doc != nil {
+				msg = write_error_string_ctx(err, ref_doc, to_sp, alloc, ref_root)
+			} else if sp != nil && len(src) > 0 {
+				if doc, berr := engine.build(src, sp, ro, alloc); berr == nil {
+					defer tape.destroy_document(&doc)
+					msg = write_error_string_ctx(err, &doc, to_sp, alloc)
+				}
 			}
 		}
 		if msg == "" {

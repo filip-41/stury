@@ -93,7 +93,59 @@ comp_scope_of :: proc "contextless" (cmd: Command, sv: Schema_Verb) -> Comp_Scop
 }
 
 @(private = "file")
-suggest_long_flag :: proc "contextless" (name: string, cmd: Command, sv: Schema_Verb) -> string {
+suggest_flag_from_list :: proc(name: string, cands: []string) -> string {
+	if len(name) == 0 || len(cands) == 0 { return "" }
+	// 1. Prefer `<name>-output` (e.g. `--raw` -> `--raw-output`, `--compact` -> `--compact-output`).
+	if len(name) >= 3 {
+		for c in cands {
+			if len(c) == len(name) + 7 && strings.equal_fold(c[:len(name)], name) && strings.equal_fold(c[len(name):], "-output") {
+				return c
+			}
+		}
+		// 2. Prefer hyphen-boundary prefix `<name>-...` (e.g. `--sort` -> `--sort-keys`, `--null` -> `--null-input`).
+		best := ""
+		for c in cands {
+			if len(c) > len(name) && c[len(name)] == '-' && strings.equal_fold(c[:len(name)], name) {
+				if best == "" || len(c) < len(best) || (len(c) == len(best) && c < best) {
+					best = c
+				}
+			}
+		}
+		if best != "" { return best }
+	}
+	// 3. Prefer hyphen-boundary suffix `...-<name>` for longer words (e.g. `--steps` -> `--max-steps`, `--depth` -> `--max-depth`).
+	if len(name) >= 4 {
+		best := ""
+		for c in cands {
+			if len(c) > len(name) && c[len(c) - len(name) - 1] == '-' && strings.equal_fold(c[len(c) - len(name):], name) {
+				if best == "" || len(c) < len(best) || (len(c) == len(best) && c < best) {
+					best = c
+				}
+			}
+		}
+		if best != "" { return best }
+	}
+	// 4. Edit-distance match (e.g. `--form` -> `--from`).
+	if cand := engine.did_you_mean(name, cands); cand != "" {
+		return cand
+	}
+	// 5. Fallback: prefix match for >=4 chars (e.g. `--decomp` -> `--decompress`).
+	if len(name) >= 4 {
+		best := ""
+		for c in cands {
+			if len(c) >= len(name) && strings.equal_fold(c[:len(name)], name) {
+				if best == "" || len(c) < len(best) || (len(c) == len(best) && c < best) {
+					best = c
+				}
+			}
+		}
+		if best != "" { return best }
+	}
+	return ""
+}
+
+@(private = "file")
+suggest_long_flag :: proc(name: string, cmd: Command, sv: Schema_Verb) -> string {
 	scope := comp_scope_of(cmd, sv)
 	scoped_buf: [len(COMP_FLAGS)]string = ---
 	scoped_n := 0
@@ -108,10 +160,35 @@ suggest_long_flag :: proc "contextless" (name: string, cmd: Command, sv: Schema_
 			scoped_n += 1
 		}
 	}
-	if cand := engine.did_you_mean(name, scoped_buf[:scoped_n]); cand != "" {
+	if cand := suggest_flag_from_list(name, scoped_buf[:scoped_n]); cand != "" {
 		return cand
 	}
-	return engine.did_you_mean(name, all_buf[:all_n])
+	return suggest_flag_from_list(name, all_buf[:all_n])
+}
+
+@(private = "file")
+usage_help_hint :: proc "contextless" (cmd: Command, sv: Schema_Verb) -> string {
+	switch cmd {
+	case .Run:         return "Use 'stury --help' for usage."
+	case .Check:       return "Use 'stury check --help' for usage."
+	case .Fmt:         return "Use 'stury fmt --help' for usage."
+	case .Edit:        return "Use 'stury edit --help' for usage."
+	case .Diff:        return "Use 'stury diff --help' for usage."
+	case .Inspect:     return "Use 'stury inspect --help' for usage."
+	case .Config:      return "Use 'stury config --help' for usage."
+	case .Serve:       return "Use 'stury serve --help' for usage."
+	case .Completions: return "Use 'stury completions --help' for usage."
+	case .Schema:
+		switch sv {
+		case .None:   return "Use 'stury schema --help' for usage."
+		case .Infer:  return "Use 'stury schema infer --help' for usage."
+		case .Sample: return "Use 'stury schema sample --help' for usage."
+		case .Odin:   return "Use 'stury schema odin --help' for usage."
+		case .Check:  return "Use 'stury schema check --help' for usage."
+		case .Diff:   return "Use 'stury schema diff --help' for usage."
+		}
+	}
+	return "Use 'stury --help' for usage."
 }
 
 @(private = "file")
@@ -144,7 +221,7 @@ suggest_format :: proc "contextless" (val: string, include_renderers: bool) -> s
 	return engine.did_you_mean(val, cands[:n])
 }
 
-@(private = "file", rodata)
+@(private, rodata)
 SUBCMD_NAMES := [?]string{"check", "validate", "fmt", "edit", "diff", "inspect", "schema", "config", "serve", "completions", "help"}
 
 @(private = "file", rodata)
@@ -346,9 +423,9 @@ parse_args :: proc(args: []string, allocator := context.allocator) -> (o: Option
 @(private = "file")
 invalid_choice_err :: proc(prefix, val, expected: string, choices: []string, a: runtime.Allocator) -> string {
 	if cand := engine.did_you_mean(val, choices); cand != "" {
-		return fmt.aprintf("%s %q (expected %s); did you mean %q?", prefix, val, expected, cand, allocator = a)
+		return fmt.aprintf("%s %q (one of %s); did you mean %q?", prefix, val, expected, cand, allocator = a)
 	}
-	return fmt.aprintf("%s %q (expected %s)", prefix, val, expected, allocator = a)
+	return fmt.aprintf("%s %q (one of %s)", prefix, val, expected, allocator = a)
 }
 
 @(private = "file")
@@ -416,7 +493,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		case strings.equal_fold(val, "zst") || strings.equal_fold(val, "zstd"): o.compress = .Zstd
 		case strings.equal_fold(val, "lz4"):                        o.compress = .Lz4
 		case:
-			return invalid_choice_err("invalid --compress", val, "none, auto, gz, zst, or lz4", COMPRESS_CHOICES[:], a)
+			return invalid_choice_err("invalid --compress", val, "none, auto, gz, zst, lz4", COMPRESS_CHOICES[:], a)
 		}
 		o.cli_set += {.Compress}
 	case "compress-level":
@@ -437,7 +514,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		case strings.equal_fold(val, "bz2") || strings.equal_fold(val, "bzip2"): o.decompress = .Bzip2
 		case strings.equal_fold(val, "xz"):                                      o.decompress = .Xz
 		case:
-			return invalid_choice_err("invalid --decompress", val, "auto, none, gz, zst, zlib, lz4, bz2, or xz", DECOMPRESS_CHOICES[:], a)
+			return invalid_choice_err("invalid --decompress", val, "auto, none, gz, zst, zlib, lz4, bz2, xz", DECOMPRESS_CHOICES[:], a)
 		}
 		o.cli_set += {.Decompress}
 	case "zstd-dict":
@@ -447,7 +524,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "encoding":
 		enc, ok := engine.parse_encoding(val)
 		if !ok {
-			return invalid_choice_err("unknown --encoding", val, "auto, utf-8, utf-16, utf-16le, utf-16be, utf-32, utf-32le, utf-32be, latin1, or windows-1252", ENCODING_CHOICES[:], a)
+			return invalid_choice_err("unknown --encoding", val, "auto, utf-8, utf-16, utf-16le, utf-16be, utf-32, utf-32le, utf-32be, latin1, windows-1252", ENCODING_CHOICES[:], a)
 		}
 		o.encoding, o.encoding_set = enc, true
 		o.cli_set += {.Encoding}
@@ -563,12 +640,12 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		if flag == "--plan-out" { o.plan_out = val } else { o.plan_file = val }
 	case "xml-arrays":
 		idx, ok := choice_idx(val, XML_ARRAYS_CHOICES[:])
-		if !ok { return fmt.aprintf("invalid --xml-arrays %s (expected auto, always, or schema)", val, allocator = a) }
+		if !ok { return invalid_choice_err("invalid --xml-arrays", val, "auto, always, schema", XML_ARRAYS_CHOICES[:], a) }
 		o.xml_arrays, o.xml_arrays_set = tape.Xml_Arrays(idx), true
 		o.cli_set += {.Xml_Arrays}
 	case "yaml-schema":
 		idx, ok := choice_idx(val, YAML_SCHEMA_CHOICES[:])
-		if !ok { return fmt.aprintf("invalid --yaml-schema %s (expected core, json, failsafe, or 1.1)", val, allocator = a) }
+		if !ok { return invalid_choice_err("invalid --yaml-schema", val, "core, json, failsafe, 1.1", YAML_SCHEMA_CHOICES[:], a) }
 		o.yaml_schema, o.yaml_schema_set = tape.Yaml_Dialect(idx), true
 		o.cli_set += {.Yaml_Schema}
 	case "redact":
@@ -620,7 +697,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		}
 	case "dups":
 		idx, ok := choice_idx(val, DUPS_CHOICES[:])
-		if !ok { return fmt.aprintf("invalid --dups %s", val, allocator = a) }
+		if !ok { return invalid_choice_err("invalid --dups", val, "default, last, first, all, refuse", DUPS_CHOICES[:], a) }
 		o.dups = tape.Duplicates(idx)
 		o.cli_set += {.Dups}
 	case "threads", "max-errors", "count", "sample":
@@ -655,7 +732,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		}
 	case "schema-draft":
 		idx, ok := choice_idx(val, SCHEMA_DRAFT_CHOICES[:])
-		if !ok { return fmt.aprintf("invalid --schema-draft %s", val, allocator = a) }
+		if !ok { return invalid_choice_err("invalid --schema-draft", val, "4, 6, 7, 2019-09, 2020-12", SCHEMA_DRAFT_CHOICES[:], a) }
 		o.schema_draft = schema.Draft(idx)
 		o.cli_set += {.Schema_Draft}
 	case "seed":
@@ -664,7 +741,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		o.seed, o.seed_set = n, true
 	case "report":
 		idx, ok := choice_idx(val, REPORT_CHOICES[:])
-		if !ok { return fmt.aprintf("invalid --report %s", val, allocator = a) }
+		if !ok { return invalid_choice_err("invalid --report", val, "lines, basic, problem, json, sarif, github, gitlab, junit", REPORT_CHOICES[:], a) }
 		o.report, o.report_set = Report_Kind(idx), true
 		o.cli_set += {.Report}
 	case "baseline":
@@ -718,13 +795,14 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		}
 	case "compat":
 		idx, ok := choice_idx(val, COMPAT_CHOICES[:])
-		if !ok { return fmt.aprintf("invalid --compat %s", val, allocator = a) }
+		if !ok { return invalid_choice_err("invalid --compat", val, "backward, forward, full", COMPAT_CHOICES[:], a) }
 		o.compat = Compat(idx + 1)
 	case:
+		hint := usage_help_hint(o.command, o.schema_verb)
 		if cand := suggest_long_flag(name, o.command, o.schema_verb); cand != "" {
-			return fmt.aprintf("Unknown option %s; did you mean --%s?", flag, cand, allocator = a)
+			return fmt.aprintf("Unknown option %s; did you mean --%s?\n%s", flag, cand, hint, allocator = a)
 		}
-		return fmt.aprintf("Unknown option %s", flag, allocator = a)
+		return fmt.aprintf("Unknown option %s\n%s", flag, hint, allocator = a)
 	}
 	return ""
 }
@@ -780,7 +858,7 @@ parse_short :: proc(o: ^Options, args: []string, idx: ^int) -> string {
 			append(&o.globs, glob_of(args[idx^]))
 			return ""
 		case:
-			return fmt.aprintf("Unknown option -%c", a[k], allocator = o.allocator)
+			return fmt.aprintf("Unknown option -%c\n%s", a[k], usage_help_hint(o.command, o.schema_verb), allocator = o.allocator)
 		}
 	}
 	return ""

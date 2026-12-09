@@ -512,7 +512,7 @@ run_xpath_css_query :: proc(
 				has_exec_err = true
 			} else if qerr != .None && qerr != .Stopped {
 				if qerr == .Exceeded {
-					fmt.wprintf(stderr_w, "stury: xpath error (%s): resource limit exceeded\n", disp)
+					fmt.wprintf(stderr_w, "stury: budget exceeded (%s): resource limit exceeded%s\n", disp, budget_flag_hint(file_o.budget, ""))
 				} else if emsg != "" {
 					fmt.wprintf(stderr_w, "stury: xpath error (%s): %s\n", disp, emsg)
 				} else {
@@ -541,7 +541,7 @@ run_xpath_css_query :: proc(
 				has_exec_err = true
 			} else if end != .Done && end != .Stopped {
 				if end == .Exceeded {
-					fmt.wprintf(stderr_w, "stury: css error (%s): resource limit exceeded\n", disp)
+					fmt.wprintf(stderr_w, "stury: budget exceeded (%s): resource limit exceeded%s\n", disp, budget_flag_hint(file_o.budget, ""))
 				} else if css_err != "" {
 					fmt.wprintf(stderr_w, "stury: css error (%s): %s\n", disp, css_err)
 				} else {

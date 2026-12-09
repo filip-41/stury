@@ -67,14 +67,14 @@ check_one_file :: proc(
 			}
 			defer delete(norm, alloc)
 			fp_buf: [64]u8
-			fp := ci_compute_fingerprint({code = "parse.empty_input", file = norm, detail_key = "empty_input", message = "No JSON text"}, &fp_buf)
+			fp := ci_compute_fingerprint({code = "parse.empty_input", file = norm, detail_key = "empty_input", message = "empty input"}, &fp_buf)
 			if baseline_filter_take(bl_filter, fp) { return EXIT_OK, false }
-			fmt.wprintf(stderr_w, "stury: parse error (%s): No JSON text\n", disp)
+			fmt.wprintf(stderr_w, "stury: parse error (%s): empty input\n", disp)
 		} else {
 			if disp == "<stdin>" && o.project_config != nil && o.project_config.loaded {
-				fmt.wprintf(stderr_w, "stury: parse error (%s): No JSON text (hint: pass '.' to check project files when stdin is not a terminal)\n", disp)
+				fmt.wprintf(stderr_w, "stury: parse error (%s): empty input (hint: pass '.' to check project files when stdin is not a terminal)\n", disp)
 			} else {
-				fmt.wprintf(stderr_w, "stury: parse error (%s): No JSON text\n", disp)
+				fmt.wprintf(stderr_w, "stury: parse error (%s): empty input\n", disp)
 			}
 		}
 		return EXIT_RUNTIME, false

@@ -421,6 +421,9 @@ collect_base_facts :: proc(doc: ^tape.Document, node: tape.Node_Index, kind: tap
 @(private, rodata)
 HEX_DIGITS := "0123456789abcdef"
 
+@(private, rodata)
+HEX_DIGITS_UPPER := "0123456789ABCDEF"
+
 // Appends a quoted escaped string (JSON or TOML basic string) to `out`.
 append_quoted_escaped :: proc(out: ^[dynamic]u8, s: string, quote: u8, escape_del := true) -> runtime.Allocator_Error {
 	if len(s) > max(int) - len(out) - 2 {

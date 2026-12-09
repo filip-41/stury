@@ -162,12 +162,12 @@ run_with_options :: proc(
 	wrote_ptr := rctx_wrote_ptr(rctx)
 	if opts.show_help {
 		if opts.command == .Run && len(opts.files) == 0 && opts.filter == nil && stdout_w.data == rawptr(os.stdout) {
-			if write_help(stdout_w, opts.command, false, opts.schema_verb) && wrote_ptr != nil {
+			if write_help(stdout_w, opts.command, false, opts.schema_verb, use_tty = stdout_is_tty) && wrote_ptr != nil {
 				wrote_ptr^ = true
 			}
 			return EXIT_OK
 		}
-		return check_stdout_write(write_help(stdout_w, opts.command, false, opts.schema_verb), stdout_w, stderr_w, wrote_ptr)
+		return check_stdout_write(write_help(stdout_w, opts.command, false, opts.schema_verb, use_tty = stdout_is_tty), stdout_w, stderr_w, wrote_ptr)
 	}
 	if opts.show_version {
 		return check_stdout_write(write_version(stdout_w), stdout_w, stderr_w, wrote_ptr)
@@ -204,16 +204,16 @@ run_with_options :: proc(
 	if is_check_cmd && opts.check_filter == nil && len(opts.files) == 0 && opts.files_from == "" {
 		if cfg.loaded && (stdin_kind == .Tty || stdin_kind == .Null) {
 			append(&opts.files, auto_walk_dir)
-		} else if !cfg.loaded && stdin_kind == .Tty && stdout_is_tty {
-			_ = write_help(stderr_w, opts.command, false, opts.schema_verb)
+		} else if !cfg.loaded && stdin_kind == .Tty {
+			_ = write_help(stderr_w, opts.command, true, opts.schema_verb)
 			return EXIT_USAGE
 		}
 	}
-	if opts.command == .Fmt && (opts.check || opts.diff_preview) && len(opts.files) == 0 && opts.files_from == "" {
-		if cfg.loaded && (stdin_kind == .Tty || stdin_kind == .Null) {
+	if opts.command == .Fmt && len(opts.files) == 0 && opts.files_from == "" {
+		if (opts.check || opts.diff_preview) && cfg.loaded && (stdin_kind == .Tty || stdin_kind == .Null) {
 			append(&opts.files, auto_walk_dir)
-		} else if !cfg.loaded && stdin_kind == .Tty && stdout_is_tty {
-			_ = write_help(stderr_w, .Fmt, false)
+		} else if stdin_kind == .Tty {
+			_ = write_help(stderr_w, .Fmt, true)
 			return EXIT_USAGE
 		}
 	}
@@ -224,14 +224,14 @@ run_with_options :: proc(
 	if opts.has_to {
 		if te, ok := engine.entry_of_spec(opts.to_spec); ok && te.binary && stdout_is_tty && !opts.in_place && !opts.check && !opts.diff_preview && opts.command != .Check {
 			label := "CBOR" if te.family == .Cbor else "MessagePack" if te.family == .Msgpack else "Arrow" if te.family == .Arrow else "Parquet" if te.family == .Parquet else "XLSX" if te.id == .Xlsx else "ODS" if te.id == .Ods else te.name
-			fmt.wprintf(stderr_w, "stury: binary %s output will not be written to a terminal; redirect stdout or pipe to another program\n", label)
+			fmt.wprintf(stderr_w, "stury: refusing to write binary %s output to a terminal; redirect stdout or pipe to a file/command\n", label)
 			return EXIT_USAGE
 		}
 	}
 	out_comp := compress_mode_to_kind(opts.compress)
 	compress_stdout := out_comp != .None && !opts.in_place && !opts.check && !opts.diff_preview && opts.command != .Check && opts.command != .Config && opts.command != .Serve && opts.command != .Completions
 	if compress_stdout && stdout_is_tty {
-		fmt.wprintf(stderr_w, "stury: compressed %s output will not be written to a terminal; redirect stdout or pipe to another program\n", engine.compression_name(out_comp))
+		fmt.wprintf(stderr_w, "stury: refusing to write compressed %s output to a terminal; redirect stdout or pipe to a file/command\n", engine.compression_name(out_comp))
 		return EXIT_USAGE
 	}
 	if compress_stdout && opts.color_mode == .Auto {
@@ -288,6 +288,9 @@ run_with_options :: proc(
 		eff.walked = wr.walked
 		eff.walked_dir = wr.walked_dir
 		eff.unlisted = &wr.unlisted
+		if eff.walked && len(eff.files) == 0 && len(eff.filter_files) == 0 && stderr_w.procedure != nil {
+			fmt.wprintln(stderr_w, "stury: note: no supported files matched (0 supported files)")
+		}
 		if ferr := validate_resolved_input_families(&eff); ferr != "" {
 			fmt.wprintf(stderr_w, "stury: %s\n", ferr)
 			delete(ferr, alloc)
@@ -448,10 +451,10 @@ run_process :: proc() -> int {
 	need_stdin_kind := !opts.show_help && !opts.show_version && !opts.show_build_config && opts.command != .Completions && opts.command != .Config && opts.command != .Serve &&
 		((opts.command == .Run && opts.filter == nil && !opts.from_file) ||
 		 (is_check_cmd && opts.check_filter == nil && len(opts.files) == 0 && opts.files_from == "") ||
-		 (opts.command == .Fmt && (opts.check || opts.diff_preview) && len(opts.files) == 0 && opts.files_from == "") ||
+		 (opts.command == .Fmt && len(opts.files) == 0 && opts.files_from == "") ||
 		 (opts.command == .Inspect && len(opts.files) == 0 && opts.files_from == ""))
-	need_stdout_tty := !opts.show_help && !opts.show_version && !opts.show_build_config && opts.command != .Completions && opts.command != .Config && opts.command != .Serve &&
-		(need_stdin_kind || opts.has_to || opts.compress != .None || (opts.color_mode == .Auto && !opts.raw))
+	need_stdout_tty := opts.show_help || (!opts.show_version && !opts.show_build_config && opts.command != .Completions && opts.command != .Config && opts.command != .Serve &&
+		(need_stdin_kind || opts.has_to || opts.compress != .None || (opts.color_mode == .Auto && !opts.raw)))
 	stdout_tty := os.is_tty(os.stdout) if need_stdout_tty else false
 	need_stderr_tty := opts.command == .Run && !opts.show_help && !opts.show_version && !opts.show_build_config && !opts.jsonpath && !opts.raw && !opts.exit_status
 	stderr_tty := os.is_tty(os.stderr) if need_stderr_tty else false
@@ -483,7 +486,7 @@ main :: proc() {
 			os.exit(write_stdout_fast(BUILD_CONFIG_LINE))
 		case "--help", "-h", "help":
 			sb := strings.builder_make(0, 8192, context.allocator)
-			_ = write_help(strings.to_writer(&sb), .Run)
+			_ = write_help(strings.to_writer(&sb), .Run, use_tty = os.is_tty(os.stdout))
 			os.exit(write_stdout_fast(strings.to_string(sb)))
 		}
 	}

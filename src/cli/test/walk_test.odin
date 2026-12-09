@@ -161,7 +161,7 @@ walk_recursive_and_byte_order :: proc(t: ^testing.T) {
 		r := invoke_str({".", empty_dir}, `{"from":"stdin"}`); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stdout, "")
-		testing.expect_value(t, r.stderr, "")
+		testing.expect(t, strings.contains(r.stderr, "no supported files matched"), r.stderr)
 	}
 	{
 		r := invoke_str({"-s", "-c", ".", empty_dir}, `{"from":"stdin"}`); defer run_out_destroy(&r)

@@ -476,7 +476,7 @@ byte_stream_drain :: proc(bs: ^Byte_Stream, disp: string, read_lim: u64, stderr_
 	for {
 		if read_lim > 0 && u64(len(byte_stream_unread(bs))) > read_lim {
 			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: error: %s: input exceeds memory limit\n", disp)
+				fmt.wprintf(stderr_w, "stury: budget exceeded (%s): input exceeds memory limit (--max-memory)\n", disp)
 			}
 			return false, true
 		}
@@ -594,7 +594,7 @@ byte_stream_decompress_if_needed :: proc(
 		}
 	}
 
-	// 2. Transcoding (UTF-16/UTF-32 BOM auto-detection, explicit `--encoding`, or `--encoding-lossy`).
+	// 2. Transcoding (UTF-16/UTF-32 BOM auto-detection, declared XML/HTML encoding, explicit `--encoding`, or `--encoding-lossy`).
 	for len(byte_stream_unread(bs)) < 4 && !bs.eof {
 		if !byte_stream_fill(bs) {
 			break
@@ -607,8 +607,46 @@ byte_stream_decompress_if_needed :: proc(
 	if len(rem0) == 0 {
 		return true, false
 	}
+	eff_spec := spec_hint
+	if eff_spec == nil && disp != "" && disp != "<stdin>" {
+		if e, _, fok := engine.format_of_path(disp); fok {
+			eff_spec = engine.spec_of_id(e.id)
+		}
+	}
+	is_raw := opts != nil && opts.raw_input
 	bom_enc, bom_len := engine.detect_bom(rem0)
-	need_transcode := enc != .Auto || lossy || (bom_len > 0 && bom_enc != .Utf_8)
+	decl_enc, has_decl := engine.Encoding.Auto, false
+	if bom_len == 0 && enc == .Auto && !lossy && !is_raw {
+		want_sniff := 0
+		if eff_spec != nil {
+			if se, sok := engine.entry_of_spec(eff_spec); sok {
+				if se.family == .Xml {
+					want_sniff = 256
+				} else if se.family == .Html {
+					want_sniff = 1024
+				}
+			}
+		} else {
+			wi := 0
+			for wi < len(rem0) && (rem0[wi] == ' ' || rem0[wi] == '\t' || rem0[wi] == '\r' || rem0[wi] == '\n') {
+				wi += 1
+			}
+			if wi < len(rem0) && rem0[wi] == '<' {
+				want_sniff = 1024
+			}
+		}
+		for want_sniff > 0 && len(byte_stream_unread(bs)) < want_sniff && !bs.eof {
+			if !byte_stream_fill(bs) {
+				break
+			}
+		}
+		if bs.err != nil {
+			return false, false
+		}
+		rem0 = byte_stream_unread(bs)
+		decl_enc, has_decl = engine.detect_declared_encoding(rem0, eff_spec)
+	}
+	need_transcode := enc != .Auto || lossy || (bom_len > 0 && bom_enc != .Utf_8) || (has_decl && decl_enc != .Utf_8)
 	if !need_transcode {
 		return true, false
 	}
@@ -620,7 +658,8 @@ byte_stream_decompress_if_needed :: proc(
 		replace_invalid  = lossy,
 		max_output_bytes = effective_transcode_limit(max_memory, opts),
 	}
-	out, detected, owned, terr := engine.maybe_transcode_to_utf8(raw, spec_hint, enc, topts, bs.alloc)
+	call_enc := engine.Encoding.Utf_8 if (is_raw && enc == .Auto && bom_len == 0) else enc
+	out, detected, owned, terr := engine.maybe_transcode_to_utf8(raw, nil if is_raw else eff_spec, call_enc, topts, bs.alloc)
 	if terr.kind != .None {
 		report_transcode_error(disp, enc, detected, terr, stderr_w)
 		return false, true

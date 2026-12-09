@@ -377,7 +377,7 @@ run_jq_each_files :: proc(
 	alloc: runtime.Allocator,
 	xml_sc_cache: ^Schema_Cache = nil,
 ) -> int {
-	show_labels := !o.no_filename && (len(paths) > 1 || o.walked)
+	show_labels := !o.no_filename
 	has_cfg_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
 	to_e, has_to_e := engine.entry_of_spec(cfg.to_spec)
 	is_yaml_out := has_to_e && to_e.family == .Yaml

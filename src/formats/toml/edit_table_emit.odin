@@ -236,6 +236,7 @@ emit_toml_table_inserts :: proc(
 			}
 			return nil
 		}
+		emitted_any := false
 		for pass in 0 ..< 2 {
 			want_obj := pass == 1
 			for ins in d.inserted_members {
@@ -250,12 +251,13 @@ emit_toml_table_inserts :: proc(
 					is_tail = false
 				}
 				line := spell_toml_member_line(cx, ins.key, ins.value, fr.out_path_pref, "") or_return
-				if is_obj_val && toml_ends_with_blank_line(cx.src, fr.span_lo, pos) && len(line) >= len(cx.eol) && string(line[:len(cx.eol)]) == cx.eol {
+				if is_obj_val && !emitted_any && ((pos == fr.span_lo && fr.span_lo == fr.span_hi) || toml_ends_with_blank_line(cx.src, fr.span_lo, pos)) && len(line) >= len(cx.eol) && string(line[:len(cx.eol)]) == cx.eol {
 					trimmed := slice.clone(line[len(cx.eol):], cx.allocator) or_return
 					delete(line, cx.allocator)
 					line = trimmed
 				}
 				append_toml_line_splice(cx, pos, line, base_c, end_insert = is_tail) or_return
+				emitted_any = true
 			}
 		}
 		return nil

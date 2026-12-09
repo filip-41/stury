@@ -303,6 +303,11 @@ do_member_run :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind:
 			q = expected_at(hs.b, p, end)
 		}
 		if q != nil {
+			when LAX {
+				if !take_node(w, at(w, p[1:])) {
+					return stopped(w, hs, q)
+				}
+			}
 			hs.b += hook.EXPECTED_STRIDE
 		} else {
 			stop: [^]u8
@@ -372,6 +377,12 @@ do_member_run :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind:
 			}
 			if grows(C, a) {
 				return #must_tail st_grow_value(r, end, d, ind, w, hs.a, hs.b, hs.c, value, on, T)
+			}
+		} else {
+			when LAX {
+				if !take_node(w, at(w, r)) {
+					return stopped(w, hs, n)
+				}
 			}
 		}
 		if n >= end || n[0] != ',' {

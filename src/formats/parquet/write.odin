@@ -276,6 +276,9 @@ write_doc_to_out :: proc(
 	}
 
 	ncols := len(inferred)
+	if ncols == 0 {
+		return {}, ops_write.Refused{root, .No_Spelling}
+	}
 	schema := make([]Schema_Element, 1 + ncols, a) or_return
 	defer delete(schema, a)
 	path_names := make([]string, ncols, a) or_return

@@ -19,6 +19,8 @@ Json_Compose_Cx :: struct {
 	allows_comments:    bool,
 	trailing_comma:     bool,
 	has_comment_strips: bool,
+	doc_layout_checked: bool,
+	doc_compact_empty:  bool,
 	opts:               Edit_Options,
 	eol:                string,
 	splices:            ^[dynamic]edit.Splice,
@@ -373,8 +375,11 @@ emit_json_replace :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit_Node) -
 			base_st := tape.Style.None
 			if cx.src[lo] == '\'' {
 				base_st = .Single
-			} else if lo + 1 < u64(len(cx.src)) && cx.src[lo] == '0' && (cx.src[lo + 1] == 'x' || cx.src[lo + 1] == 'X') {
-				base_st = .Hex
+			} else {
+				hp := lo + 1 if (cx.src[lo] == '+' || cx.src[lo] == '-') else lo
+				if hp + 1 < u64(len(cx.src)) && cx.src[hp] == '0' && (cx.src[hp + 1] == 'x' || cx.src[hp + 1] == 'X') {
+					base_st = .Hex
+				}
 			}
 			if edit.style_compatible(base_st, n.val, cx.doc.nodes[n.base].kind) {
 				style = base_st
@@ -395,7 +400,7 @@ emit_json_replace :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit_Node) -
 	return nil
 }
 
-@(private = "file")
+@(private)
 json_is_multiline_doc :: proc "contextless" (src: []u8) -> bool #no_bounds_check {
 	hi := len(src)
 	for hi > 0 && (src[hi - 1] == '\n' || src[hi - 1] == '\r') {
@@ -503,9 +508,10 @@ emit_json_comment_fact :: proc(cx: ^Json_Compose_Cx, node: tape.Node_Index, f: e
 		edit.push_splice(cx.splices, lo, hi, buf[:], node, full_rewalk = true) or_return
 	case .Comment_Inline:
 		lo, hi: u64
-		if len(existing) > 0 {
+		has_existing := len(existing) > 0
+		if has_existing {
 			last := existing[len(existing) - 1]
-			lo, hi = edit.trim_left_hws(cx.src, existing[0].lo), last.lo + u64(last.n)
+			lo, hi = existing[0].lo, last.lo + u64(last.n)
 		} else {
 			q := edit.skip_hws(cx.src, val_hi, u64(len(cx.src)))
 			ins_at := q + 1 if (q < u64(len(cx.src)) && cx.src[q] == ',') else val_hi
@@ -514,7 +520,9 @@ emit_json_comment_fact :: proc(cx: ^Json_Compose_Cx, node: tape.Node_Index, f: e
 		after := edit.skip_hws(cx.src, hi, u64(len(cx.src)))
 		has_following := !is_eol_at(cx.src, after, cx.spec)
 		for v, i in f.values {
-			append(&buf, ' ') or_return
+			if i > 0 || !has_existing {
+				append(&buf, ' ') or_return
+			}
 			if has_following || i + 1 < len(f.values) {
 				append_block_comment(&buf, v, f.padded, node) or_return
 			} else {

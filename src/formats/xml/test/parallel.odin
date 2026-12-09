@@ -227,21 +227,55 @@ parts_build_external_only_doctype :: proc(t: ^testing.T) {
 	free_all(context.temp_allocator)
 }
 
-// A document declaring `ISO-8859-1` with pure ASCII in part 0 and a non-ASCII UTF-8 byte in a later part must fail
-// with `.Encoding` in parallel build, matching the serial build.
+// A document declaring `ISO-8859-1` with raw non-UTF-8 bytes (or `US-ASCII` with non-ASCII UTF-8) in a later part
+// must fail with `.Encoding` in parallel build, while valid transcoded UTF-8 under `ISO-8859-1` succeeds and agrees
+// with the serial build.
 @(test)
 parts_reject_non_ascii_under_iso8859_1 :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	b := strings.builder_make(context.temp_allocator)
-	strings.write_string(&b, `<?xml version="1.0" encoding="ISO-8859-1"?><root>`)
-	for i in 0 ..< 200 {
-		fmt.sbprintf(&b, `<item id="%d">ascii-payload-padding-%04d</item>`, i, i)
-	}
-	strings.write_string(&b, `<tail>café</tail></root>`)
 	r := testkit.serial_runner(4)
-	ok, _ := testkit.threads_agree(t, xml.reads(.Xml), xml.as(.Xml), b.buf[:], {}, &r, "iso8859-1-non-ascii")
-	testing.expect(t, ok)
-	_, perr := xml.build(b.buf[:], .Xml, {runner = &r})
-	testing.expect_value(t, testkit.code_of(perr), "encoding")
+
+	// Raw untranscoded Latin-1 byte in a later part fails with `.Encoding`.
+	{
+		b := strings.builder_make(context.temp_allocator)
+		strings.write_string(&b, `<?xml version="1.0" encoding="ISO-8859-1"?><root>`)
+		for i in 0 ..< 200 {
+			fmt.sbprintf(&b, `<item id="%d">ascii-payload-padding-%04d</item>`, i, i)
+		}
+		strings.write_string(&b, "<tail>caf\xe9</tail></root>")
+		ok, _ := testkit.threads_agree(t, xml.reads(.Xml), xml.as(.Xml), b.buf[:], {}, &r, "iso8859-1-raw-latin1")
+		testing.expect(t, ok)
+		_, perr := xml.build(b.buf[:], .Xml, {runner = &r})
+		testing.expect_value(t, testkit.code_of(perr), "encoding")
+	}
+
+	// Non-ASCII UTF-8 under `US-ASCII` in a later part fails with `.Encoding`.
+	{
+		b := strings.builder_make(context.temp_allocator)
+		strings.write_string(&b, `<?xml version="1.0" encoding="US-ASCII"?><root>`)
+		for i in 0 ..< 200 {
+			fmt.sbprintf(&b, `<item id="%d">ascii-payload-padding-%04d</item>`, i, i)
+		}
+		strings.write_string(&b, `<tail>café</tail></root>`)
+		ok, _ := testkit.threads_agree(t, xml.reads(.Xml), xml.as(.Xml), b.buf[:], {}, &r, "us-ascii-non-ascii")
+		testing.expect(t, ok)
+		_, perr := xml.build(b.buf[:], .Xml, {runner = &r})
+		testing.expect_value(t, testkit.code_of(perr), "encoding")
+	}
+
+	// Valid transcoded UTF-8 under `ISO-8859-1` succeeds in parallel and matches serial.
+	{
+		b := strings.builder_make(context.temp_allocator)
+		strings.write_string(&b, `<?xml version="1.0" encoding="ISO-8859-1"?><root>`)
+		for i in 0 ..< 200 {
+			fmt.sbprintf(&b, `<item id="%d">ascii-payload-padding-%04d</item>`, i, i)
+		}
+		strings.write_string(&b, `<tail>café</tail></root>`)
+		ok, _ := testkit.threads_agree(t, xml.reads(.Xml), xml.as(.Xml), b.buf[:], {}, &r, "iso8859-1-utf8")
+		testing.expect(t, ok)
+		doc, perr := xml.build(b.buf[:], .Xml, {runner = &r})
+		defer xml.destroy(&doc)
+		testing.expect_value(t, perr, nil)
+	}
 	free_all(context.temp_allocator)
 }

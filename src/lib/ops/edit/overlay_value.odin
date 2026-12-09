@@ -284,9 +284,45 @@ inherited_style :: #force_no_inline proc "contextless" (ov: ^Overlay, n: ^Edit_N
 	return st if style_compatible(st, n.val, ov.base.nodes[n.base].kind) else .None
 }
 
+// Detects hex prefix (`"0x"` vs `"0X"`) and hex-digit letter case (`A-F` vs `a-f`) from `base_node` in `doc`.
+@(require_results)
+base_hex_case :: proc "contextless" (doc: ^tape.Document, base_node: tape.Node_Index) -> (prefix: string, upper: bool) {
+	if doc == nil || base_node == tape.NO_NODE || uint(base_node) >= uint(len(doc.nodes)) {
+		return "0x", false
+	}
+	lo, hi, ok := node_byte_span(doc, base_node)
+	if !ok || hi > u64(len(doc.src)) || hi <= lo {
+		return "0x", false
+	}
+	raw := doc.src[lo:hi]
+	if len(raw) > 0 && (raw[0] == '+' || raw[0] == '-') {
+		raw = raw[1:]
+	}
+	if len(raw) < 2 || raw[0] != '0' || (raw[1] != 'x' && raw[1] != 'X') {
+		return "0x", false
+	}
+	prefix = "0X" if raw[1] == 'X' else "0x"
+	for b in raw[2:] {
+		if b >= 'A' && b <= 'F' {
+			return prefix, true
+		}
+		if b >= 'a' && b <= 'f' {
+			return prefix, false
+		}
+	}
+	return prefix, raw[1] == 'X'
+}
+
 // Appends non-negative integer `val` in radix `style` (`.Hex`, `.Octal`, `.Binary`) into `out`.
 @(require_results)
-append_radix_int :: proc(out: ^[dynamic]u8, val: Edit_Value, style: tape.Style, octal_prefix := "0o") -> (wrote: bool, err: runtime.Allocator_Error) {
+append_radix_int :: proc(
+	out: ^[dynamic]u8,
+	val: Edit_Value,
+	style: tape.Style,
+	octal_prefix := "0o",
+	hex_prefix := "0x",
+	hex_upper := false,
+) -> (wrote: bool, err: runtime.Allocator_Error) {
 	u: u64
 	if val.kind == .Int && val.i >= 0 {
 		u = u64(val.i)
@@ -298,16 +334,17 @@ append_radix_int :: proc(out: ^[dynamic]u8, val: Edit_Value, style: tape.Style, 
 	shift, mask: uint
 	prefix: string
 	#partial switch style {
-	case .Hex:    shift, mask, prefix = 4, 15, "0x"
+	case .Hex:    shift, mask, prefix = 4, 15, hex_prefix
 	case .Octal:  shift, mask, prefix = 3, 7, octal_prefix
 	case .Binary: shift, mask, prefix = 1, 1, "0b"
 	case:         return false, nil
 	}
+	digits := HEX_DIGITS_UPPER if (style == .Hex && hex_upper) else HEX_DIGITS
 	buf: [66]u8 = ---
 	i := len(buf)
 	for {
 		i -= 1
-		buf[i] = HEX_DIGITS[uint(u) & mask]
+		buf[i] = digits[uint(u) & mask]
 		u >>= shift
 		if u == 0 {
 			break

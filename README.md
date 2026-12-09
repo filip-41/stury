@@ -14,7 +14,7 @@
 
 Query, losslessly edit, validate, and convert JSON, YAML, TOML, XML, CSV, Parquet, and other formats using one tool.
 
-Try it in the [browser playground](https://filip-41.github.io/stury/) (the real CLI compiled to WebAssembly, running locally in your tab). Every sample file used below lives in [docs/demo/files](docs/demo/files).
+Try it in the [browser playground](https://filip-41.github.io/stury/) (the real CLI compiled to WebAssembly, running locally in your tab). Every sample file used in the walkthroughs below lives in [docs/demo/files](docs/demo/files).
 
 ![Checking a YAML file against a schema, fixing it without losing comments, and joining it with CSV in SQL](docs/demo/intro.gif)
 
@@ -70,7 +70,7 @@ Prebuilt binaries for macOS 15+, Linux (glibc 2.35+), and Windows:
 ```sh
 brew install filip-41/tap/stury     # macOS and Linux (includes man page)
 uv tool install stury               # or: pipx install stury
-uvx stury '.version' package.json   # run once without installing
+uvx stury '.version' package.json   # run once on your own file without installing
 ```
 
 Release archives (including Windows zips and Linux `.deb`/`.rpm`/`.apk`/static `musl` tarballs) are on [GitHub Releases](https://github.com/filip-41/stury/releases). See [docs/install.md](docs/install.md) for Linux packages, Docker/OCI, Nix, CI integrations, and building from source.
@@ -88,7 +88,7 @@ Query any supported format with jq, SQL, JSONPath, XPath, or CSS, and convert be
 <details>
 <summary>Details and examples (SQL, JSONPath, XML/HTML, Parquet, joins)</summary>
 
-Supports jq, stateless `--sql` (window functions `OVER()`, `WITH RECURSIVE`, correlated subqueries, `PIVOT`/`UNPIVOT`, `DESCRIBE`/`SUMMARIZE`), RFC 9535 `--jsonpath`, W3C XPath 1.0 (`--xpath`), and `--css` (`pup` display specifiers like `json{}`, `text{}`, `attr{href}`, `html{}`). Compose query languages with `~jq(...)`, `~sql(...)`, `~jsonpath(...)`, `~css(...)`, and `~xpath(...)`. Use `--facts` to list anything dropped during conversion, `--root NAME` to wrap values into XML, and `--xinclude` for sandboxed XIncludes.
+Supports jq, stateless `--sql` (window functions `OVER()`, `WITH RECURSIVE`, correlated subqueries, `PIVOT`/`UNPIVOT`, `DESCRIBE`/`SUMMARIZE`), RFC 9535 `--jsonpath`, W3C XPath 1.0 (`--xpath`), and `--css` (`pup` display specifiers like `json{}`, `text{}`, `attr{href}`, `html{}`). Compose query languages with `~jq(...)`, `~sql(...)`, `~jsonpath(...)`, `~css(...)`, and `~xpath(...)`. Use `--root NAME` to wrap values into XML, `--xinclude` for sandboxed XIncludes, and `fmt --facts` / `diff --facts` to report dropped or changed metadata facts.
 
 ```console
 $ cat cities.csv
@@ -348,7 +348,7 @@ jq 1.8.2's answers, messages, and exit codes are the baseline ([src/lang/jq/dive
 
 `stury` ships as a single native binary. Validation does not allocate, selective queries skip unread fields, `stury edit` copies untouched byte ranges directly, and large streams scale across cores automatically.
 
-Methodology, caveats, and figures are in [docs/benchmarks.md](docs/benchmarks.md). Reported numbers are warm-cache measurements on a single Apple M5 Max machine: headline CLI comparisons run default auto-threaded `stury` against mostly single-threaded peers on large parallelizable inputs (explicit `1T` numbers are listed alongside), and the in-process library table is from 0.3.0 with external peer drivers.
+Methodology, caveats, and figures are in [docs/benchmarks.md](docs/benchmarks.md) (baseline measured on **0.3.0** prior to 0.4.x SQL/columnar additions). Reported numbers are warm-cache measurements on a single Apple M5 Max machine: headline CLI comparisons run default auto-threaded `stury` against mostly single-threaded peers on large parallelizable inputs (explicit `1T` numbers are listed alongside), and the in-process library table is from 0.3.0 with external peer drivers.
 
 ---
 
@@ -441,7 +441,9 @@ Core and format packages build for freestanding `wasm32` with SIMD128 (`make tes
 | Page | Covers |
 | --- | --- |
 | [docs/install.md](docs/install.md) | Package managers, containers, CI integrations, and building from source |
-| [docs/cli.md](docs/cli.md) | CLI options, subcommands, formats, facts, and differences from jq |
+| [docs/cli.md](docs/cli.md) | CLI options, subcommands (`stury help [subcommand]`), formats, facts, and differences from jq |
+| [docs/stury.1](docs/stury.1) | Unix manual page (`man ./docs/stury.1`) |
+| [docs/schema-conformance.md](docs/schema-conformance.md) | JSON-Schema-Test-Suite pass matrix (drafts 4 to 2020-12) |
 | [docs/guide.md](docs/guide.md) | Odin library packages and APIs |
 | [docs/capi.md](docs/capi.md) | `libstury` C99/C11/C\+\+11 ABI and Python `ctypes` |
 | [docs/architecture.md](docs/architecture.md) | Layered design and package layout |

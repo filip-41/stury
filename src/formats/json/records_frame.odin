@@ -294,7 +294,7 @@ frame_pass :: proc(r: ^Records, w: ^Walk($S, hook.No_Hooks, $LAX, hook.NO_HOOKS_
 		left := w.steps[0]
 	}
 	lo := u64(intrinsics.ptr_sub(kernel.skip_ws(base[r.pos:], base[n:]), base))
-	res := record_walk(r, w, lo, base[n:], tape.read_depth(r.opts) - depth, &none, &regs, allocator, &ctx, false, hook.no_hook)
+	res := record_walk(r, w, lo, base[n:], tape.read_depth(r.opts) - depth, &none, &regs, allocator, &ctx, false, hook.no_hook, r.opts.budget.nodes)
 	if u8(res) != 0 || window_more(r) && u64(res) >> 16 == n {
 		when LAX {
 			w.steps[0] = left

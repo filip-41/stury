@@ -154,7 +154,7 @@ xlsx_parse_worksheet :: proc(
 					for a in xml_attrs(&xr) {
 						if a.name == "r" {
 							rs := xml_attr_value(a, &scratch) or_return
-							parsed_col, rok := parse_col_ref(rs)
+							parsed_col, _, rok := parse_cell_ref(rs)
 							if !rok {
 								return false, fault_at(0, .Bad_Cell)
 							}

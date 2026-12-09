@@ -155,6 +155,11 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 	s.begun = false
 	p.more, p.open = false, nil
 	root_close, err, _ = hook.walk_error(hook.Walk_Result(r), &RULES)
+	if w.declared_encoding {
+		if f, is_f := err.(tape.Fault); is_f && f.kind == .Bad_Char && Detail(f.detail) == .Invalid_Utf8 {
+			err = tape.Fault{at = f.at, rules = f.rules, kind = .Bad_Char, detail = u8(Detail.Encoding)}
+		}
+	}
 	return root_close, err, w.tolerated
 }
 

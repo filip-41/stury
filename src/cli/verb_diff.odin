@@ -29,9 +29,10 @@ diff_doc_destroy :: proc(d: ^Diff_Doc) {
 
 @(private)
 build_diff_document :: proc(o: ^Options, src: []u8, display: string, sp: engine.Spec, fr: engine.Framing, ro: tape.Options, stderr_w: io.Writer, alloc: runtime.Allocator) -> (res: Diff_Doc, ok: bool) {
+	no_snip := len(o.redact_paths) > 0
 	e, _ := engine.entry_of_spec(sp)
 	if !e.tabular && (fr == .Lines || fr == .Seq) {
-		it, iok := rec_loop_open(src, sp, fr, ro, false, display, stderr_w, alloc)
+		it, iok := rec_loop_open(src, sp, fr, ro, false, display, stderr_w, alloc, no_snippet = no_snip)
 		if !iok { return {}, false }
 		defer rec_loop_close(&it)
 		if engine.token_tape_start(&res.tt, false, int(o.budget.depth), alloc) != nil { return {}, false }
@@ -39,9 +40,9 @@ build_diff_document :: proc(o: ^Options, src: []u8, display: string, sp: engine.
 		defer if !keep { engine.token_tape_drop(&res.tt) }
 		if engine.token_tape_take(&res.tt, .Array, "") != nil { return {}, false }
 		for rec, rinfo, err in rec_loop_next(&it) {
-			if err != nil { _ = print_tape_error(stderr_w, display, err, src, sp); return {}, false }
+			if err != nil { _ = print_tape_error(stderr_w, display, err, src, sp, no_snippet = no_snip); return {}, false }
 			rdoc, berr := engine.build(rec, sp, ro, alloc)
-			if berr != nil { _ = print_tape_error(stderr_w, display, berr, rec, sp, false, src, rinfo.lo); return {}, false }
+			if berr != nil { _ = print_tape_error(stderr_w, display, berr, rec, sp, false, src, rinfo.lo, no_snippet = no_snip); return {}, false }
 			werr := engine.tokens_of(&rdoc, tape.ROOT, &res.tt, engine.token_tape_take, alloc)
 			tape.destroy_document(&rdoc)
 			if werr != nil { return {}, false }
@@ -58,7 +59,7 @@ build_diff_document :: proc(o: ^Options, src: []u8, display: string, sp: engine.
 	}
 	// Multi-doc YAML, multi-item CBOR, or concatenated JSON fallback for diff.
 	if promote_single_framing(e, fr) == .Concatenated || (fr == .Single && e.family == .Json) {
-		it, iok := rec_loop_open(src, sp, .Concatenated, ro, false, display, io.Writer{}, alloc)
+		it, iok := rec_loop_open(src, sp, .Concatenated, ro, false, display, io.Writer{}, alloc, no_snippet = no_snip)
 		if iok {
 			defer rec_loop_close(&it)
 			if engine.token_tape_start(&res.tt, false, int(o.budget.depth), alloc) == nil {
@@ -86,7 +87,7 @@ build_diff_document :: proc(o: ^Options, src: []u8, display: string, sp: engine.
 			}
 		}
 	}
-	_ = print_tape_error(stderr_w, display, berr, src, sp)
+	_ = print_tape_error(stderr_w, display, berr, src, sp, no_snippet = no_snip)
 	return {}, false
 }
 
@@ -222,7 +223,7 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		patch, perr := engine.diff_to_patch(&da.doc, &db.doc, dopts, alloc)
 		if perr != nil { return EXIT_RUNTIME }
 		defer if !fast_exit { engine.destroy_diff_patch(&patch) }
-		if patch.too_deep { fmt.wprintln(stderr_w, "stury: error: value nests past --max-depth"); return EXIT_RUNTIME }
+		if patch.too_deep { fmt.wprintln(stderr_w, "stury: budget exceeded: value nests past --max-depth"); return EXIT_RUNTIME }
 		pcode := print_rfc6902_patch(&osink, &patch, stderr_w, alloc)
 		if pcode != EXIT_OK { return pcode }
 		if !out_stream_flush(&osink) { return report_stdout_error(stderr_w, osink.io_err) }
@@ -274,7 +275,7 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	res, derr := engine.diff_documents(&da.doc, &db.doc, dopts, alloc)
 	if derr != nil { return EXIT_RUNTIME }
 	defer if !fast_exit { engine.destroy_diff_result(&res) }
-	if res.too_deep { fmt.wprintln(stderr_w, "stury: error: value nests past --max-depth"); return EXIT_RUNTIME }
+	if res.too_deep { fmt.wprintln(stderr_w, "stury: budget exceeded: value nests past --max-depth"); return EXIT_RUNTIME }
 	if len(res.unused_keys) > 0 {
 		idx := res.unused_keys[0]
 		fmt.wprintf(stderr_w, "stury: --key %s matched no array element\n", o.diff_keys_raw[idx] if (idx >= 0 && idx < len(o.diff_keys_raw)) else "?")

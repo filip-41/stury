@@ -1443,3 +1443,181 @@ toml_edit_dotted_implicit_reorder_lossless :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(res.bytes), "[sec]\na.k = 2\na.y = 1\n[sec.a.b]\nx = 1\n")
 	}
 }
+
+@(test)
+toml_edit_table_add_delete_no_extra_newline :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// 1. Adding `[extra]\na = 1` then deleting `.extra` restores the exact original text (no extra trailing newline).
+	{
+		orig := "[app]\nname = \"demo\"\n"
+		doc, err := toml.build(transmute([]u8)orig, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov)
+		av, _ := edit.new_node(&ov, edit.val_int(1))
+		entries := [1]edit.Object_Entry{{key = "a", value = av}}
+		rh, _ := edit.ensure_root(&ov)
+		_, _ = edit.insert_member(&ov, rh, -1, "extra", edit.val_object(entries[:]))
+
+		added, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		testing.expectf(t, cerr == nil, "add [extra] failed: %v", cerr)
+		defer edit.destroy_commit_result(&added)
+		testing.expect_value(t, string(added.bytes), "[app]\nname = \"demo\"\n\n[extra]\na = 1\n")
+
+		doc2, err2 := toml.build(added.bytes, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, err2, nil)
+		defer tape.destroy_document(&doc2)
+
+		ov2: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov2, &doc2, alloc), nil)
+		defer toml.edit_destroy(&ov2)
+		testing.expect_value(t, edit.del_path(&ov2, {tape.Name("extra")}), nil)
+
+		deleted, cerr2 := toml.commit(&ov2, .Toml_1_0, {}, alloc)
+		testing.expectf(t, cerr2 == nil, "delete .extra failed: %v", cerr2)
+		defer edit.destroy_commit_result(&deleted)
+		testing.expect_value(t, string(deleted.bytes), orig)
+	}
+
+	// 2. Preserves pre-existing extra trailing newline on untouched sections, and keeps separator on middle delete.
+	{
+		src := transmute([]u8)string("[app]\nname = \"demo\"\n\n\n[extra]\na = 1\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov)
+		testing.expect_value(t, edit.del_path(&ov, {tape.Name("extra")}), nil)
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "[app]\nname = \"demo\"\n\n")
+	}
+	{
+		src := transmute([]u8)string("[a]\nx = 1\n\n[b]\ny = 2\n\n[c]\nz = 3\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov)
+		testing.expect_value(t, edit.del_path(&ov, {tape.Name("b")}), nil)
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "[a]\nx = 1\n\n[c]\nz = 3\n")
+	}
+
+	// 3. Nested `[extra]` + `[extra.sub]` deletion coalesces cleanly without overlapping splices, and CRLF works too.
+	{
+		src := transmute([]u8)string("[app]\r\nname = \"demo\"\r\n\r\n[extra]\r\na = 1\r\n\r\n[extra.sub]\r\nb = 2\r\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov)
+		testing.expect_value(t, edit.del_path(&ov, {tape.Name("extra")}), nil)
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		testing.expectf(t, cerr == nil, "nested CRLF section delete failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "[app]\r\nname = \"demo\"\r\n")
+	}
+
+	// 4. Deleting trailing `[[aot]]` element trims its preceding blank separator line.
+	{
+		src := transmute([]u8)string("[[items]]\nid = 1\n\n[[items]]\nid = 2\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov)
+		testing.expect_value(t, edit.del_path(&ov, {tape.Name("items"), tape.Index(1)}), nil)
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "[[items]]\nid = 1\n")
+	}
+
+	// 5. Deleting the last section and inserting a new section at that slot never produces overlapping splices,
+	//    and inserting two tables into an empty TOML document keeps a blank line between them.
+	{
+		src := transmute([]u8)string("[a]\nx = 1\n\n[b]\ny = 2\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		testing.expect_value(t, edit.del_member(&ov, rh, "b"), nil)
+		ch, _ := edit.insert_member(&ov, rh, 1, "c", edit.val_object())
+		_, _ = edit.set_member(&ov, ch, "z", edit.val_int(3))
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		testing.expectf(t, cerr == nil, "delete-last+insert failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "[a]\nx = 1\n\n[c]\nz = 3\n")
+	}
+	{
+		src := transmute([]u8)string("")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov)
+		ah, _ := edit.set_path(&ov, {tape.Name("a")}, edit.val_object())
+		_, _ = edit.set_member(&ov, ah, "x", edit.val_int(1))
+		bh, _ := edit.set_path(&ov, {tape.Name("b")}, edit.val_object())
+		_, _ = edit.set_member(&ov, bh, "y", edit.val_int(2))
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		testing.expectf(t, cerr == nil, "empty doc multi-table insert failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "[a]\nx = 1\n\n[b]\ny = 2\n")
+	}
+}
+
+@(test)
+toml_edit_preserves_inline_comment_spacing_and_hex_case :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	src := transmute([]u8)string("a = 1   # keep gap\nb = 2\t\t# tab gap\nh = 0xFF\nl = 0xab\n")
+	doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+	testing.expect_value(t, err, nil)
+	defer tape.destroy_document(&doc)
+
+	ov: toml.Overlay
+	testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+	defer toml.edit_destroy(&ov)
+	ha, _ := edit.set_path(&ov, {tape.Name("a")}, edit.val_int(9))
+	testing.expect_value(t, edit.set_fact(&ov, ha, .Comment_Inline, {"keep gap"}), nil)
+	hb, _ := edit.set_path(&ov, {tape.Name("b")}, edit.val_int(20))
+	testing.expect_value(t, edit.set_fact(&ov, hb, .Comment_Inline, {"updated"}), nil)
+	_, _ = edit.set_path(&ov, {tape.Name("h")}, edit.val_int(254))
+	_, _ = edit.set_path(&ov, {tape.Name("l")}, edit.val_int(255))
+
+	res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+	testing.expectf(t, cerr == nil, "toml inline spacing/hex failed: %v", cerr)
+	defer edit.destroy_commit_result(&res)
+	testing.expect_value(t, string(res.bytes), "a = 9   # keep gap\nb = 20\t\t# updated\nh = 0xFE\nl = 0xff\n")
+}

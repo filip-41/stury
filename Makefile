@@ -103,6 +103,10 @@ fuzz-smoke:
 	@python3 tools/run_fuzz.py --seconds $(FUZZ_SECONDS)
 
 STURY_VERSION ?= 0.4.2
+ifeq ($(origin STURY_GIT_HASH), undefined)
+STURY_GIT_HASH := $(shell git rev-parse --short HEAD 2>/dev/null)
+endif
+GIT_HASH_DEFINE := $(if $(strip $(STURY_GIT_HASH)),-define:STURY_GIT_HASH='"$(strip $(STURY_GIT_HASH))"',)
 OPT ?= -o:speed
 TARGET_FLAGS ?=
 
@@ -119,21 +123,21 @@ endif
 
 build-cli:
 	@mkdir -p build
-	@$(ODIN_BIN) build src/cli -collection:stury=src -out:build/stury $(OPT) $(TARGET_FLAGS) -define:STURY_VERSION=$(STURY_VERSION) -strict-style -warnings-as-errors $(CLI_LINKER_FLAGS)
+	@$(ODIN_BIN) build src/cli -collection:stury=src -out:build/stury $(OPT) $(TARGET_FLAGS) -define:STURY_VERSION=$(STURY_VERSION) $(GIT_HASH_DEFINE) -strict-style -warnings-as-errors $(CLI_LINKER_FLAGS)
 ifeq ($(UNAME_S),Darwin)
 	@strip -x build/stury
 endif
 
 build-cli-minimal:
 	@mkdir -p build
-	@$(ODIN_BIN) build src/cli -collection:stury=src -out:build/stury-minimal -o:minimal $(TARGET_FLAGS) -define:STURY_VERSION=$(STURY_VERSION) -strict-style -warnings-as-errors $(CLI_LINKER_FLAGS)
+	@$(ODIN_BIN) build src/cli -collection:stury=src -out:build/stury-minimal -o:minimal $(TARGET_FLAGS) -define:STURY_VERSION=$(STURY_VERSION) $(GIT_HASH_DEFINE) -strict-style -warnings-as-errors $(CLI_LINKER_FLAGS)
 
 WASM_LD_DIR := $(firstword $(foreach d,/opt/homebrew/opt/lld@22/bin /opt/homebrew/opt/llvm@22/bin /usr/local/opt/lld@22/bin /usr/local/opt/llvm@22/bin /usr/lib/llvm-22/bin,$(if $(wildcard $(d)/wasm-ld),$(d),)))
 WASM_ENV := $(if $(WASM_LD_DIR),PATH="$(WASM_LD_DIR):$$PATH",)
 
 build-cli-wasi:
 	@mkdir -p build
-	@$(WASM_ENV) $(ODIN_BIN) build src/cli -collection:stury=src -out:build/stury.wasm -o:size -target:wasi_wasm32 -target-features:tail-call,simd128 -define:STURY_VERSION=$(STURY_VERSION) -strict-style -warnings-as-errors -extra-linker-flags:"--strip-all"
+	@$(WASM_ENV) $(ODIN_BIN) build src/cli -collection:stury=src -out:build/stury.wasm -o:size -target:wasi_wasm32 -target-features:tail-call,simd128 -define:STURY_VERSION=$(STURY_VERSION) $(GIT_HASH_DEFINE) -strict-style -warnings-as-errors -extra-linker-flags:"--strip-all"
 
 playground: build-cli-wasi
 	@$(MAKE) playground-page
@@ -175,6 +179,8 @@ assert len(parts) == 3 and all(p.isdigit() for p in parts), f"bad STURY_VERSION:
 maj, minor, pat = parts; \
 errs = []; \
 check = lambda p, pat_re, desc: (errs.append(f"missing file: {p}") if not pathlib.Path(p).is_file() else (errs.append(f"{p}: expected {desc}") if not re.search(pat_re, pathlib.Path(p).read_text(encoding="utf-8"), re.M) else None)); \
+check_absent = lambda p, pat_re, desc: (errs.append(f"missing file: {p}") if not pathlib.Path(p).is_file() else (errs.append(f"{p}: unexpected {desc}") if re.search(pat_re, pathlib.Path(p).read_text(encoding="utf-8"), re.M) else None)); \
+check_all = lambda p, pat_re, desc: (errs.append(f"missing file: {p}") if not pathlib.Path(p).is_file() else (lambda ms: errs.append(f"{p}: expected {desc}") if not ms else (errs.append(f"{p}: {desc} has stale version(s) {sorted(set(m for m in ms if m != ver))}") if any(m != ver for m in ms) else None))(re.findall(pat_re, pathlib.Path(p).read_text(encoding="utf-8"), re.M))); \
 check("src/cli/args.odin", rf"#config\(STURY_VERSION,\s*\"{re.escape(ver)}\"\)", f"STURY_VERSION default {ver}"); \
 check("src/capi/capi.odin", rf"#config\(STURY_VERSION,\s*\"{re.escape(ver)}\"\)", f"STURY_VERSION default {ver}"); \
 check("src/capi/stury.h", rf"#define\s+STURY_VERSION_MAJOR\s+{maj}\b", f"STURY_VERSION_MAJOR {maj}"); \
@@ -190,8 +196,16 @@ check("tools/capi_smoke/c_consumer_test.c", rf"strcmp\(STURY_VERSION_STRING,\s*\
 check("tools/capi_smoke/test_pystury.py", rf"stury_version\(\)\s*==\s*b\"{re.escape(ver)}\"", f"stury_version() == b\"{ver}\""); \
 check("docs/capi.md", rf"`STURY_VERSION_STRING`\s*\(`\"{re.escape(ver)}\"`\)", f"STURY_VERSION_STRING {ver}"); \
 check("docs/capi.md", rf"stury_version\(void\).*\"{re.escape(ver)}\"", f"stury_version() {ver}"); \
+check("pyproject.toml", rf"^version\s*=\s*\"{re.escape(ver)}\"", f"version = {ver}"); \
 [check(f"{d}/pyproject.toml", rf"^version\s*=\s*\"{re.escape(ver)}\"", f"version = {ver}") for d in ("test", "bench", "tools")]; \
 [check(f"{d}/uv.lock", rf"^version\s*=\s*\"{re.escape(ver)}\"", f"locked version = {ver}") for d in ("test", "bench", "tools")]; \
+check("flake.nix", r"builtins\.readFile\s+\./Makefile", "reads ./Makefile for STURY_VERSION"); \
+check("flake.nix", r"STURY_VERSION", "parses STURY_VERSION from Makefile"); \
+check_absent("flake.nix", r"^\s*version\s*=\s*\"[0-9]+\.[0-9]+\.[0-9]+\"", "hardcoded version literal"); \
+check_all("Dockerfile", r"^ARG\s+VERSION=([0-9]+\.[0-9]+\.[0-9]+)(?![0-9.])", f"ARG VERSION={ver}"); \
+check_all("Dockerfile", r"--build-arg\s+VERSION=([0-9]+\.[0-9]+\.[0-9]+)(?![0-9.])", f"--build-arg VERSION={ver}"); \
+check("action.yml", rf"e\.g\.\s*\"{re.escape(ver)}\",\s*\"v{re.escape(ver)}\"", f"version example \"{ver}\", \"v{ver}\""); \
+check_all("docs/install.md", r"(?:v|ver=|stury[-_])([0-9]+\.[0-9]+\.[0-9]+)(?![0-9.])", f"install version refs {ver}"); \
 check("docs/stury.1", rf"^\.TH\s+STURY\s+1\s+.*\"stury[\s-]{re.escape(ver)}\"", f"manpage version stury {ver}"); \
 check("CHANGELOG.md", rf"^##\s+{re.escape(ver)}\b", f"## {ver} section"); \
 sys.exit("release-check FAILED:\n  " + "\n  ".join(errs)) if errs else print(f"release-check: all version references match {ver}")' "$(STURY_VERSION)"

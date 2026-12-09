@@ -21,7 +21,7 @@ help_subcommand_descriptions_and_typos :: proc(t: ^testing.T) {
 	r := invoke({"--help"}); defer run_out_destroy(&r)
 	testing.expect_value(t, r.code, 0)
 	testing.expect(t, strings.contains(r.stdout, "Subcommands:"), r.stdout)
-	testing.expect(t, strings.contains(r.stdout, "Options:"), r.stdout)
+	testing.expect(t, strings.contains(r.stdout, "Input:") && strings.contains(r.stdout, "Output:") && strings.contains(r.stdout, "Query:") && strings.contains(r.stdout, "Budgets:") && strings.contains(r.stdout, "Checks/CI:"), r.stdout)
 	testing.expect(t, strings.contains(r.stdout, "--non-finite"), r.stdout)
 	testing.expect(t, strings.contains(r.stdout, "Tolerate NaN and Infinity"), r.stdout)
 	testing.expect(t, strings.contains(r.stdout, "Evaluate filter as stateless SQL"), r.stdout)

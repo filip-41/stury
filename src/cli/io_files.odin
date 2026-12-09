@@ -156,7 +156,7 @@ plan_pin_apply :: proc(ps: ^Plan_Pin_State, dec: ^engine.Decision, stderr_w: io.
 	if ps.has_expected {
 		diff_sb := strings.builder_make(alloc)
 		defer strings.builder_destroy(&diff_sb)
-		if !engine.compare_plan_pin(ps.expected, engine.plan_pin_of(dec), &diff_sb) {
+		if !engine.compare_plan_pin(ps.expected, engine.plan_pin_of(dec), &diff_sb, ignore_parallel = true) {
 			if stderr_w.procedure != nil {
 				fmt.wprintf(stderr_w, "stury: plan mismatch: %s\n", strings.to_string(diff_sb))
 			}

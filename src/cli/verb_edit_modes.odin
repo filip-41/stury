@@ -119,9 +119,10 @@ edit_tabular_file :: proc(
 	alloc: runtime.Allocator,
 	ci_rep: ^CI_Report = nil,
 ) -> (edited: []u8, halted: bool, code: int) {
+	no_snip := len(o.redact_paths) > 0
 	doc, berr := engine.build(src, sp, ro, alloc)
 	if berr != nil {
-		_ = report_tape_error(ci_rep, stderr_w, disp, berr, src, sp)
+		_ = report_tape_error(ci_rep, stderr_w, disp, berr, src, sp, no_snippet = no_snip)
 		return nil, false, EXIT_RUNTIME
 	}
 	ev: Edit_Eval_Ctx
@@ -307,34 +308,35 @@ edit_slurp_records :: proc(
 	if ast != .Ok { return nil, false, EXIT_RUNTIME }
 	defer query.release(h, arr)
 
+	no_snip := len(o.redact_paths) > 0
 	e, _ := engine.entry_of_spec(sp)
 	eff_fr := promote_single_framing(e, fr)
 	if eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated {
-		it, ok := rec_loop_open(src, sp, eff_fr, ro, false, disp, io.Writer{} if ci_rep != nil else stderr_w, alloc)
+		it, ok := rec_loop_open(src, sp, eff_fr, ro, false, disp, io.Writer{} if ci_rep != nil else stderr_w, alloc, no_snippet = no_snip)
 		if !ok {
-			if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.open_err, src, sp) }
+			if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.open_err, src, sp, no_snippet = no_snip) }
 			return nil, false, EXIT_RUNTIME
 		}
 		defer rec_loop_close(&it)
 		for rec, rinfo, err in rec_loop_next(&it) {
-			if err != nil { _ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp); return nil, false, EXIT_RUNTIME }
+			if err != nil { _ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp, no_snippet = no_snip); return nil, false, EXIT_RUNTIME }
 			rec_copy := slice.clone(rec, alloc)
 			dv, berr, bok := build_doc_val(h, rec_copy, sp, ro, alloc, owns_src = true)
 			if berr != nil || !bok {
 				delete(rec_copy, alloc)
-				if berr != nil { _ = report_tape_error(ci_rep, stderr_w, disp, berr, rec, sp, false, src, rinfo.lo) }
+				if berr != nil { _ = report_tape_error(ci_rep, stderr_w, disp, berr, rec, sp, false, src, rinfo.lo, no_snippet = no_snip) }
 				return nil, false, EXIT_RUNTIME
 			}
 			_ = query.append_owned(h, &arr, dv)
 		}
 		if it.tail_err != nil {
-			if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.tail_err, src, sp) }
+			if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.tail_err, src, sp, no_snippet = no_snip) }
 			return nil, false, EXIT_RUNTIME
 		}
 	} else {
 		dv, berr, bok := build_doc_val(h, src, sp, ro, alloc)
 		if berr != nil || !bok {
-			if berr != nil { _ = report_tape_error(ci_rep, stderr_w, disp, berr, src, sp) }
+			if berr != nil { _ = report_tape_error(ci_rep, stderr_w, disp, berr, src, sp, no_snippet = no_snip) }
 			return nil, false, EXIT_RUNTIME
 		}
 		_ = query.append_owned(h, &arr, dv)

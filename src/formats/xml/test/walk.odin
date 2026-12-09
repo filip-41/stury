@@ -4,6 +4,7 @@ package xml_tests
 import "core:fmt"
 import "core:strings"
 import "core:testing"
+import "stury:lib/base/encoding"
 import "stury:lib/core/tape"
 import "stury:testkit"
 import "stury:formats/xml"
@@ -168,7 +169,7 @@ ill_formed_texts_are_refused_at_their_byte :: proc(t: ^testing.T) {
 			{"<a><?xml x?></a>", "reserved_target@5"},
 			{"<a><?1 x?></a>", "instruction@5"},
 			{"<?xml version='2.0'?><a/>", "declaration@5"},
-			{"<?xml version='1.0' encoding='latin1'?><a/>", "encoding@19"},
+			{"<?xml version='1.0' encoding='shift_jis'?><a/>", "encoding@19"},
 			{"<a/><?xml version='1.0'?>", "reserved_target@6"},
 			{"<a x='1'y='2'/>", "space@8"},
 			{"<1/>", "name@1"},
@@ -338,10 +339,14 @@ a_name_of_the_fifth_edition_is_accepted :: proc(t: ^testing.T) {
 ascii_compatible_encoding_declarations :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// Pure-ASCII inputs declaring `ISO-8859-1` or `US-ASCII` are byte-identical to UTF-8 and accepted.
+	// Pure-ASCII inputs and valid UTF-8 (e.g. post-transcode) declaring supported encodings are accepted.
 	for text in ([]string {
 			`<?xml version="1.0" encoding="ISO-8859-1"?><a k="1">hi</a>`,
 			`<?xml version='1.0' encoding='iso-8859-1'?><a/>`,
+			`<?xml version="1.0" encoding="ISO-8859-1"?><a>café</a>`,
+			`<?xml version="1.0" encoding="latin1"?><a>café</a>`,
+			`<?xml version="1.0" encoding="windows-1252"?><a>€10</a>`,
+			`<?xml version="1.0" encoding="UTF-16"?><a>café</a>`,
 			`<?xml version="1.0" encoding="US-ASCII"?><a/>`,
 			`<?xml version="1.0" encoding="us-ascii"?><a>&#xe9;</a>`,
 		}) {
@@ -354,10 +359,10 @@ ascii_compatible_encoding_declarations :: proc(t: ^testing.T) {
 		}
 	}
 
-	// Non-ASCII bytes (raw Latin-1, UTF-8 multibyte, or UTF-8 BOM) under `ISO-8859-1` / `US-ASCII` fail cleanly.
+	// Raw untranscoded bytes, conflicting UTF-8 BOM, or non-ASCII under `US-ASCII` still fail cleanly with `.Encoding`.
 	for text in ([]string {
 			"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a>\xe9</a>",
-			"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a>é</a>",
+			"<?xml version=\"1.0\" encoding=\"windows-1252\"?><a>\x80</a>",
 			"\xef\xbb\xbf<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a/>",
 			"<?xml version=\"1.0\" encoding=\"US-ASCII\"?><a>é</a>",
 		}) {
@@ -365,7 +370,33 @@ ascii_compatible_encoding_declarations :: proc(t: ^testing.T) {
 		testing.expectf(t, strings.has_prefix(got, "encoding@"), "%q -> %q, want encoding@...", text, got)
 	}
 
-	// Streaming pieces also reject non-ASCII bytes appearing in a later chunk under `ISO-8859-1`.
+	// End-to-end detect + transcode -> XML build for raw ISO-8859-1 and windows-1252 inputs,
+	// while ASCII XML declaring UTF-16/UTF-32 is never mis-detected for single-byte transcoding.
+	{
+		raw := "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><r>caf\xe9</r>"
+		enc, ok := xml.declared_encoding(transmute([]u8)raw)
+		testing.expect(t, ok && enc == .Latin1)
+		u8_src, _, owned, terr := encoding.transcode_to_utf8(transmute([]u8)raw, enc)
+		defer if owned { delete(u8_src) }
+		testing.expect_value(t, terr.kind, encoding.Error_Kind.None)
+		doc, berr := xml.build(u8_src)
+		defer xml.destroy(&doc)
+		testing.expect_value(t, berr, nil)
+		s, _ := testkit.text_at(&doc, "r")
+		testing.expect_value(t, s, "café")
+
+		for ascii_mb in ([?]string{
+			`<?xml version="1.0" encoding="UTF-16"?><r>hi</r>`,
+			`<?xml version="1.0" encoding="UTF-32LE"?><r>hi</r>`,
+			`<?xml version="1.0" encoding="UTF-8"?><r>hi</r>`,
+		}) {
+			_, mb_ok := xml.declared_encoding(transmute([]u8)ascii_mb)
+			testing.expectf(t, !mb_ok, "expected declared_encoding(%q) == false", ascii_mb)
+		}
+	}
+
+	// Streaming pieces reject raw untranscoded bytes in a later chunk under `ISO-8859-1` with `.Encoding`,
+	// while accepting valid UTF-8 even when split across chunks.
 	{
 		chunk1 := `<?xml version="1.0" encoding="ISO-8859-1"?><a>`
 		chunk2 := "ok\xe9</a>"
@@ -379,6 +410,16 @@ ascii_compatible_encoding_declarations :: proc(t: ^testing.T) {
 		p.from = p.keep
 		err2 := xml.validate(transmute([]u8)full[p.from:], .Xml, {pieces = &p})
 		testing.expect_value(t, testkit.code_of(err2), "encoding")
+	}
+	{
+		full := `<?xml version="1.0" encoding="ISO-8859-1"?><a>café</a>`
+		split := len(`<?xml version="1.0" encoding="ISO-8859-1"?><a>caf`) + 1 // mid-UTF-8 rune
+		p := tape.Pieces{}
+		defer tape.destroy(&p)
+		testing.expect_value(t, xml.validate(transmute([]u8)full[:split], .Xml, {pieces = &p}), nil)
+		p.last = true
+		p.from = p.keep
+		testing.expect_value(t, xml.validate(transmute([]u8)full[p.from:], .Xml, {pieces = &p}), nil)
 	}
 }
 

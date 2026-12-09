@@ -56,7 +56,9 @@ load_run :: #force_no_inline proc(
 	build_fb :: proc(src: []u8, opts: Options, a: runtime.Allocator) -> (tape.Document, tape.Error) { return build(src, S, opts, a) }
 	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^H, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		on :: #force_inline proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) { return model.loader_hook(h, s, t, number_value) }
-		return walk_text(src, S, LAX, opts, h, regs, a, ctx, on)
+		o := opts
+		o.budget.nodes = 0
+		return walk_text(src, S, LAX, o, h, regs, a, ctx, on)
 	}
 	return model.load_stream_one(mv, src, &FORMATS[S], out, sink, opts, walk_opts, allocator, H, walk, build_fb)
 }
@@ -111,7 +113,9 @@ partial_feed_run :: #force_no_inline proc(
 	build_fb :: proc(src: []u8, opts: Options, a: runtime.Allocator) -> (tape.Document, tape.Error) { return build(src, S, opts, a) }
 	walk :: proc(src: []u8, opts: Options, h: ^H, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		on :: #force_inline proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) { return model.loader_hook(h, s, t, number_value) }
-		return piece_read(src, S, opts, h, regs, a, ctx, on)
+		o := opts
+		o.budget.nodes = 0
+		return piece_read(src, S, o, h, regs, a, ctx, on)
 	}
 	return model.partial_feed_one(st, src, from, last, &FORMATS[S], walk_opts, H, walk, build_fb)
 }

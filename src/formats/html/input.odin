@@ -1,5 +1,8 @@
 package html
 
+import "base:intrinsics"
+import "stury:lib/base/encoding"
+import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
@@ -35,6 +38,20 @@ sniffed :: proc "contextless" (src: []u8) -> (enc: Encoding, at, from: u64, foun
 	return
 }
 
+// Returns `.Windows_1252` when HTML5 prescan of the first 1024 bytes of `src` declares a windows-1252 / Latin-1
+// encoding (for pre-parse transcoding). Returns `(.Auto, false)` otherwise.
+@(require_results)
+declared_encoding :: proc "contextless" (src: []u8) -> (enc: encoding.Encoding, ok: bool) {
+	if len(src) == 0 {
+		return .Auto, false
+	}
+	henc, _, found := prescan(src[:min(len(src), PRESCAN_BYTES)])
+	if found && henc == .Windows_1252 {
+		return .Windows_1252, true
+	}
+	return .Auto, false
+}
+
 // A `meta` start tag the tree reads while tentative changes the encoding.
 @(private)
 meta_changes_encoding :: proc(t: ^Html_Tree, attrs: []Attribute) {
@@ -45,17 +62,39 @@ meta_changes_encoding :: proc(t: ^Html_Tree, attrs: []Attribute) {
 	t.tentative = false
 	t.encoding = meta_named(enc)
 	t.enc_at = at
-	if !encoding_ok_seen(t.encoding, t.seen_high, t.seen_esc) || !reads_as_utf8(t.src[t.src_from:], t.encoding) {
+	start := max(t.src_from, t.seen_to)
+	if t.encoding == .Windows_1252 {
+		bad := t.seen_bad_utf8
+		if !bad {
+			tmp_tail := t.utf8_tail
+			tmp_n := t.utf8_tail_n
+			tmp_hi, tmp_esc := t.seen_high, t.seen_esc
+			if start < u64(len(t.src)) {
+				scan_encoding_bytes(t.src[start:], &tmp_hi, &tmp_esc, &bad, &tmp_tail, &tmp_n)
+			}
+			if !t.in_pieces && tmp_n > 0 {
+				bad = true
+			}
+		}
+		if bad {
+			t.misread = true
+			t.at = at
+		}
+		return
+	}
+	if !encoding_ok_seen(t.encoding, t.seen_high, t.seen_esc, t.seen_bad_utf8) || (start < u64(len(t.src)) && !reads_as_utf8(t.src[start:], t.encoding)) {
 		t.misread = true
 		t.at = at
 	}
 }
 
 @(private)
-encoding_ok_seen :: proc "contextless" (enc: Encoding, seen_high, seen_esc: bool) -> bool {
+encoding_ok_seen :: proc "contextless" (enc: Encoding, seen_high, seen_esc, seen_bad_utf8: bool) -> bool {
 	#partial switch enc {
 	case .Utf_8:
 		return true
+	case .Windows_1252:
+		return !seen_bad_utf8
 	case .Replacement, .Utf_16be, .Utf_16le:
 		return false
 	case .Iso_2022_Jp:
@@ -65,15 +104,75 @@ encoding_ok_seen :: proc "contextless" (enc: Encoding, seen_high, seen_esc: bool
 }
 
 @(private)
-scan_encoding_bytes :: proc "contextless" (b: []u8, seen_high, seen_esc: ^bool) {
-	if seen_high^ && seen_esc^ {
+scan_encoding_bytes :: proc "contextless" (b: []u8, seen_high, seen_esc, seen_bad_utf8: ^bool, tail: ^[3]u8, tail_n: ^u8) #no_bounds_check {
+	if !(seen_high^ && seen_esc^) {
+		for c in b {
+			if c >= 0x80 {
+				seen_high^ = true
+			} else if c == 0x0E || c == 0x0F || c == 0x1B {
+				seen_esc^ = true
+			}
+		}
+	}
+	if seen_bad_utf8^ || len(b) == 0 {
 		return
 	}
-	for c in b {
-		if c >= 0x80 {
-			seen_high^ = true
-		} else if c == 0x0E || c == 0x0F || c == 0x1B {
-			seen_esc^ = true
+	i := 0
+	if tail_n^ > 0 {
+		buf: [6]u8
+		n := int(tail_n^)
+		for k in 0 ..< n {
+			buf[k] = tail[k]
+		}
+		take := min(len(b), 4 - n)
+		for k in 0 ..< take {
+			buf[n + k] = b[k]
+		}
+		tot := n + take
+		bp := raw_data(buf[:])
+		q, step := kernel.utf8_step(bp, bp[tot:])
+		switch step {
+		case .Ok:
+			used := intrinsics.ptr_sub(q, bp)
+			tail_n^ = 0
+			i = used - n
+		case .Truncated:
+			for k in 0 ..< tot {
+				tail[k] = buf[k]
+			}
+			tail_n^ = u8(tot)
+			return
+		case .Ill:
+			seen_bad_utf8^ = true
+			tail_n^ = 0
+			return
+		}
+	}
+	rem := b[i:]
+	if len(rem) == 0 || kernel.utf8_valid(rem) {
+		return
+	}
+	p := raw_data(rem)
+	end := p[len(rem):]
+	for p < end {
+		if p[0] < 0x80 {
+			p = p[kernel.ascii_prefix(p[:intrinsics.ptr_sub(end, p)]):]
+			continue
+		}
+		q, step := kernel.utf8_step(p, end)
+		switch step {
+		case .Ok:
+			p = q
+		case .Truncated:
+			left := intrinsics.ptr_sub(end, p)
+			for k in 0 ..< left {
+				tail[k] = p[k]
+			}
+			tail_n^ = u8(left)
+			return
+		case .Ill:
+			seen_bad_utf8^ = true
+			return
 		}
 	}
 }
@@ -116,6 +215,8 @@ reads_as_utf8 :: proc "contextless" (src: []u8, enc: Encoding) -> bool {
 	#partial switch enc {
 	case .Utf_8:
 		return true
+	case .Windows_1252:
+		return kernel.utf8_valid(src)
 	case .Replacement, .Utf_16be, .Utf_16le:
 		return false
 	case .Iso_2022_Jp:

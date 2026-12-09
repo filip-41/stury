@@ -11,6 +11,11 @@ import "core:os"
 import "core:strings"
 
 @(private)
+stdout_terminal_width :: proc() -> int {
+	return 0
+}
+
+@(private)
 map_readonly_file :: proc(_: ^os.File, _: int) -> (data: []u8, handle: rawptr, ok: bool) {
 	return nil, nil, false
 }

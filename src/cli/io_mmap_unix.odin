@@ -7,6 +7,38 @@ import "core:os"
 import "core:strings"
 import "core:sys/posix"
 
+when ODIN_OS == .Darwin {
+	foreign import _cli_libc "system:System"
+} else {
+	foreign import _cli_libc "system:c"
+}
+
+@(private = "file")
+foreign _cli_libc {
+	@(link_name = "ioctl")
+	_cli_ioctl :: proc "c" (fd: c.int, request: c.ulong, #c_vararg args: ..any) -> c.int ---
+}
+
+@(private = "file")
+_Winsize :: struct {
+	ws_row:    u16,
+	ws_col:    u16,
+	ws_xpixel: u16,
+	ws_ypixel: u16,
+}
+
+@(private = "file")
+_TIOCGWINSZ :: c.ulong(0x40087468) when (ODIN_OS == .Darwin || ODIN_OS == .FreeBSD || ODIN_OS == .OpenBSD || ODIN_OS == .NetBSD) else c.ulong(0x5413)
+
+@(private)
+stdout_terminal_width :: proc() -> int {
+	ws: _Winsize
+	if _cli_ioctl(c.int(posix.STDOUT_FILENO), _TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 {
+		return int(ws.ws_col)
+	}
+	return 0
+}
+
 @(private)
 map_readonly_file :: proc(f: ^os.File, size: int) -> (data: []u8, handle: rawptr, ok: bool) {
 	if size <= 0 {

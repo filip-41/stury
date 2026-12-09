@@ -118,13 +118,13 @@ ci_tape_finding_parts :: proc(
 ci_record_empty_json :: proc(r: ^CI_Report, file: string) -> bool {
 	return ci_report_push(r, {
 		code       = "parse.empty_input",
-		rule_name  = "No JSON text",
+		rule_name  = "Empty input",
 		level      = .Error,
 		file       = file,
 		line       = 1,
 		col        = 1,
 		detail_key = "empty_input",
-		message    = "No JSON text",
+		message    = "empty input",
 		exit_code  = EXIT_RUNTIME,
 	})
 }
@@ -205,24 +205,7 @@ report_tape_error :: proc(
 	if ci_rep != nil {
 		return ci_record_tape_error(ci_rep, file, err, src, sp, place_src, place_off, lidx, no_snippet = no_snippet)
 	}
-	if no_snippet && stderr_w.procedure != nil {
-		e, _ := engine.entry_of_spec(sp)
-		psrc := place_src if len(place_src) > 0 else src
-		err_buf: [512]u8
-		note_buf: [1024]u8
-		id_buf: [96]u8
-		at, has_place, _, _, final_msg, _ := ci_tape_finding_parts(err, src, sp, place_src, &err_buf, &note_buf, &id_buf)
-		prefix := "stury: ignoring parse error" if ignoring else "stury: parse error"
-		if has_place && at != tape.NO_BYTE && !e.binary && len(psrc) > 0 {
-			off := min(place_off + at, u64(len(psrc)))
-			pl := tape.offset_place(psrc, lidx, off)
-			fmt.wprintf(stderr_w, "%s: %s:%d:%d: %s\n", prefix, file, pl.line, pl.col, final_msg)
-		} else {
-			fmt.wprintf(stderr_w, "%s (%s): %s\n", prefix, file, final_msg)
-		}
-		return true
-	}
-	_ = print_tape_error(stderr_w, file, err, src, sp, ignoring = ignoring, place_src = place_src, place_off = place_off)
+	_ = print_tape_error(stderr_w, file, err, src, sp, ignoring = ignoring, place_src = place_src, place_off = place_off, no_snippet = no_snippet)
 	return true
 }
 
@@ -254,6 +237,8 @@ read_input_view_ci :: proc(
 		msg := strings.trim_space(captured)
 		if strings.has_prefix(msg, "stury: error: ") {
 			msg = msg[len("stury: error: "):]
+		} else if strings.has_prefix(msg, "stury: budget exceeded ") {
+			msg = msg[len("stury: budget exceeded "):]
 		}
 		if msg == "" { msg = "input read or decompression error" }
 		if bl_filter != nil {

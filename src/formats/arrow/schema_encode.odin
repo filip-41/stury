@@ -8,7 +8,7 @@ import "base:runtime"
 encode_field :: proc(b: ^Fb_Builder, f: ^Field, allocator: runtime.Allocator) -> Fb_Offset {
 	name_off := fbb_create_string(b, f.name)
 
-	// Encode children first.
+	// Encode children first (always emit a non-null vector per Arrow FlatBuffers / pyarrow expectations).
 	children_off: Fb_Offset
 	if len(f.children) > 0 {
 		child_offs, aerr := alloc_slice(Fb_Offset, len(f.children), allocator)
@@ -21,6 +21,8 @@ encode_field :: proc(b: ^Fb_Builder, f: ^Field, allocator: runtime.Allocator) ->
 			child_offs[i] = encode_field(b, &c, allocator)
 		}
 		children_off = fbb_create_offset_vector(b, child_offs)
+	} else {
+		children_off = fbb_create_offset_vector(b, nil)
 	}
 
 	// Encode concrete type table.
@@ -97,6 +99,8 @@ encode_schema :: proc(b: ^Fb_Builder, s: ^Schema, allocator: runtime.Allocator) 
 			offs[i] = encode_field(b, &f, allocator)
 		}
 		fields_off = fbb_create_offset_vector(b, offs)
+	} else {
+		fields_off = fbb_create_offset_vector(b, nil)
 	}
 	fbb_start_table(b, 4)
 	fbb_slot_i16(b, 0, 1 if s.big_endian else 0, 0)
@@ -185,11 +189,17 @@ encode_footer :: proc(b: ^Fb_Builder, s: ^Schema, blocks: []Block_Desc, allocato
 	fbb_put_u32(b, u32(len(blocks)))
 	blocks_off := fbb_offset(b)
 
+	// Empty `dictionaries` vector of 24-byte `Block` structs (always present per Arrow C++ / pyarrow).
+	fbb_prep(b, 8, 0)
+	fbb_put_u32(b, 0)
+	dicts_off := fbb_offset(b)
+
 	schema_off := encode_schema(b, s, allocator)
 
 	fbb_start_table(b, 5)
 	fbb_slot_i16(b, 0, METADATA_VERSION_V5, 0)
 	fbb_slot_offset(b, 1, schema_off)
+	fbb_slot_offset(b, 2, dicts_off)
 	fbb_slot_offset(b, 3, blocks_off)
 	footer_off := fbb_end_table(b)
 	fbb_finish(b, footer_off)

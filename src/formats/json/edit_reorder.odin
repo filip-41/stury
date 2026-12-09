@@ -6,8 +6,66 @@ import "stury:lib/ops/edit"
 
 // Layout detection, container reorder, and reflow emission for JSON, JSONC, and JSON5 editing.
 
+@(private = "file")
+json_doc_compact_empty :: proc(cx: ^Json_Compose_Cx) -> bool {
+	if cx.doc_layout_checked {
+		return cx.doc_compact_empty
+	}
+	cx.doc_layout_checked = true
+	if json_is_multiline_doc(cx.src) {
+		cx.doc_compact_empty = false
+		return false
+	}
+	doc := cx.doc
+	limit := tape.Node_Index(len(doc.nodes))
+	for i := tape.Node_Index(0); i < limit; i += 1 {
+		nd := doc.nodes[i]
+		if (nd.kind != .Object && nd.kind != .Array) || nd.n <= 1 {
+			continue
+		}
+		end := i + tape.Node_Index(nd.n)
+		if end > limit {
+			continue
+		}
+		if nd.kind == .Object {
+			kn := i + 1
+			vn := kn + 1
+			if vn >= end {
+				continue
+			}
+			_, khi, kok := edit.node_byte_span(doc, kn)
+			vlo, vhi, vok := edit.node_byte_span(doc, vn)
+			if kok && vok && khi < vlo && bytes.index(cx.src[khi:vlo], transmute([]u8)string(": ")) >= 0 {
+				cx.doc_compact_empty = false
+				return false
+			}
+			kn2 := tape.node_after(doc, vn)
+			if kn2 < end {
+				k2lo, _, k2ok := edit.node_byte_span(doc, kn2)
+				if vok && k2ok && vhi < k2lo && bytes.index(cx.src[vhi:k2lo], transmute([]u8)string(", ")) >= 0 {
+					cx.doc_compact_empty = false
+					return false
+				}
+			}
+		} else {
+			el0 := i + 1
+			el1 := tape.node_after(doc, el0)
+			if el1 < end {
+				_, e0hi, ok0 := edit.node_byte_span(doc, el0)
+				e1lo, _, ok1 := edit.node_byte_span(doc, el1)
+				if ok0 && ok1 && e0hi < e1lo && bytes.index(cx.src[e0hi:e1lo], transmute([]u8)string(", ")) >= 0 {
+					cx.doc_compact_empty = false
+					return false
+				}
+			}
+		}
+	}
+	cx.doc_compact_empty = true
+	return true
+}
+
 @(private)
-detect_json_layout :: proc(cx: ^Json_Compose_Cx, c_lo, c_hi: u64, items: []Json_Item, is_obj: bool) -> (l: Json_Layout, err: Edit_Error) {
+detect_json_layout :: proc(cx: ^Json_Compose_Cx, c_lo, c_hi: u64, items: []Json_Item, is_obj: bool, is_root := false) -> (l: Json_Layout, err: Edit_Error) {
 	l = Json_Layout {
 		key_quote    = '"',
 		colon        = ": ",
@@ -28,6 +86,12 @@ detect_json_layout :: proc(cx: ^Json_Compose_Cx, c_lo, c_hi: u64, items: []Json_
 			l.item_indent = string(ib[:])
 		} else {
 			l.unit = ""
+			inner := cx.src[c_lo + 1 : c_hi - 1]
+			has_inner_ws := bytes.index_byte(inner, ' ') >= 0 || bytes.index_byte(inner, '\t') >= 0
+			if !has_inner_ws && (is_root && !json_is_multiline_doc(cx.src) || json_doc_compact_empty(cx)) {
+				l.colon = ":"
+				l.sep = ","
+			}
 		}
 		return l, nil
 	}

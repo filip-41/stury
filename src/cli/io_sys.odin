@@ -333,14 +333,62 @@ read_opts_of :: proc(o: ^Options, sp: engine.Spec, runner: ^tape.Runner) -> tape
 	return ro
 }
 
-print_located_error :: proc(stderr_w: io.Writer, prefix, file: string, src: []u8, off: u64, msg: string, binary := false, line_offset: i64 = 0, col_offset: i64 = 0) {
+@(private)
+exceeded_message :: proc "contextless" (kind: tape.Budget_Kind) -> string {
+	switch kind {
+	case .Depth:     return "Exceeds the depth limit (--max-depth)"
+	case .Nodes:     return "Exceeds the node limit (--max-nodes)"
+	case .Memory:    return "Exceeds the memory limit (--max-memory)"
+	case .Steps:     return "Exceeds the step limit (--max-steps)"
+	case .Expansion: return "Exceeds the expansion limit (--expansion-limit)"
+	case .None:      return "Exceeds limit"
+	}
+	return "Exceeds limit"
+}
+
+@(private)
+budget_flag_hint :: proc(b: tape.Budget, msg: string) -> string {
+	if strings.contains(msg, "--max-") || strings.contains(msg, "--expansion-limit") {
+		return ""
+	}
+	if strings.contains(msg, "memory") || strings.contains(msg, "Memory") {
+		return " (--max-memory)"
+	}
+	if strings.contains(msg, "depth") || strings.contains(msg, "deep") {
+		return " (--max-depth)"
+	}
+	if strings.contains(msg, "node") {
+		return " (--max-nodes)"
+	}
+	if strings.contains(msg, "expansion") {
+		return " (--expansion-limit)"
+	}
+	if strings.contains(msg, "step") || b.steps > 0 {
+		return " (--max-steps)"
+	}
+	if b.memory > 0 {
+		return " (--max-memory)"
+	}
+	if b.depth > 0 {
+		return " (--max-depth)"
+	}
+	if b.nodes > 0 {
+		return " (--max-nodes)"
+	}
+	if b.expansion > 0 {
+		return " (--expansion-limit)"
+	}
+	return ""
+}
+
+print_located_error :: proc(stderr_w: io.Writer, prefix, file: string, src: []u8, off: u64, msg: string, binary := false, line_offset: i64 = 0, col_offset: i64 = 0, no_snippet := false) {
 	if stderr_w.procedure == nil {
 		return
 	}
 	pl := tape.offset_place(src, nil, min(off, u64(len(src))))
 	line := i64(pl.line) + line_offset
 	col := i64(pl.col) + (col_offset if pl.line == 1 else 0)
-	if !binary && len(src) > 0 {
+	if !binary && !no_snippet && len(src) > 0 {
 		snip_buf: [1024]u8
 		if snip, has_snip := tape.error_snippet(snip_buf[:], src, min(off, u64(len(src)))); has_snip {
 			fmt.wprintf(stderr_w, "%s: %s:%d:%d: %s\n%s", prefix, file, line, col, msg, snip)
@@ -358,7 +406,7 @@ tape_error_parts :: proc(src: []u8, err: tape.Error, sp: engine.Spec, err_buf: ^
 		msg = fault_sentence(err_buf[:], f, src, e.format)
 	} else if ex, is_ex := err.(tape.Exceeded); is_ex {
 		at, has_place = ex.at, ex.at != tape.NO_BYTE
-		msg = tape.error_message(err_buf[:], tape.Exceeded{at = tape.NO_BYTE, kind = ex.kind}, nil, nil)
+		msg = exceeded_message(ex.kind)
 	} else if bo, is_bo := err.(tape.Bad_Option); is_bo {
 		msg = fmt.bprintf(err_buf[:], "invalid option: %s", bo.option)
 		return
@@ -431,7 +479,7 @@ tape_error_hint :: proc "contextless" (err: tape.Error, src: []u8, sp: engine.Sp
 			return "hint: pass --lazy-quotes to allow bare quotes inside unquoted fields"
 		}
 	} else if e.family == .Xml {
-		if r.code == "unread_entity" {
+		if r.code == "unread_entity" || r.code == "undeclared_entity" {
 			return "hint: pass --unread-entities to keep references to unread entities as text"
 		}
 	}
@@ -449,30 +497,32 @@ print_tape_error :: proc(
 	place_off: u64 = 0,
 	line_offset: i64 = 0,
 	col_offset: i64 = 0,
+	no_snippet := false,
 ) -> int {
 	if stderr_w.procedure == nil {
 		return EXIT_RUNTIME
 	}
 	err_buf: [512]u8
 	e, _ := engine.entry_of_spec(sp)
-	prefix := "stury: ignoring parse error" if ignoring else "stury: parse error"
+	ex, is_ex := err.(tape.Exceeded)
+	prefix := "stury: budget exceeded" if is_ex else ("stury: ignoring parse error" if ignoring else "stury: parse error")
 	psrc := place_src if len(place_src) > 0 else src
 	msg_src := src if len(src) > 0 else psrc
 	hint := tape_error_hint(err, msg_src, sp) if !ignoring else ""
 	at, sent := tape.NO_BYTE, ""
 	if f, is_f := err.(tape.Fault); is_f && f.at != tape.NO_BYTE {
 		at, sent = f.at, fault_sentence(err_buf[:], f, msg_src, e.format)
-	} else if ex, is_ex := err.(tape.Exceeded); is_ex && ex.at != tape.NO_BYTE {
-		at, sent = ex.at, tape.error_message(err_buf[:], tape.Exceeded{at = tape.NO_BYTE, kind = ex.kind}, nil, nil)
+	} else if is_ex {
+		at, sent = ex.at, exceeded_message(ex.kind)
 	}
 	if at != tape.NO_BYTE && !e.binary && len(psrc) > 0 {
-		print_located_error(stderr_w, prefix, file, psrc, place_off + at, sent, line_offset = line_offset, col_offset = col_offset)
+		print_located_error(stderr_w, prefix, file, psrc, place_off + at, sent, line_offset = line_offset, col_offset = col_offset, no_snippet = no_snippet)
 		if hint != "" {
 			fmt.wprintf(stderr_w, "stury: %s\n", hint)
 		}
 		return EXIT_RUNTIME
 	}
-	msg := tape.error_message(err_buf[:], err, msg_src, e.format)
+	msg := sent if is_ex else tape.error_message(err_buf[:], err, msg_src, e.format)
 	fmt.wprintf(stderr_w, "%s (%s): %s\n", prefix, file, msg if msg != "" else "parse error")
 	if hint != "" {
 		fmt.wprintf(stderr_w, "stury: %s\n", hint)

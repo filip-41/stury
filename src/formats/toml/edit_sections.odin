@@ -1,6 +1,7 @@
 package toml
 
 import "base:runtime"
+import "core:slice"
 import "core:unicode/utf8"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
@@ -299,6 +300,62 @@ toml_ends_with_blank_line :: proc "contextless" (src: []u8, lo, pos: u64) -> boo
 }
 
 @(private)
+toml_preceding_blank_line :: proc "contextless" (src: []u8, lo, floor: u64) -> (new_lo: u64, ok: bool) #no_bounds_check {
+	if lo <= floor || src[lo - 1] != '\n' {
+		return lo, false
+	}
+	ls := edit.line_start(src, lo - 1)
+	if ls <= floor {
+		return lo, false
+	}
+	for q := ls; q < lo; q += 1 {
+		if src[q] != ' ' && src[q] != '\t' && src[q] != '\r' && src[q] != '\n' {
+			return lo, false
+		}
+	}
+	return ls, true
+}
+
+// Coalesces contiguous deleted section spans and, when the last merged span reaches EOF
+// and `trim_tail_blank` is true, consumes a single preceding blank separator line.
+@(private)
+push_deleted_section_splices :: proc(
+	cx: ^Section_Cx,
+	spans: [][2]u64,
+	floor: u64,
+	base_node: tape.Node_Index,
+	trim_tail_blank: bool,
+) -> edit.Error {
+	if len(spans) == 0 {
+		return nil
+	}
+	if len(spans) > 1 {
+		slice.sort_by(spans, proc(a, b: [2]u64) -> bool { return a[0] < b[0] })
+	}
+	merged := make([dynamic][2]u64, 0, len(spans), cx.allocator) or_return
+	defer delete(merged)
+	for sp in spans {
+		if len(merged) > 0 && sp[0] <= merged[len(merged) - 1][1] {
+			merged[len(merged) - 1][1] = max(merged[len(merged) - 1][1], sp[1])
+		} else {
+			append(&merged, sp) or_return
+		}
+	}
+	if trim_tail_blank {
+		last := &merged[len(merged) - 1]
+		if last[1] == u64(len(cx.src)) {
+			if trimmed_lo, ok := toml_preceding_blank_line(cx.src, last[0], floor); ok {
+				last[0] = trimmed_lo
+			}
+		}
+	}
+	for sp in merged {
+		edit.push_splice(cx.splices, sp[0], sp[1], base_node = base_node, full_rewalk = true) or_return
+	}
+	return nil
+}
+
+@(private)
 append_toml_line_splice :: proc(cx: ^Section_Cx, pos: u64, txt: []u8, base_node: tape.Node_Index, end_insert := false) -> edit.Error {
 	out_txt := txt
 	if pos > 0 && pos <= u64(len(cx.src)) && cx.src[pos - 1] != '\n' {
@@ -465,11 +522,14 @@ emit_toml_aot_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_Fra
 		}
 	}
 
+	del_aots := make([dynamic][2]u64, 0, len(d.deleted_indices), cx.allocator) or_return
+	defer delete(del_aots)
 	for it in aot_items {
 		if it.deleted {
-			edit.push_splice(cx.splices, it.lo, it.hi, base_node = n.base, full_rewalk = true) or_return
+			append(&del_aots, [2]u64{it.lo, it.hi}) or_return
 		}
 	}
+	push_deleted_section_splices(cx, del_aots[:], fr.span_lo, n.base, len(d.inserted_elems) == 0) or_return
 	for ins, i in d.inserted_elems {
 		pos := fr.span_hi
 		is_tail := true

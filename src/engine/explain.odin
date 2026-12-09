@@ -462,8 +462,27 @@ parse_plan_pin_json :: proc(src: string, allocator := context.allocator) -> (pin
 	return res, true
 }
 
+@(private = "file")
+pin_thread_equiv :: proc "contextless" (expected, actual: Plan_Pin) -> (route_equiv, hint_equiv: bool) {
+	if expected.route == actual.route {
+		return true, expected.hint == actual.hint
+	}
+	// `records_parallel` <-> `records_serial` differs only by worker threads.
+	if (expected.route == "records_parallel" && actual.route == "records_serial") ||
+	   (expected.route == "records_serial" && actual.route == "records_parallel") {
+		return true, expected.hint == actual.hint
+	}
+	// `spine_parallel` (`spine_split`) <-> `scan` or `whole` (`none`) with identical demand differs only by worker threads.
+	if expected.demand_kind == actual.demand_kind &&
+	   ((expected.route == "spine_parallel" && expected.hint == "spine_split" && (actual.route == "scan" || actual.route == "whole") && actual.hint == "none") ||
+	    ((expected.route == "scan" || expected.route == "whole") && expected.hint == "none" && actual.route == "spine_parallel" && actual.hint == "spine_split")) {
+		return true, true
+	}
+	return false, expected.hint == actual.hint
+}
+
 @(require_results)
-compare_plan_pin :: proc(expected, actual: Plan_Pin, diff_out: ^strings.Builder = nil) -> bool {
+compare_plan_pin :: proc(expected, actual: Plan_Pin, diff_out: ^strings.Builder = nil, ignore_parallel := false) -> bool {
 	matched := true
 	check_str :: proc(b: ^strings.Builder, matched: ^bool, field, exp, got: string) {
 		if exp == got {
@@ -476,6 +495,19 @@ compare_plan_pin :: proc(expected, actual: Plan_Pin, diff_out: ^strings.Builder 
 			fmt.sbprintf(b, "expected %s %s, got %s", field, exp, got)
 		}
 		matched^ = false
+	}
+	if ignore_parallel {
+		route_ok, hint_ok := pin_thread_equiv(expected, actual)
+		if !route_ok {
+			check_str(diff_out, &matched, "route", expected.route, actual.route)
+		}
+		check_str(diff_out, &matched, "framing", expected.framing, actual.framing)
+		if !hint_ok {
+			check_str(diff_out, &matched, "hint", expected.hint, actual.hint)
+		}
+		check_str(diff_out, &matched, "demand_kind", expected.demand_kind, actual.demand_kind)
+		check_str(diff_out, &matched, "format", expected.format, actual.format)
+		return matched
 	}
 	check_str(diff_out, &matched, "route", expected.route, actual.route)
 	check_str(diff_out, &matched, "framing", expected.framing, actual.framing)

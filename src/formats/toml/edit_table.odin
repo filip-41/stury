@@ -404,41 +404,58 @@ emit_toml_table_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_F
 	}
 
 	all_deleted := len(members) > 0
+	del_secs := make([dynamic][2]u64, 0, len(d.deleted_keys), cx.allocator) or_return
+	defer delete(del_secs)
 	for m in members {
 		if !m.deleted {
 			all_deleted = false
 			continue
 		}
 		for r in m.ranges {
-			edit.push_splice(cx.splices, r.lo, r.hi, base_node = base_c, full_rewalk = true) or_return
+			if r.is_section {
+				append(&del_secs, [2]u64{r.lo, r.hi}) or_return
+			} else {
+				edit.push_splice(cx.splices, r.lo, r.hi, base_node = base_c, full_rewalk = true) or_return
+			}
 		}
 	}
 	if len(d.inserted_members) == 0 {
+		need_impl_hdr := false
 		if all_deleted && len(fr.path_pref) > 0 {
 			_, found_sec := toml_table_insert_pos_ex(cx, fr.path_pref, fr.span_lo, fr.span_hi, allow_array = allow_arr_owner)
-			if !found_sec {
-				impl_pos := toml_implicit_insert_pos(cx, fr.path_pref, fr.span_lo, fr.span_hi)
-				hb := make([dynamic]u8, 0, len(fr.out_path_pref) + 4, cx.allocator) or_return
-				append_toml_header(&hb, fr.out_path_pref, false, cx.eol) or_return
-				need_nl := impl_pos > 0 && impl_pos <= u64(len(cx.src)) && cx.src[impl_pos - 1] != '\n'
-				if need_nl {
-					for m in members {
-						if !m.deleted { continue }
-						for r in m.ranges {
-							if r.hi == impl_pos && (r.lo == 0 || cx.src[r.lo - 1] == '\n') {
-								need_nl = false
-							}
+			need_impl_hdr = !found_sec
+		}
+		push_deleted_section_splices(cx, del_secs[:], fr.span_lo, base_c, !need_impl_hdr) or_return
+		if need_impl_hdr {
+			impl_pos := toml_implicit_insert_pos(cx, fr.path_pref, fr.span_lo, fr.span_hi)
+			hb := make([dynamic]u8, 0, len(fr.out_path_pref) + 4, cx.allocator) or_return
+			append_toml_header(&hb, fr.out_path_pref, false, cx.eol) or_return
+			need_nl := impl_pos > 0 && impl_pos <= u64(len(cx.src)) && cx.src[impl_pos - 1] != '\n'
+			if need_nl {
+				for m in members {
+					if !m.deleted { continue }
+					for r in m.ranges {
+						if r.hi == impl_pos && (r.lo == 0 || cx.src[r.lo - 1] == '\n') {
+							need_nl = false
 						}
 					}
 				}
-				if need_nl {
-					append_toml_line_splice(cx, impl_pos, hb[:], base_c, end_insert = true) or_return
-				} else {
-					edit.push_splice(cx.splices, impl_pos, impl_pos, hb[:], base_c, full_rewalk = true, end_insert = true) or_return
-				}
+			}
+			if need_nl {
+				append_toml_line_splice(cx, impl_pos, hb[:], base_c, end_insert = true) or_return
+			} else {
+				edit.push_splice(cx.splices, impl_pos, impl_pos, hb[:], base_c, full_rewalk = true, end_insert = true) or_return
 			}
 		}
 		return nil
 	}
+	trim_tail := true
+	for ins in d.inserted_members {
+		if ins.at >= 0 && ins.at < len(members) && members[ins.at].deleted && members[ins.at].is_section {
+			trim_tail = false
+			break
+		}
+	}
+	push_deleted_section_splices(cx, del_secs[:], fr.span_lo, base_c, trim_tail) or_return
 	return emit_toml_table_inserts(cx, base_c, d, fr, members[:], allow_arr_owner)
 }

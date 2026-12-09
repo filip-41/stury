@@ -5,6 +5,7 @@ import "core:compress"
 import "core:compress/deflate"
 import "core:compress/lz4"
 import "core:compress/xz"
+import "core:io"
 import "stury:lib/base/bzip2"
 import "stury:lib/base/zstd"
 import "stury:lib/core/tape"
@@ -82,22 +83,79 @@ effective_output_cap :: proc "contextless" (src_len: int, opts: Decompress_Optio
 }
 
 @(private = "file")
-map_stdlib_compress_error :: proc "contextless" (derr: compress.Error) -> Decompress_Error {
-	if ge, is_ge := derr.(compress.General_Error); is_ge && (ge == .Output_Too_Short || ge == .Memory_Limit_Exceeded) {
-		return .Limit_Exceeded
+map_stdlib_compress_error :: proc "contextless" (derr: compress.Error, comp: Compression_Kind) -> (err: Decompress_Error, detail: string) {
+	switch e in derr {
+	case compress.General_Error:
+		#partial switch e {
+		case .Output_Too_Short:
+			return .Limit_Exceeded, ""
+		case .Memory_Limit_Exceeded:
+			return .Limit_Exceeded, "decompression working memory exceeds limit"
+		case .Checksum_Failed:
+			return .Invalid, "checksum mismatch"
+		case .Stream_Too_Short, .File_Too_Short:
+			return .Invalid, "truncated compressed stream"
+		case .Size_Mismatch:
+			return .Invalid, "decompressed size mismatch"
+		case .Unknown_Compression_Method:
+			return .Invalid, "unknown compression method"
+		case .Allocation_Failed:
+			return .Out_Of_Memory, "out of memory"
+		}
+		return .Invalid, "corrupt compressed stream"
+	case compress.GZIP_Error:
+		#partial switch e {
+		case .Payload_CRC_Invalid:     return .Invalid, "gzip CRC mismatch"
+		case .Header_CRC_Invalid:      return .Invalid, "gzip header CRC mismatch"
+		case .Payload_Length_Invalid:  return .Invalid, "gzip payload length mismatch"
+		case .Invalid_GZIP_Signature:  return .Invalid, "invalid gzip header"
+		}
+		return .Invalid, "corrupt gzip header"
+	case compress.ZLIB_Error:
+		#partial switch e {
+		case .Unsupported_Window_Size: return .Invalid, "unsupported zlib window size"
+		case .FDICT_Unsupported:       return .Unsupported, "unsupported zlib preset dictionary"
+		case .Code_Buffer_Malformed:   return .Invalid, "corrupt zlib stream"
+		}
+		return .Invalid, "corrupt zlib stream"
+	case compress.Deflate_Error:
+		#partial switch e {
+		case .Bad_Distance:            return .Invalid, "corrupt deflate stream (invalid back-reference distance)"
+		case .Len_Nlen_Mismatch:       return .Invalid, "corrupt deflate stream (block length mismatch)"
+		}
+		return .Invalid, "corrupt deflate stream"
+	case compress.LZ4_Error:
+		#partial switch e {
+		case .Header_Checksum_Failed:  return .Invalid, "lz4 header checksum mismatch"
+		case .Block_Checksum_Failed:   return .Invalid, "lz4 block checksum mismatch"
+		case .Content_Checksum_Failed: return .Invalid, "lz4 content checksum mismatch"
+		case .Dictionary_Required:     return .Invalid, "lz4 frame requires dictionary"
+		case .Invalid_Magic:           return .Invalid, "invalid lz4 header"
+		}
+		return .Invalid, "corrupt lz4 stream"
+	case compress.XZ_Error:
+		#partial switch e {
+		case .Unsupported_Filter:      return .Unsupported, "unsupported xz filter"
+		case .Header_Checksum_Failed:  return .Invalid, "xz header checksum mismatch"
+		case .Block_Checksum_Failed:   return .Invalid, "xz block checksum mismatch"
+		case .Invalid_Magic:           return .Invalid, "invalid xz header"
+		case .Footer_Mismatch:         return .Invalid, "xz footer mismatch"
+		case .Index_Mismatch:          return .Invalid, "xz index mismatch"
+		case .Data_After_End:          return .Invalid, "trailing data after xz stream"
+		}
+		return .Invalid, "corrupt xz stream"
+	case compress.LZMA_Error:
+		return .Invalid, "corrupt lzma stream"
+	case runtime.Allocator_Error:
+		return .Out_Of_Memory, "out of memory"
+	case compress.BZip2_Error, compress.PKZIP_Legacy_Error, compress.PPMd_Error, compress.BCJ2_Error, compress.LZIP_Error, io.Error:
 	}
-	if xze, is_xze := derr.(compress.XZ_Error); is_xze && xze == .Unsupported_Filter {
-		return .Unsupported
-	}
-	if _, is_ae := derr.(runtime.Allocator_Error); is_ae {
-		return .Out_Of_Memory
-	}
-	return .Invalid
+	return .Invalid, "corrupt gzip stream" if comp == .Gzip else ("corrupt zlib stream" if comp == .Zlib else "corrupt compressed stream")
 }
 
 // Decompresses `src` (of detected `comp` kind) and appends the result to `dst`.
 // Supports `.Gzip` (single and multi-member), `.Zlib`, `.Lz4`, `.Zstd`, `.Bzip2`, and `.Xz`.
-// On error, `dst` is restored to its initial length.
+// On error, `dst` is restored to its initial length and optional `detail` receives a human-readable codec reason.
 // Returns `.Unsupported` for other compression kinds (such as `.Brotli`, `.Lzma`, `.Lzip`).
 @(require_results)
 decompress_into :: proc(
@@ -106,7 +164,12 @@ decompress_into :: proc(
 	src: []u8,
 	opts := Decompress_Options{},
 	allocator := context.allocator,
+	detail: ^string = nil,
 ) -> (err: Decompress_Error) {
+	set_detail :: proc "contextless" (d: ^string, msg: string) {
+		if d != nil { d^ = msg }
+	}
+	if detail != nil { detail^ = "" }
 	if dst.allocator.procedure == nil {
 		dst.allocator = allocator
 	}
@@ -150,15 +213,19 @@ decompress_into :: proc(
 			}
 			if derr == nil {
 				if _, berr := compress.peek_data(&zctx, u8); berr == nil {
+					set_detail(detail, "trailing data after compressed stream")
 					return .Invalid
 				}
 			}
 		}
 		if derr != nil {
-			return map_stdlib_compress_error(derr)
+			mapped, msg := map_stdlib_compress_error(derr, comp)
+			set_detail(detail, msg)
+			return mapped
 		}
 		if init_len > 0 && len(scratch) > 0 {
 			if _, aerr := append(dst, ..scratch[:]); aerr != nil {
+				set_detail(detail, "out of memory")
 				return .Out_Of_Memory
 			}
 		}
@@ -172,15 +239,37 @@ decompress_into :: proc(
 			dict            = opts.zstd_dict,
 		}
 		zerr := zstd.decompress_into(dst, src, zopts, allocator)
-		if zerr == .None {
+		#partial switch zerr {
+		case .None:
 			return .None
-		}
-		if zerr == .Output_Limit_Exceeded || zerr == .Window_Too_Large {
+		case .Output_Limit_Exceeded:
 			return .Limit_Exceeded
-		}
-		if zerr == .Out_Of_Memory {
+		case .Window_Too_Large:
+			set_detail(detail, "zstd frame window exceeds limit")
+			return .Limit_Exceeded
+		case .Out_Of_Memory:
+			set_detail(detail, "out of memory")
 			return .Out_Of_Memory
+		case .Checksum_Mismatch:
+			set_detail(detail, "zstd checksum mismatch")
+			return .Invalid
+		case .Content_Size_Mismatch:
+			set_detail(detail, "zstd content size mismatch")
+			return .Invalid
+		case .Truncated_Input:
+			set_detail(detail, "truncated zstd stream")
+			return .Invalid
+		case .Dictionary_Mismatch:
+			set_detail(detail, "zstd dictionary mismatch")
+			return .Invalid
+		case .Unsupported_Dictionary, .Malformed_Dictionary:
+			set_detail(detail, "unsupported or malformed zstd dictionary")
+			return .Invalid
+		case .Bad_Magic:
+			set_detail(detail, "invalid zstd header")
+			return .Invalid
 		}
+		set_detail(detail, "corrupt zstd stream")
 		return .Invalid
 
 	case .Bzip2:
@@ -189,18 +278,28 @@ decompress_into :: proc(
 			max_ratio       = opts.max_ratio,
 		}
 		berr := bzip2.decompress_into(dst, src, bopts, allocator)
-		if berr == .None {
+		#partial switch berr {
+		case .None:
 			return .None
-		}
-		if berr == .Output_Limit_Exceeded {
+		case .Output_Limit_Exceeded:
 			return .Limit_Exceeded
-		}
-		if berr == .Out_Of_Memory {
+		case .Out_Of_Memory:
+			set_detail(detail, "out of memory")
 			return .Out_Of_Memory
-		}
-		if berr == .Unsupported_Feature {
+		case .Unsupported_Feature:
+			set_detail(detail, "unsupported bzip2 feature")
 			return .Unsupported
+		case .Checksum_Mismatch:
+			set_detail(detail, "bzip2 CRC mismatch")
+			return .Invalid
+		case .Truncated_Input:
+			set_detail(detail, "truncated bzip2 stream")
+			return .Invalid
+		case .Bad_Magic:
+			set_detail(detail, "invalid bzip2 header")
+			return .Invalid
 		}
+		set_detail(detail, "corrupt bzip2 stream")
 		return .Invalid
 	}
 	return .Unsupported

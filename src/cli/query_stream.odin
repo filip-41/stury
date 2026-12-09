@@ -24,7 +24,7 @@ open_query_byte_stream :: proc(p: string, stdin_override: Maybe([]u8), osink: ^O
 open_json_streamer :: proc(js: ^Json_Streamer, o: ^Options, p, disp: string, fr: engine.Framing, stdin_override: Maybe([]u8), osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator) -> (ok: bool, data_err: bool) {
 	bs, bok := open_query_byte_stream(p, stdin_override, osink, stderr_w, alloc)
 	if !bok { return false, false }
-	dok, comp_err := byte_stream_decompress_if_needed(&bs, disp, o.budget.memory, stderr_w, false, p, opts = o)
+	dok, comp_err := byte_stream_decompress_if_needed(&bs, disp, o.budget.memory, stderr_w, false, p, opts = o, spec_hint = engine.spec_of_id(.Json))
 	if !dok {
 		byte_stream_close(&bs)
 		return false, comp_err

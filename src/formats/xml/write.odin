@@ -3,6 +3,7 @@ package xml
 import "base:intrinsics"
 import "base:runtime"
 import "core:io"
+import "core:strings"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
@@ -128,28 +129,124 @@ HELD :: FACTS
 OPEN_INLINE :: 64
 #assert(OPEN_INLINE > 0)
 
+// One `xmlns:<prefix>` binding declared on an open non-XML element being written.
+@(private)
+Write_Ns :: struct {
+	prefix: string,
+	depth:  int,
+}
+
 // The state of a write.
 @(private)
 Writing :: struct {
-	out:         ^write.Out,
-	w:           ^write.Tree,
-	doc:         ^tape.Document,
-	stack:       [^]Open_Frame,
-	stack_n:     int,
-	stack_held:  int,
-	root_name:   string, // non-empty when `Xml_Options.root` synthesizes a `<root_name>...</root_name>` wrapper
-	width:       int, // bytes of indent a level
-	fill:        u64, // eight bytes of indent
-	xml:         bool, // the document is a real XML read, whose names/texts/attributes/instructions are XML's own
-	raw_xml:     bool, // `xml` and `doc.flags` has neither `.Held` nor `.Tolerated`, so decode-free strings copy verbatim
-	has_misc:    bool, // `doc.present` holds comments or processing instructions
-	has_doctype: bool, // a prolog `<!DOCTYPE ...>` has already been emitted
-	open:        bool, // a start tag is written but for its `>`
-	wrote:       bool,
+	out:             ^write.Out,
+	w:               ^write.Tree,
+	doc:             ^tape.Document,
+	stack:           [^]Open_Frame,
+	stack_n:         int,
+	stack_held:      int,
+	ns_bindings:     [dynamic]Write_Ns,
+	root_name:       string, // non-empty when `Xml_Options.root` synthesizes a `<root_name>...</root_name>` wrapper
+	width:           int, // bytes of indent a level
+	fill:            u64, // eight bytes of indent
+	xml:             bool, // the document is a real XML read, whose names/texts/attributes/instructions are XML's own
+	raw_xml:         bool, // `xml` and `doc.flags` has neither `.Held` nor `.Tolerated`, so decode-free strings copy verbatim
+	has_misc:        bool, // `doc.present` holds comments or processing instructions
+	has_doctype:     bool, // a prolog `<!DOCTYPE ...>` has already been emitted
+	open:            bool, // a start tag is written but for its `>`
+	wrote:           bool,
 	pretty:          bool, // the text is indented
 	ascii:           bool, // escape non-ASCII code points as `&#x...;`
 	is_doc_root:     bool, // writing from `tape.ROOT` (epilog foot comments go outside `</root>`)
 	skip_outer_misc: bool, // omit sibling comments/PIs outside the root element (XPointer subtree write)
+}
+
+@(private)
+write_ns_bound :: proc "contextless" (s: ^Writing, prefix: string) -> bool {
+	for b in s.ns_bindings {
+		if b.prefix == prefix {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+write_ns_push_facts :: proc(s: ^Writing, facts: []tape.Fact, depth: int, val_buf: ^[dynamic]u8) -> bool {
+	if len(facts) == 0 {
+		return true
+	}
+	for f in facts {
+		if f.kind != .Attribute {
+			continue
+		}
+		kt, vt := tape.attribute(s.doc, f)
+		name_buf: [64]u8 = ---
+		aname, aname_own, nst := tape.decode_text(s.doc, kt, name_buf[:], s.w.allocator)
+		if nst != .Ok {
+			if nst == .Out_Of_Memory {
+				s.w.err = .Out_Of_Memory
+			}
+			return false
+		}
+		defer delete(aname_own, s.w.allocator)
+		if len(aname) <= 6 || aname[:6] != "xmlns:" {
+			continue
+		}
+		prefix := aname[6:]
+		if !is_name(prefix) || prefix == "xml" || prefix == "xmlns" {
+			continue
+		}
+		aval, vst := tape.decode_text_into(s.doc, vt, val_buf)
+		if vst != .Ok {
+			if vst == .Out_Of_Memory {
+				s.w.err = .Out_Of_Memory
+			}
+			return false
+		}
+		// XML Namespaces 1.0 forbids binding a prefix to an empty URI.
+		if len(aval) == 0 {
+			continue
+		}
+		cloned, cerr := strings.clone(prefix, s.w.allocator)
+		if cerr != nil {
+			s.w.err = cerr
+			return false
+		}
+		if _, aerr := append(&s.ns_bindings, Write_Ns{prefix = cloned, depth = depth}); aerr != nil {
+			delete(cloned, s.w.allocator)
+			s.w.err = aerr
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+write_ns_pop :: proc(s: ^Writing, depth: int) {
+	for len(s.ns_bindings) > 0 && s.ns_bindings[len(s.ns_bindings) - 1].depth >= depth {
+		top := pop(&s.ns_bindings)
+		delete(top.prefix, s.w.allocator)
+	}
+}
+
+@(private = "file")
+write_ns_destroy :: proc(s: ^Writing) {
+	for b in s.ns_bindings {
+		delete(b.prefix, s.w.allocator)
+	}
+	delete(s.ns_bindings)
+}
+
+@(private = "file")
+write_elem_name_ok :: proc "contextless" (s: ^Writing, name: string) -> bool {
+	if is_name(name) {
+		return true
+	}
+	if prefix, ok := qname_prefix(name); ok && prefix != "xml" && prefix != "xmlns" {
+		return write_ns_bound(s, prefix)
+	}
+	return false
 }
 
 @(private)
@@ -169,15 +266,11 @@ write_out_xpointer :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts:
 
 @(private = "file")
 is_qname :: proc "contextless" (s: string) -> bool {
-	if len(s) == 0 || s == TEXT_KEY {
-		return false
+	if is_valid_name(s) {
+		return true
 	}
-	for i in 0 ..< len(s) {
-		if s[i] == ':' {
-			return is_name(s[:i]) && is_name(s[i + 1:])
-		}
-	}
-	return is_name(s)
+	_, ok := qname_prefix(s)
+	return ok
 }
 
 @(private = "file")
@@ -219,9 +312,13 @@ write_out_mode :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Wri
 			is_doc_root = opts.node == tape.ROOT && !xpointer_elem,
 			skip_outer_misc = xpointer_elem,
 		}
-		defer hook.free_stack(s.stack, s.stack_held, OPEN_INLINE, allocator)
+		s.ns_bindings.allocator = allocator
+		defer {
+			write_ns_destroy(&s)
+			hook.free_stack(s.stack, s.stack_held, OPEN_INLINE, allocator)
+		}
 		facts, tables := write.tree_facts(&w), write.tree_tables(&w)
-		if force_escaped || opts.ascii || (!x && facts) {
+		if force_escaped || opts.ascii || (!x && facts) || (x && facts && .Tolerated in doc.flags) {
 			if s.pretty {
 				write_steps_for(&s, facts, tables, true, true)
 			} else {
@@ -422,6 +519,11 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PRETTY, $ESCAPED: bool) {
 		if step.kind == .Close {
 			s.stack_n -= 1
 			top := s.stack[s.stack_n]
+			when FACTS && ESCAPED {
+				if !s.xml && len(s.ns_bindings) > 0 {
+					write_ns_pop(s, s.stack_n + 1)
+				}
+			}
 			if .Synthetic_Root in top.flags {
 				if !s.is_doc_root {
 					feet := (s.has_misc && has_foot(step.facts)) when FACTS else false
@@ -500,6 +602,16 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PRETTY, $ESCAPED: bool) {
 				continue
 			}
 			begin(s, 0, PRETTY, PRETTY)
+			when FACTS && ESCAPED {
+				if !s.xml {
+					if !write_ns_push_facts(s, step.facts, s.stack_n + 1, attr_buf_ptr) {
+						if w.err == nil {
+							fail(w, step.node)
+						}
+						return
+					}
+				}
+			}
 			if step.kind == .Scalar {
 				feet := (!s.is_doc_root && s.has_misc && has_foot(step.facts)) when FACTS else false
 				null := w.nodes[step.node].kind == .Null
@@ -526,6 +638,11 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PRETTY, $ESCAPED: bool) {
 						emit_misc(s, step.facts, {.Comment_Foot, .Instruction_Foot}, 0, false, false, FACTS)
 					}
 					put_close_name(out, w, s.root_name)
+				}
+				when FACTS && ESCAPED {
+					if !s.xml && len(s.ns_bindings) > 0 {
+						write_ns_pop(s, s.stack_n + 1)
+					}
 				}
 				if s.has_misc {
 					if s.is_doc_root {
@@ -615,9 +732,24 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PRETTY, $ESCAPED: bool) {
 			}
 			continue
 		}
-		if !s.xml && !use_custom && !is_name(name) {
-			fail(w, fail_node)
-			return
+		if !s.xml && !use_custom {
+			when FACTS && ESCAPED {
+				if !write_ns_push_facts(s, step.facts, s.stack_n + 1, attr_buf_ptr) {
+					if w.err == nil {
+						fail(w, step.node)
+					}
+					return
+				}
+			}
+			if !write_elem_name_ok(s, name) {
+				when FACTS && ESCAPED {
+					if len(s.ns_bindings) > 0 {
+						write_ns_pop(s, s.stack_n + 1)
+					}
+				}
+				fail(w, fail_node)
+				return
+			}
 		}
 		begin(s, level, .Pretty in parent.flags, PRETTY)
 		when !ESCAPED {
@@ -636,6 +768,11 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PRETTY, $ESCAPED: bool) {
 				s.wrote = true
 				if s.has_misc {
 					emit_misc(s, step.facts, {.Comment_Inline}, 0, false, false, FACTS)
+				}
+				when FACTS && ESCAPED {
+					if !s.xml && len(s.ns_bindings) > 0 {
+						write_ns_pop(s, s.stack_n + 1)
+					}
 				}
 				continue
 			}
@@ -661,6 +798,11 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PRETTY, $ESCAPED: bool) {
 			}
 			if s.has_misc {
 				emit_misc(s, step.facts, {.Comment_Inline}, 0, false, false, FACTS)
+			}
+			when FACTS && ESCAPED {
+				if !s.xml && len(s.ns_bindings) > 0 {
+					write_ns_pop(s, s.stack_n + 1)
+				}
 			}
 			continue
 		}

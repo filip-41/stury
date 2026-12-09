@@ -90,7 +90,7 @@ emit_json_container_delta :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit
 		}
 	}
 
-	layout := detect_json_layout(cx, c_lo, c_hi, items[:], is_obj) or_return
+	layout := detect_json_layout(cx, c_lo, c_hi, items[:], is_obj, base_c == tape.ROOT) or_return
 	ins_count := len(d.inserted_members) if is_obj else len(d.inserted_elems)
 	if !has_del && ins_count == 0 && len(d.order) == 0 {
 		return nil

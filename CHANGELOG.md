@@ -134,18 +134,18 @@
 - MessagePack support (`--from msgpack`, `--to msgpack`, `--to msgpack:compact`, `.msgpack` and `.mpk` auto-detection),
   plain delimited DSV (`--from plain`, `.dsv`), and transparent `.gz` gzip input decompression (files and stdin,
   including multi-member streams, bounded by `--max-memory`).
-- RFC 9535 JSONPath queries via `--jsonpath` (alias `--path`).
+- RFC 9535 JSONPath queries via `--jsonpath` (historical alias `--path` was removed in 0.4.0).
 - Multi-source joins via `--with NAME=[FORMAT:]PATH`, RFC 6901 redaction via `--redact /ptr`, source-location and
   normalized-path provenance via `--where`, and deterministic query plan pinning via `--plan-out` and `--plan-file`.
 - Tabular rendering via `--to table` and `--to markdown` (alias `--to md`).
 - Schema and diff additions: `check --report lines|basic|problem` (RFC 9457 Problem Details), `schema check`,
-  `schema diff` (implies `--schema`), `schema odin` (alias `schema gen`), and `diff --shape`, `--patch` (RFC 6902),
+  `schema diff` (implies `--schema`), `schema odin` (historical alias `schema gen` was removed in 0.4.0), and `diff --shape`, `--patch` (RFC 6902),
   `--merge-patch` (RFC 7396), `--json`, `--facts`, `--key`, `--set`, and `--position`.
 - Overlay-backed `edit` adds `--patch FILE` (RFC 6902), `--merge-patch FILE` (RFC 7396), and `--reflow` alongside
   `--diff`, `--check`, and `--in-place`, and supports XML and HTML element reordering, YAML anchored node edits when
   aliases are updated or removed, and multi-section TOML removals.
 - Additional format and safety controls: `--xml-arrays auto|always|schema`, `--yaml-schema core|json|failsafe`,
-  `--merge-keys`, `--alias-limit`, `--max-memory`, `--max-steps`, `--max-nodes`, `--expansion-limit`, `--skip-bad`,
+  `--merge-keys`, `--alias-limit` (removed in 0.4.0; replaced by `--expansion-limit`), `--max-memory`, `--max-steps`, `--max-nodes`, `--expansion-limit`, `--skip-bad`,
   `--quarantine`, `--each`, and `--no-filename`.
 - Breaking changes (pre-1.0): `--attributes` is removed in favor of `.&NAME` attribute facts; `--from toml` and `.toml`
   default to TOML 1.1 (use `toml:1.0` / `toml1.0` for TOML 1.0).
@@ -237,7 +237,7 @@
 - `check --schema FILE` judges each input against a JSON Schema and tells every failure. `check --filter F --schema S`
   types a filter against the schema of its inputs. `--schema-draft` names the draft of a schema with no `$schema`.
 - `diff` tells what differs between two inputs, two schemas (`--compat`) or a schema and data.
-- `schema infer`, `schema sample` and `schema gen` write a JSON Schema from inputs, values that pass a schema, and the
+- `schema infer`, `schema sample` and `schema gen` (renamed to `schema odin` in 0.3.0; `gen` alias removed in 0.4.0) write a JSON Schema from inputs, values that pass a schema, and the
   Odin types a model reads its values with.
 - `--stream` reads every format, and `--seq` reads JSONC and JSON5 records. `--to json5` is accepted, and `fmt`
   reads and writes JSON5 with `--check` and `--in-place`.

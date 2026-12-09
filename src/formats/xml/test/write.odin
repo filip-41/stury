@@ -591,3 +591,49 @@ write_failing_sink_and_oom_edges :: proc(t: ^testing.T) {
 	testing.expect_value(t, oom_err, xml.Write_Error(mem.Allocator_Error.Out_Of_Memory))
 	free_all(context.temp_allocator)
 }
+
+@(test)
+namespace_prefixed_xml_roundtrip_and_qname_bindings :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. XML -> XML preserves namespace-prefixed elements and attributes cleanly.
+	src := `<r xmlns:p="urn:x"><p:a p:k="v">1</p:a></r>`
+	xdoc, xerr := xml.build(transmute([]u8)src)
+	defer xml.destroy(&xdoc)
+	testing.expect_value(t, xerr, nil)
+
+	xout, _, xwerr := xml.write(&xdoc)
+	defer delete(xout)
+	testing.expectf(t, xwerr == nil && string(xout) == src && xml.validate(xout) == nil, "xml->xml: %v %s", xwerr, xout)
+
+	// 2. XML -> JSON -> XML refuses unbound prefix `p:a` cleanly (never emitting invalid XML),
+	//    pointing at the offending key node.
+	jbytes, _, jwerr := json.write(&xdoc)
+	defer delete(jbytes)
+	testing.expect_value(t, jwerr, nil)
+	jdoc, jerr := json.build(jbytes)
+	defer json.destroy(&jdoc)
+	testing.expect_value(t, jerr, nil)
+
+	_, _, rerr := xml.write(&jdoc)
+	ref, is_ref := rerr.(xml.Refused)
+	testing.expectf(t, is_ref && ref.why == .No_Spelling, "expected Refused{.No_Spelling}, got %v", rerr)
+	if is_ref {
+		kbuf: [32]u8
+		ktext, kok := tape.node_text(&jdoc, ref.node, kbuf[:])
+		testing.expect(t, kok && ktext == "p:a")
+	}
+
+	// 3. Non-XML document carrying `xmlns:p="urn:x"` attribute facts in scope writes valid namespace-prefixed XML.
+	foreign_doc := xdoc
+	foreign_doc.format = json.as(.Json) // force non-XML escaped writer path while retaining facts
+	fout, _, fwerr := xml.write(&foreign_doc)
+	defer delete(fout)
+	testing.expectf(t, fwerr == nil && string(fout) == src && xml.validate(fout) == nil, "foreign-with-xmlns: %v %s", fwerr, fout)
+
+	// 4. Synthetic `--root` carrying `xmlns:p` attribute fact on the root object makes prefix `p` available to children.
+	root_val := tape.Node_Index(2) // `<r>`'s value object `{p:a: "1"}` holding `xmlns:p="urn:x"`
+	sout, _, swerr := xml.write(&foreign_doc, .Xml, {node = root_val, format = tape.Xml_Options{root = "wrap"}})
+	defer delete(sout)
+	testing.expectf(t, swerr == nil && string(sout) == `<wrap xmlns:p="urn:x"><p:a p:k="v">1</p:a></wrap>` && xml.validate(sout) == nil, "synthetic-root-xmlns: %v %s", swerr, sout)
+}

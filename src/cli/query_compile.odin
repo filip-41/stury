@@ -162,6 +162,9 @@ compile_jq_cmd :: proc(o: ^Options, stderr_w: io.Writer, alloc: runtime.Allocato
 			}
 		}
 		fmt.wprintf(stderr_w, "jq: %d compile error%s\n", len(errs), "" if len(errs) == 1 else "s")
+		if o.command == .Run && !o.from_file && has_f && stderr_w.procedure != nil {
+			emit_jq_compile_hints(ft, stderr_w)
+		}
 		return nil, false, EXIT_COMPILE
 	}
 	if !has_var_spec(o.vars[:], "__prog_args") {
@@ -179,6 +182,56 @@ compile_jq_cmd :: proc(o: ^Options, stderr_w: io.Writer, alloc: runtime.Allocato
 		}
 	}
 	return p, true, EXIT_OK
+}
+
+@(private = "file")
+is_bare_subcmd_word :: proc "contextless" (s: string) -> bool {
+	if len(s) == 0 || len(s) > 24 { return false }
+	c0 := s[0]
+	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) { return false }
+	for b in transmute([]u8)s[1:] {
+		if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+suggest_subcommand :: proc "contextless" (arg: string) -> string {
+	if !is_bare_subcmd_word(arg) { return "" }
+	if len(arg) <= 3 {
+		// Avoid noisy suggestions for short unrelated words (e.g. "foo" -> "fmt"); require distance <= 1.
+		for c in SUBCMD_NAMES {
+			if abs(len(arg) - len(c)) > 1 { continue }
+			if tty_hint_edit_dist(arg, c, fold_case = true) <= 1 {
+				return c
+			}
+		}
+		return ""
+	}
+	return engine.did_you_mean(arg, SUBCMD_NAMES[:])
+}
+
+@(private = "file")
+looks_like_file_arg :: proc(arg: string) -> bool {
+	if len(arg) == 0 || arg == "." || arg == ".." { return false }
+	if os.exists(arg) { return true }
+	if arg[0] == '.' { return false }
+	if _, _, ok := detect_path_format(arg); ok { return true }
+	if strings.contains_any(arg, "/\\") && len(filepath.ext(arg)) > 1 { return true }
+	return false
+}
+
+@(private = "file")
+emit_jq_compile_hints :: proc(arg: string, stderr_w: io.Writer) {
+	if looks_like_file_arg(arg) {
+		fmt.wprintf(stderr_w, "stury: hint: %q looks like a file, not a filter; did you mean a filter? try: stury . %s\n", arg, arg)
+		return
+	}
+	if cand := suggest_subcommand(arg); cand != "" && cand != arg {
+		fmt.wprintf(stderr_w, "stury: hint: unknown subcommand %q; did you mean %q?\n", arg, cand)
+	}
 }
 
 @(private = "file")

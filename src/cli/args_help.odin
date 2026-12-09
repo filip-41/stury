@@ -2,6 +2,9 @@ package cli
 
 import "core:fmt"
 import "core:io"
+import "core:os"
+import "core:strconv"
+import "core:strings"
 
 write_version :: proc(w: io.Writer) -> bool {
 	_, err := io.write_string(w, VERSION_LINE)
@@ -52,156 +55,339 @@ flag_value_hint :: proc "contextless" (f: Comp_Flag) -> string {
 }
 
 @(private = "file")
-HELP_SPACES :: "                                  "
+HELP_DEFAULT_WIDTH :: 80
 
 @(private = "file")
-write_scope_flags :: proc(w: io.Writer, scope: Comp_Scope) -> bool {
-	if _, err := io.write_string(w, "Options:\n"); err != .None {
-		return false
+HELP_SPACES :: "                                        "
+
+@(private = "file")
+write_spaces :: proc(w: io.Writer, n: int) -> bool {
+	rem := n
+	spaces := HELP_SPACES
+	for rem > 0 {
+		take := min(rem, len(spaces))
+		if _, err := io.write_string(w, spaces[:take]); err != .None {
+			return false
+		}
+		rem -= take
 	}
-	buf: [64]u8
-	for f in COMP_FLAGS {
-		if scope not_in f.scopes {
-			continue
+	return true
+}
+
+@(private)
+resolve_help_width :: proc(width := 0, use_tty := false) -> int {
+	if width > 0 {
+		return clamp(width, 40, 240)
+	}
+	if env_cols, ok := os.lookup_env("COLUMNS", context.allocator); ok {
+		defer delete(env_cols)
+		if n, pok := strconv.parse_int(strings.trim_space(env_cols), 10); pok && n > 0 {
+			return clamp(n, 40, 240)
 		}
-		vh := flag_value_hint(f)
-		lhs: string
-		if f.short != "" && f.long != "" {
-			if vh != "" {
-				lhs = fmt.bprintf(buf[:], "  -%s, --%s %s", f.short, f.long, vh)
-			} else {
-				lhs = fmt.bprintf(buf[:], "  -%s, --%s", f.short, f.long)
+	}
+	if use_tty {
+		if tw := stdout_terminal_width(); tw > 0 {
+			return clamp(tw, 40, 240)
+		}
+	}
+	return HELP_DEFAULT_WIDTH
+}
+
+@(private = "file")
+write_wrapped :: proc(w: io.Writer, text: string, start_col, cont_indent, width: int) -> bool {
+	col := start_col
+	s := text
+	first := true
+	for len(s) > 0 {
+		for len(s) > 0 && s[0] == ' ' { s = s[1:] }
+		if len(s) == 0 { break }
+		end := 0
+		for end < len(s) && s[end] != ' ' { end += 1 }
+		word := s[:end]
+		s = s[end:]
+		if first {
+			if col > cont_indent && col + len(word) > width {
+				if err := io.write_byte(w, '\n'); err != .None { return false }
+				if !write_spaces(w, cont_indent) { return false }
+				col = cont_indent
 			}
-		} else if f.long != "" {
-			if vh != "" {
-				lhs = fmt.bprintf(buf[:], "      --%s %s", f.long, vh)
-			} else {
-				lhs = fmt.bprintf(buf[:], "      --%s", f.long)
-			}
+			if _, err := io.write_string(w, word); err != .None { return false }
+			col += len(word)
+			first = false
+		} else if col + 1 + len(word) > width && col > cont_indent {
+			if err := io.write_byte(w, '\n'); err != .None { return false }
+			if !write_spaces(w, cont_indent) { return false }
+			if _, err := io.write_string(w, word); err != .None { return false }
+			col = cont_indent + len(word)
 		} else {
-			continue
-		}
-		if _, err := io.write_string(w, lhs); err != .None {
-			return false
-		}
-		COL :: 34
-		pad := COL - len(lhs) if len(lhs) + 2 <= COL else 2
-		spaces := HELP_SPACES
-		if _, err := io.write_string(w, spaces[:pad]); err != .None {
-			return false
-		}
-		if _, err := io.write_string(w, f.desc); err != .None {
-			return false
-		}
-		if err := io.write_byte(w, '\n'); err != .None {
-			return false
+			if err := io.write_byte(w, ' '); err != .None { return false }
+			if _, err := io.write_string(w, word); err != .None { return false }
+			col += 1 + len(word)
 		}
 	}
 	return true
 }
 
 @(private = "file")
-write_cmd_table :: proc(w: io.Writer, heading: string, cmds: []Comp_Cmd) -> bool {
+write_wrapped_lines :: proc(w: io.Writer, text: string, width: int) -> bool {
+	rem := text
+	for len(rem) > 0 {
+		nl := strings.index_byte(rem, '\n')
+		line := rem[:nl] if nl >= 0 else rem
+		has_nl := nl >= 0
+		rem = rem[nl + 1:] if nl >= 0 else ""
+		if len(line) <= width {
+			if _, err := io.write_string(w, line); err != .None { return false }
+		} else {
+			indent := 0
+			for indent < len(line) && line[indent] == ' ' && indent < 12 { indent += 1 }
+			if !write_spaces(w, indent) { return false }
+			if !write_wrapped(w, line[indent:], indent, indent, width) { return false }
+		}
+		if has_nl {
+			if err := io.write_byte(w, '\n'); err != .None { return false }
+		}
+	}
+	return true
+}
+
+@(private = "file")
+Root_Help_Group :: enum u8 {
+	Input,
+	Output,
+	Query,
+	Budgets,
+	Checks_CI,
+	General,
+}
+
+@(private = "file", rodata)
+ROOT_GROUP_TITLES := [Root_Help_Group]string{
+	.Input     = "Input:\n",
+	.Output    = "Output:\n",
+	.Query     = "Query:\n",
+	.Budgets   = "Budgets:\n",
+	.Checks_CI = "Checks/CI:\n",
+	.General   = "General:\n",
+}
+
+@(private = "file")
+root_flag_group :: proc "contextless" (f: Comp_Flag) -> Root_Help_Group {
+	switch f.long {
+	case "from", "seq", "dups", "null-input", "raw-input", "slurp",
+	     "decompress", "zstd-dict", "encoding", "encoding-lossy",
+	     "glob", "files-from", "no-ignore",
+	     "non-finite", "xml-arrays", "xinclude", "xinclude-base", "unread-entities",
+	     "yaml-schema", "merge-keys", "delimiter", "comment", "no-header",
+	     "sheet", "all-sheets", "infer", "ragged", "lazy-quotes":
+		return .Input
+	case "to", "compact-output", "indent", "tab", "sort-keys", "ascii-output",
+	     "color-output", "monochrome-output", "raw-output", "join-output",
+	     "raw-output0", "unbuffered", "binary",
+	     "compress", "compress-level", "root",
+	     "out-delimiter", "out-comment", "out-no-header", "crlf", "grow-header":
+		return .Output
+	case "from-file", "library-path", "arg", "argjson", "rawfile", "slurpfile",
+	     "with", "args", "jsonargs", "jsonpath", "sql", "permissive",
+	     "xpath", "xpath-ns", "css", "exit-status", "stream", "stream-errors",
+	     "follow", "sample", "seed", "each", "no-filename", "where",
+	     "explain", "plan-out", "plan-file", "no-file-refs":
+		return .Query
+	case "skip-bad", "quarantine", "threads",
+	     "max-depth", "max-memory", "max-steps", "max-nodes", "expansion-limit":
+		return .Budgets
+	case "schema", "schema-ref", "schema-draft", "format-assert", "config", "no-config":
+		return .Checks_CI
+	}
+	return .General
+}
+
+@(private = "file")
+write_flag_row :: proc(w: io.Writer, f: Comp_Flag, col, width: int) -> bool {
+	buf: [64]u8
+	vh := flag_value_hint(f)
+	lhs: string
+	if f.short != "" && f.long != "" {
+		if vh != "" {
+			lhs = fmt.bprintf(buf[:], "  -%s, --%s %s", f.short, f.long, vh)
+		} else {
+			lhs = fmt.bprintf(buf[:], "  -%s, --%s", f.short, f.long)
+		}
+	} else if f.long != "" {
+		if vh != "" {
+			lhs = fmt.bprintf(buf[:], "      --%s %s", f.long, vh)
+		} else {
+			lhs = fmt.bprintf(buf[:], "      --%s", f.long)
+		}
+	} else {
+		return true
+	}
+	if _, err := io.write_string(w, lhs); err != .None {
+		return false
+	}
+	if len(lhs) + 2 <= col {
+		if !write_spaces(w, col - len(lhs)) { return false }
+	} else {
+		if err := io.write_byte(w, '\n'); err != .None { return false }
+		if !write_spaces(w, col) { return false }
+	}
+	if !write_wrapped(w, f.desc, col, col, width) { return false }
+	return io.write_byte(w, '\n') == .None
+}
+
+@(private = "file")
+write_scope_flags :: proc(w: io.Writer, scope: Comp_Scope, width: int) -> bool {
+	col := min(30, max(20, width / 2))
+	if scope == .Root {
+		for g in Root_Help_Group {
+			any_in_group := false
+			for f in COMP_FLAGS {
+				if scope in f.scopes && root_flag_group(f) == g {
+					any_in_group = true
+					break
+				}
+			}
+			if !any_in_group { continue }
+			if _, err := io.write_string(w, ROOT_GROUP_TITLES[g]); err != .None {
+				return false
+			}
+			for f in COMP_FLAGS {
+				if scope not_in f.scopes || root_flag_group(f) != g {
+					continue
+				}
+				if !write_flag_row(w, f, col, width) { return false }
+			}
+		}
+		return true
+	}
+	if _, err := io.write_string(w, "Options:\n"); err != .None {
+		return false
+	}
+	for f in COMP_FLAGS {
+		if scope not_in f.scopes {
+			continue
+		}
+		if !write_flag_row(w, f, col, width) { return false }
+	}
+	return true
+}
+
+@(private = "file")
+write_cmd_table :: proc(w: io.Writer, heading: string, cmds: []Comp_Cmd, width: int) -> bool {
 	if _, err := io.write_string(w, heading); err != .None {
 		return false
 	}
+	col :: 16
 	for c in cmds {
 		if _, err := io.write_string(w, "  "); err != .None { return false }
 		if _, err := io.write_string(w, c.name); err != .None { return false }
-		pad := 14 - len(c.name) if len(c.name) + 2 <= 14 else 2
-		spaces := HELP_SPACES
-		if _, err := io.write_string(w, spaces[:pad]); err != .None { return false }
-		if _, err := io.write_string(w, c.desc); err != .None { return false }
+		lhs_len := 2 + len(c.name)
+		if lhs_len + 2 <= col {
+			if !write_spaces(w, col - lhs_len) { return false }
+		} else {
+			if err := io.write_byte(w, '\n'); err != .None { return false }
+			if !write_spaces(w, col) { return false }
+		}
+		if !write_wrapped(w, c.desc, col, col, width) { return false }
 		if err := io.write_byte(w, '\n'); err != .None { return false }
 	}
 	return true
 }
 
-write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Schema_Verb.None) -> bool {
+write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Schema_Verb.None, width := 0, use_tty := false) -> bool {
 	if short {
+		#partial switch cmd {
+		case .Check:
+			SHORT_CHECK :: "Usage: stury check [options] [file...]\nPass files/directories, pipe input, or use '-' to read from stdin.\nRun 'stury check --help' for all options.\n"
+			_, err := io.write_string(w, SHORT_CHECK)
+			return err == .None
+		case .Schema:
+			if schema_verb == .Check {
+				SHORT_SCHEMA_CHECK :: "Usage: stury schema check [options] [file...]\nPass files/directories, pipe input, or use '-' to read from stdin.\nRun 'stury schema check --help' for all options.\n"
+				_, err := io.write_string(w, SHORT_SCHEMA_CHECK)
+				return err == .None
+			}
+		case .Fmt:
+			SHORT_FMT :: "Usage: stury fmt [options] [file...]\nPass files/directories, pipe input, or use '-' to read from stdin.\nRun 'stury fmt --help' for all options.\n"
+			_, err := io.write_string(w, SHORT_FMT)
+			return err == .None
+		}
 		SHORT_HELP :: "stury - data processor [" + VERSION + "]\nUsage: stury [options] <jq filter> [file...]\nUse stury --help or stury help <subcommand>.\n"
 		_, err := io.write_string(w, SHORT_HELP)
 		return err == .None
 	}
+	eff_w := resolve_help_width(width, use_tty)
 	switch cmd {
 	case .Check:
-		if _, err := io.write_string(w, HELP_CHECK_HEAD); err != .None { return false }
-		if !write_scope_flags(w, .Check) { return false }
-		_, err := io.write_string(w, HELP_CHECK_FOOT)
-		return err == .None
+		if !write_wrapped_lines(w, HELP_CHECK_HEAD, eff_w) { return false }
+		if !write_scope_flags(w, .Check, eff_w) { return false }
+		return write_wrapped_lines(w, HELP_CHECK_FOOT, eff_w)
 	case .Fmt:
-		if _, err := io.write_string(w, HELP_FMT_HEAD); err != .None { return false }
-		return write_scope_flags(w, .Fmt)
+		if !write_wrapped_lines(w, HELP_FMT_HEAD, eff_w) { return false }
+		return write_scope_flags(w, .Fmt, eff_w)
 	case .Edit:
-		if _, err := io.write_string(w, HELP_EDIT_HEAD); err != .None { return false }
-		return write_scope_flags(w, .Edit)
+		if !write_wrapped_lines(w, HELP_EDIT_HEAD, eff_w) { return false }
+		return write_scope_flags(w, .Edit, eff_w)
 	case .Diff:
-		if _, err := io.write_string(w, HELP_DIFF_HEAD); err != .None { return false }
-		if !write_scope_flags(w, .Diff) { return false }
-		_, err := io.write_string(w, HELP_DIFF_FOOT)
-		return err == .None
+		if !write_wrapped_lines(w, HELP_DIFF_HEAD, eff_w) { return false }
+		if !write_scope_flags(w, .Diff, eff_w) { return false }
+		return write_wrapped_lines(w, HELP_DIFF_FOOT, eff_w)
 	case .Inspect:
-		if _, err := io.write_string(w, HELP_INSPECT_HEAD); err != .None { return false }
-		return write_scope_flags(w, .Inspect)
+		if !write_wrapped_lines(w, HELP_INSPECT_HEAD, eff_w) { return false }
+		return write_scope_flags(w, .Inspect, eff_w)
 	case .Completions:
-		_, err := io.write_string(w, HELP_COMPLETIONS)
-		return err == .None
+		return write_wrapped_lines(w, HELP_COMPLETIONS, eff_w)
 	case .Config:
-		if _, err := io.write_string(w, HELP_CONFIG_HEAD); err != .None { return false }
-		return write_scope_flags(w, .Config)
+		if !write_wrapped_lines(w, HELP_CONFIG_HEAD, eff_w) { return false }
+		return write_scope_flags(w, .Config, eff_w)
 	case .Serve:
-		if _, err := io.write_string(w, HELP_SERVE_HEAD); err != .None { return false }
-		if !write_scope_flags(w, .Serve) { return false }
-		_, err := io.write_string(w, HELP_SERVE_FOOT)
-		return err == .None
+		if !write_wrapped_lines(w, HELP_SERVE_HEAD, eff_w) { return false }
+		if !write_scope_flags(w, .Serve, eff_w) { return false }
+		return write_wrapped_lines(w, HELP_SERVE_FOOT, eff_w)
 	case .Schema:
 		switch schema_verb {
 		case .None:
-			if _, err := io.write_string(w, "Usage: stury schema <infer|sample|odin|check|diff> [options] ...\n"); err != .None { return false }
-			if !write_cmd_table(w, "Subcommands:\n", COMP_SCHEMA_VERBS[:]) { return false }
-			_, err := io.write_string(w, "Use stury help schema <subcommand> or stury schema <subcommand> --help.\n")
-			return err == .None
+			if !write_wrapped_lines(w, "Usage: stury schema <infer|sample|odin|check|diff> [options] ...\n", eff_w) { return false }
+			if !write_cmd_table(w, "Subcommands:\n", COMP_SCHEMA_VERBS[:], eff_w) { return false }
+			return write_wrapped_lines(w, "Use stury help schema <subcommand> or stury schema <subcommand> --help.\n", eff_w)
 		case .Infer:
-			if _, err := io.write_string(w, HELP_SCHEMA_INFER_HEAD); err != .None { return false }
-			if !write_scope_flags(w, .Infer) { return false }
-			_, err := io.write_string(w, HELP_CSV_NOTE)
-			return err == .None
+			if !write_wrapped_lines(w, HELP_SCHEMA_INFER_HEAD, eff_w) { return false }
+			if !write_scope_flags(w, .Infer, eff_w) { return false }
+			return write_wrapped_lines(w, HELP_CSV_NOTE, eff_w)
 		case .Sample:
-			if _, err := io.write_string(w, HELP_SCHEMA_SAMPLE_HEAD); err != .None { return false }
-			return write_scope_flags(w, .Sample)
+			if !write_wrapped_lines(w, HELP_SCHEMA_SAMPLE_HEAD, eff_w) { return false }
+			return write_scope_flags(w, .Sample, eff_w)
 		case .Odin:
-			if _, err := io.write_string(w, HELP_SCHEMA_ODIN_HEAD); err != .None { return false }
-			return write_scope_flags(w, .Odin)
+			if !write_wrapped_lines(w, HELP_SCHEMA_ODIN_HEAD, eff_w) { return false }
+			return write_scope_flags(w, .Odin, eff_w)
 		case .Check:
-			if _, err := io.write_string(w, HELP_CHECK_HEAD); err != .None { return false }
-			if !write_scope_flags(w, .Check) { return false }
-			_, err := io.write_string(w, HELP_CHECK_FOOT)
-			return err == .None
+			if !write_wrapped_lines(w, HELP_CHECK_HEAD, eff_w) { return false }
+			if !write_scope_flags(w, .Check, eff_w) { return false }
+			return write_wrapped_lines(w, HELP_CHECK_FOOT, eff_w)
 		case .Diff:
-			if _, err := io.write_string(w, HELP_SCHEMA_DIFF_HEAD); err != .None { return false }
-			if !write_scope_flags(w, .Schema_Diff) { return false }
-			_, err := io.write_string(w, HELP_SCHEMA_DIFF_FOOT)
-			return err == .None
+			if !write_wrapped_lines(w, HELP_SCHEMA_DIFF_HEAD, eff_w) { return false }
+			if !write_scope_flags(w, .Schema_Diff, eff_w) { return false }
+			return write_wrapped_lines(w, HELP_SCHEMA_DIFF_FOOT, eff_w)
 		}
 	case .Run:
-		if _, err := io.write_string(w, HELP_MAIN_HEAD); err != .None { return false }
-		if !write_cmd_table(w, "Subcommands:\n", COMP_SUBCOMMANDS[:]) { return false }
-		if !write_scope_flags(w, .Root) { return false }
-		_, err := io.write_string(w, HELP_MAIN_FOOT)
-		return err == .None
+		if !write_wrapped_lines(w, HELP_MAIN_HEAD, eff_w) { return false }
+		if !write_cmd_table(w, "Subcommands:\n", COMP_SUBCOMMANDS[:], eff_w) { return false }
+		if !write_scope_flags(w, .Root, eff_w) { return false }
+		return write_wrapped_lines(w, HELP_MAIN_FOOT, eff_w)
 	}
 	return true
 }
 
 @(private = "file")
-HELP_MAIN_HEAD :: "stury - JSON, JSONC, JSON5, TOML, XML, CSV/TSV, CBOR, YAML, HTML, MessagePack, Arrow, Parquet, XLSX and ODS processor [version " + VERSION + "]\n" +
+HELP_MAIN_HEAD :: "stury - JSON, JSONC, JSON5, TOML, XML, CSV/TSV, CBOR, YAML, HTML, MessagePack, Arrow, Parquet, XLSX, and ODS processor [version " + VERSION + "]\n" +
 `Usage:  stury [options] <jq filter> [file...]
         stury --sql [options] <sql> [file...]
         stury --jsonpath [options] <jsonpath> [file...]
         stury --xpath [options] <xpath> [file...]
         stury --css [options] <selector> [file...]
         stury <subcommand> [options] ...
-        stury help [subcommand [schema_verb]]
+        stury help [subcommand]
+        stury help schema <infer|sample|odin|check|diff>
 `
 
 @(private = "file")
@@ -212,7 +398,7 @@ HELP_MAIN_FOOT :: `Notes:
 
 @(private = "file")
 HELP_CHECK_HEAD :: `Usage: stury check [options] [file...]
-       stury check --filter <expr> [--jsonpath|--sql] --schema <file> [options]
+       stury check --filter <expr> [--jsonpath|--sql] --schema <file>
 `
 
 @(private = "file")
@@ -231,7 +417,8 @@ HELP_EDIT_HEAD :: `Usage: stury edit [options] <jq filter> [file...]
 
 @(private = "file")
 HELP_DIFF_HEAD :: `Usage: stury diff [options] <old> <new>
-       stury diff --schema [--compat backward|forward|full] <old> <new> | --old-schema f --new-schema f
+       stury diff --schema [--compat backward|forward|full] <old> <new>
+       stury diff --old-schema <file> --new-schema <file> [options]
 `
 
 @(private = "file")
@@ -256,7 +443,7 @@ HELP_SCHEMA_ODIN_HEAD :: "Usage: stury schema odin [options] <schema>\n"
 
 @(private = "file")
 HELP_SCHEMA_DIFF_HEAD :: `Usage: stury schema diff [options] <old> <new>
-       stury schema diff [options] --old-schema f --new-schema f
+       stury schema diff [options] --old-schema <file> --new-schema <file>
 `
 
 @(private = "file")
@@ -282,6 +469,5 @@ Run a persistent line-delimited JSON (NDJSON) server over a local Unix domain so
 `
 
 @(private = "file")
-HELP_SERVE_FOOT :: `Note: Binds owner-only (0600) and denies file paths, jq imports, and external $ref loads
-      unless --allow-files is passed.
+HELP_SERVE_FOOT :: `Note: Binds owner-only (0600) and denies file paths, jq imports, and external $ref loads unless --allow-files is passed.
 `

@@ -34,18 +34,19 @@ edit_collect_record_spans :: proc(
 	stderr_w: io.Writer,
 	ci_rep: ^CI_Report,
 	alloc: runtime.Allocator,
+	no_snippet := false,
 ) -> (spans: [dynamic]Edit_Span, ok: bool) {
 	spans, _ = make([dynamic]Edit_Span, alloc)
-	it, open_ok := rec_loop_open(src, sp, fr, ro, false, disp, io.Writer{} if ci_rep != nil else stderr_w, alloc)
+	it, open_ok := rec_loop_open(src, sp, fr, ro, false, disp, io.Writer{} if ci_rep != nil else stderr_w, alloc, no_snippet = no_snippet)
 	if !open_ok {
-		if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.open_err, src, sp) }
+		if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.open_err, src, sp, no_snippet = no_snippet) }
 		delete(spans)
 		return nil, false
 	}
 	defer rec_loop_close(&it)
 	for _, rinfo, err in rec_loop_next(&it) {
 		if err != nil {
-			_ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp)
+			_ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp, no_snippet = no_snippet)
 			delete(spans)
 			return nil, false
 		}
@@ -60,7 +61,7 @@ edit_collect_record_spans :: proc(
 		}
 	}
 	if it.tail_err != nil {
-		if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.tail_err, src, sp) }
+		if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.tail_err, src, sp, no_snippet = no_snippet) }
 		delete(spans)
 		return nil, false
 	}
@@ -139,11 +140,13 @@ edit_run_doc :: proc(
 		clear(&parts)
 	}
 
+	no_snip := len(o.redact_paths) > 0
 	doc, berr := engine.build(src, sp, ro, alloc)
 	if berr != nil {
-		_ = report_tape_error(ci_rep, stderr_w, display, berr, src, sp, false, place_src, place_off)
+		_ = report_tape_error(ci_rep, stderr_w, display, berr, src, sp, false, place_src, place_off, no_snippet = no_snip)
 		return parts, false, false, EXIT_RUNTIME
 	}
+	root_is_flow := tape.style(&doc, tape.ROOT) == .Flow
 	ev: Edit_Eval_Ctx
 	if !edit_eval_ctx_init(&ev, o, sh, worker, display, alloc) {
 		tape.destroy_document(&doc)
@@ -213,7 +216,18 @@ edit_run_doc :: proc(
 				fmt.wprintln(stderr_w, "stury: error: out of memory")
 				return parts, false, false, EXIT_RUNTIME
 			}
-			wopts := make_write_opts(o, sp, 0 if (o.compact || (!single_doc && !o.indent_set)) else o.indent)
+			e_sp, ok_e := engine.entry_of_spec(sp)
+			indent_val := o.indent
+			if o.compact {
+				indent_val = 0
+			} else if !single_doc && !o.indent_set {
+				if ok_e && e_sp.family == .Yaml {
+					indent_val = 0 if root_is_flow else o.indent
+				} else {
+					indent_val = 0
+				}
+			}
+			wopts := make_write_opts(o, sp, indent_val)
 			if !single_doc { wopts.framing = .None }
 			ok, emsg := write_value_as_format(&ev.h, v, sp, wopts, &buf, {}, int(o.budget.depth), alloc)
 			if !ok {
@@ -223,7 +237,7 @@ edit_run_doc :: proc(
 				return parts, false, false, EXIT_RUNTIME
 			}
 			if !single_doc {
-				if e_sp, ok_e := engine.entry_of_spec(sp); !ok_e || !e_sp.binary {
+				if !ok_e || !e_sp.binary {
 					for len(buf) > 0 && (buf[len(buf) - 1] == '\n' || buf[len(buf) - 1] == '\r') {
 						pop(&buf)
 					}
@@ -335,18 +349,21 @@ edit_run_jq_on_value :: proc(
 	}
 	if end != .Done {
 		e := query.take_error(h)
+		is_budget := e.kind == .Budget || e.kind == .Depth || (e.kind == .Memory && o.budget.memory > 0)
 		msg := jq.error_message(h, &e, alloc)
 		query.destroy_error(h, &e)
 		if ci_rep != nil {
 			_ = ci_report_push(ci_rep, {
-				code       = "edit.error",
-				rule_name  = "Edit execution error",
+				code       = "edit.budget_exceeded" if is_budget else "edit.error",
+				rule_name  = "Edit budget exceeded" if is_budget else "Edit execution error",
 				level      = .Error,
 				file       = display,
 				detail_key = msg,
 				message    = msg,
 				exit_code  = EXIT_RUNTIME,
 			})
+		} else if is_budget {
+			fmt.wprintf(stderr_w, "stury: budget exceeded (%s): %s%s\n", display, msg, budget_flag_hint(o.budget, msg))
 		} else {
 			fmt.wprintf(stderr_w, "jq: error (at %s): %s\n", display, msg)
 		}
@@ -395,6 +412,15 @@ edit_one_file :: proc(
 	if !rok { return EXIT_RUNTIME if v.data_err else EXIT_OK, !v.data_err, false, false }
 	defer if !skip_release { input_view_release(&v) }
 	src := v.data
+	no_snip := len(o.redact_paths) > 0
+	if !o.raw_input && !o.slurp && e.family == .Json && fr == .Single && len(bytes.trim_space(src)) == 0 {
+		if ci_rep != nil {
+			_ = ci_record_empty_json(ci_rep, disp)
+		} else {
+			fmt.wprintf(stderr_w, "stury: parse error (%s): empty input\n", disp)
+		}
+		return EXIT_RUNTIME, false, false, false
+	}
 	ro := read_opts_of(o, sp, runner)
 	edited: []u8
 	defer if !skip_release { delete(edited, alloc) }
@@ -415,7 +441,7 @@ edit_one_file :: proc(
 		if ec != EXIT_OK { return ec, false, false, false }
 		edited = ed
 	} else if !e.tabular && (fr == .Lines || fr == .Seq) {
-		spans, sp_ok := edit_collect_record_spans(src, sp, fr, ro, disp, stderr_w, ci_rep, alloc)
+		spans, sp_ok := edit_collect_record_spans(src, sp, fr, ro, disp, stderr_w, ci_rep, alloc, no_snippet = no_snip)
 		if !sp_ok { return EXIT_RUNTIME, false, false, false }
 		rec_slices := make([dynamic][]u8, 0, len(spans), alloc)
 		outs := make([dynamic]Edit_Part, alloc)
@@ -440,9 +466,10 @@ edit_one_file :: proc(
 			src:     []u8,
 			stderr:  io.Writer,
 			ci_rep:  ^CI_Report,
+			no_snip: bool,
 			alloc:   runtime.Allocator,
 		}
-		rc := Rec_Cursor{recs = rec_slices[:], spans = spans[:], idx = 0, sp = sp, ro = ro, disp = disp, src = src, stderr = stderr_w, ci_rep = ci_rep, alloc = alloc}
+		rc := Rec_Cursor{recs = rec_slices[:], spans = spans[:], idx = 0, sp = sp, ro = ro, disp = disp, src = src, stderr = stderr_w, ci_rep = ci_rep, no_snip = no_snip, alloc = alloc}
 		saved_hooks := worker.hooks
 		if use_inputs {
 			worker.hooks.data = &rc
@@ -456,7 +483,7 @@ edit_one_file :: proc(
 				dv, berr, bok := build_doc_val(hp, rcopy, c.sp, c.ro, c.alloc, owns_src = true)
 				if berr != nil || !bok {
 					delete(rcopy, c.alloc)
-					if berr != nil { _ = report_tape_error(c.ci_rep, c.stderr, c.disp, berr, r, c.sp, false, c.src, s.lo) }
+					if berr != nil { _ = report_tape_error(c.ci_rep, c.stderr, c.disp, berr, r, c.sp, false, c.src, s.lo, no_snippet = c.no_snip) }
 					return query.NULL, true, .Error
 				}
 				return dv, true, .Ok
@@ -490,7 +517,7 @@ edit_one_file :: proc(
 		edited = joined
 	} else if edit_can_multi_doc(e, fr) {
 		// Support multi-doc YAML (`---`), concatenated JSON/JSONC/JSON5, and multi-item CBOR/Msgpack in `edit`.
-		recs, recs_ok := edit_collect_record_spans(src, sp, .Concatenated, ro, disp, stderr_w, ci_rep, alloc)
+		recs, recs_ok := edit_collect_record_spans(src, sp, .Concatenated, ro, disp, stderr_w, ci_rep, alloc, no_snippet = no_snip)
 		if !recs_ok { return EXIT_RUNTIME, false, false, false }
 		defer delete(recs)
 		if len(recs) <= 1 {
@@ -587,7 +614,9 @@ edit_error_text :: proc(err: engine.Edit_Error, alloc: runtime.Allocator) -> str
 		if e.group == .Layout_Conflict { return fmt.aprintf("%s (re-run with --reflow)", e.detail, allocator = alloc) }
 		if e.group == .Alias_Unshare { return fmt.aprintf("%s (re-run with --reflow; unshares this path only)", e.detail, allocator = alloc) }
 		return strings.clone(e.detail if e.detail != "" else "edit refused", alloc)
-	case tape.Fault, tape.Exceeded, tape.Bad_Option:
+	case tape.Exceeded:
+		return fmt.aprintf("budget exceeded: %s", exceeded_message(e.kind), allocator = alloc)
+	case tape.Fault, tape.Bad_Option:
 		return strings.clone("invalid edit target or syntax", alloc)
 	case runtime.Allocator_Error:
 		return strings.clone("out of memory", alloc)

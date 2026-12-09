@@ -291,6 +291,8 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .IR n ]
 [\-\-max\-request\-bytes
 .IR n ]
+[\-\-request\-timeout
+.IR ms ]
 [\-\-idle\-timeout
 .IR ms ]
 [\-\-conn\-timeout
@@ -312,8 +314,13 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .B stury completions
 .I bash|zsh|fish
 .br
+.B stury help
+[\fIsubcommand\fR] |
+.B stury help schema
+.I infer|sample|odin|check|diff
+.br
 .B stury
-\-h | \-V | \-\-build\-configuration
+\-h | \-\-help | \-V | \-\-version | \-\-build\-configuration
 .SH DESCRIPTION
 .B stury
 evaluates jq 1.8.2 filters, stateless SQL queries, RFC 9535 JSONPath
@@ -331,7 +338,7 @@ This page covers stury's subcommands, options, formats, and differences
 from jq.
 .PP
 A subcommand (\fBcheck\fR, \fBvalidate\fR, \fBfmt\fR, \fBedit\fR,
-\fBdiff\fR, \fBinspect\fR, \fBschema\fR, \fBconfig\fR, \fBserve\fR, or \fBcompletions\fR) is recognized when it is the first non\-option
+\fBdiff\fR, \fBinspect\fR, \fBschema\fR, \fBconfig\fR, \fBserve\fR, \fBcompletions\fR, or \fBhelp\fR) is recognized when it is the first non\-option
 argument before \-\- (unless \-f or \-\-from\-file appeared earlier).
 With no
 .I file
@@ -345,7 +352,7 @@ usage is printed to standard error and stury exits 2.
 .B check \fR(alias \fBvalidate\fR)
 Validates every input without running a filter and prints nothing on
 success.
-An empty or whitespace\-only JSON input exits 5 (\fBNo JSON text\fR),
+An empty or whitespace\-only JSON input exits 5 (\fBempty input\fR),
 except under \-\-seq where zero records pass.
 With \fB\-\-schema\fR \fIfile\fR, checks each input against a JSON Schema
 (Drafts 4, 6, 7, 2019\-09, 2020\-12, authored in JSON, YAML, or TOML),
@@ -442,14 +449,23 @@ types.
 \fB\-\-schema\fR, so \fBstury schema diff [\-\-compat ...] \fIold new\fR
 compares two schemas directly).
 .TP
+.B config \fR[\fB\-\-check\fR|\fB\-\-json\fR]
+Prints the resolved project configuration (\fIstury.toml\fR / \fI.stury.toml\fR),
+effective section settings, and rule counts (\fB\-\-json\fR for JSON output),
+or validates the config, schemas, and configured baseline (\fB\-\-check\fR,
+exiting 0 or 2).
+.TP
 .B serve \fR\-\-socket \fIpath\fR
 Runs a persistent line\-delimited JSON (NDJSON) server over a local Unix
 domain socket with a shared refcounted LRU cache for compiled jq, JSONPath,
 SQL, and schema programs (\fB\-\-max\-cache\fR, default 128; 0 disables).
+Once bound, prints \fBlistening on \fIpath\fR to standard error.
 It binds owner\-only (\fB0600\fR), refuses to clobber non\-socket paths or
 active listeners, and unlinks cleanly on \fBSIGINT\fR/\fBSIGTERM\fR or
 \fB\-\-idle\-timeout\fR.
 Server limits default to \fB\-\-max\-request\-bytes\fR 16 MiB,
+\fB\-\-request\-timeout\fR 10000 ms (per\-request evaluation timeout returning
+\fBTIMEOUT\fR; 0 disables),
 \fB\-\-conn\-timeout\fR 30000 ms (reads and writes), and
 \fB\-\-max\-conns\fR 16 (max 4096); per\-request budgets are clamped to
 server caps.
@@ -466,9 +482,18 @@ for JSON or \fB"output"\fR for non\-tabular text formats), \fBcheck\fR,
 .B completions \fIbash|zsh|fish\fR
 Prints shell completion scripts for \fBbash\fR, \fBzsh\fR, or \fBfish\fR
 to standard output, dynamically including all formats and options.
+.TP
+.B help \fR[\fIsubcommand\fR]
+Prints top\-level, per\-subcommand, or \fBschema\fR subverb usage
+(\fBstury help schema \fIinfer|sample|odin|check|diff\fR), wrapped to
+\fB$COLUMNS\fR or terminal width (default 80).
 .SH OPTIONS
 Single\-argument long options accept both \fB\-\-opt value\fR and
 \fB\-\-opt=value\fR.
+.TP
+\fB\-h\fR, \fB\-\-help\fR, \fB\-V\fR, \fB\-\-version\fR, \fB\-\-build\-configuration\fR
+Print usage, version string (\fBstury\-X.Y.Z\fR), or compiler/target/commit
+build configuration and exit 0.
 .SS Formats and Framing
 .TP
 .BI "\-\-from " format
@@ -551,6 +576,19 @@ Cannot combine with \fB\-\-jsonpath\fR, \fB\-\-xpath\fR, \fB\-\-css\fR, \fB\-\-s
 \fB\-\-raw\-input\fR, \fB\-\-each\fR, or non\-query subcommands other than
 \fBcheck \-\-filter\fR.
 .TP
+.B \-\-permissive
+Under \fB\-\-sql\fR, treat unknown column or table references as \fBNULL\fR
+instead of failing (unknown columns/tables error by default).
+.TP
+.B \-\-no\-file\-refs
+Disable SQL quoted file URI table loads (\fBFROM 'file.json'\fR) in direct
+\fB\-\-sql\fR and embedded \fB~sql(...)\fR.
+.TP
+\fB\-\-sample\fR \fIn\fR, \fB\-\-seed\fR \fIn\fR
+Uniformly reservoir\-sample \fIn\fR records (\fIn\fR >= 1) in original input
+order (skipping unchosen framed records without parsing); \fB\-\-seed\fR sets
+a deterministic PRNG seed for \fB\-\-sample\fR and \fBschema sample\fR.
+.TP
 .B \-\-xpath\fR, \fB\-\-xpath\-ns \fIprefix=uri\fR
 Evaluate a W3C XPath 1.0 query over XML, HTML, or any parsed document.
 \fB\-\-xpath\-ns\fR (repeatable) binds namespace prefixes.
@@ -622,8 +660,8 @@ Write the chosen execution plan pin as compact JSON (\fBroute\fR,
 \fBformat\fR) to \fIfile\fR.
 .TP
 .BI \-\-plan\-file " file"
-Verify that the chosen execution plan matches the JSON pin in \fIfile\fR;
-exit 1 on mismatch without executing.
+Verify that the chosen execution plan matches the JSON pin in \fIfile\fR
+(thread\-agnostic across \fB\-\-threads\fR); exit 1 on mismatch without executing.
 .TP
 .B \-\-skip\-bad
 In filter runs and \fBcheck\fR, report and skip bad records, continue
@@ -639,16 +677,20 @@ In \fBcheck \-\-schema \-\-quarantine\fR, valid records pass through to
 stdout.
 .TP
 .BI \-\-redact " /ptr"
-Repeatable RFC 6901 JSON Pointer redacting offending values (and omitting
-source snippets) at or below \fI/ptr\fR in \fB\-\-report lines\fR,
-\fB\-\-report problem\fR, \fB\-\-report json|sarif|github|gitlab|junit\fR,
-and \fB\-\-quarantine\fR messages.
+Repeatable RFC 6901 JSON Pointer.
+In \fBcheck\fR, redacts offending values (and omits source snippets) at or
+below \fI/ptr\fR across \fB\-\-report lines|problem|json|sarif|github|gitlab|junit\fR
+and \fB\-\-quarantine\fR.
+Also accepted on \fBfmt\fR, \fBedit\fR, and \fBdiff\fR, where it fails closed
+by suppressing raw source snippets on error messages.
 .TP
-.BI "\-\-baseline " file ", \-\-update\-baseline " file
+\fB\-\-baseline\fR \fIfile\fR, \fB\-\-update\-baseline\fR \fIfile\fR, \fB\-\-no\-baseline\fR, \fB\-\-baseline\-root\fR \fIdir\fR
 In \fBcheck\fR (and \fBschema check\fR), \fB\-\-update\-baseline\fR writes
 current findings with line\-independent SHA\-256 fingerprints to \fIfile\fR
 as sorted version\-1 JSON; \fB\-\-baseline\fR suppresses matching findings
-across all \fB\-\-report\fR formats and exits 0 if no new findings remain.
+across all \fB\-\-report\fR formats and exits 0 if no new findings remain;
+\fB\-\-no\-baseline\fR ignores a configured baseline for one run;
+\fB\-\-baseline\-root\fR overrides the path root used for fingerprints and reports.
 .SS Format\-Specific Options
 .TP
 \fB\-\-delimiter\fR \fIc\fR, \fB\-\-comment\fR \fIc\fR, \fB\-\-no\-header\fR, \fB\-\-infer\fR, \fB\-\-ragged\fR, \fB\-\-lazy\-quotes\fR
@@ -674,6 +716,10 @@ XML options: repeated\-element array normalization (\fBschema\fR requires
 URI schemes and symlink escapes are forbidden without fallback), and undeclared
 entity handling.
 .TP
+.B \-\-non\-finite
+Tolerate \fBNaN\fR, \fBInfinity\fR, and \fB\-Infinity\fR tokens in JSON and
+JSONC input.
+.TP
 \fB\-\-compress\fR \fInone|gz|zst|lz4|auto\fR, \fB\-\-compress\-level\fR \fI1..9\fR, \fB\-\-decompress\fR \fIauto|none|gz|zst|zlib|lz4|bz2|xz\fR, \fB\-\-zstd\-dict\fR \fIfile\fR
 Output compression (default \fBnone\fR; refuses writing compressed binary bytes
 to a terminal; \fBauto\fR re\-compresses \fB\-\-in\-place\fR edits to the input's
@@ -683,8 +729,10 @@ decompression.
 .TP
 \fB\-\-encoding\fR \fIauto|utf\-8|utf\-16|utf\-16le|utf\-16be|utf\-32|utf\-32le|utf\-32be|latin1|windows\-1252\fR, \fB\-\-encoding\-lossy\fR
 Input character transcoding to UTF\-8 (rejected on binary \fB\-\-from\fR
-formats). \fB\-\-encoding\-lossy\fR substitutes U+FFFD for invalid byte
-sequences instead of failing.
+formats). \fBauto\fR detects UTF\-8/UTF\-16/UTF\-32 BOMs as well as
+\fBISO\-8859\-1\fR and \fBwindows\-1252\fR declared in XML prologs and HTML
+\fB<meta>\fR tags. \fB\-\-encoding\-lossy\fR substitutes U+FFFD for invalid
+byte sequences instead of failing.
 .TP
 \fB\-\-expansion\-limit\fR \fIn\fR
 Cap total expanded bytes from YAML aliases and internal DTD entities
@@ -698,11 +746,13 @@ ODS workbooks.
 Mutually exclusive; \fB\-\-no\-header\fR also applies to XLSX and ODS.
 .SS Editing, Formatting, Diff, and Schema Options
 .TP
-.B \-i\fR, \fB\-\-in\-place
+.B \-i\fR, \fB\-\-in\-place\fR, \fB\-\-recursive\fR, \fB\-\-yes
 In \fBfmt\fR and \fBedit\fR, atomically rewrite each regular file via a
 temp file and rename.
 Refuses symlinks, special files, stdin (\fB\-\fR), and cross\-format
 \fB\-\-to\fR.
+Passing a directory with \fB\-i\fR requires \fB\-\-recursive\fR (and prompts
+on a terminal unless \fB\-\-yes\fR is set).
 .TP
 .B \-\-check
 In \fBfmt\fR and \fBedit\fR, write nothing to stdout, name files that would
@@ -719,8 +769,9 @@ previews structural and fact changes without writing the edited document.
 Mutually exclusive with \fB\-i\fR/\fB\-\-in\-place\fR and structured CI
 \fB\-\-report\fR formats.
 .TP
-\fB\-\-patch\fR, \fB\-\-set\fR, \fB\-\-position\fR, \fB\-\-key\fR \fI[path=]member\fR, \fB\-\-facts\fR, \fB\-\-json\fR, \fB\-\-shape\fR, \fB\-\-compat\fR \fImode\fR
-Options for \fBdiff\fR (XML and HTML attributes are compared by default
+\fB\-\-patch\fR, \fB\-\-merge\-patch\fR, \fB\-\-set\fR, \fB\-\-position\fR, \fB\-\-key\fR \fI[path=]member\fR, \fB\-\-facts\fR, \fB\-\-json\fR, \fB\-\-shape\fR, \fB\-\-compat\fR \fImode\fR
+Options for \fBdiff\fR (and RFC 6902 \fB\-\-patch\fR / RFC 7396 \fB\-\-merge\-patch\fR
+for \fBedit\fR; XML and HTML attributes are compared by default
 and render as \fB.&attr\fR; \fB\-\-facts\fR adds comments, tags, and
 anchors, and also reports dropped facts in \fBfmt\fR).
 .TP
@@ -734,7 +785,7 @@ JUnit XML \fBjunit\fR across \fBcheck\fR, \fBdiff \-\-compat\fR,
 \fB\-\-ranges\fR, \fB\-\-count\fR \fIn\fR, \fB\-\-seed\fR \fIn\fR, \fB\-\-invalid\fR, \fB\-\-comments\fR, \fB\-\-package\fR \fIname\fR
 Options for \fBschema infer\fR / \fBdiff \-\-shape\fR (\fB\-\-ranges\fR),
 \fBschema sample\fR (\fB\-\-count\fR, \fB\-\-seed\fR, \fB\-\-invalid\fR,
-\fB\-\-comments\fR), and \fBschema odin\fR/\fBgen\fR (\fB\-\-package\fR).
+\fB\-\-comments\fR), and \fBschema odin\fR (\fB\-\-package\fR).
 .SS Parallelism and Budgets
 .TP
 .BI \-\-threads " n"
@@ -743,9 +794,11 @@ Defaults to scaling with available cores on large inputs and multi\-file
 runs; \fB\-\-threads 1\fR disables worker threads.
 .TP
 \fB\-\-max\-depth\fR \fIn\fR, \fB\-\-max\-memory\fR \fIn\fR, \fB\-\-max\-steps\fR \fIn\fR, \fB\-\-max\-nodes\fR \fIn\fR
-Resource budgets for container nesting depth (default 10000), query heap
-bytes, evaluator steps, and document tape nodes (all three unlimited by
-default; decompression defaults to 256 MiB).
+Resource budgets for container nesting depth (default 10000), evaluation
+heap bytes (allocator budget, not hard process RSS; decompression defaults
+to 256 MiB, and \fBfmt\fR guards output amplification at max(64 MiB, 100x
+input)), evaluator steps, and visited document nodes including flat array
+elements (all three unlimited by default).
 In parallel runs, \fB\-\-max\-memory\fR applies per worker, and
 memory\-mapped (\fBmmap\fR) input files do not count toward the heap
 budget.

@@ -2,7 +2,7 @@
 
 `stury` queries, edits, validates, and converts structured data from the command line using jq, SQL, JSONPath, XPath, or CSS across JSON, YAML, TOML, XML, HTML, CSV, CBOR, MessagePack, Arrow, Parquet, and spreadsheet formats. Diagnostic messages start with `stury:` (filter errors use `jq:` where matching jq), and exit codes match jq 1.8.2 ([Errors and exit codes](#errors-and-exit-codes)).
 
-Besides running filters, `stury` has nine subcommands:
+Besides running filters, `stury` has ten subcommands:
 
 - **`stury check`** (alias `validate`): validates syntax, duplicate-key policy, and optional JSON Schema, SQL DDL, XSD, or DTD schemas, with `lines`, `basic`, RFC 9457 `problem`, structured `json`, SARIF v2.1.0 (`sarif`), GitHub Actions (`github`), GitLab Code Quality (`gitlab`), or JUnit XML (`junit`) reports, plus `--baseline` / `--update-baseline` suppression.
 - **`stury fmt`**: reformats or transcodes inputs across formats, optionally validating against a schema first, with `--in-place`, `--check`, and unified `--diff` (`-d`).
@@ -13,6 +13,9 @@ Besides running filters, `stury` has nine subcommands:
 - **`stury config`**: prints or validates the active project configuration (`stury.toml` / `.stury.toml`).
 - **`stury serve`**: runs a persistent line-delimited JSON (NDJSON) server over a local Unix domain socket with LRU caching for compiled filters and schemas.
 - **`stury completions`**: prints shell completion scripts for `bash`, `zsh`, or `fish` to stdout.
+- **`stury help`**: prints top-level or per-subcommand usage (`stury help [subcommand]`, `stury help schema <verb>`).
+
+**Contents:** [Quick examples](#quick-examples) · [Positional arguments and subcommands](#positional-arguments-and-subcommands) · [Options](#options) · [Formats](#supported-formats) · [Subcommands](#subcommands) · [Project configuration](#project-configuration-sturytoml--sturytoml) · [Builtins beyond jq 1.8.2](#builtins-beyond-jq-182) · [Errors and exit codes](#errors-and-exit-codes) · [Differences from jq 1.8.2](#differences-from-jq-182)
 
 The examples assume `stury` is on `PATH`. Otherwise build `build/stury` with `make build-cli`.
 
@@ -86,11 +89,14 @@ stury schema check [CHECK OPTIONS] [FILE...]
 stury schema diff [DIFF OPTIONS] ...
 
 stury serve --socket PATH [--max-cache N] [--max-request-bytes N]
-            [--idle-timeout MS] [--conn-timeout MS] [--max-conns N] [--allow-files]
-            [--dups POLICY] [--schema-ref DIR] [--schema-draft D]
-            [--format-assert] [-L DIR]... [BUDGET OPTIONS] [--config FILE|--no-config]
+            [--request-timeout MS] [--idle-timeout MS] [--conn-timeout MS]
+            [--max-conns N] [--allow-files] [--dups POLICY] [--schema-ref DIR]
+            [--schema-draft D] [--format-assert] [-L DIR]... [BUDGET OPTIONS]
+            [--config FILE|--no-config]
 
 stury completions <bash|zsh|fish>
+
+stury help [SUBCOMMAND] | stury help schema <infer|sample|odin|check|diff>
 
 stury -h | -V | --build-configuration
 ```
@@ -98,6 +104,8 @@ stury -h | -V | --build-configuration
 </details>
 
 ## Quick examples
+
+All file-based examples below use sample files shipped in [docs/demo/files/](demo/files/).
 
 ```sh
 # Query JSON with jq
@@ -108,42 +116,42 @@ echo '{"items": [{"name": "a", "n": 2}, {"name": "b", "n": 8}]}' \
   | stury --jsonpath '$.items[?@.n > 5].name'
 
 # Query any format with stateless SQL (JOINs, window functions, WITH RECURSIVE, subqueries, PIVOT/UNPIVOT, DESCRIBE/SUMMARIZE, ~jq/~jsonpath/~css/~xpath embeds)
-stury --infer --sql "SELECT dept, SUM(salary) AS total, RANK() OVER (ORDER BY SUM(salary) DESC) AS rnk FROM input GROUP BY dept" --to markdown employees.csv
-stury --sql "SELECT u.name, o.total FROM 'users.json' AS u JOIN 'orders.csv' AS o ON u.id = o.uid" --infer --to table
+stury --infer --sql "SELECT country, SUM(population) AS total, RANK() OVER (ORDER BY SUM(population) DESC) AS rnk FROM input GROUP BY country" --to markdown docs/demo/files/cities.csv
+stury --sql "SELECT s.name, o.owner FROM ~jq('.services[]') AS s JOIN 'docs/demo/files/owners.csv' AS o ON s.team = o.team" --to table docs/demo/files/services.yaml
 
 # Query XML with W3C XPath 1.0 or HTML with CSS pup display specifiers
-stury --xpath --xpath-ns a=http://www.w3.org/2005/Atom '//a:entry/a:title/text()' feed.xml
-stury --css 'a.nav json{}' page.html
+stury --xpath --xpath-ns a=http://www.w3.org/2005/Atom '//a:entry/a:title/text()' docs/demo/files/feed.xml
+stury --css 'a.story json{}' docs/demo/files/page.html
 
-# Inspect Parquet, Arrow, XLSX, ODS, or CSV schema & metadata
-stury inspect events.parquet
+# Inspect CSV/Parquet/Arrow/XLSX/ODS schema & metadata
+stury inspect docs/demo/files/cities.csv
 
 # Wrap multi-key JSON or query streams into valid XML with --root
 echo '{"a":1,"b":2}' | stury fmt --to xml --root record
 
-# Compress output with Zstd / Gzip / LZ4 or transcode UTF-16/Windows-1252 input
-stury fmt --to json --compress zst --compress-level 6 data.yaml > data.json.zst
-stury --encoding windows-1252 '.[]' legacy.csv
+# Compress output with Zstd / Gzip / LZ4 or transcode Latin-1/Windows-1252/UTF-16 input
+stury fmt --to json --compress zst --compress-level 6 docs/demo/files/deploy.yaml > /tmp/deploy.json.zst
+printf 'name\ncaf\xe9\n' | stury --from csv --encoding windows-1252 '.'
 
 # Validate strict RFC 8259 JSON
 printf '{"foo": 01}' | stury check
 # stury: parse error: <stdin>:1:10: Leading zero in a number
 
 # Convert TOML to an aligned terminal table or Markdown pipe table
-stury fmt --to table config.toml
-stury --from csv 'select(.score | tonumber >= 90)' --to markdown scores.csv
+# (note: a single object renders as a two-column key|value table; multiple rows render one column per field)
+stury fmt --to table docs/demo/files/server.toml
+stury --infer 'select(.population >= 500000)' --to markdown docs/demo/files/cities.csv
 
 # Edit a JSONC or YAML file in place while keeping comments and untouched layout
-stury edit -i '.version = "0.4.2"' config.jsonc
+stury edit '.port = 9090' docs/demo/files/config.jsonc
 
-# Join a CSV table against a JSON lookup file (--infer types CSV cells so
-# numeric user_id columns match integer JSON ids; CSV columns are strings by default)
-stury --infer --with users=users.json 'left_join($users; .user_id; .id)' events.csv
+# Join a YAML file against a CSV lookup table (CSV columns are strings by default; add --infer to type them)
+stury --with o=docs/demo/files/owners.csv '.services[] | left_join($o; .team; .team)' docs/demo/files/services.yaml
 ```
 
 ## Positional arguments and subcommands
 
-Subcommands (`check`, `validate`, `fmt`, `edit`, `diff`, `inspect`, `schema`, `config`, `serve`, `completions`) are recognized when one is the first non-option argument before `--` (unless `-f` / `--from-file` appeared earlier, in which case that argument is the filter file).
+Subcommands (`check`, `validate`, `fmt`, `edit`, `diff`, `inspect`, `schema`, `config`, `serve`, `completions`, `help`) are recognized when one is the first non-option argument before `--` (unless `-f` / `--from-file` appeared earlier, in which case that argument is the filter file).
 
 For filter execution:
 
@@ -153,7 +161,7 @@ For filter execution:
 | no `FILTER` | runs `.` (or `$` under `--jsonpath`, `SELECT * FROM _` under `--sql`) |
 | no `FILTER` and both stdin and stdout are terminals | prints short usage to stderr and exits `2` |
 
-`stury check` with no `FILE` and both stdin and stdout attached to a terminal prints `check` usage to stderr and exits `2`.
+`stury check` (without an active `stury.toml`) and `stury fmt` with no `FILE` when stdin is a terminal print a short usage hint (including `-` for explicit stdin) to stderr and exit `2`. Empty piped stdin (`/dev/null`) produces zero records (exit `0`) in query mode matching jq 1.8.2, and fails consistently with `empty input` (exit `5`) in `check`, `fmt`, and `edit` (except `check --seq`, where zero records pass).
 
 Long options taking a single argument accept both `--opt VALUE` and `--opt=VALUE`.
 
@@ -174,7 +182,7 @@ jq's deprecated `--argfile` flag and internal test/debug flags (`--run-tests`, `
 | `--from FORMAT` | Input format (default `json`, or inferred from file extension). |
 | `--to FORMAT` | Output format (default `json`; `fmt` defaults to the input format). Also accepts `table` and `markdown` (`md`). |
 | `--seq` | Read/write RFC 7464 JSON text sequences (`0x1E`-delimited records). Applies to JSON input only. Matching RFC 7464 and `jq --seq`, query mode warns and ignores malformed/abandoned records (exit `0`, or `4` under `-e` with no output), whereas `stury check --seq` strictly validates and exits `5`. |
-| `--dups POLICY` | Duplicate object/map key handling: `default` (format default), `last`, `first`, `all`, or `refuse`. Under `all`, `fmt` and `check` preserve all duplicate keys, while query evaluation follows jq's unique-key map semantics (last value wins) consistently across JSON and `--to` targets. |
+| `--dups POLICY` | Duplicate object/map key handling: `default` (format default), `last`, `first`, `all`, or `refuse`. Default semantics by context: **JSON / JSONC / JSON5 / NDJSON / YAML** default to last-wins in query and `check` (pass `--dups refuse` to fail on duplicates); **TOML / CBOR / MessagePack / CSV & TSV header columns** refuse duplicate keys/headers by default (pass `--dups last` or `--dups first` explicitly to allow duplicate CSV headers). Under `all`, `fmt` and `check` preserve all duplicate keys, while query evaluation follows jq's unique-key map semantics (last value wins) consistently across JSON and `--to` targets. |
 
 #### Supported formats
 
@@ -209,16 +217,17 @@ Format names are case-insensitive. When `--from` is omitted, each named file's e
 | Aligned table | `table` (`--to` only) | — | Plain-text aligned columns with automatic right-alignment of numeric columns. |
 | Markdown table | `markdown`, `md` (`--to` only) | — | GitHub-Flavored Markdown pipe table. |
 
-Binary output (`--to cbor*`, `--to msgpack*`, `--to arrow*`, `--to parquet`, `--to xlsx`, `--to ods`) is refused with exit `2` when stdout is a terminal; redirect or pipe stdout instead. Text formatting flags (`-r`, `-j`, `--raw-output0`, `-a`, `-C`, `-c`, `--indent`, `--tab`, `--seq`) cannot be combined with binary or tabular `--to` targets; `-r`, `-j`, `--raw-output0`, `-C`, and `--where` apply only to single-document JSON output; and `--to ndjson` refuses `--tab` or `--indent` values greater than `0`.
+Binary output (`--to cbor*`, `--to msgpack*`, `--to arrow*`, `--to parquet`, `--to xlsx`, `--to ods`) is refused with exit `2` when stdout is a terminal; redirect or pipe stdout instead. Text formatting flags (`-r`, `-j`, `--raw-output0`, `-a`, `-C`, `-c`, `--indent`, `--tab`, `--seq`) cannot be combined with binary or tabular `--to` targets; `-r`, `-j`, `--raw-output0`, `-C`, and `--where` apply only to single-document JSON output; and `--to ndjson` refuses `--tab` or `--indent` values greater than `0` because NDJSON requires one compact JSON value per line.
 
 On columnar formats (`parquet`, `arrow`, `arrow:stream`), column-pruned scans and projection queries skip unread column chunks without decoding or judging their contents; use `stury check` or a full read (`-s` or a whole-row query) to validate every column.
 
 #### Format boundaries and known limitations
 
 - **Rewrite-only formats:** Parquet, Arrow IPC (`arrow`, `arrow:stream`), XLSX, and ODS are read, convert, and rewrite-only; they are not splice-edited by `stury edit` (rewrite whole outputs with `--to` or `fmt`).
-- **Parquet rewrite typing:** Writing Parquet maps values through stury's core data model, so rewriting an existing Parquet file normalizes narrow and temporal types (such as `date32`, `int8`, `float32`, and `map`).
+- **Parquet typing and empty output:** Writing Parquet maps values through stury's core data model, so rewriting an existing Parquet file normalizes narrow and temporal types (such as `date32`, `int8`, `float32`, and `map`). Legacy Spark/Hive `INT96` timestamps and `FLOAT16` values are returned as raw bytes (base64 in JSON), and `DECIMAL256` columns are currently unsupported. Writing `--to parquet` with zero inferable columns (e.g. an empty `[]` stream) is refused with exit `5` rather than emitting an unreadable 0-column Parquet file; `--to arrow` emits a valid 0-row Arrow IPC file.
 - **Arrow IPC:** Dictionary-encoded batches are not supported.
-- **XML/HTML attributes on conversion:** XML and HTML attributes drop when converting to JSON (and other targets without attribute support); pass `fmt --facts` to report dropped facts on stderr, or project attributes explicitly with `.&attr` / `.@attrs`.
+- **DSV / TSV dialect and edits:** TSV uses backslash escapes (`\t`, `\n`, `\r`, `\\`) rather than RFC 4180 double-quote escaping. Under `--ragged`, extra cells beyond the header receive 0-based stringified column keys (`"3"`, `"4"`, ...). In lossless `stury edit` on CSV/TSV, deleting a field (`del(.col)`) blanks the cell while keeping the header column; column reordering and adding new columns are not supported in lossless mode.
+- **XML/HTML attributes and namespaces on conversion:** XML and HTML attributes drop when converting to JSON (and other targets without attribute support); `fmt` prints a `dropped attributes` note on stderr automatically (use `--facts` to report all dropped facts, or project attributes explicitly with `.&attr` / `.@attrs`). Converting XML with prefixed names (`<p:a>`) through JSON drops `xmlns:p` declarations, so converting back `--to xml` refuses unbound prefixes with an explicit error.
 - **Record-level streaming:** Streaming is record-level (NDJSON, `--seq`, CSV/TSV, multi-doc YAML, CBOR/MessagePack sequences, Parquet row groups), not arbitrary single-document input streaming. Single-document inputs are loaded whole.
 
 #### Table and Markdown output (`--to table`, `--to markdown`)
@@ -270,7 +279,7 @@ Passing `--xml-arrays`, `--unread-entities`, `--yaml-schema`, `--merge-keys`, or
 | `--compress-level N` | Compression level `1..9` for `--compress gz\|zst\|lz4` (default `3` for `zst`, `6` for `gz`). |
 | `--decompress MODE` | Input decompression mode: `auto` (default: sniffs magic bytes for `gz`, `zst`, `zlib`, `lz4`, `bz2`, `xz`), `none`, `gz`, `zst`, `zlib`, `lz4`, `bz2`, or `xz`. |
 | `--zstd-dict FILE` | Load a formatted (RFC 8878 §5) or raw content Zstandard dictionary for both Zstd decompression and `--compress zst` output. |
-| `--encoding NAME` | Input character encoding: `auto` (default: preserves UTF-8 and auto-transcodes UTF-16/UTF-32 BOM inputs), `utf-8`, `utf-16`, `utf-16le`, `utf-16be`, `utf-32`, `utf-32le`, `utf-32be`, `latin1`/`iso-8859-1`, or `windows-1252`/`cp1252`. Rejected for binary `--from` formats. |
+| `--encoding NAME` | Input character encoding: `auto` (default: preserves UTF-8 and auto-transcodes UTF-16/UTF-32 BOM inputs and XML/HTML documents declaring `ISO-8859-1`/`latin1`/`windows-1252`), `utf-8`, `utf-16`, `utf-16le`, `utf-16be`, `utf-32`, `utf-32le`, `utf-32be`, `latin1`/`iso-8859-1`, or `windows-1252`/`cp1252`. Rejected for binary `--from` formats. |
 | `--encoding-lossy` | Replace invalid byte sequences with U+FFFD during decoding instead of failing with a parse/encoding error. |
 
 ### Query modes and diagnostics
@@ -282,6 +291,7 @@ Passing `--xml-arrays`, `--unread-entities`, `--yaml-schema`, `--merge-keys`, or
 | `--xpath` | Evaluate a W3C XPath 1.0 query over XML, HTML, or any parsed document (honoring HTML ASCII case folding, `-c`, `-r`, `--to`, `--root`, `--each`, multi-file, and stdin). Mutually exclusive with `--jsonpath`, `--sql`, and `--css`. |
 | `--xpath-ns P=URI` | Bind XML namespace prefix `P` to `URI` for `--xpath` queries (repeatable). Requires `--xpath`. |
 | `--css` | Evaluate a CSS selector query with optional `pup`-style display specifiers (`text{}`, `attr{name}`, `json{}`, `html{}`) over HTML or XML documents (e.g. `stury --css 'a.nav json{}' page.html`). Mutually exclusive with `--jsonpath`, `--sql`, and `--xpath`. |
+| `--permissive` | Under `--sql`, treat unknown column or table references as `NULL` instead of failing (unknown columns/tables error by default). |
 | `--no-file-refs` | Disable SQL quoted file URI table loads (`FROM 'file.json'`) in direct `--sql` and embedded `~sql(...)`. |
 | `--sample N` | Uniformly reservoir-sample `N` records (`N >= 1`) using Li's Algorithm L (skipping unchosen framed records without parsing) and emit winners in original input order. Pair with `--seed N` for reproducible sampling. |
 | `--seed N` | Deterministic PRNG seed for `--sample N` and `schema sample`. |
@@ -291,14 +301,14 @@ Passing `--xml-arrays`, `--unread-entities`, `--yaml-schema`, `--merge-keys`, or
 | `--each` | Run the query independently on each file and prefix each output line with `FILE:` (colored when color output is active). With `-e`, exits non-zero if any file fails. |
 | `--no-filename` | Suppress the `FILE:` prefix of `--each` (required when combining `--each` with binary `--to`). |
 | `-g GLOB`, `--glob GLOB` | Repeatable gitignore-syntax glob filter when walking directories (`*`, `?`, `[...]`, `**`, leading `!` to exclude, trailing `/` for directories only, leading/internal `/` anchored to the walk root). Positive globs override extension filtering; excluding globs skip matching files or whole directories. |
-| `--files-from FILE` | Read input paths (newline- or NUL-separated; empty lines skipped) from `FILE`, or `-` for standard input, appended after positional `FILE` arguments. |
-| `--no-ignore` | Disable `.gitignore`, `.ignore`, `.sturyignore`, `.git/info/exclude`, and global git excludes when walking directories; `[files].exclude` from `stury.toml` is still honoured. |
+| `--files-from FILE` | Read input paths (newline- or NUL-separated; empty lines skipped) from `FILE`, or `-` for standard input. Positional `FILE` arguments run first, followed by list entries resolved relative to the current working directory (not the list file's directory). |
+| `--no-ignore` | Disable `.gitignore`, `.ignore`, `.sturyignore`, `.git/info/exclude`, and global git excludes when walking directories; `[files].exclude` from `stury.toml` is still honoured (see [Project configuration](#project-configuration-sturytoml--sturytoml)). |
 | `--explain` | Print the resolved format, framing, demand analysis, chosen execution route, active optimization hint, and routing reasons to stderr, then run normally. |
 | `--plan-out FILE` | Write the chosen execution plan pin (`route`, `framing`, `parallel`, `hint`, `demand_kind`, `format`) as compact JSON to `FILE` (atomically, or `/dev/stdout` / `/dev/stderr`). |
-| `--plan-file FILE` | Verify that the chosen execution plan matches the JSON pin in `FILE`; on mismatch, print the diff to stderr and exit `1` without running. |
+| `--plan-file FILE` | Verify that the chosen execution plan matches the JSON pin in `FILE`; on mismatch, print the diff to stderr and exit `1` without running. Verification is thread-agnostic across `--threads` (a pin written at `--threads 8` verifies cleanly at `--threads 1`). |
 | `--skip-bad` | In filter runs and `check`: report bad records to stderr, skip them, continue processing, print a summary count to stderr, and exit `5` if any record was bad. Cannot combine with `--stream-errors`. |
 | `--quarantine FILE` | Implies `--skip-bad`. Write each rejected record (parse error or schema validation failure) as one JSONL object (`{"record":N,"at":"...","text":"...","problem":{...}}`) to `FILE`. In `check --schema --quarantine FILE`, valid records are passed through to stdout. |
-| `--redact /PTR` | Repeatable RFC 6901 JSON Pointer. Redacts offending values (and omits source snippets) at or beneath `/PTR` in `--report lines`, `--report problem`, `--report json|sarif|github|gitlab|junit`, and `--quarantine` error messages. |
+| `--redact /PTR` | Repeatable RFC 6901 JSON Pointer. In `check`, redacts offending values (and omits source snippets) at or beneath `/PTR` across `--report lines|problem|json|sarif|github|gitlab|junit` and `--quarantine`. Also accepted on `fmt`, `edit`, and `diff`, where it fails closed by omitting raw source snippets from error messages. |
 | `--baseline FILE` | In `check` / `schema check` (and `check --filter`), suppress findings whose line-independent SHA-256 fingerprint matches an entry in `FILE` (count-aware). Exits `0` if no new findings remain, `1` on new schema/filter failures, `5` on new syntax errors, `2` if `FILE` is missing or invalid. |
 | `--update-baseline FILE` | In `check` / `schema check` (and `check --filter`), write all current findings to `FILE` atomically as deterministic sorted version-1 JSON, pruning resolved entries, and exit `0`. |
 
@@ -308,9 +318,9 @@ Passing `--xml-arrays`, `--unread-entities`, `--yaml-schema`, `--merge-keys`, or
 | --- | --- |
 | `--threads N` | Worker thread count (`N >= 1`). Default scales automatically up to available cores on large inputs and multi-file runs; `--threads 1` runs purely on the calling thread. Output order and exit status are identical at every `N`. |
 | `--max-depth N` | Maximum container nesting depth (positive 32-bit integer; default `10000`). |
-| `--max-memory N` | Maximum heap memory budget in bytes for query evaluation (unlimited by default; decompression defaults to 256 MiB). In parallel runs, applies per worker; memory-mapped (`mmap`) input files do not count toward the heap budget. |
+| `--max-memory N` | Evaluation and allocator heap budget in bytes (not a hard process RSS cap; unlimited by default; decompression defaults to 256 MiB, and `fmt` also enforces an output amplification guard of `max(64 MiB, 100× input)` or `--max-memory` when lower). In parallel runs, applies per worker; memory-mapped (`mmap`) input files do not count toward the heap budget. |
 | `--max-steps N` | Maximum VM step budget for query evaluation (unlimited by default). |
-| `--max-nodes N` | Maximum tape node count per document (unlimited by default). |
+| `--max-nodes N` | Maximum visited node count per document, including flat array elements and skipped siblings (unlimited by default). |
 
 ### Multi-source joins
 
@@ -341,7 +351,7 @@ The format prefix in `NAME=[FORMAT:]PATH` is optional (e.g. `--with cfg=yaml:mer
 Validates every named file (or stdin) without running a filter. Prints nothing on success and exits `0`.
 
 - Plain JSON input (`--from json`, `.json`, or stdin) validates each document strictly against RFC 8259; concatenated streams of multiple JSON values (e.g. `[][]`, `{"a":1} "x"`) are accepted as multi-document JSON streams.
-- An empty or whitespace-only JSON input fails with `No JSON text` (exit `5`), except under `--seq` where zero records pass.
+- An empty or whitespace-only JSON input fails with `empty input` (exit `5`), except under `--seq` where zero records pass.
 - NDJSON, `--seq`, multi-document YAML, CBOR, and MessagePack streams are checked record by record. Large NDJSON files parallelize automatically across `--threads`.
 - CSV, TSV, and Plain DSV tables are validated as a whole document (an array of row objects, or an array of row arrays under `--no-header`). Pass `--infer` when validating against schemas with numeric or boolean cell types.
 - Parquet and Arrow (`arrow`, `arrow:stream`) inputs are validated across every column, unlike column-pruned projection queries which skip unread column chunks without judging their contents.
@@ -404,13 +414,14 @@ Reformats each input in canonical layout or transcodes to `--to FORMAT`.
 - Without `--to`, writes back in each input's own format.
 - TOML table keys are not indented by default; pass `--indent N` or `--tab` to indent keys under `[table]` headers.
 - YAML output preserves original plain keys during `fmt` and surgical `edit`, and quotes YAML 1.1 ambiguous words (such as `'y'`, `'yes'`, `'on'`) on synthesized or full-reflowed nodes for YAML 1.1 reader safety.
-- `-i` / `--in-place` rewrites each regular file atomically via a temporary file and rename (refuses symlinks, special files, stdin `-`, or a `--to` format differing from the file's format). When multiple files are processed, prints `stury: N of M files changed` to stderr.
-- `--check` writes nothing to stdout (unless combined with `--diff`), reports each file that would change on stderr (plus `stury: N of M files would change` for multiple files, or emits structured CI reports under `--report json|sarif|github|gitlab|junit`), and exits `1` if any file is not formatted.
+- `-i` / `--in-place` rewrites each regular file atomically via a temporary file and rename (refuses symlinks, special files, stdin `-`, or a `--to` format differing from the file's format). Running `-i` on a directory requires `--recursive` (and prompts on a terminal unless `--yes` is passed). When multiple files are processed, prints `stury: N of M files changed` to stderr.
+- `--check` writes nothing to stdout (unless combined with `--diff`), compares each file against stury's canonical formatter output (so valid but non-canonical files report `is not formatted`), reports each file that would change on stderr (plus `stury: N of M files would change` for multiple files, or emits structured CI reports under `--report json|sarif|github|gitlab|junit`), and exits `1` if any file is not formatted.
 - `-d` / `--diff` emits a standard POSIX unified diff (`--- <file>`, `+++ <file>`, `@@ ... @@` hunks with 3 lines of context) to stdout for every file that would change, without modifying any files (exits `0` alone, or `1` when combined with `--check`). Mutually exclusive with `--in-place` and structured CI `--report` formats.
 - `--schema FILE` validates every input (and every record in framed streams) before writing any output, leaving `--in-place` targets untouched on failure.
-- `--facts` prints a note on stderr if the target format had to drop source facts (for example, comments when converting JSONC to JSON).
+- `--facts` prints a note on stderr if the target format had to drop source facts (for example, comments when converting JSONC to JSON). Dropped XML/HTML attributes are also noted automatically on stderr when converting to non-attribute targets.
 - `--explain` prints the active config path/root and per-file formatting policy/matched rules to stderr before formatting.
 - Single-document target formats (`toml`, `xml`, `html`) refuse multiple documents on stdout (use `--in-place` to format multiple files independently).
+- Output size is bounded by `min(--max-memory, max(64 MiB, 100× input))` (or `max(64 MiB, 100× input)` when `--max-memory` is unset) to guard against deeply nested formatter amplification.
 
 ### `edit`
 
@@ -420,9 +431,9 @@ Applies a jq filter to each input and reconciles the result back onto the origin
 - Single-document formats require the filter to emit exactly 1 output (exit `5` otherwise).
 - Record-framed formats (NDJSON, `--seq`, CSV/TSV, `-R` raw lines, multi-doc YAML, CBOR/MessagePack streams) edit record by record: `empty` drops a record, multiple outputs insert records, and `-s` runs the filter once on the array of all records (requiring an array output).
 - `--reflow` permits container reformatting on layout conflicts and unsharing YAML anchors, aliases, or `<<` merge keys (refused without `--reflow`); only the edited path changes while other aliases keep their original value.
-- `-i` / `--in-place` rewrites regular files atomically; `--check` exits `1` if any file would change (and accepts `--report lines|json|sarif|github|gitlab|junit`); `-d` / `--diff` previews structural and fact changes without modifying files. Both `--in-place` and `--check` print a `stury: N of M files ...` summary to stderr when processing multiple files.
+- `-i` / `--in-place` rewrites regular files atomically (passing a directory requires `--recursive`, and `--yes` skips the interactive prompt); `--check` exits `1` if any file would change (and accepts `--report lines|json|sarif|github|gitlab|junit`); `-d` / `--diff` previews structural and fact changes without modifying files. Both `--in-place` and `--check` print a `stury: N of M files ...` summary to stderr when processing multiple files.
 - `-c`, `-S`, and `-a` apply to synthesized extra records, `-s` slurped output, and cross-format `--patch`/`--merge-patch --to` output; format-preserving edits keep existing layout and key order, using `--indent N` / `--tab` only for newly inserted or reflowed containers.
-- `--to` is supported with `--patch` and `--merge-patch` (for jq filter edits, each file is written in its own format).
+- `--to` is supported with `--patch` and `--merge-patch` (for jq filter edits, each file is written in its own format; cross-format `--patch`/`--merge-patch` prints a stderr note when source comments or attributes are dropped).
 
 ### `diff`
 
@@ -440,7 +451,9 @@ Four modes:
 
 ### `inspect`
 
-Inspects structural and storage metadata of columnar, spreadsheet, and delimited files without decoding full row payloads, emitting structured JSON (honoring `-c`, `--indent`, `--tab`, `-S`, `--to`, directory walks, multi-file input with a `"file"` field, and stdin auto-detection):
+Inspects structural and storage metadata of columnar, spreadsheet, and delimited files without decoding full row payloads, emitting structured JSON (honoring `-c`, `--indent`, `--tab`, `-S`, `--to`, directory walks, and stdin auto-detection):
+
+- Single-file / stdin input emits one JSON object; multiple files emit one JSON object per line (NDJSON) with an added `"file"` field.
 
 - **Parquet**: format version, `created_by`, `num_rows`, `num_row_groups`, total compressed/uncompressed byte counts, per-column schema & statistics (`path`, `physical_type`, `logical_type`, `nullable`, `repeated`, `null_count`, `encodings`, `codec`, `min`, `max`), `row_groups`, and `key_value_metadata`.
 - **Arrow IPC (`arrow`, `arrow:stream`)**: `is_file`, `num_rows`, `num_batches`, column schema tree (`name`, `type`, `nullable`, `null_count`, `children`), and `batches`.
@@ -450,7 +463,7 @@ Inspects structural and storage metadata of columnar, spreadsheet, and delimited
 
 ### `schema`
 
-- `stury schema infer [FILE...]`: infers a JSON Schema (Draft 2020-12) from one or more inputs. `--ranges` records observed numeric min/max and string/array length bounds; `--infer` types CSV/TSV/XML/HTML scalars; `--to` writes the inferred schema in any supported format.
+- `stury schema infer [FILE...]`: infers a JSON Schema (Draft 2020-12) from one or more inputs. `--ranges` records observed numeric min/max and string/array length bounds; `--infer` types CSV/TSV/XML/HTML scalars; `--to` writes the inferred schema in any data output format (e.g. `json`, `yaml`, `toml`, not `ddl`).
 - `stury schema sample SCHEMA`: generates `--count N` (default `1`) deterministic values seeded by `--seed N` (default `0`). `--invalid` generates values that fail the schema; `--comments` writes schema `description` fields as comments when the `--to` format supports comments (`jsonc`, `json5`, `yaml`, `toml`, `xml`, `html`, or DSV with `--out-comment`). Exits `1` if no satisfying (or failing) sample can be constructed.
 - `stury schema odin SCHEMA`: generates Odin struct definitions and a `stury:lib/schema/model` registration procedure. `--package NAME` sets the package name (default: snake_case stem of the schema filename). Exits `1` if the schema uses a keyword that cannot be represented in Odin types.
 - `stury schema check ...`: alias for `stury check`.
@@ -507,16 +520,33 @@ lang = "jq"
 - **Root anchoring:** All relative paths and globs inside `stury.toml` anchor to the config file's directory (`config_dir`), which also anchors baseline fingerprints and CI report paths (`sarif`, `json`, `github`, `gitlab`, `junit`). Pass `--baseline-root DIR` to override the report/baseline root explicitly.
 - **No-arg project walk:** When a config is loaded and stdin is a terminal or `/dev/null` (CI runners), `stury check`, `stury fmt --check`, and `stury fmt --diff` walk `.` automatically; piped stdin (`echo '{}' | stury check`) continues validating stdin, and `stury fmt -i` still requires an explicit path.
 - **Strict validation:** Unknown keys are refused with `"did you mean"` suggestions and `file:line:col` snippets; remote schema URIs (`http://`, `https://`, `schemastore:`) are refused in favor of local paths.
+- **Ignore-file and preview/JSON flag matrices:**
+
+| Flag / setting | VCS & `.sturyignore` files | `[files].exclude` in `stury.toml` |
+| --- | --- | --- |
+| default (`respect_gitignore = true`) | applied | applied |
+| `respect_gitignore = false` | skipped | applied |
+| `--no-ignore` | skipped | applied |
+| `--no-config` | applied | ignored (no config loaded) |
+
+| Subcommand | Diff preview | Structured JSON output |
+| --- | --- | --- |
+| `check` | — | `--report json` (also `basic`, `problem`, `sarif`, `gitlab`, `junit`, `github`) |
+| `fmt` | `-d` / `--diff` | `--check --report json` |
+| `edit` | `-d` / `--diff` | `--check --report json` |
+| `diff` | default output | `--json` (or `--compat ... --report json`) |
+| `config` | — | `--json` |
 
 ### `serve`
 
-Runs a persistent line-delimited JSON (NDJSON) server over a local Unix domain socket (`stury serve --socket PATH`). Keeping one process alive avoids repeated startup and filter or schema compilation across calls from scripts, editors, and local tools.
+Runs a persistent line-delimited JSON (NDJSON) server over a local Unix domain socket (`stury serve --socket PATH`). Keeping one process alive avoids repeated startup and filter or schema compilation across calls from scripts, editors, and local tools. Once bound, prints `listening on <socket>` to stderr.
 
 **Options:**
 
 - `--socket PATH` (required): Unix domain socket path. Binds with owner-only permissions (`0600`). Refuses to unlink an existing path unless it is a stale socket (`S_ISSOCK` with `ECONNREFUSED`), never clobbering regular files or active listeners. Unlinks cleanly on `SIGINT`/`SIGTERM` or `--idle-timeout`.
 - `--max-cache N` (default `128`): total refcounted LRU cache entries shared across compiled jq, JSONPath, SQL, and schema programs (`0` disables caching).
 - `--max-request-bytes N` (default `16777216`, 16 MiB): maximum NDJSON request line length before returning `REQUEST_TOO_LARGE` and closing the connection.
+- `--request-timeout MS` (default `10000`, 10s; `0` disables): per-request evaluation timeout in milliseconds, returning `TIMEOUT` on expiry.
 - `--idle-timeout MS` (default `0`, disabled): exit cleanly after `MS` milliseconds with zero active connections.
 - `--conn-timeout MS` (default `30000`, `0` disables): per-connection read/write idle timeout in milliseconds.
 - `--max-conns N` (default `16`, max `4096`): maximum concurrent client connections.
@@ -535,7 +565,11 @@ Runs a persistent line-delimited JSON (NDJSON) server over a local Unix domain s
 - `{"id":..., "op":"check", "schema":<obj|str>?|"schema_file":"..."?, "schema_format":"json"|"yaml"|"ddl"|"xsd"|"dtd"?, "draft":"..."?, "format_assert":bool?, "data":<val|str>|"file":"...", "from":"json"?, "dups":"default"?, "max_errors":N?, "budget":{...}?}` -> `{"id":..., "ok":true, "valid":bool, "errors":[...], "cached":bool}` (single-document `from` formats only; framed formats return `UNSUPPORTED_FORMAT`).
 - `{"id":..., "op":"convert"|"fmt", "data":<val|str>|"file":"...", "from":"json"?, "to":"..." (required for convert; defaults to from for fmt), "indent":N?, "compact":bool?, "sort_keys":bool?, "ascii":bool?, "tab":bool?, "dups":"default"?, "budget":{...}?}` -> `{"id":..., "ok":true, "output":"..."}` (single-document `from` formats only).
 
-Errors return `{"id":..., "ok":false, "error":{"code":"<CODE>","message":"...","line":L?,"col":C?}}` with stable codes `INVALID_JSON`, `INVALID_REQUEST`, `UNKNOWN_OP`, `REQUEST_TOO_LARGE`, `COMPILE_ERROR`, `PARSE_ERROR`, `RUNTIME_ERROR`, `BUDGET_EXCEEDED`, `FORBIDDEN_IO`, `UNSUPPORTED_FORMAT`, and `INTERNAL_ERROR`. Non-framing errors keep the persistent connection open.
+Errors return `{"id":..., "ok":false, "error":{"code":"<CODE>","message":"...","line":L?,"col":C?}}` with stable codes `INVALID_JSON`, `INVALID_REQUEST`, `UNKNOWN_OP`, `REQUEST_TOO_LARGE`, `COMPILE_ERROR`, `PARSE_ERROR`, `RUNTIME_ERROR`, `BUDGET_EXCEEDED`, `TIMEOUT`, `FORBIDDEN_IO`, `UNSUPPORTED_FORMAT`, and `INTERNAL_ERROR`. Non-framing errors keep the persistent connection open.
+
+### `help`
+
+Prints top-level help (`stury help`), per-subcommand help (`stury help <subcommand>`), or `schema` subverb help (`stury help schema <infer|sample|odin|check|diff>`). Top-level and subcommand help wrap to `$COLUMNS` (or terminal width, default 80 columns).
 
 ### `completions`
 

@@ -54,9 +54,10 @@ workbook_info_destroy :: proc(info: ^Workbook_Info) {
 }
 
 // Inspects an `.xlsx` or `.ods` workbook without materializing a `tape.Document`.
-// Inspects all sheets (ignoring per-read `opts.sheet` selectors); `row_count` omits leading
-// and trailing empty rows while counting interior empty rows, and counts rows containing
-// uncached formula cells (`has_formulas` / `missing_cached_formulas`).
+// Inspects all sheets (ignoring per-read `opts.sheet` selectors); for `.xlsx`, `row_count`
+// reports the 1-based max non-empty row index (accounting for sparse `<row r="...">` gaps
+// while omitting trailing empty rows), and counts rows containing uncached formula cells
+// (`has_formulas` / `missing_cached_formulas`).
 @(require_results)
 inspect :: proc(
 	src: []u8,
@@ -450,7 +451,10 @@ xlsx_inspect_worksheet :: proc(
 	is_raw := ""
 	is_has_raw := false
 
-	pending_empty_rows := 0
+	next_row_num := u64(1)
+	cur_row_num := u64(0)
+	cur_row_has_r := false
+	max_used_row := u64(0)
 	row_max_col := 0
 	captured_headers := false
 	cell_col := 0
@@ -482,20 +486,43 @@ xlsx_inspect_worksheet :: proc(
 				if loc == "sheetData" && !tok.self_closing && xr.depth == 2 {
 					in_sheet_data = true
 					sheet_data_depth = xr.depth
-					pending_empty_rows = 0
+					next_row_num = 1
 				}
 				continue
 			}
 			if !in_row {
 				cur_depth := xr.depth + (1 if tok.self_closing else 0)
 				if loc == "row" && cur_depth == sheet_data_depth + 1 {
-					if tok.self_closing {
-						if si.row_count > 0 {
-							pending_empty_rows += 1
+					row_num := next_row_num
+					row_has_r := false
+					for a in xml_attrs(&xr) {
+						if a.name == "r" {
+							rs := xml_attr_value(a, &scratch) or_return
+							if rv, rok := parse_uint_range(rs, 1, max(u64)); rok {
+								row_num = rv
+								row_has_r = true
+							} else if len(rs) > 0 {
+								all_digits, any_nz := true, false
+								for ch in rs {
+									if ch < '0' || ch > '9' {
+										all_digits = false
+										break
+									}
+									if ch != '0' { any_nz = true }
+								}
+								if all_digits && any_nz {
+									row_num = max(u64)
+									row_has_r = true
+								}
+							}
 						}
-					} else {
+					}
+					next_row_num = row_num + 1 if row_num < max(u64) else max(u64)
+					if !tok.self_closing {
 						in_row = true
 						row_depth = xr.depth
+						cur_row_num = row_num
+						cur_row_has_r = row_has_r
 						row_max_col = 0
 						next_col = 0
 						if !captured_headers {
@@ -517,11 +544,15 @@ xlsx_inspect_worksheet :: proc(
 					for a in xml_attrs(&xr) {
 						if a.name == "r" {
 							rs := xml_attr_value(a, &scratch) or_return
-							parsed_col, rok := parse_col_ref(rs)
+							parsed_col, parsed_row, rok := parse_cell_ref(rs)
 							if !rok {
 								return fault_at(0, .Bad_Cell)
 							}
 							col = parsed_col
+							if !cur_row_has_r && parsed_row > cur_row_num {
+								cur_row_num = parsed_row
+								next_row_num = parsed_row + 1 if parsed_row < max(u64) else max(u64)
+							}
 							has_r = true
 						} else if a.name == "t" {
 							ts := xml_attr_value(a, &scratch) or_return
@@ -668,16 +699,14 @@ xlsx_inspect_worksheet :: proc(
 				}
 			} else if in_row && xr.depth < row_depth {
 				in_row = false
-				if row_max_col == 0 {
-					if si.row_count > 0 {
-						pending_empty_rows += 1
-					}
-				} else {
-					if pending_empty_rows >= MAX_SHEET_ROWS || si.row_count > MAX_SHEET_ROWS - pending_empty_rows - 1 {
+				if row_max_col > 0 {
+					if cur_row_num > u64(MAX_SHEET_ROWS) {
 						return tape.Exceeded{at = 0, kind = .Nodes}
 					}
-					si.row_count += pending_empty_rows + 1
-					pending_empty_rows = 0
+					if cur_row_num > max_used_row {
+						max_used_row = cur_row_num
+					}
+					si.row_count = int(max_used_row)
 					if row_max_col > si.col_count {
 						si.col_count = row_max_col
 					}
@@ -688,7 +717,6 @@ xlsx_inspect_worksheet :: proc(
 				}
 			} else if in_sheet_data && xr.depth < sheet_data_depth {
 				in_sheet_data = false
-				pending_empty_rows = 0
 			}
 
 		case .Text:

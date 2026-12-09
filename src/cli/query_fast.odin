@@ -425,9 +425,9 @@ exec_query_on_bytes :: proc(
 	if pin_active && !can_fallback_concat {
 		if pcode := plan_pin_apply(pin, &dec, stderr_w, alloc); pcode != EXIT_OK { return {}, pcode }
 		pin_applied = true
-	} else if pin_active && pin.has_expected && !engine.compare_plan_pin(pin.expected, engine.plan_pin_of(&dec)) {
+	} else if pin_active && pin.has_expected && !engine.compare_plan_pin(pin.expected, engine.plan_pin_of(&dec), ignore_parallel = true) {
 		cand2 := decide_concat_fallback(o, cfg, eff_plan, sp, runner, len(b), total_files, has_each_cb, has_pred_cb, tab_headed, par_tab_ok)
-		if !engine.compare_plan_pin(pin.expected, engine.plan_pin_of(&cand2)) || engine.validate(b, sp, ro, alloc) == nil {
+		if !engine.compare_plan_pin(pin.expected, engine.plan_pin_of(&cand2), ignore_parallel = true) || engine.validate(b, sp, ro, alloc) == nil {
 			if pcode := plan_pin_apply(pin, &dec, stderr_w, alloc); pcode != EXIT_OK { return {}, pcode }
 			pin_applied = true
 		}

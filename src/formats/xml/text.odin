@@ -118,7 +118,7 @@ reference_slow :: #force_no_inline proc "contextless" (p, end: [^]u8) -> (n: int
 	if q[0] != ';' {
 		return 0, .Bad_Char, .Reference
 	}
-	return 0, .Bad_Char, .Undeclared_Entity
+	return intrinsics.ptr_sub(q, p) + 1, .Bad_Char, .Undeclared_Entity
 }
 
 // Whether `cp` is a `Char`: tab, LF, CR, U+0020 to U+D7FF, U+E000 to U+FFFD, and U+10000 to U+10FFFF.
@@ -278,7 +278,7 @@ run :: #force_inline proc "contextless" (w: ^Walk($H, $LAX), p, end: [^]u8, $M: 
 			return {q = q, decode = decode}
 		}
 	}
-	return exact(p, end, M, quote, w.dtd)
+	return exact(p, end, M, quote, w.dtd, w.unread && !w.standalone, &w.tolerated)
 }
 
 when !kernel.NO_SIMD {
@@ -440,8 +440,8 @@ when !kernel.NO_SIMD {
 // byte that breaks it. A reference to an entity is judged by `dtd`, and one whose replacement holds markup ends a
 // text run with the entity to descend into.
 @(private, cold)
-exact :: #force_no_inline proc "contextless" (p, end: [^]u8, $M: Mode, $quote: u8, dtd: ^Dtd) -> Run #no_bounds_check {
-	r := exact_run(p, end, M, quote, dtd)
+exact :: #force_no_inline proc "contextless" (p, end: [^]u8, $M: Mode, $quote: u8, dtd: ^Dtd, unread: bool, tolerated: ^bool) -> Run #no_bounds_check {
+	r := exact_run(p, end, M, quote, dtd, unread, tolerated)
 	r.dtd = r.dtd && (r.kind == .None || r.entity != 0)
 	return r
 }
@@ -463,7 +463,7 @@ xml_utf8_step :: #force_inline proc "contextless" (q, end: [^]u8) -> (next: [^]u
 }
 
 @(private)
-exact_run :: #force_inline proc "contextless" (p, end: [^]u8, $M: Mode, $quote: u8, dtd: ^Dtd) -> Run #no_bounds_check {
+exact_run :: #force_inline proc "contextless" (p, end: [^]u8, $M: Mode, $quote: u8, dtd: ^Dtd, unread: bool, tolerated: ^bool) -> Run #no_bounds_check {
 	q := p
 	decode, declared: bool
 	for {
@@ -485,15 +485,22 @@ exact_run :: #force_inline proc "contextless" (p, end: [^]u8, $M: Mode, $quote: 
 			}
 			if c == '&' {
 				n, kind, detail := reference(q, end)
-				if kind == .Bad_Char && detail == .Undeclared_Entity && dtd != nil {
-					entity: u32
-					n, kind, detail, entity = entity_reference(dtd, q, end, M == .Attr)
-					when M == .Text {
-						if entity != 0 {
-							return {q = q, decode = decode, kind = .Bad_Char, dtd = declared, entity = entity}
+				if kind == .Bad_Char && detail == .Undeclared_Entity {
+					if dtd != nil {
+						entity: u32
+						n, kind, detail, entity = entity_reference(dtd, q, end, M == .Attr)
+						when M == .Text {
+							if entity != 0 {
+								return {q = q, decode = decode, kind = .Bad_Char, dtd = declared, entity = entity}
+							}
+						}
+						declared = true
+					} else if unread {
+						kind, detail = .None, .None
+						if tolerated != nil {
+							tolerated^ = true
 						}
 					}
-					declared = true
 				}
 				if kind != .None {
 					return {q, decode, kind, detail, declared, 0}

@@ -9,6 +9,7 @@ import "stury:formats/json"
 import "stury:lang/jsonpath"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
+import ops_write "stury:lib/ops/write"
 import "stury:lib/query"
 import "stury:lib/schema/rules"
 import "stury:formats/parquet"
@@ -400,6 +401,59 @@ parquet_write_yaml_forced_float_roundtrip :: proc(t: ^testing.T) {
 	testing.expect_value(t, n1.kind, spell.Number_Kind.Float)
 	testing.expect_value(t, transmute(f64)n0.bits, f64(1.0))
 	testing.expect_value(t, n1.bits, u64(1) << 63) // -0.0 preserves sign bit
+}
+
+@(test)
+parquet_empty_input_refuses_zero_columns_and_allows_explicit_schema :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Empty inputs with no inferable columns must be refused cleanly (never emitting a 0-column Parquet file
+	//    that DuckDB and strict readers reject).
+	for empty_src in ([?]string{"[]", "{}", "[{}]", "[{}, {}]"}) {
+		jdoc, jerr := json.build(transmute([]u8)empty_src)
+		testing.expect_value(t, jerr, nil)
+		defer tape.destroy(&jdoc)
+		_, _, werr := parquet.write(&jdoc)
+		ref, is_ref := werr.(ops_write.Refused)
+		testing.expectf(t, is_ref && ref.why == .No_Spelling, "%s -> got %v, want Refused{.No_Spelling}", empty_src, werr)
+	}
+
+	// 2. Explicit 0-column schema is rejected as `Bad_Option{"schema"}`.
+	jempty, jerr := json.build(transmute([]u8)string("[]"))
+	testing.expect_value(t, jerr, nil)
+	defer tape.destroy(&jempty)
+	zero_schema := [1]parquet.Schema_Element{
+		{name = "schema", repetition = .None, num_children = 0, has_children = true},
+	}
+	_, _, zerr := parquet.write(&jempty, .Parquet, {}, {schema = zero_schema[:]})
+	testing.expect_value(t, zerr, parquet.Write_Error(tape.Bad_Option{"schema"}))
+
+	// 3. Empty array `[]` WITH an explicit non-empty schema writes a valid 0-row Parquet file with 0 row groups.
+	valid_schema := [3]parquet.Schema_Element{
+		{name = "schema", repetition = .None, num_children = 2, has_children = true},
+		{name = "id", has_type = true, phys_type = .Int64, repetition = .Required},
+		{name = "name", has_type = true, phys_type = .Byte_Array, repetition = .Optional, converted = .Utf8, logical = {kind = .String}},
+	}
+	pq, _, werr := parquet.write(&jempty, .Parquet, {}, {schema = valid_schema[:]})
+	testing.expect_value(t, werr, nil)
+	defer delete(pq)
+
+	testing.expect_value(t, parquet.validate(pq), nil)
+	info, ierr := parquet.inspect(pq)
+	testing.expect_value(t, ierr, nil)
+	defer parquet.inspect_destroy(&info)
+	testing.expect_value(t, info.num_rows, i64(0))
+	testing.expect_value(t, len(info.columns), 2)
+	testing.expect_value(t, info.columns[0].path, "id")
+	testing.expect_value(t, info.columns[1].path, "name")
+
+	pdoc, berr := parquet.build(pq)
+	testing.expect_value(t, berr, nil)
+	defer tape.destroy(&pdoc)
+	jout, _, joerr := json.write(&pdoc)
+	defer delete(jout)
+	testing.expect_value(t, joerr, nil)
+	testing.expect_value(t, string(jout), "[]")
 }
 
 @(private = "file")

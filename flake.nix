@@ -7,7 +7,17 @@
 
   outputs = { self, nixpkgs }:
     let
-      version = "0.4.2";
+      makefileLines = nixpkgs.lib.splitString "\n" (builtins.readFile ./Makefile);
+      versionMatches = builtins.filter (m: m != null) (
+        builtins.map
+          (line: builtins.match "STURY_VERSION[[:space:]]*\\?=[[:space:]]*([0-9]+\\.[0-9]+\\.[0-9]+)[[:space:]]*" line)
+          makefileLines
+      );
+      version =
+        if versionMatches != [ ] then
+          builtins.head (builtins.head versionMatches)
+        else
+          throw "flake.nix: could not parse STURY_VERSION from Makefile";
       systems = [
         "x86_64-linux"
         "aarch64-linux"

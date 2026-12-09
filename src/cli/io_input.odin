@@ -40,20 +40,21 @@ input_view_release :: proc(v: ^Input_View) {
 
 // Persistent record iterator wrapping `tape.records_find` across a buffer slice.
 Rec_Loop :: struct {
-	recs:     ^tape.Records,
-	src:      []u8,
-	sp:       engine.Spec,
-	display:  string,
-	stderr_w: io.Writer,
-	buf:      [64]tape.Record,
-	ans:      [64]tape.Span_Answer,
-	n, i:     int,
-	open_err: tape.Error,
-	tail_err: tape.Error,
-	alloc:    runtime.Allocator,
+	recs:       ^tape.Records,
+	src:        []u8,
+	sp:         engine.Spec,
+	display:    string,
+	stderr_w:   io.Writer,
+	buf:        [64]tape.Record,
+	ans:        [64]tape.Span_Answer,
+	n, i:       int,
+	open_err:   tape.Error,
+	tail_err:   tape.Error,
+	no_snippet: bool,
+	alloc:      runtime.Allocator,
 }
 
-rec_loop_open :: proc(src: []u8, sp: engine.Spec, fr: engine.Framing, ro: tape.Options, skip_bad: bool, display: string, stderr_w: io.Writer, alloc: runtime.Allocator) -> (Rec_Loop, bool) {
+rec_loop_open :: proc(src: []u8, sp: engine.Spec, fr: engine.Framing, ro: tape.Options, skip_bad: bool, display: string, stderr_w: io.Writer, alloc: runtime.Allocator, no_snippet := false) -> (Rec_Loop, bool) {
 	tf, _ := engine.to_tape_framing(fr)
 	open_ro := ro
 	if e, ok := engine.entry_of_spec(sp); ok && e.format != nil && !tape.path_dups(e.format, open_ro) {
@@ -62,12 +63,12 @@ rec_loop_open :: proc(src: []u8, sp: engine.Spec, fr: engine.Framing, ro: tape.O
 	recs, rerr := engine.records_open(src, sp, tf, open_ro, nil, alloc)
 	if rerr != nil {
 		if stderr_w.procedure != nil {
-			_ = print_tape_error(stderr_w, display, rerr, src, sp)
+			_ = print_tape_error(stderr_w, display, rerr, src, sp, no_snippet = no_snippet)
 		}
 		return {open_err = rerr}, false
 	}
 	recs.skip_bad = skip_bad
-	return {recs = recs, src = src, sp = sp, display = display, stderr_w = stderr_w, alloc = alloc}, true
+	return {recs = recs, src = src, sp = sp, display = display, stderr_w = stderr_w, no_snippet = no_snippet, alloc = alloc}, true
 }
 
 rec_loop_next :: proc(it: ^Rec_Loop) -> (rec: []u8, rinfo: tape.Record, err: tape.Error, has: bool) {
@@ -78,7 +79,7 @@ rec_loop_next :: proc(it: ^Rec_Loop) -> (rec: []u8, rinfo: tape.Record, err: tap
 		if it.n == 0 {
 			it.tail_err = it.recs.err
 			if it.tail_err != nil && it.stderr_w.procedure != nil {
-				_ = print_tape_error(it.stderr_w, it.display, it.tail_err, it.src, it.sp)
+				_ = print_tape_error(it.stderr_w, it.display, it.tail_err, it.src, it.sp, no_snippet = it.no_snippet)
 			}
 			return nil, {}, nil, false
 		}
@@ -275,7 +276,8 @@ decompress_input_dyn :: proc(
 	zstd_dict: ^engine.Zstd_Dict = nil,
 ) -> (buf: [dynamic]u8, ok: bool) {
 	buf = make([dynamic]u8, alloc)
-	derr := engine.decompress_into(&buf, comp, src, {max_output = max_memory, zstd_dict = zstd_dict}, alloc)
+	detail := ""
+	derr := engine.decompress_into(&buf, comp, src, {max_output = max_memory, zstd_dict = zstd_dict}, alloc, &detail)
 	if derr == .None {
 		return buf, true
 	}
@@ -285,13 +287,25 @@ decompress_input_dyn :: proc(
 		switch derr {
 		case .None:
 		case .Limit_Exceeded:
-			fmt.wprintf(stderr_w, "stury: error: %s: compressed input exceeds memory limit\n", disp)
+			if detail != "" {
+				fmt.wprintf(stderr_w, "stury: budget exceeded (%s): %s\n", disp, detail)
+			} else {
+				fmt.wprintf(stderr_w, "stury: budget exceeded (%s): compressed input exceeds memory limit (--max-memory)\n", disp)
+			}
 		case .Out_Of_Memory:
 			fmt.wprintf(stderr_w, "stury: error: %s: out of memory decompressing %s input\n", disp, cname)
 		case .Unsupported:
-			fmt.wprintf(stderr_w, "stury: error: %s: compressed input not supported (%s)\n", disp, cname)
+			if detail != "" {
+				fmt.wprintf(stderr_w, "stury: error: %s: compressed input not supported (%s: %s)\n", disp, cname, detail)
+			} else {
+				fmt.wprintf(stderr_w, "stury: error: %s: compressed input not supported (%s)\n", disp, cname)
+			}
 		case .Invalid:
-			fmt.wprintf(stderr_w, "stury: error: %s: invalid %s input\n", disp, cname)
+			if detail != "" {
+				fmt.wprintf(stderr_w, "stury: error: %s: invalid %s input (%s)\n", disp, cname, detail)
+			} else {
+				fmt.wprintf(stderr_w, "stury: error: %s: invalid %s input\n", disp, cname)
+			}
 		}
 	}
 	return nil, false
@@ -335,7 +349,7 @@ report_transcode_error :: proc(
 	case .Truncated_Sequence:
 		fmt.wprintf(stderr_w, "stury: error: %s: truncated %s byte sequence at byte %d\n", disp, ename, terr.offset)
 	case .Output_Limit_Exceeded:
-		fmt.wprintf(stderr_w, "stury: error: %s: transcoded input exceeds memory limit\n", disp)
+		fmt.wprintf(stderr_w, "stury: budget exceeded (%s): transcoded input exceeds memory limit (--max-memory)\n", disp)
 	case .Out_Of_Memory:
 		fmt.wprintf(stderr_w, "stury: error: %s: out of memory transcoding %s input\n", disp, ename)
 	}
@@ -378,15 +392,27 @@ transcode_input_view :: proc(
 	}
 	enc := opts.encoding if opts != nil else engine.Encoding.Auto
 	lossy := opts.encoding_lossy if opts != nil else false
+	is_raw := opts != nil && opts.raw_input
+	eff_spec := spec_hint
+	if eff_spec == nil && disp != "" && disp != "<stdin>" {
+		if e, _, ok := engine.format_of_path(disp); ok {
+			eff_spec = engine.spec_of_id(e.id)
+		}
+	}
+	bom_enc, bom_len0 := engine.detect_bom(v.data)
 	if enc == .Auto && !lossy {
-		// In auto mode, only transcode when a non-UTF-8 BOM (UTF-16/UTF-32) is present,
-		// leaving UTF-8 (and format-specific BOM/UTF-8 error reporting) untouched.
-		bom_enc, bom_len := engine.detect_bom(v.data)
-		if bom_len == 0 || bom_enc == .Utf_8 {
+		// In auto mode, transcode when a non-UTF-8 BOM (UTF-16/UTF-32) or a declared non-UTF-8
+		// XML/HTML encoding is present (skipped for `-R` raw input), leaving plain UTF-8 untouched.
+		if bom_len0 > 0 {
+			if bom_enc == .Utf_8 {
+				return true
+			}
+		} else if is_raw {
+			return true
+		} else if decl, dok := engine.detect_declared_encoding(v.data, eff_spec); !dok || decl == .Utf_8 {
 			return true
 		}
 	}
-	eff_spec := spec_hint
 	if enc != .Auto || lossy {
 		if eff_spec != nil {
 			if e, ok := engine.entry_of_spec(eff_spec); ok && e.binary {
@@ -406,9 +432,10 @@ transcode_input_view :: proc(
 		replace_invalid  = lossy,
 		max_output_bytes = max_output,
 	}
-	_, bom_len := engine.resolve_bom(v.data, enc)
+	call_enc := engine.Encoding.Utf_8 if (is_raw && enc == .Auto && bom_len0 == 0) else enc
+	_, bom_len := engine.resolve_bom(v.data, call_enc)
 	had_bom := bom_len > 0
-	out, detected, owned, terr := engine.maybe_transcode_to_utf8(v.data, eff_spec, enc, topts, alloc)
+	out, detected, owned, terr := engine.maybe_transcode_to_utf8(v.data, nil if is_raw else eff_spec, call_enc, topts, alloc)
 	if terr.kind != .None {
 		report_transcode_error(disp, enc, detected, terr, stderr_w)
 		input_view_release(v)
@@ -576,7 +603,7 @@ read_input_view :: proc(
 		if exceeded {
 			if stderr_w.procedure != nil {
 				disp := "<stdin>" if path == "-" else path
-				fmt.wprintf(stderr_w, "stury: error: %s: input exceeds memory limit\n", disp)
+				fmt.wprintf(stderr_w, "stury: budget exceeded (%s): input exceeds memory limit (--max-memory)\n", disp)
 			}
 			view.data_err = true
 		}

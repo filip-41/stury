@@ -28,9 +28,10 @@ Records :: struct {
 	frames:        [WALK_LEVELS]Frame,
 	ctx:           runtime.Context, // the context of the walk between members
 	pause:         Pause,
-	text:          [2]tape.Token,
-	text_waits:    bool,
-	child_waits:   bool,
+	text:           [2]tape.Token,
+	text_waits:     bool,
+	text_tolerated: bool,
+	child_waits:    bool,
 	giving:        Member, // the member framed last
 	// The level of the walk between members, as its hook counts them.
 	level:         u32,
@@ -339,6 +340,11 @@ member_frame :: proc(r: ^Records) -> (lo, cut: u64, ok: bool) {
 @(private = "file")
 members_result :: proc "contextless" (r: ^Records) -> tape.Error {
 	_, err, _ := hook.walk_error(hook.steps_result(hook.Walk_Result(r.result), r.walk.steps), &RULES)
+	if r.walk.declared_encoding {
+		if f, is_f := err.(tape.Fault); is_f && f.kind == .Bad_Char && Detail(f.detail) == .Invalid_Utf8 {
+			err = tape.Fault{at = f.at, rules = f.rules, kind = .Bad_Char, detail = u8(Detail.Encoding)}
+		}
+	}
 	return err
 }
 
@@ -360,9 +366,11 @@ members_walk :: proc(r: ^Records) -> bool {
 		r.at = .Open
 		walk_init(&r.walk, r.opts, tape.read_depth(r.opts), tape.read_steps(r.opts))
 	}
+	r.walk.tolerated = false
 	r.pause.members, r.pause.floor = u64(len(r.path)) + 1, 0
-	res, _ := members_resume(r, (^Walk(Member_Framer, true))(&r.walk), &h, &regs, &r.ctx, member_framer_hook)
-	r.text, r.text_waits, r.level = h.text, h.has_text, h.level
+	res, tolerated := members_resume(r, (^Walk(Member_Framer, true))(&r.walk), &h, &regs, &r.ctx, member_framer_hook)
+	r.text, r.text_waits, r.text_tolerated, r.level = h.text, h.has_text, tolerated && h.has_text, h.level
+	r.walk.tolerated = false
 	if u8(res) != hook.WALK_MORE {
 		r.over, r.result = true, res
 	} else if r.pause.place == .Member {
@@ -381,7 +389,8 @@ members_walk :: proc(r: ^Records) -> bool {
 member_walk :: proc(r: ^Records, h: ^$H, regs: ^hook.Regs, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (walked: build.Record_Walk) {
 	if r.giving == .Text {
 		t := r.text[1]
-		walked.hi, walked.ok = t.lo + u64(t.n), true
+		walked.hi, walked.ok, walked.tolerated = t.lo + u64(t.n), true, r.text_tolerated
+		r.text_tolerated = false
 		walked.res = member_token(r, h, regs, t, on)
 		r.pos, r.at = walked.hi, .After
 		member_dtd(r, h, &walked, ctx)
@@ -389,11 +398,13 @@ member_walk :: proc(r: ^Records, h: ^$H, regs: ^hook.Regs, ctx: ^runtime.Context
 	}
 	depth := u64(len(r.path)) + 1
 	saved := Member_Saved{root = r.frames[depth - 1], ns_len = r.walk.ns_len, steps = r.walk.steps, at = r.pause.at}
+	r.walk.tolerated = false
 	if t := r.walk.dtd; t != nil {
 		saved.total, saved.depth, t.took = t.total, t.depth, false
 	}
 	r.pause.members, r.pause.floor = 0, depth + 1
 	res, tolerated := members_resume(r, (^Walk(H, true))(&r.walk), h, regs, ctx, on)
+	r.walk.tolerated = false
 	if u8(res) == hook.WALK_STOPPED && r.walk.steps != 0 {
 		// The hook refused the member, which leaves the walk inside it, so a walk with no hook reads it again.
 		member_restore(r, saved, ctx)
@@ -536,7 +547,7 @@ members_resume :: proc(r: ^Records, w: ^Walk($H, true), h: ^H, regs: ^hook.Regs,
 		}
 	}
 	res := resume(w, r.src, end, regs^, on)
-	tolerated := w.dtd != nil && w.dtd.took
+	tolerated := w.tolerated || (w.dtd != nil && w.dtd.took)
 	if w.owned {
 		copy(r.frames[:len(r.path) + 1], w.stack[:len(r.path) + 1])
 		hook.levels_free(w)

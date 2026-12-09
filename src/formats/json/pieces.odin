@@ -43,6 +43,7 @@ Piece :: struct {
 	using state: hook.Piece_State,
 	place:       u8, // the format's place in its grammar past the last token, 0 at the text's start
 	last:        u64, // one past the last token the walk gave, or past the run of comments `run` held back before it
+	nodes:       u64, // remaining `Budget.nodes` allowance across windows
 	nest_open:   u64, // with `nest`, the containers open inside the one the hook passed
 	levels:      [dynamic]u32,
 	// The comments of a run of white space and comments the window ended inside, which wait for the token past the run
@@ -92,6 +93,11 @@ give_piece :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: 
 			}
 		}
 		return .Stop
+	}
+	if t.kind != .End && t.role <= .Key {
+		if !take_node(w, t.lo) {
+			return .Stop
+		}
 	}
 	opens := t.kind > .Plain && t.kind != .End
 	if opens {
@@ -375,7 +381,7 @@ piece_walk :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk, p
 	when .Skips in C {
 		w.rested = s.rested
 	}
-	w.tolerated, w.steps[0] = s.tolerated, s.steps
+	w.tolerated, w.steps[0], w.nodes[0] = s.tolerated, s.steps, s.nodes
 	if s.gaps != nil {
 		w.gaps = s.gaps^
 		gaps_drop(&w.gaps, pw.from)
@@ -518,7 +524,7 @@ piece_end :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw
 		}
 		s.gaps^ = w.gaps
 	}
-	s.regs, s.steps, s.tolerated = w.regs^, w.steps[0], w.tolerated
+	s.regs, s.steps, s.nodes, s.tolerated = w.regs^, w.steps[0], w.nodes[0], w.tolerated
 	when .Skips in C {
 		s.rested = w.rested
 	}

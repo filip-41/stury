@@ -2320,3 +2320,171 @@ exec_dsv_coarse_parallel_parity :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// Engine routes (`Scan` for `length`, `Projection_Direct` for `.[0]`, and `Spine_Parallel` for `.[]` /
+// `[.[] | select(. > 0)] | length`) enforce `budget.nodes` across flat arrays (small and >256 KiB parallel)
+// and succeed when `budget.nodes == 0`.
+@(test)
+exec_budget_nodes_enforced_on_flat_arrays :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	pool: host.Pool
+	testing.expect(t, host.pool_init(&pool, 2) == nil)
+	defer host.pool_destroy(&pool)
+	runner := &pool.runner
+
+	build_flat_array :: proc(n: int, alloc := context.temp_allocator) -> []u8 {
+		sb := strings.builder_make(alloc)
+		strings.write_byte(&sb, '[')
+		for i in 0 ..< n {
+			if i > 0 {
+				strings.write_byte(&sb, ',')
+			}
+			fmt.sbprintf(&sb, "%d", i)
+		}
+		strings.write_byte(&sb, ']')
+		return transmute([]u8)strings.to_string(sb)
+	}
+
+	small := build_flat_array(2500)
+	big := build_flat_array(60_000)
+	testing.expect(t, len(big) > tape.PARALLEL_FROM)
+
+	expect_nodes_exceeded :: proc(t: ^testing.T, res: engine.Exec_Result, label: string, loc := #caller_location) {
+		ex, is_ex := res.read_err.(tape.Exceeded)
+		testing.expectf(t, res.err == .Read_Error && is_ex && ex.kind == .Nodes, "%s: got err=%v read_err=%v", label, res.err, res.read_err, loc = loc)
+	}
+
+	// 1. Small flat array: `length` (`.Scan`), `.[0]` (`.Projection_Direct`), `.[]` (`.Whole`).
+	{
+		r_len, d_len, l_len := run_jq_engine(t, `length`, json.Spec.Json, .Single, small, {}, {read = {budget = {nodes = 1000}}})
+		defer destroy_lines(&l_len)
+		testing.expect_value(t, d_len.kind, engine.Route_Kind.Scan)
+		expect_nodes_exceeded(t, r_len, "small length")
+
+		r_idx, d_idx, l_idx := run_jq_engine(t, `.[0]`, json.Spec.Json, .Single, small, {}, {read = {budget = {nodes = 1000}}})
+		defer destroy_lines(&l_idx)
+		testing.expect_value(t, d_idx.kind, engine.Route_Kind.Projection_Direct)
+		expect_nodes_exceeded(t, r_idx, "small .[0]")
+
+		r_ok, _, l_ok := run_jq_engine(t, `length`, json.Spec.Json, .Single, small)
+		defer destroy_lines(&l_ok)
+		testing.expect_value(t, r_ok.err, engine.Exec_Error.None)
+		testing.expect_value(t, len(l_ok.lines), 1)
+		testing.expect_value(t, l_ok.lines[0], "2500")
+	}
+
+	// 2. Large (>256 KiB) flat array with parallel runner: `length`, `.[0]`, `.[]`, and `[.[] | select(. > 0)] | length`.
+	{
+		ro := engine.Route_Options{runner = runner, input_bytes = len(big)}
+		eo := engine.Exec_Options{runner = runner, read = {budget = {nodes = 1000}}}
+
+		r_len, d_len, l_len := run_jq_engine(t, `length`, json.Spec.Json, .Single, big, ro, eo)
+		defer destroy_lines(&l_len)
+		testing.expect_value(t, d_len.kind, engine.Route_Kind.Scan)
+		expect_nodes_exceeded(t, r_len, "big length")
+
+		r_idx, d_idx, l_idx := run_jq_engine(t, `.[0]`, json.Spec.Json, .Single, big, ro, eo)
+		defer destroy_lines(&l_idx)
+		testing.expect_value(t, d_idx.kind, engine.Route_Kind.Projection_Direct)
+		expect_nodes_exceeded(t, r_idx, "big .[0]")
+
+		// `.[]` and `[.[] | select(. > 0)] | length` route to `.Spine_Parallel` when runner + >256 KiB.
+		p_stream, errs_s := jq.compile(`.[]`)
+		testing.expect_value(t, len(errs_s), 0)
+		defer jq.destroy_program(p_stream)
+		pl_stream := jq.analyze(p_stream, {materialize_each = true})
+		defer jq.destroy_plan(&pl_stream)
+		dec_stream := engine.decide(&pl_stream.contract, json.Spec.Json, .Single, ro)
+		testing.expect_value(t, dec_stream.kind, engine.Route_Kind.Spine_Parallel)
+
+		p_each := p_stream^
+		p_each.body = pl_stream.each_body
+		st_full, st_each: Jq_Eval_State
+		eval_state_init(&st_full, p_stream)
+		defer eval_state_destroy(&st_full)
+		eval_state_init(&st_each, &p_each)
+		defer eval_state_destroy(&st_each)
+		lb_s := Lines_Buf{alloc = context.allocator}
+		defer destroy_lines(&lb_s)
+		r_stream := engine.execute(&pl_stream.contract, &dec_stream, big, {
+			eval          = jq_doc_eval,
+			eval_ctx      = &st_full,
+			eval_each     = jq_doc_eval,
+			eval_each_ctx = &st_each,
+			workers       = {init = worker_eval_init, fini = worker_eval_fini},
+			runner        = runner,
+			read          = {budget = {nodes = 1000}},
+			emit          = {fn = lines_emit, data = &lb_s},
+		})
+		expect_nodes_exceeded(t, r_stream, "big spine .[]")
+
+		// `[.[] | select(. > 0)] | length` routes to `.Spine_Parallel` with `.Length` split kind.
+		p_sl, errs_sl := jq.compile(`[.[] | select(. > 0)] | length`)
+		testing.expect_value(t, len(errs_sl), 0)
+		defer jq.destroy_program(p_sl)
+		pl_sl := jq.analyze(p_sl, {materialize_each = true})
+		defer jq.destroy_plan(&pl_sl)
+		dec_sl := engine.decide(&pl_sl.contract, json.Spec.Json, .Single, ro)
+		testing.expect_value(t, dec_sl.kind, engine.Route_Kind.Spine_Parallel)
+
+		p_sl_each := p_sl^
+		p_sl_each.body = pl_sl.each_body
+		st_sl, st_sle: Jq_Eval_State
+		eval_state_init(&st_sl, p_sl)
+		defer eval_state_destroy(&st_sl)
+		eval_state_init(&st_sle, &p_sl_each)
+		defer eval_state_destroy(&st_sle)
+
+		count_each :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta) -> (u64, engine.Exec_Error) {
+			_ = meta
+			st := (^Jq_Eval_State)(ctx)
+			st.h.tainted = false
+			query.clear_error(&st.h)
+			inp, s := query.document_value(&st.h, doc^, owned = false)
+			if s != .Ok {
+				return 0, .Failed
+			}
+			c, end := jq.run_count(&st.run, inp)
+			if st.h.tainted || end == .Tainted {
+				return 0, .Tainted
+			}
+			return c, .None if end == .Done else .Failed
+		}
+		emit_total :: proc(ctx: rawptr, total: u64, emit: engine.Emitter) -> engine.Exec_Error {
+			_ = ctx
+			buf: [32]u8
+			s := fmt.bprintf(buf[:], "%d", total)
+			return .None if engine.emit_bytes(emit, transmute([]u8)s) else .Stopped
+		}
+
+		lb_sl := Lines_Buf{alloc = context.allocator}
+		defer destroy_lines(&lb_sl)
+		r_sl := engine.execute(&pl_sl.contract, &dec_sl, big, {
+			eval              = jq_doc_eval,
+			eval_ctx          = &st_sl,
+			eval_each         = jq_doc_eval,
+			eval_each_ctx     = &st_sle,
+			eval_each_count   = count_each,
+			emit_spine_length = emit_total,
+			workers           = {init = worker_eval_init, fini = worker_eval_fini},
+			runner            = runner,
+			read              = {budget = {nodes = 1000}},
+			emit              = {fn = lines_emit, data = &lb_sl},
+		})
+		expect_nodes_exceeded(t, r_sl, "big spine length")
+
+		// Unlimited (`budget.nodes == 0`) still succeeds on >256 KiB flat array.
+		r_len_ok, _, l_len_ok := run_jq_engine(t, `length`, json.Spec.Json, .Single, big, ro, {runner = runner})
+		defer destroy_lines(&l_len_ok)
+		testing.expect_value(t, r_len_ok.err, engine.Exec_Error.None)
+		testing.expect_value(t, len(l_len_ok.lines), 1)
+		testing.expect_value(t, l_len_ok.lines[0], "60000")
+
+		r_idx_ok, _, l_idx_ok := run_jq_engine(t, `.[0]`, json.Spec.Json, .Single, big, ro, {runner = runner})
+		defer destroy_lines(&l_idx_ok)
+		testing.expect_value(t, r_idx_ok.err, engine.Exec_Error.None)
+		testing.expect_value(t, len(l_idx_ok.lines), 1)
+		testing.expect_value(t, l_idx_ok.lines[0], "0")
+	}
+}

@@ -444,6 +444,13 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 	}
 	set_fd_nonblock(listen_fd)
 
+	if stderr_w.procedure != nil {
+		fmt.wprintf(stderr_w, "listening on %s\n", sock_path)
+		if f, has_f := io.to_flusher(stderr_w); has_f {
+			_ = io.flush(f)
+		}
+	}
+
 	defer {
 		posix.close(listen_fd)
 		_ = posix.unlink(cpath)

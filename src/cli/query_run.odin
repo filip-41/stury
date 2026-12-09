@@ -38,9 +38,13 @@ finalize_shared_status :: proc(o: ^Options, sh: ^Shared_Query_State, osink: ^Out
 		case .No_Memory:
 			if stderr_w.procedure != nil {
 				if m.err_msg != "" {
-					fmt.wprintf(stderr_w, "stury: error: %s\n", m.err_msg)
+					if sync.atomic_load(&sh.budget_guard.exceeded) != 0 || o.budget.memory > 0 {
+						fmt.wprintf(stderr_w, "stury: budget exceeded: %s%s\n", m.err_msg, budget_flag_hint(o.budget, m.err_msg))
+					} else {
+						fmt.wprintf(stderr_w, "stury: error: %s\n", m.err_msg)
+					}
 				} else if sync.atomic_load(&sh.budget_guard.exceeded) != 0 || o.budget.memory > 0 {
-					fmt.wprintln(stderr_w, "stury: error: Exceeds the memory limit")
+					fmt.wprintln(stderr_w, "stury: budget exceeded: Exceeds the memory limit (--max-memory)")
 				} else {
 					fmt.wprintln(stderr_w, "stury: error: Out of memory")
 				}
@@ -48,8 +52,12 @@ finalize_shared_status :: proc(o: ^Options, sh: ^Shared_Query_State, osink: ^Out
 			return EXIT_RUNTIME
 		case .Failed, .Tainted, .Read_Error, .Write_Error, .Unsupported:
 			if m.err_msg != "" && stderr_w.procedure != nil {
-				prefix := "stury" if (sh.lang != .Jq || m.err_kind == .Write_Error || m.err_kind == .Read_Error) else "jq"
-				fmt.wprintf(stderr_w, "%s: error: %s\n", prefix, m.err_msg)
+				if m.err_query_kind == .Exceeded {
+					fmt.wprintf(stderr_w, "stury: budget exceeded: %s%s\n", m.err_msg, budget_flag_hint(o.budget, m.err_msg))
+				} else {
+					prefix := "stury" if (sh.lang != .Jq || m.err_kind == .Write_Error || m.err_kind == .Read_Error) else "jq"
+					fmt.wprintf(stderr_w, "%s: error: %s\n", prefix, m.err_msg)
+				}
 			}
 			return EXIT_RUNTIME
 		}
@@ -109,6 +117,11 @@ handle_shared_result :: proc(o: ^Options, sh: ^Shared_Query_State, res: engine.E
 			return print_tape_error(stderr_w, file, tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}, src, sp)
 		}
 		sync.mutex_guard(&sh.merge_lock)
+		if sh.merge.err_query_kind == .Exceeded {
+			msg := sh.merge.err_msg if (sh.merge.has_err && sh.merge.err_msg != "") else "Exceeds resource limit"
+			fmt.wprintf(stderr_w, "stury: budget exceeded (%s): %s%s\n", file, msg, budget_flag_hint(o.budget, msg))
+			return EXIT_RUNTIME
+		}
 		if sh.lang == .Jsonpath {
 			if sh.merge.err_msg != "" {
 				fmt.wprintf(stderr_w, "stury: error (%s): %s\n", file, sh.merge.err_msg)

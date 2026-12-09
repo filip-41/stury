@@ -164,10 +164,12 @@ patch_one_doc :: proc(
 	alloc: runtime.Allocator,
 	place_src: []u8 = nil,
 	place_off: u64 = 0,
+	dropped_out: ^tape.Facts = nil,
 ) -> (out: []u8, code: int) {
+	no_snip := len(file_o.redact_paths) > 0
 	doc, berr := engine.build(src, sp, ro, alloc)
 	if berr != nil {
-		_ = report_tape_error(ci_ptr, stderr_w, disp, berr, src, sp, false, place_src, place_off)
+		_ = report_tape_error(ci_ptr, stderr_w, disp, berr, src, sp, false, place_src, place_off, no_snippet = no_snip)
 		return nil, EXIT_RUNTIME
 	}
 
@@ -217,6 +219,7 @@ patch_one_doc :: proc(
 		return cloned, EXIT_OK
 	}
 
+	in_facts := doc_fact_kinds(&doc)
 	inp, ist := query.document_value(&h, doc, owned = true)
 	if ist != .Ok {
 		tape.destroy_document(&doc)
@@ -234,6 +237,31 @@ patch_one_doc :: proc(
 	ser, sok := serialize_patched_value(file_o, &h, patched, file_o.to_spec, disp, stderr_w, alloc, ci_ptr)
 	if !sok {
 		return nil, EXIT_RUNTIME
+	}
+	if ci_ptr == nil && in_facts != {} && dropped_out != nil {
+		comment_mask :: tape.Facts{.Comment, .Comment_Inline, .Comment_Foot}
+		if (in_facts & comment_mask) != {} {
+			keeps_comments := false
+			if file_o.to_render == .None {
+				if te, tok := engine.entry_of_spec(file_o.to_spec); tok && te.format != nil {
+					keeps_comments = (.Comment in te.format.facts) if !te.tabular else (file_o.dsv_out.comment != 0)
+				}
+			}
+			if !keeps_comments {
+				dropped_out^ += {.Comment}
+			}
+		}
+		if .Attribute in in_facts {
+			keeps_attrs := false
+			if file_o.to_render == .None {
+				if te, tok := engine.entry_of_spec(file_o.to_spec); tok && te.format != nil {
+					keeps_attrs = .Attribute in te.format.facts
+				}
+			}
+			if !keeps_attrs {
+				dropped_out^ += {.Attribute}
+			}
+		}
 	}
 	return ser, EXIT_OK
 }
@@ -268,10 +296,11 @@ run_edit_patch :: proc(
 	if !pv_ok { return EXIT_RUNTIME if pv.data_err else EXIT_USAGE }
 	defer if !fast_exit { input_view_release(&pv) }
 
+	no_snip := len(o.redact_paths) > 0
 	patch_disp := "<stdin>" if patch_path == "-" else patch_path
 	patch_doc, pberr := engine.build(pv.data, patch_sp, read_opts_of(o, patch_sp, nil), alloc)
 	if pberr != nil {
-		_ = print_tape_error(stderr_w, patch_disp, pberr, pv.data, patch_sp)
+		_ = print_tape_error(stderr_w, patch_disp, pberr, pv.data, patch_sp, no_snippet = no_snip)
 		return EXIT_RUNTIME
 	}
 	defer if !fast_exit { tape.destroy_document(&patch_doc) }
@@ -329,8 +358,19 @@ run_edit_patch :: proc(
 		if ci_ptr != nil { _ = ci_report_add_target(ci_ptr, p, "<stdin>") }
 		defer if !skip_rel { input_view_release(&v) }
 		src := v.data
+		if e.family == .Json && fr == .Single && len(bytes.trim_space(src)) == 0 {
+			if ci_ptr != nil {
+				_ = ci_record_empty_json(ci_ptr, disp)
+			} else {
+				fmt.wprintf(stderr_w, "stury: parse error (%s): empty input\n", disp)
+			}
+			worst = max(worst, EXIT_RUNTIME)
+			continue
+		}
 
 		same_fmt := !file_o.has_to || (file_o.to_render == .None && file_o.to_spec == sp && file_o.to_framing == fr)
+		file_no_snip := len(file_o.redact_paths) > 0
+		file_dropped: tape.Facts
 		edited: []u8
 		defer if !skip_rel { delete(edited, alloc) }
 
@@ -338,7 +378,7 @@ run_edit_patch :: proc(
 		is_rec_stream := !e.tabular && (fr == .Lines || fr == .Seq)
 		if is_rec_stream || edit_can_multi_doc(e, fr) {
 			rec_fr := fr if is_rec_stream else engine.Framing.Concatenated
-			recs, recs_ok := edit_collect_record_spans(src, sp, rec_fr, ro, disp, stderr_w, ci_ptr, alloc)
+			recs, recs_ok := edit_collect_record_spans(src, sp, rec_fr, ro, disp, stderr_w, ci_ptr, alloc, no_snippet = file_no_snip)
 			if !recs_ok {
 				worst = max(worst, EXIT_RUNTIME)
 				continue
@@ -359,7 +399,7 @@ run_edit_patch :: proc(
 					doc_failed := false
 					for spn, doc_idx in recs {
 						rec := src[spn.lo:spn.end]
-						pb, pcode := patch_one_doc(o, &file_o, rec, sp, ro, patch_doc, is_merge, same_fmt, file_eopts, file_yopts, disp, stderr_w, ci_ptr, &any_out, &last_falsy, alloc, src, spn.lo)
+						pb, pcode := patch_one_doc(o, &file_o, rec, sp, ro, patch_doc, is_merge, same_fmt, file_eopts, file_yopts, disp, stderr_w, ci_ptr, &any_out, &last_falsy, alloc, src, spn.lo, &file_dropped)
 						if pcode != EXIT_OK {
 							doc_failed = true
 							worst = max(worst, pcode)
@@ -388,7 +428,7 @@ run_edit_patch :: proc(
 					doc_failed := false
 					for spn, doc_idx in recs {
 						rec := src[spn.lo:spn.end]
-						pb, pcode := patch_one_doc(o, &file_o, rec, sp, ro, patch_doc, is_merge, same_fmt, file_eopts, file_yopts, disp, stderr_w, ci_ptr, &any_out, &last_falsy, alloc, src, spn.lo)
+						pb, pcode := patch_one_doc(o, &file_o, rec, sp, ro, patch_doc, is_merge, same_fmt, file_eopts, file_yopts, disp, stderr_w, ci_ptr, &any_out, &last_falsy, alloc, src, spn.lo, &file_dropped)
 						if pcode != EXIT_OK {
 							doc_failed = true
 							worst = max(worst, pcode)
@@ -409,12 +449,15 @@ run_edit_patch :: proc(
 			}
 		}
 		if need_single_doc {
-			ed, pcode := patch_one_doc(o, &file_o, src, sp, ro, patch_doc, is_merge, same_fmt, file_eopts, file_yopts, disp, stderr_w, ci_ptr, &any_out, &last_falsy, alloc)
+			ed, pcode := patch_one_doc(o, &file_o, src, sp, ro, patch_doc, is_merge, same_fmt, file_eopts, file_yopts, disp, stderr_w, ci_ptr, &any_out, &last_falsy, alloc, dropped_out = &file_dropped)
 			if pcode != EXIT_OK {
 				worst = max(worst, pcode)
 				continue
 			}
 			edited = ed
+		}
+		if ci_ptr == nil && file_dropped != {} {
+			write_dropped_facts_note(stderr_w, disp, file_dropped)
 		}
 
 		if file_o.diff_preview {

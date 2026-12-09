@@ -318,6 +318,7 @@ no_hook :: #force_inline proc "contextless" (h: ^No_Hooks, s: Regs, t: tape.Toke
 Walk_Result :: distinct u64
 
 // Non-fault walk outcome codes above all `tape.Fault_Kind` values.
+WALK_NODES :: u8(0xF9) // token/node count exceeded `Budget.nodes` without a `.Rooms` hook
 WALK_EXPANSION :: u8(0xFA) // reference expansion exceeded `Budget.expansion`
 WALK_MORE :: u8(0xFB) // reached end of current streaming window; more input expected
 WALK_STEPS :: u8(0xFC) // container count exceeded `Budget.steps`
@@ -325,7 +326,7 @@ WALK_NO_MEMORY :: u8(0xFD) // allocator refused growth
 WALK_STOPPED :: u8(0xFE) // hook returned `.Stop`
 WALK_TOO_DEEP :: u8(0xFF) // nesting exceeded `Budget.depth`
 
-#assert(len(tape.Fault_Kind) < int(WALK_EXPANSION))
+#assert(len(tape.Fault_Kind) < int(WALK_NODES))
 
 walk_result :: #force_inline proc "contextless" (at: u64, outcome: u8, detail: u8 = 0) -> Walk_Result {
 	return Walk_Result(at << 16 | u64(detail) << 8 | u64(outcome))
@@ -350,6 +351,8 @@ walk_error :: proc "contextless" (r: Walk_Result, rules: ^tape.Rules) -> (at: u6
 		err = tape.Exceeded{at = at, kind = .Depth}
 	case WALK_STEPS:
 		err = tape.Exceeded{at = at, kind = .Steps}
+	case WALK_NODES:
+		err = tape.Exceeded{at = at, kind = .Nodes}
 	case WALK_EXPANSION:
 		err = tape.Exceeded{at = at, kind = .Expansion}
 	case WALK_NO_MEMORY:

@@ -459,3 +459,68 @@ sheet_inspect_security_and_edge_regressions :: proc(t: ^testing.T) {
 	defer sheet.workbook_info_destroy(&we_info)
 	testing.expect_value(t, we_info.sheets[0].col_count, 0)
 }
+
+@(test)
+sheet_inspect_sparse_xlsx_row_count :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	xlsx := make_store_zip({
+		{name = "[Content_Types].xml", data = `<?xml version="1.0"?><Types/>`},
+		{
+			name = "xl/workbook.xml",
+			data = `<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>` +
+				`<sheet name="Sparse" sheetId="1" r:id="rId1"/>` +
+				`<sheet name="SingleFar" sheetId="2" r:id="rId2"/>` +
+				`<sheet name="NoRowAttr" sheetId="3" r:id="rId3"/>` +
+				`</sheets></workbook>`,
+		},
+		{
+			name = "xl/_rels/workbook.xml.rels",
+			data = `<?xml version="1.0"?><Relationships>` +
+				`<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>` +
+				`<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>` +
+				`<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet3.xml"/>` +
+				`</Relationships>`,
+		},
+		{
+			// Header at row 1, value at row 100, trailing empty row at 250 -> row_count must be 100 (not 2).
+			name = "xl/worksheets/sheet1.xml",
+			data = `<?xml version="1.0"?><worksheet><sheetData>` +
+				`<row r="1"><c r="A1" t="inlineStr"><is><t>k</t></is></c></row>` +
+				`<row r="100"><c r="A100"><v>42</v></c></row>` +
+				`<row r="250"/>` +
+				`</sheetData></worksheet>`,
+		},
+		{
+			// Single non-empty value at row 100 -> row_count must be 100.
+			name = "xl/worksheets/sheet2.xml",
+			data = `<?xml version="1.0"?><worksheet><sheetData>` +
+				`<row r="100"><c r="B100"><v>7</v></c></row>` +
+				`</sheetData></worksheet>`,
+		},
+		{
+			// Sparse `<c r="A50">` without `r` attribute on `<row>` -> row_count must be 50.
+			name = "xl/worksheets/sheet3.xml",
+			data = `<?xml version="1.0"?><worksheet><sheetData>` +
+				`<row><c r="A1" t="inlineStr"><is><t>h</t></is></c></row>` +
+				`<row><c r="A50"><v>9</v></c></row>` +
+				`</sheetData></worksheet>`,
+		},
+	})
+	defer delete(xlsx)
+
+	info, err := sheet.inspect(xlsx, .Xlsx)
+	testing.expect_value(t, err, nil)
+	defer sheet.workbook_info_destroy(&info)
+	testing.expect_value(t, len(info.sheets), 3)
+
+	testing.expect_value(t, info.sheets[0].row_count, 100)
+	testing.expect_value(t, info.sheets[0].col_count, 1)
+	testing.expect_value(t, info.sheets[0].headers[0], "k")
+
+	testing.expect_value(t, info.sheets[1].row_count, 100)
+	testing.expect_value(t, info.sheets[1].col_count, 2)
+
+	testing.expect_value(t, info.sheets[2].row_count, 50)
+	testing.expect_value(t, info.sheets[2].col_count, 1)
+}

@@ -387,3 +387,21 @@ is_name :: proc "contextless" (s: string) -> bool {
 is_valid_name :: proc "contextless" (s: string) -> bool {
 	return is_name(s) && s != TEXT_KEY
 }
+
+// If `s` is a syntactically valid XML QName `prefix:local` (two NCNames separated by a single `:`),
+// returns `prefix` and `true`; otherwise returns `("", false)`.
+@(private)
+qname_prefix :: proc "contextless" (s: string) -> (prefix: string, ok: bool) {
+	if len(s) == 0 || s == TEXT_KEY {
+		return "", false
+	}
+	for i in 0 ..< len(s) {
+		if s[i] == ':' {
+			if is_name(s[:i]) && is_name(s[i + 1:]) {
+				return s[:i], true
+			}
+			return "", false
+		}
+	}
+	return "", false
+}

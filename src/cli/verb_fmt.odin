@@ -12,6 +12,92 @@ import "stury:lib/schema/schema"
 
 // Formatting and format conversion (`stury fmt`).
 
+FMT_AMPLIFY_FACTOR :: u64(100)
+FMT_AMPLIFY_FLOOR  :: u64(64 * 1024 * 1024)
+
+@(private = "file")
+fmt_output_cap :: proc "contextless" (o: ^Options, src_len: u64) -> (cap: u64, from_max_mem: bool) {
+	if o.budget.memory > 0 {
+		return o.budget.memory, true
+	}
+	amp := src_len * FMT_AMPLIFY_FACTOR if src_len <= max(u64) / FMT_AMPLIFY_FACTOR else max(u64)
+	return max(amp, FMT_AMPLIFY_FLOOR), false
+}
+
+@(private = "file")
+fmt_write_fail :: proc(cap_w: ^Fmt_Cap_Writer, stream_direct: bool, osink: ^Out_Stream, ci_rep: ^CI_Report, stderr_w: io.Writer, disp: string, cap_from_mem: bool) -> (code: int, changed: bool, io_err: bool) {
+	if cap_w.exceeded {
+		if stream_direct { _ = out_stream_flush(osink) }
+		report_fmt_cap_exceeded(ci_rep, stderr_w, disp, cap_from_mem)
+		return EXIT_RUNTIME, false, false
+	}
+	if stream_direct { return EXIT_USAGE, false, true }
+	fmt.wprintln(stderr_w, "stury: error: out of memory")
+	return EXIT_RUNTIME, false, false
+}
+
+@(private = "file")
+Fmt_Cap_Writer :: struct {
+	dst:      io.Writer,
+	written:  u64,
+	limit:    u64,
+	exceeded: bool,
+}
+
+@(private = "file")
+fmt_cap_writer :: proc(cw: ^Fmt_Cap_Writer) -> io.Writer {
+	stream_proc :: proc(data: rawptr, mode: io.Stream_Mode, p: []u8, _: i64, _: io.Seek_From) -> (i64, io.Error) {
+		c := (^Fmt_Cap_Writer)(data)
+		#partial switch mode {
+		case .Query:
+			return io.query_utility({.Write})
+		case .Write:
+			if c.exceeded || u64(len(p)) > c.limit - c.written {
+				c.exceeded = true
+				return 0, .Short_Write
+			}
+			for left := p; len(left) > 0; {
+				wrote, err := io.write(c.dst, left)
+				if err != .None { return 0, err }
+				if wrote <= 0 { return 0, .Short_Write }
+				c.written += u64(wrote)
+				left = left[wrote:]
+			}
+			return i64(len(p)), .None
+		}
+		return 0, .Empty
+	}
+	return {procedure = stream_proc, data = cw}
+}
+
+@(private = "file")
+report_fmt_cap_exceeded :: proc(ci_rep: ^CI_Report, stderr_w: io.Writer, disp: string, from_max_mem: bool) {
+	msg := "formatted output exceeds memory limit (--max-memory)" if from_max_mem else "formatted output exceeds amplification limit"
+	if ci_rep != nil {
+		_ = ci_report_push(ci_rep, {
+			code       = "fmt.budget_exceeded",
+			rule_name  = "Formatted output exceeded limit",
+			level      = .Error,
+			file       = disp,
+			detail_key = "output_limit",
+			message    = msg,
+			exit_code  = EXIT_RUNTIME,
+		})
+	} else if stderr_w.procedure != nil {
+		fmt.wprintf(stderr_w, "stury: budget exceeded (%s): %s\n", disp, msg)
+	}
+}
+
+@(private = "file")
+maybe_write_fmt_dropped_facts :: proc(o: ^Options, ci_rep: ^CI_Report, stderr_w: io.Writer, disp: string, dropped: tape.Facts) {
+	if ci_rep != nil || dropped == {} { return }
+	if o.diff_facts {
+		write_dropped_facts_note(stderr_w, disp, dropped)
+	} else if .Attribute in dropped {
+		write_dropped_facts_note(stderr_w, disp, {.Attribute})
+	}
+}
+
 @(private = "file")
 Zero_Indent_Writer :: struct {
 	dst:           io.Writer,
@@ -141,7 +227,7 @@ format_single_doc_to :: proc(
 	return engine.format_to(eff_w, src, sp, to_sp, ro, eff_wopts, alloc)
 }
 
-@(private = "file")
+@(private)
 doc_fact_kinds :: proc(doc: ^tape.Document) -> (kinds: tape.Facts) {
 	for f in doc.facts {
 		kinds += {f.kind}
@@ -149,7 +235,7 @@ doc_fact_kinds :: proc(doc: ^tape.Document) -> (kinds: tape.Facts) {
 	return kinds
 }
 
-@(private = "file")
+@(private)
 write_dropped_facts_note :: proc(stderr_w: io.Writer, disp: string, dropped: tape.Facts) {
 	if stderr_w.procedure == nil || dropped == {} { return }
 	Group :: struct {
@@ -306,19 +392,27 @@ fmt_one_file :: proc(
 	want_compact_default := !o.indent_set && (o.to_framing == .Lines || (!o.has_to && fr == .Lines))
 	wopts := make_write_opts(o, to_sp, 0 if want_compact_default else o.indent)
 
-	eff_fr := promote_single_framing(e, fr)
-	if eff_fr == .Concatenated && fr == .Single && e.family == .Json && len(bytes.trim_space(src)) == 0 {
-		eff_fr = .Single
+	no_snip := len(o.redact_paths) > 0
+	if e.family == .Json && fr == .Single && len(bytes.trim_space(src)) == 0 {
+		if ci_rep != nil {
+			_ = ci_record_empty_json(ci_rep, disp)
+		} else {
+			fmt.wprintf(stderr_w, "stury: parse error (%s): empty input\n", disp)
+		}
+		return EXIT_RUNTIME, false, false
 	}
+
+	out_cap, cap_from_mem := fmt_output_cap(o, u64(len(src)))
+	eff_fr := promote_single_framing(e, fr)
 
 	rec_err_w := io.Writer{} if ci_rep != nil else stderr_w
 
 	if !e.tabular && (eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated) {
 		// Validate all records against schema before writing anything (keeps `--in-place` untouched on failure).
 		if sc != nil && validate_schema {
-			vit, vok := rec_loop_open(src, sp, eff_fr, ro, false, disp, rec_err_w, alloc)
+			vit, vok := rec_loop_open(src, sp, eff_fr, ro, false, disp, rec_err_w, alloc, no_snippet = no_snip)
 			if !vok {
-				if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, vit.open_err, src, sp) }
+				if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, vit.open_err, src, sp, no_snippet = no_snip) }
 				return EXIT_RUNTIME, false, false
 			}
 			defer rec_loop_close(&vit)
@@ -330,7 +424,7 @@ fmt_one_file :: proc(
 				if ci_rep != nil && ci_rep.oom { return EXIT_RUNTIME, false, false }
 				vrec_no += 1
 				if err != nil {
-					_ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp)
+					_ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp, no_snippet = no_snip)
 					return EXIT_RUNTIME, false, false
 				}
 				rc := check_bytes_schema(o, sc, disp, rec, sp, vrec_no, nil, osink, stderr_w, alloc, src, rinfo.lo, &errs_shown, &max_errs_noted, ci_rep = ci_rep)
@@ -338,15 +432,15 @@ fmt_one_file :: proc(
 				vworst = max(vworst, rc)
 			}
 			if vit.tail_err != nil {
-				if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, vit.tail_err, src, sp) }
+				if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, vit.tail_err, src, sp, no_snippet = no_snip) }
 				return EXIT_RUNTIME, false, false
 			}
 			if vworst != EXIT_OK { return vworst, false, false }
 		}
 
-		it, ok := rec_loop_open(src, sp, eff_fr, ro, false, disp, rec_err_w, alloc)
+		it, ok := rec_loop_open(src, sp, eff_fr, ro, false, disp, rec_err_w, alloc, no_snippet = no_snip)
 		if !ok {
-			if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.open_err, src, sp) }
+			if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.open_err, src, sp, no_snippet = no_snip) }
 			return EXIT_RUNTIME, false, false
 		}
 		defer rec_loop_close(&it)
@@ -364,12 +458,12 @@ fmt_one_file :: proc(
 			}
 			for rec, rinfo, err in rec_loop_next(&it) {
 				if err != nil {
-					_ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp)
+					_ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp, no_snippet = no_snip)
 					return EXIT_RUNTIME, false, false
 				}
 				d, berr := engine.build(rec, sp, ro, alloc)
 				if berr != nil {
-					_ = report_tape_error(ci_rep, stderr_w, disp, berr, rec, sp, false, src, rinfo.lo)
+					_ = report_tape_error(ci_rep, stderr_w, disp, berr, rec, sp, false, src, rinfo.lo, no_snippet = no_snip)
 					return EXIT_RUNTIME, false, false
 				}
 				if _, aerr := append(&docs, d); aerr != nil {
@@ -379,7 +473,7 @@ fmt_one_file :: proc(
 				}
 			}
 			if it.tail_err != nil {
-				if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.tail_err, src, sp) }
+				if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.tail_err, src, sp, no_snippet = no_snip) }
 				return EXIT_RUNTIME, false, false
 			}
 			wtxt: []u8
@@ -413,7 +507,11 @@ fmt_one_file :: proc(
 							cwopts := wopts
 							cwopts.node = tape.Node_Index(1) if len(docs) == 1 else tape.ROOT
 							wtxt, wdr, werr = engine.write(&tdoc, to_sp, cwopts, alloc)
-							if werr == nil && is_xml_root && (len(wtxt) == 0 || wtxt[len(wtxt) - 1] != '\n') {
+							if werr != nil {
+								fcode := report_format_error(werr, disp, src, sp, osink, stderr_w, alloc, to_sp = to_sp, ro = ro, ci_rep = ci_rep, no_snippet = no_snip, ref_doc = &tdoc, ref_root = cwopts.node)
+								return fcode, false, fcode == EXIT_USAGE
+							}
+							if is_xml_root && (len(wtxt) == 0 || wtxt[len(wtxt) - 1] != '\n') {
 								with_nl, aerr := make([]u8, len(wtxt) + 1, alloc)
 								if aerr != nil {
 									delete(wtxt, alloc)
@@ -442,11 +540,15 @@ fmt_one_file :: proc(
 				}
 			}
 			if werr != nil {
-				fcode := report_format_error(werr, disp, src, sp, osink, stderr_w, alloc, to_sp = to_sp, ro = ro, ci_rep = ci_rep)
+				fcode := report_format_error(werr, disp, src, sp, osink, stderr_w, alloc, to_sp = to_sp, ro = ro, ci_rep = ci_rep, no_snippet = no_snip)
 				return fcode, false, fcode == EXIT_USAGE
 			}
 			defer delete(wtxt, alloc)
-			if o.diff_facts && wdr != {} { write_dropped_facts_note(stderr_w, disp, wdr) }
+			if u64(len(wtxt)) > out_cap {
+				report_fmt_cap_exceeded(ci_rep, stderr_w, disp, cap_from_mem)
+				return EXIT_RUNTIME, false, false
+			}
+			maybe_write_fmt_dropped_facts(o, ci_rep, stderr_w, disp, wdr)
 			return fmt_commit_output(o, p, disp, src, wtxt, to_e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, in_comp = v.compressed, in_enc = v.orig_encoding, in_had_bom = v.orig_had_bom)
 		}
 
@@ -455,13 +557,15 @@ fmt_one_file :: proc(
 		fb_buf: bytes.Buffer
 		if !stream_direct { bytes.buffer_init_allocator(&fb_buf, 0, len(src), alloc) }
 		defer if !stream_direct { bytes.buffer_destroy(&fb_buf) }
-		dst_w := out_stream_writer(osink) if stream_direct else bytes.buffer_to_stream(&fb_buf)
+		raw_dst_w := out_stream_writer(osink) if stream_direct else bytes.buffer_to_stream(&fb_buf)
+		cap_w := Fmt_Cap_Writer{dst = raw_dst_w, limit = out_cap}
+		dst_w := fmt_cap_writer(&cap_w)
 		dropped: tape.Facts
 		rec_emitted := 0
 		for rec, rinfo, err in rec_loop_next(&it) {
 			if err != nil {
 				if stream_direct { _ = out_stream_flush(osink) }
-				_ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp)
+				_ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp, no_snippet = no_snip)
 				return EXIT_RUNTIME, false, false
 			}
 			if to_one_doc && docs_written^ >= 1 {
@@ -473,22 +577,21 @@ fmt_one_file :: proc(
 			if o.to_framing == .Seq || eff_fr == .Seq {
 				rs := [1]u8{0x1e}
 				if !write_all_to(dst_w, rs[:]) {
-					if stream_direct { return EXIT_USAGE, false, true }
-					fmt.wprintln(stderr_w, "stury: error: out of memory")
-					return EXIT_RUNTIME, false, false
+					return fmt_write_fail(&cap_w, stream_direct, osink, ci_rep, stderr_w, disp, cap_from_mem)
 				}
 			} else if to_e.family == .Yaml && rec_emitted > 0 && !yaml_has_doc_start(rec) {
 				prefix = transmute([]u8)string("---\n")
 			}
 			if len(prefix) > 0 && !write_all_to(dst_w, prefix) {
-				if stream_direct { return EXIT_USAGE, false, true }
-				fmt.wprintln(stderr_w, "stury: error: out of memory")
-				return EXIT_RUNTIME, false, false
+				return fmt_write_fail(&cap_w, stream_direct, osink, ci_rep, stderr_w, disp, cap_from_mem)
 			}
 			before_bytes := osink.total_written if stream_direct else u64(bytes.buffer_length(&fb_buf))
 			dr, ferr := format_single_doc_to(dst_w, o, sc, rec, sp, to_sp, ro, wopts, alloc)
 			if ferr != nil {
-				fcode := report_format_error(ferr, disp, rec, sp, osink, stderr_w, alloc, src, rinfo.lo, to_sp = to_sp, ro = ro, ci_rep = ci_rep)
+				if cap_w.exceeded {
+					return fmt_write_fail(&cap_w, stream_direct, osink, ci_rep, stderr_w, disp, cap_from_mem)
+				}
+				fcode := report_format_error(ferr, disp, rec, sp, osink, stderr_w, alloc, src, rinfo.lo, to_sp = to_sp, ro = ro, ci_rep = ci_rep, no_snippet = no_snip)
 				return fcode if stream_direct else EXIT_RUNTIME, false, stream_direct && fcode == EXIT_USAGE
 			}
 			dropped += dr
@@ -497,9 +600,7 @@ fmt_one_file :: proc(
 			if !to_e.binary && (after_bytes == before_bytes || last_b != '\n') {
 				nl := [1]u8{'\n'}
 				if !write_all_to(dst_w, nl[:]) {
-					if stream_direct { return EXIT_USAGE, false, true }
-					fmt.wprintln(stderr_w, "stury: error: out of memory")
-					return EXIT_RUNTIME, false, false
+					return fmt_write_fail(&cap_w, stream_direct, osink, ci_rep, stderr_w, disp, cap_from_mem)
 				}
 			}
 			if stream_direct && osink.unbuffered && !out_stream_flush(osink) { return EXIT_USAGE, false, true }
@@ -508,10 +609,10 @@ fmt_one_file :: proc(
 		}
 		if it.tail_err != nil {
 			if stream_direct { _ = out_stream_flush(osink) }
-			if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.tail_err, src, sp) }
+			if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.tail_err, src, sp, no_snippet = no_snip) }
 			return EXIT_RUNTIME, false, false
 		}
-		if o.diff_facts && dropped != {} { write_dropped_facts_note(stderr_w, disp, dropped) }
+		maybe_write_fmt_dropped_facts(o, ci_rep, stderr_w, disp, dropped)
 		if stream_direct { return EXIT_OK, false, false }
 		return fmt_commit_output(o, p, disp, src, bytes.buffer_to_bytes(&fb_buf), to_e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, in_comp = v.compressed, in_enc = v.orig_encoding, in_had_bom = v.orig_had_bom)
 	}
@@ -531,11 +632,16 @@ fmt_one_file :: proc(
 	buf: bytes.Buffer
 	if !stream_direct { bytes.buffer_init_allocator(&buf, 0, len(src), alloc) }
 	defer if !stream_direct { bytes.buffer_destroy(&buf) }
-	dst_w := out_stream_writer(osink) if stream_direct else bytes.buffer_to_stream(&buf)
+	raw_dst_w := out_stream_writer(osink) if stream_direct else bytes.buffer_to_stream(&buf)
+	cap_w := Fmt_Cap_Writer{dst = raw_dst_w, limit = out_cap}
+	dst_w := fmt_cap_writer(&cap_w)
 	before_bytes := osink.total_written if stream_direct else u64(0)
 	dropped, ferr := format_single_doc_to(dst_w, o, sc, src, sp, to_sp, ro, wopts, alloc)
 	if ferr != nil {
-		fcode := report_format_error(ferr, disp, src, sp, osink, stderr_w, alloc, to_sp = to_sp, ro = ro, ci_rep = ci_rep)
+		if cap_w.exceeded {
+			return fmt_write_fail(&cap_w, stream_direct, osink, ci_rep, stderr_w, disp, cap_from_mem)
+		}
+		fcode := report_format_error(ferr, disp, src, sp, osink, stderr_w, alloc, to_sp = to_sp, ro = ro, ci_rep = ci_rep, no_snippet = no_snip)
 		return fcode, false, fcode == EXIT_USAGE
 	}
 	after_bytes := osink.total_written if stream_direct else u64(bytes.buffer_length(&buf))
@@ -543,10 +649,14 @@ fmt_one_file :: proc(
 	is_tabular_records := o.to_render == .None && (e.tabular || .Columnar_Buffered_Write in e.caps) && to_e.family == .Json && (o.to_framing == .Lines || o.to_framing == .Seq)
 	if !to_e.binary && !(is_tabular_records && after_bytes == before_bytes) && (after_bytes == before_bytes || last_b != '\n') {
 		nl := [1]u8{'\n'}
-		if !write_all_to(dst_w, nl[:]) && stream_direct { return EXIT_USAGE, false, true }
+		if !write_all_to(dst_w, nl[:]) {
+			if cap_w.exceeded || stream_direct {
+				return fmt_write_fail(&cap_w, stream_direct, osink, ci_rep, stderr_w, disp, cap_from_mem)
+			}
+		}
 	}
 	if stream_direct && osink.unbuffered && !out_stream_flush(osink) { return EXIT_USAGE, false, true }
-	if o.diff_facts && dropped != {} { write_dropped_facts_note(stderr_w, disp, dropped) }
+	maybe_write_fmt_dropped_facts(o, ci_rep, stderr_w, disp, dropped)
 	docs_written^ += 1
 	if stream_direct { return EXIT_OK, false, false }
 	return fmt_commit_output(o, p, disp, src, bytes.buffer_to_bytes(&buf), to_e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, in_comp = v.compressed, in_enc = v.orig_encoding, in_had_bom = v.orig_had_bom)

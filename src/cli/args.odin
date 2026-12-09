@@ -10,7 +10,15 @@ import "stury:stury"
 
 VERSION_DEFINE :: #config(STURY_VERSION, "0.4.2")
 VERSION :: VERSION_DEFINE[1:len(VERSION_DEFINE) - 1] when len(VERSION_DEFINE) >= 2 && (VERSION_DEFINE[0] == '"' || VERSION_DEFINE[0] == '\'') && VERSION_DEFINE[len(VERSION_DEFINE) - 1] == VERSION_DEFINE[0] else VERSION_DEFINE
-BUILD_CONFIG :: "odin " + ODIN_VERSION + " -target:" + ODIN_OS_STRING + "_" + ODIN_ARCH_STRING + " " + OPT_MODE
+GIT_HASH_DEFINE :: #config(STURY_GIT_HASH, "")
+when len(GIT_HASH_DEFINE) >= 2 {
+	GIT_HASH :: GIT_HASH_DEFINE[1:len(GIT_HASH_DEFINE) - 1] when (GIT_HASH_DEFINE[0] == '"' || GIT_HASH_DEFINE[0] == '\'') && GIT_HASH_DEFINE[len(GIT_HASH_DEFINE) - 1] == GIT_HASH_DEFINE[0] else GIT_HASH_DEFINE
+} else {
+	GIT_HASH :: GIT_HASH_DEFINE
+}
+@(private = "file")
+BUILD_CONFIG_BASE :: "odin " + ODIN_VERSION + " -target:" + ODIN_OS_STRING + "_" + ODIN_ARCH_STRING + " " + OPT_MODE
+BUILD_CONFIG :: (BUILD_CONFIG_BASE + " git:" + GIT_HASH) when len(GIT_HASH) > 0 else BUILD_CONFIG_BASE
 @(private)
 VERSION_LINE :: "stury-" + VERSION + "\n"
 @(private)

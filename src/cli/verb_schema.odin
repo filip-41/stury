@@ -189,14 +189,15 @@ infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, path: string, stdin_
 	if ok_e && fr == .Single && se.family == .Json {
 		eff_fr = .Concatenated
 	}
+	no_snip := len(file_o.redact_paths) > 0
 	if ok_e && !se.tabular && (eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated) {
-		it, ok := rec_loop_open(src, sp, eff_fr, ro, false, display, stderr_w, alloc)
+		it, ok := rec_loop_open(src, sp, eff_fr, ro, false, display, stderr_w, alloc, no_snippet = no_snip)
 		if !ok { return EXIT_RUNTIME }
 		defer rec_loop_close(&it)
 		for rec, rinfo, err in rec_loop_next(&it) {
-			if err != nil { _ = print_tape_error(stderr_w, display, err, src, sp); return EXIT_RUNTIME }
+			if err != nil { _ = print_tape_error(stderr_w, display, err, src, sp, no_snippet = no_snip); return EXIT_RUNTIME }
 			doc, berr := engine.build(rec, sp, ro, alloc)
-			if berr != nil { _ = print_tape_error(stderr_w, display, berr, rec, sp, false, src, rinfo.lo); return EXIT_RUNTIME }
+			if berr != nil { _ = print_tape_error(stderr_w, display, berr, rec, sp, false, src, rinfo.lo, no_snippet = no_snip); return EXIT_RUNTIME }
 			ierr := schema.infer_document(inf, &doc, tape.ROOT, alloc)
 			tape.destroy_document(&doc)
 			if ierr != nil { return EXIT_RUNTIME }
@@ -204,11 +205,11 @@ infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, path: string, stdin_
 		return EXIT_OK if it.tail_err == nil else EXIT_RUNTIME
 	}
 	doc, berr := engine.build(src, sp, ro, alloc)
-	if berr != nil { _ = print_tape_error(stderr_w, display, berr, src, sp); return EXIT_RUNTIME }
+	if berr != nil { _ = print_tape_error(stderr_w, display, berr, src, sp, no_snippet = no_snip); return EXIT_RUNTIME }
 	defer tape.destroy_document(&doc)
 	if ok_e && .Xml_Arrays in se.caps && file_o.xml_arrays == .Schema && eff_xml_desc != nil {
 		if nerr := engine.apply_xml_arrays(&doc, .Schema, eff_xml_desc, alloc); nerr != nil {
-			_ = print_tape_error(stderr_w, display, nerr, src, sp)
+			_ = print_tape_error(stderr_w, display, nerr, src, sp, no_snippet = no_snip)
 			return EXIT_RUNTIME
 		}
 	}

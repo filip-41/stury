@@ -135,24 +135,15 @@ json_spell_value :: proc(
 			case .True:
 				append(out, "true") or_return
 				return nil
-			case .Int:
+			case .Int, .Uint:
 				if spec == .Json5 && style == .Hex {
-					if wrote := edit.append_radix_int(out, n.val, .Hex) or_return; wrote {
+					hex_prefix, hex_upper := edit.base_hex_case(ov.base, n.base)
+					if wrote := edit.append_radix_int(out, n.val, .Hex, hex_prefix = hex_prefix, hex_upper = hex_upper) or_return; wrote {
 						return nil
 					}
 				}
 				buf: [24]u8 = ---
-				nn := spell.put_i64(&buf[0], n.val.i)
-				append(out, ..buf[:nn]) or_return
-				return nil
-			case .Uint:
-				if spec == .Json5 && style == .Hex {
-					if wrote := edit.append_radix_int(out, n.val, .Hex) or_return; wrote {
-						return nil
-					}
-				}
-				buf: [24]u8 = ---
-				nn := spell.put_u64(&buf[0], n.val.u)
+				nn := spell.put_i64(&buf[0], n.val.i) if n.val.kind == .Int else spell.put_u64(&buf[0], n.val.u)
 				append(out, ..buf[:nn]) or_return
 				return nil
 			case .Float:
@@ -180,14 +171,15 @@ json_spell_value :: proc(
 					return nil
 				}
 			} else if style == .Hex {
+				hex_prefix, hex_upper := edit.base_hex_case(ov.base, n.base)
 				if n.state == .Replaced {
-					if wrote := edit.append_radix_int(out, n.val, .Hex) or_return; wrote {
+					if wrote := edit.append_radix_int(out, n.val, .Hex, hex_prefix = hex_prefix, hex_upper = hex_upper) or_return; wrote {
 						return nil
 					}
 				} else if n.base != tape.NO_NODE && ov.base.nodes[n.base].kind == .Number {
 					if num, nok := tape.node_number(ov.base, n.base); nok {
 						ev := edit.val_int(i64(num.bits)) if num.kind == .Int else edit.Edit_Value{kind = .Uint, u = num.bits} if num.kind == .Uint else edit.Edit_Value{}
-						if wrote := edit.append_radix_int(out, ev, .Hex) or_return; wrote {
+						if wrote := edit.append_radix_int(out, ev, .Hex, hex_prefix = hex_prefix, hex_upper = hex_upper) or_return; wrote {
 							return nil
 						}
 					}

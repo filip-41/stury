@@ -193,9 +193,9 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		}
 		if o.files[0] != "bash" && o.files[0] != "zsh" && o.files[0] != "fish" {
 			if cand := engine.did_you_mean(o.files[0], SHELL_CHOICES[:]); cand != "" {
-				return fmt.aprintf("unknown shell %q (expected bash, zsh, or fish); did you mean %q?", o.files[0], cand, allocator = a)
+				return fmt.aprintf("unknown shell %q (one of bash, zsh, fish); did you mean %q?", o.files[0], cand, allocator = a)
 			}
-			return fmt.aprintf("unknown shell %q (expected bash, zsh, or fish)", o.files[0], allocator = a)
+			return fmt.aprintf("unknown shell %q (one of bash, zsh, fish)", o.files[0], allocator = a)
 		}
 	}
 	if cmd == .Config {
@@ -331,8 +331,8 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	rules2 := [?]Rule{
 		{used_pos_args && !((cmd == .Run && !o.sql && !o.jsonpath && !o.xpath && !o.css) || (cmd == .Edit && !has_edit_patch)), "--args and --jsonargs only apply to jq query and jq edit"},
 		{(o.plan_out != "" || o.plan_file != "") && cmd != .Run, "--plan-out/--plan-file can only be used with query execution"},
-		{len(o.redact_paths) > 0 && !is_check, "--redact only applies to check (--report lines|problem|json|sarif|github|gitlab|junit or --quarantine)"},
-		{len(o.redact_paths) > 0 && o.report == .Basic && o.quarantine == "", "--redact does not apply to --report basic without --quarantine"},
+		{len(o.redact_paths) > 0 && !is_check && cmd != .Fmt && cmd != .Edit && !is_diff, "--redact only applies to check, fmt, edit, and diff"},
+		{len(o.redact_paths) > 0 && is_check && o.report == .Basic && o.quarantine == "", "--redact does not apply to --report basic without --quarantine"},
 		{o.in_place && cmd != .Fmt && cmd != .Edit, "--in-place only applies to fmt and edit"},
 		{o.recursive && cmd != .Fmt && cmd != .Edit, "--recursive only applies to fmt and edit"},
 		{o.yes && cmd != .Fmt && cmd != .Edit, "--yes only applies to fmt and edit"},

@@ -533,3 +533,80 @@ parameter_entity_billion_laughs_trips_expansion_budget :: proc(t: ^testing.T) {
 	ex, is_ex := err.(tape.Exceeded)
 	testing.expectf(t, is_ex && ex.kind == .Expansion, "expected Expansion budget error, got %v", err)
 }
+
+@(test)
+unread_entity_tolerance_keeps_undeclared_entities_literal :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	opts := xml.Options{tolerate = {.Unread_Entity}}
+
+	// Without tolerance, bare DOCTYPE / no-DOCTYPE / complete internal-subset undeclared entities are refused.
+	for bad in ([?]string{
+		`<!DOCTYPE r><r>&unknown;</r>`,
+		`<r>&unknown;</r>`,
+		`<!DOCTYPE r [<!ENTITY a 'ok'>]><r>&a;-&unknown;</r>`,
+	}) {
+		testing.expectf(t, strings.has_prefix(refusal(bad), "undeclared_entity@"), "%q -> %s", bad, refusal(bad))
+	}
+
+	// With `.Unread_Entity`, all of them succeed, mark `.Tolerated`, and preserve `&unknown;` verbatim.
+	{
+		doc, ok := built(t, `<!DOCTYPE r><r>&unknown;</r>`, opts)
+		if ok {
+			testing.expect(t, .Tolerated in doc.flags)
+			s, _ := testkit.text_at(&doc, "r")
+			testing.expect_value(t, s, "&unknown;")
+		}
+	}
+	{
+		doc, ok := built(t, `<r a="x&unknown;y">hi &foo; &amp; &bar;</r>`, opts)
+		if ok {
+			testing.expect(t, .Tolerated in doc.flags)
+			s, _ := testkit.text_at(&doc, "r")
+			testing.expect_value(t, s, "hi &foo; & &bar;")
+			r, _ := testkit.member_at(&doc, {"r"})
+			v, has := testkit.attribute_value(&doc, r, "a")
+			testing.expect(t, has && v == "x&unknown;y")
+			// Re-writing escapes tolerated literal entity references cleanly into valid XML.
+			out, _, werr := xml.write(&doc)
+			defer delete(out)
+			testing.expectf(t, werr == nil && xml.validate(out) == nil, "write %v: %s", werr, out)
+		}
+	}
+	{
+		doc, ok := built(t, `<!DOCTYPE r [<!ENTITY a 'ok'>]><r>&a;-&unknown;</r>`, opts)
+		if ok {
+			testing.expect(t, .Tolerated in doc.flags)
+			s, _ := testkit.text_at(&doc, "r")
+			testing.expect_value(t, s, "ok-&unknown;")
+		}
+	}
+
+	// Explicit `standalone='yes'` still enforces WFC: Entity Declared even under `.Unread_Entity`.
+	testing.expect_value(
+		t,
+		refusal("<?xml version='1.0' standalone='yes'?><!DOCTYPE a SYSTEM 'a.dtd'><a>&e;</a>", opts),
+		"undeclared_entity@68",
+	)
+	testing.expect_value(
+		t,
+		refusal("<?xml version='1.0' standalone='yes'?><a>&e;</a>", opts),
+		"undeclared_entity@41",
+	)
+
+	// Under `.Members` streaming records, `.Tolerated` is scoped per record (not sticky onto subsequent clean records).
+	{
+		src := transmute([]u8)string(`<r><a>&foo;</a><b>ok</b></r>`)
+		rec := xml.records_open(src, .Members, .Xml, opts)
+		defer tape.destroy(&rec)
+		d, _ := xml.demand_of({{}}, allocator = context.temp_allocator)
+		rinfo: [4]tape.Record
+		docs: [4]xml.Document
+		n := xml.records_scan(&rec, &d, rinfo[:], docs[:])
+		defer for i in 0 ..< n { xml.destroy(&docs[i]) }
+		testing.expect_value(t, n, 2)
+		if n == 2 {
+			testing.expect(t, .Tolerated in docs[0].flags)
+			testing.expect(t, .Tolerated not_in docs[1].flags)
+		}
+	}
+}

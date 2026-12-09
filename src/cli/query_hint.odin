@@ -31,7 +31,7 @@ tty_hint_ascii_lower :: #force_inline proc "contextless" (c: u8) -> u8 {
 }
 
 // Computes Damerau-Levenshtein edit distance (transpositions cost 1), returning 3 if > 2.
-@(private = "file")
+@(private)
 tty_hint_edit_dist :: proc "contextless" (a, b: string, fold_case: bool) -> int {
 	na, nb := len(a), len(b)
 	if na == 0 || nb == 0 || na > TTY_HINT_MAX_KEY_LEN || nb > TTY_HINT_MAX_KEY_LEN {
