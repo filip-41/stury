@@ -1271,3 +1271,51 @@ serve_option_validation_and_ddl_xsd_wiring :: proc(t: ^testing.T) {
 	)
 	testing.expect_value(t, code, 0)
 }
+
+@(test)
+serve_request_timeout_cancels_and_recovers :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+	sock_path, tmp_owned := make_test_sock_path(t, dir)
+	defer {
+		if tmp_owned {
+			cstr, _ := strings.clone_to_cstring(sock_path)
+			_ = posix.unlink(cstr)
+			delete(cstr)
+		}
+		delete(sock_path)
+	}
+
+	code := run_serve_live(
+		t,
+		{"serve", "--socket", sock_path, "--request-timeout", "120"},
+		sock_path,
+		dir,
+		proc(ctx: ^Serve_Driver_Ctx) {
+			fd := unix_connect(ctx.sock_path)
+			if fd < 0 { serve_fail(ctx, "connect failed"); return }
+			defer posix.close(fd)
+			rbuf := make([dynamic]u8, ctx.alloc)
+			defer delete(rbuf)
+
+			// 1. Runaway jq loop must be interrupted by --request-timeout with code TIMEOUT.
+			r_to, ok1 := sock_rpc(fd, &rbuf, `{"id":1,"op":"query","lang":"jq","filter":"until(. < 0; . + 1)","data":0}`, ctx.alloc)
+			defer delete(r_to, ctx.alloc)
+			if !ok1 || !strings.contains(r_to, `"code":"TIMEOUT"`) {
+				serve_fail(ctx, fmt.aprintf("expected TIMEOUT for runaway query, got: %s", r_to, allocator = ctx.alloc))
+				return
+			}
+
+			// 2. Subsequent normal query on the exact same persistent connection must succeed cleanly (no stale timeout).
+			r_ok, ok2 := sock_rpc(fd, &rbuf, `{"id":2,"op":"query","lang":"jq","filter":". + 1","data":41}`, ctx.alloc)
+			defer delete(r_ok, ctx.alloc)
+			if !ok2 || !strings.contains(r_ok, `"ok":true`) || !strings.contains(r_ok, `42`) {
+				serve_fail(ctx, fmt.aprintf("expected clean recovery after timeout, got: %s", r_ok, allocator = ctx.alloc))
+				return
+			}
+
+			cli.serve_request_stop()
+		},
+	)
+	testing.expect_value(t, code, 0)
+}

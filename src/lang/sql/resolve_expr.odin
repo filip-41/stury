@@ -153,12 +153,13 @@ match_select_alias :: proc "contextless" (stmt: ^Select_Stmt, name: string) -> i
 }
 
 @(private)
-parts_to_step_ci :: proc(parts: []Path_Part, alloc: runtime.Allocator) -> (out: []bool, err: runtime.Allocator_Error) {
-	out = make([]bool, len(parts), alloc) or_return
+parts_to_steps_ci :: proc(parts: []Path_Part, alloc: runtime.Allocator) -> (steps: []tape.Step, ci: []bool, err: runtime.Allocator_Error) {
+	steps = parts_to_steps(parts, alloc) or_return
+	ci = make([]bool, len(parts), alloc) or_return
 	for p, i in parts {
-		out[i] = p.kind == .Name && !p.quoted
+		ci[i] = p.kind == .Name && !p.quoted
 	}
-	return out, nil
+	return steps, ci, nil
 }
 
 @(private)
@@ -428,13 +429,8 @@ resolve_expr :: proc(
 				}
 			}
 			if uti, ucanon, uok := match_table_col_alias(stmt, nm, max_table); uok {
-				steps, serr := parts_to_steps(e.parts, a.prog.allocator)
+				steps, ci, serr := parts_to_steps_ci(e.parts, a.prog.allocator)
 				if serr != nil {
-					a_fail(a, .Memory, e.offset, "out of memory")
-					return
-				}
-				ci, cierr := parts_to_step_ci(e.parts, a.prog.allocator)
-				if cierr != nil {
 					a_fail(a, .Memory, e.offset, "out of memory")
 					return
 				}
@@ -456,13 +452,8 @@ resolve_expr :: proc(
 					}
 				}
 				if outi, ocanon, ouok := match_outer_col(a.outer_tables, nm); ouok {
-					steps, serr := parts_to_steps(e.parts, a.prog.allocator)
+					steps, ci, serr := parts_to_steps_ci(e.parts, a.prog.allocator)
 					if serr != nil {
-						a_fail(a, .Memory, e.offset, "out of memory")
-						return
-					}
-					ci, cierr := parts_to_step_ci(e.parts, a.prog.allocator)
-					if cierr != nil {
 						a_fail(a, .Memory, e.offset, "out of memory")
 						return
 					}
@@ -509,13 +500,8 @@ resolve_expr :: proc(
 				is_outer = true
 			}
 		}
-		steps, serr := parts_to_steps(e.parts[start_part:], a.prog.allocator)
+		steps, ci, serr := parts_to_steps_ci(e.parts[start_part:], a.prog.allocator)
 		if serr != nil {
-			a_fail(a, .Memory, e.offset, "out of memory")
-			return
-		}
-		ci, cierr := parts_to_step_ci(e.parts[start_part:], a.prog.allocator)
-		if cierr != nil {
 			a_fail(a, .Memory, e.offset, "out of memory")
 			return
 		}

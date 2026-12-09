@@ -8,25 +8,17 @@ import "stury:lib/query"
 @(private)
 ec_fail_unknown_col :: #force_no_inline proc(ec: ^Eval_Ctx, col: string) -> (query.Value, bool) {
 	if ec.end == .Done {
+		eval_ctx_destroy_err(ec)
 		ec.end = .Failed
-		alloc := query.heap_allocator(ec.h)
-		msg := fmt.aprintf("unknown column: %s", col, allocator = alloc)
+		msg := fmt.aprintf("unknown column: %s", col, allocator = query.heap_allocator(ec.h))
 		if len(msg) > 0 {
-			ec_set_err_owned(ec, msg)
+			ec.err_msg = msg
+			ec.err_msg_owned = true
 		} else {
 			ec.err_msg = "unknown column"
 		}
 	}
 	return query.ABSENT, false
-}
-
-@(private = "file")
-ec_set_err_owned :: proc(ec: ^Eval_Ctx, msg: string) {
-	if ec.err_msg_owned && len(ec.err_msg) > 0 && ec.h != nil {
-		delete(ec.err_msg, query.heap_allocator(ec.h))
-	}
-	ec.err_msg = msg
-	ec.err_msg_owned = true
 }
 
 // Row path navigation (with O(1) `Tabular_Ext` column-offset cache) and embedded `~<lang>(...)` execution.
@@ -629,7 +621,10 @@ eval_path :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 	// Unqualified outer-only lookup (e.g. `FROM UNNEST(items)` inside nested LATERAL).
 	if e.is_outer {
 		miss := ""
+		saw_null_row := false
 		for i := len(ec.outer_rows) - 1; i >= 0; i -= 1 {
+			rt := query.type_of(ec.outer_rows[i])
+			if rt == .Null || rt == .Absent { saw_null_row = true }
 			val, found, missing_col, ok := eval_path_on_row(ec, ec.outer_rows[i], e.steps, e.step_ci)
 			if !ok {
 				return query.ABSENT, false
@@ -640,14 +635,17 @@ eval_path :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 			if miss == "" && missing_col != "" { miss = missing_col }
 			query.release(ec.h, val)
 		}
-		if !ec.permissive && miss != "" {
+		if !ec.permissive && !saw_null_row && miss != "" {
 			return ec_fail_unknown_col(ec, miss)
 		}
 		return query.NULL, true
 	}
 	// Unqualified lookup: search local tables left-to-right, then fall back to outer LATERAL scopes innermost-first.
 	miss := ""
+	saw_null_row := false
 	for row in ec.rows {
+		rt := query.type_of(row)
+		if rt == .Null || rt == .Absent { saw_null_row = true }
 		val, found, missing_col, ok := eval_path_on_row(ec, row, e.steps, e.step_ci)
 		if !ok {
 			return query.ABSENT, false
@@ -659,6 +657,8 @@ eval_path :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		query.release(ec.h, val)
 	}
 	for i := len(ec.outer_rows) - 1; i >= 0; i -= 1 {
+		rt := query.type_of(ec.outer_rows[i])
+		if rt == .Null || rt == .Absent { saw_null_row = true }
 		val, found, missing_col, ok := eval_path_on_row(ec, ec.outer_rows[i], e.steps, e.step_ci)
 		if !ok {
 			return query.ABSENT, false
@@ -669,7 +669,7 @@ eval_path :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		if miss == "" && missing_col != "" { miss = missing_col }
 		query.release(ec.h, val)
 	}
-	if !ec.permissive && miss != "" {
+	if !ec.permissive && !saw_null_row && miss != "" {
 		return ec_fail_unknown_col(ec, miss)
 	}
 	return query.NULL, true

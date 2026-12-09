@@ -89,6 +89,52 @@ p0_04_sql_strictness_and_duckdb_parity :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stdout, "{\"a\":1,\"a_2\":2}\n")
 	}
+	// 4. Reviewer regressions: long (>126B) duplicate aliases, LEFT JOIN NULL row unqualified lookup,
+	//    duplicate aliases on NDJSON fast path, mixed quoted/unquoted nested path, TO_TIMESTAMP truncation, --permissive without --sql.
+	{
+		long_k := strings.repeat("k", 130); defer delete(long_k)
+		q := strings.concatenate({"SELECT 1 AS ", long_k, ", 2 AS ", long_k}); defer delete(q)
+		r := invoke_str({"--sql", "-c", q}, `{}`); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect(t, strings.contains(r.stdout, "_2\":2"), r.stdout)
+	}
+	{
+		r_f := write_tmp_file(t, dir, "depts.json", transmute([]u8)string(`[{"id":1,"dept":"eng"}]`)); defer delete(r_f)
+		with_arg := strings.concatenate({"depts=", r_f}); defer delete(with_arg)
+		r := invoke_str({"--sql", "--with", with_arg, "-c", "SELECT id, dept FROM _ LEFT JOIN depts ON _.id = depts.id"}, `[{"id":1},{"id":2}]`)
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"id\":1,\"dept\":\"eng\"}\n{\"id\":2,\"dept\":null}\n")
+	}
+	{
+		r := invoke_str({"--sql", "--from", "ndjson", "-c", "SELECT a AS x, b AS x FROM _"}, "{\"a\":1,\"b\":2}\n")
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"x\":1,\"x_2\":2}\n")
+	}
+	{
+		// Mixed unquoted/quoted nested path (`meta."CITY"`): quoted nested step must stay case-sensitive (not match `"city"`).
+		r := invoke_str({"--sql", "--from", "ndjson", "-c", `SELECT * FROM _ WHERE meta."CITY" = 'nyc'`}, "{\"meta\":{\"city\":\"nyc\"}}\n{\"meta\":{\"CITY\":\"nyc\"}}\n")
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"meta\":{\"CITY\":\"nyc\"}}\n")
+	}
+	{
+		r := invoke_str({"--sql", "--permissive", "--from", "ndjson", "-c", `SELECT * FROM _ WHERE meta."CITY" = 'nyc'`}, "{\"meta\":{\"city\":\"nyc\"}}\n{\"meta\":{\"CITY\":\"nyc\"}}\n")
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"meta\":{\"CITY\":\"nyc\"}}\n")
+	}
+	{
+		r := invoke_str({"--sql", "-c", "SELECT TO_TIMESTAMP(0.9) AS ts"}, `{}`); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"ts\":\"1970-01-01T00:00:00Z\"}\n")
+	}
+	{
+		r := invoke_str({"--permissive", "."}, `{}`); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 2)
+		testing.expect(t, strings.contains(r.stderr, "--permissive requires --sql"), r.stderr)
+	}
 }
 
 @(test)
@@ -98,12 +144,13 @@ p0_05_validation_rejects_non_schemas_and_basic_report_safe :: proc(t: ^testing.T
 
 	data_f := write_tmp_file(t, dir, "data.json", transmute([]u8)string(`{"a":1}`)); defer delete(data_f)
 
-	// 1. Non-schema files in JSON, YAML, TOML, XML are rejected with exit 2.
-	for bad in ([4]struct{name, body: string}{
-		{"bad.xml",  "<root><item/></root>"},
-		{"bad.json", `{"foo":"bar"}`},
-		{"bad.yaml", "foo: bar\n"},
-		{"bad.toml", "foo = \"bar\"\n"},
+	// 1. Non-schema files in JSON, YAML, TOML, XML (including Draft-4-only `"id"` on default 2020-12) are rejected with exit 2.
+	for bad in ([5]struct{name, body: string}{
+		{"bad.xml",     "<root><item/></root>"},
+		{"bad.json",    `{"foo":"bar"}`},
+		{"bad_id.json", `{"id":1,"name":"Ada"}`},
+		{"bad.yaml",    "foo: bar\n"},
+		{"bad.toml",    "foo = \"bar\"\n"},
 	}) {
 		sf := write_tmp_file(t, dir, bad.name, transmute([]u8)bad.body); defer delete(sf)
 		r := invoke({"check", "--schema", sf, data_f}); defer run_out_destroy(&r)
@@ -167,8 +214,14 @@ p0_07_08_09_decomp_yaml_comments_csv_dups :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stdout, "{\"BZh9\":1}\n")
 	}
+	{
+		// Plain text starting with "LZIP = 1\n" on stdin must not trigger Lzip decompression (version byte != 1).
+		r := invoke_str({"--from", "toml", "-c", "."}, "LZIP = 1\n"); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"LZIP\":1}\n")
+	}
 
-	// P0-08: JSONC root trailing comment converts to valid YAML that round-trips cleanly.
+	// P0-08: JSONC root trailing comment converts to valid YAML (block & compact scalar) that round-trips cleanly.
 	{
 		r1 := invoke_str({"fmt", "--from", "jsonc", "--to", "yaml"}, `{"a":1} // foot` + "\n"); defer run_out_destroy(&r1)
 		testing.expect_value(t, r1.code, 0)
@@ -176,6 +229,11 @@ p0_07_08_09_decomp_yaml_comments_csv_dups :: proc(t: ^testing.T) {
 		r2 := invoke_str({"--from", "yaml", "-s", "-c", "."}, r1.stdout); defer run_out_destroy(&r2)
 		testing.expect_value(t, r2.code, 0)
 		testing.expect_value(t, r2.stdout, "[{\"a\":1}]\n")
+	}
+	{
+		r := invoke_str({"fmt", "-c", "--facts", "--from", "jsonc", "--to", "yaml"}, "123 // foot\n"); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect(t, strings.contains(r.stdout, "foot"), r.stdout)
 	}
 
 	// P0-09: CSV duplicate headers refused by default, allowed with --dups last/first.
@@ -235,11 +293,25 @@ p0_11_12_edit_encoding_preservation_and_multirecord :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(got), string(want))
 	}
 
-	// P0-12: Concatenated JSON, multi-item CBOR, and multi-item MessagePack succeed in `edit`.
+	// P0-12: Concatenated JSON (preserving comments/separators), NDJSON --patch, multi-item CBOR & MessagePack succeed in `edit`.
 	{
 		r := invoke_str({"edit", ".a += 1"}, `{"a":1}{"a":2}`); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "{\"a\":2}\n{\"a\":3}\n")
+		testing.expect_value(t, r.stdout, `{"a":2}{"a":3}`)
+	}
+	{
+		jc := "// lead\n{\"a\":1}\n// mid\n{\"a\":2}\n// tail\n"
+		r_chk := invoke_str({"edit", "--from", "jsonc", "--check", "."}, jc); defer run_out_destroy(&r_chk)
+		testing.expect_value(t, r_chk.code, 0)
+		r_ed := invoke_str({"edit", "--from", "jsonc", ".a += 1"}, jc); defer run_out_destroy(&r_ed)
+		testing.expect_value(t, r_ed.code, 0)
+		testing.expect_value(t, r_ed.stdout, "// lead\n{\"a\":2}\n// mid\n{\"a\":3}\n// tail\n")
+	}
+	{
+		pf := write_tmp_file(t, dir, "patch.json", transmute([]u8)string(`[{"op":"replace","path":"/a","value":9}]`)); defer delete(pf)
+		r := invoke_str({"edit", "--from", "ndjson", "--patch", pf}, "{\"a\":1}\n{\"a\":2}\n"); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"a\":9}\n{\"a\":9}\n")
 	}
 	{
 		r_mk := invoke_str({"fmt", "--from", "ndjson", "--to", "cbor"}, "{\"a\":1}\n{\"a\":2}\n"); defer run_out_destroy(&r_mk)

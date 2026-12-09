@@ -580,7 +580,8 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 	}
 	// Reject non-empty JSON/YAML/TOML objects that contain zero recognized JSON Schema keywords
 	// (e.g. a data or config file passed by mistake). Empty `{}` and boolean schemas remain valid.
-	if !schema_root_looks_valid(&c.doc, alloc) {
+	eff_draft := o.schema_draft.? or_else .D2020_12
+	if !schema_root_looks_valid(&c.doc, eff_draft, alloc) {
 		schema.destroy(c)
 		fmt.wprintf(stderr_w, "stury: error: schema %s: object contains no recognized JSON Schema keywords (use {} or true for an accept-all schema)\n", path)
 		return nil, {}, false
@@ -589,7 +590,7 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 }
 
 @(private = "file")
-schema_root_looks_valid :: proc(doc: ^tape.Document, alloc: runtime.Allocator) -> bool {
+schema_root_looks_valid :: proc(doc: ^tape.Document, draft: schema.Draft, alloc: runtime.Allocator) -> bool {
 	if doc == nil || len(doc.nodes) == 0 {
 		return true
 	}
@@ -610,7 +611,7 @@ schema_root_looks_valid :: proc(doc: ^tape.Document, alloc: runtime.Allocator) -
 		count += 1
 		if kn != tape.NO_NODE && int(kn) < len(doc.nodes) {
 			if txt, ok := tape.node_text(doc, doc.nodes[kn], buf[:]); ok {
-				if schema.is_known_keyword(txt) {
+				if schema.is_known_keyword(txt, draft) {
 					return true
 				}
 			}

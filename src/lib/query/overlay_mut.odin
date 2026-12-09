@@ -309,7 +309,7 @@ copy_value_facts :: proc(h: ^Heap, ov: ^edit.Overlay, dst: edit.Handle, v: Value
 try_set_leaf_or_ref :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, v: Value) -> (done: bool, err: edit.Error) {
 	if base, src_n, ok := overlay_same_base_ref(ov, v); ok {
 		if tn, tok := edit.get_node(ov, target); tok && tn.state == .Ancestor && tn.base == base {
-			if src_n != nil { copy_overlay_node_facts(ov, target, src_n) or_return }
+			if src_n != nil && src_n != tn { copy_overlay_node_facts(ov, target, src_n) or_return }
 			return true, nil
 		}
 		edit.set(ov, target, edit.val_base_ref(base)) or_return

@@ -1027,7 +1027,7 @@ eval_root :: proc(
 		destroy_tree(&built_tree)
 		return {}, {}, build_steps, .Exceeded, "XPath step budget exceeded", false
 	}
-	max_depth := int(eff_opts.budget.depth) if eff_opts.budget.depth > 0 else DEFAULT_MAX_DEPTH
+	max_depth := int(min(eff_opts.budget.depth, u32(MAX_COMPILE_DEPTH))) if eff_opts.budget.depth > 0 else DEFAULT_MAX_DEPTH
 	ev := Evaluator {
 		prog      = prog,
 		tree      = &built_tree,

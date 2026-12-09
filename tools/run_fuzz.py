@@ -76,7 +76,7 @@ def find_libfuzzer_clang() -> tuple[str | None, str | None]:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Build and run stury libFuzzer targets.")
     ap.add_argument("--odin", default=test_capi.default_odin(), help="Path to odin compiler")
-    ap.add_argument("--targets", default="parse,edit,query_schema", help="Comma-separated targets (parse,edit,query_schema)")
+    ap.add_argument("--targets", default=",".join(TARGETS), help=f"Comma-separated targets ({','.join(TARGETS)})")
     ap.add_argument("--seconds", type=int, default=5, help="Max fuzzing seconds per target (default: 5)")
     ap.add_argument("--runs", type=int, default=-1, help="Optional fixed libFuzzer -runs=N override")
     ap.add_argument("--build-only", action="store_true", help="Build libstury and fuzz targets without executing")

@@ -274,11 +274,11 @@ value_to_text :: proc(ec: ^Eval_Ctx, v: query.Value) -> (query.Value, bool) {
 }
 
 @(private)
-f64_to_i64_checked :: proc "contextless" (f: f64) -> (i64, bool) {
+f64_to_i64_checked :: proc "contextless" (f: f64, round := true) -> (i64, bool) {
 	if math.is_nan(f) || math.is_inf(f, 0) {
 		return 0, false
 	}
-	t := math.round(f)
+	t := math.round(f) if round else math.trunc(f)
 	if t < -9223372036854775808.0 || t >= 9223372036854775808.0 {
 		return 0, false
 	}

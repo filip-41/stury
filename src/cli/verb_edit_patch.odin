@@ -335,61 +335,77 @@ run_edit_patch :: proc(
 		defer if !skip_rel { delete(edited, alloc) }
 
 		need_single_doc := true
-		if !e.tabular && ((fr == .Single && (.Multi_Doc_Edit in e.caps || .Concat_Promote in e.caps || e.id == .Jsonc || e.id == .Json5)) || fr == .Concatenated) {
-			Patch_Span :: struct { lo, end: u64 }
-			recs := make([dynamic]Patch_Span, alloc)
+		is_rec_stream := !e.tabular && (fr == .Lines || fr == .Seq)
+		if is_rec_stream || edit_can_multi_doc(e, fr) {
+			rec_fr := fr if is_rec_stream else engine.Framing.Concatenated
+			recs, recs_ok := edit_collect_record_spans(src, sp, rec_fr, ro, disp, stderr_w, ci_ptr, alloc)
+			if !recs_ok {
+				worst = max(worst, EXIT_RUNTIME)
+				continue
+			}
 			defer delete(recs)
-			it, ok := rec_loop_open(src, sp, .Concatenated, ro, false, disp, io.Writer{} if ci_ptr != nil else stderr_w, alloc)
-			if !ok {
-				if ci_ptr != nil { _ = ci_record_tape_error(ci_ptr, disp, it.open_err, src, sp) }
-				worst = max(worst, EXIT_RUNTIME)
-				continue
-			}
-			rec_failed := false
-			for _, rinfo, err in rec_loop_next(&it) {
-				if err != nil {
-					_ = report_tape_error(ci_ptr, stderr_w, disp, err, src, sp)
-					rec_failed = true
-					break
-				}
-				append(&recs, Patch_Span{lo = rinfo.lo, end = rinfo.hi})
-			}
-			tail_err := it.tail_err
-			rec_loop_close(&it)
-			if rec_failed || tail_err != nil {
-				if !rec_failed && ci_ptr != nil { _ = ci_record_tape_error(ci_ptr, disp, tail_err, src, sp) }
-				worst = max(worst, EXIT_RUNTIME)
-				continue
-			}
-			if len(recs) > 1 {
+			if is_rec_stream || len(recs) > 1 {
 				need_single_doc = false
-				out := make([dynamic]u8, 0, len(src), alloc)
-				keep := false
-				defer if !keep { delete(out) }
 				out_e := e
-				if !same_fmt {
+				if !same_fmt && file_o.to_render == .None {
 					out_e, _ = engine.entry_of_spec(file_o.to_spec)
 				}
-				doc_failed := false
-				for spn, doc_idx in recs {
-					rec := src[spn.lo:spn.end]
-					pb, pcode := patch_one_doc(o, &file_o, rec, sp, ro, patch_doc, is_merge, same_fmt, file_eopts, file_yopts, disp, stderr_w, ci_ptr, &any_out, &last_falsy, alloc, src, spn.lo)
-					if pcode != EXIT_OK {
-						doc_failed = true
-						worst = max(worst, pcode)
-						break
+				if same_fmt && (is_rec_stream || e.family == .Json) {
+					outs := make([dynamic]Edit_Part, 0, len(recs), alloc)
+					defer {
+						for pt in outs { delete(pt.bytes, alloc) }
+						delete(outs)
 					}
-					if out_e.family == .Yaml && doc_idx > 0 && !yaml_has_doc_start(pb) {
-						append(&out, "---\n")
+					doc_failed := false
+					for spn, doc_idx in recs {
+						rec := src[spn.lo:spn.end]
+						pb, pcode := patch_one_doc(o, &file_o, rec, sp, ro, patch_doc, is_merge, same_fmt, file_eopts, file_yopts, disp, stderr_w, ci_ptr, &any_out, &last_falsy, alloc, src, spn.lo)
+						if pcode != EXIT_OK {
+							doc_failed = true
+							worst = max(worst, pcode)
+							break
+						}
+						if _, aerr := append(&outs, Edit_Part{span_idx = doc_idx, bytes = pb}); aerr != nil {
+							delete(pb, alloc)
+							fmt.wprintln(stderr_w, "stury: error: out of memory")
+							doc_failed = true
+							worst = max(worst, EXIT_RUNTIME)
+							break
+						}
 					}
-					append(&out, ..pb)
-					need_nl := !out_e.binary && (len(pb) == 0 || pb[len(pb) - 1] != '\n')
-					delete(pb, alloc)
-					if need_nl { append(&out, '\n') }
+					if doc_failed { continue }
+					joined, jok := edit_join_records(src, recs[:], outs[:], rec_fr, alloc)
+					if !jok {
+						fmt.wprintln(stderr_w, "stury: error: out of memory")
+						worst = max(worst, EXIT_RUNTIME)
+						continue
+					}
+					edited = joined
+				} else {
+					out := make([dynamic]u8, 0, len(src), alloc)
+					keep := false
+					defer if !keep { delete(out) }
+					doc_failed := false
+					for spn, doc_idx in recs {
+						rec := src[spn.lo:spn.end]
+						pb, pcode := patch_one_doc(o, &file_o, rec, sp, ro, patch_doc, is_merge, same_fmt, file_eopts, file_yopts, disp, stderr_w, ci_ptr, &any_out, &last_falsy, alloc, src, spn.lo)
+						if pcode != EXIT_OK {
+							doc_failed = true
+							worst = max(worst, pcode)
+							break
+						}
+						if out_e.family == .Yaml && doc_idx > 0 && !yaml_has_doc_start(pb) {
+							append(&out, "---\n")
+						}
+						append(&out, ..pb)
+						need_nl := !out_e.binary && (len(pb) == 0 || pb[len(pb) - 1] != '\n')
+						delete(pb, alloc)
+						if need_nl { append(&out, '\n') }
+					}
+					if doc_failed { continue }
+					keep = true
+					edited = out[:]
 				}
-				if doc_failed { continue }
-				keep = true
-				edited = out[:]
 			}
 		}
 		if need_single_doc {

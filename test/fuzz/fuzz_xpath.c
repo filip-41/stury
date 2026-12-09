@@ -3,41 +3,23 @@
  * Byte 0 selects format (XML or HTML); remaining bytes split on first NUL byte into (xpath, doc).
  */
 #include "fuzz_common.h"
-#include <string.h>
-
-static bool fuzz_xpath_emit(void *ctx, const uint8_t *bytes, size_t len) {
-    (void)bytes;
-    (void)len;
-    size_t *count = (size_t *)ctx;
-    return ++(*count) < 64;
-}
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (size < 3 || size > 32768) return 0;
 
-    uint8_t sel = data[0];
-    stury_format_t fmt = (sel & 1u) ? STURY_FORMAT_HTML : STURY_FORMAT_XML;
-    const uint8_t *body = data + 1;
-    size_t body_len = size - 1;
+    stury_format_t fmt = (data[0] & 1u) ? STURY_FORMAT_HTML : STURY_FORMAT_XML;
+    const uint8_t *expr = NULL, *doc = NULL;
+    size_t expr_len = 0, doc_len = 0;
+    stury_fuzz_split_nul(data + 1, size - 1, &expr, &expr_len, &doc, &doc_len);
 
-    const uint8_t *nul = (const uint8_t *)memchr(body, '\0', body_len);
-    const uint8_t *expr = body;
-    size_t expr_len = nul ? (size_t)(nul - body) : (body_len / 2);
-    const uint8_t *doc = nul ? (nul + 1) : (body + expr_len);
-    size_t doc_len = nul ? (size_t)(body_len - expr_len - 1) : (body_len - expr_len);
-
-    stury_budget_t budget = stury_fuzz_budget();
-    budget.steps = 25000;
-    budget.depth = 128;
-    budget.memory = 8u * 1024u * 1024u;
-
+    stury_budget_t budget = stury_fuzz_query_budget();
     stury_arena_t *a = stury_arena_new();
     if (!a) return 0;
 
     stury_xpath_t *prog = NULL;
     if (stury_xpath_compile(a, (const char *)expr, expr_len, &prog).code == STURY_OK && prog != NULL) {
         size_t count = 0;
-        (void)stury_xpath_eval(a, prog, doc, doc_len, fmt, &budget, fuzz_xpath_emit, &count);
+        (void)stury_xpath_eval(a, prog, doc, doc_len, fmt, &budget, stury_fuzz_emit_cap64, &count);
         stury_xpath_free(prog);
     }
 

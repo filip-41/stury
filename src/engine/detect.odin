@@ -88,7 +88,7 @@ detect_compression :: proc "contextless" (data: []u8, allow_weak := true) -> Com
 	case .LZ4_Frame:  return .Lz4
 	case .XZ:         return .Xz
 	case .LZMA_Alone: return .Lzma
-	case .Lzip:       return .Lzip
+	case .Lzip:       return .Lzip if (len(data) >= 6 && data[4] == 1) else .None
 	case .Unknown:
 	}
 	return .None

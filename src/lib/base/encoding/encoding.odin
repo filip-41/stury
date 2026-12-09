@@ -183,6 +183,40 @@ detect_bom :: proc "contextless" (src: []u8) -> (enc: Encoding, bom_len: int) {
 	return .Auto, 0
 }
 
+// Resolves `enc` against any matching leading BOM in `src`, returning the effective encoding and BOM byte length.
+@(require_results)
+resolve_bom :: proc "contextless" (src: []u8, enc: Encoding) -> (eff: Encoding, bom_len: int) {
+	eff = enc
+	switch enc {
+	case .Auto:
+		if bom_enc, blen := detect_bom(src); blen > 0 {
+			return bom_enc, blen
+		}
+		return .Utf_8, 0
+	case .Utf_8:
+		return .Utf_8, spell.bom_length(src)
+	case .Utf_16:
+		// Explicit UTF-16 avoids `detect_bom` so `FF FE 00 00` strips only the 2-byte UTF-16LE BOM
+		// and preserves the leading U+0000 instead of matching a 4-byte UTF-32LE BOM.
+		if bom := utf16_bom(src); bom != .Auto {
+			return bom, 2
+		}
+		return .Utf_16_Be, 0
+	case .Utf_16_Le, .Utf_16_Be:
+		return enc, 2 if utf16_bom(src) == enc else 0
+	case .Utf_32:
+		if bom := utf32_bom(src); bom != .Auto {
+			return bom, 4
+		}
+		return .Utf_32_Be, 0
+	case .Utf_32_Le, .Utf_32_Be:
+		return enc, 4 if utf32_bom(src) == enc else 0
+	case .Latin1, .Windows_1252:
+		return enc, 0
+	}
+	return eff, 0
+}
+
 @(private = "file", require_results)
 append_bytes_checked :: proc(dst: ^[dynamic]u8, data: []u8, max_out: u64, offset: int) -> Error {
 	if max_out > 0 && (u64(len(data)) > max_out || u64(len(dst^)) > max_out - u64(len(data))) {
@@ -427,38 +461,7 @@ transcode_to_utf8 :: proc(
 	owned: bool,
 	err: Error,
 ) {
-	eff := enc
-	start := 0
-
-	switch enc {
-	case .Auto:
-		if bom_enc, bom_len := detect_bom(src); bom_len > 0 {
-			eff, start = bom_enc, bom_len
-		} else {
-			eff = .Utf_8
-		}
-	case .Utf_8:
-		start = spell.bom_length(src)
-	case .Utf_16:
-		// Explicit UTF-16 avoids `detect_bom` so `FF FE 00 00` strips only the 2-byte UTF-16LE BOM
-		// and preserves the leading U+0000 instead of matching a 4-byte UTF-32LE BOM.
-		if bom := utf16_bom(src); bom != .Auto {
-			eff, start = bom, 2
-		} else {
-			eff = .Utf_16_Be
-		}
-	case .Utf_16_Le, .Utf_16_Be:
-		if utf16_bom(src) == enc { start = 2 }
-	case .Utf_32:
-		if bom := utf32_bom(src); bom != .Auto {
-			eff, start = bom, 4
-		} else {
-			eff = .Utf_32_Be
-		}
-	case .Utf_32_Le, .Utf_32_Be:
-		if utf32_bom(src) == enc { start = 4 }
-	case .Latin1, .Windows_1252:
-	}
+	eff, start := resolve_bom(src, enc)
 	if opts.keep_bom { start = 0 }
 
 	detected = eff

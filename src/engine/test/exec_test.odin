@@ -626,6 +626,119 @@ exec_conditional_whole_hint3_parity :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(l_cond.lines), len(l_whole.lines))
 		testing.expect_value(t, l_cond.lines[0], l_whole.lines[0])
 	}
+
+	// 4. Parallel NDJSON `Conditional_Whole` (`select(.status == 503)`) matches 1T serial byte-for-byte
+	//    across multiple chunks with both `fast_json` and worker-eval + `skip_bad`.
+	{
+		pool: host.Pool
+		testing.expect(t, host.pool_init(&pool, 4) == nil)
+		defer host.pool_destroy(&pool)
+		runner := &pool.runner
+
+		sb := strings.builder_make(0, 320 * 1024)
+		defer strings.builder_destroy(&sb)
+		for i in 0 ..< 4000 {
+			if i == 1234 || i == 2777 {
+				strings.write_string(&sb, "{broken json\n")
+				continue
+			}
+			st_code := 503 if (i % 13) == 0 else 200
+			fmt.sbprintf(&sb, "{{\"id\":%d,\"status\":%d,\"msg\":\"event-%d-payload-padding-for-multi-chunk\"}}\n", i, st_code, i)
+		}
+		big := transmute([]u8)strings.to_string(sb)
+
+		prog, perrs := jq.compile(`select(.status == 503)`)
+		testing.expect_value(t, len(perrs), 0)
+		defer jq.destroy_program(prog)
+		plan := jq.analyze(prog)
+		defer jq.destroy_plan(&plan)
+
+		dec_1t := engine.decide(&plan.contract, json.Spec.Json, .Lines, {input_bytes = len(big)})
+		dec_4t := engine.decide(&plan.contract, json.Spec.Json, .Lines, {runner = runner, input_bytes = len(big)})
+		testing.expect_value(t, dec_1t.kind, engine.Route_Kind.Conditional_Whole)
+		testing.expect_value(t, dec_1t.parallel, false)
+		testing.expect_value(t, dec_4t.kind, engine.Route_Kind.Conditional_Whole)
+		testing.expect_value(t, dec_4t.parallel, true)
+
+		st_s: Jq_Eval_State
+		eval_state_init(&st_s, prog)
+		defer eval_state_destroy(&st_s)
+		out_1t := make([dynamic]u8); defer delete(out_1t)
+		out_4t_fast := make([dynamic]u8); defer delete(out_4t_fast)
+		out_4t_eval := make([dynamic]u8); defer delete(out_4t_eval)
+		buf_emit :: proc(data: rawptr, b: []u8) -> bool {
+			append((^[dynamic]u8)(data), ..b)
+			return true
+		}
+		eval_nl :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
+			nl_emit :: proc(d: rawptr, b: []u8) -> bool {
+				inner := (^engine.Emitter)(d)^
+				tmp: [256]u8 = ---
+				copy(tmp[:len(b)], b)
+				tmp[len(b)] = '\n'
+				return engine.emit_bytes(inner, tmp[:len(b) + 1])
+			}
+			em := emit
+			return jq_doc_eval(ctx, doc, meta, {fn = nl_emit, data = &em})
+		}
+
+		res_1t := engine.execute(&plan.contract, &dec_1t, big, {
+			eval          = eval_nl,
+			eval_ctx      = &st_s,
+			fast_json     = .None,
+			coalesce_emit = true,
+			skip_bad      = true,
+			emit          = {fn = buf_emit, data = &out_1t},
+		})
+		testing.expect_value(t, res_1t.err, engine.Exec_Error.None)
+		testing.expect_value(t, res_1t.bad_records, u64(2))
+
+		workers := engine.Worker_Hooks{
+			init = proc(parent: rawptr, _: int, alloc: runtime.Allocator) -> rawptr {
+				s, _ := new(Jq_Eval_State, alloc)
+				eval_state_init(s, (^jq.Program)(parent), alloc)
+				return s
+			},
+			fini = proc(_: rawptr, _: int, w: rawptr) {
+				s := (^Jq_Eval_State)(w)
+				a := s.h.allocator
+				eval_state_destroy(s)
+				free(s, a)
+			},
+		}
+
+		res_4t_fast := engine.execute(&plan.contract, &dec_4t, big, {
+			eval          = eval_nl,
+			eval_ctx      = prog,
+			workers       = workers,
+			runner        = runner,
+			fast_json     = .Compact,
+			coalesce_emit = true,
+			skip_bad      = true,
+			emit          = {fn = buf_emit, data = &out_4t_fast},
+		})
+		testing.expect_value(t, res_4t_fast.err, engine.Exec_Error.None)
+		testing.expect_value(t, res_4t_fast.bad_records, res_1t.bad_records)
+		testing.expect_value(t, res_4t_fast.records, res_1t.records)
+		testing.expect_value(t, res_4t_fast.emitted, res_1t.emitted)
+		testing.expect_value(t, string(out_4t_fast[:]), string(out_1t[:]))
+
+		res_4t_eval := engine.execute(&plan.contract, &dec_4t, big, {
+			eval          = eval_nl,
+			eval_ctx      = prog,
+			workers       = workers,
+			runner        = runner,
+			fast_json     = .None,
+			coalesce_emit = true,
+			skip_bad      = true,
+			emit          = {fn = buf_emit, data = &out_4t_eval},
+		})
+		testing.expect_value(t, res_4t_eval.err, engine.Exec_Error.None)
+		testing.expect_value(t, res_4t_eval.bad_records, res_1t.bad_records)
+		testing.expect_value(t, res_4t_eval.records, res_1t.records)
+		testing.expect_value(t, res_4t_eval.emitted, res_1t.emitted)
+		testing.expect_value(t, string(out_4t_eval[:]), string(out_1t[:]))
+	}
 }
 
 @(test)

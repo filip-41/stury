@@ -286,7 +286,7 @@ merge_algebraic_acc :: proc(dst_h, src_h: ^query.Heap, dacc, sacc: ^Agg_Acc) -> 
 			}
 			dacc.sum_is_dbl = true
 		}
-		dacc.sum_dbl += sacc.sum_dbl if sacc.sum_is_dbl else (query.as_f64(sacc.sum_big) if sacc.sum_is_big else f64(sacc.sum_int))
+		dacc.sum_dbl += agg_sum_as_f64(sacc)
 		return .Done
 	case .Min, .Max:
 		if !sacc.has_val {

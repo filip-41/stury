@@ -176,9 +176,8 @@ plan_pin_apply :: proc(ps: ^Plan_Pin_State, dec: ^engine.Decision, stderr_w: io.
 
 @(private = "file")
 probe_file_compression :: proc(p: string, alloc: runtime.Allocator) -> engine.Compression_Kind {
-	_, path_comp := engine.strip_compression_suffix(p)
-	_, _, has_known_ext := engine.format_of_path(p)
-	if path_comp == .None && has_known_ext {
+	path_comp, skip := auto_sniff_compression_policy(p, false)
+	if skip {
 		return .None
 	}
 	f, ferr := open_input_path(p, alloc)

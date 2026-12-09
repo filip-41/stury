@@ -249,8 +249,9 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 		if can_use_conditional_whole(plan, entry, framing, opts, serial_blocked) {
 			d.kind = .Conditional_Whole
 			d.active_hint = .Conditional_Whole
-			d.parallel = framing == .Lines &&
-				.Tabular_Header in entry.caps &&
+			cond_par_fmt := (framing == .Lines && .Tabular_Header in entry.caps) ||
+				((framing == .Lines || framing == .Seq) && entry.id == .Json)
+			d.parallel = cond_par_fmt &&
 				has_runner &&
 				!opts.serial_eval_ctx &&
 				(opts.input_bytes == 0 || opts.input_bytes >= RECORDS_PARALLEL_FROM)

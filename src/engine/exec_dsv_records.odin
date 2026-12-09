@@ -464,9 +464,6 @@ exec_dsv_fast_json_parallel :: proc(
 		return {}, 0, true
 	}
 	defer destroy_dsv_header(&hdr, opts.allocator)
-	if hdr.has_dups && (ro.dups == .Default || ro.dups == .Refuse) {
-		return {}, 0, false
-	}
 	if hdr.has_dups {
 		return {}, 0, false
 	}

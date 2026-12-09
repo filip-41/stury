@@ -299,6 +299,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.sql && o.raw_input, "--sql cannot be combined with --raw-input"},
 		{o.sql && o.each, "--sql cannot be combined with --each"},
 		{o.sql && len(o.lib_dirs) > 0, "-L/--library-path cannot be combined with --sql"},
+		{o.permissive && !o.sql, "--permissive requires --sql"},
 		{cmd == .Run && o.jsonpath && (o.null_input || (o.raw_input && !o.follow) || o.slurp || o.stream || o.stream_errors || o.each), "--jsonpath cannot be combined with -n, -R, -s, --stream, or --each"},
 		{cmd == .Run && o.jsonpath && !o.follow && (o.skip_bad || o.quarantine != ""), "--skip-bad and --quarantine cannot be combined with --jsonpath (except with --follow)"},
 		{cmd == .Run && o.jsonpath && (len(o.vars) > 0 || len(o.lib_dirs) > 0), "--arg/--argjson/--rawfile/--slurpfile and -L cannot be combined with --jsonpath"},

@@ -4,6 +4,7 @@
 #include "../../src/capi/stury.h"
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 static const stury_format_t STURY_FUZZ_FORMATS[] = {
     STURY_FORMAT_JSON,
@@ -38,6 +39,36 @@ static inline stury_budget_t stury_fuzz_budget(void) {
         .expansion = 256u * 1024u,
     };
     return b;
+}
+
+static inline stury_budget_t stury_fuzz_query_budget(void) {
+    stury_budget_t b = stury_fuzz_budget();
+    b.steps = 25000;
+    b.depth = 128;
+    b.memory = 8u * 1024u * 1024u;
+    return b;
+}
+
+static inline bool stury_fuzz_emit_cap64(void *ctx, const uint8_t *bytes, size_t len) {
+    (void)bytes;
+    (void)len;
+    size_t *count = (size_t *)ctx;
+    return ++(*count) < 64;
+}
+
+static inline void stury_fuzz_split_nul(
+    const uint8_t *body,
+    size_t body_len,
+    const uint8_t **lhs,
+    size_t *lhs_len,
+    const uint8_t **rhs,
+    size_t *rhs_len
+) {
+    const uint8_t *nul = (const uint8_t *)memchr(body, '\0', body_len);
+    *lhs = body;
+    *lhs_len = nul ? (size_t)(nul - body) : (body_len / 2);
+    *rhs = nul ? (nul + 1) : (body + *lhs_len);
+    *rhs_len = nul ? (size_t)(body_len - *lhs_len - 1) : (body_len - *lhs_len);
 }
 
 #ifdef STURY_FUZZ_STANDALONE

@@ -324,6 +324,7 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	err_text_owned := false
 	defer if err_text_owned && err_text != "" { delete(err_text, alloc) }
 
+	cancel_ptr := req_cancel if req_cancel != nil else &srv.cancel
 	switch lang_str {
 	case "jq":
 		svars: []stury.Session_Var
@@ -350,7 +351,6 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 			}
 			svars[idx] = {name = vn, kind = .Document, doc = vdoc, has_doc = true}
 		}
-		cancel_ptr := req_cancel if req_cancel != nil else &srv.cancel
 		jres := stury.jq_run(entry.jq_prog, raw_data, from_spec, serve_query_emit_cb, &em_state, {
 			read            = read_opts,
 			budget          = eff_budget,
@@ -370,7 +370,6 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		}
 
 	case "jsonpath":
-		cancel_ptr := req_cancel if req_cancel != nil else &srv.cancel
 		jpres := stury.jsonpath_eval(entry.jp_prog, raw_data, from_spec, serve_jp_emit_cb, &em_state, {
 			read    = read_opts,
 			budget  = eff_budget,
@@ -381,7 +380,6 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		read_err = jpres.read_err
 
 	case "sql":
-		cancel_ptr := req_cancel if req_cancel != nil else &srv.cancel
 		sres := stury.sql_eval(entry.sql_prog, raw_data, from_spec, serve_query_emit_cb, &em_state, {
 			read    = read_opts,
 			budget  = eff_budget,
@@ -409,7 +407,7 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		return
 	}
 	timed_out := req_timed_out != nil && sync.atomic_load(req_timed_out) != 0
-	if timed_out {
+	if timed_out && qerr != .None {
 		serve_write_error(w, id_raw, "TIMEOUT", "query execution deadline exceeded", alloc = alloc)
 		return
 	}

@@ -304,14 +304,12 @@ reconcile_node :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, base_no
 					write_value_to_handle(h, ov, ch, xv) or_return
 				}
 			}
-			had_del := false
 			for bk in eff_groups {
 				if !kept[bk] {
-					had_del = true
 					edit.del_member(ov, cur.target, bk) or_return
 				}
 			}
-			if !grouped || !had_del || len(eff) == len(eff_groups) { reorder_members_to(ov, cur.target, result_keys[:], alloc) or_return }
+			reorder_members_to(ov, cur.target, result_keys[:], alloc) or_return
 			continue
 		}
 		if cur_kind == .Array && val_type == .Array {

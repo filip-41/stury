@@ -314,7 +314,7 @@ collect_table_rows :: proc(
 				run.err_msg = "unbound external source URI in FROM/JOIN"
 				return .Failed
 			}
-			if run.prog != nil && (run.prog.strict_from || !run.prog.permissive) {
+			if run.prog != nil && run.prog.strict_from {
 				run.err_msg = "unknown table in FROM/JOIN"
 				return .Failed
 			}
@@ -534,7 +534,7 @@ exec_materialized_stmt :: proc(
 				run.err_msg = "unbound external source URI in FROM/JOIN"
 				return .Failed
 			}
-			if run.prog != nil && (run.prog.strict_from || !run.prog.permissive) {
+			if run.prog != nil && run.prog.strict_from {
 				run.err_msg = "unknown table in FROM/JOIN"
 				return .Failed
 			}

@@ -449,13 +449,20 @@ sql_eval :: proc(
 	w.sql_framed = is_framed
 	w.sql_reset_on_taint = dec.framing == .Single
 
-	eres := session_execute_bytes(&s, w, plan, &dec, eff_src, {
-		read            = eff_read,
-		runner          = eff_read.runner,
-		emit            = {fn = emit, data = emit_ctx},
-		disable_workers = serial_eval,
-	})
-	emitted := eres.emitted
+	eres: engine.Exec_Result
+	emitted: u64
+	if !sql_uses_main_input(prog) {
+		eres.err = session_eval_sql_value(w, query.NULL, false, {}, {fn = emit, data = emit_ctx})
+		emitted = w.out_count
+	} else {
+		eres = session_execute_bytes(&s, w, plan, &dec, eff_src, {
+			read            = eff_read,
+			runner          = eff_read.runner,
+			emit            = {fn = emit, data = emit_ctx},
+			disable_workers = serial_eval,
+		})
+		emitted = eres.emitted
+	}
 	// Internal SQL LIMIT stops engine scanning early without representing a caller-initiated stop.
 	if eres.err == .Stopped && w.sql_run.limit_reached && s.merge.err_query_kind != .Write_Error && w.err_query_kind != .Write_Error {
 		eres.err = .None

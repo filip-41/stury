@@ -23,9 +23,23 @@ object_put_unique :: proc(h: ^query.Heap, dst: ^query.Value, k, v: query.Value) 
 	query.release(h, ex)
 	buf: [128]u8 = ---
 	for suffix := 2; ; suffix += 1 {
-		cand := fmt.bprintf(buf[:], "%s_%d", base, suffix)
+		cand: string
+		heap_cand := false
+		if len(base) + 22 <= len(buf) {
+			cand = fmt.bprintf(buf[:], "%s_%d", base, suffix)
+		} else {
+			cand = fmt.aprintf("%s_%d", base, suffix, allocator = query.heap_allocator(h))
+			if len(cand) == 0 {
+				query.release(h, k)
+				query.release(h, v)
+				h.err = {kind = .Memory}
+				return .Error
+			}
+			heap_cand = true
+		}
 		ex2, est2 := query.member(h, dst^, cand)
 		if est2 != .Ok {
+			if heap_cand { delete(cand, query.heap_allocator(h)) }
 			query.release(h, ex2)
 			query.release(h, k)
 			query.release(h, v)
@@ -35,6 +49,7 @@ object_put_unique :: proc(h: ^query.Heap, dst: ^query.Value, k, v: query.Value) 
 		query.release(h, ex2)
 		if free_name {
 			nk, nst := query.text_value(h, cand)
+			if heap_cand { delete(cand, query.heap_allocator(h)) }
 			query.release(h, k)
 			if nst != .Ok {
 				query.release(h, v)
@@ -42,6 +57,7 @@ object_put_unique :: proc(h: ^query.Heap, dst: ^query.Value, k, v: query.Value) 
 			}
 			return query.object_put(h, dst, nk, v)
 		}
+		if heap_cand { delete(cand, query.heap_allocator(h)) }
 	}
 }
 
@@ -303,7 +319,7 @@ copy_table_star_members :: proc(
 	if is_sql_null(src) {
 		// Preserve null scalar rows consistently with the single-table fast path (and unmatched LEFT JOIN UNNEST).
 		if single_from || (tbl.source == .Unnest && len(tbl.col_aliases) == 0 && !tbl.with_ordinality) {
-			if query.object_put(h, dst, query.text_borrowed(scalar_star_key(tbl)), query.NULL) != .Ok {
+			if object_put_unique(h, dst, query.text_borrowed(scalar_star_key(tbl)), query.NULL) != .Ok {
 				_, _ = ec_fail_heap(ec)
 				return false
 			}
@@ -312,7 +328,7 @@ copy_table_star_members :: proc(
 	}
 	if query.type_of(src) != .Object {
 		// Scalar/array row (e.g. `UNNEST(o.tags) AS tag` or scalar table embed): emit `{key: src}` instead of dropping.
-		if query.object_put(h, dst, query.text_borrowed(scalar_star_key(tbl)), query.retain(src)) != .Ok {
+		if object_put_unique(h, dst, query.text_borrowed(scalar_star_key(tbl)), query.retain(src)) != .Ok {
 			_, _ = ec_fail_heap(ec)
 			return false
 		}

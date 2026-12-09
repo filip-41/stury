@@ -272,6 +272,14 @@ run_with_options :: proc(
 		engine.zstd_dict_destroy(zdict)
 	}
 	if can_walk_command(eff.command, eff.schema_verb) && !eff.follow && eff.check_filter == nil {
+		if eff.in_place && !eff.recursive {
+			for p in eff.files {
+				if p != "-" && os.is_dir(p) {
+					fmt.wprintln(stderr_w, "stury: error: --in-place on a directory requires --recursive (pass --yes to skip confirmation)")
+					return EXIT_USAGE
+				}
+			}
+		}
 		if !resolve_input_files(&eff, &wr, stdin_override, stderr_w, alloc) {
 			return EXIT_USAGE
 		}

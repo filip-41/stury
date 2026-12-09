@@ -348,7 +348,7 @@ err_static :: #force_inline proc "contextless" (code: Err_Code, msg: cstring, at
 
 @(private)
 tape_error_src :: proc "contextless" (bytes: []u8, id: engine.Format_Id) -> []u8 {
-	if e, ok := engine.entry_of_id(id); ok && .Magic_Decomp_Collide not_in e.caps && engine.detect_compression(bytes) != .None {
+	if e, ok := engine.entry_of_id(id); ok && .Magic_Decomp_Collide not_in e.caps && engine.detect_compression(bytes, allow_weak = false) != .None {
 		return nil
 	}
 	return bytes

@@ -308,7 +308,7 @@ emit_markup_reorder :: proc(cx: ^Markup_Cx, base_c: tape.Node_Index, d: ^edit.Co
 	for raw, pos in d.order {
 		k := int(raw)
 		if pos > 0 {
-			if pos < len(places) {
+			if pos < len(places) && places[pos] == places[pos - 1] + 1 {
 				append(&moves, edit.Move{lo = items[places[pos - 1]].inline_hi, hi = items[places[pos]].head_lo}) or_return
 			} else if len(sep) > 0 {
 				edit.push_move_str(&moves, sep, cx.allocator) or_return

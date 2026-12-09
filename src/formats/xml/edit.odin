@@ -38,11 +38,11 @@ commit :: proc(
 		comment_valid  = xml_comment_valid_cb,
 		spell_content  = xml_spell_content,
 		spell_attr_val = xml_spell_attr_val,
-		validate       = xml_edit_validate,
+		validate       = nil,
 		data           = nil,
 	}
 	res = markup.commit(ov, &mspec, opts, allocator) or_return
-	if rerr := xml_reread_verify(ov, resolved, res.bytes, allocator); rerr != nil {
+	if rerr := xml_reread_verify(ov, resolved, res.bytes, opts, allocator); rerr != nil {
 		edit.destroy_commit_result(&res)
 		return {}, rerr
 	}
@@ -117,11 +117,6 @@ walk_fragment :: proc(
 @(private = "file")
 xml_walk_fragment_cb :: proc(_: rawptr, src: []u8, range: edit.Byte_Range, ctx: edit.Fragment_Context, allocator: runtime.Allocator) -> (edit.Fragment_Tape, tape.Error) {
 	return walk_fragment(src, range, ctx, allocator)
-}
-
-@(private = "file")
-xml_edit_validate :: proc(_: rawptr, src: []u8, allocator: runtime.Allocator) -> tape.Error {
-	return validate(src, .Xml, {}, allocator)
 }
 
 // Allows full XML 1.0 Names including QNames with `:` (`xmlns:ns`, `xml:lang`, `ns:tag`) via `xml.name_end`.

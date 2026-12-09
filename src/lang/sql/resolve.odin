@@ -23,13 +23,19 @@ in_name_list :: proc "contextless" (list: []string, target: string) -> bool {
 }
 
 @(private)
-in_name_list_fold :: proc "contextless" (list: []string, target: string) -> bool {
+find_name_fold :: proc "contextless" (list: []string, target: string) -> (canon: string, ok: bool) {
 	for s in list {
 		if ascii_eq_fold(s, target) {
-			return true
+			return s, true
 		}
 	}
-	return false
+	return "", false
+}
+
+@(private)
+in_name_list_fold :: proc "contextless" (list: []string, target: string) -> bool {
+	_, ok := find_name_fold(list, target)
+	return ok
 }
 
 @(private = "file")
@@ -147,12 +153,15 @@ resolve_table_ref :: proc(a: ^Analyzer, tbl: ^Table_Ref, ctes: []Cte, is_join: b
 		tbl.cte_idx = -1
 		return
 	}
-	if in_name_list_fold(a.opts.aux_names, tbl.name) || in_name_list_fold(a.opts.visible_vars, tbl.name) {
+	if in_name_list_fold(a.opts.aux_names, tbl.name) {
 		tbl.source = .Aux
 		tbl.cte_idx = -1
-		if in_name_list_fold(a.opts.visible_vars, tbl.name) && !in_name_list_fold(a.opts.aux_names, tbl.name) {
-			record_ref_var(a, tbl.name)
-		}
+		return
+	}
+	if canon, ok := find_name_fold(a.opts.visible_vars, tbl.name); ok {
+		tbl.source = .Aux
+		tbl.cte_idx = -1
+		record_ref_var(a, canon)
 		return
 	}
 	if a.opts.dynamic_aux {

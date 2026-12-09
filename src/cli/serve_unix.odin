@@ -102,6 +102,8 @@ Serve_Conn_Slot :: struct {
 	th:              ^thread.Thread,
 	in_use:          bool,
 	done:            i32,
+	req_mu:          sync.Mutex, // serializes deadline/cancel transitions between worker and main loop
+	req_active:      bool,
 	req_cancel:      u32,
 	req_timed_out:   u32,
 	req_deadline_ns: i64,
@@ -110,15 +112,27 @@ Serve_Conn_Slot :: struct {
 @(private = "file")
 serve_dispatch_slot_line :: proc(slot: ^Serve_Conn_Slot, line: []u8, w: ^Serve_Writer) {
 	srv := slot.srv
-	sync.atomic_store(&slot.req_timed_out, 0)
-	sync.atomic_store(&slot.req_cancel, sync.atomic_load(&srv.cancel))
-	if srv.request_timeout_ms > 0 {
-		dl := time.tick_now()._nsec + i64(srv.request_timeout_ms) * 1_000_000
-		sync.atomic_store(&slot.req_deadline_ns, dl)
-	} else {
-		sync.atomic_store(&slot.req_deadline_ns, 0)
+	{
+		sync.mutex_lock(&slot.req_mu)
+		defer sync.mutex_unlock(&slot.req_mu)
+		sync.atomic_store(&slot.req_timed_out, 0)
+		sync.atomic_store(&slot.req_cancel, sync.atomic_load(&srv.cancel))
+		if srv.request_timeout_ms > 0 {
+			now := time.tick_now()._nsec
+			max_add := max(i64) - now if now >= 0 else max(i64)
+			dur := i64(min(srv.request_timeout_ms, u64(max_add) / 1_000_000)) * 1_000_000
+			slot.req_deadline_ns = now + dur
+		} else {
+			slot.req_deadline_ns = 0
+		}
+		slot.req_active = true
 	}
-	defer sync.atomic_store(&slot.req_deadline_ns, 0)
+	defer {
+		sync.mutex_lock(&slot.req_mu)
+		slot.req_active = false
+		slot.req_deadline_ns = 0
+		sync.mutex_unlock(&slot.req_mu)
+	}
 	serve_handle_request(srv, line, w, &slot.req_cancel, &slot.req_timed_out)
 }
 
@@ -130,14 +144,14 @@ check_slot_deadlines :: proc(srv: ^Serve_State, slots: []Serve_Conn_Slot) {
 		if !s.in_use || sync.atomic_load(&s.done) != 0 {
 			continue
 		}
+		sync.mutex_lock(&s.req_mu)
 		if srv_cancelled {
 			sync.atomic_store(&s.req_cancel, 1)
-			continue
-		}
-		if dl := sync.atomic_load(&s.req_deadline_ns); dl > 0 && now >= dl {
+		} else if s.req_active && s.req_deadline_ns > 0 && now >= s.req_deadline_ns {
 			sync.atomic_store(&s.req_timed_out, 1)
 			sync.atomic_store(&s.req_cancel, 1)
 		}
+		sync.mutex_unlock(&s.req_mu)
 	}
 }
 

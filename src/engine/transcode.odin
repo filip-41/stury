@@ -12,6 +12,7 @@ Transcode_Options    :: encoding.Options
 parse_encoding      :: encoding.parse_encoding
 encoding_name       :: encoding.encoding_name
 detect_bom          :: encoding.detect_bom
+resolve_bom         :: encoding.resolve_bom
 transcode_to_utf8   :: encoding.transcode_to_utf8
 transcode_from_utf8 :: encoding.transcode_from_utf8
 

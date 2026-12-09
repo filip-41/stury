@@ -320,15 +320,15 @@ root_head :: proc(p: ^Parser, next_in: u64) -> int #no_bounds_check {
 		}
 		next_at = c.lo
 	}
-	dir_head := 0
-	for i in 0 ..< len(p.pending) {
+	dir_head := blank_head
+	for i in blank_head ..< len(p.pending) {
 		c := p.pending[i]
 		if !tape.is_file_header_comment(p.src[c.lo : c.lo + u64(c.n)]) {
 			break
 		}
 		dir_head = i + 1
 	}
-	return max(blank_head, dir_head)
+	return dir_head
 }
 
 @(private)

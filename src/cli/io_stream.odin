@@ -542,8 +542,7 @@ byte_stream_decompress_if_needed :: proc(
 	opts: ^Options = nil,
 	spec_hint: engine.Spec = nil,
 ) -> (ok: bool, comp_err: bool) {
-	_, path_comp := engine.strip_compression_suffix(path)
-	_, _, has_known_ext := engine.format_of_path(path)
+	path_comp, skip_auto_sniff := auto_sniff_compression_policy(path, is_binary)
 	decomp_mode := opts.decompress if opts != nil else Decompress_Mode.Auto
 	zstd_dict := opts.zstd_dict if opts != nil else nil
 	enc := opts.encoding if opts != nil else engine.Encoding.Auto
@@ -551,7 +550,6 @@ byte_stream_decompress_if_needed :: proc(
 	read_lim := opts.budget.memory if opts != nil else max_memory
 
 	// 1. Decompression (supports gzip, zstd including >8B skippable frames, zlib, lz4, bzip2, xz).
-	skip_auto_sniff := path_comp == .None && (is_binary || (path != "" && path != "-" && has_known_ext))
 	check_comp := decomp_mode != .None && (decomp_mode != .Auto || !skip_auto_sniff)
 	if check_comp {
 		comp := engine.Compression_Kind.None

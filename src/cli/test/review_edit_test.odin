@@ -405,6 +405,24 @@ p0_xml_pi_cdata_entity_and_comments :: proc(t: ^testing.T) {
 	defer run_out_destroy(&r5)
 	testing.expect_value(t, r5.code, 0)
 	testing.expect_value(t, r5.stdout, `<r><a k="w">caf&#233;</a><b>1</b></r>`)
+
+	// Delete middle element + reorder surviving elements must not resurrect the deleted element.
+	r6 := invoke_str({"--from", "xml", "edit", `.r |= {c, a}`}, `<r><a>1</a><b>2</b><c>3</c></r>`)
+	defer run_out_destroy(&r6)
+	testing.expect_value(t, r6.code, 0)
+	testing.expect_value(t, r6.stdout, `<r><c>3</c><a>1</a></r>`)
+
+	// Whole-number float values (e.g. `2.0`, `0.0`) round-trip through XML edit verification cleanly.
+	r7 := invoke_str({"--from", "xml", "edit", `.r.a = (1.5 + 0.5)`}, `<r><a>1</a></r>`)
+	defer run_out_destroy(&r7)
+	testing.expect_value(t, r7.code, 0)
+	testing.expect_value(t, r7.stdout, `<r><a>2</a></r>`)
+
+	// Deleting nested child + editing `#text` on an attributed element passes verification.
+	r8 := invoke_str({"--from", "xml", "edit", `del(.r.a.b) | .r.a."#text" = "ok"`}, `<r><a id="1">old<b>drop</b></a></r>`)
+	defer run_out_destroy(&r8)
+	testing.expect_value(t, r8.code, 0)
+	testing.expect_value(t, r8.stdout, `<r><a id="1">ok</a></r>`)
 }
 
 @(test)
@@ -433,6 +451,23 @@ p0_comment_ownership_and_file_headers :: proc(t: ^testing.T) {
 	defer run_out_destroy(&rt2)
 	testing.expect_value(t, rt2.code, 0)
 	testing.expect_value(t, rt2.stdout, "#:schema https://example/schema.json\n[b]\ny = 2\n")
+
+	// TOML mid-file `# Copyright` comment belongs to the member it precedes, never stolen into file header.
+	rt3 := invoke_str({"--from", "toml", "edit", `del(.b)`}, "a = 1\n# Copyright note for b\nb = 2\nc = 3\n")
+	defer run_out_destroy(&rt3)
+	testing.expect_value(t, rt3.code, 0)
+	testing.expect_value(t, rt3.stdout, "a = 1\nc = 3\n")
+
+	// TOML & YAML directives placed after a title comment + blank line still survive deleting the first key.
+	rt4 := invoke_str({"--from", "toml", "edit", `del(.a)`}, "# Title\n\n#:schema https://example/schema.json\na = 1\nb = 2\n")
+	defer run_out_destroy(&rt4)
+	testing.expect_value(t, rt4.code, 0)
+	testing.expect(t, strings.contains(rt4.stdout, "#:schema https://example/schema.json"), rt4.stdout)
+
+	ry3 := invoke_str({"--from", "yaml", "edit", `del(.a)`}, "# Title\n\n# yaml-language-server: $schema=https://example/schema.json\na: 1\nb: 2\n")
+	defer run_out_destroy(&ry3)
+	testing.expect_value(t, ry3.code, 0)
+	testing.expect(t, strings.contains(ry3.stdout, "# yaml-language-server:"), ry3.stdout)
 
 	// JSONC/JSON5: deleting a member removes its own leading comment and never transfers inline comment to newcomer.
 	rj1 := invoke_str({"--from", "jsonc", "edit", `del(.b)`}, "{\n  \"a\": 1,\n  // b comment\n  \"b\": 2,\n  \"c\": 3\n}\n")

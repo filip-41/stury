@@ -340,8 +340,11 @@ put_node_start :: proc(l: ^Layout, node: tape.Node_Index, ctx: Context, ind: int
 	} else if put_leaf(l, node, k, false, false, ind, pr.tag != "" || pr.spelled) or_return {
 		return true
 	}
-	if ctx == .Root { put_flow_inline(l, node) }
-	put_inline_comment(l, node)
+	if ctx == .Root && !l.pretty {
+		put_flow_inline(l, node)
+	} else {
+		put_inline_comment(l, node)
+	}
 	put_line_end(l)
 	return true
 }

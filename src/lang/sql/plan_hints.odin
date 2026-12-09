@@ -78,6 +78,20 @@ collect_sql_column_preds :: proc(e: ^Expr, strict_columns: bool, out: ^[dynamic]
 	})
 }
 
+@(private = "file")
+step_ci_uniform :: proc "contextless" (e: ^Expr) -> (ci: bool, ok: bool) {
+	if e == nil || len(e.step_ci) == 0 {
+		return false, true
+	}
+	first := e.step_ci[0]
+	for b in e.step_ci[1:] {
+		if b != first {
+			return false, false
+		}
+	}
+	return first, true
+}
+
 @(private)
 extract_record_hints :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_alloc: runtime.Allocator) -> runtime.Allocator_Error {
 	s := prog.stmt
@@ -95,10 +109,15 @@ extract_record_hints :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_all
 	}
 
 	// `Projection_Template` for `SELECT col1, nested.col2 AS alias FROM _` with no WHERE.
-	if s.where_expr == nil && len(s.items) > 0 {
+	// Skip when aliases collide so `object_put_unique` disambiguation (`_2`, `_3`) runs on the evaluator path.
+	if s.where_expr == nil && len(s.items) > 0 && s.select_aliases_unique {
 		all_static := true
 		for item in s.items {
 			if item.kind != .Expr || !is_static_path_expr(item.expr) {
+				all_static = false
+				break
+			}
+			if _, uok := step_ci_uniform(item.expr); !uok {
 				all_static = false
 				break
 			}
@@ -114,7 +133,8 @@ extract_record_hints :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_all
 					delete(fields, out_alloc)
 					return cerr
 				}
-				fields[i] = {key = item.alias, path = cloned, ci = len(item.expr.step_ci) > 0 && item.expr.step_ci[0]}
+				ci, _ := step_ci_uniform(item.expr)
+				fields[i] = {key = item.alias, path = cloned, ci = ci}
 			}
 			plan.hints.projection = {shape = .Object, omit_absent = false, strict_columns = strict_cols, fields = fields}
 			return nil
@@ -191,11 +211,14 @@ extract_sql_simple_compare :: proc(e: ^Expr, strict_columns: bool, out_alloc: ru
 	if lt == .Null || lt == .Absent || lt == .Array || lt == .Object {
 		return {}, {}, false
 	}
+	ci0, uok := step_ci_uniform(path_e)
+	if !uok {
+		return {}, {}, false
+	}
 	cloned, cerr := slice.clone(path_e.steps, out_alloc)
 	if cerr != nil {
 		return {}, {}, false
 	}
-	ci0 := len(path_e.step_ci) > 0 && path_e.step_ci[0]
 	cmp = {path = cloned, op = op, sql_nulls = true, strict_columns = strict_columns, ci = ci0, literal = lit_e.literal}
 	if lt == .Number && len(path_e.steps) == 1 {
 		if nm, is_name := path_e.steps[0].(tape.Name); is_name {
@@ -314,7 +337,7 @@ collect_static_stmt :: proc(prog: ^Program, out: ^[dynamic]query.Demand_Path, st
 	has_t0_prefix := false
 	t0_prefix: []tape.Step
 	t0_wrap_col := ""
-	if stmt.from.source == .Main || stmt.from.source == .Aux {
+	if stmt.from.source == .Main {
 		has_t0_prefix = true
 		t0_prefix = stmt.from.path
 	} else if stmt.from.source == .Embed && table_embed_uses_main(stmt.from) && stmt.from.embed_idx >= 0 && stmt.from.embed_idx < len(prog.embeds) {

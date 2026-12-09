@@ -14,10 +14,58 @@ import "stury:stury"
 
 // Format-preserving document editing (`stury edit`).
 
-@(private = "file")
+@(private)
 Edit_Span :: struct { lo, end: u64 }
-@(private = "file")
+@(private)
 Edit_Part :: struct { span_idx: int, bytes: []u8 }
+
+@(private)
+edit_can_multi_doc :: proc "contextless" (e: engine.Format_Entry, fr: engine.Framing) -> bool {
+	return !e.tabular && ((fr == .Single && (.Multi_Doc_Edit in e.caps || .Concat_Promote in e.caps || e.id == .Jsonc || e.id == .Json5)) || fr == .Concatenated)
+}
+
+@(private)
+edit_collect_record_spans :: proc(
+	src: []u8,
+	sp: engine.Spec,
+	fr: engine.Framing,
+	ro: tape.Options,
+	disp: string,
+	stderr_w: io.Writer,
+	ci_rep: ^CI_Report,
+	alloc: runtime.Allocator,
+) -> (spans: [dynamic]Edit_Span, ok: bool) {
+	spans, _ = make([dynamic]Edit_Span, alloc)
+	it, open_ok := rec_loop_open(src, sp, fr, ro, false, disp, io.Writer{} if ci_rep != nil else stderr_w, alloc)
+	if !open_ok {
+		if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.open_err, src, sp) }
+		delete(spans)
+		return nil, false
+	}
+	defer rec_loop_close(&it)
+	for _, rinfo, err in rec_loop_next(&it) {
+		if err != nil {
+			_ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp)
+			delete(spans)
+			return nil, false
+		}
+		end_pos := rinfo.hi
+		for fr == .Seq && end_pos > rinfo.lo && (src[end_pos - 1] == ' ' || src[end_pos - 1] == '\t' || src[end_pos - 1] == '\r' || src[end_pos - 1] == '\n') {
+			end_pos -= 1
+		}
+		if _, aerr := append(&spans, Edit_Span{lo = rinfo.lo, end = end_pos}); aerr != nil {
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			delete(spans)
+			return nil, false
+		}
+	}
+	if it.tail_err != nil {
+		if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.tail_err, src, sp) }
+		delete(spans)
+		return nil, false
+	}
+	return spans, true
+}
 
 @(private)
 Edit_Eval_Ctx :: struct {
@@ -193,6 +241,15 @@ edit_run_doc :: proc(
 }
 
 @(private = "file")
+json_needs_sep :: #force_inline proc "contextless" (prev, next: []u8) -> bool {
+	if len(prev) == 0 || len(next) == 0 { return false }
+	a := prev[len(prev) - 1]
+	b := next[0]
+	if a == '}' || a == ']' || a == '"' || b == '{' || b == '[' || b == '"' { return false }
+	return true
+}
+
+@(private)
 edit_join_records :: proc(src: []u8, spans: []Edit_Span, outs: []Edit_Part, fr: engine.Framing, alloc: runtime.Allocator) -> ([]u8, bool) {
 	out, aerr0 := make([dynamic]u8, 0, len(src), alloc)
 	if aerr0 != nil { return nil, false }
@@ -209,7 +266,12 @@ edit_join_records :: proc(src: []u8, spans: []Edit_Span, outs: []Edit_Part, fr: 
 				if _, e2 := append(&out, 0x1e); e2 != nil { return nil, false }
 			}
 		} else if prev_span >= 0 {
-			if _, e1 := append(&out, ..src[spans[prev_span if p.span_idx == prev_span + 1 else p.span_idx - 1].end:s.lo]); e1 != nil { return nil, false }
+			gap := src[spans[prev_span if p.span_idx == prev_span + 1 else p.span_idx - 1].end:s.lo]
+			if len(gap) > 0 {
+				if _, e1 := append(&out, ..gap); e1 != nil { return nil, false }
+			} else if fr == .Concatenated && json_needs_sep(out[:], p.bytes) {
+				if _, e1 := append(&out, ' '); e1 != nil { return nil, false }
+			}
 		} else if p.span_idx == 0 {
 			if _, e1 := append(&out, ..src[0:s.lo]); e1 != nil { return nil, false }
 		} else if fr == .Seq {
@@ -353,8 +415,9 @@ edit_one_file :: proc(
 		if ec != EXIT_OK { return ec, false, false, false }
 		edited = ed
 	} else if !e.tabular && (fr == .Lines || fr == .Seq) {
-		spans := make([dynamic]Edit_Span, alloc)
-		rec_slices := make([dynamic][]u8, alloc)
+		spans, sp_ok := edit_collect_record_spans(src, sp, fr, ro, disp, stderr_w, ci_rep, alloc)
+		if !sp_ok { return EXIT_RUNTIME, false, false, false }
+		rec_slices := make([dynamic][]u8, 0, len(spans), alloc)
 		outs := make([dynamic]Edit_Part, alloc)
 		defer {
 			delete(spans)
@@ -362,28 +425,8 @@ edit_one_file :: proc(
 			for pt in outs { delete(pt.bytes, alloc) }
 			delete(outs)
 		}
-		it, ok := rec_loop_open(src, sp, fr, ro, false, disp, io.Writer{} if ci_rep != nil else stderr_w, alloc)
-		if !ok {
-			if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.open_err, src, sp) }
-			return EXIT_RUNTIME, false, false, false
-		}
-		defer rec_loop_close(&it)
-		for rec, rinfo, err in rec_loop_next(&it) {
-			if err != nil { _ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp); return EXIT_RUNTIME, false, false, false }
-			end_pos := rinfo.hi
-			for fr == .Seq && end_pos > rinfo.lo && (src[end_pos - 1] == ' ' || src[end_pos - 1] == '\t' || src[end_pos - 1] == '\r' || src[end_pos - 1] == '\n') {
-				end_pos -= 1
-			}
-			if _, aerr := append(&spans, Edit_Span{lo = rinfo.lo, end = end_pos}); aerr != nil {
-				fmt.wprintln(stderr_w, "stury: error: out of memory")
-				return EXIT_RUNTIME, false, false, false
-			}
-			rec_trimmed := src[rinfo.lo:end_pos] if fr == .Seq else rec
-			append(&rec_slices, rec_trimmed)
-		}
-		if it.tail_err != nil {
-			if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.tail_err, src, sp) }
-			return EXIT_RUNTIME, false, false, false
+		for spn in spans {
+			append(&rec_slices, src[spn.lo:spn.end])
 		}
 
 		use_inputs := .Inputs in sh.serial_flags
@@ -445,31 +488,40 @@ edit_one_file :: proc(
 			return EXIT_RUNTIME, false, false, false
 		}
 		edited = joined
-	} else if !e.tabular && ((fr == .Single && (.Multi_Doc_Edit in e.caps || .Concat_Promote in e.caps || e.id == .Jsonc || e.id == .Json5)) || fr == .Concatenated) {
+	} else if edit_can_multi_doc(e, fr) {
 		// Support multi-doc YAML (`---`), concatenated JSON/JSONC/JSON5, and multi-item CBOR/Msgpack in `edit`.
-		recs := make([dynamic]Edit_Span, alloc)
+		recs, recs_ok := edit_collect_record_spans(src, sp, .Concatenated, ro, disp, stderr_w, ci_rep, alloc)
+		if !recs_ok { return EXIT_RUNTIME, false, false, false }
 		defer delete(recs)
-		it, ok := rec_loop_open(src, sp, .Concatenated, ro, false, disp, io.Writer{} if ci_rep != nil else stderr_w, alloc)
-		if !ok {
-			if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.open_err, src, sp) }
-			return EXIT_RUNTIME, false, false, false
-		}
-		for _, rinfo, err in rec_loop_next(&it) {
-			if err != nil {
-				rec_loop_close(&it)
-				_ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp)
-				return EXIT_RUNTIME, false, false, false
-			}
-			append(&recs, Edit_Span{lo = rinfo.lo, end = rinfo.hi})
-		}
-		tail_err := it.tail_err
-		rec_loop_close(&it)
-		if tail_err != nil {
-			if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, tail_err, src, sp) }
-			return EXIT_RUNTIME, false, false, false
-		}
 		if len(recs) <= 1 {
 			need_single_doc = true
+		} else if e.family == .Json {
+			outs := make([dynamic]Edit_Part, 0, len(recs), alloc)
+			defer {
+				for pt in outs { delete(pt.bytes, alloc) }
+				delete(outs)
+			}
+			for spn, sp_idx in recs {
+				rec := src[spn.lo:spn.end]
+				parts, lf, hlt, ec := edit_run_doc(o, sh, worker, rec, sp, ro, false, disp, stderr_w, alloc, src, spn.lo, ci_rep)
+				defer delete(parts)
+				if hlt { return ec, false, true, false }
+				if ec != EXIT_OK { return EXIT_RUNTIME, false, false, false }
+				for pb, pbi in parts {
+					any_out^, last_falsy^ = true, lf
+					if _, aerr := append(&outs, Edit_Part{span_idx = sp_idx, bytes = pb}); aerr != nil {
+						for rem_pb in parts[pbi:] { delete(rem_pb, alloc) }
+						fmt.wprintln(stderr_w, "stury: error: out of memory")
+						return EXIT_RUNTIME, false, false, false
+					}
+				}
+			}
+			joined, jok := edit_join_records(src, recs[:], outs[:], .Concatenated, alloc)
+			if !jok {
+				fmt.wprintln(stderr_w, "stury: error: out of memory")
+				return EXIT_RUNTIME, false, false, false
+			}
+			edited = joined
 		} else {
 			out := make([dynamic]u8, 0, len(src), alloc)
 			keep := false

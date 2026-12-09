@@ -77,6 +77,11 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 			cur_start = tail_pos
 		}
 	}
+	if cur_start == 0 && dec.parallel && ro.runner != nil && ro.runner.threads > 0 && ro.pieces == nil && (tf == .Lines || tf == .Seq) {
+		if cres, handled := exec_json_conditional_parallel(plan, dec, src, tf, ro, &dem, cw, opts); handled {
+			return cres
+		}
+	}
 	// The fallback loop below evaluates 256-record batches serially; keep `ro.runner` off so bounded
 	// record scans do not pay thread-pool barriers per batch.
 	ro.runner = nil
@@ -158,7 +163,7 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 	return res
 }
 
-@(private = "file")
+@(private)
 eval_predicate_doc :: proc(
 	doc: ^tape.Document,
 	cw: ^query.Conditional_Whole,

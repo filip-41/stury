@@ -139,16 +139,6 @@ sort_pivot_values :: proc(run: ^Run, pvals: []query.Value) -> Run_End {
 	return .Done
 }
 
-@(private = "file")
-in_name_list_fold :: proc "contextless" (list: []string, target: string) -> bool {
-	for s in list {
-		if ascii_eq_fold(s, target) {
-			return true
-		}
-	}
-	return false
-}
-
 @(private)
 eval_pivot_table :: proc(
 	run: ^Run,

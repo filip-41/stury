@@ -406,30 +406,8 @@ transcode_input_view :: proc(
 		replace_invalid  = lossy,
 		max_output_bytes = max_output,
 	}
-	had_bom := false
-	switch enc {
-	case .Auto:
-		_, blen := engine.detect_bom(v.data)
-		had_bom = blen > 0
-	case .Utf_8:
-		had_bom = has_utf8_bom(v.data)
-	case .Utf_16:
-		had_bom = len(v.data) >= 2 && ((v.data[0] == 0xFE && v.data[1] == 0xFF) || (v.data[0] == 0xFF && v.data[1] == 0xFE))
-	case .Utf_16_Le:
-		had_bom = len(v.data) >= 2 && v.data[0] == 0xFF && v.data[1] == 0xFE
-	case .Utf_16_Be:
-		had_bom = len(v.data) >= 2 && v.data[0] == 0xFE && v.data[1] == 0xFF
-	case .Utf_32:
-		benc, blen := engine.detect_bom(v.data)
-		had_bom = blen == 4 && (benc == .Utf_32_Le || benc == .Utf_32_Be)
-	case .Utf_32_Le:
-		benc, blen := engine.detect_bom(v.data)
-		had_bom = blen == 4 && benc == .Utf_32_Le
-	case .Utf_32_Be:
-		benc, blen := engine.detect_bom(v.data)
-		had_bom = blen == 4 && benc == .Utf_32_Be
-	case .Latin1, .Windows_1252:
-	}
+	_, bom_len := engine.resolve_bom(v.data, enc)
+	had_bom := bom_len > 0
 	out, detected, owned, terr := engine.maybe_transcode_to_utf8(v.data, eff_spec, enc, topts, alloc)
 	if terr.kind != .None {
 		report_transcode_error(disp, enc, detected, terr, stderr_w)
@@ -541,6 +519,14 @@ finish_input_view :: proc(
 	return true
 }
 
+@(private)
+auto_sniff_compression_policy :: proc "contextless" (path: string, is_binary: bool) -> (path_comp: engine.Compression_Kind, skip_auto_sniff: bool) {
+	_, path_comp = engine.strip_compression_suffix(path)
+	_, _, has_known_ext := engine.format_of_path(path)
+	skip_auto_sniff = path_comp == .None && (is_binary || (path != "" && path != "-" && has_known_ext))
+	return
+}
+
 // Reads `path` (or stdin for `"-"`) into an `Input_View`. Regular files >= `MMAP_MIN_BYTES` are
 // memory-mapped read-only when `allow_mmap` is true, falling back to heap reads for stdin,
 // pipes, small/empty files, `--in-place` targets, compressed files, or non-mappable descriptors.
@@ -557,11 +543,9 @@ read_input_view :: proc(
 	opts: ^Options = nil,
 	spec_hint: engine.Spec = nil,
 ) -> (view: Input_View, ok: bool) {
-	_, path_comp := engine.strip_compression_suffix(path)
-	_, _, has_known_ext := engine.format_of_path(path)
+	path_comp, skip_auto_sniff := auto_sniff_compression_policy(path, is_binary)
 	decomp_mode := opts.decompress if opts != nil else Decompress_Mode.Auto
 	zdict := opts.zstd_dict if opts != nil else nil
-	skip_auto_sniff := path_comp == .None && (is_binary || (path != "" && path != "-" && has_known_ext))
 	check_comp := allow_compressed && decomp_mode != .None && (decomp_mode != .Auto || !skip_auto_sniff)
 
 	if path == "-" {

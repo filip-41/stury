@@ -463,6 +463,13 @@ agg_feed_median :: #force_no_inline proc(run: ^Run, acc: ^Agg_Acc, v: query.Valu
 }
 
 @(private)
+agg_sum_as_f64 :: proc(acc: ^Agg_Acc) -> f64 {
+	if acc.sum_is_dbl { return acc.sum_dbl }
+	if acc.sum_is_big { return query.as_f64(acc.sum_big) }
+	return f64(acc.sum_int)
+}
+
+@(private)
 finalize_agg_acc :: proc(run: ^Run, acc: ^Agg_Acc) -> (val: query.Value, end: Run_End) {
 	h := run.h
 	switch acc.spec.kind {
@@ -487,8 +494,7 @@ finalize_agg_acc :: proc(run: ^Run, acc: ^Agg_Acc) -> (val: query.Value, end: Ru
 		if !acc.has_val || acc.count == 0 {
 			return query.NULL, .Done
 		}
-		total := acc.sum_dbl if acc.sum_is_dbl else (query.as_f64(acc.sum_big) if acc.sum_is_big else f64(acc.sum_int))
-		return query.double_value(total / f64(acc.count)), .Done
+		return query.double_value(agg_sum_as_f64(acc) / f64(acc.count)), .Done
 	case .Min, .Max:
 		if !acc.has_val {
 			return query.NULL, .Done

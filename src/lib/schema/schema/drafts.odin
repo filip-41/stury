@@ -324,9 +324,12 @@ KEYWORD_SLOTS := [128]Keyword {
 	124 = .Property_Names,
 }
 
-// Reports whether `name` is a recognized JSON Schema keyword in any supported draft.
-is_known_keyword :: proc "contextless" (name: string) -> bool {
-	return keyword_of(name) != .None || name == "contentSchema"
+// Reports whether `name` is a recognized JSON Schema keyword in `draft`.
+is_known_keyword :: proc "contextless" (name: string, draft := Draft.D2020_12) -> bool {
+	if kw := keyword_of(name); kw != .None {
+		return keyword_in(kw, draft, ALL_VOCABS)
+	}
+	return name == "contentSchema" && draft >= .D2019_09
 }
 
 // The keyword spelled `name` in some draft, or `.None`.

@@ -100,7 +100,7 @@ eval_date_func :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		if query.is_integer(nv) {
 			sec, cok = query.as_i64(nv)
 		} else {
-			sec, cok = f64_to_i64_checked(query.as_f64(nv))
+			sec, cok = f64_to_i64_checked(query.as_f64(nv), round = false)
 		}
 		if !cok {
 			return ec_fail(ec, .Failed, "TO_TIMESTAMP epoch out of range")
