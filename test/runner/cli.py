@@ -30,6 +30,7 @@ from .layers import QUERY_FRONTENDS, check_layers, check_test_deadlines
 from .sched import Job, run_jobs, shard_jobs
 from .targets import (
     BUILD_DIR,
+    BUILD_THREADS,
     CACHE_DIR,
     CHECK_THREADS,
     CROSS_TARGETS,
@@ -40,6 +41,7 @@ from .targets import (
     HOST_OS,
     LINT_FLAGS,
     REPO_ROOT,
+    SPEED_SLOTS,
     SRC_ROOT,
     TIER_SPECS,
     TierSpec,
@@ -87,9 +89,27 @@ def _parse_csv(raw: str, valid: tuple[str, ...], flag: str) -> tuple[str, ...]:
     return items
 
 
+def _timing_pkg_exists(name: str) -> bool:
+    if name == "layers+deadlines":
+        return True
+    rest = name.split(":", 1)[1] if ":" in name else ""
+    if rest.startswith(("address:", "thread:")):
+        rest = rest.split(":", 1)[1]
+    pkg = rest.split("(", 1)[0]
+    if not pkg or not (REPO_ROOT / pkg).exists():
+        return False
+    if name.startswith("deep:") and (REPO_ROOT / pkg / "deep").is_dir():
+        return False
+    return True
+
+
 def write_costs(stamps: StampStore) -> None:
-    """Writes local timings as the shard weights. Checks are left out: they cost under a second and fall back to their estimate."""
-    costs = {name: max(0.1, round(sec, 1)) for name, sec in sorted(stamps.timings.items()) if not name.startswith("check:")}
+    """Writes local timings for active packages as shard weights. Checks are left out: they cost under a second."""
+    costs = {
+        name: max(0.1, round(sec, 1))
+        for name, sec in sorted(stamps.timings.items())
+        if not name.startswith("check:") and _timing_pkg_exists(name)
+    }
     COSTS_PATH.write_text(json.dumps(costs, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(f"wrote {len(costs)} costs to {COSTS_PATH.relative_to(REPO_ROOT)}")
 
@@ -132,6 +152,7 @@ def _build_and_run_odin_test(
     target: str | None = None,
     separate_modules: bool = False,
     vet: bool = False,
+    no_escape: bool = False,
     sanitize: str | None = None,
     rounds: int | None = None,
     seed: int | None = None,
@@ -172,12 +193,16 @@ def _build_and_run_odin_test(
         ]
         if vet:
             cmd.extend(LINT_FLAGS[1:])  # collection already passed in test_defines
+        if no_escape:
+            cmd.append("-no-escape-analysis")
         if target:
             cmd.append(f"-target:{target}")
         if separate_modules:
             cmd.append("-use-separate-modules")
         if sanitize:
             cmd.extend(["-debug", f"-sanitize:{sanitize}", "-thread-count:4"])
+        else:
+            cmd.append(BUILD_THREADS)
         if HOST_OS == "windows" and not target:
             # Match POSIX's 8 MiB thread stack reserve so deep corpus tests do not hit Windows' 1 MiB PE default.
             cmd.append("-extra-linker-flags:/STACK:8388608")
@@ -287,7 +312,8 @@ def _check_jobs(
             if not ep:
                 cmd.insert(3, "-no-entry-point")
             if t:
-                cmd.append(f"-target:{t}")
+                # Host check/test already runs full escape analysis; cross-target checks emit no code.
+                cmd.extend([f"-target:{t}", "-no-escape-analysis"])
             return _run_cmd(cmd)
 
         jobs.append(Job(label, key, _fn))
@@ -364,7 +390,7 @@ def _tier_check_jobs(odin: str, cid: str, pkgs: RepoPackages, pkg_filter: list[s
         active = [s for s in active if s.pkg in wanted]
 
     # Package vetting is already covered by `_check_jobs` for `linux_amd64`.
-    base_flags = (f"-collection:stury={SRC_ROOT}", "-terse-errors", "-max-error-count:500")
+    base_flags = (f"-collection:stury={SRC_ROOT}", "-terse-errors", "-max-error-count:500", BUILD_THREADS)
     jobs: list[Job] = []
     for spec in active:
         slug = spec.pkg.replace("/", "-")
@@ -379,6 +405,7 @@ def _tier_check_jobs(odin: str, cid: str, pkgs: RepoPackages, pkg_filter: list[s
                 ok, err = _run_cmd([
                     odin, "test", str(REPO_ROOT / sp.pkg),
                     "-build-mode:obj", "-use-separate-modules", "-target:linux_amd64", "-o:none",
+                    "-no-escape-analysis",
                     *base_flags, f"-out:{none_dir / 'm.o'}",
                 ])
                 if not ok:
@@ -399,6 +426,7 @@ def _tier_check_jobs(odin: str, cid: str, pkgs: RepoPackages, pkg_filter: list[s
                     ok, err = _run_cmd([
                         odin, "test", str(REPO_ROOT / sp.pkg),
                         "-build-mode:obj", "-use-separate-modules", "-target:linux_amd64", "-o:speed",
+                        "-no-escape-analysis",
                         *base_flags, f"-out:{tmp_path / 'm.o'}",
                     ])
                     if not ok:
@@ -409,6 +437,7 @@ def _tier_check_jobs(odin: str, cid: str, pkgs: RepoPackages, pkg_filter: list[s
                     ok, err = _run_cmd([
                         odin, "test", str(REPO_ROOT / sp.pkg),
                         "-build-mode:obj", "-use-single-module", "-target:linux_amd64", "-o:speed",
+                        "-no-escape-analysis",
                         *base_flags, f"-out:{spd_obj}",
                     ])
                     if not ok:
@@ -419,7 +448,8 @@ def _tier_check_jobs(odin: str, cid: str, pkgs: RepoPackages, pkg_filter: list[s
                 )
                 return rc == 0, "\n".join(errs)
 
-        jobs.append(Job(f"tiers:{spec.pkg}(speed)", spd_key, _fn_speed, slots=1))
+        spd_slots = SPEED_SLOTS if spec.separate_speed else DEEP_SPEED_SLOTS
+        jobs.append(Job(f"tiers:{spec.pkg}(speed)", spd_key, _fn_speed, slots=spd_slots))
     return jobs
 
 
@@ -447,9 +477,11 @@ def _host_test_jobs(
         key = hash_packages((pkg,), (HOST_ARCH,), extra, oses=(HOST_OS,))
         stampable = names is None and seed is None
 
-        def _fn(p: str = pkg, k: str = key) -> tuple[bool, str]:
+        no_esc = opt != "speed" and (sanitize is not None or not vet)
+
+        def _fn(p: str = pkg, k: str = key, ne: bool = no_esc) -> tuple[bool, str]:
             return _build_and_run_odin_test(
-                odin, p, k, opt=opt, vet=vet, separate_modules=sep, sanitize=sanitize,
+                odin, p, k, opt=opt, vet=vet, no_escape=ne, separate_modules=sep, sanitize=sanitize,
                 rounds=rounds, seed=seed, threads=threads, names=names, timeout=timeout,
             )
 
@@ -490,7 +522,8 @@ def _x86_tier_test_jobs(
                 if HOST_ARCH == "amd64" and tier is None and opt in skip_auto:
                     continue
                 t_label = "auto" if tier is None else f"t{tier}"
-                sep = tier is not None or spec.separate_speed
+                # Single-module `-o:speed` inlining is already verified by `tiers:*(speed)`; Rosetta runs use separate modules.
+                sep = True
                 extra = f"x86|{cid}|{pkg}|{target or HOST_OS + '_amd64'}|{opt}|{t_label}|sep={sep}|n={names}"
                 key = hash_packages((pkg,), ("amd64",), extra, oses=(os_name,))
 
@@ -500,10 +533,11 @@ def _x86_tier_test_jobs(
                 ) -> tuple[bool, str]:
                     return _build_and_run_odin_test(
                         odin, p, k, opt=o, target=target, separate_modules=sm,
-                        tier=tr, names=nm, run_prefix=prefix,
+                        no_escape=True, tier=tr, names=nm, run_prefix=prefix,
                     )
 
-                jobs.append(Job(f"x86:{pkg}({t_label},{opt})", key, _fn, slots=1))
+                x86_slots = SPEED_SLOTS if opt == "speed" else 1
+                jobs.append(Job(f"x86:{pkg}({t_label},{opt})", key, _fn, slots=x86_slots))
     return jobs
 
 
@@ -514,11 +548,12 @@ def _deep_stack_jobs(odin: str, cid: str, test_pkgs: tuple[str, ...]) -> list[Jo
         if not names:
             continue
         for opt in ("none", "speed"):
-            extra = f"deep|{cid}|{pkg}|{HOST_OS}_{HOST_ARCH}|{opt}|{names}"
+            sep = opt == "speed"
+            extra = f"deep|{cid}|{pkg}|{HOST_OS}_{HOST_ARCH}|{opt}|sep={sep}|{names}"
             key = hash_packages((pkg,), (HOST_ARCH,), extra, oses=(HOST_OS,))
 
-            def _fn(p: str = pkg, k: str = key, o: str = opt, nm: str = names) -> tuple[bool, str]:
-                return _build_and_run_odin_test(odin, p, k, opt=o, names=nm)
+            def _fn(p: str = pkg, k: str = key, o: str = opt, sm: bool = sep, nm: str = names) -> tuple[bool, str]:
+                return _build_and_run_odin_test(odin, p, k, opt=o, separate_modules=sm, no_escape=True, names=nm)
 
             jobs.append(Job(f"deep:{pkg}({opt})", key, _fn, slots=DEEP_SPEED_SLOTS if opt == "speed" else 1))
     return jobs
@@ -531,13 +566,13 @@ def _wasm_jobs(odin: str, cid: str, pkgs: RepoPackages, pkg_filter: list[str] | 
         if not probe.startswith("test/probes/wasm"):
             continue
         for features in ("tail-call", "tail-call,simd128"):
-            extra = f"wasm|{cid}|{probe}|{features}|speed"
+            extra = f"wasm|{cid}|{probe}|{features}|speed|sep=True"
             key = hash_packages((probe,), ("wasm32",), extra, oses=("freestanding",))
 
             def _fn(p: str = probe, f: str = features, k: str = key) -> tuple[bool, str]:
                 return run_wasm_probe(odin, p, f, k, opt="speed")
 
-            jobs.append(Job(f"wasm:{probe}({features})", key, _fn))
+            jobs.append(Job(f"wasm:{probe}({features})", key, _fn, slots=SPEED_SLOTS))
     return jobs
 
 

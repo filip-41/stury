@@ -119,12 +119,66 @@ pieces_agree :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []
 	return pieces_agree_cuts(t, reads, f, src, opts, one[:], paths, name, limits, framing, containers)
 }
 
+// Returns the distinct cut schedules in `cuts_list`, preserving first-seen order.
+@(private)
+dedup_cuts :: proc(cuts_list: [][]int, allocator := context.temp_allocator) -> [][]int {
+	if len(cuts_list) <= 1 {
+		return cuts_list
+	}
+	out := make([dynamic][]int, 0, len(cuts_list), allocator)
+	seen_empty := false
+	seen_single := make(map[int]struct{}, 0, context.temp_allocator)
+	seen_multi := make(map[u64][dynamic][]int, 0, context.temp_allocator)
+	for cuts in cuts_list {
+		switch len(cuts) {
+		case 0:
+			if seen_empty {
+				continue
+			}
+			seen_empty = true
+		case 1:
+			if cuts[0] in seen_single {
+				continue
+			}
+			seen_single[cuts[0]] = {}
+		case:
+			h := u64(14695981039346656037)
+			for v in cuts {
+				h = (h ~ u64(v)) * 1099511628211
+			}
+			h = (h ~ u64(len(cuts))) * 1099511628211
+			dup := false
+			if bucket, ok := seen_multi[h]; ok {
+				for prev in bucket {
+					if slice.equal(prev, cuts) {
+						dup = true
+						break
+					}
+				}
+			}
+			if dup {
+				continue
+			}
+			bucket := seen_multi[h]
+			if bucket.allocator.procedure == nil {
+				bucket = make([dynamic][]int, 0, 2, context.temp_allocator)
+			}
+			append(&bucket, cuts)
+			seen_multi[h] = bucket
+		}
+		append(&out, cuts)
+	}
+	return out[:]
+}
+
 // Checks `pieces_agree` across every cut schedule in `cuts_list`, computing the whole-text baseline reads and demand
 // once for `src` instead of repeating them per cut.
 pieces_agree_cuts :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8, opts: tape.Options, cuts_list: [][]int, paths: [][]tape.Step, name: string, limits: []int = nil, framing := tape.Framing.Lines, containers := false) -> bool {
 	if len(cuts_list) == 0 {
 		return true
 	}
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+	unique_cuts := dedup_cuts(cuts_list)
 	saved_user := context.user_ptr
 	defer context.user_ptr = saved_user
 	base := Piece_Run{src, reads, f, opts, nil}
@@ -156,7 +210,7 @@ pieces_agree_cuts :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, sr
 		}
 	}
 	win_alloc := window_allocator()
-	for cuts in cuts_list {
+	for cuts in unique_cuts {
 		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 		r := base
 		r.cuts = cuts
@@ -171,7 +225,8 @@ pieces_agree_cuts :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, sr
 				return err == nil
 			}, win_alloc)
 			defer delete(window, win_alloc)
-			if !testing.expectf(t, got == whole_err && !p.more, "%s %v cut %v: validate %v, whole %v", name, f.name, cuts, got, whole_err) {
+			if !(got == whole_err && !p.more) {
+				testing.expectf(t, false, "%s %v cut %v: validate %v, whole %v", name, f.name, cuts, got, whole_err)
 				return false
 			}
 		}
@@ -193,7 +248,8 @@ pieces_agree_cuts :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, sr
 				return err == nil
 			}, win_alloc)
 			defer delete(window, win_alloc)
-			if !testing.expectf(t, got.err == berr && same_documents(got.doc, whole), "%s %v cut %v: build %v, whole %v", name, f.name, cuts, got.err, berr) {
+			if !(got.err == berr && same_documents(got.doc, whole)) {
+				testing.expectf(t, false, "%s %v cut %v: build %v, whole %v", name, f.name, cuts, got.err, berr)
 				return false
 			}
 		}
@@ -222,7 +278,8 @@ pieces_agree_cuts :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, sr
 				return err == nil
 			}, win_alloc)
 			defer delete(window, win_alloc)
-			if !testing.expectf(t, got.err == berr && !got.apart && same_documents(got.doc, whole), "%s %v cut %v: build so far %v, whole %v, apart %v", name, f.name, cuts, got.err, berr, got.apart) {
+			if !(got.err == berr && !got.apart && same_documents(got.doc, whole)) {
+				testing.expectf(t, false, "%s %v cut %v: build so far %v, whole %v, apart %v", name, f.name, cuts, got.err, berr, got.apart)
 				return false
 			}
 		}
@@ -248,7 +305,8 @@ pieces_agree_cuts :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, sr
 				text := string(p.text)
 				ok := got.err == want.err && (want.err != nil || got.a == want.a && (want.a.outcome != .Found || text == string(src[want.a.lo:want.a.hi])))
 				tape.destroy(&p)
-				if !testing.expectf(t, ok, "%s %v cut %v: find %v stop %v: %v %v, whole %v %v", name, f.name, cuts, path, stop, got.a, got.err, want.a, want.err) {
+				if !ok {
+					testing.expectf(t, false, "%s %v cut %v: find %v stop %v: %v %v, whole %v %v", name, f.name, cuts, path, stop, got.a, got.err, want.a, want.err)
 					return false
 				}
 			}
@@ -276,13 +334,14 @@ pieces_agree_cuts :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, sr
 				ok := got.err == scan_errs[si] && same_documents(got.doc, scan_wants[si])
 				tape.destroy(&got.doc)
 				tape.destroy(&p)
-				if !testing.expectf(t, ok, "%s %v cut %v: scan stop %v: %v, whole %v", name, f.name, cuts, stop, got.err, scan_errs[si]) {
+				if !ok {
+					testing.expectf(t, false, "%s %v cut %v: scan stop %v: %v, whole %v", name, f.name, cuts, stop, got.err, scan_errs[si])
 					return false
 				}
 			}
 		}
 	}
-	return records_pieces_agree_cuts_at(t, base, cuts_list, framing, paths, &d if derr == nil else nil, name, containers)
+	return records_pieces_agree_cuts_at(t, base, unique_cuts, framing, paths, &d if derr == nil else nil, name, containers)
 }
 
 // Whether the scalars of the root's subtree of `part`, a document so far, are the first scalars of `whole`'s root.

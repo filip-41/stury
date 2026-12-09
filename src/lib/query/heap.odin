@@ -515,6 +515,7 @@ detach_borrowed_walk :: proc(h: ^Heap, root: Value, limit: int) -> (out: Value, 
 }
 
 // Inline stack with dynamic spill for iterative traversals (`equal`, `hash`, `write_json`, `built_deep`, `detach_borrowed`).
+// `buf` is indexed via multi-pointer so escape analysis does not track per-element paths through an embedded struct array.
 @(private)
 Small_Stack :: struct($T: typeid, $N: int) {
 	buf: [N]T,
@@ -529,13 +530,13 @@ small_stack_len :: #force_inline proc "contextless" (s: ^Small_Stack($T, $N)) ->
 
 @(private)
 small_stack_top :: #force_inline proc "contextless" (s: ^Small_Stack($T, $N)) -> ^T #no_bounds_check {
-	return &s.dyn[len(s.dyn) - 1] if len(s.dyn) > 0 else &s.buf[s.sp - 1]
+	return &s.dyn[len(s.dyn) - 1] if len(s.dyn) > 0 else &(([^]T)(rawptr(&s.buf))[s.sp - 1])
 }
 
 @(private)
 small_stack_push :: #force_inline proc(h: ^Heap, s: ^Small_Stack($T, $N), item: T) -> Status #no_bounds_check {
 	if len(s.dyn) == 0 && s.sp < N {
-		s.buf[s.sp] = item
+		([^]T)(rawptr(&s.buf))[s.sp] = item
 		s.sp += 1
 		return .Ok
 	}

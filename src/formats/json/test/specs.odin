@@ -1,6 +1,5 @@
 package json_tests
 
-import "base:runtime"
 import "core:fmt"
 import "core:math"
 import "core:strings"
@@ -21,7 +20,7 @@ fault_of :: proc(err: tape.Error) -> (tape.Fault_Kind, u64) {
 @(test)
 specs_read_every_json_text :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	for f in #load_directory("conformance/JSONTestSuite/test_parsing") {
+	for f in JSON_TEST_SUITE {
 		if f.name[:2] != "y_" {
 			continue
 		}
@@ -40,18 +39,8 @@ specs_read_every_json_text :: proc(t: ^testing.T) {
 @(test)
 json5_suite_verdicts :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	dirs := [][]runtime.Load_Directory_File {
-		#load_directory("conformance/json5-tests/arrays"),
-		#load_directory("conformance/json5-tests/comments"),
-		#load_directory("conformance/json5-tests/misc"),
-		#load_directory("conformance/json5-tests/new-lines"),
-		#load_directory("conformance/json5-tests/numbers"),
-		#load_directory("conformance/json5-tests/objects"),
-		#load_directory("conformance/json5-tests/strings"),
-		#load_directory("conformance/json5-tests/todo"),
-	}
 	count := 0
-	for dir in dirs {
+	for dir in JSON5_SUITE_DIRS {
 		for f in dir {
 			reads := strings.has_suffix(f.name, ".json") || strings.has_suffix(f.name, ".json5")
 			if !reads && !strings.has_suffix(f.name, ".js") && !strings.has_suffix(f.name, ".txt") {
@@ -62,6 +51,16 @@ json5_suite_verdicts :: proc(t: ^testing.T) {
 			tape.destroy(&doc)
 			count += 1
 		}
+	}
+	for f in JSON5_TODO_DIR {
+		reads := strings.has_suffix(f.name, ".json") || strings.has_suffix(f.name, ".json5")
+		if !reads && !strings.has_suffix(f.name, ".js") && !strings.has_suffix(f.name, ".txt") {
+			continue
+		}
+		doc, err := build(t, string(f.data), spec = .Json5)
+		testing.expectf(t, (err == nil) == reads, "%s: %v", f.name, err)
+		tape.destroy(&doc)
+		count += 1
 	}
 	testing.expect(t, count > 100)
 }

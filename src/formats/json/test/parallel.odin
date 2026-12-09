@@ -127,15 +127,17 @@ parts_build_what_one_thread_builds :: proc(t: ^testing.T) {
 			case 4:
 				opts.tolerate = {.Invalid_Utf8, .Non_Finite, .Lone_Surrogate}
 			}
+			want, werr := json.build(text, spec, opts)
+			defer tape.destroy(&want)
+			built := werr == nil
 			for threads in cuts_of(len(text)) {
 				r := testkit.serial_runner(threads)
 				builds += 1
-				ok, built := testkit.threads_agree(t, json.reads(spec), json.as(spec), text, opts, &r, fmt.tprintf("round %d text %d", round, i))
-				valid += int(built)
-				if !ok {
+				if !testkit.threads_agree_against(t, json.reads(spec), json.as(spec), text, opts, &r, want, werr, fmt.tprintf("round %d text %d", round, i)) {
 					log.infof("%s", string(text))
 					return
 				}
+				valid += int(built)
 			}
 		}
 		free_all(context.temp_allocator)
@@ -151,12 +153,20 @@ parts_build_the_suites :: proc(t: ^testing.T) {
 	defer delete(files)
 	tolerant := json.Options{tolerate = {.Invalid_Utf8, .Non_Finite, .Lone_Surrogate}}
 	for f in files {
-		for threads in cuts_of(len(f.data)) {
+		cuts := cuts_of(len(f.data))
+		if len(cuts) == 0 {
+			continue
+		}
+		want_strict, err_strict := json.build(f.data, f.spec)
+		defer tape.destroy(&want_strict)
+		want_tol, err_tol := json.build(f.data, f.spec, tolerant)
+		defer tape.destroy(&want_tol)
+		for threads in cuts {
 			r := testkit.serial_runner(threads)
-			if ok, _ := testkit.threads_agree(t, json.reads(f.spec), json.as(f.spec), f.data, {}, &r, f.name); !ok {
+			if !testkit.threads_agree_against(t, json.reads(f.spec), json.as(f.spec), f.data, {}, &r, want_strict, err_strict, f.name) {
 				return
 			}
-			if ok, _ := testkit.threads_agree(t, json.reads(f.spec), json.as(f.spec), f.data, tolerant, &r, f.name); !ok {
+			if !testkit.threads_agree_against(t, json.reads(f.spec), json.as(f.spec), f.data, tolerant, &r, want_tol, err_tol, f.name) {
 				return
 			}
 		}
@@ -170,9 +180,11 @@ parts_spell_ascii_texts_as_one_thread :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	for spec in json.Spec {
 		text := transmute([]u8)ascii_text(spec)
+		want, werr := json.build(text, spec)
+		defer tape.destroy(&want)
 		for threads in cuts_of(len(text)) {
 			r := testkit.serial_runner(threads)
-			if ok, _ := testkit.threads_agree(t, json.reads(spec), json.as(spec), text, {}, &r, "ascii"); !ok {
+			if !testkit.threads_agree_against(t, json.reads(spec), json.as(spec), text, {}, &r, want, werr, "ascii") {
 				return
 			}
 		}
@@ -205,20 +217,27 @@ parts_build_on_pools :: proc(t: ^testing.T) {
 		append(&texts, seam_text(.Jsonc, shape, 400))
 		append(&names, fmt.tprintf("shape %d", shape))
 	}
-	for workers in ([]int{1, 2, 3, 4, 8}) {
-		pool: host.Pool
-		host.pool_init(&pool, workers)
-		defer host.pool_destroy(&pool)
-		for text, i in texts {
-			spec := json.Spec.Json if i < len(texts) - 3 else .Jsonc
+	worker_counts := [?]int{1, 2, 3, 4, 8}
+	pools: [len(worker_counts)]host.Pool
+	for workers, wi in worker_counts {
+		host.pool_init(&pools[wi], workers)
+	}
+	defer for &pool in pools {
+		host.pool_destroy(&pool)
+	}
+	for text, i in texts {
+		spec := json.Spec.Json if i < len(texts) - 3 else .Jsonc
+		want, werr := json.build(text, spec)
+		defer tape.destroy(&want)
+		for &pool in pools {
 			for _ in 0 ..< 3 {
-				if ok, _ := testkit.threads_agree(t, json.reads(spec), json.as(spec), text, {}, &pool.runner, names[i]); !ok {
+				if !testkit.threads_agree_against(t, json.reads(spec), json.as(spec), text, {}, &pool.runner, want, werr, names[i]) {
 					return
 				}
 			}
 			small := pool.runner
 			small.threads = len(text) / 4096
-			if ok, _ := testkit.threads_agree(t, json.reads(spec), json.as(spec), text, {}, &small, names[i]); !ok {
+			if !testkit.threads_agree_against(t, json.reads(spec), json.as(spec), text, {}, &small, want, werr, names[i]) {
 				return
 			}
 		}
@@ -243,8 +262,10 @@ parts_allocate_on_the_calling_thread :: proc(t: ^testing.T) {
 		doc, err := json.build(src, spec, {runner = &pool.runner}, only)
 		testing.expectf(t, err == nil && len(doc.nodes) > 300, "%v %v %d", spec, err, len(doc.nodes))
 		tape.destroy(&doc)
+		want, werr := json.build(src, spec)
+		defer tape.destroy(&want)
 		for memory in ([]u64{1, 4096, u64(len(src)), u64(len(src)) * 4, u64(len(src)) * 64}) {
-			if !testkit.threads_fit(t, json.reads(spec), json.as(spec), src, {budget = {memory = memory}}, &pool.runner, "memory") {
+			if !testkit.threads_fit_against(t, json.reads(spec), json.as(spec), src, {budget = {memory = memory}}, &pool.runner, want, werr, "memory") {
 				return
 			}
 		}
@@ -310,10 +331,12 @@ parts_join_with_no_second_build :: proc(t: ^testing.T) {
 	strings.write_string(&wide, "0]")
 	append(&texts, Text{transmute([]u8)strings.to_string(wide), .Json5, .Refuse})
 	for text, i in texts {
+		want, werr := json.build(text.src, text.spec, {dups = text.dups})
+		defer tape.destroy(&want)
 		for threads in ([]int{3, 17, 70}) {
 			starts := 0
 			r := testkit.counting_runner(threads, &starts)
-			if ok, _ := testkit.threads_agree(t, json.reads(text.spec), json.as(text.spec), text.src, {dups = text.dups}, &r, fmt.tprintf("text %d", i)); !ok {
+			if !testkit.threads_agree_against(t, json.reads(text.spec), json.as(text.spec), text.src, {dups = text.dups}, &r, want, werr, fmt.tprintf("text %d", i)) {
 				return
 			}
 			if len(text.src) >= tape.PARALLEL_FROM {
@@ -342,9 +365,14 @@ parts_of_a_seam_heavy_text_build_as_one_thread :: proc(t: ^testing.T) {
 		}
 		strings.write_string(&b, `]}}`)
 		src := transmute([]u8)strings.to_string(b)
+		want, werr := json.build(src, spec)
+		defer tape.destroy(&want)
+		if !testing.expect(t, werr == nil) {
+			return
+		}
 		for threads in ([]int{2, 3, 7, 16, 64, 255, 700, 1500}) {
 			r := testkit.serial_runner(threads)
-			if ok, built := testkit.threads_agree(t, json.reads(spec), json.as(spec), src, {}, &r, "seam heavy"); !ok || !testing.expect(t, built) {
+			if !testkit.threads_agree_against(t, json.reads(spec), json.as(spec), src, {}, &r, want, werr, "seam heavy") {
 				return
 			}
 		}

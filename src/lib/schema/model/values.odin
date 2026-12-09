@@ -32,9 +32,10 @@ Frame :: struct { kind: Frame_Kind, ti: ^runtime.Type_Info, a, b: rawptr, extra:
 @(private)
 INLINE_FRAMES :: 8
 
-// The first frames live inline, the rest in `dyn`, which holds all of them once `cap(dyn)` is not zero.
+// The first frames live in `inline` (a stack buffer in `values`), the rest in `dyn` once `cap(dyn)` is non-zero.
+// Kept as a multi-pointer so escape analysis does not track per-element paths through an embedded struct array.
 @(private)
-Frame_Stack :: struct { inline: [INLINE_FRAMES]Frame, n: int, dyn: [dynamic]Frame }
+Frame_Stack :: struct { inline: [^]Frame, n: int, dyn: [dynamic]Frame }
 
 @(private)
 frames_of :: #force_inline proc(s: ^Frame_Stack) -> []Frame { return s.dyn[:] if cap(s.dyn) > 0 else s.inline[:s.n] }
@@ -43,7 +44,7 @@ frames_of :: #force_inline proc(s: ^Frame_Stack) -> []Frame { return s.dyn[:] if
 cs_push :: #force_inline proc(s: ^Frame_Stack, f: Frame) -> runtime.Allocator_Error {
 	if cap(s.dyn) == 0 {
 		if s.n < INLINE_FRAMES { s.inline[s.n] = f; s.n += 1; return nil }
-		reserve(&s.dyn, INLINE_FRAMES * 4) or_return; append(&s.dyn, ..s.inline[:]) or_return
+		reserve(&s.dyn, INLINE_FRAMES * 4) or_return; append(&s.dyn, ..s.inline[:INLINE_FRAMES]) or_return
 	}
 	_, err := append(&s.dyn, f); return err
 }
@@ -59,7 +60,8 @@ cs_pop :: #force_inline proc(s: ^Frame_Stack) -> Frame {
 @(private)
 values :: proc(op: Values_Op, a, b: rawptr, ti: ^runtime.Type_Info, allocator: runtime.Allocator, scratch := context.allocator, rebind_to := runtime.Allocator{}) -> (same: bool, err: runtime.Allocator_Error) {
 	scr := scratch if scratch.procedure != nil else (allocator if allocator.procedure != nil else context.allocator)
-	st: Frame_Stack = ---; st.n, st.dyn = 0, nil; st.dyn.allocator = scr
+	inline_buf: [INLINE_FRAMES]Frame = ---
+	st: Frame_Stack = {inline = raw_data(inline_buf[:])}; st.dyn.allocator = scr
 	defer {
 		for f in frames_of(&st) {
 			if f.kind == .Map_Insert {

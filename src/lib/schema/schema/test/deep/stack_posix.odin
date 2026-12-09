@@ -2,7 +2,7 @@
 // `infer_document`, `write_schema`, `read` and `compare` on deep documents inside a 1 MiB
 // thread stack. The mock text reads by recursion, so each document is built on the test's own thread and only the
 // schema work runs on the small stack.
-package schema_test
+package schema_deep
 
 import "base:runtime"
 import "core:strings"
@@ -36,11 +36,13 @@ Build_Job :: struct {
 build_job :: proc "c" (arg: rawptr) -> rawptr {
 	job := (^Build_Job)(arg)
 	context = job.ctx
-	job.doc = built(job.t, job.text, nil, job.opts)
+	doc, err := mock.build_text(job.text, nil, job.opts)
+	testing.expectf(job.t, err == nil, "build failed: %v", err)
+	job.doc = doc
 	return nil
 }
 
-// Builds `text` via the recursive mock reader on an 8 MiB stack so macOS's 512 KiB pthread worker default does not
+// Builds `text` via the recursive mock reader on a large stack so macOS's 512 KiB pthread worker default does not
 // overflow while preparing deep inputs; the schema operation under test still runs on `STACK` (1 MiB).
 @(private = "file")
 built_deep :: proc(t: ^testing.T, text: string, opts: tape.Options, loc := #caller_location) -> tape.Document {
@@ -156,7 +158,13 @@ deep_schema :: proc(t: ^testing.T, b: ^strings.Builder) -> tape.Document {
 
 @(private = "file")
 run_deep_write :: proc(doc: ^tape.Document) -> bool {
-	converted, werr := convert_to_2020_12(doc)
+	c, cerr := schema.compile_document(doc)
+	if cerr.kind != .None {
+		schema.error_destroy(&cerr)
+		return false
+	}
+	defer schema.destroy(c)
+	converted, werr := schema.write_schema(c.description)
 	if werr.kind != .None {
 		schema.error_destroy(&werr)
 		return false

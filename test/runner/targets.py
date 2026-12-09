@@ -39,6 +39,8 @@ LINT_FLAGS: tuple[str, ...] = (
 
 # `odin check` runs in a pool of jobs, so each gets two threads: one per core, the default, overcommits a small machine.
 CHECK_THREADS = "-thread-count:2"
+# `odin build` / `odin test` also run in parallel; capping threads prevents `J * cpu_count` oversubscription.
+BUILD_THREADS = "-thread-count:4"
 
 CROSS_TARGETS: tuple[str, ...] = (
     "linux_amd64",
@@ -54,8 +56,10 @@ FREESTANDING_TARGETS: tuple[str, ...] = (
     "wasi_wasm32",
 )
 
-# Slots a deep-stack `-o:speed` build takes: a single-module build of a test package peaks at several GiB.
+# Slots a heavy single-module `-o:speed` test-package build takes: each peaks at several GiB of RAM.
 DEEP_SPEED_SLOTS = 4
+# Slots a medium single-module `-o:speed` build (Wasm probes, separate-module speed tiers) takes to avoid LLVM thrash.
+SPEED_SLOTS = 2
 
 # Packages whose x86-64 builds undergo static `tier_check` and multi-tier execution.
 @dataclasses.dataclass(frozen=True)
@@ -100,9 +104,45 @@ DSV_TIER_TESTS: tuple[str, ...] = tuple(f"dsv_tests.{n}" for n in (
     "records_with_an_unclosed_quote_judge_a_cut_sequence_by_their_own_bytes",
 ))
 
+# CBOR tests that exercise x86 SIMD kernels (`kernel.utf8_valid`, `index_byte`, and 16-byte SIMD copy/ASCII paths
+# in `tokens`, `write_plain`, `marshal`, `records_sync`, and parallel reads).
+CBOR_TIER_TESTS: tuple[str, ...] = tuple(f"cbor_tests.{n}" for n in (
+    "ill_formed_text_is_refused_or_flagged",
+    "reads_agree_on_generated_items",
+    "reads_agree_on_the_appendix",
+    "records_at_a_path_agree_with_the_build",
+    "pieces_agree_with_whole_reads",
+    "pieces_agree_on_generated_items",
+    "records_in_pieces_agree_with_whole_records",
+    "builds_on_threads_agree",
+    "builds_on_long_texts_agree",
+    "parallel_cbor_validate_and_typed",
+    "appendix_a_items_write_and_read_back",
+    "cbor_marshal_specs_roundtrip_and_order",
+    "unmarshal_agrees_with_the_build",
+))
+
+# XML tests that exercise `xml::span_v3`, block framing, `kernel.skip_ws`/`index_byte`, and SIMD write/marshal paths.
+XML_TIER_TESTS: tuple[str, ...] = tuple(f"xml_tests.{n}" for n in (
+    "ill_formed_text_is_refused_or_flagged",
+    "well_formed_texts_are_accepted",
+    "ill_formed_texts_are_refused_at_their_byte",
+    "references_and_cdata_mark_the_run_for_decoding",
+    "units_frame_in_blocks_as_byte_by_byte",
+    "reads_agree_on_generated_documents",
+    "xml_walks_keep_the_hook_protocol",
+    "pieces_agree_with_whole_reads",
+    "pieces_agree_on_generated_documents",
+    "parts_build_what_one_thread_builds",
+    "parts_build_the_piece_texts",
+    "xml_texts_write_as_themselves",
+    "suite_documents_write_and_read_back",
+    "a_value_marshals_to_its_element",
+))
+
 TIER_SPECS: dict[str, TierSpec] = {
     "src/lib/base/kernel/test": TierSpec("src/lib/base/kernel/test"),
-    "src/lib/base/regex/test": TierSpec("src/lib/base/regex/test", require="::set_v3", x86_test_names=REGEX_TIER_TESTS),
+    "src/lib/base/regex/test": TierSpec("src/lib/base/regex/test", require="::set_v3", separate_speed=True, x86_test_names=REGEX_TIER_TESTS),
     "src/formats/dsv/test": TierSpec(
         "src/formats/dsv/test",
         require="dsv::pass_default_v3:",
@@ -113,10 +153,10 @@ TIER_SPECS: dict[str, TierSpec] = {
         ),
         x86_test_names=DSV_TIER_TESTS,
     ),
-    "src/formats/cbor/test": TierSpec("src/formats/cbor/test"),
-    "src/formats/xml/test": TierSpec("src/formats/xml/test", require="xml::span_v3:"),
+    "src/formats/cbor/test": TierSpec("src/formats/cbor/test", separate_speed=True, x86_test_names=CBOR_TIER_TESTS),
+    "src/formats/xml/test": TierSpec("src/formats/xml/test", require="xml::span_v3:", separate_speed=True, x86_test_names=XML_TIER_TESTS),
     "src/formats/json/test": TierSpec("src/formats/json/test", require="json::string_span_v3:", run_x86_tests=False),
-    "src/formats/html/test": TierSpec("src/formats/html/test", require="::stop_at_v3", run_x86_tests=False),
+    "src/formats/html/test": TierSpec("src/formats/html/test", require="::stop_at_v3", separate_speed=True, run_x86_tests=False),
     "src/formats/yaml/test": TierSpec("src/formats/yaml/test", require="yaml::classify_block_v3:", run_x86_tests=False),
     "src/engine/test": TierSpec(
         "src/engine/test",

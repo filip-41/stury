@@ -30,22 +30,30 @@ Corpus_File :: struct {
 	spec: json.Spec,
 }
 
+@(private)
+JSON_TEST_SUITE := #load_directory("conformance/JSONTestSuite/test_parsing")
+
+@(private)
+JSON5_SUITE_DIRS := [?][]runtime.Load_Directory_File {
+	#load_directory("conformance/json5-tests/arrays"),
+	#load_directory("conformance/json5-tests/comments"),
+	#load_directory("conformance/json5-tests/misc"),
+	#load_directory("conformance/json5-tests/new-lines"),
+	#load_directory("conformance/json5-tests/numbers"),
+	#load_directory("conformance/json5-tests/objects"),
+	#load_directory("conformance/json5-tests/strings"),
+}
+
+@(private)
+JSON5_TODO_DIR := #load_directory("conformance/json5-tests/todo")
+
 // The JSONTestSuite files as JSON, and the JSON5 suite's as JSON5 and as JSONC.
 corpus_files :: proc() -> [dynamic]Corpus_File {
 	files := make([dynamic]Corpus_File)
-	for f in #load_directory("conformance/JSONTestSuite/test_parsing") {
+	for f in JSON_TEST_SUITE {
 		append(&files, Corpus_File{f.name, f.data, .Json})
 	}
-	json5 := [?][]runtime.Load_Directory_File {
-		#load_directory("conformance/json5-tests/arrays"),
-		#load_directory("conformance/json5-tests/comments"),
-		#load_directory("conformance/json5-tests/misc"),
-		#load_directory("conformance/json5-tests/new-lines"),
-		#load_directory("conformance/json5-tests/numbers"),
-		#load_directory("conformance/json5-tests/objects"),
-		#load_directory("conformance/json5-tests/strings"),
-	}
-	for dir in json5 {
+	for dir in JSON5_SUITE_DIRS {
 		for f in dir {
 			append(&files, Corpus_File{f.name, f.data, .Json5}, Corpus_File{f.name, f.data, .Jsonc})
 		}

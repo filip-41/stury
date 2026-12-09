@@ -110,13 +110,17 @@ readers_agree :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: [
 		append(&runs, Grained{last.paths, last.idxs, nil, nil, true, true})
 	}
 	all, aerr := tape.demand_of(paths)
-	testing.expect(t, aerr == nil)
+	if aerr != nil {
+		testing.expect(t, false)
+	}
 	defer tape.destroy(&all)
 	policies := [3]tape.Duplicates{.Last, .First, .Group}
 	for run in runs {
 		set := run.paths
 		d, derr := tape.demand_of(set, run.grains, run.limits, run.facts)
-		testing.expect(t, derr == nil)
+		if derr != nil {
+			testing.expect(t, false)
+		}
 		defer tape.destroy(&d)
 		for dups, di in policies {
 			for stop in ([]bool{false, true}) {
@@ -125,7 +129,8 @@ readers_agree :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: [
 				scan_opts.dups = dups
 				r, serr := reads.scan(f, src, &d, {stop_early = stop}, scan_opts, context.allocator)
 				defer tape.destroy(&r)
-				if !testing.expectf(t, serr == nil, "%s %v: scan %v", name, f.name, serr) {
+				if serr != nil {
+					testing.expectf(t, false, "%s %v: scan %v", name, f.name, serr)
 					continue
 				}
 				a.scans += 1
@@ -156,7 +161,9 @@ readers_agree :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: [
 					agree_facts(t, &doc, &r, name)
 				}
 				plain := run.grains == nil && run.limits == nil
-				if !stop {
+				// `build.query` does not inspect `demand.grains` or `demand.facts`, so runs that differ only in those
+				// fields repeat the plain run's query over `doc`.
+				if !stop && run.grains == nil && !run.facts {
 					build_query_agrees(t, reads, f, src, scan_opts, &doc, &d, set, run.idxs, &cache, di, run.limits, plain && len(set) == 1, name, a)
 				}
 				scan_query_agrees(t, f, &doc, &r, &d, set, run.idxs, &cache, di, run.limits, dups, stop, name)
@@ -235,6 +242,11 @@ paths_of :: proc(doc: ^tape.Document) -> [][]tape.Step {
 	A :: tape.All{}
 	out := make([dynamic][]tape.Step, context.temp_allocator)
 	add :: proc(out: ^[dynamic][]tape.Step, steps: ..tape.Step) {
+		for prev in out^ {
+			if slice.equal(prev, steps) {
+				return
+			}
+		}
 		path := make([]tape.Step, len(steps), context.temp_allocator)
 		copy(path, steps)
 		append(out, path)
@@ -541,7 +553,12 @@ agree_past :: proc(w: ^Agree_Walk, f, p: tape.Node_Index, depth: int) {
 			testing.expectf(w.t, false, "%s scan %v: length %d, whole %d; %s", w.name, w.paths, pn, fn, render_doc(w.r.doc))
 		}
 	}
-	for dups in ([]tape.Duplicates{.Last, .First}) {
+	kind := w.doc.doc.nodes[f].kind
+	is_obj := kind == .Object
+	// `tape.children` / `tape.next_child` ignore `dups` on non-objects, and `tape.member` / `tape.element` reject
+	// mismatched container kinds before inspecting `dups` or `index`.
+	dups_arr := [2]tape.Duplicates{.Last, .First}
+	for dups in dups_arr[:2 if is_obj else 1] {
 		fc, fcp, _ := tape.children(w.doc, f, context.temp_allocator)
 		pc, pcp, _ := tape.children(w.r, p, context.temp_allocator)
 		if !agree_read(w, "children", tape.NO_NODE, tape.NO_NODE, fcp, pcp) || pcp != .Found {
@@ -554,7 +571,9 @@ agree_past :: proc(w: ^Agree_Walk, f, p: tape.Node_Index, depth: int) {
 			if !agree_read(w, "next child", fv, pv, fnp, pnp) || fnp != .Found {
 				break
 			}
-			testing.expect(w.t, pnp != .Found || same_member(w, fc, fk, pc, pk))
+			if pnp == .Found && !same_member(w, fc, fk, pc, pk) {
+				testing.expect(w.t, false)
+			}
 		}
 	}
 	other := tape.Duplicates.First if w.dups == .Last else .Last
@@ -562,11 +581,13 @@ agree_past :: proc(w: ^Agree_Walk, f, p: tape.Node_Index, depth: int) {
 		fv, fp := tape.member(w.doc, f, name, w.dups)
 		pv, pp := tape.member(w.r, p, name, w.dups)
 		agree_read(w, name, fv, pv, fp, pp)
-		fv, fp = tape.member(w.doc, f, name, other)
-		pv, pp = tape.member(w.r, p, name, other)
-		agree_read(w, name, fv, pv, fp, pp)
+		if is_obj {
+			fv, fp = tape.member(w.doc, f, name, other)
+			pv, pp = tape.member(w.r, p, name, other)
+			agree_read(w, name, fv, pv, fp, pp)
+		}
 	}
-	if w.doc.doc.nodes[f].kind == .Object {
+	if is_obj {
 		keys := w.obj_keys.names[w.obj_keys.starts[f]:w.obj_keys.starts[f + 1]]
 		for name in keys {
 			fv, fp := tape.member(w.doc, f, name, w.dups)
@@ -580,14 +601,14 @@ agree_past :: proc(w: ^Agree_Walk, f, p: tape.Node_Index, depth: int) {
 			agree_read(w, name, fv, pv, fp, pp)
 		}
 	}
-	count := fn if fl == .Found else 0
+	count := fn if fl == .Found && kind == .Array else 0
 	for i in -count - 2 ..= count + 1 {
 		if i >= 64 && i < count - 2 || i <= -64 && i > -count + 2 {
 			continue
 		}
 		fv, fp := tape.element(w.doc, f, i)
 		pv, pp := tape.element(w.r, p, i)
-		if agree_read(w, tape.Index(i), fv, pv, fp, pp) && pp == .Found && i >= 0 && w.doc.doc.nodes[f].kind == .Array {
+		if agree_read(w, tape.Index(i), fv, pv, fp, pp) && pp == .Found && i >= 0 && kind == .Array {
 			agree_past(w, fv, pv, depth + 1)
 		}
 	}

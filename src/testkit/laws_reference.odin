@@ -301,10 +301,14 @@ deep_back_agree :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src:
 			r, serr := reads.scan(f, src, &d, {}, o, context.allocator)
 			tape.destroy(&r)
 			bad, refused := serr.(tape.Bad_Option)
-			testing.expectf(t, refused && bad.option == "path", "%s %v: scan of %v: %v", name, f.name, path, serr)
+			if !(refused && bad.option == "path") {
+				testing.expectf(t, false, "%s %v: scan of %v: %v", name, f.name, path, serr)
+			}
 			q, qerr := build.query({doc, nil}, &d, {dups = dups})
 			defer tape.destroy(&q)
-			testing.expectf(t, qerr == nil && answers_match(doc, &q, 0, ref_for(cache, di, path_idx), limit), "%s %v: query of the build, answers of %v under %v limit %d: %v %s", name, f.name, path, dups, limit, qerr, render_answers(&q))
+			if qerr != nil || !answers_match(doc, &q, 0, ref_for(cache, di, path_idx), limit) {
+				testing.expectf(t, false, "%s %v: query of the build, answers of %v under %v limit %d: %v %s", name, f.name, path, dups, limit, qerr, render_answers(&q))
+			}
 		}
 	}
 }
@@ -316,7 +320,8 @@ build_query_agrees :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, s
 	dups := opts.dups
 	q, err := build.query({doc, nil}, d, {dups = dups})
 	defer tape.destroy(&q)
-	if !testing.expectf(t, err == nil, "%s %v: query of the build %v", name, f.name, err) {
+	if err != nil {
+		testing.expectf(t, false, "%s %v: query of the build %v", name, f.name, err)
 		return
 	}
 	a.queries += 1
@@ -344,7 +349,9 @@ build_query_agrees :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, s
 	} else {
 		ok = fa.outcome == kp
 	}
-	testing.expectf(t, ok, "%s %v: find %v under %v: %v %v, query %v %v", name, f.name, set[0], dups, fa, ferr, kp, k)
+	if !ok {
+		testing.expectf(t, false, "%s %v: find %v under %v: %v %v, query %v %v", name, f.name, set[0], dups, fa, ferr, kp, k)
+	}
 }
 
 // The query law over the scan `r` by `d`, a demand of `set`, against the build `doc`: a query of `d` over `r` answers as
@@ -353,7 +360,8 @@ build_query_agrees :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, s
 scan_query_agrees :: proc(t: ^testing.T, f: ^tape.Format, doc, r: ^tape.Document, d: ^tape.Demand, set: [][]tape.Step, idxs: []int, cache: ^Ref_Cache, di: int, limits: []int, dups: tape.Duplicates, stop: bool, name: string) {
 	q, err := build.query({r, nil}, d, {dups = dups})
 	defer tape.destroy(&q)
-	if !testing.expectf(t, err == nil, "%s %v: query of the scan %v", name, f.name, err) {
+	if err != nil {
+		testing.expectf(t, false, "%s %v: query of the scan %v", name, f.name, err)
 		return
 	}
 	cut := stop || limits != nil || step_limited(set)
@@ -371,7 +379,8 @@ scan_query_agrees :: proc(t: ^testing.T, f: ^tape.Format, doc, r: ^tape.Document
 wide_query_agrees :: proc(t: ^testing.T, f: ^tape.Format, doc, r: ^tape.Document, all: ^tape.Demand, every: [][]tape.Step, cache: ^Ref_Cache, di: int, dups: tape.Duplicates, stop: bool, name: string, a: ^Agreement) {
 	wide, err := build.query({r, nil}, all, {dups = dups})
 	defer tape.destroy(&wide)
-	if !testing.expectf(t, err == nil, "%s %v: query of every path over the scan %v", name, f.name, err) {
+	if err != nil {
+		testing.expectf(t, false, "%s %v: query of every path over the scan %v", name, f.name, err)
 		return
 	}
 	for path, i in every {

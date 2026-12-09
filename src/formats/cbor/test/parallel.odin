@@ -95,17 +95,23 @@ builds_on_threads_agree :: proc(t: ^testing.T) {
 	for text in texts {
 		for spec in cbor.Spec {
 			for opts in THREAD_OPTIONS {
+				want, werr := cbor.build(text, spec, opts)
+				defer cbor.destroy(&want)
 				for threads in THREADS {
 					r := testkit.serial_runner(threads)
-					if ok, _ := testkit.threads_agree(t, cbor.reads(spec), cbor.as(spec), text, opts, &r, "text"); !ok {
+					if !testkit.threads_agree_against(t, cbor.reads(spec), cbor.as(spec), text, opts, &r, want, werr, "text") {
 						return
 					}
 				}
 			}
 			for opts in MEMORY_OPTIONS {
+				free := opts
+				free.budget.memory = 0
+				want, werr := cbor.build(text, spec, free)
+				defer cbor.destroy(&want)
 				for threads in THREADS {
 					r := testkit.serial_runner(threads)
-					if !testkit.threads_fit(t, cbor.reads(spec), cbor.as(spec), text, opts, &r, "memory") {
+					if !testkit.threads_fit_against(t, cbor.reads(spec), cbor.as(spec), text, opts, &r, want, werr, "memory") {
 						return
 					}
 				}
@@ -135,9 +141,11 @@ builds_on_long_texts_agree :: proc(t: ^testing.T) {
 	}
 	for text in texts {
 		for spec in cbor.Spec {
+			want, werr := cbor.build(text, spec)
+			defer cbor.destroy(&want)
 			for threads in ([]int{2, 3, 5}) {
 				r := testkit.serial_runner(threads)
-				if ok, _ := testkit.threads_agree(t, cbor.reads(spec), cbor.as(spec), text, {}, &r, "long text"); !ok {
+				if !testkit.threads_agree_against(t, cbor.reads(spec), cbor.as(spec), text, {}, &r, want, werr, "long text") {
 					return
 				}
 			}
@@ -207,19 +215,27 @@ builds_on_pools_agree :: proc(t: ^testing.T) {
 	}
 	append(&b, 0xff)
 	options := [?]cbor.Options{{}, {dups = .First}}
-	for threads in THREADS {
-		pool: host.Pool
-		host.pool_init(&pool, threads)
-		defer host.pool_destroy(&pool)
-		for spec in cbor.Spec {
-			for opts in options {
-				if ok, _ := testkit.threads_agree(t, cbor.reads(spec), cbor.as(spec), b[:], opts, &pool.runner, "long"); !ok {
+	pools: [len(THREADS)]host.Pool
+	for threads, i in THREADS {
+		host.pool_init(&pools[i], threads)
+	}
+	defer for &pool in pools {
+		host.pool_destroy(&pool)
+	}
+	for spec in cbor.Spec {
+		for opts, oi in options {
+			want, werr := cbor.build(b[:], spec, opts)
+			defer cbor.destroy(&want)
+			for &pool in pools {
+				if !testkit.threads_agree_against(t, cbor.reads(spec), cbor.as(spec), b[:], opts, &pool.runner, want, werr, "long") {
 					return
 				}
-			}
-			for memory in ([]u64{1 << 30, u64(len(b))}) {
-				if !testkit.threads_fit(t, cbor.reads(spec), cbor.as(spec), b[:], {budget = {memory = memory}}, &pool.runner, "long memory") {
-					return
+				if oi == 0 {
+					for memory in ([]u64{1 << 30, u64(len(b))}) {
+						if !testkit.threads_fit_against(t, cbor.reads(spec), cbor.as(spec), b[:], {budget = {memory = memory}}, &pool.runner, want, werr, "long memory") {
+							return
+						}
+					}
 				}
 			}
 		}

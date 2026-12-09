@@ -331,7 +331,7 @@ tolerate_non_finite_only_the_words :: proc(t: ^testing.T) {
 @(test)
 tolerate_changes_no_valid_text :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	for f in #load_directory("conformance/JSONTestSuite/test_parsing") {
+	for f in JSON_TEST_SUITE {
 		if f.name[:2] != "y_" {
 			continue
 		}

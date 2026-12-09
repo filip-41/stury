@@ -7,7 +7,7 @@ import subprocess
 import threading
 from pathlib import Path
 
-from .targets import CACHE_DIR, LINT_FLAGS, REPO_ROOT, find_llvm_tool, find_node
+from .targets import BUILD_THREADS, CACHE_DIR, LINT_FLAGS, REPO_ROOT, find_llvm_tool, find_node
 
 NODE_RUNNER_JS = """
 const fs = require('fs');
@@ -69,6 +69,9 @@ def run_wasm_probe(
             "build",
             str(REPO_ROOT / probe_pkg),
             "-no-entry-point",
+            "-use-separate-modules",
+            "-no-escape-analysis",
+            BUILD_THREADS,
             *LINT_FLAGS,
             f"-o:{opt}",
             "-target:freestanding_wasm32",

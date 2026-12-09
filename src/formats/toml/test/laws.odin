@@ -59,45 +59,65 @@ toml_walk_cancels_through_a_flag :: proc(t: ^testing.T) {
 	testkit.hook_cancel(t, walk_of(.Toml_1_0), strings.to_string(b), 300)
 }
 
-// The readers law and the refusal law over every case of the toml-test lists, and the verdict each list gives a case: a
-// valid case reads and an invalid one is refused.
+// The readers law and the refusal law over a shard of one toml-test list: a valid case reads and an invalid one is
+// refused. Split across specs and parity so `core:testing` runs all four shards concurrently with full coverage.
+@(private = "file")
+check_conformance_shard :: proc(t: ^testing.T, spec: toml.Spec, list: string, shard, want_total: int) {
+	total := 0
+	a: testkit.Agreement
+	defer delete(a.shapes)
+	rest := list
+	for name in strings.split_lines_iterator(&rest) {
+		if !strings.has_suffix(name, ".toml") {
+			continue
+		}
+		idx := total
+		total += 1
+		if idx % 2 != shard {
+			continue
+		}
+		data, found := case_data(name)
+		if !testing.expectf(t, found, "%s is not vendored", name) {
+			continue
+		}
+		// A case is read from a copy, so its bytes past the text are no constant data.
+		src := make([]u8, len(data))
+		defer delete(src)
+		copy(src, data)
+		err := toml.validate(src, spec)
+		if strings.has_prefix(name, "valid/") {
+			testing.expectf(t, err == nil, "%s %v: %v", name, spec, err)
+		} else {
+			testing.expectf(t, err != nil, "%s %v: read", name, spec)
+		}
+		testkit.readers_agree(t, toml.reads(spec), toml.as(spec), src, {}, name, &a)
+	}
+	testing.expect_value(t, total, want_total)
+	testkit.expect_agreement(t, &a, {texts = 90, refused = 240, scans = 200_000, on_path = 20_000, shapes = 30})
+}
+
 @(test)
 reads_agree_on_the_conformance_cases :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	lists := [toml.Spec]string {
-		.Toml_1_0 = LIST_1_0,
-		.Toml_1_1 = LIST_1_1,
-	}
-	counts := [toml.Spec]int{}
-	a: testkit.Agreement
-	defer delete(a.shapes)
-	for list, spec in lists {
-		rest := list
-		for name in strings.split_lines_iterator(&rest) {
-			if !strings.has_suffix(name, ".toml") {
-				continue
-			}
-			data, found := case_data(name)
-			if !testing.expectf(t, found, "%s is not vendored", name) {
-				continue
-			}
-			counts[spec] += 1
-			// A case is read from a copy, so its bytes past the text are no constant data.
-			src := make([]u8, len(data))
-			defer delete(src)
-			copy(src, data)
-			err := toml.validate(src, spec)
-			if strings.has_prefix(name, "valid/") {
-				testing.expectf(t, err == nil, "%s %v: %v", name, spec, err)
-			} else {
-				testing.expectf(t, err != nil, "%s %v: read", name, spec)
-			}
-			testkit.readers_agree(t, toml.reads(spec), toml.as(spec), src, {}, name, &a)
-		}
-	}
-	testing.expect_value(t, counts[.Toml_1_0], 717)
-	testing.expect_value(t, counts[.Toml_1_1], 720)
-	testkit.expect_agreement(t, &a, {texts = 400, refused = 1000, scans = 1_000_000, on_path = 100_000, shapes = 30})
+	check_conformance_shard(t, .Toml_1_0, LIST_1_0, 0, 717)
+}
+
+@(test)
+reads_agree_on_conformance_1_0_odd :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	check_conformance_shard(t, .Toml_1_0, LIST_1_0, 1, 717)
+}
+
+@(test)
+reads_agree_on_conformance_1_1_even :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	check_conformance_shard(t, .Toml_1_1, LIST_1_1, 0, 720)
+}
+
+@(test)
+reads_agree_on_conformance_1_1_odd :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	check_conformance_shard(t, .Toml_1_1, LIST_1_1, 1, 720)
 }
 
 // Appends a random key: bare, quoted or literal, from few enough names that tables often meet one another.

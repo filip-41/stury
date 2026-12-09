@@ -20,19 +20,43 @@ Same :: struct {
 	facts: tape.Facts,
 }
 
+// Stack-linked path frame so `values_agree` formats the path only on failure.
+@(private = "file")
+Value_Path :: struct {
+	prev:  ^Value_Path,
+	key:   string,
+	index: int,
+	keyed: bool,
+}
+
+@(private = "file")
+format_value_path :: proc(p: ^Value_Path, b: ^strings.Builder) {
+	if p == nil {
+		return
+	}
+	format_value_path(p.prev, b)
+	if p.keyed {
+		strings.write_byte(b, '.')
+		strings.write_string(b, p.key)
+	} else {
+		fmt.sbprintf(b, "[%d]", p.index)
+	}
+}
+
 // Whether value `a` of `x` reads as value `b` of `y`: the same kinds, the same texts of strings and keys, the same
 // numbers, the same children in order, and the facts `same.facts` names on each value. Reports the first difference,
 // with its path, under `name`.
 values_agree :: proc(t: ^testing.T, x: ^tape.Document, a: tape.Node_Index, y: ^tape.Document, b: tape.Node_Index, same: Same, name: string, loc := #caller_location) -> bool {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-	path := strings.builder_make(context.temp_allocator)
-	return agree_value(t, x, a, y, b, same, &path, name, loc)
+	return agree_value(t, x, a, y, b, same, nil, name, loc)
 }
 
 @(private = "file")
-agree_value :: proc(t: ^testing.T, x: ^tape.Document, a: tape.Node_Index, y: ^tape.Document, b: tape.Node_Index, same: Same, path: ^strings.Builder, name: string, loc := #caller_location) -> bool {
-	fail :: proc(t: ^testing.T, path: ^strings.Builder, name: string, what: string, loc: runtime.Source_Code_Location) -> bool {
-		testing.expectf(t, false, "%s at %s: %s", name, strings.to_string(path^), what, loc = loc)
+agree_value :: proc(t: ^testing.T, x: ^tape.Document, a: tape.Node_Index, y: ^tape.Document, b: tape.Node_Index, same: Same, path: ^Value_Path, name: string, loc := #caller_location) -> bool {
+	fail :: proc(t: ^testing.T, path: ^Value_Path, name: string, what: string, loc: runtime.Source_Code_Location) -> bool {
+		pb := strings.builder_make(context.temp_allocator)
+		format_value_path(path, &pb)
+		testing.expectf(t, false, "%s at %s: %s", name, strings.to_string(pb), what, loc = loc)
 		return false
 	}
 	p, q := x.nodes[a], y.nodes[b]
@@ -80,7 +104,6 @@ agree_value :: proc(t: ^testing.T, x: ^tape.Document, a: tape.Node_Index, y: ^ta
 	r, s := tape.Reader{x, nil}, tape.Reader{y, nil}
 	c, _, _ := tape.children(r, a, context.temp_allocator)
 	d, _, _ := tape.children(s, b, context.temp_allocator)
-	at := len(path.buf)
 	for k := 0; ; k += 1 {
 		ka, va, pa := tape.next_child(r, &c, .Group)
 		kb, vb, pb := tape.next_child(s, &d, .Group)
@@ -92,16 +115,15 @@ agree_value :: proc(t: ^testing.T, x: ^tape.Document, a: tape.Node_Index, y: ^ta
 		if pa != .Found {
 			return true
 		}
-		resize(&path.buf, at)
+		step := Value_Path{prev = path, index = k, keyed = keyed}
 		if keyed {
-			if token_text(x, named) != token_text(y, other) {
-				return fail(t, path, name, fmt.tprintf("key %q, read back %q", token_text(x, named), token_text(y, other)), loc)
+			ktext := token_text(x, named)
+			if ktext != token_text(y, other) {
+				return fail(t, path, name, fmt.tprintf("key %q, read back %q", ktext, token_text(y, other)), loc)
 			}
-			fmt.sbprintf(path, ".%s", token_text(x, named))
-		} else {
-			fmt.sbprintf(path, "[%d]", k)
+			step.key = ktext
 		}
-		if !agree_value(t, x, va, y, vb, same, path, name, loc) {
+		if !agree_value(t, x, va, y, vb, same, &step, name, loc) {
 			return false
 		}
 	}

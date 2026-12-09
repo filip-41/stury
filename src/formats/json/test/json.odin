@@ -80,7 +80,7 @@ escaped_keys_carry_no_credit_in_documents :: proc(t: ^testing.T) {
 @(test)
 suite_accepts_and_refuses :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	for f in #load_directory("conformance/JSONTestSuite/test_parsing") {
+	for f in JSON_TEST_SUITE {
 		doc, err := build(t, string(f.data))
 		switch f.name[:2] {
 		case "y_":

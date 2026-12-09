@@ -1,5 +1,5 @@
 #+build darwin, linux, freebsd, openbsd, netbsd
-package jq_tests
+package jq_deep
 
 import "core:strings"
 import "core:testing"
@@ -8,8 +8,33 @@ import "stury:lib/query"
 import "stury:testkit"
 
 // Programs nested 100,000 levels deep, each shape the grammar nests by, compiled on a thread of one MiB.
+@(private = "file")
 DEEP :: 100_000
 
+@(private = "file")
+Outputs :: struct {
+	h:    ^query.Heap,
+	vals: [dynamic]query.Value,
+}
+
+@(private = "file")
+collect :: proc(data: rawptr, v: query.Value, h: ^query.Heap) -> bool {
+	o := (^Outputs)(data)
+	append(&o.vals, v)
+	return len(o.vals) < 10_000
+}
+
+@(private = "file")
+show :: proc(h: ^query.Heap, v: query.Value) -> string {
+	out := make([dynamic]u8)
+	if query.write_json(h, &out, v) != .Ok {
+		query.clear_error(h)
+		return "<unwritable>"
+	}
+	return string(out[:])
+}
+
+@(private = "file")
 deep_program :: proc(shape: int) -> string {
 	b := strings.builder_make()
 	switch shape {
@@ -66,6 +91,7 @@ deep_program :: proc(shape: int) -> string {
 	return strings.to_string(b)
 }
 
+@(private = "file")
 DEEP_SHAPES :: 7
 
 @(test)
@@ -90,7 +116,7 @@ programs_nest_100000_levels_in_one_mib :: proc(t: ^testing.T) {
 // Programs over values 100,000 levels deep, and recursion as deep, each with its one output, on a thread of one MiB.
 // The heap's depth budget is lifted past them, so every operation goes all the way down. None makes a path to each
 // level, which would take memory square in the depth.
-@(rodata)
+@(private = "file", rodata)
 DEEP_RUNS := [?][2]string {
 	{"reduce range(100000) as $_ ([]; [.]) | [..] | length", "100001"},
 	{"reduce range(100000) as $_ ([]; [.]) | tojson | length", "200002"},

@@ -61,17 +61,23 @@ builds_on_threads_agree :: proc(t: ^testing.T) {
 	for text in texts {
 		for spec in msgpack.Spec {
 			for opts in THREAD_OPTIONS {
+				want, werr := msgpack.build(text, spec, opts)
+				defer msgpack.destroy(&want)
 				for threads in THREADS {
 					r := testkit.serial_runner(threads)
-					if ok, _ := testkit.threads_agree(t, msgpack.reads(spec), msgpack.as(spec), text, opts, &r, "text"); !ok {
+					if !testkit.threads_agree_against(t, msgpack.reads(spec), msgpack.as(spec), text, opts, &r, want, werr, "text") {
 						return
 					}
 				}
 			}
 			for opts in MEMORY_OPTIONS {
+				free := opts
+				free.budget.memory = 0
+				want, werr := msgpack.build(text, spec, free)
+				defer msgpack.destroy(&want)
 				for threads in THREADS {
 					r := testkit.serial_runner(threads)
-					if !testkit.threads_fit(t, msgpack.reads(spec), msgpack.as(spec), text, opts, &r, "memory") {
+					if !testkit.threads_fit_against(t, msgpack.reads(spec), msgpack.as(spec), text, opts, &r, want, werr, "memory") {
 						return
 					}
 				}
@@ -90,9 +96,11 @@ builds_on_long_texts_and_pools_agree :: proc(t: ^testing.T) {
 		src := long_text(kind, testkit.rounds(800))
 		defer delete(src)
 		for spec in msgpack.Spec {
+			want, werr := msgpack.build(src, spec)
+			defer msgpack.destroy(&want)
 			for threads in ([]int{2, 3, 5}) {
 				r := testkit.serial_runner(threads)
-				if ok, _ := testkit.threads_agree(t, msgpack.reads(spec), msgpack.as(spec), src, {}, &r, "long text"); !ok {
+				if !testkit.threads_agree_against(t, msgpack.reads(spec), msgpack.as(spec), src, {}, &r, want, werr, "long text") {
 					return
 				}
 			}

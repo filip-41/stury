@@ -1,6 +1,5 @@
 package json_tests
 
-import "base:runtime"
 import "core:fmt"
 import "core:log"
 import "core:math/rand"
@@ -113,51 +112,88 @@ FIXTURES_DIR :: #directory + "../../../../bench/fixtures/corpus/"
 @(private = "file")
 FIXTURES := [?]string{"canada.json", "citm_catalog.json", "twitter.json"}
 
-// Over every text of the suites, read whole and in pieces split at every byte, strict and tolerant, and over the
-// fixture texts split at random bytes: the same verdict and fault, document, answers and scans.
+// Over every text of the JSONTestSuite (strict), read whole and in pieces split at every byte: the same verdict and
+// fault, document, answers and scans.
 @(test)
 pieces_agree_with_whole_reads :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	c: Corpus
-	tolerant := tape.Options{tolerate = {.Invalid_Utf8, .Non_Finite, .Lone_Surrogate}}
-	for f in #load_directory("conformance/JSONTestSuite/test_parsing") {
+	for f in JSON_TEST_SUITE {
 		agree_over_splits(t, f.data, .Json, {}, f.name, &c)
+	}
+	testing.expectf(t, c.texts > 250, "%d texts, %d splits", c.texts, c.reads)
+	free_all(context.temp_allocator)
+}
+
+// Over every text of the JSONTestSuite (tolerant), read whole and in pieces split at every byte.
+@(test)
+pieces_agree_json_suite_tolerant :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	c: Corpus
+	tolerant := tape.Options{tolerate = {.Invalid_Utf8, .Non_Finite, .Lone_Surrogate}}
+	for f in JSON_TEST_SUITE {
 		agree_over_splits(t, f.data, .Json, tolerant, f.name, &c)
 	}
-	json5 := [?][]runtime.Load_Directory_File {
-		#load_directory("conformance/json5-tests/arrays"),
-		#load_directory("conformance/json5-tests/comments"),
-		#load_directory("conformance/json5-tests/misc"),
-		#load_directory("conformance/json5-tests/new-lines"),
-		#load_directory("conformance/json5-tests/numbers"),
-		#load_directory("conformance/json5-tests/objects"),
-		#load_directory("conformance/json5-tests/strings"),
-	}
-	for dir in json5 {
+	testing.expectf(t, c.texts > 250, "%d texts, %d splits", c.texts, c.reads)
+	free_all(context.temp_allocator)
+}
+
+// Over every text of the JSON5 suites, read whole and in pieces split at every byte under `.Json5`, `.Jsonc`, and
+// tolerant `.Json5`.
+@(test)
+pieces_agree_json5_suite :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	c: Corpus
+	tolerant := tape.Options{tolerate = {.Invalid_Utf8, .Non_Finite, .Lone_Surrogate}}
+	for dir in JSON5_SUITE_DIRS {
 		for f in dir {
 			agree_over_splits(t, f.data, .Json5, {}, f.name, &c)
 			agree_over_splits(t, f.data, .Jsonc, {}, f.name, &c)
 			agree_over_splits(t, f.data, .Json5, tolerant, f.name, &c)
 		}
 	}
-	testing.expectf(t, c.texts > 500, "%d texts, %d splits", c.texts, c.reads)
-	sampled := c.texts
-	state: rand.Default_Random_State
-	context.random_generator = testkit.seeded(t, &state, 0x91ece5)
-	// The fixture texts, where a checkout has them, are larger than the suites' and are split at random bytes.
-	for name in FIXTURES {
-		src, err := os.read_entire_file(fmt.tprintf("%s%s", FIXTURES_DIR, name), context.allocator)
-		if err != nil {
-			continue
-		}
-		agree_over_splits(t, src, .Json, {}, name, &c)
-		if name == "twitter.json" {
-			agree_over_splits(t, src, .Json5, {}, name, &c)
-		}
-		delete(src)
-	}
-	log.infof("%d suite texts, %d fixture texts, %d splits", sampled, c.texts - sampled, c.reads)
+	testing.expectf(t, c.texts > 100, "%d texts, %d splits", c.texts, c.reads)
 	free_all(context.temp_allocator)
+}
+
+@(private = "file")
+check_fixture_pieces :: proc(t: ^testing.T, name: string, spec: json.Spec, seed: u64) {
+	c: Corpus
+	state: rand.Default_Random_State
+	context.random_generator = testkit.seeded(t, &state, seed)
+	// The fixture texts, where a checkout has them, are larger than the suites' and are split at random bytes.
+	src, err := os.read_entire_file(fmt.tprintf("%s%s", FIXTURES_DIR, name), context.allocator)
+	if err != nil {
+		return
+	}
+	defer delete(src)
+	agree_over_splits(t, src, spec, {}, name, &c)
+	log.infof("%s (%v): %d splits", name, spec, c.reads)
+	free_all(context.temp_allocator)
+}
+
+@(test)
+pieces_agree_fixture_canada :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	check_fixture_pieces(t, FIXTURES[0], .Json, 0x91ece5)
+}
+
+@(test)
+pieces_agree_fixture_citm :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	check_fixture_pieces(t, FIXTURES[1], .Json, 0x91ece6)
+}
+
+@(test)
+pieces_agree_fixture_twitter :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	check_fixture_pieces(t, FIXTURES[2], .Json, 0x91ece7)
+}
+
+@(test)
+pieces_agree_fixture_twitter_json5 :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	check_fixture_pieces(t, FIXTURES[2], .Json5, 0x91ece8)
 }
 
 // Split at every byte, a read whose paths a limit settles judges the text past them as a read of the whole text does,

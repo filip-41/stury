@@ -1,5 +1,6 @@
 package json_tests
 
+import "base:runtime"
 import "core:fmt"
 import "core:strings"
 import "core:testing"
@@ -10,7 +11,10 @@ import "stury:testkit"
 // The document and error of building `src` as `spec`, checked against `validate`'s answer.
 build_spec :: proc(t: ^testing.T, src: string, spec: json.Spec) -> (tape.Document, tape.Error) {
 	doc, err := json.build(transmute([]u8)src, spec)
-	testing.expectf(t, fmt.tprint(json.validate(transmute([]u8)src, spec)) == fmt.tprint(err), "%v: validate and build disagree on %q", spec, src)
+	verr := json.validate(transmute([]u8)src, spec)
+	if verr != err {
+		testing.expectf(t, false, "%v: validate (%v) and build (%v) disagree on %q", spec, verr, err, src)
+	}
 	return doc, err
 }
 
@@ -19,13 +23,17 @@ expect_fault :: proc(t: ^testing.T, spec: json.Spec, src: string, kind: tape.Fau
 	doc, err := build_spec(t, src, spec)
 	defer tape.destroy(&doc)
 	f, faulted := err.(tape.Fault)
-	testing.expectf(t, faulted && f.kind == kind && f.at == u64(at), "%v %q: %v, want %v at %d", spec, src, err, kind, at, loc = loc)
+	if !(faulted && f.kind == kind && f.at == u64(at)) {
+		testing.expectf(t, false, "%v %q: %v, want %v at %d", spec, src, err, kind, at, loc = loc)
+	}
 }
 
 // Expects `src` to build as `spec` and returns the document.
 expect_builds :: proc(t: ^testing.T, spec: json.Spec, src: string, loc := #caller_location) -> tape.Document {
 	doc, err := build_spec(t, src, spec)
-	testing.expectf(t, err == nil, "%v %q: %v", spec, src, err, loc = loc)
+	if err != nil {
+		testing.expectf(t, false, "%v %q: %v", spec, src, err, loc = loc)
+	}
 	return doc
 }
 
@@ -269,7 +277,7 @@ implementation_defined_texts_keep_their_verdict :: proc(t: ^testing.T) {
 		{"i_structure_500_nested_arrays.json", .None, 0},
 		{"i_structure_UTF-8_BOM_empty_object.json", .None, 0},
 	}
-	files := #load_directory("conformance/JSONTestSuite/test_parsing")
+	files := JSON_TEST_SUITE
 	seen := 0
 	for f in files {
 		if f.name[:2] != "i_" {
@@ -466,6 +474,7 @@ a_gap_differing_in_any_byte_is_refused_there :: proc(t: ^testing.T) {
 	}
 	for spec in ([]json.Spec{.Json, .Jsonc}) {
 		for shape in shapes {
+			runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 			length, indent := shape.length, shape.indent
 			pretty := indent >= 0
 			key := strings.repeat("k", length, context.temp_allocator)
@@ -495,18 +504,20 @@ a_gap_differing_in_any_byte_is_refused_there :: proc(t: ^testing.T) {
 						text, at := records(record, ",", broken, 4)
 						doc, err := build_spec(t, text, spec)
 						f, faulted := err.(tape.Fault)
-						testing.expectf(
-							t,
-							faulted && f.kind == .Bad_Char && f.at == u64(at + gap.lo + j),
-							"%v key %d bytes, indent %d, byte %d of a %d byte gap broken: %v, want Bad_Char at %d",
-							spec,
-							length,
-							indent,
-							j,
-							gap.n,
-							err,
-							at + gap.lo + j,
-						)
+						if !(faulted && f.kind == .Bad_Char && f.at == u64(at + gap.lo + j)) {
+							testing.expectf(
+								t,
+								false,
+								"%v key %d bytes, indent %d, byte %d of a %d byte gap broken: %v, want Bad_Char at %d",
+								spec,
+								length,
+								indent,
+								j,
+								gap.n,
+								err,
+								at + gap.lo + j,
+							)
+						}
 						tape.destroy(&doc)
 					}
 				}

@@ -36,6 +36,25 @@ FILE_SCOPE = re.compile(r"::\[[^\]]+\]::")
 BEYOND_V2 = re.compile(
     r"v\w+|(andn|bextr|blsi|blsmsk|blsr|bzhi|lzcnt|movbe|mulx|pdep|pext|rorx|sarx|shlx|shrx)[wlq]?|pclmul\w*"
 )
+_BEYOND_V2_EXACT = frozenset(
+    base + suf
+    for base in (
+        "andn", "bextr", "blsi", "blsmsk", "blsr", "bzhi", "lzcnt", "movbe",
+        "mulx", "pdep", "pext", "rorx", "sarx", "shlx", "shrx",
+    )
+    for suf in ("", "w", "l", "q")
+)
+
+
+def _is_beyond_v2(mnem: str) -> bool:
+    if not mnem:
+        return False
+    c = mnem[0]
+    if c == "v":
+        return len(mnem) > 1 and BEYOND_V2.fullmatch(mnem) is not None
+    if c == "p" and mnem.startswith("pclmul"):
+        return BEYOND_V2.fullmatch(mnem) is not None
+    return mnem in _BEYOND_V2_EXACT
 INSTRUCTION = re.compile(r"^\s+[0-9a-f]+:\s+(\S+)")
 REFERENCE = re.compile(r"<(.+?)(?:\+0x[0-9a-f]+)?>$")
 DATA_RELOC_PREFIXES = (".data", ".rodata", ".tdata", ".init_array", ".fini_array", ".ctors", ".dtors")
@@ -177,9 +196,6 @@ def analyze(
         if target is not None:
             callers.setdefault(target, set()).add(("<data>", cur_rel_sec))
 
-    dis_out = subprocess.run(
-        [objdump, "-dr", "--no-show-raw-insn", *objs], check=True, capture_output=True, text=True, encoding="utf-8", errors="replace"
-    ).stdout
     beyond: dict[Node, set[str]] = {}
     cur_obj = objs[0]
     current: Node | None = None
@@ -193,61 +209,94 @@ def analyze(
             callees.setdefault(src_node, set()).add(dst_node)
             pending_ref = None
 
-    for line in dis_out.splitlines():
+    proc = subprocess.Popen(
+        [objdump, "-dr", "--no-show-raw-insn", *objs],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert proc.stdout is not None
+    for raw_line in proc.stdout:
+        line = raw_line.rstrip("\r\n")
+        if not line:
+            continue
+        c0 = line[0]
+        if c0 == " " or c0 == "\t":
+            if current is None:
+                continue
+            if "R_X86_64_" in line:
+                if m := DIS_RELOC.match(line):
+                    pending_ref = None
+                    reloc_type, value = m.group(1), m.group(2).strip()
+                    raw_target, addend = _strip_addend(value)
+                    target = (
+                        _resolve_section_addr(cur_obj, raw_target, reloc_type, addend, text_ranges, is_code=True)
+                        if raw_target.startswith(".text")
+                        else _resolve_node(cur_obj, raw_target, local_syms)
+                    )
+                    if target is not None and target != current:
+                        callers.setdefault(target, set()).add(current)
+                        callees.setdefault(current, set()).add(target)
+                continue
+            colon = line.find(":")
+            if colon == -1:
+                continue
+            rest = line[colon + 1 :].lstrip()
+            if not rest:
+                continue
+            flush_pending()
+            sp = rest.find("\t")
+            sp2 = rest.find(" ")
+            if sp == -1 or (sp2 != -1 and sp2 < sp):
+                sp = sp2
+            mnem = rest if sp == -1 else rest[:sp]
+            if _is_beyond_v2(mnem):
+                beyond.setdefault(current, set()).add(mnem)
+            if line.endswith(">"):
+                if ref := REFERENCE.search(line):
+                    target = _resolve_node(cur_obj, ref.group(1), local_syms)
+                    if target != current:
+                        pending_ref = (current, target)
+            continue
+        if line.endswith(">:"):
+            if m := SYMBOL.match(line):
+                sym_name = m.group(1)
+                sym_node = _resolve_node(cur_obj, sym_name, local_syms)
+                if sym_name.startswith(".L") and sym_node not in defined_funcs:
+                    continue
+                flush_pending()
+                current = sym_node
+                defined_funcs.add(current)
+                defined_in.setdefault(current, cur_obj)
+            continue
+        if c0 == "D" and SECTION_HEADER.match(line):
+            flush_pending()
+            current = None
+            continue
         if m := FILE_HEADER.match(line):
             flush_pending()
             cur_obj = m.group(1)
             current = None
             continue
-        if SECTION_HEADER.match(line):
-            flush_pending()
-            current = None
-            continue
-        if m := SYMBOL.match(line):
-            sym_name = m.group(1)
-            sym_node = _resolve_node(cur_obj, sym_name, local_syms)
-            if sym_name.startswith(".L") and sym_node not in defined_funcs:
-                continue
-            flush_pending()
-            current = sym_node
-            defined_funcs.add(current)
-            defined_in.setdefault(current, cur_obj)
-            continue
-        if current is None:
-            continue
-        if m := DIS_RELOC.match(line):
-            pending_ref = None
-            reloc_type, value = m.group(1), m.group(2).strip()
-            raw_target, addend = _strip_addend(value)
-            target = (
-                _resolve_section_addr(cur_obj, raw_target, reloc_type, addend, text_ranges, is_code=True)
-                if raw_target.startswith(".text")
-                else _resolve_node(cur_obj, raw_target, local_syms)
-            )
-            if target is not None and target != current:
-                callers.setdefault(target, set()).add(current)
-                callees.setdefault(current, set()).add(target)
-            continue
-        if not (m := INSTRUCTION.match(line)):
-            continue
-        flush_pending()
-        if BEYOND_V2.fullmatch(m.group(1)):
-            beyond.setdefault(current, set()).add(m.group(1))
-        if ref := REFERENCE.search(line):
-            target = _resolve_node(cur_obj, ref.group(1), local_syms)
-            if target != current:
-                pending_ref = (current, target)
     flush_pending()
+    stderr_text = proc.stderr.read() if proc.stderr is not None else ""
+    rc_proc = proc.wait()
+    if rc_proc != 0:
+        raise subprocess.CalledProcessError(rc_proc, proc.args, stderr=stderr_text)
 
     roots = {n for n in defined_funcs if any(r.search(n[1]) for r in TIER_ROOTS)}
     tier = set(roots)
-    grew = True
-    while grew:
-        grew = False
-        for n in defined_funcs - tier:
-            if callers.get(n) and callers[n] <= tier:
-                tier.add(n)
-                grew = True
+    work = list(roots)
+    while work:
+        src = work.pop()
+        for dst in callees.get(src, ()):
+            if dst in defined_funcs and dst not in tier:
+                cs = callers.get(dst)
+                if cs and cs <= tier:
+                    tier.add(dst)
+                    work.append(dst)
 
     errors: list[str] = []
     label = objs[0] if len(objs) == 1 else os.path.dirname(objs[0]) or "."

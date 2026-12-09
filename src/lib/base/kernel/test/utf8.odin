@@ -21,36 +21,51 @@ kernel_utf8 :: proc(src: []u8, skip_ascii: bool) -> bool {
 	return k.utf8_ok(s)
 }
 
-// Checks `kernel_utf8`, with and without skipping ASCII blocks, and `utf8_valid` against the standard library.
-check_utf8 :: proc(t: ^testing.T, src: []u8, loc := #caller_location) {
-	want := utf8.valid_string(string(src))
+// Checks `kernel_utf8`, with and without skipping ASCII blocks, and `utf8_valid` against a known `want`.
+check_utf8_want :: proc(t: ^testing.T, src: []u8, want: bool, loc := #caller_location) {
 	for skip in ([2]bool{false, true}) {
 		got := kernel_utf8(src, skip)
-		testing.expectf(t, got == want, "% x, skip ascii %v: %v, want %v", src, skip, got, want, loc = loc)
+		if got != want {
+			testing.expectf(t, false, "% x, skip ascii %v: %v, want %v", src, skip, got, want, loc = loc)
+		}
 	}
 	got := k.utf8_valid(src)
-	testing.expectf(t, got == want, "% x, utf8_valid: %v, want %v", src, got, want, loc = loc)
+	if got != want {
+		testing.expectf(t, false, "% x, utf8_valid: %v, want %v", src, got, want, loc = loc)
+	}
+}
+
+// Checks `kernel_utf8`, with and without skipping ASCII blocks, and `utf8_valid` against the standard library.
+check_utf8 :: proc(t: ^testing.T, src: []u8, loc := #caller_location) {
+	check_utf8_want(t, src, utf8.valid_string(string(src)), loc)
 }
 
 // Each pair of bytes followed by two bytes that continue, end or break a sequence, placed where a 16-byte vector
-// ends and where the 128-byte text ends.
-@(test)
-utf8_every_pair :: proc(t: ^testing.T) {
-	testkit.deadline(t)
+// ends and where the 128-byte text ends. Sharded across first-byte quarters so `core:testing` runs them in parallel.
+@(private = "file")
+check_utf8_pairs_range :: proc(t: ^testing.T, a_lo, a_hi: int) {
 	buf: [128]u8
 	for &b in buf {
 		b = 'a'
 	}
-	for at in ([]int{14, 15, 30, 31, 46, 47, 62, 63, 126}) {
-		for a in 0 ..< 256 {
-			for b in 0 ..< 256 {
-				for c in ([]u8{'a', 0x80, 0xbf, 0xc2}) {
-					for d in ([]u8{'a', 0x80, 0xbf, 0xc2}) {
-						seq := [4]u8{u8(a), u8(b), c, d}
-						n := min(4, len(buf) - at)
-						copy(buf[at:], seq[:n])
-						check_utf8(t, buf[:])
-						for &x in buf[at:][:n] {
+	// All bytes outside `buf[at:][:n]` are ASCII `'a'`, so validity depends only on `seq[:n]` and is invariant across
+	// every four-byte placement `at <= 124`. At `at == 126` only `a` and `b` fit (`n == 2`).
+	four_ats := [?]int{14, 15, 30, 31, 46, 47, 62, 63}
+	for a in a_lo ..< a_hi {
+		for b in 0 ..< 256 {
+			pair := [2]u8{u8(a), u8(b)}
+			want2 := utf8.valid_string(string(pair[:]))
+			copy(buf[126:], pair[:])
+			check_utf8_want(t, buf[:], want2)
+			buf[126], buf[127] = 'a', 'a'
+			for c in ([?]u8{'a', 0x80, 0xbf, 0xc2}) {
+				for d in ([?]u8{'a', 0x80, 0xbf, 0xc2}) {
+					seq := [4]u8{u8(a), u8(b), c, d}
+					want4 := utf8.valid_string(string(seq[:]))
+					for at in four_ats {
+						copy(buf[at:], seq[:])
+						check_utf8_want(t, buf[:], want4)
+						for &x in buf[at:][:4] {
 							x = 'a'
 						}
 					}
@@ -58,6 +73,30 @@ utf8_every_pair :: proc(t: ^testing.T) {
 			}
 		}
 	}
+}
+
+@(test)
+utf8_every_pair :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	check_utf8_pairs_range(t, 0, 64)
+}
+
+@(test)
+utf8_every_pair_q1 :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	check_utf8_pairs_range(t, 64, 128)
+}
+
+@(test)
+utf8_every_pair_q2 :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	check_utf8_pairs_range(t, 128, 192)
+}
+
+@(test)
+utf8_every_pair_q3 :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	check_utf8_pairs_range(t, 192, 256)
 }
 
 // Inputs of 1 to 192 bytes ending in a lead byte with fewer continuation bytes than its size needs, so an open

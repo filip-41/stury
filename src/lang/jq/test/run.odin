@@ -342,9 +342,8 @@ run_case :: proc(c: Case, report: bool) -> Case_Result {
 	return result
 }
 
-@(test)
-corpus_programs_give_jqs_outputs :: proc(t: ^testing.T) {
-	testkit.deadline(t)
+@(private = "file")
+run_corpus_shard :: proc(t: ^testing.T, shard, shards: int) {
 	arena: virtual.Arena
 	testing.expect(t, suite_arena(&arena) == nil)
 	defer virtual.arena_destroy(&arena)
@@ -352,9 +351,14 @@ corpus_programs_give_jqs_outputs :: proc(t: ^testing.T) {
 	counts: [Case_Result]int
 	ledger := read_divergences()
 	testing.expect(t, len(ledger) > 0, DIVERGENCES)
-	unexpected, stale := 0, 0
+	unexpected, stale, idx := 0, 0, 0
 	for name in SUITES {
 		for c in read_suite(name) {
+			i := idx
+			idx += 1
+			if i % shards != shard {
+				continue
+			}
 			when DEBUG_CASES {
 				fmt.eprintln(c.file, c.line, c.prog)
 			}
@@ -375,7 +379,31 @@ corpus_programs_give_jqs_outputs :: proc(t: ^testing.T) {
 			}
 		}
 	}
-	fmt.printfln("corpus: %d pass, %d fail (%d in the ledger), %d pending builtins, %d skipped", counts[.Pass], counts[.Fail], counts[.Fail] - unexpected, counts[.Pending], counts[.Skip])
+	fmt.printfln("corpus[%d/%d]: %d pass, %d fail (%d in the ledger), %d pending builtins, %d skipped", shard, shards, counts[.Pass], counts[.Fail], counts[.Fail] - unexpected, counts[.Pending], counts[.Skip])
 	testing.expect_value(t, unexpected, 0)
 	testing.expect_value(t, stale, 0)
+}
+
+@(test)
+corpus_programs_give_jqs_outputs :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	run_corpus_shard(t, 0, 4)
+}
+
+@(test)
+corpus_programs_give_jqs_outputs_1 :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	run_corpus_shard(t, 1, 4)
+}
+
+@(test)
+corpus_programs_give_jqs_outputs_2 :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	run_corpus_shard(t, 2, 4)
+}
+
+@(test)
+corpus_programs_give_jqs_outputs_3 :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	run_corpus_shard(t, 3, 4)
 }

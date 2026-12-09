@@ -1,5 +1,5 @@
 #+build darwin, linux, freebsd, openbsd, netbsd
-package jsonpath_tests
+package jsonpath_deep
 
 import "core:strings"
 import "core:testing"

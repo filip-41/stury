@@ -277,17 +277,41 @@ mutate :: proc(src: []u8, alphabet := "", allocator := context.temp_allocator) -
 	return out[:]
 }
 
+// Whether the build of `src` on `runner` gives the precomputed one-thread document `want` and error `werr`.
+threads_agree_against :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8, opts: tape.Options, runner: ^tape.Runner, want: tape.Document, werr: tape.Error, name: string, loc := #caller_location) -> bool {
+	wide := opts
+	wide.runner = runner
+	got, gerr := reads.build(f, src, wide, context.allocator)
+	defer tape.destroy(&got)
+	if same_refusal(gerr, werr) && same_build(got, want) {
+		return true
+	}
+	return testing.expectf(t, false, "%s %v %v on %d threads: %v, one thread %v (%d and %d nodes)", name, f.name, opts, runner.threads, gerr, werr, len(got.nodes), len(want.nodes), loc = loc)
+}
+
 // Whether the build of `src` on `runner` gives the document and error of the build on one thread, and whether that
 // build gave a document.
 threads_agree :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8, opts: tape.Options, runner: ^tape.Runner, name: string, loc := #caller_location) -> (ok, built: bool) {
 	want, werr := reads.build(f, src, opts, context.allocator)
 	defer tape.destroy(&want)
+	ok = threads_agree_against(t, reads, f, src, opts, runner, want, werr, name, loc)
+	return ok, werr == nil
+}
+
+// Whether the build of `src` on `runner` under a memory budget in `opts` gives the precomputed unbudgeted one-thread
+// document `want` and error `werr`, or the refusal of the budget.
+threads_fit_against :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8, opts: tape.Options, runner: ^tape.Runner, want: tape.Document, werr: tape.Error, name: string, loc := #caller_location) -> bool {
 	wide := opts
 	wide.runner = runner
 	got, gerr := reads.build(f, src, wide, context.allocator)
 	defer tape.destroy(&got)
-	ok = testing.expectf(t, same_refusal(gerr, werr) && same_build(got, want), "%s %v %v on %d threads: %v, one thread %v (%d and %d nodes)", name, f.name, opts, runner.threads, gerr, werr, len(got.nodes), len(want.nodes), loc = loc)
-	return ok, werr == nil
+	if refused, is_exceeded := gerr.(tape.Exceeded); is_exceeded && refused.kind == .Memory {
+		return true
+	}
+	if same_refusal(gerr, werr) && same_build(got, want) {
+		return true
+	}
+	return testing.expectf(t, false, "%s %v %v on %d threads: %v, one thread %v (%d and %d nodes)", name, f.name, opts, runner.threads, gerr, werr, len(got.nodes), len(want.nodes), loc = loc)
 }
 
 // Whether the build of `src` on `runner` under a memory budget in `opts` gives the document and error of the build on one
@@ -298,14 +322,7 @@ threads_fit :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u
 	free.budget.memory = 0
 	want, werr := reads.build(f, src, free, context.allocator)
 	defer tape.destroy(&want)
-	wide := opts
-	wide.runner = runner
-	got, gerr := reads.build(f, src, wide, context.allocator)
-	defer tape.destroy(&got)
-	if refused, is_exceeded := gerr.(tape.Exceeded); is_exceeded && refused.kind == .Memory {
-		return true
-	}
-	return testing.expectf(t, same_refusal(gerr, werr) && same_build(got, want), "%s %v %v on %d threads: %v, one thread %v (%d and %d nodes)", name, f.name, opts, runner.threads, gerr, werr, len(got.nodes), len(want.nodes), loc = loc)
+	return threads_fit_against(t, reads, f, src, opts, runner, want, werr, name, loc)
 }
 
 // Sweeps memory budgets on `src` across `runners`: bisects the least budget that builds `src`, then checks `threads_fit`
@@ -321,22 +338,32 @@ threads_fit_budget_sweep :: proc(
 		tape.destroy(&doc)
 		return err == nil
 	}
-	hi := u64(max(len(src), 1))
-	for hi < 8 * u64(max(len(src), 1)) && !builds(reads, f, src, base_opts, hi) {
-		hi *= 2
-	}
+	free := base_opts
+	free.budget.memory = 0
+	want, werr := reads.build(f, src, free, context.allocator)
+	defer tape.destroy(&want)
 	least := u64(0)
-	if builds(reads, f, src, base_opts, hi) {
-		lo := u64(0)
-		for hi - lo > 1 {
-			mid := lo + (hi - lo) / 2
-			if builds(reads, f, src, base_opts, mid) {
-				hi = mid
-			} else {
-				lo = mid
-			}
+	// A text refused with no memory budget cannot build under any finite budget either.
+	if werr == nil {
+		hi := u64(max(len(src), 1))
+		limit := 8 * hi
+		built := builds(reads, f, src, base_opts, hi)
+		for !built && hi < limit {
+			hi *= 2
+			built = builds(reads, f, src, base_opts, hi)
 		}
-		least = hi
+		if built {
+			lo := u64(0)
+			for hi - lo > 1 {
+				mid := lo + (hi - lo) / 2
+				if builds(reads, f, src, base_opts, mid) {
+					hi = mid
+				} else {
+					lo = mid
+				}
+			}
+			least = hi
+		}
 	}
 	testing.expectf(t, least != 0 || allow_unbuilt, "%s: no budget up to eight times the text builds it", name, loc = loc)
 	for memory := u64(1); memory < 8 * u64(max(len(src), 1)); memory += 1 + memory / 5 {
@@ -346,7 +373,7 @@ threads_fit_budget_sweep :: proc(
 		o := base_opts
 		o.budget.memory = memory
 		for runner in runners {
-			if !threads_fit(t, reads, f, src, o, runner, name, loc) {
+			if !threads_fit_against(t, reads, f, src, o, runner, want, werr, name, loc) {
 				return false
 			}
 		}
@@ -358,7 +385,7 @@ threads_fit_budget_sweep :: proc(
 		o := base_opts
 		o.budget.memory = memory
 		for runner in runners {
-			if !threads_fit(t, reads, f, src, o, runner, name, loc) {
+			if !threads_fit_against(t, reads, f, src, o, runner, want, werr, name, loc) {
 				return false
 			}
 		}

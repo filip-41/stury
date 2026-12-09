@@ -255,9 +255,14 @@ records_pieces_agree_cuts :: proc(t: ^testing.T, base: Piece_Run, cuts_list: [][
 		return true
 	}
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+	unique_cuts := dedup_cuts(cuts_list)
 	reads := make([dynamic]Records_Read, context.temp_allocator)
 	append(&reads, Records_Read{})
+	empty_find_idx := -1
 	for path in paths {
+		if empty_find_idx < 0 && len(path) == 0 {
+			empty_find_idx = len(reads)
+		}
 		append(&reads, Records_Read{how = .Find, path = path}, Records_Read{how = .Find, path = path, read = {stop_early = true}})
 	}
 	if demand != nil {
@@ -265,13 +270,24 @@ records_pieces_agree_cuts :: proc(t: ^testing.T, base: Piece_Run, cuts_list: [][
 	}
 	got: Records_Got
 	defer records_got_free(&got)
-	for how in reads {
+	val_kept: Records_Got
+	defer records_got_free(&val_kept)
+	for how, hi in reads {
 		whole := records_read(base, framing, how, false, at)
 		defer records_got_free(&whole)
 		if how.how == .Validate && base.opts.dups != .All {
-			validate_keeps_faults(t, base, framing, &whole, at, name) or_return
+			if empty_find_idx >= 0 {
+				// Defer the fault-keeping check until the empty-path `Find` run computes `every` once.
+				val_kept.err = whole.err
+				resize(&val_kept.records, len(whole.records))
+				copy(val_kept.records[:], whole.records[:])
+			} else {
+				validate_keeps_faults(t, base, framing, &whole, at, name) or_return
+			}
+		} else if hi == empty_find_idx && base.opts.dups != .All {
+			validate_keeps_faults_against(t, base, framing, &val_kept, &whole, at, name) or_return
 		}
-		for cuts in cuts_list {
+		for cuts in unique_cuts {
 			records_got_reset(&got)
 			run := base
 			run.cuts = cuts
@@ -282,7 +298,8 @@ records_pieces_agree_cuts :: proc(t: ^testing.T, base: Piece_Run, cuts_list: [][
 				ok = a.lo == b.lo && a.hi == b.hi && a.err == b.err && a.key == b.key
 				ok = ok && (how.how != .Scan || same_documents(got.docs[k], whole.docs[k]))
 			}
-			if !testing.expectf(t, ok, "%s %v cut %v: records %v at %v %v %v: %v records, %v, whole %v records, %v", name, run.f.name, run.cuts, framing, at, how.how, how.path, len(got.records), got.err, len(whole.records), whole.err) {
+			if !ok {
+				testing.expectf(t, false, "%s %v cut %v: records %v at %v %v %v: %v records, %v, whole %v records, %v", name, run.f.name, run.cuts, framing, at, how.how, how.path, len(got.records), got.err, len(whole.records), whole.err)
 				return false
 			}
 		}
@@ -296,6 +313,11 @@ records_pieces_agree_cuts :: proc(t: ^testing.T, base: Piece_Run, cuts_list: [][
 validate_keeps_faults :: proc(t: ^testing.T, run: Piece_Run, framing: tape.Framing, kept: ^Records_Got, at: []tape.Step, name: string) -> bool {
 	every := records_read(run, framing, {how = .Find}, false, at)
 	defer records_got_free(&every)
+	return validate_keeps_faults_against(t, run, framing, kept, &every, at, name)
+}
+
+@(private = "file")
+validate_keeps_faults_against :: proc(t: ^testing.T, run: Piece_Run, framing: tape.Framing, kept, every: ^Records_Got, at: []tape.Step, name: string) -> bool {
 	bad := make([dynamic]tape.Record, context.temp_allocator)
 	for rec in every.records {
 		if rec.err != nil {
@@ -307,7 +329,11 @@ validate_keeps_faults :: proc(t: ^testing.T, run: Piece_Run, framing: tape.Frami
 		a, b := bad[k], kept.records[k]
 		ok = a.lo == b.lo && a.hi == b.hi && a.err == b.err && a.key == b.key
 	}
-	return testing.expectf(t, ok, "%s %v: validate under %v at %v keeps %v records ending %v, a find's faulting records are %v ending %v", name, run.f.name, framing, at, len(kept.records), kept.err, len(bad), every.err)
+	if !ok {
+		testing.expectf(t, false, "%s %v: validate under %v at %v keeps %v records ending %v, a find's faulting records are %v ending %v", name, run.f.name, framing, at, len(kept.records), kept.err, len(bad), every.err)
+		return false
+	}
+	return true
 }
 
 // What precedes a record in its own text, in a text whose records take their shape from bytes before them.

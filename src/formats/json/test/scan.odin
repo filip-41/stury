@@ -683,7 +683,7 @@ limited_reads_judge_the_text_past_the_limit :: proc(t: ^testing.T) {
 			}
 		}
 	}
-	for f in #load_directory("conformance/JSONTestSuite/test_parsing") {
+	for f in JSON_TEST_SUITE {
 		want := json.validate(f.data)
 		for _, i in limited_paths {
 			d := limited_demand(i)

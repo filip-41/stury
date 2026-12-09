@@ -81,6 +81,11 @@ def run_jobs(
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         while (pending and not failed) or running:
             while pending and not failed:
+                # Head-of-line reservation: when the longest waiting job needs multiple slots and does not fit yet,
+                # drain running jobs instead of backfilling smaller ones ahead of it.
+                head_need = min(max(1, pending[0].slots), max_workers)
+                if head_need > 1 and used_slots + head_need > max_workers:
+                    break
                 pick_idx = None
                 for i, j in enumerate(pending):
                     need = min(max(1, j.slots), max_workers)

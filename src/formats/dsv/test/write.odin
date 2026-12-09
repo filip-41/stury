@@ -252,6 +252,7 @@ samples_and_fixtures_write_and_read_back :: proc(t: ^testing.T) {
 		}
 	}
 	for text, i in texts {
+		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 		for from in ([?]dsv.Spec{.Csv, .Tsv}) {
 			doc, err := dsv.build(transmute([]u8)text, from, allocator = context.temp_allocator)
 			if err != nil {
@@ -263,7 +264,8 @@ samples_and_fixtures_write_and_read_back :: proc(t: ^testing.T) {
 					continue
 				}
 				back, berr := dsv.build(out, to, allocator = context.temp_allocator)
-				if !testing.expectf(t, berr == nil, "%s from %v to %v: %v", names[i], from, to, berr) {
+				if berr != nil {
+					testing.expectf(t, false, "%s from %v to %v: %v", names[i], from, to, berr)
 					continue
 				}
 				testkit.values_agree(t, &doc, tape.ROOT, &back, tape.ROOT, {}, names[i])

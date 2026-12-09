@@ -78,15 +78,14 @@ random_html_document :: proc() -> []u8 {
 	return b.buf[:]
 }
 
-@(test)
-reads_agree_on_generated_documents :: proc(t: ^testing.T) {
-	testkit.deadline(t)
+@(private = "file")
+check_generated_documents :: proc(t: ^testing.T, seed: u64, n: int) {
 	a: testkit.Agreement
 	defer delete(a.shapes)
 	state: rand.Default_Random_State
-	context.random_generator = testkit.seeded(t, &state, 0x0b1)
+	context.random_generator = testkit.seeded(t, &state, seed)
 	infer := html.Options{format = html.Xml_Options{infer = true}}
-	for round in 0 ..< testkit.rounds(40) {
+	for round in 0 ..< testkit.rounds(n) {
 		src := random_html_document()
 		defer delete(src)
 		testkit.readers_agree(t, html.reads(.Fragment), html.as(.Fragment), src, {}, "frag", &a)
@@ -101,7 +100,19 @@ reads_agree_on_generated_documents :: proc(t: ^testing.T) {
 		testkit.readers_agree(t, html.reads(.Html), html.as(.Html), transmute([]u8)enc_bad, {}, "encoding", &a)
 		free_all(context.temp_allocator)
 	}
-	testkit.expect_agreement(t, &a, {texts = 60, refused = 60, scans = 20_000, on_path = 20_000, shapes = 30})
+	testkit.expect_agreement(t, &a, {texts = 30, refused = 30, scans = 10_000, on_path = 10_000, shapes = 30})
+}
+
+@(test)
+reads_agree_on_generated_documents :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	check_generated_documents(t, 0x0b1, 20)
+}
+
+@(test)
+reads_agree_on_generated_documents_more :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	check_generated_documents(t, 0x0b12, 20)
 }
 
 @(test)
