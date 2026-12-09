@@ -11,7 +11,7 @@ import "stury:lib/core/tape"
 // and never panics across FFI boundaries.
 
 @(private = "file")
-VERSION_DEFINE :: #config(STURY_VERSION, "0.4.1")
+VERSION_DEFINE :: #config(STURY_VERSION, "0.4.2")
 STURY_VERSION :: VERSION_DEFINE[1:len(VERSION_DEFINE) - 1] when len(VERSION_DEFINE) >= 2 && ((VERSION_DEFINE[0] == '"' && VERSION_DEFINE[len(VERSION_DEFINE) - 1] == '"') || (VERSION_DEFINE[0] == '\'' && VERSION_DEFINE[len(VERSION_DEFINE) - 1] == '\'')) else VERSION_DEFINE
 STURY_ABI_VERSION :: u32(1)
 

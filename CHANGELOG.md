@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.4.2 (2026-12-09)
+
+### Structural Lossless Edits
+
+- YAML sequence reorders (`reverse`, `sort_by`) and deletions (`del(.items[0])`) preserve, move, or remove attached comments cleanly.
+- Key renames (`with_entries`) emit rename edits that preserve XML/HTML sibling ordering and YAML/JSONC/TOML leading and inline comments.
+- Deleting or renaming anchored YAML nodes with live aliases returns an explicit reflow error by default, and unshares aliases or transfers `&anchor` under `--reflow`.
+- `--patch` (RFC 6902) and `--merge-patch` (RFC 7396) process multi-document YAML streams record-by-record.
+- TOML table insertions trim trailing blank-line separators so added keys neither glue onto the next `[header]` nor leave extra blank lines.
+
+### Query Engines & Schema
+
+- SQL: added `PERCENT_RANK()` and `CUME_DIST()` window functions, `INTERSECT [ALL|DISTINCT]` and `EXCEPT [ALL|DISTINCT]` set operations (with standard precedence, multiset semantics, and `NULL == NULL`), and clearer function-name and arity error messages.
+- JSON Schema: fixed a false negative when `uniqueItems` was combined with scalar `enum` or `const` inside factored array validation.
+- jq: fixed 4-digit zero-padding for sub-1000 and negative years in `%Y`, `%F`, `%G`, `todate`, and `todateiso8601` to match `jq 1.8.2`.
+
+### CLI & Diagnostics
+
+- `stury serve` rejects duplicate JSON request fields (`INVALID_REQUEST`).
+- Decoupled `--no-ignore` from `[files].exclude` so configured project excludes remain active unless overridden.
+- `--redact` scrubs overlapping diagnostic snippets (failing closed on parse errors) so redacted values do not leak into sibling errors.
+- `--report problem` eliminates duplicate empty truncated records under `--max-errors`; JSON report summaries include `omitted_errors` and `"truncated": true`.
+
+### Internals, Performance & Docs
+
+- Simplified and fixed bugs across `stury:lib/core/tape`, `stury:lib/base/regex`, `stury:lib/base/zstd`, `stury:lib/base/bzip2`, `stury:lib/base/xz`, and `stury:lib/base/encoding` (64 B zero-padding `Children`, faster x86-64 `element`, tabular CSV reads, wide-object indexing, random offset-to-place lookups, and slicing-by-4 XZ CRC tables).
+- Reorganized source packages under `src/`, fixed Windows manifest and build-tag test filtering, updated CLI/install/schema/benchmark documentation, and added `SECURITY.md` and `CONTRIBUTING.md`.
+
 ## 0.4.1 (2026-12-08)
 
 ### Query Engines (SQL, XPath, CSS)

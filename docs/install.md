@@ -35,22 +35,22 @@ Prebuilt archives and checksums for macOS, Linux, and Windows are on [GitHub Rel
 ### Debian and Ubuntu (`.deb`)
 
 ```sh
-curl -fsSLO https://github.com/filip-41/stury/releases/download/v0.4.1/stury_0.4.1_amd64.deb
-sudo apt install ./stury_0.4.1_amd64.deb
+curl -fsSLO https://github.com/filip-41/stury/releases/download/v0.4.2/stury_0.4.2_amd64.deb
+sudo apt install ./stury_0.4.2_amd64.deb
 ```
 
 ### Fedora, RHEL, and openSUSE (`.rpm`)
 
 ```sh
-curl -fsSLO https://github.com/filip-41/stury/releases/download/v0.4.1/stury-0.4.1-1.x86_64.rpm
-sudo dnf install ./stury-0.4.1-1.x86_64.rpm
+curl -fsSLO https://github.com/filip-41/stury/releases/download/v0.4.2/stury-0.4.2-1.x86_64.rpm
+sudo dnf install ./stury-0.4.2-1.x86_64.rpm
 ```
 
 ### Alpine Linux (`.apk`)
 
 ```sh
-curl -fsSLO https://github.com/filip-41/stury/releases/download/v0.4.1/stury-0.4.1-r0.x86_64.apk
-sudo apk add --allow-untrusted ./stury-0.4.1-r0.x86_64.apk
+curl -fsSLO https://github.com/filip-41/stury/releases/download/v0.4.2/stury-0.4.2-r0.x86_64.apk
+sudo apk add --allow-untrusted ./stury-0.4.2-r0.x86_64.apk
 ```
 
 ### Static Linux `musl` tarballs
@@ -58,7 +58,7 @@ sudo apk add --allow-untrusted ./stury-0.4.1-r0.x86_64.apk
 For minimal containers, Alpine, or older Linux distributions with glibc < 2.35:
 
 ```sh
-ver=0.4.1
+ver=0.4.2
 arch=amd64 # or arm64
 curl -fsSLO "https://github.com/filip-41/stury/releases/download/v${ver}/stury-${ver}-linux-${arch}-musl.tar.gz"
 curl -fsSLO "https://github.com/filip-41/stury/releases/download/v${ver}/stury-${ver}-linux-${arch}-musl.tar.gz.sha256"
@@ -100,12 +100,12 @@ The release pipeline generates manifests for **AUR** (`PKGBUILD`), **Scoop** (`s
 
 ### GitHub Action
 
-Pin the action to a release tag such as `v0.4.1` (there is no floating `v0` tag). Validate files with inline PR annotations:
+Pin the action to a release tag such as `v0.4.2` (there is no floating `v0` tag). Validate files with inline PR annotations:
 
 ```yaml
 steps:
   - uses: actions/checkout@v4
-  - uses: filip-41/stury@v0.4.1
+  - uses: filip-41/stury@v0.4.2
     with:
       command: check
       args: "--schema schemas/deploy.schema.json deploy/"
@@ -116,7 +116,7 @@ Upload SARIF results to GitHub Code Scanning:
 ```yaml
 steps:
   - uses: actions/checkout@v4
-  - uses: filip-41/stury@v0.4.1
+  - uses: filip-41/stury@v0.4.2
     id: stury
     with:
       command: check
@@ -133,7 +133,7 @@ steps:
 ```yaml
 repos:
   - repo: https://github.com/filip-41/stury
-    rev: v0.4.1
+    rev: v0.4.2
     hooks:
       - id: stury-check
       - id: stury-fmt-check
@@ -159,7 +159,7 @@ stury completions fish > ~/.config/fish/completions/stury.fish
 All GitHub Release archives and Linux packages include `.sha256` checksums and GitHub Artifact Attestations:
 
 ```sh
-gh attestation verify stury-0.4.1-linux-amd64-musl.tar.gz --repo filip-41/stury
+gh attestation verify stury-0.4.2-linux-amd64-musl.tar.gz --repo filip-41/stury
 ```
 
 ### Building from source

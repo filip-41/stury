@@ -134,7 +134,7 @@ stury fmt --to table config.toml
 stury --from csv 'select(.score | tonumber >= 90)' --to markdown scores.csv
 
 # Edit a JSONC or YAML file in place while keeping comments and untouched layout
-stury edit -i '.version = "0.4.1"' config.jsonc
+stury edit -i '.version = "0.4.2"' config.jsonc
 
 # Join a CSV table against a JSON lookup file (--infer types CSV cells so
 # numeric user_id columns match integer JSON ids; CSV columns are strings by default)
@@ -371,10 +371,10 @@ Validates every named file (or stdin) without running a filter. Prints nothing o
 
 `--report json|sarif|github|gitlab|junit` is supported across `check`, `check --filter` (`schema check`), `diff --compat` (`schema diff --compat`, `diff --shape --compat`), `fmt --check`, and `edit --check`. Passing `--report` on unsupported combinations (such as `fmt` or `edit` without `--check`, `diff` without `--compat`, `--diff` with structured CI reports, or `basic`/`problem` on `fmt`/`edit`/`diff`) exits `2`.
 
-**GitHub Action (`action.yml`):** Pin to a release tag (e.g. `v0.4.1`):
+**GitHub Action (`action.yml`):** Pin to a release tag (e.g. `v0.4.2`):
 
 ```yaml
-- uses: filip-41/stury@v0.4.1
+- uses: filip-41/stury@v0.4.2
   with:
     command: check                 # omit to only install stury on PATH
     args: --schema schemas/config.json config/
@@ -389,12 +389,12 @@ Validates every named file (or stdin) without running a filter. Prints nothing o
 ```yaml
 repos:
   - repo: https://github.com/filip-41/stury
-    rev: v0.4.1
+    rev: v0.4.2
     hooks:
       - id: stury-check
       - id: stury-fmt-check
       - id: stury-edit-check
-        args: ['.version = "0.4.1"']
+        args: ['.version = "0.4.2"']
 ```
 
 ### `fmt`

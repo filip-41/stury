@@ -102,7 +102,7 @@ FUZZ_SECONDS ?= 5
 fuzz-smoke:
 	@python3 tools/run_fuzz.py --seconds $(FUZZ_SECONDS)
 
-STURY_VERSION ?= 0.4.1
+STURY_VERSION ?= 0.4.2
 OPT ?= -o:speed
 TARGET_FLAGS ?=
 
