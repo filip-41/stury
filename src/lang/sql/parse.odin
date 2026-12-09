@@ -94,6 +94,34 @@ p_fail :: proc(p: ^Parser, kind: Error_Kind, msg: string, tok: Token) {
 }
 
 @(private)
+p_fail_parts :: proc(p: ^Parser, kind: Error_Kind, tok: Token, fallback: string, parts: ..string) {
+	if p.err.kind != .None {
+		return
+	}
+	total := 0
+	for s in parts {
+		total += len(s)
+	}
+	buf, aerr := make([]u8, total, p.backing)
+	if aerr != nil {
+		p.err = {kind = kind, offset = int(tok.lo), message = fallback}
+		return
+	}
+	n := 0
+	for s in parts {
+		copy(buf[n:], s)
+		n += len(s)
+	}
+	p.err = {
+		kind          = kind,
+		offset        = int(tok.lo),
+		message       = string(buf),
+		message_owned = len(buf) > 0,
+		allocator     = p.backing,
+	}
+}
+
+@(private)
 p_advance :: proc(p: ^Parser) -> Token {
 	prev := p.cur
 	if p.has_peek {
@@ -536,19 +564,85 @@ wrap_stmt_as_subquery :: proc(p: ^Parser, inner: ^Select_Stmt) -> ^Select_Stmt {
 }
 
 @(private = "file")
+attach_set_branches :: proc(p: ^Parser, first: ^Select_Stmt, first_paren: bool, branches: []Set_Branch) -> ^Select_Stmt {
+	// Isolate a parenthesized lead branch that has its own local CTEs or its own compound ORDER BY/LIMIT/OFFSET
+	// so its CTEs cannot leak into sibling branches and its ORDER BY/LIMIT applies before the outer set op.
+	lead := first
+	if (first_paren && len(lead.ctes) > 0) ||
+	   (len(lead.set_branches) > 0 && (len(lead.set_order_by) > 0 || lead.has_set_limit || lead.has_set_offset)) {
+		wrap := wrap_stmt_as_subquery(p, lead)
+		if wrap == nil {
+			return nil
+		}
+		lead = wrap
+	} else if len(lead.set_branches) > 0 {
+		merged := make([dynamic]Set_Branch, 0, len(lead.set_branches) + len(branches), p.alloc)
+		for b in lead.set_branches {
+			if _, aerr := append(&merged, b); aerr != nil {
+				p_fail(p, .Memory, "out of memory", p.cur)
+				return nil
+			}
+		}
+		for b in branches {
+			if _, aerr := append(&merged, b); aerr != nil {
+				p_fail(p, .Memory, "out of memory", p.cur)
+				return nil
+			}
+		}
+		lead.set_branches = merged[:]
+		return lead
+	}
+	lead.set_branches = branches
+	return lead
+}
+
+@(private = "file")
+parse_intersect_query :: proc(p: ^Parser) -> (stmt: ^Select_Stmt, parenthesized: bool) {
+	first, first_paren := parse_set_branch(p)
+	if p.err.kind != .None || first == nil {
+		return nil, first_paren
+	}
+	if !p_is_kw(p, "INTERSECT") {
+		return first, first_paren
+	}
+	branches := make([dynamic]Set_Branch, 0, 2, p.alloc)
+	for p_eat_kw(p, "INTERSECT") {
+		op := Set_Op_Kind.Intersect
+		if p_eat_kw(p, "ALL") {
+			op = .Intersect_All
+		} else {
+			_ = p_eat_kw(p, "DISTINCT")
+		}
+		rhs, _ := parse_set_branch(p)
+		if p.err.kind != .None || rhs == nil {
+			return nil, false
+		}
+		if _, aerr := append(&branches, Set_Branch{op = op, stmt = rhs}); aerr != nil {
+			p_fail(p, .Memory, "out of memory", p.cur)
+			return nil, false
+		}
+	}
+	return attach_set_branches(p, first, first_paren, branches[:]), false
+}
+
+@(private = "file")
 parse_set_query :: proc(p: ^Parser) -> ^Select_Stmt {
 	if !p_enter(p) {
 		return nil
 	}
 	defer p_leave(p)
 
-	first, first_paren := parse_set_branch(p)
+	first, first_paren := parse_intersect_query(p)
 	if p.err.kind != .None || first == nil {
 		return nil
 	}
-	if !p_is_kw(p, "UNION") {
+	if !p_is_kw(p, "UNION") && !p_is_kw(p, "EXCEPT") {
 		if !first_paren {
-			if !parse_order_by_and_limit(p, &first.order_by, &first.limit, &first.limit_param, &first.has_limit, &first.offset, &first.offset_param, &first.has_offset) {
+			if len(first.set_branches) > 0 {
+				if !parse_order_by_and_limit(p, &first.set_order_by, &first.set_limit, &first.set_limit_param, &first.has_set_limit, &first.set_offset, &first.set_offset_param, &first.has_set_offset) {
+					return nil
+				}
+			} else if !parse_order_by_and_limit(p, &first.order_by, &first.limit, &first.limit_param, &first.has_limit, &first.offset, &first.offset_param, &first.has_offset) {
 				return nil
 			}
 		} else if p_is_kw(p, "ORDER") || p_is_kw(p, "LIMIT") || p_is_kw(p, "OFFSET") {
@@ -574,14 +668,22 @@ parse_set_query :: proc(p: ^Parser) -> ^Select_Stmt {
 	}
 
 	branches := make([dynamic]Set_Branch, 0, 2, p.alloc)
-	for p_eat_kw(p, "UNION") {
-		op := Set_Op_Kind.Union
-		if p_eat_kw(p, "ALL") {
-			op = .Union_All
+	for {
+		op: Set_Op_Kind
+		if p_eat_kw(p, "UNION") {
+			op = .Union_All if p_eat_kw(p, "ALL") else .Union
+			if op == .Union {
+				_ = p_eat_kw(p, "DISTINCT")
+			}
+		} else if p_eat_kw(p, "EXCEPT") {
+			op = .Except_All if p_eat_kw(p, "ALL") else .Except
+			if op == .Except {
+				_ = p_eat_kw(p, "DISTINCT")
+			}
 		} else {
-			_ = p_eat_kw(p, "DISTINCT")
+			break
 		}
-		rhs, _ := parse_set_branch(p)
+		rhs, _ := parse_intersect_query(p)
 		if p.err.kind != .None || rhs == nil {
 			return nil
 		}
@@ -590,31 +692,10 @@ parse_set_query :: proc(p: ^Parser) -> ^Select_Stmt {
 			return nil
 		}
 	}
-	// Isolate a parenthesized lead branch that has its own local CTEs or its own compound ORDER BY/LIMIT/OFFSET
-	// so its CTEs cannot leak into sibling branches and its ORDER BY/LIMIT applies before the outer UNION.
-	if (first_paren && len(first.ctes) > 0) || (len(first.set_branches) > 0 && (len(first.set_order_by) > 0 || first.has_set_limit || first.has_set_offset)) {
-		wrap := wrap_stmt_as_subquery(p, first)
-		if wrap == nil {
-			return nil
-		}
-		first = wrap
-	} else if len(first.set_branches) > 0 {
-		merged := make([dynamic]Set_Branch, 0, len(first.set_branches) + len(branches), p.alloc)
-		for b in first.set_branches {
-			if _, aerr := append(&merged, b); aerr != nil {
-				p_fail(p, .Memory, "out of memory", p.cur)
-				return nil
-			}
-		}
-		for b in branches {
-			if _, aerr := append(&merged, b); aerr != nil {
-				p_fail(p, .Memory, "out of memory", p.cur)
-				return nil
-			}
-		}
-		branches = merged
+	first = attach_set_branches(p, first, first_paren, branches[:])
+	if first == nil {
+		return nil
 	}
-	first.set_branches = branches[:]
 	if !parse_order_by_and_limit(p, &first.set_order_by, &first.set_limit, &first.set_limit_param, &first.has_set_limit, &first.set_offset, &first.set_offset_param, &first.has_set_offset) {
 		return nil
 	}
@@ -769,10 +850,12 @@ default_col_name :: proc(item: Select_Item, idx: int, alloc: runtime.Allocator) 
 			case .Array_Agg:   return "array_agg", nil
 			case .String_Agg:  return "string_agg", nil
 			case .Median:      return "median", nil
-			case .Row_Number:  return "row_number", nil
-			case .Rank:        return "rank", nil
-			case .Dense_Rank:  return "dense_rank", nil
-			case .Ntile:       return "ntile", nil
+			case .Row_Number:   return "row_number", nil
+			case .Rank:         return "rank", nil
+			case .Dense_Rank:   return "dense_rank", nil
+			case .Percent_Rank: return "percent_rank", nil
+			case .Cume_Dist:    return "cume_dist", nil
+			case .Ntile:        return "ntile", nil
 			case .Lag:         return "lag", nil
 			case .Lead:        return "lead", nil
 			case .First_Value: return "first_value", nil

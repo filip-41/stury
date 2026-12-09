@@ -206,6 +206,9 @@ emit_problem_object :: proc(
 	is_filter: bool,
 	alloc: runtime.Allocator,
 ) -> bool {
+	if len(findings) == 0 && truncated {
+		return true
+	}
 	tt: engine.Write_Token_Tape
 	if engine.token_tape_start(&tt, false, 0, alloc) != nil { return false }
 	defer engine.token_tape_drop(&tt)

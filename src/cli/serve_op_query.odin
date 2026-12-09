@@ -12,7 +12,7 @@ import "stury:stury"
 @(private)
 handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) {
 	r := tape.Reader{doc = doc}
-	ch, _, cerr := tape.children(r, tape.ROOT, alloc, .All)
+	ch, _, cerr := tape.children(r, tape.ROOT, alloc, .Group)
 	if cerr != nil {
 		serve_write_error(w, id_raw, "INVALID_REQUEST", "failed to inspect request", alloc = alloc)
 		return
@@ -35,7 +35,7 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	}
 
 	for {
-		ck, cv, p := tape.next_child(r, &ch, .All)
+		ck, cv, p := tape.next_child(r, &ch, .Group)
 		if p != .Found { break }
 		k, kok := decode_node_str(doc, ck, alloc)
 		if !kok { serve_write_error(w, id_raw, "INVALID_REQUEST", "invalid request key", alloc = alloc); return }
@@ -220,14 +220,14 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 			serve_write_error(w, id_raw, "INVALID_REQUEST", `"vars" is only supported for lang "jq"`, alloc = alloc)
 			return
 		}
-		vch, _, vcerr := tape.children(r, vars_node, alloc, .All)
+		vch, _, vcerr := tape.children(r, vars_node, alloc, .Group)
 		if vcerr != nil {
 			serve_write_error(w, id_raw, "INVALID_REQUEST", `failed to read "vars"`, alloc = alloc)
 			return
 		}
 		defer tape.destroy_children(&vch)
 		for {
-			vck, vcv, vp := tape.next_child(r, &vch, .All)
+			vck, vcv, vp := tape.next_child(r, &vch, .Group)
 			if vp != .Found { break }
 			vn, vnok := decode_node_str(doc, vck, alloc)
 			if !vnok || !is_jq_ident(vn) {

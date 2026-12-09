@@ -3,9 +3,9 @@ package sql
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
-// Compound set-operation execution (`UNION` and `UNION ALL`), supporting streaming execution
-// with early `LIMIT` short-circuiting when no compound `ORDER BY` is present, and sorted
-// materialization when compound `ORDER BY` is specified.
+// Compound set-operation execution (`UNION`, `INTERSECT`, `EXCEPT`, with `ALL`/`DISTINCT`):
+// pure `UNION [ALL]` queries stream with early `LIMIT` short-circuiting when unordered,
+// while queries containing `INTERSECT`/`EXCEPT` materialize left-to-right with SQL set equality.
 
 @(private = "file")
 Union_Ctx :: struct {
@@ -291,6 +291,337 @@ union_row_emit :: proc(data: rawptr, val: query.Value) -> bool {
 }
 
 @(private = "file")
+Set_Collect_Ctx :: struct {
+	uc:  ^Union_Ctx,
+	dst: ^[dynamic]query.Value,
+}
+
+@(private = "file")
+set_collect_emit :: proc(data: rawptr, val: query.Value) -> bool {
+	sc := (^Set_Collect_Ctx)(data)
+	uc := sc.uc
+	h := uc.h
+	defer query.release(h, val)
+	uc.steps_used += 1
+	if uc.run.opts.budget.steps > 0 && uc.steps_used > uc.run.opts.budget.steps {
+		uc.err_msg = "step budget or cancellation limit exceeded"
+		uc.end_err = .Exceeded
+		return false
+	}
+
+	row, rend := union_remap_row(uc, val)
+	if rend != .Done {
+		uc.end_err = rend
+		return false
+	}
+	if _, aerr := append(sc.dst, row); aerr != nil {
+		query.release(h, row)
+		uc.err_msg = "memory budget exceeded"
+		uc.end_err = .Exceeded
+		return false
+	}
+	return true
+}
+
+@(private = "file")
+apply_set_op :: proc(
+	uc: ^Union_Ctx,
+	op: Set_Op_Kind,
+	acc: ^[dynamic]query.Value,
+	rhs: ^[dynamic]query.Value,
+) -> Run_End {
+	run := uc.run
+	h := uc.h
+	alloc := query.heap_allocator(h)
+
+	if op == .Union_All {
+		if len(rhs^) == 0 {
+			return .Done
+		}
+		if reserve(acc, len(acc^) + len(rhs^)) != nil {
+			run.err_msg = "memory budget exceeded"
+			return .Exceeded
+		}
+		for i in 0 ..< len(rhs^) {
+			if !tick_step(&run.ec) {
+				run.err_msg = run.ec.err_msg
+				return run.ec.end
+			}
+			append(acc, rhs[i])
+			rhs[i] = query.ABSENT
+		}
+		clear(rhs)
+		return .Done
+	}
+
+	next: [dynamic]query.Value
+	next.allocator = alloc
+	ok := false
+	defer if !ok {
+		for r in next { query.release(h, r) }
+		delete(next)
+	}
+
+	switch op {
+	case .None, .Union_All:
+		return .Done
+
+	case .Union:
+		seen: Value_Set
+		value_set_init(&seen, h)
+		defer value_set_destroy(&seen)
+		for i in 0 ..< len(acc^) {
+			if !tick_step(&run.ec) {
+				run.err_msg = run.ec.err_msg
+				return run.ec.end
+			}
+			r := acc[i]
+			added, st := value_set_insert(&seen, r, detach = false)
+			if st != .Ok {
+				return map_heap_end(h)
+			}
+			if added {
+				if _, aerr := append(&next, r); aerr != nil {
+					run.err_msg = "memory budget exceeded"
+					return .Exceeded
+				}
+				acc[i] = query.ABSENT
+			}
+		}
+		for i in 0 ..< len(rhs^) {
+			if !tick_step(&run.ec) {
+				run.err_msg = run.ec.err_msg
+				return run.ec.end
+			}
+			r := rhs[i]
+			added, st := value_set_insert(&seen, r, detach = false)
+			if st != .Ok {
+				return map_heap_end(h)
+			}
+			if added {
+				if _, aerr := append(&next, r); aerr != nil {
+					run.err_msg = "memory budget exceeded"
+					return .Exceeded
+				}
+				rhs[i] = query.ABSENT
+			}
+		}
+
+	case .Except:
+		rhs_set: Value_Set
+		value_set_init(&rhs_set, h)
+		defer value_set_destroy(&rhs_set)
+		for r in rhs^ {
+			if !tick_step(&run.ec) {
+				run.err_msg = run.ec.err_msg
+				return run.ec.end
+			}
+			if _, st := value_set_insert(&rhs_set, r, detach = false); st != .Ok {
+				return map_heap_end(h)
+			}
+		}
+		for i in 0 ..< len(acc^) {
+			if !tick_step(&run.ec) {
+				run.err_msg = run.ec.err_msg
+				return run.ec.end
+			}
+			r := acc[i]
+			// Inserting `r` into `rhs_set` both rejects rows present in `rhs` and deduplicates `acc`.
+			added, st := value_set_insert(&rhs_set, r, detach = false)
+			if st != .Ok {
+				return map_heap_end(h)
+			}
+			if added {
+				if _, aerr := append(&next, r); aerr != nil {
+					run.err_msg = "memory budget exceeded"
+					return .Exceeded
+				}
+				acc[i] = query.ABSENT
+			}
+		}
+
+	case .Intersect, .Intersect_All, .Except_All:
+		rhs_set: Value_Set
+		value_set_init(&rhs_set, h)
+		defer value_set_destroy(&rhs_set)
+		rhs_counts: [dynamic]int
+		rhs_counts.allocator = alloc
+		defer delete(rhs_counts)
+
+		for r in rhs^ {
+			if !tick_step(&run.ec) {
+				run.err_msg = run.ec.err_msg
+				return run.ec.end
+			}
+			idx, added, st := value_set_insert_idx(&rhs_set, r, detach = false)
+			if st != .Ok {
+				return map_heap_end(h)
+			}
+			if added {
+				if _, aerr := append(&rhs_counts, 1); aerr != nil {
+					run.err_msg = "memory budget exceeded"
+					return .Exceeded
+				}
+			} else {
+				rhs_counts[idx] += 1
+			}
+		}
+
+		for i in 0 ..< len(acc^) {
+			if !tick_step(&run.ec) {
+				run.err_msg = run.ec.err_msg
+				return run.ec.end
+			}
+			r := acc[i]
+			idx, found, st := value_set_find(&rhs_set, r)
+			if st != .Ok {
+				return map_heap_end(h)
+			}
+			keep := false
+			switch op {
+			case .Intersect:
+				if found && rhs_counts[idx] > 0 {
+					rhs_counts[idx] = 0
+					keep = true
+				}
+			case .Intersect_All:
+				if found && rhs_counts[idx] > 0 {
+					rhs_counts[idx] -= 1
+					keep = true
+				}
+			case .Except_All:
+				if found && rhs_counts[idx] > 0 {
+					rhs_counts[idx] -= 1
+				} else {
+					keep = true
+				}
+			case .None, .Union, .Union_All, .Except:
+			}
+			if keep {
+				if _, aerr := append(&next, r); aerr != nil {
+					run.err_msg = "memory budget exceeded"
+					return .Exceeded
+				}
+				acc[i] = query.ABSENT
+			}
+		}
+	}
+
+	// Release remaining unmoved rows from `acc` and `rhs`, then swap `next` into `acc`.
+	for r in acc^ { query.release(h, r) }
+	delete(acc^)
+	for r in rhs^ { query.release(h, r) }
+	clear(rhs)
+	acc^ = next
+	ok = true
+	return .Done
+}
+
+@(private = "file")
+exec_set_materialized :: proc(
+	uc: ^Union_Ctx,
+	s: ^Select_Stmt,
+	lead_single: ^Select_Stmt,
+	local_ctes: []Cte_Table,
+	outer_rows: []query.Value,
+) -> Run_End {
+	run := uc.run
+	h := uc.h
+	alloc := query.heap_allocator(h)
+
+	acc: [dynamic]query.Value
+	rhs: [dynamic]query.Value
+	acc.allocator = alloc
+	rhs.allocator = alloc
+	defer {
+		for r in acc { query.release(h, r) }
+		delete(acc)
+		for r in rhs { query.release(h, r) }
+		delete(rhs)
+	}
+
+	// Collect branch 0 (lead).
+	uc.need_rename = false
+	sc0 := Set_Collect_Ctx{uc = uc, dst = &acc}
+	bend0 := exec_materialized_stmt(run, lead_single, local_ctes, outer_rows, set_collect_emit, &sc0)
+	if uc.err_msg != "" {
+		run.err_msg = uc.err_msg
+	}
+	if uc.end_err != .Done {
+		return uc.end_err
+	}
+	if bend0 != .Done {
+		return bend0
+	}
+
+	// Fold each subsequent branch left-to-right.
+	for br in s.set_branches {
+		for r in rhs { query.release(h, r) }
+		clear(&rhs)
+		uc.need_rename = !uc.has_lead_cols || !branch_matches_lead_cols(br.stmt, uc.lead_cols[:])
+		sc_r := Set_Collect_Ctx{uc = uc, dst = &rhs}
+		bend := exec_materialized_stmt(run, br.stmt, local_ctes, outer_rows, set_collect_emit, &sc_r)
+		if uc.err_msg != "" {
+			run.err_msg = uc.err_msg
+		}
+		if uc.end_err != .Done {
+			return uc.end_err
+		}
+		if bend != .Done {
+			return bend
+		}
+		if aend := apply_set_op(uc, br.op, &acc, &rhs); aend != .Done {
+			return aend
+		}
+	}
+
+	if uc.ordered {
+		if reserve(&uc.out_rows, len(acc)) != nil {
+			run.err_msg = "memory budget exceeded"
+			return .Exceeded
+		}
+		for i in 0 ..< len(acc) {
+			if !tick_step(&run.ec) {
+				run.err_msg = run.ec.err_msg
+				return run.ec.end
+			}
+			row := acc[i]
+			keys, kend := union_eval_order_keys(uc, row)
+			if kend != .Done {
+				if uc.err_msg != "" { run.err_msg = uc.err_msg }
+				return kend
+			}
+			append(&uc.out_rows, Output_Row{val = row, keys = keys, orig_idx = len(uc.out_rows)})
+			acc[i] = query.ABSENT
+		}
+		return .Done
+	}
+
+	for i in 0 ..< len(acc) {
+		if uc.has_offset && uc.skipped < uc.offset {
+			uc.skipped += 1
+			continue
+		}
+		if uc.has_limit && uc.emitted >= uc.limit {
+			break
+		}
+		row := acc[i]
+		acc[i] = query.ABSENT
+		uc.emitted += 1
+		if !uc.emit(uc.data, row) {
+			return .Stopped
+		}
+		if uc.has_limit && uc.emitted >= uc.limit {
+			break
+		}
+		if uc.is_root && run.opts.max_outputs > 0 && u64(uc.emitted) >= run.opts.max_outputs {
+			return .Stopped
+		}
+	}
+	return .Done
+}
+
+@(private = "file")
 branch_matches_lead_cols :: proc "contextless" (stmt: ^Select_Stmt, lead_cols: []string) -> bool {
 	if len(stmt.items) != len(lead_cols) {
 		return false
@@ -320,10 +651,13 @@ exec_union_stmt :: proc(
 	// Since UNION is associative & idempotent over earlier results, all branches up to and
 	// including the last `.Union` branch deduplicate through one `Value_Set`; any trailing
 	// `.Union_All` branches after `last_union_branch` bypass deduplication.
+	has_intersect_except := false
 	last_union_branch := -1
 	for br, bi in s.set_branches {
 		if br.op == .Union {
 			last_union_branch = bi + 1
+		} else if br.op != .Union_All {
+			has_intersect_except = true
 		}
 	}
 
@@ -362,7 +696,7 @@ exec_union_stmt :: proc(
 	uc.lead_cols.allocator = alloc
 	uc.lead_key_vals.allocator = alloc
 	uc.out_rows.allocator = alloc
-	if last_union_branch >= 0 {
+	if !has_intersect_except && last_union_branch >= 0 {
 		value_set_init(&uc.seen, h)
 	}
 	defer {
@@ -414,36 +748,42 @@ exec_union_stmt :: proc(
 	lead_single.has_set_offset = false
 	lead_single.ctes = nil // CTEs already materialized in `local_ctes`
 
-	total_branches := 1 + len(s.set_branches)
-	for bi in 0 ..< total_branches {
-		if uc.stop_limit || uc.stop_max_outputs {
-			break
+	if has_intersect_except {
+		if mend := exec_set_materialized(&uc, s, &lead_single, local_ctes, outer_rows); mend != .Done {
+			return mend
 		}
-		if !uc.ordered && uc.has_limit && uc.limit == 0 {
-			break
-		}
-		br_stmt := &lead_single if bi == 0 else s.set_branches[bi - 1].stmt
-		uc.dedup_active = bi <= last_union_branch
-		uc.need_rename = bi > 0 && (!uc.has_lead_cols || !branch_matches_lead_cols(br_stmt, uc.lead_cols[:]))
+	} else {
+		total_branches := 1 + len(s.set_branches)
+		for bi in 0 ..< total_branches {
+			if uc.stop_limit || uc.stop_max_outputs {
+				break
+			}
+			if !uc.ordered && uc.has_limit && uc.limit == 0 {
+				break
+			}
+			br_stmt := &lead_single if bi == 0 else s.set_branches[bi - 1].stmt
+			uc.dedup_active = bi <= last_union_branch
+			uc.need_rename = bi > 0 && (!uc.has_lead_cols || !branch_matches_lead_cols(br_stmt, uc.lead_cols[:]))
 
-		bend := exec_materialized_stmt(run, br_stmt, local_ctes, outer_rows, union_row_emit, &uc)
-		if uc.err_msg != "" {
-			run.err_msg = uc.err_msg
-		}
-		if uc.end_err != .Done {
-			return uc.end_err
-		}
-		if uc.stop_max_outputs {
-			return .Stopped
-		}
-		if uc.stop_limit {
-			return .Done
-		}
-		if bend == .Stopped {
-			return .Stopped
-		}
-		if bend != .Done {
-			return bend
+			bend := exec_materialized_stmt(run, br_stmt, local_ctes, outer_rows, union_row_emit, &uc)
+			if uc.err_msg != "" {
+				run.err_msg = uc.err_msg
+			}
+			if uc.end_err != .Done {
+				return uc.end_err
+			}
+			if uc.stop_max_outputs {
+				return .Stopped
+			}
+			if uc.stop_limit {
+				return .Done
+			}
+			if bend == .Stopped {
+				return .Stopped
+			}
+			if bend != .Done {
+				return bend
+			}
 		}
 	}
 

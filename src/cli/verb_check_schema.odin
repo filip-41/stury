@@ -30,12 +30,13 @@ check_bytes_schema :: proc(
 	bl_filter: ^Baseline_Filter = nil,
 ) -> int {
 	cap_ci_errs := o.max_errors if (ci_rep != nil && o.baseline_file == "" && o.update_baseline_file == "") else 0
-	fail_walk :: proc(err: tape.Error, display: string, src: []u8, sp: engine.Spec, rec_no: i64, qw: ^Quarantine_Writer, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator, place_src: []u8, place_off: u64, ignoring: bool, ci_rep: ^CI_Report, lidx: ^tape.Line_Index, bl_filter: ^Baseline_Filter, cap_ci_errs: int, errs_shown: ^int) -> int {
+	no_snip := len(o.redact_paths) > 0
+	fail_walk :: proc(err: tape.Error, display: string, src: []u8, sp: engine.Spec, rec_no: i64, qw: ^Quarantine_Writer, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator, place_src: []u8, place_off: u64, ignoring: bool, ci_rep: ^CI_Report, lidx: ^tape.Line_Index, bl_filter: ^Baseline_Filter, cap_ci_errs: int, errs_shown: ^int, no_snippet: bool) -> int {
 		if osink != nil { _ = out_stream_flush(osink) }
 		if bl_filter != nil {
-			return bl_filter_tape_error(bl_filter, stderr_w, display, err, src, sp, ignoring, place_src, place_off, alloc)
+			return bl_filter_tape_error(bl_filter, stderr_w, display, err, src, sp, ignoring, place_src, place_off, alloc, no_snippet = no_snippet)
 		}
-		_ = report_tape_error(ci_rep, stderr_w, display, err, src, sp, ignoring, place_src, place_off, lidx, cap_ci_errs, errs_shown)
+		_ = report_tape_error(ci_rep, stderr_w, display, err, src, sp, ignoring, place_src, place_off, lidx, cap_ci_errs, errs_shown, no_snippet = no_snippet)
 		if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, display, err, src, sp, alloc, place_src, place_off) }
 		return EXIT_RUNTIME
 	}
@@ -52,11 +53,11 @@ check_bytes_schema :: proc(
 	res: engine.Check_Result
 	if use_doc {
 		doc, berr := engine.build(src, sp, read_opts_of(o, sp, nil), alloc)
-		if berr != nil { return fail_walk(berr, display, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, o.skip_bad, ci_rep, lidx, bl_filter, cap_ci_errs, errs_shown) }
+		if berr != nil { return fail_walk(berr, display, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, o.skip_bad, ci_rep, lidx, bl_filter, cap_ci_errs, errs_shown, no_snip) }
 		defer tape.destroy_document(&doc)
 		if is_xml && o.xml_arrays == .Schema {
 			if nerr := engine.apply_xml_arrays(&doc, .Schema, sc.description, alloc); nerr != nil {
-				return fail_walk(nerr, display, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, o.skip_bad, ci_rep, lidx, bl_filter, cap_ci_errs, errs_shown)
+				return fail_walk(nerr, display, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, o.skip_bad, ci_rep, lidx, bl_filter, cap_ci_errs, errs_shown, no_snip)
 			}
 		}
 		check_dups := tape.Duplicates.All if (is_xml && o.xml_arrays != .Auto && (o.dups == .Default || o.dups == .Group)) else o.dups
@@ -71,7 +72,7 @@ check_bytes_schema :: proc(
 	defer engine.check_result_destroy(&res)
 
 	if res.err.walk_err != nil {
-		return fail_walk(res.err.walk_err, display, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, o.skip_bad, ci_rep, lidx, bl_filter, cap_ci_errs, errs_shown)
+		return fail_walk(res.err.walk_err, display, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, o.skip_bad, ci_rep, lidx, bl_filter, cap_ci_errs, errs_shown, no_snip)
 	}
 	if res.err.kind != .None {
 		err_val: tape.Error
@@ -91,7 +92,7 @@ check_bytes_schema :: proc(
 			err_val = tape.Bad_Option{res.err.keyword}
 		}
 		if err_val != nil {
-			return fail_walk(err_val, display, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, o.skip_bad, ci_rep, lidx, bl_filter, cap_ci_errs, errs_shown)
+			return fail_walk(err_val, display, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, o.skip_bad, ci_rep, lidx, bl_filter, cap_ci_errs, errs_shown, no_snip)
 		}
 	}
 	if res.valid {
@@ -177,7 +178,16 @@ check_bytes_schema :: proc(
 	unbounded_ci := ci_rep != nil && (o.baseline_file != "" || o.update_baseline_file != "")
 	entries, truncated := cap_check_errors(sink.entries[:], 0 if unbounded_ci else o.max_errors, errs_shown)
 	if ci_rep != nil {
-		if !ci_record_schema_errors(ci_rep, display, entries, psrc, place_off, e.binary, o.redact_paths[:], alloc, lidx, rec_no) {
+		if truncated {
+			ci_rep.truncated = true
+			ci_rep.omitted_errors += len(sink.entries) - len(entries)
+		}
+		rs: Redact_Spans
+		if ci_rep.keep_snippets && !e.binary && len(o.redact_paths) > 0 && len(psrc) > 0 && len(entries) > 0 {
+			rs = redact_spans_collect(src, sp, read_opts_of(o, sp, nil), o.redact_paths[:], alloc)
+		}
+		defer redact_spans_destroy(&rs)
+		if !ci_record_schema_errors(ci_rep, display, entries, psrc, place_off, e.binary, o.redact_paths[:], alloc, lidx, rec_no, &rs) {
 			ci_rep.oom = true
 			return EXIT_RUNTIME
 		}
@@ -193,6 +203,11 @@ check_bytes_schema :: proc(
 				use_lidx = &local_lidx
 			}
 			defer if lidx == nil { tape.destroy_line_index(&local_lidx) }
+			rs: Redact_Spans
+			if !e.binary && len(o.redact_paths) > 0 && len(psrc) > 0 {
+				rs = redact_spans_collect(src, sp, read_opts_of(o, sp, nil), o.redact_paths[:], alloc)
+			}
+			defer redact_spans_destroy(&rs)
 			snip_buf: [1024]u8
 			for ce, idx in entries {
 				off := min(place_off + ce.at, u64(len(psrc)))
@@ -211,7 +226,7 @@ check_bytes_schema :: proc(
 				} else {
 					msg, _ = schema.error_message(ce, alloc)
 				}
-				if !e.binary && !redacted && len(psrc) > 0 {
+				if !e.binary && !redacted && !snippet_overlaps_redacted(&rs, psrc, place_off, off) && len(psrc) > 0 {
 					if snip, has_snip := tape.error_snippet(snip_buf[:], psrc, off); has_snip {
 						fmt.wprintf(stderr_w, "%s:%d:%d: %s at %s\n%s", display, pl.line, pl.col, msg, loc, snip)
 						delete(msg, alloc)
@@ -229,6 +244,9 @@ check_bytes_schema :: proc(
 	case .Basic:
 		if !write_basic_report_line(osink, sc, entries, {file = display if include_file else "", truncated = truncated}, alloc) { return EXIT_USAGE }
 	case .Problem:
+		if len(entries) == 0 && truncated {
+			return EXIT_FALSY
+		}
 		local_ci: CI_Report
 		ci_report_init(&local_ci, alloc)
 		defer ci_report_destroy(&local_ci)

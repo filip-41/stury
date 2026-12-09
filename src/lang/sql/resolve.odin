@@ -365,6 +365,14 @@ analyze_cte_list :: proc(a: ^Analyzer, ctes: []Cte, outer_ctes: []Cte) -> []Cte 
 					break
 				}
 			}
+			if cte.is_recursive {
+				for br in cte.query.set_branches {
+					if br.op != .Union && br.op != .Union_All {
+						a_fail(a, .Semantic, cte.offset, "recursive CTE only supports UNION and UNION ALL")
+						return nil
+					}
+				}
+			}
 		} else {
 			analyze_stmt(a, cte.query, combined[:self_idx], nil)
 			if a.err.kind != .None {

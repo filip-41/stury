@@ -91,8 +91,10 @@ finding_visible :: proc "contextless" (f: CI_Finding) -> bool {
 @(private = "file")
 emit_json_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.Allocator) -> bool {
 	err_cnt, warn_cnt, new_cnt := 0, 0, 0
+	any_trunc := r.truncated
 	for f in r.findings {
 		if f.baselined { continue }
+		if f.truncated_out { any_trunc = true }
 		new_cnt += 1
 		if f.level == .Error {
 			err_cnt += 1
@@ -100,6 +102,8 @@ emit_json_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.Alloc
 			warn_cnt += 1
 		}
 	}
+	err_cnt += r.omitted_errors
+	new_cnt += r.omitted_errors
 	total_cnt := new_cnt + r.baselined_count
 
 	tt: engine.Write_Token_Tape
@@ -113,7 +117,11 @@ emit_json_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.Alloc
 		tt_kv_int(&tt, "errors", err_cnt) &&
 		tt_kv_int(&tt, "warnings", warn_cnt) &&
 		tt_kv_int(&tt, "baselined", r.baselined_count) &&
-		tt_kv_int(&tt, "new", new_cnt) &&
+		tt_kv_int(&tt, "new", new_cnt)
+	if ok && any_trunc {
+		ok = tt_kv(&tt, "truncated", .True, "")
+	}
+	ok = ok &&
 		tt_close(&tt) &&
 		tt_key_open(&tt, "diagnostics", .Array)
 

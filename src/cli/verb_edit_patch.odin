@@ -146,6 +146,98 @@ apply_patch_to_value :: proc(
 	return patched, true
 }
 
+@(private = "file")
+patch_one_doc :: proc(
+	o: ^Options,
+	file_o: ^Options,
+	src: []u8,
+	sp: engine.Spec,
+	ro: tape.Options,
+	patch_doc: tape.Document,
+	is_merge, same_fmt: bool,
+	file_eopts: engine.Edit_Options,
+	file_yopts: tape.Yaml_Options,
+	disp: string,
+	stderr_w: io.Writer,
+	ci_ptr: ^CI_Report,
+	any_out, last_falsy: ^bool,
+	alloc: runtime.Allocator,
+	place_src: []u8 = nil,
+	place_off: u64 = 0,
+) -> (out: []u8, code: int) {
+	doc, berr := engine.build(src, sp, ro, alloc)
+	if berr != nil {
+		_ = report_tape_error(ci_ptr, stderr_w, disp, berr, src, sp, false, place_src, place_off)
+		return nil, EXIT_RUNTIME
+	}
+
+	h: query.Heap
+	query.heap_init(&h, alloc, memory_limit = o.budget.memory, depth = int(o.budget.depth))
+	defer query.heap_destroy(&h)
+
+	patch_val, pv_st := query.document_value(&h, patch_doc, owned = false)
+	if pv_st != .Ok {
+		tape.destroy_document(&doc)
+		fmt.wprintln(stderr_w, "stury: error: out of memory")
+		return nil, EXIT_RUNTIME
+	}
+	defer query.release(&h, patch_val)
+
+	if same_fmt {
+		inp, ov, ost := query.overlay_from_doc(&h, doc, doc_owned = true)
+		if ost != .Ok {
+			tape.destroy_document(&doc)
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			return nil, EXIT_RUNTIME
+		}
+		defer query.release(&h, inp)
+		doc_inp, _ := query.overlay_base_root(inp)
+		defer query.release(&h, doc_inp)
+
+		patched, pok := apply_patch_to_value(&h, doc_inp, patch_val, is_merge, disp, stderr_w, ci_ptr, any_out, last_falsy)
+		if !pok {
+			return nil, EXIT_RUNTIME
+		}
+		defer query.release(&h, patched)
+
+		cres, cerr := engine.reconcile_edit(&h, ov, patched, sp, file_eopts, alloc, file_yopts)
+		if cerr != nil {
+			engine.destroy_commit_result(&cres)
+			msg := edit_error_text(cerr, alloc)
+			edit_fail_msg(ci_ptr, stderr_w, disp, "stury: edit refused", msg)
+			delete(msg, alloc)
+			return nil, EXIT_RUNTIME
+		}
+		cloned, cl_err := slice.clone(cres.bytes, alloc)
+		engine.destroy_commit_result(&cres)
+		if cl_err != nil {
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			return nil, EXIT_RUNTIME
+		}
+		return cloned, EXIT_OK
+	}
+
+	inp, ist := query.document_value(&h, doc, owned = true)
+	if ist != .Ok {
+		tape.destroy_document(&doc)
+		fmt.wprintln(stderr_w, "stury: error: out of memory")
+		return nil, EXIT_RUNTIME
+	}
+	defer query.release(&h, inp)
+
+	patched, pok := apply_patch_to_value(&h, inp, patch_val, is_merge, disp, stderr_w, ci_ptr, any_out, last_falsy)
+	if !pok {
+		return nil, EXIT_RUNTIME
+	}
+	defer query.release(&h, patched)
+
+	ser, sok := serialize_patched_value(file_o, &h, patched, file_o.to_spec, disp, stderr_w, alloc, ci_ptr)
+	if !sok {
+		return nil, EXIT_RUNTIME
+	}
+	return ser, EXIT_OK
+}
+
 @(private)
 run_edit_patch :: proc(
 	o: ^Options,
@@ -238,85 +330,75 @@ run_edit_patch :: proc(
 		defer if !skip_rel { input_view_release(&v) }
 		src := v.data
 
-		doc, berr := engine.build(src, sp, ro, alloc)
-		if berr != nil {
-			_ = report_tape_error(ci_ptr, stderr_w, disp, berr, src, sp)
-			worst = max(worst, EXIT_RUNTIME)
-			continue
-		}
-
-		h: query.Heap
-		query.heap_init(&h, alloc, memory_limit = o.budget.memory, depth = int(o.budget.depth))
-		defer query.heap_destroy(&h)
-
-		patch_val, pv_st := query.document_value(&h, patch_doc, owned = false)
-		if pv_st != .Ok {
-			tape.destroy_document(&doc)
-			fmt.wprintln(stderr_w, "stury: error: out of memory")
-			return EXIT_RUNTIME
-		}
-		defer query.release(&h, patch_val)
-
 		same_fmt := !file_o.has_to || (file_o.to_render == .None && file_o.to_spec == sp && file_o.to_framing == fr)
 		edited: []u8
 		defer if !skip_rel { delete(edited, alloc) }
 
-		if same_fmt {
-			inp, ov, ost := query.overlay_from_doc(&h, doc, doc_owned = true)
-			if ost != .Ok {
-				tape.destroy_document(&doc)
-				fmt.wprintln(stderr_w, "stury: error: out of memory")
-				return EXIT_RUNTIME
-			}
-			defer query.release(&h, inp)
-			doc_inp, _ := query.overlay_base_root(inp)
-			defer query.release(&h, doc_inp)
-
-			patched, pok := apply_patch_to_value(&h, doc_inp, patch_val, is_merge, disp, stderr_w, ci_ptr, &any_out, &last_falsy)
-			if !pok {
+		need_single_doc := true
+		if !e.tabular && fr == .Single && .Multi_Doc_Edit in e.caps {
+			Patch_Span :: struct { lo, end: u64 }
+			recs := make([dynamic]Patch_Span, alloc)
+			defer delete(recs)
+			it, ok := rec_loop_open(src, sp, .Concatenated, ro, false, disp, io.Writer{} if ci_ptr != nil else stderr_w, alloc)
+			if !ok {
+				if ci_ptr != nil { _ = ci_record_tape_error(ci_ptr, disp, it.open_err, src, sp) }
 				worst = max(worst, EXIT_RUNTIME)
 				continue
 			}
-			defer query.release(&h, patched)
-
-			cres, cerr := engine.reconcile_edit(&h, ov, patched, sp, file_eopts, alloc, file_yopts)
-			if cerr != nil {
-				engine.destroy_commit_result(&cres)
-				msg := edit_error_text(cerr, alloc)
-				edit_fail_msg(ci_ptr, stderr_w, disp, "stury: edit refused", msg)
-				delete(msg, alloc)
+			rec_failed := false
+			for _, rinfo, err in rec_loop_next(&it) {
+				if err != nil {
+					_ = report_tape_error(ci_ptr, stderr_w, disp, err, src, sp)
+					rec_failed = true
+					break
+				}
+				append(&recs, Patch_Span{lo = rinfo.lo, end = rinfo.hi})
+			}
+			tail_err := it.tail_err
+			rec_loop_close(&it)
+			if rec_failed || tail_err != nil {
+				if !rec_failed && ci_ptr != nil { _ = ci_record_tape_error(ci_ptr, disp, tail_err, src, sp) }
 				worst = max(worst, EXIT_RUNTIME)
 				continue
 			}
-			cloned, cl_err := slice.clone(cres.bytes, alloc)
-			engine.destroy_commit_result(&cres)
-			if cl_err != nil {
-				fmt.wprintln(stderr_w, "stury: error: out of memory")
-				return EXIT_RUNTIME
+			if len(recs) > 1 {
+				need_single_doc = false
+				out := make([dynamic]u8, 0, len(src), alloc)
+				keep := false
+				defer if !keep { delete(out) }
+				out_e := e
+				if !same_fmt {
+					out_e, _ = engine.entry_of_spec(file_o.to_spec)
+				}
+				doc_failed := false
+				for spn, doc_idx in recs {
+					rec := src[spn.lo:spn.end]
+					pb, pcode := patch_one_doc(o, &file_o, rec, sp, ro, patch_doc, is_merge, same_fmt, file_eopts, file_yopts, disp, stderr_w, ci_ptr, &any_out, &last_falsy, alloc, src, spn.lo)
+					if pcode != EXIT_OK {
+						doc_failed = true
+						worst = max(worst, pcode)
+						break
+					}
+					if out_e.family == .Yaml && doc_idx > 0 && !yaml_has_doc_start(pb) {
+						append(&out, "---\n")
+					}
+					append(&out, ..pb)
+					need_nl := !out_e.binary && (len(pb) == 0 || pb[len(pb) - 1] != '\n')
+					delete(pb, alloc)
+					if need_nl { append(&out, '\n') }
+				}
+				if doc_failed { continue }
+				keep = true
+				edited = out[:]
 			}
-			edited = cloned
-		} else {
-			inp, ist := query.document_value(&h, doc, owned = true)
-			if ist != .Ok {
-				tape.destroy_document(&doc)
-				fmt.wprintln(stderr_w, "stury: error: out of memory")
-				return EXIT_RUNTIME
-			}
-			defer query.release(&h, inp)
-
-			patched, pok := apply_patch_to_value(&h, inp, patch_val, is_merge, disp, stderr_w, ci_ptr, &any_out, &last_falsy)
-			if !pok {
-				worst = max(worst, EXIT_RUNTIME)
+		}
+		if need_single_doc {
+			ed, pcode := patch_one_doc(o, &file_o, src, sp, ro, patch_doc, is_merge, same_fmt, file_eopts, file_yopts, disp, stderr_w, ci_ptr, &any_out, &last_falsy, alloc)
+			if pcode != EXIT_OK {
+				worst = max(worst, pcode)
 				continue
 			}
-			defer query.release(&h, patched)
-
-			ser, sok := serialize_patched_value(&file_o, &h, patched, file_o.to_spec, disp, stderr_w, alloc, ci_ptr)
-			if !sok {
-				worst = max(worst, EXIT_RUNTIME)
-				continue
-			}
-			edited = ser
+			edited = ed
 		}
 
 		if file_o.diff_preview {

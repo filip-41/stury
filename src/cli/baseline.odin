@@ -297,6 +297,7 @@ baseline_apply :: proc(
 		}
 	}
 	r.baselined_count = baselined
+	if truncated { r.truncated = true }
 	return baselined, active, worst_active, truncated, true
 }
 
@@ -526,6 +527,7 @@ baseline_finish_check :: proc(
 		fmt.wprintln(stderr_w, "stury: error: out of memory")
 		return EXIT_RUNTIME
 	}
+	if extra_trunc { ci_rep.truncated = true }
 	emit_ok := true
 	#partial switch o.report {
 	case .Lines:

@@ -176,7 +176,7 @@ capture_abort :: proc(h: ^Checker) {
 	c.active = false
 }
 
-// Evaluates a multi-choice factored container member (`fm.leaves` + `fm.choices`) on `doc` at `node`.
+// Evaluates a multi-choice factored container member (`fm.table` + `fm.leaves` + `fm.choices`) on `doc` at `node`.
 @(private)
 eval_factored_fork_node :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, fo_idx: int, fm: ^Factor_Member, check_container_leaves := false) -> (doomed: bool) {
 	fo := factored_at(h, fo_idx)
@@ -188,6 +188,26 @@ eval_factored_fork_node :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Nod
 	if fm != nil {
 		cnt, counted := u64(0), false
 		rec_first := !collect && factored_can_record_first(h, fo)
+
+		if check_container_leaves && (root_k == .Object || root_k == .Array) {
+			if tbl := fm.table; tbl != nil {
+				if !charge_step_one(h) { return true }
+				fo.failed |= tbl.all
+				if (tbl.all & ~fo.factor.no_emit_mask) != 0 && (collect || rec_first) {
+					want_kind := rules.Kind.Object if root_k == .Object else rules.Kind.Array
+					for tfl in fm.table_leaves {
+						if (tfl.parts & ~fo.factor.no_emit_mask) == 0 { continue }
+						l := &h.plan.leaves[tfl.leaf - 1]
+						if fails := rules.judge_container(l, want_kind); fails != {} {
+							factored_note_leaf_fails(h, fo, l, fails, at, root_k == .Object, tfl.sites, 0, cur_key, cur_owned, elem_idx, true, &rec_first)
+							if h.fatal != .None { return true }
+							fo = factored_at(h, fo_idx)
+							if !collect { break }
+						}
+					}
+				}
+			}
+		}
 
 		for fl in fm.leaves {
 			if !charge_step_one(h) { return true }
@@ -218,6 +238,8 @@ eval_factored_fork_node :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Nod
 				}
 			}
 		}
+
+		if check_container_leaves && can_doom_factored(h, fo.factor, fo.failed) { return true }
 
 		for ch in fm.choices {
 			if !charge_step_one(h) { return true }

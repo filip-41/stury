@@ -27,10 +27,10 @@ Prebuilt archives and checksums for macOS, Linux, and Windows are on [GitHub Rel
 
 ---
 
-## Other installation methods
+## Other published installation methods
 
 <details>
-<summary>Linux packages (.deb, .rpm, .apk), AUR, and static musl tarballs</summary>
+<summary>Linux packages (.deb, .rpm, .apk) and static musl tarballs (GitHub Releases)</summary>
 
 ### Debian and Ubuntu (`.deb`)
 
@@ -53,12 +53,6 @@ curl -fsSLO https://github.com/filip-41/stury/releases/download/v0.4.1/stury-0.4
 sudo apk add --allow-untrusted ./stury-0.4.1-r0.x86_64.apk
 ```
 
-### Arch Linux (AUR)
-
-```sh
-paru -S stury-bin
-```
-
 ### Static Linux `musl` tarballs
 
 For minimal containers, Alpine, or older Linux distributions with glibc < 2.35:
@@ -76,7 +70,7 @@ sudo install -m 755 "stury-${ver}-linux-${arch}-musl/stury" /usr/local/bin/stury
 </details>
 
 <details>
-<summary>Docker, Nix, Windows (Scoop / winget), mise, and asdf</summary>
+<summary>Docker / OCI container (GHCR) and Nix (Flakes)</summary>
 
 ### Docker / OCI Container (GHCR)
 
@@ -92,21 +86,12 @@ nix run github:filip-41/stury -- --version
 nix profile install github:filip-41/stury
 ```
 
-### Windows (Scoop and winget)
+</details>
 
-```powershell
-winget install --id filip-41.stury
-# or:
-scoop install stury.json
-```
+<details>
+<summary>Packaging manifests (not yet published to upstream registries)</summary>
 
-### `mise` and `asdf`
-
-```sh
-mise use -g github:filip-41/stury@latest
-```
-
-For `asdf`, see [tools/packaging/asdf-mise/](../tools/packaging/asdf-mise/README.md).
+The release pipeline generates manifests for **AUR** (`PKGBUILD`), **Scoop** (`stury.json`), and **winget** as workflow artifacts via `tools/packages.py`, and [tools/packaging/asdf-mise/](../tools/packaging/asdf-mise/README.md) contains an `asdf` plugin skeleton and `mise` GitHub-backend config. None of these are published to the AUR, a Scoop bucket, `winget-pkgs`, or the `asdf` plugin registry yet — on Windows and Arch Linux, use [GitHub Releases](https://github.com/filip-41/stury/releases) or PyPI (`uv tool install stury` / `pipx install stury`).
 
 </details>
 
@@ -115,7 +100,7 @@ For `asdf`, see [tools/packaging/asdf-mise/](../tools/packaging/asdf-mise/README
 
 ### GitHub Action
 
-Validate files with inline PR annotations:
+Pin the action to a release tag such as `v0.4.1` (there is no floating `v0` tag). Validate files with inline PR annotations:
 
 ```yaml
 steps:

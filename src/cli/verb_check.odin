@@ -96,13 +96,14 @@ check_one_file :: proc(
 				return pcode, false
 			}
 		}
-		rec_err_w := io.Writer{} if (ci_rep != nil || bl_filter != nil) else stderr_w
+		no_snip := len(o.redact_paths) > 0
+		rec_err_w := io.Writer{} if (ci_rep != nil || bl_filter != nil || no_snip) else stderr_w
 		it, ok := rec_loop_open(src, sp, eff_fr, ro, o.skip_bad, disp, rec_err_w, alloc)
 		if !ok {
 			if bl_filter != nil {
-				return bl_filter_tape_error(bl_filter, stderr_w, disp, it.open_err, src, sp, alloc = alloc), false
+				return bl_filter_tape_error(bl_filter, stderr_w, disp, it.open_err, src, sp, alloc = alloc, no_snippet = no_snip), false
 			}
-			_ = report_tape_error(ci_rep, io.Writer{}, disp, it.open_err, src, sp, false, nil, 0, &file_lidx)
+			_ = report_tape_error(ci_rep, stderr_w if (ci_rep == nil && no_snip) else io.Writer{}, disp, it.open_err, src, sp, false, nil, 0, &file_lidx, no_snippet = no_snip)
 			return EXIT_RUNTIME, false
 		}
 		defer rec_loop_close(&it)
@@ -116,11 +117,11 @@ check_one_file :: proc(
 			if err != nil {
 				_ = out_stream_flush(osink)
 				if bl_filter != nil {
-					rc_err := bl_filter_tape_error(bl_filter, stderr_w, disp, err, src, sp, o.skip_bad, alloc = alloc)
+					rc_err := bl_filter_tape_error(bl_filter, stderr_w, disp, err, src, sp, o.skip_bad, alloc = alloc, no_snippet = no_snip)
 					worst = max(worst, rc_err)
 				} else {
 					prev_f := len(ci_rep.findings) if ci_rep != nil else 0
-					if !report_tape_error(ci_rep, stderr_w, disp, err, src, sp, o.skip_bad, nil, 0, &file_lidx, cap_errs, &errs_shown) {
+					if !report_tape_error(ci_rep, stderr_w, disp, err, src, sp, o.skip_bad, nil, 0, &file_lidx, cap_errs, &errs_shown, no_snippet = no_snip) {
 						return EXIT_RUNTIME, false
 					}
 					note_unrecorded(ci_rep, cap_ci_errs, prev_f, EXIT_RUNTIME, unrecorded_worst)
@@ -146,11 +147,11 @@ check_one_file :: proc(
 				if doc, berr := engine.build(rec, sp, ro, alloc); berr != nil {
 					_ = out_stream_flush(osink)
 					if bl_filter != nil {
-						rc_err := bl_filter_tape_error(bl_filter, stderr_w, disp, berr, rec, sp, o.skip_bad, src, rinfo.lo, alloc)
+						rc_err := bl_filter_tape_error(bl_filter, stderr_w, disp, berr, rec, sp, o.skip_bad, src, rinfo.lo, alloc, no_snippet = no_snip)
 						worst = max(worst, rc_err)
 					} else {
 						prev_f := len(ci_rep.findings) if ci_rep != nil else 0
-						if !report_tape_error(ci_rep, stderr_w, disp, berr, rec, sp, o.skip_bad, src, rinfo.lo, &file_lidx, cap_errs, &errs_shown) {
+						if !report_tape_error(ci_rep, stderr_w, disp, berr, rec, sp, o.skip_bad, src, rinfo.lo, &file_lidx, cap_errs, &errs_shown, no_snippet = no_snip) {
 							return EXIT_RUNTIME, false
 						}
 						note_unrecorded(ci_rep, cap_ci_errs, prev_f, EXIT_RUNTIME, unrecorded_worst)
@@ -165,10 +166,10 @@ check_one_file :: proc(
 		}
 		if it.tail_err != nil {
 			if bl_filter != nil {
-				worst = max(worst, bl_filter_tape_error(bl_filter, stderr_w, disp, it.tail_err, src, sp, alloc = alloc))
+				worst = max(worst, bl_filter_tape_error(bl_filter, stderr_w, disp, it.tail_err, src, sp, alloc = alloc, no_snippet = no_snip))
 			} else {
 				prev_f := len(ci_rep.findings) if ci_rep != nil else 0
-				if !report_tape_error(ci_rep, io.Writer{}, disp, it.tail_err, src, sp, false, nil, 0, &file_lidx, cap_errs, &errs_shown) {
+				if !report_tape_error(ci_rep, stderr_w if (ci_rep == nil && no_snip) else io.Writer{}, disp, it.tail_err, src, sp, false, nil, 0, &file_lidx, cap_errs, &errs_shown, no_snippet = no_snip) {
 					return EXIT_RUNTIME, false
 				}
 				note_unrecorded(ci_rep, cap_ci_errs, prev_f, EXIT_RUNTIME, unrecorded_worst)
@@ -195,10 +196,11 @@ check_one_file :: proc(
 		err = engine.validate(src, sp, ro, alloc)
 	}
 	if err != nil {
+		no_snip := len(o.redact_paths) > 0
 		if bl_filter != nil {
-			return bl_filter_tape_error(bl_filter, stderr_w, disp, err, src, sp, alloc = alloc), false
+			return bl_filter_tape_error(bl_filter, stderr_w, disp, err, src, sp, alloc = alloc, no_snippet = no_snip), false
 		}
-		_ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp, false, nil, 0, &file_lidx)
+		_ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp, false, nil, 0, &file_lidx, no_snippet = no_snip)
 		return EXIT_RUNTIME, false
 	}
 	return EXIT_OK, false

@@ -139,6 +139,7 @@ ci_record_tape_error :: proc(
 	place_src: []u8 = nil,
 	place_off: u64 = 0,
 	lidx: ^tape.Line_Index = nil,
+	no_snippet := false,
 ) -> bool {
 	e, _ := engine.entry_of_spec(sp)
 	psrc := place_src if len(place_src) > 0 else src
@@ -154,7 +155,7 @@ ci_record_tape_error :: proc(
 		off := min(place_off + at, u64(len(psrc)))
 		pl := tape.offset_place(psrc, lidx, off, 0, 1, r.alloc if lidx != nil else context.allocator)
 		line, col = int(pl.line), int(pl.col)
-		if r.keep_snippets {
+		if r.keep_snippets && !no_snippet {
 			if s, sok := tape.error_snippet(snip_buf[:], psrc, off); sok {
 				snippet = s
 			}
@@ -189,13 +190,37 @@ report_tape_error :: proc(
 	lidx: ^tape.Line_Index = nil,
 	max_errors := 0,
 	errs_shown: ^int = nil,
+	no_snippet := false,
 ) -> bool {
 	if max_errors > 0 && errs_shown != nil {
-		if errs_shown^ >= max_errors { return true }
+		if errs_shown^ >= max_errors {
+			if ci_rep != nil {
+				ci_rep.truncated = true
+				ci_rep.omitted_errors += 1
+			}
+			return true
+		}
 		errs_shown^ += 1
 	}
 	if ci_rep != nil {
-		return ci_record_tape_error(ci_rep, file, err, src, sp, place_src, place_off, lidx)
+		return ci_record_tape_error(ci_rep, file, err, src, sp, place_src, place_off, lidx, no_snippet = no_snippet)
+	}
+	if no_snippet && stderr_w.procedure != nil {
+		e, _ := engine.entry_of_spec(sp)
+		psrc := place_src if len(place_src) > 0 else src
+		err_buf: [512]u8
+		note_buf: [1024]u8
+		id_buf: [96]u8
+		at, has_place, _, _, final_msg, _ := ci_tape_finding_parts(err, src, sp, place_src, &err_buf, &note_buf, &id_buf)
+		prefix := "stury: ignoring parse error" if ignoring else "stury: parse error"
+		if has_place && at != tape.NO_BYTE && !e.binary && len(psrc) > 0 {
+			off := min(place_off + at, u64(len(psrc)))
+			pl := tape.offset_place(psrc, lidx, off)
+			fmt.wprintf(stderr_w, "%s: %s:%d:%d: %s\n", prefix, file, pl.line, pl.col, final_msg)
+		} else {
+			fmt.wprintf(stderr_w, "%s (%s): %s\n", prefix, file, final_msg)
+		}
+		return true
 	}
 	_ = print_tape_error(stderr_w, file, err, src, sp, ignoring = ignoring, place_src = place_src, place_off = place_off)
 	return true
@@ -274,6 +299,7 @@ ci_record_schema_errors :: proc(
 	alloc: runtime.Allocator,
 	lidx: ^tape.Line_Index = nil,
 	record_id: i64 = 0,
+	redact_spans: ^Redact_Spans = nil,
 ) -> bool {
 	if len(entries) == 0 { return true }
 	me, owned_ptrs, me_ok := make_problem_entries(entries, alloc)
@@ -307,7 +333,7 @@ ci_record_schema_errors :: proc(
 				off := min(place_off + ce.at, u64(len(psrc)))
 				pl := tape.offset_place(psrc, use_lidx, off, 0, 1, alloc)
 				line, col = int(pl.line), int(pl.col)
-				if r.keep_snippets && !(len(redact_paths) > 0 && pointer_matches_redact(inst_loc, redact_paths)) {
+				if r.keep_snippets && !(len(redact_paths) > 0 && pointer_matches_redact(inst_loc, redact_paths)) && !snippet_overlaps_redacted(redact_spans, psrc, place_off, off) {
 					if s, sok := tape.error_snippet(snip_buf[:], psrc, off); sok {
 						snippet = s
 					}

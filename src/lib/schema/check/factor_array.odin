@@ -508,6 +508,7 @@ factored_arr_container :: proc(h: ^Checker, fo: ^Factored_Open, t: tape.Token) -
 		}
 	}
 	if need_uniq || need_contains { return nil, false, true, false, false }
+	fo.failed |= fm.refuse
 	crec, ufork, sk, dm := factored_container(h, fo, t)
 	return crec, ufork, false, sk, dm
 }

@@ -230,7 +230,7 @@ parse_budget_obj :: proc(doc: ^tape.Document, node: tape.Node_Index, server_cap:
 		return {}, strings.clone(`"budget" must be a JSON object`, alloc)
 	}
 	r := tape.Reader{doc = doc}
-	ch, _, cerr := tape.children(r, node, alloc, .All)
+	ch, _, cerr := tape.children(r, node, alloc, .Group)
 	if cerr != nil {
 		return {}, strings.clone(`failed to read "budget" object`, alloc)
 	}
@@ -239,7 +239,7 @@ parse_budget_obj :: proc(doc: ^tape.Document, node: tape.Node_Index, server_cap:
 	req: tape.Budget
 	seen: u32
 	for {
-		ck, cv, p := tape.next_child(r, &ch, .All)
+		ck, cv, p := tape.next_child(r, &ch, .Group)
 		if p != .Found { break }
 		kname, kok := decode_node_str(doc, ck, alloc)
 		if !kok {
@@ -453,7 +453,7 @@ serve_handle_request :: proc(srv: ^Serve_State, line: []u8, w: ^Serve_Writer) {
 	}
 
 	r := tape.Reader{doc = &doc}
-	ch, _, cerr := tape.children(r, tape.ROOT, alloc, .All)
+	ch, _, cerr := tape.children(r, tape.ROOT, alloc, .Group)
 	if cerr != nil {
 		serve_write_error(w, "", "INVALID_REQUEST", "failed to inspect request object", alloc = alloc)
 		return
@@ -465,7 +465,7 @@ serve_handle_request :: proc(srv: ^Serve_State, line: []u8, w: ^Serve_Writer) {
 	id_invalid, op_invalid := false, false
 	dup_id, dup_op := false, false
 	for {
-		ck, cv, p := tape.next_child(r, &ch, .All)
+		ck, cv, p := tape.next_child(r, &ch, .Group)
 		if p != .Found { break }
 		k, kok := decode_node_str(&doc, ck, alloc)
 		if !kok { continue }

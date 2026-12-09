@@ -80,6 +80,7 @@ classify_func :: proc "contextless" (name: string) -> Func_Kind {
 		case ascii_eq_fold(name, "JSON_KEYS"): return .Json_Keys
 		case ascii_eq_fold(name, "DATE_PART"): return .Date_Part
 		case ascii_eq_fold(name, "ARRAY_AGG"): return .Array_Agg
+		case ascii_eq_fold(name, "CUME_DIST"): return .Cume_Dist
 		case ascii_eq_fold(name, "NTH_VALUE"): return .Nth_Value
 		}
 	case 10:
@@ -104,6 +105,7 @@ classify_func :: proc "contextless" (name: string) -> Func_Kind {
 		switch {
 		case ascii_eq_fold(name, "ARRAY_LENGTH"): return .Length
 		case ascii_eq_fold(name, "TO_TIMESTAMP"): return .To_Timestamp
+		case ascii_eq_fold(name, "PERCENT_RANK"): return .Percent_Rank
 		}
 	case 13:
 		if ascii_eq_fold(name, "EPOCH_SECONDS") { return .Epoch_Seconds }
@@ -283,7 +285,7 @@ parse_call :: proc(p: ^Parser) -> ^Expr {
 	}
 	fk := classify_func(name)
 	if fk == .Unknown {
-		p_fail(p, .Semantic, "unknown SQL function", tok)
+		p_fail_parts(p, .Semantic, tok, "unknown SQL function", "unknown SQL function '", name, "'")
 		return nil
 	}
 	if !p_expect(p, .LParen, "expected '(' after function name") {
@@ -329,7 +331,11 @@ parse_call :: proc(p: ^Parser) -> ^Expr {
 	over: ^Window_Spec
 	if p_is_kw(p, "OVER") {
 		if !is_window_capable_func(fk) {
-			p_fail(p, .Semantic, "function cannot be used as a window function", tok)
+			p_fail_parts(
+				p, .Semantic, tok,
+				"function cannot be used as a window function",
+				"SQL function '", name, "' cannot be used as a window function",
+			)
 			return nil
 		}
 		over = parse_over_clause(p)
@@ -337,10 +343,14 @@ parse_call :: proc(p: ^Parser) -> ^Expr {
 			return nil
 		}
 	} else if is_window_only_func(fk) {
-		p_fail(p, .Semantic, "window function requires an OVER clause", tok)
+		p_fail_parts(
+			p, .Semantic, tok,
+			"window function requires an OVER clause",
+			"window function '", name, "' requires an OVER clause",
+		)
 		return nil
 	}
-	if !validate_func_arity(p, fk, len(args), star, tok) {
+	if !validate_func_arity(p, name, fk, len(args), star, tok) {
 		return nil
 	}
 	return p_new_expr(p, {
@@ -356,7 +366,7 @@ parse_call :: proc(p: ^Parser) -> ^Expr {
 }
 
 @(private = "file")
-validate_func_arity :: proc(p: ^Parser, fk: Func_Kind, argc: int, star: bool, tok: Token) -> bool {
+validate_func_arity :: proc(p: ^Parser, name: string, fk: Func_Kind, argc: int, star: bool, tok: Token) -> bool {
 	min_a, max_a := 1, 1
 	switch fk {
 	case .Unknown:
@@ -386,7 +396,7 @@ validate_func_arity :: proc(p: ^Parser, fk: Func_Kind, argc: int, star: bool, to
 		min_a, max_a = 1, 1
 	case .String_Agg:
 		min_a, max_a = 2, 2
-	case .Row_Number, .Rank, .Dense_Rank:
+	case .Row_Number, .Rank, .Dense_Rank, .Percent_Rank, .Cume_Dist:
 		min_a, max_a = 0, 0
 	case .Ntile, .First_Value, .Last_Value:
 		min_a, max_a = 1, 1
@@ -396,7 +406,26 @@ validate_func_arity :: proc(p: ^Parser, fk: Func_Kind, argc: int, star: bool, to
 		min_a, max_a = 1, 3
 	}
 	if argc < min_a || argc > max_a {
-		p_fail(p, .Semantic, "wrong number of arguments for SQL function", tok)
+		min_buf, max_buf, got_buf: [24]u8
+		min_s := strconv.write_int(min_buf[:], i64(min_a), 10)
+		max_s := strconv.write_int(max_buf[:], i64(max_a), 10)
+		got_s := strconv.write_int(got_buf[:], i64(argc), 10)
+		fallback :: "wrong number of arguments for SQL function"
+		if min_a == max_a {
+			noun := " argument, got " if min_a == 1 else " arguments, got "
+			p_fail_parts(p, .Semantic, tok, fallback, "SQL function '", name, "' expects ", min_s, noun, got_s)
+		} else if max_a == 64 {
+			if argc < min_a {
+				noun := " argument, got " if min_a == 1 else " arguments, got "
+				p_fail_parts(p, .Semantic, tok, fallback, "SQL function '", name, "' expects at least ", min_s, noun, got_s)
+			} else {
+				p_fail_parts(p, .Semantic, tok, fallback, "SQL function '", name, "' expects at most ", max_s, " arguments, got ", got_s)
+			}
+		} else if max_a == min_a + 1 {
+			p_fail_parts(p, .Semantic, tok, fallback, "SQL function '", name, "' expects ", min_s, " or ", max_s, " arguments, got ", got_s)
+		} else {
+			p_fail_parts(p, .Semantic, tok, fallback, "SQL function '", name, "' expects ", min_s, " to ", max_s, " arguments, got ", got_s)
+		}
 		return false
 	}
 	return true

@@ -192,17 +192,17 @@ toml_table_insert_pos_ex :: proc(cx: ^Section_Cx, sec_path: string, span_lo, spa
 				break
 			}
 			if sec.body_hi <= span_hi {
-				return sec.head_lo, true
+				return toml_trim_blank_tail(cx.src, span_lo, sec.head_lo), true
 			}
 		}
-		return span_hi, true
+		return toml_trim_blank_tail(cx.src, span_lo, span_hi), true
 	}
 	for sec in cx.sections[sections_from_lo(cx, span_lo):] {
 		if sec.head_lo >= span_hi {
 			break
 		}
 		if sec.body_hi <= span_hi && sec.path == sec_path && (!sec.is_array || allow_array) {
-			return sec.body_hi, true
+			return toml_trim_blank_tail(cx.src, sec.body_lo, sec.body_hi), true
 		}
 	}
 	return span_hi, false
@@ -210,16 +210,16 @@ toml_table_insert_pos_ex :: proc(cx: ^Section_Cx, sec_path: string, span_lo, spa
 
 @(private)
 toml_implicit_insert_pos :: proc(cx: ^Section_Cx, path_pref: string, span_lo, span_hi: u64) -> u64 {
-	best, has_best := span_hi, false
+	best_lo, best_hi, has_best := span_lo, span_hi, false
 	for sec in cx.sections[sections_from_lo(cx, span_lo):] {
 		if sec.head_lo >= span_hi {
 			break
 		}
 		if sec.body_hi <= span_hi && path_matches_or_child(sec.path, path_pref) {
-			best, has_best = sec.body_hi, true
+			best_lo, best_hi, has_best = sec.body_lo, sec.body_hi, true
 		}
 	}
-	return best if has_best else span_hi
+	return toml_trim_blank_tail(cx.src, best_lo, best_hi) if has_best else toml_trim_blank_tail(cx.src, span_lo, span_hi)
 }
 
 @(private = "file")

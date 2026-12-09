@@ -1126,4 +1126,17 @@ oom_guards_in_run_regex_format_and_parse_text :: proc(t: ^testing.T) {
 		testing.expect_value(t, end_ok, jq.Run_End.Done)
 		testing.expect_value(t, out_ok, `42`)
 	}
+
+	// 6. Sub-1000 and negative years are zero-padded to width 4 in `%Y`, `%F`, `%G`, `todate`, and `todateiso8601`.
+	{
+		cases := [?][3]string{
+			{`[-62135596800, -62135596800 + 86400, -62167219200] | map(todate)`, `null`, `["0001-01-01T00:00:00Z","0001-01-02T00:00:00Z","0000-01-01T00:00:00Z"]`},
+			{`[-62135596800, -62167219200, -62167219200 - 86400, -62167219200 - 365*86400*1000] | map([todateiso8601, strftime("%Y"), strftime("%F"), strftime("%G")])`, `null`, `[["0001-01-01T00:00:00Z","0001","0001-01-01","0001"],["0000-01-01T00:00:00Z","0000","0000-01-01","-001"],["-001-12-31T00:00:00Z","-001","-001-12-31","-001"],["-1000-08-31T00:00:00Z","-1000","-1000-08-31","-1000"]]`},
+		}
+		for c in cases {
+			out, end, _ := eval_expr(t, c[0], c[1])
+			testing.expect_value(t, end, jq.Run_End.Done)
+			testing.expectf(t, out == c[2], "%s: got %s, want %s", c[0], out, c[2])
+		}
+	}
 }

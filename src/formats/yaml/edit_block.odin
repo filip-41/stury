@@ -40,13 +40,23 @@ apply_container_delta :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, stack: ^[d
 	for it, idx in items {
 		if removed[idx] {
 			has_del = true
-			if it.key != NIL { cx.dead[it.key] = true }
+			if it.key != NIL {
+				unshare_or_refuse_subtree_anchors(cx, it.key, "deleting an anchored YAML key with live aliases requires reflow") or_return
+				cx.dead[it.key] = true
+			}
+			unshare_or_refuse_subtree_anchors(cx, it.value, "deleting an anchored YAML node with live aliases requires reflow") or_return
 			mark_dead_subtree(cx, it.value)
 			continue
 		}
 		if len(renames) > 0 {
 			tk_tmp := edit.decode_node_text_tmp(cx.doc, tape.Node_Index(it.key), cx.a) or_return
 			if new_k, has_ren := renames[tk_tmp.text]; has_ren {
+				if frozen_of(cx, it.key) == .Anchored {
+					if !cx.opts.reflow {
+						return edit.refuse(.Alias_Edit_Requires_Reflow, "renaming an anchored YAML key with live aliases requires reflow", tape.Node_Index(it.key), cx.lo[it.key])
+					}
+					unshare_anchor(cx, it.key) or_return
+				}
 				set_key(cx, it.key, new_k) or_return
 			}
 		}
@@ -110,16 +120,10 @@ reorder_block :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []I
 	lo := make([]u64, count_base, cx.a) or_return
 	hi := make([]u64, count_base, cx.a) or_return
 	for j := count_base - 1; j >= 0; j -= 1 {
-		if j > 0 {
-			lo[j] = edit.line_start(src, head_of(cx, items, j))
-		} else if compact {
+		if j == 0 && compact {
 			lo[j] = items[0].start
 		} else {
-			hh := items[0].start
-			for f in tape.facts_of(cx.doc, tape.Node_Index(items[0].value)) {
-				if f.kind == .Comment && f.lo < hh && edit.first_on_line(src, f.lo) { hh = f.lo }
-			}
-			lo[j] = edit.line_start(src, hh)
+			lo[j] = edit.line_start(src, head_of(cx, items, j))
 		}
 		hi[j] = member_end(cx, items[j], col)
 		if j + 1 < count_base { hi[j] = min(hi[j], lo[j + 1]) }

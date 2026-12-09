@@ -200,12 +200,42 @@ slot_at :: proc(cx: ^Cx, items: []Item, j: int, compact: bool) -> u64 {
 	return member_end(cx, items[len(items) - 1], column_of(cx.src, items[0].start))
 }
 
+@(private = "file")
+has_blank_gap :: proc "contextless" (src: []u8, a, b: u64) -> bool #no_bounds_check {
+	breaks := 0
+	for i := a; i < b; i += 1 {
+		if src[i] == '\n' {
+			breaks += 1
+			if breaks > 1 { return true }
+		}
+	}
+	return false
+}
+
 @(private)
 head_of :: proc "contextless" (cx: ^Cx, items: []Item, j: int) -> u64 #no_bounds_check {
+	src, nodes := cx.src, cx.doc.nodes
 	h := items[j].start
 	after := items[j - 1].end if j > 0 else 0
-	for f in tape.facts_of(cx.doc, tape.Node_Index(items[j].value)) {
-		if f.kind == .Comment && f.lo < h && f.lo >= after { h = f.lo }
+	// Walk the leftmost block-container spine: `open_commented` leaves pending head comments
+	// un-flushed on nested block mappings/sequences (e.g. `- name: a`), attaching them to the first child.
+	cur := items[j].value
+	for {
+		facts := tape.facts_of(cx.doc, tape.Node_Index(cur))
+		#reverse for f in facts {
+			if f.kind != .Comment || f.lo >= h || f.lo < after || !edit.first_on_line(src, f.lo) { continue }
+			if has_blank_gap(src, f.lo + u64(f.n), h) { break }
+			h = f.lo
+		}
+		if !is_block(cx, cur) { break }
+		nd := nodes[cur]
+		if nd.kind == .Object && nd.n > 2 {
+			cur += 2
+		} else if nd.kind == .Array && nd.n > 1 {
+			cur += 1
+		} else {
+			break
+		}
 	}
 	return h
 }

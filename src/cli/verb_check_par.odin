@@ -150,9 +150,10 @@ check_lines_parallel :: proc(
 		chunk_lidx := tape.Line_Index{allocator = j.lalloc}
 		defer tape.destroy_line_index(&chunk_lidx)
 
+		no_snip := len(j.o.redact_paths) > 0
 		it, ok := rec_loop_open(chunk_src, j.sp, .Lines, j.ro, j.o.skip_bad, j.disp, io.Writer{}, j.lalloc)
 		if !ok {
-			if !report_tape_error(slot_ci, err_w, j.disp, it.open_err, chunk_src, j.sp, false, j.src, c.lo, &chunk_lidx) { slot.oom = true }
+			if !report_tape_error(slot_ci, err_w, j.disp, it.open_err, chunk_src, j.sp, false, j.src, c.lo, &chunk_lidx, no_snippet = no_snip) { slot.oom = true }
 			slot.worst = max(slot.worst, EXIT_RUNTIME)
 			slot.stopped_fatal = !j.o.skip_bad
 			return
@@ -165,7 +166,7 @@ check_lines_parallel :: proc(
 				return
 			}
 			if err != nil {
-				if !report_tape_error(slot_ci, err_w, j.disp, err, chunk_src, j.sp, j.o.skip_bad, j.src, c.lo, &chunk_lidx) { slot.oom = true; return }
+				if !report_tape_error(slot_ci, err_w, j.disp, err, chunk_src, j.sp, j.o.skip_bad, j.src, c.lo, &chunk_lidx, no_snippet = no_snip) { slot.oom = true; return }
 				slot.worst = max(slot.worst, EXIT_RUNTIME)
 				continue
 			}
@@ -180,7 +181,7 @@ check_lines_parallel :: proc(
 				}
 			} else if j.o.dups == .Refuse {
 				if doc, berr := engine.build(rec, j.sp, j.ro, j.lalloc); berr != nil {
-					if !report_tape_error(slot_ci, err_w, j.disp, berr, rec, j.sp, false, j.src, c.lo + rinfo.lo, &chunk_lidx) { slot.oom = true; return }
+					if !report_tape_error(slot_ci, err_w, j.disp, berr, rec, j.sp, false, j.src, c.lo + rinfo.lo, &chunk_lidx, no_snippet = no_snip) { slot.oom = true; return }
 					slot.worst = max(slot.worst, EXIT_RUNTIME)
 				} else {
 					tape.destroy_document(&doc)
@@ -188,7 +189,7 @@ check_lines_parallel :: proc(
 			}
 		}
 		if it.tail_err != nil {
-			if !report_tape_error(slot_ci, err_w, j.disp, it.tail_err, chunk_src, j.sp, false, j.src, c.lo, &chunk_lidx) { slot.oom = true }
+			if !report_tape_error(slot_ci, err_w, j.disp, it.tail_err, chunk_src, j.sp, false, j.src, c.lo, &chunk_lidx, no_snippet = no_snip) { slot.oom = true }
 			slot.worst = max(slot.worst, EXIT_RUNTIME)
 			slot.stopped_fatal = !j.o.skip_bad
 		}
@@ -252,6 +253,7 @@ bl_filter_tape_error :: proc(
 	place_src: []u8 = nil,
 	place_off: u64 = 0,
 	alloc: runtime.Allocator = context.allocator,
+	no_snippet := false,
 ) -> int {
 	err_buf: [512]u8
 	note_buf: [1024]u8
@@ -268,7 +270,7 @@ bl_filter_tape_error :: proc(
 	if baseline_filter_take(bf, fp) {
 		return EXIT_OK
 	}
-	_ = print_tape_error(stderr_w, disp, err, src, sp, ignoring = ignoring, place_src = place_src, place_off = place_off)
+	_ = report_tape_error(nil, stderr_w, disp, err, src, sp, ignoring = ignoring, place_src = place_src, place_off = place_off, no_snippet = no_snippet)
 	return EXIT_RUNTIME
 }
 

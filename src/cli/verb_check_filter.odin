@@ -97,8 +97,11 @@ run_check_filter :: proc(
 		defer if !fast_exit { ci_report_destroy(&ci_rep) }
 		file_path := ft if (o.from_file && ft != "-") else ""
 		_ = ci_report_add_target(&ci_rep, file_path, "<filter>")
-		if !res.valid && !ci_record_filter_errors(&ci_rep, file_path, res.errors, alloc) {
-			ci_rep.oom = true
+		if !res.valid {
+			if res.truncated { ci_rep.truncated = true }
+			if !ci_record_filter_errors(&ci_rep, file_path, res.errors, alloc) {
+				ci_rep.oom = true
+			}
 		}
 		osink: Out_Stream
 		out_stream_init(&osink, stdout_w, o.unbuffered, false, rctx_wrote_ptr(rctx))
@@ -251,6 +254,7 @@ check_config_filter_file :: proc(
 	defer stury.filter_check_result_destroy(&res)
 
 	if ci_rep != nil {
+		if res.truncated { ci_rep.truncated = true }
 		if !res.valid && !ci_record_filter_errors(ci_rep, hit.path, res.errors, alloc) {
 			ci_rep.oom = true
 			return EXIT_RUNTIME, false

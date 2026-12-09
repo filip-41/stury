@@ -340,6 +340,206 @@ pointer_matches_redact :: proc(pointer: string, patterns: []string) -> bool {
 	return false
 }
 
+@(private)
+Redact_Byte_Span :: struct {
+	lo, hi: u64,
+}
+
+@(private)
+Redact_Spans :: struct {
+	active:       bool,
+	suppress_all: bool,
+	spans:        [dynamic]Redact_Byte_Span,
+}
+
+@(private)
+redact_spans_destroy :: proc(rs: ^Redact_Spans) {
+	if rs == nil { return }
+	delete(rs.spans)
+	rs^ = {}
+}
+
+@(private)
+redact_spans_collect :: proc(
+	src: []u8,
+	sp: engine.Spec,
+	ro: tape.Options,
+	redact_paths: []string,
+	alloc: runtime.Allocator,
+) -> (rs: Redact_Spans) {
+	if len(redact_paths) == 0 { return {} }
+	rs.active = true
+	rs.spans.allocator = alloc
+
+	build_ro := ro
+	build_ro.dups = .All
+	doc, berr := engine.build(src, sp, build_ro, alloc)
+	if berr != nil {
+		if _, is_bo := berr.(tape.Bad_Option); is_bo {
+			doc, berr = engine.build(src, sp, ro, alloc)
+		}
+		if berr != nil {
+			rs.suppress_all = true
+			return rs
+		}
+	}
+	defer tape.destroy_document(&doc)
+	if len(doc.nodes) == 0 { return rs }
+
+	Span_Frame :: struct {
+		it:      tape.Children,
+		is_obj:  bool,
+		idx:     int,
+		ptr_len: int,
+	}
+	stack := make([dynamic]Span_Frame, 0, 8, alloc)
+	defer {
+		for &f in stack { tape.destroy_children(&f.it) }
+		delete(stack)
+	}
+	ptr_sb := strings.builder_make(alloc)
+	defer strings.builder_destroy(&ptr_sb)
+	r := tape.Reader{doc = &doc}
+
+	record_subtree_span :: proc(doc: ^tape.Document, node: tape.Node_Index, rs: ^Redact_Spans) -> bool {
+		if int(node) < 0 || int(node) >= len(doc.nodes) { return true }
+		root := doc.nodes[node]
+		sub_end := node + tape.Node_Index(root.n) if root.kind >= .Array else node + 1
+		if int(sub_end) > len(doc.nodes) { sub_end = tape.Node_Index(len(doc.nodes)) }
+		lo := max(u64)
+		hi := u64(0)
+		has_span := false
+		for ti := node; ti < sub_end; ti += 1 {
+			tk := doc.nodes[ti]
+			if tk.lo != tape.NO_BYTE {
+				lo = min(lo, tk.lo)
+				tk_hi := tk.lo + u64(tk.n) if tk.kind < .Array else tk.lo + 1
+				hi = max(hi, tk_hi)
+				has_span = true
+			}
+			if doc.ext != nil {
+				for fact in tape.facts_of(doc, ti) {
+					if fact.kind != .Attribute { continue }
+					_, val := tape.attribute(doc, fact)
+					if val.lo != tape.NO_BYTE {
+						lo = min(lo, val.lo)
+						hi = max(hi, val.lo + u64(val.n))
+						has_span = true
+					}
+				}
+			}
+		}
+		if doc.format != nil && doc.format.close_end != nil && root.kind >= .Array {
+			if ce, ok := doc.format.close_end(doc, node); ok && ce != tape.NO_BYTE {
+				hi = max(hi, ce)
+			}
+		}
+		if !has_span { return true }
+		if hi < lo { hi = lo }
+		_, aerr := append(&rs.spans, Redact_Byte_Span{lo = lo, hi = hi})
+		return aerr == nil
+	}
+
+	visit_node :: proc(
+		doc: ^tape.Document,
+		r: tape.Reader,
+		node: tape.Node_Index,
+		saved_len: int,
+		ptr_sb: ^strings.Builder,
+		redact_paths: []string,
+		rs: ^Redact_Spans,
+		stack: ^[dynamic]Span_Frame,
+		alloc: runtime.Allocator,
+	) -> bool {
+		if pointer_matches_redact(strings.to_string(ptr_sb^), redact_paths) {
+			resize(&ptr_sb.buf, saved_len)
+			return record_subtree_span(doc, node, rs)
+		}
+		nk := doc.nodes[node].kind
+		if nk == .Object || nk == .Array {
+			it, _, cerr := tape.children(r, node, alloc, .Group)
+			if cerr != nil { return false }
+			if _, aerr := append(stack, Span_Frame{it = it, is_obj = nk == .Object, ptr_len = saved_len}); aerr != nil {
+				tape.destroy_children(&it)
+				return false
+			}
+			return true
+		}
+		resize(&ptr_sb.buf, saved_len)
+		return true
+	}
+
+	if !visit_node(&doc, r, tape.ROOT, 0, &ptr_sb, redact_paths, &rs, &stack, alloc) {
+		rs.suppress_all = true
+		return rs
+	}
+	for len(stack) > 0 {
+		f := &stack[len(stack) - 1]
+		ck, cv, p := tape.next_child(r, &f.it, .Group)
+		if p != .Found {
+			restore := f.ptr_len
+			tape.destroy_children(&f.it)
+			pop(&stack)
+			resize(&ptr_sb.buf, restore)
+			continue
+		}
+		saved_len := strings.builder_len(ptr_sb)
+		if f.is_obj {
+			tok: tape.Token
+			if ck != tape.NO_NODE {
+				tok = doc.nodes[ck]
+			} else if f.it.keys_n != 0 {
+				tok = tape.cell_key(r, f.it)
+			} else {
+				rs.suppress_all = true
+				return rs
+			}
+			stack_k: [128]u8
+			ks, kowned, kst := tape.decode_text(&doc, tok, stack_k[:], alloc)
+			defer if kowned != nil { delete(kowned, alloc) }
+			if kst != .Ok || !append_pointer_seg(&ptr_sb, ks) {
+				rs.suppress_all = true
+				return rs
+			}
+		} else {
+			fmt.sbprintf(&ptr_sb, "/%d", f.idx)
+		}
+		f.idx += 1
+		if !visit_node(&doc, r, cv, saved_len, &ptr_sb, redact_paths, &rs, &stack, alloc) {
+			rs.suppress_all = true
+			return rs
+		}
+	}
+	return rs
+}
+
+@(private)
+snippet_overlaps_redacted :: proc "contextless" (rs: ^Redact_Spans, psrc: []u8, place_off, off: u64) -> bool {
+	if rs == nil || !rs.active { return false }
+	if rs.suppress_all { return true }
+	if len(rs.spans) == 0 || len(psrc) == 0 { return false }
+
+	pos := int(min(off, u64(len(psrc))))
+	if pos == len(psrc) && pos > 0 && psrc[pos - 1] == '\n' {
+		pos -= 1
+		if pos > 0 && psrc[pos - 1] == '\r' { pos -= 1 }
+	}
+	line_lo := pos
+	for line_lo > 0 && psrc[line_lo - 1] != '\n' { line_lo -= 1 }
+	line_hi := pos
+	for line_hi < len(psrc) && psrc[line_hi] != '\n' { line_hi += 1 }
+	llo := u64(line_lo)
+	lhi := u64(line_hi)
+	for sp in rs.spans {
+		slo := place_off + sp.lo
+		shi := place_off + sp.hi
+		if slo <= lhi && shi >= llo {
+			return true
+		}
+	}
+	return false
+}
+
 @(private = "file")
 redact_record_bytes :: proc(src: []u8, sp: engine.Spec, ro: tape.Options, redact_paths: []string, alloc: runtime.Allocator) -> (out: []u8, owned: bool, ok: bool) {
 	if len(redact_paths) == 0 { return src, false, true }
@@ -386,7 +586,7 @@ redact_record_bytes :: proc(src: []u8, sp: engine.Spec, ro: tape.Options, redact
 		if nk == .Object || nk == .Array {
 			is_obj := nk == .Object
 			if engine.token_tape_take(tt, .Object if is_obj else .Array, "") != nil { return false }
-			it, _, cerr := tape.children(r, node, alloc)
+			it, _, cerr := tape.children(r, node, alloc, .Group)
 			if cerr != nil { return false }
 			append(stack, Redact_Frame{it = it, is_obj = is_obj, ptr_len = saved_len})
 			return true
@@ -400,7 +600,7 @@ redact_record_bytes :: proc(src: []u8, sp: engine.Spec, ro: tape.Options, redact
 	}
 	for len(stack) > 0 {
 		f := &stack[len(stack) - 1]
-		ck, cv, p := tape.next_child(r, &f.it, .All)
+		ck, cv, p := tape.next_child(r, &f.it, .Group)
 		if p != .Found {
 			if engine.token_tape_take(&tt, .Close, "") != nil { return nil, false, false }
 			restore := f.ptr_len

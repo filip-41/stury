@@ -141,6 +141,15 @@ strftime_writes_the_c_locale_conversions :: proc(t: ^testing.T) {
 	testing.expect_value(t, formatted(h, date, "%Q %Ed %"), "%Q %Ed %")
 	// A year of five digits.
 	testing.expect_value(t, formatted(h, query.int_value(1e12), "%Y %C %y"), "33658 336 58")
+	// Sub-1000 and negative years are zero-padded to width 4 (including the sign for negative years).
+	testing.expect_value(t, formatted(h, query.int_value(-62135596800), "%Y|%F|%G|%c"), "0001|0001-01-01|0001|Mon Jan  1 00:00:00 0001")
+	testing.expect_value(t, formatted(h, query.int_value(-62135596800 + 86400), "%Y|%F|%G"), "0001|0001-01-02|0001")
+	testing.expect_value(t, formatted(h, query.int_value(-62167219200), "%Y|%F|%G"), "0000|0000-01-01|-001")
+	testing.expect_value(t, formatted(h, query.int_value(-62167219200 - 86400), "%Y|%F|%G"), "-001|-001-12-31|-001")
+	testing.expect_value(t, formatted(h, query.int_value(-62167219200 - 86400 * 365 * 10), "%Y|%F|%G"), "-010|-010-01-03|-010")
+	testing.expect_value(t, formatted(h, query.int_value(-62167219200 - 86400 * 365 * 100), "%Y|%F|%G"), "-100|-100-01-25|-100")
+	testing.expect_value(t, formatted(h, query.int_value(-62167219200 - 86400 * 365 * 1000), "%Y|%F|%G"), "-1000|-1000-08-31|-1000")
+	testing.expect_value(t, formatted(h, query.int_value(-62135596800), "%-Y|%_Y|%6Y"), "1|   1|000001")
 	// A result past the format and 100 bytes, and an empty one for a format that is not, fail.
 	testing.expect_value(t, formatted(h, query.int_value(0), "%c%c%c%c%c"), "Failure")
 	testing.expect_value(t, formatted(h, query.int_value(0), ""), "")

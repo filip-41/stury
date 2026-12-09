@@ -317,7 +317,7 @@ eval_scalar_call :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		return eval_date_func(ec, e)
 
 	case .Unknown, .Count, .Sum, .Avg, .Min, .Max, .Array_Agg, .String_Agg, .Median,
-	     .Row_Number, .Rank, .Dense_Rank, .Ntile, .Lag, .Lead, .First_Value, .Last_Value, .Nth_Value:
+	     .Row_Number, .Rank, .Dense_Rank, .Percent_Rank, .Cume_Dist, .Ntile, .Lag, .Lead, .First_Value, .Last_Value, .Nth_Value:
 		return ec_fail(ec, .Failed, "unexpected function call")
 	}
 	return query.NULL, true

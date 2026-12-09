@@ -215,8 +215,8 @@ resolve_input_files :: proc(
 	}
 
 	is_check := o.command == .Check || (o.command == .Schema && o.schema_verb == .Check)
-	use_cfg_excl := .No_Ignore not_in o.cli_set
-	wr^ = walk_paths(named[:], o.globs[:], o.has_from, o.from_spec, o.from_framing, !o.no_ignore, alloc, o.seq, o.in_place, o.project_config, use_cfg_excl, is_check)
+	// `--no-ignore` disables gitignore/ignore files only; `[files].exclude` from `stury.toml` stays active.
+	wr^ = walk_paths(named[:], o.globs[:], o.has_from, o.from_spec, o.from_framing, !o.no_ignore, alloc, o.seq, o.in_place, o.project_config, true, is_check)
 	if has_list {
 		wr.walked = true
 	}

@@ -4,7 +4,7 @@ import "core:math"
 import "stury:lib/query"
 
 // Window function evaluator (`OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS|RANGE ...])`):
-// supports ranking (`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE`),
+// supports ranking (`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `PERCENT_RANK`, `CUME_DIST`, `NTILE`),
 // offset/value (`LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`),
 // and aggregate-over-window (`SUM`, `COUNT`, `AVG`, `MIN`, `MAX`, `ARRAY_AGG`, `STRING_AGG`, `MEDIAN`).
 
@@ -663,6 +663,24 @@ eval_one_window :: proc(
 					dr += 1
 				}
 				out_vals[part[i]][wi] = query.int_value(dr)
+			}
+
+		case .Percent_Rank:
+			if P <= 1 {
+				for i in 0 ..< P {
+					out_vals[part[i]][wi] = query.double_value(0.0)
+				}
+			} else {
+				denom := f64(P - 1)
+				for i in 0 ..< P {
+					out_vals[part[i]][wi] = query.double_value(f64(ps[i]) / denom)
+				}
+			}
+
+		case .Cume_Dist:
+			denom := f64(P)
+			for i in 0 ..< P {
+				out_vals[part[i]][wi] = query.double_value(f64(pe[i] + 1) / denom)
 			}
 
 		case .Ntile:

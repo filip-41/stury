@@ -16,15 +16,31 @@ reconcile_overlay :: proc(h: ^Heap, ov: ^edit.Overlay, result: Value) -> edit.Er
 @(private)
 is_same_provenance :: proc "contextless" (ov: ^edit.Overlay, xv: Value, target_h: edit.Handle, base_node: tape.Node_Index) -> bool {
 	if xv.kind == .Overlay {
-		if ob, _, en, ok := resolve_overlay(xv); ok && ob.ov == ov {
-			if target_h != edit.NO_HANDLE && xv.n == target_h.idx { return true }
-			if target_h != edit.NO_HANDLE {
-				if tn, tok := edit.get_node(ov, target_h); tok && (tn.state != .Ancestor || tn.has_edits || len(tn.facts) > 0) {
-					return false
+		if ob, _, en, ok := resolve_overlay(xv); ok {
+			if ob.ov == ov {
+				if target_h != edit.NO_HANDLE && xv.n == target_h.idx { return true }
+				if target_h != edit.NO_HANDLE {
+					if tn, tok := edit.get_node(ov, target_h); tok && (tn.state != .Ancestor || tn.has_edits || len(tn.facts) > 0) {
+						return false
+					}
 				}
-			}
-			if base_node != tape.NO_NODE && en.base == base_node && en.state == .Ancestor && !en.has_edits && len(en.facts) == 0 {
-				return !edit.base_subtree_has_edits(ov, base_node)
+				if base_node != tape.NO_NODE && en.base == base_node && en.state == .Ancestor && !en.has_edits && len(en.facts) == 0 {
+					return !edit.base_subtree_has_edits(ov, base_node)
+				}
+			} else if ob.ov.base == ov.base && base_node != tape.NO_NODE {
+				if target_h != edit.NO_HANDLE {
+					if tn, tok := edit.get_node(ov, target_h); tok && (tn.state != .Ancestor || tn.has_edits || len(tn.facts) > 0) {
+						return false
+					}
+				}
+				if len(en.facts) == 0 && !edit.base_subtree_has_edits(ov, base_node) {
+					if en.state == .Ancestor && en.base == base_node && !en.has_edits && !edit.base_subtree_has_edits(ob.ov, base_node) {
+						return true
+					}
+					if en.state == .Replaced && en.val.kind == .Base_Ref && en.val.base_ref == base_node {
+						return true
+					}
+				}
 			}
 		}
 		return false
@@ -150,6 +166,16 @@ reconcile_node :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, base_no
 			result_keys, rk_err := make([dynamic]string, 0, len(eff), alloc)
 			if rk_err != nil { return rk_err }
 			defer delete(result_keys)
+			// Collect target entries first so removed keys and added keys can be matched for in-place renames.
+			New_Entry :: struct { key: string, val: Value }
+			new_entries, ne_err := make([dynamic]New_Entry, 0, len(eff), alloc)
+			if ne_err != nil { return ne_err }
+			defer {
+				for ne in new_entries {
+					if ne.val.kind != .Absent { release(h, ne.val) }
+				}
+				delete(new_entries)
+			}
 			vc, vs := cursor_open(h, cur.val)
 			if vs != .Ok { return runtime.Allocator_Error.Out_Of_Memory }
 			defer cursor_close(&vc)
@@ -157,22 +183,110 @@ reconcile_node :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, base_no
 				kv, xv, more, ns := cursor_next(h, &vc)
 				if ns != .Ok { return runtime.Allocator_Error.Out_Of_Memory }
 				if !more { break }
-				defer release(h, xv)
 				if _, aerr := append(&held_keys, kv); aerr != nil {
 					release(h, kv)
+					release(h, xv)
 					return aerr
 				}
 				kname := text_of(kv)
-				append(&result_keys, kname) or_return
-				if g, exists := eff_groups[kname]; exists {
-					infos := g.items[:]
+				if _, aerr := append(&result_keys, kname); aerr != nil {
+					release(h, xv)
+					return aerr
+				}
+				if _, aerr := append(&new_entries, New_Entry{key = kname, val = xv}); aerr != nil {
+					release(h, xv)
+					return aerr
+				}
+				if kname in eff_groups {
 					_, kept_ptr, _, kept_merr := map_entry(&kept, kname)
 					if kept_merr != nil { return kept_merr }
 					kept_ptr^ = true
+				}
+			}
+
+			// Index removed single-item keys by provenance (`base_val` / `handle`) and slot position
+			// so key renames (`with_entries(...)`) use `edit.rename_member` in place, keeping comments,
+			// attributes, anchors, and sibling order.
+			rem_by_base: map[tape.Node_Index]string
+			rem_by_handle: map[u32]string
+			defer {
+				delete(rem_by_base)
+				delete(rem_by_handle)
+			}
+			has_removed := len(kept) < len(eff_groups)
+			if has_removed {
+				rem_n := len(eff_groups) - len(kept)
+				rb_err, rh_err: runtime.Allocator_Error
+				rem_by_base, rb_err = make(map[tape.Node_Index]string, rem_n, alloc)
+				if rb_err != nil { return rb_err }
+				rem_by_handle, rh_err = make(map[u32]string, rem_n, alloc)
+				if rh_err != nil { return rh_err }
+				for bk, g in eff_groups {
+					if kept[bk] || g.array_h != edit.NO_HANDLE || len(g.items) != 1 { continue }
+					info := g.items[0]
+					if info.base_val != tape.NO_NODE {
+						if _, ok := rem_by_base[info.base_val]; !ok {
+							if _, merr2 := map_insert(&rem_by_base, info.base_val, bk); merr2 != nil { return merr2 }
+						}
+					}
+					if info.handle != edit.NO_HANDLE {
+						if _, ok := rem_by_handle[info.handle.idx]; !ok {
+							if _, merr2 := map_insert(&rem_by_handle, info.handle.idx, bk); merr2 != nil { return merr2 }
+						}
+					}
+				}
+			}
+			// Same-slot alignment when keys are distinct and at least one sibling stays kept.
+			can_slot_rename := has_removed && len(kept) > 0 && len(eff) == len(eff_groups) && len(new_entries) == len(eff)
+
+			// Pass 1: reconcile kept keys and provenance-matched renames before positional fallback.
+			rename_from, rf_err := make([]string, len(new_entries), alloc)
+			if rf_err != nil { return rf_err }
+			defer delete(rename_from, alloc)
+			if has_removed {
+				for ne, ni in new_entries {
+					if ne.key in eff_groups { continue }
+					h_idx, b_node := value_provenance(ov, ne.val)
+					matched := ""
+					if h_idx != 0 {
+						if bk, ok := rem_by_handle[h_idx]; ok && !kept[bk] { matched = bk }
+					}
+					if matched == "" && b_node != tape.NO_NODE {
+						if bk, ok := rem_by_base[b_node]; ok && !kept[bk] { matched = bk }
+					}
+					if matched != "" {
+						rename_from[ni] = matched
+						_, kept_ptr, _, kept_merr := map_entry(&kept, matched)
+						if kept_merr != nil { return kept_merr }
+						kept_ptr^ = true
+					}
+				}
+				if can_slot_rename {
+					for ne, ni in new_entries {
+						if ne.key in eff_groups || rename_from[ni] != "" { continue }
+						old_k := eff[ni].key
+						if !kept[old_k] {
+							if g, ok := eff_groups[old_k]; ok && g.array_h == edit.NO_HANDLE && len(g.items) == 1 {
+								rename_from[ni] = old_k
+								_, kept_ptr, _, kept_merr := map_entry(&kept, old_k)
+								if kept_merr != nil { return kept_merr }
+								kept_ptr^ = true
+							}
+						}
+					}
+				}
+			}
+
+			for &ne, ni in new_entries {
+				xv := ne.val
+				ne.val = ABSENT
+				defer release(h, xv)
+				if g, exists := eff_groups[ne.key]; exists {
+					infos := g.items[:]
 					if grouped && (g.array_h != edit.NO_HANDLE || len(infos) > 1 || (type_of(xv) == .Array && len(infos) == 1 && edit.node_kind(ov, infos[0].handle) != .Array)) {
 						new_arr := type_of(xv) == .Array
 						if !new_arr && (g.array_h != edit.NO_HANDLE || len(infos) > 1) {
-							collapse_grouped_xml_member(h, ov, cur.target, kname, g.first_base_idx, g.has_base, g.array_h, xv) or_return
+							collapse_grouped_xml_member(h, ov, cur.target, ne.key, g.first_base_idx, g.has_base, g.array_h, xv) or_return
 							continue
 						}
 						if new_n := length_of(h, xv) if new_arr else 1; new_n == len(infos) {
@@ -196,15 +310,23 @@ reconcile_node :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, base_no
 						continue
 					}
 					reconcile_push_child(h, ov, &stack, cur.target, infos[0].handle, infos[0].base_val, retain(xv)) or_return
+				} else if old_k := rename_from[ni]; old_k != "" {
+					info := eff_groups[old_k].items[0]
+					edit.rename_member(ov, cur.target, old_k, ne.key) or_return
+					reconcile_push_child(h, ov, &stack, cur.target, info.handle, info.base_val, retain(xv)) or_return
 				} else {
-					ch := edit.set_member(ov, cur.target, kname, edit.val_null()) or_return
+					ch := edit.set_member(ov, cur.target, ne.key, edit.val_null()) or_return
 					write_value_to_handle(h, ov, ch, xv) or_return
 				}
 			}
+			had_del := false
 			for bk in eff_groups {
-				if !kept[bk] { edit.del_member(ov, cur.target, bk) or_return }
+				if !kept[bk] {
+					had_del = true
+					edit.del_member(ov, cur.target, bk) or_return
+				}
 			}
-			if !grouped { reorder_members_to(ov, cur.target, result_keys[:], alloc) or_return }
+			if !grouped || !had_del { reorder_members_to(ov, cur.target, result_keys[:], alloc) or_return }
 			continue
 		}
 		if cur_kind == .Array && val_type == .Array {
@@ -251,17 +373,21 @@ reorder_members_to :: proc(ov: ^edit.Overlay, target: edit.Handle, keys: []strin
 	return nil
 }
 
-// Extracts provenance keys for matching a query array element back to an `Effective_Element` of `ov`.
+// Extracts provenance keys for matching a query value back to a base node or handle of `ov`.
 @(private = "file")
-array_elem_provenance :: proc "contextless" (ov: ^edit.Overlay, xv: Value) -> (handle_idx: u32, base_node: tape.Node_Index) {
+value_provenance :: proc "contextless" (ov: ^edit.Overlay, xv: Value) -> (handle_idx: u32, base_node: tape.Node_Index) {
 	base_node = tape.NO_NODE
 	if xv.kind == .Overlay {
 		if ob, _, en, ok := resolve_overlay(xv); ok {
+			bn := edit.node_base_container(en)
+			if bn == tape.NO_NODE {
+				bn = en.base_ref if en.base_ref != tape.NO_NODE else en.base
+			}
 			if ob.ov == ov {
 				handle_idx = xv.n
-				base_node = en.base
+				base_node = bn
 			} else if ob.ov.base == ov.base {
-				base_node = en.base
+				base_node = bn
 			}
 		}
 		return
@@ -349,7 +475,7 @@ reconcile_array :: proc(h: ^Heap, ov: ^edit.Overlay, stack: ^[dynamic]Reconcile_
 
 	matched_count := 0
 	for j in 0 ..< new_len {
-		h_idx, b_node := array_elem_provenance(ov, new_vals[j])
+		h_idx, b_node := value_provenance(ov, new_vals[j])
 		found := -1
 		if h_idx != 0 || b_node != tape.NO_NODE {
 			if use_maps {

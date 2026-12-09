@@ -137,7 +137,7 @@ convert :: proc(out: ^[dynamic]u8, letter, modifier: u8, spec: Spec, lay: ^Layou
 	case 'e':      return true, put_number(out, 2, c.mday, spec, '_')
 	case 'F':      return true, put_composite(out, "%Y-%m-%d", spec, lay)
 	case 'g':      y, _ := iso_week(c); return true, put_number(out, 2, (y % 100 + 100) % 100, spec, '0')
-	case 'G':      y, _ := iso_week(c); return true, put_number(out, 1, y, spec, '0')
+	case 'G':      y, _ := iso_week(c); return true, put_number(out, 4, y, spec, '0')
 	case 'H':      return true, put_number(out, 2, c.hour, spec, '0')
 	case 'I':      return true, put_number(out, 2, hour12, spec, '0')
 	case 'j':      return true, put_number(out, 3, c.yday + 1, spec, '0')
@@ -161,7 +161,7 @@ convert :: proc(out: ^[dynamic]u8, letter, modifier: u8, spec: Spec, lay: ^Layou
 	case 'W':      return true, put_number(out, 2, (c.yday - (c.wday - 1 + 7) % 7 + 7) / 7, spec, '0')
 	case 'x':      return true, put_composite(out, "%m/%d/%y", spec, lay)
 	case 'y':      return true, put_number(out, 2, (c.year % 100 + 100) % 100, spec, '0')
-	case 'Y':      return true, put_number(out, 1, c.year, spec, '0')
+	case 'Y':      return true, put_number(out, 4, c.year, spec, '0')
 	case 'z':
 		off := lay.zone.offset
 		if !put_text(out, "-" if off < 0 else "+", {}) {

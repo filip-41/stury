@@ -14,7 +14,7 @@ import "stury:stury"
 @(private)
 handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) {
 	r := tape.Reader{doc = doc}
-	ch, _, cerr := tape.children(r, tape.ROOT, alloc, .All)
+	ch, _, cerr := tape.children(r, tape.ROOT, alloc, .Group)
 	if cerr != nil {
 		serve_write_error(w, id_raw, "INVALID_REQUEST", "failed to inspect request", alloc = alloc)
 		return
@@ -38,7 +38,7 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	}
 
 	for {
-		ck, cv, p := tape.next_child(r, &ch, .All)
+		ck, cv, p := tape.next_child(r, &ch, .Group)
 		if p != .Found { break }
 		k, kok := decode_node_str(doc, ck, alloc)
 		if !kok { serve_write_error(w, id_raw, "INVALID_REQUEST", "invalid request key", alloc = alloc); return }

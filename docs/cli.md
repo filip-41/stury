@@ -213,6 +213,14 @@ Binary output (`--to cbor*`, `--to msgpack*`, `--to arrow*`, `--to parquet`, `--
 
 On columnar formats (`parquet`, `arrow`, `arrow:stream`), column-pruned scans and projection queries skip unread column chunks without decoding or judging their contents; use `stury check` or a full read (`-s` or a whole-row query) to validate every column.
 
+#### Format boundaries and known limitations
+
+- **Rewrite-only formats:** Parquet, Arrow IPC (`arrow`, `arrow:stream`), XLSX, and ODS are read, convert, and rewrite-only; they are not splice-edited by `stury edit` (rewrite whole outputs with `--to` or `fmt`).
+- **Parquet rewrite typing:** Writing Parquet maps values through stury's core data model, so rewriting an existing Parquet file normalizes narrow and temporal types (such as `date32`, `int8`, `float32`, and `map`).
+- **Arrow IPC:** Dictionary-encoded batches are not supported.
+- **XML/HTML attributes on conversion:** XML and HTML attributes drop when converting to JSON (and other targets without attribute support); pass `fmt --facts` to report dropped facts on stderr, or project attributes explicitly with `.&attr` / `.@attrs`.
+- **Record-level streaming:** Streaming is record-level (NDJSON, `--seq`, CSV/TSV, multi-doc YAML, CBOR/MessagePack sequences, Parquet row groups), not arbitrary single-document input streaming. Single-document inputs are loaded whole.
+
 #### Table and Markdown output (`--to table`, `--to markdown`)
 
 Both renderers collect output values into a grid, auto-aligning numeric columns to the right:
@@ -270,7 +278,7 @@ Passing `--xml-arrays`, `--unread-entities`, `--yaml-schema`, `--merge-keys`, or
 | Option | Behaviour |
 | --- | --- |
 | `--jsonpath` | Evaluate an RFC 9535 JSONPath query instead of a jq filter (default query `$`). Supports `length`, `count`, `match`, `search`, `value`, I-Regexp patterns, and normalized paths under `--where`. Cannot combine with `--with`, `--sql`, `--xpath`, `--css`, `-n`, `-R` (outside `--follow`), `-s`, `--stream`, `--each`, `--arg*`, `-L`, or `--skip-bad`/`--quarantine` (outside `--follow`). |
-| `--sql` | Evaluate a read-only stateless SQL query (`WITH [RECURSIVE]` CTEs, `SELECT [DISTINCT]`, `FROM input`/`_`/`'file'`/`--with`/subqueries/`UNNEST(...) [WITH ORDINALITY]`/`LATERAL`/`PIVOT`/`UNPIVOT`, `INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS`/`SEMI`/`ANTI` `JOIN` with `ON`/`USING`, `WHERE`, `GROUP BY`, `HAVING`, window functions `OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS\|RANGE ...])` (`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, `NTILE`, `PERCENT_RANK`, `CUME_DIST`, and aggregate windows), correlated/scalar/`IN`/`EXISTS` subqueries, `UNION`/`INTERSECT`/`EXCEPT`, `ORDER BY [NULLS FIRST|LAST]`, `LIMIT` / `OFFSET`, `DESCRIBE` / `SUMMARIZE`, strict types with SQL 3-valued `NULL`, aggregate functions including `MEDIAN`, scalar/math/string/ISO-8601 date/JSON functions, `--arg`/`--argjson` `$params`, and embedded `~jq`/`~jsonpath`/`~css`/`~xpath`/`~sql`). Framed inputs (CSV, NDJSON, etc.) feed one row object per record into `FROM ~jq(...)`; pass `-s`/`--slurp` to collect rows into a single array first. Cannot combine with `--jsonpath`, `--xpath`, `--css`, `--stream`, `--raw-input`, `--each`, or non-query subcommands other than `check --filter`. |
+| `--sql` | Evaluate a read-only, in-memory stateless SQL subset designed for joining and reshaping config and data files (`WITH [RECURSIVE]` CTEs, `SELECT [DISTINCT]`, `FROM input`/`_`/`'file'`/`--with`/subqueries/`UNNEST(...) [WITH ORDINALITY]`/`LATERAL`/`PIVOT`/`UNPIVOT`, `INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS`/`SEMI`/`ANTI` `JOIN` with `ON`/`USING`, `WHERE`, `GROUP BY`, `HAVING`, window functions `OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS\|RANGE ...])` (`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, `NTILE`, `PERCENT_RANK`, `CUME_DIST`, and aggregate windows), correlated/scalar/`IN`/`EXISTS` subqueries, `UNION`/`INTERSECT`/`EXCEPT`, `ORDER BY [NULLS FIRST|LAST]`, `LIMIT` / `OFFSET`, `DESCRIBE` / `SUMMARIZE`, strict types with SQL 3-valued `NULL`, aggregate functions including `MEDIAN`, scalar/math/string/ISO-8601 date/JSON functions, `--arg`/`--argjson` `$params`, and embedded `~jq`/`~jsonpath`/`~css`/`~xpath`/`~sql`). No spill-to-disk and no native `DECIMAL` or `TIMESTAMP` types (dates/times are handled as ISO-8601 strings); use a dedicated analytical engine such as DuckDB for heavy analytics. Framed inputs (CSV, NDJSON, etc.) feed one row object per record into `FROM ~jq(...)`; pass `-s`/`--slurp` to collect rows into a single array first. Cannot combine with `--jsonpath`, `--xpath`, `--css`, `--stream`, `--raw-input`, `--each`, or non-query subcommands other than `check --filter`. |
 | `--xpath` | Evaluate a W3C XPath 1.0 query over XML, HTML, or any parsed document (honoring HTML ASCII case folding, `-c`, `-r`, `--to`, `--root`, `--each`, multi-file, and stdin). Mutually exclusive with `--jsonpath`, `--sql`, and `--css`. |
 | `--xpath-ns P=URI` | Bind XML namespace prefix `P` to `URI` for `--xpath` queries (repeatable). Requires `--xpath`. |
 | `--css` | Evaluate a CSS selector query with optional `pup`-style display specifiers (`text{}`, `attr{name}`, `json{}`, `html{}`) over HTML or XML documents (e.g. `stury --css 'a.nav json{}' page.html`). Mutually exclusive with `--jsonpath`, `--sql`, and `--xpath`. |
@@ -284,7 +292,7 @@ Passing `--xml-arrays`, `--unread-entities`, `--yaml-schema`, `--merge-keys`, or
 | `--no-filename` | Suppress the `FILE:` prefix of `--each` (required when combining `--each` with binary `--to`). |
 | `-g GLOB`, `--glob GLOB` | Repeatable gitignore-syntax glob filter when walking directories (`*`, `?`, `[...]`, `**`, leading `!` to exclude, trailing `/` for directories only, leading/internal `/` anchored to the walk root). Positive globs override extension filtering; excluding globs skip matching files or whole directories. |
 | `--files-from FILE` | Read input paths (newline- or NUL-separated; empty lines skipped) from `FILE`, or `-` for standard input, appended after positional `FILE` arguments. |
-| `--no-ignore` | Do not honour `.gitignore`, `.git/info/exclude`, or global git excludes when walking directories inside a git work tree. |
+| `--no-ignore` | Disable `.gitignore`, `.ignore`, `.sturyignore`, `.git/info/exclude`, and global git excludes when walking directories; `[files].exclude` from `stury.toml` is still honoured. |
 | `--explain` | Print the resolved format, framing, demand analysis, chosen execution route, active optimization hint, and routing reasons to stderr, then run normally. |
 | `--plan-out FILE` | Write the chosen execution plan pin (`route`, `framing`, `parallel`, `hint`, `demand_kind`, `format`) as compact JSON to `FILE` (atomically, or `/dev/stdout` / `/dev/stderr`). |
 | `--plan-file FILE` | Verify that the chosen execution plan matches the JSON pin in `FILE`; on mismatch, print the diff to stderr and exit `1` without running. |
@@ -300,7 +308,7 @@ Passing `--xml-arrays`, `--unread-entities`, `--yaml-schema`, `--merge-keys`, or
 | --- | --- |
 | `--threads N` | Worker thread count (`N >= 1`). Default scales automatically up to available cores on large inputs and multi-file runs; `--threads 1` runs purely on the calling thread. Output order and exit status are identical at every `N`. |
 | `--max-depth N` | Maximum container nesting depth (positive 32-bit integer; default `10000`). |
-| `--max-memory N` | Maximum heap memory budget in bytes for query evaluation (unlimited by default). |
+| `--max-memory N` | Maximum heap memory budget in bytes for query evaluation (unlimited by default; decompression defaults to 256 MiB). In parallel runs, applies per worker; memory-mapped (`mmap`) input files do not count toward the heap budget. |
 | `--max-steps N` | Maximum VM step budget for query evaluation (unlimited by default). |
 | `--max-nodes N` | Maximum tape node count per document (unlimited by default). |
 
@@ -363,10 +371,10 @@ Validates every named file (or stdin) without running a filter. Prints nothing o
 
 `--report json|sarif|github|gitlab|junit` is supported across `check`, `check --filter` (`schema check`), `diff --compat` (`schema diff --compat`, `diff --shape --compat`), `fmt --check`, and `edit --check`. Passing `--report` on unsupported combinations (such as `fmt` or `edit` without `--check`, `diff` without `--compat`, `--diff` with structured CI reports, or `basic`/`problem` on `fmt`/`edit`/`diff`) exits `2`.
 
-**GitHub Action (`action.yml`):**
+**GitHub Action (`action.yml`):** Pin to a release tag (e.g. `v0.4.1`):
 
 ```yaml
-- uses: filip-41/stury@v0
+- uses: filip-41/stury@v0.4.1
   with:
     command: check                 # omit to only install stury on PATH
     args: --schema schemas/config.json config/
@@ -563,6 +571,7 @@ stury completions fish > ~/.config/fish/completions/stury.fish
 | `3` | jq, JSONPath, SQL, XPath, or CSS compile error. |
 | `4` | No output produced under `-e`. |
 | `5` | Parse error, runtime filter error, edit refusal, budget exceeded, or skipped bad records under `--skip-bad`. |
+| `141` | Terminated by `SIGPIPE` (broken output pipe, e.g. piped to `head`), matching jq. |
 | `N` | Explicit exit code passed to `halt_error(N)`. |
 
 ## Differences from jq 1.8.2

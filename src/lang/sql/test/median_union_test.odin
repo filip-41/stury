@@ -1,5 +1,6 @@
 package sql_tests
 
+import "core:strings"
 import "core:testing"
 import "stury:formats/json"
 import "stury:lib/query"
@@ -296,5 +297,449 @@ sql_union_and_union_all :: proc(t: ^testing.T) {
 		defer sql.destroy_program(p6)
 		n1, ok1 := query.aux_named_for(&p6.doc_plan, "u1.ndjson")
 		testing.expect(t, ok1 && !n1.has_max_records, "$param reference must leave aux unbounded")
+	}
+}
+
+@(test)
+sql_percent_rank_and_cume_dist :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Partitioned PERCENT_RANK and CUME_DIST with ties, distinct values, and a single-row partition.
+	run_sql_check(
+		t,
+		`SELECT g, v,
+		        ROUND(PERCENT_RANK() OVER (PARTITION BY g ORDER BY v), 4) AS pr,
+		        CUME_DIST() OVER (PARTITION BY g ORDER BY v) AS cd
+		 FROM _ ORDER BY g, v`,
+		`[
+			{"g":"a","v":10},
+			{"g":"a","v":10},
+			{"g":"a","v":20},
+			{"g":"a","v":30},
+			{"g":"b","v":42},
+			{"g":"c","v":1},
+			{"g":"c","v":2},
+			{"g":"c","v":3},
+			{"g":"c","v":4},
+			{"g":"c","v":5}
+		]`,
+		{
+			`{"g":"a","v":10,"pr":0,"cd":0.5}`,
+			`{"g":"a","v":10,"pr":0,"cd":0.5}`,
+			`{"g":"a","v":20,"pr":0.6667,"cd":0.75}`,
+			`{"g":"a","v":30,"pr":1,"cd":1}`,
+			`{"g":"b","v":42,"pr":0,"cd":1}`,
+			`{"g":"c","v":1,"pr":0,"cd":0.2}`,
+			`{"g":"c","v":2,"pr":0.25,"cd":0.4}`,
+			`{"g":"c","v":3,"pr":0.5,"cd":0.6}`,
+			`{"g":"c","v":4,"pr":0.75,"cd":0.8}`,
+			`{"g":"c","v":5,"pr":1,"cd":1}`,
+		},
+	)
+
+	// Without ORDER BY, all rows in each partition are peers: PERCENT_RANK = 0, CUME_DIST = 1.
+	run_sql_check(
+		t,
+		`SELECT v, PERCENT_RANK() OVER (), CUME_DIST() OVER () FROM _ ORDER BY v`,
+		`[{"v":1},{"v":2},{"v":3}]`,
+		{
+			`{"v":1,"percent_rank":0,"cume_dist":1}`,
+			`{"v":2,"percent_rank":0,"cume_dist":1}`,
+			`{"v":3,"percent_rank":0,"cume_dist":1}`,
+		},
+	)
+
+	// DESC order and NULL peer handling.
+	run_sql_check(
+		t,
+		`SELECT v,
+		        ROUND(PERCENT_RANK() OVER (ORDER BY v DESC NULLS LAST), 4) AS pr,
+		        CUME_DIST() OVER (ORDER BY v DESC NULLS LAST) AS cd
+		 FROM _ ORDER BY v DESC NULLS LAST`,
+		`[{"v":30},{"v":10},{"v":null},{"v":null}]`,
+		{
+			`{"v":30,"pr":0,"cd":0.25}`,
+			`{"v":10,"pr":0.3333,"cd":0.5}`,
+			`{"v":null,"pr":0.6667,"cd":1}`,
+			`{"v":null,"pr":0.6667,"cd":1}`,
+		},
+	)
+
+	// Exact unrounded float values (e.g. 0.25, 0.5, 0.75).
+	run_sql_check(
+		t,
+		`SELECT v, PERCENT_RANK() OVER (ORDER BY v) AS pr, CUME_DIST() OVER (ORDER BY v) AS cd
+		 FROM _ ORDER BY v`,
+		`[{"v":1},{"v":2},{"v":3},{"v":4},{"v":5}]`,
+		{
+			`{"v":1,"pr":0,"cd":0.2}`,
+			`{"v":2,"pr":0.25,"cd":0.4}`,
+			`{"v":3,"pr":0.5,"cd":0.6}`,
+			`{"v":4,"pr":0.75,"cd":0.8}`,
+			`{"v":5,"pr":1,"cd":1}`,
+		},
+	)
+}
+
+@(test)
+sql_intersect_and_except :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// INTERSECT (default DISTINCT) and INTERSECT DISTINCT: deduplicates and adopts lead column names.
+	run_sql_check(
+		t,
+		`SELECT a AS x FROM t1 INTERSECT SELECT b FROM t2 ORDER BY x`,
+		`[]`,
+		{`{"x":2}`, `{"x":3}`},
+		aux_names = {"t1", "t2"},
+		aux_jsons = {
+			`[{"a":1},{"a":2},{"a":2},{"a":2},{"a":3}]`,
+			`[{"b":2},{"b":2},{"b":3},{"b":4}]`,
+		},
+	)
+	run_sql_check(
+		t,
+		`SELECT a AS x FROM t1 INTERSECT DISTINCT SELECT b FROM t2 ORDER BY x`,
+		`[]`,
+		{`{"x":2}`, `{"x":3}`},
+		aux_names = {"t1", "t2"},
+		aux_jsons = {
+			`[{"a":1},{"a":2},{"a":2},{"a":3}]`,
+			`[{"b":2},{"b":2},{"b":3},{"b":4}]`,
+		},
+	)
+
+	// INTERSECT ALL: multiset intersection min(count_left, count_right).
+	run_sql_check(
+		t,
+		`SELECT a AS x FROM t1 INTERSECT ALL SELECT b FROM t2 ORDER BY x`,
+		`[]`,
+		{`{"x":2}`, `{"x":2}`, `{"x":3}`},
+		aux_names = {"t1", "t2"},
+		aux_jsons = {
+			`[{"a":1},{"a":2},{"a":2},{"a":2},{"a":3}]`,
+			`[{"b":2},{"b":2},{"b":3},{"b":3},{"b":4}]`,
+		},
+	)
+
+	// EXCEPT (default DISTINCT) and EXCEPT DISTINCT.
+	run_sql_check(
+		t,
+		`SELECT a AS x FROM t1 EXCEPT SELECT b FROM t2 ORDER BY x`,
+		`[]`,
+		{`{"x":1}`, `{"x":4}`},
+		aux_names = {"t1", "t2"},
+		aux_jsons = {
+			`[{"a":1},{"a":1},{"a":2},{"a":2},{"a":4}]`,
+			`[{"b":2},{"b":3}]`,
+		},
+	)
+	run_sql_check(
+		t,
+		`SELECT a AS x FROM t1 EXCEPT DISTINCT SELECT b FROM t2 ORDER BY x`,
+		`[]`,
+		{`{"x":1}`},
+		aux_names = {"t1", "t2"},
+		aux_jsons = {
+			`[{"a":1},{"a":1},{"a":2}]`,
+			`[{"b":2},{"b":3}]`,
+		},
+	)
+
+	// EXCEPT ALL: multiset difference max(0, count_left - count_right).
+	run_sql_check(
+		t,
+		`SELECT a AS x FROM t1 EXCEPT ALL SELECT b FROM t2 ORDER BY x`,
+		`[]`,
+		{`{"x":1}`, `{"x":1}`, `{"x":2}`, `{"x":4}`},
+		aux_names = {"t1", "t2"},
+		aux_jsons = {
+			`[{"a":1},{"a":1},{"a":2},{"a":2},{"a":2},{"a":3},{"a":4}]`,
+			`[{"b":2},{"b":2},{"b":3},{"b":3},{"b":5}]`,
+		},
+	)
+
+	// Standard SQL precedence: INTERSECT binds tighter than UNION and EXCEPT.
+	// A UNION B INTERSECT C == A UNION (B INTERSECT C) = {1} UNION ({2,3} INTERSECT {3,4}) = {1, 3}.
+	run_sql_check(
+		t,
+		`SELECT v FROM a UNION SELECT v FROM b INTERSECT SELECT v FROM c ORDER BY v`,
+		`[]`,
+		{`{"v":1}`, `{"v":3}`},
+		aux_names = {"a", "b", "c"},
+		aux_jsons = {`[{"v":1}]`, `[{"v":2},{"v":3}]`, `[{"v":3},{"v":4}]`},
+	)
+	// Parentheses override precedence: (A UNION B) INTERSECT C = {1,2,3} INTERSECT {3,4} = {3}.
+	run_sql_check(
+		t,
+		`(SELECT v FROM a UNION SELECT v FROM b) INTERSECT SELECT v FROM c ORDER BY v`,
+		`[]`,
+		{`{"v":3}`},
+		aux_names = {"a", "b", "c"},
+		aux_jsons = {`[{"v":1}]`, `[{"v":2},{"v":3}]`, `[{"v":3},{"v":4}]`},
+	)
+	// A EXCEPT B INTERSECT C == A EXCEPT (B INTERSECT C) = {1,2} EXCEPT ({1,2} INTERSECT {2,3}) = {1}.
+	run_sql_check(
+		t,
+		`SELECT v FROM a EXCEPT SELECT v FROM b INTERSECT SELECT v FROM c ORDER BY v`,
+		`[]`,
+		{`{"v":1}`},
+		aux_names = {"a", "b", "c"},
+		aux_jsons = {`[{"v":1},{"v":2}]`, `[{"v":1},{"v":2}]`, `[{"v":2},{"v":3}]`},
+	)
+	// Parentheses override: (A EXCEPT B) INTERSECT C = {} INTERSECT {2,3} = {}.
+	run_sql_check(
+		t,
+		`(SELECT v FROM a EXCEPT SELECT v FROM b) INTERSECT SELECT v FROM c ORDER BY v`,
+		`[]`,
+		{},
+		aux_names = {"a", "b", "c"},
+		aux_jsons = {`[{"v":1},{"v":2}]`, `[{"v":1},{"v":2}]`, `[{"v":2},{"v":3}]`},
+	)
+	// Left-associativity of UNION and EXCEPT at the same precedence level:
+	// (A EXCEPT B) UNION C = ({1,2} EXCEPT {2}) UNION {2} = {1, 2}.
+	run_sql_check(
+		t,
+		`SELECT v FROM a EXCEPT SELECT v FROM b UNION SELECT v FROM c ORDER BY v`,
+		`[]`,
+		{`{"v":1}`, `{"v":2}`},
+		aux_names = {"a", "b", "c"},
+		aux_jsons = {`[{"v":1},{"v":2}]`, `[{"v":2}]`, `[{"v":2}]`},
+	)
+	// (A UNION B) EXCEPT C = ({1} UNION {2}) EXCEPT {1} = {2}.
+	run_sql_check(
+		t,
+		`SELECT v FROM a UNION SELECT v FROM b EXCEPT SELECT v FROM c ORDER BY v`,
+		`[]`,
+		{`{"v":2}`},
+		aux_names = {"a", "b", "c"},
+		aux_jsons = {`[{"v":1}]`, `[{"v":2}]`, `[{"v":1}]`},
+	)
+	// Chained INTERSECT and EXCEPT: ((A INTERSECT B) INTERSECT C) and ((A EXCEPT B) EXCEPT C).
+	run_sql_check(
+		t,
+		`SELECT v FROM a INTERSECT SELECT v FROM b INTERSECT SELECT v FROM c ORDER BY v`,
+		`[]`,
+		{`{"v":2}`},
+		aux_names = {"a", "b", "c"},
+		aux_jsons = {`[{"v":1},{"v":2},{"v":3}]`, `[{"v":2},{"v":3},{"v":4}]`, `[{"v":0},{"v":2}]`},
+	)
+	run_sql_check(
+		t,
+		`SELECT v FROM a EXCEPT SELECT v FROM b EXCEPT SELECT v FROM c ORDER BY v`,
+		`[]`,
+		{`{"v":3}`},
+		aux_names = {"a", "b", "c"},
+		aux_jsons = {`[{"v":1},{"v":2},{"v":3}]`, `[{"v":1}]`, `[{"v":2}]`},
+	)
+
+	// Compound ORDER BY + LIMIT + OFFSET on INTERSECT / EXCEPT, plus unordered LIMIT / OFFSET and LIMIT 0.
+	run_sql_check(
+		t,
+		`SELECT a FROM t1 INTERSECT SELECT b FROM t2 ORDER BY a DESC LIMIT 2 OFFSET 1`,
+		`[]`,
+		{`{"a":3}`, `{"a":2}`},
+		aux_names = {"t1", "t2"},
+		aux_jsons = {`[{"a":1},{"a":2},{"a":3},{"a":4}]`, `[{"b":2},{"b":3},{"b":4},{"b":5}]`},
+	)
+	run_sql_check(
+		t,
+		`SELECT a FROM t1 EXCEPT SELECT b FROM t2 LIMIT 1 OFFSET 1`,
+		`[]`,
+		{`{"a":3}`},
+		aux_names = {"t1", "t2"},
+		aux_jsons = {`[{"a":1},{"a":2},{"a":3},{"a":4}]`, `[{"b":2}]`},
+	)
+	run_sql_check(
+		t,
+		`SELECT a FROM t1 INTERSECT SELECT b FROM t2 LIMIT 0`,
+		`[]`,
+		{},
+		aux_names = {"t1", "t2"},
+		aux_jsons = {`[{"a":1},{"a":2}]`, `[{"b":1},{"b":2}]`},
+	)
+
+	// Parenthesized branch ORDER BY/LIMIT applies before outer INTERSECT.
+	run_sql_check(
+		t,
+		`(SELECT v FROM a UNION SELECT v FROM b ORDER BY v ASC LIMIT 2) INTERSECT SELECT v FROM c ORDER BY v`,
+		`[]`,
+		{`{"v":2}`},
+		aux_names = {"a", "b", "c"},
+		aux_jsons = {`[{"v":1},{"v":3}]`, `[{"v":2},{"v":4}]`, `[{"v":2},{"v":3}]`},
+	)
+
+	// NULL equality in set operations (NULL == NULL, missing field == NULL, multi-column NULLs).
+	run_sql_check(
+		t,
+		`SELECT a, b FROM t1 INTERSECT SELECT c, d FROM t2 ORDER BY a NULLS FIRST, b NULLS FIRST`,
+		`[]`,
+		{`{"a":null,"b":1}`, `{"a":1,"b":null}`},
+		aux_names = {"t1", "t2"},
+		aux_jsons = {
+			`[{"a":null,"b":1},{"a":null,"b":1},{"a":1,"b":null},{"a":2,"b":3}]`,
+			`[{"c":null,"d":1},{"c":1},{"c":9,"d":9}]`,
+		},
+	)
+	run_sql_check(
+		t,
+		`SELECT a FROM t1 INTERSECT ALL SELECT b FROM t2 ORDER BY a NULLS FIRST`,
+		`[]`,
+		{`{"a":null}`, `{"a":null}`, `{"a":1}`},
+		aux_names = {"t1", "t2"},
+		aux_jsons = {
+			`[{"a":null},{"a":null},{"a":null},{"a":1}]`,
+			`[{"b":null},{},{"b":1},{"b":1}]`,
+		},
+	)
+	run_sql_check(
+		t,
+		`SELECT a FROM t1 EXCEPT SELECT b FROM t2 ORDER BY a NULLS FIRST`,
+		`[]`,
+		{`{"a":2}`},
+		aux_names = {"t1", "t2"},
+		aux_jsons = {
+			`[{"a":null},{"a":null},{"a":1},{"a":2}]`,
+			`[{"b":null},{"b":1}]`,
+		},
+	)
+	run_sql_check(
+		t,
+		`SELECT a FROM t1 EXCEPT ALL SELECT b FROM t2 ORDER BY a NULLS FIRST`,
+		`[]`,
+		{`{"a":null}`, `{"a":2}`},
+		aux_names = {"t1", "t2"},
+		aux_jsons = {
+			`[{"a":null},{"a":null},{"a":1},{"a":2}]`,
+			`[{"b":null},{"b":1},{"b":1}]`,
+		},
+	)
+
+	// SELECT * remaps differing column names positionally across INTERSECT/EXCEPT.
+	run_sql_check(
+		t,
+		`SELECT * FROM t1 INTERSECT SELECT * FROM t2 ORDER BY a`,
+		`[]`,
+		{`{"a":2,"b":"y"}`},
+		aux_names = {"t1", "t2"},
+		aux_jsons = {
+			`[{"a":1,"b":"x"},{"a":2,"b":"y"}]`,
+			`[{"p":2,"q":"y"},{"p":3,"q":"z"}]`,
+		},
+	)
+
+	// Inside CTE and derived subquery.
+	run_sql_check(
+		t,
+		`WITH common AS (SELECT v FROM t1 INTERSECT SELECT v FROM t2)
+		 SELECT v FROM common EXCEPT SELECT 2 ORDER BY v`,
+		`[]`,
+		{`{"v":3}`},
+		aux_names = {"t1", "t2"},
+		aux_jsons = {`[{"v":1},{"v":2},{"v":3}]`, `[{"v":2},{"v":3},{"v":4}]`},
+	)
+
+	// Compile-time column count mismatch for INTERSECT and EXCEPT.
+	for bad in ([?]string{
+		`SELECT 1, 2 INTERSECT SELECT 3`,
+		`SELECT 1, 2 EXCEPT SELECT 3`,
+		`SELECT 1 UNION SELECT 2 INTERSECT SELECT 3, 4`,
+		`SELECT 1, 2 UNION SELECT 3 INTERSECT SELECT 4`,
+		`WITH RECURSIVE r(n) AS (SELECT 1 INTERSECT SELECT n FROM r) SELECT * FROM r`,
+		`WITH RECURSIVE r(n) AS (SELECT 1 EXCEPT SELECT n FROM r) SELECT * FROM r`,
+	}) {
+		p, cerr := sql.compile(bad)
+		defer sql.destroy_compile_error(&cerr)
+		defer sql.destroy_program(p)
+		testing.expect_value(t, cerr.kind, sql.Error_Kind.Semantic)
+	}
+
+	// Runtime column count mismatch with SELECT * fails cleanly.
+	{
+		prog, cerr := sql.compile(`SELECT * FROM t1 INTERSECT SELECT * FROM t2`, {aux_names = {"t1", "t2"}})
+		defer sql.destroy_compile_error(&cerr)
+		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		defer sql.destroy_program(prog)
+
+		h: query.Heap
+		query.heap_init(&h, context.allocator)
+		defer {
+			testing.expect_value(t, query.heap_live(&h), u64(0))
+			query.heap_destroy(&h)
+		}
+		d1, _ := json.build(transmute([]u8)string(`[{"a":1,"b":2}]`), .Json, {}, context.allocator)
+		d2, _ := json.build(transmute([]u8)string(`[{"x":1}]`), .Json, {}, context.allocator)
+		v1, _ := query.document_value(&h, d1, true)
+		v2, _ := query.document_value(&h, d2, true)
+		defer query.release(&h, v1)
+		defer query.release(&h, v2)
+		aux := []sql.Aux_Table{{name = "t1", value = v1}, {name = "t2", value = v2}}
+
+		col := Collected{h = &h, alloc = context.allocator}
+		defer destroy_collected(&col)
+		run: sql.Run
+		testing.expect_value(t, sql.run_init(&run, prog, &h, aux), sql.Run_End.Done)
+		defer sql.run_destroy(&run)
+		testing.expect_value(t, sql.run_finish(&run, collect_cb, &col), sql.Run_End.Failed)
+	}
+
+	// Static aux record-cap propagation must remain unbounded for INTERSECT / EXCEPT.
+	for q in ([?]string{
+		`SELECT a FROM 'u1.ndjson' INTERSECT SELECT a FROM 'u2.ndjson' LIMIT 10`,
+		`SELECT a FROM 'u1.ndjson' EXCEPT SELECT a FROM 'u2.ndjson' LIMIT 10`,
+	}) {
+		p, e := sql.compile(q)
+		testing.expect_value(t, e.kind, sql.Error_Kind.None)
+		defer sql.destroy_program(p)
+		n1, ok1 := query.aux_named_for(&p.doc_plan, "u1.ndjson")
+		testing.expect(t, ok1 && !n1.has_max_records, q)
+	}
+}
+
+@(test)
+sql_func_error_messages :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	Case :: struct {
+		sql:      string,
+		want_msg: string,
+	}
+	cases := [?]Case{
+		{`SELECT FOO(1) FROM _`, `unknown SQL function 'FOO'`},
+		{`SELECT my_func(a, b) FROM _`, `unknown SQL function 'my_func'`},
+		{`SELECT SUBSTR('abc') FROM _`, `SQL function 'SUBSTR' expects 2 or 3 arguments, got 1`},
+		{`SELECT SUBSTR('abc', 1, 2, 3) FROM _`, `SQL function 'SUBSTR' expects 2 or 3 arguments, got 4`},
+		{`SELECT LOWER() FROM _`, `SQL function 'LOWER' expects 1 argument, got 0`},
+		{`SELECT LOWER('a', 'b') FROM _`, `SQL function 'LOWER' expects 1 argument, got 2`},
+		{`SELECT REPLACE('a', 'b') FROM _`, `SQL function 'REPLACE' expects 3 arguments, got 2`},
+		{`SELECT RANK(1) OVER () FROM _`, `SQL function 'RANK' expects 0 arguments, got 1`},
+		{`SELECT PERCENT_RANK(1) OVER () FROM _`, `SQL function 'PERCENT_RANK' expects 0 arguments, got 1`},
+		{`SELECT CUME_DIST(1, 2) OVER () FROM _`, `SQL function 'CUME_DIST' expects 0 arguments, got 2`},
+		{`SELECT COALESCE() FROM _`, `SQL function 'COALESCE' expects at least 1 argument, got 0`},
+		{`SELECT CONCAT_WS(',') FROM _`, `SQL function 'CONCAT_WS' expects at least 2 arguments, got 1`},
+		{`SELECT LAG() OVER () FROM _`, `SQL function 'LAG' expects 1 to 3 arguments, got 0`},
+		{`SELECT LAG(a, 1, 0, 9) OVER () FROM _`, `SQL function 'LAG' expects 1 to 3 arguments, got 4`},
+		{`SELECT LOWER(a) OVER () FROM _`, `SQL function 'LOWER' cannot be used as a window function`},
+		{`SELECT PERCENT_RANK() FROM _`, `window function 'PERCENT_RANK' requires an OVER clause`},
+		{`SELECT CUME_DIST() FROM _`, `window function 'CUME_DIST' requires an OVER clause`},
+	}
+
+	for c in cases {
+		p, cerr := sql.compile(c.sql)
+		defer sql.destroy_compile_error(&cerr)
+		defer sql.destroy_program(p)
+		testing.expect(t, p == nil, c.sql)
+		testing.expect_value(t, cerr.kind, sql.Error_Kind.Semantic)
+		testing.expect(t, cerr.message_owned, c.sql)
+		testing.expect_value(t, cerr.message, c.want_msg)
+	}
+
+	// Substring check: unknown-function errors retain "unknown SQL function".
+	{
+		p, cerr := sql.compile(`SELECT NO_SUCH_FN(x) FROM _`)
+		defer sql.destroy_compile_error(&cerr)
+		defer sql.destroy_program(p)
+		testing.expect(t, strings.contains(cerr.message, "unknown SQL function"))
+		testing.expect(t, strings.contains(cerr.message, "NO_SUCH_FN"))
 	}
 }

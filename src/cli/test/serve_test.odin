@@ -17,7 +17,7 @@ import "stury:cli"
 import "stury:testkit"
 
 // Serializes live `stury serve` tests that share the process-wide stop flag / signal handlers.
-@(private = "file")
+@(private = "package")
 serve_test_lock: sync.Mutex
 
 @(private = "file")

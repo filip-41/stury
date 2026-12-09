@@ -283,6 +283,10 @@ Set_Op_Kind :: enum u8 {
 	None,
 	Union,
 	Union_All,
+	Intersect,
+	Intersect_All,
+	Except,
+	Except_All,
 }
 
 @(private)
@@ -447,6 +451,8 @@ Func_Kind :: enum u8 {
 	Row_Number,
 	Rank,
 	Dense_Rank,
+	Percent_Rank,
+	Cume_Dist,
 	Ntile,
 	Lag,
 	Lead,

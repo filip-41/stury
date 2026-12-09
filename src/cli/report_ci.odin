@@ -52,6 +52,8 @@ CI_Report :: struct {
 	target_idx:      map[string]int,
 	findings:        [dynamic]CI_Finding,
 	baselined_count: int,
+	omitted_errors:  int,  // active error findings dropped by `--max-errors` before recording
+	truncated:       bool, // true when diagnostics were capped by `--max-errors`
 	keep_snippets:   bool,
 	arena:           mem.Dynamic_Arena,
 	arena_ready:     bool,
@@ -109,6 +111,8 @@ ci_report_reset :: proc(r: ^CI_Report) {
 	clear(&r.target_idx)
 	clear(&r.findings)
 	r.baselined_count = 0
+	r.omitted_errors = 0
+	r.truncated = false
 	if r.arena_ready {
 		mem.dynamic_arena_reset(&r.arena)
 	}
@@ -491,5 +495,7 @@ ci_report_merge :: proc(dst: ^CI_Report, src: ^CI_Report) -> bool {
 			return false
 		}
 	}
+	dst.omitted_errors += src.omitted_errors
+	dst.truncated = dst.truncated || src.truncated
 	return true
 }

@@ -136,10 +136,10 @@ plan_anchor_reorder :: proc(cx: ^Cx, c: u32, items: []Item, removed: []bool, ord
 	return nil
 }
 
-// Anchor unsharing (`opts.reflow == true`): strips `&name` from `a`, moves `&name` and the original value to
-// the first unedited surviving alias (so other aliases keep their original value), and unfreezes `a`.
+// Anchor unsharing (`opts.reflow == true`): strips `&name` from `a` (when `strip_source` is true), moves `&name`
+// and the original value to the first unedited surviving alias (so other aliases keep their original value), and unfreezes `a`.
 @(private)
-unshare_anchor :: proc(cx: ^Cx, a: u32) -> Edit_Error {
+unshare_anchor :: proc(cx: ^Cx, a: u32, strip_source := true) -> Edit_Error {
 	if a in cx.unshared { return nil }
 	if _, merr := map_insert(&cx.unshared, a, struct{}{}); merr != nil { return merr }
 	doc, nodes := cx.doc, cx.doc.nodes
@@ -188,7 +188,9 @@ unshare_anchor :: proc(cx: ^Cx, a: u32) -> Edit_Error {
 		if ma.alias_lo < first_lo { first_lo, first_u, first_ma = ma.alias_lo, NIL, midx }
 	}
 
-	strip_anchor_fact(cx, root_a, af) or_return
+	if strip_source {
+		strip_anchor_fact(cx, root_a, af) or_return
+	}
 
 	// Move original value (with `&anch_name` if >= 2 unedited aliases or raw alias writes exist) to first surviving alias.
 	if live_count > 0 {
@@ -225,6 +227,23 @@ unshare_anchor :: proc(cx: ^Cx, a: u32) -> Edit_Error {
 		j += 1
 	}
 	_ = anch_name
+	return nil
+}
+
+// Unshares (under `--reflow`) or refuses any live-aliased anchor within `root`'s subtree
+// before `root` is deleted or replaced whole.
+@(private)
+unshare_or_refuse_subtree_anchors :: proc(cx: ^Cx, root: u32, detail: string) -> Edit_Error {
+	if len(cx.frozen) == 0 { return nil }
+	end := root + subtree_len(cx.doc, tape.Node_Index(root))
+	for j := root; j < end; j += 1 {
+		if cx.frozen[j] != .Anchored { continue }
+		if _, _, has_a := anchor_name_of(cx.doc, j); !has_a { continue }
+		if !cx.opts.reflow {
+			return edit.refuse(.Alias_Edit_Requires_Reflow, detail, tape.Node_Index(j), cx.lo[j])
+		}
+		unshare_anchor(cx, j, strip_source = false) or_return
+	}
 	return nil
 }
 

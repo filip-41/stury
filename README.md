@@ -73,7 +73,7 @@ uv tool install stury               # or: pipx install stury
 uvx stury '.version' package.json   # run once without installing
 ```
 
-Release archives are on [GitHub Releases](https://github.com/filip-41/stury/releases). See [docs/install.md](docs/install.md) for Linux packages, Docker, Nix, Windows, CI actions, and building from source.
+Release archives (including Windows zips and Linux `.deb`/`.rpm`/`.apk`/static `musl` tarballs) are on [GitHub Releases](https://github.com/filip-41/stury/releases). See [docs/install.md](docs/install.md) for Linux packages, Docker/OCI, Nix, CI integrations, and building from source.
 
 ---
 
@@ -346,7 +346,9 @@ jq 1.8.2's answers, messages, and exit codes are the baseline ([src/lang/jq/dive
 
 ## Performance
 
-`stury` ships as a single native binary. Validation does not allocate, selective queries skip unread fields, `stury edit` copies untouched byte ranges directly, and large streams scale across cores automatically. Methodology and figures are in [docs/benchmarks.md](docs/benchmarks.md).
+`stury` ships as a single native binary. Validation does not allocate, selective queries skip unread fields, `stury edit` copies untouched byte ranges directly, and large streams scale across cores automatically.
+
+Methodology, caveats, and figures are in [docs/benchmarks.md](docs/benchmarks.md). Reported numbers are warm-cache measurements on a single Apple M5 Max machine: headline CLI comparisons run default auto-threaded `stury` against mostly single-threaded peers on large parallelizable inputs (explicit `1T` numbers are listed alongside), and the in-process library table is from 0.3.0 with external peer drivers.
 
 ---
 
@@ -448,12 +450,12 @@ Core and format packages build for freestanding `wasm32` with SIMD128 (`make tes
 
 ## Development
 
-Requires Odin `dev-2026-12` on LLVM 22 (`ODIN=/path/to/odin` when not on `PATH`). Run `make help` for all targets.
+Requires Odin `dev-2026-12` on LLVM 22 (`ODIN=/path/to/odin` when not on `PATH`). See [CONTRIBUTING.md](CONTRIBUTING.md) for workflow details and run `make help` for all targets.
 
 ```sh
 make build-cli       # build build/stury (-o:speed)
-make check           # fast edit loop
-make test            # full test suite
+make check           # fast compile/check edit loop
+make test            # full test suite (including conformance suites)
 ```
 
 <details>
@@ -471,4 +473,4 @@ make bench-ab        # A/B affected probes across HEAD vs worktree
 
 ## License
 
-MIT. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
+MIT. See [LICENSE](LICENSE), [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES), and [SECURITY.md](SECURITY.md).

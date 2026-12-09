@@ -79,7 +79,13 @@ compose_walk :: proc(cx: ^Cx, root: Handle) -> Edit_Error {
 			}
 		}
 
-		if n.state == .Replaced { apply_replace(cx, h, n) or_return; continue }
+		if n.state == .Replaced {
+			if has_base {
+				unshare_or_refuse_subtree_anchors(cx, u32(bn), "replacing a subtree containing an anchored YAML node with live aliases requires reflow") or_return
+			}
+			apply_replace(cx, h, n) or_return
+			continue
+		}
 
 		if len(n.facts) > 0 {
 			apply_facts(cx, u32(bn), n, h) or_return

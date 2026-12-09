@@ -88,29 +88,29 @@ value_set_find :: proc(vs: ^Value_Set, val: query.Value) -> (idx: int, found: bo
 }
 
 @(private)
-value_set_insert :: proc(vs: ^Value_Set, val: query.Value, detach := true) -> (added: bool, st: query.Status) {
+value_set_insert_idx :: proc(vs: ^Value_Set, val: query.Value, detach := true) -> (idx: int, added: bool, st: query.Status) {
 	h := vs.h
 	v := query.NULL if val.kind == .Absent else val
 	hv := query.hash(h, v) or_return
 
-	if _, found := value_set_probe(vs, v, hv) or_return; found {
-		return false, .Ok
+	if existing, found := value_set_probe(vs, v, hv) or_return; found {
+		return existing, false, .Ok
 	}
 
 	if len(vs.items) >= len(vs.buckets) / 2 {
 		if len(vs.buckets) > max(int) / 2 {
-			return false, .Error
+			return -1, false, .Error
 		}
 		value_set_rehash(vs, max(16, len(vs.buckets) * 2)) or_return
 	}
 	dv := query.detach_borrowed(h, v) or_return if detach else query.retain(v)
 	if _, e1 := append(&vs.items, dv); e1 != nil {
 		query.release(h, dv)
-		return false, .Error
+		return -1, false, .Error
 	}
 	if _, e2 := append(&vs.hashes, hv); e2 != nil {
 		query.release(h, pop(&vs.items))
-		return false, .Error
+		return -1, false, .Error
 	}
 	mask := len(vs.buckets) - 1
 	at := int(hv) & mask
@@ -118,5 +118,11 @@ value_set_insert :: proc(vs: ^Value_Set, val: query.Value, detach := true) -> (a
 		at = (at + 1) & mask
 	}
 	vs.buckets[at] = len(vs.items)
-	return true, .Ok
+	return len(vs.items) - 1, true, .Ok
+}
+
+@(private)
+value_set_insert :: proc(vs: ^Value_Set, val: query.Value, detach := true) -> (added: bool, st: query.Status) {
+	_, added, st = value_set_insert_idx(vs, val, detach)
+	return
 }

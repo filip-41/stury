@@ -1,7 +1,7 @@
 # Benchmarks
 
-How **stury** performs on everyday command-line jobs and in-process library workloads (measured on **stury 0.3.0** prior to 0.4.0's columnar/spreadsheet/SQL additions), compared against
-established C, C\+\+, Rust, Go, and Python tools on identical inputs with verified output parity.
+How **stury** performs on everyday command-line jobs and in-process library workloads (measured on **stury 0.3.0** prior to 0.4.x's columnar/spreadsheet/SQL additions), compared against
+established C, C\+\+, Rust, Go, and Python tools on identical inputs with verified output parity. All measurements below are warm-cache timings from a single Apple M5 Max machine; the in-process library tables are from 0.3.0 with external peer drivers.
 
 To run CLI peer benchmarks locally or on Linux x86-64 / ARM64 CI runners, see [bench/README.md](../bench/README.md#cross-tool-comparisons)
 (`make bench-peer`). For commit-to-commit A/B probes, see [bench/README.md](../bench/README.md).
@@ -10,9 +10,9 @@ To run CLI peer benchmarks locally or on Linux x86-64 / ARM64 CI runners, see [b
 
 ## At a Glance
 
-Measured on an Apple M5 Max (18 cores, macOS `arm64`, NEON). Every tool ran with strict output and checksum parity checked before timing. Detailed CLI tables run `stury` with its default automatic thread scaling (scaling across cores on large parallelizable inputs `>= 4 MiB`, or `>= 128 KiB` for `check` NDJSON, and running `1T` on smaller or single-document serial workloads) against each peer's default CLI invocation; the summary table below also lists explicit `1T`, `6T`, and `18T` wall times. Library rows are single-threaded (`1T`) unless marked `6T`.
+Measured warm-cache on a single Apple M5 Max (18 cores, macOS `arm64`, NEON). Every tool ran with strict output and checksum parity checked before timing. Headline and detailed CLI comparisons run `stury` with its default automatic thread scaling (`auto`: scaling across cores on large parallelizable inputs `>= 4 MiB`, or `>= 128 KiB` for `check` NDJSON, and running `1T` on smaller or single-document serial workloads) against mostly single-threaded (`1T`) peer defaults (`qsv` uses its own default threading); the summary table below also lists explicit `1T`, `6T`, and `18T` wall times. Library rows are single-threaded (`1T`) unless marked `6T`.
 
-### Real-World CLI Workloads (`hyperfine --warmup 2 --min-runs 5`, median wall time)
+### Real-World CLI Workloads (`hyperfine --warmup 2 --min-runs 5`, median warm-cache wall time; auto-threaded `stury` vs `1T` peers unless noted)
 
 | Job | Input | `stury` `1T` | `stury` `6T` | `stury` `18T` | Peer tools (default CLI) |
 | --- | --- | ---: | ---: | ---: | --- |
@@ -25,11 +25,11 @@ Measured on an Apple M5 Max (18 cores, macOS `arm64`, NEON). Every tool ran with
 | Convert CSV to JSON (`--infer` typed / untyped) | 16 MiB | **20.6 / 14.8 ms** | **7.6 / 6.3 ms** | **5.3 / 5.0 ms** | `mlr` 261 ms (`1T`, typed) |
 | Query YAML config (`logs`) | 7.9 MiB | **19.8 ms** | — | — | `dasel` 380 ms (`1T`, `19×`) |
 | Query TOML lockfile (`uv.lock`) | 3.1 MiB | **4.6 ms** | — | — | `dasel` 41.7 ms (`1T`, `9.1×`) |
-| Count XML records (`logs.xml`) | 11.3 MiB | **14.5 ms** | — | — | `xmllint` 66.3 ms (`1T`, `4.6×`) |
+| Count XML records (`logs.xml`, jq-style `.logs.log \| length`, not `--xpath`) | 11.3 MiB | **14.5 ms** | — | — | `xmllint` 66.3 ms (`1T`, `4.6×`) |
 | Select HTML table cell | 7.9 MiB | **44.8 ms** | — | — | `htmlq` 146 ms (`1T`, `3.3×`) |
 | `--version` startup (warmed, `--warmup 2`) | — | **1.4 ms** | — | — | `jaq` 1.9 ms (`1T`) · `jq` 2.1 ms (`1T`) |
 
-### In-Process Library Highlights (`1T` unless noted)
+### In-Process Library Highlights (stury 0.3.0, external peer drivers, `1T` unless noted)
 
 | Workload | `stury` | Against peers (geomean) |
 | --- | --- | --- |
@@ -61,11 +61,11 @@ stury enforces strict validation and round-trip fidelity by default, and isn't f
 
 ## Environment & Methodology
 
-- **Machine:** Apple M5 Max (18 cores, 128 GiB RAM), macOS 27.2 (Darwin 27.2.0, `arm64` NEON). Tables below are Apple Silicon only; run `make bench-peer` or `.github/workflows/bench-peer.yml` for Linux x86-64 or ARM64 CLI numbers.
+- **Machine:** Single Apple M5 Max (18 cores, 128 GiB RAM), macOS 27.2 (Darwin 27.2.0, `arm64` NEON). All tables below are warm-cache Apple Silicon measurements only; run `make bench-peer` or `.github/workflows/bench-peer.yml` for Linux x86-64 or ARM64 CLI numbers.
 - **Compiler:** Odin `dev-2026-12:709b1cf` (LLVM 22), `-o:speed` (linked only against `libSystem.B.dylib`).
-- **CLI protocol:** `hyperfine 1.20.0` (`--warmup 2 --min-runs 5`, `-N` / `shell=none`) across 66 cases (62 canonical across `jq`, `csv`, `xml`, `yaml`, `html`, `toml` plus 4 `showcase` cases). Because every case runs with `--warmup 2`, all CLI timings (including `--version` process startup) are warm-cache wall times rather than cold-disk launches. `stury` ran with its default automatic thread scaling (not `--threads 1`), parallelizing eligible inputs `>= 4 MiB` (`>= 128 KiB` for `check` NDJSON) while small inputs and single-document YAML, TOML, and HTML run `1T`. Peers ran with their default CLI flags (`jq`, `jaq`, `gojq`, `mlr`, `dasel`, `xmllint`, and `htmlq` are `1T`; `qsv` uses its default threading). Every case exited 0 with **0 parity diffs** across all 8 reported peer tools. Typical single-threaded NDJSON/JSON filter speedups are 5–12× (and 9–20× on sparse wide/nested selective queries); tail ratios such as 174× vs `jq` on `filter_string_raw` or 155× on `regex_gsub_raw` reflect string/regex-engine and threading gains compounding on one case.
-- **Library protocol:** Best of 3 interleaved rounds of each binary's built-in median of 10 timed calls after 2 warm-ups (edits: best of 3 commits × 3 interleaved rounds). Strict 64-bit FNV-1a checksum parity unless noted.
-- **Harnesses:** CLI peer benchmarks live in [bench/peer/](../bench/peer/run.py) and the Odin A/B harness (`stury-bench`) lives in [bench/](../bench/README.md). In-process C/C++/Rust library peer drivers remain external.
+- **CLI protocol:** `hyperfine 1.20.0` (`--warmup 2 --min-runs 5`, `-N` / `shell=none`) across 66 cases (62 canonical across `jq`, `csv`, `xml`, `yaml`, `html`, `toml` plus 4 `showcase` cases). Because every case runs with `--warmup 2`, all CLI timings (including `--version` process startup) are warm-cache wall times rather than cold-disk launches. `stury` ran with its default automatic thread scaling (not `--threads 1`), parallelizing eligible inputs `>= 4 MiB` (`>= 128 KiB` for `check` NDJSON) while small inputs and single-document YAML, TOML, and HTML run `1T`. Peers ran with their default CLI flags (`jq`, `jaq`, `gojq`, `mlr`, `dasel`, `xmllint`, and `htmlq` are `1T`; `qsv` uses its default threading). Notable case details: `xml_count` uses stury's jq-style `.logs.log | length` route (not `--xpath`) against `xmllint --xpath 'count(/logs/log)'`; `filter_group` runs `group_by` over a single JSON array (`logs.json`, not slurped NDJSON); and `jsonc_id` peer timings include `awk` comment-stripping preprocessing (`awk -f strip_jsonc.awk | ...`) since those peers do not parse JSONC natively. Every case exited 0 with **0 parity diffs** across all 8 reported peer tools. Typical single-threaded NDJSON/JSON filter speedups are 5–12× (and 9–20× on sparse wide/nested selective queries); tail ratios such as 174× vs `jq` on `filter_string_raw` or 155× on `regex_gsub_raw` reflect string/regex-engine and threading gains compounding on one case.
+- **Library protocol:** Measured on stury 0.3.0; best of 3 interleaved rounds of each binary's built-in median of 10 timed calls after 2 warm-ups (edits: best of 3 commits × 3 interleaved rounds). Strict 64-bit FNV-1a checksum parity unless noted.
+- **Harnesses:** CLI peer benchmarks live in [bench/peer/](../bench/peer/run.py) and the Odin A/B harness (`stury-bench`) lives in [bench/](../bench/README.md). In-process C/C++/Rust/Python library peer drivers used for the 0.3.0 library tables remain external.
 
 <details>
 <summary><b>Peer tool and library versions</b></summary>
@@ -90,7 +90,7 @@ stury enforces strict validation and round-trip fidelity by default, and isn't f
 
 Speedup `> 1.00×` means `stury` is faster (`peer_ms / stury_ms`). In the tables below, `auto` means `stury` ran with its default automatic thread scaling (no `--threads 1` flag); `auto (1T)` means default invocation where the workload is below the 4 MiB auto-pool threshold or uses a single-threaded single-document parser (YAML, TOML, HTML, or single-document JSON scan).
 
-### Canonical Summary (62 Cases Across 6 Suites)
+### Canonical Summary (62 Cases Across 6 Suites — Auto-Threaded `stury` vs Mostly `1T` Peers)
 
 | Peer Tool (Threads) | `stury` Threads | Cases | Geomean (`peer / stury`) | Min | Max | Parity Diffs |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -120,16 +120,16 @@ These three `jq` cases isolate stury's demand-driven query planner without multi
 | `jq` | `logs_id` | `auto` | **4.35** | `jaq` 64.29 (14.76×) · `jq` 74.04 (17.00×) · `gojq` 100.43 (23.06×) |
 | `jq` | `logs_pretty` | `auto` | **5.41** | `jaq` 94.27 (17.43×) · `gojq` 121.81 (22.53×) · `jq` 225.03 (41.62×) |
 | `jq` | `ndjson_all` | `auto` | **4.27** | `jaq` 81.07 (18.97×) · `gojq` 135.68 (31.75×) · `jq` 208.96 (48.89×) |
-| `jq` | `jsonc_id` | `auto` | **4.72** | `jaq` 388.16 (82.17×) · `gojq` 436.34 (92.37×) · `jq` 444.46 (94.09×) |
+| `jq` | `jsonc_id` (peers include `awk` comment-stripping) | `auto` | **4.72** | `jaq` 388.16 (82.17×) · `gojq` 436.34 (92.37×) · `jq` 444.46 (94.09×) |
 | `jq` | `filter_select` | `auto` | **4.49** | `jaq` 60.75 (13.52×) · `gojq` 62.76 (13.96×) · `jq` 71.78 (15.97×) |
-| `jq` | `filter_group` | `auto` | **8.68** | `jaq` 60.65 (6.99×) · `gojq` 66.85 (7.70×) · `jq` 113.38 (13.06×) |
+| `jq` | `filter_group` (single JSON array in `logs.json`, not slurped NDJSON) | `auto` | **8.68** | `jaq` 60.65 (6.99×) · `gojq` 66.85 (7.70×) · `jq` 113.38 (13.06×) |
 | `jq` | `regex_test` | `auto` | **4.86** | `gojq` 67.75 (13.94×) · `jq` 101.93 (20.98×) · `jaq` 135.07 (27.80×) |
 | `jq` | `regex_gsub_raw` | `auto` | **15.32** | `gojq` 1258.14 (82.11×) · `jaq` 1717.87 (112.11×) · `jq` 2368.53 (154.57×) |
 | `jq` | `twitter_names` | `auto (1T)` | **2.44** | `jaq` 4.17 (1.71×) · `gojq` 7.14 (2.92×) · `jq` 8.73 (3.57×) |
 | `csv` | `cols_raw` | `auto` | **4.06** | `qsv` 35.35 (8.72×) · `mlr` 182.21 (44.92×) · `jq` 578.23 (142.57×) |
 | `csv` | `filter_raw` | `auto` | **4.12** | `qsv` 36.38 (8.84×) · `mlr` 180.55 (43.87×) · `jq` 234.69 (57.02×) |
 | `csv` | `to_json` (untyped vs `mlr` `-S`; `--infer` typed: 20.6/7.6/5.3 ms `1T/6T/18T`) | `auto` | **5.30** | `mlr` 271.37 (51.18× untyped; 13–49× with `--infer`) |
-| `xml` | `xml_count` | `auto (1T)` | **14.46** | `xmllint` 66.33 (4.59×) |
+| `xml` | `xml_count` (jq-style `.logs.log \| length`, not `--xpath`) | `auto (1T)` | **14.46** | `xmllint` 66.33 (4.59×) |
 | `xml` | `xml_osm_user_raw` | `auto (1T)` | **3.86** | `xmllint` 10.88 (2.82×) |
 | `yaml` | `yaml_logs_id` | `auto (1T)` | **19.84** | `dasel` 379.50 (19.13×) |
 | `yaml` | `yaml_stripe_paths` | `auto (1T)` | **16.72** | `dasel` 212.54 (12.71×) |

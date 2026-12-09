@@ -250,6 +250,45 @@ collect_aot_items :: proc(cx: ^Section_Cx, path_pref: string, span_lo, span_hi: 
 	return items, nil
 }
 
+// Trims trailing blank lines inside `[lo, hi)` so insertions land directly after the last
+// member of a table instead of after the blank-line gap separating the next `[section]`.
+@(private)
+toml_trim_blank_tail :: proc "contextless" (src: []u8, lo, hi: u64) -> u64 #no_bounds_check {
+	p := hi
+	for p > lo {
+		ls := edit.line_start(src, p - 1)
+		if ls < lo {
+			break
+		}
+		q := ls
+		for q < p && (src[q] == ' ' || src[q] == '\t' || src[q] == '\r' || src[q] == '\n') {
+			q += 1
+		}
+		if q < p {
+			break
+		}
+		p = ls
+	}
+	return p
+}
+
+@(private)
+toml_ends_with_blank_line :: proc "contextless" (src: []u8, lo, pos: u64) -> bool #no_bounds_check {
+	if pos <= lo || src[pos - 1] != '\n' {
+		return false
+	}
+	ls := edit.line_start(src, pos - 1)
+	if ls < lo {
+		return false
+	}
+	for q := ls; q < pos; q += 1 {
+		if src[q] != ' ' && src[q] != '\t' && src[q] != '\r' && src[q] != '\n' {
+			return false
+		}
+	}
+	return true
+}
+
 @(private)
 append_toml_line_splice :: proc(cx: ^Section_Cx, pos: u64, txt: []u8, base_node: tape.Node_Index, end_insert := false) -> edit.Error {
 	out_txt := txt
@@ -429,9 +468,18 @@ emit_toml_aot_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_Fra
 			pos = aot_items[ins.at].lo
 			is_tail = false
 		} else if len(aot_items) > 0 {
-			pos = aot_items[len(aot_items) - 1].hi
+			last := aot_items[len(aot_items) - 1]
+			pos = toml_trim_blank_tail(cx.src, last.lo, last.hi)
 		}
-		append_toml_line_splice(cx, pos, ins_texts[i], n.base, end_insert = is_tail) or_return
+		txt := ins_texts[i]
+		if is_tail && pos > fr.span_lo && !toml_ends_with_blank_line(cx.src, fr.span_lo, pos) {
+			pref := make([dynamic]u8, 0, len(cx.eol) + len(txt), cx.allocator) or_return
+			append(&pref, cx.eol) or_return
+			append(&pref, ..txt) or_return
+			delete(txt, cx.allocator)
+			txt = pref[:]
+		}
+		append_toml_line_splice(cx, pos, txt, n.base, end_insert = is_tail) or_return
 	}
 	return nil
 }

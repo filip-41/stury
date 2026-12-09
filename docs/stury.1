@@ -516,6 +516,15 @@ Applies to JSON inputs only.
 .BI \-\-dups " policy"
 Duplicate object/map key handling: \fBdefault\fR, \fBlast\fR, \fBfirst\fR,
 \fBall\fR, or \fBrefuse\fR.
+.PP
+Format boundaries: \fBparquet\fR, \fBarrow\fR, \fBarrow:stream\fR,
+\fBxlsx\fR, and \fBods\fR are read, convert, and rewrite\-only (not
+splice\-edited by \fBedit\fR); rewriting Parquet normalizes narrow and
+temporal types (\fBdate32\fR, \fBint8\fR, \fBfloat32\fR, \fBmap\fR);
+Arrow dictionary batches are not supported; XML and HTML attributes drop
+when converting to JSON (use \fBfmt \-\-facts\fR to report dropped facts
+or project with \fB.&attr\fR/\fB.@attrs\fR); and streaming is
+record\-level rather than arbitrary single\-document input streaming.
 .SS Query Modes, Joins, and Diagnostics
 .TP
 .B \-\-jsonpath
@@ -524,15 +533,20 @@ filter.
 Cannot combine with \fB\-\-with\fR or \fB\-\-sql\fR.
 .TP
 .B \-\-sql
-Evaluate a read\-only stateless SQL query over any supported format
+Evaluate a read\-only, in\-memory stateless SQL subset for joining and
+reshaping config and data files
 (\fBWITH [RECURSIVE]\fR, \fBSELECT\fR, \fBFROM input\fR/\fB_\fR/quoted file paths,
 \fB\-\-with\fR/subqueries/\fBUNNEST\fR/\fBLATERAL\fR/\fBPIVOT\fR/\fBUNPIVOT\fR,
 \fBINNER\fR/\fBLEFT\fR/\fBRIGHT\fR/\fBFULL\fR/\fBCROSS\fR/\fBSEMI\fR/\fBANTI JOIN\fR
 with \fBON\fR/\fBUSING\fR, \fBWHERE\fR, \fBGROUP BY\fR, \fBHAVING\fR,
-window functions \fBOVER (...)\fR, correlated/scalar/\fBIN\fR/\fBEXISTS\fR
+window functions \fBOVER (...)\fR including \fBPERCENT_RANK\fR and
+\fBCUME_DIST\fR, \fBUNION\fR/\fBINTERSECT\fR/\fBEXCEPT\fR,
+correlated/scalar/\fBIN\fR/\fBEXISTS\fR
 subqueries, \fBORDER BY\fR, \fBLIMIT\fR/\fBOFFSET\fR, \fBDESCRIBE\fR/\fBSUMMARIZE\fR,
 SQL 3\-valued \fBNULL\fR, and
 \fB~jq\fR/\fB~jsonpath\fR/\fB~css\fR/\fB~xpath\fR/\fB~sql\fR embeds).
+No spill\-to\-disk and no native \fBDECIMAL\fR or \fBTIMESTAMP\fR types
+(use DuckDB for heavy analytics).
 Cannot combine with \fB\-\-jsonpath\fR, \fB\-\-xpath\fR, \fB\-\-css\fR, \fB\-\-stream\fR,
 \fB\-\-raw\-input\fR, \fB\-\-each\fR, or non\-query subcommands other than
 \fBcheck \-\-filter\fR.
@@ -587,8 +601,10 @@ Read input paths (newline\- or NUL\-separated; empty lines skipped) from
 \fIfile\fR arguments.
 .TP
 .B \-\-no\-ignore
-Do not honour \fI.gitignore\fR, \fI.git/info/exclude\fR, or global git
-excludes when walking directories inside a git work tree.
+Disable \fI.gitignore\fR, \fI.ignore\fR, \fI.sturyignore\fR,
+\fI.git/info/exclude\fR, and global git excludes when walking
+directories; \fI[files].exclude\fR from \fIstury.toml\fR is still
+honoured.
 .TP
 .BI \-\-filter " expr"
 In \fBcheck\fR (and \fBschema check\fR) with \fB\-\-schema\fR, statically
@@ -729,7 +745,10 @@ runs; \fB\-\-threads 1\fR disables worker threads.
 \fB\-\-max\-depth\fR \fIn\fR, \fB\-\-max\-memory\fR \fIn\fR, \fB\-\-max\-steps\fR \fIn\fR, \fB\-\-max\-nodes\fR \fIn\fR
 Resource budgets for container nesting depth (default 10000), query heap
 bytes, evaluator steps, and document tape nodes (all three unlimited by
-default).
+default; decompression defaults to 256 MiB).
+In parallel runs, \fB\-\-max\-memory\fR applies per worker, and
+memory\-mapped (\fBmmap\fR) input files do not count toward the heap
+budget.
 .SH PROJECT CONFIGURATION
 .B stury
 automatically discovers a strict TOML 1.1 \fIstury.toml\fR (or
@@ -771,6 +790,9 @@ No output produced under \fB\-e\fR.
 .B 5
 Parse error, runtime filter error, edit refusal, budget exceeded, or
 skipped bad records under \fB\-\-skip\-bad\fR.
+.TP
+.B 141
+Terminated by \fBSIGPIPE\fR (broken output pipe), matching jq.
 .TP
 .I N
 Explicit exit code passed to \fBhalt_error(\fIN\fB)\fR.

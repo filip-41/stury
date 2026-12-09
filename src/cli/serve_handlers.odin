@@ -54,12 +54,12 @@ handle_stats :: proc(srv: ^Serve_State, w: ^Serve_Writer, id_raw: string, alloc:
 @(private = "file")
 reject_non_empty_opts :: proc(doc: ^tape.Document, opts_node: tape.Node_Index, kind_label: string, alloc: runtime.Allocator) -> string {
 	r := tape.Reader{doc = doc}
-	och, _, ocerr := tape.children(r, opts_node, alloc, .All)
+	och, _, ocerr := tape.children(r, opts_node, alloc, .Group)
 	if ocerr != nil {
 		return strings.clone(`invalid "opts" object`, alloc)
 	}
 	defer tape.destroy_children(&och)
-	ock, _, op := tape.next_child(r, &och, .All)
+	ock, _, op := tape.next_child(r, &och, .Group)
 	if op != .Found {
 		return ""
 	}
@@ -71,7 +71,7 @@ reject_non_empty_opts :: proc(doc: ^tape.Document, opts_node: tape.Node_Index, k
 @(private)
 handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) {
 	r := tape.Reader{doc = doc}
-	ch, _, cerr := tape.children(r, tape.ROOT, alloc, .All)
+	ch, _, cerr := tape.children(r, tape.ROOT, alloc, .Group)
 	if cerr != nil {
 		serve_write_error(w, id_raw, "INVALID_REQUEST", "failed to inspect request", alloc = alloc)
 		return
@@ -85,7 +85,7 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	defer delete(kind_str, alloc)
 
 	for {
-		ck, cv, p := tape.next_child(r, &ch, .All)
+		ck, cv, p := tape.next_child(r, &ch, .Group)
 		if p != .Found { break }
 		k, kok := decode_node_str(doc, ck, alloc)
 		if !kok {
@@ -158,7 +158,7 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 			delete(vars)
 		}
 		if has_opts {
-			och, _, ocerr := tape.children(r, opts_node, alloc, .All)
+			och, _, ocerr := tape.children(r, opts_node, alloc, .Group)
 			if ocerr != nil {
 				serve_write_error(w, id_raw, "INVALID_REQUEST", `invalid "opts" object`, alloc = alloc)
 				return
@@ -166,7 +166,7 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 			defer tape.destroy_children(&och)
 			oseen: u32
 			for {
-				ock, ocv, op := tape.next_child(r, &och, .All)
+				ock, ocv, op := tape.next_child(r, &och, .Group)
 				if op != .Found { break }
 				ok_name, ok_ok := decode_node_str(doc, ock, alloc)
 				if !ok_ok { serve_write_error(w, id_raw, "INVALID_REQUEST", `invalid key in "opts"`, alloc = alloc); return }
@@ -186,14 +186,14 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 					serve_write_error(w, id_raw, "INVALID_REQUEST", `"opts.vars" must be an array of strings`, alloc = alloc)
 					return
 				}
-				vch, _, vcerr := tape.children(r, ocv, alloc, .All)
+				vch, _, vcerr := tape.children(r, ocv, alloc, .Group)
 				if vcerr != nil {
 					serve_write_error(w, id_raw, "INVALID_REQUEST", `failed to read "opts.vars"`, alloc = alloc)
 					return
 				}
 				defer tape.destroy_children(&vch)
 				for {
-					_, vnode, vp := tape.next_child(r, &vch, .All)
+					_, vnode, vp := tape.next_child(r, &vch, .Group)
 					if vp != .Found { break }
 					vn, vnok := decode_node_str(doc, vnode, alloc)
 					if !vnok || !is_jq_ident(vn) {
@@ -240,7 +240,7 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 		format_assert := srv.o.format_assert
 		dups := srv.o.dups
 		if has_opts {
-			och, _, ocerr := tape.children(r, opts_node, alloc, .All)
+			och, _, ocerr := tape.children(r, opts_node, alloc, .Group)
 			if ocerr != nil {
 				serve_write_error(w, id_raw, "INVALID_REQUEST", `invalid "opts" object`, alloc = alloc)
 				return
@@ -248,7 +248,7 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 			defer tape.destroy_children(&och)
 			oseen: u32
 			for {
-				ock, ocv, op := tape.next_child(r, &och, .All)
+				ock, ocv, op := tape.next_child(r, &och, .Group)
 				if op != .Found { break }
 				ok_name, ok_ok := decode_node_str(doc, ock, alloc)
 				if !ok_ok { serve_write_error(w, id_raw, "INVALID_REQUEST", `invalid key in "opts"`, alloc = alloc); return }
