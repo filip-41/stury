@@ -323,7 +323,7 @@ emit_markup_reorder :: proc(cx: ^Markup_Cx, base_c: tape.Node_Index, d: ^edit.Co
 			append(&moves, edit.Move{text = b[:], written = true}) or_return
 		}
 	}
-	edit.push_splice(cx.splices, items[places[0]].head_lo, last.inline_hi, base_node = base_c, full_rewalk = true, moves = moves[:]) or_return
+	edit.push_splice(cx.splices, items[0].head_lo, items[len(items) - 1].inline_hi, base_node = base_c, full_rewalk = true, moves = moves[:]) or_return
 	return true, nil
 }
 
@@ -342,19 +342,27 @@ emit_markup_slot_edits :: proc(cx: ^Markup_Cx, base_c: tape.Node_Index, d: ^edit
 	for it, k in items {
 		slot_ins := slots[k]
 		if it.deleted {
+			del_lo := min(it.lead, it.head_lo)
+			prev_hi := items[k - 1].inline_hi if k > 0 else parent_el.open
+			if del_lo > prev_hi && del_lo == it.head_lo {
+				for del_lo > prev_hi && kernel.is_markup_ws(cx.src[del_lo - 1]) {
+					del_lo -= 1
+				}
+			}
+			del_hi := max(it.hi, it.inline_hi)
 			txt := spell_markup_slot_inserts(cx, base_c, d, slot_ins[:], string(cx.src[it.lead:it.lo]), true) or_return if len(slot_ins) > 0 else nil
-			edit.push_splice(cx.splices, it.lead, it.hi, txt, base_c, full_rewalk = true) or_return
+			edit.push_splice(cx.splices, del_lo, del_hi, txt, base_c, full_rewalk = true) or_return
 		} else {
 			surviving += 1
 			if len(slot_ins) > 0 {
 				txt := spell_markup_slot_inserts(cx, base_c, d, slot_ins[:], sep, false) or_return
-				edit.push_splice(cx.splices, it.lo, it.lo, txt, base_c, full_rewalk = true) or_return
+				edit.push_splice(cx.splices, it.head_lo, it.head_lo, txt, base_c, full_rewalk = true) or_return
 			}
 		}
 	}
 
 	if surviving == 0 && len(d.inserted_members) == 0 && base_c != tape.ROOT && len(items) > 0 {
-		last_hi := items[len(items) - 1].hi
+		last_hi := items[len(items) - 1].inline_hi
 		if last_hi < parent_el.close {
 			all_ws := true
 			for q := last_hi; q < parent_el.close; q += 1 {
@@ -365,7 +373,7 @@ emit_markup_slot_edits :: proc(cx: ^Markup_Cx, base_c: tape.Node_Index, d: ^edit
 	}
 
 	if tail_ins := slots[len(items)]; len(tail_ins) > 0 {
-		pos := items[len(items) - 1].hi if len(items) > 0 else parent_el.close
+		pos := items[len(items) - 1].inline_hi if len(items) > 0 else parent_el.close
 		txt := spell_markup_slot_inserts(cx, base_c, d, tail_ins[:], sep if len(items) > 0 else "", true) or_return
 		edit.push_splice(cx.splices, pos, pos, txt, base_c, full_rewalk = true) or_return
 	}

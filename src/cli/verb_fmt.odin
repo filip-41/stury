@@ -261,13 +261,15 @@ fmt_commit_output :: proc(
 	changed: ^bool,
 	ci_rep: ^CI_Report,
 	in_comp := engine.Compression_Kind.None,
+	in_enc := engine.Encoding.Auto,
+	in_had_bom := false,
 ) -> (code: int, open_err: bool, io_fatal: bool) {
 	if o.diff_preview && !write_unified_diff(osink, disp, orig, formatted, diff_binary, diff_alloc, o.budget.memory) {
 		if osink.failed { return EXIT_USAGE, false, true }
 		fmt.wprintln(stderr_w, "stury: error: out of memory")
 		return EXIT_RUNTIME, false, false
 	}
-	ccode := commit_file_output(o, p, disp, orig, formatted, "is not formatted", osink, stderr_w, alloc, changed, ci_rep, "fmt.unformatted", "File is not formatted", is_binary, in_comp = in_comp)
+	ccode := commit_file_output(o, p, disp, orig, formatted, "is not formatted", osink, stderr_w, alloc, changed, ci_rep, "fmt.unformatted", "File is not formatted", is_binary, in_comp = in_comp, in_enc = in_enc, in_had_bom = in_had_bom)
 	return ccode, false, ccode == EXIT_USAGE && osink.failed
 }
 
@@ -445,7 +447,7 @@ fmt_one_file :: proc(
 			}
 			defer delete(wtxt, alloc)
 			if o.diff_facts && wdr != {} { write_dropped_facts_note(stderr_w, disp, wdr) }
-			return fmt_commit_output(o, p, disp, src, wtxt, e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, in_comp = v.compressed)
+			return fmt_commit_output(o, p, disp, src, wtxt, to_e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, in_comp = v.compressed, in_enc = v.orig_encoding, in_had_bom = v.orig_had_bom)
 		}
 
 		// Stream directly to stdout when not `--check`/`--in-place`/`--diff`, so partial output flushes before a later parse error.
@@ -511,7 +513,7 @@ fmt_one_file :: proc(
 		}
 		if o.diff_facts && dropped != {} { write_dropped_facts_note(stderr_w, disp, dropped) }
 		if stream_direct { return EXIT_OK, false, false }
-		return fmt_commit_output(o, p, disp, src, bytes.buffer_to_bytes(&fb_buf), e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, in_comp = v.compressed)
+		return fmt_commit_output(o, p, disp, src, bytes.buffer_to_bytes(&fb_buf), to_e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, in_comp = v.compressed, in_enc = v.orig_encoding, in_had_bom = v.orig_had_bom)
 	}
 
 	if sc != nil && validate_schema {
@@ -547,5 +549,5 @@ fmt_one_file :: proc(
 	if o.diff_facts && dropped != {} { write_dropped_facts_note(stderr_w, disp, dropped) }
 	docs_written^ += 1
 	if stream_direct { return EXIT_OK, false, false }
-	return fmt_commit_output(o, p, disp, src, bytes.buffer_to_bytes(&buf), e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, in_comp = v.compressed)
+	return fmt_commit_output(o, p, disp, src, bytes.buffer_to_bytes(&buf), to_e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, in_comp = v.compressed, in_enc = v.orig_encoding, in_had_bom = v.orig_had_bom)
 }

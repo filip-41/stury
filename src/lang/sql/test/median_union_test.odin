@@ -15,9 +15,10 @@ run_sql_check :: proc(
 	want: []string,
 	aux_names: []string = nil,
 	aux_jsons: []string = nil,
+	permissive := false,
 	loc := #caller_location,
 ) {
-	prog, cerr := sql.compile(src_sql, {aux_names = aux_names})
+	prog, cerr := sql.compile(src_sql, {aux_names = aux_names, permissive = permissive})
 	testing.expect_value(t, cerr.kind, sql.Error_Kind.None, loc = loc)
 	if cerr.kind != .None {
 		return
@@ -569,7 +570,7 @@ sql_intersect_and_except :: proc(t: ^testing.T) {
 		aux_jsons = {`[{"v":1},{"v":3}]`, `[{"v":2},{"v":4}]`, `[{"v":2},{"v":3}]`},
 	)
 
-	// NULL equality in set operations (NULL == NULL, missing field == NULL, multi-column NULLs).
+	// NULL equality in set operations (NULL == NULL, missing field == NULL under permissive, multi-column NULLs).
 	run_sql_check(
 		t,
 		`SELECT a, b FROM t1 INTERSECT SELECT c, d FROM t2 ORDER BY a NULLS FIRST, b NULLS FIRST`,
@@ -580,6 +581,7 @@ sql_intersect_and_except :: proc(t: ^testing.T) {
 			`[{"a":null,"b":1},{"a":null,"b":1},{"a":1,"b":null},{"a":2,"b":3}]`,
 			`[{"c":null,"d":1},{"c":1},{"c":9,"d":9}]`,
 		},
+		permissive = true,
 	)
 	run_sql_check(
 		t,
@@ -591,6 +593,7 @@ sql_intersect_and_except :: proc(t: ^testing.T) {
 			`[{"a":null},{"a":null},{"a":null},{"a":1}]`,
 			`[{"b":null},{},{"b":1},{"b":1}]`,
 		},
+		permissive = true,
 	)
 	run_sql_check(
 		t,

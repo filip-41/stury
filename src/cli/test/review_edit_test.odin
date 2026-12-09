@@ -334,3 +334,120 @@ review_edit_fix5_toml_table_insert_spacing :: proc(t: ^testing.T) {
 	testing.expect_value(t, r8.code, 0)
 	testing.expect_value(t, r8.stdout, "[[items]]\na = 1\n\n[[items]]\na = 2\n\n[other]\nb = 2\n")
 }
+
+@(test)
+p0_edit_array_reconciler_matches_query_mode :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	Case :: struct {
+		filter: string,
+		input:  string,
+	}
+	cases := [?]Case{
+		{`del(.b[1]) | .b += [9]`, `{"b":[1,2,3]}` + "\n"},
+		{`del(.b[0]) | .b = [9] + .b`, `{"b":[1,2,3]}` + "\n"},
+		{`del(.[1]) | [0] + . + [9]`, `[1,2,3]` + "\n"},
+		{`sort | .[0] = 0`, `[3,2,1,5,4]` + "\n"},
+		{`reverse | .[0] = 99`, `[1,2,3,4]` + "\n"},
+		{`unique`, `[3,1,3,2]` + "\n"},
+		{`unique_by(.k)`, `[{"k":3,"v":"a"},{"k":1,"v":"b"},{"k":3,"v":"c"},{"k":2,"v":"d"}]` + "\n"},
+		{`sort_by(.k) | .[0].v = "z"`, `[{"k":3,"v":"a"},{"k":1,"v":"b"},{"k":2,"v":"c"}]` + "\n"},
+		{`.[1:3]`, `[10,20,30,40]` + "\n"},
+		{`.a |= (del(.[1]) | . + [99]) | .b |= (sort | .[0] = 0)`, `{"a":[1,2,3],"b":[3,1,2]}` + "\n"},
+	}
+
+	for c in cases {
+		re := invoke_str({"edit", c.filter}, c.input)
+		defer run_out_destroy(&re)
+		testing.expect_value(t, re.code, 0)
+
+		// Compare edited output parsed via compact JSON against direct query mode.
+		rq := invoke_str({"-c", c.filter}, c.input)
+		defer run_out_destroy(&rq)
+		testing.expect_value(t, rq.code, 0)
+
+		rnorm := invoke_str({"-c", "."}, re.stdout)
+		defer run_out_destroy(&rnorm)
+		testing.expect_value(t, rnorm.code, 0)
+		testing.expect_value(t, rnorm.stdout, rq.stdout)
+	}
+}
+
+@(test)
+p0_xml_pi_cdata_entity_and_comments :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// PI before element: attribute edit, value edit, and --reflow all preserve text.
+	pi_src := `<r><?pi x?><a k="v">text</a><b>z</b></r>`
+	r1 := invoke_str({"--from", "xml", "edit", `.r.a.&k = "w"`}, pi_src)
+	defer run_out_destroy(&r1)
+	testing.expect_value(t, r1.code, 0)
+	testing.expect_value(t, r1.stdout, `<r><?pi x?><a k="w">text</a><b>z</b></r>`)
+
+	r2 := invoke_str({"--from", "xml", "edit", "--reflow", `.r.a.&k = "w"`}, pi_src)
+	defer run_out_destroy(&r2)
+	testing.expect_value(t, r2.code, 0)
+	testing.expect_value(t, r2.stdout, `<r><?pi x?><a k="w">text</a><b>z</b></r>`)
+
+	// PI before root, PI after element, sibling PIs, and interior foot PI.
+	r3 := invoke_str({"--from", "xml", "edit", `.r.a.&k = "w"`}, `<?pi root?><r><?pi1?><?pi2?><a k="v">text<?pi foot?></a><?pi after?><b>z</b></r>`)
+	defer run_out_destroy(&r3)
+	testing.expect_value(t, r3.code, 0)
+	testing.expect_value(t, r3.stdout, `<?pi root?><r><?pi1?><?pi2?><a k="w">text<?pi foot?></a><?pi after?><b>z</b></r>`)
+
+	// CDATA and numeric entity spellings survive attribute and sibling edits.
+	r4 := invoke_str({"--from", "xml", "edit", `.r.a.&k = "w"`}, `<r><a k="v"><![CDATA[x<y]]></a><b>1</b></r>`)
+	defer run_out_destroy(&r4)
+	testing.expect_value(t, r4.code, 0)
+	testing.expect_value(t, r4.stdout, `<r><a k="w"><![CDATA[x<y]]></a><b>1</b></r>`)
+
+	r5 := invoke_str({"--from", "xml", "edit", `.r.a.&k = "w"`}, `<r><a k="v">caf&#233;</a><b>1</b></r>`)
+	defer run_out_destroy(&r5)
+	testing.expect_value(t, r5.code, 0)
+	testing.expect_value(t, r5.stdout, `<r><a k="w">caf&#233;</a><b>1</b></r>`)
+}
+
+@(test)
+p0_comment_ownership_and_file_headers :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Delete-last + insert never moves deleted inline comment onto newcomer.
+	ry1 := invoke_str({"--from", "yaml", "edit", `del(.b) | .c = 3`}, "a: 1\nb: 2 # b comment\n")
+	defer run_out_destroy(&ry1)
+	testing.expect_value(t, ry1.code, 0)
+	testing.expect_value(t, ry1.stdout, "a: 1\nc: 3\n")
+
+	// YAML file header directive survives deleting the first key.
+	ry2 := invoke_str({"--from", "yaml", "edit", `del(.apiVersion)`}, "# yaml-language-server: $schema=https://example/schema.json\napiVersion: v1\nkind: Config\n")
+	defer run_out_destroy(&ry2)
+	testing.expect_value(t, ry2.code, 0)
+	testing.expect_value(t, ry2.stdout, "# yaml-language-server: $schema=https://example/schema.json\nkind: Config\n")
+
+	// TOML file header directive survives deleting the first key and first section.
+	rt1 := invoke_str({"--from", "toml", "edit", `del(.a)`}, "#:schema https://example/schema.json\na = 1\nb = 2\n")
+	defer run_out_destroy(&rt1)
+	testing.expect_value(t, rt1.code, 0)
+	testing.expect_value(t, rt1.stdout, "#:schema https://example/schema.json\nb = 2\n")
+
+	rt2 := invoke_str({"--from", "toml", "edit", `del(.a)`}, "#:schema https://example/schema.json\n[a]\nx = 1\n[b]\ny = 2\n")
+	defer run_out_destroy(&rt2)
+	testing.expect_value(t, rt2.code, 0)
+	testing.expect_value(t, rt2.stdout, "#:schema https://example/schema.json\n[b]\ny = 2\n")
+
+	// JSONC/JSON5: deleting a member removes its own leading comment and never transfers inline comment to newcomer.
+	rj1 := invoke_str({"--from", "jsonc", "edit", `del(.b)`}, "{\n  \"a\": 1,\n  // b comment\n  \"b\": 2,\n  \"c\": 3\n}\n")
+	defer run_out_destroy(&rj1)
+	testing.expect_value(t, rj1.code, 0)
+	testing.expect_value(t, rj1.stdout, "{\n  \"a\": 1,\n  \"c\": 3\n}\n")
+
+	rj2 := invoke_str({"--from", "jsonc", "edit", `del(.b) | .c = 3`}, "{\n  \"a\": 1,\n  \"b\": 2 // b comment\n}\n")
+	defer run_out_destroy(&rj2)
+	testing.expect_value(t, rj2.code, 0)
+	testing.expect_value(t, rj2.stdout, "{\n  \"a\": 1,\n  \"c\": 3\n}\n")
+
+	// XML: deleting an element removes its own leading and inline comments.
+	rx1 := invoke_str({"--from", "xml", "edit", `del(.r.a)`}, `<r><!-- a lead --><a>1</a><!-- a inline --><b>2</b></r>`)
+	defer run_out_destroy(&rx1)
+	testing.expect_value(t, rx1.code, 0)
+	testing.expect_value(t, rx1.stdout, `<r><b>2</b></r>`)
+}

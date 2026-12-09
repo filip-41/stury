@@ -100,6 +100,24 @@ take_heads :: #force_inline proc(p: ^Parser, id: u32) {
 
 @(private = "file")
 give_heads :: #force_no_inline proc(p: ^Parser, id: u32) {
+	if id != 0 && p.pending == 0 {
+		dir_end := u32(0)
+		for i in u32(0) ..< u32(len(p.tree.comments)) {
+			c := p.tree.comments[i]
+			if !tape.is_file_header_comment(p.src[c.lo : c.lo + u64(c.n)]) {
+				break
+			}
+			dir_end = i + 1
+		}
+		if dir_end > 0 {
+			root := notes_for(&p.tree, 0)
+			root.head, root.heads = 0, dir_end
+			p.pending = dir_end
+			if p.pending == u32(len(p.tree.comments)) {
+				return
+			}
+		}
+	}
 	n := notes_for(&p.tree, id)
 	n.head, n.heads = p.pending, u32(len(p.tree.comments)) - p.pending
 	p.pending = u32(len(p.tree.comments))

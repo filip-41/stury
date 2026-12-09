@@ -71,9 +71,10 @@ Serve_State :: struct {
 	root_dir_owned:    bool,
 	mod_search_dirs:   [dynamic]string, // immutable after `serve_state_init`; safe to share across cached `jq.Program`s
 	max_request_bytes: u64,
-	idle_timeout_ms:   u64,
-	conn_timeout_ms:   u64,
-	max_conns:         int,
+	idle_timeout_ms:    u64,
+	conn_timeout_ms:    u64,
+	request_timeout_ms: u64,
+	max_conns:          int,
 	allow_files:       bool,
 	total_requests:    u64,
 	active_conns:      i32,
@@ -85,9 +86,10 @@ serve_state_init :: proc(srv: ^Serve_State, o: ^Options, alloc: runtime.Allocato
 	srv^ = {
 		o                 = o,
 		max_request_bytes = o.serve_max_request_bytes,
-		idle_timeout_ms   = o.serve_idle_timeout_ms,
-		conn_timeout_ms   = o.serve_conn_timeout_ms,
-		max_conns         = o.serve_max_conns,
+		idle_timeout_ms    = o.serve_idle_timeout_ms,
+		conn_timeout_ms    = o.serve_conn_timeout_ms,
+		request_timeout_ms = o.serve_request_timeout_ms,
+		max_conns          = o.serve_max_conns,
 		allow_files       = o.serve_allow_files,
 	}
 	srv.lalloc = locked_allocator_of(&srv.alloc_guard, alloc)

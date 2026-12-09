@@ -97,11 +97,48 @@ set_fd_nonblock :: proc(fd: posix.FD) {
 
 @(private = "file")
 Serve_Conn_Slot :: struct {
-	srv:    ^Serve_State,
-	fd:     posix.FD,
-	th:     ^thread.Thread,
-	in_use: bool,
-	done:   i32,
+	srv:             ^Serve_State,
+	fd:              posix.FD,
+	th:              ^thread.Thread,
+	in_use:          bool,
+	done:            i32,
+	req_cancel:      u32,
+	req_timed_out:   u32,
+	req_deadline_ns: i64,
+}
+
+@(private = "file")
+serve_dispatch_slot_line :: proc(slot: ^Serve_Conn_Slot, line: []u8, w: ^Serve_Writer) {
+	srv := slot.srv
+	sync.atomic_store(&slot.req_timed_out, 0)
+	sync.atomic_store(&slot.req_cancel, sync.atomic_load(&srv.cancel))
+	if srv.request_timeout_ms > 0 {
+		dl := time.tick_now()._nsec + i64(srv.request_timeout_ms) * 1_000_000
+		sync.atomic_store(&slot.req_deadline_ns, dl)
+	} else {
+		sync.atomic_store(&slot.req_deadline_ns, 0)
+	}
+	defer sync.atomic_store(&slot.req_deadline_ns, 0)
+	serve_handle_request(srv, line, w, &slot.req_cancel, &slot.req_timed_out)
+}
+
+@(private = "file")
+check_slot_deadlines :: proc(srv: ^Serve_State, slots: []Serve_Conn_Slot) {
+	now := time.tick_now()._nsec
+	srv_cancelled := sync.atomic_load(&srv.cancel) != 0
+	for &s in slots {
+		if !s.in_use || sync.atomic_load(&s.done) != 0 {
+			continue
+		}
+		if srv_cancelled {
+			sync.atomic_store(&s.req_cancel, 1)
+			continue
+		}
+		if dl := sync.atomic_load(&s.req_deadline_ns); dl > 0 && now >= dl {
+			sync.atomic_store(&s.req_timed_out, 1)
+			sync.atomic_store(&s.req_cancel, 1)
+		}
+	}
 }
 
 @(private = "file")
@@ -219,7 +256,7 @@ serve_conn_worker :: proc(th: ^thread.Thread) {
 					if len(line) > 0 && line[len(line) - 1] == '\r' {
 						line = line[:len(line) - 1]
 					}
-					serve_handle_request(srv, line, &writer)
+					serve_dispatch_slot_line(slot, line, &writer)
 				}
 			}
 			return
@@ -264,7 +301,7 @@ serve_conn_worker :: proc(th: ^thread.Thread) {
 			if len(line) > 0 && line[len(line) - 1] == '\r' {
 				line = line[:len(line) - 1]
 			}
-			serve_handle_request(srv, line, &writer)
+			serve_dispatch_slot_line(slot, line, &writer)
 			if writer.failed {
 				return
 			}
@@ -420,6 +457,7 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 	}
 	defer {
 		sync.atomic_store(&srv.cancel, 1)
+		check_slot_deadlines(&srv, slots)
 		for &s in slots {
 			if s.in_use && s.th != nil {
 				thread.join(s.th)
@@ -436,6 +474,7 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 
 	for !serve_is_stopped() {
 		reap_done_slots(slots)
+		check_slot_deadlines(&srv, slots)
 
 		active := sync.atomic_load(&srv.active_conns)
 		if active > 0 {

@@ -153,6 +153,15 @@ match_select_alias :: proc "contextless" (stmt: ^Select_Stmt, name: string) -> i
 }
 
 @(private)
+parts_to_step_ci :: proc(parts: []Path_Part, alloc: runtime.Allocator) -> (out: []bool, err: runtime.Allocator_Error) {
+	out = make([]bool, len(parts), alloc) or_return
+	for p, i in parts {
+		out[i] = p.kind == .Name && !p.quoted
+	}
+	return out, nil
+}
+
+@(private)
 parts_to_steps :: proc(parts: []Path_Part, alloc: runtime.Allocator) -> (out: []tape.Step, err: runtime.Allocator_Error) {
 	out = make([]tape.Step, len(parts), alloc) or_return
 	for p, i in parts {
@@ -358,6 +367,7 @@ resolve_expr :: proc(
 	depth := 0,
 	allow_win := false,
 	allow_cols := true,
+	expand_where_alias := false,
 ) {
 	if e == nil || a.err.kind != .None {
 		return
@@ -385,6 +395,24 @@ resolve_expr :: proc(
 				return
 			}
 		}
+		if expand_where_alias && len(e.parts) == 1 && e.parts[0].kind == .Name {
+			nm := e.parts[0].name
+			if idx := match_select_alias(stmt, nm); idx >= 0 && !stmt_references_input_col(stmt, nm, a.max_depth) {
+				target := stmt.items[idx].expr
+				if target != nil {
+					if expr_has_agg(target, a.max_depth) {
+						a_fail(a, .Semantic, e.offset, "aggregate alias is not allowed in WHERE")
+						return
+					}
+					if expr_has_win(target, a.max_depth) {
+						a_fail(a, .Semantic, e.offset, "window alias is not allowed in WHERE")
+						return
+					}
+					e^ = target^
+					return
+				}
+			}
+		}
 
 		// Bare single-part name: check whole-row table alias (for `~jq('...', o)` or `UNNEST(tags) [AS tag]`),
 		// then explicit column aliases `AS t(c1, c2)`, then outer LATERAL bare alias/col.
@@ -405,9 +433,15 @@ resolve_expr :: proc(
 					a_fail(a, .Memory, e.offset, "out of memory")
 					return
 				}
+				ci, cierr := parts_to_step_ci(e.parts, a.prog.allocator)
+				if cierr != nil {
+					a_fail(a, .Memory, e.offset, "out of memory")
+					return
+				}
 				steps[0] = tape.Name(ucanon)
 				e.table_idx = uti
 				e.steps = steps
+				e.step_ci = ci
 				return
 			}
 			if len(a.outer_tables) > 0 {
@@ -427,10 +461,16 @@ resolve_expr :: proc(
 						a_fail(a, .Memory, e.offset, "out of memory")
 						return
 					}
+					ci, cierr := parts_to_step_ci(e.parts, a.prog.allocator)
+					if cierr != nil {
+						a_fail(a, .Memory, e.offset, "out of memory")
+						return
+					}
 					steps[0] = tape.Name(ocanon)
 					e.table_idx = outi
 					e.is_outer = true
 					e.steps = steps
+					e.step_ci = ci
 					return
 				}
 			}
@@ -474,6 +514,11 @@ resolve_expr :: proc(
 			a_fail(a, .Memory, e.offset, "out of memory")
 			return
 		}
+		ci, cierr := parts_to_step_ci(e.parts[start_part:], a.prog.allocator)
+		if cierr != nil {
+			a_fail(a, .Memory, e.offset, "out of memory")
+			return
+		}
 		if ti >= 0 && len(steps) > 0 {
 			if nm0, is_nm := steps[0].(tape.Name); is_nm {
 				target_tbl: Table_Ref
@@ -495,30 +540,31 @@ resolve_expr :: proc(
 		e.table_idx = ti
 		e.is_outer = is_outer
 		e.steps = steps
+		e.step_ci = ci
 	case .Unary, .Is_Null, .Is_Bool, .Cast:
-		resolve_expr(a, stmt, e.a, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols)
+		resolve_expr(a, stmt, e.a, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols, expand_where_alias)
 	case .Binary, .Like:
-		resolve_expr(a, stmt, e.a, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols)
-		resolve_expr(a, stmt, e.b, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols)
+		resolve_expr(a, stmt, e.a, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols, expand_where_alias)
+		resolve_expr(a, stmt, e.b, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols, expand_where_alias)
 	case .Between:
-		resolve_expr(a, stmt, e.a, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols)
-		resolve_expr(a, stmt, e.b, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols)
-		resolve_expr(a, stmt, e.c, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols)
+		resolve_expr(a, stmt, e.a, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols, expand_where_alias)
+		resolve_expr(a, stmt, e.b, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols, expand_where_alias)
+		resolve_expr(a, stmt, e.c, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols, expand_where_alias)
 	case .In_List:
-		resolve_expr(a, stmt, e.a, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols)
+		resolve_expr(a, stmt, e.a, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols, expand_where_alias)
 		for item in e.list {
-			resolve_expr(a, stmt, item, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols)
+			resolve_expr(a, stmt, item, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols, expand_where_alias)
 		}
 	case .Case:
-		resolve_expr(a, stmt, e.a, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols)
+		resolve_expr(a, stmt, e.a, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols, expand_where_alias)
 		for w in e.whens {
-			resolve_expr(a, stmt, w.cond, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols)
-			resolve_expr(a, stmt, w.then, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols)
+			resolve_expr(a, stmt, w.cond, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols, expand_where_alias)
+			resolve_expr(a, stmt, w.then, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols, expand_where_alias)
 		}
-		resolve_expr(a, stmt, e.b, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols)
+		resolve_expr(a, stmt, e.b, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols, expand_where_alias)
 	case .Embed, .Array_Embed, .Exists_Embed:
 		if e.a != nil {
-			resolve_expr(a, stmt, e.a, allow_agg, allow_alias, max_table, allow_whole_row = true, depth = depth + 1, allow_win = allow_win, allow_cols = allow_cols)
+			resolve_expr(a, stmt, e.a, allow_agg, allow_alias, max_table, allow_whole_row = true, depth = depth + 1, allow_win = allow_win, allow_cols = allow_cols, expand_where_alias = expand_where_alias)
 		} else if max_table > 1 {
 			a_fail(a, .Semantic, e.offset, "ambiguous implicit input for embedded query in joined query; pass explicit table alias or column")
 			return
@@ -526,7 +572,7 @@ resolve_expr :: proc(
 	case .Subquery, .In_Subquery, .Exists_Subquery:
 		stmt.has_expr_subquery = true
 		if e.kind == .In_Subquery {
-			resolve_expr(a, stmt, e.a, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols)
+			resolve_expr(a, stmt, e.a, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols, expand_where_alias)
 			if a.err.kind != .None {
 				return
 			}
@@ -640,7 +686,7 @@ resolve_expr :: proc(
 			return
 		}
 		for arg in e.list {
-			resolve_expr(a, stmt, arg, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols)
+			resolve_expr(a, stmt, arg, allow_agg, allow_alias, max_table, false, depth + 1, allow_win, allow_cols, expand_where_alias)
 		}
 	}
 }

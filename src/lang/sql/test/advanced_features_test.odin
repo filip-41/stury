@@ -186,6 +186,7 @@ unnest_and_lateral_queries :: proc(t: ^testing.T) {
 			`{"id":1,"sku":null,"ord":2}`,
 			`{"id":4,"sku":null,"ord":1}`,
 		},
+		copts = {permissive = true},
 	)
 	eval_sql_ext(
 		t,

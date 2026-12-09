@@ -240,7 +240,7 @@ maybe_decompress :: proc(
 			return src, .None, false, .None
 		}
 	}
-	comp = detect_compression(src)
+	comp = detect_compression(src, allow_weak = opts.force)
 	if comp == .None {
 		return src, .None, false, .None
 	}

@@ -498,7 +498,7 @@ dsv_edit_row_container_delta_and_cell_facts :: proc(t: ^testing.T) {
 	// 5. Duplicate header columns do not duplicate a single member across both columns.
 	{
 		src := transmute([]u8)string("a,b,a\n1,2,3\n")
-		doc, err := dsv.build(src, .Csv, {}, alloc)
+		doc, err := dsv.build(src, .Csv, {dups = .Last}, alloc)
 		testing.expect(t, err == nil)
 		defer tape.destroy_document(&doc)
 
@@ -774,7 +774,7 @@ dsv_edit_direct_scalar_and_wide_header :: proc(t: ^testing.T) {
 	// 3. Wide duplicate header (> HEADER_HASH_MIN with repeated column name) falls back cleanly.
 	{
 		src := transmute([]u8)string("k0,k1,k2,k3,k4,k5,k6,k7,k8,k0\n0,1,2,3,4,5,6,7,8,9\n")
-		doc, err := dsv.build(src, .Csv, {}, alloc)
+		doc, err := dsv.build(src, .Csv, {dups = .Last}, alloc)
 		testing.expect(t, err == nil)
 		defer tape.destroy_document(&doc)
 

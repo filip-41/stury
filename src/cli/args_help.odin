@@ -32,7 +32,7 @@ flag_value_hint :: proc "contextless" (f: Comp_Flag) -> string {
 		     "max-depth", "max-memory", "max-steps", "max-nodes", "expansion-limit",
 		     "max-cache", "max-request-bytes", "max-conns", "compress-level":
 			return "<N>"
-		case "idle-timeout", "conn-timeout":
+		case "idle-timeout", "conn-timeout", "request-timeout":
 			return "<ms>"
 		case "delimiter", "comment", "out-delimiter", "out-comment":
 			return "<c>"

@@ -422,3 +422,52 @@ COMMENTS :: Facts{.Comment, .Comment_Inline, .Comment_Foot}
 
 // Fact spelling for a line comment opened by a single `#` and closed by end-of-line.
 HASH_COMMENT :: u16(1)
+
+// Reports whether a raw top-of-file `#...` comment is a file-level header/directive
+// (shebang, schema pragma, editor modeline, license/generated notice) rather than a
+// leading comment on the first key or section.
+is_file_header_comment :: proc "contextless" (raw: []u8) -> bool #no_bounds_check {
+	if len(raw) < 2 || raw[0] != '#' {
+		return false
+	}
+	if raw[1] == '!' || raw[1] == ':' {
+		return true
+	}
+	i := 1
+	for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t') {
+		i += 1
+	}
+	rest := raw[i:]
+	if len(rest) == 0 {
+		return false
+	}
+	has_ci_prefix :: proc "contextless" (s: []u8, p: string) -> bool #no_bounds_check {
+		if len(s) < len(p) {
+			return false
+		}
+		for k in 0 ..< len(p) {
+			a, b := s[k], p[k]
+			if a >= 'A' && a <= 'Z' { a += 32 }
+			if b >= 'A' && b <= 'Z' { b += 32 }
+			if a != b { return false }
+		}
+		return true
+	}
+	return has_ci_prefix(rest, "yaml-language-server:") ||
+		has_ci_prefix(rest, "$schema") ||
+		has_ci_prefix(rest, "@schema") ||
+		has_ci_prefix(rest, "json-schema") ||
+		has_ci_prefix(rest, "taplo:") ||
+		has_ci_prefix(rest, "yamllint") ||
+		has_ci_prefix(rest, "-*-") ||
+		has_ci_prefix(rest, "vim:") ||
+		has_ci_prefix(rest, "vi:") ||
+		has_ci_prefix(rest, "ex:") ||
+		has_ci_prefix(rest, "coding:") ||
+		has_ci_prefix(rest, "encoding:") ||
+		has_ci_prefix(rest, "spdx-license-identifier:") ||
+		has_ci_prefix(rest, "copyright") ||
+		has_ci_prefix(rest, "do not edit") ||
+		has_ci_prefix(rest, "code generated") ||
+		has_ci_prefix(rest, "@generated")
+}

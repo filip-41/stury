@@ -266,6 +266,7 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 	for k in 0 ..< num_base {
 		if !removed[k] { continue }
 		it := items[k]
+		prev_bound := items[k - 1].end if k > 0 else inner_lo
 		bound := items[k + 1].start if k + 1 < num_base else inner_hi
 		is_after_last := k == last_surv + 1 && !has_tail_ins
 		if is_after_last {
@@ -274,6 +275,23 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 			}
 		}
 		del_lo, del_hi := it.start, it.end
+		// Include leading `#` comment lines owned by this flow item when siblings survive
+		// (so deleted item comments never reattach to the next sibling).
+		if last_surv >= 0 && item_lines && edit.first_on_line(src, del_lo) {
+			head_ls := edit.line_start(src, del_lo)
+			for head_ls > prev_bound {
+				prev_ls := edit.line_start(src, head_ls - 1)
+				if prev_ls < prev_bound { break }
+				pq := prev_ls
+				for pq < head_ls && (src[pq] == ' ' || src[pq] == '\t') { pq += 1 }
+				if pq < head_ls && src[pq] == '#' {
+					head_ls = prev_ls
+					del_lo = pq
+				} else {
+					break
+				}
+			}
+		}
 		if k < last_surv || has_tail_ins {
 			if cp := scan_flow_comma(src, del_hi, bound); cp >= 0 {
 				if scan_hash_comment(src, del_hi, u64(cp)) >= 0 {
@@ -285,6 +303,11 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 		}
 		if item_lines && edit.first_on_line(src, del_lo) {
 			q := del_hi
+			for q < bound && (src[q] == ' ' || src[q] == '\t') { q += 1 }
+			// Include inline `#` comment on the deleted item's line.
+			if q < bound && src[q] == '#' {
+				for q < bound && src[q] != '\n' && src[q] != '\r' { q += 1 }
+			}
 			for q < bound && (src[q] == ' ' || src[q] == '\t' || src[q] == '\r') { q += 1 }
 			if q < bound && src[q] == '\n' { del_lo, del_hi = edit.line_start(src, del_lo), q + 1 }
 		} else {

@@ -93,15 +93,22 @@ engine_decompress_all_codecs_and_multi_member_gzip :: proc(t: ^testing.T) {
 		testing.expect_value(t, derr2, engine.Decompress_Error.Invalid)
 	}
 
-	// 2. Zlib.
+	// 2. Zlib (explicit `force = true` required; plain text like `"x = 1\n"` must not auto-sniff as zlib).
 	{
 		zbuf := make([dynamic]u8)
 		defer delete(zbuf)
 		zerr := deflate.compress_zlib_to_dynamic(&zbuf, transmute([]u8)string("hello, stury zlib!"))
 		testing.expect(t, zerr == nil)
 		testing.expect_value(t, engine.detect_compression(zbuf[:]), engine.Compression_Kind.Zlib)
+		testing.expect_value(t, engine.detect_compression(zbuf[:], allow_weak = false), engine.Compression_Kind.None)
 
-		out, comp, owned, derr := engine.maybe_decompress(zbuf[:])
+		out_txt, comp_txt, owned_txt, derr_txt := engine.maybe_decompress(transmute([]u8)string("x = 1\n"))
+		testing.expect_value(t, derr_txt, engine.Decompress_Error.None)
+		testing.expect_value(t, comp_txt, engine.Compression_Kind.None)
+		testing.expect(t, !owned_txt)
+		testing.expect_value(t, string(out_txt), "x = 1\n")
+
+		out, comp, owned, derr := engine.maybe_decompress(zbuf[:], opts = {force = true})
 		testing.expect_value(t, derr, engine.Decompress_Error.None)
 		testing.expect_value(t, comp, engine.Compression_Kind.Zlib)
 		testing.expect(t, owned)

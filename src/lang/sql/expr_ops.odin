@@ -278,7 +278,7 @@ f64_to_i64_checked :: proc "contextless" (f: f64) -> (i64, bool) {
 	if math.is_nan(f) || math.is_inf(f, 0) {
 		return 0, false
 	}
-	t := math.trunc(f)
+	t := math.round(f)
 	if t < -9223372036854775808.0 || t >= 9223372036854775808.0 {
 		return 0, false
 	}

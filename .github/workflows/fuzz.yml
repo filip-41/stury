@@ -9,8 +9,8 @@ on:
         description: "Fuzzing duration in seconds per target"
         default: "60"
       targets:
-        description: "Comma-separated targets (parse,edit,query_schema)"
-        default: "parse,edit,query_schema"
+        description: "Comma-separated targets (parse,edit,query_schema,xpath,sql,css)"
+        default: "parse,edit,query_schema,xpath,sql,css"
 
 permissions:
   contents: read
@@ -29,7 +29,7 @@ jobs:
           need-sanitizers: "true"
       - name: Run libFuzzer + ASan targets
         env:
-          FUZZ_TARGETS: ${{ inputs.targets || 'parse,edit,query_schema' }}
+          FUZZ_TARGETS: ${{ inputs.targets || 'parse,edit,query_schema,xpath,sql,css' }}
           FUZZ_SECONDS: ${{ inputs.seconds_per_target || '60' }}
         run: |
           python3 tools/run_fuzz.py \

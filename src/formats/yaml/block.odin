@@ -306,6 +306,7 @@ open_commented :: proc(p: ^Parser, open: tape.Token, inline: ^Comment) -> bool #
 
 @(private)
 root_head :: proc(p: ^Parser, next_in: u64) -> int #no_bounds_check {
+	blank_head := 0
 	next_at := next_in
 	for i := len(p.pending) - 1; i >= 0; i -= 1 {
 		c := p.pending[i]
@@ -314,11 +315,20 @@ root_head :: proc(p: ^Parser, next_in: u64) -> int #no_bounds_check {
 			breaks += int(b == '\n')
 		}
 		if breaks > 1 {
-			return i + 1
+			blank_head = i + 1
+			break
 		}
 		next_at = c.lo
 	}
-	return 0
+	dir_head := 0
+	for i in 0 ..< len(p.pending) {
+		c := p.pending[i]
+		if !tape.is_file_header_comment(p.src[c.lo : c.lo + u64(c.n)]) {
+			break
+		}
+		dir_head = i + 1
+	}
+	return max(blank_head, dir_head)
 }
 
 @(private)

@@ -2,6 +2,8 @@ package sql
 
 import "base:runtime"
 import "core:math"
+import "core:strconv"
+import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
@@ -109,6 +111,7 @@ Run :: struct {
 	seen_matched:            i64,
 	emitted_count:           i64,
 	total_emitted:           u64,
+	emitted_const_row:       bool,
 	// Bounded top-K max-heap for `ORDER BY ... LIMIT K [OFFSET M]` (no DISTINCT)
 	topk_cap:              int,
 	topk_defer_select:     bool,
@@ -515,6 +518,11 @@ resolve_limit_param_val :: proc(ec: ^Eval_Ctx, param_name: string, static_val: i
 		fv := query.as_f64(v)
 		if !math.is_nan(fv) && !math.is_inf(fv, 0) && fv >= 0 && math.trunc(fv) == fv && fv < 9223372036854775808.0 {
 			return i64(fv), true
+		}
+	} else if found && query.type_of(v) == .String {
+		s := strings.trim_space(query.text_of(v))
+		if iv, ok_i := strconv.parse_i64_of_base(s, 10); ok_i && iv >= 0 {
+			return iv, true
 		}
 	}
 	ec.end = .Failed

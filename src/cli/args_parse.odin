@@ -50,7 +50,7 @@ opt_arity :: proc(flag: string, cmd := Command.Run, schema_verb := Schema_Verb.N
 	     "--filter", "--seed", "--count", "--sample", "--old-schema", "--new-schema", "--compat", "--key", "--with",
 	     "--delimiter", "--comment", "--out-delimiter", "--out-comment", "--xml-arrays", "--yaml-schema", "--sheet",
 	     "--root", "--xpath-ns", "--xinclude-base", "--compress", "--compress-level", "--decompress", "--zstd-dict", "--encoding",
-	     "--socket", "--max-cache", "--max-request-bytes", "--idle-timeout", "--conn-timeout", "--max-conns":
+	     "--socket", "--max-cache", "--max-request-bytes", "--idle-timeout", "--conn-timeout", "--request-timeout", "--max-conns":
 		return 1
 	case "--arg", "--argjson", "--rawfile", "--slurpfile":
 		return 2
@@ -262,7 +262,8 @@ parse_args :: proc(args: []string, allocator := context.allocator) -> (o: Option
 		serve_max_cache         = 128,
 		serve_max_request_bytes = 16 << 20,
 		serve_idle_timeout_ms   = 0,
-		serve_conn_timeout_ms   = 30000,
+		serve_conn_timeout_ms    = 30000,
+		serve_request_timeout_ms = 10000,
 		serve_max_conns         = 16,
 		files         = make([dynamic]string, allocator),
 		globs         = make([dynamic]Glob, allocator),
@@ -363,7 +364,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		o.non_config_flag_seen = true
 	}
 	if name != "socket" && name != "max-cache" && name != "max-request-bytes" &&
-	   name != "idle-timeout" && name != "conn-timeout" && name != "max-conns" &&
+	   name != "idle-timeout" && name != "conn-timeout" && name != "request-timeout" && name != "max-conns" &&
 	   name != "allow-files" && name != "dups" &&
 	   name != "max-steps" && name != "max-memory" && name != "max-depth" &&
 	   name != "max-nodes" && name != "expansion-limit" && name != "config" &&
@@ -380,6 +381,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "no-config":           o.no_config = true
 	case "no-baseline":         o.no_baseline = true
 	case "no-file-refs":        o.no_file_refs = true
+	case "permissive":          o.permissive = true
 	case "baseline-root":
 		if val == "" { return strings.clone("--baseline-root takes a directory path", a) }
 		o.baseline_root = val
@@ -472,6 +474,8 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "where":               o.where_mode = true
 	case "explain":             o.explain = true
 	case "in-place":            o.in_place = true
+	case "recursive":           o.recursive = true
+	case "yes":                 o.yes = true
 	case "check":               o.check = true
 	case "reflow":              o.reflow = true
 	case "diff":                o.diff_preview = true
@@ -683,19 +687,20 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "allow-files":
 		o.serve_allow_files = true
 		o.serve_flag_seen = true
-	case "max-cache", "idle-timeout", "conn-timeout":
+	case "max-cache", "idle-timeout", "conn-timeout", "request-timeout":
 		n, ok := strconv.parse_u64_of_base(val, 10)
 		if !ok || (flag == "--max-cache" && n > u64(max(int))) {
 			return fmt.aprintf("%s takes a non-negative integer", flag, allocator = a)
 		}
-		if (flag == "--idle-timeout" || flag == "--conn-timeout") && n > SERVE_MAX_TIMEOUT_MS {
+		if (flag == "--idle-timeout" || flag == "--conn-timeout" || flag == "--request-timeout") && n > SERVE_MAX_TIMEOUT_MS {
 			return fmt.aprintf("%s exceeds maximum supported timeout (%d ms)", flag, SERVE_MAX_TIMEOUT_MS, allocator = a)
 		}
 		o.serve_flag_seen = true
 		switch flag {
-		case "--max-cache":    o.serve_max_cache = int(n)
-		case "--idle-timeout": o.serve_idle_timeout_ms = n
-		case "--conn-timeout": o.serve_conn_timeout_ms = n
+		case "--max-cache":       o.serve_max_cache = int(n)
+		case "--idle-timeout":    o.serve_idle_timeout_ms = n
+		case "--conn-timeout":    o.serve_conn_timeout_ms = n
+		case "--request-timeout": o.serve_request_timeout_ms = n
 		}
 	case "max-request-bytes", "max-conns":
 		n, ok := strconv.parse_u64_of_base(val, 10)
@@ -747,6 +752,7 @@ parse_short :: proc(o: ^Options, args: []string, idx: ^int) -> string {
 		case 'M': o.color_mode = .Never; o.cli_set += {.Color}
 		case 'b':
 		case 'i': o.in_place = true
+		case 'y': o.yes = true
 		case 'd': o.diff_preview = true
 		case 'L':
 			if k + 1 < len(a) {

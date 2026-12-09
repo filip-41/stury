@@ -47,8 +47,8 @@ Records :: struct {
 records_open :: proc(src: []u8, framing := tape.Framing.Lines, spec := Spec.Csv, opts := Options{}, path: []tape.Step = nil) -> (r: Records) {
 	r.spec = spec
 	eff_opts := opts
-	if eff_opts.dups == .Refuse {
-		r.refuse, eff_opts.dups = true, .Default
+	if u8(spec) <= u8(max(Spec)) && refuses_dups(spec, eff_opts.dups) {
+		r.refuse, eff_opts.dups = true, .Last
 	}
 	if !build.records_init_common(&r.records, src, framing, u8(spec), u8(max(Spec)), as(spec), eff_opts, path, {.Lines}) {
 		return
@@ -94,7 +94,7 @@ records_start :: proc(r: ^Records, $S: Spec) -> tape.Error {
 	err: tape.Error
 	r.pos, r.width, err = read_header(r.src, S, r.p, keys)
 	if err == nil && r.refuse {
-		err = repeat_fault(r.src, S, keys, context.allocator)
+		err = repeat_fault(r.src, S, keys[:min(r.width, len(keys))], context.allocator)
 	}
 	return err
 }

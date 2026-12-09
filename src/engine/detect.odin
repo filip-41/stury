@@ -47,9 +47,22 @@ COMP_SUFFIXES := [?]Comp_Suffix {
 	{"br", .Brotli}, {"lzma", .Lzma}, {"lz", .Lzip},
 }
 
+// Reports whether `data` starts with a real bzip2 stream header (`BZh[1-9]` followed by
+// either the 6-byte block magic `1AY&SY` or the 6-byte end-of-stream magic `\x17rE8P\x90`).
+@(private = "file")
+is_bzip2_stream :: proc "contextless" (data: []u8) -> bool #no_bounds_check {
+	if len(data) < 10 || data[0] != 'B' || data[1] != 'Z' || data[2] != 'h' || data[3] < '1' || data[3] > '9' {
+		return false
+	}
+	block := data[4] == 0x31 && data[5] == 0x41 && data[6] == 0x59 && data[7] == 0x26 && data[8] == 0x53 && data[9] == 0x59
+	eos := data[4] == 0x17 && data[5] == 0x72 && data[6] == 0x45 && data[7] == 0x38 && data[8] == 0x50 && data[9] == 0x90
+	return block || eos
+}
+
 // Detects the compression container of `data` from magic bytes using `core:compress.which` plus RFC 8878 Zstd framing
 // (including lookahead past Zstd/LZ4 skippable frames `0x184D2A50..0x184D2A5F`).
-detect_compression :: proc "contextless" (data: []u8) -> Compression_Kind {
+// When `allow_weak` is false, short/printable-ASCII-colliding headers (2-byte Zlib, 4-byte Lzip) are skipped.
+detect_compression :: proc "contextless" (data: []u8, allow_weak := true) -> Compression_Kind {
 	view := data
 	// Skip up to 64 leading skippable frames (0x184D2A50..0x184D2A5F LE: 50..5F 2A 4D 18).
 	for _ in 0 ..< 64 {
@@ -70,8 +83,8 @@ detect_compression :: proc "contextless" (data: []u8) -> Compression_Kind {
 	}
 	switch compress.which(data) {
 	case .Gzip:       return .Gzip
-	case .Zlib:       return .Zlib
-	case .BZip2:      return .Bzip2
+	case .Zlib:       return .Zlib if allow_weak else .None
+	case .BZip2:      return .Bzip2 if is_bzip2_stream(data) else .None
 	case .LZ4_Frame:  return .Lz4
 	case .XZ:         return .Xz
 	case .LZMA_Alone: return .Lzma

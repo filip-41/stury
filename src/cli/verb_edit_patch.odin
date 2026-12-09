@@ -335,7 +335,7 @@ run_edit_patch :: proc(
 		defer if !skip_rel { delete(edited, alloc) }
 
 		need_single_doc := true
-		if !e.tabular && fr == .Single && .Multi_Doc_Edit in e.caps {
+		if !e.tabular && ((fr == .Single && (.Multi_Doc_Edit in e.caps || .Concat_Promote in e.caps || e.id == .Jsonc || e.id == .Json5)) || fr == .Concatenated) {
 			Patch_Span :: struct { lo, end: u64 }
 			recs := make([dynamic]Patch_Span, alloc)
 			defer delete(recs)
@@ -427,7 +427,11 @@ run_edit_patch :: proc(
 		}
 
 		file_changed := false
-		out_code := commit_file_output(o, p, disp, src, edited, "would change", osink, stderr_w, alloc, &file_changed, ci_ptr, "edit.changed", "File would change under edit", e.binary, in_comp = v.compressed)
+		out_e := e
+		if !same_fmt && file_o.to_render == .None {
+			out_e, _ = engine.entry_of_spec(file_o.to_spec)
+		}
+		out_code := commit_file_output(o, p, disp, src, edited, "would change", osink, stderr_w, alloc, &file_changed, ci_ptr, "edit.changed", "File would change under edit", out_e.binary, in_comp = v.compressed, in_enc = v.orig_encoding, in_had_bom = v.orig_had_bom)
 		if file_changed { changed_count += 1 }
 		if out_code == EXIT_USAGE && osink.failed {
 			return report_stdout_error(stderr_w, osink.io_err)

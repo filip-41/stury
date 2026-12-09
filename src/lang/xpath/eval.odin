@@ -45,14 +45,16 @@ Eval_Ctx :: struct {
 
 @(private)
 Evaluator :: struct {
-	prog:    ^Program,
-	tree:    ^Xdm_Tree,
-	opts:    Eval_Options,
-	alloc:   runtime.Allocator,
-	steps:   Step_Budget,
-	end:     Eval_End,
-	oom:     bool,
-	err_msg: string,
+	prog:      ^Program,
+	tree:      ^Xdm_Tree,
+	opts:      Eval_Options,
+	alloc:     runtime.Allocator,
+	steps:     Step_Budget,
+	depth:     int,
+	max_depth: int,
+	end:       Eval_End,
+	oom:       bool,
+	err_msg:   string,
 }
 
 @(private)
@@ -814,6 +816,14 @@ eval_var_ref :: proc(ev: ^Evaluator, prefix, name: string) -> (res: Val, ok: boo
 
 @(private)
 eval_expr :: proc(ev: ^Evaluator, id: Expr_Id, ctx: Eval_Ctx) -> (res: Val, ok: bool) {
+	if ev.depth >= ev.max_depth {
+		ev.end = .Exceeded
+		ev.err_msg = "XPath evaluation depth limit exceeded"
+		return {}, false
+	}
+	ev.depth += 1
+	defer ev.depth -= 1
+
 	if !take_step(ev) {
 		return {}, false
 	}
@@ -1017,12 +1027,14 @@ eval_root :: proc(
 		destroy_tree(&built_tree)
 		return {}, {}, build_steps, .Exceeded, "XPath step budget exceeded", false
 	}
+	max_depth := int(eff_opts.budget.depth) if eff_opts.budget.depth > 0 else DEFAULT_MAX_DEPTH
 	ev := Evaluator {
-		prog  = prog,
-		tree  = &built_tree,
-		opts  = eff_opts,
-		alloc = alloc,
-		steps = step_budget_init(max_steps - build_steps, eff_opts.cancel),
+		prog      = prog,
+		tree      = &built_tree,
+		opts      = eff_opts,
+		alloc     = alloc,
+		steps     = step_budget_init(max_steps - build_steps, eff_opts.cancel),
+		max_depth = max(max_depth, 8),
 	}
 
 	if !validate_step_prefixes(&ev) {

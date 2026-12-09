@@ -493,6 +493,7 @@ byte_stream_drain :: proc(bs: ^Byte_Stream, disp: string, read_lim: u64, stderr_
 probe_compression_with :: proc(
 	peek_at: proc(ctx: rawptr, off: u64, buf: []u8) -> (slice: []u8, io_err: bool),
 	ctx: rawptr,
+	allow_weak := false,
 ) -> (comp: engine.Compression_Kind, io_err: bool) {
 	buf: [16]u8
 	off := u64(0)
@@ -506,12 +507,12 @@ probe_compression_with :: proc(
 			off += step
 			continue
 		}
-		c := engine.detect_compression(hdr)
+		c := engine.detect_compression(hdr, allow_weak = allow_weak)
 		return .None if (off > 0 && c != .Zstd && c != .Lz4) else c, false
 	}
 	hdr, err := peek_at(ctx, off, buf[:])
 	if err { return .None, true }
-	c := engine.detect_compression(hdr)
+	c := engine.detect_compression(hdr, allow_weak = allow_weak)
 	return c if (c == .Zstd || c == .Lz4) else .None, false
 }
 
@@ -542,6 +543,7 @@ byte_stream_decompress_if_needed :: proc(
 	spec_hint: engine.Spec = nil,
 ) -> (ok: bool, comp_err: bool) {
 	_, path_comp := engine.strip_compression_suffix(path)
+	_, _, has_known_ext := engine.format_of_path(path)
 	decomp_mode := opts.decompress if opts != nil else Decompress_Mode.Auto
 	zstd_dict := opts.zstd_dict if opts != nil else nil
 	enc := opts.encoding if opts != nil else engine.Encoding.Auto
@@ -549,7 +551,8 @@ byte_stream_decompress_if_needed :: proc(
 	read_lim := opts.budget.memory if opts != nil else max_memory
 
 	// 1. Decompression (supports gzip, zstd including >8B skippable frames, zlib, lz4, bzip2, xz).
-	check_comp := decomp_mode != .None && (decomp_mode != .Auto || !(is_binary && path_comp == .None))
+	skip_auto_sniff := path_comp == .None && (is_binary || (path != "" && path != "-" && has_known_ext))
+	check_comp := decomp_mode != .None && (decomp_mode != .Auto || !skip_auto_sniff)
 	if check_comp {
 		comp := engine.Compression_Kind.None
 		if decomp_mode != .Auto {
@@ -558,8 +561,8 @@ byte_stream_decompress_if_needed :: proc(
 			Peek_Ctx :: struct { bs: ^Byte_Stream, lim: u64 }
 			peek_stream :: proc(raw_ctx: rawptr, off: u64, _: []u8) -> ([]u8, bool) {
 				c := (^Peek_Ctx)(raw_ctx)
-				if off > u64(max(int)) - 8 || (c.lim > 0 && off >= c.lim) { return nil, false }
-				for need := int(off) + 8; len(byte_stream_unread(c.bs)) < need && !c.bs.eof; {
+				if off > u64(max(int)) - 10 || (c.lim > 0 && off >= c.lim) { return nil, false }
+				for need := int(off) + 10; len(byte_stream_unread(c.bs)) < need && !c.bs.eof; {
 					if (c.lim > 0 && u64(len(byte_stream_unread(c.bs))) >= c.lim) || !byte_stream_fill(c.bs) { break }
 				}
 				if c.bs.err != nil { return nil, true }
@@ -568,8 +571,9 @@ byte_stream_decompress_if_needed :: proc(
 			}
 			pctx := Peek_Ctx{bs, read_lim}
 			io_err: bool
-			comp, io_err = probe_compression_with(peek_stream, &pctx)
+			comp, io_err = probe_compression_with(peek_stream, &pctx, allow_weak = path_comp != .None)
 			if io_err { return false, false }
+			if comp == .None { comp = path_comp }
 		}
 		if comp != .None {
 			#partial switch comp {

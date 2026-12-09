@@ -483,7 +483,7 @@ engine_conditional_whole_sql_nulls_ndjson_and_csv :: proc(t: ^testing.T) {
 			`{"id":3,"status":null}` + "\n" +
 			`{"id":4}` + "\n"
 
-		prog, cerr := sql.compile(`SELECT * FROM _ WHERE status != 'paid'`)
+		prog, cerr := sql.compile(`SELECT * FROM _ WHERE "status" != 'paid'`, {permissive = true})
 		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
 		defer sql.destroy_program(prog)
 
@@ -512,7 +512,7 @@ engine_conditional_whole_sql_nulls_ndjson_and_csv :: proc(t: ^testing.T) {
 			`{"id":4,"score":"100"}` + "\n" +
 			`{"id":5}` + "\n"
 
-		prog, cerr := sql.compile(`SELECT * FROM _ WHERE score > 90`)
+		prog, cerr := sql.compile(`SELECT * FROM _ WHERE "score" > 90`, {permissive = true})
 		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
 		defer sql.destroy_program(prog)
 
@@ -536,7 +536,7 @@ engine_conditional_whole_sql_nulls_ndjson_and_csv :: proc(t: ^testing.T) {
 	// 3. CSV direct `Conditional_Whole`: `status != 'paid'` MUST drop empty (NULL) cells!
 	{
 		csv_src := "id,status\n1,paid\n2,open\n3,\n"
-		prog, cerr := sql.compile(`SELECT * FROM _ WHERE status != 'paid'`)
+		prog, cerr := sql.compile(`SELECT * FROM _ WHERE "status" != 'paid'`, {permissive = true})
 		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
 		defer sql.destroy_program(prog)
 

@@ -65,6 +65,13 @@ run_doc :: proc(run: ^Run, root: query.Value, is_framed_row: bool, emit: Emit_Pr
 		return .Tainted
 	}
 
+	if !s.has_from && !run.prog.reads_main {
+		if run.emitted_const_row {
+			return .Done
+		}
+		run.emitted_const_row = true
+		return run_row(run, query.NULL, emit, data)
+	}
 	if !s.has_from && !is_framed_row {
 		return run_row(run, root, emit, data)
 	}
@@ -74,7 +81,7 @@ run_doc :: proc(run: ^Run, root: query.Value, is_framed_row: bool, emit: Emit_Pr
 	if s.from.source == .Embed && table_embed_uses_main(s.from) {
 		target := query.retain(root)
 		if s.from.embed_src != nil && len(s.from.embed_src.path) > 0 {
-			next, found, ok := eval_path_on_row(&run.ec, root, s.from.embed_src.path)
+			next, found, _, ok := eval_path_on_row(&run.ec, root, s.from.embed_src.path)
 			query.release(h, target)
 			if !ok {
 				return run.ec.end
@@ -197,7 +204,7 @@ run_doc :: proc(run: ^Run, root: query.Value, is_framed_row: bool, emit: Emit_Pr
 	// Navigate optional `FROM input.path` (e.g. `FROM _.orders`).
 	target := query.retain(root)
 	if len(s.from.path) > 0 {
-		next, found, ok := eval_path_on_row(&run.ec, root, s.from.path)
+		next, found, _, ok := eval_path_on_row(&run.ec, root, s.from.path)
 		query.release(h, target)
 		if !ok {
 			return run.ec.end

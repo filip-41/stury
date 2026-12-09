@@ -570,10 +570,20 @@ walk_verbs_check_fmt_edit_schema :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.code, 1)
 		testing.expect(t, !strings.contains(r.stderr, "of 1 files"), r.stderr)
 	}
-	// fmt -i on directory with mixed formats formats in place with summary.
+	// fmt -i on directory requires --recursive (and --yes when non-interactive).
 	walk_put_file(t, fdir, "c.yaml", "c:   3\n")
 	{
 		r := invoke({"fmt", "-i", fdir}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 2)
+		testing.expect(t, strings.contains(r.stderr, "--recursive"), r.stderr)
+	}
+	{
+		r := invoke({"fmt", "-i", "--recursive", fdir}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 2)
+		testing.expect(t, strings.contains(r.stderr, "--yes"), r.stderr)
+	}
+	{
+		r := invoke({"fmt", "-i", "--recursive", "--yes", fdir}); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect(t, strings.contains(r.stderr, "stury: 2 of 3 files changed\n"), r.stderr)
 	}
@@ -594,6 +604,11 @@ walk_verbs_check_fmt_edit_schema :: proc(t: ^testing.T) {
 	}
 	{
 		r := invoke({"edit", "-i", ".a = 2", edir}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 2)
+		testing.expect(t, strings.contains(r.stderr, "--recursive"), r.stderr)
+	}
+	{
+		r := invoke({"edit", "-i", "--recursive", "--yes", ".a = 2", edir}); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect(t, strings.contains(r.stderr, "stury: 1 of 2 files changed\n"), r.stderr)
 	}
@@ -771,19 +786,19 @@ walk_seq_in_place_gz_jsonc_dir_glob_and_depth_cap :: proc(t: ^testing.T) {
 	walk_put_file(t, gdir, "a.json", `{"a":1}`)
 	walk_put_file(t, gdir, "archive.json.gz", "not-even-valid-gzip")
 	{
-		r := invoke({"fmt", "-i", gdir}); defer run_out_destroy(&r)
+		r := invoke({"fmt", "-i", "--recursive", "--yes", gdir}); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		got := walk_read_file(t, gdir, "a.json"); defer delete(got)
 		testing.expect_value(t, got, "{\n  \"a\": 1\n}\n")
 	}
 	{
-		r := invoke({"edit", "-i", ".a = 2", gdir}); defer run_out_destroy(&r)
+		r := invoke({"edit", "-i", "--recursive", "--yes", ".a = 2", gdir}); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		got := walk_read_file(t, gdir, "a.json"); defer delete(got)
 		testing.expect(t, strings.contains(got, `"a": 2`), got)
 	}
 	{
-		r := invoke({"fmt", "-i", "-g", "*.gz", gdir}); defer run_out_destroy(&r)
+		r := invoke({"fmt", "-i", "--recursive", "--yes", "-g", "*.gz", gdir}); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 2)
 	}
 

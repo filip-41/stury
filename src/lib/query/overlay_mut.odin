@@ -176,8 +176,11 @@ write_value_to_handle :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, 
 overlay_same_base_ref :: proc "contextless" (ov: ^edit.Overlay, v: Value) -> (base: tape.Node_Index, src_n: ^edit.Edit_Node, ok: bool) {
 	if v.kind == .Overlay {
 		if ob, _, n, valid := resolve_overlay(v); valid && ob.ov.base == ov.base {
-			if n.state == .Ancestor && n.base != tape.NO_NODE && !edit.base_subtree_has_edits(ob.ov, n.base) {
-				return n.base, n, true
+			if n.state == .Ancestor && n.base != tape.NO_NODE {
+				is_scalar := int(n.base) < len(ob.ov.base.nodes) && ob.ov.base.nodes[n.base].kind < .Array
+				if is_scalar || !edit.base_subtree_has_edits(ob.ov, n.base) {
+					return n.base, n, true
+				}
 			}
 			if n.state == .Replaced && n.val.kind == .Base_Ref {
 				return n.val.base_ref, n, true
@@ -305,6 +308,10 @@ copy_value_facts :: proc(h: ^Heap, ov: ^edit.Overlay, dst: edit.Handle, v: Value
 @(private)
 try_set_leaf_or_ref :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, v: Value) -> (done: bool, err: edit.Error) {
 	if base, src_n, ok := overlay_same_base_ref(ov, v); ok {
+		if tn, tok := edit.get_node(ov, target); tok && tn.state == .Ancestor && tn.base == base {
+			if src_n != nil { copy_overlay_node_facts(ov, target, src_n) or_return }
+			return true, nil
+		}
 		edit.set(ov, target, edit.val_base_ref(base)) or_return
 		if src_n != nil { copy_overlay_node_facts(ov, target, src_n) or_return }
 		return true, nil

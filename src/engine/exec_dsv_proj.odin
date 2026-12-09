@@ -66,6 +66,9 @@ exec_dsv_projection_direct_parallel :: proc(
 		return {}, 0, true
 	}
 	defer destroy_dsv_header(&hdr, opts.allocator)
+	if hdr.has_dups && (ro.dups == .Default || ro.dups == .Refuse) {
+		return {}, 0, false
+	}
 
 	// Map each projected field to its column index (first-wins under `.First`, last-wins otherwise, -1 if missing).
 	col_map, cm_err := make([]int, n_fields, opts.allocator)
@@ -85,6 +88,19 @@ exec_dsv_projection_direct_parallel :: proc(
 					break
 				}
 			}
+		}
+		if idx < 0 && f.ci {
+			for hk, ci in hdr.keys {
+				if ascii_eq_fold(hk, name) {
+					idx = ci
+					if keep_first {
+						break
+					}
+				}
+			}
+		}
+		if idx < 0 && pr.strict_columns {
+			return {}, 0, false
 		}
 		if idx >= 0 {
 			for prev in 0 ..< fi {

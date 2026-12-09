@@ -130,6 +130,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"jsonargs",        "",  "Remaining arguments as JSON array", .None, {.Root, .Edit}, false},
 	{"jsonpath",        "",  "Evaluate filter as RFC 9535 JSONPath", .None, {.Root, .Check}, false},
 	{"sql",             "",  "Evaluate filter as stateless SQL", .None, {.Root, .Check}, false},
+	{"permissive",      "",  "Treat unknown SQL column names as NULL instead of errors", .None, {.Root, .Check}, false},
 	{"xpath",           "",  "Evaluate filter as W3C XPath 1.0", .None, {.Root}, false},
 	{"xpath-ns",        "",  "Bind XML namespace prefix=uri for --xpath", .Any, {.Root}, true},
 	{"css",             "",  "Evaluate filter as CSS selector with optional display function", .None, {.Root}, false},
@@ -212,6 +213,8 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"baseline-root",   "",  "Root directory anchoring baseline and report paths", .Dir, {.Check, .Fmt, .Edit}, false},
 	// Format, edit, diff & schema subverbs
 	{"in-place",        "i", "Rewrite files in place atomically", .None, {.Fmt, .Edit}, false},
+	{"recursive",       "",  "Allow --in-place to walk and rewrite directories", .None, {.Fmt, .Edit}, false},
+	{"yes",             "y", "Skip confirmation prompt for --in-place --recursive", .None, {.Fmt, .Edit}, false},
 	{"check",           "",  "Exit 1 if any file would change (or validate config)", .None, {.Fmt, .Edit, .Config}, false},
 	{"diff",            "d", "Preview changes without modifying files", .None, {.Fmt, .Edit}, false},
 	{"reflow",          "",  "Reflow layout on edit conflicts or alias unshare", .None, {.Edit}, false},
@@ -238,6 +241,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"max-request-bytes", "",  "Maximum NDJSON request line size in bytes", .Any, {.Serve}, false},
 	{"idle-timeout",      "",  "Exit after milliseconds with no active connections (0 disables)", .Any, {.Serve}, false},
 	{"conn-timeout",      "",  "Per-connection read idle timeout in milliseconds (0 disables)", .Any, {.Serve}, false},
+	{"request-timeout",   "",  "Per-request evaluation timeout in milliseconds (0 disables)", .Any, {.Serve}, false},
 	{"max-conns",         "",  "Maximum concurrent client connections", .Any, {.Serve}, false},
 	{"allow-files",       "",  "Allow contained file paths, jq imports, and external $ref loads", .None, {.Serve}, false},
 	// Resilience & resource budgets

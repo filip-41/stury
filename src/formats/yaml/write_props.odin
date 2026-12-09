@@ -473,7 +473,12 @@ put_comments :: proc(l: ^Layout, node: tape.Node_Index, kind: tape.Fact_Kind, in
 
 @(private)
 put_inline_comment :: proc(l: ^Layout, node: tape.Node_Index) -> bool {
-	return l.commented && l.pretty && emit_inline_comments(l, node)
+	if !l.commented { return false }
+	if !l.pretty {
+		if has_fact(l, node, .Comment_Inline) { l.skipped += {.Comment_Inline} }
+		return false
+	}
+	return emit_inline_comments(l, node)
 }
 
 @(private = "file")

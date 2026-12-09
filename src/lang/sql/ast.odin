@@ -19,10 +19,14 @@ Compile_Options :: struct {
 	embed:           ^query.Embed_Registry,
 	embed_depth:     u8,
 	max_embed_depth: u8,
-	// When true (used by `~sql(...)`), unknown bare table names in `FROM` fail instead of silently aliasing main input.
-	strict_from:     bool,
+	// When true, unknown bare table names in `FROM`/`JOIN` fail instead of aliasing main input.
+	strict_from:       bool,
 	// When true alongside `strict_from`, unknown bare table names resolve as `.Aux` for runtime dynamic bindings.
-	dynamic_aux:     bool,
+	dynamic_aux:       bool,
+	// When true, missing columns evaluate to NULL (JSON absent-key semantics) and unknown FROM/JOIN names do not fail closed.
+	permissive:        bool,
+	// Additional table names that alias the main input document (e.g. DDL table name during `check --filter`).
+	allow_main_tables: []string,
 }
 
 @(private)
@@ -353,9 +357,10 @@ Path_Part_Kind :: enum u8 {
 
 @(private)
 Path_Part :: struct {
-	kind:  Path_Part_Kind,
-	name:  string,
-	index: i64,
+	kind:   Path_Part_Kind,
+	name:   string,
+	index:  i64,
+	quoted: bool, // true when parsed from a double-quoted identifier (exact case)
 }
 
 @(private)
@@ -502,6 +507,7 @@ Expr :: struct {
 	is_outer:         bool,          // `.Path` resolved against outer `LATERAL`/correlated scope (`ec.outer_rows[table_idx]`)
 	whole_row:        bool,          // `.Path` bare table alias referencing the entire row (`rows[table_idx]`)
 	steps:            []tape.Step,   // `.Path` resolved path steps inside the target table row
+	step_ci:          []bool,        // `.Path` parallel to `steps`: true when the step is an unquoted case-insensitive name
 	alias_ref:        int,           // `.Path` SELECT-item index when resolved to a SELECT alias in HAVING/ORDER BY, else -1
 	unary_op:         Unary_Op,      // `.Unary`
 	binary_op:        Binary_Op,     // `.Binary`
@@ -541,6 +547,7 @@ Program :: struct {
 	uses_facts:      bool,
 	reads_main:      bool, // true iff any table, CTE, subquery, join, or embed reads primary main input
 	strict_from:     bool, // true iff unbound `.Aux` tables must fail at runtime
+	permissive:      bool, // true iff missing columns evaluate to NULL instead of erroring
 }
 
 destroy_program :: proc(prog: ^Program) {

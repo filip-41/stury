@@ -171,7 +171,7 @@ check_bytes_schema :: proc(
 			return EXIT_OK
 		}
 		b_entries, b_trunc := cap_check_errors(kept[:], o.max_errors, errs_shown)
-		if !write_basic_report_line(osink, sc, b_entries, {file = display if include_file else "", truncated = b_trunc}, alloc) { return EXIT_USAGE }
+		if !write_basic_report_line(osink, sc, b_entries, {file = display if include_file else "", truncated = b_trunc, invalid = true}, alloc) { return EXIT_USAGE }
 		return EXIT_FALSY
 	}
 
@@ -242,7 +242,7 @@ check_bytes_schema :: proc(
 			fmt.wprintf(stderr_w, "%s: more failures past --max-errors %d\n", display, o.max_errors)
 		}
 	case .Basic:
-		if !write_basic_report_line(osink, sc, entries, {file = display if include_file else "", truncated = truncated}, alloc) { return EXIT_USAGE }
+		if !write_basic_report_line(osink, sc, entries, {file = display if include_file else "", truncated = truncated, invalid = true}, alloc) { return EXIT_USAGE }
 	case .Problem:
 		if len(entries) == 0 && truncated {
 			return EXIT_FALSY

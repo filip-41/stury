@@ -166,13 +166,13 @@ repeated_and_unknown_columns :: proc(t: ^testing.T) {
 	// Under `.First` the column a repeat leaves out is judged for its syntax only, as JSON judges a repeated member it
 	// skips, and under `.Last` the earlier column is judged against the field's type.
 	for c in ([]Case {
-			{"a,a\n1,2\n", {}, {}, i64(2), 0},
+			{"a,a\n1,2\n", {}, {dups = .Last}, i64(2), 0},
 			{"a,a\n1,2\n", {}, {dups = .First}, i64(1), 0},
-			{"a,a\nx,1\n", {}, {}, dsv.Typed_Refusal.Expected_Integer, 4},
-			{"a,a\n1,x\n", {}, {}, dsv.Typed_Refusal.Expected_Integer, 6},
+			{"a,a\nx,1\n", {}, {dups = .Last}, dsv.Typed_Refusal.Expected_Integer, 4},
+			{"a,a\n1,x\n", {}, {dups = .Last}, dsv.Typed_Refusal.Expected_Integer, 6},
 			{"a,a\n1,x\n", {}, {dups = .First}, i64(1), 0},
 			{"a,a\n1,\n", {}, {dups = .First}, i64(1), 0},
-			{"a,a,a\n1,2,3\n", {}, {}, i64(3), 0},
+			{"a,a,a\n1,2,3\n", {}, {dups = .Last}, i64(3), 0},
 			{"zz,a\nx,2\n", {}, {}, i64(2), 0},
 			{"a,zz\n1,x\n", {refuse_unknown = true}, {}, dsv.Typed_Refusal.Unknown_Field, 2},
 		}) {
@@ -595,7 +595,7 @@ a_repeated_column_frees_what_it_replaces :: proc(t: ^testing.T) {
 	src := "s,n,s\n\"a\"\"b\",1,\"c\"\"d\"\nplain,2,\"e\"\"f\"\n\"g\"\"h\",3,last\n"
 	for borrow in ([]bool{false, true}) {
 		rows: []Row
-		testing.expect_value(t, dsv.unmarshal(transmute([]u8)src, &rows, .Csv, {borrow_strings = borrow}, allocator = alloc), nil)
+		testing.expect_value(t, dsv.unmarshal(transmute([]u8)src, &rows, .Csv, {borrow_strings = borrow}, {dups = .Last}, allocator = alloc), nil)
 		if testing.expect_value(t, len(rows), 3) {
 			testing.expect_value(t, rows[0].s, `c"d`)
 			testing.expect_value(t, rows[2].s, "last")
@@ -634,18 +634,21 @@ a_made_plan_reads_the_rows :: proc(t: ^testing.T) {
 }
 
 @(test)
-a_repeated_header_reads_as_last_by_default :: proc(t: ^testing.T) {
+a_repeated_header_is_refused_by_default :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 	Row :: struct {
 		a: i32,
 	}
-	d, l: []Row
-	testing.expect_value(t, read_rows("a,a\n1,2\n", &d), nil)
+	d, l, f: []Row
+	derr := read_rows("a,a\n1,2\n", &d)
+	fault, faulted := derr.(tape.Fault)
+	testing.expectf(t, faulted && fault.kind == .Duplicate_Key, "default should refuse duplicate header, got %v", derr)
 	testing.expect_value(t, read_rows("a,a\n1,2\n", &l, opts = {dups = .Last}), nil)
-	if testing.expect_value(t, len(d), 1) && testing.expect_value(t, len(l), 1) {
-		testing.expect_value(t, d[0].a, 2)
-		testing.expect_value(t, l[0].a, d[0].a)
+	testing.expect_value(t, read_rows("a,a\n1,2\n", &f, opts = {dups = .First}), nil)
+	if testing.expect_value(t, len(l), 1) && testing.expect_value(t, len(f), 1) {
+		testing.expect_value(t, l[0].a, 2)
+		testing.expect_value(t, f[0].a, 1)
 	}
 }
 

@@ -292,10 +292,12 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	serve_write_id_prefix(&sb, id_raw)
 	fmt.sbprintf(&sb, `"ok":true,"valid":%s,"errors":[`, "true" if res.valid else "false")
 
+	truncated := false
 	if !res.valid {
 		entries := sink.entries[:]
 		if max_errors > 0 && len(entries) > max_errors {
 			entries = entries[:max_errors]
+			truncated = true
 		}
 		me, owned_ptrs, me_ok := make_problem_entries(entries, alloc)
 		if !me_ok {
@@ -333,6 +335,10 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		}
 	}
 
-	fmt.sbprintf(&sb, `],"cached":%s}}` + "\n", "true" if cached else "false")
+	if truncated {
+		fmt.sbprintf(&sb, `],"truncated":true,"cached":%s}}` + "\n", "true" if cached else "false")
+	} else {
+		fmt.sbprintf(&sb, `],"cached":%s}}` + "\n", "true" if cached else "false")
+	}
 	_ = serve_writer_send(w, transmute([]u8)strings.to_string(sb))
 }

@@ -25,11 +25,16 @@ run_check_filter :: proc(
 		return EXIT_USAGE
 	}
 
-	sc, _, sc_ok := compile_schema_file(o, o.schema_file, stderr_w, alloc)
+	ddl_table := ""
+	sc, _, sc_ok := compile_schema_file(o, o.schema_file, stderr_w, alloc, ddl_table_out = &ddl_table)
 	if !sc_ok {
+		if ddl_table != "" { delete(ddl_table, alloc) }
 		return EXIT_USAGE
 	}
-	defer if !fast_exit { schema.destroy(sc) }
+	defer if !fast_exit {
+		if ddl_table != "" { delete(ddl_table, alloc) }
+		schema.destroy(sc)
+	}
 
 	bl, bl_base_dir, bl_existed, bl_mode, bl_ok := baseline_load_opts(o, stderr_w, alloc)
 	if !bl_ok { return EXIT_USAGE }
@@ -68,7 +73,9 @@ run_check_filter :: proc(
 		defer if !fast_exit { stury.jsonpath_destroy(jp_prog) }
 		res, cerr = stury.check_jsonpath_filter(jp_prog, sc, fopts, alloc)
 	} else if o.sql {
-		sql_prog, sql_ok, sql_code := compile_sql_cmd(o, ft, stderr_w, alloc, default_src = ft, stdin_override = stdin_override)
+		allow_tbls := [1]string{ddl_table}
+		allow_slice := allow_tbls[:] if ddl_table != "" else nil
+		sql_prog, sql_ok, sql_code := compile_sql_cmd(o, ft, stderr_w, alloc, default_src = ft, stdin_override = stdin_override, allow_main_tables = allow_slice)
 		if !sql_ok { return sql_code }
 		defer if !fast_exit { stury.sql_destroy(sql_prog) }
 		res, cerr = stury.check_sql_filter(sql_prog, sc, fopts, alloc)

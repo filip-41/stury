@@ -192,6 +192,11 @@ put_root :: proc(l: ^Layout, node: tape.Node_Index) -> bool {
 		put_node(l, node, .Key, 0) or_return
 	} else {
 		put_node(l, node, .Root, 0) or_return
+		// A root block container has no header line to hold `.Comment_Inline` (e.g. JSONC `{"a":1} // foot`);
+		// emit it as a standalone trailing comment line so it never comments out the first key.
+		if block && has_fact(l, node, .Comment_Inline) {
+			put_comments(l, node, .Comment_Inline, 0)
+		}
 	}
 	if node == tape.ROOT && ends_explicitly(l) { put_str(l.out, "...\n" if l.pretty else "\n...") }
 	return true
@@ -354,8 +359,10 @@ put_block_open :: proc(l: ^Layout, node: tape.Node_Index, pr: Properties, ctx: C
 		write.put_byte(l.out, ' ')
 	} else {
 		put_props(l, &space, pr) or_return
-		put_inline_comment(l, node)
-		if ctx != .Root { write.put_byte(l.out, '\n') }
+		if ctx != .Root {
+			put_inline_comment(l, node)
+			write.put_byte(l.out, '\n')
+		}
 	}
 	return open_container(l, node, false, ind, compact, false)
 }

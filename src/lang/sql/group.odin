@@ -19,8 +19,10 @@ Median_State :: struct {
 Agg_Acc :: struct {
 	spec:         Agg_Spec,
 	count:        i64,
-	sum_int:      i64,
+	sum_int:      i128,
+	sum_big:      query.Value,
 	sum_dbl:      f64,
+	sum_is_big:   bool,
 	sum_is_dbl:   bool,
 	has_val:      bool,
 	ext_val:      query.Value,
@@ -444,6 +446,9 @@ make_group_entry :: proc(
 @(private)
 destroy_agg_acc :: proc(h: ^query.Heap, acc: ^Agg_Acc) {
 	alloc := query.heap_allocator(h)
+	if acc.sum_is_big {
+		query.release(h, acc.sum_big)
+	}
 	query.release(h, acc.ext_val)
 	query.release(h, acc.arr_val)
 	if acc.str_init {

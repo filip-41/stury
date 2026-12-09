@@ -484,3 +484,161 @@ transcode_to_utf8 :: proc(
 	}
 	return
 }
+
+@(private = "file", require_results)
+append_u16 :: proc(dst: ^[dynamic]u8, $BE: bool, v: u16, offset: int) -> Error {
+	b: [2]u8
+	when BE {
+		b[0], b[1] = u8(v >> 8), u8(v)
+	} else {
+		b[0], b[1] = u8(v), u8(v >> 8)
+	}
+	return append_bytes_checked(dst, b[:], 0, offset)
+}
+
+@(private = "file", require_results)
+append_u32 :: proc(dst: ^[dynamic]u8, $BE: bool, v: u32, offset: int) -> Error {
+	b: [4]u8
+	when BE {
+		b[0], b[1], b[2], b[3] = u8(v >> 24), u8(v >> 16), u8(v >> 8), u8(v)
+	} else {
+		b[0], b[1], b[2], b[3] = u8(v), u8(v >> 8), u8(v >> 16), u8(v >> 24)
+	}
+	return append_bytes_checked(dst, b[:], 0, offset)
+}
+
+@(private = "file", require_results)
+encode_utf16 :: proc($BE: bool, src: []u8, with_bom: bool, allocator: runtime.Allocator) -> (out: []u8, err: Error) {
+	est := len(src) * 2 + (2 if with_bom else 0)
+	dst, berr := make_transcode_buf(est, 0, 0, allocator)
+	if berr.kind != .None { return nil, berr }
+	defer if err.kind != .None { delete(dst) }
+	if with_bom {
+		if e := append_u16(&dst, BE, 0xFEFF, 0); e.kind != .None { return nil, e }
+	}
+	for pos := 0; pos < len(src); {
+		r, n := utf8.decode_rune(src[pos:])
+		if r == utf8.RUNE_ERROR && n == 1 {
+			return nil, Error{kind = .Invalid_Sequence, offset = pos}
+		}
+		cp := u32(r)
+		if cp <= 0xFFFF {
+			if e := append_u16(&dst, BE, u16(cp), pos); e.kind != .None { return nil, e }
+		} else {
+			adj := cp - 0x10000
+			hi := u16(0xD800 | (adj >> 10))
+			lo := u16(0xDC00 | (adj & 0x3FF))
+			if e := append_u16(&dst, BE, hi, pos); e.kind != .None { return nil, e }
+			if e := append_u16(&dst, BE, lo, pos); e.kind != .None { return nil, e }
+		}
+		pos += n
+	}
+	shrink(&dst)
+	return dst[:], {}
+}
+
+@(private = "file", require_results)
+encode_utf32 :: proc($BE: bool, src: []u8, with_bom: bool, allocator: runtime.Allocator) -> (out: []u8, err: Error) {
+	est := len(src) * 4 + (4 if with_bom else 0)
+	dst, berr := make_transcode_buf(est, 0, 0, allocator)
+	if berr.kind != .None { return nil, berr }
+	defer if err.kind != .None { delete(dst) }
+	if with_bom {
+		if e := append_u32(&dst, BE, 0x0000FEFF, 0); e.kind != .None { return nil, e }
+	}
+	for pos := 0; pos < len(src); {
+		r, n := utf8.decode_rune(src[pos:])
+		if r == utf8.RUNE_ERROR && n == 1 {
+			return nil, Error{kind = .Invalid_Sequence, offset = pos}
+		}
+		if e := append_u32(&dst, BE, u32(r), pos); e.kind != .None { return nil, e }
+		pos += n
+	}
+	shrink(&dst)
+	return dst[:], {}
+}
+
+@(private = "file", require_results)
+encode_single_byte :: proc(src: []u8, win1252: bool, allocator: runtime.Allocator) -> (out: []u8, err: Error) {
+	dst, berr := make_transcode_buf(len(src), 0, 0, allocator)
+	if berr.kind != .None { return nil, berr }
+	defer if err.kind != .None { delete(dst) }
+	for pos := 0; pos < len(src); {
+		if src[pos] < 0x80 {
+			ascii := kernel.ascii_prefix(src[pos:])
+			if e := append_span_checked(&dst, src[pos:pos + ascii], 0, pos); e.kind != .None { return nil, e }
+			pos += ascii
+			continue
+		}
+		r, n := utf8.decode_rune(src[pos:])
+		if r == utf8.RUNE_ERROR && n == 1 {
+			return nil, Error{kind = .Invalid_Sequence, offset = pos}
+		}
+		b: u8
+		ok := false
+		if !win1252 {
+			if u32(r) <= 0xFF {
+				b, ok = u8(r), true
+			}
+		} else if u32(r) >= 0xA0 && u32(r) <= 0xFF {
+			b, ok = u8(r), true
+		} else if u32(r) <= 0xFFFF {
+			for mapped, idx in WIN1252_C1 {
+				if mapped != 0 && u32(mapped) == u32(r) {
+					b, ok = u8(0x80 + idx), true
+					break
+				}
+			}
+		}
+		if !ok {
+			return nil, Error{kind = .Invalid_Sequence, offset = pos}
+		}
+		one := [1]u8{b}
+		if e := append_bytes_checked(&dst, one[:], 0, pos); e.kind != .None { return nil, e }
+		pos += n
+	}
+	shrink(&dst)
+	return dst[:], {}
+}
+
+// Transcodes valid UTF-8 `src` into `enc`, optionally prepending a BOM for UTF-8/UTF-16/UTF-32.
+// Caller frees `out` with `delete(out, allocator)`.
+@(require_results)
+transcode_from_utf8 :: proc(
+	src: []u8,
+	enc: Encoding,
+	with_bom := false,
+	allocator := context.allocator,
+) -> (
+	out: []u8,
+	err: Error,
+) {
+	switch enc {
+	case .Auto, .Utf_8:
+		add_bom := with_bom && spell.bom_length(src) == 0
+		dst, berr := make_transcode_buf(len(src) + (3 if add_bom else 0), 0, 0, allocator)
+		if berr.kind != .None { return nil, berr }
+		defer if err.kind != .None { delete(dst) }
+		if add_bom {
+			bom := [3]u8{0xEF, 0xBB, 0xBF}
+			if e := append_bytes_checked(&dst, bom[:], 0, 0); e.kind != .None { return nil, e }
+		}
+		if len(src) > 0 {
+			if e := append_bytes_checked(&dst, src, 0, 0); e.kind != .None { return nil, e }
+		}
+		return dst[:], {}
+	case .Utf_16, .Utf_16_Be:
+		return encode_utf16(true, src, with_bom, allocator)
+	case .Utf_16_Le:
+		return encode_utf16(false, src, with_bom, allocator)
+	case .Utf_32, .Utf_32_Be:
+		return encode_utf32(true, src, with_bom, allocator)
+	case .Utf_32_Le:
+		return encode_utf32(false, src, with_bom, allocator)
+	case .Latin1:
+		return encode_single_byte(src, false, allocator)
+	case .Windows_1252:
+		return encode_single_byte(src, true, allocator)
+	}
+	return nil, Error{kind = .Invalid_Sequence, offset = 0}
+}

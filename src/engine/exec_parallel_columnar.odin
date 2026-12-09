@@ -25,6 +25,7 @@ to_parquet_preds :: proc "contextless" (preds: []query.Column_Pred, out: []parqu
 	n := 0
 	for p in preds {
 		if n >= len(out) { break }
+		if p.strict_columns || p.ci { continue }
 		op: parquet.Stat_Op
 		#partial switch p.op {
 		case .Eq: op = .Eq
@@ -55,6 +56,7 @@ to_arrow_preds :: proc "contextless" (preds: []query.Column_Pred, out: []arrow.C
 	n := 0
 	for p in preds {
 		if n >= len(out) { break }
+		if p.strict_columns || p.ci { continue }
 		op: arrow.Col_Op
 		#partial switch p.op {
 		case .Eq: op = .Eq
@@ -95,11 +97,11 @@ columnar_unit_count :: proc(src: []u8, spec: Spec, ro: tape.Options, alloc: runt
 
 @(private = "file")
 is_flat_name_projection :: proc "contextless" (pr: ^query.Projection_Template) -> bool {
-	if pr == nil || pr.shape == .None || len(pr.fields) == 0 {
+	if pr == nil || pr.shape == .None || len(pr.fields) == 0 || pr.strict_columns {
 		return false
 	}
 	for f in pr.fields {
-		if len(f.path) != 1 {
+		if len(f.path) != 1 || f.ci {
 			return false
 		}
 		if _, is_name := f.path[0].(tape.Name); !is_name {

@@ -376,7 +376,11 @@ cli_parquet_arrow_streaming_write_and_record_roundtrip :: proc(t: ^testing.T) {
 		testing.expectf(t, r_alt.code == 0, "parquet .missing // .city failed: %s", r_alt.stderr)
 		testing.expect_value(t, r_alt.stdout, "\"Prague\"\n\"Oslo\"\n\"Rome\"\n")
 
-		r_sqlm := invoke({"-c", "--sql", "SELECT city, missing FROM _", pq_f}); defer run_out_destroy(&r_sqlm)
+		r_sqlm_strict := invoke({"-c", "--sql", "SELECT city, missing FROM _", pq_f}); defer run_out_destroy(&r_sqlm_strict)
+		testing.expect_value(t, r_sqlm_strict.code, 5)
+		testing.expect(t, strings.contains(r_sqlm_strict.stderr, "unknown column: missing"), r_sqlm_strict.stderr)
+
+		r_sqlm := invoke({"-c", "--sql", "--permissive", "SELECT city, missing FROM _", pq_f}); defer run_out_destroy(&r_sqlm)
 		testing.expectf(t, r_sqlm.code == 0, "parquet sql absent col failed: %s", r_sqlm.stderr)
 		testing.expect_value(t, r_sqlm.stdout, "{\"city\":\"Prague\",\"missing\":null}\n{\"city\":\"Oslo\",\"missing\":null}\n{\"city\":\"Rome\",\"missing\":null}\n")
 	}
@@ -416,7 +420,11 @@ cli_parquet_arrow_streaming_write_and_record_roundtrip :: proc(t: ^testing.T) {
 		testing.expectf(t, r_mix.code == 0, "%s {a: .city, b: .missing} failed: %s", target.fmt_name, r_mix.stderr)
 		testing.expect_value(t, r_mix.stdout, "{\"a\":\"Prague\",\"b\":null}\n{\"a\":\"Oslo\",\"b\":null}\n{\"a\":\"Rome\",\"b\":null}\n")
 
-		r_sqlm := invoke({"-c", "--sql", "SELECT city, missing FROM _", af}); defer run_out_destroy(&r_sqlm)
+		r_sqlm_strict := invoke({"-c", "--sql", "SELECT city, missing FROM _", af}); defer run_out_destroy(&r_sqlm_strict)
+		testing.expect_value(t, r_sqlm_strict.code, 5)
+		testing.expect(t, strings.contains(r_sqlm_strict.stderr, "unknown column: missing"), r_sqlm_strict.stderr)
+
+		r_sqlm := invoke({"-c", "--sql", "--permissive", "SELECT city, missing FROM _", af}); defer run_out_destroy(&r_sqlm)
 		testing.expectf(t, r_sqlm.code == 0, "%s sql absent col failed: %s", target.fmt_name, r_sqlm.stderr)
 		testing.expect_value(t, r_sqlm.stdout, "{\"city\":\"Prague\",\"missing\":null}\n{\"city\":\"Oslo\",\"missing\":null}\n{\"city\":\"Rome\",\"missing\":null}\n")
 	}

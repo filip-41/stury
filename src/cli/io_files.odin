@@ -176,6 +176,11 @@ plan_pin_apply :: proc(ps: ^Plan_Pin_State, dec: ^engine.Decision, stderr_w: io.
 
 @(private = "file")
 probe_file_compression :: proc(p: string, alloc: runtime.Allocator) -> engine.Compression_Kind {
+	_, path_comp := engine.strip_compression_suffix(p)
+	_, _, has_known_ext := engine.format_of_path(p)
+	if path_comp == .None && has_known_ext {
+		return .None
+	}
 	f, ferr := open_input_path(p, alloc)
 	if ferr != nil { return .None }
 	defer os.close(f)
@@ -186,15 +191,15 @@ probe_file_compression :: proc(p: string, alloc: runtime.Allocator) -> engine.Co
 			if _, serr := os.seek(fh, i64(off), .Start); serr != nil { return nil, false }
 		}
 		got := 0
-		for got < 8 {
+		for got < 16 {
 			n, _ := os.read(fh, buf[got:])
 			if n <= 0 { break }
 			got += n
 		}
 		return buf[:got], false
 	}
-	comp, _ := probe_compression_with(peek_file, f)
-	return comp
+	comp, _ := probe_compression_with(peek_file, f, allow_weak = path_comp != .None)
+	return comp if comp != .None else path_comp
 }
 
 preflight_in_place :: proc(o: ^Options, check_same_to: bool, stderr_w: io.Writer, alloc: runtime.Allocator) -> bool {

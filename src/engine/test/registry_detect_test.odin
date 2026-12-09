@@ -203,7 +203,8 @@ detect_paths_and_compression :: proc(t: ^testing.T) {
 	zlib_def := []u8{0x78, 0x9c, 0x03, 0x00}
 	zlib_no  := []u8{0x78, 0x01, 0x01, 0x00}
 	zlib_max := []u8{0x78, 0xda, 0x03, 0x00}
-	bz2_hdr  := []u8{'B', 'Z', 'h', '9', 0x31, 0x41}
+	bz2_hdr  := []u8{'B', 'Z', 'h', '9', 0x31, 0x41, 0x59, 0x26, 0x53, 0x59}
+	short_bz2 := []u8{'B', 'Z', 'h', '9', ' ', '=', ' ', '1', '\n'}
 	xz_hdr   := []u8{0xfd, '7', 'z', 'X', 'Z', 0x00, 0x00}
 	lz4_hdr  := []u8{0x04, 0x22, 0x4d, 0x18, 0x64, 0x40}
 	lzma_hdr := []u8{0x5d, 0x00, 0x00, 0x80, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
@@ -218,6 +219,7 @@ detect_paths_and_compression :: proc(t: ^testing.T) {
 		{"zlib store", zlib_no, .Zlib},
 		{"zlib best", zlib_max, .Zlib},
 		{"bzip2", bz2_hdr, .Bzip2},
+		{"bzip2 text prefix", short_bz2, .None},
 		{"xz", xz_hdr, .Xz},
 		{"lz4", lz4_hdr, .Lz4},
 		{"lzma", lzma_hdr, .Lzma},

@@ -73,7 +73,7 @@ commit_dsv :: proc(ov: ^Overlay, spec: Spec, opts: Edit_Options, allocator: runt
 @(private = "file")
 dsv_compose_validate :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> tape.Error {
 	cx := (^Dsv_Compose_Cx)(data)
-	return validate(src, cx.spec, {format = cx.dopts}, allocator)
+	return validate(src, cx.spec, {format = cx.dopts, dups = dsv_dups_of(cx.doc)}, allocator)
 }
 
 @(private = "file")

@@ -16,7 +16,7 @@ scans_agree_with_builds :: proc(t: ^testing.T) {
 	a: testkit.Agreement
 	defer delete(a.shapes)
 	for c in BUILT {
-		testkit.readers_agree(t, dsv.reads(c.spec), dsv.as(c.spec), transmute([]u8)c.text, {format = c.opts, tolerate = c.tol}, c.text, &a)
+		testkit.readers_agree(t, dsv.reads(c.spec), dsv.as(c.spec), transmute([]u8)c.text, {format = c.opts, tolerate = c.tol, dups = .All if c.dups != .Default else .Default}, c.text, &a)
 	}
 	for c in CSV_CASES {
 		testkit.readers_agree(t, dsv.reads(.Csv), dsv.as(.Csv), transmute([]u8)c.text, {}, c.text, &a)

@@ -113,6 +113,11 @@ eval_serial_batch :: proc(
 		res.emitted += r.emitted
 		if r.err == .Tainted {
 			if res.emitted == 0 && (opts.rerun_whole_on_taint || dec.rerun_safe) {
+				if !clear_partial {
+					res.err = .Tainted
+					res.tainted = true
+					return false
+				}
 				if sub, ok := rerun_record_whole(dec, src, dsv_header_end, raw, dsv_row_buf, meta, opts); ok {
 					merge_result(res, sub)
 					res.reran_whole = true
@@ -144,6 +149,7 @@ exec_records :: proc(
 	opts: ^Exec_Options,
 	parallel: bool,
 	start_pos: u64 = 0,
+	force_whole := false,
 ) -> Exec_Result {
 	tf, framed := to_tape_framing(dec.framing)
 	if !framed {
@@ -151,7 +157,7 @@ exec_records :: proc(
 	}
 	ro := build_tape_opts(opts, allow_parallel = parallel && opts.runner != nil && opts.runner.threads > 0)
 	is_columnar := .Columnar_Buffered_Write in dec.entry.caps
-	force_whole_recs := false
+	force_whole_recs := force_whole
 	if dups_needs_build(dec.entry, ro.dups) {
 		if .Tabular_Header in dec.entry.caps {
 			return exec_whole(dec, src, opts)
@@ -258,11 +264,23 @@ exec_records :: proc(
 			sub := eval_record_batch_parallel(dec, src, out_recs[:n], docs[:n], !use_partial, res.records, res.emitted, true, dsv_header_end, opts)
 			merge_result(&res, sub)
 			if sub.err != .None {
+				if res.err == .Tainted && use_partial && res.emitted == 0 && (opts.rerun_whole_on_taint || dec.rerun_safe) {
+					notify_worker_fallback(opts, opts.file_index, 0)
+					wres := exec_records(plan, dec, src, opts, parallel, start_pos, force_whole = true)
+					wres.reran_whole = true
+					return wres
+				}
 				return res
 			}
 			continue
 		}
 		if !eval_serial_batch(dec, src, out_recs[:n], docs[:n], !use_partial, 0, dsv_header_end, true, &dsv_row_buf, &fast_buf, opts, &res) {
+			if res.err == .Tainted && use_partial && res.emitted == 0 && (opts.rerun_whole_on_taint || dec.rerun_safe) {
+				notify_worker_fallback(opts, opts.file_index, 0)
+				wres := exec_records(plan, dec, src, opts, parallel, start_pos, force_whole = true)
+				wres.reran_whole = true
+				return wres
+			}
 			return res
 		}
 	}
@@ -285,7 +303,7 @@ exec_records_find_whole :: proc(
 	parallel: bool,
 ) -> Exec_Result {
 	frame_ro := ro
-	frame_ro.dups = .Default
+	frame_ro.dups = .Last
 	recs, open_err_res, open_ok := open_framed_records(src, dec.spec, tf, frame_ro, nil, opts)
 	if !open_ok {
 		return open_err_res

@@ -57,6 +57,28 @@ stmt_references_input_col :: proc(stmt: ^Select_Stmt, col: string, max_depth: in
 }
 
 @(private = "file")
+sql_steps_equal :: proc "contextless" (a: []tape.Step, a_ci: []bool, b: []tape.Step, b_ci: []bool) -> bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i in 0 ..< len(a) {
+		na, a_nm := a[i].(tape.Name)
+		nb, b_nm := b[i].(tape.Name)
+		if a_nm && b_nm {
+			ci := (i < len(a_ci) && a_ci[i]) && (i < len(b_ci) && b_ci[i])
+			if ci {
+				if !ascii_eq_fold(string(na), string(nb)) { return false }
+			} else {
+				if string(na) != string(nb) { return false }
+			}
+		} else {
+			if a[i] != b[i] { return false }
+		}
+	}
+	return true
+}
+
+@(private = "file")
 exprs_structurally_equal :: proc(a, b: ^Expr, depth, max_depth: int) -> bool {
 	if a == b {
 		return true
@@ -85,7 +107,7 @@ exprs_structurally_equal :: proc(a, b: ^Expr, depth, max_depth: int) -> bool {
 		if a.alias_ref != b.alias_ref || a.table_idx != b.table_idx || a.is_outer != b.is_outer || a.whole_row != b.whole_row {
 			return false
 		}
-		return tape.steps_equal(a.steps, b.steps)
+		return sql_steps_equal(a.steps, a.step_ci, b.steps, b.step_ci)
 	case .Unary:
 		return a.unary_op == b.unary_op && exprs_structurally_equal(a.a, b.a, depth + 1, max_depth)
 	case .Binary:
@@ -266,7 +288,7 @@ validate_grouped_subquery_expr :: proc(a: ^Analyzer, grp, sub: ^Select_Stmt, e: 
 			} else if node.table_idx < 0 && c.grp.outer_table_count == 0 && (c.sub == nil || c.sub.outer_table_count <= c.grp.table_count) {
 				matched := false
 				for ge in c.grp.group_by {
-					if ge != nil && ge.kind == .Path && !ge.is_outer && tape.steps_equal(ge.steps, node.steps) {
+					if ge != nil && ge.kind == .Path && !ge.is_outer && sql_steps_equal(ge.steps, ge.step_ci, node.steps, node.step_ci) {
 						matched = true
 						break
 					}

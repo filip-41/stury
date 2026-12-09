@@ -30,6 +30,7 @@ CANCEL_CHECK_CHUNK :: u64(256)
 Tab_Col_Cache :: struct {
 	name_ptr: rawptr,
 	name_len: int,
+	ci:       bool,
 	col_idx:  i32, // >= 0: header column offset, -1: missing, -2: slow fallback
 }
 
@@ -62,6 +63,7 @@ Eval_Ctx :: struct {
 	embed_depth:     u8,
 	max_embed_depth: u8,
 	keep_origins:    bool,
+	permissive:      bool,
 	embed_host:      ^query.Embed_Host,
 	end:             Run_End,
 	err_msg:         string,
@@ -98,6 +100,7 @@ eval_ctx_init :: proc(ec: ^Eval_Ctx, prog: ^Program, h: ^query.Heap, opts: Eval_
 		embed_depth     = opts.embed_depth,
 		max_embed_depth = opts.max_embed_depth,
 		keep_origins    = opts.keep_origins,
+		permissive      = prog != nil && prog.permissive,
 		embed_host      = opts.embed_host,
 		end             = .Done,
 	}

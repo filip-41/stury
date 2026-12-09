@@ -539,7 +539,7 @@ r4_low13_compression_gzip_and_unsupported :: proc(t: ^testing.T) {
 	}
 	corrupt := []Unsupported{
 		{"f.json.xz",  {0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x00, 0x00}},
-		{"f.json.bz2", {'B', 'Z', 'h', '9', '1', 'A', 'Y', '&'}},
+		{"f.json.bz2", {'B', 'Z', 'h', '9', '1', 'A', 'Y', '&', 'S', 'Y'}},
 		{"f.json.lz4", {0x04, 0x22, 0x4d, 0x18, 0x00, 0x00, 0x00, 0x00}},
 	}
 	for u in corrupt {

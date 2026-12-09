@@ -126,10 +126,6 @@ eval_record_batch_par_impl :: proc(
 
 	tape.fan_each(opts.runner, n, worker_fn, &job)
 
-	dsv_row_buf: [dynamic]u8
-	dsv_row_buf.allocator = opts.allocator
-	defer delete(dsv_row_buf)
-
 	res: Exec_Result
 	for i in 0 ..< n {
 		r_info := out_recs[i]
@@ -152,20 +148,8 @@ eval_record_batch_par_impl :: proc(
 			}
 			continue
 		}
-		raw := record_slice(src, r_info)
 		res.records += 1
 		if !build_whole && sb.tainted {
-			if allow_taint_rerun && (prior_emitted + res.emitted) == 0 && (opts.rerun_whole_on_taint || dec.rerun_safe) {
-				meta := make_record_meta(opts, base_rec_idx + u64(i), r_info, raw)
-				if sub, ok := rerun_record_whole(dec, src, dsv_header_end, raw, &dsv_row_buf, meta, opts); ok {
-					merge_result(&res, sub)
-					res.reran_whole = true
-					if sub.err != .None {
-						return res
-					}
-					continue
-				}
-			}
 			res.err, res.tainted = .Tainted, true
 			return res
 		}
@@ -405,6 +389,10 @@ eval_record_batch_merge_par :: proc(
 			res.emitted += sub.emitted
 			if sub.err == .Tainted {
 				if allow_taint_rerun && (prior_emitted + res.emitted) == 0 && (opts.rerun_whole_on_taint || dec.rerun_safe) {
+					if !clear_partial {
+						res.err, res.tainted = .Tainted, true
+						return res
+					}
 					if rsub, ok := rerun_record_whole(dec, src, dsv_header_end, raw, &dsv_row_buf, meta, opts); ok {
 						merge_result(&res, rsub)
 						res.reran_whole = true

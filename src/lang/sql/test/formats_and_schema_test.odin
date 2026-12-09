@@ -240,7 +240,7 @@ static_check_sql_against_json_schema_and_ddl :: proc(t: ^testing.T) {
 		testing.expect(t, derr.kind == .None)
 		defer engine.destroy_schema_description(&desc)
 
-		ok_prog, ok_err := stury.sql_compile(`SELECT id, email FROM users WHERE active = TRUE`)
+		ok_prog, ok_err := stury.sql_compile(`SELECT id, email FROM users WHERE active = TRUE`, {allow_main_tables = {"users"}})
 		testing.expect_value(t, ok_err.kind, sql.Error_Kind.None)
 		defer stury.sql_destroy(ok_prog)
 
@@ -249,7 +249,7 @@ static_check_sql_against_json_schema_and_ddl :: proc(t: ^testing.T) {
 		defer stury.filter_check_result_destroy(&r_ok)
 		testing.expect(t, r_ok.valid)
 
-		bad_prog, bad_err := stury.sql_compile(`SELECT emial FROM users WHERE active = TRUE`)
+		bad_prog, bad_err := stury.sql_compile(`SELECT emial FROM users WHERE active = TRUE`, {allow_main_tables = {"users"}})
 		testing.expect_value(t, bad_err.kind, sql.Error_Kind.None)
 		defer stury.sql_destroy(bad_prog)
 

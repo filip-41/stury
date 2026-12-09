@@ -112,7 +112,7 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 	text := tape.piece_src(src, p.from)
 	more := !p.last
 	// A build judges the header's repeats when it has built it. Another read judges them when a window first holds it.
-	refuse := opts.dups == .Refuse && H != build.Rows_Builder
+	refuse := refuses_dups(S, opts.dups) && !po.no_header && H != build.Rows_Builder
 	if !s.started {
 		if more && !piece_starts(s, text, to, S, po, refuse) {
 			p.more, p.at, p.keep, p.open = true, to, 0, nil

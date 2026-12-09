@@ -61,28 +61,29 @@ Built :: struct {
 	opts: dsv.Dsv_Options,
 	tol:  tape.Tolerances,
 	want: string,
+	dups: tape.Duplicates,
 }
 
 // Texts and the documents their builds read as.
 @(rodata)
 BUILT := []Built {
-	{"a,b\n1,2\n3,4\n", .Csv, {}, {}, `[{"a":"1","b":"2"},{"a":"3","b":"4"}]`},
-	{"a,b\r\n1,2", .Csv, {}, {}, `[{"a":"1","b":"2"}]`},
-	{"a,b\n", .Csv, {}, {}, `[]`},
-	{"", .Csv, {}, {}, `[]`},
-	{"\xef\xbb\xbfa\n1\n", .Csv, {}, {}, `[{"a":"1"}]`},
-	{"a,b\n,\"\"\n", .Csv, {}, {}, `[{"a":null,"b":""}]`},
-	{"\"x\"\"y\",\"p,q\"\n\"a\nb\",c\n", .Csv, {}, {}, `[{"x\"y":"a\nb","p,q":"c"}]`},
-	{"1,2\n3,4\n", .Csv, {no_header = true}, {}, `[["1","2"],["3","4"]]`},
-	{"a,b,c\n1,2.5e3,true\n-0,x,false\n", .Csv, {infer = true}, {}, `[{"a":1,"b":2.5e3,"c":true},{"a":-0,"b":"x","c":false}]`},
-	{"a,b\n01,\"1\"\n", .Csv, {infer = true}, {}, `[{"a":"01","b":"1"}]`},
-	{"a\tb\nx\\ty\t\\\\\n", .Tsv, {}, {}, `[{"a":"x\ty","b":"\\"}]`},
-	{"a;b\n1;2\n", .Plain, {delimiter = ';'}, {}, `[{"a":"1","b":"2"}]`},
-	{"a,b\n1,2,3\n4\n", .Csv, {}, {.Ragged}, `[{"a":"1","b":"2","3":"3"},{"a":"4"}]`},
-	{"a,a\n1,2\n", .Csv, {}, {}, `[{"a":"2"}]`},
-	{"# c\na,b\n#d\n1,2\n# e\n", .Csv, {comment = '#'}, {}, `[{"a":"1","b":"2"}]`},
-	{"a,b\n\xff,2\n", .Csv, {}, {.Invalid_Utf8}, `[{"a":"�","b":"2"}]`},
-	{"a\"\tb\xff,c\n1\"\"2,\"q\"\"\xff\"\n", .Csv, {}, {.Bare_Quote, .Invalid_Utf8}, `[{"a\"\tb�":"1\"\"2","c":"q\"�"}]`},
+	{"a,b\n1,2\n3,4\n", .Csv, {}, {}, `[{"a":"1","b":"2"},{"a":"3","b":"4"}]`, .Default},
+	{"a,b\r\n1,2", .Csv, {}, {}, `[{"a":"1","b":"2"}]`, .Default},
+	{"a,b\n", .Csv, {}, {}, `[]`, .Default},
+	{"", .Csv, {}, {}, `[]`, .Default},
+	{"\xef\xbb\xbfa\n1\n", .Csv, {}, {}, `[{"a":"1"}]`, .Default},
+	{"a,b\n,\"\"\n", .Csv, {}, {}, `[{"a":null,"b":""}]`, .Default},
+	{"\"x\"\"y\",\"p,q\"\n\"a\nb\",c\n", .Csv, {}, {}, `[{"x\"y":"a\nb","p,q":"c"}]`, .Default},
+	{"1,2\n3,4\n", .Csv, {no_header = true}, {}, `[["1","2"],["3","4"]]`, .Default},
+	{"a,b,c\n1,2.5e3,true\n-0,x,false\n", .Csv, {infer = true}, {}, `[{"a":1,"b":2.5e3,"c":true},{"a":-0,"b":"x","c":false}]`, .Default},
+	{"a,b\n01,\"1\"\n", .Csv, {infer = true}, {}, `[{"a":"01","b":"1"}]`, .Default},
+	{"a\tb\nx\\ty\t\\\\\n", .Tsv, {}, {}, `[{"a":"x\ty","b":"\\"}]`, .Default},
+	{"a;b\n1;2\n", .Plain, {delimiter = ';'}, {}, `[{"a":"1","b":"2"}]`, .Default},
+	{"a,b\n1,2,3\n4\n", .Csv, {}, {.Ragged}, `[{"a":"1","b":"2","3":"3"},{"a":"4"}]`, .Default},
+	{"a,a\n1,2\n", .Csv, {}, {}, `[{"a":"2"}]`, .Last},
+	{"# c\na,b\n#d\n1,2\n# e\n", .Csv, {comment = '#'}, {}, `[{"a":"1","b":"2"}]`, .Default},
+	{"a,b\n\xff,2\n", .Csv, {}, {.Invalid_Utf8}, `[{"a":"�","b":"2"}]`, .Default},
+	{"a\"\tb\xff,c\n1\"\"2,\"q\"\"\xff\"\n", .Csv, {}, {.Bare_Quote, .Invalid_Utf8}, `[{"a\"\tb�":"1\"\"2","c":"q\"�"}]`, .Default},
 }
 
 @(test)
@@ -90,7 +91,7 @@ builds_read_as_tables :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 	for c in BUILT {
-		doc, err := dsv.build(transmute([]u8)c.text, c.spec, {format = c.opts, tolerate = c.tol})
+		doc, err := dsv.build(transmute([]u8)c.text, c.spec, {format = c.opts, tolerate = c.tol, dups = c.dups})
 		defer dsv.destroy(&doc)
 		if !testing.expectf(t, err == nil, "%q: %v", c.text, err) {
 			continue
@@ -148,7 +149,7 @@ builds_keep_the_header_in_the_table :: proc(t: ^testing.T) {
 		{"a,a,b,c,d,e,f,g,h,i\n1,2,3,4,5,6,7,8,9,10\n", {}},
 	}) {
 		src := transmute([]u8)c.text
-		doc, err := dsv.build(src, .Csv, {tolerate = c.tol})
+		doc, err := dsv.build(src, .Csv, {tolerate = c.tol, dups = .Last})
 		defer dsv.destroy(&doc)
 		if !testing.expectf(t, err == nil, "%q: %v", c.text, err) {
 			continue
@@ -194,7 +195,7 @@ builds_take_repeated_keys_by_policy :: proc(t: ^testing.T) {
 	for c in ([]struct {
 			dups: tape.Duplicates,
 			want: string,
-		}{{.Default, `[{"a":"3","b":"2"}]`}, {.Last, `[{"b":"2","a":"3"}]`}, {.First, `[{"a":"1","b":"2"}]`}, {.All, `[{"a":"3","b":"2"}]`}}) {
+		}{{.Last, `[{"b":"2","a":"3"}]`}, {.First, `[{"a":"1","b":"2"}]`}, {.All, `[{"a":"3","b":"2"}]`}}) {
 		doc, err := dsv.build(src, .Csv, {dups = c.dups})
 		testing.expectf(t, err == nil && render(&doc) == c.want, "%v: %s %v", c.dups, render(&doc), err)
 		row, _ := dsv.element({doc = &doc}, dsv.ROOT, 0)
@@ -202,9 +203,11 @@ builds_take_repeated_keys_by_policy :: proc(t: ^testing.T) {
 		testing.expectf(t, length == 2, "%v: a row of length %d", c.dups, length)
 		dsv.destroy(&doc)
 	}
-	_, err := dsv.build(src, .Csv, {dups = .Refuse})
-	f, faulted := err.(tape.Fault)
-	testing.expectf(t, faulted && f.kind == .Duplicate_Key && f.at == 4, "refuse: %v", err)
+	for dup_pol in ([]tape.Duplicates{.Default, .Refuse}) {
+		_, err := dsv.build(src, .Csv, {dups = dup_pol})
+		f, faulted := err.(tape.Fault)
+		testing.expectf(t, faulted && f.kind == .Duplicate_Key && f.at == 4, "%v: %v", dup_pol, err)
+	}
 	// A header wide enough for key slots finds its keys by hash.
 	wide := strings.builder_make(context.temp_allocator)
 	for i in 0 ..< 40 {
@@ -215,7 +218,7 @@ builds_take_repeated_keys_by_policy :: proc(t: ^testing.T) {
 		fmt.sbprintf(&wide, "%s%d", "," if i > 0 else "", i)
 	}
 	strings.write_byte(&wide, '\n')
-	doc, werr := dsv.build(transmute([]u8)strings.to_string(wide))
+	doc, werr := dsv.build(transmute([]u8)strings.to_string(wide), .Csv, {dups = .Last})
 	defer dsv.destroy(&doc)
 	row, _ := dsv.element({doc = &doc}, dsv.ROOT, 0)
 	expected := [3]string{"0", "39", "40"}

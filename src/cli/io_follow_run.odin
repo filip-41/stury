@@ -212,7 +212,7 @@ run_follow_query :: proc(
 			open_ro := ro
 			open_ro.pieces = &pieces
 			if !path_ok {
-				open_ro.dups = .Default
+				open_ro.dups = .Last
 			}
 			pieces.from = 0
 			pieces.last = draining_stop

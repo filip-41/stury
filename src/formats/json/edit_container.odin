@@ -195,7 +195,7 @@ append_json_sep :: proc(b: ^[dynamic]u8, layout: Json_Layout, eol, indent: strin
 @(private = "file")
 emit_json_delete_item :: proc(cx: ^Json_Compose_Cx, base_c: tape.Node_Index, it: Json_Item, bound: u64, multiline: bool, prev_surv_hi: u64 = 0, trim_after_prev_comma := false) -> Edit_Error {
 	json5 := cx.spec == .Json5
-	del_lo, del_hi, extra_comma := json_delete_item_span(cx.src, it.lo, it.hi, it.inline_hi, bound, multiline, json5)
+	del_lo, del_hi, extra_comma := json_delete_item_span(cx.src, it.head_lo, it.hi, it.inline_hi, bound, multiline, json5)
 	if trim_after_prev_comma {
 		if comma := scan_for_comma(cx.src, prev_surv_hi, it.lo, json5); comma >= 0 {
 			if q := u64(comma) + 1; q <= del_lo && bytes.index_byte(cx.src[q:del_lo], '/') < 0 {
@@ -368,7 +368,7 @@ emit_json_insert_delete :: proc(cx: ^Json_Compose_Cx, base_c: tape.Node_Index, c
 
 	if last_surv < 0 {
 		for k in 0 ..< n {
-			emit_json_delete_item(cx, base_c, items[k], items[k + 1].lo if k + 1 < n else c_hi - 1, layout.multiline) or_return
+			emit_json_delete_item(cx, base_c, items[k], items[k + 1].head_lo if k + 1 < n else c_hi - 1, layout.multiline) or_return
 		}
 		if len(ins_texts) == 0 {
 			return nil
@@ -405,7 +405,7 @@ emit_json_insert_delete :: proc(cx: ^Json_Compose_Cx, base_c: tape.Node_Index, c
 				edit.push_splice(cx.splices, u64(comma), u64(comma) + 1, base_node = base_c) or_return
 			}
 		}
-		emit_json_delete_item(cx, base_c, it, items[k + 1].lo if k + 1 < n else c_hi - 1, layout.multiline, items[last_surv].hi, !layout.multiline && k == last_surv + 1) or_return
+		emit_json_delete_item(cx, base_c, it, items[k + 1].head_lo if k + 1 < n else c_hi - 1, layout.multiline, items[last_surv].hi, !layout.multiline && k == last_surv + 1) or_return
 	}
 
 	for k in 0 ..< n {

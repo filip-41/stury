@@ -327,7 +327,28 @@ step_name :: proc(fc: ^Filter_Checker, st: Filter_State, key: string, prefix: []
 		has_object = true
 
 		clear(&child_ids)
-		if resolve_branch_member(d, br, key, &fc.regex_cache, &child_ids, fail_open = true, strict_dependents = true) {
+		rejected := resolve_branch_member(d, br, key, &fc.regex_cache, &child_ids, fail_open = true, strict_dependents = true)
+		if rejected && fc.opts.lang == .Sql {
+			// Unquoted SQL identifiers match schema property names case-insensitively.
+			ci_key := ""
+			for nid in br {
+				if int(nid) >= len(d.nodes) { continue }
+				n := &d.nodes[nid]
+				if n.object < 0 { continue }
+				for m in d.objects[n.object].members {
+					if !m.only_required && m.name != "" && ascii_eq_fold(m.name, key) {
+						ci_key = m.name
+						break
+					}
+				}
+				if ci_key != "" { break }
+			}
+			if ci_key != "" {
+				clear(&child_ids)
+				rejected = resolve_branch_member(d, br, ci_key, &fc.regex_cache, &child_ids, fail_open = true, strict_dependents = true)
+			}
+		}
+		if rejected {
 			filter_collect_branch_member_candidates(d, br, key, &candidates)
 			continue
 		}

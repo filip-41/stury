@@ -434,12 +434,12 @@ validate_func_arity :: proc(p: ^Parser, name: string, fk: Func_Kind, argc: int, 
 @(private)
 parse_path_expr :: proc(p: ^Parser) -> ^Expr {
 	tok := p.cur
-	first, ok := p_read_ident(p)
+	first, first_quoted, ok := p_read_ident_quoted(p)
 	if !ok {
 		return nil
 	}
 	parts := make([dynamic]Path_Part, 0, 4, p.alloc)
-	if _, aerr := append(&parts, Path_Part{kind = .Name, name = first}); aerr != nil {
+	if _, aerr := append(&parts, Path_Part{kind = .Name, name = first, quoted = first_quoted}); aerr != nil {
 		p_fail(p, .Memory, "out of memory", tok)
 		return nil
 	}
@@ -450,11 +450,11 @@ parse_path_expr :: proc(p: ^Parser) -> ^Expr {
 				return nil
 			}
 			p_advance(p)
-			seg, sok := p_read_ident(p)
+			seg, seg_quoted, sok := p_read_ident_quoted(p)
 			if !sok {
 				return nil
 			}
-			if _, aerr := append(&parts, Path_Part{kind = .Name, name = seg}); aerr != nil {
+			if _, aerr := append(&parts, Path_Part{kind = .Name, name = seg, quoted = seg_quoted}); aerr != nil {
 				p_fail(p, .Memory, "out of memory", p.cur)
 				return nil
 			}

@@ -81,12 +81,14 @@ Projection_Shape :: enum u8 {
 Projection_Field :: struct {
 	key:  string, // set for `.Object`
 	path: []tape.Step,
+	ci:   bool,   // case-insensitive lookup on the first step (unquoted SQL identifiers)
 }
 
 Projection_Template :: struct {
-	shape:       Projection_Shape,
-	omit_absent: bool, // omit missing leaves (JSONPath semantics) instead of emitting null (jq semantics)
-	fields:      []Projection_Field,
+	shape:          Projection_Shape,
+	omit_absent:    bool, // omit missing leaves (JSONPath semantics) instead of emitting null (jq semantics)
+	strict_columns: bool, // fail/fallback on missing column instead of emitting null (SQL default)
+	fields:         []Projection_Field,
 }
 
 // Hint 3: a filter that evaluates its predicate on `pred_demand` first and builds the whole value only when selected.
@@ -101,21 +103,25 @@ Compare_Op :: enum u8 {
 }
 
 Simple_Compare :: struct {
-	path:      []tape.Step,
-	op:        Compare_Op,
-	sql_nulls: bool, // SQL 3-valued NULL semantics (NULL/missing/type-mismatch => false, never JSON_ORDER)
-	literal:   Value, // borrowed constant from the program
+	path:           []tape.Step,
+	op:             Compare_Op,
+	sql_nulls:      bool, // SQL 3-valued NULL semantics (NULL/missing/type-mismatch => false, never JSON_ORDER)
+	strict_columns: bool, // fail/fallback on missing column instead of treating as NULL
+	ci:             bool, // case-insensitive lookup on the first step
+	literal:        Value, // borrowed constant from the program
 }
 
 // Direct numeric comparison predicate over tabular text cells (`select(.col | tonumber <op> <num>)`).
 Numeric_Pred :: struct {
-	active:     bool,
-	field:      string, // borrowed from the program AST
-	op:         Compare_Op,
-	rhs_i64:    i64,
-	rhs_f64:    f64,
-	rhs_is_int: bool,
-	sql_nulls:  bool, // SQL 3-valued NULL semantics
+	active:         bool,
+	field:          string, // borrowed from the program AST
+	op:             Compare_Op,
+	rhs_i64:        i64,
+	rhs_f64:        f64,
+	rhs_is_int:     bool,
+	sql_nulls:      bool, // SQL 3-valued NULL semantics
+	strict_columns: bool,
+	ci:             bool,
 }
 
 Conditional_Whole :: struct {
@@ -127,10 +133,12 @@ Conditional_Whole :: struct {
 
 // Conjunctive top-level scalar column filter (`col <op> literal`) for columnar RowGroup/RecordBatch pruning.
 Column_Pred :: struct {
-	column:    string, // borrowed top-level column name
-	op:        Compare_Op,
-	sql_nulls: bool,
-	literal:   Value,  // borrowed scalar constant from the program
+	column:         string, // borrowed top-level column name
+	op:             Compare_Op,
+	sql_nulls:      bool,
+	strict_columns: bool,
+	ci:             bool,
+	literal:        Value,  // borrowed scalar constant from the program
 }
 
 Hints :: struct {

@@ -41,9 +41,10 @@ eval_json_sql :: proc(
 	is_framed := false,
 	aux_names: []string = nil,
 	aux_jsons: []string = nil,
+	permissive := false,
 	loc := #caller_location,
 ) {
-	prog, cerr := sql.compile(src_sql, {aux_names = aux_names})
+	prog, cerr := sql.compile(src_sql, {aux_names = aux_names, permissive = permissive})
 	testing.expect_value(t, cerr.kind, sql.Error_Kind.None, loc = loc)
 	if cerr.kind != .None {
 		return
@@ -119,12 +120,13 @@ select_projection_aliases_and_from_forms :: proc(t: ^testing.T) {
 		},
 	)
 
-	// SELECT * and qualified table.* plus computed column.
+	// SELECT * and qualified table.* plus computed column (permissive allows arbitrary FROM alias).
 	eval_json_sql(
 		t,
 		`SELECT t.*, t.id * 10 AS scaled FROM data t WHERE t.id = 2`,
 		data,
 		{`{"id":2,"name":"grace","meta":{"city":"nyc"},"tags":["x"],"scaled":20}`},
+		permissive = true,
 	)
 
 	// Omitted FROM on a single framed row.
@@ -199,12 +201,12 @@ three_valued_null_logic :: proc(t: ^testing.T) {
 		is_framed = true,
 	)
 
-	// WHERE rejects both FALSE and UNKNOWN (NULL) — including `x != 5` and `x < 5` when x is NULL or missing!
+	// WHERE rejects both FALSE and UNKNOWN (NULL) — including `x != 5` and `x < 5` when x is NULL or missing (under permissive mode)!
 	rows := `[{"id":1,"x":3},{"id":2,"x":5},{"id":3,"x":null},{"id":4}]`
-	eval_json_sql(t, `SELECT id FROM _ WHERE x != 5`, rows, {`{"id":1}`})
-	eval_json_sql(t, `SELECT id FROM _ WHERE x < 5`, rows, {`{"id":1}`})
-	eval_json_sql(t, `SELECT id FROM _ WHERE x IS NULL`, rows, {`{"id":3}`, `{"id":4}`})
-	eval_json_sql(t, `SELECT id FROM _ WHERE x NOT IN (5, NULL)`, rows, {})
+	eval_json_sql(t, `SELECT id FROM _ WHERE x != 5`, rows, {`{"id":1}`}, permissive = true)
+	eval_json_sql(t, `SELECT id FROM _ WHERE x < 5`, rows, {`{"id":1}`}, permissive = true)
+	eval_json_sql(t, `SELECT id FROM _ WHERE x IS NULL`, rows, {`{"id":3}`, `{"id":4}`}, permissive = true)
+	eval_json_sql(t, `SELECT id FROM _ WHERE x NOT IN (5, NULL)`, rows, {}, permissive = true)
 
 	// BETWEEN with NULLs, CASE simple & searched, COALESCE, IFNULL, NULLIF, arithmetic & concat NULL propagation.
 	eval_json_sql(

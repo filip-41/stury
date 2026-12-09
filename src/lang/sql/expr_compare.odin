@@ -407,8 +407,8 @@ sql_order_compare :: proc(h: ^query.Heap, a, b: query.Value, desc: bool, nulls_f
 		if an && bn {
 			return 0, .Ok
 		}
-		// PostgreSQL / DuckDB defaults: ASC -> NULLS LAST, DESC -> NULLS FIRST.
-		nf := nulls_first.? or_else desc
+		// DuckDB default: NULLS LAST for both ASC and DESC unless overridden.
+		nf := nulls_first.? or_else false
 		if an {
 			return -1 if nf else 1, .Ok
 		}

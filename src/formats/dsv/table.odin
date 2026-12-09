@@ -99,7 +99,7 @@ finish_table :: proc(doc: ^tape.Document, opts: Options, cut := false) -> tape.E
 	d, _ := opts.format.(tape.Dsv_Options)
 	d.delimiter = spec_delimiter(spec_of(doc.format), d.delimiter)
 	ext.dups, ext.options = dups, d
-	if dups == .Refuse && repeat >= 0 && keys[repeat].spelling & tape.SPELLING_PLACED == 0 {
+	if (doc.format.dups if dups == .Default else dups) == .Refuse && repeat >= 0 && keys[repeat].spelling & tape.SPELLING_PLACED == 0 {
 		at := key_start(doc.src, keys[repeat])
 		tape.destroy(doc)
 		return tape.Fault{at = at, rules = &RULES, kind = .Duplicate_Key}
@@ -112,22 +112,27 @@ finish_table :: proc(doc: ^tape.Document, opts: Options, cut := false) -> tape.E
 // The header's line ends at `head_end` when it is given, as in a text in pieces, whose `src` is the header alone.
 @(private, cold)
 repeat_first :: proc(err: tape.Error, src: []u8, $S: Spec, p: Pass_Options, keys: []tape.Token, opts: Options, allocator: runtime.Allocator, head_end := -1) -> tape.Error {
-	fault, faulted := err.(tape.Fault)
-	if !faulted || opts.dups != .Refuse || len(keys) < 2 {
+	err_at: u64
+	has_at := false
+	#partial switch e in err {
+	case tape.Fault:    err_at, has_at = e.at, true
+	case tape.Exceeded: err_at, has_at = e.at, e.kind == .Steps
+	}
+	if !has_at || !refuses_dups(S, opts.dups) || len(keys) < 2 {
 		return err
 	}
 	end := head_end
 	if end < 0 {
 		end = scan_record(src, record_start(src, int(text_start(src, 0)), p.comment), 0, S, p.delim).line_end
 	}
-	if fault.at <= u64(end) {
+	if err_at <= u64(end) {
 		return err
 	}
 	at, found, oom := header_repeat(src, S, keys, allocator)
 	if oom != nil {
 		return oom
 	}
-	return tape.Fault{at = at, rules = &RULES, kind = .Duplicate_Key} if found && at < fault.at else err
+	return tape.Fault{at = at, rules = &RULES, kind = .Duplicate_Key} if found && at < err_at else err
 }
 
 // The duplicate-key fault (or OOM) among header `keys` of `src`, or nil.
@@ -162,14 +167,14 @@ header_repeat :: proc(src: []u8, $S: Spec, keys: []tape.Token, allocator: runtim
 @(private, cold)
 refuse_repeat :: proc(src: []u8, $S: Spec, opts: Options, allocator: runtime.Allocator) -> tape.Error {
 	p := options_resolved(S, opts)
-	return nil if opts.dups != .Refuse || opts.pieces != nil || p.no_header else header_fault(src, S, p, allocator)
+	return nil if !refuses_dups(S, opts.dups) || opts.pieces != nil || p.no_header else header_fault(src, S, p, allocator)
 }
 
 // The fault of a repeated name among the header's keys of `src`, a text that holds the header's line, or nil. A header
 // that itself faults gives none, the read reporting that fault.
 @(private, cold)
 header_fault :: proc(src: []u8, $S: Spec, p: Pass_Options, allocator: runtime.Allocator) -> tape.Error {
-	room: [FRAME_KEYS]tape.Token = ---
+	room: [FRAME_KEYS]tape.Token
 	ctx := context
 	keys := header_keys(header_cells(src, S, p.delim, p.comment), room[:], allocator, &ctx) or_return
 	defer if len(keys) > len(room) {
@@ -178,10 +183,11 @@ header_fault :: proc(src: []u8, $S: Spec, p: Pass_Options, allocator: runtime.Al
 	if len(keys) < 2 {
 		return nil
 	}
-	if _, _, err := read_header(src, S, p, keys); err != nil {
+	_, width, err := read_header(src, S, p, keys)
+	if err != nil || width < 2 {
 		return nil
 	}
-	return repeat_fault(src, S, keys, allocator)
+	return repeat_fault(src, S, keys[:min(width, len(keys))], allocator)
 }
 
 // The slots of a table of `keys` keys: a power of two at least twice them.

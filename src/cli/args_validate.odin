@@ -210,14 +210,14 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		}
 	}
 	if o.serve_flag_seen && cmd != .Serve {
-		return strings.clone("--socket, --max-cache, --max-request-bytes, --idle-timeout, --conn-timeout, --max-conns, and --allow-files only apply to serve", a)
+		return strings.clone("--socket, --max-cache, --max-request-bytes, --idle-timeout, --conn-timeout, --request-timeout, --max-conns, and --allow-files only apply to serve", a)
 	}
 	if cmd == .Serve {
 		if !serve_platform_supported() {
 			return strings.clone("serve is only supported on Unix platforms (Unix domain sockets)", a)
 		}
 		if o.non_serve_flag_seen {
-			return strings.clone("serve only accepts --socket, --max-cache, --max-request-bytes, --idle-timeout, --conn-timeout, --max-conns, --allow-files, --dups, --max-steps, --max-memory, --max-depth, --max-nodes, --expansion-limit, --schema-ref, --schema-draft, --format-assert, -L/--library-path, --config, --no-config, and --help", a)
+			return strings.clone("serve only accepts --socket, --max-cache, --max-request-bytes, --idle-timeout, --conn-timeout, --request-timeout, --max-conns, --allow-files, --dups, --max-steps, --max-memory, --max-depth, --max-nodes, --expansion-limit, --schema-ref, --schema-draft, --format-assert, -L/--library-path, --config, --no-config, and --help", a)
 		}
 		if len(o.files) > 0 || o.filter != nil {
 			return strings.clone("serve takes no positional arguments", a)
@@ -310,7 +310,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.compress == .Auto && !o.in_place, "--compress auto requires --in-place"},
 		{cmd == .Run && o.schema_file != "" && o.xml_arrays != .Schema, "--schema on query runs requires --xml-arrays schema (use check --schema to validate)"},
 		{cmd == .Run && (o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert) && o.xml_arrays != .Schema, "--schema-ref, --schema-draft, and --format-assert on query runs require --xml-arrays schema --schema <file>"},
-		{len(o.with_sources) > 0 && cmd != .Run, "--with can only be used with query execution"},
+		{len(o.with_sources) > 0 && cmd != .Run && !(is_check && has_cf), "--with can only be used with query execution or check --filter"},
 		{len(o.with_sources) > 0 && o.jsonpath, "--with cannot be combined with --jsonpath"},
 		{len(o.with_sources) > 0 && (o.stream || o.stream_errors), "--with cannot be combined with --stream"},
 	}
@@ -333,6 +333,8 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{len(o.redact_paths) > 0 && !is_check, "--redact only applies to check (--report lines|problem|json|sarif|github|gitlab|junit or --quarantine)"},
 		{len(o.redact_paths) > 0 && o.report == .Basic && o.quarantine == "", "--redact does not apply to --report basic without --quarantine"},
 		{o.in_place && cmd != .Fmt && cmd != .Edit, "--in-place only applies to fmt and edit"},
+		{o.recursive && cmd != .Fmt && cmd != .Edit, "--recursive only applies to fmt and edit"},
+		{o.yes && cmd != .Fmt && cmd != .Edit, "--yes only applies to fmt and edit"},
 		{o.check && cmd != .Fmt && cmd != .Edit && cmd != .Config, "--check only applies to fmt, edit, and config"},
 		{o.reflow && cmd != .Edit, "--reflow only applies to edit"},
 		{o.diff_preview && cmd != .Edit && cmd != .Fmt, "--diff only applies to fmt and edit"},

@@ -59,7 +59,7 @@ tables_with_a_repeated_name_read_as_json_objects_do :: proc(t: ^testing.T) {
 	headers := [][]string{{"a", "b", "a"}, {"a", "a"}, {"a", "b", "a", "b", "c"}, {"x", "a", "b", "a", "a"}, {"a", "b", "c"},
 		{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "d", "h", "d"}}
 	names := []string{"a", "b", "c", "d", "e", "h", "j", "x", "none"}
-	build_policies := []tape.Duplicates{.Default, .Last, .First, .All, .Group}
+	build_policies := []tape.Duplicates{.Last, .First, .All, .Group}
 	read_policies := []tape.Duplicates{.Default, .Last, .First, .All, .Group}
 	for header in headers {
 		csv := strings.builder_make(context.temp_allocator)

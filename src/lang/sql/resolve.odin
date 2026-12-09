@@ -22,6 +22,16 @@ in_name_list :: proc "contextless" (list: []string, target: string) -> bool {
 	return false
 }
 
+@(private)
+in_name_list_fold :: proc "contextless" (list: []string, target: string) -> bool {
+	for s in list {
+		if ascii_eq_fold(s, target) {
+			return true
+		}
+	}
+	return false
+}
+
 @(private = "file")
 find_cte :: proc "contextless" (ctes: []Cte, name: string) -> int {
 	// Search newest-first so inner CTEs shadow outer CTEs.
@@ -132,26 +142,31 @@ resolve_table_ref :: proc(a: ^Analyzer, tbl: ^Table_Ref, ctes: []Cte, is_join: b
 		tbl.cte_idx = idx
 		return
 	}
-	if is_main_placeholder(tbl.name) {
+	if is_main_placeholder(tbl.name) || in_name_list_fold(a.opts.allow_main_tables, tbl.name) {
 		tbl.source = .Main
 		tbl.cte_idx = -1
 		return
 	}
-	if is_join || in_name_list(a.opts.aux_names, tbl.name) || in_name_list(a.opts.visible_vars, tbl.name) {
+	if in_name_list_fold(a.opts.aux_names, tbl.name) || in_name_list_fold(a.opts.visible_vars, tbl.name) {
 		tbl.source = .Aux
 		tbl.cte_idx = -1
-		if in_name_list(a.opts.visible_vars, tbl.name) && !in_name_list(a.opts.aux_names, tbl.name) {
+		if in_name_list_fold(a.opts.visible_vars, tbl.name) && !in_name_list_fold(a.opts.aux_names, tbl.name) {
 			record_ref_var(a, tbl.name)
 		}
 		return
 	}
-	if a.opts.strict_from {
-		if a.opts.dynamic_aux {
-			tbl.source = .Aux
-			tbl.cte_idx = -1
-			return
-		}
-		a_fail(a, .Semantic, tbl.offset, "unknown table in FROM (use _ or input for the input document)")
+	if a.opts.dynamic_aux {
+		tbl.source = .Aux
+		tbl.cte_idx = -1
+		return
+	}
+	if !a.opts.permissive || a.opts.strict_from {
+		a_fail(a, .Semantic, tbl.offset, "unknown table in FROM/JOIN (use _ or input for the input document, or --with for auxiliary tables)")
+		return
+	}
+	if is_join {
+		tbl.source = .Aux
+		tbl.cte_idx = -1
 		return
 	}
 	tbl.source = .Main
@@ -430,12 +445,13 @@ analyze_and_plan :: proc(prog: ^Program, opts: Compile_Options) -> Compile_Error
 		prog.referenced_vars = rv_slice
 	}
 
+	prog.strict_from = !opts.permissive || opts.strict_from
+	prog.permissive = opts.permissive
 	classify_program(prog)
 	if berr := build_plans(prog); berr != nil {
 		return {kind = .Memory, message = "out of memory"}
 	}
 	prog.reads_main = stmt_reads_main(prog.stmt, prog)
-	prog.strict_from = opts.strict_from
 	return {}
 }
 
@@ -740,23 +756,23 @@ analyze_stmt :: proc(a: ^Analyzer, stmt: ^Select_Stmt, visible_ctes: []Cte, oute
 		}
 	}
 
-	if stmt.where_expr != nil {
-		resolve_expr(a, stmt, stmt.where_expr, allow_agg = false, allow_alias = false, max_table = stmt.table_count)
-		if a.err.kind != .None {
-			return
-		}
-		split_join_where(a, stmt)
-		if a.err.kind != .None {
-			return
-		}
-	}
-
 	for &item in stmt.items {
 		if item.kind == .Expr && item.expr != nil {
 			resolve_expr(a, stmt, item.expr, allow_agg = true, allow_alias = false, max_table = stmt.table_count, allow_win = true)
 			if a.err.kind != .None {
 				return
 			}
+		}
+	}
+
+	if stmt.where_expr != nil {
+		resolve_expr(a, stmt, stmt.where_expr, allow_agg = false, allow_alias = false, max_table = stmt.table_count, expand_where_alias = true)
+		if a.err.kind != .None {
+			return
+		}
+		split_join_where(a, stmt)
+		if a.err.kind != .None {
+			return
 		}
 	}
 

@@ -346,7 +346,7 @@ load_aux_json_lines_parallel :: proc(
 		}
 		frame_ro := chunk_ro
 		if !j.use_scan {
-			frame_ro.dups = .Default
+			frame_ro.dups = .Last
 		}
 		lr := json.records_open(j.src[:c.hi], .Lines, j.jspec, frame_ro)
 		if k > 0 {
@@ -483,7 +483,7 @@ load_aux_framed :: proc(b: ^Aux_Binding, entry: Format_Entry, s: Aux_Source, aux
 	}
 	frame_ro := ro
 	if !scan_records {
-		frame_ro.dups = .Default
+		frame_ro.dups = .Last
 	}
 	recs, oerr := records_open(s.src, entry.spec, tf, frame_ro, nil, alloc)
 	if oerr != nil {

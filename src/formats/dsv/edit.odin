@@ -35,8 +35,9 @@ commit_document :: proc(ov: ^Overlay, spec: Maybe(Spec) = nil, opts := Edit_Opti
 	resolved := edit.resolve_spec(ov, spec, opts, FIRST_ID) or_return
 	res = commit_dsv(ov, resolved, opts, allocator) or_return
 	dopts := dsv_options_of(ov.base, resolved)
+	ddups := dsv_dups_of(ov.base)
 	ctx := Dsv_Edit_Ctx{spec = resolved, dopts = dopts}
-	doc = edit.splice_commit(ov.base, &res, as(resolved), opts, resolved, build, allocator, {format = dopts}, custom_walker = dsv_walk_fragment_cb, custom_walker_data = &ctx) or_return
+	doc = edit.splice_commit(ov.base, &res, as(resolved), opts, resolved, build, allocator, {format = dopts, dups = ddups}, custom_walker = dsv_walk_fragment_cb, custom_walker_data = &ctx) or_return
 	return doc, res, nil
 }
 
@@ -58,6 +59,16 @@ dsv_options_of :: proc "contextless" (doc: ^tape.Document, spec: Spec) -> (d: ta
 	}
 	d.delimiter = spec_delimiter(spec, d.delimiter)
 	return
+}
+
+@(private, require_results)
+dsv_dups_of :: proc "contextless" (doc: ^tape.Document) -> tape.Duplicates {
+	if doc != nil && doc.ext != nil {
+		if tex, ok := doc.ext.format.(tape.Tabular_Ext); ok {
+			return tex.dups
+		}
+	}
+	return .Default
 }
 
 // Walks `src[range.lo:range.hi]` as a single DSV cell (including an empty cell) for incremental tape splicing.

@@ -236,10 +236,9 @@ reconcile_node :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, base_no
 					}
 				}
 			}
-			// Same-slot alignment when keys are distinct and at least one sibling stays kept.
-			can_slot_rename := has_removed && len(kept) > 0 && len(eff) == len(eff_groups) && len(new_entries) == len(eff)
-
-			// Pass 1: reconcile kept keys and provenance-matched renames before positional fallback.
+			// Pass 1: reconcile kept keys and provenance-matched renames only.
+			// Never match a deleted key to a newly inserted key purely by slot position,
+			// which would transfer the deleted member's comments/attributes onto the newcomer.
 			rename_from, rf_err := make([]string, len(new_entries), alloc)
 			if rf_err != nil { return rf_err }
 			defer delete(rename_from, alloc)
@@ -259,20 +258,6 @@ reconcile_node :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, base_no
 						_, kept_ptr, _, kept_merr := map_entry(&kept, matched)
 						if kept_merr != nil { return kept_merr }
 						kept_ptr^ = true
-					}
-				}
-				if can_slot_rename {
-					for ne, ni in new_entries {
-						if ne.key in eff_groups || rename_from[ni] != "" { continue }
-						old_k := eff[ni].key
-						if !kept[old_k] {
-							if g, ok := eff_groups[old_k]; ok && g.array_h == edit.NO_HANDLE && len(g.items) == 1 {
-								rename_from[ni] = old_k
-								_, kept_ptr, _, kept_merr := map_entry(&kept, old_k)
-								if kept_merr != nil { return kept_merr }
-								kept_ptr^ = true
-							}
-						}
 					}
 				}
 			}
@@ -326,7 +311,7 @@ reconcile_node :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, base_no
 					edit.del_member(ov, cur.target, bk) or_return
 				}
 			}
-			if !grouped || !had_del { reorder_members_to(ov, cur.target, result_keys[:], alloc) or_return }
+			if !grouped || !had_del || len(eff) == len(eff_groups) { reorder_members_to(ov, cur.target, result_keys[:], alloc) or_return }
 			continue
 		}
 		if cur_kind == .Array && val_type == .Array {
@@ -589,6 +574,9 @@ reconcile_array :: proc(h: ^Heap, ov: ^edit.Overlay, stack: ^[dynamic]Reconcile_
 	ins_new, in_err := make([]bool, new_len, alloc)
 	if in_err != nil { return in_err }
 	defer delete(ins_new, alloc)
+	ins_anchor_old, ia_err := make([]int, new_len, alloc)
+	if ia_err != nil { return ia_err }
+	defer delete(ins_anchor_old, alloc)
 
 	prev_old, prev_new := -1, -1
 	for a_idx in 0 ..= len(anchors) {
@@ -609,7 +597,9 @@ reconcile_array :: proc(h: ^Heap, ov: ^edit.Overlay, stack: ^[dynamic]Reconcile_
 			del_old[prev_old + 1 + k] = true
 		}
 		for k in pair_n ..< new_gap {
-			ins_new[prev_new + 1 + k] = true
+			nj := prev_new + 1 + k
+			ins_new[nj] = true
+			ins_anchor_old[nj] = next_old
 		}
 		if a_idx < len(anchors) {
 			xv := new_vals[next_new]
@@ -624,9 +614,53 @@ reconcile_array :: proc(h: ^Heap, ov: ^edit.Overlay, stack: ^[dynamic]Reconcile_
 			edit.del_element(ov, target, i) or_return
 		}
 	}
+
+	has_ins := false
+	for f in ins_new {
+		if f { has_ins = true; break }
+	}
+	if !has_ins { return nil }
+
+	use_eff_idx := false
+	if tn, tok := edit.get_node(ov, target); tok {
+		if (tn.state == .Replaced && tn.val.kind == .Array) || (tn.delta != nil && len(tn.delta.order) > 0) {
+			use_eff_idx = true
+		} else {
+			has_prior_ins := false
+			for e, i in eff {
+				if !del_old[i] && e.is_inserted {
+					has_prior_ins = true
+					break
+				}
+			}
+			if has_prior_ins {
+				// Materialize surviving slot order so subsequent inserts address exact effective indices.
+				surv := edit.effective_elements(ov, target, alloc) or_return
+				defer delete(surv, alloc)
+				n_base := 0
+				if bc := edit.node_base_container(tn); bc != tape.NO_NODE && uint(bc) < uint(len(ov.base.nodes)) {
+					n_base = max(0, tape.child_count(ov.base, bc, ov.base.nodes[bc]))
+				}
+				cur_order, co_err := make([]u32, len(surv), alloc)
+				if co_err != nil { return co_err }
+				defer delete(cur_order, alloc)
+				for se, si in surv {
+					cur_order[si] = u32(n_base + se.insert_idx if se.is_inserted else se.base_idx)
+				}
+				edit.reorder(ov, target, cur_order) or_return
+				use_eff_idx = true
+			}
+		}
+	}
+
 	for j in 0 ..< new_len {
 		if !ins_new[j] { continue }
-		ch := edit.insert_element(ov, target, j, edit.val_null()) or_return
+		ins_at := j
+		if !use_eff_idx {
+			ao := ins_anchor_old[j]
+			ins_at = eff[ao].base_idx if ao < old_len else -1
+		}
+		ch := edit.insert_element(ov, target, ins_at, edit.val_null()) or_return
 		write_value_to_handle(h, ov, ch, new_vals[j]) or_return
 	}
 	return nil

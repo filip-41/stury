@@ -146,6 +146,12 @@ ensure_toml_sections :: proc(cx: ^Section_Cx) -> edit.Error {
 @(private = "file")
 scan_toml_sections :: proc(cx: ^Section_Cx) -> edit.Error {
 	src, n, in_bracket := cx.src, u64(len(cx.src)), 0
+	root_comment_hi := u64(0)
+	for f in tape.facts_of(cx.doc, tape.ROOT) {
+		if f.kind == .Comment {
+			root_comment_hi = max(root_comment_hi, edit.next_line(src, f.lo + u64(f.n)))
+		}
+	}
 	for p := u64(0); p < n; {
 		ls := p
 		if q := edit.skip_hws(src, ls, n); in_bracket == 0 && q < n && src[q] == '[' {
@@ -157,8 +163,11 @@ scan_toml_sections :: proc(cx: ^Section_Cx) -> edit.Error {
 			}
 			norm, norm_owned := normalize_toml_header_path(cx, src[start:r]) or_return
 			head_lo := ls
-			for head_lo > 0 {
+			for head_lo > root_comment_hi {
 				prev_ls := edit.line_start(src, head_lo - 1)
+				if prev_ls < root_comment_hi {
+					break
+				}
 				if pq := edit.skip_hws(src, prev_ls, head_lo); pq < head_lo && src[pq] == '#' {
 					head_lo = prev_ls
 				} else {

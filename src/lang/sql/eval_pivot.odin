@@ -873,7 +873,7 @@ Col_Stats :: struct {
 	min_val:           query.Value,
 	max_val:           query.Value,
 	num_count:         i64,
-	sum_int:           i64,
+	sum_int:           i128,
 	sum_dbl:           f64,
 	med_acc:           Agg_Acc,
 	type_mask:         u8,
@@ -1001,9 +1001,10 @@ feed_col_stat :: proc(run: ^Run, cs: ^Col_Stats, v: query.Value, is_summarize: b
 		cs.num_count += 1
 		if !cs.sum_is_dbl {
 			if iv, exact := query.as_exact_i64(v); exact {
-				overflow := (iv > 0 && cs.sum_int > max(i64) - iv) || (iv < 0 && cs.sum_int < min(i64) - iv)
+				iv128 := i128(iv)
+				overflow := (iv128 > 0 && cs.sum_int > max(i128) - iv128) || (iv128 < 0 && cs.sum_int < min(i128) - iv128)
 				if !overflow {
-					cs.sum_int += iv
+					cs.sum_int += iv128
 				} else {
 					cs.sum_dbl = f64(cs.sum_int) + query.as_f64(v)
 					cs.sum_is_dbl = true

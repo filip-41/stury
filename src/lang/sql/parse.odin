@@ -203,28 +203,34 @@ p_new_expr :: proc(p: ^Parser, e: Expr) -> ^Expr {
 }
 
 @(private)
-p_read_ident :: proc(p: ^Parser) -> (name: string, ok: bool) {
+p_read_ident_quoted :: proc(p: ^Parser) -> (name: string, quoted: bool, ok: bool) {
 	tok := p.cur
 	if tok.kind == .Ident {
 		p_advance(p)
 		s, err := clone_str(token_raw(p.src, tok), p.alloc)
 		if err != nil {
 			p_fail(p, .Memory, "out of memory", tok)
-			return "", false
+			return "", false, false
 		}
-		return s, true
+		return s, false, true
 	}
 	if tok.kind == .Quoted_Ident {
 		p_advance(p)
 		s, err := decode_quoted_owned(p.src, tok, p.alloc)
 		if err != nil {
 			p_fail(p, .Memory, "out of memory", tok)
-			return "", false
+			return "", false, false
 		}
-		return s, true
+		return s, true, true
 	}
 	p_fail(p, .Syntax, "expected identifier", tok)
-	return "", false
+	return "", false, false
+}
+
+@(private)
+p_read_ident :: proc(p: ^Parser) -> (name: string, ok: bool) {
+	name, _, ok = p_read_ident_quoted(p)
+	return
 }
 
 @(private)

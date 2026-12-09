@@ -108,6 +108,44 @@ should_init_verb_pool :: proc(opts: ^Options, alloc: runtime.Allocator) -> (use_
 }
 
 @(private = "file")
+confirm_in_place_recursive :: proc(files: []string, stdin_kind: Stdin_Kind, stderr_w: io.Writer) -> bool {
+	if stderr_w.procedure != nil {
+		fmt.wprintf(stderr_w, "stury: --in-place --recursive targets %d %s:\n", len(files), "file" if len(files) == 1 else "files")
+		for fp in files {
+			fmt.wprintf(stderr_w, "  %s\n", fp)
+		}
+	}
+	if stdin_kind != .Tty {
+		if stderr_w.procedure != nil {
+			fmt.wprintln(stderr_w, "stury: error: pass --yes to confirm --in-place --recursive without a terminal")
+		}
+		return false
+	}
+	if stderr_w.procedure != nil {
+		_, _ = io.write_string(stderr_w, "Proceed? [y/N] ")
+		if f, has_f := io.to_flusher(stderr_w); has_f { _ = io.flush(f) }
+	}
+	buf: [64]u8
+	n := 0
+	for n < len(buf) {
+		b: [1]u8
+		rn, rerr := os.read(os.stdin, b[:])
+		if rn <= 0 || rerr != nil { break }
+		if b[0] == '\n' { break }
+		buf[n] = b[0]
+		n += 1
+	}
+	ans := strings.trim_space(string(buf[:n]))
+	if strings.equal_fold(ans, "y") || strings.equal_fold(ans, "yes") {
+		return true
+	}
+	if stderr_w.procedure != nil {
+		fmt.wprintln(stderr_w, "stury: aborted")
+	}
+	return false
+}
+
+@(private = "file")
 run_with_options :: proc(
 	opts: ^Options,
 	stdin_override: Maybe([]u8),
@@ -246,6 +284,15 @@ run_with_options :: proc(
 			fmt.wprintf(stderr_w, "stury: %s\n", ferr)
 			delete(ferr, alloc)
 			return EXIT_USAGE
+		}
+		if eff.in_place && eff.walked_dir {
+			if !eff.recursive {
+				fmt.wprintln(stderr_w, "stury: error: --in-place on a directory requires --recursive (pass --yes to skip confirmation)")
+				return EXIT_USAGE
+			}
+			if !eff.yes && len(eff.files) > 0 && !confirm_in_place_recursive(eff.files[:], stdin_kind, stderr_w) {
+				return EXIT_USAGE
+			}
 		}
 	}
 

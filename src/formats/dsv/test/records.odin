@@ -1026,15 +1026,17 @@ records_scan_preserves_comment_facts_and_dups_refuse :: proc(t: ^testing.T) {
 		testing.expect(t, f1[0].kind == .Comment && string(tape.span_bytes(&docs[1], f1[0].lo, f1[0].n)) == "#second")
 	}
 
-	// Duplicate headers under `dups = .Refuse` fail `records_open`, whereas `.Default`/`.Last` and `.First` succeed.
+	// Duplicate headers under `dups = .Refuse` and `.Default` fail `records_open`, whereas `.Last` and `.First` succeed.
 	{
 		dup_src := transmute([]u8)string("a,a\n1,2\n")
-		rr := dsv.records_open(dup_src, .Lines, .Csv, {dups = .Refuse})
-		defer tape.destroy_records(&rr)
-		f, ok := rr.err.(tape.Fault)
-		testing.expectf(t, ok && f.kind == .Duplicate_Key, "expected Duplicate_Key, got %v", rr.err)
+		for pol in ([]tape.Duplicates{.Refuse, .Default}) {
+			rr := dsv.records_open(dup_src, .Lines, .Csv, {dups = pol})
+			defer tape.destroy_records(&rr)
+			f, ok := rr.err.(tape.Fault)
+			testing.expectf(t, ok && f.kind == .Duplicate_Key, "%v: expected Duplicate_Key, got %v", pol, rr.err)
+		}
 
-		rl := dsv.records_open(dup_src, .Lines, .Csv, {dups = .Default})
+		rl := dsv.records_open(dup_src, .Lines, .Csv, {dups = .Last})
 		defer tape.destroy_records(&rl)
 		testing.expect_value(t, rl.err, nil)
 

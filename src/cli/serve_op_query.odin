@@ -10,7 +10,7 @@ import "stury:lib/core/tape"
 import "stury:stury"
 
 @(private)
-handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) {
+handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator, req_cancel: ^u32 = nil, req_timed_out: ^u32 = nil) {
 	r := tape.Reader{doc = doc}
 	ch, _, cerr := tape.children(r, tape.ROOT, alloc, .Group)
 	if cerr != nil {
@@ -350,11 +350,12 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 			}
 			svars[idx] = {name = vn, kind = .Document, doc = vdoc, has_doc = true}
 		}
+		cancel_ptr := req_cancel if req_cancel != nil else &srv.cancel
 		jres := stury.jq_run(entry.jq_prog, raw_data, from_spec, serve_query_emit_cb, &em_state, {
 			read            = read_opts,
 			budget          = eff_budget,
 			framing         = from_framing,
-			cancel          = &srv.cancel,
+			cancel          = cancel_ptr,
 			budget_exceeded = &bguard.exceeded if eff_budget.memory > 0 else nil,
 			vars            = svars,
 			build_config    = BUILD_CONFIG,
@@ -369,20 +370,23 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		}
 
 	case "jsonpath":
+		cancel_ptr := req_cancel if req_cancel != nil else &srv.cancel
 		jpres := stury.jsonpath_eval(entry.jp_prog, raw_data, from_spec, serve_jp_emit_cb, &em_state, {
 			read    = read_opts,
 			budget  = eff_budget,
 			framing = from_framing,
+			cancel  = cancel_ptr,
 		}, balloc)
 		qerr = jpres.err
 		read_err = jpres.read_err
 
 	case "sql":
+		cancel_ptr := req_cancel if req_cancel != nil else &srv.cancel
 		sres := stury.sql_eval(entry.sql_prog, raw_data, from_spec, serve_query_emit_cb, &em_state, {
 			read    = read_opts,
 			budget  = eff_budget,
 			framing = from_framing,
-			cancel  = &srv.cancel,
+			cancel  = cancel_ptr,
 		}, balloc)
 		defer stury.sql_eval_result_destroy(&sres)
 		qerr = sres.err
@@ -404,7 +408,13 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "memory budget exceeded", alloc = alloc)
 		return
 	}
-	if qerr != .None && !(qerr == .Stopped && sync.atomic_load(&srv.cancel) == 0 && !em_state.write_failed && !em_state.oom) {
+	timed_out := req_timed_out != nil && sync.atomic_load(req_timed_out) != 0
+	if timed_out {
+		serve_write_error(w, id_raw, "TIMEOUT", "query execution deadline exceeded", alloc = alloc)
+		return
+	}
+	cancelled := sync.atomic_load(&srv.cancel) != 0 || (req_cancel != nil && sync.atomic_load(req_cancel) != 0)
+	if qerr != .None && !(qerr == .Stopped && !cancelled && !em_state.write_failed && !em_state.oom) {
 		switch qerr {
 		case .Exceeded:
 			serve_write_error(w, id_raw, "BUDGET_EXCEEDED", err_text if err_text != "" else "execution budget exceeded", alloc = alloc)

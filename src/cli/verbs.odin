@@ -24,6 +24,8 @@ commit_file_output :: proc(
 	ci_rule_name := "",
 	is_binary := false,
 	in_comp := engine.Compression_Kind.None,
+	in_enc := engine.Encoding.Auto,
+	in_had_bom := false,
 ) -> int {
 	switch {
 	case o.check:
@@ -47,10 +49,22 @@ commit_file_output :: proc(
 		}
 		need_write := !bytes.equal(data, orig) || (o.compress != .None && o.compress != .Auto && out_comp != in_comp)
 		if need_write {
-			write_data := data
+			payload := data
+			enc_buf: []u8
+			if !is_binary && in_enc != .Auto && (in_enc != .Utf_8 || in_had_bom) {
+				eb, eerr := engine.transcode_from_utf8(data, in_enc, in_had_bom, alloc)
+				if eerr.kind != .None {
+					fmt.wprintf(stderr_w, "stury: error: %s: output cannot be encoded as %s\n", path, engine.encoding_name(in_enc))
+					return EXIT_RUNTIME
+				}
+				enc_buf = eb
+				payload = enc_buf
+			}
+			defer delete(enc_buf, alloc)
+			write_data := payload
 			comp_buf: []u8
 			if out_comp != .None {
-				cb, cerr := engine.compress_bytes(out_comp, data, compress_opts_of(o, out_comp), alloc)
+				cb, cerr := engine.compress_bytes(out_comp, payload, compress_opts_of(o, out_comp), alloc)
 				if cerr != .None {
 					fmt.wprintf(stderr_w, "stury: error: Could not compress %s (%s)\n", path, engine.compression_name(out_comp))
 					return EXIT_RUNTIME

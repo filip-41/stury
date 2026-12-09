@@ -25,13 +25,13 @@ is_static_path_expr :: proc "contextless" (e: ^Expr) -> bool {
 }
 
 @(private = "file")
-collect_sql_column_preds :: proc(e: ^Expr, out: ^[dynamic]query.Column_Pred, depth := 0) {
+collect_sql_column_preds :: proc(e: ^Expr, strict_columns: bool, out: ^[dynamic]query.Column_Pred, depth := 0) {
 	if e == nil || depth > 32 || len(out^) >= 16 {
 		return
 	}
 	if e.kind == .Binary && e.binary_op == .And {
-		collect_sql_column_preds(e.a, out, depth + 1)
-		collect_sql_column_preds(e.b, out, depth + 1)
+		collect_sql_column_preds(e.a, strict_columns, out, depth + 1)
+		collect_sql_column_preds(e.b, strict_columns, out, depth + 1)
 		return
 	}
 	if e.kind != .Binary {
@@ -69,19 +69,22 @@ collect_sql_column_preds :: proc(e: ^Expr, out: ^[dynamic]query.Column_Pred, dep
 		return
 	}
 	_, _ = append(out, query.Column_Pred{
-		column    = string(nm),
-		op        = op,
-		sql_nulls = true,
-		literal   = lit_e.literal,
+		column         = string(nm),
+		op             = op,
+		sql_nulls      = true,
+		strict_columns = strict_columns,
+		ci             = len(path_e.step_ci) > 0 && path_e.step_ci[0],
+		literal        = lit_e.literal,
 	})
 }
 
 @(private)
 extract_record_hints :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_alloc: runtime.Allocator) -> runtime.Allocator_Error {
 	s := prog.stmt
+	strict_cols := !prog.permissive
 	if !stmt_is_deferred(prog) && s.from.source == .Main && len(s.from.path) == 0 && len(s.joins) == 0 && s.where_expr != nil {
 		preds := make([dynamic]query.Column_Pred, 0, 4, scratch)
-		collect_sql_column_preds(s.where_expr, &preds)
+		collect_sql_column_preds(s.where_expr, strict_cols, &preds)
 		if len(preds) > 0 {
 			cloned := slice.clone(preds[:], out_alloc) or_return
 			plan.hints.column_preds = cloned
@@ -111,9 +114,9 @@ extract_record_hints :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_all
 					delete(fields, out_alloc)
 					return cerr
 				}
-				fields[i] = {key = item.alias, path = cloned}
+				fields[i] = {key = item.alias, path = cloned, ci = len(item.expr.step_ci) > 0 && item.expr.step_ci[0]}
 			}
-			plan.hints.projection = {shape = .Object, omit_absent = false, fields = fields}
+			plan.hints.projection = {shape = .Object, omit_absent = false, strict_columns = strict_cols, fields = fields}
 			return nil
 		}
 	}
@@ -137,7 +140,7 @@ extract_record_hints :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_all
 		if pdem.mode == .Partial {
 			plan.hints.conditional.active = true
 			plan.hints.conditional.pred_demand = pdem
-			if cmp, np, ok := extract_sql_simple_compare(s.where_expr, out_alloc); ok {
+			if cmp, np, ok := extract_sql_simple_compare(s.where_expr, strict_cols, out_alloc); ok {
 				plan.hints.conditional.cmp = cmp
 				plan.hints.conditional.num_pred = np
 			}
@@ -160,7 +163,7 @@ flip_compare_op :: proc "contextless" (op: query.Compare_Op) -> query.Compare_Op
 }
 
 @(private = "file")
-extract_sql_simple_compare :: proc(e: ^Expr, out_alloc: runtime.Allocator) -> (cmp: query.Simple_Compare, np: query.Numeric_Pred, ok: bool) {
+extract_sql_simple_compare :: proc(e: ^Expr, strict_columns: bool, out_alloc: runtime.Allocator) -> (cmp: query.Simple_Compare, np: query.Numeric_Pred, ok: bool) {
 	if e == nil || e.kind != .Binary {
 		return {}, {}, false
 	}
@@ -192,13 +195,14 @@ extract_sql_simple_compare :: proc(e: ^Expr, out_alloc: runtime.Allocator) -> (c
 	if cerr != nil {
 		return {}, {}, false
 	}
-	cmp = {path = cloned, op = op, sql_nulls = true, literal = lit_e.literal}
+	ci0 := len(path_e.step_ci) > 0 && path_e.step_ci[0]
+	cmp = {path = cloned, op = op, sql_nulls = true, strict_columns = strict_columns, ci = ci0, literal = lit_e.literal}
 	if lt == .Number && len(path_e.steps) == 1 {
 		if nm, is_name := path_e.steps[0].(tape.Name); is_name {
 			if iv, iok := query.as_i64(lit_e.literal); iok {
-				np = {active = true, field = string(nm), op = op, rhs_i64 = iv, rhs_f64 = f64(iv), rhs_is_int = true, sql_nulls = true}
+				np = {active = true, field = string(nm), op = op, rhs_i64 = iv, rhs_f64 = f64(iv), rhs_is_int = true, sql_nulls = true, strict_columns = strict_columns, ci = ci0}
 			} else {
-				np = {active = true, field = string(nm), op = op, rhs_f64 = query.as_f64(lit_e.literal), rhs_is_int = false, sql_nulls = true}
+				np = {active = true, field = string(nm), op = op, rhs_f64 = query.as_f64(lit_e.literal), rhs_is_int = false, sql_nulls = true, strict_columns = strict_columns, ci = ci0}
 			}
 		}
 	}
@@ -310,7 +314,7 @@ collect_static_stmt :: proc(prog: ^Program, out: ^[dynamic]query.Demand_Path, st
 	has_t0_prefix := false
 	t0_prefix: []tape.Step
 	t0_wrap_col := ""
-	if stmt.from.source == .Main {
+	if stmt.from.source == .Main || stmt.from.source == .Aux {
 		has_t0_prefix = true
 		t0_prefix = stmt.from.path
 	} else if stmt.from.source == .Embed && table_embed_uses_main(stmt.from) && stmt.from.embed_idx >= 0 && stmt.from.embed_idx < len(prog.embeds) {

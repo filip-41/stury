@@ -227,24 +227,66 @@ merge_algebraic_acc :: proc(dst_h, src_h: ^query.Heap, dacc, sacc: ^Agg_Acc) -> 
 			dacc.sum_int = sacc.sum_int
 			dacc.sum_dbl = sacc.sum_dbl
 			dacc.sum_is_dbl = sacc.sum_is_dbl
+			if sacc.sum_is_big {
+				sv, sst := copy_value_to_heap(dst_h, src_h, sacc.sum_big)
+				if sst != .Ok {
+					return map_heap_end(dst_h)
+				}
+				dacc.sum_big = sv
+				dacc.sum_is_big = true
+			}
 			return .Done
 		}
 		if !dacc.sum_is_dbl && !sacc.sum_is_dbl {
-			iv := sacc.sum_int
-			overflow := (iv > 0 && dacc.sum_int > max(i64) - iv) || (iv < 0 && dacc.sum_int < min(i64) - iv)
-			if !overflow {
-				dacc.sum_int += iv
-				return .Done
+			if !dacc.sum_is_big && !sacc.sum_is_big {
+				iv := sacc.sum_int
+				overflow := (iv > 0 && dacc.sum_int > max(i128) - iv) || (iv < 0 && dacc.sum_int < min(i128) - iv)
+				if !overflow {
+					dacc.sum_int += iv
+					return .Done
+				}
 			}
-			dacc.sum_dbl = f64(dacc.sum_int) + f64(iv)
-			dacc.sum_is_dbl = true
+			dv: query.Value
+			if dacc.sum_is_big {
+				dv = query.retain(dacc.sum_big)
+			} else {
+				dst: query.Status
+				dv, dst = i128_to_query_value(dst_h, dacc.sum_int)
+				if dst != .Ok { return map_heap_end(dst_h) }
+			}
+			defer query.release(dst_h, dv)
+			sv: query.Value
+			if sacc.sum_is_big {
+				sst: query.Status
+				sv, sst = copy_value_to_heap(dst_h, src_h, sacc.sum_big)
+				if sst != .Ok { return map_heap_end(dst_h) }
+			} else {
+				sst: query.Status
+				sv, sst = i128_to_query_value(dst_h, sacc.sum_int)
+				if sst != .Ok { return map_heap_end(dst_h) }
+			}
+			defer query.release(dst_h, sv)
+			next, nst := query.num_add(dst_h, dv, sv)
+			if nst != .Ok { return map_heap_end(dst_h) }
+			if dacc.sum_is_big {
+				query.release(dst_h, dacc.sum_big)
+			}
+			dacc.sum_big = next
+			dacc.sum_is_big = true
 			return .Done
 		}
 		if !dacc.sum_is_dbl {
-			dacc.sum_dbl = f64(dacc.sum_int)
+			if dacc.sum_is_big {
+				dacc.sum_dbl = query.as_f64(dacc.sum_big)
+				query.release(dst_h, dacc.sum_big)
+				dacc.sum_big = {}
+				dacc.sum_is_big = false
+			} else {
+				dacc.sum_dbl = f64(dacc.sum_int)
+			}
 			dacc.sum_is_dbl = true
 		}
-		dacc.sum_dbl += sacc.sum_dbl if sacc.sum_is_dbl else f64(sacc.sum_int)
+		dacc.sum_dbl += sacc.sum_dbl if sacc.sum_is_dbl else (query.as_f64(sacc.sum_big) if sacc.sum_is_big else f64(sacc.sum_int))
 		return .Done
 	case .Min, .Max:
 		if !sacc.has_val {
@@ -480,6 +522,15 @@ group_table_merge :: proc(dst, src: ^Group_Table) -> Run_End {
 					sum_dbl    = sacc.sum_dbl,
 					sum_is_dbl = sacc.sum_is_dbl,
 					has_val    = sacc.has_val,
+				}
+				if sacc.has_val && sacc.sum_is_big {
+					sv, sst := copy_value_to_heap(dst_h, src_h, sacc.sum_big)
+					if sst != .Ok {
+						destroy_one_group_entry(dst_h, &entry)
+						return map_heap_end(dst_h)
+					}
+					entry.aggs[ai].sum_big = sv
+					entry.aggs[ai].sum_is_big = true
 				}
 				if sacc.has_val && (sacc.spec.kind == .Min || sacc.spec.kind == .Max) {
 					ev, est := copy_value_to_heap(dst_h, src_h, sacc.ext_val)

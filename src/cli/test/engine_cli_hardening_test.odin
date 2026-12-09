@@ -101,7 +101,7 @@ cli_byte_stream_all_codecs_and_bom :: proc(t: ^testing.T) {
 	testing.expect_value(t, rxz.stdout, "42\n")
 
 	zl := FIX_ZLIB_JSON
-	rzl := invoke({"--stream", "-c", "select(length == 2 and .[0] == [\"n\"]) | .[1]"}, zl[:]); defer run_out_destroy(&rzl)
+	rzl := invoke({"--stream", "--decompress", "zlib", "-c", "select(length == 2 and .[0] == [\"n\"]) | .[1]"}, zl[:]); defer run_out_destroy(&rzl)
 	testing.expectf(t, rzl.code == 0, "--stream zlib failed: %s", rzl.stderr)
 	testing.expect_value(t, rzl.stdout, "42\n")
 

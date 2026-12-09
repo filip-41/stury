@@ -224,6 +224,9 @@ exec_dsv_records_coarse_parallel :: proc(
 		return {}, 0, true
 	}
 	defer destroy_dsv_header(&hdr, opts.allocator)
+	if hdr.has_dups && (ro.dups == .Default || ro.dups == .Refuse) {
+		return {}, 0, false
+	}
 
 	first_hi := next_delim_wave(src, hdr.data_start, '\n', DSV_WAVE_BYTES)
 	chunks: [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk = ---
@@ -398,7 +401,7 @@ exec_dsv_records_coarse_parallel :: proc(
 
 		if res.emitted == 0 && res.records == 0 {
 			for k in 0 ..< wave_n {
-				if slots[k].read_err_fallback {
+				if slots[k].read_err_fallback || (slots[k].err == .Tainted && !clear_partial && (opts.rerun_whole_on_taint || dec.rerun_safe)) {
 					notify_worker_fallback(opts, opts.file_index, 0)
 					return {}, 0, false
 				}
@@ -461,6 +464,9 @@ exec_dsv_fast_json_parallel :: proc(
 		return {}, 0, true
 	}
 	defer destroy_dsv_header(&hdr, opts.allocator)
+	if hdr.has_dups && (ro.dups == .Default || ro.dups == .Refuse) {
+		return {}, 0, false
+	}
 	if hdr.has_dups {
 		return {}, 0, false
 	}

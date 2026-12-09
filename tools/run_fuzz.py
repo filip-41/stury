@@ -27,6 +27,9 @@ TARGETS = {
     "parse": (FUZZ_DIR / "fuzz_parse.c", FUZZ_DIR / "corpus" / "parse"),
     "edit": (FUZZ_DIR / "fuzz_edit.c", FUZZ_DIR / "corpus" / "edit"),
     "query_schema": (FUZZ_DIR / "fuzz_query_schema.c", FUZZ_DIR / "corpus" / "query_schema"),
+    "xpath": (FUZZ_DIR / "fuzz_xpath.c", FUZZ_DIR / "corpus" / "xpath"),
+    "sql": (FUZZ_DIR / "fuzz_sql.c", FUZZ_DIR / "corpus" / "sql"),
+    "css": (FUZZ_DIR / "fuzz_css.c", FUZZ_DIR / "corpus" / "css"),
 }
 
 

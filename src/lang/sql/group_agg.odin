@@ -1,8 +1,34 @@
 package sql
 
 import "core:math"
+import "core:strconv"
 import "core:strings"
 import "stury:lib/query"
+
+@(private)
+i128_to_query_value :: proc(h: ^query.Heap, v: i128) -> (query.Value, query.Status) {
+	if v >= i128(min(i64)) && v <= i128(max(i64)) {
+		return query.int_value(i64(v)), .Ok
+	}
+	buf: [64]u8 = ---
+	s: string
+	if v < 0 {
+		buf[0] = '-'
+		mag := u128(-(v + 1)) + 1
+		rest := strconv.write_u128(buf[1:], mag, 10)
+		s = string(buf[:1 + len(rest)])
+	} else {
+		s = strconv.write_u128(buf[:], u128(v), 10)
+	}
+	out, ok, st := query.parse_number(h, s)
+	if st != .Ok {
+		return query.ABSENT, st
+	}
+	if !ok {
+		return query.double_value(f64(v)), .Ok
+	}
+	return out, .Ok
+}
 
 @(private)
 MAX_SAFE_F64_INT :: i64(1) << 53
@@ -261,18 +287,51 @@ update_agg_acc :: proc(run: ^Run, acc: ^Agg_Acc, v, delim_val: query.Value) -> R
 	case .Sum, .Avg:
 		acc.count += 1
 		acc.has_val = true
-		if !acc.sum_is_dbl {
-			if iv, exact := query.as_exact_i64(v); exact {
-				overflow := (iv > 0 && acc.sum_int > max(i64) - iv) || (iv < 0 && acc.sum_int < min(i64) - iv)
-				if !overflow {
-					acc.sum_int += iv
-					return .Done
-				}
-			}
-			acc.sum_dbl = f64(acc.sum_int)
-			acc.sum_is_dbl = true
+		if acc.sum_is_dbl {
+			acc.sum_dbl += query.as_f64(v)
+			return .Done
 		}
-		acc.sum_dbl += query.as_f64(v)
+		if acc.sum_is_big {
+			if query.is_integer(v) {
+				next, nst := query.num_add(h, acc.sum_big, v)
+				if nst != .Ok {
+					return map_heap_end(h)
+				}
+				query.release(h, acc.sum_big)
+				acc.sum_big = next
+				return .Done
+			}
+			acc.sum_dbl = query.as_f64(acc.sum_big) + query.as_f64(v)
+			query.release(h, acc.sum_big)
+			acc.sum_big = {}
+			acc.sum_is_big = false
+			acc.sum_is_dbl = true
+			return .Done
+		}
+		if iv, exact := query.as_exact_i64(v); exact {
+			iv128 := i128(iv)
+			overflow := (iv128 > 0 && acc.sum_int > max(i128) - iv128) || (iv128 < 0 && acc.sum_int < min(i128) - iv128)
+			if !overflow {
+				acc.sum_int += iv128
+				return .Done
+			}
+		}
+		if query.is_integer(v) {
+			base_v, bst := i128_to_query_value(h, acc.sum_int)
+			if bst != .Ok {
+				return map_heap_end(h)
+			}
+			next, nst := query.num_add(h, base_v, v)
+			query.release(h, base_v)
+			if nst != .Ok {
+				return map_heap_end(h)
+			}
+			acc.sum_big = next
+			acc.sum_is_big = true
+			return .Done
+		}
+		acc.sum_dbl = f64(acc.sum_int) + query.as_f64(v)
+		acc.sum_is_dbl = true
 	case .Min, .Max:
 		if !acc.has_val {
 			dv, dst := detach_maybe_borrowed(h, v)
@@ -416,12 +475,19 @@ finalize_agg_acc :: proc(run: ^Run, acc: ^Agg_Acc) -> (val: query.Value, end: Ru
 		if acc.sum_is_dbl {
 			return query.double_value(acc.sum_dbl), .Done
 		}
-		return query.int_value(acc.sum_int), .Done
+		if acc.sum_is_big {
+			return query.retain(acc.sum_big), .Done
+		}
+		sv, sst := i128_to_query_value(h, acc.sum_int)
+		if sst != .Ok {
+			return query.ABSENT, map_heap_end(h)
+		}
+		return sv, .Done
 	case .Avg:
 		if !acc.has_val || acc.count == 0 {
 			return query.NULL, .Done
 		}
-		total := acc.sum_dbl if acc.sum_is_dbl else f64(acc.sum_int)
+		total := acc.sum_dbl if acc.sum_is_dbl else (query.as_f64(acc.sum_big) if acc.sum_is_big else f64(acc.sum_int))
 		return query.double_value(total / f64(acc.count)), .Done
 	case .Min, .Max:
 		if !acc.has_val {

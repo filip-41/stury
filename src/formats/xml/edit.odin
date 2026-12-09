@@ -41,7 +41,12 @@ commit :: proc(
 		validate       = xml_edit_validate,
 		data           = nil,
 	}
-	return markup.commit(ov, &mspec, opts, allocator)
+	res = markup.commit(ov, &mspec, opts, allocator) or_return
+	if rerr := xml_reread_verify(ov, resolved, res.bytes, allocator); rerr != nil {
+		edit.destroy_commit_result(&res)
+		return {}, rerr
+	}
+	return res, nil
 }
 
 commit_document :: proc(
@@ -261,10 +266,14 @@ xml_spell_content :: proc(data: rawptr, ov: ^Overlay, h: edit.Handle, base_node:
 	defer delete(encoded, alloc)
 
 	// `xml.write` emits `<_ .../>` (empty) or `<_ ...>CONTENT</_>`. Strip the synthetic outer `<_>` / `</_>` wrapper.
-	if len(encoded) >= 4 && encoded[0] == '<' && encoded[1] == '_' && !(encoded[len(encoded) - 2] == '/' && encoded[len(encoded) - 1] == '>') {
+	if len(encoded) >= 4 && encoded[0] == '<' && encoded[1] == '_' {
+		if encoded[len(encoded) - 2] == '/' && encoded[len(encoded) - 1] == '>' {
+			return nil
+		}
 		if gt := kernel.index_byte(encoded[2:], '>'); gt >= 0 && len(encoded) >= gt + 7 && string(encoded[len(encoded) - 4:]) == "</_>" {
 			append(out, ..encoded[gt + 3 : len(encoded) - 4]) or_return
+			return nil
 		}
 	}
-	return nil
+	return edit.refuse(.Invalid_Result, "failed to spell XML element content")
 }

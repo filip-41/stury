@@ -1009,7 +1009,7 @@ sql_spine_demand_atomic_taint_and_semantics :: proc(t: ^testing.T) {
 			t,
 			`SELECT TRY_CAST(-9223372036854775809 AS INT) AS a, TRY_CAST('-9223372036854775809' AS INT) AS b, CAST('3.7' AS INT) AS c, -0009223372036854775808 AS min_lz, ROUND(9223372036854775807) AS rmax`,
 			`null`,
-			{`{"a":null,"b":null,"c":3,"min_lz":-9223372036854775808,"rmax":9223372036854775807}`},
+			{`{"a":null,"b":null,"c":4,"min_lz":-9223372036854775808,"rmax":9223372036854775807}`},
 		)
 		run_sql_case(
 			t,
@@ -1284,8 +1284,8 @@ test_review_bug_regressions :: proc(t: ^testing.T) {
 			testing.expect_value(t, col.rows[1], `{"id":3,"tag":"x"}`)
 		}
 
-		// Duplicate explicit SELECT alias falls back to `object_put` (overwrites rather than duplicating keys).
-		run_sql_case(t, `SELECT a AS x, b AS x FROM _`, `[{"a":1,"b":2}]`, {`{"x":2}`})
+		// Duplicate explicit SELECT alias disambiguates with `_2` instead of silently overwriting.
+		run_sql_case(t, `SELECT a AS x, b AS x FROM _`, `[{"a":1,"b":2}]`, {`{"x":1,"x_2":2}`})
 	}
 }
 

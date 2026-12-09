@@ -255,6 +255,7 @@ compile_sql_cmd :: proc(
 	default_src := "SELECT * FROM _",
 	ci_rep: ^CI_Report = nil,
 	stdin_override: Maybe([]u8) = nil,
+	allow_main_tables: []string = nil,
 ) -> (prog: ^stury.Sql_Program, ok: bool, code: int) {
 	sql_src, sql_raw, sql_disp, sql_owned, lok := load_program_source(src_opt, o.from_file, default_src, "<sql>", stderr_w, alloc, stdin_override)
 	if !lok { return nil, false, EXIT_USAGE }
@@ -274,7 +275,13 @@ compile_sql_cmd :: proc(
 	defer delete(vis_vars, alloc)
 
 	cerr: stury.Sql_Compile_Error
-	prog, cerr = stury.sql_compile(sql_src, {max_depth = int(o.budget.depth), aux_names = aux_names, visible_vars = vis_vars}, alloc)
+	prog, cerr = stury.sql_compile(sql_src, {
+		max_depth         = int(o.budget.depth),
+		aux_names         = aux_names,
+		visible_vars      = vis_vars,
+		permissive        = o.permissive,
+		allow_main_tables = allow_main_tables,
+	}, alloc)
 	defer stury.sql_destroy_compile_error(&cerr)
 	if cerr.kind != .None {
 		if ci_rep != nil {

@@ -107,15 +107,19 @@ edit_run_doc :: proc(
 		tape.destroy_document(&doc)
 		return parts, false, false, EXIT_RUNTIME
 	}
-	_ = query.retain(inp)
 	defer query.release(&ev.h, inp)
+	// Evaluate over the immutable base `.Node` view sharing `ov.base` so reorders/copies
+	// never alias live overlay handles during `reconcile_overlay`, while keeping provenance and fact writes.
+	doc_inp, _ := query.overlay_base_root(inp)
+	_ = query.retain(doc_inp)
+	defer query.release(&ev.h, doc_inp)
 
 	outs := make([dynamic]query.Value, alloc)
 	defer {
 		for v in outs { query.release(&ev.h, v) }
 		delete(outs)
 	}
-	if hlt, ec := edit_run_jq_on_value(o, sh, &ev.h, ev.globs, &worker.hooks, inp, display, stderr_w, &outs, alloc, ci_rep); hlt || ec != EXIT_OK {
+	if hlt, ec := edit_run_jq_on_value(o, sh, &ev.h, ev.globs, &worker.hooks, doc_inp, display, stderr_w, &outs, alloc, ci_rep); hlt || ec != EXIT_OK {
 		return parts, false, hlt, ec
 	}
 	if single_doc {
@@ -171,8 +175,10 @@ edit_run_doc :: proc(
 				return parts, false, false, EXIT_RUNTIME
 			}
 			if !single_doc {
-				for len(buf) > 0 && (buf[len(buf) - 1] == '\n' || buf[len(buf) - 1] == '\r') {
-					pop(&buf)
+				if e_sp, ok_e := engine.entry_of_spec(sp); !ok_e || !e_sp.binary {
+					for len(buf) > 0 && (buf[len(buf) - 1] == '\n' || buf[len(buf) - 1] == '\r') {
+						pop(&buf)
+					}
 				}
 			}
 			if _, aerr := append(&parts, buf[:]); aerr != nil {
@@ -439,8 +445,8 @@ edit_one_file :: proc(
 			return EXIT_RUNTIME, false, false, false
 		}
 		edited = joined
-	} else if !e.tabular && fr == .Single && .Multi_Doc_Edit in e.caps {
-		// Support multi-doc YAML (`---`) and multi-item CBOR/Msgpack in `edit`.
+	} else if !e.tabular && ((fr == .Single && (.Multi_Doc_Edit in e.caps || .Concat_Promote in e.caps || e.id == .Jsonc || e.id == .Json5)) || fr == .Concatenated) {
+		// Support multi-doc YAML (`---`), concatenated JSON/JSONC/JSON5, and multi-item CBOR/Msgpack in `edit`.
 		recs := make([dynamic]Edit_Span, alloc)
 		defer delete(recs)
 		it, ok := rec_loop_open(src, sp, .Concatenated, ro, false, disp, io.Writer{} if ci_rep != nil else stderr_w, alloc)
@@ -518,7 +524,7 @@ edit_one_file :: proc(
 			}
 		}
 	}
-	out_code := commit_file_output(o, p, disp, src, edited, "would change", osink, stderr_w, alloc, changed, ci_rep, "edit.changed", "File would change under edit", e.binary, in_comp = v.compressed)
+	out_code := commit_file_output(o, p, disp, src, edited, "would change", osink, stderr_w, alloc, changed, ci_rep, "edit.changed", "File would change under edit", e.binary, in_comp = v.compressed, in_enc = v.orig_encoding, in_had_bom = v.orig_had_bom)
 	return out_code, false, false, out_code == EXIT_USAGE && osink.failed
 }
 

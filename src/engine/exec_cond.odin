@@ -1,6 +1,7 @@
 package engine
 
 import "base:intrinsics"
+import "base:runtime"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
@@ -176,7 +177,7 @@ eval_predicate_doc :: proc(
 		m, e := opts.pred_eval(opts.pred_ctx, doc, meta)
 		return m, false, e
 	}
-	if m, w, e, handled := eval_simple_compare_fast(doc, cw.cmp, opts.read.dups); handled {
+	if m, w, e, handled := eval_simple_compare_fast(doc, cw.cmp, opts.read.dups, opts.allocator); handled {
 		return m, w, e
 	}
 	if !pred_heap_ready^ {
@@ -225,10 +226,39 @@ compare_null_prologue :: #force_inline proc "contextless" (
 
 // Allocation-free fast path for `Simple_Compare` over non-binary scalar nodes on `tape.Document`.
 @(private = "file")
+find_object_member_ci :: proc(doc: ^tape.Document, obj: tape.Node_Index, name: string, dups: tape.Duplicates, alloc: runtime.Allocator) -> (val: tape.Node_Index, found: bool) {
+	r := tape.Reader{doc = doc}
+	it, _, cerr := tape.children(r, obj, alloc)
+	if cerr != nil {
+		return 0, false
+	}
+	defer tape.destroy_children(&it)
+	pol := tape.read_dups(doc.format, dups)
+	stack: [256]u8 = ---
+	for {
+		k_idx, v_idx, p := tape.next_child(r, &it, .All)
+		if p != .Found {
+			break
+		}
+		if k_idx == tape.NO_NODE {
+			continue
+		}
+		if ks, ok := tape.node_text(doc, k_idx, stack[:]); ok && ascii_eq_fold(ks, name) {
+			val, found = v_idx, true
+			if pol == .First {
+				return
+			}
+		}
+	}
+	return
+}
+
+@(private = "file")
 eval_simple_compare_fast :: proc(
 	doc: ^tape.Document,
 	cmp: query.Simple_Compare,
 	dups: tape.Duplicates = .Default,
+	alloc := context.allocator,
 ) -> (matched: bool, wrong_kind: bool, err: Exec_Error, handled: bool) {
 	if len(doc.nodes) == 0 || doc.format == nil || .Binary in doc.format.caps {
 		return false, false, .None, false
@@ -265,6 +295,22 @@ eval_simple_compare_fast :: proc(
 		case .Found:
 			cur = next
 		case .Missing:
+			if cmp.ci && doc.partial == nil {
+				if step_name, is_n := step.(tape.Name); is_n {
+					if ci_next, ci_ok := find_object_member_ci(doc, cur, string(step_name), dups, alloc); ci_ok {
+						cur = ci_next
+						continue
+					}
+					if cmp.strict_columns {
+						return false, true, .None, true
+					}
+					is_null = true
+					continue
+				}
+			}
+			if cmp.strict_columns || cmp.ci {
+				return false, true, .None, true
+			}
 			is_null = true
 		case .Wrong_Kind:
 			return false, true, .None, true
@@ -382,6 +428,10 @@ eval_simple_compare :: proc(
 			return false, true, .None
 		}
 		if cur.kind == .Absent {
+			if cmp.strict_columns || cmp.ci {
+				query.release(h, cur)
+				return false, true, .None
+			}
 			query.release(h, cur)
 			cur = query.NULL
 			break

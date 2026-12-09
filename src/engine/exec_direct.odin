@@ -166,6 +166,12 @@ exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 			if !ok {
 				if wrong {
 					if sub, fb_ok := exec_direct_wrong_kind(dec, src, dsv_header_end, &dsv_reb, r_info, raw, &docs[i], res.records - 1, opts); fb_ok {
+						if sub.err == .Tainted && .Columnar_Buffered_Write in dec.entry.caps && res.emitted == 0 && (opts.rerun_whole_on_taint || dec.rerun_safe) {
+							notify_worker_fallback(opts, opts.file_index, 0)
+							wres := exec_records(plan, dec, src, opts, dec.parallel, start_pos, force_whole = true)
+							wres.reran_whole = true
+							return wres
+						}
 						merge_result(&res, sub)
 						if sub.err != .None {
 							return res
@@ -310,9 +316,13 @@ Direct_Emit_State :: struct {
 }
 
 @(private = "file")
-has_wrong_projected_field :: proc "contextless" (r: tape.Reader, n_fields: int) -> bool {
-	for i in 0 ..< n_fields {
-		if _, p, has := tape.answer(r, i, 0); has && (p == .Wrong_Kind || p == .Not_Loaded) {
+has_wrong_projected_field :: proc "contextless" (r: tape.Reader, pr: ^query.Projection_Template) -> bool {
+	for i in 0 ..< len(pr.fields) {
+		_, p, has := tape.answer(r, i, 0)
+		if has && (p == .Wrong_Kind || p == .Not_Loaded) {
+			return true
+		}
+		if (!has || p != .Found) && (pr.strict_columns || pr.fields[i].ci) {
 			return true
 		}
 	}
@@ -358,6 +368,9 @@ format_projected_row :: proc(
 			return true, nil
 		}
 		if !has || p != .Found {
+			if pr.strict_columns || pr.fields[0].ci {
+				return true, nil
+			}
 			if pr.omit_absent {
 				row_count^ = 0
 				return false, nil
@@ -386,9 +399,12 @@ format_projected_row :: proc(
 			if has && (p == .Wrong_Kind || p == .Not_Loaded) {
 				return true, nil
 			}
+			if (!has || p != .Found) && (pr.strict_columns || pr.fields[i].ci) {
+				return true, nil
+			}
 			nodes_buf[i] = node if (has && p == .Found) else tape.NO_NODE
 		}
-	} else if has_wrong_projected_field(r, n_fields) {
+	} else if has_wrong_projected_field(r, pr) {
 		return true, nil
 	}
 	if mode == .Csv || mode == .Tsv {
@@ -521,7 +537,7 @@ emit_projected_doc :: proc(
 	if pr.shape == .Stream {
 		r := tape.Reader{doc = doc}
 		n_fields := len(pr.fields)
-		if has_wrong_projected_field(r, n_fields) {
+		if has_wrong_projected_field(r, pr) {
 			return false, true, nil
 		}
 		is_raw := mode == .Raw

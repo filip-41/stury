@@ -16,12 +16,14 @@ Input_Backing :: enum u8 {
 }
 
 Input_View :: struct {
-	data:       []u8,
-	backing:    Input_Backing,
-	compressed: engine.Compression_Kind,
-	data_err:   bool,
-	map_handle: rawptr,
-	alloc:      runtime.Allocator,
+	data:          []u8,
+	backing:       Input_Backing,
+	compressed:    engine.Compression_Kind,
+	orig_encoding: engine.Encoding,
+	orig_had_bom:  bool,
+	data_err:      bool,
+	map_handle:    rawptr,
+	alloc:         runtime.Allocator,
 }
 
 input_view_release :: proc(v: ^Input_View) {
@@ -55,7 +57,7 @@ rec_loop_open :: proc(src: []u8, sp: engine.Spec, fr: engine.Framing, ro: tape.O
 	tf, _ := engine.to_tape_framing(fr)
 	open_ro := ro
 	if e, ok := engine.entry_of_spec(sp); ok && e.format != nil && !tape.path_dups(e.format, open_ro) {
-		open_ro.dups = .Default
+		open_ro.dups = .Last
 	}
 	recs, rerr := engine.records_open(src, sp, tf, open_ro, nil, alloc)
 	if rerr != nil {
@@ -404,6 +406,30 @@ transcode_input_view :: proc(
 		replace_invalid  = lossy,
 		max_output_bytes = max_output,
 	}
+	had_bom := false
+	switch enc {
+	case .Auto:
+		_, blen := engine.detect_bom(v.data)
+		had_bom = blen > 0
+	case .Utf_8:
+		had_bom = has_utf8_bom(v.data)
+	case .Utf_16:
+		had_bom = len(v.data) >= 2 && ((v.data[0] == 0xFE && v.data[1] == 0xFF) || (v.data[0] == 0xFF && v.data[1] == 0xFE))
+	case .Utf_16_Le:
+		had_bom = len(v.data) >= 2 && v.data[0] == 0xFF && v.data[1] == 0xFE
+	case .Utf_16_Be:
+		had_bom = len(v.data) >= 2 && v.data[0] == 0xFE && v.data[1] == 0xFF
+	case .Utf_32:
+		benc, blen := engine.detect_bom(v.data)
+		had_bom = blen == 4 && (benc == .Utf_32_Le || benc == .Utf_32_Be)
+	case .Utf_32_Le:
+		benc, blen := engine.detect_bom(v.data)
+		had_bom = blen == 4 && benc == .Utf_32_Le
+	case .Utf_32_Be:
+		benc, blen := engine.detect_bom(v.data)
+		had_bom = blen == 4 && benc == .Utf_32_Be
+	case .Latin1, .Windows_1252:
+	}
 	out, detected, owned, terr := engine.maybe_transcode_to_utf8(v.data, eff_spec, enc, topts, alloc)
 	if terr.kind != .None {
 		report_transcode_error(disp, enc, detected, terr, stderr_w)
@@ -414,7 +440,7 @@ transcode_input_view :: proc(
 	if owned {
 		comp_keep := v.compressed
 		input_view_release(v)
-		v^ = {data = out, backing = .Heap, compressed = comp_keep, alloc = alloc}
+		v^ = {data = out, backing = .Heap, compressed = comp_keep, orig_encoding = detected, orig_had_bom = had_bom, alloc = alloc}
 	} else if raw_data(out) != raw_data(v.data) || len(out) != len(v.data) {
 		// Zero-copy subslice (e.g., stripped BOM): clone so `v` retains valid release ownership.
 		cp, aerr := make([]u8, len(out), alloc)
@@ -429,7 +455,10 @@ transcode_input_view :: proc(
 		copy(cp, out)
 		comp_keep := v.compressed
 		input_view_release(v)
-		v^ = {data = cp, backing = .Heap, compressed = comp_keep, alloc = alloc}
+		v^ = {data = cp, backing = .Heap, compressed = comp_keep, orig_encoding = detected, orig_had_bom = had_bom, alloc = alloc}
+	} else {
+		v.orig_encoding = detected
+		v.orig_had_bom = had_bom
 	}
 	return true
 }
@@ -469,7 +498,16 @@ finish_input_view :: proc(
 	disp := "<stdin>" if path == "-" else path
 	// 1. Decompress
 	if check_comp && (len(v.data) > 0 || decomp_mode != .Auto) {
-		comp := decompress_mode_to_kind(decomp_mode) if decomp_mode != .Auto else engine.detect_compression(v.data)
+		_, path_comp := engine.strip_compression_suffix(path)
+		comp: engine.Compression_Kind
+		if decomp_mode != .Auto {
+			comp = decompress_mode_to_kind(decomp_mode)
+		} else if path_comp != .None {
+			comp = engine.detect_compression(v.data, allow_weak = true)
+			if comp == .None { comp = path_comp }
+		} else {
+			comp = engine.detect_compression(v.data, allow_weak = false)
+		}
 		if comp != .None {
 			decomp, dok := decompress_input_slice(comp, v.data, disp, effective_decompress_limit(max_memory, opts), stderr_w, alloc, zdict)
 			input_view_release(v)
@@ -494,8 +532,10 @@ finish_input_view :: proc(
 		}
 		if did_change {
 			comp_keep := v.compressed
+			enc_keep := v.orig_encoding
+			bom_keep := v.orig_had_bom
 			input_view_release(v)
-			v^ = {data = expanded, backing = .Heap, compressed = comp_keep, alloc = alloc}
+			v^ = {data = expanded, backing = .Heap, compressed = comp_keep, orig_encoding = enc_keep, orig_had_bom = bom_keep, alloc = alloc}
 		}
 	}
 	return true
@@ -518,9 +558,11 @@ read_input_view :: proc(
 	spec_hint: engine.Spec = nil,
 ) -> (view: Input_View, ok: bool) {
 	_, path_comp := engine.strip_compression_suffix(path)
+	_, _, has_known_ext := engine.format_of_path(path)
 	decomp_mode := opts.decompress if opts != nil else Decompress_Mode.Auto
 	zdict := opts.zstd_dict if opts != nil else nil
-	check_comp := allow_compressed && decomp_mode != .None && (decomp_mode != .Auto || !(is_binary && path_comp == .None))
+	skip_auto_sniff := path_comp == .None && (is_binary || (path != "" && path != "-" && has_known_ext))
+	check_comp := allow_compressed && decomp_mode != .None && (decomp_mode != .Auto || !skip_auto_sniff)
 
 	if path == "-" {
 		if sb, has := stdin_override.?; has {

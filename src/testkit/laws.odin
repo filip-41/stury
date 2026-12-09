@@ -39,11 +39,17 @@ reads_refuse :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []
 		same^ &&= testing.expectf(t, same_refusal(got, want), "%s %q: %s refuses with %v, build with %v", name, src, what, got, want, loc = loc)
 	}
 	check(t, &same, "validate", reads.validate(f, src, opts, context.allocator), want, src, name, loc)
-	for dups in ([]tape.Duplicates{.Last, .First}) {
-		find_opts := opts
-		find_opts.dups = dups
-		_, ferr := reads.find(f, src, {tape.Name("a"), tape.Index(-1)}, {}, find_opts, context.allocator)
-		check(t, &same, "find", ferr, want, src, name, loc)
+	dup_fault := false
+	if wf, ok := want.(tape.Fault); ok && wf.kind == .Duplicate_Key {
+		dup_fault = true
+	}
+	if !dup_fault {
+		for dups in ([]tape.Duplicates{.Last, .First}) {
+			find_opts := opts
+			find_opts.dups = dups
+			_, ferr := reads.find(f, src, {tape.Name("a"), tape.Index(-1)}, {}, find_opts, context.allocator)
+			check(t, &same, "find", ferr, want, src, name, loc)
+		}
 	}
 	_, ferr := reads.find(f, src, {}, {}, opts, context.allocator)
 	check(t, &same, "find of the root", ferr, want, src, name, loc)

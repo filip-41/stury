@@ -423,7 +423,7 @@ format_tape_err_for_serve :: proc(src: []u8, err: tape.Error, sp: engine.Spec, a
 // ---- Request dispatch
 
 @(private)
-serve_handle_request :: proc(srv: ^Serve_State, line: []u8, w: ^Serve_Writer) {
+serve_handle_request :: proc(srv: ^Serve_State, line: []u8, w: ^Serve_Writer, req_cancel: ^u32 = nil, req_timed_out: ^u32 = nil) {
 	alloc := srv.lalloc
 	sync.atomic_add(&srv.total_requests, 1)
 
@@ -533,7 +533,7 @@ serve_handle_request :: proc(srv: ^Serve_State, line: []u8, w: ^Serve_Writer) {
 	case "compile":
 		handle_compile(srv, &doc, w, id_raw, alloc)
 	case "query":
-		handle_query(srv, &doc, w, id_raw, alloc)
+		handle_query(srv, &doc, w, id_raw, alloc, req_cancel, req_timed_out)
 	case "check":
 		handle_check(srv, &doc, w, id_raw, alloc)
 	case "convert":

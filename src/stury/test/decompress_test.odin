@@ -259,7 +259,7 @@ stury_decompress_negative_and_unmarshal_safety :: proc(t: ^testing.T) {
 
 	// 4. Truncated bzip2/xz streams now fail as `.Invalid` / `tape.Fault`, while unsupported compression magic (lzip)
 	// returns `.Unsupported` / `tape.Bad_Option`.
-	bz2 := [?]u8{'B', 'Z', 'h', '9', 0x31, 0x41, 0x59, 0x26}
+	bz2 := [?]u8{'B', 'Z', 'h', '9', 0x31, 0x41, 0x59, 0x26, 0x53, 0x59}
 	xz := [?]u8{0xfd, '7', 'z', 'X', 'Z', 0x00, 0x00, 0x01}
 	for trunc in ([2][]u8{bz2[:], xz[:]}) {
 		_, _, owned_tr, derr_tr := engine.maybe_decompress(trunc, json.Spec.Json)

@@ -1,8 +1,33 @@
 package sql
 
 import "base:runtime"
+import "core:fmt"
 import "stury:lib/core/tape"
 import "stury:lib/query"
+
+@(private)
+ec_fail_unknown_col :: #force_no_inline proc(ec: ^Eval_Ctx, col: string) -> (query.Value, bool) {
+	if ec.end == .Done {
+		ec.end = .Failed
+		alloc := query.heap_allocator(ec.h)
+		msg := fmt.aprintf("unknown column: %s", col, allocator = alloc)
+		if len(msg) > 0 {
+			ec_set_err_owned(ec, msg)
+		} else {
+			ec.err_msg = "unknown column"
+		}
+	}
+	return query.ABSENT, false
+}
+
+@(private = "file")
+ec_set_err_owned :: proc(ec: ^Eval_Ctx, msg: string) {
+	if ec.err_msg_owned && len(ec.err_msg) > 0 && ec.h != nil {
+		delete(ec.err_msg, query.heap_allocator(ec.h))
+	}
+	ec.err_msg = msg
+	ec.err_msg_owned = true
+}
 
 // Row path navigation (with O(1) `Tabular_Ext` column-offset cache) and embedded `~<lang>(...)` execution.
 
@@ -241,7 +266,7 @@ eval_embed_expr :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 }
 
 @(private = "file")
-tab_resolve_col :: proc(doc: ^tape.Document, tbl: tape.Table, name: string) -> i32 {
+tab_resolve_col :: proc(doc: ^tape.Document, tbl: tape.Table, name: string, ci: bool) -> i32 {
 	if doc.ext == nil {
 		return -1
 	}
@@ -251,16 +276,20 @@ tab_resolve_col :: proc(doc: ^tape.Document, tbl: tape.Table, name: string) -> i
 	}
 	keys := ext.keys[tbl.keys_lo:][:tbl.keys_n]
 	stack: [256]u8 = ---
-	for ktok, ci in keys {
+	ci_match := i32(-1)
+	for ktok, ci_idx in keys {
 		if ks, ok := tape.node_text(doc, ktok, stack[:]); ok {
 			if ks == name {
-				return i32(ci)
+				return i32(ci_idx)
+			}
+			if ci && ci_match < 0 && ascii_eq_fold(ks, name) {
+				ci_match = i32(ci_idx)
 			}
 		} else {
 			return -2
 		}
 	}
-	return -1
+	return ci_match
 }
 
 // Looks up `name` in the cached unique-key `Tabular_Ext` table for `row_at`.
@@ -271,6 +300,7 @@ tab_lookup_cell :: #force_inline proc(
 	d: ^query.Doc_Block,
 	row_at: tape.Node_Index,
 	name: string,
+	ci: bool,
 ) -> (cell_at: tape.Node_Index, hit: bool, found: bool) {
 	if ec.tab_doc == nil || d != ec.tab_doc || row_at < ec.tab_tbl.first_row || row_at >= ec.tab_end {
 		return 0, false, false
@@ -284,15 +314,15 @@ tab_lookup_cell :: #force_inline proc(
 	nlen := len(name)
 	#no_bounds_check for i in 0 ..< ec.tab_cache_n {
 		entry := ec.tab_cache[i]
-		if entry.name_ptr == nptr && entry.name_len == nlen {
+		if entry.name_ptr == nptr && entry.name_len == nlen && entry.ci == ci {
 			col = entry.col_idx
 			break
 		}
 	}
 	if col == -2 && ec.tab_cache_n < len(ec.tab_cache) {
-		col = tab_resolve_col(&d.doc, ec.tab_tbl, name)
+		col = tab_resolve_col(&d.doc, ec.tab_tbl, name, ci)
 		if col != -2 {
-			ec.tab_cache[ec.tab_cache_n] = {name_ptr = nptr, name_len = nlen, col_idx = col}
+			ec.tab_cache[ec.tab_cache_n] = {name_ptr = nptr, name_len = nlen, ci = ci, col_idx = col}
 			ec.tab_cache_n += 1
 		}
 	}
@@ -307,6 +337,72 @@ tab_lookup_cell :: #force_inline proc(
 		return 0, true, false
 	}
 	return row_at + 1 + tape.Node_Index(col), true, true
+}
+
+@(private = "file")
+member_lookup :: proc(ec: ^Eval_Ctx, obj: query.Value, name: string, ci: bool) -> (val: query.Value, found: bool, ok: bool) {
+	h := ec.h
+	next, st := query.member(h, obj, name)
+	if h.tainted {
+		query.release(h, next)
+		ec.end = .Tainted
+		return query.ABSENT, false, false
+	}
+	if st != .Ok {
+		query.release(h, next)
+		_, _ = ec_fail_heap(ec)
+		return query.ABSENT, false, false
+	}
+	if next.kind != .Absent {
+		return next, true, true
+	}
+	if !ci {
+		return query.NULL, false, true
+	}
+	// If `obj` is backed by a partial document, exact-case demand pruning may have skipped a differently-cased key.
+	// Taint so the engine rebuilds the full document and retries.
+	if query.value_has_partial(obj) {
+		h.tainted = true
+		ec.end = .Tainted
+		return query.ABSENT, false, false
+	}
+	cur, cst := query.cursor_open(h, obj)
+	if h.tainted {
+		query.cursor_close(&cur)
+		ec.end = .Tainted
+		return query.ABSENT, false, false
+	}
+	if cst != .Ok {
+		query.cursor_close(&cur)
+		_, _ = ec_fail_heap(ec)
+		return query.ABSENT, false, false
+	}
+	defer query.cursor_close(&cur)
+	for {
+		k, v, more, nst := query.cursor_next(h, &cur)
+		if h.tainted {
+			query.release(h, k)
+			query.release(h, v)
+			ec.end = .Tainted
+			return query.ABSENT, false, false
+		}
+		if nst != .Ok {
+			query.release(h, k)
+			query.release(h, v)
+			_, _ = ec_fail_heap(ec)
+			return query.ABSENT, false, false
+		}
+		if !more {
+			break
+		}
+		matched := ascii_eq_fold(query.text_of(k), name)
+		query.release(h, k)
+		if matched {
+			return v, true, true
+		}
+		query.release(h, v)
+	}
+	return query.NULL, false, true
 }
 
 @(private = "file")
@@ -342,64 +438,61 @@ node_as_value :: #force_inline proc(
 }
 
 // Walks `steps` over `row` (shared by expression evaluation and `FROM table.path` navigation).
+// `missing_col` is non-empty when a `.Name` lookup missed on a non-null row/object (never on unmatched LEFT JOIN NULL rows).
 @(private)
-eval_path_on_row :: proc(ec: ^Eval_Ctx, row: query.Value, steps: []tape.Step) -> (val: query.Value, found: bool, ok: bool) {
+eval_path_on_row :: proc(ec: ^Eval_Ctx, row: query.Value, steps: []tape.Step, step_ci: []bool = nil) -> (val: query.Value, found: bool, missing_col: string, ok: bool) {
 	h := ec.h
 	// Fast single-step member access without unnecessary retain/release of `row`.
 	if len(steps) == 1 {
 		if s, is_name := steps[0].(tape.Name); is_name {
 			name := string(s)
+			ci := len(step_ci) > 0 && step_ci[0]
 			// O(1) cached column-offset lookup for unique-key `Tabular_Ext` rows (CSV/TSV/Arrow/Parquet),
 			// and direct `tape.member` for plain complete `.Node` objects (JSON/NDJSON/YAML/CBOR).
 			if row.kind == .Node {
 				d := (^query.Doc_Block)(row.p)
 				row_at := tape.Node_Index(row.n)
-				if cell_at, hit, tab_found := tab_lookup_cell(ec, d, row_at, name); hit {
+				if cell_at, hit, tab_found := tab_lookup_cell(ec, d, row_at, name, ci); hit {
 					if !tab_found {
-						return query.NULL, false, true
+						return query.NULL, false, name, true
 					}
 					v, vok := node_as_value(ec, d, cell_at, borrow = false)
-					return v, vok, vok
+					return v, vok, "", vok
 				}
 				if d.doc.ext == nil && d.doc.partial == nil && d.doc.nodes[row_at].kind == .Object {
 					child_at, pres := tape.member(tape.Reader{doc = &d.doc, index = &d.index}, row_at, name)
-					if pres != .Found {
-						return query.NULL, false, true
+					if pres == .Found {
+						v, vok := node_as_value(ec, d, child_at, borrow = false)
+						return v, vok, "", vok
 					}
-					v, vok := node_as_value(ec, d, child_at, borrow = false)
-					return v, vok, vok
+					if !ci {
+						return query.NULL, false, name, true
+					}
 				}
 			}
 
 			vt := query.type_of(row)
 			if h.tainted {
 				ec.end = .Tainted
-				return query.ABSENT, false, false
+				return query.ABSENT, false, "", false
 			}
 			if vt == .Absent || vt == .Null {
-				return query.NULL, false, true
+				return query.NULL, false, "", true
 			}
 			if vt != .Object {
 				if ascii_eq_fold(name, "value") {
-					return query.retain(row), true, true
+					return query.retain(row), true, "", true
 				}
-				return query.NULL, false, true
+				return query.NULL, false, name, true
 			}
-			next, st := query.member(h, row, name)
-			if h.tainted {
-				query.release(h, next)
-				ec.end = .Tainted
-				return query.ABSENT, false, false
+			mv, mfound, mok := member_lookup(ec, row, name, ci)
+			if !mok {
+				return query.ABSENT, false, "", false
 			}
-			if st != .Ok {
-				query.release(h, next)
-				_, _ = ec_fail_heap(ec)
-				return query.ABSENT, false, false
+			if !mfound {
+				return query.NULL, false, name, true
 			}
-			if next.kind == .Absent {
-				return query.NULL, false, true
-			}
-			return next, true, true
+			return mv, true, "", true
 		}
 	}
 
@@ -409,30 +502,40 @@ eval_path_on_row :: proc(ec: ^Eval_Ctx, row: query.Value, steps: []tape.Step) ->
 		if h.tainted {
 			query.release(h, cur)
 			ec.end = .Tainted
-			return query.ABSENT, false, false
+			return query.ABSENT, false, "", false
 		}
 		if vt == .Absent || vt == .Null {
 			query.release(h, cur)
-			return query.NULL, false, true
+			return query.NULL, false, "", true
 		}
 		next: query.Value
-		st: query.Status
 		#partial switch s in step {
 		case tape.Name:
+			sname := string(s)
 			if vt != .Object {
 				// Non-object rows (matching `SELECT *` -> `{"value": row}`) expose
 				// themselves via the implicit `value` column on the first step.
-				if si == 0 && ascii_eq_fold(string(s), "value") {
+				if si == 0 && ascii_eq_fold(sname, "value") {
 					continue
 				}
 				query.release(h, cur)
-				return query.NULL, false, true
+				return query.NULL, false, sname if si == 0 else "", true
 			}
-			next, st = query.member(h, cur, string(s))
+			ci := si < len(step_ci) && step_ci[si]
+			mv, mfound, mok := member_lookup(ec, cur, sname, ci)
+			query.release(h, cur)
+			if !mok {
+				return query.ABSENT, false, "", false
+			}
+			if !mfound {
+				return query.NULL, false, sname if si == 0 else "", true
+			}
+			cur = mv
+			continue
 		case tape.Index:
 			if vt != .Array {
 				query.release(h, cur)
-				return query.NULL, false, true
+				return query.NULL, false, "", true
 			}
 			idx := int(s)
 			if idx < 0 {
@@ -440,36 +543,37 @@ eval_path_on_row :: proc(ec: ^Eval_Ctx, row: query.Value, steps: []tape.Step) ->
 				if h.tainted {
 					query.release(h, cur)
 					ec.end = .Tainted
-					return query.ABSENT, false, false
+					return query.ABSENT, false, "", false
 				}
 				idx = arr_len + idx
 				if idx < 0 || idx >= arr_len {
 					query.release(h, cur)
-					return query.NULL, false, true
+					return query.NULL, false, "", true
 				}
 			}
+			st: query.Status
 			next, st = query.element(h, cur, idx)
+			query.release(h, cur)
+			if h.tainted {
+				query.release(h, next)
+				ec.end = .Tainted
+				return query.ABSENT, false, "", false
+			}
+			if st != .Ok {
+				query.release(h, next)
+				_, _ = ec_fail_heap(ec)
+				return query.ABSENT, false, "", false
+			}
+			if next.kind == .Absent {
+				return query.NULL, false, "", true
+			}
+			cur = next
 		case:
 			query.release(h, cur)
-			return query.NULL, false, true
+			return query.NULL, false, "", true
 		}
-		query.release(h, cur)
-		if h.tainted {
-			query.release(h, next)
-			ec.end = .Tainted
-			return query.ABSENT, false, false
-		}
-		if st != .Ok {
-			query.release(h, next)
-			_, _ = ec_fail_heap(ec)
-			return query.ABSENT, false, false
-		}
-		if next.kind == .Absent {
-			return query.NULL, false, true
-		}
-		cur = next
 	}
-	return cur, true, true
+	return cur, true, "", true
 }
 
 @(private)
@@ -512,43 +616,61 @@ eval_path :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 			v := src_rows[e.table_idx]
 			return query.NULL if v.kind == .Absent else query.retain(v), true
 		}
-		val, _, ok := eval_path_on_row(ec, src_rows[e.table_idx], e.steps)
-		return val, ok
+		val, found, missing_col, ok := eval_path_on_row(ec, src_rows[e.table_idx], e.steps, e.step_ci)
+		if !ok {
+			return query.ABSENT, false
+		}
+		if !found && !ec.permissive && missing_col != "" {
+			query.release(ec.h, val)
+			return ec_fail_unknown_col(ec, missing_col)
+		}
+		return val, true
 	}
 	// Unqualified outer-only lookup (e.g. `FROM UNNEST(items)` inside nested LATERAL).
 	if e.is_outer {
+		miss := ""
 		for i := len(ec.outer_rows) - 1; i >= 0; i -= 1 {
-			val, found, ok := eval_path_on_row(ec, ec.outer_rows[i], e.steps)
+			val, found, missing_col, ok := eval_path_on_row(ec, ec.outer_rows[i], e.steps, e.step_ci)
 			if !ok {
 				return query.ABSENT, false
 			}
 			if found {
 				return val, true
 			}
+			if miss == "" && missing_col != "" { miss = missing_col }
 			query.release(ec.h, val)
+		}
+		if !ec.permissive && miss != "" {
+			return ec_fail_unknown_col(ec, miss)
 		}
 		return query.NULL, true
 	}
 	// Unqualified lookup: search local tables left-to-right, then fall back to outer LATERAL scopes innermost-first.
+	miss := ""
 	for row in ec.rows {
-		val, found, ok := eval_path_on_row(ec, row, e.steps)
+		val, found, missing_col, ok := eval_path_on_row(ec, row, e.steps, e.step_ci)
 		if !ok {
 			return query.ABSENT, false
 		}
 		if found {
 			return val, true
 		}
+		if miss == "" && missing_col != "" { miss = missing_col }
 		query.release(ec.h, val)
 	}
 	for i := len(ec.outer_rows) - 1; i >= 0; i -= 1 {
-		val, found, ok := eval_path_on_row(ec, ec.outer_rows[i], e.steps)
+		val, found, missing_col, ok := eval_path_on_row(ec, ec.outer_rows[i], e.steps, e.step_ci)
 		if !ok {
 			return query.ABSENT, false
 		}
 		if found {
 			return val, true
 		}
+		if miss == "" && missing_col != "" { miss = missing_col }
 		query.release(ec.h, val)
+	}
+	if !ec.permissive && miss != "" {
+		return ec_fail_unknown_col(ec, miss)
 	}
 	return query.NULL, true
 }
@@ -569,18 +691,27 @@ eval_operand_borrowed :: #force_inline proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.V
 					d := (^query.Doc_Block)(row.p)
 					row_at := tape.Node_Index(row.n)
 					name := string(s)
-					if cell_at, hit, tab_found := tab_lookup_cell(ec, d, row_at, name); hit {
+					ci := len(e.step_ci) > 0 && e.step_ci[0]
+					if cell_at, hit, tab_found := tab_lookup_cell(ec, d, row_at, name, ci); hit {
 						if !tab_found {
+							if !ec.permissive {
+								return ec_fail_unknown_col(ec, name)
+							}
 							return query.NULL, true
 						}
 						return node_as_value(ec, d, cell_at, borrow = true)
 					}
 					if d.doc.ext == nil && d.doc.partial == nil && d.doc.nodes[row_at].kind == .Object {
 						child_at, pres := tape.member(tape.Reader{doc = &d.doc, index = &d.index}, row_at, name)
-						if pres != .Found {
+						if pres == .Found {
+							return node_as_value(ec, d, child_at, borrow = true)
+						}
+						if !ci {
+							if !ec.permissive {
+								return ec_fail_unknown_col(ec, name)
+							}
 							return query.NULL, true
 						}
-						return node_as_value(ec, d, child_at, borrow = true)
 					}
 				}
 			}

@@ -1,6 +1,49 @@
 package sql
 
+import "core:fmt"
 import "stury:lib/query"
+
+// Inserts `k -> v` into `dst`, disambiguating duplicate keys with `_2`, `_3`, ... so `SELECT *`
+// across joined tables or repeated columns never silently overwrites an earlier column.
+// Consumes `k` and `v` on both success and failure.
+@(private = "file")
+object_put_unique :: proc(h: ^query.Heap, dst: ^query.Value, k, v: query.Value) -> query.Status {
+	base := query.text_of(k)
+	ex, est := query.member(h, dst^, base)
+	if est != .Ok {
+		query.release(h, ex)
+		query.release(h, k)
+		query.release(h, v)
+		return est
+	}
+	if ex.kind == .Absent {
+		query.release(h, ex)
+		return query.object_put(h, dst, k, v)
+	}
+	query.release(h, ex)
+	buf: [128]u8 = ---
+	for suffix := 2; ; suffix += 1 {
+		cand := fmt.bprintf(buf[:], "%s_%d", base, suffix)
+		ex2, est2 := query.member(h, dst^, cand)
+		if est2 != .Ok {
+			query.release(h, ex2)
+			query.release(h, k)
+			query.release(h, v)
+			return est2
+		}
+		free_name := ex2.kind == .Absent
+		query.release(h, ex2)
+		if free_name {
+			nk, nst := query.text_value(h, cand)
+			query.release(h, k)
+			if nst != .Ok {
+				query.release(h, v)
+				return nst
+			}
+			return query.object_put(h, dst, nk, v)
+		}
+	}
+}
 
 // Output row projection (`build_select_row`, `SELECT *` / `table.*` expansion)
 // and `Row_Capture` column-alias projection for CTEs, subqueries, and table embeds.
@@ -210,7 +253,14 @@ build_select_row :: proc(
 				vok: bool
 				e := item.expr
 				if !run.ec.has_steps && e != nil && e.kind == .Path && e.table_idx >= 0 && !e.is_outer && !e.whole_row && e.alias_ref < 0 && len(e.steps) == 1 && e.table_idx < len(tuple) {
-					v, _, vok = eval_path_on_row(&run.ec, tuple[e.table_idx], e.steps)
+					found_col: bool
+					miss_col: string
+					v, found_col, miss_col, vok = eval_path_on_row(&run.ec, tuple[e.table_idx], e.steps, e.step_ci)
+					if vok && !found_col && !run.ec.permissive && miss_col != "" {
+						query.release(h, v)
+						_, _ = ec_fail_unknown_col(&run.ec, miss_col)
+						vok = false
+					}
 				} else {
 					v, vok = eval_expr(&run.ec, e)
 				}
@@ -229,7 +279,7 @@ build_select_row :: proc(
 			if s.select_aliases_unique {
 				pst = query.object_put_fresh(h, &obj, query.text_borrowed(item.alias), v)
 			} else {
-				pst = query.object_put(h, &obj, query.text_borrowed(item.alias), v)
+				pst = object_put_unique(h, &obj, query.text_borrowed(item.alias), v)
 			}
 			if pst != .Ok {
 				_, _ = ec_fail_heap(&run.ec)
@@ -286,7 +336,7 @@ copy_table_star_members :: proc(
 		if !more {
 			break
 		}
-		if len(skip_existing) > 0 && in_name_list(skip_existing, query.text_of(k)) {
+		if len(skip_existing) > 0 && in_name_list_fold(skip_existing, query.text_of(k)) {
 			existing, est := query.member(h, dst^, query.text_of(k))
 			if h.tainted || est != .Ok {
 				query.release(h, existing)
@@ -302,8 +352,13 @@ copy_table_star_members :: proc(
 				query.release(h, v)
 				continue
 			}
+			if query.object_put(h, dst, k, v) != .Ok {
+				_, _ = ec_fail_heap(ec)
+				return false
+			}
+			continue
 		}
-		if query.object_put(h, dst, k, v) != .Ok {
+		if object_put_unique(h, dst, k, v) != .Ok {
 			_, _ = ec_fail_heap(ec)
 			return false
 		}

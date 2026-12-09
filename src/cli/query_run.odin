@@ -282,7 +282,14 @@ run_query :: proc(
 	}
 
 	worker, wok := new_query_worker(sh, sh.locked_alloc, true)
-	if !wok { fmt.wprintln(stderr_w, "stury: error: out of memory"); return EXIT_RUNTIME }
+	if !wok {
+		if sh.session.merge.has_err && sh.session.merge.err_msg != "" {
+			fmt.wprintf(stderr_w, "stury: error: %s\n", sh.session.merge.err_msg)
+		} else {
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
+		}
+		return EXIT_RUNTIME
+	}
 	sh.serial_worker = worker
 	defer if !fast_exit { free_query_worker(worker) }
 
@@ -307,7 +314,7 @@ run_query :: proc(
 		return run_follow_query(o, &cfg, plan_ptr, sh, worker, &osink, emit, &qw, &pin, stderr_w, alloc)
 	}
 
-	if o.sql && (o.null_input || (len(o.files) == 0 && !o.walked && !stury.sql_uses_main_input(sql_prog))) {
+	if o.sql && (o.null_input || !stury.sql_uses_main_input(sql_prog)) {
 		if o.explain || o.plan_out != "" || o.plan_file != "" {
 			dec := engine.decide(&sql_prog.doc_plan, engine.spec_of_id(.Json), .Single, {})
 			if o.explain {

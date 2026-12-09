@@ -363,7 +363,7 @@ sniff_xml_schema_kind :: proc(data: []u8) -> (is_xsd, is_dtd: bool) {
 }
 
 @(private)
-compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, alloc: runtime.Allocator, stdin_override: Maybe([]u8) = nil) -> (^schema.Compiled, Ref_Ctx, bool) {
+compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, alloc: runtime.Allocator, stdin_override: Maybe([]u8) = nil, ddl_table_out: ^string = nil) -> (^schema.Compiled, Ref_Ctx, bool) {
 	if o.schema_ref != "" && !os.is_dir(o.schema_ref) {
 		fmt.wprintf(stderr_w, "stury: error: --schema-ref %s is not a directory\n", o.schema_ref)
 		return nil, {}, false
@@ -453,7 +453,8 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 		d: engine.Schema_Description
 		if is_ddl {
 			derr: ddl.Error
-			d, derr = ddl.compile_description(data, {}, alloc)
+			tmeta: ddl.Table_Meta
+			d, derr = ddl.compile_description(data, {}, alloc, &tmeta if ddl_table_out != nil else nil)
 			if derr.kind != .None {
 				if derr.line > 0 {
 					fmt.wprintf(stderr_w, "stury: error: schema %s:%d:%d: %s\n", path, derr.line, derr.col, derr.message)
@@ -462,6 +463,12 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 				}
 				ddl.error_destroy(&derr)
 				return nil, {}, false
+			}
+			if ddl_table_out != nil {
+				if tmeta.table_name != "" {
+					ddl_table_out^ = strings.clone(tmeta.table_name, alloc)
+				}
+				ddl.table_meta_destroy(&tmeta)
 			}
 		} else {
 			xerr: xsd.Error
@@ -510,6 +517,13 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 		}
 		c.owns_description = true
 		return c, rc, true
+	}
+	// Only JSON/JSONC/JSON5, YAML, and TOML can carry JSON Schema documents; reject non-schema
+	// XML/HTML/tabular/binary files instead of compiling them into an accept-all empty schema.
+	is_json_schema_format := se.id == .Json || se.id == .Jsonc || se.id == .Json5 || se.family == .Yaml || se.family == .Toml
+	if !is_json_schema_format || strings.equal_fold(ext, ".xml") {
+		fmt.wprintf(stderr_w, "stury: error: schema %s: not a recognized schema file (expected JSON Schema, XSD, DTD, or SQL DDL)\n", path)
+		return nil, {}, false
 	}
 	c: ^schema.Compiled
 	cerr: schema.Error
@@ -564,5 +578,43 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 		schema.error_destroy(&cerr)
 		return nil, {}, false
 	}
+	// Reject non-empty JSON/YAML/TOML objects that contain zero recognized JSON Schema keywords
+	// (e.g. a data or config file passed by mistake). Empty `{}` and boolean schemas remain valid.
+	if !schema_root_looks_valid(&c.doc, alloc) {
+		schema.destroy(c)
+		fmt.wprintf(stderr_w, "stury: error: schema %s: object contains no recognized JSON Schema keywords (use {} or true for an accept-all schema)\n", path)
+		return nil, {}, false
+	}
 	return c, rc, true
+}
+
+@(private = "file")
+schema_root_looks_valid :: proc(doc: ^tape.Document, alloc: runtime.Allocator) -> bool {
+	if doc == nil || len(doc.nodes) == 0 {
+		return true
+	}
+	if doc.nodes[tape.ROOT].kind != .Object {
+		return true
+	}
+	rd := tape.Reader{doc = doc}
+	c, p, cerr := tape.children(rd, tape.ROOT, alloc)
+	if cerr != nil || p != .Found {
+		return true
+	}
+	defer tape.destroy_children(&c)
+	count := 0
+	buf: [128]u8 = ---
+	for {
+		kn, _, np := tape.next_child(rd, &c)
+		if np != .Found { break }
+		count += 1
+		if kn != tape.NO_NODE && int(kn) < len(doc.nodes) {
+			if txt, ok := tape.node_text(doc, doc.nodes[kn], buf[:]); ok {
+				if schema.is_known_keyword(txt) {
+					return true
+				}
+			}
+		}
+	}
+	return count == 0
 }

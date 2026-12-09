@@ -2,16 +2,19 @@
 package schema
 
 import "base:runtime"
+import "core:slice"
 import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
 
 // `file` is the name shown for the checked document. `truncated` marks `entries` as a prefix of the check's errors.
+// `invalid` forces `"valid": false` even when `entries` is empty (e.g. capped by `--max-errors`).
 // `schema` is the schema's document: with it an entry whose keyword path passes a `$ref` gets the location in the target.
 Report_Options :: struct {
 	file:      string,
 	truncated: bool,
+	invalid:   bool,
 	schema:    ^tape.Document,
 }
 
@@ -33,7 +36,7 @@ write_basic_report :: proc(
 	}
 	tw_open_object(&w)
 	if opts.file != "" { tw_key(&w, "file"); tw_text(&w, opts.file, allocator) }
-	tw_key(&w, "valid"); tw_bool(&w, len(entries) == 0)
+	tw_key(&w, "valid"); tw_bool(&w, len(entries) == 0 && !opts.invalid && !opts.truncated)
 	if len(entries) > 0 {
 		tw_key(&w, "errors")
 		tw_open_array(&w)
@@ -189,7 +192,7 @@ absolute_base :: proc(uri: string, bases: []rules.Base, schema: ^tape.Document, 
 	buf_a, buf_b: [dynamic]tape.Step
 	buf_a.allocator, buf_b.allocator = allocator, allocator
 	active_buf := 0
-	defer if !ok {
+	defer {
 		delete(buf_a)
 		delete(buf_b)
 	}
@@ -229,23 +232,16 @@ absolute_base :: proc(uri: string, bases: []rules.Base, schema: ^tape.Document, 
 	}
 
 	if cur_doc != "" && !through_ref(cur_steps) {
-		switch active_buf {
-		case 1:
-			delete(buf_b)
-			owned_steps = buf_a[:]
-		case 2:
-			delete(buf_a)
-			owned_steps = buf_b[:]
-		case:
-			delete(buf_a)
-			delete(buf_b)
+		if active_buf != 0 && len(cur_steps) > 0 {
+			cloned, cerr := slice.clone(cur_steps, allocator)
+			if cerr != nil { return }
+			owned_steps = cloned
+			cur_steps = cloned
 		}
 		return cur_doc, "", cur_steps, "", owned_steps, true
 	}
 
 	// Fallback when `bases` did not record the `$ref` (e.g. a caller passed `bases = nil` with `opts.schema`).
-	delete(buf_a)
-	delete(buf_b)
 	if uri == "" || schema == nil { return }
 	at := tape.ROOT
 	for step, i in steps {

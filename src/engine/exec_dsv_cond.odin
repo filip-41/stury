@@ -272,14 +272,23 @@ exec_dsv_conditional_parallel :: proc(
 		return {}, 0, false
 	}
 
+	pred_ci := cw.num_pred.ci if pmode == .Numeric else cw.cmp.ci
+	pred_strict := cw.num_pred.strict_columns if pmode == .Numeric else cw.cmp.strict_columns
 	pred_col := -1
 	for k, ci in hdr.keys {
 		if k == pred_col_name {
 			pred_col = ci
 		}
 	}
-	// If column is missing under `tonumber`, `null | tonumber` raises a jq error -> fall back to serial.
-	if pmode == .Numeric && pred_col < 0 {
+	if pred_col < 0 && pred_ci {
+		for k, ci in hdr.keys {
+			if ascii_eq_fold(k, pred_col_name) {
+				pred_col = ci
+			}
+		}
+	}
+	// If column is missing under `tonumber` or strict SQL columns, fall back to evaluator.
+	if pred_col < 0 && (pmode == .Numeric || pred_strict) {
 		return {}, 0, false
 	}
 

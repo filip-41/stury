@@ -34,6 +34,7 @@ finish_sql_run_end :: proc(cur_w: ^Query_Worker, end: sql.Run_End, bridge_err: e
 	case .Stopped:
 		return .Stopped
 	case .Tainted:
+		cur_w.h.tainted = false
 		if cur_w.sql_reset_on_taint && s != nil && s.sql_prog != nil && s.sql_prog.exec_mode == .Pipeline {
 			prev_par_lim := cur_w.sql_run.parallel_limit_mode
 			prev_par_cap := cur_w.sql_run.parallel_limit_cap

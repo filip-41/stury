@@ -14,18 +14,18 @@ Cte_Table :: struct {
 @(private = "file")
 lookup_aux_value :: proc(run: ^Run, name: string) -> (query.Value, bool) {
 	for a in run.aux {
-		if a.name == name {
+		if ascii_eq_fold(a.name, name) {
 			return a.value, true
 		}
 	}
 	// Prefer explicit `--with` / URI aux entries (`pv.is_aux`) over lexical `$var` / arg-2 bindings.
 	for pv in run.opts.params {
-		if pv.is_aux && pv.name == name {
+		if pv.is_aux && ascii_eq_fold(pv.name, name) {
 			return pv.value, true
 		}
 	}
 	for pv in run.opts.params {
-		if !pv.is_aux && pv.name == name {
+		if !pv.is_aux && ascii_eq_fold(pv.name, name) {
 			return pv.value, true
 		}
 	}
@@ -37,7 +37,7 @@ run_table_embed_on_value :: proc(run: ^Run, tbl: Table_Ref, base: query.Value, o
 	h := run.h
 	src_in := query.retain(base)
 	if tbl.embed_src != nil && len(tbl.embed_src.path) > 0 {
-		next, ok_p, ok_e := eval_path_on_row(&run.ec, base, tbl.embed_src.path)
+		next, ok_p, _, ok_e := eval_path_on_row(&run.ec, base, tbl.embed_src.path)
 		query.release(h, src_in)
 		if !ok_e { return run.ec.end }
 		if !ok_p || is_sql_null(next) { query.release(h, next); return .Done }
@@ -101,7 +101,7 @@ collect_table_rows :: proc(
 			}
 			target := query.retain(mr)
 			if len(tbl.path) > 0 {
-				next, ok_p, ok_e := eval_path_on_row(&run.ec, mr, tbl.path)
+				next, ok_p, _, ok_e := eval_path_on_row(&run.ec, mr, tbl.path)
 				query.release(h, target)
 				if !ok_e {
 					return run.ec.end
@@ -257,6 +257,10 @@ collect_table_rows :: proc(
 					run.err_msg = "unbound external source URI in FROM/JOIN"
 					return .Failed
 				}
+				if run.prog != nil && (run.prog.strict_from || !run.prog.permissive) {
+					run.err_msg = "unknown table in FROM/JOIN"
+					return .Failed
+				}
 				return .Done
 			}
 			return run_table_embed_on_value(run, tbl, av, out)
@@ -310,7 +314,7 @@ collect_table_rows :: proc(
 				run.err_msg = "unbound external source URI in FROM/JOIN"
 				return .Failed
 			}
-			if run.prog != nil && run.prog.strict_from {
+			if run.prog != nil && (run.prog.strict_from || !run.prog.permissive) {
 				run.err_msg = "unknown table in FROM/JOIN"
 				return .Failed
 			}
@@ -321,7 +325,7 @@ collect_table_rows :: proc(
 		}
 		target := query.retain(val)
 		if len(tbl.path) > 0 {
-			next, ok_p, ok_e := eval_path_on_row(&run.ec, val, tbl.path)
+			next, ok_p, _, ok_e := eval_path_on_row(&run.ec, val, tbl.path)
 			query.release(h, target)
 			if !ok_e {
 				return run.ec.end
@@ -528,6 +532,10 @@ exec_materialized_stmt :: proc(
 		if !found {
 			if s.from.is_uri {
 				run.err_msg = "unbound external source URI in FROM/JOIN"
+				return .Failed
+			}
+			if run.prog != nil && (run.prog.strict_from || !run.prog.permissive) {
+				run.err_msg = "unknown table in FROM/JOIN"
 				return .Failed
 			}
 		} else if val.kind == .Array {
