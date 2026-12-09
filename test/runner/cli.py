@@ -182,7 +182,7 @@ def _build_and_run_odin_test(
             f"-o:{opt}",
             *test_defines(
                 timeout_seconds=timeout,
-                parallel_from_zero=imports_package(pkg, "lib/ops/build") or imports_package(pkg, "lib/ops/typed"),
+                parallel_from_zero=imports_package(pkg, "lib/ops/build", target=target) or imports_package(pkg, "lib/ops/typed", target=target),
                 rounds=rounds,
                 seed=seed,
                 tier=tier,

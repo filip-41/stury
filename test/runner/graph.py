@@ -11,7 +11,7 @@ import threading
 import time
 from pathlib import Path
 
-from .targets import REPO_ROOT, SEPARATE_TREES
+from .targets import HOST_ARCH, HOST_OS, REPO_ROOT, SEPARATE_TREES
 
 IMPORT_RE = re.compile(r'^\s*(?:@\([^)]*\)\s*)?import\s+(?:[A-Za-z_]\w*\s+)?"([^"]+)"', re.MULTILINE)
 PKG_DECL_RE = re.compile(r"^\s*package\s+([A-Za-z_]\w*)", re.MULTILINE)
@@ -243,8 +243,10 @@ def compiler_identity(odin_bin: str) -> str:
     return f"{odin_bin}|{st.st_mtime_ns}|{r.stdout.strip()}|runner={runner_identity()}"
 
 
-def imports_package(root_pkg: str, wanted_pkg: str, *, root: Path = REPO_ROOT) -> bool:
-    """Reports whether `root_pkg` transitively imports `stury:<wanted_pkg>`."""
+def imports_package(root_pkg: str, wanted_pkg: str, *, root: Path = REPO_ROOT, target: str | None = None) -> bool:
+    """Reports whether `root_pkg` transitively imports `stury:<wanted_pkg>` for `target` (default: host)."""
+    arch = target_arch(target) if target else HOST_ARCH
+    os_name = target_os(target) if target else HOST_OS
     wanted = _stury_pkg_path(wanted_pkg, root)
     seen: set[str] = set()
     queue = [root_pkg]
@@ -259,6 +261,8 @@ def imports_package(root_pkg: str, wanted_pkg: str, *, root: Path = REPO_ROOT) -
         if not pkg_dir.is_dir():
             continue
         for odin_file in pkg_dir.glob("*.odin"):
+            if not builds_for(odin_file.read_text(encoding="utf-8", errors="replace"), arch, os_name):
+                continue
             for m in IMPORT_RE.finditer(_stripped_text(odin_file)):
                 imp = m.group(1)
                 if imp.startswith("stury:"):
