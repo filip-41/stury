@@ -1,12 +1,54 @@
 package config
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:unicode/utf8"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
 // Shared writer primitives for line-oriented text configuration formats:
-// `#`/`;` comment fact emission and SIMD-accelerated double-quoted string spelling.
+// `#`/`;` comment fact emission, byte cloning for edits, register-hoisted fast buffer helpers,
+// and SIMD-accelerated double-quoted string spelling.
+
+// Writable bytes guaranteed ahead of `p` on register-hoisted fast writer paths (`dotenv`, `ini`).
+FAST_WRITE_SLOP :: 512
+#assert(FAST_WRITE_SLOP <= write.ROOM_MAX)
+
+fast_buf_reload :: #force_inline proc "contextless" (out: ^write.Out, oom: [^]u8) -> (buf, p, limit: [^]u8) #no_bounds_check {
+	if intrinsics.expect(out.err != nil || out.buf == nil, false) {
+		return oom, oom, oom
+	}
+	return out.buf, out.buf[out.cursor:], out.buf[max(out.size - FAST_WRITE_SLOP, 0):]
+}
+
+fast_buf_grow :: #force_no_inline proc(out: ^write.Out, oom, buf, p: [^]u8, need: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+	if intrinsics.expect(out.err != nil, false) {
+		return oom, oom, oom
+	}
+	out.cursor = int(intrinsics.ptr_sub(p, buf))
+	q := write.room(out, need)
+	if intrinsics.expect(q == nil, false) {
+		return oom, oom, oom
+	}
+	return out.buf, q, out.buf[max(out.size - FAST_WRITE_SLOP, 0):]
+}
+
+fast_buf_sync :: #force_inline proc "contextless" (out: ^write.Out, buf, p: [^]u8) {
+	if out.err == nil {
+		out.cursor = int(intrinsics.ptr_sub(p, buf))
+	}
+}
+
+// Allocates an exact-sized copy of `src` in `allocator`.
+@(require_results)
+clone_exact_bytes :: proc(src: []u8, allocator: runtime.Allocator) -> (out: []u8, err: runtime.Allocator_Error) {
+	if len(src) == 0 {
+		return nil, nil
+	}
+	out = make([]u8, len(src), allocator) or_return
+	copy(out, src)
+	return out, nil
+}
 
 @(private = "file")
 put_str :: #force_inline proc(out: ^write.Out, s: string) {

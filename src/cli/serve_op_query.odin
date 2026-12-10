@@ -486,7 +486,7 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		werr = write_doc_render_to(dyn_bytes_writer(&rendered), &out_doc, to_render, {node = target_node}, balloc)
 	} else {
 		te, _ := engine.entry_of_spec(to_spec)
-		no_indent := to_framing == .Lines || te.family == .Toml || te.family == .Dotenv || te.family == .Dsv
+		no_indent := to_framing == .Lines || te.family == .Toml || te.family == .Dotenv || te.family == .Ini || te.family == .Dsv
 		wopts := engine.Write_Options{
 			indent  = 0 if no_indent else 2,
 			node    = target_node,

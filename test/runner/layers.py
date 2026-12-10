@@ -14,6 +14,7 @@ FORMATS = frozenset({
     "formats/dotenv",
     "formats/dsv",
     "formats/html",
+    "formats/ini",
     "formats/json",
     "formats/msgpack",
     "formats/parquet",
@@ -28,6 +29,7 @@ FORMAT_CODECS = {
     "formats/xml": "lib/codec/markup",
     "formats/html": "lib/codec/markup",
     "formats/dotenv": "lib/codec/config",
+    "formats/ini": "lib/codec/config",
 }
 QUERY_FRONTENDS = {"lang/jq", "lang/jsonpath", "lang/sql", "lang/xpath"}
 RENDER = "render"

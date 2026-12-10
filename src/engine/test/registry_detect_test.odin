@@ -53,7 +53,7 @@ registry_entries_and_handles_complete :: proc(t: ^testing.T) {
 		rt_id, _ := engine.id_of_spec(rt_spec)
 		testing.expect_value(t, rt_id, id)
 	}
-	testing.expect_value(t, len(seen), 25)
+	testing.expect_value(t, len(seen), 26)
 
 	// Scan support & format traits match v2 design (`analysis.md` §3).
 	testing.expect(t, engine.supports_scan(json.Spec.Json))

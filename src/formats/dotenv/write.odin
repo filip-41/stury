@@ -22,8 +22,7 @@ HELD :: tape.COMMENTS + {.Style}
 
 // Writable bytes guaranteed ahead of `p` on the register-hoisted `write_dotenv_fast` path.
 @(private = "file")
-WRITE_SLOP :: 512
-#assert(WRITE_SLOP <= write.ROOM_MAX)
+WRITE_SLOP :: config.FAST_WRITE_SLOP
 
 // Writes value `opts.node` of `doc` as dotenv into a caller-owned buffer from `allocator`.
 @(require_results)
@@ -84,34 +83,6 @@ Member_Item :: struct {
 	buf_lo:   u32,
 	buf_n:    u32,
 	buffered: bool,
-}
-
-@(private = "file")
-fast_buf_reload :: #force_inline proc "contextless" (out: ^write.Out, oom: [^]u8) -> (buf, p, limit: [^]u8) #no_bounds_check {
-	if intrinsics.expect(out.err != nil || out.buf == nil, false) {
-		return oom, oom, oom
-	}
-	return out.buf, out.buf[out.cursor:], out.buf[max(out.size - WRITE_SLOP, 0):]
-}
-
-@(private = "file")
-fast_buf_grow :: #force_no_inline proc(out: ^write.Out, oom, buf, p: [^]u8, need: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
-	if intrinsics.expect(out.err != nil, false) {
-		return oom, oom, oom
-	}
-	out.cursor = int(intrinsics.ptr_sub(p, buf))
-	q := write.room(out, need)
-	if intrinsics.expect(q == nil, false) {
-		return oom, oom, oom
-	}
-	return out.buf, q, out.buf[max(out.size - WRITE_SLOP, 0):]
-}
-
-@(private = "file")
-fast_buf_sync :: #force_inline proc "contextless" (out: ^write.Out, buf, p: [^]u8) {
-	if out.err == nil {
-		out.cursor = int(intrinsics.ptr_sub(p, buf))
-	}
 }
 
 @(private)
@@ -223,7 +194,7 @@ write_dotenv_fast :: proc(
 	doc := w.doc
 	oom_buf: [WRITE_SLOP]u8 = ---
 	oom := &oom_buf[0]
-	buf, p, limit := fast_buf_reload(out, oom)
+	buf, p, limit := config.fast_buf_reload(out, oom)
 
 	nodes := raw_data(doc.nodes)
 	src := raw_data(doc.src)
@@ -232,13 +203,13 @@ write_dotenv_fast :: proc(
 	for k := root + 1; k < end; {
 		kn := &nodes[k]
 		if intrinsics.expect(kn.kind > .Plain, false) {
-			fast_buf_sync(out, buf, p)
+			config.fast_buf_sync(out, buf, p)
 			return write.Refused{k, .No_Spelling}
 		}
 		val := k + 1
 		vn := &nodes[val]
 		if intrinsics.expect(vn.kind > .Plain, false) {
-			fast_buf_sync(out, buf, p)
+			config.fast_buf_sync(out, buf, p)
 			return write.Refused{val, .No_Spelling}
 		}
 		klen := int(kn.n)
@@ -253,7 +224,7 @@ write_dotenv_fast :: proc(
 				total := klen + vlen + 2
 				if intrinsics.expect(total <= WRITE_SLOP, true) {
 					if intrinsics.expect(uintptr(p) > uintptr(limit), false) {
-						buf, p, limit = fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
+						buf, p, limit = config.fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
 						if out.err != nil {
 							return out.err
 						}
@@ -273,7 +244,7 @@ write_dotenv_fast :: proc(
 					k = val + 1
 					continue
 				}
-				fast_buf_sync(out, buf, p)
+				config.fast_buf_sync(out, buf, p)
 				write.put(out, kptr[:klen])
 				write.put_byte(out, '=')
 				if vlen > 0 {
@@ -283,19 +254,19 @@ write_dotenv_fast :: proc(
 				if out.err != nil {
 					return out.err
 				}
-				buf, p, limit = fast_buf_reload(out, oom)
+				buf, p, limit = config.fast_buf_reload(out, oom)
 				k = val + 1
 				continue
 			}
 		}
 
-		fast_buf_sync(out, buf, p)
+		config.fast_buf_sync(out, buf, p)
 		write_member(w, out, string(kptr[:klen]), val, ascii, true, false) or_return
-		buf, p, limit = fast_buf_reload(out, oom)
+		buf, p, limit = config.fast_buf_reload(out, oom)
 		k = val + 1
 	}
 
-	fast_buf_sync(out, buf, p)
+	config.fast_buf_sync(out, buf, p)
 	return out.err
 }
 

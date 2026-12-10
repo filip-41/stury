@@ -9,6 +9,7 @@ import "stury:formats/cbor"
 import "stury:formats/dotenv"
 import "stury:formats/dsv"
 import "stury:formats/html"
+import "stury:formats/ini"
 import "stury:formats/json"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
@@ -159,6 +160,18 @@ gen_dotenv_doc :: proc() -> []u8 {
 		ORACLE_STRS[rand.int_max(len(ORACLE_STRS))],
 		ORACLE_STRS[rand.int_max(len(ORACLE_STRS))],
 		rand.int_max(500),
+	)
+	return transmute([]u8)strings.to_string(b)
+}
+
+@(private = "file")
+gen_ini_doc :: proc() -> []u8 {
+	b := strings.builder_make()
+	fmt.sbprintf(&b, "# seed header\nid = %d\nname = '%s'\n\n[meta]\nscore = %d # inline\ntag = \"%s\"\n",
+		rand.int_max(1000),
+		ORACLE_STRS[rand.int_max(len(ORACLE_STRS))],
+		rand.int_max(500),
+		ORACLE_STRS[rand.int_max(len(ORACLE_STRS))],
 	)
 	return transmute([]u8)strings.to_string(b)
 }
@@ -521,6 +534,12 @@ oracle_validate_build_scan_find_and_roundtrip :: proc(t: ^testing.T) {
 		verify_corrupted_agreement(t, env, dotenv.Spec.Dotenv, "dotenv")
 		delete(env)
 
+		// INI
+		inid := gen_ini_doc()
+		verify_format_invariants(t, inid, ini.Spec.Ini, p_id[:], "ini")
+		verify_corrupted_agreement(t, inid, ini.Spec.Ini, "ini")
+		delete(inid)
+
 		// XML
 		xm := gen_xml_doc()
 		verify_format_invariants(t, xm, xml.Spec.Xml, p_xml[:], "xml")
@@ -665,6 +684,11 @@ oracle_edit_noop_and_random_mutations :: proc(t: ^testing.T) {
 		env := gen_dotenv_doc()
 		verify_edit_noop_and_mutate(t, env, dotenv.Spec.Dotenv, p_id[:], v_str, "dotenv")
 		delete(env)
+
+		// INI
+		inid := gen_ini_doc()
+		verify_edit_noop_and_mutate(t, inid, ini.Spec.Ini, p_id[:], v_int, "ini")
+		delete(inid)
 
 		// XML
 		xm := gen_xml_doc()

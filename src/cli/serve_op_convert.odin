@@ -263,7 +263,7 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 		eff_indent := u8(0) if compact else u8(max(indent, 0))
 		eff_tab := tab && !compact
 		te, _ := engine.entry_of_spec(to_spec)
-		if (te.family == .Toml || te.family == .Dotenv || te.family == .Dsv) && !has_indent && !tab {
+		if (te.family == .Toml || te.family == .Dotenv || te.family == .Ini || te.family == .Dsv) && !has_indent && !tab {
 			eff_indent = 0
 		}
 		wopts := engine.Write_Options{

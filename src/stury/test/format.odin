@@ -4,6 +4,7 @@ import "core:testing"
 import "stury:formats/dotenv"
 import "stury:formats/dsv"
 import "stury:formats/html"
+import "stury:formats/ini"
 import "stury:formats/json"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
@@ -34,6 +35,8 @@ a_text_changes_format :: proc(t: ^testing.T) {
 		{"<!DOCTYPE html><html><body><p>ok</p></body></html>", html.Spec.Html, json.Spec.Json, `{"html":{"head":null,"body":{"p":"ok"}}}`},
 		{"# top\nexport APP_ENV=prod\nPORT=8080 # tail\n", dotenv.Spec.Dotenv, json.Spec.Jsonc, "{// top\n\"APP_ENV\":\"prod\",\"PORT\":\"8080\"// tail\n}"},
 		{`{"APP_ENV":"prod","PORT":8080}`, json.Spec.Json, dotenv.Spec.Dotenv, "APP_ENV=prod\nPORT=8080\n"},
+		{"# top\n[server]\nhost = localhost\nport = 8080\n", ini.Spec.Ini, json.Spec.Json, `{"server":{"host":"localhost","port":8080}}`},
+		{`{"server":{"host":"localhost","port":8080}}`, json.Spec.Json, ini.Spec.Ini, "[server]\nhost = localhost\nport = 8080\n"},
 	}
 	for c, k in cases {
 		text, _, err := stury.format(transmute([]u8)c.src, c.from, c.to)

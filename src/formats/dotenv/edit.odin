@@ -52,16 +52,6 @@ Edit_Cx :: struct {
 }
 
 @(private = "file", require_results)
-clone_exact_bytes :: proc(src: []u8, allocator: runtime.Allocator) -> (out: []u8, err: runtime.Allocator_Error) {
-	if len(src) == 0 {
-		return nil, nil
-	}
-	out = make([]u8, len(src), allocator) or_return
-	copy(out, src)
-	return out, nil
-}
-
-@(private = "file", require_results)
 full_rewalk_commit :: proc(
 	doc: ^tape.Document,
 	ov: ^Overlay,
@@ -279,7 +269,7 @@ commit_flat :: proc(ov: ^Overlay, spec: Spec, opts: Edit_Options, allocator: run
 	}
 
 	if len(splices) == 0 {
-		cloned := clone_exact_bytes(doc.src, allocator) or_return
+		cloned := config.clone_exact_bytes(doc.src, allocator) or_return
 		return Commit_Result{bytes = cloned, allocator = allocator}, nil
 	}
 

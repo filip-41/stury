@@ -9,6 +9,7 @@ import "stury:formats/cbor"
 import "stury:formats/dotenv"
 import "stury:formats/dsv"
 import "stury:formats/html"
+import "stury:formats/ini"
 import "stury:formats/json"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
@@ -278,6 +279,9 @@ detect_format :: proc(src: []u8, allocator := context.allocator) -> (entry: Form
 		}
 	}
 
+	if looks_like_ini(src[p:]) && ini.validate(src, .Ini, {}, allocator) == nil {
+		return entry_of_detect(.Ini, .Single)
+	}
 	if looks_like_dotenv(src[p:]) && dotenv.validate(src, .Dotenv, {}, allocator) == nil {
 		return entry_of_detect(.Dotenv, .Single)
 	}
@@ -310,6 +314,36 @@ skip_leading_hash_lines :: proc "contextless" (s: []u8) -> []u8 {
 		break
 	}
 	return s[p:]
+}
+
+@(private = "file")
+looks_like_ini :: proc "contextless" (s: []u8) -> bool {
+	body := skip_leading_hash_lines(s)
+	if len(body) == 0 {
+		return false
+	}
+	if body[0] == '[' || body[0] == ';' {
+		return true
+	}
+	// Require `[` or `;` at the start of a line (after optional horizontal whitespace),
+	// never mid-line, so YAML like `tags: [web]` is not mistaken for INI.
+	limit := min(len(body), 1024)
+	i := 0
+	for i < limit {
+		for i < limit && (body[i] == ' ' || body[i] == '\t') {
+			i += 1
+		}
+		if i < limit && (body[i] == '[' || body[i] == ';') {
+			return true
+		}
+		for i < limit && body[i] != '\n' && body[i] != '\r' {
+			i += 1
+		}
+		for i < limit && (body[i] == '\n' || body[i] == '\r') {
+			i += 1
+		}
+	}
+	return false
 }
 
 @(private = "file")

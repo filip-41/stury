@@ -124,6 +124,7 @@ Sentinel: `STURY_NO_BYTE` (`UINT64_MAX`).
 | `STURY_FORMAT_XLSX` | `22` | Excel Workbook (`.xlsx`) |
 | `STURY_FORMAT_ODS` | `23` | OpenDocument Spreadsheet (`.ods`) |
 | `STURY_FORMAT_DOTENV` | `24` | dotenv (`.env`, `.env.*`) |
+| `STURY_FORMAT_INI` | `25` | INI (`.ini`, `.cfg`) |
 | `STURY_FORMAT_UNKNOWN` | `255` | Sentinel returned on failed lookup/detection |
 
 ### Capabilities (`stury_caps_t`)

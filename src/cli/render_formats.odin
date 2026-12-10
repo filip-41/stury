@@ -734,6 +734,12 @@ refusal_reason_text :: proc(e: engine.Write_Refused, doc: ^tape.Document, to: en
 			return "invalid dotenv variable name"
 		}
 		if nk == .Number { return "non-finite number cannot be represented in dotenv" }
+	case .Ini:
+		if e.node == root && nk != .Object { return "INI root must be an object" }
+		if e.node != root && nk == .Object { return "INI sections cannot contain nested objects" }
+		if nk == .Array || nk == .Null { return "INI does not support arrays or null values" }
+		if nk == .String || nk == .Plain { return "invalid INI key, section name, or UTF-8 string" }
+		if nk == .Number { return "non-finite number cannot be represented in INI" }
 	case .Cbor, .Msgpack, .Arrow:
 	}
 	return msgs[e.why]

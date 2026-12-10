@@ -414,7 +414,7 @@ serve_query_emit_cb :: proc(ctx: rawptr, json_bytes: []u8) -> bool {
 			}
 			defer tape.destroy_document(&doc)
 			te, _ := engine.entry_of_spec(em.to_spec)
-			no_indent := em.to_framing == .Lines || te.family == .Toml || te.family == .Dotenv || te.family == .Dsv
+			no_indent := em.to_framing == .Lines || te.family == .Toml || te.family == .Dotenv || te.family == .Ini || te.family == .Dsv
 			eff_indent := u8(0) if no_indent else u8(2)
 			wopts := engine.Write_Options{indent = eff_indent, framing = write_framing_of(em.to_framing)}
 			out, _, werr := engine.write(&doc, em.to_spec, wopts, em.balloc)

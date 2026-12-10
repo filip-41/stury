@@ -35,6 +35,11 @@ config_escape_decode_dotenv :: proc(t: ^testing.T) {
 	s2, ok2 := config.decode_quoted_into(transmute([]u8)string(`a\éb`), buf[:], .Dotenv)
 	testing.expect(t, ok2)
 	testing.expect_value(t, s2, "aéb")
+
+	// INI escapes: `\xHH`, `\UHHHHHHHH`, `\;`, `\#`, `\0`.
+	si, oki := config.decode_quoted_into(transmute([]u8)string(`hi\n\x41\U0001F600\;\#`), buf[:], .Ini)
+	testing.expect(t, oki)
+	testing.expect_value(t, si, "hi\nA\U0001F600;#")
 }
 
 @(test)

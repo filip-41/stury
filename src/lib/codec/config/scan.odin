@@ -14,6 +14,7 @@ import "stury:lib/core/tape"
 
 // Controls which backslash escapes `decode_escape` / `decode_quoted_into` recognize.
 Escape_Mode :: enum u8 {
+	Ini,    // \\ \" \n \r \t \0 \b \f \' \; \# \xHH \uHHHH (with surrogate pairs) \UHHHHHHHH
 	Dotenv, // \\ \" \n \r \t \f \b \v \0 \$ \' \/ \uHHHH (with surrogate pairs) + literal \X
 }
 
@@ -165,6 +166,29 @@ scan_comment_line :: #force_inline proc "contextless" (src: []u8, pos: int, allo
 	return p, 0, false, true
 }
 
+// Parses 8 hex digits at `h` (caller ensures 8 readable bytes) into a valid Unicode scalar.
+@(require_results)
+hex8_scalar :: #force_inline proc "contextless" (h: [^]u8) -> (r: rune, ok: bool) #no_bounds_check {
+	hi, ok1 := spell.hex4(h)
+	lo, ok2 := spell.hex4(h[4:])
+	if !ok1 || !ok2 {
+		return 0, false
+	}
+	cp := (hi << 16) | lo
+	if cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+		return 0, false
+	}
+	return rune(cp), true
+}
+
+// Parses 2 hex digits at `h` (caller ensures 2 readable bytes).
+@(require_results)
+hex2 :: #force_inline proc "contextless" (h: [^]u8) -> (v: u8, ok: bool) #no_bounds_check {
+	a := spell.HEX_NIBBLE[h[0]]
+	b := spell.HEX_NIBBLE[h[1]]
+	return (a << 4) | b, (a | b) & 0xF0 == 0
+}
+
 // Decodes one escape sequence starting at `\` (`e`), with `room` bytes left, under `mode`.
 // Returns `(r, consumed)` with `consumed == 0` on an invalid escape.
 @(require_results)
@@ -182,6 +206,23 @@ decode_escape :: #force_inline proc "contextless" (e: [^]u8, room: int, mode: Es
 		return spell.string_escape(e, room)
 	}
 	switch mode {
+	case .Ini:
+		switch e[1] {
+		case '0':  return 0, 2
+		case 'b':  return '\b', 2
+		case 'f':  return '\f', 2
+		case '\'': return '\'', 2
+		case ';':  return ';', 2
+		case '#':  return '#', 2
+		case 'x':
+			if room < 4 { return 0, 0 }
+			v, ok := hex2(e[2:])
+			return rune(v), 4 if ok else 0
+		case 'U':
+			if room < 10 { return 0, 0 }
+			cp, ok := hex8_scalar(e[2:])
+			return cp, 10 if ok else 0
+		}
 	case .Dotenv:
 		switch e[1] {
 		case '0':  return 0, 2
