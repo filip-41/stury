@@ -2639,8 +2639,15 @@ cli_search_list_one_doc_and_ndjson_dup_line :: proc(t: ^testing.T) {
 	{
 		r_ex := invoke({"-n", "-c", "-L", "src", "get_search_list"}); defer run_out_destroy(&r_ex)
 		testing.expect_value(t, r_ex.code, 0)
-		testing.expect(t, strings.has_prefix(r_ex.stdout, `["/`), r_ex.stdout)
-		testing.expect(t, strings.contains(r_ex.stdout, "/src\""), r_ex.stdout)
+		when ODIN_OS == .Windows {
+			is_abs := (len(r_ex.stdout) >= 6 && r_ex.stdout[:2] == `["` && r_ex.stdout[3] == ':' && r_ex.stdout[4:6] == `\\`) ||
+				strings.has_prefix(r_ex.stdout, `["\\\\`)
+			testing.expect(t, is_abs, r_ex.stdout)
+			testing.expect(t, strings.contains(r_ex.stdout, `\\src"`), r_ex.stdout)
+		} else {
+			testing.expect(t, strings.has_prefix(r_ex.stdout, `["/`), r_ex.stdout)
+			testing.expect(t, strings.contains(r_ex.stdout, "/src\""), r_ex.stdout)
+		}
 
 		r_no := invoke({"-n", "-c", "-L", "nonexistent_dir_xyz", "get_search_list"}); defer run_out_destroy(&r_no)
 		testing.expect_value(t, r_no.code, 0)
