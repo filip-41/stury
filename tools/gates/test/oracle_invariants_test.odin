@@ -6,6 +6,7 @@ import "core:math/rand"
 import "core:strings"
 import "core:testing"
 import "stury:formats/cbor"
+import "stury:formats/dotenv"
 import "stury:formats/dsv"
 import "stury:formats/html"
 import "stury:formats/json"
@@ -146,6 +147,18 @@ gen_toml_doc :: proc() -> []u8 {
 	fmt.sbprintf(&b, "score = %d\nlabel = \"%s\"\n",
 		rand.int_max(100),
 		ORACLE_STRS[rand.int_max(len(ORACLE_STRS))],
+	)
+	return transmute([]u8)strings.to_string(b)
+}
+
+@(private = "file")
+gen_dotenv_doc :: proc() -> []u8 {
+	b := strings.builder_make()
+	fmt.sbprintf(&b, "# seed header\nexport id=%d\nname=\"%s\"\nflag='%s'\nscore=%d # inline\n",
+		rand.int_max(1000),
+		ORACLE_STRS[rand.int_max(len(ORACLE_STRS))],
+		ORACLE_STRS[rand.int_max(len(ORACLE_STRS))],
+		rand.int_max(500),
 	)
 	return transmute([]u8)strings.to_string(b)
 }
@@ -502,6 +515,12 @@ oracle_validate_build_scan_find_and_roundtrip :: proc(t: ^testing.T) {
 		verify_corrupted_agreement(t, tm, toml.Spec.Toml_1_0, "toml")
 		delete(tm)
 
+		// dotenv
+		env := gen_dotenv_doc()
+		verify_format_invariants(t, env, dotenv.Spec.Dotenv, p_id[:], "dotenv")
+		verify_corrupted_agreement(t, env, dotenv.Spec.Dotenv, "dotenv")
+		delete(env)
+
 		// XML
 		xm := gen_xml_doc()
 		verify_format_invariants(t, xm, xml.Spec.Xml, p_xml[:], "xml")
@@ -641,6 +660,11 @@ oracle_edit_noop_and_random_mutations :: proc(t: ^testing.T) {
 		tm := gen_toml_doc()
 		verify_edit_noop_and_mutate(t, tm, toml.Spec.Toml_1_0, p_id[:], v_int, "toml")
 		delete(tm)
+
+		// dotenv
+		env := gen_dotenv_doc()
+		verify_edit_noop_and_mutate(t, env, dotenv.Spec.Dotenv, p_id[:], v_str, "dotenv")
+		delete(env)
 
 		// XML
 		xm := gen_xml_doc()

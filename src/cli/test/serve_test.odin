@@ -133,7 +133,8 @@ sock_rpc :: proc(fd: posix.FD, rbuf: ^[dynamic]u8, req_line: string, alloc := co
 	copy(frame, req_line)
 	frame[len(req_line)] = '\n'
 	sent_ok := sock_send_all(fd, frame)
-	resp, ok = sock_read_line(fd, rbuf, 4000, alloc)
+	timeout_ms :: 20000 when ODIN_SANITIZER_FLAGS != {} else 4000
+	resp, ok = sock_read_line(fd, rbuf, timeout_ms, alloc)
 	if !ok && !sent_ok {
 		return "", false
 	}

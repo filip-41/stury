@@ -5,6 +5,7 @@ import "core:container/handle_map"
 import "core:io"
 import "stury:formats/arrow"
 import "stury:formats/cbor"
+import "stury:formats/dotenv"
 import "stury:formats/dsv"
 import "stury:formats/html"
 import "stury:formats/json"
@@ -221,6 +222,7 @@ write :: proc(doc: ^tape.Document, to: Spec, opts := ops_write.Options{}, alloca
 		enc.runner = runner
 		return parquet.write(doc, target, opts, enc, allocator)
 	case sheet.Spec:   return sheet.write(doc, target, opts, allocator)
+	case dotenv.Spec:  return dotenv.write(doc, target, opts, allocator)
 	case nil:
 	}
 	return nil, {}, tape.Bad_Option{"to"}
@@ -243,6 +245,7 @@ write_to :: proc(sink: io.Writer, doc: ^tape.Document, to: Spec, opts := ops_wri
 		enc.runner = runner
 		return parquet.write_to(sink, doc, target, opts, enc, allocator)
 	case sheet.Spec:   return sheet.write_to(sink, doc, target, opts, allocator)
+	case dotenv.Spec:  return dotenv.write_to(sink, doc, target, opts, allocator)
 	case nil:
 	}
 	return {}, tape.Bad_Option{"to"}
@@ -278,6 +281,7 @@ unmarshal :: proc(
 	case arrow.Spec:   return arrow.unmarshal(src, target, s, read, opts, allocator)
 	case parquet.Spec: return parquet.unmarshal(src, target, s, read, opts, allocator)
 	case sheet.Spec:   return sheet.unmarshal(src, target, s, read, opts, allocator)
+	case dotenv.Spec:  return dotenv.unmarshal(src, target, s, read, opts, allocator)
 	case nil:
 	}
 	return tape.Bad_Option{"spec"}
@@ -306,6 +310,7 @@ marshal :: proc(
 	case arrow.Spec:   return arrow.marshal(value, s, opts, plan, allocator, arrow.DEFAULT_ENCODE_OPTIONS)
 	case parquet.Spec: return parquet.marshal(value, s, opts, parquet.DEFAULT_ENCODE_OPTIONS, plan, allocator)
 	case sheet.Spec:   return sheet.marshal(value, s, opts, plan, allocator)
+	case dotenv.Spec:  return dotenv.marshal(value, s, opts, plan, allocator)
 	case nil:
 	}
 	return nil, tape.Bad_Option{"to"}
@@ -332,6 +337,7 @@ marshal_to :: proc(
 	case arrow.Spec:   return arrow.marshal_to(sink, value, s, opts, plan, allocator, arrow.DEFAULT_ENCODE_OPTIONS)
 	case parquet.Spec: return parquet.marshal_to(sink, value, s, opts, parquet.DEFAULT_ENCODE_OPTIONS, plan, allocator)
 	case sheet.Spec:   return sheet.marshal_to(sink, value, s, opts, plan, allocator)
+	case dotenv.Spec:  return dotenv.marshal_to(sink, value, s, opts, plan, allocator)
 	case nil:
 	}
 	return tape.Bad_Option{"to"}
@@ -459,6 +465,9 @@ check_schema :: proc(src: []u8, spec: Spec, plan: ^schema_check.Plan, opts := sc
 	case sheet.Spec:
 		if has_dsv || has_yaml || has_xml { return {valid = false, err = {kind = .Bad_Option, keyword = "format"}} }
 		return sheet.check(src, plan, s, opts, sink, allocator, sheet_opts)
+	case dotenv.Spec:
+		if has_dsv || has_yaml || has_xml || has_sheet { return {valid = false, err = {kind = .Bad_Option, keyword = "format"}} }
+		return dotenv.check(src, plan, s, opts, sink, allocator)
 	case nil:
 	}
 	return {valid = false, err = {kind = .Bad_Option, keyword = "spec"}}
@@ -540,6 +549,7 @@ same_edit_family :: proc "contextless" (base, target: Spec) -> bool {
 	case html.Spec:
 		t, ok := target.(html.Spec)
 		return ok && b == t
+	case dotenv.Spec:  _, ok := target.(dotenv.Spec); return ok
 	case nil:
 	}
 	return false
@@ -570,6 +580,7 @@ commit_same_family :: proc(ov: ^edit.Overlay, resolved: Spec, eff_opts: edit.Opt
 	case arrow.Spec:   return arrow.commit(ov, s, eff_opts, allocator)
 	case parquet.Spec: return parquet.commit(ov, s, eff_opts, allocator)
 	case sheet.Spec:   return sheet.commit(ov, s, eff_opts, allocator)
+	case dotenv.Spec:  return dotenv.commit(ov, s, eff_opts, allocator)
 	case nil:
 	}
 	return {}, tape.Bad_Option{"target"}
@@ -589,6 +600,7 @@ commit_same_family_document :: proc(ov: ^edit.Overlay, resolved: Spec, eff_opts:
 	case arrow.Spec:   return arrow.commit_document(ov, s, eff_opts, allocator)
 	case parquet.Spec: return parquet.commit_document(ov, s, eff_opts, allocator)
 	case sheet.Spec:   return sheet.commit_document(ov, s, eff_opts, allocator)
+	case dotenv.Spec:  return dotenv.commit_document(ov, s, eff_opts, allocator)
 	case nil:
 	}
 	return {}, {}, tape.Bad_Option{"target"}
@@ -630,6 +642,10 @@ commit_cross_format :: proc(ov: ^edit.Overlay, base_spec: Spec, has_base: bool, 
 	}
 
 	wopts := ops_write.Options{indent = eff_opts.indent, tab = eff_opts.tab}
+	if _, is_dotenv := resolved.(dotenv.Spec); is_dotenv {
+		wopts.indent = 0
+		wopts.tab = false
+	}
 	if _, is_yaml := resolved.(yaml.Spec); is_yaml {
 		wopts.format = yaml_opts
 	}

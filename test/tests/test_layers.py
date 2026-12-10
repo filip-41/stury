@@ -19,16 +19,17 @@ class LayersTest(unittest.TestCase):
         path.write_text(text, encoding="utf-8")
 
     def test_is_format_classifies_formats_and_excludes_non_formats(self) -> None:
-        for fmt in ("formats/json", "formats/dsv", "formats/cbor", "formats/msgpack", "formats/toml", "formats/xml", "formats/html", "formats/yaml", "src/formats/json"):
+        for fmt in ("formats/json", "formats/dsv", "formats/cbor", "formats/msgpack", "formats/toml", "formats/xml", "formats/html", "formats/yaml", "formats/dotenv", "src/formats/json"):
             self.assertTrue(is_format(fmt), fmt)
         for non_fmt in (
             "render", "unknown", "host", "testkit", "testkit/util", "testkit/mock", "formats/json/test",
             "cli", "capi", "engine", "stury", "lang/jq", "lang/jsonpath",
             "lib/base/kernel", "lib/core/tape", "lib/core/docbuf", "lib/ops/build",
-            "lib/schema/model", "lib/query", "lib/codec/binary", "lib/codec/markup",
+            "lib/schema/model", "lib/query", "lib/codec/binary", "lib/codec/config", "lib/codec/markup",
         ):
             self.assertFalse(is_format(non_fmt), non_fmt)
         self.assertTrue(is_codec("lib/codec/binary"))
+        self.assertTrue(is_codec("lib/codec/config"))
         self.assertTrue(is_codec("lib/codec/markup"))
         self.assertFalse(is_codec("lib/codec/unknown"))
         self.assertFalse(is_codec("formats/cbor"))
@@ -41,10 +42,12 @@ class LayersTest(unittest.TestCase):
             self._write(root, "src/lib/ops/write/ok.odin", 'package write\nimport "stury:lib/core/docbuf"\n')
             self._write(root, "src/lib/codec/binary/ok.odin", 'package binary\nimport "stury:lib/core/tape"\nimport "stury:lib/ops/build"\nimport "stury:lib/ops/edit"\nimport "stury:lib/schema/rules"\n')
             self._write(root, "src/lib/codec/markup/ok.odin", 'package markup\nimport "stury:lib/core/tape"\nimport "stury:lib/ops/edit"\nimport "stury:lib/ops/typed"\n')
+            self._write(root, "src/lib/codec/config/ok.odin", 'package config\nimport "stury:lib/core/tape"\nimport "stury:lib/ops/write"\n')
             self._write(root, "src/formats/cbor/ok.odin", 'package cbor\nimport "stury:lib/codec/binary"\n')
             self._write(root, "src/formats/msgpack/ok.odin", 'package msgpack\nimport "stury:lib/codec/binary"\n')
             self._write(root, "src/formats/xml/ok.odin", 'package xml\nimport "stury:lib/codec/markup"\n')
             self._write(root, "src/formats/html/ok.odin", 'package html\nimport "stury:lib/codec/markup"\n')
+            self._write(root, "src/formats/dotenv/ok.odin", 'package dotenv\nimport "stury:lib/codec/config"\n')
 
             # Disallowed edges across docbuf, codecs, and cross-family/non-family formats.
             self._write(root, "src/lib/core/docbuf/bad_hook.odin", 'package docbuf\nimport "stury:lib/core/hook"\n')

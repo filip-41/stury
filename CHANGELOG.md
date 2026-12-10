@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Formats
+
+- Added native `dotenv` (`.env`, `.env.*`) format support across `stury:formats/dotenv`, shared `stury:lib/codec/config`, `stury:engine`, `stury:capi` (`STURY_FORMAT_DOTENV`), `stury:stury`, and CLI (`--from dotenv|env`, `--to dotenv|env`, `fmt`, lossless byte-preserving `edit`, `check`, `diff`, `serve`), with zero-allocation streaming `validate`, partial `scan`, and single-allocation fast writing.
+
 ## 0.4.3 (2026-12-09)
 
 ### Performance & Memory

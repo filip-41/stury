@@ -219,6 +219,10 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 			serve_write_error(w, id_raw, "INVALID_REQUEST", `"tab" and positive "indent" cannot be combined with ndjson output`, alloc = alloc)
 			return
 		}
+		if te.family == .Dotenv && (tab || (has_indent && indent > 0)) {
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `"tab" and positive "indent" cannot be combined with dotenv output`, alloc = alloc)
+			return
+		}
 	}
 
 	bguard: Locked_Allocator
@@ -259,7 +263,7 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 		eff_indent := u8(0) if compact else u8(max(indent, 0))
 		eff_tab := tab && !compact
 		te, _ := engine.entry_of_spec(to_spec)
-		if te.family == .Toml && !has_indent && !tab {
+		if (te.family == .Toml || te.family == .Dotenv || te.family == .Dsv) && !has_indent && !tab {
 			eff_indent = 0
 		}
 		wopts := engine.Write_Options{

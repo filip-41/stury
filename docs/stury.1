@@ -1,6 +1,6 @@
 .TH STURY 1 "2026-12-09" "stury 0.4.3" "General Commands Manual"
 .SH NAME
-stury \- multi\-format data processor for JSON, YAML, TOML, XML, HTML,
+stury \- multi\-format data processor for JSON, YAML, TOML, dotenv, XML, HTML,
 CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .SH SYNOPSIS
 .B stury
@@ -325,7 +325,7 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .B stury
 evaluates jq 1.8.2 filters, stateless SQL queries, RFC 9535 JSONPath
 queries, W3C XPath 1.0 queries, and CSS selector queries over JSON, JSONC, JSON5, NDJSON, RFC 7464 JSON text sequences,
-CSV, TSV, plain DSV, TOML (1.0 and 1.1, defaulting to 1.1), YAML 1.2,
+CSV, TSV, plain DSV, TOML (1.0 and 1.1, defaulting to 1.1), dotenv, YAML 1.2,
 XML 1.0, HTML5, CBOR, MessagePack, Apache Arrow IPC, Apache Parquet,
 Excel (XLSX), and OpenDocument (ODS).
 It accepts jq 1.8.2's standard command\-line options (excluding
@@ -508,7 +508,7 @@ Supported values: \fBjson\fR (default), \fBjsonc\fR, \fBjson5\fR,
 \fBndjson\fR (\fBjsonl\fR, \fBldjson\fR, \fBjsonlines\fR),
 \fBjson\-seq\fR (\fBjsonseq\fR, \fBrfc7464\fR), \fBcsv\fR, \fBtsv\fR,
 \fBplain\fR (\fBdsv\fR), \fBtoml\fR (\fBtoml:1.1\fR, the default),
-\fBtoml:1.0\fR (\fBtoml1.0\fR), \fByaml\fR (\fByml\fR, \fByaml:1.2\fR),
+\fBtoml:1.0\fR (\fBtoml1.0\fR), \fBdotenv\fR (\fBenv\fR), \fByaml\fR (\fByml\fR, \fByaml:1.2\fR),
 \fByaml:merge\fR, \fBxml\fR (\fBxml1.0\fR), \fBhtml\fR (\fBhtm\fR,
 \fBhtml5\fR), \fBhtml:fragment\fR, \fBcbor\fR, \fBcbor:preferred\fR,
 \fBcbor:deterministic\fR, \fBcbor:length_first\fR, \fBmsgpack\fR
@@ -520,7 +520,7 @@ Without \fB\-\-from\fR, each named file's extension picks the format
 (\fB.json\fR, \fB.jsonc\fR, \fB.json5\fR,
 \fB.ndjson\fR/\fB.jsonl\fR/\fB.ldjson\fR/\fB.jsonlines\fR,
 \fB.jsonseq\fR, \fB.csv\fR, \fB.tsv\fR/\fB.tab\fR, \fB.dsv\fR,
-\fB.toml\fR, \fB.yaml\fR/\fB.yml\fR,
+\fB.toml\fR, \fB.env\fR/\fB.env.*\fR, \fB.yaml\fR/\fB.yml\fR,
 \fB.xml\fR/\fB.xhtml\fR/\fB.svg\fR/\fB.rss\fR/\fB.atom\fR/\fB.plist\fR,
 \fB.html\fR/\fB.htm\fR, \fB.cbor\fR, \fB.msgpack\fR/\fB.mpk\fR,
 \fB.arrow\fR/\fB.feather\fR/\fB.ipc\fR, \fB.arrows\fR,

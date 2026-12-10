@@ -16,7 +16,7 @@ odin build . -collection:stury=vendor/stury/src -o:speed
 
 You can import either:
 
-- **Per-format packages** (`stury:formats/json`, `stury:formats/dsv`, `stury:formats/toml`, `stury:formats/yaml`, `stury:formats/xml`, `stury:formats/html`, `stury:formats/cbor`, `stury:formats/msgpack`, `stury:formats/arrow`, `stury:formats/parquet`, `stury:formats/sheet`): each re-exports the document, path, record, error, and typed types you need, and when passed a constant `Spec`, lets the linker dead-strip every other spec and format.
+- **Per-format packages** (`stury:formats/json`, `stury:formats/dsv`, `stury:formats/toml`, `stury:formats/dotenv`, `stury:formats/yaml`, `stury:formats/xml`, `stury:formats/html`, `stury:formats/cbor`, `stury:formats/msgpack`, `stury:formats/arrow`, `stury:formats/parquet`, `stury:formats/sheet`): each re-exports the document, path, record, error, and typed types you need, and when passed a constant `Spec`, lets the linker dead-strip every other spec and format.
 - **The unified facade** (`stury:stury`): dynamically dispatches across all registered formats via `stury:engine`, adding format detection, cross-format conversion (`stury.format`), diffing, schema checking, CSS selection, table/Markdown rendering, and jq/JSONPath evaluation.
 
 ## Quick start
@@ -86,6 +86,7 @@ main :: proc() {
 | `stury:formats/json` | JSON (RFC 8259), JSONC, and JSON5 |
 | `stury:formats/dsv` | CSV (RFC 4180), TSV, and plain delimited text |
 | `stury:formats/toml` | TOML 1.0 and TOML 1.1 |
+| `stury:formats/dotenv` | `.env` configuration files (`export`, single/double/backtick quotes, `#` comments, lossless edits) |
 | `stury:formats/yaml` | YAML 1.2 and YAML 1.1 (`core`, `json`, `failsafe`, `1.1` dialects; `<<` merge keys; multi-document streams) |
 | `stury:formats/xml` | XML 1.0 5th Ed. with namespaces, internal DTD subsets, and CSS selectors |
 | `stury:formats/html` | WHATWG HTML5 document and fragment parser/serializer with CSS selectors |
@@ -117,6 +118,7 @@ Each format package defines a `Spec` enum, all combined in `stury.Spec` (`engine
 | `stury:formats/json` | `.Json` (RFC 8259), `.Jsonc`, `.Json5` |
 | `stury:formats/dsv` | `.Csv`, `.Tsv`, `.Plain` |
 | `stury:formats/toml` | `.Toml_1_0`, `.Toml_1_1` (default) |
+| `stury:formats/dotenv` | `.Dotenv` |
 | `stury:formats/yaml` | `.Yaml_1_2`, `.Yaml_Merge` |
 | `stury:formats/xml` | `.Xml` |
 | `stury:formats/html` | `.Html`, `.Fragment` |

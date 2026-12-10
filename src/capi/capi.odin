@@ -39,6 +39,7 @@ STURY_FORMAT_ARROW_STREAM       :: u32(20)
 STURY_FORMAT_PARQUET            :: u32(21)
 STURY_FORMAT_XLSX               :: u32(22)
 STURY_FORMAT_ODS                :: u32(23)
+STURY_FORMAT_DOTENV             :: u32(24)
 FORMAT_UNKNOWN :: u32(255)
 
 STURY_CAP_REWALK       :: u32(1) << 0
@@ -104,7 +105,7 @@ Arena :: struct {
 Emit_Fn :: #type proc "c" (ctx: rawptr, bytes: [^]u8, n: c.size_t) -> bool
 Jsonpath_Emit_Fn :: #type proc "c" (ctx: rawptr, bytes: [^]u8, n: c.size_t, norm_path: [^]u8, norm_path_len: c.size_t) -> bool
 
-#assert(len(engine.Format_Id) == 24)
+#assert(len(engine.Format_Id) == 25)
 #assert(len(tape.Cap) == 6)
 #assert(len(tape.Fact_Kind) == 17)
 #assert(tape.COMMENTS == {.Comment, .Comment_Inline, .Comment_Foot})
@@ -162,7 +163,7 @@ parse_input_and_format :: proc "contextless" (src: [^]u8, n: c.size_t, fmt_id: u
 // Explicit stable mappings between C ABI constants and internal Odin enums/bit_sets so
 // reordering internal Odin enum variants can never silently break the C ABI.
 @(private = "file", rodata)
-C_TO_FORMAT_ID := [24]engine.Format_Id {
+C_TO_FORMAT_ID := [25]engine.Format_Id {
 	STURY_FORMAT_JSON               = .Json,
 	STURY_FORMAT_JSONC              = .Jsonc,
 	STURY_FORMAT_JSON5              = .Json5,
@@ -187,6 +188,7 @@ C_TO_FORMAT_ID := [24]engine.Format_Id {
 	STURY_FORMAT_PARQUET            = .Parquet,
 	STURY_FORMAT_XLSX               = .Xlsx,
 	STURY_FORMAT_ODS                = .Ods,
+	STURY_FORMAT_DOTENV             = .Dotenv,
 }
 
 #assert(len(C_TO_FORMAT_ID) == len(engine.Format_Id))

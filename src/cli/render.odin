@@ -133,6 +133,7 @@ make_write_opts :: proc(o: ^Options, sp: engine.Spec, indent_val: i8) -> engine.
 		return {sort_keys = o.sort_keys}
 	case .Yaml:    return {indent = ind, tab = tab, sort_keys = o.sort_keys, ascii = o.ascii, format = tape.Yaml_Options{dialect = o.yaml_schema} if o.yaml_schema_set else nil}
 	case .Html:    return {indent = ind, tab = tab, ascii = o.ascii}
+	case .Dotenv:  return {sort_keys = o.sort_keys, ascii = o.ascii}
 	}
 	return {}
 }

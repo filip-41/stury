@@ -47,6 +47,7 @@ FORMAT_ID_MSGPACK :: Format_Id(18) // 18..19: Msgpack, Compact
 FORMAT_ID_ARROW   :: Format_Id(20) // 20..21: File, Stream
 FORMAT_ID_PARQUET :: Format_Id(22) // 22: Parquet
 FORMAT_ID_SHEET   :: Format_Id(23) // 23..24: Xlsx, Ods
+FORMAT_ID_DOTENV  :: Format_Id(25) // 25: Dotenv
 
 // Reports whether `f`'s plain unflagged `.Number` tokens use standard ASCII decimal spelling
 // (safe for fast decimal classification without calling `f.number`).

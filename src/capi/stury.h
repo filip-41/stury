@@ -95,6 +95,7 @@ enum {
     STURY_FORMAT_PARQUET            = 21,
     STURY_FORMAT_XLSX               = 22,
     STURY_FORMAT_ODS                = 23,
+    STURY_FORMAT_DOTENV             = 24,
     STURY_FORMAT_UNKNOWN            = 255
 };
 

@@ -7,10 +7,11 @@ from .graph import IMPORT_RE, iter_root_odin_files, stripped_text
 from .targets import REPO_ROOT
 
 LAYERS = ["lib/base", "lib/core", "lib/ops", "lib/schema", "lib/query"]
-CODECS = frozenset({"lib/codec/binary", "lib/codec/markup"})
+CODECS = frozenset({"lib/codec/binary", "lib/codec/config", "lib/codec/markup"})
 FORMATS = frozenset({
     "formats/arrow",
     "formats/cbor",
+    "formats/dotenv",
     "formats/dsv",
     "formats/html",
     "formats/json",
@@ -26,6 +27,7 @@ FORMAT_CODECS = {
     "formats/msgpack": "lib/codec/binary",
     "formats/xml": "lib/codec/markup",
     "formats/html": "lib/codec/markup",
+    "formats/dotenv": "lib/codec/config",
 }
 QUERY_FRONTENDS = {"lang/jq", "lang/jsonpath", "lang/sql", "lang/xpath"}
 RENDER = "render"

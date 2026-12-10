@@ -6,6 +6,7 @@ import "core:strings"
 import "core:unicode/utf8"
 import "stury:formats/arrow"
 import "stury:formats/cbor"
+import "stury:formats/dotenv"
 import "stury:formats/dsv"
 import "stury:formats/html"
 import "stury:formats/json"
@@ -121,8 +122,10 @@ strip_compression_suffix :: proc "contextless" (path: string) -> (stripped: stri
 	ext := path[last_dot + 1:]
 	for s in COMP_SUFFIXES {
 		if ascii_eq_fold(ext, s.ext) {
-			_, inner_dot := path_ext_bounds(path[:last_dot])
-			return path[:last_dot] if inner_dot > base_start else path, s.kind
+			stem := path[:last_dot]
+			_, inner_dot := path_ext_bounds(stem)
+			is_dotenv := ascii_eq_fold(path[base_start:last_dot], ".env")
+			return stem if (inner_dot > base_start || is_dotenv) else path, s.kind
 		}
 	}
 	return path, .None
@@ -135,6 +138,11 @@ format_of_path :: proc "contextless" (path: string) -> (entry: Format_Entry, fra
 	base := clean[base_start:]
 	if ascii_eq_fold(base, "uv.lock") || ascii_eq_fold(base, "Cargo.lock") {
 		if e, found := entry_of_id(.Toml_1_1); found {
+			return e, e.default_framing, true
+		}
+	}
+	if ascii_eq_fold(base, ".env") {
+		if e, found := entry_of_id(.Dotenv); found {
 			return e, e.default_framing, true
 		}
 	}
@@ -152,6 +160,11 @@ format_of_path :: proc "contextless" (path: string) -> (entry: Format_Entry, fra
 				f := json_framing_for_tag(ext, e.default_framing) if .Json_Tag_Framing in e.caps else e.default_framing
 				return e, f, true
 			}
+		}
+	}
+	if len(base) > 5 && ascii_eq_fold(base[:5], ".env.") {
+		if e, found := entry_of_id(.Dotenv); found {
+			return e, e.default_framing, true
 		}
 	}
 	return {}, .Single, false
@@ -232,17 +245,20 @@ detect_format :: proc(src: []u8, allocator := context.allocator) -> (entry: Form
 		}
 	}
 
+	tried_toml := false
 	if first == '[' {
 		tried_json = true
 		if e, fr, hit := detect_json_family(src, allocator); hit {
 			return e, fr, true
 		}
+		tried_toml = true
 		if e, fr, hit := detect_toml(src, allocator); hit {
 			return e, fr, true
 		}
 	}
 
 	if first == '#' {
+		tried_toml = true
 		if e, fr, hit := detect_toml(src, allocator); hit {
 			return e, fr, true
 		}
@@ -256,10 +272,14 @@ detect_format :: proc(src: []u8, allocator := context.allocator) -> (entry: Form
 		}
 	}
 
-	if looks_like_toml(src[p:]) {
+	if !tried_toml && looks_like_toml(src[p:]) {
 		if e, fr, hit := detect_toml(src, allocator); hit {
 			return e, fr, true
 		}
+	}
+
+	if looks_like_dotenv(src[p:]) && dotenv.validate(src, .Dotenv, {}, allocator) == nil {
+		return entry_of_detect(.Dotenv, .Single)
 	}
 
 	if dsv_id, hit := detect_dsv_spec(src[p:]); hit {
@@ -272,6 +292,37 @@ detect_format :: proc(src: []u8, allocator := context.allocator) -> (entry: Form
 		return {}, .Single, false
 	}
 	return detect_json_family(src, allocator)
+}
+
+@(private = "file")
+skip_leading_hash_lines :: proc "contextless" (s: []u8) -> []u8 {
+	p := 0
+	for p < len(s) {
+		for p < len(s) && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r') {
+			p += 1
+		}
+		if p < len(s) && s[p] == '#' {
+			for p < len(s) && s[p] != '\n' && s[p] != '\r' {
+				p += 1
+			}
+			continue
+		}
+		break
+	}
+	return s[p:]
+}
+
+@(private = "file")
+looks_like_dotenv :: proc "contextless" (s: []u8) -> bool {
+	body := skip_leading_hash_lines(s)
+	if len(body) == 0 {
+		return false
+	}
+	if len(body) >= 7 && string(body[:6]) == "export" && (body[6] == ' ' || body[6] == '\t') {
+		return true
+	}
+	head := string(body[:min(len(body), 1024)])
+	return strings.index_byte(head, '=') >= 0
 }
 
 @(private = "file")

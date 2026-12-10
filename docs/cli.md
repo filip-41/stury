@@ -183,7 +183,7 @@ jq's deprecated `--argfile` flag and internal test/debug flags (`--run-tests`, `
 | `--from FORMAT` | Input format (default `json`, or inferred from file extension). |
 | `--to FORMAT` | Output format (default `json`; `fmt` defaults to the input format). Also accepts `table` and `markdown` (`md`). |
 | `--seq` | Read/write RFC 7464 JSON text sequences (`0x1E`-delimited records). Applies to JSON input only. Matching RFC 7464 and `jq --seq`, query mode warns and ignores malformed/abandoned records (exit `0`, or `4` under `-e` with no output), whereas `stury check --seq` strictly validates and exits `5`. |
-| `--dups POLICY` | Duplicate object/map key handling: `default` (format default), `last`, `first`, `all`, or `refuse`. Default semantics by context: **JSON / JSONC / JSON5 / NDJSON / YAML / CBOR (`cbor`, `cbor-preferred`) / MessagePack** default to last-wins in query and `check` (pass `--dups refuse` to fail on duplicates; `cbor:deterministic` and `cbor:length_first` enforce unique canonical key ordering); **TOML / CSV & TSV header columns** refuse duplicate keys/headers by default (pass `--dups last` or `--dups first` explicitly to allow duplicate CSV headers). Under `all`, `fmt` and `check` preserve all duplicate keys, while query evaluation follows jq's unique-key map semantics (last value wins) consistently across JSON and `--to` targets. |
+| `--dups POLICY` | Duplicate object/map key handling: `default` (format default), `last`, `first`, `all`, or `refuse`. Default semantics by context: **JSON / JSONC / JSON5 / NDJSON / YAML / dotenv / CBOR (`cbor`, `cbor-preferred`) / MessagePack** default to last-wins in query and `check` (pass `--dups refuse` to fail on duplicates; `cbor:deterministic` and `cbor:length_first` enforce unique canonical key ordering); **TOML / CSV & TSV header columns** refuse duplicate keys/headers by default (pass `--dups last` or `--dups first` explicitly to allow duplicate CSV headers). Under `all`, `fmt` and `check` preserve all duplicate keys, while query evaluation follows jq's unique-key map semantics (last value wins) consistently across JSON and `--to` targets. |
 
 #### Supported formats
 
@@ -198,6 +198,7 @@ Format names are case-insensitive. When `--from` is omitted, each named file's e
 | JSON5 | `json5`, `json-5`, `json_5` | `.json5` | JSON5 grammar (unquoted keys, single quotes, hex/Inf/NaN, comments, trailing commas). |
 | TOML 1.1 | `toml`, `toml:1.1`, `toml1.1`, `toml-1.1`, `toml_1_1` | `.toml` | Default TOML spec is **1.1**. Top-level value must be an object/table. |
 | TOML 1.0 | `toml1.0`, `toml:1.0`, `toml-1.0`, `toml_1_0` | — | Strict TOML 1.0 grammar. |
+| dotenv | `dotenv`, `env` | `.env`, `.env.*`, `.env` extension | Flat key-value `.env` files (`export`, single/double/backtick quotes, `#` comments, last-wins duplicates, lossless edits). |
 | YAML 1.2 | `yaml`, `yml`, `yaml:1.2`, `yaml1.2`, `yaml-1.2`, `yaml_1_2` | `.yaml`, `.yml` | YAML 1.2 with multi-document (`---`) support. Default schema is `core`. |
 | YAML 1.2 (merge) | `yaml:merge`, `yaml-merge`, `yaml_merge` | — | YAML 1.2 with `<<` merge keys enabled (equivalent to `--from yaml --merge-keys`). |
 | CSV | `csv` | `.csv` | RFC 4180 comma-separated table (header row by default). |

@@ -1,6 +1,7 @@
 package stury_tests
 
 import "core:testing"
+import "stury:formats/dotenv"
 import "stury:formats/dsv"
 import "stury:formats/html"
 import "stury:formats/json"
@@ -31,6 +32,8 @@ a_text_changes_format :: proc(t: ^testing.T) {
 		{"<r><a>1</a><!-- c --></r>", xml.Spec.Xml, toml.Spec.Toml_1_0, "[r]\na = \"1\" # c \n"},
 		{"a: 1\nb:\n  - 2\n  - 3\n", yaml.Spec.Yaml_1_2, json.Spec.Json, `{"a":1,"b":[2,3]}`},
 		{"<!DOCTYPE html><html><body><p>ok</p></body></html>", html.Spec.Html, json.Spec.Json, `{"html":{"head":null,"body":{"p":"ok"}}}`},
+		{"# top\nexport APP_ENV=prod\nPORT=8080 # tail\n", dotenv.Spec.Dotenv, json.Spec.Jsonc, "{// top\n\"APP_ENV\":\"prod\",\"PORT\":\"8080\"// tail\n}"},
+		{`{"APP_ENV":"prod","PORT":8080}`, json.Spec.Json, dotenv.Spec.Dotenv, "APP_ENV=prod\nPORT=8080\n"},
 	}
 	for c, k in cases {
 		text, _, err := stury.format(transmute([]u8)c.src, c.from, c.to)

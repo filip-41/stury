@@ -386,7 +386,7 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 }
 
 @(private = "file")
-HELP_MAIN_HEAD :: "stury - JSON, JSONC, JSON5, TOML, XML, CSV/TSV, CBOR, YAML, HTML, MessagePack, Arrow, Parquet, XLSX, and ODS processor [version " + VERSION + "]\n" +
+HELP_MAIN_HEAD :: "stury - JSON, JSONC, JSON5, TOML, dotenv, XML, CSV/TSV, CBOR, YAML, HTML, MessagePack, Arrow, Parquet, XLSX, and ODS processor [version " + VERSION + "]\n" +
 `Usage:  stury [options] <jq filter> [file...]
         stury --sql [options] <sql> [file...]
         stury --jsonpath [options] <jsonpath> [file...]
@@ -484,7 +484,7 @@ HELP_SERVE_FOOT :: `Note: Binds owner-only (0600) and denies file paths, jq impo
 @(private = "file")
 HELP_SQL :: `Usage: stury --sql [options] <sql> [file...]
 Run stateless SQL queries over JSON, NDJSON, CSV/TSV, Parquet, Arrow, XLSX/ODS,
-YAML, TOML, XML, HTML, CBOR, and MessagePack inputs.
+YAML, TOML, dotenv, XML, HTML, CBOR, and MessagePack inputs.
 
 Tables & bindings:
   _ or input        Default input table (array of rows or record stream)

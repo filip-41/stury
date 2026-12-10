@@ -2,6 +2,7 @@ package engine
 
 import "stury:formats/arrow"
 import "stury:formats/cbor"
+import "stury:formats/dotenv"
 import "stury:formats/dsv"
 import "stury:formats/html"
 import "stury:formats/json"
@@ -29,6 +30,7 @@ Family :: enum u8 {
 	Arrow,
 	Parquet,
 	Sheet,
+	Dotenv,
 }
 
 Format_Id :: enum u8 {
@@ -56,6 +58,7 @@ Format_Id :: enum u8 {
 	Parquet,
 	Xlsx,
 	Ods,
+	Dotenv,
 }
 
 Spec :: union {
@@ -70,6 +73,7 @@ Spec :: union {
 	arrow.Spec,
 	parquet.Spec,
 	sheet.Spec,
+	dotenv.Spec,
 }
 
 Framing :: enum u8 {
@@ -165,6 +169,7 @@ FORMAT_META := [Format_Id]Format_Meta {
 	.Parquet            = {.Parquet, .Parquet, parquet.Spec.Parquet, tape.FORMAT_ID_PARQUET + 0, "parquet", "Apache Parquet", {"pq", "parq"}, {"parquet", "pq", "parq"}, .Elements, true, true, false, false, {.Columnar_Buffered_Write, .Parallel_Elements}},
 	.Xlsx               = {.Xlsx, .Sheet, sheet.Spec.Xlsx, tape.FORMAT_ID_SHEET + 0, "xlsx", "Excel (XLSX)", {"excel"}, {"xlsx"}, .Elements, true, true, false, false, {.Columnar_Buffered_Write}},
 	.Ods                = {.Ods, .Sheet, sheet.Spec.Ods, tape.FORMAT_ID_SHEET + 1, "ods", "OpenDocument Spreadsheet (ODS)", {"opendocument", "odf"}, {"ods"}, .Elements, true, true, false, false, {.Columnar_Buffered_Write}},
+	.Dotenv             = {.Dotenv, .Dotenv, dotenv.Spec.Dotenv, tape.FORMAT_ID_DOTENV, "dotenv", "dotenv", {"env"}, {"env"}, .Single, true, false, false, false, {.Single_Doc_Write}},
 }
 
 to_tape_framing :: proc "contextless" (f: Framing) -> (tf: tape.Framing, framed: bool) {
@@ -221,6 +226,7 @@ format_handle_of_id :: proc "contextless" (id: Format_Id) -> ^tape.Format {
 	case .Parquet:            return parquet.as(.Parquet)
 	case .Xlsx:               return sheet.as(.Xlsx)
 	case .Ods:                return sheet.as(.Ods)
+	case .Dotenv:             return dotenv.as(.Dotenv)
 	}
 	return nil
 }
@@ -252,6 +258,7 @@ reads_of_id :: proc "contextless" (id: Format_Id) -> ^tape.Reads {
 	case .Parquet:            return parquet.reads(.Parquet)
 	case .Xlsx:               return sheet.reads(.Xlsx)
 	case .Ods:                return sheet.reads(.Ods)
+	case .Dotenv:             return dotenv.reads(.Dotenv)
 	}
 	return nil
 }

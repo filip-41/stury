@@ -727,6 +727,13 @@ refusal_reason_text :: proc(e: engine.Write_Refused, doc: ^tape.Document, to: en
 		if e.node == root && (nk == .Array || nk == .Object) {
 			return "Parquet requires at least one column (cannot infer schema from empty input)"
 		}
+	case .Dotenv:
+		if e.node == root && nk != .Object { return "dotenv root must be an object" }
+		if e.node != root && (nk == .Array || nk == .Object) { return "dotenv supports flat scalar key-value pairs only" }
+		if ((nk == .String || nk == .Plain) && doc.nodes[e.node].role == .Key) || (e.node == root && nk == .Object) {
+			return "invalid dotenv variable name"
+		}
+		if nk == .Number { return "non-finite number cannot be represented in dotenv" }
 	case .Cbor, .Msgpack, .Arrow:
 	}
 	return msgs[e.why]
