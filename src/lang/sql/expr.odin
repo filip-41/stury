@@ -399,7 +399,7 @@ eval_expr :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (res: query.Value, ok: bool) {
 				return query.retain(pv.value), true
 			}
 		}
-		return query.NULL, true
+		return ec_fail_unbound_param(ec, e.param_name)
 
 	case .Path:
 		return eval_path(ec, e)

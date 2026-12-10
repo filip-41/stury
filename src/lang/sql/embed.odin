@@ -103,7 +103,7 @@ sql_embed_compose_plan :: proc(_: rawptr, handle: rawptr, out_need: query.Source
 
 @(private = "file")
 sql_embed_static_paths :: proc(_: rawptr, handle: rawptr, allocator: runtime.Allocator) -> ([]query.Demand_Path, runtime.Allocator_Error) {
-	return static_paths((^Program)(handle), allocator)
+	return static_paths((^Program)(handle), allocator, include_single_aux = false)
 }
 
 @(private = "file")

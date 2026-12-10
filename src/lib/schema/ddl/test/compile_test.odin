@@ -439,4 +439,14 @@ test_cross_column_checks_and_table_count :: proc(t: ^testing.T) {
 		testing.expect_value(t, strict.kind, ddl.Error_Kind.Bad_Check)
 		ddl.error_destroy(&strict)
 	}
+
+	// Negated cross-column comparison: `CHECK (NOT (a >= b))` lowers to `a < b`.
+	{
+		c := must_compile(t, "CREATE TABLE t (a INT, b INT, CHECK (NOT (a >= b)));")
+		defer destroy(c)
+		testing.expect_value(t, c.meta.uncompiled_checks, 0)
+		expect_row(t, c, `{"a": 1, "b": 5}`, true)
+		expect_row(t, c, `{"a": 5, "b": 1}`, false)
+		expect_row(t, c, `{"a": 5, "b": 5}`, false)
+	}
 }

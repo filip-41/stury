@@ -7,6 +7,7 @@ import "core:strings"
 import "core:testing"
 import "stury:lib/core/tape"
 import "stury:lib/schema/check"
+import "stury:lib/schema/rules"
 import "stury:lib/schema/schema"
 import "stury:testkit/mock"
 import "stury:testkit/util"
@@ -262,4 +263,56 @@ sample_allof_ref_diamond_dag_runs_in_linear_time :: proc(t: ^testing.T) {
 		testing.expect_value(t, written(t, &d), "7")
 	}
 	expect_samples_valid(t, c, out)
+}
+
+@(test)
+sample_and_report_sql_cross_column_checks :: proc(t: ^testing.T) {
+	util.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// 1. `schema.error_message` names the violated CHECK constraint instead of generic "value is not allowed".
+	{
+		msg, err := schema.error_message({kind = .Not_Allowed, keyword = "check", expected = "a < b"})
+		testing.expect(t, err == nil)
+		defer delete(msg)
+		testing.expect_value(t, msg, "check constraint failed: a < b")
+	}
+
+	// 2. Constructive repair lets `schema.sample` satisfy equality (`a = b`) and chained inequalities (`a < b < c < d < e < f`).
+	{
+		desc := rules.Description{allocator = context.allocator}
+		defer rules.description_destroy(&desc)
+
+		col_names := [?]string{"a", "b", "c", "d", "e", "f"}
+		members := make([]rules.Member, len(col_names))
+		for name, i in col_names {
+			nid := rules.Node_Index(len(desc.nodes))
+			append(&desc.nodes, rules.Node{kinds = {.Integer}, array = -1, object = -1})
+			members[i] = {name = name, node = nid, required = true}
+		}
+		obj_idx := i32(len(desc.objects))
+		append(&desc.objects, rules.Object{members = members, additional = rules.NONE, keys = rules.NONE})
+		desc.root = rules.Node_Index(len(desc.nodes))
+		append(&desc.nodes, rules.Node{kinds = {.Object}, array = -1, object = obj_idx})
+
+		checks := make([]rules.Sql_Check, 5)
+		checks[0] = {lhs = "a", rhs = "b", op = .Lt}
+		checks[1] = {lhs = "b", rhs = "c", op = .Lt}
+		checks[2] = {lhs = "c", rhs = "d", op = .Lt}
+		checks[3] = {lhs = "d", rhs = "e", op = .Lt}
+		checks[4] = {lhs = "e", rhs = "f", op = .Eq}
+		desc.ext = rules.Sql_Table_Ext{table_name = "chain", checks = checks}
+
+		c, cerr := schema.compile_description(&desc)
+		defer schema.error_destroy(&cerr)
+		testing.expect_value(t, cerr.kind, schema.Error_Kind.None)
+		defer schema.destroy(c)
+
+		out, serr := schema.sample(&desc, {seed = 1, count = 5})
+		defer schema.error_destroy(&serr)
+		testing.expectf(t, serr.kind == .None, "sql check sample failed: %v (%s)", serr.kind, serr.message)
+		defer samples_destroy(out)
+		testing.expect_value(t, len(out), 5)
+		expect_samples_valid(t, c, out)
+	}
 }

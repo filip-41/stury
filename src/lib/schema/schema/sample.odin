@@ -5,6 +5,7 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
 import "core:mem"
+import "core:strings"
 import "stury:lib/base/regex"
 import "stury:lib/core/docbuf"
 import "stury:lib/core/tape"
@@ -248,17 +249,98 @@ eval_sample :: proc(g: ^Gen, plan: ^check.Plan, v: rules.Value, single_fail: boo
 }
 
 @(private = "file")
+sample_val_cmp :: proc "contextless" (a, b: rules.Value) -> (cmp: int, ok: bool) {
+	if an, aok := a.(rules.Number_Text); aok {
+		if bn, bok := b.(rules.Number_Text); bok {
+			return rules.decimal_compare(rules.decimal_of(an.text), rules.decimal_of(bn.text)), true
+		}
+		return 0, false
+	}
+	if as, aok := a.(string); aok {
+		if bs, bok := b.(string); bok {
+			return strings.compare(as, bs), true
+		}
+		return 0, false
+	}
+	if ab, aok := a.(bool); aok {
+		if bb, bok := b.(bool); bok {
+			return (1 if ab else 0) - (1 if bb else 0), true
+		}
+	}
+	return 0, false
+}
+
+@(private = "file")
+repair_sql_row :: proc(mems: []rules.Member_Value, checks: []rules.Sql_Check) {
+	passes := min(len(checks) * 2, 16)
+	for _ in 0 ..< passes {
+		changed := false
+		for chk in checks {
+			li, ri := -1, -1
+			for m, idx in mems {
+				if m.key == chk.lhs { li = idx }
+				if m.key == chk.rhs { ri = idx }
+			}
+			if li < 0 || ri < 0 || li == ri { continue }
+			cmp, ok := sample_val_cmp(mems[li].value, mems[ri].value)
+			if !ok { continue }
+			switch chk.op {
+			case .Eq:
+				if cmp != 0 {
+					mems[ri].value = mems[li].value
+					changed = true
+				}
+			case .Lt, .Lte:
+				if cmp > 0 {
+					mems[li].value, mems[ri].value = mems[ri].value, mems[li].value
+					changed = true
+				}
+			case .Gt, .Gte:
+				if cmp < 0 {
+					mems[li].value, mems[ri].value = mems[ri].value, mems[li].value
+					changed = true
+				}
+			case .Neq:
+			}
+		}
+		if !changed { break }
+	}
+}
+
+@(private = "file")
+repair_sql_checks :: proc(v: rules.Value, checks: []rules.Sql_Check) {
+	if mems, is_obj := v.([]rules.Member_Value); is_obj {
+		repair_sql_row(mems, checks)
+	} else if arr, is_arr := v.([]rules.Value); is_arr {
+		for el in arr {
+			if el_mems, is_obj2 := el.([]rules.Member_Value); is_obj2 {
+				repair_sql_row(el_mems, checks)
+			}
+		}
+	}
+}
+
+@(private = "file")
 draw_verified :: proc(g: ^Gen, plan: ^check.Plan, opts: Sample_Options) -> bool {
 	depth := min(opts.depth if opts.depth > 0 else 4, 32)
 	tries := opts.tries if opts.tries > 0 else 64
+	sql_checks: []rules.Sql_Check
+	if sext, is_sql := g.d.ext.(rules.Sql_Table_Ext); is_sql {
+		sql_checks = sext.checks
+	}
 	for attempt in 0 ..< tries {
 		g.extra, g.room, g.culprit = attempt / 4, opts.size if opts.size > 0 else 1 << 16, rules.NONE
 		v, drawn := draw_value(g, {{node = g.d.root}}, depth)
 		if !drawn { continue }
 		if opts.invalid {
 			if break_value(g, plan, v) { return true }
-		} else if eval_sample(g, plan, v, false) {
-			return true
+		} else {
+			if len(sql_checks) > 0 {
+				repair_sql_checks(v, sql_checks)
+			}
+			if eval_sample(g, plan, v, false) {
+				return true
+			}
 		}
 	}
 	return opts.invalid && break_value(g, plan, rules.Null{})

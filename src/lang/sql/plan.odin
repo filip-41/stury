@@ -174,19 +174,50 @@ outer_slot_at :: proc(tmap: ^Table_Need_Map, outer_idx: int) -> ^Source_Collecto
 }
 
 @(private = "file")
-record_slot_access :: proc(ds: ^Demand_Set, tmap: ^Table_Need_Map, ti: int, is_outer: bool, steps: []tape.Step, grain: tape.Grain) {
+steps_have_ci :: proc "contextless" (step_ci: []bool) -> bool {
+	for b in step_ci {
+		if b {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+mark_slot_whole_ci :: proc(sc: ^Source_Collector) {
+	if sc == nil {
+		return
+	}
+	sc.whole = true
+	if sc.reason == .None {
+		sc.reason = .Whole_Op
+	}
+}
+
+@(private = "file")
+record_slot_access :: proc(ds: ^Demand_Set, tmap: ^Table_Need_Map, ti: int, is_outer: bool, steps: []tape.Step, grain: tape.Grain, step_ci: []bool = nil) {
+	has_ci := steps_have_ci(step_ci)
+	permissive_ci := has_ci && ds.prog != nil && ds.prog.permissive
 	if is_outer {
 		if ti < 0 {
 			for cur := tmap.outer_map if tmap != nil else nil; cur != nil; cur = cur.outer_map {
 				lim := min(cur.visible_slots, len(cur.slots))
 				for k in 0 ..< lim {
-					add_source_path(ds, &cur.slots[k], nil, steps, grain)
+					if has_ci {
+						mark_slot_whole_ci(&cur.slots[k])
+					} else {
+						add_source_path(ds, &cur.slots[k], nil, steps, grain)
+					}
 				}
 			}
 			return
 		}
 		if sc := outer_slot_at(tmap, ti); sc != nil {
-			add_source_path(ds, sc, nil, steps, grain)
+			if permissive_ci {
+				mark_slot_whole_ci(sc)
+			} else {
+				add_source_path(ds, sc, nil, steps, grain)
+			}
 		} else {
 			ds.main.whole, ds.main.reason = true, .Whole_Op
 			ds.main_doc.whole, ds.main_doc.reason = true, .Whole_Op
@@ -194,19 +225,35 @@ record_slot_access :: proc(ds: ^Demand_Set, tmap: ^Table_Need_Map, ti: int, is_o
 		return
 	}
 	if tmap == nil {
-		add_source_path(ds, &ds.main, nil, steps, grain)
-		add_source_path(ds, &ds.main_doc, nil, steps, grain, insert_all = true)
+		if permissive_ci {
+			mark_slot_whole_ci(&ds.main)
+			mark_slot_whole_ci(&ds.main_doc)
+		} else {
+			add_source_path(ds, &ds.main, nil, steps, grain)
+			add_source_path(ds, &ds.main_doc, nil, steps, grain, insert_all = true)
+		}
 		return
 	}
 	if ti < 0 {
+		// Unqualified case-insensitive columns probe every table in scope at runtime (including tables that
+		// lack the column). Exact-case partial scans would taint on missing keys and cannot retry aux sources
+		// or post-emit streaming records, so request whole rows on candidate slots.
 		for k in 0 ..< len(tmap.slots) {
-			add_source_path(ds, &tmap.slots[k], nil, steps, grain)
+			if has_ci {
+				mark_slot_whole_ci(&tmap.slots[k])
+			} else {
+				add_source_path(ds, &tmap.slots[k], nil, steps, grain)
+			}
 		}
 		// Unqualified paths inside a LATERAL subquery may fall back to visible outer scopes.
 		for cur := tmap.outer_map; cur != nil; cur = cur.outer_map {
 			lim := min(cur.visible_slots, len(cur.slots))
 			for k in 0 ..< lim {
-				add_source_path(ds, &cur.slots[k], nil, steps, grain)
+				if has_ci {
+					mark_slot_whole_ci(&cur.slots[k])
+				} else {
+					add_source_path(ds, &cur.slots[k], nil, steps, grain)
+				}
 			}
 		}
 		return
@@ -214,7 +261,11 @@ record_slot_access :: proc(ds: ^Demand_Set, tmap: ^Table_Need_Map, ti: int, is_o
 	if ti >= len(tmap.slots) {
 		return
 	}
-	add_source_path(ds, &tmap.slots[ti], nil, steps, grain)
+	if permissive_ci {
+		mark_slot_whole_ci(&tmap.slots[ti])
+	} else {
+		add_source_path(ds, &tmap.slots[ti], nil, steps, grain)
+	}
 }
 
 @(private)
@@ -249,7 +300,7 @@ collect_expr_demands :: proc(ds: ^Demand_Set, tmap: ^Table_Need_Map, e: ^Expr, g
 			}
 			return
 		}
-		record_slot_access(ds, tmap, e.table_idx, e.is_outer, e.steps, grain)
+		record_slot_access(ds, tmap, e.table_idx, e.is_outer, e.steps, grain, e.step_ci)
 	case .Is_Null:
 		collect_expr_demands(ds, tmap, e.a, .Exists, depth + 1)
 	case .Is_Bool, .Unary, .Cast:

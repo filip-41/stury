@@ -45,6 +45,11 @@ try_compile_cross_col_check :: proc(c: ^Compiler, idx: Expr_Index) -> (rules.Sql
 		return {}, false
 	}
 	e := c.parsed.exprs[idx]
+	negated := false
+	for e.kind == .Not && e.lhs != NO_EXPR {
+		negated = !negated
+		e = c.parsed.exprs[e.lhs]
+	}
 	if e.kind != .Compare || e.lhs == NO_EXPR || e.rhs == NO_EXPR {
 		return {}, false
 	}
@@ -65,12 +70,12 @@ try_compile_cross_col_check :: proc(c: ^Compiler, idx: Expr_Index) -> (rules.Sql
 	}
 	op: rules.Sql_Cmp_Op
 	switch e.cmp {
-	case .Eq:  op = .Eq
-	case .Neq: op = .Neq
-	case .Lt:  op = .Lt
-	case .Lte: op = .Lte
-	case .Gt:  op = .Gt
-	case .Gte: op = .Gte
+	case .Eq:  op = .Neq if negated else .Eq
+	case .Neq: op = .Eq if negated else .Neq
+	case .Lt:  op = .Gte if negated else .Lt
+	case .Lte: op = .Gt if negated else .Lte
+	case .Gt:  op = .Lte if negated else .Gt
+	case .Gte: op = .Lt if negated else .Gte
 	}
 	lhs_name := c_keep(c, c.tbl.columns[li].name)
 	rhs_name := c_keep(c, c.tbl.columns[ri].name)

@@ -1700,3 +1700,162 @@ sql_ambiguity_hints_budget_division_and_distinct :: proc(t: ^testing.T) {
 		)
 	}
 }
+
+@(test)
+sql_unbound_param_permissive_join_and_static_aux :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Unbound `$param` in expression and LIMIT/OFFSET fails with named parameter error instead of NULL.
+	{
+		for tc in ([?]struct{ query, want_msg: string }{
+			{`SELECT $x AS x`, `unbound SQL parameter '$x'`},
+			{`SELECT 1 LIMIT $lim`, `unbound SQL parameter '$lim'`},
+			{`SELECT 1 OFFSET $off`, `unbound SQL parameter '$off'`},
+		}) {
+			prog, cerr := sql.compile(tc.query)
+			defer sql.destroy_compile_error(&cerr)
+			testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+			defer sql.destroy_program(prog)
+
+			h: query.Heap
+			query.heap_init(&h, context.allocator)
+			defer {
+				query.clear_error(&h)
+				testing.expect_value(t, query.heap_live(&h), u64(0))
+				query.heap_destroy(&h)
+			}
+			run: sql.Run
+			init_end := sql.run_init(&run, prog, &h)
+			defer sql.run_destroy(&run)
+			end := init_end
+			if end == .Done {
+				end = sql.run_doc(&run, query.NULL, false, proc(_: rawptr, _: query.Value) -> bool { return true }, nil)
+			}
+			testing.expect_value(t, end, sql.Run_End.Failed)
+			testing.expect_value(t, sql.run_error_message(&run), tc.want_msg)
+		}
+
+		// Bound `$x` still evaluates normally.
+		run_sql_case(
+			t,
+			`SELECT $x AS x`,
+			`null`,
+			{`{"x":42}`},
+			params_names = {"x"},
+			params_jsons = {"42"},
+		)
+	}
+
+	// 2. Permissive unquoted paths and unqualified multi-table paths request whole rows so partial scans never taint.
+	{
+		p_perm, c_perm := sql.compile(`SELECT a FROM _`, {permissive = true})
+		defer sql.destroy_compile_error(&c_perm)
+		testing.expect_value(t, c_perm.kind, sql.Error_Kind.None)
+		defer sql.destroy_program(p_perm)
+		testing.expect_value(t, p_perm.plan.main.mode, query.Demand_Mode.Whole)
+		testing.expect_value(t, p_perm.doc_plan.main.mode, query.Demand_Mode.Whole)
+
+		p_join, c_join := sql.compile(`SELECT w FROM l JOIN rw ON l.id = rw.id`, {aux_names = {"l", "rw"}})
+		defer sql.destroy_compile_error(&c_join)
+		testing.expect_value(t, c_join.kind, sql.Error_Kind.None)
+		defer sql.destroy_program(p_join)
+		for au in p_join.plan.aux {
+			testing.expect_value(t, au.demand.mode, query.Demand_Mode.Whole)
+		}
+
+		// Unqualified column existing only in right joined table resolves cleanly.
+		run_sql_case(
+			t,
+			`SELECT w FROM l JOIN rw ON l.id = rw.id`,
+			`null`,
+			{`{"w":99}`},
+			copts = {aux_names = {"l", "rw"}},
+			aux_names = {"l", "rw"},
+			aux_jsons = {`[{"id":1,"x":10}]`, `[{"id":1,"w":99}]`},
+		)
+	}
+
+	// 3. Ambiguous unqualified columns across joins fail (exact, case-insensitive, nested, 3-way) unless USING-coalesced.
+	{
+		run_sql_case(
+			t,
+			`SELECT v FROM l JOIN r ON l.id = r.id`,
+			`null`,
+			nil,
+			copts = {aux_names = {"l", "r"}},
+			aux_names = {"l", "r"},
+			aux_jsons = {`[{"id":1,"v":"a"}]`, `[{"id":1,"v":"b"}]`},
+			want_end = .Failed,
+		)
+		run_sql_case(
+			t,
+			`SELECT v FROM l JOIN r ON l.id = r.id`,
+			`null`,
+			nil,
+			copts = {aux_names = {"l", "r"}},
+			aux_names = {"l", "r"},
+			aux_jsons = {`[{"id":1,"v":"a"}]`, `[{"id":1,"V":"b"}]`},
+			want_end = .Failed,
+		)
+		run_sql_case(
+			t,
+			`SELECT v.x FROM l JOIN r ON l.id = r.id`,
+			`null`,
+			nil,
+			copts = {aux_names = {"l", "r"}},
+			aux_names = {"l", "r"},
+			aux_jsons = {`[{"id":1,"v":{"x":1}}]`, `[{"id":1,"v":{"y":2}}]`},
+			want_end = .Failed,
+		)
+		run_sql_case(
+			t,
+			`SELECT v FROM l JOIN r USING (v)`,
+			`null`,
+			{`{"v":"a"}`},
+			copts = {aux_names = {"l", "r"}},
+			aux_names = {"l", "r"},
+			aux_jsons = {`[{"id":1,"v":"a"}]`, `[{"id":1,"v":"a"}]`},
+		)
+	}
+
+	// 4. `static_paths` extracts columns for single file/named `.Aux` tables by default, and skips them when `include_single_aux = false` or on multi-table aux joins.
+	{
+		p_file, c_file := sql.compile(`SELECT nmae FROM 'emp.csv'`)
+		defer sql.destroy_compile_error(&c_file)
+		testing.expect_value(t, c_file.kind, sql.Error_Kind.None)
+		defer sql.destroy_program(p_file)
+
+		paths_on, err_on := sql.static_paths(p_file)
+		testing.expect(t, err_on == nil)
+		defer query.destroy_demand_paths(paths_on, context.allocator)
+		testing.expect_value(t, len(paths_on), 1)
+		if len(paths_on) == 1 && len(paths_on[0].steps) == 1 {
+			nm, is_nm := paths_on[0].steps[0].(tape.Name)
+			testing.expect(t, is_nm && string(nm) == "nmae")
+		}
+
+		paths_off, err_off := sql.static_paths(p_file, context.allocator, include_single_aux = false)
+		testing.expect(t, err_off == nil)
+		defer query.destroy_demand_paths(paths_off, context.allocator)
+		testing.expect_value(t, len(paths_off), 0)
+
+		p_named, c_named := sql.compile(`SELECT nmae FROM emp`, {aux_names = {"emp"}})
+		defer sql.destroy_compile_error(&c_named)
+		testing.expect_value(t, c_named.kind, sql.Error_Kind.None)
+		defer sql.destroy_program(p_named)
+		paths_named, err_named := sql.static_paths(p_named)
+		testing.expect(t, err_named == nil)
+		defer query.destroy_demand_paths(paths_named, context.allocator)
+		testing.expect_value(t, len(paths_named), 1)
+
+		// Multi-table aux join does not attribute columns to a single checked schema.
+		p_multi, c_multi := sql.compile(`SELECT a.id, b.other FROM 'a.csv' a JOIN 'b.csv' b ON a.id = b.id`)
+		defer sql.destroy_compile_error(&c_multi)
+		testing.expect_value(t, c_multi.kind, sql.Error_Kind.None)
+		defer sql.destroy_program(p_multi)
+		paths_multi, err_multi := sql.static_paths(p_multi)
+		testing.expect(t, err_multi == nil)
+		defer query.destroy_demand_paths(paths_multi, context.allocator)
+		testing.expect_value(t, len(paths_multi), 0)
+	}
+}

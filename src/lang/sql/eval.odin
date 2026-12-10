@@ -523,6 +523,10 @@ resolve_limit_param_val :: proc(ec: ^Eval_Ctx, param_name: string, static_val: i
 			}
 		}
 	}
+	if !found {
+		_, _ = ec_fail_unbound_param(ec, param_name)
+		return 0, false
+	}
 	if found && query.type_of(v) == .Number {
 		if iv, ok_i := query.as_i64(v); ok_i && iv >= 0 {
 			return iv, true

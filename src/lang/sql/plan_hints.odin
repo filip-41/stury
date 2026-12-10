@@ -276,7 +276,7 @@ extract_doc_hints :: proc(prog: ^Program, ds: ^Demand_Set, doc_plan: ^query.Plan
 // including paths across `FROM ~jq(...)` / `FROM ~jsonpath(...)`, scalar `~<lang>('...', col)`, and `UNNEST(o.items)`.
 // Caller frees the returned slice with `query.destroy_demand_paths(paths, allocator)`.
 @(require_results)
-static_paths :: proc(prog: ^Program, allocator := context.allocator) -> (paths: []query.Demand_Path, err: runtime.Allocator_Error) {
+static_paths :: proc(prog: ^Program, allocator := context.allocator, include_single_aux := true) -> (paths: []query.Demand_Path, err: runtime.Allocator_Error) {
 	if prog == nil || prog.stmt == nil {
 		return nil, nil
 	}
@@ -286,7 +286,7 @@ static_paths :: proc(prog: ^Program, allocator := context.allocator) -> (paths: 
 	scratch := mem.dynamic_arena_allocator(&scratch_arena)
 
 	raw := make([dynamic]query.Demand_Path, 0, 16, scratch) or_return
-	collect_static_stmt(prog, &raw, prog.stmt, scratch, 0) or_return
+	collect_static_stmt(prog, &raw, prog.stmt, include_single_aux, scratch, 0) or_return
 	if len(raw) == 0 {
 		return nil, nil
 	}
@@ -326,21 +326,37 @@ static_paths :: proc(prog: ^Program, allocator := context.allocator) -> (paths: 
 }
 
 @(private = "file")
-collect_static_stmt :: proc(prog: ^Program, out: ^[dynamic]query.Demand_Path, stmt: ^Select_Stmt, scratch: runtime.Allocator, depth: int) -> runtime.Allocator_Error {
+stmt_has_only_derived_joins :: proc "contextless" (stmt: ^Select_Stmt) -> bool {
+	for j in stmt.joins {
+		if j.table.source != .Unnest && !(j.table.source == .Embed && j.table.embed_src_table >= 0) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+collect_static_stmt :: proc(prog: ^Program, out: ^[dynamic]query.Demand_Path, stmt: ^Select_Stmt, include_single_aux: bool, scratch: runtime.Allocator, depth: int) -> runtime.Allocator_Error {
 	if stmt == nil || depth > DEFAULT_MAX_DEPTH {
 		return nil
 	}
 	for cte in stmt.ctes {
-		collect_static_stmt(prog, out, cte.query, scratch, depth + 1) or_return
+		collect_static_stmt(prog, out, cte.query, include_single_aux, scratch, depth + 1) or_return
 	}
 
 	has_t0_prefix := false
 	t0_prefix: []tape.Step
 	t0_wrap_col := ""
+	single_aux_from := include_single_aux && !prog.reads_main && stmt_has_only_derived_joins(stmt)
 	if stmt.from.source == .Main {
 		has_t0_prefix = true
 		t0_prefix = stmt.from.path
-	} else if stmt.from.source == .Embed && table_embed_uses_main(stmt.from) && stmt.from.embed_idx >= 0 && stmt.from.embed_idx < len(prog.embeds) {
+	} else if stmt.from.source == .Aux && single_aux_from {
+		has_t0_prefix = true
+		t0_prefix = stmt.from.path
+	} else if stmt.from.source == .Embed &&
+		(table_embed_uses_main(stmt.from) || (single_aux_from && stmt.from.embed_src != nil && stmt.from.embed_src.source == .Aux)) &&
+		stmt.from.embed_idx >= 0 && stmt.from.embed_idx < len(prog.embeds) {
 		ep := &prog.embeds[stmt.from.embed_idx]
 		base_pfx := stmt.from.embed_src.path if stmt.from.embed_src != nil else nil
 		if len(stmt.from.col_aliases) == 1 {
@@ -367,36 +383,36 @@ collect_static_stmt :: proc(prog: ^Program, out: ^[dynamic]query.Demand_Path, st
 			}
 		}
 	} else if stmt.from.source == .Subquery {
-		collect_static_stmt(prog, out, stmt.from.subquery, scratch, depth + 1) or_return
+		collect_static_stmt(prog, out, stmt.from.subquery, include_single_aux, scratch, depth + 1) or_return
 	} else if stmt.from.source == .Unnest {
-		collect_static_expr(prog, out, stmt, stmt.from.unnest_expr, true, nil, "", scratch, depth + 1) or_return
+		collect_static_expr(prog, out, stmt, stmt.from.unnest_expr, true, nil, "", include_single_aux, scratch, depth + 1) or_return
 	}
 
 	for j in stmt.joins {
 		if j.table.source == .Unnest {
-			collect_static_expr(prog, out, stmt, j.table.unnest_expr, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
+			collect_static_expr(prog, out, stmt, j.table.unnest_expr, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
 		} else if j.table.source == .Subquery {
-			collect_static_stmt(prog, out, j.table.subquery, scratch, depth + 1) or_return
+			collect_static_stmt(prog, out, j.table.subquery, include_single_aux, scratch, depth + 1) or_return
 		}
-		collect_static_expr(prog, out, stmt, j.on, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
+		collect_static_expr(prog, out, stmt, j.on, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
 	}
 	for item in stmt.items {
 		if item.kind == .Expr {
-			collect_static_expr(prog, out, stmt, item.expr, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
+			collect_static_expr(prog, out, stmt, item.expr, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
 		}
 	}
-	collect_static_expr(prog, out, stmt, stmt.where_expr, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
+	collect_static_expr(prog, out, stmt, stmt.where_expr, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
 	for ge in stmt.group_by {
-		collect_static_expr(prog, out, stmt, ge, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
+		collect_static_expr(prog, out, stmt, ge, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
 	}
-	collect_static_expr(prog, out, stmt, stmt.having, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
+	collect_static_expr(prog, out, stmt, stmt.having, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
 	for oi in stmt.order_by {
 		if oi.ordinal == 0 {
-			collect_static_expr(prog, out, stmt, oi.expr, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
+			collect_static_expr(prog, out, stmt, oi.expr, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
 		}
 	}
 	for br in stmt.set_branches {
-		collect_static_stmt(prog, out, br.stmt, scratch, depth + 1) or_return
+		collect_static_stmt(prog, out, br.stmt, include_single_aux, scratch, depth + 1) or_return
 	}
 	return nil
 }
@@ -421,6 +437,7 @@ collect_static_expr :: proc(
 	has_t0_prefix: bool,
 	t0_prefix: []tape.Step,
 	t0_wrap_col: string,
+	include_single_aux: bool,
 	scratch: runtime.Allocator,
 	depth: int,
 ) -> runtime.Allocator_Error {
@@ -444,45 +461,45 @@ collect_static_expr :: proc(
 			append(out, query.Demand_Path{steps = steps, grain = .Whole}) or_return
 		}
 	case .Unary, .Is_Null, .Is_Bool, .Cast:
-		collect_static_expr(prog, out, stmt, e.a, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
+		collect_static_expr(prog, out, stmt, e.a, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
 	case .Binary, .Like:
-		collect_static_expr(prog, out, stmt, e.a, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
-		collect_static_expr(prog, out, stmt, e.b, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
+		collect_static_expr(prog, out, stmt, e.a, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
+		collect_static_expr(prog, out, stmt, e.b, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
 	case .Between:
-		collect_static_expr(prog, out, stmt, e.a, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
-		collect_static_expr(prog, out, stmt, e.b, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
-		collect_static_expr(prog, out, stmt, e.c, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
+		collect_static_expr(prog, out, stmt, e.a, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
+		collect_static_expr(prog, out, stmt, e.b, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
+		collect_static_expr(prog, out, stmt, e.c, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
 	case .In_List:
-		collect_static_expr(prog, out, stmt, e.a, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
+		collect_static_expr(prog, out, stmt, e.a, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
 		for item in e.list {
-			collect_static_expr(prog, out, stmt, item, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
+			collect_static_expr(prog, out, stmt, item, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
 		}
 	case .Case:
-		collect_static_expr(prog, out, stmt, e.a, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
+		collect_static_expr(prog, out, stmt, e.a, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
 		for w in e.whens {
-			collect_static_expr(prog, out, stmt, w.cond, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
-			collect_static_expr(prog, out, stmt, w.then, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
+			collect_static_expr(prog, out, stmt, w.cond, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
+			collect_static_expr(prog, out, stmt, w.then, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
 		}
-		collect_static_expr(prog, out, stmt, e.b, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
+		collect_static_expr(prog, out, stmt, e.b, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
 	case .Call:
 		for arg in e.list {
-			collect_static_expr(prog, out, stmt, arg, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
+			collect_static_expr(prog, out, stmt, arg, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
 		}
 		if e.over != nil {
 			for pe in e.over.partition_by {
-				collect_static_expr(prog, out, stmt, pe, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
+				collect_static_expr(prog, out, stmt, pe, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
 			}
 			for oi in e.over.order_by {
-				collect_static_expr(prog, out, stmt, oi.expr, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
+				collect_static_expr(prog, out, stmt, oi.expr, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
 			}
-			collect_static_expr(prog, out, stmt, e.over.frame_start.expr, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
-			collect_static_expr(prog, out, stmt, e.over.frame_end.expr, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
+			collect_static_expr(prog, out, stmt, e.over.frame_start.expr, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
+			collect_static_expr(prog, out, stmt, e.over.frame_end.expr, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
 		}
 	case .Subquery, .Exists_Subquery:
-		collect_static_stmt(prog, out, e.subquery, scratch, depth + 1) or_return
+		collect_static_stmt(prog, out, e.subquery, include_single_aux, scratch, depth + 1) or_return
 	case .In_Subquery:
-		collect_static_expr(prog, out, stmt, e.a, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
-		collect_static_stmt(prog, out, e.subquery, scratch, depth + 1) or_return
+		collect_static_expr(prog, out, stmt, e.a, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
+		collect_static_stmt(prog, out, e.subquery, include_single_aux, scratch, depth + 1) or_return
 	case .Embed, .Array_Embed, .Exists_Embed:
 		if e.embed_idx >= 0 && e.embed_idx < len(prog.embeds) {
 			ep := &prog.embeds[e.embed_idx]
@@ -518,7 +535,7 @@ collect_static_expr :: proc(
 				}
 			}
 		}
-		collect_static_expr(prog, out, stmt, e.a, has_t0_prefix, t0_prefix, t0_wrap_col, scratch, depth + 1) or_return
+		collect_static_expr(prog, out, stmt, e.a, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
 	}
 	return nil
 }

@@ -21,6 +21,22 @@ ec_fail_unknown_col :: #force_no_inline proc(ec: ^Eval_Ctx, col: string) -> (que
 	return query.ABSENT, false
 }
 
+@(private)
+ec_fail_unbound_param :: #force_no_inline proc(ec: ^Eval_Ctx, name: string) -> (query.Value, bool) {
+	if ec.end == .Done {
+		eval_ctx_destroy_err(ec)
+		ec.end = .Failed
+		msg := fmt.aprintf("unbound SQL parameter '$%s'", name, allocator = query.heap_allocator(ec.h))
+		if len(msg) > 0 {
+			ec.err_msg = msg
+			ec.err_msg_owned = true
+		} else {
+			ec.err_msg = "unbound SQL parameter"
+		}
+	}
+	return query.ABSENT, false
+}
+
 @(private = "file")
 ec_fail_ambiguous_col :: #force_no_inline proc(ec: ^Eval_Ctx, col: string) -> (query.Value, bool) {
 	if ec.end == .Done {
