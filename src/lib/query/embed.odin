@@ -97,7 +97,7 @@ Embed_Compile_Result :: struct {
 	uses_facts:      bool,
 }
 
-// Optional host callbacks forwarded to embedded `~jq` (nil fields fall back to pure defaults).
+// Optional host callbacks forwarded to embedded queries and codec builtins (nil fields fall back to pure defaults).
 Embed_Host :: struct {
 	data:       rawptr,
 	debug:      proc(data: rawptr, v: Value, h: ^Heap),
@@ -105,6 +105,8 @@ Embed_Host :: struct {
 	now:        proc(data: rawptr) -> f64,
 	random:     proc(data: rawptr, bytes: []u8),
 	parse_json: proc(data: rawptr, src: []u8, budget: tape.Budget, alloc: runtime.Allocator) -> (tape.Document, tape.Error),
+	decode:     proc(data: rawptr, h: ^Heap, fmt_name: string, input: Value, budget: tape.Budget) -> (val: Value, status: Status),
+	encode:     proc(data: rawptr, h: ^Heap, fmt_name: string, input: Value, budget: tape.Budget) -> (out: Value, status: Status),
 }
 
 Embed_Run_Request :: struct {

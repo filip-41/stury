@@ -9,12 +9,7 @@ import "stury:lib/query"
 // Raises the words `parts` joined.
 @(private)
 raise_joined :: proc(m: ^Machine, parts: ..string) -> query.Status {
-	out := make([dynamic]u8, m.h.allocator)
-	defer delete(out)
-	for p in parts {
-		append(&out, p)
-	}
-	return raise_owned_text(m, string(out[:]))
+	return query.raise_text(m.h, ..parts)
 }
 
 // sha1, sha256, sha512, md5 and crc32.
@@ -269,7 +264,7 @@ v_set :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -> 
 v_reshape :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -> (res: query.Value, status: query.Status) {
 	switch b.name {
 	case "fill_forward":
-		return fill_forward(m.h, x)
+		return query.fill_missing(m.h, x, backward = false)
 	case "pivot":
 		return pivot(m.h, x, args[0], args[1], args[2])
 	}

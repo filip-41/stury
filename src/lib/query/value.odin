@@ -459,6 +459,26 @@ fail_memory :: proc(h: ^Heap) -> Status {
 	return .Error
 }
 
+// Raises a user-visible string error on `Heap.err` (concatenating `parts`), returning `.Error`.
+@(cold)
+raise_text :: proc(h: ^Heap, parts: ..string) -> Status {
+	total := 0
+	for p in parts {
+		total += len(p)
+	}
+	tv, buf, st := make_text(h, total)
+	if st != .Ok {
+		return st
+	}
+	off := 0
+	for p in parts {
+		copy(buf[off:off + len(p)], p)
+		off += len(p)
+	}
+	defer release(h, tv)
+	return fail(h, .Raised, .None, tv)
+}
+
 // Gives up the error `Heap.err` holds, and leaves none.
 clear_error :: proc(h: ^Heap) {
 	release(h, h.err.a)

@@ -452,7 +452,15 @@ start_builtin :: proc(m: ^Machine, r: ^Regs, n: ^Node, vals: []query.Value) {
 	case .Moving_Avg:
 		start_moving_avg_stream(m, r, n, vals[0])
 	case .Deltas:
-		start_deltas_stream(m, r, n)
+		start_series_scan_stream(m, r, n, .Deltas)
+	case .Cumsum:
+		start_series_scan_stream(m, r, n, .Cumsum)
+	case .Cummin:
+		start_series_scan_stream(m, r, n, .Cummin)
+	case .Cummax:
+		start_series_scan_stream(m, r, n, .Cummax)
+	case .Pct_Change:
+		start_series_scan_stream(m, r, n, .Pct_Change)
 	}
 }
 

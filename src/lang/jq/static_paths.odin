@@ -349,7 +349,7 @@ walk_call :: proc(c: ^Static_Collector, n: ^Node, cur: Path_State, env: ^Static_
 		return {}
 	case .Embed:
 		return walk_embed_static(c, n, cur, env)
-	case .Isempty, .Range, .Error, .Halt_Error, .Css, .Windows, .Moving_Avg, .Deltas, .None:
+	case .Isempty, .Range, .Error, .Halt_Error, .Css, .Windows, .Moving_Avg, .Deltas, .Cumsum, .Cummin, .Cummax, .Pct_Change, .None:
 		if n.builtin.op == .None && n.builtin.name == "delpaths" {
 			// `del(f)` inlines to `delpaths([path(f)])`: deleting an absent key from a closed object is a valid no-op.
 			if len(n.args) == 1 && n.args[0] != nil && n.args[0].kind == .Array && n.args[0].a != nil &&
@@ -445,8 +445,26 @@ is_type_guard :: proc "contextless" (n: ^Node, depth := 0) -> bool {
 walk_prelude_call :: proc(c: ^Static_Collector, fn: ^Func, args: []^Node, cur: Path_State, env: ^Static_Frame) -> Path_State {
 	switch fn.name {
 	case "map", "sort_by", "group_by", "unique_by", "max_by", "min_by", "map_values",
-	     "avg", "variance", "stddev", "median", "frequency":
+	     "avg", "variance", "stddev", "median", "frequency",
+	     "dedup", "partition", "index_by", "group_by_key":
 		if len(args) == 1 { _ = walk_node(c, args[0], extend_state(c, cur, tape.All{}), env) }
+		return {}
+	case "corr", "cov", "linreg":
+		if len(args) == 2 {
+			elem := extend_state(c, cur, tape.All{})
+			_ = walk_node(c, args[0], elem, env)
+			_ = walk_node(c, args[1], elem, env)
+		}
+		return {}
+	case "hash_join", "left_join", "semi_join", "anti_join":
+		if len(args) == 3 {
+			rhs := walk_node(c, args[0], cur, env)
+			_ = walk_node(c, args[1], {}, env)
+			_ = walk_node(c, args[2], extend_state(c, rhs, tape.All{}), env)
+		}
+		return {}
+	case "rename_keys":
+		if len(args) == 1 { _ = walk_node(c, args[0], {}, env) }
 		return {}
 	case "any", "all", "INDEX":
 		if len(args) == 1 { _ = walk_node(c, args[0], extend_state(c, cur, tape.All{}), env) } else if len(args) == 2 { _ = walk_node(c, args[1], walk_node(c, args[0], cur, env), env) }

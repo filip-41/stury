@@ -353,6 +353,10 @@ resolve_call :: proc(r: ^Resolver, n: ^Node, w: Work) {
 		}
 		return
 	}
+	if b := find_builtin(n.name, len(n.args)); b != nil {
+		n.builtin = b
+		return
+	}
 	if idx := find_prelude_def(n.name, len(n.args)); idx >= 0 {
 		fn := r.prelude_funcs[idx]
 		if fn == nil {
@@ -366,10 +370,6 @@ resolve_call :: proc(r: ^Resolver, n: ^Node, w: Work) {
 		n.callee = fn
 		n.ref = {hops = w.depth, kind = .Def}
 		queue_body(r, fn)
-		return
-	}
-	if b := find_builtin(n.name, len(n.args)); b != nil {
-		n.builtin = b
 		return
 	}
 	compile_error(r, n, "%s/%d is not defined", n.name, len(n.args))

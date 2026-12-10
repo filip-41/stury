@@ -348,7 +348,13 @@ session_new_worker :: proc(s: ^Query_Session, alloc: runtime.Allocator, exclusiv
 	heap_alloc := s.budget_alloc if s.budget_alloc.procedure != nil else alloc
 	query.heap_init(&w.h, heap_alloc, memory_limit = s.budget.memory, depth = clamp_depth(s.budget.depth))
 
-	w.embed_host = s.default_host if s.has_default_host else query.Embed_Host{parse_json = engine.parse_json_hook}
+	w.embed_host = s.default_host if s.has_default_host else query.Embed_Host{
+		parse_json = engine.parse_json_hook,
+		decode     = engine.decode_hook,
+		encode     = engine.encode_hook,
+	}
+	if w.embed_host.decode == nil { w.embed_host.decode = engine.decode_hook }
+	if w.embed_host.encode == nil { w.embed_host.encode = engine.encode_hook }
 	w.hooks = {
 		data       = w,
 		markup     = engine.markup_hook,

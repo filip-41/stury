@@ -510,7 +510,7 @@ v_frexp :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -
 @(private)
 v_builtins :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -> (res: query.Value, status: query.Status) {
 	h := m.h
-	out := query.make_array(h, len(BUILTINS)) or_return
+	out := query.make_array(h, len(BUILTINS) + len(PRELUDE_DEFS)) or_return
 	defer if status != .Ok {
 		query.release(h, out)
 	}

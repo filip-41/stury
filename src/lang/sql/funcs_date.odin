@@ -22,7 +22,7 @@ eval_date_func :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 			return ec_fail(ec, .Failed, "DATE_PART/DATE_TRUNC expects (part, iso8601_text)")
 		}
 		part := query.text_of(pv)
-		sec, dok := parse_iso8601_utc_sec(query.text_of(sv))
+		sec, dok := query.parse_iso8601_utc_sec(query.text_of(sv))
 		if !dok || sec < spell.MIN_YEAR0_SEC || sec > spell.MAX_YEAR9999_SEC {
 			return ec_fail(ec, .Failed, "invalid ISO-8601 date/timestamp string")
 		}
@@ -81,7 +81,7 @@ eval_date_func :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		if query.type_of(sv) != .String {
 			return ec_fail(ec, .Failed, "EPOCH_SECONDS requires an ISO-8601 string")
 		}
-		sec, dok := parse_iso8601_utc_sec(query.text_of(sv))
+		sec, dok := query.parse_iso8601_utc_sec(query.text_of(sv))
 		if !dok {
 			return ec_fail(ec, .Failed, "invalid ISO-8601 date/timestamp string")
 		}
@@ -115,35 +115,4 @@ eval_date_func :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		return out, true
 	}
 	return ec_fail(ec, .Failed, "unexpected function call")
-}
-
-// Parses `YYYY-MM-DD`, RFC 3339 `YYYY-MM-DD[T| ]HH:MM:SS[.frac][Z|±HH:MM]`, or naive UTC
-// `YYYY-MM-DD[T| ]HH:MM:SS[.frac]` using `stury:lib/base/spell` calendar validation.
-@(private = "file")
-parse_iso8601_utc_sec :: proc "contextless" (s: string) -> (sec: i64, ok: bool) {
-	if len(s) == 10 {
-		buf: [20]u8
-		copy(buf[:10], s)
-		copy(buf[10:], "T00:00:00Z")
-		if u_sec, _, uok := spell.date_time_utc(string(buf[:])); uok {
-			return u_sec, true
-		}
-		return 0, false
-	}
-	if u_sec, _, uok := spell.date_time_utc(s); uok {
-		return u_sec, true
-	}
-	// Accept timezone-omitted ISO-8601 timestamps (`YYYY-MM-DD[T| ]HH:MM:SS[.frac]`) as UTC by appending `'Z'`.
-	if len(s) >= 19 && len(s) < 39 {
-		last := s[len(s) - 1]
-		if last >= '0' && last <= '9' {
-			buf: [40]u8
-			copy(buf[:len(s)], s)
-			buf[len(s)] = 'Z'
-			if u_sec, _, uok := spell.date_time_utc(string(buf[:len(s) + 1])); uok {
-				return u_sec, true
-			}
-		}
-	}
-	return 0, false
 }

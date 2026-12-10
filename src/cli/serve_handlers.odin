@@ -468,6 +468,8 @@ serve_jq_worker_setup :: proc(_: rawptr, w: ^stury.Query_Worker) -> bool {
 		now        = proc(_: rawptr) -> f64 { return f64(time.time_to_unix_nano(time.now())) / 1e9 },
 		random     = proc(_: rawptr, b: []u8) { runtime.rand_bytes(b) },
 		parse_json = engine.parse_json_hook,
+		decode     = engine.decode_hook,
+		encode     = engine.encode_hook,
 	}
 	w.hooks = {
 		data       = w,

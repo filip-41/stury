@@ -2,53 +2,7 @@ package jq
 
 import "stury:lib/query"
 
-// Reshaping arrays of records: fill_forward, melt (wide -> long), and pivot (long -> wide).
-
-@(private, require_results)
-fill_forward :: proc(h: ^query.Heap, v: query.Value) -> (res: query.Value, status: query.Status) {
-	if query.type_of(v) != .Array {
-		return query.NULL, query.fail(h, .Types, .Iterate, v)
-	}
-	xs := query.built(h, v) or_return
-	defer query.release(h, xs)
-	seen := query.make_object(h, 0) or_return
-	defer query.release(h, seen)
-	last := query.NULL
-	defer query.release(h, last)
-	out := query.make_array(h, len(query.items_of(xs))) or_return
-	defer if status != .Ok { query.release(h, out) }
-	for x in query.items_of(xs) {
-		query.append_owned(h, &out, fill_one(h, x, &last, &seen) or_return) or_return
-	}
-	return out, .Ok
-}
-
-@(private = "file")
-fill_one :: proc(h: ^query.Heap, x: query.Value, last, seen: ^query.Value) -> (res: query.Value, status: query.Status) {
-	#partial switch query.type_of(x) {
-	case .Null:   return query.retain(last^), .Ok
-	case .Object:
-	case:
-		query.release(h, last^)
-		last^ = query.retain(x)
-		return query.retain(x), .Ok
-	}
-	row := query.built(h, x) or_return
-	defer if status != .Ok { query.release(h, row) }
-	for e in query.entries_of(row) {
-		if query.type_of(e.value) != .Null {
-			query.object_put(h, seen, query.retain(e.key), query.retain(e.value)) or_return
-		}
-	}
-	for e in query.entries_of(row) {
-		if query.type_of(e.value) == .Null {
-			if before := query.member(h, seen^, query.text_of(e.key)) or_return; before.kind != .Absent {
-				query.object_put(h, &row, query.retain(e.key), before) or_return
-			}
-		}
-	}
-	return row, .Ok
-}
+// Reshaping arrays of records: melt (wide -> long) and pivot (long -> wide).
 
 @(private, require_results)
 melt :: proc(h: ^query.Heap, v, ids, var, val: query.Value) -> (res: query.Value, status: query.Status) {

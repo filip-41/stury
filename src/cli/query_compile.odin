@@ -165,22 +165,12 @@ compile_jq_cmd :: proc(o: ^Options, stderr_w: io.Writer, alloc: runtime.Allocato
 	}
 	mods := jq.Modules{loader = {read = mod_read_hook, parse_json = engine.parse_json_hook}, search = search_list, origin = origin_dir, jq_origin = exe_dir, home = home_dir}
 	embed_reg := stury.embed_registry()
-	with_joins := len(o.with_sources) > 0
-	p: ^jq.Program; errs: []jq.Compile_Error
-	if with_joins { p, errs = jq.compile_with_joins(filter_text, {variables = var_names[:], modules = mods, embed = &embed_reg}, alloc) } else { p, errs = jq.compile(filter_text, {variables = var_names[:], modules = mods, embed = &embed_reg}, alloc) }
+	p, errs := jq.compile(filter_text, {variables = var_names[:], modules = mods, embed = &embed_reg}, alloc)
 	if len(errs) > 0 {
 		defer jq.destroy_program(p)
 		for e in errs {
 			if e.kind == .Located && len(e.src) > 0 {
 				esrc, off := transmute([]u8)e.src, u64(max(e.loc.start, 0))
-				if with_joins && e.file == "" && len(e.src) == len(filter_text) + len(jq.JOIN_STDLIB) {
-					join_len := len(jq.JOIN_STDLIB)
-					if ins := strings.index(e.src, jq.JOIN_STDLIB); ins >= 0 && ins <= len(filter_text) && e.src[:ins] == filter_text[:ins] && e.src[ins + join_len:] == filter_text[ins:] {
-						raw_off := max(e.loc.start, 0)
-						esrc = transmute([]u8)filter_text
-						off = u64(raw_off - join_len if raw_off >= ins + join_len else ins if raw_off > ins else raw_off)
-					}
-				}
 				fl := e.file if e.file != "" else (("<stdin>" if ft == "-" else ft) if (has_f && o.from_file) else "<top-level>")
 				print_located_error(stderr_w, "jq: error", fl, esrc, off, e.msg)
 			} else if e.kind == .Raw {

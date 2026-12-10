@@ -422,7 +422,7 @@ demand_builtin :: proc(a: ^Analyzer, n: ^Node, b: ^Builtin, out: Need, env: ^Var
 		return need_join(a, demand_node(a, n.args[0], whole_need(.Whole_Op), env), demand_node(a, n.args[1], whole_need(.Whole_Op, out.facts), env))
 	case .Moving_Avg:
 		return need_join(a, demand_node(a, n.args[0], whole_need(.Whole_Op), env), demand_node(a, n.args[1], whole_need(.Whole_Op), env))
-	case .Deltas:
+	case .Deltas, .Cumsum, .Cummin, .Cummax, .Pct_Change:
 		return demand_node(a, n.args[0], whole_need(.Whole_Op), env)
 	case .None:
 		args_need := demand_all_whole(a, n.args, env)
@@ -439,6 +439,8 @@ demand_builtin :: proc(a: ^Analyzer, n: ^Node, b: ^Builtin, out: Need, env: ^Var
 		case "input_filename", "input_line_number":
 			a.serial += {.Position}
 			return args_need
+		case "encode":
+			return need_join(a, args_need, whole_need(.Whole_Op, true))
 		case "now", "builtins", "have_literal_numbers", "have_decnum", "infinite", "nan",
 		     "uuid_v4", "uuid_v7", "get_search_list", "get_jq_origin", "get_prog_origin",
 		     "_fact_step", "_attribute_step":

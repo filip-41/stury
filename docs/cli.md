@@ -594,12 +594,14 @@ stury completions fish > ~/.config/fish/completions/stury.fish
 - **Facts and markup attributes**: `.@comment` (alias `.@comment_head`), `.@comment_inline`, `.@comment_foot`, `.@tag`, `.@anchor`, `.@alias`, `.@style`, `.@name`, `.@namespace`, `.@content`, `.@pi`, `.@doctype`, `.@directives`, `.@attrs`, dynamic `.@(expr)`, and XML/HTML attribute steps `.&attr` / `.&[expr]`. In path arrays these are represented as `{"fact": "..."}` or `{"fact": "attribute", "name": "..."}` as the final step.
 - **CSS selectors**: `css($selector)` selects matching elements in XML and HTML documents.
 - **Provenance**: `where` returns the input value's source location object (`file`, `line`, `column` for text inputs; `file`, `offset` for binary inputs) or `null` for synthesized values.
-- **Statistics**: `avg`, `avg(f)`, `variance`, `variance(f)`, `stddev`, `stddev(f)`, `median`, `median(f)`, `quantile($p)`, `quantile($p; f)`, `frequency`, `frequency(f)`.
-- **Set operations**: `union($b)`, `intersect($b)`, `except($b)`.
-- **Table reshaping**: `fill_forward`, `melt($id_cols)`, `melt($id_cols; $var; $val)`, `pivot($row; $col; $val)`.
+- **Statistics & profiling**: `avg`, `avg(f)`, `variance`, `variance(f)`, `stddev`, `stddev(f)`, `median`, `median(f)`, `quantile($p)`, `quantile($p; f)`, `frequency`, `frequency(f)`, `summary`, `histogram($bins)`, `corr(fx; fy)`, `cov(fx; fy)`, `linreg(fx; fy)`, `fractions`, `zscore`, `minmax_scale`, `iqr`, `mad`, `mode`.
+- **Series & streaming**: `windows($n)`, `windows($n; s)`, `moving_avg($n)`, `moving_avg($n; s)`, `deltas`, `deltas(s)`, `cumsum`, `cumsum(s)`, `cummin`, `cummin(s)`, `cummax`, `cummax(s)`, `pct_change`, `pct_change(s)`, `enumerate`, `enumerate(s)`.
+- **Set operations, dedup & batching**: `union($b)`, `intersect($b)`, `except($b)`, `dedup`, `dedup(f)`, `chunk($n)`, `partition(f)`.
+- **Table & nested reshaping**: `fill_forward`, `fill_backward`, `melt($id_cols)`, `melt($id_cols; $var; $val)`, `pivot($row; $col; $val)`, `flatten_keys`, `flatten_keys($sep)`, `unflatten_keys`, `unflatten_keys($sep)`, `unsparsify`, `unsparsify($default)`, `unnest($field)`, `rename($map)`, `rename_keys(f)`, `prune`.
+- **Multi-format codecs**: `decode($fmt)` and `encode($fmt)` across `json`, `jsonc`, `json5`, `yaml`, `yaml:stream`, `toml`, `xml`, `html`, `ini`, `dotenv`, `csv`, `tsv`, `ndjson`, `jsonseq` (decode), `cbor`, `msgpack`, and `table`/`markdown` (encode).
 - **Hashing, encoding, and IDs**: `md5`, `sha1`, `sha256`, `sha512`, `crc32`, `hmac_sha256($key)`, `hmac_sha512($key)`, `hex_encode`, `hex_decode`, `base64url_encode`, `base64url_decode`, `@base32`, `@base32d`, `uuid_v4`, `uuid_v7`.
-- **Text, URL, IP, and pointers**: `parse_url`, `parse_query_string`, `parse_logfmt`, `numfmt($spec)`, `fromrfc3339`, `torfc3339`, `json_pointer($ptr)`, `ip_valid`, `ip_class`, `ip_canonical`, `ip_in_cidr($cidr)`, `graphemes`, `grapheme_length`, `grapheme_slice($start)`, `grapheme_slice($start; $end)`.
-- **Join helpers** (in scope whenever `--with` is passed): `index_by(f)`, `group_by_key(f)`, `lookup($idx; $key)`, `hash_join`, `left_join`, `semi_join`, `anti_join`.
+- **Numbers, text, time, URL, IP, and pointers**: `round($digits)`, `clamp($lo; $hi)`, `replace($old; $new)`, `infer_type`, `to_snake`, `to_camel`, `to_kebab`, `to_pascal`, `clean_whitespace`, `pad_left($n; $ch)`, `pad_right($n; $ch)`, `date_trunc($unit)`, `date_part($unit)`, `parse_duration`, `format_duration`, `parse_url`, `parse_query_string`, `parse_logfmt`, `numfmt($spec)`, `fromrfc3339`, `torfc3339`, `json_pointer($ptr)`, `ip_valid`, `ip_class`, `ip_canonical`, `ip_in_cidr($cidr)`, `graphemes`, `grapheme_length`, `grapheme_slice($start)`, `grapheme_slice($start; $end)`.
+- **Join helpers** (always in scope): `index_by(f)`, `group_by_key(f)`, `lookup($idx; $key)`, `hash_join`, `left_join`, `semi_join`, `anti_join`.
 
 ## Errors and exit codes
 

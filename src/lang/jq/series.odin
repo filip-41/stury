@@ -37,8 +37,18 @@ Moving_Sum_Mode :: enum u8 {
 }
 
 @(private)
+Series_Scan_Op :: enum u8 {
+	Deltas,
+	Cumsum,
+	Cummin,
+	Cummax,
+	Pct_Change,
+}
+
+@(private)
 Delta_Frame :: struct {
 	using frame: Frame,
+	op:          Series_Scan_Op,
 	has_prev:    bool,
 	prev:        query.Value,
 }
@@ -53,23 +63,11 @@ MOVING_AVG_REFRESH_EVERY :: 4096
 
 @(private = "file")
 parse_window_size :: proc(h: ^query.Heap, v: query.Value, detail: string) -> (n: int, ok: bool) {
-	if !query.is_number(v) {
-		_ = query.fail(h, .Range, .Aggregate, v, detail = detail)
-		return 0, false
+	if w, wok := parse_int_arg(v, 1); wok {
+		return w, true
 	}
-	if iv, exact := query.as_exact_i64(v); exact {
-		if iv < 1 || iv > i64(max(int)) {
-			_ = query.fail(h, .Range, .Aggregate, v, detail = detail)
-			return 0, false
-		}
-		return int(iv), true
-	}
-	fv := query.as_f64(v)
-	if math.is_nan(fv) || math.is_inf(fv, 0) || fv < 1 || math.trunc(fv) != fv || fv > f64(max(int) / 2) {
-		_ = query.fail(h, .Range, .Aggregate, v, detail = detail)
-		return 0, false
-	}
-	return int(fv), true
+	_ = query.fail(h, .Range, .Aggregate, v, detail = detail)
+	return 0, false
 }
 
 @(private = "file")
@@ -129,7 +127,15 @@ v_series :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) 
 	case "moving_avg":
 		return array_moving_avg(m, x, args[0])
 	case "deltas":
-		return array_deltas(m, x)
+		return array_scan_op(m, x, .Deltas)
+	case "cumsum":
+		return array_scan_op(m, x, .Cumsum)
+	case "cummin":
+		return array_scan_op(m, x, .Cummin)
+	case "cummax":
+		return array_scan_op(m, x, .Cummax)
+	case "pct_change":
+		return array_scan_op(m, x, .Pct_Change)
 	}
 	return query.NULL, .Ok
 }
@@ -383,9 +389,126 @@ array_moving_avg :: proc(m: ^Machine, v, width_v: query.Value) -> (res: query.Va
 	return out, .Ok
 }
 
-// Single-pass cursor implementation: zero intermediate array allocations on `.Node` document arrays.
+// Single-step update shared by array and streaming forms of `cumsum`, `cummin`, `cummax`, `pct_change`, and `deltas`.
+@(private = "file")
+series_scan_step :: #force_inline proc(
+	h: ^query.Heap,
+	op: Series_Scan_Op,
+	has_prev: ^bool,
+	prev: ^query.Value,
+	nv: query.Value, // takes ownership of `nv`
+) -> (emitted: query.Value, has_out: bool, status: query.Status) {
+	if !has_prev^ {
+		prev^ = nv
+		has_prev^ = true
+		switch op {
+		case .Deltas, .Pct_Change:
+			return query.ABSENT, false, .Ok
+		case .Cumsum, .Cummin, .Cummax:
+			return query.retain(nv), true, .Ok
+		}
+	}
+
+	p := prev^
+	switch op {
+	case .Deltas:
+		diff: query.Value
+		if nv.kind == .Int && p.kind == .Int {
+			if d, ok := i64_sub_checked(nv.i, p.i); ok {
+				diff = query.int_value(d)
+			} else {
+				dv, dst := query.num_sub(h, nv, p)
+				if dst != .Ok {
+					query.release(h, nv)
+					return query.ABSENT, false, dst
+				}
+				diff = dv
+			}
+		} else if nv.kind == .Double && p.kind == .Double {
+			diff = query.double_value(nv.f - p.f)
+		} else {
+			dv, dst := query.num_sub(h, nv, p)
+			if dst != .Ok {
+				query.release(h, nv)
+				return query.ABSENT, false, dst
+			}
+			diff = dv
+		}
+		query.release(h, p)
+		prev^ = nv
+		return diff, true, .Ok
+
+	case .Pct_Change:
+		pf := query.as_f64(p)
+		nf := query.as_f64(nv)
+		out_v := query.NULL if pf == 0 else query.double_value((nf - pf) / pf)
+		query.release(h, p)
+		prev^ = nv
+		return out_v, true, .Ok
+
+	case .Cumsum:
+		next: query.Value
+		if nv.kind == .Int && p.kind == .Int {
+			if s, ok := i64_add_checked(p.i, nv.i); ok {
+				next = query.int_value(s)
+			} else {
+				sv, sst := query.num_add(h, p, nv)
+				if sst != .Ok {
+					query.release(h, nv)
+					return query.ABSENT, false, sst
+				}
+				next = sv
+			}
+		} else if nv.kind == .Double && p.kind == .Double {
+			next = query.double_value(p.f + nv.f)
+		} else {
+			sv, sst := query.num_add(h, p, nv)
+			if sst != .Ok {
+				query.release(h, nv)
+				return query.ABSENT, false, sst
+			}
+			next = sv
+		}
+		query.release(h, p)
+		query.release(h, nv)
+		prev^ = next
+		return query.retain(next), true, .Ok
+
+	case .Cummin:
+		cmp := query.compare_numbers(h, nv, p)
+		if h.err.kind != .None {
+			query.release(h, nv)
+			return query.ABSENT, false, .Error
+		}
+		if cmp < 0 {
+			query.release(h, p)
+			prev^ = nv
+		} else {
+			query.release(h, nv)
+		}
+		return query.retain(prev^), true, .Ok
+
+	case .Cummax:
+		cmp := query.compare_numbers(h, nv, p)
+		if h.err.kind != .None {
+			query.release(h, nv)
+			return query.ABSENT, false, .Error
+		}
+		if cmp > 0 {
+			query.release(h, p)
+			prev^ = nv
+		} else {
+			query.release(h, nv)
+		}
+		return query.retain(prev^), true, .Ok
+	}
+	query.release(h, nv)
+	return query.ABSENT, false, .Ok
+}
+
+// Single-pass cursor scan specialized per `$op`: zero intermediate array allocation on `.Node` arrays.
 @(private = "file", require_results)
-array_deltas :: proc(m: ^Machine, v: query.Value) -> (res: query.Value, status: query.Status) {
+array_scan_op :: proc(m: ^Machine, v: query.Value, $op: Series_Scan_Op) -> (res: query.Value, status: query.Status) {
 	h := m.h
 	if query.type_of(v) != .Array {
 		return query.NULL, query.fail(h, .Types, .Iterate, v)
@@ -394,80 +517,40 @@ array_deltas :: proc(m: ^Machine, v: query.Value) -> (res: query.Value, status: 
 	if h.tainted {
 		return query.NULL, .Error
 	}
-	cur, cst := query.cursor_open(h, v)
-	if cst != .Ok {
-		return query.NULL, cst
-	}
+	cur := query.cursor_open(h, v) or_return
 	defer query.cursor_close(&cur)
 
-	out := query.make_array(h, max(0, n - 1)) or_return
+	out_cap := max(0, n - 1) when (op == .Deltas || op == .Pct_Change) else n
+	out := query.make_array(h, out_cap) or_return
+	defer if status != .Ok { query.release(h, out) }
+
 	has_prev := false
 	prev := query.ABSENT
 	defer if has_prev { query.release(h, prev) }
 
 	for {
-		k, raw, more, nst := query.cursor_next(h, &cur)
-		if nst != .Ok {
-			query.release(h, k)
-			query.release(h, raw)
-			query.release(h, out)
-			return query.NULL, nst
-		}
+		k, raw, more := query.cursor_next(h, &cur) or_return
+		query.release(h, k)
 		if !more {
 			break
 		}
-		query.release(h, k)
 		if !step_tick(m) {
 			query.release(h, raw)
-			query.release(h, out)
 			return query.NULL, .Error
 		}
 		if !query.is_number(raw) {
 			err_st := query.fail(h, .Types, .Aggregate, raw)
 			query.release(h, raw)
-			query.release(h, out)
 			return query.NULL, err_st
 		}
-		curr, cnum_st := query.number_of(h, raw)
+		nv, nst := query.number_of(h, raw)
 		query.release(h, raw)
-		if cnum_st != .Ok {
-			query.release(h, out)
-			return query.NULL, cnum_st
+		if nst != .Ok {
+			return query.NULL, nst
 		}
-		if !has_prev {
-			prev = curr
-			has_prev = true
-			continue
-		}
-		diff: query.Value
-		if curr.kind == .Int && prev.kind == .Int {
-			if d, ok := i64_sub_checked(curr.i, prev.i); ok {
-				diff = query.int_value(d)
-			} else {
-				dv, dst := query.num_sub(h, curr, prev)
-				if dst != .Ok {
-					query.release(h, curr)
-					query.release(h, out)
-					return query.NULL, dst
-				}
-				diff = dv
-			}
-		} else if curr.kind == .Double && prev.kind == .Double {
-			diff = query.double_value(curr.f - prev.f)
-		} else {
-			dv, dst := query.num_sub(h, curr, prev)
-			if dst != .Ok {
-				query.release(h, curr)
-				query.release(h, out)
-				return query.NULL, dst
-			}
-			diff = dv
-		}
-		query.release(h, prev)
-		prev = curr
-		if ast := query.append_owned(h, &out, diff); ast != .Ok {
-			query.release(h, out)
-			return query.NULL, ast
+		ev, has_out := series_scan_step(h, op, &has_prev, &prev, nv) or_return
+		if has_out {
+			query.append_owned(h, &out, ev) or_return
 		}
 	}
 	return out, .Ok
@@ -509,8 +592,9 @@ start_moving_avg_stream :: proc(m: ^Machine, r: ^Regs, n: ^Node, width_v: query.
 }
 
 @(private)
-start_deltas_stream :: proc(m: ^Machine, r: ^Regs, n: ^Node) {
+start_series_scan_stream :: proc(m: ^Machine, r: ^Regs, n: ^Node, op: Series_Scan_Op) {
 	if f := push_or_fail(m, r, Delta_Frame, .Deltas); f != nil {
+		f.op = op
 		query.release(m.h, r.path)
 		r.path, r.track = query.ABSENT, false
 		r.n, r.k = n.args[0], f
@@ -774,43 +858,17 @@ emit_deltas_stream :: proc(m: ^Machine, r: ^Regs, f: ^Delta_Frame) {
 		return
 	}
 
-	if !f.has_prev {
-		f.prev = nv
-		f.has_prev = true
+	ev, has_out, sst := series_scan_step(h, f.op, &f.has_prev, &f.prev, nv)
+	if sst != .Ok {
+		r.sig, r.mode = .Taint if h.tainted else .Fail, .Ret
+		return
+	}
+	if !has_out {
 		r.sig, r.mode = .Go, .Ret
 		return
 	}
-
-	prev := f.prev
-	diff: query.Value
-	if nv.kind == .Int && prev.kind == .Int {
-		if d, ok := i64_sub_checked(nv.i, prev.i); ok {
-			diff = query.int_value(d)
-		} else {
-			dv, dst := query.num_sub(h, nv, prev)
-			if dst != .Ok {
-				query.release(h, nv)
-				r.sig, r.mode = .Taint if h.tainted else .Fail, .Ret
-				return
-			}
-			diff = dv
-		}
-	} else if nv.kind == .Double && prev.kind == .Double {
-		diff = query.double_value(nv.f - prev.f)
-	} else {
-		dv, dst := query.num_sub(h, nv, prev)
-		if dst != .Ok {
-			query.release(h, nv)
-			r.sig, r.mode = .Taint if h.tainted else .Fail, .Ret
-			return
-		}
-		diff = dv
-	}
-	query.release(h, prev)
-	f.prev = nv
-
-	r.v = diff
-	r.vpath = not_path_marker(m, diff) if f.track else query.ABSENT
+	r.v = ev
+	r.vpath = not_path_marker(m, ev) if f.track else query.ABSENT
 	r.k = f.k
 }
 

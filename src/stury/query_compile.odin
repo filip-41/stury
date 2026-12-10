@@ -54,30 +54,19 @@ embed_registry :: proc "contextless" () -> query.Embed_Registry {
 	return reg
 }
 
-@(private = "file")
-jq_compile_inner :: proc(src: string, opts: jq.Compile_Options, with_joins: bool, allocator: runtime.Allocator) -> (prog: ^Jq_Program, errors: []jq.Compile_Error) {
+jq_compile :: proc(src: string, opts: jq.Compile_Options = {}, allocator := context.allocator) -> (prog: ^Jq_Program, errors: []jq.Compile_Error) {
 	eff := opts
 	reg: query.Embed_Registry
 	if eff.embed == nil {
 		reg = embed_registry()
 		eff.embed = &reg
 	}
-	inner: ^jq.Program
-	errs: []jq.Compile_Error
-	if with_joins {
-		inner, errs = jq.compile_with_joins(src, eff, allocator)
-	} else {
-		inner, errs = jq.compile(src, eff, allocator)
-	}
+	inner, errs := jq.compile(src, eff, allocator)
 	return wrap_jq_program(inner, errs, allocator)
 }
 
-jq_compile :: proc(src: string, opts: jq.Compile_Options = {}, allocator := context.allocator) -> (prog: ^Jq_Program, errors: []jq.Compile_Error) {
-	return jq_compile_inner(src, opts, false, allocator)
-}
-
 jq_compile_with_joins :: proc(src: string, opts: jq.Compile_Options = {}, allocator := context.allocator) -> (prog: ^Jq_Program, errors: []jq.Compile_Error) {
-	return jq_compile_inner(src, opts, true, allocator)
+	return jq_compile(src, opts, allocator)
 }
 
 jq_destroy :: proc(prog: ^Jq_Program) {
