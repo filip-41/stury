@@ -2,7 +2,7 @@
 
 How **stury** performs on everyday command-line jobs and in-process library workloads, compared against established C, C\+\+, Rust, Go, and Python tools on identical inputs with verified output parity.
 
-The core CLI and library tables below are the **stury 0.3.0** baseline (prior to 0.4.x's stateless SQL, Arrow IPC/Parquet, XLSX/ODS spreadsheets, and dotenv/INI/HCL2 additions); a clearly labeled **0.4.x** subsection below adds measured HCL2 numbers against Go `hashicorp/hcl/v2` on the same Apple M5 Max machine. All measurements are warm-cache timings from a single Apple M5 Max machine; the 0.3.0 in-process library tables used external peer drivers.
+The CLI tables below are measured on **stury 0.4.4 (pre-release)** (commit `134a54b6a`) across the **85-case full corpus** (`--mode full`, 19 suites covering JSON, JSONC, JSON5, NDJSON, CSV, YAML, TOML, XML, HTML, CBOR, MessagePack, Parquet, Arrow IPC, XLSX, HCL2, INI, dotenv, SQL, XPath, JSONPath, and JSON Schema) — including both `auto` and `--threads 1` (`1T`) runs for `stury`. The in-process library tables below are the **0.3.0** external-driver baseline alongside the **0.4.4** HCL2 comparison against Go `hashicorp/hcl/v2` on the same Apple M5 Max machine. All measurements are warm-cache timings from a single Apple M5 Max machine.
 
 To run CLI peer benchmarks locally or on Linux x86-64 / ARM64 CI runners, see [bench/README.md](../bench/README.md#cross-tool-comparisons)
 (`make bench-peer`). Benchmark fixtures live under `/bench/fixtures/` (gitignored; generate or fetch them locally using the fixture commands in `bench/README.md`). For commit-to-commit A/B probes, see [bench/README.md](../bench/README.md).
@@ -11,24 +11,29 @@ To run CLI peer benchmarks locally or on Linux x86-64 / ARM64 CI runners, see [b
 
 ## At a Glance
 
-Measured warm-cache on a single Apple M5 Max (18 cores, macOS `arm64`, NEON). Every tool ran with strict output and checksum parity checked before timing. Headline and detailed CLI comparisons run `stury` with its default automatic thread scaling (`auto`: scaling across cores on large parallelizable inputs `>= 4 MiB`, or `>= 128 KiB` for `check` NDJSON, and running `1T` on smaller or single-document serial workloads) against mostly single-threaded (`1T`) peer defaults (`qsv` uses its own default threading); the summary table below also lists explicit `1T`, `6T`, and `18T` wall times. Library rows are single-threaded (`1T`) unless marked `6T`.
+Measured warm-cache on a single Apple M5 Max (18 cores, macOS `arm64`, NEON). Every tool ran with strict output parity checked before timing. CLI comparisons run `stury` in its default automatic multi-threaded mode (`auto`) and with explicit `--threads 1` (`1T`); `qsv` and `duckdb` use their default threading, and `jq`, `jaq`, `gojq`, `mlr`, `dasel`, `yq`, `xmllint`, `xmlstarlet`, and `htmlq` run `1T`. Library rows are single-threaded (`1T`) unless marked `6T`.
 
-### Real-World CLI Workloads (`hyperfine --warmup 2 --min-runs 5`, median warm-cache wall time; auto-threaded `stury` vs `1T` peers unless noted)
+### Real-World CLI Workloads (`hyperfine 2.0.0 --warmup 2 --min-runs 5`, median warm-cache wall time; `stury 0.4.4 pre-release`)
 
-| Job | Input | `stury` `1T` | `stury` `6T` | `stury` `18T` | Peer tools (default CLI) |
-| --- | --- | ---: | ---: | ---: | --- |
-| Extract field from NDJSON logs | 32 MiB | **31.1 ms** | **9.8 ms** | **7.6 ms** | `jaq` 232 ms (`1T`) · `jq` 253 ms (`1T`) · `gojq` 415 ms (`1T`) |
-| Validate 32 MiB NDJSON | 32 MiB | **10.5 ms** | **4.5 ms** | **4.0 ms** | `jaq` 131 ms (`1T`) · `gojq` 211 ms (`1T`) · `jq` 237 ms (`1T`) |
-| Pick 3 keys from wide JSON (342k keys, direct projection) | 8.0 MiB | **4.8 ms** | — | — | `jaq` 43.7 ms (`9.1×`) · `gojq` 87.6 ms (`18×`) · `jq` 96.8 ms (`20×`) |
-| Sparse nested query (partial DOM + jq VM) | 16.0 MiB | **9.3 ms** | — | — | `jaq` 97.2 ms (`10×`) · `gojq` 140 ms (`15×`) · `jq` 180 ms (`19×`) |
-| Conditional-whole NDJSON filter (`4.8%` match) | 8.0 MiB | **9.0 ms** | — | **7.2 ms** (`auto`) | `jaq` 50.4 ms (`5.6×` 1T) · `gojq` 77.6 ms (`8.6×`) · `jq` 78.6 ms (`8.7×`) |
-| Filter rows from CSV table (whole-row / projected) | 16 MiB | **8.8 / 32.7 ms** | **4.3 / 32.5 ms** | **3.9 / 32.5 ms** | `qsv` 34.9 ms (default) · `mlr` 174 ms (`1T`) · `jq` 225 ms (`1T`) |
-| Convert CSV to JSON (`--infer` typed / untyped) | 16 MiB | **20.6 / 14.8 ms** | **7.6 / 6.3 ms** | **5.3 / 5.0 ms** | `mlr` 261 ms (`1T`, typed) |
-| Query YAML config (`logs`) | 7.9 MiB | **19.8 ms** | — | — | `dasel` 380 ms (`1T`, `19×`) |
-| Query TOML lockfile (`uv.lock`) | 3.1 MiB | **4.6 ms** | — | — | `dasel` 41.7 ms (`1T`, `9.1×`) |
-| Count XML records (`logs.xml`, jq-style `.logs.log \| length`, not `--xpath`) | 11.3 MiB | **14.5 ms** | — | — | `xmllint` 66.3 ms (`1T`, `4.6×`) |
-| Select HTML table cell | 7.9 MiB | **44.8 ms** | — | — | `htmlq` 146 ms (`1T`, `3.3×`) |
-| `--version` startup (warmed, `--warmup 2`) | — | **1.4 ms** | — | — | `jaq` 1.9 ms (`1T`) · `jq` 2.1 ms (`1T`) |
+| Job | Input | `stury` `1T` | `stury` `auto` | Peer tools (default CLI unless noted) |
+| --- | --- | ---: | ---: | --- |
+| Extract field from NDJSON logs (`showcase_ndjson_33m_raw`) | 32 MiB | **31.4 ms** | **5.9 ms** | `jaq` 239 ms · `jq` 258 ms · `gojq` 439 ms |
+| Validate 32 MiB NDJSON (`showcase_check_ndjson_33m`) | 32 MiB | **11.7 ms** | **4.5 ms** | `jaq` 137 ms · `gojq` 234 ms · `jq` 246 ms |
+| Pick 3 keys from wide JSON (342k keys, direct projection) | 8.0 MiB | **4.5 ms** | **4.5 ms** | `jaq` 39.4 ms (`8.8×`) · `gojq` 79.4 ms (`18×`) · `jq` 81.5 ms (`18×`) |
+| Sparse nested query (partial DOM + jq VM) | 16.0 MiB | **9.3 ms** | **8.1 ms** | `jaq` 97.6 ms (`12×`) · `gojq` 136 ms (`17×`) · `jq` 178 ms (`22×`) |
+| Conditional-whole NDJSON filter (`4.8%` match) | 8.0 MiB | **8.0 ms** | **3.7 ms** | `jaq` 49.5 ms · `gojq` 72.0 ms · `jq` 77.2 ms |
+| Filter rows from CSV table (whole-row / projected) | 16 MiB | **7.1 / 6.4 ms** | **3.9 / 3.7 ms** | `qsv` 38.2 / 34.9 ms (default) · `mlr` 174 / 191 ms · `jq` 235 / 584 ms |
+| SQL `GROUP BY` aggregate over CSV (`table.csv`, 243k rows) | 16 MiB | **25.5 ms** | **5.4 ms** | `duckdb` 90.7 ms (`16.7×` auto, `3.6×` 1T) |
+| SQL hash join + `GROUP BY` over NDJSON (`logs.ndjson` ⋈ dim) | 8.0 MiB | **9.6 ms** | **4.2 ms** | `duckdb` 42.7 ms (`10.2×` auto, `4.5×` 1T) |
+| Convert CSV to ZSTD Parquet (`table.csv`, 243k rows) | 16 MiB | **101.7 ms** | **40.0 ms** | `duckdb` 138.5 ms (`3.5×` auto, `1.4×` 1T) |
+| Filter Parquet rows (`table.parquet`, `qty >= 9500`) | 243k rows | **10.3 ms** | **6.0 ms** | `duckdb` 13.0 ms (`2.17×` auto, `1.27×` 1T) |
+| Query HCL2 Terraform (`infra.tf`, 2,000 resources) | 610 KiB | **3.4 ms** | **3.4 ms** | `yq` 81.1 ms (`24×`) |
+| Query INI config (`services.ini`, 12,000 sections) | 1.0 MiB | **4.9 ms** | **5.0 ms** | `yq` 190 ms (`38×`) |
+| Query YAML config (`logs.yaml`) | 7.9 MiB | **16.7 ms** | **16.3 ms** | `dasel` 359 ms (`22×`) |
+| Query TOML lockfile (`uv-lock-airflow.toml`) | 3.1 MiB | **4.0 ms** | **4.1 ms** | `dasel` 41.8 ms (`10×`) |
+| Count XML records (`logs.xml`, jq vs `--xpath`) | 11.3 MiB | **12.0 / 48.6 ms** | **11.9 / 47.0 ms** | `xmllint` 66.1 ms (`5.6×` jq / `1.41×` XPath) · `xmlstarlet` 75.0 ms |
+| Select HTML table cell (`logs.html`) | 7.9 MiB | **35.2 ms** | **35.4 ms** | `htmlq` 136 ms (`3.8×`) |
+| `--version` startup (warmed, `--warmup 2`) | — | **1.6 ms** | **1.6 ms** | `jaq` 2.1 ms · `jq` 2.3 ms · `gojq` 2.6 ms · `duckdb` 10.7 ms |
 
 ### In-Process Library Highlights (stury 0.3.0, external peer drivers, `1T` unless noted)
 
@@ -49,6 +54,9 @@ stury enforces strict validation and round-trip fidelity by default, and isn't f
 
 | Area | Faster peer | Why |
 | --- | --- | --- |
+| **Parquet SQL aggregation (`parquet_sql_agg`, `1T`)** | `duckdb` (`12.8 ms` vs `stury 1T` `23.7 ms`, `0.54×`; `stury auto` leads at `9.2 ms`, `1.39×`) | DuckDB's vectorized columnar SQL engine leads single-threaded analytical Parquet aggregations (and beats `stury` on the smaller synthetic Parquet file, `12.0` vs `17.4 ms`). |
+| **JSON5 parallel spine split (`json5_logs_id`)** | `stury 1T` (`7.9 ms`) vs `stury auto` (`36.8 ms`) | Known 0.4.4 regression: `spine_parallel` on `logs.json5` adds overhead compared to single-threaded `scan`; pass `--threads 1` on large JSON5 files until fixed. |
+| **Full-DOM XPath (`--xpath`) on small XML** | `xmllint` (`15.6 ms`, `0.84×`) and `xmlstarlet` (`17.6 ms`, `0.94×`) vs `stury --xpath` (`18.7 ms`) on synthetic `records.xml` | `stury --xpath` walks the full XML DOM (`stury --xpath` leads on 11.3 MiB `logs.xml` at `47.0` vs `66.1 ms`, while `stury`'s jq-style `.logs.log \| length` runs in `11.9 ms`). |
 | **JSON DOM build on AVX-512 x86-64** | `simdjson` (AVX-512 `zmm`) | The headline `2.11×` vs `simdjson` ratio is measured on Apple Silicon (`arm64` NEON) with stury's lazy string decoding. On x86-64, stury dispatches specialized 256-bit AVX2 walk states (`V3`) and does not yet ship an AVX-512 (`zmm`) tier, so `simdjson`'s AVX-512 kernel leads on AVX-512 CPUs. |
 | **HTML serialization** (`write doc`) | `html5ever` (`0.78–1.40 GB/s`), `lexbor` (`0.49–0.63 GB/s`) vs stury (`0.19–0.37 GB/s`) | stury verifies round-trip equivalence while serializing HTML. |
 | **XML DOM build** (vs non-validating) | `pugixml` (`0.80×` geomean 1T) & `quick-xml` on `osm` write | `pugixml`/`quick-xml` skip XML name, attribute, entity, and namespace validation enforced by stury, `expat`, and `libxml2`. |
@@ -64,7 +72,7 @@ stury enforces strict validation and round-trip fidelity by default, and isn't f
 
 - **Machine:** Single Apple M5 Max (18 cores, 128 GiB RAM), macOS 27.2 (Darwin 27.2.0, `arm64` NEON). All tables below are warm-cache Apple Silicon measurements only; run `make bench-peer` or `.github/workflows/bench-peer.yml` for Linux x86-64 or ARM64 CLI numbers.
 - **Compiler:** Odin `dev-2026-12:709b1cf` (LLVM 22), `-o:speed` (linked only against `libSystem.B.dylib`).
-- **CLI protocol:** `hyperfine 1.20.0` (`--warmup 2 --min-runs 5`, `-N` / `shell=none`) across 64 cases (62 canonical across `jq`, `csv`, `xml`, `yaml`, `html`, `toml` plus 2 `showcase` cases). Because every case runs with `--warmup 2`, all CLI timings (including `--version` process startup) are warm-cache wall times rather than cold-disk launches. `stury` ran with its default automatic thread scaling (not `--threads 1`), parallelizing eligible inputs `>= 4 MiB` (`>= 128 KiB` for `check` NDJSON) while small inputs and single-document YAML, TOML, and HTML run `1T`. Peers ran with their default CLI flags (`jq`, `jaq`, `gojq`, `mlr`, `dasel`, `xmllint`, and `htmlq` are `1T`; `qsv` uses its default threading). Notable case details: `xml_count` uses stury's jq-style `.logs.log | length` route (not `--xpath`) against `xmllint --xpath 'count(/logs/log)'`; `filter_group` runs `group_by` over a single JSON array (`logs.json`, not slurped NDJSON); and `jsonc_id` peer timings include `awk` comment-stripping preprocessing (`awk -f strip_jsonc.awk | ...`) since those peers do not parse JSONC natively. Every case exited 0 with **0 parity diffs** across all 8 reported peer tools. Typical single-threaded NDJSON/JSON filter speedups are 5–12× (and 9–20× on sparse wide/nested selective queries); tail ratios such as 174× vs `jq` on `filter_string_raw` or 155× on `regex_gsub_raw` reflect string/regex-engine and threading gains compounding on one case.
+- **CLI protocol:** `hyperfine 2.0.0` (`--warmup 2 --min-runs 5`, `-N` / `--shell=default` when piped/redirected) across the **85-case full corpus** (`bench/peer/run.py --mode full`: 62 cases in `cases.toml` across `jq`, `csv`, `xml`, `yaml`, `html`, `toml`, 2 32 MiB NDJSON `showcase` cases, and 21 full-corpus 0.4.4 cases across `sql`, `parquet`, `arrow`, `cbor`, `msgpack`, `json5`, `sheet`, `hcl`, `ini`, `dotenv`, `xpath`, `jsonpath`, and `schema`). Every run measures both `stury` (`auto`) and `stury` (`--threads 1`), alongside single-threaded `jq`, `jaq`, `gojq`, `mlr`, `dasel`, `yq`, `xmllint`, `xmlstarlet`, `htmlq`, and default-threaded `qsv` and `duckdb`. Notable case details: `gojq` sorts object keys on `logs_all` (`.logs[][]`), so it is excluded from that single row's parity table (`stury` and all other peers agree with 0 diffs across all 85 cases); `jsonc_id` peer timings include `awk` comment-stripping preprocessing since those peers do not parse JSONC natively.
 - **Library protocol:** Measured on stury 0.3.0 (predating 0.4.x SQL/columnar/spreadsheet additions); best of 3 interleaved rounds of each binary's built-in median of 10 timed calls after 2 warm-ups (edits: best of 3 commits × 3 interleaved rounds). Strict 64-bit FNV-1a checksum parity unless noted.
 - **Harnesses & reproducibility:** CLI peer benchmarks live in [bench/peer/](../bench/peer/run.py) and the Odin A/B harness (`stury-bench`) lives in [bench/](../bench/README.md). The `/bench/fixtures/` corpus is gitignored and materialized locally via `bench/README.md`. In-process C/C++/Rust/Python library peer drivers used for the 0.3.0 library tables remain external and are not checked into this repository.
 
@@ -73,7 +81,7 @@ stury enforces strict validation and round-trip fidelity by default, and isn't f
 
 | Category | Peers |
 | --- | --- |
-| **CLI** | `jq-1.8.2`, `jaq 3.0.0`, `gojq 0.12.19` (`go1.26.1`), `mlr 6.18.1`, `qsv 20.1.0` (Rust 1.95, jemalloc), `dasel 3.10.1`, `htmlq 0.4.0`, `xmllint` (`libxml 20913`) |
+| **CLI** | `jq-1.8.2`, `jaq 3.0.0`, `gojq 0.12.19` (`go1.26.1`), `duckdb v1.5.3`, `yq v4.53.2`, `mlr 6.18.1`, `qsv 20.1.0` (Rust 1.95, jemalloc), `dasel 3.10.1`, `htmlq 0.4.0`, `xmllint` (`libxml 20913`), `xmlstarlet 1.7.0`, `hyperfine 2.0.0` |
 | **JSON** | `simdjson v5.0.5` (C\+\+17, AppleClang 21 `-O3 -DNDEBUG`), `yyjson 0.13.0` (C, `-O3 -DNDEBUG`), `sonic-rs 0.5.10` (Rust release, Fat LTO, `codegen-units=1`), `serde_json 1.0.154` |
 | **Schema & Model** | `Blaze` (`sourcemeta/blaze` `db923e9b`, C\+\+20 `-O3 -mcpu=native`, Fat LTO, mimalloc), `jsonschema-rs 0.60.2`, `boon 0.6.1`, `garde 0.23.0` + `serde_json 1.0.154`, `msgspec 0.22.0` (CPython 3.13, GC off), `pydantic 2.14.2` (CPython 3.13, GC off) |
 | **CBOR & MessagePack** | `minicbor 2.3.1`, `ciborium 0.2.2`, `tinycbor v7.1` (C, no DOM), `QCBOR v1.6.1` (C, no DOM, no UTF-8 check), `libcbor v0.15.0` (C, no UTF-8 check), `cbor2 6.2.0`, `rmp-serde 1.3.1` / `rmpv 1.3.1` (`rmp 0.8.15`), `msgspec 0.22.0` |
@@ -87,58 +95,91 @@ stury enforces strict validation and round-trip fidelity by default, and isn't f
 ## Detailed Results
 
 <details>
-<summary><b>1. CLI Benchmarks (64 Cases)</b></summary>
+<summary><b>1. CLI Benchmarks (0.4.4 Pre-Release: 85-Case Full Corpus Across 19 Suites)</b></summary>
 
-Speedup `> 1.00×` means `stury` is faster (`peer_ms / stury_ms`). In the tables below, `auto` means `stury` ran with its default automatic thread scaling (no `--threads 1` flag); `auto (1T)` means default invocation where the workload is below the 4 MiB auto-pool threshold or uses a single-threaded single-document parser (YAML, TOML, HTML, or single-document JSON scan).
+Speedup `> 1.00×` means `stury` is faster (`peer_ms / stury_ms`). `stury` is benchmarked in both `auto` (default multi-threaded scaling) and explicit `--threads 1` (`1T`) modes.
 
-### Canonical Summary (62 Cases Across 6 Suites — Auto-Threaded `stury` vs Mostly `1T` Peers)
+### Full-Corpus Summary (85 Cases Across 19 Suites)
 
-| Peer Tool (Threads) | `stury` Threads | Cases | Geomean (`peer / stury`) | Min | Max | Parity Diffs |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| `jq` (`1T`) | `auto` (not `--threads 1`) | 35 | **18.71×** | 3.57× | 173.70× | 0 |
-| `jaq` (`1T`) | `auto` (not `--threads 1`) | 33 | **10.02×** | 1.71× | 112.11× | 0 |
-| `gojq` (`1T`) | `auto` (not `--threads 1`) | 33 | **12.82×** | 2.82× | 92.37× | 0 |
-| `mlr` (`1T`) | `auto` (not `--threads 1`) | 4 | **36.08×** | 16.81× | 51.18× | 0 |
-| `qsv` (default) | `auto` (not `--threads 1`) | 3 | **8.46×** | 7.86× | 8.84× | 0 |
-| `dasel` (`1T`) | `auto` (`1T` single-doc YAML/TOML) | 13 | **10.53×** | 4.43× | 25.04× | 0 |
-| `xmllint` (`1T`) | `auto` (`1T` single-doc XML) | 6 | **3.82×** | 2.82× | 4.59× | 0 |
-| `htmlq` (`1T`) | `auto` (`1T` HTML) | 2 | **3.21×** | 3.16× | 3.26× | 0 |
+| Peer Tool (Mode) | Cases | Geomean vs `stury` `auto` (Min–Max) | Geomean vs `stury` `1T` (Min–Max) | Parity Diffs |
+| :--- | ---: | ---: | ---: | ---: |
+| `jaq` (`1T`) | 35 | **10.65×** (1.35×–134.05×) | **6.01×** (1.04×–28.33×) | 0 |
+| `gojq` (`1T`) | 34 | **13.35×** (2.52×–98.28×) | **7.64×** (1.72×–23.00×) | 0* |
+| `jq` (`1T`) | 37 | **19.60×** (3.40×–187.14×) | **11.06×** (3.17×–91.19×) | 0 |
+| `duckdb` (default) | 6 | **5.02×** (1.39×–16.68×) | **1.94×** (0.54×–4.45×) | 0 |
+| `mlr` (`1T`) | 4 | **39.76×** (18.94×–57.05×) | **18.62×** (7.32×–29.77×) | 0 |
+| `qsv` (default) | 3 | **9.35×** (8.82×–9.92×) | **4.64×** (3.41×–5.45×) | 0 |
+| `dasel` (`1T`) | 13 | **11.58×** (4.28×–26.11×) | **11.60×** (4.13×–26.76×) | 0 |
+| `yq` (`1T`, HCL/INI/dotenv) | 3 | **146.25×** (23.82×–3411.81×) | **145.07×** (23.87×–3293.55×) | 0 |
+| `xmllint` (`1T`, XML + XPath) | 7 | **3.62×** (1.41×–5.65×) | **3.52×** (1.36×–5.61×) | 0 |
+| `xmlstarlet` (`1T`, XPath) | 1 | **1.59×** (1.59×–1.59×) | **1.54×** (1.54×–1.54×) | 0 |
+| `htmlq` (`1T`) | 2 | **3.84×** (3.84×–3.84×) | **3.82×** (3.78×–3.87×) | 0 |
+
+*\*`gojq` sorts object keys alphabetically on `logs_all` (`.logs[][]`), so it is excluded from that single case.*
 
 ### Selective Query Reads & Partial Documents (`1T` Apples-to-Apples)
 
-These three `jq` cases isolate stury's demand-driven query planner without multi-core spine splitting (all `stury` `1T` runs pass `--threads 1`):
+These three `jq` cases isolate stury's demand-driven query planner without multi-core spine splitting:
 
 | Case | Input & Filter | Engine Route | `stury` `1T` | `stury` `auto` | Peers (`ms`, speedup vs `stury` `1T`) |
 | :--- | :--- | :--- | ---: | ---: | :--- |
-| `wide_pick` | `wide.json` (8.0 MiB, 342k keys): `{first: .field000000, mid: .field171329, last: .field342657}` | `projection_direct` (zero DOM) | **4.78** | 5.10 | `jaq` 43.67 (**9.14×**) · `gojq` 87.63 (**18.35×**) · `jq` 96.77 (**20.26×**) |
-| `nested_partial` | `nested.json` (16.0 MiB, 80k objs): `{id: .[40000].id, tags_sum: (.[40000].tags \| add), c: .[40000].nested.b.c}` | `partial` document scan + jq VM | **9.31** | 9.90 | `jaq` 97.21 (**10.44×**) · `gojq` 139.70 (**15.00×**) · `jq` 179.72 (**19.30×**) |
-| `ndjson_cond_whole` | `logs.ndjson` (8.0 MiB, 4.8% match): `select(.status >= 485)` | `conditional_whole` (scan `.status`, build on match) | **9.01** | **7.22** | `jaq` 50.37 (**5.59×** 1T / 6.98× auto) · `gojq` 77.61 (**8.61×**) · `jq` 78.64 (**8.72×**) |
+| `wide_pick` | `wide.json` (8.0 MiB, 342k keys): `{first: .field000000, mid: .field171329, last: .field342657}` | `projection_direct` (zero DOM) | **4.47** | **4.45** | `jaq` 39.4 (`8.80×`) · `gojq` 79.4 (`17.75×`) · `jq` 81.5 (`18.22×`) |
+| `nested_partial` | `nested.json` (16.0 MiB, 80k objs): `{id: .[40000].id, tags_sum: (.[40000].tags \| add), c: .[40000].nested.b.c}` | `partial` document scan + jq VM | **9.27** | **8.06** | `jaq` 97.6 (`10.52×`) · `gojq` 136 (`14.67×`) · `jq` 178 (`19.16×`) |
+| `ndjson_cond_whole` | `logs.ndjson` (8.0 MiB, 4.8% match): `select(.status >= 485)` | `conditional_whole` (scan `.status`, build on match) | **7.98** | **3.69** | `jaq` 49.5 (`6.21×`) · `gojq` 72.0 (`9.02×`) · `jq` 77.2 (`9.67×`) |
 
-### Representative Case Timings (ms, lower is better)
+### New 0.4.4 Full-Corpus Lanes (21 Cases Across 13 Additional Suites)
 
-| Suite | Case | `stury` Threads | `stury` | Peers (`ms`, speedup) |
-| :--- | :--- | :--- | ---: | :--- |
-| `jq` | `logs_id` | `auto` | **4.35** | `jaq` 64.29 (14.76×) · `jq` 74.04 (17.00×) · `gojq` 100.43 (23.06×) |
-| `jq` | `logs_pretty` | `auto` | **5.41** | `jaq` 94.27 (17.43×) · `gojq` 121.81 (22.53×) · `jq` 225.03 (41.62×) |
-| `jq` | `ndjson_all` | `auto` | **4.27** | `jaq` 81.07 (18.97×) · `gojq` 135.68 (31.75×) · `jq` 208.96 (48.89×) |
-| `jq` | `jsonc_id` (peers include `awk` comment-stripping) | `auto` | **4.72** | `jaq` 388.16 (82.17×) · `gojq` 436.34 (92.37×) · `jq` 444.46 (94.09×) |
-| `jq` | `filter_select` | `auto` | **4.49** | `jaq` 60.75 (13.52×) · `gojq` 62.76 (13.96×) · `jq` 71.78 (15.97×) |
-| `jq` | `filter_group` (single JSON array in `logs.json`, not slurped NDJSON) | `auto` | **8.68** | `jaq` 60.65 (6.99×) · `gojq` 66.85 (7.70×) · `jq` 113.38 (13.06×) |
-| `jq` | `regex_test` | `auto` | **4.86** | `gojq` 67.75 (13.94×) · `jq` 101.93 (20.98×) · `jaq` 135.07 (27.80×) |
-| `jq` | `regex_gsub_raw` | `auto` | **15.32** | `gojq` 1258.14 (82.11×) · `jaq` 1717.87 (112.11×) · `jq` 2368.53 (154.57×) |
-| `jq` | `twitter_names` | `auto (1T)` | **2.44** | `jaq` 4.17 (1.71×) · `gojq` 7.14 (2.92×) · `jq` 8.73 (3.57×) |
-| `csv` | `cols_raw` | `auto` | **4.06** | `qsv` 35.35 (8.72×) · `mlr` 182.21 (44.92×) · `jq` 578.23 (142.57×) |
-| `csv` | `filter_raw` | `auto` | **4.12** | `qsv` 36.38 (8.84×) · `mlr` 180.55 (43.87×) · `jq` 234.69 (57.02×) |
-| `csv` | `to_json` (untyped vs `mlr` `-S`; `--infer` typed: 20.6/7.6/5.3 ms `1T/6T/18T`) | `auto` | **5.30** | `mlr` 271.37 (51.18× untyped; 13–49× with `--infer`) |
-| `xml` | `xml_count` (jq-style `.logs.log \| length`, not `--xpath`) | `auto (1T)` | **14.46** | `xmllint` 66.33 (4.59×) |
-| `xml` | `xml_osm_user_raw` | `auto (1T)` | **3.86** | `xmllint` 10.88 (2.82×) |
-| `yaml` | `yaml_logs_id` | `auto (1T)` | **19.84** | `dasel` 379.50 (19.13×) |
-| `yaml` | `yaml_stripe_paths` | `auto (1T)` | **16.72** | `dasel` 212.54 (12.71×) |
-| `toml` | `toml_uv_names` | `auto (1T)` | **4.59** | `dasel` 41.73 (9.10×) |
-| `toml` | `toml_logs_ids` | `auto (1T)` | **16.62** | `dasel` 196.10 (11.80×) |
-| `html` | `html_first_cell_raw` | `auto (1T)` | **44.82** | `htmlq` 145.97 (3.26×) |
-| `showcase` | `showcase_ndjson_33m_raw` | `auto` | **7.54** | `jaq` 233.61 (30.97×) · `jq` 255.04 (33.82×) · `gojq` 425.43 (56.41×) |
-| `showcase` | `showcase_check_ndjson_33m` | `auto` | **4.03** | `jaq` 131.27 (32.56×) · `gojq` 211.47 (52.44×) · `jq` 236.30 (58.60×) |
+Measured in the same `bench/peer/run.py --mode full` run (0 parity diffs across all 21 cases; `stury` vs `duckdb` geomean **5.02×** auto / **1.94×** 1T across 6 SQL/Parquet cases):
+
+| Suite | Case | Input | `stury` `auto` | `stury` `1T` | Peers (`ms`, speedup vs `stury` `auto` / `1T`) |
+| :--- | :--- | :--- | ---: | ---: | :--- |
+| `sql` | `sql_csv_agg` | `table.csv` (16 MiB, 243k rows) | **5.44** | 25.47 | `duckdb` 90.70 (`16.68×` auto, `3.56×` 1T) |
+| `sql` | `sql_ndjson_filter` | `logs.ndjson` (8.0 MiB, 37k rows) | **4.64** | 11.72 | `duckdb` 41.78 (`9.00×` auto, `3.56×` 1T) |
+| `sql` | `sql_ndjson_join` | `logs.ndjson` ⋈ `services_dim.csv` | **4.19** | 9.61 | `duckdb` 42.71 (`10.19×` auto, `4.45×` 1T) |
+| `parquet` | `parquet_filter_id_raw` | `table.parquet` (243k rows) | **6.00** | 10.26 | `duckdb` 13.05 (`2.17×` auto, `1.27×` 1T) |
+| `parquet` | `parquet_sql_agg` | `table.parquet` (243k rows) | **9.23** | 23.65 | `duckdb` 12.84 (`1.39×` auto, `0.54×` 1T) |
+| `parquet` | `csv_to_parquet` | `table.csv` (16 MiB) → ZSTD Parquet | **39.99** | 101.69 | `duckdb` 138.52 (`3.46×` auto, `1.36×` 1T) |
+| `arrow` | `arrow_filter_id_raw` | `table.arrow` (243k rows) | **4.48** | 7.09 | — |
+| `arrow` | `csv_to_arrow` | `table.csv` (16 MiB) → Arrow IPC | **52.98** | 69.01 | — |
+| `cbor` | `cbor_logs_id` | `logs.cbor` (7.4 MiB) | **6.83** | 6.55 | — |
+| `msgpack` | `msgpack_logs_id` | `logs.msgpack` (7.0 MiB) | **6.52** | 6.51 | — |
+| `json5` | `json5_logs_id` | `logs.json5` (8.0 MiB) | 36.83 | **7.94** | — |
+| `sheet` | `xlsx_filter_id_raw` | `table20k.xlsx` (1.2 MiB, 20k rows) | **29.53** | 28.63 | — |
+| `hcl` | `hcl_resource_amis_raw` | `infra.tf` (610 KiB, 2,000 blocks) | **3.40** | 3.40 | `yq` 81.09 (`23.82×`) |
+| `hcl` | `hcl_validate` | `infra.tf` (610 KiB, 2,000 blocks) | **2.86** | 2.82 | — |
+| `ini` | `ini_section_regions_raw` | `services.ini` (1.0 MiB, 12k sections) | **4.95** | 4.90 | `yq` 190.40 (`38.49×`) |
+| `ini` | `ini_validate` | `services.ini` (1.0 MiB, 12k sections) | **2.73** | 2.66 | — |
+| `dotenv` | `dotenv_pick_keys` | `app.env` (1.0 MiB, 32k lines) | **2.74** | 2.84 | `yq` 9343.94 (`3411.81×`) |
+| `dotenv` | `dotenv_validate` | `app.env` (1.0 MiB, 32k lines) | **2.38** | 2.36 | — |
+| `xpath` | `xpath_logs_count_raw` | `logs.xml` (11.3 MiB) | **47.03** | 48.60 | `xmllint` 66.09 (`1.41×`) · `xmlstarlet` 74.97 (`1.59×`) |
+| `jsonpath` | `jsonpath_logs_id` | `logs.json` (8.0 MiB) | **6.04** | 6.18 | — |
+| `schema` | `schema_logs_ndjson` | `logs.ndjson` (8.0 MiB) | **4.01** | 11.59 | — |
+
+### Representative Canonical Case Timings (ms, lower is better)
+
+| Suite | Case | `stury` `auto` | `stury` `1T` | Peers (`ms`, speedup vs `stury` `auto`) |
+| :--- | :--- | ---: | ---: | :--- |
+| `jq` | `logs_id` | **4.25** | 6.90 | `jaq` 62.14 (`14.61×`) · `jq` 72.00 (`16.93×`) · `gojq` 97.31 (`22.88×`) |
+| `jq` | `logs_pretty` | **4.78** | 16.14 | `jaq` 90.03 (`18.85×`) · `gojq` 117.01 (`24.50×`) · `jq` 218.72 (`45.80×`) |
+| `jq` | `ndjson_all` | **3.90** | 10.46 | `jaq` 76.96 (`19.76×`) · `gojq` 130.33 (`33.46×`) · `jq` 202.17 (`51.90×`) |
+| `jq` | `jsonc_id` (peers include `awk` strip) | **4.65** | 4.54 | `jq` 80.21 (`17.26×`) · `jaq` 85.36 (`18.36×`) · `gojq` 104.36 (`22.45×`) |
+| `jq` | `filter_select` | **4.42** | 6.82 | `jaq` 60.05 (`13.60×`) · `gojq` 62.10 (`14.07×`) · `jq` 70.63 (`16.00×`) |
+| `jq` | `filter_group` | **8.92** | 8.75 | `jaq` 59.69 (`6.69×`) · `gojq` 67.15 (`7.53×`) · `jq` 111.71 (`12.52×`) |
+| `jq` | `regex_test` | **4.80** | 10.71 | `gojq` 66.18 (`13.79×`) · `jq` 98.53 (`20.53×`) · `jaq` 129.30 (`26.94×`) |
+| `jq` | `regex_gsub_raw` | **12.73** | 60.26 | `gojq` 1251.34 (`98.28×`) · `jaq` 1706.88 (`134.05×`) · `jq` 2382.78 (`187.14×`) |
+| `jq` | `twitter_names` | **2.13** | 2.17 | `jaq` 4.25 (`1.99×`) · `gojq` 7.17 (`3.36×`) · `jq` 8.89 (`4.16×`) |
+| `csv` | `cols_raw` | **3.73** | 6.40 | `qsv` 34.88 (`9.35×`) · `mlr` 190.55 (`51.08×`) · `jq` 583.59 (`156.46×`) |
+| `csv` | `filter_raw` | **3.85** | 7.09 | `qsv` 38.18 (`9.92×`) · `mlr` 174.21 (`45.27×`) · `jq` 234.89 (`61.04×`) |
+| `csv` | `to_json` | **4.84** | 12.32 | `mlr` 276.14 (`57.05×` auto, `22.42×` 1T) |
+| `xml` | `xml_count` | **11.89** | 11.97 | `xmllint` 67.19 (`5.65×`) |
+| `xml` | `xml_osm_user_raw` | **3.54** | 3.55 | `xmllint` 10.54 (`2.98×`) |
+| `yaml` | `yaml_logs_id` | **16.32** | 16.70 | `dasel` 359.49 (`22.03×`) |
+| `yaml` | `yaml_stripe_paths` | **13.09** | 13.20 | `dasel` 205.49 (`15.70×`) |
+| `toml` | `toml_uv_names` | **4.07** | 4.02 | `dasel` 41.84 (`10.29×`) |
+| `toml` | `toml_logs_ids` | **13.44** | 13.61 | `dasel` 195.97 (`14.58×`) |
+| `html` | `html_first_cell_raw` | **35.37** | 35.16 | `htmlq` 135.92 (`3.84×`) |
+| `showcase` | `showcase_ndjson_33m_raw` | **5.86** | 31.39 | `jaq` 238.88 (`40.80×`) · `jq` 258.23 (`44.10×`) · `gojq` 438.88 (`74.95×`) |
+| `showcase` | `showcase_check_ndjson_33m` | **4.50** | 11.65 | `jaq` 136.92 (`30.42×`) · `gojq` 233.79 (`51.95×`) · `jq` 246.09 (`54.68×`) |
 
 </details>
 
@@ -230,9 +271,9 @@ These three `jq` cases isolate stury's demand-driven query planner without multi
 - **Typed Unmarshal & Marshal:** borrow/copy `logs.yaml` **0.62** / **0.55 GB/s** (**8.61×** / **8.27×** `serde_yaml_ng`); typed block marshal **1.81 GB/s** (**3.98×** `rapidyaml`, **15.1×** `serde_yaml_ng`).
 - **Multi-Doc `---` Streams & Edit:** `k8s-prometheus-operator.yaml` validate **1.57** (1T) / **3.18 GB/s** (6T), build **1.10 GB/s** vs `rapidyaml` `0.44`; 1,000 scalar edits on `logs.yaml` `1.35 GB/s`.
 
-### 0.4.x Addition: HCL2 (`stury` vs Go `hashicorp/hcl/v2`, Apple M5 Max, `1T`)
+### 0.4.4 Addition: HCL2 (`stury` vs Go `hashicorp/hcl/v2`, Apple M5 Max, `1T`)
 
-Measured on the current 0.4.x tree on the same Apple M5 Max machine against Go `hashicorp/hcl/v2` (`hclsyntax` and `hclwrite`) on a 625 KB, 2,000-resource `.tf` fixture (`1T`):
+Measured on the 0.4.4 pre-release tree on the same Apple M5 Max machine against Go `hashicorp/hcl/v2` (`hclsyntax` and `hclwrite`) on a 625 KB, 2,000-resource `.tf` fixture (`1T`):
 
 | Operation | `stury` (`1T`) | Go `hashicorp/hcl/v2` (`1T`) | Speedup |
 | :--- | ---: | ---: | ---: |
@@ -240,7 +281,7 @@ Measured on the current 0.4.x tree on the same Apple M5 Max machine against Go `
 | **DOM Build** | **768 MB/s** | `18.1 MB/s` (`hclsyntax`) | **42×** |
 | **Write** | **3,250 MB/s** | `28.6 MB/s` (`hclwrite`) | **114×** |
 
-Overall, `stury`'s HCL2 parser and writer run **42×–114× faster** than `hashicorp/hcl/v2` on this fixture. Other 0.4.x additions (SQL, Arrow IPC/Parquet, XLSX/ODS, dotenv, INI) do not yet have full peer-comparison tables published here.
+Overall, `stury`'s HCL2 parser and writer run **42×–114× faster** than `hashicorp/hcl/v2` on this fixture. CLI peer comparisons for SQL, Parquet, Arrow IPC, HCL2, INI, dotenv, XPath, and JSONPath are in Section 1 above.
 
 </details>
 

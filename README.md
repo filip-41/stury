@@ -351,7 +351,7 @@ jq 1.8.2's answers, messages, and exit codes are the baseline ([src/lang/jq/dive
 
 `stury` ships as a single native binary. Validation builds no DOM (and allocates nothing for JSON, DSV, CBOR, and MessagePack within stack depth bounds; markup, YAML, and columnar/spreadsheet formats use bounded scratch memory), selective queries skip unread fields, `stury edit` copies untouched byte ranges directly, and large streams scale across cores automatically.
 
-Methodology, caveats, and figures are in [docs/benchmarks.md](docs/benchmarks.md) (baseline measured on **0.3.0** prior to 0.4.x SQL/columnar additions). Reported numbers are warm-cache measurements on a single Apple M5 Max machine: headline CLI comparisons run default auto-threaded `stury` against mostly single-threaded peers on large parallelizable inputs (explicit `1T` numbers are listed alongside), and the in-process library table is from 0.3.0 with external peer drivers.
+Methodology, caveats, and figures are in [docs/benchmarks.md](docs/benchmarks.md) (CLI figures measured on **0.4.4 pre-release** across the unified 85-case, 19-suite `--mode full` corpus covering JSON, JSONC, JSON5, NDJSON, CSV, YAML, TOML, XML, HTML, CBOR, MessagePack, Parquet, Arrow IPC, XLSX, HCL2, INI, dotenv, SQL, XPath, JSONPath, and JSON Schema; in-process library tables are the 0.3.0 external-driver baseline plus 0.4.4 HCL2 vs `hashicorp/hcl/v2`). Reported numbers are warm-cache measurements on a single Apple M5 Max machine, listing both auto-threaded and explicit `1T` `stury` timings alongside peers.
 
 ---
 

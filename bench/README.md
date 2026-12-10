@@ -1,6 +1,6 @@
 # Benchmarks
 
-This directory holds stury's deterministic A/B benchmark harness (`stury-bench`) and its 34 committed Odin probes.
+This directory holds stury's deterministic A/B benchmark harness (`stury-bench`) and its 38 committed Odin probes.
 Published cross-tool figures are in [docs/benchmarks.md](../docs/benchmarks.md).
 
 Run all commands from the repository root. `bench/` is a [uv](https://docs.astral.sh/uv/) project (`bench/pyproject.toml`,
@@ -12,7 +12,7 @@ bench/
 ├── uv.lock          # pinned Python lockfile
 ├── harness/         # Odin timing, control-loop, parity, and hardware-counter harness
 ├── peer/            # Cross-tool CLI parity and benchmark suite (`run.py`, `cases.toml`)
-├── probes/          # 34 committed Odin A/B probes
+├── probes/          # 38 committed Odin A/B probes
 └── runner/          # `stury-bench ab` and `stury-bench check` Python runner
 ```
 
@@ -97,9 +97,9 @@ Each probe imports `bench "bench:harness"` (`bench/harness/harness.odin`):
 
 Every run writes `summary.md`, `result.json`, `a.asm`, `b.asm`, and `asm.diff` into `build/bench/runs/<timestamp>-<pid>/`.
 
-### Committed probes (35)
+### Committed probes (38)
 
-All 35 probes under `bench/probes/` are checked by `make lint` and `stury-bench check`:
+All 38 probes under `bench/probes/` are checked by `make lint` and `stury-bench check`:
 
 | Group | Probes |
 | --- | --- |
@@ -107,7 +107,7 @@ All 35 probes under `bench/probes/` are checked by `make lint` and `stury-bench 
 | Operations & rendering | `write`, `edit`, `diff`, `css`, `typed`, `render` |
 | Query & engine | `query`, `jq`, `jsonpath`, `sql`, `engine` |
 | Schema & models | `rules`, `check`, `schema`, `ddl`, `model`, `xsd` |
-| Formats | `json`, `dsv`, `toml`, `yaml`, `xml`, `html`, `cbor`, `msgpack`, `arrow`, `parquet`, `sheet` |
+| Formats | `json`, `dsv`, `toml`, `dotenv`, `ini`, `hcl`, `yaml`, `xml`, `html`, `cbor`, `msgpack`, `arrow`, `parquet`, `sheet` |
 
 ### Adding a probe
 
@@ -127,17 +127,21 @@ make bench-ab PROBE=<name>
 
 ## Cross-Tool Comparisons
 
-- **CLI peers (`bench/peer/`):** builds local synthetic fixtures (or uses `--mode full --fixtures bench/fixtures` for
-  the 62+2 `cases.toml` suite), checks output parity against `stury`, and times both auto-threaded and `--threads 1`
-  runs against every installed peer (`jq`, `jaq`, `gojq`, `yq` v4, `dasel` v3, `qsv`, `mlr`, `xmllint`, `htmlq`,
-  `xmlstarlet`, `pup`). Uses `hyperfine` when installed, falling back to Python timing (`--timer python`).
+- **CLI peers (`bench/peer/`):** builds local synthetic fixtures (31 cases across `jq`, `schema`, `csv`, `yaml`, `toml`,
+  `xml`, `html`, `sql`, `parquet`, `arrow`, `hcl`, `ini`, `dotenv`, `xpath`, and `jsonpath`), or runs `--mode full
+  --fixtures bench/fixtures` for the unified **85-case, 19-suite** corpus (all 62 `cases.toml` cases + 2 32 MiB NDJSON
+  showcase cases + 21 full-corpus `sql`, `parquet`, `arrow`, `cbor`, `msgpack`, `json5`, `sheet`, `hcl`, `ini`, `dotenv`,
+  `xpath`, `jsonpath`, and `schema` cases), checks output parity against `stury`, and times both auto-threaded and
+  `--threads 1` runs against every installed peer (`jq`, `jaq`, `gojq`, `yq` v4, `dasel` v3, `qsv`, `mlr`, `duckdb`,
+  `xmllint`, `htmlq`, `xmlstarlet`, `pup`). Uses `hyperfine` when installed, falling back to Python timing
+  (`--timer python`).
 
   ```sh
   make build-cli
-  make bench-peer                                                              # synthetic suite -> build/bench-peer/{results.json,report.md}
+  make bench-peer                                                              # synthetic suite (31 cases) -> build/bench-peer/{results.json,report.md}
   python3 bench/peer/run.py --verify-only                                      # parity check only
   python3 bench/peer/run.py --suite jq,csv --size-scale 0.25 --json out.json   # filtered subset
-  python3 bench/peer/run.py --mode full --fixtures bench/fixtures              # full 62+2 corpus
+  python3 bench/peer/run.py --mode full --fixtures bench/fixtures              # full 85-case, 19-suite corpus
   ```
 
   `.github/workflows/bench-peer.yml` runs the same suite on Linux x86-64 (`ubuntu-24.04`) and ARM64

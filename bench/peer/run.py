@@ -5,8 +5,11 @@ Modes:
   --mode synthetic  (default) Generates local synthetic fixtures under
                     build/bench-peer/fixtures/ and benchmarks stury (auto-threaded
                     and --threads 1) against installed peer CLIs.
-  --mode full       Runs the 59 cases in bench/peer/cases.toml plus 2 large-NDJSON
-                    showcase cases against --fixtures (default: bench/fixtures).
+  --mode full       Runs all cases in bench/peer/cases.toml plus large-NDJSON
+                    showcase cases and full-corpus 0.4.x format/engine lanes
+                    (sql, parquet, arrow, cbor, msgpack, json5, sheet, hcl,
+                    ini, dotenv, xpath, jsonpath, schema) against --fixtures
+                    (default: bench/fixtures).
 """
 
 from __future__ import annotations
@@ -35,8 +38,12 @@ REPO_ROOT = PEER_DIR.parent.parent
 CASES_TOML = PEER_DIR / "cases.toml"
 STRIP_AWK = PEER_DIR / "strip_jsonc.awk"
 
-PEER_TOOLS = ("jq", "jaq", "gojq", "yq", "dasel", "qsv", "mlr", "xmllint", "htmlq", "xmlstarlet", "pup", "hyperfine")
-PATH_FIELDS = frozenset({"S", "strip", "ndjson", "json", "jsonc", "csv", "yaml", "toml", "xml", "html", "schema", "ndjson33"})
+PEER_TOOLS = ("jq", "jaq", "gojq", "yq", "dasel", "qsv", "mlr", "duckdb", "xmllint", "htmlq", "xmlstarlet", "pup", "hyperfine")
+PATH_FIELDS = frozenset({
+    "S", "strip", "ndjson", "json", "jsonc", "wide", "csv", "csv_dim", "yaml", "toml",
+    "xml", "html", "schema", "ndjson33", "parquet", "arrow", "hcl", "ini", "dotenv",
+    "pq_out", "ar_out", "msgpack", "xlsx",
+})
 
 
 def machine_info() -> dict[str, Any]:
@@ -97,10 +104,71 @@ def _write_cached(path: Path, tag: str, content: str) -> Path:
     return path
 
 
-def ensure_synthetic_fixtures(gen_dir: Path, scale: float) -> dict[str, Path]:
+def _write_cached_bin(path: Path, tag: str, cmd: list[str]) -> Path:
+    meta = path.with_suffix(path.suffix + ".meta")
+    if path.exists() and meta.exists() and meta.read_text(encoding="utf-8").strip() == tag:
+        return path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    p = subprocess.run(cmd, capture_output=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"failed to generate {path.name}: {p.stderr.decode('utf-8', errors='replace')[:200]}")
+    path.write_bytes(p.stdout)
+    meta.write_text(tag + "\n", encoding="utf-8")
+    return path
+
+
+def _generate_config_fixtures(gen_dir: Path, tag: str, hcl_n: int, ini_n: int, env_n: int) -> dict[str, Path]:
+    svc = ("api", "auth", "billing", "edge", "ingest", "search", "worker", "cache")
+    reg = ("us-east", "us-west", "eu-central", "eu-north", "ap-south")
+    st = (200, 200, 200, 201, 204, 304, 400, 404, 500, 502, 503)
+    return {
+        "hcl": _write_cached(
+            gen_dir / "infra.tf",
+            tag,
+            'region = "us-east-1"\n'
+            + "".join(
+                f'\nresource "aws_instance" "node_{i:04d}" {{\n'
+                f'  ami           = "ami-{(i * 2654435761) & 0xffffffff:08x}"\n'
+                f'  instance_type = "t3.medium"\n'
+                f'  count         = {1 + (i % 4)}\n'
+                f'  monitoring    = {("true" if (i & 1) == 0 else "false")}\n'
+                f'  ports         = [80, 443, {8000 + (i % 1000)}]\n'
+                f'  tags = {{\n'
+                f'    Name = "svc-{i:04d}"\n'
+                f'    Env  = "prod"\n'
+                f'  }}\n'
+                f'  ebs_block_device {{\n'
+                f'    device_name = "/dev/sda1"\n'
+                f'    volume_size = 50\n'
+                f'  }}\n'
+                f'}}\n'
+                for i in range(hcl_n)
+            ),
+        ),
+        "ini": _write_cached(
+            gen_dir / "services.ini",
+            tag,
+            "".join(
+                f"[service_{i:05d}]\nid = {i}\nregion = {reg[i % 5]}\nport = {8000 + (i % 1000)}\nstatus = {st[i % 11]}\nenabled = {('true' if (i & 1) == 0 else 'false')}\n\n"
+                for i in range(ini_n)
+            ),
+        ),
+        "dotenv": _write_cached(
+            gen_dir / "app.env",
+            tag,
+            "".join(
+                f'SVC_{i:05d}_HOST="{svc[i % 8]}-{i}.{reg[i % 5]}.internal"\n'
+                f"SVC_{i:05d}_PORT={8000 + (i % 1000)}\n"
+                for i in range(env_n)
+            ),
+        ),
+    }
+
+
+def ensure_synthetic_fixtures(gen_dir: Path, scale: float, stury_bin: Path) -> dict[str, Path]:
     """Generate deterministic multi-format fixtures locally."""
     scale = max(0.01, scale)
-    tag = f"v3-scale={scale:.4f}"
+    tag = f"v4-scale={scale:.4f}"
     svc = ("api", "auth", "billing", "edge", "ingest", "search", "worker", "cache")
     reg = ("us-east", "us-west", "eu-central", "eu-north", "ap-south")
     st = (200, 200, 200, 201, 204, 304, 400, 404, 500, 502, 503)
@@ -112,6 +180,9 @@ def ensure_synthetic_fixtures(gen_dir: Path, scale: float) -> dict[str, Path]:
     ym_n = max(200, int(12_000 * scale))
     xm_n = max(300, int(25_000 * scale))
     ht_n = max(200, int(15_000 * scale))
+    hcl_n = max(200, int(2_000 * scale))
+    ini_n = max(200, int(12_000 * scale))
+    env_n = max(500, int(16_000 * scale))
 
     schema_obj = {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -129,7 +200,7 @@ def ensure_synthetic_fixtures(gen_dir: Path, scale: float) -> dict[str, Path]:
         "additionalProperties": False,
     }
 
-    return {
+    fx_out = {
         "ndjson": _write_cached(
             gen_dir / "logs.ndjson",
             tag,
@@ -206,7 +277,28 @@ def ensure_synthetic_fixtures(gen_dir: Path, scale: float) -> dict[str, Path]:
             + "</tbody></table></body></html>\n",
         ),
         "schema": _write_cached(gen_dir / "logs.schema.json", tag, json.dumps(schema_obj, indent=2) + "\n"),
+        "csv_dim": _write_cached(
+            gen_dir / "services_dim.csv",
+            tag,
+            "service,tier,owner\n"
+            + "".join(f"{s},tier{1 + (i % 3)},team-{s}\n" for i, s in enumerate(svc)),
+        ),
     }
+    fx_out.update(_generate_config_fixtures(gen_dir, tag, hcl_n, ini_n, env_n))
+    csv_path = fx_out["csv"]
+    fx_out["parquet"] = _write_cached_bin(
+        gen_dir / "table.parquet",
+        tag,
+        [str(stury_bin), "fmt", "--from", "csv", "--infer", "--to", "parquet", str(csv_path)],
+    )
+    fx_out["arrow"] = _write_cached_bin(
+        gen_dir / "table.arrow",
+        tag,
+        [str(stury_bin), "fmt", "--from", "csv", "--infer", "--to", "arrow", str(csv_path)],
+    )
+    fx_out["pq_out"] = gen_dir / "bench_out.parquet"
+    fx_out["ar_out"] = gen_dir / "bench_out.arrow"
+    return fx_out
 
 
 SYNTHETIC_CASES: list[dict[str, Any]] = [
@@ -337,10 +429,10 @@ SYNTHETIC_CASES: list[dict[str, Any]] = [
     {
         "name": "toml_packages_id",
         "suite": "toml",
-        "tools": ["stury", "stury_1t", "yq"],
+        "tools": ["stury", "stury_1t", "dasel"],
         "cmd": {
-            "stury": "{S} --from toml -c '.package[].id' {toml}",
-            "yq": "yq -p toml -o json -I0 '.package[].id' {toml}",
+            "stury": "{S} --from toml -c '[.package[].id]' {toml}",
+            "dasel": "sh -c \"dasel -i toml -o json --compact 'package.map(id)' < {toml}\"",
         },
     },
     {
@@ -363,14 +455,165 @@ SYNTHETIC_CASES: list[dict[str, Any]] = [
             "htmlq": "htmlq -t 'tr:first-child td.svc' -f {html}",
         },
     },
+    # --- 0.4.x lanes: SQL, Parquet, Arrow, HCL, INI, dotenv, XPath, JSONPath ---
+    {
+        "name": "sql_csv_agg",
+        "suite": "sql",
+        "tools": ["stury", "stury_1t", "duckdb"],
+        "cmd": {
+            "stury": "{S} --from csv --infer --sql -c 'SELECT service, COUNT(*) AS n, SUM(latency_ms) AS total_ms FROM _ GROUP BY service ORDER BY service' {csv}",
+            "duckdb": "duckdb -jsonlines -c \"SELECT service, COUNT(*) AS n, CAST(SUM(latency_ms) AS BIGINT) AS total_ms FROM read_csv('{csv}') GROUP BY service ORDER BY service\"",
+        },
+    },
+    {
+        "name": "sql_ndjson_filter",
+        "suite": "sql",
+        "tools": ["stury", "stury_1t", "duckdb"],
+        "cmd": {
+            "stury": "{S} --from ndjson --sql -c 'SELECT id, service, latency_ms FROM _ WHERE status >= 500 AND latency_ms > 500 ORDER BY id LIMIT 100' {ndjson}",
+            "duckdb": "duckdb -jsonlines -c \"SELECT id, service, latency_ms FROM read_ndjson('{ndjson}') WHERE status >= 500 AND latency_ms > 500 ORDER BY id LIMIT 100\"",
+        },
+    },
+    {
+        "name": "sql_csv_join",
+        "suite": "sql",
+        "tools": ["stury", "stury_1t", "duckdb"],
+        "cmd": {
+            "stury": "{S} --from csv --infer --sql -c \"SELECT d.tier, COUNT(*) AS n FROM _ a JOIN '{csv_dim}' d ON a.service = d.service GROUP BY d.tier ORDER BY d.tier\" {csv}",
+            "duckdb": "duckdb -jsonlines -c \"SELECT d.tier, COUNT(*) AS n FROM read_csv('{csv}') a JOIN read_csv('{csv_dim}') d ON a.service = d.service GROUP BY d.tier ORDER BY d.tier\"",
+        },
+    },
+    {
+        "name": "parquet_filter_id_raw",
+        "suite": "parquet",
+        "raw": True,
+        "tools": ["stury", "stury_1t", "duckdb"],
+        "cmd": {
+            "stury": "{S} --from parquet -r 'select(.status >= 500) | .id' {parquet}",
+            "duckdb": "duckdb -noheader -csv -c \"SELECT id FROM read_parquet('{parquet}') WHERE status >= 500\"",
+        },
+    },
+    {
+        "name": "parquet_sql_agg",
+        "suite": "parquet",
+        "tools": ["stury", "stury_1t", "duckdb"],
+        "cmd": {
+            "stury": "{S} --from parquet --sql -c 'SELECT service, COUNT(*) AS n FROM _ GROUP BY service ORDER BY service' {parquet}",
+            "duckdb": "duckdb -jsonlines -c \"SELECT service, COUNT(*) AS n FROM read_parquet('{parquet}') GROUP BY service ORDER BY service\"",
+        },
+    },
+    {
+        "name": "csv_to_parquet",
+        "suite": "parquet",
+        "silent": True,
+        "tools": ["stury", "stury_1t", "duckdb"],
+        "cmd": {
+            "stury": "{S} fmt --from csv --infer --to parquet {csv} > {pq_out}",
+            "duckdb": "duckdb -c \"COPY (SELECT * FROM read_csv('{csv}')) TO '{pq_out}' (FORMAT PARQUET, COMPRESSION ZSTD)\"",
+        },
+    },
+    {
+        "name": "arrow_filter_id_raw",
+        "suite": "arrow",
+        "raw": True,
+        "tools": ["stury", "stury_1t"],
+        "cmd": {
+            "stury": "{S} --from arrow -r 'select(.status >= 500) | .id' {arrow}",
+        },
+    },
+    {
+        "name": "csv_to_arrow",
+        "suite": "arrow",
+        "silent": True,
+        "tools": ["stury", "stury_1t"],
+        "cmd": {
+            "stury": "{S} fmt --from csv --infer --to arrow {csv} > {ar_out}",
+        },
+    },
+    {
+        "name": "hcl_resource_amis_raw",
+        "suite": "hcl",
+        "raw": True,
+        "tools": ["stury", "stury_1t", "yq"],
+        "cmd": {
+            "stury": "{S} --from hcl -r '.resource.aws_instance[].ami' {hcl}",
+            "yq": "yq -p hcl -oy -r '.resource.aws_instance[].ami' {hcl}",
+        },
+    },
+    {
+        "name": "hcl_validate",
+        "suite": "hcl",
+        "silent": True,
+        "tools": ["stury", "stury_1t"],
+        "cmd": {
+            "stury": "{S} check --from hcl {hcl}",
+        },
+    },
+    {
+        "name": "ini_section_regions_raw",
+        "suite": "ini",
+        "raw": True,
+        "tools": ["stury", "stury_1t", "yq"],
+        "cmd": {
+            "stury": "{S} --from ini -r '.[].region' {ini}",
+            "yq": "yq -p ini -oy -r '.[].region' {ini}",
+        },
+    },
+    {
+        "name": "ini_validate",
+        "suite": "ini",
+        "silent": True,
+        "tools": ["stury", "stury_1t"],
+        "cmd": {
+            "stury": "{S} check --from ini {ini}",
+        },
+    },
+    {
+        "name": "dotenv_pick_keys",
+        "suite": "dotenv",
+        "tools": ["stury", "stury_1t", "yq"],
+        "cmd": {
+            "stury": "{S} --from dotenv -c '{\"a\": .SVC_00000_PORT, \"b\": .SVC_00250_PORT, \"c\": .SVC_00499_PORT}' {dotenv}",
+            "yq": "yq -p props -o json -I0 '{\"a\": .SVC_00000_PORT, \"b\": .SVC_00250_PORT, \"c\": .SVC_00499_PORT}' {dotenv}",
+        },
+    },
+    {
+        "name": "dotenv_validate",
+        "suite": "dotenv",
+        "silent": True,
+        "tools": ["stury", "stury_1t"],
+        "cmd": {
+            "stury": "{S} check --from dotenv {dotenv}",
+        },
+    },
+    {
+        "name": "xpath_entry_count_raw",
+        "suite": "xpath",
+        "raw": True,
+        "tools": ["stury", "stury_1t", "xmllint", "xmlstarlet"],
+        "cmd": {
+            "stury": "{S} --from xml --xpath -r 'count(/feed/entry)' {xml}",
+            "xmllint": "xmllint --xpath 'count(/feed/entry)' {xml}",
+            "xmlstarlet": "xmlstarlet sel -t -v 'count(/feed/entry)' -n {xml}",
+        },
+    },
+    {
+        "name": "jsonpath_logs_id",
+        "suite": "jsonpath",
+        "tools": ["stury", "stury_1t"],
+        "cmd": {
+            "stury": "{S} --jsonpath -c '$.logs[*].id' {json}",
+        },
+    },
 ]
 
 
-def load_full_cases(fixtures_dir: Path, gen_dir: Path) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, str]]:
+def load_full_cases(fixtures_dir: Path, gen_dir: Path, stury_bin: Path) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, str]]:
     with CASES_TOML.open("rb") as f:
         spec = tomllib.load(f)
     cases = list(spec["case"])
     fields: dict[str, str] = {"strip": str(STRIP_AWK)}
+    full_gen = gen_dir / "full"
 
     logs_json = fixtures_dir / "logs.json"
     if logs_json.exists():
@@ -389,8 +632,208 @@ def load_full_cases(fixtures_dir: Path, gen_dir: Path) -> tuple[dict[str, Any], 
             dst.write_text("\n".join(out) + "\n", encoding="utf-8")
         fields["jsonc"] = str(dst)
 
+        mp_tag = f"full-mp-{logs_json.stat().st_size}-{int(logs_json.stat().st_mtime)}"
+        mp_path = _write_cached_bin(
+            full_gen / "logs.msgpack",
+            mp_tag,
+            [str(stury_bin), "fmt", "--from", "json", "--to", "msgpack", str(logs_json)],
+        )
+        fields["msgpack"] = str(mp_path)
+        cases.extend(
+            [
+                {
+                    "name": "msgpack_logs_id",
+                    "suite": "msgpack",
+                    "tools": ["stury", "stury_1t"],
+                    "cmd": {"stury": "{S} --from msgpack -c '.logs[].id' {msgpack}"},
+                },
+                {
+                    "name": "jsonpath_logs_id",
+                    "suite": "jsonpath",
+                    "tools": ["stury", "stury_1t"],
+                    "cmd": {"stury": "{S} --jsonpath -c '$.logs[*].id' logs.json"},
+                },
+            ]
+        )
+
+    if (fixtures_dir / "logs.cbor").exists():
+        cases.append(
+            {
+                "name": "cbor_logs_id",
+                "suite": "cbor",
+                "tools": ["stury", "stury_1t"],
+                "cmd": {"stury": "{S} --from cbor -c '.logs[].id' logs.cbor"},
+            }
+        )
+
+    if (fixtures_dir / "logs.json5").exists():
+        cases.append(
+            {
+                "name": "json5_logs_id",
+                "suite": "json5",
+                "tools": ["stury", "stury_1t"],
+                "cmd": {"stury": "{S} --from json5 -c '.logs[].id' logs.json5"},
+            }
+        )
+
+    if (fixtures_dir / "logs.xml").exists():
+        cases.append(
+            {
+                "name": "xpath_logs_count_raw",
+                "suite": "xpath",
+                "raw": True,
+                "tools": ["stury", "stury_1t", "xmllint", "xmlstarlet"],
+                "cmd": {
+                    "stury": "{S} --from xml --xpath -r 'count(/logs/log)' logs.xml",
+                    "xmllint": "xmllint --xpath 'count(/logs/log)' logs.xml",
+                    "xmlstarlet": "xmlstarlet sel -t -v 'count(/logs/log)' -n logs.xml",
+                },
+            }
+        )
+
+    table_csv = fixtures_dir / "table.csv"
+    if table_csv.exists():
+        csv_tag = f"full-csv-{table_csv.stat().st_size}-{int(table_csv.stat().st_mtime)}"
+        pq_path = _write_cached_bin(
+            full_gen / "table.parquet",
+            csv_tag,
+            [str(stury_bin), "fmt", "--from", "csv", "--infer", "--to", "parquet", str(table_csv)],
+        )
+        ar_path = _write_cached_bin(
+            full_gen / "table.arrow",
+            csv_tag,
+            [str(stury_bin), "fmt", "--from", "csv", "--infer", "--to", "arrow", str(table_csv)],
+        )
+        csv20k = _write_cached(
+            full_gen / "table20k.csv",
+            csv_tag,
+            "".join(table_csv.open(encoding="utf-8").readlines()[:20_001]),
+        )
+        xlsx_path = _write_cached_bin(
+            full_gen / "table20k.xlsx",
+            csv_tag,
+            [str(stury_bin), "fmt", "--from", "csv", "--infer", "--to", "xlsx", str(csv20k)],
+        )
+        fields["parquet"] = str(pq_path)
+        fields["arrow"] = str(ar_path)
+        fields["xlsx"] = str(xlsx_path)
+        fields["pq_out"] = str(full_gen / "bench_out.parquet")
+        fields["ar_out"] = str(full_gen / "bench_out.arrow")
+        cases.extend(
+            [
+                {
+                    "name": "sql_csv_agg",
+                    "suite": "sql",
+                    "tools": ["stury", "stury_1t", "duckdb"],
+                    "cmd": {
+                        "stury": "{S} --from csv --infer --sql 'SELECT ok, COUNT(*) AS n FROM _ GROUP BY ok ORDER BY ok' -c table.csv",
+                        "duckdb": "duckdb -jsonlines -c \"SELECT ok, COUNT(*) AS n FROM read_csv('table.csv', header=true, auto_detect=true) GROUP BY ok ORDER BY ok\"",
+                    },
+                },
+                {
+                    "name": "parquet_filter_id_raw",
+                    "suite": "parquet",
+                    "raw": True,
+                    "tools": ["stury", "stury_1t", "duckdb"],
+                    "cmd": {
+                        "stury": "{S} --from parquet -r 'select(.qty >= 9500) | .id' {parquet}",
+                        "duckdb": "duckdb -noheader -list -c \"SELECT id FROM read_parquet('{parquet}') WHERE qty >= 9500\"",
+                    },
+                },
+                {
+                    "name": "parquet_sql_agg",
+                    "suite": "parquet",
+                    "tools": ["stury", "stury_1t", "duckdb"],
+                    "cmd": {
+                        "stury": "{S} --from parquet --sql 'SELECT ok, COUNT(*) AS n FROM _ GROUP BY ok ORDER BY ok' -c {parquet}",
+                        "duckdb": "duckdb -jsonlines -c \"SELECT ok, COUNT(*) AS n FROM read_parquet('{parquet}') GROUP BY ok ORDER BY ok\"",
+                    },
+                },
+                {
+                    "name": "csv_to_parquet",
+                    "suite": "parquet",
+                    "silent": True,
+                    "tools": ["stury", "stury_1t", "duckdb"],
+                    "cmd": {
+                        "stury": "{S} fmt --from csv --infer --to parquet table.csv > {pq_out}",
+                        "duckdb": "duckdb -c \"COPY (SELECT * FROM read_csv('table.csv', header=true, auto_detect=true)) TO '{pq_out}' (FORMAT PARQUET, COMPRESSION ZSTD)\"",
+                    },
+                },
+                {
+                    "name": "arrow_filter_id_raw",
+                    "suite": "arrow",
+                    "raw": True,
+                    "tools": ["stury", "stury_1t"],
+                    "cmd": {
+                        "stury": "{S} --from arrow -r 'select(.qty >= 9500) | .id' {arrow}",
+                    },
+                },
+                {
+                    "name": "csv_to_arrow",
+                    "suite": "arrow",
+                    "silent": True,
+                    "tools": ["stury", "stury_1t"],
+                    "cmd": {
+                        "stury": "{S} fmt --from csv --infer --to arrow table.csv > {ar_out}",
+                    },
+                },
+                {
+                    "name": "xlsx_filter_id_raw",
+                    "suite": "sheet",
+                    "raw": True,
+                    "tools": ["stury", "stury_1t"],
+                    "cmd": {
+                        "stury": "{S} --from xlsx -r 'select(.ok == true) | .id' {xlsx}",
+                    },
+                },
+            ]
+        )
+
     logs_ndjson = fixtures_dir / "logs.ndjson"
     if logs_ndjson.exists():
+        nd_svc = ("auth", "cart", "checkout", "inventory", "payments", "profile", "search", "shipping")
+        dim_path = _write_cached(
+            full_gen / "services_dim.csv",
+            "full-dim-v1",
+            "service,tier,owner\n"
+            + "".join(f"{s},tier{1 + (i % 3)},team-{s}\n" for i, s in enumerate(nd_svc)),
+        )
+        fields["csv_dim"] = str(dim_path)
+        cases.extend(
+            [
+                {
+                    "name": "sql_ndjson_filter",
+                    "suite": "sql",
+                    "tools": ["stury", "stury_1t", "duckdb"],
+                    "cmd": {
+                        "stury": "{S} --from ndjson --sql 'SELECT service, COUNT(*) AS n FROM _ WHERE status >= 450 GROUP BY service ORDER BY service' -c logs.ndjson",
+                        "duckdb": "duckdb -jsonlines -c \"SELECT service, COUNT(*) AS n FROM read_json_auto('logs.ndjson') WHERE status >= 450 GROUP BY service ORDER BY service\"",
+                    },
+                },
+                {
+                    "name": "sql_ndjson_join",
+                    "suite": "sql",
+                    "tools": ["stury", "stury_1t", "duckdb"],
+                    "cmd": {
+                        "stury": "{S} --from ndjson --with dim={csv_dim} --sql 'SELECT d.tier, COUNT(*) AS n FROM _ l JOIN dim d ON l.service = d.service GROUP BY d.tier ORDER BY d.tier' -c logs.ndjson",
+                        "duckdb": "duckdb -jsonlines -c \"SELECT d.tier, COUNT(*) AS n FROM read_json_auto('logs.ndjson') l JOIN read_csv('{csv_dim}', header=true, auto_detect=true) d ON l.service = d.service GROUP BY d.tier ORDER BY d.tier\"",
+                    },
+                },
+            ]
+        )
+        if (fixtures_dir / "schema" / "logs.schema.json").exists():
+            cases.append(
+                {
+                    "name": "schema_logs_ndjson",
+                    "suite": "schema",
+                    "silent": True,
+                    "tools": ["stury", "stury_1t"],
+                    "cmd": {
+                        "stury": "{S} check --from ndjson --schema schema/logs.schema.json logs.ndjson",
+                    },
+                }
+            )
+
         nd33 = gen_dir / "logs33.ndjson"
         if not (nd33.exists() and nd33.stat().st_size == logs_ndjson.stat().st_size * 4 and nd33.stat().st_mtime >= logs_ndjson.stat().st_mtime):
             nd33.parent.mkdir(parents=True, exist_ok=True)
@@ -425,6 +868,64 @@ def load_full_cases(fixtures_dir: Path, gen_dir: Path) -> tuple[dict[str, Any], 
                 },
             ]
         )
+
+    cfg_fx = _generate_config_fixtures(full_gen, "full-cfg-v1", hcl_n=2_000, ini_n=12_000, env_n=16_000)
+    for k, v in cfg_fx.items():
+        fields[k] = str(v)
+    cases.extend(
+        [
+            {
+                "name": "hcl_resource_amis_raw",
+                "suite": "hcl",
+                "raw": True,
+                "tools": ["stury", "stury_1t", "yq"],
+                "cmd": {
+                    "stury": "{S} --from hcl -r '.resource.aws_instance[].ami' {hcl}",
+                    "yq": "yq -p hcl -r '.resource.aws_instance[].ami' {hcl}",
+                },
+            },
+            {
+                "name": "hcl_validate",
+                "suite": "hcl",
+                "silent": True,
+                "tools": ["stury", "stury_1t"],
+                "cmd": {"stury": "{S} check --from hcl {hcl}"},
+            },
+            {
+                "name": "ini_section_regions_raw",
+                "suite": "ini",
+                "raw": True,
+                "tools": ["stury", "stury_1t", "yq"],
+                "cmd": {
+                    "stury": "{S} --from ini -r '.[].region' {ini}",
+                    "yq": "yq -p ini -r '.[].region' {ini}",
+                },
+            },
+            {
+                "name": "ini_validate",
+                "suite": "ini",
+                "silent": True,
+                "tools": ["stury", "stury_1t"],
+                "cmd": {"stury": "{S} check --from ini {ini}"},
+            },
+            {
+                "name": "dotenv_pick_keys",
+                "suite": "dotenv",
+                "tools": ["stury", "stury_1t", "yq"],
+                "cmd": {
+                    "stury": "{S} --from dotenv -c '{first: .SVC_00000_PORT, mid: .SVC_00250_PORT}' {dotenv}",
+                    "yq": "yq -p props -o json -I0 '{ \"first\": .SVC_00000_PORT, \"mid\": .SVC_00250_PORT }' {dotenv}",
+                },
+            },
+            {
+                "name": "dotenv_validate",
+                "suite": "dotenv",
+                "silent": True,
+                "tools": ["stury", "stury_1t"],
+                "cmd": {"stury": "{S} check --from dotenv {dotenv}"},
+            },
+        ]
+    )
     return spec, cases, fields
 
 
@@ -533,14 +1034,27 @@ def time_case(
     if use_hyperfine:
         export_path = results_dir / f"{cname}.json"
         hf_cmd = ["hyperfine", "--warmup", str(warmup), "--min-runs", str(min_runs), "--style", "none", "--export-json", str(export_path)]
-        if not any("|" in commands[t] for t in bench_tools):
-            hf_cmd.append("-N")
+        needs_shell = any(ch in commands[t] for t in bench_tools for ch in ("|", ">", "<"))
+        hf_cmd.append("--shell=default" if needs_shell else "-N")
         for t in bench_tools:
             hf_cmd.extend(["-n", t, commands[t]])
         proc = subprocess.run(hf_cmd, cwd=cwd, capture_output=True, text=True)
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr.strip()[:200])
         hf_data = json.loads(export_path.read_text(encoding="utf-8"))
+        if hf_data.get("schema_version", 1) >= 2:
+            parsed: dict[str, dict[str, Any]] = {}
+            for r in hf_data["results"]:
+                key = r.get("name") or r["command"]
+                wall = r["summary"]["time_wall_clock"]
+                times_s = [m["time_wall_clock"]["value"] for m in r.get("measurements", []) if "time_wall_clock" in m]
+                parsed[key] = {
+                    "median_ms": wall["median"] * 1000.0,
+                    "mean_ms": wall["mean"] * 1000.0,
+                    "min_ms": wall["min"] * 1000.0,
+                    "times_s": times_s,
+                }
+            return parsed
         return {
             r["command"]: {"median_ms": r["median"] * 1000.0, "mean_ms": r["mean"] * 1000.0, "min_ms": r["min"] * 1000.0, "times_s": r["times"]}
             for r in hf_data["results"]
@@ -642,7 +1156,7 @@ def main() -> int:
 
     spec: dict[str, Any] | None = None
     if args.mode == "synthetic":
-        fx = ensure_synthetic_fixtures(gen_dir, args.size_scale)
+        fx = ensure_synthetic_fixtures(gen_dir, args.size_scale, stury_bin)
         cases = SYNTHETIC_CASES
         fields = {"S": str(stury_bin), "strip": str(STRIP_AWK), **{k: str(v) for k, v in fx.items()}}
         cwd = gen_dir
@@ -650,7 +1164,7 @@ def main() -> int:
         if not args.fixtures.is_dir():
             print(f"error: --mode full requires fixtures directory at {args.fixtures}", file=sys.stderr)
             return 2
-        spec, cases, full_fields = load_full_cases(args.fixtures.resolve(), gen_dir)
+        spec, cases, full_fields = load_full_cases(args.fixtures.resolve(), gen_dir, stury_bin)
         fields = {"S": str(stury_bin), **full_fields}
         cwd = args.fixtures.resolve()
 
