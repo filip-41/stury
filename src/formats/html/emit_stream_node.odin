@@ -90,6 +90,14 @@ stream_close_frame :: #force_inline proc(
 				return false
 			}
 		}
+	} else when H == Verify_Hook {
+		if was_foster {
+			hold := d.hold
+			d.has_hold = false
+			if !verify_table_hold_finish(d, hold, EOF) {
+				return false
+			}
+		}
 	} else {
 		_ = was_foster
 	}
@@ -349,7 +357,7 @@ stream_emit_element_head :: #force_inline proc(
 		has_xmlns := false
 		if node.b > 0 {
 			for a in t.attrs[node.a:][:node.b] {
-				if !has_xmlns && a.name.n == 5 && string(t.src[a.name.lo:][:5]) == "xmlns" {
+				if !has_xmlns && a.name.n == 5 && t.src[a.name.lo] == 'x' && string(t.src[a.name.lo:][:5]) == "xmlns" {
 					has_xmlns = true
 				}
 				tok, aok := attribute_token_of(t.src, node.ns, a)
@@ -365,7 +373,7 @@ stream_emit_element_head :: #force_inline proc(
 			}
 		}
 		emitted_ns := false
-		if at_root || node.ns != parent_ns || has_xmlns || name_has_colon(t, node) {
+		if at_root || node.ns != parent_ns || has_xmlns || (node.tag == .Other && name_has_colon(t, node)) {
 			emitted_ns = true
 			if give_fact(e, on, .Plain, .Namespace, node.lo, 0, u16(node.ns)) == .Stop {
 				return false

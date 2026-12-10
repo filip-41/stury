@@ -162,7 +162,7 @@ marshal_via_writer :: proc(
 }
 
 // Initial buffer estimate for `doc` under `opts`, avoiding repeated reallocations while capping indent growth.
-@(private = "file", require_results)
+@(require_results)
 size_hint :: proc "contextless" (doc: ^tape.Document, opts: Options) -> int {
 	if len(doc.nodes) == 0 || u64(opts.node) >= u64(len(doc.nodes)) {
 		return 0

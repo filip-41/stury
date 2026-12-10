@@ -132,4 +132,14 @@ when ODIN_TEST || INTERNALS {
 	) {
 		return build_doc_with(src, spec, opts, fopts, allocator, true)
 	}
+
+	// Exposes `fast_verify_html_tree` and `same_html_tree` for differential soundness tests.
+	internal_fast_verify :: proc(text: []u8, orig_doc: ^tape.Document, orig_root := tape.ROOT, spec := Spec.Html) -> bool {
+		return fast_verify_html_tree(text, orig_doc, orig_root, spec)
+	}
+
+	internal_same_html_tree :: proc(x: ^tape.Document, a: tape.Node_Index, y: ^tape.Document, b: tape.Node_Index, allocator := context.allocator) -> bool {
+		same, _ := same_html_tree(x, a, y, b, .All_Facts, true, false, allocator)
+		return same
+	}
 }

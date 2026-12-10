@@ -150,6 +150,7 @@ stream_tree_walk :: #force_no_inline proc(
 	$LAX: bool,
 	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
 	allocator: runtime.Allocator,
+	out_merged: ^bool = nil,
 ) -> (
 	res: hook.Walk_Result,
 	terr: tape.Error,
@@ -201,6 +202,9 @@ stream_tree_walk :: #force_no_inline proc(
 			stream_flush(&d, on, true)
 		}
 	}
+	if out_merged != nil {
+		out_merged^ = tree.merged_attrs
+	}
 	return stream_driver_result(&d), nil
 }
 
@@ -229,9 +233,16 @@ stream_checkpoint :: #force_no_inline proc "contextless" (
 	}
 	if d.blocked_on != 0 && !(t.merged_attrs && d.late != nil) {
 		bn := tree_node(t, d.blocked_on)
-		blocked, _ := elem_barrier_state(t, d.blocked_on, bn, CAN_SPLICE && !d.has_hold, d.e.mute != 0, false)
+		allow_table := CAN_SPLICE && !d.has_hold
+		when H == Verify_Hook {
+			if !d.has_hold && is_html(bn, .Table) {
+				context = t.ctx
+				allow_table = bn.prev == 0 || (bn.parent != 0 && !has_non_ws_or_misc(t, tree_node(t, bn.parent).first, d.blocked_on))
+			}
+		}
+		blocked, _ := elem_barrier_state(t, d.blocked_on, bn, allow_table, d.e.mute != 0, false)
 		if blocked {
-			return false
+			return t.oom
 		}
 		d.blocked_on = 0
 	}
@@ -440,7 +451,11 @@ stream_flush :: proc(
 						muted = e.mute != 0
 					}
 					root_prec := parent == top && f.opening && from != end
-					blocked, foster_hold := elem_barrier(t, end, end_node, CAN_SPLICE && !d.has_hold, muted, root_prec)
+					allow_table := false
+					when CAN_SPLICE || H == Verify_Hook {
+						allow_table = !d.has_hold
+					}
+					blocked, foster_hold := elem_barrier(t, end, end_node, allow_table, muted, root_prec)
 					if intrinsics.expect(blocked, false) {
 						d.blocked = true
 						d.blocked_on = end
@@ -448,6 +463,23 @@ stream_flush :: proc(
 					}
 					when CAN_SPLICE {
 						if intrinsics.expect(foster_hold, false) {
+							if !foster_hold_begin(d, on, f, end, end_node) {
+								return
+							}
+							continue outer
+						}
+					} else when H == Verify_Hook {
+						if intrinsics.expect(foster_hold, false) {
+							if from != end && has_non_ws_or_misc(t, from, end) {
+								if t.oom {
+									e.no_memory = true
+									e.stopped = true
+									return
+								}
+								d.blocked = true
+								d.blocked_on = end
+								break outer
+							}
 							if !foster_hold_begin(d, on, f, end, end_node) {
 								return
 							}

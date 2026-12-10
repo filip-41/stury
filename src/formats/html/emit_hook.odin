@@ -224,14 +224,16 @@ give :: proc(
 			return a
 		}
 	}
-	if kind == .Object {
-		if !emit_levels_check(e, lo) {
-			e.hi = lo
-			e.no_memory = true
-			e.stopped = true
-			return .Stop
+	when .Levels in C {
+		if kind == .Object {
+			if !emit_levels_check(e, lo) {
+				e.hi = lo
+				e.no_memory = true
+				e.stopped = true
+				return .Stop
+			}
+			e.open_depth += 1
 		}
-		e.open_depth += 1
 	}
 	when .Rooms in C {
 		if kind != .End && role <= .Key && uintptr(e.regs.a) == e.rooms {
@@ -340,8 +342,10 @@ emit_close :: proc(
 			return act
 		}
 	}
-	if e.mute == 0 {
-		e.open_depth -= 1
+	when .Levels in C {
+		if e.mute == 0 {
+			e.open_depth -= 1
+		}
 	}
 	return give(e, on, .End, .Value, lo, 0, 0, open_tag)
 }

@@ -88,7 +88,7 @@ Writing :: struct {
 	attr_buf:   [dynamic]u8,
 	width:      int,
 	fill:       u64,
-	html, escape_attrs, is_doc, wrote, pretty, ascii, line_end, glued, foot_line, tail_elem: bool,
+	html, has_lead_misc, has_foot_misc, has_inline_comment, has_doctype, escape_attrs, is_doc, wrote, pretty, ascii, line_end, glued, foot_line, tail_elem: bool,
 	start_ns:   Namespace,
 	allocator:  runtime.Allocator,
 }
@@ -98,22 +98,23 @@ write_out :: proc(out: ^ops_write.Out, doc: ^tape.Document, spec: u8, opts: Writ
 	if e := write_check(spec, opts); e != nil { return {}, e }
 	if int(opts.node) >= len(doc.nodes) || doc.nodes[opts.node].role != .Value { return {}, tape.Bad_Option{"node"} }
 	if doc.nodes[opts.node].kind != .Object { return {}, Refused{opts.node, .No_Spelling} }
-	compact_opts := opts
-	compact_opts.indent, compact_opts.tab = 0, false
-	pretty := !ops_write.compact(opts)
 
-	if !pretty && out.sink.procedure == nil {
-		dropped, err := serialize_into(out, doc, compact_opts, allocator)
-		if err != nil { return {}, err }
-		if rerr := read_back(out.buf[:out.cursor], doc, opts.node, compact_opts, allocator); rerr != nil { return {}, rerr }
-		return dropped, nil
+	buf_out: ops_write.Out
+	dst := out
+	if out.sink.procedure != nil {
+		if e := ops_write.out_start(&buf_out, allocator, {}, ops_write.size_hint(doc, opts)); e != nil { return {}, e }
+		dst = &buf_out
 	}
+	defer if out.sink.procedure != nil { ops_write.out_drop(&buf_out) }
 
-	first_bytes, ferr := write_unverified(doc, compact_opts, allocator)
-	if ferr != nil { return {}, ferr }
-	defer delete(first_bytes, allocator)
-	if rerr := read_back(first_bytes, doc, opts.node, compact_opts, allocator); rerr != nil { return {}, rerr }
-	return serialize_into(out, doc, opts, allocator)
+	dropped, err := serialize_into(dst, doc, opts, allocator)
+	if err != nil { return {}, err }
+	if rerr := read_back(dst.buf[:dst.cursor], doc, opts.node, opts, allocator); rerr != nil { return {}, rerr }
+	if out.sink.procedure != nil {
+		ops_write.put(out, buf_out.buf[:buf_out.cursor])
+		return dropped, out.err
+	}
+	return dropped, nil
 }
 
 @(private)
@@ -124,7 +125,7 @@ write_check :: proc "contextless" (spec: u8, opts: Write_Options) -> Write_Error
 @(private)
 write_unverified :: proc(doc: ^tape.Document, opts: Write_Options, allocator: runtime.Allocator, escape_attrs := false, start_ns := Namespace.Html) -> (text: []u8, err: Write_Error) {
 	out: ops_write.Out
-	if e := ops_write.out_start(&out, allocator, {}, len(doc.src) + ops_write.ROOM_MAX); e != nil { return nil, e }
+	if e := ops_write.out_start(&out, allocator, {}, ops_write.size_hint(doc, opts)); e != nil { return nil, e }
 	_, err = serialize_into(&out, doc, opts, allocator, escape_attrs, start_ns)
 	if err != nil { ops_write.out_drop(&out); return nil, err }
 	return ops_write.out_finish(&out)
@@ -142,7 +143,12 @@ serialize_into :: proc(out: ^ops_write.Out, doc: ^tape.Document, opts: Write_Opt
 		stack = &inline_stack[0], stack_held = OPEN_INLINE,
 		width = 1 if opts.tab else int(opts.indent),
 		fill = u64(0x0909090909090909) if opts.tab else u64(0x2020202020202020),
-		html = is_own, escape_attrs = escape_attrs, is_doc = is_document_root(doc, opts.node), pretty = !ops_write.compact(opts), ascii = opts.ascii, start_ns = start_ns, allocator = allocator,
+		html = is_own,
+		has_lead_misc = doc.present & {.Comment, .Instruction} != {},
+		has_foot_misc = doc.present & {.Comment_Foot, .Instruction_Foot} != {},
+		has_inline_comment = .Comment_Inline in doc.present,
+		has_doctype = .Doctype in doc.present,
+		escape_attrs = escape_attrs, is_doc = is_document_root(doc, opts.node), pretty = !ops_write.compact(opts), ascii = opts.ascii, start_ns = start_ns, allocator = allocator,
 	}
 	s.attr_buf.allocator = allocator
 	defer {
@@ -193,6 +199,13 @@ push_write_frame :: #force_inline proc(s: ^Writing, frame: Write_Frame) -> bool 
 	return true
 }
 
+@(private = "file", cold)
+drop_facts_mask :: #force_no_inline proc "contextless" (w: ^ops_write.Tree, facts: []tape.Fact, mask: tape.Facts) {
+	for &f in facts {
+		if f.kind in mask { w.dropped += {f.kind} }
+	}
+}
+
 @(private = "file")
 write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 	w, out, doc := s.w, s.out, s.doc
@@ -210,18 +223,26 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 			if top.root {
 				if s.line_end { ops_write.put_byte(out, '\n'); s.line_end = false }
 				s.glued = false
-				when FACTS { if len(step.facts) != 0 { _ = write_misc(s, step.facts, {.Comment_Inline, .Comment_Foot, .Instruction_Foot}, 0, false, false) } }
+				when FACTS {
+					if (s.has_foot_misc || s.has_inline_comment) && len(step.facts) != 0 {
+						_ = write_misc(s, step.facts, {.Comment_Inline, .Comment_Foot, .Instruction_Foot}, 0, false, false)
+					}
+				}
 				if top.name_owned { delete(top.name_str, s.allocator) }
 				continue
 			}
 			if top.array {
 				when FACTS {
-					if len(step.facts) != 0 {
-						p_frame := s.stack[s.stack_n - 1]
-						s.foot_line = !p_frame.pretty && !p_frame.keeps && !step.first && s.tail_elem
-						_ = write_misc(s, step.facts, {.Comment_Foot, .Instruction_Foot}, top.level + 1 if p_frame.closing else 0, p_frame.closing, s.foot_line)
-						s.foot_line = false
-						_ = write_misc(s, step.facts, {.Comment_Inline}, 0, false, false)
+					if (s.has_foot_misc || s.has_inline_comment) && len(step.facts) != 0 {
+						p_frame := &s.stack[s.stack_n - 1]
+						if s.has_foot_misc {
+							s.foot_line = !p_frame.pretty && !p_frame.keeps && !step.first && s.tail_elem
+							_ = write_misc(s, step.facts, {.Comment_Foot, .Instruction_Foot}, top.level + 1 if p_frame.closing else 0, p_frame.closing, s.foot_line)
+							s.foot_line = false
+						}
+						if s.has_inline_comment {
+							_ = write_misc(s, step.facts, {.Comment_Inline}, 0, false, false)
+						}
 					}
 				}
 				s.tail_elem = true
@@ -230,17 +251,19 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 			}
 			if !top.void {
 				glued := s.glued
-				s.foot_line = !top.pretty && !top.keeps && !step.first && s.tail_elem
+				if top.ending == .Chain { s.glued = false }
+				s.foot_line = !top.pretty && !top.keeps && !step.first && s.tail_elem && !glued
 				when FACTS {
-					if len(step.facts) != 0 {
-						_ = write_misc(s, step.facts, {.Comment_Foot, .Instruction_Foot}, top.level + 1 if top.closing else 0, top.closing, s.foot_line)
+					if s.has_foot_misc && len(step.facts) != 0 {
+						foot_pretty := top.closing && !glued
+						_ = write_misc(s, step.facts, {.Comment_Foot, .Instruction_Foot}, top.level + 1 if foot_pretty else 0, foot_pretty, s.foot_line)
 						s.foot_line = false
 					}
 				}
 				if top.closing && !glued { begin_line(s, top.level, top.pretty) }
-				ops_write.put(out, transmute([]u8)string("</")); ops_write.put(out, transmute([]u8)frame_name(top)); ops_write.put_byte(out, '>')
+				put_wrapped(out, "</", frame_name(top), ">")
 			}
-			when FACTS { if len(step.facts) != 0 { _ = write_misc(s, step.facts, {.Comment_Inline}, 0, false, false) } }
+			when FACTS { if s.has_inline_comment && len(step.facts) != 0 { _ = write_misc(s, step.facts, {.Comment_Inline}, 0, false, false) } }
 			s.foot_line, s.tail_elem = false, true
 			if top.name_owned { delete(top.name_str, s.allocator) }
 			continue
@@ -249,17 +272,16 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 		if s.stack_n == 0 {
 			when FACTS {
 				if len(step.facts) != 0 {
-					for f in step.facts { if f.kind == .Attribute { w.dropped += {.Attribute} } }
-					if write_misc(s, step.facts, {.Doctype, .Comment, .Instruction}, 0, s.pretty, false) && s.is_doc {
+					drop_facts_mask(w, step.facts, {.Attribute})
+					if (s.has_doctype || s.has_lead_misc) && write_misc(s, step.facts, {.Doctype, .Comment, .Instruction}, 0, s.pretty, false) && s.is_doc {
 						ops_write.put(out, transmute([]u8)string("\n\n")); s.wrote = false
 					}
 				}
 			}
-			_ = push_write_frame(s, Write_Frame{root = true, pretty = s.pretty, level = -1, ending = .Chain if s.pretty && s.is_doc else .None, in_foreign = s.start_ns != .Html, ns = s.start_ns})
+			_ = push_write_frame(s, Write_Frame{root = true, pretty = s.pretty, level = -1, ending = .Chain if s.is_doc else .None, in_foreign = s.start_ns != .Html, ns = s.start_ns})
 			continue
 		}
-		parent_fr := &s.stack[s.stack_n - 1]
-		parent := parent_fr^
+		parent := &s.stack[s.stack_n - 1]
 		is_cell := false
 		when TABLES { is_cell = step.cell }
 		name_node := parent.name if step.key == tape.NO_NODE && !is_cell else step.key
@@ -282,8 +304,10 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 			}
 			when FACTS {
 				if len(step.facts) != 0 {
-					for f in step.facts { if f.kind == .Attribute || f.kind == .Doctype { w.dropped += {f.kind} } }
-					_ = write_misc(s, step.facts, {.Comment, .Instruction}, parent.level + 1, parent.pretty && !parent.keeps, !step.first && !parent.text && !parent.keeps)
+					drop_facts_mask(w, step.facts, {.Attribute, .Doctype})
+					if s.has_lead_misc {
+						_ = write_misc(s, step.facts, {.Comment, .Instruction}, parent.level + 1, parent.pretty && !parent.keeps, !step.first && !parent.text && !parent.keeps)
+					}
 				}
 			}
 			if !push_write_frame(s, fr) {
@@ -292,13 +316,13 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 			continue
 		}
 
-		is_last := !parent.array && ops_write.tree_is_last(w, step)
+		is_last := parent.ending != .None && !parent.array && ops_write.tree_is_last(w, step)
 		name_raw: string
 		ok: bool
 		if is_cell {
 			name_raw, ok = ops_write.text_of_token(w, w.cell)
 		} else if step.key == tape.NO_NODE && (parent.name_owned || parent.name_len > 0) {
-			name_raw, ok = frame_name(parent_fr), true
+			name_raw, ok = frame_name(parent), true
 		} else {
 			name_raw, ok = ops_write.text_of(w, name_node)
 		}
@@ -308,24 +332,28 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 			if step.kind == .Open { fail_node(w, step.node); return }
 			text, tok := ops_write.scalar_text(w, step.node, &buf)
 			if !tok { fail_node(w, step.node); return }
-			when FACTS { for f in step.facts { w.dropped += {f.kind} } }
-			if parent.ending == .Text && is_last { text = apply_end_text(s, text) }
-			if !parent.in_foreign && parent.raw { ops_write.put(out, transmute([]u8)text) } else if !put_escaped(out, text, false, s.ascii) { fail_node(w, step.node); return }
+			when FACTS { if len(step.facts) != 0 { drop_facts_mask(w, step.facts, ~tape.Facts{}) } }
+			if parent.ending == .Text && is_last {
+				if s.pretty { text = apply_end_text(s, text) } else { s.glued = true }
+			}
+			if !parent.in_foreign && parent.raw { ops_write.put(out, transmute([]u8)text) } else if !put_escaped_text(out, text, s.ascii) { fail_node(w, step.node); return }
 			s.wrote, s.tail_elem = true, false
 			continue
 		}
 
-		name: string
+		name := name_raw
 		open_name: string
 		name_owned := false
-		if len(name_raw) <= len(name_scratch) {
-			copy(name_scratch[:len(name_raw)], name_raw)
-			name = string(name_scratch[:len(name_raw)])
-		} else {
-			aerr: runtime.Allocator_Error
-			open_name, aerr = strings.clone(name_raw, s.allocator)
-			if aerr != nil { w.err = aerr; return }
-			name, name_owned = open_name, true
+		if intrinsics.expect(ops_write.in_scratch(w, name_raw), false) {
+			if len(name_raw) <= len(name_scratch) {
+				copy(name_scratch[:len(name_raw)], name_raw)
+				name = string(name_scratch[:len(name_raw)])
+			} else {
+				aerr: runtime.Allocator_Error
+				open_name, aerr = strings.clone(name_raw, s.allocator)
+				if aerr != nil { w.err = aerr; return }
+				name, name_owned = open_name, true
+			}
 		}
 
 		ns := elem_ns(parent.ns, name)
@@ -339,24 +367,32 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 			if !s.html && .Namespace in doc.present {
 				want := tape.KNOWN_NAMESPACES[tape.Known_Namespace(ns)]
 				if got, p := tape.namespace(doc, step.node); p == .Found && got != want { w.dropped += {.Namespace} }
-				for f in step.facts { if f.kind == .Namespace && f.spelling != u16(ns) { w.dropped += {.Namespace} } }
+				for &f in step.facts { if f.kind == .Namespace && f.spelling != u16(ns) { w.dropped += {.Namespace} } }
 			}
-			if len(step.facts) != 0 {
-				for f in step.facts { if f.kind == .Doctype { w.dropped += {.Doctype} } }
-				_ = write_misc(s, step.facts, {.Comment, .Instruction}, level, parent.pretty && !parent.keeps, !step.first && !parent.text && !parent.keeps)
+			if (s.has_lead_misc || (!s.html && s.has_doctype)) && len(step.facts) != 0 {
+				if !s.html && s.has_doctype { drop_facts_mask(w, step.facts, {.Doctype}) }
+				if s.has_lead_misc {
+					_ = write_misc(s, step.facts, {.Comment, .Instruction}, level, parent.pretty && !parent.keeps, !step.first && !parent.text && !parent.keeps)
+				}
 			}
 		}
 
 		begin_line(s, level, parent.pretty && !parent.keeps)
-		ops_write.put_byte(out, '<'); ops_write.put(out, transmute([]u8)name)
 		when FACTS {
-			if len(step.facts) != 0 && !put_attributes(s, step.facts, elem_foreign) {
-				if name_owned { delete(open_name, s.allocator) }
-				fail_node(w, step.node)
-				return
+			if len(step.facts) != 0 {
+				put_wrapped(out, "<", name, "")
+				if !put_attributes(s, step.facts, elem_foreign) {
+					if name_owned { delete(open_name, s.allocator) }
+					fail_node(w, step.node)
+					return
+				}
+				ops_write.put_byte(out, '>')
+			} else {
+				put_wrapped(out, "<", name, ">")
 			}
+		} else {
+			put_wrapped(out, "<", name, ">")
 		}
-		ops_write.put_byte(out, '>')
 		s.wrote, s.tail_elem = true, false
 
 		void := !parent.in_foreign && is_void_name(name)
@@ -367,7 +403,7 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 				return
 			}
 			has_txt := false
-			if parent.pretty || FACTS {
+			if parent.pretty || (FACTS && (s.has_lead_misc || s.has_foot_misc)) {
 				has_txt = ops_write.holds_text(w, step.node, s.html)
 				if w.err != nil {
 					if name_owned { delete(open_name, s.allocator) }
@@ -418,34 +454,88 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 				fail_node(w, step.node)
 				return
 			}
-			if parent.ending == .Chain && is_last && name == "body" { text = apply_end_text(s, text) }
+			if parent.ending == .Chain && is_last && name == "body" {
+				if s.pretty { text = apply_end_text(s, text) } else { s.glued = true }
+			}
 			if keeps_space_name(name) && strings.has_prefix(text, "\n") { ops_write.put_byte(out, '\n') }
 			if !parent.in_foreign && is_raw_name(name) {
 				ops_write.put(out, transmute([]u8)text)
-			} else if !put_escaped(out, text, false, s.ascii) {
+			} else if !put_escaped_text(out, text, s.ascii) {
 				if name_owned { delete(open_name, s.allocator) }
 				fail_node(w, step.node)
 				return
 			}
+		} else if parent.ending == .Chain && is_last && name == "body" {
+			s.glued = true
 		}
 		if !void {
-			when FACTS { if len(step.facts) != 0 { _ = write_misc(s, step.facts, {.Comment_Foot, .Instruction_Foot}, 0, false, false) } }
-			ops_write.put(out, transmute([]u8)string("</")); ops_write.put(out, transmute([]u8)name); ops_write.put_byte(out, '>')
+			when FACTS { if s.has_foot_misc && len(step.facts) != 0 { _ = write_misc(s, step.facts, {.Comment_Foot, .Instruction_Foot}, 0, false, false) } }
+			put_wrapped(out, "</", name, ">")
 		} else {
-			when FACTS { for f in step.facts { if f.kind == .Comment_Foot || f.kind == .Instruction_Foot { w.dropped += {f.kind} } } }
+			when FACTS { if s.has_foot_misc && len(step.facts) != 0 { drop_facts_mask(w, step.facts, {.Comment_Foot, .Instruction_Foot}) } }
 		}
-		when FACTS { if len(step.facts) != 0 { _ = write_misc(s, step.facts, {.Comment_Inline}, 0, false, false) } }
+		when FACTS { if s.has_inline_comment && len(step.facts) != 0 { _ = write_misc(s, step.facts, {.Comment_Inline}, 0, false, false) } }
 		s.tail_elem = true
 		if name_owned { delete(open_name, s.allocator) }
 	}
 }
 
 @(private = "file")
-put_attributes :: proc(s: ^Writing, facts: []tape.Fact, is_foreign: bool) -> bool {
+put_wrapped :: #force_inline proc(out: ^ops_write.Out, $pre: string, body: string, $suf: string) #no_bounds_check {
+	n := len(body)
+	total := len(pre) + n + len(suf)
+	if intrinsics.expect(total <= ops_write.ROOM_MAX && out.size - out.cursor >= total, true) {
+		p := out.buf[out.cursor:]
+		when len(pre) == 1 {
+			p[0] = pre[0]
+		} else when len(pre) == 2 {
+			p[0], p[1] = pre[0], pre[1]
+		}
+		intrinsics.mem_copy_non_overlapping(p[len(pre):], raw_data(body), n)
+		when len(suf) == 1 {
+			p[len(pre) + n] = suf[0]
+		}
+		out.cursor += total
+		return
+	}
+	put_wrapped_slow(out, pre, body, suf)
+}
+
+@(private = "file", cold)
+put_wrapped_slow :: #force_no_inline proc(out: ^ops_write.Out, pre, body, suf: string) {
+	if len(pre) > 0 { ops_write.put(out, transmute([]u8)pre) }
+	ops_write.put(out, transmute([]u8)body)
+	if len(suf) > 0 { ops_write.put(out, transmute([]u8)suf) }
+}
+
+@(private = "file")
+put_attributes :: #force_inline proc(s: ^Writing, facts: []tape.Fact, is_foreign: bool) -> bool #no_bounds_check {
+	if intrinsics.expect(s.html && !s.escape_attrs && !s.ascii, true) {
+		out, doc := s.out, s.doc
+		no_held := .Held not_in doc.flags
+		src := raw_data(doc.src)
+		for &f in facts {
+			if f.kind != .Attribute { continue }
+			n := int(f.n)
+			if intrinsics.expect(no_held && n + 1 <= ops_write.ROOM_MAX && out.size - out.cursor >= n + 1, true) {
+				p := out.buf[out.cursor:]
+				p[0] = ' '
+				intrinsics.mem_copy_non_overlapping(p[1:], src[f.lo:], n)
+				out.cursor += n + 1
+			} else {
+				put_wrapped_slow(out, " ", string(tape.span_bytes(doc, f.lo, f.n)), "")
+			}
+		}
+		return true
+	}
+	return put_attributes_slow(s, facts, is_foreign)
+}
+
+@(private = "file", cold)
+put_attributes_slow :: #force_no_inline proc(s: ^Writing, facts: []tape.Fact, is_foreign: bool) -> bool {
 	out, doc := s.out, s.doc
-	for f in facts {
+	for &f in facts {
 		if f.kind != .Attribute { continue }
-		if s.html && !s.escape_attrs && !s.ascii { ops_write.put_byte(out, ' '); ops_write.put(out, tape.span_bytes(doc, f.lo, f.n)); continue }
 		kt, vt := tape.attribute(doc, f)
 		name_buf: [64]u8 = ---
 		aname, aname_own, nst := tape.decode_text(doc, kt, name_buf[:], s.w.allocator)
@@ -456,21 +546,54 @@ put_attributes :: proc(s: ^Writing, facts: []tape.Fact, is_foreign: bool) -> boo
 		if !valid_name { delete(aname_own, s.w.allocator); return false }
 		ops_write.put_byte(out, ' '); ops_write.put(out, transmute([]u8)aname); ops_write.put(out, transmute([]u8)string(`="`))
 		delete(aname_own, s.w.allocator)
-		if !put_escaped(out, aval, true, s.ascii) { return false }
+		if !put_escaped_slow(out, aval, 0, true, s.ascii) { return false }
 		ops_write.put_byte(out, '"')
 	}
 	return true
 }
 
 @(private = "file")
-put_escaped :: proc(out: ^ops_write.Out, s: string, attr, ascii: bool) -> bool {
+put_escaped_text :: #force_inline proc(out: ^ops_write.Out, s: string, ascii: bool) -> bool #no_bounds_check {
+	b := transmute([]u8)s
+	i := 0
+	for i + 8 <= len(b) {
+		if intrinsics.expect(has_html_special(intrinsics.unaligned_load((^u64)(&b[i])), false), false) {
+			return put_escaped_slow(out, s, i, false, ascii)
+		}
+		i += 8
+	}
+	for i < len(b) {
+		c := b[i]
+		if intrinsics.expect(c >= 0x80 || c == '&' || c == '<' || c == '>', false) {
+			return put_escaped_slow(out, s, i, false, ascii)
+		}
+		i += 1
+	}
+	n := len(b)
+	if n > 0 {
+		if intrinsics.expect(n <= ops_write.ROOM_MAX && out.size - out.cursor >= n, true) {
+			intrinsics.mem_copy_non_overlapping(out.buf[out.cursor:], raw_data(b), n)
+			out.cursor += n
+		} else {
+			put_wrapped_slow(out, "", s, "")
+		}
+	}
+	return true
+}
+
+@(private = "file", cold)
+put_escaped_slow :: #force_no_inline proc(out: ^ops_write.Out, s: string, start: int, attr, ascii: bool) -> bool #no_bounds_check {
 	b := transmute([]u8)s
 	run := 0
-	for i := 0; i < len(b); {
-		for i + 8 <= len(b) && !has_html_special(intrinsics.unaligned_load((^u64)(&b[i]))) { i += 8 }
+	for i := start; i < len(b); {
+		if attr {
+			for i + 8 <= len(b) && !has_html_special(intrinsics.unaligned_load((^u64)(&b[i])), true) { i += 8 }
+		} else {
+			for i + 8 <= len(b) && !has_html_special(intrinsics.unaligned_load((^u64)(&b[i])), false) { i += 8 }
+		}
 		if i == len(b) { break }
 		c := b[i]
-		if c < 0x80 && c != '&' && c != '<' && c != '>' && c != '"' { i += 1; continue }
+		if c < 0x80 && c != '&' && (attr ? c != '"' : (c != '<' && c != '>')) { i += 1; continue }
 		if i > run { ops_write.put(out, b[run:i]) }
 		r, size := rune(c), 1
 		if c >= 0x80 {
@@ -496,8 +619,12 @@ put_escaped :: proc(out: ^ops_write.Out, s: string, attr, ascii: bool) -> bool {
 }
 
 @(private = "file")
-has_html_special :: #force_inline proc "contextless" (x: u64) -> bool {
+has_html_special :: #force_inline proc "contextless" (x: u64, $ATTR: bool) -> bool {
 	ONES, HIGH :: u64(0x0101010101010101), u64(0x8080808080808080)
 	zero :: #force_inline proc "contextless" (v: u64) -> u64 { return (v - ONES) & ~v & HIGH }
-	return (zero(x ~ (ONES * '&')) | zero(x ~ (ONES * '<')) | zero(x ~ (ONES * '>')) | zero(x ~ (ONES * '"')) | (x & HIGH)) != 0
+	when ATTR {
+		return (zero(x ~ (ONES * '&')) | zero(x ~ (ONES * '"')) | (x & HIGH)) != 0
+	} else {
+		return (zero(x ~ (ONES * '&')) | zero(x ~ (ONES * '<')) | zero(x ~ (ONES * '>')) | (x & HIGH)) != 0
+	}
 }

@@ -2,6 +2,7 @@ package html_probe
 
 import "base:runtime"
 import "core:fmt"
+import "core:io"
 import "core:mem"
 import "core:strings"
 import "core:time"
@@ -543,9 +544,44 @@ run_query_css_group :: proc() {
 Write_Case :: struct {
 	doc:  tape.Document,
 	opts: html.Write_Options,
+	sink: bool,
+}
+
+Count_Sink :: struct {
+	bytes: u64,
+	first: u8,
+	last:  u8,
+	seen:  bool,
+}
+
+count_sink_proc :: proc(stream_data: rawptr, mode: io.Stream_Mode, p: []byte, offset: i64, whence: io.Seek_From) -> (n: i64, err: io.Error) {
+	_ = offset
+	_ = whence
+	if mode == .Write {
+		cs := (^Count_Sink)(stream_data)
+		if len(p) > 0 {
+			if !cs.seen {
+				cs.first = p[0]
+				cs.seen = true
+			}
+			cs.last = p[len(p) - 1]
+			cs.bytes += u64(len(p))
+		}
+		return i64(len(p)), nil
+	}
+	return 0, .Empty
 }
 
 bench_write :: proc(c: ^Write_Case) -> u64 {
+	if c.sink {
+		cs: Count_Sink
+		w := io.Writer{procedure = count_sink_proc, data = &cs}
+		_, err := html.write_to(w, &c.doc, .Html, c.opts, context.allocator)
+		if err != nil {
+			probe_fail("html probe: write_to failed: %v", err)
+		}
+		return cs.bytes * 31 + u64(cs.first) * 17 + u64(cs.last) + 1
+	}
 	out, _, err := html.write(&c.doc, .Html, c.opts, context.allocator)
 	if err != nil {
 		probe_fail("html probe: write failed: %v", err)
@@ -555,6 +591,15 @@ bench_write :: proc(c: ^Write_Case) -> u64 {
 }
 
 parity_write :: proc(c: ^Write_Case) -> string {
+	if c.sink {
+		cs: Count_Sink
+		w := io.Writer{procedure = count_sink_proc, data = &cs}
+		dropped, err := html.write_to(w, &c.doc, .Html, c.opts, context.allocator)
+		if err != nil {
+			return fmt.tprintf("err=%v", err)
+		}
+		return fmt.tprintf("bytes=%d dropped=%v first=%d last=%d", cs.bytes, dropped, cs.first, cs.last)
+	}
 	out, dropped, err := html.write(&c.doc, .Html, c.opts, context.allocator)
 	if err != nil {
 		return fmt.tprintf("err=%v", err)
@@ -564,28 +609,48 @@ parity_write :: proc(c: ^Write_Case) -> string {
 }
 
 run_write_group :: proc() {
-	if !bench.selected("write_wiki", "write_table", "write_foreign") {
+	if !bench.selected("write_wiki", "write_wiki_pretty", "write_wiki_sink", "write_table", "write_table_pretty", "write_table_pretty_sink", "write_foreign") {
 		return
 	}
-	if bench.selected("write_wiki") {
+	if bench.selected("write_wiki", "write_wiki_pretty", "write_wiki_sink") {
 		src := make_wiki_page(); defer delete(src)
 		doc, err := html.build(src, .Html, {}, context.allocator)
 		if err != nil {
 			probe_fail("html probe: build wiki for write failed: %v", err)
 		}
 		defer html.destroy(&doc)
-		c := Write_Case{doc = doc}
-		bench.run_with("write_wiki", len(src), &c, bench_write, parity_write)
+		if bench.selected("write_wiki") {
+			c := Write_Case{doc = doc}
+			bench.run_with("write_wiki", len(src), &c, bench_write, parity_write)
+		}
+		if bench.selected("write_wiki_pretty") {
+			c := Write_Case{doc = doc, opts = {indent = 2}}
+			bench.run_with("write_wiki_pretty", len(src), &c, bench_write, parity_write)
+		}
+		if bench.selected("write_wiki_sink") {
+			c := Write_Case{doc = doc, sink = true}
+			bench.run_with("write_wiki_sink", len(src), &c, bench_write, parity_write)
+		}
 	}
-	if bench.selected("write_table") {
+	if bench.selected("write_table", "write_table_pretty", "write_table_pretty_sink") {
 		src := make_table_page(); defer delete(src)
 		doc, err := html.build(src, .Html, {}, context.allocator)
 		if err != nil {
 			probe_fail("html probe: build table for write failed: %v", err)
 		}
 		defer html.destroy(&doc)
-		c := Write_Case{doc = doc}
-		bench.run_with("write_table", len(src), &c, bench_write, parity_write)
+		if bench.selected("write_table") {
+			c := Write_Case{doc = doc}
+			bench.run_with("write_table", len(src), &c, bench_write, parity_write)
+		}
+		if bench.selected("write_table_pretty") {
+			c := Write_Case{doc = doc, opts = {indent = 2}}
+			bench.run_with("write_table_pretty", len(src), &c, bench_write, parity_write)
+		}
+		if bench.selected("write_table_pretty_sink") {
+			c := Write_Case{doc = doc, opts = {indent = 2}, sink = true}
+			bench.run_with("write_table_pretty_sink", len(src), &c, bench_write, parity_write)
+		}
 	}
 	if bench.selected("write_foreign") {
 		src := make_foreign_page(); defer delete(src)

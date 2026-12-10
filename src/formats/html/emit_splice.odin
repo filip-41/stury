@@ -246,15 +246,14 @@ splice_late_facts :: proc(doc: ^tape.Document, l: ^Late_Attrs, allocator: runtim
 
 @(private)
 foster_hold_begin :: proc(
-	d: ^Stream_Driver(ops_build.Builder, $LAX),
-	$on: proc "contextless" (h: ^ops_build.Builder, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
+	d: ^Stream_Driver($H, $LAX),
+	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
 	f: ^Stream_Frame,
 	tbl: u32,
 	tbl_node: ^Tree_Node,
 ) -> bool {
 	t := d.t
 	e := &d.e
-	h := e.h
 	parent := f.parent
 	if f.opening {
 		if !stream_give_open(d, on, parent, tbl) {
@@ -262,13 +261,20 @@ foster_hold_begin :: proc(
 		}
 		f.opening = false
 	}
-	d.hold = Foster_Hold {
-		cp          = ops_build.builder_checkpoint(h, e.regs),
-		steps_at    = e.steps,
-		ends_at     = len(e.keep_state.ends) if e.keep_state != nil else 0,
-		table_node  = tbl,
-		parent_node = parent,
-		prev        = f.prev,
+	when H == Build_Hook {
+		d.hold = Foster_Hold {
+			cp          = ops_build.builder_checkpoint(e.h, e.regs),
+			steps_at    = e.steps,
+			ends_at     = len(e.keep_state.ends) if e.keep_state != nil else 0,
+			table_node  = tbl,
+			parent_node = parent,
+			prev        = f.prev,
+		}
+	} else {
+		d.hold = Foster_Hold {
+			table_node  = tbl,
+			parent_node = parent,
+		}
 	}
 	d.has_hold = true
 	if !stream_emit_element_head(d, on, tbl, tbl_node, parent == d.top, tree_node(t, parent).ns, false) {

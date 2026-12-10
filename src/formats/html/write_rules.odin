@@ -12,22 +12,29 @@ import ops_write "stury:lib/ops/write"
 // and HTML5 element/attribute/comment/doctype validation predicates.
 
 @(private)
-read_back :: proc(text: []u8, orig_doc: ^tape.Document, orig_root: tape.Node_Index, compact: Write_Options, allocator: runtime.Allocator) -> Write_Error {
+read_back :: proc(text: []u8, orig_doc: ^tape.Document, orig_root: tape.Node_Index, opts: Write_Options, allocator: runtime.Allocator) -> Write_Error {
 	spec := Spec.Html if is_document_root(orig_doc, orig_root) else .Fragment
 	depth_need := u32(min(u64(len(orig_doc.nodes)) + 16, u64(max(u32))))
-	rebuilt, err := build(text, spec, {budget = {depth = max(u32(tape.DEFAULT_DEPTH), depth_need)}}, allocator)
+	build_opts := Options{budget = {depth = max(u32(tape.DEFAULT_DEPTH), depth_need)}}
+
+	if orig_doc.format == &FORMATS[.Html] || orig_doc.format == &FORMATS[.Fragment] {
+		if fast_verify_html_tree(text, orig_doc, orig_root, spec) { return nil }
+		same, verr := stream_verify_html_tree(text, orig_doc, orig_root, spec, build_opts, allocator)
+		if verr != nil {
+			if _, is_alloc := verr.(runtime.Allocator_Error); is_alloc { return runtime.Allocator_Error.Out_Of_Memory }
+			return Refused{orig_root, .No_Spelling}
+		}
+		if same { return nil }
+	}
+
+	rebuilt, err := build(text, spec, build_opts, allocator)
 	if err != nil {
 		if _, is_alloc := err.(runtime.Allocator_Error); is_alloc { return runtime.Allocator_Error.Out_Of_Memory }
 		return Refused{orig_root, .No_Spelling}
 	}
 	defer tape.destroy(&rebuilt)
 
-	if orig_doc.format == &FORMATS[.Html] || orig_doc.format == &FORMATS[.Fragment] {
-		same, oom := same_html_tree(orig_doc, orig_root, &rebuilt, tape.ROOT, .All_Facts, true, false, allocator)
-		if oom { return runtime.Allocator_Error.Out_Of_Memory }
-		if same { return nil }
-	}
-	rb_opts := compact
+	rb_opts := opts
 	rb_opts.node = tape.ROOT
 	again, aerr := write_unverified(&rebuilt, rb_opts, allocator)
 	if aerr != nil { return aerr }
@@ -82,7 +89,7 @@ same_facts_range :: proc "contextless" (x: ^tape.Document, a: tape.Node_Index, y
 	}
 }
 
-// Unified zero-recursion, flat-tape HTML subtree comparator shared by `write.read_back` and `edit_verify`.
+// Unified zero-recursion, flat-tape HTML subtree comparator used by `edit_verify` (and differential checks).
 @(private)
 same_html_tree :: proc(
 	x: ^tape.Document,
@@ -376,18 +383,28 @@ child_ns :: #force_inline proc "contextless" (ns: Namespace, name: string) -> Na
 }
 
 @(private)
-is_void_name :: proc "contextless" (name: string) -> bool {
-	switch name {
-	case "area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "img", "input", "keygen", "link", "meta", "param", "source", "track", "wbr":
-		return true
+is_void_name :: #force_inline proc "contextless" (name: string) -> bool {
+	switch len(name) {
+	case 2: return name == "br" || name == "hr"
+	case 3: return name == "col" || name == "img" || name == "wbr"
+	case 4: return name == "area" || name == "base" || name == "link" || name == "meta"
+	case 5: return name == "embed" || name == "frame" || name == "input" || name == "param" || name == "track"
+	case 6: return name == "keygen" || name == "source"
+	case 7: return name == "bgsound"
+	case 8: return name == "basefont"
 	}
 	return false
 }
 
 @(private)
-is_raw_name :: proc "contextless" (name: string) -> bool {
-	switch name {
-	case "style", "script", "xmp", "iframe", "noembed", "noframes", "plaintext": return true
+is_raw_name :: #force_inline proc "contextless" (name: string) -> bool {
+	switch len(name) {
+	case 3: return name == "xmp"
+	case 5: return name == "style"
+	case 6: return name == "script" || name == "iframe"
+	case 7: return name == "noembed"
+	case 8: return name == "noframes"
+	case 9: return name == "plaintext"
 	}
 	return false
 }

@@ -2,6 +2,8 @@
 package html_tests
 
 import "base:runtime"
+import "core:io"
+import "core:math/rand"
 import "core:mem"
 import "core:strings"
 import "core:testing"
@@ -1156,4 +1158,508 @@ unmarshal_time_and_required_tags :: proc(t: ^testing.T) {
 	berr := html.unmarshal(bad_time, &d4, .Fragment, {}, {}, context.temp_allocator)
 	bf, is_bf := berr.(tape.Fault)
 	testing.expectf(t, is_bf && bf.kind == .Refused && typed.Typed_Refusal(bf.detail) == .Bad_Date_Time, "got %v", berr)
+}
+
+@(test)
+stream_verify_pretty_sink_edges_and_refusals :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// 1. Round-trip every HTML fact/layout edge under compact, indent=2, tab=true, ascii=true, buffer AND sink.
+	docs := [?]struct {
+		src:  string,
+		spec: html.Spec,
+	} {
+		// Empty and whitespace-only body (must not get newline injected between </body> and </html>).
+		{`<!DOCTYPE html><html><head></head><body></body></html>`, .Html},
+		{`<html><head><title>T</title></head><body><!-- foot --></body></html>`, .Html},
+		{`<html><head></head><body></body><!-- a` + "\n" + `--><!-- b --></html>`, .Html},
+		{`<html><head></head><body>hi</body><!-- a` + "\n" + `--><!-- b --></html>`, .Html},
+		{`<html><head></head><body>` + "\n" + `</body></html>`, .Html},
+		{`<html><head></head><body>   </body></html>`, .Html},
+		// All comment, PI, and doctype positions.
+		{`<!DOCTYPE html><!-- doc-head -->` + "\n\n" + `<!-- html-pre --><html lang="en"><head><title>T</title></head><body><!-- p-pre --><p id="1">hi<!-- lf --></p><!-- inl --><div><b class="x">y</b>` + "\n" + `<!-- df --></div><!-- di -->` + "\n" + `<!-- bf --></body></html><!-- ri -->`, .Html},
+		{`<!DOCTYPE html><?pi head?>` + "\n\n" + `<html><head></head><body><?pi inner?><p>a<!-- c1 -->b&amp;d</p><p>x<!-- c2 -->&lt;y&gt;<!-- c3 -->z</p><?pi foot?></body></html>`, .Html},
+		// Empty fragments & comment-only / PI-only fragments.
+		{``, .Fragment},
+		{`<!-- only -->`, .Fragment},
+		{`<?pi only?>`, .Fragment},
+		// Entities whose emitted spelling differs from source (&apos;, numeric refs, \r\n, \u00A0).
+		{`<html><head></head><body><p title="a&apos;b">x&apos;y &#38; &#65; ` + "\u00A0" + `</p><pre>a` + "\r\n" + `b</pre></body></html>`, .Html},
+		// Tables: pretty whitespace, empty whitespace-only row, NUL in table text, entity space, implied tbody.
+		{`<!DOCTYPE html><html><head></head><body><table><tbody><tr>   </tr><tr><td>1</td><td>2</td></tr></tbody></table></body></html>`, .Html},
+		{`<!DOCTYPE html><html><head></head><body><table><tbody><tr>` + "\x00" + `<td>1</td></tr><tr>&#32;<td>2</td></tr></tbody></table></body></html>`, .Html},
+		{`<table><td>1<td>2</table>`, .Html},
+		// Foreign SVG + MathML with mixed case and HTML integration points.
+		{`<!DOCTYPE html><html><head></head><body><svg viewBox="0 0 10 10"><g><circle r="1"></circle><foreignObject><div><p>hi &amp; bye</p></div></foreignObject></g></svg><math><mrow><mi>x</mi><mo>+</mo><mn>1</mn></mrow></math></body></html>`, .Html},
+		// Non-ASCII attribute and text under ascii=true and ascii=false.
+		{`<!DOCTYPE html><html><head></head><body><p title="café">xé</p></body></html>`, .Html},
+	}
+
+	opt_sets := [?]html.Write_Options {
+		{},
+		{indent = 2},
+		{tab = true},
+		{indent = 2, ascii = true},
+	}
+
+	for c in docs {
+		doc, berr := html.build(transmute([]u8)c.src, c.spec, {}, context.temp_allocator)
+		testing.expectf(t, berr == nil, "build %q: %v", c.src, berr)
+		if berr != nil { continue }
+		want_shape := markup_shape(&doc)
+		for opts in opt_sets {
+			buf_out, buf_drop, werr := html.write(&doc, c.spec, opts, context.temp_allocator)
+			testing.expectf(t, werr == nil, "write %q opts=%v: %v", c.src, opts, werr)
+			if werr != nil { continue }
+
+			sink: strings.Builder
+			strings.builder_init(&sink, context.temp_allocator)
+			sink_drop, serr := html.write_to(strings.to_writer(&sink), &doc, c.spec, opts, context.temp_allocator)
+			testing.expectf(t, serr == nil, "write_to %q opts=%v: %v", c.src, opts, serr)
+			testing.expectf(t, strings.to_string(sink) == string(buf_out), "write vs write_to %q opts=%v", c.src, opts)
+			testing.expect_value(t, sink_drop, buf_drop)
+
+			rebuilt, rerr := html.build(buf_out, c.spec, {}, context.temp_allocator)
+			testing.expectf(t, rerr == nil, "rebuild %q opts=%v: %v", c.src, opts, rerr)
+			if rerr == nil {
+				testing.expectf(t, markup_shape(&rebuilt) == want_shape, "shape mismatch %q opts=%v:\n  out=%q\n  got=%s\n want=%s", c.src, opts, string(buf_out), markup_shape(&rebuilt), want_shape)
+			}
+		}
+	}
+
+	// 2. Refusal on `write_to` must NOT emit a single byte to the sink (trust boundary preserved).
+	refused_cases := [?]struct {
+		src: string,
+		xml: bool,
+		at:  []string,
+	} {
+		{`<a href=1><table><a href=2>x</table>`, false, nil},
+		{`<plaintext>a</p>`, false, nil},
+		{`x<!--`, false, nil},
+		{`<r><p><div>x</div></p></r>`, true, {"r"}},
+	}
+	for rc in refused_cases {
+		doc: tape.Document
+		err: tape.Error
+		if rc.xml {
+			doc, err = xml.build(transmute([]u8)rc.src, .Xml, {}, context.temp_allocator)
+		} else {
+			doc, err = html.build(transmute([]u8)rc.src, .Html, {}, context.temp_allocator)
+		}
+		testing.expect_value(t, err, nil)
+		node := html.ROOT
+		if len(rc.at) > 0 {
+			ok: bool
+			node, ok = testkit.member_at(&doc, rc.at)
+			testing.expect(t, ok)
+		}
+		for pretty in ([2]bool{false, true}) {
+			sink: strings.Builder
+			strings.builder_init(&sink, context.temp_allocator)
+			opts := html.Write_Options{node = node, indent = 2 if pretty else 0}
+			_, werr := html.write_to(strings.to_writer(&sink), &doc, .Html, opts, context.temp_allocator)
+			ref, is_ref := werr.(html.Refused)
+			testing.expectf(t, is_ref && ref.why == .No_Spelling, "refuse %q pretty=%v: got %v", rc.src, pretty, werr)
+			testing.expectf(t, strings.builder_len(sink) == 0, "refused write_to leaked %d bytes to sink for %q pretty=%v", strings.builder_len(sink), rc.src, pretty)
+		}
+	}
+
+	// 3. `infer = true` HTML document, `.Held` (cloned) HTML document, and subtree with facts.
+	{
+		rich_src := transmute([]u8)string(`<!DOCTYPE html><html lang="en"><head><title>42</title></head><body><!-- pre --><div id="d" class="c"><p>true</p><p>3.14</p><!-- foot --></div><!-- inl --></body></html>`)
+		infer_opts := html.Options{format = html.Xml_Options{infer = true}}
+		raw_doc, rerr := html.build(rich_src, .Html, infer_opts, context.temp_allocator)
+		testing.expect_value(t, rerr, nil)
+		cloned, cerr := html.clone_document(&raw_doc, context.temp_allocator)
+		testing.expect_value(t, cerr, nil)
+
+		for opts in opt_sets {
+			for d in ([2]^tape.Document{&raw_doc, &cloned}) {
+				out, _, werr := html.write(d, .Html, opts, context.temp_allocator)
+				testing.expectf(t, werr == nil, "held/infer write opts=%v: %v", opts, werr)
+				if werr == nil {
+					back, berr := html.build(out, .Html, infer_opts, context.temp_allocator)
+					testing.expect_value(t, berr, nil)
+					if berr == nil {
+						testing.expectf(t, markup_shape(&back) == markup_shape(d), "held/infer shape opts=%v", opts)
+					}
+				}
+			}
+			// Subtree write (`opts.node != ROOT`) on `<div id="d" class="c">` drops root attributes cleanly.
+			div_n, div_ok := testkit.member_at(&raw_doc, {"html", "body", "div"})
+			testing.expect(t, div_ok)
+			sub_opts := opts
+			sub_opts.node = div_n
+			sub_out, sub_drop, sub_err := html.write(&raw_doc, .Fragment, sub_opts, context.temp_allocator)
+			testing.expectf(t, sub_err == nil, "subtree write opts=%v: %v", opts, sub_err)
+			testing.expect(t, .Attribute in sub_drop)
+			testing.expect(t, strings.contains(string(sub_out), "<p>true</p>"))
+		}
+	}
+
+	// 4. Large (>96-row) table with mid-stream foster parenting exercises `verify_table_hold_begin` + fallback.
+	{
+		tb := strings.builder_make(context.temp_allocator)
+		strings.write_string(&tb, `<!DOCTYPE html><html><head></head><body><table>`)
+		for i in 0 ..< 120 {
+			strings.write_string(&tb, `<tr><td>r`)
+			strings.write_int(&tb, i)
+			strings.write_string(&tb, `</td></tr>`)
+		}
+		strings.write_string(&tb, `<div id="f">fostered</div><tr><td>last</td></tr></table></body></html>`)
+		fdoc, ferr := html.build(transmute([]u8)strings.to_string(tb), .Html, {}, context.temp_allocator)
+		testing.expect_value(t, ferr, nil)
+		for opts in ([2]html.Write_Options{{}, {indent = 2}}) {
+			out, _, werr := html.write(&fdoc, .Html, opts, context.temp_allocator)
+			testing.expectf(t, werr == nil, "fostered table write opts=%v: %v", opts, werr)
+			if werr == nil {
+				back, berr := html.build(out, .Html, {}, context.temp_allocator)
+				testing.expect_value(t, berr, nil)
+				if berr == nil {
+					testing.expect_value(t, markup_shape(&back), markup_shape(&fdoc))
+				}
+			}
+		}
+	}
+
+	// 5. Failing `io.Writer` sink propagates `io.Error` cleanly and reports empty `dropped`.
+	{
+		fail_sink_proc :: proc(stream_data: rawptr, mode: io.Stream_Mode, p: []byte, offset: i64, whence: io.Seek_From) -> (n: i64, err: io.Error) {
+			_, _, _, _ = stream_data, p, offset, whence
+			if mode == .Write { return 0, .Short_Write }
+			return 0, .Empty
+		}
+		fdoc, ferr := html.build(transmute([]u8)string(`<!DOCTYPE html><html><head></head><body><p>hi</p></body></html>`), .Html, {}, context.temp_allocator)
+		testing.expect_value(t, ferr, nil)
+		bad_w := io.Writer{procedure = fail_sink_proc}
+		dropped, werr := html.write_to(bad_w, &fdoc, .Html, {indent = 2}, context.temp_allocator)
+		testing.expect_value(t, werr, html.Write_Error(io.Error.Short_Write))
+		testing.expect_value(t, dropped, tape.Facts{})
+	}
+
+	// 6. Verify `fast_verify_html_tree` hits (no fallback) on canonical HTML table, wiki, and foreign pages (compact & pretty).
+	when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
+		fast_cases := [?]string {
+			`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Table</title></head><body><main><h1>H</h1><table id="t" class="d"><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr class="r"><td>row-0</td><td>200</td></tr></tbody></table></main></body></html>`,
+			`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Wiki &amp; Co</title></head><body><div id="empty"></div><div id="c"><!-- infobox --><table><tbody><tr><th>K</th><td>V</td></tr></tbody></table><section id="s0"><h2><span>T &amp; D</span></h2><p>In <b>tape</b>&apos;s walk <i>fast</i>.</p><ul><li class="i">D <b>0</b>: <code>n</code> &amp; <a href="/w">l</a></li></ul><!-- end s0 --></section></div></body></html>`,
+			`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>SVG</title></head><body><main><figure><svg viewBox="0 0 200 100" width="200"><defs><linearGradient id="g0"><stop offset="0%"></stop></linearGradient></defs><g><rect x="2"></rect><foreignObject x="12"><div class="l"><p>Chart <b>0</b> &amp; legend</p></div></foreignObject></g></svg><math definitionURL="https://example.org"><mrow><mi>f</mi><mo>(</mo><mn>2</mn></mrow></math></figure></main></body></html>`,
+			// Long (>85 B) entity-containing text in leaf elements, mixed `#text` siblings, SVG `<text>`, and `<foreignObject>` must hit `fast_verify_html_tree`.
+			`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Long &amp; Entity Title Exceeding Eighty Five Bytes For Fast Verifier Raw Byte Equality Check</title></head><body><article><p>This is a long paragraph exceeding eighty-five bytes with &amp; and &lt;entities&gt; in a single leaf element so raw-byte fast verification must match without decoding.</p><p>Leading long mixed-content text run exceeding eighty-five bytes with &amp; and &lt;entities&gt; before <b>inline</b> and trailing long text exceeding eighty-five bytes with &amp; more &gt; entities.</p><svg viewBox="0 0 10 10"><text>Long SVG foreign text exceeding eighty-five bytes with &amp; and &lt;entities&gt; inside non-integration SVG element.</text><foreignObject><p>Long HTML text inside SVG foreignObject exceeding eighty-five bytes with &amp; and &lt;entities&gt; verifying Mode.Text.</p></foreignObject></svg></article></body></html>`,
+		}
+		for fc in fast_cases {
+			fdoc, ferr := html.build(transmute([]u8)fc, .Html, {}, context.temp_allocator)
+			testing.expect_value(t, ferr, nil)
+			for opts in ([2]html.Write_Options{{}, {indent = 2}}) {
+				out, _, werr := html.write(&fdoc, .Html, opts, context.temp_allocator)
+				testing.expect_value(t, werr, nil)
+				testing.expectf(t, html.internal_fast_verify(out, &fdoc, html.ROOT, .Html), "expected fast_verify hit for opts=%v out=%q", opts, string(out))
+			}
+		}
+	}
+}
+
+when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
+	@(test)
+	fast_verify_wpt_differential_soundness :: proc(t: ^testing.T) {
+		testkit.deadline(t)
+		defer free_all(context.temp_allocator)
+
+		// Differential oracle across all 1,973 WPT html5lib tree-construction cases + mutations:
+		// `internal_fast_verify(cand, &doc) == true` MUST imply `build(cand)` succeeds and
+		// `internal_same_html_tree(&doc, ROOT, &rebuilt, ROOT) == true` (zero false positives).
+		check_no_false_positive :: proc(t: ^testing.T, label: string, cand: []u8, doc: ^tape.Document, spec: html.Spec) {
+			if !html.internal_fast_verify(cand, doc, html.ROOT, spec) {
+				return
+			}
+			rebuilt, rerr := html.build(cand, spec, {}, context.temp_allocator)
+			if !testing.expectf(t, rerr == nil, "%s: fast_verify accepted bytes that failed build: %v cand=%q", label, rerr, string(cand)) {
+				return
+			}
+			same := html.internal_same_html_tree(doc, html.ROOT, &rebuilt, html.ROOT, context.temp_allocator)
+			testing.expectf(t, same, "%s: FALSE POSITIVE in fast_verify!\ncand=%q\nwant=%s\n got=%s", label, string(cand), markup_shape(doc), markup_shape(&rebuilt))
+		}
+
+		state := rand.create(0xfa57_1337)
+		context.random_generator = rand.default_random_generator(&state)
+		checked := 0
+		for file in TREE_CASES {
+			if !strings.has_suffix(file.name, ".dat") { continue }
+			defer free_all(context.temp_allocator)
+			saved := context.allocator
+			context.allocator = context.temp_allocator
+			cases := tree_cases(string(file.data))
+			context.allocator = saved
+			for tc in cases {
+				if tc.fragment && tc.fragment_context != "" && tc.fragment_context != "body" { continue }
+				spec := html.Spec.Fragment if tc.fragment else .Html
+				src := transmute([]u8)tc.data
+				doc, berr := html.build(src, spec, {}, context.temp_allocator)
+				if berr != nil { continue }
+				checked += 1
+
+				// 1. Check raw WPT input against its own built doc.
+				check_no_false_positive(t, file.name, src, &doc, spec)
+
+				// 2. Check written outputs (compact & pretty) and mutated variants against `doc`.
+				for opts in ([2]html.Write_Options{{}, {indent = 2}}) {
+					out, _, werr := html.write(&doc, spec, opts, context.temp_allocator)
+					if werr != nil { continue }
+					check_no_false_positive(t, file.name, out, &doc, spec)
+					if len(out) > 0 {
+						bad := testkit.mutate(out, "<>&;/=\"' !?-]\n\r\x00A")
+						check_no_false_positive(t, file.name, bad, &doc, spec)
+					}
+				}
+			}
+		}
+		testing.expect(t, checked > 1000)
+
+		// 3. Targeted adversarial false-positive probes for HTML5 edge traps.
+		probes := [?]struct {
+			orig: string,
+			cand: string,
+			spec: html.Spec,
+		} {
+			// Whitespace injected in After_Body when body is empty `.Null`.
+			{`<html><head></head><body></body></html>`, "<html><head></head><body></body>\n</html>", .Html},
+			// Trailing newline after `</html>` when body is scalar.
+			{`<html><head></head><body>hi</body></html>`, "<html><head></head><body>hi</body></html>\n", .Html},
+			// Duplicate attribute dropped by HTML5.
+			{`<html><head></head><body><p id="1">x</p></body></html>`, `<html><head></head><body><p id="1" id="2">x</p></body></html>`, .Html},
+			// `<pre>` leading newline stripped by HTML5.
+			{`<html><head></head><body><pre>x</pre></body></html>`, "<html><head></head><body><pre>\n\nx</pre></body></html>", .Html},
+			{`<html><head></head><body><pre>` + "\n" + `x</pre></body></html>`, "<html><head></head><body><pre>\nx</pre></body></html>", .Html},
+			// Encoding change via `<meta charset="latin2">` with non-ASCII text.
+			{`<html><head><meta charset="latin2"></head><body><p>café</p></body></html>`, `<html><head><meta charset="latin2"></head><body><p>café</p></body></html>`, .Html},
+			// Inline vs foot comment distinction.
+			{`<html><head></head><body><div><p>a</p><!-- c --></div></body></html>`, "<html><head></head><body><div><p>a</p>\n<!-- c --></div></body></html>", .Html},
+			{`<html><head></head><body><div><p>a</p>` + "\n" + `<!-- c --></div></body></html>`, `<html><head></head><body><div><p>a</p><!-- c --></div></body></html>`, .Html},
+			// SVG breakout tag (`<p>` inside `<svg>` breaks out to HTML).
+			{`<html><head></head><body><svg><g></g></svg><p>x</p></body></html>`, `<html><head></head><body><svg><g></g><p>x</p></svg></body></html>`, .Html},
+			// MathML `<mglyph>` inside `<mi>` stays in MathML, not HTML.
+			{`<html><head></head><body><math><mi><mglyph></mglyph></mi></math></body></html>`, `<html><head></head><body><math><mi><mglyph></mglyph></mi></math></body></html>`, .Html},
+			// Self-closing SVG tag vs non-self-closing.
+			{`<html><head></head><body><svg><g><circle></circle></g></svg></body></html>`, `<html><head></head><body><svg><g/><circle></circle></svg></body></html>`, .Html},
+			// Script HTML comment-like escape.
+			{`<html><head></head><body><script><!--a</script>--></script></body></html>`, `<html><head></head><body><script><!--a</script>--></script></body></html>`, .Html},
+			// Character reference whitespace `&#32;` inside `.Object`.
+			{`<html><head></head><body><div><p>a</p></div></body></html>`, `<html><head></head><body><div>&#32;<p>a</p></div></body></html>`, .Html},
+			// Whitespace in After_Body / After_After_Body when `<body>` is `.Object` ending in `#text`.
+			{`<html><head></head><body><p>a</p>hi</body></html>`, "<html><head></head><body><p>a</p>hi</body>\n</html>", .Html},
+			{`<html><head></head><body><p>a</p>hi</body></html>`, "<html><head></head><body><p>a</p>hi</body></html>\n", .Html},
+			{`<html><head></head><body><p>a</p>hi</body></html>`, `<html><head></head><body><p>a</p>hi</body> </html>`, .Html},
+			// Non-newline whitespace before or between `.Comment_Inline` followed by `#text`.
+			{`<html><head></head><body><div><p>a</p><!-- c -->hi</div></body></html>`, `<html><head></head><body><div><p>a</p> <!-- c -->hi</div></body></html>`, .Html},
+			{`<html><head></head><body><div><p>a</p><!-- c1 --><!-- c2 -->hi</div></body></html>`, `<html><head></head><body><div><p>a</p><!-- c1 --> <!-- c2 -->hi</div></body></html>`, .Html},
+		}
+		for pr in probes {
+			doc, berr := html.build(transmute([]u8)pr.orig, pr.spec, {}, context.temp_allocator)
+			if berr != nil { continue }
+			check_no_false_positive(t, "adversarial_probe", transmute([]u8)pr.cand, &doc, pr.spec)
+		}
+
+		// 4. Synthetic-document soundness probes (missing `<body>`, lowercase SVG mixed-case key, out-of-range root).
+		{
+			// `<html><head></head></html>` vs synthetic doc without `body` must NOT pass fast_verify.
+			no_body_src := transmute([]u8)string(`htmlhead`)
+			no_body_nodes := [?]tape.Node {
+				{kind = .Object, role = .Value, n = 5, spelling = 1},
+				{lo = 0, n = 4, kind = .String, role = .Key},
+				{kind = .Object, role = .Value, n = 3, spelling = 1},
+				{lo = 4, n = 4, kind = .String, role = .Key},
+				{kind = .Null, role = .Value},
+			}
+			no_body_facts := [?]tape.Fact{{node = 2, kind = .Namespace, spelling = 0}}
+			no_body_doc := tape.Document{src = no_body_src, nodes = no_body_nodes[:], facts = no_body_facts[:], present = {.Namespace}, format = html.as(.Html)}
+			testing.expect(t, !html.internal_fast_verify(transmute([]u8)string(`<html><head></head></html>`), &no_body_doc, html.ROOT, .Html))
+
+			// Out-of-range `orig_root` / empty `orig_doc` must safely return false without OOB.
+			empty_doc := tape.Document{format = html.as(.Html)}
+			testing.expect(t, !html.internal_fast_verify(transmute([]u8)string(`<html><head></head><body></body></html>`), &empty_doc, html.ROOT, .Html))
+			testing.expect(t, !html.internal_fast_verify(transmute([]u8)string(`<html><head></head><body></body></html>`), &no_body_doc, 99, .Html))
+		}
+	}
+}
+
+@(test)
+html_write_bounded_memory_and_oom_sweep :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// 1. Large 2,500-row table write must not materialize a second document tape during verification.
+	b: strings.Builder
+	strings.builder_init(&b, context.temp_allocator)
+	strings.write_string(&b, `<!DOCTYPE html><html lang="en"><head><title>Table</title></head><body><main><table id="t"><tbody>`)
+	for i in 0 ..< 2500 {
+		strings.write_string(&b, `<tr class="r"><td>row-`)
+		strings.write_int(&b, i)
+		strings.write_string(&b, `</td><td>alpha</td><td>beta</td><td>200</td></tr>`)
+	}
+	strings.write_string(&b, `</tbody></table></main></body></html>`)
+	src := transmute([]u8)strings.to_string(b)
+
+	doc, derr := html.build(src, .Html, {}, context.temp_allocator)
+	testing.expect_value(t, derr, nil)
+
+	for pretty in ([2]bool{false, true}) {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, runtime.heap_allocator())
+		defer mem.tracking_allocator_destroy(&track)
+		talloc := mem.tracking_allocator(&track)
+
+		opts := html.Write_Options{indent = 2} if pretty else html.Write_Options{}
+		out, dropped, werr := html.write(&doc, .Html, opts, talloc)
+		testing.expect_value(t, werr, nil)
+		testing.expect_value(t, dropped, tape.Facts{})
+		out_len := len(out)
+		delete(out, talloc)
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		// Peak memory during compact buffer write should stay well below `out_len + 2nd tape`:
+		// `doc.nodes` alone is ~25,000 * 16 = 400 KiB + facts; streaming verify keeps extra peak tiny.
+		if !pretty {
+			testing.expectf(t, track.peak_memory_allocated < i64(out_len) + 512 << 10, "compact peak=%d out_len=%d", track.peak_memory_allocated, out_len)
+		}
+	}
+
+	// 2. OOM sweep on both `write` and `write_to` (compact & pretty) verifies zero leaks on any allocation failure.
+	oom_src := `<!DOCTYPE html><!-- h -->` + "\n\n" + `<html lang="en"><head><title>T &amp; S</title></head><body><!-- a --><p id="1">x<!-- m -->y</p><!-- i --><table><tbody><tr><td>1</td><td>2</td></tr></tbody></table><svg viewBox="0 0 1 1"><circle r="1"></circle></svg><!-- f --></body></html>`
+	oom_doc, oerr := html.build(transmute([]u8)oom_src, .Html, {}, context.temp_allocator)
+	testing.expect_value(t, oerr, nil)
+
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, runtime.heap_allocator())
+	defer mem.tracking_allocator_destroy(&track)
+	talloc := mem.tracking_allocator(&track)
+
+	for pretty in ([2]bool{false, true}) {
+		opts := html.Write_Options{indent = 2} if pretty else html.Write_Options{}
+		for k in 0 ..< 80 {
+			fail := testkit.Failing{backing = talloc, fail_at = k}
+			out, _, err := html.write(&oom_doc, .Html, opts, testkit.failing_allocator(&fail))
+			if err == nil {
+				delete(out, talloc)
+				testing.expect_value(t, len(track.allocation_map), 0)
+				testing.expect_value(t, len(track.bad_free_array), 0)
+				if !fail.failed { break }
+				continue
+			}
+			testing.expect_value(t, err, html.Write_Error(runtime.Allocator_Error.Out_Of_Memory))
+			testing.expect_value(t, len(track.allocation_map), 0)
+			testing.expect_value(t, len(track.bad_free_array), 0)
+		}
+		for k in 0 ..< 80 {
+			fail := testkit.Failing{backing = talloc, fail_at = k}
+			sink: strings.Builder
+			strings.builder_init(&sink, context.temp_allocator)
+			_, err := html.write_to(strings.to_writer(&sink), &oom_doc, .Html, opts, testkit.failing_allocator(&fail))
+			if err == nil {
+				testing.expect_value(t, len(track.allocation_map), 0)
+				testing.expect_value(t, len(track.bad_free_array), 0)
+				if !fail.failed { break }
+				continue
+			}
+			testing.expect_value(t, err, html.Write_Error(runtime.Allocator_Error.Out_Of_Memory))
+			testing.expect_value(t, len(track.allocation_map), 0)
+			testing.expect_value(t, len(track.bad_free_array), 0)
+		}
+	}
+}
+
+@(test)
+random_html_write_pretty_and_sink_roundtrip :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	state := rand.create(0x51a7_4071)
+	context.random_generator = rand.default_random_generator(&state)
+	tags := [?]string{"div", "section", "ul", "li", "p", "span", "b", "pre"}
+	texts := [?]string{"hi", "a&amp;b", "x&apos;y", "1 &lt; 2", "café", "  mid  "}
+
+	emit_rand :: proc(b: ^strings.Builder, tags: []string, texts: []string, depth: int) {
+		tag := tags[rand.int_max(len(tags))]
+		strings.write_byte(b, '<')
+		strings.write_string(b, tag)
+		if rand.int_max(2) == 0 {
+			strings.write_string(b, ` class="c"`)
+		}
+		if rand.int_max(3) == 0 {
+			strings.write_string(b, ` data-k="1&amp;2"`)
+		}
+		strings.write_byte(b, '>')
+		if tag == "pre" || depth <= 0 || rand.int_max(3) == 0 {
+			if rand.int_max(3) > 0 {
+				strings.write_string(b, texts[rand.int_max(len(texts))])
+			}
+			if rand.int_max(4) == 0 {
+				strings.write_string(b, "<!-- lf -->")
+			}
+		} else {
+			n := rand.int_max(4)
+			for _ in 0 ..< n {
+				switch rand.int_max(5) {
+				case 0:
+					strings.write_string(b, "<!-- c -->")
+				case 1:
+					if tag != "p" && tag != "ul" {
+						emit_rand(b, tags, texts, depth - 1)
+					} else {
+						strings.write_string(b, "<span>s</span>")
+					}
+				case 2:
+					strings.write_string(b, texts[rand.int_max(len(texts))])
+				case 3:
+					strings.write_string(b, "<span>")
+					strings.write_string(b, texts[rand.int_max(len(texts))])
+					strings.write_string(b, "</span>")
+				case 4:
+					if rand.int_max(2) == 0 {
+						strings.write_string(b, "\n<!-- blk -->")
+					}
+				}
+			}
+		}
+		strings.write_string(b, "</")
+		strings.write_string(b, tag)
+		strings.write_byte(b, '>')
+	}
+
+	opt_sets := [?]html.Write_Options{{}, {indent = 2}, {tab = true}, {indent = 2, ascii = true}}
+	for round in 0 ..< 120 {
+		if round % 32 == 31 { free_all(context.temp_allocator) }
+		b := strings.builder_make(context.temp_allocator)
+		if rand.int_max(2) == 0 { strings.write_string(&b, "<!DOCTYPE html>") }
+		if rand.int_max(3) == 0 { strings.write_string(&b, "<!-- lead -->\n\n") }
+		strings.write_string(&b, "<html><head><title>R</title></head><body>")
+		if rand.int_max(4) > 0 {
+			for _ in 0 ..< 1 + rand.int_max(3) {
+				emit_rand(&b, tags[:], texts[:], 2)
+			}
+		}
+		strings.write_string(&b, "</body></html>")
+		if rand.int_max(3) == 0 { strings.write_string(&b, "<!-- end -->") }
+		src := transmute([]u8)strings.to_string(b)
+
+		doc, berr := html.build(src, .Html, {}, context.temp_allocator)
+		testing.expect_value(t, berr, nil)
+		if berr != nil { continue }
+		want := markup_shape(&doc)
+		for opts in opt_sets {
+			out, dropped, werr := html.write(&doc, .Html, opts, context.temp_allocator)
+			testing.expectf(t, werr == nil, "round %d opts=%v err=%v src=%q", round, opts, werr, string(src))
+			if werr != nil { continue }
+			sink: strings.Builder
+			strings.builder_init(&sink, context.temp_allocator)
+			sdrop, serr := html.write_to(strings.to_writer(&sink), &doc, .Html, opts, context.temp_allocator)
+			testing.expectf(t, serr == nil && sdrop == dropped && strings.to_string(sink) == string(out), "round %d sink mismatch", round)
+			if dropped == {} {
+				rebuilt, rerr := html.build(out, .Html, {}, context.temp_allocator)
+				testing.expect_value(t, rerr, nil)
+				if rerr == nil {
+					testing.expectf(t, markup_shape(&rebuilt) == want, "round %d opts=%v shape mismatch\nsrc=%q\nout=%q", round, opts, string(src), string(out))
+				}
+			}
+		}
+	}
 }

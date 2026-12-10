@@ -246,8 +246,11 @@ in_table :: proc(t: ^Html_Tree, tok: ^Html_Token) -> (again: bool) {
 	switch tok.kind {
 	case .Text:
 		if n := current_node(t); .Foster in classes(n) || is_html(n, .Template) {
-			clear(&t.pending); t.pending_text = false; t.original, t.mode = t.mode, .In_Table_Text
-			return true
+			clear(&t.pending)
+			t.pending_text = has_text(t, tok.data)
+			if _, err := append(&t.pending, tok.data); err != nil { t.oom = true }
+			t.original, t.mode = t.mode, .In_Table_Text
+			return false
 		}
 	case .Comment, .Instruction: insert_misc(t, tok); return false
 	case .Doctype:               misplaced(t, .Unexpected_Doctype); return false
@@ -309,6 +312,26 @@ in_table :: proc(t: ^Html_Tree, tok: ^Html_Token) -> (again: bool) {
 	return
 }
 
+@(private = "file")
+TABLE_CHILD_TAGS :: Tags{.Caption, .Colgroup, .Col, .Tbody, .Tfoot, .Thead, .Tr, .Td, .Th}
+
+// Streaming-only optimization (`t.flush_cb != nil`): whitespace inside a table container that already
+// has (or is opening) a child element emits no token, so skip creating throwaway `.Text` nodes/pieces.
+@(private = "file")
+skip_table_ws :: #force_inline proc(t: ^Html_Tree, tok: ^Html_Token) -> bool {
+	if t.flush_cb == nil || len(t.pending) != 1 || t.pending[0].flags & {.Nul, .Ref} != {} { return false }
+	cur := current_node(t)
+	if is_html(cur, .Template) { return false }
+	if .Has_Elem in cur.flags { return true }
+	if tok.kind != .Start_Tag { return false }
+	#partial switch t.original {
+	case .In_Row:        return t.tag == .Td || t.tag == .Th
+	case .In_Table_Body: return t.tag == .Tr || t.tag == .Td || t.tag == .Th
+	case .In_Table:      return t.tag in TABLE_CHILD_TAGS
+	}
+	return false
+}
+
 @(private)
 in_table_text :: proc(t: ^Html_Tree, tok: ^Html_Token) -> bool {
 	if tok.kind == .Text {
@@ -321,6 +344,8 @@ in_table_text :: proc(t: ^Html_Tree, tok: ^Html_Token) -> bool {
 		t.foster = true
 		for s in t.pending { body_text(t, s) }
 		t.foster = false
+	} else if skip_table_ws(t, tok) {
+		if t.tail == 0 { s := t.pending[0]; t.taken_to = max(t.taken_to, s.lo + u64(s.n)) }
 	} else {
 		for s in t.pending { insert_text(t, s) }
 	}
@@ -346,7 +371,7 @@ in_caption :: proc(t: ^Html_Tree, tok: ^Html_Token) -> bool {
 		case .Body, .Col, .Colgroup, .Html, .Tbody, .Td, .Tfoot, .Th, .Thead, .Tr: misplaced(t, .Unexpected_End_Tag); return false
 		}
 	case .Start_Tag:
-		if t.tag in (Tags{.Caption, .Col, .Colgroup, .Tbody, .Td, .Tfoot, .Th, .Thead, .Tr}) { return close_caption(t) }
+		if t.tag in TABLE_CHILD_TAGS { return close_caption(t) }
 	}
 	return in_body(t, tok)
 }
@@ -462,7 +487,7 @@ in_cell :: proc(t: ^Html_Tree, tok: ^Html_Token) -> bool {
 			close_cell(t); return true
 		}
 	case .Start_Tag:
-		if t.tag in (Tags{.Caption, .Col, .Colgroup, .Tbody, .Td, .Tfoot, .Th, .Thead, .Tr}) { close_cell(t); return true }
+		if t.tag in TABLE_CHILD_TAGS { close_cell(t); return true }
 	}
 	return in_body(t, tok)
 }
