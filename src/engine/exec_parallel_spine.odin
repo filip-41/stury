@@ -411,11 +411,16 @@ open_spine_part_records :: proc(
 }
 
 @(private = "file")
-skip_jsonc_ws_comments :: proc "contextless" (src: []u8, pos, hi: int) -> bool #no_bounds_check {
+skip_jsonc_ws_comments :: proc "contextless" (src: []u8, pos, hi: int, json5 := false) -> bool #no_bounds_check {
 	p := pos
 	for p < hi {
 		switch src[p] {
 		case ' ', '\t', '\r', '\n':
+			p += 1
+		case 0x0b, 0x0c:
+			if !json5 {
+				return false
+			}
 			p += 1
 		case '/':
 			if p + 1 >= hi {
@@ -424,6 +429,10 @@ skip_jsonc_ws_comments :: proc "contextless" (src: []u8, pos, hi: int) -> bool #
 			if src[p + 1] == '/' {
 				p += 2
 				for p < hi && src[p] != '\n' && src[p] != '\r' {
+					if json5 && src[p] == 0xe2 && p + 2 < hi && src[p + 1] == 0x80 && (src[p + 2] | 1) == 0xa9 {
+						p += 3
+						break
+					}
 					p += 1
 				}
 			} else if src[p + 1] == '*' {
@@ -443,6 +452,36 @@ skip_jsonc_ws_comments :: proc "contextless" (src: []u8, pos, hi: int) -> bool #
 			} else {
 				return false
 			}
+		case 0xc2:
+			if json5 && p + 1 < hi && src[p + 1] == 0xa0 {
+				p += 2
+			} else {
+				return false
+			}
+		case 0xe1:
+			if json5 && p + 2 < hi && src[p + 1] == 0x9a && src[p + 2] == 0x80 {
+				p += 3
+			} else {
+				return false
+			}
+		case 0xe2:
+			if json5 && p + 2 < hi && (src[p + 1] == 0x80 && (src[p + 2] - 0x80 <= 0x0a || src[p + 2] == 0xa8 || src[p + 2] == 0xa9 || src[p + 2] == 0xaf) || src[p + 1] == 0x81 && src[p + 2] == 0x9f) {
+				p += 3
+			} else {
+				return false
+			}
+		case 0xe3:
+			if json5 && p + 2 < hi && src[p + 1] == 0x80 && src[p + 2] == 0x80 {
+				p += 3
+			} else {
+				return false
+			}
+		case 0xef:
+			if json5 && p + 2 < hi && src[p + 1] == 0xbb && src[p + 2] == 0xbf {
+				p += 3
+			} else {
+				return false
+			}
 		case:
 			return false
 		}
@@ -453,7 +492,7 @@ skip_jsonc_ws_comments :: proc "contextless" (src: []u8, pos, hi: int) -> bool #
 @(private)
 spine_part_ended_cleanly :: proc "contextless" (src: []u8, lr: ^json.Records, hi: int, is_last: bool, records: u64, spec: json.Spec) -> bool #no_bounds_check {
 	if records == 0 {
-		return is_last && spec == .Jsonc && lr.err == nil
+		return is_last && (spec == .Jsonc || spec == .Json5) && lr.err == nil
 	}
 	if is_last {
 		return lr.err == nil
@@ -465,8 +504,8 @@ spine_part_ended_cleanly :: proc "contextless" (src: []u8, lr: ^json.Records, hi
 	if lr.pos > u64(hi) {
 		return false
 	}
-	if spec == .Jsonc {
-		return skip_jsonc_ws_comments(src, int(lr.pos), hi)
+	if spec == .Jsonc || spec == .Json5 {
+		return skip_jsonc_ws_comments(src, int(lr.pos), hi, spec == .Json5)
 	}
 	base := raw_data(src)
 	return kernel.skip_ws(base[lr.pos:], base[hi:]) == base[hi:]

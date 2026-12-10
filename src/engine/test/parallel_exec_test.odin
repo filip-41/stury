@@ -897,3 +897,91 @@ exec_preserves_read_runner :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(lb2.lines), 2)
 	testing.expect(t, spy.starts > 0, "engine.execute_files dropped read.runner")
 }
+
+@(test)
+spine_coarse_parallel_json5_edges_parity :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	pool: host.Pool
+	testing.expect(t, host.pool_init(&pool, 4) == nil)
+	defer host.pool_destroy(&pool)
+
+	// Build > 64 KiB JSON5 envelope with unquoted key, single/double/mixed quotes in the same
+	// 64-byte block, escaped quotes, line comments ended by `\n`, `\r`, U+2028, U+2029,
+	// block comments containing quotes/brackets, and a trailing comma.
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "{\n  // header comment\n  logs: [\n")
+	n_elems := 600
+	for i in 0 ..< n_elems {
+		switch i % 6 {
+		case 0:
+			// Pure single-quoted strings with embedded `"]},///*` and escaped `\'` / `\\`
+			fmt.sbprintf(&sb, "    {{ id: 's-%d', msg: 'a\"]}}, // /* \\' \\\\ end' }},\n", i)
+		case 1:
+			// Mixed single and double quotes inside the same 64-byte block
+			fmt.sbprintf(&sb, "    {{ \"id\": \"m-%d\", 'a': \"b'c\", \"d\": 'e\"f' }},\n", i)
+		case 2:
+			// Line comment ended by U+2028 (0xE2 0x80 0xA8) containing fake `]},`
+			fmt.sbprintf(&sb, "    // u2028 ]}}, 'unclosed\xe2\x80\xa8    {{ id: 'u28-%d', v: 0x%x }},\n", i, i)
+		case 3:
+			// Line comment ended by U+2029 (0xE2 0x80 0xA9) and form-feed / NBSP whitespace
+			fmt.sbprintf(&sb, "    // u2029 ]}}, \"unclosed\xe2\x80\xa9\x0c\xc2\xa0{{ id: 'u29-%d', v: +%d }},\n", i, i)
+		case 4:
+			// Block comment containing quotes and brackets
+			fmt.sbprintf(&sb, "    /* 'fake' \"fake\" ]}}, */ {{ id: 'blk-%d', ok: true }},\n", i)
+		case 5:
+			// Pure double-quoted entry with escaped `\"`
+			fmt.sbprintf(&sb, "    {{ \"id\": \"dq-%d\", \"txt\": \"x\\\"y[z]\" }},\n", i)
+		}
+	}
+	strings.write_string(&sb, "  ],\n}\n")
+	src := transmute([]u8)strings.to_string(sb)
+
+	prog, perrs := jq.compile(`.logs[].id`)
+	testing.expect_value(t, len(perrs), 0)
+	defer jq.destroy_program(prog)
+	plan := jq.analyze(prog, {materialize_each = true})
+	defer jq.destroy_plan(&plan)
+
+	prog_each, eerrs := jq.compile(`.id`)
+	testing.expect_value(t, len(eerrs), 0)
+	defer jq.destroy_program(prog_each)
+
+	// 1T serial reference
+	dec_1t := engine.decide(&plan.contract, json.Spec.Json5, .Single, {input_bytes = len(src)})
+	st_1t: Jq_Eval_State
+	eval_state_init(&st_1t, prog, context.allocator)
+	defer eval_state_destroy(&st_1t)
+	lb_1t := Lines_Buf{alloc = context.allocator}
+	defer destroy_lines(&lb_1t)
+	r1 := engine.execute(&plan.contract, &dec_1t, src, {
+		eval     = jq_doc_eval,
+		eval_ctx = &st_1t,
+		emit     = {fn = lines_emit, data = &lb_1t},
+	})
+	testing.expect_value(t, r1.err, engine.Exec_Error.None)
+	testing.expect_value(t, len(lb_1t.lines), n_elems)
+
+	// Parallel coarse spine run
+	dec_par := engine.decide(&plan.contract, json.Spec.Json5, .Single, {runner = &pool.runner, input_bytes = len(src)})
+	testing.expect_value(t, dec_par.kind, engine.Route_Kind.Spine_Parallel)
+	parent_each := Jq_Eval_State{prog = prog_each}
+	lb_par := Lines_Buf{alloc = context.allocator}
+	defer destroy_lines(&lb_par)
+	rp := engine.execute(&plan.contract, &dec_par, src, {
+		eval          = jq_doc_eval,
+		eval_ctx      = &st_1t,
+		eval_each     = jq_doc_eval,
+		eval_each_ctx = &parent_each,
+		workers       = {init = worker_eval_init, fini = worker_eval_fini},
+		runner        = &pool.runner,
+		emit          = {fn = lines_emit, data = &lb_par},
+	})
+	testing.expect_value(t, rp.err, engine.Exec_Error.None)
+	testing.expect_value(t, rp.records, u64(n_elems))
+	testing.expect_value(t, len(lb_par.lines), n_elems)
+	for i in 0 ..< n_elems {
+		testing.expectf(t, lb_par.lines[i] == lb_1t.lines[i], "json5 elem %d: got %q want %q", i, lb_par.lines[i], lb_1t.lines[i])
+	}
+}

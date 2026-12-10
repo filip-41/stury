@@ -12,8 +12,8 @@ SPINE_LEVELS, SIDE_MEMBERS, SIDE_BYTES :: 4, 16, 4096
 
 // Finds the array that holds the bulk of `src`, read as `spec`: its root array, or the array a root object holds up to
 // `SPINE_LEVELS` objects deep, past at most `SIDE_MEMBERS` members in each object whose values end within `SIDE_BYTES`.
-// A key on the way must be quoted with `"`. `at` is the array's `[` and `levels` the objects around it. False when
-// there is none. Allocates nothing.
+// A key on the way must be quoted with `"` (or `'...'` / identifier in `.Json5`). `at` is the array's `[` and `levels`
+// the objects around it. False when there is none. Allocates nothing.
 spine :: proc(src: []u8, spec := Spec.Json, opts := Options{}) -> (at: u64, levels: int, ok: bool) {
 	hook.probe_stack(READ_STACK)
 	switch spec {
@@ -40,12 +40,32 @@ spine_of :: proc(src: []u8, opts: Options, $S: Spec) -> (at: u64, levels: int, o
 		levels += 1
 		for n := 0; ; n += 1 {
 			q = element_gap(q[1:], end, S)
-			if n == SIDE_MEMBERS || q == nil || q == end || q[0] != '"' {
+			if n == SIDE_MEMBERS || q == nil || q == end {
 				return
 			}
-			hi, err := spine_walk(src, q, end, S, opts)
-			if err != nil {
-				return
+			hi: u64
+			err: tape.Error
+			when S == .Json5 {
+				if q[0] == '"' || q[0] == '\'' {
+					hi, err = spine_walk(src, q, end, S, opts)
+					if err != nil {
+						return
+					}
+				} else {
+					id_end, _, kind := ident5(q, end)
+					if kind != .None || id_end == q {
+						return
+					}
+					hi = u64(intrinsics.ptr_sub(id_end, p))
+				}
+			} else {
+				if q[0] != '"' {
+					return
+				}
+				hi, err = spine_walk(src, q, end, S, opts)
+				if err != nil {
+					return
+				}
 			}
 			q = element_gap(p[hi:], end, S)
 			if q == nil || q == end || q[0] != ':' {

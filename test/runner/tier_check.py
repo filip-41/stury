@@ -27,7 +27,7 @@ TIER_ROOTS = (
     re.compile(r"xml::(?:\[[^\]]+\]::)?span_v3:"),
     re.compile(r"html::(?:\[[^\]]+\]::)?stop_at_v3(?::|$)"),
     re.compile(r"yaml::(?:\[[^\]]+\]::)?(classify_block|breaks_and_colons)_v3:"),
-    re.compile(r"engine::(?:\[[^\]]+\]::)?(spine_quote_run|spine_scan_commas|spine_jsonc_scan|spine_jsonc_commas|dsv_scan_csv_seam)_v3(?::|$)"),
+    re.compile(r"engine::(?:\[[^\]]+\]::)?(spine_quote_run|spine_scan_commas|spine_jsonc_scan|spine_jsonc_commas|spine_json5_scan|spine_json5_commas|dsv_scan_csv_seam)_v3(?::|$)"),
     # Odin stdlib `core:hash` CPUID-gated PCLMUL/AVX2 kernels (pulled in via `core:compress/{deflate,xz}` and `jq`).
     re.compile(r"hash::\[crc32_amd64\.odin\]::crc32_(?:hw_(?:128|256)|fold_128|reduce_128)"),
     re.compile(r"hash::\[crc64_xz_amd64\.odin\]::crc64_xz_(?:hw_(?:128|256)|fold_128|reduce_128)"),

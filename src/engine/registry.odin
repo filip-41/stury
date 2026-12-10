@@ -99,7 +99,7 @@ Format_Cap :: enum u8 {
 	Parallel_Elements,       // supports parallel `.Elements` columnar execution across RowGroups/RecordBatches (Parquet, Arrow)
 	Parallel_Check_Lines,    // supports parallel `.Lines` validation in `check` (strict JSON)
 	Spine_Parallel,          // supports `.Spine_Parallel` array element splitting (JSON family, CBOR)
-	Coarse_Spine_Json,       // supports 3-wave coarse JSON/JSONC spine splitting (JSON, JSONC)
+	Coarse_Spine_Json,       // supports 3-wave coarse JSON/JSONC/JSON5 spine splitting
 	Fast_Json_Emit,          // supports zero-alloc canonical JSON byte pass-through (strict JSON)
 	Tabular_Header,          // tabular header line precedes rows and is prepended when rebuilding a row (DSV)
 	Clark_Namespaces,        // Clark notation `{uri}local` requires a built document for namespace resolution (XML)
@@ -155,7 +155,7 @@ Format_Meta :: struct {
 FORMAT_META := [Format_Id]Format_Meta {
 	.Json               = {.Json, .Json, json.Spec.Json, tape.FORMAT_ID_JSON + 0, "json", "JSON", {"ndjson", "jsonl", "ldjson", "jsonlines", "jsonseq", "json-seq", "rfc7464"}, {"json", "ndjson", "jsonl", "ldjson", "jsonlines", "jsonseq"}, .Single, true, false, false, false, {.Parallel_Lines, .Parallel_Seq, .Parallel_Check_Lines, .Spine_Parallel, .Coarse_Spine_Json, .Fast_Json_Emit, .Concat_Promote, .Json_Tag_Framing}},
 	.Jsonc              = {.Jsonc, .Json, json.Spec.Jsonc, tape.FORMAT_ID_JSON + 1, "jsonc", "JSON with comments", {"json-c", "json_c", "json+comments"}, {"jsonc"}, .Single, true, false, false, false, {.Parallel_Lines, .Parallel_Seq, .Spine_Parallel, .Coarse_Spine_Json}},
-	.Json5              = {.Json5, .Json, json.Spec.Json5, tape.FORMAT_ID_JSON + 2, "json5", "JSON5", {"json-5", "json_5"}, {"json5"}, .Single, true, false, false, false, {.Parallel_Lines, .Parallel_Seq, .Spine_Parallel}},
+	.Json5              = {.Json5, .Json, json.Spec.Json5, tape.FORMAT_ID_JSON + 2, "json5", "JSON5", {"json-5", "json_5"}, {"json5"}, .Single, true, false, false, false, {.Parallel_Lines, .Parallel_Seq, .Spine_Parallel, .Coarse_Spine_Json}},
 	.Toml_1_0           = {.Toml_1_0, .Toml, toml.Spec.Toml_1_0, tape.FORMAT_ID_TOML + 0, "toml1.0", "TOML 1.0", {"toml1.0", "toml-1.0", "toml1_0", "toml:1.0", "toml_1_0"}, nil, .Single, false, false, false, false, {.Single_Doc_Write}},
 	.Toml_1_1           = {.Toml_1_1, .Toml, toml.Spec.Toml_1_1, tape.FORMAT_ID_TOML + 1, "toml", "TOML 1.1", {"toml1.1", "toml-1.1", "toml1_1", "toml:1.1", "toml_1_1"}, {"toml"}, .Single, false, false, false, false, {.Single_Doc_Write}},
 	.Xml                = {.Xml, .Xml, xml.Spec.Xml, tape.FORMAT_ID_XML, "xml", "XML", {"xml1.0", "xml-1.0"}, {"xml", "xhtml", "svg", "rss", "atom", "plist"}, .Single, true, false, false, true, {.Clark_Namespaces, .Single_Doc_Write, .Xml_Arrays}},

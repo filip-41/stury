@@ -6,7 +6,7 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
-// Coarse 3-wave JSON/JSONC spine parallelization: parallel quote/depth scan, parallel top-level
+// Coarse 3-wave JSON/JSONC/JSON5 spine parallelization: parallel quote/depth scan, parallel top-level
 // comma partitioning, and wave-bounded zero-copy chunk evaluation with deterministic ordered output.
 
 @(private = "file")
@@ -27,7 +27,7 @@ Spine_Part :: struct {
 	base_idx: u64,
 }
 
-// Coarse 3-wave `.Spine_Parallel` execution for strict JSON and JSONC arrays.
+// Coarse 3-wave `.Spine_Parallel` execution for strict JSON, JSONC, and JSON5 arrays.
 @(private)
 exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec_Options) -> (res: Exec_Result, handled: bool) {
 	if plan == nil || .Coarse_Spine_Json not_in dec.entry.caps || opts.read.pieces != nil || opts.read.tolerate != {} || opts.read.budget != {} || opts.max_bytes != 0 || dec.keep_origins {
@@ -37,7 +37,8 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 	if !is_json {
 		return {}, false
 	}
-	is_jsonc := jspec == .Jsonc
+	is_commented := jspec == .Jsonc || jspec == .Json5
+	is_json5 := jspec == .Json5
 	sp := &plan.hints.split
 	at, _, sok := json.spine(src, jspec, {dups = opts.read.dups, budget = opts.read.budget})
 	if !sok || int(at) + 1 >= len(src) {
@@ -72,12 +73,17 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 	for k in 0 ..< want {
 		hi := n_inner if k == want - 1 else max(lo, n_inner * (k + 1) / want)
 		if k < want - 1 && hi < n_inner && hi > lo {
-			if is_jsonc {
+			if is_commented {
 				if nl := kernel.index_byte(inner[hi:min(hi + 4096, n_inner)], '\n'); nl >= 0 {
 					hi += nl + 1
 				} else {
 					for hi < n_inner && hi > lo && (inner[hi - 1] == '\\' || inner[hi - 1] == '/' || inner[hi - 1] == '*') {
 						hi += 1
+					}
+					if is_json5 {
+						for hi < n_inner && (inner[hi] & 0xc0) == 0x80 {
+							hi += 1
+						}
 					}
 				}
 			} else {
@@ -102,16 +108,19 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 	tier := kernel.tier()
 
 	Quote_Job :: struct {
-		inner:    []u8,
-		chunks:   []Spine_Quote_Chunk,
-		tier:     kernel.Tier,
-		is_jsonc: bool,
+		inner:        []u8,
+		chunks:       []Spine_Quote_Chunk,
+		tier:         kernel.Tier,
+		is_commented: bool,
+		is_json5:     bool,
 	}
-	qjob := Quote_Job{inner = inner, chunks = qchunks[:qnc], tier = tier, is_jsonc = is_jsonc}
+	qjob := Quote_Job{inner = inner, chunks = qchunks[:qnc], tier = tier, is_commented = is_commented, is_json5 = is_json5}
 	tape.fan_each(opts.runner, qnc, proc(arg: rawptr, k: int) {
 		j := (^Quote_Job)(arg)
 		c := &j.chunks[k]
-		if j.is_jsonc {
+		if j.is_json5 {
+			c.js = spine_json5_scan(j.tier, j.inner[c.lo:c.hi], .Out)
+		} else if j.is_commented {
 			c.js = spine_jsonc_scan(j.tier, j.inner[c.lo:c.hi], .Out)
 		} else {
 			c.q = spine_quote_run(j.tier, j.inner[c.lo:c.hi])
@@ -119,14 +128,14 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 	}, &qjob)
 
 	close_chunk := -1
-	if is_jsonc {
+	if is_commented {
 		state := Spine_Lex_State.Out
 		depth := 0
 		for k in 0 ..< qnc {
 			c := &qchunks[k]
 			c.entry_state, c.entry_depth = state, depth
 			if state != .Out {
-				c.js = spine_jsonc_scan(tier, inner[c.lo:c.hi], state)
+				c.js = spine_json5_scan(tier, inner[c.lo:c.hi], state) if is_json5 else spine_jsonc_scan(tier, inner[c.lo:c.hi], state)
 			}
 			if depth + c.js.low < 0 {
 				close_chunk = k
@@ -158,8 +167,8 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 	cc := qchunks[close_chunk]
 	close_rel: int
 	is_arr_close: bool
-	if is_jsonc {
-		close_rel, is_arr_close = find_spine_close_jsonc(inner[cc.lo:cc.hi], cc.entry_depth, cc.entry_state)
+	if is_commented {
+		close_rel, is_arr_close = find_spine_close_jsonc(inner[cc.lo:cc.hi], cc.entry_depth, cc.entry_state, is_json5)
 	} else {
 		close_rel, is_arr_close = find_spine_close(inner[cc.lo:cc.hi], cc.entry_depth, cc.entry_quoted)
 	}
@@ -196,9 +205,10 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 		close_chunk:     int,
 		close_inner_off: int,
 		tier:            kernel.Tier,
-		is_jsonc:        bool,
+		is_commented:    bool,
+		is_json5:        bool,
 	}
-	cjob := Comma_Job{inner = inner, chunks = qchunks[:close_chunk + 1], close_chunk = close_chunk, close_inner_off = close_inner_off, tier = tier, is_jsonc = is_jsonc}
+	cjob := Comma_Job{inner = inner, chunks = qchunks[:close_chunk + 1], close_chunk = close_chunk, close_inner_off = close_inner_off, tier = tier, is_commented = is_commented, is_json5 = is_json5}
 	tape.fan_each(opts.runner, close_chunk + 1, proc(arg: rawptr, k: int) {
 		j := (^Comma_Job)(arg)
 		c := &j.chunks[k]
@@ -207,7 +217,9 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 			c.comma_rel, c.trailing_commas = -1, 0
 			return
 		}
-		if j.is_jsonc {
+		if j.is_json5 {
+			c.comma_rel, c.trailing_commas = spine_json5_commas(j.tier, j.inner[c.lo:hi], c.entry_state, c.entry_depth)
+		} else if j.is_commented {
 			c.comma_rel, c.trailing_commas = spine_jsonc_commas(j.tier, j.inner[c.lo:hi], c.entry_state, c.entry_depth)
 		} else {
 			c.comma_rel, c.trailing_commas = spine_scan_commas(j.tier, j.inner[c.lo:hi], c.entry_quoted, c.entry_depth)

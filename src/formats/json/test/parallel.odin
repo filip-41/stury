@@ -1213,3 +1213,32 @@ parallel_nil_scratch_falls_back_cleanly :: proc(t: ^testing.T) {
 	testing.expect_value(t, berr, nil)
 	testing.expect(t, len(doc.nodes) > 0)
 }
+
+@(test)
+json5_spine_unquoted_and_single_quoted_keys :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Build a >4 KiB array so `spine` recognizes the array as the bulk value past `SIDE_BYTES`.
+	pad := strings.repeat("{id:'x',msg:'0123456789abcdef'},", 200)
+	defer delete(pad)
+
+	cases := [?]struct {
+		name: string,
+		src:  string,
+		want: bool,
+	}{
+		{"unquoted_key", fmt.tprintf("{{ /* head */ meta: 1, logs: [%s] }}", pad), true},
+		{"single_quoted_key", fmt.tprintf("{{ 'meta': 'v', 'logs': [%s] }}", pad), true},
+		{"escaped_ident_key", fmt.tprintf("{{ \\u006c\\u006fgs: [%s] }}", pad), true},
+		{"nested_unquoted", fmt.tprintf("{{ outer: {{ inner: [%s] }} }}", pad), true},
+		{"invalid_key_rejected", fmt.tprintf("{{ 123bad: [%s] }}", pad), false},
+	}
+	for c in cases {
+		at, levels, ok := json.spine(transmute([]u8)c.src, .Json5)
+		testing.expectf(t, ok == c.want, "%s: got ok=%v want=%v", c.name, ok, c.want)
+		if c.want {
+			testing.expectf(t, at < u64(len(c.src)) && c.src[at] == '[', "%s: at=%d byte=%c", c.name, at, c.src[at])
+			testing.expectf(t, levels >= 1, "%s: levels=%d", c.name, levels)
+		}
+	}
+}

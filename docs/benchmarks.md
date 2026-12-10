@@ -55,7 +55,6 @@ stury enforces strict validation and round-trip fidelity by default, and isn't f
 | Area | Faster peer | Why |
 | --- | --- | --- |
 | **Parquet SQL aggregation (`parquet_sql_agg`, `1T`)** | `duckdb` (`12.8 ms` vs `stury 1T` `23.7 ms`, `0.54×`; `stury auto` leads at `9.2 ms`, `1.39×`) | DuckDB's vectorized columnar SQL engine leads single-threaded analytical Parquet aggregations (and beats `stury` on the smaller synthetic Parquet file, `12.0` vs `17.4 ms`). |
-| **JSON5 parallel spine split (`json5_logs_id`)** | `stury 1T` (`7.9 ms`) vs `stury auto` (`36.8 ms`) | Known 0.4.4 regression: `spine_parallel` on `logs.json5` adds overhead compared to single-threaded `scan`; pass `--threads 1` on large JSON5 files until fixed. |
 | **Full-DOM XPath (`--xpath`) on small XML** | `xmllint` (`15.6 ms`, `0.84×`) and `xmlstarlet` (`17.6 ms`, `0.94×`) vs `stury --xpath` (`18.7 ms`) on synthetic `records.xml` | `stury --xpath` walks the full XML DOM (`stury --xpath` leads on 11.3 MiB `logs.xml` at `47.0` vs `66.1 ms`, while `stury`'s jq-style `.logs.log \| length` runs in `11.9 ms`). |
 | **JSON DOM build on AVX-512 x86-64** | `simdjson` (AVX-512 `zmm`) | The headline `2.11×` vs `simdjson` ratio is measured on Apple Silicon (`arm64` NEON) with stury's lazy string decoding. On x86-64, stury dispatches specialized 256-bit AVX2 walk states (`V3`) and does not yet ship an AVX-512 (`zmm`) tier, so `simdjson`'s AVX-512 kernel leads on AVX-512 CPUs. |
 | **HTML serialization** (`write doc`) | `html5ever` (`0.78–1.40 GB/s`), `lexbor` (`0.49–0.63 GB/s`) vs stury (`0.19–0.37 GB/s`) | stury verifies round-trip equivalence while serializing HTML. |
@@ -143,7 +142,7 @@ Measured in the same `bench/peer/run.py --mode full` run (0 parity diffs across 
 | `arrow` | `csv_to_arrow` | `table.csv` (16 MiB) → Arrow IPC | **52.98** | 69.01 | — |
 | `cbor` | `cbor_logs_id` | `logs.cbor` (7.4 MiB) | **6.83** | 6.55 | — |
 | `msgpack` | `msgpack_logs_id` | `logs.msgpack` (7.0 MiB) | **6.52** | 6.51 | — |
-| `json5` | `json5_logs_id` | `logs.json5` (8.0 MiB) | 36.83 | **7.94** | — |
+| `json5` | `json5_logs_id` | `logs.json5` (8.0 MiB) | **4.13** | 7.55 | — |
 | `sheet` | `xlsx_filter_id_raw` | `table20k.xlsx` (1.2 MiB, 20k rows) | **29.53** | 28.63 | — |
 | `hcl` | `hcl_resource_amis_raw` | `infra.tf` (610 KiB, 2,000 blocks) | **3.40** | 3.40 | `yq` 81.09 (`23.82×`) |
 | `hcl` | `hcl_validate` | `infra.tf` (610 KiB, 2,000 blocks) | **2.86** | 2.82 | — |
