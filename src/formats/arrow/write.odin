@@ -262,6 +262,9 @@ write_doc_to_out :: proc(
 	defer if enc.schema == nil {
 		destroy_schema(&inferred)
 	}
+	if enc.schema == nil && len(schema.fields) == 0 {
+		return {}, ops_write.Refused{root, .No_Spelling}
+	}
 
 	written_offset := i64(0)
 	if spec == .File {

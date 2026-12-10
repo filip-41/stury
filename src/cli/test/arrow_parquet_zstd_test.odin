@@ -459,8 +459,8 @@ cli_parquet_arrow_streaming_write_and_record_roundtrip :: proc(t: ^testing.T) {
 		testing.expect_value(t, r2.stdout, "\"Prague\"\n\"Oslo\"\n")
 	}
 
-	// 4. Empty stream (`select(false)`) refuses cleanly for Parquet (0 columns unreadable by DuckDB),
-	//    emits a valid 0-row Arrow IPC file, and a runtime error emits ZERO bytes to stdout.
+	// 4. Empty stream (`select(false)`) refuses cleanly for both Parquet and Arrow (0 columns cannot infer schema),
+	//    and a runtime error emits ZERO bytes to stdout.
 	{
 		rempty := invoke({"--to", "parquet", "select(false)", csv_f}); defer run_out_destroy(&rempty)
 		testing.expect_value(t, rempty.code, 5)
@@ -468,12 +468,9 @@ cli_parquet_arrow_streaming_write_and_record_roundtrip :: proc(t: ^testing.T) {
 		testing.expectf(t, strings.contains(rempty.stderr, "Parquet requires at least one column"), "expected clear empty parquet refusal, got: %s", rempty.stderr)
 
 		rarrow := invoke({"--to", "arrow", "select(false)", csv_f}); defer run_out_destroy(&rarrow)
-		testing.expectf(t, rarrow.code == 0, "empty --to arrow failed: %s", rarrow.stderr)
-		testing.expect(t, len(rarrow.stdout) >= 16 && rarrow.stdout[:6] == "ARROW1")
-		ea := write_tmp_file(t, dir, "empty.arrow", transmute([]u8)rarrow.stdout); defer delete(ea)
-		ra_back := invoke({"-c", "-s", ".", ea}); defer run_out_destroy(&ra_back)
-		testing.expect_value(t, ra_back.code, 0)
-		testing.expect_value(t, ra_back.stdout, "[]\n")
+		testing.expect_value(t, rarrow.code, 5)
+		testing.expect_value(t, len(rarrow.stdout), 0)
+		testing.expectf(t, strings.contains(rarrow.stderr, "Arrow requires at least one column"), "expected clear empty arrow refusal, got: %s", rarrow.stderr)
 
 		rerr := invoke({"--to", "parquet", `if .city == "Rome" then error("boom") else . end`, csv_f}); defer run_out_destroy(&rerr)
 		testing.expect(t, rerr.code != 0)

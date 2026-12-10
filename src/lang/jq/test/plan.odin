@@ -830,3 +830,98 @@ embed_tilde_guardrails_and_split_purity :: proc(t: ^testing.T) {
 		testing.expect_value(t, end_ok, query.Embed_End.Stopped)
 	}
 }
+
+// Column-predicate pushdown walks `and` and piped `select(...)` strictly left-to-right and stops
+// before any conjunct that can error or produce side effects (`error`, `debug`, `halt`, user defs,
+// arithmetic/impure builtins), while preserving legitimate pushdowns.
+@(test)
+column_preds_short_circuit_purity :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Impure / potentially-erroring left conjuncts must NOT allow pushing predicates to their right.
+	for src in ([?]string{
+		`select((error("boom") | true) and .a == 1)`,
+		`select((debug | true) and .a == 1)`,
+		`select((halt | true) and .a == 1)`,
+		`select((stderr | true) and .a == 1)`,
+		`select((.x / 0 == 1) and .a == 1)`,
+		`select((.x.y == 1) and .a == 1)`,
+		`select((.x | tonumber == 1) and .a == 1)`,
+		`select((.x | contains("k")) and .a == 1)`,
+		`def f: error("boom") | true; select(f and .a == 1)`,
+		`select(error("boom") | true) | select(.a == 1)`,
+		`select(debug | true) | select(.a == 1)`,
+		`select(.a == 1) | debug`,
+		`select(.a == 1) | input_line_number`,
+		`error("boom") | select(.a == 1)`,
+		`debug | select(.a == 1)`,
+	}) {
+		prog, plan := analyze_src(t, src)
+		defer jq.destroy_program(prog)
+		defer jq.destroy_plan(&plan)
+		testing.expectf(t, len(plan.hints.column_preds) == 0, "expected 0 column_preds for %q, got %d", src, len(plan.hints.column_preds))
+	}
+
+	// Prefix before an erroring conjunct IS pushable (left-to-right short-circuit), suffix after is NOT.
+	{
+		prog, plan := analyze_src(t, `select(.a == 1 and (error("boom") | true) and .b == 2)`)
+		defer jq.destroy_program(prog)
+		defer jq.destroy_plan(&plan)
+		testing.expect_value(t, len(plan.hints.column_preds), 1)
+		if len(plan.hints.column_preds) == 1 {
+			testing.expect_value(t, plan.hints.column_preds[0].column, "a")
+			testing.expect_value(t, plan.hints.column_preds[0].op, query.Compare_Op.Eq)
+		}
+	}
+	{
+		prog, plan := analyze_src(t, `select(.a == 1) | select((error("boom") | true) and .b == 2) | select(.c == 3)`)
+		defer jq.destroy_program(prog)
+		defer jq.destroy_plan(&plan)
+		testing.expect_value(t, len(plan.hints.column_preds), 1)
+		if len(plan.hints.column_preds) == 1 {
+			testing.expect_value(t, plan.hints.column_preds[0].column, "a")
+		}
+	}
+
+	// Pure, error-free predicates keep pushing down across `and`, `or`, `not`, comparisons, and piped `select`.
+	{
+		prog, plan := analyze_src(t, `select(.a == 1 and .b > 2)`)
+		defer jq.destroy_program(prog)
+		defer jq.destroy_plan(&plan)
+		testing.expect_value(t, len(plan.hints.column_preds), 2)
+		if len(plan.hints.column_preds) == 2 {
+			testing.expect_value(t, plan.hints.column_preds[0].column, "a")
+			testing.expect_value(t, plan.hints.column_preds[1].column, "b")
+			testing.expect_value(t, plan.hints.column_preds[1].op, query.Compare_Op.Gt)
+		}
+	}
+	{
+		prog, plan := analyze_src(t, `select((.ok | not) and .status >= 500)`)
+		defer jq.destroy_program(prog)
+		defer jq.destroy_plan(&plan)
+		testing.expect_value(t, len(plan.hints.column_preds), 1)
+		if len(plan.hints.column_preds) == 1 {
+			testing.expect_value(t, plan.hints.column_preds[0].column, "status")
+			testing.expect_value(t, plan.hints.column_preds[0].op, query.Compare_Op.Ge)
+		}
+	}
+	{
+		prog, plan := analyze_src(t, `select(.a < 10 and .b == 2)`)
+		defer jq.destroy_program(prog)
+		defer jq.destroy_plan(&plan)
+		testing.expect_value(t, len(plan.hints.column_preds), 1)
+		if len(plan.hints.column_preds) == 1 {
+			testing.expect_value(t, plan.hints.column_preds[0].column, "b")
+		}
+	}
+	{
+		prog, plan := analyze_src(t, `select(.a == 1) | select(.b >= 5) | .c`)
+		defer jq.destroy_program(prog)
+		defer jq.destroy_plan(&plan)
+		testing.expect_value(t, len(plan.hints.column_preds), 2)
+		if len(plan.hints.column_preds) == 2 {
+			testing.expect_value(t, plan.hints.column_preds[0].column, "a")
+			testing.expect_value(t, plan.hints.column_preds[1].column, "b")
+		}
+	}
+}

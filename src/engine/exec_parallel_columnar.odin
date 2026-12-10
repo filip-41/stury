@@ -642,6 +642,17 @@ exec_columnar_projection_direct :: proc(
 	return res, true
 }
 
+// Serial reasons that forbid skipping rows before the VM evaluates them (I/O side effects, halting, stream position).
+@(private = "file")
+serial_blocks_pred_pushdown :: proc "contextless" (why: []string) -> bool {
+	for w in why {
+		if w == "inputs" || w == "position" || w == "messages" || w == "halts" {
+			return true
+		}
+	}
+	return false
+}
+
 // Parallel and/or predicate-pushed `.Records_Parallel` / `.Records_Serial` execution for Parquet & Arrow.
 @(private)
 exec_columnar_records :: proc(
@@ -675,7 +686,7 @@ exec_columnar_records :: proc(
 	p_filter_ptr: ^parquet.Stat_Filter
 	a_filter_ptr: ^arrow.Col_Filter
 	has_preds := false
-	if plan != nil && len(plan.hints.column_preds) > 0 {
+	if plan != nil && len(plan.hints.column_preds) > 0 && !serial_blocks_pred_pushdown(plan.serial_why) {
 		#partial switch _ in dec.spec {
 		case parquet.Spec:
 			np := to_parquet_preds(plan.hints.column_preds, p_preds_buf[:])

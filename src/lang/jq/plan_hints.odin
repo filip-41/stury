@@ -612,44 +612,80 @@ extract_conditional :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, allocator: r
 	}
 }
 
+// Reports whether `n` is guaranteed pure, single-output, and error-free on any object row.
 @(private = "file")
-collect_jq_column_preds :: proc "contextless" (pred: ^Node, out: []query.Column_Pred, n_out: ^int, depth := 0) {
-	if pred == nil || depth > 32 || n_out^ >= len(out) {
-		return
+is_pure_row_expr :: proc "contextless" (n: ^Node, depth := 0) -> bool {
+	if n == nil || depth > 32 {
+		return false
+	}
+	#partial switch n.kind {
+	case .Identity, .Literal:
+		return true
+	case .Neg:
+		_, _, _, ok := extract_const_number(n)
+		return ok
+	case .Field:
+		return n.a != nil && n.a.kind == .Identity && (.Opt not_in n.a.flags)
+	case .Index:
+		return n.a != nil && n.a.kind == .Identity && (.Opt not_in n.a.flags) &&
+			n.b != nil && n.b.kind == .Literal && query.type_of(n.b.value) == .String
+	case .Binary:
+		if n.op < .Eq || n.op > .Ge {
+			return false
+		}
+		return is_pure_row_expr(n.a, depth + 1) && is_pure_row_expr(n.b, depth + 1)
+	case .And, .Or:
+		return is_pure_row_expr(n.a, depth + 1) && is_pure_row_expr(n.b, depth + 1)
+	case .Pipe:
+		return is_builtin_fn(n.b, v_not, 0) && is_pure_row_expr(n.a, depth + 1)
+	case .Call:
+		return is_builtin_fn(n, v_not, 0)
+	}
+	return false
+}
+
+// Walks an `and` tree strictly left-to-right, collecting pushable `.col <op> literal` conjuncts.
+// Returns `pure == true` iff `pred` is guaranteed pure and error-free on any object row; once a
+// potentially-erroring or side-effecting conjunct is encountered, stops pushing anything to its
+// right so column pre-filtering cannot suppress errors or side effects (`error`, `debug`, `halt`, ...).
+@(private = "file")
+collect_jq_column_preds :: proc "contextless" (pred: ^Node, out: []query.Column_Pred, n_out: ^int, depth := 0) -> (pure: bool) {
+	if pred == nil || depth > 32 {
+		return false
 	}
 	if pred.kind == .And {
-		collect_jq_column_preds(pred.a, out, n_out, depth + 1)
-		collect_jq_column_preds(pred.b, out, n_out, depth + 1)
-		return
+		if !collect_jq_column_preds(pred.a, out, n_out, depth + 1) {
+			return false
+		}
+		return collect_jq_column_preds(pred.b, out, n_out, depth + 1)
 	}
-	if pred.kind != .Binary || pred.op < .Eq || pred.op > .Ge || pred.b == nil || pred.b.kind != .Literal {
-		return
+	if n_out^ < len(out) && pred.kind == .Binary && pred.op >= .Eq && pred.op <= .Ge && pred.b != nil && pred.b.kind == .Literal {
+		// Under jq JSON_ORDER (`null < false < true < number < string < array < object`),
+		// `Eq`, `Gt`, and `Ge` against a number or string literal are guaranteed false on `null`.
+		op := query.Compare_Op(int(pred.op) - int(Op.Eq) + int(query.Compare_Op.Eq))
+		lt := query.type_of(pred.b.value)
+		lhs := pred.a
+		if (op == .Eq || op == .Gt || op == .Ge) && (lt == .Number || lt == .String) &&
+			lhs != nil && lhs.kind == .Field && (.Opt not_in lhs.flags) &&
+			lhs.a != nil && lhs.a.kind == .Identity && (.Opt not_in lhs.a.flags) {
+			out[n_out^] = query.Column_Pred{
+				column    = lhs.name,
+				op        = op,
+				sql_nulls = false,
+				literal   = pred.b.value,
+			}
+			n_out^ += 1
+			return true
+		}
 	}
-	// Under jq JSON_ORDER (`null < false < true < number < string < array < object`),
-	// `Eq`, `Gt`, and `Ge` against a number or string literal are guaranteed false on `null`.
-	op := query.Compare_Op(int(pred.op) - int(Op.Eq) + int(query.Compare_Op.Eq))
-	if op != .Eq && op != .Gt && op != .Ge {
-		return
-	}
-	lt := query.type_of(pred.b.value)
-	if lt != .Number && lt != .String {
-		return
-	}
-	lhs := pred.a
-	if lhs == nil || lhs.kind != .Field || (.Opt in lhs.flags) || lhs.a == nil || lhs.a.kind != .Identity || (.Opt in lhs.a.flags) {
-		return
-	}
-	out[n_out^] = query.Column_Pred{
-		column    = lhs.name,
-		op        = op,
-		sql_nulls = false,
-		literal   = pred.b.value,
-	}
-	n_out^ += 1
+	return is_pure_row_expr(pred, depth)
 }
 
 @(private = "file")
 extract_column_preds :: proc(body: ^Node, plan: ^Plan, allocator: runtime.Allocator) {
+	if plan.serial & {.Inputs, .Position, .Messages, .Halts} != {} {
+		return
+	}
 	first := body.a if body.kind == .Pipe else body
 	if first == nil || first.kind != .Call || first.ref.kind != .None || first.builtin == nil || first.builtin.op != .Select || len(first.args) != 1 {
 		return
@@ -665,7 +701,9 @@ extract_column_preds :: proc(body: ^Node, plan: ^Plan, allocator: runtime.Alloca
 			next = cur.b
 		}
 		if cand != nil && cand.kind == .Call && cand.ref.kind == .None && cand.builtin != nil && cand.builtin.op == .Select && len(cand.args) == 1 {
-			collect_jq_column_preds(cand.args[0], preds[:], &n)
+			if !collect_jq_column_preds(cand.args[0], preds[:], &n) {
+				break
+			}
 			cur = next
 			continue
 		}

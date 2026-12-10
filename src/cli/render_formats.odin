@@ -11,6 +11,43 @@ import "stury:lang/jq"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
+@(private = "file")
+value_date_kind :: proc(h: ^query.Heap, v: query.Value) -> tape.Date_Kind {
+	if v.kind == .Node {
+		if db := (^query.Doc_Block)(v.p); db != nil {
+			return tape.date_kind(&db.doc, tape.Node_Index(v.n))
+		}
+		return .None
+	}
+	if !query.value_may_have_facts(v) {
+		return .None
+	}
+	prev_tainted := h.tainted
+	defer if h.tainted && !prev_tainted {
+		h.tainted = prev_tainted
+	}
+	tv, st := query.fact_read(h, v, .Tag)
+	if h.tainted && !prev_tainted {
+		if st == .Ok { query.release(h, tv) }
+		return .None
+	}
+	if st != .Ok {
+		query.clear_error(h)
+		return .None
+	}
+	defer query.release(h, tv)
+	if !query.is_text(tv) {
+		return .None
+	}
+	tag := query.text_of(tv)
+	for dk in tape.Date_Kind.Datetime ..= tape.Date_Kind.Local_Time {
+		if tag == tape.DATE_NAMES[dk] {
+			return dk
+		}
+	}
+	return .None
+}
+
 // Unified iterative walker emitting tokens from `root` to `sink`.
 value_emit_tokens :: proc(
 	h: ^query.Heap,
@@ -20,6 +57,7 @@ value_emit_tokens :: proc(
 	rs: ^Render_Scratch = nil,
 	raw_bytes: proc(sink: rawptr, data: []u8) -> engine.Write_Error = nil,
 	allow_nonfinite := false,
+	take_date: proc(sink: rawptr, text: string, dk: tape.Date_Kind) -> engine.Write_Error = nil,
 ) -> bool {
 	local_stack: [dynamic]Token_Task
 	local_ch: [dynamic]Token_Task
@@ -71,7 +109,13 @@ value_emit_tokens :: proc(
 		case .Absent, .Null: if take(sink, .Null, "") != nil { return false }
 		case .False:         if take(sink, .False, "") != nil { return false }
 		case .True:          if take(sink, .True, "") != nil { return false }
-		case .String:        if take(sink, .String, query.text_of(v)) != nil { return false }
+		case .String:
+			dk := value_date_kind(h, v) if take_date != nil else .None
+			if dk != .None {
+				if take_date(sink, query.text_of(v), dk) != nil { return false }
+			} else if take(sink, .String, query.text_of(v)) != nil {
+				return false
+			}
 		case .Bytes:
 			if raw_bytes != nil {
 				if raw_bytes(sink, query.bytes_of(v)) != nil { return false }
@@ -199,13 +243,15 @@ token_tape_emit_value :: proc(
 	rs: ^Render_Scratch = nil,
 	allow_raw_bytes := false,
 	allow_nonfinite := false,
+	has_dates: ^bool = nil,
 ) -> bool {
 	if failed^ { return false }
 	Ctx :: struct {
-		tokens:  ^engine.Write_Token_Tape,
-		err_out: ^engine.Write_Error,
+		tokens:    ^engine.Write_Token_Tape,
+		err_out:   ^engine.Write_Error,
+		has_dates: ^bool,
 	}
-	ctx := Ctx{tokens = tokens, err_out = err_out}
+	ctx := Ctx{tokens = tokens, err_out = err_out, has_dates = has_dates}
 	sink :: proc(s: rawptr, kind: engine.Write_Token_Kind, text: string) -> engine.Write_Error {
 		c := (^Ctx)(s)
 		err := engine.token_tape_take(c.tokens, kind, text)
@@ -218,7 +264,28 @@ token_tape_emit_value :: proc(
 		if err != nil { c.err_out^ = err }
 		return err
 	}
-	if !value_emit_tokens(h, v, &ctx, sink, rs, raw_bytes = bytes_sink if allow_raw_bytes else nil, allow_nonfinite = allow_nonfinite) {
+	date_sink :: proc(s: rawptr, text: string, dk: tape.Date_Kind) -> engine.Write_Error {
+		c := (^Ctx)(s)
+		err := engine.token_tape_take(c.tokens, .String, text)
+		if err != nil {
+			c.err_out^ = err
+			return err
+		}
+		c.tokens.nodes[len(c.tokens.nodes) - 1].spelling |= tape.date_bits(dk)
+		c.tokens.present += {.Tag}
+		c.has_dates^ = true
+		return nil
+	}
+	if !value_emit_tokens(
+		h,
+		v,
+		&ctx,
+		sink,
+		rs,
+		raw_bytes = bytes_sink if allow_raw_bytes else nil,
+		allow_nonfinite = allow_nonfinite,
+		take_date = date_sink if has_dates != nil else nil,
+	) {
 		failed^ = true
 		return false
 	}
@@ -264,6 +331,8 @@ Columnar_Writer :: struct {
 	tokens:          engine.Write_Token_Tape,
 	count:           u64,
 	allow_raw_bytes: bool,
+	allow_dates:     bool,
+	has_dates:       bool,
 	failed:          bool,
 	err:             engine.Write_Error,
 	sink:            io.Writer,
@@ -279,12 +348,24 @@ columnar_writer_start :: proc(cw: ^Columnar_Writer, to_spec: engine.Spec, wopts:
 	if te, tok := engine.entry_of_spec(to_spec); tok && (te.family == .Parquet || te.family == .Arrow) {
 		cw.tokens.allow_nonfinite = true
 		cw.allow_raw_bytes = true
+		cw.allow_dates = true
 	}
 	return true
 }
 
 columnar_writer_value :: proc(cw: ^Columnar_Writer, h: ^query.Heap, v: query.Value, rs: ^Render_Scratch = nil) -> bool {
-	return token_tape_emit_value(&cw.tokens, &cw.err, &cw.failed, &cw.count, h, v, rs, allow_raw_bytes = cw.allow_raw_bytes, allow_nonfinite = cw.tokens.allow_nonfinite)
+	return token_tape_emit_value(
+		&cw.tokens,
+		&cw.err,
+		&cw.failed,
+		&cw.count,
+		h,
+		v,
+		rs,
+		allow_raw_bytes = cw.allow_raw_bytes,
+		allow_nonfinite = cw.tokens.allow_nonfinite,
+		has_dates = &cw.has_dates if cw.allow_dates else nil,
+	)
 }
 
 columnar_writer_drop :: proc(cw: ^Columnar_Writer) {
@@ -302,6 +383,9 @@ columnar_writer_end :: proc(cw: ^Columnar_Writer) -> (err: engine.Write_Error, m
 	}
 	doc, derr := engine.token_tape_document(&cw.tokens)
 	if derr != nil { return derr, "" }
+	if cw.has_dates {
+		doc.flags += {.Dates}
+	}
 	wopts := cw.write_opts
 	wopts.node = tape.Node_Index(1) if cw.count == 1 else tape.ROOT
 	_, werr := engine.write_to(cw.sink, &doc, cw.to_spec, wopts, cw.allocator)
@@ -727,6 +811,10 @@ refusal_reason_text :: proc(e: engine.Write_Refused, doc: ^tape.Document, to: en
 		if e.node == root && (nk == .Array || nk == .Object) {
 			return "Parquet requires at least one column (cannot infer schema from empty input)"
 		}
+	case .Arrow:
+		if e.node == root && (nk == .Array || nk == .Object) {
+			return "Arrow requires at least one column (cannot infer schema from empty input)"
+		}
 	case .Dotenv:
 		if e.node == root && nk != .Object { return "dotenv root must be an object" }
 		if e.node != root && (nk == .Array || nk == .Object) { return "dotenv supports flat scalar key-value pairs only" }
@@ -744,7 +832,7 @@ refusal_reason_text :: proc(e: engine.Write_Refused, doc: ^tape.Document, to: en
 		if e.node == root && nk != .Object { return "HCL root must be an object" }
 		if (nk == .String || nk == .Plain) && doc.nodes[e.node].role == .Key { return "invalid or duplicate HCL key" }
 		if nk == .Number { return "non-finite number cannot be represented in HCL" }
-	case .Cbor, .Msgpack, .Arrow:
+	case .Cbor, .Msgpack:
 	}
 	return msgs[e.why]
 }

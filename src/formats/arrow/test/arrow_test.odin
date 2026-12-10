@@ -565,14 +565,31 @@ arrow_empty_output_has_non_null_flatbuffer_vectors :: proc(t: ^testing.T) {
 		return tpos + foff, true
 	}
 
-	// 1. Empty array `[]` with inferred 0-column schema emits non-null empty `Schema.fields`, `Footer.dictionaries`,
-	//    and `Footer.recordBatches` FlatBuffers vectors (required by `pyarrow`), and round-trips cleanly.
+	// 1. Empty array `[]` and empty-object rows `[{}]` without an explicit schema refuse cleanly with `.No_Spelling`,
+	//    matching Parquet's refusal when no columns can be inferred.
 	jdoc, jerr := json.build(transmute([]u8)string("[]"))
 	testing.expect_value(t, jerr, nil)
 	defer tape.destroy(&jdoc)
 
 	for spec in ([?]arrow.Spec{.File, .Stream}) {
-		ipc, _, werr := arrow.write(&jdoc, spec)
+		_, _, werr := arrow.write(&jdoc, spec)
+		ref, is_ref := werr.(ops_write.Refused)
+		testing.expectf(t, is_ref && ref.node == 0 && ref.why == .No_Spelling, "spec=%v expected Refused{0, .No_Spelling}, got %v", spec, werr)
+	}
+	empty_row_doc, ererr := json.build(transmute([]u8)string("[{}]"))
+	testing.expect_value(t, ererr, nil)
+	defer tape.destroy(&empty_row_doc)
+	for spec in ([?]arrow.Spec{.File, .Stream}) {
+		_, _, werr := arrow.write(&empty_row_doc, spec)
+		ref, is_ref := werr.(ops_write.Refused)
+		testing.expectf(t, is_ref && ref.node == 0 && ref.why == .No_Spelling, "spec=%v [{}] expected Refused{0, .No_Spelling}, got %v", spec, werr)
+	}
+
+	// 1b. Empty array `[]` WITH an explicit 0-column schema still emits non-null empty `Schema.fields`,
+	//     `Footer.dictionaries`, and `Footer.recordBatches` FlatBuffers vectors (required by `pyarrow`), and round-trips cleanly.
+	empty_sch := arrow.Schema{}
+	for spec in ([?]arrow.Spec{.File, .Stream}) {
+		ipc, _, werr := arrow.write(&jdoc, spec, {}, {schema = &empty_sch})
 		testing.expectf(t, werr == nil, "spec=%v err=%v", spec, werr)
 		defer delete(ipc)
 

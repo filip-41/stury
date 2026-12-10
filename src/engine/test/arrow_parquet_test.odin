@@ -369,3 +369,62 @@ parquet_exec_scan_parallel_row_groups_and_serial_parity :: proc(t: ^testing.T) {
 	testing.expect_value(t, cr_step.starts, 0)
 	testing.expect_value(t, strings.to_string(step_col.out), strings.to_string(ser_col.out))
 }
+
+// Columnar predicate pushdown must not run when `plan.serial_why` carries side-effecting reasons
+// (`messages`, `halts`, `inputs`, `position`), while pure `column_preds` continue to pre-filter rows.
+@(test)
+columnar_pred_pushdown_serial_why_guard :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	src := transmute([]u8)string(`[{"a":2,"b":10},{"a":3,"b":20}]`)
+	pq_b, _, pq_err := engine.format(src, json.Spec.Json, parquet.Spec.Parquet)
+	testing.expect_value(t, pq_err, nil); defer delete(pq_b)
+	af_b, _, af_err := engine.format(src, json.Spec.Json, arrow.Spec.File)
+	testing.expect_value(t, af_err, nil); defer delete(af_b)
+
+	Eval_Count :: struct { seen: int }
+	eval_cnt :: proc(ctx: rawptr, _: ^tape.Document, _: engine.Record_Meta, _: engine.Emitter) -> engine.Exec_Error {
+		(^Eval_Count)(ctx).seen += 1
+		return .None
+	}
+
+	pred := [1]query.Column_Pred{{column = "a", op = .Eq, literal = query.int_value(1)}}
+	for pair in ([2]struct{data: []u8, spec: engine.Spec}{{pq_b, parquet.Spec.Parquet}, {af_b, arrow.Spec.File}}) {
+		// 1. Pure plan with `.a == 1` pre-filters both non-matching rows (`seen == 0`).
+		pure_plan := query.Plan{
+			main  = query.whole_demand(false, .Identity),
+			hints = {column_preds = pred[:]},
+		}
+		dec_p := engine.decide(&pure_plan, pair.spec, .Elements, {})
+		cnt_p := Eval_Count{}
+		res_p := engine.execute(&pure_plan, &dec_p, pair.data, {eval = eval_cnt, eval_ctx = &cnt_p})
+		testing.expect_value(t, res_p.err, engine.Exec_Error.None)
+		testing.expect_value(t, cnt_p.seen, 0)
+
+		// 2. Plan with `serial_why = {"messages"}` (e.g. `debug`) must NOT pre-filter rows (`seen == 2`).
+		why := [1]string{"messages"}
+		msg_plan := query.Plan{
+			main       = query.whole_demand(false, .Identity),
+			serial_why = why[:],
+			hints      = {column_preds = pred[:]},
+		}
+		dec_m := engine.decide(&msg_plan, pair.spec, .Elements, {})
+		cnt_m := Eval_Count{}
+		res_m := engine.execute(&msg_plan, &dec_m, pair.data, {eval = eval_cnt, eval_ctx = &cnt_m})
+		testing.expect_value(t, res_m.err, engine.Exec_Error.None)
+		testing.expect_value(t, cnt_m.seen, 2)
+
+		// 3. SQL pipeline serial_why (e.g. `"sql order by"`) still permits predicate pushdown (`seen == 0`).
+		sql_why := [1]string{"sql order by"}
+		sql_plan := query.Plan{
+			main       = query.whole_demand(false, .Identity),
+			serial_why = sql_why[:],
+			hints      = {column_preds = pred[:]},
+		}
+		dec_s := engine.decide(&sql_plan, pair.spec, .Elements, {})
+		cnt_s := Eval_Count{}
+		res_s := engine.execute(&sql_plan, &dec_s, pair.data, {eval = eval_cnt, eval_ctx = &cnt_s})
+		testing.expect_value(t, res_s.err, engine.Exec_Error.None)
+		testing.expect_value(t, cnt_s.seen, 0)
+	}
+}
