@@ -26,12 +26,13 @@ Xml_Verify_Pair :: struct {
 Xml_Verify_Scratch :: struct {
 	buf_a: [dynamic]u8,
 	buf_b: [dynamic]u8,
+	buf_c: [dynamic]u8,
 }
 
 @(private)
-xml_reread_verify :: proc(ov: ^Overlay, spec: Spec, out: []u8, opts: Edit_Options, allocator: runtime.Allocator) -> Edit_Error {
+xml_reread_verify :: proc(ov: ^Overlay, spec: Spec, out: []u8, opts: Edit_Options, allocator: runtime.Allocator) -> (tree_mismatch: bool, err: Edit_Error) {
 	if ov == nil || ov.base == nil || len(ov.base.nodes) == 0 {
-		return nil
+		return false, nil
 	}
 	bopts := Options{budget = opts.budget}
 	if bopts.budget.depth != 0 && bopts.budget.depth < 256 {
@@ -40,38 +41,40 @@ xml_reread_verify :: proc(ov: ^Overlay, spec: Spec, out: []u8, opts: Edit_Option
 	built, berr := build(out, spec, bopts, allocator)
 	if berr != nil {
 		if aerr, is_oom := berr.(runtime.Allocator_Error); is_oom {
-			return aerr
+			return false, aerr
 		}
-		return edit.refuse(.Invalid_Result, "edited output failed XML parse")
+		return true, edit.refuse(.Invalid_Result, "edited output failed XML parse")
 	}
 	defer tape.destroy_document(&built)
 
 	root_h := edit.ensure_root(ov) or_return
 	exp, merr := edit.materialize_subtree(ov, root_h, tape.ROOT, {flags = {.Attributes}}, allocator)
 	if merr != nil {
-		return merr
+		return false, merr
 	}
 	defer tape.destroy_document(&exp)
 
 	sc := Xml_Verify_Scratch{
 		buf_a = make([dynamic]u8, 0, 128, allocator) or_return,
 		buf_b = make([dynamic]u8, 0, 128, allocator) or_return,
+		buf_c = make([dynamic]u8, 0, 128, allocator) or_return,
 	}
 	defer {
 		delete(sc.buf_a)
 		delete(sc.buf_b)
+		delete(sc.buf_c)
 	}
 	ok := xml_verify_docs(&exp, &built, &sc, allocator) or_return
 	if !ok {
-		return edit.refuse(.Invalid_Result, "edited XML reads back as a different tree structure")
+		return true, edit.refuse(.Invalid_Result, "edited XML reads back as a different tree structure")
 	}
 	if xml_has_xmlns_edit(ov) {
 		ns_ok := xml_verify_namespaces(ov, &built, &sc, allocator) or_return
 		if !ns_ok {
-			return edit.refuse(.Invalid_Result, "edited XML changes namespace semantics")
+			return false, edit.refuse(.Invalid_Result, "edited XML changes namespace semantics")
 		}
 	}
-	return nil
+	return false, nil
 }
 
 @(private = "file")
@@ -212,7 +215,25 @@ xml_verify_docs :: proc(exp, built: ^tape.Document, sc: ^Xml_Verify_Scratch, all
 				append(&work, Xml_Verify_Pair{ea = ekvs[0].node, ba = it.ba, skip_attrs = true}) or_return
 				continue
 			}
-			return false, nil
+			// Adjacent `#text` runs (e.g. after deleting an intervening element) coalesce in XML readback.
+			clear(&sc.buf_c)
+			has_raw := false
+			for kv in ekvs {
+				if kv.key != tape.TEXT_KEY { return false, nil }
+				kn := exp.nodes[kv.node]
+				if kn.kind == .Plain {
+					has_raw = true
+					continue
+				}
+				if kn.kind >= .Array { return false, nil }
+				t := xml_node_scalar_text(exp, kv.node, &sc.buf_a) or_return
+				append(&sc.buf_c, t) or_return
+			}
+			if !has_raw {
+				bt := xml_node_scalar_text(built, it.ba, &sc.buf_b) or_return
+				if string(sc.buf_c[:]) != bt { return false, nil }
+			}
+			continue
 		}
 		if en.kind < .Array && bn.kind < .Array {
 			et := xml_node_scalar_text(exp, it.ea, &sc.buf_a) or_return
@@ -282,8 +303,30 @@ xml_verify_docs :: proc(exp, built: ^tape.Document, sc: ^Xml_Verify_Scratch, all
 				g.used += 1
 			} else {
 				if si >= len(seq_exp) || seq_exp[si].key != bkv.key { return false, nil }
-				append(&work, Xml_Verify_Pair{ea = seq_exp[si].node, ba = bkv.node}) or_return
-				si += 1
+				if bkv.key == tape.TEXT_KEY && si + 1 < len(seq_exp) && seq_exp[si + 1].key == tape.TEXT_KEY {
+					if built.nodes[bkv.node].kind >= .Array { return false, nil }
+					clear(&sc.buf_c)
+					has_raw := false
+					for si < len(seq_exp) && seq_exp[si].key == tape.TEXT_KEY {
+						en_t := exp.nodes[seq_exp[si].node]
+						if en_t.kind == .Plain {
+							has_raw = true
+						} else if en_t.kind >= .Array {
+							return false, nil
+						} else {
+							t := xml_node_scalar_text(exp, seq_exp[si].node, &sc.buf_a) or_return
+							append(&sc.buf_c, t) or_return
+						}
+						si += 1
+					}
+					if !has_raw {
+						bt := xml_node_scalar_text(built, bkv.node, &sc.buf_b) or_return
+						if string(sc.buf_c[:]) != bt { return false, nil }
+					}
+				} else {
+					append(&work, Xml_Verify_Pair{ea = seq_exp[si].node, ba = bkv.node}) or_return
+					si += 1
+				}
 			}
 		}
 		if si != len(seq_exp) { return false, nil }

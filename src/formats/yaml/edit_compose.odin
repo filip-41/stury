@@ -269,7 +269,7 @@ place :: proc(cx: ^Cx, v: u32, t_in: []u8, sh_in: Text_Shape, subtree_only_in :=
 	if need_prefix_space { append(&b, ' ') or_return }
 
 	from := lo
-	first := edit.first_on_line(src, lo)
+	first := yaml_first_on_line(src, lo)
 	placed_col := false
 	switch {
 	case p == NIL:
@@ -364,13 +364,13 @@ place_value :: proc(cx: ^Cx, b: ^[dynamic]u8, v: u32, t: []u8, sh: Text_Shape) -
 		return lo, false, true, nil
 	}
 	if sh.form == .Block {
-		if edit.first_on_line(src, lo) {
+		if yaml_first_on_line(src, lo) {
 			from = indent_end(src, lo)
 			put_spaces_to(b, int(lo - from)) or_return
 			put_lines(cx, b, t, column_of(src, lo)) or_return
 			return from, false, from != lo, nil
 		}
-		if explicit && edit.first_on_line(src, colon) && edit.line_start(src, colon) == edit.line_start(src, lo) && lead_end(src, lo) == colon + 1 {
+		if explicit && yaml_first_on_line(src, colon) && yaml_line_start(src, colon) == yaml_line_start(src, lo) && lead_end(src, lo) == colon + 1 {
 			put_lines(cx, b, t, column_of(src, lo)) or_return
 			return lo, false, false, nil
 		}
@@ -511,7 +511,7 @@ emit_anchor_as_alias :: proc(cx: ^Cx, a: u32, name: string) -> Edit_Error {
 	append(&b, name) or_return
 	if is_block(cx, a) {
 		for f in tape.facts_of(cx.doc, tape.Node_Index(a)) {
-			if f.kind == .Comment_Inline && edit.line_start(cx.src, f.lo) == edit.line_start(cx.src, old_lo) {
+			if f.kind == .Comment_Inline && yaml_line_start(cx.src, f.lo) == yaml_line_start(cx.src, old_lo) {
 				append(&b, ' ') or_return
 				append(&b, ..cx.src[f.lo : f.lo + u64(f.n)]) or_return
 				break

@@ -858,4 +858,42 @@ multi_run_text_direct_overlay_guard_and_indexed_edit :: proc(t: ^testing.T) {
 	testing.expect_value(t, out, "<p>X<b>b</b>c</p>")
 }
 
+@(test)
+html_edit_delete_mixed_content_child_and_attr_swap :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// 1. Deleting child element in mixed content collapses `<p>` to scalar text or coalesces adjacent `#text`.
+	cases := [?][2]string{
+		{"<p>a<b>b</b></p>", "<p>a</p>"},
+		{"<p>a<b>b</b>c</p>", "<p>ac</p>"},
+		{"<p>a<b>b</b>c<i>d</i></p>", "<p>ac<i>d</i></p>"},
+		{"<p><b>b</b></p>", "<p></p>"},
+	}
+	for c in cases {
+		out, err := edited(c[0], proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+			hp := edit.handle_for_base(ov, at_node(d, "p")) or_return
+			return edit.del_member(ov, hp, "b")
+		})
+		testing.expectf(t, err == nil, "delete b in %q failed: %v", c[0], err)
+		testing.expect_value(t, out, c[1])
+	}
+
+	// 2. Swapping repeated sibling elements with attributes moves attributes with elements.
+	out, err := edited(`<div><v a="1">1</v><v a="2">2</v></div>`, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		div_n := at_node(d, "div")
+		it, p, _ := tape.children(tape.Reader{doc = d}, div_n, context.temp_allocator, .Group)
+		defer tape.destroy_children(&it)
+		if p != .Found { return edit.refuse(.Bad_Handle, "missing div children") }
+		_, v0, _ := tape.next_child(tape.Reader{doc = d}, &it, .Group)
+		_, v1, _ := tape.next_child(tape.Reader{doc = d}, &it, .Group)
+		h0 := edit.handle_for_base(ov, v0) or_return
+		h1 := edit.handle_for_base(ov, v1) or_return
+		edit.set(ov, h0, edit.val_base_ref(v1)) or_return
+		return edit.set(ov, h1, edit.val_base_ref(v0))
+	})
+	testing.expectf(t, err == nil, "HTML attr swap failed: %v", err)
+	testing.expect_value(t, out, `<div><v a="2">2</v><v a="1">1</v></div>`)
+}
+
 

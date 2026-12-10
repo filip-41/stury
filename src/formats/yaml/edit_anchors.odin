@@ -317,7 +317,7 @@ strip_anchor_fact :: proc(cx: ^Cx, v: u32, f: tape.Fact) -> Edit_Error {
 	p := cx.parent[v]
 	if is_block(cx, v) && p != NIL && cx.doc.nodes[p].kind == .Object {
 		colon := colon_after(src, cx.hi[v - 1])
-		if edit.line_start(src, f.lo) == edit.line_start(src, colon) {
+		if yaml_line_start(src, f.lo) == yaml_line_start(src, colon) {
 			add_splice(cx, lead_end(src, f.lo), f.lo + u64(f.n), nil, f.node, false) or_return
 			for i in before_len ..< len(cx.splices) { cx.splices[i].flags += {.Rewritten} }
 			return nil

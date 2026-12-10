@@ -36,7 +36,7 @@ flow_text :: proc(cx: ^Cx, at: u32, t: []u8, sh: Text_Shape) -> (out: []u8, err:
 	if bytes.index_byte(text, '\n') < 0 { return text, nil }
 	top := at
 	for p := cx.parent[top]; p != NIL && (.Flow in cx.flags[p]); p = cx.parent[p] { top = p }
-	from := edit.line_start(cx.src, cx.lo[top])
+	from := yaml_line_start(cx.src, cx.lo[top])
 	ind := 0
 	for from + u64(ind) < u64(len(cx.src)) && cx.src[from + u64(ind)] == ' ' { ind += 1 }
 	b := make([dynamic]u8, 0, len(text) + 16, cx.a) or_return
@@ -126,7 +126,7 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 			for raw, pos in d.order { ordered[pos] = ins_texts[int(raw)] }
 			emit_texts = ordered
 		}
-		close_indent := edit.line_indent(src, c_lo)
+		close_indent := yaml_line_indent(src, c_lo)
 		b := make([dynamic]u8, 0, 64, cx.a) or_return
 		for txt, i in emit_texts {
 			if i > 0 {
@@ -140,16 +140,16 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 	}
 
 	sep := detect_flow_sep(src, items)
-	item_lines := edit.first_on_line(src, items[0].start)
-	item_indent := edit.line_indent(src, items[0].start)
+	item_lines := yaml_first_on_line(src, items[0].start)
+	item_indent := yaml_line_indent(src, items[0].start)
 
 	if has_order {
 		item_lo := make([]u64, num_base, cx.a) or_return
 		item_hi := make([]u64, num_base, cx.a) or_return
-		one_per_line := multiline && item_lines && edit.first_on_line(src, inner_hi)
+		one_per_line := multiline && item_lines && yaml_first_on_line(src, inner_hi)
 		if one_per_line {
 			for it in items[1:] {
-				if !edit.first_on_line(src, it.start) {
+				if !yaml_first_on_line(src, it.start) {
 					one_per_line = false
 					break
 				}
@@ -162,10 +162,10 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 				continue
 			}
 			bound := edit.next_line(src, items[k - 1].end) if k > 0 else open_next
-			item_ls := edit.line_start(src, it.start)
+			item_ls := yaml_line_start(src, it.start)
 			head_lo := item_ls
 			for head_lo > bound {
-				prev_ls := edit.line_start(src, head_lo - 1)
+				prev_ls := yaml_line_start(src, head_lo - 1)
 				if prev_ls < bound { break }
 				if pq := edit.skip_hws(src, prev_ls, head_lo); pq < head_lo && src[pq] == '#' {
 					head_lo = prev_ls
@@ -277,10 +277,10 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 		del_lo, del_hi := it.start, it.end
 		// Include leading `#` comment lines owned by this flow item when siblings survive
 		// (so deleted item comments never reattach to the next sibling).
-		if last_surv >= 0 && item_lines && edit.first_on_line(src, del_lo) {
-			head_ls := edit.line_start(src, del_lo)
+		if last_surv >= 0 && item_lines && yaml_first_on_line(src, del_lo) {
+			head_ls := yaml_line_start(src, del_lo)
 			for head_ls > prev_bound {
-				prev_ls := edit.line_start(src, head_ls - 1)
+				prev_ls := yaml_line_start(src, head_ls - 1)
 				if prev_ls < prev_bound { break }
 				pq := prev_ls
 				for pq < head_ls && (src[pq] == ' ' || src[pq] == '\t') { pq += 1 }
@@ -301,7 +301,7 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 				del_hi = u64(cp) + 1
 			}
 		}
-		if item_lines && edit.first_on_line(src, del_lo) {
+		if item_lines && yaml_first_on_line(src, del_lo) {
 			q := del_hi
 			for q < bound && (src[q] == ' ' || src[q] == '\t') { q += 1 }
 			// Include inline `#` comment on the deleted item's line.
@@ -309,7 +309,7 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 				for q < bound && src[q] != '\n' && src[q] != '\r' { q += 1 }
 			}
 			for q < bound && (src[q] == ' ' || src[q] == '\t' || src[q] == '\r') { q += 1 }
-			if q < bound && src[q] == '\n' { del_lo, del_hi = edit.line_start(src, del_lo), q + 1 }
+			if q < bound && src[q] == '\n' { del_lo, del_hi = yaml_line_start(src, del_lo), q + 1 }
 		} else {
 			for del_hi < bound && (src[del_hi] == ' ' || src[del_hi] == '\t') { del_hi += 1 }
 			if del_hi < bound && src[del_hi] == '#' {
@@ -366,8 +366,8 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 		add_splice(cx, ins_pos, ins_pos, b[:], tape.Node_Index(c), false) or_return
 	} else if has_tail_ins {
 		b := make([dynamic]u8, 0, 64, cx.a) or_return
-		use_lines := item_lines && edit.first_on_line(src, inner_hi)
-		ins_pos := edit.line_start(src, inner_hi) if use_lines else inner_hi
+		use_lines := item_lines && yaml_first_on_line(src, inner_hi)
+		ins_pos := yaml_line_start(src, inner_hi) if use_lines else inner_hi
 		for ins_i, idx in slots[num_base] {
 			if use_lines {
 				if idx > 0 { append(&b, ',') or_return; append(&b, cx.eol) or_return }

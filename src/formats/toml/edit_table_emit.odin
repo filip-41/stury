@@ -231,6 +231,7 @@ emit_toml_table_inserts :: proc(
 			}
 			if len(scalar_batch) > 0 {
 				append_toml_line_splice(cx, impl_pos, scalar_batch[:], base_c, end_insert = true) or_return
+				record_emitted_header(cx, fr.path_pref, impl_pos, base_c, true) or_return
 			} else {
 				delete(scalar_batch)
 			}

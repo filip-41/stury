@@ -41,12 +41,98 @@ commit :: proc(
 		validate       = nil,
 		data           = nil,
 	}
-	res = markup.commit(ov, &mspec, opts, allocator) or_return
-	if rerr := xml_reread_verify(ov, resolved, res.bytes, opts, allocator); rerr != nil {
+	sync_state: edit.Base_Ref_Attr_Sync
+	edit.sync_base_ref_attrs(&sync_state, ov, false, allocator) or_return
+	cerr: Edit_Error
+	res, cerr = markup.commit(ov, &mspec, opts, allocator)
+	edit.restore_base_ref_attrs(ov, &sync_state)
+	if cerr != nil {
+		if opts.reflow {
+			if ref, is_ref := cerr.(edit.Refusal); is_ref && ref.kind == .Layout_Reflow_Needed {
+				return xml_commit_reflow(ov, resolved, opts, allocator)
+			}
+		}
+		return {}, cerr
+	}
+	tree_mismatch, rerr := xml_reread_verify(ov, resolved, res.bytes, opts, allocator)
+	if rerr != nil {
 		edit.destroy_commit_result(&res)
+		if opts.reflow && tree_mismatch {
+			return xml_commit_reflow(ov, resolved, opts, allocator)
+		}
 		return {}, rerr
 	}
 	return res, nil
+}
+
+// Full-document XML reflow fallback when `opts.reflow == true` and surgical splicing cannot preserve
+// structural equivalence (e.g. complex mixed-content or repeated-element reorders).
+@(private = "file")
+xml_commit_reflow :: proc(ov: ^Overlay, spec: Spec, opts: Edit_Options, allocator: runtime.Allocator) -> (res: Commit_Result, err: Edit_Error) {
+	if ov == nil || ov.base == nil {
+		return {}, edit.refuse(.No_Document, "overlay has no document")
+	}
+	root_h := edit.ensure_root(ov) or_return
+	if edit.node_kind(ov, root_h) != .Object {
+		return {}, edit.refuse(.Root_Shape, "markup document root must have exactly one root element", tape.ROOT)
+	}
+	tmp_doc := edit.materialize_subtree(ov, root_h, tape.ROOT, {
+		flags         = {.Attributes, .Include_Root_Comments, .Include_Root_Foot},
+		target_format = as(spec),
+	}, allocator) or_return
+	defer tape.destroy_document(&tmp_doc)
+
+	for nd in tmp_doc.nodes {
+		if nd.role == .Key {
+			kname := tape.span_bytes(&tmp_doc, nd.lo, nd.n)
+			if string(kname) != tape.TEXT_KEY && !xml_is_name_bytes(kname) {
+				return {}, edit.refuse(.Bad_Name, "invalid XML element name")
+			}
+		}
+	}
+	for f in tmp_doc.facts {
+		if f.kind == .Attribute {
+			kt, _ := tape.attribute(&tmp_doc, f)
+			if !xml_is_name_bytes(tape.span_bytes(&tmp_doc, kt.lo, kt.n)) {
+				return {}, edit.refuse(.Bad_Name, "invalid XML attribute name")
+			}
+		}
+	}
+	encoded, dropped, werr := write_materialized(&tmp_doc, allocator)
+	if werr != nil {
+		return {}, edit.convert_write_error(werr, ops_write.Refused, "value cannot be spelled in XML", "XML write failed")
+	}
+	if _, rerr := xml_reread_verify(ov, spec, encoded, opts, allocator); rerr != nil {
+		delete(encoded, allocator)
+		return {}, rerr
+	}
+	splices, serr := make([]edit.Splice_Record, 1, allocator)
+	if serr != nil {
+		delete(encoded, allocator)
+		return {}, serr
+	}
+	rewritten, rarr_err := make([]edit.Byte_Range, 1, allocator)
+	if rarr_err != nil {
+		delete(encoded, allocator)
+		delete(splices, allocator)
+		return {}, rarr_err
+	}
+	splices[0] = {
+		base_node   = tape.ROOT,
+		src_lo      = 0,
+		src_hi      = u64(len(ov.base.src)),
+		dst_lo      = 0,
+		dst_hi      = u64(len(encoded)),
+		full_rewalk = true,
+	}
+	rewritten[0] = {lo = 0, hi = u64(len(encoded))}
+	return Commit_Result{
+		bytes     = encoded,
+		dropped   = dropped,
+		rewritten = rewritten,
+		splices   = splices,
+		allocator = allocator,
+	}, nil
 }
 
 commit_document :: proc(

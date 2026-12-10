@@ -734,3 +734,81 @@ xml_edit_namespace_semantics_guard :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+xml_edit_mixed_text_coalesce_and_attr_swap_reflow :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// 1. Deleting an element between adjacent `#text` runs (`<r><p>a<b>b</b>c</p></r>` -> `<r><p>ac</p></r>`)
+	//    verifies cleanly both with and without `reflow = true`.
+	for reflow in ([?]bool{false, true}) {
+		src := transmute([]u8)string(`<r><p>a<b>b</b>c</p></r>`)
+		doc, berr := xml.build(src, .Xml, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: xml.Overlay
+		testing.expect_value(t, xml.edit_init(&ov, &doc, alloc), nil)
+		defer xml.edit_destroy(&ov)
+		testing.expect_value(t, edit.del_path(&ov, {tape.Name("r"), tape.Name("p"), tape.Name("b")}), nil)
+
+		res, cerr := xml.commit(&ov, .Xml, {reflow = reflow}, alloc)
+		testing.expectf(t, cerr == nil, "mixed text delete (reflow=%v): %v", reflow, cerr)
+		if cerr == nil {
+			defer edit.destroy_commit_result(&res)
+			testing.expect_value(t, string(res.bytes), `<r><p>ac</p></r>`)
+		}
+	}
+
+	// 2. Deleting an element between `#text` runs when another element survives (`<r><p>a<b>b</b>c<i>d</i></p></r>` -> `<r><p>ac<i>d</i></p></r>`).
+	{
+		src := transmute([]u8)string(`<r><p>a<b>b</b>c<i>d</i></p></r>`)
+		doc, berr := xml.build(src, .Xml, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: xml.Overlay
+		testing.expect_value(t, xml.edit_init(&ov, &doc, alloc), nil)
+		defer xml.edit_destroy(&ov)
+		testing.expect_value(t, edit.del_path(&ov, {tape.Name("r"), tape.Name("p"), tape.Name("b")}), nil)
+
+		res, cerr := xml.commit(&ov, .Xml, {}, alloc)
+		testing.expectf(t, cerr == nil, "mixed text delete with surviving sibling: %v", cerr)
+		if cerr == nil {
+			defer edit.destroy_commit_result(&res)
+			testing.expect_value(t, string(res.bytes), `<r><p>ac<i>d</i></p></r>`)
+		}
+	}
+
+	// 3. Reversing repeated elements with attributes via cross-element `Base_Ref` moves attributes with elements
+	//    while preserving sibling processing instructions byte-for-byte.
+	for reflow in ([?]bool{false, true}) {
+		src := transmute([]u8)string(`<r><?pi x?><v a="1">1</v><v a="2">2</v></r>`)
+		doc, berr := xml.build(src, .Xml, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		r_node, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "r")
+		it, p, _ := tape.children(tape.Reader{doc = &doc}, r_node, alloc, .Group)
+		defer tape.destroy_children(&it)
+		testing.expect_value(t, p, tape.Presence.Found)
+		_, v0, _ := tape.next_child(tape.Reader{doc = &doc}, &it, .Group)
+		_, v1, _ := tape.next_child(tape.Reader{doc = &doc}, &it, .Group)
+
+		ov: xml.Overlay
+		testing.expect_value(t, xml.edit_init(&ov, &doc, alloc), nil)
+		defer xml.edit_destroy(&ov)
+		h0, _ := edit.handle_for_base(&ov, v0)
+		h1, _ := edit.handle_for_base(&ov, v1)
+		testing.expect_value(t, edit.set(&ov, h0, edit.val_base_ref(v1)), nil)
+		testing.expect_value(t, edit.set(&ov, h1, edit.val_base_ref(v0)), nil)
+
+		res, cerr := xml.commit(&ov, .Xml, {reflow = reflow}, alloc)
+		testing.expectf(t, cerr == nil, "XML repeated-element attr swap (reflow=%v): %v", reflow, cerr)
+		if cerr == nil {
+			defer edit.destroy_commit_result(&res)
+			testing.expect_value(t, string(res.bytes), `<r><?pi x?><v a="2">2</v><v a="1">1</v></r>`)
+		}
+	}
+}

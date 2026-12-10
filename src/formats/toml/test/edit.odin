@@ -1673,3 +1673,124 @@ toml_edit_clear_ancestor_style :: proc(t: ^testing.T) {
 	defer edit.destroy_commit_result(&res)
 	testing.expect_value(t, string(res.bytes), "lit = \"hello\"\nhex = 255\noct = 63\nbin = 5\nnum = 1_000\nbas = \"hi\"\n")
 }
+
+@(test)
+toml_edit_empty_array_of_tables_keeps_key :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	Case :: struct {
+		src:  string,
+		path: []tape.Step,
+		want: string,
+	}
+	cases := [?]Case{
+		// Standalone root AoT -> `list = []`.
+		{"[[list]]\na = 1\n", {tape.Name("list")}, "list = []\n"},
+		// Root scalar + AoT -> keeps scalar and emits `list = []`.
+		{"keep = 1\n[[list]]\na = 1\n", {tape.Name("list")}, "keep = 1\nlist = []\n"},
+		// Foreign `[other]` before root `[[list]]` -> `list = []` lands at root before `[other]`.
+		{"[other]\nx = 1\n\n[[list]]\na = 1\n", {tape.Name("list")}, "list = []\n[other]\nx = 1\n"},
+		// Explicit `[parent]` header -> `list = []` lands inside `[parent]`.
+		{"[parent]\nx = 1\n\n[[parent.list]]\na = 1\n", {tape.Name("parent"), tape.Name("list")}, "[parent]\nx = 1\nlist = []\n"},
+		// Implicit super-table `[[parent.list]]` -> emits `[parent]\nlist = []\n`.
+		{"[[parent.list]]\na = 1\n", {tape.Name("parent"), tape.Name("list")}, "[parent]\nlist = []\n"},
+		// Dotted parent `parent.x = 1` -> emits `parent.list = []` (never invalid `[parent]` reopen).
+		{"parent.x = 1\n\n[[parent.list]]\na = 1\n", {tape.Name("parent"), tape.Name("list")}, "parent.x = 1\nparent.list = []\n"},
+		// Nested AoT inside outer AoT element -> emits `sub = []` inside that outer element.
+		{"[[items]]\nname = \"a\"\n[[items.sub]]\nk = 1\n\n[[items]]\nname = \"b\"\n[[items.sub]]\nk = 2\n",
+			{tape.Name("items"), tape.Index(0), tape.Name("sub")},
+			"[[items]]\nname = \"a\"\nsub = []\n[[items]]\nname = \"b\"\n[[items.sub]]\nk = 2\n"},
+	}
+
+	follow :: proc(doc: ^tape.Document, path: []tape.Step) -> (tape.Node_Index, tape.Presence) {
+		r := tape.Reader{doc = doc}
+		cur := tape.ROOT
+		for s in path {
+			p: tape.Presence
+			#partial switch st in s {
+			case tape.Name:  cur, p = tape.member(r, cur, string(st))
+			case tape.Index: cur, p = tape.element(r, cur, int(st))
+			case:            return tape.NO_NODE, .Missing
+			}
+			if p != .Found { return tape.NO_NODE, p }
+		}
+		return cur, .Found
+	}
+
+	for c in cases {
+		// 1. Via `del_element` (Container_Delta emptying all elements, as `reconcile_overlay` produces for `.list = []`).
+		{
+			doc, berr := toml.build(transmute([]u8)c.src, .Toml_1_0, {}, alloc)
+			testing.expect_value(t, berr, nil)
+			defer tape.destroy_document(&doc)
+
+			ov: toml.Overlay
+			testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+			defer toml.edit_destroy(&ov)
+			target_n, p := follow(&doc, c.path)
+			testing.expect_value(t, p, tape.Presence.Found)
+			th, herr := edit.handle_for_base(&ov, target_n)
+			testing.expect_value(t, herr, nil)
+			testing.expect_value(t, edit.del_element(&ov, th, 0), nil)
+
+			res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+			testing.expectf(t, cerr == nil, "del_element empty AoT failed for %q: %v", c.src, cerr)
+			defer edit.destroy_commit_result(&res)
+			testing.expect_value(t, string(res.bytes), c.want)
+
+			rebuilt, rerr := toml.build(res.bytes, .Toml_1_0, {}, alloc)
+			testing.expectf(t, rerr == nil, "rebuilt TOML invalid: %q", string(res.bytes))
+			defer tape.destroy_document(&rebuilt)
+			rn, rp := follow(&rebuilt, c.path)
+			testing.expect_value(t, rp, tape.Presence.Found)
+			testing.expect_value(t, rebuilt.nodes[rn].kind, tape.Kind.Array)
+			testing.expect_value(t, tape.child_count(&rebuilt, rn, rebuilt.nodes[rn]), 0)
+		}
+
+		// 2. Via direct `edit.set_path` with `edit.val_array()`.
+		{
+			doc, berr := toml.build(transmute([]u8)c.src, .Toml_1_0, {}, alloc)
+			testing.expect_value(t, berr, nil)
+			defer tape.destroy_document(&doc)
+
+			ov: toml.Overlay
+			testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+			defer toml.edit_destroy(&ov)
+			_, serr := edit.set_path(&ov, c.path, edit.val_array())
+			testing.expect_value(t, serr, nil)
+
+			res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+			testing.expectf(t, cerr == nil, "set_path empty AoT failed for %q: %v", c.src, cerr)
+			defer edit.destroy_commit_result(&res)
+			testing.expect_value(t, string(res.bytes), c.want)
+		}
+	}
+
+	// Emptying two sibling implicit AoTs under the same parent emits one `[parent]` header without overlap.
+	{
+		src := transmute([]u8)string("[[parent.a]]\nx = 1\n\n[[parent.b]]\ny = 2\n")
+		doc, berr := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov)
+		_, e1 := edit.set_path(&ov, {tape.Name("parent"), tape.Name("a")}, edit.val_array())
+		_, e2 := edit.set_path(&ov, {tape.Name("parent"), tape.Name("b")}, edit.val_array())
+		testing.expect(t, e1 == nil && e2 == nil)
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		testing.expectf(t, cerr == nil, "two sibling implicit AoTs failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		rebuilt, rerr := toml.build(res.bytes, .Toml_1_0, {}, alloc)
+		testing.expectf(t, rerr == nil, "invalid TOML: %q", string(res.bytes))
+		defer tape.destroy_document(&rebuilt)
+		an, ap := follow(&rebuilt, []tape.Step{tape.Name("parent"), tape.Name("a")})
+		bn, bp := follow(&rebuilt, []tape.Step{tape.Name("parent"), tape.Name("b")})
+		testing.expect(t, ap == .Found && bp == .Found)
+		testing.expect(t, rebuilt.nodes[an].kind == .Array && tape.child_count(&rebuilt, an, rebuilt.nodes[an]) == 0)
+		testing.expect(t, rebuilt.nodes[bn].kind == .Array && tape.child_count(&rebuilt, bn, rebuilt.nodes[bn]) == 0)
+	}
+}

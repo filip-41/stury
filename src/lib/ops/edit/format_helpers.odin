@@ -1,6 +1,8 @@
 package edit
 
 import "base:runtime"
+import "core:container/handle_map"
+import "core:strings"
 import "stury:lib/core/tape"
 
 // Shared format-edit helpers deduplicating spec resolution, write-error mapping,
@@ -161,5 +163,146 @@ make_struct_emit :: #force_inline proc "contextless" (
 		}
 		dropped^ = cx.dropped
 		return nil
+	}
+}
+
+@(private = "file")
+Saved_Node_Facts :: struct {
+	h:         Handle,
+	old_facts: [dynamic]Fact_Override,
+}
+
+Base_Ref_Attr_Sync :: struct {
+	arena:          ^runtime.Arena,
+	backing:        runtime.Allocator,
+	saved:          [dynamic]Saved_Node_Facts,
+	old_structural: bool,
+	old_present:    tape.Facts,
+	synced:         bool,
+}
+
+@(private = "file")
+attr_name_eq :: proc "contextless" (a, b: string, case_fold: bool) -> bool {
+	if !case_fold { return a == b }
+	if len(a) != len(b) { return false }
+	ab, bb := transmute([]u8)a, transmute([]u8)b
+	for i in 0 ..< len(ab) {
+		ca, cb := ab[i], bb[i]
+		if ca >= 'A' && ca <= 'Z' { ca |= 0x20 }
+		if cb >= 'A' && cb <= 'Z' { cb |= 0x20 }
+		if ca != cb { return false }
+	}
+	return true
+}
+
+// Temporarily mirrors attribute differences from `n.val.base_ref` onto `n.facts` for cross-element
+// `Base_Ref` replacements so surgical markup commits carry attributes with moved elements (e.g. `.v |= reverse`).
+@(require_results)
+sync_base_ref_attrs :: proc(st: ^Base_Ref_Attr_Sync, ov: ^Overlay, case_fold: bool, allocator: runtime.Allocator) -> (err: Error) {
+	st^ = {}
+	if ov == nil || ov.base == nil || !ov.dirty { return nil }
+	doc := ov.base
+	if .Attribute not_in doc.present { return nil }
+	st.old_structural = ov.has_structural
+	st.old_present = ov.present
+	st.backing = allocator
+	defer if err != nil { restore_base_ref_attrs(ov, st) }
+
+	Attr_Pair :: struct { k, v: string }
+	collect :: proc(doc: ^tape.Document, node: tape.Node_Index, buf: ^[dynamic]u8, sc: runtime.Allocator) -> (out: [dynamic]Attr_Pair, err: runtime.Allocator_Error) {
+		out = make([dynamic]Attr_Pair, 0, 4, sc) or_return
+		for bf in tape.facts_of(doc, node) {
+			if bf.kind != .Attribute { continue }
+			kt, vt := tape.attribute(doc, bf)
+			ks, kst := tape.decode_text_into(doc, kt, buf)
+			if kst == .Out_Of_Memory { return out, .Out_Of_Memory }
+			if kst != .Ok { continue }
+			k_copy := strings.clone(ks, sc) or_return
+			vs, vst := tape.decode_text_into(doc, vt, buf)
+			if vst == .Out_Of_Memory { return out, .Out_Of_Memory }
+			if vst != .Ok { continue }
+			v_copy := strings.clone(vs, sc) or_return
+			append(&out, Attr_Pair{k_copy, v_copy}) or_return
+		}
+		return out, nil
+	}
+	find_attr :: proc "contextless" (attrs: []Attr_Pair, name: string, case_fold: bool) -> (string, bool) {
+		for a in attrs {
+			if attr_name_eq(a.k, name, case_fold) { return a.v, true }
+		}
+		return "", false
+	}
+	has_override :: proc "contextless" (facts: []Fact_Override, name: string, case_fold: bool) -> bool {
+		for f in facts {
+			if f.kind == .Attribute && attr_name_eq(f.attr, name, case_fold) { return true }
+		}
+		return false
+	}
+
+	it := handle_map.dynamic_iterator_make(&ov.nodes)
+	for n in dynamic_iter_next(&it) {
+		if !n.has_edits || n.state != .Replaced || n.val.kind != .Base_Ref { continue }
+		bv, rv := n.base, n.val.base_ref
+		if bv == tape.NO_NODE || bv == tape.ROOT || rv == tape.NO_NODE || rv == tape.ROOT || bv == rv { continue }
+		if uint(bv) >= uint(len(doc.nodes)) || uint(rv) >= uint(len(doc.nodes)) { continue }
+		if tape.is_text_key(doc.nodes[bv - 1]) || tape.is_text_key(doc.nodes[rv - 1]) { continue }
+
+		if st.arena == nil {
+			ar := new(runtime.Arena, allocator) or_return
+			if ierr := runtime.arena_init(ar, 2048, allocator); ierr != nil {
+				free(ar, allocator)
+				return ierr
+			}
+			st.arena = ar
+			st.saved = make([dynamic]Saved_Node_Facts, 0, 4, runtime.arena_allocator(ar)) or_return
+		}
+		sc := runtime.arena_allocator(st.arena)
+		buf := make([dynamic]u8, 0, 64, sc) or_return
+		base_attrs := collect(doc, bv, &buf, sc) or_return
+		ref_attrs := collect(doc, rv, &buf, sc) or_return
+		if len(base_attrs) == 0 && len(ref_attrs) == 0 { continue }
+
+		nf := make([dynamic]Fact_Override, len(n.facts), len(n.facts) + len(base_attrs) + len(ref_attrs), sc) or_return
+		copy(nf[:], n.facts[:])
+		for ba in base_attrs {
+			if has_override(n.facts[:], ba.k, case_fold) { continue }
+			if _, in_ref := find_attr(ref_attrs[:], ba.k, case_fold); !in_ref {
+				append(&nf, Fact_Override{kind = .Attribute, attr = ba.k, deleted = true}) or_return
+			}
+		}
+		for ra in ref_attrs {
+			if has_override(n.facts[:], ra.k, case_fold) { continue }
+			if bv_val, in_base := find_attr(base_attrs[:], ra.k, case_fold); !in_base || bv_val != ra.v {
+				vals := make([]string, 1, sc) or_return
+				vals[0] = ra.v
+				append(&nf, Fact_Override{kind = .Attribute, attr = ra.k, values = vals}) or_return
+			}
+		}
+		if len(nf) > len(n.facts) {
+			append(&st.saved, Saved_Node_Facts{h = n.handle, old_facts = n.facts}) or_return
+			n.facts = nf
+			ov.has_structural = true
+			ov.present += {.Attribute}
+			st.synced = true
+		}
+	}
+	return nil
+}
+
+restore_base_ref_attrs :: proc(ov: ^Overlay, st: ^Base_Ref_Attr_Sync) {
+	if st.synced {
+		for sf in st.saved {
+			if n, ok := get_node(ov, sf.h); ok {
+				n.facts = sf.old_facts
+			}
+		}
+		ov.has_structural = st.old_structural
+		ov.present = st.old_present
+		st.synced = false
+	}
+	if st.arena != nil {
+		runtime.arena_destroy(st.arena)
+		free(st.arena, st.backing)
+		st.arena = nil
 	}
 }

@@ -1724,3 +1724,88 @@ json5_edit_clear_ancestor_style :: proc(t: ^testing.T) {
 	defer edit.destroy_commit_result(&res)
 	testing.expect_value(t, string(res.bytes), "{a: \"hello\", h: 16, sh: 16, d: 42}\n")
 }
+
+@(test)
+json5_edit_hex_case_preserved_across_repeated_edits :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// 1. Repeated edit `0xFF -> 0x10 -> 0xFF` infers uppercase from sibling `0xAA` when `0x10` has no A-F/a-f.
+	{
+		src := transmute([]u8)string("{a: 0xFF, b: 0xAA}\n")
+		doc1, berr1 := json.build(src, .Json5, {}, alloc)
+		testing.expect_value(t, berr1, nil)
+		defer tape.destroy_document(&doc1)
+
+		ov1: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov1, &doc1, alloc), nil)
+		defer json.edit_destroy(&ov1)
+		_, _ = edit.set_path(&ov1, {tape.Name("a")}, edit.val_int(16))
+		res1, cerr1 := json.commit(&ov1, .Json5, {}, alloc)
+		testing.expect_value(t, cerr1, nil)
+		defer edit.destroy_commit_result(&res1)
+		testing.expect_value(t, string(res1.bytes), "{a: 0x10, b: 0xAA}\n")
+
+		doc2, berr2 := json.build(res1.bytes, .Json5, {}, alloc)
+		testing.expect_value(t, berr2, nil)
+		defer tape.destroy_document(&doc2)
+
+		ov2: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov2, &doc2, alloc), nil)
+		defer json.edit_destroy(&ov2)
+		_, _ = edit.set_path(&ov2, {tape.Name("a")}, edit.val_int(255))
+		res2, cerr2 := json.commit(&ov2, .Json5, {}, alloc)
+		testing.expect_value(t, cerr2, nil)
+		defer edit.destroy_commit_result(&res2)
+		testing.expect_value(t, string(res2.bytes), "{a: 0xFF, b: 0xAA}\n")
+	}
+
+	// 2. Explicit `0X10` keeps uppercase `0XFF` even with no siblings; lowercase sibling `0xaa` stays `0xff`.
+	{
+		src := transmute([]u8)string("{a: 0X10, b: 0x10, c: 0xaa}\n")
+		doc, berr := json.build(src, .Json5, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc, alloc), nil)
+		defer json.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Name("a")}, edit.val_int(255))
+		_, _ = edit.set_path(&ov, {tape.Name("b")}, edit.val_int(255))
+
+		res, cerr := json.commit(&ov, .Json5, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "{a: 0XFF, b: 0xFF, c: 0xaa}\n")
+	}
+
+	// 3. Array sibling hint `[0x10, 0xAB] -> [0xFF, 0xAB]` and lowercase-only sibling `{a: 0x10, b: 0xaa} -> {a: 0xff, b: 0xaa}`.
+	{
+		src := transmute([]u8)string("[0x10, 0xAB]\n")
+		doc, berr := json.build(src, .Json5, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc, alloc), nil)
+		defer json.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Index(0)}, edit.val_int(255))
+		res, cerr := json.commit(&ov, .Json5, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "[0xFF, 0xAB]\n")
+	}
+	{
+		src := transmute([]u8)string("{a: 0x10, b: 0xaa}\n")
+		doc, berr := json.build(src, .Json5, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc, alloc), nil)
+		defer json.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Name("a")}, edit.val_int(255))
+		res, cerr := json.commit(&ov, .Json5, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "{a: 0xff, b: 0xaa}\n")
+	}
+}

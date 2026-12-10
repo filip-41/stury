@@ -875,3 +875,92 @@ overlay_preserves_unsigned_tag_number_when_adding_other_fact :: proc(t: ^testing
 	testing.expect(t, ok)
 	testing.expect_value(t, n, i64(42))
 }
+
+@(test)
+overlay_preserves_negative_zero_without_coercing_to_int :: proc(t: ^testing.T) {
+	util.deadline(t)
+	th: Test_Heap
+	heap_start(&th)
+	defer heap_done(t, &th)
+	h := &th.h
+
+	neg_zero := transmute(f64)u64(0x8000_0000_0000_0000)
+	doc, err := build_text(`{"e":1,"z":1}`, allocator = runtime.heap_allocator())
+	testing.expect(t, err == nil)
+	root, ov, st := query.overlay_from_doc(h, doc, doc_owned = true)
+	testing.expect_value(t, st, query.Status.Ok)
+
+	make_key_path :: proc(h: ^query.Heap, key: string) -> query.Value {
+		arr, _ := query.make_array(h, 1)
+		k, _ := query.text_value(h, key)
+		_ = query.append_owned(h, &arr, k)
+		return arr
+	}
+
+	// 1. Direct overlay mutation with `-0.0` keeps `.Float` with sign bit set; `+0.0` still stores `.Int(0)`.
+	pe := make_key_path(h, "e")
+	defer query.release(h, pe)
+	r1, s1 := query.set_path(h, root, pe, query.double_value(neg_zero))
+	testing.expect_value(t, s1, query.Status.Ok)
+
+	pz := make_key_path(h, "z")
+	defer query.release(h, pz)
+	r2, s2 := query.set_path(h, r1, pz, query.double_value(0.0))
+	testing.expect_value(t, s2, query.Status.Ok)
+
+	// 2. Nested array element `[-0.0]` also preserves negative zero.
+	arr, as := query.make_array(h, 1)
+	testing.expect_value(t, as, query.Status.Ok)
+	testing.expect_value(t, query.append_owned(h, &arr, query.double_value(neg_zero)), query.Status.Ok)
+	pq := make_key_path(h, "q")
+	defer query.release(h, pq)
+	r3, s3 := query.set_path(h, r2, pq, arr)
+	testing.expect_value(t, s3, query.Status.Ok)
+	defer query.release(h, r3)
+
+	// Verify overlay nodes store `.Float(-0.0)` for `e` and `q[0]`, and `.Int(0)` for `z`.
+	eh, _, e_found := edit.lookup_member(ov, ov.root, "e")
+	testing.expect(t, e_found)
+	en, eok := edit.get_node(ov, eh)
+	testing.expect(t, eok && en.state == .Replaced && en.val.kind == .Float)
+	testing.expect_value(t, transmute(u64)en.val.f, u64(0x8000_0000_0000_0000))
+
+	zh, _, z_found := edit.lookup_member(ov, ov.root, "z")
+	testing.expect(t, z_found)
+	zn, zok := edit.get_node(ov, zh)
+	testing.expect(t, zok && zn.state == .Replaced && zn.val.kind == .Int && zn.val.i == 0)
+
+	qh, _, q_found := edit.lookup_member(ov, ov.root, "q")
+	testing.expect(t, q_found)
+	q0h, _, q0_found := edit.lookup_element(ov, qh, 0)
+	testing.expect(t, q0_found)
+	q0n, q0ok := edit.get_node(ov, q0h)
+	testing.expect(t, q0ok && q0n.state == .Replaced && q0n.val.kind == .Float)
+	testing.expect_value(t, transmute(u64)q0n.val.f, u64(0x8000_0000_0000_0000))
+
+	// `as_i64` still accepts `-0.0` as integral 0 for numeric queries.
+	ev, evs := query.member(h, r3, "e")
+	testing.expect_value(t, evs, query.Status.Ok)
+	defer query.release(h, ev)
+	ei, eiok := query.as_i64(ev)
+	testing.expect(t, eiok && ei == 0)
+	testing.expect_value(t, transmute(u64)query.as_f64(ev), u64(0x8000_0000_0000_0000))
+
+	// 3. Reconciling a `.Node` holding `-0.0` (e.g. RFC 6902 patch) also preserves `-0.0`.
+	doc2, err2 := build_text(`{"e":1}`, allocator = runtime.heap_allocator())
+	testing.expect(t, err2 == nil)
+	root2, ov2, st2 := query.overlay_from_doc(h, doc2, doc_owned = true)
+	testing.expect_value(t, st2, query.Status.Ok)
+	defer query.release(h, root2)
+	want_doc, werr := build_text(`{"e":-0.0}`, allocator = runtime.heap_allocator())
+	testing.expect(t, werr == nil)
+	want_v, ws := query.document_value(h, want_doc, owned = true)
+	testing.expect_value(t, ws, query.Status.Ok)
+	defer query.release(h, want_v)
+	testing.expect_value(t, query.reconcile_overlay(h, ov2, want_v), edit.Error(nil))
+	eh2, _, ef2 := edit.lookup_member(ov2, ov2.root, "e")
+	testing.expect(t, ef2)
+	en2, eok2 := edit.get_node(ov2, eh2)
+	testing.expect(t, eok2 && en2.state == .Replaced && en2.val.kind == .Float)
+	testing.expect_value(t, transmute(u64)en2.val.f, u64(0x8000_0000_0000_0000))
+}

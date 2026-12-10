@@ -156,9 +156,13 @@ verify_subtree_counts :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.No
 					continue
 				}
 			}
+			attr_base := work.a
+			if has_cn && cn.has_edits && cn.state == .Replaced && cn.val.kind == .Base_Ref && cn.val.base_ref != tape.NO_NODE && int(cn.val.base_ref) < len(ov.base.nodes) {
+				attr_base = cn.val.base_ref
+			}
 			if has_cn && cn.has_edits && has_attr_fact(cn) {
-				if !verify_edited_attributes(ov.base, work.a, cn, built, work.b, sc) { return false }
-			} else if !same_attributes(ov.base, work.a, built, work.b) {
+				if !verify_edited_attributes(ov.base, attr_base, cn, built, work.b, sc) { return false }
+			} else if !same_attributes(ov.base, attr_base, built, work.b) {
 				return false
 			}
 			if has_cn && cn.has_edits && cn.state == .Replaced {
@@ -167,7 +171,7 @@ verify_subtree_counts :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.No
 				continue
 			}
 			if has_cn && cn.has_edits && cn.state == .Container_Delta && cn.delta != nil {
-				if built_n.kind != .Object || !verify_container_delta(ov, built, work.a, work.b, cn.delta, &stack, unlinked_dirty, true, sc) { return false }
+				if !verify_container_delta(ov, built, work.a, work.b, cn.delta, &stack, unlinked_dirty, true, sc) { return false }
 				continue
 			}
 			if base_n.kind != built_n.kind {
@@ -273,7 +277,7 @@ verify_subtree_counts :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.No
 				}
 			} else if n.state == .Container_Delta && n.delta != nil {
 				base_c := edit.node_base_container(n)
-				if base_c == tape.NO_NODE || bn.kind != .Object { return false }
+				if base_c == tape.NO_NODE { return false }
 				if has_attr_fact(n) {
 					if !verify_edited_attributes(ov.base, base_c, n, built, nb, sc) { return false }
 				} else if !same_attributes(ov.base, base_c, built, nb) {
@@ -287,10 +291,55 @@ verify_subtree_counts :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.No
 }
 
 @(private = "file")
+expected_html_text_item :: proc(ov: ^Overlay, it: Verify_Item, follow_by_base: bool, sc: runtime.Allocator) -> (txt: string, is_raw, ok: bool) {
+	read_handle :: proc(ov: ^Overlay, h: Handle, sc: runtime.Allocator) -> (string, bool, bool) {
+		n, nok := edit.get_node(ov, h)
+		if !nok { return "", false, false }
+		if n.state == .Replaced {
+			#partial switch n.val.kind {
+			case .Null:     return "", false, true
+			case .Raw:      return "", true, true
+			case .Base_Ref:
+				if n.val.base_ref == tape.NO_NODE || int(n.val.base_ref) >= len(ov.base.nodes) { return "", false, false }
+				return scalar_sc(ov.base, n.val.base_ref, sc), false, true
+			case .Array, .Object:
+				return "", false, false
+			case:
+				buf: [64]u8 = ---
+				s := scalar_edit_val_str(&n.val, buf[:])
+				cp, cerr := strings.clone(s, sc)
+				if cerr != nil { return "", false, false }
+				return cp, false, true
+			}
+		}
+		if n.base != tape.NO_NODE && int(n.base) < len(ov.base.nodes) {
+			return scalar_sc(ov.base, n.base, sc), false, true
+		}
+		return "", false, false
+	}
+	if it.is_inserted {
+		return read_handle(ov, it.edit_h, sc)
+	}
+	if follow_by_base {
+		if ch, has := ov.by_base[it.base_v]; has {
+			if cn, cok := edit.get_node(ov, ch); cok && cn.has_edits {
+				return read_handle(ov, ch, sc)
+			}
+		}
+	}
+	return scalar_sc(ov.base, it.base_v, sc), false, true
+}
+
+@(private = "file")
 verify_container_delta :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.Node_Index, d: ^edit.Container_Delta, stack: ^[dynamic]Verify_Work, unlinked_dirty: []tape.Node_Index, follow_by_base: bool, sc: runtime.Allocator) -> bool {
 	ca, err_a := collect_children_pairs(ov.base, a, sc)
-	cb, err_b := collect_children_pairs(built, b, sc)
-	if err_a != nil || err_b != nil { return false }
+	if err_a != nil { return false }
+	cb: []Child_Pair
+	if built.nodes[b].kind == .Object {
+		err_b: runtime.Allocator_Error
+		cb, err_b = collect_children_pairs(built, b, sc)
+		if err_b != nil { return false }
+	}
 	items, err_i := make([dynamic]Verify_Item, 0, len(ca) + len(d.inserted_members), sc)
 	base_items, err_bi := make([dynamic]Verify_Item, 0, len(ca), sc)
 	if err_i != nil || err_bi != nil { return false }
@@ -381,21 +430,67 @@ verify_container_delta :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.N
 		slice.stable_sort_by(items[:], proc(x, y: Verify_Item) -> bool { return x.src_lo < y.src_lo if x.src_lo != y.src_lo else x.seq < y.seq })
 	}
 
+	// Deleting the last child element of a mixed-content element collapses the HTML node from `.Object`
+	// to a scalar text node (or `.Null` when empty); consecutive `#text` runs also coalesce.
+	if built.nodes[b].kind != .Object {
+		if len(items) == 0 {
+			return built.nodes[b].kind == .Null || (built.nodes[b].kind < .Array && scalar_sc(built, b, sc) == "")
+		}
+		joined, jerr := make([dynamic]u8, 0, 64, sc)
+		if jerr != nil { return false }
+		has_raw := false
+		for it in items {
+			if !it.is_text || it.is_arr_rep { return false }
+			t, raw, tok := expected_html_text_item(ov, it, follow_by_base, sc)
+			if !tok { return false }
+			if raw {
+				has_raw = true
+			} else if _, aerr := append(&joined, t); aerr != nil {
+				return false
+			}
+		}
+		if has_raw { return true }
+		got := "" if built.nodes[b].kind == .Null else scalar_sc(built, b, sc)
+		return string(joined[:]) == got
+	}
+
 	bi := 0
-	for it in items {
+	for ii := 0; ii < len(items); {
+		it := items[ii]
 		if it.is_arr_rep {
 			for eh in it.arr_elems {
 				if bi >= len(cb) || scalar_sc(built, cb[bi].k, sc) != it.key_name { return false }
 				if _, aerr := append(stack, Verify_Work{kind = .Handle, h = eh, b = cb[bi].v}); aerr != nil { return false }
 				bi += 1
 			}
+			ii += 1
 			continue
 		}
 		if bi >= len(cb) { return false }
+		if it.is_text && ii + 1 < len(items) && items[ii + 1].is_text && !items[ii + 1].is_arr_rep {
+			if !tape.is_text_key(built.nodes[cb[bi].k]) { return false }
+			joined, jerr := make([dynamic]u8, 0, 64, sc)
+			if jerr != nil { return false }
+			has_raw := false
+			for ii < len(items) && items[ii].is_text && !items[ii].is_arr_rep {
+				t, raw, tok := expected_html_text_item(ov, items[ii], follow_by_base, sc)
+				if !tok { return false }
+				if raw {
+					has_raw = true
+				} else if _, aerr := append(&joined, t); aerr != nil {
+					return false
+				}
+				ii += 1
+			}
+			if !has_raw && scalar_sc(built, cb[bi].v, sc) != string(joined[:]) { return false }
+			bi += 1
+			continue
+		}
 		if it.is_inserted {
 			if scalar_sc(built, cb[bi].k, sc) != it.key_name { return false }
 			if _, aerr := append(stack, Verify_Work{kind = .Handle, h = it.edit_h, b = cb[bi].v}); aerr != nil { return false }
 			bi += 1
+			ii += 1
 			continue
 		}
 		if it.renamed {
@@ -414,6 +509,7 @@ verify_container_delta :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.N
 			}
 		}
 		bi += 1
+		ii += 1
 	}
 	return bi == len(cb)
 }

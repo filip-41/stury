@@ -345,14 +345,133 @@ push_deleted_section_splices :: proc(
 		last := &merged[len(merged) - 1]
 		if last[1] == u64(len(cx.src)) {
 			if trimmed_lo, ok := toml_preceding_blank_line(cx.src, last[0], floor); ok {
-				last[0] = trimmed_lo
+				overlaps := false
+				for s in cx.splices^ {
+					if s.lo < last[0] && s.hi > trimmed_lo {
+						overlaps = true
+						break
+					}
+				}
+				if !overlaps {
+					last[0] = trimmed_lo
+				}
 			}
 		}
 	}
 	for sp in merged {
-		edit.push_splice(cx.splices, sp[0], sp[1], base_node = base_node, full_rewalk = true) or_return
+		lo, hi := sp[0], sp[1]
+		for s in cx.splices^ {
+			if len(s.text) == 0 && len(s.moves) == 0 && s.lo < s.hi {
+				if lo < s.lo && hi > s.lo {
+					hi = s.lo
+				} else if lo < s.hi && hi > s.hi {
+					lo = s.hi
+				}
+			}
+		}
+		if lo < hi {
+			edit.push_splice(cx.splices, lo, hi, base_node = base_node, full_rewalk = true) or_return
+		}
 	}
 	return nil
+}
+
+@(private)
+record_emitted_header :: proc(cx: ^Section_Cx, path: string, pos: u64, base_node: tape.Node_Index, end_insert: bool) -> edit.Error {
+	if cx.emitted_headers.allocator.procedure == nil {
+		cx.emitted_headers = make([dynamic]Emitted_Header, 0, 4, cx.allocator) or_return
+	}
+	append(&cx.emitted_headers, Emitted_Header{path = path, pos = pos, base_node = base_node, end_insert = end_insert}) or_return
+	return nil
+}
+
+@(private = "file")
+find_emitted_header :: proc "contextless" (cx: ^Section_Cx, path: string) -> (Emitted_Header, bool) {
+	for h in cx.emitted_headers {
+		if h.path == path {
+			return h, true
+		}
+	}
+	return {}, false
+}
+
+@(private = "file")
+emit_toml_aot_empty :: proc(cx: ^Section_Cx, base_node: tape.Node_Index, fr: Section_Frame, del_aots: [][2]u64) -> edit.Error {
+	if len(del_aots) == 0 || len(fr.leaf_key) == 0 {
+		return push_deleted_section_splices(cx, del_aots, fr.span_lo, base_node, true)
+	}
+	if len(fr.parent_dot_pref) > 0 {
+		pos, _ := toml_table_insert_pos_ex(cx, fr.parent_owner_sec, fr.span_lo, fr.span_hi, allow_array = true)
+		b := make([dynamic]u8, 0, len(fr.parent_dot_pref) + len(fr.leaf_key) + 8, cx.allocator) or_return
+		append(&b, fr.parent_dot_pref) or_return
+		append(&b, '.') or_return
+		append(&b, fr.leaf_key) or_return
+		append(&b, " = []") or_return
+		append(&b, cx.eol) or_return
+		push_deleted_section_splices(cx, del_aots, fr.span_lo, base_node, true) or_return
+		return append_toml_line_splice(cx, pos, b[:], base_node, end_insert = true)
+	}
+	if len(fr.parent_path) == 0 {
+		pos, _ := toml_table_insert_pos_ex(cx, "", fr.span_lo, fr.span_hi)
+		b := make([dynamic]u8, 0, len(fr.leaf_key) + 8, cx.allocator) or_return
+		append(&b, fr.leaf_key) or_return
+		append(&b, " = []") or_return
+		append(&b, cx.eol) or_return
+		push_deleted_section_splices(cx, del_aots, fr.span_lo, base_node, true) or_return
+		return append_toml_line_splice(cx, pos, b[:], base_node, end_insert = true)
+	}
+	if pos, found := toml_table_insert_pos_ex(cx, fr.parent_path, fr.span_lo, fr.span_hi, allow_array = true); found {
+		b := make([dynamic]u8, 0, len(fr.leaf_key) + 8, cx.allocator) or_return
+		append(&b, fr.leaf_key) or_return
+		append(&b, " = []") or_return
+		append(&b, cx.eol) or_return
+		push_deleted_section_splices(cx, del_aots, fr.span_lo, base_node, true) or_return
+		return append_toml_line_splice(cx, pos, b[:], base_node, end_insert = true)
+	}
+	if hdr, has_hdr := find_emitted_header(cx, fr.parent_path); has_hdr {
+		split_dels := make([dynamic][2]u64, 0, len(del_aots) + 1, cx.allocator) or_return
+		defer delete(split_dels)
+		for sp in del_aots {
+			if sp[0] < hdr.pos && hdr.pos < sp[1] {
+				append(&split_dels, [2]u64{sp[0], hdr.pos}) or_return
+				append(&split_dels, [2]u64{hdr.pos, sp[1]}) or_return
+			} else {
+				append(&split_dels, sp) or_return
+			}
+		}
+		b := make([dynamic]u8, 0, len(fr.leaf_key) + 8, cx.allocator) or_return
+		append(&b, fr.leaf_key) or_return
+		append(&b, " = []") or_return
+		append(&b, cx.eol) or_return
+		push_deleted_section_splices(cx, split_dels[:], fr.span_lo, base_node, false) or_return
+		return append_toml_line_splice(cx, hdr.pos, b[:], hdr.base_node, end_insert = hdr.end_insert)
+	}
+	pos := del_aots[0][0]
+	parent_out := fr.parent_out_path if len(fr.parent_out_path) > 0 else fr.parent_path
+	b := make([dynamic]u8, 0, len(parent_out) + len(fr.leaf_key) + 12, cx.allocator) or_return
+	append_toml_header(&b, parent_out, false, cx.eol) or_return
+	append(&b, fr.leaf_key) or_return
+	append(&b, " = []") or_return
+	append(&b, cx.eol) or_return
+	push_deleted_section_splices(cx, del_aots, fr.span_lo, base_node, false) or_return
+	append_toml_line_splice(cx, pos, b[:], base_node, end_insert = false) or_return
+	return record_emitted_header(cx, fr.parent_path, pos, base_node, false)
+}
+
+@(private)
+emit_toml_aot_replace_empty :: proc(cx: ^Section_Cx, base_node: tape.Node_Index, fr: Section_Frame) -> edit.Error {
+	ensure_toml_sections(cx) or_return
+	aot_items := collect_aot_items(cx, fr.path_pref, fr.span_lo, fr.span_hi, nil) or_return
+	defer delete(aot_items)
+	if len(aot_items) == 0 {
+		return reflow_or_refuse(cx, "replacing a TOML array of tables requires reflow", base_node)
+	}
+	del_aots := make([dynamic][2]u64, 0, len(aot_items), cx.allocator) or_return
+	defer delete(del_aots)
+	for it in aot_items {
+		append(&del_aots, [2]u64{it.lo, it.hi}) or_return
+	}
+	return emit_toml_aot_empty(cx, base_node, fr, del_aots[:])
 }
 
 @(private)
@@ -528,6 +647,9 @@ emit_toml_aot_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_Fra
 		if it.deleted {
 			append(&del_aots, [2]u64{it.lo, it.hi}) or_return
 		}
+	}
+	if len(aot_items) > 0 && len(del_aots) == len(aot_items) && len(d.inserted_elems) == 0 {
+		return emit_toml_aot_empty(cx, n.base, fr, del_aots[:])
 	}
 	push_deleted_section_splices(cx, del_aots[:], fr.span_lo, n.base, len(d.inserted_elems) == 0) or_return
 	for ins, i in d.inserted_elems {

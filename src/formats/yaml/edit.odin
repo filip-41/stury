@@ -506,11 +506,11 @@ apply_single_comment_fact :: proc(cx: ^Cx, v: u32, fo: edit.Fact_Override) -> Ed
 			return add_splice(cx, existing[0].lo, existing[0].lo + u64(existing[0].n), b[:], tape.Node_Index(v), false)
 		}
 		start := member_start(cx, v) or_return
-		if !edit.first_on_line(src, start) { return edit.refuse(.Fact_No_Place, "node has no line of its own for head comment", tape.Node_Index(v), start) }
+		if !yaml_first_on_line(src, start) { return edit.refuse(.Fact_No_Place, "node has no line of its own for head comment", tape.Node_Index(v), start) }
 		col := column_of(src, start)
 		put_spaces_to(&b, col) or_return
 		put_comment_lines(cx, &b, lines, fo.padded, col, true) or_return
-		ls := edit.line_start(src, start)
+		ls := yaml_line_start(src, start)
 		return add_splice(cx, ls, ls, b[:], tape.Node_Index(v), false)
 	case .Comment_Foot:
 		if !is_block(cx, v) { return edit.refuse(.Fact_No_Place, "only block collections hold foot comments", tape.Node_Index(v), cx.lo[v]) }

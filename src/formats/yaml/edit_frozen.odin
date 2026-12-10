@@ -3,6 +3,7 @@ package yaml
 import "core:bytes"
 import "core:container/handle_map"
 import "core:slice"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 
@@ -144,7 +145,7 @@ dash_after :: proc "contextless" (src: []u8, p: u64) -> u64 #no_bounds_check {
 
 @(private)
 cut_line_or_inline :: proc(cx: ^Cx, node: tape.Node_Index, lo, hi: u64) -> Edit_Error {
-	if edit.first_on_line(cx.src, lo) { return add_splice(cx, edit.line_start(cx.src, lo), edit.next_line(cx.src, hi), nil, node, false) }
+	if yaml_first_on_line(cx.src, lo) { return add_splice(cx, yaml_line_start(cx.src, lo), edit.next_line(cx.src, hi), nil, node, false) }
 	return add_splice(cx, lead_end(cx.src, lo), hi, nil, node, false)
 }
 
@@ -196,8 +197,8 @@ member_text :: proc(cx: ^Cx, key: string, raw_val: []u8, is_obj: bool, col: int)
 
 @(private)
 slot_at :: proc(cx: ^Cx, items: []Item, j: int, compact: bool) -> u64 {
-	if j == 0 { return items[0].start if compact else edit.line_start(cx.src, head_of(cx, items, 0)) }
-	if j < len(items) { return edit.line_start(cx.src, head_of(cx, items, j)) }
+	if j == 0 { return items[0].start if compact else yaml_line_start(cx.src, head_of(cx, items, 0)) }
+	if j < len(items) { return yaml_line_start(cx.src, head_of(cx, items, j)) }
 	return member_end(cx, items[len(items) - 1], column_of(cx.src, items[0].start))
 }
 
@@ -224,7 +225,7 @@ head_of :: proc "contextless" (cx: ^Cx, items: []Item, j: int) -> u64 #no_bounds
 	for {
 		facts := tape.facts_of(cx.doc, tape.Node_Index(cur))
 		#reverse for f in facts {
-			if f.kind != .Comment || f.lo >= h || f.lo < after || !edit.first_on_line(src, f.lo) { continue }
+			if f.kind != .Comment || f.lo >= h || f.lo < after || !yaml_first_on_line(src, f.lo) { continue }
 			if has_blank_gap(src, f.lo + u64(f.n), h) { break }
 			h = f.lo
 		}
@@ -321,8 +322,28 @@ learn_layout :: proc(cx: ^Cx) {
 }
 
 @(private)
-indent_end :: proc "contextless" (src: []u8, p: u64) -> u64 #no_bounds_check {
+yaml_line_start :: #force_inline proc "contextless" (src: []u8, p: u64) -> u64 {
 	ls := edit.line_start(src, p)
+	if ls == 0 {
+		if bom := u64(spell.bom_length(src)); p >= bom { return bom }
+	}
+	return ls
+}
+
+@(private)
+yaml_first_on_line :: #force_inline proc "contextless" (src: []u8, p: u64) -> bool {
+	return edit.skip_hws(src, yaml_line_start(src, p), p) == p
+}
+
+@(private)
+yaml_line_indent :: #force_inline proc "contextless" (src: []u8, p: u64) -> string {
+	ls := yaml_line_start(src, p)
+	return string(src[ls:edit.skip_hws(src, ls, u64(len(src)))])
+}
+
+@(private)
+indent_end :: proc "contextless" (src: []u8, p: u64) -> u64 #no_bounds_check {
+	ls := yaml_line_start(src, p)
 	if i := bytes.index_byte(src[ls:p], '\t'); i >= 0 { return ls + u64(i) }
 	return p
 }
@@ -336,7 +357,7 @@ content_end :: proc "contextless" (src: []u8, p: u64) -> u64 #no_bounds_check {
 }
 
 @(private)
-column_of :: #force_inline proc "contextless" (src: []u8, p: u64) -> int { return int(p - edit.line_start(src, p)) }
+column_of :: #force_inline proc "contextless" (src: []u8, p: u64) -> int { return int(p - yaml_line_start(src, p)) }
 
 @(private)
 lead_end :: proc "contextless" (src: []u8, p: u64) -> u64 #no_bounds_check {

@@ -1098,3 +1098,91 @@ flow_mapping_delete_with_inline_comment :: proc(t: ^testing.T) {
 		testing.expect_value(t, has_b, yaml.Presence.Found)
 	}
 }
+
+@(test)
+utf8_bom_not_counted_as_indent_column :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	BOM :: "\xef\xbb\xbf"
+
+	// 1. Inserting a new root key after a BOM-prefixed block mapping keeps column 0 and the BOM.
+	{
+		src := transmute([]u8)string(BOM + "a: 1\nb: 2\n")
+		doc, berr := yaml.build(src)
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+		defer yaml.edit_destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		_, serr := edit.set_member(&ov, rh, "c", edit.val_int(3))
+		testing.expect_value(t, serr, nil)
+
+		res, cerr := yaml.commit(&ov)
+		defer edit.destroy_commit_result(&res)
+		testing.expectf(t, cerr == nil, "BOM insert failed: %v", cerr)
+		testing.expect_value(t, string(res.bytes), BOM + "a: 1\nb: 2\nc: 3\n")
+	}
+
+	// 2. Replacing first key's scalar with a block mapping indents by 2 (not 3 BOM + 2 = 5).
+	{
+		src := transmute([]u8)string(BOM + "a: 1\nb: 2\n")
+		doc, berr := yaml.build(src)
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+		defer yaml.edit_destroy(&ov)
+		xh, _ := edit.new_node(&ov, edit.val_int(1))
+		_, serr := edit.set_path(&ov, {tape.Name("a")}, edit.val_object({{key = "x", value = xh}}))
+		testing.expect_value(t, serr, nil)
+
+		res, cerr := yaml.commit(&ov)
+		defer edit.destroy_commit_result(&res)
+		testing.expectf(t, cerr == nil, "BOM map replace failed: %v", cerr)
+		testing.expect_value(t, string(res.bytes), BOM + "a:\n  x: 1\nb: 2\n")
+	}
+
+	// 3. Deleting every key and inserting a new one preserves BOM with zero spurious spaces.
+	{
+		src := transmute([]u8)string(BOM + "a: 1\nb: 2\n")
+		doc, berr := yaml.build(src)
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+		defer yaml.edit_destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		testing.expect_value(t, edit.del_member(&ov, rh, "a"), nil)
+		testing.expect_value(t, edit.del_member(&ov, rh, "b"), nil)
+		_, serr := edit.set_member(&ov, rh, "c", edit.val_int(3))
+		testing.expect_value(t, serr, nil)
+
+		res, cerr := yaml.commit(&ov)
+		defer edit.destroy_commit_result(&res)
+		testing.expectf(t, cerr == nil, "BOM del all + insert failed: %v", cerr)
+		testing.expect_value(t, string(res.bytes), BOM + "c: 3\n")
+	}
+
+	// 4. Reordering and adding head comment on line 0 keep the BOM at byte 0.
+	{
+		src := transmute([]u8)string(BOM + "a: 1\nb: 2\n")
+		doc, berr := yaml.build(src)
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+		defer yaml.edit_destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		testing.expect_value(t, edit.reorder(&ov, rh, {1, 0}), nil)
+
+		res, cerr := yaml.commit(&ov)
+		defer edit.destroy_commit_result(&res)
+		testing.expectf(t, cerr == nil, "BOM reorder failed: %v", cerr)
+		testing.expect_value(t, string(res.bytes), BOM + "b: 2\na: 1\n")
+	}
+}

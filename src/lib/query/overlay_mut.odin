@@ -305,6 +305,11 @@ copy_value_facts :: proc(h: ^Heap, ov: ^edit.Overlay, dst: edit.Handle, v: Value
 	return nil
 }
 
+@(private = "file")
+is_neg_zero :: #force_inline proc(v: Value) -> bool {
+	return v.kind != .Int && v.kind != .Big && transmute(u64)as_f64(v) == 0x8000_0000_0000_0000
+}
+
 @(private)
 try_set_leaf_or_ref :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, v: Value) -> (done: bool, err: edit.Error) {
 	if base, src_n, ok := overlay_same_base_ref(ov, v); ok {
@@ -321,7 +326,9 @@ try_set_leaf_or_ref :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, v:
 	case .False:         edit.set(ov, target, edit.val_bool(false)) or_return
 	case .True:          edit.set(ov, target, edit.val_bool(true)) or_return
 	case .Number:
-		if i, iok := as_i64(v); iok {
+		if is_neg_zero(v) {
+			edit.set(ov, target, edit.val_float(as_f64(v))) or_return
+		} else if i, iok := as_i64(v); iok {
 			edit.set(ov, target, edit.val_int(i)) or_return
 		} else if v.kind == .Big || is_integer(v) {
 			buf := make([dynamic]u8, 0, 32, heap_allocator(h))

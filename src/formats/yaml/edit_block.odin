@@ -120,7 +120,7 @@ reorder_block :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []I
 		return emit_yaml_reflow(cx, h, c)
 	}
 	col := column_of(src, items[0].start)
-	compact := !edit.first_on_line(src, items[0].start)
+	compact := !yaml_first_on_line(src, items[0].start)
 
 	lo := make([]u64, count_base, cx.a) or_return
 	hi := make([]u64, count_base, cx.a) or_return
@@ -128,7 +128,7 @@ reorder_block :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []I
 		if j == 0 && compact {
 			lo[j] = items[0].start
 		} else {
-			lo[j] = edit.line_start(src, head_of(cx, items, j))
+			lo[j] = yaml_line_start(src, head_of(cx, items, j))
 		}
 		hi[j] = member_end(cx, items[j], col)
 		if j + 1 < count_base { hi[j] = min(hi[j], lo[j + 1]) }
@@ -175,7 +175,7 @@ reorder_block :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []I
 		}
 		from, to := lo[k], hi[k]
 		if compact && p == 0 && k != 0 {
-			if edit.line_start(src, from) != edit.line_start(src, items[k].start) {
+			if yaml_line_start(src, from) != yaml_line_start(src, items[k].start) {
 				if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "member with head comments cannot move onto compact dash line", tape.Node_Index(items[k].value), items[k].start) }
 				return emit_yaml_reflow(cx, h, c)
 			}
@@ -205,13 +205,13 @@ regroup_block :: proc(cx: ^Cx, c: u32, items: []Item, removed: []bool, d: ^edit.
 	left := num_items
 	for r in removed { left -= int(r) }
 	col := column_of(src, items[0].start) if num_items > 0 else 0
-	compact := num_items > 0 && !edit.first_on_line(src, items[0].start)
+	compact := num_items > 0 && !yaml_first_on_line(src, items[0].start)
 	ins_n := len(d.inserted_members) if is_obj else len(d.inserted_elems)
 
 	if left == 0 && ins_n == 0 {
 		p := cx.parent[c]
-		if hh := edit.line_start(src, head_of(cx, items, 0)); (p == NIL || cx.doc.nodes[p].kind != .Object) && !compact && hh < edit.line_start(src, items[0].start) {
-			add_splice(cx, hh, edit.line_start(src, items[0].start), nil, tape.Node_Index(c), false) or_return
+		if hh := yaml_line_start(src, head_of(cx, items, 0)); (p == NIL || cx.doc.nodes[p].kind != .Object) && !compact && hh < yaml_line_start(src, items[0].start) {
+			add_splice(cx, hh, yaml_line_start(src, items[0].start), nil, tape.Node_Index(c), false) or_return
 		}
 		return place(cx, c, transmute([]u8)string("{}" if is_obj else "[]"), {form = .Inline}, false)
 	}

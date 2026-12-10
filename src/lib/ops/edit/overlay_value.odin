@@ -284,33 +284,80 @@ inherited_style :: #force_no_inline proc "contextless" (ov: ^Overlay, n: ^Edit_N
 	return st if style_compatible(st, n.val, ov.base.nodes[n.base].kind) else .None
 }
 
-// Detects hex prefix (`"0x"` vs `"0X"`) and hex-digit letter case (`A-F` vs `a-f`) from `base_node` in `doc`.
-@(require_results)
-base_hex_case :: proc "contextless" (doc: ^tape.Document, base_node: tape.Node_Index) -> (prefix: string, upper: bool) {
-	if doc == nil || base_node == tape.NO_NODE || uint(base_node) >= uint(len(doc.nodes)) {
-		return "0x", false
-	}
-	lo, hi, ok := node_byte_span(doc, base_node)
+@(private = "file", require_results)
+hex_token_case :: proc "contextless" (doc: ^tape.Document, node: tape.Node_Index) -> (prefix: string, upper, decided: bool) {
+	lo, hi, ok := node_byte_span(doc, node)
 	if !ok || hi > u64(len(doc.src)) || hi <= lo {
-		return "0x", false
+		return "0x", false, false
 	}
 	raw := doc.src[lo:hi]
 	if len(raw) > 0 && (raw[0] == '+' || raw[0] == '-') {
 		raw = raw[1:]
 	}
 	if len(raw) < 2 || raw[0] != '0' || (raw[1] != 'x' && raw[1] != 'X') {
-		return "0x", false
+		return "0x", false, false
 	}
 	prefix = "0X" if raw[1] == 'X' else "0x"
 	for b in raw[2:] {
 		if b >= 'A' && b <= 'F' {
-			return prefix, true
+			return prefix, true, true
 		}
 		if b >= 'a' && b <= 'f' {
-			return prefix, false
+			return prefix, false, true
 		}
 	}
-	return prefix, raw[1] == 'X'
+	if raw[1] == 'X' {
+		return prefix, true, true
+	}
+	return prefix, false, false
+}
+
+// Detects hex prefix (`"0x"` vs `"0X"`) and hex-digit letter case (`A-F` vs `a-f`) from `base_node` in `doc`.
+// When `base_node` is an ambiguous `0x` literal with only `0-9` digits (e.g. `0x10`), scans sibling hex tokens
+// in the same parent container for an uppercase `A-F` (or `0X`) hint before defaulting to lowercase.
+@(require_results)
+base_hex_case :: proc "contextless" (doc: ^tape.Document, base_node: tape.Node_Index) -> (prefix: string, upper: bool) {
+	if doc == nil || base_node == tape.NO_NODE || uint(base_node) >= uint(len(doc.nodes)) {
+		return "0x", false
+	}
+	decided: bool
+	prefix, upper, decided = hex_token_case(doc, base_node)
+	if decided {
+		return prefix, upper
+	}
+	parent := -1
+	for p := int(base_node) - 1; p >= 0; p -= 1 {
+		pn := doc.nodes[p]
+		if pn.kind >= .Array && p + int(pn.n) > int(base_node) {
+			parent = p
+			break
+		}
+	}
+	if parent < 0 {
+		return prefix, false
+	}
+	pn := doc.nodes[parent]
+	end := min(parent + int(pn.n), len(doc.nodes))
+	is_obj := pn.kind == .Object
+	for cur := parent + 1; cur < end; {
+		val := cur
+		if is_obj {
+			val = cur + 1
+			if val >= end {
+				break
+			}
+		}
+		vn := doc.nodes[val]
+		if tape.Node_Index(val) != base_node && vn.kind == .Number {
+			_, sib_upper, sib_decided := hex_token_case(doc, tape.Node_Index(val))
+			if sib_decided && sib_upper {
+				return prefix, true
+			}
+		}
+		step := int(vn.n) if vn.kind >= .Array && vn.n > 0 else 1
+		cur = val + step
+	}
+	return prefix, false
 }
 
 // Appends non-negative integer `val` in radix `style` (`.Hex`, `.Octal`, `.Binary`) into `out`.

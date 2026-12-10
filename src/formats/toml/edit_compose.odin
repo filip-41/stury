@@ -17,19 +17,28 @@ Toml_Section :: struct {
 }
 
 @(private)
+Emitted_Header :: struct {
+	path:       string,
+	pos:        u64,
+	base_node:  tape.Node_Index,
+	end_insert: bool,
+}
+
+@(private)
 Section_Cx :: struct {
-	ov:             ^edit.Overlay,
-	doc:            ^tape.Document,
-	src:            []u8,
-	spec:           Spec,
-	opts:           edit.Options,
-	eol:            string,
-	sections:       [dynamic]Toml_Section,
-	sections_ready: bool,
-	splices:        ^[dynamic]edit.Splice,
-	dropped:        tape.Facts,
-	reflowed:       bool,
-	allocator:      runtime.Allocator,
+	ov:              ^edit.Overlay,
+	doc:             ^tape.Document,
+	src:             []u8,
+	spec:            Spec,
+	opts:            edit.Options,
+	eol:             string,
+	sections:        [dynamic]Toml_Section,
+	sections_ready:  bool,
+	emitted_headers: [dynamic]Emitted_Header,
+	splices:         ^[dynamic]edit.Splice,
+	dropped:         tape.Facts,
+	reflowed:        bool,
+	allocator:       runtime.Allocator,
 }
 
 // Walk frame for structural TOML edits:
@@ -41,10 +50,12 @@ Section_Cx :: struct {
 // - `in_inline`: true inside any bracketed `[...]` array or braced `{...}` inline table.
 @(private)
 Section_Frame :: struct {
-	h:                                             edit.Handle,
-	path_pref, out_path_pref, owner_sec, dot_pref: string,
-	span_lo, span_hi:                              u64,
-	in_inline, inline_multiline, inline_is_obj:    bool,
+	h:                                                               edit.Handle,
+	path_pref, out_path_pref, owner_sec, dot_pref:                   string,
+	parent_path, parent_out_path, parent_owner_sec, parent_dot_pref: string,
+	leaf_key:                                                        string,
+	span_lo, span_hi:                                                u64,
+	in_inline, inline_multiline, inline_is_obj:                      bool,
 }
 
 @(private)
@@ -365,8 +376,15 @@ push_section_child_frame :: proc(
 	if is_obj_parent && kn != tape.NO_NODE {
 		k := edit.decode_node_text_tmp(cx.doc, kn, cx.allocator) or_return
 		defer edit.free_tmp_text(k, cx.allocator)
+		child.parent_path = fr.path_pref
+		child.parent_out_path = fr.out_path_pref
+		child.parent_owner_sec = fr.owner_sec
+		child.parent_dot_pref = fr.dot_pref
 		child.path_pref = join_dotted_path(cx, fr.path_pref, k.text) or_return
 		out_key := renamed_to if len(renamed_to) > 0 else k.text
+		kb := make([dynamic]u8, 0, len(out_key) + 2, cx.allocator) or_return
+		toml_spell_key(out_key, &kb) or_return
+		child.leaf_key = string(kb[:])
 		if len(renamed_to) > 0 || fr.out_path_pref != fr.path_pref {
 			child.out_path_pref = join_dotted_path(cx, fr.out_path_pref, out_key) or_return
 		} else {
@@ -438,6 +456,9 @@ emit_section_replace :: proc(cx: ^Section_Cx, h: edit.Handle, n: ^edit.Edit_Node
 	}
 	base_kind := cx.doc.nodes[n.base].kind
 	if (base_kind == .Object || base_kind == .Array) && tape.style(cx.doc, n.base) != .Flow {
+		if base_kind == .Array && n.val.kind == .Array && len(n.elems) == 0 && len(fr.leaf_key) > 0 {
+			return emit_toml_aot_replace_empty(cx, n.base, fr)
+		}
 		msg := "replacing a TOML array of tables requires reflow" if base_kind == .Array else "replacing a TOML header table requires reflow"
 		return reflow_or_refuse(cx, msg, n.base)
 	}

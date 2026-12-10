@@ -70,8 +70,13 @@ commit :: proc(ov: ^Overlay, spec: Maybe(Spec) = nil, opts := Edit_Options{}, al
 	read_ons := collect_read_ons(ov, ov.allocator) or_return
 	defer destroy_read_ons(&read_ons, ov.allocator)
 
+	sync_state: edit.Base_Ref_Attr_Sync
+	edit.sync_base_ref_attrs(&sync_state, ov, true, allocator) or_return
+	defer edit.restore_base_ref_attrs(ov, &sync_state)
+
 	if len(read_ons) == 0 {
 		res = markup.commit(ov, &mspec, eff_opts, allocator) or_return
+		edit.restore_base_ref_attrs(ov, &sync_state)
 		if rerr := reread_verify(ov, resolved, eb.opts, res.bytes, allocator, false); rerr != nil {
 			edit.destroy_commit_result(&res)
 			return {}, rerr
@@ -90,9 +95,13 @@ commit :: proc(ov: ^Overlay, spec: Maybe(Spec) = nil, opts := Edit_Options{}, al
 				return {}, cerr
 			}
 		}
+		edit.restore_base_ref_attrs(ov, &sync_state)
 		if rerr := reread_verify(ov, resolved, eb.opts, res.bytes, allocator, true); rerr != nil {
 			edit.destroy_commit_result(&res)
-			if keep { continue }
+			if keep {
+				edit.sync_base_ref_attrs(&sync_state, ov, true, allocator) or_return
+				continue
+			}
 			return {}, rerr
 		}
 		return res, nil
