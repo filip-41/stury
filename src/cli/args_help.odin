@@ -478,7 +478,15 @@ Run a persistent line-delimited JSON (NDJSON) server over a local Unix domain so
 `
 
 @(private = "file")
-HELP_SERVE_FOOT :: `Note: Binds owner-only (0600) and denies file paths, jq imports, and external $ref loads unless --allow-files is passed.
+HELP_SERVE_FOOT :: `
+Protocol (1 UTF-8 JSON object per line over the Unix socket):
+  Ops: ping, stats, compile, query, check, convert, fmt
+  Req: {"id":1,"op":"query","lang":"jq","filter":".a","data":{"a":42}}
+  Res: {"id":1,"ok":true,"results":[42],"cached":false}
+  Err: {"id":1,"ok":false,"error":{"code":"PARSE_ERROR","message":"..."}}
+
+Note: Binds owner-only (0600) and denies file paths, jq imports, and external
+  $ref loads unless --allow-files is passed. See docs/cli.md for full schema.
 `
 
 @(private = "file")

@@ -1,9 +1,17 @@
 {
   "type": "object",
-  "required": ["name"],
+  "required": [
+    "name"
+  ],
   "additionalProperties": false,
   "properties": {
-    "name": {"type": "string", "minLength": 2},
-    "age": {"type": "integer", "minimum": 0}
+    "name": {
+      "type": "string",
+      "minLength": 2
+    },
+    "age": {
+      "type": "integer",
+      "minimum": 0
+    }
   }
 }

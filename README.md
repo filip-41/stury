@@ -14,7 +14,7 @@
 
 Query, losslessly edit, validate, and convert JSON, YAML, TOML, XML, CSV, Parquet, and other formats using one tool.
 
-Try it in the [browser playground](https://filip-41.github.io/stury/) (the real CLI compiled to WebAssembly, running locally in your tab). Every sample file used in the walkthroughs below lives in [docs/demo/files](docs/demo/files).
+Try it in the [browser playground](https://filip-41.github.io/stury/) (the real CLI compiled to WebAssembly, running locally in your tab). Every sample input file used in the walkthroughs below lives in [docs/demo/files](docs/demo/files).
 
 ![Checking a YAML file against a schema, fixing it without losing comments, and joining it with CSV in SQL](docs/demo/intro.gif)
 
@@ -451,6 +451,7 @@ Core and format packages build for freestanding `wasm32` with SIMD128 (`make tes
 | [docs/capi.md](docs/capi.md) | `libstury` C99/C11/C\+\+11 ABI and Python `ctypes` |
 | [docs/architecture.md](docs/architecture.md) | Layered design and package layout |
 | [docs/benchmarks.md](docs/benchmarks.md) | Benchmark figures, methodology, and where peers win |
+| [STABILITY.md](STABILITY.md) | Pre-1.0 compatibility policy for CLI, C ABI, and Odin packages |
 | [CHANGELOG.md](CHANGELOG.md) | Release history |
 
 ## Development

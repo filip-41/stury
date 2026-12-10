@@ -184,6 +184,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	is_sample := cmd == .Schema && sv == .Sample
 	is_diff := cmd == .Diff || (cmd == .Schema && sv == .Diff)
 	is_check := cmd == .Check || (cmd == .Schema && sv == .Check)
+	has_edit_patch := o.patch_file != "" || o.merge_patch_file != ""
 	if cmd == .Completions {
 		if o.any_flag_seen {
 			return strings.clone("completions takes no options (only <bash|zsh|fish> or --help)", a)
@@ -285,7 +286,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.report_set && is_diff && o.compat != .None && !((cmd == .Schema && sv == .Diff) || o.diff_shape || (o.old_schema != "" && o.new_schema != "") || (o.schema_flag_set && len(o.files) == 2 && o.old_schema == "" && o.new_schema == "")), "--report on diff --compat requires two schemas (--schema, --old-schema/--new-schema, --shape, or schema diff)"},
 		{is_diff && o.compat != .None && !((cmd == .Schema && sv == .Diff) || o.diff_shape || (o.old_schema != "" && o.new_schema != "") || (o.schema_flag_set && len(o.files) == 2 && o.old_schema == "" && o.new_schema == "")), "--compat requires two schemas (--schema, --old-schema/--new-schema, --shape, or schema diff)"},
 		{o.diff_json && !is_diff && cmd != .Config, "--json only applies to diff and config (use --report json for check)" if is_check else "--json only applies to diff and config"},
-		{o.diff_facts && cmd != .Diff && cmd != .Fmt && cmd != .Run, "--facts only applies to queries, diff, and fmt"},
+		{o.diff_facts && cmd != .Diff && cmd != .Fmt && cmd != .Run && !(cmd == .Edit && has_edit_patch), "--facts only applies to queries, diff, fmt, and edit --patch/--merge-patch"},
 		{(o.old_schema != "" || o.new_schema != "") && !is_diff, "--old-schema and --new-schema only apply to diff and schema diff"},
 		{o.max_errors > 0 && !is_check && cmd != .Fmt && !(is_diff && (o.old_schema != "" || o.new_schema != "") && len(o.files) == 1), "--max-errors only applies to check, fmt, and single-file diff drift"},
 		{o.jsonpath && cmd != .Run && !(is_check && has_cf), "--jsonpath can only be used with query execution or check --filter"},
@@ -299,6 +300,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.sql && (o.stream || o.stream_errors), "--sql cannot be combined with --stream"},
 		{o.sql && o.raw_input, "--sql cannot be combined with --raw-input"},
 		{o.sql && o.each, "--sql cannot be combined with --each"},
+		{o.sql && o.where_mode, "--where is not supported with --sql"},
 		{o.sql && len(o.lib_dirs) > 0, "-L/--library-path cannot be combined with --sql"},
 		{o.permissive && !o.sql, "--permissive requires --sql"},
 		{cmd == .Run && o.jsonpath && (o.null_input || (o.raw_input && !o.follow) || o.slurp || o.stream || o.stream_errors || o.each), "--jsonpath cannot be combined with -n, -R, -s, --stream, or --each"},
@@ -322,7 +324,6 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 			return fmt.aprintf("--with variable %q conflicts with --arg/--argjson/--rawfile/--slurpfile", ws.name, allocator = a)
 		}
 	}
-	has_edit_patch := o.patch_file != "" || o.merge_patch_file != ""
 	is_infer := cmd == .Schema && sv == .Infer
 	is_odin := cmd == .Schema && sv == .Odin
 	is_diff_two_schema := is_diff && ((cmd == .Schema && sv == .Diff && !o.diff_shape && !(len(o.files) == 1 && (o.old_schema != "" || o.new_schema != ""))) || (o.old_schema != "" && o.new_schema != "") || (o.schema_flag_set && len(o.files) == 2 && o.old_schema == "" && o.new_schema == ""))

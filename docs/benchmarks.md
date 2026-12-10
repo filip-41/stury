@@ -1,7 +1,8 @@
 # Benchmarks
 
-How **stury** performs on everyday command-line jobs and in-process library workloads (measured on **stury 0.3.0** prior to 0.4.x's columnar/spreadsheet/SQL additions), compared against
-established C, C\+\+, Rust, Go, and Python tools on identical inputs with verified output parity. All measurements below are warm-cache timings from a single Apple M5 Max machine; the in-process library tables are from 0.3.0 with external peer drivers.
+How **stury** performs on everyday command-line jobs and in-process library workloads, compared against established C, C\+\+, Rust, Go, and Python tools on identical inputs with verified output parity.
+
+The core CLI and library tables below are the **stury 0.3.0** baseline (prior to 0.4.x's stateless SQL, Arrow IPC/Parquet, XLSX/ODS spreadsheets, and dotenv/INI/HCL2 additions); a clearly labeled **0.4.x** subsection below adds measured HCL2 numbers against Go `hashicorp/hcl/v2` on the same Apple M5 Max machine. All measurements are warm-cache timings from a single Apple M5 Max machine; the 0.3.0 in-process library tables used external peer drivers.
 
 To run CLI peer benchmarks locally or on Linux x86-64 / ARM64 CI runners, see [bench/README.md](../bench/README.md#cross-tool-comparisons)
 (`make bench-peer`). Benchmark fixtures live under `/bench/fixtures/` (gitignored; generate or fetch them locally using the fixture commands in `bench/README.md`). For commit-to-commit A/B probes, see [bench/README.md](../bench/README.md).
@@ -228,6 +229,18 @@ These three `jq` cases isolate stury's demand-driven query planner without multi
 - **DOM Build (4-file geomean):** **1.80×** `rapidyaml`, **6.39×** `libfyaml`, **6.21×** `libyaml`, **6.95×** `saphyr` (`0.40–0.76 GB/s`).
 - **Typed Unmarshal & Marshal:** borrow/copy `logs.yaml` **0.62** / **0.55 GB/s** (**8.61×** / **8.27×** `serde_yaml_ng`); typed block marshal **1.81 GB/s** (**3.98×** `rapidyaml`, **15.1×** `serde_yaml_ng`).
 - **Multi-Doc `---` Streams & Edit:** `k8s-prometheus-operator.yaml` validate **1.57** (1T) / **3.18 GB/s** (6T), build **1.10 GB/s** vs `rapidyaml` `0.44`; 1,000 scalar edits on `logs.yaml` `1.35 GB/s`.
+
+### 0.4.x Addition: HCL2 (`stury` vs Go `hashicorp/hcl/v2`, Apple M5 Max, `1T`)
+
+Measured on the current 0.4.x tree on the same Apple M5 Max machine against Go `hashicorp/hcl/v2` (`hclsyntax` and `hclwrite`) on a 625 KB, 2,000-resource `.tf` fixture (`1T`):
+
+| Operation | `stury` (`1T`) | Go `hashicorp/hcl/v2` (`1T`) | Speedup |
+| :--- | ---: | ---: | ---: |
+| **Validate** | **849 MB/s** | `18.1 MB/s` (`hclsyntax`) | **47×** |
+| **DOM Build** | **768 MB/s** | `18.1 MB/s` (`hclsyntax`) | **42×** |
+| **Write** | **3,250 MB/s** | `28.6 MB/s` (`hclwrite`) | **114×** |
+
+Overall, `stury`'s HCL2 parser and writer run **42×–114× faster** than `hashicorp/hcl/v2` on this fixture. Other 0.4.x additions (SQL, Arrow IPC/Parquet, XLSX/ODS, dotenv, INI) do not yet have full peer-comparison tables published here.
 
 </details>
 

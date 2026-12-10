@@ -363,7 +363,7 @@ run_with_options :: proc(
 		code = run_serve(&eff, eff_stdout_w, stderr_w, alloc)
 	case .Run:
 		code = run_query(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, rctx)
-		if eff.walked_dir && !eff.each && !eff.jsonpath && !eff.sql && !eff.xpath && !eff.css && (code == EXIT_RUNTIME || code == EXIT_USAGE) && stderr_w.procedure != nil {
+		if eff.walked_dir && len(eff.files) > 0 && !eff.each && !eff.jsonpath && !eff.sql && !eff.xpath && !eff.css && code == EXIT_RUNTIME && stderr_w.procedure != nil {
 			fmt.wprintln(stderr_w, "stury: hint: --each runs each file on its own")
 		}
 	}
