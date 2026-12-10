@@ -83,8 +83,8 @@ static void test_abi_layout(void) {
     CHECK_EQ_U64(stury_abi_version(), STURY_ABI_VERSION);
     CHECK_EQ_U64(STURY_VERSION_MAJOR, 0);
     CHECK_EQ_U64(STURY_VERSION_MINOR, 4);
-    CHECK_EQ_U64(STURY_VERSION_PATCH, 3);
-    CHECK(strcmp(STURY_VERSION_STRING, "0.4.3") == 0);
+    CHECK_EQ_U64(STURY_VERSION_PATCH, 4);
+    CHECK(strcmp(STURY_VERSION_STRING, "0.4.4") == 0);
     CHECK(stury_version() != NULL);
     CHECK(strcmp(stury_version(), STURY_VERSION_STRING) == 0);
 

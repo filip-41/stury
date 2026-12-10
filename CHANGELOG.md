@@ -1,12 +1,30 @@
 # Changelog
 
-## Unreleased
+## 0.4.4 (2026-12-11)
 
 ### Formats
 
 - Added native `dotenv` (`.env`, `.env.*`) format support across `stury:formats/dotenv`, shared `stury:lib/codec/config`, `stury:engine`, `stury:capi` (`STURY_FORMAT_DOTENV`), `stury:stury`, and CLI (`--from dotenv|env`, `--to dotenv|env`, `fmt`, lossless byte-preserving `edit`, `check`, `diff`, `serve`), with zero-allocation streaming `validate`, partial `scan`, and single-allocation fast writing.
 - Added native `ini` (`.ini`, `.cfg`) format support across `stury:formats/ini`, `stury:engine`, `stury:capi` (`STURY_FORMAT_INI`), `stury:stury`, and CLI (`--from ini|cfg`, `--to ini|cfg`, `fmt`, lossless byte-preserving `edit`, `check`, `diff`, `serve`), with single-pass direct-to-tape `build`, `[section]` merging, `#`/`;` comments, continuations, and fast unquoted/quoted writing.
-- Added native `hcl` (`.hcl`, `.tf`, `.tfvars`) format support across `stury:formats/hcl`, `stury:engine`, `stury:capi` (`STURY_FORMAT_HCL`), `stury:stury`, and CLI (`--from hcl|tf|tfvars|hcl2`, `--to hcl|tf|tfvars`, `fmt`, surgical lossless block/attribute `edit`, `check`, `diff`, `serve`), with labeled block merging, repeated-block array promotion, heredocs, templates, `#`/`//`/`/* */` comments, and register-hoisted fast writing.
+- Added native `hcl` (`.hcl`, `.tf`, `.tfvars`) format support across `stury:formats/hcl`, `stury:engine`, `stury:capi` (`STURY_FORMAT_HCL`), `stury:stury`, and CLI (`--from hcl|tf|tfvars|hcl2`, `--to hcl|tf|tfvars`, `fmt`, surgical lossless block/attribute `edit`, `check`, `diff`, `serve`), with labeled block merging, repeated-block array promotion, heredocs, templates, `#`/`//`/`/* */` comments, and register-hoisted fast writing (42×–114× faster than Go `hashicorp/hcl/v2` on 2,000-resource `.tf` fixtures).
+
+### Performance & Engine
+
+- Added 3-wave SIMD coarse spine parallelization for JSON5 (unquoted/single-quoted keys, mixed quotes, U+2028/U+2029 line comments, trailing commas) and unified `eval_record_batch_parallel` onto slice-partitioned worker execution, cutting `json5_logs_id` (8.0 MiB) from 36.8 ms to **4.1 ms** (`8.9×` faster `auto`, `1.8×` faster than `1T`).
+- Improved HTML streaming serialization performance.
+
+### Query Languages, Edits & Fidelity
+
+- Added expanded `jq` builtins and a balanced-braces embed scanner for nested cross-language embeds (`~sql`, `~jq`, `~xpath`, `~css`).
+- Added YAML `--edit-anchors` mode and in-place `.@style` edit fidelity fixes across query, YAML, TOML, XML/HTML, and JSON5.
+- Hardened SQL unbound parameter handling, partial-scan taint checks, static auxiliary table checking, and DDL `CHECK` constraint sampling/reporting.
+- Fixed columnar predicate pushdown purity, empty Arrow IPC refusal, and Parquet date preservation.
+- Polished CLI UX guards, `serve` help, demo files, and Windows path handling in tests.
+
+### Benchmarks & Reproducibility
+
+- Added a SHA-256-pinned fixture generator and fetcher (`make bench-fixtures` / `stury-bench fixtures --check-ir` with `bench/fixtures.toml` and `bench/tools/check_ir`) so third parties can reproduce the full benchmark corpus and all 41 committed Odin probes on a fresh clone.
+- Expanded `bench/peer/` to 102 full-corpus cases across 27 suites (52 self-contained synthetic cases) covering SQL, Parquet, Arrow IPC, CBOR, MessagePack, JSON5, XLSX, ODS, TSV, HCL2, INI, dotenv, XPath, JSONPath, XSD, lossless `edit`, ZSTD/Gzip streams, multi-file walking, `fmt`, `diff`, `schema infer`, and `inspect`, and added `bzip2`, `encoding`, and `xpath` Odin probes.
 
 ## 0.4.3 (2026-12-09)
 

@@ -2,7 +2,7 @@
 
 How **stury** performs on everyday command-line jobs and in-process library workloads, compared against established C, C\+\+, Rust, Go, and Python tools on identical inputs with verified output parity.
 
-The CLI tables below are measured on **stury 0.4.4 (pre-release)** across the **102-case full corpus** (`--mode full`, 27 suites covering JSON, JSONC, JSON5, NDJSON, CSV, TSV, YAML, TOML, XML, HTML, CBOR, MessagePack, Parquet, Arrow IPC, XLSX, ODS, HCL2, INI, dotenv, SQL, XPath, JSONPath, JSON Schema, XSD, lossless `edit`, ZSTD/Gzip streaming, multi-file walking, `fmt`, `diff`, `schema infer`, and `inspect`) — including both `auto` and `--threads 1` (`1T`) runs for `stury`. The in-process library tables below are the **0.3.0** external-driver baseline alongside the **0.4.4** HCL2 comparison against Go `hashicorp/hcl/v2` on the same Apple M5 Max machine. All measurements are warm-cache timings from a single Apple M5 Max machine.
+The CLI tables below are measured on **stury 0.4.4** across the **102-case full corpus** (`--mode full`, 27 suites covering JSON, JSONC, JSON5, NDJSON, CSV, TSV, YAML, TOML, XML, HTML, CBOR, MessagePack, Parquet, Arrow IPC, XLSX, ODS, HCL2, INI, dotenv, SQL, XPath, JSONPath, JSON Schema, XSD, lossless `edit`, ZSTD/Gzip streaming, multi-file walking, `fmt`, `diff`, `schema infer`, and `inspect`) — including both `auto` and `--threads 1` (`1T`) runs for `stury`. The in-process library tables below are the **0.3.0** external-driver baseline alongside the **0.4.4** HCL2 comparison against Go `hashicorp/hcl/v2` on the same Apple M5 Max machine. All measurements are warm-cache timings from a single Apple M5 Max machine.
 
 To run CLI peer benchmarks locally or on Linux x86-64 / ARM64 CI runners, see [bench/README.md](../bench/README.md#cross-tool-comparisons)
 (`make bench-peer` for the self-contained 52-case synthetic suite, or `make bench-fixtures && python3 bench/peer/run.py --mode full` for the full 102-case corpus). Benchmark fixtures live under `/bench/fixtures/` (gitignored; materialize the SHA-256-pinned corpus with [make bench-fixtures](../bench/README.md#materializing-benchmark-fixtures)). For commit-to-commit A/B probes, see [bench/README.md](../bench/README.md).
@@ -13,7 +13,7 @@ To run CLI peer benchmarks locally or on Linux x86-64 / ARM64 CI runners, see [b
 
 Measured warm-cache on a single Apple M5 Max (18 cores, macOS `arm64`, NEON). Every tool ran with strict output parity checked before timing. CLI comparisons run `stury` in its default automatic multi-threaded mode (`auto`) and with explicit `--threads 1` (`1T`); `qsv` and `duckdb` use their default threading, and `jq`, `jaq`, `gojq`, `mlr`, `dasel`, `yq`, `xmllint`, `xmlstarlet`, and `htmlq` run `1T`. Library rows are single-threaded (`1T`) unless marked `6T`.
 
-### Real-World CLI Workloads (`hyperfine 2.0.0 --warmup 2 --min-runs 5`, median warm-cache wall time; `stury 0.4.4 pre-release`)
+### Real-World CLI Workloads (`hyperfine 2.0.0 --warmup 2 --min-runs 5`, median warm-cache wall time; `stury 0.4.4`)
 
 | Job | Input | `stury` `1T` | `stury` `auto` | Peer tools (default CLI unless noted) |
 | --- | --- | ---: | ---: | --- |
@@ -98,7 +98,7 @@ stury enforces strict validation and round-trip fidelity by default, and isn't f
 ## Detailed Results
 
 <details>
-<summary><b>1. CLI Benchmarks (0.4.4 Pre-Release: 102-Case Full Corpus Across 27 Suites)</b></summary>
+<summary><b>1. CLI Benchmarks (0.4.4: 102-Case Full Corpus Across 27 Suites)</b></summary>
 
 Speedup `> 1.00×` means `stury` is faster (`peer_ms / stury_ms`). `stury` is benchmarked in both `auto` (default multi-threaded scaling) and explicit `--threads 1` (`1T`) modes.
 
@@ -293,7 +293,7 @@ Measured in `bench/peer/run.py --mode full` (0 parity diffs across all 38 cases;
 
 ### 0.4.4 Addition: HCL2 (`stury` vs Go `hashicorp/hcl/v2`, Apple M5 Max, `1T`)
 
-Measured on the 0.4.4 pre-release tree on the same Apple M5 Max machine against Go `hashicorp/hcl/v2` (`hclsyntax` and `hclwrite`) on a 625 KB, 2,000-resource `.tf` fixture (`1T`):
+Measured on the 0.4.4 tree on the same Apple M5 Max machine against Go `hashicorp/hcl/v2` (`hclsyntax` and `hclwrite`) on a 625 KB, 2,000-resource `.tf` fixture (`1T`):
 
 | Operation | `stury` (`1T`) | Go `hashicorp/hcl/v2` (`1T`) | Speedup |
 | :--- | ---: | ---: | ---: |

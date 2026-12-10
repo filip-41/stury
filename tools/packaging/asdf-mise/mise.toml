@@ -2,4 +2,4 @@
 # Run `mise install` in a directory containing this file.
 
 [tools]
-"github:filip-41/stury" = "0.4.3"
+"github:filip-41/stury" = "0.4.4"

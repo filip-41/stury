@@ -107,7 +107,7 @@ FUZZ_SECONDS ?= 5
 fuzz-smoke:
 	@python3 tools/run_fuzz.py --seconds $(FUZZ_SECONDS)
 
-STURY_VERSION ?= 0.4.3
+STURY_VERSION ?= 0.4.4
 ifeq ($(origin STURY_GIT_HASH), undefined)
 STURY_GIT_HASH := $(shell git rev-parse --short HEAD 2>/dev/null)
 endif
