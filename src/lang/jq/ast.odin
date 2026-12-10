@@ -62,6 +62,7 @@ Node_Flag :: enum u8 {
 	Single, // at most one output, and nothing after it
 	Native, // single, no generator, no call of a jq function or filter argument, at most `NATIVE_HEIGHT` tall
 	Distinct_Keys, // `.Object` whose keys are compile-time distinct string literals
+	Raw_Embed, // string literal emitted from `~lang{...}` / `~lang#{...}#` (loc starts at body_lo, no quotes)
 }
 
 @(private)

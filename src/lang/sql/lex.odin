@@ -3,6 +3,7 @@ package sql
 import "base:runtime"
 import "core:slice"
 import "stury:lib/base/spell"
+import "stury:lib/query"
 
 // Zero-allocation stateless SQL lexer.
 // Supports case-insensitive ASCII keywords, `--` line comments, nested `/* ... */` block comments,
@@ -39,6 +40,7 @@ Token_Kind :: enum u8 {
 	Concat,
 	Cast,
 	Tilde,
+	Embed_Raw,
 }
 
 @(private)
@@ -166,7 +168,27 @@ lexer_next :: proc "contextless" (l: ^Lexer) -> Token {
 	case '*': return {kind = .Star, lo = u32(pos), hi = u32(l.pos)}
 	case '/': return {kind = .Slash, lo = u32(pos), hi = u32(l.pos)}
 	case '%': return {kind = .Percent, lo = u32(pos), hi = u32(l.pos)}
-	case '~': return {kind = .Tilde, lo = u32(pos), hi = u32(l.pos)}
+	case '~':
+		if l.pos < len(l.src) && query.is_embed_tag_start(l.src[l.pos]) {
+			tag_end := l.pos + 1
+			for tag_end < len(l.src) && query.is_embed_tag_byte(l.src[tag_end]) {
+				tag_end += 1
+			}
+			tag := string(l.src[l.pos:tag_end])
+			if res, matched := query.scan_embed_raw(l.src, tag, tag_end, case_insensitive = true); matched {
+				l.pos = res.end_pos
+				if res.err == .Unterminated {
+					l.err_msg = "unterminated ~<lang>{...} embedded query"
+					return {kind = .Error, lo = u32(pos), hi = u32(min(tag_end + 1, len(l.src)))}
+				}
+				if res.err == .Depth_Exceeded {
+					l.err_msg = "embedded query nesting exceeds depth limit"
+					return {kind = .Error, lo = u32(pos), hi = u32(res.end_pos)}
+				}
+				return {kind = .Embed_Raw, lo = u32(pos), hi = u32(res.end_pos)}
+			}
+		}
+		return {kind = .Tilde, lo = u32(pos), hi = u32(l.pos)}
 	case '=':
 		return {kind = .Eq, lo = u32(pos), hi = u32(l.pos)}
 	case '<':
@@ -264,6 +286,13 @@ scan_number :: proc "contextless" (l: ^Lexer, pos: int) -> Token {
 @(private)
 token_raw :: #force_inline proc "contextless" (src: []u8, tok: Token) -> string {
 	return string(src[tok.lo:tok.hi])
+}
+
+// Extracts the language tag token and raw body token from a `.Embed_Raw` token (`~lang{...}` or `~lang#{...}#`).
+@(private)
+embed_raw_parts :: proc "contextless" (src: []u8, tok: Token) -> (tag_tok: Token, body_tok: Token) {
+	tag_lo, tag_hi, body_lo, body_hi := query.embed_raw_parts(src, int(tok.lo), int(tok.hi), case_insensitive = true)
+	return {kind = .Ident, lo = u32(tag_lo), hi = u32(tag_hi)}, {kind = .Embed_Raw, lo = u32(body_lo), hi = u32(body_hi)}
 }
 
 @(private)

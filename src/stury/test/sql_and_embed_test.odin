@@ -398,3 +398,179 @@ stury_parallel_columnar_sql_parquet_and_arrow :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+balanced_embeds_raw_hashes_offsets_and_bugfixes :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	Collect :: struct {
+		rows: [dynamic]string,
+	}
+	emit_cb :: proc(ctx: rawptr, out_json: []u8) -> bool {
+		c := (^Collect)(ctx)
+		append(&c.rows, strings.clone(string(out_json)))
+		return true
+	}
+
+	// 1. jq -> `~sql{ ... }` with single-quoted SQL literals (zero quote escaping) and `~jq{{a: .x}}` object literal.
+	{
+		jp, errs := stury.jq_compile(`.services | ~sql{ SELECT name, SUM(cost) AS c FROM _ WHERE env = 'prod' GROUP BY name ORDER BY name }`)
+		testing.expect_value(t, len(errs), 0)
+		defer stury.jq_destroy(jp)
+
+		col: Collect
+		defer { for s in col.rows { delete(s) }; delete(col.rows) }
+		src := `{"services":[{"name":"api","env":"prod","cost":10},{"name":"api","env":"dev","cost":99},{"name":"api","env":"prod","cost":5},{"name":"db","env":"prod","cost":20}]}`
+		jres := stury.jq_run(jp, transmute([]u8)src, json.Spec.Json, emit_cb, &col)
+		defer stury.jq_run_result_destroy(&jres)
+		testing.expect_value(t, jres.err, stury.Query_Error.None)
+		testing.expect_value(t, len(col.rows), 2)
+		if len(col.rows) == 2 {
+			testing.expect_value(t, col.rows[0], `{"name":"api","c":15}`)
+			testing.expect_value(t, col.rows[1], `{"name":"db","c":20}`)
+		}
+	}
+	{
+		jp, errs := stury.jq_compile(`~jq{{a: .x}}`)
+		testing.expect_value(t, len(errs), 0)
+		defer stury.jq_destroy(jp)
+
+		col: Collect
+		defer { for s in col.rows { delete(s) }; delete(col.rows) }
+		jres := stury.jq_run(jp, transmute([]u8)string(`{"x":42}`), json.Spec.Json, emit_cb, &col)
+		defer stury.jq_run_result_destroy(&jres)
+		testing.expect_value(t, jres.err, stury.Query_Error.None)
+		testing.expect_value(t, len(col.rows), 1)
+		if len(col.rows) == 1 {
+			testing.expect_value(t, col.rows[0], `{"a":42}`)
+		}
+	}
+
+	// 2. jq -> `~sql#{ ... }#` raw delimiter (Windows backslash path + unbalanced `}`) & nested embeds & jq interpolation.
+	{
+		jp, errs := stury.jq_compile(`~sql#{ SELECT name FROM _ WHERE path = 'C:\' }#`)
+		testing.expect_value(t, len(errs), 0)
+		defer stury.jq_destroy(jp)
+
+		col: Collect
+		defer { for s in col.rows { delete(s) }; delete(col.rows) }
+		src := `[{"name":"win","path":"C:\\"},{"name":"unix","path":"/"}]`
+		jres := stury.jq_run(jp, transmute([]u8)src, json.Spec.Json, emit_cb, &col)
+		defer stury.jq_run_result_destroy(&jres)
+		testing.expect_value(t, jres.err, stury.Query_Error.None)
+		testing.expect_value(t, len(col.rows), 1)
+		if len(col.rows) == 1 {
+			testing.expect_value(t, col.rows[0], `{"name":"win"}`)
+		}
+	}
+	{
+		// Nested `~jq{ . | ~sql#{ ... }# }` and `"\( ~sql{ ... } )"`.
+		jp, errs := stury.jq_compile(`~jq{ . | ~sql#{ SELECT 'a}b' AS v FROM _ }# } | "val=\( ~sql{ SELECT v FROM _ }.v )"`)
+		testing.expect_value(t, len(errs), 0)
+		defer stury.jq_destroy(jp)
+
+		col: Collect
+		defer { for s in col.rows { delete(s) }; delete(col.rows) }
+		jres := stury.jq_run(jp, transmute([]u8)string(`{"x":1}`), json.Spec.Json, emit_cb, &col)
+		defer stury.jq_run_result_destroy(&jres)
+		testing.expect_value(t, jres.err, stury.Query_Error.None)
+		testing.expect_value(t, len(col.rows), 1)
+		if len(col.rows) == 1 {
+			testing.expect_value(t, col.rows[0], `"val=a}b"`)
+		}
+	}
+
+	// 3. SQL -> `FROM ~jq{ ... }`, `SELECT ~jq{ ... }(col)`, `ARRAY(~jsonpath{ ... }(o))`, and `FROM ~jq{ ... }($aux) AS x`.
+	{
+		sp, serr := stury.sql_compile(`SELECT o.id, ~jq{ .user.name + "}" }(o) AS uname, ARRAY(~jsonpath{ $.tags[*] }(o)) AS tags FROM ~jq{ .orders[] | select(.active) } AS o ORDER BY o.id`)
+		defer stury.sql_destroy_compile_error(&serr)
+		testing.expectf(t, serr.kind == stury.Sql_Compile_Error{}.kind, "sql_compile failed: kind=%v off=%d msg=%q", serr.kind, serr.offset, serr.message)
+		defer stury.sql_destroy(sp)
+
+		col: Collect
+		defer { for s in col.rows { delete(s) }; delete(col.rows) }
+		src := `{"orders":[{"id":2,"active":false,"user":{"name":"skip"},"tags":[]},{"id":1,"active":true,"user":{"name":"ada"},"tags":["a","b"]}]}`
+		sres := stury.sql_eval(sp, transmute([]u8)src, json.Spec.Json, emit_cb, &col)
+		defer stury.sql_eval_result_destroy(&sres)
+		testing.expect_value(t, sres.err, stury.Query_Error.None)
+		testing.expect_value(t, len(col.rows), 1)
+		if len(col.rows) == 1 {
+			testing.expect_value(t, col.rows[0], `{"id":1,"uname":"ada}","tags":["a","b"]}`)
+		}
+	}
+	{
+		sp, serr := stury.sql_compile(`SELECT x.v FROM ~jq{ .items[] }($aux) AS x ORDER BY x.v`, {aux_names = {"aux"}})
+		defer stury.sql_destroy_compile_error(&serr)
+		testing.expect_value(t, serr.kind, stury.Sql_Compile_Error{}.kind)
+		defer stury.sql_destroy(sp)
+
+		col: Collect
+		defer { for s in col.rows { delete(s) }; delete(col.rows) }
+		aux := [1]stury.Aux_Source{{name = "aux", src = transmute([]u8)string(`{"items":[{"v":2},{"v":1}]}`), spec = json.Spec.Json}}
+		sres := stury.sql_eval(sp, transmute([]u8)string(`{}`), json.Spec.Json, emit_cb, &col, {aux = aux[:]})
+		defer stury.sql_eval_result_destroy(&sres)
+		testing.expect_value(t, sres.err, stury.Query_Error.None)
+		testing.expect_value(t, len(col.rows), 2)
+		if len(col.rows) == 2 {
+			testing.expect_value(t, col.rows[0], `{"v":1}`)
+			testing.expect_value(t, col.rows[1], `{"v":2}`)
+		}
+	}
+
+	// 4. Exact error offset remapping (both raw `~lang{...}` and quoted `~lang("...")`) + `~xpath` in error strings + `~sql::foo` tag stop.
+	{
+		q_raw := `~sql{ SELECT @ }`
+		p1, errs1 := stury.jq_compile(q_raw)
+		defer stury.jq_destroy(p1)
+		testing.expect(t, len(errs1) > 0)
+		if len(errs1) > 0 {
+			want_at := strings.index_byte(q_raw, '@')
+			testing.expect_value(t, errs1[0].loc.start, want_at)
+		}
+
+		q_str := `~sql("SELECT @")`
+		p2, errs2 := stury.jq_compile(q_str)
+		defer stury.jq_destroy(p2)
+		testing.expect(t, len(errs2) > 0)
+		if len(errs2) > 0 {
+			want_at := strings.index_byte(q_str, '@')
+			testing.expect_value(t, errs2[0].loc.start, want_at)
+		}
+
+		p_fmt, errs_fmt := stury.jq_compile(`~json{ . }`)
+		defer stury.jq_destroy(p_fmt)
+		testing.expect(t, len(errs_fmt) > 0 && strings.contains(errs_fmt[0].msg, "~xpath"))
+
+		p_unk, errs_unk := stury.jq_compile(`~bogus{ . }`)
+		defer stury.jq_destroy(p_unk)
+		testing.expect(t, len(errs_unk) > 0 && strings.contains(errs_unk[0].msg, "~xpath"))
+
+		p_unterm, errs_unterm := stury.jq_compile(`~sql{ SELECT 1`)
+		defer stury.jq_destroy(p_unterm)
+		testing.expect_value(t, len(errs_unterm), 1)
+		if len(errs_unterm) == 1 {
+			testing.expect(t, strings.contains(errs_unterm[0].msg, "unterminated ~sql{...}"), errs_unterm[0].msg)
+		}
+
+		// `~sql::foo` stops tag before `::` (no module-colon capture).
+		p_colon, errs_colon := stury.jq_compile(`~sql::foo("SELECT 1")`)
+		defer stury.jq_destroy(p_colon)
+		testing.expect(t, len(errs_colon) > 0)
+		if len(errs_colon) > 0 {
+			testing.expect(t, !strings.contains(errs_colon[0].msg, "~sql::foo"), errs_colon[0].msg)
+		}
+
+		// SQL error offset + `~xpath` in unknown language message.
+		sq_bad := `SELECT ~sql{ SELECT @ } FROM _`
+		sp1, serr1 := stury.sql_compile(sq_bad)
+		defer stury.sql_destroy_compile_error(&serr1)
+		defer stury.sql_destroy(sp1)
+		testing.expect(t, serr1.kind != .None)
+		testing.expect_value(t, serr1.offset, strings.index_byte(sq_bad, '@'))
+
+		sp2, serr2 := stury.sql_compile(`SELECT * FROM ~bogus{ . }`)
+		defer stury.sql_destroy_compile_error(&serr2)
+		defer stury.sql_destroy(sp2)
+		testing.expect(t, serr2.kind == .Semantic && strings.contains(serr2.message, "~xpath"))
+	}
+}

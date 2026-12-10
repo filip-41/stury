@@ -907,3 +907,31 @@ cli_sql_csv_hint_uri_single_obj_and_error_filename :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(r_pure.stderr, "<sql>"), r_pure.stderr)
 	testing.expect(t, !strings.contains(r_pure.stderr, "<null>"), r_pure.stderr)
 }
+
+@(test)
+cli_balanced_embeds_and_jq_embed_host :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	data_f := write_tmp_file(t, dir, "data.json", transmute([]u8)string(
+		`{"services":[{"name":"api","env":"prod","cost":10},{"name":"api","env":"dev","cost":99},{"name":"db","env":"prod","cost":20}]}`,
+	)); defer delete(data_f)
+
+	// 1. jq -> `~sql{ ... }` without quote escaping.
+	r1 := invoke({"-c", `.services | ~sql{ SELECT name, SUM(cost) AS c FROM _ WHERE env = 'prod' GROUP BY name ORDER BY name }`, data_f})
+	defer run_out_destroy(&r1)
+	testing.expectf(t, r1.code == 0, "jq ~sql{} failed: %s", r1.stderr)
+	testing.expect_value(t, r1.stdout, "{\"name\":\"api\",\"c\":10}\n{\"name\":\"db\",\"c\":20}\n")
+
+	// 2. `--sql` -> `FROM ~jq{ ... }` + `SELECT ~jq{ ... }(col)`.
+	r2 := invoke({"-c", "--sql", `SELECT s.name, ~jq{ .cost * 2 }(s) AS doubled FROM ~jq{ .services[] | select(.env == "prod") } AS s ORDER BY s.name`, data_f})
+	defer run_out_destroy(&r2)
+	testing.expectf(t, r2.code == 0, "sql ~jq{} failed: %s", r2.stderr)
+	testing.expect_value(t, r2.stdout, "{\"name\":\"api\",\"doubled\":20}\n{\"name\":\"db\",\"doubled\":40}\n")
+
+	// 3. `~sql#{ ... }#` raw delimiter and `cli_worker_setup` `embed_host` forwarding (`now` + `stderr` in jq -> ~sql -> ~jq).
+	r3 := invoke_str({"-c", `~sql#{ SELECT ~jq{ (now > 1000000000) } AS ok, 'C:\' AS p FROM _ }#`}, `{"x":1}`)
+	defer run_out_destroy(&r3)
+	testing.expectf(t, r3.code == 0, "jq ~sql#{} embed_host failed: %s", r3.stderr)
+	testing.expect_value(t, r3.stdout, "{\"ok\":true,\"p\":\"C:\\\\\"}\n")
+}

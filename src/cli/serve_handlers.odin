@@ -461,12 +461,19 @@ serve_jp_emit_cb :: proc(ctx: rawptr, json_bytes: []u8, _: string) -> bool {
 
 @(private)
 serve_jq_worker_setup :: proc(_: rawptr, w: ^stury.Query_Worker) -> bool {
+	w.embed_host = {
+		data       = w,
+		now        = proc(_: rawptr) -> f64 { return f64(time.time_to_unix_nano(time.now())) / 1e9 },
+		random     = proc(_: rawptr, b: []u8) { runtime.rand_bytes(b) },
+		parse_json = engine.parse_json_hook,
+	}
 	w.hooks = {
 		data       = w,
 		markup     = engine.markup_hook,
-		parse_json = engine.parse_json_hook,
-		now        = proc(_: rawptr) -> f64 { return f64(time.time_to_unix_nano(time.now())) / 1e9 },
-		random     = proc(_: rawptr, b: []u8) { runtime.rand_bytes(b) },
+		parse_json = w.embed_host.parse_json,
+		now        = w.embed_host.now,
+		random     = w.embed_host.random,
+		embed_host = &w.embed_host,
 	}
 	return true
 }

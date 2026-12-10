@@ -231,24 +231,23 @@ cli_worker_setup :: proc(ctx: rawptr, w: ^Query_Worker) -> bool {
 	render_scratch_init(&ex.render_scratch, w.alloc)
 	w.user_data = ex
 
-	if sh.lang == .Sql {
-		w.embed_host = {
-			data       = w,
-			debug      = proc(d: rawptr, v: query.Value, h: ^query.Heap) { hook_msg(sh_of((^Query_Worker)(d)), v, h, true) },
-			stderr     = proc(d: rawptr, v: query.Value, h: ^query.Heap) { hook_msg(sh_of((^Query_Worker)(d)), v, h, false) },
-			now        = proc(_: rawptr) -> f64 { return f64(time.time_to_unix_nano(time.now())) / 1e9 },
-			random     = proc(_: rawptr, b: []u8) { runtime.rand_bytes(b) },
-			parse_json = engine.parse_json_hook,
-		}
-	} else if sh.lang == .Jq {
+	w.embed_host = {
+		data       = w,
+		debug      = proc(d: rawptr, v: query.Value, h: ^query.Heap) { hook_msg(sh_of((^Query_Worker)(d)), v, h, true) },
+		stderr     = proc(d: rawptr, v: query.Value, h: ^query.Heap) { hook_msg(sh_of((^Query_Worker)(d)), v, h, false) },
+		now        = proc(_: rawptr) -> f64 { return f64(time.time_to_unix_nano(time.now())) / 1e9 },
+		random     = proc(_: rawptr, b: []u8) { runtime.rand_bytes(b) },
+		parse_json = engine.parse_json_hook,
+	}
+	if sh.lang == .Jq {
 		w.hooks = {
 			data              = w,
 			markup            = engine.markup_hook,
-			parse_json        = engine.parse_json_hook,
-			now               = proc(_: rawptr) -> f64 { return f64(time.time_to_unix_nano(time.now())) / 1e9 },
-			random            = proc(_: rawptr, b: []u8) { runtime.rand_bytes(b) },
-			debug             = proc(d: rawptr, v: query.Value, h: ^query.Heap) { hook_msg(sh_of((^Query_Worker)(d)), v, h, true) },
-			stderr            = proc(d: rawptr, v: query.Value, h: ^query.Heap) { hook_msg(sh_of((^Query_Worker)(d)), v, h, false) },
+			parse_json        = w.embed_host.parse_json,
+			now               = w.embed_host.now,
+			random            = w.embed_host.random,
+			debug             = w.embed_host.debug,
+			stderr            = w.embed_host.stderr,
 			input             = proc(d: rawptr, h: ^query.Heap) -> (query.Value, bool, query.Status) { return hook_next_input(&cw_extra((^Query_Worker)(d)).hook_ctx, h) },
 			input_filename    = proc(d: rawptr, h: ^query.Heap) -> (query.Value, query.Status) {
 				fp := cw_extra((^Query_Worker)(d)).hook_ctx.file_path
@@ -257,6 +256,7 @@ cli_worker_setup :: proc(ctx: rawptr, w: ^Query_Worker) -> bool {
 			},
 			input_line_number = proc(d: rawptr) -> i64 { return cw_extra((^Query_Worker)(d)).hook_ctx.line_number },
 			zone              = proc(d: rawptr, secs: i64) -> (jq.Zone, bool) { return local_zone_at(&sh_of((^Query_Worker)(d)).zones, secs) },
+			embed_host        = &w.embed_host,
 		}
 	}
 	return true

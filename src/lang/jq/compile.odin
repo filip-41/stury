@@ -255,7 +255,12 @@ lookup :: proc(s: ^Scope, kind: Ref_Kind, name: string, arity: int) -> ^Scope {
 
 @(private)
 compile_error :: proc(r: ^Resolver, n: ^Node, format: string, args: ..any) {
-	append(r.errors, Compile_Error{msg = fmt.aprintf(format, ..args), loc = n.loc, file = r.file, src = r.src})
+	compile_error_at(r, n.loc, format, ..args)
+}
+
+@(private)
+compile_error_at :: proc(r: ^Resolver, loc: Loc, format: string, args: ..any) {
+	append(r.errors, Compile_Error{msg = fmt.aprintf(format, ..args), loc = loc, file = r.file, src = r.src})
 }
 
 @(private)

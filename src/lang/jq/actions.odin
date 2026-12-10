@@ -119,7 +119,12 @@ act :: proc(p: ^Parser, rule: int, v: []Sem, l: []Loc, at: Loc) -> (r: Sem) {
 		r = {node = mk(p, Node{kind = .Slice, a = v[1].node, b = b, c = c, flags = {.Opt} if rule <= 84 else {}, loc = at})}
 	case 88, 102, 104:
 		r = {node = node(p, .Try, v[1 if rule == 88 else 2].node, v[4].node if rule == 102 else nil, at = at)}
-	case 89: r = {node = literal(p, v[1].value, at)}
+	case 89:
+		ln := literal(p, v[1].value, at)
+		if v[1].value.kind == .String {
+			ln.flags += {.Raw_Embed}
+		}
+		r = {node = ln}
 	case 91: r = {node = mk(p, Node{kind = .Format, name = v[1].text, loc = at})}
 	case 92: r = {node = node(p, .Neg, v[2].node, at = at)}
 	case 94: r = {node = array_node(p, v[2].node, at)}

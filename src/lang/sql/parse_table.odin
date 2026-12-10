@@ -207,7 +207,7 @@ compile_sql_embed :: proc(
 		return -1, false
 	}
 	if !lang_ok {
-		p_fail(p, .Semantic, "unknown embedded query language; expected ~sql, ~jq, ~jsonpath, or ~css", tilde_tok)
+		p_fail(p, .Semantic, "unknown embedded query language; expected ~sql, ~jq, ~jsonpath, ~css, or ~xpath", tilde_tok)
 		return -1, false
 	}
 	ep, cerr := query.compile_embed(p.opts.embed, lang, {
@@ -394,39 +394,60 @@ parse_table_primary :: proc(p: ^Parser) -> Table_Ref {
 		}
 	}
 
-	// 2. Table-valued embedded query: `~<lang>('query' [, source]) [[AS] alias]`
-	if p.cur.kind == .Tilde {
-		tilde_tok := p_advance(p)
-		lang_tok := p.cur
-		if lang_tok.kind != .Ident || lang_tok.lo != tilde_tok.hi {
-			p_fail(p, .Syntax, "unary '~' is reserved for embedded ~<lang>(...) queries", tilde_tok)
-			return {cte_idx = -1, embed_idx = -1}
-		}
-		p_advance(p)
-		if !p_expect(p, .LParen, "expected '(' after embedded query language tag") {
-			return {cte_idx = -1, embed_idx = -1}
-		}
-		lit_tok := p.cur
-		if lit_tok.kind != .String {
-			p_fail(p, .Syntax, "embedded query must be a constant single-quoted string literal", lit_tok)
-			return {cte_idx = -1, embed_idx = -1}
-		}
-		p_advance(p)
-		decoded, derr := decode_quoted_owned(p.src, lit_tok, p.alloc)
-		if derr != nil {
-			p_fail(p, .Memory, "out of memory", lit_tok)
-			return {cte_idx = -1, embed_idx = -1}
-		}
+	// 2. Table-valued embedded query: `~<lang>('query' [, source])` or `~<lang>{...}[(source)] [[AS] alias]`
+	if p.cur.kind == .Tilde || p.cur.kind == .Embed_Raw {
+		tilde_tok: Token
+		lang_tok: Token
+		lit_tok: Token
+		decoded: string
 		src_ref: ^Table_Ref
-		if p.cur.kind == .Comma {
-			p_advance(p)
-			src_ref = parse_embed_source_ref(p)
-			if p.err.kind != .None {
+		if p.cur.kind == .Embed_Raw {
+			tilde_tok = p_advance(p)
+			lang_tok, lit_tok = embed_raw_parts(p.src, tilde_tok)
+			decoded = token_raw(p.src, lit_tok)
+			if p.cur.kind == .LParen && p.cur.lo == tilde_tok.hi {
+				p_advance(p)
+				src_ref = parse_embed_source_ref(p)
+				if p.err.kind != .None {
+					return {cte_idx = -1, embed_idx = -1}
+				}
+				if !p_expect(p, .RParen, "expected ')' after embedded query source") {
+					return {cte_idx = -1, embed_idx = -1}
+				}
+			}
+		} else {
+			tilde_tok = p_advance(p)
+			lang_tok = p.cur
+			if lang_tok.kind != .Ident || lang_tok.lo != tilde_tok.hi {
+				p_fail(p, .Syntax, "unary '~' is reserved for embedded ~<lang>(...) queries", tilde_tok)
 				return {cte_idx = -1, embed_idx = -1}
 			}
-		}
-		if !p_expect(p, .RParen, "expected ')' to close embedded query call") {
-			return {cte_idx = -1, embed_idx = -1}
+			p_advance(p)
+			if !p_expect(p, .LParen, "expected '(' after embedded query language tag") {
+				return {cte_idx = -1, embed_idx = -1}
+			}
+			lit_tok = p.cur
+			if lit_tok.kind != .String {
+				p_fail(p, .Syntax, "embedded query must be a constant single-quoted string literal", lit_tok)
+				return {cte_idx = -1, embed_idx = -1}
+			}
+			p_advance(p)
+			dec, derr := decode_quoted_owned(p.src, lit_tok, p.alloc)
+			if derr != nil {
+				p_fail(p, .Memory, "out of memory", lit_tok)
+				return {cte_idx = -1, embed_idx = -1}
+			}
+			decoded = dec
+			if p.cur.kind == .Comma {
+				p_advance(p)
+				src_ref = parse_embed_source_ref(p)
+				if p.err.kind != .None {
+					return {cte_idx = -1, embed_idx = -1}
+				}
+			}
+			if !p_expect(p, .RParen, "expected ')' to close embedded query call") {
+				return {cte_idx = -1, embed_idx = -1}
+			}
 		}
 		eidx, eok := compile_sql_embed(p, tilde_tok, lang_tok, lit_tok, decoded, .Stream)
 		if !eok {

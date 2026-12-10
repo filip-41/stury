@@ -420,3 +420,82 @@ embed_brief_preserves_valid_utf8_at_truncation_boundary :: proc(t: ^testing.T) {
 		testing.expectf(t, kernel.utf8_valid(transmute([]u8)brief), "invalid UTF-8 in brief: %x", transmute([]u8)brief)
 	}
 }
+
+@(test)
+scan_embed_raw_profiles_raw_hashes_nesting_and_errors :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	Case :: struct {
+		src:        string,
+		tag:        string,
+		open_pos:   int,
+		ci:         bool,
+		want_match: bool,
+		want_err:   query.Embed_Scan_Error,
+		want_body:  string,
+		want_end:   int,
+	}
+
+	cases := [?]Case{
+		// Adjacency checks: space before `{`, `(...)`, or `# comment` must NOT match.
+		{`~sql { SELECT 1 }`, "sql", 4, true, false, .None, "", 0},
+		{`~sql('SELECT 1')`, "sql", 4, true, false, .None, "", 0},
+		{`~jq# comment`, "jq", 3, false, false, .None, "", 0},
+
+		// Basic balanced braces & object literal at start (`~jq{{a: .x}}` is NOT a raw delimiter).
+		{`~sql{ SELECT 'prod' }`, "sql", 4, true, true, .None, ` SELECT 'prod' `, 21},
+		{`~jq{{a: .x}}`, "jq", 3, false, true, .None, `{a: .x}`, 12},
+
+		// Raw `#`-delimited forms (arbitrary `#` count, zero inner interpretation).
+		{`~sql#{ SELECT 'C:\' }#`, "sql", 4, true, true, .None, ` SELECT 'C:\' `, 22},
+		{`~sql##{ SELECT '}#' }##`, "sql", 4, true, true, .None, ` SELECT '}#' `, 23},
+		{`~jq#{ "unbalanced } }#`, "jq", 3, false, true, .None, ` "unbalanced } `, 22},
+
+		// SQL profile: doubled-quote escaping (no `\`), `--` line comment, nested `/* /* */ */`.
+		{`~sql{ SELECT 'a''}b', 'C:\', "col""}", ` + "`id``}`" + ` -- }'` + "\n" + `/* outer /* } */ inner */ }`, "sql", 4, true, true, .None, ` SELECT 'a''}b', 'C:\', "col""}", ` + "`id``}`" + ` -- }'` + "\n" + `/* outer /* } */ inner */ `, 80},
+
+		// JSONPath profile trims outer padding inside `~jsonpath{ ... }` for RFC 9535 compatibility.
+		{`~jsonpath{ $.tags[*] }`, "jsonpath", 9, true, true, .None, `$.tags[*]`, 22},
+
+		// jq profile: `\"` / `\\` escapes, `\( ... )` interpolation with braces & strings, `#` comment w/ `\` continuation & apostrophe.
+		{`~jq{ "a\"}" + "b\\" + "\( {k: "x}"} )" # don't close } \` + "\n" + `still comment }` + "\n" + `}`, "jq", 3, false, true, .None, ` "a\"}" + "b\\" + "\( {k: "x}"} )" # don't close } \` + "\n" + `still comment }` + "\n", 74},
+
+		// CSS profile: quotes, `/* } */`, and backslash escapes `\\` / `\}`.
+		{`~css{ div.a\}b[title="}"] /* } */ }`, "css", 4, false, true, .None, ` div.a\}b[title="}"] /* } */ `, 35},
+
+		// XPath profile: raw `'...'` / `"..."` (no backslash escape).
+		{`~xpath{ //a[@x='C:\' and @y="}"] }`, "xpath", 6, false, true, .None, ` //a[@x='C:\' and @y="}"] `, 34},
+
+		// Recursive nested embeds across language quoting/comment boundaries.
+		{`~jq{ . | ~sql#{ '}' }# }`, "jq", 3, false, true, .None, ` . | ~sql#{ '}' }# `, 24},
+		{`~jq{ . | ~sql{ SELECT 'a}b' } }`, "jq", 3, false, true, .None, ` . | ~sql{ SELECT 'a}b' } `, 31},
+		{`~sql{ SELECT ~jq{ "a\"}" }(x) }`, "sql", 4, true, true, .None, ` SELECT ~jq{ "a\"}" }(x) `, 31},
+
+		// Unterminated errors.
+		{`~sql{ SELECT 1`, "sql", 4, true, true, .Unterminated, "", 14},
+		{`~sql#{ SELECT 1 }`, "sql", 4, true, true, .Unterminated, "", 17},
+		{`~sql{ SELECT 'abc}`, "sql", 4, true, true, .Unterminated, "", 18},
+		{`~sql{ /* nested /* } */ }`, "sql", 4, true, true, .Unterminated, "", 25},
+		{`~jq{ "unterminated }`, "jq", 3, false, true, .Unterminated, "", 20},
+		{`~jq{ "\( .x }" }`, "jq", 3, false, true, .Unterminated, "", 16},
+	}
+
+	for c in cases {
+		res, matched := query.scan_embed_raw(transmute([]u8)c.src, c.tag, c.open_pos, c.ci)
+		testing.expectf(t, matched == c.want_match, "src=%q: matched=%v want=%v", c.src, matched, c.want_match)
+		if !c.want_match {
+			continue
+		}
+		testing.expectf(t, res.err == c.want_err, "src=%q: err=%v want=%v", c.src, res.err, c.want_err)
+		if c.want_err == .None {
+			testing.expectf(t, c.src[res.body_lo:res.body_hi] == c.want_body, "src=%q: body=%q want=%q", c.src, c.src[res.body_lo:res.body_hi], c.want_body)
+			testing.expectf(t, res.end_pos == c.want_end, "src=%q: end=%d want=%d", c.src, res.end_pos, c.want_end)
+		}
+	}
+
+	// Nesting depth cap prevents unbounded recursion.
+	deep := `~jq{~jq{~jq{~jq{ . }}}}`
+	dres, dmatch := query.scan_embed_raw(transmute([]u8)deep, "jq", 3, false, max_depth = 2)
+	testing.expect(t, dmatch)
+	testing.expect_value(t, dres.err, query.Embed_Scan_Error.Depth_Exceeded)
+}

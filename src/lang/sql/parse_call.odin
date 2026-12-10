@@ -119,6 +119,31 @@ classify_func :: proc "contextless" (name: string) -> Func_Kind {
 
 @(private)
 parse_expr_embed :: proc(p: ^Parser, mode: query.Embed_Mode, kind: Expr_Kind) -> ^Expr {
+	if p.cur.kind == .Embed_Raw {
+		raw_tok := p_advance(p)
+		lang_tok, body_tok := embed_raw_parts(p.src, raw_tok)
+		target: ^Expr
+		if p.cur.kind == .LParen && p.cur.lo == raw_tok.hi {
+			p_advance(p)
+			target = parse_expr(p)
+			if p.err.kind != .None {
+				return nil
+			}
+			if !p_expect(p, .RParen, "expected ')' after embedded query target expression") {
+				return nil
+			}
+		}
+		eidx, eok := compile_sql_embed(p, raw_tok, lang_tok, body_tok, token_raw(p.src, body_tok), mode)
+		if !eok {
+			return nil
+		}
+		return p_new_expr(p, {
+			kind      = kind,
+			offset    = int(raw_tok.lo),
+			a         = target,
+			embed_idx = eidx,
+		})
+	}
 	tilde_tok := p_advance(p) // '~'
 	lang_tok := p.cur
 	if lang_tok.kind != .Ident || lang_tok.lo != tilde_tok.hi {

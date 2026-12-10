@@ -12,6 +12,15 @@ import "stury:lib/query"
 
 @(private)
 lex :: proc(p: ^Parser) -> (Sym, Sem, Loc) {
+	if p.pending_idx < p.pending_len {
+		tok := p.pending[p.pending_idx]
+		p.pending_idx += 1
+		if p.pending_idx == p.pending_len {
+			p.pending_idx, p.pending_len = 0, 0
+		}
+		p.last = tok.loc
+		return tok.sym, tok.sem, tok.loc
+	}
 	s := p.src
 	if len(p.modes) > 0 && p.modes[len(p.modes) - 1] == .String {
 		return lex_in_string(p)
@@ -152,10 +161,30 @@ lex_token :: proc(p: ^Parser) -> (Sym, Sem) {
 		p.pos += 1
 		return close_bracket(p, c), {}
 	case c == '~' && ident_start(next):
-		p.pos += 1
-		_ = take_ident(p)
+		p.pos = run_end(s, start + 1, ident_byte)
+		tag_end := p.pos
+		tag_with_tilde := s[start:tag_end]
+		tag := s[start + 1:tag_end]
 		p.unit.has_tilde = true
-		return .Ident, {text = s[start:p.pos]}
+		if res, matched := query.scan_embed_raw(transmute([]u8)s, tag, tag_end, case_insensitive = false); matched {
+			p.pos = res.end_pos
+			if res.err == .Unterminated {
+				report(p, {start, min(tag_end + 1, len(s))}, fmt.aprintf("unterminated %s{{...}} embedded query", tag_with_tilde))
+				return .Literal, {value = query.NULL}
+			}
+			if res.err == .Depth_Exceeded {
+				report(p, {start, res.end_pos}, fmt.aprintf("%s{{...}}: embedded query nesting exceeds depth limit", tag_with_tilde))
+				return .Literal, {value = query.NULL}
+			}
+			p.pending = {
+				{sym = .LParen, loc = {tag_end, res.body_lo}},
+				{sym = .Literal, sem = {value = query.text_borrowed(s[res.body_lo:res.body_hi])}, loc = {res.body_lo, res.body_hi}},
+				{sym = .RParen, loc = {res.body_hi, res.end_pos}},
+			}
+			p.pending_idx = 0
+			p.pending_len = 3
+		}
+		return .Ident, {text = tag_with_tilde}
 	}
 	for op in OPERATORS {
 		if strings.has_prefix(s[start:], op.text) {

@@ -21,14 +21,14 @@ resolve_embed_call :: proc(r: ^Resolver, n: ^Node, w: Work) {
 			compile_error(
 				r,
 				n,
-				"%s(...) is a data format, not a query language; supported embedded query languages are ~sql, ~jq, ~jsonpath, ~css",
+				"%s(...) is a data format, not a query language; supported embedded query languages are ~sql, ~jq, ~jsonpath, ~css, ~xpath",
 				n.name,
 			)
 		} else {
 			compile_error(
 				r,
 				n,
-				"unknown embedded query language %s; supported: ~sql, ~jq, ~jsonpath, ~css",
+				"unknown embedded query language %s; supported: ~sql, ~jq, ~jsonpath, ~css, ~xpath",
 				n.name,
 			)
 		}
@@ -103,7 +103,15 @@ resolve_embed_call :: proc(r: ^Resolver, n: ^Node, w: Work) {
 	})
 	if eerr.kind != .None {
 		defer query.destroy_embed_compile_error(&eerr)
-		compile_error(r, arg0, "%s: %s", n.name, eerr.message)
+		loc := arg0.loc
+		if eerr.offset >= 0 {
+			base := loc.start if .Raw_Embed in arg0.flags else min(loc.start + 1, loc.end)
+			off := base + eerr.offset
+			if off <= loc.end {
+				loc = {off, min(off + 1, len(r.src))}
+			}
+		}
+		compile_error_at(r, loc, "%s: %s", n.name, eerr.message)
 		return
 	}
 

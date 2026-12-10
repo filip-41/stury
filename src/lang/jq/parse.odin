@@ -48,16 +48,26 @@ Sem :: struct {
 }
 
 @(private)
+Pending_Tok :: struct {
+	sym: Sym,
+	sem: Sem,
+	loc: Loc,
+}
+
+@(private)
 Parser :: struct {
-	src, file: string,
-	pos:       int,
-	modes:     [dynamic]Mode,
-	last:      Loc,
-	errors:    ^[dynamic]Compile_Error,
-	prog:      Parsed,
-	unit:      ^Unit,
-	max_depth: int,
-	computed:  map[int]Computed_Step,
+	src, file:   string,
+	pos:         int,
+	modes:       [dynamic]Mode,
+	last:        Loc,
+	errors:      ^[dynamic]Compile_Error,
+	prog:        Parsed,
+	unit:        ^Unit,
+	max_depth:   int,
+	computed:    map[int]Computed_Step,
+	pending:     [3]Pending_Tok,
+	pending_idx: u8,
+	pending_len: u8,
 }
 
 @(private)

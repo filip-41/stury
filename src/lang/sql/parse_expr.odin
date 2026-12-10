@@ -16,7 +16,7 @@ starts_subquery :: proc(p: ^Parser) -> bool {
 	}
 	pk := p_peek(p)
 	#partial switch pk.kind {
-	case .Quoted_Ident, .LParen, .Tilde:
+	case .Quoted_Ident, .LParen, .Tilde, .Embed_Raw:
 		return true
 	case .Ident:
 		raw := token_raw(p.src, pk)
@@ -430,7 +430,7 @@ parse_cast_type :: proc(p: ^Parser) -> (Cast_Type, bool) {
 @(private = "file")
 parse_primary :: proc(p: ^Parser) -> ^Expr {
 	tok := p.cur
-	if tok.kind == .Tilde {
+	if tok.kind == .Tilde || tok.kind == .Embed_Raw {
 		return parse_expr_embed(p, .Scalar, .Embed)
 	}
 	if tok.kind == .LParen {
@@ -521,7 +521,7 @@ parse_primary :: proc(p: ^Parser) -> ^Expr {
 			is_arr := ascii_eq_fold(raw, "ARRAY")
 			p_advance(p) // ARRAY / EXISTS
 			p_advance(p) // '('
-			if p.cur.kind == .Tilde {
+			if p.cur.kind == .Tilde || p.cur.kind == .Embed_Raw {
 				em := parse_expr_embed(p, .Stream, .Array_Embed if is_arr else .Exists_Embed)
 				if p.err.kind != .None {
 					return nil
