@@ -516,3 +516,56 @@ cli_nested_parquet_roundtrip :: proc(t: ^testing.T) {
 	testing.expect_value(t, rinsp.code, 0)
 	testing.expect(t, strings.contains(rinsp.stdout, `"user.name"`), rinsp.stdout)
 }
+
+@(test)
+cli_parquet_arrow_nonfinite_and_binary_bytes_roundtrip :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 1. S1-08: NaN, +Infinity, -Infinity survive `stury --non-finite --to parquet .` and `--to arrow .`.
+	nf_json := `[{"x":NaN},{"x":Infinity},{"x":-Infinity},{"x":1.5}]`
+	for target in ([2]string{"parquet", "arrow"}) {
+		rw := invoke_str({"--non-finite", "--to", target, "."}, nf_json); defer run_out_destroy(&rw)
+		testing.expectf(t, rw.code == 0, "--non-finite --to %s failed: %s", target, rw.stderr)
+		testing.expect(t, len(rw.stdout) > 0, "expected non-empty columnar bytes")
+
+		rr := invoke({"--from", target, "-c", "[(.x | isnan), (.x | isinfinite), (.x > 0), (.x < 0)]"}, transmute([]u8)rw.stdout); defer run_out_destroy(&rr)
+		testing.expectf(t, rr.code == 0, "read back %s non-finite failed: %s", target, rr.stderr)
+		// In jq's total ordering, NaN sorts before all numbers (`NaN < 0` is true).
+		testing.expect_value(t, rr.stdout,
+			"[true,false,false,true]\n" +
+			"[false,true,true,false]\n" +
+			"[false,true,false,true]\n" +
+			"[false,false,true,false]\n",
+		)
+	}
+
+	// 2. S1-06: Raw binary `.Bytes` survive `stury --from cbor --to parquet .` and `--to arrow .` without base64-encoding into string.
+	// CBOR: [{"id": 1, "bin": h'deadbeef00ff'}]
+	cbor_bytes := []u8{
+		0x81,                         // array(1)
+		0xa2,                         // map(2)
+		0x62, 'i', 'd', 0x01,         // "id": 1
+		0x63, 'b', 'i', 'n',          // "bin":
+		0x46, 0xde, 0xad, 0xbe, 0xef, 0x00, 0xff, // bytes(6)
+	}
+	cbor_f := write_tmp_file(t, dir, "bin.cbor", cbor_bytes); defer delete(cbor_f)
+	raw_payload_bytes := [7]u8{0x46, 0xde, 0xad, 0xbe, 0xef, 0x00, 0xff}
+	raw_payload := string(raw_payload_bytes[:])
+
+	for target in ([2]string{"parquet", "arrow"}) {
+		rw := invoke({"--to", target, ".", cbor_f}); defer run_out_destroy(&rw)
+		testing.expectf(t, rw.code == 0, "cbor --to %s failed: %s", target, rw.stderr)
+
+		// Round-trip back to CBOR: native `.Bytes` encodes as CBOR major type 2 (`0x46 de ad be ef 00 ff`),
+		// whereas base64-encoded strings would NOT carry the raw byte string header + bytes.
+		rcb := invoke({"--from", target, "--to", "cbor", "."}, transmute([]u8)rw.stdout); defer run_out_destroy(&rcb)
+		testing.expectf(t, rcb.code == 0, "%s --to cbor failed: %s", target, rcb.stderr)
+		testing.expectf(t, strings.contains(rcb.stdout, raw_payload), "%s lost native binary .Bytes on round-trip", target)
+
+		// JSON rendering base64-encodes the 6 raw bytes once (`"3q2+7wD/"`), not double-base64.
+		rjs := invoke({"--from", target, "-c", ".bin"}, transmute([]u8)rw.stdout); defer run_out_destroy(&rjs)
+		testing.expect_value(t, rjs.code, 0)
+		testing.expect_value(t, rjs.stdout, "\"3q2+7wD/\"\n")
+	}
+}

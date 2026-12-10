@@ -31,6 +31,9 @@ xml_root_option_validation :: proc(t: ^testing.T) {
 	_, _, e_arr := xml.write(&doc, .Xml, {format = tape.Xml_Options{arrays = .Always}})
 	testing.expect_value(t, e_arr, xml.Write_Error(tape.Bad_Option{"format"}))
 
+	_, _, e_trans := xml.write(&doc, .Xml, {format = tape.Xml_Options{transcoded = true}})
+	testing.expect_value(t, e_trans, xml.Write_Error(tape.Bad_Option{"format"}))
+
 	for bad in ([]string{"123", "a:b", "#text", "a b", "<x>"}) {
 		_, _, err := xml.write(&doc, .Xml, {format = tape.Xml_Options{root = bad}})
 		testing.expectf(t, err == xml.Write_Error(tape.Bad_Option{"root"}), "root %q: got %v", bad, err)
@@ -40,6 +43,7 @@ xml_root_option_validation :: proc(t: ^testing.T) {
 	w: xml.Writer
 	testing.expect_value(t, xml.writer_start(&w, .Xml, {format = tape.Xml_Options{root = "1bad"}}), xml.Write_Error(tape.Bad_Option{"root"}))
 	testing.expect_value(t, xml.writer_start(&w, .Xml, {format = tape.Xml_Options{infer = true}}), xml.Write_Error(tape.Bad_Option{"format"}))
+	testing.expect_value(t, xml.writer_start(&w, .Xml, {format = tape.Xml_Options{transcoded = true}}), xml.Write_Error(tape.Bad_Option{"format"}))
 }
 
 @(test)

@@ -31,6 +31,8 @@ Inferred_Node :: struct {
 	has_neg_int:    bool,
 	nullable:       bool,
 	seen:           bool,
+	date_kind:      tape.Date_Kind,
+	time_utc:       bool,
 	non_null_count: int,
 	occ_count:      int,
 	last_visit:     u64,
@@ -147,6 +149,7 @@ infer_push_value :: proc(
 	fast_text_num: bool,
 	visit_seq: ^u64,
 	stack: ^[dynamic]Infer_Frame,
+	text_scratch: ^[dynamic]u8,
 	a: runtime.Allocator,
 	depth: u64,
 ) -> Write_Error {
@@ -179,8 +182,20 @@ infer_push_value :: proc(
 	case .String, .Plain:
 		if !dst.seen || dst.kind == .Null {
 			dst.kind, dst.seen = .Utf8, true
+			if .Dates in doc.flags {
+				if dk, tu, dok := infer_node_date_kind(doc, at, text_scratch); dok {
+					dst.date_kind = dk
+					dst.time_utc = tu
+				}
+			}
 		} else if dst.kind != .Utf8 {
 			return ops_write.Refused{at, .No_Spelling}
+		} else if dst.date_kind != .None && .Dates in doc.flags {
+			dk, tu, dok := infer_node_date_kind(doc, at, text_scratch)
+			if !dok || dk != dst.date_kind || (dk == .Local_Time && tu != dst.time_utc) {
+				dst.date_kind = .None
+				dst.time_utc = false
+			}
 		}
 		return nil
 	case .Bytes:
@@ -407,14 +422,18 @@ materialize_inferred_children :: proc(
 				return err
 			}
 		case .Utf8:
-			if _, err := append(out, Schema_Element{
+			se := Schema_Element{
 				name       = name_cp,
 				has_type   = true,
 				phys_type  = .Byte_Array,
 				repetition = rep,
 				converted  = .Utf8,
 				logical    = {kind = .String},
-			}); err != nil {
+			}
+			if n.date_kind != .None {
+				apply_date_kind_to_schema_element(&se, n.date_kind, n.time_utc)
+			}
+			if _, err := append(out, se); err != nil {
 				delete(name_cp, a)
 				return err
 			}
@@ -505,7 +524,7 @@ infer_nested_parquet_schema :: proc(
 		if doc.nodes[row_at].kind != .Object {
 			return nil, ops_write.Refused{row_at, .Not_A_Table}
 		}
-		infer_push_value(doc, r, row_at, root, fast_text_num, &visit_seq, &infer_stack, a, 0) or_return
+		infer_push_value(doc, r, row_at, root, fast_text_num, &visit_seq, &infer_stack, key_scratch, a, 0) or_return
 		for len(infer_stack) > 0 {
 			top := &infer_stack[len(infer_stack) - 1]
 			key, val, cp := tape.next_child(r, &top.iter)
@@ -525,10 +544,10 @@ infer_nested_parquet_schema :: proc(
 					child.last_visit = top.cur_visit
 					child.occ_count += 1
 				}
-				infer_push_value(doc, r, val, child, fast_text_num, &visit_seq, &infer_stack, a, depth) or_return
+				infer_push_value(doc, r, val, child, fast_text_num, &visit_seq, &infer_stack, key_scratch, a, depth) or_return
 			} else {
 				elem_dst := top.dst
-				infer_push_value(doc, r, val, elem_dst, fast_text_num, &visit_seq, &infer_stack, a, depth) or_return
+				infer_push_value(doc, r, val, elem_dst, fast_text_num, &visit_seq, &infer_stack, key_scratch, a, depth) or_return
 			}
 		}
 	}

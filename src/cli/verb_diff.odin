@@ -99,8 +99,8 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	two_named := o.old_schema != "" && o.new_schema != ""
 	schema_two := o.schema_flag_set && len(o.files) == 2 && o.old_schema == "" && o.new_schema == ""
 	if two_named || schema_two {
-		sa, _, oka := compile_schema_file(o, o.old_schema if two_named else o.files[0], stderr_w, alloc, stdin_override)
-		sb, _, okb := compile_schema_file(o, o.new_schema if two_named else o.files[1], stderr_w, alloc, stdin_override)
+		sa, _, oka := compile_schema_file(o, o.old_schema if two_named else o.files[0], stderr_w, alloc, stdin_override, strict_ddl_checks = false)
+		sb, _, okb := compile_schema_file(o, o.new_schema if two_named else o.files[1], stderr_w, alloc, stdin_override, strict_ddl_checks = false)
 		defer if !fast_exit { schema.destroy(sa) }
 		defer if !fast_exit { schema.destroy(sb) }
 		if !oka || !okb { return EXIT_USAGE }
@@ -113,7 +113,7 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 
 	if (o.old_schema != "" || o.new_schema != "") && len(o.files) == 1 {
 		sp_file := o.old_schema if o.old_schema != "" else o.new_schema
-		sc, _, ok := compile_schema_file(o, sp_file, stderr_w, alloc, stdin_override)
+		sc, _, ok := compile_schema_file(o, sp_file, stderr_w, alloc, stdin_override, strict_ddl_checks = false)
 		defer if !fast_exit { schema.destroy(sc) }
 		if !ok { return EXIT_USAGE }
 		fp: File_Policy
@@ -130,11 +130,11 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		defer if !fast_exit { input_view_release(&v) }
 		src := v.data
 		disp := "<stdin>" if o.files[0] == "-" else o.files[0]
-		chk := check_bytes_schema(&file_o, sc, disp, src, sp, 1, nil, &osink, stderr_w, alloc)
+		chk := check_bytes_schema(&file_o, sc, disp, src, sp, 1, nil, &osink, stderr_w, alloc, xml_transcoded = v.transcoded)
 		if chk == EXIT_RUNTIME || chk == EXIT_USAGE {
 			return report_stdout_error(stderr_w, osink.io_err) if chk == EXIT_USAGE else EXIT_RUNTIME
 		}
-		seen, scode := infer_one_desc(&file_o, o.files[0], stdin_override, runner, stderr_w, alloc, sc.description, loaded_src = src)
+		seen, scode := infer_one_desc(&file_o, o.files[0], stdin_override, runner, stderr_w, alloc, sc.description, loaded_src = src, xml_transcoded = v.transcoded)
 		defer if !fast_exit { engine.destroy_schema_description(&seen) }
 		if scode != EXIT_OK { return scode }
 		cmp, cerr := schema.compare(sc.description, &seen, {format_assert = o.format_assert}, alloc)
@@ -204,10 +204,10 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	defer if !fast_exit { input_view_release(&vb) }
 	src_a, src_b := va.data, vb.data
 
-	da, build_a := build_diff_document(&file_oa, src_a, "<stdin>" if o.files[0] == "-" else o.files[0], sp_a, fr_a, read_opts_of(&file_oa, sp_a, runner), stderr_w, alloc)
+	da, build_a := build_diff_document(&file_oa, src_a, "<stdin>" if o.files[0] == "-" else o.files[0], sp_a, fr_a, read_opts_of(&file_oa, sp_a, runner, xml_transcoded = va.transcoded), stderr_w, alloc)
 	if !build_a { return EXIT_RUNTIME }
 	defer if !fast_exit { diff_doc_destroy(&da) }
-	db, build_b := build_diff_document(&file_ob, src_b, "<stdin>" if o.files[1] == "-" else o.files[1], sp_b, fr_b, read_opts_of(&file_ob, sp_b, runner), stderr_w, alloc)
+	db, build_b := build_diff_document(&file_ob, src_b, "<stdin>" if o.files[1] == "-" else o.files[1], sp_b, fr_b, read_opts_of(&file_ob, sp_b, runner, xml_transcoded = vb.transcoded), stderr_w, alloc)
 	if !build_b { return EXIT_RUNTIME }
 	defer if !fast_exit { diff_doc_destroy(&db) }
 

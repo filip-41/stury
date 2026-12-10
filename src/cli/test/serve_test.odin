@@ -1391,3 +1391,79 @@ serve_rejects_duplicate_request_fields :: proc(t: ^testing.T) {
 	)
 	testing.expect_value(t, code, 0)
 }
+
+@(test)
+serve_default_safety_ceilings :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+	sock_path, owned_tmp := make_test_sock_path(t, dir)
+	defer {
+		if owned_tmp { _ = os.remove(sock_path) }
+		delete(sock_path)
+	}
+
+	code := run_serve_live(
+		t,
+		{"serve", "--socket", sock_path},
+		sock_path,
+		dir,
+		proc(ctx: ^Serve_Driver_Ctx) {
+			defer cli.serve_request_stop()
+
+			fd := unix_connect(ctx.sock_path)
+			if fd < 0 { serve_fail(ctx, "failed to connect to serve socket"); return }
+			defer posix.close(fd)
+			rbuf := make([dynamic]u8, ctx.alloc)
+			defer delete(rbuf)
+
+			// 1. Default step ceiling rejects jq infinite/huge step loop with BUDGET_EXCEEDED.
+			{
+				resp, ok := sock_rpc(fd, &rbuf, `{"id":1,"op":"query","lang":"jq","filter":"until(. > 20000000; . + 1)","data":0}`, ctx.alloc)
+				defer delete(resp, ctx.alloc)
+				if !ok || !strings.contains(resp, `"code":"BUDGET_EXCEEDED"`) {
+					serve_fail(ctx, fmt.aprintf("default step bomb: expected BUDGET_EXCEEDED, got: %s", resp, allocator = ctx.alloc))
+					return
+				}
+			}
+
+			// 2. Default memory ceiling rejects string allocation bomb with BUDGET_EXCEEDED.
+			{
+				resp, ok := sock_rpc(fd, &rbuf, `{"id":2,"op":"query","lang":"jq","filter":"\"a\" * 400000000","data":null}`, ctx.alloc)
+				defer delete(resp, ctx.alloc)
+				if !ok || !strings.contains(resp, `"code":"BUDGET_EXCEEDED"`) {
+					serve_fail(ctx, fmt.aprintf("default alloc bomb: expected BUDGET_EXCEEDED, got: %s", resp, allocator = ctx.alloc))
+					return
+				}
+			}
+
+			// 3. Default safety ceilings reject low-cardinality SQL join bomb with BUDGET_EXCEEDED.
+			{
+				sb := strings.builder_make(0, 8192, ctx.alloc)
+				defer strings.builder_destroy(&sb)
+				strings.write_string(&sb, `{"id":3,"op":"query","lang":"sql","filter":"SELECT a.k FROM _ a JOIN _ b ON a.k = b.k JOIN _ c ON a.k = c.k","data":[`)
+				for i in 0 ..< 400 {
+					if i > 0 { strings.write_byte(&sb, ',') }
+					strings.write_string(&sb, `{"k":1}`)
+				}
+				strings.write_string(&sb, `]}`)
+				resp, ok := sock_rpc(fd, &rbuf, strings.to_string(sb), ctx.alloc)
+				defer delete(resp, ctx.alloc)
+				if !ok || !strings.contains(resp, `"code":"BUDGET_EXCEEDED"`) {
+					serve_fail(ctx, fmt.aprintf("default SQL join bomb: expected BUDGET_EXCEEDED, got: %s", resp, allocator = ctx.alloc))
+					return
+				}
+			}
+
+			// 4. Server stays healthy after rejecting bombs.
+			{
+				resp, ok := sock_rpc(fd, &rbuf, `{"id":4,"op":"query","lang":"jq","filter":".a + 1","data":{"a":41}}`, ctx.alloc)
+				defer delete(resp, ctx.alloc)
+				if !ok || !strings.contains(resp, `"results":[42]`) {
+					serve_fail(ctx, fmt.aprintf("post-bomb query: expected results:[42], got: %s", resp, allocator = ctx.alloc))
+					return
+				}
+			}
+		},
+	)
+	testing.expect_value(t, code, 0)
+}

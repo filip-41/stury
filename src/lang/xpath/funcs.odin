@@ -76,7 +76,7 @@ number_to_string :: proc(n: f64, alloc: runtime.Allocator) -> (s: string, owned:
 	}
 	// General decimal formatting without scientific notation (`'f'`), trimming trailing fractional zeros.
 	buf: [384]u8
-	raw := strconv.write_float(buf[:], n, 'f', -1, 64)
+	raw := strconv.write_float(buf[:], n, 'f', -1, 64, {})
 	if strings.index_byte(raw, '.') >= 0 {
 		hi := len(raw)
 		for hi > 0 && raw[hi - 1] == '0' {

@@ -111,7 +111,8 @@ CREATE TABLE products (
 	start_day INT NOT NULL,
 	end_day INT NOT NULL,
 	CHECK (kind = 'local' OR url IS NOT NULL),
-	CHECK (end_day >= start_day)
+	CHECK (end_day >= start_day),
+	CHECK (end_day > start_day - 1)
 );
 `
 
@@ -123,7 +124,8 @@ test_check_expressions_under_three_valued_logic :: proc(t: ^testing.T) {
 	util.deadline(t)
 	c := must_compile(t, PRODUCTS)
 	defer destroy(c)
-	// The cross-column `CHECK (end_day >= start_day)` is counted, not compiled.
+	// The arithmetic cross-column `CHECK (end_day > start_day - 1)` is counted, not compiled;
+	// the simple binary comparison `CHECK (end_day >= start_day)` IS compiled and enforced.
 	testing.expect_value(t, c.meta.uncompiled_checks, 1)
 
 	// A `CHECK` that is unknown on a null column passes.
@@ -145,6 +147,7 @@ test_check_expressions_under_three_valued_logic :: proc(t: ^testing.T) {
 		`"code":0`,
 		`"kind":"remote"`,
 		`"kind":"remote","url":null`,
+		`"start_day":10,"end_day":5`,
 	}
 	for f in fails {
 		expect_row(t, c, fmt.tprintf("{{%s,%s}}", PRODUCT, f), false)
@@ -362,5 +365,78 @@ test_is_bool_and_not_null_three_valued_logic :: proc(t: ^testing.T) {
 		expect_row(t, c, `{"a": 1, "b": null}`, true)
 		expect_row(t, c, `{"a": 1, "b": -5}`, true)
 		expect_row(t, c, `{"a": 1, "b": 5}`, false)
+	}
+}
+
+@(test)
+test_cross_column_checks_and_table_count :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	// Simple cross-column comparison: `CHECK (a < b)`.
+	{
+		c := must_compile(t, "CREATE TABLE t (a INT, b INT, CHECK (a < b));")
+		defer destroy(c)
+		testing.expect_value(t, c.meta.uncompiled_checks, 0)
+		testing.expect_value(t, c.meta.table_count, 1)
+
+		expect_row(t, c, `{"a": 1, "b": 5}`, true)
+		expect_row(t, c, `{"a": 5, "b": 1}`, false)
+		expect_row(t, c, `{"a": 5, "b": 5}`, false)
+		// SQL NULL / missing column semantics: UNKNOWN passes CHECK.
+		expect_row(t, c, `{"a": 5, "b": null}`, true)
+		expect_row(t, c, `{"a": null, "b": 1}`, true)
+		expect_row(t, c, `{"a": 5}`, true)
+		expect_row(t, c, `{}`, true)
+
+		// Also enforced on built `tape.Document` (`check_document`).
+		bad_doc, berr := mock.build_text(`{"a": 5, "b": 1}`)
+		testing.expect(t, berr == nil)
+		defer tape.destroy(&bad_doc)
+		res := check.check_document(&bad_doc, &c.plan)
+		defer check.result_destroy(&res)
+		testing.expect(t, !res.valid)
+		testing.expect_value(t, res.err.keyword, "check")
+	}
+
+	// `AND` combinations of cross-column comparisons on numbers and ISO dates, plus `as_array = true`.
+	{
+		sql := `CREATE TABLE ranges (
+			a INT,
+			b INT,
+			start_date DATE,
+			end_date DATE,
+			tag_a TEXT,
+			tag_b TEXT,
+			CHECK (a < b AND start_date <= end_date AND tag_a <> tag_b)
+		);`
+		c := must_compile(t, sql)
+		defer destroy(c)
+		testing.expect_value(t, c.meta.uncompiled_checks, 0)
+		expect_row(t, c, `{"a": 1, "b": 2, "start_date": "2024-01-01", "end_date": "2024-01-01", "tag_a": "x", "tag_b": "y"}`, true)
+		expect_row(t, c, `{"a": 1, "b": 2, "start_date": "2024-06-01", "end_date": "2024-01-01", "tag_a": "x", "tag_b": "y"}`, false)
+		expect_row(t, c, `{"a": 1, "b": 2, "start_date": "2024-01-01", "end_date": "2024-06-01", "tag_a": "x", "tag_b": "x"}`, false)
+
+		arr := must_compile(t, sql, {as_array = true})
+		defer destroy(arr)
+		expect_row(t, arr, `[{"a": 1, "b": 2}, {"a": 3, "b": 4}]`, true)
+		expect_row(t, arr, `[{"a": 1, "b": 2}, {"a": 5, "b": 4}]`, false)
+	}
+
+	// Unsupported complex CHECKs still count in `uncompiled_checks`, and multi-table DDL reports `table_count == 2`.
+	{
+		sql := `
+		CREATE TABLE first_t (a INT, b INT, CHECK (a < b), CHECK (a + b > 0));
+		CREATE TABLE second_t (id INT PRIMARY KEY);
+		`
+		c := must_compile(t, sql)
+		defer destroy(c)
+		testing.expect_value(t, c.meta.table_count, 2)
+		testing.expect_value(t, c.meta.uncompiled_checks, 1)
+		expect_row(t, c, `{"a": 5, "b": 1}`, false)
+		expect_row(t, c, `{"a": 1, "b": 5}`, true)
+
+		strict := compile_error(t, sql, {strict_checks = true})
+		testing.expect_value(t, strict.kind, ddl.Error_Kind.Bad_Check)
+		ddl.error_destroy(&strict)
 	}
 }

@@ -347,7 +347,12 @@ update_agg_acc :: proc(run: ^Run, acc: ^Agg_Acc, v, delim_val: query.Value) -> R
 			return map_heap_end(h)
 		}
 		if !valid {
-			// Fall back to `query.JSON_ORDER` total order so NaN and mixed types remain input-order-independent.
+			if query.type_of(v) != .Number || query.type_of(acc.ext_val) != .Number {
+				run.err_msg = "MIN/MAX cannot compare mixed types"
+				return .Failed
+			}
+			// Both values are `.Number` (NaN comparison): fall back to `query.JSON_ORDER` total order
+			// so NaN remains input-order-independent.
 			jc, jst := query.compare(h, v, acc.ext_val, query.JSON_ORDER)
 			if jst != .Ok {
 				return map_heap_end(h)
@@ -592,7 +597,7 @@ finalize_median_acc :: #force_no_inline proc(run: ^Run, acc: ^Agg_Acc) -> (val: 
 	}
 	a := ms.exact[lo]
 	if n & 1 == 1 {
-		if ms.not_int && a.kind == .Int {
+		if ms.not_int && a.kind == .Int && a.i >= -MAX_SAFE_F64_INT && a.i <= MAX_SAFE_F64_INT {
 			return query.double_value(f64(a.i)), .Done
 		}
 		return query.retain(a), .Done
@@ -618,7 +623,7 @@ finalize_median_acc :: #force_no_inline proc(run: ^Run, acc: ^Agg_Acc) -> (val: 
 	if dst != .Ok {
 		return query.ABSENT, map_heap_end(h)
 	}
-	if ms.not_int && mid_v.kind == .Int {
+	if ms.not_int && mid_v.kind == .Int && mid_v.i >= -MAX_SAFE_F64_INT && mid_v.i <= MAX_SAFE_F64_INT {
 		return query.double_value(f64(mid_v.i)), .Done
 	}
 	return mid_v, .Done

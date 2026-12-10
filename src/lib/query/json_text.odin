@@ -346,7 +346,7 @@ write_scalar :: proc(h: ^Heap, out: ^[dynamic]u8, v: Value, opts: Json_Options =
 			}
 		} else if v.kind == .Node {
 			d := (^Doc_Block)(v.p)
-			if d.doc.format == nil || .Binary not_in d.doc.format.caps {
+			if d.doc.format == nil || .Binary not_in d.doc.format.caps || d.doc.nodes[v.n].spelling & tape.BINARY_NUM_TEXT != 0 {
 				if b := node_bytes(v); tape.is_json_number(b) {
 					return put_bytes(h, out, string(b))
 				}

@@ -57,6 +57,7 @@ doctype :: proc "contextless" (w: ^Walk($H, $LAX), src: []u8, q, end: [^]u8, sta
 		return q, p, NO_MEMORY, .None
 	}
 	w.dtd = d
+	d.xml_11 = w.xml_11
 	if !external {
 		d.flags += {.Complete}
 	}
@@ -70,7 +71,7 @@ doctype :: proc "contextless" (w: ^Walk($H, $LAX), src: []u8, q, end: [^]u8, sta
 	}
 	if p[0] == '[' {
 		d.subset_lo = u64(intrinsics.ptr_sub(p[1:], raw_data(src)))
-		rw := Walk(hook.No_Hooks, false){base = w.base, tier = w.tier, dtd = d}
+		rw := Walk(hook.No_Hooks, false){base = w.base, tier = w.tier, dtd = d, xml_11 = w.xml_11}
 		close, f := declarations(d, &rw, p[1:], end, true, false, 0)
 		if f.kind != .None {
 			return q, f.at if f.at != nil else p, f.kind, f.detail

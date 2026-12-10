@@ -88,11 +88,15 @@ compile_xsd :: proc(
 	root_el_name, root_idx := compile_xsd_root(&c)
 	if db_failed(&c.b) { return {}, db_final_error(&c.b) }
 	d.root = root_idx
+	compile_wildcard_globals(&c)
+	if db_failed(&c.b) { return {}, db_final_error(&c.b) }
 	db_finish_xml_ext(&c.b, d.uri)
 	if db_failed(&c.b) { return {}, db_final_error(&c.b) }
 
 	if meta != nil {
-		if !populate_schema_meta(schema.target_namespace, root_el_name, c.meta_attrs[:], allocator, meta) {
+		rc := count_root_candidates(&c)
+		if db_failed(&c.b) { return {}, db_final_error(&c.b) }
+		if !populate_schema_meta(schema.target_namespace, root_el_name, rc, c.meta_attrs[:], allocator, meta) {
 			return {}, make_error(.No_Memory, "out of memory", allocator)
 		}
 	}
@@ -264,6 +268,64 @@ select_root_element :: proc(c: ^Xsd_Compiler) -> int {
 	}
 	if unref_count == 1 { return unref_idx }
 	return first_non_abs if first_non_abs >= 0 else 0
+}
+
+@(private = "file")
+count_root_candidates :: proc(c: ^Xsd_Compiler) -> int {
+	if len(c.schema.elements) == 0 { return 0 }
+	referenced := make([]bool, len(c.schema.elements), c.b.scratch)
+	if referenced == nil { db_note_alloc_fail(&c.b); return 0 }
+	for el in c.schema.elements {
+		if el.inline_complex != nil { mark_referenced_in_particle(c, el.inline_complex.particle, referenced, 0) }
+	}
+	for ct in c.schema.complex_types { mark_referenced_in_particle(c, ct.particle, referenced, 0) }
+	for g in c.schema.groups { mark_referenced_in_particle(c, g.particle, referenced, 0) }
+
+	unref_count, non_abs_count := 0, 0
+	for el, i in c.schema.elements {
+		if el.is_abstract { continue }
+		non_abs_count += 1
+		if !referenced[i] { unref_count += 1 }
+	}
+	return unref_count if unref_count > 0 else non_abs_count
+}
+
+@(private = "file")
+compile_wildcard_globals :: proc(c: ^Xsd_Compiler) {
+	need_elems := false
+	for cm in c.b.cm_buf[:c.b.cm_len] {
+		for pt in cm.particles {
+			if pt.is_any && (pt.wildcard.process == .Strict || pt.wildcard.process == .Lax) {
+				need_elems = true
+				break
+			}
+		}
+		if need_elems { break }
+	}
+	if need_elems {
+		for el, i in c.schema.elements {
+			if el.is_abstract { continue }
+			nid := xc_compile_global_element(c, i, 0)
+			if db_failed(&c.b) { return }
+			nm := db_keep(&c.b, el.name)
+			if !db_push_slice(&c.b, &c.b.global_elem_buf, &c.b.global_elem_len, rules.Xml_Global_Decl{name = nm, node = nid}) { return }
+		}
+	}
+	need_attrs := false
+	for aw in c.b.attr_wc_buf[:c.b.attr_wc_len] {
+		if aw.wildcard.process == .Strict || aw.wildcard.process == .Lax {
+			need_attrs = true
+			break
+		}
+	}
+	if need_attrs {
+		for ga in c.schema.global_attrs {
+			nid := xc_compile_global_attr_node(c, ga, 0)
+			if db_failed(&c.b) { return }
+			nm := db_keep(&c.b, ga.name)
+			if !db_push_slice(&c.b, &c.b.global_attr_buf, &c.b.global_attr_len, rules.Xml_Global_Decl{name = nm, node = nid}) { return }
+		}
+	}
 }
 
 @(private = "file")
@@ -465,7 +527,7 @@ xc_lower_particle :: proc(c: ^Xsd_Compiler, p: ^Xsd_Particle, depth: int) -> (ou
 	if !db_check_depth(&c.b, depth) || !db_charge_step(&c.b) { return {}, false }
 	switch p.kind {
 	case .Any:
-		return {kind = .Any, min_occ = p.min_occ, max_occ = p.max_occ}, true
+		return {kind = .Any, wildcard = p.wildcard, min_occ = p.min_occ, max_occ = p.max_occ}, true
 	case .Element:
 		nm, nid := xc_compile_local_element(c, p.elem, depth + 1)
 		if db_failed(&c.b) { return {}, false }

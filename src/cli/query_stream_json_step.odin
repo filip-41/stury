@@ -72,6 +72,26 @@ js_after_value :: proc(js: ^Json_Streamer) {
 	}
 }
 
+@(private = "file")
+js_record_obj_key :: proc(js: ^Json_Streamer, top: ^Stream_Frame, raw_key: string) -> (dup: bool) {
+	if js.refuse_dups {
+		if top.seen_keys == nil {
+			top.seen_keys = make(map[string]struct{}, 8, js.alloc)
+		}
+		if raw_key in top.seen_keys {
+			top.key = strings.clone(raw_key, js.alloc)
+			top.has_key = true
+			top.state = .Expect_Val
+			return true
+		}
+		top.seen_keys[strings.clone(raw_key, js.alloc)] = {}
+	}
+	top.key = strings.clone(raw_key, js.alloc)
+	top.has_key = true
+	top.state = .After_Key
+	return false
+}
+
 // Returns the next streaming event (`[path, val]`, `[path]`, or `[err_msg, path]`).
 // Returns `has = false, fatal = false` on clean EOF, or `has = false, fatal = true` on fatal parse error.
 @(private)
@@ -191,7 +211,7 @@ json_streamer_next :: proc(
 				}
 				if (c == ']' && !top.is_obj) || (c == '}' && top.is_obj) {
 					cev, cst := js_make_close_event(js, h)
-					if top.has_key && top.key != "" { delete(top.key, js.alloc); top.key = "" }
+					js_destroy_frame(js, top)
 					pop(&js.stack)
 					js_after_value(js)
 					if cst != .Ok { return query.NULL, false, true }
@@ -219,6 +239,7 @@ json_streamer_next :: proc(
 
 			case .Start:
 				if c == ']' && !top.is_obj {
+					js_destroy_frame(js, top)
 					pop(&js.stack)
 					empty_arr, st := query.make_array(h, 0)
 					if st != .Ok { return query.NULL, false, true }
@@ -228,6 +249,7 @@ json_streamer_next :: proc(
 					return lev, true, false
 				}
 				if c == '}' && top.is_obj {
+					js_destroy_frame(js, top)
 					pop(&js.stack)
 					empty_obj, st := query.make_object(h, 0)
 					if st != .Ok { return query.NULL, false, true }
@@ -254,9 +276,7 @@ json_streamer_next :: proc(
 						if eh { return e, true, false }
 						continue
 					}
-					top.key = strings.clone(string(js.str_buf[:]), js.alloc)
-					top.has_key = true
-					top.state = .After_Key
+					_ = js_record_obj_key(js, top, string(js.str_buf[:]))
 					continue
 				}
 				// Array .Start with non-']': fall through to parse element value.
@@ -284,9 +304,12 @@ json_streamer_next :: proc(
 					if eh { return e, true, false }
 					continue
 				}
-				top.key = strings.clone(string(js.str_buf[:]), js.alloc)
-				top.has_key = true
-				top.state = .After_Key
+				if js_record_obj_key(js, top, string(js.str_buf[:])) {
+					e, eh, ef := js_fail(js, h, "Duplicate key", stderr_w, osink, false)
+					if ef { js.eof = true; return query.NULL, false, true }
+					if eh { return e, true, false }
+					continue
+				}
 				continue
 
 			case .Expect_Val:

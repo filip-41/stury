@@ -271,6 +271,9 @@ reconcile_node :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, base_no
 					if grouped && (g.array_h != edit.NO_HANDLE || len(infos) > 1 || (type_of(xv) == .Array && len(infos) == 1 && edit.node_kind(ov, infos[0].handle) != .Array)) {
 						new_arr := type_of(xv) == .Array
 						if !new_arr && (g.array_h != edit.NO_HANDLE || len(infos) > 1) {
+							if ne.key == tape.TEXT_KEY {
+								return edit.refuse(.Text_Markup, "element has multiple #text runs; index with .\"#text\"[i] or assign an array")
+							}
 							collapse_grouped_xml_member(h, ov, cur.target, ne.key, g.first_base_idx, g.has_base, g.array_h, xv) or_return
 							continue
 						}

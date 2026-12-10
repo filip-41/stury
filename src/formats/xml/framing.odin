@@ -25,7 +25,7 @@ prolog :: proc "contextless" (w: ^Walk($H, $LAX), src: []u8, lo: u64, s0, s1, s2
 	standalone := false
 	if declares(q, end) {
 		more := w.pause != nil && w.pause.more
-		next, kind, detail, alone, ascii_enc, declared_enc := declaration(q, end, q != p, more)
+		next, kind, detail, alone, ascii_enc, declared_enc, xml_11 := declaration(q, end, q != p, more, w.transcoded)
 		if kind != .None {
 			return fault(w, hs, next, kind, detail)
 		}
@@ -34,6 +34,9 @@ prolog :: proc "contextless" (w: ^Walk($H, $LAX), src: []u8, lo: u64, s0, s1, s2
 		}
 		if declared_enc {
 			w.declared_encoding = true
+		}
+		if xml_11 {
+			w.xml_11 = true
 		}
 		if x := emit(w, on, &hs, .Plain, .Directive, at(w, q), intrinsics.ptr_sub(next, q)); x != .Next {
 			return refused(w, hs, x, next)
@@ -296,66 +299,69 @@ give_misc :: proc "contextless" (w: ^Walk($H, $LAX), $on: proc "contextless" (h:
 
 // Reads the XML declaration at `q`, where the text starts with `<?xml` and a byte that does not continue the target.
 // Returns one past its `?>`, or the byte the fault names, whether it says the document is standalone, whether it
-// declared `US-ASCII`, and whether it declared another transcodable encoding (`ISO-8859-1`, `windows-1252`, `UTF-16`,
-// `UTF-32`) carried as valid UTF-8.
+// requires pure-ASCII bytes (untranscoded single-byte encoding), whether it declared a transcoded non-UTF-8 encoding,
+// and whether it declared `version="1.1"`.
 @(private)
-declaration :: proc "contextless" (q, end: [^]u8, has_bom := false, more := false) -> (next: [^]u8, kind: tape.Fault_Kind, detail: Detail, standalone, ascii_enc, declared_enc: bool) {
+declaration :: proc "contextless" (q, end: [^]u8, has_bom := false, more := false, transcoded := false) -> (next: [^]u8, kind: tape.Fault_Kind, detail: Detail, standalone, ascii_enc, declared_enc, xml_11: bool) {
 	p := q[5:]
 	version, after, ok := pseudo_attribute(p, end, "version")
 	if !ok {
 		if after >= end {
-			return end, .Truncated, .None, false, false, false
+			return end, .Truncated, .None, false, false, false, false
 		}
-		return after, .Bad_Char, .Declaration, false, false, false
+		return after, .Bad_Char, .Declaration, false, false, false, false
 	}
 	if len(version) < 3 || version[:2] != "1." {
-		return p, .Bad_Char, .Declaration, false, false, false
+		return p, .Bad_Char, .Declaration, false, false, false, false
 	}
 	for i in 2 ..< len(version) {
 		if version[i] - '0' > 9 {
-			return p, .Bad_Char, .Declaration, false, false, false
+			return p, .Bad_Char, .Declaration, false, false, false, false
 		}
 	}
+	xml_11 = version == "1.1"
 	p = after
 	if enc_label, after_encoding, found := pseudo_attribute(p, end, "encoding"); found {
 		if len(enc_label) == 0 || !(enc_label[0] | 0x20 >= 'a' && enc_label[0] | 0x20 <= 'z') {
-			return p, .Bad_Char, .Declaration, false, false, false
+			return p, .Bad_Char, .Declaration, false, false, false, false
 		}
 		for i in 0 ..< len(enc_label) {
 			c := enc_label[i]
 			if !(c | 0x20 >= 'a' && c | 0x20 <= 'z' || c - '0' <= 9 || c == '.' || c == '_' || c == '-') {
-				return p, .Bad_Char, .Declaration, false, false, false
+				return p, .Bad_Char, .Declaration, false, false, false, false
 			}
 		}
 		if !utf8_label(enc_label) {
 			if !has_bom && us_ascii_label(enc_label) && bytes_all_ascii(after_encoding, end) {
 				ascii_enc = true
-			} else if !has_bom && transcoded_label(enc_label) && utf8_valid_maybe_truncated(after_encoding, end, more) {
+			} else if !has_bom && transcoded && transcoded_label(enc_label) && utf8_valid_maybe_truncated(after_encoding, end, more) {
 				declared_enc = true
+			} else if !has_bom && !transcoded && single_byte_label(enc_label) && bytes_all_ascii(after_encoding, end) {
+				ascii_enc = true
 			} else {
-				return p, .Bad_Char, .Encoding, false, false, false
+				return p, .Bad_Char, .Encoding, false, false, false, false
 			}
 		}
 		p = after_encoding
 	} else if after_encoding >= end {
-		return end, .Truncated, .None, false, false, false
+		return end, .Truncated, .None, false, false, false, false
 	}
 	if value, after_standalone, found := pseudo_attribute(p, end, "standalone"); found {
 		if value != "yes" && value != "no" {
-			return p, .Bad_Char, .Declaration, false, false, false
+			return p, .Bad_Char, .Declaration, false, false, false, false
 		}
 		p, standalone = after_standalone, value == "yes"
 	} else if after_standalone >= end {
-		return end, .Truncated, .None, false, false, false
+		return end, .Truncated, .None, false, false, false, false
 	}
 	p = kernel.skip_ws(p, end)
 	if intrinsics.ptr_sub(end, p) < 2 {
-		return end, .Truncated, .None, false, false, false
+		return end, .Truncated, .None, false, false, false, false
 	}
 	if p[0] != '?' || p[1] != '>' {
-		return p, .Bad_Char, .Declaration, false, false, false
+		return p, .Bad_Char, .Declaration, false, false, false, false
 	}
-	return p[2:], .None, .None, standalone, ascii_enc, declared_enc
+	return p[2:], .None, .None, standalone, ascii_enc, declared_enc, xml_11
 }
 
 @(private = "file")
@@ -380,6 +386,12 @@ us_ascii_label :: proc "contextless" (label: string) -> bool {
 transcoded_label :: proc "contextless" (label: string) -> bool {
 	enc, ok := encoding.parse_encoding(label)
 	return ok && enc != .Auto && enc != .Utf_8
+}
+
+@(private = "file")
+single_byte_label :: proc "contextless" (label: string) -> bool {
+	enc, ok := encoding.parse_encoding(label)
+	return ok && (enc == .Latin1 || enc == .Windows_1252)
 }
 
 @(private = "file")

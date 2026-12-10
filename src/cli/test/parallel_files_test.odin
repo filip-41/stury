@@ -433,3 +433,45 @@ parallel_each_yaml_deterministic :: proc(t: ^testing.T) {
 		testing.expect_value(t, r4.stdout, r1.stdout)
 	}
 }
+
+@(test)
+each_where_no_doubled_prefix :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	f1 := write_tmp_file(t, dir, "a.json", transmute([]u8)string(`{"a":10}` + "\n")); defer delete(f1)
+	f2 := write_tmp_file(t, dir, "b.json", transmute([]u8)string(`{"a":20}` + "\n")); defer delete(f2)
+
+	want_default := fmt.aprintf("%s:1:6: 10\n%s:1:6: 20\n", f1, f2); defer delete(want_default)
+
+	// Serial `--each --where` does not double the filename prefix.
+	r1 := invoke({"--threads", "1", "--each", "--where", "-c", ".a", f1, f2}); defer run_out_destroy(&r1)
+	testing.expect_value(t, r1.code, 0)
+	testing.expect_value(t, r1.stdout, want_default)
+
+	// Parallel `--threads 4` matches serial output identically.
+	r4 := invoke({"--threads", "4", "--each", "--where", "-c", ".a", f1, f2}); defer run_out_destroy(&r4)
+	testing.expect_value(t, r4.code, 0)
+	testing.expect_value(t, r4.stdout, want_default)
+
+	// `--each --where --no-filename` omits the filename while preserving `line:col: `.
+	rnf := invoke({"--each", "--where", "--no-filename", "-c", ".a", f1, f2}); defer run_out_destroy(&rnf)
+	testing.expect_value(t, rnf.code, 0)
+	testing.expect_value(t, rnf.stdout, "1:6: 10\n1:6: 20\n")
+
+	// `--each --where -j` does not double the filename prefix under join output.
+	rj := invoke({"--each", "--where", "-j", ".a", f1, f2}); defer run_out_destroy(&rj)
+	testing.expect_value(t, rj.code, 0)
+	want_join := fmt.aprintf("%s:1:6: 10%s:1:6: 20", f1, f2); defer delete(want_join)
+	testing.expect_value(t, rj.stdout, want_join)
+
+	// Synthesized unlocated value under `--each --where` emits `file:` once (and omits under `--no-filename`).
+	rsyn := invoke({"--each", "--where", "-c", ".a + 1", f1, f2}); defer run_out_destroy(&rsyn)
+	testing.expect_value(t, rsyn.code, 0)
+	want_syn := fmt.aprintf("%s:11\n%s:21\n", f1, f2); defer delete(want_syn)
+	testing.expect_value(t, rsyn.stdout, want_syn)
+
+	rsyn_nf := invoke({"--each", "--where", "--no-filename", "-c", ".a + 1", f1, f2}); defer run_out_destroy(&rsyn_nf)
+	testing.expect_value(t, rsyn_nf.code, 0)
+	testing.expect_value(t, rsyn_nf.stdout, "11\n21\n")
+}

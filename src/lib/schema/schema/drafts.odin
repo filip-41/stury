@@ -46,7 +46,7 @@ Vocabulary :: struct {
 
 @(private)
 VOCAB_URI_2019 :: "https://json-schema.org/draft/2019-09/vocab/"
-@(private = "file")
+@(private)
 VOCAB_URI_2020 :: "https://json-schema.org/draft/2020-12/vocab/"
 
 // The standard vocabularies, under the URI prefix of their draft. Meta-data has only the keywords the reader keeps, and

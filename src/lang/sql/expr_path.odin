@@ -10,12 +10,28 @@ ec_fail_unknown_col :: #force_no_inline proc(ec: ^Eval_Ctx, col: string) -> (que
 	if ec.end == .Done {
 		eval_ctx_destroy_err(ec)
 		ec.end = .Failed
-		msg := fmt.aprintf("unknown column: %s", col, allocator = query.heap_allocator(ec.h))
+		msg := fmt.aprintf("unknown column: %s (pass --permissive to treat missing fields as NULL)", col, allocator = query.heap_allocator(ec.h))
 		if len(msg) > 0 {
 			ec.err_msg = msg
 			ec.err_msg_owned = true
 		} else {
 			ec.err_msg = "unknown column"
+		}
+	}
+	return query.ABSENT, false
+}
+
+@(private = "file")
+ec_fail_ambiguous_col :: #force_no_inline proc(ec: ^Eval_Ctx, col: string) -> (query.Value, bool) {
+	if ec.end == .Done {
+		eval_ctx_destroy_err(ec)
+		ec.end = .Failed
+		msg := fmt.aprintf("ambiguous column: %s (qualify with table alias)", col, allocator = query.heap_allocator(ec.h))
+		if len(msg) > 0 {
+			ec.err_msg = msg
+			ec.err_msg_owned = true
+		} else {
+			ec.err_msg = "ambiguous column (qualify with table alias)"
 		}
 	}
 	return query.ABSENT, false
@@ -640,21 +656,51 @@ eval_path :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		}
 		return query.NULL, true
 	}
-	// Unqualified lookup: search local tables left-to-right, then fall back to outer LATERAL scopes innermost-first.
+	// Unqualified lookup: search all local tables (rejecting multi-table ambiguity unless USING-coalesced),
+	// then fall back to outer LATERAL scopes innermost-first.
 	miss := ""
 	saw_null_row := false
-	for row in ec.rows {
+	hit_tables := 0
+	found_val := query.NULL
+	for row, ri in ec.rows {
 		rt := query.type_of(row)
 		if rt == .Null || rt == .Absent { saw_null_row = true }
 		val, found, missing_col, ok := eval_path_on_row(ec, row, e.steps, e.step_ci)
 		if !ok {
+			query.release(ec.h, found_val)
 			return query.ABSENT, false
 		}
-		if found {
-			return val, true
+		has_col := found || (len(e.steps) > 1 && rt != .Null && rt != .Absent && missing_col == "")
+		if has_col {
+			is_coalesced := ri < 64 && ((e.using_mask & (u64(1) << uint(ri))) != 0)
+			if hit_tables == 0 {
+				hit_tables = 1
+				found_val = val
+			} else if is_coalesced {
+				if is_sql_null(found_val) && !is_sql_null(val) {
+					query.release(ec.h, found_val)
+					found_val = val
+				} else {
+					query.release(ec.h, val)
+				}
+			} else {
+				query.release(ec.h, val)
+				query.release(ec.h, found_val)
+				col_name := ""
+				if len(e.steps) > 0 {
+					if nm, is_nm := e.steps[0].(tape.Name); is_nm {
+						col_name = string(nm)
+					}
+				}
+				return ec_fail_ambiguous_col(ec, col_name)
+			}
+		} else {
+			if miss == "" && missing_col != "" { miss = missing_col }
+			query.release(ec.h, val)
 		}
-		if miss == "" && missing_col != "" { miss = missing_col }
-		query.release(ec.h, val)
+	}
+	if hit_tables > 0 {
+		return found_val, true
 	}
 	for i := len(ec.outer_rows) - 1; i >= 0; i -= 1 {
 		rt := query.type_of(ec.outer_rows[i])

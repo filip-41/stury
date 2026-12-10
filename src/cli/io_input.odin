@@ -56,6 +56,7 @@ Input_View :: struct {
 	compressed:    engine.Compression_Kind,
 	orig_encoding: engine.Encoding,
 	orig_had_bom:  bool,
+	transcoded:    bool,
 	data_err:      bool,
 	map_handle:    rawptr,
 	alloc:         runtime.Allocator,
@@ -481,10 +482,11 @@ transcode_input_view :: proc(
 		v.data_err = true
 		return false
 	}
+	did_transcode := detected != .Auto && detected != .Utf_8
 	if owned {
 		comp_keep := v.compressed
 		input_view_release(v)
-		v^ = {data = out, backing = .Heap, compressed = comp_keep, orig_encoding = detected, orig_had_bom = had_bom, alloc = alloc}
+		v^ = {data = out, backing = .Heap, compressed = comp_keep, orig_encoding = detected, orig_had_bom = had_bom, transcoded = did_transcode, alloc = alloc}
 	} else if raw_data(out) != raw_data(v.data) || len(out) != len(v.data) {
 		// Zero-copy subslice (e.g., stripped BOM): clone so `v` retains valid release ownership.
 		cp, aerr := make([]u8, len(out), alloc)
@@ -499,10 +501,11 @@ transcode_input_view :: proc(
 		copy(cp, out)
 		comp_keep := v.compressed
 		input_view_release(v)
-		v^ = {data = cp, backing = .Heap, compressed = comp_keep, orig_encoding = detected, orig_had_bom = had_bom, alloc = alloc}
+		v^ = {data = cp, backing = .Heap, compressed = comp_keep, orig_encoding = detected, orig_had_bom = had_bom, transcoded = did_transcode, alloc = alloc}
 	} else {
 		v.orig_encoding = detected
 		v.orig_had_bom = had_bom
+		v.transcoded = did_transcode
 	}
 	return true
 }
@@ -578,8 +581,9 @@ finish_input_view :: proc(
 			comp_keep := v.compressed
 			enc_keep := v.orig_encoding
 			bom_keep := v.orig_had_bom
+			trans_keep := v.transcoded
 			input_view_release(v)
-			v^ = {data = expanded, backing = .Heap, compressed = comp_keep, orig_encoding = enc_keep, orig_had_bom = bom_keep, alloc = alloc}
+			v^ = {data = expanded, backing = .Heap, compressed = comp_keep, orig_encoding = enc_keep, orig_had_bom = bom_keep, transcoded = trans_keep, alloc = alloc}
 		}
 	}
 	return true

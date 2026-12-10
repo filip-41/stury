@@ -144,7 +144,7 @@ build_group_buckets :: proc($XML: bool, h: ^Checker, r: tape.Reader, cur_doc: ^t
 			}
 			if xml_cm_has_at(h, h.sp) {
 				rep := xml_cm_doc_array_count(cur_doc, vn) if cur_doc.nodes[vn].kind == .Array else 1
-				if rep > 0 && xml_cm_step(h, h.sp, group_key, kt.lo, is_doc_raw = true, repeats = rep) {
+				if rep > 0 && xml_cm_step(h, h.sp, group_key, kt.lo, is_doc_raw = true, repeats = rep, doc = cur_doc, doc_node = vn) {
 					return nil, false
 				}
 			}

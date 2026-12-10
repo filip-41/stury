@@ -24,6 +24,7 @@ Table_Meta :: struct {
 	unique_columns:    [][]string,
 	foreign_keys:      []Foreign_Key,
 	uncompiled_checks: int,
+	table_count:       int,
 	arena:             mem.Dynamic_Arena, // holds the strings and lists above
 }
 
@@ -337,6 +338,7 @@ compile_table_description :: proc(
 		}
 	}
 
+	row_sql_checks := make([dynamic]rules.Sql_Check, scratch)
 	for &col, i in tbl.columns {
 		node_idx := build_column_node(&c, i, &col)
 		if c_failed(&c) {
@@ -346,7 +348,7 @@ compile_table_description :: proc(
 		c.col_non_null_k[i] = d.nodes[node_idx].kinds - {.Null}
 
 		for chk in col.checks {
-			apply_column_check(&c, i, node_idx, chk, &col_extras[i])
+			apply_column_check(&c, i, node_idx, chk, &col_extras[i], &row_sql_checks)
 			if c_failed(&c) {
 				return {}, c_final_error(&c)
 			}
@@ -367,7 +369,9 @@ compile_table_description :: proc(
 				break
 			}
 			if target_col, is_single := check_single_column(&c, conj); is_single {
-				apply_column_check(&c, target_col, col_node_ids[target_col], conj, &col_extras[target_col])
+				apply_column_check(&c, target_col, col_node_ids[target_col], conj, &col_extras[target_col], &row_sql_checks)
+			} else if sql_chk, is_cross := try_compile_cross_col_check(&c, conj); is_cross {
+				_ = c_push(&c, &row_sql_checks, sql_chk)
 			} else if obj_chk, compiled, _ := compile_bool_expr(&c, conj, -1, {}); compiled && obj_chk != rules.NONE {
 				_ = c_push(&c, &row_all_of, obj_chk)
 			}
@@ -420,9 +424,19 @@ compile_table_description :: proc(
 		if _, merr := map_insert(&d.names, row_idx, row_node.title); merr != nil {
 			c.oom = true
 		}
+		checks_out: []rules.Sql_Check
+		if !c.oom && len(row_sql_checks) > 0 {
+			if cs, cerr := slice.clone(row_sql_checks[:], allocator); cerr != nil || len(cs) < len(row_sql_checks) {
+				delete(cs, allocator)
+				c.oom = true
+			} else {
+				checks_out = cs
+			}
+		}
 		d.ext = rules.Sql_Table_Ext{
 			schema_name = c_keep(&c, tbl.schema_name),
 			table_name  = row_node.title,
+			checks      = checks_out,
 		}
 	}
 	if c.oom {

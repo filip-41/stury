@@ -70,10 +70,8 @@ factored_key :: proc(h: ^Checker, fo: ^Factored_Open, key: string, key_owned: bo
 
 @(private, cold)
 factored_key_xml :: #force_no_inline proc(h: ^Checker, fo: ^Factored_Open, key: string, key_owned: bool, at: u64) -> (skip: bool, doomed: bool) #no_bounds_check {
-	if h.sp > 0 && .Is_Object in h.frames[h.sp - 1].flags {
-		if xml_cm_step(h, h.sp, key, at) { return false, true }
-	}
-	return factored_key_impl(true, h, fo, key, key_owned, at)
+	skip, doomed = factored_key_impl(true, h, fo, key, key_owned, at)
+	return skip, doomed
 }
 
 @(private = "file")
@@ -87,15 +85,23 @@ factored_key_impl :: #force_inline proc($XML: bool, h: ^Checker, fo: ^Factored_O
 	m := &h.plan.meta[f.block + f.members]
 	idx := member_find(h.plan, m, key)
 	when XML {
-		if idx < 0 {
-			if colon := strings.index_byte(key, ':'); colon > 0 {
-				if lidx := member_find(h.plan, m, key[colon + 1:]); lidx >= 0 {
-					idx = lidx
-					if !xml_note_key_ns(h, key, key_owned, colon, at, fo.owner) { return false, true }
-				}
+		colon := strings.index_byte(key, ':')
+		if idx < 0 && colon > 0 {
+			if lidx := member_find(h.plan, m, key[colon + 1:]); lidx >= 0 {
+				idx = lidx
 			}
-		} else if len(h.plan.target_ns) > 0 {
-			if !xml_note_key_ns(h, key, key_owned, -1, at, fo.owner) { return false, true }
+		}
+		if h.sp > 0 && .Is_Object in h.frames[h.sp - 1].flags {
+			if xml_cm_step(h, h.sp, key, at, key_owned = key_owned, key_owner = fo.owner, is_unknown = idx < 0) {
+				return false, true
+			}
+		}
+		if idx >= 0 {
+			if colon > 0 {
+				if !xml_note_key_ns(h, key, key_owned, colon, at, fo.owner) { return false, true }
+			} else if len(h.plan.target_ns) > 0 {
+				if !xml_note_key_ns(h, key, key_owned, -1, at, fo.owner) { return false, true }
+			}
 		}
 	}
 	fm: ^Factor_Member
@@ -172,6 +178,9 @@ factored_key_impl :: #force_inline proc($XML: bool, h: ^Checker, fo: ^Factored_O
 	if fo.collect_errors && f.arr == nil { fo.cur_seen_idx, fo.cur_seen_cls = idx, fo.last_cls }
 	need_err_val := fo.collect_errors && ((fm != nil && fm.refuse != 0) || f.has_false_closings || names_unevaluated(fo, fm))
 	if fm == nil {
+		when XML {
+			if xml_has_pending_wc(h) { return false, false }
+		}
 		return !(need_err_val || (f.has_schema_closings && need_schema_closing_cold(f, nil))), false
 	}
 	fo.failed |= fm.refuse

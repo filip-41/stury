@@ -12,6 +12,12 @@ has_utf8_bom :: #force_inline proc "contextless" (b: []u8) -> bool {
 	return len(b) >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF
 }
 
+@(private)
+is_empty_after_bom :: proc(src: []u8) -> bool {
+	s := src[3:] if has_utf8_bom(src) else src
+	return len(bytes.trim_space(s)) == 0
+}
+
 // Streaming byte source for a single path or stdin.
 // Slices returned by `byte_stream_next_raw_line` view `buf` directly and stay valid until the next
 // `byte_stream_next_*` call or `byte_stream_close`, because compaction happens only before scanning/refilling.
@@ -25,6 +31,7 @@ Byte_Stream :: struct {
 	eof:               bool,
 	bulk_read:         bool,
 	budget_exceeded:   bool,
+	transcoded:        bool,
 	max_buf:           u64,
 	err:               os.Error,
 	flush_before_read: ^Out_Stream,
@@ -692,6 +699,7 @@ byte_stream_decompress_if_needed :: proc(
 	}
 
 	// 2. Transcoding (UTF-16/UTF-32 BOM auto-detection, declared XML/HTML encoding, explicit `--encoding`, or `--encoding-lossy`).
+	bs.transcoded = false
 	for len(byte_stream_unread(bs)) < 4 && !bs.eof {
 		if !byte_stream_fill(bs) {
 			break
@@ -761,6 +769,8 @@ byte_stream_decompress_if_needed :: proc(
 		report_transcode_error(disp, enc, detected, terr, stderr_w)
 		return false, true
 	}
+	did_transcode := detected != .Auto && detected != .Utf_8
+	bs.transcoded = did_transcode
 	if owned {
 		dyn: [dynamic]u8
 		if len(out) > 0 {

@@ -771,7 +771,7 @@ cli_sql_strictness_and_duckdb_parity :: proc(t: ^testing.T) {
 	{
 		r_f := write_tmp_file(t, dir, "depts.json", transmute([]u8)string(`[{"id":1,"dept":"eng"}]`)); defer delete(r_f)
 		with_arg := strings.concatenate({"depts=", r_f}); defer delete(with_arg)
-		r := invoke_str({"--sql", "--with", with_arg, "-c", "SELECT id, dept FROM _ LEFT JOIN depts ON _.id = depts.id"}, `[{"id":1},{"id":2}]`)
+		r := invoke_str({"--sql", "--with", with_arg, "-c", "SELECT _.id, dept FROM _ LEFT JOIN depts ON _.id = depts.id"}, `[{"id":1},{"id":2}]`)
 		defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stdout, "{\"id\":1,\"dept\":\"eng\"}\n{\"id\":2,\"dept\":null}\n")
@@ -857,4 +857,53 @@ cli_sql_window_recursive_subquery_pivot_describe :: proc(t: ^testing.T) {
 	testing.expectf(t, rsumm.code == 0, "SQL SUMMARIZE failed: %s", rsumm.stderr)
 	testing.expect(t, strings.contains(rsumm.stdout, `"column_name":"sal"`), rsumm.stdout)
 	testing.expect(t, strings.contains(rsumm.stdout, `"max":120`), rsumm.stdout)
+}
+
+@(test)
+cli_sql_csv_hint_uri_single_obj_and_error_filename :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 1. S1-02: SQL CSV string-vs-number hint for both FROM input and URI FROM 'cities.csv'.
+	cities_csv := "city,pop\nA,100\nB,900\n"
+	cities_f := write_tmp_file(t, dir, "cities.csv", transmute([]u8)cities_csv); defer delete(cities_f)
+
+	r_in := invoke_str({"--from", "csv", "--sql", "-c", "SELECT count(*) n FROM input WHERE pop > 500"}, cities_csv); defer run_out_destroy(&r_in)
+	testing.expect_value(t, r_in.code, 0)
+	testing.expect(t, strings.contains(r_in.stderr, "pass --infer"), r_in.stderr)
+
+	r_in_inf := invoke_str({"--from", "csv", "--infer", "--sql", "-c", "SELECT count(*) n FROM input WHERE pop > 500"}, cities_csv); defer run_out_destroy(&r_in_inf)
+	testing.expect_value(t, r_in_inf.code, 0)
+	testing.expect_value(t, r_in_inf.stderr, "")
+	testing.expect_value(t, r_in_inf.stdout, "{\"n\":1}\n")
+
+	q_cities := strings.concatenate({"SELECT city FROM '", cities_f, "' WHERE pop > 500"}); defer delete(q_cities)
+	r_uri := invoke({"--sql", "-c", q_cities}); defer run_out_destroy(&r_uri)
+	testing.expect_value(t, r_uri.code, 0)
+	testing.expect(t, strings.contains(r_uri.stderr, "pass --infer"), r_uri.stderr)
+
+	r_uri_inf := invoke({"--infer", "--sql", "-c", q_cities}); defer run_out_destroy(&r_uri_inf)
+	testing.expect_value(t, r_uri_inf.code, 0)
+	testing.expect_value(t, r_uri_inf.stderr, "")
+	testing.expect_value(t, r_uri_inf.stdout, "{\"city\":\"B\"}\n")
+
+	// 2. Single-object YAML/JSON URI (`SELECT metadata.name FROM 'k8s.yaml'`).
+	k8s_f := write_tmp_file(t, dir, "k8s.yaml", transmute([]u8)string("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: app-cfg\n")); defer delete(k8s_f)
+	q_k8s := strings.concatenate({"SELECT metadata.name AS n FROM '", k8s_f, "'"}); defer delete(q_k8s)
+	r_k8s := invoke({"--sql", "-c", q_k8s}); defer run_out_destroy(&r_k8s)
+	testing.expectf(t, r_k8s.code == 0, "SQL single-object YAML URI failed: %s", r_k8s.stderr)
+	testing.expect_value(t, r_k8s.stdout, "{\"n\":\"app-cfg\"}\n")
+
+	// 3. S3-18: SQL runtime error on URI source reports the URI filename (not `<null>`).
+	q_bad := strings.concatenate({"SELECT nope FROM '", k8s_f, "'"}); defer delete(q_bad)
+	r_bad := invoke({"--sql", "-c", q_bad}); defer run_out_destroy(&r_bad)
+	testing.expect_value(t, r_bad.code, 5)
+	testing.expect(t, strings.contains(r_bad.stderr, "k8s.yaml"), r_bad.stderr)
+	testing.expect(t, !strings.contains(r_bad.stderr, "<null>"), r_bad.stderr)
+
+	// Without `-n` and without a URI, pure SQL error reports `<sql>` (not `<null>`).
+	r_pure := invoke({"--sql", "-c", "SELECT CAST('abc' AS INT) AS n"}); defer run_out_destroy(&r_pure)
+	testing.expect_value(t, r_pure.code, 5)
+	testing.expect(t, strings.contains(r_pure.stderr, "<sql>"), r_pure.stderr)
+	testing.expect(t, !strings.contains(r_pure.stderr, "<null>"), r_pure.stderr)
 }

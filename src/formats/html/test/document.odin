@@ -400,6 +400,30 @@ sparse_namespace_facts_preserve_html_svg_math_and_xmlns :: proc(t: ^testing.T) {
 	expect_ns(t, &doc, {"html", "body", "div", "svg", "foreignObject", "span"}, HTML_NS)
 	expect_ns(t, &doc, {"html", "body", "div", "math"}, MATH_NS)
 	expect_ns(t, &doc, {"html", "body", "div", "math", "mi"}, MATH_NS)
+
+	// Real HTML + SVG/MathML CSS selector folding & enumerated HTML attribute tests (S3-31).
+	{
+		hdoc, hok := built(t, `<!DOCTYPE html><html><body><ol type="A"><li>x</li></ol><svg viewBox="0 0 10 10"><linearGradient/></svg></body></html>`, .Html)
+		if hok {
+			check_count :: proc(t: ^testing.T, d: ^tape.Document, sel_str: string, want: int, loc := #caller_location) {
+				sel, cerr := html.compile(sel_str)
+				testing.expectf(t, cerr == nil, "compile %q: %v", sel_str, cerr, loc = loc)
+				defer html.destroy_selector(&sel)
+				found, err := html.select(d, &sel)
+				testing.expectf(t, err == nil, "select %q: %v", sel_str, err, loc = loc)
+				defer html.destroy_found(&found)
+				testing.expectf(t, len(found.matches) == want, "%q: got %d matches, want %d", sel_str, len(found.matches), want, loc = loc)
+			}
+			check_count(t, &hdoc, `[viewBox]`, 1)
+			check_count(t, &hdoc, `[viewbox]`, 0)
+			check_count(t, &hdoc, `linearGradient`, 1)
+			check_count(t, &hdoc, `lineargradient`, 0)
+			check_count(t, &hdoc, `svg|linearGradient`, 1)
+			check_count(t, &hdoc, `[type="a"]`, 1)
+			check_count(t, &hdoc, `[type="a" s]`, 0)
+			check_count(t, &hdoc, `[type="A" s]`, 1)
+		}
+	}
 }
 
 @(test)

@@ -302,6 +302,9 @@ cli_value_emit :: proc(
 	cfg := &sh.compact_cfg if compact_override else sh.cfg
 	ex := cw_extra(w)
 	if allow_tabular && cfg.to_tabular {
+		if cfg.watch_dropped_facts != {} {
+			record_dropped_facts(cfg, value_dropped_facts(&w.h, v, cfg.target_facts, sh.o.diff_facts))
+		}
 		if sh != nil && sh.static_tab_active {
 			return emit_static_tabular_row(w, sh, v, emit)
 		}
@@ -350,6 +353,9 @@ cli_value_emit :: proc(
 		return emit_tabular_row(w, sh, v)
 	}
 	if allow_tabular && cfg.to_render != .None {
+		if cfg.watch_dropped_facts != {} {
+			record_dropped_facts(cfg, value_dropped_facts(&w.h, v, cfg.target_facts, sh.o.diff_facts))
+		}
 		if ex.rtw == nil {
 			if sh == nil || w != sh.serial_worker || w.alloc.procedure == nil {
 				w.err_msg = strings.clone("table/markdown output requires serial execution", w.alloc)
@@ -373,6 +379,9 @@ cli_value_emit :: proc(
 		return .None
 	}
 	if allow_tabular && cfg.to_columnar {
+		if cfg.watch_dropped_facts != {} {
+			record_dropped_facts(cfg, value_dropped_facts(&w.h, v, cfg.target_facts, sh.o.diff_facts))
+		}
 		if ex.cw == nil {
 			if sh == nil || w != sh.serial_worker || w.alloc.procedure == nil {
 				w.err_msg = strings.clone("columnar output requires serial execution", w.alloc)
@@ -403,8 +412,9 @@ cli_value_emit :: proc(
 		e, _ := engine.entry_of_spec(cfg.to_spec)
 		clear(&w.buf)
 		ew := Emit_Writer{emit = emit}
+		val_dropped: tape.Facts
 		if e.family == .Yaml && sync.atomic_load(&cfg.docs_emitted) >= 1 {
-			ok, emsg := write_value_as_format(&w.h, v, cfg.to_spec, cfg.write_opts, &w.buf, {}, int(sh.budget.depth), w.alloc, no_doc_bypass = cfg.dedup_all)
+			ok, emsg := write_value_as_format(&w.h, v, cfg.to_spec, cfg.write_opts, &w.buf, {}, int(sh.budget.depth), w.alloc, no_doc_bypass = cfg.dedup_all, dropped_out = &val_dropped)
 			if !ok {
 				if w.h.tainted { delete(emsg, w.alloc); return .Tainted }
 				w.err_msg = emsg
@@ -418,13 +428,16 @@ cli_value_emit :: proc(
 				if _, werr := io.write(emit_writer_io(&ew), w.buf[:]); werr != .None { return .Stopped }
 			}
 		} else {
-			ok, emsg := write_value_as_format(&w.h, v, cfg.to_spec, cfg.write_opts, &w.buf, emit_writer_io(&ew), int(sh.budget.depth), w.alloc, no_doc_bypass = cfg.dedup_all)
+			ok, emsg := write_value_as_format(&w.h, v, cfg.to_spec, cfg.write_opts, &w.buf, emit_writer_io(&ew), int(sh.budget.depth), w.alloc, no_doc_bypass = cfg.dedup_all, dropped_out = &val_dropped)
 			if !ok {
 				if w.h.tainted { delete(emsg, w.alloc); return .Tainted }
 				if ew.stopped { delete(emsg, w.alloc); return .Stopped }
 				w.err_msg = emsg
 				return .Write_Error
 			}
+		}
+		if val_dropped != {} && (sh.o.diff_facts || query.type_of(v) == .Object || query.type_of(v) == .Array) {
+			record_dropped_facts(cfg, val_dropped)
 		}
 		if !e.binary && (!ew.wrote_any || ew.last_byte != '\n') {
 			nl := [1]u8{'\n'}
@@ -448,12 +461,25 @@ cli_value_emit :: proc(
 			}
 		}
 		if sh.o.where_mode {
+			wfile := meta.file_path if meta.file_path != "" else ex.file_name
 			if pl, pok := query.value_place(&w.h, v); pok {
-				where_prefix(&ex.where_sb, meta.file_path if meta.file_path != "" else ex.file_name, pl)
+				where_prefix(&ex.where_sb, "" if (sh.o.each && sh.o.no_filename) else wfile, pl)
+			} else if sh.o.each && !sh.o.no_filename && wfile != "" {
+				if cfg.color {
+					strings.write_string(&ex.where_sb, "\e[35m")
+					strings.write_string(&ex.where_sb, wfile)
+					strings.write_string(&ex.where_sb, "\e[0m:")
+				} else {
+					strings.write_string(&ex.where_sb, wfile)
+					strings.write_byte(&ex.where_sb, ':')
+				}
 			}
 			if norm_path != "" { fmt.sbprintf(&ex.where_sb, "%s ", norm_path) }
 		}
 		prefix = transmute([]u8)strings.to_string(ex.where_sb)
+	}
+	if allow_tabular && cfg.watch_dropped_facts != {} {
+		record_dropped_facts(cfg, value_dropped_facts(&w.h, v, cfg.target_facts, sh.o.diff_facts))
 	}
 	st, stopped := render_value_to_emitter(&w.h, v, cfg, prefix, &w.buf, emit, allow_tabular, &w.nul_err, &ex.render_scratch)
 	if stopped { return .Stopped }
@@ -512,6 +538,9 @@ cli_pre_eval_mark :: proc(ctx: rawptr, cur_w: ^Query_Worker) -> bool {
 cli_post_eval :: proc(ctx: rawptr, cur_w: ^Query_Worker, was_unwritten: bool, ee: ^engine.Exec_Error) {
 	sh := (^Shared_Query_State)(ctx)
 	ex := cw_extra(cur_w)
+	if sh.lang == .Sql && sh.cfg != nil && cur_w.sql_run.ec.saw_str_num_cmp {
+		sync.atomic_store(&sh.cfg.sql_saw_str_num_cmp, 1)
+	}
 	if sh.direct_tab_active && cur_w == sh.serial_worker && ex.tw != nil {
 		tcode := finish_tab_writer(cur_w, sh.osink, sh.stderr_w, cur_w.alloc)
 		if tcode != EXIT_OK && (ee^ == .None || ee^ == .Stopped) {

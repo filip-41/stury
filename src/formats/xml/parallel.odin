@@ -371,7 +371,8 @@ walk_part :: proc(src: []u8, parts: []build.Part, k: int, s: ^build.Segment, opt
 		r = prolog(&w, text, 0, s.regs.a, s.regs.b, s.regs.c, build.builder_hook_facts)
 		// An ASCII-only (`US-ASCII`) or declared non-UTF-8 encoding declaration only checked `src[:p.to]` in part 0;
 		// reject non-ASCII / invalid-UTF-8 bytes in later parts via serial fallback to preserve the exact `.Encoding` fault.
-		if (w.ascii_encoding && !bytes_all_ascii(end, raw_data(src)[len(src):])) ||
+		if w.xml_11 ||
+			(w.ascii_encoding && !bytes_all_ascii(end, raw_data(src)[len(src):])) ||
 			(w.declared_encoding && !kernel.utf8_valid(src[p.to:])) {
 			p.astray = true
 			return

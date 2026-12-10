@@ -331,7 +331,9 @@ input_hook_depth_nan_break_paths_and_builtin_semantics :: proc(t: ^testing.T) {
 			{`"=a" | @base64d`, `null`, `""`},
 			{`[nan, 1, null] | [@csv, @tsv]`, `null`, `[",1,","\t1\t"]`},
 			{`[@csv, @tsv]`, `[-0, 3.0, -0.0]`, `["-0,3.0,-0.0","-0\t3.0\t-0.0"]`},
-			{`have_decnum`, `null`, `false`},
+			{`[have_decnum, have_literal_numbers]`, `null`, `[false,false]`},
+			{`[nan < nan, nan <= nan, nan > nan, nan >= nan, nan == nan, [nan, 2] < [nan, 1], [nan] >= [nan]]`, `null`, `[true,true,false,false,false,true,false]`},
+			{`[nan] | try implode catch .`, `null`, `"number (null) can't be imploded, unicode codepoint needs to be numeric"`},
 			{`["a\u0000b"] | [@csv, @tsv, @sh]`, `null`, `["\"a\\0b\"","a\\0b","'a\\0b'"]`},
 			{`"a\u0000b" | @html`, `null`, `"a\\0b"`},
 			{`[range(20000)] | contains([range(20000)])`, `null`, `true`},
@@ -346,8 +348,8 @@ input_hook_depth_nan_break_paths_and_builtin_semantics :: proc(t: ^testing.T) {
 			testing.expectf(t, out == c[2], "%s: got %s, want %s", c[0], out, c[2])
 		}
 
-		// `toarray` and `leaf_paths` are removed.
-		for removed in ([2]string{`toarray`, `leaf_paths`}) {
+		// `toarray` and `leaf_paths` are removed; empty / def-only programs fail compilation like jq 1.8.2.
+		for removed in ([?]string{`toarray`, `leaf_paths`, ``, `   # comment only`, `def f: 1;`}) {
 			p_rem, errs_rem := jq.compile(removed)
 			jq.destroy_program(p_rem)
 			testing.expect(t, len(errs_rem) > 0)

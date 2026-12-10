@@ -363,7 +363,7 @@ ods_types_paragraphs_repeats_and_dos_guards :: proc(t: ^testing.T) {
 
 	got := doc_to_json(t, &doc)
 	defer delete(got)
-	EXPECTED_ROW :: `{"txt":"a  b\nc\td","cur":12.5,"pct":0.75,"flag":true,"dt":"2026-12-06","tm":"PT09H30M00S","empty":null}`
+	EXPECTED_ROW :: `{"txt":"a  b\nc\td","cur":12.5,"pct":0.75,"flag":true,"dt":"2026-12-06","tm":"09:30:00","empty":null}`
 	testing.expect_value(t, got, "[" + EXPECTED_ROW + "," + EXPECTED_ROW + "]")
 
 	// Sheet "Extra" with no_header=true -> [[7,7,7]].
@@ -1413,4 +1413,68 @@ xlsx_date_time_styles_formatted_as_iso8601 :: proc(t: ^testing.T) {
 	got := doc_to_json(t, &doc)
 	defer delete(got)
 	testing.expect_value(t, got, `[{"d_builtin":"2026-01-02","d_custom":"2026-01-02","dt":"2026-01-02T12:00:00","tm":"06:00:00","num":46024}]`)
+}
+
+@(test)
+slurped_multi_sheet_workbook_roundtrip :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	slurped := `[{"S1":[{"a":1}],"S2":[{"b":2}]}]`
+	jdoc, jerr := json.build(transmute([]u8)slurped)
+	testing.expect(t, jerr == nil, "json.build failed")
+	defer tape.destroy(&jdoc)
+
+	for sp in ([2]sheet.Spec{.Xlsx, .Ods}) {
+		bin, _, werr := sheet.write(&jdoc, sp)
+		testing.expectf(t, werr == nil, "slurped multi-sheet write %v failed: %v", sp, werr)
+		defer delete(bin)
+
+		testing.expectf(t, sheet.validate(bin, sp) == nil, "slurped multi-sheet validate %v failed", sp)
+		doc, berr := sheet.build(bin, sp, {format = sheet.Sheet_Options{all_sheets = true}})
+		testing.expectf(t, berr == nil, "slurped multi-sheet build %v failed: %v", sp, berr)
+		defer tape.destroy(&doc)
+
+		got := doc_to_json(t, &doc)
+		defer delete(got)
+		testing.expect_value(t, got, `{"S1":[{"a":1}],"S2":[{"b":2}]}`)
+	}
+}
+
+@(test)
+ods_time_duration_normalization_and_fallbacks :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	mt := `application/vnd.oasis.opendocument.spreadsheet`
+	content := `<?xml version="1.0" encoding="UTF-8"?>` +
+		`<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">` +
+		`<office:body><office:spreadsheet><table:table table:name="Times">` +
+		`<table:table-row>` +
+		`<table:table-cell office:value-type="string"><text:p>hm</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>zero</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>frac</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>elapsed</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>neg</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>days</text:p></table:table-cell>` +
+		`</table:table-row>` +
+		`<table:table-row>` +
+		`<table:table-cell office:value-type="time" office:time-value="PT12H30M"><text:p>12:30</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="time" office:time-value="PT0S"><text:p>00:00</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="time" office:time-value="PT12H30M05.250S"><text:p>12:30:05.25</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="time" office:time-value="PT25H30M00S"><text:p>25:30:00</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="time" office:time-value="-PT01H"><text:p>-01:00</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="time" office:time-value="P1DT02H00M00S"><text:p>26:00</text:p></table:table-cell>` +
+		`</table:table-row>` +
+		`</table:table></office:spreadsheet></office:body></office:document-content>`
+
+	ods_zip := build_raw_zip({
+		{name = "mimetype", data = transmute([]u8)mt, deflate_entry = false},
+		{name = "content.xml", data = transmute([]u8)content, deflate_entry = true},
+	})
+	defer delete(ods_zip)
+
+	doc, err := sheet.build(ods_zip, .Ods)
+	testing.expectf(t, err == nil, "ods build failed: %v", err)
+	defer tape.destroy(&doc)
+
+	got := doc_to_json(t, &doc)
+	defer delete(got)
+	testing.expect_value(t, got, `[{"hm":"12:30:00","zero":"00:00:00","frac":"12:30:05.25","elapsed":"PT25H30M00S","neg":"-PT01H","days":"P1DT02H00M00S"}]`)
 }

@@ -407,7 +407,7 @@ collect_stmt_demands :: proc(ds: ^Demand_Set, stmt: ^Select_Stmt, outer_map: ^Ta
 	for &sc in slots {
 		sc.paths.allocator = ds.scratch
 	}
-	tmap := Table_Need_Map{stmt = stmt, outer_map = outer_map, slots = slots, visible_slots = len(slots)}
+	tmap := Table_Need_Map{stmt = stmt, outer_map = outer_map, slots = slots, visible_slots = len(slots) if stmt.has_from else 0}
 
 	// Register every referenced aux / URI source even if only COUNT(*) touches it.
 	for i in 0 ..< stmt.table_count {
@@ -439,7 +439,7 @@ collect_stmt_demands :: proc(ds: ^Demand_Set, stmt: ^Select_Stmt, outer_map: ^Ta
 		tmap.visible_slots = ji + 2
 		collect_expr_demands(ds, &tmap, j.on, .Whole)
 	}
-	tmap.visible_slots = len(slots)
+	tmap.visible_slots = len(slots) if stmt.has_from else 0
 	collect_expr_demands(ds, &tmap, stmt.where_expr, .Whole)
 	for ge in stmt.group_by {
 		collect_expr_demands(ds, &tmap, ge, .Whole)

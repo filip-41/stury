@@ -344,6 +344,54 @@ spelled_as_is :: proc(text: string, type: bool, a: runtime.Allocator) -> string 
 	return strings.concatenate({out, "_"}, a) if slice.contains(ODIN_KEYWORDS[:], out) else out
 }
 
+// Sanitizes a schema filename stem into a valid Odin package name for `write_odin`.
+// Converts `stem` to ASCII snake_case keeping `[a-zA-Z0-9_]`, collapsing runs of non-alphanumeric bytes to `_`,
+// trimming edge `_`, falling back to `"schema_types"` if empty/`"_"`, prefixing `"pkg_"` if starting with a digit,
+// and appending `"_types"` when the candidate collides with an Odin keyword or linked package name.
+@(require_results)
+default_package_name :: proc(stem: string, allocator := context.allocator) -> (out: string, err: runtime.Allocator_Error) {
+	b, berr := strings.builder_make_len_cap(0, len(stem) * 2 + 16, allocator)
+	if berr != nil { return "", berr }
+	defer strings.builder_destroy(&b)
+
+	need_sep := false
+	prev_lower := false
+	for c in transmute([]u8)stem {
+		is_lower := c >= 'a' && c <= 'z'
+		is_upper := c >= 'A' && c <= 'Z'
+		is_digit := c >= '0' && c <= '9'
+		if !is_lower && !is_upper && !is_digit {
+			if strings.builder_len(b) > 0 { need_sep = true }
+			prev_lower = false
+			continue
+		}
+		if is_upper && prev_lower { need_sep = true }
+		if need_sep && strings.builder_len(b) > 0 {
+			strings.write_byte(&b, '_')
+			need_sep = false
+		}
+		strings.write_byte(&b, c + 32 if is_upper else c)
+		prev_lower = is_lower
+	}
+	cand := strings.to_string(b)
+	if cand == "" || cand == "_" {
+		return strings.clone("schema_types", allocator)
+	}
+	full: string
+	if cand[0] >= '0' && cand[0] <= '9' {
+		full = strings.concatenate({"pkg_", cand}, allocator) or_return
+	} else {
+		full = strings.clone(cand, allocator) or_return
+	}
+	if !package_spelled(full) {
+		suffixed, serr := strings.concatenate({full, "_types"}, allocator)
+		delete(full, allocator)
+		if serr != nil { return "", serr }
+		full = suffixed
+	}
+	return full, nil
+}
+
 @(private = "file")
 package_spelled :: proc(name: string) -> bool {
 	if name == "" || name == "_" || slice.contains(ODIN_KEYWORDS[:], name) || slice.contains(ODIN_PACKAGES[:], name) { return false }

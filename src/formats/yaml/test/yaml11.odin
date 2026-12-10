@@ -70,7 +70,7 @@ yaml11_booleans_nulls_and_keys :: proc(t: ^testing.T) {
 	}
 	for c in cases {
 		line := fmt.tprintf("v: %s\n", c.raw) if len(c.raw) > 0 else "v:\n"
-		doc11, err11 := yaml.build(transmute([]u8)line, .Yaml_1_2, {format = yaml.Yaml_Options{.Yaml_1_1}})
+		doc11, err11 := yaml.build(transmute([]u8)line, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Yaml_1_1}})
 		defer yaml.destroy(&doc11)
 		testing.expectf(t, err11 == nil, "1.1 %q: %v", line, err11)
 		v11, p11 := yaml.member({&doc11, nil}, yaml.ROOT, "v")
@@ -90,7 +90,7 @@ yaml11_booleans_nulls_and_keys :: proc(t: ^testing.T) {
 
 	// Block scalar `yes` stays string under YAML 1.1.
 	blk_src := transmute([]u8)string("v: |-\n  yes\n")
-	bdoc, berr := yaml.build(blk_src, .Yaml_1_2, {format = yaml.Yaml_Options{.Yaml_1_1}})
+	bdoc, berr := yaml.build(blk_src, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Yaml_1_1}})
 	defer yaml.destroy(&bdoc)
 	testing.expect_value(t, berr, nil)
 	bv, _ := yaml.member({&bdoc, nil}, yaml.ROOT, "v")
@@ -98,7 +98,7 @@ yaml11_booleans_nulls_and_keys :: proc(t: ^testing.T) {
 
 	// Key resolution under YAML 1.1 vs 1.2 (`on: push` / `y: 1` vs `"on": push`).
 	gha := transmute([]u8)string("on: push\n\"on\": quoted_push\nn: false_key\n\"n\": str_n\n")
-	k11, k11_err := yaml.build(gha, .Yaml_1_2, {dups = .Refuse, format = yaml.Yaml_Options{.Yaml_1_1}})
+	k11, k11_err := yaml.build(gha, .Yaml_1_2, {dups = .Refuse, format = yaml.Yaml_Options{dialect = .Yaml_1_1}})
 	defer yaml.destroy(&k11)
 	testing.expect_value(t, k11_err, nil)
 	// Under 1.1, plain `on` resolves to `.True` (canonical key text `"true"`), distinct from `"on"` (`.String`).
@@ -114,7 +114,7 @@ yaml11_booleans_nulls_and_keys :: proc(t: ^testing.T) {
 
 	// Under 1.1 with `.Refuse`, `y: 1` and `on: 2` and `true: 3` collide as `.True` keys.
 	dup_bool := transmute([]u8)string("y: 1\non: 2\n")
-	_, dup_err := yaml.build(dup_bool, .Yaml_1_2, {dups = .Refuse, format = yaml.Yaml_Options{.Yaml_1_1}})
+	_, dup_err := yaml.build(dup_bool, .Yaml_1_2, {dups = .Refuse, format = yaml.Yaml_Options{dialect = .Yaml_1_1}})
 	f_dup, is_f := dup_err.(yaml.Fault)
 	testing.expectf(t, is_f && f_dup.kind == .Duplicate_Key, "y vs on under 1.1: %v", dup_err)
 
@@ -155,7 +155,7 @@ yaml11_numbers_and_no_sexagesimal :: proc(t: ^testing.T) {
 	}
 	for c in int_cases {
 		line := fmt.tprintf("v: %s\n", c.raw)
-		doc, err := yaml.build(transmute([]u8)line, .Yaml_1_2, {format = yaml.Yaml_Options{.Yaml_1_1}})
+		doc, err := yaml.build(transmute([]u8)line, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Yaml_1_1}})
 		defer yaml.destroy(&doc)
 		testing.expectf(t, err == nil, "%q: %v", c.raw, err)
 		v, p := yaml.member({&doc, nil}, yaml.ROOT, "v")
@@ -182,7 +182,7 @@ yaml11_numbers_and_no_sexagesimal :: proc(t: ^testing.T) {
 	}
 	for c in float_cases {
 		line := fmt.tprintf("v: %s\n", c.raw)
-		doc, err := yaml.build(transmute([]u8)line, .Yaml_1_2, {format = yaml.Yaml_Options{.Yaml_1_1}})
+		doc, err := yaml.build(transmute([]u8)line, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Yaml_1_1}})
 		defer yaml.destroy(&doc)
 		testing.expectf(t, err == nil, "%q: %v", c.raw, err)
 		v, _ := yaml.member({&doc, nil}, yaml.ROOT, "v")
@@ -192,7 +192,7 @@ yaml11_numbers_and_no_sexagesimal :: proc(t: ^testing.T) {
 	}
 
 	// `.nan`
-	nan_doc, nan_err := yaml.build(transmute([]u8)string("v: .NaN\n"), .Yaml_1_2, {format = yaml.Yaml_Options{.Yaml_1_1}})
+	nan_doc, nan_err := yaml.build(transmute([]u8)string("v: .NaN\n"), .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Yaml_1_1}})
 	defer yaml.destroy(&nan_doc)
 	testing.expect_value(t, nan_err, nil)
 	nv, _ := yaml.member({&nan_doc, nil}, yaml.ROOT, "v")
@@ -211,7 +211,7 @@ yaml11_numbers_and_no_sexagesimal :: proc(t: ^testing.T) {
 	}
 	for s in str_cases {
 		line := fmt.tprintf("v: %s\n", s)
-		doc, err := yaml.build(transmute([]u8)line, .Yaml_1_2, {format = yaml.Yaml_Options{.Yaml_1_1}})
+		doc, err := yaml.build(transmute([]u8)line, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Yaml_1_1}})
 		defer yaml.destroy(&doc)
 		testing.expectf(t, err == nil, "%q: %v", s, err)
 		v, _ := yaml.member({&doc, nil}, yaml.ROOT, "v")
@@ -223,12 +223,12 @@ yaml11_numbers_and_no_sexagesimal :: proc(t: ^testing.T) {
 
 	// Numeric key canonicalization & duplicate detection under YAML 1.1 (`0755 == 493`, `1_000 == 1000`, `0x1_F == 31`).
 	for dup_s in ([?]string{"0755: a\n493: b\n", "1_000: a\n1000: b\n", "0x1_F: a\n31: b\n", "0b1010: a\n10: b\n"}) {
-		_, derr := yaml.build(transmute([]u8)dup_s, .Yaml_1_2, {dups = .Refuse, format = yaml.Yaml_Options{.Yaml_1_1}})
+		_, derr := yaml.build(transmute([]u8)dup_s, .Yaml_1_2, {dups = .Refuse, format = yaml.Yaml_Options{dialect = .Yaml_1_1}})
 		df, ok := derr.(yaml.Fault)
 		testing.expectf(t, ok && df.kind == .Duplicate_Key, "%q: got %v, want Duplicate_Key", dup_s, derr)
 	}
 	// Quoted `"0755"` vs unquoted `0755` are distinct keys.
-	dist_doc, dist_err := yaml.build(transmute([]u8)string("0755: a\n\"0755\": b\n"), .Yaml_1_2, {dups = .Refuse, format = yaml.Yaml_Options{.Yaml_1_1}})
+	dist_doc, dist_err := yaml.build(transmute([]u8)string("0755: a\n\"0755\": b\n"), .Yaml_1_2, {dups = .Refuse, format = yaml.Yaml_Options{dialect = .Yaml_1_1}})
 	defer yaml.destroy(&dist_doc)
 	testing.expect_value(t, dist_err, nil)
 }
@@ -273,7 +273,7 @@ yaml11_timestamps_and_explicit_tags :: proc(t: ^testing.T) {
 	}
 	for c in ts_cases {
 		line := fmt.tprintf("v: %s\n", c.raw)
-		doc, err := yaml.build(transmute([]u8)line, .Yaml_1_2, {format = yaml.Yaml_Options{.Yaml_1_1}})
+		doc, err := yaml.build(transmute([]u8)line, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Yaml_1_1}})
 		defer yaml.destroy(&doc)
 		testing.expectf(t, err == nil, "%q: %v", c.raw, err)
 		v, _ := yaml.member({&doc, nil}, yaml.ROOT, "v")
@@ -288,7 +288,7 @@ yaml11_timestamps_and_explicit_tags :: proc(t: ^testing.T) {
 
 	// Multiline plain scalar timestamp (goes through `resolve_emitted_scalar`).
 	ml_ts := transmute([]u8)string("v:\n  2024-01-15\n")
-	mldoc, mlerr := yaml.build(ml_ts, .Yaml_1_2, {format = yaml.Yaml_Options{.Yaml_1_1}})
+	mldoc, mlerr := yaml.build(ml_ts, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Yaml_1_1}})
 	defer yaml.destroy(&mldoc)
 	testing.expect_value(t, mlerr, nil)
 	mlv, _ := yaml.member({&mldoc, nil}, yaml.ROOT, "v")
@@ -320,7 +320,7 @@ yaml11_timestamps_and_explicit_tags :: proc(t: ^testing.T) {
 		{"v: !!timestamp 2001-12-15 2:59:43.10 -5\n", .String},
 	}
 	for c in ok_tags {
-		doc, err := yaml.build(transmute([]u8)c.src, .Yaml_1_2, {format = yaml.Yaml_Options{.Yaml_1_1}})
+		doc, err := yaml.build(transmute([]u8)c.src, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Yaml_1_1}})
 		defer yaml.destroy(&doc)
 		testing.expectf(t, err == nil, "tag %q: %v", c.src, err)
 		v, _ := yaml.member({&doc, nil}, yaml.ROOT, "v")
@@ -328,7 +328,7 @@ yaml11_timestamps_and_explicit_tags :: proc(t: ^testing.T) {
 	}
 	// Verify `!!int "0755"` and `!!int |-\n  0755\n` both decode to octal 493!
 	for oct_src in ([?]string{"v: !!int \"0755\"\n", "v: !!int |-\n  0755\n"}) {
-		odoc, oerr := yaml.build(transmute([]u8)oct_src, .Yaml_1_2, {format = yaml.Yaml_Options{.Yaml_1_1}})
+		odoc, oerr := yaml.build(transmute([]u8)oct_src, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Yaml_1_1}})
 		defer yaml.destroy(&odoc)
 		testing.expect_value(t, oerr, nil)
 		ov, _ := yaml.member({&odoc, nil}, yaml.ROOT, "v")
@@ -348,7 +348,7 @@ yaml11_timestamps_and_explicit_tags :: proc(t: ^testing.T) {
 	}
 	for bad in bad_tags {
 		src := transmute([]u8)bad
-		opts := yaml.Options{format = yaml.Yaml_Options{.Yaml_1_1}}
+		opts := yaml.Options{format = yaml.Yaml_Options{dialect = .Yaml_1_1}}
 		testing.expectf(t, faults_with(yaml.validate(src, .Yaml_1_2, opts), .Tag_Mismatch), "validate %q", bad)
 		_, berr := yaml.build(src, .Yaml_1_2, opts)
 		testing.expectf(t, faults_with(berr, .Tag_Mismatch), "build %q: %v", bad, berr)
@@ -360,7 +360,7 @@ yaml11_auto_merge_keys_and_fixtures :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 
-	opts11 := yaml.Options{format = yaml.Yaml_Options{.Yaml_1_1}}
+	opts11 := yaml.Options{format = yaml.Yaml_Options{dialect = .Yaml_1_1}}
 
 	// 1. Automatic `<<` merge keys under `.Yaml_1_2` + `.Yaml_1_1` (NO `.Yaml_Merge` needed!).
 	merge_prec := transmute([]u8)string(
@@ -386,7 +386,7 @@ yaml11_auto_merge_keys_and_fixtures :: proc(t: ^testing.T) {
 	testing.expect(t, faults_with(cyc_err, .Alias_Cycle))
 
 	bomb := transmute([]u8)string("a: &a [1, 2, 3, 4]\nb: &b [*a, *a, *a, *a]\nc: &c [*b, *b, *b, *b]\nd: [*c, *c, *c, *c]\n")
-	_, bomb_err := yaml.build(bomb, .Yaml_1_2, {budget = {expansion = 64}, format = yaml.Yaml_Options{.Yaml_1_1}})
+	_, bomb_err := yaml.build(bomb, .Yaml_1_2, {budget = {expansion = 64}, format = yaml.Yaml_Options{dialect = .Yaml_1_1}})
 	ex, is_ex := bomb_err.(yaml.Exceeded)
 	testing.expectf(t, is_ex && ex.kind == .Expansion, "bomb: %v", bomb_err)
 
@@ -529,11 +529,11 @@ yaml11_write_roundtrip_check_and_edit :: proc(t: ^testing.T) {
 	defer yaml.destroy(&v12_doc)
 	testing.expect_value(t, v12_err, nil)
 
-	out11, _, w11_err := yaml.write(&v12_doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{.Yaml_1_1}})
+	out11, _, w11_err := yaml.write(&v12_doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{dialect = .Yaml_1_1}})
 	defer delete(out11)
 	testing.expect_value(t, w11_err, nil)
 
-	back11, b11_err := yaml.build(out11, .Yaml_1_2, {format = yaml.Yaml_Options{.Yaml_1_1}})
+	back11, b11_err := yaml.build(out11, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Yaml_1_1}})
 	defer yaml.destroy(&back11)
 	testing.expectf(t, b11_err == nil, "v12->v11 write %q failed re-read: %v", string(out11), b11_err)
 	testing.expect(t, testkit.values_agree(t, &v12_doc, yaml.ROOT, &back11, yaml.ROOT, {number_values = true}, "v12 -> v11 round-trip"))
@@ -548,7 +548,7 @@ yaml11_write_roundtrip_check_and_edit :: proc(t: ^testing.T) {
 	v11_src := transmute([]u8)string(
 		"flag: yes\nneg: off\nmode: 0644\nbig: 1_000_000\nbits: 0b1010\nday: 2024-01-15\nqday: '2024-01-15'\n",
 	)
-	v11_doc, v11_err := yaml.build(v11_src, .Yaml_1_2, {format = yaml.Yaml_Options{.Yaml_1_1}})
+	v11_doc, v11_err := yaml.build(v11_src, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Yaml_1_1}})
 	defer yaml.destroy(&v11_doc)
 	testing.expect_value(t, v11_err, nil)
 
@@ -567,12 +567,12 @@ yaml11_write_roundtrip_check_and_edit :: proc(t: ^testing.T) {
 	testing.expect(t, testkit.values_agree(t, &v11_doc, yaml.ROOT, &back12, yaml.ROOT, {number_values = true}, "v11 -> v12 round-trip"))
 
 	// 3. YAML 1.1 doc -> YAML 1.1 write round-trips bare timestamp and keeps quoted timestamp quoted.
-	rt11, rdrop11, rw11_err := yaml.write(&v11_doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{.Yaml_1_1}})
+	rt11, rdrop11, rw11_err := yaml.write(&v11_doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{dialect = .Yaml_1_1}})
 	defer delete(rt11)
 	testing.expectf(t, rw11_err == nil && rdrop11 == {}, "v11->v11 write: err=%v drop=%v out=%q", rw11_err, rdrop11, string(rt11))
 	testing.expect(t, strings.contains(string(rt11), "day: 2024-01-15\n"), string(rt11))
 	testing.expect(t, strings.contains(string(rt11), "qday: '2024-01-15'\n"), string(rt11))
-	rt_back, rtb_err := yaml.build(rt11, .Yaml_1_2, {format = yaml.Yaml_Options{.Yaml_1_1}})
+	rt_back, rtb_err := yaml.build(rt11, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Yaml_1_1}})
 	defer yaml.destroy(&rt_back)
 	testing.expect_value(t, rtb_err, nil)
 	rtd, _ := yaml.member({&rt_back, nil}, yaml.ROOT, "day")
@@ -602,7 +602,7 @@ yaml11_write_roundtrip_check_and_edit :: proc(t: ^testing.T) {
 	defer check.plan_destroy(&plan)
 
 	chk_src := transmute([]u8)string("base: &b\n  enabled: yes\n<<: *b\nmode: 0644\n")
-	res11 := yaml.check(chk_src, &plan, .Yaml_1_2, {}, nil, context.allocator, {.Yaml_1_1})
+	res11 := yaml.check(chk_src, &plan, .Yaml_1_2, {}, nil, context.allocator, {dialect = .Yaml_1_1})
 	defer check.result_destroy(&res11)
 	testing.expect(t, res11.valid)
 	res12 := yaml.check(chk_src, &plan, .Yaml_1_2)
@@ -611,7 +611,7 @@ yaml11_write_roundtrip_check_and_edit :: proc(t: ^testing.T) {
 
 	// 5. `yaml.edit` (`commit` / `commit_document`) preserves YAML 1.1 dialect and handles merge-key reflow.
 	ed_src := transmute([]u8)string("base: &b\n  enabled: yes\nhost:\n  <<: *b\n  name: web\n")
-	ed_doc, ed_err := yaml.build(ed_src, .Yaml_1_2, {format = yaml.Yaml_Options{.Yaml_1_1}})
+	ed_doc, ed_err := yaml.build(ed_src, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Yaml_1_1}})
 	defer yaml.destroy(&ed_doc)
 	testing.expect_value(t, ed_err, nil)
 
@@ -621,9 +621,9 @@ yaml11_write_roundtrip_check_and_edit :: proc(t: ^testing.T) {
 	_, serr := edit.set_path(&ov, {yaml.Name("host"), yaml.Name("name")}, edit.val_string("yes"))
 	testing.expect_value(t, serr, nil)
 	// Without reflow, active merge refuses cleanly; with reflow, commits and quotes string `"yes"`.
-	_, err_noref := yaml.commit(&ov, nil, {reflow = false}, context.allocator, {.Yaml_1_1})
+	_, err_noref := yaml.commit(&ov, nil, {reflow = false}, context.allocator, {dialect = .Yaml_1_1})
 	testing.expect(t, err_noref != nil)
-	new_doc, cres, cerr := yaml.commit_document(&ov, nil, {reflow = true}, context.allocator, {.Yaml_1_1})
+	new_doc, cres, cerr := yaml.commit_document(&ov, nil, {reflow = true}, context.allocator, {dialect = .Yaml_1_1})
 	defer yaml.destroy(&new_doc)
 	defer edit.destroy_commit_result(&cres)
 	testing.expect_value(t, cerr, nil)
@@ -639,7 +639,7 @@ yaml11_wide_numbers_timestamps_and_exponents :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 
-	opts11 := yaml.Options{format = yaml.Yaml_Options{.Yaml_1_1}}
+	opts11 := yaml.Options{format = yaml.Yaml_Options{dialect = .Yaml_1_1}}
 
 	// >308-digit YAML 1.1 integers must emit exact decimal digits (never `.inf`/`-.inf`),
 	// while genuine `.inf`/`-.inf`/`.nan` keep emitting `.inf`/`-.inf`/`.nan` in YAML 1.1 & Core.
@@ -667,7 +667,7 @@ yaml11_wide_numbers_timestamps_and_exponents :: proc(t: ^testing.T) {
 		testing.expectf(t, strings.contains(s12, "inf: .inf\n") && strings.contains(s12, "ninf: -.inf\n") && strings.contains(s12, "nan: .nan\n"), "real inf/nan missing: %s", s12)
 
 		// Write to YAML 1.1 (preserves spellings verbatim without corrupting to `.inf`).
-		out11, d11, w11 := yaml.write(&doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{.Yaml_1_1}})
+		out11, d11, w11 := yaml.write(&doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{dialect = .Yaml_1_1}})
 		defer delete(out11)
 		testing.expectf(t, w11 == nil && d11 == {}, "big->v11: err=%v drop=%v", w11, d11)
 		testing.expect(t, !strings.contains(string(out11), "h: .inf") && !strings.contains(string(out11), "d: .inf"))
@@ -681,7 +681,7 @@ yaml11_wide_numbers_timestamps_and_exponents :: proc(t: ^testing.T) {
 		defer yaml.destroy(&doc)
 		testing.expect_value(t, err, nil)
 
-		out, drop, werr := yaml.write(&doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{.Yaml_1_1}})
+		out, drop, werr := yaml.write(&doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{dialect = .Yaml_1_1}})
 		defer delete(out)
 		testing.expectf(t, werr == nil && drop == {}, "err=%v drop=%v", werr, drop)
 		testing.expect_value(t, string(out), string(src))
@@ -696,7 +696,7 @@ yaml11_wide_numbers_timestamps_and_exponents :: proc(t: ^testing.T) {
 		ts, _ := yaml.member({&doc, nil}, yaml.ROOT, "ts")
 		testing.expect_value(t, yaml.date_kind(&doc, ts), yaml.Date_Kind.Datetime)
 
-		out, drop, werr := yaml.write(&doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{.Yaml_1_1}})
+		out, drop, werr := yaml.write(&doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{dialect = .Yaml_1_1}})
 		defer delete(out)
 		testing.expectf(t, werr == nil && drop == {}, "tab ts write: err=%v drop=%v out=%q", werr, drop, string(out))
 		testing.expectf(t, strings.contains(string(out), "!!timestamp"), "expected !!timestamp on tab ts: %q", string(out))
@@ -726,7 +726,7 @@ yaml11_wide_numbers_timestamps_and_exponents :: proc(t: ^testing.T) {
 		testing.expect_value(t, yaml.date_kind(&doc, qn), yaml.Date_Kind.None)
 
 		for target in ([]yaml.Yaml_Dialect{.Yaml_1_1, .Core}) {
-			out, drop, werr := yaml.write(&doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{target}})
+			out, drop, werr := yaml.write(&doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{dialect = target}})
 			defer delete(out)
 			s := string(out)
 			testing.expectf(t, werr == nil && drop == {}, "target=%v err=%v drop=%v out=%q", target, werr, drop, s)
@@ -754,7 +754,7 @@ yaml11_wide_numbers_timestamps_and_exponents :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(s12, strings.concatenate({"wf: 1", zeros4400, ".5\n"}, context.temp_allocator)))
 		testing.expect(t, strings.contains(s12, strings.concatenate({"wfp: 1", zeros4400, ".25\n"}, context.temp_allocator)))
 
-		outj, dropj, wj := yaml.write(&doc, .Yaml_1_2, {format = yaml.Yaml_Options{.Json}})
+		outj, dropj, wj := yaml.write(&doc, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Json}})
 		defer delete(outj)
 		testing.expectf(t, wj == nil && dropj == {}, "wide->json: err=%v drop=%v", wj, dropj)
 		testing.expect(t, !strings.contains(string(outj), "_"), "underscores leaked into YAML JSON output")
@@ -775,9 +775,54 @@ yaml11_wide_numbers_timestamps_and_exponents :: proc(t: ^testing.T) {
 		doc12, err12 := yaml.build(src)
 		defer yaml.destroy(&doc12)
 		testing.expect_value(t, err12, nil)
-		out11, _, werr := yaml.write(&doc12, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{.Yaml_1_1}})
+		out11, _, werr := yaml.write(&doc12, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{dialect = .Yaml_1_1}})
 		defer delete(out11)
 		testing.expect_value(t, werr, nil)
 		testing.expect_value(t, string(out11), string(src))
+	}
+}
+
+@(test)
+yaml11_no_merge_preserves_merge_key_and_alias :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	src := transmute([]u8)string("base: &base\n  a: 1\nchild:\n  <<: *base\n  b: 2\n")
+
+	// With `no_merge = true`, `<<: *base` is preserved unexpanded and written unquoted under `.Yaml_1_1`.
+	{
+		opts := yaml.Options{format = yaml.Yaml_Options{dialect = .Yaml_1_1, no_merge = true}}
+		doc, err := yaml.build(src, .Yaml_1_2, opts)
+		defer yaml.destroy(&doc)
+		testing.expect_value(t, err, nil)
+
+		child, pc := yaml.member({&doc, nil}, yaml.ROOT, "child")
+		testing.expect_value(t, pc, yaml.Presence.Found)
+		_, has_merge := yaml.member({&doc, nil}, child, "<<")
+		_, has_a := yaml.member({&doc, nil}, child, "a")
+		testing.expect_value(t, has_merge, yaml.Presence.Found)
+		testing.expect_value(t, has_a, yaml.Presence.Missing)
+
+		out, drop, werr := yaml.write(&doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{dialect = .Yaml_1_1, no_merge = true}})
+		defer delete(out)
+		testing.expectf(t, werr == nil && drop == {}, "write err=%v drop=%v out=%q", werr, drop, string(out))
+		testing.expect_value(t, string(out), string(src))
+	}
+
+	// With default `no_merge = false`, `.Yaml_1_1` still expands `<<: *base`.
+	{
+		opts := yaml.Options{format = yaml.Yaml_Options{dialect = .Yaml_1_1}}
+		doc, err := yaml.build(src, .Yaml_1_2, opts)
+		defer yaml.destroy(&doc)
+		testing.expect_value(t, err, nil)
+
+		child, pc := yaml.member({&doc, nil}, yaml.ROOT, "child")
+		testing.expect_value(t, pc, yaml.Presence.Found)
+		_, has_merge := yaml.member({&doc, nil}, child, "<<")
+		a_node, has_a := yaml.member({&doc, nil}, child, "a")
+		testing.expect_value(t, has_merge, yaml.Presence.Missing)
+		testing.expect_value(t, has_a, yaml.Presence.Found)
+		nv, nok := yaml.node_number(&doc, a_node)
+		testing.expect(t, nok && nv == (yaml.Number{1, .Int}))
 	}
 }

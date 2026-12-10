@@ -81,8 +81,9 @@ validate_nested_parallel :: proc(
 		defer delete(dup_spill)
 
 		tol := false
+		saw_date := false
 		steps := u64(0)
-		streams, serr := decode_nested_row_group_leaves(c.src, c.tree, rg, nil, &slab, c.lax_utf8, &tol, c.budget, &steps, nil, c.allocator)
+		streams, serr := decode_nested_row_group_leaves(c.src, c.tree, rg, nil, &slab, c.lax_utf8, &tol, c.budget, &steps, nil, c.allocator, &saw_date)
 		if serr != nil {
 			c.errs[idx] = serr
 			return
@@ -127,6 +128,7 @@ Nested_RG_Result :: struct {
 	rows_returned: int,
 	stats:         Scan_Stats,
 	tolerated:     bool,
+	saw_date:      bool,
 	err:           tape.Error,
 }
 
@@ -150,6 +152,8 @@ merge_nested_rg_results :: proc(
 	opts: Options,
 	max_nodes: u64,
 	schema_tolerated: bool,
+	has_dates: bool,
+	filtered: bool,
 	total_rows: int,
 	allocator: runtime.Allocator,
 ) -> (doc: tape.Document, err: tape.Error) {
@@ -159,12 +163,14 @@ merge_nested_rg_results :: proc(
 	total_counts := 1 if has_root_count else 0
 	total_slab := u64(base_slab_len)
 	tolerated := schema_tolerated
+	saw_date := false
 
 	for &rr in results {
 		if rr.err != nil {
 			return {}, rr.err
 		}
 		tolerated ||= rr.tolerated
+		saw_date ||= rr.saw_date
 		total_nodes += u64(len(rr.nodes))
 		total_counts += len(rr.counts)
 		total_slab += u64(len(rr.slab))
@@ -252,6 +258,7 @@ merge_nested_rg_results :: proc(
 	if derr := build.builder_dups(&doc, opts.dups, nil); derr != nil {
 		return {}, derr
 	}
+	mark_parquet_dates(&doc, has_dates, saw_date && !filtered, saw_date && filtered)
 	return doc, nil
 }
 
@@ -325,8 +332,9 @@ build_nested_parallel :: proc(
 		}
 
 		tol := false
+		saw_date := false
 		steps := u64(0)
-		streams, serr := decode_nested_row_group_leaves(c.src, c.tree, rg, nil, &slab, c.lax_utf8, &tol, c.budget, &steps, nil, c.allocator)
+		streams, serr := decode_nested_row_group_leaves(c.src, c.tree, rg, nil, &slab, c.lax_utf8, &tol, c.budget, &steps, nil, c.allocator, &saw_date)
 		if serr != nil {
 			res.err = serr
 			return
@@ -363,12 +371,13 @@ build_nested_parallel :: proc(
 		res.nodes = nodes_dyn
 		res.counts = counts_dyn
 		res.tolerated = tol
+		res.saw_date = saw_date
 		ok = true
 	}
 
 	tape.fan_each(opts.runner, nrg, worker, &pctx)
 
-	return merge_nested_rg_results(results, base_slab[:], f, opts, max_nodes, schema_tolerated, nrows, allocator)
+	return merge_nested_rg_results(results, base_slab[:], f, opts, max_nodes, schema_tolerated, tree_has_dates(tree), false, nrows, allocator)
 }
 
 @(private, require_results)
@@ -465,8 +474,9 @@ scan_nested_parallel :: proc(
 		}
 
 		tol := false
+		saw_date := false
 		steps := u64(0)
-		streams, serr := decode_nested_row_group_leaves(c.src, c.tree, rg, c.decode_leaves, &slab, c.lax_utf8, &tol, c.budget, &steps, &res.stats, c.allocator)
+		streams, serr := decode_nested_row_group_leaves(c.src, c.tree, rg, c.decode_leaves, &slab, c.lax_utf8, &tol, c.budget, &steps, &res.stats, c.allocator, &saw_date)
 		if serr != nil {
 			res.err = serr
 			return
@@ -538,6 +548,7 @@ scan_nested_parallel :: proc(
 		res.counts = counts_dyn
 		res.rows_returned = rows_ret
 		res.tolerated = tol
+		res.saw_date = saw_date
 		ok = true
 	}
 
@@ -555,5 +566,5 @@ scan_nested_parallel :: proc(
 	}
 	out_stats.rows_returned = i64(rows_returned)
 
-	return merge_nested_rg_results(results, base_slab[:], f, opts, max_nodes, schema_tolerated, rows_returned, allocator)
+	return merge_nested_rg_results(results, base_slab[:], f, opts, max_nodes, schema_tolerated, tree_has_dates(tree), has_row_filter || rows_pruned, rows_returned, allocator)
 }

@@ -133,10 +133,10 @@ print_inclusion :: proc(osink: ^Out_Stream, sb: ^strings.Builder, as_json: bool,
 // ---- `stury schema`
 
 @(private)
-infer_one_desc :: proc(o: ^Options, path: string, stdin_override: Maybe([]u8), runner: ^tape.Runner, stderr_w: io.Writer, alloc: runtime.Allocator, xml_desc: ^engine.Schema_Description = nil, loaded_src: Maybe([]u8) = nil) -> (engine.Schema_Description, int) {
+infer_one_desc :: proc(o: ^Options, path: string, stdin_override: Maybe([]u8), runner: ^tape.Runner, stderr_w: io.Writer, alloc: runtime.Allocator, xml_desc: ^engine.Schema_Description = nil, loaded_src: Maybe([]u8) = nil, xml_transcoded := false) -> (engine.Schema_Description, int) {
 	inf := schema.Inferred{ranges = o.ranges}
 	defer schema.inferred_destroy(&inf)
-	if code := infer_file_into(&inf, o, path, stdin_override, runner, stderr_w, alloc, xml_desc, loaded_src); code != EXIT_OK {
+	if code := infer_file_into(&inf, o, path, stdin_override, runner, stderr_w, alloc, xml_desc, loaded_src, xml_transcoded); code != EXIT_OK {
 		return {}, code
 	}
 	out, ierr := schema.inferred(&inf, alloc)
@@ -144,7 +144,7 @@ infer_one_desc :: proc(o: ^Options, path: string, stdin_override: Maybe([]u8), r
 }
 
 @(private = "file")
-infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, path: string, stdin_override: Maybe([]u8), runner: ^tape.Runner, stderr_w: io.Writer, alloc: runtime.Allocator, xml_desc: ^engine.Schema_Description = nil, loaded_src: Maybe([]u8) = nil) -> int {
+infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, path: string, stdin_override: Maybe([]u8), runner: ^tape.Runner, stderr_w: io.Writer, alloc: runtime.Allocator, xml_desc: ^engine.Schema_Description = nil, loaded_src: Maybe([]u8) = nil, xml_transcoded := false) -> int {
 	has_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
 	fp: File_Policy
 	file_o := o^
@@ -156,7 +156,6 @@ infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, path: string, stdin_
 
 	display := "<stdin>" if path == "-" else path
 	sp, fr := detect_file_spec(&file_o, path, alloc)
-	ro := read_opts_of(&file_o, sp, runner)
 	se, ok_e := engine.entry_of_spec(sp)
 
 	eff_xml_desc := xml_desc
@@ -166,7 +165,7 @@ infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, path: string, stdin_
 		if !check_xml_arrays_schema_binding(&file_o, sp, path, stderr_w) {
 			return EXIT_USAGE
 		}
-		sc, _, sc_ok := compile_schema_file(&file_o, file_o.schema_file, stderr_w, alloc, stdin_override)
+		sc, _, sc_ok := compile_schema_file(&file_o, file_o.schema_file, stderr_w, alloc, stdin_override, strict_ddl_checks = false)
 		if !sc_ok { return EXIT_USAGE }
 		local_xml_sc = sc
 		eff_xml_desc = sc.description
@@ -185,6 +184,7 @@ infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, path: string, stdin_
 		src = v.data
 	}
 	defer if has_view { input_view_release(&v) }
+	ro := read_opts_of(&file_o, sp, runner, xml_transcoded = v.transcoded if has_view else xml_transcoded)
 	eff_fr := promote_single_framing(se, fr) if ok_e else fr
 	if ok_e && fr == .Single && se.family == .Json {
 		eff_fr = .Concatenated
@@ -294,7 +294,7 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 			fmt.wprintf(stderr_w, "stury: schema %s takes one schema file\n", verb_name)
 			return EXIT_USAGE
 		}
-		sc, _, ok := compile_schema_file(o, spath, stderr_w, alloc, stdin_override)
+		sc, _, ok := compile_schema_file(o, spath, stderr_w, alloc, stdin_override, strict_ddl_checks = false)
 		if !ok { return EXIT_USAGE }
 		defer if !fast_exit { schema.destroy(sc) }
 
@@ -331,9 +331,18 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 			}
 			return EXIT_OK
 		}
-		pkg := strings.clone(o.schema_package, alloc) if o.schema_package != "" else strings.to_snake_case(filepath.short_stem(spath), alloc)
+		pkg: string
+		if o.schema_package != "" {
+			pkg = strings.clone(o.schema_package, alloc)
+		} else {
+			perr: runtime.Allocator_Error
+			pkg, perr = model.default_package_name(filepath.short_stem(spath), alloc)
+			if perr != nil {
+				fmt.wprintln(stderr_w, "stury: error: out of memory")
+				return EXIT_RUNTIME
+			}
+		}
 		defer delete(pkg, alloc)
-		if pkg == "" { pkg = strings.clone("schema_types", alloc) }
 		src, oerr := model.write_odin(sc.description, pkg, o.format_assert, alloc)
 		if oerr != nil {
 			me, is_model := oerr.(model.Model_Error)

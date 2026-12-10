@@ -40,6 +40,47 @@ check_single_column :: proc(c: ^Compiler, root: Expr_Index) -> (int, bool) {
 }
 
 @(private)
+try_compile_cross_col_check :: proc(c: ^Compiler, idx: Expr_Index) -> (rules.Sql_Check, bool) {
+	if idx == NO_EXPR {
+		return {}, false
+	}
+	e := c.parsed.exprs[idx]
+	if e.kind != .Compare || e.lhs == NO_EXPR || e.rhs == NO_EXPR {
+		return {}, false
+	}
+	lhs, rhs := c.parsed.exprs[e.lhs], c.parsed.exprs[e.rhs]
+	if lhs.kind != .Ident || rhs.kind != .Ident {
+		return {}, false
+	}
+	if lhs.table_qual != "" && !ascii_eq_fold(lhs.table_qual, c.tbl.name) {
+		return {}, false
+	}
+	if rhs.table_qual != "" && !ascii_eq_fold(rhs.table_qual, c.tbl.name) {
+		return {}, false
+	}
+	li := c_find_col(c, lhs.ident)
+	ri := c_find_col(c, rhs.ident)
+	if li < 0 || ri < 0 || li == ri {
+		return {}, false
+	}
+	op: rules.Sql_Cmp_Op
+	switch e.cmp {
+	case .Eq:  op = .Eq
+	case .Neq: op = .Neq
+	case .Lt:  op = .Lt
+	case .Lte: op = .Lte
+	case .Gt:  op = .Gt
+	case .Gte: op = .Gte
+	}
+	lhs_name := c_keep(c, c.tbl.columns[li].name)
+	rhs_name := c_keep(c, c.tbl.columns[ri].name)
+	if c.oom {
+		return {}, false
+	}
+	return rules.Sql_Check{lhs = lhs_name, rhs = rhs_name, op = op}, true
+}
+
+@(private)
 mark_uncompiled :: proc(c: ^Compiler, e: Expr, msg: string) {
 	c.uncompiled += 1
 	if c.opts.strict_checks && c.err.kind == .None {

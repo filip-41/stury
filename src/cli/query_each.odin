@@ -59,6 +59,7 @@ run_null_input :: proc(
 @(private = "file")
 Each_File_Slot :: struct {
 	file_o:   Options,
+	cfg:      Render_Config,
 	path:     string,
 	out_buf:  bytes.Buffer,
 	err_sb:   strings.Builder,
@@ -98,13 +99,18 @@ run_jq_each_one_file :: proc(
 	xml_sc_cache: ^Schema_Cache = nil,
 ) -> (fcode: int, file_open_err, halted, pin_failed: bool) {
 	single_path := [1]string{p}
-	if show_labels && o.join {
+	each_label := show_labels && !o.where_mode
+	if each_label && o.join {
 		sh.each_join_label = p
 		osink.file_label, osink.open_line = "", false
 	} else {
 		sh.each_join_label = ""
-		osink.file_label, osink.open_line = p if show_labels else "", false
+		osink.file_label, osink.open_line = p if each_label else "", false
 	}
+	_ = take_dropped_facts(cfg)
+	each_sp, _ := detect_file_spec(o, p, alloc)
+	cfg.target_facts = target_facts_of(o, cfg)
+	cfg.watch_dropped_facts = watch_facts_for(o, cfg, nil if o.raw_input else each_sp, aux_set_source_facts(sh))
 
 	sync.mutex_lock(&sh.merge_lock)
 	if sh.merge.err_msg != "" { delete(sh.merge.err_msg, sh.locked_alloc) }
@@ -175,7 +181,7 @@ run_jq_each_one_file :: proc(
 			if !has_cfg_rules && file_o.schema_file == o.schema_file && saved_xml_desc != nil {
 				sh.xml_schema_desc = saved_xml_desc
 			} else if .Xml_Arrays in fe.caps && xml_sc_cache != nil {
-				fsc, fsc_ok := schema_cache_get(xml_sc_cache, file_o, file_o.schema_file, stderr_w, stdin_override)
+				fsc, fsc_ok := schema_cache_get(xml_sc_cache, file_o, file_o.schema_file, stderr_w, stdin_override, strict_ddl_checks = false)
 				if !fsc_ok {
 					_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
 					return EXIT_USAGE, true, false, false
@@ -192,7 +198,7 @@ run_jq_each_one_file :: proc(
 		size_hint := i64(len(b)) if single_total_paths else i64(0)
 		cur_runner := ensure_lazy_pool(base_runner, lazy_pool, has_lazy_pool, file_o, size_hint) if (runner == nil && parallel_allowed && lazy_pool != nil && len(b) >= parallel_min_bytes) else runner
 		bad_ctx: Quarantine_Bad_Ctx
-		res, pcode := exec_query_on_bytes(file_o, cfg, plan, sh, worker, osink, emit, qw, cur_runner, b, disp, sp, fr, 0, 1, &bad_ctx, pin, stderr_w, alloc)
+		res, pcode := exec_query_on_bytes(file_o, cfg, plan, sh, worker, osink, emit, qw, cur_runner, b, disp, sp, fr, 0, 1, &bad_ctx, pin, stderr_w, alloc, xml_transcoded = v.transcoded)
 		if pcode != EXIT_OK {
 			input_view_release(&v)
 			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
@@ -215,6 +221,9 @@ run_jq_each_one_file :: proc(
 	flush_file := (fcode == EXIT_OK || (o.exit_status && fcode == EXIT_FALSY)) && !file_open_err
 	if tcode := finish_query_writers(worker, osink, stderr_w, alloc, flush_render = flush_file); tcode != EXIT_OK && fcode == EXIT_OK {
 		fcode = tcode
+	}
+	if flush_file && (fcode == EXIT_OK || (o.exit_status && fcode == EXIT_FALSY)) {
+		flush_dropped_facts(o, cfg, stderr_w, "<stdin>" if p == "-" else p)
 	}
 	return fcode, file_open_err, false, false
 }
@@ -258,10 +267,13 @@ run_jq_each_files_parallel :: proc(
 		s := &slots[k]
 		s.file_o = o^
 		s.file_o.threads = 1
+		s.cfg = cfg^
+		s.cfg.colors_owned = {}
+		s.cfg.dropped_facts_bits = 0
 		bytes.buffer_init_allocator(&s.out_buf, 0, 0, lalloc)
 		s.err_sb = strings.builder_make(lalloc)
 		out_stream_init(&s.osink, bytes.buffer_to_stream(&s.out_buf), false, cfg.color)
-		slot_sh := shared_query_init_jq_borrowed(sh, &s.file_o, cfg, jq_plan, &s.osink, strings.to_writer(&s.err_sb), lalloc)
+		slot_sh := shared_query_init_jq_borrowed(sh, &s.file_o, &s.cfg, jq_plan, &s.osink, strings.to_writer(&s.err_sb), lalloc)
 		if slot_sh == nil || slot_sh.init_oom {
 			if slot_sh != nil { shared_query_destroy(slot_sh) }
 			bytes.buffer_destroy(&s.out_buf)
@@ -300,7 +312,7 @@ run_jq_each_files_parallel :: proc(
 		emit := engine.Emitter{fn = out_sink_emit, data = &s.osink}
 		dummy_pin: Plan_Pin_State
 		s.fcode, s.open_err, s.halted, _ = run_jq_each_one_file(
-			&s.file_o, j.cfg, j.plan, s.sh, s.worker, &s.osink, emit, &s.dummy_qw, &dummy_pin,
+			&s.file_o, &s.cfg, j.plan, s.sh, s.worker, &s.osink, emit, &s.dummy_qw, &dummy_pin,
 			s.path, j.show_labels, j.stdin_override, nil, nil, nil, nil, false, 0, false, err_w, j.lalloc,
 		)
 		if !out_stream_flush(&s.osink) || s.osink.failed {

@@ -40,21 +40,24 @@ mock_doc_destroy :: proc(md: ^Mock_Doc) {
 }
 
 @(private = "file")
-Open_Elem :: struct {
-	val_idx:      tape.Node_Index,
-	first_text:   int, // -1 if none yet
-	first_text_n: int,
-	has_children: bool,
-	child_count:  int,
-}
+	Open_Elem :: struct {
+		val_idx:      tape.Node_Index,
+		first_text:   int, // -1 if none yet
+		first_text_n: int,
+		has_children: bool,
+		child_count:  int,
+		ns:           tape.Known_Namespace,
+		is_foreign_o: bool,
+	}
 
-mock_parse :: proc(text: string, allocator := context.allocator) -> (md: Mock_Doc) {
+mock_parse :: proc(text: string, allocator := context.allocator, html_ns := false) -> (md: Mock_Doc) {
 	md.nodes = make([dynamic]tape.Node, allocator)
 	md.facts = make([dynamic]tape.Fact, allocator)
 	md.counts = make([dynamic]tape.Child_Count, allocator)
 	stack := make([dynamic]Open_Elem, allocator)
 	defer delete(stack)
 
+	has_ns := html_ns
 	src := transmute([]u8)text
 	// Root `.Object` container.
 	append(&md.nodes, tape.Node{lo = 0, n = 1, kind = .Object, role = .Value})
@@ -175,12 +178,38 @@ mock_parse :: proc(text: string, allocator := context.allocator) -> (md: Mock_Do
 					i += 1
 				}
 				attr_hi := i
+				aname := string(src[attr_lo:attr_name_end])
+				if aname == "xmlns" || strings.has_prefix(aname, "xmlns:") {
+					has_ns = true
+				}
 				fact, _ := tape.attribute_fact(val_idx, u64(attr_lo), u32(attr_name_end - attr_lo), u64(attr_hi))
 				append(&md.facts, fact)
 			}
 
+			elem_ns := parent.ns
+			is_fo := false
+			if html_ns {
+				tname := string(src[name_lo:name_hi])
+				need_fact := len(stack) == 1
+				if strings.equal_fold(tname, "svg") {
+					elem_ns = .Svg
+					need_fact = true
+				} else if strings.equal_fold(tname, "math") {
+					elem_ns = .Mathml
+					need_fact = true
+				} else if parent.is_foreign_o {
+					elem_ns = .Html
+					need_fact = true
+				} else if elem_ns == .Svg && tname == "foreignObject" {
+					is_fo = true
+				}
+				if need_fact {
+					append(&md.facts, tape.Fact{node = val_idx, lo = u64(tag_start), n = 0, kind = .Namespace, spelling = u16(elem_ns)})
+				}
+			}
+
 			if !self_close {
-				append(&stack, Open_Elem{val_idx = val_idx, first_text = -1})
+				append(&stack, Open_Elem{val_idx = val_idx, first_text = -1, ns = elem_ns, is_foreign_o = is_fo})
 			}
 			continue
 		}
@@ -207,12 +236,19 @@ mock_parse :: proc(text: string, allocator := context.allocator) -> (md: Mock_Do
 		append(&md.counts, tape.Child_Count{node = 0, count = u32(root.child_count)})
 	}
 
+	present: tape.Facts
+	if len(md.facts) > 0 {
+		present += {.Attribute}
+	}
+	if has_ns {
+		present += {.Namespace}
+	}
 	md.doc = tape.Document {
 		src        = src,
 		nodes      = md.nodes[:],
 		facts      = md.facts[:],
 		counts     = md.counts[:],
-		present    = {.Attribute} if len(md.facts) > 0 else {},
+		present    = present,
 		format     = &MOCK_MARKUP_FMT,
 		root_close = u64(len(src)),
 	}

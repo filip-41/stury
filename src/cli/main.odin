@@ -161,13 +161,22 @@ run_with_options :: proc(
 ) -> int {
 	wrote_ptr := rctx_wrote_ptr(rctx)
 	if opts.show_help {
+		topic := opts.help_topic
+		if opts.command == .Run && topic == .None {
+			switch {
+			case opts.sql:      topic = .Sql
+			case opts.jsonpath: topic = .Jsonpath
+			case opts.xpath:    topic = .Xpath
+			case opts.css:      topic = .Css
+			}
+		}
 		if opts.command == .Run && len(opts.files) == 0 && opts.filter == nil && stdout_w.data == rawptr(os.stdout) {
-			if write_help(stdout_w, opts.command, false, opts.schema_verb, use_tty = stdout_is_tty) && wrote_ptr != nil {
+			if write_help(stdout_w, opts.command, false, opts.schema_verb, use_tty = stdout_is_tty, topic = topic) && wrote_ptr != nil {
 				wrote_ptr^ = true
 			}
 			return EXIT_OK
 		}
-		return check_stdout_write(write_help(stdout_w, opts.command, false, opts.schema_verb, use_tty = stdout_is_tty), stdout_w, stderr_w, wrote_ptr)
+		return check_stdout_write(write_help(stdout_w, opts.command, false, opts.schema_verb, use_tty = stdout_is_tty, topic = topic), stdout_w, stderr_w, wrote_ptr)
 	}
 	if opts.show_version {
 		return check_stdout_write(write_version(stdout_w), stdout_w, stderr_w, wrote_ptr)

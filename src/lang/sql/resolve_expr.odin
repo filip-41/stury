@@ -120,20 +120,31 @@ match_table_qualifier :: proc "contextless" (stmt: ^Select_Stmt, qual: string, m
 // Matches a bare column name against explicit `AS t(col1, col2)` column aliases
 // or default `UNNEST ... WITH ORDINALITY` columns (`unnest`, `ordinality`), returning the canonical key spelling.
 @(private = "file")
-match_table_col_alias :: proc "contextless" (stmt: ^Select_Stmt, col: string, max_table: int) -> (ti: int, canonical: string, found: bool) {
+match_table_col_alias :: proc "contextless" (stmt: ^Select_Stmt, col: string, max_table: int) -> (ti: int, canonical: string, found: bool, ambiguous: bool) {
 	limit := min(max_table, stmt.table_count)
 	matched := -1
 	matched_name := ""
+	any_using := false
 	for i in 0 ..< limit {
+		coalesced := i > 0 && i - 1 < len(stmt.joins) && in_name_list_fold(stmt.joins[i - 1].using_cols, col)
+		if coalesced {
+			any_using = true
+		}
 		if ca, ok := canonical_table_col(stmt_table_at(stmt, i), col); ok {
+			if coalesced {
+				continue
+			}
 			if matched >= 0 {
-				return -1, "", false
+				return -1, "", false, true
 			}
 			matched = i
 			matched_name = ca
 		}
 	}
-	return matched, matched_name, matched >= 0
+	if any_using {
+		return -1, "", false, false
+	}
+	return matched, matched_name, matched >= 0, false
 }
 
 // True when `tbl` is an unnested table yielding raw element values directly (`UNNEST(tags) AS tag` or unaliased `UNNEST(tags)` -> `unnest`).
@@ -428,7 +439,10 @@ resolve_expr :: proc(
 					return
 				}
 			}
-			if uti, ucanon, uok := match_table_col_alias(stmt, nm, max_table); uok {
+			if uti, ucanon, uok, uamb := match_table_col_alias(stmt, nm, max_table); uamb {
+				a_fail(a, .Semantic, e.offset, "ambiguous column reference")
+				return
+			} else if uok {
 				steps, ci, serr := parts_to_steps_ci(e.parts, a.prog.allocator)
 				if serr != nil {
 					a_fail(a, .Memory, e.offset, "out of memory")
@@ -523,8 +537,20 @@ resolve_expr :: proc(
 				}
 			}
 		}
+		using_mask := u64(0)
+		if ti < 0 && !is_outer && stmt.table_count > 1 && len(steps) > 0 {
+			if nm0, is_nm := steps[0].(tape.Name); is_nm {
+				jlimit := min(len(stmt.joins), max_table - 1) if max_table > 0 else len(stmt.joins)
+				for ji in 0 ..< jlimit {
+					if ji + 1 < 64 && in_name_list_fold(stmt.joins[ji].using_cols, string(nm0)) {
+						using_mask |= u64(1) << uint(ji + 1)
+					}
+				}
+			}
+		}
 		e.table_idx = ti
 		e.is_outer = is_outer
+		e.using_mask = using_mask
 		e.steps = steps
 		e.step_ci = ci
 	case .Unary, .Is_Null, .Is_Bool, .Cast:
@@ -563,7 +589,8 @@ resolve_expr :: proc(
 				return
 			}
 		}
-		prec, perr := build_outer_tables(a.outer_tables, stmt, max_table, a.prog.allocator)
+		prec_n := max_table if stmt.has_from else 0
+		prec, perr := build_outer_tables(a.outer_tables, stmt, prec_n, a.prog.allocator)
 		if perr != nil {
 			a_fail(a, .Memory, e.offset, "out of memory")
 			return

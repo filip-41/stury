@@ -1072,3 +1072,192 @@ parquet_nested_depth_and_row_group_stat_filters :: proc(t: ^testing.T) {
 		testing.expect(t, !sinfo.row_groups[0].columns[1].has_min && !sinfo.row_groups[0].columns[1].has_max)
 	}
 }
+
+@(test)
+parquet_logical_types_and_extract_schema_roundtrip :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Comprehensive schema covering Int8/16/32, Float32, Date, Time, Timestamp (UTC & local),
+	// Uuid, Decimal128(17,4), Decimal(Int32), Decimal(Byte_Array), Binary, and Map<String, Int64>.
+	full_schema := []parquet.Schema_Element{
+		{name = "schema", repetition = .None, converted = .None, num_children = 14, has_children = true},
+		{name = "i8", has_type = true, phys_type = .Int32, repetition = .Required, converted = .Int_8, logical = {kind = .Integer, bit_width = 8, is_signed = true}},
+		{name = "i16", has_type = true, phys_type = .Int32, repetition = .Required, converted = .Int_16, logical = {kind = .Integer, bit_width = 16, is_signed = true}},
+		{name = "i32", has_type = true, phys_type = .Int32, repetition = .Required, converted = .Int_32, logical = {kind = .Integer, bit_width = 32, is_signed = true}},
+		{name = "f32", has_type = true, phys_type = .Float, repetition = .Required, converted = .None},
+		{name = "dt", has_type = true, phys_type = .Int32, repetition = .Optional, converted = .Date, logical = {kind = .Date}},
+		{name = "tm", has_type = true, phys_type = .Int64, repetition = .Optional, converted = .None, logical = {kind = .Time, is_utc = false, time_unit = .Micros}},
+		{name = "ts_utc", has_type = true, phys_type = .Int64, repetition = .Optional, converted = .Timestamp_Micros, logical = {kind = .Timestamp, is_utc = true, time_unit = .Micros}},
+		{name = "ts_loc", has_type = true, phys_type = .Int64, repetition = .Optional, converted = .None, logical = {kind = .Timestamp, is_utc = false, time_unit = .Millis}},
+		{name = "uid", has_type = true, phys_type = .Fixed_Len_Byte_Array, type_length = 16, repetition = .Optional, converted = .None, logical = {kind = .Uuid}},
+		{name = "dec128", has_type = true, phys_type = .Fixed_Len_Byte_Array, type_length = 16, repetition = .Optional, converted = .Decimal, precision = 17, scale = 4, logical = {kind = .Decimal, precision = 17, scale = 4}},
+		{name = "dec32", has_type = true, phys_type = .Int32, repetition = .Required, converted = .Decimal, precision = 7, scale = 2, logical = {kind = .Decimal, precision = 7, scale = 2}},
+		{name = "dec_ba", has_type = true, phys_type = .Byte_Array, repetition = .Required, converted = .Decimal, precision = 20, scale = 4, logical = {kind = .Decimal, precision = 20, scale = 4}},
+		{name = "bin", has_type = true, phys_type = .Byte_Array, repetition = .Optional, converted = .None},
+		{name = "mp", repetition = .Optional, converted = .Map, logical = {kind = .Map}, num_children = 1, has_children = true},
+		{name = "key_value", repetition = .Repeated, converted = .Map_Key_Value, num_children = 2, has_children = true},
+		{name = "key", has_type = true, phys_type = .Byte_Array, repetition = .Required, converted = .Utf8, logical = {kind = .String}},
+		{name = "value", has_type = true, phys_type = .Int64, repetition = .Optional, converted = .None},
+	}
+
+	// Build initial document from JSON (with Binary via string bytes for initial seed; second pass has real `.Bytes`!).
+	seed_json := `[` +
+		`{"i8":-12,"i16":3200,"i32":-99999,"f32":1.5,"dt":"2026-12-09","tm":"09:30:15.125","ts_utc":"2026-12-09T22:55:07.123456Z","ts_loc":"2026-12-09T08:15:30.5","uid":"550e8400-e29b-41d4-a716-446655440000","dec128":1234567890123.4567,"dec32":-42.75,"dec_ba":9999999999999999.1234,"bin":"raw1","mp":{"a":1,"b":null}},` +
+		`{"i8":127,"i16":-32000,"i32":42,"f32":-2.25,"dt":"1969-12-31","tm":"00:00:00","ts_utc":"1969-12-31T23:59:59.5Z","ts_loc":"2000-01-01T00:00:00","uid":"01234567-89ab-cdef-0123-456789abcdef","dec128":-0.0001,"dec32":0.00,"dec_ba":-1234567890123456.0005,"bin":"raw2","mp":{}},` +
+		`{"i8":-12,"i16":3200,"i32":-99999,"f32":1.5,"dt":null,"tm":null,"ts_utc":null,"ts_loc":null,"uid":null,"dec128":null,"dec32":123.45,"dec_ba":0.0000,"bin":null,"mp":null}` +
+		`]`
+	jdoc, jerr := json.build(transmute([]u8)seed_json)
+	testing.expect_value(t, jerr, nil)
+	defer tape.destroy(&jdoc)
+
+	pq0, _, werr0 := parquet.write(&jdoc, .Parquet, {}, {schema = full_schema})
+	testing.expectf(t, werr0 == nil, "initial write failed: %v", werr0)
+	defer delete(pq0)
+
+	// Extract schema directly from the Parquet footer and verify Parquet -> Parquet rewrite
+	// across all combinations of dictionary & delta encoding.
+	src_schema, serr := parquet.extract_schema(pq0)
+	testing.expectf(t, serr == nil, "extract_schema failed: %v", serr)
+	defer parquet.destroy_schema_elements(src_schema)
+	testing.expect_value(t, len(src_schema), len(full_schema))
+
+	pdoc0, berr0 := parquet.build(pq0)
+	testing.expectf(t, berr0 == nil, "build pq0 failed: %v", berr0)
+	defer tape.destroy(&pdoc0)
+
+	// Verify temporal `tape.date_kind` facts on Parquet read.
+	testing.expect(t, .Dates in pdoc0.flags)
+	testing.expect(t, .Tag in pdoc0.present)
+	r0 := tape.Reader{doc = &pdoc0}
+	row0, _ := tape.element(r0, tape.ROOT, 0)
+	dt_n, _ := tape.member(r0, row0, "dt")
+	tm_n, _ := tape.member(r0, row0, "tm")
+	tsu_n, _ := tape.member(r0, row0, "ts_utc")
+	tsl_n, _ := tape.member(r0, row0, "ts_loc")
+	uid_n, _ := tape.member(r0, row0, "uid")
+	bin_n, _ := tape.member(r0, row0, "bin")
+	testing.expect_value(t, tape.date_kind(&pdoc0, dt_n), tape.Date_Kind.Local_Date)
+	testing.expect_value(t, tape.date_kind(&pdoc0, tm_n), tape.Date_Kind.Local_Time)
+	testing.expect_value(t, tape.date_kind(&pdoc0, tsu_n), tape.Date_Kind.Datetime)
+	testing.expect_value(t, tape.date_kind(&pdoc0, tsl_n), tape.Date_Kind.Local_Datetime)
+	testing.expect_value(t, tape.date_kind(&pdoc0, uid_n), tape.Date_Kind.None)
+	testing.expect_value(t, pdoc0.nodes[bin_n].kind, tape.Kind.Bytes)
+
+	for use_dict in ([?]bool{false, true}) {
+		for use_delta in ([?]bool{false, true}) {
+			pq1, _, werr1 := parquet.write(&pdoc0, .Parquet, {}, {
+				schema         = src_schema,
+				use_dictionary = use_dict,
+				use_delta      = use_delta,
+				codec          = .Zstd,
+			})
+			testing.expectf(t, werr1 == nil, "rewrite dict=%v delta=%v failed: %v", use_dict, use_delta, werr1)
+			defer delete(pq1)
+
+			testing.expect_value(t, parquet.validate(pq1), nil)
+
+			info, ierr := parquet.inspect(pq1)
+			testing.expect_value(t, ierr, nil)
+			defer parquet.inspect_destroy(&info)
+			testing.expect_value(t, len(info.columns), 15)
+			testing.expect_value(t, info.columns[0].logical_type, "INT(8)")
+			testing.expect_value(t, info.columns[1].logical_type, "INT(16)")
+			testing.expect_value(t, info.columns[2].logical_type, "INT(32)")
+			testing.expect_value(t, info.columns[3].phys_type, parquet.Physical_Type.Float)
+			testing.expect_value(t, info.columns[4].logical_type, "DATE")
+			testing.expect_value(t, info.columns[5].logical_type, "TIME(MICROS, LOCAL)")
+			testing.expect_value(t, info.columns[6].logical_type, "TIMESTAMP(MICROS, UTC)")
+			testing.expect_value(t, info.columns[7].logical_type, "TIMESTAMP(MILLIS, LOCAL)")
+			testing.expect_value(t, info.columns[8].logical_type, "UUID")
+			testing.expect_value(t, info.columns[9].logical_type, "DECIMAL(17, 4)")
+			testing.expect_value(t, info.columns[10].logical_type, "DECIMAL(7, 2)")
+			testing.expect_value(t, info.columns[11].logical_type, "DECIMAL(20, 4)")
+			testing.expect_value(t, info.columns[12].phys_type, parquet.Physical_Type.Byte_Array)
+			testing.expect_value(t, info.columns[12].logical_type, "")
+			testing.expect_value(t, info.columns[13].path, "mp.key_value.key")
+			testing.expect_value(t, info.columns[14].path, "mp.key_value.value")
+
+			pdoc1, berr1 := parquet.build(pq1)
+			testing.expect_value(t, berr1, nil)
+			defer tape.destroy(&pdoc1)
+
+			j0, _, je0 := json.write(&pdoc0)
+			j1, _, je1 := json.write(&pdoc1)
+			testing.expect(t, je0 == nil && je1 == nil)
+			defer delete(j0)
+			defer delete(j1)
+			testing.expect_value(t, string(j1), string(j0))
+		}
+	}
+
+	// Verify inferred Parquet writing (NO explicit schema) preserves Date, Time, Timestamp (UTC & local)
+	// from `tape.date_kind` facts in both flat and nested documents!
+	flat_temp_schema := []parquet.Schema_Element{
+		{name = "schema", repetition = .None, converted = .None, num_children = 5, has_children = true},
+		{name = "dt", has_type = true, phys_type = .Int32, repetition = .Optional, converted = .Date, logical = {kind = .Date}},
+		{name = "tm", has_type = true, phys_type = .Int64, repetition = .Optional, converted = .None, logical = {kind = .Time, is_utc = false, time_unit = .Micros}},
+		{name = "tsu", has_type = true, phys_type = .Int64, repetition = .Optional, converted = .Timestamp_Micros, logical = {kind = .Timestamp, is_utc = true, time_unit = .Micros}},
+		{name = "tsl", has_type = true, phys_type = .Int64, repetition = .Optional, converted = .None, logical = {kind = .Timestamp, is_utc = false, time_unit = .Micros}},
+		{name = "txt", has_type = true, phys_type = .Byte_Array, repetition = .Required, converted = .Utf8, logical = {kind = .String}},
+	}
+	flat_json := `[{"dt":"2026-01-15","tm":"12:34:56.789","tsu":"2026-01-15T12:34:56.5Z","tsl":"2026-01-15T12:34:56","txt":"plain"},{"dt":null,"tm":null,"tsu":null,"tsl":null,"txt":"2026-01-15"}]`
+	fjdoc, fjerr := json.build(transmute([]u8)flat_json)
+	testing.expect_value(t, fjerr, nil)
+	defer tape.destroy(&fjdoc)
+
+	fpq0, _, fwerr0 := parquet.write(&fjdoc, .Parquet, {}, {schema = flat_temp_schema})
+	testing.expect_value(t, fwerr0, nil)
+	defer delete(fpq0)
+	fpdoc0, fberr0 := parquet.build(fpq0)
+	testing.expect_value(t, fberr0, nil)
+	defer tape.destroy(&fpdoc0)
+
+	// Write WITHOUT explicit schema: must infer Date, Time, Timestamp(UTC), Timestamp(local), and plain STRING!
+	fpq_inf, _, fierr := parquet.write(&fpdoc0)
+	testing.expectf(t, fierr == nil, "inferred temporal write failed: %v", fierr)
+	defer delete(fpq_inf)
+
+	finfo, finfo_err := parquet.inspect(fpq_inf)
+	testing.expect_value(t, finfo_err, nil)
+	defer parquet.inspect_destroy(&finfo)
+	testing.expect_value(t, finfo.columns[0].logical_type, "DATE")
+	testing.expect_value(t, finfo.columns[1].logical_type, "TIME(MICROS, LOCAL)")
+	testing.expect_value(t, finfo.columns[2].logical_type, "TIMESTAMP(MICROS, UTC)")
+	testing.expect_value(t, finfo.columns[3].logical_type, "TIMESTAMP(MICROS, LOCAL)")
+	testing.expect_value(t, finfo.columns[4].logical_type, "STRING")
+
+	fpdoc1, fberr1 := parquet.build(fpq_inf)
+	testing.expect_value(t, fberr1, nil)
+	defer tape.destroy(&fpdoc1)
+	fjson1, _, fjwe1 := json.write(&fpdoc1)
+	testing.expect_value(t, fjwe1, nil)
+	defer delete(fjson1)
+	testing.expect_value(t, string(fjson1), flat_json)
+
+	// Also verify nested-schema inference (struct containing temporal fields) preserves Date/Time/Timestamp!
+	nested_temp_schema := []parquet.Schema_Element{
+		{name = "schema", repetition = .None, converted = .None, num_children = 2, has_children = true},
+		{name = "id", has_type = true, phys_type = .Int64, repetition = .Required, converted = .None},
+		{name = "meta", repetition = .Optional, converted = .None, num_children = 2, has_children = true},
+		{name = "created", has_type = true, phys_type = .Int64, repetition = .Optional, converted = .Timestamp_Micros, logical = {kind = .Timestamp, is_utc = true, time_unit = .Micros}},
+		{name = "day", has_type = true, phys_type = .Int32, repetition = .Optional, converted = .Date, logical = {kind = .Date}},
+	}
+	nested_json := `[{"id":1,"meta":{"created":"2026-12-09T10:20:30.25Z","day":"2026-12-09"}},{"id":2,"meta":null}]`
+	njdoc, njerr := json.build(transmute([]u8)nested_json)
+	testing.expect_value(t, njerr, nil)
+	defer tape.destroy(&njdoc)
+	npq0, _, nwerr0 := parquet.write(&njdoc, .Parquet, {}, {schema = nested_temp_schema})
+	testing.expect_value(t, nwerr0, nil)
+	defer delete(npq0)
+	npdoc0, nberr0 := parquet.build(npq0)
+	testing.expect_value(t, nberr0, nil)
+	defer tape.destroy(&npdoc0)
+	npq_inf, _, nierr := parquet.write(&npdoc0)
+	testing.expectf(t, nierr == nil, "inferred nested temporal write failed: %v", nierr)
+	defer delete(npq_inf)
+	ninfo, ninfo_err := parquet.inspect(npq_inf)
+	testing.expect_value(t, ninfo_err, nil)
+	defer parquet.inspect_destroy(&ninfo)
+	testing.expect_value(t, ninfo.columns[1].logical_type, "TIMESTAMP(MICROS, UTC)")
+	testing.expect_value(t, ninfo.columns[2].logical_type, "DATE")
+}

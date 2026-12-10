@@ -193,10 +193,33 @@ check_delta_edits :: proc(doc: ^tape.Document, container: tape.Node_Index, d: ^e
 			if tape.is_text_key(doc.nodes[ch.k]) { return edit.refuse(.Layout_Reflow_Needed, "cannot reorder container holding #text", container) }
 		}
 	}
+	has_ins_text := false
 	for ins in d.inserted_members {
-		if ins.key != tape.TEXT_KEY && !is_html_name(ins.key) { return edit.refuse(.Bad_Name, "invalid HTML element name", container) }
+		if ins.key == tape.TEXT_KEY {
+			has_ins_text = true
+		} else if !is_html_name(ins.key) {
+			return edit.refuse(.Bad_Name, "invalid HTML element name", container)
+		}
 		target := container if len(children) == 0 else children[ins.at if ins.at >= 0 && ins.at < len(children) else len(children) - 1].v
 		if is_constructed_node(doc, target) { return edit.refuse(.Invalid_Result, "cannot insert beside constructed element", container) }
+	}
+	has_del_text := false
+	for dk in d.deleted_keys {
+		if dk == tape.TEXT_KEY {
+			has_del_text = true
+			break
+		}
+	}
+	if has_del_text && has_ins_text {
+		text_runs := 0
+		for ch in children {
+			if tape.is_text_key(doc.nodes[ch.k]) {
+				text_runs += 1
+				if text_runs > 1 {
+					return edit.refuse(.Text_Markup, "cannot replace multiple #text runs with a single #text member", container)
+				}
+			}
+		}
 	}
 	buf: [256]u8 = ---
 	check_match :: proc(doc: ^tape.Document, children: []Child_Pair, want: string, buf: []u8, msg: string, allocator: runtime.Allocator) -> Edit_Error {

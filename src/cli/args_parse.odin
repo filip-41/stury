@@ -225,6 +225,9 @@ suggest_format :: proc "contextless" (val: string, include_renderers: bool) -> s
 SUBCMD_NAMES := [?]string{"check", "validate", "fmt", "edit", "diff", "inspect", "schema", "config", "serve", "completions", "help"}
 
 @(private = "file", rodata)
+HELP_TOPIC_NAMES := [?]string{"check", "validate", "fmt", "edit", "diff", "inspect", "schema", "config", "serve", "completions", "help", "sql", "jsonpath", "xpath", "css"}
+
+@(private = "file", rodata)
 SCHEMA_VERB_NAMES := [?]string{"infer", "sample", "odin", "check", "diff"}
 
 @(private = "file")
@@ -261,8 +264,12 @@ parse_help_args :: proc(o: ^Options, args: []string, help_idx: int) -> string {
 	case "serve":             o.command = .Serve
 	case "completions":       o.command = .Completions
 	case "help":              o.command = .Run
+	case "sql":               o.command = .Run; o.help_topic = .Sql
+	case "jsonpath":          o.command = .Run; o.help_topic = .Jsonpath
+	case "xpath":             o.command = .Run; o.help_topic = .Xpath
+	case "css":               o.command = .Run; o.help_topic = .Css
 	case:
-		if cand := engine.did_you_mean(topics[0], SUBCMD_NAMES[:]); cand != "" {
+		if cand := engine.did_you_mean(topics[0], HELP_TOPIC_NAMES[:]); cand != "" {
 			return fmt.aprintf("unknown help topic %q; did you mean %q?", topics[0], cand, allocator = a)
 		}
 		return fmt.aprintf("unknown help topic %q", topics[0], allocator = a)
@@ -569,8 +576,16 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "library-path":
 		if val == "" { return strings.clone("--library-path takes a non-empty directory", a) }
 		append(&o.lib_dirs, val)
-	case "args":                rest_mode^ = .Args
-	case "jsonargs":            rest_mode^ = .Json_Args
+	case "args":
+		if rest_mode^ == .Json_Args {
+			return strings.clone("--args and --jsonargs are mutually exclusive", a)
+		}
+		rest_mode^ = .Args
+	case "jsonargs":
+		if rest_mode^ == .Args {
+			return strings.clone("--args and --jsonargs are mutually exclusive", a)
+		}
+		rest_mode^ = .Json_Args
 	case "no-header":           o.dsv_in.no_header, o.dsv_in_set = true, true; o.cli_set += {.No_Header}
 	case "sheet":
 		if val == "" { return strings.clone("--sheet takes a sheet name or 0-based index", a) }

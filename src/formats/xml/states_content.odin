@@ -29,7 +29,10 @@ st_content :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, w: ^
 		return #must_tail st_halt(q, end, d, w, s0, s1, s2, on)
 	}
 	if q[0] != '<' {
-		tq, ok := text_short(q, end)
+		tq, ok := q, false
+		if intrinsics.expect(!w.xml_11, true) {
+			tq, ok = text_short(q, end)
+		}
 		if ok {
 			when H != hook.No_Hooks {
 				if !passing(w) {

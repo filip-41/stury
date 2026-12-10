@@ -68,7 +68,7 @@ decompress_page :: proc(
 	case .Lz4_Raw:
 		clear(out)
 		if uncomp_size == 0 {
-			if len(src) != 0 {
+			if len(src) != 0 && !(len(src) == 1 && src[0] == 0) {
 				return nil, fault_at(at, .Bad_Compression)
 			}
 			return nil, nil

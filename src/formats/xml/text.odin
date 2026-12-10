@@ -42,7 +42,7 @@ Run :: struct {
 // Returns the length of the reference at `p`, where `p[0]` is `&`, or 0 with the fault. Only the five predefined entities
 // and character references naming a `Char` are legal without a DTD.
 @(private)
-reference :: #force_inline proc "contextless" (p, end: [^]u8) -> (n: int, kind: tape.Fault_Kind, detail: Detail) #no_bounds_check {
+reference :: #force_inline proc "contextless" (p, end: [^]u8, xml_11 := false) -> (n: int, kind: tape.Fault_Kind, detail: Detail) #no_bounds_check {
 	room := intrinsics.ptr_sub(end, p)
 	if room >= 6 {
 		switch p[1] {
@@ -67,11 +67,11 @@ reference :: #force_inline proc "contextless" (p, end: [^]u8) -> (n: int, kind: 
 			}
 		}
 	}
-	return reference_slow(p, end)
+	return reference_slow(p, end, xml_11)
 }
 
 @(private, cold)
-reference_slow :: #force_no_inline proc "contextless" (p, end: [^]u8) -> (n: int, kind: tape.Fault_Kind, detail: Detail) #no_bounds_check {
+reference_slow :: #force_no_inline proc "contextless" (p, end: [^]u8, xml_11 := false) -> (n: int, kind: tape.Fault_Kind, detail: Detail) #no_bounds_check {
 	room := intrinsics.ptr_sub(end, p)
 	if room < 2 {
 		return 0, .Truncated, .None
@@ -99,7 +99,7 @@ reference_slow :: #force_no_inline proc "contextless" (p, end: [^]u8) -> (n: int
 		if q == digits || q[0] != ';' {
 			return 0, .Bad_Char, .Reference
 		}
-		if !char_legal(cp) {
+		if !char_legal(cp, xml_11) {
 			return 0, .Bad_Char, .Char_Reference
 		}
 		return intrinsics.ptr_sub(q, p) + 1, .None, .None
@@ -121,9 +121,13 @@ reference_slow :: #force_no_inline proc "contextless" (p, end: [^]u8) -> (n: int
 	return intrinsics.ptr_sub(q, p) + 1, .Bad_Char, .Undeclared_Entity
 }
 
-// Whether `cp` is a `Char`: tab, LF, CR, U+0020 to U+D7FF, U+E000 to U+FFFD, and U+10000 to U+10FFFF.
+// Whether `cp` is a `Char`: under XML 1.0 tab, LF, CR, U+0020..=U+D7FF, U+E000..=U+FFFD, U+10000..=U+10FFFF;
+// under XML 1.1 any U+0001..=U+D7FF, U+E000..=U+FFFD, U+10000..=U+10FFFF (excluding U+0000 and noncharacters).
 @(private)
-char_legal :: #force_inline proc "contextless" (cp: u32) -> bool {
+char_legal :: #force_inline proc "contextless" (cp: u32, xml_11 := false) -> bool {
+	if xml_11 {
+		return 0x1 <= cp && cp <= 0xd7ff || 0xe000 <= cp && cp <= 0xfffd || 0x1_0000 <= cp && cp <= 0x10_ffff
+	}
 	return cp == 0x9 || cp == 0xa || cp == 0xd || 0x20 <= cp && cp <= 0xd7ff || 0xe000 <= cp && cp <= 0xfffd || 0x1_0000 <= cp && cp <= 0x10_ffff
 }
 
@@ -262,23 +266,25 @@ attr_short :: #force_inline proc "contextless" (p, end: [^]u8, $quote: u8) -> (q
 @(private)
 run :: #force_inline proc "contextless" (w: ^Walk($H, $LAX), p, end: [^]u8, $M: Mode, $quote: u8) -> Run {
 	when !kernel.NO_SIMD {
-		q: [^]u8
-		decode: bool
-		when ODIN_ARCH == .amd64 {
-			switch w.tier {
-			case .V3:
-				q, decode = span_v3(p, end, M, quote)
-			case .V2:
-				q, decode = span_v2(p, end, M, quote)
+		if intrinsics.expect(!w.xml_11, true) {
+			q: [^]u8
+			decode: bool
+			when ODIN_ARCH == .amd64 {
+				switch w.tier {
+				case .V3:
+					q, decode = span_v3(p, end, M, quote)
+				case .V2:
+					q, decode = span_v2(p, end, M, quote)
+				}
+			} else {
+				q, decode = span_base(p, end, M, quote)
 			}
-		} else {
-			q, decode = span_base(p, end, M, quote)
-		}
-		if q != nil {
-			return {q = q, decode = decode}
+			if q != nil {
+				return {q = q, decode = decode}
+			}
 		}
 	}
-	return exact(p, end, M, quote, w.dtd, w.unread && !w.standalone, &w.tolerated)
+	return exact(p, end, M, quote, w.dtd, w.unread && !w.standalone, &w.tolerated, w.xml_11)
 }
 
 when !kernel.NO_SIMD {
@@ -440,15 +446,16 @@ when !kernel.NO_SIMD {
 // byte that breaks it. A reference to an entity is judged by `dtd`, and one whose replacement holds markup ends a
 // text run with the entity to descend into.
 @(private, cold)
-exact :: #force_no_inline proc "contextless" (p, end: [^]u8, $M: Mode, $quote: u8, dtd: ^Dtd, unread: bool, tolerated: ^bool) -> Run #no_bounds_check {
-	r := exact_run(p, end, M, quote, dtd, unread, tolerated)
+exact :: #force_no_inline proc "contextless" (p, end: [^]u8, $M: Mode, $quote: u8, dtd: ^Dtd, unread: bool, tolerated: ^bool, xml_11 := false) -> Run #no_bounds_check {
+	r := exact_run(p, end, M, quote, dtd, unread, tolerated, xml_11)
 	r.dtd = r.dtd && (r.kind == .None || r.entity != 0)
 	return r
 }
 
-// Validates one non-ASCII UTF-8 character at `q`, rejecting XML noncharacters U+FFFE/U+FFFF.
+// Validates one non-ASCII UTF-8 character at `q`, rejecting XML noncharacters U+FFFE/U+FFFF and, under XML 1.1,
+// literal `RestrictedChar` code points U+0080..=U+0084 and U+0086..=U+009F.
 @(private)
-xml_utf8_step :: #force_inline proc "contextless" (q, end: [^]u8) -> (next: [^]u8, kind: tape.Fault_Kind, detail: Detail) #no_bounds_check {
+xml_utf8_step :: #force_inline proc "contextless" (q, end: [^]u8, xml_11 := false) -> (next: [^]u8, kind: tape.Fault_Kind, detail: Detail) #no_bounds_check {
 	r, step := kernel.utf8_step(q, end)
 	if step == .Truncated {
 		return end, .Truncated, .None
@@ -459,11 +466,14 @@ xml_utf8_step :: #force_inline proc "contextless" (q, end: [^]u8) -> (next: [^]u
 	if q[0] == 0xef && non_char(q, end) {
 		return q, .Bad_Char, .Non_Char
 	}
+	if xml_11 && q[0] == 0xc2 && q[1] <= 0x9f && q[1] != 0x85 {
+		return q, .Bad_Char, .Control_Char
+	}
 	return r, .None, .None
 }
 
 @(private)
-exact_run :: #force_inline proc "contextless" (p, end: [^]u8, $M: Mode, $quote: u8, dtd: ^Dtd, unread: bool, tolerated: ^bool) -> Run #no_bounds_check {
+exact_run :: #force_inline proc "contextless" (p, end: [^]u8, $M: Mode, $quote: u8, dtd: ^Dtd, unread: bool, tolerated: ^bool, xml_11 := false) -> Run #no_bounds_check {
 	q := p
 	decode, declared: bool
 	for {
@@ -472,7 +482,7 @@ exact_run :: #force_inline proc "contextless" (p, end: [^]u8, $M: Mode, $quote: 
 		}
 		c := q[0]
 		if c >= 0x80 {
-			r, kind, detail := xml_utf8_step(q, end)
+			r, kind, detail := xml_utf8_step(q, end, xml_11)
 			if kind != .None {
 				return {r, decode, kind, detail, declared, 0}
 			}
@@ -484,7 +494,7 @@ exact_run :: #force_inline proc "contextless" (p, end: [^]u8, $M: Mode, $quote: 
 				return {q, decode, .None, .None, declared, 0}
 			}
 			if c == '&' {
-				n, kind, detail := reference(q, end)
+				n, kind, detail := reference(q, end, xml_11)
 				if kind == .Bad_Char && detail == .Undeclared_Entity {
 					if dtd != nil {
 						entity: u32
@@ -543,7 +553,7 @@ exact_run :: #force_inline proc "contextless" (p, end: [^]u8, $M: Mode, $quote: 
 				return {q, decode, .None, .None, declared, 0}
 			}
 		}
-		if c < 0x20 && c != '\t' && c != '\n' && c != '\r' {
+		if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') || (xml_11 && c == 0x7f) {
 			return {q, decode, .Bad_Char, .Control_Char, declared, 0}
 		}
 		q = q[1:]

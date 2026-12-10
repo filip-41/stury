@@ -263,7 +263,7 @@ parts_reject_non_ascii_under_iso8859_1 :: proc(t: ^testing.T) {
 		testing.expect_value(t, testkit.code_of(perr), "encoding")
 	}
 
-	// Valid transcoded UTF-8 under `ISO-8859-1` succeeds in parallel and matches serial.
+	// Valid transcoded UTF-8 under `ISO-8859-1` succeeds in parallel and matches serial when `transcoded = true`.
 	{
 		b := strings.builder_make(context.temp_allocator)
 		strings.write_string(&b, `<?xml version="1.0" encoding="ISO-8859-1"?><root>`)
@@ -271,9 +271,10 @@ parts_reject_non_ascii_under_iso8859_1 :: proc(t: ^testing.T) {
 			fmt.sbprintf(&b, `<item id="%d">ascii-payload-padding-%04d</item>`, i, i)
 		}
 		strings.write_string(&b, `<tail>café</tail></root>`)
-		ok, _ := testkit.threads_agree(t, xml.reads(.Xml), xml.as(.Xml), b.buf[:], {}, &r, "iso8859-1-utf8")
+		topts := xml.Options{format = xml.Xml_Options{transcoded = true}}
+		ok, _ := testkit.threads_agree(t, xml.reads(.Xml), xml.as(.Xml), b.buf[:], topts, &r, "iso8859-1-utf8")
 		testing.expect(t, ok)
-		doc, perr := xml.build(b.buf[:], .Xml, {runner = &r})
+		doc, perr := xml.build(b.buf[:], .Xml, {runner = &r, format = xml.Xml_Options{transcoded = true}})
 		defer xml.destroy(&doc)
 		testing.expect_value(t, perr, nil)
 	}

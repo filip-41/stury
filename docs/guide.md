@@ -126,7 +126,7 @@ Each format package defines a `Spec` enum, all combined in `stury.Spec` (`engine
 | `stury:formats/parquet` | `.Parquet` |
 | `stury:formats/sheet` | `.Xlsx`, `.Ods` |
 
-Format-specific options pass through `tape.Options.format` (`tape.Dsv_Options`, `tape.Xml_Options`, `tape.Yaml_Options` with `dialect` in `.Core`, `.Json`, `.Failsafe`, or `.Yaml_1_1`, and `tape.Sheet_Options` with `sheet`, `no_header`, and `all_sheets`). Passing options belonging to another format family returns `tape.Bad_Option`.
+Format-specific options pass through `tape.Options.format` (`tape.Dsv_Options`, `tape.Xml_Options`, `tape.Yaml_Options` with `dialect` in `.Core`, `.Json`, `.Failsafe`, or `.Yaml_1_1` and optional `no_merge`, and `tape.Sheet_Options` with `sheet`, `no_header`, and `all_sheets`). Passing options belonging to another format family returns `tape.Bad_Option`. For YAML, `validate` and `walk` accept YAML 1.2 complex collection keys (`? [a, b]: c`) while `build`/`scan`/`find` require scalar keys, and recursive aliases (`&a [*a]`) are refused as `Alias_Cycle`.
 
 `stury.format_by_name(name)`, `stury.format_of_path(path)`, and `stury.detect_format(bytes)` look up or detect formats dynamically (`toml` and `.toml` map to `toml.Spec.Toml_1_1`, matching the `stury:formats/toml` package default, `stury:engine`, and the CLI).
 

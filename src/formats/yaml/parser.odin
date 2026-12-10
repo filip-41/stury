@@ -23,6 +23,7 @@ Anchor :: struct {
 	lo:        u64,
 	size:      u64,
 	base:      u64,
+	tok_base:  u64,
 	log_lo:    int,
 	log_hi:    int,
 	rel_depth: u32,
@@ -99,6 +100,7 @@ Parser_State :: struct {
 	staging:            bool,
 	pend_anch:          int,
 	expanded:           u64,
+	tok_count:          u64,
 	limit:              u64,
 	last_end:           u64,
 	root_close:         u64,
@@ -380,6 +382,8 @@ anchor_name :: #force_inline proc "contextless" (p: ^Parser, a: Anchor) -> strin
 complete_anchor :: proc "contextless" (p: ^Parser, i: int) #no_bounds_check {
 	a := &p.anchors[i]
 	a.open = false
-	a.size = max(p.pos, a.lo) - a.lo + p.expanded - a.base
 	a.log_hi = len(p.log)
+	src_bytes := max(p.pos, a.lo) - a.lo
+	tok_bytes := (u64(a.log_hi - a.log_lo) if p.needs_log else (p.tok_count - a.tok_base)) * size_of(tape.Token)
+	a.size = max(src_bytes + p.expanded - a.base, tok_bytes)
 }

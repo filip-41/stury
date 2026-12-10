@@ -124,6 +124,7 @@ checker_hook :: #force_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: 
 @(private)
 checker_step :: proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) #no_bounds_check {
 	if h.xml_active { return checker_step_xml(h, s, t) }
+	if h.sql_active { return checker_step_sql(h, s, t) }
 	return checker_step_plain(h, s, t)
 }
 
@@ -252,6 +253,9 @@ on_key_unnamed_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook
 		return maybe_group_target(h, {s.a, u64(uintptr(&h.plan.records[u.additional])), s.c}, t.lo, &h.plan.records[u.additional - 1], key_str, true)
 	}
 	nothing_b := u64(uintptr(&h.plan.records[h.plan.nothing]))
+	if .Xml_Check in f.flags && xml_has_pending_wc(h) {
+		return {s.a, nothing_b, s.c}, .Next
+	}
 	if h.dups != .Refuse {
 		if .Xml_Check in f.flags { xml_set_skip_attrs(h) }
 		return {s.a, nothing_b, s.c}, .Skip
@@ -334,6 +338,16 @@ on_value_impl :: #force_inline proc "contextless" ($XML: bool, h: ^Checker, s: h
 	orig_r := (^Record)(uintptr(s.b) - size_of(Record))
 	r := orig_r
 	if h.sp > 0 && .Is_Object not_in h.frames[h.sp - 1].flags { h.frames[h.sp - 1].count += 1 }
+	when XML {
+		if xml_has_pending_wc(h) {
+			wc_rec, wc_stop := on_value_xml_wc_resolve(h, t.lo)
+			if wc_stop { return s, .Stop }
+			if wc_rec != nil {
+				orig_r = wc_rec
+				r = wc_rec
+			}
+		}
+	}
 	if .Held in r.flags {
 		if h.sink == nil || h.quiet {
 			disjoint_miss: bool

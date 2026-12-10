@@ -172,7 +172,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	// Walking
 	{"glob",            "g", "Filter walked directory files by glob", .Any, SC_WALK, true},
 	{"files-from",      "",  "Read input file paths from file", .File, SC_WALK, false},
-	{"no-ignore",       "",  "Do not honor .gitignore when walking", .None, SC_WALK, false},
+	{"no-ignore",       "",  "Do not honor .gitignore, .ignore, or .sturyignore when walking", .None, SC_WALK, false},
 	// Format-specific options
 	{"non-finite",      "",  "Tolerate NaN and Infinity in JSON/JSONC input", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false},
 	{"xml-arrays",      "",  "XML repeated-element array policy", .Xml_Arrays, {.Root, .Check, .Fmt, .Diff}, false},
@@ -223,7 +223,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"patch",           "",  "Emit RFC 6902 JSON Patch", .None, {.Diff}, false},
 	{"merge-patch",     "",  "Emit RFC 7396 JSON Merge Patch", .None, {.Diff}, false},
 	{"json",            "",  "Emit structured JSON output", .None, {.Diff, .Schema_Diff, .Config}, false},
-	{"facts",           "",  "Include comments/tags/anchors or report dropped facts", .None, {.Fmt, .Diff}, false},
+	{"facts",           "",  "Include comments/tags/anchors or report dropped facts", .None, {.Root, .Fmt, .Diff}, false},
 	{"set",             "",  "Compare arrays as unordered sets", .None, {.Diff}, false},
 	{"position",        "",  "Compare arrays strictly by index", .None, {.Diff}, false},
 	{"key",             "",  "Match array objects by member key", .Any, {.Diff}, true},

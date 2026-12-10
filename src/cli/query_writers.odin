@@ -307,6 +307,11 @@ try_run_files_parallel :: proc(
 			}
 			seen_non_empty_json = true
 		}
+		if idx > 0 && fe_p.family == .Xml && v.transcoded != fviews[0].transcoded {
+			input_view_release(&v)
+			open_failed = true
+			break
+		}
 		fr = promote_single_framing(fe_p, fr)
 		fviews[idx] = v
 		finputs[idx] = {path = p, src = v.data, spec = sp, framing = fr}
@@ -330,7 +335,7 @@ try_run_files_parallel :: proc(
 		fdec, _ := decide_file_route(o, cfg, plan_ptr, finputs[0].spec, finputs[0].framing, len(finputs[0].src), runner, len(finputs), has_each_cb, has_pred_cb, stderr_w, alloc)
 		if pcode := plan_pin_apply(pin, &fdec, stderr_w, alloc); pcode != EXIT_OK { return pcode, true }
 	}
-	ro := read_opts_of(o, finputs[0].spec, runner)
+	ro := read_opts_of(o, finputs[0].spec, runner, xml_transcoded = fviews[0].transcoded)
 	if o.budget.memory > 0 { ro.scratch = sh.budget_alloc }
 	f_sopts := make_session_exec_opts(o, cfg, plan_ptr, sh, emit, ro, runner, nil, nil, false, 0, "")
 	res := stury.session_execute_files(&sh.session, worker, plan_ptr, finputs, {runner = runner, where_mode = o.where_mode, dups = o.dups, allow_rerun_whole = true, serial_eval_ctx = cfg.one_doc || (o.sql && (o.budget.steps > 0 || o.budget.memory > 0))}, f_sopts)

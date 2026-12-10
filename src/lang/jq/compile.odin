@@ -84,15 +84,8 @@ compile :: proc(src: string, opts: Compile_Options = {}, allocator := context.al
 	r := Resolver{prog = prog, errors = &errs, opts = opts, backing = allocator}
 	body := parsed.body
 	if body == nil {
-		body = mk_node(u, Node{kind = .Identity})
-		if parsed.defs != nil {
-			last := parsed.defs
-			for last.a != nil {
-				last = last.a
-			}
-			last.a = body
-			body = parsed.defs
-		}
+		append(&errs, Compile_Error{msg = "Top-level program not given (try \".\")", kind = .Unlocated})
+		return prog, errs[:]
 	}
 	prelude_start := len(u.order)
 	for lib in libs {

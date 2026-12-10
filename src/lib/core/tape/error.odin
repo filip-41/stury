@@ -32,10 +32,10 @@ Budget_Kind :: enum u8 {
 // Default maximum nesting depth when `Budget.depth` is 0.
 DEFAULT_DEPTH :: 10_000
 
-// Default reference-expansion cap for an `n`-byte input: `max(8 MiB, 100 * n)` (saturating).
+// Default reference-expansion cap for an `n`-byte input: `max(1 MiB, 100 * n)` (saturating).
 @(require_results)
 default_expansion :: proc "contextless" (n: u64) -> u64 {
-	return max(8 << 20, n * 100 if n <= max(u64) / 100 else max(u64))
+	return max(1 << 20, n * 100 if n <= max(u64) / 100 else max(u64))
 }
 
 // Sentinel byte offset for errors not tied to a specific input position.

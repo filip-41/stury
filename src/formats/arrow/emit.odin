@@ -248,7 +248,7 @@ scalar_node_for_cell :: #force_inline proc "contextless" (
 			return {}, false, fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
 		}
 		if fld.kind == .Decimal {
-			return {lo = text_base + u64(lo), n = hi - lo, kind = .Number, role = .Value, spelling = NUM_TEXT}, false, nil
+			return {lo = text_base + u64(lo), n = hi - lo, kind = .Number, role = .Value, spelling = NUM_TEXT | tape.BINARY_NUM_TEXT}, false, nil
 		}
 		return {lo = text_base + u64(lo), n = hi - lo, kind = .String, role = .Value}, false, nil
 	case .Fixed_Size_Bin:

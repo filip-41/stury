@@ -212,19 +212,39 @@ aliases_expansion_budgets_and_merge_keys :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 
-	// Expansion / alias-bomb protection (`Budget.expansion`). Default cap is `default_expansion(len)` (>= 8 MiB).
+	// Expansion / alias-bomb protection (`Budget.expansion`). Default cap is `default_expansion(len)` (>= 1 MiB).
 	bomb := transmute([]u8)string("a: &a [xxxxxxxxxxxxxxxxxxxx, xxxxxxxxxxxxxxxxxxxx, xxxxxxxxxxxxxxxxxxxx, xxxxxxxxxxxxxxxxxxxx, xxxxxxxxxxxxxxxxxxxx, xxxxxxxxxxxxxxxxxxxx, xxxxxxxxxxxxxxxxxxxx, xxxxxxxxxxxxxxxxxxxx, xxxxxxxxxxxxxxxxxxxx, xxxxxxxxxxxxxxxxxxxx]\nb: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]\nc: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]\nd: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]\ne: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d, *d]\nf: [*e, *e, *e, *e]\n")
 	f, bad := yaml.validate(bomb).(yaml.Exceeded)
 	testing.expect(t, bad && f.kind == .Expansion)
 	testing.expect_value(t, yaml.validate(bomb, .Yaml_1_2, {budget = {expansion = 1 << 30}}), nil)
 
-	// Exact alias replay within expansion budget, cycle refusal, undefined alias refusal.
+	// Compact 289-byte billion-laughs alias bomb trips `.Expansion` cleanly in both `validate` and `build`
+	// with bounded memory (16 bytes charged per emitted token).
+	bl := transmute([]u8)string(
+		"a: &a [1,1,1,1,1,1,1,1,1]\n" +
+		"b: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a]\n" +
+		"c: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b]\n" +
+		"d: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c]\n" +
+		"e: &e [*d,*d,*d,*d,*d,*d,*d,*d,*d]\n" +
+		"f: &f [*e,*e,*e,*e,*e,*e,*e,*e,*e]\n" +
+		"g: &g [*f,*f,*f,*f,*f,*f,*f,*f,*f]\n" +
+		"h: &h [*g,*g,*g,*g,*g,*g,*g,*g,*g]\n" +
+		"i: [*h,*h,*h,*h,*h]\n",
+	)
+	testing.expect(t, len(bl) < 300)
+	bl_vf, bl_vok := yaml.validate(bl).(yaml.Exceeded)
+	testing.expect(t, bl_vok && bl_vf.kind == .Expansion)
+	_, bl_berr := yaml.build(bl)
+	bl_bf, bl_bok := bl_berr.(yaml.Exceeded)
+	testing.expect(t, bl_bok && bl_bf.kind == .Expansion)
+
+	// Exact alias replay within expansion budget (5 tokens * 16 B = 80 B per `*a`), cycle refusal, undefined alias refusal.
 	small := transmute([]u8)string("a: &a [1, 2, 3]\nb: *a\nc: *a\n")
 	testing.expect_value(t, yaml.validate(small), nil)
-	ex_err := yaml.validate(small, .Yaml_1_2, {budget = {expansion = 12}})
+	ex_err := yaml.validate(small, .Yaml_1_2, {budget = {expansion = 100}})
 	ex_s, ok_ex := ex_err.(yaml.Exceeded)
 	testing.expect(t, ok_ex && ex_s.kind == .Expansion)
-	testing.expect_value(t, yaml.validate(small, .Yaml_1_2, {budget = {expansion = 24}}), nil)
+	testing.expect_value(t, yaml.validate(small, .Yaml_1_2, {budget = {expansion = 160}}), nil)
 	testing.expect(t, faults_with(yaml.validate(transmute([]u8)string("a: *a\n")), .Undefined_Alias))
 	testing.expect(t, faults_with(yaml.validate(transmute([]u8)string("a: &a [*a]\n")), .Alias_Cycle))
 
@@ -586,4 +606,36 @@ staged_alias_does_not_leak_tag_onto_sibling :: proc(t: ^testing.T) {
 	doc3, err3 := yaml.build(transmute([]u8)string("a: &x !!int \"42\"\nb:\n  *x\nc: \"hello\"\n"))
 	defer yaml.destroy(&doc3)
 	expect_nil(t, err3)
+}
+
+@(test)
+flow_closing_bracket_at_block_key_indent :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// Closing `}` / `]` aligned with its owning block mapping key parses cleanly.
+	{
+		doc, err := yaml.build(transmute([]u8)string("a: {\n  x: 1\n}\n"))
+		defer yaml.destroy(&doc)
+		expect_nil(t, err)
+		a, pa := yaml.member({&doc, nil}, yaml.ROOT, "a")
+		testing.expect_value(t, pa, yaml.Presence.Found)
+		x, px := yaml.member({&doc, nil}, a, "x")
+		testing.expect_value(t, px, yaml.Presence.Found)
+		nv, nok := yaml.node_number(&doc, x)
+		testing.expect(t, nok && nv == (yaml.Number{1, .Int}))
+	}
+	{
+		doc, err := yaml.build(transmute([]u8)string("a: [\n  1\n]\n"))
+		defer yaml.destroy(&doc)
+		expect_nil(t, err)
+		a, pa := yaml.member({&doc, nil}, yaml.ROOT, "a")
+		testing.expect_value(t, pa, yaml.Presence.Found)
+		e0, pe := yaml.element({&doc, nil}, a, 0)
+		testing.expect_value(t, pe, yaml.Presence.Found)
+		nv, nok := yaml.node_number(&doc, e0)
+		testing.expect(t, nok && nv == (yaml.Number{1, .Int}))
+	}
+	// Closing `}` less indented than its owning block key is still `.Bad_Indent`.
+	testing.expect(t, faults_with(yaml.validate(transmute([]u8)string("outer:\n  a: {\n    x: 1\n }\n")), .Bad_Indent))
 }

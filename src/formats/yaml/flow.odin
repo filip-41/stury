@@ -32,7 +32,8 @@ flow_lines :: proc(p: ^Parser, n: int, after_value: bool) -> bool #no_bounds_che
 				if m == line && marker_at(p, m) != 0 {
 					return fault(p, m, .Bad_Char, .Marker_In_Scalar)
 				}
-				if p.src[w] != '#' && int(m - line) <= n {
+				min_ind := n - 1 if (p.src[w] == '}' || p.src[w] == ']') else n
+				if p.src[w] != '#' && int(m - line) <= min_ind {
 					return fault(p, w, .Bad_Char, .Bad_Indent)
 				}
 			}

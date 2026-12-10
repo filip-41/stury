@@ -272,6 +272,8 @@ place :: proc(cx: ^Cx, v: u32, t_in: []u8, sh_in: Text_Shape, subtree_only_in :=
 		} else if sh.form == .Block {
 			from = lead_end(src, lo)
 			append(&b, cx.eol) or_return
+		} else if !first && !need_prefix_space && lo > 0 && !kernel.is_ws(src[lo - 1]) {
+			append(&b, ' ') or_return
 		}
 		put_lines(cx, &b, t, col) or_return
 	case cx.doc.nodes[p].kind == .Object:

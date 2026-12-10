@@ -3,7 +3,9 @@ package cli
 import "base:runtime"
 import "core:fmt"
 import "core:io"
+import "core:math"
 import "core:strings"
+import "core:sync"
 import "stury:engine"
 import "stury:lang/jq"
 import "stury:lib/core/tape"
@@ -16,6 +18,8 @@ value_emit_tokens :: proc(
 	sink: rawptr,
 	take: proc(sink: rawptr, kind: engine.Write_Token_Kind, text: string) -> engine.Write_Error,
 	rs: ^Render_Scratch = nil,
+	raw_bytes: proc(sink: rawptr, data: []u8) -> engine.Write_Error = nil,
+	allow_nonfinite := false,
 ) -> bool {
 	local_stack: [dynamic]Token_Task
 	local_ch: [dynamic]Token_Task
@@ -69,14 +73,47 @@ value_emit_tokens :: proc(
 		case .True:          if take(sink, .True, "") != nil { return false }
 		case .String:        if take(sink, .String, query.text_of(v)) != nil { return false }
 		case .Bytes:
-			b64, bst := query.encode_base(h, string(query.bytes_of(v)), .Base64, true)
-			if bst != .Ok { return false }
-			defer query.release(h, b64)
-			if take(sink, .String, query.text_of(b64)) != nil { return false }
+			if raw_bytes != nil {
+				if raw_bytes(sink, query.bytes_of(v)) != nil { return false }
+			} else {
+				b64, bst := query.encode_base(h, string(query.bytes_of(v)), .Base64, true)
+				if bst != .Ok { return false }
+				defer query.release(h, b64)
+				if take(sink, .String, query.text_of(b64)) != nil { return false }
+			}
 		case .Number:
-			clear(num_buf)
-			if query.write_json(h, num_buf, v, {double = jq.jq_double}) != .Ok || take(sink, .Number, string(num_buf[:])) != nil {
-				return false
+			nf_text := ""
+			if allow_nonfinite {
+				if v.kind == .Double {
+					if math.is_nan(v.f) {
+						nf_text = "NaN"
+					} else if math.is_inf(v.f, 1) {
+						nf_text = "Infinity"
+					} else if math.is_inf(v.f, -1) {
+						nf_text = "-Infinity"
+					}
+				} else if v.kind == .Node || v.kind == .Overlay {
+					nv, nst := query.number_of(h, v)
+					if nst != .Ok { return false }
+					if nv.kind == .Double {
+						if math.is_nan(nv.f) {
+							nf_text = "NaN"
+						} else if math.is_inf(nv.f, 1) {
+							nf_text = "Infinity"
+						} else if math.is_inf(nv.f, -1) {
+							nf_text = "-Infinity"
+						}
+					}
+					query.release(h, nv)
+				}
+			}
+			if nf_text != "" {
+				if take(sink, .Number, nf_text) != nil { return false }
+			} else {
+				clear(num_buf)
+				if query.write_json(h, num_buf, v, {double = jq.jq_double}) != .Ok || take(sink, .Number, string(num_buf[:])) != nil {
+					return false
+				}
 			}
 		case .Array, .Object:
 			is_obj := query.type_of(v) == .Object
@@ -160,6 +197,8 @@ token_tape_emit_value :: proc(
 	h: ^query.Heap,
 	v: query.Value,
 	rs: ^Render_Scratch = nil,
+	allow_raw_bytes := false,
+	allow_nonfinite := false,
 ) -> bool {
 	if failed^ { return false }
 	Ctx :: struct {
@@ -173,7 +212,13 @@ token_tape_emit_value :: proc(
 		if err != nil { c.err_out^ = err }
 		return err
 	}
-	if !value_emit_tokens(h, v, &ctx, sink, rs) {
+	bytes_sink :: proc(s: rawptr, data: []u8) -> engine.Write_Error {
+		c := (^Ctx)(s)
+		err := engine.token_tape_bytes(c.tokens, data)
+		if err != nil { c.err_out^ = err }
+		return err
+	}
+	if !value_emit_tokens(h, v, &ctx, sink, rs, raw_bytes = bytes_sink if allow_raw_bytes else nil, allow_nonfinite = allow_nonfinite) {
 		failed^ = true
 		return false
 	}
@@ -214,14 +259,15 @@ render_table_writer_end :: proc(rtw: ^Render_Table_Writer) -> (err: engine.Write
 // Buffers emitted values into a single array tape (unwrapping a single top-level array without double-wrapping)
 // and emits the columnar file once on finish so errors never leak partial binary bytes to stdout.
 Columnar_Writer :: struct {
-	to_spec:    engine.Spec,
-	write_opts: engine.Write_Options,
-	tokens:     engine.Write_Token_Tape,
-	count:      u64,
-	failed:     bool,
-	err:        engine.Write_Error,
-	sink:       io.Writer,
-	allocator:  runtime.Allocator,
+	to_spec:         engine.Spec,
+	write_opts:      engine.Write_Options,
+	tokens:          engine.Write_Token_Tape,
+	count:           u64,
+	allow_raw_bytes: bool,
+	failed:          bool,
+	err:             engine.Write_Error,
+	sink:            io.Writer,
+	allocator:       runtime.Allocator,
 }
 
 columnar_writer_start :: proc(cw: ^Columnar_Writer, to_spec: engine.Spec, wopts: engine.Write_Options, max_depth: int, sink_w: io.Writer, alloc: runtime.Allocator) -> bool {
@@ -230,11 +276,15 @@ columnar_writer_start :: proc(cw: ^Columnar_Writer, to_spec: engine.Spec, wopts:
 		cw.err = err
 		return false
 	}
+	if te, tok := engine.entry_of_spec(to_spec); tok && (te.family == .Parquet || te.family == .Arrow) {
+		cw.tokens.allow_nonfinite = true
+		cw.allow_raw_bytes = true
+	}
 	return true
 }
 
 columnar_writer_value :: proc(cw: ^Columnar_Writer, h: ^query.Heap, v: query.Value, rs: ^Render_Scratch = nil) -> bool {
-	return token_tape_emit_value(&cw.tokens, &cw.err, &cw.failed, &cw.count, h, v, rs)
+	return token_tape_emit_value(&cw.tokens, &cw.err, &cw.failed, &cw.count, h, v, rs, allow_raw_bytes = cw.allow_raw_bytes, allow_nonfinite = cw.tokens.allow_nonfinite)
 }
 
 columnar_writer_drop :: proc(cw: ^Columnar_Writer) {
@@ -270,16 +320,177 @@ columnar_writer_end :: proc(cw: ^Columnar_Writer) -> (err: engine.Write_Error, m
 	return nil, ""
 }
 
+@(private)
+target_facts_of :: proc "contextless" (o: ^Options, cfg: ^Render_Config) -> tape.Facts {
+	if o == nil || cfg == nil || cfg.to_render != .None || !o.has_to {
+		return {}
+	}
+	if te, ok := engine.entry_of_spec(cfg.to_spec); ok {
+		if te.tabular {
+			return {.Comment} if o.dsv_out.comment != 0 else {}
+		}
+		if te.format != nil {
+			return te.format.facts
+		}
+	}
+	return {}
+}
+
+@(private)
+aux_set_source_facts :: proc "contextless" (sh: ^Shared_Query_State) -> (facts: tape.Facts) {
+	if sh == nil || !sh.has_aux { return {} }
+	for &b in sh.aux_set.bindings {
+		if fe, ok := engine.entry_of_spec(b.spec); ok && fe.format != nil {
+			facts += fe.format.facts
+		}
+	}
+	return facts
+}
+
+@(private)
+paths_source_facts :: proc(o: ^Options, paths: []string, alloc: runtime.Allocator) -> (facts: tape.Facts) {
+	for p in paths {
+		sp, _ := detect_file_spec(o, p, alloc)
+		if fe, ok := engine.entry_of_spec(sp); ok && fe.format != nil {
+			facts += fe.format.facts
+		}
+	}
+	return facts
+}
+
+@(private)
+watch_facts_for :: proc "contextless" (o: ^Options, cfg: ^Render_Config, sp: engine.Spec, extra_facts: tape.Facts = {}) -> tape.Facts {
+	if o == nil || cfg == nil { return {} }
+	tf := target_facts_of(o, cfg)
+	src_facts := extra_facts
+	if sp != nil {
+		if fe, ok := engine.entry_of_spec(sp); ok && fe.format != nil {
+			src_facts += fe.format.facts
+		}
+	}
+	if o.diff_facts {
+		return src_facts - tf
+	}
+	if o.raw || o.join || o.raw0 || .Attribute in tf {
+		return {}
+	}
+	return {.Attribute} if .Attribute in src_facts else {}
+}
+
+@(private)
+record_dropped_facts :: #force_inline proc "contextless" (cfg: ^Render_Config, dropped: tape.Facts) {
+	if cfg == nil || dropped == {} { return }
+	_ = sync.atomic_or(&cfg.dropped_facts_bits, transmute(u32)dropped)
+}
+
+@(private)
+take_dropped_facts :: #force_inline proc "contextless" (cfg: ^Render_Config) -> tape.Facts {
+	if cfg == nil { return {} }
+	return transmute(tape.Facts)sync.atomic_exchange(&cfg.dropped_facts_bits, 0)
+}
+
+@(private)
+flush_dropped_facts :: proc(o: ^Options, cfg: ^Render_Config, stderr_w: io.Writer, disp: string) {
+	if dr := take_dropped_facts(cfg); dr != {} {
+		maybe_write_dropped_facts(o, nil, stderr_w, disp, dr)
+	}
+}
+
 @(private = "file")
-emit_doc_direct :: proc(doc: ^tape.Document, to: engine.Spec, wopts: engine.Write_Options, out: ^[dynamic]u8, sink_w: io.Writer, alloc: runtime.Allocator) -> (ok, refused: bool, msg: string) {
+doc_subtree_dropped_facts :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index, target_facts: tape.Facts) -> (dropped: tape.Facts) {
+	if doc == nil { return {} }
+	cand := doc.present - target_facts
+	if cand == {} { return {} }
+	if at == tape.ROOT { return cand }
+	if int(at) >= len(doc.nodes) || len(doc.facts) == 0 { return {} }
+	end := tape.node_after(doc, at)
+	lo, hi := 0, len(doc.facts)
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if doc.facts[mid].node < at {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	for i := lo; i < len(doc.facts); i += 1 {
+		f := doc.facts[i]
+		if f.node >= end { break }
+		if f.kind in cand {
+			dropped += {f.kind}
+			if dropped == cand { break }
+		}
+	}
+	return dropped
+}
+
+@(private)
+value_dropped_facts :: proc(h: ^query.Heap, v: query.Value, target_facts: tape.Facts, explicit_facts := false) -> (dropped: tape.Facts) {
+	_ = h
+	if v.kind != .Node && v.kind != .Overlay && v.kind != .Array && v.kind != .Object {
+		return {}
+	}
+	if !explicit_facts && (v.kind == .Node || v.kind == .Overlay) {
+		if t := query.type_of(v); t != .Object && t != .Array {
+			return {}
+		}
+	}
+	stack: [64]query.Value = ---
+	sp := 1
+	stack[0] = v
+	visited := 0
+	for sp > 0 && visited < 4096 {
+		sp -= 1
+		cur := stack[sp]
+		visited += 1
+		#partial switch cur.kind {
+		case .Node:
+			if db := (^query.Doc_Block)(cur.p); db != nil {
+				dropped += doc_subtree_dropped_facts(&db.doc, tape.Node_Index(cur.n), target_facts)
+			}
+		case .Overlay:
+			if ov, ov_h, is_ov := query.overlay_handle(cur); is_ov && ov != nil {
+				if en, ok := engine.edit_get_node_by_idx(ov, ov_h.idx); ok {
+					if ov.base != nil && en.base != tape.NO_NODE {
+						dropped += doc_subtree_dropped_facts(ov.base, en.base, target_facts)
+					}
+					for f in en.facts {
+						if f.kind not_in target_facts {
+							dropped += {f.kind}
+						}
+					}
+				}
+			}
+		case .Array:
+			for item in query.items_of(cur) {
+				if sp < len(stack) {
+					stack[sp] = item
+					sp += 1
+				}
+			}
+		case .Object:
+			for ent in query.entries_of(cur) {
+				if sp < len(stack) {
+					stack[sp] = ent.value
+					sp += 1
+				}
+			}
+		}
+	}
+	return dropped
+}
+
+@(private = "file")
+emit_doc_direct :: proc(doc: ^tape.Document, to: engine.Spec, wopts: engine.Write_Options, out: ^[dynamic]u8, sink_w: io.Writer, alloc: runtime.Allocator) -> (ok, refused: bool, dropped: tape.Facts, msg: string) {
 	saved := len(out) if sink_w.procedure == nil else 0
 	dst := sink_w if sink_w.procedure != nil else dyn_bytes_writer(out)
-	if _, werr := engine.write_to(dst, doc, to, wopts, alloc); werr != nil {
+	dr, werr := engine.write_to(dst, doc, to, wopts, alloc)
+	if werr != nil {
 		if sink_w.procedure == nil { resize(out, saved) }
-		if _, is_r := werr.(engine.Write_Refused); is_r { return false, true, "" }
-		return false, false, write_error_string_ctx(werr, doc, to, alloc)
+		if _, is_r := werr.(engine.Write_Refused); is_r { return false, true, {}, "" }
+		return false, false, {}, write_error_string_ctx(werr, doc, to, alloc)
 	}
-	return true, false, ""
+	return true, false, dr, ""
 }
 
 write_value_as_format :: proc(
@@ -292,6 +503,7 @@ write_value_as_format :: proc(
 	max_depth: int,
 	alloc: runtime.Allocator,
 	no_doc_bypass := false,
+	dropped_out: ^tape.Facts = nil,
 ) -> (bool, string) {
 	rkind := Output_Render.None
 	if to == nil && len(wopts.header) == 1 {
@@ -305,7 +517,8 @@ write_value_as_format :: proc(
 					if en, ok := engine.edit_get_node_by_idx(ov, ov_h.idx); ok && en.base != tape.NO_NODE {
 						lo := wopts
 						lo.node = en.base
-						if dok, ref, dmsg := emit_doc_direct(ov.base, to, lo, out, sink_w, alloc); dok || !ref {
+						if dok, ref, ddr, dmsg := emit_doc_direct(ov.base, to, lo, out, sink_w, alloc); dok || !ref {
+							if dok && dropped_out != nil { dropped_out^ += ddr }
 							return dok, dmsg
 						}
 					}
@@ -326,7 +539,8 @@ write_value_as_format :: proc(
 				if db := (^query.Doc_Block)(v.p); db != nil {
 					lo := wopts
 					lo.node = tape.Node_Index(v.n)
-					if dok, ref, dmsg := emit_doc_direct(&db.doc, to, lo, out, sink_w, alloc); dok || !ref {
+					if dok, ref, ddr, dmsg := emit_doc_direct(&db.doc, to, lo, out, sink_w, alloc); dok || !ref {
+						if dok && dropped_out != nil { dropped_out^ += ddr }
 						return dok, dmsg
 					}
 				}
@@ -341,13 +555,16 @@ write_value_as_format :: proc(
 	}
 	defer tape.destroy_document(&doc)
 	dst := sink_w if sink_w.procedure != nil else dyn_bytes_writer(out)
+	wdr: tape.Facts
 	werr: engine.Write_Error
 	if rkind != .None {
 		werr = write_doc_render_to(dst, &doc, rkind, {sort_keys = wopts.sort_keys, compact = wopts.indent == 0, no_header = wopts.grow_header}, alloc)
+		if werr == nil { wdr = doc_fact_kinds(&doc) }
 	} else {
-		_, werr = engine.write_to(dst, &doc, to, wopts, alloc)
+		wdr, werr = engine.write_to(dst, &doc, to, wopts, alloc)
 	}
 	if werr != nil { return false, write_error_string_ctx(werr, &doc, to, alloc) }
+	if dropped_out != nil { dropped_out^ += wdr }
 	return true, ""
 }
 

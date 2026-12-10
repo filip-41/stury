@@ -65,8 +65,11 @@ Reader :: struct {
 	anything:  Maybe(rules.Node_Index),
 	path:      [dynamic]tape.Step,
 	frames:    [dynamic]Frame,
-	steps:     u64, // the subschemas opened, against `Budget.steps`
-	err:       Error,
+	steps:           u64, // the subschemas opened, against `Budget.steps`
+	err:             Error,
+	root_draft:      Draft,
+	declared_schema: bool,
+	schema_uri:      string,
 	// The read's own allocations: one it refused may have left a list short, so the read fails then.
 	noted:     ^Noted,
 	budget:    ^hook.Memory_Budget,
@@ -75,12 +78,12 @@ Reader :: struct {
 // Reads the schema at `node` of `doc` into a description. `res` carries the options and keeps the documents the read
 // loaded, so it must outlive the description: values of `const`, `default`, `enum` and `examples` view them.
 @(private, require_results)
-read :: proc(doc: ^tape.Document, node: tape.Node_Index, res: ^Resolver, allocator := context.allocator) -> (rules.Description, Error) {
+read :: proc(doc: ^tape.Document, node: tape.Node_Index, res: ^Resolver, allocator := context.allocator) -> (rules.Description, Draft, bool, Error) {
 	if doc == nil || len(doc.nodes) == 0 || uint(node) >= uint(len(doc.nodes)) {
-		return {}, make_error(.Bad_Option, "document", "schema document is empty", allocator = allocator)
+		return {}, {}, false, make_error(.Bad_Option, "document", "schema document is empty", allocator = allocator)
 	}
 	if doc.partial != nil {
-		return {}, make_error(.Unsupported, "document", "schema document is a partial path-scan result", allocator = allocator)
+		return {}, {}, false, make_error(.Unsupported, "document", "schema document is a partial path-scan result", allocator = allocator)
 	}
 	if res.allocator.procedure == nil { res.allocator = allocator }
 	res.documents.allocator, res.texts.allocator = res.allocator, res.allocator
@@ -90,7 +93,7 @@ read :: proc(doc: ^tape.Document, node: tape.Node_Index, res: ^Resolver, allocat
 	backing := allocator
 	if limit := res.opts.budget.memory; limit > 0 {
 		b, berr := new(hook.Memory_Budget, allocator)
-		if berr != nil || b == nil { return {}, {kind = .No_Memory} }
+		if berr != nil || b == nil { return {}, {}, false, {kind = .No_Memory} }
 		b^ = {backing = allocator, limit = limit}
 		budget_at = b
 		backing = hook.memory_budget(b)
@@ -98,7 +101,7 @@ read :: proc(doc: ^tape.Document, node: tape.Node_Index, res: ^Resolver, allocat
 	defer if budget_at != nil { free(budget_at, allocator) }
 
 	noted_at, nerr := new(Noted, allocator)
-	if nerr != nil || noted_at == nil { return {}, {kind = .No_Memory} }
+	if nerr != nil || noted_at == nil { return {}, {}, false, {kind = .No_Memory} }
 	defer free(noted_at, allocator)
 	noted_at.backing = backing
 	noted := runtime.Allocator{noted_proc, noted_at}
@@ -112,7 +115,7 @@ read :: proc(doc: ^tape.Document, node: tape.Node_Index, res: ^Resolver, allocat
 		bases     = make([dynamic]rules.Base, noted),
 		allocator = noted,
 	}
-	r := Reader{d = &d, res = res, err_alloc = allocator, noted = noted_at, budget = budget_at}
+	r := Reader{d = &d, res = res, err_alloc = allocator, noted = noted_at, budget = budget_at, root_draft = res.opts.draft.? or_else .D2020_12}
 	if limit := res.opts.budget.memory; limit > 0 {
 		arena_block := int(min(u64(64 * 1024), max(limit / 2, 256)))
 		mem.dynamic_arena_init(&r.arena, noted, noted, block_size = arena_block, out_band_size = max(arena_block / 4, 64))
@@ -134,25 +137,28 @@ read :: proc(doc: ^tape.Document, node: tape.Node_Index, res: ^Resolver, allocat
 	if _, aerr := append(&r.sources, doc); aerr != nil || r.noted.refused {
 		fail_memory(&r, {}, "")
 		rules.description_destroy(&d)
-		return {}, r.err
+		return {}, {}, false, r.err
 	}
 	if _, uerr := append(&r.source_uris, ""); uerr != nil || r.noted.refused {
 		fail_memory(&r, {}, "")
 		rules.description_destroy(&d)
-		return {}, r.err
+		return {}, {}, false, r.err
 	}
 	refuse_repeated_keys(&r, 0)
 	read_root(&r, 0, node, norm_base)
 	if r.err.kind == .None { resolve_all(&r) }
+	if r.err.kind == .None && r.declared_schema && r.schema_uri != "" {
+		d.ext = rules.Json_Schema_Ext{schema_uri = keep(&r, r.schema_uri)}
+	}
 	if r.noted.refused { fail_memory(&r, {}, "") }
 	if r.err.kind != .None {
 		rules.description_destroy(&d)
-		return {}, r.err
+		return {}, {}, false, r.err
 	}
 	d.nodes.allocator, d.arrays.allocator, d.objects.allocator, d.texts.allocator = allocator, allocator, allocator, allocator
 	d.anchors.allocator, d.names.allocator, d.bases.allocator, d.allocator = allocator, allocator, allocator, allocator
 	d.roots.allocator, d.owned_values.allocator = allocator, allocator
-	return d, {}
+	return d, r.root_draft, r.declared_schema, {}
 }
 
 @(private)
@@ -288,9 +294,10 @@ frame_open :: proc(r: ^Reader, sc: Scope, at: tape.Node_Index, i: rules.Node_Ind
 		resolved_schema := uri_resolve(sc.base, uri, r.scratch)
 		self_meta := false
 		vocab_node: tape.Node_Index = tape.NO_NODE
+		s_named := ""
 		if head.dollar_id != tape.NO_NODE {
 			if id_uri, id_ok := string_of(r, doc, head.dollar_id); id_ok {
-				s_named, _, _ := strings.partition(resolved_schema, "#")
+				s_named, _, _ = strings.partition(resolved_schema, "#")
 				i_named, _, _ := strings.partition(uri_resolve(sc.base, id_uri, r.scratch), "#")
 				if s_named != "" && s_named == i_named {
 					if vnode, has_v := doc_member(doc, at, "$vocabulary", dups); has_v {
@@ -301,16 +308,27 @@ frame_open :: proc(r: ^Reader, sc: Scope, at: tape.Node_Index, i: rules.Node_Ind
 			}
 		}
 		if self_meta {
-			sc.draft, sc.vocab = r.res.opts.draft.? or_else .D2020_12, ALL_VOCABS
-			vocab, why := vocabularies_of(r, doc, vocab_node)
+			vocab, inferred_draft, why := vocabularies_of(r, doc, vocab_node)
 			if why != "" { fail(r, {sc.source, head.schema}, "$schema", why); return false }
+			if md, ok := meta_draft_of(s_named); ok {
+				sc.draft = md
+			} else if id, has_id := inferred_draft.?; has_id {
+				sc.draft = id
+			} else {
+				sc.draft = r.res.opts.draft.? or_else .D2020_12
+			}
 			sc.vocab = vocab
 		} else {
 			draft, vocab, why := dialect(r, resolved_schema)
 			if why != "" { fail(r, {sc.source, head.schema}, "$schema", why); return false }
 			sc.draft, sc.vocab = draft, vocab
 		}
+		if i == 0 {
+			r.declared_schema = true
+			r.schema_uri = resolved_schema
+		}
 	}
+	if i == 0 { r.root_draft = sc.draft }
 	overridden := sc.draft <= .D07 && head.ref != tape.NO_NODE && is_text(doc.nodes[head.ref].kind)
 	retrieved, starts := sc.base, at == sc.root
 	if !overridden {

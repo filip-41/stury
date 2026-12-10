@@ -57,6 +57,7 @@ write_markdown_to :: render.write_markdown_to
 write_markdown_docs :: render.write_markdown_docs
 token_tape_start :: ops_write.token_tape_start
 token_tape_take :: ops_write.token_tape_take
+token_tape_bytes :: ops_write.token_tape_bytes
 token_tape_done :: ops_write.token_tape_done
 token_tape_document :: ops_write.token_tape_document
 token_tape_drop :: ops_write.token_tape_drop
@@ -336,6 +337,52 @@ marshal_to :: proc(
 	return tape.Bad_Option{"to"}
 }
 
+@(private = "file")
+parquet_schema_writable :: proc(elems: []parquet.Schema_Element) -> bool {
+	if len(elems) <= 1 {
+		return false
+	}
+	for se in elems {
+		if se.phys_type == .Int96 {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+parquet_preserved_encode :: proc(
+	src: []u8,
+	from, to: Spec,
+	read: tape.Options,
+	opts: ops_write.Options,
+	allocator: runtime.Allocator,
+) -> (
+	pq_to: parquet.Spec,
+	enc: parquet.Encode_Options,
+	ok: bool,
+) {
+	if _, pq_from := from.(parquet.Spec); !pq_from || opts.sort_keys {
+		return {}, {}, false
+	}
+	pq_to, ok = to.(parquet.Spec)
+	if !ok {
+		return {}, {}, false
+	}
+	elems, serr := parquet.extract_schema(src, allocator, read.budget)
+	if serr != nil {
+		return {}, {}, false
+	}
+	if !parquet_schema_writable(elems) {
+		parquet.destroy_schema_elements(elems, allocator)
+		return {}, {}, false
+	}
+	enc = parquet.DEFAULT_ENCODE_OPTIONS
+	enc.runner = read.runner
+	enc.schema = elems
+	return pq_to, enc, true
+}
+
 @(require_results)
 format :: proc(src: []u8, from, to: Spec, read := tape.Options{}, opts := ops_write.Options{}, allocator := context.allocator) -> (text: []u8, dropped: tape.Facts, err: Format_Error) {
 	if from == nil { return nil, {}, tape.Error(tape.Bad_Option{"from"}) }
@@ -343,6 +390,12 @@ format :: proc(src: []u8, from, to: Spec, read := tape.Options{}, opts := ops_wr
 	doc, rerr := build(src, from, read, allocator)
 	if rerr != nil { return nil, {}, rerr }
 	defer tape.destroy(&doc)
+	if pq_to, enc, ok := parquet_preserved_encode(src, from, to, read, opts, allocator); ok {
+		defer parquet.destroy_schema_elements(enc.schema, allocator)
+		wtext, wdropped, werr := parquet.write(&doc, pq_to, opts, enc, allocator)
+		if werr != nil { return nil, {}, werr }
+		return wtext, wdropped, nil
+	}
 	wtext, wdropped, werr := write(&doc, to, opts, allocator, read.runner)
 	if werr != nil { return nil, {}, werr }
 	return wtext, wdropped, nil
@@ -355,6 +408,12 @@ format_to :: proc(sink: io.Writer, src: []u8, from, to: Spec, read := tape.Optio
 	doc, rerr := build(src, from, read, allocator)
 	if rerr != nil { return {}, rerr }
 	defer tape.destroy(&doc)
+	if pq_to, enc, ok := parquet_preserved_encode(src, from, to, read, opts, allocator); ok {
+		defer parquet.destroy_schema_elements(enc.schema, allocator)
+		wdropped, werr := parquet.write_to(sink, &doc, pq_to, opts, enc, allocator)
+		if werr != nil { return {}, werr }
+		return wdropped, nil
+	}
 	wdropped, werr := write_to(sink, &doc, to, opts, allocator, read.runner)
 	if werr != nil { return {}, werr }
 	return wdropped, nil

@@ -138,6 +138,10 @@ Run :: struct {
 	err_msg:                 string, // static error literal only; dynamic errors live in `ec.err_msg`
 }
 
+run_saw_str_num_cmp :: proc "contextless" (run: ^Run) -> bool {
+	return run != nil && run.ec.saw_str_num_cmp
+}
+
 run_error_message :: proc "contextless" (run: ^Run) -> string {
 	if run == nil {
 		return ""
@@ -329,6 +333,9 @@ run_merge_topk :: proc(dst, src: ^Run) -> Run_End {
 	if dst == nil || src == nil || dst.topk_cap <= 0 || src.topk_cap <= 0 {
 		return .Failed
 	}
+	if src.ec.saw_str_num_cmp {
+		dst.ec.saw_str_num_cmp = true
+	}
 	return topk_merge_into(dst, src)
 }
 
@@ -439,7 +446,10 @@ run_merge_groups :: proc(dst, src: ^Run) -> Run_End {
 	if dst == nil || src == nil || !dst.use_groups || !src.use_groups {
 		return .Failed
 	}
-	end := group_table_merge(&dst.groups, &src.groups)
+	if src.ec.saw_str_num_cmp {
+		dst.ec.saw_str_num_cmp = true
+	}
+	end := group_table_merge(&dst.groups, &src.groups, &dst.err_msg)
 	if end == .Exceeded && dst.err_msg == "" {
 		dst.err_msg = "memory budget exceeded"
 	}
@@ -474,6 +484,8 @@ run_reset_groups :: proc(run: ^Run) {
 	run.emitted_count = 0
 	run.parallel_worker_emitted = 0
 	run.total_emitted = 0
+	run.ec.saw_str_num_cmp = false
+	run.ec.join_expanded = 0
 	run.err_msg = ""
 	eval_ctx_destroy_err(&run.ec)
 }

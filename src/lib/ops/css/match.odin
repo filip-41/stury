@@ -259,19 +259,49 @@ match_backtrack :: #force_no_inline proc(m: ^Matcher, choice_base: int) -> (f: i
 	return -1, 0, false
 }
 
+@(private)
+XLINK_NAMESPACE :: "http://www.w3.org/1999/xlink"
+
+@(private)
+split_qname :: proc "contextless" (name: string) -> (prefix, local: string) {
+	for i in 0 ..< len(name) {
+		if name[i] == ':' {
+			return name[:i], name[i + 1:]
+		}
+	}
+	return "", name
+}
+
+@(private)
+resolve_selector_ns :: proc "contextless" (m: ^Matcher, prefix: string) -> (uri: string, explicit, ok: bool) {
+	for b in m.opts.namespaces {
+		if b.prefix == prefix {
+			return b.uri, true, true
+		}
+	}
+	switch prefix {
+	case "xml":   return tape.XML_NAMESPACE, false, true
+	case "html":  return tape.KNOWN_NAMESPACES[.Html], false, true
+	case "svg":   return tape.KNOWN_NAMESPACES[.Svg], false, true
+	case "math":  return tape.KNOWN_NAMESPACES[.Mathml], false, true
+	case "xlink": return XLINK_NAMESPACE, false, true
+	}
+	return "", false, false
+}
+
 @(private = "file")
 test :: proc(m: ^Matcher, t: ^Test, f: i32) -> bool {
 	if t.kind == .Type {
-		tok := m.doc.nodes[m.frames[f].key]
+		at := m.frames[f]
+		tok := m.doc.nodes[at.key]
 		if s, ok := node_string_plain(m, tok); ok {
-			return type_named(m, t, tok, s)
+			return type_named(m, t, tok, s, at)
 		}
-		return type_named_slow(m, t, tok)
+		return type_named_slow(m, t, tok, at)
 	}
-	at := m.frames[f]
 	#partial switch t.kind {
 	case .Attribute:
-		return attribute(m, t^, at)
+		return attribute(m, t^, f)
 	case .Is:
 		return match_list(m, t.list, f, -1)
 	case .Not:
@@ -280,6 +310,7 @@ test :: proc(m: ^Matcher, t: ^Test, f: i32) -> bool {
 	case .Has:
 		return has(m, t.list, f)
 	case .Root:
+		at := m.frames[f]
 		if at.parent >= 0 || at.index != 1 {
 			return false
 		}
@@ -287,17 +318,71 @@ test :: proc(m: ^Matcher, t: ^Test, f: i32) -> bool {
 		_, more := next_element(m.doc, &it)
 		return !more
 	case .Empty:
-		return is_empty(m, m.doc.nodes[at.value])
+		return is_empty(m, m.doc.nodes[m.frames[f].value])
 	case .Nth:
 		return nth(t.payload.nth.a, t.payload.nth.b, position(m, t^, f))
+	case .Type_Ns:
+		return match_type_ns(m, t, m.frames[f])
+	case .Attribute_Ns:
+		return attribute_ns(m, t^, f)
 	}
 	return false
 }
 
+@(private = "file", cold)
+match_type_ns :: #force_no_inline proc(m: ^Matcher, t: ^Test, at: Frame) -> bool {
+	tok := m.doc.nodes[at.key]
+	buf: [64]u8 = ---
+	s, plain := node_string_plain(m, tok)
+	if !plain {
+		s = node_string(m, tok, buf[:])
+		if m.err != nil {
+			return false
+		}
+	}
+	epfx, elocal := split_qname(s)
+	if t.payload.named.name.n > 0 {
+		want := text(m, t.payload.named.name)
+		if elocal != want && !(m.opts.fold && fold_equal(elocal, want) && frame_known_ns(m, at) == 0) {
+			return false
+		}
+	}
+	if .Ns_Any in t.flags {
+		return true
+	}
+	if .Ns_None in t.flags {
+		if .Namespace in m.doc.present {
+			uri, p := tape.namespace(m.doc, at.value)
+			return p != .Found || len(uri) == 0
+		}
+		return len(epfx) == 0
+	}
+	want_pfx := text(m, t.list)
+	want_uri, explicit, has_uri := resolve_selector_ns(m, want_pfx)
+	if has_uri {
+		if .Namespace in m.doc.present {
+			uri, p := tape.namespace(m.doc, at.value)
+			if p == .Found {
+				return uri == want_uri
+			}
+			if explicit {
+				return len(want_uri) == 0
+			}
+			return len(epfx) > 0 && epfx == want_pfx
+		}
+		if explicit {
+			return false
+		}
+		return len(epfx) > 0 && epfx == want_pfx
+	}
+	return len(epfx) > 0 && epfx == want_pfx
+}
+
 // Whether the plain element name `s`, the text of `tok`, is the name of `.Type` test `t`: its length, then its first
-// eight bytes as one word when they lie inside the source, and the rest.
+// eight bytes as one word when they lie inside the source, and the rest. Under `opts.fold`, an exact match succeeds
+// in every namespace, and a case-folded match succeeds only in HTML (non-foreign) elements.
 @(private = "file")
-type_named :: #force_inline proc(m: ^Matcher, t: ^Test, tok: tape.Token, s: string) -> bool #no_bounds_check {
+type_named :: #force_inline proc(m: ^Matcher, t: ^Test, tok: tape.Token, s: string, at: Frame) -> bool #no_bounds_check {
 	when ODIN_ENDIAN != .Little {
 		#panic("type_named assumes a little-endian word")
 	}
@@ -305,24 +390,28 @@ type_named :: #force_inline proc(m: ^Matcher, t: ^Test, tok: tape.Token, s: stri
 	if len(s) != int(name.n) {
 		return false
 	}
-	if m.opts.fold {
-		return fold_equal(s, text(m, name))
-	}
+	exact: bool
 	if tok.lo + 8 > u64(len(m.doc.src)) {
-		return s == text(m, name)
+		exact = s == text(m, name)
+	} else {
+		mask := ~u64(0) if name.n >= 8 else 1 << (8 * u64(name.n)) - 1
+		exact = (kernel.load8(raw_data(m.doc.src[tok.lo:])) ~ t.payload.named.word) & mask == 0 && (name.n <= 8 || s[8:] == text(m, name)[8:])
 	}
-	mask := ~u64(0) if name.n >= 8 else 1 << (8 * u64(name.n)) - 1
-	if (kernel.load8(raw_data(m.doc.src[tok.lo:])) ~ t.payload.named.word) & mask != 0 {
-		return false
+	if exact {
+		return true
 	}
-	return name.n <= 8 || s[8:] == text(m, name)[8:]
+	return m.opts.fold && fold_equal(s, text(m, name)) && frame_known_ns(m, at) == 0
 }
 
 @(private = "file", cold)
-type_named_slow :: #force_no_inline proc(m: ^Matcher, t: ^Test, tok: tape.Token) -> bool {
+type_named_slow :: #force_no_inline proc(m: ^Matcher, t: ^Test, tok: tape.Token, at: Frame) -> bool {
 	buf: [64]u8 = ---
 	s := node_string(m, tok, buf[:])
-	return m.err == nil && names_equal(m.opts.fold, s, text(m, t.payload.named.name))
+	if m.err != nil {
+		return false
+	}
+	want := text(m, t.payload.named.name)
+	return s == want || (m.opts.fold && fold_equal(s, want) && frame_known_ns(m, at) == 0)
 }
 
 // Whether the element whose value is `v` holds no child element and no text.
@@ -391,7 +480,7 @@ position :: #force_no_inline proc(m: ^Matcher, t: Test, f: i32) -> i64 {
 		}
 		sib := Frame{key = g.key, value = g.value, prev_key = prev_k, prev_value = prev_v, parent = at.parent, index = index, depth = at.depth}
 		prev_k, prev_v = g.key, g.value
-		if of_type && !same_type(m, at.key, g.key) {
+		if of_type && !same_element_type(m, at, sib) {
 			if m.err != nil {
 				return 0
 			}

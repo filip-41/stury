@@ -380,7 +380,7 @@ put_block_next :: proc(l: ^Layout) -> bool {
 		if !(o.first && o.compact) { put_comments(l, m.value, .Comment, ind); put_run(l.out, ind, ' ') }
 		o.first = false
 		if intrinsics.expect(l.foreign_key_facts, false) { skip_foreign_key_facts(l, m.key) }
-		if put_key(l, m.key, false) or_return { write.put_byte(l.out, '\n'); put_run(l.out, ind, ' ') }
+		if put_key(l, m.key, m.value, false) or_return { write.put_byte(l.out, '\n'); put_run(l.out, ind, ' ') }
 		write.put_byte(l.out, ':')
 		return put_node_start(l, m.value, .Key, ind + l.step)
 	}
@@ -420,7 +420,7 @@ put_flow_next :: proc(l: ^Layout) -> bool {
 		o.first = false
 		put_flow_comments(l, m.value, .Comment)
 		if intrinsics.expect(l.foreign_key_facts, false) { skip_foreign_key_facts(l, m.key) }
-		explicit := put_key(l, m.key, true) or_return
+		explicit := put_key(l, m.key, m.value, true) or_return
 		put_str(l.out, " : " if explicit else ": ")
 		return put_flow_start(l, m.value)
 	}

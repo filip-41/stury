@@ -125,7 +125,7 @@ valid_xml_declaration :: proc "contextless" (span: []u8) -> bool #no_bounds_chec
 	if !declares(p, end) {
 		return false
 	}
-	next, kind, _, _, _, _ := declaration(p, end)
+	next, kind, _, _, _, _, _ := declaration(p, end)
 	return kind == .None && next == end
 }
 

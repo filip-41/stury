@@ -334,12 +334,23 @@ ods_finish_cell :: proc(
 		}
 		return {}, fault_at(0, .Bad_Cell)
 
-	case .Date, .Time:
+	case .Date:
 		raw := val_attr if has_val_attr else text_val
 		if len(raw) == 0 && !has_val_attr && !has_p {
 			return {kind = .Empty}, nil
 		}
 		lo, n := wb_intern(wb, raw, budget) or_return
+		return cell_str(lo, n), nil
+
+	case .Time:
+		raw := val_attr if has_val_attr else text_val
+		if len(raw) == 0 && !has_val_attr && !has_p {
+			return {kind = .Empty}, nil
+		}
+		tbuf: [64]u8 = ---
+		norm, ok := ods_format_time_value(raw, &tbuf)
+		out_str := norm if ok else raw
+		lo, n := wb_intern(wb, out_str, budget) or_return
 		return cell_str(lo, n), nil
 
 	case .String:
@@ -351,4 +362,105 @@ ods_finish_cell :: proc(
 		return cell_str(lo, n), nil
 	}
 	return {}, fault_at(0, .Bad_Cell)
+}
+
+// Normalizes an ODF ISO-8601 time-of-day duration `PT[H]H[M]M[S[.frac]]S` (with `0 <= H <= 23`,
+// `0 <= M <= 59`, `0 <= S <= 59`) to `HH:MM:SS` or `HH:MM:SS.frac` (trimming trailing fractional zeros).
+// Returns `false` for negative, day-bearing, elapsed (>= 24h), or non-duration values so callers fall back to raw.
+@(private = "file", require_results)
+ods_format_time_value :: proc "contextless" (raw: string, buf: ^[64]u8) -> (string, bool) #no_bounds_check {
+	n := len(raw)
+	if n < 4 || raw[0] != 'P' || raw[1] != 'T' {
+		return "", false
+	}
+	p := 2
+	h, mi, sec := 0, 0, 0
+	seen_h, seen_m, seen_s := false, false, false
+	has_any := false
+	frac_lo, frac_hi := 0, 0
+
+	for p < n {
+		d_start := p
+		val := 0
+		for p < n && raw[p] >= '0' && raw[p] <= '9' {
+			if val > 999 {
+				return "", false
+			}
+			val = val * 10 + int(raw[p] - '0')
+			p += 1
+		}
+		if p == d_start || p >= n {
+			return "", false
+		}
+		if raw[p] == '.' {
+			if seen_s {
+				return "", false
+			}
+			p += 1
+			frac_lo = p
+			for p < n && raw[p] >= '0' && raw[p] <= '9' {
+				p += 1
+			}
+			frac_hi = p
+			if frac_hi == frac_lo || p >= n || raw[p] != 'S' || p + 1 != n {
+				return "", false
+			}
+			sec = val
+			seen_s = true
+			has_any = true
+			p += 1
+			break
+		}
+		switch raw[p] {
+		case 'H':
+			if seen_h || seen_m || seen_s {
+				return "", false
+			}
+			h = val
+			seen_h = true
+			has_any = true
+		case 'M':
+			if seen_m || seen_s {
+				return "", false
+			}
+			mi = val
+			seen_m = true
+			has_any = true
+		case 'S':
+			if seen_s {
+				return "", false
+			}
+			sec = val
+			seen_s = true
+			has_any = true
+		case:
+			return "", false
+		}
+		p += 1
+	}
+
+	if !has_any || p != n || h < 0 || h > 23 || mi < 0 || mi > 59 || sec < 0 || sec > 59 {
+		return "", false
+	}
+	for frac_hi > frac_lo && raw[frac_hi - 1] == '0' {
+		frac_hi -= 1
+	}
+	frac_len := frac_hi - frac_lo
+	need := 8 + (1 + frac_len if frac_len > 0 else 0)
+	if need > len(buf^) {
+		return "", false
+	}
+	buf[0] = '0' + u8(h / 10)
+	buf[1] = '0' + u8(h % 10)
+	buf[2] = ':'
+	buf[3] = '0' + u8(mi / 10)
+	buf[4] = '0' + u8(mi % 10)
+	buf[5] = ':'
+	buf[6] = '0' + u8(sec / 10)
+	buf[7] = '0' + u8(sec % 10)
+	if frac_len > 0 {
+		buf[8] = '.'
+		copy(buf[9:], raw[frac_lo:frac_hi])
+	}
+	return string(buf[:need]), true
 }

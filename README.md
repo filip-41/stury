@@ -337,8 +337,8 @@ Every format below supports strict `validate`, DOM `build`, `write`, and typed O
 
 jq 1.8.2's answers, messages, and exit codes are the baseline ([src/lang/jq/divergences.tsv](src/lang/jq/divergences.tsv), [docs/cli.md](docs/cli.md#differences-from-jq-182)):
 
-- Strict JSON by default: `01`, `NaN`, lone surrogates, and invalid UTF-8 fail instead of being repaired (pass `--from jsonc` or `--from json5` for relaxed JSON).
-- Exact 64-bit integers beyond `2^53`; other numbers are IEEE 754 doubles (no decNumber).
+- Strict RFC 8259 JSON by default: leading zeros (`01`), `NaN`/`Infinity`, all lone UTF-16 surrogates (jq 1.8.2 repairs lone low surrogates like `\uDC00` to U+FFFD while rejecting lone high surrogates `\uD800`), and invalid UTF-8 fail. Pass `--non-finite` for `NaN`/`Infinity` in JSON/JSONC, `--from jsonc` for comments and trailing commas, or `--from json5` for JSON5 1.0.0 (unquoted keys, single quotes, hex, `NaN`/`Infinity`, comments, trailing commas — leading zeros, lone surrogates, and invalid UTF-8 still fail).
+- Exact 64-bit integers beyond `2^53`; other numbers are IEEE 754 doubles (no `decNumber`, so `have_decnum` and `have_literal_numbers` are `false` and filter float literals normalize like `1.0` → `1`, `1e2` → `100`; document input numbers preserve raw text).
 - Byte strings from CBOR, MessagePack, and YAML `!!binary` have type `bytes` and print as base64 in JSON.
 - `--argfile` and jq's internal test/debug flags are omitted.
 
@@ -346,7 +346,7 @@ jq 1.8.2's answers, messages, and exit codes are the baseline ([src/lang/jq/dive
 
 ## Performance
 
-`stury` ships as a single native binary. Validation does not allocate, selective queries skip unread fields, `stury edit` copies untouched byte ranges directly, and large streams scale across cores automatically.
+`stury` ships as a single native binary. Validation builds no DOM (and allocates nothing for JSON, DSV, CBOR, and MessagePack within stack depth bounds; markup, YAML, and columnar/spreadsheet formats use bounded scratch memory), selective queries skip unread fields, `stury edit` copies untouched byte ranges directly, and large streams scale across cores automatically.
 
 Methodology, caveats, and figures are in [docs/benchmarks.md](docs/benchmarks.md) (baseline measured on **0.3.0** prior to 0.4.x SQL/columnar additions). Reported numbers are warm-cache measurements on a single Apple M5 Max machine: headline CLI comparisons run default auto-threaded `stury` against mostly single-threaded peers on large parallelizable inputs (explicit `1T` numbers are listed alongside), and the in-process library table is from 0.3.0 with external peer drivers.
 
@@ -354,7 +354,7 @@ Methodology, caveats, and figures are in [docs/benchmarks.md](docs/benchmarks.md
 
 ## Library, C ABI, and WebAssembly
 
-Clone stury and pass `-collection:stury=vendor/stury/src`. Import `stury:stury` for dynamic dispatch across all formats, or individual packages (`stury:formats/json`, `stury:formats/yaml`, `stury:formats/toml`, `stury:formats/parquet`, `stury:formats/sheet`, `stury:lang/jq`, `stury:lang/sql`, `stury:lib/schema/model`, …) for dead-stripping. There is no mutable global state (only read-once CPU/page-size probes), and `validate` does not allocate.
+Clone stury and pass `-collection:stury=vendor/stury/src`. Import `stury:stury` for dynamic dispatch across all formats, or individual packages (`stury:formats/json`, `stury:formats/yaml`, `stury:formats/toml`, `stury:formats/parquet`, `stury:formats/sheet`, `stury:lang/jq`, `stury:lang/sql`, `stury:lib/schema/model`, …) for dead-stripping. There is no mutable global state (only read-once CPU/page-size probes), and `validate` builds no DOM (zero allocation for streaming formats like JSON/DSV/CBOR/MessagePack within inline stack depth).
 
 <details>
 <summary><b>Odin (<code>stury:stury</code>)</b></summary>

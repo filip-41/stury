@@ -4,7 +4,7 @@ How **stury** performs on everyday command-line jobs and in-process library work
 established C, C\+\+, Rust, Go, and Python tools on identical inputs with verified output parity. All measurements below are warm-cache timings from a single Apple M5 Max machine; the in-process library tables are from 0.3.0 with external peer drivers.
 
 To run CLI peer benchmarks locally or on Linux x86-64 / ARM64 CI runners, see [bench/README.md](../bench/README.md#cross-tool-comparisons)
-(`make bench-peer`). For commit-to-commit A/B probes, see [bench/README.md](../bench/README.md).
+(`make bench-peer`). Benchmark fixtures live under `/bench/fixtures/` (gitignored; generate or fetch them locally using the fixture commands in `bench/README.md`). For commit-to-commit A/B probes, see [bench/README.md](../bench/README.md).
 
 ---
 
@@ -63,9 +63,9 @@ stury enforces strict validation and round-trip fidelity by default, and isn't f
 
 - **Machine:** Single Apple M5 Max (18 cores, 128 GiB RAM), macOS 27.2 (Darwin 27.2.0, `arm64` NEON). All tables below are warm-cache Apple Silicon measurements only; run `make bench-peer` or `.github/workflows/bench-peer.yml` for Linux x86-64 or ARM64 CLI numbers.
 - **Compiler:** Odin `dev-2026-12:709b1cf` (LLVM 22), `-o:speed` (linked only against `libSystem.B.dylib`).
-- **CLI protocol:** `hyperfine 1.20.0` (`--warmup 2 --min-runs 5`, `-N` / `shell=none`) across 66 cases (62 canonical across `jq`, `csv`, `xml`, `yaml`, `html`, `toml` plus 4 `showcase` cases). Because every case runs with `--warmup 2`, all CLI timings (including `--version` process startup) are warm-cache wall times rather than cold-disk launches. `stury` ran with its default automatic thread scaling (not `--threads 1`), parallelizing eligible inputs `>= 4 MiB` (`>= 128 KiB` for `check` NDJSON) while small inputs and single-document YAML, TOML, and HTML run `1T`. Peers ran with their default CLI flags (`jq`, `jaq`, `gojq`, `mlr`, `dasel`, `xmllint`, and `htmlq` are `1T`; `qsv` uses its default threading). Notable case details: `xml_count` uses stury's jq-style `.logs.log | length` route (not `--xpath`) against `xmllint --xpath 'count(/logs/log)'`; `filter_group` runs `group_by` over a single JSON array (`logs.json`, not slurped NDJSON); and `jsonc_id` peer timings include `awk` comment-stripping preprocessing (`awk -f strip_jsonc.awk | ...`) since those peers do not parse JSONC natively. Every case exited 0 with **0 parity diffs** across all 8 reported peer tools. Typical single-threaded NDJSON/JSON filter speedups are 5–12× (and 9–20× on sparse wide/nested selective queries); tail ratios such as 174× vs `jq` on `filter_string_raw` or 155× on `regex_gsub_raw` reflect string/regex-engine and threading gains compounding on one case.
-- **Library protocol:** Measured on stury 0.3.0; best of 3 interleaved rounds of each binary's built-in median of 10 timed calls after 2 warm-ups (edits: best of 3 commits × 3 interleaved rounds). Strict 64-bit FNV-1a checksum parity unless noted.
-- **Harnesses:** CLI peer benchmarks live in [bench/peer/](../bench/peer/run.py) and the Odin A/B harness (`stury-bench`) lives in [bench/](../bench/README.md). In-process C/C++/Rust/Python library peer drivers used for the 0.3.0 library tables remain external.
+- **CLI protocol:** `hyperfine 1.20.0` (`--warmup 2 --min-runs 5`, `-N` / `shell=none`) across 64 cases (62 canonical across `jq`, `csv`, `xml`, `yaml`, `html`, `toml` plus 2 `showcase` cases). Because every case runs with `--warmup 2`, all CLI timings (including `--version` process startup) are warm-cache wall times rather than cold-disk launches. `stury` ran with its default automatic thread scaling (not `--threads 1`), parallelizing eligible inputs `>= 4 MiB` (`>= 128 KiB` for `check` NDJSON) while small inputs and single-document YAML, TOML, and HTML run `1T`. Peers ran with their default CLI flags (`jq`, `jaq`, `gojq`, `mlr`, `dasel`, `xmllint`, and `htmlq` are `1T`; `qsv` uses its default threading). Notable case details: `xml_count` uses stury's jq-style `.logs.log | length` route (not `--xpath`) against `xmllint --xpath 'count(/logs/log)'`; `filter_group` runs `group_by` over a single JSON array (`logs.json`, not slurped NDJSON); and `jsonc_id` peer timings include `awk` comment-stripping preprocessing (`awk -f strip_jsonc.awk | ...`) since those peers do not parse JSONC natively. Every case exited 0 with **0 parity diffs** across all 8 reported peer tools. Typical single-threaded NDJSON/JSON filter speedups are 5–12× (and 9–20× on sparse wide/nested selective queries); tail ratios such as 174× vs `jq` on `filter_string_raw` or 155× on `regex_gsub_raw` reflect string/regex-engine and threading gains compounding on one case.
+- **Library protocol:** Measured on stury 0.3.0 (predating 0.4.x SQL/columnar/spreadsheet additions); best of 3 interleaved rounds of each binary's built-in median of 10 timed calls after 2 warm-ups (edits: best of 3 commits × 3 interleaved rounds). Strict 64-bit FNV-1a checksum parity unless noted.
+- **Harnesses & reproducibility:** CLI peer benchmarks live in [bench/peer/](../bench/peer/run.py) and the Odin A/B harness (`stury-bench`) lives in [bench/](../bench/README.md). The `/bench/fixtures/` corpus is gitignored and materialized locally via `bench/README.md`. In-process C/C++/Rust/Python library peer drivers used for the 0.3.0 library tables remain external and are not checked into this repository.
 
 <details>
 <summary><b>Peer tool and library versions</b></summary>
@@ -86,7 +86,7 @@ stury enforces strict validation and round-trip fidelity by default, and isn't f
 ## Detailed Results
 
 <details>
-<summary><b>1. CLI Benchmarks (66 Cases)</b></summary>
+<summary><b>1. CLI Benchmarks (64 Cases)</b></summary>
 
 Speedup `> 1.00×` means `stury` is faster (`peer_ms / stury_ms`). In the tables below, `auto` means `stury` ran with its default automatic thread scaling (no `--threads 1` flag); `auto (1T)` means default invocation where the workload is below the 4 MiB auto-pool threshold or uses a single-threaded single-document parser (YAML, TOML, HTML, or single-document JSON scan).
 

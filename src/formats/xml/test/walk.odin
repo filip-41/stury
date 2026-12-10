@@ -339,14 +339,10 @@ a_name_of_the_fifth_edition_is_accepted :: proc(t: ^testing.T) {
 ascii_compatible_encoding_declarations :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// Pure-ASCII inputs and valid UTF-8 (e.g. post-transcode) declaring supported encodings are accepted.
+	// Pure-ASCII inputs declaring ASCII-compatible single-byte encodings are accepted without `transcoded`.
 	for text in ([]string {
 			`<?xml version="1.0" encoding="ISO-8859-1"?><a k="1">hi</a>`,
 			`<?xml version='1.0' encoding='iso-8859-1'?><a/>`,
-			`<?xml version="1.0" encoding="ISO-8859-1"?><a>café</a>`,
-			`<?xml version="1.0" encoding="latin1"?><a>café</a>`,
-			`<?xml version="1.0" encoding="windows-1252"?><a>€10</a>`,
-			`<?xml version="1.0" encoding="UTF-16"?><a>café</a>`,
 			`<?xml version="1.0" encoding="US-ASCII"?><a/>`,
 			`<?xml version="1.0" encoding="us-ascii"?><a>&#xe9;</a>`,
 		}) {
@@ -359,8 +355,19 @@ ascii_compatible_encoding_declarations :: proc(t: ^testing.T) {
 		}
 	}
 
-	// Raw untranscoded bytes, conflicting UTF-8 BOM, or non-ASCII under `US-ASCII` still fail cleanly with `.Encoding`.
+	// Untranscoded inputs declaring UTF-16/UTF-32 (even pure ASCII), or non-ASCII bytes under single-byte encodings,
+	// or a conflicting UTF-8 BOM, fail cleanly with `.Encoding`.
 	for text in ([]string {
+			`<?xml version="1.0" encoding="UTF-16"?><a/>`,
+			`<?xml version="1.0" encoding="UTF-16"?><a>café</a>`,
+			`<?xml version="1.0" encoding="UTF-16LE"?><a/>`,
+			`<?xml version="1.0" encoding="UTF-16BE"?><a/>`,
+			`<?xml version="1.0" encoding="UTF-32"?><a/>`,
+			`<?xml version="1.0" encoding="UTF-32LE"?><a/>`,
+			`<?xml version="1.0" encoding="UTF-32BE"?><a/>`,
+			`<?xml version="1.0" encoding="ISO-8859-1"?><a>café</a>`,
+			`<?xml version="1.0" encoding="latin1"?><a>café</a>`,
+			`<?xml version="1.0" encoding="windows-1252"?><a>€10</a>`,
 			"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a>\xe9</a>",
 			"<?xml version=\"1.0\" encoding=\"windows-1252\"?><a>\x80</a>",
 			"\xef\xbb\xbf<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a/>",
@@ -368,6 +375,24 @@ ascii_compatible_encoding_declarations :: proc(t: ^testing.T) {
 		}) {
 		got := refusal(text)
 		testing.expectf(t, strings.has_prefix(got, "encoding@"), "%q -> %q, want encoding@...", text, got)
+	}
+
+	// When `Xml_Options{transcoded = true}` is set, valid UTF-8 with recognized non-UTF-8 encoding declarations succeeds.
+	transcoded_opts := xml.Options{format = xml.Xml_Options{transcoded = true}}
+	for text in ([]string {
+			`<?xml version="1.0" encoding="ISO-8859-1"?><a>café</a>`,
+			`<?xml version="1.0" encoding="latin1"?><a>café</a>`,
+			`<?xml version="1.0" encoding="windows-1252"?><a>€10</a>`,
+			`<?xml version="1.0" encoding="UTF-16"?><a>café</a>`,
+			`<?xml version="1.0" encoding="UTF-32LE"?><a>café</a>`,
+		}) {
+		testing.expect_value(t, xml.validate(transmute([]u8)text, .Xml, transcoded_opts), nil)
+		doc, ok := built(t, text, transcoded_opts)
+		testing.expect(t, ok)
+		if ok {
+			_, found := testkit.member_at(&doc, {"a"})
+			testing.expect(t, found)
+		}
 	}
 
 	// End-to-end detect + transcode -> XML build for raw ISO-8859-1 and windows-1252 inputs,
@@ -379,7 +404,7 @@ ascii_compatible_encoding_declarations :: proc(t: ^testing.T) {
 		u8_src, _, owned, terr := encoding.transcode_to_utf8(transmute([]u8)raw, enc)
 		defer if owned { delete(u8_src) }
 		testing.expect_value(t, terr.kind, encoding.Error_Kind.None)
-		doc, berr := xml.build(u8_src)
+		doc, berr := xml.build(u8_src, .Xml, transcoded_opts)
 		defer xml.destroy(&doc)
 		testing.expect_value(t, berr, nil)
 		s, _ := testkit.text_at(&doc, "r")
@@ -396,7 +421,7 @@ ascii_compatible_encoding_declarations :: proc(t: ^testing.T) {
 	}
 
 	// Streaming pieces reject raw untranscoded bytes in a later chunk under `ISO-8859-1` with `.Encoding`,
-	// while accepting valid UTF-8 even when split across chunks.
+	// while accepting valid transcoded UTF-8 even when split across chunks.
 	{
 		chunk1 := `<?xml version="1.0" encoding="ISO-8859-1"?><a>`
 		chunk2 := "ok\xe9</a>"
@@ -416,10 +441,57 @@ ascii_compatible_encoding_declarations :: proc(t: ^testing.T) {
 		split := len(`<?xml version="1.0" encoding="ISO-8859-1"?><a>caf`) + 1 // mid-UTF-8 rune
 		p := tape.Pieces{}
 		defer tape.destroy(&p)
-		testing.expect_value(t, xml.validate(transmute([]u8)full[:split], .Xml, {pieces = &p}), nil)
+		opts := xml.Options{pieces = &p, format = xml.Xml_Options{transcoded = true}}
+		testing.expect_value(t, xml.validate(transmute([]u8)full[:split], .Xml, opts), nil)
 		p.last = true
 		p.from = p.keep
-		testing.expect_value(t, xml.validate(transmute([]u8)full[p.from:], .Xml, {pieces = &p}), nil)
+		testing.expect_value(t, xml.validate(transmute([]u8)full[p.from:], .Xml, opts), nil)
+	}
+}
+
+@(test)
+xml_11_char_and_restricted_char_rules :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Under XML 1.1, character references U+0001..=U+001F and U+007F..=U+009F are accepted (including in DTD entities).
+	for text in ([]string {
+			`<?xml version="1.1"?><a>&#x1;</a>`,
+			`<?xml version="1.1"?><a>&#1;&#x1f;&#x7f;&#x85;&#x9f;</a>`,
+			`<?xml version="1.1"?><a k="&#x1;"/>`,
+			`<?xml version="1.1"?><!DOCTYPE a [<!ENTITY ctl "&#x1;">]><a>&ctl;</a>`,
+			"<?xml version=\"1.1\"?><a>\xc2\x85</a>", // literal U+0085 (NEL) is NOT a RestrictedChar
+		}) {
+		testing.expectf(t, refusal(text) == "", "xml 1.1 accept %q -> %q", text, refusal(text))
+	}
+	// Verify decoded value of `&#x1;` under XML 1.1.
+	{
+		doc, ok := built(t, `<?xml version="1.1"?><a>&#x1;</a>`)
+		testing.expect(t, ok)
+		if ok {
+			s, _ := testkit.text_at(&doc, "a")
+			testing.expect_value(t, s, "\x01")
+		}
+	}
+
+	// Under XML 1.1, `&#x0;`, surrogates, noncharacters, and literal RestrictedChar (`0x1..=0x8`, `0xB..=0xC`,
+	// `0xE..=0x1F`, `0x7F..=0x84`, `0x86..=0x9F`) are rejected.
+	for bad in ([]string {
+			`<?xml version="1.1"?><a>&#x0;</a>`,
+			`<?xml version="1.1"?><a>&#0;</a>`,
+			`<?xml version="1.1"?><a>&#xd800;</a>`,
+			`<?xml version="1.1"?><a>&#xfffe;</a>`,
+			`<?xml version="1.1"?><a>&#x110000;</a>`,
+			"<?xml version=\"1.1\"?><a>\x01</a>",
+			"<?xml version=\"1.1\"?><a>\x7f</a>",
+			"<?xml version=\"1.1\"?><a k=\"\x7f\"/>",
+			"<?xml version=\"1.1\"?><a>\xc2\x80</a>",
+			"<?xml version=\"1.1\"?><a>\xc2\x84</a>",
+			"<?xml version=\"1.1\"?><a>\xc2\x86</a>",
+			"<?xml version=\"1.1\"?><a>\xc2\x9f</a>",
+			// XML 1.0 still rejects `&#x1;`
+			`<?xml version="1.0"?><a>&#x1;</a>`,
+		}) {
+		testing.expectf(t, refusal(bad) != "", "expected refusal for %q", bad)
 	}
 }
 

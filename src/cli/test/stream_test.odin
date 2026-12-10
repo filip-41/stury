@@ -482,3 +482,33 @@ piped_stdin_tabular_refusal_csv_header_and_stderr_flush :: proc(t: ^testing.T) {
 	_, has_flush := io.to_flusher(sw)
 	testing.expect(t, !has_flush, "stderr_file_writer must not expose .Flush (fsync)")
 }
+
+@(test)
+stream_dups_refuse_and_stream_errors :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. JSON `--stream --dups refuse` rejects duplicate keys with exit 5.
+	r1 := invoke_str({"--stream", "--dups", "refuse", "-c", "."}, `{"a":1,"a":2}`); defer run_out_destroy(&r1)
+	testing.expect_value(t, r1.code, 5)
+	testing.expect(t, strings.contains(r1.stderr, "Duplicate key"), r1.stderr)
+
+	// Nested object duplicate key is also refused; sibling objects with same key name are allowed.
+	r_ok := invoke_str({"--stream", "--dups", "refuse", "-c", "."}, `[{"a":1},{"a":2}]`); defer run_out_destroy(&r_ok)
+	testing.expect_value(t, r_ok.code, 0)
+
+	r_nested := invoke_str({"--stream", "--dups", "refuse", "-c", "."}, `{"x":{"k":1,"k":2}}`); defer run_out_destroy(&r_nested)
+	testing.expect_value(t, r_nested.code, 5)
+	testing.expect(t, strings.contains(r_nested.stderr, "Duplicate key"), r_nested.stderr)
+
+	// 2. JSON `--stream-errors --dups refuse` emits an error event and resyncs on the next line.
+	r2 := invoke_str({"--stream-errors", "--dups", "refuse", "-c", "."}, "{\"a\":1,\"a\":2}\n{\"b\":3}\n"); defer run_out_destroy(&r2)
+	testing.expect_value(t, r2.code, 0)
+	testing.expect(t, strings.contains(r2.stdout, "Duplicate key"), r2.stdout)
+	testing.expect(t, strings.contains(r2.stdout, `[["b"],3]`), r2.stdout)
+
+	// 3. Multi-doc YAML `--stream-errors --dups refuse` emits stream error instead of hard-exiting.
+	r3 := invoke_str({"--from", "yaml", "--stream-errors", "--dups", "refuse", "-c", "."}, "a: 1\na: 2\n---\nb: 3\n"); defer run_out_destroy(&r3)
+	testing.expect_value(t, r3.code, 0)
+	testing.expect(t, strings.contains(r3.stdout, "Duplicate key"), r3.stdout)
+	testing.expect(t, strings.contains(r3.stdout, `[["b"],3]`), r3.stdout)
+}

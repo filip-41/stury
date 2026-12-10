@@ -35,7 +35,7 @@ eval_in_list :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 			saw_null = true
 			continue
 		}
-		eq, est := sql_equal(h, lv, rv)
+		eq, est := sql_equal(h, lv, rv, &ec.saw_str_num_cmp)
 		query.release(h, rv)
 		if est != .Ok {
 			return ec_fail_heap(ec)
@@ -66,13 +66,13 @@ eval_between :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 
 	ge_lo := Tri_Bool.Unknown
 	if !is_sql_null(xv) && !is_sql_null(lov) {
-		c, valid, cst := sql_compare_non_null(h, xv, lov)
+		c, valid, cst := sql_compare_non_null(h, xv, lov, &ec.saw_str_num_cmp)
 		if cst != .Ok { return ec_fail_heap(ec) }
 		if valid { ge_lo = .True if c >= 0 else .False }
 	}
 	le_hi := Tri_Bool.Unknown
 	if !is_sql_null(xv) && !is_sql_null(hiv) {
-		c, valid, cst := sql_compare_non_null(h, xv, hiv)
+		c, valid, cst := sql_compare_non_null(h, xv, hiv, &ec.saw_str_num_cmp)
 		if cst != .Ok { return ec_fail_heap(ec) }
 		if valid { le_hi = .True if c <= 0 else .False }
 	}
@@ -218,7 +218,7 @@ eval_case :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 					query.release(h, cv)
 					continue
 				}
-				eq, est := sql_equal(h, op_v, cv)
+				eq, est := sql_equal(h, op_v, cv, &ec.saw_str_num_cmp)
 				query.release(h, cv)
 				if est != .Ok { return ec_fail_heap(ec) }
 				if eq {
@@ -457,13 +457,30 @@ eval_binary :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		if query.type_of(lv) != .Number || query.type_of(rv) != .Number {
 			return ec_fail(ec, .Failed, "arithmetic operator requires numeric operands")
 		}
+		if e.binary_op == .Div {
+			q := query.as_f64(rv)
+			if q == 0 {
+				_ = query.fail(h, .Zero_Divisor, .Divide, lv, rv)
+				return ec_fail_heap(ec)
+			}
+			p := query.as_f64(lv)
+			if math.is_inf(p, 0) && math.is_inf(q, 0) && lv.kind != .Double && rv.kind != .Double {
+				dv, dst := query.num_div(h, lv, rv)
+				if dst != .Ok {
+					return ec_fail_heap(ec)
+				}
+				res := query.double_value(query.as_f64(dv))
+				query.release(h, dv)
+				return res, true
+			}
+			return query.double_value(p / q), true
+		}
 		out: query.Value
 		st: query.Status
 		#partial switch e.binary_op {
 		case .Add: out, st = query.num_add(h, lv, rv)
 		case .Sub: out, st = query.num_sub(h, lv, rv)
 		case .Mul: out, st = query.num_mul(h, lv, rv)
-		case .Div: out, st = query.num_div(h, lv, rv)
 		case .Mod: out, st = query.num_rem(h, lv, rv, truncate = false)
 		}
 		if st != .Ok {
@@ -497,14 +514,14 @@ eval_binary :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		return out, true
 
 	case .Eq, .Ne:
-		eq, est := sql_equal(h, lv, rv)
+		eq, est := sql_equal(h, lv, rv, &ec.saw_str_num_cmp)
 		if est != .Ok {
 			return ec_fail_heap(ec)
 		}
 		return query.bool_value(eq if e.binary_op == .Eq else !eq), true
 
 	case .Lt, .Le, .Gt, .Ge:
-		cmp, valid, cst := sql_compare_non_null(h, lv, rv)
+		cmp, valid, cst := sql_compare_non_null(h, lv, rv, &ec.saw_str_num_cmp)
 		if cst != .Ok {
 			return ec_fail_heap(ec)
 		}

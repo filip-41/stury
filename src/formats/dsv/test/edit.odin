@@ -847,3 +847,116 @@ dsv_edit_comment_prefix_in_non_first_column :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(res.bytes), "a,b\n\"#c0\",#c1\n")
 	}
 }
+
+@(test)
+dsv_edit_column_delete_reorder_and_reflow_add_rename :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// 1. Table-wide column delete (`del(.b)` on all rows) removes column `b` from header and rows.
+	{
+		src := transmute([]u8)string("a,b,c\n1,2,3\n4,5,6\n")
+		doc, err := dsv.build(src, .Csv, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: dsv.Overlay
+		testing.expect_value(t, dsv.edit_init(&ov, &doc, alloc), nil)
+		defer dsv.edit_destroy(&ov)
+		testing.expect_value(t, edit.del_path(&ov, {tape.Index(0), tape.Name("b")}), nil)
+		testing.expect_value(t, edit.del_path(&ov, {tape.Index(1), tape.Name("b")}), nil)
+
+		spliced, res, cerr := dsv.commit_document(&ov, .Csv, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer tape.destroy_document(&spliced)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "a,c\n1,3\n4,6\n")
+
+		fresh, ferr := dsv.build(res.bytes, .Csv, {}, alloc)
+		testing.expect_value(t, ferr, nil)
+		defer tape.destroy_document(&fresh)
+		testing.expect_value(t, len(spliced.nodes), len(fresh.nodes))
+	}
+
+	// 2. Table-wide column reorder (`{b, a}` on all rows) reorders header and rows.
+	{
+		src := transmute([]u8)string("a,b\n1,2\n3,4\n")
+		doc, err := dsv.build(src, .Csv, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: dsv.Overlay
+		testing.expect_value(t, dsv.edit_init(&ov, &doc, alloc), nil)
+		defer dsv.edit_destroy(&ov)
+		root_h, _ := edit.ensure_root(&ov)
+
+		b0, _ := edit.new_node(&ov, edit.val_string("2"))
+		a0, _ := edit.new_node(&ov, edit.val_string("1"))
+		e0 := [2]edit.Object_Entry{{key = "b", value = b0}, {key = "a", value = a0}}
+		_, e_r0 := edit.set_element(&ov, root_h, 0, edit.val_object(e0[:]))
+		testing.expect_value(t, e_r0, nil)
+
+		b1, _ := edit.new_node(&ov, edit.val_string("4"))
+		a1, _ := edit.new_node(&ov, edit.val_string("3"))
+		e1 := [2]edit.Object_Entry{{key = "b", value = b1}, {key = "a", value = a1}}
+		_, e_r1 := edit.set_element(&ov, root_h, 1, edit.val_object(e1[:]))
+		testing.expect_value(t, e_r1, nil)
+
+		res, cerr := dsv.commit(&ov, .Csv, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "b,a\n2,1\n4,3\n")
+	}
+
+	// 3. Column add under `reflow = true` extends header cleanly; `reflow = false` still refuses `.Bad_Name`.
+	{
+		src := transmute([]u8)string("a,b\n1,2\n3,4\n")
+		doc, err := dsv.build(src, .Csv, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: dsv.Overlay
+		testing.expect_value(t, dsv.edit_init(&ov, &doc, alloc), nil)
+		defer dsv.edit_destroy(&ov)
+		_, e0 := edit.set_path(&ov, {tape.Index(0), tape.Name("c")}, edit.val_string("9"))
+		testing.expect_value(t, e0, nil)
+		_, e1 := edit.set_path(&ov, {tape.Index(1), tape.Name("c")}, edit.val_string("10"))
+		testing.expect_value(t, e1, nil)
+
+		_, no_ref_err := dsv.commit(&ov, .Csv, {reflow = false}, alloc)
+		ref, is_ref := no_ref_err.(edit.Refusal)
+		testing.expect(t, is_ref && ref.kind == .Bad_Name)
+
+		res, cerr := dsv.commit(&ov, .Csv, {reflow = true}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "a,b,c\n1,2,9\n3,4,10\n")
+	}
+
+	// 4. Column rename under `reflow = true` renames header cleanly; `reflow = false` still refuses `.Bad_Name`.
+	{
+		src := transmute([]u8)string("a,b\n1,2\n3,4\n")
+		doc, err := dsv.build(src, .Csv, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: dsv.Overlay
+		testing.expect_value(t, dsv.edit_init(&ov, &doc, alloc), nil)
+		defer dsv.edit_destroy(&ov)
+		r0_node, _ := tape.element(tape.Reader{doc = &doc}, tape.ROOT, 0)
+		r1_node, _ := tape.element(tape.Reader{doc = &doc}, tape.ROOT, 1)
+		r0_h, _ := edit.handle_for_base(&ov, r0_node)
+		r1_h, _ := edit.handle_for_base(&ov, r1_node)
+		testing.expect_value(t, edit.rename_member(&ov, r0_h, "a", "x"), nil)
+		testing.expect_value(t, edit.rename_member(&ov, r1_h, "a", "x"), nil)
+
+		_, no_ref_err := dsv.commit(&ov, .Csv, {reflow = false}, alloc)
+		ref, is_ref := no_ref_err.(edit.Refusal)
+		testing.expect(t, is_ref && ref.kind == .Bad_Name)
+
+		res, cerr := dsv.commit(&ov, .Csv, {reflow = true}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "x,b\n1,2\n3,4\n")
+	}
+}

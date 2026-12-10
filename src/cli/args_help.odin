@@ -184,7 +184,7 @@ root_flag_group :: proc "contextless" (f: Comp_Flag) -> Root_Help_Group {
 	case "to", "compact-output", "indent", "tab", "sort-keys", "ascii-output",
 	     "color-output", "monochrome-output", "raw-output", "join-output",
 	     "raw-output0", "unbuffered", "binary",
-	     "compress", "compress-level", "root",
+	     "compress", "compress-level", "root", "facts",
 	     "out-delimiter", "out-comment", "out-no-header", "crlf", "grow-header":
 		return .Output
 	case "from-file", "library-path", "arg", "argjson", "rawfile", "slurpfile",
@@ -294,7 +294,7 @@ write_cmd_table :: proc(w: io.Writer, heading: string, cmds: []Comp_Cmd, width: 
 	return true
 }
 
-write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Schema_Verb.None, width := 0, use_tty := false) -> bool {
+write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Schema_Verb.None, width := 0, use_tty := false, topic := Help_Topic.None) -> bool {
 	if short {
 		#partial switch cmd {
 		case .Check:
@@ -370,6 +370,13 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 			return write_wrapped_lines(w, HELP_SCHEMA_DIFF_FOOT, eff_w)
 		}
 	case .Run:
+		switch topic {
+		case .None:
+		case .Sql:      return write_wrapped_lines(w, HELP_SQL, eff_w)
+		case .Jsonpath: return write_wrapped_lines(w, HELP_JSONPATH, eff_w)
+		case .Xpath:    return write_wrapped_lines(w, HELP_XPATH, eff_w)
+		case .Css:      return write_wrapped_lines(w, HELP_CSS, eff_w)
+		}
 		if !write_wrapped_lines(w, HELP_MAIN_HEAD, eff_w) { return false }
 		if !write_cmd_table(w, "Subcommands:\n", COMP_SUBCOMMANDS[:], eff_w) { return false }
 		if !write_scope_flags(w, .Root, eff_w) { return false }
@@ -387,6 +394,7 @@ HELP_MAIN_HEAD :: "stury - JSON, JSONC, JSON5, TOML, XML, CSV/TSV, CBOR, YAML, H
         stury --css [options] <selector> [file...]
         stury <subcommand> [options] ...
         stury help [subcommand]
+        stury help <sql|jsonpath|xpath|css>
         stury help schema <infer|sample|odin|check|diff>
 `
 
@@ -399,6 +407,7 @@ HELP_MAIN_FOOT :: `Notes:
 @(private = "file")
 HELP_CHECK_HEAD :: `Usage: stury check [options] [file...]
        stury check --filter <expr> [--jsonpath|--sql] --schema <file>
+       stury check -f --filter FILTER_FILE --schema FILE
 `
 
 @(private = "file")
@@ -470,4 +479,88 @@ Run a persistent line-delimited JSON (NDJSON) server over a local Unix domain so
 
 @(private = "file")
 HELP_SERVE_FOOT :: `Note: Binds owner-only (0600) and denies file paths, jq imports, and external $ref loads unless --allow-files is passed.
+`
+
+@(private = "file")
+HELP_SQL :: `Usage: stury --sql [options] <sql> [file...]
+Run stateless SQL queries over JSON, NDJSON, CSV/TSV, Parquet, Arrow, XLSX/ODS,
+YAML, TOML, XML, HTML, CBOR, and MessagePack inputs.
+
+Tables & bindings:
+  _ or input        Default input table (array of rows or record stream)
+  'path/to/file'    Load another file as a table (disable with --no-file-refs)
+  --with NAME=PATH  Bind a named table for JOINs and CTEs
+
+Key options:
+  --permissive      Treat unknown column names as NULL instead of an error
+  --infer           Infer numeric/boolean/null types in CSV/TSV/XML/HTML
+  --to <fmt>        Output as json, ndjson, csv, tsv, table, markdown, parquet
+  --arg / --argjson Bind $name parameters in SQL expressions
+  -f, --from-file   Read the SQL query from a file
+
+Examples:
+  stury --sql 'SELECT id, name FROM _ WHERE active = true' users.ndjson
+  stury --sql --to table 'SELECT k, count(*) AS n FROM _ GROUP BY k' data.csv
+`
+
+@(private = "file")
+HELP_JSONPATH :: `Usage: stury --jsonpath [options] <jsonpath> [file...]
+Evaluate RFC 9535 JSONPath queries across any supported structured data format.
+
+Syntax highlights:
+  $.a.b, $['a']     Child member selection
+  $[0], $[0:5:2]    Array index and slice selection
+  $[*], $..name     Wildcard and recursive descendant search
+  $[?@.price < 10]  Filter expressions with length(), count(), match(), search()
+
+Key options:
+  --from / --to     Select input and output formats (or table / markdown)
+  -r, --raw-output  Print matched strings without JSON quotes
+  --where           Annotate each matched value with its source location
+  -f, --from-file   Read the JSONPath expression from a file
+
+Examples:
+  stury --jsonpath '$.items[?@.stock > 0].name' -r catalog.json
+  stury --jsonpath '$..email' config.yaml
+`
+
+@(private = "file")
+HELP_XPATH :: `Usage: stury --xpath [options] <xpath> [file...]
+Evaluate W3C XPath 1.0 expressions over XML and HTML documents.
+
+Syntax highlights:
+  /root/item        Absolute and relative location paths
+  //a[@href]        Descendant axis and attribute predicates
+  string(.), text() Node-set, string, number, and boolean functions
+  ns:elem           Prefixed names bound with --xpath-ns PREFIX=URI
+
+Key options:
+  --xpath-ns P=URI  Bind XML namespace prefix for XPath name tests (repeatable)
+  --from xml|html   Force XML or HTML parsing for stdin
+  -r, --raw-output  Output matched text without JSON quotes
+  --to <fmt>        Format results as json, csv, table, markdown, xml, etc.
+
+Examples:
+  stury --xpath '//item[@active="true"]/name/text()' -r catalog.xml
+  stury --xpath --xpath-ns a=http://www.w3.org/2005/Atom '//a:title' feed.xml
+`
+
+@(private = "file")
+HELP_CSS :: `Usage: stury --css [options] <selector> [file...]
+Query HTML and XML documents with CSS selectors and optional display functions.
+
+Syntax highlights:
+  div.card > a      Type, class, ID, attribute, and combinator selectors
+  li:nth-child(2n)  Structural and state pseudo-classes (:first-child, :not())
+  a attr{href}      Display functions: text{}, attr{name}, json{}, html{}
+
+Key options:
+  --from html|xml   Force HTML or XML parsing for stdin
+  -r, --raw-output  Output extracted strings without JSON quotes
+  --to <fmt>        Format results as json, ndjson, csv, table, markdown, etc.
+  -f, --from-file   Read the CSS selector from a file
+
+Examples:
+  stury --css 'article h2 text{}' -r page.html
+  stury --css 'a[href] attr{href}' -r index.html
 `

@@ -648,6 +648,101 @@ parquet_lz4_raw_all_null_roundtrip :: proc(t: ^testing.T) {
 	testing.expect_value(t, doc.nodes[v0].kind, tape.Kind.Null)
 }
 
+// Pyarrow/liblz4 emits a 1-byte `{0x00}` block when compressing 0-byte all-null `LZ4_RAW`
+// Dictionary_Page and Data_Page_V2 payloads; accept `{0x00}` and reject `{0x01}`.
+@(test)
+parquet_lz4_raw_pyarrow_empty_one_byte_block :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	build_lz4_all_null :: proc(dict_payload, v2_vals_payload: []u8) -> []u8 {
+		schema := []parquet.Schema_Element{
+			{name = "schema", repetition = .None, converted = .None, num_children = 1, has_children = true},
+			{name = "x", has_type = true, phys_type = .Int32, repetition = .Optional, converted = .None},
+		}
+		pages := make([dynamic]u8)
+		defer delete(pages)
+
+		// Dictionary_Page: uncomp = 0, comp = len(dict_payload), num_values = 0.
+		dict_rel := i64(len(pages))
+		{
+			last := i16(0)
+			tw_i32(&pages, &last, 1, i32(parquet.Page_Type.Dictionary_Page))
+			tw_i32(&pages, &last, 2, 0)
+			tw_i32(&pages, &last, 3, i32(len(dict_payload)))
+			tw_fh(&pages, &last, 7, 12)
+			dl := i16(0)
+			tw_i32(&pages, &dl, 1, 0)
+			tw_i32(&pages, &dl, 2, i32(parquet.Encoding.Plain))
+			append(&pages, 0, 0)
+			append(&pages, ..dict_payload)
+		}
+
+		// Data_Page_V2: 2 all-null values, def_levels = RLE [0, 0], vals uncomp = 0, comp = len(v2_vals_payload).
+		data_rel := i64(len(pages))
+		defs := [2]u32{0, 0}
+		def_bytes := make_rle_u32(defs[:], 1)
+		defer delete(def_bytes)
+		{
+			last := i16(0)
+			tw_i32(&pages, &last, 1, i32(parquet.Page_Type.Data_Page_V2))
+			tw_i32(&pages, &last, 2, i32(len(def_bytes)))
+			tw_i32(&pages, &last, 3, i32(len(def_bytes) + len(v2_vals_payload)))
+			tw_fh(&pages, &last, 8, 12)
+			dl := i16(0)
+			tw_i32(&pages, &dl, 1, 2)
+			tw_i32(&pages, &dl, 2, 2)
+			tw_i32(&pages, &dl, 3, 2)
+			tw_i32(&pages, &dl, 4, i32(parquet.Encoding.Rle_Dictionary))
+			tw_i32(&pages, &dl, 5, i32(len(def_bytes)))
+			tw_i32(&pages, &dl, 6, 0)
+			tw_bool(&pages, &dl, 7, true)
+			append(&pages, 0, 0)
+			append(&pages, ..def_bytes)
+			append(&pages, ..v2_vals_payload)
+		}
+
+		chunks := [1]Raw_Column_Spec{{
+			elem       = schema[1],
+			path       = {"x"},
+			codec      = .Lz4_Raw,
+			num_values = 2,
+			pages      = pages[:],
+			has_dict   = true,
+			dict_rel   = dict_rel,
+			data_rel   = data_rel,
+		}}
+		return assemble_parquet_file(schema, 2, chunks[:])
+	}
+
+	z0 := [1]u8{0x00}
+	z1 := [1]u8{0x01}
+
+	// Valid pyarrow 1-byte `{0x00}` empty blocks in both Dictionary_Page and Data_Page_V2.
+	pq_ok := build_lz4_all_null(z0[:], z0[:])
+	defer delete(pq_ok)
+	testing.expect_value(t, parquet.validate(pq_ok), nil)
+	doc, berr := parquet.build(pq_ok)
+	testing.expect_value(t, berr, nil)
+	defer parquet.destroy(&doc)
+	jout, _, jerr := json.write(&doc)
+	testing.expect_value(t, jerr, nil)
+	defer delete(jout)
+	testing.expect_value(t, string(jout), `[{"x":null},{"x":null}]`)
+
+	// Negative: `{0x01}` in Dictionary_Page must fail.
+	pq_bad_dict := build_lz4_all_null(z1[:], z0[:])
+	defer delete(pq_bad_dict)
+	testing.expect(t, parquet.validate(pq_bad_dict) != nil)
+	_, bad_d_err := parquet.build(pq_bad_dict)
+	testing.expect(t, bad_d_err != nil)
+
+	// Negative: `{0x01}` in Data_Page_V2 must fail.
+	pq_bad_v2 := build_lz4_all_null(z0[:], z1[:])
+	defer delete(pq_bad_v2)
+	testing.expect(t, parquet.validate(pq_bad_v2) != nil)
+	_, bad_v2_err := parquet.build(pq_bad_v2)
+	testing.expect(t, bad_v2_err != nil)
+}
+
 // `validate`, `build`, `scan`, `write`, and `from_rules_description` return `Out_Of_Memory` cleanly under `nil_allocator`.
 @(test)
 parquet_nil_allocator_oom_safety :: proc(t: ^testing.T) {

@@ -152,7 +152,7 @@ measure :: proc "contextless" (d: ^Dtd, i: u32, nest: int) -> (size: u64, flags:
 			continue
 		case '&':
 			if intrinsics.ptr_sub(end, q) >= 2 && q[1] == '#' {
-				n, k, dt := reference_slow(q, end)
+				n, k, dt := reference_slow(q, end, d.xml_11)
 				if k != .None {
 					return 0, {}, .Bad_Char if k == .Truncated else k, .Reference if k == .Truncated else dt
 				}

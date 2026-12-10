@@ -209,7 +209,7 @@ copy_value_to_heap :: proc(dst_h, src_h: ^query.Heap, v: query.Value) -> (out: q
 }
 
 @(private = "file")
-merge_algebraic_acc :: proc(dst_h, src_h: ^query.Heap, dacc, sacc: ^Agg_Acc) -> Run_End {
+merge_algebraic_acc :: proc(dst_h, src_h: ^query.Heap, dacc, sacc: ^Agg_Acc, err_msg: ^string = nil) -> Run_End {
 	if dacc.spec.kind != sacc.spec.kind || dacc.spec.is_distinct || sacc.spec.is_distinct {
 		return .Failed
 	}
@@ -307,6 +307,13 @@ merge_algebraic_acc :: proc(dst_h, src_h: ^query.Heap, dacc, sacc: ^Agg_Acc) -> 
 			return map_heap_end(dst_h)
 		}
 		if !valid {
+			if query.type_of(sv) != .Number || query.type_of(dacc.ext_val) != .Number {
+				query.release(dst_h, sv)
+				if err_msg != nil && err_msg^ == "" {
+					err_msg^ = "MIN/MAX cannot compare mixed types"
+				}
+				return .Failed
+			}
 			jc, jst := query.compare(dst_h, sv, dacc.ext_val, query.JSON_ORDER)
 			if jst != .Ok {
 				query.release(dst_h, sv)
@@ -332,9 +339,9 @@ merge_algebraic_acc :: proc(dst_h, src_h: ^query.Heap, dacc, sacc: ^Agg_Acc) -> 
 			return .Exceeded
 		}
 		sms := sacc.med
-		dms.not_int = dms.not_int || sms.not_int
-		dms.has_nan = dms.has_nan || sms.has_nan
 		if !dms.use_exact && !sms.use_exact {
+			dms.not_int = dms.not_int || sms.not_int
+			dms.has_nan = dms.has_nan || sms.has_nan
 			if dms.f64s.allocator.procedure == nil {
 				dms.f64s.allocator = alloc
 			}
@@ -347,6 +354,8 @@ merge_algebraic_acc :: proc(dst_h, src_h: ^query.Heap, dacc, sacc: ^Agg_Acc) -> 
 		if !spill_median_to_exact(dst_h, dacc) {
 			return .Exceeded
 		}
+		dms.not_int = dms.not_int || sms.not_int
+		dms.has_nan = dms.has_nan || sms.has_nan
 		if sms.use_exact {
 			if rerr := reserve(&dms.exact, len(dms.exact) + len(sms.exact)); rerr != nil {
 				return .Exceeded
@@ -384,7 +393,7 @@ merge_algebraic_acc :: proc(dst_h, src_h: ^query.Heap, dacc, sacc: ^Agg_Acc) -> 
 // Supports both same-heap and cross-heap merges (`dst.h != src.h`), preserving exact integer-overflow
 // promotion to double, earliest-seen key insertion order, earliest sample rows, and earliest MIN/MAX ties.
 @(private)
-group_table_merge :: proc(dst, src: ^Group_Table) -> Run_End {
+group_table_merge :: proc(dst, src: ^Group_Table, err_msg: ^string = nil) -> Run_End {
 	if src == nil || len(src.entries) == 0 {
 		return .Done
 	}
@@ -462,7 +471,7 @@ group_table_merge :: proc(dst, src: ^Group_Table) -> Run_End {
 				return .Failed
 			}
 			for &dacc, ai in de.aggs {
-				if mend := merge_algebraic_acc(dst_h, src_h, &dacc, &se.aggs[ai]); mend != .Done {
+				if mend := merge_algebraic_acc(dst_h, src_h, &dacc, &se.aggs[ai], err_msg); mend != .Done {
 					return mend
 				}
 			}

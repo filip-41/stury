@@ -201,7 +201,7 @@ spell_overlay_value :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, style: tape.
 		}
 	}
 
-	mat_opts := edit.Materialize_Options{flags = {.Skip_Root_Tags}} if skip_root_tags else edit.Materialize_Options{}
+	mat_opts := edit.Materialize_Options{flags = {.Skip_Root_Tags, .Skip_Root_Directives}} if skip_root_tags else edit.Materialize_Options{}
 	tmp_doc := edit.materialize_subtree(cx.ov, h, tape.NO_NODE, mat_opts, cx.a) or_return
 	defer tape.destroy_document(&tmp_doc)
 	step_ind := u8(0) if style == .Flow else (u8(cx.opts.indent) if cx.opts.indent > 0 else 2)

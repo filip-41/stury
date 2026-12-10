@@ -151,6 +151,9 @@ SPELLING_LAX :: u16(4)
 SPELLING_PLACED :: u16(8)
 // Set on `.String`/`.Plain` scalars known to be pure unescaped ASCII (< 0x80). Advisory: absence does not prove non-ASCII.
 SPELLING_ASCII :: u16(16)
+// Set on `.Number` nodes of `.Binary` formats (Parquet, Arrow) whose `src[lo:][:n]` holds exact ASCII decimal text
+// rather than binary-encoded bytes (reuses bit 4, outside `NUMBER_KIND = 0x000F`).
+BINARY_NUM_TEXT :: u16(1 << 4)
 SPELLING_SHARED :: u16(0x001F) // bits 0..4 reserved across formats; bits 5..10 free reserve; bits 11..15 format-defined
 #assert((SPELLING_DECODE | SPELLING_QUOTED | SPELLING_LAX | SPELLING_PLACED | SPELLING_ASCII) == SPELLING_SHARED)
 

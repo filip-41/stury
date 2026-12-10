@@ -140,7 +140,8 @@ test_rows_as_a_database_takes_them :: proc(t: ^testing.T) {
 	defer destroy(c)
 	expect_row(t, c, `{"b": -1, "at": "2024-03-01T10:00:00"}`, true)
 	expect_row(t, c, `{"b": 1, "at": "2024-03-01 10:00:00.25", "clock": "10:00:00", "tz": "2024-03-01T10:00:00+02:00"}`, true)
-	expect_row(t, c, `{"b": 1, "at": "2024-03-01", "tags": ["a", null]}`, true)
+	expect_row(t, c, `{"b": 1, "at": "2024-03-01T00:00:00", "tags": ["a", null]}`, true)
+	expect_row(t, c, `{"b": 1, "at": "2024-03-01", "tags": ["a", null]}`, false)
 	expect_row(t, c, `{"b": 1, "at": "2024-03-01T10:00:00", "code": 3, "other": 3}`, true)
 	expect_row(t, c, `{"b": 1, "at": "2024-03-01T10:00:00", "other": 1}`, false)
 	expect_row(t, c, `{"id": null, "b": 1, "at": "2024-03-01T10:00:00"}`, false)
@@ -308,23 +309,28 @@ test_zoneless_datetime_timestamp_and_time_reject_impossible_values :: proc(t: ^t
 	);`)
 	defer destroy(c)
 
-	// Valid calendar/clock values (with optional time, fractional seconds, and offset).
-	expect_row(t, c, `{"dt": "2026-03-15", "ts": "2026-12-31T23:59:59.125Z", "tm": "00:00"}`, true)
+	// Valid calendar/clock values (with required time, optional fractional seconds, and offset).
+	expect_row(t, c, `{"dt": "2026-03-15T00:00:00", "ts": "2026-12-31T23:59:59.125Z", "tm": "00:00"}`, true)
 	expect_row(t, c, `{"dt": "2026-01-01 08:30:05+02:00", "ts": "2026-06-30t12:00-0500", "tm": "23:59:59.5"}`, true)
+	expect_row(t, c, `{"dt": "2024-02-29T00:00:00", "ts": "2024-02-29T00:00:00", "tm": "00:00"}`, true)
 
-	// Impossible dates and clock times are rejected.
-	expect_row(t, c, `{"dt": "2026-14-35", "ts": "2026-01-01", "tm": "12:00"}`, false)
-	expect_row(t, c, `{"dt": "2026-00-10", "ts": "2026-01-01", "tm": "12:00"}`, false)
-	expect_row(t, c, `{"dt": "2026-01-00", "ts": "2026-01-01", "tm": "12:00"}`, false)
-	expect_row(t, c, `{"dt": "2026-01-32", "ts": "2026-01-01", "tm": "12:00"}`, false)
-	expect_row(t, c, `{"dt": "2026-01-01", "ts": "2026-01-01T24:00:00", "tm": "12:00"}`, false)
-	expect_row(t, c, `{"dt": "2026-01-01", "ts": "2026-01-01 12:60:00", "tm": "12:00"}`, false)
-	expect_row(t, c, `{"dt": "2026-01-01", "ts": "2026-01-01 12:00:60", "tm": "12:00"}`, false)
-	expect_row(t, c, `{"dt": "2026-01-01", "ts": "2026-01-01", "tm": "31:13"}`, false)
-	expect_row(t, c, `{"dt": "2026-01-01", "ts": "2026-01-01", "tm": "24:00"}`, false)
-	expect_row(t, c, `{"dt": "2026-01-01", "ts": "2026-01-01", "tm": "12:60"}`, false)
-	expect_row(t, c, `{"dt": "2026-01-01", "ts": "2026-01-01", "tm": "12:00:60"}`, false)
-	expect_row(t, c, `{"dt": "2026-01-01", "ts": "2026-01-01T12:00+25:00", "tm": "12:00"}`, false)
+	// Impossible dates, non-leap Feb 29, bare dates, and impossible clock times are rejected.
+	expect_row(t, c, `{"dt": "2024-02-30T00:00:00", "ts": "2026-01-01T00:00:00", "tm": "12:00"}`, false)
+	expect_row(t, c, `{"dt": "2023-02-29T00:00:00", "ts": "2026-01-01T00:00:00", "tm": "12:00"}`, false)
+	expect_row(t, c, `{"dt": "2024-04-31T00:00:00", "ts": "2026-01-01T00:00:00", "tm": "12:00"}`, false)
+	expect_row(t, c, `{"dt": "6353-08-31", "ts": "2026-01-01T00:00:00", "tm": "12:00"}`, false)
+	expect_row(t, c, `{"dt": "2026-14-35T00:00:00", "ts": "2026-01-01T00:00:00", "tm": "12:00"}`, false)
+	expect_row(t, c, `{"dt": "2026-00-10T00:00:00", "ts": "2026-01-01T00:00:00", "tm": "12:00"}`, false)
+	expect_row(t, c, `{"dt": "2026-01-00T00:00:00", "ts": "2026-01-01T00:00:00", "tm": "12:00"}`, false)
+	expect_row(t, c, `{"dt": "2026-01-32T00:00:00", "ts": "2026-01-01T00:00:00", "tm": "12:00"}`, false)
+	expect_row(t, c, `{"dt": "2026-01-01T00:00:00", "ts": "2026-01-01T24:00:00", "tm": "12:00"}`, false)
+	expect_row(t, c, `{"dt": "2026-01-01T00:00:00", "ts": "2026-01-01 12:60:00", "tm": "12:00"}`, false)
+	expect_row(t, c, `{"dt": "2026-01-01T00:00:00", "ts": "2026-01-01 12:00:60", "tm": "12:00"}`, false)
+	expect_row(t, c, `{"dt": "2026-01-01T00:00:00", "ts": "2026-01-01T00:00:00", "tm": "31:13"}`, false)
+	expect_row(t, c, `{"dt": "2026-01-01T00:00:00", "ts": "2026-01-01T00:00:00", "tm": "24:00"}`, false)
+	expect_row(t, c, `{"dt": "2026-01-01T00:00:00", "ts": "2026-01-01T00:00:00", "tm": "12:60"}`, false)
+	expect_row(t, c, `{"dt": "2026-01-01T00:00:00", "ts": "2026-01-01T00:00:00", "tm": "12:00:60"}`, false)
+	expect_row(t, c, `{"dt": "2026-01-01T00:00:00", "ts": "2026-01-01T12:00+25:00", "tm": "12:00"}`, false)
 
 	// Sampling from the compiled patterns produces valid calendar/clock values across seeds.
 	root := c.description.nodes[c.description.root]

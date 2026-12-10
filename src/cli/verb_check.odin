@@ -1,7 +1,6 @@
 package cli
 
 import "base:runtime"
-import "core:bytes"
 import "core:fmt"
 import "core:io"
 import "stury:engine"
@@ -212,7 +211,7 @@ check_stream_stdin :: proc(
 	cap_ci_errs := cap_errs if ci_rep != nil else 0
 	can_parallel := bl_filter == nil && .Parallel_Check_Lines in e.caps && !o.unbuffered && !qw.active && !o.skip_bad && cap_errs == 0
 	cur_runner := runner
-	ro := read_opts_of(o, sp, cur_runner)
+	ro := read_opts_of(o, sp, cur_runner, xml_transcoded = bs.transcoded)
 	is_json_pipe := fr == .Single
 	delim := u8(0x1e) if fr == .Seq else '\n'
 
@@ -322,7 +321,7 @@ check_stream_stdin :: proc(
 	}
 
 	if !st.had_records && st.worst == EXIT_OK {
-		if fr == .Single || (fr == .Lines && sc == nil && !o.skip_bad) {
+		if fr == .Single {
 			return report_empty_json_check(o, ci_rep, bl_filter, disp, stderr_w, alloc), false
 		}
 		if sc != nil && o.report == .Basic && ci_rep == nil {
@@ -380,12 +379,12 @@ check_one_file :: proc(
 	if cur_runner == nil && o.threads != 1 && fr == .Lines && len(src) >= CHECK_PARALLEL_MIN_BYTES && can_parallel {
 		cur_runner = ensure_lazy_pool(nil, lazy_pool, has_lazy_pool, o, i64(len(src)) if single_file else 0)
 	}
-	ro := read_opts_of(o, sp, cur_runner)
+	ro := read_opts_of(o, sp, cur_runner, xml_transcoded = v.transcoded)
 
 	file_lidx := tape.Line_Index{allocator = alloc}
 	defer tape.destroy_line_index(&file_lidx)
 
-	if e.family == .Json && (fr == .Single || (fr == .Lines && sc == nil && !o.skip_bad)) && len(bytes.trim_space(src)) == 0 {
+	if e.family == .Json && fr == .Single && is_empty_after_bom(src) {
 		return report_empty_json_check(o, ci_rep, bl_filter, disp, stderr_w, alloc), false
 	}
 	eff_fr := promote_single_framing(e, fr)
@@ -410,7 +409,7 @@ check_one_file :: proc(
 	}
 	if sc != nil {
 		prev_f := len(ci_rep.findings) if ci_rep != nil else 0
-		rc := check_bytes_schema(o, sc, disp, src, sp, 1, qw, osink, stderr_w, alloc, include_file = include_file, ci_rep = ci_rep, lidx = &file_lidx, bl_filter = bl_filter)
+		rc := check_bytes_schema(o, sc, disp, src, sp, 1, qw, osink, stderr_w, alloc, include_file = include_file, ci_rep = ci_rep, lidx = &file_lidx, bl_filter = bl_filter, xml_transcoded = v.transcoded)
 		note_check_unrecorded(ci_rep, cap_ci_errs, prev_f, rc, unrecorded_worst)
 		return rc, false
 	}

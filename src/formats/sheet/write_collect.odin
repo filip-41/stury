@@ -25,6 +25,26 @@ decode_key_text_owned :: proc(
 	return cloned, nil
 }
 
+@(private = "file", require_results)
+object_is_workbook :: proc(doc: ^tape.Document, r: tape.Reader, node: tape.Node_Index, allocator: runtime.Allocator) -> (is_wb: bool, err: Write_Error) {
+	c, p, cerr := tape.children(r, node, allocator)
+	if cerr != nil { return false, cerr }
+	if p != .Found { return false, ops_write.Refused{node, .Partial} }
+	defer tape.destroy_children(&c)
+
+	count := 0
+	for {
+		_, val, cp := tape.next_child(r, &c)
+		if cp == .Missing { break }
+		if cp != .Found { return false, ops_write.Refused{node, .Partial} }
+		count += 1
+		if doc.nodes[val].kind != .Array {
+			return false, nil
+		}
+	}
+	return count > 0, nil
+}
+
 @(private, require_results)
 collect_write_sheets :: proc(
 	doc: ^tape.Document,
@@ -40,13 +60,52 @@ collect_write_sheets :: proc(
 	if scerr != nil { return scerr }
 	defer delete(scratch)
 
+	target := root
+	known_workbook := false
+	if rn.kind == .Array {
+		if rn.spelling & tape.CONTAINER_PARTIAL != 0 {
+			return ops_write.Refused{root, .Partial}
+		}
+		// Unwrap a slurped single-element multi-sheet workbook `[{"S1":[...],"S2":[...]}]`
+		// when the sole element is a non-empty object whose members are all arrays.
+		ac, ap, acerr := tape.children(r, root, allocator)
+		if acerr != nil { return acerr }
+		if ap != .Found { return ops_write.Refused{root, .Partial} }
+		_, first_val, p1 := tape.next_child(r, &ac)
+		if p1 == .Not_Loaded {
+			tape.destroy_children(&ac)
+			return ops_write.Refused{root, .Partial}
+		}
+		is_single_obj := false
+		if p1 == .Found {
+			_, _, p2 := tape.next_child(r, &ac)
+			if p2 == .Not_Loaded {
+				tape.destroy_children(&ac)
+				return ops_write.Refused{root, .Partial}
+			}
+			if p2 == .Missing && doc.nodes[first_val].kind == .Object &&
+				doc.nodes[first_val].spelling & tape.CONTAINER_PARTIAL == 0 {
+				is_single_obj = true
+			}
+		}
+		tape.destroy_children(&ac)
+
+		if is_single_obj {
+			if object_is_workbook(doc, r, first_val, allocator) or_return {
+				target = first_val
+				rn = doc.nodes[target]
+				known_workbook = true
+			}
+		}
+	}
+
 	if rn.kind == .Array {
 		ws := Write_Sheet{
 			name    = strings.clone(default_name, allocator) or_return,
 			headers = make([dynamic]string, allocator),
 			rows    = make([dynamic]tape.Node_Index, allocator),
 		}
-		if err := collect_table_array(doc, root, sort_keys, &ws, &scratch, allocator); err != nil {
+		if err := collect_table_array(doc, target, sort_keys, &ws, &scratch, allocator); err != nil {
 			write_sheet_destroy(&ws, allocator)
 			return err
 		}
@@ -59,34 +118,18 @@ collect_write_sheets :: proc(
 
 	if rn.kind == .Object {
 		// Check whether every member is an `.Array` (multi-sheet workbook) vs a single object row.
-		c, p, cerr := tape.children(r, root, allocator)
-		if cerr != nil { return cerr }
-		if p != .Found { return ops_write.Refused{root, .Partial} }
-		defer tape.destroy_children(&c)
+		is_workbook := known_workbook || (object_is_workbook(doc, r, target, allocator) or_return)
 
-		member_count := 0
-		all_arrays := true
-		for {
-			_, val, cp := tape.next_child(r, &c)
-			if cp == .Missing { break }
-			if cp != .Found { return ops_write.Refused{root, .Partial} }
-			member_count += 1
-			if doc.nodes[val].kind != .Array {
-				all_arrays = false
-				break
-			}
-		}
-
-		if member_count > 0 && all_arrays {
-			c2, p2, cerr2 := tape.children(r, root, allocator)
+		if is_workbook {
+			c2, p2, cerr2 := tape.children(r, target, allocator)
 			if cerr2 != nil { return cerr2 }
-			if p2 != .Found { return ops_write.Refused{root, .Partial} }
+			if p2 != .Found { return ops_write.Refused{target, .Partial} }
 			defer tape.destroy_children(&c2)
 
 			for {
 				key_n, val, cp := tape.next_child(r, &c2)
 				if cp == .Missing { break }
-				if cp != .Found { return ops_write.Refused{root, .Partial} }
+				if cp != .Found { return ops_write.Refused{target, .Partial} }
 				sname := decode_key_text_owned(doc, r, c2, key_n, val, &scratch, allocator) or_return
 				if len(sname) == 0 {
 					delete(sname, allocator)
@@ -116,7 +159,7 @@ collect_write_sheets :: proc(
 			headers = make([dynamic]string, allocator),
 			rows    = make([dynamic]tape.Node_Index, allocator),
 		}
-		if _, aerr := append(&ws.rows, root); aerr != nil {
+		if _, aerr := append(&ws.rows, target); aerr != nil {
 			write_sheet_destroy(&ws, allocator)
 			return aerr
 		}

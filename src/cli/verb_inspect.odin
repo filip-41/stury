@@ -155,7 +155,7 @@ run_inspect :: proc(
 		defer input_view_release(&v)
 
 		sp := inspect_detect_spec(&file_o, p, v.data, alloc)
-		ro := read_opts_of(&file_o, sp, runner)
+		ro := read_opts_of(&file_o, sp, runner, xml_transcoded = v.transcoded)
 		label := disp if multi else ""
 		json_bytes, ierr := engine.inspect_to_json(v.data, sp, ro, label, alloc)
 		if ierr != nil {

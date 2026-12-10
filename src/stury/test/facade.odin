@@ -227,9 +227,12 @@ doc_facts_comments_attributes_and_css :: proc(t: ^testing.T) {
 	testing.expect_value(t, haerr, nil)
 	defer stury.destroy(hattrs)
 	testing.expect_value(t, len(hattrs), 2)
-	svghits, svgok := stury.css(&hdoc, "svg[viewbox] > foreignobject")
+	svghits, svgok := stury.css(&hdoc, "svg[viewBox] > foreignObject")
 	testing.expect(t, svgok && len(svghits.matches) == 1)
 	defer stury.destroy(&svghits)
+	svg_ci_hits, svg_ci_ok := stury.css(&hdoc, "svg[viewbox] > foreignobject")
+	testing.expect(t, svg_ci_ok && len(svg_ci_hits.matches) == 0)
+	defer stury.destroy(&svg_ci_hits)
 	expect_jq(t, `[css("DIV.card > P")]`, transmute([]u8)string(`<!DOCTYPE html><html><body><div class="card"><p>ada</p></div></body></html>`), html.Spec.Html, {`["ada"]`})
 }
 

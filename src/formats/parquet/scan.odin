@@ -21,6 +21,7 @@ Decoded_RG :: struct {
 	cols:     [][]tape.Node,
 	row_mask: []bool,
 	kept_n:   int,
+	saw_date: bool,
 }
 
 @(private)
@@ -345,7 +346,7 @@ scan_filtered :: proc(
 
 	// Case A: `demand == nil` -> full tabular document containing surviving filtered rows.
 	if demand == nil {
-		return build_scan_full_doc(owned_src, f, ncols, key_nodes, decoded_rgs, total_surviving_rows, plan, opts, tolerated, allocator)
+		return build_scan_full_doc(owned_src, f, cols, key_nodes, decoded_rgs, total_surviving_rows, plan, opts, tolerated, allocator)
 	}
 
 	// Case B: Fast direct partial document for depth-2 table projections (`All`/`Index`/`Slice` -> `Name`s).

@@ -177,10 +177,14 @@ Walk :: struct($H: typeid, $LAX: bool) {
 	in_subset:      bool,
 	// Walking a respelled markup entity replacement text inside `dtd.bytes` rather than `base`.
 	in_stored:      bool,
-	// The XML declaration named `US-ASCII`.
+	// The XML declaration named a single-byte encoding (`US-ASCII`, `ISO-8859-1`, `windows-1252`) without transcoding, so every byte must be ASCII.
 	ascii_encoding:    bool,
-	// The XML declaration named a transcodable non-UTF-8 encoding (`ISO-8859-1`, `windows-1252`, `UTF-16`, `UTF-32`) in UTF-8 bytes.
+	// The XML declaration named a transcoded non-UTF-8 encoding (`ISO-8859-1`, `windows-1252`, `UTF-16`, `UTF-32`) in UTF-8 bytes.
 	declared_encoding: bool,
+	// Caller already transcoded the input from its declared non-UTF-8 encoding into UTF-8 (`Xml_Options.transcoded`).
+	transcoded:        bool,
+	// The XML declaration said `version="1.1"`.
+	xml_11:            bool,
 	// The XML declaration said `standalone="yes"`.
 	standalone:        bool,
 }
@@ -217,14 +221,15 @@ walk_document :: #force_inline proc "contextless" (src: []u8, lo: u64, $LAX: boo
 walk_init :: proc "contextless" (w: ^Walk($H, $LAX), opts: tape.Options, limit, steps: u64, stack: [^]Frame = nil) {
 	x, _ := opts.format.(tape.Xml_Options)
 	w^ = {
-		stack     = stack,
-		room      = WALK_LEVELS,
-		limit     = min(limit, MAX_LEVELS),
-		steps     = steps,
-		expansion = opts.budget.expansion,
-		tier      = kernel.tier(),
-		unread    = .Unread_Entity in opts.tolerate,
-		infer     = x.infer,
+		stack      = stack,
+		room       = WALK_LEVELS,
+		limit      = min(limit, MAX_LEVELS),
+		steps      = steps,
+		expansion  = opts.budget.expansion,
+		tier       = kernel.tier(),
+		unread     = .Unread_Entity in opts.tolerate,
+		infer      = x.infer,
+		transcoded = x.transcoded,
 	}
 }
 

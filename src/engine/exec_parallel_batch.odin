@@ -95,7 +95,7 @@ eval_record_batch_par_impl :: proc(
 			d, berr := build(raw, j.dec.spec, w_ro, lalloc)
 			if berr != nil {
 				sb.err = .No_Memory if is_alloc_err(berr) else .Read_Error
-				sb.read_err = berr
+				sb.read_err = adjust_err_offset(berr, r_info.lo)
 				return
 			}
 			doc_val, built_doc = d, true
@@ -365,7 +365,7 @@ eval_record_batch_merge_par :: proc(
 				doc_val, berr := build(raw, dec.spec, w_ro, opts.allocator)
 				if berr != nil {
 					bad := r_info
-					bad.err = berr
+					bad.err = adjust_err_offset(berr, r_info.lo)
 					if !handle_bad_record(opts, src, bad, &res) {
 						return res
 					}

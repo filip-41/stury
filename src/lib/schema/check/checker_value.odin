@@ -46,6 +46,9 @@ check_value :: proc(
 
 	ok := eval_value_record(&h, 0, v, 0)
 	if !ok && !h.failed { h.failed = true }
+	if len(plan.sql_checks) > 0 && h.fatal == .None && (sink != nil || !h.failed) {
+		sql_check_value(&h, v)
+	}
 	if sink != nil { order_entries(sink, from) }
 	return finish_result(&h, nil, is_mem_refused(opts.budget.memory, &rb), allocator)
 }

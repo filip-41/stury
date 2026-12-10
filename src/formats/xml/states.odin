@@ -110,10 +110,16 @@ st_attributes :: #force_no_inline proc "preserve/none" (p, end: [^]u8, e: u64, w
 		r: Run
 		switch v[0] {
 		case '"':
-			aq, ok := attr_short(v[1:], end, '"')
+			aq, ok := v[1:], false
+			if intrinsics.expect(!w.xml_11, true) {
+				aq, ok = attr_short(v[1:], end, '"')
+			}
 			r = {q = aq} if ok else run(w, aq, end, .Attr, '"')
 		case '\'':
-			aq, ok := attr_short(v[1:], end, '\'')
+			aq, ok := v[1:], false
+			if intrinsics.expect(!w.xml_11, true) {
+				aq, ok = attr_short(v[1:], end, '\'')
+			}
 			r = {q = aq} if ok else run(w, aq, end, .Attr, '\'')
 		case:
 			return fault(w, hs, v, .Bad_Char, .Quote)

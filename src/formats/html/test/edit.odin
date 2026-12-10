@@ -833,4 +833,29 @@ html_edit_regression_fixes :: proc(t: ^testing.T) {
 	}
 }
 
+@(test)
+multi_run_text_direct_overlay_guard_and_indexed_edit :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// 1. Direct overlay delta deleting `#text` and inserting `#text` on a multi-run element (`<p>a<b>b</b>c</p>`)
+	// must be refused with `.Text_Markup`.
+	_, err := edited("<p>a<b>b</b>c</p>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		hp := edit.handle_for_base(ov, at_node(d, "p")) or_return
+		edit.del_member(ov, hp, tape.TEXT_KEY) or_return
+		_, ierr := edit.insert_member(ov, hp, 0, tape.TEXT_KEY, edit.val_string("replaced"))
+		return ierr
+	})
+	expect_refusal(t, err, .Text_Markup)
+
+	// 2. Editing a single indexed `#text` run (`."#text"[0]`) preserves sibling elements and remaining text runs.
+	out, ok_err := edited("<p>a<b>b</b>c</p>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		t0 := at_node(d, "p", tape.TEXT_KEY)
+		ht := edit.handle_for_base(ov, t0) or_return
+		return edit.set(ov, ht, edit.val_string("X"))
+	})
+	testing.expect_value(t, ok_err, nil)
+	testing.expect_value(t, out, "<p>X<b>b</b>c</p>")
+}
+
 

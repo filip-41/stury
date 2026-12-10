@@ -116,6 +116,12 @@ Requires :: struct {
 	keyword: string,
 }
 
+@(private)
+Xml_Global_Rec :: struct {
+	name:    string,
+	rec_idx: i32,
+}
+
 // A self-contained, thread-safe compiled schema check plan. Read-only after `compile` except for the mutex-guarded
 // lazy regex automaton cache in `arena`.
 Plan :: struct {
@@ -127,13 +133,20 @@ Plan :: struct {
 	slots:       []u32,
 	root:        ^Record, // `&records[1]`: `root[-1]` is the root record, `root[0]` is `.End{NO_KEY}`
 	nothing:     i32,     // `b` offset (1 past record) of the trivial accept-everything record
-	target_ns:      string,                  // XML Schema `targetNamespace` (empty for JSON Schema / DDL / no-namespace XSD)
-	attr_blocks:    []i32,                   // per-record `1 + rec_idx` of compiled XML attribute object block (`nil` when plan has no attrs)
-	content_models: []rules.Xml_Content_Model, // arena-owned ordered XML content models (`nil` on JSON/DDL/YAML)
-	cm_blocks:      []i32,                   // per-record `1 + cm_idx` into `content_models` (`nil` when plan has no ordered models)
-	has_attrs:      bool,                    // true when any record in this plan carries compiled XML `attributes`
-	has_cms:        bool,                    // true when any record or factor in this plan carries an XML content model
-	has_xml_rules:  bool,                    // true when `len(target_ns) > 0 || has_cms` (precomputed for `checker_start`)
+	target_ns:        string,                    // XML Schema `targetNamespace` (empty for JSON Schema / DDL / no-namespace XSD)
+	attr_blocks:      []i32,                     // per-record `1 + rec_idx` of compiled XML attribute object block (`nil` when plan has no attrs)
+	content_models:   []rules.Xml_Content_Model, // arena-owned ordered XML content models (`nil` on JSON/DDL/YAML)
+	cm_blocks:        []i32,                     // per-record `1 + cm_idx` into `content_models` (`nil` when plan has no ordered models)
+	attr_wildcards:   []rules.Xml_Wildcard,      // arena-owned constrained XML `anyAttribute` wildcards (`nil` when absent)
+	attr_wc_blocks:   []i32,                     // per-attr-record `1 + wc_idx` into `attr_wildcards` (`nil` when absent)
+	xml_global_elems: []Xml_Global_Rec,          // arena-owned global XML element declarations for strict/lax wildcards
+	xml_global_attrs: []Xml_Global_Rec,          // arena-owned global XML attribute declarations for strict/lax wildcards
+	sql_checks:       []Sql_Check_Plan,          // arena-owned cross-column DDL CHECK rules (`nil` when absent)
+	sql_cols:         []string,                  // deduplicated top-level column names referenced by `sql_checks`
+	sql_row_depth:    u8,                        // 0 for single-row object, 1 for `as_array` of rows
+	has_attrs:        bool,                      // true when any record in this plan carries compiled XML `attributes`
+	has_cms:          bool,                      // true when any record or factor in this plan carries an XML content model
+	has_xml_rules:    bool,                      // true when `len(target_ns) > 0 || has_cms || len(attr_wildcards) > 0`
 	arena:       mem.Dynamic_Arena,
 	arena_ready: bool,
 	allocator:   runtime.Allocator,
@@ -167,6 +180,7 @@ plan_destroy :: proc(p: ^Plan) {
 		delete(p.slots, p.allocator)
 		delete(p.attr_blocks, p.allocator)
 		delete(p.cm_blocks, p.allocator)
+		delete(p.attr_wc_blocks, p.allocator)
 	}
 	if p.arena_ready { mem.dynamic_arena_destroy(&p.arena) }
 	p^ = {}
@@ -252,6 +266,11 @@ compile :: proc(d: ^rules.Description, allocator := context.allocator) -> (p: Pl
 			if len(xext.content_models) > 0 {
 				init_plan_content_models(&b, arena, xext.content_models)
 			}
+			if len(xext.attr_wildcards) > 0 {
+				init_plan_attr_wildcards(&b, arena, xext.attr_wildcards)
+			}
+		} else if sext, is_sql_ext := d.ext.(rules.Sql_Table_Ext); is_sql_ext && len(sext.checks) > 0 {
+			init_plan_sql_checks(&b, arena, sext.checks, d.nodes[d.root].array >= 0)
 		}
 		if b.err.kind == .None {
 			work := conjoin_description(&b, d, arena, tables, allocator)
@@ -259,6 +278,17 @@ compile :: proc(d: ^rules.Description, allocator := context.allocator) -> (p: Pl
 				p.nothing = checked_block(&b, &work, arena, block_key(typeid_of(rules.Array), -1, 0), nil, rules.NONE, ITEMS[:])
 				fill_checked(&b, &work, arena, 0, work.root, "", nil)
 				fill_pending(&b, &work, arena)
+				if xext, is_xml_ext := d.ext.(rules.Xml_Schema_Ext); is_xml_ext && b.err.kind == .None {
+					if len(xext.global_elements) > 0 {
+						compile_xml_global_decls(&b, &work, arena, xext.global_elements, &p.xml_global_elems)
+					}
+					if len(xext.global_attrs) > 0 && b.err.kind == .None {
+						compile_xml_global_decls(&b, &work, arena, xext.global_attrs, &p.xml_global_attrs)
+					}
+					if b.err.kind == .None {
+						fill_pending(&b, &work, arena)
+					}
+				}
 			}
 			work.anchors, work.roots, work.bases, work.names = {}, {}, {}, nil
 			rules.description_destroy_shallow(&work)
@@ -384,9 +414,11 @@ Builder :: struct {
 	resolve_words: [dynamic]string,
 	nothing_stack: [dynamic]Nothing_Frame,
 	eval_queue:    [dynamic]Eval_Work,
-	attr_blocks:   map[i32]i32, // record index -> 1 + attribute object block record index (empty on JSON/DDL)
-	obj_cms:       map[i32]i32, // `Description.objects` index -> 1 + content model index (empty on JSON/DDL)
-	cm_blocks:     map[i32]i32, // record index -> 1 + content model index (empty on JSON/DDL)
+	attr_blocks:    map[i32]i32, // record index -> 1 + attribute object block record index (empty on JSON/DDL)
+	obj_cms:        map[i32]i32, // `Description.objects` index -> 1 + content model index (empty on JSON/DDL)
+	cm_blocks:      map[i32]i32, // record index -> 1 + content model index (empty on JSON/DDL)
+	obj_attr_wcs:   map[i32]i32, // `Description.objects` index -> 1 + attr wildcard index (empty on JSON/DDL)
+	attr_wc_blocks: map[i32]i32, // attr-block record index -> 1 + attr wildcard index (empty on JSON/DDL)
 	nest:          int,
 	merged:       int, // members held by the objects `conjoin_objects` made
 	err:          Compile_Error,
@@ -468,6 +500,18 @@ plan_finish :: proc(b: ^Builder, tables_arena: ^mem.Dynamic_Arena, tables_alive:
 		p.cm_blocks = cb
 		p.has_cms = true
 	}
+	if len(b.attr_wc_blocks) > 0 {
+		wb, werr := make([]i32, len(b.records), p.allocator)
+		if werr != nil {
+			delete(slots, p.allocator)
+			refuse_plan(b, .No_Memory)
+			return
+		}
+		for rec_idx, wc_ref in b.attr_wc_blocks {
+			wb[rec_idx] = wc_ref
+		}
+		p.attr_wc_blocks = wb
+	}
 	// Release all compile-only tables before shrinking plan slices and allocating `solo`, keeping peak memory low.
 	mem.dynamic_arena_destroy(tables_arena)
 	tables_alive^ = false
@@ -516,7 +560,7 @@ plan_finish :: proc(b: ^Builder, tables_arena: ^mem.Dynamic_Arena, tables_alive:
 			if len(u.requires) > 0 {
 				ff += {.Has_Deps}
 			}
-			if m.members == 0 && u.additional == 0 && u.pattern == 0 && u.keys == 0 && .Counted not_in r.flags && len(u.requires) == 0 {
+			if m.members == 0 && u.additional == 0 && u.pattern == 0 && u.keys == 0 && .Counted not_in r.flags && len(u.requires) == 0 && len(p.sql_checks) == 0 {
 				if !has_xml_cms || len(p.cm_blocks) == 0 || p.cm_blocks[i] == 0 {
 					ff += {.Trivial_Object}
 				}
@@ -538,7 +582,7 @@ plan_finish :: proc(b: ^Builder, tables_arena: ^mem.Dynamic_Arena, tables_alive:
 		solo[2 * i].word = NO_KEY
 		solo[2 * i + 1] = Record{word = NO_KEY, meta = u32(i), kind = .End}
 	}
-	p.has_xml_rules = len(p.target_ns) > 0 || p.has_cms
+	p.has_xml_rules = len(p.target_ns) > 0 || p.has_cms || len(p.attr_wildcards) > 0
 	memo, merr := make([]u8, 2 * len(p.records), p.allocator)
 	if merr != nil {
 		refuse_plan(b, .No_Memory)

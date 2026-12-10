@@ -266,7 +266,7 @@ map_rule_to_parquet_type :: proc "contextless" (n: ^rules.Node, se: ^Schema_Elem
 			p := i32(n.scalar.precision)
 			sc := i32(n.scalar.scale)
 			se.phys_type = .Int32 if p <= 9 else .Int64 if p <= 18 else .Fixed_Len_Byte_Array
-			if se.phys_type == .Fixed_Len_Byte_Array { se.type_length = 16 }
+			if se.phys_type == .Fixed_Len_Byte_Array { se.type_length = 32 if p > 38 else 16 }
 			se.converted = .Decimal
 			se.precision, se.scale = p, sc
 			se.logical = {kind = .Decimal, precision = p, scale = sc}

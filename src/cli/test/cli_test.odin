@@ -582,13 +582,15 @@ stdout_errors_unbuffered_and_one_doc :: proc(t: ^testing.T) {
 		testing.expect_value(t, fs_b.flushes, 1)
 	}
 
-	// `--to toml` and `--to xml` refuse a second document with exit 5.
+	// `--to toml` and `--to xml` refuse a second document with exit 5 and zero partial stdout.
 	{
 		rt := invoke_str({"--to", "toml", ".[]"}, `[{"a":1},{"a":2}]`); defer run_out_destroy(&rt)
 		testing.expect_value(t, rt.code, 5)
+		testing.expect_value(t, rt.stdout, "")
 		testing.expect(t, strings.contains(rt.stderr, "--to toml writes one document"), rt.stderr)
 		rx := invoke_str({"--to", "xml", ".[]"}, `[{"r":1},{"r":2}]`); defer run_out_destroy(&rx)
 		testing.expect_value(t, rx.code, 5)
+		testing.expect_value(t, rx.stdout, "")
 		testing.expect(t, strings.contains(rx.stderr, "--to xml writes one document"), rx.stderr)
 	}
 }
@@ -1737,10 +1739,12 @@ cli_unified_table_markdown_html_one_doc_and_tsan_parallel :: proc(t: ^testing.T)
 
 		rh2 := invoke_str({"--to", "html", ".[]"}, `[{"html":{"head":{},"body":{"p":"a"}}},{"html":{"head":{},"body":{"p":"b"}}}]`); defer run_out_destroy(&rh2)
 		testing.expect_value(t, rh2.code, 5)
+		testing.expect_value(t, rh2.stdout, "")
 		testing.expect(t, strings.contains(rh2.stderr, "--to html writes one document"), rh2.stderr)
 
 		rh2_jp := invoke_str({"--jsonpath", "--to", "html", "$[*]"}, `[{"html":{"head":{},"body":{"p":"a"}}},{"html":{"head":{},"body":{"p":"b"}}}]`); defer run_out_destroy(&rh2_jp)
 		testing.expect_value(t, rh2_jp.code, 5)
+		testing.expect_value(t, rh2_jp.stdout, "")
 		testing.expect(t, strings.contains(rh2_jp.stderr, "--to html writes one document"), rh2_jp.stderr)
 	}
 
@@ -1771,6 +1775,7 @@ cli_unified_table_markdown_html_one_doc_and_tsan_parallel :: proc(t: ^testing.T)
 
 		rhp := invoke({"--threads", "2", "--to", "html", ".", h1, h2}); defer run_out_destroy(&rhp)
 		testing.expect_value(t, rhp.code, 5)
+		testing.expect_value(t, rhp.stdout, "")
 		testing.expect(t, strings.contains(rhp.stderr, "--to html writes one document"), rhp.stderr)
 	}
 
@@ -2125,7 +2130,6 @@ cli_flag_wiring_and_rejections :: proc(t: ^testing.T) {
 	// 2. Strict validation guards reject unwired/subcommand-only flags cleanly (exit 2).
 	reject_cases := [?][]string{
 		{"--json", "."},
-		{"--facts", "."},
 		{"--old-schema", sch_f, "."},
 		{"--max-errors", "1", "."},
 		{"--schema", sch_f, "."},
@@ -2623,5 +2627,69 @@ overlay_preserved_case_insensitive_formats :: proc(t: ^testing.T) {
 		defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stdout, "ConfigMap\nService\nDeployment\n")
+	}
+}
+
+@(test)
+cli_search_list_one_doc_and_ndjson_dup_line :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 1. S3-35: `-L` resolves existing directories to canonical absolute paths and keeps nonexistent ones verbatim.
+	{
+		r_ex := invoke({"-n", "-c", "-L", "src", "get_search_list"}); defer run_out_destroy(&r_ex)
+		testing.expect_value(t, r_ex.code, 0)
+		testing.expect(t, strings.has_prefix(r_ex.stdout, `["/`), r_ex.stdout)
+		testing.expect(t, strings.contains(r_ex.stdout, "/src\""), r_ex.stdout)
+
+		r_no := invoke({"-n", "-c", "-L", "nonexistent_dir_xyz", "get_search_list"}); defer run_out_destroy(&r_no)
+		testing.expect_value(t, r_no.code, 0)
+		testing.expect_value(t, r_no.stdout, `["nonexistent_dir_xyz"]` + "\n")
+	}
+
+	// 2. S4-57: Multi-doc NDJSON -> `--to toml`, `--to xml`, `--to html` emits zero partial stdout on refusal.
+	{
+		nd_toml := write_tmp_file(t, dir, "m.ndjson", transmute([]u8)string("{\"a\":1}\n{\"a\":2}\n")); defer delete(nd_toml)
+		rt := invoke({"--to", "toml", ".", nd_toml}); defer run_out_destroy(&rt)
+		testing.expect_value(t, rt.code, 5)
+		testing.expect_value(t, rt.stdout, "")
+		testing.expect(t, strings.contains(rt.stderr, "--to toml writes one document"), rt.stderr)
+
+		nd_xml := write_tmp_file(t, dir, "mx.ndjson", transmute([]u8)string("{\"r\":1}\n{\"r\":2}\n")); defer delete(nd_xml)
+		rx := invoke({"--to", "xml", ".", nd_xml}); defer run_out_destroy(&rx)
+		testing.expect_value(t, rx.code, 5)
+		testing.expect_value(t, rx.stdout, "")
+		testing.expect(t, strings.contains(rx.stderr, "--to xml writes one document"), rx.stderr)
+
+		nd_html := write_tmp_file(t, dir, "mh.ndjson", transmute([]u8)string("{\"html\":{\"head\":{},\"body\":{\"p\":\"a\"}}}\n{\"html\":{\"head\":{},\"body\":{\"p\":\"b\"}}}\n")); defer delete(nd_html)
+		rh := invoke({"--to", "html", ".", nd_html}); defer run_out_destroy(&rh)
+		testing.expect_value(t, rh.code, 5)
+		testing.expect_value(t, rh.stdout, "")
+		testing.expect(t, strings.contains(rh.stderr, "--to html writes one document"), rh.stderr)
+	}
+
+	// 3. S3-36: File-backed NDJSON with a duplicate key on line 2 reports `2:...` (not `1:8`)
+	//    both on stderr and in `--skip-bad --quarantine` `"at"`.
+	{
+		nd_f := write_tmp_file(t, dir, "dup.ndjson", transmute([]u8)string("{\"ok\":1}\n{\"a\":1,\"a\":2}\n{\"ok\":3}\n")); defer delete(nd_f)
+
+		r_err := invoke({"--dups", "refuse", "-c", ".", nd_f}); defer run_out_destroy(&r_err)
+		testing.expect_value(t, r_err.code, 5)
+		testing.expect(t, strings.contains(r_err.stderr, ":2:"), r_err.stderr)
+		testing.expect(t, !strings.contains(r_err.stderr, ":1:8:"), r_err.stderr)
+
+		q_f := join_path(t, dir, "q.jsonl"); defer delete(q_f)
+		r_q := invoke({"--dups", "refuse", "--skip-bad", "--quarantine", q_f, "-c", ".", nd_f}); defer run_out_destroy(&r_q)
+		testing.expect_value(t, r_q.code, 5)
+		testing.expect_value(t, r_q.stdout, "{\"ok\":1}\n{\"ok\":3}\n")
+		testing.expect(t, strings.contains(r_q.stderr, ":2:"), r_q.stderr)
+		testing.expect(t, !strings.contains(r_q.stderr, ":1:8:"), r_q.stderr)
+
+		q_raw, q_ok := os.read_entire_file(q_f, context.allocator)
+		testing.expect(t, q_ok == nil, "read quarantine file")
+		defer delete(q_raw)
+		q_txt := string(q_raw)
+		testing.expect(t, strings.contains(q_txt, "dup.ndjson:2:8\""), q_txt)
+		testing.expect(t, !strings.contains(q_txt, ":1:8\""), q_txt)
 	}
 }

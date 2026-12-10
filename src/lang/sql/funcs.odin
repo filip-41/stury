@@ -238,7 +238,20 @@ eval_scalar_call :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		switch query.type_of(v) {
 		case .Absent, .Null: label = "null"
 		case .False, .True:  label = "boolean"
-		case .Number:        label = "integer" if query.is_integer(v) else "float"
+		case .Number:
+			#partial switch v.kind {
+			case .Int, .Big:
+				label = "integer"
+			case .Double:
+				label = "float"
+			case:
+				nv, nst := query.number_of(h, v)
+				if nst != .Ok {
+					return ec_fail_heap(ec)
+				}
+				label = "integer" if (nv.kind == .Int || nv.kind == .Big) else "float"
+				query.release(h, nv)
+			}
 		case .String:        label = "text"
 		case .Bytes:         label = "bytes"
 		case .Array:         label = "array"

@@ -129,9 +129,12 @@ sql_compare_numbers :: #force_inline proc(h: ^query.Heap, a, b: query.Value) -> 
 
 // SQL equality between two non-null values (1 == 1.0 is true; NaN == NaN is false across `.Double`, `.Node`, and `.Overlay`).
 @(private)
-sql_equal :: proc(h: ^query.Heap, a, b: query.Value) -> (eq: bool, st: query.Status) {
+sql_equal :: proc(h: ^query.Heap, a, b: query.Value, saw_str_num: ^bool = nil) -> (eq: bool, st: query.Status) {
 	ta, tb := query.type_of(a), query.type_of(b)
 	if ta != tb {
+		if saw_str_num != nil && ((ta == .String && tb == .Number) || (ta == .Number && tb == .String)) {
+			saw_str_num^ = true
+		}
 		return false, .Ok
 	}
 	#partial switch ta {
@@ -372,11 +375,14 @@ sql_group_equal :: proc(h: ^query.Heap, a, b: query.Value) -> (eq: bool, st: que
 
 // SQL ordering comparison between two NON-NULL values. Returns `valid = false` for incomparable types or NaN.
 @(private)
-sql_compare_non_null :: proc(h: ^query.Heap, a, b: query.Value) -> (cmp: int, valid: bool, st: query.Status) {
+sql_compare_non_null :: proc(h: ^query.Heap, a, b: query.Value, saw_str_num: ^bool = nil) -> (cmp: int, valid: bool, st: query.Status) {
 	ta, tb := query.type_of(a), query.type_of(b)
 	if ta != tb {
 		if (ta == .False || ta == .True) && (tb == .False || tb == .True) {
 			return (1 if ta == .True else 0) - (1 if tb == .True else 0), true, .Ok
+		}
+		if saw_str_num != nil && ((ta == .String && tb == .Number) || (ta == .Number && tb == .String)) {
+			saw_str_num^ = true
 		}
 		return 0, false, .Ok
 	}

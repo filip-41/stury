@@ -39,6 +39,24 @@ nested_block_seq :: proc(levels: int, leaf: string) -> []u8 {
 }
 
 @(private = "file")
+nested_block_map :: proc(levels: int, leaf: string) -> []u8 {
+	b: strings.Builder
+	strings.builder_init(&b, context.temp_allocator)
+	for i in 0 ..< levels {
+		for _ in 0 ..< i {
+			strings.write_byte(&b, ' ')
+		}
+		strings.write_string(&b, "a:\n")
+	}
+	for _ in 0 ..< levels {
+		strings.write_byte(&b, ' ')
+	}
+	strings.write_string(&b, leaf)
+	strings.write_byte(&b, '\n')
+	return transmute([]u8)strings.to_string(b)
+}
+
+@(private = "file")
 read_deep_flow :: proc(read: int, text: []u8) -> bool {
 	opts := yaml.Options{budget = {depth = 200_000}}
 	if read < testkit.DEEP_CORE_READS {
@@ -112,8 +130,8 @@ read_deep_block_and_ops :: proc(read: int, text: []u8) -> bool {
 		defer yaml.edit_destroy(&ov)
 		// Walk down to deep leaf and replace it cleanly in 1 MiB stack!
 		cur := yaml.ROOT
-		for doc.nodes[cur].kind == .Array {
-			cur = cur + 1
+		for doc.nodes[cur].kind == .Array || doc.nodes[cur].kind == .Object {
+			cur += 1 if doc.nodes[cur].kind == .Array else 2
 		}
 		h, herr := edit.handle_for_base(&ov, cur)
 		if herr != nil {
@@ -143,5 +161,23 @@ deep_block_yaml_operations_run_in_one_mib :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	text := nested_block_seq(12_000, "7")
 	testkit.expect_reads_on_thread(t, 1 << 20, 4, text, "yaml block 12k ops", read_deep_block_and_ops)
+	free_all(context.temp_allocator)
+}
+
+// A 1 MiB thread stack validates and builds 12,000-level nested block mappings without native recursion.
+@(test)
+deep_block_map_runs_in_one_mib :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	text := nested_block_map(12_000, "7")
+	read_map := proc(read: int, src: []u8) -> bool {
+		opts := yaml.Options{budget = {depth = 20_000}}
+		if read == 0 {
+			return yaml.validate(src, .Yaml_1_2, opts) == nil
+		}
+		doc, err := yaml.build(src, .Yaml_1_2, opts)
+		defer yaml.destroy(&doc)
+		return err == nil && len(doc.nodes) == 12_000 * 2 + 1
+	}
+	testkit.expect_reads_on_thread(t, 1 << 20, 2, text, "yaml block map 12k", read_map)
 	free_all(context.temp_allocator)
 }

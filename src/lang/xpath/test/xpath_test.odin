@@ -134,7 +134,8 @@ xpath_all_13_axes_and_reverse_predicates :: proc(t: ^testing.T) {
 xpath_all_27_core_functions :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	doc := `<lib xml:lang="en-US">` +
+	doc := `<!DOCTYPE lib [<!ATTLIST book id ID #IMPLIED>]>` +
+		`<lib xml:lang="en-US">` +
 		`<book id="b1" xml:lang="fr"><title>  Alpha   Beta  </title><price>10.5</price></book>` +
 		`<book id="b2"><title>Café</title><price>20</price></book>` +
 		`<book id="b3"><title>Gamma</title><price>30</price></book>` +
@@ -531,4 +532,32 @@ xpath_overlay_var_ref_decodes_escapes :: proc(t: ^testing.T) {
 	end, msg := xpath.eval(prog, &h, &xml_doc, nil, tape.ROOT, cb, &got, {vars = vars[:]})
 	testing.expectf(t, end == .Done, "end=%v msg=%q", end, msg)
 	testing.expect_value(t, got.s, "a\nb\"c|a\nb\"c")
+}
+
+@(test)
+xpath_number_string_whitespace_and_dtd_id :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// S3-25: number-to-string must not emit leading `+`.
+	expect_single(t, `<r/>`, `string(1.5)`, `"1.5"`)
+	expect_single(t, `<r/>`, `string(-1.5)`, `"-1.5"`)
+	expect_single(t, `<r/>`, `concat("n=", 1.5)`, `"n=1.5"`)
+	expect_single(t, `<r/>`, `string(0.25)`, `"0.25"`)
+
+	// S3-26: inter-element whitespace recovery.
+	expect_single(t, `<r><a>1</a> <b>2</b></r>`, `count(//text())`, `3`)
+	expect_single(t, `<r><a>1</a> <b>2</b></r>`, `string(/r)`, `"1 2"`)
+	expect_single(t, `<r> <a>1</a> </r>`, `count(//text())`, `3`)
+	expect_single(t, `<r> <a>1</a> </r>`, `string(/r)`, `" 1 "`)
+	expect_single(t, `<r><a>1</a><!-- c --> <b>2</b></r>`, `count(//text())`, `3`)
+	expect_single(t, `<r><a>1</a><!-- c --> <b>2</b></r>`, `string(/r)`, `"1 2"`)
+	expect_single(t, `<r><a>1</a> <!-- c --> <b>2</b></r>`, `string(/r)`, `"1  2"`)
+	expect_single(t, "<r><a>1</a>\r\n<b>2</b></r>", `string(/r)`, "\"1\\n2\"")
+	expect_single(t, `<r><item>1</item> <item><!-- c -->2</item></r>`, `string(/r)`, `"1 2"`)
+	expect_single(t, `<r><item>1</item> <item><!-- c -->2</item></r>`, `count(//text())`, `3`)
+
+	// S3-27: XML `id()` requires DTD `ID` typing or `xml:id`, never untyped `id`.
+	expect_single(t, `<r><a id="x"/></r>`, `count(id('x'))`, `0`)
+	expect_single(t, `<!DOCTYPE r [<!ATTLIST a custom ID #IMPLIED>]><r><a custom="x"/></r>`, `count(id('x'))`, `1`)
+	expect_single(t, `<r><a xml:id="x"/></r>`, `count(id('x'))`, `1`)
 }

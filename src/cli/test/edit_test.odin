@@ -956,3 +956,42 @@ edit_and_query_preserve_spelling_style :: proc(t: ^testing.T) {
 	testing.expect(t, strings.count(rwide.stdout, `"wide":123456789012345678901234567890`) == 2, rwide.stdout)
 	testing.expect(t, strings.count(rwide.stdout, `"dec":0.123456789012345678901234567890`) == 2, rwide.stdout)
 }
+
+@(test)
+edit_slurp_lossless_formatting_and_comments :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 1. Formatted JSON: `edit -s '.'` is byte-for-byte identical, and in-place edits keep layout.
+	fmt_json :: "  {\n    \"a\": 1,\n    \"b\": [2, 3]\n  }\n"
+	jf := write_tmp_file(t, dir, "fmt.json", transmute([]u8)string(fmt_json)); defer delete(jf)
+	rj := invoke({"-s", "edit", ".", jf}); defer run_out_destroy(&rj)
+	testing.expectf(t, rj.code == 0, "slurp json identity failed: %s", rj.stderr)
+	testing.expect_value(t, rj.stdout, fmt_json)
+
+	rj_ed := invoke({"-s", "edit", ".[0].a = 9", jf}); defer run_out_destroy(&rj_ed)
+	testing.expectf(t, rj_ed.code == 0, "slurp json edit failed: %s", rj_ed.stderr)
+	testing.expect_value(t, rj_ed.stdout, "  {\n    \"a\": 9,\n    \"b\": [2, 3]\n  }\n")
+
+	// 2. JSONC with comments: `edit -s '.'` is byte-for-byte identical, and edits keep comments.
+	fmt_jsonc :: "// top comment\n{\n  // inner comment\n  \"a\": 1, // inline\n  \"b\": 2,\n}\n// trailing\n"
+	jcf := write_tmp_file(t, dir, "cfg.jsonc", transmute([]u8)string(fmt_jsonc)); defer delete(jcf)
+	rjc := invoke({"-s", "edit", ".", jcf}); defer run_out_destroy(&rjc)
+	testing.expectf(t, rjc.code == 0, "slurp jsonc identity failed: %s", rjc.stderr)
+	testing.expect_value(t, rjc.stdout, fmt_jsonc)
+
+	rjc_ed := invoke({"-s", "edit", ".[0].a = 99", jcf}); defer run_out_destroy(&rjc_ed)
+	testing.expectf(t, rjc_ed.code == 0, "slurp jsonc edit failed: %s", rjc_ed.stderr)
+	testing.expect(t, strings.contains(rjc_ed.stdout, "// top comment") && strings.contains(rjc_ed.stdout, "// inner comment") && strings.contains(rjc_ed.stdout, `"a": 99`), rjc_ed.stdout)
+
+	// 3. Multi-doc YAML with comments & blank lines: `edit -s '.'` is byte-for-byte identical, and targeted edits keep untouched docs verbatim.
+	fmt_yaml :: "# file header\n\n---\n# doc 1\na: 1 # inline 1\n\n---\n# doc 2\nb: 2\n\n# footer\n"
+	yf := write_tmp_file(t, dir, "multi_comments.yaml", transmute([]u8)string(fmt_yaml)); defer delete(yf)
+	ry := invoke({"-s", "edit", ".", yf}); defer run_out_destroy(&ry)
+	testing.expectf(t, ry.code == 0, "slurp yaml identity failed: %s", ry.stderr)
+	testing.expect_value(t, ry.stdout, fmt_yaml)
+
+	ry_ed := invoke({"-s", "edit", ".[1].b = 20", yf}); defer run_out_destroy(&ry_ed)
+	testing.expectf(t, ry_ed.code == 0, "slurp yaml edit failed: %s", ry_ed.stderr)
+	testing.expect(t, strings.contains(ry_ed.stdout, "# file header") && strings.contains(ry_ed.stdout, "a: 1 # inline 1") && strings.contains(ry_ed.stdout, "b: 20") && strings.contains(ry_ed.stdout, "# footer"), ry_ed.stdout)
+}

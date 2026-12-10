@@ -202,6 +202,7 @@ scan_nested :: proc(
 
 			lax_utf8 := .Invalid_Utf8 in opts.tolerate
 			tolerated := schema_tolerated
+			saw_date := false
 			steps := u64(0)
 			rows_scanned := i64(0)
 			rows_returned = 0
@@ -209,7 +210,7 @@ scan_nested :: proc(
 			for rgi in sel_rgs {
 				rg := &meta.row_groups[rgi]
 				rows_scanned += rg.num_rows
-				streams := decode_nested_row_group_leaves(src, tree, rg, decode_leaves, &slab, lax_utf8, &tolerated, opts.budget, &steps, stats, allocator) or_return
+				streams := decode_nested_row_group_leaves(src, tree, rg, decode_leaves, &slab, lax_utf8, &tolerated, opts.budget, &steps, stats, allocator, &saw_date) or_return
 				defer destroy_leaf_streams(streams, allocator)
 				for _ in 0 ..< int(rg.num_rows) {
 					if has_row_filter {
@@ -244,7 +245,8 @@ scan_nested :: proc(
 					return {}, aerr
 				}
 			}
-			full_doc = finalize_nested_doc(nodes_dyn[:], counts_dyn[:], slab[:], f, opts, tolerated, allocator) or_return
+			filtered := has_row_filter || rows_pruned
+			full_doc = finalize_nested_doc(nodes_dyn[:], counts_dyn[:], slab[:], f, opts, tolerated, tree_has_dates(tree), saw_date && !filtered, saw_date && filtered, allocator) or_return
 			if stats != nil {
 				stats.row_groups_total = len(meta.row_groups)
 				stats.row_groups_read = rgs_read

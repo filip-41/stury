@@ -1056,3 +1056,98 @@ cli_inspect_verb :: proc(t: ^testing.T) {
 	testing.expect_value(t, ijson.code, 5)
 	testing.expect(t, strings.contains(ijson.stderr, "inspect supports"), ijson.stderr)
 }
+
+@(test)
+cli_schema_warnings_ddl_checks_yaml11_and_empty_inputs :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 1. DDL cross-column CHECK compiles and enforces; unsupported complex CHECK fails closed (exit 2).
+	{
+		ddl_ok := write_tmp_file(t, dir, "range.sql", transmute([]u8)string("CREATE TABLE t (a INT, b INT, CHECK (a < b));\n")); defer delete(ddl_ok)
+		r_pass := invoke_str({"check", "--schema", ddl_ok}, `{"a":1,"b":5}`); defer run_out_destroy(&r_pass)
+		testing.expectf(t, r_pass.code == 0, "ddl check valid failed: %s", r_pass.stderr)
+
+		r_fail := invoke_str({"check", "--schema", ddl_ok}, `{"a":5,"b":1}`); defer run_out_destroy(&r_fail)
+		testing.expect_value(t, r_fail.code, 1)
+
+		ddl_bad := write_tmp_file(t, dir, "complex.sql", transmute([]u8)string("CREATE TABLE t (a INT, b INT, CHECK (a + b > 10));\n")); defer delete(ddl_bad)
+		r_unsup := invoke_str({"check", "--schema", ddl_bad}, `{"a":1,"b":2}`); defer run_out_destroy(&r_unsup)
+		testing.expect_value(t, r_unsup.code, 2)
+		testing.expect(t, strings.contains(r_unsup.stderr, "unsupported CHECK constraint"), r_unsup.stderr)
+
+		// Non-validation verbs (`schema odin`, `schema sample`, `schema diff`) warn and continue on unsupported CHECKs.
+		r_odin_ddl := invoke({"schema", "odin", ddl_bad}); defer run_out_destroy(&r_odin_ddl)
+		testing.expectf(t, r_odin_ddl.code == 0, "schema odin on DDL with unsupported CHECK failed: %s", r_odin_ddl.stderr)
+		testing.expect(t, strings.contains(r_odin_ddl.stderr, "warning:") && strings.contains(r_odin_ddl.stderr, "unsupported CHECK constraint(s) ignored"), r_odin_ddl.stderr)
+		testing.expect(t, strings.contains(r_odin_ddl.stdout, "package complex"), r_odin_ddl.stdout)
+
+		r_samp_ddl := invoke({"schema", "sample", ddl_bad}); defer run_out_destroy(&r_samp_ddl)
+		testing.expectf(t, r_samp_ddl.code == 0, "schema sample on DDL with unsupported CHECK failed: %s", r_samp_ddl.stderr)
+		testing.expect(t, strings.contains(r_samp_ddl.stderr, "warning:") && strings.contains(r_samp_ddl.stderr, "unsupported CHECK constraint(s) ignored"), r_samp_ddl.stderr)
+
+		r_diff_ddl := invoke({"schema", "diff", ddl_ok, ddl_bad}); defer run_out_destroy(&r_diff_ddl)
+		testing.expect(t, r_diff_ddl.code == 0 || r_diff_ddl.code == 1, r_diff_ddl.stderr)
+		testing.expect(t, strings.contains(r_diff_ddl.stderr, "warning:") && strings.contains(r_diff_ddl.stderr, "unsupported CHECK constraint(s) ignored"), r_diff_ddl.stderr)
+	}
+
+	// 2. Multi-table DDL emits a warning on stderr.
+	{
+		ddl_multi := write_tmp_file(t, dir, "two.sql", transmute([]u8)string("CREATE TABLE first_tbl (id INT NOT NULL);\nCREATE TABLE second_tbl (id INT NOT NULL);\n")); defer delete(ddl_multi)
+		r_mt := invoke_str({"check", "--schema", ddl_multi}, `{"id":1}`); defer run_out_destroy(&r_mt)
+		testing.expect_value(t, r_mt.code, 0)
+		testing.expect(t, strings.contains(r_mt.stderr, "warning:") && strings.contains(r_mt.stderr, "defines 2 tables") && strings.contains(r_mt.stderr, `"first_tbl"`), r_mt.stderr)
+	}
+
+	// 3. `--schema-draft` conflicting with `$schema` emits warning on stderr.
+	{
+		d7_sch := write_tmp_file(t, dir, "d7.json", transmute([]u8)string(`{"$schema":"http://json-schema.org/draft-07/schema#","type":"object"}`)); defer delete(d7_sch)
+		r_dw := invoke_str({"check", "--schema", d7_sch, "--schema-draft", "2020-12"}, `{}`); defer run_out_destroy(&r_dw)
+		testing.expect_value(t, r_dw.code, 0)
+		testing.expect(t, strings.contains(r_dw.stderr, "warning:") && strings.contains(r_dw.stderr, "declares $schema (7)") && strings.contains(r_dw.stderr, "ignoring --schema-draft 2020-12"), r_dw.stderr)
+	}
+
+	// 4. `schema odin schema.json` succeeds with `package schema_types`.
+	{
+		sjson := write_tmp_file(t, dir, "schema.json", transmute([]u8)string(`{"type":"object","properties":{"id":{"type":"integer"}}}`)); defer delete(sjson)
+		ro := invoke({"schema", "odin", sjson}); defer run_out_destroy(&ro)
+		testing.expectf(t, ro.code == 0, "schema odin schema.json failed: %s", ro.stderr)
+		testing.expect(t, strings.contains(ro.stdout, "package schema_types\n"), ro.stdout)
+	}
+
+	// 5. `fmt --yaml-schema 1.1` preserves `<<: *base` instead of expanding merge keys.
+	{
+		ym_src := "base: &base\n  a: 1\nchild:\n  <<: *base\n  b: 2\n"
+		yf := write_tmp_file(t, dir, "merge11.yaml", transmute([]u8)ym_src); defer delete(yf)
+		rf := invoke({"fmt", "--yaml-schema", "1.1", yf}); defer run_out_destroy(&rf)
+		testing.expectf(t, rf.code == 0, "fmt --yaml-schema 1.1 failed: %s", rf.stderr)
+		testing.expect(t, strings.contains(rf.stdout, "<<: *base"), rf.stdout)
+	}
+
+	// 6. BOM-only JSON exits 5 across check, fmt, edit; empty NDJSON exits 0 consistently.
+	{
+		bom_only := []u8{0xEF, 0xBB, 0xBF}
+		rc := invoke({"check"}, bom_only); defer run_out_destroy(&rc)
+		testing.expect_value(t, rc.code, 5)
+		testing.expect(t, strings.contains(rc.stderr, "empty input"), rc.stderr)
+
+		rf := invoke({"fmt"}, bom_only); defer run_out_destroy(&rf)
+		testing.expect_value(t, rf.code, 5)
+		testing.expect(t, strings.contains(rf.stderr, "empty input"), rf.stderr)
+
+		re := invoke({"edit", "."}, bom_only); defer run_out_destroy(&re)
+		testing.expect_value(t, re.code, 5)
+		testing.expect(t, strings.contains(re.stderr, "empty input"), re.stderr)
+
+		rc_nd := invoke_str({"check", "--from", "ndjson"}, ""); defer run_out_destroy(&rc_nd)
+		testing.expect_value(t, rc_nd.code, 0)
+
+		rf_nd := invoke_str({"fmt", "--from", "ndjson"}, ""); defer run_out_destroy(&rf_nd)
+		testing.expect_value(t, rf_nd.code, 0)
+		testing.expect_value(t, rf_nd.stdout, "")
+
+		re_nd := invoke_str({"edit", "--from", "ndjson", "."}, ""); defer run_out_destroy(&re_nd)
+		testing.expect_value(t, re_nd.code, 0)
+		testing.expect_value(t, re_nd.stdout, "")
+	}
+}

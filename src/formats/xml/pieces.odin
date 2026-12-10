@@ -255,7 +255,7 @@ dtd_own_subset :: proc(w: ^Walk($H, $LAX), t: ^Dtd, subset: ^[dynamic]u8) -> run
 		}
 	}
 	for a in t.attrs {
-		if !a.defaulted {
+		if .Defaulted not_in a.flags {
 			continue
 		}
 		if declares_ns(raw_data(t.bytes[a.name_lo:]), int(a.name_n)) {

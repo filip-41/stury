@@ -157,12 +157,13 @@ emit_raw_slow :: #force_no_inline proc(p: ^Parser, tok_in: tape.Token) -> bool #
 	case .Anchor:
 		p.pend_anch = len(p.anchors)
 		a := Anchor {
-			name_lo = t.lo + 1,
-			name_n  = t.n - 1,
-			lo      = t.lo + u64(t.n),
-			base    = p.expanded,
-			log_lo  = len(p.log),
-			open    = true,
+			name_lo  = t.lo + 1,
+			name_n   = t.n - 1,
+			lo       = t.lo + u64(t.n),
+			base     = p.expanded,
+			tok_base = p.tok_count,
+			log_lo   = len(p.log),
+			open     = true,
 		}
 		if _, err := append(&p.anchors, a); err != nil {
 			return oom_fault(p, t.lo)
@@ -219,6 +220,9 @@ emit_raw_slow :: #force_no_inline proc(p: ^Parser, tok_in: tape.Token) -> bool #
 			p.last_end = t.lo + u64(t.n) + scalar_tail(t)
 		}
 		return merge_hold(p, t)
+	}
+	if !p.needs_log && (len(p.open) > 0 || p.pend_anch >= 0) {
+		p.tok_count += 1
 	}
 	if p.needs_log && t.kind != .End {
 		log_this := (p.pend_anch >= 0 || len(p.open) > 0) if !p.holding else (p.pend_anch >= p.hold_anch_lo || len(p.open) > p.hold_open_n)

@@ -37,7 +37,7 @@ direct_out_of :: proc "contextless" (o: ^Options, sp: engine.Spec) -> engine.Dir
 
 @(private)
 projection_direct_blocked :: proc "contextless" (o: ^Options, cfg: ^Render_Config, plan: ^query.Plan, total_files: int) -> bool {
-	if o.dups == .First || o.json_tolerate != {} { return true }
+	if o.dups == .First || o.json_tolerate != {} || o.diff_facts { return true }
 	if cfg.to_tabular { return !can_direct_tabular(o, cfg, cfg.to_spec) || total_files > 1 }
 	if o.color_mode == .Always || !is_plain_json_output(o, cfg) {
 		return true
@@ -94,16 +94,18 @@ route_opts_for :: proc "contextless" (
 	if cfg.to_non_json {
 		if te, tok := engine.entry_of_spec(cfg.to_spec); tok && te.family == .Yaml { to_is_yaml = true }
 	}
+	tf := target_facts_of(o, cfg)
+	need_facts_whole := ok && fe.format != nil && o.diff_facts && (fe.format.facts - tf) != {}
 	return {
 		runner                    = runner,
 		where_mode                = o.where_mode,
-		force_whole               = o.xml_arrays != .Auto && ok && .Xml_Arrays in fe.caps,
+		force_whole               = (o.xml_arrays != .Auto && ok && .Xml_Arrays in fe.caps) || need_facts_whole,
 		dups                      = o.dups,
 		file_count                = file_count,
 		input_bytes               = input_bytes,
 		allow_rerun_whole         = true,
 		serial_eval_ctx           = cfg.one_doc || cfg.to_columnar || to_is_yaml || cfg.to_render != .None || (cfg.to_tabular && !par_tabular_ok && !can_direct_tabular_route(o, cfg, plan, sp, total_files)) || (o.sql && (o.budget.steps > 0 || o.budget.memory > 0)),
-		disable_projection_direct = disable_direct_extra || projection_direct_blocked(o, cfg, plan, total_files),
+		disable_projection_direct = disable_direct_extra || need_facts_whole || projection_direct_blocked(o, cfg, plan, total_files),
 		disable_spine_parallel    = !has_each_cb,
 		disable_conditional_whole = plan != nil && !query.conditional_has_fast_pred(&plan.hints.conditional) && !has_pred_cb,
 	}
@@ -384,9 +386,12 @@ exec_query_on_bytes :: proc(
 	alloc: runtime.Allocator,
 	releaser: ^Mmap_Releaser = nil,
 	line_offset: i64 = 0,
+	xml_transcoded := false,
 ) -> (res: engine.Exec_Result, pin_code: int) {
-	ro := read_opts_of(o, sp, runner)
+	ro := read_opts_of(o, sp, runner, xml_transcoded = xml_transcoded)
 	if o.budget.memory > 0 { ro.scratch = sh.budget_alloc }
+	cfg.target_facts = target_facts_of(o, cfg)
+	cfg.watch_dropped_facts = watch_facts_for(o, cfg, sp, aux_set_source_facts(sh))
 	ex := cw_extra(worker)
 	ex.file_name = disp
 	ex.cur_src = b

@@ -153,6 +153,231 @@ row_item_at :: proc(cx: ^Dsv_Compose_Cx, vn: tape.Node_Index, bom: u64, has_comm
 	return Row_Item{node = vn, head_lo = head_lo, lo = rlo, hi = rhi, deleted = deleted}, nil
 }
 
+@(private = "file", require_results)
+inspect_row_schema :: proc(
+	cx: ^Dsv_Compose_Cx,
+	row_h: Handle,
+	hdr_keys: []string,
+	seen_cols: []bool,
+	has_new_col: ^bool,
+	all_reordered: ^bool,
+) -> (is_obj: bool, err: Edit_Error) {
+	if edit.node_kind(cx.ov, row_h) != .Object {
+		return false, nil
+	}
+	members, owned := edit.effective_members(cx.ov, row_h, cx.allocator) or_return
+	defer edit.destroy_effective_members(members, owned, cx.allocator)
+	prev_col := -1
+	row_reordered := false
+	for m in members {
+		col := -1
+		if len(cx.hdr_slots) != 0 {
+			col = find_in_strings(hdr_keys, cx.hdr_slots, m.key)
+			if col >= 0 {
+				seen_cols[col] = true
+			}
+		} else {
+			first_match := -1
+			after_prev := -1
+			for k, idx in hdr_keys {
+				if k == m.key {
+					seen_cols[idx] = true
+					if first_match < 0 {
+						first_match = idx
+					}
+					if idx > prev_col && after_prev < 0 {
+						after_prev = idx
+					}
+				}
+			}
+			col = after_prev if after_prev >= 0 else first_match
+		}
+		if col < 0 {
+			has_new_col^ = true
+		} else if col < prev_col {
+			row_reordered = true
+		} else {
+			prev_col = col
+		}
+	}
+	if !row_reordered {
+		all_reordered^ = false
+	}
+	return true, nil
+}
+
+@(private = "file", require_results)
+unique_sorted_deletes :: proc(d: ^edit.Container_Delta, stack: []u32, allocator: runtime.Allocator) -> (dels, heap: []u32, err: runtime.Allocator_Error) {
+	if d == nil || len(d.deleted_indices) == 0 {
+		return nil, nil, nil
+	}
+	n := len(d.deleted_indices)
+	buf: []u32
+	if n <= len(stack) {
+		buf = stack[:n]
+	} else {
+		heap = make([]u32, n, allocator) or_return
+		buf = heap
+	}
+	copy(buf, d.deleted_indices[:])
+	slice.sort(buf)
+	w := 1
+	for i in 1 ..< n {
+		if buf[i] != buf[w - 1] {
+			buf[w] = buf[i]
+			w += 1
+		}
+	}
+	return buf[:w], heap, nil
+}
+
+@(private = "file")
+has_deleted :: #force_inline proc(dels: []u32, idx: u32) -> bool {
+	if len(dels) == 0 {
+		return false
+	}
+	_, ok := slice.binary_search(dels, idx)
+	return ok
+}
+
+@(private = "file", require_results)
+needs_tabular_schema_reflow :: proc(cx: ^Dsv_Compose_Cx, rn: ^edit.Edit_Node) -> (reflow: bool, err: Edit_Error) {
+	if cx.dopts.no_header {
+		return false, nil
+	}
+	d := rn.delta
+	has_row_struct := d != nil && len(d.inserted_elems) > 0
+	if !has_row_struct {
+		for bn, h in cx.ov.by_base {
+			if bn == tape.ROOT || uint(bn) >= uint(len(cx.doc.nodes)) || cx.doc.nodes[bn].kind != .Object {
+				continue
+			}
+			if rown, rok := edit.get_node(cx.ov, h); rok && (rown.state == .Container_Delta || rown.state == .Replaced) {
+				has_row_struct = true
+				break
+			}
+		}
+	}
+	if !has_row_struct {
+		return false, nil
+	}
+
+	hdr_keys := get_header_keys(cx) or_return
+	if len(hdr_keys) == 0 {
+		return false, nil
+	}
+	seen_cols := make([]bool, len(hdr_keys), cx.allocator) or_return
+	defer delete(seen_cols, cx.allocator)
+
+	has_new_col := false
+	all_reordered := true
+	n_surviving := 0
+	del_stack: [64]u32 = ---
+	dels, dels_heap := unique_sorted_deletes(d, del_stack[:], cx.allocator) or_return
+	defer delete(dels_heap, cx.allocator)
+
+	uniform := false
+	t: tape.Table
+	n_rows := tape.child_count(cx.doc, tape.ROOT, cx.doc.nodes[tape.ROOT])
+	if cx.doc.ext != nil {
+		if ext, is_tab := cx.doc.ext.format.(tape.Tabular_Ext); is_tab && len(ext.tables) == 1 && ext.tables[0].width != 0 && n_rows > 0 {
+			uniform = true
+			t = ext.tables[0]
+		}
+	}
+
+	if uniform {
+		stride := tape.Node_Index(t.width + 1)
+		n_deleted := 0
+		for di in dels {
+			if u64(di) >= u64(n_rows) { break }
+			n_deleted += 1
+		}
+		n_surv_base := n_rows - n_deleted
+		n_edited_base := 0
+		for bn, h in cx.ov.by_base {
+			if bn == tape.ROOT || bn < t.first_row || uint(bn) >= uint(len(cx.doc.nodes)) || cx.doc.nodes[bn].kind != .Object {
+				continue
+			}
+			row_idx := u32((bn - t.first_row) / stride)
+			if has_deleted(dels, row_idx) {
+				continue
+			}
+			rown, rok := edit.get_node(cx.ov, h)
+			if !rok || (rown.state != .Container_Delta && rown.state != .Replaced) {
+				continue
+			}
+			n_edited_base += 1
+			is_obj := inspect_row_schema(cx, h, hdr_keys, seen_cols, &has_new_col, &all_reordered) or_return
+			if !is_obj {
+				return false, nil
+			}
+		}
+		if n_edited_base < n_surv_base {
+			all_reordered = false
+			slice.fill(seen_cols, true)
+		}
+		n_surviving = n_surv_base
+	} else {
+		c, p, cerr := tape.children(edit.base_reader(cx.ov), tape.ROOT, cx.allocator)
+		if cerr != nil {
+			return false, cerr
+		}
+		defer tape.destroy_children(&c)
+		if p == .Found {
+			del_pos := 0
+			for idx := u32(0); ; idx += 1 {
+				_, vn, np := tape.next_child(edit.base_reader(cx.ov), &c)
+				if np != .Found {
+					break
+				}
+				if del_pos < len(dels) && dels[del_pos] == idx {
+					del_pos += 1
+					continue
+				}
+				n_surviving += 1
+				if rh, rown, ed := edit.find_edited_child(cx.ov, vn); ed && (rown.state == .Container_Delta || rown.state == .Replaced) {
+					is_obj := inspect_row_schema(cx, rh, hdr_keys, seen_cols, &has_new_col, &all_reordered) or_return
+					if !is_obj {
+						return false, nil
+					}
+				} else {
+					all_reordered = false
+					cnt := min(tape.child_count(cx.doc, vn, cx.doc.nodes[vn]), len(hdr_keys))
+					for ci in 0 ..< cnt {
+						seen_cols[ci] = true
+					}
+				}
+			}
+		}
+	}
+
+	if d != nil {
+		for ins in d.inserted_elems {
+			n_surviving += 1
+			is_obj := inspect_row_schema(cx, ins.value, hdr_keys, seen_cols, &has_new_col, &all_reordered) or_return
+			if !is_obj {
+				return false, nil
+			}
+		}
+	}
+
+	if has_new_col {
+		return cx.opts.reflow, nil
+	}
+	if n_surviving == 0 {
+		return false, nil
+	}
+	all_deleted_col := false
+	for seen in seen_cols {
+		if !seen {
+			all_deleted_col = true
+			break
+		}
+	}
+	return all_deleted_col || all_reordered, nil
+}
+
 @(private = "file")
 compose_tabular_root :: proc(cx: ^Dsv_Compose_Cx, root_h: Handle) -> Edit_Error {
 	rn, ok := edit.get_node(cx.ov, root_h)
@@ -160,7 +385,7 @@ compose_tabular_root :: proc(cx: ^Dsv_Compose_Cx, root_h: Handle) -> Edit_Error 
 		return nil
 	}
 	bom := u64(spell.bom_length(cx.src))
-	if rn.state == .Replaced {
+	if rn.state == .Replaced || (needs_tabular_schema_reflow(cx, rn) or_return) {
 		return emit_tabular_root_replace(cx, root_h, bom)
 	}
 
@@ -209,7 +434,9 @@ compose_tabular_root_uniform :: proc(cx: ^Dsv_Compose_Cx, rn: ^edit.Edit_Node, t
 	stride := tape.Node_Index(t.width + 1)
 	has_comments := .Comment in cx.doc.present
 	d := rn.delta
-	has_dels := d != nil && len(d.deleted_indices) > 0
+	del_stack: [64]u32 = ---
+	dels, dels_heap := unique_sorted_deletes(d, del_stack[:], cx.allocator) or_return
+	defer delete(dels_heap, cx.allocator)
 
 	if len(rn.facts) > 0 {
 		emit_tabular_facts(cx, tape.ROOT, rn, bom, bom, foot_only = false, eof_ends_nl = true) or_return
@@ -223,7 +450,7 @@ compose_tabular_root_uniform :: proc(cx: ^Dsv_Compose_Cx, rn: ^edit.Edit_Node, t
 			continue
 		}
 		row_idx := u32((bn - t.first_row) / stride)
-		if has_dels && slice.contains(d.deleted_indices[:], row_idx) {
+		if has_deleted(dels, row_idx) {
 			continue
 		}
 		rown, rok := edit.get_node(cx.ov, h)
@@ -242,9 +469,9 @@ compose_tabular_root_uniform :: proc(cx: ^Dsv_Compose_Cx, rn: ^edit.Edit_Node, t
 	eof_pos := trailing_foot_pos_from(cx, last_hi, bom)
 
 	tail_pos := eof_pos
-	if has_dels {
+	if len(dels) > 0 {
 		for i := n_rows - 1; i >= 0; i -= 1 {
-			if !slice.contains(d.deleted_indices[:], u32(i)) {
+			if !has_deleted(dels, u32(i)) {
 				break
 			}
 			r := row_item_at(cx, t.first_row + tape.Node_Index(i) * stride, bom, has_comments, true) or_return
@@ -258,10 +485,8 @@ compose_tabular_root_uniform :: proc(cx: ^Dsv_Compose_Cx, rn: ^edit.Edit_Node, t
 	eof_ends_nl := tail_nl
 
 	if d != nil {
-		for di, idx in d.deleted_indices {
-			if u64(di) >= u64(n_rows) || slice.contains(d.deleted_indices[:idx], di) {
-				continue
-			}
+		for di in dels {
+			if u64(di) >= u64(n_rows) { break }
 			r := row_item_at(cx, t.first_row + tape.Node_Index(di) * stride, bom, has_comments, true) or_return
 			edit.push_splice(cx.splices, r.head_lo, r.hi, base_node = tape.ROOT, full_rewalk = true) or_return
 		}
@@ -306,13 +531,20 @@ collect_tabular_rows :: proc(cx: ^Dsv_Compose_Cx, d: ^edit.Container_Delta, bom:
 		return rows, nil
 	}
 	has_comments := .Comment in cx.doc.present
-	has_dels := d != nil && len(d.deleted_indices) > 0
+	del_stack: [64]u32 = ---
+	dels, dels_heap := unique_sorted_deletes(d, del_stack[:], cx.allocator) or_return
+	defer delete(dels_heap, cx.allocator)
+	del_pos := 0
 	for idx := u32(0); ; idx += 1 {
 		_, vn, np := tape.next_child(edit.base_reader(cx.ov), &c)
 		if np != .Found {
 			break
 		}
-		is_del := has_dels && slice.contains(d.deleted_indices[:], idx)
+		is_del := false
+		if del_pos < len(dels) && dels[del_pos] == idx {
+			is_del = true
+			del_pos += 1
+		}
 		item := row_item_at(cx, vn, bom, has_comments, is_del) or_return
 		append(&rows, item) or_return
 	}

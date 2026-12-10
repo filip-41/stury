@@ -247,20 +247,54 @@ stream_match_compound :: proc "contextless" (
 	tests := sel.tests[comp.tests.lo : comp.tests.lo + comp.tests.n]
 	for t in tests {
 		switch t.kind {
-		case .Type:
-			if !names_equal(fold, tag, stream_text(sel, t.payload.named.name)) {
-				return false
+		case .Type, .Type_Ns:
+			ns_flags := t.flags & {.Ns_Any, .Ns_None, .Ns_Prefix}
+			if ns_flags == {} {
+				if !names_equal(fold, tag, stream_text(sel, t.payload.named.name)) {
+					return false
+				}
+			} else {
+				epfx, elocal := split_qname(tag)
+				if t.payload.named.name.n > 0 && !names_equal(fold, elocal, stream_text(sel, t.payload.named.name)) {
+					return false
+				}
+				if .Ns_None in ns_flags && len(epfx) > 0 {
+					return false
+				}
+				if .Ns_Prefix in ns_flags && (len(epfx) == 0 || epfx != stream_text(sel, t.list)) {
+					return false
+				}
 			}
-		case .Attribute:
+		case .Attribute, .Attribute_Ns:
 			want_name := stream_text(sel, t.payload.match.name)
 			want_val := stream_text(sel, t.payload.match.value)
+			ns_flags := t.flags & {.Ns_Any, .Ns_None, .Ns_Prefix}
 			hit := false
 			for a in attrs {
-				if names_equal(fold, a.name, want_name) {
-					if value_matches(t, a.value, want_val) {
-						hit = true
+				name_ok := false
+				if ns_flags == {} {
+					name_ok = names_equal(fold, a.name, want_name)
+				} else {
+					apfx, alocal := split_qname(a.name)
+					if names_equal(fold, alocal, want_name) {
+						if .Ns_Any in ns_flags {
+							name_ok = true
+						} else if .Ns_None in ns_flags {
+							name_ok = len(apfx) == 0
+						} else {
+							name_ok = len(apfx) > 0 && apfx == stream_text(sel, t.list)
+						}
 					}
-					break
+				}
+				if name_ok {
+					fold_val := .Fold in t.flags || (fold && .Sensitive not_in t.flags && .Html_Ci_Attr in t.flags && (.Ns_Any not_in t.flags || len(a.name) == len(want_name)))
+					if value_matches(t, a.value, want_val, fold_val) {
+						hit = true
+						break
+					}
+					if ns_flags & {.Ns_Any, .Ns_Prefix} == {} {
+						break
+					}
 				}
 			}
 			if !hit {

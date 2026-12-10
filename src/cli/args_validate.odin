@@ -249,6 +249,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.baseline_root != "" && !(is_check || ((cmd == .Fmt || cmd == .Edit) && o.check)), "--baseline-root only applies to check, fmt --check, and edit --check"},
 		{has_cf && !is_check, "--filter only applies to check"},
 		{has_cf && o.schema_file == "", "check --filter requires --schema <file>"},
+		{has_cf && o.from_file && len(o.files) > 0, "check --filter takes no input files (with -f, pass the filter file path to --filter <file>)"},
 		{has_cf && len(o.files) > 0, "check --filter checks a filter against a schema and takes no input files"},
 		{has_cf && o.quarantine != "", "--quarantine cannot be combined with check --filter"},
 		{has_cf && o.skip_bad, "--skip-bad cannot be combined with check --filter"},
@@ -284,7 +285,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.report_set && is_diff && o.compat != .None && !((cmd == .Schema && sv == .Diff) || o.diff_shape || (o.old_schema != "" && o.new_schema != "") || (o.schema_flag_set && len(o.files) == 2 && o.old_schema == "" && o.new_schema == "")), "--report on diff --compat requires two schemas (--schema, --old-schema/--new-schema, --shape, or schema diff)"},
 		{is_diff && o.compat != .None && !((cmd == .Schema && sv == .Diff) || o.diff_shape || (o.old_schema != "" && o.new_schema != "") || (o.schema_flag_set && len(o.files) == 2 && o.old_schema == "" && o.new_schema == "")), "--compat requires two schemas (--schema, --old-schema/--new-schema, --shape, or schema diff)"},
 		{o.diff_json && !is_diff && cmd != .Config, "--json only applies to diff and config (use --report json for check)" if is_check else "--json only applies to diff and config"},
-		{o.diff_facts && cmd != .Diff && cmd != .Fmt, "--facts only applies to diff and fmt"},
+		{o.diff_facts && cmd != .Diff && cmd != .Fmt && cmd != .Run, "--facts only applies to queries, diff, and fmt"},
 		{(o.old_schema != "" || o.new_schema != "") && !is_diff, "--old-schema and --new-schema only apply to diff and schema diff"},
 		{o.max_errors > 0 && !is_check && cmd != .Fmt && !(is_diff && (o.old_schema != "" || o.new_schema != "") && len(o.files) == 1), "--max-errors only applies to check, fmt, and single-file diff drift"},
 		{o.jsonpath && cmd != .Run && !(is_check && has_cf), "--jsonpath can only be used with query execution or check --filter"},
@@ -335,7 +336,9 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{len(o.redact_paths) > 0 && is_check && o.report == .Basic && o.quarantine == "", "--redact does not apply to --report basic without --quarantine"},
 		{o.in_place && cmd != .Fmt && cmd != .Edit, "--in-place only applies to fmt and edit"},
 		{o.recursive && cmd != .Fmt && cmd != .Edit, "--recursive only applies to fmt and edit"},
+		{o.recursive && !o.in_place, "--recursive requires --in-place"},
 		{o.yes && cmd != .Fmt && cmd != .Edit, "--yes only applies to fmt and edit"},
+		{o.yes && (!o.in_place || !o.recursive), "--yes requires --in-place --recursive"},
 		{o.check && cmd != .Fmt && cmd != .Edit && cmd != .Config, "--check only applies to fmt, edit, and config"},
 		{o.reflow && cmd != .Edit, "--reflow only applies to edit"},
 		{o.diff_preview && cmd != .Edit && cmd != .Fmt, "--diff only applies to fmt and edit"},
@@ -398,9 +401,17 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	}
 	if cmd == .Edit && !has_edit_patch && o.filter == nil && !o.from_file { return strings.clone("edit needs a filter", a) }
 	if o.no_filename && !o.each { return strings.clone("--no-filename has no use without --each", a) }
-	if o.each && !o.no_filename && o.has_to {
-		if te, ok := engine.entry_of_spec(o.to_spec); ok && te.binary {
-			return strings.clone("--each labels the lines of its output, and binary output writes none: add --no-filename", a)
+	if o.each && !o.no_filename {
+		if o.to_render != .None {
+			return fmt.aprintf("--each labels output lines, which corrupts --to %s output: add --no-filename", o.to_name, allocator = a)
+		}
+		if o.has_to {
+			if te, ok := engine.entry_of_spec(o.to_spec); ok && (te.binary || te.tabular) {
+				if te.binary {
+					return strings.clone("--each labels the lines of its output, and binary output writes none: add --no-filename", a)
+				}
+				return fmt.aprintf("--each labels output lines, which corrupts --to %s tabular output: add --no-filename", o.to_name, allocator = a)
+			}
 		}
 	}
 	if o.seq && o.has_from {

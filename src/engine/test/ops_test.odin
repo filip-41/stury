@@ -1077,7 +1077,7 @@ ops_yaml11_cross_format_and_edit :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 
-	opts11 := tape.Options{format = tape.Yaml_Options{.Yaml_1_1}}
+	opts11 := tape.Options{format = tape.Yaml_Options{dialect = .Yaml_1_1}}
 
 	// >308-digit YAML 1.1 integers refuse in TOML (never corrupt to `inf`/`-inf`),
 	// while genuine `.inf`/`-.inf` still write `inf`/`-inf`.
@@ -1155,7 +1155,7 @@ ops_yaml11_cross_format_and_edit :: proc(t: ^testing.T) {
 		testing.expect_value(t, c_rel_txt, "2001-12-15T02:59:43.10-05:00")
 
 		// Foreign CBOR (Tag 0, Tag 1004) & TOML dates -> YAML 1.1 write bare without `!!timestamp`.
-		c2y, c2y_drop, c2y_err := engine.write(&cbor_doc, yaml.Spec.Yaml_1_2, {indent = 2, format = tape.Yaml_Options{.Yaml_1_1}})
+		c2y, c2y_drop, c2y_err := engine.write(&cbor_doc, yaml.Spec.Yaml_1_2, {indent = 2, format = tape.Yaml_Options{dialect = .Yaml_1_1}})
 		testing.expectf(t, c2y_err == nil && c2y_drop == {}, "cbor->yaml11: err=%v drop=%v out=%q", c2y_err, c2y_drop, string(c2y))
 		defer delete(c2y)
 		testing.expectf(t, !strings.contains(string(c2y), "!!timestamp"), "cbor->yaml11 emitted redundant tag: %q", string(c2y))
@@ -1188,7 +1188,7 @@ ops_yaml11_cross_format_and_edit :: proc(t: ^testing.T) {
 		}
 
 		// MsgPack -> YAML 1.1 writes bare timestamp without `!!timestamp`, 0 dropped facts.
-		m2y, m2y_drop, m2y_err := engine.write(&mp_doc, yaml.Spec.Yaml_1_2, {indent = 2, format = tape.Yaml_Options{.Yaml_1_1}})
+		m2y, m2y_drop, m2y_err := engine.write(&mp_doc, yaml.Spec.Yaml_1_2, {indent = 2, format = tape.Yaml_Options{dialect = .Yaml_1_1}})
 		testing.expectf(t, m2y_err == nil && m2y_drop == {}, "msgpack->yaml11: err=%v drop=%v out=%q", m2y_err, m2y_drop, string(m2y))
 		defer delete(m2y)
 		testing.expectf(t, !strings.contains(string(m2y), "!!timestamp"), "msgpack->yaml11 emitted redundant tag: %q", string(m2y))
@@ -1234,7 +1234,7 @@ ops_yaml11_cross_format_and_edit :: proc(t: ^testing.T) {
 		_, serr := edit.set_path(&ov, {tape.Name("extra")}, edit.val_string("on"))
 		testing.expect_value(t, serr, nil)
 
-		ydoc, cres, cerr := engine.edit_commit_document(&ov, yaml.Spec.Yaml_1_2, {indent = 2}, context.allocator, {.Yaml_1_1})
+		ydoc, cres, cerr := engine.edit_commit_document(&ov, yaml.Spec.Yaml_1_2, {indent = 2}, context.allocator, {dialect = .Yaml_1_1})
 		testing.expect_value(t, cerr, nil)
 		defer tape.destroy(&ydoc)
 		defer edit.destroy_commit_result(&cres)

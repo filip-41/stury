@@ -369,8 +369,11 @@ write_check :: proc "contextless" (spec: u8, opts: Write_Options) -> Write_Error
 @(private = "file")
 write_check_flags :: proc "contextless" (spec: u8, opts: Write_Options, allowed: write.Option_Flags) -> Write_Error {
 	write.check_options(spec, u8(max(Spec)), opts, allowed) or_return
-	if xo, ok := opts.format.(tape.Xml_Options); ok && len(xo.root) > 0 {
-		if !is_valid_name(xo.root) {
+	if xo, ok := opts.format.(tape.Xml_Options); ok {
+		if xo.transcoded {
+			return tape.Bad_Option{"format"}
+		}
+		if len(xo.root) > 0 && !is_valid_name(xo.root) {
 			return tape.Bad_Option{"root"}
 		}
 	}

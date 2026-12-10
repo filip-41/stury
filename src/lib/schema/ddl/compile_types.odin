@@ -52,6 +52,7 @@ populate_meta :: proc(c: ^Compiler, meta: ^Table_Meta, a: runtime.Allocator) -> 
 		return false
 	}
 	meta.uncompiled_checks = c.uncompiled
+	meta.table_count = len(c.parsed.tables)
 
 	if len(c.tbl.primary_key) > 0 {
 		pk, ok := clone_ss(c.tbl.primary_key, a)
@@ -146,10 +147,9 @@ build_column_node :: proc(c: ^Compiler, col_idx: int, col: ^Column_Def) -> rules
 	return c_add_node(c, n)
 }
 
-// A time or timestamp without a zone as exports spell it: RFC 3339 with or without the offset, a space for `T`, or a
-// date alone, which the database reads as midnight.
+// A timestamp without a zone: valid Gregorian calendar date plus required clock time (`T`/`t`/` ` separator) and optional offset.
 @(private = "file")
-LOCAL_TIMESTAMP :: `^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])([Tt ]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?)?([Zz]|[+-]([01][0-9]|2[0-3])(:?[0-5][0-9])?)?$`
+LOCAL_TIMESTAMP :: "^" + rules.DATE_PATTERN_BODY + `[Tt ]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?([Zz]|[+-]([01][0-9]|2[0-3])(:?[0-5][0-9])?)?$`
 
 @(private = "file")
 LOCAL_TIME :: `^([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?([Zz]|[+-]([01][0-9]|2[0-3])(:?[0-5][0-9])?)?$`

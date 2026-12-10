@@ -500,6 +500,9 @@ overlay_set_at :: proc(h: ^Heap, t: Value, key: string, idx: int, is_member: boo
 			}
 			has_rep_arr := rep_arr_h != edit.NO_HANDLE
 			if type_of(x) != .Array && (has_rep_arr || len(sibs) > 1) {
+				if key == tape.TEXT_KEY {
+					return NULL, overlay_fail_edit(h, edit.refuse(.Text_Markup, "element has multiple #text runs; index with .\"#text\"[i] or assign an array"))
+				}
 				if werr := collapse_grouped_xml_member(h, ob.ov, eh, key, first_base_idx, has_base, rep_arr_h, x); werr != nil {
 					return NULL, overlay_fail_edit(h, werr)
 				}

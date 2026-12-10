@@ -512,11 +512,18 @@ read_text :: proc(with: Schema_Reader, src: []u8, allocator: runtime.Allocator, 
 }
 
 @(private)
-dialect :: proc(r: ^Reader, uri: string, depth := 0) -> (draft: Draft, vocab: Vocabs, why: string) {
+meta_draft_of :: proc(uri: string) -> (Draft, bool) {
 	named, _, _ := strings.partition(uri, "#")
 	for m in META {
-		if d, is_draft := m.draft.?; is_draft && m.uri == named { return d, ALL_VOCABS, "" }
+		if d, is_draft := m.draft.?; is_draft && m.uri == named { return d, true }
 	}
+	return {}, false
+}
+
+@(private)
+dialect :: proc(r: ^Reader, uri: string, depth := 0) -> (draft: Draft, vocab: Vocabs, why: string) {
+	named, _, _ := strings.partition(uri, "#")
+	if md, ok := meta_draft_of(named); ok { return md, ALL_VOCABS, "" }
 	if depth > 4 {
 		return {}, {}, "chains $schema through more than four meta-schemas"
 	}
@@ -530,24 +537,39 @@ dialect :: proc(r: ^Reader, uri: string, depth := 0) -> (draft: Draft, vocab: Vo
 	doc := r.sources[source]
 	draft, vocab = r.res.opts.draft.? or_else .D2020_12, ALL_VOCABS
 	required, has_vocab := doc_member(doc, at, "$vocabulary", dups_in(r, doc))
+	self_meta := false
 	if parent, has := doc_member(doc, at, "$schema", dups_in(r, doc)); has {
 		if text, tok := string_of(r, doc, parent); tok {
 			parent_uri := uri_resolve(named, text, r.scratch)
 			parent_named, _, _ := strings.partition(parent_uri, "#")
-			if !(has_vocab && parent_named == named) {
+			if has_vocab && parent_named == named {
+				self_meta = true
+			} else {
 				draft, vocab, why = dialect(r, parent_uri, depth + 1)
 			}
 		}
 	}
-	if has_vocab && why == "" { vocab, why = vocabularies_of(r, doc, required) }
+	if has_vocab && why == "" {
+		inferred: Maybe(Draft)
+		vocab, inferred, why = vocabularies_of(r, doc, required)
+		if self_meta && why == "" {
+			if md, ok := meta_draft_of(named); ok {
+				draft = md
+			} else if id, has_id := inferred.?; has_id {
+				draft = id
+			} else {
+				draft = r.res.opts.draft.? or_else .D2020_12
+			}
+		}
+	}
 	return
 }
 
 @(private)
-vocabularies_of :: proc(r: ^Reader, doc: ^tape.Document, v: tape.Node_Index) -> (vocab: Vocabs, why: string) {
+vocabularies_of :: proc(r: ^Reader, doc: ^tape.Document, v: tape.Node_Index) -> (vocab: Vocabs, inferred_draft: Maybe(Draft), why: string) {
 	rd := tape.Reader{doc = doc}
 	it, p, err := tape.children(rd, v, r.scratch)
-	if err != nil || p != .Found { return {}, "" }
+	if err != nil || p != .Found { return {}, nil, "" }
 	defer tape.destroy_children(&it)
 	for {
 		k, value, cp := tape.next_child(rd, &it, dups_in(r, doc))
@@ -556,9 +578,16 @@ vocabularies_of :: proc(r: ^Reader, doc: ^tape.Document, v: tape.Node_Index) -> 
 		if !uok { continue }
 		if set, known := vocabulary_of(uri); known {
 			vocab += set
+			if inferred_draft == nil {
+				if strings.has_prefix(uri, VOCAB_URI_2019) {
+					inferred_draft = .D2019_09
+				} else if strings.has_prefix(uri, VOCAB_URI_2020) {
+					inferred_draft = .D2020_12
+				}
+			}
 			if uri == VOCAB_URI_2019 + "format" && doc.nodes[value].kind == .True { vocab += {.Format_Assert} }
 		} else if doc.nodes[value].kind == .True {
-			return {}, "requires a vocabulary the reader does not know"
+			return {}, nil, "requires a vocabulary the reader does not know"
 		}
 	}
 }

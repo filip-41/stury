@@ -874,3 +874,73 @@ walk_seq_in_place_gz_jsonc_dir_glob_and_depth_cap :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.stdout, "top\n")
 	}
 }
+
+@(test)
+walk_recursive_yes_validation_and_ignore_files :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. `--recursive` requires `--in-place`; `--yes` requires `--in-place --recursive`.
+	{
+		r1 := invoke_str({"fmt", "--recursive"}, `{"a":1}`); defer run_out_destroy(&r1)
+		testing.expect_value(t, r1.code, 2)
+		testing.expect(t, strings.contains(r1.stderr, "--recursive requires --in-place"), r1.stderr)
+
+		r2 := invoke_str({"edit", "--recursive", "."}, `{"a":1}`); defer run_out_destroy(&r2)
+		testing.expect_value(t, r2.code, 2)
+		testing.expect(t, strings.contains(r2.stderr, "--recursive requires --in-place"), r2.stderr)
+
+		r3 := invoke_str({"fmt", "--yes"}, `{"a":1}`); defer run_out_destroy(&r3)
+		testing.expect_value(t, r3.code, 2)
+		testing.expect(t, strings.contains(r3.stderr, "--yes requires --in-place --recursive"), r3.stderr)
+
+		r4 := invoke_str({"fmt", "-i", "--yes", "x.json"}, `{"a":1}`); defer run_out_destroy(&r4)
+		testing.expect_value(t, r4.code, 2)
+		testing.expect(t, strings.contains(r4.stderr, "--yes requires --in-place --recursive"), r4.stderr)
+	}
+
+	// 2. `.ignore` and `.sturyignore` inside a git repo follow `.gitignore` < `.ignore` < `.sturyignore` precedence.
+	{
+		gdir := make_tmp_dir(t); defer drop_tmp_dir(gdir)
+		walk_put_file(t, gdir, ".git/HEAD", "ref: refs/heads/main\n")
+		walk_put_file(t, gdir, ".gitignore", "a.json\nb.json\nc.json\n")
+		walk_put_file(t, gdir, ".ignore", "!b.json\n!c.json\nd.json\n")
+		walk_put_file(t, gdir, ".sturyignore", "c.json\n!d.json\ne.json\n")
+		walk_put_file(t, gdir, "a.json", `{"k":"a"}`)
+		walk_put_file(t, gdir, "b.json", `{"k":"b"}`)
+		walk_put_file(t, gdir, "c.json", `{"k":"c"}`)
+		walk_put_file(t, gdir, "d.json", `{"k":"d"}`)
+		walk_put_file(t, gdir, "e.json", `{"k":"e"}`)
+		walk_put_file(t, gdir, "keep.json", `{"k":"keep"}`)
+
+		r := invoke({"-r", ".k", gdir}); defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 0, "git ignore precedence failed: %s", r.stderr)
+		testing.expect_value(t, r.stdout, "b\nd\nkeep\n")
+
+		r_no := invoke({"-r", "--no-ignore", ".k", gdir}); defer run_out_destroy(&r_no)
+		testing.expect_value(t, r_no.code, 0)
+		testing.expect_value(t, r_no.stdout, "a\nb\nc\nd\ne\nkeep\n")
+	}
+
+	// 3. Outside a git repo, `.ignore` and `.sturyignore` still apply (while `.gitignore` does not), and `--no-ignore` disables them.
+	{
+		ndir := make_tmp_dir(t); defer drop_tmp_dir(ndir)
+		walk_put_file(t, ndir, ".gitignore", "gi_only.json\n")
+		walk_put_file(t, ndir, ".ignore", "ig_drop.json\noverride.json\n")
+		walk_put_file(t, ndir, ".sturyignore", "!override.json\nsi_drop.json\n")
+		walk_put_file(t, ndir, "gi_only.json", `{"k":"gi"}`)
+		walk_put_file(t, ndir, "ig_drop.json", `{"k":"ig"}`)
+		walk_put_file(t, ndir, "override.json", `{"k":"ov"}`)
+		walk_put_file(t, ndir, "si_drop.json", `{"k":"si"}`)
+		walk_put_file(t, ndir, "sub/.ignore", "nested_drop.json\n")
+		walk_put_file(t, ndir, "sub/nested_drop.json", `{"k":"nd"}`)
+		walk_put_file(t, ndir, "sub/ok.json", `{"k":"ok"}`)
+
+		r := invoke({"-r", ".k", ndir}); defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 0, "non-git ignore failed: %s", r.stderr)
+		testing.expect_value(t, r.stdout, "gi\nov\nok\n")
+
+		r_no := invoke({"-r", "--no-ignore", ".k", ndir}); defer run_out_destroy(&r_no)
+		testing.expect_value(t, r_no.code, 0)
+		testing.expect_value(t, r_no.stdout, "gi\nig\nov\nsi\nnd\nok\n")
+	}
+}

@@ -20,7 +20,7 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 	schema_cache_init(&sc_cache, lalloc)
 	defer if !fast_exit { schema_cache_destroy(&sc_cache) }
 	if o.schema_file != "" {
-		if _, ok := schema_cache_get(&sc_cache, o, o.schema_file, stderr_w, stdin_override); !ok {
+		if _, ok := schema_cache_get(&sc_cache, o, o.schema_file, stderr_w, stdin_override, strict_ddl_checks = .Schema in o.cli_set); !ok {
 			return EXIT_USAGE
 		}
 	}
@@ -117,7 +117,7 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 		}
 		if file_o.schema_file != "" && (cli_schema || need_xml_schema) {
 			sc_ok: bool
-			sc, sc_ok = schema_cache_get(&sc_cache, &file_o, file_o.schema_file, stderr_w, stdin_override)
+			sc, sc_ok = schema_cache_get(&sc_cache, &file_o, file_o.schema_file, stderr_w, stdin_override, strict_ddl_checks = cli_schema)
 			if !sc_ok { return EXIT_USAGE }
 		}
 		file_changed := false
@@ -318,7 +318,7 @@ fmt_files_parallel :: proc(
 			}
 			if s.file_o.schema_file != "" && (cli_schema || need_xml_schema) && s.sc == nil {
 				sc_ok: bool
-				s.sc, sc_ok = schema_cache_get(sc_cache, &s.file_o, s.file_o.schema_file, usage_w, stdin_override)
+				s.sc, sc_ok = schema_cache_get(sc_cache, &s.file_o, s.file_o.schema_file, usage_w, stdin_override, strict_ddl_checks = cli_schema)
 				if !sc_ok {
 					run_n = k
 					usage_failed = true

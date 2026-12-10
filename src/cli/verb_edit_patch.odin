@@ -292,13 +292,14 @@ run_edit_patch :: proc(
 	patch_sp := engine.spec_of_id(.Json)
 	if dsp, _, pok := detect_path_format(patch_path); pok { patch_sp = dsp }
 	pe, _ := engine.entry_of_spec(patch_sp)
-	pv, pv_ok := read_input_view(patch_path, stdin_override if patch_path == "-" else nil, stderr_w, alloc, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(pe), opts = o, spec_hint = patch_sp)
+	patch_o := o^
+	pv, pv_ok := read_input_view(patch_path, stdin_override if patch_path == "-" else nil, stderr_w, alloc, max_memory = patch_o.budget.memory, is_binary = entry_skips_magic_decomp(pe), opts = &patch_o, spec_hint = patch_sp)
 	if !pv_ok { return EXIT_RUNTIME if pv.data_err else EXIT_USAGE }
 	defer if !fast_exit { input_view_release(&pv) }
 
 	no_snip := len(o.redact_paths) > 0
 	patch_disp := "<stdin>" if patch_path == "-" else patch_path
-	patch_doc, pberr := engine.build(pv.data, patch_sp, read_opts_of(o, patch_sp, nil), alloc)
+	patch_doc, pberr := engine.build(pv.data, patch_sp, read_opts_of(&patch_o, patch_sp, nil, xml_transcoded = pv.transcoded), alloc)
 	if pberr != nil {
 		_ = print_tape_error(stderr_w, patch_disp, pberr, pv.data, patch_sp, no_snippet = no_snip)
 		return EXIT_RUNTIME
@@ -342,7 +343,6 @@ run_edit_patch :: proc(
 		disp := "<stdin>" if p == "-" else p
 		sp, fr := detect_file_spec(&file_o, p, alloc)
 		e, _ := engine.entry_of_spec(sp)
-		ro := read_opts_of(&file_o, sp, runner)
 		skip_rel := fast_exit && pidx == len(paths) - 1
 
 		v, rok := read_input_view_ci(ci_ptr, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e), opts = &file_o, spec_hint = sp)
@@ -357,8 +357,9 @@ run_edit_patch :: proc(
 		}
 		if ci_ptr != nil { _ = ci_report_add_target(ci_ptr, p, "<stdin>") }
 		defer if !skip_rel { input_view_release(&v) }
+		ro := read_opts_of(&file_o, sp, runner, xml_transcoded = v.transcoded)
 		src := v.data
-		if e.family == .Json && fr == .Single && len(bytes.trim_space(src)) == 0 {
+		if e.family == .Json && fr == .Single && is_empty_after_bom(src) {
 			if ci_ptr != nil {
 				_ = ci_record_empty_json(ci_ptr, disp)
 			} else {

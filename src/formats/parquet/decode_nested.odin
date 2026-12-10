@@ -56,6 +56,7 @@ decode_nested_row_group_leaves :: proc(
 	steps: ^u64,
 	stats: ^Scan_Stats,
 	allocator: runtime.Allocator,
+	saw_date: ^bool = nil,
 ) -> (out: []Leaf_Stream, err: tape.Error) {
 	n_leaves := len(tree.leaves)
 	if len(rg.columns) != n_leaves {
@@ -146,6 +147,7 @@ decode_nested_row_group_leaves :: proc(
 			stats,
 			allocator,
 			&zdec,
+			saw_date,
 		) or_return
 	}
 	return out_streams, nil

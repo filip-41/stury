@@ -64,7 +64,9 @@ Test_Kind :: enum u8 {
 	Has,
 	Root,
 	Empty,
-	Nth, // every `:nth-*` and the child and type positions, by `flags` and `list`
+	Nth,          // every `:nth-*` and the child and type positions, by `flags` and `list`
+	Type_Ns,      // namespaced type selector (`*|local`, `|local`, `p|local`, `|`, `p|*`)
+	Attribute_Ns, // namespaced attribute selector (`[*|attr]`, `[|attr]`, `[p|attr]`)
 }
 
 @(private)
@@ -80,9 +82,14 @@ Attribute_Op :: enum u8 {
 
 @(private)
 Test_Flag :: enum u8 {
-	Fold,    // the `i` flag: the value compares ASCII case-insensitively
-	Last,    // counted from the last sibling
-	Of_Type, // counted among the siblings of the element's name
+	Fold,         // the `i` flag: the value compares ASCII case-insensitively
+	Sensitive,    // the `s` flag: the value compares ASCII case-sensitively
+	Last,         // counted from the last sibling
+	Of_Type,      // counted among the siblings of the element's name
+	Ns_Any,       // `*|local` namespace wildcard
+	Ns_None,      // `|local` or `|*` no-namespace constraint
+	Ns_Prefix,    // `p|local` or `p|*` namespace prefix (stored in `Test.list`)
+	Html_Ci_Attr, // HTML attribute whose value compares ASCII case-insensitively unless `s` is set
 }
 
 @(private)

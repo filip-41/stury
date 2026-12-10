@@ -139,10 +139,12 @@ Checker :: struct {
 	ctx:               ^runtime.Context,
 	verdicts:          ^Verdict_Memo,
 	xml_state:         ^Xml_State,
+	sql_state:         ^Sql_State,
 	is_xml:            bool,
 	has_attr_facts:    bool,
 	xml_active:        bool,
-	_xml_pad:          [5]u8, // explicit padding: Odin zeroes `h: Checker = ---` via `bzero` if implicit padding exists!
+	sql_active:        bool,
+	_xml_pad:          [4]u8, // explicit padding: Odin zeroes `h: Checker = ---` via `bzero` if implicit padding exists!
 	arr_uniq_slots:    [64]u8,
 	arr_uniq_spells:   [32]u16,
 	arr_uniq_strs:     [32]string,
@@ -170,7 +172,7 @@ Refusing_Nest :: enum u8 { None, Skip, Pass, Rest }
 
 @(private)
 can_direct :: #force_inline proc "contextless" (h: ^Checker) -> bool {
-	return h.capture_depth == 0 && h.budget.nodes == 0 && h.budget.depth == 0 && !h.xml_active
+	return h.capture_depth == 0 && h.budget.nodes == 0 && h.budget.depth == 0 && !h.xml_active && !h.sql_active
 }
 
 @(private)
@@ -190,12 +192,13 @@ DEAD_RECORD := Record{word = NO_KEY, kind = .End}
 @(private)
 checker_start :: #force_inline proc(h: ^Checker, plan: ^Plan, src: []u8, format: ^tape.Format, opts: Options, sink: ^Sink, expected: ^hook.Expected_Memo, allocator, scratch: runtime.Allocator, mem_budget: ^hook.Memory_Budget, ctx: ^runtime.Context) -> hook.Regs {
 	h.expected, h.plan, h.src, h.format = expected, plan, src, format
-	h.xml_ext, h.xml_ext_owned, h.xml_state = nil, false, nil
+	h.xml_ext, h.xml_ext_owned, h.xml_state, h.sql_state = nil, false, nil, nil
 	h.is_binary = format != nil && .Binary in format.caps
 	h.is_xml = format != nil && format.id == tape.FORMAT_ID_XML
 	h.has_attr_facts = format != nil && .Attribute in format.facts
 	h.xml_active = h.has_attr_facts && (plan.has_attrs || (h.is_xml && plan.has_xml_rules))
-	h.direct = opts.budget.nodes == 0 && opts.budget.depth == 0 && !h.xml_active
+	h.sql_active = len(plan.sql_checks) > 0
+	h.direct = opts.budget.nodes == 0 && opts.budget.depth == 0 && !h.xml_active && !h.sql_active
 	h.sink, h.sink_from = sink, len(sink.entries) if sink != nil else 0
 	h.allocator, h.scratch, h.mem_budget, h.budget = allocator, scratch, mem_budget, opts.budget
 	h.steps_used, h.nodes_seen = 0, 0
@@ -218,7 +221,7 @@ checker_start :: #force_inline proc(h: ^Checker, plan: ^Plan, src: []u8, format:
 
 @(private)
 checker_cleanup :: #force_inline proc(h: ^Checker) {
-	if h.capture_depth == 0 && h.sp == 0 && h.nf == 0 && !h.arr_uniq_in_use && !h.frames_heap && !h.tracker0_used && len(h.trackers) == 0 && !h.owns_pool && !h.xml_ext_owned && h.first_arena == nil && h.xml_state == nil {
+	if h.capture_depth == 0 && h.sp == 0 && h.nf == 0 && !h.arr_uniq_in_use && !h.frames_heap && !h.tracker0_used && len(h.trackers) == 0 && !h.owns_pool && !h.xml_ext_owned && h.first_arena == nil && h.xml_state == nil && h.sql_state == nil {
 		return
 	}
 	checker_cleanup_slow(h)
@@ -240,6 +243,7 @@ checker_cleanup_slow :: #force_no_inline proc(h: ^Checker) {
 		capture_abort(h)
 	}
 	if h.xml_state != nil { xml_state_destroy(h) }
+	if h.sql_state != nil { sql_state_destroy(h) }
 	for h.nf > 0 {
 		h.nf -= 1
 		factored_cleanup(h, factored_at(h, h.nf))

@@ -17,6 +17,71 @@ Col_Infer :: struct {
 	has_neg_int: bool,
 	nullable:    bool,
 	seen:        bool,
+	date_kind:   tape.Date_Kind,
+	time_utc:    bool,
+}
+
+@(private, require_results)
+infer_node_date_kind :: proc(
+	doc: ^tape.Document,
+	val: tape.Node_Index,
+	text_scratch: ^[dynamic]u8,
+) -> (dk: tape.Date_Kind, time_utc: bool, ok: bool) {
+	if .Dates not_in doc.flags {
+		return .None, false, false
+	}
+	dk = tape.date_kind(doc, val)
+	if dk == .None {
+		return .None, false, false
+	}
+	t := doc.nodes[val]
+	s: string
+	if .Held not_in doc.flags && t.spelling & tape.SPELLING_DECODE == 0 {
+		s = string(doc.src[t.lo:][:t.n])
+	} else {
+		decoded, st := tape.decode_text_into(doc, val, text_scratch)
+		if st != .Ok {
+			return .None, false, false
+		}
+		s = decoded
+	}
+	switch dk {
+	case .None:
+		return .None, false, false
+	case .Local_Date:
+		_, dok := parse_parquet_date_str(s)
+		return dk, false, dok
+	case .Local_Time:
+		_, is_utc, tok := parse_parquet_time_str(s, .Micros)
+		return dk, is_utc, tok
+	case .Datetime, .Local_Datetime:
+		_, tsok := parse_parquet_timestamp_str(s, .Micros)
+		return dk, false, tsok
+	}
+	return .None, false, false
+}
+
+@(private)
+apply_date_kind_to_schema_element :: proc "contextless" (se: ^Schema_Element, dk: tape.Date_Kind, time_utc: bool) {
+	switch dk {
+	case .None:
+	case .Local_Date:
+		se.phys_type = .Int32
+		se.converted = .Date
+		se.logical = {kind = .Date}
+	case .Local_Time:
+		se.phys_type = .Int64
+		se.converted = .Time_Micros if time_utc else .None
+		se.logical = {kind = .Time, is_utc = time_utc, time_unit = .Micros}
+	case .Datetime:
+		se.phys_type = .Int64
+		se.converted = .Timestamp_Micros
+		se.logical = {kind = .Timestamp, is_utc = true, time_unit = .Micros}
+	case .Local_Datetime:
+		se.phys_type = .Int64
+		se.converted = .None
+		se.logical = {kind = .Timestamp, is_utc = false, time_unit = .Micros}
+	}
 }
 
 // Fast classification of unheld ASCII decimal numbers during schema inference.
@@ -141,6 +206,7 @@ infer_cell :: #force_inline proc(
 	val: tape.Node_Index,
 	t: tape.Node,
 	col: ^Col_Infer,
+	text_scratch: ^[dynamic]u8,
 	has_nested: ^bool,
 ) -> Write_Error {
 	#partial switch t.kind {
@@ -164,8 +230,20 @@ infer_cell :: #force_inline proc(
 	case .String, .Plain:
 		if !col.seen {
 			col.phys, col.is_utf8, col.seen = .Byte_Array, true, true
+			if .Dates in doc.flags {
+				if dk, tu, dok := infer_node_date_kind(doc, val, text_scratch); dok {
+					col.date_kind = dk
+					col.time_utc = tu
+				}
+			}
 		} else if col.phys != .Byte_Array || !col.is_utf8 {
 			return ops_write.Refused{val, .No_Spelling}
+		} else if col.date_kind != .None && .Dates in doc.flags {
+			dk, tu, dok := infer_node_date_kind(doc, val, text_scratch)
+			if !dok || dk != col.date_kind || (dk == .Local_Time && tu != col.time_utc) {
+				col.date_kind = .None
+				col.time_utc = false
+			}
 		}
 	case .Bytes:
 		if !col.seen {
@@ -248,7 +326,7 @@ infer_parquet_columns :: proc(
 			}
 			for j in 0 ..< cells {
 				val := row_at + 1 + tape.Node_Index(j)
-				infer_cell(doc, src, fast_text_num, val, nodes[val], &list_p[j], &has_nested) or_return
+				infer_cell(doc, src, fast_text_num, val, nodes[val], &list_p[j], text_scratch, &has_nested) or_return
 				if has_nested { return nil, true, nil }
 			}
 			for j in cells ..< ncols {
@@ -316,7 +394,7 @@ infer_parquet_columns :: proc(
 					seen_row[ci] = true
 				}
 
-				infer_cell(doc, doc.src, fast_text_num, val, doc.nodes[val], &list[ci], &has_nested) or_return
+				infer_cell(doc, doc.src, fast_text_num, val, doc.nodes[val], &list[ci], text_scratch, &has_nested) or_return
 				if has_nested { return nil, true, nil }
 			}
 			for seen, j in seen_row {

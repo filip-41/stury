@@ -6,6 +6,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:mem"
 import "stury:lib/base/regex"
+import "stury:lib/core/docbuf"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 import "stury:lib/schema/check"
@@ -25,7 +26,7 @@ Sample_Options :: struct {
 // Takes each sample, a document borrowed for the call: it does not own its source, which the sampler frees afterwards.
 Sample_Sink :: #type proc(doc: ^tape.Document, user: rawptr)
 
-@(private = "file")
+@(private)
 Part :: struct {
 	node: rules.Node_Index,
 }
@@ -200,12 +201,42 @@ through_node :: proc(s: ^Path_Search, node: rules.Node_Index, depth: int, steps:
 	return false
 }
 
+// Token-tape format tagged with `FORMAT_ID_XML` so `check.check_document` activates XML attribute,
+// `targetNamespace`, and content-model checking on sampled XML documents while `xml.write` still XML-escapes text.
+@(private, rodata)
+XML_SAMPLE_FORMAT := tape.Format {
+	name      = "xml-tokens",
+	id        = tape.FORMAT_ID_XML,
+	options   = .None,
+	facts     = tape.COMMENTS + {.Attribute},
+	caps      = {.Json_Numbers},
+	dups      = .Last,
+	number    = docbuf.strict_number,
+	same_text = docbuf.plain_same_text,
+	key_hash  = docbuf.plain_key_hash,
+}
+
+@(private = "file")
+is_xml_sample_schema :: proc "contextless" (d: ^rules.Description, plan: ^check.Plan) -> bool {
+	if _, is_xml := d.ext.(rules.Xml_Schema_Ext); is_xml { return true }
+	return plan.has_attrs || len(plan.target_ns) > 0
+}
+
 @(private)
 eval_sample :: proc(g: ^Gen, plan: ^check.Plan, v: rules.Value, single_fail: bool) -> bool {
 	mem.dynamic_arena_reset(g.eval)
 	sink: check.Sink
 	if single_fail { check.sink_init(&sink, g.eval_a) }
 	defer if single_fail { check.sink_destroy(&sink) }
+	if is_xml_sample_schema(g.d, plan) {
+		ok: bool
+		g.doc, ok = value_to_xml_tape(g, v, &g.tokens, g.eval_a)
+		if !ok { return false }
+		res := check.check_document(&g.doc, plan, {}, &sink if single_fail else nil, g.eval_a)
+		valid := res.valid
+		check.result_destroy(&res)
+		return (!valid && len(sink.entries) == 1) if single_fail else valid
+	}
 	res := check.check_value(v, plan, {}, &sink if single_fail else nil, g.eval_a)
 	valid := res.valid
 	check.result_destroy(&res)
@@ -276,7 +307,7 @@ flatten_parts :: proc(g: ^Gen, out: ^[dynamic]Part, seen: ^map[rules.Node_Index]
 	return true
 }
 
-@(private = "file")
+@(private)
 draw_value :: proc(g: ^Gen, given: []Part, depth: int) -> (v: rules.Value, ok: bool) {
 	defer if !ok && g.culprit == rules.NONE {
 		for p in given { if p.node != rules.NONE { g.culprit = p.node } }
@@ -526,11 +557,15 @@ draw_object :: proc(g: ^Gen, parts: []Part, list: []^rules.Rules, depth: int) ->
 		}
 		append(&wanted, e)
 	}
+	_, is_xml := g.d.ext.(rules.Xml_Schema_Ext)
 	out := make([dynamic]rules.Member_Value, g.scratch)
 	for e in wanted {
 		if len(out) >= most { break }
 		x, got := draw_value(g, e.parts[:], depth - 1)
 		if !got { if e.required { return }; continue }
+		if is_xml && !e.required {
+			if arr, is_arr := x.([]rules.Value); is_arr && len(arr) == 0 { continue }
+		}
 		append(&out, rules.Member_Value{key = e.name, value = x})
 	}
 	if len(out) < least { return }

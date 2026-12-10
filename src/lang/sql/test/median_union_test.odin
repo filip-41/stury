@@ -161,6 +161,54 @@ sql_median_aggregate :: proc(t: ^testing.T) {
 	testing.expect_value(t, mcol.rows[0], `{"g":"x","median":50}`)
 	testing.expect_value(t, mcol.rows[1], `{"g":"y","median":15}`)
 	testing.expect_value(t, mcol.rows[2], `{"g":"z","median":7}`)
+
+	// S3-52(b): Mixed float + exact i64 > 2^53 must never lossily downcast the exact i64 median to f64.
+	run_sql_check(
+		t,
+		"SELECT MEDIAN(v) AS m FROM _",
+		`[{"v":1.5},{"v":9007199254740993},{"v":9007199254740995}]`,
+		{`{"m":9007199254740993}`},
+	)
+	run_sql_check(
+		t,
+		"SELECT MEDIAN(v) AS m FROM _",
+		`[{"v":1.5},{"v":9007199254740993},{"v":9007199254740997},{"v":9007199254740999}]`,
+		{`{"m":9007199254740995}`},
+	)
+
+	// Parallel merge where dst has safe ints (`not_int = false`) and src has float + >2^53 int (`not_int = true, use_exact = true`).
+	{
+		h3, h4: query.Heap
+		query.heap_init(&h3, context.allocator)
+		query.heap_init(&h4, context.allocator)
+		defer {
+			testing.expect_value(t, query.heap_live(&h3), u64(0))
+			testing.expect_value(t, query.heap_live(&h4), u64(0))
+			query.heap_destroy(&h3)
+			query.heap_destroy(&h4)
+		}
+		d3, _ := json.build(transmute([]u8)string(`[{"g":"k","v":10},{"g":"k","v":20}]`), .Json, {}, context.allocator)
+		d4, _ := json.build(transmute([]u8)string(`[{"g":"k","v":1.5},{"g":"k","v":9007199254740993},{"g":"k","v":9007199254740995},{"g":"k","v":9007199254740997},{"g":"k","v":9007199254740999}]`), .Json, {}, context.allocator)
+		v3, _ := query.document_value(&h3, d3, true); defer query.release(&h3, v3)
+		v4, _ := query.document_value(&h4, d4, true); defer query.release(&h4, v4)
+
+		r3, r4: sql.Run
+		testing.expect_value(t, sql.run_init(&r3, p1, &h3, nil), sql.Run_End.Done)
+		testing.expect_value(t, sql.run_init(&r4, p1, &h4, nil), sql.Run_End.Done)
+		defer sql.run_destroy(&r3)
+		defer sql.run_destroy(&r4)
+		testing.expect_value(t, sql.run_doc(&r3, v3, is_framed_row = false, emit = nil, data = nil), sql.Run_End.Done)
+		testing.expect_value(t, sql.run_doc(&r4, v4, is_framed_row = false, emit = nil, data = nil), sql.Run_End.Done)
+		testing.expect_value(t, sql.run_merge_groups(&r3, &r4), sql.Run_End.Done)
+
+		mcol2 := Collected{h = &h3, alloc = context.allocator}
+		defer destroy_collected(&mcol2)
+		testing.expect_value(t, sql.run_finish(&r3, collect_cb, &mcol2), sql.Run_End.Done)
+		testing.expect_value(t, len(mcol2.rows), 1)
+		if len(mcol2.rows) == 1 {
+			testing.expect_value(t, mcol2.rows[0], `{"g":"k","median":9007199254740993}`)
+		}
+	}
 }
 
 @(test)

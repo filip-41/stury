@@ -45,9 +45,14 @@ Render_Config :: struct {
 	to_spec:      engine.Spec,
 	to_framing:   engine.Framing,
 	to_name:      string,
-	write_opts:   engine.Write_Options,
-	dsv_out:      tape.Dsv_Options,
-	docs_emitted: u64,
+	write_opts:          engine.Write_Options,
+	dsv_out:             tape.Dsv_Options,
+	docs_emitted:        u64,
+	non_clamping_json:   bool,
+	target_facts:        tape.Facts,
+	watch_dropped_facts: tape.Facts,
+	dropped_facts_bits:  u32,
+	sql_saw_str_num_cmp: i32,
 }
 
 @(private = "file")
@@ -254,12 +259,13 @@ write_json_scalar :: proc(h: ^query.Heap, out: ^[dynamic]u8, v: query.Value, cfg
 		color_wrap(out, cfg, 4, false)
 		return st
 	case .Number:
-		if v.kind == .Double && math.is_nan(v.f) {
+		if v.kind == .Double && (math.is_nan(v.f) || (cfg.non_clamping_json && math.is_inf(v.f))) {
 			append_colored(out, cfg, 0, "null")
 			return .Ok
 		}
 		color_wrap(out, cfg, 3, true)
-		st := query.write_json(h, out, v, {double = jq.jq_double})
+		dfmt: proc(buf: []u8, f: f64) -> string = nil if cfg.non_clamping_json else jq.jq_double
+		st := query.write_json(h, out, v, {double = dfmt})
 		color_wrap(out, cfg, 3, false)
 		return st
 	}

@@ -259,8 +259,10 @@ write_node_decoded_string :: #force_no_inline proc(h: ^Heap, out: ^[dynamic]u8, 
 
 @(private = "file", cold)
 write_node_number_slow :: #force_no_inline proc(h: ^Heap, out: ^[dynamic]u8, d: ^Doc_Block, at: tape.Node_Index, t: tape.Node, double: proc(buf: []u8, f: f64) -> string) -> Status {
-	if b := d.doc.src[t.lo:][:t.n]; tape.is_json_number(b) {
-		return put_bytes(h, out, string(b))
+	if d.doc.format == nil || .Binary not_in d.doc.format.caps || t.spelling & tape.BINARY_NUM_TEXT != 0 {
+		if b := d.doc.src[t.lo:][:t.n]; tape.is_json_number(b) {
+			return put_bytes(h, out, string(b))
+		}
 	}
 	return write_number(h, out, Value{p = d, n = u32(at), kind = .Node}, double)
 }

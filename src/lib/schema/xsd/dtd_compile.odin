@@ -84,7 +84,7 @@ compile_dtd :: proc(
 	}
 
 	if meta != nil {
-		if !populate_schema_meta("", root_el.name, c.meta_attrs[:], allocator, meta) {
+		if !populate_schema_meta("", root_el.name, 1, c.meta_attrs[:], allocator, meta) {
 			return {}, make_error(.No_Memory, "out of memory", allocator)
 		}
 	}

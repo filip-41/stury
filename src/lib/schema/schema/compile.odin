@@ -33,6 +33,8 @@ Compiled :: struct {
 	plan:             check.Plan,
 	opts:             check.Options,
 	doc:              tape.Document,
+	draft:            Draft,
+	declared_schema:  bool,
 	owns_doc:         bool,
 	owns_description: bool,
 	res:              Resolver, // internal: keeps the documents a `$ref` loaded
@@ -95,9 +97,11 @@ compile_into :: proc(c: ^Compiled, doc: ^tape.Document, node: tape.Node_Index, o
 	desc, derr := new(rules.Description, c.allocator)
 	if derr != nil || desc == nil { return make_error(.No_Memory, "", "out of memory", allocator = c.allocator) }
 	c.description, c.owns_description = desc, true
-	d, rerr := read(doc, node, &c.res, c.allocator)
+	d, resolved_draft, declared_schema, rerr := read(doc, node, &c.res, c.allocator)
 	if rerr.kind != .None { return rerr }
 	c.description^ = d
+	c.draft = resolved_draft
+	c.declared_schema = declared_schema
 	plan, cerr := check.compile(c.description, c.allocator)
 	if cerr.kind != .None { return compile_failure(cerr) }
 	c.plan = plan
@@ -115,6 +119,11 @@ compile_description :: proc(d: ^rules.Description, opts := Options{}, allocator 
 	c, nerr := compiled_new(allocator)
 	if nerr.kind != .None { return nil, nerr }
 	c.description, c.opts = d, check_options(opts)
+	c.draft = opts.draft.? or_else .D2020_12
+	if jext, is_json := d.ext.(rules.Json_Schema_Ext); is_json && jext.schema_uri != "" {
+		c.declared_schema = true
+		if md, ok := meta_draft_of(jext.schema_uri); ok { c.draft = md }
+	}
 	asserted: rules.Description
 	work := d
 	if opts.format_assert {

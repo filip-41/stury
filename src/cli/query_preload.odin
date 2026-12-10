@@ -196,7 +196,7 @@ load_shared_aux :: proc(
 		if !(has_named && aux_named.has_max_records) {
 			total_uncapped_bytes += len(v.data)
 		}
-		aux_list[i] = {name = it.name, src = v.data, spec = sp, opts = read_opts_of(o, sp, nil), framing = fr}
+		aux_list[i] = {name = it.name, src = v.data, spec = sp, opts = read_opts_of(o, sp, nil, xml_transcoded = v.transcoded), framing = fr}
 	}
 	if o.threads != 1 && total_uncapped_bytes >= parallel_min_bytes {
 		aux_runner := base_runner

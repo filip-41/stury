@@ -12,6 +12,8 @@ Direction :: enum u8 { Load, Dump }
 
 Fragment_Token :: gen.Fragment_Token
 
+default_package_name :: gen.default_package_name
+
 // Delegates to `gen.write_odin`, converting `gen.Gen_Error` into `Model_Error`.
 @(require_results)
 write_odin :: proc(d: ^rules.Description, package_name: string, format_assert := false, allocator := context.allocator) -> (string, Error) {

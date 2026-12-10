@@ -34,6 +34,9 @@ Xc_Emit_Ctx :: struct {
 	failed:         bool,
 	stopped:        bool,
 	err_msg:        string,
+	target_facts:   tape.Facts,
+	watch_facts:    tape.Facts,
+	dropped:        tape.Facts,
 	alloc:          runtime.Allocator,
 }
 
@@ -198,6 +201,7 @@ xc_emit_value :: proc(raw: rawptr, v: query.Value) -> bool {
 
 	cfg := c.cfg
 	if cfg.to_tabular {
+		if c.watch_facts != {} { c.dropped += value_dropped_facts(c.h, v, c.target_facts, c.o.diff_facts) }
 		if vt == .Array {
 			first, es := query.element(c.h, v, 0)
 			if es != .Ok {
@@ -232,6 +236,7 @@ xc_emit_value :: proc(raw: rawptr, v: query.Value) -> bool {
 		return xc_emit_tabular_row(c, v)
 	}
 	if cfg.to_render != .None {
+		if c.watch_facts != {} { c.dropped += value_dropped_facts(c.h, v, c.target_facts, c.o.diff_facts) }
 		if c.rtw == nil {
 			rtw, aerr := new(Render_Table_Writer, c.alloc)
 			if aerr != nil || rtw == nil || !render_table_writer_start(rtw, cfg.to_render, c.o, out_stream_writer(c.osink), c.alloc) {
@@ -249,6 +254,7 @@ xc_emit_value :: proc(raw: rawptr, v: query.Value) -> bool {
 		return true
 	}
 	if cfg.to_columnar {
+		if c.watch_facts != {} { c.dropped += value_dropped_facts(c.h, v, c.target_facts, c.o.diff_facts) }
 		if c.cw == nil {
 			cw, aerr := new(Columnar_Writer, c.alloc)
 			if aerr != nil || cw == nil || !columnar_writer_start(cw, cfg.to_spec, cfg.write_opts, int(c.o.budget.depth), out_stream_writer(c.osink), c.alloc) {
@@ -273,11 +279,13 @@ xc_emit_value :: proc(raw: rawptr, v: query.Value) -> bool {
 		}
 		e, _ := engine.entry_of_spec(cfg.to_spec)
 		clear(&c.buf)
-		ok, emsg := write_value_as_format(c.h, v, cfg.to_spec, cfg.write_opts, &c.buf, {}, int(c.o.budget.depth), c.alloc, no_doc_bypass = cfg.dedup_all)
+		val_dropped: tape.Facts
+		ok, emsg := write_value_as_format(c.h, v, cfg.to_spec, cfg.write_opts, &c.buf, {}, int(c.o.budget.depth), c.alloc, no_doc_bypass = cfg.dedup_all, dropped_out = &val_dropped)
 		if !ok {
 			c.failed, c.err_msg = true, emsg
 			return false
 		}
+		if val_dropped != {} && (c.o.diff_facts || vt == .Object || vt == .Array) { c.dropped += val_dropped }
 		if e.family == .Yaml && cfg.docs_emitted >= 1 && !yaml_has_doc_start(c.buf[:]) {
 			if !out_stream_bytes(c.osink, transmute([]u8)string("---\n")) {
 				c.stopped = true
@@ -312,6 +320,7 @@ xc_emit_value :: proc(raw: rawptr, v: query.Value) -> bool {
 		}
 		prefix = transmute([]u8)strings.to_string(c.label_sb)
 	}
+	if c.watch_facts != {} { c.dropped += value_dropped_facts(c.h, v, c.target_facts, c.o.diff_facts) }
 	st, stopped := render_value_to_emitter(c.h, v, cfg, prefix, &c.buf, c.emit, true, &c.nul_err, &c.render_scratch)
 	if stopped {
 		c.stopped = true
@@ -366,6 +375,7 @@ run_xpath_css_query :: proc(
 	css_handle: rawptr
 
 	if o.xpath {
+		cfg.non_clamping_json = true
 		ok: bool; ccode: int
 		xp_prog, ok, ccode = compile_xpath_cmd(o, o.filter, stderr_w, alloc, stdin_override)
 		if !ok { return ccode }
@@ -449,7 +459,7 @@ run_xpath_css_query :: proc(
 		defer input_view_release(&v)
 
 		sp := detect_markup_query_spec(&file_o, p, v.data, alloc)
-		ro := read_opts_of(&file_o, sp, runner)
+		ro := read_opts_of(&file_o, sp, runner, xml_transcoded = v.transcoded)
 		doc, berr := engine.build(v.data, sp, ro, alloc)
 		if berr != nil {
 			_ = print_tape_error(stderr_w, disp, berr, v.data, sp)
@@ -459,7 +469,7 @@ run_xpath_css_query :: proc(
 		}
 		if file_o.xml_arrays == .Schema && file_o.schema_file != "" {
 			if fe, ok := engine.entry_of_spec(sp); ok && .Xml_Arrays in fe.caps {
-				if fsc, fsc_ok := schema_cache_get(&xml_sc_cache, &file_o, file_o.schema_file, stderr_w, stdin_override); fsc_ok {
+				if fsc, fsc_ok := schema_cache_get(&xml_sc_cache, &file_o, file_o.schema_file, stderr_w, stdin_override, strict_ddl_checks = false); fsc_ok {
 					if nerr := engine.apply_xml_arrays(&doc, .Schema, fsc.description, alloc); nerr != nil {
 						tape.destroy_document(&doc)
 						_ = print_tape_error(stderr_w, disp, nerr, v.data, sp)
@@ -495,6 +505,9 @@ run_xpath_css_query :: proc(
 		ectx.failed = false
 		ectx.stopped = false
 		ectx.nul_err = false
+		ectx.dropped = {}
+		ectx.target_facts = target_facts_of(&file_o, cfg)
+		ectx.watch_facts = watch_facts_for(&file_o, cfg, sp)
 		if ectx.err_msg != "" {
 			delete(ectx.err_msg, alloc)
 			ectx.err_msg = ""
@@ -560,6 +573,10 @@ run_xpath_css_query :: proc(
 		query.release(&h, doc_val)
 		query.heap_destroy(&h)
 		ectx.h = nil
+
+		if !file_failed && !ectx.failed && ectx.dropped != {} {
+			maybe_write_dropped_facts(&file_o, nil, stderr_w, disp, ectx.dropped)
+		}
 
 		if o.each {
 			if wcode := xc_finish_writers(&ectx, stderr_w, !ectx.failed && !file_failed); wcode != EXIT_OK {

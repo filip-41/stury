@@ -104,6 +104,12 @@ Desc_Builder :: struct {
 	closed_empty_attrs: i32,
 	cm_buf:             []rules.Xml_Content_Model,
 	cm_len:             int,
+	attr_wc_buf:        []rules.Xml_Attr_Wildcard,
+	attr_wc_len:        int,
+	global_elem_buf:    []rules.Xml_Global_Decl,
+	global_elem_len:    int,
+	global_attr_buf:    []rules.Xml_Global_Decl,
+	global_attr_len:    int,
 	oom:                bool,
 }
 
@@ -133,50 +139,103 @@ db_init :: proc(
 }
 
 @(private)
-db_push_cm :: proc(b: ^Desc_Builder, cm: rules.Xml_Content_Model) -> bool {
+db_push_slice :: proc(b: ^Desc_Builder, buf: ^[]$T, count: ^int, item: T) -> bool {
 	if db_failed(b) { return false }
-	if b.cm_len == len(b.cm_buf) {
-		new_cap := max(len(b.cm_buf) * 2, 4)
-		grown, err := make([]rules.Xml_Content_Model, new_cap, b.scratch)
+	if count^ == len(buf^) {
+		new_cap := max(len(buf^) * 2, 4)
+		grown, err := make([]T, new_cap, b.scratch)
 		if err != nil { db_note_alloc_fail(b); return false }
-		if b.cm_len > 0 { copy(grown, b.cm_buf[:b.cm_len]) }
-		b.cm_buf = grown
+		if count^ > 0 { copy(grown, buf^[:count^]) }
+		buf^ = grown
 	}
-	b.cm_buf[b.cm_len] = cm
-	b.cm_len += 1
+	buf^[count^] = item
+	count^ += 1
 	return true
+}
+
+@(private)
+db_push_cm :: proc(b: ^Desc_Builder, cm: rules.Xml_Content_Model) -> bool {
+	return db_push_slice(b, &b.cm_buf, &b.cm_len, cm)
+}
+
+@(private = "file")
+db_clone_wildcard :: proc(b: ^Desc_Builder, wc: rules.Xml_Wildcard) -> (out: rules.Xml_Wildcard, ok: bool) {
+	out = wc
+	out.ns_list = nil
+	if len(wc.ns_list) == 0 { return out, true }
+	sl, err := make([]string, len(wc.ns_list), b.allocator)
+	if err != nil { db_note_alloc_fail(b); return {}, false }
+	for ns, i in wc.ns_list {
+		sl[i] = db_keep(b, ns)
+		if db_failed(b) { delete(sl, b.allocator); return {}, false }
+	}
+	out.ns_list = sl
+	return out, true
 }
 
 @(private)
 db_finish_xml_ext :: proc(b: ^Desc_Builder, target_ns: string) {
 	if db_failed(b) { return }
-	if b.cm_len == 0 {
+	if b.cm_len == 0 && b.attr_wc_len == 0 && b.global_elem_len == 0 && b.global_attr_len == 0 {
 		if target_ns != "" {
 			b.d.ext = rules.Xml_Schema_Ext{target_namespace = target_ns}
 		}
 		return
 	}
-	cms, cerr := make([]rules.Xml_Content_Model, b.cm_len, b.allocator)
-	if cerr != nil {
-		db_note_alloc_fail(b)
-		return
-	}
-	// Attach immediately so `description_destroy` frees any cloned particles if OOM hits partway through.
-	b.d.ext = rules.Xml_Schema_Ext{target_namespace = target_ns, content_models = cms}
-	for cm, i in b.cm_buf[:b.cm_len] {
-		dst := cm
-		dst.particles = nil
-		if len(cm.particles) > 0 {
-			ps, perr := make([]rules.Xml_Particle, len(cm.particles), b.allocator)
-			if perr != nil {
-				db_note_alloc_fail(b)
-				return
+	ext := rules.Xml_Schema_Ext{target_namespace = target_ns}
+	if b.cm_len > 0 {
+		cms, cerr := make([]rules.Xml_Content_Model, b.cm_len, b.allocator)
+		if cerr != nil { db_note_alloc_fail(b); return }
+		ext.content_models = cms
+		b.d.ext = ext
+		for cm, i in b.cm_buf[:b.cm_len] {
+			dst := cm
+			dst.particles = nil
+			if len(cm.particles) > 0 {
+				ps, perr := make([]rules.Xml_Particle, len(cm.particles), b.allocator)
+				if perr != nil { db_note_alloc_fail(b); return }
+				dst.particles = ps
+				cms[i] = dst
+				for pt, j in cm.particles {
+					ps[j] = pt
+					ps[j].wildcard.ns_list = nil
+					if pt.is_any {
+						wc, wok := db_clone_wildcard(b, pt.wildcard)
+						if !wok { return }
+						ps[j].wildcard = wc
+					}
+				}
+			} else {
+				cms[i] = dst
 			}
-			copy(ps, cm.particles)
-			dst.particles = ps
 		}
-		cms[i] = dst
 	}
+	if b.attr_wc_len > 0 {
+		awcs, aerr := make([]rules.Xml_Attr_Wildcard, b.attr_wc_len, b.allocator)
+		if aerr != nil { db_note_alloc_fail(b); return }
+		ext.attr_wildcards = awcs
+		b.d.ext = ext
+		for aw, i in b.attr_wc_buf[:b.attr_wc_len] {
+			wc, wok := db_clone_wildcard(b, aw.wildcard)
+			if !wok { return }
+			awcs[i] = {object = aw.object, wildcard = wc}
+		}
+	}
+	if b.global_elem_len > 0 {
+		gels, gerr := make([]rules.Xml_Global_Decl, b.global_elem_len, b.allocator)
+		if gerr != nil { db_note_alloc_fail(b); return }
+		copy(gels, b.global_elem_buf[:b.global_elem_len])
+		ext.global_elements = gels
+		b.d.ext = ext
+	}
+	if b.global_attr_len > 0 {
+		gats, gaerr := make([]rules.Xml_Global_Decl, b.global_attr_len, b.allocator)
+		if gaerr != nil { db_note_alloc_fail(b); return }
+		copy(gats, b.global_attr_buf[:b.global_attr_len])
+		ext.global_attrs = gats
+		b.d.ext = ext
+	}
+	b.d.ext = ext
 }
 
 @(private)
@@ -410,22 +469,34 @@ db_closed_empty_attrs :: proc(b: ^Desc_Builder) -> i32 {
 }
 
 // Builds the 1-based `rules.Node.attributes` index for an XML element under `.Xml_Facts`.
-// Returns `0` only when no attributes are declared and `any_attr` is true (unconstrained attributes).
+// Returns `0` only when no attributes are declared and `any_attr` is true with an unconstrained (`##any`, `skip`) wildcard.
 @(private)
-db_attr_object_ref :: proc(b: ^Desc_Builder, members: []rules.Member, any_attr: bool) -> i32 {
+db_attr_object_ref :: proc(b: ^Desc_Builder, members: []rules.Member, any_attr: bool, wc := Xsd_Wildcard{}) -> i32 {
 	if db_failed(b) { return 0 }
-	if len(members) == 0 {
+	constrained_wc := any_attr && (wc.ns_rule != .Any || wc.process != .Skip)
+	if len(members) == 0 && !constrained_wc {
 		if any_attr { return 0 }
 		oidx := db_closed_empty_attrs(b)
 		return oidx + 1 if oidx >= 0 else 0
 	}
-	out, merr := make([]rules.Member, len(members), b.allocator)
-	if merr != nil { db_note_alloc_fail(b); return 0 }
-	copy(out, members)
+	out: []rules.Member
+	if len(members) > 0 {
+		sl, merr := make([]rules.Member, len(members), b.allocator)
+		if merr != nil { db_note_alloc_fail(b); return 0 }
+		copy(sl, members)
+		out = sl
+	}
 	add_node := rules.NONE if any_attr else db_singleton(b, .False)
 	if db_failed(b) { delete(out, b.allocator); return 0 }
 	oidx := db_add_object(b, rules.Object{members = out, additional = add_node, keys = rules.NONE})
-	return oidx + 1 if oidx >= 0 else 0
+	if oidx < 0 { return 0 }
+	if constrained_wc {
+		_ = db_push_slice(b, &b.attr_wc_buf, &b.attr_wc_len, rules.Xml_Attr_Wildcard{
+			object   = oidx,
+			wildcard = {ns_rule = wc.ns_rule, process = wc.process, ns_list = wc.ns_list},
+		})
+	}
+	return oidx + 1
 }
 
 @(private)
@@ -448,6 +519,7 @@ db_final_error :: proc(b: ^Desc_Builder) -> Error {
 @(private)
 populate_schema_meta :: proc(
 	target_ns, root_name: string,
+	root_candidates: int,
 	attrs: []Attr_Meta,
 	allocator: runtime.Allocator,
 	meta: ^Schema_Meta,
@@ -464,6 +536,7 @@ populate_schema_meta :: proc(
 	ok := true
 	meta.target_namespace = clone_opt(target_ns, a, &ok)
 	meta.root_element = clone_opt(root_name, a, &ok)
+	meta.root_candidates = root_candidates
 	if !ok { schema_meta_destroy(meta); return false }
 	if len(attrs) == 0 { return true }
 	out, aerr := make([]Attr_Meta, len(attrs), a)

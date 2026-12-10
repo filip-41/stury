@@ -254,7 +254,7 @@ edit_run_doc :: proc(
 	return parts, last_falsy, false, EXIT_OK
 }
 
-@(private = "file")
+@(private)
 json_needs_sep :: #force_inline proc "contextless" (prev, next: []u8) -> bool {
 	if len(prev) == 0 || len(next) == 0 { return false }
 	a := prev[len(prev) - 1]
@@ -413,7 +413,7 @@ edit_one_file :: proc(
 	defer if !skip_release { input_view_release(&v) }
 	src := v.data
 	no_snip := len(o.redact_paths) > 0
-	if !o.raw_input && !o.slurp && e.family == .Json && fr == .Single && len(bytes.trim_space(src)) == 0 {
+	if !o.raw_input && !o.slurp && e.family == .Json && fr == .Single && is_empty_after_bom(src) {
 		if ci_rep != nil {
 			_ = ci_record_empty_json(ci_rep, disp)
 		} else {
@@ -421,7 +421,7 @@ edit_one_file :: proc(
 		}
 		return EXIT_RUNTIME, false, false, false
 	}
-	ro := read_opts_of(o, sp, runner)
+	ro := read_opts_of(o, sp, runner, xml_transcoded = v.transcoded)
 	edited: []u8
 	defer if !skip_release { delete(edited, alloc) }
 

@@ -363,7 +363,7 @@ sniff_xml_schema_kind :: proc(data: []u8) -> (is_xsd, is_dtd: bool) {
 }
 
 @(private)
-compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, alloc: runtime.Allocator, stdin_override: Maybe([]u8) = nil, ddl_table_out: ^string = nil) -> (^schema.Compiled, Ref_Ctx, bool) {
+compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, alloc: runtime.Allocator, stdin_override: Maybe([]u8) = nil, ddl_table_out: ^string = nil, strict_ddl_checks := true) -> (^schema.Compiled, Ref_Ctx, bool) {
 	if o.schema_ref != "" && !os.is_dir(o.schema_ref) {
 		fmt.wprintf(stderr_w, "stury: error: --schema-ref %s is not a directory\n", o.schema_ref)
 		return nil, {}, false
@@ -454,7 +454,7 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 		if is_ddl {
 			derr: ddl.Error
 			tmeta: ddl.Table_Meta
-			d, derr = ddl.compile_description(data, {}, alloc, &tmeta if ddl_table_out != nil else nil)
+			d, derr = ddl.compile_description(data, {}, alloc, &tmeta)
 			if derr.kind != .None {
 				if derr.line > 0 {
 					fmt.wprintf(stderr_w, "stury: error: schema %s:%d:%d: %s\n", path, derr.line, derr.col, derr.message)
@@ -464,11 +464,22 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 				ddl.error_destroy(&derr)
 				return nil, {}, false
 			}
-			if ddl_table_out != nil {
-				if tmeta.table_name != "" {
-					ddl_table_out^ = strings.clone(tmeta.table_name, alloc)
+			defer ddl.table_meta_destroy(&tmeta)
+			if tmeta.uncompiled_checks > 0 {
+				if strict_ddl_checks {
+					engine.destroy_schema_description(&d)
+					fmt.wprintf(stderr_w, "stury: error: schema %s has %d unsupported CHECK constraint(s) that cannot be enforced\n", path, tmeta.uncompiled_checks)
+					return nil, {}, false
 				}
-				ddl.table_meta_destroy(&tmeta)
+				if stderr_w.procedure != nil {
+					fmt.wprintf(stderr_w, "stury: warning: schema %s has %d unsupported CHECK constraint(s) ignored\n", path, tmeta.uncompiled_checks)
+				}
+			}
+			if tmeta.table_count > 1 && stderr_w.procedure != nil {
+				fmt.wprintf(stderr_w, "stury: warning: schema %s defines %d tables; using first table %q\n", path, tmeta.table_count, tmeta.table_name)
+			}
+			if ddl_table_out != nil && tmeta.table_name != "" {
+				ddl_table_out^ = strings.clone(tmeta.table_name, alloc)
 			}
 		} else {
 			xerr: xsd.Error
@@ -479,8 +490,15 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 					_ = print_tape_error(stderr_w, path, berr, data, xml_sp)
 					return nil, {}, false
 				}
-				d, xerr = xsd.compile_xsd(&xdoc, {budget = o.budget}, alloc)
+				xmeta: xsd.Schema_Meta
+				d, xerr = xsd.compile_xsd(&xdoc, {budget = o.budget}, alloc, &xmeta)
 				tape.destroy_document(&xdoc)
+				if xerr.kind == .None {
+					if xmeta.root_candidates > 1 && stderr_w.procedure != nil {
+						fmt.wprintf(stderr_w, "stury: warning: schema %s defines %d root elements; using %q\n", path, xmeta.root_candidates, xmeta.root_element)
+					}
+					xsd.schema_meta_destroy(&xmeta)
+				}
 			} else {
 				d, xerr = xsd.compile_dtd(data, {budget = o.budget}, alloc)
 			}
@@ -578,10 +596,14 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 		schema.error_destroy(&cerr)
 		return nil, {}, false
 	}
+	if want_draft, has_draft := o.schema_draft.?; has_draft && c.declared_schema && c.draft != want_draft {
+		if stderr_w.procedure != nil {
+			fmt.wprintf(stderr_w, "stury: warning: schema %s declares $schema (%s); ignoring --schema-draft %s\n", path, SCHEMA_DRAFT_CHOICES[c.draft], SCHEMA_DRAFT_CHOICES[want_draft])
+		}
+	}
 	// Reject non-empty JSON/YAML/TOML objects that contain zero recognized JSON Schema keywords
 	// (e.g. a data or config file passed by mistake). Empty `{}` and boolean schemas remain valid.
-	eff_draft := o.schema_draft.? or_else .D2020_12
-	if !schema_root_looks_valid(&c.doc, eff_draft, alloc) {
+	if !schema_root_looks_valid(&c.doc, c.draft, alloc) {
 		schema.destroy(c)
 		fmt.wprintf(stderr_w, "stury: error: schema %s: object contains no recognized JSON Schema keywords (use {} or true for an accept-all schema)\n", path)
 		return nil, {}, false

@@ -578,6 +578,7 @@ exec_materialized_stmt :: proc(
 	if s != run.prog.stmt {
 		sub.opts.max_outputs = 0
 	}
+	prev_saw := run.ec.saw_str_num_cmp
 	sub.ec = run.ec
 	sub.ec.run = &sub
 	sub.ec.ctes = local_ctes
@@ -589,6 +590,7 @@ exec_materialized_stmt :: proc(
 		run.ec.run = run
 		run.ec.ctes = prev_ctes
 		run.ec.outer_rows = prev_outer
+		if prev_saw { run.ec.saw_str_num_cmp = true }
 		if sub.err_msg != "" { run.err_msg = sub.err_msg }
 		return lend
 	}
@@ -598,6 +600,7 @@ exec_materialized_stmt :: proc(
 		run.ec.run = run
 		run.ec.ctes = prev_ctes
 		run.ec.outer_rows = prev_outer
+		if prev_saw { run.ec.saw_str_num_cmp = true }
 		if sub.err_msg != "" { run.err_msg = sub.err_msg }
 		group_table_destroy(&sub.groups)
 		value_set_destroy(&sub.distinct_set)

@@ -170,6 +170,46 @@ csv_string_vs_number_comparison_hint :: proc(t: ^testing.T) {
 	r7 := invoke_tty_str({"-c", "select(.age > 30)"}, `{"name":"alice","age":40}`, true); defer run_out_destroy(&r7)
 	testing.expect_value(t, r7.code, 0)
 	testing.expect_value(t, r7.stderr, "")
+
+	// SQL on un-inferred CSV emits runtime hint even on non-TTY stderr (both FROM input and URI FROM 'cities.csv').
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+	cities_csv := "city,pop\nA,100\nB,900\n"
+	cities_f := write_tmp_file(t, dir, "cities.csv", transmute([]u8)cities_csv); defer delete(cities_f)
+
+	rsql_in := invoke_tty_str({"--from", "csv", "--sql", "-c", "SELECT count(*) n FROM input WHERE pop > 500"}, cities_csv, false); defer run_out_destroy(&rsql_in)
+	testing.expect_value(t, rsql_in.code, 0)
+	testing.expect(t, strings.contains(rsql_in.stderr, "pass --infer"), rsql_in.stderr)
+	testing.expect_value(t, strings.count(rsql_in.stderr, "pass --infer"), 1)
+
+	rsql_in_inf := invoke_tty_str({"--from", "csv", "--infer", "--sql", "-c", "SELECT count(*) n FROM input WHERE pop > 500"}, cities_csv, false); defer run_out_destroy(&rsql_in_inf)
+	testing.expect_value(t, rsql_in_inf.code, 0)
+	testing.expect_value(t, rsql_in_inf.stderr, "")
+	testing.expect_value(t, rsql_in_inf.stdout, "{\"n\":1}\n")
+
+	q_uri := strings.concatenate({"SELECT count(*) n FROM '", cities_f, "' WHERE pop > 500"}); defer delete(q_uri)
+	rsql_uri := invoke_tty_str({"--sql", "-c", q_uri}, "", false); defer run_out_destroy(&rsql_uri)
+	testing.expect_value(t, rsql_uri.code, 0)
+	testing.expect(t, strings.contains(rsql_uri.stderr, "pass --infer"), rsql_uri.stderr)
+	testing.expect_value(t, strings.count(rsql_uri.stderr, "pass --infer"), 1)
+
+	rsql_uri_inf := invoke_tty_str({"--infer", "--sql", "-c", q_uri}, "", false); defer run_out_destroy(&rsql_uri_inf)
+	testing.expect_value(t, rsql_uri_inf.code, 0)
+	testing.expect_value(t, rsql_uri_inf.stderr, "")
+	testing.expect_value(t, rsql_uri_inf.stdout, "{\"n\":1}\n")
+
+	// SQL hint is suppressed under `--explain` and `-e`, and does not false-fire on JSON with unreferenced `--with` CSV.
+	rsql_exp := invoke_tty_str({"--from", "csv", "--explain", "--sql", "-c", "SELECT count(*) n FROM input WHERE pop > 500"}, cities_csv, false); defer run_out_destroy(&rsql_exp)
+	testing.expect_value(t, rsql_exp.code, 0)
+	testing.expect(t, !strings.contains(rsql_exp.stderr, "pass --infer"), rsql_exp.stderr)
+
+	rsql_es := invoke_tty_str({"--from", "csv", "-e", "--sql", "-c", "SELECT count(*) n FROM input WHERE pop > 500"}, cities_csv, false); defer run_out_destroy(&rsql_es)
+	testing.expect_value(t, rsql_es.code, 0)
+	testing.expect_value(t, rsql_es.stderr, "")
+
+	with_arg := strings.concatenate({"unused=", cities_f}); defer delete(with_arg)
+	rsql_json_unused := invoke_tty_str({"--with", with_arg, "--sql", "-c", "SELECT count(*) n FROM input WHERE pop > 500"}, `[{"pop":"900"}]`, false); defer run_out_destroy(&rsql_json_unused)
+	testing.expect_value(t, rsql_json_unused.code, 0)
+	testing.expect_value(t, rsql_json_unused.stderr, "")
 }
 
 @(test)

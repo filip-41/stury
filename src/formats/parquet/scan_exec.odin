@@ -187,6 +187,7 @@ decode_scan_rgs_parallel :: proc(
 				&po.stats,
 				c.allocator,
 				&zdec,
+				&drg.saw_date,
 			); derr != nil {
 				po.err = derr
 				return
@@ -351,6 +352,7 @@ decode_scan_rgs_serial :: proc(
 				stats,
 				allocator,
 				&zdec,
+				&drg.saw_date,
 			) or_return
 			if u64(len(slab)) > mem_limit - total_cnodes_bytes {
 				return nil, 0, tape.Exceeded{at = 0, kind = .Memory}
@@ -372,7 +374,7 @@ decode_scan_rgs_serial :: proc(
 build_scan_full_doc :: proc(
 	owned_src: []u8,
 	f: ^tape.Format,
-	ncols: int,
+	cols: []Schema_Element,
 	key_nodes: []tape.Node,
 	decoded_rgs: []Decoded_RG,
 	total_surviving_rows: int,
@@ -381,6 +383,7 @@ build_scan_full_doc :: proc(
 	tolerated: bool,
 	allocator: runtime.Allocator,
 ) -> (doc: tape.Document, err: tape.Error) {
+	ncols := len(cols)
 	if u64(total_surviving_rows) > max(u64) / u64(1 + ncols) - 1 {
 		return {}, tape.Exceeded{at = 0, kind = .Nodes}
 	}
@@ -432,7 +435,21 @@ build_scan_full_doc :: proc(
 		root_close = u64(len(owned_src)),
 		allocator  = allocator,
 	}
+	saw_date, scan_dates := decoded_rgs_date_state(decoded_rgs, false)
+	mark_parquet_dates(&doc, cols_has_dates(cols), saw_date, scan_dates)
 	return doc, nil
+}
+
+@(private)
+decoded_rgs_date_state :: proc "contextless" (decoded_rgs: []Decoded_RG, pruned: bool) -> (exact_saw, scan_needed: bool) {
+	any_saw := false
+	filtered := pruned
+	for &drg in decoded_rgs {
+		if drg.saw_date { any_saw = true }
+		if drg.row_mask != nil || drg.kept_n < drg.num_rows { filtered = true }
+	}
+	if !any_saw { return false, false }
+	return !filtered, filtered
 }
 
 @(private, require_results)
@@ -529,6 +546,8 @@ build_scan_fallback_doc :: proc(
 	if derr := build.builder_dups(&tmp_doc, opts.dups, nil); derr != nil {
 		return {}, derr
 	}
+	saw_date, scan_dates := decoded_rgs_date_state(decoded_rgs, rows_pruned)
+	mark_parquet_dates(&tmp_doc, cols_has_dates(cols), saw_date, scan_dates)
 	qdoc, qerr := build.query({doc = &tmp_doc}, demand, opts, allocator)
 	if qerr != nil {
 		tape.destroy(&tmp_doc)

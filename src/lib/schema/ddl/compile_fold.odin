@@ -5,7 +5,7 @@ import "base:runtime"
 import "stury:lib/schema/rules"
 
 @(private)
-apply_column_check :: proc(c: ^Compiler, col_idx: int, node_idx: rules.Node_Index, root: Expr_Index, extras: ^[dynamic]rules.Node_Index) {
+apply_column_check :: proc(c: ^Compiler, col_idx: int, node_idx: rules.Node_Index, root: Expr_Index, extras: ^[dynamic]rules.Node_Index, sql_checks: ^[dynamic]rules.Sql_Check = nil) {
 	flatten_and(c, root, &c.work, &c.col_conjuncts)
 	non_null_k := c.col_non_null_k[col_idx]
 
@@ -16,6 +16,15 @@ apply_column_check :: proc(c: ^Compiler, col_idx: int, node_idx: rules.Node_Inde
 		not_null := c.col_not_null[col_idx]
 		if try_fold_direct_col_pred(c, col_idx, node_idx, idx, not_null) || c_failed(c) {
 			continue
+		}
+		if sql_checks != nil {
+			if sql_chk, is_cross := try_compile_cross_col_check(c, idx); is_cross {
+				_ = c_push(c, sql_checks, sql_chk)
+				continue
+			}
+			if c_failed(c) {
+				return
+			}
 		}
 		sub, compiled, null_eval := compile_bool_expr(c, idx, col_idx, non_null_k)
 		if c_failed(c) || !compiled || sub == rules.NONE {

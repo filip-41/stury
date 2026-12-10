@@ -200,7 +200,7 @@ fill_flat_column :: proc "contextless" (
 		text_base := fspan.lo + offs_bytes
 		text_max := fspan.n - offs_bytes
 		kind := tape.Kind.Number if fld.kind == .Decimal else tape.Kind.String
-		sp := NUM_TEXT if fld.kind == .Decimal else u16(0)
+		sp := (NUM_TEXT | tape.BINARY_NUM_TEXT) if fld.kind == .Decimal else u16(0)
 		op := ([^]u32le)(raw_data(backing)[fspan.lo:])
 		prev := u32(intrinsics.unaligned_load(&op[r_lo]))
 		p := dst

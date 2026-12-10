@@ -170,7 +170,7 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 			if !has_cfg_rules && hc.cur_o.schema_file == hc.o.schema_file && hc.xml_schema_desc != nil {
 				hc.cur_xml_desc = hc.xml_schema_desc
 			} else if .Xml_Arrays in e.caps && hc.xml_sc_cache != nil {
-				fsc, fsc_ok := schema_cache_get(hc.xml_sc_cache, &hc.cur_o, hc.cur_o.schema_file, hc.stderr_w, hc.stdin_override)
+				fsc, fsc_ok := schema_cache_get(hc.xml_sc_cache, &hc.cur_o, hc.cur_o.schema_file, hc.stderr_w, hc.stdin_override, strict_ddl_checks = false)
 				if !fsc_ok {
 					hc.has_open_err = true
 					hook_ctx_close_file(hc)
@@ -236,7 +236,7 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 		if _, framed := engine.to_tape_framing(fr); framed && .Columnar_Buffered_Write not_in e.caps {
 			serr_mode := hc.cur_o.stream && hc.cur_o.stream_errors
 			rec_err_w := io.Writer{} if (serr_mode || hc.quiet_parse_err) else hc.stderr_w
-			it, iok := rec_loop_open(buf, sp, fr, read_opts_of(&hc.cur_o, sp, hc.runner), hc.cur_o.skip_bad || (fr == .Seq && !serr_mode), disp, rec_err_w, hc.alloc)
+			it, iok := rec_loop_open(buf, sp, fr, read_opts_of(&hc.cur_o, sp, hc.runner, xml_transcoded = v.transcoded), hc.cur_o.skip_bad || (fr == .Seq && !serr_mode), disp, rec_err_w, hc.alloc)
 			if !iok {
 				if serr_mode { hook_enqueue_stream_err(hc, hc.stream_heap, it.open_err, buf, e.format); hook_ctx_close_file(hc); return true }
 				msg_buf: [640]u8
@@ -398,7 +398,7 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 				return query.NULL, true, .Error
 			}
 			buf_copy := slice.clone(rec, hc.alloc)
-			v, berr, mem_ok := build_doc_val(h, buf_copy, hc.cur_spec, read_opts_of(&hc.cur_o, hc.cur_spec, nil), hc.alloc, owns_src = true)
+			v, berr, mem_ok := build_doc_val(h, buf_copy, hc.cur_spec, read_opts_of(&hc.cur_o, hc.cur_spec, nil, xml_transcoded = hc.raw_stream.transcoded), hc.alloc, owns_src = true)
 			if berr != nil || !mem_ok {
 				delete(buf_copy, hc.alloc)
 				if berr != nil {
@@ -464,7 +464,7 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 				hook_ctx_close_file(hc)
 				return query.NULL, true, .Error
 			}
-			ro := read_opts_of(&hc.cur_o, hc.cur_spec, nil)
+			ro := read_opts_of(&hc.cur_o, hc.cur_spec, nil, xml_transcoded = hc.file_view.transcoded)
 			buf_copy: []u8
 			if hc.cur_tabular {
 				buf_copy = make([]u8, len(hc.dsv_header) + len(rec), hc.alloc)
@@ -521,7 +521,7 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 				hook_ctx_close_file(hc)
 				return query.NULL, true, .Error
 			}
-			v, berr, mem_ok := build_doc_val(h, src_copy, hc.cur_spec, read_opts_of(&hc.cur_o, hc.cur_spec, hc.runner), hc.alloc, owns_src = true, xml_arrays = hc.cur_o.xml_arrays, xml_desc = hc.cur_xml_desc)
+			v, berr, mem_ok := build_doc_val(h, src_copy, hc.cur_spec, read_opts_of(&hc.cur_o, hc.cur_spec, hc.runner, xml_transcoded = hc.file_view.transcoded), hc.alloc, owns_src = true, xml_arrays = hc.cur_o.xml_arrays, xml_desc = hc.cur_xml_desc)
 			hc.single_done = true
 			if berr != nil || !mem_ok {
 				delete(src_copy, hc.alloc)

@@ -65,6 +65,27 @@ cli_xlsx_ods_convert_query_sheet_selection_and_streaming :: proc(t: ^testing.T) 
 		rall := invoke({"-c", "--all-sheets", ".", mf}); defer run_out_destroy(&rall)
 		testing.expectf(t, rall.code == 0, "--all-sheets %s failed: %s", pair.ext, rall.stderr)
 		testing.expect_value(t, rall.stdout, MULTI_SRC + "\n")
+
+		// Sheet-to-sheet `fmt --to xlsx` and `fmt --to ods` without `--all-sheets` preserve all sheets and names.
+		for dst_ext in ([2]string{"xlsx", "ods"}) {
+			rconv := invoke({"fmt", "--to", dst_ext, mf}); defer run_out_destroy(&rconv)
+			testing.expectf(t, rconv.code == 0, "fmt %s -> %s failed: %s", pair.ext, dst_ext, rconv.stderr)
+			cname := strings.concatenate({"conv_", pair.ext, "_to.", dst_ext}); defer delete(cname)
+			cf := write_tmp_file(t, dir, cname, transmute([]u8)rconv.stdout); defer delete(cf)
+			rchk := invoke({"-c", "--all-sheets", ".", cf}); defer run_out_destroy(&rchk)
+			testing.expectf(t, rchk.code == 0, "check conv %s -> %s failed: %s", pair.ext, dst_ext, rchk.stderr)
+			testing.expect_value(t, rchk.stdout, MULTI_SRC + "\n")
+		}
+
+		// `--all-sheets -s --to xlsx` round-trips workbook cleanly when unwrapped via `.[0]`.
+		if pair.ext == "xlsx" {
+			rsx := invoke({"--all-sheets", "-s", "--to", "xlsx", ".[0]", mf}); defer run_out_destroy(&rsx)
+			testing.expectf(t, rsx.code == 0, "--all-sheets -s --to xlsx failed: %s", rsx.stderr)
+			sxf := write_tmp_file(t, dir, "slurp_out.xlsx", transmute([]u8)rsx.stdout); defer delete(sxf)
+			rchk2 := invoke({"-c", "--all-sheets", ".", sxf}); defer run_out_destroy(&rchk2)
+			testing.expectf(t, rchk2.code == 0, "check --all-sheets -s output failed: %s", rchk2.stderr)
+			testing.expect_value(t, rchk2.stdout, MULTI_SRC + "\n")
+		}
 	}
 
 	// 6. Binary TTY refusal on `--to xlsx` and `--to ods` uses capitalized format labels.

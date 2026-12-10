@@ -82,6 +82,7 @@ decode_chunk_pages :: proc(
 	stats: ^Scan_Stats,
 	allocator: runtime.Allocator,
 	zdec: ^zstd.Decoder = nil,
+	saw_date: ^bool = nil,
 ) -> tape.Error {
 	if !cc.has_meta || len(cc.file_path) > 0 {
 		return fault_at(u64(max(cc.file_offset, 0)), .Bad_Page)
@@ -111,6 +112,7 @@ decode_chunk_pages :: proc(
 
 	is_utf8 := schema_element_is_utf8(se)
 	num_sp := num_spelling_for(se)
+	track_date := saw_date != nil && is_dated_col(se)
 	max_decomp := effective_decomp_limit(budget)
 	vals_decoded := 0
 
@@ -219,6 +221,7 @@ decode_chunk_pages :: proc(
 				true,
 				allocator,
 			) or_return
+			if track_date && non_nulls > 0 { saw_date^ = true }
 			vals_decoded += nv
 
 		case .Data_Page_V2:
@@ -288,6 +291,7 @@ decode_chunk_pages :: proc(
 				false,
 				allocator,
 			) or_return
+			if track_date && non_nulls > 0 { saw_date^ = true }
 			vals_decoded += nv
 
 		case:

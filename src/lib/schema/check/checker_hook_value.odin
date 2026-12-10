@@ -158,6 +158,22 @@ on_key_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t
 }
 
 @(private, cold)
+on_value_xml_wc_resolve :: #force_no_inline proc "contextless" (h: ^Checker, at: u64) -> (wc_rec: ^Record, stop: bool) {
+	context = h.ctx^
+	wc_ok, rec := xml_check_pending_wc(h, at)
+	if !wc_ok {
+		h.failed = true
+		if h.fatal != .None || can_stop_early(h) {
+			xml_clear_pending_attrs(h)
+			xml_pop_ns(h)
+			return nil, true
+		}
+		return nil, false
+	}
+	return rec, h.fatal != .None
+}
+
+@(private, cold)
 on_value_xml_pre :: #force_no_inline proc "contextless" (h: ^Checker, r: ^Record, t: tape.Token, parent_b: u64, check_attrs: bool) -> (stop: bool) #no_bounds_check {
 	context = h.ctx^
 	if !xml_check_pending_ns(h, t.lo) {
@@ -251,6 +267,40 @@ on_value_factored_impl :: #force_inline proc "contextless" ($XML: bool, h: ^Chec
 	context = h.ctx^
 	fo := factored_at(h, h.nf - 1)
 	when XML {
+		if xml_has_pending_wc(h) {
+			wc_ok, wc_rec := xml_check_pending_wc(h, t.lo)
+			if !wc_ok {
+				xml_clear_pending_attrs(h)
+				xml_pop_ns(h)
+				fo.failed = fo.factor.all_parts
+				fail_doomed_factored(h, fo)
+				return s, .Stop
+			}
+			if wc_rec != nil {
+				if t.kind != .Object && t.kind != .Array {
+					if .Has_Attrs in wc_rec.fast_flags {
+						if !xml_validate_pending_attrs(h, wc_rec, h.plan.attr_blocks[wc_rec.meta] - 1, t.lo, s.b) {
+							xml_clear_pending_attrs(h)
+							xml_pop_ns(h)
+							fo.failed = fo.factor.all_parts
+							fail_doomed_factored(h, fo)
+							return s, .Stop
+						}
+					}
+					xml_clear_pending_attrs(h)
+					sok := scalar_passes_record(h, i32(wc_rec.meta), t)
+					xml_pop_ns(h)
+					if h.fatal != .None { return s, .Stop }
+					if !sok {
+						fo.failed = fo.factor.all_parts
+						fail_doomed_factored(h, fo)
+						return s, .Stop
+					}
+					return s, .Next
+				}
+				return open_container_impl(true, h, s, t, wc_rec, is_choice = false)
+			}
+		}
 		if !xml_check_pending_ns(h, t.lo) {
 			xml_clear_pending_attrs(h)
 			xml_pop_ns(h)

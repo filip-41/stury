@@ -170,6 +170,7 @@ build_flat_parallel :: proc(
 	RG_Result :: struct {
 		slab:      []u8,
 		tolerated: bool,
+		saw_date:  bool,
 		err:       tape.Error,
 	}
 	results, res_err := make([]RG_Result, nrg, allocator)
@@ -243,6 +244,7 @@ build_flat_parallel :: proc(
 		defer delete(col_tmp, c.allocator)
 
 		tol := false
+		saw_date := false
 		steps := u64(0)
 		for &lf, ci in c.tree.leaves {
 			if derr := decode_chunk_pages(
@@ -267,6 +269,7 @@ build_flat_parallel :: proc(
 				nil,
 				c.allocator,
 				&zdec,
+				&saw_date,
 			); derr != nil {
 				res.err = derr
 				return
@@ -276,6 +279,7 @@ build_flat_parallel :: proc(
 			}
 		}
 		res.tolerated = tol
+		res.saw_date = saw_date
 		if len(slab) > 0 {
 			exact, eerr := tape.alloc_exact(len(slab), 8, c.allocator)
 			if eerr != nil {
@@ -290,11 +294,13 @@ build_flat_parallel :: proc(
 	tape.fan_each(opts.runner, nrg, worker, &pctx)
 
 	tolerated := schema_tolerated
+	saw_date := false
 	for &rr in results {
 		if rr.err != nil {
 			return {}, rr.err
 		}
 		tolerated ||= rr.tolerated
+		saw_date ||= rr.saw_date
 	}
 
 	total_slab := u64(0)
@@ -359,5 +365,6 @@ build_flat_parallel :: proc(
 		root_close = u64(len(owned_src)),
 		allocator  = allocator,
 	}
+	mark_parquet_dates(&doc, tree_has_dates(tree), saw_date)
 	return doc, nil
 }

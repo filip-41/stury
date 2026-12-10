@@ -11,10 +11,11 @@ Attr_Bag :: struct {
 
 @(private = "file")
 Flattened_Complex :: struct {
-	particles: [dynamic]^Xsd_Particle,
-	attrs:     Attr_Bag,
-	mixed:     bool,
-	any_attr:  bool,
+	particles:   [dynamic]^Xsd_Particle,
+	attrs:       Attr_Bag,
+	any_attr_wc: Xsd_Wildcard,
+	mixed:       bool,
+	any_attr:    bool,
 }
 
 @(private)
@@ -93,9 +94,12 @@ xc_flatten_complex :: proc(c: ^Xsd_Compiler, ct: ^Xsd_Complex_Type, out: ^Flatte
 		}
 	}
 	if ct.mixed { out.mixed = true }
-	if ct.any_attr { out.any_attr = true }
+	if ct.any_attr {
+		out.any_attr = true
+		out.any_attr_wc = ct.any_attr_wc
+	}
 	if ct.particle != nil { _ = db_push(&c.b, &out.particles, ct.particle) }
-	xc_collect_attrs(c, ct.attrs, ct.attr_group_refs, &out.attrs, &out.any_attr, depth + 1)
+	xc_collect_attrs(c, ct.attrs, ct.attr_group_refs, &out.attrs, &out.any_attr, &out.any_attr_wc, depth + 1)
 }
 
 @(private = "file")
@@ -105,6 +109,7 @@ xc_collect_attrs :: proc(
 	ag_refs: []Xsd_QName,
 	out: ^Attr_Bag,
 	any_attr: ^bool,
+	any_attr_wc: ^Xsd_Wildcard,
 	depth: int,
 ) {
 	if !db_check_depth(&c.b, depth) || !db_charge_step(&c.b) { return }
@@ -129,8 +134,11 @@ xc_collect_attrs :: proc(
 		if c.active_attr_group[ag_idx] { xc_fail(c, .Cycle, "circular xs:attributeGroup reference", c.schema.attr_groups[ag_idx].node, ag_ref.local); return }
 		c.active_attr_group[ag_idx] = true
 		ag := c.schema.attr_groups[ag_idx]
-		if ag.any_attr { any_attr^ = true }
-		xc_collect_attrs(c, ag.attrs, ag.attr_group_refs, out, any_attr, depth + 1)
+		if ag.any_attr {
+			any_attr^ = true
+			any_attr_wc^ = ag.any_attr_wc
+		}
+		xc_collect_attrs(c, ag.attrs, ag.attr_group_refs, out, any_attr, any_attr_wc, depth + 1)
 		c.active_attr_group[ag_idx] = false
 		if db_failed(&c.b) { return }
 	}
@@ -182,7 +190,7 @@ xc_compile_complex_body :: proc(
 	obj_attrs := extra_members if c.attr_mode != .Xml_Facts else nil
 	_ = build_content_object(&c.b, &root_cp if has_root_cp else nil, flat.mixed, nillable, obj_attrs, has_wc, title, desc_txt, target_slot, c.attr_mode)
 	if c.attr_mode == .Xml_Facts && !db_failed(&c.b) {
-		c.b.d.nodes[target_slot].attributes = db_attr_object_ref(&c.b, extra_members, flat.any_attr)
+		c.b.d.nodes[target_slot].attributes = db_attr_object_ref(&c.b, extra_members, flat.any_attr, flat.any_attr_wc)
 	}
 }
 
@@ -193,6 +201,7 @@ xc_apply_simple_derivation :: proc(
 	sr: ^Simple_Result,
 	base_attrs: []Xsd_Attr,
 	any_attr: ^bool,
+	any_attr_wc: ^Xsd_Wildcard,
 	depth: int,
 ) -> []Xsd_Attr {
 	if ct.derivation == .Simple_Restriction {
@@ -209,8 +218,11 @@ xc_apply_simple_derivation :: proc(
 	}
 	attrs := Attr_Bag{list = make([dynamic]Xsd_Attr, c.b.scratch)}
 	for ba in base_attrs { merge_attr_into(c, &attrs, ba) }
-	if ct.any_attr { any_attr^ = true }
-	xc_collect_attrs(c, ct.attrs, ct.attr_group_refs, &attrs, any_attr, depth + 1)
+	if ct.any_attr {
+		any_attr^ = true
+		any_attr_wc^ = ct.any_attr_wc
+	}
+	xc_collect_attrs(c, ct.attrs, ct.attr_group_refs, &attrs, any_attr, any_attr_wc, depth + 1)
 	return attrs.list[:]
 }
 
@@ -224,20 +236,21 @@ xc_compile_simple_content :: proc(
 	target_slot: rules.Node_Index,
 	depth: int,
 ) {
-	sr, base_attrs, base_any_attr, ok := xc_resolve_simple_content_base(c, ct.base, ct.node, depth + 1)
+	sr, base_attrs, base_any_attr, base_any_wc, ok := xc_resolve_simple_content_base(c, ct.base, ct.node, depth + 1)
 	if !ok || db_failed(&c.b) { rules.node_destroy_slices(&sr.node, c.b.allocator); return }
 	stored_base := false
 	defer if !stored_base { rules.node_destroy_slices(&sr.node, c.b.allocator) }
 
 	any_attr := base_any_attr
-	merged_attrs := xc_apply_simple_derivation(c, ct, &sr, base_attrs, &any_attr, depth)
+	any_attr_wc := base_any_wc
+	merged_attrs := xc_apply_simple_derivation(c, ct, &sr, base_attrs, &any_attr, &any_attr_wc, depth)
 	if db_failed(&c.b) { return }
 	extra_members := xc_compile_attrs(c, owner_name, merged_attrs, depth + 1)
 	if db_failed(&c.b) { return }
 
 	if c.attr_mode == .Xml_Facts || len(extra_members) == 0 {
 		if c.attr_mode == .Xml_Facts {
-			sr.node.attributes = db_attr_object_ref(&c.b, extra_members, any_attr)
+			sr.node.attributes = db_attr_object_ref(&c.b, extra_members, any_attr, any_attr_wc)
 		}
 		if doc_text != "" && sr.node.description == "" { sr.node.description = db_keep(&c.b, doc_text) }
 		if db_failed(&c.b) { return }
@@ -269,32 +282,33 @@ xc_resolve_simple_content_base :: proc(
 	sr: Simple_Result,
 	attrs: []Xsd_Attr,
 	any_attr: bool,
+	any_attr_wc: Xsd_Wildcard,
 	ok: bool,
 ) {
-	if !db_check_depth(&c.b, depth) || !db_charge_step(&c.b) { return {}, nil, false, false }
-	if qname_is_xsd(base) { sr, ok = xc_resolve_simple_qname(c, base, node, depth); return sr, nil, false, ok }
-	if !qname_is_local(c, base) { xc_fail(c, .Unresolved_Ref, "simpleContent base uses an external namespace", node, base.local); return {}, nil, false, false }
-	if _, found := c.schema.simple_map[base.local]; found { sr, ok = xc_resolve_simple_qname(c, base, node, depth); return sr, nil, false, ok }
+	if !db_check_depth(&c.b, depth) || !db_charge_step(&c.b) { return {}, nil, false, {}, false }
+	if qname_is_xsd(base) { sr, ok = xc_resolve_simple_qname(c, base, node, depth); return sr, nil, false, {}, ok }
+	if !qname_is_local(c, base) { xc_fail(c, .Unresolved_Ref, "simpleContent base uses an external namespace", node, base.local); return {}, nil, false, {}, false }
+	if _, found := c.schema.simple_map[base.local]; found { sr, ok = xc_resolve_simple_qname(c, base, node, depth); return sr, nil, false, {}, ok }
 	if ct_idx, found := c.schema.complex_map[base.local]; found {
-		if c.active_extend[ct_idx] { xc_fail(c, .Cycle, "circular xs:simpleContent inheritance", node, base.local); return {}, nil, false, false }
+		if c.active_extend[ct_idx] { xc_fail(c, .Cycle, "circular xs:simpleContent inheritance", node, base.local); return {}, nil, false, {}, false }
 		c.active_extend[ct_idx] = true
 		defer c.active_extend[ct_idx] = false
 		bct := c.schema.complex_types[ct_idx]
 		if bct.derivation != .Simple_Extension && bct.derivation != .Simple_Restriction {
 			xc_fail(c, .Syntax, "xs:simpleContent base must be a simpleType or simpleContent complexType", node, base.local)
-			return {}, nil, false, false
+			return {}, nil, false, {}, false
 		}
-		bsr, battrs, bany, bok := xc_resolve_simple_content_base(c, bct.base, bct.node, depth + 1)
-		if !bok { rules.node_destroy_slices(&bsr.node, c.b.allocator); return {}, nil, false, false }
+		bsr, battrs, bany, bwc, bok := xc_resolve_simple_content_base(c, bct.base, bct.node, depth + 1)
+		if !bok { rules.node_destroy_slices(&bsr.node, c.b.allocator); return {}, nil, false, {}, false }
 		success := false
 		defer if !success { rules.node_destroy_slices(&bsr.node, c.b.allocator) }
-		merged := xc_apply_simple_derivation(c, bct, &bsr, battrs, &bany, depth)
-		if db_failed(&c.b) { return {}, nil, false, false }
+		merged := xc_apply_simple_derivation(c, bct, &bsr, battrs, &bany, &bwc, depth)
+		if db_failed(&c.b) { return {}, nil, false, {}, false }
 		success = true
-		return bsr, merged, bany, true
+		return bsr, merged, bany, bwc, true
 	}
 	xc_fail(c, .Unresolved_Ref, "unresolved xs:simpleContent base type", node, base.local)
-	return {}, nil, false, false
+	return {}, nil, false, {}, false
 }
 
 @(private = "file")
@@ -316,6 +330,37 @@ xc_cached_attr_builtin :: proc(c: ^Xsd_Compiler, bt: Builtin_Type) -> rules.Node
 	nid := db_add_node(&c.b, n)
 	c.attr_builtin_nodes[bt] = nid
 	return nid
+}
+
+@(private)
+xc_compile_global_attr_node :: proc(c: ^Xsd_Compiler, a: Xsd_Attr, depth: int) -> rules.Node_Index {
+	if !a.has_fixed && !a.has_default && a.doc_text == "" && a.inline_type == nil {
+		if a.type_ref.local == "" { return xc_cached_attr_builtin(c, .String) }
+		if qname_is_xsd(a.type_ref) {
+			bt := lookup_builtin_type(a.type_ref.local)
+			if bt == .None { xc_fail(c, .Unresolved_Ref, "unknown built-in XSD datatype on attribute", a.node, a.type_ref.local); return rules.NONE }
+			return xc_cached_attr_builtin(c, bt)
+		}
+		st_idx, ok := xc_resolve_local(c, a.type_ref, &c.schema.simple_map, a.node, "xs:attribute type uses an external namespace", "unresolved simpleType on xs:attribute")
+		if !ok { return rules.NONE }
+		return xc_compile_global_simple(c, st_idx, depth + 1, .Attr)
+	}
+	sr := Simple_Result{node = {kinds = {.String}, array = -1, object = -1}, origin = .String}
+	if a.inline_type != nil {
+		sr = xc_build_simple_type(c, a.inline_type, depth + 1)
+	} else if a.type_ref.local != "" {
+		ok: bool
+		sr, ok = xc_resolve_simple_qname(c, a.type_ref, a.node, depth)
+		if !ok { rules.node_destroy_slices(&sr.node, c.b.allocator); return rules.NONE }
+	}
+	if db_failed(&c.b) { rules.node_destroy_slices(&sr.node, c.b.allocator); return rules.NONE }
+	sr.node.kinds -= {.Null}
+	if !xc_apply_default_fixed(c, a.has_default, a.default_val, a.has_fixed, a.fixed_val, &sr.node, &sr.node, a.node, "default value does not match attribute type", "fixed value does not match attribute type") {
+		rules.node_destroy_slices(&sr.node, c.b.allocator)
+		return rules.NONE
+	}
+	if a.doc_text != "" && sr.node.description == "" { sr.node.description = db_keep(&c.b, a.doc_text) }
+	return db_add_node(&c.b, sr.node)
 }
 
 @(private = "file")

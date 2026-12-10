@@ -493,5 +493,7 @@ build_partial_fast :: proc(
 		root_close = u64(len(owned_src)),
 		allocator  = allocator,
 	}
+	saw_date, scan_dates := decoded_rgs_date_state(decoded_rgs, true)
+	mark_parquet_dates(&doc, cols_has_dates(cols), saw_date, scan_dates)
 	return doc, true, nil
 }

@@ -26,7 +26,7 @@ binary_value :: proc(h: ^query.Heap, op: Op, a, b: query.Value) -> (res: query.V
 		same := query.equal(h, a, b) or_return
 		return query.bool_value(same == (op == .Eq)), .Ok
 	}
-	r := query.compare(h, a, b) or_return
+	r := query.compare(h, a, b, query.JQ_COMPARE_ORDER) or_return
 	#partial switch op {
 	case .Lt:
 		return query.bool_value(r < 0), .Ok

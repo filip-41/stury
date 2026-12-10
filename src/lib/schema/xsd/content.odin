@@ -16,6 +16,7 @@ Particle_Kind :: enum u8 {
 Compiled_Particle :: struct {
 	name:     string,
 	children: []Compiled_Particle,
+	wildcard: Xsd_Wildcard,
 	min_occ:  u64,
 	max_occ:  u64,
 	offset:   u64, // DTD source offset for unresolved child diagnostics

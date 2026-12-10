@@ -603,3 +603,134 @@ xml_edit_materialized_child_attrs_escaped_and_validated :: proc(t: ^testing.T) {
 	ref2, is_ref2 := cerr2.(edit.Refusal)
 	testing.expectf(t, is_ref2 && ref2.kind == .Bad_Name, "bad child attr name: %v", cerr2)
 }
+
+@(test)
+xml_edit_first_middle_last_attributes :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+	src := transmute([]u8)string(`<r><a x="1" y="2" z="3">t</a></r>`)
+	doc, berr := xml.build(src, .Xml, {}, alloc)
+	testing.expect_value(t, berr, nil)
+	defer tape.destroy_document(&doc)
+
+	rn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "r")
+	an, _ := tape.member(tape.Reader{doc = &doc}, rn, "a")
+
+	for tc in ([?]struct { attr, val, want: string }{
+		{"x", "10", `<r><a x="10" y="2" z="3">t</a></r>`},
+		{"y", "20", `<r><a x="1" y="20" z="3">t</a></r>`},
+		{"z", "30", `<r><a x="1" y="2" z="30">t</a></r>`},
+	}) {
+		ov: xml.Overlay
+		testing.expect_value(t, xml.edit_init(&ov, &doc, alloc), nil)
+		defer xml.edit_destroy(&ov)
+		ha, _ := edit.handle_for_base(&ov, an)
+		testing.expect_value(t, edit.set_fact(&ov, ha, .Attribute, {tc.val}, tc.attr), nil)
+		res, cerr := xml.commit(&ov, .Xml, {}, alloc)
+		testing.expectf(t, cerr == nil, "edit attr %s: %v", tc.attr, cerr)
+		if cerr == nil {
+			defer edit.destroy_commit_result(&res)
+			testing.expect_value(t, string(res.bytes), tc.want)
+		}
+	}
+}
+
+@(test)
+xml_edit_namespace_semantics_guard :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// 1. Deleting default `xmlns` on `<root xmlns="urn:x"><child/></root>` changes namespace semantics -> refused.
+	{
+		src := transmute([]u8)string(`<root xmlns="urn:x"><child/></root>`)
+		doc, berr := xml.build(src, .Xml, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+		rn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "root")
+
+		ov: xml.Overlay
+		testing.expect_value(t, xml.edit_init(&ov, &doc, alloc), nil)
+		defer xml.edit_destroy(&ov)
+		hr, _ := edit.handle_for_base(&ov, rn)
+		testing.expect_value(t, edit.del_fact(&ov, hr, .Attribute, "xmlns"), nil)
+		_, cerr := xml.commit(&ov, .Xml, {}, alloc)
+		ref, is_ref := cerr.(edit.Refusal)
+		testing.expectf(t, is_ref && ref.kind == .Invalid_Result, "del default xmlns: %v", cerr)
+	}
+
+	// 2. Mutating default `xmlns` -> refused.
+	{
+		src := transmute([]u8)string(`<root xmlns="urn:x"><child/></root>`)
+		doc, berr := xml.build(src, .Xml, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+		rn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "root")
+
+		ov: xml.Overlay
+		testing.expect_value(t, xml.edit_init(&ov, &doc, alloc), nil)
+		defer xml.edit_destroy(&ov)
+		hr, _ := edit.handle_for_base(&ov, rn)
+		testing.expect_value(t, edit.set_fact(&ov, hr, .Attribute, {"urn:y"}, "xmlns"), nil)
+		_, cerr := xml.commit(&ov, .Xml, {}, alloc)
+		ref, is_ref := cerr.(edit.Refusal)
+		testing.expectf(t, is_ref && ref.kind == .Invalid_Result, "mutate default xmlns: %v", cerr)
+	}
+
+	// 3. Rebinding in-use `xmlns:p` (element prefix) -> refused.
+	{
+		src := transmute([]u8)string(`<root xmlns:p="urn:1"><p:child/></root>`)
+		doc, berr := xml.build(src, .Xml, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+		rn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "root")
+
+		ov: xml.Overlay
+		testing.expect_value(t, xml.edit_init(&ov, &doc, alloc), nil)
+		defer xml.edit_destroy(&ov)
+		hr, _ := edit.handle_for_base(&ov, rn)
+		testing.expect_value(t, edit.set_fact(&ov, hr, .Attribute, {"urn:2"}, "xmlns:p"), nil)
+		_, cerr := xml.commit(&ov, .Xml, {}, alloc)
+		ref, is_ref := cerr.(edit.Refusal)
+		testing.expectf(t, is_ref && ref.kind == .Invalid_Result, "rebind element xmlns:p: %v", cerr)
+	}
+
+	// 4. Rebinding in-use `xmlns:p` (surviving prefixed attribute) -> refused.
+	{
+		src := transmute([]u8)string(`<root xmlns:p="urn:1"><child p:a="1"/></root>`)
+		doc, berr := xml.build(src, .Xml, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+		rn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "root")
+
+		ov: xml.Overlay
+		testing.expect_value(t, xml.edit_init(&ov, &doc, alloc), nil)
+		defer xml.edit_destroy(&ov)
+		hr, _ := edit.handle_for_base(&ov, rn)
+		testing.expect_value(t, edit.set_fact(&ov, hr, .Attribute, {"urn:2"}, "xmlns:p"), nil)
+		_, cerr := xml.commit(&ov, .Xml, {}, alloc)
+		ref, is_ref := cerr.(edit.Refusal)
+		testing.expectf(t, is_ref && ref.kind == .Invalid_Result, "rebind attr xmlns:p: %v", cerr)
+	}
+
+	// 5. Adding and deleting unused `xmlns:p` still succeed.
+	{
+		src := transmute([]u8)string(`<root xmlns:u="urn:old"><child/></root>`)
+		doc, berr := xml.build(src, .Xml, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+		rn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "root")
+
+		ov: xml.Overlay
+		testing.expect_value(t, xml.edit_init(&ov, &doc, alloc), nil)
+		defer xml.edit_destroy(&ov)
+		hr, _ := edit.handle_for_base(&ov, rn)
+		testing.expect_value(t, edit.del_fact(&ov, hr, .Attribute, "xmlns:u"), nil)
+		testing.expect_value(t, edit.set_fact(&ov, hr, .Attribute, {"urn:new"}, "xmlns:v"), nil)
+		res, cerr := xml.commit(&ov, .Xml, {}, alloc)
+		testing.expectf(t, cerr == nil, "unused xmlns add/del: %v", cerr)
+		if cerr == nil {
+			defer edit.destroy_commit_result(&res)
+			testing.expect_value(t, string(res.bytes), `<root xmlns:v="urn:new"><child/></root>`)
+		}
+	}
+}

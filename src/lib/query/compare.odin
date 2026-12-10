@@ -6,11 +6,17 @@ import "stury:lib/core/tape"
 // Order and structural equality of values, with no recursion over their depth.
 
 Collation :: struct {
-	rank: [Type]u8,
+	rank:     [Type]u8,
+	nan_less: bool, // jq `<`/`<=`/`>`/`>=` semantics: `NaN` orders strictly less than `NaN` (not equal)
 }
 
 JSON_ORDER :: Collation{
 	rank = {.Absent = 0, .Null = 1, .False = 2, .True = 3, .Number = 4, .String = 5, .Bytes = 6, .Array = 7, .Object = 8},
+}
+
+JQ_COMPARE_ORDER :: Collation{
+	rank     = JSON_ORDER.rank,
+	nan_less = true,
 }
 
 // Unsigned lexicographic comparison of raw byte slices `a` and `b`: -1, 0, or 1.
@@ -172,8 +178,13 @@ compare_head :: proc(h: ^Heap, a, b: Value, coll: Collation) -> (int, bool) {
 	#partial switch ta {
 	case .Number:
 		r := compare_numbers(h, a, b)
-		if r == 0 && h.err.kind == .Memory {
-			return 0, true
+		if r == 0 {
+			if h.err.kind == .Memory {
+				return 0, true
+			}
+			if coll.nan_less && is_nan_value(a) {
+				return -1, false
+			}
 		}
 		return r, false
 	case .String:         x, y := text_of(a), text_of(b); return int(x > y) - int(x < y), false

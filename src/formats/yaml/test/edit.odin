@@ -945,3 +945,156 @@ flow_mapping_replace_all_keys :: proc(t: ^testing.T) {
 		expect_nil(t, rerr)
 	}
 }
+
+@(test)
+root_replacement_preserves_directives_and_marker_spacing :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// 1. `"---\n"` root replacement with `{b: 2}` does not duplicate `---`.
+	{
+		doc, berr := yaml.build(transmute([]u8)string("---\n"))
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+		defer yaml.edit_destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		v2, _ := edit.new_node(&ov, edit.val_int(2))
+		entries := [1]edit.Object_Entry{{key = "b", value = v2}}
+		testing.expect_value(t, edit.set(&ov, rh, edit.val_object(entries[:])), nil)
+
+		res, cerr := yaml.commit(&ov)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, string(res.bytes), "---\nb: 2\n")
+	}
+
+	// 2. `"---\n"` root replacement with scalar `42` inserts a separating space (`"--- 42\n"`, not `"---42\n"`).
+	{
+		doc, berr := yaml.build(transmute([]u8)string("---\n"))
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+		defer yaml.edit_destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		testing.expect_value(t, edit.set(&ov, rh, edit.val_int(42)), nil)
+
+		res, cerr := yaml.commit(&ov)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, string(res.bytes), "--- 42\n")
+	}
+
+	// 3. `"---\nnull\n...\n"` root replacement with `{b: 2}` does not duplicate `---` or `...`.
+	{
+		doc, berr := yaml.build(transmute([]u8)string("---\nnull\n...\n"))
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+		defer yaml.edit_destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		v2, _ := edit.new_node(&ov, edit.val_int(2))
+		entries := [1]edit.Object_Entry{{key = "b", value = v2}}
+		testing.expect_value(t, edit.set(&ov, rh, edit.val_object(entries[:])), nil)
+
+		res, cerr := yaml.commit(&ov)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, string(res.bytes), "---\nb: 2\n...\n")
+	}
+
+	// 4. `"%YAML 1.2\n---\nnull\n"` root replacement with `{b: 2}` does not duplicate `%YAML 1.2` or `---`.
+	{
+		doc, berr := yaml.build(transmute([]u8)string("%YAML 1.2\n---\nnull\n"))
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+		defer yaml.edit_destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		v2, _ := edit.new_node(&ov, edit.val_int(2))
+		entries := [1]edit.Object_Entry{{key = "b", value = v2}}
+		testing.expect_value(t, edit.set(&ov, rh, edit.val_object(entries[:])), nil)
+
+		res, cerr := yaml.commit(&ov)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, string(res.bytes), "%YAML 1.2\n---\nb: 2\n")
+	}
+}
+
+@(test)
+flow_mapping_delete_with_inline_comment :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	Case :: struct {
+		src:  string,
+		key:  string,
+		want: string,
+	}
+	cases := [?]Case {
+		{"{a: 1, # c\n b: 2}\n", "a", "{\n b: 2}\n"},
+		{"{a: 1, b: 2 # c\n}\n", "b", "{a: 1\n}\n"},
+	}
+	for c in cases {
+		for reflow in ([?]bool{false, true}) {
+			doc, berr := yaml.build(transmute([]u8)c.src)
+			defer yaml.destroy(&doc)
+			expect_nil(t, berr)
+
+			ov: yaml.Overlay
+			testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+			defer yaml.edit_destroy(&ov)
+			rh, _ := edit.ensure_root(&ov)
+			testing.expect_value(t, edit.del_member(&ov, rh, c.key), nil)
+
+			res, cerr := yaml.commit(&ov, .Yaml_1_2, {reflow = reflow})
+			defer edit.destroy_commit_result(&res)
+			testing.expectf(t, cerr == nil, "src=%q key=%q reflow=%v: %v", c.src, c.key, reflow, cerr)
+			testing.expect_value(t, string(res.bytes), c.want)
+
+			rebuilt, rerr := yaml.build(res.bytes)
+			defer yaml.destroy(&rebuilt)
+			expect_nil(t, rerr)
+			_, gone := yaml.member({&rebuilt, nil}, yaml.ROOT, c.key)
+			testing.expect_value(t, gone, yaml.Presence.Missing)
+		}
+	}
+
+	// Comment on a subsequent line after comma refuses without reflow and succeeds under `reflow = true`.
+	{
+		src := transmute([]u8)string("{a: 1\n , # c\n b: 2}\n")
+		doc, berr := yaml.build(src)
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+		defer yaml.edit_destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		testing.expect_value(t, edit.del_member(&ov, rh, "a"), nil)
+
+		_, err_no := yaml.commit(&ov, .Yaml_1_2, {reflow = false})
+		ref, is_ref := err_no.(edit.Refusal)
+		testing.expect(t, is_ref && ref.kind == .Layout_Reflow_Needed)
+
+		res, err_yes := yaml.commit(&ov, .Yaml_1_2, {reflow = true})
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, err_yes, nil)
+		rebuilt, rerr := yaml.build(res.bytes)
+		defer yaml.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		_, has_a := yaml.member({&rebuilt, nil}, yaml.ROOT, "a")
+		_, has_b := yaml.member({&rebuilt, nil}, yaml.ROOT, "b")
+		testing.expect_value(t, has_a, yaml.Presence.Missing)
+		testing.expect_value(t, has_b, yaml.Presence.Found)
+	}
+}

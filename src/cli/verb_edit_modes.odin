@@ -4,7 +4,6 @@ import "base:runtime"
 import "core:bytes"
 import "core:fmt"
 import "core:io"
-import "core:slice"
 import "stury:engine"
 import "stury:lang/jq"
 import "stury:lib/core/tape"
@@ -254,13 +253,10 @@ edit_tabular_file :: proc(
 		delete(msg, alloc)
 		return nil, false, EXIT_RUNTIME
 	}
-	cloned, cl_err := slice.clone(cres.bytes, alloc)
+	out_bytes := cres.bytes
+	cres.bytes = nil
 	engine.destroy_commit_result(&cres)
-	if cl_err != nil {
-		fmt.wprintln(stderr_w, "stury: error: out of memory")
-		return nil, false, EXIT_RUNTIME
-	}
-	return cloned, false, EXIT_OK
+	return out_bytes, false, EXIT_OK
 }
 
 @(private)
@@ -283,6 +279,63 @@ yaml_has_doc_start :: proc(b: []u8) -> bool {
 		return i + 3 == len(b) || b[i + 3] == ' ' || b[i + 3] == '\t' || b[i + 3] == '\r' || b[i + 3] == '\n'
 	}
 	return false
+}
+
+@(private = "file")
+Slurp_Src :: struct {
+	inp:  query.Value,
+	base: ^tape.Document,
+	span: Edit_Span,
+	used: bool,
+}
+
+@(private = "file")
+Slurp_Part :: struct {
+	span_idx: int,
+	bytes:    []u8,
+	owned:    bool,
+}
+
+@(private = "file")
+slurp_value_origin :: proc(h: ^query.Heap, v: query.Value, srcs: []Slurp_Src, depth := 0) -> (idx: int, is_exact_root: bool) {
+	if v.kind == .Node && v.p != nil {
+		doc_ptr := &((^query.Doc_Block)(v.p)).doc
+		for s, i in srcs {
+			if s.base == doc_ptr {
+				return i, tape.Node_Index(v.n) == tape.ROOT
+			}
+		}
+		return -1, false
+	}
+	if v.kind == .Overlay {
+		if eov, ok := query.value_overlay(v); ok && eov != nil && eov.base != nil {
+			for s, i in srcs {
+				if s.base == eov.base {
+					return i, false
+				}
+			}
+		}
+		return -1, false
+	}
+	if depth >= 4 {
+		return -1, false
+	}
+	if v.kind == .Object || v.kind == .Array {
+		if c, cs := query.cursor_open(h, v); cs == .Ok {
+			defer query.cursor_close(&c)
+			for {
+				ck, cv, more, ns := query.cursor_next(h, &c)
+				if ns != .Ok || !more { break }
+				k_idx, _ := slurp_value_origin(h, ck, srcs, depth + 1)
+				v_idx, _ := slurp_value_origin(h, cv, srcs, depth + 1)
+				query.release(h, ck)
+				query.release(h, cv)
+				if v_idx >= 0 { return v_idx, false }
+				if k_idx >= 0 { return k_idx, false }
+			}
+		}
+	}
+	return -1, false
 }
 
 edit_slurp_records :: proc(
@@ -311,35 +364,52 @@ edit_slurp_records :: proc(
 	no_snip := len(o.redact_paths) > 0
 	e, _ := engine.entry_of_spec(sp)
 	eff_fr := promote_single_framing(e, fr)
+
+	spans: [dynamic]Edit_Span
+	defer delete(spans)
 	if eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated {
-		it, ok := rec_loop_open(src, sp, eff_fr, ro, false, disp, io.Writer{} if ci_rep != nil else stderr_w, alloc, no_snippet = no_snip)
-		if !ok {
-			if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.open_err, src, sp, no_snippet = no_snip) }
-			return nil, false, EXIT_RUNTIME
-		}
-		defer rec_loop_close(&it)
-		for rec, rinfo, err in rec_loop_next(&it) {
-			if err != nil { _ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp, no_snippet = no_snip); return nil, false, EXIT_RUNTIME }
-			rec_copy := slice.clone(rec, alloc)
-			dv, berr, bok := build_doc_val(h, rec_copy, sp, ro, alloc, owns_src = true)
-			if berr != nil || !bok {
-				delete(rec_copy, alloc)
-				if berr != nil { _ = report_tape_error(ci_rep, stderr_w, disp, berr, rec, sp, false, src, rinfo.lo, no_snippet = no_snip) }
-				return nil, false, EXIT_RUNTIME
-			}
-			_ = query.append_owned(h, &arr, dv)
-		}
-		if it.tail_err != nil {
-			if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.tail_err, src, sp, no_snippet = no_snip) }
-			return nil, false, EXIT_RUNTIME
-		}
+		sp_ok: bool
+		spans, sp_ok = edit_collect_record_spans(src, sp, eff_fr, ro, disp, stderr_w, ci_rep, alloc, no_snippet = no_snip)
+		if !sp_ok { return nil, false, EXIT_RUNTIME }
 	} else {
-		dv, berr, bok := build_doc_val(h, src, sp, ro, alloc)
-		if berr != nil || !bok {
-			if berr != nil { _ = report_tape_error(ci_rep, stderr_w, disp, berr, src, sp, no_snippet = no_snip) }
+		spans_err: runtime.Allocator_Error
+		spans, spans_err = make([dynamic]Edit_Span, 1, alloc)
+		if spans_err != nil {
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
 			return nil, false, EXIT_RUNTIME
 		}
-		_ = query.append_owned(h, &arr, dv)
+		spans[0] = {0, u64(len(src))}
+	}
+
+	srcs := make([dynamic]Slurp_Src, 0, len(spans), alloc)
+	defer {
+		for s in srcs { query.release(h, s.inp) }
+		delete(srcs)
+	}
+	for spn in spans {
+		rec := src[spn.lo:spn.end]
+		doc, berr := engine.build(rec, sp, ro, alloc)
+		if berr != nil {
+			_ = report_tape_error(ci_rep, stderr_w, disp, berr, rec, sp, false, src, spn.lo, no_snippet = no_snip)
+			return nil, false, EXIT_RUNTIME
+		}
+		inp, ov, ost := query.overlay_from_doc(h, doc, doc_owned = true)
+		if ost != .Ok {
+			tape.destroy_document(&doc)
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			return nil, false, EXIT_RUNTIME
+		}
+		doc_inp, dok := query.overlay_base_root(inp)
+		if !dok {
+			query.release(h, inp)
+			return nil, false, EXIT_RUNTIME
+		}
+		append(&srcs, Slurp_Src{inp = inp, base = ov.base, span = spn})
+		if query.append_owned(h, &arr, doc_inp) != .Ok {
+			query.release(h, doc_inp)
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			return nil, false, EXIT_RUNTIME
+		}
 	}
 
 	vals := make([dynamic]query.Value, alloc)
@@ -365,37 +435,170 @@ edit_slurp_records :: proc(
 	}
 	any_out^, last_falsy^ = true, false
 
-	out := make([dynamic]u8, 0, len(src), alloc)
-	keep := false
-	defer if !keep { delete(out) }
-
-	wopts := make_write_opts(o, sp, 0 if (o.compact || (!o.indent_set && (fr == .Lines || fr == .Seq))) else o.indent)
-	wopts.framing = .None
-	idx := 0
+	out_elems := make([dynamic]query.Value, 0, len(srcs), alloc)
+	defer {
+		for el in out_elems { query.release(h, el) }
+		delete(out_elems)
+	}
 	if c, cs := query.cursor_open(h, v); cs == .Ok {
 		defer query.cursor_close(&c)
 		for {
 			ck, elem, more, ns := query.cursor_next(h, &c)
 			if ns != .Ok || !more { break }
 			query.release(h, ck)
-			buf := make([dynamic]u8, 0, 128, alloc)
-			ok, emsg := write_value_as_format(h, elem, sp, wopts, &buf, {}, int(o.budget.depth), alloc)
-			query.release(h, elem)
-			if !ok {
-				delete(buf)
-				edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", emsg)
-				delete(emsg, alloc)
-				return nil, false, EXIT_RUNTIME
-			}
-			if fr == .Seq { append(&out, 0x1e) }
-			if e.family == .Yaml && idx > 0 && !yaml_has_doc_start(buf[:]) { append(&out, "---\n") }
-			append(&out, ..buf[:])
-			need_nl := !e.binary && (len(buf) == 0 || buf[len(buf) - 1] != '\n')
-			delete(buf)
-			if need_nl { append(&out, '\n') }
-			idx += 1
+			append(&out_elems, elem)
 		}
 	}
+
+	parts := make([dynamic]Slurp_Part, 0, len(out_elems), alloc)
+	defer {
+		for pt in parts {
+			if pt.owned { delete(pt.bytes, alloc) }
+		}
+		delete(parts)
+	}
+
+	eopts := engine.Edit_Options{budget = o.budget, reflow = o.reflow, indent = 0 if o.compact else u8(max(o.indent, 0)), tab = o.tab && !o.compact}
+	yopts := tape.Yaml_Options{dialect = o.yaml_schema} if o.yaml_schema_set else {}
+	wopts := make_write_opts(o, sp, 0 if (o.compact || (!o.indent_set && (fr == .Lines || fr == .Seq))) else o.indent)
+	wopts.framing = .None
+
+	for elem in out_elems {
+		src_i, is_exact_root := slurp_value_origin(h, elem, srcs[:])
+		if src_i >= 0 && is_exact_root {
+			spn := srcs[src_i].span
+			append(&parts, Slurp_Part{span_idx = src_i, bytes = src[spn.lo:spn.end], owned = false})
+			continue
+		}
+		if src_i >= 0 {
+			use_ov, ov_ok := query.value_overlay(srcs[src_i].inp)
+			tmp_inp := query.ABSENT
+			defer if tmp_inp.kind != .Absent { query.release(h, tmp_inp) }
+			if !ov_ok || srcs[src_i].used {
+				spn := srcs[src_i].span
+				doc2, berr2 := engine.build(src[spn.lo:spn.end], sp, ro, alloc)
+				if berr2 != nil {
+					_ = report_tape_error(ci_rep, stderr_w, disp, berr2, src[spn.lo:spn.end], sp, false, src, spn.lo, no_snippet = no_snip)
+					return nil, false, EXIT_RUNTIME
+				}
+				ov2_inp, ov2, ost2 := query.overlay_from_doc(h, doc2, doc_owned = true)
+				if ost2 != .Ok {
+					tape.destroy_document(&doc2)
+					fmt.wprintln(stderr_w, "stury: error: out of memory")
+					return nil, false, EXIT_RUNTIME
+				}
+				tmp_inp = ov2_inp
+				use_ov = ov2
+			} else {
+				srcs[src_i].used = true
+			}
+			cres, cerr := engine.reconcile_edit(h, use_ov, elem, sp, eopts, alloc, yopts)
+			if cerr != nil {
+				engine.destroy_commit_result(&cres)
+				msg := edit_error_text(cerr, alloc)
+				edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit refused", msg)
+				delete(msg, alloc)
+				return nil, false, EXIT_RUNTIME
+			}
+			out_bytes := cres.bytes
+			cres.bytes = nil
+			engine.destroy_commit_result(&cres)
+			append(&parts, Slurp_Part{span_idx = src_i, bytes = out_bytes, owned = true})
+			continue
+		}
+
+		buf := make([dynamic]u8, 0, 128, alloc)
+		ok, emsg := write_value_as_format(h, elem, sp, wopts, &buf, {}, int(o.budget.depth), alloc)
+		if !ok {
+			delete(buf)
+			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", emsg)
+			delete(emsg, alloc)
+			return nil, false, EXIT_RUNTIME
+		}
+		if !e.binary && e.family != .Yaml {
+			for len(buf) > 0 && (buf[len(buf) - 1] == '\n' || buf[len(buf) - 1] == '\r') {
+				pop(&buf)
+			}
+		}
+		append(&parts, Slurp_Part{span_idx = -1, bytes = buf[:], owned = true})
+	}
+
+	out := make([dynamic]u8, 0, len(src), alloc)
+	keep := false
+	defer if !keep { delete(out) }
+
+	if len(parts) > 0 {
+		sep_nl := "\n"
+		if len(spans) > 0 {
+			tail0 := src[spans[0].end:]
+			if len(tail0) >= 2 && tail0[0] == '\r' && tail0[1] == '\n' { sep_nl = "\r\n" }
+		}
+		prev_span := -1
+		for pt, pi in parts {
+			if pi == 0 {
+				if pt.span_idx == 0 {
+					append(&out, ..src[0:spans[0].lo])
+				} else if len(spans) > 0 {
+					if fr == .Seq {
+						if pt.span_idx > 0 {
+							lead := src[spans[pt.span_idx - 1].end:spans[pt.span_idx].lo]
+							if rs := bytes.index_byte(lead, 0x1e); rs >= 0 {
+								append(&out, ..lead[rs:])
+							} else {
+								append(&out, 0x1e)
+							}
+						} else {
+							append(&out, 0x1e)
+						}
+					} else {
+						append(&out, ..src[0:spans[0].lo])
+					}
+				} else if fr == .Seq {
+					append(&out, 0x1e)
+				}
+			} else if pt.span_idx >= 0 && prev_span >= 0 && pt.span_idx == prev_span + 1 {
+				gap := src[spans[prev_span].end:spans[pt.span_idx].lo]
+				if len(gap) > 0 {
+					append(&out, ..gap)
+				} else if e.family == .Yaml {
+					if len(out) > 0 && out[len(out) - 1] != '\n' { append(&out, '\n') }
+					if !yaml_has_doc_start(pt.bytes) { append(&out, "---\n") }
+				} else if eff_fr == .Concatenated && e.family == .Json && json_needs_sep(out[:], pt.bytes) {
+					append(&out, ' ')
+				}
+			} else if pt.span_idx > 0 && prev_span >= 0 && pt.span_idx > prev_span && e.family != .Yaml {
+				gap := src[spans[pt.span_idx - 1].end:spans[pt.span_idx].lo]
+				if len(gap) > 0 {
+					append(&out, ..gap)
+				} else if eff_fr == .Concatenated && e.family == .Json && json_needs_sep(out[:], pt.bytes) {
+					append(&out, ' ')
+				}
+			} else {
+				if fr == .Seq {
+					if len(out) > 0 && out[len(out) - 1] != '\n' { append(&out, '\n') }
+					append(&out, 0x1e)
+				} else if e.family == .Yaml {
+					if len(out) > 0 && out[len(out) - 1] != '\n' { append(&out, '\n') }
+					if !yaml_has_doc_start(pt.bytes) { append(&out, "---\n") }
+				} else if !e.binary {
+					if len(out) > 0 && out[len(out) - 1] != '\n' { append(&out, sep_nl) }
+				}
+			}
+			append(&out, ..pt.bytes)
+			prev_span = pt.span_idx
+		}
+		if len(spans) > 0 {
+			tail := src[spans[len(spans) - 1].end:]
+			if len(tail) > 0 {
+				if !(parts[len(parts) - 1].span_idx < 0 && len(out) > 0 && out[len(out) - 1] == '\n' && len(tail) == 1 && tail[0] == '\n') {
+					append(&out, ..tail)
+				}
+			}
+		} else if !e.binary && (len(out) == 0 || out[len(out) - 1] != '\n') {
+			append(&out, '\n')
+		}
+	}
+
 	keep = true
 	return out[:], false, EXIT_OK
 }

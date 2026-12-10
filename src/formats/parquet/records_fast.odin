@@ -267,9 +267,13 @@ records_scan_flat_fast_impl :: #force_inline proc(
 	stack_cols: [32][^]tape.Node = ---
 	heap_cols: [][^]tape.Node
 	pick_cols: [][^]tape.Node
+	stack_dated: [32]int = ---
+	heap_dated: []int
+	dated_slots: []int
 	if kept_picks <= len(stack_keys) {
 		pick_keys = stack_keys[:kept_picks]
 		pick_cols = stack_cols[:kept_picks]
+		dated_slots = stack_dated[:kept_picks]
 	} else {
 		hk, kerr := make([]tape.Node, kept_picks, r.alloc)
 		if kerr != nil {
@@ -286,9 +290,21 @@ records_scan_flat_fast_impl :: #force_inline proc(
 		}
 		heap_cols = hc
 		pick_cols = hc
+		hd, derr := make([]int, kept_picks, r.alloc)
+		if derr != nil {
+			delete(heap_cols, r.alloc)
+			delete(heap_keys, r.alloc)
+			r.err, r.at = derr, .Done
+			return 0
+		}
+		heap_dated = hd
+		dated_slots = hd
 	}
 	defer delete(heap_keys, r.alloc)
 	defer delete(heap_cols, r.alloc)
+	defer delete(heap_dated, r.alloc)
+
+	has_dates := tree_has_dates(&r.tree)
 
 	filled := 0
 	for filled < limit && r.rg_idx < r.rg_end {
@@ -315,6 +331,7 @@ records_scan_flat_fast_impl :: #force_inline proc(
 			return filled
 		}
 
+		dated_n := 0
 		for pi, slot in kept_order {
 			ci := picks[pi].col_idx
 			cidx := schema_root.children[ci]
@@ -327,6 +344,10 @@ records_scan_flat_fast_impl :: #force_inline proc(
 				spelling = key_spelling_for(r.tree.nodes[cidx].name_invalid_utf8),
 			}
 			pick_cols[slot] = raw_data(r.cur_flat_cols[ci])
+			if r.cur_saw_date && is_dated_col(r.tree.leaves[ci].elem) {
+				dated_slots[dated_n] = slot
+				dated_n += 1
+			}
 		}
 
 		do_filter := false
@@ -344,6 +365,7 @@ records_scan_flat_fast_impl :: #force_inline proc(
 
 			flags: tape.Doc_Flags
 			if r.cur_tolerated || r.schema_tolerated { flags += {.Tolerated} }
+			if has_dates { flags += {.Dates} }
 			lo := u64(max(rg.file_offset, 0))
 			hi := lo + u64(max(rg.total_compressed_size, 0))
 			rec := tape.Record{lo = lo, hi = hi}
@@ -361,11 +383,21 @@ records_scan_flat_fast_impl :: #force_inline proc(
 					rn[w + 1] = pick_cols[slot][row]
 					w += 2
 				}
+				row_present: tape.Facts
+				if dated_n > 0 {
+					for dslot in dated_slots[:dated_n] {
+						if pick_cols[dslot][row].kind == .String {
+							row_present = {.Tag}
+							break
+						}
+					}
+				}
 				docs[filled + k] = {
 					src        = slab,
 					nodes      = rn,
 					format     = f,
 					partial    = partial_tmpl,
+					present    = row_present,
 					flags      = flags,
 					root_close = root_close,
 					allocator  = balloc,
@@ -382,6 +414,7 @@ records_scan_flat_fast_impl :: #force_inline proc(
 				root_close := u64(len(slab))
 				flags: tape.Doc_Flags
 				if r.cur_tolerated || r.schema_tolerated { flags += {.Tolerated} }
+				if has_dates { flags += {.Dates} }
 				lo := u64(max(rg.file_offset, 0))
 				hi := lo + u64(max(rg.total_compressed_size, 0))
 				rec := tape.Record{lo = lo, hi = hi}
@@ -425,11 +458,21 @@ records_scan_flat_fast_impl :: #force_inline proc(
 						rn[w + 1] = pick_cols[slot][mrow]
 						w += 2
 					}
+					row_present: tape.Facts
+					if dated_n > 0 {
+						for dslot in dated_slots[:dated_n] {
+							if pick_cols[dslot][mrow].kind == .String {
+								row_present = {.Tag}
+								break
+							}
+						}
+					}
 					docs[filled + k] = {
 						src        = slab,
 						nodes      = rn,
 						format     = f,
 						partial    = partial_tmpl,
+						present    = row_present,
 						flags      = flags,
 						root_close = root_close,
 						allocator  = balloc,

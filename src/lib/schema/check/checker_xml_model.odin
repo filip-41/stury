@@ -190,6 +190,11 @@ xml_cm_top :: #force_inline proc "contextless" (h: ^Checker, depth: int) -> ^Xml
 }
 
 @(private)
+xml_cm_top_at :: #force_inline proc "contextless" (h: ^Checker, depth: int) -> ^Xml_Cm_Frame #no_bounds_check {
+	return xml_cm_top(h, depth)
+}
+
+@(private)
 xml_cm_has_at :: #force_inline proc "contextless" (h: ^Checker, depth: int) -> bool {
 	return xml_cm_top(h, depth) != nil
 }
@@ -249,8 +254,8 @@ xml_cm_first_mask_name :: proc "contextless" (cm: ^rules.Xml_Content_Model, mask
 }
 
 @(private = "file")
-xml_cm_advance :: proc "contextless" (cm: ^rules.Xml_Content_Model, f: ^Xml_Cm_Frame, key: string) -> (ok: bool, expected: string) #no_bounds_check {
-	if cm.mixed && key == "#text" { return true, "" }
+xml_cm_advance :: proc "contextless" (cm: ^rules.Xml_Content_Model, f: ^Xml_Cm_Frame, key: string, prefer_any := false) -> (ok: bool, expected: string, any_mask: u64) #no_bounds_check {
+	if cm.mixed && key == "#text" { return true, "", 0 }
 	if cm.linear {
 		start := int(f.lin_pos) if f.lin_pos >= 0 else 0
 		found := -1
@@ -258,26 +263,26 @@ xml_cm_advance :: proc "contextless" (cm: ^rules.Xml_Content_Model, f: ^Xml_Cm_F
 			if cm.particles[i].name == key { found = i; break }
 		}
 		if found < 0 {
-			return false, xml_cm_next_linear_expected(cm, f)
+			return false, xml_cm_next_linear_expected(cm, f), 0
 		}
 		if i32(found) == f.lin_pos {
 			if cm.particles[found].max_occ != max(u32) && f.lin_rep >= cm.particles[found].max_occ {
-				return false, xml_cm_next_linear_expected(cm, f)
+				return false, xml_cm_next_linear_expected(cm, f), 0
 			}
 			f.lin_rep += 1
 			f.had_child = true
-			return true, ""
+			return true, "", 0
 		}
 		if f.lin_pos >= 0 && f.lin_rep < cm.particles[f.lin_pos].min_occ {
-			return false, cm.particles[f.lin_pos].name
+			return false, cm.particles[f.lin_pos].name, 0
 		}
 		if cm.particles[found].prev_req > f.lin_pos {
-			return false, xml_cm_first_req_after(cm, f.lin_pos)
+			return false, xml_cm_first_req_after(cm, f.lin_pos), 0
 		}
 		f.lin_pos = i32(found)
 		f.lin_rep = 1
 		f.had_child = true
-		return true, ""
+		return true, "", 0
 	}
 
 	candidates: u64
@@ -289,20 +294,28 @@ xml_cm_advance :: proc "contextless" (cm: ^rules.Xml_Content_Model, f: ^Xml_Cm_F
 			candidates |= cm.particles[idx].follow_mask
 		}
 	}
-	matched := u64(0)
+	named_matched := u64(0)
+	any_matched := u64(0)
 	for m := candidates; m != 0; m &= m - 1 {
 		idx := intrinsics.count_trailing_zeros(m)
 		pt := &cm.particles[idx]
-		if pt.is_any || pt.name == key {
-			matched |= u64(1) << uint(idx)
+		if pt.is_any {
+			any_matched |= u64(1) << uint(idx)
+		} else if !prefer_any && pt.name == key {
+			named_matched |= u64(1) << uint(idx)
 		}
 	}
-	if matched == 0 {
-		return false, xml_cm_first_mask_name(cm, candidates)
+	if named_matched != 0 {
+		f.state_mask = named_matched
+		f.had_child = true
+		return true, "", 0
 	}
-	f.state_mask = matched
-	f.had_child = true
-	return true, ""
+	if any_matched != 0 {
+		f.state_mask = any_matched
+		f.had_child = true
+		return true, "", any_matched
+	}
+	return false, xml_cm_first_mask_name(cm, candidates), 0
 }
 
 // Steps the active XML content model at container depth `depth` on child element key `raw_key`.
@@ -315,21 +328,29 @@ xml_cm_step :: #force_no_inline proc(
 	at: u64,
 	is_doc_raw := false,
 	repeats := 1,
+	key_owned := false,
+	key_owner: ^Record = nil,
+	is_unknown := false,
+	doc: ^tape.Document = nil,
+	doc_node: tape.Node_Index = tape.NO_NODE,
 ) -> bool #no_bounds_check {
 	cmf := xml_cm_top(h, depth)
 	if cmf == nil || cmf.failed { return false }
 	if !is_doc_raw && cmf.doc_checked { return false }
 
+	colon := strings.index_byte(raw_key, ':')
 	local_key := raw_key
-	if !is_doc_raw && len(h.plan.target_ns) > 0 {
-		if colon := strings.index_byte(raw_key, ':'); colon > 0 {
-			local_key = raw_key[colon + 1:]
-		}
+	if colon > 0 && (!is_doc_raw && (len(h.plan.target_ns) > 0 || is_unknown) || is_doc_raw) {
+		local_key = raw_key[colon + 1:]
 	}
 	cm := &h.plan.content_models[cmf.cm_idx]
+	last_any := u64(0)
 	for _ in 0 ..< repeats {
-		ok, exp := xml_cm_advance(cm, cmf, local_key)
-		if ok { continue }
+		ok, exp, any_mask := xml_cm_advance(cm, cmf, local_key, prefer_any = is_unknown)
+		if ok {
+			last_any = any_mask
+			continue
+		}
 		cmf.failed = true
 		cmf.err_at = at
 		cmf.err_exp = exp
@@ -346,7 +367,100 @@ xml_cm_step :: #force_no_inline proc(
 		h.failed = true
 		return h.fatal != .None || (.Is_Choice not_in f.flags && can_stop_early(h))
 	}
+	if last_any != 0 {
+		constrained := false
+		for m := last_any; m != 0; m &= m - 1 {
+			pt := &cm.particles[intrinsics.count_trailing_zeros(m)]
+			if pt.wildcard.ns_rule != .Any || pt.wildcard.process != .Skip {
+				constrained = true
+				break
+			}
+		}
+		if constrained {
+			if is_doc_raw && doc != nil && doc_node != tape.NO_NODE {
+				return xml_check_doc_wc_node(h, doc, doc_node, depth, cm, cmf, last_any, local_key, at)
+			}
+			if !is_doc_raw {
+				if !xml_note_pending_wc(h, cmf.cm_idx, depth, last_any, raw_key, key_owned, colon, at, key_owner) {
+					return true
+				}
+			}
+		}
+	}
 	return false
+}
+
+@(private)
+Xml_Wc_Status :: enum u8 { Ok, Ns_Mismatch, Strict_Missing }
+
+// Matches wildcard particles in `mask` against `uri` and resolves `processContents` (`Skip`/`Lax`/`Strict`).
+@(private)
+xml_match_wc :: proc "contextless" (
+	h: ^Checker,
+	cm: ^rules.Xml_Content_Model,
+	mask: u64,
+	uri, local: string,
+) -> (
+	status: Xml_Wc_Status,
+	matched_mask: u64,
+	grec: i32,
+	err_exp: string,
+) #no_bounds_check {
+	matched_wc: rules.Xml_Wildcard
+	found_wc := false
+	for m := mask; m != 0; m &= m - 1 {
+		idx := intrinsics.count_trailing_zeros(m)
+		pt := &cm.particles[idx]
+		if pt.is_any && xml_ns_matches(pt.wildcard, uri, h.plan.target_ns) {
+			matched_mask |= u64(1) << uint(idx)
+			if !found_wc {
+				matched_wc = pt.wildcard
+				found_wc = true
+			}
+		}
+	}
+	if !found_wc { return .Ns_Mismatch, 0, -1, uri }
+	if matched_wc.process == .Skip { return .Ok, matched_mask, -1, "" }
+	if uri == h.plan.target_ns {
+		if r, found_g := xml_find_global_rec(h.plan.xml_global_elems, local); found_g {
+			return .Ok, matched_mask, r, ""
+		}
+	}
+	if matched_wc.process == .Strict { return .Strict_Missing, matched_mask, -1, local }
+	return .Ok, matched_mask, -1, ""
+}
+
+// Validates a constrained `<xs:any>` wildcard child element during `.Group` document pre-scan (`build_group_buckets`).
+@(private = "file", cold)
+xml_check_doc_wc_node :: #force_no_inline proc(
+	h: ^Checker,
+	doc: ^tape.Document,
+	node: tape.Node_Index,
+	depth: int,
+	cm: ^rules.Xml_Content_Model,
+	cmf: ^Xml_Cm_Frame,
+	wc_mask: u64,
+	local_key: string,
+	at: u64,
+) -> bool {
+	uri, p := tape.namespace(doc, node)
+	if p != .Found { uri = "" }
+	status, matched_mask, grec, err_exp := xml_match_wc(h, cm, wc_mask, uri, local_key)
+	if status != .Ns_Mismatch { cmf.state_mask = matched_mask }
+	f := &h.frames[depth - 1]
+	err_owner, alt_site := resolve_err_owner(h, f.owner, f.parent_b, .Is_Choice in f.flags)
+	if status != .Ok {
+		if .Is_Choice not_in f.flags || (h.sink != nil && !h.quiet) {
+			emit_or_first(h, .Not_Allowed, at, "any", err_exp, err_owner, alt_site = alt_site)
+		}
+		h.failed = true
+		return h.fatal != .None || (.Is_Choice not_in f.flags && can_stop_early(h))
+	}
+	if grec >= 0 && !subcheck_node(h, doc, node, grec, nil, err_owner, h.quiet) {
+		h.failed = true
+		return h.fatal != .None || (.Is_Choice not_in f.flags && can_stop_early(h))
+	}
+	return h.fatal != .None
 }
 
 // Counts elements in a document `.Array` node (e.g. produced by `apply_xml_arrays`) so non-grouped document

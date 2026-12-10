@@ -57,6 +57,7 @@ Eval_Ctx :: struct {
 	steps_left:      u64,
 	steps_rem:       u64,
 	steps_unlimited: bool,
+	join_expanded:   u64,
 	cancel:          ^u32,
 	depth:           int,
 	max_depth:       int,
@@ -64,6 +65,7 @@ Eval_Ctx :: struct {
 	max_embed_depth: u8,
 	keep_origins:    bool,
 	permissive:      bool,
+	saw_str_num_cmp: bool,
 	embed_host:      ^query.Embed_Host,
 	end:             Run_End,
 	err_msg:         string,
@@ -309,7 +311,7 @@ eval_predicate :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (tb: Tri_Bool, ok: bool) {
 					return .Unknown, true
 				}
 				if e.binary_op == .Eq || e.binary_op == .Ne {
-					eq, est := sql_equal(h, lv, rv)
+					eq, est := sql_equal(h, lv, rv, &ec.saw_str_num_cmp)
 					if est != .Ok {
 						_, _ = ec_fail_heap(ec)
 						return .False, false
@@ -317,7 +319,7 @@ eval_predicate :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (tb: Tri_Bool, ok: bool) {
 					matched := eq if e.binary_op == .Eq else !eq
 					return (.True if matched else .False), true
 				}
-				cmp, valid, cst := sql_compare_non_null(h, lv, rv)
+				cmp, valid, cst := sql_compare_non_null(h, lv, rv, &ec.saw_str_num_cmp)
 				if cst != .Ok {
 					_, _ = ec_fail_heap(ec)
 					return .False, false

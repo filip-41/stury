@@ -102,18 +102,22 @@ open_work_tree :: proc(w: ^Walker, root: string) -> (skipped: bool) {
 	read_ignores(w, excl_path, "")
 	delete(excl_path, w.alloc)
 
+	load_ancestor_ignores :: proc(w: ^Walker, top, top_sep, prefix: string) {
+		names := [3]string{".gitignore", ".ignore", ".sturyignore"}
+		for name in names {
+			ig := strings.concatenate({top, top_sep, name}, w.alloc) if prefix == "" else strings.concatenate({top, top_sep, prefix, "/", name}, w.alloc)
+			read_ignores(w, ig, prefix)
+			delete(ig, w.alloc)
+		}
+	}
 	if w.above != "" {
-		root_gi := strings.concatenate({top, top_sep, ".gitignore"}, w.alloc)
-		read_ignores(w, root_gi, "")
-		delete(root_gi, w.alloc)
+		load_ancestor_ignores(w, top, top_sep, "")
 	}
 	for i := 0; i < len(w.above); i += 1 {
 		if w.above[i] == '/' {
 			prefix := w.above[:i]
 			skipped ||= ignored(w, prefix, true)
-			gi := strings.concatenate({top, top_sep, prefix, "/.gitignore"}, w.alloc)
-			read_ignores(w, gi, prefix)
-			delete(gi, w.alloc)
+			load_ancestor_ignores(w, top, top_sep, prefix)
 		}
 	}
 	return skipped || (w.above != "" && ignored(w, w.above, true))

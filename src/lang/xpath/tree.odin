@@ -108,8 +108,11 @@ Build_Frame :: struct {
 	val_idx:     tape.Node_Index, // tape node of this container
 	cur:         tape.Node_Index, // next tape child index
 	end:         tape.Node_Index, // `tape.node_after(doc, container)`
+	src_cursor:  u64,             // current byte offset inside this element's content in `doc.src`
+	src_end:     u64,             // byte offset of this element's closing tag `<` in `doc.src`
 	kind:        Build_Frame_Kind,
 	is_element:  bool,
+	src_valid:   bool,            // `src_cursor`/`src_end` track inter-element whitespace gaps in `doc.src`
 }
 
 @(private)
@@ -545,6 +548,278 @@ emit_namespace_nodes :: proc(b: ^Tree_Builder, elem_id: i32) -> bool {
 }
 
 @(private = "file")
+is_dtd_id_attr :: proc "contextless" (doc: ^tape.Document, tag_name, attr_name: string) -> bool {
+	if doc == nil || doc.ext == nil {
+		return false
+	}
+	me, ok := doc.ext.format.(tape.Markup_Ext)
+	if !ok || len(me.dtd.attrs) == 0 {
+		return false
+	}
+	bytes := me.dtd.bytes
+	for attr in me.dtd.attrs {
+		if .Id not_in attr.flags {
+			continue
+		}
+		if int(attr.element_n) != len(tag_name) || int(attr.name_n) != len(attr_name) {
+			continue
+		}
+		if u64(attr.element_lo) + u64(attr.element_n) > u64(len(bytes)) ||
+			u64(attr.name_lo) + u64(attr.name_n) > u64(len(bytes)) {
+			continue
+		}
+		if string(bytes[attr.element_lo:][:attr.element_n]) == tag_name &&
+			string(bytes[attr.name_lo:][:attr.name_n]) == attr_name {
+			return true
+		}
+	}
+	return false
+}
+
+// Finds the byte offset right past `>` of the start tag beginning at `tag_lo` (`src[tag_lo] == '<'`).
+@(private = "file")
+markup_tag_content_start :: proc "contextless" (src: []u8, tag_lo: u64) -> (open: u64, ok: bool) {
+	if tag_lo >= u64(len(src)) || src[tag_lo] != '<' {
+		return 0, false
+	}
+	quote: u8
+	for i := tag_lo + 1; i < u64(len(src)); i += 1 {
+		c := src[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+		} else if c == '"' || c == '\'' {
+			quote = c
+		} else if c == '>' {
+			return i + 1, true
+		}
+	}
+	return 0, false
+}
+
+// Finds `(open, close)` content byte range of an `.Object` element `val_idx` in `doc.src`.
+@(private = "file")
+markup_elem_content_bounds :: proc "contextless" (doc: ^tape.Document, val_idx: tape.Node_Index) -> (open, close: u64, ok: bool) {
+	if .Held in doc.flags || len(doc.src) == 0 || doc.format == nil || doc.format.id == tape.FORMAT_ID_HTML || doc.format.close_end == nil {
+		return 0, 0, false
+	}
+	src := doc.src
+	vnode := doc.nodes[val_idx]
+	if vnode.kind != .Object {
+		return 0, 0, false
+	}
+	open, ok = markup_tag_content_start(src, vnode.lo)
+	if !ok {
+		return 0, 0, false
+	}
+	hi, has_hi := doc.format.close_end(doc, val_idx)
+	if !has_hi || hi < open || hi > u64(len(src)) {
+		return 0, 0, false
+	}
+	close = hi
+	for close > open {
+		close -= 1
+		if src[close] == '<' {
+			if close + 1 < hi && src[close + 1] == '/' {
+				return open, close, true
+			}
+			break
+		}
+	}
+	return 0, 0, false
+}
+
+// Finds `(lo, hi)` outer byte span of child element `(key_idx, val_idx)` in `doc.src`.
+@(private = "file")
+markup_child_span :: proc "contextless" (doc: ^tape.Document, key_idx, val_idx: tape.Node_Index) -> (lo, hi: u64, ok: bool) {
+	src := doc.src
+	vnode := doc.nodes[val_idx]
+	if vnode.kind == .Object {
+		lo = vnode.lo
+		if doc.format == nil || doc.format.close_end == nil {
+			return 0, 0, false
+		}
+		hi, ok = doc.format.close_end(doc, val_idx)
+		if !ok || lo >= hi || hi > u64(len(src)) || src[lo] != '<' {
+			return 0, 0, false
+		}
+		return lo, hi, true
+	}
+	if key_idx != tape.NO_NODE && doc.nodes[key_idx].lo > 0 && doc.nodes[key_idx].lo <= u64(len(src)) && src[doc.nodes[key_idx].lo - 1] == '<' {
+		lo = doc.nodes[key_idx].lo - 1
+	} else {
+		if vnode.lo == 0 || vnode.lo > u64(len(src)) {
+			return 0, 0, false
+		}
+		p := vnode.lo
+		// Skip backwards over any leading `<!--...-->` / `<?...?>` (and whitespace between them) so
+		// repeated scalar elements like `<item><!-- c -->2</item>` find `<item`, not `<!--`.
+		for p > 0 {
+			for p > 0 && (src[p - 1] == ' ' || src[p - 1] == '\t' || src[p - 1] == '\n' || src[p - 1] == '\r') {
+				p -= 1
+			}
+			if p >= 7 && src[p - 3] == '-' && src[p - 2] == '-' && src[p - 1] == '>' {
+				q := p - 3
+				for q >= 4 && !(src[q - 4] == '<' && src[q - 3] == '!' && src[q - 2] == '-' && src[q - 1] == '-') {
+					q -= 1
+				}
+				if q < 4 {
+					return 0, 0, false
+				}
+				p = q - 4
+				continue
+			}
+			if p >= 4 && src[p - 2] == '?' && src[p - 1] == '>' {
+				q := p - 2
+				for q >= 2 && !(src[q - 2] == '<' && src[q - 1] == '?') {
+					q -= 1
+				}
+				if q < 2 {
+					return 0, 0, false
+				}
+				p = q - 2
+				continue
+			}
+			break
+		}
+		found_lt := false
+		quote: u8
+		for p > 0 {
+			p -= 1
+			c := src[p]
+			if quote != 0 {
+				if c == quote {
+					quote = 0
+				}
+			} else if c == '"' || c == '\'' {
+				quote = c
+			} else if c == '<' {
+				lo = p
+				found_lt = true
+				break
+			}
+		}
+		if !found_lt {
+			return 0, 0, false
+		}
+	}
+	if vnode.kind == .Null && vnode.n == 0 && vnode.lo + 1 < u64(len(src)) && src[vnode.lo] == '/' && src[vnode.lo + 1] == '>' {
+		hi = vnode.lo + 2
+		return lo, hi, lo < hi
+	}
+	pos := vnode.lo + u64(vnode.n)
+	for pos < u64(len(src)) {
+		if pos + 3 < u64(len(src)) && src[pos] == '<' && src[pos + 1] == '!' && src[pos + 2] == '-' && src[pos + 3] == '-' {
+			end := strings.index(string(src[pos + 4:]), "-->")
+			if end < 0 {
+				return 0, 0, false
+			}
+			pos += 4 + u64(end) + 3
+			continue
+		}
+		if pos + 1 < u64(len(src)) && src[pos] == '<' && src[pos + 1] == '?' {
+			end := strings.index(string(src[pos + 2:]), "?>")
+			if end < 0 {
+				return 0, 0, false
+			}
+			pos += 2 + u64(end) + 2
+			continue
+		}
+		break
+	}
+	if pos >= u64(len(src)) || src[pos] != '<' {
+		return 0, 0, false
+	}
+	for pos < u64(len(src)) && src[pos] != '>' {
+		pos += 1
+	}
+	if pos >= u64(len(src)) {
+		return 0, 0, false
+	}
+	hi = pos + 1
+	return lo, hi, lo < hi
+}
+
+// Scans `doc.src[lo:hi]` skipping comments (`<!--...-->`) and PIs (`<?...?>`), normalizes `\r\n`/`\r` to `\n`,
+// and emits any non-empty pure-whitespace gap via `append_pending_text`.
+@(private = "file")
+emit_ws_gap :: proc(b: ^Tree_Builder, parent_id: i32, lo, hi: u64) -> bool {
+	if lo >= hi || hi > u64(len(b.doc.src)) {
+		return true
+	}
+	gap := b.doc.src[lo:hi]
+	has_ws := false
+	using_buf := false
+	run_start := 0
+	flush_run :: proc(b: ^Tree_Builder, using_buf: ^bool, gap: []u8, start, end: int) -> bool {
+		if !using_buf^ {
+			clear(&b.scratch)
+			using_buf^ = true
+		}
+		if end > start {
+			if _, err := append(&b.scratch, ..gap[start:end]); err != nil {
+				b.err = .Memory
+				return false
+			}
+		}
+		return true
+	}
+	i := 0
+	for i < len(gap) {
+		c := gap[i]
+		if c == ' ' || c == '\t' || c == '\n' {
+			has_ws = true
+			i += 1
+			continue
+		}
+		if c == '\r' {
+			flush_run(b, &using_buf, gap, run_start, i) or_return
+			if _, err := append(&b.scratch, '\n'); err != nil {
+				b.err = .Memory
+				return false
+			}
+			has_ws = true
+			i += 2 if i + 1 < len(gap) && gap[i + 1] == '\n' else 1
+			run_start = i
+		} else if c == '<' && i + 3 < len(gap) && gap[i + 1] == '!' && gap[i + 2] == '-' && gap[i + 3] == '-' {
+			end := strings.index(string(gap[i + 4:]), "-->")
+			if end < 0 {
+				return true
+			}
+			flush_run(b, &using_buf, gap, run_start, i) or_return
+			i += 4 + end + 3
+			run_start = i
+		} else if c == '<' && i + 1 < len(gap) && gap[i + 1] == '?' {
+			end := strings.index(string(gap[i + 2:]), "?>")
+			if end < 0 {
+				return true
+			}
+			flush_run(b, &using_buf, gap, run_start, i) or_return
+			i += 2 + end + 2
+			run_start = i
+		} else {
+			return true
+		}
+	}
+	if !has_ws {
+		return true
+	}
+	if !using_buf {
+		return append_pending_text(b, parent_id, string(gap), false)
+	}
+	flush_run(b, &using_buf, gap, run_start, len(gap)) or_return
+	if len(b.scratch) == 0 {
+		return true
+	}
+	owned, ok := own_str(b, string(b.scratch[:]))
+	if !ok {
+		return false
+	}
+	return append_pending_text(b, parent_id, owned, false)
+}
+
+@(private = "file")
 open_element :: proc(
 	b: ^Tree_Builder,
 	parent_id: i32,
@@ -656,7 +931,7 @@ open_element :: proc(
 			b.err = .Memory
 			return false
 		}
-		is_id_attr := a.name == "xml:id" || (b.tree.fold && ascii_eq_ci(a.name, "id")) || (!b.tree.fold && a.name == "id")
+		is_id_attr := a.name == "xml:id" || (b.tree.fold && ascii_eq_ci(a.name, "id")) || (!b.tree.fold && is_dtd_id_attr(b.doc, tag_name, a.name))
 		if is_id_attr && len(a.value) > 0 {
 			if _, exists := b.tree.id_map[a.value]; !exists {
 				if rerr := reserve(&b.tree.id_map, len(b.tree.id_map) + 1); rerr != nil {
@@ -674,6 +949,11 @@ open_element :: proc(
 	vnode := b.doc.nodes[val_idx]
 	if vnode.kind == .Object || vnode.kind == .Array {
 		fkind := Build_Frame_Kind.Object if vnode.kind == .Object else Build_Frame_Kind.Array
+		src_cur, src_end: u64
+		src_ok := false
+		if vnode.kind == .Object && b.is_markup {
+			src_cur, src_end, src_ok = markup_elem_content_bounds(b.doc, val_idx)
+		}
 		if _, err := append(&b.frames, Build_Frame{
 			kind        = fkind,
 			tag_name    = "item",
@@ -685,6 +965,9 @@ open_element :: proc(
 			ns_mark     = ns_mark,
 			depth       = depth + 1,
 			is_element  = true,
+			src_cursor  = src_cur,
+			src_end     = src_end,
+			src_valid   = src_ok,
 		}); err != nil {
 			b.err = .Memory
 			return false
@@ -719,6 +1002,9 @@ open_element :: proc(
 
 @(private = "file")
 close_frame :: proc(b: ^Tree_Builder, f: Build_Frame) -> bool {
+	if f.src_valid && f.src_cursor < f.src_end {
+		emit_ws_gap(b, f.parent_id, f.src_cursor, f.src_end) or_return
+	}
 	flush_pending_text(b) or_return
 	pop(&b.frames)
 	if f.is_element {
@@ -757,11 +1043,17 @@ run_build_frames :: proc(b: ^Tree_Builder) -> bool {
 			b.frames[top_idx].cur = next
 
 			if b.is_markup && kn.spelling & tape.SPELLING_TEXT_KEY != 0 {
+				vn := b.doc.nodes[val_idx]
+				if f.src_valid && vn.lo >= f.src_cursor && vn.lo + u64(vn.n) <= f.src_end {
+					if vn.lo > f.src_cursor {
+						emit_ws_gap(b, f.parent_id, f.src_cursor, vn.lo) or_return
+					}
+					b.frames[top_idx].src_cursor = vn.lo + u64(vn.n)
+				}
 				tfacts := tape.facts_of(b.doc, val_idx)
 				if len(tfacts) > 0 {
 					emit_misc_children(b, f.parent_id, tfacts, {.Comment, .Instruction}) or_return
 				}
-				vn := b.doc.nodes[val_idx]
 				if vn.kind != .Null && vn.kind < .Array {
 					txt := decode_node_str(b, val_idx) or_return
 					append_pending_text(b, f.parent_id, txt, val_idx == b.start_at) or_return
@@ -770,9 +1062,9 @@ run_build_frames :: proc(b: ^Tree_Builder) -> bool {
 					emit_misc_children(b, f.parent_id, tfacts, {.Comment_Foot, .Instruction_Foot, .Comment_Inline}) or_return
 				}
 			} else {
-				flush_pending_text(b) or_return
 				kname := decode_node_str(b, key_idx) or_return
 				if b.doc.nodes[val_idx].kind == .Array {
+					flush_pending_text(b) or_return
 					if _, err := append(&b.frames, Build_Frame{
 						kind       = .Array,
 						parent_id  = f.parent_id,
@@ -788,6 +1080,15 @@ run_build_frames :: proc(b: ^Tree_Builder) -> bool {
 						return false
 					}
 				} else {
+					if f.src_valid {
+						if clo, chi, cok := markup_child_span(b.doc, key_idx, val_idx); cok && clo >= f.src_cursor && chi <= f.src_end {
+							if clo > f.src_cursor {
+								emit_ws_gap(b, f.parent_id, f.src_cursor, clo) or_return
+							}
+							b.frames[top_idx].src_cursor = chi
+						}
+					}
+					flush_pending_text(b) or_return
 					open_element(b, f.parent_id, kname, val_idx, f.depth) or_return
 				}
 			}
@@ -799,6 +1100,15 @@ run_build_frames :: proc(b: ^Tree_Builder) -> bool {
 			}
 			item := f.cur
 			b.frames[top_idx].cur = tape.node_after(b.doc, item)
+			if top_idx > 0 && b.frames[top_idx - 1].kind == .Object && b.frames[top_idx - 1].src_valid {
+				pf := &b.frames[top_idx - 1]
+				if clo, chi, cok := markup_child_span(b.doc, tape.NO_NODE, item); cok && clo >= pf.src_cursor && chi <= pf.src_end {
+					if clo > pf.src_cursor {
+						emit_ws_gap(b, f.parent_id, pf.src_cursor, clo) or_return
+					}
+					pf.src_cursor = chi
+				}
+			}
 			open_element(b, f.parent_id, f.tag_name, item, f.depth) or_return
 		}
 	}

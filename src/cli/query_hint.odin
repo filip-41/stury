@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:io"
 import "core:strings"
+import "core:sync"
 import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/query"
@@ -302,6 +303,52 @@ maybe_emit_csv_infer_hint :: proc(
 		return
 	}
 	if fe, ok := engine.entry_of_spec(sp); ok && fe.tabular {
+		emitted^ = true
+		fmt.wprintln(stderr_w, "stury: hint: CSV/TSV cells are strings by default; pass --infer for numeric comparisons")
+	}
+}
+
+@(private)
+aux_set_has_tabular :: proc "contextless" (sh: ^Shared_Query_State) -> bool {
+	if sh == nil || !sh.has_aux { return false }
+	for &b in sh.aux_set.bindings {
+		if fe, ok := engine.entry_of_spec(b.spec); ok && fe.tabular {
+			if sh.sql_prog == nil { return true }
+			if _, ref := query.aux_named_for(&sh.sql_prog.doc_plan, b.name); ref { return true }
+			if _, ref := query.aux_named_for(&sh.sql_prog.plan, b.name); ref { return true }
+		}
+	}
+	return false
+}
+
+@(private)
+sql_saw_str_num_cmp :: proc(sh: ^Shared_Query_State, worker: ^Query_Worker) -> bool {
+	if worker != nil && worker.sql_run.ec.saw_str_num_cmp {
+		return true
+	}
+	if sh != nil && sh.cfg != nil && sync.atomic_load(&sh.cfg.sql_saw_str_num_cmp) != 0 {
+		return true
+	}
+	return false
+}
+
+@(private)
+maybe_emit_sql_csv_infer_hint :: proc(
+	o: ^Options,
+	sh: ^Shared_Query_State,
+	worker: ^Query_Worker,
+	has_tabular_input: bool,
+	static_num_cmp: bool,
+	emitted: ^bool,
+	stderr_w: io.Writer,
+) {
+	if emitted^ || o == nil || !o.sql || o.infer || o.dsv_in.infer || o.explain || o.where_mode || o.exit_status || stderr_w.procedure == nil {
+		return
+	}
+	if !(has_tabular_input || aux_set_has_tabular(sh)) {
+		return
+	}
+	if sql_saw_str_num_cmp(sh, worker) || (static_num_cmp && should_emit_csv_infer_hint(o)) {
 		emitted^ = true
 		fmt.wprintln(stderr_w, "stury: hint: CSV/TSV cells are strings by default; pass --infer for numeric comparisons")
 	}

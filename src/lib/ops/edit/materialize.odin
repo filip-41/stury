@@ -16,6 +16,7 @@ Materialize_Flag :: enum u8 {
 	Include_Root_Comments,
 	Include_Root_Foot,
 	Flatten_Arrays,
+	Skip_Root_Directives,
 }
 
 Materialize_Flags :: bit_set[Materialize_Flag; u8]

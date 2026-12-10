@@ -456,13 +456,14 @@ schema_cache_get :: proc(
 	schema_path: string,
 	stderr_w: io.Writer,
 	stdin_override: Maybe([]u8) = nil,
+	strict_ddl_checks := true,
 ) -> (^schema.Compiled, bool) {
 	if schema_path == "" { return nil, true }
 	if schema_path == "-" {
 		if cache.stdin_compiled != nil {
 			return cache.stdin_compiled, true
 		}
-		compiled, _, ok := compile_schema_file(o, schema_path, stderr_w, cache.alloc, stdin_override)
+		compiled, _, ok := compile_schema_file(o, schema_path, stderr_w, cache.alloc, stdin_override, strict_ddl_checks = strict_ddl_checks)
 		if !ok { return nil, false }
 		cache.stdin_compiled = compiled
 		return compiled, true
@@ -479,7 +480,7 @@ schema_cache_get :: proc(
 	if cached, found := cache.entries[lookup]; found {
 		return cached, true
 	}
-	compiled, _, ok := compile_schema_file(o, schema_path, stderr_w, cache.alloc, stdin_override)
+	compiled, _, ok := compile_schema_file(o, schema_path, stderr_w, cache.alloc, stdin_override, strict_ddl_checks = strict_ddl_checks)
 	if !ok { return nil, false }
 	kp, kperr := strings.clone(schema_path, cache.alloc)
 	kr, krerr := strings.clone(o.schema_ref, cache.alloc)

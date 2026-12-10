@@ -30,6 +30,7 @@ check_bytes_schema :: proc(
 	bl_filter: ^Baseline_Filter = nil,
 	line_offset: i64 = 0,
 	col_offset: i64 = 0,
+	xml_transcoded := false,
 ) -> int {
 	cap_ci_errs := o.max_errors if (ci_rep != nil && o.baseline_file == "" && o.update_baseline_file == "") else 0
 	no_snip := len(o.redact_paths) > 0
@@ -54,7 +55,7 @@ check_bytes_schema :: proc(
 	use_doc := (opt_fam == .Dsv && o.dsv_tolerate != {}) || (is_xml && (o.xml_tolerate != {} || o.xml_arrays != .Auto)) || (e.family == .Json && o.json_tolerate != {})
 	res: engine.Check_Result
 	if use_doc {
-		doc, berr := engine.build(src, sp, read_opts_of(o, sp, nil), alloc)
+		doc, berr := engine.build(src, sp, read_opts_of(o, sp, nil, xml_transcoded = xml_transcoded), alloc)
 		if berr != nil { return fail_walk(berr, display, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, o.skip_bad, ci_rep, lidx, bl_filter, cap_ci_errs, errs_shown, no_snip, line_offset, col_offset) }
 		defer tape.destroy_document(&doc)
 		if is_xml && o.xml_arrays == .Schema {
@@ -67,7 +68,7 @@ check_bytes_schema :: proc(
 	} else {
 		dopts := o.dsv_in if (opt_fam == .Dsv && (o.dsv_in_set || o.infer)) else {}
 		yopts := tape.Yaml_Options{dialect = o.yaml_schema} if (opt_fam == .Yaml && o.yaml_schema_set) else {}
-		xopts := tape.Xml_Options{infer = o.infer} if (opt_fam == .Xml && o.infer) else {}
+		xopts := tape.Xml_Options{infer = o.infer, transcoded = xml_transcoded} if (opt_fam == .Xml && (o.infer || xml_transcoded)) else {}
 		sopts := tape.Sheet_Options{sheet = o.sheet_in.sheet, no_header = o.dsv_in.no_header, all_sheets = o.sheet_in.all_sheets} if opt_fam == .Sheet else {}
 		res = engine.check_schema(src, sp, &sc.plan, {dups = o.dups, budget = o.budget}, &sink, alloc, dopts, yopts, xopts, sopts)
 	}
@@ -104,7 +105,7 @@ check_bytes_schema :: proc(
 
 	if qw != nil && qw.active {
 		if osink != nil { _ = out_stream_flush(osink) }
-		_ = quarantine_write_invalid(qw, rec_no, display, sink.entries[:], src, sp, read_opts_of(o, sp, nil), alloc, place_src, place_off, o.redact_paths[:], line_offset = line_offset, col_offset = col_offset)
+		_ = quarantine_write_invalid(qw, rec_no, display, sink.entries[:], src, sp, read_opts_of(o, sp, nil, xml_transcoded = xml_transcoded), alloc, place_src, place_off, o.redact_paths[:], line_offset = line_offset, col_offset = col_offset)
 	}
 
 	cap_check_errors :: proc(list: []engine.Check_Error, max_errors: int, shown: ^int) -> ([]engine.Check_Error, bool) {
@@ -186,7 +187,7 @@ check_bytes_schema :: proc(
 		}
 		rs: Redact_Spans
 		if ci_rep.keep_snippets && !e.binary && len(o.redact_paths) > 0 && len(psrc) > 0 && len(entries) > 0 {
-			rs = redact_spans_collect(src, sp, read_opts_of(o, sp, nil), o.redact_paths[:], alloc)
+			rs = redact_spans_collect(src, sp, read_opts_of(o, sp, nil, xml_transcoded = xml_transcoded), o.redact_paths[:], alloc)
 		}
 		defer redact_spans_destroy(&rs)
 		if !ci_record_schema_errors(ci_rep, display, entries, psrc, place_off, e.binary, o.redact_paths[:], alloc, lidx, rec_no, &rs, line_offset = line_offset, col_offset = col_offset) {
@@ -207,7 +208,7 @@ check_bytes_schema :: proc(
 			defer if lidx == nil { tape.destroy_line_index(&local_lidx) }
 			rs: Redact_Spans
 			if !e.binary && len(o.redact_paths) > 0 && len(psrc) > 0 {
-				rs = redact_spans_collect(src, sp, read_opts_of(o, sp, nil), o.redact_paths[:], alloc)
+				rs = redact_spans_collect(src, sp, read_opts_of(o, sp, nil, xml_transcoded = xml_transcoded), o.redact_paths[:], alloc)
 			}
 			defer redact_spans_destroy(&rs)
 			snip_buf: [1024]u8

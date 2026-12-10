@@ -27,8 +27,10 @@ Glushkov_Status :: enum u8 {
 particle_has_order_constraint :: proc(p: ^Compiled_Particle, depth, max_depth: int) -> bool {
 	if p == nil || p.max_occ == 0 || depth > max_depth { return false }
 	switch p.kind {
-	case .Elem, .Any, .All:
+	case .Elem, .All:
 		return false
+	case .Any:
+		return p.wildcard.ns_rule != .Any || p.wildcard.process != .Skip
 	case .Choice:
 		if (p.max_occ > 1 && p.max_occ != UNBOUNDED) || p.min_occ > 1 { return true }
 		for i in 0 ..< len(p.children) {
@@ -103,7 +105,8 @@ glushkov_build_inner :: proc(
 	case .Any:
 		if len(particles^) >= MAX_GLUSHKOV_STATES { return {}, .Overflow }
 		idx := len(particles^)
-		if !db_push(b, particles, rules.Xml_Particle{is_any = true}) { return {}, .Failed }
+		wc := rules.Xml_Wildcard{ns_rule = p.wildcard.ns_rule, process = p.wildcard.process, ns_list = p.wildcard.ns_list}
+		if !db_push(b, particles, rules.Xml_Particle{is_any = true, wildcard = wc}) { return {}, .Failed }
 		bit := u64(1) << uint(idx)
 		return {first = bit, last = bit, nullable = false}, .Ok
 

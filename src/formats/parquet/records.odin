@@ -26,6 +26,7 @@ Records :: struct {
 	loaded_rg:          int,
 	cur_slab:           []u8,
 	cur_tolerated:      bool,
+	cur_saw_date:       bool,
 	cur_names:          []Buf_Span,
 	cur_keep_cols:      []bool,        // nil when all top-level columns are loaded for `loaded_rg`
 	cur_kept_count:     int,           // number of loaded top-level columns in `loaded_rg`
@@ -74,6 +75,7 @@ free_loaded_rg :: proc(r: ^Records, retire_slab: bool) -> bool {
 	}
 	r.cur_slab = nil
 	r.cur_tolerated = false
+	r.cur_saw_date = false
 	r.loaded_rg = -1
 	return ok
 }

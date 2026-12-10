@@ -20,6 +20,17 @@ charge_thrift_mem :: #force_inline proc "contextless" (used: ^u64, add: u64, bud
 	return nil
 }
 
+// Extracts the owned `[]Schema_Element` slice from a Parquet buffer's footer without decoding any pages.
+// Free the returned slice with `destroy_schema_elements(elems, allocator)`.
+@(require_results)
+extract_schema :: proc(src: []u8, allocator := context.allocator, budget := tape.Budget{}) -> (elems: []Schema_Element, err: tape.Error) {
+	meta := parse_footer(src, allocator, budget) or_return
+	elems = meta.schema
+	meta.schema = nil
+	destroy_file_meta(&meta)
+	return elems, nil
+}
+
 // Parses the Parquet footer (`FileMetaData`) without touching any row group pages.
 @(private, require_results)
 parse_footer :: proc(src: []u8, allocator := context.allocator, budget := tape.Budget{}, mem_used_out: ^u64 = nil) -> (meta: File_Meta_Data, err: tape.Error) {

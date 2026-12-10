@@ -28,6 +28,7 @@ sub_checker_begin :: proc(
 	sub.quiet, sub.no_factor = quiet, no_factor
 	sub.buffering_choice, sub.choice_sink_fo = h.buffering_choice, -1
 	sub.parent, sub.parent_owner, sub.parent_inst_owner, sub.parent_extra = h, owner, inst_owner, extra_path
+	sub.sql_active = false
 	sub.nest_depth, sub.sub_level, sub.at_bias, sub.subwalk_fn, sub.verdicts, sub.repeat_probe = nest_depth, h.sub_level + 1, at_bias, h.subwalk_fn, h.verdicts, nil
 }
 
@@ -190,10 +191,10 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 		grouped_pos:        int,
 	}
 
-	saved_in_doc_group, saved_on_doc := h.in_doc_group, h.on_doc
+	saved_in_doc_group, saved_on_doc, saved_sql_active := h.in_doc_group, h.on_doc, h.sql_active
 	if h.dups == .Group { h.in_doc_group = true }
-	h.on_doc = true
-	defer h.in_doc_group, h.on_doc = saved_in_doc_group, saved_on_doc
+	h.on_doc, h.sql_active = true, false
+	defer h.in_doc_group, h.on_doc, h.sql_active = saved_in_doc_group, saved_on_doc, saved_sql_active
 
 	stack_buf: [16]Doc_Frame = ---
 	stack_slice := stack_buf[:]
@@ -262,6 +263,30 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 		tok := tape.Token{lo = n.lo, n = n.n, kind = n.kind, role = .Value, spelling = n.spelling}
 		when XML {
 			if !xml_load_doc_node_facts(h, cur_doc, node) { return true, false }
+			if xml_has_pending_wc(h) {
+				wc_ok, wc_rec := xml_check_pending_wc(h, n.lo)
+				if !wc_ok {
+					h.failed = true
+					xml_clear_pending_attrs(h)
+					xml_pop_ns(h)
+					if h.fatal != .None || can_stop_early(h) { return true, false }
+					return false, false
+				}
+				if wc_rec != nil {
+					if h.sp > 0 && .Is_Factored in h.frames[h.sp - 1].flags {
+						xml_clear_pending_attrs(h)
+						xml_pop_ns(h)
+						fo := factored_at(h, h.nf - 1)
+						if !subcheck_node(h, cur_doc, node, i32(wc_rec.meta), nil, fo.owner, h.quiet) {
+							fo.failed = fo.factor.all_parts
+							fail_doomed_factored(h, fo)
+							return true, false
+						}
+						return false, false
+					}
+					regs.b = u64(uintptr(&h.plan.solo[2 * int(wc_rec.meta) + 1]))
+				}
+			}
 		}
 		if n.kind == .Object || n.kind == .Array {
 			tok.n = 0
@@ -470,6 +495,13 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 					}
 					if as_array {
 						when XML {
+							if xml_has_pending_wc(h) {
+								if !xml_check_doc_group_wc(h, cur_doc, gb.vals, gb.kt.lo) {
+									h.failed = true
+									if h.fatal != .None || can_stop_early(h) { return false }
+								}
+								continue
+							}
 							if !xml_check_doc_group_ns(h, cur_doc, gb.vals, gb.kt.lo) {
 								h.failed = true
 								if h.fatal != .None || can_stop_early(h) { return false }
@@ -586,6 +618,9 @@ check_document_node :: proc(doc: ^tape.Document, node: tape.Node_Index, plan: ^P
 		h.xml_ext, h.no_factor, h.judge_dups = doc.ext, true, true
 		verdict_memo_start(&h, &verdicts, opts.budget)
 		ok = walk_document_node(&h, doc, node, &plan.records[0])
+	}
+	if len(plan.sql_checks) > 0 && h.fatal == .None && (sink != nil || !h.failed) {
+		sql_check_document(&h, doc, node)
 	}
 	if sink != nil { order_entries(sink, from) }
 	return finish_result(&h, nil, is_mem_refused(opts.budget.memory, &rb), allocator)

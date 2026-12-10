@@ -506,6 +506,7 @@ Expr :: struct {
 	table_idx:        int,           // `.Path` resolved table slot (-1 = unqualified/alias, 0 = FROM, 1..N = JOIN)
 	is_outer:         bool,          // `.Path` resolved against outer `LATERAL`/correlated scope (`ec.outer_rows[table_idx]`)
 	whole_row:        bool,          // `.Path` bare table alias referencing the entire row (`rows[table_idx]`)
+	using_mask:       u64,           // `.Path` bit `j+1` set when join `j` coalesces `steps[0]` via `USING`
 	steps:            []tape.Step,   // `.Path` resolved path steps inside the target table row
 	step_ci:          []bool,        // `.Path` parallel to `steps`: true when the step is an unquoted case-insensitive name
 	alias_ref:        int,           // `.Path` SELECT-item index when resolved to a SELECT alias in HAVING/ORDER BY, else -1

@@ -64,6 +64,7 @@ Attr_Meta :: struct {
 Schema_Meta :: struct {
 	target_namespace: string,
 	root_element:     string,
+	root_candidates:  int,
 	attributes:       []Attr_Meta,
 	arena:            mem.Dynamic_Arena,
 }

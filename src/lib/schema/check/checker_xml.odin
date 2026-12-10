@@ -48,6 +48,12 @@ Xml_State :: struct {
 	pending_check_def_ns:   bool,
 	pending_has_ns:         bool,
 	skip_next_attrs:        bool,
+	pending_wc_active:      bool,
+	pending_wc_cm_idx:      i32,
+	pending_wc_depth:       int,
+	pending_wc_mask:        u64,
+	pending_wc_local:       string,
+	pending_wc_local_owned: bool,
 }
 
 @(private, cold)
@@ -77,6 +83,7 @@ xml_state_destroy :: #force_no_inline proc(h: ^Checker) {
 	delete(xs.ns_bindings)
 	delete(xs.cm_stack)
 	if xs.pending_pfx_owned { delete(xs.pending_pfx, h.scratch) }
+	if xs.pending_wc_local_owned { delete(xs.pending_wc_local, h.scratch) }
 	free(xs, h.scratch)
 	h.xml_state = nil
 }
@@ -87,10 +94,46 @@ xml_clear_pending_pfx :: proc(h: ^Checker, xs: ^Xml_State) {
 		delete(xs.pending_pfx, h.scratch)
 		xs.pending_pfx_owned = false
 	}
+	if xs.pending_wc_local_owned {
+		delete(xs.pending_wc_local, h.scratch)
+		xs.pending_wc_local_owned = false
+	}
 	xs.pending_pfx = ""
 	xs.pending_has_pfx = false
 	xs.pending_check_def_ns = false
 	xs.pending_key_owner = nil
+	xs.pending_wc_active = false
+	xs.pending_wc_cm_idx = 0
+	xs.pending_wc_depth = 0
+	xs.pending_wc_mask = 0
+	xs.pending_wc_local = ""
+}
+
+@(private)
+xml_has_pending_wc :: #force_inline proc "contextless" (h: ^Checker) -> bool {
+	return h.xml_state != nil && h.xml_state.pending_wc_active
+}
+
+@(private)
+xml_ns_matches :: proc "contextless" (wc: rules.Xml_Wildcard, ns, target_ns: string) -> bool {
+	switch wc.ns_rule {
+	case .Any:   return true
+	case .Other: return len(ns) > 0 && ns != target_ns
+	case .List:
+		for allowed in wc.ns_list {
+			if allowed == ns { return true }
+		}
+		return false
+	}
+	return false
+}
+
+@(private)
+xml_find_global_rec :: proc "contextless" (decls: []Xml_Global_Rec, local_name: string) -> (i32, bool) {
+	for gd in decls {
+		if gd.name == local_name { return gd.rec_idx, true }
+	}
+	return -1, false
 }
 
 @(private, cold)
@@ -254,6 +297,123 @@ xml_note_key_ns :: #force_no_inline proc(h: ^Checker, key_str: string, owned: bo
 		xs.pending_key_owner = owner
 	}
 	return true
+}
+
+// Records a constrained `<xs:any>` wildcard child element to verify once its own `xmlns` attrs arrive.
+@(private, cold)
+xml_note_pending_wc :: #force_no_inline proc(
+	h: ^Checker,
+	cm_idx: i32,
+	depth: int,
+	wc_mask: u64,
+	key_str: string,
+	owned: bool,
+	colon: int,
+	at: u64,
+	owner: ^Record,
+) -> bool {
+	xs := xml_state_ensure(h)
+	if xs == nil { return false }
+	xml_clear_pending_pfx(h, xs)
+	local := key_str[colon + 1:] if colon > 0 else key_str
+	if owned {
+		lcp, lerr := strings.clone(local, h.scratch)
+		if lerr != nil { h.fatal = .No_Memory; return false }
+		xs.pending_wc_local, xs.pending_wc_local_owned = lcp, true
+		if colon > 0 {
+			pcp, perr := strings.clone(key_str[:colon], h.scratch)
+			if perr != nil { h.fatal = .No_Memory; return false }
+			xs.pending_pfx, xs.pending_pfx_owned = pcp, true
+			xs.pending_has_pfx = true
+		}
+	} else {
+		xs.pending_wc_local = local
+		if colon > 0 {
+			xs.pending_pfx = key_str[:colon]
+			xs.pending_has_pfx = true
+		}
+	}
+	xs.pending_wc_active = true
+	xs.pending_wc_cm_idx = cm_idx
+	xs.pending_wc_depth = depth
+	xs.pending_wc_mask = wc_mask
+	xs.pending_key_at = at
+	xs.pending_key_owner = owner
+	return true
+}
+
+// Verifies a pending `<xs:any>` wildcard child element's namespace and `processContents`, returning an optional
+// compiled global-element `Record` to validate the element against (`strict`/`lax`).
+@(private, cold)
+xml_check_pending_wc :: #force_no_inline proc(h: ^Checker, at: u64) -> (ok: bool, override_rec: ^Record) {
+	xs := h.xml_state
+	if xs == nil || !xs.pending_wc_active { return true, nil }
+	cm_idx := xs.pending_wc_cm_idx
+	depth := xs.pending_wc_depth
+	mask := xs.pending_wc_mask
+	has_pfx := xs.pending_has_pfx
+	pfx := xs.pending_pfx
+	local := xs.pending_wc_local
+	key_at := xs.pending_key_at if xs.pending_key_at > 0 else at
+	key_owner := xs.pending_key_owner
+	defer xml_clear_pending_pfx(h, xs)
+
+	uri: string
+	if has_pfx {
+		found: bool
+		uri, found = xml_resolve_ns(h, pfx)
+		if !found {
+			emit_or_first(h, .Not_Allowed, key_at, "any", pfx, key_owner)
+			return false, nil
+		}
+	} else {
+		uri, _ = xml_resolve_ns(h, "")
+	}
+
+	status, matched_mask, grec, err_exp := xml_match_wc(h, &h.plan.content_models[cm_idx], mask, uri, local)
+	if status != .Ns_Mismatch {
+		if cmf := xml_cm_top_at(h, depth); cmf != nil { cmf.state_mask = matched_mask }
+	}
+	if status != .Ok {
+		emit_or_first(h, .Not_Allowed, key_at, "any", err_exp, key_owner)
+		return false, nil
+	}
+	return true, &h.plan.records[grec] if grec >= 0 else nil
+}
+
+// Verifies grouped repeated wildcard document nodes `vals` in `doc` under `dups = .Group`.
+@(private, cold)
+xml_check_doc_group_wc :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document, vals: []tape.Node_Index, at: u64) -> bool {
+	xs := h.xml_state
+	if xs == nil || !xs.pending_wc_active { return true }
+	cm_idx := xs.pending_wc_cm_idx
+	mask := xs.pending_wc_mask
+	local := xs.pending_wc_local
+	local_owned := xs.pending_wc_local_owned
+	key_at := xs.pending_key_at if xs.pending_key_at > 0 else at
+	key_owner := xs.pending_key_owner
+	xs.pending_wc_local_owned = false
+	xml_clear_pending_pfx(h, xs)
+	defer if local_owned { delete(local, h.scratch) }
+
+	cm := &h.plan.content_models[cm_idx]
+	all_ok := true
+	for v in vals {
+		uri, p := tape.namespace(doc, v)
+		if p != .Found { uri = "" }
+		status, _, grec, err_exp := xml_match_wc(h, cm, mask, uri, local)
+		if status != .Ok {
+			emit_or_first(h, .Not_Allowed, key_at, "any", err_exp, key_owner)
+			all_ok = false
+			if h.fatal != .None || can_stop_early(h) { return false }
+			continue
+		}
+		if grec >= 0 && !subcheck_node(h, doc, v, grec, nil, key_owner, h.quiet) {
+			all_ok = false
+			if h.fatal != .None || can_stop_early(h) { return false }
+		}
+	}
+	return all_ok
 }
 
 // Verifies pending prefixed/default namespace of the current element against `h.plan.target_ns`.
@@ -528,6 +688,73 @@ xml_validate_pending_attrs :: #force_no_inline proc(
 				if quiet_only || can_stop_early(h) { return false }
 			}
 		} else {
+			if len(h.plan.attr_wc_blocks) > 0 && h.plan.attr_wc_blocks[attr_rec_idx] > 0 {
+				wc := h.plan.attr_wildcards[h.plan.attr_wc_blocks[attr_rec_idx] - 1]
+				attr_ns := ""
+				local_nm := attr_name
+				ns_ok := true
+				if colon > 0 {
+					uri, found_ns := xml_resolve_ns(h, attr_name[:colon])
+					if !found_ns {
+						ns_ok = false
+					} else {
+						attr_ns = uri
+						local_nm = attr_name[colon + 1:]
+					}
+				}
+				if !ns_ok || !xml_ns_matches(wc, attr_ns, h.plan.target_ns) {
+					all_ok = false
+					if !quiet_only && !h.quiet {
+						at_nm, at_own, aok := format_at_name(h, attr_name, at_buf[:])
+						if !aok {
+							if defer_free_name { delete(attr_name, h.scratch) }
+							return false
+						}
+						emit_attr_step_error(h, .Not_Allowed, at_tok.lo, "anyAttribute", attr_ns, err_owner, alt_site, at_nm, "")
+						if at_own { delete(at_nm, h.scratch) }
+					}
+					if defer_free_name { delete(attr_name, h.scratch) }
+					if h.fatal != .None || quiet_only || can_stop_early(h) { return false }
+					continue
+				}
+				if wc.process == .Strict || wc.process == .Lax {
+					ga_rec := i32(-1)
+					found_ga := false
+					if attr_ns == h.plan.target_ns {
+						ga_rec, found_ga = xml_find_global_rec(h.plan.xml_global_attrs, local_nm)
+					}
+					if found_ga {
+						at_nm, at_own, aok := format_at_name(h, attr_name, at_buf[:])
+						if !aok {
+							if defer_free_name { delete(attr_name, h.scratch) }
+							return false
+						}
+						vok := validate_attr_value(h, &doc, val_tok, ga_rec, local_nm, at_nm, owner, err_owner, alt_site, quiet_only)
+						if at_own { delete(at_nm, h.scratch) }
+						if defer_free_name { delete(attr_name, h.scratch) }
+						if h.fatal != .None { return false }
+						if !vok {
+							all_ok = false
+							if quiet_only || can_stop_early(h) { return false }
+						}
+						continue
+					} else if wc.process == .Strict {
+						all_ok = false
+						if !quiet_only && !h.quiet {
+							at_nm, at_own, aok := format_at_name(h, attr_name, at_buf[:])
+							if !aok {
+								if defer_free_name { delete(attr_name, h.scratch) }
+								return false
+							}
+							emit_attr_step_error(h, .Not_Allowed, at_tok.lo, "anyAttribute", local_nm, err_owner, alt_site, at_nm, "")
+							if at_own { delete(at_nm, h.scratch) }
+						}
+						if defer_free_name { delete(attr_name, h.scratch) }
+						if h.fatal != .None || quiet_only || can_stop_early(h) { return false }
+						continue
+					}
+				}
+			}
 			if defer_free_name { delete(attr_name, h.scratch) }
 		}
 	}
@@ -570,19 +797,33 @@ on_key_group_xml :: #force_no_inline proc(h: ^Checker, key_str: string, owned: b
 
 @(private, cold)
 on_key_xml_resolve :: #force_no_inline proc(h: ^Checker, m: ^Meta, idx: i32, key_str: string, owned: bool, at: u64, owner: ^Record) -> (new_idx: i32, ok: bool) {
-	if h.sp > 0 && .Is_Object in h.frames[h.sp - 1].flags {
-		if xml_cm_step(h, h.sp, key_str, at) { return -1, false }
-	}
 	new_idx = idx
-	if idx < 0 {
-		if colon := strings.index_byte(key_str, ':'); colon > 0 {
+	colon := strings.index_byte(key_str, ':')
+	if idx < 0 && colon > 0 {
+		pfx := key_str[:colon]
+		// If prefix is already bound on an ancestor to a different namespace, don't bind to a local declared member;
+		// allow a wildcard (`xs:any namespace="##other"`) to match it instead.
+		ruled_out := false
+		if uri, found := xml_resolve_ns(h, pfx); found && uri != h.plan.target_ns {
+			ruled_out = true
+		}
+		if !ruled_out {
 			if lidx := member_find(h.plan, m, key_str[colon + 1:]); lidx >= 0 {
 				new_idx = lidx
-				if !xml_note_key_ns(h, key_str, owned, colon, at, owner) { return -1, false }
 			}
 		}
-	} else if len(h.plan.target_ns) > 0 {
-		if !xml_note_key_ns(h, key_str, owned, -1, at, owner) { return -1, false }
+	}
+	if h.sp > 0 && .Is_Object in h.frames[h.sp - 1].flags {
+		if xml_cm_step(h, h.sp, key_str, at, key_owned = owned, key_owner = owner, is_unknown = new_idx < 0) {
+			return -1, false
+		}
+	}
+	if new_idx >= 0 {
+		if colon > 0 {
+			if !xml_note_key_ns(h, key_str, owned, colon, at, owner) { return -1, false }
+		} else if len(h.plan.target_ns) > 0 {
+			if !xml_note_key_ns(h, key_str, owned, -1, at, owner) { return -1, false }
+		}
 	}
 	return new_idx, true
 }

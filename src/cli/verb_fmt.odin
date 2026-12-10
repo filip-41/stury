@@ -88,12 +88,12 @@ report_fmt_cap_exceeded :: proc(ci_rep: ^CI_Report, stderr_w: io.Writer, disp: s
 	}
 }
 
-@(private = "file")
-maybe_write_fmt_dropped_facts :: proc(o: ^Options, ci_rep: ^CI_Report, stderr_w: io.Writer, disp: string, dropped: tape.Facts) {
+@(private)
+maybe_write_dropped_facts :: proc(o: ^Options, ci_rep: ^CI_Report, stderr_w: io.Writer, disp: string, dropped: tape.Facts) {
 	if ci_rep != nil || dropped == {} { return }
 	if o.diff_facts {
 		write_dropped_facts_note(stderr_w, disp, dropped)
-	} else if .Attribute in dropped {
+	} else if !o.raw && !o.join && !o.raw0 && .Attribute in dropped {
 		write_dropped_facts_note(stderr_w, disp, {.Attribute})
 	}
 }
@@ -458,7 +458,7 @@ fmt_stream_stdin :: proc(
 	}
 	defer byte_stream_close(&bs)
 
-	ro := read_opts_of(o, sp, runner)
+	ro := read_opts_of(o, sp, runner, xml_transcoded = bs.transcoded)
 	want_compact_default := !o.indent_set && (o.to_framing == .Lines || (!o.has_to && fr == .Lines))
 	wopts := make_write_opts(o, to_sp, 0 if want_compact_default else o.indent)
 	no_snip := len(o.redact_paths) > 0
@@ -579,7 +579,7 @@ fmt_stream_stdin :: proc(
 		}
 		return EXIT_RUNTIME, false, false
 	}
-	maybe_write_fmt_dropped_facts(o, ci_rep, stderr_w, disp, dropped)
+	maybe_write_dropped_facts(o, ci_rep, stderr_w, disp, dropped)
 	return EXIT_OK, false, false
 }
 
@@ -607,6 +607,15 @@ fmt_one_file :: proc(
 	e, _ := engine.entry_of_spec(sp)
 	to_sp := o.to_spec if o.has_to else sp
 	to_e, _ := engine.entry_of_spec(to_sp)
+	preserve_yaml_merge := e.family == .Yaml && to_e.family == .Yaml && !o.merge_keys && o.yaml_schema_set && o.yaml_schema == .Yaml_1_1
+	if preserve_yaml_merge {
+		sp = engine.spec_of_id(.Yaml)
+		e, _ = engine.entry_of_spec(sp)
+		if !o.has_to {
+			to_sp = sp
+			to_e = e
+		}
+	}
 	stream_direct := !o.check && !o.in_place && !o.diff_preview
 	is_xml_root := o.to_render == .None && to_e.family == .Xml && o.xml_root != ""
 	if p == "-" && stdin_override == nil && stream_direct && e.id == .Json &&
@@ -620,13 +629,24 @@ fmt_one_file :: proc(
 	if !rok { return EXIT_RUNTIME if v.data_err else EXIT_OK, !v.data_err, false }
 	defer if !skip_release { input_view_release(&v) }
 	src := v.data
-	ro := read_opts_of(o, sp, runner)
+	ro := read_opts_of(o, sp, runner, xml_transcoded = v.transcoded)
 	dalloc := diff_alloc if diff_alloc.procedure != nil else alloc
 	want_compact_default := !o.indent_set && (o.to_framing == .Lines || (!o.has_to && fr == .Lines))
 	wopts := make_write_opts(o, to_sp, 0 if want_compact_default else o.indent)
+	if preserve_yaml_merge {
+		ro.format = tape.Yaml_Options{dialect = .Yaml_1_1, no_merge = true}
+		wopts.format = tape.Yaml_Options{dialect = .Yaml_1_1, no_merge = true}
+	}
+	if e.family == .Sheet && to_e.family == .Sheet && o.sheet_in.sheet == "" && !o.sheet_in.all_sheets {
+		fr = .Single
+		so := o.sheet_in
+		so.no_header = o.dsv_in.no_header
+		so.all_sheets = true
+		ro.format = so
+	}
 
 	no_snip := len(o.redact_paths) > 0
-	if e.family == .Json && fr == .Single && len(bytes.trim_space(src)) == 0 {
+	if e.family == .Json && fr == .Single && is_empty_after_bom(src) {
 		if ci_rep != nil {
 			_ = ci_record_empty_json(ci_rep, disp)
 		} else {
@@ -724,6 +744,9 @@ fmt_one_file :: proc(
 					werr = engine.Write_Error(terr)
 				} else {
 					defer engine.token_tape_drop(&tt)
+					if to_e.family == .Parquet || to_e.family == .Arrow {
+						tt.allow_nonfinite = true
+					}
 					for &d in docs {
 						if terr := engine.tokens_of(&d, tape.ROOT, &tt, engine.token_tape_take, alloc); terr != nil {
 							werr = terr
@@ -780,7 +803,7 @@ fmt_one_file :: proc(
 				report_fmt_cap_exceeded(ci_rep, stderr_w, disp, cap_from_mem)
 				return EXIT_RUNTIME, false, false
 			}
-			maybe_write_fmt_dropped_facts(o, ci_rep, stderr_w, disp, wdr)
+			maybe_write_dropped_facts(o, ci_rep, stderr_w, disp, wdr)
 			return fmt_commit_output(o, p, disp, src, wtxt, to_e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, in_comp = v.compressed, in_enc = v.orig_encoding, in_had_bom = v.orig_had_bom)
 		}
 
@@ -807,13 +830,13 @@ fmt_one_file :: proc(
 			if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.tail_err, src, sp, no_snippet = no_snip) }
 			return EXIT_RUNTIME, false, false
 		}
-		maybe_write_fmt_dropped_facts(o, ci_rep, stderr_w, disp, dropped)
+		maybe_write_dropped_facts(o, ci_rep, stderr_w, disp, dropped)
 		if stream_direct { return EXIT_OK, false, false }
 		return fmt_commit_output(o, p, disp, src, bytes.buffer_to_bytes(&fb_buf), to_e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, in_comp = v.compressed, in_enc = v.orig_encoding, in_had_bom = v.orig_had_bom)
 	}
 
 	if sc != nil && validate_schema {
-		if chk := check_bytes_schema(o, sc, disp, src, sp, 1, nil, osink, stderr_w, alloc, ci_rep = ci_rep); chk != EXIT_OK {
+		if chk := check_bytes_schema(o, sc, disp, src, sp, 1, nil, osink, stderr_w, alloc, ci_rep = ci_rep, xml_transcoded = v.transcoded); chk != EXIT_OK {
 			return chk, false, false
 		}
 	}
@@ -850,7 +873,7 @@ fmt_one_file :: proc(
 		}
 	}
 	if stream_direct && osink.unbuffered && !out_stream_flush(osink) { return EXIT_USAGE, false, true }
-	maybe_write_fmt_dropped_facts(o, ci_rep, stderr_w, disp, dropped)
+	maybe_write_dropped_facts(o, ci_rep, stderr_w, disp, dropped)
 	docs_written^ += 1
 	if stream_direct { return EXIT_OK, false, false }
 	return fmt_commit_output(o, p, disp, src, bytes.buffer_to_bytes(&buf), to_e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, in_comp = v.compressed, in_enc = v.orig_encoding, in_had_bom = v.orig_had_bom)

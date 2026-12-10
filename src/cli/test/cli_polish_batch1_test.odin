@@ -403,9 +403,18 @@ batch1_budgets_decompress_pins_fmt_cap_redact_facts_and_yaml :: proc(t: ^testing
 		testing.expect_value(t, rpq.code, 5)
 		testing.expect(t, strings.contains(rpq.stderr, "Parquet requires at least one column"), rpq.stderr)
 
-		// ASCII XML declaring UTF-16 is never mis-transcoded as UTF-16 bytes; UTF-8 BOM + ISO-8859-1 still faults.
-		ru16 := invoke_str({"fmt", "--from", "xml"}, `<?xml version="1.0" encoding="UTF-16"?><r>hi</r>`); defer run_out_destroy(&ru16)
-		testing.expectf(t, ru16.code == 0 && strings.contains(ru16.stdout, "<r>hi</r>"), "ascii utf16 xml: code=%d out=%q err=%q", ru16.code, ru16.stdout, ru16.stderr)
+		// UTF-8 bytes declaring UTF-16 are rejected, while actual UTF-16 LE BOM XML succeeds; UTF-8 BOM + ISO-8859-1 still faults.
+		ru16_bad := invoke_str({"fmt", "--from", "xml"}, `<?xml version="1.0" encoding="UTF-16"?><r>hi</r>`); defer run_out_destroy(&ru16_bad)
+		testing.expect_value(t, ru16_bad.code, 5)
+
+		u16_ascii :: `<?xml version="1.0" encoding="UTF-16"?><r>hi</r>`
+		u16_le := make([dynamic]u8, 0, 2 + len(u16_ascii) * 2); defer delete(u16_le)
+		append(&u16_le, 0xFF, 0xFE)
+		for b in transmute([]u8)string(u16_ascii) {
+			append(&u16_le, b, 0)
+		}
+		ru16_ok := invoke({"fmt", "--from", "xml"}, u16_le[:]); defer run_out_destroy(&ru16_ok)
+		testing.expectf(t, ru16_ok.code == 0 && strings.contains(ru16_ok.stdout, "<r>hi</r>"), "real utf16le bom xml failed: code=%d out=%q err=%q", ru16_ok.code, ru16_ok.stdout, ru16_ok.stderr)
 
 		bom_conflict := transmute([]u8)string("\xef\xbb\xbf<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><r/>")
 		rbom := invoke({"fmt", "--from", "xml"}, bom_conflict); defer run_out_destroy(&rbom)
@@ -427,5 +436,59 @@ batch1_budgets_decompress_pins_fmt_cap_redact_facts_and_yaml :: proc(t: ^testing
 		_ = rand.uint64
 		_ = os.remove
 		_ = sync.mutex_lock
+	}
+}
+
+@(test)
+cli_help_topics_args_mutex_each_refusal_and_check_filter_hint :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. `stury help <sql|jsonpath|xpath|css>` and `--<topic> --help` all fit within 80 columns.
+	topics := [4]struct{name, flag, needle: string}{
+		{"sql", "--sql", "Usage: stury --sql"},
+		{"jsonpath", "--jsonpath", "Usage: stury --jsonpath"},
+		{"xpath", "--xpath", "Usage: stury --xpath"},
+		{"css", "--css", "Usage: stury --css"},
+	}
+	for tc in topics {
+		r1 := invoke({"help", tc.name}); defer run_out_destroy(&r1)
+		testing.expectf(t, r1.code == 0, "help %s failed: %s", tc.name, r1.stderr)
+		testing.expect(t, strings.contains(r1.stdout, tc.needle), r1.stdout)
+		s1 := r1.stdout
+		for line in strings.split_lines_iterator(&s1) {
+			testing.expectf(t, len(line) <= 80, "help %s line > 80 cols (%d): %q", tc.name, len(line), line)
+		}
+
+		r2 := invoke({tc.flag, "--help"}); defer run_out_destroy(&r2)
+		testing.expectf(t, r2.code == 0, "%s --help failed: %s", tc.flag, r2.stderr)
+		testing.expect_value(t, r2.stdout, r1.stdout)
+	}
+	rtypo := invoke({"help", "xpth"}); defer run_out_destroy(&rtypo)
+	testing.expect_value(t, rtypo.code, 2)
+	testing.expect(t, strings.contains(rtypo.stderr, `did you mean "xpath"?`), rtypo.stderr)
+
+	// 2. `--args` and `--jsonargs` are mutually exclusive.
+	{
+		r1 := invoke_str({"-n", "$ARGS.positional", "--args", "a", "--jsonargs", "1"}, ""); defer run_out_destroy(&r1)
+		testing.expect_value(t, r1.code, 2)
+		testing.expect(t, strings.contains(r1.stderr, "--args and --jsonargs are mutually exclusive"), r1.stderr)
+
+		r2 := invoke_str({"-n", "$ARGS.positional", "--jsonargs", "1", "--args", "a"}, ""); defer run_out_destroy(&r2)
+		testing.expect_value(t, r2.code, 2)
+		testing.expect(t, strings.contains(r2.stderr, "--args and --jsonargs are mutually exclusive"), r2.stderr)
+	}
+
+	// 3. `--each` without `--no-filename` is refused for tabular and table/markdown renderers.
+	for to_fmt in ([3]string{"csv", "table", "markdown"}) {
+		re := invoke_str({"--each", "--to", to_fmt, "."}, `[{"a":1}]`); defer run_out_destroy(&re)
+		testing.expectf(t, re.code == 2, "--each --to %s should fail with 2, got %d", to_fmt, re.code)
+		testing.expect(t, strings.contains(re.stderr, "--no-filename"), re.stderr)
+	}
+
+	// 4. `check --filter ... -f FILE` gives a clear hint about passing the filter file path to `--filter`.
+	{
+		rcf := invoke({"check", "-f", "--filter", ".a", "--schema", "s.json", "f.jq"}); defer run_out_destroy(&rcf)
+		testing.expect_value(t, rcf.code, 2)
+		testing.expect(t, strings.contains(rcf.stderr, "pass the filter file path to --filter"), rcf.stderr)
 	}
 }

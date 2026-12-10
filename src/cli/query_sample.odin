@@ -834,14 +834,14 @@ run_sampled_query :: proc(
 		}
 		file_xml_desc: ^engine.Schema_Description
 		if file_o.xml_arrays == .Schema && file_o.schema_file != "" && .Xml_Arrays in fe.caps && xml_sc_cache != nil {
-			fsc, fsc_ok := schema_cache_get(xml_sc_cache, &file_o, file_o.schema_file, stderr_w, stdin_override)
+			fsc, fsc_ok := schema_cache_get(xml_sc_cache, &file_o, file_o.schema_file, stderr_w, stdin_override, strict_ddl_checks = false)
 			if !fsc_ok {
 				input_view_release(&v)
 				return EXIT_USAGE
 			}
 			file_xml_desc = fsc.description
 		}
-		ro := read_opts_of(&file_o, sp, nil)
+		ro := read_opts_of(&file_o, sp, nil, xml_transcoded = v.transcoded)
 
 		is_framed := fr == .Lines || fr == .Seq || fr == .Concatenated || fe.tabular
 		if is_framed {

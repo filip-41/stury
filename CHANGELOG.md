@@ -4,7 +4,7 @@
 
 ### Performance & Memory
 
-- JSON and NDJSON query execution: Darwin P-core pool sizing, pipelined chunk-scoped parallel NDJSON workers, compound `Conditional_Whole` fast-eval (`select(.a == X and .b > Y)`), native iterative `walk` and `paths`/`leaf_paths`, mmap trailing zero page with progressive prefix release, parallel piped NDJSON batching, and compact `-s` NDJSON slurping.
+- JSON and NDJSON query execution: Darwin P-core pool sizing, pipelined chunk-scoped parallel NDJSON workers, compound `Conditional_Whole` fast-eval (`select(.a == X and .b > Y)`), native iterative `walk` and `paths`, mmap trailing zero page with progressive prefix release, parallel piped NDJSON batching, and compact `-s` NDJSON slurping.
 - Streaming stdin for `stury check` and `stury fmt`: piped NDJSON, `--seq`, and plain piped JSON now stream in bounded memory (~4–12 MiB peak RSS on 190 MiB piped NDJSON vs ~212 MiB buffered), with parallel 4 MiB validation batches under `check --from ndjson` and exact cumulative line/column diagnostics.
 - Reduced x86-64 AVX2 `vzeroupper` tail-call tax on short JSON tokens and eliminated `tape.Children` stack spilling.
 
@@ -43,7 +43,7 @@
 
 ### Internals, Performance & Docs
 
-- Simplified and fixed bugs across `stury:lib/core/tape`, `stury:lib/base/regex`, `stury:lib/base/zstd`, `stury:lib/base/bzip2`, `stury:lib/base/xz`, and `stury:lib/base/encoding` (64 B zero-padding `Children`, faster x86-64 `element`, tabular CSV reads, wide-object indexing, random offset-to-place lookups, and slicing-by-4 XZ CRC tables).
+- Simplified and fixed bugs across `stury:lib/core/tape`, `stury:lib/base/regex`, `stury:lib/base/zstd`, `stury:lib/base/bzip2`, and `stury:lib/base/encoding` (64 B zero-padding `Children`, faster x86-64 `element`, tabular CSV reads, wide-object indexing, and random offset-to-place lookups).
 - Reorganized source packages under `src/`, fixed Windows manifest and build-tag test filtering, updated CLI/install/schema/benchmark documentation, and added `SECURITY.md` and `CONTRIBUTING.md`.
 
 ## 0.4.1 (2026-12-08)
@@ -60,7 +60,7 @@
 - Nested Parquet writing (`Struct`, `List`, `Map` schema inference and validation with iterative Dremel shredding across serial and parallel RowGroup writers).
 - Streaming HTML rewriter (`stury:html`, C ABI `capi/capi_rewrite.odin`) over WHATWG tokenization and single-pass CSS selectors, passing untouched tokens through verbatim.
 - W3C XInclude 1.0 expansion (`xml/xinclude.odin`, `--xinclude`).
-- Pure-Odin RFC 8878 Zstandard encoder (`stury:lib/base/zstd`, levels 1–9, optional dictionary and XXH64 checksum; C ABI `capi/capi_zstd.odin`), Bzip2 decoder (`stury:lib/base/bzip2`), XZ/LZMA2 decoder (`stury:lib/base/xz`), non-UTF-8 input transcoding (`stury:lib/base/encoding`), and streaming output compression (`engine/compress.odin`: gzip, zstd, lz4).
+- Pure-Odin RFC 8878 Zstandard encoder (`stury:lib/base/zstd`, levels 1–9, optional dictionary and XXH64 checksum; C ABI `capi/capi_zstd.odin`), Bzip2 decoder (`stury:lib/base/bzip2`), XZ/LZMA2 decompression via Odin's `core:compress/xz`, non-UTF-8 input transcoding (`stury:lib/base/encoding`), and streaming output compression (`engine/compress.odin`: gzip, zstd, lz4).
 
 ### Packaging & Distribution
 

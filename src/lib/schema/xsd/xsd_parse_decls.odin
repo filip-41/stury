@@ -60,12 +60,72 @@ xp_parse_element :: proc(p: ^Xsd_Parser, val_node: tape.Node_Index, is_global: b
 }
 
 @(private = "file")
+xp_parse_wildcard_attrs :: proc(p: ^Xsd_Parser, facts: []tape.Fact, val_node: tape.Node_Index) -> (wc: Xsd_Wildcard, ok: bool) {
+	wc = {ns_rule = .Any, process = .Strict}
+	for f in facts {
+		aname, vt, ok_a := xp_attr_kv(p, f)
+		if !ok_a { if xp_failed(p) { return {}, false }; continue }
+		switch aname {
+		case "namespace":
+			ns_raw := strings.trim_space(xp_token_text(p, vt))
+			if xp_failed(p) { return {}, false }
+			if ns_raw == "##any" {
+				wc.ns_rule = .Any
+				wc.ns_list = nil
+			} else if ns_raw == "##other" {
+				wc.ns_rule = .Other
+				wc.ns_list = nil
+			} else {
+				wc.ns_rule = .List
+				list := make([dynamic]string, p.a)
+				for rest := ns_raw; rest != ""; {
+					rest = strings.trim_left_space(rest)
+					if rest == "" { break }
+					sp := strings.index_any(rest, " \t\r\n")
+					tok := rest[:sp] if sp >= 0 else rest
+					rest = rest[sp + 1:] if sp >= 0 else ""
+					resolved := tok
+					if tok == "##any" || tok == "##other" {
+						xp_fail(p, .Syntax, "invalid wildcard namespace list token", val_node, tok)
+						return {}, false
+					} else if tok == "##targetNamespace" {
+						resolved = p.schema.target_namespace
+					} else if tok == "##local" {
+						resolved = ""
+					}
+					dup := false
+					for prev in list {
+						if prev == resolved { dup = true; break }
+					}
+					if !dup && !xp_push(p, &list, resolved) { return {}, false }
+				}
+				wc.ns_list = list[:]
+			}
+		case "processContents":
+			pc := strings.trim_space(xp_token_text(p, vt))
+			if xp_failed(p) { return {}, false }
+			switch pc {
+			case "strict": wc.process = .Strict
+			case "lax":    wc.process = .Lax
+			case "skip":   wc.process = .Skip
+			case:
+				xp_fail(p, .Syntax, "invalid processContents value (expected strict, lax, or skip)", val_node, pc)
+				return {}, false
+			}
+		}
+		if xp_failed(p) { return {}, false }
+	}
+	return wc, true
+}
+
+@(private = "file")
 xp_parse_attr_child :: proc(
 	p: ^Xsd_Parser,
 	ch: Xsd_Child,
 	attrs: ^[dynamic]Xsd_Attr,
 	ag_refs: ^[dynamic]Xsd_QName,
 	any_attr: ^bool,
+	any_attr_wc: ^Xsd_Wildcard,
 	depth: int,
 ) -> bool {
 	switch ch.local {
@@ -84,7 +144,13 @@ xp_parse_attr_child :: proc(
 		}
 		return true
 	case "anyAttribute":
+		af, amark, ok_aa := xp_enter(p, ch.val, depth)
+		if !ok_aa { return true }
+		defer xp_pop_ns(p, amark)
+		wc, w_ok := xp_parse_wildcard_attrs(p, af, ch.val)
+		if !w_ok { return true }
 		any_attr^ = true
+		any_attr_wc^ = wc
 		return true
 	}
 	return false
@@ -113,7 +179,7 @@ xp_parse_complex_type :: proc(p: ^Xsd_Parser, val_node: tape.Node_Index, is_glob
 
 	attrs, ag_refs := make([dynamic]Xsd_Attr, p.a), make([dynamic]Xsd_QName, p.a)
 	for ch in xp_children(p, val_node) {
-		if xp_parse_attr_child(p, ch, &attrs, &ag_refs, &ct.any_attr, depth + 1) {
+		if xp_parse_attr_child(p, ch, &attrs, &ag_refs, &ct.any_attr, &ct.any_attr_wc, depth + 1) {
 			if xp_failed(p) { return nil }
 			continue
 		}
@@ -166,7 +232,7 @@ xp_parse_derivation :: proc(
 			ct.base, _ = xp_resolve_qname(p, base_s, ch.val)
 			if xp_failed(p) { return }
 			for dch in xp_children(p, ch.val) {
-				if xp_parse_attr_child(p, dch, attrs, ag_refs, &ct.any_attr, depth + 2) {
+				if xp_parse_attr_child(p, dch, attrs, ag_refs, &ct.any_attr, &ct.any_attr_wc, depth + 2) {
 					if xp_failed(p) { return }
 					continue
 				}
@@ -317,7 +383,12 @@ xp_parse_particle :: proc(p: ^Xsd_Parser, local: string, val_node: tape.Node_Ind
 	case "sequence": part.kind = .Sequence
 	case "choice":   part.kind = .Choice
 	case "all":      part.kind = .All
-	case "any":      part.kind = .Any; return part
+	case "any":
+		part.kind = .Any
+		wc, w_ok := xp_parse_wildcard_attrs(p, facts, val_node)
+		if !w_ok { return nil }
+		part.wildcard = wc
+		return part
 	case "group":
 		part.kind = .Group_Ref
 		if !has_ref { xp_fail(p, .Syntax, "local xs:group requires ref attribute", val_node); return nil }
@@ -378,7 +449,7 @@ xp_parse_attr_group_def :: proc(p: ^Xsd_Parser, val_node: tape.Node_Index, depth
 	ag.name, ag.node = strings.trim_space(nm), val_node
 	attrs, refs := make([dynamic]Xsd_Attr, p.a), make([dynamic]Xsd_QName, p.a)
 	for ch in xp_children(p, val_node) {
-		if xp_parse_attr_child(p, ch, &attrs, &refs, &ag.any_attr, depth + 1) {
+		if xp_parse_attr_child(p, ch, &attrs, &refs, &ag.any_attr, &ag.any_attr_wc, depth + 1) {
 			if xp_failed(p) { return nil }
 			continue
 		}

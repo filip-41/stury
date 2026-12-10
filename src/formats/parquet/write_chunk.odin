@@ -264,15 +264,28 @@ try_build_dictionary :: proc(
 		dict_prepare_slots(ds, nvals) or_return
 		idx_dst := raw_data(ds.indices)
 		is_utf8 := schema_element_is_utf8(se)
+		is_dec := is_decimal_col(se)
 		plain_bytes := u64(0)
-		for v, vi in vals {
-			s := read_node_bytes_fast(doc, src, nodes, not_held, v, is_utf8, text_scratch) or_return
-			plain_bytes += 4 + u64(len(s))
-			id := dict_scratch_intern(ds, s) or_return
-			idx_dst[vi] = id
+		intern_ba :: #force_inline proc(ds: ^Dict_Scratch, idx_dst: [^]u32, vi: int, s: string, plain_bytes: ^u64) -> (exceeded: bool, err: Write_Error) {
+			plain_bytes^ += 4 + u64(len(s))
+			idx_dst[vi] = dict_scratch_intern(ds, s) or_return
 			cur_dict := len(ds.offs)
-			if cur_dict > MAX_DICT_ENTRIES || len(ds.buf) > MAX_DICT_BYTES || (vi >= 4096 && u64(cur_dict) * 4 > u64(vi + 1) * 3) {
-				return 0, false, nil
+			return cur_dict > MAX_DICT_ENTRIES || len(ds.buf) > MAX_DICT_BYTES || (vi >= 4096 && u64(cur_dict) * 4 > u64(vi + 1) * 3), nil
+		}
+		if is_dec {
+			dec_buf: [32]u8 = ---
+			for v, vi in vals {
+				s := read_logical_byte_array(doc, src, nodes, not_held, v, se, is_utf8, text_scratch, &dec_buf) or_return
+				if intern_ba(ds, idx_dst, vi, s, &plain_bytes) or_return {
+					return 0, false, nil
+				}
+			}
+		} else {
+			for v, vi in vals {
+				s := read_node_bytes_fast(doc, src, nodes, not_held, v, is_utf8, text_scratch) or_return
+				if intern_ba(ds, idx_dst, vi, s, &plain_bytes) or_return {
+					return 0, false, nil
+				}
 			}
 		}
 		ndict = len(ds.offs)
@@ -284,7 +297,7 @@ try_build_dictionary :: proc(
 		if est >= plain_bytes {
 			return 0, false, nil
 		}
-		if !is_decimal_col(se) {
+		if !is_dec {
 			mn_off := ds.offs[0]
 			mx_off := ds.offs[0]
 			mn_s := dict_entry_str(ds.buf[:], mn_off)
@@ -314,27 +327,45 @@ try_build_dictionary :: proc(
 		idx_dst := raw_data(ds.indices)
 		unsigned := is_unsigned_column(se)
 		int_bw := int_logical_bit_width(se)
-		for v, vi in vals {
-			key: u64
-			#partial switch se.phys_type {
-			case .Int32:
-				x := extract_i64_from_node(doc, src, nodes, strict_num, v, unsigned, true, int_bw) or_return
-				key = u64(u32(i32(x)))
-			case .Int64:
-				x := extract_i64_from_node(doc, src, nodes, strict_num, v, unsigned, false, int_bw) or_return
-				key = u64(x)
-			case .Float:
-				fv := f32(extract_f64_from_node(doc, src, nodes, strict_num, v) or_return)
-				key = u64(transmute(u32)fv)
-			case .Double:
-				fv := extract_f64_from_node(doc, src, nodes, strict_num, v) or_return
-				key = transmute(u64)fv
-			}
-			id := dict_scratch_intern_fixed(ds, key, width) or_return
-			idx_dst[vi] = id
+		intern_fixed :: #force_inline proc(ds: ^Dict_Scratch, idx_dst: [^]u32, vi: int, key: u64, width: int) -> (exceeded: bool, err: Write_Error) {
+			idx_dst[vi] = dict_scratch_intern_fixed(ds, key, width) or_return
 			cur_dict := len(ds.buf) / width
-			if cur_dict > MAX_DICT_ENTRIES || (vi >= 4096 && u64(cur_dict) * 4 > u64(vi + 1) * 3) {
-				return 0, false, nil
+			return cur_dict > MAX_DICT_ENTRIES || (vi >= 4096 && u64(cur_dict) * 4 > u64(vi + 1) * 3), nil
+		}
+		#partial switch se.phys_type {
+		case .Int32:
+			if needs_logical_int_format(se) {
+				for v, vi in vals {
+					x := extract_logical_int_from_node(doc, src, nodes, not_held, strict_num, v, se, true, text_scratch) or_return
+					if intern_fixed(ds, idx_dst, vi, u64(u32(i32(x))), 4) or_return { return 0, false, nil }
+				}
+			} else {
+				for v, vi in vals {
+					x := extract_i64_from_node(doc, src, nodes, strict_num, v, unsigned, true, int_bw) or_return
+					if intern_fixed(ds, idx_dst, vi, u64(u32(i32(x))), 4) or_return { return 0, false, nil }
+				}
+			}
+		case .Int64:
+			if needs_logical_int_format(se) {
+				for v, vi in vals {
+					x := extract_logical_int_from_node(doc, src, nodes, not_held, strict_num, v, se, false, text_scratch) or_return
+					if intern_fixed(ds, idx_dst, vi, u64(x), 8) or_return { return 0, false, nil }
+				}
+			} else {
+				for v, vi in vals {
+					x := extract_i64_from_node(doc, src, nodes, strict_num, v, unsigned, false, int_bw) or_return
+					if intern_fixed(ds, idx_dst, vi, u64(x), 8) or_return { return 0, false, nil }
+				}
+			}
+		case .Float:
+			for v, vi in vals {
+				fv := f32(extract_f64_from_node(doc, src, nodes, strict_num, v) or_return)
+				if intern_fixed(ds, idx_dst, vi, u64(transmute(u32)fv), 4) or_return { return 0, false, nil }
+			}
+		case .Double:
+			for v, vi in vals {
+				fv := extract_f64_from_node(doc, src, nodes, strict_num, v) or_return
+				if intern_fixed(ds, idx_dst, vi, transmute(u64)fv, 8) or_return { return 0, false, nil }
 			}
 		}
 		ndict = len(ds.buf) / width
@@ -449,15 +480,18 @@ encode_int_delta_or_plain :: proc(
 	ds: ^Dict_Scratch,
 	page_buf: ^[dynamic]u8,
 	st: ^Statistics,
+	text_scratch: ^[dynamic]u8,
 	a: runtime.Allocator,
 ) -> (enc: Encoding, err: Write_Error) #no_bounds_check {
 	nvals := len(vals)
 	is_32 := se.phys_type == .Int32
 	unsigned := is_unsigned_column(se)
 	int_bw := int_logical_bit_width(se)
+	logical_int := needs_logical_int_format(se)
 	nodes := raw_data(doc.nodes)
 	src := doc.src
-	strict_num := .Held not_in doc.flags && doc.format != nil && doc.format.number == tape.number_strict
+	not_held := .Held not_in doc.flags
+	strict_num := not_held && doc.format != nil && doc.format.number == tape.number_strict
 
 	clear(&ds.delta_vals)
 	if nvals > cap(ds.delta_vals) {
@@ -467,7 +501,17 @@ encode_int_delta_or_plain :: proc(
 	dv := raw_data(ds.delta_vals)
 
 	if is_32 {
-		if unsigned {
+		if logical_int {
+			mn, mx := max(i32), min(i32)
+			for v, i in vals {
+				x := extract_logical_int_from_node(doc, src, nodes, not_held, strict_num, v, se, true, text_scratch) or_return
+				dv[i] = x
+				xi := i32(x)
+				if xi < mn { mn = xi }
+				if xi > mx { mx = xi }
+			}
+			set_le32_stats(st, u32(mn), u32(mx), a) or_return
+		} else if unsigned {
 			mn, mx := max(u32), u32(0)
 			for v, i in vals {
 				x := extract_i64_from_node(doc, src, nodes, strict_num, v, true, true, int_bw) or_return
@@ -489,7 +533,16 @@ encode_int_delta_or_plain :: proc(
 			set_le32_stats(st, u32(mn), u32(mx), a) or_return
 		}
 	} else {
-		if unsigned {
+		if logical_int {
+			mn, mx := max(i64), min(i64)
+			for v, i in vals {
+				x := extract_logical_int_from_node(doc, src, nodes, not_held, strict_num, v, se, false, text_scratch) or_return
+				dv[i] = x
+				if x < mn { mn = x }
+				if x > mx { mx = x }
+			}
+			set_le64_stats(st, u64(mn), u64(mx), a) or_return
+		} else if unsigned {
 			mn, mx := max(u64), u64(0)
 			for v, i in vals {
 				x := extract_i64_from_node(doc, src, nodes, strict_num, v, true, false, int_bw) or_return
@@ -648,7 +701,7 @@ write_leaf_chunk :: proc(
 			}
 		}
 		if !encoded && use_delta && (se.phys_type == .Int32 || se.phys_type == .Int64) {
-			data_enc = encode_int_delta_or_plain(doc, vals, se, ds, page_buf, &st, a) or_return
+			data_enc = encode_int_delta_or_plain(doc, vals, se, ds, page_buf, &st, text_scratch, a) or_return
 			encoded = true
 		}
 		if !encoded {

@@ -39,7 +39,7 @@ attlist_declaration :: proc "contextless" (d: ^Dtd, rw: ^Walk(hook.No_Hooks, fal
 		if f.kind != .None {
 			return q, f
 		}
-		tokenized := true
+		tokenized, is_id := true, false
 		if q[0] == '(' {
 			q, f = enumeration(q, end, false)
 		} else {
@@ -56,6 +56,7 @@ attlist_declaration :: proc "contextless" (d: ^Dtd, rw: ^Walk(hook.No_Hooks, fal
 				return q, {q, .Bad_Char, decl_rule(q, end, .Attribute_Declaration)}
 			}
 			tokenized = word != "CDATA"
+			is_id = word == "ID"
 			q = t
 			if word == "NOTATION" {
 				q, f = gap(q, end, .Attribute_Declaration)
@@ -74,7 +75,10 @@ attlist_declaration :: proc "contextless" (d: ^Dtd, rw: ^Walk(hook.No_Hooks, fal
 		if f.kind != .None {
 			return q, f
 		}
-		a := Attr_Decl{tokenized = tokenized, qualified = has_colon(raw_data(name), len(name)), next = NO_DECL}
+		a := Attr_Decl{next = NO_DECL}
+		if tokenized { a.flags += {.Tokenized} }
+		if is_id { a.flags += {.Id} }
+		if has_colon(raw_data(name), len(name)) { a.flags += {.Qualified} }
 		switch {
 		case keyword(q, end, "#REQUIRED"): q = q[9:]
 		case keyword(q, end, "#IMPLIED"):  q = q[8:]
@@ -96,10 +100,12 @@ attlist_declaration :: proc "contextless" (d: ^Dtd, rw: ^Walk(hook.No_Hooks, fal
 			}
 			value_end := r.q[1:]
 			val_span := q[1:][:intrinsics.ptr_sub(r.q, q[1:])]
-			a.defaulted = true
+			a.flags += {.Defaulted}
 			a.fact_lo = u64(intrinsics.ptr_sub(name_at, raw_data(d.src)))
 			a.fact_n = u32(intrinsics.ptr_sub(value_end, name_at))
-			a.decodes = r.decode || (tokenized && !collapsed(val_span))
+			if r.decode || (tokenized && !collapsed(val_span)) {
+				a.flags += {.Decodes}
+			}
 			a.size = expansion_room(&d.view, d.src, name_at[:a.fact_n], 0, d.limit)
 			if a.size > d.limit && a.size > u64(a.fact_n) {
 				return name_at, {name_at, EXPANSION, .None}
@@ -147,8 +153,8 @@ declare_attribute :: proc "contextless" (d: ^Dtd, element, name: []u8, a: Attr_D
 	} else if !dtd_put(d, .Element, i) {
 		return {kind = NO_MEMORY}
 	}
-	if a.defaulted { d.flags += {.Defaults} }
-	if a.tokenized { d.flags += {.Tokenized} }
+	if .Defaulted in a.flags { d.flags += {.Defaults} }
+	if .Tokenized in a.flags { d.flags += {.Tokenized} }
 	return {}
 }
 
@@ -236,7 +242,7 @@ entity_declaration :: proc "contextless" (d: ^Dtd, p, end: [^]u8, stored: bool) 
 	refs: bool
 	if q[0] == '"' || q[0] == '\'' {
 		next: [^]u8
-		next, value, refs, f = entity_value(q, end)
+		next, value, refs, f = entity_value(q, end, d.xml_11)
 		if f.kind != .None {
 			return next, f
 		}
@@ -314,7 +320,7 @@ entity_declaration :: proc "contextless" (d: ^Dtd, p, end: [^]u8, stored: bool) 
 // a character reference or a CR, which the replacement text spells otherwise. A parameter-entity reference in the
 // internal subset's literal is refused, as a well-formedness constraint says.
 @(private = "file")
-entity_value :: proc "contextless" (p, end: [^]u8) -> (next: [^]u8, value: []u8, respelled: bool, f: Dtd_Fault) #no_bounds_check {
+entity_value :: proc "contextless" (p, end: [^]u8, xml_11 := false) -> (next: [^]u8, value: []u8, respelled: bool, f: Dtd_Fault) #no_bounds_check {
 	quote := p[0]
 	q := p[1:]
 	for {
@@ -328,7 +334,7 @@ entity_value :: proc "contextless" (p, end: [^]u8) -> (next: [^]u8, value: []u8,
 		case '%':
 			return q, nil, false, {q, .Bad_Char, .Parameter_Reference}
 		case '&':
-			n, kind, detail := reference(q, end)
+			n, kind, detail := reference(q, end, xml_11)
 			if kind == .Bad_Char && detail == .Undeclared_Entity {
 				kind = .None
 				t, _ := name_end(q[1:], end)
@@ -344,11 +350,11 @@ entity_value :: proc "contextless" (p, end: [^]u8) -> (next: [^]u8, value: []u8,
 			respelled = true
 		case '\t', '\n':
 		case:
-			if c < 0x20 {
+			if c < 0x20 || (xml_11 && c == 0x7f) {
 				return q, nil, false, {q, .Bad_Char, .Control_Char}
 			}
 			if c >= 0x80 {
-				r, kind, detail := xml_utf8_step(q, end)
+				r, kind, detail := xml_utf8_step(q, end, xml_11)
 				if kind != .None {
 					return q, nil, false, {r, kind, detail}
 				}

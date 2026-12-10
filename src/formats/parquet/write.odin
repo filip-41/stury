@@ -311,7 +311,9 @@ write_doc_to_out :: proc(
 			repetition = .Optional if inf.nullable else .Required,
 			converted  = .None,
 		}
-		if inf.phys == .Byte_Array && inf.is_utf8 {
+		if inf.date_kind != .None {
+			apply_date_kind_to_schema_element(&se, inf.date_kind, inf.time_utc)
+		} else if inf.phys == .Byte_Array && inf.is_utf8 {
 			se.converted = .Utf8
 			se.logical = {kind = .String}
 		} else if inf.phys == .Int64 && inf.unsigned {

@@ -261,7 +261,7 @@ v_implode :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value)
 	}
 	defer delete(cps, alloc)
 	for c, i in query.items_of(a) {
-		if query.type_of(c) != .Number {
+		if query.type_of(c) != .Number || is_nan_number(c) {
 			return query.NULL, raise_typed(m, c, " can't be imploded, unicode codepoint needs to be numeric")
 		}
 		cp := query.trunc_i64(c)
@@ -390,7 +390,7 @@ v_constant :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value
 	case "nan":
 		return query.double_value(math.nan_f64()), .Ok
 	case "have_literal_numbers":
-		return query.TRUE, .Ok
+		return query.FALSE, .Ok
 	case "have_decnum":
 		return query.FALSE, .Ok
 	case "input_line_number":

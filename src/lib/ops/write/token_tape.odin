@@ -108,6 +108,55 @@ token_tape_take :: proc(t: ^Token_Tape, kind: Token_Kind, text: string) -> Error
 	return err
 }
 
+// Appends a raw binary `.Bytes` value node directly to `t` without UTF-8 validation or base64 encoding.
+@(require_results)
+token_tape_bytes :: proc(t: ^Token_Tape, data: []u8) -> Error {
+	mark := sequence_mark(&t.seq)
+	place, err := sequence_take(&t.seq, .String)
+	if err != nil {
+		return err
+	}
+	if err = token_tape_push_bytes(t, data, !place.value); err != nil {
+		sequence_undo(&t.seq, mark)
+		return err
+	}
+	return nil
+}
+
+@(private = "file", require_results)
+token_tape_push_bytes :: proc(t: ^Token_Tape, data: []u8, counts_child: bool) -> Error {
+	when size_of(int) > size_of(u32) {
+		if len(t.nodes) >= int(tape.NO_NODE) - 1 || len(data) > int(max(u32)) {
+			return .Out_Of_Memory
+		}
+	}
+	texts_len := len(t.texts)
+	if len(data) > max(int) - texts_len {
+		return .Out_Of_Memory
+	}
+	if len(data) > 0 {
+		if cap(t.texts) - texts_len < len(data) {
+			docbuf.grow_for(&t.texts, len(data)) or_return
+		}
+		intrinsics.mem_copy_non_overlapping(raw_data(t.texts)[texts_len:], raw_data(data), len(data))
+		(^runtime.Raw_Dynamic_Array)(&t.texts).len = texts_len + len(data)
+	}
+	nodes_len := len(t.nodes)
+	if nodes_len == cap(t.nodes) {
+		if err := docbuf.grow_for(&t.nodes, 1); err != nil {
+			(^runtime.Raw_Dynamic_Array)(&t.texts).len = texts_len
+			return err
+		}
+	}
+	raw_data(t.nodes)[nodes_len] = tape.Node{kind = .Bytes, role = .Value, lo = u64(texts_len), n = u32(len(data))}
+	(^runtime.Raw_Dynamic_Array)(&t.nodes).len = nodes_len + 1
+	parent := t.open_depth - 1
+	if parent >= 0 && counts_child {
+		t.open[parent].children += 1
+	}
+	return nil
+}
+
 @(private = "file", rodata)
 TOKEN_KIND := [Token_Kind]tape.Kind {
 	.Object = .Object,

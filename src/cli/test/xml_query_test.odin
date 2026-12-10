@@ -228,3 +228,85 @@ cli_xinclude_sandbox_and_budget :: proc(t: ^testing.T) {
 	testing.expectf(t, rbom.code == 0, "BOM+whitespace XInclude failed: %s", rbom.stderr)
 	testing.expect_value(t, rbom.stdout, "42\n")
 }
+
+@(test)
+cli_query_dropped_facts_and_xpath_nonfinite :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. S1-11 & DOC-72: XML -> JSON container query emits `dropped attributes` note on stderr,
+	//    while raw scalar output (`-r`), leaf scalar projections, and attr/text projections stay silent
+	//    unless `--facts` is explicitly passed.
+	xml_src := `<r><item id="42">bolt</item><plain>ok</plain></r>`
+	r_all := invoke_str({"--from", "xml", "--to", "json", "-c", "."}, xml_src); defer run_out_destroy(&r_all)
+	testing.expect_value(t, r_all.code, 0)
+	testing.expect(t, strings.contains(r_all.stderr, "dropped attributes"), r_all.stderr)
+	testing.expect(t, strings.contains(r_all.stdout, `"item":"bolt"`), r_all.stdout)
+
+	r_raw_leaf := invoke_str({"--from", "xml", "-r", ".r.item"}, xml_src); defer run_out_destroy(&r_raw_leaf)
+	testing.expect_value(t, r_raw_leaf.code, 0)
+	testing.expect_value(t, r_raw_leaf.stdout, "bolt\n")
+	testing.expect_value(t, r_raw_leaf.stderr, "")
+
+	r_leaf := invoke_str({"--from", "xml", "-c", ".r.item"}, xml_src); defer run_out_destroy(&r_leaf)
+	testing.expect_value(t, r_leaf.code, 0)
+	testing.expect_value(t, r_leaf.stdout, "\"bolt\"\n")
+	testing.expect_value(t, r_leaf.stderr, "")
+
+	r_leaf_facts := invoke_str({"--from", "xml", "--facts", "-c", ".r.item"}, xml_src); defer run_out_destroy(&r_leaf_facts)
+	testing.expect_value(t, r_leaf_facts.code, 0)
+	testing.expect_value(t, r_leaf_facts.stdout, "\"bolt\"\n")
+	testing.expect(t, strings.contains(r_leaf_facts.stderr, "dropped attributes"), r_leaf_facts.stderr)
+
+	r_attr := invoke_str({"--from", "xml", "--to", "json", "-c", ".r.item.&id"}, xml_src); defer run_out_destroy(&r_attr)
+	testing.expect_value(t, r_attr.code, 0)
+	testing.expect_value(t, r_attr.stdout, "\"42\"\n")
+	testing.expect_value(t, r_attr.stderr, "")
+
+	r_plain := invoke_str({"--from", "xml", "--to", "json", "-c", ".r.plain"}, xml_src); defer run_out_destroy(&r_plain)
+	testing.expect_value(t, r_plain.code, 0)
+	testing.expect_value(t, r_plain.stdout, "\"ok\"\n")
+	testing.expect_value(t, r_plain.stderr, "")
+
+	// Selective XML query keeps partial scanning (does not force whole-doc build without `--facts`).
+	r_exp := invoke_str({"--from", "xml", "--explain", "-r", ".r.item"}, xml_src); defer run_out_destroy(&r_exp)
+	testing.expect_value(t, r_exp.code, 0)
+	testing.expect(t, !strings.contains(r_exp.stderr, "dropped attributes"), r_exp.stderr)
+	testing.expect(t, strings.contains(r_exp.stderr, "partial") || strings.contains(r_exp.stderr, "projection_direct"), r_exp.stderr)
+
+	// `--facts` on JSONC query reports dropped comments (silent without `--facts`).
+	jsonc_src := "// header comment\n{\"a\":1}\n"
+	r_jc_facts := invoke_str({"--from", "jsonc", "--facts", "-c", "."}, jsonc_src); defer run_out_destroy(&r_jc_facts)
+	testing.expect_value(t, r_jc_facts.code, 0)
+	testing.expect_value(t, r_jc_facts.stdout, "{\"a\":1}\n")
+	testing.expect(t, strings.contains(r_jc_facts.stderr, "dropped comments"), r_jc_facts.stderr)
+
+	r_jc_quiet := invoke_str({"--from", "jsonc", "-c", "."}, jsonc_src); defer run_out_destroy(&r_jc_quiet)
+	testing.expect_value(t, r_jc_quiet.code, 0)
+	testing.expect_value(t, r_jc_quiet.stderr, "")
+
+	// 2. S3-28: XPath non-finite JSON serialization emits `null` consistently for +Inf, -Inf, and NaN,
+	//    while `string(1 div 0)` stays `"Infinity"` and `--to yaml` / `--to json5` stay native.
+	r_pinf := invoke_str({"--xpath", "-c", "1 div 0"}, `<r/>`); defer run_out_destroy(&r_pinf)
+	testing.expect_value(t, r_pinf.code, 0)
+	testing.expect_value(t, r_pinf.stdout, "null\n")
+
+	r_ninf := invoke_str({"--xpath", "-c", "-1 div 0"}, `<r/>`); defer run_out_destroy(&r_ninf)
+	testing.expect_value(t, r_ninf.code, 0)
+	testing.expect_value(t, r_ninf.stdout, "null\n")
+
+	r_nan := invoke_str({"--xpath", "-c", "0 div 0"}, `<r/>`); defer run_out_destroy(&r_nan)
+	testing.expect_value(t, r_nan.code, 0)
+	testing.expect_value(t, r_nan.stdout, "null\n")
+
+	r_str := invoke_str({"--xpath", "-r", "string(1 div 0)"}, `<r/>`); defer run_out_destroy(&r_str)
+	testing.expect_value(t, r_str.code, 0)
+	testing.expect_value(t, r_str.stdout, "Infinity\n")
+
+	r_j5 := invoke_str({"--xpath", "--to", "json5", "1 div 0"}, `<r/>`); defer run_out_destroy(&r_j5)
+	testing.expect_value(t, r_j5.code, 0)
+	testing.expect(t, strings.contains(r_j5.stdout, "Infinity"), r_j5.stdout)
+
+	r_yaml := invoke_str({"--xpath", "--to", "yaml", "-1 div 0"}, `<r/>`); defer run_out_destroy(&r_yaml)
+	testing.expect_value(t, r_yaml.code, 0)
+	testing.expect(t, strings.contains(r_yaml.stdout, "-.inf"), r_yaml.stdout)
+}

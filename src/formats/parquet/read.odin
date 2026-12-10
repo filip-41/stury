@@ -233,6 +233,7 @@ build :: proc(src: []u8, spec := Spec.Parquet, opts := Options{}, allocator := c
 	defer zstd.decoder_destroy(&zdec)
 
 	tolerated := schema_tolerated
+	saw_date := false
 	steps := u64(0)
 	row_base := 0
 	for &rg in meta.row_groups {
@@ -261,6 +262,7 @@ build :: proc(src: []u8, spec := Spec.Parquet, opts := Options{}, allocator := c
 				nil,
 				allocator,
 				&zdec,
+				&saw_date,
 			) or_return
 			stride := 1 + ncols
 			#no_bounds_check for r in 0 ..< rg_rows {
@@ -292,6 +294,7 @@ build :: proc(src: []u8, spec := Spec.Parquet, opts := Options{}, allocator := c
 		root_close = u64(len(owned_src)),
 		allocator  = allocator,
 	}
+	mark_parquet_dates(&doc, tree_has_dates(&tree), saw_date)
 	return doc, nil
 }
 
@@ -332,10 +335,11 @@ build_nested :: proc(
 
 	lax_utf8 := .Invalid_Utf8 in opts.tolerate
 	tolerated := schema_tolerated
+	saw_date := false
 	steps := u64(0)
 
 	for &rg in meta.row_groups {
-		streams := decode_nested_row_group_leaves(src, tree, &rg, nil, &slab, lax_utf8, &tolerated, opts.budget, &steps, nil, allocator) or_return
+		streams := decode_nested_row_group_leaves(src, tree, &rg, nil, &slab, lax_utf8, &tolerated, opts.budget, &steps, nil, allocator, &saw_date) or_return
 		defer destroy_leaf_streams(streams, allocator)
 		for _ in 0 ..< int(rg.num_rows) {
 			emit_nested_row(tree, name_spans, streams, &nodes_dyn, &counts_dyn, max_nodes, max_depth, &steps, opts.budget.steps) or_return
@@ -344,7 +348,7 @@ build_nested :: proc(
 	}
 	nodes_dyn[0].n = u32(len(nodes_dyn))
 
-	return finalize_nested_doc(nodes_dyn[:], counts_dyn[:], slab[:], f, opts, tolerated, allocator)
+	return finalize_nested_doc(nodes_dyn[:], counts_dyn[:], slab[:], f, opts, tolerated, tree_has_dates(tree), saw_date, false, allocator)
 }
 
 @(private, require_results)
@@ -355,6 +359,9 @@ finalize_nested_doc :: proc(
 	f: ^tape.Format,
 	opts: Options,
 	tolerated: bool,
+	has_dates: bool,
+	saw_date: bool,
+	scan_needed: bool,
 	allocator: runtime.Allocator,
 ) -> (doc: tape.Document, err: tape.Error) {
 	if opts.budget.memory > 0 && u64(len(slab_src)) + u64(len(nodes_src)) * size_of(tape.Node) > opts.budget.memory {
@@ -396,5 +403,6 @@ finalize_nested_doc :: proc(
 	if derr := build.builder_dups(&doc, opts.dups, nil); derr != nil {
 		return {}, derr
 	}
+	mark_parquet_dates(&doc, has_dates, saw_date, scan_needed)
 	return doc, nil
 }

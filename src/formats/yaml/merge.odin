@@ -23,6 +23,8 @@ merge_hold :: proc(p: ^Parser, t: tape.Token) -> bool {
 			if _, err := append(&p.log, t); err != nil {
 				return oom_fault(p, t.lo)
 			}
+		} else {
+			p.tok_count += 1
 		}
 		complete_anchor(p, p.pend_anch)
 		p.pend_anch = -1

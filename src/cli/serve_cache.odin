@@ -83,6 +83,10 @@ Serve_State :: struct {
 
 @(private)
 serve_state_init :: proc(srv: ^Serve_State, o: ^Options, alloc: runtime.Allocator) {
+	if o.budget.memory == 0    { o.budget.memory = SERVE_DEFAULT_MAX_MEMORY }
+	if o.budget.nodes == 0     { o.budget.nodes = u32(SERVE_DEFAULT_MAX_NODES) }
+	if o.budget.steps == 0     { o.budget.steps = SERVE_DEFAULT_MAX_STEPS }
+	if o.budget.expansion == 0 { o.budget.expansion = SERVE_DEFAULT_EXPANSION }
 	srv^ = {
 		o                 = o,
 		max_request_bytes = o.serve_max_request_bytes,

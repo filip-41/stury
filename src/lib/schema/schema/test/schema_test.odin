@@ -815,3 +815,71 @@ nil_and_zero_allocators_fail_cleanly_across_api :: proc(t: ^testing.T) {
 	_, vok := schema.value_document(rules.Node_Ref{&doc, tape.NO_NODE})
 	testing.expect(t, !vok)
 }
+
+@(test)
+test_2019_09_meta_schema_self_ref_and_draft_tracking :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	// 1. Compile the vendored Draft 2019-09 meta-schema directly (self-referential `$schema` == `$id`).
+	meta_2019 := string(#load("../meta/draft2019-09/schema.json", string))
+	c, err := schema.compile_text(transmute([]u8)meta_2019, {reader = reader()})
+	testing.expectf(t, err.kind == .None, "compile draft2019-09 meta-schema failed: %v %s: %s", err.kind, err.keyword, err.message)
+	defer schema.destroy(c)
+	testing.expect_value(t, c.draft, schema.Draft.D2019_09)
+	testing.expect_value(t, c.declared_schema, true)
+
+	good_doc := built(t, `{"properties":{"a":{"type":"string"}}}`)
+	defer tape.destroy_document(&good_doc)
+	good_res := schema.check_document(c, &good_doc)
+	defer check.result_destroy(&good_res)
+	testing.expect(t, good_res.valid)
+
+	bad_doc := built(t, `{"properties":{"a":{"type":123}}}`)
+	defer tape.destroy_document(&bad_doc)
+	bad_res := schema.check_document(c, &bad_doc)
+	defer check.result_destroy(&bad_res)
+	testing.expect(t, !bad_res.valid)
+
+	// 2. Custom self-referential 2019-09 meta-schema infers `.D2019_09` from `$vocabulary` URIs.
+	custom_2019 := string(`{
+		"$schema": "https://example.com/custom-2019-meta",
+		"$id": "https://example.com/custom-2019-meta",
+		"$vocabulary": {
+			"https://json-schema.org/draft/2019-09/vocab/core": true,
+			"https://json-schema.org/draft/2019-09/vocab/applicator": true,
+			"https://json-schema.org/draft/2019-09/vocab/validation": true
+		},
+		"$recursiveAnchor": true,
+		"type": "object",
+		"properties": {
+			"nested": { "$recursiveRef": "#" },
+			"count": { "type": "integer" }
+		}
+	}`)
+	cc, cerr := schema.compile_text(transmute([]u8)custom_2019, {reader = reader()})
+	testing.expectf(t, cerr.kind == .None, "compile custom 2019-09 meta failed: %v %s: %s", cerr.kind, cerr.keyword, cerr.message)
+	defer schema.destroy(cc)
+	testing.expect_value(t, cc.draft, schema.Draft.D2019_09)
+	testing.expect_value(t, cc.declared_schema, true)
+
+	ok_inst := built(t, `{"nested":{"count":5}}`)
+	defer tape.destroy_document(&ok_inst)
+	ok_res := schema.check_document(cc, &ok_inst)
+	defer check.result_destroy(&ok_res)
+	testing.expect(t, ok_res.valid)
+
+	bad_inst := built(t, `{"nested":{"count":"nope"}}`)
+	defer tape.destroy_document(&bad_inst)
+	bad_inst_res := schema.check_document(cc, &bad_inst)
+	defer check.result_destroy(&bad_inst_res)
+	testing.expect(t, !bad_inst_res.valid)
+
+	// 3. Schema without `$schema` leaves `declared_schema == false` and tracks fallback draft.
+	plain_doc := built(t, `{"type":"integer"}`)
+	defer tape.destroy_document(&plain_doc)
+	cp, perr := schema.compile_document(&plain_doc, opts = {draft = .D07})
+	testing.expect_value(t, perr.kind, schema.Error_Kind.None)
+	defer schema.destroy(cp)
+	testing.expect_value(t, cp.draft, schema.Draft.D07)
+	testing.expect_value(t, cp.declared_schema, false)
+}

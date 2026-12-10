@@ -258,6 +258,27 @@ destroy_prepared_joins :: proc(h: ^query.Heap, pjoins: []Prepared_Join) {
 	delete(pjoins, alloc)
 }
 
+@(private = "file", cold)
+join_expansion_exceeded :: #force_no_inline proc(run: ^Run) -> bool {
+	eval_ctx_destroy_err(&run.ec)
+	run.ec.end = .Exceeded
+	run.ec.err_msg = "join expansion exceeded limit"
+	run.err_msg = "join expansion exceeded limit"
+	return false
+}
+
+@(private = "file")
+tick_join_expansion :: #force_inline proc(run: ^Run) -> bool {
+	if run.opts.budget.expansion == 0 {
+		return true
+	}
+	run.ec.join_expanded += 1
+	if run.ec.join_expanded > run.opts.budget.expansion {
+		return join_expansion_exceeded(run)
+	}
+	return true
+}
+
 @(private)
 expand_joins :: proc(
 	run: ^Run,
@@ -270,6 +291,9 @@ expand_joins :: proc(
 	emit: Emit_Proc,
 	data: rawptr,
 ) -> Run_End {
+	if ji > 0 && !tick_join_expansion(run) {
+		return .Exceeded
+	}
 	if ji >= len(s.joins) {
 		return process_joined_tuple(run, s, tuple, need_buf, emit, data)
 	}

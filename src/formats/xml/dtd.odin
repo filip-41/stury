@@ -59,6 +59,7 @@ Dtd :: struct {
 	bytes_cap:   u64,
 	sealed:      bool,
 	used_stored: bool,
+	xml_11:      bool,
 	// The expansion the references at the document's level have added, and the most it may reach.
 	total:      u64,
 	limit:      u64,

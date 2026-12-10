@@ -469,7 +469,7 @@ place_and_error_edges :: proc(t: ^testing.T) {
 	testing.expect_value(t, tape.fault_rule(tape.Fault{kind = tape.Fault_Kind(99)}).code, "none")
 
 	// default_expansion overflow safety.
-	testing.expect_value(t, tape.default_expansion(0), u64(8 << 20))
+	testing.expect_value(t, tape.default_expansion(0), u64(1 << 20))
 	testing.expect_value(t, tape.default_expansion(max(u64)), max(u64))
 }
 

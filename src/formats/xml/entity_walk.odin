@@ -196,8 +196,18 @@ dtd_decodes :: #force_inline proc "contextless" (d: ^Dtd) -> bool {
 	return len(d.entities) > 0 || .Html in d.flags || d.took
 }
 
+@(private = "file")
+dtd_has_id_attr :: proc "contextless" (d: ^Dtd) -> bool {
+	for a in d.attrs {
+		if .Id in a.flags {
+			return true
+		}
+	}
+	return false
+}
+
 // Gives the document hook `h` makes, a build's or a scan's, a copy of the tables of `d`, the DTD of the text at `base`,
-// when its texts may decode by them. False when memory runs out.
+// when its texts may decode by them or carry DTD `ID` attribute declarations. False when memory runs out.
 @(private)
 dtd_give :: proc "contextless" (d: ^Dtd, base: [^]u8, h: ^$H, ctx: ^runtime.Context) -> bool {
 	when H == build.Builder || H == build.Scanner {
@@ -219,7 +229,7 @@ dtd_give :: proc "contextless" (d: ^Dtd, base: [^]u8, h: ^$H, ctx: ^runtime.Cont
 			doc.src = owned
 			doc.flags += {.Owns_Src}
 		}
-		if dtd_decodes(d) && doc.ext == nil {
+		if (dtd_decodes(d) || dtd_has_id_attr(d)) && doc.ext == nil {
 			doc.ext = dtd_keep(d, base, doc.allocator, ctx)
 			return doc.ext != nil
 		}
@@ -240,19 +250,19 @@ st_defaults :: #force_no_inline proc "preserve/none" (p, end: [^]u8, e: u64, w: 
 	for i := dtd_find(&t.view, .Element, tag[1:][:f.name_n]); i != NO_DECL; i = t.attrs[i].next {
 		a := t.attrs[i]
 		name := raw_data(t.bytes[a.name_lo:])
-		if !a.defaulted || tag_has(w, name, u64(a.name_n)) {
+		if .Defaulted not_in a.flags || tag_has(w, name, u64(a.name_n)) {
 			continue
 		}
 		if !budget(t, a.size) {
 			return fault(w, hs, tag, EXPANSION)
 		}
 		marks: tape.Fact_Marks
-		if a.decodes {
+		if .Decodes in a.flags {
 			marks = {.Decodes} | ATTR_MARK_ATTRIBUTE
 			if dtd_decodes(t) {
 				marks |= ATTR_MARK_DTD
 			}
-			if a.tokenized {
+			if .Tokenized in a.flags {
 				marks |= ATTR_MARK_TOKENIZED
 			}
 		}
@@ -268,7 +278,7 @@ st_defaults :: #force_no_inline proc "preserve/none" (p, end: [^]u8, e: u64, w: 
 				return fault(w, hs, tag, .Bad_Char, rule)
 			}
 		}
-		qualified ||= a.qualified
+		qualified ||= .Qualified in a.flags
 		if x := emit_attribute(w, on, &hs, a.fact_lo, int(a.fact_n), int(a.name_n), marks); x != .Next {
 			return refused(w, hs, x, p)
 		}

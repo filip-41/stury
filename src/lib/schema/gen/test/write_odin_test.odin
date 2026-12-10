@@ -822,3 +822,39 @@ odin_nil_allocator_and_dynamic_ref_oom :: proc(t: ^testing.T) {
 		gen.error_destroy(err, fa)
 	}
 }
+
+@(test)
+odin_default_package_name_sanitizes_stems :: proc(t: ^testing.T) {
+	util.deadline(t)
+	cases := [?][2]string {
+		{"schema", "schema_types"},
+		{"model", "model_types"},
+		{"time", "time_types"},
+		{"map", "map_types"},
+		{"123", "pkg_123"},
+		{"foo@bar", "foo_bar"},
+		{"user", "user"},
+		{"UserProfile", "user_profile"},
+		{"___", "schema_types"},
+		{"", "schema_types"},
+		{"--foo..bar--", "foo_bar"},
+	}
+	c := schema_of(t, `{"type":"object","properties":{"id":{"type":"integer"}}}`)
+	if c == nil { return }
+	defer schema.destroy(c)
+	for tc in cases {
+		got, err := gen.default_package_name(tc[0])
+		testing.expect_value(t, err, runtime.Allocator_Error.None)
+		testing.expectf(t, got == tc[1], "default_package_name(%q) = %q, want %q", tc[0], got, tc[1])
+		// Every sanitized default name must be accepted by `write_odin`.
+		src, werr := gen.write_odin(c.description, got)
+		testing.expectf(t, werr == nil, "write_odin rejected sanitized name %q: %v", got, werr)
+		delete(src)
+		delete(got)
+	}
+	// Explicit `write_odin` still refuses colliding/invalid names directly.
+	_, bad_err := gen.write_odin(c.description, "schema")
+	ge, is_ge := bad_err.(gen.Gen_Error)
+	testing.expect(t, is_ge && ge.kind == .Bad_Option)
+	gen.error_destroy(bad_err)
+}

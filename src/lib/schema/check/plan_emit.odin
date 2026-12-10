@@ -345,6 +345,25 @@ note_obj_cm :: #force_no_inline proc(b: ^Builder, obj: i32, rec_at: i32) {
 	}
 }
 
+@(private = "file", cold)
+clone_plan_wildcard :: proc(b: ^Builder, arena: runtime.Allocator, src: rules.Xml_Wildcard) -> rules.Xml_Wildcard {
+	dst := src
+	dst.ns_list = nil
+	if len(src.ns_list) > 0 {
+		sl, err := make([]string, len(src.ns_list), arena)
+		if err != nil {
+			refuse_plan(b, .No_Memory)
+			return {}
+		}
+		for ns, i in src.ns_list {
+			sl[i] = clone_str(b, arena, ns)
+			if b.err.kind != .None { return {} }
+		}
+		dst.ns_list = sl
+	}
+	return dst
+}
+
 @(private, cold)
 init_plan_content_models :: #force_no_inline proc(b: ^Builder, arena: runtime.Allocator, src: []rules.Xml_Content_Model) {
 	b.obj_cms = make(map[i32]i32, len(src), b.tables)
@@ -365,8 +384,12 @@ init_plan_content_models :: #force_no_inline proc(b: ^Builder, arena: runtime.Al
 			}
 			for pt, j in cm.particles {
 				ps[j] = pt
+				ps[j].wildcard.ns_list = nil
 				if !pt.is_any {
 					ps[j].name = clone_str(b, arena, pt.name)
+					if b.err.kind != .None { return }
+				} else {
+					ps[j].wildcard = clone_plan_wildcard(b, arena, pt.wildcard)
 					if b.err.kind != .None { return }
 				}
 			}
@@ -376,6 +399,49 @@ init_plan_content_models :: #force_no_inline proc(b: ^Builder, arena: runtime.Al
 		if !put_checked(b, &b.obj_cms, cm.object, i32(i) + 1) { return }
 	}
 	b.p.content_models = cms
+}
+
+@(private, cold)
+init_plan_attr_wildcards :: #force_no_inline proc(b: ^Builder, arena: runtime.Allocator, src: []rules.Xml_Attr_Wildcard) {
+	b.obj_attr_wcs = make(map[i32]i32, len(src), b.tables)
+	b.attr_wc_blocks = make(map[i32]i32, 0, b.tables)
+	wcs, werr := make([]rules.Xml_Wildcard, len(src), arena)
+	if werr != nil {
+		refuse_plan(b, .No_Memory)
+		return
+	}
+	for aw, i in src {
+		wcs[i] = clone_plan_wildcard(b, arena, aw.wildcard)
+		if b.err.kind != .None { return }
+		if !put_checked(b, &b.obj_attr_wcs, aw.object, i32(i) + 1) { return }
+	}
+	b.p.attr_wildcards = wcs
+}
+
+@(private, cold)
+compile_xml_global_decls :: #force_no_inline proc(
+	b: ^Builder,
+	d: ^rules.Description,
+	arena: runtime.Allocator,
+	src: []rules.Xml_Global_Decl,
+	out: ^[]Xml_Global_Rec,
+) {
+	recs, rerr := make([]Xml_Global_Rec, len(src), arena)
+	if rerr != nil {
+		refuse_plan(b, .No_Memory)
+		return
+	}
+	for gd, i in src {
+		at, _ := block_of(b, 2, {})
+		if at < 0 { return }
+		never(b, int(at) + 1)
+		fill_checked(b, d, arena, int(at), gd.node, "", nil)
+		if b.err.kind != .None { return }
+		nm := clone_str(b, arena, gd.name)
+		if b.err.kind != .None { return }
+		recs[i] = {name = nm, rec_idx = at}
+	}
+	out^ = recs
 }
 
 @(private = "file")
@@ -406,6 +472,11 @@ compile_attr_block :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Al
 		add_end := resolve_end_ro(b, d, arena, o.additional)
 		u.add_false = add_end != rules.NONE && d.nodes[add_end].kinds == {}
 		f.flags += {.Has_Additional}
+	}
+	if len(b.obj_attr_wcs) > 0 {
+		if wc_ref, has_wc := b.obj_attr_wcs[ao]; has_wc {
+			_ = put_checked(b, &b.attr_wc_blocks, at, wc_ref)
+		}
 	}
 	if m.block < 0 { m.block = b.p.nothing }
 	u.items = b.p.nothing

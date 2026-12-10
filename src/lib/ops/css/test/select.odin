@@ -141,17 +141,23 @@ escaped_pseudos_and_lexical_boundaries :: proc(t: ^testing.T) {
 	refused(t, `:nth-child(odd\61)`, .Syntax, 11)
 	refused(t, `:nth-child(even\61)`, .Syntax, 11)
 
-	// Namespace fault offsets and `[|=a]`/`[*=a]`/`|=` classification.
-	refused(t, `[  svg|href]`, .Namespace, 3)
-	refused(t, `[|a]`, .Namespace, 1)
-	refused(t, `[*|a]`, .Namespace, 1)
+	// Namespace syntax boundaries: valid `*|`, `|`, `p|` compile; `[|=a]`/`[*=a]`/`|=` are syntax faults.
+	for valid_ns in ([?]string{"[  svg|href]", "[|a]", "[*|a]", "svg|a", "*|a", "|a", "*|*", "|*", "svg|*"}) {
+		sel, err := css.compile(valid_ns)
+		testing.expectf(t, err == nil, "expected %q to compile, got %v", valid_ns, err)
+		css.destroy(&sel)
+	}
 	refused(t, `[|=a]`, .Syntax, 1)
 	refused(t, `[*=a]`, .Syntax, 1)
 	refused(t, `|=`, .Syntax, 0)
+	refused(t, `[*|*]`, .Syntax, 3)
+	refused(t, `[|]`, .Syntax, 2)
+	refused(t, `svg|`, .None, 4)
 
-	// Nested `:has(:has(...))` rejected per Selectors Level 4 §4.4.
+	// Nested `:has(:has(...))` rejected directly, while forgiving `:is()` inside `:has()` drops invalid `:has(c)`.
 	refused(t, `a:has(:has(b))`, .Syntax, 6)
-	refused(t, `a:has(b:is(:has(c)))`, .Syntax, 11)
+	testing.expect_value(t, matched(t, `<a><b><c/></b></a>`, `a:has(b:is(:has(c)))`), "")
+	testing.expect_value(t, matched(t, `<a><b class="ok"><c/></b></a>`, `a:has(b:is(:has(c), .ok))`), "a")
 }
 
 @(test)
@@ -400,7 +406,6 @@ faults_and_cumulative_nesting_bounds :: proc(t: ^testing.T) {
 		{"a[b=]", .Syntax, 4}, {"a[b=c x]", .Syntax, 6}, {"a:hover", .Pseudo_Class, 1},
 		{"a:is(b):focus-within", .Pseudo_Class, 7}, {"p:nth-child(2n+)", .Syntax, 15},
 		{"p::before", .Pseudo_Element, 1}, {"p:first-line", .Pseudo_Element, 1},
-		{"svg|a", .Namespace, 0}, {"*|a", .Namespace, 0}, {"[svg|href]", .Namespace, 1},
 		{"a::", .Pseudo_Element, 1}, {"#1a", .Syntax, 1}, {"a)", .Syntax, 1}, {":has()", .Syntax, 5},
 	}) {
 		refused(t, tc.sel, tc.detail, tc.at)
@@ -894,5 +899,91 @@ start_walk_enforces_step_budget_and_empty_object_matches_empty :: proc(t: ^testi
 	testing.expect_value(t, len(fe.matches), 1)
 	if len(fe.matches) == 1 {
 		testing.expect_value(t, fe.matches[0].value, tape.Node_Index(2))
+	}
+}
+
+@(test)
+namespace_selectors_comments_forgiving_and_html_case_folding :: proc(t: ^testing.T) {
+	util.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// S3-29: Namespace prefixes `*|`, `|`, `p|` on types, universals, and attributes.
+	{
+		xml_src := `<root xmlns="urn:def" xmlns:a="urn:a" xmlns:xlink="http://www.w3.org/1999/xlink">` +
+			`<item id="d1" k="1" xlink:href="u1"/>` +
+			`<a:item id="a1" a:k="2"/>` +
+			`<item id="n1" xmlns="" k="3"/>` +
+			`</root>`
+		md := mock_parse(xml_src)
+		defer mock_doc_destroy(&md)
+
+		testing.expect_value(t, described(t, &md.doc, `*|item`, tape.ROOT), "item#d1 a:item#a1 item#n1")
+		testing.expect_value(t, described(t, &md.doc, `|item`, tape.ROOT), "item#n1")
+		testing.expect_value(t, described(t, &md.doc, `|*`, tape.ROOT), "item#n1")
+		testing.expect_value(t, described(t, &md.doc, `*|*`, tape.ROOT), "root item#d1 a:item#a1 item#n1")
+		testing.expect_value(t, described(t, &md.doc, `a|item`, tape.ROOT), "a:item#a1")
+		testing.expect_value(t, described(t, &md.doc, `a|*`, tape.ROOT), "a:item#a1")
+
+		// Explicit `Options.namespaces` maps selector prefix `p` to `urn:a` regardless of document prefix `a:`.
+		ns_bindings := [?]css.Namespace_Binding{{prefix = "p", uri = "urn:a"}, {prefix = "d", uri = "urn:def"}}
+		ns_opts := css.Options{namespaces = ns_bindings[:]}
+		testing.expect_value(t, described(t, &md.doc, `p|item`, tape.ROOT, ns_opts), "a:item#a1")
+		testing.expect_value(t, described(t, &md.doc, `d|item`, tape.ROOT, ns_opts), "item#d1")
+		testing.expect_value(t, described(t, &md.doc, `[p|k="2"]`, tape.ROOT, ns_opts), "a:item#a1")
+		testing.expect_value(t, described(t, &md.doc, `[*|k]`, tape.ROOT), "item#d1 a:item#a1 item#n1")
+		testing.expect_value(t, described(t, &md.doc, `[|k]`, tape.ROOT), "item#d1 item#n1")
+		testing.expect_value(t, described(t, &md.doc, `[xlink|href="u1"]`, tape.ROOT), "item#d1")
+		testing.expect_value(t, described(t, &md.doc, `[a|k="2"]`, tape.ROOT), "a:item#a1")
+	}
+
+	// S3-30: CSS `/* ... */` comments and forgiving `:is()` / `:where()`.
+	{
+		src := `<div><p id="p1" class="a"><span id="s1" class="a"/><b id="b1" class="b"/></p></div>`
+		md := mock_parse(src)
+		defer mock_doc_destroy(&md)
+
+		// `p/*x*/.a` is compound `p.a`; `p /*x*/ .a` is descendant `p .a`.
+		testing.expect_value(t, described(t, &md.doc, `p/*x*/.a`, tape.ROOT), "p#p1")
+		testing.expect_value(t, described(t, &md.doc, `p /*x*/ .a`, tape.ROOT), "span#s1")
+		testing.expect_value(t, described(t, &md.doc, `/*lead*/p/*c*/[/*c*/class/*c*/=/*c*/"a"/*c*/]/*trail*/`, tape.ROOT), "p#p1")
+		testing.expect_value(t, described(t, &md.doc, `p > /*c*/ :nth-child(/*c*/ 2n /*c*/ + /*c*/ 1 /*c*/)`, tape.ROOT), "span#s1")
+
+		// Forgiving `:is()` and `:where()`.
+		testing.expect_value(t, described(t, &md.doc, `:is(.a, :bogus)`, tape.ROOT), "p#p1 span#s1")
+		testing.expect_value(t, described(t, &md.doc, `:where(:bogus, .b)`, tape.ROOT), "b#b1")
+		testing.expect_value(t, described(t, &md.doc, `:is()`, tape.ROOT), "")
+		testing.expect_value(t, described(t, &md.doc, `:where( /* empty */ )`, tape.ROOT), "")
+		testing.expect_value(t, described(t, &md.doc, `:is(a:not(:bogus), .b)`, tape.ROOT), "b#b1")
+		testing.expect_value(t, described(t, &md.doc, `:is(::before, .b)`, tape.ROOT), "b#b1")
+		testing.expect_value(t, described(t, &md.doc, `:is(, .b, )`, tape.ROOT), "b#b1")
+	}
+
+	// S3-31: Foreign SVG/MathML elements stay case-sensitive under `fold = true`, HTML elements fold,
+	// and enumerated HTML attributes (e.g. `type`) fold unless overridden by `s`.
+	{
+		html_src := `<div><ol id="o1" type="A"><li id="l1"/></ol><svg id="s1" viewBox="0 0 10 10"><linearGradient id="g1"/><foreignObject><div id="d2" class="X"/></foreignObject></svg><math id="m1"><mi id="mi1"/></math></div>`
+		md := mock_parse(html_src, html_ns = true)
+		defer mock_doc_destroy(&md)
+		folded := css.Options{fold = true}
+
+		// SVG element & attribute names stay case-sensitive!
+		testing.expect_value(t, described(t, &md.doc, `[viewBox]`, tape.ROOT, folded), "svg#s1")
+		testing.expect_value(t, described(t, &md.doc, `[viewbox]`, tape.ROOT, folded), "")
+		testing.expect_value(t, described(t, &md.doc, `linearGradient`, tape.ROOT, folded), "linearGradient#g1")
+		testing.expect_value(t, described(t, &md.doc, `lineargradient`, tape.ROOT, folded), "")
+		// HTML element inside `<foreignObject>` folds again!
+		testing.expect_value(t, described(t, &md.doc, `DIV#d2`, tape.ROOT, folded), "div#d2")
+		// Built-in `svg|`, `html|`, `math|` namespace selectors work on `.Namespace` facts!
+		testing.expect_value(t, described(t, &md.doc, `svg|*`, tape.ROOT, folded), "svg#s1 linearGradient#g1 foreignObject")
+		testing.expect_value(t, described(t, &md.doc, `math|mi`, tape.ROOT, folded), "mi#mi1")
+		testing.expect_value(t, described(t, &md.doc, `html|ol`, tape.ROOT, folded), "ol#o1")
+
+		// Enumerated HTML attribute `type` matches case-insensitively (`[type="a"]`), NOT with `s` (`[type="a" s]`).
+		testing.expect_value(t, described(t, &md.doc, `[type="a"]`, tape.ROOT, folded), "ol#o1")
+		testing.expect_value(t, described(t, &md.doc, `[type="a" s]`, tape.ROOT, folded), "")
+		testing.expect_value(t, described(t, &md.doc, `[type="A" s]`, tape.ROOT, folded), "ol#o1")
+		// Non-CI attribute `class` stays case-sensitive unless `i` flag is set.
+		testing.expect_value(t, described(t, &md.doc, `[class="x"]`, tape.ROOT, folded), "")
+		testing.expect_value(t, described(t, &md.doc, `[class="x" i]`, tape.ROOT, folded), "div#d2")
 	}
 }

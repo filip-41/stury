@@ -308,12 +308,11 @@ run_jq_special :: proc(
 			if !has_cfg_rules && file_o.schema_file == o.schema_file && base_xml_desc != nil {
 				file_xml_desc = base_xml_desc
 			} else if .Xml_Arrays in e.caps && xml_sc_cache != nil {
-				fsc, fsc_ok := schema_cache_get(xml_sc_cache, &file_o, file_o.schema_file, stderr_w, stdin_override)
+				fsc, fsc_ok := schema_cache_get(xml_sc_cache, &file_o, file_o.schema_file, stderr_w, stdin_override, strict_ddl_checks = false)
 				if !fsc_ok { return EXIT_USAGE }
 				file_xml_desc = fsc.description
 			}
 		}
-		ro := read_opts_of(&file_o, sp, nil)
 
 		// True incremental streaming parser for JSON / NDJSON / --seq under --stream / --stream-errors.
 		if file_o.stream && e.id == .Json && file_o.json_tolerate == {} && !(file_o.skip_bad && fr == .Lines) {
@@ -350,6 +349,7 @@ run_jq_special :: proc(
 			continue
 		}
 		b := v.data
+		ro := read_opts_of(&file_o, sp, nil, xml_transcoded = v.transcoded)
 		last_disp = disp
 		last_nl = count_newlines(b)
 
@@ -480,6 +480,11 @@ run_jq_special :: proc(
 			dv, berr, bok := build_doc_val(&w.h, rec_copy, sp, ro, alloc, owns_src = true, xml_arrays = file_o.xml_arrays, xml_desc = file_xml_desc)
 			if berr != nil || !bok {
 				delete(rec_copy, alloc)
+				if serr_mode && berr != nil {
+					had_bad = true
+					emit_stream_err(w, berr, disp, rec, e.format, emit, cfg, &arr if collect_slurp else nil)
+					continue
+				}
 				rec_loop_close(&it)
 				code := print_tape_error(stderr_w, disp, berr, rec, sp, false, b, rinfo.lo) if berr != nil else EXIT_RUNTIME
 				input_view_release(&v)

@@ -130,7 +130,39 @@ compile_jq_cmd :: proc(o: ^Options, stderr_w: io.Writer, alloc: runtime.Allocato
 	for vs in o.vars { if !slice.contains(var_names[:], vs.name) { append(&var_names, vs.name) } }
 	for ws in o.with_sources { if !slice.contains(var_names[:], ws.name) { append(&var_names, ws.name) } }
 
-	search_list := o.lib_dirs[:] if len(o.lib_dirs) > 0 else DEFAULT_MOD_SEARCH[:]
+	resolved_dirs: [dynamic]string
+	owned_dirs: [dynamic]string
+	defer {
+		for s in owned_dirs { delete(s, alloc) }
+		delete(owned_dirs)
+		delete(resolved_dirs)
+	}
+	search_list := DEFAULT_MOD_SEARCH[:]
+	if len(o.lib_dirs) > 0 {
+		resolved_dirs = make([dynamic]string, 0, len(o.lib_dirs), alloc)
+		owned_dirs = make([dynamic]string, 0, len(o.lib_dirs), alloc)
+		for d in o.lib_dirs {
+			if !strings.has_prefix(d, "~") && !strings.has_prefix(d, "$ORIGIN") && os.exists(d) {
+				if real, rok := canonical_path_of(d, alloc); rok && real != "" {
+					append(&owned_dirs, real)
+					append(&resolved_dirs, real)
+					continue
+				}
+				if abs_d, aerr := os.get_absolute_path(d, alloc); aerr == nil && abs_d != "" {
+					clean_d, cerr := filepath.clean(abs_d, alloc)
+					delete(abs_d, alloc)
+					if cerr == nil && clean_d != "" {
+						append(&owned_dirs, clean_d)
+						append(&resolved_dirs, clean_d)
+						continue
+					}
+					if cerr == nil { delete(clean_d, alloc) }
+				}
+			}
+			append(&resolved_dirs, d)
+		}
+		search_list = resolved_dirs[:]
+	}
 	mods := jq.Modules{loader = {read = mod_read_hook, parse_json = engine.parse_json_hook}, search = search_list, origin = origin_dir, jq_origin = exe_dir, home = home_dir}
 	embed_reg := stury.embed_registry()
 	with_joins := len(o.with_sources) > 0

@@ -24,8 +24,8 @@ dialect_of :: #force_inline proc "contextless" (opts: Options) -> tape.Yaml_Dial
 }
 
 @(private)
-effective_spec_dialect :: #force_inline proc "contextless" (spec: Spec, dialect: tape.Yaml_Dialect) -> Spec {
-	if spec == .Yaml_1_2 && dialect == .Yaml_1_1 {
+effective_spec_yaml :: #force_inline proc "contextless" (spec: Spec, y: tape.Yaml_Options) -> Spec {
+	if spec == .Yaml_1_2 && y.dialect == .Yaml_1_1 && !y.no_merge {
 		return .Yaml_Merge
 	}
 	return spec
@@ -33,7 +33,8 @@ effective_spec_dialect :: #force_inline proc "contextless" (spec: Spec, dialect:
 
 @(private)
 effective_spec :: #force_inline proc "contextless" (spec: Spec, opts: Options) -> Spec {
-	return effective_spec_dialect(spec, dialect_of(opts))
+	y, _ := opts.format.(tape.Yaml_Options)
+	return effective_spec_yaml(spec, y)
 }
 
 // Central base Format_Id for YAML specs (14..15: Yaml_1_2, Yaml_Merge).

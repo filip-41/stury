@@ -138,19 +138,57 @@ Json_Schema_Ext :: struct {
 	schema_uri: string,
 }
 
+Sql_Cmp_Op :: enum u8 { Eq, Neq, Lt, Lte, Gt, Gte }
+
+Sql_Check :: struct {
+	lhs: string,
+	rhs: string,
+	op:  Sql_Cmp_Op,
+}
+
 Sql_Table_Ext :: struct {
 	schema_name: string,
 	table_name:  string,
+	checks:      []Sql_Check,
+}
+
+Xml_Ns_Rule :: enum u8 {
+	Any,   // `##any` (zero-value safe)
+	Other, // `##other` (non-empty and != `target_namespace`)
+	List,  // explicit allowed namespace URIs (`""` represents `##local`)
+}
+
+Xml_Process_Contents :: enum u8 {
+	Skip,   // accept if namespace matches (zero-value safe, also DTD `ANY`)
+	Lax,    // validate if a matching global declaration exists, else accept
+	Strict, // require a matching global declaration and validate against it
+}
+
+Xml_Wildcard :: struct {
+	ns_rule: Xml_Ns_Rule,
+	process: Xml_Process_Contents,
+	ns_list: []string,
+}
+
+Xml_Global_Decl :: struct {
+	name: string,
+	node: Node_Index,
+}
+
+Xml_Attr_Wildcard :: struct {
+	object:   i32, // index into `Description.objects` for the attribute object
+	wildcard: Xml_Wildcard,
 }
 
 // One symbol position in an ordered XML content model (Glushkov NFA or flat linear sequence).
 Xml_Particle :: struct {
-	name:        string, // child element local name (empty when `is_any` is true)
-	follow_mask: u64,    // Glushkov mode: bitmask of reachable next positions
-	min_occ:     u32,    // Linear mode: minimum consecutive occurrences of this element
-	max_occ:     u32,    // Linear mode: maximum consecutive occurrences (`max(u32)` = unbounded)
-	prev_req:    i32,    // Linear mode: index of last required element before this slot (`-1` if none)
-	is_any:      bool,   // Glushkov mode: true for `xs:any` wildcard position
+	name:        string,       // child element local name (empty when `is_any` is true)
+	follow_mask: u64,          // Glushkov mode: bitmask of reachable next positions
+	wildcard:    Xml_Wildcard, // Glushkov mode: namespace & processContents when `is_any` is true
+	min_occ:     u32,          // Linear mode: minimum consecutive occurrences of this element
+	max_occ:     u32,          // Linear mode: maximum consecutive occurrences (`max(u32)` = unbounded)
+	prev_req:    i32,          // Linear mode: index of last required element before this slot (`-1` if none)
+	is_any:      bool,         // Glushkov mode: true for `xs:any` wildcard position
 }
 
 // Ordered child-element content model for one `Description.objects` index.
@@ -170,6 +208,20 @@ Xml_Content_Model :: struct {
 Xml_Schema_Ext :: struct {
 	target_namespace: string,
 	content_models:   []Xml_Content_Model,
+	attr_wildcards:   []Xml_Attr_Wildcard,
+	global_elements:  []Xml_Global_Decl,
+	global_attrs:     []Xml_Global_Decl,
+}
+
+@(require_results)
+xml_wildcard_equal :: proc "contextless" (a, b: Xml_Wildcard) -> bool {
+	if a.ns_rule != b.ns_rule || a.process != b.process || len(a.ns_list) != len(b.ns_list) {
+		return false
+	}
+	for s, i in a.ns_list {
+		if s != b.ns_list[i] { return false }
+	}
+	return true
 }
 
 // Returns the ordered `Xml_Content_Model` attached to `Description.objects[obj_idx]`, if any.
@@ -204,6 +256,9 @@ xml_content_model_equal :: proc "contextless" (a, b: ^Xml_Content_Model) -> bool
 	for pa, i in a.particles {
 		pb := b.particles[i]
 		if pa.is_any != pb.is_any || pa.name != pb.name || pa.follow_mask != pb.follow_mask {
+			return false
+		}
+		if pa.is_any && !xml_wildcard_equal(pa.wildcard, pb.wildcard) {
 			return false
 		}
 	}
@@ -318,11 +373,23 @@ description_destroy :: proc(d: ^Description) {
 		if raw_data(x.target) != nil { delete(x.target, a) }
 	}
 	for &v in d.owned_values { value_destroy(&v, a) }
-	if xext, is_xml := d.ext.(Xml_Schema_Ext); is_xml {
-		for cm in xext.content_models {
+	#partial switch ext in d.ext {
+	case Sql_Table_Ext:
+		if raw_data(ext.checks) != nil { delete(ext.checks, a) }
+	case Xml_Schema_Ext:
+		for cm in ext.content_models {
+			for pt in cm.particles {
+				if raw_data(pt.wildcard.ns_list) != nil { delete(pt.wildcard.ns_list, a) }
+			}
 			if raw_data(cm.particles) != nil { delete(cm.particles, a) }
 		}
-		if raw_data(xext.content_models) != nil { delete(xext.content_models, a) }
+		if raw_data(ext.content_models) != nil { delete(ext.content_models, a) }
+		for aw in ext.attr_wildcards {
+			if raw_data(aw.wildcard.ns_list) != nil { delete(aw.wildcard.ns_list, a) }
+		}
+		if raw_data(ext.attr_wildcards) != nil { delete(ext.attr_wildcards, a) }
+		if raw_data(ext.global_elements) != nil { delete(ext.global_elements, a) }
+		if raw_data(ext.global_attrs) != nil { delete(ext.global_attrs, a) }
 	}
 	if cap(d.owned_values) > 0 { delete(d.owned_values) }
 	if cap(d.bases) > 0 { delete(d.bases) }

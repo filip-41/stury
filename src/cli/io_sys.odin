@@ -6,6 +6,7 @@ import "core:fmt"
 import "core:io"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "stury:engine"
 import "stury:lib/core/tape"
 
@@ -31,10 +32,11 @@ Out_Stream :: struct {
 	reported:      bool,
 	io_err:        io.Error,
 	os_err:        os.Error,
-	wrote_flag:    ^bool,
-	file_label:    string,
-	color_label:   bool,
-	open_line:     bool,
+	wrote_flag:      ^bool,
+	budget_exceeded: ^i32,
+	file_label:      string,
+	color_label:     bool,
+	open_line:       bool,
 }
 
 out_stream_init :: proc(s: ^Out_Stream, w: io.Writer, unbuffered := false, color_label := false, wrote_flag: ^bool = nil) {
@@ -223,6 +225,15 @@ report_stdout_error :: proc(stderr_w: io.Writer, err: io.Error) -> int {
 }
 
 report_out_stream_error :: proc(osink: ^Out_Stream, stderr_w: io.Writer) -> int {
+	if osink != nil && osink.budget_exceeded != nil && sync.atomic_load(osink.budget_exceeded) != 0 {
+		if !osink.reported {
+			osink.reported = true
+			if stderr_w.procedure != nil {
+				fmt.wprintln(stderr_w, "stury: budget exceeded: Exceeds the memory limit (--max-memory)")
+			}
+		}
+		return EXIT_RUNTIME
+	}
 	if osink != nil && !osink.reported {
 		osink.reported = true
 		if osink.os_err != nil {
@@ -305,7 +316,7 @@ detect_file_spec :: proc(o: ^Options, path: string, alloc := context.allocator) 
 }
 
 // Attaches format-specific read options only to matching format families.
-read_opts_of :: proc(o: ^Options, sp: engine.Spec, runner: ^tape.Runner) -> tape.Options {
+read_opts_of :: proc(o: ^Options, sp: engine.Spec, runner: ^tape.Runner, xml_transcoded := false) -> tape.Options {
 	ro := tape.Options{budget = o.budget, dups = o.dups, runner = runner}
 	e, ok := engine.entry_of_spec(sp)
 	if !ok {
@@ -318,8 +329,8 @@ read_opts_of :: proc(o: ^Options, sp: engine.Spec, runner: ^tape.Runner) -> tape
 		if o.dsv_in_set || o.infer { ro.format = o.dsv_in }
 		ro.tolerate = o.dsv_tolerate
 	case .Xml:
-		xo := tape.Xml_Options{infer = o.infer, arrays = .Always if o.xml_arrays == .Always else .Auto}
-		if xo.infer || xo.arrays != .Auto { ro.format = xo }
+		xo := tape.Xml_Options{infer = o.infer, arrays = .Always if o.xml_arrays == .Always else .Auto, transcoded = xml_transcoded}
+		if xo.infer || xo.arrays != .Auto || xo.transcoded { ro.format = xo }
 		ro.tolerate = o.xml_tolerate
 	case .Html:
 		if o.infer { ro.format = tape.Xml_Options{infer = true} }

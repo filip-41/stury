@@ -172,6 +172,82 @@ exprs_structurally_equal :: proc(a, b: ^Expr, depth, max_depth: int) -> bool {
 }
 
 @(private = "file")
+expr_in_select_items :: proc(stmt: ^Select_Stmt, e: ^Expr, max_depth: int) -> bool {
+	for item in stmt.items {
+		if item.kind == .Expr && exprs_structurally_equal(item.expr, e, 0, max_depth) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+validate_distinct_order_expr :: proc(a: ^Analyzer, stmt: ^Select_Stmt, e: ^Expr, depth: int) {
+	if e == nil || a.err.kind != .None {
+		return
+	}
+	if depth > a.max_depth {
+		a_fail(a, .Depth, e.offset, "maximum expression depth exceeded")
+		return
+	}
+	if expr_in_select_items(stmt, e, a.max_depth) {
+		return
+	}
+	switch e.kind {
+	case .Literal, .Param:
+	case .Path:
+		if e.alias_ref >= 0 || e.is_outer {
+			return
+		}
+		if e.table_idx >= 0 {
+			for item in stmt.items {
+				if item.kind == .Table_Star && item.table_idx == e.table_idx {
+					return
+				}
+			}
+		}
+		a_fail(a, .Semantic, e.offset, "ORDER BY expressions must appear in SELECT list when using DISTINCT")
+	case .Unary, .Is_Null, .Is_Bool, .Cast:
+		validate_distinct_order_expr(a, stmt, e.a, depth + 1)
+	case .Binary, .Like:
+		validate_distinct_order_expr(a, stmt, e.a, depth + 1)
+		validate_distinct_order_expr(a, stmt, e.b, depth + 1)
+	case .Between:
+		validate_distinct_order_expr(a, stmt, e.a, depth + 1)
+		validate_distinct_order_expr(a, stmt, e.b, depth + 1)
+		validate_distinct_order_expr(a, stmt, e.c, depth + 1)
+	case .In_List:
+		validate_distinct_order_expr(a, stmt, e.a, depth + 1)
+		for item in e.list {
+			validate_distinct_order_expr(a, stmt, item, depth + 1)
+		}
+	case .Case:
+		validate_distinct_order_expr(a, stmt, e.a, depth + 1)
+		for w in e.whens {
+			validate_distinct_order_expr(a, stmt, w.cond, depth + 1)
+			validate_distinct_order_expr(a, stmt, w.then, depth + 1)
+		}
+		validate_distinct_order_expr(a, stmt, e.b, depth + 1)
+	case .Call:
+		if e.over != nil || is_agg_func(e.func_kind) {
+			a_fail(a, .Semantic, e.offset, "ORDER BY expressions must appear in SELECT list when using DISTINCT")
+			return
+		}
+		for arg in e.list {
+			validate_distinct_order_expr(a, stmt, arg, depth + 1)
+		}
+	case .Embed, .Array_Embed, .Exists_Embed:
+		if e.a == nil {
+			a_fail(a, .Semantic, e.offset, "ORDER BY expressions must appear in SELECT list when using DISTINCT")
+			return
+		}
+		validate_distinct_order_expr(a, stmt, e.a, depth + 1)
+	case .Subquery, .In_Subquery, .Exists_Subquery:
+		a_fail(a, .Semantic, e.offset, "ORDER BY expressions must appear in SELECT list when using DISTINCT")
+	}
+}
+
+@(private = "file")
 expr_in_group_by :: proc(stmt: ^Select_Stmt, e: ^Expr, max_depth: int) -> bool {
 	for ge in stmt.group_by {
 		if exprs_structurally_equal(ge, e, 0, max_depth) {
@@ -600,7 +676,7 @@ split_join_where :: proc(a: ^Analyzer, stmt: ^Select_Stmt) {
 }
 
 @(private)
-desugar_using_join :: proc(a: ^Analyzer, j: ^Join_Clause, right_idx: int) {
+desugar_using_join :: proc(a: ^Analyzer, prev_joins: []Join_Clause, j: ^Join_Clause, right_idx: int) {
 	if len(j.using_cols) == 0 {
 		return
 	}
@@ -629,7 +705,15 @@ desugar_using_join :: proc(a: ^Analyzer, j: ^Join_Clause, right_idx: int) {
 		}
 		// Match left side (table 0 when single left table, else unqualified across 0..<right_idx).
 		left_ti := 0 if right_idx == 1 else -1
-		le^ = {kind = .Path, offset = j.offset, parts = lparts, table_idx = left_ti, steps = lsteps, alias_ref = -1, agg_idx = -1, win_idx = -1, embed_idx = -1}
+		left_umask := u64(0)
+		if left_ti < 0 {
+			for pj, pji in prev_joins {
+				if pji + 1 < 64 && in_name_list_fold(pj.using_cols, col) {
+					left_umask |= u64(1) << uint(pji + 1)
+				}
+			}
+		}
+		le^ = {kind = .Path, offset = j.offset, parts = lparts, table_idx = left_ti, using_mask = left_umask, steps = lsteps, alias_ref = -1, agg_idx = -1, win_idx = -1, embed_idx = -1}
 		re^ = {kind = .Path, offset = j.offset, parts = rparts, table_idx = right_idx, steps = rsteps, alias_ref = -1, agg_idx = -1, win_idx = -1, embed_idx = -1}
 		eq^ = {kind = .Binary, offset = j.offset, binary_op = .Eq, a = le, b = re, table_idx = -1, alias_ref = -1, agg_idx = -1, win_idx = -1, embed_idx = -1}
 		if cur == nil {

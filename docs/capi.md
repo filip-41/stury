@@ -321,7 +321,7 @@ finally:
     lib.stury_arena_free(arena)
 ```
 
-For full C and Python bindings covering every exported symbol, see [c_consumer_test.c](../tools/capi_smoke/c_consumer_test.c) and [test_pystury.py](../tools/capi_smoke/test_pystury.py).
+For C and Python `ctypes` smoke tests and usage examples exercising the core C ABI (documents, queries, schemas, overlays, plus C coverage of HTML rewriting, XPath, and Zstd), see [c_consumer_test.c](../tools/capi_smoke/c_consumer_test.c) and [test_pystury.py](../tools/capi_smoke/test_pystury.py). There is no packaged Python wheel or `import stury` wrapper; load `libstury` directly via `ctypes`.
 
 ## See also
 

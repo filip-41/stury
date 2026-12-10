@@ -2,6 +2,10 @@ package xsd_test
 
 import "core:strings"
 import "core:testing"
+import "stury:formats/xml"
+import "stury:lib/core/tape"
+import "stury:lib/schema/check"
+import "stury:lib/schema/schema"
 import "stury:lib/schema/xsd"
 import "stury:testkit/util"
 
@@ -29,7 +33,7 @@ xsd_empty_elements_nillable_and_mixed :: proc(t: ^testing.T) {
 	c2 := must_compile_xsd(t, `
 	<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
 		<xs:element name="box">
-			<xs:complexType><xs:sequence><xs:any minOccurs="0" maxOccurs="unbounded"/></xs:sequence></xs:complexType>
+			<xs:complexType><xs:sequence><xs:any minOccurs="0" maxOccurs="unbounded" processContents="lax"/></xs:sequence></xs:complexType>
 		</xs:element>
 	</xs:schema>`)
 	defer destroy(c2)
@@ -1116,4 +1120,224 @@ xsd_pattern_particle_attr_ns_and_budget_edges :: proc(t: ^testing.T) {
 	defer destroy(c_deep)
 	expect_xml(t, c_deep, `<r><a>1</a><b>2</b></r>`, true)
 	expect_xml(t, c_deep, `<r><b>2</b><a>1</a></r>`, false)
+}
+
+@(test)
+xsd_wildcards_and_root_candidates :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	// 1. Multi-root XSD populates `meta.root_candidates == 2`; referenced child global leaves `root_candidates == 1`.
+	{
+		c2 := must_compile_xsd(t, `
+		<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+			<xs:element name="alpha" type="xs:string"/>
+			<xs:element name="beta" type="xs:integer"/>
+		</xs:schema>`)
+		defer destroy(c2)
+		testing.expect_value(t, c2.meta.root_candidates, 2)
+
+		c1 := must_compile_xsd(t, `
+		<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+			<xs:element name="parent">
+				<xs:complexType><xs:sequence><xs:element ref="child"/></xs:sequence></xs:complexType>
+			</xs:element>
+			<xs:element name="child" type="xs:string"/>
+		</xs:schema>`)
+		defer destroy(c1)
+		testing.expect_value(t, c1.meta.root_candidates, 1)
+	}
+
+	// 2. Invalid `processContents` on `<xs:any>` and `<xs:anyAttribute>` fails with `.Syntax`.
+	{
+		c_bad1, err1 := compile_xsd(transmute([]u8)string(`
+		<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+			<xs:element name="r"><xs:complexType><xs:sequence><xs:any processContents="bogus"/></xs:sequence></xs:complexType></xs:element>
+		</xs:schema>`))
+		testing.expect(t, c_bad1 == nil)
+		testing.expect_value(t, err1.kind, xsd.Error_Kind.Syntax)
+		xsd.error_destroy(&err1)
+
+		c_bad2, err2 := compile_xsd(transmute([]u8)string(`
+		<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+			<xs:element name="r"><xs:complexType><xs:anyAttribute processContents="bogus"/></xs:complexType></xs:element>
+		</xs:schema>`))
+		testing.expect(t, c_bad2 == nil)
+		testing.expect_value(t, err2.kind, xsd.Error_Kind.Syntax)
+		xsd.error_destroy(&err2)
+	}
+
+	// 3. `namespace="urn:foo"` with `strict` (default), `lax`, and `skip`.
+	{
+		c_strict := must_compile_xsd(t, `
+		<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:foo" xmlns:tns="urn:foo">
+			<xs:element name="box">
+				<xs:complexType><xs:sequence><xs:any namespace="urn:foo" processContents="strict" minOccurs="0" maxOccurs="unbounded"/></xs:sequence></xs:complexType>
+			</xs:element>
+			<xs:element name="num" type="xs:integer"/>
+		</xs:schema>`)
+		defer destroy(c_strict)
+		expect_xml(t, c_strict, `<box xmlns="urn:foo"><num>42</num></box>`, true)
+		expect_xml(t, c_strict, `<box xmlns="urn:foo"><num>not-an-int</num></box>`, false)
+		expect_xml(t, c_strict, `<box xmlns="urn:foo"><z/></box>`, false)
+		expect_xml(t, c_strict, `<box xmlns="urn:foo"><u:z xmlns:u="urn:foo"/></box>`, false)
+		expect_xml(t, c_strict, `<box xmlns="urn:foo"><z xmlns=""/></box>`, false)
+		expect_xml(t, c_strict, `<box xmlns="urn:foo"><o:num xmlns:o="urn:other">42</o:num></box>`, false)
+
+		c_lax := must_compile_xsd(t, `
+		<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:foo">
+			<xs:element name="box">
+				<xs:complexType><xs:sequence><xs:any namespace="urn:foo" processContents="lax" minOccurs="0" maxOccurs="unbounded"/></xs:sequence></xs:complexType>
+			</xs:element>
+			<xs:element name="num" type="xs:integer"/>
+		</xs:schema>`)
+		defer destroy(c_lax)
+		expect_xml(t, c_lax, `<box xmlns="urn:foo"><num>42</num></box>`, true)
+		expect_xml(t, c_lax, `<box xmlns="urn:foo"><num>bad</num></box>`, false)
+		expect_xml(t, c_lax, `<box xmlns="urn:foo"><u:z xmlns:u="urn:foo">anything</u:z></box>`, true)
+		expect_xml(t, c_lax, `<box xmlns="urn:foo"><o:z xmlns:o="urn:other"/></box>`, false)
+
+		c_skip := must_compile_xsd(t, `
+		<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:foo">
+			<xs:element name="box">
+				<xs:complexType><xs:sequence><xs:any namespace="urn:foo" processContents="skip" minOccurs="0" maxOccurs="unbounded"/></xs:sequence></xs:complexType>
+			</xs:element>
+			<xs:element name="num" type="xs:integer"/>
+		</xs:schema>`)
+		defer destroy(c_skip)
+		expect_xml(t, c_skip, `<box xmlns="urn:foo"><num>even-non-int</num></box>`, true)
+		expect_xml(t, c_skip, `<box xmlns="urn:foo"><o:z xmlns:o="urn:other"/></box>`, false)
+	}
+
+	// 4. `##other`, `##local`, and `##targetNamespace` on `<xs:any>`.
+	{
+		c_other := must_compile_xsd(t, `
+		<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:main">
+			<xs:element name="r">
+				<xs:complexType><xs:sequence><xs:any namespace="##other" processContents="skip" minOccurs="0" maxOccurs="unbounded"/></xs:sequence></xs:complexType>
+			</xs:element>
+		</xs:schema>`)
+		defer destroy(c_other)
+		expect_xml(t, c_other, `<r xmlns="urn:main"><ext:x xmlns:ext="urn:ext">ok</ext:x></r>`, true)
+		expect_xml(t, c_other, `<r xmlns="urn:main"><same/></r>`, false)
+		expect_xml(t, c_other, `<r xmlns="urn:main"><local xmlns=""/></r>`, false)
+
+		c_local := must_compile_xsd(t, `
+		<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:main">
+			<xs:element name="r">
+				<xs:complexType><xs:sequence><xs:any namespace="##local" processContents="skip" minOccurs="0" maxOccurs="unbounded"/></xs:sequence></xs:complexType>
+			</xs:element>
+		</xs:schema>`)
+		defer destroy(c_local)
+		expect_xml(t, c_local, `<r xmlns="urn:main"><local xmlns=""/></r>`, true)
+		expect_xml(t, c_local, `<r xmlns="urn:main"><same/></r>`, false)
+		expect_xml(t, c_local, `<r xmlns="urn:main"><ext:x xmlns:ext="urn:ext"/></r>`, false)
+
+		c_tns := must_compile_xsd(t, `
+		<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:main">
+			<xs:element name="r">
+				<xs:complexType><xs:sequence><xs:any namespace="##targetNamespace" processContents="skip" minOccurs="0" maxOccurs="unbounded"/></xs:sequence></xs:complexType>
+			</xs:element>
+		</xs:schema>`)
+		defer destroy(c_tns)
+		expect_xml(t, c_tns, `<r xmlns="urn:main"><ok/></r>`, true)
+		expect_xml(t, c_tns, `<r xmlns="urn:main"><local xmlns=""/></r>`, false)
+		expect_xml(t, c_tns, `<r xmlns="urn:main"><ext:x xmlns:ext="urn:ext"/></r>`, false)
+	}
+
+	// 5. `<xs:anyAttribute>` with `namespace` and `processContents` (`strict`, `lax`, `skip`).
+	{
+		c_aa_other := must_compile_xsd(t, `
+		<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:main">
+			<xs:element name="r">
+				<xs:complexType>
+					<xs:anyAttribute namespace="##other" processContents="skip"/>
+				</xs:complexType>
+			</xs:element>
+		</xs:schema>`)
+		defer destroy(c_aa_other)
+		expect_xml(t, c_aa_other, `<r xmlns="urn:main" xmlns:ext="urn:ext" ext:flag="1"/>`, true)
+		expect_xml(t, c_aa_other, `<r xmlns="urn:main" unprefixed="1"/>`, false)
+		expect_xml(t, c_aa_other, `<r xmlns="urn:main" xmlns:m="urn:main" m:same="1"/>`, false)
+
+		c_aa_strict := must_compile_xsd(t, `
+		<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+			<xs:attribute name="ver" type="xs:integer"/>
+			<xs:element name="r">
+				<xs:complexType>
+					<xs:anyAttribute namespace="##local" processContents="strict"/>
+				</xs:complexType>
+			</xs:element>
+		</xs:schema>`)
+		defer destroy(c_aa_strict)
+		expect_xml(t, c_aa_strict, `<r ver="3"/>`, true)
+		expect_xml(t, c_aa_strict, `<r ver="abc"/>`, false)
+		expect_xml(t, c_aa_strict, `<r undeclared="1"/>`, false)
+
+		c_aa_lax := must_compile_xsd(t, `
+		<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+			<xs:attribute name="ver" type="xs:integer"/>
+			<xs:element name="r">
+				<xs:complexType>
+					<xs:anyAttribute namespace="##local" processContents="lax"/>
+				</xs:complexType>
+			</xs:element>
+		</xs:schema>`)
+		defer destroy(c_aa_lax)
+		expect_xml(t, c_aa_lax, `<r ver="3" extra="anything"/>`, true)
+		expect_xml(t, c_aa_lax, `<r ver="bad"/>`, false)
+		expect_xml(t, c_aa_lax, `<r xmlns:ext="urn:ext" ext:a="1"/>`, false)
+	}
+}
+
+@(test)
+xsd_sample_emits_valid_xml_with_ns_and_attrs :: proc(t: ^testing.T) {
+	util.deadline(t)
+	c := must_compile_xsd(t, `
+	<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:example:order">
+		<xs:element name="order">
+			<xs:complexType>
+				<xs:sequence>
+					<xs:element name="customer" type="xs:string"/>
+					<xs:element name="item" maxOccurs="unbounded">
+						<xs:complexType>
+							<xs:simpleContent>
+								<xs:extension base="xs:string">
+									<xs:attribute name="sku" type="xs:string" use="required"/>
+									<xs:attribute name="qty" type="xs:integer" use="required"/>
+								</xs:extension>
+							</xs:simpleContent>
+						</xs:complexType>
+					</xs:element>
+				</xs:sequence>
+				<xs:attribute name="id" type="xs:integer" use="required"/>
+			</xs:complexType>
+		</xs:element>
+	</xs:schema>`)
+	defer destroy(c)
+
+	docs, serr := schema.sample(&c.description, {seed = 7, count = 3})
+	testing.expect_value(t, serr.kind, schema.Error_Kind.None)
+	defer {
+		for &d in docs { tape.destroy_document(&d) }
+		delete(docs)
+	}
+	testing.expect_value(t, len(docs), 3)
+
+	for &d in docs {
+		// Direct document check passes (activates `h.xml_active` & `h.is_xml`).
+		dres := check.check_document(&d, &c.plan)
+		testing.expectf(t, dres.valid, "direct check_document failed: %v %s %s", dres.err.kind, dres.err.keyword, dres.err.instance_location)
+		check.result_destroy(&dres)
+
+		// Round-tripped XML bytes via `xml.write` pass both streaming & document XSD validation.
+		xml_bytes, _, werr := xml.write(&d)
+		testing.expectf(t, werr == nil, "xml.write failed: %v", werr)
+		defer delete(xml_bytes)
+		xml_str := string(xml_bytes)
+		testing.expectf(t, strings.contains(xml_str, `xmlns="urn:example:order"`), "missing targetNamespace xmlns in %s", xml_str)
+		testing.expectf(t, strings.contains(xml_str, `id="`), "missing required root attr id in %s", xml_str)
+		testing.expectf(t, strings.contains(xml_str, `sku="`), "missing required item attr sku in %s", xml_str)
+		testing.expectf(t, strings.contains(xml_str, `qty="`), "missing required item attr qty in %s", xml_str)
+		expect_xml(t, c, xml_str, true)
+	}
 }

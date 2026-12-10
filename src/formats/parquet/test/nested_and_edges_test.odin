@@ -8,6 +8,7 @@ import "stury:host"
 import "stury:formats/json"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
+import "stury:lib/query"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
 import "stury:formats/parquet"
@@ -79,7 +80,7 @@ tw_fstr :: proc(buf: ^[dynamic]u8, last: ^i16, fid: i16, s: string) {
 	tw_str(buf, s)
 }
 
-@(private = "file")
+@(private)
 tw_bool :: proc(buf: ^[dynamic]u8, last: ^i16, fid: i16, v: bool) {
 	tw_fh(buf, last, fid, 1 if v else 2)
 }
@@ -151,7 +152,7 @@ make_snappy_block :: proc(raw: []u8, alloc := context.allocator) -> []u8 {
 	return out[:]
 }
 
-@(private = "file")
+@(private)
 make_rle_u32 :: proc(vals: []u32, bw: u8, alloc := context.allocator) -> []u8 {
 	out := make([dynamic]u8, alloc)
 	if bw == 0 || len(vals) == 0 {
@@ -194,7 +195,7 @@ append_f32le :: proc(buf: ^[dynamic]u8, v: f32) {
 	append_u32le(buf, transmute(u32)v)
 }
 
-@(private = "file")
+@(private)
 Raw_Column_Spec :: struct {
 	elem:       parquet.Schema_Element,
 	path:       []string,
@@ -389,7 +390,7 @@ make_dict_page :: proc(payload: []u8, codec: parquet.Compression_Codec, num_valu
 	return out[:]
 }
 
-@(private = "file")
+@(private)
 assemble_parquet_file :: proc(
 	schema: []parquet.Schema_Element,
 	num_rows: i64,
@@ -3012,6 +3013,59 @@ parquet_parallel_write_byte_for_byte_parity :: proc(t: ^testing.T) {
 			}
 		}
 	}
+}
+
+@(test)
+parquet_decimal128_and_decimal256_exact_json_and_query_write :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	schema := []parquet.Schema_Element{
+		{name = "schema", repetition = .None, converted = .None, num_children = 2, has_children = true},
+		{name = "d128", has_type = true, phys_type = .Fixed_Len_Byte_Array, type_length = 16, repetition = .Required, converted = .Decimal, precision = 17, scale = 4, logical = {kind = .Decimal, precision = 17, scale = 4}},
+		{name = "d256", has_type = true, phys_type = .Fixed_Len_Byte_Array, type_length = 32, repetition = .Required, converted = .Decimal, precision = 45, scale = 10, logical = {kind = .Decimal, precision = 45, scale = 10}},
+	}
+	src_json := `[{"d128":1234567890123.4567,"d256":12345678901234567890123456789012345.1234567890},{"d128":-1234567890123.4567,"d256":-98765432109876543210987654321098765.0987654321}]`
+	jdoc, jerr := json.build(transmute([]u8)src_json)
+	testing.expect_value(t, jerr, nil)
+	defer tape.destroy(&jdoc)
+
+	pq, _, werr := parquet.write(&jdoc, .Parquet, {}, {schema = schema})
+	testing.expectf(t, werr == nil, "parquet.write decimal128/256 failed: %v", werr)
+	defer delete(pq)
+
+	testing.expect_value(t, parquet.validate(pq), nil)
+	pdoc, berr := parquet.build(pq)
+	testing.expectf(t, berr == nil, "parquet.build decimal128/256 failed: %v", berr)
+	defer tape.destroy(&pdoc)
+
+	// Verify exact decimal digits via `json.write` (no f64 double rounding).
+	jout, _, jwerr := json.write(&pdoc)
+	testing.expect_value(t, jwerr, nil)
+	defer delete(jout)
+	testing.expect_value(t, string(jout), src_json)
+
+	// Verify exact decimal digits via `query.write_json` (`BINARY_NUM_TEXT` flag).
+	h: query.Heap
+	query.heap_init(&h, context.allocator)
+	defer query.heap_destroy(&h)
+	val, vs := query.document_value(&h, pdoc, false)
+	testing.expect_value(t, vs, query.Status.Ok)
+	defer query.release(&h, val)
+	qbuf := make([dynamic]u8)
+	defer delete(qbuf)
+	testing.expect_value(t, query.write_json(&h, &qbuf, val), query.Status.Ok)
+	testing.expect_value(t, string(qbuf[:]), src_json)
+
+	// Verify `from_rules_description` picks FLBA(16) for p=17 and FLBA(32) for p=45.
+	desc, derr := parquet.to_rules_description(schema)
+	testing.expect_value(t, derr, nil)
+	defer rules.description_destroy(&desc)
+	rt, rterr := parquet.from_rules_description(&desc)
+	testing.expect_value(t, rterr, nil)
+	defer parquet.destroy_schema_elements(rt)
+	testing.expect_value(t, len(rt), 3)
+	testing.expect_value(t, rt[1].phys_type, parquet.Physical_Type.Int64) // p=17 <= 18 -> Int64
+	testing.expect_value(t, rt[2].phys_type, parquet.Physical_Type.Fixed_Len_Byte_Array)
+	testing.expect_value(t, rt[2].type_length, i32(32)) // p=45 > 38 -> FLBA(32)
 }
 
 @(private = "file")

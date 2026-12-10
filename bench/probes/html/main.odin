@@ -526,7 +526,7 @@ run_query_css_group :: proc() {
 			probe_fail("html probe: build foreign for css failed: %v", err)
 		}
 		defer html.destroy(&doc)
-		sel, serr := html.compile(`figure.diagram svg[viewbox] g > circle.dot`)
+		sel, serr := html.compile(`figure.diagram svg[viewBox] g > circle.dot`)
 		if serr != nil {
 			probe_fail("html probe: css compile failed: %v", serr)
 		}

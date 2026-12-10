@@ -347,7 +347,7 @@ exec_records_find_whole :: proc(
 			doc, berr := build(raw, dec.spec, rec_ro, opts.allocator)
 			if berr != nil {
 				bad := r_info
-				bad.err = berr
+				bad.err = adjust_err_offset(berr, r_info.lo)
 				if !handle_bad_record(opts, src, bad, &res) {
 					return res
 				}
@@ -379,7 +379,7 @@ can_build_single_record :: proc "contextless" (dec: ^Decision, raw: []u8) -> boo
 exec_single_record_whole :: proc(dec: ^Decision, raw: []u8, meta: Record_Meta, opts: ^Exec_Options) -> Exec_Result {
 	doc, err := build(raw, dec.spec, build_tape_opts(opts, allow_parallel = false), opts.allocator)
 	if err != nil {
-		return {err = .No_Memory if is_alloc_err(err) else .Read_Error, read_err = err}
+		return {err = .No_Memory if is_alloc_err(err) else .Read_Error, read_err = adjust_err_offset(err, meta.lo)}
 	}
 	defer tape.destroy(&doc)
 	return eval_or_emit_doc(&doc, meta, opts)

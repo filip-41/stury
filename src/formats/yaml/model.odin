@@ -31,7 +31,7 @@ load_raw :: #force_inline proc(
 	hook.probe_stack(READ_STACK)
 	lax := opts.budget.steps != 0
 	refuse := opts.dups == .Default || opts.dups == .Refuse
-	switch effective_spec_dialect(spec, yaml_opts.dialect) {
+	switch effective_spec_yaml(spec, yaml_opts) {
 	case .Yaml_1_2:   return load_as(mv, src, out, .Yaml_1_2, lax, refuse, sink, opts, yaml_opts, allocator)
 	case .Yaml_Merge: return load_as(mv, src, out, .Yaml_Merge, lax, refuse, sink, opts, yaml_opts, allocator)
 	}

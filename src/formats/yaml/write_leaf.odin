@@ -54,7 +54,7 @@ put_single_quoted_fast :: #force_inline proc(out: ^write.Out, body: string) #no_
 }
 
 @(private)
-put_key :: proc(l: ^Layout, key: tape.Node_Index, flow: bool) -> (explicit, ok: bool) {
+put_key :: proc(l: ^Layout, key, val: tape.Node_Index, flow: bool) -> (explicit, ok: bool) {
 	if intrinsics.expect(key == tape.NO_NODE, false) { return put_cell_key(l, flow) }
 	n := l.w.nodes[key]
 	if n.kind > .Plain || (l.dialect == .Failsafe && n.kind != .String && n.kind != .Plain) {
@@ -101,17 +101,22 @@ put_key :: proc(l: ^Layout, key: tape.Node_Index, flow: bool) -> (explicit, ok: 
 	explicit = len(text) > KEY_MAX
 	if explicit { put_str(l.out, "? ") }
 	keeps := tape.Style.None
-	if l.own && !l.opts.sort_keys {
-		if has_tag {
-			if n.kind == .String && text_style_of(n.spelling) != .Plain { keeps = text_style_of(n.spelling) }
-		} else if n.kind == .Number {
-			keeps = text_style_of(n.spelling) if number_is_quoted(Number_Spelling(n.spelling & tape.NUMBER_KIND)) else .Plain
-		} else if n.kind == .String && (n.spelling & tape.TEXT_STYLE) == 0 {
-			if l.dialect == .Failsafe || (l.dialect != .Yaml_1_1 && classify(transmute([]u8)text) == .Text) { keeps = .Plain }
-		} else {
-			keeps = text_style_of(n.spelling)
+	if l.own {
+		if !has_tag && n.kind == .String && (n.spelling & tape.TEXT_STYLE) == 0 {
+			if (l.dialect == .Yaml_1_1 && text == "<<" && val != tape.NO_NODE && (l.w.nodes[val].kind >= .Array || has_fact(l, val, .Alias))) ||
+				(!l.opts.sort_keys && (l.dialect == .Failsafe || (l.dialect != .Yaml_1_1 && classify(transmute([]u8)text) == .Text))) {
+				keeps = .Plain
+			}
+		} else if !l.opts.sort_keys {
+			if has_tag {
+				if n.kind == .String && text_style_of(n.spelling) != .Plain { keeps = text_style_of(n.spelling) }
+			} else if n.kind == .Number {
+				keeps = text_style_of(n.spelling) if number_is_quoted(Number_Spelling(n.spelling & tape.NUMBER_KIND)) else .Plain
+			} else {
+				keeps = text_style_of(n.spelling)
+			}
 		}
-	} else if !l.own && l.styled {
+	} else if l.styled {
 		keeps = kept_scalar_style(tape.style(l.w.doc, key))
 	}
 	shape, valid := shape_of(text, Place{flow = flow, key = true, ascii = l.opts.ascii, keeps = keeps})

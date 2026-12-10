@@ -23,12 +23,13 @@ Stream_Frame_State :: enum u8 {
 
 @(private)
 Stream_Frame :: struct {
-	is_obj:   bool,
-	index:    i64,
-	has_key:  bool,
-	key:      string,
-	has_elem: bool,
-	state:    Stream_Frame_State,
+	is_obj:    bool,
+	index:     i64,
+	has_key:   bool,
+	key:       string,
+	seen_keys: map[string]struct{},
+	has_elem:  bool,
+	state:     Stream_Frame_State,
 }
 
 @(private)
@@ -38,6 +39,7 @@ Json_Streamer :: struct {
 	seq:           bool,
 	stream_errors: bool,
 	skip_bad:      bool,
+	refuse_dups:   bool,
 	max_depth:     int,
 	display:       string,
 	stack:         [dynamic]Stream_Frame,
@@ -71,6 +73,7 @@ json_streamer_init :: proc(
 	seq, stream_errors, skip_bad: bool,
 	max_depth: int,
 	alloc: runtime.Allocator,
+	refuse_dups := false,
 ) {
 	js^ = {
 		bs            = bs,
@@ -78,6 +81,7 @@ json_streamer_init :: proc(
 		seq           = seq,
 		stream_errors = stream_errors,
 		skip_bad      = skip_bad,
+		refuse_dups   = refuse_dups,
 		max_depth     = max_depth if max_depth > 0 else int(tape.DEFAULT_DEPTH),
 		display       = display,
 		stack         = make([dynamic]Stream_Frame, 0, 16, alloc),
@@ -89,13 +93,26 @@ json_streamer_init :: proc(
 	}
 }
 
+@(private)
+js_destroy_frame :: proc(js: ^Json_Streamer, f: ^Stream_Frame) {
+	if f.has_key && f.key != "" {
+		delete(f.key, js.alloc)
+		f.key = ""
+	}
+	f.has_key = false
+	if f.seen_keys != nil {
+		for k in f.seen_keys {
+			delete(k, js.alloc)
+		}
+		delete(f.seen_keys)
+		f.seen_keys = nil
+	}
+}
+
 @(private = "file")
 json_streamer_clear_stack :: proc(js: ^Json_Streamer) {
 	for &f in js.stack {
-		if f.has_key && f.key != "" {
-			delete(f.key, js.alloc)
-			f.key = ""
-		}
+		js_destroy_frame(js, &f)
 	}
 	clear(&js.stack)
 }

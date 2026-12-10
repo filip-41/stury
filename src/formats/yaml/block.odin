@@ -33,6 +33,7 @@ Next :: enum u8 {
 	After,
 	Seq_Entry,
 	Map_Entry,
+	Map_Value,
 	Flow,
 }
 
@@ -365,6 +366,9 @@ read_blocks :: proc(p: ^Parser) -> bool #no_bounds_check {
 		case .Map_Entry:
 			p.next = .After
 			map_entry(p) or_return
+		case .Map_Value:
+			p.next = .After
+			map_value(p, p.blocks[p.blocks_n - 1].ind) or_return
 		case .Flow:
 			p.next = .After
 			read_flow(p) or_return
@@ -513,7 +517,8 @@ map_entry_after_colon :: #force_inline proc(p: ^Parser, ind: int, colon: u64) ->
 	}
 	p.pos = colon
 	if v >= n {
-		return map_value(p, ind)
+		p.next = .Map_Value
+		return true
 	}
 	switch c := src[v]; c {
 	case '\'', '"':
@@ -532,18 +537,21 @@ map_entry_after_colon :: #force_inline proc(p: ^Parser, ind: int, colon: u64) ->
 		return finish_line(p, true)
 	case:
 		if !plain_lead(c) {
-			return map_value(p, ind)
+			p.next = .Map_Value
+			return true
 		}
 	}
 	stop, end, at_eol_val, v_ascii := scan_plain_line(p, v + 1, false) or_return
 	if !at_eol_val && src[stop] == ':' {
-		return map_value(p, ind)
+		p.next = .Map_Value
+		return true
 	}
 	if at_eol_val && stop < n {
 		k := break_end(p, stop)
 		m := skip_spaces(p, k)
 		if m < n && (int(m - k) > ind && src[m] != '#' || is_white(src[m]) || is_break(src[m])) {
-			return map_value(p, ind)
+			p.next = .Map_Value
+			return true
 		}
 	}
 	vsp := tape.text_style_bits(.Plain) | (tape.SPELLING_ASCII if v_ascii else 0)

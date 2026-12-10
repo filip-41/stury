@@ -260,7 +260,10 @@ build_schema_tree :: proc(
 			if is_decimal_col(se) {
 				prec := effective_decimal_precision(se)
 				sc := effective_decimal_scale(se)
-				if prec <= 0 || prec > 38 || sc < -38 || sc > 38 {
+				if prec <= 0 || prec > 76 || sc < -76 || sc > 76 {
+					return {}, fault_at(0, .Bad_Schema)
+				}
+				if se.phys_type == .Fixed_Len_Byte_Array && (se.type_length <= 0 || se.type_length > 32) {
 					return {}, fault_at(0, .Bad_Schema)
 				}
 			}

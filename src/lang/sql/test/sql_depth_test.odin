@@ -963,4 +963,55 @@ sql_depth_edge_regressions :: proc(t: ^testing.T) {
 		aux_names = {"aux"},
 		aux_jsons = {`[{"dept":"a"},{"dept":"a"},{"dept":"b"}]`},
 	)
+
+	// S3-52(d): No-FROM scalar subquery over input emits 1 row on multi-row input.
+	eval_depth_case(
+		t,
+		`SELECT (SELECT MAX(a) FROM input) AS m`,
+		`[{"a":1},{"a":5},{"a":3}]`,
+		{`{"m":5}`},
+	)
+	eval_depth_case(
+		t,
+		`SELECT (SELECT COUNT(*) FROM input) AS c`,
+		`[{"a":1},{"a":5},{"a":3}]`,
+		{`{"c":3}`},
+	)
+
+	// S3-52(f): Recursive CTE honors `budget.depth` (both raising above default 1024 and tightening below).
+	{
+		p_rec, cerr := sql.compile(`WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 1200) SELECT COUNT(*) AS cnt FROM c`)
+		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		defer sql.destroy_compile_error(&cerr)
+		defer sql.destroy_program(p_rec)
+
+		h: query.Heap
+		query.heap_init(&h, context.allocator)
+		defer {
+			testing.expect_value(t, query.heap_live(&h), u64(0))
+			query.heap_destroy(&h)
+		}
+		d, derr := json.build(transmute([]u8)string(`[]`), .Json)
+		testing.expect(t, derr == nil)
+		root, rst := query.document_value(&h, d, true)
+		testing.expect_value(t, rst, query.Status.Ok)
+		defer query.release(&h, root)
+
+		col := Collected{h = &h, alloc = context.allocator}
+		col.rows.allocator = context.allocator
+		defer destroy_collected(&col)
+		end := sql.eval(p_rec, &h, root, collect_cb, &col, nil, {budget = {depth = 1500}})
+		testing.expect_value(t, end, sql.Run_End.Done)
+		testing.expect_value(t, len(col.rows), 1)
+		if len(col.rows) == 1 {
+			testing.expect_value(t, col.rows[0], `{"cnt":1200}`)
+		}
+	}
+	eval_depth_expect_end(
+		t,
+		`WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 10) SELECT COUNT(*) AS cnt FROM c`,
+		`[]`,
+		.Exceeded,
+		opts = {budget = {depth = 5}},
+	)
 }

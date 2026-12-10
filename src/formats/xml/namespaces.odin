@@ -143,7 +143,7 @@ attribute_scope :: #force_no_inline proc "contextless" (w: ^Walk($H, $LAX), name
 tokenized_bit :: #force_no_inline proc "contextless" (w: ^Walk($H, $LAX), e: u64, name: [^]u8, n: int) -> tape.Fact_Marks {
 	f := w.stack[e - 1]
 	a := attr_decl(&w.dtd.view, f.tag[1:][:f.name_n], name[:n])
-	return ATTR_MARK_TOKENIZED if a != nil && a.tokenized else {}
+	return ATTR_MARK_TOKENIZED if a != nil && .Tokenized in a.flags else {}
 }
 
 // Records the declaration the attribute `name` of `n` bytes makes, valued `value`, in the tag with `e` open elements.
@@ -155,7 +155,7 @@ declare :: proc "contextless" (w: ^Walk($H, $LAX), name: [^]u8, n: int, value: [
 	if w.dtd != nil {
 		f := w.stack[e - 1]
 		if a := attr_decl(&w.dtd.view, f.tag[1:][:f.name_n], name[:n]); a != nil {
-			tokenized = a.tokenized
+			tokenized = .Tokenized in a.flags
 		}
 	}
 	owned := 0
@@ -268,7 +268,7 @@ tag_names :: #force_no_inline proc "contextless" (w: ^Walk($H, $LAX), tag, tag_e
 		for i := dtd_find(&dtd.view, .Element, tag[1:][:n]); i != NO_DECL; i = dtd.attrs[i].next {
 			a := dtd.attrs[i]
 			name_at := raw_data(dtd.bytes[a.name_lo:])
-			if !a.defaulted || tag_has(w, name_at, u64(a.name_n)) {
+			if .Defaulted not_in a.flags || tag_has(w, name_at, u64(a.name_n)) {
 				continue
 			}
 			if kind, rule = expanded_add(w, &seen, name_at, int(a.name_n)); kind != .None {

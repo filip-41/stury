@@ -745,7 +745,7 @@ analyze_stmt :: proc(a: ^Analyzer, stmt: ^Select_Stmt, visible_ctes: []Cte, oute
 				a_fail(a, .Semantic, j.offset, "USING cannot be combined with UNNEST or LATERAL")
 				return
 			}
-			desugar_using_join(a, &j, ji + 1)
+			desugar_using_join(a, stmt.joins[:ji], &j, ji + 1)
 			if a.err.kind != .None {
 				return
 			}
@@ -903,6 +903,26 @@ analyze_stmt :: proc(a: ^Analyzer, stmt: ^Select_Stmt, visible_ctes: []Cte, oute
 				validate_grouped_expr(a, stmt, oi.expr, 0)
 				if a.err.kind != .None {
 					return
+				}
+			}
+		}
+	}
+
+	if stmt.is_distinct && len(stmt.order_by) > 0 {
+		has_star := false
+		for item in stmt.items {
+			if item.kind == .Star {
+				has_star = true
+				break
+			}
+		}
+		if !has_star {
+			for oi in stmt.order_by {
+				if oi.ordinal == 0 {
+					validate_distinct_order_expr(a, stmt, oi.expr, 0)
+					if a.err.kind != .None {
+						return
+					}
 				}
 			}
 		}

@@ -118,8 +118,12 @@ mat_emit_facts :: proc(cx: ^Mat_Cx, n: ^Edit_Node, has_n: bool, bn, out_node: ta
 				} else if bf.kind in tape.COMMENTS && allow_comment(bf.kind, opts.flags, is_root_val) {
 					docbuf.append_fact(&cx.buf, out_node, bf.kind, tape.fact_body(base, bf)) or_return
 				} else if bf.kind in MAT_TEXT_FACTS && !(replaced_val && bf.kind in (tape.Facts{.Anchor, .Alias})) {
-					// Leading XML misc facts belong outside a synthetic `<_>` wrapper, not inside its content.
+					// Leading XML misc facts belong outside a synthetic `<_>` wrapper, not inside its content;
+					// root directives (`---`, `...`, `%YAML`) stay outside an in-place root value splice.
 					if is_root_val && len(opts.wrap_key) > 0 && bf.kind in (tape.Facts{.Instruction, .Doctype, .Directive}) {
+						continue
+					}
+					if is_root_val && .Skip_Root_Directives in opts.flags && bf.kind == .Directive {
 						continue
 					}
 					if bf.kind in (tape.Facts{.Instruction, .Instruction_Foot, .Doctype, .Directive}) {

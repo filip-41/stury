@@ -153,8 +153,12 @@ load_aux_single_doc :: proc(b: ^Aux_Binding, entry: Format_Entry, s: Aux_Source,
 		if ser != nil {
 			return {err = .No_Memory if is_alloc_err(ser) else .Read_Error, read_err = ser}
 		}
-		b.kind, b.doc, b.partial, b.records = .Single_Doc, doc, true, 1
-		return {}
+		if aux_all_mismatched(&doc, aux_dem.paths) {
+			tape.destroy(&doc)
+		} else {
+			b.kind, b.doc, b.partial, b.records = .Single_Doc, doc, true, 1
+			return {}
+		}
 	}
 	doc, ber := build(s.src, entry.spec, s.opts, alloc)
 	if ber != nil {
@@ -162,6 +166,47 @@ load_aux_single_doc :: proc(b: ^Aux_Binding, entry: Format_Entry, s: Aux_Source,
 	}
 	b.kind, b.doc, b.partial, b.records = .Single_Doc, doc, false, 1
 	return {}
+}
+
+// Reports whether any `All{}` wildcard step in `paths` landed on a non-`.Array` container in `doc`
+// (e.g. SQL planned `[].metadata.name` assuming a table array, while the loaded file is a single object).
+@(private = "file")
+aux_all_mismatched :: proc(doc: ^tape.Document, paths: []query.Demand_Path) -> bool {
+	if len(doc.nodes) == 0 {
+		return false
+	}
+	r := tape.Reader{doc = doc}
+	for p in paths {
+		cur := tape.ROOT
+		steps: for step in p.steps {
+			#partial switch st in step {
+			case tape.All:
+				if doc.nodes[cur].kind != .Array {
+					return true
+				}
+				break steps
+			case tape.Name:
+				if doc.nodes[cur].kind != .Object {
+					break steps
+				}
+				nxt, pres := tape.member(r, cur, string(st))
+				if pres != .Found {
+					break steps
+				}
+				cur = nxt
+			case tape.Index:
+				if doc.nodes[cur].kind != .Array {
+					break steps
+				}
+				nxt, pres := tape.element(r, cur, int(st))
+				if pres != .Found {
+					break steps
+				}
+				cur = nxt
+			}
+		}
+	}
+	return false
 }
 
 @(private = "file")

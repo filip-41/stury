@@ -194,14 +194,15 @@ eval_subquery_expr :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 
 	case .In_Subquery:
 		In_Sub_Sink :: struct {
-			h:        ^query.Heap,
-			lv:       query.Value,
-			lv_null:  bool,
-			saw_any:  bool,
-			matched:  bool,
-			saw_null: bool,
-			heap_err: bool,
-			err_msg:  string,
+			h:           ^query.Heap,
+			lv:          query.Value,
+			lv_null:     bool,
+			saw_any:     bool,
+			matched:     bool,
+			saw_null:    bool,
+			saw_str_num: bool,
+			heap_err:    bool,
+			err_msg:     string,
 		}
 		sink := In_Sub_Sink{h = h, lv = lv, lv_null = lv_null}
 		cb :: proc(d: rawptr, v: query.Value) -> bool {
@@ -222,7 +223,7 @@ eval_subquery_expr :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 				s.saw_null = true
 				return true
 			}
-			eq, est := sql_equal(s.h, s.lv, rv)
+			eq, est := sql_equal(s.h, s.lv, rv, &s.saw_str_num)
 			if est != .Ok {
 				s.heap_err = true
 				return false
@@ -234,6 +235,9 @@ eval_subquery_expr :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 			return true
 		}
 		cend := exec_materialized_stmt(run, e.subquery, saved_ctes, sub_outer, cb, &sink)
+		if sink.saw_str_num {
+			ec.saw_str_num_cmp = true
+		}
 		if sink.err_msg != "" {
 			return ec_fail(ec, .Failed, sink.err_msg)
 		}
@@ -726,10 +730,11 @@ exec_recursive_cte :: proc(run: ^Run, cte: Cte, ctes: []Cte_Table, self_idx: int
 	}
 
 	// Phase 2: iterative fixed-point evaluation of recursive branch(es).
+	max_iters := int(min(u64(run.opts.budget.depth), u64(max(int)))) if run.opts.budget.depth > 0 else MAX_RECURSIVE_CTE_DEPTH
 	iter := 0
 	for len(working_rows) > 0 {
 		iter += 1
-		if iter > MAX_RECURSIVE_CTE_DEPTH {
+		if iter > max_iters {
 			run.err_msg = "recursive CTE exceeded maximum recursion depth"
 			return .Exceeded
 		}

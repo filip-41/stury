@@ -388,8 +388,18 @@ Markup_Entity_Flag :: enum u16 {
 
 Markup_Entity_Flags :: bit_set[Markup_Entity_Flag; u16]
 
+Markup_Attr_Flag :: enum u8 {
+	Tokenized, // a type other than `CDATA`, whose value collapses its spaces
+	Defaulted,
+	Qualified, // the name has a prefix, so a tag it is a default of has its names judged again
+	Decodes,   // default value needs entity decoding or tokenized whitespace collapsing
+	Id,        // declared with DTD attribute type `ID`
+}
+
+Markup_Attr_Flags :: bit_set[Markup_Attr_Flag; u8]
+
 // An attribute an attribute-list declaration names. A default's fact spans the text from the attribute's name through
-// the default's closing quote, as an attribute in a tag spans its name through its value; `decodes` reports whether
+// the default's closing quote, as an attribute in a tag spans its name through its value; `.Decodes` reports whether
 // the default's value needs entity decoding or tokenized whitespace collapsing. `size` bounds the decoded byte length.
 Markup_Attribute :: struct {
 	fact_lo:    u64,
@@ -400,10 +410,7 @@ Markup_Attribute :: struct {
 	next:       u32, // the element's next declaration, `max(u32)` for none
 	element_n:  u16,
 	name_n:     u16,
-	tokenized:  bool, // a type other than `CDATA`, whose value collapses its spaces
-	defaulted:  bool,
-	qualified:  bool, // the name has a prefix, so a tag it is a default of has its names judged again
-	decodes:    bool, // default value needs entity decoding or tokenized whitespace collapsing
+	flags:      Markup_Attr_Flags,
 }
 
 #assert(size_of(Markup_Attribute) == 40)

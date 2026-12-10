@@ -1029,9 +1029,9 @@ sql_spine_demand_atomic_taint_and_semantics :: proc(t: ^testing.T) {
 			`{"arr":["x","y"]}`,
 			{`{"v":"x","p":1}`, `{"v":"y","p":2}`},
 		)
-		// Order-independent MIN/MAX across mixed types.
-		run_sql_case(t, `SELECT MIN(v) AS mn, MAX(v) AS mx FROM _`, `[{"v":10},{"v":"a"},{"v":true},{"v":2}]`, {`{"mn":true,"mx":"a"}`})
-		run_sql_case(t, `SELECT MIN(v) AS mn, MAX(v) AS mx FROM _`, `[{"v":"a"},{"v":true},{"v":2},{"v":10}]`, {`{"mn":true,"mx":"a"}`})
+		// Mixed types in MIN/MAX are refused regardless of input order (S3-52a); homogeneous + NaN stay order-independent.
+		run_sql_case(t, `SELECT MIN(v) AS mn, MAX(v) AS mx FROM _`, `[{"v":10},{"v":"a"},{"v":true},{"v":2}]`, {}, want_end = .Failed)
+		run_sql_case(t, `SELECT MIN(v) AS mn, MAX(v) AS mx FROM _`, `[{"v":"a"},{"v":true},{"v":2},{"v":10}]`, {}, want_end = .Failed)
 		// `SELECT *` and `SELECT *, 1 AS k` on `[null]` both consistently emit `"value": null`.
 		run_sql_case(t, `SELECT * FROM _`, `[null]`, {`{"value":null}`})
 		run_sql_case(t, `SELECT *, 1 AS k FROM _`, `[null]`, {`{"value":null,"k":1}`})
@@ -1371,4 +1371,332 @@ sql_window_subquery_and_recursive_cte_edge_cases :: proc(t: ^testing.T) {
 		`[{"a":2},{"a":1}]`,
 		{`{"a":1}`, `{"a":2}`},
 	)
+}
+
+@(test)
+sql_ambiguity_hints_budget_division_and_distinct :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. S1-01: Compile-time explicit column alias ambiguity and runtime schemaless multi-table ambiguity.
+	{
+		p_amb, cerr := sql.compile(`SELECT id FROM (SELECT 1) AS a(id) JOIN (SELECT 1) AS b(id) ON a.id = b.id`)
+		defer sql.destroy_compile_error(&cerr)
+		defer sql.destroy_program(p_amb)
+		testing.expect_value(t, cerr.kind, sql.Error_Kind.Semantic)
+		testing.expect(t, strings.contains(cerr.message, "ambiguous column reference"), cerr.message)
+
+		// Runtime ambiguity in ON and SELECT.
+		run_sql_case(
+			t,
+			`SELECT a.id FROM _ a JOIN b ON id = id`,
+			`[{"id":1,"x":10}]`,
+			nil,
+			copts = {aux_names = {"b"}},
+			aux_names = {"b"},
+			aux_jsons = {`[{"id":1,"y":20}]`},
+			want_end = .Failed,
+		)
+		run_sql_case(
+			t,
+			`SELECT id FROM _ a JOIN b ON a.id = b.id`,
+			`[{"id":1,"x":10}]`,
+			nil,
+			copts = {aux_names = {"b"}},
+			aux_names = {"b"},
+			aux_jsons = {`[{"id":1,"y":20}]`},
+			want_end = .Failed,
+		)
+
+		// Check exact error message for runtime ambiguity and unknown column hint (S3-52(e)).
+		{
+			p, ce := sql.compile(`SELECT id FROM _ a JOIN b ON a.id = b.id`, {aux_names = {"b"}})
+			defer sql.destroy_compile_error(&ce)
+			testing.expect_value(t, ce.kind, sql.Error_Kind.None)
+			defer sql.destroy_program(p)
+
+			h: query.Heap
+			query.heap_init(&h, context.allocator)
+			defer {
+				testing.expect_value(t, query.heap_live(&h), u64(0))
+				query.heap_destroy(&h)
+			}
+			da, _ := json.build(transmute([]u8)string(`[{"id":1,"x":10}]`), .Json)
+			va, _ := query.document_value(&h, da, true)
+			defer query.release(&h, va)
+			db, _ := json.build(transmute([]u8)string(`[{"id":1,"y":20}]`), .Json)
+			vb, _ := query.document_value(&h, db, true)
+			defer query.release(&h, vb)
+			aux := [1]sql.Aux_Table{{name = "b", value = vb}}
+
+			run: sql.Run
+			testing.expect_value(t, sql.run_init(&run, p, &h, aux[:]), sql.Run_End.Done)
+			defer sql.run_destroy(&run)
+			col := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}
+			defer destroy_collected(&col)
+			testing.expect_value(t, sql.run_doc(&run, va, false, collect_cb, &col), sql.Run_End.Failed)
+			testing.expect_value(t, sql.run_error_message(&run), "ambiguous column: id (qualify with table alias)")
+		}
+		{
+			p, ce := sql.compile(`SELECT nope FROM _`)
+			defer sql.destroy_compile_error(&ce)
+			testing.expect_value(t, ce.kind, sql.Error_Kind.None)
+			defer sql.destroy_program(p)
+
+			h: query.Heap
+			query.heap_init(&h, context.allocator)
+			defer {
+				testing.expect_value(t, query.heap_live(&h), u64(0))
+				query.heap_destroy(&h)
+			}
+			d, _ := json.build(transmute([]u8)string(`[{"a":1}]`), .Json)
+			v, _ := query.document_value(&h, d, true)
+			defer query.release(&h, v)
+			run: sql.Run
+			testing.expect_value(t, sql.run_init(&run, p, &h), sql.Run_End.Done)
+			defer sql.run_destroy(&run)
+			col := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}
+			defer destroy_collected(&col)
+			testing.expect_value(t, sql.run_doc(&run, v, false, collect_cb, &col), sql.Run_End.Failed)
+			testing.expect_value(t, sql.run_error_message(&run), "unknown column: nope (pass --permissive to treat missing fields as NULL)")
+		}
+
+		// JOIN ... USING (id) is allowed (including FULL JOIN coalescing non-null right key when left is null)
+		// and non-overlapping LEFT JOIN column is allowed.
+		run_sql_case(
+			t,
+			`SELECT id, x, y FROM _ JOIN b USING (id) ORDER BY id`,
+			`[{"id":1,"x":10},{"id":2,"x":20}]`,
+			{`{"id":1,"x":10,"y":"a"}`},
+			copts = {aux_names = {"b"}},
+			aux_names = {"b"},
+			aux_jsons = {`[{"id":1,"y":"a"},{"id":3,"y":"c"}]`},
+		)
+		run_sql_case(
+			t,
+			`SELECT id, x, y FROM _ FULL JOIN b USING (id) ORDER BY id`,
+			`[{"id":1,"x":10},{"id":2,"x":20}]`,
+			{
+				`{"id":1,"x":10,"y":"a"}`,
+				`{"id":2,"x":20,"y":null}`,
+				`{"id":3,"x":null,"y":"c"}`,
+			},
+			copts = {aux_names = {"b"}},
+			aux_names = {"b"},
+			aux_jsons = {`[{"id":1,"y":"a"},{"id":3,"y":"c"}]`},
+		)
+		run_sql_case(
+			t,
+			`SELECT id, x, y, z FROM _ JOIN b USING (id) JOIN c USING (id) ORDER BY id`,
+			`[{"id":1,"x":10}]`,
+			{`{"id":1,"x":10,"y":"a","z":true}`},
+			copts = {aux_names = {"b", "c"}},
+			aux_names = {"b", "c"},
+			aux_jsons = {`[{"id":1,"y":"a"}]`, `[{"id":1,"z":true}]`},
+		)
+		run_sql_case(
+			t,
+			`SELECT a.id, y FROM _ a LEFT JOIN b ON a.id = b.id ORDER BY a.id`,
+			`[{"id":1,"x":10},{"id":2,"x":20}]`,
+			{`{"id":1,"y":"a"}`, `{"id":2,"y":null}`},
+			copts = {aux_names = {"b"}},
+			aux_names = {"b"},
+			aux_jsons = {`[{"id":1,"y":"a"}]`},
+		)
+	}
+
+	// 2. S1-02: CSV string-vs-number static hint (`program_has_field_num_cmp`) and runtime `saw_str_num_cmp`.
+	{
+		for q in ([?]string{
+			`SELECT * FROM 'data.csv' WHERE age > 30`,
+			`SELECT * FROM _ WHERE age IN (10, 20)`,
+			`SELECT * FROM _ JOIN rhs r ON _.id = r.id WHERE r.age = 42`,
+		}) {
+			p, ce := sql.compile(q, {aux_names = {"rhs"}})
+			defer sql.destroy_compile_error(&ce)
+			testing.expect_value(t, ce.kind, sql.Error_Kind.None)
+			defer sql.destroy_program(p)
+			testing.expect(t, sql.program_has_field_num_cmp(p), q)
+		}
+
+		// Runtime flag sets on string-vs-number comparisons and stays false for matching types.
+		for tc in ([?]struct {
+			q:        string,
+			doc:      string,
+			want_saw: bool,
+		}{
+			{`SELECT * FROM _ WHERE age > 30`, `[{"age":"40"}]`, true},
+			{`SELECT * FROM _ WHERE age = 30`, `[{"age":"30"}]`, true},
+			{`SELECT * FROM _ WHERE age IN (30, 40)`, `[{"age":"40"}]`, true},
+			{`SELECT * FROM _ WHERE age BETWEEN 10 AND 50`, `[{"age":"40"}]`, true},
+			{`SELECT * FROM _ WHERE age > 30`, `[{"age":40}]`, false},
+			{`SELECT * FROM _ WHERE age > '30'`, `[{"age":"40"}]`, false},
+		}) {
+			p, ce := sql.compile(tc.q)
+			defer sql.destroy_compile_error(&ce)
+			testing.expect_value(t, ce.kind, sql.Error_Kind.None)
+			defer sql.destroy_program(p)
+
+			h: query.Heap
+			query.heap_init(&h, context.allocator)
+			defer {
+				testing.expect_value(t, query.heap_live(&h), u64(0))
+				query.heap_destroy(&h)
+			}
+			d, _ := json.build(transmute([]u8)tc.doc, .Json)
+			v, _ := query.document_value(&h, d, true)
+			defer query.release(&h, v)
+			run: sql.Run
+			testing.expect_value(t, sql.run_init(&run, p, &h), sql.Run_End.Done)
+			defer sql.run_destroy(&run)
+			col := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}
+			defer destroy_collected(&col)
+			testing.expect_value(t, sql.run_doc(&run, v, false, collect_cb, &col), sql.Run_End.Done)
+			testing.expect_value(t, sql.run_finish(&run, collect_cb, &col), sql.Run_End.Done)
+			testing.expect_value(t, sql.run_saw_str_num_cmp(&run), tc.want_saw)
+		}
+	}
+
+	// 3. S2-17: SQL join expansion budget (`budget.expansion`).
+	{
+		p, ce := sql.compile(`SELECT a.id AS aid, b.id AS bid FROM _ a CROSS JOIN b`, {aux_names = {"b"}})
+		defer sql.destroy_compile_error(&ce)
+		testing.expect_value(t, ce.kind, sql.Error_Kind.None)
+		defer sql.destroy_program(p)
+
+		h: query.Heap
+		query.heap_init(&h, context.allocator)
+		defer {
+			testing.expect_value(t, query.heap_live(&h), u64(0))
+			query.heap_destroy(&h)
+		}
+		da, _ := json.build(transmute([]u8)string(`[{"id":1},{"id":2},{"id":3}]`), .Json)
+		va, _ := query.document_value(&h, da, true)
+		defer query.release(&h, va)
+		db, _ := json.build(transmute([]u8)string(`[{"id":10},{"id":20},{"id":30}]`), .Json)
+		vb, _ := query.document_value(&h, db, true)
+		defer query.release(&h, vb)
+		aux := [1]sql.Aux_Table{{name = "b", value = vb}}
+
+		// Expansion budget 5 < 3*3=9 fails with .Exceeded and expected message.
+		{
+			run: sql.Run
+			testing.expect_value(t, sql.run_init(&run, p, &h, aux[:], {budget = {expansion = 5}}), sql.Run_End.Done)
+			defer sql.run_destroy(&run)
+			col := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}
+			defer destroy_collected(&col)
+			testing.expect_value(t, sql.run_doc(&run, va, false, collect_cb, &col), sql.Run_End.Exceeded)
+			testing.expect_value(t, sql.run_error_message(&run), "join expansion exceeded limit")
+		}
+		// Expansion budget 9 == 3*3 succeeds.
+		{
+			run: sql.Run
+			testing.expect_value(t, sql.run_init(&run, p, &h, aux[:], {budget = {expansion = 9}}), sql.Run_End.Done)
+			defer sql.run_destroy(&run)
+			col := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}
+			defer destroy_collected(&col)
+			testing.expect_value(t, sql.run_doc(&run, va, false, collect_cb, &col), sql.Run_End.Done)
+			testing.expect_value(t, sql.run_finish(&run, collect_cb, &col), sql.Run_End.Done)
+			testing.expect_value(t, len(col.rows), 9)
+		}
+	}
+
+	// 4. S3-52(a): MIN/MAX over mixed types fails cleanly (single-run and parallel merge); booleans still succeed.
+	{
+		run_sql_case(t, `SELECT MIN(v) AS lo FROM _`, `[{"v":1},{"v":"two"}]`, nil, want_end = .Failed)
+		run_sql_case(t, `SELECT MAX(v) AS hi FROM _`, `[{"v":"two"},{"v":1}]`, nil, want_end = .Failed)
+		run_sql_case(t, `SELECT MIN(v) AS lo, MAX(v) AS hi FROM _`, `[{"v":true},{"v":false}]`, {`{"lo":false,"hi":true}`})
+
+		// Cross-worker group merge detects mixed types too.
+		p, ce := sql.compile(`SELECT g, MIN(v) AS lo FROM _ GROUP BY g`)
+		defer sql.destroy_compile_error(&ce)
+		testing.expect_value(t, ce.kind, sql.Error_Kind.None)
+		defer sql.destroy_program(p)
+
+		h1, h2: query.Heap
+		query.heap_init(&h1, context.allocator)
+		query.heap_init(&h2, context.allocator)
+		defer {
+			testing.expect_value(t, query.heap_live(&h1), u64(0))
+			testing.expect_value(t, query.heap_live(&h2), u64(0))
+			query.heap_destroy(&h1)
+			query.heap_destroy(&h2)
+		}
+		d1, _ := json.build(transmute([]u8)string(`[{"g":"a","v":1}]`), .Json)
+		d2, _ := json.build(transmute([]u8)string(`[{"g":"a","v":"two"}]`), .Json)
+		v1, _ := query.document_value(&h1, d1, true); defer query.release(&h1, v1)
+		v2, _ := query.document_value(&h2, d2, true); defer query.release(&h2, v2)
+		r1, r2: sql.Run
+		testing.expect_value(t, sql.run_init(&r1, p, &h1), sql.Run_End.Done)
+		testing.expect_value(t, sql.run_init(&r2, p, &h2), sql.Run_End.Done)
+		defer sql.run_destroy(&r1)
+		defer sql.run_destroy(&r2)
+		testing.expect_value(t, sql.run_doc(&r1, v1, false, nil, nil), sql.Run_End.Done)
+		testing.expect_value(t, sql.run_doc(&r2, v2, false, nil, nil), sql.Run_End.Done)
+		testing.expect_value(t, sql.run_merge_groups(&r1, &r2), sql.Run_End.Failed)
+		testing.expect_value(t, sql.run_error_message(&r1), "MIN/MAX cannot compare mixed types")
+	}
+
+	// 5. S3-52(c): Consistent float division `/` and tag/form-based `TYPEOF`.
+	{
+		run_sql_case(
+			t,
+			`SELECT TYPEOF(6 / 2) AS t1, TYPEOF(7 / 2) AS t2, (6 / 2) = 3 AS eq3, 6 / 2 AS q1, 7 / 2 AS q2, TYPEOF(CAST(6 AS FLOAT)) AS tf, TYPEOF(6) AS ti, TYPEOF(6.0) AS tl`,
+			`null`,
+			{`{"t1":"float","t2":"float","eq3":true,"q1":3,"q2":3.5,"tf":"float","ti":"integer","tl":"float"}`},
+		)
+		run_sql_case(t, `SELECT 6 / 0`, `null`, nil, want_end = .Failed)
+		run_sql_case(
+			t,
+			`SELECT TYPEOF(i) AS ti, TYPEOF(f) AS tf FROM _`,
+			`[{"i":6,"f":6.0}]`,
+			{`{"ti":"integer","tf":"float"}`},
+		)
+	}
+
+	// 6. S3-53: SELECT DISTINCT with ORDER BY rejects non-selected expressions and allows selected/derived ones.
+	{
+		for bad_q in ([?]string{
+			`SELECT DISTINCT a FROM _ ORDER BY b`,
+			`SELECT DISTINCT a FROM _ ORDER BY a + b`,
+			`SELECT DISTINCT dept FROM _ GROUP BY dept ORDER BY COUNT(*)`,
+			`SELECT DISTINCT a FROM _ ORDER BY (SELECT 1)`,
+		}) {
+			p, cerr := sql.compile(bad_q)
+			defer sql.destroy_compile_error(&cerr)
+			defer sql.destroy_program(p)
+			testing.expect_value(t, cerr.kind, sql.Error_Kind.Semantic)
+			testing.expect_value(t, cerr.message, "ORDER BY expressions must appear in SELECT list when using DISTINCT")
+		}
+
+		run_sql_case(
+			t,
+			`SELECT DISTINCT d FROM _ ORDER BY LOWER(d)`,
+			`[{"d":"B","k":1},{"d":"a","k":2},{"d":"B","k":3}]`,
+			{`{"d":"a"}`, `{"d":"B"}`},
+		)
+		run_sql_case(
+			t,
+			`SELECT DISTINCT a AS x FROM _ ORDER BY x DESC`,
+			`[{"a":1,"b":9},{"a":2,"b":1},{"a":1,"b":2}]`,
+			{`{"x":2}`, `{"x":1}`},
+		)
+		run_sql_case(
+			t,
+			`SELECT DISTINCT * FROM _ ORDER BY b`,
+			`[{"a":1,"b":2},{"a":1,"b":1},{"a":1,"b":2}]`,
+			{`{"a":1,"b":1}`, `{"a":1,"b":2}`},
+		)
+		run_sql_case(
+			t,
+			`SELECT DISTINCT t.* FROM _ t ORDER BY t.b`,
+			`[{"a":1,"b":2},{"a":1,"b":1},{"a":1,"b":2}]`,
+			{`{"a":1,"b":1}`, `{"a":1,"b":2}`},
+		)
+		run_sql_case(
+			t,
+			`SELECT DISTINCT dept, COUNT(*) AS c FROM _ GROUP BY dept ORDER BY COUNT(*) DESC, dept`,
+			`[{"dept":"a"},{"dept":"b"},{"dept":"b"}]`,
+			{`{"dept":"b","c":2}`, `{"dept":"a","c":1}`},
+		)
+	}
 }

@@ -167,12 +167,14 @@ Xml_Arrays :: enum u8 {
 Xml_Options :: struct {
 	// Write-only: synthesize `<root>...</root>` wrapper around any value (valid XML NCName, not `#text`).
 	// Rejected on reads with `Bad_Option{"format"}`.
-	root:   string,
+	root:       string,
 	// Read-only: an element's text that is `true`, `false` or a JSON number, with no reference or markup in it,
 	// reads as that value, where any other text is a string.
-	infer:  bool,
+	infer:      bool,
 	// Read-only: how child elements are represented as arrays. Zero value `.Auto` preserves default XML semantics.
-	arrays: Xml_Arrays,
+	arrays:     Xml_Arrays,
+	// Read-only: set when the caller already transcoded the input from its declared non-UTF-8 encoding into UTF-8.
+	transcoded: bool,
 }
 
 // Which YAML standard schema resolves untagged plain scalars and validates explicit schema tags:
@@ -199,9 +201,11 @@ Yaml_Dialect :: enum u8 {
 	Yaml_1_1,
 }
 
-// Options for YAML reads and writes (`dialect` governs plain scalar resolution on reads and quoting on writes).
+// Options for YAML reads and writes (`dialect` governs plain scalar resolution on reads and quoting on writes;
+// `no_merge` suppresses automatic `.Yaml_1_1` -> `.Yaml_Merge` expansion so `<<` stays literal on YAML->YAML `fmt`).
 Yaml_Options :: struct {
-	dialect: Yaml_Dialect,
+	dialect:  Yaml_Dialect,
+	no_merge: bool,
 }
 
 // The options of a spreadsheet workbook (XLSX / ODS).

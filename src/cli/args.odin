@@ -28,12 +28,21 @@ BUILD_CONFIG_LINE :: BUILD_CONFIG + "\n"
 SERVE_MAX_TIMEOUT_MS :: u64(max(i64)) / 1_000_000
 @(private)
 SERVE_MAX_CONNS_CAP :: 4096
+@(private)
+SERVE_DEFAULT_MAX_MEMORY :: u64(256 << 20)
+@(private)
+SERVE_DEFAULT_MAX_NODES :: u64(1_000_000)
+@(private)
+SERVE_DEFAULT_MAX_STEPS :: u64(10_000_000)
+@(private)
+SERVE_DEFAULT_EXPANSION :: u64(1_000_000)
 
 @(private = "file")
 OPT_MODE :: "-o:speed" when ODIN_OPTIMIZATION_MODE == .Speed else "-o:aggressive" when ODIN_OPTIMIZATION_MODE == .Aggressive else "-o:size" when ODIN_OPTIMIZATION_MODE == .Size else "-o:minimal" when ODIN_OPTIMIZATION_MODE == .Minimal else "-o:none"
 
 Command :: enum u8 { Run, Check, Fmt, Edit, Schema, Diff, Inspect, Completions, Config, Serve }
 Schema_Verb :: enum u8 { None, Infer, Sample, Odin, Check, Diff }
+Help_Topic :: enum u8 { None, Sql, Jsonpath, Xpath, Css }
 Compat :: enum u8 { None, Backward, Forward, Full }
 Report_Kind :: enum u8 { Lines, Basic, Problem, Json, Sarif, Github, Gitlab, Junit }
 Color_Mode :: enum u8 { Auto, Always, Never }
@@ -145,6 +154,7 @@ Schema_Ref_Map :: struct {
 Options :: struct {
 	command:           Command,
 	schema_verb:       Schema_Verb,
+	help_topic:        Help_Topic,
 	jsonpath:          bool,
 	sql:               bool,
 	xpath:             bool,

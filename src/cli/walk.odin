@@ -435,16 +435,30 @@ walk_dir :: proc(w: ^Walker, dir, rel: string, depth: int) {
 	files_mark := len(w.ignore_files)
 	defer pop_ignores(w, rules_mark, files_mark)
 
-	if w.in_work_tree {
+	if w.use_ignore {
+		has_gi, has_ig, has_si := false, false, false
 		for e in entries {
-			if e.name == ".gitignore" && e.kind == .File {
-				gi_path := strings.concatenate({dir, sep, e.name}, w.alloc)
-				base_rel, base_owned := under_work_tree(w, rel)
-				read_ignores(w, gi_path, base_rel)
-				delete(gi_path, w.alloc)
-				if base_owned {
-					delete(base_rel, w.alloc)
-				}
+			if e.kind != .File {
+				continue
+			}
+			switch e.name {
+			case ".gitignore":   has_gi = w.in_work_tree
+			case ".ignore":      has_ig = true
+			case ".sturyignore": has_si = true
+			}
+		}
+		if has_gi || has_ig || has_si {
+			base_rel, base_owned := rel, false
+			if w.in_work_tree {
+				base_rel, base_owned = under_work_tree(w, rel)
+			}
+			defer if base_owned { delete(base_rel, w.alloc) }
+			Ignore_Entry :: struct { present: bool, name: string }
+			for ig in ([3]Ignore_Entry{{has_gi, ".gitignore"}, {has_ig, ".ignore"}, {has_si, ".sturyignore"}}) {
+				if !ig.present { continue }
+				ig_p := strings.concatenate({dir, sep, ig.name}, w.alloc)
+				read_ignores(w, ig_p, base_rel)
+				delete(ig_p, w.alloc)
 			}
 		}
 	}
@@ -460,8 +474,11 @@ walk_dir :: proc(w: ^Walker, dir, rel: string, depth: int) {
 			if is_vcs_dir(e.name) {
 				continue
 			}
-			if w.in_work_tree {
-				wt_path, wt_owned := under_work_tree(w, sub)
+			if w.use_ignore && len(w.ignores) > 0 {
+				wt_path, wt_owned := sub, false
+				if w.in_work_tree {
+					wt_path, wt_owned = under_work_tree(w, sub)
+				}
 				is_ign := ignored(w, wt_path, true)
 				if wt_owned {
 					delete(wt_path, w.alloc)
@@ -488,8 +505,11 @@ walk_dir :: proc(w: ^Walker, dir, rel: string, depth: int) {
 			walk_dir(w, child_dir, sub, depth + 1)
 			delete(child_dir, w.alloc)
 		} else {
-			if w.in_work_tree {
-				wt_path, wt_owned := under_work_tree(w, sub)
+			if w.use_ignore && len(w.ignores) > 0 {
+				wt_path, wt_owned := sub, false
+				if w.in_work_tree {
+					wt_path, wt_owned = under_work_tree(w, sub)
+				}
 				is_ign := ignored(w, wt_path, false)
 				if wt_owned {
 					delete(wt_path, w.alloc)

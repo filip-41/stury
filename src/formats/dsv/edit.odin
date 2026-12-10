@@ -215,7 +215,7 @@ record_dropped_facts :: proc "contextless" (cx: ^Dsv_Compose_Cx, n: ^edit.Edit_N
 	}
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 get_header_keys :: proc(cx: ^Dsv_Compose_Cx) -> (keys: []string, err: runtime.Allocator_Error) {
 	if !cx.hdr_keys_loaded {
 		cx.hdr_keys = tabular_header_keys(cx, cx.allocator) or_return

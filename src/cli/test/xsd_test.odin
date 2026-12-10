@@ -284,5 +284,32 @@ cli_xsd_and_dtd_end_to_end :: proc(t: ^testing.T) {
 		// Single-file `diff --old-schema ... --xml-arrays=schema <xml>` drift mode.
 		r_drift := invoke({"diff", "--old-schema", f_xsd1, "--xml-arrays=schema", f_order_xml}); defer run_out_destroy(&r_drift)
 		testing.expect_value(t, r_drift.code, 0)
+
+		// 10. Multi-root XSD emits a warning on stderr identifying the chosen root element.
+		multi_root_xsd :: `<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="first" type="xs:string"/><xs:element name="second" type="xs:integer"/></xs:schema>`
+		f_mr := write_tmp_file(t, dir, "multi_root.xsd", transmute([]u8)string(multi_root_xsd)); defer delete(f_mr)
+		f_first := write_tmp_file(t, dir, "first.xml", transmute([]u8)string(`<first>ok</first>`)); defer delete(f_first)
+		r_mr := invoke({"check", "--schema", f_mr, f_first}); defer run_out_destroy(&r_mr)
+		testing.expect_value(t, r_mr.code, 0)
+		testing.expect(t, strings.contains(r_mr.stderr, "warning:") && strings.contains(r_mr.stderr, "defines 2 root elements") && strings.contains(r_mr.stderr, `"first"`), r_mr.stderr)
+
+		// 11. `schema sample --to xml` on XSD with `targetNamespace` + required attributes passes `check --schema` round-trip.
+		ns_attr_xsd :: `
+		<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:example:ns" elementFormDefault="qualified">
+			<xs:element name="widget">
+				<xs:complexType>
+					<xs:sequence>
+						<xs:element name="name" type="xs:string"/>
+					</xs:sequence>
+					<xs:attribute name="id" type="xs:string" use="required"/>
+				</xs:complexType>
+			</xs:element>
+		</xs:schema>`
+		f_nsa := write_tmp_file(t, dir, "widget.xsd", transmute([]u8)string(ns_attr_xsd)); defer delete(f_nsa)
+		r_samp := invoke({"schema", "sample", "--seed", "7", "--to", "xml", f_nsa}); defer run_out_destroy(&r_samp)
+		testing.expectf(t, r_samp.code == 0, "schema sample --to xml failed: %s", r_samp.stderr)
+		f_samp := write_tmp_file(t, dir, "widget_sample.xml", transmute([]u8)r_samp.stdout); defer delete(f_samp)
+		r_rt := invoke({"check", "--schema", f_nsa, f_samp}); defer run_out_destroy(&r_rt)
+		testing.expectf(t, r_rt.code == 0, "sample XML failed check --schema: out=%s err=%s", r_samp.stdout, r_rt.stderr)
 	}
 }

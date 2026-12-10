@@ -10,17 +10,25 @@ import "stury:lib/core/tape"
 // Default step cap when `Options.budget.steps` is 0, preventing exponential backtracking on adversarial selectors.
 DEFAULT_MAX_STEPS :: u64(10_000_000)
 
+// An explicit prefix-to-URI namespace binding for CSS namespace selectors (`p|local`, `[p|attr]`).
+Namespace_Binding :: struct {
+	prefix: string,
+	uri:    string,
+}
+
 // What a select needs beside the selector and the document.
 Options :: struct {
-	// Element and attribute names compare ASCII case-insensitively, as HTML's do. An attribute value compares as
-	// written unless the selector's `i` flag says otherwise.
-	fold:     bool,
+	// Element and attribute names compare ASCII case-insensitively in HTML elements, as HTML's do. Foreign elements
+	// (SVG/MathML) stay case-sensitive; enumerated HTML attribute values fold unless the selector's `s` flag forbids it.
+	fold:       bool,
 	// Skip computing and storing relative path steps in `Found.steps` when only matched value nodes are needed.
-	no_paths: bool,
+	no_paths:   bool,
 	// Resource limits for the select (`budget.steps`, 0 uses `DEFAULT_MAX_STEPS`).
-	budget:   tape.Budget,
+	budget:     tape.Budget,
 	// Optional cross-thread cancellation flag checked via relaxed atomic load (non-zero aborts cleanly with `.Steps`).
-	cancel:   ^u32,
+	cancel:     ^u32,
+	// Optional prefix -> namespace URI map for namespace selectors (`p|local`, `p|*`, `[p|attr]`).
+	namespaces: []Namespace_Binding,
 }
 
 // One step of the path from the element a select starts at to an element it found: the key of the member, and for a
@@ -73,6 +81,8 @@ Frame :: struct {
 	index:                u32,
 	depth:                u32,
 }
+
+#assert(size_of(Frame) == 28)
 
 // An element being walked: its child range, the last element child yielded, its frame, the children walked so far, and
 // the frame count its children's frames start at.
@@ -294,7 +304,8 @@ group_index :: proc(m: ^Matcher, g: i32) -> i32 {
 	if run.parent == parent && at.value == run.value {
 		return run.index if run.count > 1 else -1
 	}
-	if run.parent == parent && at.value > run.value && same_type(m, run.key, at.key) {
+	fold_state := i8(-1) if m.opts.fold else i8(0)
+	if run.parent == parent && at.value > run.value && same_group_key(m, run.key, at, &fold_state) {
 		index := run.index
 		it := children_from(m.doc, parent, run.value)
 		for elem in next_element(m.doc, &it) {
@@ -304,7 +315,7 @@ group_index :: proc(m: ^Matcher, g: i32) -> i32 {
 			if elem.value == at.value {
 				break
 			}
-			if same_type(m, elem.key, at.key) {
+			if same_group_key(m, elem.key, at, &fold_state) {
 				index += 1
 			}
 			if m.err != nil {
@@ -323,7 +334,7 @@ group_index :: proc(m: ^Matcher, g: i32) -> i32 {
 		if !take_step(m) {
 			return -1
 		}
-		if !same_type(m, elem.key, at.key) {
+		if !same_group_key(m, elem.key, at, &fold_state) {
 			if m.err != nil {
 				return -1
 			}
@@ -336,6 +347,42 @@ group_index :: proc(m: ^Matcher, g: i32) -> i32 {
 	}
 	run^ = {parent = parent, key = at.key, value = at.value, index = index, count = count}
 	return index if count > 1 else -1
+}
+
+// Compares sibling key `a` against `at.key` for `group_index`, resolving HTML vs foreign case-folding lazily in
+// `fold_state` (`-1` unresolved, `0` exact, `1` ASCII-fold) only when a case-only difference is actually encountered.
+@(private = "file")
+same_group_key :: #force_inline proc(m: ^Matcher, a: tape.Node_Index, at: Frame, fold_state: ^i8) -> bool #no_bounds_check {
+	ta, tb := m.doc.nodes[a], m.doc.nodes[at.key]
+	if sa, oka := node_string_plain(m, ta); oka {
+		if sb, okb := node_string_plain(m, tb); okb {
+			if sa == sb {
+				return true
+			}
+			if fold_state^ == 0 || !fold_equal(sa, sb) {
+				return false
+			}
+			if fold_state^ < 0 {
+				fold_state^ = 1 if frame_known_ns(m, at) == 0 else 0
+			}
+			return fold_state^ != 0
+		}
+	}
+	return same_group_key_slow(m, ta, tb, at, fold_state)
+}
+
+@(private = "file", cold)
+same_group_key_slow :: #force_no_inline proc(m: ^Matcher, ta, tb: tape.Token, at: Frame, fold_state: ^i8) -> bool {
+	if same_type_slow(m, ta, tb, false) {
+		return true
+	}
+	if m.err != nil || fold_state^ == 0 || !same_type_slow(m, ta, tb, true) {
+		return false
+	}
+	if fold_state^ < 0 {
+		fold_state^ = 1 if frame_known_ns(m, at) == 0 else 0
+	}
+	return fold_state^ != 0
 }
 
 // Whether `from` or any container inside its subtree was kept only in part by a path read.
@@ -400,21 +447,84 @@ ancestors_have_partial :: proc "contextless" (doc: ^tape.Document, from: tape.No
 	return false
 }
 
-// Whether keys `a` and `b` have the same element type name, folding ASCII case when `m.opts.fold` is set.
+// Resolves the inherited/overridden HTML/foreign namespace (`0` HTML/none, `1` SVG, `2` MathML) for `at` by walking
+// up its ancestor frames only when `.Namespace` facts are present. Called lazily only on case-mismatched names,
+// HTML case-insensitive attributes, foreign `xlink:`, or `:nth-of-type`.
+@(private, cold)
+frame_known_ns :: #force_no_inline proc "contextless" (m: ^Matcher, at: Frame) -> u8 {
+	if .Namespace not_in m.doc.present || len(m.doc.facts) == 0 {
+		return 0
+	}
+	cur := at
+	for {
+		for f in tape.facts_of(m.doc, cur.value) {
+			if f.kind == .Namespace {
+				if f.spelling <= u16(max(tape.Known_Namespace)) {
+					return u8(f.spelling)
+				}
+				break
+			}
+		}
+		if cur.parent < 0 {
+			return 0
+		}
+		cur = m.frames[cur.parent]
+	}
+}
+
+// Whether two sibling frames `a` and `b` have the same element type (matching namespace and local/tag name).
 @(private)
-same_type :: #force_inline proc(m: ^Matcher, a, b: tape.Node_Index) -> bool #no_bounds_check {
+same_element_type :: proc(m: ^Matcher, a, b: Frame) -> bool {
+	if .Namespace in m.doc.present {
+		if m.opts.fold {
+			nsa := frame_known_ns(m, a)
+			nsb := frame_known_ns(m, b)
+			if nsa != nsb {
+				return false
+			}
+			return same_type(m, a.key, b.key, nsa == 0)
+		}
+		ua, pa := tape.namespace(m.doc, a.value)
+		ub, pb := tape.namespace(m.doc, b.value)
+		if pa != pb || ua != ub {
+			return false
+		}
+		if pa == .Found {
+			ta, tb := m.doc.nodes[a.key], m.doc.nodes[b.key]
+			abuf, bbuf: [64]u8 = ---, ---
+			sa, oka := node_string_plain(m, ta)
+			if !oka {
+				sa = node_string(m, ta, abuf[:])
+				if m.err != nil { return false }
+			}
+			sb, okb := node_string_plain(m, tb)
+			if !okb {
+				sb = node_string(m, tb, bbuf[:])
+				if m.err != nil { return false }
+			}
+			_, la := split_qname(sa)
+			_, lb := split_qname(sb)
+			return la == lb
+		}
+	}
+	return same_type(m, a.key, b.key, m.opts.fold)
+}
+
+// Whether keys `a` and `b` have the same element type name, folding ASCII case when `fold_case` is set.
+@(private)
+same_type :: #force_inline proc(m: ^Matcher, a, b: tape.Node_Index, fold_case: bool) -> bool #no_bounds_check {
 	ta, tb := m.doc.nodes[a], m.doc.nodes[b]
 	if sa, oka := node_string_plain(m, ta); oka {
 		if sb, okb := node_string_plain(m, tb); okb {
-			return names_equal(m.opts.fold, sa, sb)
+			return names_equal(fold_case, sa, sb)
 		}
 	}
-	return same_type_slow(m, ta, tb)
+	return same_type_slow(m, ta, tb, fold_case)
 }
 
 @(private = "file", cold)
-same_type_slow :: #force_no_inline proc(m: ^Matcher, ta, tb: tape.Token) -> bool {
-	if !m.opts.fold && .Held not_in m.doc.flags && m.doc.format != nil && m.doc.format.same_text != nil {
+same_type_slow :: #force_no_inline proc(m: ^Matcher, ta, tb: tape.Token, fold_case: bool) -> bool {
+	if !fold_case && .Held not_in m.doc.flags && m.doc.format != nil && m.doc.format.same_text != nil {
 		return m.doc.format.same_text(m.doc.src, ta, m.doc.src, tb)
 	}
 	abuf, bbuf: [64]u8 = ---, ---
@@ -430,7 +540,7 @@ same_type_slow :: #force_no_inline proc(m: ^Matcher, ta, tb: tape.Token) -> bool
 		sa, _ = tape.node_text(m.doc, ta, m.scratch[:ra])
 		sb, _ = tape.node_text(m.doc, tb, m.scratch[ra:ra + rb])
 	}
-	return names_equal(m.opts.fold, sa, sb)
+	return names_equal(fold_case, sa, sb)
 }
 
 // The members of the whole, non-tabular `.Object` container at `at`, as written.

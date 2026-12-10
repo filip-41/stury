@@ -40,7 +40,7 @@ ddl_compile_with_table_meta :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, len(meta.unique_columns), 2) // PRIMARY KEY (id) + UNIQUE (code)
 	testing.expect_value(t, len(meta.foreign_keys), 1)
-	testing.expect_value(t, meta.uncompiled_checks, 1)
+	testing.expect_value(t, meta.uncompiled_checks, 0)
 
 	ok_row := stury.check_schema(
 		transmute([]u8)string(`{"id":1,"code":"ORD-1","customer_id":42,"total":100,"discount":10}`),
@@ -49,6 +49,14 @@ ddl_compile_with_table_meta :: proc(t: ^testing.T) {
 	)
 	defer stury.destroy(&ok_row)
 	testing.expect(t, ok_row.valid)
+
+	bad_check := stury.check_schema(
+		transmute([]u8)string(`{"id":1,"code":"ORD-1","customer_id":42,"total":100,"discount":150}`),
+		json.Spec.Json,
+		compiled,
+	)
+	defer stury.destroy(&bad_check)
+	testing.expect(t, !bad_check.valid)
 
 	bad_row := stury.check_schema(
 		transmute([]u8)string(`{"id":"not-int","code":"ORD-1","customer_id":42,"total":100,"discount":10}`),

@@ -351,12 +351,171 @@ emit_comment_lines :: proc(tt: ^write.Token_Tape, desc: string, scratch: runtime
 }
 
 @(private = "file")
+push_xml_attr :: proc(tt: ^write.Token_Tape, name, value: string) -> bool {
+	lo := u64(len(tt.texts))
+	for part in ([4]string{name, `="`, value, `"`}) {
+		if _, err := append(&tt.texts, part); err != nil { return false }
+	}
+	f, ok := tape.attribute_fact(tape.Node_Index(len(tt.nodes)), lo, u32(len(name)), u64(len(tt.texts)))
+	if !ok { return false }
+	if _, err := append(&tt.facts, f); err != nil { return false }
+	tt.present += {.Attribute}
+	return true
+}
+
+@(private = "file")
+value_to_attr_text :: proc(v: rules.Value, scratch: runtime.Allocator) -> (string, bool) {
+	buf: [64]u8 = ---
+	#partial switch x in v {
+	case nil, rules.Null: return "", true
+	case bool:            return "true" if x else "false", true
+	case string:          return x, true
+	case i64:
+		cp, err := strings.clone(strconv.write_int(buf[:], x, 10), scratch)
+		return cp, err == nil
+	case u64:
+		cp, err := strings.clone(strconv.write_uint(buf[:], x, 10), scratch)
+		return cp, err == nil
+	case f64:
+		if math.is_nan(x) || math.is_inf(x, 0) { return "", false }
+		cp, err := strings.clone(strconv.write_float(buf[:], x, 'g', -1, 64, {}), scratch)
+		return cp, err == nil
+	case rules.Number_Text:
+		return x.text[1:] if len(x.text) > 0 && x.text[0] == '+' else x.text, true
+	}
+	return "", false
+}
+
+@(private = "file")
+find_node_attributes :: proc(d: ^rules.Description, at: rules.Node_Index, hops := 0) -> (i32, bool) {
+	if at == rules.NONE || int(at) >= len(d.nodes) || hops > 16 { return -1, false }
+	n := &d.nodes[at]
+	if aidx, ok := rules.node_attributes(n); ok { return aidx, true }
+	if r, ok := n.ref.?; ok {
+		if aidx, found := find_node_attributes(d, r, hops + 1); found { return aidx, true }
+	}
+	for a in n.all_of {
+		if aidx, found := find_node_attributes(d, a, hops + 1); found { return aidx, true }
+	}
+	return -1, false
+}
+
+@(private = "file")
+emit_node_xml_attrs :: proc(g: ^Gen, snode: rules.Node_Index, tt: ^write.Token_Tape, target_ns: string, emit_xmlns: bool) -> bool {
+	if emit_xmlns && target_ns != "" {
+		if !push_xml_attr(tt, "xmlns", target_ns) { return false }
+	}
+	aidx, has := find_node_attributes(g.d, snode)
+	if !has { return true }
+	ao := &g.d.objects[aidx]
+	for m in ao.members {
+		if !m.required { continue }
+		av, aok := draw_value(g, {{node = m.node}}, 1)
+		if !aok { return false }
+		txt, tok := value_to_attr_text(av, g.scratch)
+		if !tok { return false }
+		if !push_xml_attr(tt, m.name, txt) { return false }
+	}
+	return true
+}
+
+@(private = "file")
+emit_xml_value :: proc(g: ^Gen, v: rules.Value, snode: rules.Node_Index, tt: ^write.Token_Tape, target_ns: string, root_wrapped: bool, depth: int) -> bool {
+	if depth == 0 && !root_wrapped {
+		if !emit_node_xml_attrs(g, snode, tt, target_ns, target_ns != "") { return false }
+	}
+	buf: [64]u8 = ---
+	#partial switch x in v {
+	case nil, rules.Null:
+		return write.token_tape_take(tt, .Null, "") == nil
+	case bool:
+		return write.token_tape_take(tt, .True if x else .False, "") == nil
+	case string:
+		return write.token_tape_take(tt, .String, x) == nil
+	case i64:
+		return write.token_tape_take(tt, .Number, strconv.write_int(buf[:], x, 10)) == nil
+	case u64:
+		return write.token_tape_take(tt, .Number, strconv.write_uint(buf[:], x, 10)) == nil
+	case f64:
+		if math.is_nan(x) || math.is_inf(x, 0) { return false }
+		return write.token_tape_take(tt, .Number, strconv.write_float(buf[:], x, 'g', -1, 64, {})) == nil
+	case rules.Number_Text:
+		s := x.text[1:] if len(x.text) > 0 && x.text[0] == '+' else x.text
+		return tape.is_json_number(transmute([]u8)s) && write.token_tape_take(tt, .Number, s) == nil
+	case []rules.Value:
+		if write.token_tape_take(tt, .Array, "") != nil { return false }
+		for el, idx in x {
+			es := child_schema(g.d, snode, "", idx)
+			if !emit_xml_value(g, el, es, tt, "", false, depth + 1) { return false }
+		}
+		return write.token_tape_take(tt, .Close, "") == nil
+	case []rules.Member_Value:
+		if write.token_tape_take(tt, .Object, "") != nil { return false }
+		for mv in x {
+			ms := child_schema(g.d, snode, mv.key, -1)
+			if write.token_tape_take(tt, .Key, mv.key) != nil { return false }
+			if arr, is_arr := mv.value.([]rules.Value); is_arr {
+				if write.token_tape_take(tt, .Array, "") != nil { return false }
+				for el, idx in arr {
+					es := child_schema(g.d, ms, "", idx)
+					if !emit_node_xml_attrs(g, es, tt, target_ns, root_wrapped && depth == 0) { return false }
+					if !emit_xml_value(g, el, es, tt, "", false, depth + 2) { return false }
+				}
+				if write.token_tape_take(tt, .Close, "") != nil { return false }
+			} else {
+				if !emit_node_xml_attrs(g, ms, tt, target_ns, root_wrapped && depth == 0) { return false }
+				if !emit_xml_value(g, mv.value, ms, tt, "", false, depth + 1) { return false }
+			}
+		}
+		return write.token_tape_take(tt, .Close, "") == nil
+	}
+	return false
+}
+
+// Emits `v` onto `tt` with schema-guided XML `xmlns` and required `.Attribute` facts attached.
+@(private)
+value_to_xml_tape :: proc(g: ^Gen, v: rules.Value, tt: ^write.Token_Tape, a: runtime.Allocator) -> (tape.Document, bool) {
+	if write.token_tape_start(tt, false, 0, a) != nil { return {}, false }
+	target_ns := ""
+	if xext, is_xml := g.d.ext.(rules.Xml_Schema_Ext); is_xml {
+		target_ns = xext.target_namespace
+	}
+	root_n := &g.d.nodes[g.d.root]
+	root_wrapped := root_n.attributes == 0 && root_n.object >= 0 && len(g.d.objects[root_n.object].members) == 1
+	if !emit_xml_value(g, v, g.d.root, tt, target_ns, root_wrapped, 0) {
+		write.token_tape_drop(tt)
+		return {}, false
+	}
+	doc, err := write.token_tape_document(tt)
+	if err != nil {
+		write.token_tape_drop(tt)
+		return {}, false
+	}
+	doc.format = &XML_SAMPLE_FORMAT
+	return doc, true
+}
+
+@(private = "file")
+copy_node_attr_facts :: proc(doc: ^tape.Document, at: tape.Node_Index, tt: ^write.Token_Tape) -> bool {
+	if .Attribute not_in doc.present { return true }
+	for f in tape.facts_of(doc, at) {
+		if f.kind != .Attribute { continue }
+		kt, vt := tape.attribute(doc, f)
+		kn := string(tape.span_bytes(doc, kt.lo, kt.n))
+		vn := string(tape.span_bytes(doc, vt.lo, vt.n))
+		if !push_xml_attr(tt, kn, vn) { return false }
+	}
+	return true
+}
+
+@(private = "file")
 emit_commented_node :: proc(d: ^rules.Description, doc: ^tape.Document, at: tape.Node_Index, snode: rules.Node_Index, tt: ^write.Token_Tape, is_member_val: bool, scratch: runtime.Allocator) -> bool {
 	if !is_member_val {
 		if desc := node_description(d, snode); desc != "" {
 			if !emit_comment_lines(tt, desc, scratch) { return false }
 		}
 	}
+	if !copy_node_attr_facts(doc, at, tt) { return false }
 	t := doc.nodes[at]
 	#partial switch t.kind {
 	case .Object:
@@ -412,7 +571,9 @@ attach_comments :: proc(g: ^Gen) {
 		write.token_tape_drop(&tt)
 		return
 	}
+	orig_fmt := g.doc.format
 	if doc, err := write.token_tape_document(&tt); err == nil {
+		if orig_fmt == &XML_SAMPLE_FORMAT { doc.format = orig_fmt }
 		g.doc = doc
 	} else {
 		write.token_tape_drop(&tt)

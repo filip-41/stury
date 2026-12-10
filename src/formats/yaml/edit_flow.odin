@@ -312,6 +312,14 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 			if q < bound && src[q] == '\n' { del_lo, del_hi = edit.line_start(src, del_lo), q + 1 }
 		} else {
 			for del_hi < bound && (src[del_hi] == ' ' || src[del_hi] == '\t') { del_hi += 1 }
+			if del_hi < bound && src[del_hi] == '#' {
+				if bytes.index_any(src[it.end:del_hi], {'\n', '\r'}) < 0 {
+					for del_hi < bound && src[del_hi] != '\n' && src[del_hi] != '\r' { del_hi += 1 }
+				} else {
+					if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "flow deletion hits comment", n.base, del_hi) }
+					return emit_yaml_reflow(cx, h, c)
+				}
+			}
 			if is_after_last && last_surv >= 0 {
 				if cp := scan_flow_comma(src, items[last_surv].end, it.start); cp >= 0 && u64(cp) + 1 <= del_lo && scan_hash_comment(src, u64(cp) + 1, del_lo) < 0 {
 					del_lo = u64(cp) + 1

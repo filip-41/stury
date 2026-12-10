@@ -113,6 +113,7 @@ records_load_rg :: proc(r: ^Records, rgi: int, retire_prev: bool, keep_cols: []b
 		zdec: zstd.Decoder
 		defer zstd.decoder_destroy(&zdec)
 
+		saw_date := false
 		for &lf, ci in r.tree.leaves {
 			if saved_keep != nil && !saved_keep[ci] {
 				continue
@@ -145,6 +146,7 @@ records_load_rg :: proc(r: ^Records, rgi: int, retire_prev: bool, keep_cols: []b
 				nil,
 				r.alloc,
 				&zdec,
+				&saw_date,
 			); derr != nil {
 				r.err, r.at = derr, .Done
 				return false
@@ -163,6 +165,7 @@ records_load_rg :: proc(r: ^Records, rgi: int, retire_prev: bool, keep_cols: []b
 		r.cur_kept_indices = saved_kept_indices
 		r.cur_flat_cols = flat_cols
 		r.cur_tolerated = tolerated
+		r.cur_saw_date = saw_date
 		r.loaded_rg = rgi
 		return true
 	}
@@ -186,7 +189,8 @@ records_load_rg :: proc(r: ^Records, rgi: int, retire_prev: bool, keep_cols: []b
 	}
 	defer delete(decode_leaves, r.alloc)
 
-	streams, serr := decode_nested_row_group_leaves(r.src, &r.tree, rg, decode_leaves, &slab, lax_utf8, &tolerated, r.opts.budget, &r.steps, nil, r.alloc)
+	saw_date := false
+	streams, serr := decode_nested_row_group_leaves(r.src, &r.tree, rg, decode_leaves, &slab, lax_utf8, &tolerated, r.opts.budget, &r.steps, nil, r.alloc, &saw_date)
 	if serr != nil {
 		r.err, r.at = serr, .Done
 		return false
@@ -223,6 +227,7 @@ records_load_rg :: proc(r: ^Records, rgi: int, retire_prev: bool, keep_cols: []b
 	r.cur_kept_indices = saved_kept_indices
 	r.cur_streams = streams
 	r.cur_tolerated = tolerated
+	r.cur_saw_date = saw_date
 	r.loaded_rg = rgi
 	return true
 }
@@ -294,6 +299,7 @@ build_row_doc :: proc(
 				return {}, derr
 			}
 		}
+		mark_parquet_dates(&doc, tree_has_dates(&r.tree), false, r.cur_saw_date)
 		return doc, nil
 	}
 
@@ -327,5 +333,6 @@ build_row_doc :: proc(
 	if derr := build.builder_dups(&doc, r.opts.dups, nil); derr != nil {
 		return {}, derr
 	}
+	mark_parquet_dates(&doc, tree_has_dates(&r.tree), false, r.cur_saw_date)
 	return doc, nil
 }

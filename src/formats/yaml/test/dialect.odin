@@ -136,7 +136,7 @@ dialect_scalar_resolution_core_json_failsafe :: proc(t: ^testing.T) {
 	expect_scalar(t, ml_num, .Failsafe, .String, "-42")
 
 	// Verify numeric values parsed under `.Json`.
-	jdoc, jerr := yaml.build(transmute([]u8)string("i: -42\nf: 1.5e2\n"), .Yaml_1_2, {format = yaml.Yaml_Options{.Json}})
+	jdoc, jerr := yaml.build(transmute([]u8)string("i: -42\nf: 1.5e2\n"), .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Json}})
 	defer yaml.destroy(&jdoc)
 	testing.expect_value(t, jerr, nil)
 	i_idx, _ := yaml.member({&jdoc, nil}, yaml.ROOT, "i")
@@ -254,7 +254,7 @@ dialect_explicit_tags_validation_and_resolution :: proc(t: ^testing.T) {
 	}
 
 	// Verify `!!float 42` forces float under `.Json` just like `.Core`.
-	fdoc, ferr := yaml.build(transmute([]u8)string("v: !!float 42\n"), .Yaml_1_2, {format = yaml.Yaml_Options{.Json}})
+	fdoc, ferr := yaml.build(transmute([]u8)string("v: !!float 42\n"), .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Json}})
 	defer yaml.destroy(&fdoc)
 	testing.expect_value(t, ferr, nil)
 	fv, _ := yaml.member({&fdoc, nil}, yaml.ROOT, "v")
@@ -309,8 +309,8 @@ dialect_key_equality_duplicates_and_merge :: proc(t: ^testing.T) {
 
 	// Duplicate policies `.First` / `.Last` under `.Failsafe` where `1` and `"1"` collide.
 	dup_src := transmute([]u8)string("1: first\n\"1\": second\n")
-	fs_first, err1 := yaml.find(dup_src, {yaml.Name("1")}, .Yaml_1_2, {}, {dups = .First, format = yaml.Yaml_Options{.Failsafe}})
-	fs_last, err2 := yaml.find(dup_src, {yaml.Name("1")}, .Yaml_1_2, {}, {dups = .Last, format = yaml.Yaml_Options{.Failsafe}})
+	fs_first, err1 := yaml.find(dup_src, {yaml.Name("1")}, .Yaml_1_2, {}, {dups = .First, format = yaml.Yaml_Options{dialect = .Failsafe}})
+	fs_last, err2 := yaml.find(dup_src, {yaml.Name("1")}, .Yaml_1_2, {}, {dups = .Last, format = yaml.Yaml_Options{dialect = .Failsafe}})
 	testing.expect(t, err1 == nil && fs_first.outcome == .Found && string(dup_src[fs_first.lo:fs_first.hi]) == "first")
 	testing.expect(t, err2 == nil && fs_last.outcome == .Found && string(dup_src[fs_last.lo:fs_last.hi]) == "second")
 
@@ -446,7 +446,7 @@ dialect_check_unmarshal_write_marshal_and_edit :: proc(t: ^testing.T) {
 	}
 	raw_str := transmute([]u8)string("a: 123\nb: true\nc: ~\nd:\n")
 	as_fs: All_Strings
-	testing.expect_value(t, yaml.unmarshal(raw_str, &as_fs, .Yaml_1_2, {}, {format = yaml.Yaml_Options{.Failsafe}}, context.temp_allocator), nil)
+	testing.expect_value(t, yaml.unmarshal(raw_str, &as_fs, .Yaml_1_2, {}, {format = yaml.Yaml_Options{dialect = .Failsafe}}, context.temp_allocator), nil)
 	testing.expect(t, as_fs.a == "123" && as_fs.b == "true" && as_fs.c == "~" && as_fs.d == "")
 
 	Json_Struct :: struct {
@@ -457,12 +457,12 @@ dialect_check_unmarshal_write_marshal_and_edit :: proc(t: ^testing.T) {
 	}
 	json_in := transmute([]u8)string("n: 42\nhex: 0x10\ntilde: ~\nflag: true\n")
 	js: Json_Struct
-	testing.expect_value(t, yaml.unmarshal(json_in, &js, .Yaml_1_2, {}, {format = yaml.Yaml_Options{.Json}}, context.temp_allocator), nil)
+	testing.expect_value(t, yaml.unmarshal(json_in, &js, .Yaml_1_2, {}, {format = yaml.Yaml_Options{dialect = .Json}}, context.temp_allocator), nil)
 	testing.expect(t, js.n == 42 && js.hex == "0x10" && js.tilde == "~" && js.flag)
 
 	// 3. `yaml.write` round-trips `.Failsafe` documents safely under default Core Schema AND honors explicit `Write_Options.format`.
 	fs_src := transmute([]u8)string("123: true\n~: 0x10\nempty:\n")
-	fs_doc, fs_err := yaml.build(fs_src, .Yaml_1_2, {format = yaml.Yaml_Options{.Failsafe}})
+	fs_doc, fs_err := yaml.build(fs_src, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Failsafe}})
 	defer yaml.destroy(&fs_doc)
 	testing.expect_value(t, fs_err, nil)
 
@@ -475,38 +475,38 @@ dialect_check_unmarshal_write_marshal_and_edit :: proc(t: ^testing.T) {
 	testing.expect_value(t, cb_err, nil)
 	testing.expect(t, testkit.values_agree(t, &fs_doc, yaml.ROOT, &core_back, yaml.ROOT, {}, "failsafe -> core write round-trip"))
 
-	// Writing a `.Failsafe`-built doc with `{format = Yaml_Options{.Failsafe}}` round-trips under `.Failsafe`.
-	fs_written, _, fw_err := yaml.write(&fs_doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{.Failsafe}})
+	// Writing a `.Failsafe`-built doc with `{format = Yaml_Options{dialect = .Failsafe}}` round-trips under `.Failsafe`.
+	fs_written, _, fw_err := yaml.write(&fs_doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{dialect = .Failsafe}})
 	defer delete(fs_written)
 	testing.expect_value(t, fw_err, nil)
-	fs_back, fb_err := yaml.build(fs_written, .Yaml_1_2, {format = yaml.Yaml_Options{.Failsafe}})
+	fs_back, fb_err := yaml.build(fs_written, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Failsafe}})
 	defer yaml.destroy(&fs_back)
 	testing.expect_value(t, fb_err, nil)
 	testing.expect(t, testkit.values_agree(t, &fs_doc, yaml.ROOT, &fs_back, yaml.ROOT, {}, "failsafe -> failsafe write round-trip"))
 
-	// Writing a `.Core`-built doc with `{format = Yaml_Options{.Json}}` normalizes `~`/`True`/`0x10`/`.5`/empty-null to strict JSON scalars.
+	// Writing a `.Core`-built doc with `{format = Yaml_Options{dialect = .Json}}` normalizes `~`/`True`/`0x10`/`.5`/empty-null to strict JSON scalars.
 	core_src := transmute([]u8)string("a: ~\nb: True\nc: 0x10\nd: .5\ne:\n")
 	core_doc, cd_err := yaml.build(core_src)
 	defer yaml.destroy(&core_doc)
 	testing.expect_value(t, cd_err, nil)
 
-	json_written, _, jw_err := yaml.write(&core_doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{.Json}})
+	json_written, _, jw_err := yaml.write(&core_doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{dialect = .Json}})
 	defer delete(json_written)
 	testing.expect_value(t, jw_err, nil)
-	json_back, jb_err := yaml.build(json_written, .Yaml_1_2, {format = yaml.Yaml_Options{.Json}})
+	json_back, jb_err := yaml.build(json_written, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Json}})
 	defer yaml.destroy(&json_back)
 	testing.expect_value(t, jb_err, nil)
 	testing.expect(t, testkit.values_agree(t, &core_doc, yaml.ROOT, &json_back, yaml.ROOT, {number_values = true}, "core -> json write round-trip"))
 
 	// Writing non-string scalars under `.Failsafe` refuses `.No_Spelling`.
-	_, _, fs_ref := yaml.write(&core_doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{.Failsafe}})
+	_, _, fs_ref := yaml.write(&core_doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{dialect = .Failsafe}})
 	ref_fs, is_ref_fs := fs_ref.(yaml.Refused)
 	testing.expect(t, is_ref_fs && ref_fs.why == .No_Spelling)
 
 	// Writing `.inf`/`.nan` under `.Json` refuses `.No_Spelling` in both `write` and `marshal`.
 	inf_doc, _ := yaml.build(transmute([]u8)string("x: .inf\n"))
 	defer yaml.destroy(&inf_doc)
-	_, _, inf_ref := yaml.write(&inf_doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{.Json}})
+	_, _, inf_ref := yaml.write(&inf_doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{dialect = .Json}})
 	ref_inf, is_ref_inf := inf_ref.(yaml.Refused)
 	testing.expect(t, is_ref_inf && ref_inf.why == .No_Spelling)
 
@@ -514,7 +514,7 @@ dialect_check_unmarshal_write_marshal_and_edit :: proc(t: ^testing.T) {
 		x: f64,
 	}
 	inf_val := Inf_Struct{x = math.inf_f64(1)}
-	_, m_inf_err := yaml.marshal(&inf_val, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{.Json}})
+	_, m_inf_err := yaml.marshal(&inf_val, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{dialect = .Json}})
 	m_ref, is_m_ref := m_inf_err.(yaml.Refused)
 	testing.expect(t, is_m_ref && m_ref.why == .No_Spelling)
 
@@ -522,13 +522,13 @@ dialect_check_unmarshal_write_marshal_and_edit :: proc(t: ^testing.T) {
 		n: int,
 	}
 	num_val := Num_Struct{n = 7}
-	_, m_fs_err := yaml.marshal(&num_val, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{.Failsafe}})
+	_, m_fs_err := yaml.marshal(&num_val, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{dialect = .Failsafe}})
 	m_fs_ref, is_m_fs_ref := m_fs_err.(yaml.Refused)
 	testing.expect(t, is_m_fs_ref && m_fs_ref.why == .No_Spelling)
 
 	// 4. `yaml.edit` (`commit`, `commit_document`, `walk_fragment`) honors `yaml_opts`.
 	edit_fs_src := transmute([]u8)string("tag: !!int abc\nval: 123\n")
-	ed_doc, ed_err := yaml.build(edit_fs_src, .Yaml_1_2, {format = yaml.Yaml_Options{.Failsafe}})
+	ed_doc, ed_err := yaml.build(edit_fs_src, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Failsafe}})
 	defer yaml.destroy(&ed_doc)
 	testing.expect_value(t, ed_err, nil)
 
@@ -538,7 +538,7 @@ dialect_check_unmarshal_write_marshal_and_edit :: proc(t: ^testing.T) {
 	_, serr_ed := edit.set_path(&ov, {yaml.Name("val")}, edit.val_raw("456"))
 	testing.expect_value(t, serr_ed, nil)
 
-	new_doc, cres, cerr_ed := yaml.commit_document(&ov, .Yaml_1_2, {}, context.allocator, {.Failsafe})
+	new_doc, cres, cerr_ed := yaml.commit_document(&ov, .Yaml_1_2, {}, context.allocator, {dialect = .Failsafe})
 	defer yaml.destroy(&new_doc)
 	defer edit.destroy_commit_result(&cres)
 	testing.expect_value(t, cerr_ed, nil)
@@ -550,14 +550,14 @@ dialect_check_unmarshal_write_marshal_and_edit :: proc(t: ^testing.T) {
 
 	// Under `.Json`, setting raw `!!int 0x10` is refused by edit validation!
 	jbase_src := transmute([]u8)string("n: 1\n")
-	jbase, _ := yaml.build(jbase_src, .Yaml_1_2, {format = yaml.Yaml_Options{.Json}})
+	jbase, _ := yaml.build(jbase_src, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Json}})
 	defer yaml.destroy(&jbase)
 	jov: yaml.Overlay
 	testing.expect_value(t, yaml.edit_init(&jov, &jbase), nil)
 	defer yaml.edit_destroy(&jov)
 	_, jserr := edit.set_path(&jov, {yaml.Name("n")}, edit.val_raw("!!int 0x10"))
 	testing.expect_value(t, jserr, nil)
-	_, jcerr := yaml.commit(&jov, .Yaml_1_2, {}, context.allocator, {.Json})
+	_, jcerr := yaml.commit(&jov, .Yaml_1_2, {}, context.allocator, {dialect = .Json})
 	testing.expect(t, jcerr != nil)
 }
 
@@ -642,7 +642,7 @@ dialect_edit_and_unspellable_edges :: proc(t: ^testing.T) {
 
 	// 1a. `edit.val_int` / `val_bool` / `val_null` under `.Failsafe` must refuse `.Unspellable_Value` in `spell_overlay_value` & reflow.
 	fs_src := transmute([]u8)string("a: hello\n")
-	fs_doc, fs_err := yaml.build(fs_src, .Yaml_1_2, {format = yaml.Yaml_Options{.Failsafe}})
+	fs_doc, fs_err := yaml.build(fs_src, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Failsafe}})
 	defer yaml.destroy(&fs_doc)
 	testing.expect_value(t, fs_err, nil)
 
@@ -652,14 +652,14 @@ dialect_edit_and_unspellable_edges :: proc(t: ^testing.T) {
 		defer yaml.edit_destroy(&ov)
 		_, serr := edit.set_path(&ov, {yaml.Name("a")}, bad_v)
 		testing.expect_value(t, serr, nil)
-		_, cerr := yaml.commit(&ov, .Yaml_1_2, {}, context.allocator, {.Failsafe})
+		_, cerr := yaml.commit(&ov, .Yaml_1_2, {}, context.allocator, {dialect = .Failsafe})
 		ref, is_ref := cerr.(edit.Refusal)
 		testing.expectf(t, is_ref && ref.kind == .Unspellable_Value, "failsafe edit %v: got %v, want Unspellable_Value", bad_v.kind, cerr)
 	}
 
 	// 1b. `edit.val_float(+Inf)` / `NaN` under `.Json` must refuse `.Unspellable_Value`.
 	js_src := transmute([]u8)string("x: 1.0\n")
-	js_doc, js_err := yaml.build(js_src, .Yaml_1_2, {format = yaml.Yaml_Options{.Json}})
+	js_doc, js_err := yaml.build(js_src, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Json}})
 	defer yaml.destroy(&js_doc)
 	testing.expect_value(t, js_err, nil)
 
@@ -669,7 +669,7 @@ dialect_edit_and_unspellable_edges :: proc(t: ^testing.T) {
 		defer yaml.edit_destroy(&ov)
 		_, serr := edit.set_path(&ov, {yaml.Name("x")}, edit.val_float(bad_f))
 		testing.expect_value(t, serr, nil)
-		_, cerr := yaml.commit(&ov, .Yaml_1_2, {}, context.allocator, {.Json})
+		_, cerr := yaml.commit(&ov, .Yaml_1_2, {}, context.allocator, {dialect = .Json})
 		ref, is_ref := cerr.(edit.Refusal)
 		testing.expectf(t, is_ref && ref.kind == .Unspellable_Value, "json edit %v: got %v, want Unspellable_Value", bad_f, cerr)
 	}
@@ -680,10 +680,10 @@ dialect_edit_and_unspellable_edges :: proc(t: ^testing.T) {
 	defer yaml.destroy(&qc_doc)
 	testing.expect_value(t, qc_err, nil)
 
-	qj_out, _, qj_werr := yaml.write(&qc_doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{.Json}})
+	qj_out, _, qj_werr := yaml.write(&qc_doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{dialect = .Json}})
 	defer delete(qj_out)
 	testing.expect_value(t, qj_werr, nil)
-	qj_back, qj_berr := yaml.build(qj_out, .Yaml_1_2, {format = yaml.Yaml_Options{.Json}})
+	qj_back, qj_berr := yaml.build(qj_out, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Json}})
 	defer yaml.destroy(&qj_back)
 	testing.expectf(t, qj_berr == nil, "Core -> Json re-read failed on %q: %v", string(qj_out), qj_berr)
 	if qj_berr == nil {
@@ -692,7 +692,7 @@ dialect_edit_and_unspellable_edges :: proc(t: ^testing.T) {
 
 	// 3. `.Yaml_Merge` doc with `.Core`-invalid tag (`!!int abc`) before `<<:` under `.Failsafe` still detects `.Merged` in `edit`.
 	merge_fs := transmute([]u8)string("bad: !!int abc\ndefs: &d\n  k: 1\nhost:\n  <<: *d\n  a: 2\n")
-	mf_doc, mf_err := yaml.build(merge_fs, .Yaml_Merge, {format = yaml.Yaml_Options{.Failsafe}})
+	mf_doc, mf_err := yaml.build(merge_fs, .Yaml_Merge, {format = yaml.Yaml_Options{dialect = .Failsafe}})
 	defer yaml.destroy(&mf_doc)
 	testing.expect_value(t, mf_err, nil)
 
@@ -701,7 +701,7 @@ dialect_edit_and_unspellable_edges :: proc(t: ^testing.T) {
 	defer yaml.edit_destroy(&mov)
 	_, mserr := edit.set_path(&mov, {yaml.Name("host"), yaml.Name("a")}, edit.val_string("3"))
 	testing.expect_value(t, mserr, nil)
-	_, mcerr := yaml.commit(&mov, .Yaml_Merge, {}, context.allocator, {.Failsafe})
+	_, mcerr := yaml.commit(&mov, .Yaml_Merge, {}, context.allocator, {dialect = .Failsafe})
 	mref, is_mref := mcerr.(edit.Refusal)
 	testing.expectf(t, is_mref && mref.group == .Alias_Unshare && mref.kind == .Alias_Edit_Requires_Reflow, "failsafe merge edit: got %v, want Alias_Edit_Requires_Reflow", mcerr)
 

@@ -259,12 +259,29 @@ clone_steps :: proc(into: ^Description, src_steps: []tape.Step, own: bool, a: ru
 }
 
 @(private = "file", require_results)
+clone_xml_wildcard :: proc(into: ^Description, src: Xml_Wildcard, own: bool, a: runtime.Allocator) -> (out: Xml_Wildcard, err: runtime.Allocator_Error) {
+	out = src
+	out.ns_list = nil
+	if len(src.ns_list) == 0 { return out, nil }
+	list := desc_make(string, len(src.ns_list), a) or_return
+	defer if err != nil { delete(list, a) }
+	for s, i in src.ns_list {
+		list[i] = keep_text(into, s, own) or_return
+	}
+	out.ns_list = list
+	return out, nil
+}
+
+@(private = "file", require_results)
 clone_xml_cms :: proc(into: ^Description, src_cms, existing: []Xml_Content_Model, ob: i32, own: bool, a: runtime.Allocator) -> (out: []Xml_Content_Model, err: runtime.Allocator_Error) {
 	if len(src_cms) == 0 { return existing, nil }
 	res := desc_make(Xml_Content_Model, len(existing) + len(src_cms), a) or_return
 	cloned_n := 0
 	defer if err != nil {
 		for k in 0 ..< cloned_n {
+			for pt in res[len(existing) + k].particles {
+				delete(pt.wildcard.ns_list, a)
+			}
 			delete(res[len(existing) + k].particles, a)
 		}
 		delete(res, a)
@@ -279,18 +296,68 @@ clone_xml_cms :: proc(into: ^Description, src_cms, existing: []Xml_Content_Model
 			dst.particles = ps
 			for pt, j in cm.particles {
 				ps[j] = pt
+				ps[j].wildcard.ns_list = nil
 				if !pt.is_any {
 					nm, nerr := keep_text(into, pt.name, own)
 					if nerr != nil {
+						for prev in 0 ..< j { delete(ps[prev].wildcard.ns_list, a) }
 						delete(ps, a)
 						return nil, nerr
 					}
 					ps[j].name = nm
+				} else {
+					wc, werr := clone_xml_wildcard(into, pt.wildcard, own, a)
+					if werr != nil {
+						for prev in 0 ..< j { delete(ps[prev].wildcard.ns_list, a) }
+						delete(ps, a)
+						return nil, werr
+					}
+					ps[j].wildcard = wc
 				}
 			}
 		}
 		res[len(existing) + i] = dst
 		cloned_n += 1
+	}
+	if len(existing) > 0 { delete(existing, a) }
+	return res, nil
+}
+
+@(private = "file", require_results)
+clone_xml_attr_wcs :: proc(into: ^Description, src_wcs, existing: []Xml_Attr_Wildcard, ob: i32, own: bool, a: runtime.Allocator) -> (out: []Xml_Attr_Wildcard, err: runtime.Allocator_Error) {
+	if len(src_wcs) == 0 { return existing, nil }
+	res := desc_make(Xml_Attr_Wildcard, len(existing) + len(src_wcs), a) or_return
+	cloned_n := 0
+	defer if err != nil {
+		for k in 0 ..< cloned_n {
+			delete(res[len(existing) + k].wildcard.ns_list, a)
+		}
+		delete(res, a)
+	}
+	if len(existing) > 0 { copy(res, existing) }
+	for aw, i in src_wcs {
+		wc := clone_xml_wildcard(into, aw.wildcard, own, a) or_return
+		res[len(existing) + i] = {
+			object   = aw.object + ob if aw.object >= 0 else aw.object,
+			wildcard = wc,
+		}
+		cloned_n += 1
+	}
+	if len(existing) > 0 { delete(existing, a) }
+	return res, nil
+}
+
+@(private = "file", require_results)
+clone_xml_decls :: proc(into: ^Description, src_decls, existing: []Xml_Global_Decl, nb: Node_Index, own: bool, a: runtime.Allocator) -> (out: []Xml_Global_Decl, err: runtime.Allocator_Error) {
+	if len(src_decls) == 0 { return existing, nil }
+	res := desc_make(Xml_Global_Decl, len(existing) + len(src_decls), a) or_return
+	defer if err != nil { delete(res, a) }
+	if len(existing) > 0 { copy(res, existing) }
+	for gd, i in src_decls {
+		res[len(existing) + i] = {
+			name = keep_text(into, gd.name, own) or_return,
+			node = at_index(gd.node, nb),
+		}
 	}
 	if len(existing) > 0 { delete(existing, a) }
 	return res, nil
@@ -348,19 +415,52 @@ graft_meta :: proc(into, from: ^Description, nb: Node_Index, ob: i32, own: bool)
 		case Json_Schema_Ext:
 			into.ext = Json_Schema_Ext{schema_uri = keep_text(into, e.schema_uri, own) or_return}
 		case Sql_Table_Ext:
+			checks: []Sql_Check
+			if len(e.checks) > 0 {
+				cs := desc_make(Sql_Check, len(e.checks), a) or_return
+				checks = cs
+				for chk, i in e.checks {
+					lhs, lerr := keep_text(into, chk.lhs, own)
+					if lerr != nil { delete(cs, a); return lerr }
+					rhs, rerr := keep_text(into, chk.rhs, own)
+					if rerr != nil { delete(cs, a); return rerr }
+					cs[i] = {lhs = lhs, rhs = rhs, op = chk.op}
+				}
+			}
+			sname, serr := keep_text(into, e.schema_name, own)
+			if serr != nil { delete(checks, a); return serr }
+			tname, terr := keep_text(into, e.table_name, own)
+			if terr != nil { delete(checks, a); return terr }
 			into.ext = Sql_Table_Ext{
-				schema_name = keep_text(into, e.schema_name, own) or_return,
-				table_name  = keep_text(into, e.table_name, own) or_return,
+				schema_name = sname,
+				table_name  = tname,
+				checks      = checks,
 			}
 		case Xml_Schema_Ext:
 			tns := keep_text(into, e.target_namespace, own) or_return
 			cms := clone_xml_cms(into, e.content_models, nil, ob, own, a) or_return
 			into.ext = Xml_Schema_Ext{target_namespace = tns, content_models = cms}
+			awcs := clone_xml_attr_wcs(into, e.attr_wildcards, nil, ob, own, a) or_return
+			into.ext = Xml_Schema_Ext{target_namespace = tns, content_models = cms, attr_wildcards = awcs}
+			gels := clone_xml_decls(into, e.global_elements, nil, nb, own, a) or_return
+			into.ext = Xml_Schema_Ext{target_namespace = tns, content_models = cms, attr_wildcards = awcs, global_elements = gels}
+			gats := clone_xml_decls(into, e.global_attrs, nil, nb, own, a) or_return
+			into.ext = Xml_Schema_Ext{target_namespace = tns, content_models = cms, attr_wildcards = awcs, global_elements = gels, global_attrs = gats}
 		}
-	} else if fe, ok_f := from.ext.(Xml_Schema_Ext); ok_f && len(fe.content_models) > 0 {
+	} else if fe, ok_f := from.ext.(Xml_Schema_Ext); ok_f {
 		if ie, ok_i := into.ext.(Xml_Schema_Ext); ok_i {
 			cms := clone_xml_cms(into, fe.content_models, ie.content_models, ob, own, a) or_return
-			into.ext = Xml_Schema_Ext{target_namespace = ie.target_namespace, content_models = cms}
+			ie.content_models = cms
+			into.ext = ie
+			awcs := clone_xml_attr_wcs(into, fe.attr_wildcards, ie.attr_wildcards, ob, own, a) or_return
+			ie.attr_wildcards = awcs
+			into.ext = ie
+			gels := clone_xml_decls(into, fe.global_elements, ie.global_elements, nb, own, a) or_return
+			ie.global_elements = gels
+			into.ext = ie
+			gats := clone_xml_decls(into, fe.global_attrs, ie.global_attrs, nb, own, a) or_return
+			ie.global_attrs = gats
+			into.ext = ie
 		}
 	}
 	return nil
