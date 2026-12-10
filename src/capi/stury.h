@@ -97,6 +97,7 @@ enum {
     STURY_FORMAT_ODS                = 23,
     STURY_FORMAT_DOTENV             = 24,
     STURY_FORMAT_INI                = 25,
+    STURY_FORMAT_HCL                = 26,
     STURY_FORMAT_UNKNOWN            = 255
 };
 

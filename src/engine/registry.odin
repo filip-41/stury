@@ -4,6 +4,7 @@ import "stury:formats/arrow"
 import "stury:formats/cbor"
 import "stury:formats/dotenv"
 import "stury:formats/dsv"
+import "stury:formats/hcl"
 import "stury:formats/html"
 import "stury:formats/ini"
 import "stury:formats/json"
@@ -33,6 +34,7 @@ Family :: enum u8 {
 	Sheet,
 	Dotenv,
 	Ini,
+	Hcl,
 }
 
 Format_Id :: enum u8 {
@@ -62,6 +64,7 @@ Format_Id :: enum u8 {
 	Ods,
 	Dotenv,
 	Ini,
+	Hcl,
 }
 
 Spec :: union {
@@ -78,6 +81,7 @@ Spec :: union {
 	sheet.Spec,
 	dotenv.Spec,
 	ini.Spec,
+	hcl.Spec,
 }
 
 Framing :: enum u8 {
@@ -175,6 +179,7 @@ FORMAT_META := [Format_Id]Format_Meta {
 	.Ods                = {.Ods, .Sheet, sheet.Spec.Ods, tape.FORMAT_ID_SHEET + 1, "ods", "OpenDocument Spreadsheet (ODS)", {"opendocument", "odf"}, {"ods"}, .Elements, true, true, false, false, {.Columnar_Buffered_Write}},
 	.Dotenv             = {.Dotenv, .Dotenv, dotenv.Spec.Dotenv, tape.FORMAT_ID_DOTENV, "dotenv", "dotenv", {"env"}, {"env"}, .Single, true, false, false, false, {.Single_Doc_Write}},
 	.Ini                = {.Ini, .Ini, ini.Spec.Ini, tape.FORMAT_ID_INI, "ini", "INI", {"cfg"}, {"ini", "cfg"}, .Single, true, false, false, false, {.Single_Doc_Write}},
+	.Hcl                = {.Hcl, .Hcl, hcl.Spec.Hcl, tape.FORMAT_ID_HCL, "hcl", "HCL", {"tf", "tfvars", "hcl2"}, {"hcl", "tf", "tfvars"}, .Single, true, false, false, false, {.Single_Doc_Write}},
 }
 
 to_tape_framing :: proc "contextless" (f: Framing) -> (tf: tape.Framing, framed: bool) {
@@ -233,6 +238,7 @@ format_handle_of_id :: proc "contextless" (id: Format_Id) -> ^tape.Format {
 	case .Ods:                return sheet.as(.Ods)
 	case .Dotenv:             return dotenv.as(.Dotenv)
 	case .Ini:                return ini.as(.Ini)
+	case .Hcl:                return hcl.as(.Hcl)
 	}
 	return nil
 }
@@ -266,6 +272,7 @@ reads_of_id :: proc "contextless" (id: Format_Id) -> ^tape.Reads {
 	case .Ods:                return sheet.reads(.Ods)
 	case .Dotenv:             return dotenv.reads(.Dotenv)
 	case .Ini:                return ini.reads(.Ini)
+	case .Hcl:                return hcl.reads(.Hcl)
 	}
 	return nil
 }

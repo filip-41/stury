@@ -49,6 +49,7 @@ FORMAT_ID_PARQUET :: Format_Id(22) // 22: Parquet
 FORMAT_ID_SHEET   :: Format_Id(23) // 23..24: Xlsx, Ods
 FORMAT_ID_DOTENV  :: Format_Id(25) // 25: Dotenv
 FORMAT_ID_INI     :: Format_Id(26) // 26: Ini
+FORMAT_ID_HCL     :: Format_Id(27) // 27: Hcl
 
 // Reports whether `f`'s plain unflagged `.Number` tokens use standard ASCII decimal spelling
 // (safe for fast decimal classification without calling `f.number`).
@@ -65,7 +66,8 @@ is_standard_decimal_format :: #force_inline proc "contextless" (f: ^Format) -> b
 		(id >= FORMAT_ID_DSV && id <= FORMAT_ID_DSV + 2) ||
 		(id >= FORMAT_ID_TOML && id <= FORMAT_ID_TOML + 1) ||
 		(id >= FORMAT_ID_YAML && id <= FORMAT_ID_YAML + 1) ||
-		id == FORMAT_ID_INI
+		id == FORMAT_ID_INI ||
+		id == FORMAT_ID_HCL
 }
 
 // Common options accepted by every format's read entry points (`validate`, `build`, `find`, `scan`, `records`).

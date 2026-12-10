@@ -8,6 +8,7 @@ import "stury:formats/arrow"
 import "stury:formats/cbor"
 import "stury:formats/dotenv"
 import "stury:formats/dsv"
+import "stury:formats/hcl"
 import "stury:formats/html"
 import "stury:formats/ini"
 import "stury:formats/json"
@@ -279,6 +280,9 @@ detect_format :: proc(src: []u8, allocator := context.allocator) -> (entry: Form
 		}
 	}
 
+	if looks_like_hcl(src[p:]) && hcl.validate(src, .Hcl, {}, allocator) == nil {
+		return entry_of_detect(.Hcl, .Single)
+	}
 	if looks_like_ini(src[p:]) && ini.validate(src, .Ini, {}, allocator) == nil {
 		return entry_of_detect(.Ini, .Single)
 	}
@@ -314,6 +318,156 @@ skip_leading_hash_lines :: proc "contextless" (s: []u8) -> []u8 {
 		break
 	}
 	return s[p:]
+}
+
+@(private = "file")
+looks_like_hcl :: proc "contextless" (s: []u8) -> bool {
+	n := len(s)
+	p := 0
+	saw_c_comment := false
+	// Skip leading whitespace and `#`, `//`, `/* ... */` comments (even long license headers).
+	for p < n {
+		for p < n && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r') {
+			p += 1
+		}
+		if p >= n {
+			return false
+		}
+		if s[p] == '#' {
+			for p < n && s[p] != '\n' && s[p] != '\r' {
+				p += 1
+			}
+			continue
+		}
+		if s[p] == '/' && p + 1 < n && s[p + 1] == '/' {
+			saw_c_comment = true
+			p += 2
+			for p < n && s[p] != '\n' && s[p] != '\r' {
+				p += 1
+			}
+			continue
+		}
+		if s[p] == '/' && p + 1 < n && s[p + 1] == '*' {
+			saw_c_comment = true
+			p += 2
+			for p + 1 < n && !(s[p] == '*' && s[p + 1] == '/') {
+				p += 1
+			}
+			if p + 1 >= n {
+				return false
+			}
+			p += 2
+			continue
+		}
+		break
+	}
+	if p >= n || s[p] == '{' || s[p] == '[' {
+		return false
+	}
+
+	// Scan up to 4 KiB past leading comments, ignoring comment and string bodies so `{` inside
+	// dotenv comments/strings/templates never triggers a false positive.
+	limit := min(n, p + 4096)
+	for p < limit {
+		for p < limit && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r') {
+			p += 1
+		}
+		if p >= limit {
+			break
+		}
+		if s[p] == '#' {
+			for p < limit && s[p] != '\n' && s[p] != '\r' { p += 1 }
+			continue
+		}
+		if s[p] == '/' && p + 1 < limit && s[p + 1] == '/' {
+			saw_c_comment = true
+			for p < limit && s[p] != '\n' && s[p] != '\r' { p += 1 }
+			continue
+		}
+		if s[p] == '/' && p + 1 < limit && s[p + 1] == '*' {
+			saw_c_comment = true
+			p += 2
+			for p + 1 < limit && !(s[p] == '*' && s[p + 1] == '/') { p += 1 }
+			p = min(p + 2, limit)
+			continue
+		}
+		c := s[p]
+		is_ident_start := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		if !is_ident_start {
+			for p < limit && s[p] != '\n' && s[p] != '\r' { p += 1 }
+			continue
+		}
+		for p < limit && ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z') || (s[p] >= '0' && s[p] <= '9') || s[p] == '_' || s[p] == '-') {
+			p += 1
+		}
+		for p < limit && (s[p] == ' ' || s[p] == '\t') { p += 1 }
+		if p >= limit {
+			break
+		}
+		if s[p] == '=' {
+			p += 1
+			for p < limit && (s[p] == ' ' || s[p] == '\t') { p += 1 }
+			if p < limit {
+				if saw_c_comment || s[p] == '{' || (s[p] == '<' && p + 1 < limit && s[p + 1] == '<') {
+					return true
+				}
+				if p + 4 <= limit && string(s[p : p + 4]) == "null" &&
+					(p + 4 == limit || s[p + 4] == ' ' || s[p + 4] == '\t' || s[p + 4] == '\n' || s[p + 4] == '\r' || s[p + 4] == '#' || s[p + 4] == '/') {
+					return true
+				}
+			}
+			// Skip remainder of this attribute value line, ignoring string contents.
+			for p < limit && s[p] != '\n' && s[p] != '\r' {
+				if s[p] == '"' {
+					p += 1
+					for p < limit && s[p] != '"' && s[p] != '\n' && s[p] != '\r' {
+						if s[p] == '\\' && p + 1 < limit { p += 2; continue }
+						p += 1
+					}
+					if p < limit && s[p] == '"' { p += 1 }
+					continue
+				}
+				if s[p] == '#' || (s[p] == '/' && p + 1 < limit && s[p + 1] == '/') {
+					if s[p] == '/' { saw_c_comment = true }
+					for p < limit && s[p] != '\n' && s[p] != '\r' { p += 1 }
+					break
+				}
+				p += 1
+			}
+			continue
+		}
+		// Block header candidate: `<ident> ( <ident> | "..." )* {` on one line.
+		for p < limit && s[p] != '\n' && s[p] != '\r' {
+			if s[p] == '{' {
+				return true
+			}
+			if s[p] == ' ' || s[p] == '\t' {
+				p += 1
+				continue
+			}
+			if s[p] == '"' {
+				p += 1
+				for p < limit && s[p] != '"' && s[p] != '\n' && s[p] != '\r' {
+					if s[p] == '\\' && p + 1 < limit { p += 2; continue }
+					p += 1
+				}
+				if p < limit && s[p] == '"' {
+					p += 1
+					continue
+				}
+				break
+			}
+			if (s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z') || s[p] == '_' {
+				for p < limit && ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z') || (s[p] >= '0' && s[p] <= '9') || s[p] == '_' || s[p] == '-') {
+					p += 1
+				}
+				continue
+			}
+			break
+		}
+		for p < limit && s[p] != '\n' && s[p] != '\r' { p += 1 }
+	}
+	return false
 }
 
 @(private = "file")

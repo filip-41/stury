@@ -40,6 +40,16 @@ config_escape_decode_dotenv :: proc(t: ^testing.T) {
 	si, oki := config.decode_quoted_into(transmute([]u8)string(`hi\n\x41\U0001F600\;\#`), buf[:], .Ini)
 	testing.expect(t, oki)
 	testing.expect_value(t, si, "hi\nA\U0001F600;#")
+
+	// HCL template escapes (`$${`, `%%{`) and nested `${...}` passthrough.
+	sh, okh := config.decode_quoted_into(transmute([]u8)string(`$${a} ${"a ${"b"}"} %%{b}`), buf[:], .Hcl)
+	testing.expect(t, okh)
+	testing.expect_value(t, sh, `${a} ${"a ${"b"}"} %{b}`)
+
+	// Tab-indented `<<-EOF` heredoc inside `${...}` template closes cleanly.
+	hd_tpl := transmute([]u8)string("${<<-EOF\n  hi\n\tEOF\n}$${y}")
+	end_tpl := config.skip_hcl_template_span(hd_tpl, 0)
+	testing.expect_value(t, string(hd_tpl[end_tpl:]), "$${y}")
 }
 
 @(test)
@@ -80,4 +90,13 @@ config_write_double_quoted_and_long_stream_keys :: proc(t: ^testing.T) {
 	lit_lf := transmute([]u8)string("a\nb")
 	tok_lf := tape.Token{kind = .String, lo = 0, n = u32(len(lit_lf)), spelling = 0}
 	testing.expect(t, !config.stream_quoted_same_text(lit_bs, tok_lit, lit_lf, tok_lf, .Dotenv))
+
+	// HCL template escaping in `write_double_quoted`.
+	out_hcl: write.Out
+	testing.expect_value(t, write.out_start(&out_hcl, context.allocator, {}, 64), nil)
+	config.write_double_quoted(&out_hcl, "a\"b\nc\b\f\x7f${x}%{y}", false, true)
+	bytes_hcl, err_hcl := write.out_finish(&out_hcl)
+	defer delete(bytes_hcl)
+	testing.expect_value(t, err_hcl, nil)
+	testing.expect_value(t, string(bytes_hcl), `"a\"b\nc\u0008\u000c\u007f$${x}%%{y}"`)
 }

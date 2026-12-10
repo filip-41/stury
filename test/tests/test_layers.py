@@ -19,7 +19,7 @@ class LayersTest(unittest.TestCase):
         path.write_text(text, encoding="utf-8")
 
     def test_is_format_classifies_formats_and_excludes_non_formats(self) -> None:
-        for fmt in ("formats/json", "formats/dsv", "formats/cbor", "formats/msgpack", "formats/toml", "formats/xml", "formats/html", "formats/yaml", "formats/dotenv", "formats/ini", "src/formats/json"):
+        for fmt in ("formats/json", "formats/dsv", "formats/cbor", "formats/msgpack", "formats/toml", "formats/xml", "formats/html", "formats/yaml", "formats/dotenv", "formats/ini", "formats/hcl", "src/formats/json"):
             self.assertTrue(is_format(fmt), fmt)
         for non_fmt in (
             "render", "unknown", "host", "testkit", "testkit/util", "testkit/mock", "formats/json/test",
@@ -49,6 +49,7 @@ class LayersTest(unittest.TestCase):
             self._write(root, "src/formats/html/ok.odin", 'package html\nimport "stury:lib/codec/markup"\n')
             self._write(root, "src/formats/dotenv/ok.odin", 'package dotenv\nimport "stury:lib/codec/config"\n')
             self._write(root, "src/formats/ini/ok.odin", 'package ini\nimport "stury:lib/codec/config"\n')
+            self._write(root, "src/formats/hcl/ok.odin", 'package hcl\nimport "stury:lib/codec/config"\n')
 
             # Disallowed edges across docbuf, codecs, and cross-family/non-family formats.
             self._write(root, "src/lib/core/docbuf/bad_hook.odin", 'package docbuf\nimport "stury:lib/core/hook"\n')

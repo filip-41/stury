@@ -154,18 +154,45 @@ has_line_break :: #force_inline proc "contextless" (s: string) -> bool #no_bound
 }
 
 @(private = "file", rodata)
+INDENT_SPACES := "                                "
+
+// Writes `depth` indentation levels into `out` according to `opts` (`tab` or `indent` spaces).
+write_indent :: #force_inline proc(out: ^write.Out, depth: int, opts: write.Options) {
+	if depth <= 0 {
+		return
+	}
+	if opts.tab {
+		for _ in 0 ..< depth {
+			write.put_byte(out, '\t')
+		}
+		return
+	}
+	spaces := int(opts.indent)
+	if spaces <= 0 {
+		spaces = 2
+	}
+	total := depth * spaces
+	for total > 0 {
+		take := min(total, len(INDENT_SPACES))
+		put_str(out, INDENT_SPACES[:take])
+		total -= take
+	}
+}
+
+@(private = "file", rodata)
 HEX_LOWER := "0123456789abcdef"
 
 // Writes `s` as a double-quoted string into `out` using SIMD bulk copies for clean ASCII runs.
 // When `ascii` is true, non-ASCII code points are escaped as `\uXXXX` (or UTF-16 surrogate pairs).
-// Control byte `0x7F` (DEL) always escapes as `\u007f`.
-write_double_quoted :: proc(out: ^write.Out, s: string, ascii: bool) #no_bounds_check {
+// When `escape_hcl_templates` is true, `${` is escaped as `$${`, `%{` as `%%{`, and `\b`/`\f` use `\u0008`/`\u000c`
+// (strict HCL2 does not recognize `\b` or `\f`). Control byte `0x7F` (DEL) always escapes as `\u007f`.
+write_double_quoted :: proc(out: ^write.Out, s: string, ascii: bool, escape_hcl_templates := false) #no_bounds_check {
 	write.put_byte(out, '"')
 	raw := transmute([]u8)s
 	n := len(raw)
 	i := 0
 	for i < n {
-		run := clean_quoted_ascii(raw[i:])
+		run := clean_hcl_quoted_ascii(raw[i:]) if escape_hcl_templates else clean_quoted_ascii(raw[i:])
 		if run > 0 {
 			put_str(out, s[i : i + run])
 			i += run
@@ -193,14 +220,26 @@ write_double_quoted :: proc(out: ^write.Out, s: string, ascii: bool) #no_bounds_
 			i += rlen
 			continue
 		}
+		if escape_hcl_templates && (b == '$' || b == '%') {
+			if i + 1 < n && raw[i + 1] == '{' {
+				write.put_byte(out, b)
+				write.put_byte(out, b)
+				write.put_byte(out, '{')
+				i += 2
+				continue
+			}
+			write.put_byte(out, b)
+			i += 1
+			continue
+		}
 		switch b {
 		case '"':  put_str(out, `\"`)
 		case '\\': put_str(out, `\\`)
 		case '\n': put_str(out, `\n`)
 		case '\r': put_str(out, `\r`)
 		case '\t': put_str(out, `\t`)
-		case '\b': put_str(out, `\b`)
-		case '\f': put_str(out, `\f`)
+		case '\b': put_str(out, `\u0008` if escape_hcl_templates else `\b`)
+		case '\f': put_str(out, `\u000c` if escape_hcl_templates else `\f`)
 		case:
 			esc := [6]u8{'\\', 'u', '0', '0', HEX_LOWER[b >> 4], HEX_LOWER[b & 0x0F]}
 			write.put(out, esc[:])
@@ -211,13 +250,13 @@ write_double_quoted :: proc(out: ^write.Out, s: string, ascii: bool) #no_bounds_
 }
 
 // Appends `s` as a double-quoted string into dynamic byte buffer `out` (used by editors without allocating `write.Out`).
-append_double_quoted :: proc(out: ^[dynamic]u8, s: string, ascii: bool) -> runtime.Allocator_Error {
+append_double_quoted :: proc(out: ^[dynamic]u8, s: string, ascii: bool, escape_hcl_templates := false) -> runtime.Allocator_Error {
 	append(out, '"') or_return
 	raw := transmute([]u8)s
 	n := len(raw)
 	i := 0
 	for i < n {
-		run := clean_quoted_ascii(raw[i:])
+		run := clean_hcl_quoted_ascii(raw[i:]) if escape_hcl_templates else clean_quoted_ascii(raw[i:])
 		if run > 0 {
 			append(out, s[i : i + run]) or_return
 			i += run
@@ -245,14 +284,26 @@ append_double_quoted :: proc(out: ^[dynamic]u8, s: string, ascii: bool) -> runti
 			i += rlen
 			continue
 		}
+		if escape_hcl_templates && (b == '$' || b == '%') {
+			if i + 1 < n && raw[i + 1] == '{' {
+				append(out, b) or_return
+				append(out, b) or_return
+				append(out, '{') or_return
+				i += 2
+				continue
+			}
+			append(out, b) or_return
+			i += 1
+			continue
+		}
 		switch b {
 		case '"':  append(out, `\"`) or_return
 		case '\\': append(out, `\\`) or_return
 		case '\n': append(out, `\n`) or_return
 		case '\r': append(out, `\r`) or_return
 		case '\t': append(out, `\t`) or_return
-		case '\b': append(out, `\b`) or_return
-		case '\f': append(out, `\f`) or_return
+		case '\b': append(out, `\u0008` if escape_hcl_templates else `\b`) or_return
+		case '\f': append(out, `\u000c` if escape_hcl_templates else `\f`) or_return
 		case:
 			esc := [6]u8{'\\', 'u', '0', '0', HEX_LOWER[b >> 4], HEX_LOWER[b & 0x0F]}
 			append(out, ..esc[:]) or_return

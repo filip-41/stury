@@ -304,7 +304,7 @@ project/deploy/worker.yaml:{"image":"worker:2.0","replicas":0}
 
 ## Formats
 
-Supports JSON (JSONC, JSON5, NDJSON), YAML, TOML, dotenv, INI, XML, HTML, CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS, plus table and Markdown output.
+Supports JSON (JSONC, JSON5, NDJSON), YAML, TOML, dotenv, INI, HCL, XML, HTML, CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS, plus table and Markdown output.
 
 <details>
 <summary>Full format matrix, compression, and edit support</summary>
@@ -318,6 +318,7 @@ Every format below supports strict `validate`, DOM `build`, `write`, and typed O
 | TOML (`stury:formats/toml`) | `toml` (1.1), `toml1.0` | Comments, tags (dates/times), styles | Lossless | Full doc | ✓ |
 | dotenv (`stury:formats/dotenv`) | `dotenv` (`env`) | Comments, styles | Lossless | Partial scan | ✓ |
 | INI (`stury:formats/ini`) | `ini` (`cfg`) | Comments, styles | Lossless | Partial scan | ✓ |
+| HCL (`stury:formats/hcl`) | `hcl` (`tf`, `tfvars`, `hcl2`) | Comments, styles | Lossless | Partial scan | ✓ |
 | XML (`stury:formats/xml`) | `xml` (1.0) | Comments, attributes, namespaces, PIs, doctype, directives | Lossless | Partial scan | ✓ |
 | HTML (`stury:formats/html`) | `html` (HTML5), `html:fragment` | Comments, attributes, namespaces, PIs, doctype | Lossless | Full doc | ✓ |
 | DSV (`stury:formats/dsv`) | `csv`, `tsv`, `plain` | Comments (head/foot with `--comment`) | Lossless | Partial scan; parallel rows | ✓ |

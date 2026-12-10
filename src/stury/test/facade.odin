@@ -28,7 +28,7 @@ lookup_and_detect_formats :: proc(t: ^testing.T) {
 	}{
 		{"json", .Json}, {"TOML", .Toml_1_1}, {"xml", .Xml}, {"csv", .Csv}, {"cbor", .Cbor},
 		{"yaml", .Yaml}, {"yaml:merge", .Yaml_Merge}, {"html", .Html}, {"html:fragment", .Html_Fragment},
-		{"msgpack", .Msgpack}, {"msgpack:compact", .Msgpack_Compact}, {"dotenv", .Dotenv}, {"env", .Dotenv}, {"ini", .Ini}, {"cfg", .Ini},
+		{"msgpack", .Msgpack}, {"msgpack:compact", .Msgpack_Compact}, {"dotenv", .Dotenv}, {"env", .Dotenv}, {"ini", .Ini}, {"cfg", .Ini}, {"hcl", .Hcl}, {"tf", .Hcl}, {"tfvars", .Hcl},
 	}) {
 		e, ok := stury.format_by_name(tc.name)
 		testing.expectf(t, ok && e.id == tc.id, "format_by_name(%q)", tc.name)
@@ -46,7 +46,7 @@ lookup_and_detect_formats :: proc(t: ^testing.T) {
 		{"config.toml", .Toml_1_1, .Single, false}, {"feed.xml", .Xml, .Single, false},
 		{"table.csv", .Csv, .Single, false}, {"blob.cbor", .Cbor, .Single, false},
 		{"service.yaml", .Yaml, .Single, false}, {"page.htm", .Html, .Single, false},
-		{"blob.mpk", .Msgpack, .Single, false}, {".env.local", .Dotenv, .Single, false}, {"service.ini", .Ini, .Single, false},
+		{"blob.mpk", .Msgpack, .Single, false}, {".env.local", .Dotenv, .Single, false}, {"service.ini", .Ini, .Single, false}, {"main.tf", .Hcl, .Single, false},
 	}) {
 		ep, fr, pok := stury.format_of_path(tc.path)
 		testing.expectf(t, pok && ep.id == tc.id && (!tc.check_fr || fr == tc.fr), "format_of_path(%q)", tc.path)
@@ -65,6 +65,7 @@ lookup_and_detect_formats :: proc(t: ^testing.T) {
 		{transmute([]u8)string("id,name\n1,ada\n"), .Csv},
 		{transmute([]u8)string("export APP_ENV=prod\nPORT=8080\n"), .Dotenv},
 		{transmute([]u8)string("; comment\n[server]\nhost = localhost\nport = 8080\n"), .Ini},
+		{transmute([]u8)string("resource \"aws_instance\" \"web\" {\n  ami = \"ami-123\"\n}\n"), .Hcl},
 		{cbor_bytes[:], .Cbor},
 	}) {
 		ed, _, dok := stury.detect_format(tc.src)

@@ -8,6 +8,7 @@ import "core:testing"
 import "stury:formats/cbor"
 import "stury:formats/dotenv"
 import "stury:formats/dsv"
+import "stury:formats/hcl"
 import "stury:formats/html"
 import "stury:formats/ini"
 import "stury:formats/json"
@@ -168,6 +169,18 @@ gen_dotenv_doc :: proc() -> []u8 {
 gen_ini_doc :: proc() -> []u8 {
 	b := strings.builder_make()
 	fmt.sbprintf(&b, "# seed header\nid = %d\nname = '%s'\n\n[meta]\nscore = %d # inline\ntag = \"%s\"\n",
+		rand.int_max(1000),
+		ORACLE_STRS[rand.int_max(len(ORACLE_STRS))],
+		rand.int_max(500),
+		ORACLE_STRS[rand.int_max(len(ORACLE_STRS))],
+	)
+	return transmute([]u8)strings.to_string(b)
+}
+
+@(private = "file")
+gen_hcl_doc :: proc() -> []u8 {
+	b := strings.builder_make()
+	fmt.sbprintf(&b, "# seed header\nid = %d\nname = \"%s\"\nresource \"demo\" \"web\" {{\n  score = %d\n  tag = \"%s\"\n}}\n",
 		rand.int_max(1000),
 		ORACLE_STRS[rand.int_max(len(ORACLE_STRS))],
 		rand.int_max(500),
@@ -540,6 +553,12 @@ oracle_validate_build_scan_find_and_roundtrip :: proc(t: ^testing.T) {
 		verify_corrupted_agreement(t, inid, ini.Spec.Ini, "ini")
 		delete(inid)
 
+		// HCL
+		hcld := gen_hcl_doc()
+		verify_format_invariants(t, hcld, hcl.Spec.Hcl, p_id[:], "hcl")
+		verify_corrupted_agreement(t, hcld, hcl.Spec.Hcl, "hcl")
+		delete(hcld)
+
 		// XML
 		xm := gen_xml_doc()
 		verify_format_invariants(t, xm, xml.Spec.Xml, p_xml[:], "xml")
@@ -689,6 +708,11 @@ oracle_edit_noop_and_random_mutations :: proc(t: ^testing.T) {
 		inid := gen_ini_doc()
 		verify_edit_noop_and_mutate(t, inid, ini.Spec.Ini, p_id[:], v_int, "ini")
 		delete(inid)
+
+		// HCL
+		hcld := gen_hcl_doc()
+		verify_edit_noop_and_mutate(t, hcld, hcl.Spec.Hcl, p_id[:], v_int, "hcl")
+		delete(hcld)
 
 		// XML
 		xm := gen_xml_doc()

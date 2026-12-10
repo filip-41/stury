@@ -3,6 +3,7 @@ package stury_tests
 import "core:testing"
 import "stury:formats/dotenv"
 import "stury:formats/dsv"
+import "stury:formats/hcl"
 import "stury:formats/html"
 import "stury:formats/ini"
 import "stury:formats/json"
@@ -37,6 +38,8 @@ a_text_changes_format :: proc(t: ^testing.T) {
 		{`{"APP_ENV":"prod","PORT":8080}`, json.Spec.Json, dotenv.Spec.Dotenv, "APP_ENV=prod\nPORT=8080\n"},
 		{"# top\n[server]\nhost = localhost\nport = 8080\n", ini.Spec.Ini, json.Spec.Json, `{"server":{"host":"localhost","port":8080}}`},
 		{`{"server":{"host":"localhost","port":8080}}`, json.Spec.Json, ini.Spec.Ini, "[server]\nhost = localhost\nport = 8080\n"},
+		{"resource \"aws_instance\" \"web\" {\n  ami = \"ami-123\"\n}\n", hcl.Spec.Hcl, json.Spec.Json, `{"resource":{"aws_instance":{"web":{"ami":"ami-123"}}}}`},
+		{`{"region":"us-east-1","count":2}`, json.Spec.Json, hcl.Spec.Hcl, "region = \"us-east-1\"\ncount = 2\n"},
 	}
 	for c, k in cases {
 		text, _, err := stury.format(transmute([]u8)c.src, c.from, c.to)

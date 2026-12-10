@@ -9,12 +9,13 @@ import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
-// Shared SIMD/SWAR text-scanning, UTF-8 validation, escape decoding,
+// Shared SIMD/SWAR text-scanning, UTF-8 validation, escape decoding, HCL template skipping,
 // and streaming allocation-free key comparison/hashing primitives for line-oriented config formats.
 
-// Controls which backslash escapes `decode_escape` / `decode_quoted_into` recognize.
+// Controls which backslash escapes and template markers `decode_escape` / `decode_quoted_into` recognize.
 Escape_Mode :: enum u8 {
 	Ini,    // \\ \" \n \r \t \0 \b \f \' \; \# \xHH \uHHHH (with surrogate pairs) \UHHHHHHHH
+	Hcl,    // \\ \" \n \r \t \uHHHH (with surrogate pairs) \UHHHHHHHH + $${ -> ${ and %%{ -> %{
 	Dotenv, // \\ \" \n \r \t \f \b \v \0 \$ \' \/ \uHHHH (with surrogate pairs) + literal \X
 }
 
@@ -43,6 +44,16 @@ QUOTED_ASCII_STOP: [256]bool = {
 	0x00 ..< 0x20 = true,
 	'"'           = true,
 	'\\'          = true,
+	0x7F ..= 0xFF = true,
+}
+
+@(private = "file", rodata)
+HCL_QUOTED_ASCII_STOP: [256]bool = {
+	0x00 ..< 0x20 = true,
+	'"'           = true,
+	'\\'          = true,
+	'$'           = true,
+	'%'           = true,
 	0x7F ..= 0xFF = true,
 }
 
@@ -83,6 +94,30 @@ quoted_hits16 :: #force_inline proc "contextless" (v: V16) -> bool {
 @(private = "file")
 quoted_hits8 :: #force_inline proc "contextless" (w: u64) -> bool {
 	return (w & SWAR_HIGH) != 0 || swar_has_less(w, 0x20) || swar_has_byte(w, '"') || swar_has_byte(w, '\\') || swar_has_byte(w, 0x7F)
+}
+
+@(private = "file")
+hcl_quoted_hits16 :: #force_inline proc "contextless" (v: V16) -> bool {
+	when !kernel.NO_SIMD {
+		hi := simd.lanes_ge(v, V16(0x80))
+		ctrl := simd.lanes_lt(v, V16(0x20))
+		del := simd.lanes_eq(v, V16(0x7F))
+		q := simd.lanes_eq(v, V16('"'))
+		bs := simd.lanes_eq(v, V16('\\'))
+		dl := simd.lanes_eq(v, V16('$'))
+		pc := simd.lanes_eq(v, V16('%'))
+		m1 := simd.bit_or(simd.bit_or(hi, ctrl), simd.bit_or(q, bs))
+		m2 := simd.bit_or(simd.bit_or(dl, pc), del)
+		return kernel.any_lane16(simd.bit_or(m1, m2))
+	} else {
+		_ = v
+		return false
+	}
+}
+
+@(private = "file")
+hcl_quoted_hits8 :: #force_inline proc "contextless" (w: u64) -> bool {
+	return (w & SWAR_HIGH) != 0 || swar_has_less(w, 0x20) || swar_has_byte(w, '"') || swar_has_byte(w, '\\') || swar_has_byte(w, '$') || swar_has_byte(w, '%') || swar_has_byte(w, 0x7F)
 }
 
 // Whether `b` is horizontal ASCII whitespace (`' '` or `'\t'`).
@@ -136,6 +171,36 @@ clean_line_ascii :: #force_inline proc "contextless" (b: []u8) -> int {
 @(require_results)
 clean_quoted_ascii :: #force_inline proc "contextless" (b: []u8) -> int {
 	return kernel.clean_prefix(b, &QUOTED_ASCII_STOP, quoted_hits16, quoted_hits8)
+}
+
+// Returns the length of the leading clean ASCII run before `"`, `\`, `$`, `%`, `< 0x20`, `0x7F`, or `>= 0x80`.
+@(require_results)
+clean_hcl_quoted_ascii :: #force_inline proc "contextless" (b: []u8) -> int {
+	return kernel.clean_prefix(b, &HCL_QUOTED_ASCII_STOP, hcl_quoted_hits16, hcl_quoted_hits8)
+}
+
+// Validates UTF-8 across `src[lo:hi]` using 64-byte SIMD `kernel.ascii_prefix` skipping.
+@(require_results)
+validate_utf8_range :: proc "contextless" (src: []u8, lo, hi: int) -> (bad_at: int, truncated: bool, ok: bool) #no_bounds_check {
+	p := lo
+	base := raw_data(src)
+	end_ptr := base[hi:]
+	for p < hi {
+		p += kernel.ascii_prefix(src[p:hi])
+		if p >= hi {
+			return hi, false, true
+		}
+		q, step := kernel.utf8_step(base[p:], end_ptr)
+		switch step {
+		case .Ok:
+			p = intrinsics.ptr_sub(q, base)
+		case .Truncated:
+			return p, true, false
+		case .Ill:
+			return p, false, false
+		}
+	}
+	return hi, false, true
 }
 
 // Scans from `pos` to the first `\n`, `\r`, or `len(src)` while validating UTF-8 unless `allow_invalid_utf8` is true.
@@ -223,6 +288,12 @@ decode_escape :: #force_inline proc "contextless" (e: [^]u8, room: int, mode: Es
 			cp, ok := hex8_scalar(e[2:])
 			return cp, 10 if ok else 0
 		}
+	case .Hcl:
+		if e[1] == 'U' {
+			if room < 10 { return 0, 0 }
+			cp, ok := hex8_scalar(e[2:])
+			return cp, 10 if ok else 0
+		}
 	case .Dotenv:
 		switch e[1] {
 		case '0':  return 0, 2
@@ -241,7 +312,159 @@ decode_escape :: #force_inline proc "contextless" (e: [^]u8, room: int, mode: Es
 	return 0, 0
 }
 
+// Iteratively skips a balanced HCL `${...}` or `%{...}` template starting at `start` (pointing at `$` or `%`).
+// Handles nested double-quoted strings containing nested `${...}`/`%{...}`, `$${`/`%%{` escapes,
+// `#`/`//`/`/* */` comments, and nested heredocs `<<EOF` / `<<-EOF` without recursion or allocation.
+// Returns the byte offset immediately after the matching `}`, or `len(raw)` if unbalanced.
+@(require_results)
+skip_hcl_template_span :: proc "contextless" (raw: []u8, start: int) -> int #no_bounds_check {
+	n := len(raw)
+	if start + 1 >= n || (raw[start] != '$' && raw[start] != '%') || raw[start + 1] != '{' {
+		return start
+	}
+	// Packed bitset: bit = 0 inside `${...}`/`%{...}`/`{...}` braces, 1 inside `"..."` string (4,096 levels).
+	STACK_CAP :: 4096
+	stack: [STACK_CAP / 64]u64
+	sp := 1
+	i := start + 2
+	for i < n && sp > 0 {
+		top := sp - 1
+		in_str := (stack[top >> 6] & (u64(1) << uint(top & 63))) != 0
+		if in_str {
+			c := raw[i]
+			if c == '\\' {
+				i += 2 if i + 1 < n else 1
+				continue
+			}
+			if c == '"' {
+				sp -= 1
+				i += 1
+				continue
+			}
+			if (c == '$' || c == '%') && i + 2 < n && raw[i + 1] == c && raw[i + 2] == '{' {
+				i += 3
+				continue
+			}
+			if (c == '$' || c == '%') && i + 1 < n && raw[i + 1] == '{' {
+				if sp >= STACK_CAP {
+					return n
+				}
+				stack[sp >> 6] &~= u64(1) << uint(sp & 63)
+				sp += 1
+				i += 2
+				continue
+			}
+			i += 1
+			continue
+		}
+		// Inside template expression braces.
+		c := raw[i]
+		switch c {
+		case '"':
+			if sp >= STACK_CAP {
+				return n
+			}
+			stack[sp >> 6] |= u64(1) << uint(sp & 63)
+			sp += 1
+			i += 1
+		case '{':
+			if sp >= STACK_CAP {
+				return n
+			}
+			stack[sp >> 6] &~= u64(1) << uint(sp & 63)
+			sp += 1
+			i += 1
+		case '}':
+			sp -= 1
+			i += 1
+		case '#':
+			i += 1
+			for i < n && raw[i] != '\n' {
+				i += 1
+			}
+		case '/':
+			if i + 1 < n && raw[i + 1] == '/' {
+				i += 2
+				for i < n && raw[i] != '\n' {
+					i += 1
+				}
+			} else if i + 1 < n && raw[i + 1] == '*' {
+				i += 2
+				for i + 1 < n && !(raw[i] == '*' && raw[i + 1] == '/') {
+					i += 1
+				}
+				i = min(i + 2, n)
+			} else {
+				i += 1
+			}
+		case '<':
+			if i + 1 < n && raw[i + 1] == '<' {
+				if next_i, ok := skip_hcl_heredoc(raw, i, true); ok {
+					i = next_i
+				} else {
+					i = next_i
+				}
+			} else {
+				i += 1
+			}
+		case:
+			i += 1
+		}
+	}
+	return i
+}
+
+// Skips an HCL `<<EOF` / `<<-EOF` heredoc starting at `start` (pointing at `<<`).
+// When `skip_eol` is true, returns the offset past the closing marker's newline; otherwise returns the end of the marker.
+// Returns `ok = false` when `start` is not a valid heredoc introducer or EOF is reached before the closing marker.
+@(require_results)
+skip_hcl_heredoc :: proc "contextless" (raw: []u8, start: int, skip_eol: bool) -> (end: int, ok: bool) #no_bounds_check {
+	n := len(raw)
+	p := start + 2
+	indented := false
+	if p < n && raw[p] == '-' {
+		indented = true
+		p += 1
+	}
+	m_lo := p
+	if m_lo >= n || !((raw[m_lo] >= 'A' && raw[m_lo] <= 'Z') || (raw[m_lo] >= 'a' && raw[m_lo] <= 'z') || raw[m_lo] == '_' || raw[m_lo] >= 0x80) {
+		return start + 2, false
+	}
+	for p < n && ((raw[p] >= 'A' && raw[p] <= 'Z') || (raw[p] >= 'a' && raw[p] <= 'z') || (raw[p] >= '0' && raw[p] <= '9') || raw[p] == '_' || raw[p] == '-' || raw[p] >= 0x80) {
+		p += 1
+	}
+	marker := string(raw[m_lo:p])
+	if p < n && raw[p] == '\r' && p + 1 < n && raw[p + 1] == '\n' {
+		p += 2
+	} else if p < n && raw[p] == '\n' {
+		p += 1
+	} else {
+		return p, false
+	}
+	for p < n {
+		line_lo := p
+		for p < n && raw[p] != '\n' {
+			p += 1
+		}
+		line_hi := p - 1 if (p > line_lo && raw[p - 1] == '\r') else p
+		if p < n && raw[p] == '\n' {
+			p += 1
+		}
+		chk := line_lo
+		if indented {
+			for chk < line_hi && is_hws(raw[chk]) {
+				chk += 1
+			}
+		}
+		if string(raw[chk:line_hi]) == marker {
+			return p if skip_eol else line_hi, true
+		}
+	}
+	return n, false
+}
+
 // Decodes a double-quoted payload `raw` (quotes already stripped) into `buf` under `mode`, without allocating.
+// For `.Hcl`, also unescapes `$${` -> `${` and `%%{` -> `%{` in literal template text (leaving balanced `${...}` / `%{...}` intact).
 @(require_results)
 decode_quoted_into :: proc "contextless" (raw: []u8, buf: []u8, mode: Escape_Mode) -> (s: string, ok: bool) #no_bounds_check {
 	i, w := 0, 0
@@ -276,9 +499,30 @@ decode_quoted_into :: proc "contextless" (raw: []u8, buf: []u8, mode: Escape_Mod
 			i += step
 			continue
 		}
+		if mode == .Hcl && (c == '$' || c == '%') && i + 2 < n && raw[i + 1] == c && raw[i + 2] == '{' {
+			if w + 2 > len(buf) {
+				return "", false
+			}
+			buf[w] = c
+			buf[w + 1] = '{'
+			w += 2
+			i += 3
+			continue
+		}
+		if mode == .Hcl && (c == '$' || c == '%') && i + 1 < n && raw[i + 1] == '{' {
+			end := skip_hcl_template_span(raw, i)
+			seg_len := end - i
+			if w + seg_len > len(buf) {
+				return "", false
+			}
+			intrinsics.mem_copy_non_overlapping(&buf[w], base[i:], seg_len)
+			w += seg_len
+			i = end
+			continue
+		}
 		start := i
 		i += 1
-		for i < n && raw[i] != '\\' {
+		for i < n && raw[i] != '\\' && !(mode == .Hcl && (raw[i] == '$' || raw[i] == '%')) {
 			i += 1
 		}
 		seg_len := i - start
@@ -325,7 +569,8 @@ quoted_stream_next :: proc "contextless" (r: ^Quoted_Stream) -> (piece: []u8, ok
 		r.pos = n
 		return raw[i:n], true
 	}
-	if raw[i] == '\\' {
+	c := raw[i]
+	if c == '\\' {
 		ch, step := decode_escape(raw_data(raw)[i:], n - i, r.mode)
 		if step == 0 {
 			if r.mode == .Dotenv && i + 1 < n {
@@ -344,9 +589,20 @@ quoted_stream_next :: proc "contextless" (r: ^Quoted_Stream) -> (piece: []u8, ok
 		r.pos = i + step
 		return r.utf[:enc_n], true
 	}
+	if r.mode == .Hcl && (c == '$' || c == '%') && i + 2 < n && raw[i + 1] == c && raw[i + 2] == '{' {
+		r.utf[0] = c
+		r.utf[1] = '{'
+		r.pos = i + 3
+		return r.utf[:2], true
+	}
+	if r.mode == .Hcl && (c == '$' || c == '%') && i + 1 < n && raw[i + 1] == '{' {
+		end := skip_hcl_template_span(raw, i)
+		r.pos = end
+		return raw[i:end], true
+	}
 	start := i
 	i += 1
-	for i < n && raw[i] != '\\' {
+	for i < n && raw[i] != '\\' && !(r.mode == .Hcl && (raw[i] == '$' || raw[i] == '%')) {
 		i += 1
 	}
 	r.pos = i

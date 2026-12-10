@@ -6,6 +6,7 @@
 
 - Added native `dotenv` (`.env`, `.env.*`) format support across `stury:formats/dotenv`, shared `stury:lib/codec/config`, `stury:engine`, `stury:capi` (`STURY_FORMAT_DOTENV`), `stury:stury`, and CLI (`--from dotenv|env`, `--to dotenv|env`, `fmt`, lossless byte-preserving `edit`, `check`, `diff`, `serve`), with zero-allocation streaming `validate`, partial `scan`, and single-allocation fast writing.
 - Added native `ini` (`.ini`, `.cfg`) format support across `stury:formats/ini`, `stury:engine`, `stury:capi` (`STURY_FORMAT_INI`), `stury:stury`, and CLI (`--from ini|cfg`, `--to ini|cfg`, `fmt`, lossless byte-preserving `edit`, `check`, `diff`, `serve`), with single-pass direct-to-tape `build`, `[section]` merging, `#`/`;` comments, continuations, and fast unquoted/quoted writing.
+- Added native `hcl` (`.hcl`, `.tf`, `.tfvars`) format support across `stury:formats/hcl`, `stury:engine`, `stury:capi` (`STURY_FORMAT_HCL`), `stury:stury`, and CLI (`--from hcl|tf|tfvars|hcl2`, `--to hcl|tf|tfvars`, `fmt`, surgical lossless block/attribute `edit`, `check`, `diff`, `serve`), with labeled block merging, repeated-block array promotion, heredocs, templates, `#`/`//`/`/* */` comments, and register-hoisted fast writing.
 
 ## 0.4.3 (2026-12-09)
 

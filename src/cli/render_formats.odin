@@ -740,6 +740,10 @@ refusal_reason_text :: proc(e: engine.Write_Refused, doc: ^tape.Document, to: en
 		if nk == .Array || nk == .Null { return "INI does not support arrays or null values" }
 		if nk == .String || nk == .Plain { return "invalid INI key, section name, or UTF-8 string" }
 		if nk == .Number { return "non-finite number cannot be represented in INI" }
+	case .Hcl:
+		if e.node == root && nk != .Object { return "HCL root must be an object" }
+		if (nk == .String || nk == .Plain) && doc.nodes[e.node].role == .Key { return "invalid or duplicate HCL key" }
+		if nk == .Number { return "non-finite number cannot be represented in HCL" }
 	case .Cbor, .Msgpack, .Arrow:
 	}
 	return msgs[e.why]

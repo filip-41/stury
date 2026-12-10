@@ -135,6 +135,7 @@ make_write_opts :: proc(o: ^Options, sp: engine.Spec, indent_val: i8) -> engine.
 	case .Html:    return {indent = ind, tab = tab, ascii = o.ascii}
 	case .Dotenv:  return {sort_keys = o.sort_keys, ascii = o.ascii}
 	case .Ini:     return {indent = ind if (o.indent_set || o.tab) else 0, tab = tab, sort_keys = o.sort_keys, ascii = o.ascii}
+	case .Hcl:     return {indent = ind, tab = tab, sort_keys = o.sort_keys, ascii = o.ascii}
 	}
 	return {}
 }
