@@ -621,7 +621,7 @@ commit_cross_format :: proc(ov: ^edit.Overlay, base_spec: Spec, has_base: bool, 
 			has_mat = true
 			src_doc = &mat_doc
 		} else {
-			base_opts := edit.Options{budget = eff_opts.budget, target = ov.base.format, reflow = true}
+			base_opts := edit.Options{budget = eff_opts.budget, target = ov.base.format, reflow = true, edit_anchors = eff_opts.edit_anchors}
 			base_doc, base_res = commit_same_family_document(ov, base_spec, base_opts, allocator, yaml_opts) or_return
 			has_base_doc = true
 			base_dropped = base_res.dropped

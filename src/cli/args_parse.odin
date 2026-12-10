@@ -562,6 +562,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "yes":                 o.yes = true
 	case "check":               o.check = true
 	case "reflow":              o.reflow = true
+	case "edit-anchors":        o.edit_anchors = true
 	case "diff":                o.diff_preview = true
 	case "follow":              o.follow = true
 	case "each":                o.each = true

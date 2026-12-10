@@ -52,10 +52,13 @@ apply_container_delta :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, stack: ^[d
 			tk_tmp := edit.decode_node_text_tmp(cx.doc, tape.Node_Index(it.key), cx.a) or_return
 			if new_k, has_ren := renames[tk_tmp.text]; has_ren {
 				if frozen_of(cx, it.key) == .Anchored {
-					if !cx.opts.reflow {
+					if cx.opts.edit_anchors {
+						unfreeze_anchor_in_place(cx, it.key)
+					} else if cx.opts.reflow {
+						unshare_anchor(cx, it.key) or_return
+					} else {
 						return edit.refuse(.Alias_Edit_Requires_Reflow, "renaming an anchored YAML key with live aliases requires reflow", tape.Node_Index(it.key), cx.lo[it.key])
 					}
-					unshare_anchor(cx, it.key) or_return
 				}
 				set_key(cx, it.key, new_k) or_return
 			}
@@ -71,7 +74,9 @@ apply_container_delta :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, stack: ^[d
 
 	if has_order {
 		edit.validate_order(d.order[:], removed, ins_count, cx.a) or_return
-		plan_anchor_reorder(cx, c, items, removed, d.order[:]) or_return
+		if reflowed := plan_anchor_reorder(cx, h, c, items, removed, d.order[:]) or_return; reflowed {
+			return nil
+		}
 	}
 
 	if .Bracket in cx.flags[c] { return regroup_flow(cx, h, n, c, items, removed, d, has_order) }

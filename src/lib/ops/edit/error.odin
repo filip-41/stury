@@ -11,7 +11,8 @@ import "stury:lib/core/tape"
 //    composers can express it (multi-range members, TOML sections before top-level lines, comments in multi-item
 //    flow lines, neighbour style inheritance); any remaining case is refused unless `Options.reflow` is enabled,
 //    in which case the smallest enclosing container is rewritten and reported in `Commit_Result.rewritten`.
-// 3. `Alias_Unshare`: edits through YAML aliases or merge keys; runs only under `Options.reflow = true`.
+// 3. `Alias_Unshare`: edits through YAML aliases, live-aliased anchors, or merge keys; runs under `Options.reflow = true`
+//    (unsharing the edited path) or, for anchor definition edits, `Options.edit_anchors = true` (updating aliases too).
 
 Refusal_Group :: enum u8 {
 	Format_Impossible,
@@ -42,7 +43,7 @@ Refusal_Kind :: enum u8 {
 	Unsupported,
 	// Group 2: Layout_Conflict (accepted under `Options.reflow = true`).
 	Layout_Reflow_Needed,
-	// Group 3: Alias_Unshare (accepted under `Options.reflow = true`).
+	// Group 3: Alias_Unshare (accepted under `Options.reflow = true`, or `Options.edit_anchors = true` for anchor definitions).
 	Alias_Edit_Requires_Reflow,
 }
 
@@ -103,7 +104,11 @@ Options :: struct {
 	// Opt-in flag (`--reflow`): when a layout cannot be expressed byte-locally, rewrite only the smallest enclosing
 	// value in the target format's normal layout while keeping every byte outside byte-exact, and report the rewritten
 	// output ranges in `Commit_Result.rewritten`. Group 1 refusals remain refused even when `reflow` is true.
-	reflow:  bool,
+	reflow:       bool,
+	// Opt-in flag (`--edit-anchors`): allow editing a YAML anchor definition in place so every `*alias` and
+	// `<<: *alias` referencing it follows the change. Default behavior refuses edits on live-aliased anchors;
+	// `reflow` alone unshares them so aliases keep the original value.
+	edit_anchors: bool,
 	// Use tabs instead of spaces when no neighbour shows indentation.
 	tab:     bool,
 	// When true, `commit_document` / `splice_document` marks the returned document `.Owns_Src`, takes ownership of

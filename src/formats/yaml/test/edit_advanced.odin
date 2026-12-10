@@ -3,6 +3,7 @@ package yaml_tests
 import "base:runtime"
 import "core:strings"
 import "core:testing"
+import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import "stury:testkit"
 import "stury:formats/yaml"
@@ -767,4 +768,455 @@ edit_set_style_on_merge_mapping :: proc(t: ^testing.T) {
 	want_doc, _ := yaml.build(transmute([]u8)string("base: {x: 1, y: 2}\nchild: {y: 9, x: 1}\n"))
 	defer yaml.destroy(&want_doc)
 	testing.expect(t, testkit.values_agree(t, &rebuilt, yaml.ROOT, &want_doc, yaml.ROOT, {}, "merge set_style flow"))
+}
+
+// Opt-in `edit_anchors = true`: edits an anchored node in place so all `*alias` and `<<: *alias`
+// consumers follow, while still refusing alias edits and anchor deletions without `reflow = true`.
+@(test)
+edit_anchors_in_place_propagates_to_aliases_and_merges :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// 1. Block mapping anchor: scalar edit, insert, delete, and reorder keep `&b`, update all `*b` aliases,
+	//    emit zero reflows, and `commit_document` returns a tape agreeing with a full rebuild.
+	{
+		src := transmute([]u8)string("base: &b\n  x: 1 # keep\n  y: 2\na: *b\nc: *b\n")
+		doc, berr := yaml.build(src)
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+		defer yaml.edit_destroy(&ov)
+		_, e1 := edit.set_path(&ov, path_steps("base.x"), edit.val_int(99))
+		testing.expect_value(t, e1, nil)
+		_, e2 := edit.set_path(&ov, path_steps("base.z"), edit.val_int(3))
+		testing.expect_value(t, e2, nil)
+		testing.expect_value(t, edit.del_path(&ov, path_steps("base.y")), nil)
+
+		_, e_def := yaml.commit(&ov, .Yaml_1_2, {})
+		ref, is_ref := e_def.(edit.Refusal)
+		testing.expectf(t, is_ref && ref.kind == .Alias_Edit_Requires_Reflow, "default anchor edit must refuse: %v", e_def)
+
+		d_out, res, cerr := yaml.commit_document(&ov, .Yaml_1_2, {edit_anchors = true})
+		defer yaml.destroy(&d_out)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, len(res.rewritten), 0)
+		testing.expect_value(t, string(res.bytes), "base: &b\n  x: 99 # keep\n  z: 3\na: *b\nc: *b\n")
+
+		rebuilt, rerr := yaml.build(res.bytes)
+		defer yaml.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		testing.expect(t, testkit.values_agree(t, &d_out, yaml.ROOT, &rebuilt, yaml.ROOT, {}, "commit_document anchor edit"))
+		want_doc, _ := yaml.build(transmute([]u8)string("base: {x: 99, z: 3}\na: {x: 99, z: 3}\nc: {x: 99, z: 3}\n"))
+		defer yaml.destroy(&want_doc)
+		testing.expect(t, testkit.values_agree(t, &rebuilt, yaml.ROOT, &want_doc, yaml.ROOT, {}, "anchor edit aliases follow"))
+	}
+
+	// 2. Scalar anchor, scalar->block replacement, and next-line `&anchor` block->scalar replacement.
+	{
+		src := transmute([]u8)string("s: &s 'hello'\nu: *s\n")
+		doc, _ := yaml.build(src)
+		defer yaml.destroy(&doc)
+
+		ov: yaml.Overlay
+		_ = yaml.edit_init(&ov, &doc)
+		defer yaml.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, path_steps("s"), edit.val_string("hello!"))
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {edit_anchors = true})
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, string(res.bytes), "s: &s 'hello!'\nu: *s\n")
+
+		ov2: yaml.Overlay
+		_ = yaml.edit_init(&ov2, &doc)
+		defer yaml.edit_destroy(&ov2)
+		sh, _ := edit.set_path(&ov2, path_steps("s"), edit.val_object())
+		_, _ = edit.set_member(&ov2, sh, "k", edit.val_int(1))
+		res2, cerr2 := yaml.commit(&ov2, .Yaml_1_2, {edit_anchors = true})
+		defer edit.destroy_commit_result(&res2)
+		testing.expect_value(t, cerr2, nil)
+		testing.expect_value(t, string(res2.bytes), "s: &s\n  k: 1\nu: *s\n")
+	}
+	{
+		// Next-line `&b` on block mapping replaced with scalar preserves `&b`.
+		src := transmute([]u8)string("base:\n  &b\n  x: 1\nuse: *b\n")
+		doc, berr := yaml.build(src)
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		_ = yaml.edit_init(&ov, &doc)
+		defer yaml.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, path_steps("base"), edit.val_int(42))
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {edit_anchors = true})
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect(t, strings.contains(string(res.bytes), "&b 42") && strings.contains(string(res.bytes), "use: *b"), string(res.bytes))
+
+		rebuilt, rerr := yaml.build(res.bytes)
+		defer yaml.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		want_doc, _ := yaml.build(transmute([]u8)string("base: 42\nuse: 42\n"))
+		defer yaml.destroy(&want_doc)
+		testing.expect(t, testkit.values_agree(t, &rebuilt, yaml.ROOT, &want_doc, yaml.ROOT, {}, "next-line anchor replace"))
+	}
+
+	// 3. Merge-key (`<<: *b`) consumer follows anchor edit in place without touching `<<: *b`.
+	{
+		src := transmute([]u8)string("base: &b\n  x: 1\n  y: 2\nsvc:\n  <<: *b\n  y: 9\n")
+		doc, berr := yaml.build(src, .Yaml_Merge)
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		_ = yaml.edit_init(&ov, &doc)
+		defer yaml.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, path_steps("base.x"), edit.val_int(42))
+		res, cerr := yaml.commit(&ov, .Yaml_Merge, {edit_anchors = true})
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, string(res.bytes), "base: &b\n  x: 42\n  y: 2\nsvc:\n  <<: *b\n  y: 9\n")
+
+		rebuilt, rerr := yaml.build(res.bytes, .Yaml_Merge)
+		defer yaml.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		want_doc, _ := yaml.build(transmute([]u8)string("base: {x: 42, y: 2}\nsvc: {y: 9, x: 42}\n"))
+		defer yaml.destroy(&want_doc)
+		testing.expect(t, testkit.values_agree(t, &rebuilt, yaml.ROOT, &want_doc, yaml.ROOT, {}, "merge consumer follows anchor"))
+	}
+
+	// 4. Anchored mapping key rename keeps `&k` so `*k` follows.
+	{
+		src := transmute([]u8)string("&k foo: 1\nbar: *k\n")
+		doc, berr := yaml.build(src)
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		_ = yaml.edit_init(&ov, &doc)
+		defer yaml.edit_destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		testing.expect_value(t, edit.rename_member(&ov, rh, "foo", "baz"), nil)
+
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {edit_anchors = true})
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, string(res.bytes), "&k baz: 1\nbar: *k\n")
+	}
+
+	// 5. Safety refusals under `edit_anchors = true` (without `reflow`):
+	//    alias edits, deleting an anchor with live aliases, and replacing an outer anchor clobbering a nested anchor.
+	{
+		src := transmute([]u8)string("base: &b\n  inner: &i\n    v: 1\nuse_b: *b\nuse_i: *i\n")
+		doc, _ := yaml.build(src)
+		defer yaml.destroy(&doc)
+
+		// Alias edit still refuses.
+		ov_alias: yaml.Overlay
+		_ = yaml.edit_init(&ov_alias, &doc)
+		defer yaml.edit_destroy(&ov_alias)
+		_, _ = edit.set_path(&ov_alias, path_steps("use_b.inner.v"), edit.val_int(9))
+		_, e_al := yaml.commit(&ov_alias, .Yaml_1_2, {edit_anchors = true})
+		ral, is_ral := e_al.(edit.Refusal)
+		testing.expectf(t, is_ral && ral.kind == .Alias_Edit_Requires_Reflow, "alias edit must refuse: %v", e_al)
+
+		// Deleting live anchor still refuses without `reflow`.
+		ov_del: yaml.Overlay
+		_ = yaml.edit_init(&ov_del, &doc)
+		defer yaml.edit_destroy(&ov_del)
+		_ = edit.del_path(&ov_del, path_steps("base"))
+		_, e_del := yaml.commit(&ov_del, .Yaml_1_2, {edit_anchors = true})
+		rdel, is_rdel := e_del.(edit.Refusal)
+		testing.expectf(t, is_rdel && rdel.kind == .Alias_Edit_Requires_Reflow, "anchor delete must refuse: %v", e_del)
+
+		// Replacing `&b` whole clobbers nested `&i` (referenced by `use_i: *i`) -> must refuse without `reflow`.
+		ov_nest: yaml.Overlay
+		_ = yaml.edit_init(&ov_nest, &doc)
+		defer yaml.edit_destroy(&ov_nest)
+		_, _ = edit.set_path(&ov_nest, path_steps("base"), edit.val_int(0))
+		_, e_nest := yaml.commit(&ov_nest, .Yaml_1_2, {edit_anchors = true})
+		rnest, is_rnest := e_nest.(edit.Refusal)
+		testing.expectf(t, is_rnest && rnest.kind == .Alias_Edit_Requires_Reflow, "nested anchor clobber must refuse: %v", e_nest)
+
+		// With `edit_anchors = true, reflow = true`: `&b` becomes `0` (`use_b` follows) while `&i` unshares into `use_i`!
+		res_nest, cerr_nest := yaml.commit(&ov_nest, .Yaml_1_2, {edit_anchors = true, reflow = true})
+		defer edit.destroy_commit_result(&res_nest)
+		testing.expect_value(t, cerr_nest, nil)
+		rebuilt, rerr := yaml.build(res_nest.bytes)
+		defer yaml.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		want_doc, _ := yaml.build(transmute([]u8)string("base: 0\nuse_b: 0\nuse_i: {v: 1}\n"))
+		defer yaml.destroy(&want_doc)
+		testing.expect(t, testkit.values_agree(t, &rebuilt, yaml.ROOT, &want_doc, yaml.ROOT, {}, "nested unshare with outer edit_anchors"))
+	}
+
+	// 6. Combined `edit_anchors = true, reflow = true`: anchor edited in place, one alias unshared,
+	//    other alias follows anchor, and restyling an anchored container never duplicates `&b`.
+	{
+		src := transmute([]u8)string("base: &b\n  x: 1\n  y: 2\nsvc: *b\nother: *b\n")
+		doc, _ := yaml.build(src)
+		defer yaml.destroy(&doc)
+
+		ov: yaml.Overlay
+		_ = yaml.edit_init(&ov, &doc)
+		defer yaml.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, path_steps("base.x"), edit.val_int(99))
+		_, _ = edit.set_path(&ov, path_steps("svc.y"), edit.val_int(88))
+
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {edit_anchors = true, reflow = true})
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect(t, strings.contains(string(res.bytes), "base: &b\n") && strings.contains(string(res.bytes), "other: *b\n"), string(res.bytes))
+
+		rebuilt, rerr := yaml.build(res.bytes)
+		defer yaml.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		want_doc, _ := yaml.build(transmute([]u8)string("base: {x: 99, y: 2}\nsvc: {x: 1, y: 88}\nother: {x: 99, y: 2}\n"))
+		defer yaml.destroy(&want_doc)
+		testing.expect(t, testkit.values_agree(t, &rebuilt, yaml.ROOT, &want_doc, yaml.ROOT, {}, "edit_anchors + reflow mixed"))
+
+		// Restyling anchored container to flow keeps single `&b`.
+		ov2: yaml.Overlay
+		_ = yaml.edit_init(&ov2, &doc)
+		defer yaml.edit_destroy(&ov2)
+		bh, _ := edit.handle_for_base(&ov2, base_at(&doc, "base"))
+		testing.expect_value(t, edit.set_style(&ov2, bh, .Flow), nil)
+		res2, cerr2 := yaml.commit(&ov2, .Yaml_1_2, {edit_anchors = true, reflow = true})
+		defer edit.destroy_commit_result(&res2)
+		testing.expect_value(t, cerr2, nil)
+		testing.expect_value(t, strings.count(string(res2.bytes), "&b"), 1)
+		testing.expect(t, strings.contains(string(res2.bytes), "base: &b {"), string(res2.bytes))
+		testing.expect_value(t, yaml.validate(res2.bytes), nil)
+	}
+
+	// 7. Deleting/renaming `.@anchor` or setting `.@alias` on a live-aliased anchor refuses `.Alias_Edit_Requires_Reflow`
+	//    even under `edit_anchors = true`, and unshares cleanly under `reflow = true` without overlapping splices.
+	{
+		src := transmute([]u8)string("other: &o 9\nbase: &b\n  x: 1\nuse: *b\n")
+		doc, _ := yaml.build(src)
+		defer yaml.destroy(&doc)
+
+		// Delete `.@anchor`.
+		ov_da: yaml.Overlay
+		_ = yaml.edit_init(&ov_da, &doc)
+		defer yaml.edit_destroy(&ov_da)
+		bh, _ := edit.handle_for_base(&ov_da, base_at(&doc, "base"))
+		testing.expect_value(t, edit.del_fact(&ov_da, bh, .Anchor), nil)
+		_, e_da := yaml.commit(&ov_da, .Yaml_1_2, {edit_anchors = true})
+		rda, is_rda := e_da.(edit.Refusal)
+		testing.expectf(t, is_rda && rda.kind == .Alias_Edit_Requires_Reflow, "del anchor must refuse: %v", e_da)
+		res_da, cerr_da := yaml.commit(&ov_da, .Yaml_1_2, {edit_anchors = true, reflow = true})
+		defer edit.destroy_commit_result(&res_da)
+		testing.expect_value(t, cerr_da, nil)
+		testing.expect_value(t, yaml.validate(res_da.bytes), nil)
+		testing.expect(t, !strings.contains(string(res_da.bytes), "&b"), string(res_da.bytes))
+
+		// Rename `.@anchor` to `c`.
+		ov_ra: yaml.Overlay
+		_ = yaml.edit_init(&ov_ra, &doc)
+		defer yaml.edit_destroy(&ov_ra)
+		bh2, _ := edit.handle_for_base(&ov_ra, base_at(&doc, "base"))
+		testing.expect_value(t, edit.set_fact(&ov_ra, bh2, .Anchor, {"c"}), nil)
+		_, e_ra := yaml.commit(&ov_ra, .Yaml_1_2, {edit_anchors = true})
+		rra, is_rra := e_ra.(edit.Refusal)
+		testing.expectf(t, is_rra && rra.kind == .Alias_Edit_Requires_Reflow, "rename anchor must refuse: %v", e_ra)
+		res_ra, cerr_ra := yaml.commit(&ov_ra, .Yaml_1_2, {edit_anchors = true, reflow = true})
+		defer edit.destroy_commit_result(&res_ra)
+		testing.expect_value(t, cerr_ra, nil)
+		testing.expect_value(t, yaml.validate(res_ra.bytes), nil)
+		testing.expect(t, strings.contains(string(res_ra.bytes), "&c"), string(res_ra.bytes))
+
+		// Setting `.@alias` on live anchor.
+		ov_al: yaml.Overlay
+		_ = yaml.edit_init(&ov_al, &doc)
+		defer yaml.edit_destroy(&ov_al)
+		bh3, _ := edit.handle_for_base(&ov_al, base_at(&doc, "base"))
+		testing.expect_value(t, edit.set_fact(&ov_al, bh3, .Alias, {"o"}), nil)
+		_, e_al := yaml.commit(&ov_al, .Yaml_1_2, {edit_anchors = true})
+		ral, is_ral := e_al.(edit.Refusal)
+		testing.expectf(t, is_ral && ral.kind == .Alias_Edit_Requires_Reflow, "alias on live anchor must refuse: %v", e_al)
+		res_al, cerr_al := yaml.commit(&ov_al, .Yaml_1_2, {edit_anchors = true, reflow = true})
+		defer edit.destroy_commit_result(&res_al)
+		testing.expect_value(t, cerr_al, nil)
+		testing.expect_value(t, yaml.validate(res_al.bytes), nil)
+	}
+
+	// 8. Unaliased nested anchor inside a live-aliased anchor is NOT falsely refused on delete/replace under `edit_anchors = true`.
+	{
+		src := transmute([]u8)string("base: &b\n  inner: &u\n    v: 1\n  keep: 2\nuse: *b\n")
+		doc, _ := yaml.build(src)
+		defer yaml.destroy(&doc)
+
+		ov: yaml.Overlay
+		_ = yaml.edit_init(&ov, &doc)
+		defer yaml.edit_destroy(&ov)
+		testing.expect_value(t, edit.del_path(&ov, path_steps("base.inner")), nil)
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {edit_anchors = true})
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, string(res.bytes), "base: &b\n  keep: 2\nuse: *b\n")
+	}
+
+	// 9. Simultaneous anchor reorder + edit under `edit_anchors = true` refuses `.Layout_Reflow_Needed` without `reflow`
+	//    and succeeds cleanly with `reflow = true` instead of colliding splices.
+	{
+		src := transmute([]u8)string("base: &b\n  x: 1\nuse: *b\n")
+		doc, _ := yaml.build(src)
+		defer yaml.destroy(&doc)
+
+		ov: yaml.Overlay
+		_ = yaml.edit_init(&ov, &doc)
+		defer yaml.edit_destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		testing.expect_value(t, edit.reorder(&ov, rh, {1, 0}), nil)
+		_, _ = edit.set_path(&ov, path_steps("base.x"), edit.val_int(9))
+
+		_, e_no := yaml.commit(&ov, .Yaml_1_2, {edit_anchors = true})
+		rno, is_rno := e_no.(edit.Refusal)
+		testing.expectf(t, is_rno && rno.kind == .Layout_Reflow_Needed, "reorder+edit anchor: got %v", e_no)
+
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {edit_anchors = true, reflow = true})
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, yaml.validate(res.bytes), nil)
+	}
+
+	// 10. Next-line `&b # keep` inline comment is preserved when replacing anchored block with scalar.
+	{
+		src := transmute([]u8)string("base:\n  &b # keep\n  x: 1\nuse: *b\n")
+		doc, berr := yaml.build(src)
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		_ = yaml.edit_init(&ov, &doc)
+		defer yaml.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, path_steps("base"), edit.val_int(42))
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {edit_anchors = true})
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect(t, strings.contains(string(res.bytes), "&b 42 # keep"), string(res.bytes))
+		testing.expect_value(t, yaml.validate(res.bytes), nil)
+	}
+}
+
+// In-place `.@style` edits on unchanged YAML `.Ancestor` nodes: radix styles, `.@style = null` resets,
+// mismatched-style refusals, and non-root anchored container reflow without duplicate `&anchor`.
+@(test)
+yaml_edit_ancestor_style_set_reset_and_validation :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// 1. Setting hex/octal on existing integers and clearing styles with `del_fact(.Style)`.
+	{
+		src := transmute([]u8)string("n: 255\no: 63\nsq: 'hello'\nh: 0x10\n")
+		doc, berr := yaml.build(src)
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+		defer yaml.edit_destroy(&ov)
+		nh, _ := edit.handle_for_base(&ov, base_at(&doc, "n"))
+		oh, _ := edit.handle_for_base(&ov, base_at(&doc, "o"))
+		sqh, _ := edit.handle_for_base(&ov, base_at(&doc, "sq"))
+		hh, _ := edit.handle_for_base(&ov, base_at(&doc, "h"))
+		testing.expect_value(t, edit.set_style(&ov, nh, .Hex), nil)
+		testing.expect_value(t, edit.set_style(&ov, oh, .Octal), nil)
+		testing.expect_value(t, edit.del_fact(&ov, sqh, .Style), nil)
+		testing.expect_value(t, edit.del_fact(&ov, hh, .Style), nil)
+
+		res, cerr := yaml.commit(&ov, .Yaml_1_2)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, string(res.bytes), "n: 0xff\no: 0o77\nsq: hello\nh: 16\n")
+	}
+
+	// 2. YAML 1.1 octal (`077`) and binary (`0b...`) set and reset on `.Ancestor` integers.
+	{
+		src := transmute([]u8)string("o: 63\nb: 5\nc: 0b101\n")
+		y11 := tape.Yaml_Options{dialect = .Yaml_1_1}
+		doc, berr := yaml.build(src, .Yaml_1_2, {format = y11})
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		_ = yaml.edit_init(&ov, &doc)
+		defer yaml.edit_destroy(&ov)
+		oh, _ := edit.handle_for_base(&ov, base_at(&doc, "o"))
+		bh, _ := edit.handle_for_base(&ov, base_at(&doc, "b"))
+		ch, _ := edit.handle_for_base(&ov, base_at(&doc, "c"))
+		_ = edit.set_style(&ov, oh, .Octal)
+		_ = edit.set_style(&ov, bh, .Binary)
+		_ = edit.del_fact(&ov, ch, .Style)
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {}, context.allocator, y11)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, string(res.bytes), "o: 077\nb: 0b101\nc: 5\n")
+	}
+
+	// 3. Mismatched styles on `.Ancestor` nodes refuse cleanly with `.Fact_No_Place`.
+	{
+		src := transmute([]u8)string("s: hi\nn: 10\nneg: -5\n")
+		doc, _ := yaml.build(src)
+		defer yaml.destroy(&doc)
+
+		Bad_Case :: struct { path: string, style: tape.Style }
+		cases := [?]Bad_Case{
+			{"s", .Hex},
+			{"neg", .Hex},
+			{"n", .Single},
+			{"n", .Binary},
+			{"s", .Flow},
+		}
+		for c in cases {
+			ov: yaml.Overlay
+			_ = yaml.edit_init(&ov, &doc)
+			h, _ := edit.handle_for_base(&ov, base_at(&doc, c.path))
+			_ = edit.set_style(&ov, h, c.style)
+			_, cerr := yaml.commit(&ov, .Yaml_1_2)
+			yaml.edit_destroy(&ov)
+			ref, ok := cerr.(edit.Refusal)
+			testing.expectf(t, ok && ref.kind == .Fact_No_Place, "case %s=%v: got %v", c.path, c.style, cerr)
+		}
+	}
+
+	// 4. Unaliased anchored flow container reflowed to block keeps single `&u`,
+	//    and combining `.Style = .Block` with a newly added `.Tag` on a propless flow container
+	//    keeps sibling comments untouched (no overlapping splice / full-document fallback).
+	{
+		src := transmute([]u8)string("a: &u [1, 2]\n")
+		doc, _ := yaml.build(src)
+		defer yaml.destroy(&doc)
+
+		ov: yaml.Overlay
+		_ = yaml.edit_init(&ov, &doc)
+		defer yaml.edit_destroy(&ov)
+		ah, _ := edit.handle_for_base(&ov, base_at(&doc, "a"))
+		_ = edit.set_style(&ov, ah, .Block)
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {reflow = true})
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, strings.count(string(res.bytes), "&u"), 1)
+		testing.expect_value(t, yaml.validate(res.bytes), nil)
+	}
+	{
+		src := transmute([]u8)string("a: {x: 1}\nkeep: 'lit' # stay\n")
+		doc, _ := yaml.build(src)
+		defer yaml.destroy(&doc)
+
+		ov: yaml.Overlay
+		_ = yaml.edit_init(&ov, &doc)
+		defer yaml.edit_destroy(&ov)
+		ah, _ := edit.handle_for_base(&ov, base_at(&doc, "a"))
+		_ = edit.set_style(&ov, ah, .Block)
+		_ = edit.set_fact(&ov, ah, .Tag, {"!t"})
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {reflow = true})
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect(t, strings.contains(string(res.bytes), "!t") && strings.contains(string(res.bytes), "keep: 'lit' # stay\n"), string(res.bytes))
+		testing.expect_value(t, yaml.validate(res.bytes), nil)
+	}
 }

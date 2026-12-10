@@ -196,6 +196,7 @@ Options :: struct {
 	yes:               bool,
 	check:             bool,
 	reflow:            bool,
+	edit_anchors:      bool,
 	diff_preview:      bool,
 	follow:            bool,
 	each:              bool,

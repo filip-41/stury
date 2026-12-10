@@ -3,6 +3,7 @@ package yaml
 import "base:runtime"
 import "core:bytes"
 import "core:unicode/utf8"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 
@@ -80,6 +81,12 @@ yaml_struct_emit :: proc(user: rawptr, ov: ^Overlay, doc: ^tape.Document, eol: s
 			}
 		}
 	}
+	if cx.edited_anchor_in_place {
+		for &sp in cx.splices^ {
+			sp.flags += {.Full_Rewalk}
+			sp.flags -= {.Subtree_Only}
+		}
+	}
 	dropped^ = cx.dropped
 	return nil
 }
@@ -152,7 +159,7 @@ yaml_edit_validate :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator
 }
 
 @(private)
-Node_Flag :: enum u8 { Bracket, Flow, Alias, After_Props, Merged_Member }
+Node_Flag :: enum u8 { Bracket, Flow, Alias, After_Props, Merged_Member, Live_Anchor }
 
 @(private)
 Node_Flags :: bit_set[Node_Flag; u8]
@@ -214,9 +221,10 @@ Cx :: struct {
 	merge_of:     []i32,
 	merge_maps:   []Merge_Map,
 	merge_aliases: []Merge_Alias,
-	writes_alias: bool,
-	has_alias:    bool,
-	step:         int,
+	writes_alias:           bool,
+	has_alias:              bool,
+	edited_anchor_in_place: bool,
+	step:                   int,
 	seq_off:      int,
 	learnt:       bool,
 	splices:      ^[dynamic]edit.Splice,
@@ -296,32 +304,148 @@ add_splice :: proc(cx: ^Cx, lo, hi: u64, text: []u8, base_node: tape.Node_Index,
 
 @(private)
 apply_facts :: proc(cx: ^Cx, v: u32, n: ^edit.Edit_Node, h: Handle) -> Edit_Error {
+	kind := cx.doc.nodes[v].kind
+	has_reflow_style := false
+	reflow_to_flow := false
+	if n.state != .Replaced && is_container(kind) {
+		for fo in n.facts {
+			if fo.kind == .Style && !fo.deleted && (fo.style == .Flow || fo.style == .Block) {
+				if !cx.opts.reflow {
+					return edit.refuse(.Layout_Reflow_Needed, "changing container style requires reflow", n.base, cx.lo[v])
+				}
+				has_reflow_style = true
+				reflow_to_flow = fo.style == .Flow
+			}
+		}
+	}
+	// On `ROOT`, `emit_yaml_reflow` materializes every root fact into one `[0, len(src))` splice;
+	// validate fact kinds/payloads without emitting per-fact splices that would overlap `[0, len(src))`.
+	defer_all_to_reflow := has_reflow_style && v == u32(tape.ROOT)
+	has_base_anchor, has_base_tag := false, false
+	if has_reflow_style && !defer_all_to_reflow {
+		for bf in tape.facts_of(cx.doc, tape.Node_Index(v)) {
+			if bf.kind == .Anchor { has_base_anchor = true }
+			if bf.kind == .Tag { has_base_tag = true }
+		}
+	}
+
 	for fo in n.facts {
 		#partial switch fo.kind {
 		case .Comment, .Comment_Inline, .Comment_Foot:
+			if defer_all_to_reflow {
+				if !fo.deleted {
+					for l in fo.values {
+						for c in transmute([]u8)l {
+							if (c < 0x20 && c != '\t') || c == 0x7f { return edit.refuse(.Fact_No_Place, "comment contains control characters", tape.Node_Index(v)) }
+						}
+						if !utf8.valid_string(l) { return edit.refuse(.Fact_No_Place, "comment must be valid UTF-8", tape.Node_Index(v)) }
+					}
+					if fo.kind == .Comment_Inline && len(fo.values) > 1 {
+						return edit.refuse(.Fact_No_Place, "inline comment cannot span multiple lines", tape.Node_Index(v))
+					}
+				}
+				continue
+			}
 			apply_single_comment_fact(cx, v, fo) or_return
 		case .Tag, .Anchor, .Alias:
+			// On a reflowed container, newly added `.Tag`/`.Anchor` (not already in `cx.src`) is emitted by
+			// `emit_yaml_reflow` via `tmp_doc`, avoiding overlapping splices on propless flow containers.
+			defer_prop := defer_all_to_reflow || (has_reflow_style && !fo.deleted && ((fo.kind == .Tag && !has_base_tag) || (fo.kind == .Anchor && !has_base_anchor)))
+			if defer_prop {
+				if !fo.deleted {
+					if len(fo.values) != 1 || len(fo.values[0]) == 0 {
+						return edit.refuse(.Fact_No_Place, "YAML tag/anchor/alias must be a single non-empty token", tape.Node_Index(v))
+					}
+					if !utf8.valid_string(fo.values[0]) {
+						return edit.refuse(.Fact_No_Place, "property must be valid UTF-8", tape.Node_Index(v))
+					}
+				}
+				continue
+			}
 			apply_single_prop_fact(cx, v, fo) or_return
 		case .Tag_Number:
 			if fo.deleted { continue }
 			return edit.refuse(.Fact_No_Place, "YAML does not support numeric tag facts", n.base, cx.lo[v])
 		case .Style:
-			if fo.deleted || fo.style == .None || n.state == .Replaced { continue }
-			if (fo.style == .Flow || fo.style == .Block) && is_container(cx.doc.nodes[v].kind) {
-				if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "changing container style requires reflow", n.base, cx.lo[v]) }
-				return emit_yaml_reflow(cx, h, v, fo.style == .Flow)
+			if n.state == .Replaced { continue }
+			if fo.deleted || fo.style == .None {
+				base_st := tape.style(cx.doc, tape.Node_Index(v))
+				if base_st == .None || base_st == .Plain || is_container(kind) { continue }
+				if kind == .String || kind == .Plain {
+					tk_tmp := edit.decode_node_text_tmp(cx.doc, tape.Node_Index(v), cx.a) or_return
+					in_flow := .Flow in cx.flags[v]
+					shape, valid := shape_of(tk_tmp.text, Place{block = !in_flow, flow = in_flow})
+					if !valid { return edit.refuse(.Unspellable_Value, "YAML string must be valid UTF-8", n.base, cx.lo[v]) }
+					step_ind := int(cx.opts.indent) if cx.opts.indent > 0 else 2
+					if shape == .Literal || shape == .Folded {
+						if b := spell_styled_scalar(tk_tmp.text, .Folded if shape == .Folded else .Literal, step_ind, cx.a) or_return; b != nil {
+							tb := trim_break(b)
+							place(cx, v, tb, shape_text(cx, tb), false) or_return
+						}
+					} else {
+						b, ok := spell_scalar_bytes(tk_tmp.text, Place{flow = in_flow}, cx.a)
+						if !ok { return runtime.Allocator_Error.Out_Of_Memory }
+						tb := trim_break(b)
+						place(cx, v, tb, shape_text(cx, tb), false) or_return
+					}
+				} else if kind == .Number && (base_st == .Hex || base_st == .Octal || base_st == .Binary) {
+					if num, nok := tape.node_number(cx.doc, tape.Node_Index(v)); nok && (num.kind == .Int || num.kind == .Uint) {
+						nbuf: [32]u8 = ---
+						kn := spell.put_i64(&nbuf[0], i64(num.bits)) if num.kind == .Int else spell.put_u64(&nbuf[0], num.bits)
+						dec := make([]u8, kn, cx.a) or_return
+						copy(dec, nbuf[:kn])
+						place(cx, v, dec, {form = .Inline}, false) or_return
+					}
+				}
+				continue
 			}
-			if cx.doc.nodes[v].kind == .String || cx.doc.nodes[v].kind == .Plain {
+			#partial switch fo.style {
+			case .Flow, .Block:
+				if !is_container(kind) {
+					return edit.refuse(.Fact_No_Place, "a container style applies only to a mapping or sequence", n.base, cx.lo[v])
+				}
+			case .Single, .Double, .Plain, .Literal, .Folded:
+				if kind != .String && kind != .Plain {
+					return edit.refuse(.Fact_No_Place, "a quoting style applies only to a string", n.base, cx.lo[v])
+				}
 				tk_tmp := edit.decode_node_text_tmp(cx.doc, tape.Node_Index(v), cx.a) or_return
 				step_ind := int(cx.opts.indent) if cx.opts.indent > 0 else 2
 				if b := spell_styled_scalar(tk_tmp.text, fo.style, step_ind, cx.a) or_return; b != nil {
 					tb := trim_break(b)
 					place(cx, v, tb, shape_text(cx, tb), false) or_return
 				}
+			case .Hex, .Octal, .Binary:
+				if kind != .Number {
+					return edit.refuse(.Fact_No_Place, "a base style applies only to a non-negative integer", n.base, cx.lo[v])
+				}
+				prefix, _, rok := yaml_radix_spec(cx.yaml_opts.dialect, fo.style)
+				if !rok {
+					return edit.refuse(.Fact_No_Place, "radix style is not supported in this YAML dialect", n.base, cx.lo[v])
+				}
+				num, nok := tape.node_number(cx.doc, tape.Node_Index(v))
+				if !nok || (num.kind != .Int && num.kind != .Uint) {
+					return edit.refuse(.Fact_No_Place, "a base style applies only to a non-negative integer", n.base, cx.lo[v])
+				}
+				ev := edit.val_int(i64(num.bits)) if num.kind == .Int else edit.Edit_Value{kind = .Uint, u = num.bits}
+				buf := make([dynamic]u8, 0, 24, cx.a) or_return
+				hex_upper := false
+				if fo.style == .Hex {
+					_, hex_upper = edit.base_hex_case(cx.doc, tape.Node_Index(v))
+				}
+				wrote := edit.append_radix_int(&buf, ev, fo.style, prefix if fo.style == .Octal else "0o", hex_upper = hex_upper) or_return
+				if !wrote {
+					return edit.refuse(.Fact_No_Place, "a base style applies only to a non-negative integer", n.base, cx.lo[v])
+				}
+				place(cx, v, buf[:], {form = .Inline}, false) or_return
+			case:
+				return edit.refuse(.Fact_No_Place, "YAML does not support this style", n.base, cx.lo[v])
 			}
 		case:
 			return edit.refuse(.Fact_No_Place, "YAML does not support this fact kind", n.base, cx.lo[v])
 		}
+	}
+	if has_reflow_style {
+		return emit_yaml_reflow(cx, h, v, reflow_to_flow)
 	}
 	return nil
 }
@@ -425,6 +549,9 @@ apply_single_prop_fact :: proc(cx: ^Cx, v: u32, fo: edit.Fact_Override) -> Edit_
 	}
 	if fo.kind == .Alias {
 		if !fo.deleted { mark_dead_subtree(cx, v); return place(cx, v, prefix[:], {form = .Inline}, false) }
+		return nil
+	}
+	if fo.kind == .Anchor && fo.deleted && (v in cx.unshared) {
 		return nil
 	}
 	for f in tape.facts_of(cx.doc, tape.Node_Index(v)) {

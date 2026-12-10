@@ -1642,3 +1642,34 @@ toml_edit_escaped_header_path :: proc(t: ^testing.T) {
 	testing.expect_value(t, cerr, nil)
 	testing.expect_value(t, toml.validate(res.bytes, .Toml_1_1), nil)
 }
+
+@(test)
+toml_edit_clear_ancestor_style :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+	src := transmute([]u8)string("lit = 'hello'\nhex = 0xff\noct = 0o77\nbin = 0b101\nnum = 1_000\nbas = \"hi\"\n")
+	doc, berr := toml.build(src, .Toml_1_0, {}, alloc)
+	testing.expect_value(t, berr, nil)
+	defer tape.destroy_document(&doc)
+
+	ov: toml.Overlay
+	testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+	defer toml.edit_destroy(&ov)
+	for name in ([?]string{"lit", "hex", "oct", "num", "bas"}) {
+		bn, p := tape.member(tape.Reader{doc = &doc}, tape.ROOT, name)
+		testing.expect_value(t, p, tape.Presence.Found)
+		h, herr := edit.handle_for_base(&ov, bn)
+		testing.expect_value(t, herr, nil)
+		testing.expect_value(t, edit.del_fact(&ov, h, .Style), nil)
+	}
+	bin_n, bp := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "bin")
+	testing.expect_value(t, bp, tape.Presence.Found)
+	bin_h, bherr := edit.handle_for_base(&ov, bin_n)
+	testing.expect_value(t, bherr, nil)
+	testing.expect_value(t, edit.set_style(&ov, bin_h, .None), nil)
+
+	res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+	testing.expect_value(t, cerr, nil)
+	defer edit.destroy_commit_result(&res)
+	testing.expect_value(t, string(res.bytes), "lit = \"hello\"\nhex = 255\noct = 63\nbin = 5\nnum = 1_000\nbas = \"hi\"\n")
+}

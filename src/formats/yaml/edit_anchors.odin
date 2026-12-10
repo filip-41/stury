@@ -9,11 +9,12 @@ import "stury:lib/ops/edit"
 
 // Anchor reorder: when reordering moves an alias `*a` before its anchor `&a`,
 // moves `&a` (with its anchored value) to the new first use and turns the old anchor site into `*a`.
-// Refuses with `.Bad_Order` on shadowing conflicts (duplicate anchor names) or cyclic/nested conflicts.
+// Refuses with `.Bad_Order` on shadowing conflicts (duplicate anchor names) or cyclic/nested conflicts,
+// and with `.Layout_Reflow_Needed` (or reflows `c` under `opts.reflow`) when a moved anchor subtree is also edited.
 @(private)
-plan_anchor_reorder :: proc(cx: ^Cx, c: u32, items: []Item, removed: []bool, order: []u32) -> Edit_Error {
+plan_anchor_reorder :: proc(cx: ^Cx, h: Handle, c: u32, items: []Item, removed: []bool, order: []u32) -> (reflowed: bool, err: Edit_Error) {
 	doc := cx.doc
-	if .Alias not_in doc.present { return nil }
+	if .Alias not_in doc.present { return false, nil }
 	n_nodes := len(doc.nodes)
 	place_of := make([]int, len(items), cx.a) or_return
 	slice.fill(place_of, -1)
@@ -26,7 +27,7 @@ plan_anchor_reorder :: proc(cx: ^Cx, c: u32, items: []Item, removed: []bool, ord
 	for i := u32(0); i < u32(n_nodes); i += 1 {
 		if name, _, ok := anchor_name_of(doc, i); ok {
 			cur := def_count[name] + 1
-			if _, merr := map_insert(&def_count, name, cur); merr != nil { return merr }
+			if _, merr := map_insert(&def_count, name, cur); merr != nil { return false, merr }
 		}
 	}
 
@@ -63,7 +64,7 @@ plan_anchor_reorder :: proc(cx: ^Cx, c: u32, items: []Item, removed: []bool, ord
 			if b.place > a.place { continue }
 			for x in a.names {
 				if slice.contains(b.names[:], x) {
-					return edit.refuse(.Bad_Order, "reorder changes shadowing order of duplicate YAML anchor", tape.Node_Index(c), cx.lo[c])
+					return false, edit.refuse(.Bad_Order, "reorder changes shadowing order of duplicate YAML anchor", tape.Node_Index(c), cx.lo[c])
 				}
 			}
 		}
@@ -88,14 +89,14 @@ plan_anchor_reorder :: proc(cx: ^Cx, c: u32, items: []Item, removed: []bool, ord
 			append(&swaps, Anchor_Swap{anchor = a, alias = best_u, name = name, k_anchor = k_a, k_alias = item_of[best_u]}) or_return
 		}
 	}
-	if len(swaps) == 0 { return nil }
+	if len(swaps) == 0 { return false, nil }
 
 	// Validate nesting / dependency interactions between swaps.
 	for &sw, idx in swaps {
 		a_end := sw.anchor + subtree_len(doc, tape.Node_Index(sw.anchor))
 		if doc.nodes[sw.alias].role == .Key {
 			if is_container(doc.nodes[sw.anchor].kind) || bytes.index_byte(cx.src[cx.lo[sw.anchor]:cx.hi[sw.anchor]], '\n') >= 0 {
-				return edit.refuse(.Bad_Order, "cannot move multiline or container anchor into mapping key alias", tape.Node_Index(c), cx.lo[c])
+				return false, edit.refuse(.Bad_Order, "cannot move multiline or container anchor into mapping key alias", tape.Node_Index(c), cx.lo[c])
 			}
 		}
 		// Check nested anchors/swaps inside `sw.anchor`.
@@ -103,7 +104,7 @@ plan_anchor_reorder :: proc(cx: ^Cx, c: u32, items: []Item, removed: []bool, ord
 			if oidx == idx { continue }
 			if other.anchor > sw.anchor && other.anchor < a_end {
 				if place_of[other.k_alias] < place_of[sw.k_alias] {
-					return edit.refuse(.Bad_Order, "nested anchor reorder conflicts with outer anchor move", tape.Node_Index(c), cx.lo[c])
+					return false, edit.refuse(.Bad_Order, "nested anchor reorder conflicts with outer anchor move", tape.Node_Index(c), cx.lo[c])
 				}
 				other.skip = true
 			}
@@ -118,7 +119,19 @@ plan_anchor_reorder :: proc(cx: ^Cx, c: u32, items: []Item, removed: []bool, ord
 				if !o.skip && o.anchor == targ { targ_pos = place_of[o.k_alias]; break }
 			}
 			if targ_pos > place_of[sw.k_alias] {
-				return edit.refuse(.Bad_Order, "moving anchor would place nested alias before its target anchor", tape.Node_Index(c), cx.lo[c])
+				return false, edit.refuse(.Bad_Order, "moving anchor would place nested alias before its target anchor", tape.Node_Index(c), cx.lo[c])
+			}
+		}
+		// Moving raw source bytes of an edited anchor subtree would drop edits or overlap child splices.
+		for j := sw.anchor; j < a_end; j += 1 {
+			if ch, has := cx.ov.by_base[tape.Node_Index(j)]; has {
+				if cn, ok := edit.get_node(cx.ov, ch); ok && cn.has_edits {
+					if !cx.opts.reflow {
+						return false, edit.refuse(.Layout_Reflow_Needed, "reordering an edited YAML anchor requires reflow", tape.Node_Index(c), cx.lo[c])
+					}
+					emit_yaml_reflow(cx, h, c) or_return
+					return true, nil
+				}
 			}
 		}
 	}
@@ -133,7 +146,7 @@ plan_anchor_reorder :: proc(cx: ^Cx, c: u32, items: []Item, removed: []bool, ord
 		}
 		emit_anchor_as_alias(cx, sw.anchor, sw.name) or_return
 	}
-	return nil
+	return false, nil
 }
 
 // Anchor unsharing (`opts.reflow == true`): strips `&name` from `a` (when `strip_source` is true), moves `&name`
@@ -144,18 +157,13 @@ unshare_anchor :: proc(cx: ^Cx, a: u32, strip_source := true) -> Edit_Error {
 	if _, merr := map_insert(&cx.unshared, a, struct{}{}); merr != nil { return merr }
 	doc, nodes := cx.doc, cx.doc.nodes
 
-	// If `a` itself is not the anchor root (e.g. a descendant of an anchor), walk up to the anchor root.
-	root_a := a
-	for {
-		if _, _, has_a := anchor_name_of(doc, root_a); has_a { break }
-		if cx.parent[root_a] == NIL || cx.frozen[cx.parent[root_a]] != .Anchored { break }
-		root_a = cx.parent[root_a]
-	}
+	// If `a` itself is not the anchor root (e.g. a descendant of an anchor), walk up to the live anchor root.
+	root_a := enclosing_anchor_root(cx, a)
 	if root_a != a {
 		if root_a in cx.unshared { return nil }
 		if _, merr := map_insert(&cx.unshared, root_a, struct{}{}); merr != nil { return merr }
 	}
-	anch_name, af, has_af := anchor_name_of(doc, root_a)
+	_, af, has_af := anchor_name_of(doc, root_a)
 	if !has_af { return nil }
 
 	// Collect unedited surviving aliases pointing to `root_a` (both normal aliases and `<<:` merge aliases).
@@ -213,21 +221,77 @@ unshare_anchor :: proc(cx: ^Cx, a: u32, strip_source := true) -> Edit_Error {
 		}
 	}
 
-	// Unfreeze `root_a` and its subtree (preserving nested distinct anchors and merge maps).
+	// Unfreeze `root_a` and its subtree (preserving nested live anchors and merge maps).
+	unfreeze_anchor_subtree(cx, root_a)
+	return nil
+}
+
+@(private = "file")
+enclosing_anchor_root :: proc "contextless" (cx: ^Cx, a: u32) -> u32 {
+	root_a := a
+	for {
+		if .Live_Anchor in cx.flags[root_a] { break }
+		if cx.parent[root_a] == NIL || cx.frozen[cx.parent[root_a]] != .Anchored { break }
+		root_a = cx.parent[root_a]
+	}
+	return root_a
+}
+
+// Whether `n.facts` on live-aliased anchor root `bn` deletes/renames its `&anchor` or turns it into an `*alias`.
+@(private)
+breaks_live_anchor :: proc "contextless" (cx: ^Cx, bn: u32, n: ^edit.Edit_Node) -> (breaks, renames_anchor: bool) {
+	if .Live_Anchor not_in cx.flags[bn] || len(n.facts) == 0 { return false, false }
+	cur_name, _, has_cur := anchor_name_of(cx.doc, bn)
+	for fo in n.facts {
+		if fo.kind == .Alias && !fo.deleted { return true, false }
+		if fo.kind == .Anchor {
+			if fo.deleted { return true, false }
+			if len(fo.values) != 1 { return true, false }
+			want := fo.values[0]
+			if len(want) > 0 && want[0] == '&' { want = want[1:] }
+			if !has_cur || want != cur_name { return true, true }
+		}
+	}
+	return false, false
+}
+
+// Unfreezes `root_a` and its non-live-anchor descendants in place (preserving nested live anchors and merge maps).
+@(private = "file")
+unfreeze_anchor_subtree :: proc "contextless" (cx: ^Cx, root_a: u32) {
+	doc := cx.doc
 	end := root_a + subtree_len(doc, tape.Node_Index(root_a))
 	cx.frozen[root_a] = .Merged if merge_of_node(cx, root_a) >= 0 else .None
 	for j := root_a + 1; j < end; {
-		if _, _, sub_a := anchor_name_of(doc, j); sub_a {
+		if .Live_Anchor in cx.flags[j] {
 			j += subtree_len(doc, tape.Node_Index(j))
 			continue
 		}
-		if cx.frozen[j] == .Anchored {
-			cx.frozen[j] = .Merged if merge_of_node(cx, j) >= 0 else .None
+		if merge_of_node(cx, j) >= 0 {
+			mend := j + subtree_len(doc, tape.Node_Index(j))
+			for k := j; k < mend; {
+				if k > j && (.Live_Anchor in cx.flags[k]) {
+					k += subtree_len(doc, tape.Node_Index(k))
+					continue
+				}
+				if cx.frozen[k] == .Anchored { cx.frozen[k] = .Merged }
+				k += 1
+			}
+			j = mend
+			continue
 		}
+		if cx.frozen[j] == .Anchored { cx.frozen[j] = .None }
 		j += 1
 	}
-	_ = anch_name
-	return nil
+}
+
+// Opt-in anchor edit (`opts.edit_anchors == true`): unfreezes the enclosing anchor definition in place
+// while keeping its `&name` property intact so every `*alias` and `<<: *alias` referencing it follows the edit.
+@(private)
+unfreeze_anchor_in_place :: proc "contextless" (cx: ^Cx, a: u32) {
+	if len(cx.frozen) == 0 { return }
+	root_a := enclosing_anchor_root(cx, a)
+	cx.edited_anchor_in_place = true
+	unfreeze_anchor_subtree(cx, root_a)
 }
 
 // Unshares (under `--reflow`) or refuses any live-aliased anchor within `root`'s subtree
@@ -237,8 +301,7 @@ unshare_or_refuse_subtree_anchors :: proc(cx: ^Cx, root: u32, detail: string) ->
 	if len(cx.frozen) == 0 { return nil }
 	end := root + subtree_len(cx.doc, tape.Node_Index(root))
 	for j := root; j < end; j += 1 {
-		if cx.frozen[j] != .Anchored { continue }
-		if _, _, has_a := anchor_name_of(cx.doc, j); !has_a { continue }
+		if cx.frozen[j] != .Anchored || (.Live_Anchor not_in cx.flags[j]) { continue }
 		if !cx.opts.reflow {
 			return edit.refuse(.Alias_Edit_Requires_Reflow, detail, tape.Node_Index(j), cx.lo[j])
 		}

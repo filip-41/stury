@@ -1326,6 +1326,24 @@ ops_check_schema_html_infer_mismatch_expansion_and_cross_edit :: proc(t: ^testin
 		_, is_exc := berr.(tape.Exceeded)
 		testing.expectf(t, is_exc, "expected tape.Exceeded on tight budget, got %v", berr)
 	}
+
+	// 4. Cross-format `edit_commit` (YAML -> JSON) forwards `edit_anchors = true`.
+	{
+		ydoc, yerr := engine.build(transmute([]u8)string("base: &b\n  x: 1\nuse: *b\n"), yaml.Spec.Yaml_1_2)
+		testing.expect_value(t, yerr, tape.Error(nil))
+		defer tape.destroy(&ydoc)
+
+		ov: edit.Overlay
+		testing.expect_value(t, edit.init(&ov, &ydoc), nil)
+		defer edit.destroy(&ov)
+		_, serr := edit.set_path(&ov, {tape.Name("base"), tape.Name("x")}, edit.val_int(9))
+		testing.expect_value(t, serr, nil)
+
+		cres, cerr := engine.edit_commit(&ov, json.Spec.Json, {edit_anchors = true})
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&cres)
+		testing.expect_value(t, string(cres.bytes), `{"base":{"x":9},"use":{"x":9}}`)
+	}
 }
 
 @(test)

@@ -330,6 +330,21 @@ push_edited_base_children :: proc(cx: ^Json_Compose_Cx, parent_h: Handle, base_c
 }
 
 @(private = "file")
+json5_base_style :: proc "contextless" (src: []u8, lo, hi: u64) -> tape.Style {
+	if lo >= hi || hi > u64(len(src)) {
+		return .None
+	}
+	if src[lo] == '\'' {
+		return .Single
+	}
+	hp := lo + 1 if (src[lo] == '+' || src[lo] == '-') else lo
+	if hp + 1 < hi && src[hp] == '0' && (src[hp + 1] == 'x' || src[hp + 1] == 'X') {
+		return .Hex
+	}
+	return .None
+}
+
+@(private = "file")
 emit_json_replace :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit_Node) -> Edit_Error {
 	if n.base == tape.NO_NODE {
 		return nil
@@ -371,16 +386,8 @@ emit_json_replace :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit_Node) -
 		}
 		buf := make([dynamic]u8, 0, 64, cx.allocator) or_return
 		style, explicit_style := edit.explicit_style(n)
-		if !explicit_style && cx.spec == .Json5 && lo < u64(len(cx.src)) {
-			base_st := tape.Style.None
-			if cx.src[lo] == '\'' {
-				base_st = .Single
-			} else {
-				hp := lo + 1 if (cx.src[lo] == '+' || cx.src[lo] == '-') else lo
-				if hp + 1 < u64(len(cx.src)) && cx.src[hp] == '0' && (cx.src[hp + 1] == 'x' || cx.src[hp + 1] == 'X') {
-					base_st = .Hex
-				}
-			}
+		if !explicit_style && cx.spec == .Json5 {
+			base_st := json5_base_style(cx.src, lo, hi)
 			if edit.style_compatible(base_st, n.val, cx.doc.nodes[n.base].kind) {
 				style = base_st
 			}
@@ -462,10 +469,16 @@ emit_json_facts :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit_Node, ski
 				emit_json_comment_fact(cx, n.base, f, head_anchor, hi, skip_span) or_return
 			}
 		case .Style:
-			if n.state == .Ancestor && cx.doc.nodes[n.base].kind < .Array && !f.deleted && f.style != .None {
-				buf := make([dynamic]u8, 0, 32, cx.allocator) or_return
-				json_spell_value(cx.spec, cx.ov, h, &buf, "", "", cx.eol, f.style) or_return
-				edit.push_splice(cx.splices, lo, hi, buf[:], n.base, subtree_only = true) or_return
+			if n.state == .Ancestor && cx.doc.nodes[n.base].kind < .Array {
+				if !f.deleted && f.style != .None {
+					buf := make([dynamic]u8, 0, 32, cx.allocator) or_return
+					json_spell_value(cx.spec, cx.ov, h, &buf, "", "", cx.eol, f.style) or_return
+					edit.push_splice(cx.splices, lo, hi, buf[:], n.base, subtree_only = true) or_return
+				} else if cx.spec == .Json5 && json5_base_style(cx.src, lo, hi) != .None {
+					buf := make([dynamic]u8, 0, 32, cx.allocator) or_return
+					json_spell_value(cx.spec, cx.ov, h, &buf, "", "", cx.eol, .None) or_return
+					edit.push_splice(cx.splices, lo, hi, buf[:], n.base, subtree_only = true) or_return
+				}
 			} else if n.state != .Replaced && !f.deleted && f.style != .None {
 				cx.dropped += {.Style}
 			}

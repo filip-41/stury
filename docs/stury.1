@@ -134,7 +134,7 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .B stury edit
 [\-\-from
 .IR format |\-\-seq|\-R]
-[\-s] [\-\-reflow] [\-i|\-\-in\-place|\-\-check|\-d|\-\-diff]
+[\-s] [\-\-reflow] [\-\-edit\-anchors] [\-i|\-\-in\-place|\-\-check|\-d|\-\-diff]
 [\-\-report lines|json|sarif|github|gitlab|junit]
 [\-c|\-\-indent
 .IR n |\-\-tab]
@@ -404,7 +404,8 @@ Single\-document formats require exactly one output; framed formats
 edit record by record (\fBempty\fR drops a record, multiple outputs insert
 records, \fB\-s\fR passes the record array).
 Pass \fB\-\-reflow\fR to allow reformatting containers when an edit
-conflicts with the original layout.
+conflicts with the original layout, or \fB\-\-edit\-anchors\fR to edit
+YAML anchor definitions in place so referencing aliases follow.
 \fB\-\-to\fR is supported with \fB\-\-patch\fR and \fB\-\-merge\-patch\fR
 (for jq filter edits, each file is written in its own format).
 .TP
@@ -768,13 +769,15 @@ on a terminal unless \fB\-\-yes\fR is set).
 In \fBfmt\fR and \fBedit\fR, write nothing to stdout, name files that would
 change on stderr, and exit 1 if any would change.
 .TP
-.B \-\-reflow\fR, \fB\-d\fR, \fB\-\-diff
+.B \-\-reflow\fR, \fB\-\-edit\-anchors\fR, \fB\-d\fR, \fB\-\-diff
 In \fBfmt\fR: \fB\-d\fR/\fB\-\-diff\fR prints a POSIX unified diff to
 stdout without modifying files (exits 0 alone, or 1 when combined with
 \fB\-\-check\fR).
 In \fBedit\fR: \fB\-\-reflow\fR permits container reformatting on layout
 conflicts and unshares YAML anchors/aliases so only the edited path
-changes while other aliases keep the original value; \fB\-d\fR/\fB\-\-diff\fR
+changes while other aliases keep the original value; \fB\-\-edit\-anchors\fR
+edits YAML anchor definitions in place so referencing aliases and
+\fB<<\fR merge keys follow the change; \fB\-d\fR/\fB\-\-diff\fR
 previews structural and fact changes without writing the edited document.
 Mutually exclusive with \fB\-i\fR/\fB\-\-in\-place\fR and structured CI
 \fB\-\-report\fR formats.

@@ -185,7 +185,7 @@ edit_run_doc :: proc(
 			return parts, false, false, EXIT_RUNTIME
 		}
 	}
-	eopts := engine.Edit_Options{budget = o.budget, reflow = o.reflow, indent = 0 if o.compact else u8(max(o.indent, 0)), tab = o.tab && !o.compact}
+	eopts := engine.Edit_Options{budget = o.budget, reflow = o.reflow, edit_anchors = o.edit_anchors, indent = 0 if o.compact else u8(max(o.indent, 0)), tab = o.tab && !o.compact}
 	for v, i in outs {
 		vt := query.type_of(v)
 		last_falsy = (vt == .Null || vt == .False)
@@ -612,7 +612,12 @@ edit_error_text :: proc(err: engine.Edit_Error, alloc: runtime.Allocator) -> str
 	switch e in err {
 	case engine.Edit_Refusal:
 		if e.group == .Layout_Conflict { return fmt.aprintf("%s (re-run with --reflow)", e.detail, allocator = alloc) }
-		if e.group == .Alias_Unshare { return fmt.aprintf("%s (re-run with --reflow; unshares this path only)", e.detail, allocator = alloc) }
+		if e.group == .Alias_Unshare {
+			if strings.contains(e.detail, "editing an anchored node") || strings.contains(e.detail, "renaming an anchored YAML key") {
+				return fmt.aprintf("%s (re-run with --reflow to unshare, or --edit-anchors to update aliases too)", e.detail, allocator = alloc)
+			}
+			return fmt.aprintf("%s (re-run with --reflow; unshares this path only)", e.detail, allocator = alloc)
+		}
 		return strings.clone(e.detail if e.detail != "" else "edit refused", alloc)
 	case tape.Exceeded:
 		return fmt.aprintf("budget exceeded: %s", exceeded_message(e.kind), allocator = alloc)

@@ -1694,3 +1694,33 @@ edit_layout_and_dups_oom_and_tail_insert :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+json5_edit_clear_ancestor_style :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := transmute([]u8)string("{a: 'hello', h: 0x10, sh: +0x10, d: 42}\n")
+	doc, berr := json.build(src, .Json5)
+	testing.expect_value(t, berr, nil)
+	defer tape.destroy(&doc)
+
+	ov: json.Overlay
+	testing.expect_value(t, json.edit_init(&ov, &doc), nil)
+	defer json.edit_destroy(&ov)
+	for name in ([?]string{"a", "h", "d"}) {
+		bn, p := tape.member(tape.Reader{doc = &doc}, tape.ROOT, name)
+		testing.expect_value(t, p, tape.Presence.Found)
+		h, herr := edit.handle_for_base(&ov, bn)
+		testing.expect_value(t, herr, nil)
+		testing.expect_value(t, edit.del_fact(&ov, h, .Style), nil)
+	}
+	sh_n, sp := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "sh")
+	testing.expect_value(t, sp, tape.Presence.Found)
+	sh_h, sherr := edit.handle_for_base(&ov, sh_n)
+	testing.expect_value(t, sherr, nil)
+	testing.expect_value(t, edit.set_style(&ov, sh_h, .None), nil)
+
+	res, cerr := json.commit(&ov, .Json5)
+	testing.expect_value(t, cerr, nil)
+	defer edit.destroy_commit_result(&res)
+	testing.expect_value(t, string(res.bytes), "{a: \"hello\", h: 16, sh: 16, d: 42}\n")
+}

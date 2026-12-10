@@ -57,7 +57,7 @@ stury fmt [--from FORMAT] [--to FORMAT] [--xml-arrays auto|always|schema] [--dup
           [-c|--indent N|--tab] [-S] [-a] [--facts]
           [-g|--glob GLOB]... [--files-from FILE] [--no-ignore] [--threads N] [FILE...]
 
-stury edit [--from FORMAT|--seq|-R] [-s] [--reflow]
+stury edit [--from FORMAT|--seq|-R] [-s] [--reflow] [--edit-anchors]
            [-i|--in-place|--check [--report lines|json|sarif|github|gitlab|junit]|-d|--diff]
            [-c|--indent N|--tab] [-S] [-a] [-e] [-f FILE] [-L DIR] [--arg...]
            [-g|--glob GLOB]... [--files-from FILE] [--no-ignore]
@@ -433,6 +433,7 @@ Applies a jq filter to each input and reconciles the result back onto the origin
 - Single-document formats require the filter to emit exactly 1 output (exit `5` otherwise).
 - Record-framed formats (NDJSON, `--seq`, CSV/TSV, `-R` raw lines, multi-doc YAML, CBOR/MessagePack streams) edit record by record: `empty` drops a record, multiple outputs insert records, and `-s` runs the filter once on the array of all records (requiring an array output).
 - `--reflow` permits container reformatting on layout conflicts and unsharing YAML anchors, aliases, or `<<` merge keys (refused without `--reflow`); only the edited path changes while other aliases keep their original value.
+- `--edit-anchors` edits a YAML anchor definition in place so every `*alias` and `<<: *alias` referencing it follows the change (editing through an alias or deleting a live-aliased anchor still refuses unless `--reflow` is also passed).
 - `-i` / `--in-place` rewrites regular files atomically (passing a directory requires `--recursive`, and `--yes` skips the interactive prompt); `--check` exits `1` if any file would change (and accepts `--report lines|json|sarif|github|gitlab|junit`); `-d` / `--diff` previews structural and fact changes without modifying files. Both `--in-place` and `--check` print a `stury: N of M files ...` summary to stderr when processing multiple files.
 - `-c`, `-S`, and `-a` apply to synthesized extra records, `-s` slurped output, and cross-format `--patch`/`--merge-patch --to` output; format-preserving edits keep existing layout and key order, using `--indent N` / `--tab` only for newly inserted or reflowed containers.
 - `--to` is supported with `--patch` and `--merge-patch` (for jq filter edits, each file is written in its own format; cross-format `--patch`/`--merge-patch` prints a stderr note when source comments or attributes are dropped).

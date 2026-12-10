@@ -97,6 +97,7 @@ mark_frozen :: proc(cx: ^Cx) -> Edit_Error {
 	if len(read_anchors) == 0 { return nil }
 	for i := u32(0); i < u32(len(nodes)); i += 1 {
 		if .Alias not_in cx.flags[i] && .Merged_Member not_in cx.flags[i] && cx.frozen[i] != .Aliased && ([2]u64{nodes[i].lo, u64(nodes[i].kind)} in read_anchors) {
+			cx.flags[i] += {.Live_Anchor}
 			for j in i ..< i + subtree_len(doc, tape.Node_Index(i)) {
 				if cx.frozen[j] == .None || cx.frozen[j] == .Merged { cx.frozen[j] = .Anchored }
 			}

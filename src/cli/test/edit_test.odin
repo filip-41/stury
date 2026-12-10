@@ -955,6 +955,115 @@ edit_and_query_preserve_spelling_style :: proc(t: ^testing.T) {
 	testing.expect_value(t, rwide.code, 0)
 	testing.expect(t, strings.count(rwide.stdout, `"wide":123456789012345678901234567890`) == 2, rwide.stdout)
 	testing.expect(t, strings.count(rwide.stdout, `"dec":0.123456789012345678901234567890`) == 2, rwide.stdout)
+
+	// 6. In-place `.@style` set and reset (`= null`) on unchanged YAML, TOML, and JSON5 scalars.
+	{
+		ry_set := invoke_str({"--from", "yaml", "edit", `.n.@style = "hex" | .sq.@style = null | .h.@style = null`}, "n: 255\nsq: 'hi'\nh: 0x10\n")
+		defer run_out_destroy(&ry_set)
+		testing.expect_value(t, ry_set.code, 0)
+		testing.expect_value(t, ry_set.stdout, "n: 0xff\nsq: hi\nh: 16\n")
+
+		rt_clr := invoke_str({"--from", "toml", "edit", `.lit.@style = null | .hex.@style = null`}, "lit = 'hi'\nhex = 0x10\n")
+		defer run_out_destroy(&rt_clr)
+		testing.expect_value(t, rt_clr.code, 0)
+		testing.expect_value(t, rt_clr.stdout, "lit = \"hi\"\nhex = 16\n")
+
+		rj5_clr := invoke_str({"--from", "json5", "edit", `.a.@style = null | .h.@style = null`}, "{a: 'hi', h: 0x10}\n")
+		defer run_out_destroy(&rj5_clr)
+		testing.expect_value(t, rj5_clr.code, 0)
+		testing.expect_value(t, rj5_clr.stdout, "{a: \"hi\", h: 16}\n")
+	}
+}
+
+@(test)
+edit_yaml_edit_anchors_mode :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	src :=
+		"defaults: &def\n" +
+		"  image: app:v1 # base\n" +
+		"  replicas: 2\n" +
+		"web: *def\n" +
+		"worker: *def\n"
+
+	// 1. Default refusal suggests both `--reflow` (unshare) and `--edit-anchors` (update aliases).
+	rdef := invoke_str({"--from", "yaml", "edit", `.defaults.image = "app:v2"`}, src)
+	defer run_out_destroy(&rdef)
+	testing.expect(t, rdef.code != 0)
+	testing.expect(t, strings.contains(rdef.stderr, "--reflow") && strings.contains(rdef.stderr, "--edit-anchors"), rdef.stderr)
+
+	// 2. `--edit-anchors` edits `&def` in place and leaves `*def` untouched so all aliases follow.
+	rea := invoke_str({"--from", "yaml", "edit", "--edit-anchors", `.defaults.image = "app:v2"`}, src)
+	defer run_out_destroy(&rea)
+	testing.expect_value(t, rea.code, 0)
+	testing.expect_value(t, rea.stdout,
+		"defaults: &def\n" +
+		"  image: app:v2 # base\n" +
+		"  replicas: 2\n" +
+		"web: *def\n" +
+		"worker: *def\n")
+
+	// Re-querying verifies both aliases now see `app:v2`.
+	rq := invoke_str({"--from", "yaml", "-c", `[.web.image, .worker.image]`}, rea.stdout)
+	defer run_out_destroy(&rq)
+	testing.expect_value(t, rq.code, 0)
+	testing.expect_value(t, rq.stdout, "[\"app:v2\",\"app:v2\"]\n")
+
+	// 3. Merge-key (`<<: *def`) consumers follow `--edit-anchors` while keeping `<<: *def` byte-exact.
+	msrc := "defaults: &def\n  replicas: 2\nweb:\n  <<: *def\n  name: web\n"
+	rm := invoke_str({"--from", "yaml-merge", "edit", "--edit-anchors", `.defaults.replicas = 5`}, msrc)
+	defer run_out_destroy(&rm)
+	testing.expect_value(t, rm.code, 0)
+	testing.expect_value(t, rm.stdout, "defaults: &def\n  replicas: 5\nweb:\n  <<: *def\n  name: web\n")
+
+	// 4. `--patch` and `--merge-patch` honor `--edit-anchors`.
+	pf := write_tmp_file(t, dir, "p.json", transmute([]u8)string(`[{"op":"replace","path":"/defaults/replicas","value":4}]`))
+	defer delete(pf)
+	rp := invoke_str({"--from", "yaml", "edit", "--edit-anchors", "--patch", pf}, src)
+	defer run_out_destroy(&rp)
+	testing.expect_value(t, rp.code, 0)
+	testing.expect(t, strings.contains(rp.stdout, "replicas: 4\nweb: *def\n"), rp.stdout)
+
+	mf := write_tmp_file(t, dir, "m.json", transmute([]u8)string(`{"defaults":{"replicas":6}}`))
+	defer delete(mf)
+	rmp := invoke_str({"--from", "yaml", "edit", "--edit-anchors", "--merge-patch", mf}, src)
+	defer run_out_destroy(&rmp)
+	testing.expect_value(t, rmp.code, 0)
+	testing.expect(t, strings.contains(rmp.stdout, "replicas: 6\nweb: *def\n"), rmp.stdout)
+
+	// Cross-format `--patch --to json --edit-anchors` propagates anchor edit to aliases in JSON output.
+	rpj := invoke_str({"--from", "yaml", "--to", "json", "-c", "edit", "--edit-anchors", "--patch", pf}, src)
+	defer run_out_destroy(&rpj)
+	testing.expect_value(t, rpj.code, 0)
+	testing.expect_value(t, rpj.stdout, `{"defaults":{"image":"app:v1","replicas":4},"web":{"image":"app:v1","replicas":4},"worker":{"image":"app:v1","replicas":4}}` + "\n")
+
+	// 5. Editing through an alias or deleting a live anchor still refuses under `--edit-anchors` alone.
+	ralias := invoke_str({"--from", "yaml", "edit", "--edit-anchors", `.web.replicas = 9`}, src)
+	defer run_out_destroy(&ralias)
+	testing.expect(t, ralias.code != 0)
+	testing.expect(t, strings.contains(ralias.stderr, "--reflow"), ralias.stderr)
+
+	rdel := invoke_str({"--from", "yaml", "edit", "--edit-anchors", `del(.defaults)`}, src)
+	defer run_out_destroy(&rdel)
+	testing.expect(t, rdel.code != 0)
+	testing.expect(t, strings.contains(rdel.stderr, "--reflow"), rdel.stderr)
+
+	// 6. CLI flag validation, help, and completions.
+	rbad := invoke({"fmt", "--edit-anchors"})
+	defer run_out_destroy(&rbad)
+	testing.expect_value(t, rbad.code, 2)
+	testing.expect(t, strings.contains(rbad.stderr, "--edit-anchors only applies to edit"), rbad.stderr)
+
+	rh := invoke({"help", "edit"})
+	defer run_out_destroy(&rh)
+	testing.expect_value(t, rh.code, 0)
+	testing.expect(t, strings.contains(rh.stdout, "--edit-anchors"), rh.stdout)
+
+	rc := invoke({"completions", "bash"})
+	defer run_out_destroy(&rc)
+	testing.expect_value(t, rc.code, 0)
+	testing.expect(t, strings.contains(rc.stdout, "--edit-anchors"), rc.stdout)
 }
 
 @(test)

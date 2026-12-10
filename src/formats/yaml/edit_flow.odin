@@ -418,7 +418,31 @@ emit_yaml_reflow :: proc(cx: ^Cx, h: Handle, c: u32, keep_flow := false) -> Edit
 	if _, merr := map_insert(&cx.reflowed, c, struct{}{}); merr != nil { return merr }
 	mark_dead_subtree(cx, c)
 	tmp_doc := edit.materialize_subtree(cx.ov, h, tape.NO_NODE, {flags = {.Dedup_Keys, .Include_Root_Comments} if (c == u32(tape.ROOT)) else {.Dedup_Keys}}, cx.a) or_return
-	defer tape.destroy_document(&tmp_doc)
+	orig_facts := tmp_doc.facts
+	defer {
+		tmp_doc.facts = orig_facts
+		tape.destroy_document(&tmp_doc)
+	}
+	// Non-root `place(cx, c, ...)` splices at `cx.lo[c]` (after any existing `&anchor`/`!tag` in `cx.src`),
+	// and unshared anchors already stripped `&anchor` from `cx.src`; strip root `.Anchor`/`.Tag` from `tmp_doc`
+	// when `c` already had that base fact so `write(&tmp_doc)` never duplicates or re-emits it, while keeping
+	// any newly added `.Anchor`/`.Tag` on a propless reflowed container.
+	if c != u32(tape.ROOT) && (.Alias not_in cx.flags[c]) && len(orig_facts) > 0 {
+		strip_anchor, strip_tag := false, false
+		for bf in tape.facts_of(cx.doc, tape.Node_Index(c)) {
+			if bf.kind == .Anchor { strip_anchor = true }
+			if bf.kind == .Tag { strip_tag = true }
+		}
+		if strip_anchor || strip_tag {
+			w := 0
+			for f in orig_facts {
+				if f.node == tape.ROOT && ((strip_anchor && f.kind == .Anchor) || (strip_tag && f.kind == .Tag)) { continue }
+				orig_facts[w] = f
+				w += 1
+			}
+			tmp_doc.facts = orig_facts[:w]
+		}
+	}
 
 	step_ind := u8(0) if keep_flow else (u8(cx.opts.indent) if cx.opts.indent > 0 else 2)
 	encoded, dropped, werr := write(&tmp_doc, cx.spec, {indent = step_ind, format = cx.yaml_opts}, cx.a)
@@ -430,6 +454,9 @@ emit_yaml_reflow :: proc(cx: ^Cx, h: Handle, c: u32, keep_flow := false) -> Edit
 		return nil
 	}
 	t := trim_break(encoded)
+	if len(t) >= 4 && string(t[:3]) == "---" && (t[3] == ' ' || t[3] == '\n') {
+		t = t[4:]
+	}
 	before_len := len(cx.splices)
 	place(cx, c, t, shape_text(cx, t), false) or_return
 	for i in before_len ..< len(cx.splices) {

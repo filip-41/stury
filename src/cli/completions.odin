@@ -218,6 +218,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"check",           "",  "Exit 1 if any file would change (or validate config)", .None, {.Fmt, .Edit, .Config}, false},
 	{"diff",            "d", "Preview changes without modifying files", .None, {.Fmt, .Edit}, false},
 	{"reflow",          "",  "Reflow layout on edit conflicts or alias unshare", .None, {.Edit}, false},
+	{"edit-anchors",    "",  "Edit YAML anchor definitions in place so aliases follow", .None, {.Edit}, false},
 	{"patch",           "",  "Apply RFC 6902 JSON Patch file", .File, {.Edit}, false},
 	{"merge-patch",     "",  "Apply RFC 7396 JSON Merge Patch file", .File, {.Edit}, false},
 	{"patch",           "",  "Emit RFC 6902 JSON Patch", .None, {.Diff}, false},

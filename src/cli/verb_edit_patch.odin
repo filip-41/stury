@@ -185,7 +185,13 @@ patch_one_doc :: proc(
 	}
 	defer query.release(&h, patch_val)
 
-	if same_fmt {
+	in_facts := doc_fact_kinds(&doc) if !same_fmt else {}
+	anchor_src: []u8
+	defer delete(anchor_src, alloc)
+	out_val: query.Value
+	defer if out_val.kind != .Absent { query.release(&h, out_val) }
+
+	if same_fmt || (file_eopts.edit_anchors && .Alias in doc.present) {
 		inp, ov, ost := query.overlay_from_doc(&h, doc, doc_owned = true)
 		if ost != .Ok {
 			tape.destroy_document(&doc)
@@ -216,25 +222,39 @@ patch_one_doc :: proc(
 			fmt.wprintln(stderr_w, "stury: error: out of memory")
 			return nil, EXIT_RUNTIME
 		}
-		return cloned, EXIT_OK
+		if same_fmt {
+			return cloned, EXIT_OK
+		}
+		anchor_src = cloned
+		doc2, berr2 := engine.build(anchor_src, sp, ro, alloc)
+		if berr2 != nil {
+			_ = report_tape_error(ci_ptr, stderr_w, disp, berr2, anchor_src, sp, false, no_snippet = no_snip)
+			return nil, EXIT_RUNTIME
+		}
+		v2, v2st := query.document_value(&h, doc2, owned = true)
+		if v2st != .Ok {
+			tape.destroy_document(&doc2)
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			return nil, EXIT_RUNTIME
+		}
+		out_val = v2
+	} else {
+		inp, ist := query.document_value(&h, doc, owned = true)
+		if ist != .Ok {
+			tape.destroy_document(&doc)
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			return nil, EXIT_RUNTIME
+		}
+		defer query.release(&h, inp)
+
+		patched, pok := apply_patch_to_value(&h, inp, patch_val, is_merge, disp, stderr_w, ci_ptr, any_out, last_falsy)
+		if !pok {
+			return nil, EXIT_RUNTIME
+		}
+		out_val = patched
 	}
 
-	in_facts := doc_fact_kinds(&doc)
-	inp, ist := query.document_value(&h, doc, owned = true)
-	if ist != .Ok {
-		tape.destroy_document(&doc)
-		fmt.wprintln(stderr_w, "stury: error: out of memory")
-		return nil, EXIT_RUNTIME
-	}
-	defer query.release(&h, inp)
-
-	patched, pok := apply_patch_to_value(&h, inp, patch_val, is_merge, disp, stderr_w, ci_ptr, any_out, last_falsy)
-	if !pok {
-		return nil, EXIT_RUNTIME
-	}
-	defer query.release(&h, patched)
-
-	ser, sok := serialize_patched_value(file_o, &h, patched, file_o.to_spec, disp, stderr_w, alloc, ci_ptr)
+	ser, sok := serialize_patched_value(file_o, &h, out_val, file_o.to_spec, disp, stderr_w, alloc, ci_ptr)
 	if !sok {
 		return nil, EXIT_RUNTIME
 	}
@@ -338,7 +358,7 @@ run_edit_patch :: proc(
 			file_o = options_with_policy(o, &fp)
 		}
 		defer file_policy_destroy(&fp)
-		file_eopts := engine.Edit_Options{budget = file_o.budget, reflow = file_o.reflow, indent = 0 if file_o.compact else u8(max(file_o.indent, 0)), tab = file_o.tab && !file_o.compact}
+		file_eopts := engine.Edit_Options{budget = file_o.budget, reflow = file_o.reflow, edit_anchors = file_o.edit_anchors, indent = 0 if file_o.compact else u8(max(file_o.indent, 0)), tab = file_o.tab && !file_o.compact}
 		file_yopts := tape.Yaml_Options{dialect = file_o.yaml_schema} if file_o.yaml_schema_set else {}
 		disp := "<stdin>" if p == "-" else p
 		sp, fr := detect_file_spec(&file_o, p, alloc)

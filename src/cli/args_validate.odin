@@ -341,6 +341,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.yes && (!o.in_place || !o.recursive), "--yes requires --in-place --recursive"},
 		{o.check && cmd != .Fmt && cmd != .Edit && cmd != .Config, "--check only applies to fmt, edit, and config"},
 		{o.reflow && cmd != .Edit, "--reflow only applies to edit"},
+		{o.edit_anchors && cmd != .Edit, "--edit-anchors only applies to edit"},
 		{o.diff_preview && cmd != .Edit && cmd != .Fmt, "--diff only applies to fmt and edit"},
 		{o.diff_patch && cmd != .Diff, "--patch only applies to diff"},
 		{o.diff_merge_patch && cmd != .Diff, "--merge-patch only applies to diff"},

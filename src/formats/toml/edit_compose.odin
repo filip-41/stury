@@ -501,7 +501,16 @@ emit_section_facts :: proc(cx: ^Section_Cx, h: edit.Handle, n: ^edit.Edit_Node, 
 				need_respell = true
 			}
 		case .Style:
-			if !f.deleted && f.style != .None {
+			if f.deleted || f.style == .None {
+				if n.state != .Replaced {
+					bk := cx.doc.nodes[n.base].kind
+					bst := tape.style(cx.doc, n.base)
+					if (bk == .String && bst != .None && bst != .Double && bst != .Plain) ||
+						(bk == .Number && (bst == .Hex || bst == .Octal || bst == .Binary)) {
+						need_respell = true
+					}
+				}
+			} else {
 				style_override = f.style
 				if n.state != .Replaced {
 					need_respell = true

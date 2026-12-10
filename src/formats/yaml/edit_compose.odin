@@ -53,10 +53,15 @@ compose_walk :: proc(cx: ^Cx, root: Handle) -> Edit_Error {
 				continue
 			}
 			if frozen_of(cx, u32(bn)) == .Anchored {
-				if !cx.opts.reflow {
-					return edit.refuse(.Alias_Edit_Requires_Reflow, "editing an anchored node with live aliases requires reflow", bn, cx.lo[bn])
+				breaks, renames_anchor := breaks_live_anchor(cx, u32(bn), n)
+				if cx.opts.edit_anchors && !breaks {
+					unfreeze_anchor_in_place(cx, u32(bn))
+				} else if cx.opts.reflow {
+					unshare_anchor(cx, u32(bn), strip_source = !renames_anchor) or_return
+				} else {
+					detail := "removing or renaming an anchored node's anchor with live aliases requires reflow" if breaks else "editing an anchored node with live aliases requires reflow"
+					return edit.refuse(.Alias_Edit_Requires_Reflow, detail, bn, cx.lo[bn])
 				}
-				unshare_anchor(cx, u32(bn)) or_return
 			}
 			if merge_of_node(cx, u32(bn)) >= 0 {
 				if !cx.opts.reflow {
@@ -151,11 +156,18 @@ has_edited_duplicate_key :: proc(cx: ^Cx, n: ^edit.Edit_Node) -> (has_dup: bool,
 @(private)
 apply_key_replace :: proc(cx: ^Cx, k: u32, n: ^edit.Edit_Node) -> Edit_Error {
 	if fk := frozen_of(cx, k); fk != .None {
-		if !cx.opts.reflow { return edit.refuse(.Alias_Edit_Requires_Reflow, "cannot rename aliased, anchored, or merged key without reflow", tape.Node_Index(k)) }
 		if fk == .Anchored {
-			anc := k
-			for cx.parent[anc] != NIL && frozen_of(cx, cx.parent[anc]) == .Anchored { anc = cx.parent[anc] }
-			unshare_anchor(cx, anc) or_return
+			if cx.opts.edit_anchors {
+				unfreeze_anchor_in_place(cx, k)
+			} else if cx.opts.reflow {
+				anc := k
+				for cx.parent[anc] != NIL && frozen_of(cx, cx.parent[anc]) == .Anchored { anc = cx.parent[anc] }
+				unshare_anchor(cx, anc) or_return
+			} else {
+				return edit.refuse(.Alias_Edit_Requires_Reflow, "renaming an anchored YAML key with live aliases requires reflow", tape.Node_Index(k))
+			}
+		} else if !cx.opts.reflow {
+			return edit.refuse(.Alias_Edit_Requires_Reflow, "cannot rename aliased, anchored, or merged key without reflow", tape.Node_Index(k))
 		} else {
 			return edit.refuse(.Alias_Edit_Requires_Reflow, "cannot rename aliased or merged key directly", tape.Node_Index(k))
 		}
@@ -397,10 +409,14 @@ place_value :: proc(cx: ^Cx, b: ^[dynamic]u8, v: u32, t: []u8, sh: Text_Shape) -
 	from = colon + 1
 	comment: []u8
 	for f in tape.facts_of(cx.doc, tape.Node_Index(v)) {
-		if edit.line_start(src, f.lo) != edit.line_start(src, colon) { continue }
-		#partial switch f.kind {
-		case .Tag, .Anchor:    from = max(from, f.lo + u64(f.n))
-		case .Comment_Inline:  comment = src[f.lo:f.lo + u64(f.n)]
+		if (f.kind == .Tag || f.kind == .Anchor) && f.lo + u64(f.n) <= lo {
+			from = max(from, f.lo + u64(f.n))
+		}
+	}
+	if from < u64(len(src)) && rest_is_blank(src, from) {
+		end_line := content_end(src, from)
+		if hash := bytes.index_byte(src[from:end_line], '#'); hash >= 0 {
+			comment = src[from + u64(hash):end_line]
 		}
 	}
 	append(b, ' ') or_return
