@@ -18,7 +18,7 @@ TEST_ARGS ?=
 RUNNER_FLAGS := $(if $(J),-j $(J),) $(if $(FORCE),--force,) $(if $(LIST),--list,) $(TEST_ARGS)
 
 .DEFAULT_GOAL := check
-.PHONY: help check lint gen test-runner test-packages test test-one test-wasm test-asan test-tsan test-deep gate bench-ab bench-peer fuzz-smoke build-cli build-cli-minimal build-cli-wasi playground playground-page test-capi test-gates release-check clean clean-stamps clean-all
+.PHONY: help check lint gen test-runner test-packages test test-one test-wasm test-asan test-tsan test-deep gate bench-ab bench-fixtures bench-peer fuzz-smoke build-cli build-cli-minimal build-cli-wasi playground playground-page test-capi test-gates release-check clean clean-stamps clean-all
 
 help:
 	@echo "make check [P=pkg]                fast edit loop (layers, due host tests, due cross-checks)"
@@ -32,6 +32,7 @@ help:
 	@echo "make gate [GATE=quick|merge|full] full merge gate (default: merge)"
 	@echo "make bench-ab [PROBE=<p>...]      A/B probes (default: those the change reaches) across A (default HEAD)"
 	@echo "                                  and B (default worktree), or every commit of RANGE=BASE..HEAD; TARGET=host,x86"
+	@echo "make bench-fixtures [FX_ARGS=...] fetch and generate pinned bench/fixtures/ corpus (with --check-ir)"
 	@echo "make bench-peer [PEER_ARGS=...]   cross-tool CLI parity and benchmark suite (bench/peer/run.py)"
 	@echo "make fuzz-smoke [FUZZ_SECONDS=5]  build and run libFuzzer + ASan targets (parse, edit, query_schema)"
 	@echo "make build-cli                    build optimized CLI binary at build/stury (OPT=$(OPT))"
@@ -93,6 +94,10 @@ PROBE ?=
 TARGET ?= host
 bench-ab:
 	@$(BENCH) ab $(if $(PROBE),$(PROBE),--affected) $(if $(RANGE),--range $(RANGE),--a $(A) --b $(B)) --target $(TARGET) $(BENCH_ARGS)
+
+FX_ARGS ?= --check-ir
+bench-fixtures:
+	@$(BENCH) fixtures $(FX_ARGS)
 
 PEER_ARGS ?=
 bench-peer:

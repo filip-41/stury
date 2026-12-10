@@ -40,9 +40,10 @@ STRIP_AWK = PEER_DIR / "strip_jsonc.awk"
 
 PEER_TOOLS = ("jq", "jaq", "gojq", "yq", "dasel", "qsv", "mlr", "duckdb", "xmllint", "htmlq", "xmlstarlet", "pup", "hyperfine")
 PATH_FIELDS = frozenset({
-    "S", "strip", "ndjson", "json", "jsonc", "wide", "csv", "csv_dim", "yaml", "toml",
-    "xml", "html", "schema", "ndjson33", "parquet", "arrow", "hcl", "ini", "dotenv",
-    "pq_out", "ar_out", "msgpack", "xlsx",
+    "S", "strip", "ndjson", "json", "jsonc", "json5", "wide", "csv", "csv20k", "csv_dim", "tsv",
+    "yaml", "toml", "xml", "xsd", "html", "schema", "ndjson33", "parquet", "arrow", "cbor",
+    "msgpack", "xlsx", "ods", "hcl", "ini", "dotenv", "ndjson_zst", "ndjson_gz",
+    "diff_a", "diff_b", "pq_out", "ar_out", "xlsx_out", "ods_out",
 })
 
 
@@ -286,6 +287,45 @@ def ensure_synthetic_fixtures(gen_dir: Path, scale: float, stury_bin: Path) -> d
     }
     fx_out.update(_generate_config_fixtures(gen_dir, tag, hcl_n, ini_n, env_n))
     csv_path = fx_out["csv"]
+    json_path = fx_out["json"]
+    ndjson_path = fx_out["ndjson"]
+    fx_out["tsv"] = _write_cached(
+        gen_dir / "table.tsv",
+        tag,
+        "id\tservice\tregion\tstatus\tlatency_ms\n"
+        + "".join(f"{i}\t{svc[i % 8]}\t{reg[i % 5]}\t{st[i % 11]}\t{(i * 37) % 997 + 1}\n" for i in range(csv_n)),
+    )
+    fx_out["json5"] = _write_cached(
+        gen_dir / "logs.json5",
+        tag,
+        "{\n  // generated JSON5 fixture\n  logs: [\n"
+        + ",\n".join(
+            f"    {{ id: {i}, service: '{svc[i % 8]}', status: 0x{st[i % 11]:x}, msg: 'ev-{i % 256}' }}"
+            for i in range(js_n)
+        )
+        + ",\n  ],\n}\n",
+    )
+    fx_out["xsd"] = _write_cached(
+        gen_dir / "records.xsd",
+        tag,
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">\n'
+        '  <xs:element name="feed">\n'
+        '    <xs:complexType><xs:sequence>\n'
+        '      <xs:element name="entry" maxOccurs="unbounded">\n'
+        '        <xs:complexType>\n'
+        '          <xs:sequence>\n'
+        '            <xs:element name="service" type="xs:string"/>\n'
+        '            <xs:element name="status" type="xs:integer"/>\n'
+        '          </xs:sequence>\n'
+        '          <xs:attribute name="id" type="xs:integer" use="required"/>\n'
+        '          <xs:attribute name="region" type="xs:string" use="required"/>\n'
+        '        </xs:complexType>\n'
+        '      </xs:element>\n'
+        '    </xs:sequence></xs:complexType>\n'
+        '  </xs:element>\n'
+        '</xs:schema>\n',
+    )
     fx_out["parquet"] = _write_cached_bin(
         gen_dir / "table.parquet",
         tag,
@@ -296,8 +336,85 @@ def ensure_synthetic_fixtures(gen_dir: Path, scale: float, stury_bin: Path) -> d
         tag,
         [str(stury_bin), "fmt", "--from", "csv", "--infer", "--to", "arrow", str(csv_path)],
     )
+    fx_out["cbor"] = _write_cached_bin(
+        gen_dir / "logs.cbor",
+        tag,
+        [str(stury_bin), "fmt", "--from", "json", "--to", "cbor", str(json_path)],
+    )
+    fx_out["msgpack"] = _write_cached_bin(
+        gen_dir / "logs.msgpack",
+        tag,
+        [str(stury_bin), "fmt", "--from", "json", "--to", "msgpack", str(json_path)],
+    )
+    sheet_n = max(500, min(csv_n, int(15_000 * scale)))
+    fx_out["csv20k"] = _write_cached(
+        gen_dir / "table_sheet.csv",
+        tag,
+        "id,service,region,status,latency_ms\n"
+        + "".join(f"{i},{svc[i % 8]},{reg[i % 5]},{st[i % 11]},{(i * 37) % 997 + 1}\n" for i in range(sheet_n)),
+    )
+    fx_out["xlsx"] = _write_cached_bin(
+        gen_dir / "table.xlsx",
+        tag,
+        [str(stury_bin), "fmt", "--from", "csv", "--infer", "--to", "xlsx", str(fx_out["csv20k"])],
+    )
+    fx_out["ods"] = _write_cached_bin(
+        gen_dir / "table.ods",
+        tag,
+        [str(stury_bin), "fmt", "--from", "csv", "--infer", "--to", "ods", str(fx_out["csv20k"])],
+    )
+    fx_out["ndjson_zst"] = _write_cached_bin(
+        gen_dir / "logs.ndjson.zst",
+        tag,
+        [str(stury_bin), "fmt", "--from", "ndjson", "--compress", "zst", str(ndjson_path)],
+    )
+    fx_out["ndjson_gz"] = _write_cached_bin(
+        gen_dir / "logs.ndjson.gz",
+        tag,
+        [str(stury_bin), "fmt", "--from", "ndjson", "--compress", "gz", str(ndjson_path)],
+    )
+    diff_n = max(400, int(10_000 * scale))
+    fx_out["diff_a"] = _write_cached(
+        gen_dir / "diff_a.json",
+        tag,
+        '{"logs":['
+        + ",".join(f'{{"id":{i},"service":"{svc[i % 8]}","status":{st[i % 11]}}}' for i in range(diff_n))
+        + "]}\n",
+    )
+    fx_out["diff_b"] = _write_cached(
+        gen_dir / "diff_b.json",
+        tag,
+        '{"logs":['
+        + ",".join(
+            f'{{"id":{i},"service":"{svc[(i + (1 if i % 200 == 0 else 0)) % 8]}","status":{503 if i % 250 == 0 else st[i % 11]}}}'
+            for i in range(diff_n)
+        )
+        + "]}\n",
+    )
+    many_dir = gen_dir / "many_json"
+    many_meta = gen_dir / "many_json.meta"
+    per_file = max(40, js_n // 64)
+    if not (many_dir.is_dir() and many_meta.exists() and many_meta.read_text(encoding="utf-8").strip() == tag):
+        many_dir.mkdir(parents=True, exist_ok=True)
+        for old in many_dir.glob("*.json"):
+            old.unlink()
+        for fidx in range(64):
+            base_i = fidx * per_file
+            body = (
+                '{"logs":['
+                + ",".join(
+                    f'{{"id":{base_i + j},"service":"{svc[(base_i + j) % 8]}","status":{st[(base_i + j) % 11]}}}'
+                    for j in range(per_file)
+                )
+                + "]}\n"
+            )
+            (many_dir / f"f{fidx:02d}.json").write_text(body, encoding="utf-8")
+        many_meta.write_text(tag + "\n", encoding="utf-8")
+    fx_out["many_glob"] = Path(f"{shlex.quote(str(many_dir))}/*.json")
     fx_out["pq_out"] = gen_dir / "bench_out.parquet"
     fx_out["ar_out"] = gen_dir / "bench_out.arrow"
+    fx_out["xlsx_out"] = gen_dir / "bench_out.xlsx"
+    fx_out["ods_out"] = gen_dir / "bench_out.ods"
     return fx_out
 
 
@@ -605,6 +722,182 @@ SYNTHETIC_CASES: list[dict[str, Any]] = [
             "stury": "{S} --jsonpath -c '$.logs[*].id' {json}",
         },
     },
+    {
+        "name": "cbor_logs_id",
+        "suite": "cbor",
+        "tools": ["stury", "stury_1t"],
+        "cmd": {"stury": "{S} --from cbor -c '.logs[].id' {cbor}"},
+    },
+    {
+        "name": "msgpack_logs_id",
+        "suite": "msgpack",
+        "tools": ["stury", "stury_1t"],
+        "cmd": {"stury": "{S} --from msgpack -c '.logs[].id' {msgpack}"},
+    },
+    {
+        "name": "json5_logs_id",
+        "suite": "json5",
+        "tools": ["stury", "stury_1t"],
+        "cmd": {"stury": "{S} --from json5 -c '.logs[].id' {json5}"},
+    },
+    {
+        "name": "xlsx_filter_id_raw",
+        "suite": "sheet",
+        "raw": True,
+        "tools": ["stury", "stury_1t"],
+        "cmd": {"stury": "{S} --from xlsx -r 'select(.status >= 500) | .id' {xlsx}"},
+    },
+    {
+        "name": "ods_filter_id_raw",
+        "suite": "sheet",
+        "raw": True,
+        "tools": ["stury", "stury_1t"],
+        "cmd": {"stury": "{S} --from ods -r 'select(.status >= 500) | .id' {ods}"},
+    },
+    {
+        "name": "tsv_cols_raw",
+        "suite": "tsv",
+        "raw": True,
+        "tools": ["stury", "stury_1t", "mlr"],
+        "cmd": {
+            "stury": "{S} --from tsv -r '\"\\(.id)\\t\\(.service)\"' {tsv}",
+            "mlr": "mlr --tsv --headerless-csv-output cut -f id,service {tsv}",
+        },
+    },
+    {
+        "name": "edit_json_set",
+        "suite": "edit",
+        "tools": ["stury", "stury_1t", "jq", "jaq", "gojq"],
+        "cmd": {
+            "stury": "{S} edit '.logs[0].status = 503' {json}",
+            "jq": "jq -c '.logs[0].status = 503' {json}",
+            "jaq": "jaq -c '.logs[0].status = 503' {json}",
+            "gojq": "gojq -c '.logs[0].status = 503' {json}",
+        },
+    },
+    {
+        "name": "edit_yaml_set",
+        "suite": "edit",
+        "verify_format": "yaml",
+        "tools": ["stury", "stury_1t", "yq"],
+        "cmd": {
+            "stury": "{S} edit --from yaml '.services[0].status = 503' {yaml}",
+            "yq": "yq '.services[0].status = 503' {yaml}",
+        },
+    },
+    {
+        "name": "edit_toml_set",
+        "suite": "edit",
+        "verify_format": "toml",
+        "tools": ["stury", "stury_1t", "dasel"],
+        "cmd": {
+            "stury": "{S} edit --from toml '.package[0].status = 503' {toml}",
+            "dasel": "dasel -i toml -o toml '$root.package[0].status = 503; $root' < {toml}",
+        },
+    },
+    {
+        "name": "edit_hcl_set",
+        "suite": "edit",
+        "verify_format": "hcl",
+        "tools": ["stury", "stury_1t", "yq"],
+        "cmd": {
+            "stury": "{S} edit --from hcl '.resource.aws_instance.node_0000.instance_type = \"t3.large\"' {hcl}",
+            "yq": "yq -p hcl -o hcl '.resource.aws_instance.node_0000.instance_type = \"t3.large\"' {hcl}",
+        },
+    },
+    {
+        "name": "xsd_validate",
+        "suite": "xsd",
+        "silent": True,
+        "tools": ["stury", "stury_1t", "xmllint"],
+        "cmd": {
+            "stury": "{S} check --from xml --schema {xsd} {xml}",
+            "xmllint": "xmllint --noout --schema {xsd} {xml}",
+        },
+    },
+    {
+        "name": "zst_ndjson_filter",
+        "suite": "compress",
+        "tools": ["stury", "stury_1t", "jq", "jaq"],
+        "cmd": {
+            "stury": "{S} --decompress zst --from ndjson -c 'select(.status >= 500) | .id' {ndjson_zst}",
+            "jq": "zstd -dc {ndjson_zst} | jq -c 'select(.status >= 500) | .id'",
+            "jaq": "zstd -dc {ndjson_zst} | jaq -c 'select(.status >= 500) | .id'",
+        },
+    },
+    {
+        "name": "gz_ndjson_filter",
+        "suite": "compress",
+        "tools": ["stury", "stury_1t", "jq", "jaq"],
+        "cmd": {
+            "stury": "{S} --decompress gz --from ndjson -c 'select(.status >= 500) | .id' {ndjson_gz}",
+            "jq": "gzip -dc {ndjson_gz} | jq -c 'select(.status >= 500) | .id'",
+            "jaq": "gzip -dc {ndjson_gz} | jaq -c 'select(.status >= 500) | .id'",
+        },
+    },
+    {
+        "name": "multifile_logs_id",
+        "suite": "multifile",
+        "tools": ["stury", "stury_1t", "jq", "jaq"],
+        "cmd": {
+            "stury": "{S} -c '.logs[].id' {many_glob}",
+            "jq": "jq -c '.logs[].id' {many_glob}",
+            "jaq": "jaq -c '.logs[].id' {many_glob}",
+        },
+    },
+    {
+        "name": "fmt_json_to_yaml",
+        "suite": "fmt",
+        "verify_format": "yaml",
+        "tools": ["stury", "stury_1t", "yq"],
+        "cmd": {
+            "stury": "{S} fmt --from json --to yaml {json}",
+            "yq": "yq -p json -o yaml '.' {json}",
+        },
+    },
+    {
+        "name": "fmt_json_to_toml",
+        "suite": "fmt",
+        "verify_format": "toml",
+        "tools": ["stury", "stury_1t", "dasel"],
+        "cmd": {
+            "stury": "{S} fmt --from json --to toml {json}",
+            "dasel": "dasel -i json -o toml < {json}",
+        },
+    },
+    {
+        "name": "fmt_csv_to_xlsx",
+        "suite": "fmt",
+        "silent": True,
+        "tools": ["stury", "stury_1t"],
+        "cmd": {"stury": "{S} fmt --from csv --infer --to xlsx {csv20k} > {xlsx_out}"},
+    },
+    {
+        "name": "fmt_csv_to_ods",
+        "suite": "fmt",
+        "silent": True,
+        "tools": ["stury", "stury_1t"],
+        "cmd": {"stury": "{S} fmt --from csv --infer --to ods {csv20k} > {ods_out}"},
+    },
+    {
+        "name": "diff_json",
+        "suite": "ops",
+        "ok_rc": [0, 1],
+        "tools": ["stury", "stury_1t"],
+        "cmd": {"stury": "{S} diff --patch -c {diff_a} {diff_b}"},
+    },
+    {
+        "name": "schema_infer_ndjson",
+        "suite": "ops",
+        "tools": ["stury", "stury_1t"],
+        "cmd": {"stury": "{S} schema infer --from ndjson -c {ndjson}"},
+    },
+    {
+        "name": "inspect_parquet",
+        "suite": "ops",
+        "tools": ["stury", "stury_1t"],
+        "cmd": {"stury": "{S} inspect -c {parquet}"},
+    },
 ]
 
 
@@ -653,7 +946,125 @@ def load_full_cases(fixtures_dir: Path, gen_dir: Path, stury_bin: Path) -> tuple
                     "tools": ["stury", "stury_1t"],
                     "cmd": {"stury": "{S} --jsonpath -c '$.logs[*].id' logs.json"},
                 },
+                {
+                    "name": "edit_json_set",
+                    "suite": "edit",
+                    "tools": ["stury", "stury_1t", "jq", "jaq", "gojq"],
+                    "cmd": {
+                        "stury": "{S} edit '.logs[0].status = 503' logs.json",
+                        "jq": "jq -c '.logs[0].status = 503' logs.json",
+                        "jaq": "jaq -c '.logs[0].status = 503' logs.json",
+                        "gojq": "gojq -c '.logs[0].status = 503' logs.json",
+                    },
+                },
+                {
+                    "name": "fmt_json_to_yaml",
+                    "suite": "fmt",
+                    "verify_format": "yaml",
+                    "tools": ["stury", "stury_1t", "yq"],
+                    "cmd": {
+                        "stury": "{S} fmt --from json --to yaml logs.json",
+                        "yq": "yq -p json -o yaml '.' logs.json",
+                    },
+                },
+                {
+                    "name": "fmt_json_to_toml",
+                    "suite": "fmt",
+                    "verify_format": "toml",
+                    "tools": ["stury", "stury_1t", "dasel"],
+                    "cmd": {
+                        "stury": "{S} fmt --from json --to toml logs.json",
+                        "dasel": "dasel -i json -o toml < logs.json",
+                    },
+                },
             ]
+        )
+
+        # Deterministic 64-file shard directory + 10k-record JSON diff pair derived from logs.json.
+        many_dir = full_gen / "many_json"
+        many_meta = full_gen / "many_json.meta"
+        diff_a_p, diff_b_p = full_gen / "diff_a.json", full_gen / "diff_b.json"
+        if not (many_dir.is_dir() and many_meta.exists() and many_meta.read_text(encoding="utf-8").strip() == mp_tag and diff_a_p.exists() and diff_b_p.exists()):
+            raw_logs = json.load(logs_json.open(encoding="utf-8"))["logs"]
+            many_dir.mkdir(parents=True, exist_ok=True)
+            for old in many_dir.glob("*.json"):
+                old.unlink()
+            step = max(1, (len(raw_logs) + 63) // 64)
+            for fidx in range(64):
+                chunk = raw_logs[fidx * step:(fidx + 1) * step]
+                if not chunk:
+                    chunk = raw_logs[:1]
+                (many_dir / f"f{fidx:02d}.json").write_text(json.dumps({"logs": chunk}, separators=(",", ":")) + "\n", encoding="utf-8")
+            slice_a = raw_logs[:10_000]
+            slice_b = [dict(r, status=503) if idx % 200 == 0 else r for idx, r in enumerate(slice_a)]
+            diff_a_p.write_text(json.dumps({"logs": slice_a}, separators=(",", ":")) + "\n", encoding="utf-8")
+            diff_b_p.write_text(json.dumps({"logs": slice_b}, separators=(",", ":")) + "\n", encoding="utf-8")
+            many_meta.write_text(mp_tag + "\n", encoding="utf-8")
+        fields["many_glob"] = f"{shlex.quote(str(many_dir))}/*.json"
+        fields["diff_a"] = str(diff_a_p)
+        fields["diff_b"] = str(diff_b_p)
+        cases.extend(
+            [
+                {
+                    "name": "multifile_logs_id",
+                    "suite": "multifile",
+                    "tools": ["stury", "stury_1t", "jq", "jaq"],
+                    "cmd": {
+                        "stury": "{S} -c '.logs[].id' {many_glob}",
+                        "jq": "jq -c '.logs[].id' {many_glob}",
+                        "jaq": "jaq -c '.logs[].id' {many_glob}",
+                    },
+                },
+                {
+                    "name": "diff_json",
+                    "suite": "ops",
+                    "ok_rc": [0, 1],
+                    "tools": ["stury", "stury_1t"],
+                    "cmd": {"stury": "{S} diff --patch -c {diff_a} {diff_b}"},
+                },
+            ]
+        )
+
+    if (fixtures_dir / "logs.yaml").exists():
+        cases.append(
+            {
+                "name": "edit_yaml_set",
+                "suite": "edit",
+                "verify_format": "yaml",
+                "tools": ["stury", "stury_1t", "yq"],
+                "cmd": {
+                    "stury": "{S} edit --from yaml '.logs[0].status = 503' logs.yaml",
+                    "yq": "yq '.logs[0].status = 503' logs.yaml",
+                },
+            }
+        )
+
+    if (fixtures_dir / "logs.toml").exists():
+        cases.append(
+            {
+                "name": "edit_toml_set",
+                "suite": "edit",
+                "verify_format": "toml",
+                "tools": ["stury", "stury_1t", "dasel"],
+                "cmd": {
+                    "stury": "{S} edit --from toml '.logs[0].status = 503' logs.toml",
+                    "dasel": "dasel -i toml -o toml '$root.logs[0].status = 503; $root' < logs.toml",
+                },
+            }
+        )
+
+    if (fixtures_dir / "table.tsv").exists():
+        cases.append(
+            {
+                "name": "tsv_cols_raw",
+                "suite": "tsv",
+                "raw": True,
+                "tools": ["stury", "stury_1t", "mlr"],
+                "cmd": {
+                    "stury": "{S} --from tsv -r '\"\\(.id)\\t\\(.code)\"' table.tsv",
+                    "mlr": "mlr --tsv --headerless-csv-output cut -f id,code table.tsv",
+                },
+            }
         )
 
     if (fixtures_dir / "logs.cbor").exists():
@@ -677,18 +1088,54 @@ def load_full_cases(fixtures_dir: Path, gen_dir: Path, stury_bin: Path) -> tuple
         )
 
     if (fixtures_dir / "logs.xml").exists():
-        cases.append(
-            {
-                "name": "xpath_logs_count_raw",
-                "suite": "xpath",
-                "raw": True,
-                "tools": ["stury", "stury_1t", "xmllint", "xmlstarlet"],
-                "cmd": {
-                    "stury": "{S} --from xml --xpath -r 'count(/logs/log)' logs.xml",
-                    "xmllint": "xmllint --xpath 'count(/logs/log)' logs.xml",
-                    "xmlstarlet": "xmlstarlet sel -t -v 'count(/logs/log)' -n logs.xml",
+        xsd_path = _write_cached(
+            full_gen / "logs.xsd",
+            "full-logs-xsd-v1",
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">\n'
+            '  <xs:element name="logs">\n'
+            '    <xs:complexType><xs:sequence>\n'
+            '      <xs:element name="log" maxOccurs="unbounded">\n'
+            '        <xs:complexType><xs:sequence>\n'
+            '          <xs:element name="ts" type="xs:string"/>\n'
+            '          <xs:element name="level" type="xs:string"/>\n'
+            '          <xs:element name="service" type="xs:string"/>\n'
+            '          <xs:element name="msg" type="xs:string"/>\n'
+            '          <xs:element name="status" type="xs:integer"/>\n'
+            '          <xs:element name="bytes" type="xs:integer"/>\n'
+            '          <xs:element name="duration_ms" type="xs:decimal"/>\n'
+            '          <xs:element name="id" type="xs:string"/>\n'
+            '        </xs:sequence></xs:complexType>\n'
+            '      </xs:element>\n'
+            '    </xs:sequence></xs:complexType>\n'
+            '  </xs:element>\n'
+            '</xs:schema>\n',
+        )
+        fields["xsd"] = str(xsd_path)
+        cases.extend(
+            [
+                {
+                    "name": "xpath_logs_count_raw",
+                    "suite": "xpath",
+                    "raw": True,
+                    "tools": ["stury", "stury_1t", "xmllint", "xmlstarlet"],
+                    "cmd": {
+                        "stury": "{S} --from xml --xpath -r 'count(/logs/log)' logs.xml",
+                        "xmllint": "xmllint --xpath 'count(/logs/log)' logs.xml",
+                        "xmlstarlet": "xmlstarlet sel -t -v 'count(/logs/log)' -n logs.xml",
+                    },
                 },
-            }
+                {
+                    "name": "xsd_validate",
+                    "suite": "xsd",
+                    "silent": True,
+                    "tools": ["stury", "stury_1t", "xmllint"],
+                    "cmd": {
+                        "stury": "{S} check --from xml --schema {xsd} logs.xml",
+                        "xmllint": "xmllint --noout --schema {xsd} logs.xml",
+                    },
+                },
+            ]
         )
 
     table_csv = fixtures_dir / "table.csv"
@@ -714,11 +1161,20 @@ def load_full_cases(fixtures_dir: Path, gen_dir: Path, stury_bin: Path) -> tuple
             csv_tag,
             [str(stury_bin), "fmt", "--from", "csv", "--infer", "--to", "xlsx", str(csv20k)],
         )
+        ods_path = _write_cached_bin(
+            full_gen / "table20k.ods",
+            csv_tag,
+            [str(stury_bin), "fmt", "--from", "csv", "--infer", "--to", "ods", str(csv20k)],
+        )
         fields["parquet"] = str(pq_path)
         fields["arrow"] = str(ar_path)
+        fields["csv20k"] = str(csv20k)
         fields["xlsx"] = str(xlsx_path)
+        fields["ods"] = str(ods_path)
         fields["pq_out"] = str(full_gen / "bench_out.parquet")
         fields["ar_out"] = str(full_gen / "bench_out.arrow")
+        fields["xlsx_out"] = str(full_gen / "bench_out.xlsx")
+        fields["ods_out"] = str(full_gen / "bench_out.ods")
         cases.extend(
             [
                 {
@@ -786,6 +1242,35 @@ def load_full_cases(fixtures_dir: Path, gen_dir: Path, stury_bin: Path) -> tuple
                         "stury": "{S} --from xlsx -r 'select(.ok == true) | .id' {xlsx}",
                     },
                 },
+                {
+                    "name": "ods_filter_id_raw",
+                    "suite": "sheet",
+                    "raw": True,
+                    "tools": ["stury", "stury_1t"],
+                    "cmd": {
+                        "stury": "{S} --from ods -r 'select(.ok == true) | .id' {ods}",
+                    },
+                },
+                {
+                    "name": "fmt_csv_to_xlsx",
+                    "suite": "fmt",
+                    "silent": True,
+                    "tools": ["stury", "stury_1t"],
+                    "cmd": {"stury": "{S} fmt --from csv --infer --to xlsx {csv20k} > {xlsx_out}"},
+                },
+                {
+                    "name": "fmt_csv_to_ods",
+                    "suite": "fmt",
+                    "silent": True,
+                    "tools": ["stury", "stury_1t"],
+                    "cmd": {"stury": "{S} fmt --from csv --infer --to ods {csv20k} > {ods_out}"},
+                },
+                {
+                    "name": "inspect_parquet",
+                    "suite": "ops",
+                    "tools": ["stury", "stury_1t"],
+                    "cmd": {"stury": "{S} inspect -c {parquet}"},
+                },
             ]
         )
 
@@ -799,6 +1284,21 @@ def load_full_cases(fixtures_dir: Path, gen_dir: Path, stury_bin: Path) -> tuple
             + "".join(f"{s},tier{1 + (i % 3)},team-{s}\n" for i, s in enumerate(nd_svc)),
         )
         fields["csv_dim"] = str(dim_path)
+        nd_tag = f"full-nd-{logs_ndjson.stat().st_size}-{int(logs_ndjson.stat().st_mtime)}"
+        fields["ndjson_zst"] = str(
+            _write_cached_bin(
+                full_gen / "logs.ndjson.zst",
+                nd_tag,
+                [str(stury_bin), "fmt", "--from", "ndjson", "--compress", "zst", str(logs_ndjson)],
+            )
+        )
+        fields["ndjson_gz"] = str(
+            _write_cached_bin(
+                full_gen / "logs.ndjson.gz",
+                nd_tag,
+                [str(stury_bin), "fmt", "--from", "ndjson", "--compress", "gz", str(logs_ndjson)],
+            )
+        )
         cases.extend(
             [
                 {
@@ -818,6 +1318,32 @@ def load_full_cases(fixtures_dir: Path, gen_dir: Path, stury_bin: Path) -> tuple
                         "stury": "{S} --from ndjson --with dim={csv_dim} --sql 'SELECT d.tier, COUNT(*) AS n FROM _ l JOIN dim d ON l.service = d.service GROUP BY d.tier ORDER BY d.tier' -c logs.ndjson",
                         "duckdb": "duckdb -jsonlines -c \"SELECT d.tier, COUNT(*) AS n FROM read_json_auto('logs.ndjson') l JOIN read_csv('{csv_dim}', header=true, auto_detect=true) d ON l.service = d.service GROUP BY d.tier ORDER BY d.tier\"",
                     },
+                },
+                {
+                    "name": "zst_ndjson_filter",
+                    "suite": "compress",
+                    "tools": ["stury", "stury_1t", "jq", "jaq"],
+                    "cmd": {
+                        "stury": "{S} --decompress zst --from ndjson -c 'select(.status >= 450) | .id' {ndjson_zst}",
+                        "jq": "zstd -dc {ndjson_zst} | jq -c 'select(.status >= 450) | .id'",
+                        "jaq": "zstd -dc {ndjson_zst} | jaq -c 'select(.status >= 450) | .id'",
+                    },
+                },
+                {
+                    "name": "gz_ndjson_filter",
+                    "suite": "compress",
+                    "tools": ["stury", "stury_1t", "jq", "jaq"],
+                    "cmd": {
+                        "stury": "{S} --decompress gz --from ndjson -c 'select(.status >= 450) | .id' {ndjson_gz}",
+                        "jq": "gzip -dc {ndjson_gz} | jq -c 'select(.status >= 450) | .id'",
+                        "jaq": "gzip -dc {ndjson_gz} | jaq -c 'select(.status >= 450) | .id'",
+                    },
+                },
+                {
+                    "name": "schema_infer_ndjson",
+                    "suite": "ops",
+                    "tools": ["stury", "stury_1t"],
+                    "cmd": {"stury": "{S} schema infer --from ndjson -c logs.ndjson"},
                 },
             ]
         )
@@ -892,6 +1418,16 @@ def load_full_cases(fixtures_dir: Path, gen_dir: Path, stury_bin: Path) -> tuple
                 "cmd": {"stury": "{S} check --from hcl {hcl}"},
             },
             {
+                "name": "edit_hcl_set",
+                "suite": "edit",
+                "verify_format": "hcl",
+                "tools": ["stury", "stury_1t", "yq"],
+                "cmd": {
+                    "stury": "{S} edit --from hcl '.resource.aws_instance.node_0000.instance_type = \"t3.large\"' {hcl}",
+                    "yq": "yq -p hcl -o hcl '.resource.aws_instance.node_0000.instance_type = \"t3.large\"' {hcl}",
+                },
+            },
+            {
                 "name": "ini_section_regions_raw",
                 "suite": "ini",
                 "raw": True,
@@ -940,8 +1476,12 @@ def render_cmd(spec: dict[str, Any] | None, case: dict[str, Any], tool: str, fie
 
     values: dict[str, Any] = {"stury": "", "yq": "", "flags": "", **case, **fields}
     if tool == "stury_1t":
-        # Insert --threads 1 after any subcommand (`check`/`fmt`) or right after `{S}`.
-        template = re.sub(r"^\{S\}(\s+(?:check|fmt)\b)?", lambda m: f"{{S}}{m.group(1) or ''} --threads 1", template)
+        # Insert --threads 1 after any subcommand (`check`/`fmt`/`edit`/`diff`/`inspect`/`schema infer`) or right after `{S}`.
+        template = re.sub(
+            r"^\{S\}(\s+(?:check|fmt|edit|diff|inspect|schema\s+infer)\b)?",
+            lambda m: f"{{S}}{m.group(1) or ''} --threads 1",
+            template,
+        )
     return re.sub(
         r"\{([A-Za-z0-9_]+)\}",
         lambda m: shlex.quote(str(values[m.group(1)])) if m.group(1) in PATH_FIELDS and m.group(1) in values else str(values.get(m.group(1), m.group(0))),
@@ -977,9 +1517,17 @@ def decode_answer(text: str, raw: bool) -> list[str]:
     return [json.dumps(v, sort_keys=True, default=_canon_num) for v in json_values(text)]
 
 
-def compare_outputs(case: dict[str, Any], outputs: dict[str, bytes]) -> dict[str, str]:
+def _canon_format_bytes(stury_bin: Path, fmt: str, data: bytes) -> str:
+    p = subprocess.run([str(stury_bin), "fmt", "--from", fmt, "--to", "json", "-c"], input=data, capture_output=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"canonicalize --from {fmt} failed: {p.stderr.decode('utf-8', errors='replace')[:160]}")
+    return p.stdout.decode("utf-8", errors="replace")
+
+
+def compare_outputs(case: dict[str, Any], outputs: dict[str, bytes], stury_bin: Path) -> dict[str, str]:
     is_silent = case["name"].startswith("validate") or case.get("silent", False)
     raw = case["name"].endswith("_raw") or case.get("raw", False)
+    verify_fmt = case.get("verify_format", "")
     unordered = case.get("unordered", False)
     base_bytes = outputs["stury"]
     base_sha = hashlib.sha256(base_bytes).hexdigest()[:12]
@@ -994,7 +1542,7 @@ def compare_outputs(case: dict[str, Any], outputs: dict[str, bytes]) -> dict[str
         return verdicts
 
     try:
-        want = decode_answer(base_text, raw)
+        want = decode_answer(_canon_format_bytes(stury_bin, verify_fmt, base_bytes) if verify_fmt else base_text, raw)
     except Exception as exc:
         return {"stury": f"PARSE ERROR: {exc}"}
     if not want:
@@ -1008,7 +1556,8 @@ def compare_outputs(case: dict[str, Any], outputs: dict[str, bytes]) -> dict[str
             verdicts[tool] = "same (sha256)"
             continue
         try:
-            got = decode_answer(data.decode("utf-8", errors="replace"), raw)
+            txt = _canon_format_bytes(stury_bin, verify_fmt, data) if verify_fmt else data.decode("utf-8", errors="replace")
+            got = decode_answer(txt, raw)
         except Exception as exc:
             verdicts[tool] = f"PARSE ERROR: {exc}"
             continue
@@ -1030,11 +1579,14 @@ def time_case(
     warmup: int,
     min_runs: int,
     use_hyperfine: bool,
+    ok_rc: tuple[int, ...] = (0,),
 ) -> dict[str, dict[str, Any]]:
     if use_hyperfine:
         export_path = results_dir / f"{cname}.json"
         hf_cmd = ["hyperfine", "--warmup", str(warmup), "--min-runs", str(min_runs), "--style", "none", "--export-json", str(export_path)]
-        needs_shell = any(ch in commands[t] for t in bench_tools for ch in ("|", ">", "<"))
+        if ok_rc != (0,):
+            hf_cmd.append("--ignore-failure")
+        needs_shell = any(ch in commands[t] for t in bench_tools for ch in ("|", ">", "<", "*"))
         hf_cmd.append("--shell=default" if needs_shell else "-N")
         for t in bench_tools:
             hf_cmd.extend(["-n", t, commands[t]])
@@ -1067,7 +1619,7 @@ def time_case(
             t0 = time.perf_counter()
             p = subprocess.run(["/bin/sh", "-c", commands[t]], cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             dt = time.perf_counter() - t0
-            if p.returncode != 0:
+            if p.returncode not in ok_rc:
                 raise RuntimeError(p.stderr.decode("utf-8", errors="replace")[:200])
             if idx >= warmup:
                 times.append(dt)
@@ -1162,7 +1714,11 @@ def main() -> int:
         cwd = gen_dir
     else:
         if not args.fixtures.is_dir():
-            print(f"error: --mode full requires fixtures directory at {args.fixtures}", file=sys.stderr)
+            print(
+                f"error: --mode full requires fixtures directory at {args.fixtures} "
+                "(run `make bench-fixtures` or `uv run --frozen --project bench stury-bench fixtures` first)",
+                file=sys.stderr,
+            )
             return 2
         spec, cases, full_fields = load_full_cases(args.fixtures.resolve(), gen_dir, stury_bin)
         fields = {"S": str(stury_bin), **full_fields}
@@ -1190,8 +1746,14 @@ def main() -> int:
             case_tools.insert(case_tools.index("stury") + 1, "stury_1t")
         tools = [t for t in case_tools if t in ("stury", "stury_1t") or (t not in absent_names and (allow_tools is None or t in allow_tools))]
         commands = {t: render_cmd(spec, case, t, fields) for t in tools}
+        # Skip peer commands piped through an uninstalled decompressor (`zstd` / `gzip`).
+        for helper in ("zstd", "gzip"):
+            if shutil.which(helper) is None:
+                tools = [t for t in tools if t in ("stury", "stury_1t") or not commands[t].startswith(f"{helper} ")]
+                commands = {t: commands[t] for t in tools}
 
         verdicts: dict[str, str] = {}
+        ok_rc = tuple(case.get("ok_rc", (0,)))
         stury_ok, bench_tools = True, list(tools)
         if args.verify_only or not args.skip_verify:
             outputs: dict[str, bytes] = {}
@@ -1201,7 +1763,7 @@ def main() -> int:
                 t0 = time.perf_counter()
                 p = subprocess.run(["/bin/sh", "-c", commands[t]], cwd=cwd, capture_output=True)
                 one_shot_ms[t] = round((time.perf_counter() - t0) * 1000.0, 2)
-                if p.returncode != 0:
+                if p.returncode not in ok_rc:
                     failed_tools.add(t)
                     if t == "stury":
                         stury_ok = False
@@ -1212,7 +1774,7 @@ def main() -> int:
                     outputs[t] = p.stdout
 
             if stury_ok and "stury" in outputs:
-                verdicts = compare_outputs(case, outputs)
+                verdicts = compare_outputs(case, outputs, stury_bin)
                 bad = {t: v for t, v in verdicts.items() if t != "stury" and not v.startswith("same")}
                 if verdicts.get("stury", "").startswith(("EMPTY", "UNEXPECTED", "PARSE ERROR")):
                     bad["stury"] = verdicts["stury"]
@@ -1234,7 +1796,7 @@ def main() -> int:
             print(f"[{idx:02d}/{len(selected):02d}] SKIP {suite:8s} {cname:28s} (stury failed parity check)")
             continue
         try:
-            timed = time_case(cname, bench_tools, commands, cwd, results_dir, args.warmup, args.min_runs, use_hyperfine)
+            timed = time_case(cname, bench_tools, commands, cwd, results_dir, args.warmup, args.min_runs, use_hyperfine, ok_rc=ok_rc)
         except Exception as exc:
             msg = f"{cname} timing failed: {exc}"
             failures.append(msg)

@@ -8,6 +8,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from . import fixtures as fixtures_mod
 from .asm import code_fingerprint, compare_disassembly
 from .build import (
     BuiltProbe, build_key, build_probe, check_committed_probes, detect_probe_package, discover_committed_probes,
@@ -249,6 +250,20 @@ def run_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def run_fixtures(args: argparse.Namespace) -> int:
+    return fixtures_mod.materialize(
+        list(args.names or ()),
+        out_dir=Path(args.out) if args.out else None,
+        group=args.group,
+        check=args.check,
+        force=args.force,
+        generated_only=args.generated_only,
+        downloads_only=args.downloads_only,
+        with_check_ir=args.check_ir,
+        odin=args.odin,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="stury-bench", description="A/B benchmark & profiling runner for stury.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -256,6 +271,17 @@ def main(argv: list[str] | None = None) -> int:
     p_chk = sub.add_parser("check", help="Strict `odin check` on bench/harness and all committed bench/probes/*")
     p_chk.add_argument("--odin", help="Path to odin compiler (default: $ODIN or odin on PATH)")
     p_chk.add_argument("--target", action="append", help="Odin -target:<t> to check (repeatable; default: host)")
+
+    p_fx = sub.add_parser("fixtures", help="Generate and fetch pinned benchmark fixtures into bench/fixtures/")
+    p_fx.add_argument("names", nargs="*", help="Optional generated fixture names from bench/fixtures.toml (default: all)")
+    p_fx.add_argument("--out", help="Destination directory (default: bench/fixtures)")
+    p_fx.add_argument("--group", choices=("corpus", "schemas", "natural"), help="Download only this fixture group")
+    p_fx.add_argument("--generated-only", action="store_true", help="Skip downloads; generate offline fixtures only")
+    p_fx.add_argument("--downloads-only", action="store_true", help="Only fetch pinned remote fixtures")
+    p_fx.add_argument("--check", action="store_true", help="Verify generated fixture bytes match pinned SHA-256 hashes")
+    p_fx.add_argument("--force", action="store_true", help="Regenerate even when existing files match pinned SHA-256")
+    p_fx.add_argument("--check-ir", action="store_true", help="Also compile check-ir/*.ir.json for bench/probes/check")
+    p_fx.add_argument("--odin", help="Path to odin compiler for --check-ir (default: $ODIN or odin on PATH)")
 
     p_ab = sub.add_parser("ab", help="A/B probes across two revisions, or every commit of a range")
     p_ab.add_argument("probes", nargs="*", help="Probe names under bench/probes/, directories, or .odin files")
@@ -300,6 +326,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.cmd == "check":
             return run_check(args)
+        if args.cmd == "fixtures":
+            return run_fixtures(args)
         if args.cmd == "ab":
             return run_ab(args)
     except KeyboardInterrupt:

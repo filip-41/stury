@@ -114,6 +114,22 @@ build_ndjson :: proc(rows: int) -> []u8 {
 }
 
 @(private = "file")
+build_spine_array_json5 :: proc(rows: int) -> []u8 {
+	sb := strings.builder_make(0, rows * 128 + 48)
+	strings.write_string(&sb, "{\n  // JSON5 spine benchmark payload\n  meta: { version: 2, env: 'prod' },\n  items: [\n")
+	for i in 0 ..< rows {
+		svc := SERVICES[i & 7]
+		lvl := LEVELS[(i >> 3) & 3]
+		status := 200 if (i % 11) != 0 else (503 if (i % 22) == 0 else 429)
+		lat := 5 + (i * 37) % 450
+		bcount := 128 + (i * 131) % 8192
+		fmt.sbprintf(&sb, "    {{ id: %d, service: '%s', level: '%s', status: 0x%x, latency_ms: +%d, bytes: %d, msg: 'req-%d' }},\n", i, svc, lvl, status, lat, bcount, i)
+	}
+	strings.write_string(&sb, "  ],\n}\n")
+	return transmute([]u8)strings.to_string(sb)
+}
+
+@(private = "file")
 build_spine_array :: proc(rows: int) -> []u8 {
 	sb := strings.builder_make(0, rows * 128 + 32)
 	strings.write_string(&sb, `{"meta":{"version":2,"env":"prod"},"items":[`)
@@ -920,8 +936,8 @@ main :: proc() {
 		bench.run_with("direct_dsv_json_1t", len(csv_src), &c, bench_direct, parity_direct)
 	}
 
-	// Group 3 & 4: Large JSON array spine parallel + single-doc partial scan
-	spine_names := [?]string{"spine_par_1t", "spine_par_6t", "spine_par_6t_collect", "exec_single_scan"}
+	// Group 3 & 4: Large JSON/JSON5 array spine parallel + single-doc partial scan
+	spine_names := [?]string{"spine_par_1t", "spine_par_6t", "spine_par_6t_collect", "spine_json5_1t", "spine_json5_6t", "exec_single_scan"}
 	if any_selected(spine_names[:]) {
 		arr := build_spine_array(SPINE_ROWS)
 		defer delete(arr)
@@ -948,6 +964,33 @@ main :: proc() {
 			if bench.selected("spine_par_6t") {
 				c := Spine_Case{src = arr, pl = pl, dec = engine.decide(&pl.contract, json.Spec.Json, .Single, {runner = runner, input_bytes = len(arr)}), parent_full = p_full, parent_each = p_each, serial_full = sw_full, runner = runner}
 				bench.run_with("spine_par_6t", len(arr), &c, bench_spine, parity_spine)
+			}
+		}
+
+		if any_selected({"spine_json5_1t", "spine_json5_6t"}) {
+			arr5 := build_spine_array_json5(SPINE_ROWS)
+			defer delete(arr5)
+			prog_full, pl := must_compile_plan(`.items[] | select(.status >= 500) | {id: .id, svc: .service}`, {materialize_each = true})
+			defer jq.destroy_program(prog_full)
+			defer jq.destroy_plan(&pl)
+			prog_each, errs_e := jq.compile(`select(.status >= 500) | {id: .id, svc: .service}`)
+			if len(errs_e) > 0 || prog_each == nil {
+				probe_fail("engine probe: json5 each compile failed")
+			}
+			defer jq.destroy_program(prog_each)
+
+			p_full := Jq_Eval_Parent{prog = prog_full, append_nl = true}
+			p_each := Jq_Eval_Parent{prog = prog_each, append_nl = true}
+			sw_full := (^Jq_Eval_Worker)(jq_worker_init(&p_full, 0, context.allocator))
+			defer jq_worker_fini(&p_full, 0, sw_full)
+
+			if bench.selected("spine_json5_1t") {
+				c := Spine_Case{src = arr5, pl = pl, dec = engine.decide(&pl.contract, json.Spec.Json5, .Single, {input_bytes = len(arr5)}), parent_full = p_full, parent_each = p_each, serial_full = sw_full}
+				bench.run_with("spine_json5_1t", len(arr5), &c, bench_spine, parity_spine)
+			}
+			if bench.selected("spine_json5_6t") {
+				c := Spine_Case{src = arr5, pl = pl, dec = engine.decide(&pl.contract, json.Spec.Json5, .Single, {runner = runner, input_bytes = len(arr5)}), parent_full = p_full, parent_each = p_each, serial_full = sw_full, runner = runner}
+				bench.run_with("spine_json5_6t", len(arr5), &c, bench_spine, parity_spine)
 			}
 		}
 

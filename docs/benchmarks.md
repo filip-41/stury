@@ -2,10 +2,10 @@
 
 How **stury** performs on everyday command-line jobs and in-process library workloads, compared against established C, C\+\+, Rust, Go, and Python tools on identical inputs with verified output parity.
 
-The CLI tables below are measured on **stury 0.4.4 (pre-release)** (commit `134a54b6a`) across the **85-case full corpus** (`--mode full`, 19 suites covering JSON, JSONC, JSON5, NDJSON, CSV, YAML, TOML, XML, HTML, CBOR, MessagePack, Parquet, Arrow IPC, XLSX, HCL2, INI, dotenv, SQL, XPath, JSONPath, and JSON Schema) — including both `auto` and `--threads 1` (`1T`) runs for `stury`. The in-process library tables below are the **0.3.0** external-driver baseline alongside the **0.4.4** HCL2 comparison against Go `hashicorp/hcl/v2` on the same Apple M5 Max machine. All measurements are warm-cache timings from a single Apple M5 Max machine.
+The CLI tables below are measured on **stury 0.4.4 (pre-release)** across the **102-case full corpus** (`--mode full`, 27 suites covering JSON, JSONC, JSON5, NDJSON, CSV, TSV, YAML, TOML, XML, HTML, CBOR, MessagePack, Parquet, Arrow IPC, XLSX, ODS, HCL2, INI, dotenv, SQL, XPath, JSONPath, JSON Schema, XSD, lossless `edit`, ZSTD/Gzip streaming, multi-file walking, `fmt`, `diff`, `schema infer`, and `inspect`) — including both `auto` and `--threads 1` (`1T`) runs for `stury`. The in-process library tables below are the **0.3.0** external-driver baseline alongside the **0.4.4** HCL2 comparison against Go `hashicorp/hcl/v2` on the same Apple M5 Max machine. All measurements are warm-cache timings from a single Apple M5 Max machine.
 
 To run CLI peer benchmarks locally or on Linux x86-64 / ARM64 CI runners, see [bench/README.md](../bench/README.md#cross-tool-comparisons)
-(`make bench-peer`). Benchmark fixtures live under `/bench/fixtures/` (gitignored; generate or fetch them locally using the fixture commands in `bench/README.md`). For commit-to-commit A/B probes, see [bench/README.md](../bench/README.md).
+(`make bench-peer` for the self-contained 52-case synthetic suite, or `make bench-fixtures && python3 bench/peer/run.py --mode full` for the full 102-case corpus). Benchmark fixtures live under `/bench/fixtures/` (gitignored; materialize the SHA-256-pinned corpus with [make bench-fixtures](../bench/README.md#materializing-benchmark-fixtures)). For commit-to-commit A/B probes, see [bench/README.md](../bench/README.md).
 
 ---
 
@@ -32,6 +32,10 @@ Measured warm-cache on a single Apple M5 Max (18 cores, macOS `arm64`, NEON). Ev
 | Query YAML config (`logs.yaml`) | 7.9 MiB | **16.7 ms** | **16.3 ms** | `dasel` 359 ms (`22×`) |
 | Query TOML lockfile (`uv-lock-airflow.toml`) | 3.1 MiB | **4.0 ms** | **4.1 ms** | `dasel` 41.8 ms (`10×`) |
 | Count XML records (`logs.xml`, jq vs `--xpath`) | 11.3 MiB | **12.0 / 48.6 ms** | **11.9 / 47.0 ms** | `xmllint` 66.1 ms (`5.6×` jq / `1.41×` XPath) · `xmlstarlet` 75.0 ms |
+| Validate XML against XSD (`logs.xml` + `logs.xsd`) | 11.3 MiB | **25.8 ms** | **26.4 ms** | `xmllint --schema` 77.9 ms (`2.95×`) |
+| Lossless byte-preserving edit (`logs.json` / `logs.toml` / `infra.tf`) | 8.0 / 8.7 / 0.6 MiB | **11.9 / 18.6 / 4.1 ms** | **11.0 / 17.9 / 4.1 ms** | `jaq` 60.5 ms (`5.5×`) · `dasel` 402 ms (`22×`) · `yq` 148 ms (`36×`) |
+| Stream ZSTD / Gzip NDJSON filter (`status >= 450`) | 8.0 MiB raw | **19.3 / 14.1 ms** | **12.4 / 8.9 ms** | `zstd\|jaq` 83.3 ms (`6.7×`) · `gzip\|jq` 71.1 ms (`8.0×`) |
+| Multi-file query across 64 JSON files (`.logs[].id`) | 8.0 MiB (64 files) | **9.2 ms** | **6.5 ms** | `jaq` 58.8 ms (`9.1×`) · `jq` 72.3 ms (`11.2×`) |
 | Select HTML table cell (`logs.html`) | 7.9 MiB | **35.2 ms** | **35.4 ms** | `htmlq` 136 ms (`3.8×`) |
 | `--version` startup (warmed, `--warmup 2`) | — | **1.6 ms** | **1.6 ms** | `jaq` 2.1 ms · `jq` 2.3 ms · `gojq` 2.6 ms · `duckdb` 10.7 ms |
 
@@ -71,9 +75,9 @@ stury enforces strict validation and round-trip fidelity by default, and isn't f
 
 - **Machine:** Single Apple M5 Max (18 cores, 128 GiB RAM), macOS 27.2 (Darwin 27.2.0, `arm64` NEON). All tables below are warm-cache Apple Silicon measurements only; run `make bench-peer` or `.github/workflows/bench-peer.yml` for Linux x86-64 or ARM64 CLI numbers.
 - **Compiler:** Odin `dev-2026-12:709b1cf` (LLVM 22), `-o:speed` (linked only against `libSystem.B.dylib`).
-- **CLI protocol:** `hyperfine 2.0.0` (`--warmup 2 --min-runs 5`, `-N` / `--shell=default` when piped/redirected) across the **85-case full corpus** (`bench/peer/run.py --mode full`: 62 cases in `cases.toml` across `jq`, `csv`, `xml`, `yaml`, `html`, `toml`, 2 32 MiB NDJSON `showcase` cases, and 21 full-corpus 0.4.4 cases across `sql`, `parquet`, `arrow`, `cbor`, `msgpack`, `json5`, `sheet`, `hcl`, `ini`, `dotenv`, `xpath`, `jsonpath`, and `schema`). Every run measures both `stury` (`auto`) and `stury` (`--threads 1`), alongside single-threaded `jq`, `jaq`, `gojq`, `mlr`, `dasel`, `yq`, `xmllint`, `xmlstarlet`, `htmlq`, and default-threaded `qsv` and `duckdb`. Notable case details: `gojq` sorts object keys on `logs_all` (`.logs[][]`), so it is excluded from that single row's parity table (`stury` and all other peers agree with 0 diffs across all 85 cases); `jsonc_id` peer timings include `awk` comment-stripping preprocessing since those peers do not parse JSONC natively.
+- **CLI protocol:** `hyperfine 2.0.0` (`--warmup 2 --min-runs 5`, `-N` / `--shell=default` when piped/redirected/globbed) across the **102-case full corpus** (`bench/peer/run.py --mode full`: 62 cases in `cases.toml`, 2 32 MiB NDJSON `showcase` cases, and 38 full-corpus 0.4.x cases across `sql`, `parquet`, `arrow`, `cbor`, `msgpack`, `json5`, `sheet`, `tsv`, `hcl`, `ini`, `dotenv`, `xpath`, `jsonpath`, `schema`, `xsd`, `edit`, `compress`, `multifile`, `fmt`, and `ops`). Every run measures both `stury` (`auto`) and `stury` (`--threads 1`), alongside single-threaded `jq`, `jaq`, `gojq`, `mlr`, `dasel`, `yq`, `xmllint`, `xmlstarlet`, `htmlq`, and default-threaded `qsv` and `duckdb`. Notable case details: `gojq` sorts object keys on `logs_all` (`.logs[][]`), so it is excluded from that single row's parity table (`stury` and all other peers agree with 0 diffs across all 102 cases); `jsonc_id` peer timings include `awk` comment-stripping preprocessing since those peers do not parse JSONC natively; lossless edits and format conversions verify semantic JSON equivalence outside timed runs.
 - **Library protocol:** Measured on stury 0.3.0 (predating 0.4.x SQL/columnar/spreadsheet additions); best of 3 interleaved rounds of each binary's built-in median of 10 timed calls after 2 warm-ups (edits: best of 3 commits × 3 interleaved rounds). Strict 64-bit FNV-1a checksum parity unless noted.
-- **Harnesses & reproducibility:** CLI peer benchmarks live in [bench/peer/](../bench/peer/run.py) and the Odin A/B harness (`stury-bench`) lives in [bench/](../bench/README.md). The `/bench/fixtures/` corpus is gitignored and materialized locally via `bench/README.md`. In-process C/C++/Rust/Python library peer drivers used for the 0.3.0 library tables remain external and are not checked into this repository.
+- **Harnesses & reproducibility:** CLI peer benchmarks live in [bench/peer/](../bench/peer/run.py) and the Odin A/B harness (`stury-bench`) lives in [bench/](../bench/README.md). Materialize `/bench/fixtures/` via `make bench-fixtures` (verified against [bench/fixtures.toml](../bench/fixtures.toml)). In-process C/C++/Rust/Python library peer drivers used for the 0.3.0 library tables remain external and are not checked into this repository.
 
 <details>
 <summary><b>Peer tool and library versions</b></summary>
@@ -94,23 +98,23 @@ stury enforces strict validation and round-trip fidelity by default, and isn't f
 ## Detailed Results
 
 <details>
-<summary><b>1. CLI Benchmarks (0.4.4 Pre-Release: 85-Case Full Corpus Across 19 Suites)</b></summary>
+<summary><b>1. CLI Benchmarks (0.4.4 Pre-Release: 102-Case Full Corpus Across 27 Suites)</b></summary>
 
 Speedup `> 1.00×` means `stury` is faster (`peer_ms / stury_ms`). `stury` is benchmarked in both `auto` (default multi-threaded scaling) and explicit `--threads 1` (`1T`) modes.
 
-### Full-Corpus Summary (85 Cases Across 19 Suites)
+### Full-Corpus Summary (102 Cases Across 27 Suites)
 
 | Peer Tool (Mode) | Cases | Geomean vs `stury` `auto` (Min–Max) | Geomean vs `stury` `1T` (Min–Max) | Parity Diffs |
 | :--- | ---: | ---: | ---: | ---: |
-| `jaq` (`1T`) | 35 | **10.65×** (1.35×–134.05×) | **6.01×** (1.04×–28.33×) | 0 |
-| `gojq` (`1T`) | 34 | **13.35×** (2.52×–98.28×) | **7.64×** (1.72×–23.00×) | 0* |
-| `jq` (`1T`) | 37 | **19.60×** (3.40×–187.14×) | **11.06×** (3.17×–91.19×) | 0 |
+| `jaq` (`1T`) | 39 | **10.25×** (1.35×–134.05×) | **5.93×** (1.04×–28.33×) | 0 |
+| `gojq` (`1T`) | 35 | **13.07×** (2.52×–98.28×) | **7.58×** (1.72×–23.00×) | 0* |
+| `jq` (`1T`) | 41 | **18.37×** (3.40×–187.14×) | **10.60×** (3.17×–91.19×) | 0 |
 | `duckdb` (default) | 6 | **5.02×** (1.39×–16.68×) | **1.94×** (0.54×–4.45×) | 0 |
-| `mlr` (`1T`) | 4 | **39.76×** (18.94×–57.05×) | **18.62×** (7.32×–29.77×) | 0 |
+| `mlr` (`1T`, CSV + TSV) | 5 | **38.70×** (18.94×–57.05×) | **16.10×** (7.32×–29.77×) | 0 |
 | `qsv` (default) | 3 | **9.35×** (8.82×–9.92×) | **4.64×** (3.41×–5.45×) | 0 |
-| `dasel` (`1T`) | 13 | **11.58×** (4.28×–26.11×) | **11.60×** (4.13×–26.76×) | 0 |
-| `yq` (`1T`, HCL/INI/dotenv) | 3 | **146.25×** (23.82×–3411.81×) | **145.07×** (23.87×–3293.55×) | 0 |
-| `xmllint` (`1T`, XML + XPath) | 7 | **3.62×** (1.41×–5.65×) | **3.52×** (1.36×–5.61×) | 0 |
+| `dasel` (`1T`, YAML/TOML/edit/fmt) | 15 | **12.46×** (4.28×–26.11×) | **12.41×** (4.13×–26.76×) | 0 |
+| `yq` (`1T`, HCL/INI/dotenv/edit/fmt) | 6 | **66.86×** (19.86×–3411.81×) | **67.24×** (22.16×–3293.55×) | 0 |
+| `xmllint` (`1T`, XML + XPath + XSD) | 8 | **3.53×** (1.41×–5.65×) | **3.45×** (1.36×–5.61×) | 0 |
 | `xmlstarlet` (`1T`, XPath) | 1 | **1.59×** (1.59×–1.59×) | **1.54×** (1.54×–1.54×) | 0 |
 | `htmlq` (`1T`) | 2 | **3.84×** (3.84×–3.84×) | **3.82×** (3.78×–3.87×) | 0 |
 
@@ -126,9 +130,9 @@ These three `jq` cases isolate stury's demand-driven query planner without multi
 | `nested_partial` | `nested.json` (16.0 MiB, 80k objs): `{id: .[40000].id, tags_sum: (.[40000].tags \| add), c: .[40000].nested.b.c}` | `partial` document scan + jq VM | **9.27** | **8.06** | `jaq` 97.6 (`10.52×`) · `gojq` 136 (`14.67×`) · `jq` 178 (`19.16×`) |
 | `ndjson_cond_whole` | `logs.ndjson` (8.0 MiB, 4.8% match): `select(.status >= 485)` | `conditional_whole` (scan `.status`, build on match) | **7.98** | **3.69** | `jaq` 49.5 (`6.21×`) · `gojq` 72.0 (`9.02×`) · `jq` 77.2 (`9.67×`) |
 
-### New 0.4.4 Full-Corpus Lanes (21 Cases Across 13 Additional Suites)
+### New 0.4.4 Full-Corpus Lanes (38 Cases Across 21 Additional Suites)
 
-Measured in the same `bench/peer/run.py --mode full` run (0 parity diffs across all 21 cases; `stury` vs `duckdb` geomean **5.02×** auto / **1.94×** 1T across 6 SQL/Parquet cases):
+Measured in `bench/peer/run.py --mode full` (0 parity diffs across all 38 cases; `stury` vs `duckdb` geomean **5.02×** auto / **1.94×** 1T across 6 SQL/Parquet cases):
 
 | Suite | Case | Input | `stury` `auto` | `stury` `1T` | Peers (`ms`, speedup vs `stury` `auto` / `1T`) |
 | :--- | :--- | :--- | ---: | ---: | :--- |
@@ -143,7 +147,9 @@ Measured in the same `bench/peer/run.py --mode full` run (0 parity diffs across 
 | `cbor` | `cbor_logs_id` | `logs.cbor` (7.4 MiB) | **6.83** | 6.55 | — |
 | `msgpack` | `msgpack_logs_id` | `logs.msgpack` (7.0 MiB) | **6.52** | 6.51 | — |
 | `json5` | `json5_logs_id` | `logs.json5` (8.0 MiB) | **4.13** | 7.55 | — |
-| `sheet` | `xlsx_filter_id_raw` | `table20k.xlsx` (1.2 MiB, 20k rows) | **29.53** | 28.63 | — |
+| `sheet` | `xlsx_filter_id_raw` | `table20k.xlsx` (1.2 MiB, 20k rows) | **27.59** | 28.59 | — |
+| `sheet` | `ods_filter_id_raw` | `table20k.ods` (1.2 MiB, 20k rows) | **31.28** | 32.24 | — |
+| `tsv` | `tsv_cols_raw` | `table.tsv` (8.0 MiB) | **4.53** | 17.46 | `mlr` 157.21 (`34.73×` auto, `9.01×` 1T) |
 | `hcl` | `hcl_resource_amis_raw` | `infra.tf` (610 KiB, 2,000 blocks) | **3.40** | 3.40 | `yq` 81.09 (`23.82×`) |
 | `hcl` | `hcl_validate` | `infra.tf` (610 KiB, 2,000 blocks) | **2.86** | 2.82 | — |
 | `ini` | `ini_section_regions_raw` | `services.ini` (1.0 MiB, 12k sections) | **4.95** | 4.90 | `yq` 190.40 (`38.49×`) |
@@ -151,8 +157,23 @@ Measured in the same `bench/peer/run.py --mode full` run (0 parity diffs across 
 | `dotenv` | `dotenv_pick_keys` | `app.env` (1.0 MiB, 32k lines) | **2.74** | 2.84 | `yq` 9343.94 (`3411.81×`) |
 | `dotenv` | `dotenv_validate` | `app.env` (1.0 MiB, 32k lines) | **2.38** | 2.36 | — |
 | `xpath` | `xpath_logs_count_raw` | `logs.xml` (11.3 MiB) | **47.03** | 48.60 | `xmllint` 66.09 (`1.41×`) · `xmlstarlet` 74.97 (`1.59×`) |
+| `xsd` | `xsd_validate` | `logs.xml` (11.3 MiB) + `logs.xsd` | **26.44** | 25.76 | `xmllint` 77.89 (`2.95×`) |
 | `jsonpath` | `jsonpath_logs_id` | `logs.json` (8.0 MiB) | **6.04** | 6.18 | — |
 | `schema` | `schema_logs_ndjson` | `logs.ndjson` (8.0 MiB) | **4.01** | 11.59 | — |
+| `edit` | `edit_json_set` | `logs.json` (8.0 MiB, lossless) | **10.95** | 11.94 | `jaq` 60.49 (`5.52×`) · `gojq` 69.56 (`6.35×`) · `jq` 200.22 (`18.28×`) |
+| `edit` | `edit_yaml_set` | `logs.yaml` (8.3 MiB, lossless) | **41.72** | 37.38 | `yq` 828.46 (`19.86×` auto, `22.16×` 1T) |
+| `edit` | `edit_toml_set` | `logs.toml` (8.7 MiB, lossless) | **17.89** | 18.63 | `dasel` 402.43 (`22.49×`) |
+| `edit` | `edit_hcl_set` | `infra.tf` (610 KiB, lossless) | **4.12** | 4.14 | `yq` 148.32 (`36.02×`) |
+| `compress` | `zst_ndjson_filter` | `logs.ndjson.zst` (8.0 MiB raw) | **12.37** | 19.34 | `zstd\|jq` 76.67 (`6.20×`) · `zstd\|jaq` 83.25 (`6.73×`) |
+| `compress` | `gz_ndjson_filter` | `logs.ndjson.gz` (8.0 MiB raw) | **8.86** | 14.13 | `gzip\|jq` 71.06 (`8.02×`) · `gzip\|jaq` 75.48 (`8.52×`) |
+| `multifile` | `multifile_logs_id` | 64 JSON files (8.0 MiB total) | **6.46** | 9.15 | `jaq` 58.75 (`9.10×`) · `jq` 72.27 (`11.19×`) |
+| `fmt` | `fmt_json_to_yaml` | `logs.json` (8.0 MiB) → YAML | **17.68** | 18.54 | `yq` 706.37 (`39.94×`) |
+| `fmt` | `fmt_json_to_toml` | `logs.json` (8.0 MiB) → TOML | **18.51** | 19.40 | `dasel` 333.49 (`18.01×`) |
+| `fmt` | `fmt_csv_to_xlsx` | `table20k.csv` (20k rows) → XLSX | **96.97** | 95.95 | — |
+| `fmt` | `fmt_csv_to_ods` | `table20k.csv` (20k rows) → ODS | **72.39** | 72.68 | — |
+| `ops` | `diff_json` | 10k-record JSON diff (`--patch`) | **12.40** | 12.92 | — |
+| `ops` | `schema_infer_ndjson` | `logs.ndjson` (8.0 MiB) | **11.83** | 11.80 | — |
+| `ops` | `inspect_parquet` | `table.parquet` (243k rows) | **2.07** | 1.93 | — |
 
 ### Representative Canonical Case Timings (ms, lower is better)
 

@@ -1,19 +1,22 @@
 # Benchmarks
 
-This directory holds stury's deterministic A/B benchmark harness (`stury-bench`) and its 38 committed Odin probes.
+This directory holds stury's deterministic A/B benchmark harness (`stury-bench`), its 41 committed Odin probes,
+pinned fixture generator/fetcher (`bench/fixtures.toml`), and the cross-tool CLI suite (`bench/peer/`).
 Published cross-tool figures are in [docs/benchmarks.md](../docs/benchmarks.md).
 
 Run all commands from the repository root. `bench/` is a [uv](https://docs.astral.sh/uv/) project (`bench/pyproject.toml`,
-entry point `stury-bench`, subcommands `ab` and `check`):
+entry point `stury-bench`, subcommands `ab`, `check`, and `fixtures`):
 
 ```text
 bench/
 ├── pyproject.toml   # uv project manifest (`stury-bench` entry point)
 ├── uv.lock          # pinned Python lockfile
+├── fixtures.toml    # SHA-256 manifest for generated and downloaded fixtures
 ├── harness/         # Odin timing, control-loop, parity, and hardware-counter harness
 ├── peer/            # Cross-tool CLI parity and benchmark suite (`run.py`, `cases.toml`)
-├── probes/          # 38 committed Odin A/B probes
-└── runner/          # `stury-bench ab` and `stury-bench check` Python runner
+├── probes/          # 41 committed Odin A/B probes
+├── runner/          # `stury-bench ab`, `check`, and `fixtures` Python runner
+└── tools/check_ir/  # Compiles JSON Schemas into IR for `bench/probes/check`
 ```
 
 ---
@@ -97,15 +100,15 @@ Each probe imports `bench "bench:harness"` (`bench/harness/harness.odin`):
 
 Every run writes `summary.md`, `result.json`, `a.asm`, `b.asm`, and `asm.diff` into `build/bench/runs/<timestamp>-<pid>/`.
 
-### Committed probes (38)
+### Committed probes (41)
 
-All 38 probes under `bench/probes/` are checked by `make lint` and `stury-bench check`:
+All 41 probes under `bench/probes/` are checked by `make lint` and `stury-bench check`:
 
 | Group | Probes |
 | --- | --- |
-| Core & primitives | `kernel_scan`, `spell`, `regex`, `zstd`, `tape`, `hook`, `build` |
+| Core & primitives | `kernel_scan`, `spell`, `regex`, `zstd`, `bzip2`, `encoding`, `tape`, `hook`, `build` |
 | Operations & rendering | `write`, `edit`, `diff`, `css`, `typed`, `render` |
-| Query & engine | `query`, `jq`, `jsonpath`, `sql`, `engine` |
+| Query & engine | `query`, `jq`, `jsonpath`, `xpath`, `sql`, `engine` |
 | Schema & models | `rules`, `check`, `schema`, `ddl`, `model`, `xsd` |
 | Formats | `json`, `dsv`, `toml`, `dotenv`, `ini`, `hcl`, `yaml`, `xml`, `html`, `cbor`, `msgpack`, `arrow`, `parquet`, `sheet` |
 
@@ -125,23 +128,45 @@ make bench-ab PROBE=<name>
 
 ---
 
+## Materializing Benchmark Fixtures
+
+`bench/fixtures/` is gitignored because third-party corpus files carry their publishers' licenses and generated files
+total several hundred MiB. Anyone cloning the repository can materialize the exact SHA-256-pinned corpus in one command
+(used by `bench/peer/run.py --mode full` and the 21 fixture-backed Odin probes):
+
+```sh
+# Fetch pinned remote corpus/natural/schema files, generate deterministic fixtures, and compile check-ir:
+make bench-fixtures
+
+# Equivalent direct CLI commands:
+uv run --frozen --project bench stury-bench fixtures --check-ir
+uv run --frozen --project bench stury-bench fixtures --generated-only        # offline synthetic fixtures only
+uv run --frozen --project bench stury-bench fixtures --group corpus          # simdjson-data JSON corpus only
+uv run --frozen --project bench stury-bench fixtures --check                 # verify SHA-256 hashes without writing
+```
+
+All generated files and remote downloads are verified against [bench/fixtures.toml](fixtures.toml) and cached across
+runs (pass `--force` to regenerate).
+
+---
+
 ## Cross-Tool Comparisons
 
-- **CLI peers (`bench/peer/`):** builds local synthetic fixtures (31 cases across `jq`, `schema`, `csv`, `yaml`, `toml`,
-  `xml`, `html`, `sql`, `parquet`, `arrow`, `hcl`, `ini`, `dotenv`, `xpath`, and `jsonpath`), or runs `--mode full
-  --fixtures bench/fixtures` for the unified **85-case, 19-suite** corpus (all 62 `cases.toml` cases + 2 32 MiB NDJSON
-  showcase cases + 21 full-corpus `sql`, `parquet`, `arrow`, `cbor`, `msgpack`, `json5`, `sheet`, `hcl`, `ini`, `dotenv`,
-  `xpath`, `jsonpath`, and `schema` cases), checks output parity against `stury`, and times both auto-threaded and
-  `--threads 1` runs against every installed peer (`jq`, `jaq`, `gojq`, `yq` v4, `dasel` v3, `qsv`, `mlr`, `duckdb`,
-  `xmllint`, `htmlq`, `xmlstarlet`, `pup`). Uses `hyperfine` when installed, falling back to Python timing
-  (`--timer python`).
+- **CLI peers (`bench/peer/`):** builds local synthetic fixtures (**52 cases** across `jq`, `schema`, `csv`, `tsv`,
+  `yaml`, `toml`, `xml`, `html`, `sql`, `parquet`, `arrow`, `cbor`, `msgpack`, `json5`, `sheet`, `hcl`, `ini`,
+  `dotenv`, `xpath`, `jsonpath`, `edit`, `xsd`, `compress`, `multifile`, `fmt`, and `ops`), or runs `--mode full
+  --fixtures bench/fixtures` for the unified **102-case, 27-suite** corpus (all 62 `cases.toml` cases + 2 32 MiB NDJSON
+  showcase cases + 38 full-corpus 0.4.x format, query, edit, compression, conversion, XSD, multi-file, and ops cases),
+  checks output parity against `stury`, and times both auto-threaded and `--threads 1` runs against every installed peer
+  (`jq`, `jaq`, `gojq`, `yq` v4, `dasel` v3, `qsv`, `mlr`, `duckdb`, `xmllint`, `htmlq`, `xmlstarlet`, `pup`). Uses
+  `hyperfine` when installed, falling back to Python timing (`--timer python`).
 
   ```sh
   make build-cli
-  make bench-peer                                                              # synthetic suite (31 cases) -> build/bench-peer/{results.json,report.md}
+  make bench-peer                                                              # self-contained 52-case synthetic suite
   python3 bench/peer/run.py --verify-only                                      # parity check only
-  python3 bench/peer/run.py --suite jq,csv --size-scale 0.25 --json out.json   # filtered subset
-  python3 bench/peer/run.py --mode full --fixtures bench/fixtures              # full 85-case, 19-suite corpus
+  python3 bench/peer/run.py --suite jq,edit,sql --size-scale 0.25              # filtered subset
+  make bench-fixtures && python3 bench/peer/run.py --mode full                 # full 102-case, 27-suite corpus
   ```
 
   `.github/workflows/bench-peer.yml` runs the same suite on Linux x86-64 (`ubuntu-24.04`) and ARM64
