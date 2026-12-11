@@ -71,6 +71,18 @@ ddl_compile_with_table_meta :: proc(t: ^testing.T) {
 	testing.expect(t, bad_compiled == nil && bad_err.kind == .No_Table)
 	stury.destroy(&bad_meta)
 	stury.destroy(&bad_err)
+
+	// Uncompiled CHECKs fail closed in `schema_compile_ddl` (where no meta is returned) and report via `schema_compile_ddl_with_meta`.
+	uncomp_ddl := transmute([]u8)string("CREATE TABLE t (a INT, b INT, CHECK (a + b > 0));")
+	uc_sc, uc_err := stury.schema_compile_ddl(uncomp_ddl)
+	testing.expect(t, uc_sc == nil && uc_err.kind == .Bad_Check)
+	stury.destroy(&uc_err)
+
+	uc_m_sc, uc_meta, uc_m_err := stury.schema_compile_ddl_with_meta(uncomp_ddl)
+	testing.expect(t, uc_m_sc != nil && uc_m_err.kind == .None)
+	testing.expect_value(t, uc_meta.uncompiled_checks, 1)
+	stury.destroy(uc_m_sc)
+	stury.destroy(&uc_meta)
 }
 
 @(test)

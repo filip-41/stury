@@ -17,9 +17,10 @@
 
 - Added expanded `jq` builtins and a balanced-braces embed scanner for nested cross-language embeds (`~sql`, `~jq`, `~xpath`, `~css`).
 - Added YAML `--edit-anchors` mode and in-place `.@style` edit fidelity fixes across query, YAML, TOML, XML/HTML, and JSON5.
-- Hardened SQL unbound parameter handling, partial-scan taint checks, static auxiliary table checking, and DDL `CHECK` constraint sampling/reporting.
+- Hardened SQL unbound parameter handling, partial-scan taint checks, static auxiliary table checking, and DDL `CHECK` constraint sampling/reporting (including failing closed on uncompiled `CHECK`s when `ddl.compile_description`/`stury.schema_compile_ddl` is called without `meta`).
 - Fixed columnar predicate pushdown purity, empty Arrow IPC refusal, and Parquet date preservation.
-- Polished CLI UX guards, `serve` help, demo files, and Windows path handling in tests.
+- Fixed `stury check --from yaml` to validate YAML 1.2 complex collection keys (matching `yaml.validate` and the CLI docs), clamped `fmt` output cap to `min(--max-memory, max(64 MiB, 100× input))`, and aligned `--expansion-limit` documentation with the `max(1 MiB, 100× input)` default.
+- Polished CLI UX guards, `serve` help, demo files, and Windows path/timing handling in tests.
 
 ### Benchmarks & Reproducibility
 

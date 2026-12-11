@@ -438,6 +438,18 @@ test_cross_column_checks_and_table_count :: proc(t: ^testing.T) {
 		strict := compile_error(t, sql, {strict_checks = true})
 		testing.expect_value(t, strict.kind, ddl.Error_Kind.Bad_Check)
 		ddl.error_destroy(&strict)
+
+		// Without `meta`, `compile_description` fails closed by default so uncompiled CHECKs cannot vanish silently.
+		no_meta_d, no_meta_err := ddl.compile_description(transmute([]u8)sql)
+		rules.description_destroy(&no_meta_d)
+		testing.expect_value(t, no_meta_err.kind, ddl.Error_Kind.Bad_Check)
+		ddl.error_destroy(&no_meta_err)
+
+		// Explicit `strict_checks = false` opts out even when `meta == nil`.
+		opt_out_d, opt_out_err := ddl.compile_description(transmute([]u8)sql, {strict_checks = false})
+		testing.expect_value(t, opt_out_err.kind, ddl.Error_Kind.None)
+		ddl.error_destroy(&opt_out_err)
+		rules.description_destroy(&opt_out_d)
 	}
 
 	// Negated cross-column comparison: `CHECK (NOT (a >= b))` lowers to `a < b`.

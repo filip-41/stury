@@ -317,4 +317,24 @@ parallel_concatenated_streams_agree_with_serial :: proc(t: ^testing.T) {
 			testing.expect_value(t, testkit.code_of(rp.err), testkit.code_of(rs.err))
 		}
 	}
+
+	// 5. `records_validate` accepts YAML 1.2 complex collection keys (matching `yaml.validate`), while `records_scan` refuses them.
+	{
+		ck_src := transmute([]u8)string("? [a, b]\n: c\n---\n? {x: 1}\n: y\n")
+		rv := yaml.records_open(ck_src, .Concatenated)
+		defer yaml.destroy(&rv)
+		recs: [8]yaml.Record
+		testing.expect_value(t, yaml.records_validate(&rv, recs[:]), 0)
+		testing.expect(t, rv.err == nil)
+		testing.expect_value(t, rv.index, u64(2))
+
+		rs := yaml.records_open(ck_src, .Concatenated)
+		defer yaml.destroy(&rs)
+		dem, _ := yaml.demand_of({{yaml.Name("a")}})
+		defer yaml.destroy(&dem)
+		docs: [4]yaml.Document
+		ns := yaml.records_scan(&rs, &dem, recs[:], docs[:])
+		for &sd in docs[:ns] { yaml.destroy(&sd) }
+		testing.expect_value(t, testkit.code_of(rs.err), "complex_key")
+	}
 }

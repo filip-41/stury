@@ -88,7 +88,7 @@ try_compile_cross_col_check :: proc(c: ^Compiler, idx: Expr_Index) -> (rules.Sql
 @(private)
 mark_uncompiled :: proc(c: ^Compiler, e: Expr, msg: string) {
 	c.uncompiled += 1
-	if c.opts.strict_checks && c.err.kind == .None {
+	if c.strict_checks && c.err.kind == .None {
 		c.err = make_error(.Bad_Check, msg, c.allocator, c.parsed.src, e.offset, c.tbl.name)
 	}
 }

@@ -391,6 +391,9 @@ check_one_file :: proc(
 	if e.tabular && !(o.skip_bad && sc == nil) {
 		eff_fr = .Single
 	}
+	if e.family == .Yaml && fr == .Single && sc == nil && !o.skip_bad && !qw.active && o.dups != .Refuse {
+		eff_fr = .Single
+	}
 	if eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated {
 		if eff_fr == .Lines && can_parallel && cur_runner != nil && cur_runner.threads > 0 {
 			prev_f := len(ci_rep.findings) if ci_rep != nil else 0

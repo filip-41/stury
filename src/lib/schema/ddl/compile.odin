@@ -14,7 +14,9 @@ Compile_Options :: struct {
 	strict_columns:   Maybe(bool),
 	default_optional: Maybe(bool),
 	assert_format:    Maybe(bool),
-	strict_checks:    bool,
+	// When nil, defaults to true if `meta == nil` (refusing uncompiled CHECKs rather than dropping them silently)
+	// and false if `meta != nil` (reporting them in `meta.uncompiled_checks`).
+	strict_checks:    Maybe(bool),
 }
 
 Table_Meta :: struct {
@@ -97,6 +99,7 @@ Compiler :: struct {
 	strict_columns:   bool,
 	default_optional: bool,
 	assert_format:    bool,
+	strict_checks:    bool,
 	col_not_null:     []bool,
 	col_non_null_k:   []rules.Kinds,
 	allocator:        runtime.Allocator,
@@ -318,6 +321,7 @@ compile_table_description :: proc(
 		strict_columns   = opts.strict_columns.? or_else true,
 		default_optional = opts.default_optional.? or_else true,
 		assert_format    = opts.assert_format.? or_else true,
+		strict_checks    = opts.strict_checks.? or_else (meta == nil),
 		col_not_null     = col_nn,
 		col_non_null_k   = col_kinds,
 		allocator        = allocator,

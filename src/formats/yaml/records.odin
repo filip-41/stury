@@ -161,7 +161,7 @@ yaml_record_walk :: proc(
 	found: bool
 	opts := r.opts
 	opts.pieces = nil
-	_, err, tolerated := walk_text(r.src, S, LAX, opts, h, regs, allocator, ctx, on, lo, allow_empty = true, check_tail = false, allow_complex = false, end_pos = &end_pos, found_out = &found)
+	_, err, tolerated := walk_text(r.src, S, LAX, opts, h, regs, allocator, ctx, on, lo, allow_empty = true, check_tail = false, allow_complex = H == hook.No_Hooks, end_pos = &end_pos, found_out = &found)
 	if err != nil {
 		if streaming { return }
 		when H != hook.No_Hooks {

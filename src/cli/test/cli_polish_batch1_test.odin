@@ -305,6 +305,26 @@ batch1_budgets_decompress_pins_fmt_cap_redact_facts_and_yaml :: proc(t: ^testing
 		rdef := invoke_str({"fmt", "--indent", "7"}, strings.to_string(sb_def)); defer run_out_destroy(&rdef)
 		testing.expect_value(t, rdef.code, 5)
 		testing.expect(t, strings.contains(rdef.stderr, "amplification limit"), rdef.stderr)
+
+		// A large `--max-memory` must not raise the output cap above the 64 MiB / 100x amplification guard.
+		rbig := invoke_str({"fmt", "--max-memory", "268435456", "--indent", "7"}, strings.to_string(sb_def)); defer run_out_destroy(&rbig)
+		testing.expect_value(t, rbig.code, 5)
+		testing.expect(t, strings.contains(rbig.stderr, "amplification limit"), rbig.stderr)
+	}
+
+	// 20b: `stury check --from yaml` validates YAML 1.2 complex collection keys, while query and `fmt` refuse them.
+	{
+		rc1 := invoke_str({"check", "--from", "yaml"}, "? [a, b]: c\n"); defer run_out_destroy(&rc1)
+		testing.expectf(t, rc1.code == 0, "check yaml complex key failed: %d %s", rc1.code, rc1.stderr)
+
+		rc2 := invoke_str({"check", "--from", "yaml"}, "? [a, b]: c\n---\n? {x: 1}: y\n"); defer run_out_destroy(&rc2)
+		testing.expectf(t, rc2.code == 0, "check multi-doc yaml complex key failed: %d %s", rc2.code, rc2.stderr)
+
+		rq := invoke_str({"--from", "yaml", "."}, "? [a, b]: c\n"); defer run_out_destroy(&rq)
+		testing.expect_value(t, rq.code, 5)
+
+		rf := invoke_str({"fmt", "--from", "yaml"}, "? [a, b]: c\n"); defer run_out_destroy(&rf)
+		testing.expect_value(t, rf.code, 5)
 	}
 
 	// 21: `--redact` allowed on `fmt`, `edit`, and `diff` and suppresses raw source snippets on error.

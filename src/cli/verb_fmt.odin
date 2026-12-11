@@ -17,11 +17,12 @@ FMT_AMPLIFY_FLOOR  :: u64(64 * 1024 * 1024)
 
 @(private = "file")
 fmt_output_cap :: proc "contextless" (o: ^Options, src_len: u64) -> (cap: u64, from_max_mem: bool) {
-	if o.budget.memory > 0 {
+	amp := src_len * FMT_AMPLIFY_FACTOR if src_len <= max(u64) / FMT_AMPLIFY_FACTOR else max(u64)
+	floor_cap := max(amp, FMT_AMPLIFY_FLOOR)
+	if o.budget.memory > 0 && o.budget.memory < floor_cap {
 		return o.budget.memory, true
 	}
-	amp := src_len * FMT_AMPLIFY_FACTOR if src_len <= max(u64) / FMT_AMPLIFY_FACTOR else max(u64)
-	return max(amp, FMT_AMPLIFY_FLOOR), false
+	return floor_cap, false
 }
 
 @(private = "file")

@@ -277,7 +277,7 @@ Passing `--xml-arrays`, `--unread-entities`, `--yaml-schema`, `--merge-keys`, or
 | `--root NAME` | XML output (`--to xml` or XML `fmt`) | Wrap output in a `<NAME>...</NAME>` root element so multi-key objects, arrays, scalars, and multi-value query streams serialize as valid XML 1.0 (0 values -> `<NAME/>`, 1 value -> wrapped directly, N>1 values -> `<NAME><item>...</item>...</NAME>`). `NAME` must be a valid XML 1.0 name. |
 | `--xinclude` | XML input | Expand W3C XInclude 1.0 `<xi:include>` elements (supports `parse="xml"`/`"text"`, `xpointer(...)` via XPath, `encoding="..."`, and `<xi:fallback>`). Disabled by default; rejects URI schemes (`://`, `file:`, `http:`, etc.) and enforces canonical symlink-resolved path containment (escape returns forbidden and never triggers `<xi:fallback>`). Bounded to depth 16, 256 includes, and `min(budget, 64 MiB)`. |
 | `--xinclude-base DIR` | XML input with `--xinclude` | Override the sandbox root directory for XInclude `href` resolution (defaults to each input file's directory, or the current working directory for stdin). |
-| `--expansion-limit N` | YAML and XML input | Cap total expanded bytes from YAML aliases and internal-subset DTD entities (positive integer; default `max(8 MiB, 100 * input_bytes)`). |
+| `--expansion-limit N` | YAML and XML input | Cap total expanded bytes from YAML aliases and internal-subset DTD entities (positive integer; default `max(1 MiB, 100 * input_bytes)`). |
 | `--unread-entities` | XML input | Keep references to undeclared entities as literal text instead of failing. |
 | `--non-finite` | JSON / JSONC input | Tolerate `NaN`, `Infinity`, and `-Infinity` tokens in JSON/JSONC input (also `non_finite = true` in `stury.toml`). |
 
