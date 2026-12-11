@@ -349,6 +349,7 @@ path_out_cli_dialects_formats_and_validation :: proc(t: ^testing.T) {
 			{"--path-out", "jq", "--to", "yaml", "."},
 			{"--path-out", "jq", "--to", "table", "."},
 			{"--path-out", "jq", "--sample", "2", "."},
+			{"--where", "--sample", "2", "."},
 			{"fmt", "--path-out", "jq"},
 			{"check", "--path-out", "jq"},
 			{"edit", "--path-out", "jq", "."},

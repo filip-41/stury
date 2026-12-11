@@ -248,8 +248,10 @@ cli_worker_setup :: proc(ctx: rawptr, w: ^Query_Worker) -> bool {
 	if aerr != nil || ex == nil { return false }
 	ex^ = {
 		where_sb = strings.builder_make(w.alloc),
-		path_sb  = strings.builder_make(w.alloc),
 		hook_ctx = {o = sh.o, stderr_w = sh.stderr_w, alloc = w.alloc},
+	}
+	if sh.o.path_out != .None {
+		ex.path_sb = strings.builder_make(w.alloc)
 	}
 	render_scratch_init(&ex.render_scratch, w.alloc)
 	w.user_data = ex

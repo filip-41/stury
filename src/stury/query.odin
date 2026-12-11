@@ -62,6 +62,7 @@ Jsonpath_Eval_Options :: struct {
 	budget:     tape.Budget,
 	framing:    engine.Framing,
 	cancel:     ^u32,
+	hooks:      Session_Hooks,
 }
 
 Jsonpath_Eval_Result :: struct {
@@ -81,6 +82,7 @@ Sql_Eval_Options :: struct {
 	aux:        []engine.Aux_Source,
 	cancel:     ^u32,
 	embed_host: ^query.Embed_Host,
+	hooks:      Session_Hooks,
 }
 
 Sql_Eval_Result :: struct {
@@ -268,7 +270,7 @@ jq_run :: proc(
 		opts.read,
 		opts.budget,
 		len(eff_src),
-		disable_direct_extra = opts.cancel != nil || len(opts.vars) > 0,
+		disable_direct_extra = opts.cancel != nil || len(opts.vars) > 0 || opts.hooks.value_emit != nil,
 		has_pred_cb = s.pred_prog != nil,
 		serial_eval_ctx = serial_eval,
 		disable_spine_parallel = s.each_prog == nil,
@@ -346,11 +348,11 @@ jsonpath_eval :: proc(
 
 	// Direct projection does not compute RFC 9535 normalized paths or enforce evaluator step/heap budgets.
 	serial_eval := opts.want_paths || merged_budget.memory > 0 || merged_budget.steps > 0
-	eff_read, dec := query_route(&prog.plan, spec, opts.framing, opts.read, opts.budget, len(eff_src), disable_direct_extra = opts.want_paths, serial_eval_ctx = serial_eval, disable_spine_parallel = true)
+	eff_read, dec := query_route(&prog.plan, spec, opts.framing, opts.read, opts.budget, len(eff_src), disable_direct_extra = opts.want_paths || opts.hooks.value_emit != nil, serial_eval_ctx = serial_eval, disable_spine_parallel = true)
 
 	jctx := Jp_Api_Emit_Ctx{fn = emit, data = emit_ctx}
 	s: Query_Session
-	hooks := Session_Hooks{ctx = &jctx, value_emit = jp_api_value_emit} if opts.want_paths else Session_Hooks{}
+	hooks := Session_Hooks{ctx = &jctx, value_emit = jp_api_value_emit} if opts.want_paths else opts.hooks
 	session_init_jsonpath(&s, prog, {
 		budget     = merged_budget,
 		want_paths = opts.want_paths,
@@ -415,6 +417,7 @@ sql_eval :: proc(
 		budget     = merged_budget,
 		cancel     = opts.cancel,
 		embed_host = opts.embed_host,
+		hooks      = opts.hooks,
 	}, allocator)
 	defer session_destroy(&s)
 
@@ -433,7 +436,7 @@ sql_eval :: proc(
 
 	can_par_pipe := sql_is_parallel_pipeline(prog)
 	serial_eval := (prog.exec_mode == .Pipeline && !can_par_pipe) || (s.has_aux && s.sql_shared_joins == nil) || opts.embed_host != nil || merged_budget.memory > 0 || merged_budget.steps > 0
-	eff_read, dec := query_route(plan, spec, opts.framing, opts.read, opts.budget, len(eff_src), disable_direct_extra = opts.cancel != nil, has_pred_cb = true, serial_eval_ctx = serial_eval)
+	eff_read, dec := query_route(plan, spec, opts.framing, opts.read, opts.budget, len(eff_src), disable_direct_extra = opts.cancel != nil || opts.hooks.value_emit != nil, has_pred_cb = true, serial_eval_ctx = serial_eval)
 
 	w, wok := session_new_worker(&s, s.locked_alloc, true)
 	if !wok {

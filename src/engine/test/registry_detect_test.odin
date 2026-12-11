@@ -375,6 +375,9 @@ probe_content_bounded_and_broken_json_safety :: proc(t: ^testing.T) {
 	stay_json := [?]string{
 		`{"a":1}`,
 		`[1, 2, 3]`,
+		"[1]\n[2]\n",
+		"[\"a\"]\n[\"b\"]\n",
+		"[\"hello\"]\n",
 		`"hello"`,
 		`42`,
 		`-3.14`,
@@ -403,7 +406,13 @@ probe_content_bounded_and_broken_json_safety :: proc(t: ^testing.T) {
 	testing.expect(t, engine.probe_is_fast_json_start(transmute([]u8)string(`{"a":1}`)))
 	testing.expect(t, engine.probe_is_fast_json_start(transmute([]u8)string(`[1, 2]`)))
 	testing.expect(t, engine.probe_is_fast_json_start(transmute([]u8)string(`[1, 2`)))
+	testing.expect(t, engine.probe_is_fast_json_start(transmute([]u8)string("[\"hello\"]\n")))
+	testing.expect(t, engine.probe_is_fast_json_start(transmute([]u8)string("[1]\n[2]\n")))
 	testing.expect(t, engine.probe_is_fast_json_start(transmute([]u8)string(`true`)))
+	testing.expect(t, !engine.probe_is_fast_json_start(transmute([]u8)string(`-`)))
+	testing.expect(t, !engine.probe_is_fast_json_start(transmute([]u8)string(`--`)))
+	testing.expect(t, !engine.probe_is_fast_json_start(transmute([]u8)string(`t`)))
+	testing.expect(t, engine.probe_is_fast_json_start(transmute([]u8)string("-42\n")))
 	testing.expect(t, !engine.probe_is_fast_json_start(transmute([]u8)string(`title: hello`)))
 	testing.expect(t, !engine.probe_is_fast_json_start(transmute([]u8)string("name = \"stury\"\n")))
 	testing.expect(t, !engine.probe_is_fast_json_start(transmute([]u8)string("[server]\nhost = \"a\"\n")))
@@ -476,5 +485,32 @@ probe_content_bounded_and_broken_json_safety :: proc(t: ^testing.T) {
 		}
 		e, _, ok := engine.probe_content_format(buf[:])
 		testing.expect(t, ok && e.id == .Toml_1_1)
+	}
+
+	// 5. > 8 KiB multibyte UTF-8 XML and HTML where `PROBE_MAX_BYTES` lands on a UTF-8 continuation byte.
+	{
+		buf := make([dynamic]u8, 0, 12000)
+		defer delete(buf)
+		append(&buf, "<root><p>")
+		// Pad so a 3-byte UTF-8 rune (`€` = 0xE2 0x82 0xAC) straddles offset `PROBE_MAX_BYTES` (8192).
+		for len(buf) < engine.PROBE_MAX_BYTES - 1 {
+			append(&buf, 'a')
+		}
+		append(&buf, "€€€</p></root>")
+		testing.expect(t, (buf[engine.PROBE_MAX_BYTES] & 0xC0) == 0x80)
+		e, _, ok := engine.probe_content_format(buf[:])
+		testing.expectf(t, ok && e.id == .Xml, "expected multibyte >8 KiB XML to probe as .Xml, got ok=%v id=%v", ok, e.id)
+	}
+	{
+		buf := make([dynamic]u8, 0, 12000)
+		defer delete(buf)
+		append(&buf, "<!DOCTYPE html><html><body><p>")
+		for len(buf) < engine.PROBE_MAX_BYTES - 2 {
+			append(&buf, 'b')
+		}
+		append(&buf, "😀😀</p></body></html>")
+		testing.expect(t, (buf[engine.PROBE_MAX_BYTES] & 0xC0) == 0x80)
+		e, _, ok := engine.probe_content_format(buf[:])
+		testing.expectf(t, ok && e.id == .Html, "expected multibyte >8 KiB HTML to probe as .Html, got ok=%v id=%v", ok, e.id)
 	}
 }

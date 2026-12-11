@@ -827,10 +827,15 @@ byte_stream_probe_format :: proc(bs: ^Byte_Stream, alloc: runtime.Allocator) -> 
 	if len(rem) == 0 || engine.probe_is_fast_json_start(rem) {
 		return {}, .Single, false, nil
 	}
-	// Non-JSON-looking prefix: fill up to `engine.PROBE_MAX_BYTES` (or EOF) for bounded try-parse.
+	// Non-JSON-looking prefix: fill up to `engine.PROBE_MAX_BYTES` (or EOF) for bounded try-parse,
+	// re-checking `probe_is_fast_json_start` after each read so chunked JSON tokens (`t`+`rue\n`,
+	// `-`+`42\n`, `[`+`"hello"]\n`) never block waiting for 8 KiB on live pipes.
 	for !bs.eof && len(byte_stream_unread(bs)) < engine.PROBE_MAX_BYTES {
 		if !byte_stream_fill(bs) {
 			break
+		}
+		if engine.probe_is_fast_json_start(byte_stream_unread(bs)) {
+			return {}, .Single, false, nil
 		}
 	}
 	if bs.err != nil {

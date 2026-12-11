@@ -455,84 +455,39 @@ cli_value_emit :: proc(
 		return .None
 	}
 	if sh.o.path_out != .None && !sh.o.where_mode && allow_tabular {
-		path_ok, perr := query.value_origin_path(&w.h, v, &ex.path_scratch)
-		if perr != nil { return .No_Memory }
-		format_path_out(&ex.path_sb, sh.o.path_out, &ex.path_scratch, path_ok)
-		clear(&w.buf)
-		if sh.each_join_label != "" {
-			if cfg.color {
-				append(&w.buf, "\e[35m")
-				append(&w.buf, sh.each_join_label)
-				append(&w.buf, "\e[0m:")
-			} else {
-				append(&w.buf, sh.each_join_label)
-				append(&w.buf, ':')
-			}
-		}
-		append(&w.buf, strings.to_string(ex.path_sb))
-		if cfg.raw0 {
-			append(&w.buf, 0)
-		} else if !cfg.join {
-			append(&w.buf, '\n')
-		}
-		if !engine.emit_bytes(emit, w.buf[:]) { return .Stopped }
-		return .None
+		stopped, oom := emit_path_only_value(&w.h, v, sh.o.path_out, cfg, sh.each_join_label, &ex.path_scratch, &ex.path_sb, &w.buf, emit)
+		if oom { return .No_Memory }
+		return .Stopped if stopped else .None
 	}
 	prefix: []u8
 	if (sh.o.where_mode || sh.each_join_label != "") && allow_tabular {
-		strings.builder_reset(&ex.where_sb)
-		if sh.each_join_label != "" {
-			if cfg.color {
-				strings.write_string(&ex.where_sb, "\e[35m")
-				strings.write_string(&ex.where_sb, sh.each_join_label)
-				strings.write_string(&ex.where_sb, "\e[0m:")
-			} else {
-				strings.write_string(&ex.where_sb, sh.each_join_label)
-				strings.write_byte(&ex.where_sb, ':')
-			}
-		}
+		wfile := meta.file_path if meta.file_path != "" else ex.file_name
+		fb_pl: tape.Place
 		if sh.o.where_mode {
-			wfile := meta.file_path if meta.file_path != "" else ex.file_name
-			disp_file := "" if (sh.o.each && sh.o.no_filename) else wfile
-			if pl, pok := query.value_place(&w.h, v); pok {
-				where_prefix(&ex.where_sb, disp_file, pl)
-			} else {
-				fb_pl: tape.Place
-				if sh.lang == .Sql && !w.sql_run.finished && len(w.sql_run.ec.rows) > 0 {
-					if rpl, rok := query.value_place(&w.h, w.sql_run.ec.rows[0]); rok {
-						fb_pl = rpl
-					}
+			if sh.lang == .Sql && !w.sql_run.finished && len(w.sql_run.ec.rows) > 0 {
+				if rpl, rok := query.value_place(&w.h, w.sql_run.ec.rows[0]); rok {
+					fb_pl = rpl
 				}
-				if !fb_pl.ok {
-					fb_pl = ex.first_rec_place if meta.lo == max(u64) else ex.rec_place
-				}
-				where_computed_prefix(&ex.where_sb, disp_file, fb_pl, ex.rec_index, ex.rec_is_framed)
-				sync.atomic_store(&sh.where_used_fallback, 1)
 			}
-			if sh.o.path_out != .None {
-				path_ok, perr := query.value_origin_path(&w.h, v, &ex.path_scratch)
-				if perr != nil { return .No_Memory }
-				format_path_out(&ex.path_sb, sh.o.path_out, &ex.path_scratch, path_ok)
-				strings.write_string(&ex.where_sb, strings.to_string(ex.path_sb))
-				strings.write_byte(&ex.where_sb, ' ')
-			} else if norm_path != "" {
-				fmt.sbprintf(&ex.where_sb, "%s ", norm_path)
+			if !fb_pl.ok {
+				fb_pl = ex.first_rec_place if meta.lo == max(u64) else ex.rec_place
 			}
 		}
-		prefix = transmute([]u8)strings.to_string(ex.where_sb)
+		oom: bool
+		prefix, oom = build_provenance_prefix(&w.h, v, sh.o, cfg, sh.each_join_label, wfile, norm_path, fb_pl, ex.rec_index, ex.rec_is_framed, &ex.where_sb, &ex.path_sb, &ex.path_scratch, &sh.where_used_fallback)
+		if oom { return .No_Memory }
 	}
 	if allow_tabular && cfg.watch_dropped_facts != {} {
 		record_dropped_facts(cfg, value_dropped_facts(&w.h, v, cfg.target_facts, sh.o.diff_facts))
 	}
-	nf_err := ""
-	st, stopped := render_value_to_emitter(&w.h, v, cfg, prefix, &w.buf, emit, allow_tabular, &w.nul_err, &ex.render_scratch, &nf_err, w.alloc)
+	st, stopped := render_value_to_emitter(&w.h, v, cfg, prefix, &w.buf, emit, allow_tabular, &w.nul_err, &ex.render_scratch)
 	if stopped {
-		if nf_err != "" { delete(nf_err, w.alloc) }
 		return .Stopped
 	}
 	if st != .Ok {
-		if nf_err != "" {
-			w.err_msg = nf_err
+		if ex.render_scratch.nf_err != "" {
+			w.err_msg = ex.render_scratch.nf_err
+			ex.render_scratch.nf_err = ""
 			return .Write_Error
 		}
 		if w.h.tainted { return .Tainted }
@@ -604,9 +559,9 @@ cli_worker_prep :: proc(ctx: rawptr, cur_w: ^Query_Worker, doc: ^tape.Document, 
 	ex.hook_ctx.file_path = meta.file_path if meta.file_path != "" else ex.file_name
 	ex.hook_ctx.doc_index = i64(meta.record_index)
 	ex.hook_ctx.cur_file_index = 0 if ex.has_pipe_line else i64(meta.file_index)
-	ex.rec_place = {}
-	ex.rec_index = meta.record_index
 	if needs_provenance(sh.o) {
+		ex.rec_place = {}
+		ex.rec_index = meta.record_index
 		full_src := ex.cur_src
 		if len(full_src) == 0 && sh.serial_worker != nil {
 			full_src = cw_extra(sh.serial_worker).cur_src
@@ -616,8 +571,6 @@ cli_worker_prep :: proc(ctx: rawptr, cur_w: ^Query_Worker, doc: ^tape.Document, 
 		if ex.rec_place.ok && !ex.first_rec_place.ok {
 			ex.first_rec_place = ex.rec_place
 		}
-	} else {
-		ex.rec_is_framed = false
 	}
 	if ex.has_pipe_line {
 		// Streaming stdin already populated `ex.hook_ctx.line_number`.

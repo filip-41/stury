@@ -775,8 +775,14 @@ probe_rest_is_fast_json :: proc "contextless" (rest: []u8) -> bool {
 	case '0' ..= '9':
 		return true
 	case '-':
-		if len(rest) >= 2 && rest[1] >= '0' && rest[1] <= '9' {
+		if len(rest) == 1 {
+			return false
+		}
+		if rest[1] >= '0' && rest[1] <= '9' {
 			return true
+		}
+		if len(rest) == 2 && (rest[1] == '-' || rest[1] == ' ' || rest[1] == '\t') {
+			return false
 		}
 		if looks_like_yaml_marker(rest) || probe_looks_like_yaml_seq(rest) {
 			return false
@@ -789,15 +795,63 @@ probe_rest_is_fast_json :: proc "contextless" (rest: []u8) -> bool {
 	case 'n':
 		return probe_matches_json_lit(rest, "null")
 	case '[':
-		return !probe_looks_like_toml_section(rest)
+		if len(rest) == 1 {
+			return false
+		}
+		return !probe_looks_like_toml_section(rest, allow_header_only = true)
 	}
 	return false
 }
 
 @(private = "file")
-probe_looks_like_toml_section :: proc "contextless" (s: []u8) -> bool {
+probe_header_inner_is_json :: proc "contextless" (inner: []u8) -> bool {
+	lo, hi := 0, len(inner)
+	for lo < hi && (inner[lo] == ' ' || inner[lo] == '\t') { lo += 1 }
+	for hi > lo && (inner[hi - 1] == ' ' || inner[hi - 1] == '\t') { hi -= 1 }
+	if lo >= hi { return false }
+	s := inner[lo:hi]
+	if string(s) == "true" || string(s) == "false" || string(s) == "null" {
+		return true
+	}
+	if s[0] == '"' {
+		if len(s) < 2 || s[len(s) - 1] != '"' { return false }
+		for i := 1; i < len(s) - 1; i += 1 {
+			if s[i] == '\\' {
+				i += 1
+				if i >= len(s) - 1 { return false }
+				continue
+			}
+			if s[i] == '"' { return false }
+		}
+		return true
+	}
+	i := 0
+	if s[i] == '-' {
+		i += 1
+		if i >= len(s) { return false }
+	}
+	digits := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i += 1
+		digits += 1
+	}
+	if digits == 0 { return false }
+	if i < len(s) && s[i] == '.' {
+		i += 1
+		frac := 0
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i += 1
+			frac += 1
+		}
+		if frac == 0 { return false }
+	}
+	return i == len(s)
+}
+
+@(private = "file")
+probe_toml_section_header_end :: proc "contextless" (s: []u8) -> (next_line: int, json_compat: bool, ok: bool) {
 	if len(s) < 3 || s[0] != '[' {
-		return false
+		return 0, false, false
 	}
 	i := 1
 	dbl := false
@@ -805,20 +859,22 @@ probe_looks_like_toml_section :: proc "contextless" (s: []u8) -> bool {
 		dbl = true
 		i += 1
 	}
+	inner_start := i
 	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
 		i += 1
 	}
 	if i >= len(s) || s[i] == ']' || s[i] == '\n' || s[i] == '\r' {
-		return false
+		return 0, false, false
 	}
 	has_key := false
 	in_q: u8
 	closed := false
+	inner_end := i
 	for i < len(s) {
 		c := s[i]
 		if in_q != 0 {
 			if c == '\n' || c == '\r' {
-				return false
+				return 0, false, false
 			}
 			if c == in_q && (in_q == '\'' || s[i - 1] != '\\') {
 				in_q = 0
@@ -827,15 +883,16 @@ probe_looks_like_toml_section :: proc "contextless" (s: []u8) -> bool {
 			continue
 		}
 		if c == '\n' || c == '\r' {
-			return false
+			return 0, false, false
 		}
 		if c == ']' {
 			if !has_key {
-				return false
+				return 0, false, false
 			}
+			inner_end = i
 			if dbl {
 				if i + 1 >= len(s) || s[i + 1] != ']' {
-					return false
+					return 0, false, false
 				}
 				i += 2
 			} else {
@@ -859,21 +916,54 @@ probe_looks_like_toml_section :: proc "contextless" (s: []u8) -> bool {
 			i += 1
 			continue
 		}
-		return false
+		return 0, false, false
 	}
 	if !closed {
-		return false
+		return 0, false, false
 	}
 	// Remainder of header line may only be horizontal whitespace and an optional `# comment`.
 	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
 		i += 1
 	}
+	has_comment := false
 	if i < len(s) && s[i] == '#' {
+		has_comment = true
 		for i < len(s) && s[i] != '\n' && s[i] != '\r' {
 			i += 1
 		}
 	}
-	return i >= len(s) || s[i] == '\n' || s[i] == '\r'
+	if i < len(s) && s[i] != '\n' && s[i] != '\r' {
+		return 0, false, false
+	}
+	for i < len(s) && (s[i] == '\r' || s[i] == '\n') {
+		i += 1
+	}
+	return i, !has_comment && probe_header_inner_is_json(s[inner_start:inner_end]), true
+}
+
+@(private = "file")
+probe_looks_like_toml_section :: proc "contextless" (s: []u8, allow_header_only := false) -> bool {
+	pos, json_compat, ok := probe_toml_section_header_end(s)
+	if !ok {
+		return false
+	}
+	seen_more := false
+	for pos < len(s) {
+		rem := skip_leading_hash_lines(s[pos:])
+		if len(rem) == 0 {
+			break
+		}
+		seen_more = true
+		if probe_looks_like_toml_kv_line(rem) {
+			return true
+		}
+		if next_rel, _, hok := probe_toml_section_header_end(rem); hok {
+			pos = len(s) - len(rem) + next_rel
+			continue
+		}
+		return false
+	}
+	return allow_header_only && !seen_more && !json_compat
 }
 
 @(private = "file")
@@ -1138,7 +1228,13 @@ probe_content_format :: proc(src: []u8, allocator := context.allocator) -> (entr
 	}
 	bom := spell.bom_length(src)
 	truncated := len(src) > bom + PROBE_MAX_BYTES
-	win := src[:min(len(src), bom + PROBE_MAX_BYTES)]
+	end := min(len(src), bom + PROBE_MAX_BYTES)
+	if truncated {
+		for backed := 0; backed < 3 && end > bom && (src[end] & 0xC0) == 0x80; backed += 1 {
+			end -= 1
+		}
+	}
+	win := src[:end]
 
 	p := bom
 	for p < len(win) && is_ascii_ws(win[p]) {
@@ -1188,10 +1284,10 @@ probe_content_format :: proc(src: []u8, allocator := context.allocator) -> (entr
 
 	// 3. `[section]` / `key = ...` -> TOML candidate (verified by candidate parse).
 	if probe_looks_like_toml_section(body) || probe_looks_like_toml_kv_line(body) {
-		if first == '[' && json.validate(win, .Json, {}, allocator) == nil {
+		cand := probe_trim_last_nl(win, p + 1) if truncated else win
+		if first == '[' && (json.validate(win, .Json, {}, allocator) == nil || valid_json_records(cand, .Lines, .Json, allocator)) {
 			return {}, .Single, false
 		}
-		cand := probe_trim_last_nl(win, p + 1) if truncated else win
 		if e, fr, hit := detect_toml(cand, allocator); hit {
 			return e, fr, true
 		}

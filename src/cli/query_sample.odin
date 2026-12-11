@@ -375,6 +375,7 @@ sample_scan_piped_lines :: proc(
 	is_ndjson: bool,
 	is_dsv: bool,
 	no_header: bool,
+	seq_out: bool,
 	ro: tape.Options,
 	qw: ^Quarantine_Writer,
 	skipped_bad: ^i64,
@@ -459,6 +460,9 @@ sample_scan_piped_lines :: proc(
 				if qw != nil && qw.active {
 					_ = quarantine_write_bad(qw, rec_no, "<stdin>", err, line, sp, alloc, line_offset = line_no - 1)
 				}
+				if inband_stream_errors(o) {
+					_ = stream_error_write_bad(osink, rec_no, "<stdin>", err, line, sp, alloc, redact = len(o.redact_paths) > 0, seq = seq_out, line_offset = line_no - 1)
+				}
 				if o.skip_bad {
 					if skipped_bad != nil { skipped_bad^ += 1 }
 					line_no += 1
@@ -511,6 +515,8 @@ sample_scan_piped_lines :: proc(
 @(private = "file")
 sample_scan_framed_records :: proc(
 	r: ^Reservoir,
+	o: ^Options,
+	seq_out: bool,
 	data: []u8,
 	sp: engine.Spec,
 	fr: engine.Framing,
@@ -567,6 +573,9 @@ sample_scan_framed_records :: proc(
 			if qw != nil && qw.active {
 				_ = quarantine_write_bad(qw, rec_no, disp, nerr, rec, sp, alloc, data)
 			}
+			if inband_stream_errors(o) {
+				_ = stream_error_write_bad(osink, rec_no, disp, nerr, rec, sp, alloc, redact = len(o.redact_paths) > 0, seq = seq_out, place_src = data)
+			}
 			if skip_bad {
 				if skipped_bad != nil { skipped_bad^ += 1 }
 				continue
@@ -582,6 +591,9 @@ sample_scan_framed_records :: proc(
 				_ = print_tape_error(stderr_w, disp, berr, rec, sp, ignoring = eff_skip, place_src = data, place_off = rinfo.lo)
 				if qw != nil && qw.active {
 					_ = quarantine_write_bad(qw, rec_no, disp, berr, rec, sp, alloc, data, rinfo.lo)
+				}
+				if inband_stream_errors(o) {
+					_ = stream_error_write_bad(osink, rec_no, disp, berr, rec, sp, alloc, redact = len(o.redact_paths) > 0, seq = seq_out, place_src = data, place_off = rinfo.lo)
 				}
 				if skip_bad {
 					if skipped_bad != nil { skipped_bad^ += 1 }
@@ -616,42 +628,79 @@ sample_scan_framed_records :: proc(
 	return true, false
 }
 
+@(private = "file")
+sample_ensure_owned_doc :: proc(
+	h: ^query.Heap,
+	doc: ^tape.Document,
+	view: ^Input_View,
+	dv: ^query.Value,
+	doc_taken: ^bool,
+) -> bool {
+	if dv.kind != .Absent {
+		return true
+	}
+	if .Owns_Src not_in doc.flags && len(doc.src) > 0 {
+		if view != nil && view.backing == .Heap && raw_data(doc.src) == raw_data(view.data) && len(doc.src) == len(view.data) && view.alloc == doc.allocator {
+			doc.flags += {.Owns_Src}
+			view.backing = .Borrowed
+			view.data = nil
+		} else {
+			cloned, cerr := slice.clone(doc.src, doc.allocator)
+			if cerr != nil {
+				return false
+			}
+			doc.src = cloned
+			doc.flags += {.Owns_Src}
+		}
+	}
+	v, st := query.document_value(h, doc^, owned = true)
+	if st != .Ok {
+		return false
+	}
+	dv^ = v
+	doc_taken^ = true
+	return true
+}
+
 // Fast O(k * log(n/k)) element sampler for a single built document whose root is `.Array`
 // (JSON arrays, Parquet, Arrow, XLSX, ODS), using tape child skips without decoding skipped items.
+// Keeps sampled elements as owned `.Node` values so format provenance (e.g. non-finite guard) is preserved.
 @(private = "file")
 sample_scan_document :: proc(
 	r: ^Reservoir,
 	doc: ^tape.Document,
+	view: ^Input_View,
 	fidx: int,
 	disp: string,
 	sp: engine.Spec,
 	h: ^query.Heap,
-) -> bool {
+) -> (ok: bool, doc_taken: bool) {
 	if len(doc.nodes) == 0 {
-		return true
+		return true, false
 	}
+	dv := query.ABSENT
 	if doc.nodes[tape.ROOT].kind != .Array {
 		take, slot, seq, dok := reservoir_decide(r)
-		if !dok { return false }
+		if !dok { return false, false }
 		if !take {
-			return true
+			return true, false
 		}
-		dv, dst := query.document_value(h, doc^, false)
-		if dst != .Ok { return false }
-		det, det_st := query.detach_borrowed(h, dv)
-		query.release(h, dv)
-		if det_st != .Ok { return false }
-		return reservoir_put_value(r, slot, seq, 1, fidx, disp, sp, det)
+		if !sample_ensure_owned_doc(h, doc, view, &dv, &doc_taken) {
+			return false, doc_taken
+		}
+		if !reservoir_put_value(r, slot, seq, 1, fidx, disp, sp, dv) {
+			query.release(h, dv)
+			return false, doc_taken
+		}
+		return true, doc_taken
 	}
 
-	dv, dst := query.document_value(h, doc^, false)
-	if dst != .Ok { return false }
-	defer query.release(h, dv)
+	defer if dv.kind != .Absent { query.release(h, dv) }
 
 	tr := tape.Reader{doc = doc}
 	ch, ch_pres, ch_err := tape.children(tr, tape.ROOT, r.alloc)
 	if ch_err != nil || ch_pres != .Found {
-		return ch_err == nil
+		return ch_err == nil, false
 	}
 	defer tape.destroy_children(&ch)
 	elem_idx := i64(0)
@@ -661,19 +710,21 @@ sample_scan_document :: proc(
 			break
 		}
 		take, slot, seq, dok := reservoir_decide(r)
-		if !dok { return false }
+		if !dok { return false, doc_taken }
 		if take {
-			nv := query.Value{p = dv.p, n = u32(cur), kind = .Node, held = false}
-			det, det_st := query.detach_borrowed(h, nv)
-			if det_st != .Ok { return false }
-			if !reservoir_put_value(r, slot, seq, elem_idx + 1, fidx, disp, sp, det) {
-				query.release(h, det)
-				return false
+			if !sample_ensure_owned_doc(h, doc, view, &dv, &doc_taken) {
+				return false, doc_taken
+			}
+			tr.doc = &(^query.Doc_Block)(dv.p).doc
+			nv := query.retain(query.Value{p = dv.p, n = u32(cur), kind = .Node, held = dv.held})
+			if !reservoir_put_value(r, slot, seq, elem_idx + 1, fidx, disp, sp, nv) {
+				query.release(h, nv)
+				return false, doc_taken
 			}
 		}
 		elem_idx += 1
 	}
-	return true
+	return true, doc_taken
 }
 
 @(private = "file")
@@ -743,44 +794,46 @@ build_slot_value :: proc(
 			}
 		}
 
-		// Tabular formats (headed OR `--no-header` CSV/TSV) build a 1-element array `[row]`.
-		// Always pass `owned = false` so `detach_borrowed` deep-copies off `doc`/`joined` before teardown!
-		if fe.tabular || len(joined) > 0 {
-			defer tape.destroy_document(&doc)
-			dv, dst := query.document_value(h, doc, false)
-			if dst != .Ok {
+		// Transfer `src` ownership to `doc` when borrowed so `dv` stays an owned `.Node`
+		// (preserving format provenance for non-finite guards without deep-copy detachment).
+		if .Owns_Src not_in doc.flags && len(src) > 0 && raw_data(doc.src) == raw_data(src) && len(doc.src) == len(src) {
+			doc.flags += {.Owns_Src}
+			if len(joined) > 0 {
+				joined = nil
+			} else {
+				slot.raw = nil
+			}
+		} else if .Owns_Src not_in doc.flags && len(doc.src) > 0 {
+			cloned, cerr := slice.clone(doc.src, doc.allocator)
+			if cerr != nil {
+				tape.destroy_document(&doc)
 				fmt.wprintln(stderr_w, "stury: error: out of memory")
 				return query.ABSENT, false
 			}
-			defer query.release(h, dv)
-			target := dv
-			if fe.tabular && len(doc.nodes) > 0 && doc.nodes[tape.ROOT].kind == .Array {
-				if row0, pres := tape.element({doc = &doc}, tape.ROOT, 0); pres == .Found {
-					target = query.Value{p = dv.p, n = u32(row0), kind = .Node, held = false}
-				}
-			}
-			det, det_st := query.detach_borrowed(h, target)
-			if det_st != .Ok {
-				fmt.wprintln(stderr_w, "stury: error: out of memory")
-				return query.ABSENT, false
-			}
-			return det, true
+			doc.src = cloned
+			doc.flags += {.Owns_Src}
 		}
-
-		// Non-tabular standalone record: `doc` borrows `slot.raw`, so detach cleanly off `doc`.
-		defer tape.destroy_document(&doc)
-		dv, dst := query.document_value(h, doc, false)
+		is_arr := len(doc.nodes) > 0 && doc.nodes[tape.ROOT].kind == .Array
+		dv, dst := query.document_value(h, doc, owned = true)
 		if dst != .Ok {
+			tape.destroy_document(&doc)
 			fmt.wprintln(stderr_w, "stury: error: out of memory")
 			return query.ABSENT, false
 		}
-		defer query.release(h, dv)
-		det, det_st := query.detach_borrowed(h, dv)
-		if det_st != .Ok {
-			fmt.wprintln(stderr_w, "stury: error: out of memory")
-			return query.ABSENT, false
+		// Tabular formats (headed OR `--no-header` CSV/TSV) build a 1-element array `[row]`.
+		if fe.tabular && is_arr {
+			row_v, es := query.element(h, dv, 0)
+			if es != .Ok {
+				query.release(h, dv)
+				fmt.wprintln(stderr_w, "stury: error: out of memory")
+				return query.ABSENT, false
+			}
+			if row_v.kind != .Absent {
+				query.release(h, dv)
+				return row_v, true
+			}
 		}
-		return det, true
+		return dv, true
 	}
 	return query.ABSENT, false
 }
@@ -839,7 +892,8 @@ run_sampled_query :: proc(
 		}
 		defer if has_cfg_rules { file_policy_destroy(&fp) }
 
-		sp, fr := detect_file_spec(&file_o, p)
+		explicit_spec := file_spec_is_explicit(&file_o, p, alloc)
+		sp, fr := detect_file_spec(&file_o, p, alloc)
 		fe, _ := engine.entry_of_spec(sp)
 
 		// O(k)-memory streaming path for piped stdin on line-framed inputs (`-R`, NDJSON).
@@ -848,7 +902,7 @@ run_sampled_query :: proc(
 				maybe_emit_csv_infer_hint(&file_o, sp, true, csv_hint_emitted, stderr_w)
 			}
 			ro := read_opts_of(&file_o, sp, nil)
-			if handled, sok, derr := sample_scan_piped_lines(&resv, &file_o, sp, o.raw_input, fe.id == .Json && fr == .Lines, false, false, ro, qw, &skipped_bad, osink, stderr_w, alloc); handled {
+			if handled, sok, derr := sample_scan_piped_lines(&resv, &file_o, sp, o.raw_input, fe.id == .Json && fr == .Lines, false, false, cfg.seq, ro, qw, &skipped_bad, osink, stderr_w, alloc); handled {
 				if !sok {
 					return EXIT_RUNTIME if derr else EXIT_USAGE
 				}
@@ -856,13 +910,17 @@ run_sampled_query :: proc(
 			}
 		}
 
-		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(fe), opts = &file_o, spec_hint = sp)
+		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(fe), opts = &file_o, spec_hint = sp if explicit_spec else nil)
 		if !rok {
 			if v.data_err {
 				return EXIT_RUNTIME
 			}
 			has_open_err = true
 			continue
+		}
+		if !explicit_spec && !o.raw_input {
+			sp, fr, _ = resolve_input_spec(&file_o, p, v.data, alloc)
+			fe, _ = engine.entry_of_spec(sp)
 		}
 		if want_csv_hint && !csv_hint_emitted^ {
 			maybe_emit_csv_infer_hint(&file_o, sp, true, csv_hint_emitted, stderr_w)
@@ -895,7 +953,7 @@ run_sampled_query :: proc(
 
 		is_framed := fr == .Lines || fr == .Seq || fr == .Concatenated || fe.tabular
 		if is_framed {
-			ok, derr := sample_scan_framed_records(&resv, v.data, sp, fr, ro, file_o.skip_bad, fe.tabular, file_o.dsv_in.no_header, fidx, disp, file_xml_desc, file_o.xml_arrays, qw, osink, &skipped_bad, stderr_w, alloc)
+			ok, derr := sample_scan_framed_records(&resv, &file_o, cfg.seq, v.data, sp, fr, ro, file_o.skip_bad, fe.tabular, file_o.dsv_in.no_header, fidx, disp, file_xml_desc, file_o.xml_arrays, qw, osink, &skipped_bad, stderr_w, alloc)
 			input_view_release(&v)
 			if !ok {
 				return EXIT_RUNTIME if derr else EXIT_USAGE
@@ -909,7 +967,7 @@ run_sampled_query :: proc(
 		doc, berr := engine.build(v.data, sp, ro, alloc)
 		if berr != nil {
 			if promoted := promote_single_framing(fe, fr); promoted == .Concatenated {
-				ok, derr := sample_scan_framed_records(&resv, v.data, sp, .Concatenated, ro, file_o.skip_bad, false, false, fidx, disp, file_xml_desc, file_o.xml_arrays, qw, osink, &skipped_bad, stderr_w, alloc)
+				ok, derr := sample_scan_framed_records(&resv, &file_o, cfg.seq, v.data, sp, .Concatenated, ro, file_o.skip_bad, false, false, fidx, disp, file_xml_desc, file_o.xml_arrays, qw, osink, &skipped_bad, stderr_w, alloc)
 				input_view_release(&v)
 				if !ok {
 					return EXIT_RUNTIME if derr else EXIT_USAGE
@@ -941,8 +999,10 @@ run_sampled_query :: proc(
 				maybe_write_dropped_facts(&file_o, nil, stderr_w, disp, doc_dr)
 			}
 		}
-		sok := sample_scan_document(&resv, &doc, fidx, disp, sp, &worker.h)
-		tape.destroy_document(&doc)
+		sok, doc_taken := sample_scan_document(&resv, &doc, &v, fidx, disp, sp, &worker.h)
+		if !doc_taken {
+			tape.destroy_document(&doc)
+		}
 		input_view_release(&v)
 		if !sok {
 			fmt.wprintln(stderr_w, "stury: error: out of memory")

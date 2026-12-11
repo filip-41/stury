@@ -94,20 +94,20 @@ value_place :: proc(h: ^Heap, v: Value) -> (place: tape.Place, ok: bool) {
 // Reconstructs `v`'s structural origin path from its backing `tape.Document` into `out` (cleared first).
 // Returns `ok = false` for synthesized, constructed, or `fromjson` values.
 @(require_results)
-value_origin_path :: proc(h: ^Heap, v: Value, out: ^tape.Node_Path) -> (ok: bool, err: runtime.Allocator_Error) {
+value_origin_path :: proc(h: ^Heap, v: Value, out: ^tape.Node_Path, count_siblings := false) -> (ok: bool, err: runtime.Allocator_Error) {
 	if out == nil {
 		return false, nil
 	}
 	alloc := out.allocator if out.allocator.procedure != nil else (h.allocator if h != nil else context.allocator)
 	if d, at, from_doc := value_doc_origin(v); from_doc {
-		return tape.node_path(&d.doc, at, out, alloc)
+		return tape.node_path(&d.doc, at, out, alloc, count_siblings = count_siblings)
 	}
 	if d, fi, from_fact := value_fact_origin(v); from_fact {
 		if u64(fi) >= u64(len(d.doc.facts)) {
 			return false, nil
 		}
 		f := d.doc.facts[fi]
-		pok := tape.node_path(&d.doc, f.node, out, alloc) or_return
+		pok := tape.node_path(&d.doc, f.node, out, alloc, count_siblings = count_siblings) or_return
 		if !pok {
 			return false, nil
 		}

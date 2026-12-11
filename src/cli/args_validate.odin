@@ -142,8 +142,8 @@ validate_input_markup_family :: proc(o: ^Options, flag: string) -> string {
 	if o.null_input {
 		return ""
 	}
-	if !o.walked {
-		if o.files_from != "" || len(o.globs) > 0 {
+	if !o.walked && o.project_config == nil {
+		if o.files_from != "" || len(o.globs) > 0 || o.config_file != "" {
 			return ""
 		}
 		for p in o.files {
@@ -201,12 +201,6 @@ validate_resolved_input_families :: proc(o: ^Options) -> string {
 	if .Unread_Entities in o.cli_set {
 		if e := validate_input_family(o, "--unread-entities", .Xml, "XML", "xml", allow_null = false); e != "" { return e }
 	}
-	if .With_Attrs in o.cli_set {
-		if e := validate_input_markup_family(o, "--with-attrs"); e != "" { return e }
-	}
-	if .Non_Finite in o.cli_set {
-		if e := validate_input_family(o, "--non-finite", .Json, "JSON", "json", allow_null = true); e != "" { return e }
-	}
 	if .Yaml_Schema in o.cli_set && !to_is_family(o, .Yaml) {
 		if e := validate_input_family(o, "--yaml-schema", .Yaml, "YAML", "yaml", allow_null = false); e != "" { return e }
 	}
@@ -230,8 +224,17 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	a := o.allocator
 	cmd, sv := o.command, o.schema_verb
 	if o.stream_errors && !o.stream && cmd == .Run {
-		is_line_framed := o.has_from && o.from_framing == .Lines
-		if o.skip_bad || o.follow || is_line_framed {
+		is_framed := o.has_from && (o.from_framing == .Lines || o.from_framing == .Seq)
+		if !is_framed && !o.has_from && !o.seq && len(o.files) > 0 {
+			for p in o.files {
+				if p == "-" { continue }
+				if fe, ffr, ok := engine.format_of_path(p); ok && fe.id == .Json && (ffr == .Lines || ffr == .Seq) {
+					is_framed = true
+					break
+				}
+			}
+		}
+		if o.skip_bad || o.follow || is_framed {
 			o.skip_bad = true
 		} else {
 			o.stream = true
@@ -456,7 +459,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.repl && (o.explain || o.plan_out != "" || o.plan_file != ""), "--repl cannot be combined with --explain, --plan-out, or --plan-file"},
 		{o.repl && (o.where_mode || o.path_out != .None), "--repl cannot be combined with --where or --path-out"},
 		{o.sample > 0 && o.null_input, "--sample cannot be combined with -n/--null-input"},
-		{o.sample > 0 && (o.stream || o.stream_errors), "--sample cannot be combined with --stream"},
+		{o.sample > 0 && o.stream, "--sample cannot be combined with --stream"},
 		{o.sample > 0 && o.where_mode, "--sample cannot be combined with --where"},
 		{o.sample > 0 && o.path_out != .None, "--sample cannot be combined with --path-out"},
 		{o.sample > 0 && o.each, "--sample cannot be combined with --each"},
@@ -561,9 +564,6 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	}
 	if .With_Attrs in o.cli_set {
 		if e := validate_input_markup_family(o, "--with-attrs"); e != "" { return e }
-	}
-	if .Non_Finite in o.cli_set {
-		if e := validate_input_family(o, "--non-finite", .Json, "JSON", "json", allow_null = true); e != "" { return e }
 	}
 	if o.yaml_schema_set && !to_is_family(o, .Yaml) {
 		if e := validate_input_family(o, "--yaml-schema", .Yaml, "YAML", "yaml", allow_null = false); e != "" { return e }

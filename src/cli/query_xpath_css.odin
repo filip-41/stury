@@ -312,30 +312,12 @@ xc_emit_value :: proc(raw: rawptr, v: query.Value) -> bool {
 	}
 
 	if c.o.path_out != .None && !c.o.where_mode {
-		path_ok, perr := query.value_origin_path(c.h, v, &c.path_scratch)
-		if perr != nil {
+		stopped, oom := emit_path_only_value(c.h, v, c.o.path_out, cfg, c.each_join, &c.path_scratch, &c.path_sb, &c.buf, c.emit)
+		if oom {
 			c.failed, c.err_msg = true, strings.clone("out of memory", c.alloc)
 			return false
 		}
-		format_path_out(&c.path_sb, c.o.path_out, &c.path_scratch, path_ok)
-		clear(&c.buf)
-		if c.each_join != "" {
-			if cfg.color {
-				append(&c.buf, "\e[35m")
-				append(&c.buf, c.each_join)
-				append(&c.buf, "\e[0m:")
-			} else {
-				append(&c.buf, c.each_join)
-				append(&c.buf, ':')
-			}
-		}
-		append(&c.buf, strings.to_string(c.path_sb))
-		if cfg.raw0 {
-			append(&c.buf, 0)
-		} else if !cfg.join {
-			append(&c.buf, '\n')
-		}
-		if !engine.emit_bytes(c.emit, c.buf[:]) {
+		if stopped {
 			c.stopped = true
 			return false
 		}
@@ -344,49 +326,24 @@ xc_emit_value :: proc(raw: rawptr, v: query.Value) -> bool {
 
 	prefix: []u8
 	if c.o.where_mode || c.each_join != "" {
-		strings.builder_reset(&c.label_sb)
-		if c.each_join != "" {
-			if cfg.color {
-				strings.write_string(&c.label_sb, "\e[35m")
-				strings.write_string(&c.label_sb, c.each_join)
-				strings.write_string(&c.label_sb, "\e[0m:")
-			} else {
-				strings.write_string(&c.label_sb, c.each_join)
-				strings.write_byte(&c.label_sb, ':')
-			}
+		oom: bool
+		prefix, oom = build_provenance_prefix(c.h, v, c.o, cfg, c.each_join, c.file_name, "", c.rec_place, 0, false, &c.label_sb, &c.path_sb, &c.path_scratch)
+		if oom {
+			c.failed, c.err_msg = true, strings.clone("out of memory", c.alloc)
+			return false
 		}
-		if c.o.where_mode {
-			disp_file := "" if (c.o.each && c.o.no_filename) else c.file_name
-			if pl, pok := query.value_place(c.h, v); pok {
-				where_prefix(&c.label_sb, disp_file, pl)
-			} else {
-				where_computed_prefix(&c.label_sb, disp_file, c.rec_place, 0, false)
-			}
-			if c.o.path_out != .None {
-				path_ok, perr := query.value_origin_path(c.h, v, &c.path_scratch)
-				if perr != nil {
-					c.failed, c.err_msg = true, strings.clone("out of memory", c.alloc)
-					return false
-				}
-				format_path_out(&c.path_sb, c.o.path_out, &c.path_scratch, path_ok)
-				strings.write_string(&c.label_sb, strings.to_string(c.path_sb))
-				strings.write_byte(&c.label_sb, ' ')
-			}
-		}
-		prefix = transmute([]u8)strings.to_string(c.label_sb)
 	}
 	if c.watch_facts != {} { c.dropped += value_dropped_facts(c.h, v, c.target_facts, c.o.diff_facts) }
-	nf_err := ""
-	st, stopped := render_value_to_emitter(c.h, v, cfg, prefix, &c.buf, c.emit, true, &c.nul_err, &c.render_scratch, &nf_err, c.alloc)
+	st, stopped := render_value_to_emitter(c.h, v, cfg, prefix, &c.buf, c.emit, true, &c.nul_err, &c.render_scratch)
 	if stopped {
-		if nf_err != "" { delete(nf_err, c.alloc) }
 		c.stopped = true
 		return false
 	}
 	if st != .Ok {
 		c.failed = true
-		if nf_err != "" {
-			c.err_msg = nf_err
+		if c.render_scratch.nf_err != "" {
+			c.err_msg = c.render_scratch.nf_err
+			c.render_scratch.nf_err = ""
 		} else if c.nul_err {
 			c.err_msg = strings.clone("Cannot dump a string containing NUL with --raw-output0 option", c.alloc)
 		} else {
@@ -465,8 +422,10 @@ run_xpath_css_query :: proc(
 		emit     = emit,
 		buf      = make([dynamic]u8, 0, 256, alloc),
 		label_sb = strings.builder_make(alloc),
-		path_sb  = strings.builder_make(alloc),
 		alloc    = alloc,
+	}
+	if o.path_out != .None {
+		ectx.path_sb = strings.builder_make(alloc)
 	}
 	render_scratch_init(&ectx.render_scratch, alloc)
 	defer if !fast_exit {

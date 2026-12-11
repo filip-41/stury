@@ -366,6 +366,9 @@ stream_stdin_delim :: proc(
 				flush_dropped_facts(o, cfg, stderr_w, "<stdin>")
 				maybe_write_inferred_facts_note(o, nil, stderr_w, "<stdin>", probed_sp)
 			}
+			if res.err == .Halted {
+				return true, res.bad_records > 0, emit_halt_outcome(sh, worker, osink, stderr_w)
+			}
 			if res.err != .None && res.err != .Stopped {
 				_ = out_stream_flush(osink)
 				fcode := handle_shared_result(o, sh, res, "<stdin>", b, probed_sp, stderr_w, alloc)
@@ -563,7 +566,7 @@ stream_stdin_delim :: proc(
 			f := tape.Fault{at = 0, kind = .Bad_Char}
 			print_located_error(stderr_w, "stury: ignoring parse error", "<stdin>", span, 0, "Text before the first record separator", line_offset = err_line_off)
 			if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, "<stdin>", f, span, sp, alloc, line_offset = err_line_off) }
-			if inband_stream_errors(o) { _ = stream_error_write_bad(osink, rec_no, "<stdin>", f, span, sp, alloc, redact = len(o.redact_paths) > 0, seq = fr == .Seq, line_offset = err_line_off) }
+			if inband_stream_errors(o) { _ = stream_error_write_bad(osink, rec_no, "<stdin>", f, span, sp, alloc, redact = len(o.redact_paths) > 0, seq = cfg.seq, line_offset = err_line_off) }
 			bad_cnt += 1
 			line_base += count_newlines(span)
 			continue
@@ -574,7 +577,7 @@ stream_stdin_delim :: proc(
 			prefix := "stury: ignoring parse error" if (fr == .Seq || o.skip_bad) else "stury: parse error"
 			print_located_error(stderr_w, prefix, "<stdin>", span, 0, "Expected a value", line_offset = err_line_off, col_offset = err_col_off)
 			if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, "<stdin>", f, span, sp, alloc, line_offset = err_line_off, col_offset = err_col_off) }
-			if inband_stream_errors(o) { _ = stream_error_write_bad(osink, rec_no, "<stdin>", f, span, sp, alloc, redact = len(o.redact_paths) > 0, seq = fr == .Seq, line_offset = err_line_off, col_offset = err_col_off) }
+			if inband_stream_errors(o) { _ = stream_error_write_bad(osink, rec_no, "<stdin>", f, span, sp, alloc, redact = len(o.redact_paths) > 0, seq = cfg.seq, line_offset = err_line_off, col_offset = err_col_off) }
 			if o.skip_bad { bad_cnt += 1; line_base += count_newlines(span) + nl_inc; continue }
 			if fr == .Seq { line_base += count_newlines(span); continue }
 			return true, bad_cnt > 0, EXIT_RUNTIME
@@ -603,7 +606,7 @@ stream_stdin_delim :: proc(
 					f := tape.Fault{at = u64(len(span)), kind = .Bad_Number}
 					print_located_error(stderr_w, "stury: ignoring parse error", "<stdin>", span, u64(len(span)), "Number in a text sequence has no whitespace after it", line_offset = err_line_off, col_offset = err_col_off)
 					if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, "<stdin>", f, span, sp, alloc, line_offset = err_line_off) }
-					if inband_stream_errors(o) { _ = stream_error_write_bad(osink, rec_no, "<stdin>", f, span, sp, alloc, redact = len(o.redact_paths) > 0, seq = true, line_offset = err_line_off) }
+					if inband_stream_errors(o) { _ = stream_error_write_bad(osink, rec_no, "<stdin>", f, span, sp, alloc, redact = len(o.redact_paths) > 0, seq = cfg.seq, line_offset = err_line_off) }
 					if o.skip_bad { bad_cnt += 1 }
 					line_base += count_newlines(span)
 					continue
@@ -632,7 +635,7 @@ stream_stdin_delim :: proc(
 			}
 			_ = print_tape_error(stderr_w, "<stdin>", read_err, span, sp, ignoring = (fr == .Seq || o.skip_bad), line_offset = err_line_off, col_offset = err_col_off)
 			if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, "<stdin>", read_err, span, sp, alloc, line_offset = err_line_off, col_offset = err_col_off) }
-			if inband_stream_errors(o) { _ = stream_error_write_bad(osink, rec_no, "<stdin>", read_err, span, sp, alloc, redact = len(o.redact_paths) > 0, seq = fr == .Seq, line_offset = err_line_off, col_offset = err_col_off) }
+			if inband_stream_errors(o) { _ = stream_error_write_bad(osink, rec_no, "<stdin>", read_err, span, sp, alloc, redact = len(o.redact_paths) > 0, seq = cfg.seq, line_offset = err_line_off, col_offset = err_col_off) }
 			if o.skip_bad { bad_cnt += 1; line_base += count_newlines(span) + nl_inc; continue }
 			if fr == .Seq { line_base += count_newlines(span); continue }
 			return true, bad_cnt > 0, EXIT_RUNTIME

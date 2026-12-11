@@ -6,6 +6,8 @@ import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:testing"
+import "core:thread"
+import "core:time"
 import "stury:cli"
 import "stury:testkit"
 
@@ -254,6 +256,87 @@ p1_probe_broken_json_stays_json_exit_5 :: proc(t: ^testing.T) {
 		defer run_out_destroy(&r)
 		testing.expectf(t, r.code == 5, "file bad JSON %q expected exit 5, got %d (out=%q err=%q)", bad, r.code, r.stdout, r.stderr)
 	}
+
+	// Valid NDJSON single-element arrays `[1]\n[2]\n` and `["a"]\n["b"]\n` must stay JSON (NOT TOML).
+	for nd_arr in ([?]struct{ src, want: string }{
+		{"[1]\n[2]\n", "[1]\n[2]\n"},
+		{"[\"a\"]\n[\"b\"]\n", "[\"a\"]\n[\"b\"]\n"},
+	}) {
+		rp := invoke_pipe_stdin_p1(t, {"-c", "."}, transmute([]u8)nd_arr.src)
+		defer run_out_destroy(&rp)
+		testing.expect_value(t, rp.code, 0)
+		testing.expect_value(t, rp.stdout, nd_arr.want)
+
+		rs := invoke_str({"-c", "."}, nd_arr.src)
+		defer run_out_destroy(&rs)
+		testing.expect_value(t, rs.code, 0)
+		testing.expect_value(t, rs.stdout, nd_arr.want)
+	}
+
+	// Chunked `---` YAML pipe (`"-"` then `"--\na: 1\n"`) does not prematurely lock onto JSON.
+	{
+		sync.mutex_guard(&pipe_stdin_lock)
+		r_fd, w_fd, perr := os.pipe()
+		testing.expect(t, perr == nil && r_fd != nil && w_fd != nil)
+		if perr == nil && r_fd != nil && w_fd != nil {
+			Chunk_Ctx :: struct { w: ^os.File }
+			cctx := Chunk_Ctx{w = w_fd}
+			th := thread.create_and_start_with_data(&cctx, proc(raw: rawptr) {
+				c := (^Chunk_Ctx)(raw)
+				_, _ = os.write(c.w, transmute([]u8)string("-"))
+				time.sleep(15 * time.Millisecond)
+				_, _ = os.write(c.w, transmute([]u8)string("--\na: 1\n"))
+				_ = os.close(c.w)
+			})
+			prev_stdin := os.stdin
+			os.stdin = r_fd
+			ob := strings.builder_make(); defer strings.builder_destroy(&ob)
+			eb := strings.builder_make(); defer strings.builder_destroy(&eb)
+			code := cli.run_cli({"-c", ".a"}, nil, strings.to_writer(&ob), strings.to_writer(&eb), false, false, context.allocator)
+			os.stdin = prev_stdin
+			_ = os.close(r_fd)
+			thread.join(th)
+			thread.destroy(th)
+			testing.expect_value(t, code, 0)
+			testing.expect_value(t, strings.to_string(ob), "1\n")
+		}
+	}
+
+	// Probed stdin pipe `halt` (exit 0) and `halt_error(3)` (exit 3) on YAML input.
+	{
+		rh0 := invoke_pipe_stdin_p1(t, {"-c", "halt"}, transmute([]u8)string("a: 1\n"))
+		defer run_out_destroy(&rh0)
+		testing.expect_value(t, rh0.code, 0)
+		testing.expect_value(t, rh0.stdout, "")
+
+		rh3 := invoke_pipe_stdin_p1(t, {"-c", `"boom" | halt_error(3)`}, transmute([]u8)string("a: 1\n"))
+		defer run_out_destroy(&rh3)
+		testing.expect_value(t, rh3.code, 3)
+		testing.expect(t, strings.contains(rh3.stderr, "boom"), rh3.stderr)
+	}
+
+	// `--sample` probes YAML on stdin/extensionless inputs cleanly.
+	{
+		rsmp := invoke_str({"--sample", "1", "-c", ".a"}, "a: 1\n")
+		defer run_out_destroy(&rsmp)
+		testing.expect_value(t, rsmp.code, 0)
+		testing.expect_value(t, rsmp.stdout, "1\n")
+	}
+
+	// >8 KiB multibyte UTF-8 XML piped stdin probes cleanly without splitting a UTF-8 rune.
+	{
+		buf := make([dynamic]u8, 0, 10000)
+		defer delete(buf)
+		append(&buf, "<root><v>")
+		for len(buf) < 8191 {
+			append(&buf, 'x')
+		}
+		append(&buf, "€€</v></root>")
+		rxml := invoke_pipe_stdin_p1(t, {"-c", ".root.v | length"}, buf[:])
+		defer run_out_destroy(&rxml)
+		testing.expect_value(t, rxml.code, 0)
+		testing.expect(t, strings.trim_space(rxml.stdout) != "", rxml.stdout)
+	}
 }
 
 @(test)
@@ -380,6 +463,45 @@ p1_stream_errors_inband_ndjson_and_piped_stdin :: proc(t: ^testing.T) {
 		defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect(t, strings.contains(r.stdout, "[\"Unfinished JSON term"), r.stdout)
+	}
+
+	// 6. `.ndjson` file with `--stream-errors` (no explicit `--from ndjson` or `--skip-bad`) stays in record-framed mode.
+	{
+		r := invoke({"--stream-errors", "-c", ".a", path})
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 5)
+		lines := strings.split_lines(strings.trim_space(r.stdout))
+		defer delete(lines)
+		testing.expect_value(t, len(lines), 3)
+		if len(lines) == 3 {
+			testing.expect_value(t, lines[0], "1")
+			testing.expect(t, strings.contains(lines[1], "\"record\":2") && strings.contains(lines[1], "\"problem\":{"), lines[1])
+			testing.expect_value(t, lines[2], "2")
+		}
+	}
+
+	// 7. `--from json-seq --stream-errors` emits NDJSON error envelopes (no 0x1E) unless output framing is JSON-seq (`--to json-seq`).
+	{
+		seq_mixed := "\x1e{\"a\":1}\n\x1e{broken\n\x1e{\"a\":2}\n"
+		r_nd := invoke_pipe_stdin_p1(t, {"--from", "json-seq", "--stream-errors", "-c", "."}, transmute([]u8)seq_mixed)
+		defer run_out_destroy(&r_nd)
+		testing.expect_value(t, r_nd.code, 5)
+		testing.expect(t, !strings.contains(r_nd.stdout, "\x1e"), r_nd.stdout)
+		testing.expect(t, strings.contains(r_nd.stdout, "\"record\":2") && strings.contains(r_nd.stdout, "\"problem\":{"), r_nd.stdout)
+
+		r_seq := invoke_pipe_stdin_p1(t, {"--from", "json-seq", "--stream-errors", "--to", "json-seq", "-c", "."}, transmute([]u8)seq_mixed)
+		defer run_out_destroy(&r_seq)
+		testing.expect_value(t, r_seq.code, 5)
+		testing.expect(t, strings.contains(r_seq.stdout, "\x1e{\"record\":2"), r_seq.stdout)
+	}
+
+	// 8. `--sample` + `--stream-errors` on NDJSON emits in-band error envelopes for bad records.
+	{
+		r := invoke({"--sample", "2", "--seed", "1", "--stream-errors", "-c", ".", path})
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 5)
+		testing.expect(t, strings.contains(r.stdout, "\"record\":2") && strings.contains(r.stdout, "\"problem\":{"), r.stdout)
+		testing.expect(t, strings.contains(r.stdout, "{\"a\":1}") && strings.contains(r.stdout, "{\"a\":2}"), r.stdout)
 	}
 }
 

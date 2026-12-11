@@ -300,6 +300,7 @@ repl_render_doc :: proc(
 	defer delete(scratch)
 	rs: Render_Scratch
 	render_scratch_init(&rs, balloc)
+	rs.err_alloc = alloc
 	defer render_scratch_destroy(&rs)
 
 	for {
@@ -314,16 +315,16 @@ repl_render_doc :: proc(
 			break
 		}
 		nul_err := false
-		nf_err := ""
-		rst, _ := render_value_to_emitter(&h, item, cfg, nil, &scratch, emit, false, &nul_err, &rs, &nf_err, alloc)
+		rst, _ := render_value_to_emitter(&h, item, cfg, nil, &scratch, emit, false, &nul_err, &rs)
 		query.release(&h, item)
 		if rst != .Ok {
 			if bguard != nil && sync.atomic_load(&bguard.exceeded) != 0 {
-				if nf_err != "" { delete(nf_err, alloc) }
 				return strings.clone("memory limit exceeded (--max-memory)", alloc)
 			}
-			if nf_err != "" {
-				return nf_err
+			if rs.nf_err != "" {
+				err := rs.nf_err
+				rs.nf_err = ""
+				return err
 			}
 			if nul_err {
 				return strings.clone("Cannot output string containing NUL byte with --raw-output0", alloc)
@@ -579,6 +580,46 @@ repl_load_inputs :: proc(
 }
 
 @(private = "file")
+Repl_Emit_Guard_Ctx :: struct {
+	cfg:       Render_Config,
+	nf_err:    string,
+	err_alloc: runtime.Allocator,
+}
+
+@(private = "file")
+repl_guarded_value_emit :: proc(
+	ctx: rawptr,
+	w: ^Query_Worker,
+	v: query.Value,
+	_: engine.Record_Meta,
+	emit: engine.Emitter,
+	_: string,
+	_: bool,
+	_: bool,
+) -> engine.Exec_Error {
+	gc := (^Repl_Emit_Guard_Ctx)(ctx)
+	rs: Render_Scratch
+	render_scratch_init(&rs, w.alloc)
+	rs.err_alloc = gc.err_alloc
+	defer render_scratch_destroy(&rs)
+	st, stopped := render_value_to_emitter(&w.h, v, &gc.cfg, nil, &w.buf, emit, false, &w.nul_err, &rs)
+	if stopped {
+		return .Stopped
+	}
+	if st != .Ok {
+		if rs.nf_err != "" {
+			if gc.nf_err == "" {
+				gc.nf_err = rs.nf_err
+				rs.nf_err = ""
+			}
+			return .Write_Error
+		}
+		return .Tainted if w.h.tainted else .Write_Error
+	}
+	return .None
+}
+
+@(private = "file")
 repl_eval_cached_entry :: proc(
 	o: ^Options,
 	entry: ^Serve_Cache_Entry,
@@ -590,6 +631,12 @@ repl_eval_cached_entry :: proc(
 	balloc: runtime.Allocator,
 	alloc: runtime.Allocator,
 ) -> (err_msg: string) {
+	guard_json_out := !o.has_to || (o.to_render == .None && o.to_spec == engine.spec_of_id(.Json))
+	guard_nf := guard_json_out && (.Non_Finite not_in o.json_tolerate)
+	gctx := Repl_Emit_Guard_Ctx{
+		cfg       = {compact = true, join = true, guard_non_finite = guard_nf},
+		err_alloc = alloc,
+	}
 	for &inp in inputs {
 		ro := read_opts_of(o, inp.sp, nil)
 		if eval_budget.memory > 0 {
@@ -609,7 +656,7 @@ repl_eval_cached_entry :: proc(
 				budget_exceeded = &bguard.exceeded if bguard != nil else nil,
 				vars            = svars,
 				build_config    = BUILD_CONFIG,
-				hooks           = {worker_setup = serve_jq_worker_setup},
+				hooks           = {ctx = &gctx, worker_setup = serve_jq_worker_setup, value_emit = repl_guarded_value_emit if guard_json_out else nil},
 			}, balloc)
 			defer stury.jq_run_result_destroy(&jres)
 			qerr = jres.err
@@ -623,6 +670,7 @@ repl_eval_cached_entry :: proc(
 				read    = ro,
 				budget  = eval_budget,
 				framing = inp.fr,
+				hooks   = {ctx = &gctx, value_emit = repl_guarded_value_emit if guard_json_out else nil},
 			}, balloc)
 			qerr = jpres.err
 			read_err = jpres.read_err
@@ -631,6 +679,7 @@ repl_eval_cached_entry :: proc(
 				read    = ro,
 				budget  = eval_budget,
 				framing = inp.fr,
+				hooks   = {ctx = &gctx, value_emit = repl_guarded_value_emit if guard_json_out else nil},
 			}, balloc)
 			defer stury.sql_eval_result_destroy(&sres)
 			qerr = sres.err
@@ -641,6 +690,11 @@ repl_eval_cached_entry :: proc(
 			}
 		case .Schema:
 			return strings.clone("internal error: unexpected schema cache entry", alloc)
+		}
+
+		if gctx.nf_err != "" {
+			if msg_owned { delete(msg, alloc) }
+			return gctx.nf_err
 		}
 
 		if col.oom || (bguard != nil && sync.atomic_load(&bguard.exceeded) != 0) {

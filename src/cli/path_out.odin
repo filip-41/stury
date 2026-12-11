@@ -2,7 +2,10 @@ package cli
 
 import "core:fmt"
 import "core:strings"
+import "core:sync"
+import "stury:engine"
 import "stury:lib/core/tape"
+import "stury:lib/query"
 
 // Formats reconstructed `tape.Node_Path` origins in copy-pasteable query dialects
 // (`--path-out jq|jsonpath|xpath|css`).
@@ -11,34 +14,15 @@ import "stury:lib/core/tape"
 PATH_OUT_HEX := "0123456789abcdef"
 
 @(private = "file")
-write_json_key_escaped :: proc(b: ^strings.Builder, s: string) {
+write_quoted_escaped :: proc(b: ^strings.Builder, s: string, quote: u8) {
 	for i := 0; i < len(s); i += 1 {
 		c := s[i]
-		switch c {
-		case '"':  strings.write_string(b, `\"`)
-		case '\\': strings.write_string(b, `\\`)
-		case '\b': strings.write_string(b, `\b`)
-		case '\f': strings.write_string(b, `\f`)
-		case '\n': strings.write_string(b, `\n`)
-		case '\r': strings.write_string(b, `\r`)
-		case '\t': strings.write_string(b, `\t`)
-		case:
-			if c < 0x20 {
-				esc := [6]u8{'\\', 'u', '0', '0', PATH_OUT_HEX[(c >> 4) & 0xF], PATH_OUT_HEX[c & 0xF]}
-				strings.write_bytes(b, esc[:])
-			} else {
-				strings.write_byte(b, c)
-			}
+		if c == quote {
+			strings.write_byte(b, '\\')
+			strings.write_byte(b, quote)
+			continue
 		}
-	}
-}
-
-@(private = "file")
-write_single_quoted_escaped :: proc(b: ^strings.Builder, s: string) {
-	for i := 0; i < len(s); i += 1 {
-		c := s[i]
 		switch c {
-		case '\'': strings.write_string(b, `\'`)
 		case '\\': strings.write_string(b, `\\`)
 		case '\b': strings.write_string(b, `\b`)
 		case '\f': strings.write_string(b, `\f`)
@@ -191,7 +175,7 @@ format_path_out :: proc(b: ^strings.Builder, dialect: Path_Out_Dialect, path: ^t
 				} else {
 					if !started { strings.write_byte(b, '.') }
 					strings.write_string(b, `["`)
-					write_json_key_escaped(b, k)
+					write_quoted_escaped(b, k, '"')
 					strings.write_string(b, `"]`)
 				}
 				started = true
@@ -210,7 +194,7 @@ format_path_out :: proc(b: ^strings.Builder, dialect: Path_Out_Dialect, path: ^t
 					strings.write_string(b, a)
 				} else {
 					strings.write_string(b, `["`)
-					write_json_key_escaped(b, a)
+					write_quoted_escaped(b, a, '"')
 					strings.write_string(b, `"]`)
 				}
 				started = true
@@ -228,7 +212,7 @@ format_path_out :: proc(b: ^strings.Builder, dialect: Path_Out_Dialect, path: ^t
 					strings.write_string(b, k)
 				} else {
 					strings.write_string(b, "['")
-					write_single_quoted_escaped(b, k)
+					write_quoted_escaped(b, k, '\'')
 					strings.write_string(b, "']")
 				}
 			case .Index:
@@ -238,7 +222,7 @@ format_path_out :: proc(b: ^strings.Builder, dialect: Path_Out_Dialect, path: ^t
 			case .Attribute:
 				a := tape.node_path_seg_key(path, seg)
 				strings.write_string(b, "['@")
-				write_single_quoted_escaped(b, a)
+				write_quoted_escaped(b, a, '\'')
 				strings.write_string(b, "']")
 			}
 		}
@@ -328,4 +312,109 @@ format_path_out :: proc(b: ^strings.Builder, dialect: Path_Out_Dialect, path: ^t
 			strings.write_string(b, ":root")
 		}
 	}
+}
+
+@(private)
+path_out_needs_siblings :: #force_inline proc "contextless" (dialect: Path_Out_Dialect) -> bool {
+	return dialect == .Xpath || dialect == .Css
+}
+
+@(private = "file")
+append_each_join_label :: proc(b: ^strings.Builder, label: string, color: bool) {
+	if label == "" { return }
+	if color {
+		strings.write_string(b, "\e[35m")
+		strings.write_string(b, label)
+		strings.write_string(b, "\e[0m:")
+	} else {
+		strings.write_string(b, label)
+		strings.write_byte(b, ':')
+	}
+}
+
+@(private)
+emit_path_only_value :: proc(
+	h: ^query.Heap,
+	v: query.Value,
+	dialect: Path_Out_Dialect,
+	cfg: ^Render_Config,
+	each_join: string,
+	path_scratch: ^tape.Node_Path,
+	path_sb: ^strings.Builder,
+	buf: ^[dynamic]u8,
+	emit: engine.Emitter,
+) -> (stopped: bool, oom: bool) {
+	if path_sb.buf.allocator.procedure == nil {
+		path_sb.buf.allocator = h.allocator
+	}
+	path_ok, perr := query.value_origin_path(h, v, path_scratch, count_siblings = path_out_needs_siblings(dialect))
+	if perr != nil {
+		return false, true
+	}
+	format_path_out(path_sb, dialect, path_scratch, path_ok)
+	clear(buf)
+	if each_join != "" {
+		if cfg.color {
+			append(buf, "\e[35m")
+			append(buf, each_join)
+			append(buf, "\e[0m:")
+		} else {
+			append(buf, each_join)
+			append(buf, ':')
+		}
+	}
+	append(buf, strings.to_string(path_sb^))
+	if cfg.raw0 {
+		append(buf, 0)
+	} else if !cfg.join {
+		append(buf, '\n')
+	}
+	if !engine.emit_bytes(emit, buf[:]) {
+		return true, false
+	}
+	return false, false
+}
+
+@(private)
+build_provenance_prefix :: proc(
+	h: ^query.Heap,
+	v: query.Value,
+	o: ^Options,
+	cfg: ^Render_Config,
+	each_join, file, norm_path: string,
+	fb_pl: tape.Place,
+	rec_index: u64,
+	rec_is_framed: bool,
+	prefix_sb, path_sb: ^strings.Builder,
+	path_scratch: ^tape.Node_Path,
+	used_fallback: ^i32 = nil,
+) -> (prefix: []u8, oom: bool) {
+	strings.builder_reset(prefix_sb)
+	append_each_join_label(prefix_sb, each_join, cfg.color)
+	if o.where_mode {
+		disp_file := "" if (o.each && o.no_filename) else file
+		if pl, pok := query.value_place(h, v); pok {
+			where_prefix(prefix_sb, disp_file, pl)
+		} else {
+			where_computed_prefix(prefix_sb, disp_file, fb_pl, rec_index, rec_is_framed)
+			if used_fallback != nil {
+				sync.atomic_store(used_fallback, 1)
+			}
+		}
+		if o.path_out != .None {
+			if path_sb.buf.allocator.procedure == nil {
+				path_sb.buf.allocator = h.allocator
+			}
+			path_ok, perr := query.value_origin_path(h, v, path_scratch, count_siblings = path_out_needs_siblings(o.path_out))
+			if perr != nil {
+				return nil, true
+			}
+			format_path_out(path_sb, o.path_out, path_scratch, path_ok)
+			strings.write_string(prefix_sb, strings.to_string(path_sb^))
+			strings.write_byte(prefix_sb, ' ')
+		} else if norm_path != "" {
+			fmt.sbprintf(prefix_sb, "%s ", norm_path)
+		}
+	}
+	return transmute([]u8)strings.to_string(prefix_sb^), false
 }

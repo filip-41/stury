@@ -98,9 +98,10 @@ non_finite_json_flag_and_config :: proc(t: ^testing.T) {
 	testing.expect_value(t, r5.code, 0)
 	testing.expect(t, strings.contains(r5.stdout, "NaN") && strings.contains(r5.stdout, "Infinity"), r5.stdout)
 
-	// Reject --non-finite on non-JSON input.
-	r6 := invoke_str({"--from", "yaml", "--non-finite", "."}, "a: 1\n"); defer run_out_destroy(&r6)
-	testing.expect_value(t, r6.code, 2)
+	// Accept --non-finite on non-JSON inputs (YAML, JSON5, TOML, etc.) so users can opt in to JSON serialization.
+	r6 := invoke_str({"--from", "yaml", "--non-finite", "-c", "."}, "a: .inf\nb: .nan\n"); defer run_out_destroy(&r6)
+	testing.expect_value(t, r6.code, 0)
+	testing.expect_value(t, r6.stdout, "{\"a\":1.7976931348623157e+308,\"b\":null}\n")
 
 	// Project config `non_finite = true` works.
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)

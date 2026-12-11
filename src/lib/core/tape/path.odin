@@ -233,10 +233,10 @@ append_token_key_text :: proc(doc: ^Document, t: Token, text: ^[dynamic]u8, allo
 }
 
 // Reconstructs the structural path from `ROOT` to `target` in `doc` into `out` (cleared first).
-// Handles full and partial containers, tabular rows/tables, markup `#text` keys, and repeated-key siblings.
+// Handles full and partial containers, tabular rows/tables, markup `#text` keys, and optional repeated-key sibling counts.
 // Returns `ok = false` when `target` is out of bounds or unreachable from `ROOT`.
 @(require_results)
-node_path :: proc(doc: ^Document, target: Node_Index, out: ^Node_Path, allocator := context.allocator) -> (ok: bool, err: runtime.Allocator_Error) {
+node_path :: proc(doc: ^Document, target: Node_Index, out: ^Node_Path, allocator := context.allocator, count_siblings := false) -> (ok: bool, err: runtime.Allocator_Error) {
 	if out == nil {
 		return false, nil
 	}
@@ -366,19 +366,22 @@ node_path :: proc(doc: ^Document, target: Node_Index, out: ^Node_Path, allocator
 						if !kok {
 							return false, nil
 						}
-						same_idx, same_tot := 0, 0
-						for sk := cur + 1; sk < end; {
-							sv := sk + 1
-							if sv >= end {
-								break
+						same_idx, same_tot := 1, 1
+						if count_siblings {
+							same_idx, same_tot = 0, 0
+							for sk := cur + 1; sk < end; {
+								sv := sk + 1
+								if sv >= end {
+									break
+								}
+								if sk == k {
+									same_tot += 1
+									same_idx = same_tot
+								} else if doc_same_keys(doc, doc.nodes[sk], doc.nodes[k]) {
+									same_tot += 1
+								}
+								sk = node_after(doc, sv)
 							}
-							if sk == k {
-								same_tot += 1
-								same_idx = same_tot
-							} else if doc_same_keys(doc, doc.nodes[sk], doc.nodes[k]) {
-								same_tot += 1
-							}
-							sk = node_after(doc, sv)
 						}
 						append(&out.segs, Node_Path_Seg{
 							kind           = .Key,

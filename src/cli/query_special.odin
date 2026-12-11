@@ -499,7 +499,7 @@ run_jq_special :: proc(
 					_ = out_stream_flush(osink)
 					_ = print_tape_error(stderr_w, disp, rerr, b, sp, ignoring = true)
 					if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_idx, disp, rerr, rec, sp, alloc, b) }
-					if inband_stream_errors(&file_o) { _ = stream_error_write_bad(osink, rec_idx, disp, rerr, rec, sp, alloc, redact = len(file_o.redact_paths) > 0, seq = file_o.seq, place_src = b) }
+					if inband_stream_errors(&file_o) { _ = stream_error_write_bad(osink, rec_idx, disp, rerr, rec, sp, alloc, redact = len(file_o.redact_paths) > 0, seq = cfg.seq, place_src = b) }
 					continue
 				}
 				rec_loop_close(&it)

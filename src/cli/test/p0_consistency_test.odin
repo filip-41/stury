@@ -2,6 +2,7 @@ package cli_tests
 
 import "core:strings"
 import "core:testing"
+import "stury:cli"
 import "stury:testkit"
 
 @(test)
@@ -177,9 +178,52 @@ p0_4_json5_yaml_non_finite_guard_in_query_mode :: proc(t: ^testing.T) {
 		testing.expect_value(t, rr.code, 5)
 		testing.expect(t, strings.contains(rr.stderr, "at /"), rr.stderr)
 
-		rc := invoke_str({"--from", "json5", "-c", "{v: (.a + 1)}"}, j5_src); defer run_out_destroy(&rc)
+		// Constructed container preserving document-origin non-finite value still reports `/v`.
+		rc := invoke_str({"--from", "json5", "-c", "{v: .a}"}, j5_src); defer run_out_destroy(&rc)
 		testing.expect_value(t, rc.code, 5)
 		testing.expect(t, strings.contains(rc.stderr, "at /v"), rc.stderr)
+
+		// `--sample` preserves document-origin `.Node` values and refuses non-finite without `--non-finite`.
+		rsmp := invoke_str({"--from", "json5", "--sample", "1", "-c", "."}, j5_src); defer run_out_destroy(&rsmp)
+		testing.expect_value(t, rsmp.code, 5)
+		testing.expect(t, strings.contains(rsmp.stderr, "at /a"), rsmp.stderr)
+
+		rsmp_ok := invoke_str({"--from", "json5", "--non-finite", "--sample", "1", "-c", "."}, j5_src); defer run_out_destroy(&rsmp_ok)
+		testing.expect_value(t, rsmp_ok.code, 0)
+		testing.expect_value(t, rsmp_ok.stdout, "{\"a\":1.7976931348623157e+308,\"b\":null}\n")
+
+		// `--repl` refuses document-origin non-finite without `--non-finite` and allows with `--non-finite`.
+		{
+			ob := strings.builder_make(); defer strings.builder_destroy(&ob)
+			eb := strings.builder_make(); defer strings.builder_destroy(&eb)
+			code := cli.run_cli(
+				{"--repl", "--from", "json5", "-c"},
+				transmute([]u8)j5_src,
+				strings.to_writer(&ob),
+				strings.to_writer(&eb),
+				false, false, context.allocator,
+				stderr_is_tty = false,
+				repl_input_override = transmute([]u8)string(".\n:q\n"),
+			)
+			testing.expect_value(t, code, 0)
+			testing.expect_value(t, strings.to_string(ob), "")
+			testing.expect(t, strings.contains(strings.to_string(eb), "non-finite number cannot be spelled in JSON at /a"), strings.to_string(eb))
+		}
+		{
+			ob := strings.builder_make(); defer strings.builder_destroy(&ob)
+			eb := strings.builder_make(); defer strings.builder_destroy(&eb)
+			code := cli.run_cli(
+				{"--repl", "--from", "json5", "--non-finite", "-c"},
+				transmute([]u8)j5_src,
+				strings.to_writer(&ob),
+				strings.to_writer(&eb),
+				false, false, context.allocator,
+				stderr_is_tty = false,
+				repl_input_override = transmute([]u8)string(".\n:q\n"),
+			)
+			testing.expect_value(t, code, 0)
+			testing.expect_value(t, strings.to_string(ob), "{\"a\":1.7976931348623157e+308,\"b\":null}\n")
+		}
 
 		rs := invoke_str({"--from", "json5", "-s", "-c", "."}, j5_src); defer run_out_destroy(&rs)
 		testing.expect_value(t, rs.code, 5)
@@ -214,7 +258,7 @@ p0_4_json5_yaml_non_finite_guard_in_query_mode :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(ryml.stdout, ".inf") && strings.contains(ryml.stdout, ".nan"), ryml.stdout)
 	}
 
-	// 3. YAML non-finite in query mode also fails with exit 5 + JSON Pointer `/a`, matching `fmt`.
+	// 3. YAML and TOML non-finite in query mode also fail with exit 5 + JSON Pointer `/a`, and allow `--non-finite`.
 	{
 		yml_src := "a: .inf\nb: .nan\n"
 		ryq := invoke_str({"--from", "yaml", "-c", "."}, yml_src); defer run_out_destroy(&ryq)
@@ -224,9 +268,21 @@ p0_4_json5_yaml_non_finite_guard_in_query_mode :: proc(t: ^testing.T) {
 		ryf := invoke_str({"fmt", "--from", "yaml", "--to", "json"}, yml_src); defer run_out_destroy(&ryf)
 		testing.expect_value(t, ryf.code, 5)
 		testing.expect(t, strings.contains(ryf.stderr, "non-finite number cannot be spelled in JSON at /a"), ryf.stderr)
+
+		rynf := invoke_str({"--from", "yaml", "--non-finite", "-c", "."}, yml_src); defer run_out_destroy(&rynf)
+		testing.expect_value(t, rynf.code, 0)
+		testing.expect_value(t, rynf.stdout, "{\"a\":1.7976931348623157e+308,\"b\":null}\n")
+
+		rtoml := invoke_str({"--from", "toml", "-c", "."}, "a = inf\nb = nan\n"); defer run_out_destroy(&rtoml)
+		testing.expect_value(t, rtoml.code, 5)
+		testing.expect(t, strings.contains(rtoml.stderr, "non-finite number cannot be spelled in JSON at /a"), rtoml.stderr)
+
+		rtoml_nf := invoke_str({"--from", "toml", "--non-finite", "-c", "."}, "a = inf\nb = nan\n"); defer run_out_destroy(&rtoml_nf)
+		testing.expect_value(t, rtoml_nf.code, 0)
+		testing.expect_value(t, rtoml_nf.stdout, "{\"a\":1.7976931348623157e+308,\"b\":null}\n")
 	}
 
-	// 4. Pure jq 1.8.2 `nan`/`infinite` builtins keep jq semantics (exit 0).
+	// 4. Pure jq 1.8.2 `nan`/`infinite` builtins keep jq semantics (exit 0) across `-n`, YAML, and JSON5 inputs.
 	{
 		rnan := invoke_str({"-n", "-c", "nan"}, ""); defer run_out_destroy(&rnan)
 		testing.expect_value(t, rnan.code, 0)
@@ -235,6 +291,14 @@ p0_4_json5_yaml_non_finite_guard_in_query_mode :: proc(t: ^testing.T) {
 		rinf := invoke_str({"-n", "-c", "infinite"}, ""); defer run_out_destroy(&rinf)
 		testing.expect_value(t, rinf.code, 0)
 		testing.expect_value(t, rinf.stdout, "1.7976931348623157e+308\n")
+
+		ry_nan := invoke_str({"--from", "yaml", "-c", "nan"}, "a: 1\n"); defer run_out_destroy(&ry_nan)
+		testing.expect_value(t, ry_nan.code, 0)
+		testing.expect_value(t, ry_nan.stdout, "null\n")
+
+		rj5_inf := invoke_str({"--from", "json5", "-c", "infinite"}, "{a: 1}"); defer run_out_destroy(&rj5_inf)
+		testing.expect_value(t, rj5_inf.code, 0)
+		testing.expect_value(t, rj5_inf.stdout, "1.7976931348623157e+308\n")
 	}
 }
 

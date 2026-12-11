@@ -363,7 +363,7 @@ exec_query_dups_first :: proc(
 					_ = out_stream_flush(osink)
 					_ = print_tape_error(stderr_w, disp, rerr, b, sp, ignoring = true)
 					if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, disp, rerr, rec, sp, alloc, b) }
-					if inband_stream_errors(o) { _ = stream_error_write_bad(osink, rec_no, disp, rerr, rec, sp, alloc, redact = len(o.redact_paths) > 0, seq = o.seq, place_src = b) }
+					if inband_stream_errors(o) { _ = stream_error_write_bad(osink, rec_no, disp, rerr, rec, sp, alloc, redact = len(o.redact_paths) > 0, seq = cfg.seq, place_src = b) }
 					continue
 				}
 				return {err = .Read_Error, read_err = rerr, bad_records = res.bad_records}
@@ -375,7 +375,7 @@ exec_query_dups_first :: proc(
 					_ = out_stream_flush(osink)
 					_ = print_tape_error(stderr_w, disp, berr, rec, sp, ignoring = true, place_src = b, place_off = rinfo.lo)
 					if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, disp, berr, rec, sp, alloc, b, rinfo.lo) }
-					if inband_stream_errors(o) { _ = stream_error_write_bad(osink, rec_no, disp, berr, rec, sp, alloc, redact = len(o.redact_paths) > 0, seq = o.seq, place_src = b, place_off = rinfo.lo) }
+					if inband_stream_errors(o) { _ = stream_error_write_bad(osink, rec_no, disp, berr, rec, sp, alloc, redact = len(o.redact_paths) > 0, seq = cfg.seq, place_src = b, place_off = rinfo.lo) }
 					continue
 				}
 				if f, is_f := berr.(tape.Fault); is_f && f.at != tape.NO_BYTE {
@@ -456,11 +456,6 @@ exec_query_on_bytes :: proc(
 	cfg.target_facts = target_facts_of(o, cfg)
 	cfg.watch_dropped_facts = watch_facts_for(o, cfg, sp, aux_set_source_facts(sh))
 	cfg.guard_non_finite = .Non_Finite not_in o.json_tolerate
-	if fe_nf, ok_nf := engine.entry_of_spec(sp); ok_nf {
-		cfg.guard_double_nf = cfg.guard_non_finite && fe_nf.id != .Json && fe_nf.id != .Jsonc
-	} else {
-		cfg.guard_double_nf = false
-	}
 	ex := cw_extra(worker)
 	ex.file_name = disp
 	ex.cur_src = b
@@ -597,7 +592,7 @@ exec_query_on_bytes :: proc(
 		return qc.skip_active
 	}
 	if bad_ctx != nil {
-		bad_ctx^ = {qw = qw, osink = osink, display = disp, src = b, sp = sp, fr = eff_fr, ignoring = true, skip_active = skip_active, stream_errors = inband_stream_errors(o), seq = o.seq, redact = len(o.redact_paths) > 0, stderr_w = stderr_w, alloc = alloc}
+		bad_ctx^ = {qw = qw, osink = osink, display = disp, src = b, sp = sp, fr = eff_fr, ignoring = true, skip_active = skip_active, stream_errors = inband_stream_errors(o), seq = cfg.seq, redact = len(o.redact_paths) > 0, stderr_w = stderr_w, alloc = alloc}
 	}
 	eff_emit := select_direct_emit(sh, cfg, osink, emit, use_direct)
 	if use_static_tab {
