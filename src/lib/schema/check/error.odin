@@ -48,12 +48,16 @@ Compile_Error :: struct {
 }
 
 // `dups` and `budget` as in `tape.Options`. `scratch` holds what a check frees before it returns. With a sink, a failed
-// `oneOf` or `anyOf` is one entry at its keyword, and `arm_errors` adds the errors of each of its failed arms.
+// `oneOf` or `anyOf` is one entry at its keyword; `arm_errors` adds the errors of every failed arm, and `best_match`
+// scores each failed arm to report only the closest matching branch's failures. `skip_formats` exempts listed string
+// formats from format assertion.
 Options :: struct {
-	dups:       tape.Duplicates,
-	arm_errors: bool,
-	budget:     tape.Budget,
-	scratch:    runtime.Allocator,
+	dups:         tape.Duplicates,
+	arm_errors:   bool,
+	best_match:   bool,
+	skip_formats: rules.String_Formats,
+	budget:       tape.Budget,
+	scratch:      runtime.Allocator,
 }
 
 sink_init :: proc(s: ^Sink, allocator := context.allocator) {

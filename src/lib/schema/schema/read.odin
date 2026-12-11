@@ -39,6 +39,7 @@ Anchor_Site :: struct {
 Pending :: struct {
 	node:     rules.Node_Index,
 	uri:      string,
+	raw_ref:  string,
 	site:     Site,
 	keyword:  string,
 	path:     []tape.Step,
@@ -49,14 +50,16 @@ Pending :: struct {
 
 @(private)
 Reader :: struct {
-	d:           ^rules.Description,
-	res:         ^Resolver,
-	arena:       mem.Dynamic_Arena,
-	scratch:     runtime.Allocator,
-	err_alloc:   runtime.Allocator,
-	sources:     [dynamic]^tape.Document,
-	source_uris: [dynamic]string,
-	loaded:      map[string]int,
+	d:              ^rules.Description,
+	res:            ^Resolver,
+	arena:          mem.Dynamic_Arena,
+	scratch:        runtime.Allocator,
+	err_alloc:      runtime.Allocator,
+	sources:        [dynamic]^tape.Document,
+	source_uris:    [dynamic]string,
+	source_parent:  [dynamic]int,
+	current_source: int,
+	loaded:         map[string]int,
 	memo:      map[Site]rules.Node_Index,
 	resources: map[string]Scope,
 	anchors:   map[string]Anchor_Site,
@@ -125,7 +128,7 @@ read :: proc(doc: ^tape.Document, node: tape.Node_Index, res: ^Resolver, allocat
 	defer mem.dynamic_arena_destroy(&r.arena)
 	r.scratch = mem.dynamic_arena_allocator(&r.arena)
 
-	r.sources.allocator, r.source_uris.allocator, r.pending.allocator, r.path.allocator, r.frames.allocator = r.scratch, r.scratch, r.scratch, r.scratch, r.scratch
+	r.sources.allocator, r.source_uris.allocator, r.source_parent.allocator, r.pending.allocator, r.path.allocator, r.frames.allocator = r.scratch, r.scratch, r.scratch, r.scratch, r.scratch, r.scratch
 	r.loaded = make(map[string]int, 8, r.scratch)
 	r.memo = make(map[Site]rules.Node_Index, 32, r.scratch)
 	r.resources = make(map[string]Scope, 8, r.scratch)
@@ -140,6 +143,11 @@ read :: proc(doc: ^tape.Document, node: tape.Node_Index, res: ^Resolver, allocat
 		return {}, {}, false, r.err
 	}
 	if _, uerr := append(&r.source_uris, ""); uerr != nil || r.noted.refused {
+		fail_memory(&r, {}, "")
+		rules.description_destroy(&d)
+		return {}, {}, false, r.err
+	}
+	if _, perr := append(&r.source_parent, -1); perr != nil || r.noted.refused {
 		fail_memory(&r, {}, "")
 		rules.description_destroy(&d)
 		return {}, {}, false, r.err
@@ -264,6 +272,7 @@ Frame :: struct {
 	it_open:    bool,
 	dups:       tape.Duplicates,
 	overridden: bool,
+	alias_uri:  string,
 	keyword:    Keyword,
 	subs:       [dynamic]Sub,
 	next:       int,
@@ -339,9 +348,10 @@ frame_open :: proc(r: ^Reader, sc: Scope, at: tape.Node_Index, i: rules.Node_Ind
 		}
 	}
 	if i == 0 && sc.base != "" { r.d.uri = keep(r, sc.base) }
+	alias_uri := ""
 	if sc.root == at {
 		register_resource(r, sc, sc.base)
-		if starts && retrieved != sc.base { register_resource(r, sc, retrieved) }
+		if starts && retrieved != sc.base && retrieved != "" { alias_uri = retrieved }
 		if r.err.kind != .None { return false }
 	}
 	r.steps += 1
@@ -363,7 +373,7 @@ frame_open :: proc(r: ^Reader, sc: Scope, at: tape.Node_Index, i: rules.Node_Ind
 	if _, aerr := append(&r.frames, Frame{
 		sc = sc, at = at, i = i, path = path,
 		n = {kinds = rules.EVERY_KIND, array = -1, object = -1, resource = sc.resource},
-		sh = sh, it = it, it_open = p == .Found, dups = dups, overridden = overridden,
+		sh = sh, it = it, it_open = p == .Found, dups = dups, overridden = overridden, alias_uri = alias_uri,
 		subs = make([dynamic]Sub, r.scratch), list = make([dynamic]rules.Node_Index, r.scratch),
 	}); aerr != nil {
 		if p == .Found { tape.destroy_children(&it) }
@@ -404,6 +414,9 @@ frame_step :: #force_no_inline proc(r: ^Reader) {
 		if f.it_open { tape.destroy_children(&f.it); f.it_open = false }
 		finish_blocks(r, &f.n, &f.sh)
 		r.d.nodes[f.i] = f.n
+		if f.alias_uri != "" && f.alias_uri not_in r.resources {
+			register_resource(r, f.sc, f.alias_uri)
+		}
 		resize(&r.path, f.path)
 		pop(&r.frames)
 		return

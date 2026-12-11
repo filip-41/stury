@@ -39,23 +39,25 @@ build_schema_opts_key :: proc(
 	sfmt: Serve_Schema_Fmt,
 	draft: Maybe(schema.Draft),
 	format_assert: bool,
+	skip_formats: schema.String_Formats,
 	dups: tape.Duplicates,
 	allow_files: bool,
 	root_dir: string,
 	alloc: runtime.Allocator,
 ) -> string {
 	sb := strings.builder_make(0, 64, alloc)
+	sf_bits := transmute(u32)skip_formats
 	switch sfmt {
 	case .Json, .Yaml:
 		d_int := -1
 		if dv, has_d := draft.?; has_d { d_int = int(dv) }
-		fmt.sbprintf(&sb, "sc:%d:%d:%d:%d:%d", int(sfmt), d_int, 1 if format_assert else 0, int(dups), 1 if allow_files else 0)
+		fmt.sbprintf(&sb, "sc:%d:%d:%d:%x:%d:%d", int(sfmt), d_int, 1 if format_assert else 0, sf_bits, int(dups), 1 if allow_files else 0)
 		if allow_files {
 			strings.write_byte(&sb, ':')
 			strings.write_string(&sb, root_dir)
 		}
 	case .Ddl, .Xsd:
-		fmt.sbprintf(&sb, "sc:%d:%d", int(sfmt), 1 if format_assert else 0)
+		fmt.sbprintf(&sb, "sc:%d:%d:%x", int(sfmt), 1 if format_assert else 0, sf_bits)
 	case .Dtd:
 		fmt.sbprintf(&sb, "sc:%d", int(sfmt))
 	}
@@ -255,7 +257,7 @@ serve_compile_or_get_schema :: proc(
 	err_code, err_msg: string,
 	err_line, err_col: u64,
 ) {
-	opts_key := build_schema_opts_key(sfmt, draft, format_assert, dups, srv.allow_files, srv.root_dir, req_alloc)
+	opts_key := build_schema_opts_key(sfmt, draft, format_assert, srv.o.no_formats, dups, srv.allow_files, srv.root_dir, req_alloc)
 	defer delete(opts_key, req_alloc)
 	kh := fnv1a_u64(.Schema, opts_key, source)
 	if hit, ok := serve_cache_get(&srv.cache, .Schema, opts_key, source, kh); ok {
@@ -272,6 +274,8 @@ serve_compile_or_get_schema :: proc(
 		deny_ctx := Serve_Ref_Deny_Ctx{}
 		rc := Ref_Ctx{
 			dir        = srv.root_dir,
+			index      = &srv.ref_index if srv.allow_files else nil,
+			index_lock = &srv.ref_index_lock if srv.allow_files else nil,
 			default_id = fmt_id,
 			dups       = dups,
 			budget     = budget,
@@ -285,6 +289,7 @@ serve_compile_or_get_schema :: proc(
 		}
 		sopts := schema.Options{
 			format_assert = format_assert,
+			skip_formats  = srv.o.no_formats,
 			reader        = engine.schema_reader(fmt_id),
 			meta          = engine.schema_reader(.Json),
 			loader        = loader,

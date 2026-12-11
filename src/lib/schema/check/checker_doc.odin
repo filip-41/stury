@@ -22,7 +22,7 @@ sub_checker_begin :: proc(
 	nest_depth: int,
 	at_bias: u64,
 ) {
-	_ = checker_start(sub, h.plan, src, format, {dups = h.dups, arm_errors = h.arm_errors, budget = h.budget, scratch = h.scratch}, sink, memo, h.allocator, h.scratch, h.mem_budget, ctx)
+	_ = checker_start(sub, h.plan, src, format, {dups = h.dups, arm_errors = h.arm_errors, best_match = h.best_match, skip_formats = h.skip_formats, budget = h.budget, scratch = h.scratch}, sink, memo, h.allocator, h.scratch, h.mem_budget, ctx)
 	sub.xml_ext, sub.judge_dups, sub.in_doc_group = xml_ext, h.judge_dups, h.in_doc_group
 	sub.steps_used, sub.nodes_seen = h.steps_used, h.nodes_seen
 	sub.quiet, sub.no_factor = quiet, no_factor

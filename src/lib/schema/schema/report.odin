@@ -121,6 +121,12 @@ clone_nonempty :: #force_inline proc(s: string, allocator: runtime.Allocator) ->
 
 @(private = "file", require_results)
 error_message_parts :: proc "contextless" (e: check.Check_Error) -> (prefix, detail: string, quoted: bool) {
+	if e.kind == .No_Arm && e.expected != "" {
+		if e.keyword == "oneOf" {
+			return "value did not match any branch of oneOf; closest: ", e.expected, false
+		}
+		return "value did not match any branch of anyOf; closest: ", e.expected, false
+	}
 	if e.kind == .Not_Allowed && e.keyword == "check" && e.expected != "" {
 		return "check constraint failed: ", e.expected, false
 	}

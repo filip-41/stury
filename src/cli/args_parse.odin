@@ -10,6 +10,33 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/schema"
 import "stury:stury"
 
+@(private = "file")
+SCHEMA_FORMAT_LIST :: "date-time, date, time, duration, email, idn-email, hostname, idn-hostname, ipv4, ipv6, uri, uri-reference, iri, iri-reference, uri-template, uuid, json-pointer, relative-json-pointer, regex"
+
+@(private = "file")
+parse_no_format_list :: proc(raw: string, out: ^schema.String_Formats, a: runtime.Allocator) -> string {
+	s := strings.trim_space(raw)
+	if s == "" {
+		return fmt.aprintf("--no-format takes a comma-separated list of format names (valid: %s)", SCHEMA_FORMAT_LIST, allocator = a)
+	}
+	rest := s
+	for {
+		comma := strings.index_byte(rest, ',')
+		part := strings.trim_space(rest if comma < 0 else rest[:comma])
+		if part == "" {
+			return fmt.aprintf("empty format name in --no-format %q (valid: %s)", raw, SCHEMA_FORMAT_LIST, allocator = a)
+		}
+		fm := schema.format_of(part)
+		if fm == .None {
+			return invalid_choice_err("unknown --no-format", part, SCHEMA_FORMAT_LIST, schema.format_names(), a)
+		}
+		out^ += {fm}
+		if comma < 0 { break }
+		rest = rest[comma + 1:]
+	}
+	return ""
+}
+
 @(private)
 choice_idx :: proc(val: string, choices: []string) -> (int, bool) {
 	for c, i in choices {
@@ -40,7 +67,7 @@ opt_arity :: proc(flag: string, cmd := Command.Run, schema_verb := Schema_Verb.N
 	case "--indent", "--max-depth", "--max-memory", "--max-steps", "--max-nodes", "--expansion-limit", "--threads",
 	     "--from", "--to", "--dups", "--quarantine", "--plan-out", "--plan-file", "--path-out", "-L", "--library-path",
 	     "-g", "--glob", "--files-from", "--config", "--baseline-root",
-	     "--schema", "--schema-ref", "--schema-draft", "--max-errors", "--report", "--baseline", "--update-baseline", "--package", "--redact",
+	     "--schema", "--schema-ref", "--schema-draft", "--no-format", "--max-errors", "--report", "--baseline", "--update-baseline", "--package", "--redact",
 	     "--filter", "--seed", "--count", "--sample", "--old-schema", "--new-schema", "--compat", "--key", "--with",
 	     "--delimiter", "--comment", "--out-delimiter", "--out-comment", "--xml-arrays", "--yaml-schema", "--sheet",
 	     "--root", "--xpath-ns", "--xinclude-base", "--compress", "--compress-level", "--decompress", "--zstd-dict", "--encoding", "--patch", "--merge-patch", "--edit-docs",
@@ -471,7 +498,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	   name != "max-steps" && name != "max-memory" && name != "max-depth" &&
 	   name != "max-nodes" && name != "expansion-limit" && name != "config" &&
 	   name != "no-config" && name != "schema-ref" && name != "schema-draft" &&
-	   name != "format-assert" && name != "library-path" {
+	   name != "format-assert" && name != "no-format" && name != "library-path" {
 		o.non_serve_flag_seen = true
 	}
 	switch name {
@@ -653,6 +680,11 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		o.schema_ref = val; o.cli_set += {.Schema_Ref}
 	case "filter":              o.check_filter = val
 	case "format-assert":       o.format_assert = true; o.cli_set += {.Format_Assert}
+	case "no-format":
+		if nerr := parse_no_format_list(val, &o.no_formats, a); nerr != "" {
+			return nerr
+		}
+		o.cli_set += {.No_Format}
 	case "package":             o.schema_package, o.schema_package_set = val, true
 	case "ranges":              o.ranges = true
 	case "invalid":             o.invalid = true

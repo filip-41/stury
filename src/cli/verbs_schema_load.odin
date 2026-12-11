@@ -6,6 +6,7 @@ import "core:io"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
+import "core:sync"
 import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/schema/ddl"
@@ -18,6 +19,8 @@ import "stury:lib/schema/xsd"
 Ref_Ctx :: struct {
 	dir:             string,
 	mounts:          []Schema_Ref_Map,
+	index:           ^Schema_Ref_Index,
+	index_lock:      ^sync.Mutex,
 	default_id:      engine.Format_Id,
 	dups:            tape.Duplicates,
 	budget:          tape.Budget,
@@ -143,16 +146,44 @@ schema_vfs_resolve_uri :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allocat
 			return j, m.dir, true, true
 		}
 	}
-	if !strings.has_prefix(clean_uri, "file://") && strings.contains(clean_uri, "://") {
+	u_scheme, u_has_scheme := schema.uri_scheme(clean_uri)
+	is_win_drive := ODIN_OS == .Windows && len(u_scheme) == 1 && len(clean_uri) >= 2 && clean_uri[1] == ':'
+	is_non_file_uri := u_has_scheme && !is_win_drive && !strings.equal_fold(u_scheme, "file")
+	if is_non_file_uri {
+		if rc.index != nil {
+			if hit, hok := schema_ref_index_lookup(rc.index, rc.index_lock, rc.dir, clean_uri, rc.dups, rc.budget, rc.yaml_schema, rc.yaml_schema_set, alloc); hok {
+				return hit, rc.dir, true, true
+			}
+		}
 		return "", "", false, false
 	}
 	path := file_uri_to_path(clean_uri)
+	cand = path
+	cand_owned = false
 	if !filepath.is_abs(path) && rc.dir != "" {
 		j, je := filepath.join({rc.dir, path}, alloc)
 		if je != nil { return "", "", false, false }
-		return j, rc.dir, true, true
+		cand, cand_owned = j, true
 	}
-	return path, rc.dir, false, true
+	if rc.index != nil && !os.exists(cand) {
+		if hit, hok := schema_ref_index_lookup(rc.index, rc.index_lock, rc.dir, clean_uri, rc.dups, rc.budget, rc.yaml_schema, rc.yaml_schema_set, alloc); hok {
+			if cand_owned { delete(cand, alloc) }
+			return hit, rc.dir, true, true
+		}
+		if strings.has_prefix(clean_uri, "file://") && rc.index.root_dir != "" {
+			prefix := rc.index.root_dir
+			if path_is_within(prefix, path) && len(path) > len(prefix) + 1 {
+				rel_id := strings.trim_left(path[len(prefix):], "/\\")
+				if rel_id != "" {
+					if hit, hok := schema_ref_index_lookup(rc.index, rc.index_lock, rc.dir, rel_id, rc.dups, rc.budget, rc.yaml_schema, rc.yaml_schema_set, alloc); hok {
+						if cand_owned { delete(cand, alloc) }
+						return hit, rc.dir, true, true
+					}
+				}
+			}
+		}
+	}
+	return cand, rc.dir, cand_owned, true
 }
 
 @(private)
@@ -362,7 +393,7 @@ sniff_xml_schema_kind :: proc(data: []u8) -> (is_xsd, is_dtd: bool) {
 }
 
 @(private)
-compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, alloc: runtime.Allocator, stdin_override: Maybe([]u8) = nil, ddl_table_out: ^string = nil, strict_ddl_checks := true) -> (^schema.Compiled, Ref_Ctx, bool) {
+compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, alloc: runtime.Allocator, stdin_override: Maybe([]u8) = nil, ddl_table_out: ^string = nil, strict_ddl_checks := true, ref_index: ^Schema_Ref_Index = nil) -> (^schema.Compiled, Ref_Ctx, bool) {
 	if o.schema_ref != "" && !os.is_dir(o.schema_ref) {
 		fmt.wprintf(stderr_w, "stury: error: --schema-ref %s is not a directory\n", o.schema_ref)
 		return nil, {}, false
@@ -410,9 +441,17 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 		schema_r = engine.schema_reader(.Json)
 		default_id = .Json
 	}
+	local_index: Schema_Ref_Index
+	use_index := ref_index
+	if use_index == nil {
+		schema_ref_index_init(&local_index, alloc)
+		use_index = &local_index
+	}
+	defer if ref_index == nil { schema_ref_index_destroy(&local_index) }
 	rc := Ref_Ctx{
 		dir             = dir,
 		mounts          = o.schema_ref_maps[:],
+		index           = use_index,
 		default_id      = default_id,
 		dups            = o.dups,
 		budget          = o.budget,
@@ -432,6 +471,7 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 	defer if base_uri_owned { delete(base_uri, alloc) }
 	sopts := schema.Options{
 		format_assert = o.format_assert,
+		skip_formats  = o.no_formats,
 		reader        = schema_r,
 		meta          = engine.schema_reader(.Json),
 		base          = base_uri,
@@ -532,7 +572,9 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 			return nil, {}, false
 		}
 		c.owns_description = true
-		return c, rc, true
+		out_rc := rc
+		out_rc.index = ref_index
+		return c, out_rc, true
 	}
 	// Only JSON/JSONC/JSON5, YAML, and TOML can carry JSON Schema documents; reject non-schema
 	// XML/HTML/tabular/binary files instead of compiling them into an accept-all empty schema.
@@ -573,6 +615,12 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 			err_path = cerr.file
 			err_data = nil
 			err_fs_path := file_uri_to_path(cerr.file)
+			err_fs_owned := false
+			if cand_p, _, cand_own, cand_ok := schema_vfs_resolve_uri(&rc, cerr.file, alloc); cand_ok {
+				err_fs_path = cand_p
+				err_fs_owned = cand_own
+			}
+			defer if err_fs_owned { delete(err_fs_path, alloc) }
 			if rf, rok2 := schema_vfs_read_contained(&rc, cerr.file, alloc); rok2 {
 				ref_owned = rf
 				err_data = rf
@@ -606,7 +654,9 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 		fmt.wprintf(stderr_w, "stury: error: schema %s: object contains no recognized JSON Schema keywords (use an empty object or true for an accept-all schema)\n", path)
 		return nil, {}, false
 	}
-	return c, rc, true
+	out_rc := rc
+	out_rc.index = ref_index
+	return c, out_rc, true
 }
 
 @(private = "file")

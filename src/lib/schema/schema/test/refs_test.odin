@@ -6,6 +6,7 @@ import "base:runtime"
 import "core:strings"
 import "core:testing"
 import "stury:lib/core/tape"
+import "stury:lib/schema/check"
 import "stury:lib/schema/schema"
 import "stury:testkit/mock"
 import "stury:testkit/util"
@@ -388,4 +389,96 @@ load_doc_empty_and_partial_documents_are_refused :: proc(t: ^testing.T) {
 	})
 	defer schema.error_destroy(&perr)
 	testing.expect_value(t, perr.kind, schema.Error_Kind.Unsupported)
+}
+
+@(test)
+ref_resolution_chain_diagnostics_and_embedded_id_lookup :: proc(t: ^testing.T) {
+	util.deadline(t)
+	vfs := Mem_Vfs{files = make(map[string]string)}
+	defer delete(vfs.files)
+
+	// 1. Multi-hop missing JSON Pointer target reports full resolution chain: root.json -> common.json -> #/$defs/missing
+	vfs.files["file:///work/common.json"] = `{"$defs":{"present":{"type":"string"}},"properties":{"x":{"$ref":"#/$defs/missing"}}}`
+	_, ptr_err := schema.compile_text(transmute([]u8)string(`{"$ref":"common.json"}`), {
+		reader = reader(),
+		base   = "file:///work/root.json",
+		loader = {load_bytes = vfs_load_bytes, data = &vfs},
+	})
+	defer schema.error_destroy(&ptr_err)
+	testing.expect_value(t, ptr_err.kind, schema.Error_Kind.Bad_Schema)
+	testing.expectf(t, strings.contains(ptr_err.message, "root.json -> common.json -> #/$defs/missing"), "got: %q", ptr_err.message)
+
+	// 2. Missing anchor across a `$id` URI reports the resolution chain with the URI and anchor.
+	vfs.files["https://example.com/common.json"] = `{"$id":"https://example.com/common.json","$defs":{"ok":{"$anchor":"good","type":"integer"}}}`
+	_, anc_err := schema.compile_text(transmute([]u8)string(`{"$id":"https://example.com/root.json","$ref":"https://example.com/common.json#missingAnchor"}`), {
+		reader = reader(),
+		loader = {load_bytes = vfs_load_bytes, data = &vfs},
+	})
+	defer schema.error_destroy(&anc_err)
+	testing.expect_value(t, anc_err.kind, schema.Error_Kind.Bad_Schema)
+	testing.expectf(t, strings.contains(anc_err.message, "https://example.com/root.json -> https://example.com/common.json -> #missingAnchor"), "got: %q", anc_err.message)
+
+	// 3. Missing external `$id` requested from a second-hop schema shows the 3-hop chain.
+	vfs.files["https://example.com/mid.json"] = `{"$id":"https://example.com/mid.json","$ref":"urn:example:missing"}`
+	_, miss_err := schema.compile_text(transmute([]u8)string(`{"$id":"https://example.com/root.json","$ref":"https://example.com/mid.json"}`), {
+		reader = reader(),
+		loader = {load_bytes = vfs_load_bytes, data = &vfs},
+	})
+	defer schema.error_destroy(&miss_err)
+	testing.expect_value(t, miss_err.kind, schema.Error_Kind.Bad_Schema)
+	testing.expectf(t, strings.contains(miss_err.message, "https://example.com/root.json -> https://example.com/mid.json -> urn:example:missing"), "got: %q", miss_err.message)
+
+	// 4. Embedded `$id` fetched via its own URI from a bundle file does not collide with the root's `$id`.
+	vfs.files["https://example.com/sub.json"] = `{"$id":"https://example.com/bundle.json","$defs":{"sub":{"$id":"https://example.com/sub.json","type":"integer","minimum":10}}}`
+	c, berr := schema.compile_text(transmute([]u8)string(`{"$ref":"https://example.com/sub.json"}`), {
+		reader = reader(),
+		loader = {load_bytes = vfs_load_bytes, data = &vfs},
+	})
+	defer schema.destroy(c)
+	testing.expect_value(t, berr.kind, schema.Error_Kind.None)
+	if c != nil {
+		doc_ok, _ := mock.build_text(`15`); defer tape.destroy_document(&doc_ok)
+		r_ok := schema.check_document(c, &doc_ok); defer check.result_destroy(&r_ok)
+		testing.expect(t, r_ok.valid)
+		doc_bad, _ := mock.build_text(`3`); defer tape.destroy_document(&doc_bad)
+		r_bad := schema.check_document(c, &doc_bad); defer check.result_destroy(&r_bad)
+		testing.expect(t, !r_bad.valid)
+	}
+}
+
+@(test)
+skip_formats_exempts_selected_formats_under_format_assert :: proc(t: ^testing.T) {
+	util.deadline(t)
+	src := `{"type":"object","properties":{"email":{"type":"string","format":"email"},"id":{"type":"string","format":"uuid"},"ts":{"type":"string","format":"date-time"}}}`
+	c, err := schema.compile_text(transmute([]u8)src, {
+		reader        = reader(),
+		format_assert = true,
+		skip_formats  = {.Email},
+	})
+	defer schema.destroy(c)
+	testing.expect_value(t, err.kind, schema.Error_Kind.None)
+	if c == nil { return }
+
+	// Bad email is allowed, valid uuid + date-time pass.
+	doc_ok, _ := mock.build_text(`{"email":"not-an-email","id":"550e8400-e29b-41d4-a716-446655440000","ts":"2026-01-02T03:04:05Z"}`)
+	defer tape.destroy_document(&doc_ok)
+	r_ok := schema.check_document(c, &doc_ok); defer check.result_destroy(&r_ok)
+	testing.expect(t, r_ok.valid)
+
+	// Bad uuid is still rejected.
+	doc_bad_uuid, _ := mock.build_text(`{"email":"not-an-email","id":"nope","ts":"2026-01-02T03:04:05Z"}`)
+	defer tape.destroy_document(&doc_bad_uuid)
+	r_bad := schema.check_document(c, &doc_bad_uuid); defer check.result_destroy(&r_bad)
+	testing.expect(t, !r_bad.valid)
+	testing.expect_value(t, r_bad.err.kind, check.Error_Kind.Bad_Format)
+	testing.expect_value(t, r_bad.err.instance_location, "/id")
+
+	// Also verify compile_description respects skip_formats alongside format_assert.
+	c2, err2 := schema.compile_description(c.description, {format_assert = true, skip_formats = {.Email, .Uuid}})
+	defer schema.destroy(c2)
+	testing.expect_value(t, err2.kind, schema.Error_Kind.None)
+	if c2 != nil {
+		r2 := schema.check_document(c2, &doc_bad_uuid); defer check.result_destroy(&r2)
+		testing.expect(t, r2.valid)
+	}
 }

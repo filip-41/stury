@@ -6,6 +6,7 @@ import "core:strings"
 import "core:testing"
 import "stury:lib/core/tape"
 import "stury:lib/schema/check"
+import "stury:lib/schema/rules"
 import "stury:testkit/mock"
 import "stury:testkit/util"
 
@@ -202,4 +203,208 @@ test_basic_errors_under_not_and_if :: proc(t: ^testing.T) {
 		{.Wrong_Kind, "/b", "/then/properties/b/type"},
 		{.Wrong_Kind, "/c/d", "/then/properties/c/properties/d/type"},
 	})
+}
+
+// Discriminated union: branch 0 (`kind: "http"`, requires `kind` + `url`, `timeout` integer >= 1) vs
+// branch 1 (`kind: "file"`, requires `kind` + `path`, `path` string).
+@(private = "file")
+DISCRIMINATED_IR :: `{"root":0,"uri":"",
+"nodes":[
+  {"k":"o","CHOICE":[1,2],"resource":0@},
+  {"k":"o","object":0,"resource":0},
+  {"k":"o","object":1,"resource":0},
+  {"k":"s","const":"http","resource":0},
+  {"k":"s","resource":0},
+  {"k":"i","minimum":"1","resource":0},
+  {"k":"s","const":"file","resource":0},
+  {"k":"s","min_length":1,"resource":0}
+],
+"arrays":[],
+"objects":[
+  {"additional":-1,"keys":-1,"members":[
+    {"name":"kind","node":3,"required":true},
+    {"name":"url","node":4,"required":true},
+    {"name":"timeout","node":5}
+  ]},
+  {"additional":-1,"keys":-1,"members":[
+    {"name":"kind","node":6,"required":true},
+    {"name":"path","node":7,"required":true}
+  ]}
+],
+"anchors":[],"names":[],"bases":[]}`
+
+// With `best_match = true`, a failed `oneOf` or `anyOf` scores candidate branches and reports only the
+// closest branch's near-miss leaf failure(s) alongside `.No_Arm` (whose `expected` names the branch).
+@(test)
+test_best_match_picks_closest_discriminated_branch :: proc(t: ^testing.T) {
+	util.deadline(t)
+	for choice_kw in ([2]string{"one_of", "any_of"}) {
+		kw_ptr := "/oneOf" if choice_kw == "one_of" else "/anyOf"
+		for held in ([?]bool{false, true}) {
+			text1, _ := strings.replace_all(DISCRIMINATED_IR, "CHOICE", choice_kw)
+			defer delete(text1)
+			text, _ := strings.replace_all(text1, "@", `,"unique":true` if held else "")
+			defer delete(text)
+			plan := mock.ir_compile(t, text)
+			defer check.plan_destroy(&plan)
+
+			// Valid input still passes with zero issues under `best_match`.
+			for on_doc in ([?]bool{false, true}) {
+				sink: check.Sink
+				check.sink_init(&sink); defer check.sink_destroy(&sink)
+				r: check.Result
+				if on_doc {
+					doc, _ := mock.build_text(`{"kind":"http","url":"https://example.com","timeout":5}`); defer tape.destroy(&doc)
+					r = check.check_document(&doc, &plan, {best_match = true}, &sink)
+				} else {
+					r = mock.check_text(`{"kind":"http","url":"https://example.com","timeout":5}`, &plan, opts = {best_match = true}, sink = &sink)
+				}
+				defer check.result_destroy(&r)
+				testing.expectf(t, r.valid && len(sink.entries) == 0, "valid input failed: %v", sink.entries)
+			}
+
+			// Near-miss on branch 0 (`timeout: -5`): branch 0 has 1 error, branch 1 has 2 (`kind` const + missing `path`).
+			want_b0 := [?]Want_Entry{
+				{.No_Arm, "", kw_ptr},
+				{.Below_Minimum, "/timeout", strings.concatenate({kw_ptr, "/0/properties/timeout/minimum"}, context.temp_allocator)},
+			}
+			expect_entries(t, &plan, `{"kind":"http","url":"https://example.com","timeout":-5}`, {best_match = true}, want_b0[:])
+
+			// Verify `.No_Arm` carries `expected == "branch 0"` in both stream and doc modes.
+			for on_doc in ([?]bool{false, true}) {
+				sink: check.Sink
+				check.sink_init(&sink); defer check.sink_destroy(&sink)
+				r: check.Result
+				if on_doc {
+					doc, _ := mock.build_text(`{"kind":"http","url":"https://example.com","timeout":-5}`); defer tape.destroy(&doc)
+					r = check.check_document(&doc, &plan, {best_match = true}, &sink)
+				} else {
+					r = mock.check_text(`{"kind":"http","url":"https://example.com","timeout":-5}`, &plan, opts = {best_match = true}, sink = &sink)
+				}
+				defer check.result_destroy(&r)
+				testing.expect_value(t, len(sink.entries), 2)
+				if len(sink.entries) >= 1 {
+					testing.expect_value(t, sink.entries[0].kind, check.Error_Kind.No_Arm)
+					testing.expect_value(t, sink.entries[0].expected, "branch 0")
+				}
+			}
+
+			// Near-miss on branch 1 (`path: ""` too short): branch 1 wins!
+			want_b1 := [?]Want_Entry{
+				{.No_Arm, "", kw_ptr},
+				{.Too_Short, "/path", strings.concatenate({kw_ptr, "/1/properties/path/minLength"}, context.temp_allocator)},
+			}
+			expect_entries(t, &plan, `{"kind":"file","path":""}`, {best_match = true}, want_b1[:])
+
+			// Also verify `check_value` path produces the exact same `best_match` result!
+			{
+				members := [?]rules.Member_Value{
+					{key = "kind", value = rules.Value(string("file"))},
+					{key = "path", value = rules.Value(string(""))},
+				}
+				sink: check.Sink
+				check.sink_init(&sink); defer check.sink_destroy(&sink)
+				rv := check.check_value(rules.Value(members[:]), &plan, {best_match = true}, &sink)
+				defer check.result_destroy(&rv)
+				testing.expect(t, !rv.valid)
+				testing.expect_value(t, len(sink.entries), 2)
+				if len(sink.entries) == 2 {
+					testing.expect_value(t, sink.entries[0].kind, check.Error_Kind.No_Arm)
+					testing.expect_value(t, sink.entries[0].expected, "branch 1")
+					testing.expect_value(t, sink.entries[1].kind, check.Error_Kind.Too_Short)
+					testing.expect_value(t, sink.entries[1].instance_location, "/path")
+				}
+			}
+		}
+	}
+
+	// Root-kind preference: `oneOf: [{type: "string"}, {type: "object", required: ["a","b"], properties: {a: int, b: int}}]`
+	// Given `{"a":"x","b":"y"}`, branch 0 has 1 root Wrong_Kind error while branch 1 has 2 leaf errors;
+	// branch 1 matches the outer object type and must win!
+	root_kind_ir := `{"root":0,"uri":"",
+	"nodes":[
+	  {"k":"nbifsao","one_of":[1,2],"resource":0},
+	  {"k":"s","resource":0},
+	  {"k":"o","object":0,"resource":0},
+	  {"k":"i","resource":0}
+	],
+	"arrays":[],
+	"objects":[{"additional":-1,"keys":-1,"members":[{"name":"a","node":3,"required":true},{"name":"b","node":3,"required":true}]}],
+	"anchors":[],"names":[],"bases":[]}`
+	rk_plan := mock.ir_compile(t, root_kind_ir)
+	defer check.plan_destroy(&rk_plan)
+	expect_entries(t, &rk_plan, `{"a":"x","b":"y"}`, {best_match = true}, {
+		{.No_Arm, "", "/oneOf"},
+		{.Wrong_Kind, "/a", "/oneOf/1/properties/a/type"},
+		{.Wrong_Kind, "/b", "/oneOf/1/properties/b/type"},
+	})
+
+	// `Many_Arms` on `oneOf` is unaffected by `best_match = true`.
+	one_of := choices_plan(t, "0", false)
+	defer check.plan_destroy(&one_of)
+	expect_entries(t, &one_of, `{"a":1,"b":"x"}`, {best_match = true}, {{.Many_Arms, "", "/oneOf"}})
+}
+
+@(test)
+test_skip_formats_exempts_only_listed_formats :: proc(t: ^testing.T) {
+	util.deadline(t)
+	d := rules.Description{root = 0}
+	append(&d.nodes,
+		rules.Node{kinds = {.Object}, array = -1, object = 0},
+		rules.Node{kinds = {.String}, array = -1, object = -1, rules = {format = "email", assert_format = true}},
+		rules.Node{kinds = {.String}, array = -1, object = -1, rules = {format = "uuid", assert_format = true}},
+		rules.Node{kinds = {.String}, array = -1, object = -1, rules = {format = "date-time", assert_format = true}},
+	)
+	members := [?]rules.Member{
+		{name = "email", node = 1},
+		{name = "id", node = 2},
+		{name = "ts", node = 3},
+	}
+	append(&d.objects, rules.Object{members = members[:], additional = rules.NONE, keys = rules.NONE})
+	defer {
+		delete(d.nodes)
+		delete(d.objects)
+	}
+	plan, cerr := check.compile(&d)
+	testing.expect_value(t, cerr.kind, check.Error_Kind.None)
+	defer check.plan_destroy(&plan)
+
+	bad_email := `{"email":"not-an-email","id":"550e8400-e29b-41d4-a716-446655440000","ts":"2026-01-02T03:04:05Z"}`
+	bad_both := `{"email":"not-an-email","id":"not-a-uuid","ts":"2026-01-02T03:04:05Z"}`
+
+	// Without `skip_formats`, bad email fails.
+	for on_doc in ([?]bool{false, true}) {
+		got := entries_of(t, &plan, bad_email, {}, on_doc)
+		testing.expect_value(t, len(got), 1)
+		if len(got) == 1 {
+			testing.expect_value(t, got[0].kind, check.Error_Kind.Bad_Format)
+			testing.expect_value(t, got[0].instance, "/email")
+		}
+	}
+
+	// With `skip_formats = {.Email}`, bad email passes while bad uuid still fails (stream, doc, and value).
+	for on_doc in ([?]bool{false, true}) {
+		sink: check.Sink
+		check.sink_init(&sink); defer check.sink_destroy(&sink)
+		r: check.Result
+		if on_doc {
+			doc, _ := mock.build_text(bad_email); defer tape.destroy(&doc)
+			r = check.check_document(&doc, &plan, {skip_formats = {.Email}}, &sink)
+		} else {
+			r = mock.check_text(bad_email, &plan, opts = {skip_formats = {.Email}}, sink = &sink)
+		}
+		defer check.result_destroy(&r)
+		testing.expectf(t, r.valid && len(sink.entries) == 0, "expected valid with skip_formats={.Email}, got %v", sink.entries)
+	}
+	expect_entries(t, &plan, bad_both, {skip_formats = {.Email}}, {{.Bad_Format, "/id", "/properties/id/format"}})
+
+	// `check_value` also respects `skip_formats`.
+	val_members := [?]rules.Member_Value{
+		{key = "email", value = rules.Value(string("not-an-email"))},
+		{key = "id", value = rules.Value(string("550e8400-e29b-41d4-a716-446655440000"))},
+		{key = "ts", value = rules.Value(string("2026-01-02T03:04:05Z"))},
+	}
+	rv := check.check_value(rules.Value(val_members[:]), &plan, {skip_formats = {.Email}})
+	defer check.result_destroy(&rv)
+	testing.expect(t, rv.valid)
 }

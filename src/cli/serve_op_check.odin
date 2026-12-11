@@ -265,9 +265,11 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	defer engine.check_sink_destroy(&sink)
 
 	res := stury.check_schema(raw_data, from_spec, entry.schema_prog, {
-		dups    = dups,
-		budget  = eff_budget,
-		scratch = balloc if eff_budget.memory > 0 else {},
+		dups         = dups,
+		best_match   = true,
+		skip_formats = srv.o.no_formats,
+		budget       = eff_budget,
+		scratch      = balloc if eff_budget.memory > 0 else {},
 	}, &sink, balloc)
 	defer stury.destroy_check_result(&res)
 

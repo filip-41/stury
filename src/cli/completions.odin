@@ -208,6 +208,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"schema-ref",      "",  "Base directory for external schema references", .Dir, SC_SCHEMA_OPTS + {.Serve}, false, false},
 	{"schema-draft",    "",  "JSON Schema draft version (4, 6, 7, 2019-09, 2020-12)", .Schema_Draft, SC_SCHEMA_OPTS + {.Serve}, false, false},
 	{"format-assert",   "",  "Enforce JSON Schema format assertions", .None, SC_SCHEMA_OPTS + {.Serve}, false, false},
+	{"no-format",       "",  "Disable assertion for listed JSON Schema format(s)", .Any, SC_SCHEMA_OPTS + {.Serve}, true, false},
 	{"max-errors",      "",  "Maximum validation errors to report", .Any, {.Check, .Fmt}, false, false},
 	{"report",          "",  "Diagnostic report format (lines, basic, problem, json, sarif, github, gitlab, junit; ndjson on diff)", .Report, {.Check, .Fmt, .Edit, .Diff, .Schema_Diff}, false, false},
 	{"redact",          "",  "Redact values at RFC 6901 JSON Pointer", .Any, {.Check, .Fmt, .Edit, .Diff}, true, false},

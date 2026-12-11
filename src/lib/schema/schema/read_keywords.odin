@@ -232,7 +232,7 @@ read_keyword :: #force_inline proc(r: ^Reader, f: ^Frame, kw: Keyword, v: tape.N
 	case .Schema, .Id, .Id_Draft_4:
 	case .Ref, .Dynamic_Ref:
 		if text, ok := string_of(r, doc, v); ok {
-			pend(r, sc, i, site, name, uri_resolve(sc.base, text, r.scratch), kw == .Dynamic_Ref)
+			pend(r, sc, i, site, name, uri_resolve(sc.base, text, r.scratch), kw == .Dynamic_Ref, text)
 		} else { fail(r, site, name, "must be a string") }
 	case .Recursive_Ref:
 		if text, ok := string_of(r, doc, v); !ok || text != "#" {
@@ -240,7 +240,7 @@ read_keyword :: #force_inline proc(r: ^Reader, f: ^Frame, kw: Keyword, v: tape.N
 		} else {
 			anchor, has_a := doc_member(doc, sc.root, "$recursiveAnchor", dups_in(r, doc))
 			recursive := has_a && doc.nodes[anchor].kind == .True
-			pend(r, sc, i, site, name, strings.concatenate({sc.base, "#", RECURSIVE if recursive else ""}, r.scratch), recursive)
+			pend(r, sc, i, site, name, strings.concatenate({sc.base, "#", RECURSIVE if recursive else ""}, r.scratch), recursive, text)
 		}
 	case .Anchor, .Dynamic_Anchor:
 		if text, ok := string_of(r, doc, v); ok && is_anchor(text, sc.draft) {
@@ -342,7 +342,7 @@ read_keyword :: #force_inline proc(r: ^Reader, f: ^Frame, kw: Keyword, v: tape.N
 				fail(r, site, name, "is a format no check judges, which the format-assertion vocabulary refuses")
 			}
 			n.rules.format, n.rules.format_foreign = keep(r, text), FORMAT_DRAFTS[format] > sc.draft
-			n.rules.assert_format = asserts && !n.rules.format_foreign
+			n.rules.assert_format = asserts && !n.rules.format_foreign && (format not_in r.res.opts.skip_formats)
 		} else { fail(r, site, name, "must be a string") }
 	}
 }

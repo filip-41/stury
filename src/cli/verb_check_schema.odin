@@ -64,13 +64,13 @@ check_bytes_schema :: proc(
 			}
 		}
 		check_dups := tape.Duplicates.All if (is_xml && o.xml_arrays != .Auto && (o.dups == .Default || o.dups == .Group)) else o.dups
-		res = engine.check_document(&doc, &sc.plan, {dups = check_dups, budget = o.budget}, &sink, alloc)
+		res = engine.check_document(&doc, &sc.plan, {dups = check_dups, best_match = true, skip_formats = o.no_formats, budget = o.budget}, &sink, alloc)
 	} else {
 		dopts := o.dsv_in if (opt_fam == .Dsv && (o.dsv_in_set || o.infer)) else {}
 		yopts := tape.Yaml_Options{dialect = o.yaml_schema} if (opt_fam == .Yaml && o.yaml_schema_set) else {}
 		xopts := tape.Xml_Options{infer = o.infer, transcoded = xml_transcoded} if (opt_fam == .Xml && (o.infer || xml_transcoded)) else {}
 		sopts := tape.Sheet_Options{sheet = o.sheet_in.sheet, no_header = o.dsv_in.no_header, all_sheets = o.sheet_in.all_sheets} if opt_fam == .Sheet else {}
-		res = engine.check_schema(src, sp, &sc.plan, {dups = o.dups, budget = o.budget}, &sink, alloc, dopts, yopts, xopts, sopts)
+		res = engine.check_schema(src, sp, &sc.plan, {dups = o.dups, best_match = true, skip_formats = o.no_formats, budget = o.budget}, &sink, alloc, dopts, yopts, xopts, sopts)
 	}
 	defer engine.check_result_destroy(&res)
 

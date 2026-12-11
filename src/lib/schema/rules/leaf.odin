@@ -257,7 +257,7 @@ trivial :: proc "contextless" (l: ^Leaf) -> bool {
 }
 
 @(require_results)
-judge_string :: proc(l: ^Leaf, text: string, scratch: ^regex.Scratch, steps: u64 = 0, format_scratch := context.allocator) -> (fails: Failures, regex_err: regex.Error) {
+judge_string :: proc(l: ^Leaf, text: string, scratch: ^regex.Scratch, steps: u64 = 0, format_scratch := context.allocator, skip_formats: String_Formats = {}) -> (fails: Failures, regex_err: regex.Error) {
 	if l.min_length > 0 || l.max_length < max(u64) {
 		n := u64(kernel.count_chars(transmute([]u8)text))
 		if n < l.min_length { fails += {.Too_Short} }
@@ -268,7 +268,7 @@ judge_string :: proc(l: ^Leaf, text: string, scratch: ^regex.Scratch, steps: u64
 		found, regex_err = regex.search(l.pattern, text, 0, nil, scratch, steps)
 		if regex_err.kind != .None { fails += {.Pattern_Undecided} } else if !found { fails += {.No_Match} }
 	}
-	for f in l.formats {
+	for f in (l.formats - skip_formats) {
 		ok, oom := format_valid_ex(f, text, format_scratch)
 		if oom {
 			fails += {.No_Memory}

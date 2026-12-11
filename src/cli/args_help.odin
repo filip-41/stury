@@ -50,6 +50,7 @@ flag_value_hint :: proc "contextless" (f: Comp_Flag) -> string {
 		case "root":       return "<name>"
 		case "xpath-ns":   return "<p=uri>"
 		case "edit-docs":  return "<spec>"
+		case "no-format":  return "<fmt,...>"
 		}
 		return "<val>"
 	}
@@ -206,7 +207,7 @@ root_flag_group :: proc "contextless" (f: Comp_Flag) -> Root_Help_Group {
 	case "skip-bad", "quarantine", "threads",
 	     "max-depth", "max-memory", "max-steps", "max-nodes", "expansion-limit":
 		return .Budgets
-	case "schema", "schema-ref", "schema-draft", "format-assert", "config", "no-config",
+	case "schema", "schema-ref", "schema-draft", "format-assert", "no-format", "config", "no-config",
 	     "report", "redact", "baseline", "update-baseline", "no-baseline", "baseline-root",
 	     "max-errors", "old-schema", "new-schema", "explain-config":
 		return .Checks_CI

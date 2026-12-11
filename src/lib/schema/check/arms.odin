@@ -1,6 +1,7 @@
 // Document-mode held-value applicator runtime (`eval_held_node`, `eval_apply`, `uniqueItems`, and `Key_Constraint`).
 package check
 
+import "core:strconv"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
@@ -91,10 +92,18 @@ eval_apply :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, owne
 		if is_one && hits == 1 { return true }
 		kind := Error_Kind.No_Arm if hits == 0 else Error_Kind.Many_Arms
 		kw := "oneOf" if is_one else "anyOf"
-		if emit && hits == 0 && h.arm_errors {
-			for rec in ap.arms {
-				subcheck_node(h, doc, node, rec, nil, owner, quiet = false)
-				if h.fatal != .None { return false }
+		if emit && hits == 0 {
+			if h.arm_errors {
+				for rec in ap.arms {
+					subcheck_node(h, doc, node, rec, nil, owner, quiet = false)
+					if h.fatal != .None { return false }
+				}
+				emit_or_first(h, kind, at, kw, "", owner)
+				return false
+			}
+			if h.best_match && len(ap.arms) > 0 && len(ap.arms) <= BEST_MATCH_MAX_ARMS {
+				emit_best_match_node(h, doc, node, ap.arms, at, kw, owner)
+				return false
 			}
 		}
 		emit_or_first(h, kind, at, kw, "", owner)
@@ -205,6 +214,111 @@ eval_apply :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, owne
 		return true if k != .Array else eval_unevaluated_items(h, doc, node, owner, ap, emit)
 	}
 	return true
+}
+
+@(private)
+BEST_MATCH_MAX_ARMS :: 64
+
+@(private)
+Branch_Score :: struct {
+	root_kind_fail: bool,
+	err_count:      int,
+	const_fails:    int,
+	max_rel_depth:  int,
+	sum_rel_depth:  int,
+}
+
+@(private)
+score_branch_entries :: proc "contextless" (entries: []Check_Error, base_depth: int) -> Branch_Score {
+	if len(entries) == 0 {
+		return {root_kind_fail = true, err_count = max(int)}
+	}
+	sc := Branch_Score{err_count = len(entries)}
+	for e in entries {
+		rel := len(e.path) - base_depth
+		if rel < 0 { rel = 0 }
+		if rel == 0 && (e.kind == .Wrong_Kind || e.kind == .Not_Allowed) {
+			sc.root_kind_fail = true
+		}
+		if e.kind == .Not_A_Member && e.keyword == "const" {
+			sc.const_fails += 1
+		}
+		if rel > sc.max_rel_depth { sc.max_rel_depth = rel }
+		sc.sum_rel_depth += rel
+	}
+	return sc
+}
+
+@(private)
+branch_score_better :: proc "contextless" (cand, best: Branch_Score) -> bool {
+	if cand.root_kind_fail != best.root_kind_fail { return !cand.root_kind_fail }
+	if cand.err_count != best.err_count { return cand.err_count < best.err_count }
+	if cand.const_fails != best.const_fails { return cand.const_fails < best.const_fails }
+	if cand.max_rel_depth != best.max_rel_depth { return cand.max_rel_depth > best.max_rel_depth }
+	return cand.sum_rel_depth > best.sum_rel_depth
+}
+
+@(private)
+format_branch_label :: proc(buf: []u8, idx: int) -> string {
+	if idx < 0 { return "" }
+	n := copy(buf, "branch ")
+	num := strconv.write_int(buf[n:], i64(idx), 10)
+	return string(buf[:n + len(num)])
+}
+
+@(private)
+current_instance_depth :: proc(h: ^Checker, owner: ^Record) -> int {
+	inst := make([dynamic]tape.Step, h.scratch)
+	defer delete(inst)
+	if !append_current_instance_path(h, &inst, owner) { return 0 }
+	return len(inst)
+}
+
+@(private)
+emit_best_match_finish :: proc(h: ^Checker, best: ^Sink, best_idx: int, at: u64, kw: string, owner: ^Record) {
+	lbl_buf: [32]u8 = ---
+	exp := format_branch_label(lbl_buf[:], best_idx)
+	emit_or_first(h, .No_Arm, at, kw, exp, owner)
+	if h.fatal != .None || best == nil { return }
+	for e in best.entries {
+		emit_check_error_steps(h, h.sink, e.kind, e.at - h.at_bias, e.keyword, e.expected, e.path, e.keyword_path, h.buffering_choice)
+		if h.fatal != .None { return }
+	}
+}
+
+@(private = "file")
+emit_best_match_node :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, arms: []i32, at: u64, kw: string, owner: ^Record) {
+	base_depth := current_instance_depth(h, owner)
+	if h.fatal != .None { return }
+
+	sink_a, sink_b: Sink
+	sink_init(&sink_a, h.scratch)
+	sink_init(&sink_b, h.scratch)
+	defer {
+		sink_destroy(&sink_a)
+		sink_destroy(&sink_b)
+	}
+	best, cand := &sink_a, &sink_b
+	best_idx := -1
+	best_score: Branch_Score
+
+	saved_sink, saved_buf, saved_fo := h.sink, h.buffering_choice, h.choice_sink_fo
+	for rec, arm_idx in arms {
+		if !charge_step_one(h) { return }
+		sink_clear(cand)
+		h.sink, h.buffering_choice, h.choice_sink_fo = cand, false, -1
+		_ = subcheck_node(h, doc, node, rec, nil, owner, quiet = false)
+		h.sink, h.buffering_choice, h.choice_sink_fo = saved_sink, saved_buf, saved_fo
+		if cand.oom && h.fatal == .None { h.fatal = .No_Memory }
+		if h.fatal != .None { return }
+		sc := score_branch_entries(cand.entries[:], base_depth)
+		if best_idx < 0 || branch_score_better(sc, best_score) {
+			best_idx = arm_idx
+			best_score = sc
+			best, cand = cand, best
+		}
+	}
+	emit_best_match_finish(h, best if best_idx >= 0 else nil, best_idx, at, kw, owner)
 }
 
 @(private)

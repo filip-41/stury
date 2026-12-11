@@ -412,8 +412,9 @@ Schema_Cache_Key :: struct {
 	ref_dir:       string,
 	has_draft:     bool,
 	draft:         schema.Draft,
-	format_assert: bool,
-	dups:          tape.Duplicates,
+	format_assert:   bool,
+	no_formats:      schema.String_Formats,
+	dups:            tape.Duplicates,
 	yaml_schema_set: bool,
 	yaml_schema:    tape.Yaml_Dialect,
 	yaml_merge:     bool,
@@ -422,6 +423,7 @@ Schema_Cache_Key :: struct {
 @(private)
 Schema_Cache :: struct {
 	entries:        map[Schema_Cache_Key]^schema.Compiled,
+	ref_indexes:    map[string]^Schema_Ref_Index,
 	stdin_compiled: ^schema.Compiled,
 	alloc:          runtime.Allocator,
 }
@@ -430,6 +432,7 @@ Schema_Cache :: struct {
 schema_cache_init :: proc(sc: ^Schema_Cache, alloc: runtime.Allocator) {
 	sc^ = {alloc = alloc}
 	sc.entries.allocator = alloc
+	sc.ref_indexes.allocator = alloc
 }
 
 @(private)
@@ -441,10 +444,41 @@ schema_cache_destroy :: proc(sc: ^Schema_Cache) {
 		schema.destroy(v)
 	}
 	delete(sc.entries)
+	for dir_k, idx in sc.ref_indexes {
+		delete(dir_k, sc.alloc)
+		schema_ref_index_destroy(idx)
+		free(idx, sc.alloc)
+	}
+	delete(sc.ref_indexes)
 	if sc.stdin_compiled != nil {
 		schema.destroy(sc.stdin_compiled)
 	}
 	sc^ = {}
+}
+
+@(private = "file")
+schema_cache_ref_index :: proc(cache: ^Schema_Cache, o: ^Options, schema_path: string) -> ^Schema_Ref_Index {
+	dir := o.schema_ref if o.schema_ref != "" else filepath.dir(schema_path)
+	if dir == "" { dir = "." }
+	if existing, ok := cache.ref_indexes[dir]; ok {
+		return existing
+	}
+	idx, err := new(Schema_Ref_Index, cache.alloc)
+	if err != nil || idx == nil { return nil }
+	schema_ref_index_init(idx, cache.alloc)
+	dk, dkerr := strings.clone(dir, cache.alloc)
+	if dkerr != nil {
+		schema_ref_index_destroy(idx)
+		free(idx, cache.alloc)
+		return nil
+	}
+	if _, merr := map_insert(&cache.ref_indexes, dk, idx); merr != nil {
+		delete(dk, cache.alloc)
+		schema_ref_index_destroy(idx)
+		free(idx, cache.alloc)
+		return nil
+	}
+	return idx
 }
 
 @(private)
@@ -461,7 +495,7 @@ schema_cache_get :: proc(
 		if cache.stdin_compiled != nil {
 			return cache.stdin_compiled, true
 		}
-		compiled, _, ok := compile_schema_file(o, schema_path, stderr_w, cache.alloc, stdin_override, strict_ddl_checks = strict_ddl_checks)
+		compiled, _, ok := compile_schema_file(o, schema_path, stderr_w, cache.alloc, stdin_override, strict_ddl_checks = strict_ddl_checks, ref_index = schema_cache_ref_index(cache, o, schema_path))
 		if !ok { return nil, false }
 		cache.stdin_compiled = compiled
 		return compiled, true
@@ -472,8 +506,9 @@ schema_cache_get :: proc(
 		ref_dir       = o.schema_ref,
 		has_draft     = has_dr,
 		draft         = dr if has_dr else .D2020_12,
-		format_assert = o.format_assert,
-		dups          = o.dups,
+		format_assert   = o.format_assert,
+		no_formats      = o.no_formats,
+		dups            = o.dups,
 		yaml_schema_set = o.yaml_schema_set,
 		yaml_schema   = o.yaml_schema,
 		yaml_merge    = o.has_from && o.from_spec == engine.spec_of_id(.Yaml_Merge),
@@ -481,7 +516,7 @@ schema_cache_get :: proc(
 	if cached, found := cache.entries[lookup]; found {
 		return cached, true
 	}
-	compiled, _, ok := compile_schema_file(o, schema_path, stderr_w, cache.alloc, stdin_override, strict_ddl_checks = strict_ddl_checks)
+	compiled, _, ok := compile_schema_file(o, schema_path, stderr_w, cache.alloc, stdin_override, strict_ddl_checks = strict_ddl_checks, ref_index = schema_cache_ref_index(cache, o, schema_path))
 	if !ok { return nil, false }
 	kp, kperr := strings.clone(schema_path, cache.alloc)
 	kr, krerr := strings.clone(o.schema_ref, cache.alloc)

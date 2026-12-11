@@ -87,11 +87,11 @@ resolver_destroy :: proc(res: ^Resolver) {
 
 // Records a reference to resolve once the whole schema is read, since its target may come later.
 @(private)
-pend :: proc(r: ^Reader, sc: Scope, node: rules.Node_Index, site: Site, keyword, uri: string, late: bool) {
+pend :: proc(r: ^Reader, sc: Scope, node: rules.Node_Index, site: Site, keyword, uri: string, late: bool, raw_ref := "") {
 	owner := "" if (sc.source == 0 && sc.root == tape.ROOT) else sc.base
 	rel := r.path[sc.root_path_len:] if len(r.path) >= sc.root_path_len else r.path[:]
 	append(&r.pending, Pending{
-		node = node, uri = uri, site = site, keyword = keyword,
+		node = node, uri = uri, raw_ref = raw_ref, site = site, keyword = keyword,
 		path = slice.clone(r.path[:], r.scratch),
 		rel_path = slice.clone(rel, r.scratch),
 		owner = owner, late = late,
@@ -102,9 +102,11 @@ pend :: proc(r: ^Reader, sc: Scope, node: rules.Node_Index, site: Site, keyword,
 resolve_all :: proc(r: ^Reader) {
 	for k := 0; k < len(r.pending) && r.err.kind == .None; k += 1 {
 		p := r.pending[k]
+		r.current_source = int(p.site.source)
 		resize(&r.path, 0)
 		if _, perr := append(&r.path, ..p.path); perr != nil { fail_memory(r, p.site, p.keyword); return }
 		target, late, target_base, target_steps, why := target_of(r, p)
+		r.current_source = 0
 		if why != "" { fail(r, p.site, p.keyword, why); return }
 		if r.err.kind != .None { return }
 		if !place_reference(&r.d.nodes[p.node], target, p.keyword, late) {
@@ -250,16 +252,86 @@ subschemas :: proc(d: ^rules.Description, node: rules.Node_Index, out: ^[dynamic
 }
 
 @(private = "file")
+ref_label :: proc(uri: string) -> string {
+	if uri == "" { return "<root>" }
+	if strings.has_prefix(uri, "file://") {
+		if slash := strings.last_index_byte(uri, '/'); slash >= 0 && slash + 1 < len(uri) {
+			return uri[slash + 1:]
+		}
+	}
+	return uri
+}
+
+@(private = "file")
+source_label :: proc(r: ^Reader, source: int) -> string {
+	if source == 0 {
+		if r.d.uri != "" { return ref_label(r.d.uri) }
+		if r.res.opts.base != "" { return ref_label(r.res.opts.base) }
+		return "<root>"
+	}
+	if source > 0 && source < len(r.source_uris) && r.source_uris[source] != "" {
+		return ref_label(r.source_uris[source])
+	}
+	return "<schema>"
+}
+
+@(private = "file")
+resolution_chain :: proc(r: ^Reader, p: Pending, target_doc, target_frag: string) -> string {
+	chain_srcs: [64]int
+	n := 0
+	cur := int(p.site.source)
+	for cur >= 0 && cur < len(r.source_parent) && n < len(chain_srcs) {
+		chain_srcs[n] = cur
+		n += 1
+		next := r.source_parent[cur]
+		if next == cur { break }
+		cur = next
+	}
+	sb := strings.builder_make(0, 128, r.scratch)
+	for i := n - 1; i >= 0; i -= 1 {
+		if i < n - 1 { strings.write_string(&sb, " -> ") }
+		strings.write_string(&sb, source_label(r, chain_srcs[i]))
+	}
+	if target_doc != "" {
+		if n > 0 { strings.write_string(&sb, " -> ") }
+		strings.write_string(&sb, target_doc)
+	}
+	if target_frag != "" {
+		if n > 0 || target_doc != "" { strings.write_string(&sb, " -> ") }
+		strings.write_byte(&sb, '#')
+		strings.write_string(&sb, target_frag)
+	}
+	return strings.to_string(sb)
+}
+
+@(private = "file")
+with_resolution_chain :: proc(r: ^Reader, p: Pending, msg, target_doc, target_frag: string) -> string {
+	chain := resolution_chain(r, p, target_doc, target_frag)
+	if chain == "" { return msg }
+	return strings.concatenate({msg, " (resolution chain: ", chain, ")"}, r.scratch)
+}
+
+@(private = "file")
 target_of :: proc(r: ^Reader, p: Pending) -> (rules.Node_Index, bool, string, []tape.Step, string) {
 	uri, _, raw := strings.partition(p.uri, "#")
 	fragment, _, decoded := percent_decode(raw, r.scratch)
-	if !decoded { return 0, false, "", nil, "has a fragment with a broken escape" }
+	if !decoded {
+		return 0, false, "", nil, with_resolution_chain(r, p, "has a fragment with a broken escape", ref_label(uri) if uri != "" else "", raw)
+	}
 	sc, found := fetch(r, uri)
-	if !found { return 0, false, "", nil, strings.concatenate({"names ", uri, ", which is not in the schema or VFS loader"}, r.scratch) }
+	if !found {
+		missing_lbl := ref_label(uri) if uri != "" else (p.raw_ref if p.raw_ref != "" else p.uri)
+		msg := strings.concatenate({"names ", uri, ", which is not in the schema or VFS loader"}, r.scratch)
+		return 0, false, "", nil, with_resolution_chain(r, p, msg, missing_lbl, fragment)
+	}
 	if fragment == "" { return r.memo[{sc.source, sc.root}], false, sc.base, nil, "" }
+	target_doc := ref_label(sc.base) if sc.source != p.site.source else ""
 	if fragment[0] == '/' {
 		parts, perr := spell.pointer_split(fragment, r.scratch)
-		if perr != .None { return 0, false, "", nil, strings.concatenate({"has a fragment that is no JSON Pointer: it ", pointer_fault(perr)}, r.scratch) }
+		if perr != .None {
+			msg := strings.concatenate({"has a fragment that is no JSON Pointer: it ", pointer_fault(perr)}, r.scratch)
+			return 0, false, "", nil, with_resolution_chain(r, p, msg, target_doc, fragment)
+		}
 		doc := r.sources[sc.source]
 		at, cur_sc, here := sc.root, sc, Position.Schema
 		rd := tape.Reader{doc = doc}
@@ -287,7 +359,7 @@ target_of :: proc(r: ^Reader, p: Pending) -> (rules.Node_Index, bool, string, []
 					append(&frag_steps, tape.Name(name))
 				}
 			}
-			if !ok { return 0, false, "", nil, "points at nothing" }
+			if !ok { return 0, false, "", nil, with_resolution_chain(r, p, "points at nothing", target_doc, fragment) }
 			here = position_below(here, name, doc, at)
 		}
 		if here == .Schema {
@@ -309,7 +381,7 @@ target_of :: proc(r: ^Reader, p: Pending) -> (rules.Node_Index, bool, string, []
 	if !named && sc.base != uri {
 		anchor, named = r.anchors[strings.concatenate({uri, "#", fragment}, r.scratch)]
 	}
-	if !named { return 0, false, "", nil, "names an anchor its resource does not have" }
+	if !named { return 0, false, "", nil, with_resolution_chain(r, p, "names an anchor its resource does not have", target_doc, fragment) }
 	return r.memo[anchor.site], anchor.late && p.late, anchor.base, anchor.target, ""
 }
 
@@ -416,6 +488,12 @@ register_loaded_doc :: proc(r: ^Reader, uri: string, loaded_doc: tape.Document, 
 	}
 	if _, uerr := append(&r.source_uris, uri); uerr != nil {
 		pop(&r.sources)
+		fail_memory(r, {}, "$ref")
+		return 0, false
+	}
+	if _, perr := append(&r.source_parent, r.current_source); perr != nil {
+		pop(&r.sources)
+		pop(&r.source_uris)
 		fail_memory(r, {}, "$ref")
 		return 0, false
 	}

@@ -7,13 +7,23 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
 
-// `format_assert`, `base`, `loader`, `reader`, `meta` and `draft` govern the read of the schema. `dups` and `budget`
+String_Format  :: rules.String_Format
+String_Formats :: rules.String_Formats
+
+format_of :: rules.format_of
+
+format_names :: proc "contextless" () -> []string {
+	return rules.FORMAT_NAMES[:]
+}
+
+// `format_assert`, `skip_formats`, `base`, `loader`, `reader`, `meta` and `draft` govern the read of the schema. `dups` and `budget`
 // govern both the read of the schema, with what a loader gives, and each check against the plan. The read takes
 // `.First`, `.Last` and `.Refuse`, `.Default` as the format's own, and `.All` and `.Group` as `.Last`. A schema text
 // is built under the budget, and the read of a document bounds its nesting by `depth`, its description nodes by
 // `nodes` and its subschemas by `steps`, where 0 sets no bound.
 Options :: struct {
 	format_assert: bool,
+	skip_formats:  String_Formats,
 	base:          string,
 	loader:        Ref_Loader,
 	reader:        Schema_Reader,
@@ -110,7 +120,7 @@ compile_into :: proc(c: ^Compiled, doc: ^tape.Document, node: tape.Node_Index, o
 
 @(private = "file")
 check_options :: proc(opts: Options) -> check.Options {
-	return {dups = opts.dups, budget = opts.budget}
+	return {dups = opts.dups, budget = opts.budget, skip_formats = opts.skip_formats}
 }
 
 @(require_results)
@@ -126,16 +136,17 @@ compile_description :: proc(d: ^rules.Description, opts := Options{}, allocator 
 	}
 	asserted: rules.Description
 	work := d
-	if opts.format_assert {
+	need_assert_copy := opts.format_assert || opts.skip_formats != {}
+	if need_assert_copy {
 		aok: bool
-		asserted, aok = asserting(d, true, allocator)
+		asserted, aok = asserting(d, opts.format_assert, allocator, opts.skip_formats)
 		if !aok {
 			destroy(c)
 			return nil, make_error(.No_Memory, "", "out of memory", allocator = allocator)
 		}
 		work = &asserted
 	}
-	defer asserting_destroy(&asserted, opts.format_assert)
+	defer asserting_destroy(&asserted, need_assert_copy)
 	plan, cerr := check.compile(work, allocator)
 	if cerr.kind != .None {
 		destroy(c)
@@ -164,16 +175,21 @@ check_document :: proc(c: ^Compiled, doc: ^tape.Document, sink: ^check.Sink = ni
 	return check.check_document(doc, &c.plan, c.opts, sink, allocator)
 }
 
-// A copy of `d` whose nodes assert the formats their draft knows, when `on`. The plan clones what
-// it keeps, so the copy is destroyed after `check.compile`. Returns `ok = false` on allocation failure.
+// A copy of `d` whose nodes assert the formats their draft knows, when `on`, excluding any in `skip_formats`.
+// The plan clones what it keeps, so the copy is destroyed after `check.compile`. Returns `ok = false` on allocation failure.
 @(private, require_results)
-asserting :: proc(d: ^rules.Description, on: bool, allocator: runtime.Allocator) -> (rules.Description, bool) {
+asserting :: proc(d: ^rules.Description, on: bool, allocator: runtime.Allocator, skip_formats: String_Formats = {}) -> (rules.Description, bool) {
 	out := d^
-	if !on { return out, true }
+	if !on && skip_formats == {} { return out, true }
 	err: runtime.Allocator_Error
 	out.nodes, err = slice.clone_to_dynamic(d.nodes[:], allocator)
 	if err != nil || len(out.nodes) < len(d.nodes) { out.nodes = nil; return out, false }
-	for &n in out.nodes { n.rules.assert_format ||= !n.rules.format_foreign }
+	for &n in out.nodes {
+		if on { n.rules.assert_format ||= !n.rules.format_foreign }
+		if skip_formats != {} && n.rules.assert_format && rules.format_of(n.rules.format) in skip_formats {
+			n.rules.assert_format = false
+		}
+	}
 	return out, true
 }
 

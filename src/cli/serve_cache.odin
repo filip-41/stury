@@ -69,6 +69,8 @@ Serve_State :: struct {
 	lalloc:            runtime.Allocator,
 	root_dir:          string,
 	root_dir_owned:    bool,
+	ref_index:         Schema_Ref_Index,
+	ref_index_lock:    sync.Mutex,
 	mod_search_dirs:   [dynamic]string, // immutable after `serve_state_init`; safe to share across cached `jq.Program`s
 	max_request_bytes: u64,
 	idle_timeout_ms:    u64,
@@ -109,6 +111,7 @@ serve_state_init :: proc(srv: ^Serve_State, o: ^Options, alloc: runtime.Allocato
 	} else {
 		srv.root_dir = "."
 	}
+	schema_ref_index_init(&srv.ref_index, srv.lalloc)
 	srv.mod_search_dirs.allocator = srv.lalloc
 	if srv.allow_files {
 		for d in o.lib_dirs {
@@ -128,6 +131,7 @@ serve_state_destroy :: proc(srv: ^Serve_State) {
 		return
 	}
 	serve_cache_destroy(&srv.cache)
+	schema_ref_index_destroy(&srv.ref_index)
 	delete(srv.mod_search_dirs)
 	if srv.root_dir_owned && srv.root_dir != "" {
 		delete(srv.root_dir, srv.lalloc)

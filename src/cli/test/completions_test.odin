@@ -39,6 +39,7 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 			"xlsx", "ods", "sheet", "all-sheets",
 			"edit-anchors", "edit-docs",
 			"with-attrs",
+			"no-format",
 		}) {
 			testing.expectf(t, strings.contains(r.stdout, tok), "completions %s missing %q", sh, tok)
 		}
