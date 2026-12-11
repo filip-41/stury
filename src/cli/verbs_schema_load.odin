@@ -39,39 +39,139 @@ path_to_file_uri :: proc(ap: string, alloc: runtime.Allocator) -> string {
 	return strings.concatenate({"file:///", norm}, alloc)
 }
 
-@(private = "file")
-file_uri_to_path :: proc(uri: string) -> string {
-	path := uri[len("file://"):] if strings.has_prefix(uri, "file://") else uri
-	when ODIN_OS == .Windows {
-		if len(path) >= 3 && path[0] == '/' && path[2] == ':' {
-			return path[1:]
-		}
+@(private)
+is_unc_or_device_path :: proc "contextless" (p: string) -> bool {
+	if len(p) < 2 {
+		return false
 	}
-	return path
+	// Reject UNC (`\\host\share`, `//host/share`), mixed-slash prefixes (`/\`, `\/`),
+	// and Win32 extended/device namespaces (`\\?\`, `\\.\`, `//?/`, `//./`, `\??\`).
+	if (p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/') {
+		return true
+	}
+	if len(p) >= 4 && p[0] == '\\' && p[1] == '?' && p[2] == '?' && p[3] == '\\' {
+		return true
+	}
+	return false
 }
 
-@(private)
-canonical_path_of :: proc(path: string, alloc: runtime.Allocator) -> (real: string, ok: bool) {
-	// Opening and fstat'ing resolves symlinks on macOS (`F_GETPATH`), Linux (`/proc/self/fd`),
-	// and Windows (`GetFinalPathNameByHandleW`), avoiding `os.get_absolute_path`'s lexical-only
-	// behavior on Windows.
-	open_flags := os.File_Flags{.Read, .Non_Blocking} when ODIN_OS != .Windows else os.O_RDONLY
-	if f, ferr := os.open(path, open_flags); ferr == nil {
-		defer os.close(f)
-		if fi, serr := os.fstat(f, alloc); serr == nil {
-			if fi.fullpath != "" {
-				return fi.fullpath, true
+@(private = "file")
+parse_local_file_uri :: proc(uri: string) -> (path: string, is_file_uri: bool, ok: bool) {
+	if len(uri) == 0 || strings.index_byte(uri, 0) >= 0 {
+		return "", false, false
+	}
+	if len(uri) >= 7 && strings.equal_fold(uri[:7], "file://") {
+		rest := uri[7:]
+		if len(rest) >= 10 && strings.equal_fold(rest[:10], "localhost/") {
+			rest = rest[9:]
+		}
+		// Require empty/localhost authority (`file:///...`); reject remote host authorities (`file://host/...`)
+		// and UNC/device paths (`file:////host/share`, `file:///\\host\share`, `file:///?/...`).
+		if len(rest) == 0 || rest[0] != '/' || is_unc_or_device_path(rest) {
+			return "", true, false
+		}
+		p := rest
+		when ODIN_OS == .Windows {
+			if len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+				p = p[1:]
 			}
-			os.file_info_delete(fi, alloc)
+		}
+		if is_unc_or_device_path(p) {
+			return "", true, false
+		}
+		return p, true, true
+	}
+	if is_unc_or_device_path(uri) {
+		return "", false, false
+	}
+	return uri, false, true
+}
+
+@(private = "file")
+file_uri_to_path :: proc(uri: string) -> string {
+	p, _, ok := parse_local_file_uri(uri)
+	return p if ok else uri
+}
+
+// Lexically resolves `cand` against `base` (canonical `contain_dir`) without touching the target path,
+// rejecting UNC/device prefixes, drive-relative paths, and `..` escapes out of `base` on all platforms.
+@(private = "file")
+lexical_contain_path :: proc(base, contain_dir, cand: string, alloc: runtime.Allocator) -> (clean: string, ok: bool) {
+	if cand == "" || strings.index_byte(cand, 0) >= 0 || is_unc_or_device_path(cand) {
+		return "", false
+	}
+	resolved: string
+	if filepath.is_abs(cand) {
+		cl, cerr := filepath.clean(cand, alloc)
+		if cerr != nil { return "", false }
+		resolved = cl
+	} else {
+		// On Windows, a leading `/` or `\` without a drive letter is drive-relative and not `is_abs`; reject it.
+		if cand[0] == '/' || cand[0] == '\\' {
+			return "", false
+		}
+		anchor := base if base != "" else contain_dir
+		if anchor != "" {
+			j, jerr := filepath.join({anchor, cand}, alloc)
+			if jerr != nil { return "", false }
+			defer delete(j, alloc)
+			cl, cerr := filepath.clean(j, alloc)
+			if cerr != nil { return "", false }
+			resolved = cl
+		} else {
+			cl, cerr := filepath.clean(cand, alloc)
+			if cerr != nil { return "", false }
+			resolved = cl
 		}
 	}
-	when ODIN_OS != .Windows {
-		// Fallback for e.g. execute-only Unix directories where `open(O_RDONLY)` fails with EACCES:
-		// `os.get_absolute_path` uses `posix.realpath` on macOS/BSD and `open`+`/proc/self/fd` on Linux.
-		if ap, aerr := os.get_absolute_path(path, alloc); aerr == nil && ap != "" {
-			return ap, true
+	if is_unc_or_device_path(resolved) {
+		delete(resolved, alloc)
+		return "", false
+	}
+	if base == "" {
+		return resolved, true
+	}
+	if path_is_within(base, resolved) {
+		return resolved, true
+	}
+	// If `contain_dir` has a symlinked ancestor (e.g. macOS `/var` -> `/private/var`), allow an absolute
+	// path lexically under `contain_dir` and rebase it onto canonical `base` without probing `cand`.
+	if contain_dir != "" && !is_unc_or_device_path(contain_dir) {
+		lex_dir: string
+		if filepath.is_abs(contain_dir) {
+			if cl, cerr := filepath.clean(contain_dir, alloc); cerr == nil {
+				lex_dir = cl
+			}
+		} else if cwd, werr := os.get_working_directory(alloc); werr == nil {
+			defer delete(cwd, alloc)
+			if j, jerr := filepath.join({cwd, contain_dir}, alloc); jerr == nil {
+				defer delete(j, alloc)
+				if cl, cerr := filepath.clean(j, alloc); cerr == nil {
+					lex_dir = cl
+				}
+			}
+		}
+		defer if lex_dir != "" { delete(lex_dir, alloc) }
+		if lex_dir != "" && path_is_within(lex_dir, resolved) {
+			rel := strings.trim_left(resolved[len(lex_dir):], "/\\")
+			delete(resolved, alloc)
+			if rel == "" {
+				cp, cerr := strings.clone(base, alloc)
+				return cp, cerr == nil
+			}
+			j, jerr := filepath.join({base, rel}, alloc)
+			if jerr != nil { return "", false }
+			defer delete(j, alloc)
+			rebased, rerr := filepath.clean(j, alloc)
+			if rerr != nil { return "", false }
+			if is_unc_or_device_path(rebased) || !path_is_within(base, rebased) {
+				delete(rebased, alloc)
+				return "", false
+			}
+			return rebased, true
 		}
 	}
+	delete(resolved, alloc)
 	return "", false
 }
 
@@ -148,7 +248,8 @@ schema_vfs_resolve_uri :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allocat
 	}
 	u_scheme, u_has_scheme := schema.uri_scheme(clean_uri)
 	is_win_drive := ODIN_OS == .Windows && len(u_scheme) == 1 && len(clean_uri) >= 2 && clean_uri[1] == ':'
-	is_non_file_uri := u_has_scheme && !is_win_drive && !strings.equal_fold(u_scheme, "file")
+	is_file_scheme := u_has_scheme && strings.equal_fold(u_scheme, "file")
+	is_non_file_uri := u_has_scheme && !is_win_drive && !is_file_scheme
 	if is_non_file_uri {
 		if rc.index != nil {
 			if hit, hok := schema_ref_index_lookup(rc.index, rc.index_lock, rc.dir, clean_uri, rc.dups, rc.budget, rc.yaml_schema, rc.yaml_schema_set, alloc); hok {
@@ -157,33 +258,51 @@ schema_vfs_resolve_uri :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allocat
 		}
 		return "", "", false, false
 	}
-	path := file_uri_to_path(clean_uri)
-	cand = path
-	cand_owned = false
-	if !filepath.is_abs(path) && rc.dir != "" {
-		j, je := filepath.join({rc.dir, path}, alloc)
-		if je != nil { return "", "", false, false }
-		cand, cand_owned = j, true
+	path, is_file_uri, pok := parse_local_file_uri(clean_uri)
+	if !pok || (is_file_scheme && !is_file_uri) {
+		return "", "", false, false
 	}
-	if rc.index != nil && !os.exists(cand) {
+
+	// Lexically validate containment BEFORE touching the filesystem (`os.exists` / `os.open`) on all platforms.
+	base := ""
+	if rc.dir != "" {
+		if b, bok := canonical_path_of(rc.dir, alloc); bok {
+			base = b
+		} else {
+			return "", "", false, false
+		}
+	}
+	defer if base != "" { delete(base, alloc) }
+
+	lex_cand, lex_ok := lexical_contain_path(base, rc.dir, path, alloc)
+	if !lex_ok {
+		// Never probe external paths on disk; only allow an explicit indexed `$id` inside `rc.dir`.
+		if rc.index != nil && is_file_uri {
+			if hit, hok := schema_ref_index_lookup(rc.index, rc.index_lock, rc.dir, clean_uri, rc.dups, rc.budget, rc.yaml_schema, rc.yaml_schema_set, alloc); hok {
+				return hit, rc.dir, true, true
+			}
+		}
+		return "", "", false, false
+	}
+	if rc.index != nil && !os.exists(lex_cand) {
 		if hit, hok := schema_ref_index_lookup(rc.index, rc.index_lock, rc.dir, clean_uri, rc.dups, rc.budget, rc.yaml_schema, rc.yaml_schema_set, alloc); hok {
-			if cand_owned { delete(cand, alloc) }
+			delete(lex_cand, alloc)
 			return hit, rc.dir, true, true
 		}
-		if strings.has_prefix(clean_uri, "file://") && rc.index.root_dir != "" {
+		if is_file_uri && rc.index.root_dir != "" {
 			prefix := rc.index.root_dir
-			if path_is_within(prefix, path) && len(path) > len(prefix) + 1 {
-				rel_id := strings.trim_left(path[len(prefix):], "/\\")
+			if path_is_within(prefix, lex_cand) && len(lex_cand) > len(prefix) + 1 {
+				rel_id := strings.trim_left(lex_cand[len(prefix):], "/\\")
 				if rel_id != "" {
 					if hit, hok := schema_ref_index_lookup(rc.index, rc.index_lock, rc.dir, rel_id, rc.dups, rc.budget, rc.yaml_schema, rc.yaml_schema_set, alloc); hok {
-						if cand_owned { delete(cand, alloc) }
+						delete(lex_cand, alloc)
 						return hit, rc.dir, true, true
 					}
 				}
 			}
 		}
 	}
-	return cand, rc.dir, cand_owned, true
+	return lex_cand, rc.dir, true, true
 }
 
 @(private)
@@ -201,24 +320,33 @@ schema_vfs_read_contained :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allo
 	}
 	defer if base != "" { delete(base, meta_alloc) }
 
-	// Pre-check canonical containment on Unix before opening so paths outside `base` (including FIFOs/devices) are never opened.
-	when ODIN_OS != .Windows {
-		if base != "" {
-			if ap, aerr := os.get_absolute_path(cand, meta_alloc); aerr == nil {
-				defer delete(ap, meta_alloc)
-				if !path_is_within(base, ap) {
-					return nil, false
-				}
-			} else {
-				return nil, false
-			}
+	// Pre-open lexical containment check on ALL platforms (rejects UNC/device paths and `..` escapes before any syscall).
+	lex_cand, lex_ok := lexical_contain_path(base, contain_dir, cand, meta_alloc)
+	if !lex_ok { return nil, false }
+	defer delete(lex_cand, meta_alloc)
+
+	// Pre-open symlink-resolved canonical containment on ALL platforms before opening for reading.
+	open_path := lex_cand
+	real_cand := ""
+	if base != "" {
+		rc_path, rc_ok := canonical_path_of(lex_cand, meta_alloc)
+		if !rc_ok || rc_path == "" || is_unc_or_device_path(rc_path) && ODIN_OS != .Windows {
+			if rc_path != "" { delete(rc_path, meta_alloc) }
+			return nil, false
 		}
+		real_cand = rc_path
+		if !path_is_within(base, real_cand) {
+			delete(real_cand, meta_alloc)
+			return nil, false
+		}
+		open_path = real_cand
 	}
+	defer if real_cand != "" { delete(real_cand, meta_alloc) }
 
 	// Open once non-blockingly (`O_NONBLOCK | O_CLOEXEC` on Unix so FIFOs/devices cannot block),
 	// then verify regular file + canonical symlink-resolved containment on the open fd (TOCTOU-safe).
 	open_flags := os.File_Flags{.Read, .Non_Blocking} when ODIN_OS != .Windows else os.O_RDONLY
-	tf, terr := os.open(cand, open_flags)
+	tf, terr := os.open(open_path, open_flags)
 	if terr != nil { return nil, false }
 	defer os.close(tf)
 	tfi, tferr := os.fstat(tf, meta_alloc)
@@ -236,7 +364,7 @@ schema_vfs_read_contained :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allo
 		if budget_exceeded != nil { budget_exceeded^ = true }
 		return nil, false
 	}
-	return read_open_file_heap(tf, cand, int(tfi.size), {}, alloc, rc.budget.memory, budget_exceeded)
+	return read_open_file_heap(tf, open_path, int(tfi.size), {}, alloc, rc.budget.memory, budget_exceeded)
 }
 
 @(private)

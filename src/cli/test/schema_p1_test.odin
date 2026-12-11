@@ -74,7 +74,8 @@ cli_schema_ref_id_and_anchor_registry_and_resolution_chains :: proc(t: ^testing.
 		testing.expect(t, strings.contains(r_bad_emb.stderr, "/score"), r_bad_emb.stderr)
 	}
 
-	// 2. Symlink containment: a symlink inside `--schema-ref` escaping outside MUST NOT be indexed by `$id`.
+	// 2. Symlink containment: a symlink inside `--schema-ref` escaping outside MUST NOT be indexed by `$id`
+	//    or loaded by direct relative `$ref`, and UNC/device `$ref` URIs must be rejected pre-open.
 	{
 		contained := join_path(t, dir, "contained"); defer delete(contained)
 		outside := join_path(t, dir, "outside_id"); defer delete(outside)
@@ -89,6 +90,42 @@ cli_schema_ref_id_and_anchor_registry_and_resolution_chains :: proc(t: ^testing.
 			defer run_out_destroy(&r_esc)
 			testing.expect_value(t, r_esc.code, 2)
 			testing.expect(t, strings.contains(r_esc.stderr, "https://example.com/secret.json"), r_esc.stderr)
+
+			// Direct relative `$ref` pointing at an escaping symlink inside `--schema-ref` is also rejected.
+			rel_esc_p := write_tmp_file(t, contained, "use_escape.json", transmute([]u8)string(`{"$ref":"escape.json"}`)); defer delete(rel_esc_p)
+			r_rel_esc := invoke_str({"check", "--schema", rel_esc_p, "--schema-ref", contained}, `42`)
+			defer run_out_destroy(&r_rel_esc)
+			testing.expect_value(t, r_rel_esc.code, 2)
+			testing.expect(t, strings.contains(r_rel_esc.stderr, "escape.json"), r_rel_esc.stderr)
+		}
+
+		// UNC, remote-authority `file://`, device-prefix, and lexical `..` `$ref` URIs are rejected cleanly.
+		bad_refs := [?]string{
+			"file:////attacker.invalid/s/a.json",
+			"file://attacker.invalid/s/a.json",
+			"//attacker.invalid/s/a.json",
+			`\\attacker.invalid\s\a.json`,
+			`\\?\C:\Windows\win.ini`,
+			`\\.\COM1`,
+			"../outside_id/secret.json",
+		}
+		for bad_ref, idx in bad_refs {
+			escaped, _ := strings.replace_all(bad_ref, `\`, `\\`, context.temp_allocator)
+			sch_txt := strings.concatenate({`{"$ref":"`, escaped, `"}`}, context.temp_allocator)
+			fname := "bad_ref_"
+			switch idx {
+			case 0: fname = "bad_ref_0.json"
+			case 1: fname = "bad_ref_1.json"
+			case 2: fname = "bad_ref_2.json"
+			case 3: fname = "bad_ref_3.json"
+			case 4: fname = "bad_ref_4.json"
+			case 5: fname = "bad_ref_5.json"
+			case:   fname = "bad_ref_6.json"
+			}
+			bad_p := write_tmp_file(t, contained, fname, transmute([]u8)sch_txt); defer delete(bad_p)
+			r_bad := invoke_str({"check", "--schema", bad_p, "--schema-ref", contained}, `42`)
+			defer run_out_destroy(&r_bad)
+			testing.expectf(t, r_bad.code == 2, "ref %q expected exit 2, got %d (stderr=%q)", bad_ref, r_bad.code, r_bad.stderr)
 		}
 	}
 

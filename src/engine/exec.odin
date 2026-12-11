@@ -1,7 +1,6 @@
 package engine
 
 import "base:runtime"
-import "core:sync"
 import "stury:formats/json"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
@@ -130,17 +129,43 @@ Exec_Options :: struct {
 
 @(private)
 stats_add_nodes :: #force_inline proc "contextless" (s: ^Exec_Stats, n: u64) {
-	if s != nil && n > 0 {
-		sync.atomic_add(&s.nodes_built, n)
+	if s != nil {
+		s.nodes_built += n
 	}
 }
 
 @(private)
 stats_add_records :: #force_inline proc "contextless" (s: ^Exec_Stats, scanned, matched, pruned: u64) {
 	if s != nil {
-		if scanned > 0 { sync.atomic_add(&s.records_scanned, scanned) }
-		if matched > 0 { sync.atomic_add(&s.records_matched, matched) }
-		if pruned > 0 { sync.atomic_add(&s.rows_pruned, pruned) }
+		s.records_scanned += scanned
+		s.records_matched += matched
+		s.rows_pruned += pruned
+	}
+}
+
+@(private)
+stats_flush :: #force_inline proc "contextless" (s: ^Exec_Stats, nodes, scanned, matched, pruned: u64) {
+	if s != nil {
+		s.nodes_built += nodes
+		s.records_scanned += scanned
+		s.records_matched += matched
+		s.rows_pruned += pruned
+	}
+}
+
+@(private)
+stats_merge :: proc "contextless" (dst: ^Exec_Stats, src: Exec_Stats) {
+	if dst == nil {
+		return
+	}
+	dst.bytes_in += src.bytes_in
+	dst.bytes_scanned += src.bytes_scanned
+	dst.nodes_built += src.nodes_built
+	dst.records_scanned += src.records_scanned
+	dst.records_matched += src.records_matched
+	dst.rows_pruned += src.rows_pruned
+	if dst.fallback_reason == "" && src.fallback_reason != "" {
+		dst.fallback_reason = src.fallback_reason
 	}
 }
 

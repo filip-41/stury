@@ -164,27 +164,29 @@ Chunk_Context :: struct {
 	framing:   tape.Framing,
 	max_bytes: u64,
 	p:         Pass_Options,
-	width:     int,
-	count:     int,
-	fold:      bool,
-	held:      []tape.Token,
-	head:      []u8,
+	width:           int,
+	count:           int,
+	has_dup_headers: bool,
+	fold:            bool,
+	held:            []tape.Token,
+	head:            []u8,
 }
 
 // Captures parallel chunk invariants from `r` by value so `&r` is not captured inside parallel worker jobs.
 @(private = "file")
 chunk_context_of :: #force_inline proc "contextless" (r: ^Records) -> Chunk_Context {
 	return {
-		src       = r.src,
-		opts      = r.opts,
-		framing   = r.framing,
-		max_bytes = r.max_bytes,
-		p         = r.p,
-		width     = r.width,
-		count     = r.count,
-		fold      = r.fold,
-		held      = r.held,
-		head      = r.head,
+		src             = r.src,
+		opts            = r.opts,
+		framing         = r.framing,
+		max_bytes       = r.max_bytes,
+		p               = r.p,
+		width           = r.width,
+		count           = r.count,
+		has_dup_headers = r.has_dup_headers,
+		fold            = r.fold,
+		held            = r.held,
+		head            = r.head,
 	}
 }
 
@@ -196,7 +198,7 @@ chunk_records_prepare :: #force_inline proc "contextless" (lr: ^Records, ctx: Ch
 		lr.records = {src = ctx.src[:chunk.hi], opts = ctx.opts, framing = ctx.framing, pos = chunk.lo, at = .Open, max_bytes = ctx.max_bytes}
 		lr.opts.runner, lr.opts.scratch = nil, scratch
 		lr.spec, lr.p, lr.width, lr.count = S, ctx.p, ctx.width, ctx.count
-		lr.refuse, lr.fold, lr.clip, lr.comment_lo, lr.skip_lo = false, ctx.fold, 0, 0, 0
+		lr.refuse, lr.has_dup_headers, lr.fold, lr.clip, lr.comment_lo, lr.skip_lo = false, ctx.has_dup_headers, ctx.fold, 0, 0, 0
 		lr.held, lr.head, lr.head_lo = ctx.held, ctx.head, 0
 		lr.frame, lr.scan = {}, {}
 		lr.open, lr.started, lr.carried = false, false, false
@@ -495,7 +497,7 @@ records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out:
 			}
 			sd := Scan_Data{head = {ctx = chunk_context_of(r), pos = r.pos, out = out, read = read, caller = caller}, demand = demand, docs = docs, saved_width = saved_width}
 			if n, done := build.records_scan_chunks(r, &FORMATS[S], demand, docs, '\n', cap, caller, &sd, dsv_cut_window_for(S), dsv_count_chunk_for(S), run_worker); done {
-				dedup_scanned_rows(r, demand, out[:n], docs[:n], S)
+				dedup_scanned_rows(r, demand, out[:n], docs[:n], S, caller)
 				return n
 			}
 		}
@@ -505,56 +507,211 @@ records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out:
 	if fb {
 		got += build.records_scan(r, demand, out[got:], docs[got:], &FORMATS[S], &RULES, read, caller, nil, node_bound, frame, walk, {}, got > 0)
 	}
-	dedup_scanned_rows(r, demand, out[:got], docs[:got], S)
+	dedup_scanned_rows(r, demand, out[:got], docs[:got], S, caller)
 	if p := r.opts.pieces; p != nil && r.skip_lo != 0 && r.at != .Done {
 		p.keep = min(p.keep, u64(r.skip_lo - 1))
 	}
 	return got
 }
 
+@(private = "file")
+dup_slots_pow2 :: proc "contextless" (n: int) -> int {
+	s := 2
+	for s < 2 * n {
+		s *= 2
+	}
+	return s
+}
+
+// O(W) header duplicate detection run once per `Records` when parsing the header.
 @(private)
-header_has_dups :: proc "contextless" (head: []u8, $S: Spec, keys: []tape.Token) -> bool {
+detect_dup_headers :: proc(head: []u8, $S: Spec, keys: []tape.Token, alloc: runtime.Allocator) -> bool #no_bounds_check {
 	if len(keys) < 2 {
 		return false
 	}
 	f := &FORMATS[S]
-	for k, i in keys {
+	stack_slots: [256]u32
+	slots: []u32
+	slots_heap: []u32
+	need := dup_slots_pow2(len(keys))
+	if need <= len(stack_slots) {
+		slots = stack_slots[:need]
+	} else {
+		slots_heap, _ = make([]u32, need, alloc)
+		slots = slots_heap
+	}
+	defer if slots_heap != nil {
+		delete(slots_heap, alloc)
+	}
+	if len(slots) == 0 {
+		for k, i in keys {
+			if k.spelling & tape.SPELLING_PLACED != 0 { continue }
+			for o in keys[:i] {
+				if o.spelling & tape.SPELLING_PLACED == 0 && same_key(f, head, k, o) { return true }
+			}
+		}
+		return false
+	}
+	mask := u32(len(slots) - 1)
+	for k, col in keys {
 		if k.spelling & tape.SPELLING_PLACED != 0 {
 			continue
 		}
-		for o in keys[:i] {
-			if o.spelling & tape.SPELLING_PLACED != 0 {
-				continue
-			}
-			if same_key(f, head, k, o) {
+		i := f.key_hash(head, k) & mask
+		for ; slots[i] != 0; i = (i + 1) & mask {
+			if same_key(f, head, k, keys[slots[i] - 1]) {
 				return true
 			}
 		}
+		slots[i] = u32(col + 1)
 	}
 	return false
 }
 
 @(private = "file")
-dedup_scanned_rows :: proc "contextless" (r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, $S: Spec) {
-	if len(out) == 0 || r.p.no_header || !build.demand_is_whole(demand) {
+dedup_scanned_rows :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, $S: Spec, caller: runtime.Allocator) {
+	if len(out) == 0 || r.p.no_header || !r.has_dup_headers || !build.demand_is_whole(demand) {
 		return
 	}
 	resolved := tape.read_dups(&FORMATS[S], r.opts.dups)
 	if resolved != .First && resolved != .Last {
 		return
 	}
-	if !header_has_dups(r.head, S, r.held[:min(r.width, len(r.held))]) {
+	keys := r.held[:min(r.width, len(r.held))]
+	w := len(keys)
+	if w < 2 {
 		return
 	}
+
+	// Precompute per-column duplicate links once per batch in O(W):
+	// - `.First`: `link[col] = prev_col >= 0` when `col` repeats an earlier column.
+	// - `.Last`:  `link[col] = next_col >= 0` when a later column repeats `col`.
+	scratch := r.opts.scratch if r.opts.scratch.procedure != nil else caller
+	stack_links: [FRAME_KEYS]i32 = ---
+	stack_slots: [256]u32
+	links: []i32
+	links_heap: []i32
+	slots: []u32
+	slots_heap: []u32
+	if w <= len(stack_links) {
+		links = stack_links[:w]
+	} else {
+		links_heap, _ = make([]i32, w, scratch)
+		links = links_heap
+	}
+	defer if links_heap != nil {
+		delete(links_heap, scratch)
+	}
+	need := dup_slots_pow2(w)
+	if need <= len(stack_slots) {
+		slots = stack_slots[:need]
+	} else if len(links) == w {
+		slots_heap, _ = make([]u32, need, scratch)
+		slots = slots_heap
+	}
+	defer if slots_heap != nil {
+		delete(slots_heap, scratch)
+	}
+
+	if len(links) == w && len(slots) == need {
+		for j in 0 ..< w {
+			links[j] = -1
+		}
+		f := &FORMATS[S]
+		head := r.head
+		mask := u32(len(slots) - 1)
+		next_col: for k, col in keys {
+			if k.spelling & tape.SPELLING_PLACED != 0 {
+				continue
+			}
+			i := f.key_hash(head, k) & mask
+			for ; slots[i] != 0; i = (i + 1) & mask {
+				prev := int(slots[i] - 1)
+				if same_key(f, head, k, keys[prev]) {
+					if resolved == .First {
+						links[col] = i32(prev)
+					} else {
+						links[prev] = i32(col)
+					}
+					slots[i] = u32(col + 1)
+					continue next_col
+				}
+			}
+			slots[i] = u32(col + 1)
+		}
+		for i in 0 ..< len(out) {
+			if out[i].err == nil {
+				dedup_row_doc_indexed(&docs[i], resolved, links)
+			}
+		}
+		return
+	}
+
+	// OOM fallback for very wide headers when scratch cannot hold the link table.
 	for i in 0 ..< len(out) {
 		if out[i].err == nil {
-			dedup_row_doc(&docs[i], S, resolved)
+			dedup_row_doc_fallback(&docs[i], S, resolved)
 		}
 	}
 }
 
 @(private = "file")
-dedup_row_doc :: proc "contextless" (doc: ^tape.Document, $S: Spec, dups: tape.Duplicates) #no_bounds_check {
+dedup_row_doc_finish :: #force_inline proc(doc: ^tape.Document, kept, cells: int) #no_bounds_check {
+	if kept == cells {
+		return
+	}
+	new_len := 1 + 2 * kept
+	doc.nodes[0].n = u32(new_len)
+	doc.nodes[0].spelling = (doc.nodes[0].spelling & ~tape.MAX_CHILDREN) | u16(min(kept, int(tape.MAX_CHILDREN)))
+	if len(doc.counts) > 0 && doc.counts[0].node == 0 {
+		if kept >= int(tape.MAX_CHILDREN) {
+			doc.counts[0].count = u32(kept)
+		} else {
+			if doc.allocator.procedure != nil {
+				delete(doc.counts, doc.allocator)
+			}
+			doc.counts = nil
+		}
+	}
+	doc.nodes = doc.nodes[:new_len]
+}
+
+// O(W) per-row deduplication using precomputed header `links` (zero `same_key` calls per row).
+@(private = "file")
+dedup_row_doc_indexed :: proc(doc: ^tape.Document, dups: tape.Duplicates, links: []i32) #no_bounds_check {
+	if len(doc.nodes) < 5 {
+		return
+	}
+	root := doc.nodes[0]
+	if root.kind != .Object || root.spelling & tape.CONTAINER_PARTIAL != 0 {
+		return
+	}
+	cells := (len(doc.nodes) - 1) / 2
+	if cells < 2 || 1 + 2 * cells != len(doc.nodes) {
+		return
+	}
+	kept := 0
+	for j in 0 ..< cells {
+		dropped := false
+		if j < len(links) {
+			ln := links[j]
+			if ln >= 0 {
+				dropped = (dups == .First) || (int(ln) < cells)
+			}
+		}
+		if !dropped {
+			if kept != j {
+				doc.nodes[1 + 2 * kept] = doc.nodes[1 + 2 * j]
+				doc.nodes[2 + 2 * kept] = doc.nodes[2 + 2 * j]
+			}
+			kept += 1
+		}
+	}
+	dedup_row_doc_finish(doc, kept, cells)
+}
+
+@(private = "file", cold)
+dedup_row_doc_fallback :: proc(doc: ^tape.Document, $S: Spec, dups: tape.Duplicates) #no_bounds_check {
 	if len(doc.nodes) < 5 {
 		return
 	}
@@ -593,18 +750,5 @@ dedup_row_doc :: proc "contextless" (doc: ^tape.Document, $S: Spec, dups: tape.D
 			kept += 1
 		}
 	}
-	if kept == cells {
-		return
-	}
-	new_len := 1 + 2 * kept
-	doc.nodes[0].n = u32(new_len)
-	doc.nodes[0].spelling = (doc.nodes[0].spelling & ~tape.MAX_CHILDREN) | u16(min(kept, int(tape.MAX_CHILDREN)))
-	if len(doc.counts) > 0 && doc.counts[0].node == 0 {
-		if kept >= int(tape.MAX_CHILDREN) {
-			doc.counts[0].count = u32(kept)
-		} else {
-			doc.counts = nil
-		}
-	}
-	doc.nodes = doc.nodes[:new_len]
+	dedup_row_doc_finish(doc, kept, cells)
 }

@@ -408,3 +408,172 @@ test_skip_formats_exempts_only_listed_formats :: proc(t: ^testing.T) {
 	defer check.result_destroy(&rv)
 	testing.expect(t, rv.valid)
 }
+
+// Nested `anyOf`/`oneOf` under `best_match = true` must disable recursive `best_match` inside candidate
+// arm scoring so a 20-layer binary choice DAG stays linear instead of exploding `2^20` times.
+@(test)
+test_best_match_nested_choices_no_exponential_blowup :: proc(t: ^testing.T) {
+	util.deadline(t)
+	DEPTH :: 20
+
+	// 1. 20-layer binary DAG (`any_of = [i+1, i+1]`): quiet pass memoizes via `Verdict_Memo`, and
+	// disabling recursive `best_match` keeps error emission linear instead of `2^20` re-evaluations.
+	{
+		d := rules.Description{root = 0}
+		defer {
+			for n in d.nodes { delete(n.any_of) }
+			delete(d.nodes)
+		}
+		for i in 0 ..< DEPTH {
+			arms := make([]rules.Node_Index, 2)
+			arms[0] = rules.Node_Index(i + 1)
+			arms[1] = rules.Node_Index(i + 1)
+			append(&d.nodes, rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1, any_of = arms, rules = {unique = true}})
+		}
+		append(&d.nodes, rules.Node{kinds = {.String}, array = -1, object = -1})
+
+		plan, cerr := check.compile(&d)
+		testing.expect_value(t, cerr.kind, check.Error_Kind.None)
+		defer check.plan_destroy(&plan)
+
+		for on_doc in ([?]bool{false, true}) {
+			sink: check.Sink
+			check.sink_init(&sink); defer check.sink_destroy(&sink)
+			r: check.Result
+			if on_doc {
+				doc, _ := mock.build_text(`42`); defer tape.destroy(&doc)
+				r = check.check_document(&doc, &plan, {best_match = true}, &sink)
+			} else {
+				r = mock.check_text(`42`, &plan, opts = {best_match = true}, sink = &sink)
+			}
+			defer check.result_destroy(&r)
+			testing.expect(t, !r.valid)
+			testing.expect_value(t, r.err.kind, check.Error_Kind.No_Arm)
+			// Only the outer `/anyOf` runs `best_match`; inner `/anyOf/0/anyOf` emits a single `.No_Arm`.
+			testing.expect_value(t, len(sink.entries), 2)
+			if len(sink.entries) == 2 {
+				testing.expect_value(t, sink.entries[0].kind, check.Error_Kind.No_Arm)
+				testing.expect_value(t, sink.entries[0].keyword_location, "/anyOf")
+				testing.expect_value(t, sink.entries[1].kind, check.Error_Kind.No_Arm)
+				testing.expect_value(t, sink.entries[1].keyword_location, "/anyOf/0/anyOf")
+			}
+		}
+
+		// `best_match = true` with `sink == nil` must skip best-match scoring cleanly.
+		r_nosink := mock.check_text(`42`, &plan, opts = {best_match = true})
+		defer check.result_destroy(&r_nosink)
+		testing.expect(t, !r_nosink.valid)
+		testing.expect_value(t, r_nosink.err.kind, check.Error_Kind.No_Arm)
+	}
+
+	// 2. 20-layer chain (`any_of = [i+1, leaf_fail]`) with a tight step budget stays strictly linear.
+	{
+		d := rules.Description{root = 0}
+		defer {
+			for n in d.nodes { delete(n.any_of) }
+			delete(d.nodes)
+		}
+		leaf_idx := rules.Node_Index(DEPTH)
+		for i in 0 ..< DEPTH {
+			arms := make([]rules.Node_Index, 2)
+			arms[0] = rules.Node_Index(i + 1)
+			arms[1] = leaf_idx
+			append(&d.nodes, rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1, any_of = arms, rules = {unique = true}})
+		}
+		append(&d.nodes, rules.Node{kinds = {.String}, array = -1, object = -1})
+
+		plan, cerr := check.compile(&d)
+		testing.expect_value(t, cerr.kind, check.Error_Kind.None)
+		defer check.plan_destroy(&plan)
+
+		opts := check.Options{best_match = true, budget = {steps = 300}}
+		sink: check.Sink
+		check.sink_init(&sink); defer check.sink_destroy(&sink)
+		r := mock.check_text(`42`, &plan, opts = opts, sink = &sink)
+		defer check.result_destroy(&r)
+		testing.expect(t, !r.valid)
+		testing.expect_value(t, r.err.kind, check.Error_Kind.No_Arm)
+	}
+}
+
+// Wide `oneOf` under `best_match = true` with a tight `budget.memory`: discarded candidate arm errors
+// must not permanently drain `mem_budget`; only the winning branch's errors are charged.
+@(test)
+test_best_match_wide_oneof_does_not_overcharge_memory_budget :: proc(t: ^testing.T) {
+	util.deadline(t)
+	ARMS :: 32
+	d := rules.Description{root = 0}
+	defer {
+		for n in d.nodes {
+			delete(n.one_of)
+		}
+		for obj in d.objects {
+			delete(obj.members)
+		}
+		delete(d.nodes)
+		delete(d.objects)
+	}
+
+	// Node 0: root `oneOf` over 32 object branches (held via `unique = true`).
+	one_of_arms := make([]rules.Node_Index, ARMS)
+	for i in 0 ..< ARMS {
+		one_of_arms[i] = rules.Node_Index(1 + i)
+	}
+	append(&d.nodes, rules.Node{kinds = {.Object}, array = -1, object = -1, one_of = one_of_arms, rules = {unique = true}})
+
+	// Nodes 1..ARMS: branch objects. Nodes ARMS+1..ARMS+2: integer >= 1 leaf and string leaf.
+	int_leaf := rules.Node_Index(1 + ARMS)
+	str_leaf := rules.Node_Index(2 + ARMS)
+	for i in 0 ..< ARMS {
+		append(&d.nodes, rules.Node{kinds = {.Object}, array = -1, object = i32(i)})
+	}
+	append(&d.nodes, rules.Node{kinds = {.Integer}, array = -1, object = -1, rules = {minimum = "1"}})
+	append(&d.nodes, rules.Node{kinds = {.String}, array = -1, object = -1})
+
+	// Branch 0..30 each require 6 missing fields (so 31 * 6 = 186 discarded errors);
+	// Branch 31 requires only `ok_key` (present) and checks `val >= 1` (1 near-miss error).
+	missing_names := [6]string{"m_alpha", "m_beta", "m_gamma", "m_delta", "m_epsilon", "m_zeta"}
+	for i in 0 ..< ARMS {
+		if i < ARMS - 1 {
+			mems := make([]rules.Member, len(missing_names))
+			for nm, j in missing_names {
+				mems[j] = {name = nm, node = str_leaf, required = true}
+			}
+			append(&d.objects, rules.Object{members = mems, additional = rules.NONE, keys = rules.NONE})
+		} else {
+			mems := make([]rules.Member, 2)
+			mems[0] = {name = "ok_key", node = str_leaf, required = true}
+			mems[1] = {name = "val", node = int_leaf, required = true}
+			append(&d.objects, rules.Object{members = mems, additional = rules.NONE, keys = rules.NONE})
+		}
+	}
+
+	plan, cerr := check.compile(&d)
+	testing.expect_value(t, cerr.kind, check.Error_Kind.None)
+	defer check.plan_destroy(&plan)
+
+	// 186 discarded errors would charge > 50 KiB if permanently billed to `mem_budget`.
+	// With a 16 KiB memory budget, only the winning branch (2 entries) is charged and must succeed.
+	opts := check.Options{best_match = true, budget = {memory = 16 * 1024}}
+	input := `{"ok_key":"yes","val":-7}`
+	for on_doc in ([?]bool{false, true}) {
+		sink: check.Sink
+		check.sink_init(&sink); defer check.sink_destroy(&sink)
+		r: check.Result
+		if on_doc {
+			doc, _ := mock.build_text(input); defer tape.destroy(&doc)
+			r = check.check_document(&doc, &plan, opts, &sink)
+		} else {
+			r = mock.check_text(input, &plan, opts = opts, sink = &sink)
+		}
+		defer check.result_destroy(&r)
+		testing.expect(t, !r.valid)
+		testing.expectf(t, r.err.kind == .No_Arm, "doc=%v expected .No_Arm (not .Exceeded), got %v", on_doc, r.err.kind)
+		testing.expect_value(t, len(sink.entries), 2)
+		if len(sink.entries) == 2 {
+			testing.expect_value(t, sink.entries[0].expected, "branch 31")
+			testing.expect_value(t, sink.entries[1].kind, check.Error_Kind.Below_Minimum)
+			testing.expect_value(t, sink.entries[1].instance_location, "/val")
+		}
+	}
+}

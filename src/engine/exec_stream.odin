@@ -94,6 +94,11 @@ eval_serial_batch :: proc(
 	opts: ^Exec_Options,
 	res: ^Exec_Result,
 ) -> bool {
+	track_stats := opts.stats != nil
+	batch_nodes, batch_scanned, batch_matched: u64
+	defer if track_stats {
+		stats_flush(opts.stats, batch_nodes, batch_scanned, batch_matched, 0)
+	}
 	for i in 0 ..< len(out_recs) {
 		r_info := adjust_rec_offset(out_recs[i], base_off)
 		if r_info.err != nil {
@@ -112,8 +117,8 @@ eval_serial_batch :: proc(
 			whole_rec_doc.partial = nil
 			doc_ptr = &whole_rec_doc
 		}
-		if opts.stats != nil {
-			stats_add_nodes(opts.stats, u64(len(doc_ptr.nodes)))
+		if track_stats {
+			batch_nodes += u64(len(doc_ptr.nodes))
 		}
 		if opts.eval != nil && allow_fast_json && fast_buf != nil && can_fast_json_doc(dec, doc_ptr, opts.fast_json, opts) {
 			clear(fast_buf)
@@ -123,8 +128,9 @@ eval_serial_batch :: proc(
 					return false
 				}
 				res.emitted += 1
-				if opts.stats != nil {
-					stats_add_records(opts.stats, 1, 1, 0)
+				if track_stats {
+					batch_scanned += 1
+					batch_matched += 1
 				}
 				k := doc_ptr.nodes[0].kind
 				res.has_last = true
@@ -134,8 +140,9 @@ eval_serial_batch :: proc(
 		}
 		r := eval_or_emit_doc(doc_ptr, meta, opts)
 		res.emitted += r.emitted
-		if opts.stats != nil {
-			stats_add_records(opts.stats, 1, 1 if r.emitted > 0 else 0, 0)
+		if track_stats {
+			batch_scanned += 1
+			if r.emitted > 0 { batch_matched += 1 }
 		}
 		if r.err == .Tainted {
 			if res.emitted == 0 && (opts.rerun_whole_on_taint || dec.rerun_safe) {
@@ -349,6 +356,11 @@ exec_records_find_whole :: proc(
 
 	rec_ro := ro
 	rec_ro.runner = nil
+	track_stats := opts.stats != nil
+	tot_nodes, tot_scanned, tot_matched: u64
+	defer if track_stats {
+		stats_flush(opts.stats, tot_nodes, tot_scanned, tot_matched, 0)
+	}
 	for {
 		n := tape.records_find(recs, nil, out_recs[:], answers[:], {}, opts.allocator)
 		if n == 0 {
@@ -382,12 +394,13 @@ exec_records_find_whole :: proc(
 			}
 			meta := make_record_meta(opts, res.records, r_info, raw)
 			res.records += 1
-			if opts.stats != nil {
-				stats_add_nodes(opts.stats, u64(len(doc.nodes)))
+			if track_stats {
+				tot_nodes += u64(len(doc.nodes))
 			}
 			r := eval_or_emit_doc(&doc, meta, opts)
-			if opts.stats != nil {
-				stats_add_records(opts.stats, 1, 1 if r.emitted > 0 else 0, 0)
+			if track_stats {
+				tot_scanned += 1
+				if r.emitted > 0 { tot_matched += 1 }
 			}
 			tape.destroy(&doc)
 			merge_result(&res, r)

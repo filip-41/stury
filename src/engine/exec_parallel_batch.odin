@@ -68,6 +68,22 @@ eval_record_batch_slice_par :: proc(
 		delete(slots, opts.allocator)
 	}
 
+	Batch_Slot_Stats :: struct {
+		nodes_built: u64,
+		matched:     u64,
+	}
+	slot_stats: []Batch_Slot_Stats
+	if opts.stats != nil {
+		sserr: runtime.Allocator_Error
+		slot_stats, sserr = make([]Batch_Slot_Stats, nw, opts.allocator)
+		if sserr != nil {
+			return {err = .No_Memory, read_err = sserr}
+		}
+	}
+	defer if slot_stats != nil {
+		delete(slot_stats, opts.allocator)
+	}
+
 	Slice_Job :: struct {
 		dec:            ^Decision,
 		src:            []u8,
@@ -79,6 +95,7 @@ eval_record_batch_slice_par :: proc(
 		nw:             int,
 		opts:           ^Exec_Options,
 		slots:          []Slot_Buffer,
+		slot_stats:     []Batch_Slot_Stats,
 		alloc_wrap:     hook.Locked_Allocator,
 		scratch_wrap:   hook.Locked_Allocator,
 		locked_scratch: runtime.Allocator,
@@ -96,6 +113,7 @@ eval_record_batch_slice_par :: proc(
 		nw            = nw,
 		opts          = opts,
 		slots         = slots,
+		slot_stats    = slot_stats,
 	}
 	hook.locked_allocator_init(&job.alloc_wrap, opts.allocator)
 	if build_whole {
@@ -122,6 +140,12 @@ eval_record_batch_slice_par :: proc(
 		if j.opts.workers.init != nil {
 			wctx = j.opts.workers.init(j.opts.eval_ctx, k, lalloc)
 			sb.wctx = wctx
+		}
+
+		track_stats := len(j.slot_stats) > 0
+		local_nodes, local_matched: u64
+		defer if track_stats {
+			j.slot_stats[k] = {nodes_built = local_nodes, matched = local_matched}
 		}
 
 		for i in lo ..< hi {
@@ -156,17 +180,17 @@ eval_record_batch_slice_par :: proc(
 				}
 			}
 			meta := make_record_meta(j.opts, j.base_rec_idx + u64(i), r_info, raw)
-			before_offs := len(sb.offs)
-			if j.opts.stats != nil {
-				sb.nodes_built += u64(len(doc_val.nodes))
+			before_offs := len(sb.offs) if track_stats else 0
+			if track_stats {
+				local_nodes += u64(len(doc_val.nodes))
 			}
 			ret_err := j.opts.eval(wctx, &doc_val, meta, Emitter{fn = slot_emit_fn, data = sb})
 			if built_doc {
 				tape.destroy(&doc_val)
 			}
 			sb.res.records += 1
-			if j.opts.stats != nil && len(sb.offs) > before_offs {
-				sb.matched += 1
+			if track_stats && len(sb.offs) > before_offs {
+				local_matched += 1
 			}
 			if sb.err == .No_Memory || ret_err == .No_Memory {
 				sb.err = .No_Memory
@@ -191,6 +215,11 @@ eval_record_batch_slice_par :: proc(
 	defer delete(dsv_row_buf)
 
 	res: Exec_Result
+	track_stats := opts.stats != nil
+	tot_nodes, tot_scanned, tot_matched: u64
+	defer if track_stats {
+		stats_flush(opts.stats, tot_nodes, tot_scanned, tot_matched, 0)
+	}
 	for k in 0 ..< nw {
 		lo, hi := slice_bounds(k, nw, n)
 		if lo >= hi {
@@ -207,9 +236,10 @@ eval_record_batch_slice_par :: proc(
 				return res
 			}
 			res.records += sb.res.records
-			if opts.stats != nil {
-				stats_add_nodes(opts.stats, sb.nodes_built)
-				stats_add_records(opts.stats, sb.res.records, sb.matched, 0)
+			if track_stats {
+				tot_nodes += slot_stats[k].nodes_built
+				tot_scanned += sb.res.records
+				tot_matched += slot_stats[k].matched
 			}
 			if merr := merge_slot_worker(sb, k, opts); merr != .None {
 				notify_worker_fallback(opts, opts.file_index, out_recs[lo].lo)
@@ -262,12 +292,13 @@ eval_record_batch_slice_par :: proc(
 					continue
 				}
 				res.records += 1
-				if opts.stats != nil {
-					stats_add_nodes(opts.stats, u64(len(doc_val.nodes)))
+				if track_stats {
+					tot_nodes += u64(len(doc_val.nodes))
 				}
 				sub := eval_or_emit_doc(&doc_val, meta, &replay_opts)
-				if opts.stats != nil {
-					stats_add_records(opts.stats, 1, 1 if sub.emitted > 0 else 0, 0)
+				if track_stats {
+					tot_scanned += 1
+					if sub.emitted > 0 { tot_matched += 1 }
 				}
 				tape.destroy(&doc_val)
 				merge_result(&res, sub)
@@ -281,12 +312,13 @@ eval_record_batch_slice_par :: proc(
 			if clear_partial && doc_val.partial != nil {
 				doc_val.partial = nil
 			}
-			if opts.stats != nil {
-				stats_add_nodes(opts.stats, u64(len(doc_val.nodes)))
+			if track_stats {
+				tot_nodes += u64(len(doc_val.nodes))
 			}
 			sub := eval_or_emit_doc(&doc_val, meta, &replay_opts)
-			if opts.stats != nil {
-				stats_add_records(opts.stats, 1, 1 if sub.emitted > 0 else 0, 0)
+			if track_stats {
+				tot_scanned += 1
+				if sub.emitted > 0 { tot_matched += 1 }
 			}
 			res.emitted += sub.emitted
 			if sub.err == .Tainted {

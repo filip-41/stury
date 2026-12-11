@@ -1,6 +1,7 @@
 // Document-mode held-value applicator runtime (`eval_held_node`, `eval_apply`, `uniqueItems`, and `Key_Constraint`).
 package check
 
+import "core:mem"
 import "core:strconv"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
@@ -93,17 +94,23 @@ eval_apply :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, owne
 		kind := Error_Kind.No_Arm if hits == 0 else Error_Kind.Many_Arms
 		kw := "oneOf" if is_one else "anyOf"
 		if emit && hits == 0 {
-			if h.arm_errors {
+			switch h.choice_mode {
+			case .Default:
+			case .All_Arms:
 				for rec in ap.arms {
 					subcheck_node(h, doc, node, rec, nil, owner, quiet = false)
 					if h.fatal != .None { return false }
 				}
 				emit_or_first(h, kind, at, kw, "", owner)
 				return false
-			}
-			if h.best_match && len(ap.arms) > 0 && len(ap.arms) <= BEST_MATCH_MAX_ARMS {
-				emit_best_match_node(h, doc, node, ap.arms, at, kw, owner)
-				return false
+			case .Best_Match:
+				if h.sink != nil && len(ap.arms) > 0 && len(ap.arms) <= BEST_MATCH_MAX_ARMS {
+					Node_Arm_Ctx :: struct { doc: ^tape.Document, node: tape.Node_Index }
+					emit_best_match(h, ap.arms, at, kw, owner, Node_Arm_Ctx{doc, node}, proc(ch: ^Checker, c: Node_Arm_Ctx, rec: i32, ow: ^Record) {
+						_ = subcheck_node(ch, c.doc, c.node, rec, nil, ow, quiet = false)
+					})
+					return false
+				}
 			}
 		}
 		emit_or_first(h, kind, at, kw, "", owner)
@@ -266,34 +273,27 @@ format_branch_label :: proc(buf: []u8, idx: int) -> string {
 	return string(buf[:n + len(num)])
 }
 
-@(private)
-current_instance_depth :: proc(h: ^Checker, owner: ^Record) -> int {
-	inst := make([dynamic]tape.Step, h.scratch)
-	defer delete(inst)
-	if !append_current_instance_path(h, &inst, owner) { return 0 }
-	return len(inst)
-}
-
-@(private)
-emit_best_match_finish :: proc(h: ^Checker, best: ^Sink, best_idx: int, at: u64, kw: string, owner: ^Record) {
-	lbl_buf: [32]u8 = ---
-	exp := format_branch_label(lbl_buf[:], best_idx)
-	emit_or_first(h, .No_Arm, at, kw, exp, owner)
-	if h.fatal != .None || best == nil { return }
-	for e in best.entries {
-		emit_check_error_steps(h, h.sink, e.kind, e.at - h.at_bias, e.keyword, e.expected, e.path, e.keyword_path, h.buffering_choice)
-		if h.fatal != .None { return }
-	}
-}
-
-@(private = "file")
-emit_best_match_node :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, arms: []i32, at: u64, kw: string, owner: ^Record) {
+@(private, cold)
+emit_best_match :: proc(
+	h: ^Checker,
+	arms: []i32,
+	at: u64,
+	kw: string,
+	owner: ^Record,
+	ctx: $C,
+	$run_arm: proc(h: ^Checker, ctx: C, rec: i32, owner: ^Record),
+) {
+	if h.sink == nil || h.fatal != .None { return }
 	base_depth := current_instance_depth(h, owner)
-	if h.fatal != .None { return }
 
-	sink_a, sink_b: Sink
-	sink_init(&sink_a, h.scratch)
-	sink_init(&sink_b, h.scratch)
+	sink_a := Sink{allocator = h.scratch}
+	sink_b := Sink{allocator = h.scratch}
+	sink_a.entries.allocator = h.scratch
+	sink_b.entries.allocator = h.scratch
+	mem.dynamic_arena_init(&sink_a.arena, h.scratch, h.scratch, block_size = 512)
+	mem.dynamic_arena_init(&sink_b.arena, h.scratch, h.scratch, block_size = 512)
+	sink_a.arena_ready = true
+	sink_b.arena_ready = true
 	defer {
 		sink_destroy(&sink_a)
 		sink_destroy(&sink_b)
@@ -302,13 +302,15 @@ emit_best_match_node :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_I
 	best_idx := -1
 	best_score: Branch_Score
 
-	saved_sink, saved_buf, saved_fo := h.sink, h.buffering_choice, h.choice_sink_fo
+	saved_sink, saved_buf, saved_fo, saved_mode := h.sink, h.buffering_choice, h.choice_sink_fo, h.choice_mode
 	for rec, arm_idx in arms {
 		if !charge_step_one(h) { return }
 		sink_clear(cand)
-		h.sink, h.buffering_choice, h.choice_sink_fo = cand, false, -1
-		_ = subcheck_node(h, doc, node, rec, nil, owner, quiet = false)
-		h.sink, h.buffering_choice, h.choice_sink_fo = saved_sink, saved_buf, saved_fo
+		// Score candidate arms in scratch without permanently draining `h.mem_budget`, and disable
+		// recursive `best_match` so nested `anyOf`/`oneOf` layers cannot amplify exponentially.
+		h.sink, h.buffering_choice, h.choice_sink_fo, h.choice_mode = cand, true, -1, .Default
+		run_arm(h, ctx, rec, owner)
+		h.sink, h.buffering_choice, h.choice_sink_fo, h.choice_mode = saved_sink, saved_buf, saved_fo, saved_mode
 		if cand.oom && h.fatal == .None { h.fatal = .No_Memory }
 		if h.fatal != .None { return }
 		sc := score_branch_entries(cand.entries[:], base_depth)
@@ -318,7 +320,14 @@ emit_best_match_node :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_I
 			best, cand = cand, best
 		}
 	}
-	emit_best_match_finish(h, best if best_idx >= 0 else nil, best_idx, at, kw, owner)
+	lbl_buf: [32]u8 = ---
+	exp := format_branch_label(lbl_buf[:], best_idx)
+	emit_or_first(h, .No_Arm, at, kw, exp, owner)
+	if h.fatal != .None || best_idx < 0 { return }
+	for e in best.entries {
+		emit_check_error_steps(h, h.sink, e.kind, e.at - h.at_bias, e.keyword, e.expected, e.path, e.keyword_path, h.buffering_choice)
+		if h.fatal != .None { return }
+	}
 }
 
 @(private)

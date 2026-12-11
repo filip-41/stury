@@ -154,6 +154,11 @@ exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 
 	out_recs: [RECORD_BATCH_SIZE]tape.Record
 	docs: [RECORD_BATCH_SIZE]tape.Document
+	track_stats := opts.stats != nil
+	tot_nodes, tot_scanned, tot_matched: u64
+	defer if track_stats {
+		stats_flush(opts.stats, tot_nodes, tot_scanned, tot_matched, 0)
+	}
 	for {
 		n := tape.records_scan(recs, &dem, out_recs[:], docs[:], {}, opts.allocator)
 		if n == 0 {
@@ -169,8 +174,8 @@ exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 			}
 			raw := record_slice(src, r_info)
 			res.records += 1
-			if opts.stats != nil {
-				stats_add_nodes(opts.stats, u64(len(docs[i].nodes)))
+			if track_stats {
+				tot_nodes += u64(len(docs[i].nodes))
 			}
 			ok, wrong, werr := emit_projected_doc(&emit_state, &docs[i])
 			if !ok {
@@ -194,8 +199,9 @@ exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 				finish_projected_error(&res, werr, wrong)
 				return res
 			}
-			if opts.stats != nil {
-				stats_add_records(opts.stats, 1, 1, 0)
+			if track_stats {
+				tot_scanned += 1
+				tot_matched += 1
 			}
 		}
 	}

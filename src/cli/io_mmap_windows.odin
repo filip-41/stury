@@ -133,6 +133,69 @@ win_find_pattern :: proc(path: string, alloc: runtime.Allocator) -> (pat: string
 }
 
 @(private)
+canonical_path_of :: proc(path: string, alloc: runtime.Allocator) -> (real: string, ok: bool) {
+	if path == "" || strings.index_byte(path, 0) >= 0 {
+		return "", false
+	}
+	wpath := windows.utf8_to_utf16_alloc(path, alloc)
+	if len(wpath) == 0 {
+		return "", false
+	}
+	defer delete(wpath, alloc)
+	// Metadata-only handle (`dwDesiredAccess = 0`) resolves symlinks/junctions via
+	// `GetFinalPathNameByHandleW` without opening the target for reading.
+	share := windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
+	h := windows.CreateFileW(windows.wstring(raw_data(wpath)), 0, share, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, nil)
+	if h == windows.INVALID_HANDLE_VALUE {
+		return "", false
+	}
+	defer windows.CloseHandle(h)
+
+	strip_win_ext_drive :: proc(s: string, alloc: runtime.Allocator) -> (string, bool) {
+		if len(s) >= 6 && s[0] == '\\' && s[1] == '\\' && s[2] == '?' && s[3] == '\\' && s[5] == ':' {
+			trimmed, cerr := strings.clone(s[4:], alloc)
+			delete(s, alloc)
+			if cerr != nil {
+				return "", false
+			}
+			return trimmed, true
+		}
+		return s, true
+	}
+
+	FILE_NAME_NORMALIZED :: windows.DWORD(0)
+
+	stack_buf: [512]u16 = ---
+	n := windows.GetFinalPathNameByHandleW(h, windows.wstring(raw_data(stack_buf[:])), u32(len(stack_buf)), FILE_NAME_NORMALIZED)
+	if n == 0 {
+		return "", false
+	}
+	if int(n) < len(stack_buf) {
+		s, err := windows.utf16_to_utf8_alloc(stack_buf[:n], alloc)
+		if err != nil || s == "" {
+			delete(s, alloc)
+			return "", false
+		}
+		return strip_win_ext_drive(s, alloc)
+	}
+	heap_buf, herr := make([]u16, int(n) + 1, alloc)
+	if herr != nil {
+		return "", false
+	}
+	defer delete(heap_buf, alloc)
+	n2 := windows.GetFinalPathNameByHandleW(h, windows.wstring(raw_data(heap_buf)), u32(len(heap_buf)), FILE_NAME_NORMALIZED)
+	if n2 == 0 || int(n2) >= len(heap_buf) {
+		return "", false
+	}
+	s, err := windows.utf16_to_utf8_alloc(heap_buf[:n2], alloc)
+	if err != nil || s == "" {
+		delete(s, alloc)
+		return "", false
+	}
+	return strip_win_ext_drive(s, alloc)
+}
+
+@(private)
 walk_list_dir :: proc(path: string, alloc: runtime.Allocator) -> (entries: [dynamic]Walk_Dir_Entry, err: os.Error) {
 	pat, perr := win_find_pattern(path, alloc)
 	if perr != nil {

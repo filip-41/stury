@@ -19,8 +19,9 @@ Records :: struct {
 	p:             Pass_Options,
 	width:         int, // the cells every record has, 0 until the first record of a text with no header
 	count:         int, // the header's cells, kept in `keys` when they fit
-	refuse:        bool, // the records were opened under `.Refuse`, which their header judges and their reads take as `.Default`
-	fold:          bool, // the pass finds each record's end as it reads it, which a CSV text with no pieces, comments, tolerances or step budget allows
+	refuse:          bool, // the records were opened under `.Refuse`, which their header judges and their reads take as `.Default`
+	has_dup_headers: bool, // cached once at header parse: whether any two non-placed header keys match
+	fold:            bool, // the pass finds each record's end as it reads it, which a CSV text with no pieces, comments, tolerances or step budget allows
 	clip:          u64, // the end of a record a fold's walk read past, an unclosed quote having moved it to its line, which the record's walk alone ends at
 	comment_lo:    int, // 1-based byte offset of skipped comment lines before the current record, 0 for none
 	skip_lo:       int, // 1-based byte offset of comment lines skipped across windows before the next record
@@ -93,8 +94,13 @@ records_start :: proc(r: ^Records, $S: Spec) -> tape.Error {
 	}
 	err: tape.Error
 	r.pos, r.width, err = read_header(r.src, S, r.p, keys)
-	if err == nil && r.refuse {
-		err = repeat_fault(r.src, S, keys[:min(r.width, len(keys))], context.allocator)
+	if err == nil {
+		hk := keys[:min(r.width, len(keys))]
+		if r.refuse {
+			err = repeat_fault(r.src, S, hk, context.allocator)
+		} else {
+			r.has_dup_headers = detect_dup_headers(r.src, S, hk, context.allocator)
+		}
 	}
 	return err
 }
@@ -130,8 +136,12 @@ records_header_window :: proc(r: ^Records, $S: Spec) -> tape.Error {
 	err := walk_header(r.src[:hi], S, r.p, keys)
 	append(&s.head, ..r.src[lo:hi]) or_return
 	r.head, r.head_lo = tape.piece_src(s.head[:], lo), lo
-	if err == nil && r.refuse {
-		err = repeat_fault(r.head, S, keys, lists)
+	if err == nil {
+		if r.refuse {
+			err = repeat_fault(r.head, S, keys, lists)
+		} else {
+			r.has_dup_headers = detect_dup_headers(r.head, S, keys, lists)
+		}
 	}
 	return err
 }

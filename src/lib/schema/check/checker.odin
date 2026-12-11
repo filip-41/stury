@@ -77,6 +77,13 @@ Key_Tracker :: struct {
 	table:   map[string]int,
 }
 
+@(private)
+Choice_Mode :: enum u8 {
+	Default,
+	All_Arms,
+	Best_Match,
+}
+
 // No padding between fields: Odin zeroes a `Checker = ---` local whose fields leave a gap. The fields the hook reads per
 // token come first.
 Checker :: struct {
@@ -108,7 +115,7 @@ Checker :: struct {
 	arr_uniq_in_use:   bool,
 	arr_uniq_n:        u8,
 	choice_sink_fo:    i8,
-	arm_errors:        bool,
+	choice_mode:       Choice_Mode,
 	expected:          ^hook.Expected_Memo,
 	src:               []u8,
 	format:            ^tape.Format,
@@ -144,10 +151,7 @@ Checker :: struct {
 	has_attr_facts:    bool,
 	xml_active:        bool,
 	sql_active:        bool,
-	best_match:        bool,
-	_xml_pad:          [3]u8, // explicit padding: Odin zeroes `h: Checker = ---` via `bzero` if implicit padding exists!
 	skip_formats:      rules.String_Formats,
-	_skip_pad:         u32,
 	arr_uniq_slots:    [64]u8,
 	arr_uniq_spells:   [32]u16,
 	arr_uniq_strs:     [32]string,
@@ -209,7 +213,13 @@ checker_start :: #force_inline proc(h: ^Checker, plan: ^Plan, src: []u8, format:
 	h.dups = .Last if dups == .All else dups
 	h.judge_dups, h.in_doc_group, h.on_doc, h.no_factor, h.quiet, h.failed = false, false, false, false, false, false
 	h.fatal, h.need_reread, h.reread_runs = .None, false, false
-	h.buffering_choice, h.choice_sink_fo, h.arm_errors, h.best_match, h.skip_formats = false, -1, opts.arm_errors, opts.best_match, opts.skip_formats
+	choice_mode := Choice_Mode.Default
+	if opts.arm_errors {
+		choice_mode = .All_Arms
+	} else if opts.best_match && sink != nil {
+		choice_mode = .Best_Match
+	}
+	h.buffering_choice, h.choice_sink_fo, h.choice_mode, h.skip_formats = false, -1, choice_mode, opts.skip_formats
 	h.dup_hit, h.dup_at = false, tape.NO_BYTE
 	h.first_arena, h.first_recorded = nil, false
 	h.frames, h.frames_heap, h.sp = h.frames_buf[:], false, 0
@@ -330,7 +340,13 @@ run_judge_string :: proc(h: ^Checker, l: ^rules.Leaf, text: string) -> (fails: r
 	defer if sc_ptr != nil {
 		regex.scratch_destroy(sc_ptr)
 	}
-	sf, rerr := rules.judge_string(l, text, sc_ptr, remaining_steps(h), h.scratch, h.skip_formats)
+	sf: rules.Failures
+	rerr: regex.Error
+	if l.formats != {} && (l.formats & h.skip_formats) != {} {
+		sf, rerr = rules.judge_string_skip(l, text, sc_ptr, remaining_steps(h), h.scratch, h.skip_formats)
+	} else {
+		sf, rerr = rules.judge_string(l, text, sc_ptr, remaining_steps(h), h.scratch)
+	}
 	if sc_ptr != nil { charge_steps(h, sc.spent) }
 	if rerr.kind != .None {
 		h.fatal = .Exceeded if rerr.kind == .Steps else .No_Memory

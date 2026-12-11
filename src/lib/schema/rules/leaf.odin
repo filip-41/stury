@@ -256,8 +256,8 @@ trivial :: proc "contextless" (l: ^Leaf) -> bool {
 		l.max_members == max(u64)
 }
 
-@(require_results)
-judge_string :: proc(l: ^Leaf, text: string, scratch: ^regex.Scratch, steps: u64 = 0, format_scratch := context.allocator, skip_formats: String_Formats = {}) -> (fails: Failures, regex_err: regex.Error) {
+@(private = "file", require_results)
+judge_string_core :: #force_inline proc(l: ^Leaf, text: string, scratch: ^regex.Scratch, steps: u64) -> (fails: Failures, regex_err: regex.Error) {
 	if l.min_length > 0 || l.max_length < max(u64) {
 		n := u64(kernel.count_chars(transmute([]u8)text))
 		if n < l.min_length { fails += {.Too_Short} }
@@ -268,7 +268,12 @@ judge_string :: proc(l: ^Leaf, text: string, scratch: ^regex.Scratch, steps: u64
 		found, regex_err = regex.search(l.pattern, text, 0, nil, scratch, steps)
 		if regex_err.kind != .None { fails += {.Pattern_Undecided} } else if !found { fails += {.No_Match} }
 	}
-	for f in (l.formats - skip_formats) {
+	return
+}
+
+@(private = "file", require_results)
+judge_string_formats :: #force_no_inline proc(formats: String_Formats, text: string, format_scratch: runtime.Allocator) -> (fails: Failures) {
+	for f in formats {
 		ok, oom := format_valid_ex(f, text, format_scratch)
 		if oom {
 			fails += {.No_Memory}
@@ -278,6 +283,24 @@ judge_string :: proc(l: ^Leaf, text: string, scratch: ^regex.Scratch, steps: u64
 			fails += {.Bad_Format}
 			break
 		}
+	}
+	return
+}
+
+@(require_results)
+judge_string :: proc(l: ^Leaf, text: string, scratch: ^regex.Scratch, steps: u64 = 0, format_scratch := context.allocator) -> (fails: Failures, regex_err: regex.Error) {
+	fails, regex_err = judge_string_core(l, text, scratch, steps)
+	if l.formats != {} {
+		fails += judge_string_formats(l.formats, text, format_scratch)
+	}
+	return
+}
+
+@(cold, require_results)
+judge_string_skip :: #force_no_inline proc(l: ^Leaf, text: string, scratch: ^regex.Scratch, steps: u64, format_scratch: runtime.Allocator, skip_formats: String_Formats) -> (fails: Failures, regex_err: regex.Error) {
+	fails, regex_err = judge_string_core(l, text, scratch, steps)
+	if rem := l.formats - skip_formats; rem != {} {
+		fails += judge_string_formats(rem, text, format_scratch)
 	}
 	return
 }

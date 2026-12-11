@@ -224,6 +224,19 @@ format_os_error :: proc(err: os.Error) -> string {
 }
 
 @(private)
+canonical_path_of :: proc(path: string, alloc: runtime.Allocator) -> (real: string, ok: bool) {
+	if path == "" || strings.index_byte(path, 0) >= 0 {
+		return "", false
+	}
+	// Resolve symlinks before opening the target (`os.get_absolute_path` uses `realpath` / `O_PATH`,
+	// never `open(O_RDONLY)` on untrusted targets).
+	if ap, aerr := os.get_absolute_path(path, alloc); aerr == nil && ap != "" {
+		return ap, true
+	}
+	return "", false
+}
+
+@(private)
 walk_list_dir :: proc(path: string, alloc: runtime.Allocator) -> (entries: [dynamic]Walk_Dir_Entry, err: os.Error) {
 	cpath, cerr := strings.clone_to_cstring(path, alloc)
 	if cerr != nil {

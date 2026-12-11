@@ -17,6 +17,7 @@ records_scan_deduplicates_duplicate_headers_matching_build :: proc(t: ^testing.T
 	}{
 		{"a,b,a\n1,2,3\n4,5,6\n", {}},
 		{"a,b,a\n1,2\n4,5,6,7\n", {.Ragged}},
+		{"a,b,a,a\n1,2,3,4\n5,6,7\n8,9\n", {.Ragged}},
 		{"a,b,\"a\"\n1,2,3\n", {}},
 	}
 

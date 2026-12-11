@@ -231,7 +231,7 @@ scan_schema_dir :: proc(st: ^Ref_Scan_State, cur_dir: string, depth: int) {
 			if os.is_dir(target) {
 				scan_schema_dir(st, target, depth + 1)
 			} else {
-				scan_schema_file(st, full)
+				scan_schema_file(st, target)
 			}
 		}
 	}
@@ -242,26 +242,27 @@ scan_schema_file :: proc(st: ^Ref_Scan_State, path: string) {
 	if st.files_scanned >= SCHEMA_REF_INDEX_MAX_FILES || st.bytes_scanned >= SCHEMA_REF_INDEX_MAX_BYTES {
 		return
 	}
+	if is_unc_or_device_path(path) && ODIN_OS != .Windows {
+		return
+	}
 	te, fmt_ok := is_indexable_schema_format(path)
 	if !fmt_ok {
 		return
 	}
 	a := st.alloc
 
-	// Pre-check canonical containment on Unix before opening so FIFOs/devices outside `base` are never opened.
-	when ODIN_OS != .Windows {
-		if ap, aerr := os.get_absolute_path(path, a); aerr == nil {
-			defer delete(ap, a)
-			if !path_is_within(st.base, ap) {
-				return
-			}
-		} else {
-			return
-		}
+	// Pre-open canonical symlink-resolved containment on ALL platforms before opening for reading.
+	real_path, rpok := canonical_path_of(path, a)
+	if !rpok || real_path == "" {
+		return
+	}
+	defer delete(real_path, a)
+	if !path_is_within(st.base, real_path) {
+		return
 	}
 
 	open_flags := os.File_Flags{.Read, .Non_Blocking} when ODIN_OS != .Windows else os.O_RDONLY
-	tf, terr := os.open(path, open_flags)
+	tf, terr := os.open(real_path, open_flags)
 	if terr != nil {
 		return
 	}
@@ -324,37 +325,6 @@ scan_schema_file :: proc(st: ^Ref_Scan_State, path: string) {
 }
 
 @(private = "file")
-index_doc_string :: proc(doc: ^tape.Document, at: tape.Node_Index, alloc: runtime.Allocator) -> (string, bool) {
-	if at == tape.NO_NODE || uint(at) >= uint(len(doc.nodes)) {
-		return "", false
-	}
-	t := doc.nodes[at]
-	if t.kind != .String && t.kind != .Plain {
-		return "", false
-	}
-	buf: [256]u8 = ---
-	if txt, ok := tape.node_text(doc, t, buf[:]); ok {
-		cp, err := strings.clone(txt, alloc)
-		return cp, err == nil
-	}
-	room := tape.text_room(doc, t)
-	if room <= 0 { room = int(t.n) }
-	tmp, err := make([]u8, room, alloc)
-	if err != nil { return "", false }
-	txt, ok := tape.node_text(doc, t, tmp)
-	if !ok {
-		delete(tmp, alloc)
-		return "", false
-	}
-	if raw_data(txt) == raw_data(tmp) && len(txt) == len(tmp) {
-		return txt, true
-	}
-	cp, cerr := strings.clone(txt, alloc)
-	delete(tmp, alloc)
-	return cp, cerr == nil
-}
-
-@(private = "file")
 index_record_id :: proc(idx: ^Schema_Ref_Index, id_uri, file_path: string, alloc: runtime.Allocator) {
 	if id_uri == "" {
 		return
@@ -391,18 +361,22 @@ index_schema_object :: proc(idx: ^Schema_Ref_Index, doc: ^tape.Document, at: tap
 	if has_id != .Found {
 		id_node, has_id = tape.member(rd, at, "id", .Last)
 	}
-	if has_id == .Found {
-		if id_raw, iok := index_doc_string(doc, id_node, alloc); iok {
-			defer delete(id_raw, alloc)
-			if len(id_raw) > 0 && id_raw[0] != '#' {
-				resolved := schema.uri_resolve(cur_base, id_raw, alloc)
-				res_clean, _, _ := strings.partition(resolved, "#")
-				index_record_id(idx, res_clean, file_path, alloc)
-				if res_clean != "" {
-					next_base = resolved
-					next_base_owned = true
-				} else {
-					delete(resolved, alloc)
+	if has_id == .Found && id_node != tape.NO_NODE && uint(id_node) < uint(len(doc.nodes)) {
+		id_tok := doc.nodes[id_node]
+		if id_tok.kind == .String || id_tok.kind == .Plain {
+			id_buf: [256]u8 = ---
+			if id_raw, id_owned, id_st := tape.decode_text(doc, id_tok, id_buf[:], alloc); id_st == .Ok {
+				defer delete(id_owned, alloc)
+				if len(id_raw) > 0 && id_raw[0] != '#' {
+					resolved := schema.uri_resolve(cur_base, id_raw, alloc)
+					res_clean, _, _ := strings.partition(resolved, "#")
+					index_record_id(idx, res_clean, file_path, alloc)
+					if res_clean != "" {
+						next_base = resolved
+						next_base_owned = true
+					} else {
+						delete(resolved, alloc)
+					}
 				}
 			}
 		}

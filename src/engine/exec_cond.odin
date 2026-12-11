@@ -119,6 +119,11 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 
 	out_recs: [RECORD_BATCH_SIZE]tape.Record
 	docs: [RECORD_BATCH_SIZE]tape.Document
+	track_stats := opts.stats != nil
+	tot_nodes, tot_scanned, tot_matched, tot_pruned: u64
+	defer if track_stats {
+		stats_flush(opts.stats, tot_nodes, tot_scanned, tot_matched, tot_pruned)
+	}
 	for {
 		n := tape.records_scan(recs, &dem, out_recs[:], docs[:], {}, opts.allocator)
 		if n == 0 {
@@ -135,8 +140,8 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 			raw := record_slice(src, r_info)
 			meta := make_record_meta(opts, res.records, r_info, raw)
 			res.records += 1
-			if opts.stats != nil {
-				stats_add_nodes(opts.stats, u64(len(docs[i].nodes)))
+			if track_stats {
+				tot_nodes += u64(len(docs[i].nodes))
 			}
 			matched, wrong, perr := eval_predicate_doc(&docs[i], cw, meta, opts, &pred_heap, &pred_heap_ready)
 			is_tainted := perr == .Tainted
@@ -155,10 +160,16 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 				res.err = perr
 				return res
 			} else if !matched {
-				stats_add_records(opts.stats, 1, 0, 1)
+				if track_stats {
+					tot_scanned += 1
+					tot_pruned += 1
+				}
 				continue
 			}
-			stats_add_records(opts.stats, 1, 1, 0)
+			if track_stats {
+				tot_scanned += 1
+				tot_matched += 1
+			}
 
 			sub: Exec_Result
 			ok: bool

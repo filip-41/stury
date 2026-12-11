@@ -72,17 +72,23 @@ eval_value_apply :: proc(h: ^Checker, v: rules.Value, owner: ^Record, ap: ^Apply
 		kind := Error_Kind.No_Arm if hits == 0 else Error_Kind.Many_Arms
 		kw := "oneOf" if is_one else "anyOf"
 		if emit && hits == 0 {
-			if h.arm_errors {
+			switch h.choice_mode {
+			case .Default:
+			case .All_Arms:
 				for rec in ap.arms {
 					subcheck_value(h, v, rec, nil, owner, quiet = false, depth = depth + 1)
 					if h.fatal != .None { return false }
 				}
 				emit_or_first(h, kind, 0, kw, "", owner)
 				return false
-			}
-			if h.best_match && len(ap.arms) > 0 && len(ap.arms) <= BEST_MATCH_MAX_ARMS {
-				emit_best_match_value(h, v, ap.arms, kw, owner, depth)
-				return false
+			case .Best_Match:
+				if h.sink != nil && len(ap.arms) > 0 && len(ap.arms) <= BEST_MATCH_MAX_ARMS {
+					Val_Arm_Ctx :: struct { v: rules.Value, depth: int }
+					emit_best_match(h, ap.arms, 0, kw, owner, Val_Arm_Ctx{v, depth}, proc(ch: ^Checker, c: Val_Arm_Ctx, rec: i32, ow: ^Record) {
+						_ = subcheck_value(ch, c.v, rec, nil, ow, quiet = false, depth = c.depth + 1)
+					})
+					return false
+				}
 			}
 		}
 		emit_or_first(h, kind, 0, kw, "", owner)
@@ -214,41 +220,6 @@ eval_value_apply :: proc(h: ^Checker, v: rules.Value, owner: ^Record, ap: ^Apply
 		return eval_value_unevaluated_items(h, v, v.([]rules.Value), owner, ap, emit, depth)
 	}
 	return true
-}
-
-@(private = "file")
-emit_best_match_value :: proc(h: ^Checker, v: rules.Value, arms: []i32, kw: string, owner: ^Record, depth: int) {
-	base_depth := current_instance_depth(h, owner)
-	if h.fatal != .None { return }
-
-	sink_a, sink_b: Sink
-	sink_init(&sink_a, h.scratch)
-	sink_init(&sink_b, h.scratch)
-	defer {
-		sink_destroy(&sink_a)
-		sink_destroy(&sink_b)
-	}
-	best, cand := &sink_a, &sink_b
-	best_idx := -1
-	best_score: Branch_Score
-
-	saved_sink, saved_buf, saved_fo := h.sink, h.buffering_choice, h.choice_sink_fo
-	for rec, arm_idx in arms {
-		if !charge_step_one(h) { return }
-		sink_clear(cand)
-		h.sink, h.buffering_choice, h.choice_sink_fo = cand, false, -1
-		_ = subcheck_value(h, v, rec, nil, owner, quiet = false, depth = depth + 1)
-		h.sink, h.buffering_choice, h.choice_sink_fo = saved_sink, saved_buf, saved_fo
-		if cand.oom && h.fatal == .None { h.fatal = .No_Memory }
-		if h.fatal != .None { return }
-		sc := score_branch_entries(cand.entries[:], base_depth)
-		if best_idx < 0 || branch_score_better(sc, best_score) {
-			best_idx = arm_idx
-			best_score = sc
-			best, cand = cand, best
-		}
-	}
-	emit_best_match_finish(h, best if best_idx >= 0 else nil, best_idx, 0, kw, owner)
 }
 
 @(private = "file")

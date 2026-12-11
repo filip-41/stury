@@ -50,6 +50,49 @@ append_steps :: proc(h: ^Checker, out: ^[dynamic]tape.Step, steps: ..tape.Step) 
 	return true
 }
 
+@(private = "file")
+frame_instance_step :: #force_inline proc "contextless" (h: ^Checker, i: int, cur_owner: ^Record) -> (step: tape.Step, ok: bool) {
+	fr := &h.frames[i]
+	if .Is_Object in fr.flags {
+		if .In_Seq in fr.flags {
+			rec := cur_owner
+			if i + 1 < h.sp {
+				pb := h.frames[i + 1].parent_b
+				rec = (^Record)(uintptr(pb) - size_of(Record)) if (pb != 0 && pb != u64(uintptr(&DEAD_RECORD))) else nil
+			}
+			if rec == nil { return {}, false }
+			nm := h.plan.meta[rec.meta].name
+			is_member := len(nm) > 0
+			if !is_member && fr.owner != nil {
+				om := &h.plan.meta[fr.owner.meta]
+				rec_idx := i32((uintptr(rec) - uintptr(raw_data(h.plan.records))) / size_of(Record))
+				is_member = om.members > 0 && rec_idx >= om.block && rec_idx < om.block + om.members
+			}
+			if !is_member { return {}, false }
+			return tape.Name(nm), true
+		} else if .Has_Key in fr.flags {
+			return tape.Name(fr.key_name), true
+		}
+		return {}, false
+	}
+	return tape.Index(int(fr.count) - 1 if fr.count > 0 else 0), true
+}
+
+@(private)
+current_instance_depth :: proc "contextless" (h: ^Checker, cur_owner: ^Record = nil) -> int {
+	depth := 0
+	if h.parent != nil {
+		depth += current_instance_depth(h.parent, h.parent_inst_owner if h.parent_inst_owner != nil else h.parent_owner)
+		depth += len(h.parent_extra)
+	}
+	for i in 0 ..< h.sp {
+		if _, ok := frame_instance_step(h, i, cur_owner); ok {
+			depth += 1
+		}
+	}
+	return depth
+}
+
 @(private)
 append_current_instance_path :: proc(h: ^Checker, out: ^[dynamic]tape.Step, cur_owner: ^Record = nil) -> bool {
 	if h.parent != nil {
@@ -60,34 +103,9 @@ append_current_instance_path :: proc(h: ^Checker, out: ^[dynamic]tape.Step, cur_
 		if !append_steps(h, out, ..h.parent_extra) { return false }
 	}
 	for i in 0 ..< h.sp {
-		fr := &h.frames[i]
-		step: tape.Step
-		if .Is_Object in fr.flags {
-			if .In_Seq in fr.flags {
-				rec := cur_owner
-				if i + 1 < h.sp {
-					pb := h.frames[i + 1].parent_b
-					rec = (^Record)(uintptr(pb) - size_of(Record)) if (pb != 0 && pb != u64(uintptr(&DEAD_RECORD))) else nil
-				}
-				if rec == nil { continue }
-				nm := h.plan.meta[rec.meta].name
-				is_member := len(nm) > 0
-				if !is_member && fr.owner != nil {
-					om := &h.plan.meta[fr.owner.meta]
-					rec_idx := i32((uintptr(rec) - uintptr(raw_data(h.plan.records))) / size_of(Record))
-					is_member = om.members > 0 && rec_idx >= om.block && rec_idx < om.block + om.members
-				}
-				if !is_member { continue }
-				step = tape.Name(nm)
-			} else if .Has_Key in fr.flags {
-				step = tape.Name(fr.key_name)
-			} else {
-				continue
-			}
-		} else {
-			step = tape.Index(int(fr.count) - 1 if fr.count > 0 else 0)
+		if step, ok := frame_instance_step(h, i, cur_owner); ok {
+			if !append_steps(h, out, step) { return false }
 		}
-		if !append_steps(h, out, step) { return false }
 	}
 	return true
 }
@@ -182,15 +200,17 @@ emit_check_error_steps :: proc(
 		}
 		if cfo_h != nil && int(cfo_h.choice_sink_fo) < cfo_h.nf {
 			cfo := factored_at(cfo_h, int(cfo_h.choice_sink_fo))
-			no_mem := replace_top && ((cfo_h == h && h.sp == int(cfo.parent_sp) + 2) || (cfo_h != h && h.parent == cfo_h && h.sp == 1 && h.parent_owner != nil))
-			pad := len(cfo.choice_sink.entries) - 1
-			if pad > len(cfo.choice_no_member) && resize(&cfo.choice_no_member, pad) != nil {
-				h.fatal = .No_Memory
-				return
-			}
-			if _, err := append(&cfo.choice_no_member, no_mem); err != nil {
-				h.fatal = .No_Memory
-				return
+			if target == &cfo.choice_sink {
+				no_mem := replace_top && ((cfo_h == h && h.sp == int(cfo.parent_sp) + 2) || (cfo_h != h && h.parent == cfo_h && h.sp == 1 && h.parent_owner != nil))
+				pad := len(cfo.choice_sink.entries) - 1
+				if pad > len(cfo.choice_no_member) && resize(&cfo.choice_no_member, pad) != nil {
+					h.fatal = .No_Memory
+					return
+				}
+				if _, err := append(&cfo.choice_no_member, no_mem); err != nil {
+					h.fatal = .No_Memory
+					return
+				}
 			}
 		}
 	}

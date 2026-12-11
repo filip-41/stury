@@ -236,7 +236,7 @@ factored_open :: proc(h: ^Checker, owner: ^Record, f: ^Factor, at: u64) -> bool 
 		}
 		fo = &pool.factored[pidx]
 	}
-	collect := h.sink != nil && !h.quiet && (f.direct_errors || (!h.arm_errors && !h.best_match))
+	collect := h.sink != nil && !h.quiet && (f.direct_errors || h.choice_mode == .Default)
 	fo.factor, fo.owner = f, owner
 	fo.failed, fo.seen_mask, fo.seen_wide, fo.seen_count, fo.unknown_classes = 0, 0, nil, 0, 0
 	fo.active_member, fo.saved_sink, fo.open_at, fo.arr_state, fo.doc, fo.extra = nil, h.sink, at, nil, nil, nil

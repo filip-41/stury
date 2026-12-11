@@ -1,7 +1,6 @@
 package engine
 
 import "base:runtime"
-import "core:sync"
 import "stury:formats/arrow"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
@@ -758,6 +757,11 @@ exec_columnar_records :: proc(
 			docs: []tape.Document,
 			res: ^Exec_Result,
 		) -> (stopped, rerun_whole: bool) {
+			track_stats := opts.stats != nil
+			local_nodes: u64
+			defer if track_stats {
+				stats_add_nodes(opts.stats, local_nodes)
+			}
 			for {
 				n := scan_fn(recs, scan_dem, out_recs, docs, opts.allocator)
 				if n == 0 { return false, false }
@@ -769,8 +773,8 @@ exec_columnar_records :: proc(
 					if clear_partial && doc_val.partial != nil {
 						doc_val.partial = nil
 					}
-					if opts.stats != nil {
-						stats_add_nodes(opts.stats, u64(len(doc_val.nodes)))
+					if track_stats {
+						local_nodes += u64(len(doc_val.nodes))
 					}
 					eval_err := opts.eval(opts.eval_ctx, &doc_val, meta, emit_w)
 					res.emitted = ce.emitted
@@ -853,6 +857,25 @@ exec_columnar_records :: proc(
 		delete(slots, opts.allocator)
 	}
 
+	Col_Task_Stats :: struct {
+		nodes_built:  u64,
+		scanned:      u64,
+		matched:      u64,
+		pruned:       u64,
+		bytes_pruned: u64,
+	}
+	task_stats: []Col_Task_Stats
+	if opts.stats != nil {
+		tserr: runtime.Allocator_Error
+		task_stats, tserr = make([]Col_Task_Stats, n_tasks, opts.allocator)
+		if tserr != nil {
+			return {err = .No_Memory, read_err = tserr}, true, false
+		}
+	}
+	defer if task_stats != nil {
+		delete(task_stats, opts.allocator)
+	}
+
 	Col_Rec_Job :: struct {
 		src:            []u8,
 		spec:           Spec,
@@ -870,8 +893,7 @@ exec_columnar_records :: proc(
 		unit_count:     int,
 		n_tasks:        int,
 		slots:          []Coarse_Chunk_Slot,
-		stats:          ^Exec_Stats,
-		bytes_pruned:   u64,
+		task_stats:     []Col_Task_Stats,
 		alloc_wrap:     hook.Locked_Allocator,
 		scratch_wrap:   hook.Locked_Allocator,
 		locked_scratch: runtime.Allocator,
@@ -894,7 +916,7 @@ exec_columnar_records :: proc(
 		unit_count    = unit_count,
 		n_tasks       = n_tasks,
 		slots         = slots,
-		stats         = opts.stats,
+		task_stats    = task_stats,
 	}
 	hook.locked_allocator_init(&job.alloc_wrap, opts.allocator)
 	job.locked_scratch = locked_scratch_init(&job.alloc_wrap, &job.scratch_wrap, ro.scratch)
@@ -951,6 +973,11 @@ exec_columnar_records :: proc(
 		ec := Col_Emit_Ctx{slot = slot, coalesce = j.coalesce_emit}
 		out_recs: [RECORD_BATCH_SIZE]tape.Record = ---
 		docs: [RECORD_BATCH_SIZE]tape.Document = ---
+		track_stats := len(j.task_stats) > 0
+		local_nodes: u64
+		defer if track_stats {
+			j.task_stats[k].nodes_built = local_nodes
+		}
 
 		#partial switch s in j.spec {
 		case parquet.Spec:
@@ -975,8 +1002,8 @@ exec_columnar_records :: proc(
 					if j.clear_partial && doc_val.partial != nil {
 						doc_val.partial = nil
 					}
-					if j.stats != nil {
-						stats_add_nodes(j.stats, u64(len(doc_val.nodes)))
+					if track_stats {
+						local_nodes += u64(len(doc_val.nodes))
 					}
 					r_info := out_recs[i]
 					rec_idx := slot.records
@@ -1001,13 +1028,13 @@ exec_columnar_records :: proc(
 					}
 				}
 			}
-			if j.stats != nil {
+			if track_stats {
 				total_rows := parquet.records_total_rows(&lr)
 				pruned := total_rows - slot.records if total_rows >= slot.records else 0
-				stats_add_records(j.stats, total_rows if total_rows > 0 else slot.records, slot.records, pruned)
-				if lr.bytes_pruned > 0 {
-					sync.atomic_add(&j.bytes_pruned, lr.bytes_pruned)
-				}
+				j.task_stats[k].scanned = total_rows if total_rows > 0 else slot.records
+				j.task_stats[k].matched = slot.records
+				j.task_stats[k].pruned = pruned
+				j.task_stats[k].bytes_pruned = lr.bytes_pruned
 			}
 			if lr.err != nil {
 				slot.err = .No_Memory if is_alloc_err(lr.err) else .Read_Error
@@ -1036,8 +1063,8 @@ exec_columnar_records :: proc(
 					if j.clear_partial && doc_val.partial != nil {
 						doc_val.partial = nil
 					}
-					if j.stats != nil {
-						stats_add_nodes(j.stats, u64(len(doc_val.nodes)))
+					if track_stats {
+						local_nodes += u64(len(doc_val.nodes))
 					}
 					r_info := out_recs[i]
 					rec_idx := slot.records
@@ -1062,10 +1089,12 @@ exec_columnar_records :: proc(
 					}
 				}
 			}
-			if j.stats != nil {
+			if track_stats {
 				total_rows := arrow.records_total_rows(&lr)
 				pruned := total_rows - slot.records if total_rows >= slot.records else 0
-				stats_add_records(j.stats, total_rows if total_rows > 0 else slot.records, slot.records, pruned)
+				j.task_stats[k].scanned = total_rows if total_rows > 0 else slot.records
+				j.task_stats[k].matched = slot.records
+				j.task_stats[k].pruned = pruned
 			}
 			if lr.err != nil {
 				slot.err = .No_Memory if is_alloc_err(lr.err) else .Read_Error
@@ -1075,8 +1104,19 @@ exec_columnar_records :: proc(
 	}
 
 	tape.fan_each(ro.runner, n_tasks, run_col_rec_task, &job)
-	if opts.stats != nil && job.bytes_pruned > 0 {
-		opts.stats.bytes_scanned = u64(len(src)) - min(job.bytes_pruned, u64(len(src)))
+	if opts.stats != nil {
+		tot_nodes, tot_scanned, tot_matched, tot_pruned, tot_bytes_pruned: u64
+		for ts in task_stats {
+			tot_nodes += ts.nodes_built
+			tot_scanned += ts.scanned
+			tot_matched += ts.matched
+			tot_pruned += ts.pruned
+			tot_bytes_pruned += ts.bytes_pruned
+		}
+		stats_flush(opts.stats, tot_nodes, tot_scanned, tot_matched, tot_pruned)
+		if tot_bytes_pruned > 0 {
+			opts.stats.bytes_scanned = u64(len(src)) - min(tot_bytes_pruned, u64(len(src)))
+		}
 	}
 
 	// If any worker tainted on partial demand before any output was emitted, rerun cleanly with whole row docs.

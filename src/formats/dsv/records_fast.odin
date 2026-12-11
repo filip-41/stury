@@ -118,7 +118,7 @@ records_scan_fast :: #force_no_inline proc(
 	resolved_dups := tape.read_dups(&FORMATS[S], r.opts.dups)
 	width := r.width
 	held := r.held
-	if whole && (resolved_dups == .First || resolved_dups == .Last) && header_has_dups(r.head, S, held[:width]) {
+	if whole && (resolved_dups == .First || resolved_dups == .Last) && r.has_dup_headers {
 		return 0, true
 	}
 

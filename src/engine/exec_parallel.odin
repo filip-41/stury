@@ -3,7 +3,6 @@ package engine
 import "base:runtime"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
-import "stury:lib/ops/write"
 import "stury:lib/query"
 
 // Parallel execution slot buffers and `.Files_Parallel` worker dispatch.
@@ -15,14 +14,10 @@ Slot_Buffer :: struct {
 	offs:        [dynamic]int,
 	lens:        [dynamic]int,
 	wctx:        rawptr,
-	need_serial: bool,
-	err:         Exec_Error,
 	read_err:    tape.Error,
-	write_err:   write.Error,
-	tainted:     bool,
 	res:         Exec_Result,
-	nodes_built: u64,
-	matched:     u64,
+	err:         Exec_Error,
+	need_serial: bool,
 }
 
 @(private)
@@ -132,12 +127,25 @@ execute_files_parallel :: proc(
 		delete(slots, alloc)
 	}
 
+	file_stats: []Exec_Stats
+	if opts.stats != nil {
+		fserr: runtime.Allocator_Error
+		file_stats, fserr = make([]Exec_Stats, len(files), alloc)
+		if fserr != nil {
+			return {err = .No_Memory, read_err = fserr}
+		}
+	}
+	defer if file_stats != nil {
+		delete(file_stats, alloc)
+	}
+
 	File_Job :: struct {
 		plan:           ^query.Plan,
 		files:          []File_Input,
 		route_opts:     Route_Options,
 		opts:           Exec_Options,
 		slots:          []Slot_Buffer,
+		file_stats:     []Exec_Stats,
 		alloc_wrap:     hook.Locked_Allocator,
 		scratch_wrap:   hook.Locked_Allocator,
 		locked_scratch: runtime.Allocator,
@@ -149,6 +157,7 @@ execute_files_parallel :: proc(
 		route_opts = r_opts,
 		opts       = opts,
 		slots      = slots,
+		file_stats = file_stats,
 	}
 	hook.locked_allocator_init(&job.alloc_wrap, alloc)
 	job.locked_scratch = locked_scratch_init(&job.alloc_wrap, &job.scratch_wrap, opts.read.scratch)
@@ -174,6 +183,7 @@ execute_files_parallel :: proc(
 		f_opts := j.opts
 		f_opts.runner, f_opts.read.runner, f_opts.workers = nil, nil, {}
 		f_opts.eval_ctx, f_opts.file_index, f_opts.file_path, f_opts.allocator = wctx, k, f.path, lalloc
+		f_opts.stats = &j.file_stats[k] if len(j.file_stats) > 0 else nil
 		if j.locked_scratch.procedure != nil {
 			f_opts.read.scratch = j.locked_scratch
 		}
@@ -193,6 +203,9 @@ execute_files_parallel :: proc(
 
 	total: Exec_Result
 	for &sb, k in slots {
+		if opts.stats != nil && k < len(file_stats) {
+			stats_merge(opts.stats, file_stats[k])
+		}
 		if sb.err == .No_Memory || sb.res.err == .No_Memory {
 			if k + 1 < len(slots) { notify_worker_fallback(&job.opts, k + 1, 0) }
 			total.err = .No_Memory
