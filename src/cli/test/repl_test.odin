@@ -191,3 +191,51 @@ repl_eof_file_modes_languages_and_memory_budget :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(rm.stderr, "memory limit"), rm.stderr)
 	}
 }
+
+@(test)
+repl_slurpfile_ndjson_and_output_memory_budget :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 1. `--slurpfile x data.ndjson` slurps multi-doc NDJSON into an array and keeps doc.src alive across
+	//    multiple REPL evaluations (regression for UAF under ASan and single-doc slurpfile bug).
+	{
+		nd_path := write_tmp_file(t, dir, "data.ndjson", transmute([]u8)string("{\"k\":\"alpha\",\"n\":10}\n{\"k\":\"beta\",\"n\":20}\n{\"k\":\"gamma\",\"n\":30}\n"))
+		defer delete(nd_path)
+		cmds := "$x | length\n$x | map(.k) | join(\"-\")\n{names: ($x | map(.k)), sum: ($x | map(.n) | add), base: .base}\n:q\n"
+		r := invoke_repl({"--repl", "-c", "--slurpfile", "x", nd_path}, transmute([]u8)string(`{"base":5}`), cmds)
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"names\":[\"alpha\",\"beta\",\"gamma\"],\"sum\":60,\"base\":5}\n")
+		testing.expect(t, strings.contains(r.stderr, "3\n"), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, "\"alpha-beta-gamma\"\n"), r.stderr)
+	}
+
+	// 2. `--max-memory` enforces total budget across loaded input + evaluation + rendered preview/stdout:
+	//    a small filter succeeds, an oversized output filter fails cleanly with memory limit error, and
+	//    the previous successful stdout result is preserved on `:q`.
+	{
+		pad := strings.repeat("x", 32768); defer delete(pad)
+		payload := strings.concatenate({"{\"s\":\"", pad, "\",\"ok\":42}"}); defer delete(payload)
+		// 256 KiB budget: fits 32 KiB input + small `.ok` output, but rejects repeating `.s` 8x (256 KiB+).
+		cmds := ".ok\n[range(8) | .s] | join(\"\")\n:q\n"
+		r := invoke_repl({"--repl", "-c", "--max-memory", "262144"}, transmute([]u8)payload, cmds)
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "42\n")
+		testing.expect(t, strings.contains(r.stderr, "memory limit"), r.stderr)
+	}
+
+	// 3. `load_guard.used` is accounted against `eval_guard` so cached input + evaluation cannot
+	//    bypass `--max-memory` by 2x: 160 KiB input under a 256 KiB budget leaves ~96 KiB for eval,
+	//    so echoing `.s` (160 KiB) must fail even though 160 KiB < 256 KiB alone.
+	{
+		pad := strings.repeat("y", 163840); defer delete(pad)
+		payload := strings.concatenate({"{\"s\":\"", pad, "\"}"}); defer delete(payload)
+		r := invoke_repl({"--repl", "-c", "--max-memory", "262144"}, transmute([]u8)payload, ".s\n:q\n")
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "")
+		testing.expect(t, strings.contains(r.stderr, "memory limit"), r.stderr)
+	}
+}

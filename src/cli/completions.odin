@@ -139,7 +139,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"css",             "",  "Evaluate filter as CSS selector with optional display function", .None, {.Root}, false, false},
 	{"exit-status",     "e", "Set exit status based on last output", .None, {.Root, .Edit}, false, false},
 	{"stream",          "",  "Parse input in streaming mode", .None, {.Root}, false, false},
-	{"stream-errors",   "",  "Parse input in streaming mode with error events", .None, {.Root}, false, false},
+	{"stream-errors",   "",  "Emit in-band structured error envelopes for bad records (or error events with --stream)", .None, {.Root}, false, false},
 	{"follow",          "",  "Follow growing record-framed files, directories, or globs", .None, {.Root}, false, false},
 	{"repl",            "",  "Interactive TTY-gated filter REPL for pipelines", .None, {.Root}, false, false},
 	{"sample",          "",  "Reservoir-sample N records uniformly", .Any, {.Root}, false, false},

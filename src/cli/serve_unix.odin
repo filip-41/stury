@@ -2,7 +2,6 @@
 package cli
 
 import "base:runtime"
-import "core:bytes"
 import "core:c"
 import "core:fmt"
 import "core:io"
@@ -96,64 +95,7 @@ set_fd_nonblock :: proc(fd: posix.FD) {
 }
 
 @(private = "file")
-Serve_Conn_Slot :: struct {
-	srv:             ^Serve_State,
-	fd:              posix.FD,
-	th:              ^thread.Thread,
-	in_use:          bool,
-	done:            i32,
-	req_mu:          sync.Mutex, // serializes deadline/cancel transitions between worker and main loop
-	req_active:      bool,
-	req_cancel:      u32,
-	req_timed_out:   u32,
-	req_deadline_ns: i64,
-}
-
-@(private = "file")
-serve_dispatch_slot_line :: proc(slot: ^Serve_Conn_Slot, line: []u8, w: ^Serve_Writer) {
-	srv := slot.srv
-	{
-		sync.mutex_lock(&slot.req_mu)
-		defer sync.mutex_unlock(&slot.req_mu)
-		sync.atomic_store(&slot.req_timed_out, 0)
-		sync.atomic_store(&slot.req_cancel, sync.atomic_load(&srv.cancel))
-		if srv.request_timeout_ms > 0 {
-			now := time.tick_now()._nsec
-			max_add := max(i64) - now if now >= 0 else max(i64)
-			dur := i64(min(srv.request_timeout_ms, u64(max_add) / 1_000_000)) * 1_000_000
-			slot.req_deadline_ns = now + dur
-		} else {
-			slot.req_deadline_ns = 0
-		}
-		slot.req_active = true
-	}
-	defer {
-		sync.mutex_lock(&slot.req_mu)
-		slot.req_active = false
-		slot.req_deadline_ns = 0
-		sync.mutex_unlock(&slot.req_mu)
-	}
-	serve_handle_request(srv, line, w, &slot.req_cancel, &slot.req_timed_out)
-}
-
-@(private = "file")
-check_slot_deadlines :: proc(srv: ^Serve_State, slots: []Serve_Conn_Slot) {
-	now := time.tick_now()._nsec
-	srv_cancelled := sync.atomic_load(&srv.cancel) != 0
-	for &s in slots {
-		if !s.in_use || sync.atomic_load(&s.done) != 0 {
-			continue
-		}
-		sync.mutex_lock(&s.req_mu)
-		if srv_cancelled {
-			sync.atomic_store(&s.req_cancel, 1)
-		} else if s.req_active && s.req_deadline_ns > 0 && now >= s.req_deadline_ns {
-			sync.atomic_store(&s.req_timed_out, 1)
-			sync.atomic_store(&s.req_cancel, 1)
-		}
-		sync.mutex_unlock(&s.req_mu)
-	}
-}
+SERVE_UNIX_INVALID_HANDLE :: ~uintptr(0)
 
 @(private = "file")
 Serve_Fd_Ctx :: struct {
@@ -213,7 +155,7 @@ serve_fd_write_all :: proc(ctx_raw: rawptr, data: []u8) -> bool {
 serve_conn_worker :: proc(th: ^thread.Thread) {
 	slot := (^Serve_Conn_Slot)(th.data)
 	srv := slot.srv
-	fd := slot.fd
+	fd := posix.FD(int(slot.handle))
 	context.allocator = srv.lalloc
 
 	// LIFO defer order: close fd -> decrement active_conns -> mark slot done.
@@ -230,7 +172,6 @@ serve_conn_worker :: proc(th: ^thread.Thread) {
 	tmp: [4096]u8
 	idle_start := time.tick_now()
 	conn_timeout := time.Duration(srv.conn_timeout_ms) * time.Millisecond
-	max_req := srv.max_request_bytes
 
 	for {
 		if writer.failed || serve_is_stopped() || sync.atomic_load(&srv.cancel) != 0 {
@@ -261,105 +202,15 @@ serve_conn_worker :: proc(th: ^thread.Thread) {
 			return
 		}
 		if n == 0 {
-			// EOF: dispatch final trailing frame if non-empty.
-			if len(buf) > 0 {
-				if u64(len(buf)) > max_req {
-					serve_write_error(&writer, "", "REQUEST_TOO_LARGE", "request exceeds --max-request-bytes limit", alloc = srv.lalloc)
-				} else {
-					line := buf[:]
-					if len(line) > 0 && line[len(line) - 1] == '\r' {
-						line = line[:len(line) - 1]
-					}
-					serve_dispatch_slot_line(slot, line, &writer)
-				}
-			}
+			serve_conn_flush_eof(slot, buf[:], &writer)
 			return
 		}
 
 		idle_start = time.tick_now()
-		chunk := tmp[:int(n)]
-
-		// Check framing overflow before appending unbounded bytes.
-		nl_in_chunk := bytes.index_byte(chunk, '\n')
-		if nl_in_chunk < 0 {
-			if u64(len(buf)) + u64(len(chunk)) > max_req {
-				serve_write_error(&writer, "", "REQUEST_TOO_LARGE", "request exceeds --max-request-bytes limit", alloc = srv.lalloc)
-				return
-			}
-			if _, aerr := append(&buf, ..chunk); aerr != nil {
-				serve_write_error(&writer, "", "INTERNAL_ERROR", "out of memory reading request", alloc = srv.lalloc)
-				return
-			}
-			continue
-		}
-
-		if _, aerr := append(&buf, ..chunk); aerr != nil {
-			serve_write_error(&writer, "", "INTERNAL_ERROR", "out of memory reading request", alloc = srv.lalloc)
+		if !serve_conn_feed_chunk(slot, &buf, tmp[:int(n)], &writer) {
 			return
 		}
-
-		for {
-			nl := bytes.index_byte(buf[:], '\n')
-			if nl < 0 {
-				if u64(len(buf)) > max_req {
-					serve_write_error(&writer, "", "REQUEST_TOO_LARGE", "request exceeds --max-request-bytes limit", alloc = srv.lalloc)
-					return
-				}
-				break
-			}
-			line := buf[:nl]
-			if u64(len(line)) > max_req {
-				serve_write_error(&writer, "", "REQUEST_TOO_LARGE", "request exceeds --max-request-bytes limit", alloc = srv.lalloc)
-				return
-			}
-			if len(line) > 0 && line[len(line) - 1] == '\r' {
-				line = line[:len(line) - 1]
-			}
-			serve_dispatch_slot_line(slot, line, &writer)
-			if writer.failed {
-				return
-			}
-			rem := len(buf) - (nl + 1)
-			if rem > 0 {
-				copy(buf[:rem], buf[nl + 1:])
-				resize(&buf, rem)
-			} else if cap(buf) > 64 << 10 {
-				delete(buf)
-				buf = make([dynamic]u8, 0, 4096, srv.lalloc)
-			} else {
-				clear(&buf)
-			}
-			if serve_is_stopped() || sync.atomic_load(&srv.cancel) != 0 {
-				return
-			}
-		}
 	}
-}
-
-@(private = "file")
-reap_done_slots :: proc(slots: []Serve_Conn_Slot) {
-	for &s in slots {
-		if s.in_use && sync.atomic_load(&s.done) != 0 {
-			if s.th != nil {
-				thread.join(s.th)
-				thread.destroy(s.th)
-			}
-			s.th = nil
-			s.fd = -1
-			s.in_use = false
-			s.done = 0
-		}
-	}
-}
-
-@(private = "file")
-find_free_slot :: proc(slots: []Serve_Conn_Slot) -> ^Serve_Conn_Slot {
-	for &s in slots {
-		if !s.in_use {
-			return &s
-		}
-	}
-	return nil
 }
 
 @(private)
@@ -474,19 +325,10 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 		return EXIT_RUNTIME
 	}
 	for &s in slots {
-		s.fd = -1
+		s.handle = SERVE_UNIX_INVALID_HANDLE
 	}
 	defer {
-		sync.atomic_store(&srv.cancel, 1)
-		check_slot_deadlines(&srv, slots)
-		for &s in slots {
-			if s.in_use && s.th != nil {
-				thread.join(s.th)
-				thread.destroy(s.th)
-				s.th = nil
-				s.in_use = false
-			}
-		}
+		serve_shutdown_slots(&srv, slots)
 		delete(slots, srv.lalloc)
 	}
 
@@ -494,8 +336,8 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 	idle_limit := time.Duration(srv.idle_timeout_ms) * time.Millisecond
 
 	for !serve_is_stopped() {
-		reap_done_slots(slots)
-		check_slot_deadlines(&srv, slots)
+		serve_reap_done_slots(slots, SERVE_UNIX_INVALID_HANDLE)
+		serve_check_slot_deadlines(&srv, slots)
 
 		active := sync.atomic_load(&srv.active_conns)
 		if active > 0 {
@@ -504,7 +346,7 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 			break
 		}
 
-		free_slot := find_free_slot(slots)
+		free_slot := serve_find_free_slot(slots)
 		if free_slot == nil {
 			// At `--max-conns` capacity: wait briefly before re-checking for completed workers.
 			_ = posix.poll(nil, 0, SERVE_POLL_MS)
@@ -524,8 +366,8 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 		}
 
 		for !serve_is_stopped() {
-			reap_done_slots(slots)
-			slot := find_free_slot(slots)
+			serve_reap_done_slots(slots, SERVE_UNIX_INVALID_HANDLE)
+			slot := serve_find_free_slot(slots)
 			if slot == nil {
 				break
 			}
@@ -541,7 +383,7 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 
 			slot^ = {
 				srv    = &srv,
-				fd     = cfd,
+				handle = uintptr(int(cfd)),
 				in_use = true,
 				done   = 0,
 			}
@@ -550,7 +392,7 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 			if th == nil {
 				sync.atomic_sub(&srv.active_conns, 1)
 				posix.close(cfd)
-				slot.fd = -1
+				slot.handle = SERVE_UNIX_INVALID_HANDLE
 				slot.in_use = false
 				break
 			}

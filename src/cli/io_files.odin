@@ -294,6 +294,13 @@ locked_allocator_destroy :: proc(l: ^Locked_Allocator) {
 }
 
 @(private)
+locked_allocator_used :: proc(l: ^Locked_Allocator) -> u64 {
+	if l == nil { return 0 }
+	sync.mutex_guard(&l.lock)
+	return l.used
+}
+
+@(private)
 locked_allocator_of :: proc(l: ^Locked_Allocator, inner: runtime.Allocator, memory_limit: u64 = 0) -> runtime.Allocator {
 	l.inner = inner
 	l.limit = memory_limit

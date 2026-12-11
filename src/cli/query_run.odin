@@ -156,6 +156,53 @@ handle_shared_result :: proc(o: ^Options, sh: ^Shared_Query_State, res: engine.E
 
 // ---- Top-level query entry point (jq, JSONPath, and SQL)
 
+@(private)
+build_render_config :: proc(o: ^Options, allow_color: bool, stderr_w: io.Writer, alloc: runtime.Allocator, parse_colors_always := false) -> Render_Config {
+	to_e, to_ok := engine.entry_of_spec(o.to_spec)
+	is_json_lines := o.has_to && o.to_render == .None && to_ok && to_e.id == .Json && o.to_framing == .Lines
+	is_json_seq := o.has_to && o.to_render == .None && to_ok && to_e.id == .Json && o.to_framing == .Seq
+	is_xml_root := o.has_to && o.to_render == .None && to_ok && to_e.family == .Xml && o.xml_root != ""
+	cfg := Render_Config{
+		raw              = o.raw,
+		join             = o.join,
+		raw0             = o.raw0,
+		compact          = o.compact || is_json_lines,
+		tab              = o.tab && !is_json_lines,
+		indent           = 0 if is_json_lines else o.indent,
+		sort_keys        = o.sort_keys,
+		ascii            = o.ascii,
+		seq              = o.seq || is_json_seq,
+		no_fast_json     = o.dups != .Default && o.dups != .Last,
+		dedup_all        = o.dups == .All,
+		color            = allow_color && !(o.has_to && (o.to_render != .None || to_e.id != .Json)),
+		colors           = DEFAULT_COLORS,
+		to_spec          = o.to_spec,
+		to_framing       = o.to_framing,
+		to_name          = o.to_name,
+		to_render        = o.to_render,
+		to_non_json      = o.has_to && o.to_render == .None && !to_e.tabular && .Columnar_Buffered_Write not_in to_e.caps && !is_xml_root && !(to_e.id == .Json && (o.to_framing == .Single || o.to_framing == .Lines || o.to_framing == .Seq)),
+		to_tabular       = o.has_to && to_ok && to_e.tabular,
+		to_columnar      = o.has_to && to_ok && (.Columnar_Buffered_Write in to_e.caps || is_xml_root),
+		one_doc          = o.has_to && to_ok && .Single_Doc_Write in to_e.caps && !is_xml_root,
+		grow_header      = o.grow_header,
+		write_opts       = make_write_opts(o, o.to_spec, o.indent),
+		dsv_out          = o.dsv_out,
+		guard_non_finite = .Non_Finite not_in o.json_tolerate,
+	}
+	if cfg.color || parse_colors_always {
+		if spec_env, has_c := os.lookup_env("JQ_COLORS", alloc); has_c {
+			defer delete(spec_env, alloc)
+			c, co, cok := parse_jq_colors(spec_env, alloc)
+			if !cok && stderr_w.procedure != nil {
+				fmt.wprintln(stderr_w, "Failed to set $JQ_COLORS")
+			}
+			cfg.colors, cfg.colors_owned = c, co
+		}
+	}
+	cfg.target_facts = target_facts_of(o, &cfg)
+	return cfg
+}
+
 run_query :: proc(
 	o: ^Options,
 	stdin_override: Maybe([]u8),
@@ -165,45 +212,8 @@ run_query :: proc(
 	rctx: ^Run_Ctx = nil,
 ) -> int {
 	fast_exit := rctx_fast_exit(rctx)
-	to_e, to_ok := engine.entry_of_spec(o.to_spec)
-	is_json_lines := o.has_to && o.to_render == .None && to_ok && to_e.id == .Json && o.to_framing == .Lines
-	is_json_seq := o.has_to && o.to_render == .None && to_ok && to_e.id == .Json && o.to_framing == .Seq
-	is_xml_root := o.has_to && o.to_render == .None && to_ok && to_e.family == .Xml && o.xml_root != ""
-	cfg := Render_Config{
-		raw          = o.raw,
-		join         = o.join,
-		raw0         = o.raw0,
-		compact      = o.compact || is_json_lines,
-		tab          = o.tab && !is_json_lines,
-		indent       = 0 if is_json_lines else o.indent,
-		sort_keys    = o.sort_keys,
-		ascii        = o.ascii,
-		seq          = o.seq || is_json_seq,
-		no_fast_json = o.dups != .Default && o.dups != .Last,
-		dedup_all    = o.dups == .All,
-		color        = o.color_mode == .Always && !(o.has_to && (o.to_render != .None || to_e.id != .Json)),
-		colors       = DEFAULT_COLORS,
-		to_spec      = o.to_spec,
-		to_framing   = o.to_framing,
-		to_name      = o.to_name,
-		to_render    = o.to_render,
-		to_non_json  = o.has_to && o.to_render == .None && !to_e.tabular && .Columnar_Buffered_Write not_in to_e.caps && !is_xml_root && !(to_e.id == .Json && (o.to_framing == .Single || o.to_framing == .Lines || o.to_framing == .Seq)),
-		to_tabular   = o.has_to && to_ok && to_e.tabular,
-		to_columnar  = o.has_to && to_ok && (.Columnar_Buffered_Write in to_e.caps || is_xml_root),
-		one_doc      = o.has_to && to_ok && .Single_Doc_Write in to_e.caps && !is_xml_root,
-		grow_header      = o.grow_header,
-		write_opts       = make_write_opts(o, o.to_spec, o.indent),
-		dsv_out          = o.dsv_out,
-		guard_non_finite = .Non_Finite not_in o.json_tolerate,
-	}
-	if spec_env, has_c := os.lookup_env("JQ_COLORS", alloc); has_c {
-		defer delete(spec_env, alloc)
-		c, co, cok := parse_jq_colors(spec_env, alloc)
-		if !cok { fmt.wprintln(stderr_w, "Failed to set $JQ_COLORS") }
-		cfg.colors, cfg.colors_owned = c, co
-	}
+	cfg := build_render_config(o, o.color_mode == .Always, stderr_w, alloc, parse_colors_always = true)
 	defer if !fast_exit { render_config_destroy(&cfg, alloc) }
-	cfg.target_facts = target_facts_of(o, &cfg)
 
 	real_osink: Out_Stream
 	out_stream_init(&real_osink, stdout_w, o.unbuffered, cfg.color, rctx_wrote_ptr(rctx))

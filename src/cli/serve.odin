@@ -6,6 +6,8 @@ import "core:fmt"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
+import "core:thread"
+import "core:time"
 import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/schema/schema"
@@ -633,4 +635,185 @@ serve_handle_request :: proc(srv: ^Serve_State, line: []u8, w: ^Serve_Writer, re
 		defer delete(msg, alloc)
 		serve_write_error(w, id_raw, "UNKNOWN_OP", msg, alloc = alloc)
 	}
+}
+
+// ---- Shared connection slot & NDJSON framing helpers (Unix sockets + Windows named pipes)
+
+@(private)
+Serve_Conn_Slot :: struct {
+	srv:             ^Serve_State,
+	handle:          uintptr, // posix.FD on Unix, windows.HANDLE on Windows
+	th:              ^thread.Thread,
+	in_use:          bool,
+	done:            i32,
+	req_mu:          sync.Mutex, // serializes deadline/cancel transitions between worker and main loop
+	req_active:      bool,
+	req_cancel:      u32,
+	req_timed_out:   u32,
+	req_deadline_ns: i64,
+}
+
+@(private)
+serve_dispatch_slot_line :: proc(slot: ^Serve_Conn_Slot, line: []u8, w: ^Serve_Writer) {
+	srv := slot.srv
+	{
+		sync.mutex_lock(&slot.req_mu)
+		defer sync.mutex_unlock(&slot.req_mu)
+		sync.atomic_store(&slot.req_timed_out, 0)
+		sync.atomic_store(&slot.req_cancel, sync.atomic_load(&srv.cancel))
+		if srv.request_timeout_ms > 0 {
+			now := time.tick_now()._nsec
+			max_add := max(i64) - now if now >= 0 else max(i64)
+			dur := i64(min(srv.request_timeout_ms, u64(max_add) / 1_000_000)) * 1_000_000
+			slot.req_deadline_ns = now + dur
+		} else {
+			slot.req_deadline_ns = 0
+		}
+		slot.req_active = true
+	}
+	defer {
+		sync.mutex_lock(&slot.req_mu)
+		slot.req_active = false
+		slot.req_deadline_ns = 0
+		sync.mutex_unlock(&slot.req_mu)
+	}
+	serve_handle_request(srv, line, w, &slot.req_cancel, &slot.req_timed_out)
+}
+
+@(private)
+serve_check_slot_deadlines :: proc(srv: ^Serve_State, slots: []Serve_Conn_Slot) {
+	now := time.tick_now()._nsec
+	srv_cancelled := sync.atomic_load(&srv.cancel) != 0
+	for &s in slots {
+		if !s.in_use || sync.atomic_load(&s.done) != 0 {
+			continue
+		}
+		sync.mutex_lock(&s.req_mu)
+		if srv_cancelled {
+			sync.atomic_store(&s.req_cancel, 1)
+		} else if s.req_active && s.req_deadline_ns > 0 && now >= s.req_deadline_ns {
+			sync.atomic_store(&s.req_timed_out, 1)
+			sync.atomic_store(&s.req_cancel, 1)
+		}
+		sync.mutex_unlock(&s.req_mu)
+	}
+}
+
+@(private)
+serve_reap_done_slots :: proc(slots: []Serve_Conn_Slot, invalid_handle: uintptr) {
+	for &s in slots {
+		if s.in_use && sync.atomic_load(&s.done) != 0 {
+			if s.th != nil {
+				thread.join(s.th)
+				thread.destroy(s.th)
+			}
+			s.th = nil
+			s.handle = invalid_handle
+			s.in_use = false
+			s.done = 0
+		}
+	}
+}
+
+@(private)
+serve_find_free_slot :: proc(slots: []Serve_Conn_Slot) -> ^Serve_Conn_Slot {
+	for &s in slots {
+		if !s.in_use {
+			return &s
+		}
+	}
+	return nil
+}
+
+@(private)
+serve_shutdown_slots :: proc(srv: ^Serve_State, slots: []Serve_Conn_Slot) {
+	sync.atomic_store(&srv.cancel, 1)
+	serve_check_slot_deadlines(srv, slots)
+	for &s in slots {
+		if s.in_use && s.th != nil {
+			thread.join(s.th)
+			thread.destroy(s.th)
+			s.th = nil
+			s.in_use = false
+		}
+	}
+}
+
+@(private)
+serve_conn_flush_eof :: proc(slot: ^Serve_Conn_Slot, buf: []u8, w: ^Serve_Writer) {
+	if len(buf) == 0 {
+		return
+	}
+	srv := slot.srv
+	if u64(len(buf)) > srv.max_request_bytes {
+		serve_write_error(w, "", "REQUEST_TOO_LARGE", "request exceeds --max-request-bytes limit", alloc = srv.lalloc)
+		return
+	}
+	line := buf
+	if len(line) > 0 && line[len(line) - 1] == '\r' {
+		line = line[:len(line) - 1]
+	}
+	serve_dispatch_slot_line(slot, line, w)
+}
+
+@(private)
+serve_conn_feed_chunk :: proc(slot: ^Serve_Conn_Slot, buf: ^[dynamic]u8, chunk: []u8, w: ^Serve_Writer) -> bool {
+	srv := slot.srv
+	max_req := srv.max_request_bytes
+
+	// Check framing overflow before appending unbounded bytes.
+	nl_in_chunk := bytes.index_byte(chunk, '\n')
+	if nl_in_chunk < 0 {
+		if u64(len(buf^)) + u64(len(chunk)) > max_req {
+			serve_write_error(w, "", "REQUEST_TOO_LARGE", "request exceeds --max-request-bytes limit", alloc = srv.lalloc)
+			return false
+		}
+		if _, aerr := append(buf, ..chunk); aerr != nil {
+			serve_write_error(w, "", "INTERNAL_ERROR", "out of memory reading request", alloc = srv.lalloc)
+			return false
+		}
+		return true
+	}
+
+	if _, aerr := append(buf, ..chunk); aerr != nil {
+		serve_write_error(w, "", "INTERNAL_ERROR", "out of memory reading request", alloc = srv.lalloc)
+		return false
+	}
+
+	for {
+		nl := bytes.index_byte(buf^[:], '\n')
+		if nl < 0 {
+			if u64(len(buf^)) > max_req {
+				serve_write_error(w, "", "REQUEST_TOO_LARGE", "request exceeds --max-request-bytes limit", alloc = srv.lalloc)
+				return false
+			}
+			break
+		}
+		line := buf^[:nl]
+		if u64(len(line)) > max_req {
+			serve_write_error(w, "", "REQUEST_TOO_LARGE", "request exceeds --max-request-bytes limit", alloc = srv.lalloc)
+			return false
+		}
+		if len(line) > 0 && line[len(line) - 1] == '\r' {
+			line = line[:len(line) - 1]
+		}
+		serve_dispatch_slot_line(slot, line, w)
+		if w.failed {
+			return false
+		}
+		rem := len(buf^) - (nl + 1)
+		if rem > 0 {
+			copy(buf^[:rem], buf^[nl + 1:])
+			resize(buf, rem)
+		} else if cap(buf^) > 64 << 10 {
+			delete(buf^)
+			buf^ = make([dynamic]u8, 0, 4096, srv.lalloc)
+		} else {
+			clear(buf)
+		}
+		if serve_is_stopped() || sync.atomic_load(&srv.cancel) != 0 {
+			return false
+		}
+	}
+	return true
 }

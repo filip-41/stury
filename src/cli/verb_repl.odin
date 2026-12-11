@@ -45,12 +45,26 @@ repl_input_destroy :: proc(ri: ^Repl_Input) {
 }
 
 @(private = "file")
+REPL_MAX_LINE_BYTES :: 1 << 20 // 1 MiB cap on interactive filter lines
+
+@(private = "file")
+Repl_Read_Status :: enum u8 {
+	Ok,
+	Eof,
+	Too_Long,
+	Out_Of_Memory,
+}
+
+@(private = "file")
 Repl_Cmd_Reader :: struct {
 	file:       ^os.File,
 	close_file: bool,
 	mem:        []u8,
 	pos:        int,
 	from_mem:   bool,
+	buf:        [4096]u8,
+	buf_pos:    int,
+	buf_len:    int,
 }
 
 @(private = "file")
@@ -90,49 +104,78 @@ repl_open_controlling_tty :: proc() -> (f: ^os.File, ok: bool) {
 }
 
 @(private = "file")
-repl_read_line :: proc(r: ^Repl_Cmd_Reader, line_buf: ^[dynamic]u8) -> (line: string, eof: bool) {
+repl_read_line :: proc(r: ^Repl_Cmd_Reader, line_buf: ^[dynamic]u8) -> (line: string, st: Repl_Read_Status) {
 	clear(line_buf)
 	if r.from_mem {
 		if r.pos >= len(r.mem) {
-			return "", true
+			return "", .Eof
 		}
 		start := r.pos
-		for r.pos < len(r.mem) && r.mem[r.pos] != '\n' {
-			r.pos += 1
-		}
-		end := r.pos
-		if r.pos < len(r.mem) && r.mem[r.pos] == '\n' {
-			r.pos += 1
+		rel := bytes.index_byte(r.mem[start:], '\n')
+		end: int
+		if rel >= 0 {
+			end = start + rel
+			r.pos = end + 1
+		} else {
+			end = len(r.mem)
+			r.pos = end
 		}
 		if end > start && r.mem[end - 1] == '\r' {
 			end -= 1
 		}
-		return string(r.mem[start:end]), false
+		if end - start > REPL_MAX_LINE_BYTES {
+			return "", .Too_Long
+		}
+		return string(r.mem[start:end]), .Ok
 	}
 
-	b: [1]u8
 	got_any := false
+	too_long := false
+	oom := false
 	for {
-		n, err := os.read(r.file, b[:])
-		if n > 0 {
-			got_any = true
-			if b[0] == '\n' {
+		if r.buf_pos >= r.buf_len {
+			n, err := os.read(r.file, r.buf[:])
+			if n > 0 {
+				r.buf_pos = 0
+				r.buf_len = n
+			} else if err != nil || n == 0 {
+				if !got_any {
+					return "", .Eof
+				}
 				break
 			}
-			append(line_buf, b[0])
-			continue
 		}
-		if err != nil || n == 0 {
-			if !got_any {
-				return "", true
+		got_any = true
+		avail := r.buf[r.buf_pos:r.buf_len]
+		nl := bytes.index_byte(avail, '\n')
+		chunk := avail[:nl] if nl >= 0 else avail
+		if !too_long && !oom {
+			if len(line_buf^) + len(chunk) > REPL_MAX_LINE_BYTES {
+				too_long = true
+				clear(line_buf)
+			} else if len(chunk) > 0 {
+				if _, aerr := append(line_buf, ..chunk); aerr != nil {
+					oom = true
+					clear(line_buf)
+				}
 			}
+		}
+		if nl >= 0 {
+			r.buf_pos += nl + 1
 			break
 		}
+		r.buf_pos = r.buf_len
+	}
+	if too_long {
+		return "", .Too_Long
+	}
+	if oom {
+		return "", .Out_Of_Memory
 	}
 	if len(line_buf^) > 0 && line_buf^[len(line_buf^) - 1] == '\r' {
 		pop(line_buf)
 	}
-	return string(line_buf^[:]), false
+	return string(line_buf^[:]), .Ok
 }
 
 @(private = "file")
@@ -143,53 +186,6 @@ repl_flush_writer :: proc(w: io.Writer) {
 	if f, has_f := io.to_flusher(w); has_f {
 		_ = io.flush(f)
 	}
-}
-
-@(private = "file")
-repl_build_render_cfg :: proc(o: ^Options, allow_color: bool, stderr_w: io.Writer, alloc: runtime.Allocator) -> Render_Config {
-	to_e, to_ok := engine.entry_of_spec(o.to_spec)
-	is_json_lines := o.has_to && o.to_render == .None && to_ok && to_e.id == .Json && o.to_framing == .Lines
-	is_json_seq := o.has_to && o.to_render == .None && to_ok && to_e.id == .Json && o.to_framing == .Seq
-	is_xml_root := o.has_to && o.to_render == .None && to_ok && to_e.family == .Xml && o.xml_root != ""
-	cfg := Render_Config{
-		raw              = o.raw,
-		join             = o.join,
-		raw0             = o.raw0,
-		compact          = o.compact || is_json_lines,
-		tab              = o.tab && !is_json_lines,
-		indent           = 0 if is_json_lines else o.indent,
-		sort_keys        = o.sort_keys,
-		ascii            = o.ascii,
-		seq              = o.seq || is_json_seq,
-		no_fast_json     = o.dups != .Default && o.dups != .Last,
-		dedup_all        = o.dups == .All,
-		color            = allow_color && !(o.has_to && (o.to_render != .None || to_e.id != .Json)),
-		colors           = DEFAULT_COLORS,
-		to_spec          = o.to_spec,
-		to_framing       = o.to_framing,
-		to_name          = o.to_name,
-		to_render        = o.to_render,
-		to_non_json      = o.has_to && o.to_render == .None && !to_e.tabular && .Columnar_Buffered_Write not_in to_e.caps && !is_xml_root && !(to_e.id == .Json && (o.to_framing == .Single || o.to_framing == .Lines || o.to_framing == .Seq)),
-		to_tabular       = o.has_to && to_ok && to_e.tabular,
-		to_columnar      = o.has_to && to_ok && (.Columnar_Buffered_Write in to_e.caps || is_xml_root),
-		one_doc          = o.has_to && to_ok && .Single_Doc_Write in to_e.caps && !is_xml_root,
-		grow_header      = o.grow_header,
-		write_opts       = make_write_opts(o, o.to_spec, o.indent),
-		dsv_out          = o.dsv_out,
-		guard_non_finite = .Non_Finite not_in o.json_tolerate,
-	}
-	if cfg.color {
-		if spec_env, has_c := os.lookup_env("JQ_COLORS", alloc); has_c {
-			defer delete(spec_env, alloc)
-			c, co, cok := parse_jq_colors(spec_env, alloc)
-			if !cok && stderr_w.procedure != nil {
-				fmt.wprintln(stderr_w, "Failed to set $JQ_COLORS")
-			}
-			cfg.colors, cfg.colors_owned = c, co
-		}
-	}
-	cfg.target_facts = target_facts_of(o, &cfg)
-	return cfg
 }
 
 @(private = "file")
@@ -235,14 +231,16 @@ repl_jp_emit_cb :: proc(ctx: rawptr, json_bytes: []u8, _: string) -> bool {
 	return repl_emit_collect_cb(ctx, json_bytes)
 }
 
-// Formats a collected JSON array of emitted values (`items_buf`) according to `cfg` into `out_buf`.
+// Formats a parsed array document of emitted values (`doc`) according to `cfg` into `out_buf`.
 @(private = "file")
-repl_render_items :: proc(
+repl_render_doc :: proc(
 	o: ^Options,
 	cfg: ^Render_Config,
-	items_buf: []u8,
+	doc: ^tape.Document,
 	count: u64,
 	out_buf: ^[dynamic]u8,
+	eval_budget: tape.Budget,
+	bguard: ^Locked_Allocator,
 	balloc: runtime.Allocator,
 	alloc: runtime.Allocator,
 ) -> (err_msg: string) {
@@ -250,17 +248,6 @@ repl_render_items :: proc(
 	if count == 0 {
 		return ""
 	}
-	arr := make([dynamic]u8, 0, len(items_buf) + 2, balloc)
-	defer delete(arr)
-	if _, e := append(&arr, '['); e != nil { return strings.clone("memory budget exceeded", alloc) }
-	if _, e := append(&arr, ..items_buf); e != nil { return strings.clone("memory budget exceeded", alloc) }
-	if _, e := append(&arr, ']'); e != nil { return strings.clone("memory budget exceeded", alloc) }
-
-	doc, berr := engine.build(arr[:], engine.spec_of_id(.Json), {budget = o.budget}, balloc)
-	if berr != nil {
-		return strings.clone("failed to build evaluation output", alloc)
-	}
-	defer tape.destroy_document(&doc)
 
 	// Table / Markdown or non-JSON `--to` formats.
 	if o.has_to && (o.to_render != .None || cfg.to_non_json || cfg.to_tabular || cfg.to_columnar) {
@@ -268,30 +255,36 @@ repl_render_items :: proc(
 		w := dyn_bytes_writer(out_buf)
 		werr: engine.Write_Error
 		if o.to_render != .None {
-			werr = write_doc_render_to(w, &doc, o.to_render, {node = target_node, sort_keys = o.sort_keys, compact = o.compact, no_header = o.dsv_out.no_header}, balloc)
+			werr = write_doc_render_to(w, doc, o.to_render, {node = target_node, sort_keys = o.sort_keys, compact = o.compact, no_header = o.dsv_out.no_header}, balloc)
 		} else {
 			wopts := cfg.write_opts
 			wopts.node = target_node
-			_, werr = engine.write_to(w, &doc, o.to_spec, wopts, balloc)
+			_, werr = engine.write_to(w, doc, o.to_spec, wopts, balloc)
+		}
+		if bguard != nil && sync.atomic_load(&bguard.exceeded) != 0 {
+			return strings.clone("memory limit exceeded (--max-memory)", alloc)
 		}
 		if werr != nil {
-			return write_error_string_ctx(werr, &doc, o.to_spec, alloc)
+			return write_error_string_ctx(werr, doc, o.to_spec, alloc)
 		}
 		return ""
 	}
 
 	// Standard JSON / NDJSON / JSON-seq / raw-output formatting per emitted value via `render_value_to_emitter`.
 	h: query.Heap
-	query.heap_init(&h, balloc, memory_limit = o.budget.memory, depth = int(o.budget.depth))
+	query.heap_init(&h, balloc, memory_limit = eval_budget.memory, depth = int(eval_budget.depth))
 	defer query.heap_destroy(&h)
-	dv, ds := query.document_value(&h, doc, owned = false)
+	dv, ds := query.document_value(&h, doc^, owned = false)
 	if ds != .Ok {
-		return strings.clone("memory budget exceeded", alloc)
+		return strings.clone("memory limit exceeded (--max-memory)", alloc)
 	}
 	defer query.release(&h, dv)
 
 	cur, cs := query.cursor_open(&h, dv)
 	if cs != .Ok {
+		if bguard != nil && sync.atomic_load(&bguard.exceeded) != 0 {
+			return strings.clone("memory limit exceeded (--max-memory)", alloc)
+		}
 		return strings.clone("failed to iterate output values", alloc)
 	}
 	defer query.cursor_close(&cur)
@@ -299,7 +292,11 @@ repl_render_items :: proc(
 	osink: Out_Stream
 	out_stream_init(&osink, dyn_bytes_writer(out_buf), false, cfg.color)
 	emit := engine.Emitter{data = &osink, fn = out_sink_emit}
-	scratch := make([dynamic]u8, 0, 256, balloc)
+	init_scratch := 0 if eval_budget.memory > 0 else 256
+	scratch, serr := make([dynamic]u8, 0, init_scratch, balloc)
+	if serr != nil {
+		return strings.clone("memory limit exceeded (--max-memory)", alloc)
+	}
 	defer delete(scratch)
 	rs: Render_Scratch
 	render_scratch_init(&rs, balloc)
@@ -308,6 +305,9 @@ repl_render_items :: proc(
 	for {
 		_, item, more, ns := query.cursor_next(&h, &cur)
 		if ns != .Ok {
+			if bguard != nil && sync.atomic_load(&bguard.exceeded) != 0 {
+				return strings.clone("memory limit exceeded (--max-memory)", alloc)
+			}
 			return strings.clone("failed to iterate output values", alloc)
 		}
 		if !more {
@@ -318,6 +318,10 @@ repl_render_items :: proc(
 		rst, _ := render_value_to_emitter(&h, item, cfg, nil, &scratch, emit, false, &nul_err, &rs, &nf_err, alloc)
 		query.release(&h, item)
 		if rst != .Ok {
+			if bguard != nil && sync.atomic_load(&bguard.exceeded) != 0 {
+				if nf_err != "" { delete(nf_err, alloc) }
+				return strings.clone("memory limit exceeded (--max-memory)", alloc)
+			}
 			if nf_err != "" {
 				return nf_err
 			}
@@ -326,17 +330,85 @@ repl_render_items :: proc(
 			}
 			return strings.clone("failed to format output value", alloc)
 		}
+		if osink.failed {
+			if bguard != nil && sync.atomic_load(&bguard.exceeded) != 0 {
+				return strings.clone("memory limit exceeded (--max-memory)", alloc)
+			}
+			return strings.clone("failed to format output value", alloc)
+		}
 	}
-	_ = out_stream_flush(&osink)
+	if !out_stream_flush(&osink) || (bguard != nil && sync.atomic_load(&bguard.exceeded) != 0) {
+		if bguard != nil && sync.atomic_load(&bguard.exceeded) != 0 {
+			return strings.clone("memory limit exceeded (--max-memory)", alloc)
+		}
+		return strings.clone("failed to format output value", alloc)
+	}
+	return ""
+}
+
+// Parses collected JSON output items once and renders preview (and separate stdout if color differs).
+@(private = "file")
+repl_render_outputs :: proc(
+	o: ^Options,
+	preview_cfg, stdout_cfg: ^Render_Config,
+	items_buf: []u8,
+	count: u64,
+	preview_buf, next_stdout: ^[dynamic]u8,
+	eval_budget: tape.Budget,
+	bguard: ^Locked_Allocator,
+	balloc: runtime.Allocator,
+	alloc: runtime.Allocator,
+) -> (err_msg: string) {
+	clear(preview_buf)
+	clear(next_stdout)
+	if count == 0 {
+		return ""
+	}
+	arr, aerr := make([dynamic]u8, 0, len(items_buf) + 2, balloc)
+	if aerr != nil {
+		return strings.clone("memory limit exceeded (--max-memory)", alloc)
+	}
+	defer delete(arr)
+	if _, e := append(&arr, '['); e != nil { return strings.clone("memory limit exceeded (--max-memory)", alloc) }
+	if _, e := append(&arr, ..items_buf); e != nil { return strings.clone("memory limit exceeded (--max-memory)", alloc) }
+	if _, e := append(&arr, ']'); e != nil { return strings.clone("memory limit exceeded (--max-memory)", alloc) }
+
+	doc, berr := engine.build(arr[:], engine.spec_of_id(.Json), {budget = eval_budget}, balloc)
+	if berr != nil {
+		if bguard != nil && sync.atomic_load(&bguard.exceeded) != 0 {
+			return strings.clone("memory limit exceeded (--max-memory)", alloc)
+		}
+		if _, is_ex := berr.(tape.Exceeded); is_ex {
+			return strings.clone("memory limit exceeded (--max-memory)", alloc)
+		}
+		return strings.clone("failed to build evaluation output", alloc)
+	}
+	defer tape.destroy_document(&doc)
+
+	if perr := repl_render_doc(o, preview_cfg, &doc, count, preview_buf, eval_budget, bguard, balloc, alloc); perr != "" {
+		return perr
+	}
+	if preview_cfg.color != stdout_cfg.color {
+		if serr := repl_render_doc(o, stdout_cfg, &doc, count, next_stdout, eval_budget, bguard, balloc, alloc); serr != "" {
+			return serr
+		}
+	}
 	return ""
 }
 
 @(private = "file")
-repl_encode_raw_lines_json :: proc(raw: []u8, slurp: bool, alloc: runtime.Allocator) -> (out: []u8, ok: bool) {
-	sb := strings.builder_make(0, len(raw) + 32, alloc)
+repl_encode_raw_lines_json :: proc(raw: []u8, slurp: bool, load_guard: ^Locked_Allocator, alloc: runtime.Allocator) -> (out: []u8, ok: bool) {
+	buf, berr := make([dynamic]u8, 0, len(raw) + 32, alloc)
+	if berr != nil {
+		return nil, false
+	}
+	sb := strings.Builder{buf = buf}
 	if slurp {
 		write_json_escaped_string(&sb, string(raw))
-		strings.write_byte(&sb, '\n')
+		if _, werr := strings.write_byte(&sb, '\n'); werr != nil || (load_guard != nil && sync.atomic_load(&load_guard.exceeded) != 0) {
+			strings.builder_destroy(&sb)
+			return nil, false
+		}
 		return transmute([]u8)strings.to_string(sb), true
 	}
 	s := string(raw)
@@ -354,7 +426,10 @@ repl_encode_raw_lines_json :: proc(raw: []u8, slurp: bool, alloc: runtime.Alloca
 			line = line[:len(line) - 1]
 		}
 		write_json_escaped_string(&sb, line)
-		strings.write_byte(&sb, '\n')
+		if _, werr := strings.write_byte(&sb, '\n'); werr != nil || (load_guard != nil && sync.atomic_load(&load_guard.exceeded) != 0) {
+			strings.builder_destroy(&sb)
+			return nil, false
+		}
 	}
 	return transmute([]u8)strings.to_string(sb), true
 }
@@ -404,7 +479,7 @@ repl_load_inputs :: proc(
 			return inputs, EXIT_RUNTIME if view.data_err else EXIT_USAGE
 		}
 		if o.raw_input {
-			enc, eok := repl_encode_raw_lines_json(view.data, o.slurp, load_alloc)
+			enc, eok := repl_encode_raw_lines_json(view.data, o.slurp, load_guard if o.budget.memory > 0 else nil, load_alloc)
 			input_view_release(&view)
 			if !eok || (load_guard != nil && sync.atomic_load(&load_guard.exceeded) != 0) {
 				delete(enc, load_alloc)
@@ -504,76 +579,20 @@ repl_load_inputs :: proc(
 }
 
 @(private = "file")
-repl_prepare_vars :: proc(
-	o: ^Options,
-	stderr_w: io.Writer,
-	alloc: runtime.Allocator,
-) -> (var_names: [dynamic]string, svars: [dynamic]stury.Session_Var, ok: bool) {
-	var_names = make([dynamic]string, 0, len(o.vars), alloc)
-	svars = make([dynamic]stury.Session_Var, 0, len(o.vars), alloc)
-	for vs in o.vars {
-		append(&var_names, vs.name)
-		switch vs.kind {
-		case .Arg:
-			append(&svars, stury.Session_Var{name = vs.name, kind = .Text, text = vs.raw})
-		case .Arg_Json:
-			doc, berr := engine.build(transmute([]u8)vs.raw, engine.spec_of_id(.Json), {budget = o.budget}, alloc)
-			if berr != nil {
-				_ = print_tape_error(stderr_w, vs.name, berr, transmute([]u8)vs.raw, engine.spec_of_id(.Json))
-				return var_names, svars, false
-			}
-			append(&svars, stury.Session_Var{name = vs.name, kind = .Document, doc = doc, has_doc = true})
-		case .Raw_File:
-			view, vok := read_input_view(vs.raw, nil, stderr_w, alloc, allow_mmap = false, max_memory = o.budget.memory, opts = o)
-			if !vok {
-				return var_names, svars, false
-			}
-			txt := strings.clone(string(view.data), alloc)
-			input_view_release(&view)
-			append(&svars, stury.Session_Var{name = vs.name, kind = .Text, text = txt})
-		case .Slurp_File:
-			view, vok := read_input_view(vs.raw, nil, stderr_w, alloc, allow_mmap = false, max_memory = o.budget.memory, opts = o)
-			if !vok {
-				return var_names, svars, false
-			}
-			doc, berr := engine.build(view.data, engine.spec_of_id(.Json), {budget = o.budget}, alloc)
-			input_view_release(&view)
-			if berr != nil {
-				_ = print_tape_error(stderr_w, vs.raw, berr, nil, engine.spec_of_id(.Json))
-				return var_names, svars, false
-			}
-			append(&svars, stury.Session_Var{name = vs.name, kind = .Document, doc = doc, has_doc = true})
-		}
-	}
-	slice.sort(var_names[:])
-	return var_names, svars, true
-}
-
-@(private = "file")
-repl_destroy_vars :: proc(o: ^Options, svars: []stury.Session_Var, alloc: runtime.Allocator) {
-	for &sv, i in svars {
-		if sv.has_doc {
-			tape.destroy_document(&sv.doc)
-		} else if i < len(o.vars) && o.vars[i].kind == .Raw_File && len(sv.text) > 0 {
-			delete(sv.text, alloc)
-		}
-	}
-}
-
-@(private = "file")
 repl_eval_cached_entry :: proc(
 	o: ^Options,
 	entry: ^Serve_Cache_Entry,
 	inputs: []Repl_Input,
 	svars: []stury.Session_Var,
 	col: ^Repl_Emit_Collector,
+	eval_budget: tape.Budget,
 	bguard: ^Locked_Allocator,
 	balloc: runtime.Allocator,
 	alloc: runtime.Allocator,
 ) -> (err_msg: string) {
 	for &inp in inputs {
 		ro := read_opts_of(o, inp.sp, nil)
-		if o.budget.memory > 0 {
+		if eval_budget.memory > 0 {
 			ro.scratch = balloc
 		}
 		qerr := stury.Query_Error.None
@@ -585,9 +604,9 @@ repl_eval_cached_entry :: proc(
 		case .Jq:
 			jres := stury.jq_run(entry.jq_prog, inp.raw, inp.sp, repl_emit_collect_cb, col, {
 				read            = ro,
-				budget          = o.budget,
+				budget          = eval_budget,
 				framing         = inp.fr,
-				budget_exceeded = &bguard.exceeded if o.budget.memory > 0 else nil,
+				budget_exceeded = &bguard.exceeded if bguard != nil else nil,
 				vars            = svars,
 				build_config    = BUILD_CONFIG,
 				hooks           = {worker_setup = serve_jq_worker_setup},
@@ -602,7 +621,7 @@ repl_eval_cached_entry :: proc(
 		case .Jsonpath:
 			jpres := stury.jsonpath_eval(entry.jp_prog, inp.raw, inp.sp, repl_jp_emit_cb, col, {
 				read    = ro,
-				budget  = o.budget,
+				budget  = eval_budget,
 				framing = inp.fr,
 			}, balloc)
 			qerr = jpres.err
@@ -610,7 +629,7 @@ repl_eval_cached_entry :: proc(
 		case .Sql:
 			sres := stury.sql_eval(entry.sql_prog, inp.raw, inp.sp, repl_emit_collect_cb, col, {
 				read    = ro,
-				budget  = o.budget,
+				budget  = eval_budget,
 				framing = inp.fr,
 			}, balloc)
 			defer stury.sql_eval_result_destroy(&sres)
@@ -742,16 +761,22 @@ run_repl :: proc(
 		return load_code
 	}
 
-	// Prepare CLI variable bindings (`--arg`, `--argjson`, `--rawfile`, `--slurpfile`).
-	var_names, svars, vars_ok := repl_prepare_vars(o, stderr_w, alloc)
-	defer {
-		repl_destroy_vars(o, svars[:], alloc)
-		delete(svars)
-		delete(var_names)
-	}
-	if !vars_ok {
+	// Prepare CLI variable bindings (`--arg`, `--argjson`, `--rawfile`, `--slurpfile`) via shared preloader.
+	var_sh: Shared_Query_State
+	defer destroy_cli_preloaded(&var_sh, alloc)
+	if verr := preload_shared_vars(&var_sh, o, alloc); verr != "" {
+		defer delete(verr, alloc)
+		if stderr_w.procedure != nil {
+			fmt.wprintf(stderr_w, "stury: error: %s\n", verr)
+		}
 		return EXIT_USAGE
 	}
+	var_names := make([dynamic]string, 0, len(o.vars), alloc)
+	defer delete(var_names)
+	for vs in o.vars {
+		append(&var_names, vs.name)
+	}
+	slice.sort(var_names[:])
 
 	// Initialize `Serve_State` to reuse its thread-safe LRU compile cache for jq/JSONPath/SQL filters.
 	orig_budget := o.budget
@@ -764,17 +789,15 @@ run_repl :: proc(
 	defer serve_state_destroy(&srv)
 
 	preview_color := o.color_mode == .Always || (o.color_mode == .Auto && stderr_is_tty && !o.raw && !o.has_to)
-	preview_cfg := repl_build_render_cfg(o, preview_color, stderr_w, alloc)
+	preview_cfg := build_render_config(o, preview_color, stderr_w, alloc)
 	defer render_config_destroy(&preview_cfg, alloc)
-	stdout_cfg := repl_build_render_cfg(o, o.color_mode == .Always, stderr_w, alloc)
+	stdout_cfg := build_render_config(o, o.color_mode == .Always, io.Writer{} if preview_cfg.color else stderr_w, alloc)
 	defer render_config_destroy(&stdout_cfg, alloc)
 
-	line_buf := make([dynamic]u8, 0, 256, alloc)
+	line_buf := make([dynamic]u8, 0, 0 if o.budget.memory > 0 else 256, load_alloc)
 	defer delete(line_buf)
-	preview_buf := make([dynamic]u8, 0, 1024, alloc)
-	defer delete(preview_buf)
-	last_stdout := make([dynamic]u8, 0, 1024, alloc)
-	defer delete(last_stdout)
+	last_stdout: []u8
+	defer delete(last_stdout, load_alloc)
 
 	last_filter := ""
 	defer if last_filter != "" { delete(last_filter, alloc) }
@@ -787,12 +810,36 @@ run_repl :: proc(
 			_, _ = io.write_string(stderr_w, "stury> ")
 			repl_flush_writer(stderr_w)
 		}
-		raw_line, eof := repl_read_line(&cmd_reader, &line_buf)
-		if eof {
+		raw_line, read_st := repl_read_line(&cmd_reader, &line_buf)
+		switch read_st {
+		case .Eof:
 			if stderr_w.procedure != nil && !has_override {
 				_, _ = io.write_string(stderr_w, "\n")
 				repl_flush_writer(stderr_w)
 			}
+			break
+		case .Too_Long:
+			if stderr_w.procedure != nil {
+				fmt.wprintln(stderr_w, "stury: error: input line exceeds maximum length")
+				repl_flush_writer(stderr_w)
+			}
+			continue
+		case .Out_Of_Memory:
+			if o.budget.memory > 0 {
+				sync.atomic_store(&load_guard.exceeded, 0)
+			}
+			if stderr_w.procedure != nil {
+				if o.budget.memory > 0 {
+					fmt.wprintln(stderr_w, "stury: error: memory limit exceeded (--max-memory)")
+				} else {
+					fmt.wprintln(stderr_w, "stury: error: out of memory")
+				}
+				repl_flush_writer(stderr_w)
+			}
+			continue
+		case .Ok:
+		}
+		if read_st == .Eof {
 			break
 		}
 		expr := strings.trim_space(raw_line)
@@ -865,18 +912,30 @@ run_repl :: proc(
 			continue
 		}
 
-		// Evaluate against cached inputs under an execution budget allocator.
+		// Evaluate against cached inputs under the remaining `--max-memory` budget after persistent allocations.
+		eval_budget := o.budget
 		eval_guard: Locked_Allocator
 		eval_alloc := alloc
 		eval_guard_ptr: ^Locked_Allocator = nil
 		if o.budget.memory > 0 {
-			eval_alloc = locked_allocator_of(&eval_guard, alloc, o.budget.memory)
+			used_persist := locked_allocator_used(&load_guard)
+			if used_persist >= o.budget.memory {
+				serve_cache_entry_release(entry)
+				if stderr_w.procedure != nil {
+					fmt.wprintln(stderr_w, "stury: error: memory limit exceeded (--max-memory)")
+					repl_flush_writer(stderr_w)
+				}
+				continue
+			}
+			rem_mem := o.budget.memory - used_persist
+			eval_budget.memory = rem_mem
+			eval_alloc = locked_allocator_of(&eval_guard, alloc, rem_mem)
 			eval_guard_ptr = &eval_guard
 		}
 		col := Repl_Emit_Collector{bguard = eval_guard_ptr, balloc = eval_alloc}
 		col.items_buf.allocator = eval_alloc
 
-		eval_err := repl_eval_cached_entry(o, entry, inputs[:], svars[:], &col, eval_guard_ptr, eval_alloc, alloc)
+		eval_err := repl_eval_cached_entry(o, entry, inputs[:], var_sh.cli_vars, &col, eval_budget, eval_guard_ptr, eval_alloc, alloc)
 		serve_cache_entry_release(entry)
 
 		if eval_err != "" {
@@ -890,40 +949,49 @@ run_repl :: proc(
 			continue
 		}
 
-		perr := repl_render_items(o, &preview_cfg, col.items_buf[:], col.count, &preview_buf, eval_alloc, alloc)
-		if perr != "" {
+		preview_buf := make([dynamic]u8, 0, 0 if eval_budget.memory > 0 else 1024, eval_alloc)
+		next_stdout := make([dynamic]u8, 0, 0 if eval_budget.memory > 0 else 1024, eval_alloc)
+		rerr := repl_render_outputs(o, &preview_cfg, &stdout_cfg, col.items_buf[:], col.count, &preview_buf, &next_stdout, eval_budget, eval_guard_ptr, eval_alloc, alloc)
+		if rerr != "" {
+			delete(preview_buf)
+			delete(next_stdout)
 			delete(col.items_buf)
 			if o.budget.memory > 0 { locked_allocator_destroy(&eval_guard) }
 			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: error: %s\n", perr)
+				fmt.wprintf(stderr_w, "stury: error: %s\n", rerr)
 				repl_flush_writer(stderr_w)
 			}
-			delete(perr, alloc)
+			delete(rerr, alloc)
 			continue
 		}
 
-		// Render clean stdout bytes (without TTY colors if stdout isn't colored).
-		if preview_cfg.color == stdout_cfg.color {
-			clear(&last_stdout)
-			append(&last_stdout, ..preview_buf[:])
-		} else {
-			serr := repl_render_items(o, &stdout_cfg, col.items_buf[:], col.count, &last_stdout, eval_alloc, alloc)
-			if serr != "" {
+		// Commit budgeted stdout bytes to persistent storage before tearing down `eval_guard`.
+		src_stdout := preview_buf[:] if preview_cfg.color == stdout_cfg.color else next_stdout[:]
+		new_stdout: []u8
+		if len(src_stdout) > 0 {
+			nerr: runtime.Allocator_Error
+			new_stdout, nerr = make([]u8, len(src_stdout), load_alloc)
+			if nerr != nil {
+				if o.budget.memory > 0 {
+					sync.atomic_store(&load_guard.exceeded, 0)
+				}
+				delete(preview_buf)
+				delete(next_stdout)
 				delete(col.items_buf)
 				if o.budget.memory > 0 { locked_allocator_destroy(&eval_guard) }
 				if stderr_w.procedure != nil {
-					fmt.wprintf(stderr_w, "stury: error: %s\n", serr)
+					fmt.wprintln(stderr_w, "stury: error: memory limit exceeded (--max-memory)")
 					repl_flush_writer(stderr_w)
 				}
-				delete(serr, alloc)
 				continue
 			}
+			copy(new_stdout, src_stdout)
 		}
+		delete(last_stdout, load_alloc)
+		last_stdout = new_stdout
 
 		last_count = col.count
 		last_falsy = col.last_falsy
-		delete(col.items_buf)
-		if o.budget.memory > 0 { locked_allocator_destroy(&eval_guard) }
 
 		// Preview result to interactive terminal (stderr), keeping stdout clean until exit.
 		if stderr_w.procedure != nil {
@@ -932,6 +1000,11 @@ run_repl :: proc(
 			}
 			repl_flush_writer(stderr_w)
 		}
+
+		delete(preview_buf)
+		delete(next_stdout)
+		delete(col.items_buf)
+		if o.budget.memory > 0 { locked_allocator_destroy(&eval_guard) }
 
 		if last_filter != "" {
 			delete(last_filter, alloc)

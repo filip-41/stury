@@ -2,7 +2,6 @@
 package cli
 
 import "base:runtime"
-import "core:bytes"
 import "core:fmt"
 import "core:io"
 import "core:sync"
@@ -158,25 +157,6 @@ serve_win_make_owner_security :: proc(alloc: runtime.Allocator) -> (sec: Serve_W
 }
 
 @(private = "file")
-serve_win_probe_pipe_exists :: proc(wname: windows.LPCWSTR) -> bool {
-	h := windows.CreateFileW(
-		wname,
-		windows.GENERIC_READ | windows.GENERIC_WRITE,
-		0,
-		nil,
-		windows.OPEN_EXISTING,
-		0,
-		nil,
-	)
-	if h != windows.INVALID_HANDLE_VALUE {
-		windows.CloseHandle(h)
-		return true
-	}
-	err := windows.GetLastError()
-	return err == windows.ERROR_PIPE_BUSY || err == windows.ERROR_ACCESS_DENIED
-}
-
-@(private = "file")
 serve_win_create_pipe_instance :: proc(wname: windows.LPCWSTR, sa: windows.LPSECURITY_ATTRIBUTES, first: bool) -> windows.HANDLE {
 	open_mode := windows.PIPE_ACCESS_DUPLEX | windows.FILE_FLAG_OVERLAPPED
 	if first {
@@ -193,66 +173,6 @@ serve_win_create_pipe_instance :: proc(wname: windows.LPCWSTR, sa: windows.LPSEC
 		0,
 		sa,
 	)
-}
-
-@(private = "file")
-Serve_Win_Slot :: struct {
-	srv:             ^Serve_State,
-	pipe_h:          windows.HANDLE,
-	th:              ^thread.Thread,
-	in_use:          bool,
-	done:            i32,
-	req_mu:          sync.Mutex,
-	req_active:      bool,
-	req_cancel:      u32,
-	req_timed_out:   u32,
-	req_deadline_ns: i64,
-}
-
-@(private = "file")
-serve_win_dispatch_slot_line :: proc(slot: ^Serve_Win_Slot, line: []u8, w: ^Serve_Writer) {
-	srv := slot.srv
-	{
-		sync.mutex_lock(&slot.req_mu)
-		defer sync.mutex_unlock(&slot.req_mu)
-		sync.atomic_store(&slot.req_timed_out, 0)
-		sync.atomic_store(&slot.req_cancel, sync.atomic_load(&srv.cancel))
-		if srv.request_timeout_ms > 0 {
-			now := time.tick_now()._nsec
-			max_add := max(i64) - now if now >= 0 else max(i64)
-			dur := i64(min(srv.request_timeout_ms, u64(max_add) / 1_000_000)) * 1_000_000
-			slot.req_deadline_ns = now + dur
-		} else {
-			slot.req_deadline_ns = 0
-		}
-		slot.req_active = true
-	}
-	defer {
-		sync.mutex_lock(&slot.req_mu)
-		slot.req_active = false
-		slot.req_deadline_ns = 0
-		sync.mutex_unlock(&slot.req_mu)
-	}
-	serve_handle_request(srv, line, w, &slot.req_cancel, &slot.req_timed_out)
-}
-
-@(private = "file")
-serve_win_check_slot_deadlines :: proc(srv: ^Serve_State, slots: []Serve_Win_Slot) {
-	now := time.tick_now()._nsec
-	srv_cancelled := sync.atomic_load(&srv.cancel) != 0
-	for &s in slots {
-		if !s.in_use || sync.atomic_load(&s.done) != 0 {
-			continue
-		}
-		sync.mutex_lock(&s.req_mu)
-		if srv_cancelled {
-			sync.atomic_store(&s.req_cancel, 1)
-		} else if s.req_active && s.req_deadline_ns > 0 && now >= s.req_deadline_ns {
-			sync.atomic_store(&s.req_timed_out, 1)
-			sync.atomic_store(&s.req_cancel, 1)
-		}
-		sync.mutex_unlock(&s.req_mu)
-	}
 }
 
 @(private = "file")
@@ -367,12 +287,15 @@ serve_win_read_chunk :: proc(
 
 @(private = "file")
 serve_win_conn_worker :: proc(th: ^thread.Thread) {
-	slot := (^Serve_Win_Slot)(th.data)
+	slot := (^Serve_Conn_Slot)(th.data)
 	srv := slot.srv
-	pipe_h := slot.pipe_h
+	pipe_h := windows.HANDLE(slot.handle)
 	context.allocator = srv.lalloc
 
-	// LIFO defer order: flush+disconnect+close pipe -> decrement active_conns -> mark slot done.
+	// LIFO defer order: disconnect+close pipe -> decrement active_conns -> mark slot done.
+	// Never call synchronous `FlushFileBuffers` here: responses are already written to the kernel
+	// pipe buffer by `serve_win_write_all`, and blocking on an uncooperative client would deadlock
+	// worker teardown and server shutdown.
 	defer sync.atomic_store(&slot.done, 1)
 	defer sync.atomic_sub(&srv.active_conns, 1)
 	defer {
@@ -401,7 +324,6 @@ serve_win_conn_worker :: proc(th: ^thread.Thread) {
 	tmp: [4096]u8
 	idle_start := time.tick_now()
 	conn_timeout := time.Duration(srv.conn_timeout_ms) * time.Millisecond
-	max_req := srv.max_request_bytes
 
 	for {
 		if writer.failed || serve_is_stopped() || sync.atomic_load(&srv.cancel) != 0 {
@@ -413,111 +335,15 @@ serve_win_conn_worker :: proc(th: ^thread.Thread) {
 			return
 		}
 		if eof {
-			if len(buf) > 0 {
-				if u64(len(buf)) > max_req {
-					serve_write_error(&writer, "", "REQUEST_TOO_LARGE", "request exceeds --max-request-bytes limit", alloc = srv.lalloc)
-				} else {
-					line := buf[:]
-					if len(line) > 0 && line[len(line) - 1] == '\r' {
-						line = line[:len(line) - 1]
-					}
-					serve_win_dispatch_slot_line(slot, line, &writer)
-				}
-			}
-			if !writer.failed {
-				_ = windows.FlushFileBuffers(pipe_h)
-			}
+			serve_conn_flush_eof(slot, buf[:], &writer)
 			return
 		}
 
 		idle_start = time.tick_now()
-		chunk := tmp[:n]
-
-		nl_in_chunk := bytes.index_byte(chunk, '\n')
-		if nl_in_chunk < 0 {
-			if u64(len(buf)) + u64(len(chunk)) > max_req {
-				serve_write_error(&writer, "", "REQUEST_TOO_LARGE", "request exceeds --max-request-bytes limit", alloc = srv.lalloc)
-				_ = windows.FlushFileBuffers(pipe_h)
-				return
-			}
-			if _, aerr := append(&buf, ..chunk); aerr != nil {
-				serve_write_error(&writer, "", "INTERNAL_ERROR", "out of memory reading request", alloc = srv.lalloc)
-				_ = windows.FlushFileBuffers(pipe_h)
-				return
-			}
-			continue
-		}
-
-		if _, aerr := append(&buf, ..chunk); aerr != nil {
-			serve_write_error(&writer, "", "INTERNAL_ERROR", "out of memory reading request", alloc = srv.lalloc)
-			_ = windows.FlushFileBuffers(pipe_h)
+		if !serve_conn_feed_chunk(slot, &buf, tmp[:n], &writer) {
 			return
 		}
-
-		for {
-			nl := bytes.index_byte(buf[:], '\n')
-			if nl < 0 {
-				if u64(len(buf)) > max_req {
-					serve_write_error(&writer, "", "REQUEST_TOO_LARGE", "request exceeds --max-request-bytes limit", alloc = srv.lalloc)
-					_ = windows.FlushFileBuffers(pipe_h)
-					return
-				}
-				break
-			}
-			line := buf[:nl]
-			if u64(len(line)) > max_req {
-				serve_write_error(&writer, "", "REQUEST_TOO_LARGE", "request exceeds --max-request-bytes limit", alloc = srv.lalloc)
-				_ = windows.FlushFileBuffers(pipe_h)
-				return
-			}
-			if len(line) > 0 && line[len(line) - 1] == '\r' {
-				line = line[:len(line) - 1]
-			}
-			serve_win_dispatch_slot_line(slot, line, &writer)
-			if writer.failed {
-				return
-			}
-			rem := len(buf) - (nl + 1)
-			if rem > 0 {
-				copy(buf[:rem], buf[nl + 1:])
-				resize(&buf, rem)
-			} else if cap(buf) > 64 << 10 {
-				delete(buf)
-				buf = make([dynamic]u8, 0, 4096, srv.lalloc)
-			} else {
-				clear(&buf)
-			}
-			if serve_is_stopped() || sync.atomic_load(&srv.cancel) != 0 {
-				return
-			}
-		}
 	}
-}
-
-@(private = "file")
-serve_win_reap_done_slots :: proc(slots: []Serve_Win_Slot) {
-	for &s in slots {
-		if s.in_use && sync.atomic_load(&s.done) != 0 {
-			if s.th != nil {
-				thread.join(s.th)
-				thread.destroy(s.th)
-			}
-			s.th = nil
-			s.pipe_h = windows.INVALID_HANDLE_VALUE
-			s.in_use = false
-			s.done = 0
-		}
-	}
-}
-
-@(private = "file")
-serve_win_find_free_slot :: proc(slots: []Serve_Win_Slot) -> ^Serve_Win_Slot {
-	for &s in slots {
-		if !s.in_use {
-			return &s
-		}
-	}
-	return nil
 }
 
 @(private)
@@ -537,11 +363,6 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 	defer delete(wname, alloc)
 	wname_ptr := windows.LPCWSTR(raw_data(wname))
 
-	if serve_win_probe_pipe_exists(wname_ptr) {
-		fmt.wprintf(stderr_w, "stury: error: pipe %s is already in use\n", pipe_name)
-		return EXIT_USAGE
-	}
-
 	sec, sec_ok := serve_win_make_owner_security(alloc)
 	if !sec_ok {
 		fmt.wprintf(stderr_w, "stury: error: failed to construct owner-only security descriptor for pipe %s\n", pipe_name)
@@ -549,6 +370,8 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 	}
 	defer serve_win_owner_security_destroy(&sec)
 
+	// Rely on `FILE_FLAG_FIRST_PIPE_INSTANCE` returning `ERROR_ACCESS_DENIED` atomically
+	// when another server already owns this pipe name (never actively connect/probe it).
 	listen_h := serve_win_create_pipe_instance(wname_ptr, &sec.sa, first = true)
 	if listen_h == windows.INVALID_HANDLE_VALUE {
 		err := windows.GetLastError()
@@ -586,14 +409,15 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 	context.allocator = srv.lalloc
 	defer context.allocator = old_alloc
 
-	slots, serr := make([]Serve_Win_Slot, srv.max_conns, srv.lalloc)
+	invalid_handle := uintptr(windows.INVALID_HANDLE_VALUE)
+	slots, serr := make([]Serve_Conn_Slot, srv.max_conns, srv.lalloc)
 	if serr != nil {
 		windows.CloseHandle(listen_h)
 		fmt.wprintln(stderr_w, "stury: error: out of memory")
 		return EXIT_RUNTIME
 	}
 	for &s in slots {
-		s.pipe_h = windows.INVALID_HANDLE_VALUE
+		s.handle = invalid_handle
 	}
 
 	connect_ov := windows.OVERLAPPED{hEvent = connect_ev}
@@ -610,16 +434,7 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 			windows.CloseHandle(listen_h)
 			listen_h = windows.INVALID_HANDLE_VALUE
 		}
-		sync.atomic_store(&srv.cancel, 1)
-		serve_win_check_slot_deadlines(&srv, slots)
-		for &s in slots {
-			if s.in_use && s.th != nil {
-				thread.join(s.th)
-				thread.destroy(s.th)
-				s.th = nil
-				s.in_use = false
-			}
-		}
+		serve_shutdown_slots(&srv, slots)
 		delete(slots, srv.lalloc)
 	}
 
@@ -651,8 +466,8 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 	idle_limit := time.Duration(srv.idle_timeout_ms) * time.Millisecond
 
 	for !serve_is_stopped() {
-		serve_win_reap_done_slots(slots)
-		serve_win_check_slot_deadlines(&srv, slots)
+		serve_reap_done_slots(slots, invalid_handle)
+		serve_check_slot_deadlines(&srv, slots)
 
 		active := sync.atomic_load(&srv.active_conns)
 		if active > 0 {
@@ -705,20 +520,31 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 			continue
 		}
 
-		slot := serve_win_find_free_slot(slots)
+		slot := serve_find_free_slot(slots)
 		if slot == nil {
 			time.sleep(time.Duration(SERVE_WIN_POLL_MS) * time.Millisecond)
 			continue
 		}
 
+		// Create the next listening pipe instance BEFORE handing off `client_h` so there is
+		// never a zero-instance gap where concurrent clients observe `ERROR_FILE_NOT_FOUND`.
 		client_h := listen_h
-		listen_h = windows.INVALID_HANDLE_VALUE
+		listen_h = serve_win_create_pipe_instance(wname_ptr, &sec.sa, first = false)
 		connected = false
 		connect_pending = false
+		if listen_h != windows.INVALID_HANDLE_VALUE {
+			is_c, is_p, cok := start_connect(listen_h, connect_ev, &connect_ov)
+			if cok {
+				connected, connect_pending = is_c, is_p
+			} else {
+				windows.CloseHandle(listen_h)
+				listen_h = windows.INVALID_HANDLE_VALUE
+			}
+		}
 
 		slot^ = {
 			srv    = &srv,
-			pipe_h = client_h,
+			handle = uintptr(client_h),
 			in_use = true,
 			done   = 0,
 		}
@@ -728,7 +554,7 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 			sync.atomic_sub(&srv.active_conns, 1)
 			_ = windows.DisconnectNamedPipe(client_h)
 			windows.CloseHandle(client_h)
-			slot.pipe_h = windows.INVALID_HANDLE_VALUE
+			slot.handle = invalid_handle
 			slot.in_use = false
 			continue
 		}

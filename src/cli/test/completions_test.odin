@@ -71,6 +71,21 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 			testing.expect(t, strings.contains(r.stdout, "*--arg["), r.stdout)
 			testing.expect(t, !strings.contains(r.stdout, "--arg=["), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, "_stury()"), r.stdout)
+			// Verify zsh single-quote escaping on `--edit-docs` and `--stream-errors` description.
+			testing.expect(t, strings.contains(r.stdout, `'\''all'\'' permits doc-count changes`), r.stdout)
+			testing.expect(t, !strings.contains(r.stdout, `; 'all' permits doc-count changes`), r.stdout)
+			testing.expect(t, strings.contains(r.stdout, "in-band structured error envelopes"), r.stdout)
+			// Verify every zsh flag spec line (`    '--...' \` or `    '-...' \` or `    '*--...' \`) has no unescaped `'`.
+			zit := r.stdout
+			for line in strings.split_lines_iterator(&zit) {
+				if (strings.has_prefix(line, "    '-") || strings.has_prefix(line, "    '*-")) && strings.has_suffix(line, "' \\") {
+					inner := line[5:len(line) - 3]
+					// Strip valid zsh single-quote escapes `'\''` and ensure no bare `'` remains.
+					cleaned, owned := strings.replace_all(inner, `'\''`, "")
+					testing.expectf(t, !strings.contains(cleaned, "'"), "unescaped single quote in zsh spec: %s", line)
+					if owned { delete(cleaned) }
+				}
+			}
 		case "fish":
 			testing.expect(t, strings.contains(r.stdout, "complete -c stury"), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, "-l sql"), r.stdout)
@@ -78,6 +93,31 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 			testing.expect(t, !strings.contains(r.stdout, "set -l "), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, "and not __fish_seen_subcommand_from bash zsh fish"), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, "check validate; and not __fish_seen_subcommand_from schema"), r.stdout)
+			// Verify fish escaping for `--edit-docs` single quotes and `--socket` backslashes (`\\.\pipe\`),
+			// plus full help-topic guard and `--stream-errors` description.
+			testing.expect(t, strings.contains(r.stdout, `\'all\' permits doc-count changes`), r.stdout)
+			testing.expect(t, !strings.contains(r.stdout, `; 'all' permits doc-count changes`), r.stdout)
+			testing.expect(t, strings.contains(r.stdout, `(\\\\.\\pipe\\<name>)`), r.stdout)
+			testing.expect(t, strings.contains(r.stdout, "in-band structured error envelopes"), r.stdout)
+			testing.expect(t, strings.contains(r.stdout, "__fish_seen_subcommand_from help; and not __fish_seen_subcommand_from check validate fmt edit diff inspect schema config serve completions sql jsonpath xpath css json csv yaml xml html toml columnar sheet'"), r.stdout)
+			// Verify every fish `-d '...'` description has no unescaped single quote inside.
+			fit := r.stdout
+			for line in strings.split_lines_iterator(&fit) {
+				if idx := strings.index(line, " -d '"); idx >= 0 {
+					testing.expectf(t, strings.has_suffix(line, "'"), "unterminated fish -d: %s", line)
+					inner := line[idx + 5:len(line) - 1]
+					i := 0
+					for i < len(inner) {
+						if inner[i] == '\\' {
+							testing.expectf(t, i + 1 < len(inner), "trailing backslash in fish -d: %s", line)
+							i += 2
+							continue
+						}
+						testing.expectf(t, inner[i] != '\'', "unescaped single quote in fish -d: %s", line)
+						i += 1
+					}
+				}
+			}
 		}
 	}
 

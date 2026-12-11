@@ -250,6 +250,7 @@ follow_refuses_invalid_options_and_formats :: proc(t: ^testing.T) {
 		{{"fmt", "--follow", jpath}, "cannot be combined with fmt"},
 		{{"edit", "--follow", ".a=1", jpath}, "cannot be combined with edit"},
 		{{"diff", "--follow", jpath, jpath}, "cannot be combined with diff"},
+		{{"inspect", "--follow", jpath}, "cannot be combined with inspect"},
 		{{"schema", "infer", "--follow", jpath}, "cannot be combined with schema"},
 		{{"--follow", "--from", "json5", ".", jpath}, "--follow reads records"},
 		{{"--follow", "--from", "jsonc", ".", jpath}, "--follow reads records"},
@@ -971,4 +972,74 @@ follow_stream_errors_inband_envelopes :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(out, "\"text\":\"{broken\""), out)
 	testing.expect(t, strings.contains(out, "\"problem\":{"), out)
 	testing.expect(t, strings.contains(out, "{\"id\":2}\n"), out)
+}
+
+@(test)
+follow_multi_rotation_reopen_resilience_and_retired_prune :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	when ODIN_OS == .Windows {
+		return
+	}
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+	sub := join_path(t, dir, "rot_resilience"); defer delete(sub)
+	testing.expect(t, os.make_directory(sub) == nil, "mkdir rot_resilience")
+
+	app_path := write_tmp_file(t, sub, "app.ndjson", transmute([]u8)string("{\"v\":1}\n")); defer delete(app_path)
+	bak_path := join_path(t, sub, "app.ndjson.bak"); defer delete(bak_path)
+	glob_pat := join_path(t, sub, "*.ndjson"); defer delete(glob_pat)
+
+	// Rename `app.ndjson` -> `app.ndjson.bak` and atomically move an unreadable (`000`) replacement
+	// file to `app.ndjson` so rotation reopen fails transiently with EACCES. Appending `{"v":2}\n`
+	// to the old inode must still stream cleanly (proving `draining_final` did not poison the active
+	// stream). Restoring read permissions must then cleanly trigger `file replaced` and emit `3\n`.
+	code, out, err := run_follow_live(t, {"--follow", "-c", "--from", "ndjson", ".v", glob_pat}, app_path, proc(c: ^Follow_Driver_Ctx) {
+		if !sync_buf_wait_contains(c.out, "1\n") { driver_fail(c, "missing initial 1"); return }
+		staged := fmt.aprintf("%s.next", c.path); defer delete(staged)
+		if !truncate_bytes(staged, transmute([]u8)string("{\"v\":3}\n")) { driver_fail(c, "create staged failed"); return }
+		if cerr := os.chmod(staged, {}); cerr != os.ERROR_NONE { driver_fail(c, "chmod 000 staged failed"); return }
+		// Check whether chmod 000 actually blocks reads (e.g. non-root user).
+		blocks_read := false
+		if tf, terr := os.open(staged, {.Read}); terr != nil {
+			blocks_read = true
+		} else {
+			os.close(tf)
+		}
+		if rerr := os.rename(c.path, c.aux); rerr != nil { _ = os.chmod(staged, {.Read_User, .Write_User}); driver_fail(c, "rename to bak failed"); return }
+		if rerr := os.rename(staged, c.path); rerr != nil { _ = os.chmod(staged, {.Read_User, .Write_User}); driver_fail(c, "rename staged to app failed"); return }
+		if blocks_read {
+			// Wait for multiple poll ticks to observe the new inode and hit transient open failure.
+			time.sleep(90 * time.Millisecond)
+			if !append_bytes(c.aux, transmute([]u8)string("{\"v\":2}\n")) {
+				_ = os.chmod(c.path, {.Read_User, .Write_User})
+				driver_fail(c, "append 2 to old inode failed")
+				return
+			}
+			if !sync_buf_wait_contains(c.out, "1\n2\n") {
+				_ = os.chmod(c.path, {.Read_User, .Write_User})
+				driver_fail(c, "old inode stream was poisoned by failed rotation reopen")
+				return
+			}
+		} else {
+			if !append_bytes(c.aux, transmute([]u8)string("{\"v\":2}\n")) { driver_fail(c, "append 2 failed"); return }
+		}
+		if cerr := os.chmod(c.path, {.Read_User, .Write_User}); cerr != os.ERROR_NONE { driver_fail(c, "chmod 600 app failed"); return }
+		if !sync_buf_wait_contains(c.err, "file replaced\n") { driver_fail(c, "missing file replaced notice"); return }
+		if !sync_buf_wait_contains(c.out, "3\n") { driver_fail(c, "missing 3 after replacement"); return }
+		// Rotate again to a matching glob name `app.ndjson.old.ndjson`, verify it is NOT re-read, then unlink it.
+		old_match := fmt.aprintf("%s.old.ndjson", c.path); defer delete(old_match)
+		if rerr := os.rename(c.path, old_match); rerr != nil { driver_fail(c, "rename to old_match failed"); return }
+		if !truncate_bytes(c.path, transmute([]u8)string("{\"v\":4}\n")) { driver_fail(c, "create 4 failed"); return }
+		if !sync_buf_wait_contains(c.out, "4\n") { driver_fail(c, "missing 4 after second rotation"); return }
+		time.sleep(60 * time.Millisecond)
+		_ = os.remove(old_match)
+		time.sleep(60 * time.Millisecond)
+		cli.follow_request_stop()
+	}, aux = bak_path)
+	defer { delete(out); delete(err) }
+	testing.expect_value(t, code, 0)
+	testing.expect(t, strings.contains(out, "1\n"), out)
+	testing.expect(t, strings.contains(out, "3\n"), out)
+	testing.expect(t, strings.contains(out, "4\n"), out)
+	testing.expect(t, strings.count(out, "3\n") == 1, out)
+	testing.expect(t, strings.contains(err, "file replaced\n"), err)
 }

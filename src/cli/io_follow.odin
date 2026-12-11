@@ -1,7 +1,6 @@
 package cli
 
 import "base:runtime"
-import "core:bytes"
 import "core:fmt"
 import "core:io"
 import "core:os"
@@ -96,11 +95,13 @@ validate_follow_options :: proc(o: ^Options) -> string {
 	a := o.allocator
 	if o.command != .Run {
 		cmd_name: string
-		#partial switch o.command {
+		switch o.command {
+		case .Run:
 		case .Check:       cmd_name = "check"
 		case .Fmt:         cmd_name = "fmt"
 		case .Edit:        cmd_name = "edit"
 		case .Diff:        cmd_name = "diff"
+		case .Inspect:     cmd_name = "inspect"
 		case .Schema:      cmd_name = "schema"
 		case .Completions: cmd_name = "completions"
 		case .Config:      cmd_name = "config"
@@ -295,12 +296,12 @@ follow_try_read_chunk :: proc(fs: ^Follow_Source, buf: ^[dynamic]u8, chunk: []u8
 follow_source_fill :: proc(
 	fs: ^Follow_Source,
 	buf: ^[dynamic]u8,
+	chunk: []u8,
 	worker: ^Query_Worker,
 	osink: ^Out_Stream,
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 ) -> (Follow_Fill_Status, int) {
-	chunk: [65536]u8 = ---
 	read_buf := chunk[:fs.max_chunk] if (fs.max_chunk > 0 && fs.max_chunk < len(chunk)) else chunk[:]
 	if fs.is_regular {
 		got, eof, st := follow_try_read_chunk(fs, buf, read_buf)
@@ -497,101 +498,4 @@ follow_eval_raw_line :: proc(
 		return true, EXIT_RUNTIME
 	}
 	return follow_eval_value(o, sh, worker, osink, emit, sv, disp, line_bytes, engine.spec_of_id(.Json), 0, 0, line_no, gen_idx, total_rec_idx, stderr_w, alloc)
-}
-
-@(private)
-run_follow_raw :: proc(
-	o: ^Options,
-	plan: ^query.Plan,
-	sh: ^Shared_Query_State,
-	worker: ^Query_Worker,
-	osink: ^Out_Stream,
-	emit: engine.Emitter,
-	pin: ^Plan_Pin_State,
-	fs: ^Follow_Source,
-	stderr_w: io.Writer,
-	alloc: runtime.Allocator,
-) -> int {
-	if o.explain || o.plan_out != "" || o.plan_file != "" {
-		dec := engine.decide(plan, engine.spec_of_id(.Json), .Lines, {raw_input = true, dups = o.dups, where_mode = needs_provenance(o)})
-		if o.explain { explain_decision(stderr_w, plan, &dec, alloc) }
-		if pcode := plan_pin_apply(pin, &dec, stderr_w, alloc); pcode != EXIT_OK { return pcode }
-	}
-	if sh.lang == .Sql && worker.sql_run.stream_limit && sh.sql_prog != nil && sh.sql_prog.stmt != nil && sh.sql_prog.stmt.has_limit && sh.sql_prog.stmt.limit == 0 {
-		worker.sql_run.limit_reached = true
-		return finalize_shared_status(o, sh, osink, stderr_w)
-	}
-	buf_alloc := sh.budget_alloc if o.budget.memory > 0 else alloc
-	init_cap := 0 if o.budget.memory > 0 else 65536
-	buf, berr := make([dynamic]u8, 0, init_cap, buf_alloc)
-	if berr != nil {
-		return handle_shared_result(o, sh, {err = .No_Memory}, fs.path, nil, engine.spec_of_id(.Json), stderr_w, alloc)
-	}
-	defer delete(buf)
-
-	off := 0
-	line_no := i64(0)
-	gen_idx := 0
-	total_rec_idx := u64(0)
-	disp := fs.path
-	for {
-		for off < len(buf) {
-			rel := bytes.index_byte(buf[off:], '\n')
-			if rel < 0 {
-				break
-			}
-			end := off + rel
-			line_end := end
-			when ODIN_OS == .Windows {
-				if line_end > off && buf[line_end - 1] == '\r' {
-					line_end -= 1
-				}
-			}
-			line_no += 1
-			if stop, scode := follow_eval_raw_line(o, sh, worker, osink, emit, disp, buf[off:line_end], line_no, gen_idx, &total_rec_idx, stderr_w, alloc); stop {
-				return scode
-			}
-			off = end + 1
-		}
-		if off > 0 {
-			if off == len(buf) {
-				clear(&buf)
-				off = 0
-			} else if off >= 32 * 1024 {
-				rem := len(buf) - off
-				copy(buf[:rem], buf[off:])
-				resize(&buf, rem)
-				off = 0
-			}
-		}
-		status, fcode := follow_source_fill(fs, &buf, worker, osink, stderr_w, alloc)
-		if fcode != EXIT_OK {
-			return fcode
-		}
-		switch status {
-		case .Got_Bytes:
-		case .Truncated, .Rotated:
-			clear(&buf)
-			off = 0
-			line_no = 0
-			gen_idx += 1
-		case .Stopped:
-			if off < len(buf) {
-				line_no += 1
-				if stop, scode := follow_eval_raw_line(o, sh, worker, osink, emit, disp, buf[off:], line_no, gen_idx, &total_rec_idx, stderr_w, alloc); stop {
-					return scode
-				}
-			}
-			return finalize_shared_status(o, sh, osink, stderr_w)
-		case .Out_Of_Memory:
-			_ = out_stream_flush(osink)
-			return handle_shared_result(o, sh, {err = .No_Memory}, disp, buf[:], engine.spec_of_id(.Json), stderr_w, alloc)
-		case .Io_Error:
-			_ = out_stream_flush(osink)
-			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: error: Could not read %s: %s\n", disp, format_os_error(fs.err))
-			}
-			return EXIT_USAGE
-		}
-	}
 }

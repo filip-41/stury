@@ -1,14 +1,12 @@
 package cli
 
 import "base:runtime"
-import "core:bytes"
 import "core:fmt"
 import "core:io"
 import "core:os"
 import "core:slice"
 import "core:strings"
 import "stury:engine"
-import "stury:lib/core/tape"
 import "stury:lib/query"
 
 // Multi-file, directory, and glob `--follow` engine: tracks an active set of followed files with
@@ -32,48 +30,18 @@ Follow_Watch_Target :: struct {
 }
 
 @(private = "file")
-Follow_Tracked :: struct {
-	path:         string, // owned by alloc
-	fs:           Follow_Source,
-	sp:           engine.Spec,
-	fe:           engine.Format_Entry,
-	tf:           tape.Framing,
-	ro:           tape.Options,
-	path_ok:      bool,
-	need_rebuild: bool,
-	dem:          tape.Demand,
-	dem_ready:    bool,
-	buf:          [dynamic]u8,
-	raw_off:      int,
-	raw_line_no:  i64,
-	dsv_hdr:      [dynamic]u8,
-	pieces:       tape.Pieces,
-	recs:         ^tape.Records,
-	win_from:     u64,
-	win_pos:      Follow_Pos,
-	file_rec_no:  i64,
-	gen_idx:      int,
-	vanish_ticks: int,
-	eof_closed:   bool,
-}
-
-@(private = "file")
-follow_emit_notice :: proc(osink: ^Out_Stream, stderr_w: io.Writer, format: string, args: ..any) {
-	if osink != nil && osink.cursor > 0 {
-		_ = out_stream_flush(osink)
-	}
-	if stderr_w.procedure != nil {
-		fmt.wprintf(stderr_w, format, ..args)
-		if fl, has_fl := io.to_flusher(stderr_w); has_fl {
-			_ = io.flush(fl)
-		}
-	}
+Follow_Retired_Inode :: struct {
+	id:   Follow_File_Id,
+	seen: bool,
 }
 
 // Splits a path glob like `logs/*.ndjson` or `/var/log/**/*.log` into `(base_dir, rel_pat, recursive)`.
 @(private)
 follow_split_glob :: proc(pattern: string, alloc: runtime.Allocator) -> (base_dir, rel_pat: string, recursive: bool) {
-	norm := strings.clone(pattern, alloc)
+	norm, nerr := strings.clone(pattern, alloc)
+	if nerr != nil {
+		return "", "", false
+	}
 	defer delete(norm, alloc)
 	when ODIN_OS == .Windows {
 		nb := transmute([]u8)norm
@@ -93,7 +61,14 @@ follow_split_glob :: proc(pattern: string, alloc: runtime.Allocator) -> (base_di
 		}
 	}
 	if first_meta < 0 {
-		return strings.clone(".", alloc), strings.clone(norm, alloc), false
+		bd, e1 := strings.clone(".", alloc)
+		rp, e2 := strings.clone(norm, alloc)
+		if e1 != nil || e2 != nil {
+			delete(bd, alloc)
+			delete(rp, alloc)
+			return "", "", false
+		}
+		return bd, rp, false
 	}
 
 	slash := -1
@@ -116,13 +91,19 @@ follow_split_glob :: proc(pattern: string, alloc: runtime.Allocator) -> (base_di
 		base_slice = norm[:slash]
 		rel_slice = norm[slash + 1:]
 	}
+	berr, rerr: runtime.Allocator_Error
 	if len(base_slice) == 2 && base_slice[1] == ':' {
 		// Windows drive root like `C:` -> `C:/`
-		base_dir = strings.concatenate({base_slice, "/"}, alloc)
+		base_dir, berr = strings.concatenate({base_slice, "/"}, alloc)
 	} else {
-		base_dir = strings.clone(base_slice, alloc)
+		base_dir, berr = strings.clone(base_slice, alloc)
 	}
-	rel_pat = strings.clone(rel_slice, alloc)
+	rel_pat, rerr = strings.clone(rel_slice, alloc)
+	if berr != nil || rerr != nil {
+		delete(base_dir, alloc)
+		delete(rel_pat, alloc)
+		return "", "", false
+	}
 	recursive = strings.contains(rel_pat, "**") || strings.index_byte(rel_pat, '/') >= 0
 	return base_dir, rel_pat, recursive
 }
@@ -173,7 +154,11 @@ follow_scan_glob_dir :: proc(
 	sep := path_join_sep(dir)
 	for &e in entries {
 		if e.kind == .Unknown {
-			full := strings.concatenate({dir, sep, e.name}, alloc)
+			full, cerr := strings.concatenate({dir, sep, e.name}, alloc)
+			if cerr != nil {
+				e.kind = .Other
+				continue
+			}
 			info, lerr := os.lstat(full, alloc)
 			delete(full, alloc)
 			if lerr != nil {
@@ -193,8 +178,17 @@ follow_scan_glob_dir :: proc(
 		if e.kind != .Dir && e.kind != .File {
 			continue
 		}
-		rel := e.name if rel_prefix == "" else strings.concatenate({rel_prefix, "/", e.name}, alloc)
-		defer if rel_prefix != "" { delete(rel, alloc) }
+		rel := e.name
+		rel_owned := false
+		if rel_prefix != "" {
+			r, rerr := strings.concatenate({rel_prefix, "/", e.name}, alloc)
+			if rerr != nil {
+				continue
+			}
+			rel = r
+			rel_owned = true
+		}
+		defer if rel_owned { delete(rel, alloc) }
 
 		if e.kind == .Dir {
 			if !recursive || follow_is_vcs_name(e.name) {
@@ -203,7 +197,10 @@ follow_scan_glob_dir :: proc(
 			if len(o.globs) > 0 && last_negated(o.globs[:], rel, true, DEFAULT_IGNORE_CASE) {
 				continue
 			}
-			child_dir := strings.concatenate({dir, sep, e.name}, alloc)
+			child_dir, cderr := strings.concatenate({dir, sep, e.name}, alloc)
+			if cderr != nil {
+				continue
+			}
 			follow_scan_glob_dir(child_dir, rel, rel_pat, recursive, o, out, depth + 1, alloc)
 			delete(child_dir, alloc)
 			continue
@@ -228,12 +225,17 @@ follow_scan_glob_dir :: proc(
 			}
 		}
 
-		full := strings.concatenate({dir, sep, e.name}, alloc)
+		full, ferr := strings.concatenate({dir, sep, e.name}, alloc)
+		if ferr != nil {
+			continue
+		}
 		if !follow_file_acceptable(o, full, alloc) {
 			delete(full, alloc)
 			continue
 		}
-		append(out, full)
+		if _, aerr := append(out, full); aerr != nil {
+			delete(full, alloc)
+		}
 	}
 }
 
@@ -256,7 +258,11 @@ follow_scan_targets :: proc(
 				is_dir := fi.type == .Directory
 				os.file_info_delete(fi, alloc)
 				if !is_dir && follow_file_acceptable(o, t.raw, alloc) {
-					append(out, strings.clone(t.raw, alloc))
+					if cp, cerr := strings.clone(t.raw, alloc); cerr == nil {
+						if _, aerr := append(out, cp); aerr != nil {
+							delete(cp, alloc)
+						}
+					}
 				}
 			}
 		case .Directory:
@@ -268,7 +274,11 @@ follow_scan_targets :: proc(
 						continue
 					}
 					if follow_file_acceptable(o, p, alloc) {
-						append(out, strings.clone(p, alloc))
+						if cp, cerr := strings.clone(p, alloc); cerr == nil {
+							if _, aerr := append(out, cp); aerr != nil {
+								delete(cp, alloc)
+							}
+						}
 					}
 				}
 				walk_result_destroy(&wr)
@@ -296,388 +306,9 @@ follow_scan_targets :: proc(
 }
 
 @(private = "file")
-follow_tracked_open :: proc(
-	o: ^Options,
-	sh: ^Shared_Query_State,
-	path: string,
-	buf_alloc: runtime.Allocator,
-	stderr_w: io.Writer,
-	report_open_err: bool,
-	alloc: runtime.Allocator,
-) -> (ft: ^Follow_Tracked, stopped, ok: bool) {
-	err_w := stderr_w if report_open_err else io.Writer{}
-	fs, open_stopped, open_ok := follow_source_open(path, err_w, alloc)
-	if !open_ok {
-		return nil, open_stopped, false
-	}
-	if o.budget.memory > 0 {
-		fs.max_chunk = int(clamp(o.budget.memory / 4, 256, 65536))
-	}
-
-	ft = new(Follow_Tracked, alloc)
-	if ft == nil {
-		follow_source_close(&fs)
-		return nil, false, false
-	}
-	ft.path = strings.clone(path, alloc)
-	fs.path = ft.path
-	ft.fs = fs
-
-	init_cap := 0 if o.budget.memory > 0 else 4096
-	buf, berr := make([dynamic]u8, 0, init_cap, buf_alloc)
-	if berr != nil {
-		follow_tracked_destroy(ft, alloc)
-		return nil, false, false
-	}
-	ft.buf = buf
-	ft.dsv_hdr.allocator = buf_alloc
-	ft.pieces = tape.Pieces{allocator = alloc}
-
-	if !o.raw_input {
-		sp, fr := detect_file_spec(o, ft.path, alloc)
-		fe, _ := engine.entry_of_spec(sp)
-		eff_fr := promote_single_framing(fe, fr)
-		if eff_fr == .Single && fe.tabular {
-			eff_fr = .Lines
-		}
-		tf, _ := engine.to_tape_framing(eff_fr)
-		ro := read_opts_of(o, sp, nil)
-		if o.budget.memory > 0 {
-			ro.scratch = sh.budget_alloc
-		}
-		path_ok := tape.path_dups(fe.format, ro)
-		need_rebuild := !path_ok || o.dups == .First || (needs_provenance(o) && !fe.binary && !(fe.tabular && sh.needs_overlay))
-		ft.sp = sp
-		ft.fe = fe
-		ft.tf = tf
-		ft.ro = ro
-		ft.path_ok = path_ok
-		ft.need_rebuild = need_rebuild
-		if !need_rebuild {
-			root_paths := [1][]tape.Step{{}}
-			dem, derr := tape.demand_of(root_paths[:], nil, nil, sh.needs_overlay, alloc)
-			if derr != nil {
-				follow_tracked_destroy(ft, alloc)
-				return nil, false, false
-			}
-			ft.dem = dem
-			ft.dem_ready = true
-		}
-	}
-
-	return ft, false, true
-}
-
-@(private = "file")
-follow_tracked_reset_stream :: proc(ft: ^Follow_Tracked, alloc: runtime.Allocator) {
-	if ft.recs != nil {
-		tape.destroy_records(ft.recs)
-		ft.recs = nil
-	}
-	tape.destroy(&ft.pieces)
-	ft.pieces = {allocator = alloc}
-	clear(&ft.buf)
-	clear(&ft.dsv_hdr)
-	ft.raw_off = 0
-	ft.raw_line_no = 0
-	ft.win_from = 0
-	ft.win_pos = {}
-	ft.file_rec_no = 0
-	ft.gen_idx += 1
-}
-
-@(private = "file")
-follow_tracked_destroy :: proc(ft: ^Follow_Tracked, alloc: runtime.Allocator) {
-	if ft == nil {
-		return
-	}
-	follow_source_close(&ft.fs)
-	if ft.recs != nil {
-		tape.destroy_records(ft.recs)
-		ft.recs = nil
-	}
-	tape.destroy(&ft.pieces)
-	if ft.dem_ready {
-		tape.destroy_demand(&ft.dem)
-		ft.dem_ready = false
-	}
-	delete(ft.buf)
-	delete(ft.dsv_hdr)
-	if ft.path != "" {
-		delete(ft.path, alloc)
-	}
-	free(ft, alloc)
-}
-
-@(private = "file")
-follow_note_active_source :: proc(
-	last_active: ^string,
-	cur_path: string,
-	osink: ^Out_Stream,
-	stderr_w: io.Writer,
-	alloc: runtime.Allocator,
-) {
-	if last_active^ == cur_path {
-		return
-	}
-	if last_active^ != "" {
-		follow_emit_notice(osink, stderr_w, "stury: %s: switched source\n", cur_path)
-		delete(last_active^, alloc)
-	}
-	last_active^ = strings.clone(cur_path, alloc)
-}
-
-@(private = "file")
-follow_tracked_process_raw :: proc(
-	ft: ^Follow_Tracked,
-	o: ^Options,
-	sh: ^Shared_Query_State,
-	worker: ^Query_Worker,
-	osink: ^Out_Stream,
-	emit: engine.Emitter,
-	total_rec_idx: ^u64,
-	last_active: ^string,
-	draining_final: bool,
-	stderr_w: io.Writer,
-	alloc: runtime.Allocator,
-) -> (did_emit: bool, stop: bool, code: int) {
-	for ft.raw_off < len(ft.buf) {
-		rel := bytes.index_byte(ft.buf[ft.raw_off:], '\n')
-		if rel < 0 {
-			break
-		}
-		end := ft.raw_off + rel
-		line_end := end
-		when ODIN_OS == .Windows {
-			if line_end > ft.raw_off && ft.buf[line_end - 1] == '\r' {
-				line_end -= 1
-			}
-		}
-		ft.raw_line_no += 1
-		follow_note_active_source(last_active, ft.path, osink, stderr_w, alloc)
-		did_emit = true
-		if stp, scode := follow_eval_raw_line(o, sh, worker, osink, emit, ft.path, ft.buf[ft.raw_off:line_end], ft.raw_line_no, ft.gen_idx, total_rec_idx, stderr_w, alloc); stp {
-			return did_emit, true, scode
-		}
-		ft.raw_off = end + 1
-	}
-	if draining_final && ft.raw_off < len(ft.buf) {
-		ft.raw_line_no += 1
-		follow_note_active_source(last_active, ft.path, osink, stderr_w, alloc)
-		did_emit = true
-		if stp, scode := follow_eval_raw_line(o, sh, worker, osink, emit, ft.path, ft.buf[ft.raw_off:], ft.raw_line_no, ft.gen_idx, total_rec_idx, stderr_w, alloc); stp {
-			return did_emit, true, scode
-		}
-		ft.raw_off = len(ft.buf)
-	}
-	if ft.raw_off > 0 {
-		if ft.raw_off == len(ft.buf) {
-			clear(&ft.buf)
-			ft.raw_off = 0
-		} else if ft.raw_off >= 32 * 1024 {
-			rem := len(ft.buf) - ft.raw_off
-			copy(ft.buf[:rem], ft.buf[ft.raw_off:])
-			resize(&ft.buf, rem)
-			ft.raw_off = 0
-		}
-	}
-	return did_emit, false, EXIT_OK
-}
-
-@(private = "file")
-follow_tracked_process_records :: proc(
-	ft: ^Follow_Tracked,
-	o: ^Options,
-	sh: ^Shared_Query_State,
-	worker: ^Query_Worker,
-	osink: ^Out_Stream,
-	emit: engine.Emitter,
-	qw: ^Quarantine_Writer,
-	dsv_comb: ^[dynamic]u8,
-	total_rec_idx: ^u64,
-	bad_cnt: ^u64,
-	last_active: ^string,
-	draining_final: bool,
-	stderr_w: io.Writer,
-	alloc: runtime.Allocator,
-) -> (did_emit: bool, stop: bool, code: int) {
-	if ft.recs == nil && len(ft.buf) > 0 {
-		open_ro := ft.ro
-		open_ro.pieces = &ft.pieces
-		if !ft.path_ok {
-			open_ro.dups = .Last
-		}
-		ft.pieces.from = 0
-		ft.pieces.last = draining_final
-		r, rerr := engine.records_open(ft.buf[:], ft.sp, ft.tf, open_ro, nil, alloc)
-		if rerr != nil {
-			_ = out_stream_flush(osink)
-			_ = print_tape_error(stderr_w, ft.path, rerr, ft.buf[:], ft.sp)
-			return false, true, EXIT_RUNTIME
-		}
-		r.skip_bad = true
-		ft.recs = r
-		if ft.need_rebuild && ft.fe.tabular && len(ft.dsv_hdr) == 0 && !o.dsv_in.no_header && ft.recs.at != .Start && ft.recs.pos <= u64(len(ft.buf)) {
-			if _, aerr := append(&ft.dsv_hdr, ..ft.buf[:ft.recs.pos]); aerr != nil {
-				_ = out_stream_flush(osink)
-				return false, true, handle_shared_result(o, sh, {err = .No_Memory}, ft.path, ft.buf[:], ft.sp, stderr_w, alloc)
-			}
-		}
-	} else if ft.recs != nil && (len(ft.buf) > 0 || draining_final) {
-		ft.pieces.from = ft.win_from
-		ft.pieces.last = draining_final
-		if werr := tape.records_window(ft.recs, ft.buf[:]); werr != nil {
-			if draining_final {
-				return false, false, EXIT_OK
-			}
-			_ = out_stream_flush(osink)
-			_ = print_tape_error(stderr_w, ft.path, werr, ft.buf[:], ft.sp)
-			return false, true, EXIT_RUNTIME
-		}
-	}
-
-	if ft.recs == nil {
-		return false, false, EXIT_OK
-	}
-
-	out_recs: [64]tape.Record
-	docs: [64]tape.Document
-	ans: [64]tape.Span_Answer
-
-	for {
-		n: int
-		if ft.need_rebuild {
-			n = tape.records_find(ft.recs, nil, out_recs[:], ans[:], {}, alloc)
-		} else {
-			n = tape.records_scan(ft.recs, &ft.dem, out_recs[:], docs[:], {}, alloc)
-		}
-		if ft.need_rebuild && ft.fe.tabular && len(ft.dsv_hdr) == 0 && !o.dsv_in.no_header && ft.win_from == 0 {
-			aerr: runtime.Allocator_Error
-			if n > 0 && out_recs[0].lo <= u64(len(ft.buf)) {
-				_, aerr = append(&ft.dsv_hdr, ..ft.buf[:out_recs[0].lo])
-			} else if ft.recs.at != .Start && ft.recs.pos <= u64(len(ft.buf)) {
-				_, aerr = append(&ft.dsv_hdr, ..ft.buf[:ft.recs.pos])
-			}
-			if aerr != nil {
-				_ = out_stream_flush(osink)
-				return did_emit, true, handle_shared_result(o, sh, {err = .No_Memory}, ft.path, ft.buf[:], ft.sp, stderr_w, alloc)
-			}
-		}
-		if n == 0 {
-			break
-		}
-		for i in 0 ..< n {
-			rinfo := out_recs[i]
-			ft.file_rec_no += 1
-			raw_lo := int(min(rinfo.lo - ft.win_from, u64(len(ft.buf)))) if rinfo.lo >= ft.win_from else 0
-			raw_hi := int(min(rinfo.hi - ft.win_from, u64(len(ft.buf)))) if rinfo.hi >= ft.win_from else raw_lo
-			raw := ft.buf[raw_lo:max(raw_lo, raw_hi)]
-			if rinfo.err != nil {
-				bad_cnt^ += 1
-				adj := adjust_window_err(rinfo.err, ft.win_from)
-				follow_report_bad(o, qw, osink, stderr_w, ft.path, adj, ft.buf[:], ft.buf[:], 0, raw, ft.sp, ft.file_rec_no, ft.win_pos, alloc)
-				continue
-			}
-			rec_line := follow_record_line(ft.win_pos, ft.buf[:], raw_hi)
-			follow_note_active_source(last_active, ft.path, osink, stderr_w, alloc)
-			did_emit = true
-			if ft.need_rebuild {
-				if ft.fe.tabular {
-					clear(dsv_comb)
-					_, aerr1 := append(dsv_comb, ..ft.dsv_hdr[:])
-					_, aerr2 := append(dsv_comb, ..raw)
-					if aerr1 != nil || aerr2 != nil {
-						_ = out_stream_flush(osink)
-						return did_emit, true, handle_shared_result(o, sh, {err = .No_Memory}, ft.path, ft.buf[:], ft.sp, stderr_w, alloc)
-					}
-					doc, dberr := engine.build(dsv_comb[:], ft.sp, ft.ro, alloc)
-					if dberr != nil {
-						bad_cnt^ += 1
-						adj_err, in_row := adjust_dsv_hdr_err(dberr, u64(len(ft.dsv_hdr)))
-						if in_row {
-							follow_report_bad(o, qw, osink, stderr_w, ft.path, adj_err, raw, ft.buf[:], u64(raw_lo), raw, ft.sp, ft.file_rec_no, ft.win_pos, alloc)
-						} else {
-							follow_report_bad(o, qw, osink, stderr_w, ft.path, adj_err, ft.dsv_hdr[:], ft.dsv_hdr[:], 0, raw, ft.sp, ft.file_rec_no, {}, alloc)
-						}
-						continue
-					}
-					if needs_provenance(o) {
-						origin_pos := follow_pos_advance(ft.win_pos, ft.buf[:raw_lo])
-						hdr_lines := u64(count_newlines(ft.dsv_hdr[:]))
-						hdr_len := u64(len(ft.dsv_hdr))
-						orig_byte := rinfo.lo - hdr_len if rinfo.lo >= hdr_len else 0
-						orig_line := origin_pos.line - hdr_lines if origin_pos.line >= hdr_lines else 0
-						orig_col := origin_pos.col if hdr_len == 0 else 0
-						set_doc_origin(&doc, {byte = orig_byte, line = orig_line, col = orig_col})
-					}
-					dv, ds := query.document_value(&worker.h, doc, owned = true)
-					if ds != .Ok {
-						tape.destroy_document(&doc)
-						return did_emit, true, EXIT_RUNTIME
-					}
-					row_val, has_row := take_first_row(&worker.h, dv)
-					if !has_row {
-						continue
-					}
-					if stp, scode := follow_eval_value(o, sh, worker, osink, emit, row_val, ft.path, raw, ft.sp, rinfo.lo, rinfo.hi, rec_line, ft.gen_idx, total_rec_idx, stderr_w, alloc); stp {
-						return did_emit, true, scode
-					}
-					continue
-				}
-
-				doc, berr2 := engine.build(raw, ft.sp, ft.ro, alloc)
-				if berr2 != nil {
-					bad_cnt^ += 1
-					follow_report_bad(o, qw, osink, stderr_w, ft.path, berr2, raw, ft.buf[:], u64(raw_lo), raw, ft.sp, ft.file_rec_no, ft.win_pos, alloc)
-					continue
-				}
-				if needs_provenance(o) && !ft.fe.binary {
-					origin_pos := follow_pos_advance(ft.win_pos, ft.buf[:raw_lo])
-					set_doc_origin(&doc, {byte = rinfo.lo, line = origin_pos.line, col = origin_pos.col})
-				}
-				stp, scode := follow_eval_record_doc(o, sh, worker, osink, emit, &doc, raw, ft.path, ft.sp, rinfo, rec_line, ft.gen_idx, total_rec_idx, stderr_w, alloc)
-				tape.destroy_document(&doc)
-				if stp {
-					return did_emit, true, scode
-				}
-			} else {
-				doc := docs[i]
-				doc.partial = nil
-				if stp, scode := follow_eval_record_doc(o, sh, worker, osink, emit, &doc, raw, ft.path, ft.sp, rinfo, rec_line, ft.gen_idx, total_rec_idx, stderr_w, alloc); stp {
-					return did_emit, true, scode
-				}
-			}
-		}
-		if n < len(out_recs) {
-			break
-		}
-	}
-
-	if ft.recs.err != nil {
-		_ = out_stream_flush(osink)
-		adj := adjust_window_err(ft.recs.err, ft.win_from)
-		_ = print_tape_error(stderr_w, ft.path, adj, ft.buf[:], ft.sp, ignoring = false, place_src = ft.buf[:], place_off = 0, line_offset = i64(ft.win_pos.line), col_offset = i64(ft.win_pos.col))
-		return did_emit, true, EXIT_RUNTIME
-	}
-
-	if !draining_final && ft.pieces.keep > ft.win_from {
-		drop := int(min(ft.pieces.keep - ft.win_from, u64(len(ft.buf))))
-		if drop > 0 {
-			ft.win_pos = follow_pos_advance(ft.win_pos, ft.buf[:drop])
-			rem := len(ft.buf) - drop
-			if rem > 0 {
-				copy(ft.buf[:rem], ft.buf[drop:])
-			}
-			resize(&ft.buf, rem)
-			ft.win_from += u64(drop)
-		}
-	}
-	return did_emit, false, EXIT_OK
-}
-
-@(private = "file")
 follow_tracked_read_and_eval :: proc(
 	ft: ^Follow_Tracked,
+	chunk: []u8,
 	o: ^Options,
 	sh: ^Shared_Query_State,
 	worker: ^Query_Worker,
@@ -692,8 +323,7 @@ follow_tracked_read_and_eval :: proc(
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 ) -> (did_work: bool, stop: bool, code: int) {
-	chunk: [65536]u8 = ---
-	read_buf := chunk[:ft.fs.max_chunk] if (ft.fs.max_chunk > 0 && ft.fs.max_chunk < len(chunk)) else chunk[:]
+	read_buf := chunk[:ft.fs.max_chunk] if (ft.fs.max_chunk > 0 && ft.fs.max_chunk < len(chunk)) else chunk
 
 	for {
 		if ft.fs.file == nil || ft.eof_closed {
@@ -768,12 +398,26 @@ follow_tracked_read_and_eval :: proc(
 }
 
 @(private = "file")
-follow_id_in_list :: proc "contextless" (ids: []Follow_File_Id, id: Follow_File_Id) -> bool {
+follow_mark_retired_seen :: proc "contextless" (retired: []Follow_Retired_Inode, id: Follow_File_Id) -> bool {
 	if !id.valid {
 		return false
 	}
-	for x in ids {
-		if x.valid && x.dev == id.dev && x.ino == id.ino {
+	for &x in retired {
+		if x.id.valid && x.id.dev == id.dev && x.id.ino == id.ino {
+			x.seen = true
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+follow_id_in_retired :: proc "contextless" (retired: []Follow_Retired_Inode, id: Follow_File_Id) -> bool {
+	if !id.valid {
+		return false
+	}
+	for x in retired {
+		if x.id.valid && x.id.dev == id.dev && x.id.ino == id.ino {
 			return true
 		}
 	}
@@ -797,7 +441,10 @@ run_follow_multi :: proc(
 ) -> int {
 	_ = cfg
 
-	targets := make([dynamic]Follow_Watch_Target, 0, len(o.files), alloc)
+	targets, terr := make([dynamic]Follow_Watch_Target, 0, len(o.files), alloc)
+	if terr != nil {
+		return handle_shared_result(o, sh, {err = .No_Memory}, "", nil, engine.spec_of_id(.Json), stderr_w, alloc)
+	}
 	defer {
 		for t in targets {
 			if t.kind == .Glob_Pattern {
@@ -812,6 +459,9 @@ run_follow_multi :: proc(
 	for p in o.files {
 		if follow_is_glob_pattern(p) {
 			bdir, rpat, rec := follow_split_glob(p, alloc)
+			if bdir == "" && rpat == "" {
+				return handle_shared_result(o, sh, {err = .No_Memory}, p, nil, engine.spec_of_id(.Json), stderr_w, alloc)
+			}
 			if !os.is_dir(bdir) {
 				if stderr_w.procedure != nil {
 					fmt.wprintf(stderr_w, "stury: error: Could not open directory %s: No such file or directory\n", bdir)
@@ -820,13 +470,21 @@ run_follow_multi :: proc(
 				delete(rpat, alloc)
 				return EXIT_USAGE
 			}
-			append(&targets, Follow_Watch_Target{kind = .Glob_Pattern, raw = p, base_dir = bdir, rel_pat = rpat, recursive = rec})
+			if _, aerr := append(&targets, Follow_Watch_Target{kind = .Glob_Pattern, raw = p, base_dir = bdir, rel_pat = rpat, recursive = rec}); aerr != nil {
+				delete(bdir, alloc)
+				delete(rpat, alloc)
+				return handle_shared_result(o, sh, {err = .No_Memory}, p, nil, engine.spec_of_id(.Json), stderr_w, alloc)
+			}
 			has_dynamic_watch = true
 		} else if os.is_dir(p) {
-			append(&targets, Follow_Watch_Target{kind = .Directory, raw = p})
+			if _, aerr := append(&targets, Follow_Watch_Target{kind = .Directory, raw = p}); aerr != nil {
+				return handle_shared_result(o, sh, {err = .No_Memory}, p, nil, engine.spec_of_id(.Json), stderr_w, alloc)
+			}
 			has_dynamic_watch = true
 		} else {
-			append(&targets, Follow_Watch_Target{kind = .Literal_File, raw = p})
+			if _, aerr := append(&targets, Follow_Watch_Target{kind = .Literal_File, raw = p}); aerr != nil {
+				return handle_shared_result(o, sh, {err = .No_Memory}, p, nil, engine.spec_of_id(.Json), stderr_w, alloc)
+			}
 		}
 	}
 
@@ -855,19 +513,24 @@ run_follow_multi :: proc(
 
 	if sh.lang == .Sql && worker.sql_run.stream_limit && sh.sql_prog != nil && sh.sql_prog.stmt != nil && sh.sql_prog.stmt.has_limit && sh.sql_prog.stmt.limit == 0 {
 		worker.sql_run.limit_reached = true
-		code := flush_and_teardown(worker, osink, stderr_w, alloc, EXIT_OK, true)
-		quarantine_close(qw, stderr_w)
-		if qw != nil && qw.write_failed { return EXIT_USAGE }
-		if code != EXIT_OK { return code }
-		return finalize_shared_status(o, sh, osink, stderr_w)
+		return follow_finish_query(o, sh, worker, osink, qw, EXIT_OK, 0, stderr_w, alloc)
 	}
+
+	chunk, ch_err := make([]u8, 65536, alloc)
+	if ch_err != nil {
+		return handle_shared_result(o, sh, {err = .No_Memory}, "", nil, engine.spec_of_id(.Json), stderr_w, alloc)
+	}
+	defer delete(chunk, alloc)
 
 	buf_alloc := sh.budget_alloc if o.budget.memory > 0 else alloc
 	dsv_comb: [dynamic]u8
 	dsv_comb.allocator = buf_alloc
 	defer delete(dsv_comb)
 
-	tracked := make([dynamic]^Follow_Tracked, alloc)
+	tracked, tr_err := make([dynamic]^Follow_Tracked, 0, len(targets), alloc)
+	if tr_err != nil {
+		return handle_shared_result(o, sh, {err = .No_Memory}, "", nil, engine.spec_of_id(.Json), stderr_w, alloc)
+	}
 	defer {
 		for ft in tracked {
 			follow_tracked_destroy(ft, alloc)
@@ -875,7 +538,10 @@ run_follow_multi :: proc(
 		delete(tracked)
 	}
 
-	matched := make([dynamic]string, alloc)
+	matched, m_err := make([dynamic]string, 0, len(targets), alloc)
+	if m_err != nil {
+		return handle_shared_result(o, sh, {err = .No_Memory}, "", nil, engine.spec_of_id(.Json), stderr_w, alloc)
+	}
 	defer {
 		for p in matched {
 			delete(p, alloc)
@@ -883,7 +549,22 @@ run_follow_multi :: proc(
 		delete(matched)
 	}
 
-	retired_inodes := make([dynamic]Follow_File_Id, alloc)
+	matched_set, ms_err := make(map[string]bool, max(len(targets), 16), alloc)
+	if ms_err != nil {
+		return handle_shared_result(o, sh, {err = .No_Memory}, "", nil, engine.spec_of_id(.Json), stderr_w, alloc)
+	}
+	defer delete(matched_set)
+
+	tracked_set, ts_err := make(map[string]bool, max(len(targets), 16), alloc)
+	if ts_err != nil {
+		return handle_shared_result(o, sh, {err = .No_Memory}, "", nil, engine.spec_of_id(.Json), stderr_w, alloc)
+	}
+	defer delete(tracked_set)
+
+	retired_inodes, ri_err := make([dynamic]Follow_Retired_Inode, 0, 8, alloc)
+	if ri_err != nil {
+		return handle_shared_result(o, sh, {err = .No_Memory}, "", nil, engine.spec_of_id(.Json), stderr_w, alloc)
+	}
 	defer delete(retired_inodes)
 
 	last_active := ""
@@ -908,13 +589,21 @@ run_follow_multi :: proc(
 		if already {
 			continue
 		}
-		ft, open_stopped, open_ok := follow_tracked_open(o, sh, t.raw, buf_alloc, stderr_w, true, alloc)
+		ft, open_stopped, open_oom, open_ok := follow_tracked_open(o, sh, t.raw, buf_alloc, stderr_w, true, alloc)
 		if !open_ok {
-			code = EXIT_OK if open_stopped else EXIT_USAGE
+			if open_oom {
+				code = handle_shared_result(o, sh, {err = .No_Memory}, t.raw, nil, engine.spec_of_id(.Json), stderr_w, alloc)
+			} else {
+				code = EXIT_OK if open_stopped else EXIT_USAGE
+			}
 			quarantine_close(qw, stderr_w)
 			return code
 		}
-		append(&tracked, ft)
+		if _, aerr := append(&tracked, ft); aerr != nil {
+			follow_tracked_destroy(ft, alloc)
+			quarantine_close(qw, stderr_w)
+			return handle_shared_result(o, sh, {err = .No_Memory}, t.raw, nil, engine.spec_of_id(.Json), stderr_w, alloc)
+		}
 	}
 
 	initial_scan := true
@@ -939,13 +628,8 @@ run_follow_multi :: proc(
 			if ft.fs.id.valid {
 				cur_id := follow_path_identity(ft.path, alloc)
 				if cur_id.valid && (cur_id.dev != ft.fs.id.dev || cur_id.ino != ft.fs.id.ino) {
-					// Drain any final bytes written to the old inode before switching.
-					did_d, stp, scode := follow_tracked_read_and_eval(ft, o, sh, worker, osink, emit, qw, &dsv_comb, &total_rec_idx, &bad_cnt, &last_active, true, stderr_w, alloc)
-					_ = did_d
-					if stp {
-						code = scode
-						break main_loop
-					}
+					// Open and verify the replacement file BEFORE draining the old fd so a transient
+					// open failure never leaves `ft.pieces.last = true` on an active tracked stream.
 					if nf, nerr := open_input_path(ft.path, alloc); nerr == nil {
 						is_dir, nreg := false, false
 						if nfi, nserr := os.fstat(nf, alloc); nserr == nil {
@@ -954,8 +638,19 @@ run_follow_multi :: proc(
 							os.file_info_delete(nfi, alloc)
 						}
 						if !is_dir {
-							if !follow_id_in_list(retired_inodes[:], ft.fs.id) {
-								append(&retired_inodes, ft.fs.id)
+							did_d, stp, scode := follow_tracked_read_and_eval(ft, chunk, o, sh, worker, osink, emit, qw, &dsv_comb, &total_rec_idx, &bad_cnt, &last_active, true, stderr_w, alloc)
+							_ = did_d
+							if stp {
+								os.close(nf)
+								code = scode
+								break main_loop
+							}
+							if !follow_id_in_retired(retired_inodes[:], ft.fs.id) {
+								if _, aerr := append(&retired_inodes, Follow_Retired_Inode{id = ft.fs.id}); aerr != nil {
+									os.close(nf)
+									code = handle_shared_result(o, sh, {err = .No_Memory}, ft.path, nil, engine.spec_of_id(.Json) if o.raw_input else ft.sp, stderr_w, alloc)
+									break main_loop
+								}
 							}
 							os.close(ft.fs.file)
 							ft.fs.file = nf
@@ -978,13 +673,12 @@ run_follow_multi :: proc(
 
 		// 2. Rescan directories/globs/literal targets for newly appearing, renamed, or vanished files.
 		follow_scan_targets(o, targets[:], &matched, alloc)
-		matched_set := make(map[string]bool, len(matched), alloc)
+		clear(&matched_set)
 		for p in matched {
 			matched_set[p] = true
 		}
 
-		// Map currently tracked paths for fast lookup.
-		tracked_set := make(map[string]bool, len(tracked), alloc)
+		clear(&tracked_set)
 		for ft in tracked {
 			tracked_set[ft.path] = true
 		}
@@ -1012,9 +706,14 @@ run_follow_multi :: proc(
 				}
 			}
 			if renamed_to != "" {
+				new_path, cerr := strings.clone(renamed_to, alloc)
+				if cerr != nil {
+					code = handle_shared_result(o, sh, {err = .No_Memory}, ft.path, nil, engine.spec_of_id(.Json) if o.raw_input else ft.sp, stderr_w, alloc)
+					break main_loop
+				}
 				delete_key(&tracked_set, ft.path)
 				old_path := ft.path
-				ft.path = strings.clone(renamed_to, alloc)
+				ft.path = new_path
 				ft.fs.path = ft.path
 				ft.vanish_ticks = 0
 				tracked_set[ft.path] = true
@@ -1029,11 +728,9 @@ run_follow_multi :: proc(
 			// log rotation with a brief gap is observed cleanly as `file replaced`.
 			ft.vanish_ticks += 1
 			if ft.vanish_ticks < 2 {
-				did_d, stp, scode := follow_tracked_read_and_eval(ft, o, sh, worker, osink, emit, qw, &dsv_comb, &total_rec_idx, &bad_cnt, &last_active, false, stderr_w, alloc)
+				did_d, stp, scode := follow_tracked_read_and_eval(ft, chunk, o, sh, worker, osink, emit, qw, &dsv_comb, &total_rec_idx, &bad_cnt, &last_active, false, stderr_w, alloc)
 				_ = did_d
 				if stp {
-					delete(matched_set)
-					delete(tracked_set)
 					code = scode
 					break main_loop
 				}
@@ -1042,11 +739,9 @@ run_follow_multi :: proc(
 			}
 
 			// File disappeared or no longer matches: drain remaining bytes and close cleanly.
-			did_d, stp, scode := follow_tracked_read_and_eval(ft, o, sh, worker, osink, emit, qw, &dsv_comb, &total_rec_idx, &bad_cnt, &last_active, true, stderr_w, alloc)
+			did_d, stp, scode := follow_tracked_read_and_eval(ft, chunk, o, sh, worker, osink, emit, qw, &dsv_comb, &total_rec_idx, &bad_cnt, &last_active, true, stderr_w, alloc)
 			_ = did_d
 			if stp {
-				delete(matched_set)
-				delete(tracked_set)
 				code = scode
 				break main_loop
 			}
@@ -1057,33 +752,51 @@ run_follow_multi :: proc(
 			any_progress = true
 		}
 
-		// Discover and open newly appearing matching files from byte 0.
+		// Discover and open newly appearing matching files from byte 0, and prune retired inodes
+		// that no longer appear in the current `matched` scan (prevents leaks & inode-reuse skips).
+		for &ri in retired_inodes {
+			ri.seen = false
+		}
 		for p in matched {
 			if p in tracked_set {
 				continue
 			}
 			pid := follow_path_identity(p, alloc)
-			if follow_id_in_list(retired_inodes[:], pid) {
+			if follow_mark_retired_seen(retired_inodes[:], pid) {
 				continue
 			}
-			ft, open_stopped, open_ok := follow_tracked_open(o, sh, p, buf_alloc, stderr_w, false, alloc)
+			ft, open_stopped, open_oom, open_ok := follow_tracked_open(o, sh, p, buf_alloc, stderr_w, false, alloc)
 			if open_stopped {
-				delete(matched_set)
-				delete(tracked_set)
+				break main_loop
+			}
+			if open_oom {
+				code = handle_shared_result(o, sh, {err = .No_Memory}, p, nil, engine.spec_of_id(.Json), stderr_w, alloc)
 				break main_loop
 			}
 			if !open_ok {
 				continue
 			}
-			append(&tracked, ft)
+			if _, aerr := append(&tracked, ft); aerr != nil {
+				follow_tracked_destroy(ft, alloc)
+				code = handle_shared_result(o, sh, {err = .No_Memory}, p, nil, engine.spec_of_id(.Json) if o.raw_input else ft.sp, stderr_w, alloc)
+				break main_loop
+			}
 			tracked_set[ft.path] = true
 			if !initial_scan {
 				follow_emit_notice(osink, stderr_w, "stury: %s: following new file\n", ft.path)
 			}
 			any_progress = true
 		}
-		delete(matched_set)
-		delete(tracked_set)
+		if len(retired_inodes) > 0 {
+			w := 0
+			for ri in retired_inodes {
+				if ri.seen {
+					retired_inodes[w] = ri
+					w += 1
+				}
+			}
+			resize(&retired_inodes, w)
+		}
 		initial_scan = false
 
 		// 3. Read and evaluate available records across all active tracked files.
@@ -1091,7 +804,7 @@ run_follow_multi :: proc(
 			if follow_is_stopped() {
 				break main_loop
 			}
-			did_w, stp, scode := follow_tracked_read_and_eval(ft, o, sh, worker, osink, emit, qw, &dsv_comb, &total_rec_idx, &bad_cnt, &last_active, false, stderr_w, alloc)
+			did_w, stp, scode := follow_tracked_read_and_eval(ft, chunk, o, sh, worker, osink, emit, qw, &dsv_comb, &total_rec_idx, &bad_cnt, &last_active, false, stderr_w, alloc)
 			if did_w {
 				any_progress = true
 			}
@@ -1130,7 +843,7 @@ run_follow_multi :: proc(
 	// Final drain of any trailing incomplete records/lines on clean stop.
 	if code == EXIT_OK {
 		for ft in tracked {
-			_, stp, scode := follow_tracked_read_and_eval(ft, o, sh, worker, osink, emit, qw, &dsv_comb, &total_rec_idx, &bad_cnt, &last_active, true, stderr_w, alloc)
+			_, stp, scode := follow_tracked_read_and_eval(ft, chunk, o, sh, worker, osink, emit, qw, &dsv_comb, &total_rec_idx, &bad_cnt, &last_active, true, stderr_w, alloc)
 			if stp {
 				code = scode
 				break
@@ -1138,21 +851,5 @@ run_follow_multi :: proc(
 		}
 	}
 
-	if bad_cnt > 0 && stderr_w.procedure != nil {
-		_ = out_stream_flush(osink)
-		fmt.wprintf(stderr_w, "stury: %d bad record%s skipped\n", bad_cnt, "" if bad_cnt == 1 else "s")
-	}
-	flush_ok := code == EXIT_OK && bad_cnt == 0 && (qw == nil || !qw.write_failed)
-	code = flush_and_teardown(worker, osink, stderr_w, alloc, code, flush_ok)
-	quarantine_close(qw, stderr_w)
-	if qw != nil && qw.write_failed {
-		return EXIT_USAGE
-	}
-	if code != EXIT_OK {
-		return code
-	}
-	if bad_cnt > 0 {
-		return EXIT_RUNTIME
-	}
-	return finalize_shared_status(o, sh, osink, stderr_w)
+	return follow_finish_query(o, sh, worker, osink, qw, code, bad_cnt, stderr_w, alloc)
 }
