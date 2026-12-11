@@ -47,6 +47,17 @@ write_stdout_direct :: proc(_: []u8) -> (bool, os.Error) {
 @(private)
 sync_parent_dir :: proc(_: string, _: runtime.Allocator) {}
 
+@(private)
+canonical_path_of :: proc(path: string, alloc: runtime.Allocator) -> (real: string, ok: bool) {
+	if path == "" || strings.index_byte(path, 0) >= 0 {
+		return "", false
+	}
+	if ap, aerr := os.get_absolute_path(path, alloc); aerr == nil && ap != "" {
+		return ap, true
+	}
+	return "", false
+}
+
 format_os_error :: proc(err: os.Error) -> string {
 	if ge, is_ge := err.(os.General_Error); is_ge {
 		#partial switch ge {
