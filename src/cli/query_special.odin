@@ -138,7 +138,7 @@ run_jq_inputs_loop :: proc(
 		inp, more, st := hook_next_input(&wex.hook_ctx, &worker.h)
 		if st != .Ok {
 			query.clear_error(&worker.h)
-			return EXIT_RUNTIME
+			return EXIT_USAGE if wex.hook_ctx.has_open_err else EXIT_RUNTIME
 		}
 		if !more { break }
 		disp := wex.hook_ctx.file_path if wex.hook_ctx.file_path != "" else "<stdin>"
@@ -328,7 +328,7 @@ run_jq_special :: proc(
 			for {
 				ev, has, fatal := json_streamer_next(&js, &w.h, stderr_w, osink)
 				if fatal {
-					return EXIT_RUNTIME
+					return EXIT_USAGE if js.framing_err else EXIT_RUNTIME
 				}
 				if !has { break }
 				last_nl = js.line
@@ -407,6 +407,12 @@ run_jq_special :: proc(
 		}
 
 		eff_fr := promote_single_framing(e, fr)
+		if eff_fr == .Seq && !file_o.skip_bad && !serr_mode && !seq_has_valid_leading_rs(b) {
+			_ = out_stream_flush(osink)
+			_ = report_seq_missing_rs(stderr_w, disp)
+			input_view_release(&v)
+			return EXIT_USAGE
+		}
 		if o.slurp && !o.stream && !o.raw_input && !o.where_mode && !file_o.skip_bad &&
 		   e.id == .Json && (eff_fr == .Lines || eff_fr == .Concatenated) &&
 		   ro.budget == {} && len(paths) == 1 && !has_open_err && len(b) > 0 && file_o.json_tolerate == {} {

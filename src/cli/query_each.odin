@@ -195,6 +195,13 @@ run_jq_each_one_file :: proc(
 			return EXIT_RUNTIME if v.data_err else EXIT_OK, !v.data_err, false, false
 		}
 		b := v.data
+		if fr == .Seq && !file_o.skip_bad && !file_o.stream_errors && !seq_has_valid_leading_rs(b) {
+			_ = out_stream_flush(osink)
+			_ = report_seq_missing_rs(stderr_w, disp)
+			input_view_release(&v)
+			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
+			return EXIT_USAGE, true, false, false
+		}
 		size_hint := i64(len(b)) if single_total_paths else i64(0)
 		cur_runner := ensure_lazy_pool(base_runner, lazy_pool, has_lazy_pool, file_o, size_hint) if (runner == nil && parallel_allowed && lazy_pool != nil && len(b) >= parallel_min_bytes) else runner
 		bad_ctx: Quarantine_Bad_Ctx

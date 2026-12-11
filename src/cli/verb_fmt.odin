@@ -485,6 +485,7 @@ fmt_stream_stdin :: proc(
 	defer delete(span_buf)
 
 	if !is_json_pipe {
+		seen_seq_rs := false
 		for {
 			batch, has := byte_stream_next_delim_batch(&bs, delim)
 			if bs.budget_exceeded { _ = out_stream_flush(osink); return report_stream_budget_ci(ci_rep, nil, stderr_w, alloc), false, false }
@@ -496,6 +497,10 @@ fmt_stream_stdin :: proc(
 				return EXIT_USAGE, false, false
 			}
 			if !has { break }
+			if fr == .Seq && !seq_check_leading_rs_chunk(batch, &seen_seq_rs) {
+				_ = out_stream_flush(osink)
+				return report_seq_missing_rs(stderr_w, disp), false, false
+			}
 			bytes_read += u64(len(batch))
 			if !cap_from_mem { cap_w.limit, _ = fmt_output_cap(o, bytes_read) }
 
@@ -662,6 +667,10 @@ fmt_one_file :: proc(
 	rec_err_w := io.Writer{} if ci_rep != nil else stderr_w
 
 	if !e.tabular && (eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated) {
+		if eff_fr == .Seq && !seq_has_valid_leading_rs(src) {
+			if stream_direct { _ = out_stream_flush(osink) }
+			return report_seq_missing_rs(stderr_w, disp), false, false
+		}
 		// Validate all records against schema before writing anything (keeps `--in-place` untouched on failure).
 		if sc != nil && validate_schema {
 			vit, vok := rec_loop_open(src, sp, eff_fr, ro, false, disp, rec_err_w, alloc, no_snippet = no_snip)

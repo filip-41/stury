@@ -490,10 +490,14 @@ stream_stdin_delim :: proc(
 		err_col_off := start_col if is_json_pipe else i64(0)
 		if fr == .Seq && !had_delim {
 			_ = out_stream_flush(osink)
+			if !o.skip_bad {
+				_ = report_seq_missing_rs(stderr_w, "<stdin>")
+				return true, bad_cnt > 0, EXIT_USAGE
+			}
 			f := tape.Fault{at = 0, kind = .Bad_Char}
 			print_located_error(stderr_w, "stury: ignoring parse error", "<stdin>", span, 0, "Text before the first record separator", line_offset = err_line_off)
 			if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, "<stdin>", f, span, sp, alloc, line_offset = err_line_off) }
-			if o.skip_bad { bad_cnt += 1 }
+			bad_cnt += 1
 			line_base += count_newlines(span)
 			continue
 		}

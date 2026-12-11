@@ -59,6 +59,7 @@ Json_Streamer :: struct {
 	pending_byte:  u8,
 	eof:           bool,
 	had_err:       bool,
+	framing_err:   bool,
 	err_msg:       string,
 	err_line:      i64,
 	err_col:       i64,

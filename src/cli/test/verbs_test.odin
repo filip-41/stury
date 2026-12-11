@@ -1170,3 +1170,69 @@ cli_schema_warnings_ddl_checks_yaml11_and_empty_inputs :: proc(t: ^testing.T) {
 		testing.expect_value(t, re_nd.stdout, "")
 	}
 }
+
+@(test)
+check_quarantine_no_schema_slicing_and_cap :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 1. Two bad records in an NDJSON file under `check --quarantine --skip-bad` (no schema):
+	//    each quarantine line's `"text"` must contain ONLY the individual failing line,
+	//    never the whole file or neighboring valid lines, with accurate line/col in `"at"`.
+	nd_src := "{\"ok\":\"NEIGHBOR_ONE\"}\n{bad_first_line\n{\"ok\":\"NEIGHBOR_TWO\"}\n{bad_second_line\n{\"ok\":\"NEIGHBOR_THREE\"}\n"
+	nd_p := write_tmp_file(t, dir, "two_bad.ndjson", transmute([]u8)nd_src); defer delete(nd_p)
+	q_p := join_path(t, dir, "q_noschema.ndjson"); defer delete(q_p)
+
+	r := invoke({"check", "--quarantine", q_p, "--skip-bad", nd_p}); defer run_out_destroy(&r)
+	testing.expect_value(t, r.code, 5)
+	testing.expect(t, strings.contains(r.stderr, "2 bad records skipped"), r.stderr)
+
+	qbytes, qerr := os.read_entire_file_from_path(q_p, context.allocator)
+	testing.expect(t, qerr == nil, "read quarantine file")
+	defer delete(qbytes)
+	qlines := strings.split(strings.trim_right(string(qbytes), "\n"), "\n")
+	defer delete(qlines)
+	testing.expect_value(t, len(qlines), 2)
+	if len(qlines) == 2 {
+		testing.expect(t, strings.contains(qlines[0], `"record":2`), qlines[0])
+		testing.expect(t, strings.contains(qlines[0], `:2:`), qlines[0])
+		testing.expect(t, strings.contains(qlines[0], `"text":"{bad_first_line"`), qlines[0])
+		testing.expect(t, !strings.contains(qlines[0], "NEIGHBOR_ONE") && !strings.contains(qlines[0], "NEIGHBOR_TWO") && !strings.contains(qlines[0], "bad_second_line"), qlines[0])
+
+		testing.expect(t, strings.contains(qlines[1], `"record":4`), qlines[1])
+		testing.expect(t, strings.contains(qlines[1], `:4:`), qlines[1])
+		testing.expect(t, strings.contains(qlines[1], `"text":"{bad_second_line"`), qlines[1])
+		testing.expect(t, !strings.contains(qlines[1], "NEIGHBOR_TWO") && !strings.contains(qlines[1], "NEIGHBOR_THREE") && !strings.contains(qlines[1], "bad_first_line"), qlines[1])
+	}
+
+	// 2. With `--redact`, raw text is suppressed and secrets from valid or bad lines never leak.
+	sec_src := "{\"secret\":\"TOP_SECRET_VALID\"}\n{\"secret\":\"TOP_SECRET_BROKEN\", bad}\n"
+	sec_p := write_tmp_file(t, dir, "sec.ndjson", transmute([]u8)sec_src); defer delete(sec_p)
+	q_sec := join_path(t, dir, "q_sec.ndjson"); defer delete(q_sec)
+	rsec := invoke({"check", "--quarantine", q_sec, "--skip-bad", "--redact", "/secret", sec_p}); defer run_out_destroy(&rsec)
+	testing.expect_value(t, rsec.code, 5)
+	testing.expect(t, !strings.contains(rsec.stderr, "TOP_SECRET_VALID") && !strings.contains(rsec.stderr, "TOP_SECRET_BROKEN"), rsec.stderr)
+	qsbytes, qserr := os.read_entire_file_from_path(q_sec, context.allocator)
+	testing.expect(t, qserr == nil, "read redacted quarantine file")
+	defer delete(qsbytes)
+	qs := string(qsbytes)
+	testing.expect(t, strings.contains(qs, "[REDACTED: unable to redact record]"), qs)
+	testing.expect(t, !strings.contains(qs, "TOP_SECRET_VALID") && !strings.contains(qs, "TOP_SECRET_BROKEN"), qs)
+
+	// 3. Oversized corrupt record (>64 KiB) is capped cleanly with `"truncated":true`.
+	big_sb := strings.builder_make(); defer strings.builder_destroy(&big_sb)
+	strings.write_string(&big_sb, "{\"ok\":1}\n{\"bad\":\"")
+	for _ in 0 ..< (80 * 1024) { strings.write_byte(&big_sb, 'x') }
+	strings.write_string(&big_sb, "\n{\"ok\":2}\n")
+	big_p := write_tmp_file(t, dir, "big_bad.ndjson", transmute([]u8)strings.to_string(big_sb)); defer delete(big_p)
+	q_big := join_path(t, dir, "q_big.ndjson"); defer delete(q_big)
+
+	rbig := invoke({"check", "--quarantine", q_big, "--skip-bad", big_p}); defer run_out_destroy(&rbig)
+	testing.expect_value(t, rbig.code, 5)
+	qbbytes, qberr := os.read_entire_file_from_path(q_big, context.allocator)
+	testing.expect(t, qberr == nil, "read capped quarantine file")
+	defer delete(qbbytes)
+	qbs := string(qbbytes)
+	testing.expect(t, strings.contains(qbs, `"truncated":true`), qbs[:min(len(qbs), 512)])
+	testing.expectf(t, len(qbbytes) < 70 * 1024, "expected capped quarantine entry <70 KiB, got %d bytes", len(qbbytes))
+}

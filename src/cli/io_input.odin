@@ -136,6 +136,49 @@ rec_loop_close :: proc(it: ^Rec_Loop) {
 	}
 }
 
+// Checks RFC 7464 leading RS (0x1E) framing on non-empty input bytes.
+// Skips optional leading UTF-8 BOM (when `allow_bom` is true) and ASCII whitespace.
+// Returns `true` if the input is empty/whitespace-only OR its first non-whitespace byte is `0x1E`.
+@(private)
+seq_has_valid_leading_rs :: proc "contextless" (src: []u8, allow_bom := true) -> bool {
+	i := 3 if (allow_bom && has_utf8_bom(src)) else 0
+	for i < len(src) {
+		b := src[i]
+		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+			i += 1
+			continue
+		}
+		return b == 0x1e
+	}
+	return true
+}
+
+// Stateful streaming check for RFC 7464 leading RS (0x1E) across arbitrary chunk boundaries
+// (after any leading UTF-8 BOM has already been stripped from the stream).
+@(private)
+seq_check_leading_rs_chunk :: proc "contextless" (chunk: []u8, seen_rs: ^bool) -> bool {
+	if seen_rs^ { return true }
+	for b in chunk {
+		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+			continue
+		}
+		if b == 0x1e {
+			seen_rs^ = true
+			return true
+		}
+		return false
+	}
+	return true
+}
+
+@(private)
+report_seq_missing_rs :: proc(stderr_w: io.Writer, disp: string) -> int {
+	if stderr_w.procedure != nil {
+		fmt.wprintf(stderr_w, "stury: error (%s): --seq requires RFC 7464 JSON text sequences starting with ASCII RS (0x1E); input does not start with 0x1E (use --skip-bad to ignore leading non-RS data, or omit --seq for JSON/NDJSON)\n", disp)
+	}
+	return EXIT_USAGE
+}
+
 @(private)
 open_readable_file :: proc(path: string, allow_stdin: bool, stderr_w: io.Writer, alloc: runtime.Allocator) -> (f: ^os.File, close_f: bool, size_hint: int, is_regular: bool, ok: bool) {
 	if allow_stdin && path == "-" {

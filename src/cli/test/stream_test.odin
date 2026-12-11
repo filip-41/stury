@@ -180,19 +180,78 @@ stream_seq_chunk_boundary_and_error_modes :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.stderr, "")
 	testing.expect_value(t, r.stdout, "\x1efalse\n\x1etrue\n")
 
-	// 2. `--seq` query mode matches RFC 7464 / jq-1.8.2 (warns + exits 0, or 4 under `-e`), while `check --seq` exits 5.
+	// 2. Strict RFC 7464 `--seq` framing & `--to` validation:
+	//    non-RS leading bytes exit 2 across query/check/fmt unless `--skip-bad` (or `--stream-errors`);
+	//    corrupt records AFTER a valid 0x1E still follow RFC 7464 / jq-1.8.2 semantics.
 	not_seq := write_tmp_file(t, dir, "not-a-seq.json", transmute([]u8)string(`{"a":1}`)); defer delete(not_seq)
+	nd_file := write_tmp_file(t, dir, "a.ndjson", transmute([]u8)string("{\"a\":1}\n{\"a\":2}\n")); defer delete(nd_file)
+	mixed_seq := write_tmp_file(t, dir, "mixed.seq", transmute([]u8)string("{\"a\":1}\n\x1e{\"a\":2}\n")); defer delete(mixed_seq)
+	bad_after_rs := write_tmp_file(t, dir, "bad-after-rs.seq", transmute([]u8)string("\x1e[bad\n")); defer delete(bad_after_rs)
 
 	rq := invoke({"--seq", "-c", ".", not_seq}); defer run_out_destroy(&rq)
-	testing.expect_value(t, rq.code, 0)
-	testing.expect(t, strings.contains(rq.stderr, "ignoring parse error"), rq.stderr)
+	testing.expect_value(t, rq.code, 2)
+	testing.expect_value(t, rq.stdout, "")
+	testing.expect(t, strings.contains(rq.stderr, "0x1E"), rq.stderr)
 
-	rqe := invoke({"--seq", "-e", "-c", ".", not_seq}); defer run_out_destroy(&rqe)
+	rq_nd := invoke({"--seq", "-c", ".", nd_file}); defer run_out_destroy(&rq_nd)
+	testing.expect_value(t, rq_nd.code, 2)
+	testing.expect_value(t, rq_nd.stdout, "")
+	testing.expect(t, strings.contains(rq_nd.stderr, "0x1E"), rq_nd.stderr)
+
+	// `--seq --skip-bad` skips the bad leading non-RS record and processes valid framed records.
+	rq_mix := invoke({"--seq", "--skip-bad", "-c", ".", mixed_seq}); defer run_out_destroy(&rq_mix)
+	testing.expect_value(t, rq_mix.code, 5)
+	testing.expect_value(t, rq_mix.stdout, "\x1e{\"a\":2}\n")
+	testing.expect(t, strings.contains(rq_mix.stderr, "1 bad record skipped"), rq_mix.stderr)
+
+	rq_nd_skip := invoke({"--seq", "--skip-bad", "-c", ".", nd_file}); defer run_out_destroy(&rq_nd_skip)
+	testing.expect_value(t, rq_nd_skip.code, 5)
+	testing.expect_value(t, rq_nd_skip.stdout, "")
+	testing.expect(t, strings.contains(rq_nd_skip.stderr, "1 bad record skipped"), rq_nd_skip.stderr)
+
+	// Corrupt record AFTER a valid leading RS still warns + exits 0 (or 4 under `-e`), while `check --seq` exits 5.
+	rqe := invoke({"--seq", "-e", "-c", ".", bad_after_rs}); defer run_out_destroy(&rqe)
 	testing.expect_value(t, rqe.code, 4)
 
 	rc := invoke({"--seq", "check", not_seq}); defer run_out_destroy(&rc)
-	testing.expect_value(t, rc.code, 5)
-	testing.expect(t, strings.contains(rc.stderr, "parse error"), rc.stderr)
+	testing.expect_value(t, rc.code, 2)
+	testing.expect(t, strings.contains(rc.stderr, "0x1E"), rc.stderr)
+
+	rc_bad := invoke({"--seq", "check", bad_after_rs}); defer run_out_destroy(&rc_bad)
+	testing.expect_value(t, rc_bad.code, 5)
+	testing.expect(t, strings.contains(rc_bad.stderr, "parse error"), rc_bad.stderr)
+
+	rf_bad := invoke({"--seq", "fmt", not_seq}); defer run_out_destroy(&rf_bad)
+	testing.expect_value(t, rf_bad.code, 2)
+	testing.expect_value(t, rf_bad.stdout, "")
+
+	// `--seq --stream` rejects non-RS leading bytes with exit 2, while `--stream-errors` reports them as events.
+	rs_bad := invoke({"--seq", "--stream", "-c", ".", nd_file}); defer run_out_destroy(&rs_bad)
+	testing.expect_value(t, rs_bad.code, 2)
+	testing.expect_value(t, rs_bad.stdout, "")
+
+	rse := invoke({"--seq", "--stream-errors", "-c", ".", nd_file}); defer run_out_destroy(&rse)
+	testing.expect_value(t, rse.code, 0)
+	testing.expect(t, strings.contains(rse.stdout, "Unfinished abandoned text"), rse.stdout)
+
+	// `--seq` rejects non-JSON `--to` formats at argument validation time (exit 2), while allowing `--to json` / `--to json-seq`.
+	r_yaml := invoke_str({"--seq", "--to", "yaml", "."}, "\x1e{\"a\":1}\n"); defer run_out_destroy(&r_yaml)
+	testing.expect_value(t, r_yaml.code, 2)
+	testing.expect(t, strings.contains(r_yaml.stderr, "--seq"), r_yaml.stderr)
+
+	r_toml := invoke_str({"--seq", "--to", "toml", "."}, "\x1e{\"a\":1}\n"); defer run_out_destroy(&r_toml)
+	testing.expect_value(t, r_toml.code, 2)
+
+	r_nd := invoke_str({"--seq", "--to", "ndjson", "."}, "\x1e{\"a\":1}\n"); defer run_out_destroy(&r_nd)
+	testing.expect_value(t, r_nd.code, 2)
+
+	r_json := invoke_str({"--seq", "--to", "json", "-c", "."}, "\x1e{\"a\":1}\n"); defer run_out_destroy(&r_json)
+	testing.expect_value(t, r_json.code, 0)
+	testing.expect_value(t, r_json.stdout, "\x1e{\"a\":1}\n")
+
+	r_jseq := invoke_str({"--seq", "--to", "json-seq", "-c", "."}, "\x1e{\"a\":1}\n"); defer run_out_destroy(&r_jseq)
+	testing.expect_value(t, r_jseq.code, 0)
+	testing.expect_value(t, r_jseq.stdout, "\x1e{\"a\":1}\n")
 }
 
 @(test)

@@ -235,6 +235,13 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 		if promoted := promote_single_framing(e, fr); promoted != fr { fr, hc.cur_framing = promoted, promoted }
 		if _, framed := engine.to_tape_framing(fr); framed && .Columnar_Buffered_Write not_in e.caps {
 			serr_mode := hc.cur_o.stream && hc.cur_o.stream_errors
+			if fr == .Seq && !hc.cur_o.skip_bad && !serr_mode && !seq_has_valid_leading_rs(buf) {
+				if hc.osink != nil { _ = out_stream_flush(hc.osink) }
+				_ = report_seq_missing_rs(hc.stderr_w, disp)
+				hc.has_open_err = true
+				hook_ctx_close_file(hc)
+				return false
+			}
 			rec_err_w := io.Writer{} if (serr_mode || hc.quiet_parse_err) else hc.stderr_w
 			it, iok := rec_loop_open(buf, sp, fr, read_opts_of(&hc.cur_o, sp, hc.runner, xml_transcoded = v.transcoded), hc.cur_o.skip_bad || (fr == .Seq && !serr_mode), disp, rec_err_w, hc.alloc)
 			if !iok {
@@ -366,6 +373,11 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 		if hc.json_streamer_open {
 			ev, has, fatal := json_streamer_next(&hc.json_streamer, h, err_w, hc.osink)
 			if fatal {
+				if hc.json_streamer.framing_err {
+					hc.has_open_err = true
+					hook_ctx_close_file(hc)
+					return query.ABSENT, false, .Ok
+				}
 				msg := hc.json_streamer.err_msg if hc.json_streamer.err_msg != "" else "parse error"
 				hook_raise_msg(h, msg)
 				hook_ctx_close_file(hc)

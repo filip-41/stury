@@ -823,7 +823,7 @@ cli_perf_mmap_prefix_release :: proc(t: ^testing.T) {
 	}
 }
 
-@(private = "file")
+@(private)
 invoke_pipe_stdin_async :: proc(t: ^testing.T, args: []string, input: []u8) -> Run_Out {
 	Pipe_Feed :: struct {
 		w:    ^os.File,
@@ -1238,11 +1238,31 @@ cli_check_and_fmt_piped_stdin_streaming :: proc(t: ^testing.T) {
 		defer run_out_destroy(&rf_toml)
 		testing.expect_value(t, rf_toml.code, 5)
 
-		// `--seq --to yaml` emits YAML `---` without raw `0x1e` prefix.
-		rf_seq_yaml := invoke_pipe_stdin_async(t, {"fmt", "--seq", "--to", "yaml"}, seq_in)
+		// `--from json-seq --to yaml` emits YAML `---` without raw `0x1e` prefix, while `--seq --to yaml` is rejected.
+		rf_seq_yaml := invoke_pipe_stdin_async(t, {"fmt", "--from", "json-seq", "--to", "yaml"}, seq_in)
 		defer run_out_destroy(&rf_seq_yaml)
 		testing.expect_value(t, rf_seq_yaml.code, 0)
 		testing.expect_value(t, rf_seq_yaml.stdout, "a: 1\n---\na: 2\n")
+
+		rf_seq_yaml_rej := invoke_pipe_stdin_async(t, {"fmt", "--seq", "--to", "yaml"}, seq_in)
+		defer run_out_destroy(&rf_seq_yaml_rej)
+		testing.expect_value(t, rf_seq_yaml_rej.code, 2)
+
+		// Piped `--seq` rejects non-RS NDJSON input with exit 2 across query, check, and fmt.
+		nd_in := transmute([]u8)string("{\"a\":1}\n{\"a\":2}\n")
+		rq_seq_bad := invoke_pipe_stdin_async(t, {"--seq", "-c", "."}, nd_in)
+		defer run_out_destroy(&rq_seq_bad)
+		testing.expect_value(t, rq_seq_bad.code, 2)
+		testing.expect_value(t, rq_seq_bad.stdout, "")
+
+		rc_seq_bad := invoke_pipe_stdin_async(t, {"check", "--seq"}, nd_in)
+		defer run_out_destroy(&rc_seq_bad)
+		testing.expect_value(t, rc_seq_bad.code, 2)
+
+		rf_seq_bad := invoke_pipe_stdin_async(t, {"fmt", "--seq"}, nd_in)
+		defer run_out_destroy(&rf_seq_bad)
+		testing.expect_value(t, rf_seq_bad.code, 2)
+		testing.expect_value(t, rf_seq_bad.stdout, "")
 
 		// Scalar followed by `,` (`1,2`) must NOT emit `1\n` before failing on piped `fmt`.
 		rf_comma := invoke_pipe_stdin_async(t, {"fmt"}, transmute([]u8)string("1,2\n"))

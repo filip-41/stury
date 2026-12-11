@@ -161,6 +161,12 @@ json_streamer_next :: proc(
 				continue
 			}
 			if js.seq && !js.in_seq_rec {
+				if !js.skip_bad && !js.stream_errors {
+					if osink != nil { _ = out_stream_flush(osink) }
+					_ = report_seq_missing_rs(stderr_w, js.display)
+					js.framing_err, js.had_err, js.eof = true, true, true
+					return query.NULL, false, true
+				}
 				// Text before first RS.
 				js.seq_need_rs = true
 				for {

@@ -553,6 +553,9 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 			if o.where_mode && !is_single_json {
 				return fmt.aprintf("--where cannot be combined with --to %s", o.to_name, allocator = a)
 			}
+			if o.seq && !(te.id == .Json && (o.to_framing == .Single || o.to_framing == .Seq)) {
+				return fmt.aprintf("--seq cannot be combined with --to %s (RFC 7464 only supports JSON output; use --from json-seq --to %s to convert)", o.to_name, o.to_name, allocator = a)
+			}
 			if te.tabular {
 				bad := "-r" if (o.raw && !o.join && !o.raw0) else "-j" if (o.join && !o.raw0) else "--raw-output0" if o.raw0 else "-a" if o.ascii else "-C" if o.color_mode == .Always else "--tab" if o.tab else "--indent" if o.indent_set else "-c" if o.compact else "--seq" if o.seq else ""
 				if bad != "" { return fmt.aprintf("%s cannot be combined with --to %s", bad, o.to_name, allocator = a) }

@@ -71,6 +71,7 @@ check_record_err :: proc(
 	place_off: u64 = 0,
 	line_offset: i64 = 0,
 	col_offset: i64 = 0,
+	quar_text: []u8 = nil,
 ) -> (oom: bool) {
 	no_snip := len(o.redact_paths) > 0
 	_ = out_stream_flush(osink)
@@ -86,7 +87,10 @@ check_record_err :: proc(
 		st.worst = max(st.worst, EXIT_RUNTIME)
 	}
 	if o.skip_bad && bad_cnt != nil { bad_cnt^ += 1 }
-	if qw.active { _ = quarantine_write_bad(qw, st.rec_no, disp, err, rec, sp, alloc, place_src, place_off, line_offset = line_offset, col_offset = col_offset) }
+	if qw.active {
+		qtext := quar_text if quar_text != nil else rec
+		_ = quarantine_write_bad(qw, st.rec_no, disp, err, qtext, sp, alloc, place_src, place_off, line_offset = line_offset, col_offset = col_offset)
+	}
 	return false
 }
 
@@ -131,7 +135,7 @@ check_rec_batch :: proc(
 		st.had_records = true
 		st.rec_no += 1
 		if err != nil {
-			if check_record_err(st, o, disp, err, src, sp, qw, osink, stderr_w, bad_cnt, alloc, cap_errs, cap_ci_errs, ci_rep, bl_filter, unrecorded_worst, file_lidx, line_offset = line_offset) {
+			if check_record_err(st, o, disp, err, src, sp, qw, osink, stderr_w, bad_cnt, alloc, cap_errs, cap_ci_errs, ci_rep, bl_filter, unrecorded_worst, file_lidx, place_src = src, line_offset = line_offset, quar_text = rec) {
 				return EXIT_RUNTIME, true
 			}
 			continue
@@ -225,6 +229,7 @@ check_stream_stdin :: proc(
 	defer delete(span_buf)
 
 	if !is_json_pipe {
+		seen_seq_rs := false
 		for {
 			batch, has := byte_stream_next_delim_batch(&bs, delim)
 			if bs.budget_exceeded { return report_stream_budget_ci(ci_rep, bl_filter, stderr_w, alloc), false }
@@ -236,6 +241,10 @@ check_stream_stdin :: proc(
 				return EXIT_OK, true
 			}
 			if !has { break }
+			if fr == .Seq && !o.skip_bad && !seq_check_leading_rs_chunk(batch, &seen_seq_rs) {
+				_ = out_stream_flush(osink)
+				return report_seq_missing_rs(stderr_w, disp), false
+			}
 
 			if fr == .Lines && can_parallel && len(batch) >= CHECK_PARALLEL_MIN_BYTES && (cur_runner != nil || o.threads != 1) {
 				if cur_runner == nil {
@@ -396,6 +405,10 @@ check_one_file :: proc(
 		eff_fr = .Single
 	}
 	if eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated {
+		if eff_fr == .Seq && !o.skip_bad && !seq_has_valid_leading_rs(src) {
+			_ = out_stream_flush(osink)
+			return report_seq_missing_rs(stderr_w, disp), false
+		}
 		if eff_fr == .Lines && can_parallel && cur_runner != nil && cur_runner.threads > 0 {
 			prev_f := len(ci_rep.findings) if ci_rep != nil else 0
 			if pcode, handled := check_lines_parallel(o, sc, disp, src, sp, ro, osink, stderr_w, cur_runner, alloc, include_file, skip_release, ci_rep, is_mapped = v.backing == .Mapped); handled {
@@ -590,6 +603,7 @@ run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: 
 		}
 		worst = max(worst, code)
 		if osink.failed { return report_stdout_error(stderr_w, osink.io_err) }
+		if code == EXIT_USAGE { return EXIT_USAGE }
 	}
 	}
 

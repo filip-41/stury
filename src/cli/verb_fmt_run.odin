@@ -130,6 +130,7 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 			if ci_ptr.oom { break }
 		}
 		worst = max(worst, code)
+		if code == EXIT_USAGE { return EXIT_USAGE }
 		if to_one_doc && code != EXIT_OK { break }
 	}
 	}
@@ -348,6 +349,9 @@ fmt_files_parallel :: proc(
 			}
 			if !par_file_buffers_merge_ci(&s.bufs, ci_ptr, s.path) { break }
 			worst = max(worst, s.code)
+			if s.code == EXIT_USAGE {
+				return EXIT_USAGE, has_open_err, worst, changed_count, true, true
+			}
 		}
 
 		if usage_failed {

@@ -27,6 +27,8 @@ Quarantine_Writer :: struct {
 @(private = "file")
 REDACTED_RECORD_FALLBACK :: "[REDACTED: unable to redact record]"
 
+MAX_QUARANTINE_TEXT_BYTES :: 64 * 1024
+
 quarantine_open :: proc(qw: ^Quarantine_Writer, path: string, stderr_w: io.Writer, alloc: runtime.Allocator, redact := false) -> bool {
 	if path == "/dev/stdout" || path == "/dev/stderr" {
 		qw^ = {file = os.stdout if path == "/dev/stdout" else os.stderr, active = true, redact = redact, path = path, alloc = alloc}
@@ -154,14 +156,26 @@ sanitize_utf8_text :: proc(text: []u8, alloc: runtime.Allocator) -> (s: string, 
 @(private = "file")
 quarantine_begin_entry :: proc(tt: ^engine.Write_Token_Tape, rec_no: i64, at_str: string, text: []u8, alloc: runtime.Allocator) -> bool {
 	if engine.token_tape_start(tt, false, 0, alloc) != nil { return false }
-	safe_text, safe_owned := sanitize_utf8_text(text, alloc)
+	truncated := len(text) > MAX_QUARANTINE_TEXT_BYTES
+	capped := text
+	if truncated {
+		cut := MAX_QUARANTINE_TEXT_BYTES
+		for cut > 0 && cut > MAX_QUARANTINE_TEXT_BYTES - 4 && (text[cut] & 0xc0) == 0x80 {
+			cut -= 1
+		}
+		capped = text[:cut]
+	}
+	safe_text, safe_owned := sanitize_utf8_text(capped, alloc)
 	defer if safe_owned { delete(safe_text, alloc) }
 	num_buf: [24]u8
-	return engine.token_tape_take(tt, .Object, "") == nil &&
+	ok := engine.token_tape_take(tt, .Object, "") == nil &&
 		tt_kv(tt, "record", .Number, fmt.bprintf(num_buf[:], "%d", rec_no)) &&
 		tt_kv(tt, "at", .String, at_str) &&
-		tt_kv(tt, "text", .String, safe_text) &&
-		engine.token_tape_take(tt, .Key, "problem") == nil
+		tt_kv(tt, "text", .String, safe_text)
+	if ok && truncated {
+		ok = tt_kv(tt, "truncated", .True, "")
+	}
+	return ok && engine.token_tape_take(tt, .Key, "problem") == nil
 }
 
 @(private = "file")
@@ -212,8 +226,9 @@ quarantine_write_bad :: proc(
 	if qw == nil || !qw.active || qw.write_failed { return false }
 	e, _ := engine.entry_of_spec(sp)
 	psrc := place_src if len(place_src) > 0 else text
+	msg_src := text if place_off > 0 else psrc
 	err_buf: [512]u8
-	msg := tape.error_message(err_buf[:], err, psrc, e.format)
+	msg := tape.error_message(err_buf[:], err, msg_src, e.format)
 	at_str, at_owned := display, false
 	if f, is_f := err.(tape.Fault); is_f && f.at != tape.NO_BYTE && !e.binary {
 		lidx := tape.Line_Index{allocator = alloc}

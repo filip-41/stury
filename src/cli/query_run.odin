@@ -661,6 +661,12 @@ run_query_into :: proc(
 			continue
 		}
 		b := v.data
+		if fr == .Seq && !file_o.skip_bad && !file_o.stream_errors && !seq_has_valid_leading_rs(b) {
+			_ = out_stream_flush(osink)
+			_ = report_seq_missing_rs(stderr_w, disp)
+			input_view_release(&v)
+			return flush_and_teardown(worker, osink, stderr_w, alloc, EXIT_USAGE, false)
+		}
 		if fe.id == .Json && len(b) > 0 {
 			if seen_non_empty_json && has_utf8_bom(b) {
 				_ = out_stream_flush(osink)

@@ -365,7 +365,7 @@ sample_scan_lines :: proc(
 	return true
 }
 
-// Streaming O(k)-memory stdin sampler for piped `-R`, NDJSON, and unquoted CSV/TSV.
+// Streaming O(k)-memory stdin sampler for piped `-R` and NDJSON.
 @(private = "file")
 sample_scan_piped_lines :: proc(
 	r: ^Reservoir,
@@ -376,6 +376,8 @@ sample_scan_piped_lines :: proc(
 	is_dsv: bool,
 	no_header: bool,
 	ro: tape.Options,
+	qw: ^Quarantine_Writer,
+	skipped_bad: ^i64,
 	osink: ^Out_Stream,
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
@@ -400,6 +402,7 @@ sample_scan_piped_lines :: proc(
 	defer if len(hdr) > 0 { delete(hdr, alloc) }
 	need_hdr := is_dsv && !no_header
 	line_no := i64(1)
+	rec_no := i64(0)
 	kind := Sample_Slot_Kind.Raw_Line if is_raw else .Raw_Record
 
 	for {
@@ -439,6 +442,30 @@ sample_scan_piped_lines :: proc(
 				line_no += 1
 				continue
 			}
+			rec_no += 1
+			err: tape.Error
+			if has_utf8_bom(line) {
+				err = tape.Fault{at = 0, kind = .Bad_Char}
+			} else if ro.dups == .Refuse {
+				doc, berr := engine.build(line, sp, ro, alloc)
+				err = berr
+				if berr == nil { tape.destroy_document(&doc) }
+			} else {
+				err = engine.validate(line, sp, ro, alloc)
+			}
+			if err != nil {
+				_ = out_stream_flush(osink)
+				_ = print_tape_error(stderr_w, "<stdin>", err, line, sp, ignoring = o.skip_bad, line_offset = line_no - 1)
+				if qw != nil && qw.active {
+					_ = quarantine_write_bad(qw, rec_no, "<stdin>", err, line, sp, alloc, line_offset = line_no - 1)
+				}
+				if o.skip_bad {
+					if skipped_bad != nil { skipped_bad^ += 1 }
+					line_no += 1
+					continue
+				}
+				return true, false, true
+			}
 		} else if is_dsv {
 			line = strip_trailing_cr(line)
 			if len(line) == 0 {
@@ -470,6 +497,14 @@ sample_scan_piped_lines :: proc(
 		}
 		line_no += 1
 	}
+	if bs.budget_exceeded {
+		fmt.wprintln(stderr_w, "stury: budget exceeded (<stdin>): input exceeds memory limit (--max-memory)")
+		return true, false, true
+	}
+	if bs.err != nil {
+		fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(bs.err))
+		return true, false, false
+	}
 	return true, true, false
 }
 
@@ -487,55 +522,25 @@ sample_scan_framed_records :: proc(
 	disp: string,
 	xml_desc: ^engine.Schema_Description,
 	xml_arr: tape.Xml_Arrays,
+	qw: ^Quarantine_Writer,
+	osink: ^Out_Stream,
+	skipped_bad: ^i64,
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 ) -> (ok: bool, data_err: bool) {
-	// Fast path: NDJSON (`.Json` + `.Lines`) or unquoted, comment-free CSV/TSV.
-	e, _ := engine.entry_of_spec(sp)
-	if e.id == .Json && fr == .Lines {
-		if !sample_scan_lines(r, data, .Raw_Record, true, false, nil, 1, fidx, disp, sp, ro) {
-			return false, true
-		}
-		return true, false
-	}
-	if is_tabular && bytes.index_byte(data, '"') < 0 {
-		dopts, has_d := ro.format.(tape.Dsv_Options)
-		if !has_d || dopts.comment == 0 {
-			body := data
-			hdr: []u8
-			start_ln := i64(1)
-			if !no_header {
-				// Skip leading empty/CR-only lines just as `dsv` does before reading the header row.
-				for len(body) > 0 {
-					nl := bytes.index_byte(body, '\n')
-					cand: []u8
-					if nl < 0 {
-						cand = strip_trailing_cr(body)
-						body = nil
-					} else {
-						cand = strip_trailing_cr(body[:nl])
-						body = body[nl + 1:]
-					}
-					start_ln += 1
-					if len(cand) > 0 {
-						hdr = cand
-						break
-					}
-				}
-				if len(hdr) == 0 {
-					return true, false
-				}
-			}
-			if !sample_scan_lines(r, body, .Raw_Record, false, true, hdr, start_ln, fidx, disp, sp, ro) {
-				return false, true
-			}
-			return true, false
-		}
+	if fr == .Seq && !skip_bad && !seq_has_valid_leading_rs(data) {
+		if osink != nil { _ = out_stream_flush(osink) }
+		_ = report_seq_missing_rs(stderr_w, disp)
+		return false, false
 	}
 
-	// General framed scanner (RFC 4180 quoted CSV/TSV, YAML multi-doc, CBOR, MessagePack, --seq, concatenated JSON).
-	rl, rok := rec_loop_open(data, sp, fr, ro, skip_bad, disp, stderr_w, alloc)
+	eff_skip := skip_bad || fr == .Seq
+	// Validate every framed record before admitting it into the reservoir so bad records
+	// never poison `r.seen`/slots, always reach `--quarantine`, and fail without `--skip-bad`.
+	rl, rok := rec_loop_open(data, sp, fr, ro, eff_skip, disp, io.Writer{}, alloc)
 	if !rok {
+		if osink != nil { _ = out_stream_flush(osink) }
+		_ = print_tape_error(stderr_w, disp, rl.open_err, data, sp)
 		return false, true
 	}
 	defer rec_loop_close(&rl)
@@ -547,30 +552,66 @@ sample_scan_framed_records :: proc(
 		hdr = data[:rl.recs.pos]
 	}
 
-	line_no := i64(2 if len(hdr) > 0 else 1)
+	rec_no := i64(0)
+	file_last_nl := bytes.last_index_byte(data, '\n')
+	scan_pos, scan_nl := u64(0), i64(0)
 	for {
-		rec, _, nerr, more := rec_loop_next(&rl)
-		if nerr != nil {
-			if skip_bad {
-				line_no += 1
-				continue
-			}
-			_ = print_tape_error(stderr_w, disp, nerr, data, sp)
-			return false, true
-		}
+		rec, rinfo, nerr, more := rec_loop_next(&rl)
 		if !more {
 			break
 		}
+		rec_no += 1
+		if nerr != nil {
+			if osink != nil { _ = out_stream_flush(osink) }
+			_ = print_tape_error(stderr_w, disp, nerr, data, sp, ignoring = eff_skip)
+			if qw != nil && qw.active {
+				_ = quarantine_write_bad(qw, rec_no, disp, nerr, rec, sp, alloc, data)
+			}
+			if skip_bad {
+				if skipped_bad != nil { skipped_bad^ += 1 }
+				continue
+			}
+			if fr == .Seq {
+				continue
+			}
+			return false, true
+		}
+		if ro.dups == .Refuse && !is_tabular {
+			if doc, berr := engine.build(rec, sp, ro, alloc); berr != nil {
+				if osink != nil { _ = out_stream_flush(osink) }
+				_ = print_tape_error(stderr_w, disp, berr, rec, sp, ignoring = eff_skip, place_src = data, place_off = rinfo.lo)
+				if qw != nil && qw.active {
+					_ = quarantine_write_bad(qw, rec_no, disp, berr, rec, sp, alloc, data, rinfo.lo)
+				}
+				if skip_bad {
+					if skipped_bad != nil { skipped_bad^ += 1 }
+					continue
+				}
+				if fr == .Seq {
+					continue
+				}
+				return false, true
+			} else {
+				tape.destroy_document(&doc)
+			}
+		}
+		line_no := compute_input_line_number(data, rinfo.hi, file_last_nl, &scan_pos, &scan_nl)
 		take, slot, seq, dok := reservoir_decide(r)
 		if !dok {
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
 			return false, true
 		}
 		if take {
 			if !reservoir_put_raw(r, slot, .Raw_Record, seq, line_no, fidx, disp, sp, rec, hdr, ro, xml_desc, xml_arr) {
+				fmt.wprintln(stderr_w, "stury: error: out of memory")
 				return false, true
 			}
 		}
-		line_no += 1
+	}
+	if rl.tail_err != nil {
+		if osink != nil { _ = out_stream_flush(osink) }
+		_ = print_tape_error(stderr_w, disp, rl.tail_err, data, sp)
+		return false, true
 	}
 	return true, false
 }
@@ -778,6 +819,7 @@ run_sampled_query :: proc(
 
 	has_cfg_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
 	has_open_err := false
+	skipped_bad := i64(0)
 
 	for p, fidx in paths {
 		disp := "<stdin>" if p == "-" else p
@@ -792,13 +834,13 @@ run_sampled_query :: proc(
 		sp, fr := detect_file_spec(&file_o, p)
 		fe, _ := engine.entry_of_spec(sp)
 
-		// O(k)-memory streaming path for piped stdin on line-framed inputs (`-R`, NDJSON, unquoted CSV/TSV).
+		// O(k)-memory streaming path for piped stdin on line-framed inputs (`-R`, NDJSON).
 		if p == "-" && stdin_override == nil && !stdin_is_regular(alloc) && (o.raw_input || (fe.id == .Json && fr == .Lines)) {
 			if want_csv_hint && !csv_hint_emitted^ {
 				maybe_emit_csv_infer_hint(&file_o, sp, true, csv_hint_emitted, stderr_w)
 			}
 			ro := read_opts_of(&file_o, sp, nil)
-			if handled, sok, derr := sample_scan_piped_lines(&resv, &file_o, sp, o.raw_input, fe.id == .Json && fr == .Lines, false, false, ro, osink, stderr_w, alloc); handled {
+			if handled, sok, derr := sample_scan_piped_lines(&resv, &file_o, sp, o.raw_input, fe.id == .Json && fr == .Lines, false, false, ro, qw, &skipped_bad, osink, stderr_w, alloc); handled {
 				if !sok {
 					return EXIT_RUNTIME if derr else EXIT_USAGE
 				}
@@ -845,7 +887,7 @@ run_sampled_query :: proc(
 
 		is_framed := fr == .Lines || fr == .Seq || fr == .Concatenated || fe.tabular
 		if is_framed {
-			ok, derr := sample_scan_framed_records(&resv, v.data, sp, fr, ro, file_o.skip_bad, fe.tabular, file_o.dsv_in.no_header, fidx, disp, file_xml_desc, file_o.xml_arrays, stderr_w, alloc)
+			ok, derr := sample_scan_framed_records(&resv, v.data, sp, fr, ro, file_o.skip_bad, fe.tabular, file_o.dsv_in.no_header, fidx, disp, file_xml_desc, file_o.xml_arrays, qw, osink, &skipped_bad, stderr_w, alloc)
 			input_view_release(&v)
 			if !ok {
 				return EXIT_RUNTIME if derr else EXIT_USAGE
@@ -859,7 +901,7 @@ run_sampled_query :: proc(
 		doc, berr := engine.build(v.data, sp, ro, alloc)
 		if berr != nil {
 			if promoted := promote_single_framing(fe, fr); promoted == .Concatenated {
-				ok, derr := sample_scan_framed_records(&resv, v.data, sp, .Concatenated, ro, file_o.skip_bad, false, false, fidx, disp, file_xml_desc, file_o.xml_arrays, stderr_w, alloc)
+				ok, derr := sample_scan_framed_records(&resv, v.data, sp, .Concatenated, ro, file_o.skip_bad, false, false, fidx, disp, file_xml_desc, file_o.xml_arrays, qw, osink, &skipped_bad, stderr_w, alloc)
 				input_view_release(&v)
 				if !ok {
 					return EXIT_RUNTIME if derr else EXIT_USAGE
@@ -900,7 +942,10 @@ run_sampled_query :: proc(
 		for i in 0 ..< filled {
 			v, vok := build_slot_value(&resv.slots[i], &worker.h, stderr_w, alloc)
 			if !vok {
-				if o.skip_bad { continue }
+				if o.skip_bad {
+					skipped_bad += 1
+					continue
+				}
 				query.release(&worker.h, arr)
 				return EXIT_RUNTIME
 			}
@@ -941,17 +986,22 @@ run_sampled_query :: proc(
 			fcode := handle_shared_result(o, sh, {err = ee}, disp, nil, engine.spec_of_id(.Json), stderr_w, alloc)
 			return flush_and_teardown(worker, osink, stderr_w, alloc, fcode, false)
 		}
-		if tcode := finish_query_writers(worker, osink, stderr_w, alloc, flush_render = !has_open_err); tcode != EXIT_OK {
+		had_bad := skipped_bad > 0
+		if had_bad && stderr_w.procedure != nil {
+			fmt.wprintf(stderr_w, "stury: %d bad record%s skipped\n", skipped_bad, "" if skipped_bad == 1 else "s")
+		}
+		flush_end := !has_open_err && !had_bad && !(qw != nil && qw.write_failed)
+		if tcode := finish_query_writers(worker, osink, stderr_w, alloc, flush_render = flush_end); tcode != EXIT_OK {
 			if osink.failed || !out_stream_flush(osink) { return report_out_stream_error(osink, stderr_w) }
 			return tcode
 		}
 		if !out_stream_flush(osink) { return report_out_stream_error(osink, stderr_w) }
-		if has_open_err { return EXIT_USAGE }
+		if has_open_err || (qw != nil && qw.write_failed) { return EXIT_USAGE }
+		if had_bad { return EXIT_RUNTIME }
 		return finalize_shared_status(o, sh, osink, stderr_w)
 	}
 
 	has_exec_err := false
-	skipped_bad := i64(0)
 	for i in 0 ..< filled {
 		slot := &resv.slots[i]
 		v, vok := build_slot_value(slot, &worker.h, stderr_w, alloc)
@@ -1009,16 +1059,17 @@ run_sampled_query :: proc(
 		}
 	}
 
-	if skipped_bad > 0 && stderr_w.procedure != nil {
+	had_bad := skipped_bad > 0
+	if had_bad && stderr_w.procedure != nil {
 		fmt.wprintf(stderr_w, "stury: %d bad record%s skipped\n", skipped_bad, "" if skipped_bad == 1 else "s")
 	}
-	flush_end := !has_open_err && !has_exec_err && !(qw != nil && qw.write_failed)
+	flush_end := !has_open_err && !has_exec_err && !had_bad && !(qw != nil && qw.write_failed)
 	if tcode := finish_query_writers(worker, osink, stderr_w, alloc, flush_render = flush_end); tcode != EXIT_OK {
 		if osink.failed || !out_stream_flush(osink) { return report_out_stream_error(osink, stderr_w) }
 		return tcode
 	}
 	if !out_stream_flush(osink) { return report_out_stream_error(osink, stderr_w) }
-	if has_open_err { return EXIT_USAGE }
-	if has_exec_err { return EXIT_RUNTIME }
+	if has_open_err || (qw != nil && qw.write_failed) { return EXIT_USAGE }
+	if has_exec_err || had_bad { return EXIT_RUNTIME }
 	return finalize_shared_status(o, sh, osink, stderr_w)
 }

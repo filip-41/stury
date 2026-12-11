@@ -488,6 +488,9 @@ check_files_parallel :: proc(
 			if osink.failed {
 				return report_stdout_error(stderr_w, osink.io_err), has_open_err, worst, unrecorded_worst, total_bad, true, true
 			}
+			if s.code == EXIT_USAGE {
+				return EXIT_USAGE, has_open_err, worst, unrecorded_worst, total_bad, true, true
+			}
 		}
 
 		if usage_failed {

@@ -1,5 +1,6 @@
 package cli_tests
 
+import "core:os"
 import "core:strings"
 import "core:testing"
 import "stury:cli"
@@ -310,6 +311,87 @@ reservoir_sampling_across_formats_and_queries :: proc(t: ^testing.T) {
 	testing.expect_value(t, bad2.code, 2)
 	bad3 := invoke({"-n", "--sample", "5", "."}); defer run_out_destroy(&bad3)
 	testing.expect_value(t, bad3.code, 2)
+}
+
+@(test)
+sample_skip_bad_quarantine_and_parse_errors :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 1. `--sample 2 --seed 42 --skip-bad --quarantine` over 3 valid + 1 bad record:
+	//    must emit EXACTLY 2 valid records (never poisoned by bad record), write the 1 bad record
+	//    to quarantine, print skipped count summary, and exit 5.
+	mixed := "{\"id\":1}\n{bad_rec}\n{\"id\":2}\n{\"id\":3}\n"
+	mixed_p := write_tmp_file(t, dir, "mixed.ndjson", transmute([]u8)mixed); defer delete(mixed_p)
+	for seed in ([?]string{"1", "7", "42", "99", "123"}) {
+		qp := join_path(t, dir, "q_sample.ndjson"); defer delete(qp)
+		r := invoke({"--sample", "2", "--seed", seed, "--skip-bad", "--quarantine", qp, "-c", ".id", mixed_p})
+		defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 5, "seed=%s code=%d stderr=%q", seed, r.code, r.stderr)
+		out_lines := strings.split(strings.trim_right(r.stdout, "\n"), "\n")
+		defer delete(out_lines)
+		testing.expectf(t, len(out_lines) == 2, "seed=%s expected 2 valid records, got %d (%q)", seed, len(out_lines), r.stdout)
+		testing.expect(t, strings.contains(r.stderr, "1 bad record skipped"), r.stderr)
+
+		qbytes, qerr := os.read_entire_file_from_path(qp, context.allocator)
+		testing.expect(t, qerr == nil, "read sample quarantine file")
+		defer delete(qbytes)
+		qs := string(qbytes)
+		testing.expect(t, strings.contains(qs, `"record":2`) && strings.contains(qs, `"text":"{bad_rec}"`), qs)
+	}
+
+	// 2. `--sample 2 --skip-bad -s` (slurp) also preserves 2 valid records, quarantines bad record, and exits 5.
+	qp_s := join_path(t, dir, "q_sample_slurp.ndjson"); defer delete(qp_s)
+	rs := invoke({"--sample", "2", "--seed", "42", "--skip-bad", "--quarantine", qp_s, "-s", "-c", "length", mixed_p})
+	defer run_out_destroy(&rs)
+	testing.expect_value(t, rs.code, 5)
+	testing.expect_value(t, rs.stdout, "2\n")
+	testing.expect(t, strings.contains(rs.stderr, "1 bad record skipped"), rs.stderr)
+	qsb, qse := os.read_entire_file_from_path(qp_s, context.allocator)
+	testing.expect(t, qse == nil, "read slurp quarantine file")
+	defer delete(qsb)
+	testing.expect(t, strings.contains(string(qsb), `"text":"{bad_rec}"`), string(qsb))
+
+	// 3. `--sample 2` WITHOUT `--skip-bad` MUST report parse errors and exit 5 even when the bad
+	//    record appears late in the stream where reservoir skip would not select it!
+	late_sb := strings.builder_make(); defer strings.builder_destroy(&late_sb)
+	for i in 1 ..= 20 {
+		strings.write_string(&late_sb, `{"id":`)
+		buf: [16]u8
+		strings.write_string(&late_sb, int_str(buf[:], i))
+		strings.write_string(&late_sb, "}\n")
+	}
+	strings.write_string(&late_sb, "{corrupt_tail}\n")
+	late_p := write_tmp_file(t, dir, "late_bad.ndjson", transmute([]u8)strings.to_string(late_sb)); defer delete(late_p)
+
+	r_fail := invoke({"--sample", "2", "--seed", "42", "-c", ".id", late_p}); defer run_out_destroy(&r_fail)
+	testing.expect_value(t, r_fail.code, 5)
+	testing.expect_value(t, r_fail.stdout, "")
+	testing.expect(t, strings.contains(r_fail.stderr, "parse error"), r_fail.stderr)
+
+	// Also verify default (concatenated JSON) framing without `--from ndjson` on mixed input.
+	r_noskip := invoke_str({"--sample", "2", "--seed", "42", "-c", ".id"}, mixed); defer run_out_destroy(&r_noskip)
+	testing.expect_value(t, r_noskip.code, 5)
+	testing.expect(t, strings.contains(r_noskip.stderr, "parse error"), r_noskip.stderr)
+
+	// 4. Piped stdin NDJSON `--sample` with and without `--skip-bad` + `--quarantine`.
+	qp_pipe := join_path(t, dir, "q_sample_pipe.ndjson"); defer delete(qp_pipe)
+	rp_skip := invoke_pipe_stdin_async(t, {"--from", "ndjson", "--sample", "2", "--seed", "42", "--skip-bad", "--quarantine", qp_pipe, "-c", ".id"}, transmute([]u8)mixed)
+	defer run_out_destroy(&rp_skip)
+	testing.expect_value(t, rp_skip.code, 5)
+	plines := strings.split(strings.trim_right(rp_skip.stdout, "\n"), "\n"); defer delete(plines)
+	testing.expect_value(t, len(plines), 2)
+	testing.expect(t, strings.contains(rp_skip.stderr, "1 bad record skipped"), rp_skip.stderr)
+	qpb, qpe := os.read_entire_file_from_path(qp_pipe, context.allocator)
+	testing.expect(t, qpe == nil, "read piped sample quarantine file")
+	defer delete(qpb)
+	testing.expect(t, strings.contains(string(qpb), `"text":"{bad_rec}"`), string(qpb))
+
+	rp_fail := invoke_pipe_stdin_async(t, {"--from", "ndjson", "--sample", "2", "--seed", "42", "-c", ".id"}, transmute([]u8)strings.to_string(late_sb))
+	defer run_out_destroy(&rp_fail)
+	testing.expect_value(t, rp_fail.code, 5)
+	testing.expect_value(t, rp_fail.stdout, "")
+	testing.expect(t, strings.contains(rp_fail.stderr, "parse error"), rp_fail.stderr)
 }
 
 @(private = "file")
