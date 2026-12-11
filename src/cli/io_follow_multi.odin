@@ -575,7 +575,7 @@ follow_tracked_process_records :: proc(
 			if rinfo.err != nil {
 				bad_cnt^ += 1
 				adj := adjust_window_err(rinfo.err, ft.win_from)
-				follow_report_bad(qw, osink, stderr_w, ft.path, adj, ft.buf[:], ft.buf[:], 0, raw, ft.sp, ft.file_rec_no, ft.win_pos, alloc)
+				follow_report_bad(o, qw, osink, stderr_w, ft.path, adj, ft.buf[:], ft.buf[:], 0, raw, ft.sp, ft.file_rec_no, ft.win_pos, alloc)
 				continue
 			}
 			rec_line := follow_record_line(ft.win_pos, ft.buf[:], raw_hi)
@@ -595,9 +595,9 @@ follow_tracked_process_records :: proc(
 						bad_cnt^ += 1
 						adj_err, in_row := adjust_dsv_hdr_err(dberr, u64(len(ft.dsv_hdr)))
 						if in_row {
-							follow_report_bad(qw, osink, stderr_w, ft.path, adj_err, raw, ft.buf[:], u64(raw_lo), raw, ft.sp, ft.file_rec_no, ft.win_pos, alloc)
+							follow_report_bad(o, qw, osink, stderr_w, ft.path, adj_err, raw, ft.buf[:], u64(raw_lo), raw, ft.sp, ft.file_rec_no, ft.win_pos, alloc)
 						} else {
-							follow_report_bad(qw, osink, stderr_w, ft.path, adj_err, ft.dsv_hdr[:], ft.dsv_hdr[:], 0, raw, ft.sp, ft.file_rec_no, {}, alloc)
+							follow_report_bad(o, qw, osink, stderr_w, ft.path, adj_err, ft.dsv_hdr[:], ft.dsv_hdr[:], 0, raw, ft.sp, ft.file_rec_no, {}, alloc)
 						}
 						continue
 					}
@@ -628,7 +628,7 @@ follow_tracked_process_records :: proc(
 				doc, berr2 := engine.build(raw, ft.sp, ft.ro, alloc)
 				if berr2 != nil {
 					bad_cnt^ += 1
-					follow_report_bad(qw, osink, stderr_w, ft.path, berr2, raw, ft.buf[:], u64(raw_lo), raw, ft.sp, ft.file_rec_no, ft.win_pos, alloc)
+					follow_report_bad(o, qw, osink, stderr_w, ft.path, berr2, raw, ft.buf[:], u64(raw_lo), raw, ft.sp, ft.file_rec_no, ft.win_pos, alloc)
 					continue
 				}
 				if needs_provenance(o) && !ft.fe.binary {
