@@ -4,6 +4,7 @@ import "core:math"
 import "core:strconv"
 import "core:strings"
 import "stury:lib/base/spell"
+import "stury:lib/core/tape"
 import "stury:lib/query"
 
 // RFC 3339 date-times: `YYYY-MM-DDThh:mm:ss[.fraction](Z|+hh:mm|-hh:mm)` and seconds since the Unix epoch.
@@ -110,4 +111,21 @@ rfc3339_text :: proc(h: ^query.Heap, v: query.Value) -> (res: query.Value, statu
 	}
 	strings.write_byte(&out, 'Z')
 	return query.text_value(h, strings.to_string(out))
+}
+
+// Validates `text` as an RFC 3339 / TOML date-time, local date-time, local date, or local time,
+// and returns a string value tagged with its corresponding `tape.DATE_NAMES` `.Tag` fact so formats
+// with native datetime literals (such as TOML) serialize it as a native unquoted date/time value.
+date_literal_value :: proc(h: ^query.Heap, text: query.Value) -> (res: query.Value, status: query.Status) {
+	if !query.is_text(text) {
+		return query.NULL, fail_time(h, .Types, .Strings, text)
+	}
+	s := query.text_of(text)
+	dk := spell.classify_toml_datetime(s, optional_seconds = true)
+	if dk == .None {
+		return query.NULL, fail_time(h, .Parse, .Date_Literal, text)
+	}
+	sv := query.text_value(h, s) or_return
+	ov_v := query.overlay_wrap_value(h, sv) or_return
+	return query.fact_write(h, ov_v, .Tag, "", false, query.text_borrowed(tape.DATE_NAMES[tape.Date_Kind(dk)]))
 }

@@ -1104,3 +1104,237 @@ edit_slurp_lossless_formatting_and_comments :: proc(t: ^testing.T) {
 	testing.expectf(t, ry_ed.code == 0, "slurp yaml edit failed: %s", ry_ed.stderr)
 	testing.expect(t, strings.contains(ry_ed.stdout, "# file header") && strings.contains(ry_ed.stdout, "a: 1 # inline 1") && strings.contains(ry_ed.stdout, "b: 20") && strings.contains(ry_ed.stdout, "# footer"), ry_ed.stdout)
 }
+
+@(test)
+edit_multidoc_safety_edit_docs_and_diff :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	src :=
+		"---\n" +
+		"# doc 0\n" +
+		"a: 1\n" +
+		"---\n" +
+		"# doc 1\n" +
+		"b: 2\n" +
+		"---\n" +
+		"# doc 2\n" +
+		"c: 3\n"
+	mf := write_tmp_file(t, dir, "m.yaml", transmute([]u8)src); defer delete(mf)
+
+	// 1. 3-doc YAML `edit '.a = 9'` updates each doc cleanly without cross-applying or duplicating docs.
+	{
+		r := invoke({"edit", ".a = 9", mf}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout,
+			"---\n# doc 0\na: 9\n" +
+			"---\n# doc 1\nb: 2\na: 9\n" +
+			"---\n# doc 2\nc: 3\na: 9\n")
+	}
+
+	// 2. 3-doc YAML `edit 'select(.a)'` rejects with non-zero exit naming the doc index & `--edit-docs`,
+	//    and leaves `-i` file completely untouched!
+	{
+		r := invoke({"edit", "-i", "select(.a)", mf}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 5)
+		testing.expect(t, strings.contains(r.stderr, "document 1") && strings.contains(r.stderr, "--edit-docs"), r.stderr)
+		after, aerr := os.read_entire_file(mf, context.allocator); defer delete(after)
+		testing.expect_value(t, aerr, nil)
+		testing.expect_value(t, string(after), src)
+	}
+
+	// 3. Expanding a doc (`., .`) also refuses by default with non-zero exit naming doc 0 and `--edit-docs`.
+	{
+		r := invoke({"edit", "., .", mf}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 5)
+		testing.expect(t, strings.contains(r.stderr, "document 0") && strings.contains(r.stderr, "--edit-docs"), r.stderr)
+	}
+
+	// 4. 3-doc YAML `edit --edit-docs 0 '.a = 9'` edits only doc 0 and leaves docs 1 & 2 byte-for-byte untouched.
+	{
+		r := invoke({"edit", "--edit-docs", "0", ".a = 9", mf}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout,
+			"---\n# doc 0\na: 9\n" +
+			"---\n# doc 1\nb: 2\n" +
+			"---\n# doc 2\nc: 3\n")
+	}
+
+	// 5. `--edit-docs` range/list (`0,2` and `1-2`) and out-of-range refusal leaving `-i` untouched.
+	{
+		r := invoke({"edit", "--edit-docs", "0,2", ".x = 7", mf}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout,
+			"---\n# doc 0\na: 1\nx: 7\n" +
+			"---\n# doc 1\nb: 2\n" +
+			"---\n# doc 2\nc: 3\nx: 7\n")
+
+		r_oob := invoke({"edit", "-i", "--edit-docs", "5", ".a = 9", mf}); defer run_out_destroy(&r_oob)
+		testing.expect_value(t, r_oob.code, 5)
+		testing.expect(t, strings.contains(r_oob.stderr, "out of range"), r_oob.stderr)
+		after, _ := os.read_entire_file(mf, context.allocator); defer delete(after)
+		testing.expect_value(t, string(after), src)
+	}
+
+	// 6. 3-doc YAML `edit --edit-docs all 'select(.a)'` succeeds when explicitly opted in,
+	//    and `--diff` loudly flags the doc-count change (`documents: 3 -> 1` and `documents: 3 -> 0`).
+	{
+		r := invoke({"edit", "--edit-docs", "all", "select(.a)", mf}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "---\n# doc 0\na: 1\n")
+
+		rd := invoke({"edit", "--edit-docs", "all", "--diff", "select(.a)", mf}); defer run_out_destroy(&rd)
+		testing.expect_value(t, rd.code, 0)
+		testing.expect(t, strings.contains(rd.stdout, "documents: 3 -> 1"), rd.stdout)
+		testing.expect(t, strings.contains(rd.stderr, "documents: 3 -> 1"), rd.stderr)
+		testing.expect(t, strings.contains(rd.stdout, "- .[1]:"), rd.stdout)
+		testing.expect(t, strings.contains(rd.stdout, "- .[2]:"), rd.stdout)
+
+		rd0 := invoke({"edit", "--edit-docs", "all", "--diff", "select(.missing)", mf}); defer run_out_destroy(&rd0)
+		testing.expect_value(t, rd0.code, 0)
+		testing.expect(t, strings.contains(rd0.stdout, "documents: 3 -> 0"), rd0.stdout)
+		testing.expect(t, strings.contains(rd0.stderr, "documents: 3 -> 0"), rd0.stderr)
+	}
+
+	// 7. Concatenated JSON enforces the same 1-to-1 safety and honors `--edit-docs 0` and `--edit-docs all --diff`.
+	{
+		j3 := "{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n"
+		rj_ref := invoke_str({"edit", "select(.a)"}, j3); defer run_out_destroy(&rj_ref)
+		testing.expect_value(t, rj_ref.code, 5)
+		testing.expect(t, strings.contains(rj_ref.stderr, "document 1") && strings.contains(rj_ref.stderr, "--edit-docs"), rj_ref.stderr)
+
+		rj0 := invoke_str({"edit", "--edit-docs", "0", ".a = 9"}, j3); defer run_out_destroy(&rj0)
+		testing.expect_value(t, rj0.code, 0)
+		testing.expect_value(t, rj0.stdout, "{\"a\":9}\n{\"b\":2}\n{\"c\":3}\n")
+
+		rjd := invoke_str({"edit", "--edit-docs", "all", "--diff", "select(.a)"}, j3); defer run_out_destroy(&rjd)
+		testing.expect_value(t, rjd.code, 0)
+		testing.expect(t, strings.contains(rjd.stdout, "documents: 3 -> 1"), rjd.stdout)
+		testing.expect(t, strings.contains(rjd.stderr, "documents: 3 -> 1"), rjd.stderr)
+	}
+
+	// 8. CLI flag validation, help, and completions for `--edit-docs`.
+	{
+		for bad in ([?][]string{
+			{"fmt", "--edit-docs", "0"},
+			{"edit", "--edit-docs", "bad", ".", mf},
+			{"edit", "--edit-docs", "2-1", ".", mf},
+			{"edit", "--edit-docs", "all", "-s", ".", mf},
+			{"edit", "--edit-docs", "all", "-R", ".", mf},
+		}) {
+			rb := invoke(bad); defer run_out_destroy(&rb)
+			testing.expectf(t, rb.code == 2, "expected exit 2 for %v, got %d (%s)", bad, rb.code, rb.stderr)
+		}
+		rh := invoke({"help", "edit"}); defer run_out_destroy(&rh)
+		testing.expect_value(t, rh.code, 0)
+		testing.expect(t, strings.contains(rh.stdout, "--edit-docs"), rh.stdout)
+	}
+}
+
+@(test)
+edit_toml_native_datetime_and_date_builtin :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	src :=
+		"# timestamps\n" +
+		"d = 1979-05-27T07:32:00Z\n" +
+		"ld = 1979-05-27\n" +
+		"ldt = 1979-05-27T07:32:00\n" +
+		"lt = 07:32:00\n" +
+		"name = \"app\"\n"
+	tf := write_tmp_file(t, dir, "t.toml", transmute([]u8)src); defer delete(tf)
+
+	// 1. Updating existing TOML datetime fields with valid RFC 3339 / TOML strings keeps native unquoted literals.
+	{
+		r := invoke({"edit", `.d = "2020-01-01T00:00:00Z" | .ld = "2020-01-02" | .ldt = "2020-01-02T08:09:10" | .lt = "09:10:11"`, tf})
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout,
+			"# timestamps\n" +
+			"d = 2020-01-01T00:00:00Z\n" +
+			"ld = 2020-01-02\n" +
+			"ldt = 2020-01-02T08:09:10\n" +
+			"lt = 09:10:11\n" +
+			"name = \"app\"\n")
+	}
+
+	// 2. Replacing a TOML datetime with a non-date string quotes it cleanly; `.@tag = null` also quotes.
+	{
+		r := invoke({"edit", `.d = "not-a-date" | .ld = "2020-01-02" | .ld.@tag = null`, tf})
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect(t, strings.contains(r.stdout, "d = \"not-a-date\"\n"), r.stdout)
+		testing.expect(t, strings.contains(r.stdout, "ld = \"2020-01-02\"\n"), r.stdout)
+	}
+
+	// 3. `date("...")` jq builtin constructs native unquoted TOML datetimes on new or previously non-date keys.
+	{
+		r := invoke({"edit", `.created = date("2020-01-01T00:00:00Z") | .day = date("2020-01-02") | .name = date("08:15:00")`, tf})
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect(t, strings.contains(r.stdout, "created = 2020-01-01T00:00:00Z\n"), r.stdout)
+		testing.expect(t, strings.contains(r.stdout, "day = 2020-01-02\n"), r.stdout)
+		testing.expect(t, strings.contains(r.stdout, "name = 08:15:00\n"), r.stdout)
+
+		// Also works in query `--to toml`.
+		rq := invoke({"--to", "toml", `.created = date("2020-01-01T00:00:00Z")`, tf})
+		defer run_out_destroy(&rq)
+		testing.expect_value(t, rq.code, 0)
+		testing.expect(t, strings.contains(rq.stdout, "created = 2020-01-01T00:00:00Z\n"), rq.stdout)
+	}
+
+	// 4. Invalid dates passed to `date(...)` fail cleanly and leave `-i` untouched.
+	{
+		rbad := invoke({"edit", "-i", `.created = date("2020-02-30")`, tf})
+		defer run_out_destroy(&rbad)
+		testing.expect_value(t, rbad.code, 5)
+		testing.expect(t, strings.contains(rbad.stderr, "not a valid"), rbad.stderr)
+		after, _ := os.read_entire_file(tf, context.allocator); defer delete(after)
+		testing.expect_value(t, string(after), src)
+	}
+}
+
+@(test)
+edit_yaml_reflow_unshare_visibility :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	src :=
+		"defaults: &def\n" +
+		"  x: 1\n" +
+		"  y: 2\n" +
+		"service:\n" +
+		"  cfg: *def\n"
+
+	// 1. Editing through an alias under `--reflow` emits an unshare diagnostic note on stderr,
+	//    and `--reflow --diff` surfaces it in both diff stdout and stderr.
+	{
+		r := invoke_str({"--from", "yaml", "edit", "--reflow", ".service.cfg.x = 9"}, src)
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect(t, strings.contains(r.stderr, "unshared") && strings.contains(r.stderr, "*def") && strings.contains(r.stderr, ".service.cfg"), r.stderr)
+
+		rd := invoke_str({"--from", "yaml", "edit", "--reflow", "--diff", ".service.cfg.x = 9"}, src)
+		defer run_out_destroy(&rd)
+		testing.expect_value(t, rd.code, 0)
+		testing.expect(t, strings.contains(rd.stdout, "# unshared") && strings.contains(rd.stdout, "*def") && strings.contains(rd.stdout, ".service.cfg"), rd.stdout)
+		testing.expect(t, strings.contains(rd.stderr, "unshared") && strings.contains(rd.stderr, "*def"), rd.stderr)
+	}
+
+	// 2. Unsharing an anchor definition (`del(.defaults)` or `.defaults.x = 9`) reports the anchor and target path.
+	{
+		rd := invoke_str({"--from", "yaml", "edit", "--reflow", "--diff", "del(.defaults)"}, src)
+		defer run_out_destroy(&rd)
+		testing.expect_value(t, rd.code, 0)
+		testing.expect(t, strings.contains(rd.stdout, "# unshared anchor &def at .defaults") && strings.contains(rd.stdout, ".service.cfg"), rd.stdout)
+		testing.expect(t, strings.contains(rd.stderr, "unshared anchor &def at .defaults"), rd.stderr)
+	}
+
+	// 3. `--edit-anchors` (editing `&def` in place without unsharing) emits no unshare note.
+	{
+		rea := invoke_str({"--from", "yaml", "edit", "--edit-anchors", ".defaults.x = 9"}, src)
+		defer run_out_destroy(&rea)
+		testing.expect_value(t, rea.code, 0)
+		testing.expect_value(t, rea.stderr, "")
+	}
+}

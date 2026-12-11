@@ -69,6 +69,7 @@ Time_Fault :: enum u8 {
 	Failure, // the formatted text is empty or too long
 	Rfc3339, // `a` is no RFC 3339 date-time
 	Years, // the instant is outside the years 0000 to 9999
+	Date_Literal, // `a` is not a valid RFC 3339 / TOML date, time, or date-time
 }
 
 @(private, cold)

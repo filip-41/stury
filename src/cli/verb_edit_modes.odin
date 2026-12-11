@@ -281,6 +281,34 @@ yaml_has_doc_start :: proc(b: []u8) -> bool {
 	return false
 }
 
+@(private)
+// Reports whether YAML bytes end with an explicit document-end marker (`...`), ignoring trailing whitespace/comments.
+yaml_ends_with_doc_end :: proc(b: []u8) -> bool {
+	end := len(b)
+	for end > 0 {
+		ls := bytes.last_index_byte(b[:end], '\n') + 1
+		line := b[ls:end]
+		if len(line) > 0 && line[len(line) - 1] == '\r' { line = line[:len(line) - 1] }
+		if len(line) == 0 {
+			if ls == 0 { break }
+			end = ls - 1
+			continue
+		}
+		i := 0
+		for i < len(line) && (line[i] == ' ' || line[i] == '\t') { i += 1 }
+		if i == len(line) || line[i] == '#' {
+			if ls == 0 { break }
+			end = ls - 1
+			continue
+		}
+		if len(line) >= 3 && line[0] == '.' && line[1] == '.' && line[2] == '.' {
+			return len(line) == 3 || line[3] == ' ' || line[3] == '\t'
+		}
+		return false
+	}
+	return false
+}
+
 @(private = "file")
 Slurp_Src :: struct {
 	inp:  query.Value,
@@ -351,6 +379,9 @@ edit_slurp_records :: proc(
 	any_out, last_falsy: ^bool,
 	alloc: runtime.Allocator,
 	ci_rep: ^CI_Report = nil,
+	unshared_out: ^[dynamic]engine.Edit_Unshare_Event = nil,
+	in_docs_out: ^int = nil,
+	out_docs_out: ^int = nil,
 ) -> (edited: []u8, halted: bool, code: int) {
 	ev: Edit_Eval_Ctx
 	if !edit_eval_ctx_init(&ev, o, sh, worker, disp, alloc) { return nil, false, EXIT_RUNTIME }
@@ -500,6 +531,7 @@ edit_slurp_records :: proc(
 				delete(msg, alloc)
 				return nil, false, EXIT_RUNTIME
 			}
+			edit_append_unshared(unshared_out, cres.unshared, alloc)
 			out_bytes := cres.bytes
 			cres.bytes = nil
 			engine.destroy_commit_result(&cres)
@@ -599,6 +631,8 @@ edit_slurp_records :: proc(
 		}
 	}
 
+	if in_docs_out != nil { in_docs_out^ = len(srcs) }
+	if out_docs_out != nil { out_docs_out^ = len(parts) }
 	keep = true
 	return out[:], false, EXIT_OK
 }

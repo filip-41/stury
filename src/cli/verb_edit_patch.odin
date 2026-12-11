@@ -165,6 +165,7 @@ patch_one_doc :: proc(
 	place_src: []u8 = nil,
 	place_off: u64 = 0,
 	dropped_out: ^tape.Facts = nil,
+	unshared_out: ^[dynamic]engine.Edit_Unshare_Event = nil,
 ) -> (out: []u8, code: int) {
 	no_snip := len(file_o.redact_paths) > 0
 	doc, berr := engine.build(src, sp, ro, alloc)
@@ -216,6 +217,7 @@ patch_one_doc :: proc(
 			delete(msg, alloc)
 			return nil, EXIT_RUNTIME
 		}
+		edit_append_unshared(unshared_out, cres.unshared, alloc)
 		cloned, cl_err := slice.clone(cres.bytes, alloc)
 		engine.destroy_commit_result(&cres)
 		if cl_err != nil {
@@ -394,6 +396,8 @@ run_edit_patch :: proc(
 		file_dropped: tape.Facts
 		edited: []u8
 		defer if !skip_rel { delete(edited, alloc) }
+		unshared := make([dynamic]engine.Edit_Unshare_Event, alloc)
+		defer if !skip_rel { edit_destroy_unshared(&unshared, alloc) }
 
 		need_single_doc := true
 		is_rec_stream := !e.tabular && (fr == .Lines || fr == .Seq)
@@ -405,6 +409,13 @@ run_edit_patch :: proc(
 				continue
 			}
 			defer delete(recs)
+			if bad_idx, ok_b := edit_docs_check_bounds(&file_o, len(recs)); !ok_b {
+				msg := fmt.aprintf("document index %d out of range (file has %d %s)", bad_idx, len(recs), "document" if len(recs) == 1 else "documents", allocator = alloc)
+				edit_fail_msg(ci_ptr, stderr_w, disp, "stury: edit", msg)
+				delete(msg, alloc)
+				worst = max(worst, EXIT_RUNTIME)
+				continue
+			}
 			if is_rec_stream || len(recs) > 1 {
 				need_single_doc = false
 				out_e := e
@@ -420,11 +431,25 @@ run_edit_patch :: proc(
 					doc_failed := false
 					for spn, doc_idx in recs {
 						rec := src[spn.lo:spn.end]
-						pb, pcode := patch_one_doc(o, &file_o, rec, sp, ro, patch_doc, is_merge, same_fmt, file_eopts, file_yopts, disp, stderr_w, ci_ptr, &any_out, &last_falsy, alloc, src, spn.lo, &file_dropped)
-						if pcode != EXIT_OK {
-							doc_failed = true
-							worst = max(worst, pcode)
-							break
+						pb: []u8
+						if !edit_docs_includes(&file_o, doc_idx) {
+							cl_err: runtime.Allocator_Error
+							pb, cl_err = slice.clone(rec, alloc)
+							if cl_err != nil {
+								fmt.wprintln(stderr_w, "stury: error: out of memory")
+								doc_failed = true
+								worst = max(worst, EXIT_RUNTIME)
+								break
+							}
+							any_out = true
+						} else {
+							pcode: int
+							pb, pcode = patch_one_doc(o, &file_o, rec, sp, ro, patch_doc, is_merge, same_fmt, file_eopts, file_yopts, disp, stderr_w, ci_ptr, &any_out, &last_falsy, alloc, src, spn.lo, &file_dropped, &unshared)
+							if pcode != EXIT_OK {
+								doc_failed = true
+								worst = max(worst, pcode)
+								break
+							}
 						}
 						if _, aerr := append(&outs, Edit_Part{span_idx = doc_idx, bytes = pb}); aerr != nil {
 							delete(pb, alloc)
@@ -449,14 +474,31 @@ run_edit_patch :: proc(
 					doc_failed := false
 					for spn, doc_idx in recs {
 						rec := src[spn.lo:spn.end]
-						pb, pcode := patch_one_doc(o, &file_o, rec, sp, ro, patch_doc, is_merge, same_fmt, file_eopts, file_yopts, disp, stderr_w, ci_ptr, &any_out, &last_falsy, alloc, src, spn.lo, &file_dropped)
+						if same_fmt && !edit_docs_includes(&file_o, doc_idx) {
+							any_out = true
+							if out_e.family == .Yaml && doc_idx > 0 {
+								if len(out) > 0 && out[len(out) - 1] != '\n' { append(&out, '\n') }
+								if !yaml_has_doc_start(rec) && !yaml_ends_with_doc_end(out[:]) {
+									append(&out, "---\n")
+								}
+							}
+							append(&out, ..rec)
+							if !out_e.binary && doc_idx + 1 < len(recs) && len(rec) > 0 && rec[len(rec) - 1] != '\n' {
+								append(&out, '\n')
+							}
+							continue
+						}
+						pb, pcode := patch_one_doc(o, &file_o, rec, sp, ro, patch_doc, is_merge, same_fmt, file_eopts, file_yopts, disp, stderr_w, ci_ptr, &any_out, &last_falsy, alloc, src, spn.lo, &file_dropped, &unshared)
 						if pcode != EXIT_OK {
 							doc_failed = true
 							worst = max(worst, pcode)
 							break
 						}
-						if out_e.family == .Yaml && doc_idx > 0 && !yaml_has_doc_start(pb) {
-							append(&out, "---\n")
+						if out_e.family == .Yaml && doc_idx > 0 {
+							if len(out) > 0 && out[len(out) - 1] != '\n' { append(&out, '\n') }
+							if !yaml_has_doc_start(pb) && !yaml_ends_with_doc_end(out[:]) {
+								append(&out, "---\n")
+							}
 						}
 						append(&out, ..pb)
 						need_nl := !out_e.binary && (len(pb) == 0 || pb[len(pb) - 1] != '\n')
@@ -464,13 +506,23 @@ run_edit_patch :: proc(
 						if need_nl { append(&out, '\n') }
 					}
 					if doc_failed { continue }
+					if same_fmt && len(recs) > 0 && recs[len(recs) - 1].end < u64(len(src)) {
+						append(&out, ..src[recs[len(recs) - 1].end:])
+					}
 					keep = true
 					edited = out[:]
 				}
 			}
 		}
 		if need_single_doc {
-			ed, pcode := patch_one_doc(o, &file_o, src, sp, ro, patch_doc, is_merge, same_fmt, file_eopts, file_yopts, disp, stderr_w, ci_ptr, &any_out, &last_falsy, alloc, dropped_out = &file_dropped)
+			if bad_idx, ok_b := edit_docs_check_bounds(&file_o, 1); !ok_b {
+				msg := fmt.aprintf("document index %d out of range (file has 1 document)", bad_idx, allocator = alloc)
+				edit_fail_msg(ci_ptr, stderr_w, disp, "stury: edit", msg)
+				delete(msg, alloc)
+				worst = max(worst, EXIT_RUNTIME)
+				continue
+			}
+			ed, pcode := patch_one_doc(o, &file_o, src, sp, ro, patch_doc, is_merge, same_fmt, file_eopts, file_yopts, disp, stderr_w, ci_ptr, &any_out, &last_falsy, alloc, dropped_out = &file_dropped, unshared_out = &unshared)
 			if pcode != EXIT_OK {
 				worst = max(worst, pcode)
 				continue
@@ -480,8 +532,12 @@ run_edit_patch :: proc(
 		if ci_ptr == nil && file_dropped != {} {
 			write_dropped_facts_note(stderr_w, disp, file_dropped)
 		}
+		edit_emit_unshare_notes(unshared[:], disp, stderr_w, ci_ptr, alloc)
 
 		if file_o.diff_preview {
+			if !edit_emit_unshare_diff(unshared[:], osink, alloc) {
+				return report_stdout_error(stderr_w, osink.io_err)
+			}
 			if file_o.to_render != .None {
 				if !write_unified_diff(osink, disp, src, edited, e.binary, alloc, o.budget.memory) {
 					if osink.failed { return report_stdout_error(stderr_w, osink.io_err) }

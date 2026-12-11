@@ -48,6 +48,7 @@ flag_value_hint :: proc "contextless" (f: Comp_Flag) -> string {
 		case "package":    return "<name>"
 		case "root":       return "<name>"
 		case "xpath-ns":   return "<p=uri>"
+		case "edit-docs":  return "<spec>"
 		}
 		return "<val>"
 	}
@@ -208,7 +209,7 @@ root_flag_group :: proc "contextless" (f: Comp_Flag) -> Root_Help_Group {
 	     "report", "redact", "baseline", "update-baseline", "no-baseline", "baseline-root",
 	     "max-errors", "old-schema", "new-schema", "explain-config":
 		return .Checks_CI
-	case "in-place", "recursive", "yes", "check", "diff", "reflow", "edit-anchors",
+	case "in-place", "recursive", "yes", "check", "diff", "reflow", "edit-anchors", "edit-docs",
 	     "patch", "merge-patch", "emit-patch", "emit-merge-patch", "json",
 	     "set", "position", "key", "shape", "compat", "ranges", "filter",
 	     "count", "invalid", "comments", "package":
@@ -424,7 +425,8 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 		return write_scope_flags(w, .Fmt, eff_w)
 	case .Edit:
 		if !write_wrapped_lines(w, HELP_EDIT_HEAD, eff_w) { return false }
-		return write_scope_flags(w, .Edit, eff_w)
+		if !write_scope_flags(w, .Edit, eff_w) { return false }
+		return write_wrapped_lines(w, HELP_EDIT_FOOT, eff_w)
 	case .Diff:
 		if !write_wrapped_lines(w, HELP_DIFF_HEAD, eff_w) { return false }
 		if !write_scope_flags(w, .Diff, eff_w) { return false }
@@ -524,6 +526,13 @@ HELP_FMT_HEAD :: "Usage: stury fmt [options] [file...]\n"
 @(private = "file")
 HELP_EDIT_HEAD :: `Usage: stury edit [options] <jq filter> [file...]
        stury edit [options] --patch <file> | --merge-patch <file> [file...]
+`
+
+@(private = "file")
+HELP_EDIT_FOOT :: `Notes:
+  On multi-document streams (YAML '---', concatenated JSON), edit runs per document and refuses if any document yields != 1 output.
+  Pass --edit-docs N (or A-B,C) to edit only selected 0-based documents while leaving others byte-for-byte untouched, or --edit-docs all to allow dropping/expanding documents.
+  Use date("...") in jq filters to construct native TOML date/time literals.
 `
 
 @(private = "file")

@@ -105,7 +105,8 @@ mark_reachable_usage :: proc(prog: ^Program) {
 			}
 			if n.builtin.fn == v_fact_step || n.builtin.fn == v_attribute_step ||
 			   n.builtin.op == .Getpath || n.builtin.op == .Css ||
-			   n.builtin.fn == v_setpath || n.builtin.fn == v_delpaths {
+			   n.builtin.fn == v_setpath || n.builtin.fn == v_delpaths ||
+			   n.builtin.name == "date" {
 				prog.uses_facts = true
 			}
 		} else if n.kind == .Index && could_be_fact_key(n.b) {

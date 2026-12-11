@@ -49,6 +49,9 @@ compose_walk :: proc(cx: ^Cx, root: Handle) -> Edit_Error {
 				if !cx.opts.reflow {
 					return edit.refuse(.Alias_Edit_Requires_Reflow, "editing through a YAML alias requires reflow", bn, cx.lo[bn])
 				}
+				aname := alias_target_name(cx, u32(bn))
+				apath := yaml_node_path(cx, u32(bn)) or_return
+				record_unshare(cx, aname, apath, "unshared alias into standalone node") or_return
 				emit_yaml_reflow(cx, h, u32(bn)) or_return
 				continue
 			}
@@ -68,6 +71,8 @@ compose_walk :: proc(cx: ^Cx, root: Handle) -> Edit_Error {
 					return edit.refuse(.Alias_Edit_Requires_Reflow, "editing a YAML mapping with active merge keys (<<) requires reflow", bn, cx.lo[bn])
 				}
 				if n.state == .Replaced {
+					mpath := yaml_node_path(cx, u32(bn)) or_return
+					record_unshare(cx, "<<", mpath, "expanded merge key into standalone mapping") or_return
 					before_len := len(cx.splices)
 					apply_replace(cx, h, n) or_return
 					for i in before_len ..< len(cx.splices) { cx.splices[i].flags += {.Rewritten} }

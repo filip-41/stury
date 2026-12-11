@@ -140,9 +140,15 @@ mat_emit_facts :: proc(cx: ^Mat_Cx, n: ^Edit_Node, has_n: bool, bn, out_node: ta
 				docbuf.append_style(&cx.buf, out_node, st) or_return
 			}
 		}
-		if !replaced_val && !emitted_tag && .Tag not_in override_kinds && !(is_root_val && .Skip_Root_Tags in opts.flags) {
+		if !emitted_tag && .Tag not_in override_kinds && !(is_root_val && .Skip_Root_Tags in opts.flags) {
 			if date := tape.date_kind(base, bn); date != .None {
-				docbuf.append_fact(&cx.buf, out_node, .Tag, transmute([]u8)tape.DATE_NAMES[date]) or_return
+				if !replaced_val {
+					docbuf.append_fact(&cx.buf, out_node, .Tag, transmute([]u8)tape.DATE_NAMES[date]) or_return
+				} else if has_n && n.val.kind == .String && .Style not_in override_kinds && extra_style == .None {
+					if dk := spell.classify_toml_datetime(n.val.text, optional_seconds = true); dk != .None {
+						docbuf.append_fact(&cx.buf, out_node, .Tag, transmute([]u8)tape.DATE_NAMES[tape.Date_Kind(dk)]) or_return
+					}
+				}
 			}
 		}
 	}

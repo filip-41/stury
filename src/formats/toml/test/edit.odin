@@ -1794,3 +1794,103 @@ toml_edit_empty_array_of_tables_keeps_key :: proc(t: ^testing.T) {
 		testing.expect(t, rebuilt.nodes[bn].kind == .Array && tape.child_count(&rebuilt, bn, rebuilt.nodes[bn]) == 0)
 	}
 }
+
+@(test)
+toml_edit_preserves_native_datetime_literals :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	src := transmute([]u8)string(
+		"odt = 1979-05-27T07:32:00Z\n" +
+		"ldt = 1979-05-27T07:32:00\n" +
+		"ld = 1979-05-27\n" +
+		"lt = 07:32:00\n" +
+		"str = \"1979-05-27\"\n" +
+		"[tbl]\n" +
+		"x = 1\n",
+	)
+
+	// 1. In-place string replacements onto existing TOML datetime nodes stay unquoted native literals;
+	// non-date strings quote cleanly; plain string targets stay quoted.
+	{
+		doc, berr := toml.build(src, .Toml_1_1, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov)
+		_, e1 := edit.set_path(&ov, {tape.Name("odt")}, edit.val_string("2020-01-01T00:00:00Z"))
+		_, e2 := edit.set_path(&ov, {tape.Name("ldt")}, edit.val_string("2020-01-02T03:04:05"))
+		_, e3 := edit.set_path(&ov, {tape.Name("ld")}, edit.val_string("2020-01-03"))
+		_, e4 := edit.set_path(&ov, {tape.Name("lt")}, edit.val_string("12:34:56"))
+		_, e5 := edit.set_path(&ov, {tape.Name("str")}, edit.val_string("2020-01-04"))
+		testing.expect(t, e1 == nil && e2 == nil && e3 == nil && e4 == nil && e5 == nil)
+
+		res, cerr := toml.commit(&ov, .Toml_1_1, {}, alloc)
+		testing.expectf(t, cerr == nil, "datetime splice failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+
+		got := string(res.bytes)
+		testing.expect(t, strings.contains(got, "odt = 2020-01-01T00:00:00Z\n"), got)
+		testing.expect(t, strings.contains(got, "ldt = 2020-01-02T03:04:05\n"), got)
+		testing.expect(t, strings.contains(got, "ld = 2020-01-03\n"), got)
+		testing.expect(t, strings.contains(got, "lt = 12:34:56\n"), got)
+		testing.expect(t, strings.contains(got, "str = \"2020-01-04\"\n"), got)
+
+		chk, cerr2 := toml.build(res.bytes, .Toml_1_1, {}, alloc)
+		testing.expect_value(t, cerr2, nil)
+		defer tape.destroy_document(&chk)
+		r := tape.Reader{doc = &chk}
+		for c in ([?]struct { name: string, kind: toml.Date_Kind }{
+			{"odt", .Datetime}, {"ldt", .Local_Datetime}, {"ld", .Local_Date}, {"lt", .Local_Time}, {"str", .None},
+		}) {
+			ni, p := tape.member(r, tape.ROOT, c.name)
+			testing.expect_value(t, p, tape.Presence.Found)
+			testing.expect_value(t, toml.date_kind(&chk, ni), c.kind)
+		}
+	}
+
+	// 2. Non-date string replacement onto a datetime node quotes cleanly; explicit `.Tag` deletion also quotes.
+	{
+		doc, berr := toml.build(src, .Toml_1_1, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov)
+		_, e1 := edit.set_path(&ov, {tape.Name("odt")}, edit.val_string("not-a-date"))
+		lh, e2 := edit.set_path(&ov, {tape.Name("ld")}, edit.val_string("2020-01-03"))
+		e3 := edit.del_fact(&ov, lh, .Tag)
+		testing.expect(t, e1 == nil && e2 == nil && e3 == nil)
+
+		res, cerr := toml.commit(&ov, .Toml_1_1, {}, alloc)
+		testing.expectf(t, cerr == nil, "datetime fallback failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		got := string(res.bytes)
+		testing.expect(t, strings.contains(got, "odt = \"not-a-date\"\n"), got)
+		testing.expect(t, strings.contains(got, "ld = \"2020-01-03\"\n"), got)
+	}
+
+	// 3. Full-document reflow preserves updated native datetime literals too.
+	{
+		doc, berr := toml.build(src, .Toml_1_1, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov)
+		_, e1 := edit.set_path(&ov, {tape.Name("odt")}, edit.val_string("2025-06-01T12:00:00Z"))
+		_, e2 := edit.set_path(&ov, {tape.Name("tbl")}, edit.val_int(99))
+		testing.expect(t, e1 == nil && e2 == nil)
+
+		res, cerr := toml.commit(&ov, .Toml_1_1, {reflow = true}, alloc)
+		testing.expectf(t, cerr == nil, "datetime reflow failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		got := string(res.bytes)
+		testing.expect(t, strings.contains(got, "odt = 2025-06-01T12:00:00Z\n"), got)
+		testing.expect(t, strings.contains(got, "tbl = 99\n"), got)
+	}
+}

@@ -146,6 +146,7 @@ toml_spell_value :: proc(
 	tag: string,
 	scratch: runtime.Allocator,
 	base_node := tape.NO_NODE,
+	tag_deleted := false,
 ) -> edit.Error {
 	n: ^edit.Edit_Node
 	kind: tape.Kind
@@ -260,6 +261,17 @@ toml_spell_value :: proc(
 		case .String:
 			if !kernel.utf8_valid(transmute([]u8)n.val.text) {
 				return edit.refuse(.Unspellable_Value, "TOML string must be valid UTF-8", ref_base)
+			}
+			// Preserve native unquoted TOML datetime literal when updating an existing TOML date/time node
+			// with a valid TOML date/time string, unless `.@tag` was explicitly deleted or a quoting style was requested.
+			if style == .None && !tag_deleted && n.base != tape.NO_NODE && tape.date_kind(ov.base, n.base) != .None {
+				b := transmute([]u8)n.val.text
+				if datetime_starts(b, 0) {
+					if end, _, v := scan_datetime(b, 0, spec == .Toml_1_1); v == 0 && end == len(b) {
+						append(out, n.val.text) or_return
+						return nil
+					}
+				}
 			}
 			if wrote := spell_toml_styled_string(out, n.val.text, eff_style, true) or_return; wrote {
 				return nil

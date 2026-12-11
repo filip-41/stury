@@ -1,6 +1,7 @@
 package edit
 
 import "base:runtime"
+import "core:strings"
 import "stury:lib/core/tape"
 
 // Errors, refusal groups, commit options, and splice descriptors for `lib/ops/edit`.
@@ -133,13 +134,58 @@ Splice_Record :: struct {
 	full_rewalk:  bool,
 }
 
-// Output of `commit`: the edited bytes, dropped fact kinds, any reflow-rewritten output ranges, and splice records
-// for incremental tape splicing.
+// One anchor/alias unshare event performed under `Options.reflow = true` (e.g. YAML anchor/alias unsharing).
+Unshare_Event :: struct {
+	anchor: string, // anchor name without `&`/`*` (or `<<` for merge-key expansion)
+	path:   string, // jq-style path to the unshared node (e.g. `.web`, `.defaults`, `.items[0]`)
+	detail: string, // human-readable summary of how the node was unshared
+}
+
+// Clones `src` unshare events into `allocator`.
+@(require_results)
+clone_unshare_events :: proc(src: []Unshare_Event, allocator: runtime.Allocator) -> (out: []Unshare_Event, err: runtime.Allocator_Error) {
+	if len(src) == 0 {
+		return nil, nil
+	}
+	res := make([]Unshare_Event, len(src), allocator) or_return
+	filled := 0
+	ok := false
+	defer if !ok {
+		for u in res[:filled] {
+			delete(u.anchor, allocator)
+			delete(u.path, allocator)
+			delete(u.detail, allocator)
+		}
+		delete(res, allocator)
+	}
+	for u, i in src {
+		a := strings.clone(u.anchor, allocator) or_return
+		p, perr := strings.clone(u.path, allocator)
+		if perr != nil {
+			delete(a, allocator)
+			return nil, perr
+		}
+		d, derr := strings.clone(u.detail, allocator)
+		if derr != nil {
+			delete(a, allocator)
+			delete(p, allocator)
+			return nil, derr
+		}
+		res[i] = {anchor = a, path = p, detail = d}
+		filled = i + 1
+	}
+	ok = true
+	return res, nil
+}
+
+// Output of `commit`: the edited bytes, dropped fact kinds, any reflow-rewritten output ranges, splice records
+// for incremental tape splicing, and any anchor/alias unshare events performed under `--reflow`.
 Commit_Result :: struct {
 	bytes:     []u8,
 	dropped:   tape.Facts,
 	rewritten: []Byte_Range,
 	splices:   []Splice_Record,
+	unshared:  []Unshare_Event,
 	allocator: runtime.Allocator,
 }
 
@@ -152,6 +198,12 @@ destroy_commit_result :: proc(res: ^Commit_Result) {
 		delete(res.bytes, res.allocator)
 		delete(res.rewritten, res.allocator)
 		delete(res.splices, res.allocator)
+		for u in res.unshared {
+			delete(u.anchor, res.allocator)
+			delete(u.path, res.allocator)
+			delete(u.detail, res.allocator)
+		}
+		delete(res.unshared, res.allocator)
 	}
 	res^ = {}
 }

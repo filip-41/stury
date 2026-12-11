@@ -310,6 +310,7 @@ Text_Composer :: struct {
 	struct_emit:        proc(user: rawptr, ov: ^Overlay, doc: ^tape.Document, eol: string, splices: ^[dynamic]Splice, dropped: ^tape.Facts, scratch: runtime.Allocator) -> Error,
 	on_splice_error:    proc(user: rawptr, serr: Error, allocator: runtime.Allocator) -> (Commit_Result, Error),
 	frag_check:         proc(user: rawptr, out: []u8, recs: []Splice_Record, scratch: runtime.Allocator) -> (need_full: bool, err: Error),
+	collect_unshared:   proc(user: rawptr) -> []Unshare_Event,
 	user:               rawptr,
 }
 
@@ -386,7 +387,11 @@ run_text_commit :: proc(ov: ^Overlay, tc: ^Text_Composer, opts: Options, allocat
 			}
 		}
 	}
-	return Commit_Result{bytes = out, dropped = dropped, rewritten = rew, splices = recs, allocator = allocator}, nil
+	unshared: []Unshare_Event
+	if tc.collect_unshared != nil {
+		unshared = clone_unshare_events(tc.collect_unshared(tc.user), allocator) or_return
+	}
+	return Commit_Result{bytes = out, dropped = dropped, rewritten = rew, splices = recs, unshared = unshared, allocator = allocator}, nil
 }
 
 @(require_results)

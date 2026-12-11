@@ -221,6 +221,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"diff",            "d", "Preview changes without modifying files", .None, {.Fmt, .Edit}, false, false},
 	{"reflow",          "",  "Reflow layout on edit conflicts or alias unshare", .None, {.Edit}, false, false},
 	{"edit-anchors",    "",  "Edit YAML anchor definitions in place so aliases follow", .None, {.Edit}, false, false},
+	{"edit-docs",       "",  "Select multi-doc targets (all, N, or A-B,C); 'all' permits doc-count changes", .Any, {.Edit}, false, false},
 	{"patch",           "",  "Apply RFC 6902 JSON Patch file", .File, {.Edit}, false, false},
 	{"merge-patch",     "",  "Apply RFC 7396 JSON Merge Patch file", .File, {.Edit}, false, false},
 	{"emit-patch",      "",  "Emit RFC 6902 JSON Patch", .None, {.Diff}, false, false},

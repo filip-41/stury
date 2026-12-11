@@ -28,7 +28,7 @@ diff_doc_destroy :: proc(d: ^Diff_Doc) {
 }
 
 @(private)
-build_diff_document :: proc(o: ^Options, src: []u8, display: string, sp: engine.Spec, fr: engine.Framing, ro: tape.Options, stderr_w: io.Writer, alloc: runtime.Allocator) -> (res: Diff_Doc, ok: bool) {
+build_diff_document :: proc(o: ^Options, src: []u8, display: string, sp: engine.Spec, fr: engine.Framing, ro: tape.Options, stderr_w: io.Writer, alloc: runtime.Allocator, force_array := false) -> (res: Diff_Doc, ok: bool) {
 	no_snip := len(o.redact_paths) > 0
 	e, _ := engine.entry_of_spec(sp)
 	if !e.tabular && (fr == .Lines || fr == .Seq) {
@@ -53,42 +53,65 @@ build_diff_document :: proc(o: ^Options, src: []u8, display: string, sp: engine.
 		res.doc, res.using_tt, keep = tdoc, true, true
 		return res, true
 	}
-	bdoc, berr := engine.build(src, sp, ro, alloc)
-	if berr == nil {
-		return {doc = bdoc}, true
-	}
-	// Multi-doc YAML, multi-item CBOR, or concatenated JSON fallback for diff.
-	if promote_single_framing(e, fr) == .Concatenated || (fr == .Single && e.family == .Json) {
-		it, iok := rec_loop_open(src, sp, .Concatenated, ro, false, display, io.Writer{}, alloc, no_snippet = no_snip)
-		if iok {
-			defer rec_loop_close(&it)
-			if engine.token_tape_start(&res.tt, false, int(o.budget.depth), alloc) == nil {
-				keep := false
-				defer if !keep { engine.token_tape_drop(&res.tt) }
-				if engine.token_tape_take(&res.tt, .Array, "") == nil {
-					cnt := 0
-					all_ok := true
-					for rec, _, err in rec_loop_next(&it) {
-						if err != nil { all_ok = false; break }
-						rdoc, rberr := engine.build(rec, sp, ro, alloc)
-						if rberr != nil { all_ok = false; break }
-						werr := engine.tokens_of(&rdoc, tape.ROOT, &res.tt, engine.token_tape_take, alloc)
-						tape.destroy_document(&rdoc)
-						if werr != nil { all_ok = false; break }
-						cnt += 1
-					}
-					if all_ok && it.tail_err == nil && cnt > 1 && engine.token_tape_take(&res.tt, .Close, "") == nil {
-						if tdoc, derr := engine.token_tape_document(&res.tt); derr == nil {
-							res.doc, res.using_tt, keep = tdoc, true, true
-							return res, true
+	if !force_array {
+		bdoc, berr := engine.build(src, sp, ro, alloc)
+		if berr == nil {
+			return {doc = bdoc}, true
+		}
+		// Multi-doc YAML, multi-item CBOR, or concatenated JSON fallback for diff.
+		if promote_single_framing(e, fr) == .Concatenated || (fr == .Single && e.family == .Json) {
+			it, iok := rec_loop_open(src, sp, .Concatenated, ro, false, display, io.Writer{}, alloc, no_snippet = no_snip)
+			if iok {
+				defer rec_loop_close(&it)
+				if engine.token_tape_start(&res.tt, false, int(o.budget.depth), alloc) == nil {
+					keep := false
+					defer if !keep { engine.token_tape_drop(&res.tt) }
+					if engine.token_tape_take(&res.tt, .Array, "") == nil {
+						cnt := 0
+						all_ok := true
+						for rec, _, err in rec_loop_next(&it) {
+							if err != nil { all_ok = false; break }
+							rdoc, rberr := engine.build(rec, sp, ro, alloc)
+							if rberr != nil { all_ok = false; break }
+							werr := engine.tokens_of(&rdoc, tape.ROOT, &res.tt, engine.token_tape_take, alloc)
+							tape.destroy_document(&rdoc)
+							if werr != nil { all_ok = false; break }
+							cnt += 1
+						}
+						if all_ok && it.tail_err == nil && cnt > 1 && engine.token_tape_take(&res.tt, .Close, "") == nil {
+							if tdoc, derr := engine.token_tape_document(&res.tt); derr == nil {
+								res.doc, res.using_tt, keep = tdoc, true, true
+								return res, true
+							}
 						}
 					}
 				}
 			}
 		}
+		_ = print_tape_error(stderr_w, display, berr, src, sp, no_snippet = no_snip)
+		return {}, false
 	}
-	_ = print_tape_error(stderr_w, display, berr, src, sp, no_snippet = no_snip)
-	return {}, false
+	// Multi-document stream array builder (handles 0, 1, or N documents uniformly for diff).
+	it, iok := rec_loop_open(src, sp, .Concatenated, ro, false, display, stderr_w, alloc, no_snippet = no_snip)
+	if !iok { return {}, false }
+	defer rec_loop_close(&it)
+	if engine.token_tape_start(&res.tt, false, int(o.budget.depth), alloc) != nil { return {}, false }
+	keep := false
+	defer if !keep { engine.token_tape_drop(&res.tt) }
+	if engine.token_tape_take(&res.tt, .Array, "") != nil { return {}, false }
+	for rec, rinfo, err in rec_loop_next(&it) {
+		if err != nil { _ = print_tape_error(stderr_w, display, err, src, sp, no_snippet = no_snip); return {}, false }
+		rdoc, berr := engine.build(rec, sp, ro, alloc)
+		if berr != nil { _ = print_tape_error(stderr_w, display, berr, rec, sp, false, src, rinfo.lo, no_snippet = no_snip); return {}, false }
+		werr := engine.tokens_of(&rdoc, tape.ROOT, &res.tt, engine.token_tape_take, alloc)
+		tape.destroy_document(&rdoc)
+		if werr != nil { return {}, false }
+	}
+	if it.tail_err != nil || engine.token_tape_take(&res.tt, .Close, "") != nil { return {}, false }
+	tdoc, derr := engine.token_tape_document(&res.tt)
+	if derr != nil { return {}, false }
+	res.doc, res.using_tt, keep = tdoc, true, true
+	return res, true
 }
 
 run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io.Writer, runner: ^tape.Runner, alloc: runtime.Allocator, rctx: ^Run_Ctx = nil) -> int {

@@ -49,9 +49,16 @@ commit :: proc(
 		struct_emit        = yaml_struct_emit,
 		on_splice_error    = yaml_on_splice_error,
 		frag_check         = yaml_frag_check,
+		collect_unshared   = yaml_collect_unshared,
 		user               = &cx,
 	}
 	return edit.run_text_commit(ov, &tc, opts, allocator)
+}
+
+@(private = "file")
+yaml_collect_unshared :: proc(user: rawptr) -> []edit.Unshare_Event {
+	cx := (^Cx)(user)
+	return cx.unshare_events[:]
 }
 
 @(private = "file")
@@ -63,6 +70,7 @@ yaml_struct_emit :: proc(user: rawptr, ov: ^Overlay, doc: ^tape.Document, eol: s
 	cx.items = make(map[u32][]Item, 8, scratch) or_return
 	cx.reflowed.allocator = scratch
 	cx.unshared.allocator = scratch
+	cx.unshare_events.allocator = scratch
 
 	collect_merge_info(cx) or_return
 	build_geometry(cx) or_return
@@ -230,9 +238,10 @@ Cx :: struct {
 	splices:      ^[dynamic]edit.Splice,
 	seen:         map[u64]struct{},
 	items:        map[u32][]Item,
-	reflowed:     map[u32]struct{},
-	unshared:     map[u32]struct{},
-	dropped:      tape.Facts,
+	reflowed:       map[u32]struct{},
+	unshared:       map[u32]struct{},
+	unshare_events: [dynamic]edit.Unshare_Event,
+	dropped:        tape.Facts,
 }
 
 @(private)
@@ -292,7 +301,9 @@ reflow_fallback :: proc(cx: ^Cx, allocator: runtime.Allocator) -> (res: Commit_R
 	recs, rec_err := make([]edit.Splice_Record, 1, allocator)
 	if rec_err != nil { delete(rew, allocator); delete(encoded, allocator); return {}, rec_err }
 	recs[0] = {base_node = tape.ROOT, src_lo = 0, src_hi = u64(len(cx.src)), dst_lo = 0, dst_hi = u64(len(encoded)), full_rewalk = true}
-	return Commit_Result{bytes = encoded, dropped = dropped, rewritten = rew, splices = recs, allocator = allocator}, nil
+	unshared, uerr := edit.clone_unshare_events(cx.unshare_events[:], allocator)
+	if uerr != nil { delete(recs, allocator); delete(rew, allocator); delete(encoded, allocator); return {}, uerr }
+	return Commit_Result{bytes = encoded, dropped = dropped, rewritten = rew, splices = recs, unshared = unshared, allocator = allocator}, nil
 }
 
 

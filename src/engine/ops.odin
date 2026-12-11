@@ -93,6 +93,7 @@ destroy_diff_patch :: diff.destroy_patch
 Edit_Options :: edit.Options
 Edit_Error :: edit.Error
 Edit_Refusal :: edit.Refusal
+Edit_Unshare_Event :: edit.Unshare_Event
 edit_init :: edit.init
 edit_get_node_by_idx :: edit.get_node_by_idx
 destroy_commit_result :: edit.destroy_commit_result
@@ -677,9 +678,12 @@ commit_cross_format :: proc(ov: ^edit.Overlay, base_spec: Spec, has_base: bool, 
 	if werr != nil {
 		return {}, edit.convert_write_error(werr, ops_write.Refused, "target format cannot spell edited document")
 	}
+	unshared := base_res.unshared
+	base_res.unshared = nil
 	return edit.Commit_Result{
 		bytes     = bytes,
 		dropped   = base_dropped | wdropped,
+		unshared  = unshared,
 		allocator = allocator,
 	}, nil
 }

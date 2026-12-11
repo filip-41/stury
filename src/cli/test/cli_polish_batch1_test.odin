@@ -393,13 +393,13 @@ batch1_budgets_decompress_pins_fmt_cap_redact_facts_and_yaml :: proc(t: ^testing
 	// 23 (Worker 3a handoff): Multi-doc YAML edit appending a new record preserves block style.
 	{
 		md_yaml := write_tmp_file(t, dir, "multi.yaml", transmute([]u8)string("kind: A\nvalue: 1\n---\nkind: B\nvalue: 2\n")); defer delete(md_yaml)
-		ry := invoke({"edit", `if .kind == "B" then ., {kind: "C", value: 3} else . end`, md_yaml}); defer run_out_destroy(&ry)
+		ry := invoke({"edit", "--edit-docs", "all", `if .kind == "B" then ., {kind: "C", value: 3} else . end`, md_yaml}); defer run_out_destroy(&ry)
 		testing.expectf(t, ry.code == 0, "multi-doc yaml edit failed: %s", ry.stderr)
 		testing.expect(t, strings.contains(ry.stdout, "kind: C\nvalue: 3"), ry.stdout)
 		testing.expect(t, !strings.contains(ry.stdout, "{kind: C"), ry.stdout)
 
 		// Flow-styled multi-doc YAML still preserves flow style, and `-c` forces flow style.
-		rc := invoke({"edit", "-c", `if .kind == "B" then ., {kind: "C", value: 3} else . end`, md_yaml}); defer run_out_destroy(&rc)
+		rc := invoke({"edit", "--edit-docs", "all", "-c", `if .kind == "B" then ., {kind: "C", value: 3} else . end`, md_yaml}); defer run_out_destroy(&rc)
 		testing.expect_value(t, rc.code, 0)
 		testing.expect(t, strings.contains(rc.stdout, "{"), rc.stdout)
 	}

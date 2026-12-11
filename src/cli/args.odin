@@ -2,6 +2,7 @@ package cli
 
 import "base:runtime"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 import "stury:engine"
 import "stury:lib/core/tape"
@@ -193,6 +194,8 @@ Options :: struct {
 	check:             bool,
 	reflow:            bool,
 	edit_anchors:      bool,
+	edit_docs_mode:    Edit_Docs_Mode,
+	edit_docs_ranges:  [dynamic]Edit_Doc_Range,
 	diff_preview:      bool,
 	follow:            bool,
 	each:              bool,
@@ -322,7 +325,73 @@ options_destroy :: proc(o: ^Options) {
 	delete(o.lib_dirs)
 	delete(o.schema_ref_maps)
 	delete(o.xpath_ns)
+	delete(o.edit_docs_ranges)
 	o^ = {}
+}
+
+Edit_Docs_Mode :: enum u8 {
+	Default,  // edit every doc; reject any doc producing != 1 output
+	All,      // edit every doc; permit dropping or expanding docs
+	Selected, // edit only selected 0-based doc indices/ranges; keep others byte-for-byte untouched
+}
+
+Edit_Doc_Range :: struct {
+	lo, hi: int,
+}
+
+@(private)
+parse_edit_docs_spec :: proc(raw: string, out: ^[dynamic]Edit_Doc_Range) -> (mode: Edit_Docs_Mode, ok: bool) {
+	s := strings.trim_space(raw)
+	if len(s) == 0 { return .Default, false }
+	if s == "all" {
+		clear(out)
+		return .All, true
+	}
+	clear(out)
+	rest := s
+	for {
+		comma := strings.index_byte(rest, ',')
+		part := rest[:comma] if comma >= 0 else rest
+		part = strings.trim_space(part)
+		if len(part) == 0 { return .Default, false }
+		dash := strings.index_byte(part, '-')
+		if dash >= 0 {
+			lo_s := strings.trim_space(part[:dash])
+			hi_s := strings.trim_space(part[dash + 1:])
+			if len(lo_s) == 0 || len(hi_s) == 0 { return .Default, false }
+			lo, lok := strconv.parse_int(lo_s, 10)
+			hi, hok := strconv.parse_int(hi_s, 10)
+			if !lok || !hok || lo < 0 || hi < lo { return .Default, false }
+			append(out, Edit_Doc_Range{lo = lo, hi = hi})
+		} else {
+			idx, iok := strconv.parse_int(part, 10)
+			if !iok || idx < 0 { return .Default, false }
+			append(out, Edit_Doc_Range{lo = idx, hi = idx})
+		}
+		if comma < 0 { break }
+		rest = rest[comma + 1:]
+	}
+	return .Selected, len(out) > 0
+}
+
+@(private)
+edit_docs_includes :: proc "contextless" (o: ^Options, idx: int) -> bool {
+	if o.edit_docs_mode != .Selected { return true }
+	for r in o.edit_docs_ranges {
+		if idx >= r.lo && idx <= r.hi { return true }
+	}
+	return false
+}
+
+@(private)
+edit_docs_check_bounds :: proc "contextless" (o: ^Options, doc_count: int) -> (bad_idx: int, ok: bool) {
+	if o.edit_docs_mode != .Selected { return 0, true }
+	for r in o.edit_docs_ranges {
+		if r.hi >= doc_count {
+			return r.hi, false
+		}
+	}
+	return 0, true
 }
 
 parse_format :: proc(raw: string) -> (spec: engine.Spec, framing: engine.Framing, ok: bool) {

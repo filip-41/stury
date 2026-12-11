@@ -1,7 +1,10 @@
 package yaml
 
+import "base:runtime"
 import "core:bytes"
+import "core:fmt"
 import "core:slice"
+import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 
@@ -163,7 +166,7 @@ unshare_anchor :: proc(cx: ^Cx, a: u32, strip_source := true) -> Edit_Error {
 		if root_a in cx.unshared { return nil }
 		if _, merr := map_insert(&cx.unshared, root_a, struct{}{}); merr != nil { return merr }
 	}
-	_, af, has_af := anchor_name_of(doc, root_a)
+	anch_name, af, has_af := anchor_name_of(doc, root_a)
 	if !has_af { return nil }
 
 	// Collect unedited surviving aliases pointing to `root_a` (both normal aliases and `<<:` merge aliases).
@@ -201,11 +204,19 @@ unshare_anchor :: proc(cx: ^Cx, a: u32, strip_source := true) -> Edit_Error {
 	}
 
 	// Move original value (with `&anch_name` if >= 2 unedited aliases or raw alias writes exist) to first surviving alias.
+	root_path := yaml_node_path(cx, root_a) or_return
+	detail := "unshared anchor into standalone node"
 	if live_count > 0 {
 		need_anch := live_count >= 2 || cx.writes_alias
 		t, sh := extract_node_source(cx, root_a, need_anch, true) or_return
 		before_len := len(cx.splices)
 		if first_u != NIL {
+			target_path := yaml_node_path(cx, first_u) or_return
+			if need_anch {
+				detail = fmt.aprintf("moved &%s to %s", anch_name, target_path, allocator = cx.a)
+			} else {
+				detail = fmt.aprintf("inlined into %s as standalone node", target_path, allocator = cx.a)
+			}
 			if nodes[first_u].role == .Key {
 				add_splice(cx, cx.lo[first_u], cx.hi[first_u], t, tape.Node_Index(first_u), false) or_return
 			} else {
@@ -213,6 +224,19 @@ unshare_anchor :: proc(cx: ^Cx, a: u32, strip_source := true) -> Edit_Error {
 			}
 		} else if first_ma >= 0 {
 			ma := cx.merge_aliases[first_ma]
+			owner_node := NIL
+			for i := u32(0); i < u32(len(nodes)); i += 1 {
+				if merge_of_node(cx, i) >= 0 && nodes[i].lo == ma.owner_lo {
+					owner_node = i
+					break
+				}
+			}
+			target_path := yaml_node_path(cx, owner_node) or_return if owner_node != NIL else "."
+			if need_anch {
+				detail = fmt.aprintf("moved &%s to %s (<<)", anch_name, target_path, allocator = cx.a)
+			} else {
+				detail = fmt.aprintf("inlined into %s (<<) as standalone node", target_path, allocator = cx.a)
+			}
 			place_merge_alias(cx, ma, t, sh) or_return
 		}
 		for i in before_len ..< len(cx.splices) {
@@ -220,6 +244,7 @@ unshare_anchor :: proc(cx: ^Cx, a: u32, strip_source := true) -> Edit_Error {
 			cx.splices[i].flags -= {.Subtree_Only}
 		}
 	}
+	record_unshare(cx, anch_name, root_path, detail) or_return
 
 	// Unfreeze `root_a` and its subtree (preserving nested live anchors and merge maps).
 	unfreeze_anchor_subtree(cx, root_a)
@@ -424,6 +449,8 @@ apply_merge_mapping :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, stac
 	}
 
 	if need_expand {
+		mpath := yaml_node_path(cx, c) or_return
+		record_unshare(cx, "<<", mpath, "expanded merge key into standalone mapping") or_return
 		st, _ := edit.explicit_style(n)
 		keep_flow := (.Bracket in cx.flags[c]) && st != .Block
 		return emit_yaml_reflow(cx, h, c, keep_flow)
@@ -532,5 +559,108 @@ apply_merge_mapping :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, stac
 		add_splice(cx, pos, pos, b[:], tape.Node_Index(c), false, end_insert = true) or_return
 	}
 	for i in before_len ..< len(cx.splices) { cx.splices[i].flags += {.Rewritten} }
+	return nil
+}
+
+@(private)
+alias_target_name :: proc(cx: ^Cx, bn: u32) -> string {
+	if int(bn) < len(cx.anchor_of) {
+		a := cx.anchor_of[bn]
+		if a != NIL {
+			if nm, _, ok := anchor_name_of(cx.doc, a); ok {
+				return nm
+			}
+		}
+	}
+	for f in tape.facts_of(cx.doc, tape.Node_Index(bn)) {
+		if f.kind == .Alias {
+			raw := string(tape.span_bytes(cx.doc, f.lo, f.n))
+			return raw[1:] if len(raw) > 0 && raw[0] == '*' else raw
+		}
+	}
+	return ""
+}
+
+@(private = "file")
+is_simple_jq_ident :: proc "contextless" (s: string) -> bool {
+	if len(s) == 0 { return false }
+	for i in 0 ..< len(s) {
+		c := s[i]
+		is_alpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		is_digit := c >= '0' && c <= '9'
+		if i == 0 ? !is_alpha : !(is_alpha || is_digit) { return false }
+	}
+	return true
+}
+
+@(private)
+yaml_node_path :: proc(cx: ^Cx, node: u32) -> (path: string, err: Edit_Error) {
+	Step :: struct { is_key: bool, key: string, idx: int }
+	steps := make([dynamic]Step, 0, 8, cx.a) or_return
+	cur := node
+	for cur != NIL && int(cur) < len(cx.parent) {
+		p := cx.parent[cur]
+		if p == NIL { break }
+		pkind := cx.doc.nodes[p].kind
+		items := items_of(cx, p) or_return
+		if pkind == .Object {
+			found := false
+			for it in items {
+				if it.value == cur || it.key == cur {
+					tk_tmp := edit.decode_node_text_tmp(cx.doc, tape.Node_Index(it.key), cx.a) or_return
+					append(&steps, Step{is_key = true, key = tk_tmp.text}) or_return
+					found = true
+					break
+				}
+			}
+			if !found { break }
+		} else if pkind == .Array {
+			found := false
+			for it, idx in items {
+				if it.value == cur {
+					append(&steps, Step{is_key = false, idx = idx}) or_return
+					found = true
+					break
+				}
+			}
+			if !found { break }
+		} else {
+			break
+		}
+		cur = p
+	}
+	if len(steps) == 0 { return ".", nil }
+	sb := strings.builder_make(cx.a)
+	for i := len(steps) - 1; i >= 0; i -= 1 {
+		st := steps[i]
+		if st.is_key {
+			strings.write_byte(&sb, '.')
+			if is_simple_jq_ident(st.key) {
+				strings.write_string(&sb, st.key)
+			} else {
+				strings.write_byte(&sb, '"')
+				for j in 0 ..< len(st.key) {
+					c := st.key[j]
+					if c == '"' || c == '\\' { strings.write_byte(&sb, '\\') }
+					strings.write_byte(&sb, c)
+				}
+				strings.write_byte(&sb, '"')
+			}
+		} else {
+			if strings.builder_len(sb) == 0 { strings.write_byte(&sb, '.') }
+			fmt.sbprintf(&sb, "[%d]", st.idx)
+		}
+	}
+	return strings.to_string(sb), nil
+}
+
+@(private)
+record_unshare :: proc(cx: ^Cx, anchor, path, detail: string) -> runtime.Allocator_Error {
+	for u in cx.unshare_events {
+		if u.anchor == anchor && u.path == path && u.detail == detail {
+			return nil
+		}
+	}
+	append(&cx.unshare_events, edit.Unshare_Event{anchor = anchor, path = path, detail = detail}) or_return
 	return nil
 }

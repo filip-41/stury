@@ -57,12 +57,12 @@ stury fmt [--from FORMAT] [--to FORMAT] [--xml-arrays auto|always|schema] [--dup
           [-c|--indent N|--tab] [-S] [-a] [--facts]
           [-g|--glob GLOB]... [--files-from FILE] [--no-ignore] [--threads N] [FILE...]
 
-stury edit [--from FORMAT|--seq|-R] [-s] [--reflow] [--edit-anchors]
+stury edit [--from FORMAT|--seq|-R] [-s] [--reflow] [--edit-anchors] [--edit-docs SPEC]
            [-i|--in-place|--check [--report lines|json|sarif|github|gitlab|junit]|-d|--diff]
            [-c|--indent N|--tab] [-S] [-a] [-e] [-f FILE] [-L DIR] [--arg...]
            [-g|--glob GLOB]... [--files-from FILE] [--no-ignore]
            [--threads N] [BUDGET OPTIONS] FILTER [FILE...]
-stury edit [--from FORMAT|--seq] [--to FORMAT] [--facts] [--reflow] [--edit-anchors]
+stury edit [--from FORMAT|--seq] [--to FORMAT] [--facts] [--reflow] [--edit-anchors] [--edit-docs SPEC]
            [-i|--in-place|--check [--report lines|json|sarif|github|gitlab|junit]|-d|--diff]
            [-c|--indent N|--tab] [-S] [-a] [-e]
            [-g|--glob GLOB]... [--files-from FILE] [--no-ignore]
@@ -440,8 +440,13 @@ Applies a jq filter to each input and reconciles the result back onto the origin
 
 - Untouched bytes, comments, key/number spellings, and indentation are preserved; identity `.` is byte-for-byte identical.
 - Single-document formats require the filter to emit exactly 1 output (exit `5` otherwise).
-- Record-framed formats (NDJSON, `--seq`, CSV/TSV, `-R` raw lines, multi-doc YAML, CBOR/MessagePack streams) edit record by record: `empty` drops a record, multiple outputs insert records, and `-s` runs the filter once on the array of all records (requiring an array output).
-- `--reflow` permits container reformatting on layout conflicts and unsharing YAML anchors, aliases, or `<<` merge keys (refused without `--reflow`); only the edited path changes while other aliases keep their original value.
+- Multi-document streams (multi-doc YAML `---`, concatenated JSON/JSONC/JSON5, CBOR/MessagePack streams) edit document by document and enforce a 1-to-1 invariant by default: if any input document yields `0` or `>1` outputs (e.g. `select(...)` or `.[]`), `edit` exits `5` naming the document index and leaves `--in-place` targets untouched.
+  - `--edit-docs N` (or comma-separated indices/inclusive ranges like `0,2` or `1-3`) edits only the selected 0-based documents while preserving all other documents byte-for-byte untouched.
+  - `--edit-docs all` explicitly permits dropping (`empty` / `select(...)`) or expanding (`., ...`) documents across the stream.
+  - Under `-d` / `--diff`, any document-count change is flagged with a `! documents: N -> M` header and a stderr warning.
+- Line/row record streams (NDJSON, `--seq`, CSV/TSV, `-R` raw lines) edit record by record (`empty` drops a record, multiple outputs insert records), and `-s` runs the filter once on the array of all records (requiring an array output).
+- Updating an existing TOML date/time field with a valid RFC 3339 or TOML date/time string preserves it as an unquoted native TOML literal; use `date("...")` in jq filters to construct a typed native TOML date/time value on any key (invalid dates error cleanly).
+- `--reflow` permits container reformatting on layout conflicts and unsharing YAML anchors, aliases, or `<<` merge keys (refused without `--reflow`); only the edited path changes while other aliases keep their original value. Every unshare event is reported as a `stury: note` on stderr and as a `# unshared ...` line under `--diff`.
 - `--edit-anchors` edits a YAML anchor definition in place so every `*alias` and `<<: *alias` referencing it follows the change (editing through an alias or deleting a live-aliased anchor still refuses unless `--reflow` is also passed).
 - `-i` / `--in-place` rewrites regular files atomically (passing a directory requires `--recursive`, and `--yes` skips the interactive prompt); `--check` exits `1` if any file would change (and accepts `--report lines|json|sarif|github|gitlab|junit`); `-d` / `--diff` previews structural and fact changes without modifying files. Both `--in-place` and `--check` print a `stury: N of M files ...` summary to stderr when processing multiple files.
 - `-c`, `-S`, and `-a` apply to synthesized extra records, `-s` slurped output, and cross-format `--patch`/`--merge-patch --to` output; format-preserving edits keep existing layout and key order, using `--indent N` / `--tab` only for newly inserted or reflowed containers.

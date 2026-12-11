@@ -112,6 +112,70 @@ edit_fail_msg :: proc(ci_rep: ^CI_Report, stderr_w: io.Writer, display, prefix, 
 	}
 }
 
+@(private)
+edit_append_unshared :: proc(dst: ^[dynamic]engine.Edit_Unshare_Event, src: []engine.Edit_Unshare_Event, alloc: runtime.Allocator) {
+	if dst == nil || len(src) == 0 { return }
+	for u in src {
+		a, aerr := strings.clone(u.anchor, alloc)
+		if aerr != nil { return }
+		p, perr := strings.clone(u.path, alloc)
+		if perr != nil { delete(a, alloc); return }
+		d, derr := strings.clone(u.detail, alloc)
+		if derr != nil { delete(a, alloc); delete(p, alloc); return }
+		if _, err := append(dst, engine.Edit_Unshare_Event{anchor = a, path = p, detail = d}); err != nil {
+			delete(a, alloc); delete(p, alloc); delete(d, alloc)
+			return
+		}
+	}
+}
+
+@(private)
+edit_destroy_unshared :: proc(events: ^[dynamic]engine.Edit_Unshare_Event, alloc: runtime.Allocator) {
+	for u in events^ {
+		delete(u.anchor, alloc)
+		delete(u.path, alloc)
+		delete(u.detail, alloc)
+	}
+	delete(events^)
+}
+
+@(private)
+edit_format_unshare :: proc(u: engine.Edit_Unshare_Event, alloc: runtime.Allocator) -> string {
+	if u.anchor == "<<" {
+		return fmt.aprintf("unshared merge key << at %s (%s)", u.path, u.detail, allocator = alloc)
+	}
+	if strings.has_prefix(u.detail, "unshared alias") {
+		if len(u.anchor) > 0 {
+			return fmt.aprintf("unshared alias *%s at %s into standalone node", u.anchor, u.path, allocator = alloc)
+		}
+		return fmt.aprintf("unshared alias at %s into standalone node", u.path, allocator = alloc)
+	}
+	return fmt.aprintf("unshared anchor &%s at %s (%s)", u.anchor, u.path, u.detail, allocator = alloc)
+}
+
+@(private)
+edit_emit_unshare_notes :: proc(events: []engine.Edit_Unshare_Event, disp: string, stderr_w: io.Writer, ci_rep: ^CI_Report, alloc: runtime.Allocator) {
+	if ci_rep != nil || len(events) == 0 || stderr_w.procedure == nil { return }
+	for u in events {
+		msg := edit_format_unshare(u, alloc)
+		fmt.wprintf(stderr_w, "stury: note (%s): %s\n", disp, msg)
+		delete(msg, alloc)
+	}
+}
+
+@(private)
+edit_emit_unshare_diff :: proc(events: []engine.Edit_Unshare_Event, osink: ^Out_Stream, alloc: runtime.Allocator) -> bool {
+	for u in events {
+		msg := edit_format_unshare(u, alloc)
+		line := fmt.aprintf("# %s\n", msg, allocator = alloc)
+		delete(msg, alloc)
+		ok := out_stream_write(osink, transmute([]u8)line)
+		delete(line, alloc)
+		if !ok { return false }
+	}
+	return true
+}
+
 @(private = "file")
 edit_run_doc :: proc(
 	o: ^Options,
@@ -127,6 +191,8 @@ edit_run_doc :: proc(
 	place_src: []u8 = nil,
 	place_off: u64 = 0,
 	ci_rep: ^CI_Report = nil,
+	doc_index := -1,
+	unshared_out: ^[dynamic]engine.Edit_Unshare_Event = nil,
 ) -> (parts: [dynamic][]u8, last_falsy, halted: bool, code: int) {
 	parts_err: runtime.Allocator_Error
 	parts, parts_err = make([dynamic][]u8, alloc)
@@ -175,11 +241,22 @@ edit_run_doc :: proc(
 	}
 	if single_doc {
 		if len(outs) == 0 {
-			edit_fail_msg(ci_rep, stderr_w, display, "stury: edit", "filter produced no output")
+			if doc_index >= 0 {
+				msg := fmt.aprintf("document %d produced no output (refusing to drop documents; re-run with --edit-docs all to allow document-count changes, or --edit-docs N to edit specific documents)", doc_index, allocator = alloc)
+				edit_fail_msg(ci_rep, stderr_w, display, "stury: edit", msg)
+				delete(msg, alloc)
+			} else {
+				edit_fail_msg(ci_rep, stderr_w, display, "stury: edit", "filter produced no output")
+			}
 			return parts, false, false, EXIT_RUNTIME
 		}
 		if len(outs) > 1 {
-			msg := fmt.aprintf("filter must emit 1 output, got %d", len(outs), allocator = alloc)
+			msg: string
+			if doc_index >= 0 {
+				msg = fmt.aprintf("document %d produced %d outputs, expected 1 (re-run with --edit-docs all to allow document-count changes)", doc_index, len(outs), allocator = alloc)
+			} else {
+				msg = fmt.aprintf("filter must emit 1 output, got %d", len(outs), allocator = alloc)
+			}
 			edit_fail_msg(ci_rep, stderr_w, display, "stury: edit", msg)
 			delete(msg, alloc)
 			return parts, false, false, EXIT_RUNTIME
@@ -199,6 +276,7 @@ edit_run_doc :: proc(
 				delete(msg, alloc)
 				return parts, false, false, EXIT_RUNTIME
 			}
+			edit_append_unshared(unshared_out, cres.unshared, alloc)
 			cloned, cl_err := slice.clone(cres.bytes, alloc)
 			engine.destroy_commit_result(&cres)
 			if cl_err != nil {
@@ -424,6 +502,10 @@ edit_one_file :: proc(
 	ro := read_opts_of(o, sp, runner, xml_transcoded = v.transcoded)
 	edited: []u8
 	defer if !skip_release { delete(edited, alloc) }
+	unshared := make([dynamic]engine.Edit_Unshare_Event, alloc)
+	defer if !skip_release { edit_destroy_unshared(&unshared, alloc) }
+	in_doc_count := 1
+	out_doc_count := 1
 
 	need_single_doc := false
 	if o.raw_input || e.tabular || o.slurp {
@@ -435,7 +517,7 @@ edit_one_file :: proc(
 		} else if e.tabular {
 			ed, hlt, ec = edit_tabular_file(o, sh, worker, src, sp, ro, disp, stderr_w, any_out, last_falsy, alloc, ci_rep)
 		} else {
-			ed, hlt, ec = edit_slurp_records(o, sh, worker, src, sp, fr, ro, disp, stderr_w, any_out, last_falsy, alloc, ci_rep)
+			ed, hlt, ec = edit_slurp_records(o, sh, worker, src, sp, fr, ro, disp, stderr_w, any_out, last_falsy, alloc, ci_rep, &unshared, &in_doc_count, &out_doc_count)
 		}
 		if hlt { return ec, false, true, false }
 		if ec != EXIT_OK { return ec, false, false, false }
@@ -451,6 +533,13 @@ edit_one_file :: proc(
 			for pt in outs { delete(pt.bytes, alloc) }
 			delete(outs)
 		}
+		if bad_idx, ok_b := edit_docs_check_bounds(o, len(spans)); !ok_b {
+			msg := fmt.aprintf("document index %d out of range (file has %d %s)", bad_idx, len(spans), "document" if len(spans) == 1 else "documents", allocator = alloc)
+			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", msg)
+			delete(msg, alloc)
+			return EXIT_RUNTIME, false, false, false
+		}
+		in_doc_count = len(spans)
 		for spn in spans {
 			append(&rec_slices, src[spn.lo:spn.end])
 		}
@@ -496,7 +585,22 @@ edit_one_file :: proc(
 			rec := rec_slices[span_idx]
 			rlo := spans[span_idx].lo
 			rc.idx += 1
-			parts, lf, hlt, ec := edit_run_doc(o, sh, worker, rec, sp, ro, false, disp, stderr_w, alloc, src, rlo, ci_rep)
+			if !edit_docs_includes(o, span_idx) {
+				cloned, cl_err := slice.clone(rec, alloc)
+				if cl_err != nil {
+					fmt.wprintln(stderr_w, "stury: error: out of memory")
+					return EXIT_RUNTIME, false, false, false
+				}
+				any_out^ = true
+				if _, aerr := append(&outs, Edit_Part{span_idx = span_idx, bytes = cloned}); aerr != nil {
+					delete(cloned, alloc)
+					fmt.wprintln(stderr_w, "stury: error: out of memory")
+					return EXIT_RUNTIME, false, false, false
+				}
+				continue
+			}
+			strict_one := o.edit_docs_mode == .Selected
+			parts, lf, hlt, ec := edit_run_doc(o, sh, worker, rec, sp, ro, strict_one, disp, stderr_w, alloc, src, rlo, ci_rep, doc_index = span_idx, unshared_out = &unshared)
 			defer delete(parts)
 			if hlt { return ec, false, true, false }
 			if ec != EXIT_OK { return EXIT_RUNTIME, false, false, false }
@@ -509,6 +613,7 @@ edit_one_file :: proc(
 				}
 			}
 		}
+		out_doc_count = len(outs)
 		joined, jok := edit_join_records(src, spans[:], outs[:], fr, alloc)
 		if !jok {
 			fmt.wprintln(stderr_w, "stury: error: out of memory")
@@ -520,9 +625,17 @@ edit_one_file :: proc(
 		recs, recs_ok := edit_collect_record_spans(src, sp, .Concatenated, ro, disp, stderr_w, ci_rep, alloc, no_snippet = no_snip)
 		if !recs_ok { return EXIT_RUNTIME, false, false, false }
 		defer delete(recs)
-		if len(recs) <= 1 {
+		if bad_idx, ok_b := edit_docs_check_bounds(o, len(recs)); !ok_b {
+			msg := fmt.aprintf("document index %d out of range (file has %d %s)", bad_idx, len(recs), "document" if len(recs) == 1 else "documents", allocator = alloc)
+			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", msg)
+			delete(msg, alloc)
+			return EXIT_RUNTIME, false, false, false
+		}
+		if len(recs) <= 1 && o.edit_docs_mode != .All {
 			need_single_doc = true
 		} else if e.family == .Json {
+			in_doc_count = len(recs)
+			strict_one := o.edit_docs_mode != .All
 			outs := make([dynamic]Edit_Part, 0, len(recs), alloc)
 			defer {
 				for pt in outs { delete(pt.bytes, alloc) }
@@ -530,7 +643,21 @@ edit_one_file :: proc(
 			}
 			for spn, sp_idx in recs {
 				rec := src[spn.lo:spn.end]
-				parts, lf, hlt, ec := edit_run_doc(o, sh, worker, rec, sp, ro, false, disp, stderr_w, alloc, src, spn.lo, ci_rep)
+				if !edit_docs_includes(o, sp_idx) {
+					cloned, cl_err := slice.clone(rec, alloc)
+					if cl_err != nil {
+						fmt.wprintln(stderr_w, "stury: error: out of memory")
+						return EXIT_RUNTIME, false, false, false
+					}
+					any_out^ = true
+					if _, aerr := append(&outs, Edit_Part{span_idx = sp_idx, bytes = cloned}); aerr != nil {
+						delete(cloned, alloc)
+						fmt.wprintln(stderr_w, "stury: error: out of memory")
+						return EXIT_RUNTIME, false, false, false
+					}
+					continue
+				}
+				parts, lf, hlt, ec := edit_run_doc(o, sh, worker, rec, sp, ro, strict_one, disp, stderr_w, alloc, src, spn.lo, ci_rep, doc_index = sp_idx, unshared_out = &unshared)
 				defer delete(parts)
 				if hlt { return ec, false, true, false }
 				if ec != EXIT_OK { return EXIT_RUNTIME, false, false, false }
@@ -543,6 +670,7 @@ edit_one_file :: proc(
 					}
 				}
 			}
+			out_doc_count = len(outs)
 			joined, jok := edit_join_records(src, recs[:], outs[:], .Concatenated, alloc)
 			if !jok {
 				fmt.wprintln(stderr_w, "stury: error: out of memory")
@@ -550,20 +678,40 @@ edit_one_file :: proc(
 			}
 			edited = joined
 		} else {
+			in_doc_count = len(recs)
+			strict_one := o.edit_docs_mode != .All
 			out := make([dynamic]u8, 0, len(src), alloc)
 			keep := false
 			defer if !keep { delete(out) }
 			emitted_docs := 0
-			for spn in recs {
+			for spn, sp_idx in recs {
 				rec := src[spn.lo:spn.end]
-				parts, lf, hlt, ec := edit_run_doc(o, sh, worker, rec, sp, ro, false, disp, stderr_w, alloc, src, spn.lo, ci_rep)
+				if !edit_docs_includes(o, sp_idx) {
+					any_out^ = true
+					if e.family == .Yaml && emitted_docs > 0 {
+						if len(out) > 0 && out[len(out) - 1] != '\n' { append(&out, '\n') }
+						if !yaml_has_doc_start(rec) && !yaml_ends_with_doc_end(out[:]) {
+							append(&out, "---\n")
+						}
+					}
+					append(&out, ..rec)
+					if !e.binary && sp_idx + 1 < len(recs) && len(rec) > 0 && rec[len(rec) - 1] != '\n' {
+						append(&out, '\n')
+					}
+					emitted_docs += 1
+					continue
+				}
+				parts, lf, hlt, ec := edit_run_doc(o, sh, worker, rec, sp, ro, strict_one, disp, stderr_w, alloc, src, spn.lo, ci_rep, doc_index = sp_idx, unshared_out = &unshared)
 				defer delete(parts)
 				if hlt { return ec, false, true, false }
 				if ec != EXIT_OK { return EXIT_RUNTIME, false, false, false }
 				for pb in parts {
 					any_out^, last_falsy^ = true, lf
-					if e.family == .Yaml && emitted_docs > 0 && !yaml_has_doc_start(pb) {
-						append(&out, "---\n")
+					if e.family == .Yaml && emitted_docs > 0 {
+						if len(out) > 0 && out[len(out) - 1] != '\n' { append(&out, '\n') }
+						if !yaml_has_doc_start(pb) && !yaml_ends_with_doc_end(out[:]) {
+							append(&out, "---\n")
+						}
 					}
 					append(&out, ..pb)
 					need_nl := !e.binary && (len(pb) == 0 || pb[len(pb) - 1] != '\n')
@@ -572,6 +720,10 @@ edit_one_file :: proc(
 					emitted_docs += 1
 				}
 			}
+			if emitted_docs > 0 && len(recs) > 0 && recs[len(recs) - 1].end < u64(len(src)) {
+				append(&out, ..src[recs[len(recs) - 1].end:])
+			}
+			out_doc_count = emitted_docs
 			keep = true
 			edited = out[:]
 		}
@@ -579,7 +731,13 @@ edit_one_file :: proc(
 		need_single_doc = true
 	}
 	if need_single_doc {
-		parts, lf, hlt, ec := edit_run_doc(o, sh, worker, src, sp, ro, true, disp, stderr_w, alloc, ci_rep = ci_rep)
+		if bad_idx, ok_b := edit_docs_check_bounds(o, 1); !ok_b {
+			msg := fmt.aprintf("document index %d out of range (file has 1 document)", bad_idx, allocator = alloc)
+			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", msg)
+			delete(msg, alloc)
+			return EXIT_RUNTIME, false, false, false
+		}
+		parts, lf, hlt, ec := edit_run_doc(o, sh, worker, src, sp, ro, true, disp, stderr_w, alloc, ci_rep = ci_rep, unshared_out = &unshared)
 		defer delete(parts)
 		if hlt { return ec, false, true, false }
 		if ec != EXIT_OK || len(parts) == 0 {
@@ -589,10 +747,26 @@ edit_one_file :: proc(
 		edited = parts[0]
 	}
 
+	edit_emit_unshare_notes(unshared[:], disp, stderr_w, ci_rep, alloc)
+
 	if o.diff_preview {
-		da, ok_da := build_diff_document(o, src, disp, sp, fr, ro, stderr_w, alloc)
+		if !edit_emit_unshare_diff(unshared[:], osink, alloc) {
+			return EXIT_USAGE, false, false, true
+		}
+		doc_count_changed := in_doc_count != out_doc_count
+		if doc_count_changed {
+			if stderr_w.procedure != nil {
+				fmt.wprintf(stderr_w, "stury: warning (%s): document count changed (documents: %d -> %d)\n", disp, in_doc_count, out_doc_count)
+			}
+			hdr := fmt.aprintf("! documents: %d -> %d\n", in_doc_count, out_doc_count, allocator = alloc)
+			ok_hdr := out_stream_write(osink, transmute([]u8)hdr)
+			delete(hdr, alloc)
+			if !ok_hdr { return EXIT_USAGE, false, false, true }
+		}
+		diff_as_array := !e.tabular && !o.raw_input && fr != .Lines && fr != .Seq && (doc_count_changed || in_doc_count > 1 || out_doc_count > 1)
+		da, ok_da := build_diff_document(o, src, disp, sp, fr, ro, stderr_w, alloc, force_array = diff_as_array)
 		defer if ok_da { diff_doc_destroy(&da) }
-		db, ok_db := build_diff_document(o, edited, disp, sp, fr, ro, stderr_w, alloc)
+		db, ok_db := build_diff_document(o, edited, disp, sp, fr, ro, stderr_w, alloc, force_array = diff_as_array)
 		defer if ok_db { diff_doc_destroy(&db) }
 		if ok_da && ok_db {
 			if dr, derr := engine.diff_documents(&da.doc, &db.doc, {facts = true, max_depth = int(o.budget.depth)}, alloc); derr == nil {

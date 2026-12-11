@@ -55,6 +55,118 @@ is_full_time :: proc "contextless" (s: string) -> bool {
 	return ok
 }
 
+// Kind of a TOML / RFC 3339 date, time, or date-time literal.
+Toml_Date_Kind :: enum u8 {
+	None,
+	Datetime,
+	Local_Datetime,
+	Local_Date,
+	Local_Time,
+}
+
+// Classifies `s` as one of the four TOML / RFC 3339 date-time forms (offset date-time, local date-time,
+// local date, or local time), or `.None` if `s` is not a valid literal. When `optional_seconds` is true
+// (TOML 1.1), `:SS` may be omitted on times.
+@(require_results)
+classify_toml_datetime :: proc "contextless" (s: string, optional_seconds := true) -> Toml_Date_Kind #no_bounds_check {
+	n := len(s)
+	if n < 5 {
+		return .None
+	}
+	parse_clock :: proc "contextless" (s: string, i: int, optional_seconds: bool) -> (end, mins: int, leap, ok: bool) #no_bounds_check {
+		if i + 5 > len(s) || s[i + 2] != ':' {
+			return 0, 0, false, false
+		}
+		h, hok := digits2(s[i], s[i + 1])
+		mi, mok := digits2(s[i + 3], s[i + 4])
+		if !hok || !mok || h > 23 || mi > 59 {
+			return 0, 0, false, false
+		}
+		k := i + 5
+		if k < len(s) && s[k] == ':' {
+			if k + 3 > len(s) {
+				return 0, 0, false, false
+			}
+			sec, sok := digits2(s[k + 1], s[k + 2])
+			if !sok || sec > 60 {
+				return 0, 0, false, false
+			}
+			leap = sec == 60
+			k += 3
+			if k < len(s) && s[k] == '.' {
+				k += 1
+				if k >= len(s) || s[k] < '0' || s[k] > '9' {
+					return 0, 0, false, false
+				}
+				for k < len(s) && s[k] >= '0' && s[k] <= '9' {
+					k += 1
+				}
+			}
+		} else if !optional_seconds {
+			return 0, 0, false, false
+		}
+		return k, h * 60 + mi, leap, true
+	}
+
+	// Local time: `HH:MM[:SS[.frac]]`.
+	if s[2] == ':' {
+		end, _, _, ok := parse_clock(s, 0, optional_seconds)
+		return .Local_Time if ok && end == n else .None
+	}
+
+	// Date prefix: `YYYY-MM-DD`.
+	if n < 10 {
+		return .None
+	}
+	_, _, _, dok := parse_full_date(s)
+	if !dok {
+		return .None
+	}
+	if n == 10 {
+		return .Local_Date
+	}
+	sep := s[10]
+	if !(sep == 'T' || sep == 't' || sep == ' ') {
+		return .None
+	}
+	end, mins, leap, tok := parse_clock(s, 11, optional_seconds)
+	if !tok {
+		return .None
+	}
+	if end == n {
+		return .Local_Datetime
+	}
+	// Offset: `Z`/`z` or `±HH:MM`.
+	off := 0
+	if s[end] == 'Z' || s[end] == 'z' {
+		if end + 1 != n {
+			return .None
+		}
+	} else if s[end] == '+' || s[end] == '-' {
+		if end + 6 != n || s[end + 3] != ':' {
+			return .None
+		}
+		oh, ohok := digits2(s[end + 1], s[end + 2])
+		om, omok := digits2(s[end + 4], s[end + 5])
+		if !ohok || !omok || oh > 23 || om > 59 {
+			return .None
+		}
+		off = oh * 60 + om
+		if s[end] == '-' {
+			off = -off
+		}
+	} else {
+		return .None
+	}
+	if leap {
+		utc := mins - off
+		if utc != 1439 && utc != -1 {
+			return .None
+		}
+	}
+	return .Datetime
+}
+
 // Parses RFC 3339 date-time (also allowing `' '` for `T`, and omitted `:SS` when `optional_seconds`)
 // into UTC epoch seconds and nanoseconds (`0..=999_999_999`). Sub-nanosecond digits truncate;
 // a leap second maps to the next second.

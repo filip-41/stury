@@ -262,10 +262,14 @@ emit_inserted_inline_comments :: proc(cx: ^Section_Cx, vn: ^edit.Edit_Node, out:
 spell_toml_val :: proc(cx: ^Section_Cx, h: edit.Handle, out: ^[dynamic]u8, base_node := tape.NO_NODE) -> edit.Error {
 	style := tape.Style.None
 	tag := ""
+	tag_deleted := false
 	if h != edit.NO_HANDLE {
 		if n, ok := edit.get_node(cx.ov, h); ok {
 			for f in n.facts {
 				if f.deleted {
+					if f.kind == .Tag {
+						tag_deleted = true
+					}
 					continue
 				}
 				if f.kind == .Style && f.style != .None {
@@ -276,7 +280,7 @@ spell_toml_val :: proc(cx: ^Section_Cx, h: edit.Handle, out: ^[dynamic]u8, base_
 			}
 		}
 	}
-	return toml_spell_value(cx.spec, cx.ov, h, out, style, tag, cx.allocator, base_node)
+	return toml_spell_value(cx.spec, cx.ov, h, out, style, tag, cx.allocator, base_node, tag_deleted)
 }
 
 @(private)

@@ -255,5 +255,7 @@ write_time_error :: proc(out: ^[dynamic]u8, name: string, e: ^query.Error) {
 		append_all_str(out, "date \"", query.text_of(e.a), "\" is not an RFC 3339 date-time")
 	case .Years:
 		append(out, "torfc3339() input is outside the years 0000 to 9999")
+	case .Date_Literal:
+		append_all_str(out, "date \"", query.text_of(e.a), "\" is not a valid RFC 3339 or TOML date, time, or date-time")
 	}
 }

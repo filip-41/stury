@@ -141,6 +141,8 @@ BUILTINS := [?]Builtin {
 	{name = "cummin", arity = 1, kind = .Generator, op = .Cummin},
 	{name = "cumsum", kind = .Value, native = true, fn = v_series},
 	{name = "cumsum", arity = 1, kind = .Generator, op = .Cumsum},
+	{name = "date", arity = 0, kind = .Value, native = true, fn = v_time},
+	{name = "date", arity = 1, kind = .Value, native = true, fn = v_time},
 	{name = "date_part", arity = 1, kind = .Value, native = true, fn = v_data_time},
 	{name = "date_trunc", arity = 1, kind = .Value, native = true, fn = v_data_time},
 	{name = "debug", kind = .Single, op = .Debug},

@@ -1186,3 +1186,97 @@ utf8_bom_not_counted_as_indent_column :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(res.bytes), BOM + "b: 2\na: 1\n")
 	}
 }
+
+@(test)
+yaml_edit_reflow_reports_unshare_events :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Editing through an alias `*def` under `reflow = true` records an unshare event for `def` at `.service.cfg`.
+	{
+		src := transmute([]u8)string("defaults: &def\n  x: 1\n  y: 2\nservice:\n  cfg: *def\n")
+		doc, berr := yaml.build(src)
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+		defer yaml.edit_destroy(&ov)
+		_, serr := edit.set_path(&ov, {tape.Name("service"), tape.Name("cfg"), tape.Name("x")}, edit.val_int(9))
+		testing.expect_value(t, serr, nil)
+
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {reflow = true})
+		defer edit.destroy_commit_result(&res)
+		testing.expectf(t, cerr == nil, "alias reflow failed: %v", cerr)
+		testing.expect_value(t, len(res.unshared), 1)
+		if len(res.unshared) == 1 {
+			testing.expect_value(t, res.unshared[0].anchor, "def")
+			testing.expect_value(t, res.unshared[0].path, ".service.cfg")
+			testing.expect(t, strings.contains(res.unshared[0].detail, "standalone"), res.unshared[0].detail)
+		}
+	}
+
+	// 2. Editing an anchored node `&def` with 2 aliases under `reflow = true` reports unshare moving `&def` to `.service.c1`.
+	{
+		src := transmute([]u8)string("defaults: &def\n  x: 1\nservice:\n  c1: *def\n  c2: *def\n")
+		doc, berr := yaml.build(src)
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+		defer yaml.edit_destroy(&ov)
+		_, serr := edit.set_path(&ov, {tape.Name("defaults"), tape.Name("x")}, edit.val_int(9))
+		testing.expect_value(t, serr, nil)
+
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {reflow = true})
+		defer edit.destroy_commit_result(&res)
+		testing.expectf(t, cerr == nil, "anchor reflow failed: %v", cerr)
+		testing.expect_value(t, len(res.unshared), 1)
+		if len(res.unshared) == 1 {
+			testing.expect_value(t, res.unshared[0].anchor, "def")
+			testing.expect_value(t, res.unshared[0].path, ".defaults")
+			testing.expect(t, strings.contains(res.unshared[0].detail, ".service.c1"), res.unshared[0].detail)
+		}
+	}
+
+	// 3. `edit_anchors = true` edits `&def` in place without unsharing and emits zero unshare events.
+	{
+		src := transmute([]u8)string("defaults: &def\n  x: 1\nservice:\n  cfg: *def\n")
+		doc, berr := yaml.build(src)
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+		defer yaml.edit_destroy(&ov)
+		_, serr := edit.set_path(&ov, {tape.Name("defaults"), tape.Name("x")}, edit.val_int(9))
+		testing.expect_value(t, serr, nil)
+
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {edit_anchors = true})
+		defer edit.destroy_commit_result(&res)
+		testing.expectf(t, cerr == nil, "edit_anchors failed: %v", cerr)
+		testing.expect_value(t, len(res.unshared), 0)
+	}
+
+	// 4. Deleting a merged key under `reflow = true` expands `<<` and records a merge-key unshare event.
+	{
+		src := transmute([]u8)string("base: &b\n  x: 1\n  y: 2\nhost:\n  <<: *b\n  z: 3\n")
+		doc, berr := yaml.build(src, .Yaml_Merge)
+		defer yaml.destroy(&doc)
+		expect_nil(t, berr)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+		defer yaml.edit_destroy(&ov)
+		testing.expect_value(t, edit.del_path(&ov, {tape.Name("host"), tape.Name("x")}), nil)
+
+		res, cerr := yaml.commit(&ov, .Yaml_Merge, {reflow = true})
+		defer edit.destroy_commit_result(&res)
+		testing.expectf(t, cerr == nil, "merge reflow failed: %v", cerr)
+		testing.expect_value(t, len(res.unshared), 1)
+		if len(res.unshared) == 1 {
+			testing.expect_value(t, res.unshared[0].anchor, "<<")
+			testing.expect_value(t, res.unshared[0].path, ".host")
+		}
+	}
+}

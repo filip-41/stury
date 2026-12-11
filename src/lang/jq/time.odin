@@ -50,6 +50,9 @@ v_time :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) ->
 				items[7] = query.int_value(-1)
 			}
 		}
+	case "date":
+		arg := args[0] if len(args) > 0 else x
+		res, status = date_literal_value(h, arg)
 	case "fromrfc3339":
 		res, status = rfc3339_seconds(h, x)
 	case:
