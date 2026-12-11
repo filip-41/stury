@@ -53,7 +53,7 @@ can_direct_tabular_route :: proc "contextless" (o: ^Options, cfg: ^Render_Config
 	if plan.hints.projection.shape != .None && !projection_direct_blocked(o, cfg, plan, total_files) {
 		return true
 	}
-	if e, ok := engine.entry_of_spec(sp); ok && .Tabular_Header in e.caps && plan.hints.conditional.active && !o.dsv_in.no_header && !o.dsv_in.infer && o.dsv_in.comment == 0 && !o.exit_status && !o.where_mode {
+	if e, ok := engine.entry_of_spec(sp); ok && .Tabular_Header in e.caps && plan.hints.conditional.active && !o.dsv_in.no_header && !o.dsv_in.infer && o.dsv_in.comment == 0 && !o.exit_status && !needs_provenance(o) {
 		return true
 	}
 	return false
@@ -74,7 +74,7 @@ static_tab_emit :: proc(d: rawptr, b: []u8) -> bool {
 
 @(private = "file")
 can_parallel_static_tab :: proc "contextless" (o: ^Options, cfg: ^Render_Config, sh: ^Shared_Query_State, total_files: int) -> bool {
-	return sh != nil && cfg.to_tabular && len(sh.static_tab_cols) >= 2 && can_direct_tabular(o, cfg, cfg.to_spec) && total_files == 1 && !o.exit_status && !o.where_mode
+	return sh != nil && cfg.to_tabular && len(sh.static_tab_cols) >= 2 && can_direct_tabular(o, cfg, cfg.to_spec) && total_files == 1 && !o.exit_status && !needs_provenance(o)
 }
 
 @(private = "file")
@@ -100,7 +100,7 @@ route_opts_for :: proc "contextless" (
 	watch_attrs := !o.with_attrs && .Attribute in watch_facts_for(o, cfg, sp)
 	return {
 		runner                    = runner,
-		where_mode                = o.where_mode,
+		where_mode                = needs_provenance(o),
 		facts                     = watch_attrs,
 		force_whole               = (o.xml_arrays != .Auto && ok && .Xml_Arrays in fe.caps) || need_facts_whole || need_with_attrs,
 		dups                      = o.dups,
@@ -170,7 +170,7 @@ make_session_exec_opts :: proc(
 	release_input: proc(ctx: rawptr, upto: u64) = nil,
 	release_input_ctx: rawptr = nil,
 ) -> stury.Session_Exec_Options {
-	direct_tab_ok := allow_direct_tab && cfg.to_tabular && can_direct_tabular(o, cfg, cfg.to_spec) && !o.exit_status && !o.where_mode
+	direct_tab_ok := allow_direct_tab && cfg.to_tabular && can_direct_tabular(o, cfg, cfg.to_spec) && !o.exit_status && !needs_provenance(o)
 	direct_tab_cond := direct_tab_ok && !o.dsv_in.no_header && !o.dsv_in.infer && o.dsv_in.comment == 0
 	coalesce := (!cfg.to_tabular || direct_tab_ok) && !cfg.to_non_json && cfg.to_render == .None && !o.unbuffered && !o.each
 	sp_hint := &plan.hints.split if plan != nil else nil
@@ -251,6 +251,9 @@ exec_query_dups_first :: proc(
 			ex := cw_extra(worker)
 			meta := engine.Record_Meta{file_index = fidx, file_path = disp, record_index = 0}
 			ex.file_name, ex.hook_ctx.file_path, ex.hook_ctx.line_number = disp, disp, 1
+			ex.rec_index, ex.rec_is_framed = 0, false
+			ex.rec_place, _ = query.value_place(&worker.h, dv)
+			if ex.rec_place.ok && !ex.first_rec_place.ok { ex.first_rec_place = ex.rec_place }
 			ee: engine.Exec_Error
 			if sh.lang == .Jsonpath {
 				ee = stury.session_eval_jp_value(worker, query.retain(dv), meta, emit)
@@ -280,6 +283,9 @@ exec_query_dups_first :: proc(
 			query.release(&worker.h, ck)
 			meta := engine.Record_Meta{file_index = fidx, file_path = disp, record_index = rec_idx}
 			ex.file_name, ex.hook_ctx.file_path, ex.hook_ctx.line_number = disp, disp, i64(rec_idx) + 2
+			ex.rec_index, ex.rec_is_framed = rec_idx, true
+			ex.rec_place, _ = query.value_place(&worker.h, row_v)
+			if ex.rec_place.ok && !ex.first_rec_place.ok { ex.first_rec_place = ex.rec_place }
 			ee: engine.Exec_Error
 			if sh.lang == .Jsonpath {
 				ee = stury.session_eval_jp_value(worker, row_v, meta, emit)
@@ -409,10 +415,21 @@ exec_query_on_bytes :: proc(
 	ex.line_scan_nl = 0
 	ex.line_offset = line_offset
 	ex.mmap_releaser = releaser
+	ex.first_rec_place = {}
+	if needs_provenance(o) && len(b) > 0 {
+		fe_p, fe_ok := engine.entry_of_spec(sp)
+		if fe_ok && fe_p.binary {
+			ex.first_rec_place = {byte = 0, line = 0, col = 0, ok = true}
+		} else {
+			ex.first_rec_place = {byte = 0, line = 1, col = 1, ok = true}
+		}
+	}
 	defer {
 		ex.cur_src = nil
 		ex.mmap_releaser = nil
 		ex.line_offset = 0
+		tape.destroy_line_index(&ex.rec_lines)
+		ex.rec_lines_src_ptr, ex.rec_lines_src_len = nil, 0
 	}
 	if sh.lang == .Jq {
 		ex.hook_ctx = {o = o, file_path = disp, xml_schema_desc = sh.xml_schema_desc, stderr_w = stderr_w, alloc = sh.locked_alloc}
@@ -513,7 +530,7 @@ exec_query_on_bytes :: proc(
 		sh.static_tab_active = true
 		eff_emit = {fn = static_tab_emit, data = &sh.static_tab_sink}
 	}
-	can_release_input := releaser != nil && len(releaser.data) > 0 && !skip_active && !sh.need_record_index && !o.where_mode && !can_fallback_concat
+	can_release_input := releaser != nil && len(releaser.data) > 0 && !skip_active && !sh.need_record_index && !needs_provenance(o) && !can_fallback_concat
 	sopts := make_session_exec_opts(o, cfg, eff_plan, sh, eff_emit, ro, runner, bad_cb, bad_ctx, skip_active, fidx, disp, allow_direct_tab = direct_tab_ok || use_static_tab, release_input = mmap_releaser_cb if can_release_input else nil, release_input_ctx = releaser if can_release_input else nil)
 	res = stury.session_execute_bytes(&sh.session, worker, eff_plan, &dec, b, sopts)
 	sh.direct_tab_active, sh.direct_tab.suppress_next_hdr = false, false

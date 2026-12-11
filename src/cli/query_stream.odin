@@ -81,7 +81,7 @@ explain_and_pin_serial_records :: proc(
 ) -> int {
 	if !(o.explain || o.plan_out != "" || o.plan_file != "") { return EXIT_OK }
 	dec := engine.decide(plan, sp, eff_fr, {
-		dups = o.dups, where_mode = o.where_mode,
+		dups = o.dups, where_mode = needs_provenance(o),
 		disable_projection_direct = true, disable_conditional_whole = true, disable_spine_parallel = true,
 	})
 	dec.kind, dec.active_hint, dec.parallel, dec.primary_why = .Records_Serial, .None, false, .Records_Framing
@@ -97,12 +97,16 @@ explain_and_pin_serial_records :: proc(
 exec_record_staged :: proc(
 	raw: []u8, spec: engine.Spec, demand: ^tape.Demand, ro: tape.Options, meta: engine.Record_Meta,
 	eval: engine.Eval_Doc_Proc, eval_ctx: rawptr, emit: engine.Emitter, stage_buf: ^[dynamic]u8, alloc: runtime.Allocator,
+	origin_line: u64 = 0, set_origin := false,
 ) -> (ee: engine.Exec_Error, read_err: tape.Error) {
 	if demand != nil {
 		pdoc, serr := engine.scan(raw, demand, spec, {}, ro, alloc)
 		if serr != nil {
 			_, is_oom := serr.(runtime.Allocator_Error)
 			return .No_Memory if is_oom else .Read_Error, serr
+		}
+		if set_origin && origin_line > 0 {
+			set_doc_origin(&pdoc, {line = origin_line})
 		}
 		Stage_Sink :: struct { buf: ^[dynamic]u8, oom: bool }
 		sink := Stage_Sink{buf = stage_buf}
@@ -127,6 +131,9 @@ exec_record_staged :: proc(
 		return .No_Memory if is_oom else .Read_Error, berr
 	}
 	defer tape.destroy(&doc)
+	if set_origin && origin_line > 0 {
+		set_doc_origin(&doc, {line = origin_line})
+	}
 	return eval(eval_ctx, &doc, meta, emit), nil
 }
 
@@ -287,10 +294,10 @@ stream_stdin_delim :: proc(
 	e, _ := engine.entry_of_spec(sp)
 	is_pipe := !stdin_is_regular(alloc)
 	if e.tabular {
-		if !is_pipe || o.skip_bad || o.where_mode || o.dsv_in.comment != 0 { return false, false, EXIT_OK }
+		if !is_pipe || o.skip_bad || needs_provenance(o) || o.dsv_in.comment != 0 { return false, false, EXIT_OK }
 		return stream_stdin_dsv(o, cfg, plan, worker, osink, emit, pin, sp, e, stderr_w, alloc)
 	}
-	is_json_pipe := e.id == .Json && fr == .Single && is_pipe && !o.where_mode
+	is_json_pipe := e.id == .Json && fr == .Single && is_pipe && !needs_provenance(o)
 	if !(e.id == .Json && (fr == .Lines || fr == .Seq || is_json_pipe)) { return false, false, EXIT_OK }
 	if !ensure_tab_writer(o, cfg, worker, osink, alloc) { return true, false, EXIT_RUNTIME }
 	bs, ok := byte_stream_open("-", nil, stderr_w, alloc)
@@ -320,7 +327,7 @@ stream_stdin_delim :: proc(
 	}
 
 	use_partial := (fr == .Lines || is_json_pipe) && plan != nil && plan.main.mode == .Partial && len(plan.main.demand.nodes) > 0 &&
-		!o.where_mode && o.dups != .All && o.dups != .Refuse && o.dups != .First && !sh.needs_overlay &&
+		!needs_provenance(o) && o.dups != .All && o.dups != .Refuse && o.dups != .First && !sh.needs_overlay &&
 		len(plan.serial_why) == 0 && !cfg.to_tabular && cfg.to_render == .None
 
 	eff_fr := engine.Framing.Concatenated if is_json_pipe else fr
@@ -355,7 +362,7 @@ stream_stdin_delim :: proc(
 	last_had_err := false
 	cur_runner := runner
 	can_par_batch := fr == .Lines && !is_json_pipe && (cur_runner != nil || (parallel_allowed && lazy_pool != nil)) &&
-		!o.where_mode && !o.skip_bad && !o.unbuffered &&
+		!needs_provenance(o) && !o.skip_bad && !o.unbuffered &&
 		o.dups != .All && o.dups != .Refuse && o.dups != .First &&
 		!cfg.to_tabular && cfg.to_render == .None && !cfg.to_columnar && !cfg.one_doc && !cfg.to_non_json &&
 		!o.explain && o.plan_out == "" && o.plan_file == "" &&
@@ -546,7 +553,7 @@ stream_stdin_delim :: proc(
 		eval_cb :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
 			return stury.session_eval_doc((^Query_Worker)(ctx), doc, meta, emit)
 		}
-		ee, read_err := exec_record_staged(span, sp, dem_ptr, read_opts_of(o, sp, nil, xml_transcoded = bs.transcoded), meta, eval_cb, worker, emit, &stage_buf, alloc)
+		ee, read_err := exec_record_staged(span, sp, dem_ptr, read_opts_of(o, sp, nil, xml_transcoded = bs.transcoded), meta, eval_cb, worker, emit, &stage_buf, alloc, origin_line = u64(max(err_line_off, 0)), set_origin = needs_provenance(o))
 		if read_err != nil {
 			_ = out_stream_flush(osink)
 			if ee == .No_Memory {

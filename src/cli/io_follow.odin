@@ -436,6 +436,11 @@ follow_eval_value :: proc(
 	meta := engine.Record_Meta{file_index = gen_idx, file_path = disp, lo = lo, hi = hi, record_index = rec_i, raw_bytes = raw}
 	ex := cw_extra(worker)
 	ex.file_name, ex.hook_ctx.file_path, ex.hook_ctx.line_number = disp, disp, line_no
+	ex.rec_index, ex.rec_is_framed = rec_i, true
+	if needs_provenance(o) {
+		ex.rec_place, _ = query.value_place(&worker.h, val)
+		if ex.rec_place.ok && !ex.first_rec_place.ok { ex.first_rec_place = ex.rec_place }
+	}
 	ee: engine.Exec_Error
 	if sh.lang == .Jsonpath {
 		ee = stury.session_eval_jp_value(worker, val, meta, emit)
@@ -490,7 +495,7 @@ run_follow_raw :: proc(
 	alloc: runtime.Allocator,
 ) -> int {
 	if o.explain || o.plan_out != "" || o.plan_file != "" {
-		dec := engine.decide(plan, engine.spec_of_id(.Json), .Lines, {raw_input = true, dups = o.dups, where_mode = o.where_mode})
+		dec := engine.decide(plan, engine.spec_of_id(.Json), .Lines, {raw_input = true, dups = o.dups, where_mode = needs_provenance(o)})
 		if o.explain { explain_decision(stderr_w, plan, &dec, alloc) }
 		if pcode := plan_pin_apply(pin, &dec, stderr_w, alloc); pcode != EXIT_OK { return pcode }
 	}

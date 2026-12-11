@@ -317,7 +317,6 @@ token_text_value :: proc(h: ^Heap, d: ^Doc_Block, t: tape.Token, attach_doc := f
 }
 
 // Like `token_text_value`, attaching fact origin `(d, fact_idx)` via `BLOCK_HAS_FACT` for `where` provenance.
-@(private)
 fact_token_text_value :: proc(h: ^Heap, d: ^Doc_Block, t: tape.Token, fact_idx: u32) -> (Value, Status) {
 	return token_text_origin(h, d, t, BLOCK_HAS_FACT, fact_idx)
 }

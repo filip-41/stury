@@ -1,5 +1,6 @@
 package query
 
+import "base:runtime"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 
@@ -88,4 +89,37 @@ value_place :: proc(h: ^Heap, v: Value) -> (place: tape.Place, ok: bool) {
 		return place, place.ok
 	}
 	return {}, false
+}
+
+// Reconstructs `v`'s structural origin path from its backing `tape.Document` into `out` (cleared first).
+// Returns `ok = false` for synthesized, constructed, or `fromjson` values.
+@(require_results)
+value_origin_path :: proc(h: ^Heap, v: Value, out: ^tape.Node_Path) -> (ok: bool, err: runtime.Allocator_Error) {
+	if out == nil {
+		return false, nil
+	}
+	alloc := out.allocator if out.allocator.procedure != nil else (h.allocator if h != nil else context.allocator)
+	if d, at, from_doc := value_doc_origin(v); from_doc {
+		return tape.node_path(&d.doc, at, out, alloc)
+	}
+	if d, fi, from_fact := value_fact_origin(v); from_fact {
+		if u64(fi) >= u64(len(d.doc.facts)) {
+			return false, nil
+		}
+		f := d.doc.facts[fi]
+		pok := tape.node_path(&d.doc, f.node, out, alloc) or_return
+		if !pok {
+			return false, nil
+		}
+		if f.kind == .Attribute {
+			aok := tape.node_path_append_attr(&d.doc, fi, out, alloc) or_return
+			if !aok {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
+	clear(&out.segs)
+	clear(&out.text)
+	return false, nil
 }

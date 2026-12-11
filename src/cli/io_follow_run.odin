@@ -141,7 +141,7 @@ run_follow_query :: proc(
 		ro.scratch = sh.budget_alloc
 	}
 	path_ok := tape.path_dups(fe.format, ro)
-	need_rebuild := !path_ok || o.dups == .First || (o.where_mode && !fe.binary && !(fe.tabular && sh.needs_overlay))
+	need_rebuild := !path_ok || o.dups == .First || (needs_provenance(o) && !fe.binary && !(fe.tabular && sh.needs_overlay))
 
 	root_paths := [1][]tape.Step{{}}
 	dem: tape.Demand
@@ -292,7 +292,7 @@ run_follow_query :: proc(
 								}
 								continue
 							}
-							if o.where_mode {
+							if needs_provenance(o) {
 								origin_pos := follow_pos_advance(win_pos, buf[:raw_lo])
 								hdr_lines := u64(count_newlines(dsv_hdr[:]))
 								hdr_len := u64(len(dsv_hdr))
@@ -324,7 +324,7 @@ run_follow_query :: proc(
 							follow_report_bad(qw, osink, stderr_w, path, berr2, raw, buf[:], u64(raw_lo), raw, sp, file_rec_no, win_pos, alloc)
 							continue
 						}
-						if o.where_mode && !fe.binary {
+						if needs_provenance(o) && !fe.binary {
 							origin_pos := follow_pos_advance(win_pos, buf[:raw_lo])
 							set_doc_origin(&doc, {byte = rinfo.lo, line = origin_pos.line, col = origin_pos.col})
 						}

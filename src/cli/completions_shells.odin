@@ -6,7 +6,7 @@ import "core:strings"
 
 @(private)
 write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: runtime.Allocator) -> bool {
-	arity1_pat := flags_pattern_for_val({.Any, .File, .Dir, .Format_In, .Format_Out, .Report, .Compat, .Xml_Arrays, .Yaml_Schema, .Dups, .Schema_Draft, .Compress, .Decompress, .Encoding}, true, alloc)
+	arity1_pat := flags_pattern_for_val({.Any, .File, .Dir, .Format_In, .Format_Out, .Report, .Compat, .Xml_Arrays, .Yaml_Schema, .Dups, .Schema_Draft, .Compress, .Decompress, .Encoding, .Path_Out}, true, alloc)
 	defer delete(arity1_pat, alloc)
 	arity2_pat := flags_pattern_for_val({.Pair_Any, .Pair_File}, false, alloc)
 	defer delete(arity2_pat, alloc)
@@ -49,6 +49,7 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	fmt.sbprintf(&sb, "  local compress_modes=\"%s\"\n", dom.compress)
 	fmt.sbprintf(&sb, "  local decompress_modes=\"%s\"\n", dom.decompress)
 	fmt.sbprintf(&sb, "  local encodings=\"%s\"\n", dom.encodings)
+	fmt.sbprintf(&sb, "  local path_outs=\"%s\"\n", dom.path_outs)
 	fmt.sbprintf(&sb, "  local shells=\"%s\"\n", dom.shells)
 	strings.write_string(&sb, "  local subcommands=\"check validate fmt edit diff inspect schema config serve completions help\"\n")
 	strings.write_string(&sb, "  local helptopics=\"sql jsonpath xpath css json csv yaml xml html toml columnar sheet\"\n")
@@ -96,6 +97,7 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	strings.write_string(&sb, "      --compress) choices=\"$compress_modes\" ;;\n")
 	strings.write_string(&sb, "      --decompress) choices=\"$decompress_modes\" ;;\n")
 	strings.write_string(&sb, "      --encoding) choices=\"$encodings\" ;;\n")
+	strings.write_string(&sb, "      --path-out) choices=\"$path_outs\" ;;\n")
 	fmt.sbprintf(&sb, "      %s) COMPREPLY=( $(compgen -d -P \"${{opt}}=\" -- \"$val\") ); return 0 ;;\n", dir_eq_pat)
 	fmt.sbprintf(&sb, "      %s) COMPREPLY=( $(compgen -f -P \"${{opt}}=\" -- \"$val\") ); return 0 ;;\n", file_pat)
 	strings.write_string(&sb, "    esac\n")
@@ -117,6 +119,7 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	strings.write_string(&sb, "    --compress) COMPREPLY=( $(compgen -W \"$compress_modes\" -- \"$cur\") ); return 0 ;;\n")
 	strings.write_string(&sb, "    --decompress) COMPREPLY=( $(compgen -W \"$decompress_modes\" -- \"$cur\") ); return 0 ;;\n")
 	strings.write_string(&sb, "    --encoding) COMPREPLY=( $(compgen -W \"$encodings\" -- \"$cur\") ); return 0 ;;\n")
+	strings.write_string(&sb, "    --path-out) COMPREPLY=( $(compgen -W \"$path_outs\" -- \"$cur\") ); return 0 ;;\n")
 	fmt.sbprintf(&sb, "    %s|%s) return 0 ;;\n", pair_any_pat, pair_file_pat)
 	fmt.sbprintf(&sb, "    %s) COMPREPLY=( $(compgen -d -- \"$cur\") ); return 0 ;;\n", dir_pat)
 	fmt.sbprintf(&sb, "    %s) COMPREPLY=( $(compgen -f -- \"$cur\") ); return 0 ;;\n", file_pat)
@@ -180,6 +183,7 @@ write_zsh_val_suffix :: proc(sb: ^strings.Builder, val: Comp_Val, dom: Comp_Doma
 	case .Compress:     fmt.sbprintf(sb, ":codec:(%s)", dom.compress)
 	case .Decompress:   fmt.sbprintf(sb, ":codec:(%s)", dom.decompress)
 	case .Encoding:     fmt.sbprintf(sb, ":encoding:(%s)", dom.encodings)
+	case .Path_Out:     fmt.sbprintf(sb, ":dialect:(%s)", dom.path_outs)
 	case .Pair_Any:     strings.write_string(sb, ":name: :value:")
 	case .Pair_File:    strings.write_string(sb, ":name: :file:_files")
 	}
@@ -285,6 +289,7 @@ write_fish_scope_flags :: proc(sb: ^strings.Builder, cond: string, scope: Comp_S
 		case .Compress:     fmt.sbprintf(sb, " -x -a '%s'", dom.compress)
 		case .Decompress:   fmt.sbprintf(sb, " -x -a '%s'", dom.decompress)
 		case .Encoding:     fmt.sbprintf(sb, " -x -a '%s'", dom.encodings)
+		case .Path_Out:     fmt.sbprintf(sb, " -x -a '%s'", dom.path_outs)
 		}
 		fmt.sbprintf(sb, " -d '%s'\n", f.desc)
 	}

@@ -346,9 +346,10 @@ session_eval_spine_collect :: proc(ctx: rawptr, _: ^tape.Document, item_outputs:
 	query.clear_error(&pw.h)
 	tail_run: jq.Run
 	jq.run_init(&tail_run, s.tail_prog, &pw.h, pw.globals, &pw.hooks, jq.Run_Options{
-		steps      = int(min(s.budget.steps, u64(max(int)))),
-		cancel     = s.cancel,
-		embed_vars = pw.jq_embed_aux,
+		steps        = int(min(s.budget.steps, u64(max(int)))),
+		cancel       = s.cancel,
+		keep_origins = s.want_paths,
+		embed_vars   = pw.jq_embed_aux,
 	})
 	defer jq.run_destroy(&tail_run)
 	end_key := Order_Key{file_idx = max(int), lo = max(u64), rec_idx = max(u64)}

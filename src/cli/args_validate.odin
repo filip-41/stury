@@ -293,8 +293,9 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		}
 	}
 	has_cf := o.check_filter != nil
+	has_prov := o.where_mode || o.path_out != .None
 	Rule :: struct { bad: bool, msg: string }
-	xc_bad := o.null_input || o.raw_input || o.slurp || o.seq || o.stream || o.stream_errors || o.follow || o.sample > 0 || o.where_mode || o.skip_bad || o.quarantine != "" || len(o.vars) > 0 || len(o.lib_dirs) > 0 || len(o.with_sources) > 0 || o.explain || o.plan_out != "" || o.plan_file != ""
+	xc_bad := o.null_input || o.raw_input || o.slurp || o.seq || o.stream || o.stream_errors || o.follow || o.sample > 0 || o.skip_bad || o.quarantine != "" || len(o.vars) > 0 || len(o.lib_dirs) > 0 || len(o.with_sources) > 0 || o.explain || o.plan_out != "" || o.plan_file != ""
 	rules := [?]Rule{
 		{o.config_file != "" && o.no_config, "--config and --no-config are mutually exclusive"},
 		{o.no_baseline && !is_check, "--no-baseline only applies to check"},
@@ -352,12 +353,11 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.css && cmd != .Run, "--css can only be used with query execution"},
 		{len(o.xpath_ns) > 0 && !o.xpath, "--xpath-ns requires --xpath"},
 		{(int(o.jsonpath) + int(o.sql) + int(o.xpath) + int(o.css)) > 1, "--jsonpath, --sql, --xpath, and --css are mutually exclusive"},
-		{o.xpath && xc_bad, "--xpath cannot be combined with -n, -R, -s, --seq, --stream, --follow, --sample, --where, --skip-bad, --quarantine, --with, -L, --explain, --plan-out, or --arg variables"},
-		{o.css && xc_bad, "--css cannot be combined with -n, -R, -s, --seq, --stream, --follow, --sample, --where, --skip-bad, --quarantine, --with, -L, --explain, --plan-out, or --arg variables"},
+		{o.xpath && xc_bad, "--xpath cannot be combined with -n, -R, -s, --seq, --stream, --follow, --sample, --skip-bad, --quarantine, --with, -L, --explain, --plan-out, or --arg variables"},
+		{o.css && xc_bad, "--css cannot be combined with -n, -R, -s, --seq, --stream, --follow, --sample, --skip-bad, --quarantine, --with, -L, --explain, --plan-out, or --arg variables"},
 		{o.sql && (o.stream || o.stream_errors), "--sql cannot be combined with --stream"},
 		{o.sql && o.raw_input, "--sql cannot be combined with --raw-input"},
 		{o.sql && o.each, "--sql cannot be combined with --each"},
-		{o.sql && o.where_mode, "--where is not supported with --sql"},
 		{o.sql && len(o.lib_dirs) > 0, "-L/--library-path cannot be combined with --sql"},
 		{o.permissive && !o.sql, "--permissive requires --sql"},
 		{cmd == .Run && o.jsonpath && (o.null_input || (o.raw_input && !o.follow) || o.slurp || o.stream || o.stream_errors || o.each), "--jsonpath cannot be combined with -n, -R, -s, --stream, or --each"},
@@ -431,6 +431,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.sample > 0 && o.null_input, "--sample cannot be combined with -n/--null-input"},
 		{o.sample > 0 && (o.stream || o.stream_errors), "--sample cannot be combined with --stream"},
 		{o.sample > 0 && o.where_mode, "--sample cannot be combined with --where"},
+		{o.sample > 0 && o.path_out != .None, "--sample cannot be combined with --path-out"},
 		{o.sample > 0 && o.each, "--sample cannot be combined with --each"},
 		{o.sample > 0 && (o.explain || o.plan_out != "" || o.plan_file != ""), "--sample cannot be combined with --explain, --plan-out, or --plan-file"},
 		{o.seed_set && !is_sample && !(cmd == .Run && o.sample > 0), "--seed only applies to schema sample and --sample"},
@@ -438,15 +439,15 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.schema_package_set && !is_odin, "--package only applies to schema odin"},
 		{cmd == .Fmt && o.color_mode != .Auto, "--color-output/--monochrome-output do not apply to fmt"},
 		{cmd == .Fmt && (o.skip_bad || o.quarantine != ""), "--skip-bad and --quarantine only apply to filter runs and check"},
-		{cmd == .Fmt && (has_raw_opt || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.each || o.where_mode || len(o.vars) > 0 || len(o.lib_dirs) > 0), "query-only options cannot be combined with fmt"},
-		{is_check && (o.has_to || has_layout_opt || has_raw_opt || o.color_mode != .Auto || has_dsv_out_opt || o.exit_status || o.stream || o.stream_errors || o.where_mode), "output/query formatting options cannot be combined with check"},
-		{cmd == .Edit && (o.color_mode == .Never || o.explain || o.schema_file != "" || o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.skip_bad || o.quarantine != "" || o.each || o.where_mode), "option does not apply to edit"},
+		{cmd == .Fmt && (has_raw_opt || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.each || has_prov || len(o.vars) > 0 || len(o.lib_dirs) > 0), "query-only options cannot be combined with fmt"},
+		{is_check && (o.has_to || has_layout_opt || has_raw_opt || o.color_mode != .Auto || has_dsv_out_opt || o.exit_status || o.stream || o.stream_errors || has_prov), "output/query formatting options cannot be combined with check"},
+		{cmd == .Edit && (o.color_mode == .Never || o.explain || o.schema_file != "" || o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.skip_bad || o.quarantine != "" || o.each || has_prov), "option does not apply to edit"},
 		{cmd == .Edit && has_edit_patch && (o.seq || len(o.vars) > 0 || len(o.lib_dirs) > 0), "--seq, -L, and --arg/--argjson/--rawfile/--slurpfile cannot be combined with edit --patch/--merge-patch"},
-		{is_diff && (o.has_to || has_raw_opt || o.color_mode != .Auto || has_dsv_out_opt || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.where_mode || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0 || o.skip_bad || o.quarantine != "" || o.budget.steps > 0), "option does not apply to diff"},
-		{is_infer && (o.schema_file != "" || o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || has_raw_opt || o.color_mode != .Auto || o.grow_header || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.where_mode || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0), "option does not apply to schema infer"},
-		{is_sample && (o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || o.seq || (.Unread_Entities in o.cli_set) || (.Non_Finite in o.cli_set) || o.grow_header || has_raw_opt || o.color_mode != .Auto || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.where_mode || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0), "option does not apply to schema sample"},
-		{is_odin && (o.has_to || has_layout_opt || has_raw_opt || o.color_mode != .Auto || has_dsv_out_opt || o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || o.seq || (.Unread_Entities in o.cli_set) || (.Non_Finite in o.cli_set) || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.where_mode || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0), "option does not apply to schema odin"},
-		{cmd == .Inspect && (has_raw_opt || o.color_mode != .Auto || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.where_mode || o.explain || o.each || o.skip_bad || o.quarantine != "" || o.schema_file != "" || o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.budget.steps > 0 || len(o.vars) > 0 || len(o.lib_dirs) > 0 || o.seq || o.xml_arrays_set || (.Unread_Entities in o.cli_set) || (.Non_Finite in o.cli_set) || o.yaml_schema_set || o.sheet_in.sheet != "" || o.sheet_in.all_sheets || o.grow_header), "option does not apply to inspect"},
+		{is_diff && (o.has_to || has_raw_opt || o.color_mode != .Auto || has_dsv_out_opt || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || has_prov || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0 || o.skip_bad || o.quarantine != "" || o.budget.steps > 0), "option does not apply to diff"},
+		{is_infer && (o.schema_file != "" || o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || has_raw_opt || o.color_mode != .Auto || o.grow_header || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || has_prov || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0), "option does not apply to schema infer"},
+		{is_sample && (o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || o.seq || (.Unread_Entities in o.cli_set) || (.Non_Finite in o.cli_set) || o.grow_header || has_raw_opt || o.color_mode != .Auto || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || has_prov || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0), "option does not apply to schema sample"},
+		{is_odin && (o.has_to || has_layout_opt || has_raw_opt || o.color_mode != .Auto || has_dsv_out_opt || o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || o.seq || (.Unread_Entities in o.cli_set) || (.Non_Finite in o.cli_set) || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || has_prov || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0), "option does not apply to schema odin"},
+		{cmd == .Inspect && (has_raw_opt || o.color_mode != .Auto || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || has_prov || o.explain || o.each || o.skip_bad || o.quarantine != "" || o.schema_file != "" || o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.budget.steps > 0 || len(o.vars) > 0 || len(o.lib_dirs) > 0 || o.seq || o.xml_arrays_set || (.Unread_Entities in o.cli_set) || (.Non_Finite in o.cli_set) || o.yaml_schema_set || o.sheet_in.sheet != "" || o.sheet_in.all_sheets || o.grow_header), "option does not apply to inspect"},
 		{(cmd == .Edit || cmd == .Fmt) && o.in_place && o.check, "--in-place rewrites each file; --check only reads it"},
 		{(cmd == .Edit || cmd == .Fmt) && o.in_place && o.diff_preview, "--in-place and --diff are mutually exclusive"},
 		{o.in_place && len(o.files) == 0 && o.files_from == "", "--in-place requires at least one file"},
@@ -607,6 +608,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	if o.has_to {
 		if o.to_render != .None {
 			if o.where_mode { return fmt.aprintf("--where cannot be combined with --to %s", o.to_name, allocator = a) }
+			if o.path_out != .None { return fmt.aprintf("--path-out cannot be combined with --to %s", o.to_name, allocator = a) }
 			bad_r := "-r" if (o.raw && !o.join && !o.raw0) else "-j" if (o.join && !o.raw0) else "--raw-output0" if o.raw0 else "-a" if o.ascii else "-C" if o.color_mode == .Always else "--tab" if o.tab else "--indent" if o.indent_set else "--seq" if o.seq else "--out-delimiter" if o.dsv_out.delimiter != 0 else "--out-comment" if o.dsv_out.comment != 0 else "--crlf" if o.dsv_out.crlf else "--grow-header" if o.grow_header else ""
 			if bad_r != "" { return fmt.aprintf("%s cannot be combined with --to %s", bad_r, o.to_name, allocator = a) }
 		} else if te, tok := engine.entry_of_spec(o.to_spec); tok {
@@ -616,6 +618,9 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 			}
 			if o.seq && !(te.id == .Json && (o.to_framing == .Single || o.to_framing == .Seq)) {
 				return fmt.aprintf("--seq cannot be combined with --to %s (RFC 7464 only supports JSON output; use --from json-seq --to %s to convert)", o.to_name, o.to_name, allocator = a)
+			}
+			if o.path_out != .None && !is_single_json {
+				return fmt.aprintf("--path-out cannot be combined with --to %s", o.to_name, allocator = a)
 			}
 			if te.tabular {
 				bad := "-r" if (o.raw && !o.join && !o.raw0) else "-j" if (o.join && !o.raw0) else "--raw-output0" if o.raw0 else "-a" if o.ascii else "-C" if o.color_mode == .Always else "--tab" if o.tab else "--indent" if o.indent_set else "-c" if o.compact else "--seq" if o.seq else ""

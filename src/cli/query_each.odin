@@ -44,7 +44,7 @@ run_null_input :: proc(
 	}
 	defer { hook_ctx_close(&wex.hook_ctx); wex.hook_ctx.paths = nil; wex.hook_ctx.qw = nil }
 	if o.explain || o.plan_out != "" || o.plan_file != "" {
-		dec := engine.decide(plan, o.from_spec, .Single, {null_input = true, runner = runner, dups = o.dups, where_mode = o.where_mode})
+		dec := engine.decide(plan, o.from_spec, .Single, {null_input = true, runner = runner, dups = o.dups, where_mode = needs_provenance(o)})
 		if o.explain { explain_decision(stderr_w, plan, &dec, alloc) }
 		if pcode := plan_pin_apply(pin, &dec, stderr_w, alloc); pcode != EXIT_OK {
 			return .None, pcode, false, true

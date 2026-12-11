@@ -31,11 +31,15 @@ cli_ux_polish2_hints_sql_where_empty_stdin_facts_tty_and_serve_help :: proc(t: ^
 		testing.expect(t, strings.contains(r_walk.stderr, HINT), r_walk.stderr)
 	}
 
-	// 2. `--where` combined with `--sql` is refused cleanly with exit 2.
+	// 2. `--where` combined with `--sql` emits node-level origin for `SELECT *` and record-level fallback for computed columns.
 	{
-		rs := invoke_str({"--sql", "--where", "SELECT * FROM _"}, `[{"a":1}]`); defer run_out_destroy(&rs)
-		testing.expect_value(t, rs.code, 2)
-		testing.expect(t, strings.contains(rs.stderr, "--where is not supported with --sql"), rs.stderr)
+		rs := invoke_str({"--sql", "--where", "-c", "SELECT * FROM _"}, `[{"a":1}]`); defer run_out_destroy(&rs)
+		testing.expect_value(t, rs.code, 0)
+		testing.expect_value(t, rs.stdout, "<stdin>:1:2: {\"a\":1}\n")
+
+		rc := invoke_str({"--sql", "--where", "-c", "SELECT a * 10 AS v FROM _"}, `[{"a":1}]`); defer run_out_destroy(&rc)
+		testing.expect_value(t, rc.code, 0)
+		testing.expect_value(t, rc.stdout, "<stdin>:1:2 (computed): {\"v\":10}\n")
 	}
 
 	// 3. Empty and whitespace-only stdin wording is consistent across fmt, edit, edit --patch, and check,

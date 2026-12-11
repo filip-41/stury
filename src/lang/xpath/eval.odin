@@ -1109,6 +1109,33 @@ eval_with_steps :: proc(
 			st: query.Status
 			if d != nil && (n.kind == .Element || n.kind == .Root) && n.tape_node != tape.NO_NODE {
 				qv, st = query.node_at(h, d, n.tape_node)
+			} else if d != nil && n.kind == .Attribute && n.parent >= 0 && tree.nodes[n.parent].tape_node != tape.NO_NODE {
+				pnode := tree.nodes[n.parent].tape_node
+				facts_slice := tape.facts_of(&d.doc, pnode)
+				matched_fact := false
+				if len(facts_slice) > 0 && len(d.doc.facts) > 0 {
+					base_fi := u32((uintptr(raw_data(facts_slice)) - uintptr(raw_data(d.doc.facts))) / size_of(tape.Fact))
+					name_buf: [128]u8 = ---
+					for f, f_off in facts_slice {
+						if f.kind != .Attribute { continue }
+						kt, vt := tape.attribute(&d.doc, f)
+						aname, aok := tape.node_text(&d.doc, kt, name_buf[:])
+						if aok && (aname == n.name || (tree.fold && strings.equal_fold(aname, n.name))) {
+							qv, st = query.fact_token_text_value(h, d, vt, base_fi + u32(f_off))
+							matched_fact = true
+							break
+						}
+					}
+				}
+				if !matched_fact {
+					sv, owned, serr := node_string_value(&tree, nid, alloc)
+					if serr != nil {
+						_ = query.fail(h, .Memory, .None)
+						return .Exceeded, "out of memory", used
+					}
+					qv, st = query.text_value(h, sv)
+					if owned { delete(sv, alloc) }
+				}
 			} else {
 				sv, owned, serr := node_string_value(&tree, nid, alloc)
 				if serr != nil {

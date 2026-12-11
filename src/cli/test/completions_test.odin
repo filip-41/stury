@@ -34,7 +34,7 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 			"refuse",
 			"2020-12",
 			"baseline", "update-baseline", "no-baseline", "baseline-root",
-			"jsonpath", "sql", "no-config",
+			"jsonpath", "sql", "no-config", "path-out", "jq", "xpath", "css",
 			"arrow", "arrow:stream", "parquet",
 			"xlsx", "ods", "sheet", "all-sheets",
 			"edit-anchors", "edit-docs",
@@ -49,6 +49,7 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 		case "bash":
 			testing.expect(t, strings.contains(r.stdout, "_stury_completions()"), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, "--sql"), r.stdout)
+			testing.expect(t, strings.contains(r.stdout, "--path-out"), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, "__ltrim_colon_completions"), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, `--emit-patch`), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, "--patch") && strings.contains(r.stdout, "--merge-patch"), r.stdout)
@@ -58,6 +59,7 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 		case "zsh":
 			testing.expect(t, strings.has_prefix(r.stdout, "#compdef stury\n"), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, "--sql["), r.stdout)
+			testing.expect(t, strings.contains(r.stdout, "--path-out=["), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, "_stury_schema_diff()"), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, "_stury_from_formats()"), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, "_stury_to_formats()"), r.stdout)
@@ -71,6 +73,7 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 		case "fish":
 			testing.expect(t, strings.contains(r.stdout, "complete -c stury"), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, "-l sql"), r.stdout)
+			testing.expect(t, strings.contains(r.stdout, "-l path-out"), r.stdout)
 			testing.expect(t, !strings.contains(r.stdout, "set -l "), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, "and not __fish_seen_subcommand_from bash zsh fish"), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, "check validate; and not __fish_seen_subcommand_from schema"), r.stdout)

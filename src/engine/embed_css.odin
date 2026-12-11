@@ -748,15 +748,18 @@ css_embed_run :: proc(_: rawptr, req: query.Embed_Run_Request, emit: query.Embed
 			delete(txt, alloc)
 		case .Attr:
 			emit_this = false
-			for f in tape.facts_of(&d.doc, match.value) {
+			facts_slice := tape.facts_of(&d.doc, match.value)
+			base_fi := u32(0)
+			if len(facts_slice) > 0 && len(d.doc.facts) > 0 {
+				base_fi = u32((uintptr(raw_data(facts_slice)) - uintptr(raw_data(d.doc.facts))) / size_of(tape.Fact))
+			}
+			for f, f_off in facts_slice {
 				if f.kind != .Attribute { continue }
 				kt, vt := tape.attribute(&d.doc, f)
 				aname, nst := tape.decode_text_into(&d.doc, kt, &scratch_k)
 				if nst != .Ok { return fail_mem(h) }
 				if ascii_eq_fold(aname, prog.display.attr, opts.fold) {
-					aval, vst := tape.decode_text_into(&d.doc, vt, &scratch_v)
-					if vst != .Ok { return fail_mem(h) }
-					v, st = query.text_value(h, aval)
+					v, st = query.fact_token_text_value(h, d, vt, base_fi + u32(f_off))
 					emit_this = true
 					break
 				}

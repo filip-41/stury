@@ -232,7 +232,7 @@ total_regular_bytes_small :: proc(paths: []string, alloc: runtime.Allocator) -> 
 find_files_read_error :: proc(o: ^Options, plan: ^query.Plan, finputs: []engine.File_Input, ro: tape.Options, alloc: runtime.Allocator) -> int {
 	nop_eval :: proc(_: rawptr, _: ^tape.Document, _: engine.Record_Meta, _: engine.Emitter) -> engine.Exec_Error { return .None }
 	for fi, k in finputs {
-		f_dec := engine.decide(plan, fi.spec, fi.framing, {where_mode = o.where_mode, dups = o.dups, file_count = 1, input_bytes = len(fi.src)})
+		f_dec := engine.decide(plan, fi.spec, fi.framing, {where_mode = needs_provenance(o), dups = o.dups, file_count = 1, input_bytes = len(fi.src)})
 		if sub := engine.execute(plan, &f_dec, fi.src, {eval = nop_eval, read = ro, direct_out = direct_out_of(o, o.to_spec), direct_csv_header = !o.dsv_out.no_header, allocator = alloc}); sub.err == .Read_Error {
 			return k
 		}
@@ -287,7 +287,7 @@ try_run_files_parallel :: proc(
 		}
 	}
 	direct_guard := plan_ptr.hints.projection.shape != .None && projection_direct_blocked(o, cfg, plan_ptr, 1)
-	if !(same_spec && parallel_allowed && o.dups != .First && o.dups != .All && len(plan_ptr.serial_why) == 0 && !cfg.to_tabular && !cfg.to_columnar && !cfg.one_doc && cfg.to_render == .None && !direct_guard && !o.skip_bad && !o.seq && !o.where_mode && o.xml_arrays == .Auto && !o.with_attrs && total_regular_bytes_small(paths, alloc)) {
+	if !(same_spec && parallel_allowed && o.dups != .First && o.dups != .All && len(plan_ptr.serial_why) == 0 && !cfg.to_tabular && !cfg.to_columnar && !cfg.one_doc && cfg.to_render == .None && !direct_guard && !o.skip_bad && !o.seq && !needs_provenance(o) && o.xml_arrays == .Auto && !o.with_attrs && total_regular_bytes_small(paths, alloc)) {
 		return EXIT_OK, false
 	}
 	finputs := make([]engine.File_Input, len(paths), alloc)
@@ -343,7 +343,7 @@ try_run_files_parallel :: proc(
 	ro := read_opts_of(o, finputs[0].spec, runner, xml_transcoded = fviews[0].transcoded)
 	if o.budget.memory > 0 { ro.scratch = sh.budget_alloc }
 	f_sopts := make_session_exec_opts(o, cfg, plan_ptr, sh, emit, ro, runner, nil, nil, false, 0, "")
-	res := stury.session_execute_files(&sh.session, worker, plan_ptr, finputs, {runner = runner, where_mode = o.where_mode, dups = o.dups, allow_rerun_whole = true, serial_eval_ctx = cfg.one_doc || (o.sql && (o.budget.steps > 0 || o.budget.memory > 0))}, f_sopts)
+	res := stury.session_execute_files(&sh.session, worker, plan_ptr, finputs, {runner = runner, where_mode = needs_provenance(o), dups = o.dups, allow_rerun_whole = true, serial_eval_ctx = cfg.one_doc || (o.sql && (o.budget.steps > 0 || o.budget.memory > 0))}, f_sopts)
 	if osink.failed || !out_stream_flush(osink) { return report_out_stream_error(osink, stderr_w), true }
 	flush_deferred_errs(sh, osink, stderr_w)
 	err_fi := finputs[0]

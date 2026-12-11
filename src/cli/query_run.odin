@@ -20,6 +20,11 @@ import "stury:stury"
 finalize_shared_status :: proc(o: ^Options, sh: ^Shared_Query_State, osink: ^Out_Stream, stderr_w: io.Writer) -> int {
 	if osink != nil && osink.failed { return report_out_stream_error(osink, stderr_w) }
 	flush_deferred_errs(sh, osink, stderr_w)
+	if o.explain && o.where_mode && stderr_w.procedure != nil && sync.atomic_exchange(&sh.where_used_fallback, 0) != 0 {
+		sync.mutex_lock(&sh.stderr_lock)
+		_, _ = io.write_string(stderr_w, "where: computed value (record-level origin)\n")
+		sync.mutex_unlock(&sh.stderr_lock)
+	}
 	sync.mutex_guard(&sh.merge_lock)
 	m := &sh.merge
 	if sh.serial_worker != nil && sh.serial_worker.has_ok_rec {
@@ -383,7 +388,7 @@ run_query_into :: proc(
 
 	if o.sql && (o.null_input || !stury.sql_uses_main_input(sql_prog)) {
 		if o.explain || o.plan_out != "" || o.plan_file != "" {
-			dec := engine.decide(&sql_prog.doc_plan, engine.spec_of_id(.Json), .Single, {})
+			dec := engine.decide(&sql_prog.doc_plan, engine.spec_of_id(.Json), .Single, {where_mode = needs_provenance(o)})
 			if o.explain {
 				exp := engine.explain(&sql_prog.doc_plan, &dec, alloc)
 				defer delete(exp, alloc)

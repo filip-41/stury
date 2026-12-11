@@ -63,6 +63,7 @@ Comp_Val :: enum u8 {
 	Compress,
 	Decompress,
 	Encoding,
+	Path_Out,
 	Pair_Any,  // arity 2: NAME VALUE
 	Pair_File, // arity 2: NAME FILE
 }
@@ -143,7 +144,8 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"sample",          "",  "Reservoir-sample N records uniformly", .Any, {.Root}, false, false},
 	{"each",            "",  "Run filter per file with filename labels", .None, {.Root}, false, false},
 	{"no-filename",     "",  "Omit filename labels with --each", .None, {.Root}, false, false},
-	{"where",           "",  "Annotate output with source locations", .None, {.Root}, false, false},
+	{"where",           "",  "Annotate output with source locations (record fallback for computed values)", .None, {.Root}, false, false},
+	{"path-out",        "",  "Emit origin paths in dialect (jq, jsonpath, xpath, css); standalone or with --where", .Path_Out, {.Root}, false, false},
 	{"explain",         "",  "Print execution plan to stderr", .None, {.Root}, false, false},
 	{"explain-config",  "",  "Print matched project-config rules to stderr", .None, {.Check, .Fmt}, false, false},
 	{"plan-out",        "",  "Write execution plan pin file", .File, {.Root}, false, true},
@@ -349,6 +351,7 @@ Comp_Domains :: struct {
 	compress:     string,
 	decompress:   string,
 	encodings:    string,
+	path_outs:    string,
 	shells:       string,
 }
 
@@ -372,6 +375,7 @@ run_completions :: proc(o: ^Options, stdout_w, stderr_w: io.Writer, alloc: runti
 		compress     = strings.join(COMPRESS_CHOICES[:], " ", alloc),
 		decompress   = strings.join(DECOMPRESS_CHOICES[:], " ", alloc),
 		encodings    = strings.join(ENCODING_CHOICES[:], " ", alloc),
+		path_outs    = strings.join(PATH_OUT_CHOICES[:], " ", alloc),
 		shells       = strings.join(SHELL_CHOICES[:], " ", alloc),
 	}
 	defer {
@@ -387,6 +391,7 @@ run_completions :: proc(o: ^Options, stdout_w, stderr_w: io.Writer, alloc: runti
 		delete(dom.compress, alloc)
 		delete(dom.decompress, alloc)
 		delete(dom.encodings, alloc)
+		delete(dom.path_outs, alloc)
 		delete(dom.shells, alloc)
 	}
 

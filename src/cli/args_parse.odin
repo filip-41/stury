@@ -38,7 +38,7 @@ is_option :: proc "contextless" (a: string) -> bool {
 opt_arity :: proc(flag: string, cmd := Command.Run, schema_verb := Schema_Verb.None) -> int {
 	switch flag {
 	case "--indent", "--max-depth", "--max-memory", "--max-steps", "--max-nodes", "--expansion-limit", "--threads",
-	     "--from", "--to", "--dups", "--quarantine", "--plan-out", "--plan-file", "-L", "--library-path",
+	     "--from", "--to", "--dups", "--quarantine", "--plan-out", "--plan-file", "--path-out", "-L", "--library-path",
 	     "-g", "--glob", "--files-from", "--config", "--baseline-root",
 	     "--schema", "--schema-ref", "--schema-draft", "--max-errors", "--report", "--baseline", "--update-baseline", "--package", "--redact",
 	     "--filter", "--seed", "--count", "--sample", "--old-schema", "--new-schema", "--compat", "--key", "--with",
@@ -571,6 +571,15 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "stream-errors":       o.stream, o.stream_errors = true, true
 	case "exit-status":         o.exit_status = true
 	case "where":               o.where_mode = true
+	case "path-out":
+		switch val {
+		case "jq":       o.path_out = .Jq
+		case "jsonpath": o.path_out = .Jsonpath
+		case "xpath":    o.path_out = .Xpath
+		case "css":      o.path_out = .Css
+		case:
+			return invalid_choice_err("invalid --path-out", val, "jq, jsonpath, xpath, css", PATH_OUT_CHOICES[:], a)
+		}
 	case "explain":             o.explain = true
 	case "explain-config":      o.explain_config = true
 	case "in-place":            o.in_place = true

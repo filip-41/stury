@@ -35,6 +35,7 @@ destroy :: proc {
 	destroy_children,
 	destroy_pieces,
 	destroy_records,
+	destroy_node_path,
 }
 
 // Frees all memory owned by `doc` and resets it to zero.

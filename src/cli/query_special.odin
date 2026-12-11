@@ -128,7 +128,7 @@ run_jq_inputs_loop :: proc(
 	defer { hook_ctx_close(&wex.hook_ctx); wex.hook_ctx.paths = nil; wex.hook_ctx.qw = nil }
 	if o.explain || o.plan_out != "" || o.plan_file != "" {
 		sp, fr := detect_file_spec(o, paths[0] if len(paths) > 0 else "-", alloc)
-		dec := engine.decide(plan, sp, fr, {runner = runner, raw_input = o.raw_input, dups = o.dups, where_mode = o.where_mode})
+		dec := engine.decide(plan, sp, fr, {runner = runner, raw_input = o.raw_input, dups = o.dups, where_mode = needs_provenance(o)})
 		if o.explain { explain_decision(stderr_w, plan, &dec, alloc) }
 		if pcode := plan_pin_apply(pin, &dec, stderr_w, alloc); pcode != EXIT_OK { return pcode }
 	}
@@ -173,7 +173,7 @@ run_jq_special :: proc(
 	if !ensure_tab_writer(o, cfg, w, osink, alloc) { return EXIT_RUNTIME }
 	if o.explain || o.plan_out != "" || o.plan_file != "" {
 		sp, fr := detect_file_spec(o, paths[0] if len(paths) > 0 else "-", alloc)
-		dec := engine.decide(plan, sp, fr, {runner = runner, slurp = o.slurp, raw_input = o.raw_input, dups = o.dups, where_mode = o.where_mode})
+		dec := engine.decide(plan, sp, fr, {runner = runner, slurp = o.slurp, raw_input = o.raw_input, dups = o.dups, where_mode = needs_provenance(o)})
 		if o.explain { explain_decision(stderr_w, plan, &dec, alloc) }
 		if pcode := plan_pin_apply(pin, &dec, stderr_w, alloc); pcode != EXIT_OK { return pcode }
 	}
@@ -413,7 +413,7 @@ run_jq_special :: proc(
 			input_view_release(&v)
 			return EXIT_USAGE
 		}
-		if o.slurp && !o.stream && !o.raw_input && !o.where_mode && !file_o.skip_bad &&
+		if o.slurp && !o.stream && !o.raw_input && !needs_provenance(o) && !file_o.skip_bad &&
 		   e.id == .Json && (eff_fr == .Lines || eff_fr == .Concatenated) &&
 		   ro.budget == {} && len(paths) == 1 && !has_open_err && len(b) > 0 && file_o.json_tolerate == {} {
 			if fit, fiok := rec_loop_open(b, sp, eff_fr, ro, false, disp, io.Writer{}, alloc); fiok {

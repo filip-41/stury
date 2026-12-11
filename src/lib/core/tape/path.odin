@@ -157,3 +157,276 @@ steps_equal :: proc "contextless" (a, b: []Step) -> bool {
 	}
 	return true
 }
+
+// Kind of one reconstructed structural step from `ROOT` to a target node or attribute fact.
+Node_Path_Kind :: enum u8 {
+	Key,
+	Index,
+	Text,
+	Attribute,
+}
+
+// One step along a reconstructed path in a `Document`.
+// `key_lo` and `key_len` slice `Node_Path.text` for `.Key`, `.Text`, and `.Attribute` steps.
+Node_Path_Seg :: struct {
+	kind:           Node_Path_Kind,
+	key_lo:         u32,
+	key_len:        u32,
+	index:          int, // 0-based array index for `.Index`
+	same_key_index: int, // 1-based position among same-key siblings in parent object (for `.Key`)
+	same_key_total: int, // total count of same-key siblings in parent object (for `.Key`)
+}
+
+// Reusable buffer holding a reconstructed root-to-node structural path.
+Node_Path :: struct {
+	segs:      [dynamic]Node_Path_Seg,
+	text:      [dynamic]u8,
+	allocator: runtime.Allocator,
+}
+
+// Releases buffers owned by `p` and resets it to zero.
+destroy_node_path :: proc(p: ^Node_Path) {
+	if p == nil {
+		return
+	}
+	delete(p.segs)
+	delete(p.text)
+	p^ = {}
+}
+
+// Returns the decoded key/attribute name of `seg` inside `p`.
+@(require_results)
+node_path_seg_key :: #force_inline proc "contextless" (p: ^Node_Path, seg: Node_Path_Seg) -> string {
+	if p == nil || u64(seg.key_lo) + u64(seg.key_len) > u64(len(p.text)) {
+		return ""
+	}
+	return string(p.text[seg.key_lo:seg.key_lo + seg.key_len])
+}
+
+@(private = "file", require_results)
+append_token_key_text :: proc(doc: ^Document, t: Token, text: ^[dynamic]u8, alloc: runtime.Allocator) -> (lo, n: u32, ok: bool, err: runtime.Allocator_Error) {
+	lo = u32(len(text^))
+	if (t.kind == .String || t.kind == .Plain) && !text_decodes(t) {
+		if src, tok := node_src(doc, t); src != nil && tok.lo <= u64(len(src)) && u64(tok.n) <= u64(len(src)) - tok.lo {
+			raw := src[tok.lo:][:tok.n]
+			append(text, ..raw) or_return
+			return lo, u32(len(raw)), true, nil
+		}
+	}
+	buf: [256]u8 = ---
+	if s, sok := node_text_token(doc, t, buf[:]); sok {
+		append(text, s) or_return
+		return lo, u32(len(s)), true, nil
+	}
+	room := text_room_token(doc, t)
+	if room <= 0 {
+		return lo, 0, false, nil
+	}
+	tmp := alloc_exact(room, 1, alloc) or_return
+	defer free(raw_data(tmp), alloc)
+	s, sok := node_text_token(doc, t, tmp)
+	if !sok {
+		return lo, 0, false, nil
+	}
+	append(text, s) or_return
+	return lo, u32(len(s)), true, nil
+}
+
+// Reconstructs the structural path from `ROOT` to `target` in `doc` into `out` (cleared first).
+// Handles full and partial containers, tabular rows/tables, markup `#text` keys, and repeated-key siblings.
+// Returns `ok = false` when `target` is out of bounds or unreachable from `ROOT`.
+@(require_results)
+node_path :: proc(doc: ^Document, target: Node_Index, out: ^Node_Path, allocator := context.allocator) -> (ok: bool, err: runtime.Allocator_Error) {
+	if out == nil {
+		return false, nil
+	}
+	alloc := out.allocator if out.allocator.procedure != nil else allocator
+	if out.allocator.procedure == nil {
+		out.allocator = alloc
+		out.segs.allocator = alloc
+		out.text.allocator = alloc
+	}
+	clear(&out.segs)
+	clear(&out.text)
+	if doc == nil || uint(target) >= uint(len(doc.nodes)) {
+		return false, nil
+	}
+
+	cur := ROOT
+	for cur != target {
+		node := doc.nodes[cur]
+		if node.kind < .Array {
+			return false, nil
+		}
+		end := cur + Node_Index(node.n)
+		if target >= end {
+			return false, nil
+		}
+
+		if node.kind == .Array {
+			found := false
+			if node.spelling & CONTAINER_PARTIAL != 0 {
+				if doc.partial == nil {
+					return false, nil
+				}
+				kept := doc.partial.kept
+				kidx := kept_from(doc.partial, cur)
+				fallback_idx := 0
+				for elem := cur + 1; elem < end; {
+					elem_end := node_after(doc, elem)
+					for int(kidx) < len(kept) && kept[kidx].node < elem {
+						kidx += 1
+					}
+					arr_idx := fallback_idx
+					if int(kidx) < len(kept) && kept[kidx].node == elem {
+						arr_idx = int(kept[kidx].index)
+						kidx += 1
+					}
+					if target >= elem && target < elem_end {
+						append(&out.segs, Node_Path_Seg{kind = .Index, index = arr_idx}) or_return
+						cur = elem
+						found = true
+						break
+					}
+					elem = elem_end
+					fallback_idx += 1
+				}
+			} else {
+				elem := cur + 1
+				if t, is_tbl := table_of(doc, cur); is_tbl {
+					elem = t.first_row
+				}
+				arr_idx := 0
+				for elem < end {
+					elem_end := node_after(doc, elem)
+					if target >= elem && target < elem_end {
+						append(&out.segs, Node_Path_Seg{kind = .Index, index = arr_idx}) or_return
+						cur = elem
+						found = true
+						break
+					}
+					elem = elem_end
+					arr_idx += 1
+				}
+			}
+			if !found {
+				return false, nil
+			}
+			continue
+		}
+
+		// `.Object`
+		found := false
+		if keys, is_row := row_table_keys(doc, cur); is_row && len(keys) > 0 {
+			j := u32(0)
+			for elem := cur + 1; elem < end; j += 1 {
+				elem_end := node_after(doc, elem)
+				if target >= elem && target < elem_end {
+					kt := keys[j] if j < u32(len(keys)) else Token{
+						lo       = u64(j + 1),
+						kind     = .String,
+						role     = .Key,
+						spelling = SPELLING_DECODE | SPELLING_PLACED,
+					}
+					lo, n, kok := append_token_key_text(doc, kt, &out.text, alloc) or_return
+					if !kok {
+						return false, nil
+					}
+					append(&out.segs, Node_Path_Seg{
+						kind           = .Key,
+						key_lo         = lo,
+						key_len        = n,
+						same_key_index = 1,
+						same_key_total = 1,
+					}) or_return
+					cur = elem
+					found = true
+					break
+				}
+				elem = elem_end
+			}
+		} else {
+			for k := cur + 1; k < end; {
+				v := k + 1
+				if v >= end {
+					break
+				}
+				v_end := node_after(doc, v)
+				if target == k || (target >= v && target < v_end) {
+					if is_doc_text_key(doc, doc.nodes[k]) {
+						lo := u32(len(out.text))
+						append(&out.text, TEXT_KEY) or_return
+						append(&out.segs, Node_Path_Seg{
+							kind    = .Text,
+							key_lo  = lo,
+							key_len = u32(len(TEXT_KEY)),
+						}) or_return
+					} else {
+						lo, n, kok := append_token_key_text(doc, doc.nodes[k], &out.text, alloc) or_return
+						if !kok {
+							return false, nil
+						}
+						same_idx, same_tot := 0, 0
+						for sk := cur + 1; sk < end; {
+							sv := sk + 1
+							if sv >= end {
+								break
+							}
+							if sk == k {
+								same_tot += 1
+								same_idx = same_tot
+							} else if doc_same_keys(doc, doc.nodes[sk], doc.nodes[k]) {
+								same_tot += 1
+							}
+							sk = node_after(doc, sv)
+						}
+						append(&out.segs, Node_Path_Seg{
+							kind           = .Key,
+							key_lo         = lo,
+							key_len        = n,
+							same_key_index = same_idx,
+							same_key_total = same_tot,
+						}) or_return
+					}
+					cur = target if target == k else v
+					found = true
+					break
+				}
+				k = v_end
+			}
+		}
+		if !found {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// Appends an `.Attribute` step for attribute fact `fact_idx` of `doc` onto `out`.
+@(require_results)
+node_path_append_attr :: proc(doc: ^Document, fact_idx: u32, out: ^Node_Path, allocator := context.allocator) -> (ok: bool, err: runtime.Allocator_Error) {
+	if doc == nil || out == nil || u64(fact_idx) >= u64(len(doc.facts)) {
+		return false, nil
+	}
+	f := doc.facts[fact_idx]
+	if f.kind != .Attribute {
+		return false, nil
+	}
+	alloc := out.allocator if out.allocator.procedure != nil else allocator
+	if out.allocator.procedure == nil {
+		out.allocator = alloc
+		out.segs.allocator = alloc
+		out.text.allocator = alloc
+	}
+	kt, _ := attribute(doc, f)
+	lo, n, kok := append_token_key_text(doc, kt, &out.text, alloc) or_return
+	if !kok {
+		return false, nil
+	}
+	append(&out.segs, Node_Path_Seg{
+		kind    = .Attribute,
+		key_lo  = lo,
+		key_len = n,
+	}) or_return
+	return true, nil
+}

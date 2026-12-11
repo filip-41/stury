@@ -45,6 +45,7 @@ finish_sql_run_end :: proc(cur_w: ^Query_Worker, end: sql.Run_End, bridge_err: e
 				shared_joins = s.sql_shared_joins,
 				cancel       = s.cancel,
 				embed_host   = &cur_w.embed_host,
+				keep_origins = s.want_paths,
 			}); iend != .Done {
 				if is_budget_exceeded(s) {
 					cur_w.err_query_kind = .Exceeded if s.budget.memory > 0 else .No_Memory

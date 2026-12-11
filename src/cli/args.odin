@@ -48,6 +48,7 @@ Compat :: enum u8 { None, Backward, Forward, Full }
 Report_Kind :: enum u8 { Lines, Basic, Problem, Json, Sarif, Github, Gitlab, Junit, Ndjson }
 Color_Mode :: enum u8 { Auto, Always, Never }
 Output_Render :: enum u8 { None, Table, Markdown }
+Path_Out_Dialect :: enum u8 { None, Jq, Jsonpath, Xpath, Css }
 Var_Kind :: enum u8 { Arg, Arg_Json, Raw_File, Slurp_File }
 Rest_Mode :: enum u8 { Files, Args, Json_Args }
 Compress_Mode :: enum u8 { None, Auto, Gzip, Zstd, Lz4 }
@@ -73,6 +74,8 @@ COMPRESS_CHOICES := [?]string{"none", "auto", "gz", "zst", "lz4"}
 DECOMPRESS_CHOICES := [?]string{"auto", "none", "gz", "zst", "zlib", "lz4", "bz2", "xz"}
 @(private, rodata)
 ENCODING_CHOICES := [?]string{"auto", "utf-8", "utf-16", "utf-16le", "utf-16be", "utf-32", "utf-32le", "utf-32be", "latin1", "windows-1252"}
+@(private, rodata)
+PATH_OUT_CHOICES := [?]string{"jq", "jsonpath", "xpath", "css"}
 
 Var_Spec :: struct {
 	name: string,
@@ -187,6 +190,7 @@ Options :: struct {
 	stream_errors:     bool,
 	exit_status:       bool,
 	where_mode:        bool,
+	path_out:          Path_Out_Dialect,
 	explain:           bool,
 	explain_config:    bool,
 	in_place:          bool,

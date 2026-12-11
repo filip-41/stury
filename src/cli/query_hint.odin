@@ -23,7 +23,7 @@ should_emit_tty_field_hint :: proc "contextless" (o: ^Options) -> bool {
 	if o == nil { return false }
 	return o.stderr_is_tty && !o.raw && !o.exit_status &&
 		!o.jsonpath && !o.sql && !o.null_input && !o.raw_input &&
-		!o.stream && !o.slurp && !o.explain && !o.where_mode && !o.follow && !o.each
+		!o.stream && !o.slurp && !o.explain && !needs_provenance(o) && !o.follow && !o.each
 }
 
 @(private = "file")
@@ -287,7 +287,7 @@ should_emit_csv_infer_hint :: proc "contextless" (o: ^Options) -> bool {
 	if o == nil { return false }
 	return o.stderr_is_tty && !o.raw && !o.exit_status &&
 		!o.jsonpath && !o.null_input && !o.raw_input &&
-		!o.stream && !o.explain && !o.where_mode && !o.follow && !o.each &&
+		!o.stream && !o.explain && !needs_provenance(o) && !o.follow && !o.each &&
 		!o.infer && !o.dsv_in.infer
 }
 
@@ -342,7 +342,7 @@ maybe_emit_sql_csv_infer_hint :: proc(
 	emitted: ^bool,
 	stderr_w: io.Writer,
 ) {
-	if emitted^ || o == nil || !o.sql || o.infer || o.dsv_in.infer || o.explain || o.where_mode || o.exit_status || stderr_w.procedure == nil {
+	if emitted^ || o == nil || !o.sql || o.infer || o.dsv_in.infer || o.explain || needs_provenance(o) || o.exit_status || stderr_w.procedure == nil {
 		return
 	}
 	if !(has_tabular_input || aux_set_has_tabular(sh)) {

@@ -454,6 +454,30 @@ cli_value_emit :: proc(
 		if cfg.one_doc || e.family == .Yaml { _ = sync.atomic_add(&cfg.docs_emitted, 1) }
 		return .None
 	}
+	if sh.o.path_out != .None && !sh.o.where_mode && allow_tabular {
+		path_ok, perr := query.value_origin_path(&w.h, v, &ex.path_scratch)
+		if perr != nil { return .No_Memory }
+		format_path_out(&ex.path_sb, sh.o.path_out, &ex.path_scratch, path_ok)
+		clear(&w.buf)
+		if sh.each_join_label != "" {
+			if cfg.color {
+				append(&w.buf, "\e[35m")
+				append(&w.buf, sh.each_join_label)
+				append(&w.buf, "\e[0m:")
+			} else {
+				append(&w.buf, sh.each_join_label)
+				append(&w.buf, ':')
+			}
+		}
+		append(&w.buf, strings.to_string(ex.path_sb))
+		if cfg.raw0 {
+			append(&w.buf, 0)
+		} else if !cfg.join {
+			append(&w.buf, '\n')
+		}
+		if !engine.emit_bytes(emit, w.buf[:]) { return .Stopped }
+		return .None
+	}
 	prefix: []u8
 	if (sh.o.where_mode || sh.each_join_label != "") && allow_tabular {
 		strings.builder_reset(&ex.where_sb)
@@ -469,19 +493,31 @@ cli_value_emit :: proc(
 		}
 		if sh.o.where_mode {
 			wfile := meta.file_path if meta.file_path != "" else ex.file_name
+			disp_file := "" if (sh.o.each && sh.o.no_filename) else wfile
 			if pl, pok := query.value_place(&w.h, v); pok {
-				where_prefix(&ex.where_sb, "" if (sh.o.each && sh.o.no_filename) else wfile, pl)
-			} else if sh.o.each && !sh.o.no_filename && wfile != "" {
-				if cfg.color {
-					strings.write_string(&ex.where_sb, "\e[35m")
-					strings.write_string(&ex.where_sb, wfile)
-					strings.write_string(&ex.where_sb, "\e[0m:")
-				} else {
-					strings.write_string(&ex.where_sb, wfile)
-					strings.write_byte(&ex.where_sb, ':')
+				where_prefix(&ex.where_sb, disp_file, pl)
+			} else {
+				fb_pl: tape.Place
+				if sh.lang == .Sql && !w.sql_run.finished && len(w.sql_run.ec.rows) > 0 {
+					if rpl, rok := query.value_place(&w.h, w.sql_run.ec.rows[0]); rok {
+						fb_pl = rpl
+					}
 				}
+				if !fb_pl.ok {
+					fb_pl = ex.first_rec_place if meta.lo == max(u64) else ex.rec_place
+				}
+				where_computed_prefix(&ex.where_sb, disp_file, fb_pl, ex.rec_index, ex.rec_is_framed)
+				sync.atomic_store(&sh.where_used_fallback, 1)
 			}
-			if norm_path != "" { fmt.sbprintf(&ex.where_sb, "%s ", norm_path) }
+			if sh.o.path_out != .None {
+				path_ok, perr := query.value_origin_path(&w.h, v, &ex.path_scratch)
+				if perr != nil { return .No_Memory }
+				format_path_out(&ex.path_sb, sh.o.path_out, &ex.path_scratch, path_ok)
+				strings.write_string(&ex.where_sb, strings.to_string(ex.path_sb))
+				strings.write_byte(&ex.where_sb, ' ')
+			} else if norm_path != "" {
+				fmt.sbprintf(&ex.where_sb, "%s ", norm_path)
+			}
 		}
 		prefix = transmute([]u8)strings.to_string(ex.where_sb)
 	}
@@ -514,6 +550,48 @@ cli_value_emit :: proc(
 	return .None
 }
 
+@(private = "file")
+ensure_rec_lines_for :: proc(ex: ^Cli_Worker_Extra, src: []u8) {
+	ptr := rawptr(raw_data(src))
+	if ex.rec_lines_src_ptr != ptr || ex.rec_lines_src_len != len(src) {
+		tape.destroy_line_index(&ex.rec_lines)
+		ex.rec_lines_src_ptr = ptr
+		ex.rec_lines_src_len = len(src)
+	}
+}
+
+@(private = "file")
+record_start_place :: proc(sh: ^Shared_Query_State, ex: ^Cli_Worker_Extra, doc: ^tape.Document, meta: engine.Record_Meta, alloc: runtime.Allocator) -> tape.Place {
+	if doc == nil || len(doc.nodes) == 0 {
+		return {}
+	}
+	if (doc.format != nil && .Binary in doc.format.caps) || .Held in doc.flags {
+		return tape.node_place(doc, nil, tape.ROOT)
+	}
+	if doc.ext != nil && (doc.ext.origin.byte != 0 || doc.ext.origin.line != 0 || doc.ext.origin.col != 0) {
+		return tape.node_place(doc, nil, tape.ROOT)
+	}
+	full_src := ex.cur_src
+	if len(full_src) == 0 && sh != nil && sh.serial_worker != nil {
+		full_src = cw_extra(sh.serial_worker).cur_src
+	}
+	if len(full_src) > 0 && raw_data(doc.src) == raw_data(full_src) && len(doc.src) == len(full_src) {
+		ensure_rec_lines_for(ex, full_src)
+		di := tape.Doc_Index{lines = ex.rec_lines, allocator = alloc}
+		pl := tape.node_place(doc, &di, tape.ROOT)
+		ex.rec_lines = di.lines
+		return pl
+	}
+	if len(full_src) > 0 && meta.lo > 0 && meta.lo < u64(len(full_src)) {
+		local_pl := tape.node_place(doc, nil, tape.ROOT)
+		if local_pl.ok {
+			ensure_rec_lines_for(ex, full_src)
+			return tape.offset_place(full_src, &ex.rec_lines, meta.lo + local_pl.byte, 0, 1, alloc)
+		}
+	}
+	return tape.node_place(doc, nil, tape.ROOT)
+}
+
 @(private)
 cli_worker_prep :: proc(ctx: rawptr, cur_w: ^Query_Worker, doc: ^tape.Document, meta: engine.Record_Meta) -> engine.Exec_Error {
 	sh := (^Shared_Query_State)(ctx)
@@ -524,6 +602,21 @@ cli_worker_prep :: proc(ctx: rawptr, cur_w: ^Query_Worker, doc: ^tape.Document, 
 		ex.file_name = cw_extra(sh.serial_worker).file_name
 	}
 	ex.hook_ctx.file_path = meta.file_path if meta.file_path != "" else ex.file_name
+	ex.rec_place = {}
+	ex.rec_index = meta.record_index
+	if needs_provenance(sh.o) {
+		full_src := ex.cur_src
+		if len(full_src) == 0 && sh.serial_worker != nil {
+			full_src = cw_extra(sh.serial_worker).cur_src
+		}
+		ex.rec_is_framed = meta.lo > 0 || meta.record_index > 0 || (len(full_src) > 0 && len(meta.raw_bytes) > 0 && len(meta.raw_bytes) < len(full_src))
+		ex.rec_place = record_start_place(sh, ex, doc, meta, cur_w.alloc)
+		if ex.rec_place.ok && !ex.first_rec_place.ok {
+			ex.first_rec_place = ex.rec_place
+		}
+	} else {
+		ex.rec_is_framed = false
+	}
 	if ex.has_pipe_line {
 		// Streaming stdin already populated `ex.hook_ctx.line_number`.
 	} else if !sh.need_record_index {

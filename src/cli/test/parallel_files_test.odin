@@ -465,13 +465,14 @@ each_where_no_doubled_prefix :: proc(t: ^testing.T) {
 	want_join := fmt.aprintf("%s:1:6: 10%s:1:6: 20", f1, f2); defer delete(want_join)
 	testing.expect_value(t, rj.stdout, want_join)
 
-	// Synthesized unlocated value under `--each --where` emits `file:` once (and omits under `--no-filename`).
+	// Synthesized computed value under `--each --where` falls back to record origin (`file:line:col (computed): `)
+	// without doubling the filename prefix (and omits filename under `--no-filename`).
 	rsyn := invoke({"--each", "--where", "-c", ".a + 1", f1, f2}); defer run_out_destroy(&rsyn)
 	testing.expect_value(t, rsyn.code, 0)
-	want_syn := fmt.aprintf("%s:11\n%s:21\n", f1, f2); defer delete(want_syn)
+	want_syn := fmt.aprintf("%s:1:1 (computed): 11\n%s:1:1 (computed): 21\n", f1, f2); defer delete(want_syn)
 	testing.expect_value(t, rsyn.stdout, want_syn)
 
 	rsyn_nf := invoke({"--each", "--where", "--no-filename", "-c", ".a + 1", f1, f2}); defer run_out_destroy(&rsyn_nf)
 	testing.expect_value(t, rsyn_nf.code, 0)
-	testing.expect_value(t, rsyn_nf.stdout, "11\n21\n")
+	testing.expect_value(t, rsyn_nf.stdout, "1:1 (computed): 11\n1:1 (computed): 21\n")
 }

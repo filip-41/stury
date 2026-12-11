@@ -59,9 +59,18 @@ Quarantine_Bad_Ctx :: struct {
 Cli_Worker_Extra :: struct {
 	hook_ctx:        Hook_Ctx,
 	each_file_o:     Options,
-	render_scratch:  Render_Scratch,
-	where_sb:        strings.Builder,
-	tw:              ^engine.Dsv_Writer,
+	render_scratch:    Render_Scratch,
+	where_sb:          strings.Builder,
+	path_sb:           strings.Builder,
+	path_scratch:      tape.Node_Path,
+	rec_place:         tape.Place,
+	first_rec_place:   tape.Place,
+	rec_index:         u64,
+	rec_is_framed:     bool,
+	rec_lines:         tape.Line_Index,
+	rec_lines_src_ptr: rawptr,
+	rec_lines_src_len: int,
+	tw:                ^engine.Dsv_Writer,
 	tw_alloc:        runtime.Allocator,
 	tw_stage:        ^[dynamic]u8,
 	pipe_tab_header: [dynamic]string,
@@ -114,8 +123,9 @@ Shared_Query_State :: struct {
 	static_tab_active: bool,
 	stderr_w:          io.Writer,
 	stderr_lock:       sync.Mutex,
-	deferred_errs:     [dynamic]Deferred_Err,
-	budget_guard:      Locked_Allocator,
+	deferred_errs:       [dynamic]Deferred_Err,
+	budget_guard:        Locked_Allocator,
+	where_used_fallback: i32,
 }
 
 @(private)
@@ -175,9 +185,14 @@ Hook_Ctx :: struct {
 }
 
 @(private)
+needs_provenance :: #force_inline proc "contextless" (o: ^Options) -> bool {
+	return o.where_mode || o.path_out != .None
+}
+
+@(private)
 is_plain_json_output :: proc "contextless" (o: ^Options, cfg: ^Render_Config) -> bool {
 	return !o.join && !o.raw0 && !o.sort_keys && !o.ascii && !cfg.color && !cfg.seq &&
-		!cfg.to_tabular && !cfg.to_columnar && !cfg.to_non_json && cfg.to_render == .None && !o.where_mode && !o.exit_status
+		!cfg.to_tabular && !cfg.to_columnar && !cfg.to_non_json && cfg.to_render == .None && !needs_provenance(o) && !o.exit_status
 }
 
 @(private)
@@ -226,6 +241,7 @@ cli_worker_setup :: proc(ctx: rawptr, w: ^Query_Worker) -> bool {
 	if aerr != nil || ex == nil { return false }
 	ex^ = {
 		where_sb = strings.builder_make(w.alloc),
+		path_sb  = strings.builder_make(w.alloc),
 		hook_ctx = {o = sh.o, stderr_w = sh.stderr_w, alloc = w.alloc},
 	}
 	render_scratch_init(&ex.render_scratch, w.alloc)
@@ -272,6 +288,9 @@ cli_worker_drop :: proc(_: rawptr, w: ^Query_Worker) {
 	hook_ctx_close(&ex.hook_ctx)
 	render_scratch_destroy(&ex.render_scratch)
 	strings.builder_destroy(&ex.where_sb)
+	strings.builder_destroy(&ex.path_sb)
+	tape.destroy_node_path(&ex.path_scratch)
+	tape.destroy_line_index(&ex.rec_lines)
 	if ex.tw != nil {
 		ta := ex.tw_alloc if ex.tw_alloc.procedure != nil else a
 		engine.dsv_writer_drop(ex.tw)
@@ -303,6 +322,9 @@ cli_worker_reset :: proc(_: rawptr, w: ^Query_Worker) {
 	ex := cw_extra(w)
 	if ex == nil { return }
 	ex.file_name, ex.hook_ctx.file_path, ex.tw, ex.tw_alloc, ex.tw_stage, ex.rtw, ex.cw = "", "", nil, {}, nil, nil, nil
+	ex.rec_place, ex.first_rec_place, ex.rec_index, ex.rec_is_framed = {}, {}, 0, false
+	tape.destroy_line_index(&ex.rec_lines)
+	ex.rec_lines_src_ptr, ex.rec_lines_src_len = nil, 0
 }
 
 @(private = "file")
@@ -366,7 +388,7 @@ shared_query_init_jsonpath :: proc(o: ^Options, cfg: ^Render_Config, prog: ^stur
 		budget            = o.budget,
 		budget_alloc      = balloc,
 		budget_exceeded   = &sh.budget_guard.exceeded if o.budget.memory > 0 else nil,
-		want_paths        = o.where_mode,
+		want_paths        = needs_provenance(o),
 		track_exit_status = o.exit_status,
 		with_attrs        = o.with_attrs,
 		hooks             = cli_session_hooks(sh),
@@ -393,6 +415,7 @@ shared_query_init_sql :: proc(o: ^Options, cfg: ^Render_Config, prog: ^stury.Sql
 		budget            = o.budget,
 		budget_alloc      = balloc,
 		budget_exceeded   = &sh.budget_guard.exceeded if o.budget.memory > 0 else nil,
+		want_paths        = needs_provenance(o),
 		track_exit_status = o.exit_status,
 		fast_json         = fast_json,
 		with_attrs        = o.with_attrs,
@@ -480,7 +503,7 @@ shared_query_init_jq :: proc(o: ^Options, cfg: ^Render_Config, prog: ^jq.Program
 		budget            = o.budget,
 		budget_alloc      = balloc,
 		budget_exceeded   = &sh.budget_guard.exceeded if o.budget.memory > 0 else nil,
-		want_paths        = o.where_mode,
+		want_paths        = needs_provenance(o),
 		track_exit_status = o.exit_status,
 		needs_overlay     = to_needs_overlay,
 		need_stream_prog  = o.stream,
@@ -529,7 +552,7 @@ shared_query_init_jq_borrowed :: proc(
 		budget            = o.budget,
 		budget_alloc      = balloc,
 		budget_exceeded   = &sh.budget_guard.exceeded if o.budget.memory > 0 else nil,
-		want_paths        = o.where_mode,
+		want_paths        = needs_provenance(o),
 		track_exit_status = o.exit_status,
 		needs_overlay     = to_needs_overlay,
 		need_stream_prog  = o.stream,

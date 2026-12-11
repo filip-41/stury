@@ -23,6 +23,10 @@ Xc_Emit_Ctx :: struct {
 	render_scratch: Render_Scratch,
 	buf:            [dynamic]u8,
 	label_sb:       strings.Builder,
+	path_sb:        strings.Builder,
+	path_scratch:   tape.Node_Path,
+	file_name:      string,
+	rec_place:      tape.Place,
 	each_join:      string,
 	tw:             ^engine.Dsv_Writer,
 	tw_stage:       ^[dynamic]u8,
@@ -307,16 +311,67 @@ xc_emit_value :: proc(raw: rawptr, v: query.Value) -> bool {
 		return true
 	}
 
+	if c.o.path_out != .None && !c.o.where_mode {
+		path_ok, perr := query.value_origin_path(c.h, v, &c.path_scratch)
+		if perr != nil {
+			c.failed, c.err_msg = true, strings.clone("out of memory", c.alloc)
+			return false
+		}
+		format_path_out(&c.path_sb, c.o.path_out, &c.path_scratch, path_ok)
+		clear(&c.buf)
+		if c.each_join != "" {
+			if cfg.color {
+				append(&c.buf, "\e[35m")
+				append(&c.buf, c.each_join)
+				append(&c.buf, "\e[0m:")
+			} else {
+				append(&c.buf, c.each_join)
+				append(&c.buf, ':')
+			}
+		}
+		append(&c.buf, strings.to_string(c.path_sb))
+		if cfg.raw0 {
+			append(&c.buf, 0)
+		} else if !cfg.join {
+			append(&c.buf, '\n')
+		}
+		if !engine.emit_bytes(c.emit, c.buf[:]) {
+			c.stopped = true
+			return false
+		}
+		return true
+	}
+
 	prefix: []u8
-	if c.each_join != "" {
+	if c.o.where_mode || c.each_join != "" {
 		strings.builder_reset(&c.label_sb)
-		if cfg.color {
-			strings.write_string(&c.label_sb, "\e[35m")
-			strings.write_string(&c.label_sb, c.each_join)
-			strings.write_string(&c.label_sb, "\e[0m:")
-		} else {
-			strings.write_string(&c.label_sb, c.each_join)
-			strings.write_byte(&c.label_sb, ':')
+		if c.each_join != "" {
+			if cfg.color {
+				strings.write_string(&c.label_sb, "\e[35m")
+				strings.write_string(&c.label_sb, c.each_join)
+				strings.write_string(&c.label_sb, "\e[0m:")
+			} else {
+				strings.write_string(&c.label_sb, c.each_join)
+				strings.write_byte(&c.label_sb, ':')
+			}
+		}
+		if c.o.where_mode {
+			disp_file := "" if (c.o.each && c.o.no_filename) else c.file_name
+			if pl, pok := query.value_place(c.h, v); pok {
+				where_prefix(&c.label_sb, disp_file, pl)
+			} else {
+				where_computed_prefix(&c.label_sb, disp_file, c.rec_place, 0, false)
+			}
+			if c.o.path_out != .None {
+				path_ok, perr := query.value_origin_path(c.h, v, &c.path_scratch)
+				if perr != nil {
+					c.failed, c.err_msg = true, strings.clone("out of memory", c.alloc)
+					return false
+				}
+				format_path_out(&c.path_sb, c.o.path_out, &c.path_scratch, path_ok)
+				strings.write_string(&c.label_sb, strings.to_string(c.path_sb))
+				strings.write_byte(&c.label_sb, ' ')
+			}
 		}
 		prefix = transmute([]u8)strings.to_string(c.label_sb)
 	}
@@ -400,7 +455,7 @@ run_xpath_css_query :: proc(
 	fb := [1]string{"-"}
 	paths := o.files[:] if (len(o.files) > 0 || o.walked) else fb[:]
 	has_cfg_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
-	show_labels := o.each && !o.no_filename
+	show_labels := o.each && !o.no_filename && !o.where_mode
 
 	emit := engine.Emitter{fn = out_sink_emit, data = osink}
 	ectx := Xc_Emit_Ctx{
@@ -410,6 +465,7 @@ run_xpath_css_query :: proc(
 		emit     = emit,
 		buf      = make([dynamic]u8, 0, 256, alloc),
 		label_sb = strings.builder_make(alloc),
+		path_sb  = strings.builder_make(alloc),
 		alloc    = alloc,
 	}
 	render_scratch_init(&ectx.render_scratch, alloc)
@@ -418,6 +474,8 @@ run_xpath_css_query :: proc(
 		render_scratch_destroy(&ectx.render_scratch)
 		delete(ectx.buf)
 		strings.builder_destroy(&ectx.label_sb)
+		strings.builder_destroy(&ectx.path_sb)
+		tape.destroy_node_path(&ectx.path_scratch)
 		if ectx.err_msg != "" { delete(ectx.err_msg, alloc) }
 	}
 
@@ -505,6 +563,8 @@ run_xpath_css_query :: proc(
 
 		ectx.h = &h
 		ectx.o = &file_o
+		ectx.file_name = disp
+		ectx.rec_place = tape.node_place(&d_block.doc, &d_block.index, tape.ROOT) if needs_provenance(&file_o) else {}
 		ectx.emitted = 0
 		ectx.failed = false
 		ectx.stopped = false

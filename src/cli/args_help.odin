@@ -27,6 +27,7 @@ flag_value_hint :: proc "contextless" (f: Comp_Flag) -> string {
 	case .Compress:     return "<codec>"
 	case .Decompress:   return "<codec>"
 	case .Encoding:     return "<enc>"
+	case .Path_Out:     return "<dialect>"
 	case .Pair_Any:     return "<k> <v>"
 	case .Pair_File:    return "<k> <file>"
 	case .Any:
@@ -199,7 +200,7 @@ root_flag_group :: proc "contextless" (f: Comp_Flag) -> Root_Help_Group {
 	case "from-file", "library-path", "arg", "argjson", "rawfile", "slurpfile",
 	     "with", "args", "jsonargs", "jsonpath", "sql", "permissive",
 	     "xpath", "xpath-ns", "css", "exit-status", "stream", "stream-errors",
-	     "follow", "sample", "each", "no-filename", "where",
+	     "follow", "sample", "each", "no-filename", "where", "path-out",
 	     "explain", "no-file-refs", "seed":
 		return .Query
 	case "skip-bad", "quarantine", "threads",
@@ -292,7 +293,7 @@ topic_flag_relevant :: proc "contextless" (topic: Help_Topic, long: string) -> b
 		switch long {
 		case "seq", "non-finite", "encoding-lossy", "compact-output", "indent", "tab",
 		     "sort-keys", "ascii-output", "color-output", "monochrome-output", "raw-output",
-		     "join-output", "raw-output0", "unbuffered", "with", "where", "stream", "stream-errors":
+		     "join-output", "raw-output0", "unbuffered", "with", "where", "path-out", "stream", "stream-errors":
 			return true
 		}
 	case .Csv:
@@ -308,12 +309,12 @@ topic_flag_relevant :: proc "contextless" (topic: Help_Topic, long: string) -> b
 		}
 	case .Xml:
 		switch long {
-		case "xml-arrays", "with-attrs", "xinclude", "xinclude-base", "unread-entities", "infer", "root", "encoding-lossy", "compact-output", "indent", "tab", "sort-keys", "ascii-output", "facts":
+		case "xml-arrays", "with-attrs", "xinclude", "xinclude-base", "unread-entities", "infer", "root", "encoding-lossy", "compact-output", "indent", "tab", "sort-keys", "ascii-output", "facts", "where", "path-out":
 			return true
 		}
 	case .Html:
 		switch long {
-		case "with-attrs", "infer", "facts", "encoding-lossy", "compact-output", "indent", "tab", "sort-keys", "ascii-output":
+		case "with-attrs", "infer", "facts", "encoding-lossy", "compact-output", "indent", "tab", "sort-keys", "ascii-output", "where", "path-out":
 			return true
 		}
 	case .Toml:
@@ -615,6 +616,8 @@ Key options:
   --permissive      Treat unknown column names as NULL instead of an error
   --infer           Infer numeric/boolean/null types in CSV/TSV/XML/HTML
   --to <fmt>        Output as json, ndjson, csv, tsv, table, markdown, parquet
+  --where           Annotate each row with source location (record fallback)
+  --path-out <d>    Emit origin paths in jq, jsonpath, xpath, or css dialect
   --arg / --argjson Bind $name parameters in SQL expressions
   -f, --from-file   Read the SQL query from a file
 
@@ -637,6 +640,7 @@ Key options:
   --from / --to     Select input and output formats (or table / markdown)
   -r, --raw-output  Print matched strings without JSON quotes
   --where           Annotate each matched value with its source location
+  --path-out <d>    Emit matched paths in jq, jsonpath, xpath, or css dialect
   -f, --from-file   Read the JSONPath expression from a file
 
 Examples:
@@ -658,6 +662,8 @@ Key options:
   --xpath-ns P=URI  Bind XML namespace prefix for XPath name tests (repeatable)
   --from xml|html   Force XML or HTML parsing for stdin
   -r, --raw-output  Output matched text without JSON quotes
+  --where           Annotate each matched value with its source location
+  --path-out <d>    Emit matched paths in jq, jsonpath, xpath, or css dialect
   --to <fmt>        Format results as json, csv, table, markdown, xml, etc.
 
 Examples:
@@ -677,6 +683,8 @@ Syntax highlights:
 Key options:
   --from html|xml   Force HTML or XML parsing for stdin
   -r, --raw-output  Output extracted strings without JSON quotes
+  --where           Annotate each matched value with its source location
+  --path-out <d>    Emit matched paths in jq, jsonpath, xpath, or css dialect
   --to <fmt>        Format results as json, ndjson, csv, table, markdown, etc.
   -f, --from-file   Read the CSS selector from a file
 

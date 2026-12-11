@@ -217,6 +217,29 @@ where_prefix :: proc(b: ^strings.Builder, file: string, p: tape.Place) {
 	}
 }
 
+where_computed_prefix :: proc(b: ^strings.Builder, file: string, p: tape.Place, rec_index: u64, is_framed: bool) {
+	if p.ok {
+		if file != "" {
+			strings.write_string(b, file)
+			strings.write_byte(b, ':')
+		}
+		if p.line > 0 {
+			fmt.sbprintf(b, "%d:%d (computed): ", p.line, p.col)
+		} else if p.byte == 0 && is_framed {
+			fmt.sbprintf(b, "record %d (computed): ", rec_index + 1)
+		} else {
+			fmt.sbprintf(b, "byte %d (computed): ", p.byte)
+		}
+		return
+	}
+	if file != "" {
+		strings.write_string(b, file)
+		strings.write_string(b, " (computed): ")
+	} else {
+		strings.write_string(b, "(computed): ")
+	}
+}
+
 @(private = "file")
 color_wrap :: proc(out: ^[dynamic]u8, cfg: ^Render_Config, slot: int, open: bool) {
 	if cfg.color { append(out, cfg.colors[slot] if open else ANSI_RESET) }
