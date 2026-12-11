@@ -100,6 +100,14 @@ static void test_abi_layout(void) {
     CHECK_EQ_U64(offsetof(stury_budget_t, steps), 16);
     CHECK_EQ_U64(offsetof(stury_budget_t, expansion), 24);
 
+    CHECK_EQ_U64(sizeof(stury_fmt_opts_t), 40);
+    CHECK_EQ_U64(offsetof(stury_fmt_opts_t, indent), 0);
+    CHECK_EQ_U64(offsetof(stury_fmt_opts_t, compact), 1);
+    CHECK_EQ_U64(offsetof(stury_fmt_opts_t, tab), 2);
+    CHECK_EQ_U64(offsetof(stury_fmt_opts_t, sort_keys), 3);
+    CHECK_EQ_U64(offsetof(stury_fmt_opts_t, ascii), 4);
+    CHECK_EQ_U64(offsetof(stury_fmt_opts_t, budget), 8);
+
     CHECK_EQ_U64(sizeof(stury_format_t), 4);
     CHECK_EQ_U64(sizeof(stury_caps_t), 4);
     CHECK_EQ_U64(sizeof(stury_facts_t), 4);
@@ -1526,6 +1534,64 @@ static void test_zstd_capi(void) {
     stury_arena_free(a);
 }
 
+/* -------------------------------------------------------------------------
+ * 12. Surgical range formatting (`stury_fmt_range`)
+ * ------------------------------------------------------------------------- */
+static void test_fmt_range(void) {
+    stury_arena_t *a = stury_arena_new();
+    uint8_t *out = NULL;
+    size_t out_len = 0;
+    stury_err_t err;
+
+    CHECK(a != NULL);
+
+    /* 1. JSON range formatting with explicit stury_fmt_opts_t */
+    {
+        const char *src = "{\n  \"keep\":   [1,   2,3],\n  \"fmt\": {\"z\":1,\"a\":2}\n}\n";
+        stury_fmt_opts_t opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.indent = 2;
+        opts.sort_keys = true;
+        err = stury_fmt_range(a, u8_ptr(src), strlen(src), STURY_FORMAT_JSON, 3, 1, 3, 24, &opts, &out, &out_len);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        CHECK(bytes_eq(out, out_len, "{\n  \"keep\":   [1,   2,3],\n  \"fmt\": {\n    \"a\": 2,\n    \"z\": 1\n  }\n}\n"));
+    }
+
+    /* 2. YAML block mapping after `# comment` preserves nested indentation */
+    {
+        const char *src = "keep:   [1,  2]\na: # keep\n  z: 2\n  x: 1\n";
+        stury_fmt_opts_t opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.sort_keys = true;
+        err = stury_fmt_range(a, u8_ptr(src), strlen(src), STURY_FORMAT_YAML, 2, 1, 4, 7, &opts, &out, &out_len);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        CHECK(bytes_eq(out, out_len, "keep:   [1,  2]\na: # keep\n  x: 1\n  z: 2\n"));
+    }
+
+    /* 3. Zero-width whitespace and comment-only selections leave input untouched */
+    {
+        const char *src = "# top comment\nkeep:   [1,  2]\n";
+        err = stury_fmt_range(a, u8_ptr(src), strlen(src), STURY_FORMAT_YAML, 1, 1, 1, 14, NULL, &out, &out_len);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        CHECK(bytes_eq(out, out_len, src));
+
+        err = stury_fmt_range(a, u8_ptr(src), strlen(src), STURY_FORMAT_YAML, 2, 6, 2, 6, NULL, &out, &out_len);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        CHECK(bytes_eq(out, out_len, src));
+    }
+
+    /* 4. Error handling: invalid range, out of bounds, unsupported format, NULL arena */
+    {
+        const char *src = "{\"a\":1}\n";
+        CHECK_EQ_U64(stury_fmt_range(a, u8_ptr(src), strlen(src), STURY_FORMAT_JSON, 1, 5, 1, 2, NULL, &out, &out_len).code, STURY_ERR_INVALID_ARG);
+        CHECK_EQ_U64(stury_fmt_range(a, u8_ptr(src), strlen(src), STURY_FORMAT_JSON, 9, 1, 10, 1, NULL, &out, &out_len).code, STURY_ERR_INVALID_ARG);
+        CHECK_EQ_U64(stury_fmt_range(a, u8_ptr(src), strlen(src), STURY_FORMAT_CBOR, 1, 1, 1, 2, NULL, &out, &out_len).code, STURY_ERR_UNSUPPORTED);
+        CHECK_EQ_U64(stury_fmt_range(NULL, u8_ptr(src), strlen(src), STURY_FORMAT_JSON, 1, 1, 1, 2, NULL, &out, &out_len).code, STURY_ERR_INVALID_ARG);
+    }
+
+    stury_arena_free(a);
+}
+
 int main(void) {
     test_abi_layout();
     test_arena_and_formats();
@@ -1538,6 +1604,7 @@ int main(void) {
     test_multithreaded_shared_handles();
     test_xpath_and_html_rewriter();
     test_zstd_capi();
+    test_fmt_range();
 
     if (g_failures > 0) {
         fprintf(stderr, "c_consumer_test: %d/%d checks FAILED\n", g_failures, g_checks);

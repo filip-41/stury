@@ -1815,4 +1815,23 @@ regression_round3_fixes :: proc(t: ^testing.T) {
 		defer delete(out)
 		testing.expect(t, strings.contains(string(out), "# trailing foot"), string(out))
 	}
+
+	// 7. Root `.Comment` inserts AFTER leading UTF-8 BOM (never before `\xEF\xBB\xBF`).
+	{
+		bom_src := transmute([]u8)string("\xEF\xBB\xBF[sec]\na = 1\n")
+		doc, err := ini.build(bom_src)
+		testing.expect_value(t, err, nil)
+		defer ini.destroy(&doc)
+
+		ov: ini.Overlay
+		testing.expect_value(t, ini.edit_init(&ov, &doc), nil)
+		defer ini.edit_destroy(&ov)
+		rh, herr := edit.handle_for_base(&ov, tape.ROOT)
+		testing.expect_value(t, herr, nil)
+		testing.expect_value(t, edit.set_fact(&ov, rh, .Comment, {"header"}), nil)
+		res, cerr := ini.commit(&ov)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "\xEF\xBB\xBF# header\n[sec]\na = 1\n")
+	}
 }

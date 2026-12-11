@@ -200,6 +200,16 @@ Fmt_Opts :: struct {
 	budget:    Budget,
 }
 
+#assert(offset_of(Fmt_Opts, indent) == 0)
+#assert(offset_of(Fmt_Opts, compact) == 1)
+#assert(offset_of(Fmt_Opts, tab) == 2)
+#assert(offset_of(Fmt_Opts, sort_keys) == 3)
+#assert(offset_of(Fmt_Opts, ascii) == 4)
+when size_of(rawptr) == 8 {
+	#assert(size_of(Fmt_Opts) == 40)
+	#assert(offset_of(Fmt_Opts, budget) == 8)
+}
+
 @(export)
 stury_fmt_range :: proc "c" (
 	a: ^Arena,

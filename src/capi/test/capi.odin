@@ -1611,4 +1611,33 @@ capi_fmt_range :: proc(t: ^testing.T) {
 		testing.expect_value(t, capi.stury_fmt_range(a, p, n, u32(engine.Format_Id.Json), 1, 1, 1, 2, nil, nil, &out_len).code, capi.Err_Code.Invalid_Arg)
 		testing.expect_value(t, capi.stury_fmt_range(a, nil, 5, u32(engine.Format_Id.Json), 1, 1, 1, 2, nil, &out, &out_len).code, capi.Err_Code.Invalid_Arg)
 	}
+
+	// 5. YAML block value after `# comment` preserves nested indentation; zero-width whitespace & comment-only ranges stay untouched.
+	{
+		src := "a: # keep\n  x: 1\n  y: 2\ntail:   [1,  2]\n"
+		p, n := c_slice(src)
+		out: [^]u8
+		out_len: c.size_t
+		err := capi.stury_fmt_range(a, p, n, u32(engine.Format_Id.Yaml), 1, 1, 3, 7, nil, &out, &out_len)
+		testing.expect_value(t, err.code, capi.Err_Code.Ok)
+		testing.expect_value(t, string(out[:out_len]), src)
+
+		src2 := "keep:   [1,  2]\na: # keep\n  z: 2\n  x: 1\n"
+		p2, n2 := c_slice(src2)
+		opts := capi.Fmt_Opts{sort_keys = true}
+		err2 := capi.stury_fmt_range(a, p2, n2, u32(engine.Format_Id.Yaml), 2, 1, 4, 7, &opts, &out, &out_len)
+		testing.expect_value(t, err2.code, capi.Err_Code.Ok)
+		testing.expect_value(t, string(out[:out_len]), "keep:   [1,  2]\na: # keep\n  x: 1\n  z: 2\n")
+
+		cmt_src := "# header comment\nkeep:   [1,  2]\n"
+		pc, nc := c_slice(cmt_src)
+		// Comment-only selection
+		err_c := capi.stury_fmt_range(a, pc, nc, u32(engine.Format_Id.Yaml), 1, 1, 1, 17, nil, &out, &out_len)
+		testing.expect_value(t, err_c.code, capi.Err_Code.Ok)
+		testing.expect_value(t, string(out[:out_len]), cmt_src)
+		// Zero-width whitespace cursor (space after `keep:`)
+		err_ws := capi.stury_fmt_range(a, pc, nc, u32(engine.Format_Id.Yaml), 2, 6, 2, 6, nil, &out, &out_len)
+		testing.expect_value(t, err_ws.code, capi.Err_Code.Ok)
+		testing.expect_value(t, string(out[:out_len]), cmt_src)
+	}
 }

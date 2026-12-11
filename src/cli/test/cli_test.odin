@@ -2787,6 +2787,35 @@ cli_multidoc_vars_and_fmt_range :: proc(t: ^testing.T) {
 		testing.expect_value(t, ryb.code, 0)
 		testing.expect_value(t, ryb.stdout, "# keep top\nkeep:   [1,  2]\nfmt:\n  a: 1\n  b: 2\ntail:   'keep'\n")
 
+		// YAML multi-line block mapping after `# comment` keeps nested indentation (never hoists `y: 2` out of `a`).
+		yaml_cmt_blk := "keep:   [1,  2]\na: # keep\n  z: 2\n  x: 1\n"
+		rycb := invoke_str({"fmt", "--from", "yaml", "--range", "2:1-4:7", "--sort-keys"}, yaml_cmt_blk)
+		defer run_out_destroy(&rycb)
+		testing.expect_value(t, rycb.code, 0)
+		testing.expect_value(t, rycb.stdout, "keep:   [1,  2]\na: # keep\n  x: 1\n  z: 2\n")
+
+		yaml_cmt_blk2 := "a: # keep\n  x: 1\n  y: 2\ntail:   [3,  4]\n"
+		rycb2 := invoke_str({"fmt", "--from", "yaml", "--range", "1:1-3:7"}, yaml_cmt_blk2)
+		defer run_out_destroy(&rycb2)
+		testing.expect_value(t, rycb2.code, 0)
+		testing.expect_value(t, rycb2.stdout, yaml_cmt_blk2)
+
+		// Zero-width whitespace and comment-only selections leave input completely untouched.
+		ry_ws := invoke_str({"fmt", "--from", "yaml", "--range", "2:6-2:6"}, yaml_in)
+		defer run_out_destroy(&ry_ws)
+		testing.expect_value(t, ry_ws.code, 0)
+		testing.expect_value(t, ry_ws.stdout, yaml_in)
+
+		ry_cmt := invoke_str({"fmt", "--from", "yaml", "--range", "1:1-1:11"}, yaml_in)
+		defer run_out_destroy(&ry_cmt)
+		testing.expect_value(t, ry_cmt.code, 0)
+		testing.expect_value(t, ry_cmt.stdout, yaml_in)
+
+		rj_ws := invoke_str({"fmt", "--range", "1:2-1:2"}, json_in)
+		defer run_out_destroy(&rj_ws)
+		testing.expect_value(t, rj_ws.code, 0)
+		testing.expect_value(t, rj_ws.stdout, json_in)
+
 		// TOML on file with `--diff`, `--check`, and `-i`.
 		toml_in := "# keep\nkeep   =   1\n[srv]\nhost=\"localhost\"\nport=8080\n"
 		tf := write_tmp_file(t, dir, "cfg.toml", transmute([]u8)toml_in); defer delete(tf)

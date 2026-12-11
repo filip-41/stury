@@ -22,10 +22,10 @@
  *   programs, Zstandard dictionaries, and built documents are immutable and
  *   safe to share concurrently across threads.
  * - Wherever `stury_arena_t *a` is used only for error messages (i.e. all calls
- *   except `stury_write`, `stury_convert`, `stury_overlay_commit`,
- *   `stury_zstd_decompress`, and `stury_zstd_compress`, which allocate output
- *   buffers in `a`), passing `a == NULL` is allowed and falls back to static
- *   NUL-terminated error strings.
+ *   except `stury_write`, `stury_convert`, `stury_fmt_range`,
+ *   `stury_overlay_commit`, `stury_zstd_decompress`, and `stury_zstd_compress`,
+ *   which allocate output buffers in `a`), passing `a == NULL` is allowed and
+ *   falls back to static NUL-terminated error strings.
  * - Callback slices (`bytes`, `norm_path`) delivered to `stury_emit_fn` and
  *   `stury_jsonpath_emit_fn` are borrowed only for the duration of the callback
  *   invocation and are NOT guaranteed to be NUL-terminated; callers that keep

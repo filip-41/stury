@@ -389,127 +389,10 @@ doc_has_nonmonotonic_lo :: proc(doc: ^tape.Document) -> bool #no_bounds_check {
 }
 
 @(private = "file")
-ini_facts_only_comments :: proc "contextless" (facts: []edit.Fact_Override, allow_inline: bool) -> bool {
-	for f in facts {
-		if f.kind == .Comment || f.kind == .Comment_Foot { continue }
-		if f.kind == .Comment_Inline && allow_inline { continue }
-		return false
-	}
-	return true
-}
-
-@(private = "file")
-emit_ini_comment_splices :: proc(
-	doc: ^tape.Document,
-	node: tape.Node_Index,
-	facts: []edit.Fact_Override,
-	head_anchor: u64,
-	inline_anchor: u64,
-	is_root: bool,
-	eol: string,
-	splices: ^[dynamic]edit.Splice,
-	owned_bufs: ^[dynamic][dynamic]u8,
-	scratch: runtime.Allocator,
-) -> edit.Error {
-	src := doc.src
-	for f in facts {
-		if f.kind != .Comment && f.kind != .Comment_Inline && f.kind != .Comment_Foot {
-			continue
-		}
-		if f.kind == .Comment_Inline && is_root { continue }
-		existing := edit.collect_base_facts(doc, node, f.kind, scratch) or_return
-		defer delete(existing)
-		is_inline := f.kind == .Comment_Inline
-		if f.deleted || len(f.values) == 0 {
-			for bf in existing {
-				lo, hi := edit.comment_delete_span(src, bf.lo, bf.lo + u64(bf.n), is_inline)
-				append(splices, edit.Splice{lo = lo, hi = hi, seq = len(splices), base_node = node, flags = {.Full_Rewalk}}) or_return
-			}
-			continue
-		}
-		if is_inline && len(f.values) > 1 {
-			return edit.refuse(.Fact_No_Place, "inline comment cannot span multiple lines", node, inline_anchor)
-		}
-		for line in f.values {
-			for c in transmute([]u8)line {
-				if (c < 0x20 && c != '\t') || c == 0x7f {
-					return edit.refuse(.Fact_No_Place, "comment contains disallowed control byte", node, head_anchor)
-				}
-			}
-			if !utf8.valid_string(line) {
-				return edit.refuse(.Fact_No_Place, "comment must be valid UTF-8", node, head_anchor)
-			}
-		}
-		marker := u8('#')
-		if len(existing) > 0 && existing[0].lo < u64(len(src)) && (src[existing[0].lo] == ';' || src[existing[0].lo] == '#') {
-			marker = src[existing[0].lo]
-		}
-		buf := make([dynamic]u8, 0, 64, scratch) or_return
-		pushed := false
-		defer if !pushed { delete(buf) }
-		lo, hi: u64
-		flags := edit.Splice_Flags{.Full_Rewalk}
-		#partial switch f.kind {
-		case .Comment:
-			indent := "" if is_root else ini_line_indent(src, head_anchor)
-			for line in f.values {
-				if len(indent) > 0 { append(&buf, indent) or_return }
-				append(&buf, marker) or_return
-				if f.padded && len(line) > 0 { append(&buf, ' ') or_return }
-				append(&buf, line) or_return
-				append(&buf, eol) or_return
-			}
-			if len(existing) > 0 {
-				last := existing[len(existing) - 1]
-				lo = ini_line_start(src, existing[0].lo)
-				hi = ini_next_line(src, last.lo + u64(last.n))
-			} else {
-				lo = 0 if is_root else ini_line_start(src, head_anchor)
-				hi = lo
-			}
-		case .Comment_Inline:
-			has_existing := len(existing) > 0
-			if !has_existing { append(&buf, ' ') or_return }
-			append(&buf, marker) or_return
-			if f.padded && len(f.values[0]) > 0 { append(&buf, ' ') or_return }
-			append(&buf, f.values[0]) or_return
-			if has_existing {
-				last := existing[len(existing) - 1]
-				lo = existing[0].lo
-				hi = last.lo + u64(last.n)
-			} else {
-				lo = inline_anchor
-				hi = inline_anchor
-			}
-		case .Comment_Foot:
-			if len(existing) > 0 {
-				last := existing[len(existing) - 1]
-				lo = ini_line_start(src, existing[0].lo)
-				hi = ini_next_line(src, last.lo + u64(last.n))
-				for line in f.values {
-					append(&buf, marker) or_return
-					if f.padded && len(line) > 0 { append(&buf, ' ') or_return }
-					append(&buf, line) or_return
-					append(&buf, eol) or_return
-				}
-			} else {
-				eof := u64(len(src))
-				if eof > 0 && src[eof - 1] != '\n' { append(&buf, eol) or_return }
-				for line in f.values {
-					append(&buf, marker) or_return
-					if f.padded && len(line) > 0 { append(&buf, ' ') or_return }
-					append(&buf, line) or_return
-					append(&buf, eol) or_return
-				}
-				lo, hi = eof, eof
-				flags += {.End_Insert}
-			}
-		}
-		append(splices, edit.Splice{lo = lo, hi = hi, text = buf[:], seq = len(splices), base_node = node, flags = flags}) or_return
-		append(owned_bufs, buf) or_return
-		pushed = true
-	}
-	return nil
+INI_COMMENT_SPEC :: edit.Line_Comment_Spec{
+	prefix      = "#",
+	alt_marker  = ';',
+	indent_head = true,
 }
 
 @(private = "file")
@@ -671,12 +554,12 @@ emit_container_splices :: proc(
 				return true, nil
 			}
 			if len(child.facts) > 0 {
-				if !ini_facts_only_comments(child.facts[:], true) {
+				if !edit.facts_only_comments(child.facts[:], true) {
 					return true, nil
 				}
 				sec_lo := doc.nodes[bm.kn].lo
 				hdr_hi := doc.nodes[bm.vn].lo
-				emit_ini_comment_splices(doc, bm.vn, child.facts[:], sec_lo, hdr_hi, false, eol, splices, owned_bufs, scratch) or_return
+				edit.emit_line_comment_splices(doc, bm.vn, child.facts[:], sec_lo, hdr_hi, false, eol, INI_COMMENT_SPEC, splices, owned_bufs, scratch) or_return
 			}
 			sub_full := emit_container_splices(ov, doc, m.handle, bm.vn, false, spec, budget, eol, ascii, splices, owned_bufs, scratch) or_return
 			if sub_full {
@@ -706,13 +589,13 @@ emit_container_splices :: proc(
 		if m.handle != edit.NO_HANDLE {
 			if child, cok := edit.get_node(ov, m.handle); cok {
 				if len(child.facts) > 0 {
-					if !ini_facts_only_comments(child.facts[:], true) {
+					if !edit.facts_only_comments(child.facts[:], true) {
 						return true, nil
 					}
 					kt := doc.nodes[bm.kn]
 					vt := doc.nodes[bm.vn]
 					_, val_hi := ini_value_span(doc.src, vt)
-					emit_ini_comment_splices(doc, bm.vn, child.facts[:], kt.lo, val_hi, false, eol, splices, owned_bufs, scratch) or_return
+					edit.emit_line_comment_splices(doc, bm.vn, child.facts[:], kt.lo, val_hi, false, eol, INI_COMMENT_SPEC, splices, owned_bufs, scratch) or_return
 				}
 				if child.state == .Replaced || (child.has_edits && len(child.facts) == 0) {
 					vbuf := make([dynamic]u8, scratch)
@@ -838,7 +721,7 @@ commit_ini :: proc(
 	edit.ensure_linked(ov) or_return
 
 	root_node, has_root := edit.get_node(ov, ov.root)
-	if opts.reflow || !has_root || root_node.state == .Replaced || (len(root_node.facts) > 0 && !ini_facts_only_comments(root_node.facts[:], false)) ||
+	if opts.reflow || !has_root || root_node.state == .Replaced || (len(root_node.facts) > 0 && !edit.facts_only_comments(root_node.facts[:], false)) ||
 	   doc.format != as(spec) || len(doc.nodes) == 0 || doc.nodes[tape.ROOT].kind != .Object ||
 	   .Held in doc.flags || .Dropped in doc.flags {
 		return fallback_full_spell(spec, ov, opts, scratch, allocator)
@@ -856,7 +739,7 @@ commit_ini :: proc(
 
 	eol := edit.detect_eol(doc.src)
 	if len(root_node.facts) > 0 {
-		emit_ini_comment_splices(doc, tape.ROOT, root_node.facts[:], 0, u64(len(doc.src)), true, eol, &splices, &owned_bufs, scratch) or_return
+		edit.emit_line_comment_splices(doc, tape.ROOT, root_node.facts[:], 0, u64(len(doc.src)), true, eol, INI_COMMENT_SPEC, &splices, &owned_bufs, scratch) or_return
 	}
 	need_full := emit_container_splices(ov, doc, ov.root, tape.ROOT, true, spec, opts.budget, eol, false, &splices, &owned_bufs, scratch) or_return
 	if need_full {

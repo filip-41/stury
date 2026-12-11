@@ -2264,4 +2264,59 @@ regression_round3_fixes :: proc(t: ^testing.T) {
 		testing.expect(t, hcl.validate(transmute([]u8)string("a = 1 <<<EOF\nhi\nEOF\n"), .Hcl, {}, alloc) != nil)
 		testing.expect_value(t, hcl.validate(transmute([]u8)string("m = {\n  var.k = 1\n  lower(\"A\") = 2\n  -1 = \"neg\"\n}\n"), .Hcl, {}, alloc), nil)
 	}
+
+	// 8. BOM + root `.Comment` inserts AFTER `\xEF\xBB\xBF`, and inline comment on `x = [1, 2]` uses `/* ... */` (or refuses on `*/`).
+	{
+		bom_src := transmute([]u8)string("\xEF\xBB\xBFa = 1\n")
+		doc, err := hcl.build(bom_src, .Hcl, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: hcl.Overlay
+		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
+		defer hcl.edit_destroy(&ov)
+		rh, herr := edit.handle_for_base(&ov, tape.ROOT)
+		testing.expect_value(t, herr, nil)
+		testing.expect_value(t, edit.set_fact(&ov, rh, .Comment, {"header"}), nil)
+		res, cerr := hcl.commit(&ov, .Hcl, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "\xEF\xBB\xBF# header\na = 1\n")
+	}
+	{
+		arr_src := transmute([]u8)string("x = [1, 2]\n")
+		doc, err := hcl.build(arr_src, .Hcl, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		r := hcl.Reader{doc = &doc}
+		x_node, xp := hcl.member(r, tape.ROOT, "x")
+		testing.expect_value(t, xp, hcl.Presence.Found)
+		e0, e0p := hcl.element(r, x_node, 0)
+		testing.expect_value(t, e0p, hcl.Presence.Found)
+
+		// Inline comment before `, 2]` emits `/* note */` instead of commenting out `, 2]`.
+		ov: hcl.Overlay
+		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
+		defer hcl.edit_destroy(&ov)
+		h0, h0err := edit.handle_for_base(&ov, e0)
+		testing.expect_value(t, h0err, nil)
+		testing.expect_value(t, edit.set_fact(&ov, h0, .Comment_Inline, {"note"}), nil)
+		res, cerr := hcl.commit(&ov, .Hcl, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "x = [1 /* note */, 2]\n")
+		testing.expect_value(t, hcl.validate(res.bytes, .Hcl, {}, alloc), nil)
+
+		// Inline comment containing `*/` before `, 2]` refuses cleanly with `.Fact_No_Place`.
+		ov2: hcl.Overlay
+		testing.expect_value(t, hcl.edit_init(&ov2, &doc, alloc), nil)
+		defer hcl.edit_destroy(&ov2)
+		h0_2, h0_2err := edit.handle_for_base(&ov2, e0)
+		testing.expect_value(t, h0_2err, nil)
+		testing.expect_value(t, edit.set_fact(&ov2, h0_2, .Comment_Inline, {"bad */ text"}), nil)
+		_, cerr2 := hcl.commit(&ov2, .Hcl, {}, alloc)
+		ref, rok := cerr2.(edit.Refusal)
+		testing.expectf(t, rok && ref.kind == .Fact_No_Place, "expected Fact_No_Place for */ in inline comment, got %v", cerr2)
+	}
 }

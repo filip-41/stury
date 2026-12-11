@@ -469,14 +469,14 @@ edit_val_type_name :: proc "contextless" (t: query.Type) -> string {
 	return "value"
 }
 
-@(private = "file")
+@(private)
 Frontmatter_Kind :: enum u8 {
 	None,
 	Yaml,
 	Toml,
 }
 
-@(private = "file")
+@(private)
 Frontmatter_Split :: struct {
 	kind:  Frontmatter_Kind,
 	fm_lo: int,
@@ -484,23 +484,16 @@ Frontmatter_Split :: struct {
 	eol:   string,
 }
 
-@(private = "file")
+@(private)
 is_markdown_path :: proc(p: string) -> bool {
 	if p == "" || p == "-" { return false }
-	s := p
-	if len(s) >= 3 && strings.equal_fold(s[len(s) - 3:], ".gz") {
-		s = s[:len(s) - 3]
-	} else if len(s) >= 4 && strings.equal_fold(s[len(s) - 4:], ".zst") {
-		s = s[:len(s) - 4]
-	} else if len(s) >= 5 && strings.equal_fold(s[len(s) - 5:], ".zstd") {
-		s = s[:len(s) - 5]
-	}
+	s, _ := engine.strip_compression_suffix(p)
 	if len(s) >= 3 && strings.equal_fold(s[len(s) - 3:], ".md") { return true }
 	if len(s) >= 9 && strings.equal_fold(s[len(s) - 9:], ".markdown") { return true }
 	return false
 }
 
-@(private = "file")
+@(private)
 detect_markdown_frontmatter :: proc(src: []u8) -> (split: Frontmatter_Split, ok: bool) {
 	pos := 0
 	if len(src) >= 3 && src[0] == 0xef && src[1] == 0xbb && src[2] == 0xbf { pos = 3 }
@@ -533,7 +526,11 @@ detect_markdown_frontmatter :: proc(src: []u8) -> (split: Frontmatter_Split, ok:
 		content_end := line_end
 		if content_end > ls && src[content_end - 1] == '\r' { content_end -= 1 }
 		line := src[ls:content_end]
-		if len(line) >= 3 && line[0] == delim && line[1] == delim && line[2] == delim {
+		is_close := len(line) >= 3 && line[0] == delim && line[1] == delim && line[2] == delim
+		if !is_close && kind == .Yaml && len(line) >= 3 && line[0] == '.' && line[1] == '.' && line[2] == '.' {
+			is_close = true
+		}
+		if is_close {
 			rest_ws := true
 			for b in line[3:] {
 				if b != ' ' && b != '\t' { rest_ws = false; break }
@@ -546,6 +543,57 @@ detect_markdown_frontmatter :: proc(src: []u8) -> (split: Frontmatter_Split, ok:
 		ls = line_end + 1
 	}
 	return {}, false
+}
+
+@(private)
+markdown_frontmatter_prepare :: proc(
+	o: ^Options,
+	src: []u8,
+	sp: engine.Spec,
+	e: engine.Format_Entry,
+	disp: string,
+	stderr_w: io.Writer,
+	ci_rep: ^CI_Report,
+) -> (fm: Frontmatter_Split, fm_sp: engine.Spec, ok: bool) {
+	fm_ok: bool
+	fm, fm_ok = detect_markdown_frontmatter(src)
+	if !fm_ok {
+		edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", "markdown file has no valid YAML (---) or TOML (+++) frontmatter block")
+		return {}, {}, false
+	}
+	if o.has_from {
+		if fm.kind == .Yaml && e.family != .Yaml {
+			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", "markdown file has YAML (---) frontmatter, which does not match --from")
+			return {}, {}, false
+		}
+		if fm.kind == .Toml && e.family != .Toml {
+			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", "markdown file has TOML (+++) frontmatter, which does not match --from")
+			return {}, {}, false
+		}
+		fm_sp = sp
+	} else if fm.kind == .Yaml {
+		fm_sp = promote_yaml_spec(o, engine.spec_of_id(.Yaml))
+	} else {
+		fm_sp = engine.spec_of_id(.Toml_1_1)
+	}
+	return fm, fm_sp, true
+}
+
+@(private)
+markdown_frontmatter_rejoin :: proc(
+	src: []u8,
+	fm: Frontmatter_Split,
+	edited_fm: []u8,
+	alloc: runtime.Allocator,
+) -> (out: []u8, err: runtime.Allocator_Error) {
+	need_eol := len(edited_fm) > 0 && edited_fm[len(edited_fm) - 1] != '\n'
+	out_buf := make([dynamic]u8, 0, fm.fm_lo + len(edited_fm) + (len(fm.eol) if need_eol else 0) + (len(src) - fm.fm_hi), alloc) or_return
+	defer if err != nil { delete(out_buf) }
+	append(&out_buf, ..src[:fm.fm_lo]) or_return
+	append(&out_buf, ..edited_fm) or_return
+	if need_eol { append(&out_buf, fm.eol) or_return }
+	append(&out_buf, ..src[fm.fm_hi:]) or_return
+	return out_buf[:], nil
 }
 
 @(private)
@@ -585,26 +633,9 @@ edit_one_file :: proc(
 
 	// Markdown frontmatter lossless edit passthrough for `.md` / `.markdown` files.
 	if !o.raw_input && is_markdown_path(p) {
-		fm, fm_ok := detect_markdown_frontmatter(src)
+		fm, fm_sp, fm_ok := markdown_frontmatter_prepare(o, src, sp, e, disp, stderr_w, ci_rep)
 		if !fm_ok {
-			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", "markdown file has no valid YAML (---) or TOML (+++) frontmatter block")
 			return EXIT_RUNTIME, false, false, false
-		}
-		fm_sp: engine.Spec
-		if o.has_from {
-			if fm.kind == .Yaml && e.family != .Yaml {
-				edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", "markdown file has YAML (---) frontmatter, which does not match --from")
-				return EXIT_RUNTIME, false, false, false
-			}
-			if fm.kind == .Toml && e.family != .Toml {
-				edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", "markdown file has TOML (+++) frontmatter, which does not match --from")
-				return EXIT_RUNTIME, false, false, false
-			}
-			fm_sp = sp
-		} else if fm.kind == .Yaml {
-			fm_sp = promote_yaml_spec(o, engine.spec_of_id(.Yaml))
-		} else {
-			fm_sp = engine.spec_of_id(.Toml_1_1)
 		}
 		if bad_idx, ok_b := edit_docs_check_bounds(o, 1); !ok_b {
 			msg := fmt.aprintf("document index %d out of range (file has 1 document)", bad_idx, allocator = alloc)
@@ -625,17 +656,12 @@ edit_one_file :: proc(
 		}
 		any_out^, last_falsy^ = true, lf
 		edited_fm := parts[0]
-		need_eol := len(edited_fm) > 0 && edited_fm[len(edited_fm) - 1] != '\n'
-		out_buf, berr := make([dynamic]u8, 0, fm.fm_lo + len(edited_fm) + len(fm.eol) + (len(src) - fm.fm_hi), alloc)
+		out_bytes, berr := markdown_frontmatter_rejoin(src, fm, edited_fm, alloc)
 		if berr != nil {
 			fmt.wprintln(stderr_w, "stury: error: out of memory")
 			return EXIT_RUNTIME, false, false, false
 		}
-		defer if !skip_release { delete(out_buf) }
-		append(&out_buf, ..src[:fm.fm_lo])
-		append(&out_buf, ..edited_fm)
-		if need_eol { append(&out_buf, fm.eol) }
-		append(&out_buf, ..src[fm.fm_hi:])
+		defer if !skip_release { delete(out_bytes, alloc) }
 		edit_emit_unshare_notes(unshared[:], disp, stderr_w, ci_rep, alloc)
 		if o.diff_preview {
 			if !edit_emit_unshare_diff(unshared[:], osink, alloc) {
@@ -654,8 +680,12 @@ edit_one_file :: proc(
 				}
 			}
 		}
-		out_code := commit_file_output(o, p, disp, src, out_buf[:], "would change", osink, stderr_w, alloc, changed, ci_rep, "edit.changed", "File would change under edit", false, in_comp = v.compressed, in_enc = v.orig_encoding, in_had_bom = v.orig_had_bom)
+		out_code := commit_file_output(o, p, disp, src, out_bytes, "would change", osink, stderr_w, alloc, changed, ci_rep, "edit.changed", "File would change under edit", false, in_comp = v.compressed, in_enc = v.orig_encoding, in_had_bom = v.orig_had_bom)
 		return out_code, false, false, out_code == EXIT_USAGE && osink.failed
+	}
+
+	if !o.raw_input && !e.tabular && fr == .Seq && !seq_has_valid_leading_rs(src) {
+		return report_seq_missing_rs(stderr_w, disp), false, false, false
 	}
 
 	if !o.raw_input && !o.slurp && e.family == .Json && fr == .Single && is_empty_after_bom(src) {
@@ -867,6 +897,9 @@ edit_one_file :: proc(
 				rec := src[spn.lo:spn.end]
 				if !edit_docs_includes(o, sp_idx) {
 					any_out^ = true
+					if emitted_docs == 0 && recs[0].lo > 0 {
+						append(&out, ..src[:recs[0].lo])
+					}
 					if e.family == .Yaml && emitted_docs > 0 {
 						if len(out) > 0 && out[len(out) - 1] != '\n' { append(&out, '\n') }
 						if !yaml_has_doc_start(rec) && !yaml_ends_with_doc_end(out[:]) {
@@ -886,6 +919,9 @@ edit_one_file :: proc(
 				if ec != EXIT_OK { return EXIT_RUNTIME, false, false, false }
 				for pb in parts {
 					any_out^, last_falsy^ = true, lf
+					if emitted_docs == 0 && recs[0].lo > 0 {
+						append(&out, ..src[:recs[0].lo])
+					}
 					if e.family == .Yaml && emitted_docs > 0 {
 						if len(out) > 0 && out[len(out) - 1] != '\n' { append(&out, '\n') }
 						if !yaml_has_doc_start(pb) && !yaml_ends_with_doc_end(out[:]) {

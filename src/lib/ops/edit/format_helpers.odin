@@ -3,6 +3,7 @@ package edit
 import "base:runtime"
 import "core:container/handle_map"
 import "core:strings"
+import "core:unicode/utf8"
 import "stury:lib/core/tape"
 
 // Shared format-edit helpers deduplicating spec resolution, write-error mapping,
@@ -305,4 +306,225 @@ restore_base_ref_attrs :: proc(ov: ^Overlay, st: ^Base_Ref_Attr_Sync) {
 		free(st.arena, st.backing)
 		st.arena = nil
 	}
+}
+
+// Rules parameterizing `emit_line_comment_splices` for `#`/`;`/`/* ... */` line-comment formats
+// (dotenv, INI, HCL).
+Line_Comment_Spec :: struct {
+	prefix:             string, // default line-comment prefix (e.g. "#")
+	alt_marker:         u8,     // optional alternate single-byte marker preserved from existing comments (e.g. ';' for INI)
+	indent_head:        bool,   // copy anchor line indentation onto emitted `.Comment` lines
+	check_inline_tail:  bool,   // check for trailing same-line content before emitting a line inline comment
+	allow_block_inline: bool,   // when `check_inline_tail` detects trailing same-line content, emit `/* ... */` if text has no `*/`
+}
+
+// Reports whether every fact override in `facts` is a comment override (optionally allowing `.Comment_Inline`).
+@(require_results)
+facts_only_comments :: proc "contextless" (facts: []Fact_Override, allow_inline: bool) -> bool {
+	for f in facts {
+		if f.kind == .Comment || f.kind == .Comment_Foot { continue }
+		if f.kind == .Comment_Inline && allow_inline { continue }
+		return false
+	}
+	return true
+}
+
+@(private = "file")
+comment_line_start :: proc "contextless" (src: []u8, p, min_lo: u64) -> u64 #no_bounds_check {
+	i := min(p, u64(len(src)))
+	for i > min_lo && src[i - 1] != '\n' && src[i - 1] != '\r' {
+		i -= 1
+	}
+	return max(i, min_lo)
+}
+
+@(private = "file")
+comment_next_line :: proc "contextless" (src: []u8, p: u64) -> u64 #no_bounds_check {
+	i := min(p, u64(len(src)))
+	n := u64(len(src))
+	for i < n && src[i] != '\n' && src[i] != '\r' {
+		i += 1
+	}
+	if i < n {
+		if src[i] == '\r' && i + 1 < n && src[i + 1] == '\n' {
+			return i + 2
+		}
+		return i + 1
+	}
+	return n
+}
+
+@(private = "file")
+comment_has_same_line_tail :: proc "contextless" (src: []u8, pos: u64) -> bool #no_bounds_check {
+	n := u64(len(src))
+	p := min(pos, n)
+	for p < n && (src[p] == ' ' || src[p] == '\t') {
+		p += 1
+	}
+	return p < n && src[p] != '\n' && src[p] != '\r'
+}
+
+// Emits minimal byte splices for `.Comment`, `.Comment_Inline`, and `.Comment_Foot` fact overrides
+// on line-comment formats (dotenv, INI, HCL), preserving any leading UTF-8 BOM.
+@(require_results)
+emit_line_comment_splices :: proc(
+	doc: ^tape.Document,
+	node: tape.Node_Index,
+	facts: []Fact_Override,
+	head_anchor: u64,
+	inline_anchor: u64,
+	is_root: bool,
+	eol: string,
+	spec: Line_Comment_Spec,
+	splices: ^[dynamic]Splice,
+	owned_bufs: ^[dynamic][dynamic]u8,
+	scratch: runtime.Allocator,
+) -> Error {
+	src := doc.src
+	root_start := u64(3) if (len(src) >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF) else 0
+	default_prefix := spec.prefix if len(spec.prefix) > 0 else "#"
+
+	for f in facts {
+		if f.kind != .Comment && f.kind != .Comment_Inline && f.kind != .Comment_Foot {
+			continue
+		}
+		if f.kind == .Comment_Inline && is_root {
+			continue
+		}
+		existing := collect_base_facts(doc, node, f.kind, scratch) or_return
+		defer delete(existing)
+		is_inline := f.kind == .Comment_Inline
+		if f.deleted || len(f.values) == 0 {
+			for bf in existing {
+				lo, hi := comment_delete_span(src, bf.lo, bf.lo + u64(bf.n), is_inline)
+				if !is_inline && root_start > 0 && lo == bf.lo && skip_hws(src, root_start, bf.lo) == bf.lo {
+					q := bf.lo + u64(bf.n)
+					for q < u64(len(src)) && (src[q] == ' ' || src[q] == '\t' || src[q] == '\r') {
+						q += 1
+					}
+					if q < u64(len(src)) && src[q] == '\n' {
+						lo, hi = root_start, q + 1
+					}
+				}
+				append(splices, Splice{lo = lo, hi = hi, seq = len(splices), base_node = node, flags = {.Full_Rewalk}}) or_return
+			}
+			continue
+		}
+		if is_inline && len(f.values) > 1 {
+			return refuse(.Fact_No_Place, "inline comment cannot span multiple lines", node, inline_anchor)
+		}
+		for line in f.values {
+			for c in transmute([]u8)line {
+				if (c < 0x20 && c != '\t') || c == 0x7f {
+					return refuse(.Fact_No_Place, "comment contains disallowed control byte", node, head_anchor)
+				}
+			}
+			if !utf8.valid_string(line) {
+				return refuse(.Fact_No_Place, "comment must be valid UTF-8", node, head_anchor)
+			}
+		}
+
+		prefix := default_prefix
+		alt_buf: [1]u8
+		if spec.alt_marker != 0 && len(existing) > 0 && existing[0].lo < u64(len(src)) {
+			b := src[existing[0].lo]
+			if b == spec.alt_marker {
+				alt_buf[0] = b
+				prefix = string(alt_buf[:])
+			}
+		}
+
+		buf := make([dynamic]u8, 0, 64, scratch) or_return
+		pushed := false
+		defer if !pushed { delete(buf) }
+		lo, hi: u64
+		flags := Splice_Flags{.Full_Rewalk}
+		#partial switch f.kind {
+		case .Comment:
+			indent := ""
+			if !is_root && spec.indent_head {
+				ls := comment_line_start(src, head_anchor, root_start)
+				indent = string(src[ls:skip_hws(src, ls, u64(len(src)))])
+			}
+			for line in f.values {
+				if len(indent) > 0 { append(&buf, indent) or_return }
+				append(&buf, prefix) or_return
+				if f.padded && len(line) > 0 { append(&buf, ' ') or_return }
+				append(&buf, line) or_return
+				append(&buf, eol) or_return
+			}
+			if len(existing) > 0 {
+				last := existing[len(existing) - 1]
+				lo = comment_line_start(src, existing[0].lo, root_start)
+				hi = comment_next_line(src, last.lo + u64(last.n))
+			} else {
+				lo = root_start if is_root else comment_line_start(src, head_anchor, root_start)
+				hi = lo
+			}
+		case .Comment_Inline:
+			has_existing := len(existing) > 0
+			if has_existing {
+				last := existing[len(existing) - 1]
+				lo = existing[0].lo
+				hi = last.lo + u64(last.n)
+			} else {
+				lo = inline_anchor
+				hi = inline_anchor
+			}
+			use_block := false
+			if spec.check_inline_tail && comment_has_same_line_tail(src, hi) {
+				if !spec.allow_block_inline {
+					return refuse(.Fact_No_Place, "cannot place line comment before trailing same-line tokens", node, hi)
+				}
+				if strings.contains(f.values[0], "*/") {
+					return refuse(.Fact_No_Place, "inline block comment cannot contain '*/'", node, hi)
+				}
+				use_block = true
+			}
+			if !has_existing { append(&buf, ' ') or_return }
+			if use_block {
+				append(&buf, "/*") or_return
+				if f.padded && len(f.values[0]) > 0 { append(&buf, ' ') or_return }
+				append(&buf, f.values[0]) or_return
+				if f.padded && len(f.values[0]) > 0 { append(&buf, ' ') or_return }
+				append(&buf, "*/") or_return
+			} else {
+				append(&buf, prefix) or_return
+				if f.padded && len(f.values[0]) > 0 { append(&buf, ' ') or_return }
+				append(&buf, f.values[0]) or_return
+			}
+		case .Comment_Foot:
+			if len(existing) > 0 {
+				last := existing[len(existing) - 1]
+				lo = comment_line_start(src, existing[0].lo, root_start)
+				hi = comment_next_line(src, last.lo + u64(last.n))
+				for line in f.values {
+					append(&buf, prefix) or_return
+					if f.padded && len(line) > 0 { append(&buf, ' ') or_return }
+					append(&buf, line) or_return
+					append(&buf, eol) or_return
+				}
+			} else {
+				eof := u64(len(src))
+				if eof > root_start && src[eof - 1] != '\n' && src[eof - 1] != '\r' {
+					append(&buf, eol) or_return
+				}
+				for line in f.values {
+					append(&buf, prefix) or_return
+					if f.padded && len(line) > 0 { append(&buf, ' ') or_return }
+					append(&buf, line) or_return
+					append(&buf, eol) or_return
+				}
+				lo, hi = eof, eof
+				flags += {.End_Insert}
+			}
+		}
+		append(splices, Splice{lo = lo, hi = hi, text = buf[:], seq = len(splices), base_node = node, flags = flags}) or_return
+		if _, aerr := append(owned_bufs, buf); aerr != nil {
+			pop(splices)
+			return aerr
+		}
+		pushed = true
+	}
+	return nil
 }

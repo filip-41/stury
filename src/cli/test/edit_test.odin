@@ -1533,3 +1533,73 @@ edit_comment_fact_parity_across_formats :: proc(t: ^testing.T) {
 		testing.expect_value(t, r2.stdout, src)
 	}
 }
+
+@(test)
+edit_multidoc_prefix_frontmatter_dots_patch_and_seq_guard :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 1. Multi-doc YAML with leading UTF-8 BOM, header comment, and `%YAML` directive preserves prefix in both `edit` and `edit --patch`.
+	{
+		src := "\xEF\xBB\xBF# file header\n%YAML 1.2\n---\na: 1\n---\na: 2\n"
+		yf := write_tmp_file(t, dir, "multi.yaml", transmute([]u8)src); defer delete(yf)
+
+		r := invoke({"edit", `.a = 10`, yf})
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "\xEF\xBB\xBF# file header\n%YAML 1.2\n---\na: 10\n---\na: 10\n")
+
+		pf := write_tmp_file(t, dir, "p.json", transmute([]u8)string(`[{"op":"replace","path":"/a","value":42}]`)); defer delete(pf)
+		rp := invoke({"edit", "--patch", pf, yf})
+		defer run_out_destroy(&rp)
+		testing.expect_value(t, rp.code, 0)
+		testing.expect_value(t, rp.stdout, "\xEF\xBB\xBF# file header\n%YAML 1.2\n---\na: 42\n---\na: 42\n")
+	}
+
+	// 2. Markdown frontmatter closed with YAML's standard `...` marker preserves `...` and body verbatim.
+	{
+		body :: "\n# Heading\n\nBody text.\n"
+		md_dots :: "---\ntitle: Old\ndraft: true\n...\n" + body
+		mdf := write_tmp_file(t, dir, "dots.md", transmute([]u8)string(md_dots)); defer delete(mdf)
+
+		r := invoke({"edit", `.draft = false`, mdf})
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "---\ntitle: Old\ndraft: false\n...\n" + body)
+	}
+
+	// 3. Markdown frontmatter works with `edit --patch` and `edit --merge-patch`.
+	{
+		body :: "\n# Post\n\nKeep exact body.\n"
+		md_src :: "---\n# keep comment\ntitle: Old\ndraft: true\n---\n" + body
+		mdf := write_tmp_file(t, dir, "post.md", transmute([]u8)string(md_src)); defer delete(mdf)
+		pf := write_tmp_file(t, dir, "fm_patch.json", transmute([]u8)string(`[{"op":"replace","path":"/draft","value":false}]`)); defer delete(pf)
+		mf := write_tmp_file(t, dir, "fm_merge.json", transmute([]u8)string(`{"title":"Updated"}`)); defer delete(mf)
+
+		rp := invoke({"edit", "--patch", pf, mdf})
+		defer run_out_destroy(&rp)
+		testing.expect_value(t, rp.code, 0)
+		testing.expect_value(t, rp.stdout, "---\n# keep comment\ntitle: Old\ndraft: false\n---\n" + body)
+
+		rm := invoke({"edit", "--merge-patch", mf, mdf})
+		defer run_out_destroy(&rm)
+		testing.expect_value(t, rm.code, 0)
+		testing.expect_value(t, rm.stdout, "---\n# keep comment\ntitle: Updated\ndraft: true\n---\n" + body)
+	}
+
+	// 4. `edit --seq` (and `edit --patch --seq`) on NDJSON (missing leading RS 0x1E) exits 2.
+	{
+		ndjson := "{\"a\":1}\n{\"a\":2}\n"
+		r := invoke_str({"edit", "--seq", `.a = 9`}, ndjson)
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 2)
+		testing.expect(t, strings.contains(r.stderr, "0x1E"), r.stderr)
+
+		pf := write_tmp_file(t, dir, "seq_p.json", transmute([]u8)string(`[{"op":"replace","path":"/a","value":9}]`)); defer delete(pf)
+		sf := write_tmp_file(t, dir, "bad.jsonseq", transmute([]u8)ndjson); defer delete(sf)
+		rp := invoke({"edit", "--patch", pf, sf})
+		defer run_out_destroy(&rp)
+		testing.expect_value(t, rp.code, 2)
+		testing.expect(t, strings.contains(rp.stderr, "0x1E"), rp.stderr)
+	}
+}

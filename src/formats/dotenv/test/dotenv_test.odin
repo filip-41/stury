@@ -1392,3 +1392,49 @@ test_write_fast_slow_parity_and_key_comment_drops :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(out_k), "# vallead\nA=1\n")
 	}
 }
+
+@(test)
+dotenv_bom_root_comment_and_utf8_validation :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// 1. Root `.Comment` inserts AFTER leading UTF-8 BOM (never before `\xEF\xBB\xBF`).
+	{
+		src := transmute([]u8)string("\xEF\xBB\xBFA=1\nB=2\n")
+		doc, err := dotenv.build(src)
+		testing.expect_value(t, err, nil)
+		defer dotenv.destroy(&doc)
+
+		ov: dotenv.Overlay
+		testing.expect_value(t, dotenv.edit_init(&ov, &doc), nil)
+		defer dotenv.edit_destroy(&ov)
+
+		rh, herr := edit.handle_for_base(&ov, tape.ROOT)
+		testing.expect_value(t, herr, nil)
+		testing.expect_value(t, edit.set_fact(&ov, rh, .Comment, {"header"}), nil)
+		res, cerr := dotenv.commit(&ov)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "\xEF\xBB\xBF# header\nA=1\nB=2\n")
+	}
+
+	// 2. Invalid UTF-8 in comment text is rejected cleanly with `.Fact_No_Place`.
+	{
+		src := transmute([]u8)string("A=1\n")
+		doc, err := dotenv.build(src)
+		testing.expect_value(t, err, nil)
+		defer dotenv.destroy(&doc)
+
+		ov: dotenv.Overlay
+		testing.expect_value(t, dotenv.edit_init(&ov, &doc), nil)
+		defer dotenv.edit_destroy(&ov)
+
+		bad := [2]u8{0xFF, 0xFE}
+		rh, herr := edit.handle_for_base(&ov, tape.ROOT)
+		testing.expect_value(t, herr, nil)
+		testing.expect_value(t, edit.set_fact(&ov, rh, .Comment, {string(bad[:])}), nil)
+		_, cerr := dotenv.commit(&ov)
+		ref, rok := cerr.(edit.Refusal)
+		testing.expectf(t, rok && ref.kind == .Fact_No_Place, "expected Fact_No_Place for invalid UTF-8 comment, got %v", cerr)
+	}
+}

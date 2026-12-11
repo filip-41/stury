@@ -184,6 +184,25 @@ has_comment_bytes :: proc "contextless" (b: []u8, fam: Family) -> bool {
 }
 
 @(private = "file")
+expand_html_item_hi :: proc "contextless" (doc: ^tape.Document, it: ^Range_Item) {
+	if doc.nodes[it.vn].kind != .Object {
+		return
+	}
+	// HTML5 containers like `<html>` and `<body>` may record `close_end` at the open tag;
+	// expand `v_hi`/`item_hi` to cover all descendant spans inside `it.vn`.
+	end_idx := tape.node_after(doc, it.vn)
+	for idx := it.vn + 1; idx < end_idx; idx += 1 {
+		if dlo, dhi, dok := edit.node_byte_span(doc, idx); dok {
+			if dhi > it.v_hi { it.v_hi = dhi }
+			if dlo > it.v_hi { it.v_hi = dlo }
+		}
+	}
+	if it.v_hi > it.item_hi {
+		it.item_hi = it.v_hi
+	}
+}
+
+@(private = "file")
 item_span_for_child :: proc(doc: ^tape.Document, fam: Family, kn, vn: tape.Node_Index) -> (it: Range_Item, ok: bool) {
 	vlo, vhi, vok := edit.node_byte_span(doc, vn)
 	if !vok {
@@ -191,17 +210,6 @@ item_span_for_child :: proc(doc: ^tape.Document, fam: Family, kn, vn: tape.Node_
 			vlo, vhi, vok = 0, u64(len(doc.src)), true
 		} else {
 			return {}, false
-		}
-	}
-	if fam == .Html && doc.nodes[vn].kind == .Object {
-		// HTML5 containers like `<html>` and `<body>` may record `close_end` at the open tag;
-		// expand `vhi` to cover all descendant spans inside `vn`.
-		end_idx := tape.node_after(doc, vn)
-		for idx := vn + 1; idx < end_idx; idx += 1 {
-			if dlo, dhi, dok := edit.node_byte_span(doc, idx); dok {
-				if dhi > vhi { vhi = dhi }
-				if dlo > vhi { vhi = dlo }
-			}
 		}
 	}
 	it = Range_Item{
@@ -245,16 +253,16 @@ collect_overlapping_children :: proc(
 	eff_lo, eff_hi: u64,
 	allocator: runtime.Allocator,
 ) -> (all_count: int, hits: [dynamic]Range_Item, err: runtime.Allocator_Error) {
-	hits = make([dynamic]Range_Item, 0, 8, allocator) or_return
+	hits_buf := make([dynamic]Range_Item, 0, 8, allocator) or_return
+	defer if err != nil { delete(hits_buf) }
 	rd := tape.Reader{doc = doc}
 	c, p, cerr := tape.children(rd, parent, allocator)
 	if cerr != nil {
-		delete(hits)
 		return 0, nil, .Out_Of_Memory
 	}
 	defer tape.destroy_children(&c)
 	if p != .Found {
-		return 0, hits, nil
+		return 0, hits_buf, nil
 	}
 	for {
 		kn, vn, np := tape.next_child(rd, &c)
@@ -262,11 +270,24 @@ collect_overlapping_children :: proc(
 		all_count += 1
 		it, ok := item_span_for_child(doc, fam, kn, vn)
 		if !ok { continue }
+		if it.item_lo >= eff_hi { continue }
+		if fam == .Html && doc.nodes[vn].kind == .Object && it.item_hi <= eff_lo {
+			if end_idx := tape.node_after(doc, vn); end_idx > vn + 1 {
+				last := end_idx - 1
+				last_pos := doc.nodes[last].lo
+				if dlo, dhi, dok := edit.node_byte_span(doc, last); dok {
+					last_pos = max(dlo, dhi)
+				}
+				if last_pos > it.v_hi {
+					expand_html_item_hi(doc, &it)
+				}
+			}
+		}
 		if it.item_lo < eff_hi && it.item_hi > eff_lo {
-			append(&hits, it) or_return
+			append(&hits_buf, it) or_return
 		}
 	}
-	return all_count, hits, nil
+	return all_count, hits_buf, nil
 }
 
 @(private = "file")
@@ -316,7 +337,41 @@ build_value_splice :: proc(
 	sub_wopts.node = it.vn
 	sub_wopts.framing = .None
 
-	raw_fmt, sub_drop, werr := write(doc, sp, sub_wopts, scratch)
+	// Suppress comment facts attached to `it.vn` that lie before `it.v_lo` (e.g. a head comment before the key
+	// or an inline `# keep` on `a: # keep\n  x: 1`), since bytes before `it.v_lo` remain untouched in `src`.
+	write_doc := doc
+	sub_doc: tape.Document
+	filtered_facts: [dynamic]tape.Fact
+	defer delete(filtered_facts)
+	if it.is_member && len(doc.facts) > 0 {
+		has_outside_fact := false
+		for bf in tape.facts_of(doc, it.vn) {
+			if (bf.kind == .Comment || bf.kind == .Comment_Inline || bf.kind == .Comment_Foot) && bf.lo < it.v_lo {
+				has_outside_fact = true
+				break
+			}
+		}
+		if has_outside_fact {
+			ff_err: runtime.Allocator_Error
+			filtered_facts, ff_err = make([dynamic]tape.Fact, 0, len(doc.facts), scratch)
+			if ff_err != nil {
+				return false, ops_write.Error(ff_err)
+			}
+			for bf in doc.facts {
+				if bf.node == it.vn && (bf.kind == .Comment || bf.kind == .Comment_Inline || bf.kind == .Comment_Foot) && bf.lo < it.v_lo {
+					continue
+				}
+				if _, aerr := append(&filtered_facts, bf); aerr != nil {
+					return false, ops_write.Error(aerr)
+				}
+			}
+			sub_doc = doc^
+			sub_doc.facts = filtered_facts[:]
+			write_doc = &sub_doc
+		}
+	}
+
+	raw_fmt, sub_drop, werr := write(write_doc, sp, sub_wopts, scratch)
 	if werr != nil {
 		return false, werr
 	}
@@ -336,26 +391,49 @@ build_value_splice :: proc(
 				between := src[colon + 1 : it.v_lo]
 				if !has_comment_bytes(between, fam) {
 					ind_step := int(wopts.indent) if wopts.indent > 0 else 2
-					child_indent := make([dynamic]u8, 0, len(base_indent) + ind_step, scratch)
-					defer delete(child_indent)
-					append(&child_indent, ..base_indent)
-					if wopts.tab {
-						append(&child_indent, '\t')
-					} else {
-						for _ in 0 ..< ind_step { append(&child_indent, ' ') }
+					child_indent, ci_err := make([dynamic]u8, 0, len(base_indent) + ind_step, scratch)
+					if ci_err != nil {
+						return false, ops_write.Error(ci_err)
 					}
-					buf := make([dynamic]u8, 0, len(trimmed) + len(child_indent) * 4 + 4, scratch)
-					append(&buf, eol)
+					defer delete(child_indent)
+					if _, aerr := append(&child_indent, ..base_indent); aerr != nil {
+						return false, ops_write.Error(aerr)
+					}
+					if wopts.tab {
+						if _, aerr := append(&child_indent, '\t'); aerr != nil {
+							return false, ops_write.Error(aerr)
+						}
+					} else {
+						for _ in 0 ..< ind_step {
+							if _, aerr := append(&child_indent, ' '); aerr != nil {
+								return false, ops_write.Error(aerr)
+							}
+						}
+					}
+					buf, buf_err := make([dynamic]u8, 0, len(trimmed) + len(child_indent) * 4 + 4, scratch)
+					if buf_err != nil {
+						return false, ops_write.Error(buf_err)
+					}
+					pushed := false
+					defer if !pushed { delete(buf) }
+					if _, aerr := append(&buf, eol); aerr != nil {
+						return false, ops_write.Error(aerr)
+					}
 					if rerr := reindent_lines(&buf, trimmed, child_indent[:], eol, indent_first_line = true); rerr != nil {
-						delete(buf)
 						return false, ops_write.Error(rerr)
 					}
 					vhi := it.v_hi
 					for vhi > colon + 1 && (src[vhi - 1] == '\n' || src[vhi - 1] == '\r') {
 						vhi -= 1
 					}
-					append(splices, edit.Splice{lo = colon + 1, hi = vhi, text = buf[:], seq = len(splices), base_node = it.vn})
-					append(owned_bufs, buf)
+					if _, aerr := append(splices, edit.Splice{lo = colon + 1, hi = vhi, text = buf[:], seq = len(splices), base_node = it.vn}); aerr != nil {
+						return false, ops_write.Error(aerr)
+					}
+					if _, aerr := append(owned_bufs, buf); aerr != nil {
+						pop(splices)
+						return false, ops_write.Error(aerr)
+					}
+					pushed = true
 					return true, nil
 				}
 			}
@@ -369,18 +447,25 @@ build_value_splice :: proc(
 			if !has_comment_bytes(sep_slice, fam) {
 				want_sep := ":" if (fam == .Json && wopts.indent == 0 && !wopts.tab) else ": "
 				if string(sep_slice) != want_sep {
-					sbuf := make([dynamic]u8, 0, len(want_sep), scratch)
-					append(&sbuf, want_sep)
-					append(splices, edit.Splice{lo = it.k_hi, hi = it.v_lo, text = sbuf[:], seq = len(splices), base_node = it.kn})
-					append(owned_bufs, sbuf)
+					if _, aerr := append(splices, edit.Splice{lo = it.k_hi, hi = it.v_lo, text = transmute([]u8)want_sep, seq = len(splices), base_node = it.kn}); aerr != nil {
+						return false, ops_write.Error(aerr)
+					}
 				}
 			}
 		}
 	}
 
-	buf := make([dynamic]u8, 0, len(trimmed) + 32, scratch)
-	if rerr := reindent_lines(&buf, trimmed, base_indent, eol, indent_first_line = false); rerr != nil {
-		delete(buf)
+	val_indent := base_indent
+	if it.is_member && it.k_hi < it.v_lo && bytes.index_byte(src[it.k_hi:it.v_lo], '\n') >= 0 {
+		val_indent = range_line_indent(src, it.v_lo)
+	}
+	buf, buf_err := make([dynamic]u8, 0, len(trimmed) + 32, scratch)
+	if buf_err != nil {
+		return false, ops_write.Error(buf_err)
+	}
+	pushed := false
+	defer if !pushed { delete(buf) }
+	if rerr := reindent_lines(&buf, trimmed, val_indent, eol, indent_first_line = false); rerr != nil {
 		return false, ops_write.Error(rerr)
 	}
 	vhi := it.v_hi
@@ -389,8 +474,14 @@ build_value_splice :: proc(
 			vhi -= 1
 		}
 	}
-	append(splices, edit.Splice{lo = it.v_lo, hi = vhi, text = buf[:], seq = len(splices), base_node = it.vn})
-	append(owned_bufs, buf)
+	if _, aerr := append(splices, edit.Splice{lo = it.v_lo, hi = vhi, text = buf[:], seq = len(splices), base_node = it.vn}); aerr != nil {
+		return false, ops_write.Error(aerr)
+	}
+	if _, aerr := append(owned_bufs, buf); aerr != nil {
+		pop(splices)
+		return false, ops_write.Error(aerr)
+	}
+	pushed = true
 	return true, nil
 }
 
@@ -437,13 +528,23 @@ build_standalone_item_splice :: proc(
 	trimmed := trim_trailing_eols(raw_fmt)
 
 	base_indent := range_line_indent(src, lo)
-	buf := make([dynamic]u8, 0, len(trimmed) + 32, scratch)
+	buf, buf_err := make([dynamic]u8, 0, len(trimmed) + 32, scratch)
+	if buf_err != nil {
+		return false, ops_write.Error(buf_err)
+	}
+	pushed := false
+	defer if !pushed { delete(buf) }
 	if rerr := reindent_lines(&buf, trimmed, base_indent, eol, indent_first_line = false); rerr != nil {
-		delete(buf)
 		return false, ops_write.Error(rerr)
 	}
-	append(splices, edit.Splice{lo = lo, hi = hi, text = buf[:], seq = len(splices), base_node = it.vn})
-	append(owned_bufs, buf)
+	if _, aerr := append(splices, edit.Splice{lo = lo, hi = hi, text = buf[:], seq = len(splices), base_node = it.vn}); aerr != nil {
+		return false, ops_write.Error(aerr)
+	}
+	if _, aerr := append(owned_bufs, buf); aerr != nil {
+		pop(splices)
+		return false, ops_write.Error(aerr)
+	}
+	pushed = true
 	return true, nil
 }
 
@@ -483,6 +584,11 @@ format_range :: proc(
 
 	eff_lo, eff_hi := start_off, end_off
 	if eff_lo == eff_hi {
+		if eff_lo < u64(len(src)) && is_ascii_ws(src[eff_lo]) {
+			cp, cerr := slice.clone(src, allocator)
+			if cerr != nil { return nil, {}, .None, ops_write.Error(cerr) }
+			return cp, {}, .None, nil
+		}
 		eff_hi = min(eff_lo + 1, u64(len(src)))
 	} else {
 		for eff_lo < eff_hi && is_ascii_ws(src[eff_lo]) {
@@ -547,11 +653,19 @@ format_range :: proc(
 	cur := tape.ROOT
 	cur_item := Range_Item{vn = tape.ROOT, v_lo = root_lo, v_hi = root_hi, item_lo = root_lo, item_hi = root_hi}
 	targets: [dynamic]Range_Item
+	targets.allocator = allocator
 	defer delete(targets)
 
 	for {
 		if doc.nodes[cur].kind < .Array {
-			append(&targets, cur_item)
+			if cur == tape.ROOT && has_root_span && (eff_hi <= root_lo || eff_lo >= root_hi) {
+				cp, cerr := slice.clone(src, allocator)
+				if cerr != nil { return nil, {}, .None, ops_write.Error(cerr) }
+				return cp, {}, .None, nil
+			}
+			if _, aerr := append(&targets, cur_item); aerr != nil {
+				return nil, {}, .None, ops_write.Error(aerr)
+			}
 			break
 		}
 		all_n, hits, herr := collect_overlapping_children(&doc, e.family, cur, eff_lo, eff_hi, allocator)
@@ -561,15 +675,21 @@ format_range :: proc(
 		if len(hits) == 0 {
 			delete(hits)
 			if cur == tape.ROOT {
-				wbytes, wdrop, werr := format_whole_doc(&doc, src, sp, wopts, allocator)
-				return wbytes, wdrop, .None, werr
+				cp, cerr := slice.clone(src, allocator)
+				if cerr != nil { return nil, {}, .None, ops_write.Error(cerr) }
+				return cp, {}, .None, nil
 			}
-			append(&targets, cur_item)
+			if _, aerr := append(&targets, cur_item); aerr != nil {
+				return nil, {}, .None, ops_write.Error(aerr)
+			}
 			break
 		}
 		if len(hits) == 1 {
 			only := hits[0]
 			delete(hits)
+			if e.family == .Html {
+				expand_html_item_hi(&doc, &only)
+			}
 			if is_strictly_inside_container(&doc, e.family, only, eff_lo, eff_hi) {
 				cur = only.vn
 				cur_item = only
@@ -577,25 +697,40 @@ format_range :: proc(
 			}
 			// For TOML/INI block sections where the user selected lines inside the section, descend if header not selected;
 			// if header IS selected, formatting standalone section works cleanly.
-			append(&targets, only)
+			if _, aerr := append(&targets, only); aerr != nil {
+				return nil, {}, .None, ops_write.Error(aerr)
+			}
 			break
 		}
 		// Multiple children overlap `[eff_lo, eff_hi)`.
 		if cur != tape.ROOT && len(hits) == all_n && use_value_writer {
 			delete(hits)
-			append(&targets, cur_item)
+			if _, aerr := append(&targets, cur_item); aerr != nil {
+				return nil, {}, .None, ops_write.Error(aerr)
+			}
 			break
 		}
 		targets = hits
+		if e.family == .Html {
+			for &it in targets {
+				expand_html_item_hi(&doc, &it)
+			}
+		}
 		break
 	}
 
-	splices := make([dynamic]edit.Splice, 0, len(targets) * 2, allocator)
-	owned_bufs := make([dynamic][dynamic]u8, 0, len(targets) * 2, allocator)
+	splices, sp_err := make([dynamic]edit.Splice, 0, len(targets) * 2, allocator)
+	if sp_err != nil {
+		return nil, {}, .None, ops_write.Error(sp_err)
+	}
+	defer delete(splices)
+	owned_bufs, ob_err := make([dynamic][dynamic]u8, 0, len(targets) * 2, allocator)
+	if ob_err != nil {
+		return nil, {}, .None, ops_write.Error(ob_err)
+	}
 	defer {
 		for b in owned_bufs { delete(b) }
 		delete(owned_bufs)
-		delete(splices)
 	}
 
 	all_spliced := true
