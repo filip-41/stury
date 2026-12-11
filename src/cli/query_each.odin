@@ -32,11 +32,13 @@ run_null_input :: proc(
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 	xml_sc_cache: ^Schema_Cache = nil,
+	base_file_idx := 0,
 ) -> (ee: engine.Exec_Error, code: int, open_err: bool, pin_failed: bool) {
 	if !ensure_tab_writer(o, cfg, worker, osink, alloc) { return .Write_Error, EXIT_RUNTIME, false, false }
 	wex := cw_extra(worker)
 	wex.hook_ctx = {
 		o = o, paths = hook_paths, stdin_override = stdin_override, raw_lines = o.raw_input,
+		base_file_index = base_file_idx,
 		slurp_inputs = o.slurp, quiet_parse_err = true,
 		stream_prog = sh.stream_prog, stream_heap = &worker.h, runner = runner,
 		osink = osink, qw = qw,
@@ -61,6 +63,7 @@ Each_File_Slot :: struct {
 	file_o:   Options,
 	cfg:      Render_Config,
 	path:     string,
+	file_idx: int,
 	out_buf:  bytes.Buffer,
 	err_sb:   strings.Builder,
 	osink:    Out_Stream,
@@ -97,6 +100,7 @@ run_jq_each_one_file :: proc(
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 	xml_sc_cache: ^Schema_Cache = nil,
+	file_idx := 0,
 ) -> (fcode: int, file_open_err, halted, pin_failed: bool) {
 	single_path := [1]string{p}
 	each_label := show_labels && !o.where_mode
@@ -124,7 +128,7 @@ run_jq_each_one_file :: proc(
 
 	fcode = EXIT_OK
 	if o.null_input {
-		ee, ncode, oerr, pfail := run_null_input(o, cfg, plan, sh, worker, osink, emit, qw, pin, single_path[:], stdin_override, runner, stderr_w, alloc, xml_sc_cache)
+		ee, ncode, oerr, pfail := run_null_input(o, cfg, plan, sh, worker, osink, emit, qw, pin, single_path[:], stdin_override, runner, stderr_w, alloc, xml_sc_cache, base_file_idx = file_idx)
 		if pfail {
 			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
 			return ncode, false, false, true
@@ -136,14 +140,14 @@ run_jq_each_one_file :: proc(
 			return fcode, file_open_err, true, false
 		}
 	} else if !o.slurp && (.Inputs in sh.serial_flags) {
-		fcode = run_jq_inputs_loop(o, cfg, plan, sh, worker, osink, emit, qw, pin, single_path[:], stdin_override, runner, stderr_w, alloc, xml_sc_cache)
+		fcode = run_jq_inputs_loop(o, cfg, plan, sh, worker, osink, emit, qw, pin, single_path[:], stdin_override, runner, stderr_w, alloc, xml_sc_cache, base_file_idx = file_idx)
 		if sh.merge.has_err && sh.merge.err_kind == .Halted {
 			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = (fcode == EXIT_OK))
 			return fcode, false, true, false
 		}
 		if fcode == EXIT_USAGE { file_open_err = true }
 	} else if o.raw_input || o.slurp || o.stream {
-		fcode = run_jq_special(o, cfg, plan, sh, worker, osink, emit, qw, pin, single_path[:], stdin_override, runner, stderr_w, alloc, xml_sc_cache)
+		fcode = run_jq_special(o, cfg, plan, sh, worker, osink, emit, qw, pin, single_path[:], stdin_override, runner, stderr_w, alloc, xml_sc_cache, base_file_idx = file_idx)
 		if sh.merge.has_err && sh.merge.err_kind == .Halted {
 			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = (fcode == EXIT_OK))
 			return fcode, false, true, false
@@ -217,7 +221,7 @@ run_jq_each_one_file :: proc(
 		size_hint := i64(len(b)) if single_total_paths else i64(0)
 		cur_runner := ensure_lazy_pool(base_runner, lazy_pool, has_lazy_pool, file_o, size_hint) if (runner == nil && parallel_allowed && lazy_pool != nil && len(b) >= parallel_min_bytes) else runner
 		bad_ctx: Quarantine_Bad_Ctx
-		res, pcode := exec_query_on_bytes(file_o, cfg, plan, sh, worker, osink, emit, qw, cur_runner, b, disp, sp, fr, 0, 1, &bad_ctx, pin, stderr_w, alloc, xml_transcoded = v.transcoded, probed = probed)
+		res, pcode := exec_query_on_bytes(file_o, cfg, plan, sh, worker, osink, emit, qw, cur_runner, b, disp, sp, fr, file_idx, 1, &bad_ctx, pin, stderr_w, alloc, xml_transcoded = v.transcoded, probed = probed)
 		if pcode != EXIT_OK {
 			input_view_release(&v)
 			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
@@ -333,6 +337,7 @@ run_jq_each_files_parallel :: proc(
 		s.fcode, s.open_err, s.halted, _ = run_jq_each_one_file(
 			&s.file_o, &s.cfg, j.plan, s.sh, s.worker, &s.osink, emit, &s.dummy_qw, &dummy_pin,
 			s.path, j.show_labels, j.stdin_override, nil, nil, nil, nil, false, 0, false, err_w, j.lalloc,
+			file_idx = s.file_idx,
 		)
 		if !out_stream_flush(&s.osink) || s.osink.failed {
 			s.io_fatal = true
@@ -357,6 +362,7 @@ run_jq_each_files_parallel :: proc(
 			strings.builder_reset(&s.err_sb)
 			s.osink.failed, s.osink.io_err, s.osink.cursor, s.osink.total_written, s.osink.open_line, s.osink.last_byte = false, .None, 0, 0, false, 0
 			s.path = paths[base + k]
+			s.file_idx = base + k
 			s.fcode, s.open_err, s.halted, s.io_fatal = EXIT_OK, false, false, false
 		}
 
@@ -432,11 +438,12 @@ run_jq_each_files :: proc(
 	has_open_err, worst := false, EXIT_OK
 	runner := ensure_lazy_pool(base_runner, lazy_pool, has_lazy_pool, o) if (parallel_allowed && (base_runner != nil || (o.threads > 1 && (o.explain || o.plan_out != "" || o.plan_file != "")))) else nil
 
-	for p in paths {
+	for p, pidx in paths {
 		fcode, file_open_err, halted, pin_failed := run_jq_each_one_file(
 			o, cfg, plan, sh, worker, osink, emit, qw, pin,
 			p, show_labels, stdin_override, runner, base_runner, lazy_pool, has_lazy_pool,
 			parallel_allowed, parallel_min_bytes, len(paths) == 1, stderr_w, alloc, xml_sc_cache,
+			file_idx = pidx,
 		)
 		if pin_failed {
 			return EXIT_USAGE if has_open_err else fcode

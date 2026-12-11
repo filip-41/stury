@@ -395,10 +395,14 @@ v_constant :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value
 		return query.FALSE, .Ok
 	case "input_line_number":
 		return query.int_value(m.hooks.input_line_number(m.hooks.data) if m.hooks != nil && m.hooks.input_line_number != nil else 0), .Ok
-	case "input_filename":
+	case "input_filename", "$FILENAME":
 		if m.hooks != nil && m.hooks.input_filename != nil {
 			return m.hooks.input_filename(m.hooks.data, m.h)
 		}
+	case "$DOCINDEX":
+		return query.int_value(m.hooks.doc_index(m.hooks.data) if m.hooks != nil && m.hooks.doc_index != nil else 0), .Ok
+	case "$FILEINDEX":
+		return query.int_value(m.hooks.file_index(m.hooks.data) if m.hooks != nil && m.hooks.file_index != nil else 0), .Ok
 	case "now":
 		return query.double_value(m.hooks.now(m.hooks.data) if m.hooks != nil && m.hooks.now != nil else 0), .Ok
 	}

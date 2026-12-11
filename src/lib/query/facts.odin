@@ -39,7 +39,7 @@ FACT_CATALOG := [?]Fact_Info {
 	{"attrs",          .Attribute,      false, .Markup},
 }
 
-FACT_LIST :: "comment, comment_inline, comment_foot, tag, anchor, alias, style, name, namespace, content, pi, doctype, directives, attrs, comment_head"
+FACT_LIST :: "comment, comment_inline, comment_foot, tag, anchor, alias, style, name, namespace, content, pi, doctype, directives, attrs, comment_head, head_comment, inline_comment, foot_comment"
 
 @(private = "file")
 catalog_kind :: proc "contextless" (name: string) -> (tape.Fact_Kind, bool) {
@@ -51,13 +51,18 @@ catalog_kind :: proc "contextless" (name: string) -> (tape.Fact_Kind, bool) {
 	return .Comment, false
 }
 
-// Looks up `.@name` (without `@`) in the fact catalogue, including the `comment_head` alias.
+// Looks up `.@name` (without `@`) in the fact catalogue, including comment aliases.
 fact_named :: proc "contextless" (name: string) -> (tape.Fact_Kind, bool) {
 	if kind, ok := catalog_kind(name); ok {
 		return kind, true
 	}
-	if name == "comment_head" {
+	switch name {
+	case "comment_head", "head_comment":
 		return .Comment, true
+	case "inline_comment":
+		return .Comment_Inline, true
+	case "foot_comment":
+		return .Comment_Foot, true
 	}
 	return .Comment, false
 }
@@ -143,7 +148,7 @@ classify_literal_fact :: proc "contextless" (key: Value) -> (kind: tape.Fact_Kin
 		}
 		return
 	}
-	if fk, ok := catalog_kind(fname); ok {
+	if fk, ok := fact_named(fname); ok {
 		return fk, false, true, false
 	}
 	return .Comment, false, false, true
@@ -201,7 +206,7 @@ fact_step :: proc(h: ^Heap, key: Value) -> (kind: tape.Fact_Kind, is_attr: bool,
 		}
 		return
 	}
-	if fk, found := catalog_kind(fname); found {
+	if fk, found := fact_named(fname); found {
 		return fk, false, true
 	}
 	return
@@ -225,7 +230,7 @@ unknown_fact_step :: proc(h: ^Heap, key: Value) -> (name: Value, unknown: bool) 
 		release(h, fv)
 		return ABSENT, false
 	}
-	if _, ok := catalog_kind(text_of(fv)); ok {
+	if _, ok := fact_named(text_of(fv)); ok {
 		release(h, fv)
 		return ABSENT, false
 	}

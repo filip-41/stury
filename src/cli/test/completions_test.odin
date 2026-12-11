@@ -37,7 +37,7 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 			"jsonpath", "sql", "no-config", "path-out", "jq", "xpath", "css", "repl",
 			"arrow", "arrow:stream", "parquet",
 			"xlsx", "ods", "sheet", "all-sheets",
-			"edit-anchors", "edit-docs",
+			"edit-anchors", "edit-docs", "range",
 			"with-attrs",
 			"no-format",
 		}) {

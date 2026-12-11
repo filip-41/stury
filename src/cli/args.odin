@@ -274,6 +274,8 @@ Options :: struct {
 	quarantine:        string,
 	patch_file:        string,
 	merge_patch_file:  string,
+	has_range:         bool,
+	range_spec:        engine.Range_Spec,
 	plan_out:          string,
 	plan_file:         string,
 	schema_file:       string,
@@ -347,6 +349,34 @@ Edit_Docs_Mode :: enum u8 {
 
 Edit_Doc_Range :: struct {
 	lo, hi: int,
+}
+
+@(private)
+parse_fmt_range_spec :: proc(raw: string) -> (rs: engine.Range_Spec, ok: bool) {
+	parse_lc :: proc(part: string) -> (line, col: u32, lok: bool) {
+		colon := strings.index_byte(part, ':')
+		if colon <= 0 || colon + 1 >= len(part) { return 0, 0, false }
+		ls, cs := part[:colon], part[colon + 1:]
+		if strings.index_byte(cs, ':') >= 0 { return 0, 0, false }
+		for b in transmute([]u8)ls { if b < '0' || b > '9' { return 0, 0, false } }
+		for b in transmute([]u8)cs { if b < '0' || b > '9' { return 0, 0, false } }
+		lv, l_ok := strconv.parse_u64_of_base(ls, 10)
+		cv, c_ok := strconv.parse_u64_of_base(cs, 10)
+		if !l_ok || !c_ok || lv == 0 || cv == 0 || lv > u64(max(u32)) || cv > u64(max(u32)) {
+			return 0, 0, false
+		}
+		return u32(lv), u32(cv), true
+	}
+	s := strings.trim_space(raw)
+	dash := strings.index_byte(s, '-')
+	if dash <= 0 || dash + 1 >= len(s) { return {}, false }
+	lhs, rhs := s[:dash], s[dash + 1:]
+	if strings.index_byte(rhs, '-') >= 0 { return {}, false }
+	sl, sc, sok := parse_lc(lhs)
+	el, ec, eok := parse_lc(rhs)
+	if !sok || !eok { return {}, false }
+	if sl > el || (sl == el && sc > ec) { return {}, false }
+	return engine.Range_Spec{start_line = sl, start_col = sc, end_line = el, end_col = ec}, true
 }
 
 @(private)

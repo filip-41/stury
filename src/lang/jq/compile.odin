@@ -51,6 +51,23 @@ GLOBAL_ENV :: 0
 @(private)
 GLOBAL_PROG_ARGS :: 1
 
+@(private, rodata)
+BUILTIN_VAR_DOCINDEX := Builtin{name = "$DOCINDEX", arity = 0, kind = .Value, native = true, fn = v_constant}
+@(private, rodata)
+BUILTIN_VAR_FILEINDEX := Builtin{name = "$FILEINDEX", arity = 0, kind = .Value, native = true, fn = v_constant}
+@(private, rodata)
+BUILTIN_VAR_FILENAME := Builtin{name = "$FILENAME", arity = 0, kind = .Value, native = true, fn = v_constant}
+
+@(private = "file")
+builtin_var_of :: proc "contextless" (name: string) -> ^Builtin {
+	switch name {
+	case "DOCINDEX":  return &BUILTIN_VAR_DOCINDEX
+	case "FILEINDEX": return &BUILTIN_VAR_FILEINDEX
+	case "FILENAME":  return &BUILTIN_VAR_FILENAME
+	}
+	return nil
+}
+
 @(private = "file", rodata)
 OOM_COMPILE_ERRORS := [1]Compile_Error{{msg = "out of memory", kind = .Unlocated}}
 
@@ -333,6 +350,12 @@ resolve_var :: proc(r: ^Resolver, n: ^Node, w: Work) {
 			n.ref = {slot = u16(i), kind = .Global}
 			return
 		}
+	}
+	if bv := builtin_var_of(n.name); bv != nil {
+		n.kind = .Call
+		n.builtin = bv
+		n.ref = {kind = .None}
+		return
 	}
 	compile_error(r, n, "$%s is not defined", n.name)
 }

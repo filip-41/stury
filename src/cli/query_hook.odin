@@ -127,8 +127,12 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 	has_cfg_rules := hc.o.project_config != nil && hc.o.project_config.loaded && len(hc.o.project_config.rules) > 0
 	for hc.file_idx < len(hc.paths) {
 		hook_ctx_close_file(hc)
-		p := hc.paths[hc.file_idx]
+		cur_fidx := hc.file_idx
+		p := hc.paths[cur_fidx]
 		hc.file_idx += 1
+		hc.cur_file_index = i64(hc.base_file_index + cur_fidx)
+		hc.doc_index = 0
+		hc.next_doc_index = 0
 		if walk_report_unlisted(hc.o, p, hc.stderr_w) {
 			hc.has_open_err = true
 			continue
@@ -270,7 +274,7 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 		if hc.raw_lines {
 			sb := strings.builder_make(hc.alloc)
 			defer strings.builder_destroy(&sb)
-			for p in hc.paths {
+			for p, pi in hc.paths {
 				if walk_report_unlisted(hc.o, p, hc.stderr_w) {
 					hc.has_open_err = true
 					continue
@@ -287,6 +291,8 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 					continue
 				}
 				hc.file_path = disp
+				hc.cur_file_index = i64(hc.base_file_index + pi)
+				hc.doc_index = 0
 				hc.line_number = count_newlines(v.data)
 				_, _ = io.write(strings.to_writer(&sb), v.data)
 				input_view_release(&v)
@@ -332,6 +338,8 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 						}
 						if len(hc.pending_raw) > 0 {
 							hc.file_path, hc.line_number = hc.pending_raw_file, hc.pending_raw_line
+							hc.doc_index = hc.next_doc_index
+							hc.next_doc_index += 1
 							v, st := make_sanitized_text_val(h, hc.pending_raw[:], hc.alloc)
 							clear(&hc.pending_raw)
 							return v, true, st
@@ -360,6 +368,8 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 					continue
 				}
 				if had_nl { hc.line_number += 1 }
+				hc.doc_index = hc.next_doc_index
+				hc.next_doc_index += 1
 				raw := transmute([]u8)line
 				if len(hc.pending_raw) > 0 {
 					append(&hc.pending_raw, line)
@@ -388,6 +398,8 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 				continue
 			}
 			hc.line_number = hc.json_streamer.line
+			hc.doc_index = hc.next_doc_index
+			hc.next_doc_index += 1
 			return ev, true, .Ok
 		}
 		if hc.pipe_json {
@@ -426,6 +438,8 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 				return query.NULL, true, .Error
 			}
 			hc.line_number = hc.pipe_lines_prev
+			hc.doc_index = hc.next_doc_index
+			hc.next_doc_index += 1
 			return v, true, .Ok
 		}
 		if !hc.recs_open && hc.single_done { hook_ctx_close_file(hc) }
@@ -525,6 +539,8 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 				dv = v
 			}
 			hc.line_number = compute_input_line_number(hc.file_buf, rinfo.hi, hc.file_last_nl, &hc.file_scan_pos, &hc.file_scan_nl)
+			hc.doc_index = hc.next_doc_index
+			hc.next_doc_index += 1
 		} else {
 			ce, cok := engine.entry_of_spec(hc.cur_spec)
 			is_col := cok && .Columnar_Buffered_Write in ce.caps
@@ -557,6 +573,8 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 			}
 			dv = v
 			hc.line_number = compute_input_line_number(hc.file_buf, u64(len(hc.file_buf)), hc.file_last_nl, &hc.file_scan_pos, &hc.file_scan_nl)
+			hc.doc_index = hc.next_doc_index
+			hc.next_doc_index += 1
 			if is_col && query.type_of(dv) == .Array {
 				if hc.stream_events.allocator.procedure == nil { hc.stream_events.allocator = hc.alloc }
 				c, cs := query.cursor_open(h, dv)

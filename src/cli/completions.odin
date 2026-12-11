@@ -225,6 +225,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"check",           "",  "Exit 1 if any file would change", .None, {.Fmt, .Edit}, false, false},
 	{"check",           "",  "Validate the active config", .None, {.Config}, false, false},
 	{"diff",            "d", "Preview changes without modifying files", .None, {.Fmt, .Edit}, false, false},
+	{"range",           "",  "Format only the 1-based line:col range L:C-L:C (half-open end)", .Any, {.Fmt}, false, false},
 	{"reflow",          "",  "Reflow layout on edit conflicts or alias unshare", .None, {.Edit}, false, false},
 	{"edit-anchors",    "",  "Edit YAML anchor definitions in place so aliases follow", .None, {.Edit}, false, false},
 	{"edit-docs",       "",  "Select multi-doc targets (all, N, or A-B,C); 'all' permits doc-count changes", .Any, {.Edit}, false, false},

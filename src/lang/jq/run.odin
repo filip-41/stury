@@ -22,6 +22,9 @@ Hooks :: struct {
 	stderr:            proc(data: rawptr, v: query.Value, h: ^query.Heap),
 	input_filename:    proc(data: rawptr, h: ^query.Heap) -> (v: query.Value, status: query.Status),
 	input_line_number: proc(data: rawptr) -> i64,
+	// 0-based document/record index within the current file, and 0-based input file index (0 for stdin).
+	doc_index:         proc(data: rawptr) -> i64,
+	file_index:        proc(data: rawptr) -> i64,
 	// The time `now` gives, in seconds since the Unix epoch.
 	now:               proc(data: rawptr) -> f64,
 	// Fills `bytes` with random bytes, for `uuid_v4` and `uuid_v7`.

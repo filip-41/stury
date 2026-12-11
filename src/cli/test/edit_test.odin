@@ -1338,3 +1338,198 @@ edit_yaml_reflow_unshare_visibility :: proc(t: ^testing.T) {
 		testing.expect_value(t, rea.stderr, "")
 	}
 }
+
+@(test)
+edit_docindex_fileindex_filename_and_markdown_frontmatter :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 1. `$DOCINDEX`, `$FILEINDEX`, `$FILENAME` in `edit` filters (multi-doc YAML, NDJSON, multi-file, shadowing).
+	{
+		ydoc := "---\na: 1\n---\na: 10\n---\na: 20\n"
+		r := invoke_str({"--from", "yaml", "edit", `if $DOCINDEX == 1 then .a = 2 else . end`}, ydoc)
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "---\na: 1\n---\na: 2\n---\na: 20\n")
+
+		// Stdin `$FILENAME` and `$FILEINDEX` in NDJSON `edit`.
+		nd := "{\"x\":1}\n{\"x\":2}\n"
+		rnd := invoke_str({"--from", "ndjson", "edit", `.idx = $DOCINDEX | .fidx = $FILEINDEX | .fn = $FILENAME`}, nd)
+		defer run_out_destroy(&rnd)
+		testing.expect_value(t, rnd.code, 0)
+		testing.expect_value(t, rnd.stdout, "{\"x\":1,\"idx\":0,\"fidx\":0,\"fn\":\"<stdin>\"}\n{\"x\":2,\"idx\":1,\"fidx\":0,\"fn\":\"<stdin>\"}\n")
+
+		// Multi-file `edit -i` updates `$FILEINDEX` and `$FILENAME` per file.
+		f0 := write_tmp_file(t, dir, "a.json", transmute([]u8)string("{\"v\": 1}\n")); defer delete(f0)
+		f1 := write_tmp_file(t, dir, "b.json", transmute([]u8)string("{\"v\": 2}\n")); defer delete(f1)
+		rmf := invoke({"edit", "-i", `.fi = $FILEINDEX | .di = $DOCINDEX | .src = $FILENAME`, f0, f1})
+		defer run_out_destroy(&rmf)
+		testing.expect_value(t, rmf.code, 0)
+		b0, _ := os.read_entire_file(f0, context.allocator); defer delete(b0)
+		b1, _ := os.read_entire_file(f1, context.allocator); defer delete(b1)
+		testing.expect(t, strings.contains(string(b0), `"fi": 0`) && strings.contains(string(b0), `"di": 0`) && strings.contains(string(b0), "a.json"), string(b0))
+		testing.expect(t, strings.contains(string(b1), `"fi": 1`) && strings.contains(string(b1), `"di": 0`) && strings.contains(string(b1), "b.json"), string(b1))
+
+		// `--argjson DOCINDEX` shadows `$DOCINDEX`.
+		rsh := invoke_str({"--from", "yaml", "--argjson", "DOCINDEX", "99", "edit", `.d = $DOCINDEX`}, "a: 1\n")
+		defer run_out_destroy(&rsh)
+		testing.expect_value(t, rsh.code, 0)
+		testing.expect_value(t, rsh.stdout, "a: 1\nd: 99\n")
+	}
+
+	// 2. Markdown YAML frontmatter lossless edit passthrough (body bytes, Unicode, blank lines untouched; stdout, `--diff`, `--check`, `-i`).
+	{
+		body :: "\n# Hello 🚀\n\nParagraph with  double spaces  and trailing tabs\t\t\n\n```yaml\nnot_frontmatter: true\n---\n```\n\n\n"
+		md_src :: "---\n# keep comment\ntitle: \"Old Title\"\ndraft: true\ntags: [a, b]\n---\n" + body
+		mdf := write_tmp_file(t, dir, "post.md", transmute([]u8)string(md_src)); defer delete(mdf)
+
+		// Stdout edit preserves frontmatter comments + exact body bytes.
+		r := invoke({"edit", `.draft = false | .title = "New Title"`, mdf})
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		want :: "---\n# keep comment\ntitle: \"New Title\"\ndraft: false\ntags: [a, b]\n---\n" + body
+		testing.expect_value(t, r.stdout, want)
+
+		// `--check` returns 1 when changed, 0 on identity.
+		rchk := invoke({"edit", "--check", `.draft = false`, mdf})
+		defer run_out_destroy(&rchk)
+		testing.expect_value(t, rchk.code, 1)
+		rchk0 := invoke({"edit", "--check", `.`, mdf})
+		defer run_out_destroy(&rchk0)
+		testing.expect_value(t, rchk0.code, 0)
+
+		// `--diff` reports frontmatter diff cleanly.
+		rdiff := invoke({"edit", "--diff", `.draft = false`, mdf})
+		defer run_out_destroy(&rdiff)
+		testing.expect_value(t, rdiff.code, 0)
+		testing.expect(t, strings.contains(rdiff.stdout, "draft: false") || strings.contains(rdiff.stdout, "false"), rdiff.stdout)
+
+		// `-i` updates in place while preserving exact body bytes.
+		ri := invoke({"edit", "-i", `.draft = false | .title = "New Title"`, mdf})
+		defer run_out_destroy(&ri)
+		testing.expect_value(t, ri.code, 0)
+		after, _ := os.read_entire_file(mdf, context.allocator); defer delete(after)
+		testing.expect_value(t, string(after), want)
+	}
+
+	// 3. Markdown TOML frontmatter (`+++`, CRLF, `.markdown` extension) lossless edit passthrough.
+	{
+		body :: "\r\n# Café ☕\r\n\r\nBody line 1\r\n\r\n"
+		md_toml :: "+++\r\n# toml comment\r\ntitle = 'Hello'\r\nweight = 10\r\n+++\r\n" + body
+		mdf := write_tmp_file(t, dir, "doc.markdown", transmute([]u8)string(md_toml)); defer delete(mdf)
+
+		r := invoke({"edit", `.weight = 20`, mdf})
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		want :: "+++\r\n# toml comment\r\ntitle = 'Hello'\r\nweight = 20\r\n+++\r\n" + body
+		testing.expect_value(t, r.stdout, want)
+	}
+
+	// 4. `.md` without valid frontmatter returns exit 5 without touching `-i`.
+	{
+		plain := "# Just a heading\n\nNo frontmatter here.\n"
+		mdf := write_tmp_file(t, dir, "plain.md", transmute([]u8)plain); defer delete(mdf)
+
+		r := invoke({"edit", "-i", `.title = "X"`, mdf})
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 5)
+		testing.expect(t, strings.contains(r.stderr, "frontmatter"), r.stderr)
+		after, _ := os.read_entire_file(mdf, context.allocator); defer delete(after)
+		testing.expect_value(t, string(after), plain)
+	}
+}
+
+@(test)
+edit_comment_fact_parity_across_formats :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. YAML: `.@comment`, `.@head_comment`, `.@inline_comment` set, replace, delete (`= null`), and read.
+	{
+		src := "# keep top\na: 1 # keep a\nb: 2\n"
+		r1 := invoke_str({"--from", "yaml", "edit", `.b.@head_comment = "about b" | .b.@inline_comment = "inline b"`}, src)
+		defer run_out_destroy(&r1)
+		testing.expect_value(t, r1.code, 0)
+		testing.expect_value(t, r1.stdout, "# keep top\na: 1 # keep a\n# about b\nb: 2 # inline b\n")
+
+		r2 := invoke_str({"--from", "yaml", "edit", `.b.@comment = null | .b.@inline_comment = null`}, r1.stdout)
+		defer run_out_destroy(&r2)
+		testing.expect_value(t, r2.code, 0)
+		testing.expect_value(t, r2.stdout, src)
+	}
+
+	// 2. TOML: head + inline comment set and delete.
+	{
+		src := "# keep top\na = 1\n[srv]\nport = 8080\n"
+		r1 := invoke_str({"--from", "toml", "edit", `.srv.port.@head_comment = "listen" | .srv.port.@inline_comment = "tcp"`}, src)
+		defer run_out_destroy(&r1)
+		testing.expect_value(t, r1.code, 0)
+		testing.expect_value(t, r1.stdout, "# keep top\na = 1\n[srv]\n# listen\nport = 8080 # tcp\n")
+
+		r2 := invoke_str({"--from", "toml", "edit", `.srv.port.@head_comment = null | .srv.port.@inline_comment = null`}, r1.stdout)
+		defer run_out_destroy(&r2)
+		testing.expect_value(t, r2.code, 0)
+		testing.expect_value(t, r2.stdout, src)
+	}
+
+	// 3. JSONC & JSON5: head + inline comment set and delete.
+	{
+		src := "{\n  \"a\": 1,\n  \"b\": 2\n}\n"
+		r1 := invoke_str({"--from", "jsonc", "edit", `.a.@head_comment = "note a" | .b.@inline_comment = "note b"`}, src)
+		defer run_out_destroy(&r1)
+		testing.expect_value(t, r1.code, 0)
+		testing.expect_value(t, r1.stdout, "{\n  // note a\n  \"a\": 1,\n  \"b\": 2 // note b\n}\n")
+
+		r2 := invoke_str({"--from", "jsonc", "edit", `.a.@head_comment = null | .b.@inline_comment = null`}, r1.stdout)
+		defer run_out_destroy(&r2)
+		testing.expect_value(t, r2.code, 0)
+		testing.expect_value(t, r2.stdout, src)
+
+		j5 := "{\n  a: 'keep',\n  b: 2,\n}\n"
+		r5 := invoke_str({"--from", "json5", "edit", `.b.@head_comment = "j5 head" | .b.@inline_comment = "j5 inl"`}, j5)
+		defer run_out_destroy(&r5)
+		testing.expect_value(t, r5.code, 0)
+		testing.expect(t, strings.contains(r5.stdout, "a: 'keep',") && strings.contains(r5.stdout, "// j5 head") && strings.contains(r5.stdout, "// j5 inl"), r5.stdout)
+	}
+
+	// 4. INI: lossless comment set, replace, and delete preserving `;` comments and `:` separators.
+	{
+		src := "; keep header\n[sec]\na : 1\nb = 2\n"
+		r1 := invoke_str({"--from", "ini", "edit", `.sec.b.@head_comment = "about b" | .sec.b.@inline_comment = "inl b"`}, src)
+		defer run_out_destroy(&r1)
+		testing.expect_value(t, r1.code, 0)
+		testing.expect_value(t, r1.stdout, "; keep header\n[sec]\na : 1\n# about b\nb = 2 # inl b\n")
+
+		r2 := invoke_str({"--from", "ini", "edit", `.sec.b.@head_comment = null | .sec.b.@inline_comment = null`}, r1.stdout)
+		defer run_out_destroy(&r2)
+		testing.expect_value(t, r2.code, 0)
+		testing.expect_value(t, r2.stdout, src)
+	}
+
+	// 5. HCL: lossless comment set, replace, and delete preserving indentation and surrounding blocks.
+	{
+		src := "a = 1\nresource \"aws_s3_bucket\" \"b\" {\n  bucket = \"demo\"\n}\n"
+		r1 := invoke_str({"--from", "hcl", "edit", `.a.@head_comment = "top a" | .a.@inline_comment = "inl a"`}, src)
+		defer run_out_destroy(&r1)
+		testing.expect_value(t, r1.code, 0)
+		testing.expect_value(t, r1.stdout, "# top a\na = 1 # inl a\nresource \"aws_s3_bucket\" \"b\" {\n  bucket = \"demo\"\n}\n")
+
+		r2 := invoke_str({"--from", "hcl", "edit", `.a.@comment = null | .a.@inline_comment = null`}, r1.stdout)
+		defer run_out_destroy(&r2)
+		testing.expect_value(t, r2.code, 0)
+		testing.expect_value(t, r2.stdout, src)
+	}
+
+	// 6. dotenv: lossless comment set, replace, and delete preserving `export ` and quotes.
+	{
+		src := "# keep header\nexport FOO='bar'\nBAZ=qux\n"
+		r1 := invoke_str({"--from", "dotenv", "edit", `.BAZ.@head_comment = "about baz" | .BAZ.@inline_comment = "inl baz"`}, src)
+		defer run_out_destroy(&r1)
+		testing.expect_value(t, r1.code, 0)
+		testing.expect_value(t, r1.stdout, "# keep header\nexport FOO='bar'\n# about baz\nBAZ=qux # inl baz\n")
+
+		r2 := invoke_str({"--from", "dotenv", "edit", `.BAZ.@head_comment = null | .BAZ.@inline_comment = null`}, r1.stdout)
+		defer run_out_destroy(&r2)
+		testing.expect_value(t, r2.code, 0)
+		testing.expect_value(t, r2.stdout, src)
+	}
+}

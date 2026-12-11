@@ -2702,3 +2702,158 @@ cli_search_list_one_doc_and_ndjson_dup_line :: proc(t: ^testing.T) {
 		testing.expect(t, !strings.contains(q_txt, ":1:8\""), q_txt)
 	}
 }
+
+@(test)
+cli_multidoc_vars_and_fmt_range :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 1. `$DOCINDEX`, `$FILEINDEX`, `$FILENAME` across multi-doc YAML, NDJSON, concatenated JSON, multi-file, `--each`, `-n inputs`, and `--arg` shadowing.
+	{
+		// Multi-doc YAML on stdin.
+		ry := invoke_str({"--from", "yaml", "-c", `[$FILEINDEX, $DOCINDEX, $FILENAME, .k]`}, "---\nk: a\n---\nk: b\n---\nk: c\n")
+		defer run_out_destroy(&ry)
+		testing.expect_value(t, ry.code, 0)
+		testing.expect_value(t, ry.stdout, "[0,0,\"<stdin>\",\"a\"]\n[0,1,\"<stdin>\",\"b\"]\n[0,2,\"<stdin>\",\"c\"]\n")
+
+		// NDJSON on stdin.
+		rnd := invoke_str({"--from", "ndjson", "-c", `[$FILEINDEX, $DOCINDEX, $FILENAME, .x]`}, "{\"x\":10}\n{\"x\":20}\n")
+		defer run_out_destroy(&rnd)
+		testing.expect_value(t, rnd.code, 0)
+		testing.expect_value(t, rnd.stdout, "[0,0,\"<stdin>\",10]\n[0,1,\"<stdin>\",20]\n")
+
+		// Concatenated JSON on stdin.
+		rcj := invoke_str({"-c", `[$FILEINDEX, $DOCINDEX, .a]`}, "{\"a\":1}{\"a\":2}{\"a\":3}")
+		defer run_out_destroy(&rcj)
+		testing.expect_value(t, rcj.code, 0)
+		testing.expect_value(t, rcj.stdout, "[0,0,1]\n[0,1,2]\n[0,2,3]\n")
+
+		// Multi-file query (multi-doc YAML + JSON).
+		f0 := write_tmp_file(t, dir, "first.yaml", transmute([]u8)string("---\nv: 1\n---\nv: 2\n")); defer delete(f0)
+		f1 := write_tmp_file(t, dir, "second.yaml", transmute([]u8)string("---\nv: 3\n")); defer delete(f1)
+
+		rmf := invoke({"-c", `[$FILEINDEX, $DOCINDEX, ($FILENAME | split("/")[-1]), .v]`, f0, f1})
+		defer run_out_destroy(&rmf)
+		testing.expect_value(t, rmf.code, 0)
+		testing.expect_value(t, rmf.stdout, "[0,0,\"first.yaml\",1]\n[0,1,\"first.yaml\",2]\n[1,0,\"second.yaml\",3]\n")
+
+		// `--each` resets `$DOCINDEX` per file while incrementing `$FILEINDEX`.
+		reach := invoke({"--each", "-c", `[$FILEINDEX, $DOCINDEX, ($FILENAME | split("/")[-1]), .v]`, f0, f1})
+		defer run_out_destroy(&reach)
+		testing.expect_value(t, reach.code, 0)
+		testing.expect(t, strings.contains(reach.stdout, ":[0,0,\"first.yaml\",1]\n") &&
+			strings.contains(reach.stdout, ":[0,1,\"first.yaml\",2]\n") &&
+			strings.contains(reach.stdout, ":[1,0,\"second.yaml\",3]\n"), reach.stdout)
+
+		// `-n` with `inputs` updates `$FILEINDEX`, `$DOCINDEX`, `$FILENAME` across files.
+		rin := invoke({"-n", "-c", `[inputs | [$FILEINDEX, $DOCINDEX, ($FILENAME | split("/")[-1]), .v]]`, f0, f1})
+		defer run_out_destroy(&rin)
+		testing.expect_value(t, rin.code, 0)
+		testing.expect_value(t, rin.stdout, "[[0,0,\"first.yaml\",1],[0,1,\"first.yaml\",2],[1,0,\"second.yaml\",3]]\n")
+
+		// `--arg` and `--argjson` shadow `$DOCINDEX`, `$FILEINDEX`, `$FILENAME`.
+		rsh := invoke_str({"-c", "--argjson", "DOCINDEX", "77", "--argjson", "FILEINDEX", "88", "--arg", "FILENAME", "custom.json", `[$FILEINDEX, $DOCINDEX, $FILENAME]`}, `{"a":1}`)
+		defer run_out_destroy(&rsh)
+		testing.expect_value(t, rsh.code, 0)
+		testing.expect_value(t, rsh.stdout, "[88,77,\"custom.json\"]\n")
+	}
+
+	// 2. `fmt --range L:C-L:C` on stdin and files keeps bytes outside range 100% untouched.
+	{
+		// JSON on stdin.
+		json_in := "{\n  \"keep\":   [1,   2,3],\n  \"fmt\": {\"z\":1,\"a\":2},\n  \"tail\":   true\n}\n"
+		rj := invoke_str({"fmt", "--range", "3:1-3:24", "--sort-keys"}, json_in)
+		defer run_out_destroy(&rj)
+		testing.expect_value(t, rj.code, 0)
+		testing.expect_value(t, rj.stdout, "{\n  \"keep\":   [1,   2,3],\n  \"fmt\": {\n    \"a\": 2,\n    \"z\": 1\n  },\n  \"tail\":   true\n}\n")
+
+		// JSONC preserves comments outside range.
+		jc_in := "// header\n{\n  // keep comment\n  \"keep\":   [1,  2],\n  \"fmt\": {\"a\":1,\"b\":2}\n}\n"
+		rjc := invoke_str({"fmt", "--from", "jsonc", "--range", "5:1-5:25"}, jc_in)
+		defer run_out_destroy(&rjc)
+		testing.expect_value(t, rjc.code, 0)
+		testing.expect_value(t, rjc.stdout, "// header\n{\n  // keep comment\n  \"keep\":   [1,  2],\n  \"fmt\": {\n    \"a\": 1,\n    \"b\": 2\n  }\n}\n")
+
+		// YAML on stdin (both flow spacing cleanup and block indentation cleanup).
+		yaml_in := "# keep top\nkeep:   [1,  2]\nfmt: {a:   1,b:   2}\ntail:   'keep'\n"
+		ry := invoke_str({"fmt", "--from", "yaml", "--range", "3:1-3:21"}, yaml_in)
+		defer run_out_destroy(&ry)
+		testing.expect_value(t, ry.code, 0)
+		testing.expect_value(t, ry.stdout, "# keep top\nkeep:   [1,  2]\nfmt: {a: 1, b: 2}\ntail:   'keep'\n")
+
+		yaml_blk := "# keep top\nkeep:   [1,  2]\nfmt:\n    b:    2\n    a:    1\ntail:   'keep'\n"
+		ryb := invoke_str({"fmt", "--from", "yaml", "--range", "3:1-5:12", "--sort-keys"}, yaml_blk)
+		defer run_out_destroy(&ryb)
+		testing.expect_value(t, ryb.code, 0)
+		testing.expect_value(t, ryb.stdout, "# keep top\nkeep:   [1,  2]\nfmt:\n  a: 1\n  b: 2\ntail:   'keep'\n")
+
+		// TOML on file with `--diff`, `--check`, and `-i`.
+		toml_in := "# keep\nkeep   =   1\n[srv]\nhost=\"localhost\"\nport=8080\n"
+		tf := write_tmp_file(t, dir, "cfg.toml", transmute([]u8)toml_in); defer delete(tf)
+
+		rt_chk := invoke({"fmt", "--check", "--range", "4:1-4:17", tf})
+		defer run_out_destroy(&rt_chk)
+		testing.expect_value(t, rt_chk.code, 1)
+
+		rt_diff := invoke({"fmt", "--diff", "--range", "4:1-4:17", tf})
+		defer run_out_destroy(&rt_diff)
+		testing.expect_value(t, rt_diff.code, 0)
+		testing.expect(t, strings.contains(rt_diff.stdout, `host = "localhost"`), rt_diff.stdout)
+
+		rt_i := invoke({"fmt", "-i", "--range", "4:1-4:17", tf})
+		defer run_out_destroy(&rt_i)
+		testing.expect_value(t, rt_i.code, 0)
+		after, _ := os.read_entire_file(tf, context.allocator); defer delete(after)
+		testing.expect_value(t, string(after), "# keep\nkeep   =   1\n[srv]\nhost = \"localhost\"\nport=8080\n")
+
+		// XML, HTML, HCL, INI, dotenv range splices keep untouched regions verbatim.
+		xml_in := "<root>\n  <keep   x=\"1\">raw</keep>\n  <fmt><a>1</a><b>2</b></fmt>\n</root>\n"
+		rx := invoke_str({"fmt", "--from", "xml", "--range", "3:1-3:30"}, xml_in)
+		defer run_out_destroy(&rx)
+		testing.expect_value(t, rx.code, 0)
+		testing.expect(t, strings.contains(rx.stdout, `<keep   x="1">raw</keep>`) && strings.contains(rx.stdout, "<a>1</a>\n    <b>2</b>"), rx.stdout)
+
+		html_in := "<html><body>\n<div id=\"keep\">  keep   me  </div>\n<section><span>a</span><span>b</span></section>\n</body></html>\n"
+		rh := invoke_str({"fmt", "--from", "html", "--range", "3:1-3:48"}, html_in)
+		defer run_out_destroy(&rh)
+		testing.expect_value(t, rh.code, 0)
+		testing.expect(t, strings.contains(rh.stdout, "<html><body>\n<div id=\"keep\">  keep   me  </div>\n<section>\n  <span>a</span>\n  <span>b</span>\n</section>\n</body></html>"), rh.stdout)
+
+		hcl_in := "keep   =   1\nfmt={a=1,b=2}\n"
+		rhcl := invoke_str({"fmt", "--from", "hcl", "--range", "2:1-2:14"}, hcl_in)
+		defer run_out_destroy(&rhcl)
+		testing.expect_value(t, rhcl.code, 0)
+		testing.expect(t, strings.has_prefix(rhcl.stdout, "keep   =   1\n") && strings.contains(rhcl.stdout, "fmt = {"), rhcl.stdout)
+
+		ini_in := "[sec]\nkeep   =   1\nfmt=2\n"
+		rini := invoke_str({"fmt", "--from", "ini", "--range", "3:1-3:6"}, ini_in)
+		defer run_out_destroy(&rini)
+		testing.expect_value(t, rini.code, 0)
+		testing.expect_value(t, rini.stdout, "[sec]\nkeep   =   1\nfmt = 2\n")
+
+		env_in := "KEEP   =   1\nFMT=  2\n"
+		renv := invoke_str({"fmt", "--from", "dotenv", "--range", "2:1-2:8"}, env_in)
+		defer run_out_destroy(&renv)
+		testing.expect_value(t, renv.code, 0)
+		testing.expect_value(t, renv.stdout, "KEEP   =   1\nFMT=2\n")
+
+		// Validation & error exit codes: malformed/inverted/misused -> exit 2, out-of-range -> exit 5.
+		for bad in ([?][]string{
+			{"fmt", "--range", "bad"},
+			{"fmt", "--range", "0:1-1:2"},
+			{"fmt", "--range", "3:1-2:1"},
+			{"fmt", "--range", "2:5-2:2"},
+			{"fmt", "--range", "1:1-1:2", "--to", "yaml"},
+			{"edit", "--range", "1:1-1:2", "."},
+		}) {
+			rb := invoke_str(bad, "{}\n")
+			defer run_out_destroy(&rb)
+			testing.expectf(t, rb.code == 2, "expected exit 2 for %v, got %d (%s)", bad, rb.code, rb.stderr)
+		}
+
+		roob := invoke_str({"fmt", "--range", "99:1-100:1"}, "{\"a\":1}\n")
+		defer run_out_destroy(&roob)
+		testing.expect_value(t, roob.code, 5)
+		testing.expect(t, strings.contains(roob.stderr, "out of range"), roob.stderr)
+	}
+}

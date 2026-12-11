@@ -70,7 +70,8 @@ collect_serial :: proc(prog: ^Program, alloc: runtime.Allocator) -> (why: Serial
 			case .Debug, .Stderr:    why += {.Messages}
 			case .Halt, .Halt_Error: why += {.Halts}
 			case .None:
-				if n.builtin.name == "input_filename" || n.builtin.name == "input_line_number" {
+				if n.builtin.name == "input_filename" || n.builtin.name == "input_line_number" ||
+				   n.builtin.name == "$DOCINDEX" || n.builtin.name == "$FILEINDEX" || n.builtin.name == "$FILENAME" {
 					why += {.Position}
 				}
 			}

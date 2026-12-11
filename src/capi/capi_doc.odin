@@ -190,3 +190,80 @@ stury_convert :: proc "c" (
 
 	return write_doc_to_arena(a, &doc, to_id, out, out_len, dropped, heap_alloc)
 }
+
+Fmt_Opts :: struct {
+	indent:    u8,
+	compact:   bool,
+	tab:       bool,
+	sort_keys: bool,
+	ascii:     bool,
+	budget:    Budget,
+}
+
+@(export)
+stury_fmt_range :: proc "c" (
+	a: ^Arena,
+	src: [^]u8,
+	n: c.size_t,
+	fmt_id: u32,
+	start_line: u32,
+	start_col: u32,
+	end_line: u32,
+	end_col: u32,
+	opts: ^Fmt_Opts,
+	out: ^[^]u8,
+	out_len: ^c.size_t,
+) -> Err {
+	context = runtime.default_context()
+	if perr := prepare_arena_out(a, out, out_len, nil); perr.code != .Ok {
+		return perr
+	}
+	bytes, id, arg_err := parse_input_and_format(src, n, fmt_id)
+	if arg_err.code != .Ok {
+		return arg_err
+	}
+	rng := engine.Range_Spec{
+		start_line = start_line,
+		start_col  = start_col,
+		end_line   = end_line,
+		end_col    = end_col,
+	}
+	heap_alloc := runtime.default_allocator()
+	ro := tape.Options{scratch = heap_alloc}
+	wopts := ops_write.Options{indent = 2}
+	if opts != nil {
+		ro.budget = budget_from_c(&opts.budget)
+		if opts.compact {
+			wopts.indent = 0
+			wopts.tab = false
+		} else if opts.tab {
+			wopts.tab = true
+			wopts.indent = 1
+		} else if opts.indent > 0 {
+			wopts.indent = opts.indent
+		}
+		wopts.sort_keys = opts.sort_keys
+		wopts.ascii = opts.ascii
+	}
+	res, _, rerr, ferr := engine.format_range(bytes, engine.spec_of_id(id), rng, ro, wopts, heap_alloc)
+	switch rerr {
+	case .None:
+	case .Invalid_Range:
+		return err_static(.Invalid_Arg, "invalid line:col range (expected 1-based start <= end)")
+	case .Out_Of_Range:
+		return err_static(.Invalid_Arg, "line:col range is out of bounds for input")
+	case .Unsupported_Format:
+		return err_static(.Unsupported, "range formatting is not supported for this format")
+	}
+	if ferr != nil {
+		switch fe in ferr {
+		case tape.Error:
+			return err_from_tape(a, fe, tape_error_src(bytes, id), engine.format_handle_of_id(id))
+		case ops_write.Error:
+			return err_from_write(a, fe)
+		}
+		return err_static(.Unspellable, "range formatting failed")
+	}
+	defer delete(res, heap_alloc)
+	return finish_arena_out(a, res, {}, out, out_len, nil)
+}

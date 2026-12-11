@@ -651,7 +651,7 @@ fmt_one_file :: proc(
 	}
 	stream_direct := !o.check && !o.in_place && !o.diff_preview
 	is_xml_root := o.to_render == .None && to_e.family == .Xml && o.xml_root != ""
-	if p == "-" && stdin_override == nil && stream_direct && e.id == .Json &&
+	if !o.has_range && p == "-" && stdin_override == nil && stream_direct && e.id == .Json &&
 	   o.to_render == .None && !to_e.tabular && .Columnar_Buffered_Write not_in to_e.caps && !is_xml_root {
 		is_pipe := !stdin_is_regular(alloc)
 		if fr == .Lines || fr == .Seq || (fr == .Single && is_pipe) {
@@ -709,6 +709,63 @@ fmt_one_file :: proc(
 	}
 
 	out_cap, cap_from_mem := fmt_output_cap(o, u64(len(src)))
+	if o.has_range {
+		if sc != nil && validate_schema {
+			if chk := check_bytes_schema(o, sc, disp, src, sp, 1, nil, osink, stderr_w, alloc, ci_rep = ci_rep, xml_transcoded = v.transcoded); chk != EXIT_OK {
+				return chk, false, false
+			}
+		}
+		rng_out, rng_drop, rng_err, ferr := engine.format_range(src, sp, o.range_spec, ro, wopts, alloc)
+		if rng_err != .None {
+			msg: string
+			ec := EXIT_RUNTIME
+			switch rng_err {
+			case .None:
+			case .Invalid_Range:
+				msg = fmt.aprintf("invalid --range %d:%d-%d:%d", o.range_spec.start_line, o.range_spec.start_col, o.range_spec.end_line, o.range_spec.end_col, allocator = alloc)
+				ec = EXIT_USAGE
+			case .Out_Of_Range:
+				msg = fmt.aprintf("--range %d:%d-%d:%d is out of range", o.range_spec.start_line, o.range_spec.start_col, o.range_spec.end_line, o.range_spec.end_col, allocator = alloc)
+			case .Unsupported_Format:
+				msg = fmt.aprintf("--range is not supported for format %s", e.name, allocator = alloc)
+				ec = EXIT_USAGE
+			}
+			defer delete(msg, alloc)
+			if ci_rep != nil {
+				_ = ci_report_push(ci_rep, {
+					code       = "fmt.range",
+					rule_name  = "Range format error",
+					level      = .Error,
+					file       = disp,
+					detail_key = "range",
+					message    = msg,
+					exit_code  = ec,
+				})
+			} else if stderr_w.procedure != nil {
+				fmt.wprintf(stderr_w, "stury: error (%s): %s\n", disp, msg)
+			}
+			return ec, false, false
+		}
+		if ferr != nil {
+			fcode := report_format_error(ferr, disp, src, sp, osink, stderr_w, alloc, to_sp = to_sp, ro = ro, ci_rep = ci_rep, no_snippet = no_snip)
+			return fcode, false, fcode == EXIT_USAGE
+		}
+		defer delete(rng_out, alloc)
+		if u64(len(rng_out)) > out_cap {
+			report_fmt_cap_exceeded(ci_rep, stderr_w, disp, cap_from_mem)
+			return EXIT_RUNTIME, false, false
+		}
+		maybe_write_dropped_facts(o, ci_rep, stderr_w, disp, rng_drop)
+		docs_written^ += 1
+		if stream_direct {
+			if !out_stream_bytes(osink, rng_out) {
+				return EXIT_USAGE, false, true
+			}
+			if osink.unbuffered && !out_stream_flush(osink) { return EXIT_USAGE, false, true }
+			return EXIT_OK, false, false
+		}
+		return fmt_commit_output(o, p, disp, src, rng_out, false, false, osink, stderr_w, alloc, dalloc, changed, ci_rep, in_comp = v.compressed, in_enc = v.orig_encoding, in_had_bom = v.orig_had_bom)
+	}
 	eff_fr := promote_single_framing(e, fr)
 
 	rec_err_w := io.Writer{} if ci_rep != nil else stderr_w

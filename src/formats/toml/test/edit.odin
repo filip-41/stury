@@ -1894,3 +1894,68 @@ toml_edit_preserves_native_datetime_literals :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(got, "tbl = 99\n"), got)
 	}
 }
+
+@(test)
+toml_edit_comment_fact_parity :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// 1. Add and replace head + inline comments on scalars and tables, preserving untouched formatting.
+	{
+		src := transmute([]u8)string("# keep top\na = 1 # keep a\n\n[server]\nhost = 'localhost'\nport = 8080 # old port\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov)
+		r := tape.Reader{doc = &doc}
+		srv, _ := tape.member(r, tape.ROOT, "server")
+		host, _ := tape.member(r, srv, "host")
+		port, _ := tape.member(r, srv, "port")
+		hh, _ := edit.handle_for_base(&ov, host)
+		ph, _ := edit.handle_for_base(&ov, port)
+		sh, _ := edit.handle_for_base(&ov, srv)
+
+		testing.expect_value(t, edit.set_fact(&ov, sh, .Comment, {"server block"}), nil)
+		testing.expect_value(t, edit.set_fact(&ov, hh, .Comment, {"bind address"}), nil)
+		testing.expect_value(t, edit.set_fact(&ov, hh, .Comment_Inline, {"ipv4"}), nil)
+		testing.expect_value(t, edit.set_fact(&ov, ph, .Comment_Inline, {"listen port"}), nil)
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		testing.expectf(t, cerr == nil, "toml comment set failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		want :=
+			"# keep top\n" +
+			"a = 1 # keep a\n" +
+			"\n" +
+			"# server block\n" +
+			"[server]\n" +
+			"# bind address\n" +
+			"host = 'localhost' # ipv4\n" +
+			"port = 8080 # listen port\n"
+		testing.expect_value(t, string(res.bytes), want)
+	}
+
+	// 2. Delete head + inline comments (`del_fact`), keeping surrounding bytes lossless.
+	{
+		src := transmute([]u8)string("# keep top\na = 1 # keep a\n\n# drop me\nb = 2 # drop inline\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov)
+		bn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "b")
+		bh, _ := edit.handle_for_base(&ov, bn)
+		testing.expect_value(t, edit.del_fact(&ov, bh, .Comment), nil)
+		testing.expect_value(t, edit.del_fact(&ov, bh, .Comment_Inline), nil)
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		testing.expectf(t, cerr == nil, "toml comment delete failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "# keep top\na = 1 # keep a\n\nb = 2\n")
+	}
+}

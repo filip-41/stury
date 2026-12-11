@@ -51,6 +51,7 @@ flag_value_hint :: proc "contextless" (f: Comp_Flag) -> string {
 		case "xpath-ns":   return "<p=uri>"
 		case "edit-docs":  return "<spec>"
 		case "no-format":  return "<fmt,...>"
+		case "range":      return "<L:C-L:C>"
 		}
 		return "<val>"
 	}
@@ -211,7 +212,7 @@ root_flag_group :: proc "contextless" (f: Comp_Flag) -> Root_Help_Group {
 	     "report", "redact", "baseline", "update-baseline", "no-baseline", "baseline-root",
 	     "max-errors", "old-schema", "new-schema", "explain-config":
 		return .Checks_CI
-	case "in-place", "recursive", "yes", "check", "diff", "reflow", "edit-anchors", "edit-docs",
+	case "in-place", "recursive", "yes", "check", "diff", "range", "reflow", "edit-anchors", "edit-docs",
 	     "patch", "merge-patch", "emit-patch", "emit-merge-patch", "json",
 	     "set", "position", "key", "shape", "compat", "ranges", "filter",
 	     "count", "invalid", "comments", "package":

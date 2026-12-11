@@ -426,3 +426,66 @@ neg_frac_update_delete_and_nan_self_equality :: proc(t: ^testing.T) {
 		testing.expectf(t, out == c[2], "%s on %s: got %s, want %s", c[0], c[1], out, c[2])
 	}
 }
+
+@(test)
+builtin_docindex_fileindex_filename_variables :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	arena: virtual.Arena
+	testing.expect(t, suite_arena(&arena) == nil)
+	defer virtual.arena_destroy(&arena)
+	context.allocator = virtual.arena_allocator(&arena)
+
+	// 1. Without hooks, defaults are 0, 0, null.
+	{
+		r := eval_jq(t, `[$DOCINDEX, $FILEINDEX, $FILENAME]`, {input_json = `null`})
+		testing.expect_value(t, r.end, jq.Run_End.Done)
+		testing.expect_value(t, r.out, `[0,0,null]`)
+	}
+
+	// 2. With hooks populated, returns exact values from hooks.
+	{
+		Hook_State :: struct {
+			doc_idx:  i64,
+			file_idx: i64,
+			name:     string,
+		}
+		st := Hook_State{doc_idx = 3, file_idx = 2, name = "config.yaml"}
+		hooks := jq.Hooks{
+			data = &st,
+			doc_index = proc(d: rawptr) -> i64 { return (^Hook_State)(d).doc_idx },
+			file_index = proc(d: rawptr) -> i64 { return (^Hook_State)(d).file_idx },
+			input_filename = proc(d: rawptr, h: ^query.Heap) -> (query.Value, query.Status) {
+				return query.text_value(h, (^Hook_State)(d).name)
+			},
+		}
+		r := eval_jq(t, `[$DOCINDEX, $FILEINDEX, $FILENAME]`, {input_json = `null`, hooks = &hooks})
+		testing.expect_value(t, r.end, jq.Run_End.Done)
+		testing.expect_value(t, r.out, `[3,2,"config.yaml"]`)
+
+		// Lexical `as $DOCINDEX` / `as $FILEINDEX` / `as $FILENAME` shadows builtins.
+		r_lex := eval_jq(t, `99 as $DOCINDEX | 88 as $FILEINDEX | "x" as $FILENAME | [$DOCINDEX, $FILEINDEX, $FILENAME]`, {input_json = `null`, hooks = &hooks})
+		testing.expect_value(t, r_lex.end, jq.Run_End.Done)
+		testing.expect_value(t, r_lex.out, `[99,88,"x"]`)
+
+		// Explicit global variables (`--arg`/`--argjson`) shadow builtins cleanly.
+		r_glob := eval_jq(t, `[$DOCINDEX, $FILEINDEX, $FILENAME]`, {
+			input_json = `null`,
+			variables = {"DOCINDEX", "FILENAME"},
+			globals = {`42`, `"override.json"`},
+			prepend_env = true,
+			hooks = &hooks,
+		})
+		testing.expect_value(t, r_glob.end, jq.Run_End.Done)
+		testing.expect_value(t, r_glob.out, `[42,2,"override.json"]`)
+	}
+
+	// 3. Planner marks `.Position` serial flag for `$DOCINDEX`, `$FILEINDEX`, and `$FILENAME`.
+	for expr in ([3]string{`$DOCINDEX`, `$FILEINDEX`, `$FILENAME`}) {
+		prog, errs := jq.compile(expr)
+		testing.expect_value(t, len(errs), 0)
+		defer jq.destroy_program(prog)
+		plan := jq.analyze(prog)
+		defer jq.destroy_plan(&plan)
+		testing.expectf(t, .Position in plan.serial, "expected .Position serial flag for %s, got %v", expr, plan.serial)
+	}
+}

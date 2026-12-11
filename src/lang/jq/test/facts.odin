@@ -35,9 +35,9 @@ facts_read_across_formats :: proc(t: ^testing.T) {
 		testing.expect(t, err == nil)
 		defer tape.destroy_document(&doc)
 
-		out, end, _, _ := eval_doc(t, `[.@comment, .@comment_head, .a.@comment, .a.@comment_inline, .b.@comment_foot, .@comment_inline]`, doc)
+		out, end, _, _ := eval_doc(t, `[.@comment, .@comment_head, .@head_comment, .a.@comment, .a.@comment_inline, .a.@inline_comment, .b.@comment_foot, .b.@foot_comment, .@comment_inline]`, doc)
 		testing.expect_value(t, end, jq.Run_End.Done)
-		testing.expect_value(t, out, `[["head"],["head"],["lead a","in"],["trail a"],["foot b"],["end"]]`)
+		testing.expect_value(t, out, `[["head"],["head"],["head"],["lead a","in"],["trail a"],["trail a"],["foot b"],["foot b"],["end"]]`)
 	}
 
 	// 2. TOML comments, styles, and date-time tags.
@@ -299,6 +299,8 @@ fact_writes_on_constructed_values_preserve_facts :: proc(t: ^testing.T) {
 
 	cases := [?][3]string{
 		{`5 | .@comment = "five" | [., .@comment]`, `null`, `[5,["five"]]`},
+		{`5 | .@head_comment = "head" | .@inline_comment = "inl" | .@foot_comment = "ft" | [., .@comment, .@head_comment, .@inline_comment, .@foot_comment]`, `null`, `[5,["head"],["head"],["inl"],["ft"]]`},
+		{`5 | .@head_comment = "head" | .@inline_comment = "inl" | .@head_comment = null | .@inline_comment = null | [., .@head_comment, .@inline_comment]`, `null`, `[5,null,null]`},
 		{`"2020-01-01" | .@tag = "date-local" | [., .@tag]`, `null`, `["2020-01-01","date-local"]`},
 		{`{a: 1} | .a.@comment = "one" | .a.@style = "hex" | .a.&id = "x" | [.a, .a.@comment, .a.@style, .a.&id]`, `null`, `[1,["one"],"hex","x"]`},
 		{`5 | .@comment = "a" | del(.@comment) | [., .@comment]`, `null`, `[5,null]`},

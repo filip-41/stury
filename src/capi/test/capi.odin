@@ -1531,3 +1531,84 @@ capi_html_rewriter_reclaims_unfired_end_tag_bridges :: proc(t: ^testing.T) {
 	testing.expect(t, rw.end_head == nil)
 	testing.expect_value(t, hits, 50)
 }
+
+@(test)
+capi_fmt_range :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	a := capi.stury_arena_new()
+	testing.expect(t, a != nil)
+	defer capi.stury_arena_free(a)
+
+	// 1. JSON range splice formats only the selected member, keeping bytes outside untouched.
+	{
+		src := "{\n  \"keep\":   [1,   2,3],\n  \"fmt\": {\"z\":1,\"a\":2}\n}\n"
+		p, n := c_slice(src)
+		out: [^]u8
+		out_len: c.size_t
+		opts := capi.Fmt_Opts{indent = 2, sort_keys = true}
+		err := capi.stury_fmt_range(a, p, n, u32(engine.Format_Id.Json), 3, 1, 3, 24, &opts, &out, &out_len)
+		testing.expect_value(t, err.code, capi.Err_Code.Ok)
+		got := string(out[:out_len])
+		want := "{\n  \"keep\":   [1,   2,3],\n  \"fmt\": {\n    \"a\": 2,\n    \"z\": 1\n  }\n}\n"
+		testing.expect_value(t, got, want)
+	}
+
+	// 2. YAML range splice with default nil opts keeps surrounding comments & formatting untouched.
+	{
+		src := "# top comment\nkeep:   [1,  2]\nfmt: {b:   2,a:   1}\n"
+		p, n := c_slice(src)
+		out: [^]u8
+		out_len: c.size_t
+		err := capi.stury_fmt_range(a, p, n, u32(engine.Format_Id.Yaml), 3, 1, 3, 21, nil, &out, &out_len)
+		testing.expect_value(t, err.code, capi.Err_Code.Ok)
+		got := string(out[:out_len])
+		want := "# top comment\nkeep:   [1,  2]\nfmt: {b: 2, a: 1}\n"
+		testing.expect_value(t, got, want)
+	}
+
+	// 3. TOML range splice keeps untouched lines and comments verbatim.
+	{
+		src := "# keep header\nkeep   =   1\n[srv]\nhost=\"localhost\"\nport=8080\n"
+		p, n := c_slice(src)
+		out: [^]u8
+		out_len: c.size_t
+		err := capi.stury_fmt_range(a, p, n, u32(engine.Format_Id.Toml_1_1), 4, 1, 4, 17, nil, &out, &out_len)
+		testing.expect_value(t, err.code, capi.Err_Code.Ok)
+		got := string(out[:out_len])
+		want := "# keep header\nkeep   =   1\n[srv]\nhost = \"localhost\"\nport=8080\n"
+		testing.expect_value(t, got, want)
+	}
+
+	// 4. Error handling: out-of-range, invalid range (start > end, 0 line/col), unsupported format, null args.
+	{
+		src := "{\"a\": 1}\n"
+		p, n := c_slice(src)
+		out: [^]u8
+		out_len: c.size_t
+
+		// Out of bounds line
+		err_oob := capi.stury_fmt_range(a, p, n, u32(engine.Format_Id.Json), 10, 1, 12, 1, nil, &out, &out_len)
+		testing.expect_value(t, err_oob.code, capi.Err_Code.Invalid_Arg)
+
+		// Inverted range (start > end)
+		err_inv := capi.stury_fmt_range(a, p, n, u32(engine.Format_Id.Json), 1, 5, 1, 2, nil, &out, &out_len)
+		testing.expect_value(t, err_inv.code, capi.Err_Code.Invalid_Arg)
+
+		// Zero line/col
+		err_zero := capi.stury_fmt_range(a, p, n, u32(engine.Format_Id.Json), 0, 1, 1, 2, nil, &out, &out_len)
+		testing.expect_value(t, err_zero.code, capi.Err_Code.Invalid_Arg)
+
+		// Unsupported binary format (CBOR)
+		err_bin := capi.stury_fmt_range(a, p, n, u32(engine.Format_Id.Cbor), 1, 1, 1, 2, nil, &out, &out_len)
+		testing.expect_value(t, err_bin.code, capi.Err_Code.Unsupported)
+
+		// Unknown format
+		err_unk := capi.stury_fmt_range(a, p, n, capi.FORMAT_UNKNOWN, 1, 1, 1, 2, nil, &out, &out_len)
+		testing.expect_value(t, err_unk.code, capi.Err_Code.Invalid_Arg)
+
+		// Null arena / null out / null src with non-zero len
+		testing.expect_value(t, capi.stury_fmt_range(nil, p, n, u32(engine.Format_Id.Json), 1, 1, 1, 2, nil, &out, &out_len).code, capi.Err_Code.Invalid_Arg)
+		testing.expect_value(t, capi.stury_fmt_range(a, p, n, u32(engine.Format_Id.Json), 1, 1, 1, 2, nil, nil, &out_len).code, capi.Err_Code.Invalid_Arg)
+		testing.expect_value(t, capi.stury_fmt_range(a, nil, 5, u32(engine.Format_Id.Json), 1, 1, 1, 2, nil, &out, &out_len).code, capi.Err_Code.Invalid_Arg)
+	}
+}

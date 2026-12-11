@@ -5,10 +5,10 @@
  * - Zero global mutable state. Every operation is thread-safe when operating on
  *   distinct arenas/overlays.
  * - `stury_arena_t` is caller-owned. Output byte buffers (`stury_write`,
- *   `stury_convert`, `stury_overlay_commit`, `stury_zstd_decompress`,
- *   `stury_zstd_compress`) and formatted error messages (`stury_err_t.message`)
- *   allocated in an arena remain valid until `stury_arena_reset` or
- *   `stury_arena_free`.
+ *   `stury_convert`, `stury_fmt_range`, `stury_overlay_commit`,
+ *   `stury_zstd_decompress`, `stury_zstd_compress`) and formatted error messages
+ *   (`stury_err_t.message`) allocated in an arena remain valid until
+ *   `stury_arena_reset` or `stury_arena_free`.
  * - Independent handles (`stury_doc_t`, `stury_overlay_t`, `stury_schema_t`,
  *   `stury_jq_t`, `stury_jsonpath_t`, `stury_sql_t`, `stury_xpath_t`,
  *   `stury_html_rewriter_t`, `stury_zstd_dict_t`) own their internal storage
@@ -268,6 +268,36 @@ stury_err_t stury_convert(
     uint8_t             **out,
     size_t               *out_len,
     stury_facts_t        *dropped
+);
+
+/* Formatting options for `stury_fmt_range` (NULL or zero-initialized = defaults). */
+typedef struct stury_fmt_opts {
+    uint8_t        indent;    /* Spaces per indent level (0 = default 2, unless compact is true) */
+    bool           compact;   /* Compact/minified output when true */
+    bool           tab;       /* Use tabs instead of spaces */
+    bool           sort_keys; /* Sort object/mapping keys */
+    bool           ascii;     /* Escape non-ASCII characters */
+    stury_budget_t budget;    /* Resource limits (0 fields = default/unlimited) */
+} stury_fmt_opts_t;
+
+/*
+ * Formats only the minimal syntax node(s) covering the 1-based line:col range
+ * [start_line:start_col, end_line:end_col) and splices the result back into `src`,
+ * keeping bytes outside the formatted node(s) untouched.
+ * Requires non-NULL `a` (output buffer is allocated in `a`); `opts` is optional.
+ */
+stury_err_t stury_fmt_range(
+    stury_arena_t          *a,
+    const uint8_t          *src,
+    size_t                  len,
+    stury_format_t          fmt,
+    uint32_t                start_line,
+    uint32_t                start_col,
+    uint32_t                end_line,
+    uint32_t                end_col,
+    const stury_fmt_opts_t *opts,
+    uint8_t               **out,
+    size_t                 *out_len
 );
 
 /* -------------------------------------------------------------------------

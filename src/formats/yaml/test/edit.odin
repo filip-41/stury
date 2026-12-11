@@ -1280,3 +1280,20 @@ yaml_edit_reflow_reports_unshare_events :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+yaml_edit_comment_fact_parity :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	expect_edit_rules(t, {
+		// Head comment: add, replace, delete while preserving untouched siblings and inline comments.
+		{src = "# top\na: 1 # keep\nb: 2\n", op = .Fact, path = "b", fact = .Comment, text = "about b", want = "# top\na: 1 # keep\n# about b\nb: 2\n"},
+		{src = "# top\na: 1\n# old b\nb: 2 # keep\n", op = .Fact, path = "b", fact = .Comment, text = "new b", want = "# top\na: 1\n# new b\nb: 2 # keep\n"},
+		{src = "# top\na: 1\n# old b\nb: 2 # keep\n", op = .Unfact, path = "b", fact = .Comment, want = "# top\na: 1\nb: 2 # keep\n"},
+		// Inline comment: add, replace, delete while preserving head comments and indentation.
+		{src = "nested:\n  # head a\n  a: 1\n  b: 2\n", op = .Fact, path = "nested.a", fact = .Comment_Inline, text = "inline a", want = "nested:\n  # head a\n  a: 1 # inline a\n  b: 2\n"},
+		{src = "nested:\n  # head a\n  a: 1 # old inline\n  b: 2\n", op = .Fact, path = "nested.a", fact = .Comment_Inline, text = "updated", want = "nested:\n  # head a\n  a: 1 # updated\n  b: 2\n"},
+		{src = "nested:\n  # head a\n  a: 1 # old inline\n  b: 2\n", op = .Unfact, path = "nested.a", fact = .Comment_Inline, want = "nested:\n  # head a\n  a: 1\n  b: 2\n"},
+	})
+}

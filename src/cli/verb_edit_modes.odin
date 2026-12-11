@@ -20,9 +20,10 @@ edit_raw_file :: proc(
 	any_out, last_falsy: ^bool,
 	alloc: runtime.Allocator,
 	ci_rep: ^CI_Report = nil,
+	file_idx := 0,
 ) -> (edited: []u8, halted: bool, code: int) {
 	ev: Edit_Eval_Ctx
-	if !edit_eval_ctx_init(&ev, o, sh, worker, disp, alloc) { return nil, false, EXIT_RUNTIME }
+	if !edit_eval_ctx_init(&ev, o, sh, worker, disp, alloc, doc_idx = 0, file_idx = file_idx) { return nil, false, EXIT_RUNTIME }
 	defer edit_eval_ctx_destroy(&ev)
 
 	out := make([dynamic]u8, 0, len(src), alloc)
@@ -60,7 +61,10 @@ edit_raw_file :: proc(
 	}
 
 	pos := 0
+	line_idx := 0
 	for pos < len(src) {
+		cw_extra(worker).hook_ctx.doc_index = i64(line_idx)
+		line_idx += 1
 		nl := bytes.index_byte(src[pos:], '\n')
 		line_end := (pos + nl) if nl >= 0 else len(src)
 		had_nl := nl >= 0
@@ -117,6 +121,7 @@ edit_tabular_file :: proc(
 	any_out, last_falsy: ^bool,
 	alloc: runtime.Allocator,
 	ci_rep: ^CI_Report = nil,
+	file_idx := 0,
 ) -> (edited: []u8, halted: bool, code: int) {
 	no_snip := len(o.redact_paths) > 0
 	doc, berr := engine.build(src, sp, ro, alloc)
@@ -125,7 +130,7 @@ edit_tabular_file :: proc(
 		return nil, false, EXIT_RUNTIME
 	}
 	ev: Edit_Eval_Ctx
-	if !edit_eval_ctx_init(&ev, o, sh, worker, disp, alloc) {
+	if !edit_eval_ctx_init(&ev, o, sh, worker, disp, alloc, doc_idx = 0, file_idx = file_idx) {
 		tape.destroy_document(&doc)
 		return nil, false, EXIT_RUNTIME
 	}
@@ -198,16 +203,19 @@ edit_tabular_file :: proc(
 		result_val = out_rows
 
 		Row_Cursor :: struct {
-			rows: []query.Value,
-			idx:  int,
-			disp: string,
+			rows:     []query.Value,
+			idx:      int,
+			cur_doc:  int,
+			file_idx: int,
+			disp:     string,
 		}
-		rc := Row_Cursor{rows = in_rows[:], idx = 0, disp = disp}
+		rc := Row_Cursor{rows = in_rows[:], idx = 0, cur_doc = 0, file_idx = file_idx, disp = disp}
 		row_hooks := worker.hooks
 		row_hooks.data = &rc
 		row_hooks.input = proc(d: rawptr, hp: ^query.Heap) -> (query.Value, bool, query.Status) {
 			c := (^Row_Cursor)(d)
 			if c.idx >= len(c.rows) { return query.NULL, false, .Ok }
+			c.cur_doc = c.idx
 			v := query.retain(c.rows[c.idx])
 			c.idx += 1
 			return v, true, .Ok
@@ -220,7 +228,14 @@ edit_tabular_file :: proc(
 			c := (^Row_Cursor)(d)
 			return i64(c.idx + 1)
 		}
+		row_hooks.doc_index = proc(d: rawptr) -> i64 {
+			return i64((^Row_Cursor)(d).cur_doc)
+		}
+		row_hooks.file_index = proc(d: rawptr) -> i64 {
+			return i64((^Row_Cursor)(d).file_idx)
+		}
 		for rc.idx < len(in_rows) {
+			rc.cur_doc = rc.idx
 			rv := query.retain(in_rows[rc.idx])
 			rc.idx += 1
 			vals := make([dynamic]query.Value, alloc)
@@ -382,9 +397,10 @@ edit_slurp_records :: proc(
 	unshared_out: ^[dynamic]engine.Edit_Unshare_Event = nil,
 	in_docs_out: ^int = nil,
 	out_docs_out: ^int = nil,
+	file_idx := 0,
 ) -> (edited: []u8, halted: bool, code: int) {
 	ev: Edit_Eval_Ctx
-	if !edit_eval_ctx_init(&ev, o, sh, worker, disp, alloc) { return nil, false, EXIT_RUNTIME }
+	if !edit_eval_ctx_init(&ev, o, sh, worker, disp, alloc, doc_idx = 0, file_idx = file_idx) { return nil, false, EXIT_RUNTIME }
 	defer edit_eval_ctx_destroy(&ev)
 	h := &ev.h
 
@@ -706,7 +722,7 @@ run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		}
 		defer file_policy_destroy(&fp)
 		file_changed := false
-		code, oerr, hlt, io_fatal := edit_one_file(&file_o, sh, worker, p, len(paths) > 1, stdin_override, &osink, stderr_w, runner, &any_out, &last_falsy, alloc, fast_exit && pidx == len(paths) - 1, &file_changed, ci_ptr)
+		code, oerr, hlt, io_fatal := edit_one_file(&file_o, sh, worker, p, len(paths) > 1, stdin_override, &osink, stderr_w, runner, &any_out, &last_falsy, alloc, fast_exit && pidx == len(paths) - 1, &file_changed, ci_ptr, file_idx = pidx)
 		if hlt { return code }
 		if io_fatal { return report_stdout_error(stderr_w, osink.io_err) }
 		if file_changed { changed_count += 1 }

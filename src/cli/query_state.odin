@@ -137,6 +137,10 @@ Hook_Ctx :: struct {
 	paths:              []string,
 	stdin_override:     Maybe([]u8),
 	file_idx:           int,
+	base_file_index:    int,
+	cur_file_index:     i64,
+	doc_index:          i64,
+	next_doc_index:     i64,
 	file_path:          string,
 	line_number:        i64,
 	raw_lines:          bool,
@@ -276,6 +280,8 @@ cli_worker_setup :: proc(ctx: rawptr, w: ^Query_Worker) -> bool {
 				return query.text_value(h, fp)
 			},
 			input_line_number = proc(d: rawptr) -> i64 { return cw_extra((^Query_Worker)(d)).hook_ctx.line_number },
+			doc_index         = proc(d: rawptr) -> i64 { return cw_extra((^Query_Worker)(d)).hook_ctx.doc_index },
+			file_index        = proc(d: rawptr) -> i64 { return cw_extra((^Query_Worker)(d)).hook_ctx.cur_file_index },
 			zone              = proc(d: rawptr, secs: i64) -> (jq.Zone, bool) { return local_zone_at(&sh_of((^Query_Worker)(d)).zones, secs) },
 			embed_host        = &w.embed_host,
 		}
@@ -325,6 +331,7 @@ cli_worker_reset :: proc(_: rawptr, w: ^Query_Worker) {
 	ex := cw_extra(w)
 	if ex == nil { return }
 	ex.file_name, ex.hook_ctx.file_path, ex.tw, ex.tw_alloc, ex.tw_stage, ex.rtw, ex.cw = "", "", nil, {}, nil, nil, nil
+	ex.hook_ctx.doc_index, ex.hook_ctx.cur_file_index, ex.hook_ctx.next_doc_index, ex.hook_ctx.base_file_index = 0, 0, 0, 0
 	ex.rec_place, ex.first_rec_place, ex.rec_index, ex.rec_is_framed = {}, {}, 0, false
 	tape.destroy_line_index(&ex.rec_lines)
 	ex.rec_lines_src_ptr, ex.rec_lines_src_len = nil, 0

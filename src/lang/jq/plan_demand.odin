@@ -436,7 +436,7 @@ demand_builtin :: proc(a: ^Analyzer, n: ^Node, b: ^Builtin, out: Need, env: ^Var
 				return need_join(a, args_need, need_prepend(a, tape.Name(query.text_of(n.args[0].value)), {}, .Exists))
 			}
 			return need_join(a, args_need, grain_need(a, .Keys))
-		case "input_filename", "input_line_number":
+		case "input_filename", "input_line_number", "$DOCINDEX", "$FILEINDEX", "$FILENAME":
 			a.serial += {.Position}
 			return args_need
 		case "encode":

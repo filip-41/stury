@@ -116,11 +116,13 @@ run_jq_inputs_loop :: proc(
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 	xml_sc_cache: ^Schema_Cache = nil,
+	base_file_idx := 0,
 ) -> int {
 	if !ensure_tab_writer(o, cfg, worker, osink, alloc) { return EXIT_RUNTIME }
 	wex := cw_extra(worker)
 	wex.hook_ctx = {
 		o = o, paths = paths, stdin_override = stdin_override, raw_lines = o.raw_input,
+		base_file_index = base_file_idx,
 		stream_prog = sh.stream_prog, stream_heap = &worker.h, runner = runner,
 		osink = osink, qw = qw,
 		xml_schema_desc = sh.xml_schema_desc, xml_sc_cache = xml_sc_cache, stderr_w = stderr_w, alloc = sh.locked_alloc,
@@ -169,6 +171,7 @@ run_jq_special :: proc(
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 	xml_sc_cache: ^Schema_Cache = nil,
+	base_file_idx := 0,
 ) -> int {
 	if !ensure_tab_writer(o, cfg, w, osink, alloc) { return EXIT_RUNTIME }
 	if o.explain || o.plan_out != "" || o.plan_file != "" {
@@ -184,7 +187,8 @@ run_jq_special :: proc(
 			defer strings.builder_destroy(&sb)
 			last_disp := "<stdin>" if (len(paths) == 0 || paths[0] == "-") else paths[0]
 			last_nl := i64(0)
-			for p in paths {
+			last_fidx := i64(base_file_idx)
+			for p, pi in paths {
 				if walk_report_unlisted(o, p, stderr_w) {
 					has_open_err = true
 					continue
@@ -196,6 +200,7 @@ run_jq_special :: proc(
 					continue
 				}
 				last_disp = "<stdin>" if p == "-" else p
+				last_fidx = i64(base_file_idx + pi)
 				last_nl = count_newlines(v.data)
 				_, _ = io.write(strings.to_writer(&sb), v.data)
 				input_view_release(&v)
@@ -204,13 +209,14 @@ run_jq_special :: proc(
 			if st != .Ok { return EXIT_RUNTIME }
 			wex := cw_extra(w)
 			wex.file_name, wex.hook_ctx.file_path, wex.hook_ctx.line_number = last_disp, last_disp, last_nl
+			wex.hook_ctx.doc_index, wex.hook_ctx.cur_file_index = 0, last_fidx
 			ee := stury.session_run_jq_value(w, &w.run, sv, {file_path = last_disp}, emit, true)
 			stury.session_merge_outcome(&sh.session, w, {}, ee, true)
 			if has_open_err && ee != .Halted { return EXIT_USAGE }
 			return finalize_shared_status(o, sh, osink, stderr_w)
 		}
 		wex := cw_extra(w)
-		wex.hook_ctx = {o = o, paths = paths, stdin_override = stdin_override, raw_lines = true, osink = osink, stderr_w = stderr_w, alloc = sh.locked_alloc}
+		wex.hook_ctx = {o = o, paths = paths, stdin_override = stdin_override, raw_lines = true, base_file_index = base_file_idx, osink = osink, stderr_w = stderr_w, alloc = sh.locked_alloc}
 		defer { hook_ctx_close(&wex.hook_ctx); wex.hook_ctx.paths = nil; wex.hook_ctx.qw = nil }
 		idx := u64(0)
 		for {
@@ -243,6 +249,7 @@ run_jq_special :: proc(
 	has_open_err, had_bad := false, false
 	bad_cnt := i64(0)
 	last_disp := "<stdin>" if (len(paths) == 0 || paths[0] == "-") else paths[0]
+	last_fidx := i64(base_file_idx)
 	last_nl := i64(0)
 	ev_idx := u64(0)
 	seen_non_empty_json := false
@@ -285,11 +292,15 @@ run_jq_special :: proc(
 	has_cfg_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
 	base_xml_desc := sh.xml_schema_desc
 
-	for p in paths {
+	for p, pi in paths {
 		if walk_report_unlisted(o, p, stderr_w) {
 			has_open_err = true
 			continue
 		}
+		cur_fidx := i64(base_file_idx + pi)
+		last_fidx = cur_fidx
+		cw_extra(w).hook_ctx.cur_file_index = cur_fidx
+		cw_extra(w).hook_ctx.doc_index = 0
 		fp: File_Policy
 		file_o := o^
 		if has_cfg_rules {
@@ -537,6 +548,7 @@ run_jq_special :: proc(
 		arr = query.ABSENT
 		wex := cw_extra(w)
 		wex.file_name, wex.hook_ctx.file_path, wex.hook_ctx.line_number = last_disp, last_disp, last_nl
+		wex.hook_ctx.doc_index, wex.hook_ctx.cur_file_index = 0, last_fidx
 		if sh.lang == .Sql {
 			defer query.release(&w.h, run_arr)
 			ee := stury.session_eval_sql_value(w, run_arr, false, {file_path = last_disp}, emit)

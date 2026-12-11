@@ -76,7 +76,7 @@ Edit_Eval_Ctx :: struct {
 }
 
 @(private)
-edit_eval_ctx_init :: proc(ev: ^Edit_Eval_Ctx, o: ^Options, sh: ^Shared_Query_State, worker: ^Query_Worker, disp: string, alloc: runtime.Allocator) -> bool {
+edit_eval_ctx_init :: proc(ev: ^Edit_Eval_Ctx, o: ^Options, sh: ^Shared_Query_State, worker: ^Query_Worker, disp: string, alloc: runtime.Allocator, doc_idx := 0, file_idx := 0) -> bool {
 	query.heap_init(&ev.h, alloc, memory_limit = o.budget.memory, depth = int(o.budget.depth))
 	globs, gok := stury.session_build_globals(&ev.h, sh.main_prog, &sh.session, alloc)
 	if !gok {
@@ -84,7 +84,10 @@ edit_eval_ctx_init :: proc(ev: ^Edit_Eval_Ctx, o: ^Options, sh: ^Shared_Query_St
 		return false
 	}
 	ev.globs, ev.alloc = globs, alloc
-	cw_extra(worker).hook_ctx.file_path = disp
+	ex := cw_extra(worker)
+	ex.hook_ctx.file_path = disp
+	ex.hook_ctx.doc_index = i64(max(doc_idx, 0))
+	ex.hook_ctx.cur_file_index = i64(max(file_idx, 0))
 	return true
 }
 
@@ -193,6 +196,7 @@ edit_run_doc :: proc(
 	ci_rep: ^CI_Report = nil,
 	doc_index := -1,
 	unshared_out: ^[dynamic]engine.Edit_Unshare_Event = nil,
+	file_idx := 0,
 ) -> (parts: [dynamic][]u8, last_falsy, halted: bool, code: int) {
 	parts_err: runtime.Allocator_Error
 	parts, parts_err = make([dynamic][]u8, alloc)
@@ -214,7 +218,7 @@ edit_run_doc :: proc(
 	}
 	root_is_flow := tape.style(&doc, tape.ROOT) == .Flow
 	ev: Edit_Eval_Ctx
-	if !edit_eval_ctx_init(&ev, o, sh, worker, display, alloc) {
+	if !edit_eval_ctx_init(&ev, o, sh, worker, display, alloc, doc_idx = max(doc_index, 0), file_idx = file_idx) {
 		tape.destroy_document(&doc)
 		return parts, false, false, EXIT_RUNTIME
 	}
@@ -465,6 +469,85 @@ edit_val_type_name :: proc "contextless" (t: query.Type) -> string {
 	return "value"
 }
 
+@(private = "file")
+Frontmatter_Kind :: enum u8 {
+	None,
+	Yaml,
+	Toml,
+}
+
+@(private = "file")
+Frontmatter_Split :: struct {
+	kind:  Frontmatter_Kind,
+	fm_lo: int,
+	fm_hi: int,
+	eol:   string,
+}
+
+@(private = "file")
+is_markdown_path :: proc(p: string) -> bool {
+	if p == "" || p == "-" { return false }
+	s := p
+	if len(s) >= 3 && strings.equal_fold(s[len(s) - 3:], ".gz") {
+		s = s[:len(s) - 3]
+	} else if len(s) >= 4 && strings.equal_fold(s[len(s) - 4:], ".zst") {
+		s = s[:len(s) - 4]
+	} else if len(s) >= 5 && strings.equal_fold(s[len(s) - 5:], ".zstd") {
+		s = s[:len(s) - 5]
+	}
+	if len(s) >= 3 && strings.equal_fold(s[len(s) - 3:], ".md") { return true }
+	if len(s) >= 9 && strings.equal_fold(s[len(s) - 9:], ".markdown") { return true }
+	return false
+}
+
+@(private = "file")
+detect_markdown_frontmatter :: proc(src: []u8) -> (split: Frontmatter_Split, ok: bool) {
+	pos := 0
+	if len(src) >= 3 && src[0] == 0xef && src[1] == 0xbb && src[2] == 0xbf { pos = 3 }
+	if pos + 3 > len(src) { return {}, false }
+	kind := Frontmatter_Kind.None
+	delim := u8(0)
+	if src[pos] == '-' && src[pos + 1] == '-' && src[pos + 2] == '-' {
+		kind, delim = .Yaml, '-'
+	} else if src[pos] == '+' && src[pos + 1] == '+' && src[pos + 2] == '+' {
+		kind, delim = .Toml, '+'
+	} else {
+		return {}, false
+	}
+	i := pos + 3
+	for i < len(src) && (src[i] == ' ' || src[i] == '\t') { i += 1 }
+	eol := "\n"
+	fm_lo := 0
+	if i + 1 < len(src) && src[i] == '\r' && src[i + 1] == '\n' {
+		eol = "\r\n"
+		fm_lo = i + 2
+	} else if i < len(src) && src[i] == '\n' {
+		eol = "\n"
+		fm_lo = i + 1
+	} else {
+		return {}, false
+	}
+	for ls := fm_lo; ls <= len(src); {
+		nl := bytes.index_byte(src[ls:], '\n')
+		line_end := (ls + nl) if nl >= 0 else len(src)
+		content_end := line_end
+		if content_end > ls && src[content_end - 1] == '\r' { content_end -= 1 }
+		line := src[ls:content_end]
+		if len(line) >= 3 && line[0] == delim && line[1] == delim && line[2] == delim {
+			rest_ws := true
+			for b in line[3:] {
+				if b != ' ' && b != '\t' { rest_ws = false; break }
+			}
+			if rest_ws {
+				return Frontmatter_Split{kind = kind, fm_lo = fm_lo, fm_hi = ls, eol = eol}, true
+			}
+		}
+		if nl < 0 { break }
+		ls = line_end + 1
+	}
+	return {}, false
+}
+
 @(private)
 edit_one_file :: proc(
 	o: ^Options,
@@ -481,6 +564,7 @@ edit_one_file :: proc(
 	skip_release := false,
 	changed: ^bool = nil,
 	ci_rep: ^CI_Report = nil,
+	file_idx := 0,
 ) -> (code: int, open_err, halted, io_fatal: bool) {
 	if walk_report_unlisted(o, p, stderr_w) { return EXIT_OK, true, false, false }
 	disp := "<stdin>" if p == "-" else p
@@ -496,6 +580,84 @@ edit_one_file :: proc(
 		e, _ = engine.entry_of_spec(sp)
 	}
 	no_snip := len(o.redact_paths) > 0
+	unshared := make([dynamic]engine.Edit_Unshare_Event, alloc)
+	defer if !skip_release { edit_destroy_unshared(&unshared, alloc) }
+
+	// Markdown frontmatter lossless edit passthrough for `.md` / `.markdown` files.
+	if !o.raw_input && is_markdown_path(p) {
+		fm, fm_ok := detect_markdown_frontmatter(src)
+		if !fm_ok {
+			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", "markdown file has no valid YAML (---) or TOML (+++) frontmatter block")
+			return EXIT_RUNTIME, false, false, false
+		}
+		fm_sp: engine.Spec
+		if o.has_from {
+			if fm.kind == .Yaml && e.family != .Yaml {
+				edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", "markdown file has YAML (---) frontmatter, which does not match --from")
+				return EXIT_RUNTIME, false, false, false
+			}
+			if fm.kind == .Toml && e.family != .Toml {
+				edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", "markdown file has TOML (+++) frontmatter, which does not match --from")
+				return EXIT_RUNTIME, false, false, false
+			}
+			fm_sp = sp
+		} else if fm.kind == .Yaml {
+			fm_sp = promote_yaml_spec(o, engine.spec_of_id(.Yaml))
+		} else {
+			fm_sp = engine.spec_of_id(.Toml_1_1)
+		}
+		if bad_idx, ok_b := edit_docs_check_bounds(o, 1); !ok_b {
+			msg := fmt.aprintf("document index %d out of range (file has 1 document)", bad_idx, allocator = alloc)
+			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", msg)
+			delete(msg, alloc)
+			return EXIT_RUNTIME, false, false, false
+		}
+		fm_ro := read_opts_of(o, fm_sp, runner, xml_transcoded = v.transcoded)
+		fm_src := src[fm.fm_lo:fm.fm_hi]
+		parts, lf, hlt, ec := edit_run_doc(o, sh, worker, fm_src, fm_sp, fm_ro, true, disp, stderr_w, alloc, src, u64(fm.fm_lo), ci_rep, doc_index = 0, unshared_out = &unshared, file_idx = file_idx)
+		defer {
+			for pt in parts { delete(pt, alloc) }
+			delete(parts)
+		}
+		if hlt { return ec, false, true, false }
+		if ec != EXIT_OK || len(parts) == 0 {
+			return ec if ec != EXIT_OK else EXIT_RUNTIME, false, false, false
+		}
+		any_out^, last_falsy^ = true, lf
+		edited_fm := parts[0]
+		need_eol := len(edited_fm) > 0 && edited_fm[len(edited_fm) - 1] != '\n'
+		out_buf, berr := make([dynamic]u8, 0, fm.fm_lo + len(edited_fm) + len(fm.eol) + (len(src) - fm.fm_hi), alloc)
+		if berr != nil {
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			return EXIT_RUNTIME, false, false, false
+		}
+		defer if !skip_release { delete(out_buf) }
+		append(&out_buf, ..src[:fm.fm_lo])
+		append(&out_buf, ..edited_fm)
+		if need_eol { append(&out_buf, fm.eol) }
+		append(&out_buf, ..src[fm.fm_hi:])
+		edit_emit_unshare_notes(unshared[:], disp, stderr_w, ci_rep, alloc)
+		if o.diff_preview {
+			if !edit_emit_unshare_diff(unshared[:], osink, alloc) {
+				return EXIT_USAGE, false, false, true
+			}
+			da, ok_da := build_diff_document(o, fm_src, disp, fm_sp, .Single, fm_ro, stderr_w, alloc)
+			defer if ok_da { diff_doc_destroy(&da) }
+			db, ok_db := build_diff_document(o, edited_fm, disp, fm_sp, .Single, fm_ro, stderr_w, alloc)
+			defer if ok_db { diff_doc_destroy(&db) }
+			if ok_da && ok_db {
+				if dr, derr := engine.diff_documents(&da.doc, &db.doc, {facts = true, max_depth = int(o.budget.depth)}, alloc); derr == nil {
+					defer engine.destroy_diff_result(&dr)
+					if !print_diff_changes(osink, &da.doc, &db.doc, dr.changes, false, disp if multi_files else "", alloc) {
+						return EXIT_USAGE, false, false, true
+					}
+				}
+			}
+		}
+		out_code := commit_file_output(o, p, disp, src, out_buf[:], "would change", osink, stderr_w, alloc, changed, ci_rep, "edit.changed", "File would change under edit", false, in_comp = v.compressed, in_enc = v.orig_encoding, in_had_bom = v.orig_had_bom)
+		return out_code, false, false, out_code == EXIT_USAGE && osink.failed
+	}
+
 	if !o.raw_input && !o.slurp && e.family == .Json && fr == .Single && is_empty_after_bom(src) {
 		if ci_rep != nil {
 			_ = ci_record_empty_json(ci_rep, disp)
@@ -507,8 +669,6 @@ edit_one_file :: proc(
 	ro := read_opts_of(o, sp, runner, xml_transcoded = v.transcoded)
 	edited: []u8
 	defer if !skip_release { delete(edited, alloc) }
-	unshared := make([dynamic]engine.Edit_Unshare_Event, alloc)
-	defer if !skip_release { edit_destroy_unshared(&unshared, alloc) }
 	in_doc_count := 1
 	out_doc_count := 1
 
@@ -518,11 +678,11 @@ edit_one_file :: proc(
 		hlt: bool
 		ec: int
 		if o.raw_input {
-			ed, hlt, ec = edit_raw_file(o, sh, worker, src, disp, stderr_w, any_out, last_falsy, alloc, ci_rep)
+			ed, hlt, ec = edit_raw_file(o, sh, worker, src, disp, stderr_w, any_out, last_falsy, alloc, ci_rep, file_idx = file_idx)
 		} else if e.tabular {
-			ed, hlt, ec = edit_tabular_file(o, sh, worker, src, sp, ro, disp, stderr_w, any_out, last_falsy, alloc, ci_rep)
+			ed, hlt, ec = edit_tabular_file(o, sh, worker, src, sp, ro, disp, stderr_w, any_out, last_falsy, alloc, ci_rep, file_idx = file_idx)
 		} else {
-			ed, hlt, ec = edit_slurp_records(o, sh, worker, src, sp, fr, ro, disp, stderr_w, any_out, last_falsy, alloc, ci_rep, &unshared, &in_doc_count, &out_doc_count)
+			ed, hlt, ec = edit_slurp_records(o, sh, worker, src, sp, fr, ro, disp, stderr_w, any_out, last_falsy, alloc, ci_rep, &unshared, &in_doc_count, &out_doc_count, file_idx = file_idx)
 		}
 		if hlt { return ec, false, true, false }
 		if ec != EXIT_OK { return ec, false, false, false }
@@ -551,25 +711,28 @@ edit_one_file :: proc(
 
 		use_inputs := .Inputs in sh.serial_flags
 		Rec_Cursor :: struct {
-			recs:    [][]u8,
-			spans:   []Edit_Span,
-			idx:     int,
-			sp:      engine.Spec,
-			ro:      tape.Options,
-			disp:    string,
-			src:     []u8,
-			stderr:  io.Writer,
-			ci_rep:  ^CI_Report,
-			no_snip: bool,
-			alloc:   runtime.Allocator,
+			recs:     [][]u8,
+			spans:    []Edit_Span,
+			idx:      int,
+			cur_doc:  int,
+			file_idx: int,
+			sp:       engine.Spec,
+			ro:       tape.Options,
+			disp:     string,
+			src:      []u8,
+			stderr:   io.Writer,
+			ci_rep:   ^CI_Report,
+			no_snip:  bool,
+			alloc:    runtime.Allocator,
 		}
-		rc := Rec_Cursor{recs = rec_slices[:], spans = spans[:], idx = 0, sp = sp, ro = ro, disp = disp, src = src, stderr = stderr_w, ci_rep = ci_rep, no_snip = no_snip, alloc = alloc}
+		rc := Rec_Cursor{recs = rec_slices[:], spans = spans[:], idx = 0, cur_doc = 0, file_idx = file_idx, sp = sp, ro = ro, disp = disp, src = src, stderr = stderr_w, ci_rep = ci_rep, no_snip = no_snip, alloc = alloc}
 		saved_hooks := worker.hooks
 		if use_inputs {
 			worker.hooks.data = &rc
 			worker.hooks.input = proc(d: rawptr, hp: ^query.Heap) -> (query.Value, bool, query.Status) {
 				c := (^Rec_Cursor)(d)
 				if c.idx >= len(c.recs) { return query.NULL, false, .Ok }
+				c.cur_doc = c.idx
 				r := c.recs[c.idx]
 				s := c.spans[c.idx]
 				c.idx += 1
@@ -582,11 +745,22 @@ edit_one_file :: proc(
 				}
 				return dv, true, .Ok
 			}
+			worker.hooks.input_filename = proc(d: rawptr, hp: ^query.Heap) -> (query.Value, query.Status) {
+				c := (^Rec_Cursor)(d)
+				return query.text_value(hp, c.disp)
+			}
+			worker.hooks.doc_index = proc(d: rawptr) -> i64 {
+				return i64((^Rec_Cursor)(d).cur_doc)
+			}
+			worker.hooks.file_index = proc(d: rawptr) -> i64 {
+				return i64((^Rec_Cursor)(d).file_idx)
+			}
 		}
 		defer worker.hooks = saved_hooks
 
 		for rc.idx < len(rec_slices) {
 			span_idx := rc.idx
+			rc.cur_doc = span_idx
 			rec := rec_slices[span_idx]
 			rlo := spans[span_idx].lo
 			rc.idx += 1
@@ -605,7 +779,7 @@ edit_one_file :: proc(
 				continue
 			}
 			strict_one := o.edit_docs_mode == .Selected
-			parts, lf, hlt, ec := edit_run_doc(o, sh, worker, rec, sp, ro, strict_one, disp, stderr_w, alloc, src, rlo, ci_rep, doc_index = span_idx, unshared_out = &unshared)
+			parts, lf, hlt, ec := edit_run_doc(o, sh, worker, rec, sp, ro, strict_one, disp, stderr_w, alloc, src, rlo, ci_rep, doc_index = span_idx, unshared_out = &unshared, file_idx = file_idx)
 			defer delete(parts)
 			if hlt { return ec, false, true, false }
 			if ec != EXIT_OK { return EXIT_RUNTIME, false, false, false }
@@ -662,7 +836,7 @@ edit_one_file :: proc(
 					}
 					continue
 				}
-				parts, lf, hlt, ec := edit_run_doc(o, sh, worker, rec, sp, ro, strict_one, disp, stderr_w, alloc, src, spn.lo, ci_rep, doc_index = sp_idx, unshared_out = &unshared)
+				parts, lf, hlt, ec := edit_run_doc(o, sh, worker, rec, sp, ro, strict_one, disp, stderr_w, alloc, src, spn.lo, ci_rep, doc_index = sp_idx, unshared_out = &unshared, file_idx = file_idx)
 				defer delete(parts)
 				if hlt { return ec, false, true, false }
 				if ec != EXIT_OK { return EXIT_RUNTIME, false, false, false }
@@ -706,7 +880,7 @@ edit_one_file :: proc(
 					emitted_docs += 1
 					continue
 				}
-				parts, lf, hlt, ec := edit_run_doc(o, sh, worker, rec, sp, ro, strict_one, disp, stderr_w, alloc, src, spn.lo, ci_rep, doc_index = sp_idx, unshared_out = &unshared)
+				parts, lf, hlt, ec := edit_run_doc(o, sh, worker, rec, sp, ro, strict_one, disp, stderr_w, alloc, src, spn.lo, ci_rep, doc_index = sp_idx, unshared_out = &unshared, file_idx = file_idx)
 				defer delete(parts)
 				if hlt { return ec, false, true, false }
 				if ec != EXIT_OK { return EXIT_RUNTIME, false, false, false }
@@ -742,7 +916,7 @@ edit_one_file :: proc(
 			delete(msg, alloc)
 			return EXIT_RUNTIME, false, false, false
 		}
-		parts, lf, hlt, ec := edit_run_doc(o, sh, worker, src, sp, ro, true, disp, stderr_w, alloc, ci_rep = ci_rep, unshared_out = &unshared)
+		parts, lf, hlt, ec := edit_run_doc(o, sh, worker, src, sp, ro, true, disp, stderr_w, alloc, ci_rep = ci_rep, unshared_out = &unshared, file_idx = file_idx)
 		defer delete(parts)
 		if hlt { return ec, false, true, false }
 		if ec != EXIT_OK || len(parts) == 0 {

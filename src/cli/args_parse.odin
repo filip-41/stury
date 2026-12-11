@@ -70,7 +70,7 @@ opt_arity :: proc(flag: string, cmd := Command.Run, schema_verb := Schema_Verb.N
 	     "--schema", "--schema-ref", "--schema-draft", "--no-format", "--max-errors", "--report", "--baseline", "--update-baseline", "--package", "--redact",
 	     "--filter", "--seed", "--count", "--sample", "--old-schema", "--new-schema", "--compat", "--key", "--with",
 	     "--delimiter", "--comment", "--out-delimiter", "--out-comment", "--xml-arrays", "--yaml-schema", "--sheet",
-	     "--root", "--xpath-ns", "--xinclude-base", "--compress", "--compress-level", "--decompress", "--zstd-dict", "--encoding", "--patch", "--merge-patch", "--edit-docs",
+	     "--root", "--xpath-ns", "--xinclude-base", "--compress", "--compress-level", "--decompress", "--zstd-dict", "--encoding", "--patch", "--merge-patch", "--edit-docs", "--range",
 	     "--socket", "--max-cache", "--max-request-bytes", "--idle-timeout", "--conn-timeout", "--request-timeout", "--max-conns":
 		return 1
 	case "--arg", "--argjson", "--rawfile", "--slurpfile":
@@ -623,6 +623,13 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 			return fmt.aprintf("invalid --edit-docs %q (expected \"all\" or 0-based indices/ranges like \"0\", \"0,2\", \"1-3\")", val, allocator = a)
 		}
 		o.edit_docs_mode = mode
+	case "range":
+		rs, rok := parse_fmt_range_spec(val)
+		if !rok {
+			return fmt.aprintf("invalid --range %q (expected 1-based L:C-L:C with start <= end, e.g. \"2:1-4:10\")", val, allocator = a)
+		}
+		o.has_range = true
+		o.range_spec = rs
 	case "diff":                o.diff_preview = true
 	case "follow":              o.follow = true
 	case "repl":

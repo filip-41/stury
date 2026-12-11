@@ -173,7 +173,7 @@ commit_hcl :: proc(
 	}
 
 	root_node, has_root := edit.get_node(ov, ov.root)
-	if opts.reflow || !has_root || root_node.state == .Replaced || len(root_node.facts) > 0 ||
+	if opts.reflow || !has_root || root_node.state == .Replaced || (len(root_node.facts) > 0 && !hcl_facts_only_comments(root_node.facts[:], false)) ||
 		doc.format != as(spec) || len(doc.nodes) == 0 || doc.nodes[tape.ROOT].kind != .Object || .Held in doc.flags {
 		return full_rewrite_result(spec, ov, opts, scratch, allocator)
 	}
@@ -817,6 +817,134 @@ collect_delete_block_tree :: proc(scx: ^Splice_Ctx, node: tape.Node_Index, paren
 	return false, nil
 }
 
+@(private = "file")
+hcl_facts_only_comments :: proc "contextless" (facts: []edit.Fact_Override, allow_inline: bool) -> bool {
+	for f in facts {
+		if f.kind == .Comment || f.kind == .Comment_Foot { continue }
+		if f.kind == .Comment_Inline && allow_inline { continue }
+		return false
+	}
+	return true
+}
+
+@(private = "file")
+emit_hcl_comment_splices :: proc(
+	scx: ^Splice_Ctx,
+	node: tape.Node_Index,
+	facts: []edit.Fact_Override,
+	is_root: bool,
+) -> (ok: bool, err: Edit_Error) {
+	doc := scx.ov.base
+	src := doc.src
+	eol := edit.detect_eol(src)
+	head_anchor: u64 = 0
+	inline_anchor: u64 = u64(len(src))
+	if !is_root {
+		bt := doc.nodes[node]
+		head_anchor = bt.lo
+		if node > 0 && doc.nodes[node - 1].role == .Key {
+			head_anchor = doc.nodes[node - 1].lo
+		}
+		if bt.kind <= .Plain {
+			_, inline_anchor = hcl_value_span(src, bt)
+		} else if end, cok := close_end(doc, node); cok && end >= bt.lo {
+			inline_anchor = end
+		} else {
+			return false, nil
+		}
+	}
+	for f in facts {
+		if f.kind != .Comment && f.kind != .Comment_Inline && f.kind != .Comment_Foot {
+			return false, nil
+		}
+		if f.kind == .Comment_Inline && is_root { return false, nil }
+		existing := edit.collect_base_facts(doc, node, f.kind, scx.scratch) or_return
+		defer delete(existing)
+		is_inline := f.kind == .Comment_Inline
+		if f.deleted || len(f.values) == 0 {
+			for bf in existing {
+				lo, hi := edit.comment_delete_span(src, bf.lo, bf.lo + u64(bf.n), is_inline)
+				append(&scx.splices, edit.Splice{lo = lo, hi = hi, seq = len(scx.splices), base_node = node, flags = {.Full_Rewalk}}) or_return
+			}
+			continue
+		}
+		if is_inline && len(f.values) > 1 {
+			return false, edit.refuse(.Fact_No_Place, "inline comment cannot span multiple lines", node, inline_anchor)
+		}
+		for line in f.values {
+			for c in transmute([]u8)line {
+				if (c < 0x20 && c != '\t') || c == 0x7f {
+					return false, edit.refuse(.Fact_No_Place, "comment contains disallowed control byte", node, head_anchor)
+				}
+			}
+			if !utf8.valid_string(line) {
+				return false, edit.refuse(.Fact_No_Place, "comment must be valid UTF-8", node, head_anchor)
+			}
+		}
+		buf := make([dynamic]u8, 0, 64, scx.scratch) or_return
+		pushed := false
+		defer if !pushed { delete(buf) }
+		lo, hi: u64
+		flags := edit.Splice_Flags{.Full_Rewalk}
+		#partial switch f.kind {
+		case .Comment:
+			indent := "" if is_root else edit.line_indent(src, head_anchor)
+			for line in f.values {
+				if len(indent) > 0 { append(&buf, indent) or_return }
+				append(&buf, "# " if (f.padded && len(line) > 0) else "#") or_return
+				append(&buf, line) or_return
+				append(&buf, eol) or_return
+			}
+			if len(existing) > 0 {
+				last := existing[len(existing) - 1]
+				lo = edit.line_start(src, existing[0].lo)
+				hi = edit.next_line(src, last.lo + u64(last.n))
+			} else {
+				lo = 0 if is_root else edit.line_start(src, head_anchor)
+				hi = lo
+			}
+		case .Comment_Inline:
+			has_existing := len(existing) > 0
+			if !has_existing { append(&buf, ' ') or_return }
+			append(&buf, "# " if (f.padded && len(f.values[0]) > 0) else "#") or_return
+			append(&buf, f.values[0]) or_return
+			if has_existing {
+				last := existing[len(existing) - 1]
+				lo = existing[0].lo
+				hi = last.lo + u64(last.n)
+			} else {
+				lo = inline_anchor
+				hi = inline_anchor
+			}
+		case .Comment_Foot:
+			if len(existing) > 0 {
+				last := existing[len(existing) - 1]
+				lo = edit.line_start(src, existing[0].lo)
+				hi = edit.next_line(src, last.lo + u64(last.n))
+				for line in f.values {
+					append(&buf, "# " if (f.padded && len(line) > 0) else "#") or_return
+					append(&buf, line) or_return
+					append(&buf, eol) or_return
+				}
+			} else {
+				eof := u64(len(src))
+				if eof > 0 && src[eof - 1] != '\n' { append(&buf, eol) or_return }
+				for line in f.values {
+					append(&buf, "# " if (f.padded && len(line) > 0) else "#") or_return
+					append(&buf, line) or_return
+					append(&buf, eol) or_return
+				}
+				lo, hi = eof, eof
+				flags += {.End_Insert}
+			}
+		}
+		append(&scx.splices, edit.Splice{lo = lo, hi = hi, text = buf[:], seq = len(scx.splices), base_node = node, flags = flags}) or_return
+		append(&scx.owned_bufs, buf) or_return
+		pushed = true
+	}
+	return true, nil
+}
+
 // Recursively collects minimal byte splices over edited overlay nodes.
 // Returns `can_splice = false` (with `err = nil`) when an edit requires full-document spelling.
 @(private = "file")
@@ -832,10 +960,15 @@ collect_splices :: proc(
 	if !ok {
 		return true, nil
 	}
-	if len(n.facts) > 0 {
-		return false, nil
-	}
 	doc := ov.base
+	if len(n.facts) > 0 {
+		if n.base == tape.NO_NODE || !hcl_facts_only_comments(n.facts[:], !is_root) {
+			return false, nil
+		}
+		if cok := emit_hcl_comment_splices(scx, n.base, n.facts[:], is_root) or_return; !cok {
+			return false, nil
+		}
+	}
 
 	if n.state == .Replaced {
 		if n.base == tape.NO_NODE || u64(n.base) >= u64(len(doc.nodes)) {

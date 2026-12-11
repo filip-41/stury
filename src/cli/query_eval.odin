@@ -602,6 +602,8 @@ cli_worker_prep :: proc(ctx: rawptr, cur_w: ^Query_Worker, doc: ^tape.Document, 
 		ex.file_name = cw_extra(sh.serial_worker).file_name
 	}
 	ex.hook_ctx.file_path = meta.file_path if meta.file_path != "" else ex.file_name
+	ex.hook_ctx.doc_index = i64(meta.record_index)
+	ex.hook_ctx.cur_file_index = 0 if ex.has_pipe_line else i64(meta.file_index)
 	ex.rec_place = {}
 	ex.rec_index = meta.record_index
 	if needs_provenance(sh.o) {

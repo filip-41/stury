@@ -335,7 +335,7 @@ fact_and_style_lists_match_their_tables :: proc(t: ^testing.T) {
 		if strings.builder_len(facts) > 0 { strings.write_string(&facts, ", ") }
 		strings.write_string(&facts, info.name)
 	}
-	strings.write_string(&facts, ", comment_head")
+	strings.write_string(&facts, ", comment_head, head_comment, inline_comment, foot_comment")
 	testing.expect_value(t, strings.to_string(facts), query.FACT_LIST)
 
 	styles := strings.builder_make()
@@ -456,6 +456,12 @@ fact_names_resolve_through_the_catalogue :: proc(t: ^testing.T) {
 	}
 	kind, ok := query.fact_named("comment_head")
 	testing.expect(t, ok && kind == .Comment)
+	kind, ok = query.fact_named("head_comment")
+	testing.expect(t, ok && kind == .Comment)
+	kind, ok = query.fact_named("inline_comment")
+	testing.expect(t, ok && kind == .Comment_Inline)
+	kind, ok = query.fact_named("foot_comment")
+	testing.expect(t, ok && kind == .Comment_Foot)
 	_, ok = query.fact_named("nope")
 	testing.expect(t, !ok)
 	style, sok := query.style_named("single")
