@@ -154,50 +154,68 @@ write_wrapped_lines :: proc(w: io.Writer, text: string, width: int) -> bool {
 @(private = "file")
 Root_Help_Group :: enum u8 {
 	Input,
+	Tolerances,
 	Output,
 	Query,
 	Budgets,
 	Checks_CI,
+	Modes,
+	Serve,
 	General,
 }
 
 @(private = "file", rodata)
 ROOT_GROUP_TITLES := [Root_Help_Group]string{
-	.Input     = "Input:\n",
-	.Output    = "Output:\n",
-	.Query     = "Query:\n",
-	.Budgets   = "Budgets:\n",
-	.Checks_CI = "Checks/CI:\n",
-	.General   = "General:\n",
+	.Input      = "Input:\n",
+	.Tolerances = "Tolerances:\n",
+	.Output     = "Output:\n",
+	.Query      = "Query:\n",
+	.Budgets    = "Budgets:\n",
+	.Checks_CI  = "Checks/CI:\n",
+	.Modes      = "Modes:\n",
+	.Serve      = "Serve:\n",
+	.General    = "General:\n",
 }
 
 @(private = "file")
 root_flag_group :: proc "contextless" (f: Comp_Flag) -> Root_Help_Group {
 	switch f.long {
 	case "from", "seq", "dups", "null-input", "raw-input", "slurp",
-	     "decompress", "zstd-dict", "encoding", "encoding-lossy",
+	     "decompress", "zstd-dict", "encoding",
 	     "glob", "files-from", "no-ignore",
-	     "non-finite", "xml-arrays", "xinclude", "xinclude-base", "unread-entities",
-	     "yaml-schema", "merge-keys", "delimiter", "comment", "no-header",
-	     "sheet", "all-sheets", "infer", "ragged", "lazy-quotes":
+	     "xml-arrays", "xinclude", "xinclude-base",
+	     "yaml-schema", "delimiter", "comment", "no-header",
+	     "sheet", "all-sheets", "infer":
 		return .Input
+	case "encoding-lossy", "non-finite", "unread-entities", "ragged", "lazy-quotes":
+		return .Tolerances
 	case "to", "compact-output", "indent", "tab", "sort-keys", "ascii-output",
 	     "color-output", "monochrome-output", "raw-output", "join-output",
-	     "raw-output0", "unbuffered", "binary",
+	     "raw-output0", "unbuffered",
 	     "compress", "compress-level", "root", "facts",
 	     "out-delimiter", "out-comment", "out-no-header", "crlf", "grow-header":
 		return .Output
 	case "from-file", "library-path", "arg", "argjson", "rawfile", "slurpfile",
 	     "with", "args", "jsonargs", "jsonpath", "sql", "permissive",
 	     "xpath", "xpath-ns", "css", "exit-status", "stream", "stream-errors",
-	     "follow", "sample", "seed", "each", "no-filename", "where",
-	     "explain", "plan-out", "plan-file", "no-file-refs":
+	     "follow", "sample", "each", "no-filename", "where",
+	     "explain", "no-file-refs", "seed":
 		return .Query
 	case "skip-bad", "quarantine", "threads",
 	     "max-depth", "max-memory", "max-steps", "max-nodes", "expansion-limit":
 		return .Budgets
-	case "schema", "schema-ref", "schema-draft", "format-assert", "config", "no-config":
+	case "schema", "schema-ref", "schema-draft", "format-assert", "config", "no-config",
+	     "report", "redact", "baseline", "update-baseline", "no-baseline", "baseline-root",
+	     "max-errors", "old-schema", "new-schema", "explain-config":
 		return .Checks_CI
+	case "in-place", "recursive", "yes", "check", "diff", "reflow", "edit-anchors",
+	     "patch", "merge-patch", "emit-patch", "emit-merge-patch", "json",
+	     "set", "position", "key", "shape", "compat", "ranges", "filter",
+	     "count", "invalid", "comments", "package":
+		return .Modes
+	case "socket", "max-cache", "max-request-bytes", "idle-timeout",
+	     "conn-timeout", "request-timeout", "max-conns", "allow-files":
+		return .Serve
 	}
 	return .General
 }
@@ -238,38 +256,117 @@ write_flag_row :: proc(w: io.Writer, f: Comp_Flag, col, width: int) -> bool {
 @(private = "file")
 write_scope_flags :: proc(w: io.Writer, scope: Comp_Scope, width: int) -> bool {
 	col := min(30, max(20, width / 2))
-	if scope == .Root {
-		for g in Root_Help_Group {
-			any_in_group := false
-			for f in COMP_FLAGS {
-				if scope in f.scopes && root_flag_group(f) == g {
-					any_in_group = true
-					break
-				}
-			}
-			if !any_in_group { continue }
-			if _, err := io.write_string(w, ROOT_GROUP_TITLES[g]); err != .None {
-				return false
-			}
-			for f in COMP_FLAGS {
-				if scope not_in f.scopes || root_flag_group(f) != g {
-					continue
-				}
-				if !write_flag_row(w, f, col, width) { return false }
+	for g in Root_Help_Group {
+		any_in_group := false
+		for f in COMP_FLAGS {
+			if scope in f.scopes && !f.hidden && root_flag_group(f) == g {
+				any_in_group = true
+				break
 			}
 		}
-		return true
-	}
-	if _, err := io.write_string(w, "Options:\n"); err != .None {
-		return false
-	}
-	for f in COMP_FLAGS {
-		if scope not_in f.scopes {
-			continue
+		if !any_in_group { continue }
+		if _, err := io.write_string(w, ROOT_GROUP_TITLES[g]); err != .None {
+			return false
 		}
-		if !write_flag_row(w, f, col, width) { return false }
+		for f in COMP_FLAGS {
+			if scope not_in f.scopes || f.hidden || root_flag_group(f) != g {
+				continue
+			}
+			if !write_flag_row(w, f, col, width) { return false }
+		}
 	}
 	return true
+}
+
+@(private = "file")
+topic_flag_relevant :: proc "contextless" (topic: Help_Topic, long: string) -> bool {
+	switch long {
+	case "from", "to", "dups", "config", "no-config", "decompress", "zstd-dict", "encoding",
+	     "glob", "files-from", "no-ignore", "compress", "compress-level",
+	     "threads", "max-depth", "max-memory", "max-nodes", "expansion-limit", "help":
+		return true
+	}
+	switch topic {
+	case .Json:
+		switch long {
+		case "seq", "non-finite", "encoding-lossy", "compact-output", "indent", "tab",
+		     "sort-keys", "ascii-output", "color-output", "monochrome-output", "raw-output",
+		     "join-output", "raw-output0", "unbuffered", "with", "where", "stream", "stream-errors":
+			return true
+		}
+	case .Csv:
+		switch long {
+		case "delimiter", "comment", "no-header", "infer", "ragged", "lazy-quotes", "encoding-lossy",
+		     "out-delimiter", "out-comment", "out-no-header", "crlf", "grow-header", "facts":
+			return true
+		}
+	case .Yaml:
+		switch long {
+		case "yaml-schema", "encoding-lossy", "compact-output", "indent", "tab", "sort-keys", "ascii-output", "facts":
+			return true
+		}
+	case .Xml:
+		switch long {
+		case "xml-arrays", "xinclude", "xinclude-base", "unread-entities", "infer", "root", "encoding-lossy", "compact-output", "indent", "tab", "sort-keys", "ascii-output", "facts":
+			return true
+		}
+	case .Html:
+		switch long {
+		case "infer", "facts", "encoding-lossy", "compact-output", "indent", "tab", "sort-keys", "ascii-output":
+			return true
+		}
+	case .Toml:
+		switch long {
+		case "indent", "tab", "compact-output", "sort-keys", "ascii-output", "encoding-lossy", "facts":
+			return true
+		}
+	case .Columnar:
+		switch long {
+		case "facts":
+			return true
+		}
+	case .Sheet:
+		switch long {
+		case "sheet", "all-sheets", "no-header", "out-no-header":
+			return true
+		}
+	case .None, .Sql, .Jsonpath, .Xpath, .Css:
+	}
+	return false
+}
+
+@(private = "file")
+write_format_topic :: proc(w: io.Writer, topic: Help_Topic, width: int) -> bool {
+	head := ""
+	#partial switch topic {
+	case .Json:     head = "JSON / JSONC / JSON5 / NDJSON input and output\n"
+	case .Csv:      head = "CSV / TSV / plain delimited input and output\n"
+	case .Yaml:     head = "YAML 1.2 input and output (merge keys via --from yaml:merge or --yaml-schema 1.1)\n"
+	case .Xml:      head = "XML 1.0 input and output\n"
+	case .Html:     head = "HTML5 input and output\n"
+	case .Toml:     head = "TOML 1.0 / 1.1 input and output\n"
+	case .Columnar: head = "Parquet / Arrow IPC input and output\n"
+	case .Sheet:    head = "XLSX / ODS spreadsheet input and output\n"
+	}
+	if head == "" { return true }
+	if !write_wrapped_lines(w, head, width) { return false }
+	col := min(30, max(20, width / 2))
+	for g in Root_Help_Group {
+		any_in_group := false
+		for f in COMP_FLAGS {
+			if .Root in f.scopes && !f.hidden && topic_flag_relevant(topic, f.long) && root_flag_group(f) == g {
+				any_in_group = true
+				break
+			}
+		}
+		if !any_in_group { continue }
+		if _, err := io.write_string(w, ROOT_GROUP_TITLES[g]); err != .None { return false }
+		for f in COMP_FLAGS {
+			if .Root not_in f.scopes || f.hidden || !topic_flag_relevant(topic, f.long) || root_flag_group(f) != g { continue }
+			if !write_flag_row(w, f, col, width) { return false }
+		}
+	}
+	return write_wrapped_lines(w, "Note: per-format options are accepted by query, check, fmt, edit, and diff where applicable; run 'stury <subcommand> --help' for the full list.\n", width)
 }
 
 @(private = "file")
@@ -361,6 +458,7 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 			if !write_wrapped_lines(w, HELP_SCHEMA_ODIN_HEAD, eff_w) { return false }
 			return write_scope_flags(w, .Odin, eff_w)
 		case .Check:
+			if !write_wrapped_lines(w, "Alias of 'stury check'.\n", eff_w) { return false }
 			if !write_wrapped_lines(w, HELP_CHECK_HEAD, eff_w) { return false }
 			if !write_scope_flags(w, .Check, eff_w) { return false }
 			return write_wrapped_lines(w, HELP_CHECK_FOOT, eff_w)
@@ -376,6 +474,8 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 		case .Jsonpath: return write_wrapped_lines(w, HELP_JSONPATH, eff_w)
 		case .Xpath:    return write_wrapped_lines(w, HELP_XPATH, eff_w)
 		case .Css:      return write_wrapped_lines(w, HELP_CSS, eff_w)
+		case .Json, .Csv, .Yaml, .Xml, .Html, .Toml, .Columnar, .Sheet:
+			return write_format_topic(w, topic, eff_w)
 		}
 		if !write_wrapped_lines(w, HELP_MAIN_HEAD, eff_w) { return false }
 		if !write_cmd_table(w, "Subcommands:\n", COMP_SUBCOMMANDS[:], eff_w) { return false }
@@ -395,6 +495,7 @@ HELP_MAIN_HEAD :: "stury - JSON, JSONC, JSON5, TOML, dotenv, INI, HCL, XML, CSV/
         stury <subcommand> [options] ...
         stury help [subcommand]
         stury help <sql|jsonpath|xpath|css>
+        stury help <json|csv|yaml|xml|html|toml|columnar|sheet>
         stury help schema <infer|sample|odin|check|diff>
 `
 
@@ -414,6 +515,7 @@ HELP_CHECK_HEAD :: `Usage: stury check [options] [file...]
 HELP_CHECK_FOOT :: `Notes:
   --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and DTD (.dtd or .xml with internal DOCTYPE).
   CSV/TSV cells are strings by default; pass --infer for numeric/boolean/null typing.
+  With -f, --filter's argument is a file name (or - for stdin).
 `
 
 @(private = "file")
@@ -426,12 +528,12 @@ HELP_EDIT_HEAD :: `Usage: stury edit [options] <jq filter> [file...]
 
 @(private = "file")
 HELP_DIFF_HEAD :: `Usage: stury diff [options] <old> <new>
-       stury diff --schema [--compat backward|forward|full] <old> <new>
+       stury schema diff [--compat backward|forward|full] <old> <new>   (schema compatibility)
        stury diff --old-schema <file> --new-schema <file> [options]
 `
 
 @(private = "file")
-HELP_DIFF_FOOT :: "Note: --schema/--old-schema/--new-schema accept JSON Schema, SQL DDL (.sql/.ddl), XSD (.xsd), and DTD (.dtd).\n"
+HELP_DIFF_FOOT :: "Note: --old-schema/--new-schema (and 'stury schema diff') accept JSON Schema, SQL DDL (.sql/.ddl), XSD (.xsd), and DTD (.dtd). Use --report ndjson for machine-readable (NDJSON) diff output.\n"
 
 @(private = "file")
 HELP_INSPECT_HEAD :: `Usage: stury inspect [options] [file...]
@@ -475,6 +577,7 @@ Print or validate the active project configuration (stury.toml / .stury.toml).
 @(private = "file")
 HELP_SERVE_HEAD :: `Usage: stury serve --socket <path> [options]
 Run a persistent line-delimited JSON (NDJSON) server over a local Unix domain socket.
+Experimental: the serve protocol and flags may change before 1.0.
 `
 
 @(private = "file")

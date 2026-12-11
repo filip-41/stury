@@ -1403,9 +1403,10 @@ serve_default_safety_ceilings :: proc(t: ^testing.T) {
 		delete(sock_path)
 	}
 
+	// Disable wall-clock request timeout so ASan/TSan instrumentation cannot hit TIMEOUT before the default 10M step budget fires.
 	code := run_serve_live(
 		t,
-		{"serve", "--socket", sock_path},
+		{"serve", "--socket", sock_path, "--request-timeout", "0"},
 		sock_path,
 		dir,
 		proc(ctx: ^Serve_Driver_Ctx) {

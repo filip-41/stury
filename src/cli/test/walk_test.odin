@@ -663,14 +663,14 @@ walk_verbs_check_fmt_edit_schema :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.code, 2)
 	}
 
-	// 6. Post-walk input family validation: --merge-keys works on dir with YAML, refused on JSON-only dir.
+	// 6. Post-walk input family validation: --yaml-schema 1.1 works on mixed dir, refused on JSON-only dir.
 	{
-		r := invoke({"--merge-keys", "-c", ".id", sdir}); defer run_out_destroy(&r)
+		r := invoke({"--yaml-schema", "1.1", "-c", ".id", sdir}); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stdout, "1\n2\n")
 	}
 	{
-		r := invoke({"--merge-keys", "-c", ".", one_dir}); defer run_out_destroy(&r)
+		r := invoke({"--yaml-schema", "1.1", "-c", ".", one_dir}); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 2)
 	}
 }

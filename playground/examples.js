@@ -298,8 +298,8 @@ stury diff --shape old.json new.json`,
     title: 'RFC 6902 JSON Patch',
     files: ['old.json', 'new.json'],
     script: `# Generate an RFC 6902 JSON Patch between two documents.
-stury diff --patch old.json new.json
-stury diff --patch old.json new.json > change.patch
+stury diff --emit-patch old.json new.json
+stury diff --emit-patch old.json new.json > change.patch
 
 # Apply the patch back to old.json to produce new.json.
 stury edit --patch change.patch old.json`,

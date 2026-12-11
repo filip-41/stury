@@ -264,7 +264,7 @@ format = "jsonc"
 	// 3. Fix duplicate key -> whole repo passes cleanly, including extensionless `.eslintrc`!
 	testing.expect_value(t, os.write_entire_file(f_prod_bad, transmute([]u8)string("kind: Deployment\nreplicas: 2\n")), nil)
 	{
-		r := invoke_cfg({"check", "--explain", repo}, repo); defer run_out_destroy(&r)
+		r := invoke_cfg({"check", "--explain-config", repo}, repo); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect(t, strings.contains(r.stderr, ".eslintrc: format=jsonc"), r.stderr)
 		testing.expect(t, strings.contains(r.stderr, "(rules #1, #2)"), r.stderr)
@@ -567,9 +567,9 @@ config_subcommand_explain_and_schema_parity :: proc(t: ^testing.T) {
 		testing.expect_value(t, r_bad_flag.code, 2)
 	}
 
-	// 3. `stury fmt --explain` and `stury --explain` print config header when active.
+	// 3. `stury fmt --explain-config` and `stury --explain` print config header when active.
 	{
-		r_fmt := invoke_cfg({"fmt", "--explain", f}, dir); defer run_out_destroy(&r_fmt)
+		r_fmt := invoke_cfg({"fmt", "--explain-config", f}, dir); defer run_out_destroy(&r_fmt)
 		testing.expect_value(t, r_fmt.code, 0)
 		testing.expect(t, strings.contains(r_fmt.stderr, "config: "), r_fmt.stderr)
 		testing.expect(t, strings.contains(r_fmt.stderr, "indent=4"), r_fmt.stderr)
@@ -618,7 +618,6 @@ config_defaults_families_and_anchored_exclude :: proc(t: ^testing.T) {
 		"exclude = [\"vendor/**\"]\n" +
 		"[defaults]\n" +
 		"yaml_schema = \"1.1\"\n" +
-		"merge_keys = true\n" +
 		"expansion_limit = 64\n" +
 		"xml_arrays = \"always\"\n" +
 		"delimiter = \";\"\n" +
@@ -738,6 +737,11 @@ config_dsv_defaults_and_filter_precedence :: proc(t: ^testing.T) {
 	{
 		r := invoke_cfg({"check", dir}, dir); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
+	}
+	{
+		r_exp := invoke_cfg({"check", "--explain-config", dir}, dir); defer run_out_destroy(&r_exp)
+		testing.expect_value(t, r_exp.code, 0)
+		testing.expect(t, strings.contains(r_exp.stderr, "filter lang="), r_exp.stderr)
 	}
 
 	// 3. Explicit CLI `--schema` overrides `[[filters]].schema` during `check`.

@@ -106,7 +106,6 @@ apply_config_to_options :: proc(o: ^Options, cfg: ^Project_Config) {
 	d := &cfg.defaults
 	if d.has_dups && .Dups not_in o.cli_set { o.dups = d.dups; o.config_affected = true }
 	if d.has_yaml_schema && .Yaml_Schema not_in o.cli_set { o.yaml_schema, o.yaml_schema_set = d.yaml_schema, true; o.config_affected = true }
-	if d.has_merge_keys && .Merge_Keys not_in o.cli_set { o.merge_keys = d.merge_keys; o.config_affected = true }
 	if d.has_xml_arrays && .Xml_Arrays not_in o.cli_set { o.xml_arrays, o.xml_arrays_set = d.xml_arrays, true; o.config_affected = true }
 	if d.has_unread_entities && .Unread_Entities not_in o.cli_set {
 		if d.unread_entities { o.xml_tolerate += {.Unread_Entity} }
@@ -253,7 +252,6 @@ resolve_file_policy :: proc(
 		dups           = o.dups,
 		yaml_schema    = o.yaml_schema,
 		yaml_set       = o.yaml_schema_set,
-		merge_keys     = o.merge_keys,
 		xml_arrays     = o.xml_arrays,
 		xml_tolerate   = o.xml_tolerate,
 		json_tolerate  = o.json_tolerate,
@@ -303,7 +301,6 @@ resolve_file_policy :: proc(
 					if r.has_format_assert && .Format_Assert not_in o.cli_set { fp.format_assert = r.format_assert }
 					if r.has_dups && .Dups not_in o.cli_set { fp.dups = r.dups }
 					if r.has_yaml_schema && .Yaml_Schema not_in o.cli_set { fp.yaml_schema, fp.yaml_set = r.yaml_schema, true }
-					if r.has_merge_keys && .Merge_Keys not_in o.cli_set { fp.merge_keys = r.merge_keys }
 					if r.has_xml_arrays && .Xml_Arrays not_in o.cli_set { fp.xml_arrays = r.xml_arrays }
 					if r.has_unread_entities && .Unread_Entities not_in o.cli_set {
 						if r.unread_entities { fp.xml_tolerate += {.Unread_Entity} } else { fp.xml_tolerate -= {.Unread_Entity} }
@@ -362,12 +359,11 @@ resolve_file_policy :: proc(
 	if !fp.has_format {
 		tmp := o^
 		tmp.project_config = nil
-		tmp.merge_keys = fp.merge_keys
 		tmp.yaml_schema = fp.yaml_schema
 		tmp.yaml_schema_set = fp.yaml_set
 		fp.spec, fp.framing = detect_file_spec(&tmp, path, alloc)
 	} else {
-		tmp := Options{merge_keys = fp.merge_keys, yaml_schema = fp.yaml_schema, yaml_schema_set = fp.yaml_set}
+		tmp := Options{yaml_schema = fp.yaml_schema, yaml_schema_set = fp.yaml_set}
 		fp.spec = promote_yaml_spec(&tmp, fp.spec)
 	}
 	return fp
@@ -387,7 +383,6 @@ options_with_policy :: proc(o: ^Options, fp: ^File_Policy) -> Options {
 	eff.dups = fp.dups
 	eff.yaml_schema = fp.yaml_schema
 	eff.yaml_schema_set = fp.yaml_set
-	eff.merge_keys = fp.merge_keys
 	eff.xml_arrays = fp.xml_arrays
 	eff.xml_tolerate = fp.xml_tolerate
 	eff.json_tolerate = fp.json_tolerate
@@ -419,6 +414,9 @@ Schema_Cache_Key :: struct {
 	draft:         schema.Draft,
 	format_assert: bool,
 	dups:          tape.Duplicates,
+	yaml_schema_set: bool,
+	yaml_schema:    tape.Yaml_Dialect,
+	yaml_merge:     bool,
 }
 
 @(private)
@@ -476,6 +474,9 @@ schema_cache_get :: proc(
 		draft         = dr if has_dr else .D2020_12,
 		format_assert = o.format_assert,
 		dups          = o.dups,
+		yaml_schema_set = o.yaml_schema_set,
+		yaml_schema   = o.yaml_schema,
+		yaml_merge    = o.has_from && o.from_spec == engine.spec_of_id(.Yaml_Merge),
 	}
 	if cached, found := cache.entries[lookup]; found {
 		return cached, true

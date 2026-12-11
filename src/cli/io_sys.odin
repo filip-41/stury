@@ -276,9 +276,9 @@ promote_single_framing :: proc "contextless" (e: engine.Format_Entry, fr: engine
 	return fr
 }
 
-// Promotes `.Yaml` to `.Yaml_Merge` when `--merge-keys` or `--yaml-schema 1.1` is active.
+// Promotes `.Yaml` to `.Yaml_Merge` when `--yaml-schema 1.1` is active or the resolved from-spec is `yaml:merge` (covers data and schema files).
 promote_yaml_spec :: #force_inline proc "contextless" (o: ^Options, sp: engine.Spec) -> engine.Spec {
-	if (o.merge_keys || (o.yaml_schema_set && o.yaml_schema == .Yaml_1_1)) && sp == engine.spec_of_id(.Yaml) {
+	if ((o.yaml_schema_set && o.yaml_schema == .Yaml_1_1) || (o.has_from && o.from_spec == engine.spec_of_id(.Yaml_Merge))) && sp == engine.spec_of_id(.Yaml) {
 		return engine.spec_of_id(.Yaml_Merge)
 	}
 	return sp

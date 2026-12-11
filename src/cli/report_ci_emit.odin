@@ -340,6 +340,7 @@ ci_report_emit :: proc(r: ^CI_Report, kind: Report_Kind, osink: ^Out_Stream, all
 	case .Github: return emit_github_report(r, osink, alloc)
 	case .Gitlab: return emit_gitlab_report(r, osink, alloc)
 	case .Junit:  return emit_junit_report(r, osink, alloc)
+	case .Ndjson: return true // diff payload format, never emitted as a CI report
 	}
 	return true
 }

@@ -36,12 +36,6 @@ is_option :: proc "contextless" (a: string) -> bool {
 
 @(private = "file")
 opt_arity :: proc(flag: string, cmd := Command.Run, schema_verb := Schema_Verb.None) -> int {
-	if (cmd == .Diff || (cmd == .Schema && schema_verb == .Diff)) && flag == "--schema" {
-		return 0
-	}
-	if cmd == .Edit && (flag == "--patch" || flag == "--merge-patch") {
-		return 1
-	}
 	switch flag {
 	case "--indent", "--max-depth", "--max-memory", "--max-steps", "--max-nodes", "--expansion-limit", "--threads",
 	     "--from", "--to", "--dups", "--quarantine", "--plan-out", "--plan-file", "-L", "--library-path",
@@ -49,7 +43,7 @@ opt_arity :: proc(flag: string, cmd := Command.Run, schema_verb := Schema_Verb.N
 	     "--schema", "--schema-ref", "--schema-draft", "--max-errors", "--report", "--baseline", "--update-baseline", "--package", "--redact",
 	     "--filter", "--seed", "--count", "--sample", "--old-schema", "--new-schema", "--compat", "--key", "--with",
 	     "--delimiter", "--comment", "--out-delimiter", "--out-comment", "--xml-arrays", "--yaml-schema", "--sheet",
-	     "--root", "--xpath-ns", "--xinclude-base", "--compress", "--compress-level", "--decompress", "--zstd-dict", "--encoding",
+	     "--root", "--xpath-ns", "--xinclude-base", "--compress", "--compress-level", "--decompress", "--zstd-dict", "--encoding", "--patch", "--merge-patch",
 	     "--socket", "--max-cache", "--max-request-bytes", "--idle-timeout", "--conn-timeout", "--request-timeout", "--max-conns":
 		return 1
 	case "--arg", "--argjson", "--rawfile", "--slurpfile":
@@ -153,6 +147,11 @@ suggest_long_flag :: proc(name: string, cmd: Command, sv: Schema_Verb) -> string
 	all_n := 0
 	for f in COMP_FLAGS {
 		if f.long == "" { continue }
+		if f.hidden { continue }
+		if f.long == "explain" && scope != .Root { continue }
+		if f.long == "explain-config" && scope != .Check && scope != .Fmt { continue }
+		// Tombstoned spellings (--patch/--merge-patch/--json) must not be suggested in diff contexts.
+		if (scope == .Diff || scope == .Schema_Diff) && (f.long == "patch" || f.long == "merge-patch" || f.long == "json") { continue }
 		all_buf[all_n] = f.long
 		all_n += 1
 		if scope in f.scopes {
@@ -162,6 +161,12 @@ suggest_long_flag :: proc(name: string, cmd: Command, sv: Schema_Verb) -> string
 	}
 	if cand := suggest_flag_from_list(name, scoped_buf[:scoped_n]); cand != "" {
 		return cand
+	}
+	if scope == .Diff {
+		patch_cands := [1]string{"patch"}
+		if engine.did_you_mean(name, patch_cands[:]) == "patch" { return "emit-patch" }
+		merge_patch_cands := [1]string{"merge-patch"}
+		if engine.did_you_mean(name, merge_patch_cands[:]) == "merge-patch" { return "emit-merge-patch" }
 	}
 	return suggest_flag_from_list(name, all_buf[:all_n])
 }
@@ -225,7 +230,7 @@ suggest_format :: proc "contextless" (val: string, include_renderers: bool) -> s
 SUBCMD_NAMES := [?]string{"check", "validate", "fmt", "edit", "diff", "inspect", "schema", "config", "serve", "completions", "help"}
 
 @(private = "file", rodata)
-HELP_TOPIC_NAMES := [?]string{"check", "validate", "fmt", "edit", "diff", "inspect", "schema", "config", "serve", "completions", "help", "sql", "jsonpath", "xpath", "css"}
+HELP_TOPIC_NAMES := [?]string{"check", "validate", "fmt", "edit", "diff", "inspect", "schema", "config", "serve", "completions", "help", "sql", "jsonpath", "xpath", "css", "json", "csv", "yaml", "xml", "html", "toml", "columnar", "sheet", "parquet", "arrow", "xlsx", "ods"}
 
 @(private = "file", rodata)
 SCHEMA_VERB_NAMES := [?]string{"infer", "sample", "odin", "check", "diff"}
@@ -268,11 +273,24 @@ parse_help_args :: proc(o: ^Options, args: []string, help_idx: int) -> string {
 	case "jsonpath":          o.command = .Run; o.help_topic = .Jsonpath
 	case "xpath":             o.command = .Run; o.help_topic = .Xpath
 	case "css":               o.command = .Run; o.help_topic = .Css
+	case "json":              o.command = .Run; o.help_topic = .Json
+	case "csv":               o.command = .Run; o.help_topic = .Csv
+	case "yaml":              o.command = .Run; o.help_topic = .Yaml
+	case "xml":               o.command = .Run; o.help_topic = .Xml
+	case "html":              o.command = .Run; o.help_topic = .Html
+	case "toml":              o.command = .Run; o.help_topic = .Toml
+	case "columnar":          o.command = .Run; o.help_topic = .Columnar
+	case "parquet", "arrow":  o.command = .Run; o.help_topic = .Columnar
+	case "sheet", "xlsx", "ods": o.command = .Run; o.help_topic = .Sheet
+	case "tsv":               o.command = .Run; o.help_topic = .Csv
+	case "yml":               o.command = .Run; o.help_topic = .Yaml
+	case "ndjson", "jsonl":   o.command = .Run; o.help_topic = .Json
+	case "htm":               o.command = .Run; o.help_topic = .Html
 	case:
 		if cand := engine.did_you_mean(topics[0], HELP_TOPIC_NAMES[:]); cand != "" {
-			return fmt.aprintf("unknown help topic %q; did you mean %q?", topics[0], cand, allocator = a)
+			return fmt.aprintf("unknown help topic %q; did you mean %q? (topics: sql, jsonpath, xpath, css, json, csv, yaml, xml, html, toml, columnar, sheet, plus subcommands)", topics[0], cand, allocator = a)
 		}
-		return fmt.aprintf("unknown help topic %q", topics[0], allocator = a)
+		return fmt.aprintf("unknown help topic %q (topics: sql, jsonpath, xpath, css, json, csv, yaml, xml, html, toml, columnar, sheet, plus subcommands)", topics[0], allocator = a)
 	}
 	if n_topics == 2 {
 		if o.command != .Schema {
@@ -486,12 +504,10 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "root":
 		if val == "" { return strings.clone("--root takes an XML element name", a) }
 		o.xml_root = val
-		o.cli_set += {.Xml_Root}
 	case "xinclude":            o.xinclude = true; o.cli_set += {.Xinclude}
 	case "xinclude-base":
 		if val == "" { return strings.clone("--xinclude-base takes a directory path", a) }
 		o.xinclude_base = val
-		o.cli_set += {.Xinclude_Base}
 	case "compress":
 		switch {
 		case strings.equal_fold(val, "none"):                       o.compress = .None
@@ -509,7 +525,6 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 			return strings.clone("--compress-level takes an integer in 1..9", a)
 		}
 		o.compress_level, o.compress_level_set = n, true
-		o.cli_set += {.Compress_Level}
 	case "decompress":
 		switch {
 		case strings.equal_fold(val, "auto"):                                    o.decompress = .Auto
@@ -535,7 +550,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		}
 		o.encoding, o.encoding_set = enc, true
 		o.cli_set += {.Encoding}
-	case "encoding-lossy":      o.encoding_lossy = true; o.cli_set += {.Encoding_Lossy}
+	case "encoding-lossy":      o.encoding_lossy = true
 	case "compact-output":      o.compact = true; o.cli_set += {.Compact}
 	case "tab":                 o.compact, o.tab, o.indent, o.indent_set = false, true, -1, true; o.cli_set += {.Tab}
 	case "raw-output":          o.raw = true
@@ -557,6 +572,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "exit-status":         o.exit_status = true
 	case "where":               o.where_mode = true
 	case "explain":             o.explain = true
+	case "explain-config":      o.explain_config = true
 	case "in-place":            o.in_place = true
 	case "recursive":           o.recursive = true
 	case "yes":                 o.yes = true
@@ -597,11 +613,15 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "lazy-quotes":         o.dsv_tolerate += {.Bare_Quote}; o.dsv_in_set = true; o.cli_set += {.Lazy_Quotes}
 	case "unread-entities":     o.xml_tolerate += {.Unread_Entity}; o.cli_set += {.Unread_Entities}
 	case "non-finite":          o.json_tolerate += {.Non_Finite}; o.cli_set += {.Non_Finite}
-	case "merge-keys":          o.merge_keys = true; o.cli_set += {.Merge_Keys}
+	case "merge-keys":          return strings.clone("--merge-keys was removed; use --from yaml:merge (or --yaml-schema 1.1)", a)
 	case "out-no-header":       o.dsv_out.no_header, o.dsv_out_set = true, true; o.cli_set += {.Out_No_Header}
 	case "crlf":                o.dsv_out.crlf, o.dsv_out_set = true, true; o.cli_set += {.Crlf}
 	case "grow-header":         o.grow_header = true; o.cli_set += {.Grow_Header}
-	case "schema":              o.schema_file, o.schema_flag_set = val, true; o.cli_set += {.Schema}
+	case "schema":
+		if o.command == .Diff || (o.command == .Schema && o.schema_verb == .Diff) {
+			return strings.clone("--schema is not a diff flag; use 'stury schema diff OLD NEW' or --old-schema/--new-schema", a)
+		}
+		o.schema_file = val; o.cli_set += {.Schema}
 	case "schema-ref":
 		if scheme := strings.index(val, "://"); scheme > 0 {
 			if eq := strings.index_byte(val[scheme + 3:], '='); eq >= 0 {
@@ -621,6 +641,8 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "ranges":              o.ranges = true
 	case "invalid":             o.invalid = true
 	case "comments":            o.comments = true
+	case "emit-patch":          o.emit_patch = true
+	case "emit-merge-patch":    o.emit_merge_patch = true
 	case "patch":
 		if o.command == .Edit {
 			if val == "" { return strings.clone("--patch takes a file path", a) }
@@ -630,7 +652,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 				o.filter = nil
 			}
 		} else {
-			o.diff_patch = true
+			return strings.clone("--patch in diff was renamed to --emit-patch (edit --patch FILE applies a patch file)", a) if (o.command == .Diff || (o.command == .Schema && o.schema_verb == .Diff)) else strings.clone("--patch applies to edit (as --patch FILE) or diff (as --emit-patch)", a)
 		}
 	case "merge-patch":
 		if o.command == .Edit {
@@ -641,9 +663,9 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 				o.filter = nil
 			}
 		} else {
-			o.diff_merge_patch = true
+			return strings.clone("--merge-patch in diff was renamed to --emit-merge-patch (edit --merge-patch FILE applies a patch file)", a) if (o.command == .Diff || (o.command == .Schema && o.schema_verb == .Diff)) else strings.clone("--merge-patch applies to edit (as --merge-patch FILE) or diff (as --emit-merge-patch)", a)
 		}
-	case "json":                o.diff_json = true
+	case "json":                o.config_json = true
 	case "facts":               o.diff_facts = true
 	case "shape":               o.diff_shape = true
 	case "old-schema":          o.old_schema = val
@@ -757,7 +779,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		o.seed, o.seed_set = n, true
 	case "report":
 		idx, ok := choice_idx(val, REPORT_CHOICES[:])
-		if !ok { return invalid_choice_err("invalid --report", val, "lines, basic, problem, json, sarif, github, gitlab, junit", REPORT_CHOICES[:], a) }
+		if !ok { return invalid_choice_err("invalid --report", val, "lines, basic, problem, json, sarif, github, gitlab, junit, ndjson", REPORT_CHOICES[:], a) }
 		o.report, o.report_set = Report_Kind(idx), true
 		o.cli_set += {.Report}
 	case "baseline":

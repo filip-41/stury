@@ -177,7 +177,7 @@ check_config_filter_file :: proc(
 	fo := o^
 	schema_path := o.schema_file if .Schema in o.cli_set else fl.schema_path
 	schema_disp := o.schema_file if .Schema in o.cli_set else fl.schema_raw
-	if o.explain && stderr_w.procedure != nil {
+	if o.explain_config && stderr_w.procedure != nil {
 		lang_s := "sql" if fl.lang == .Sql else ("jsonpath" if fl.lang == .Jsonpath else "jq")
 		fmt.wprintf(stderr_w, "%s: filter lang=%s, schema=%s (filter #%d)\n", hit.path, lang_s, schema_disp, hit.filter_idx + 1)
 	}

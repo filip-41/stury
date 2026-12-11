@@ -46,7 +46,7 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 	defer if use_ci && !fast_exit { ci_report_destroy(&ci_rep) }
 	ci_ptr := &ci_rep if use_ci else nil
 
-	if o.explain {
+	if o.explain_config {
 		explain_print_config_header(stderr_w, o.project_config)
 	}
 
@@ -68,7 +68,7 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 	has_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
 
 	can_par_files := runner != nil && runner.threads > 0 && len(paths) >= 2 &&
-		!to_one_doc && !o.unbuffered && !o.explain &&
+		!to_one_doc && !o.unbuffered && !o.explain_config &&
 		o.budget.memory == 0 && o.budget.steps == 0 && !paths_contain_stdin(paths)
 	if can_par_files && o.in_place && fmt_has_duplicate_targets(paths, alloc) {
 		can_par_files = false
@@ -93,9 +93,9 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 		if ci_ptr != nil && ci_ptr.oom { break }
 		fp: File_Policy
 		file_o := o^
-		if has_rules || o.explain {
-			fp = resolve_file_policy(o, p, alloc, track_rules = o.explain)
-			if o.explain {
+		if has_rules || o.explain_config {
+			fp = resolve_file_policy(o, p, alloc, track_rules = o.explain_config)
+			if o.explain_config {
 				explain_print_file_policy(stderr_w, p, &fp, for_fmt = true)
 			}
 			file_o = options_with_policy(o, &fp)

@@ -1449,7 +1449,7 @@ cli_multi_format_table_markdown_ddl_and_yaml_flags :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(rs_ddl.stdout, `"name"`), rs_ddl.stdout)
 	}
 
-	// 4. `--yaml-schema core|json|failsafe`, `--merge-keys`, `--alias-limit` + usage error validation.
+	// 4. `--yaml-schema core|json|failsafe`, `--from yaml:merge`, `--alias-limit` + usage error validation.
 	{
 		rf_fs := invoke_str({"fmt", "--from", "yaml", "--yaml-schema=failsafe", "--to", "json", "-c"}, "a: 1\nb: true\n"); defer run_out_destroy(&rf_fs)
 		testing.expect_value(t, rf_fs.code, 0)
@@ -1460,7 +1460,7 @@ cli_multi_format_table_markdown_ddl_and_yaml_flags :: proc(t: ^testing.T) {
 		testing.expect_value(t, rf_js.stdout, "{\"a\":\"0x10\",\"b\":42}\n")
 
 		merge_yml :: "base: &b\n  x: 1\nchild:\n  <<: *b\n  y: 2\n"
-		rf_mg := invoke_str({"fmt", "--from", "yaml", "--merge-keys", "--to", "json", "-c"}, merge_yml); defer run_out_destroy(&rf_mg)
+		rf_mg := invoke_str({"fmt", "--from", "yaml:merge", "--to", "json", "-c"}, merge_yml); defer run_out_destroy(&rf_mg)
 		testing.expect_value(t, rf_mg.code, 0)
 		testing.expect(t, strings.contains(rf_mg.stdout, `"x":1`) && strings.contains(rf_mg.stdout, `"y":2`), rf_mg.stdout)
 
@@ -1667,20 +1667,20 @@ cli_yaml_query_flags_and_in_place_preflight :: proc(t: ^testing.T) {
 		testing.expect_value(t, rjp.stdout, "\"1\"\n")
 	}
 
-	// 2. `--merge-keys` on extension-detected `.yaml` in jq & `--jsonpath`, plus `fmt -i --merge-keys --to yaml:merge`.
+	// 2. `--from yaml:merge` on `.yaml` in jq & `--jsonpath`, plus `fmt -i --from yaml:merge --to yaml:merge`.
 	{
 		merge_yml :: "base: &b\n  x: 1\nchild:\n  <<: *b\n  y: 2\n"
 		mf := write_tmp_file(t, dir, "merge.yaml", transmute([]u8)string(merge_yml)); defer delete(mf)
 
-		rm := invoke({"--merge-keys", "-c", ".child.x", mf}); defer run_out_destroy(&rm)
+		rm := invoke({"--from", "yaml:merge", "-c", ".child.x", mf}); defer run_out_destroy(&rm)
 		testing.expect_value(t, rm.code, 0)
 		testing.expect_value(t, rm.stdout, "1\n")
 
-		rm_jp := invoke({"--merge-keys", "--jsonpath", "-c", "$.child.x", mf}); defer run_out_destroy(&rm_jp)
+		rm_jp := invoke({"--jsonpath", "--from", "yaml:merge", "-c", "$.child.x", mf}); defer run_out_destroy(&rm_jp)
 		testing.expect_value(t, rm_jp.code, 0)
 		testing.expect_value(t, rm_jp.stdout, "1\n")
 
-		rfi := invoke({"fmt", "-i", "--merge-keys", "--to", "yaml:merge", mf}); defer run_out_destroy(&rfi)
+		rfi := invoke({"fmt", "-i", "--from", "yaml:merge", "--to", "yaml:merge", mf}); defer run_out_destroy(&rfi)
 		testing.expect_value(t, rfi.code, 0)
 		saved, rerr := os.read_entire_file_from_path(mf, context.allocator)
 		testing.expect(t, rerr == nil)
@@ -1868,7 +1868,7 @@ cli_flag_validation_yaml_output_and_help_parity :: proc(t: ^testing.T) {
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 	dummy := write_tmp_file(t, dir, "d.json", transmute([]u8)string(`{"a":1}`)); defer delete(dummy)
 
-	// 1. `--yaml-schema` allowed when `--to` is YAML (even with `--from json`), while `--merge-keys` still requires YAML input.
+	// 1. `--yaml-schema` allowed when `--to` is YAML (even with `--from json`); removed `--merge-keys` is rejected with a migration hint.
 	{
 		r := invoke_str({"fmt", "--from", "json", "--to", "yaml", "--yaml-schema", "failsafe"}, `{"a":"1","b":"true"}`); defer run_out_destroy(&r)
 		testing.expectf(t, r.code == 0, "stderr=%q", r.stderr)
@@ -1879,6 +1879,7 @@ cli_flag_validation_yaml_output_and_help_parity :: proc(t: ^testing.T) {
 
 		rm := invoke_str({"fmt", "--from", "json", "--to", "yaml", "--yaml-schema", "failsafe", "--merge-keys"}, `{"a":"1"}`); defer run_out_destroy(&rm)
 		testing.expect_value(t, rm.code, 2)
+		testing.expect(t, strings.contains(rm.stderr, "--from yaml:merge"), rm.stderr)
 	}
 
 	// 2. `--redact` rejected outside `check` / `schema check`, and `-0` / `-r0` rejected as unknown short flags.
@@ -2151,11 +2152,11 @@ cli_flag_wiring_and_rejections :: proc(t: ^testing.T) {
 		{"edit", "--schema", sch_f, ".", ja},
 		{"edit", "--patch", patch_f, "--seq", ja},
 		{"edit", "--patch", patch_f, "--arg", "x", "1", ja},
-		{"diff", "--patch", "--set", ja, jb},
-		{"diff", "--merge-patch", "--facts", ja, jb},
+		{"diff", "--emit-patch", "--set", ja, jb},
+		{"diff", "--emit-merge-patch", "--facts", ja, jb},
 		{"diff", "--compat", "backward", ja, jb},
-		{"diff", "--schema", "--facts", sch_f, sch_f},
-		{"schema", "diff", "--patch", sch_f, sch_f},
+		{"diff", "--old-schema", sch_f, "--new-schema", sch_f, "--facts"},
+		{"schema", "diff", "--emit-patch", sch_f, sch_f},
 		{"--jsonpath", "-n", "$"},
 		{"--jsonpath", "--each", "$", ja},
 		{"--jsonpath", "--arg", "k", "v", "$"},
@@ -2199,12 +2200,13 @@ cli_flag_wiring_and_rejections :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(rd.stdout, ".a"), rd.stdout)
 	}
 
-	// 5. `diff --schema --from yaml` honors `--from` on non-`.yaml` schema filenames, and `--merge-keys` works on YAML schemas.
+	// 5. `schema diff --from yaml:merge` honors `--from` on non-`.yaml` schema filenames, and merge keys work on YAML schemas.
 	{
 		ys1 := write_tmp_file(t, dir, "s1.txt", transmute([]u8)string("base: &b\n  type: object\n<<: *b\nrequired: [a]\nproperties:\n  a:\n    type: integer\n")); defer delete(ys1)
 		ys2 := write_tmp_file(t, dir, "s2.txt", transmute([]u8)string("type: object\nproperties:\n  a:\n    type: integer\n")); defer delete(ys2)
-		rd := invoke({"diff", "--schema", "--from", "yaml", "--merge-keys", "--compat", "backward", ys1, ys2}); defer run_out_destroy(&rd)
+		rd := invoke({"schema", "diff", "--from", "yaml:merge", "--compat", "backward", ys1, ys2}); defer run_out_destroy(&rd)
 		testing.expectf(t, rd.code == 0, "stderr=%q stdout=%q", rd.stderr, rd.stdout)
+		testing.expect(t, strings.contains(rd.stdout, "backward: Yes"), rd.stdout)
 	}
 
 	// 6. `fmt --to csv --grow-header` works on single-doc non-promoted formats, and `fmt --facts` notes dropped facts on `--to table`.

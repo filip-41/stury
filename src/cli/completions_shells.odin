@@ -6,7 +6,7 @@ import "core:strings"
 
 @(private)
 write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: runtime.Allocator) -> bool {
-	arity1_pat := flags_pattern_for_val({.Any, .File, .Dir, .Format_In, .Format_Out, .Report, .Compat, .Xml_Arrays, .Yaml_Schema, .Dups, .Schema_Draft, .Compress, .Decompress, .Encoding}, true, alloc, skip_modal = true)
+	arity1_pat := flags_pattern_for_val({.Any, .File, .Dir, .Format_In, .Format_Out, .Report, .Compat, .Xml_Arrays, .Yaml_Schema, .Dups, .Schema_Draft, .Compress, .Decompress, .Encoding}, true, alloc)
 	defer delete(arity1_pat, alloc)
 	arity2_pat := flags_pattern_for_val({.Pair_Any, .Pair_File}, false, alloc)
 	defer delete(arity2_pat, alloc)
@@ -14,7 +14,7 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	defer delete(dir_pat, alloc)
 	dir_eq_pat := flags_pattern_for_val({.Dir}, false, alloc)
 	defer delete(dir_eq_pat, alloc)
-	file_pat := flags_pattern_for_val({.File}, false, alloc, skip_modal = true)
+	file_pat := flags_pattern_for_val({.File}, false, alloc)
 	defer delete(file_pat, alloc)
 	pair_file_pat := flags_pattern_for_val({.Pair_File}, false, alloc)
 	defer delete(pair_file_pat, alloc)
@@ -40,6 +40,7 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	fmt.sbprintf(&sb, "  local from_formats=\"%s\"\n", dom.from_fmts)
 	fmt.sbprintf(&sb, "  local to_formats=\"%s\"\n", dom.to_fmts)
 	fmt.sbprintf(&sb, "  local reports=\"%s\"\n", dom.reports)
+	fmt.sbprintf(&sb, "  local reports_no_ndjson=\"%s\"\n", dom.reports_no_ndjson)
 	fmt.sbprintf(&sb, "  local compats=\"%s\"\n", dom.compats)
 	fmt.sbprintf(&sb, "  local xml_arrays=\"%s\"\n", dom.xml_arrays)
 	fmt.sbprintf(&sb, "  local yaml_schemas=\"%s\"\n", dom.yaml_schemas)
@@ -50,9 +51,10 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	fmt.sbprintf(&sb, "  local encodings=\"%s\"\n", dom.encodings)
 	fmt.sbprintf(&sb, "  local shells=\"%s\"\n", dom.shells)
 	strings.write_string(&sb, "  local subcommands=\"check validate fmt edit diff inspect schema config serve completions help\"\n")
+	strings.write_string(&sb, "  local helptopics=\"sql jsonpath xpath css json csv yaml xml html toml columnar sheet\"\n")
 	strings.write_string(&sb, "  local schema_verbs=\"infer sample odin check diff\"\n\n")
 
-	// Detect subcommand while skipping option arguments so `--schema diff` is not mistaken for `diff`.
+	// Detect subcommand while skipping option arguments.
 	strings.write_string(&sb, "  subcmd=\"\"\n  schema_verb=\"\"\n  local i=1\n")
 	strings.write_string(&sb, "  while [ \"$i\" -lt \"$COMP_CWORD\" ]; do\n")
 	strings.write_string(&sb, "    local w=\"${COMP_WORDS[i]}\"\n")
@@ -60,8 +62,6 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	strings.write_string(&sb, "      --) break ;;\n")
 	fmt.sbprintf(&sb, "      %s) i=$((i + 3)); continue ;;\n", arity2_pat)
 	fmt.sbprintf(&sb, "      %s) i=$((i + 2)); continue ;;\n", arity1_pat)
-	strings.write_string(&sb, "      --schema) if [ \"$subcmd\" != \"diff\" ] && ! { [ \"$subcmd\" = \"schema\" ] && [ \"$schema_verb\" = \"diff\" ]; }; then i=$((i + 2)); else i=$((i + 1)); fi; continue ;;\n")
-	strings.write_string(&sb, "      --patch|--merge-patch) if [ \"$subcmd\" = \"edit\" ]; then i=$((i + 2)); else i=$((i + 1)); fi; continue ;;\n")
 	strings.write_string(&sb, "      -*) i=$((i + 1)); continue ;;\n")
 	strings.write_string(&sb, "    esac\n")
 	strings.write_string(&sb, "    if [ -z \"$subcmd\" ]; then\n")
@@ -87,7 +87,7 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	strings.write_string(&sb, "    case \"$opt\" in\n")
 	strings.write_string(&sb, "      --from) choices=\"$from_formats\" ;;\n")
 	strings.write_string(&sb, "      --to) choices=\"$to_formats\" ;;\n")
-	strings.write_string(&sb, "      --report) choices=\"$reports\" ;;\n")
+	strings.write_string(&sb, "      --report) if [ \"$subcmd\" = \"diff\" ] || { [ \"$subcmd\" = \"schema\" ] && [ \"$schema_verb\" = \"diff\" ]; }; then choices=\"$reports\"; else choices=\"$reports_no_ndjson\"; fi ;;\n")
 	strings.write_string(&sb, "      --compat) choices=\"$compats\" ;;\n")
 	strings.write_string(&sb, "      --xml-arrays) choices=\"$xml_arrays\" ;;\n")
 	strings.write_string(&sb, "      --yaml-schema) choices=\"$yaml_schemas\" ;;\n")
@@ -98,8 +98,6 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	strings.write_string(&sb, "      --encoding) choices=\"$encodings\" ;;\n")
 	fmt.sbprintf(&sb, "      %s) COMPREPLY=( $(compgen -d -P \"${{opt}}=\" -- \"$val\") ); return 0 ;;\n", dir_eq_pat)
 	fmt.sbprintf(&sb, "      %s) COMPREPLY=( $(compgen -f -P \"${{opt}}=\" -- \"$val\") ); return 0 ;;\n", file_pat)
-	strings.write_string(&sb, "      --schema) if [ \"$subcmd\" != \"diff\" ] && ! { [ \"$subcmd\" = \"schema\" ] && [ \"$schema_verb\" = \"diff\" ]; }; then COMPREPLY=( $(compgen -f -P \"${opt}=\" -- \"$val\") ); return 0; fi ;;\n")
-	strings.write_string(&sb, "      --patch|--merge-patch) if [ \"$subcmd\" = \"edit\" ]; then COMPREPLY=( $(compgen -f -P \"${opt}=\" -- \"$val\") ); return 0; fi ;;\n")
 	strings.write_string(&sb, "    esac\n")
 	strings.write_string(&sb, "    if [ -n \"$choices\" ]; then\n")
 	strings.write_string(&sb, "      COMPREPLY=( $(compgen -W \"$choices\" -P \"${opt}=\" -- \"$val\") )\n")
@@ -110,7 +108,7 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	strings.write_string(&sb, "  case \"$prev\" in\n")
 	strings.write_string(&sb, "    --from) COMPREPLY=( $(compgen -W \"$from_formats\" -- \"$cur\") ); declare -F __ltrim_colon_completions >/dev/null && __ltrim_colon_completions \"$cur\"; return 0 ;;\n")
 	strings.write_string(&sb, "    --to) COMPREPLY=( $(compgen -W \"$to_formats\" -- \"$cur\") ); declare -F __ltrim_colon_completions >/dev/null && __ltrim_colon_completions \"$cur\"; return 0 ;;\n")
-	strings.write_string(&sb, "    --report) COMPREPLY=( $(compgen -W \"$reports\" -- \"$cur\") ); return 0 ;;\n")
+	strings.write_string(&sb, "    --report) if [ \"$subcmd\" = \"diff\" ] || { [ \"$subcmd\" = \"schema\" ] && [ \"$schema_verb\" = \"diff\" ]; }; then COMPREPLY=( $(compgen -W \"$reports\" -- \"$cur\") ); else COMPREPLY=( $(compgen -W \"$reports_no_ndjson\" -- \"$cur\") ); fi; return 0 ;;\n")
 	strings.write_string(&sb, "    --compat) COMPREPLY=( $(compgen -W \"$compats\" -- \"$cur\") ); return 0 ;;\n")
 	strings.write_string(&sb, "    --xml-arrays) COMPREPLY=( $(compgen -W \"$xml_arrays\" -- \"$cur\") ); return 0 ;;\n")
 	strings.write_string(&sb, "    --yaml-schema) COMPREPLY=( $(compgen -W \"$yaml_schemas\" -- \"$cur\") ); return 0 ;;\n")
@@ -122,8 +120,6 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	fmt.sbprintf(&sb, "    %s|%s) return 0 ;;\n", pair_any_pat, pair_file_pat)
 	fmt.sbprintf(&sb, "    %s) COMPREPLY=( $(compgen -d -- \"$cur\") ); return 0 ;;\n", dir_pat)
 	fmt.sbprintf(&sb, "    %s) COMPREPLY=( $(compgen -f -- \"$cur\") ); return 0 ;;\n", file_pat)
-	strings.write_string(&sb, "    --schema) if [ \"$subcmd\" != \"diff\" ] && ! { [ \"$subcmd\" = \"schema\" ] && [ \"$schema_verb\" = \"diff\" ]; }; then COMPREPLY=( $(compgen -f -- \"$cur\") ); return 0; fi ;;\n")
-	strings.write_string(&sb, "    --patch|--merge-patch) if [ \"$subcmd\" = \"edit\" ]; then COMPREPLY=( $(compgen -f -- \"$cur\") ); return 0; fi ;;\n")
 	strings.write_string(&sb, "  esac\n\n")
 
 	strings.write_string(&sb, "  if [ \"$subcmd\" = \"completions\" ]; then\n")
@@ -133,7 +129,7 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 
 	strings.write_string(&sb, "  if [ \"$subcmd\" = \"help\" ]; then\n")
 	strings.write_string(&sb, "    if [[ \"$cur\" == -* ]]; then COMPREPLY=( $(compgen -W \"-h --help\" -- \"$cur\") )\n")
-	strings.write_string(&sb, "    elif [ \"$prev\" = \"help\" ]; then COMPREPLY=( $(compgen -W \"$subcommands\" -- \"$cur\") )\n")
+	strings.write_string(&sb, "    elif [ \"$prev\" = \"help\" ]; then COMPREPLY=( $(compgen -W \"$subcommands $helptopics\" -- \"$cur\") )\n")
 	strings.write_string(&sb, "    elif [ \"$prev\" = \"schema\" ]; then COMPREPLY=( $(compgen -W \"$schema_verbs\" -- \"$cur\") )\n")
 	strings.write_string(&sb, "    fi; return 0\n  fi\n\n")
 
@@ -167,7 +163,7 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 }
 
 @(private = "file")
-write_zsh_val_suffix :: proc(sb: ^strings.Builder, val: Comp_Val, dom: Comp_Domains) {
+write_zsh_val_suffix :: proc(sb: ^strings.Builder, val: Comp_Val, dom: Comp_Domains, scope: Comp_Scope) {
 	switch val {
 	case .None:
 	case .Any:          strings.write_string(sb, ":value:")
@@ -175,7 +171,7 @@ write_zsh_val_suffix :: proc(sb: ^strings.Builder, val: Comp_Val, dom: Comp_Doma
 	case .Dir:          strings.write_string(sb, ":directory:_directories")
 	case .Format_In:    strings.write_string(sb, ":format:_stury_from_formats")
 	case .Format_Out:   strings.write_string(sb, ":format:_stury_to_formats")
-	case .Report:       fmt.sbprintf(sb, ":report:(%s)", dom.reports)
+	case .Report:       fmt.sbprintf(sb, ":report:(%s)", dom.reports if (scope == .Diff || scope == .Schema_Diff) else dom.reports_no_ndjson)
 	case .Compat:       fmt.sbprintf(sb, ":compat:(%s)", dom.compats)
 	case .Xml_Arrays:   fmt.sbprintf(sb, ":mode:(%s)", dom.xml_arrays)
 	case .Yaml_Schema:  fmt.sbprintf(sb, ":dialect:(%s)", dom.yaml_schemas)
@@ -193,16 +189,17 @@ write_zsh_val_suffix :: proc(sb: ^strings.Builder, val: Comp_Val, dom: Comp_Doma
 write_zsh_scope_specs :: proc(sb: ^strings.Builder, scope: Comp_Scope, dom: Comp_Domains) {
 	for f in COMP_FLAGS {
 		if scope not_in f.scopes { continue }
+		if f.hidden { continue }
 		star := "*" if f.repeatable else ""
 		eq := "=" if (f.val != .None && f.val != .Pair_Any && f.val != .Pair_File) else ""
 		if f.long != "" {
 			fmt.sbprintf(sb, "    '%s--%s%s[%s]", star, f.long, eq, f.desc)
-			write_zsh_val_suffix(sb, f.val, dom)
+			write_zsh_val_suffix(sb, f.val, dom, scope)
 			strings.write_string(sb, "' \\\n")
 		}
 		if f.short != "" {
 			fmt.sbprintf(sb, "    '%s-%s[%s]", star, f.short, f.desc)
-			write_zsh_val_suffix(sb, f.val, dom)
+			write_zsh_val_suffix(sb, f.val, dom, scope)
 			strings.write_string(sb, "' \\\n")
 		}
 	}
@@ -254,7 +251,7 @@ write_completions_zsh :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: runt
 	strings.write_string(&sb, "  case \"$state\" in\n    cmd) _describe -t subcommands 'stury subcommand' subcmds ;;\n    args)\n      case \"$line[1]\" in\n")
 	strings.write_string(&sb, "        check|validate) _stury_check ;;\n        fmt) _stury_fmt ;;\n        edit) _stury_edit ;;\n        diff) _stury_diff ;;\n        inspect) _stury_inspect ;;\n        schema) _stury_schema ;;\n        config) _stury_config ;;\n        serve) _stury_serve ;;\n")
 	fmt.sbprintf(&sb, "        completions) _arguments -s '(-h --help)'{{-h,--help}}'[Show help]' '1:shell:(%s)' ;;\n", dom.shells)
-	strings.write_string(&sb, "        help) _arguments -s -C '(-h --help)'{-h,--help}'[Show help]' '1:subcommand:(check validate fmt edit diff inspect schema config serve completions)' '*::arg:->hargs'; [[ \"$state\" == \"hargs\" && \"$line[1]\" == \"schema\" ]] && _values 'schema verb' infer sample odin check diff ;;\n")
+	strings.write_string(&sb, "        help) _arguments -s -C '(-h --help)'{-h,--help}'[Show help]' '1:subcommand:(check validate fmt edit diff inspect schema config serve completions sql jsonpath xpath css json csv yaml xml html toml columnar sheet)' '*::arg:->hargs'; [[ \"$state\" == \"hargs\" && \"$line[1]\" == \"schema\" ]] && _values 'schema verb' infer sample odin check diff ;;\n")
 	strings.write_string(&sb, "        *) _files ;;\n      esac ;;\n  esac\n}\n\n")
 	strings.write_string(&sb, "if [[ \"$funcstack[1]\" == \"_stury\" ]]; then\n  _stury \"$@\"\nelse\n  compdef _stury stury\nfi\n")
 	return out_stream_write(osink, transmute([]u8)strings.to_string(sb))
@@ -264,6 +261,7 @@ write_completions_zsh :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: runt
 write_fish_scope_flags :: proc(sb: ^strings.Builder, cond: string, scope: Comp_Scope, dom: Comp_Domains) {
 	for f in COMP_FLAGS {
 		if scope not_in f.scopes { continue }
+		if f.hidden { continue }
 		strings.write_string(sb, "complete -c stury -n '")
 		strings.write_string(sb, cond)
 		strings.write_byte(sb, '\'')
@@ -276,7 +274,9 @@ write_fish_scope_flags :: proc(sb: ^strings.Builder, cond: string, scope: Comp_S
 		case .Dir:          strings.write_string(sb, " -x -a '(__fish_complete_directories)'")
 		case .Format_In:    fmt.sbprintf(sb, " -x -a '%s'", dom.from_fmts)
 		case .Format_Out:   fmt.sbprintf(sb, " -x -a '%s'", dom.to_fmts)
-		case .Report:       fmt.sbprintf(sb, " -x -a '%s'", dom.reports)
+		case .Report:
+			rep_dom := dom.reports if (scope == .Diff || scope == .Schema_Diff) else dom.reports_no_ndjson
+			fmt.sbprintf(sb, " -x -a '%s'", rep_dom)
 		case .Compat:       fmt.sbprintf(sb, " -x -a '%s'", dom.compats)
 		case .Xml_Arrays:   fmt.sbprintf(sb, " -x -a '%s'", dom.xml_arrays)
 		case .Yaml_Schema:  fmt.sbprintf(sb, " -x -a '%s'", dom.yaml_schemas)
@@ -309,7 +309,7 @@ write_completions_fish :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	strings.write_byte(&sb, '\n')
 	fmt.sbprintf(&sb, "complete -c stury -n '__fish_seen_subcommand_from completions; and not __fish_seen_subcommand_from %s' -f -a '%s' -d 'Target shell'\n", dom.shells, dom.shells)
 	strings.write_string(&sb, "complete -c stury -n '__fish_seen_subcommand_from completions' -s h -l help -d 'Show help'\n")
-	strings.write_string(&sb, "complete -c stury -n '__fish_seen_subcommand_from help; and not __fish_seen_subcommand_from check validate fmt edit diff inspect schema config serve completions' -f -a 'check validate fmt edit diff inspect schema config serve completions' -d 'Help topic'\n")
+	strings.write_string(&sb, "complete -c stury -n '__fish_seen_subcommand_from help; and not __fish_seen_subcommand_from check validate fmt edit diff inspect schema config serve completions' -f -a 'check validate fmt edit diff inspect schema config serve completions sql jsonpath xpath css json csv yaml xml html toml columnar sheet' -d 'Help topic'\n")
 	strings.write_string(&sb, "complete -c stury -n '__fish_seen_subcommand_from help; and __fish_seen_subcommand_from schema; and not __fish_seen_subcommand_from " + SVERBS + "' -f -a '" + SVERBS + "' -d 'Schema subcommand'\n")
 	strings.write_string(&sb, "complete -c stury -n '__fish_seen_subcommand_from help' -s h -l help -d 'Show help'\n\n")
 

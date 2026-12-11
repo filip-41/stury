@@ -42,9 +42,9 @@ OPT_MODE :: "-o:speed" when ODIN_OPTIMIZATION_MODE == .Speed else "-o:aggressive
 
 Command :: enum u8 { Run, Check, Fmt, Edit, Schema, Diff, Inspect, Completions, Config, Serve }
 Schema_Verb :: enum u8 { None, Infer, Sample, Odin, Check, Diff }
-Help_Topic :: enum u8 { None, Sql, Jsonpath, Xpath, Css }
+Help_Topic :: enum u8 { None, Sql, Jsonpath, Xpath, Css, Json, Csv, Yaml, Xml, Html, Toml, Columnar, Sheet }
 Compat :: enum u8 { None, Backward, Forward, Full }
-Report_Kind :: enum u8 { Lines, Basic, Problem, Json, Sarif, Github, Gitlab, Junit }
+Report_Kind :: enum u8 { Lines, Basic, Problem, Json, Sarif, Github, Gitlab, Junit, Ndjson }
 Color_Mode :: enum u8 { Auto, Always, Never }
 Output_Render :: enum u8 { None, Table, Markdown }
 Var_Kind :: enum u8 { Arg, Arg_Json, Raw_File, Slurp_File }
@@ -53,7 +53,7 @@ Compress_Mode :: enum u8 { None, Auto, Gzip, Zstd, Lz4 }
 Decompress_Mode :: enum u8 { Auto, None, Gzip, Zstd, Zlib, Lz4, Bzip2, Xz }
 
 @(private, rodata)
-REPORT_CHOICES := [?]string{"lines", "basic", "problem", "json", "sarif", "github", "gitlab", "junit"}
+REPORT_CHOICES := [?]string{"lines", "basic", "problem", "json", "sarif", "github", "gitlab", "junit", "ndjson"}
 @(private, rodata)
 COMPAT_CHOICES := [?]string{"backward", "forward", "full"}
 @(private, rodata)
@@ -118,7 +118,6 @@ Cli_Flag :: enum u8 {
 	Max_Nodes,
 	Expansion_Limit,
 	Yaml_Schema,
-	Merge_Keys,
 	Xml_Arrays,
 	Unread_Entities,
 	Non_Finite,
@@ -135,15 +134,11 @@ Cli_Flag :: enum u8 {
 	Grow_Header,
 	Sheet,
 	All_Sheets,
-	Xml_Root,
 	Xinclude,
-	Xinclude_Base,
 	Compress,
-	Compress_Level,
 	Decompress,
 	Zstd_Dict,
 	Encoding,
-	Encoding_Lossy,
 }
 
 Schema_Ref_Map :: struct {
@@ -191,6 +186,7 @@ Options :: struct {
 	exit_status:       bool,
 	where_mode:        bool,
 	explain:           bool,
+	explain_config:    bool,
 	in_place:          bool,
 	recursive:         bool,
 	yes:               bool,
@@ -211,14 +207,14 @@ Options :: struct {
 	grow_header:       bool,
 	dsv_in_set:        bool,
 	dsv_out_set:       bool,
-	schema_flag_set:   bool,
+	schema_diff_mode:  bool,
 	format_assert:     bool,
 	ranges:            bool,
 	invalid:           bool,
 	comments:          bool,
-	diff_patch:        bool,
-	diff_merge_patch:  bool,
-	diff_json:         bool,
+	emit_patch:        bool,
+	emit_merge_patch:  bool,
+	config_json:       bool,
 	diff_facts:        bool,
 	diff_shape:        bool,
 	show_help:         bool,
@@ -290,7 +286,6 @@ Options :: struct {
 	xml_arrays_set:    bool,
 	yaml_schema:       tape.Yaml_Dialect,
 	yaml_schema_set:   bool,
-	merge_keys:        bool,
 	redact_paths:      [dynamic]string,
 	diff_arrays:       engine.Diff_Arrays,
 	diff_keys_raw:     [dynamic]string,

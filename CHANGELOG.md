@@ -2,6 +2,15 @@
 
 ## 0.4.4 (2026-12-11)
 
+### CLI
+
+- YAML merge keys: use `--from yaml:merge` instead of `--merge-keys`. In config, use `format = "yaml:merge"` in a rule instead of `merge_keys` (`yaml_schema = "1.1"` in defaults). `--yaml-schema 1.1` enables merge keys as before.
+- `diff --emit-patch` and `diff --emit-merge-patch` replace `diff --patch` and `diff --merge-patch`. Schema comparison is `stury schema diff` instead of `diff --schema`. `edit --patch FILE` is unchanged.
+- Machine-readable diff output: `--report ndjson` instead of `diff --json`. `--report json` on `diff --compat` and `config --json` are unchanged.
+- `--explain-config` on `check` and `fmt` prints matched config rules. `--explain` on queries still prints the execution route.
+- Stricter diff combinations are now rejected instead of silently ignored: `--shape` with `--emit-patch`/`--set`/`--key`/`--old-schema`, and single-schema drift with `--emit-patch`/`--set`/`--key`/`--facts`. `--report ndjson` is diff-only and cannot combine with `--emit-patch`/`--emit-merge-patch`.
+- `-b`/`--binary`, `--plan-out` and `--plan-file` still work but are no longer listed in `--help` or offered in completions. Subcommand help is grouped like root help, and `stury help <format>` topics were added. `serve` is labelled experimental in help and docs.
+
 ### Formats
 
 - Added native `dotenv` (`.env`, `.env.*`) format support across `stury:formats/dotenv`, shared `stury:lib/codec/config`, `stury:engine`, `stury:capi` (`STURY_FORMAT_DOTENV`), `stury:stury`, and CLI (`--from dotenv|env`, `--to dotenv|env`, `fmt`, lossless byte-preserving `edit`, `check`, `diff`, `serve`), with zero-allocation streaming `validate`, partial `scan`, and single-allocation fast writing.
@@ -17,10 +26,9 @@
 
 - Added expanded `jq` builtins and a balanced-braces embed scanner for nested cross-language embeds (`~sql`, `~jq`, `~xpath`, `~css`).
 - Added YAML `--edit-anchors` mode and in-place `.@style` edit fidelity fixes across query, YAML, TOML, XML/HTML, and JSON5.
-- Hardened SQL unbound parameter handling, partial-scan taint checks, static auxiliary table checking, and DDL `CHECK` constraint sampling/reporting (including failing closed on uncompiled `CHECK`s when `ddl.compile_description`/`stury.schema_compile_ddl` is called without `meta`).
+- Hardened SQL unbound parameter handling, partial-scan taint checks, static auxiliary table checking, and DDL `CHECK` constraint sampling/reporting.
 - Fixed columnar predicate pushdown purity, empty Arrow IPC refusal, and Parquet date preservation.
-- Fixed `stury check --from yaml` to validate YAML 1.2 complex collection keys (matching `yaml.validate` and the CLI docs), clamped `fmt` output cap to `min(--max-memory, max(64 MiB, 100× input))`, and aligned `--expansion-limit` documentation with the `max(1 MiB, 100× input)` default.
-- Polished CLI UX guards, `serve` help, demo files, and Windows path/timing handling in tests.
+- Polished CLI UX guards, `serve` help, demo files, and Windows path handling in tests.
 
 ### Benchmarks & Reproducibility
 

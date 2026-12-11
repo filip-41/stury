@@ -16,20 +16,17 @@
         "yaml_schema": {
           "$ref": "#/$defs/n4"
         },
-        "merge_keys": {
-          "$ref": "#/$defs/n5"
-        },
         "xml_arrays": {
-          "$ref": "#/$defs/n6"
+          "$ref": "#/$defs/n5"
         },
         "unread_entities": {
-          "$ref": "#/$defs/n5"
+          "$ref": "#/$defs/n6"
         },
         "non_finite": {
-          "$ref": "#/$defs/n5"
+          "$ref": "#/$defs/n6"
         },
         "infer": {
-          "$ref": "#/$defs/n5"
+          "$ref": "#/$defs/n6"
         },
         "delimiter": {
           "$ref": "#/$defs/n7"
@@ -38,13 +35,13 @@
           "$ref": "#/$defs/n7"
         },
         "no_header": {
-          "$ref": "#/$defs/n5"
+          "$ref": "#/$defs/n6"
         },
         "ragged": {
-          "$ref": "#/$defs/n5"
+          "$ref": "#/$defs/n6"
         },
         "lazy_quotes": {
-          "$ref": "#/$defs/n5"
+          "$ref": "#/$defs/n6"
         },
         "color": {
           "type": "string",
@@ -88,7 +85,7 @@
           "$ref": "#/$defs/n9"
         },
         "respect_gitignore": {
-          "$ref": "#/$defs/n5"
+          "$ref": "#/$defs/n6"
         }
       },
       "additionalProperties": false
@@ -122,13 +119,13 @@
           "$ref": "#/$defs/n18"
         },
         "format_assert": {
-          "$ref": "#/$defs/n5"
+          "$ref": "#/$defs/n6"
         },
         "redact": {
           "$ref": "#/$defs/n9"
         },
         "skip_bad": {
-          "$ref": "#/$defs/n5"
+          "$ref": "#/$defs/n6"
         }
       },
       "additionalProperties": false
@@ -140,16 +137,16 @@
           "$ref": "#/$defs/n21"
         },
         "tab": {
-          "$ref": "#/$defs/n5"
+          "$ref": "#/$defs/n6"
         },
         "compact": {
-          "$ref": "#/$defs/n5"
+          "$ref": "#/$defs/n6"
         },
         "sort_keys": {
-          "$ref": "#/$defs/n5"
+          "$ref": "#/$defs/n6"
         },
         "ascii": {
-          "$ref": "#/$defs/n5"
+          "$ref": "#/$defs/n6"
         },
         "out_delimiter": {
           "$ref": "#/$defs/n7"
@@ -158,13 +155,13 @@
           "$ref": "#/$defs/n7"
         },
         "out_no_header": {
-          "$ref": "#/$defs/n5"
+          "$ref": "#/$defs/n6"
         },
         "crlf": {
-          "$ref": "#/$defs/n5"
+          "$ref": "#/$defs/n6"
         },
         "grow_header": {
-          "$ref": "#/$defs/n5"
+          "$ref": "#/$defs/n6"
         },
         "report": {
           "type": "string",
@@ -204,7 +201,7 @@
             "$ref": "#/$defs/n18"
           },
           "format_assert": {
-            "$ref": "#/$defs/n5"
+            "$ref": "#/$defs/n6"
           },
           "dups": {
             "$ref": "#/$defs/n3"
@@ -212,20 +209,17 @@
           "yaml_schema": {
             "$ref": "#/$defs/n4"
           },
-          "merge_keys": {
-            "$ref": "#/$defs/n5"
-          },
           "xml_arrays": {
-            "$ref": "#/$defs/n6"
+            "$ref": "#/$defs/n5"
           },
           "unread_entities": {
-            "$ref": "#/$defs/n5"
+            "$ref": "#/$defs/n6"
           },
           "non_finite": {
-            "$ref": "#/$defs/n5"
+            "$ref": "#/$defs/n6"
           },
           "infer": {
-            "$ref": "#/$defs/n5"
+            "$ref": "#/$defs/n6"
           },
           "delimiter": {
             "$ref": "#/$defs/n7"
@@ -234,34 +228,34 @@
             "$ref": "#/$defs/n7"
           },
           "no_header": {
-            "$ref": "#/$defs/n5"
+            "$ref": "#/$defs/n6"
           },
           "ragged": {
-            "$ref": "#/$defs/n5"
+            "$ref": "#/$defs/n6"
           },
           "lazy_quotes": {
-            "$ref": "#/$defs/n5"
+            "$ref": "#/$defs/n6"
           },
           "redact": {
             "$ref": "#/$defs/n9"
           },
           "skip_bad": {
-            "$ref": "#/$defs/n5"
+            "$ref": "#/$defs/n6"
           },
           "indent": {
             "$ref": "#/$defs/n21"
           },
           "tab": {
-            "$ref": "#/$defs/n5"
+            "$ref": "#/$defs/n6"
           },
           "compact": {
-            "$ref": "#/$defs/n5"
+            "$ref": "#/$defs/n6"
           },
           "sort_keys": {
-            "$ref": "#/$defs/n5"
+            "$ref": "#/$defs/n6"
           },
           "ascii": {
-            "$ref": "#/$defs/n5"
+            "$ref": "#/$defs/n6"
           },
           "out_delimiter": {
             "$ref": "#/$defs/n7"
@@ -270,13 +264,13 @@
             "$ref": "#/$defs/n7"
           },
           "out_no_header": {
-            "$ref": "#/$defs/n5"
+            "$ref": "#/$defs/n6"
           },
           "crlf": {
-            "$ref": "#/$defs/n5"
+            "$ref": "#/$defs/n6"
           },
           "grow_header": {
-            "$ref": "#/$defs/n5"
+            "$ref": "#/$defs/n6"
           }
         },
         "required": [
@@ -307,7 +301,7 @@
             "$ref": "#/$defs/n18"
           },
           "format_assert": {
-            "$ref": "#/$defs/n5"
+            "$ref": "#/$defs/n6"
           },
           "lang": {
             "type": "string",
@@ -321,19 +315,19 @@
             "$ref": "#/$defs/n10"
           },
           "infer": {
-            "$ref": "#/$defs/n5"
+            "$ref": "#/$defs/n6"
           },
           "no_header": {
-            "$ref": "#/$defs/n5"
+            "$ref": "#/$defs/n6"
           },
           "slurp": {
-            "$ref": "#/$defs/n5"
+            "$ref": "#/$defs/n6"
           },
           "raw_input": {
-            "$ref": "#/$defs/n5"
+            "$ref": "#/$defs/n6"
           },
           "null_input": {
-            "$ref": "#/$defs/n5"
+            "$ref": "#/$defs/n6"
           }
         },
         "required": [
@@ -366,15 +360,15 @@
       ]
     },
     "n5": {
-      "type": "boolean"
-    },
-    "n6": {
       "type": "string",
       "enum": [
         "auto",
         "always",
         "schema"
       ]
+    },
+    "n6": {
+      "type": "boolean"
     },
     "n7": {
       "type": "string",

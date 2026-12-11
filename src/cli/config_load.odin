@@ -199,7 +199,6 @@ load_config_defaults :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File),
 	d := &cf.defaults
 	if model.was_set(m, Config_Defaults, d.set, "dups") { cd.has_dups, cd.dups = true, tape.Duplicates(d.dups) }
 	if model.was_set(m, Config_Defaults, d.set, "yaml_schema") { cd.has_yaml_schema, cd.yaml_schema = true, tape.Yaml_Dialect(d.yaml_schema) }
-	if model.was_set(m, Config_Defaults, d.set, "merge_keys") { cd.has_merge_keys, cd.merge_keys = true, d.merge_keys }
 	if model.was_set(m, Config_Defaults, d.set, "xml_arrays") { cd.has_xml_arrays, cd.xml_arrays = true, tape.Xml_Arrays(d.xml_arrays) }
 	if model.was_set(m, Config_Defaults, d.set, "unread_entities") { cd.has_unread_entities, cd.unread_entities = true, d.unread_entities }
 	if model.was_set(m, Config_Defaults, d.set, "non_finite") { cd.has_non_finite, cd.non_finite = true, d.non_finite }
@@ -390,7 +389,6 @@ load_config_rules :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), ra
 		if model.was_set(m, Config_Rule, r.set, "format_assert") { cr.has_format_assert, cr.format_assert = true, r.format_assert }
 		if model.was_set(m, Config_Rule, r.set, "dups") { cr.has_dups, cr.dups = true, tape.Duplicates(r.dups) }
 		if model.was_set(m, Config_Rule, r.set, "yaml_schema") { cr.has_yaml_schema, cr.yaml_schema = true, tape.Yaml_Dialect(r.yaml_schema) }
-		if model.was_set(m, Config_Rule, r.set, "merge_keys") { cr.has_merge_keys, cr.merge_keys = true, r.merge_keys }
 		if model.was_set(m, Config_Rule, r.set, "xml_arrays") { cr.has_xml_arrays, cr.xml_arrays = true, tape.Xml_Arrays(r.xml_arrays) }
 		if model.was_set(m, Config_Rule, r.set, "unread_entities") { cr.has_unread_entities, cr.unread_entities = true, r.unread_entities }
 		if model.was_set(m, Config_Rule, r.set, "non_finite") { cr.has_non_finite, cr.non_finite = true, r.non_finite }
@@ -435,8 +433,8 @@ load_config_rules :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), ra
 
 		if cr.has_format {
 			if fe, fe_ok := engine.entry_of_spec(cr.spec); fe_ok {
-				if fe.family != .Yaml && (cr.has_yaml_schema || cr.has_merge_keys) {
-					bad_k := "yaml_schema" if cr.has_yaml_schema else "merge_keys"
+				if fe.family != .Yaml && cr.has_yaml_schema {
+					bad_k := "yaml_schema"
 					msg := fmt.aprintf("%s applies only to YAML format, not format %q", bad_k, cr.format_name, allocator = lc.alloc)
 					print_config_error_field(lc, base_ptr, bad_k, msg)
 					delete(msg, lc.alloc)

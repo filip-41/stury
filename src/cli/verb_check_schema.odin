@@ -197,7 +197,8 @@ check_bytes_schema :: proc(
 		return EXIT_FALSY
 	}
 	switch o.report {
-	case .Lines:
+	// .Ndjson reaches here only from diff drift; diagnostics print as lines to stderr.
+	case .Lines, .Ndjson:
 		if len(entries) > 0 {
 			local_lidx: tape.Line_Index
 			use_lidx := lidx

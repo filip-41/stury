@@ -19,7 +19,7 @@ inputs:
     required: false
     default: ""
   report:
-    description: 'CI report format passed via --report (github, sarif, gitlab, json, junit, lines, basic, problem, or none to omit; default "github" is applied automatically only to commands/flags that accept --report)'
+    description: 'CI report format passed via --report (github, sarif, gitlab, json, junit, lines, basic, problem, ndjson, or none to omit; default "github" is applied automatically only to commands/flags that accept --report)'
     required: false
     default: "github"
   baseline:
@@ -309,7 +309,6 @@ runs:
         has_check_flag=0
         has_diff_flag=0
         has_compat_flag=0
-        has_json_flag=0
         expect_report=0
         for tok in ${arg_tokens[@]+"${arg_tokens[@]}"}; do
           if [ "$expect_report" -eq 1 ]; then
@@ -349,9 +348,6 @@ runs:
             --compat|--compat=*)
               has_compat_flag=1
               ;;
-            --json)
-              has_json_flag=1
-              ;;
           esac
         done
 
@@ -377,7 +373,7 @@ runs:
             fi
             ;;
           diff)
-            if [ "$has_compat_flag" -eq 1 ] && [ "$has_json_flag" -eq 0 ]; then
+            if [ "$has_compat_flag" -eq 1 ]; then
               supports_report=1
             fi
             ;;
@@ -389,7 +385,7 @@ runs:
                 fi
                 ;;
               diff)
-                if [ "$has_compat_flag" -eq 1 ] && [ "$has_json_flag" -eq 0 ]; then
+                if [ "$has_compat_flag" -eq 1 ]; then
                   supports_report=1
                 fi
                 ;;

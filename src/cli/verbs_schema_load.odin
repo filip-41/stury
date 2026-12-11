@@ -23,7 +23,6 @@ Ref_Ctx :: struct {
 	budget:          tape.Budget,
 	yaml_schema:     tape.Yaml_Dialect,
 	yaml_schema_set: bool,
-	merge_keys:      bool,
 	alloc:           runtime.Allocator,
 }
 
@@ -220,7 +219,7 @@ schema_vfs_load_doc :: proc(data: rawptr, uri: string, alloc: runtime.Allocator)
 	defer if path_owned { delete(path, meta_alloc) }
 	dsp, _, has_fmt := detect_path_format(path)
 	te, has_te := engine.entry_of_spec(dsp)
-	if !has_fmt || !has_te || (te.id == rc.default_id && !(te.family == .Yaml && (rc.yaml_schema_set || rc.merge_keys))) {
+	if !has_fmt || !has_te || (te.id == rc.default_id && !(te.family == .Yaml && rc.yaml_schema_set)) {
 		return {}, false, false, {}
 	}
 	raw, rd_ok := schema_vfs_read_contained(rc, uri, alloc)
@@ -233,7 +232,7 @@ schema_vfs_load_doc :: proc(data: rawptr, uri: string, alloc: runtime.Allocator)
 		if rc.yaml_schema_set {
 			bo.format = tape.Yaml_Options{dialect = rc.yaml_schema}
 		}
-		if rc.merge_keys || (rc.yaml_schema_set && rc.yaml_schema == .Yaml_1_1) {
+		if (rc.yaml_schema_set && rc.yaml_schema == .Yaml_1_1) || rc.default_id == .Yaml_Merge {
 			sp_load = engine.spec_of_id(.Yaml_Merge)
 		}
 	}
@@ -397,7 +396,7 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 
 	dir := o.schema_ref if o.schema_ref != "" else filepath.dir(path)
 	if dir == "" { dir = "." }
-	is_diff_two_schema := o.command == .Diff && (o.schema_flag_set || (o.old_schema != "" && o.new_schema != ""))
+	is_diff_two_schema := o.command == .Diff && o.old_schema != "" && o.new_schema != ""
 	schema_from := ((o.command == .Schema && o.schema_verb != .Check) || is_diff_two_schema) && o.has_from
 	sp := o.from_spec if schema_from else engine.spec_of_id(.Json)
 	if !schema_from {
@@ -419,7 +418,6 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 		budget          = o.budget,
 		yaml_schema     = o.yaml_schema,
 		yaml_schema_set = o.yaml_schema_set,
-		merge_keys      = o.merge_keys,
 		alloc           = alloc,
 	}
 	base_uri := path
@@ -605,7 +603,7 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 	// (e.g. a data or config file passed by mistake). Empty `{}` and boolean schemas remain valid.
 	if !schema_root_looks_valid(&c.doc, c.draft, alloc) {
 		schema.destroy(c)
-		fmt.wprintf(stderr_w, "stury: error: schema %s: object contains no recognized JSON Schema keywords (use {} or true for an accept-all schema)\n", path)
+		fmt.wprintf(stderr_w, "stury: error: schema %s: object contains no recognized JSON Schema keywords (use an empty object or true for an accept-all schema)\n", path)
 		return nil, {}, false
 	}
 	return c, rc, true

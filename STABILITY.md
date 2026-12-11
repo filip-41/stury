@@ -15,8 +15,8 @@
 - **jq 1.8.2 parity floor**: core jq filter semantics, standard flags, and exit codes (`0`, `1`, `2`, `3`, `4`, `5`, `141`, and `halt_error(N)`) follow jq 1.8.2; intentional differences are cataloged in [docs/cli.md](docs/cli.md#differences-from-jq-182).
 - **Subcommands and stury-specific flags**: `check`, `fmt`, `edit`, `diff`, `inspect`, `schema`, `config`, `serve`, `completions`, and `help` are actively maintained, though flag names, defaults, and human-readable stderr wording may still be refined before `1.0`.
 - **Machine-readable outputs**:
-  - `--report json`, `sarif` (SARIF v2.1.0), `github`, `gitlab`, `junit`, `basic`, and `problem` (RFC 9457) carry stable top-level structures and diagnostic codes; new fields or codes may be added.
-  - `stury serve` NDJSON operations (`ping`, `stats`, `compile`, `query`, `check`, `convert`, `fmt`) and error codes are documented in [docs/cli.md](docs/cli.md#serve). Unknown request fields are rejected strictly.
+  - `--report json`, `sarif` (SARIF v2.1.0), `github`, `gitlab`, `junit`, `basic`, and `problem` (RFC 9457) carry stable top-level structures and diagnostic codes; new fields or codes may be added. `diff --report ndjson` lines are stable as well.
+  - `stury serve` NDJSON operations (`ping`, `stats`, `compile`, `query`, `check`, `convert`, `fmt`) and error codes are documented in [docs/cli.md](docs/cli.md#serve) (experimental; may change before 1.0). Unknown request fields are rejected strictly.
   - `stury.toml` uses `version = 1` with strict key validation (`docs/schemas/stury.schema.json`).
 
 ### C ABI (`src/capi/stury.h` / `libstury`)

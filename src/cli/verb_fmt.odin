@@ -608,7 +608,7 @@ fmt_one_file :: proc(
 	e, _ := engine.entry_of_spec(sp)
 	to_sp := o.to_spec if o.has_to else sp
 	to_e, _ := engine.entry_of_spec(to_sp)
-	preserve_yaml_merge := e.family == .Yaml && to_e.family == .Yaml && !o.merge_keys && o.yaml_schema_set && o.yaml_schema == .Yaml_1_1
+	preserve_yaml_merge := e.family == .Yaml && to_e.family == .Yaml && o.yaml_schema_set && o.yaml_schema == .Yaml_1_1
 	if preserve_yaml_merge {
 		sp = engine.spec_of_id(.Yaml)
 		e, _ = engine.entry_of_spec(sp)

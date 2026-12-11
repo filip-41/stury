@@ -884,7 +884,7 @@ SYNTHETIC_CASES: list[dict[str, Any]] = [
         "suite": "ops",
         "ok_rc": [0, 1],
         "tools": ["stury", "stury_1t"],
-        "cmd": {"stury": "{S} diff --patch -c {diff_a} {diff_b}"},
+        "cmd": {"stury": "{S} diff --emit-patch -c {diff_a} {diff_b}"},
     },
     {
         "name": "schema_infer_ndjson",
@@ -1020,7 +1020,7 @@ def load_full_cases(fixtures_dir: Path, gen_dir: Path, stury_bin: Path) -> tuple
                     "suite": "ops",
                     "ok_rc": [0, 1],
                     "tools": ["stury", "stury_1t"],
-                    "cmd": {"stury": "{S} diff --patch -c {diff_a} {diff_b}"},
+                    "cmd": {"stury": "{S} diff --emit-patch -c {diff_a} {diff_b}"},
                 },
             ]
         )

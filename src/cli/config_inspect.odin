@@ -129,7 +129,7 @@ run_config :: proc(
 	sb := strings.builder_make(alloc)
 	defer strings.builder_destroy(&sb)
 
-	if o.diff_json {
+	if o.config_json {
 		write_config_json(&sb, cfg)
 	} else {
 		write_config_text(&sb, cfg)
@@ -164,7 +164,6 @@ write_config_text :: proc(sb: ^strings.Builder, cfg: ^Project_Config) {
 	d := &cfg.defaults
 	if d.has_dups { fmt.sbprintf(sb, "defaults.dups: %s\n", DUPS_CHOICES[int(d.dups)]) }
 	if d.has_yaml_schema { fmt.sbprintf(sb, "defaults.yaml_schema: %s\n", YAML_SCHEMA_CHOICES[int(d.yaml_schema)]) }
-	if d.has_merge_keys { fmt.sbprintf(sb, "defaults.merge_keys: %v\n", d.merge_keys) }
 	if d.has_xml_arrays { fmt.sbprintf(sb, "defaults.xml_arrays: %s\n", XML_ARRAYS_CHOICES[int(d.xml_arrays)]) }
 	if d.has_unread_entities { fmt.sbprintf(sb, "defaults.unread_entities: %v\n", d.unread_entities) }
 	if d.has_non_finite { fmt.sbprintf(sb, "defaults.non_finite: %v\n", d.non_finite) }
@@ -304,7 +303,6 @@ write_config_json :: proc(sb: ^strings.Builder, cfg: ^Project_Config) {
 	df := true
 	if d.has_dups { json_kv_str(sb, &df, "dups", DUPS_CHOICES[int(d.dups)]) }
 	if d.has_yaml_schema { json_kv_str(sb, &df, "yaml_schema", YAML_SCHEMA_CHOICES[int(d.yaml_schema)]) }
-	if d.has_merge_keys { json_kv_bool(sb, &df, "merge_keys", d.merge_keys) }
 	if d.has_xml_arrays { json_kv_str(sb, &df, "xml_arrays", XML_ARRAYS_CHOICES[int(d.xml_arrays)]) }
 	if d.has_unread_entities { json_kv_bool(sb, &df, "unread_entities", d.unread_entities) }
 	if d.has_non_finite { json_kv_bool(sb, &df, "non_finite", d.non_finite) }

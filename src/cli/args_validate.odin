@@ -154,9 +154,6 @@ validate_resolved_input_families :: proc(o: ^Options) -> string {
 	if .Yaml_Schema in o.cli_set && !to_is_family(o, .Yaml) {
 		if e := validate_input_family(o, "--yaml-schema", .Yaml, "YAML", "yaml", allow_null = false); e != "" { return e }
 	}
-	if .Merge_Keys in o.cli_set {
-		if e := validate_input_family(o, "--merge-keys", .Yaml, "YAML", "yaml", allow_null = false); e != "" { return e }
-	}
 	if .All_Sheets in o.cli_set {
 		if e := validate_input_family(o, "--all-sheets", .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
 	}
@@ -203,7 +200,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		if o.non_config_flag_seen {
 			return strings.clone("config only accepts --check, --json, --config, --no-config, and --help", a)
 		}
-		if o.check && o.diff_json {
+		if o.check && o.config_json {
 			return strings.clone("--check and --json are mutually exclusive for config", a)
 		}
 		if len(o.files) > 0 || o.filter != nil {
@@ -259,12 +256,12 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{has_cf && o.files_from != "", "--files-from cannot be combined with check --filter"},
 		{has_cf && o.no_ignore, "--no-ignore cannot be combined with check --filter"},
 		{has_cf && o.explain, "--explain cannot be combined with check --filter"},
+		{has_cf && o.explain_config, "--explain-config cannot be combined with check --filter"},
 		{has_cf && (.Threads in o.cli_set), "--threads cannot be combined with check --filter"},
 		{has_cf && o.seq, "--seq cannot be combined with check --filter"},
 		{has_cf && (.Unread_Entities in o.cli_set), "--unread-entities cannot be combined with check --filter"},
 		{has_cf && (.Non_Finite in o.cli_set), "--non-finite cannot be combined with check --filter"},
 		{has_cf && o.xml_arrays_set, "--xml-arrays cannot be combined with check --filter"},
-		{has_cf && o.merge_keys, "--merge-keys cannot be combined with check --filter"},
 		{has_cf && (o.sheet_in.sheet != "" || o.sheet_in.all_sheets), "--sheet/--all-sheets cannot be combined with check --filter"},
 		{has_cf && o.jsonpath && (len(o.vars) > 0 || len(o.lib_dirs) > 0), "--arg/--argjson/--rawfile/--slurpfile and -L cannot be combined with --jsonpath"},
 		{has_cf && o.sql && len(o.lib_dirs) > 0, "-L/--library-path cannot be combined with --sql"},
@@ -274,18 +271,20 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.baseline_file != "" && o.update_baseline_file != "", "--baseline and --update-baseline are mutually exclusive"},
 		{(o.baseline_file != "" || o.update_baseline_file != "") && o.quarantine != "", "--quarantine cannot be combined with --baseline or --update-baseline"},
 		{o.update_baseline_file != "" && o.report_set, "--update-baseline cannot be combined with --report"},
+		{o.report == .Ndjson && !is_diff, "--report ndjson only applies to diff"},
+		{(o.emit_patch || o.emit_merge_patch) && o.report == .Ndjson, "--emit-patch/--emit-merge-patch cannot be combined with --report ndjson"},
+		{is_diff && o.schema_file != "", "--schema is not a diff flag; use 'stury schema diff OLD NEW' or --old-schema/--new-schema"},
 		{o.report_set && !is_check && cmd != .Fmt && cmd != .Edit && !is_diff, "--report only applies to check, diff --compat, fmt --check, and edit --check"},
 		{o.report_set && cmd == .Fmt && !o.check, "--report only applies to fmt --check"},
 		{o.report_set && cmd == .Fmt && (o.report == .Basic || o.report == .Problem), "--report basic and problem do not apply to fmt --check; use lines, json, sarif, github, gitlab, or junit"},
 		{o.report_set && cmd == .Edit && !o.check, "--report only applies to edit --check"},
 		{o.report_set && cmd == .Edit && (o.report == .Basic || o.report == .Problem), "--report basic and problem do not apply to edit --check; use lines, json, sarif, github, gitlab, or junit"},
 		{(cmd == .Edit || cmd == .Fmt) && o.diff_preview && is_ci_report(o.report), "--diff cannot be combined with --report json, sarif, github, gitlab, or junit"},
-		{o.report_set && is_diff && o.compat == .None, "--report only applies to diff --compat"},
-		{o.report_set && is_diff && (o.report == .Basic || o.report == .Problem), "--report basic and problem do not apply to diff --compat; use lines, json, sarif, github, gitlab, or junit"},
-		{is_diff && o.diff_json && is_ci_report(o.report), "--json cannot be combined with --report json, sarif, github, gitlab, or junit"},
-		{o.report_set && is_diff && o.compat != .None && !((cmd == .Schema && sv == .Diff) || o.diff_shape || (o.old_schema != "" && o.new_schema != "") || (o.schema_flag_set && len(o.files) == 2 && o.old_schema == "" && o.new_schema == "")), "--report on diff --compat requires two schemas (--schema, --old-schema/--new-schema, --shape, or schema diff)"},
-		{is_diff && o.compat != .None && !((cmd == .Schema && sv == .Diff) || o.diff_shape || (o.old_schema != "" && o.new_schema != "") || (o.schema_flag_set && len(o.files) == 2 && o.old_schema == "" && o.new_schema == "")), "--compat requires two schemas (--schema, --old-schema/--new-schema, --shape, or schema diff)"},
-		{o.diff_json && !is_diff && cmd != .Config, "--json only applies to diff and config (use --report json for check)" if is_check else "--json only applies to diff and config"},
+		{o.report_set && is_diff && o.compat == .None && o.report != .Ndjson, "--report only applies to diff --compat (use --report ndjson for machine-readable diff)"},
+		{o.report_set && is_diff && (o.report == .Basic || o.report == .Problem), "--report basic and problem do not apply to diff --compat; use lines, json, sarif, github, gitlab, junit, or ndjson"},
+		{o.report_set && is_diff && o.compat != .None && !((cmd == .Schema && sv == .Diff) || o.diff_shape || (o.old_schema != "" && o.new_schema != "")), "--report on diff --compat requires two schemas (--old-schema/--new-schema, --shape, or schema diff)"},
+		{is_diff && o.compat != .None && !((cmd == .Schema && sv == .Diff) || o.diff_shape || (o.old_schema != "" && o.new_schema != "")), "--compat requires two schemas (--old-schema/--new-schema, --shape, or schema diff)"},
+		{o.config_json && cmd != .Config, "--json only applies to config; use --report json for check and --report ndjson for diff"},
 		{o.diff_facts && cmd != .Diff && cmd != .Fmt && cmd != .Run && !(cmd == .Edit && has_edit_patch), "--facts only applies to queries, diff, fmt, and edit --patch/--merge-patch"},
 		{(o.old_schema != "" || o.new_schema != "") && !is_diff, "--old-schema and --new-schema only apply to diff and schema diff"},
 		{o.max_errors > 0 && !is_check && cmd != .Fmt && !(is_diff && (o.old_schema != "" || o.new_schema != "") && len(o.files) == 1), "--max-errors only applies to check, fmt, and single-file diff drift"},
@@ -326,7 +325,8 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	}
 	is_infer := cmd == .Schema && sv == .Infer
 	is_odin := cmd == .Schema && sv == .Odin
-	is_diff_two_schema := is_diff && ((cmd == .Schema && sv == .Diff && !o.diff_shape && !(len(o.files) == 1 && (o.old_schema != "" || o.new_schema != ""))) || (o.old_schema != "" && o.new_schema != "") || (o.schema_flag_set && len(o.files) == 2 && o.old_schema == "" && o.new_schema == ""))
+	is_diff_two_schema := is_diff && ((cmd == .Schema && sv == .Diff && !o.diff_shape && !(len(o.files) == 1 && (o.old_schema != "" || o.new_schema != ""))) || (o.old_schema != "" && o.new_schema != ""))
+	single_schema_drift := is_diff && ((o.old_schema != "") != (o.new_schema != ""))
 	has_layout_opt := o.compact || o.indent_set || o.tab || o.sort_keys || o.ascii
 	has_raw_opt := o.raw || o.join || o.raw0
 	has_dsv_out_opt := o.dsv_out_set || o.grow_header
@@ -340,15 +340,21 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.recursive && !o.in_place, "--recursive requires --in-place"},
 		{o.yes && cmd != .Fmt && cmd != .Edit, "--yes only applies to fmt and edit"},
 		{o.yes && (!o.in_place || !o.recursive), "--yes requires --in-place --recursive"},
+		{o.explain && (is_check || cmd == .Fmt), "--explain is for query execution; use --explain-config with check and fmt"},
+		{o.explain_config && !is_check && cmd != .Fmt, "--explain-config only applies to check and fmt (use --explain for queries)"},
 		{o.check && cmd != .Fmt && cmd != .Edit && cmd != .Config, "--check only applies to fmt, edit, and config"},
 		{o.reflow && cmd != .Edit, "--reflow only applies to edit"},
 		{o.edit_anchors && cmd != .Edit, "--edit-anchors only applies to edit"},
 		{o.diff_preview && cmd != .Edit && cmd != .Fmt, "--diff only applies to fmt and edit"},
-		{o.diff_patch && cmd != .Diff, "--patch only applies to diff"},
-		{o.diff_merge_patch && cmd != .Diff, "--merge-patch only applies to diff"},
-		{o.diff_patch && o.diff_merge_patch, "--patch and --merge-patch are mutually exclusive"},
-		{(o.diff_patch || o.diff_merge_patch) && (o.diff_arrays != .Sequence || len(o.diff_keys_raw) > 0 || o.diff_facts || o.diff_json), "--set, --position, --key, --facts, and --json cannot be combined with --patch or --merge-patch"},
-		{is_diff_two_schema && (o.diff_patch || o.diff_merge_patch || o.diff_arrays != .Sequence || len(o.diff_keys_raw) > 0 || o.diff_facts || o.diff_shape || o.ranges || o.seq), "--patch, --merge-patch, --set, --position, --key, --facts, --shape, --ranges, and --seq cannot be combined with two-schema diff"},
+		{o.emit_patch && cmd != .Diff && !(cmd == .Schema && sv == .Diff), "--emit-patch only applies to diff"},
+		{o.emit_merge_patch && cmd != .Diff && !(cmd == .Schema && sv == .Diff), "--emit-merge-patch only applies to diff"},
+		{o.emit_patch && o.emit_merge_patch, "--emit-patch and --emit-merge-patch are mutually exclusive"},
+		{(o.emit_patch || o.emit_merge_patch) && (o.diff_arrays != .Sequence || len(o.diff_keys_raw) > 0 || o.diff_facts || o.report == .Ndjson), "--set, --position, --key, --facts, and --report ndjson cannot be combined with --emit-patch or --emit-merge-patch"},
+		{is_diff_two_schema && (o.emit_patch || o.emit_merge_patch || o.diff_arrays != .Sequence || len(o.diff_keys_raw) > 0 || o.diff_facts || o.diff_shape || o.ranges || o.seq), "--emit-patch, --emit-merge-patch, --set, --position, --key, --facts, --shape, --ranges, and --seq cannot be combined with two-schema diff"},
+		{o.diff_shape && (o.emit_patch || o.emit_merge_patch || o.diff_arrays != .Sequence || len(o.diff_keys_raw) > 0 || o.old_schema != "" || o.new_schema != ""), "--shape cannot be combined with --emit-patch, --emit-merge-patch, --set, --position, --key, --old-schema or --new-schema"},
+		{single_schema_drift && (o.emit_patch || o.emit_merge_patch || o.diff_arrays != .Sequence || len(o.diff_keys_raw) > 0 || o.diff_facts), "--emit-patch, --emit-merge-patch, --set, --position, --key and --facts cannot be combined with single-schema drift"},
+		{single_schema_drift && len(o.files) != 1, "--old-schema/--new-schema drift takes exactly one data file"},
+		{o.old_schema != "" && o.new_schema != "" && len(o.files) != 0, "--old-schema/--new-schema takes no positional files"},
 		{(o.patch_file != "" || o.merge_patch_file != "") && cmd != .Edit, "--patch/--merge-patch file only applies to edit"},
 		{o.patch_file != "" && o.merge_patch_file != "", "--patch and --merge-patch are mutually exclusive"},
 		{(o.patch_file != "" || o.merge_patch_file != "") && (o.filter != nil || o.from_file), "--patch/--merge-patch cannot be combined with a jq filter"},
@@ -379,7 +385,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{is_infer && (o.schema_file != "" || o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || has_raw_opt || o.color_mode != .Auto || o.grow_header || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.where_mode || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0), "option does not apply to schema infer"},
 		{is_sample && (o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || o.seq || (.Unread_Entities in o.cli_set) || (.Non_Finite in o.cli_set) || o.grow_header || has_raw_opt || o.color_mode != .Auto || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.where_mode || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0), "option does not apply to schema sample"},
 		{is_odin && (o.has_to || has_layout_opt || has_raw_opt || o.color_mode != .Auto || has_dsv_out_opt || o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || o.seq || (.Unread_Entities in o.cli_set) || (.Non_Finite in o.cli_set) || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.where_mode || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0), "option does not apply to schema odin"},
-		{cmd == .Inspect && (has_raw_opt || o.color_mode != .Auto || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.where_mode || o.explain || o.each || o.skip_bad || o.quarantine != "" || o.schema_file != "" || o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.budget.steps > 0 || len(o.vars) > 0 || len(o.lib_dirs) > 0 || o.seq || o.xml_arrays_set || (.Unread_Entities in o.cli_set) || (.Non_Finite in o.cli_set) || o.yaml_schema_set || o.merge_keys || o.sheet_in.sheet != "" || o.sheet_in.all_sheets || o.grow_header), "option does not apply to inspect"},
+		{cmd == .Inspect && (has_raw_opt || o.color_mode != .Auto || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.where_mode || o.explain || o.each || o.skip_bad || o.quarantine != "" || o.schema_file != "" || o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.budget.steps > 0 || len(o.vars) > 0 || len(o.lib_dirs) > 0 || o.seq || o.xml_arrays_set || (.Unread_Entities in o.cli_set) || (.Non_Finite in o.cli_set) || o.yaml_schema_set || o.sheet_in.sheet != "" || o.sheet_in.all_sheets || o.grow_header), "option does not apply to inspect"},
 		{(cmd == .Edit || cmd == .Fmt) && o.in_place && o.check, "--in-place rewrites each file; --check only reads it"},
 		{(cmd == .Edit || cmd == .Fmt) && o.in_place && o.diff_preview, "--in-place and --diff are mutually exclusive"},
 		{o.in_place && len(o.files) == 0 && o.files_from == "", "--in-place requires at least one file"},
@@ -469,9 +475,6 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	}
 	if o.yaml_schema_set && !to_is_family(o, .Yaml) {
 		if e := validate_input_family(o, "--yaml-schema", .Yaml, "YAML", "yaml", allow_null = false); e != "" { return e }
-	}
-	if o.merge_keys {
-		if e := validate_input_family(o, "--merge-keys", .Yaml, "YAML", "yaml", allow_null = false); e != "" { return e }
 	}
 	if o.xinclude {
 		if e := validate_input_family(o, "--xinclude", .Xml, "XML", "xml", allow_null = false); e != "" { return e }

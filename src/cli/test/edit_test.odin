@@ -703,31 +703,31 @@ edit_and_diff_patch_and_merge_patch :: proc(t: ^testing.T) {
 	rmut := invoke({"edit", "--patch", p6902, "--merge-patch", p7396, jc}); defer run_out_destroy(&rmut)
 	testing.expect_value(t, rmut.code, 2)
 
-	// `stury diff --merge-patch` and round-trip.
+	// `stury diff --emit-merge-patch` and round-trip.
 	da := write_tmp_file(t, dir, "da.json", transmute([]u8)string(`{"a":1,"b":2}`)); defer delete(da)
 	db := write_tmp_file(t, dir, "db.json", transmute([]u8)string(`{"a":1,"c":99}`)); defer delete(db)
 	dnull := write_tmp_file(t, dir, "dnull.json", transmute([]u8)string(`{"a":null,"b":2}`)); defer delete(dnull)
 
-	dmp := invoke({"diff", "--merge-patch", "-c", da, db}); defer run_out_destroy(&dmp)
+	dmp := invoke({"diff", "--emit-merge-patch", "-c", da, db}); defer run_out_destroy(&dmp)
 	testing.expect_value(t, dmp.code, 1)
 	testing.expect_value(t, dmp.stdout, "{\"b\":null,\"c\":99}\n")
 
-	dmp0 := invoke({"diff", "--merge-patch", "-c", da, da}); defer run_out_destroy(&dmp0)
+	dmp0 := invoke({"diff", "--emit-merge-patch", "-c", da, da}); defer run_out_destroy(&dmp0)
 	testing.expect_value(t, dmp0.code, 0)
 	testing.expect_value(t, dmp0.stdout, "{}\n")
 
-	dmp_null := invoke({"diff", "--merge-patch", da, dnull}); defer run_out_destroy(&dmp_null)
+	dmp_null := invoke({"diff", "--emit-merge-patch", da, dnull}); defer run_out_destroy(&dmp_null)
 	testing.expect_value(t, dmp_null.code, 5)
 
-	// Round-trip `diff --merge-patch` -> `edit --merge-patch`.
+	// Round-trip `diff --emit-merge-patch` -> `edit --merge-patch`.
 	mp_rt := write_tmp_file(t, dir, "mp_rt.json", transmute([]u8)dmp.stdout); defer delete(mp_rt)
 	rapplied := invoke({"edit", "--merge-patch", mp_rt, da}); defer run_out_destroy(&rapplied)
 	testing.expect_value(t, rapplied.code, 0)
 	rverify := invoke_str({"diff", db, "-"}, rapplied.stdout); defer run_out_destroy(&rverify)
 	testing.expect_value(t, rverify.code, 0)
 
-	// Round-trip `diff --patch` -> `edit --patch`.
-	dp := invoke({"diff", "--patch", da, db}); defer run_out_destroy(&dp)
+	// Round-trip `diff --emit-patch` -> `edit --patch`.
+	dp := invoke({"diff", "--emit-patch", da, db}); defer run_out_destroy(&dp)
 	testing.expect_value(t, dp.code, 1)
 	p_rt := write_tmp_file(t, dir, "p_rt.json", transmute([]u8)dp.stdout); defer delete(p_rt)
 	rapplied2 := invoke({"edit", "--patch", p_rt, da}); defer run_out_destroy(&rapplied2)
@@ -739,7 +739,7 @@ edit_and_diff_patch_and_merge_patch :: proc(t: ^testing.T) {
 	rh1 := invoke({"edit", "--help"}); defer run_out_destroy(&rh1)
 	testing.expect(t, strings.contains(rh1.stdout, "--patch") && strings.contains(rh1.stdout, "--merge-patch"), rh1.stdout)
 	rh2 := invoke({"diff", "--help"}); defer run_out_destroy(&rh2)
-	testing.expect(t, strings.contains(rh2.stdout, "--merge-patch"), rh2.stdout)
+	testing.expect(t, strings.contains(rh2.stdout, "--emit-patch") && strings.contains(rh2.stdout, "--emit-merge-patch"), rh2.stdout)
 }
 
 @(test)

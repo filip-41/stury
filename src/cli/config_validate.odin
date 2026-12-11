@@ -17,7 +17,7 @@ ROOT_KEYS := [?]string{"version", "defaults", "files", "check", "fmt", "rules", 
 
 @(private = "file", rodata)
 DEFAULTS_KEYS := [?]string{
-	"dups", "yaml_schema", "merge_keys", "xml_arrays", "unread_entities", "non_finite",
+	"dups", "yaml_schema", "xml_arrays", "unread_entities", "non_finite",
 	"infer", "delimiter", "comment", "no_header", "ragged", "lazy_quotes",
 	"color", "lib_dirs", "threads", "max_depth", "max_memory", "max_steps",
 	"max_nodes", "expansion_limit",
@@ -41,7 +41,7 @@ FMT_KEYS := [?]string{
 @(private = "file", rodata)
 RULE_KEYS := [?]string{
 	"files", "exclude", "format", "schema", "schema_ref", "schema_draft", "format_assert",
-	"dups", "yaml_schema", "merge_keys", "xml_arrays", "unread_entities", "non_finite",
+	"dups", "yaml_schema", "xml_arrays", "unread_entities", "non_finite",
 	"infer", "delimiter", "comment", "no_header", "ragged", "lazy_quotes",
 	"redact", "skip_bad",
 	"indent", "tab", "compact", "sort_keys", "ascii",
@@ -379,7 +379,7 @@ enum_choices_for_ptr :: proc(ptr: string) -> []string {
 	case "schema_draft": return SCHEMA_DRAFT_CHOICES[:]
 	case "lang":         return FILTER_LANG_CHOICES[:]
 	case "report":
-		return FMT_REPORT_CHOICES[:] if strings.has_prefix(ptr, "/fmt/") else REPORT_CHOICES[:]
+		return FMT_REPORT_CHOICES[:] if strings.has_prefix(ptr, "/fmt/") else REPORT_CHOICES[:len(Config_Check_Report)]
 	}
 	return nil
 }
@@ -420,6 +420,13 @@ report_model_errors :: proc(
 			} else {
 				msg = fmt.aprintf("unknown key %q at %s", key, ptr, allocator = alloc)
 			}
+				if key == "merge_keys" {
+					hint := "; use format = \"yaml:merge\" in this rule instead"
+					if strings.has_prefix(ptr, "/defaults/") { hint = "; in defaults use a [[rules]] format = \"yaml:merge\" entry instead" }
+					msg2 := fmt.aprintf("%s%s", msg, hint, allocator = alloc)
+					delete(msg, alloc)
+					msg = msg2
+				}
 		case .Not_A_Member:
 			bad_val := e.operand
 			val_buf: [128]u8

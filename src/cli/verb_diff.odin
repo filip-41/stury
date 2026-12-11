@@ -97,7 +97,7 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	out_stream_init(&osink, stdout_w, o.unbuffered, false, rctx_wrote_ptr(rctx))
 
 	two_named := o.old_schema != "" && o.new_schema != ""
-	schema_two := o.schema_flag_set && len(o.files) == 2 && o.old_schema == "" && o.new_schema == ""
+	schema_two := o.schema_diff_mode && len(o.files) == 2 && o.old_schema == "" && o.new_schema == ""
 	if two_named || schema_two {
 		sa, _, oka := compile_schema_file(o, o.old_schema if two_named else o.files[0], stderr_w, alloc, stdin_override, strict_ddl_checks = false)
 		sb, _, okb := compile_schema_file(o, o.new_schema if two_named else o.files[1], stderr_w, alloc, stdin_override, strict_ddl_checks = false)
@@ -148,7 +148,7 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 			if ch.keyword == "properties" && ch.old == nil && ch.effect != .Unknown {
 				drifted = true
 				strings.builder_reset(&sb)
-				if o.diff_json {
+				if o.report == .Ndjson {
 					strings.write_string(&sb, `{"path":`)
 					write_steps(&sb, ch.path, true)
 					strings.write_string(&sb, ",\"undescribed\":true}\n")
@@ -216,10 +216,10 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		arrays     = o.diff_arrays,
 		keys       = o.diff_keys[:],
 		facts      = o.diff_facts,
-		attributes = markup_attrs && !o.diff_patch && !o.diff_merge_patch,
+		attributes = markup_attrs && !o.emit_patch && !o.emit_merge_patch,
 		max_depth  = int(o.budget.depth),
 	}
-	if o.diff_patch {
+	if o.emit_patch {
 		patch, perr := engine.diff_to_patch(&da.doc, &db.doc, dopts, alloc)
 		if perr != nil { return EXIT_RUNTIME }
 		defer if !fast_exit { engine.destroy_diff_patch(&patch) }
@@ -229,7 +229,7 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		if !out_stream_flush(&osink) { return report_stdout_error(stderr_w, osink.io_err) }
 		return EXIT_FALSY if len(patch.ops) > 0 else EXIT_OK
 	}
-	if o.diff_merge_patch {
+	if o.emit_merge_patch {
 		h: query.Heap
 		query.heap_init(&h, alloc, memory_limit = o.budget.memory, depth = int(o.budget.depth))
 		defer query.heap_destroy(&h)
@@ -281,7 +281,7 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		fmt.wprintf(stderr_w, "stury: --key %s matched no array element\n", o.diff_keys_raw[idx] if (idx >= 0 && idx < len(o.diff_keys_raw)) else "?")
 		return EXIT_USAGE
 	}
-	if !print_diff_changes(&osink, &da.doc, &db.doc, res.changes, o.diff_json, "", alloc) || !out_stream_flush(&osink) {
+	if !print_diff_changes(&osink, &da.doc, &db.doc, res.changes, o.report == .Ndjson, "", alloc) || !out_stream_flush(&osink) {
 		return report_stdout_error(stderr_w, osink.io_err)
 	}
 	return EXIT_FALSY if len(res.changes) > 0 else EXIT_OK

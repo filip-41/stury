@@ -25,6 +25,7 @@ report_schema_compare :: proc(o: ^Options, old, new: ^engine.Schema_Description,
 	case .Full:     exit_code = EXIT_OK if proven else EXIT_FALSY
 	}
 
+	as_json := o.report == .Ndjson
 	if is_ci_report(o.report) {
 		bguard: Locked_Allocator
 		balloc := locked_allocator_of(&bguard, alloc, o.budget.memory) if o.budget.memory > 0 else alloc
@@ -54,7 +55,7 @@ report_schema_compare :: proc(o: ^Options, old, new: ^engine.Schema_Description,
 		if nv, ok := ch.new.?; ok {
 			if jt, jok := value_json_text(nv, alloc); jok { ns_txt, ns_own = jt, true }
 		}
-		if o.diff_json {
+		if as_json {
 			strings.write_string(&sb, `{"path":`)
 			write_steps(&sb, ch.path, true)
 			strings.write_string(&sb, `,"keyword":`)
@@ -70,8 +71,8 @@ report_schema_compare :: proc(o: ^Options, old, new: ^engine.Schema_Description,
 		if ns_own { delete(ns_txt, alloc) }
 		if !out_stream_write(osink, transmute([]u8)strings.to_string(sb)) { return EXIT_USAGE }
 	}
-	if !print_inclusion(osink, &sb, o.diff_json, "backward", c.old_in_new, "old", "new", alloc) ||
-	   !print_inclusion(osink, &sb, o.diff_json, "forward", c.new_in_old, "new", "old", alloc) {
+	if !print_inclusion(osink, &sb, as_json, "backward", c.old_in_new, "old", "new", alloc) ||
+	   !print_inclusion(osink, &sb, as_json, "forward", c.new_in_old, "new", "old", alloc) {
 		return EXIT_USAGE
 	}
 	return exit_code
@@ -249,7 +250,7 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 		return run_check(o, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
 	case .Diff:
 		if !o.diff_shape && o.old_schema == "" && o.new_schema == "" {
-			o.schema_flag_set = true
+			o.schema_diff_mode = true
 		}
 		return run_diff(o, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
 	case .Infer:

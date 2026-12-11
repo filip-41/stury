@@ -663,7 +663,7 @@ ci_report_diff_compat_backward_forward_full_and_shape :: proc(t: ^testing.T) {
 
 	// 1. Backward-compatible widening -> exit 0, zero findings.
 	{
-		rs := invoke({"diff", "--schema", "--compat", "backward", "--report", "sarif", s_old, s_wide}); defer run_out_destroy(&rs)
+		rs := invoke({"schema", "diff", "--compat", "backward", "--report", "sarif", s_old, s_wide}); defer run_out_destroy(&rs)
 		testing.expect_value(t, rs.code, 0)
 		testing.expect_value(t, rs.stderr, "")
 		doc := parse_json_doc(t, rs.stdout); defer tape.destroy_document(&doc)
@@ -697,7 +697,7 @@ ci_report_diff_compat_backward_forward_full_and_shape :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(rg.stdout, "::error file="), rg.stdout)
 		testing.expect(t, strings.contains(rg.stdout, "title=compat.breaking"), rg.stdout)
 
-		rl := invoke({"diff", "--schema", "--compat", "full", "--report", "gitlab", s_old, s_narrow}); defer run_out_destroy(&rl)
+		rl := invoke({"schema", "diff", "--compat", "full", "--report", "gitlab", s_old, s_narrow}); defer run_out_destroy(&rl)
 		testing.expect_value(t, rl.code, 1)
 		gdoc := parse_json_doc(t, rl.stdout); defer tape.destroy_document(&gdoc)
 		testing.expect(t, json_len_at(t, &gdoc, nil) >= 2, rl.stdout)
@@ -957,11 +957,11 @@ ci_report_invalid_flag_combinations :: proc(t: ^testing.T) {
 		{"edit", "--check", "--report", "problem", ".a = 2", f},
 		{"edit", "--check", "--diff", "--report", "sarif", ".a = 2", f},
 		{"diff", "--report", "sarif", f, f},
-		{"diff", "--schema", "--report", "sarif", s, s},
+		{"schema", "diff", "--report", "sarif", s, s},
 		{"schema", "diff", "--report", "github", s, s},
-		{"diff", "--schema", "--compat", "backward", "--report", "basic", s, s},
-		{"diff", "--schema", "--compat", "backward", "--report", "problem", s, s},
-		{"diff", "--schema", "--compat", "backward", "--json", "--report", "sarif", s, s},
+		{"schema", "diff", "--compat", "backward", "--report", "basic", s, s},
+		{"schema", "diff", "--compat", "backward", "--report", "problem", s, s},
+		{"diff", "--emit-patch", "--report", "ndjson", f, f},
 		{"diff", "--compat", "backward", "--report", "sarif", f, f},
 		{"diff", "--old-schema", s, "--compat", "backward", "--report", "json", f},
 		{"check", "--filter", ".a", "--schema", s, "--report", "basic"},

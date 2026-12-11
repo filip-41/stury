@@ -69,7 +69,7 @@ batch1_help_typos_enums_and_wrapping :: proc(t: ^testing.T) {
 		args: []string,
 		want: string,
 	}{
-		{{"check", "--report", "bogus"}, "(one of lines, basic, problem, json, sarif, github, gitlab, junit)"},
+		{{"check", "--report", "bogus"}, "(one of lines, basic, problem, json, sarif, github, gitlab, junit, ndjson)"},
 		{{"--dups", "bogus", "."}, "(one of default, last, first, all, refuse)"},
 		{{"check", "--schema-draft", "bogus"}, "(one of 4, 6, 7, 2019-09, 2020-12)"},
 		{{"diff", "--compat", "bogus", "a.json", "b.json"}, "(one of backward, forward, full)"},
@@ -325,6 +325,36 @@ batch1_budgets_decompress_pins_fmt_cap_redact_facts_and_yaml :: proc(t: ^testing
 
 		rf := invoke_str({"fmt", "--from", "yaml"}, "? [a, b]: c\n"); defer run_out_destroy(&rf)
 		testing.expect_value(t, rf.code, 5)
+
+		testing.expect(t, strings.contains(rq.stderr, "collection as a key"), rq.stderr)
+		testing.expect(t, strings.contains(rf.stderr, "collection as a key"), rf.stderr)
+
+		// Multi-file check (parallel route) accepts complex keys too.
+		ck1 := write_tmp_file(t, dir, "ck1.yaml", transmute([]u8)string("? [a, b]: c\n")); defer delete(ck1)
+		ck2 := write_tmp_file(t, dir, "ck2.yaml", transmute([]u8)string("? {x: 1}: y\n")); defer delete(ck2)
+		rpar := invoke({"check", "--threads", "2", ck1, ck2}); defer run_out_destroy(&rpar)
+		testing.expect_value(t, rpar.code, 0)
+
+		// The schema path builds a document, so complex keys are refused there as in query/fmt.
+		sch_f := write_tmp_file(t, dir, "ck_schema.json", transmute([]u8)string(`{"type":"object"}`)); defer delete(sch_f)
+		rsc := invoke({"check", "--from", "yaml", "--schema", sch_f, ck1}); defer run_out_destroy(&rsc)
+		testing.expect_value(t, rsc.code, 5)
+		testing.expect(t, strings.contains(rsc.stderr, "collection as a key"), rsc.stderr)
+
+		// Record consumers build documents, so complex keys are refused there too.
+		rskip := invoke_str({"check", "--from", "yaml", "--skip-bad"}, "? [a, b]: c\n"); defer run_out_destroy(&rskip)
+		testing.expect_value(t, rskip.code, 5)
+
+		qpath := join_path(t, dir, "ck_quarantine.jsonl"); defer delete(qpath)
+		rquar := invoke_str({"check", "--from", "yaml", "--quarantine", qpath}, "? [a, b]: c\n"); defer run_out_destroy(&rquar)
+		testing.expect_value(t, rquar.code, 5)
+
+		rdups := invoke_str({"check", "--from", "yaml", "--dups", "refuse"}, "? [a, b]: c\n"); defer run_out_destroy(&rdups)
+		testing.expect_value(t, rdups.code, 5)
+
+		// `--dups last` validates natively (no document build), so complex keys still pass.
+		rdupsl := invoke_str({"check", "--from", "yaml", "--dups", "last"}, "? [a, b]: c\n"); defer run_out_destroy(&rdupsl)
+		testing.expect_value(t, rdupsl.code, 0)
 	}
 
 	// 21: `--redact` allowed on `fmt`, `edit`, and `diff` and suppresses raw source snippets on error.

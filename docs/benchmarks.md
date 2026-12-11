@@ -171,7 +171,7 @@ Measured in `bench/peer/run.py --mode full` (0 parity diffs across all 38 cases;
 | `fmt` | `fmt_json_to_toml` | `logs.json` (8.0 MiB) → TOML | **18.51** | 19.40 | `dasel` 333.49 (`18.01×`) |
 | `fmt` | `fmt_csv_to_xlsx` | `table20k.csv` (20k rows) → XLSX | **96.97** | 95.95 | — |
 | `fmt` | `fmt_csv_to_ods` | `table20k.csv` (20k rows) → ODS | **72.39** | 72.68 | — |
-| `ops` | `diff_json` | 10k-record JSON diff (`--patch`) | **12.40** | 12.92 | — |
+| `ops` | `diff_json` | 10k-record JSON diff (`--emit-patch`) | **12.40** | 12.92 | — |
 | `ops` | `schema_infer_ndjson` | `logs.ndjson` (8.0 MiB) | **11.83** | 11.80 | — |
 | `ops` | `inspect_parquet` | `table.parquet` (243k rows) | **2.07** | 1.93 | — |
 

@@ -74,7 +74,7 @@ should_init_verb_pool :: proc(opts: ^Options, alloc: runtime.Allocator) -> (use_
 		return true, 0
 	}
 	is_check := opts.command == .Check || (opts.command == .Schema && opts.schema_verb == .Check)
-	if (is_check || opts.command == .Fmt) && len(opts.files) >= 4 && !opts.unbuffered && !opts.explain && opts.budget.memory == 0 && opts.budget.steps == 0 && !paths_contain_stdin(opts.files[:]) {
+	if (is_check || opts.command == .Fmt) && len(opts.files) >= 4 && !opts.unbuffered && !opts.explain_config && opts.budget.memory == 0 && opts.budget.steps == 0 && !paths_contain_stdin(opts.files[:]) {
 		return true, 0
 	}
 	max_sz := i64(0)

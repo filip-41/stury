@@ -4,7 +4,7 @@ stury \- multi\-format data processor for JSON, YAML, TOML, dotenv, INI, HCL, XM
 CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .SH SYNOPSIS
 .B stury
-[\-bcCMnRrsSaej] [\-\-raw\-output0] [\-\-tab|\-\-indent
+[\-cCMnRrsSaej] [\-\-raw\-output0] [\-\-tab|\-\-indent
 .IR n ]
 [\-\-unbuffered] [\-\-arg
 .IR name " " value ]
@@ -49,10 +49,7 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .IR file ]
 [\-\-no\-ignore] [\-\-skip\-bad] [\-\-quarantine
 .IR file ]
-[\-\-explain] [\-\-plan\-out
-.IR file ]
-[\-\-plan\-file
-.IR file ]
+[\-\-explain]
 [\-\-threads
 .IR n ]
 [\fIformat options\fR] [\fIbudget options\fR]
@@ -154,9 +151,9 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .B stury diff
 [\-\-from
 .IR format ]
-[\-\-patch|\-\-merge\-patch] [\-\-set|\-\-position] [\-\-key
+[\-\-emit\-patch|\-\-emit\-merge\-patch] [\-\-set|\-\-position] [\-\-key
 .IR [path=]member ]
-[\-\-facts] [\-\-json]
+[\-\-facts] [\-\-report ndjson]
 .I old new
 .br
 .B stury diff
@@ -164,17 +161,17 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .IR format ]
 [\-\-compat backward|forward|full]
 [\-\-report lines|json|sarif|github|gitlab|junit]
-[\-\-json] [\-\-ranges]
+[\-\-report ndjson] [\-\-ranges]
 .I old new
 .br
-.B stury diff
-\-\-schema [\-\-compat backward|forward|full]
+.B stury schema diff
+[\-\-compat backward|forward|full]
 [\-\-report lines|json|sarif|github|gitlab|junit]
 [\-\-schema\-ref
 .IR dir ]
 [\-\-schema\-draft
 .IR d ]
-[\-\-format\-assert] [\-\-json]
+[\-\-format\-assert] [\-\-report ndjson]
 .I old new
 .br
 .B stury diff
@@ -188,7 +185,7 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .IR dir ]
 [\-\-schema\-draft
 .IR d ]
-[\-\-format\-assert] [\-\-json]
+[\-\-format\-assert] [\-\-report ndjson]
 .br
 .B stury diff
 \-\-old\-schema
@@ -319,6 +316,9 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .B stury help schema
 .I infer|sample|odin|check|diff
 .br
+.B stury help
+.I sql|jsonpath|xpath|css|json|csv|yaml|xml|html|toml|columnar|sheet
+.br
 .B stury
 \-h | \-\-help | \-V | \-\-version | \-\-build\-configuration
 .SH DESCRIPTION
@@ -412,10 +412,10 @@ YAML anchor definitions in place so referencing aliases follow.
 .B diff
 Compares two documents structurally (exiting 0 if identical, 1 if
 different).
-\fB\-\-patch\fR emits an RFC 6902 JSON Patch array.
-\fB\-\-merge\-patch\fR emits an RFC 7396 JSON Merge Patch object.
+\fB\-\-emit\-patch\fR emits an RFC 6902 JSON Patch array.
+\fB\-\-emit\-merge\-patch\fR emits an RFC 7396 JSON Merge Patch object.
 \fB\-\-shape\fR infers schemas from both files and compares their structure.
-\fB\-\-schema\fR \fIold new\fR (or \fB\-\-old\-schema\fR/\fB\-\-new\-schema\fR)
+\fBschema diff\fR \fIold new\fR (or \fBdiff \-\-old\-schema\fR/\fB\-\-new\-schema\fR)
 compares two schemas for backward/forward inclusion with counterexample
 witnesses; \fB\-\-compat backward|forward|full\fR selects the exit
 condition.
@@ -449,9 +449,9 @@ types.
 .TP
 .B schema check \fR/ \fBschema diff
 \fBschema check\fR is an alias for \fBstury check\fR.
-\fBschema diff\fR is an alias for \fBstury diff \-\-schema\fR (implies
-\fB\-\-schema\fR, so \fBstury schema diff [\-\-compat ...] \fIold new\fR
-compares two schemas directly).
+\fBschema diff\fR compares two schemas directly
+(\fBstury schema diff [\-\-compat ...] \fIold new\fR); \fBdiff
+\-\-old\-schema\fR/\fB\-\-new\-schema\fR is the explicit-file form.
 .TP
 .B config \fR[\fB\-\-check\fR|\fB\-\-json\fR]
 Prints the resolved project configuration (\fIstury.toml\fR / \fI.stury.toml\fR),
@@ -461,7 +461,8 @@ exiting 0 or 2).
 .TP
 .B serve \fR\-\-socket \fIpath\fR
 Runs a persistent line\-delimited JSON (NDJSON) server over a local Unix
-domain socket with a shared refcounted LRU cache for compiled jq, JSONPath,
+domain socket with a shared refcounted LRU cache (experimental; the
+protocol and flags may change before 1.0) for compiled jq, JSONPath,
 SQL, and schema programs (\fB\-\-max\-cache\fR, default 128; 0 disables).
 Once bound, prints \fBlistening on \fIpath\fR to standard error.
 It binds owner\-only (\fB0600\fR), refuses to clobber non\-socket paths or
@@ -490,8 +491,9 @@ Prints shell completion scripts for \fBbash\fR, \fBzsh\fR, or \fBfish\fR
 to standard output, dynamically including all formats and options.
 .TP
 .B help \fR[\fIsubcommand\fR]
-Prints top\-level, per\-subcommand, or \fBschema\fR subverb usage
-(\fBstury help schema \fIinfer|sample|odin|check|diff\fR), wrapped to
+Prints top\-level, per\-subcommand, \fBschema\fR subverb, query-mode, or
+format usage (\fBstury help schema \fIinfer|sample|odin|check|diff\fR;
+\fBstury help sql|jsonpath|xpath|css|json|csv|yaml|xml|html|toml|columnar|sheet\fR), wrapped to
 \fB$COLUMNS\fR or terminal width (default 80).
 .SH OPTIONS
 Single\-argument long options accept both \fB\-\-opt value\fR and
@@ -663,16 +665,11 @@ the schema without reading input files.
 .TP
 .B \-\-explain
 Print resolved format, framing, demand analysis, execution route, active
-hint, and routing reasons to stderr, then run normally.
+hint, and routing reasons to stderr, then run normally (queries only).
 .TP
-.BI \-\-plan\-out " file"
-Write the chosen execution plan pin as compact JSON (\fBroute\fR,
-\fBframing\fR, \fBparallel\fR, \fBhint\fR, \fBdemand_kind\fR,
-\fBformat\fR) to \fIfile\fR.
-.TP
-.BI \-\-plan\-file " file"
-Verify that the chosen execution plan matches the JSON pin in \fIfile\fR
-(thread\-agnostic across \fB\-\-threads\fR); exit 1 on mismatch without executing.
+.B \-\-explain\-config
+Print the active config path/root and per-file matched rules to stderr
+(\fBcheck\fR and \fBfmt\fR only).
 .TP
 .B \-\-skip\-bad
 In filter runs and \fBcheck\fR, report and skip bad records, continue
@@ -712,12 +709,12 @@ unescaped scalar text in XML and HTML).
 Output options for CSV, TSV, and plain DSV (\fB\-\-out\-no\-header\fR also
 suppresses the header row of \fB\-\-to table\fR).
 .TP
-\fB\-\-yaml\-schema\fR \fIcore|json|failsafe|1.1\fR, \fB\-\-merge\-keys\fR
+\fB\-\-yaml\-schema\fR \fIcore|json|failsafe|1.1\fR
 YAML schema dialect for YAML input or output (\fB\-\-to yaml\fR,
 default \fBcore\fR; \fB1.1\fR enables YAML 1.1 booleans,
 legacy octal, \fB0b\fR binary, numeric underscores, timestamps,
-and automatic \fB<<\fR merge keys, skipping sexagesimal), and explicit
-\fB<<\fR merge key expansion.
+and automatic \fB<<\fR merge keys, skipping sexagesimal). Explicit
+\fB<<\fR merge key expansion is selected with \fB\-\-from yaml:merge\fR.
 .TP
 \fB\-\-xml\-arrays\fR \fIauto|always|schema\fR, \fB\-\-root\fR \fIname\fR, \fB\-\-xinclude\fR, \fB\-\-xinclude\-base\fR \fIdir\fR, \fB\-\-unread\-entities\fR
 XML options: repeated\-element array normalization (\fBschema\fR requires
@@ -782,8 +779,8 @@ previews structural and fact changes without writing the edited document.
 Mutually exclusive with \fB\-i\fR/\fB\-\-in\-place\fR and structured CI
 \fB\-\-report\fR formats.
 .TP
-\fB\-\-patch\fR, \fB\-\-merge\-patch\fR, \fB\-\-set\fR, \fB\-\-position\fR, \fB\-\-key\fR \fI[path=]member\fR, \fB\-\-facts\fR, \fB\-\-json\fR, \fB\-\-shape\fR, \fB\-\-compat\fR \fImode\fR
-Options for \fBdiff\fR (and RFC 6902 \fB\-\-patch\fR / RFC 7396 \fB\-\-merge\-patch\fR
+\fB\-\-emit\-patch\fR, \fB\-\-emit\-merge\-patch\fR, \fB\-\-set\fR, \fB\-\-position\fR, \fB\-\-key\fR \fI[path=]member\fR, \fB\-\-facts\fR, \fB\-\-report ndjson\fR, \fB\-\-shape\fR, \fB\-\-compat\fR \fImode\fR
+Options for \fBdiff\fR (and RFC 6902 \fB\-\-patch FILE\fR / RFC 7396 \fB\-\-merge\-patch FILE\fR
 for \fBedit\fR; XML and HTML attributes are compared by default
 and render as \fB.&attr\fR; \fB\-\-facts\fR adds comments, tags, and
 anchors, and also reports dropped facts in \fBfmt\fR).
@@ -793,7 +790,7 @@ JSON Schema, SQL DDL, XML Schema (XSD), and DTD validation, comparison,
 and CI\-native reporting options (\fBjson\fR, SARIF v2.1.0 \fBsarif\fR,
 GitHub Actions \fBgithub\fR, GitLab Code Quality \fBgitlab\fR, and
 JUnit XML \fBjunit\fR across \fBcheck\fR, \fBdiff \-\-compat\fR,
-\fBfmt \-\-check\fR, and \fBedit \-\-check\fR).
+\fBfmt \-\-check\fR, and \fBedit \-\-check\fR); \fB\-\-report ndjson\fR is diff-only.
 .TP
 \fB\-\-ranges\fR, \fB\-\-count\fR \fIn\fR, \fB\-\-seed\fR \fIn\fR, \fB\-\-invalid\fR, \fB\-\-comments\fR, \fB\-\-package\fR \fIname\fR
 Options for \fBschema infer\fR / \fBdiff \-\-shape\fR (\fB\-\-ranges\fR),
@@ -824,7 +821,7 @@ in the same directory).
 Use \fB\-\-config\fR \fIFILE\fR (or \fBSTURY_CONFIG\fR) to load an explicit
 path, \fB\-\-no\-config\fR to disable discovery, \fB\-\-no\-baseline\fR to
 bypass \fI[check].baseline\fR for one run, \fB\-\-baseline\-root\fR \fIDIR\fR
-to override the path root for baselines and CI reports, \fB\-\-explain\fR on
+to override the path root for baselines and CI reports, \fB\-\-explain\-config\fR on
 \fBcheck\fR/\fBfmt\fR to inspect matched rules, and \fBstury config\fR
 [\fB\-\-check\fR|\fB\-\-json\fR] to inspect or validate the active config.
 When a config is loaded and stdin is a terminal or \fI/dev/null\fR,
