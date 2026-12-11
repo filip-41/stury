@@ -18,7 +18,7 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .IR file ]
 [\-L
 .IR dir ]
-[\-\-seq] [\-\-stream|\-\-stream\-errors] [\-\-jsonpath|\-\-sql|\-\-xpath [\-\-xpath\-ns
+[\-\-seq] [\-\-stream] [\-\-stream\-errors] [\-\-repl] [\-\-jsonpath|\-\-sql|\-\-xpath [\-\-xpath\-ns
 .IR p=uri ]...|\-\-css]
 [\-\-from
 .IR format ]
@@ -26,6 +26,7 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .IR format ]
 [\-\-root
 .IR name ]
+[\-\-with\-attrs]
 [\-\-xinclude [\-\-xinclude\-base
 .IR dir ]]
 [\-\-compress
@@ -41,15 +42,21 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 [\-\-encoding\-lossy]
 [\-\-dups
 .IR policy ]
-[\-\-where] [\-\-with
+[\-\-where] [\-\-path\-out
+.IR dialect ]
+[\-\-with
 .IR name=[format:]path ]
-[\-\-follow] [\-\-each] [\-\-no\-filename] [\-g|\-\-glob
+[\-\-follow] [\-\-sample
+.IR n
+[\-\-seed
+.IR n ]]
+[\-\-each] [\-\-no\-filename] [\-g|\-\-glob
 .IR pat ]...
 [\-\-files\-from
 .IR file ]
 [\-\-no\-ignore] [\-\-skip\-bad] [\-\-quarantine
 .IR file ]
-[\-\-explain]
+[\-\-explain|\-\-explain\-analyze]
 [\-\-threads
 .IR n ]
 [\fIformat options\fR] [\fIbudget options\fR]
@@ -68,7 +75,9 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .IR dir ]
 [\-\-schema\-draft
 .IR d ]
-[\-\-format\-assert] [\-\-max\-errors
+[\-\-format\-assert] [\-\-no\-format
+.IR name[,...] ]...
+[\-\-max\-errors
 .IR n ]
 [\-\-redact
 .IR /ptr ]]
@@ -100,7 +109,9 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .IR dir ]
 [\-\-schema\-draft
 .IR d ]
-[\-\-format\-assert] [\-\-max\-errors
+[\-\-format\-assert] [\-\-no\-format
+.IR name[,...] ]...
+[\-\-max\-errors
 .IR n ]
 [\-\-report lines|problem|json|sarif|github|gitlab|junit]
 [\-\-baseline
@@ -112,10 +123,14 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .IR format ]
 [\-\-to
 .IR format ]
-[\-\-xml\-arrays auto|always|schema] [\-\-dups
+[\-\-xml\-arrays auto|always|schema] [\-\-with\-attrs] [\-\-dups
 .IR policy ]
 [\-\-schema
 .IR file ]
+[\-\-no\-format
+.IR name[,...] ]...
+[\-\-range
+.IR L:C\-L:C ]
 [\-i|\-\-in\-place|\-\-check|\-d|\-\-diff]
 [\-\-report lines|json|sarif|github|gitlab|junit]
 [\-c|\-\-indent
@@ -131,7 +146,9 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .B stury edit
 [\-\-from
 .IR format |\-\-seq|\-R]
-[\-s] [\-\-reflow] [\-\-edit\-anchors] [\-i|\-\-in\-place|\-\-check|\-d|\-\-diff]
+[\-s] [\-\-reflow] [\-\-edit\-anchors] [\-\-edit\-docs
+.IR spec ]
+[\-i|\-\-in\-place|\-\-check|\-d|\-\-diff]
 [\-\-report lines|json|sarif|github|gitlab|junit]
 [\-c|\-\-indent
 .IR n |\-\-tab]
@@ -171,7 +188,9 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .IR dir ]
 [\-\-schema\-draft
 .IR d ]
-[\-\-format\-assert] [\-\-report ndjson]
+[\-\-format\-assert] [\-\-no\-format
+.IR name[,...] ]...
+[\-\-report ndjson]
 .I old new
 .br
 .B stury diff
@@ -185,7 +204,9 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .IR dir ]
 [\-\-schema\-draft
 .IR d ]
-[\-\-format\-assert] [\-\-report ndjson]
+[\-\-format\-assert] [\-\-no\-format
+.IR name[,...] ]...
+[\-\-report ndjson]
 .br
 .B stury diff
 \-\-old\-schema
@@ -194,7 +215,8 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .IR dir ]
 [\-\-schema\-draft
 .IR d ]
-[\-\-format\-assert]
+[\-\-format\-assert] [\-\-no\-format
+.IR name[,...] ]...
 .I data
 .br
 .B stury diff
@@ -205,7 +227,8 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .IR dir ]
 [\-\-schema\-draft
 .IR d ]
-[\-\-format\-assert]
+[\-\-format\-assert] [\-\-no\-format
+.IR name[,...] ]...
 .br
 .B stury inspect
 [\-\-from
@@ -254,7 +277,9 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .IR n ]
 [\-\-seed
 .IR n ]
-[\-\-invalid] [\-\-comments] [\-\-format\-assert] [\-\-schema\-ref
+[\-\-invalid] [\-\-comments] [\-\-format\-assert] [\-\-no\-format
+.IR name[,...] ]...
+[\-\-schema\-ref
 .IR dir ]
 [\-\-schema\-draft
 .IR d ]
@@ -268,7 +293,9 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .IR format ]
 [\-\-package
 .IR name ]
-[\-\-format\-assert] [\-\-schema\-ref
+[\-\-format\-assert] [\-\-no\-format
+.IR name[,...] ]...
+[\-\-schema\-ref
 .IR dir ]
 [\-\-schema\-draft
 .IR d ]
@@ -302,7 +329,9 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .IR dir ]
 [\-\-schema\-draft
 .IR d ]
-[\-\-format\-assert] [\-L
+[\-\-format\-assert] [\-\-no\-format
+.IR name[,...] ]...
+[\-L
 .IR dir ]...
 [\-\-config
 .IR file |\-\-no\-config]
@@ -354,12 +383,16 @@ Validates every input without running a filter and prints nothing on
 success.
 An empty, whitespace\-only, or BOM\-only single\-document JSON input exits 5 (\fBempty input\fR),
 while framed streams (\fBndjson\fR, \fB\-\-seq\fR) validly contain zero records.
-except under \-\-seq where zero records pass.
 With \fB\-\-schema\fR \fIfile\fR, checks each input against a JSON Schema
 (Drafts 4, 6, 7, 2019\-09, 2020\-12, authored in JSON, YAML, or TOML),
 SQL DDL (\fB.sql\fR/\fB.ddl\fR), W3C XML Schema 1.0/1.1 subset (\fB.xsd\fR or
 \fB.xml\fR/stdin with \fB<xs:schema>\fR), or XML DTD (\fB.dtd\fR or
 \fB.xml\fR/stdin with an internal \fB<!DOCTYPE [...]>\fR subset).
+\fB\-\-schema\-ref\fR \fIdir\fR indexes \fB$id\fR/\fB$anchor\fR declarations
+across \fIdir\fR for offline \fB$ref\fR resolution (reporting the full
+resolution chain on failure), \fBanyOf\fR/\fBoneOf\fR failures report the
+closest failing branch (\fBbest_match\fR), and repeatable
+\fB\-\-no\-format\fR \fIname[,...]\fR exempts listed JSON Schema formats.
 XML validation against XSD/DTD enforces typed XML attributes, child\-element
 order for \fBxs:sequence\fR and DTD content models, XSD scalar types,
 single and repeated child elements, and prefixed \fBtargetNamespace\fR
@@ -389,8 +422,15 @@ or baseline load/compile errors exit 2.
 .B fmt
 Reformats inputs or transcodes them with \fB\-\-to\fR.
 Without \fB\-\-to\fR, writes each file back in its own format.
+With \fB\-\-range\fR \fIL:C\-L:C\fR (1\-based line:col, half\-open end),
+formats only the minimal syntax node(s) covering the range on stdin or files
+and splices them back while leaving surrounding bytes untouched (emitting
+\fBfmt.range\fR under structured CI \fB\-\-report\fR on invalid/unsupported
+ranges).
 With \fB\-\-schema\fR \fIfile\fR, validates every input or record before
-writing any output.
+writing any output (honoring \fB\-\-no\-format\fR).
+With \fB\-\-with\-attrs\fR, materializes XML/HTML attributes as \fB@attr\fR
+keys (and \fB#text\fR for attributed scalar elements) without drop warnings.
 Single\-document targets (\fBtoml\fR, \fBxml\fR, \fBhtml\fR) refuse
 multiple documents on stdout; use \fB\-i\fR/\fB\-\-in\-place\fR to format
 multiple files.
@@ -399,13 +439,26 @@ multiple files.
 Applies a jq filter to each input and splices changes back into the
 original bytes, preserving untouched formatting, key/number spellings, and
 comments.
-Single\-document formats require exactly one output; framed formats
-(NDJSON, \-\-seq, CSV/TSV, \-R lines, multi\-doc YAML, CBOR/MessagePack)
-edit record by record (\fBempty\fR drops a record, multiple outputs insert
-records, \fB\-s\fR passes the record array).
+Single\-document formats require exactly one output; multi\-document streams
+(YAML \fB\-\-\-\fR, concatenated JSON/JSONC/JSON5, CBOR/MessagePack) enforce
+a 1\-to\-1 document invariant by default (use \fB\-\-edit\-docs\fR \fIN\fR or
+\fIA\-B,C\fR to edit only selected 0\-based documents while leaving others
+untouched, or \fB\-\-edit\-docs all\fR to allow dropping/expanding documents);
+line/row framed streams (NDJSON, \-\-seq, CSV/TSV, \-R lines) edit record by
+record (\fBempty\fR drops a record, multiple outputs insert records, \fB\-s\fR
+passes the record array).
+Markdown (\fB.md\fR/\fB.markdown\fR) YAML (\fB\-\-\-\fR/\fB...\fR) and TOML
+(\fB+++\fR) frontmatter blocks are edited losslessly (including
+\fB\-\-patch\fR/\fB\-\-merge\-patch\fR) while preserving body bytes verbatim.
+Comment facts (\fB.@comment\fR/\fB.@head_comment\fR,
+\fB.@inline_comment\fR, \fB.@foot_comment\fR) support lossless editing
+across YAML, TOML, JSONC, JSON5, dotenv, INI, and HCL, and
+\fBdate("...")\fR constructs native TOML date/time literals.
 Pass \fB\-\-reflow\fR to allow reformatting containers when an edit
-conflicts with the original layout, or \fB\-\-edit\-anchors\fR to edit
-YAML anchor definitions in place so referencing aliases follow.
+conflicts with the original layout or to unshare YAML aliases (reporting
+\fBstury: note\fR on stderr and \fB# unshared ...\fR under \fB\-\-diff\fR),
+or \fB\-\-edit\-anchors\fR to edit YAML anchor definitions in place so
+referencing aliases follow.
 \fB\-\-to\fR is supported with \fB\-\-patch\fR and \fB\-\-merge\-patch\fR
 (for jq filter edits, each file is written in its own format).
 .TP
@@ -461,13 +514,16 @@ exiting 0 or 2).
 .TP
 .B serve \fR\-\-socket \fIpath\fR
 Runs a persistent line\-delimited JSON (NDJSON) server over a local Unix
-domain socket with a shared refcounted LRU cache (experimental; the
-protocol and flags may change before 1.0) for compiled jq, JSONPath,
-SQL, and schema programs (\fB\-\-max\-cache\fR, default 128; 0 disables).
+domain socket (Unix) or named pipe (Windows; \fB\\\\.\\pipe\\<name>\fR,
+auto\-normalizing plain names/paths) with a shared refcounted LRU cache
+(experimental; the protocol and flags may change before 1.0) for compiled jq,
+JSONPath, SQL, and schema programs (\fB\-\-max\-cache\fR, default 128; 0
+disables).
 Once bound, prints \fBlistening on \fIpath\fR to standard error.
-It binds owner\-only (\fB0600\fR), refuses to clobber non\-socket paths or
-active listeners, and unlinks cleanly on \fBSIGINT\fR/\fBSIGTERM\fR or
-\fB\-\-idle\-timeout\fR.
+It binds owner\-only (\fB0600\fR on Unix; current\-user DACL plus
+\fBPIPE_REJECT_REMOTE_CLIENTS\fR on Windows), refuses to clobber non\-socket
+paths or active listeners on Unix, and cleans up on \fBSIGINT\fR/\fBSIGTERM\fR
+or \fB\-\-idle\-timeout\fR.
 Server limits default to \fB\-\-max\-request\-bytes\fR 16 MiB,
 \fB\-\-request\-timeout\fR 10000 ms (per\-request evaluation timeout returning
 \fBTIMEOUT\fR; 0 disables),
@@ -528,8 +584,11 @@ Without \fB\-\-from\fR, each named file's extension picks the format
 \fB.arrow\fR/\fB.feather\fR/\fB.ipc\fR, \fB.arrows\fR,
 \fB.parquet\fR/\fB.pq\fR/\fB.parq\fR, \fB.xlsx\fR, \fB.ods\fR, after stripping optional
 compression suffixes \fB.gz\fR, \fB.zst\fR, \fB.zlib\fR, \fB.lz4\fR,
-\fB.bz2\fR, or \fB.xz\fR for transparent decompression); stdin and
-unrecognized extensions default to \fBjson\fR.
+\fB.bz2\fR, or \fB.xz\fR for transparent decompression); for stdin and
+extensionless or unrecognized\-extension files, stury probes up to 8 KiB
+to auto\-detect binary magic and unambiguous non\-JSON formats (XML, HTML,
+YAML, TOML) while keeping valid or broken JSON as \fBjson\fR
+(\fB\-\-explain\fR notes \fBdetected <fmt> (probed)\fR).
 .TP
 .BI "\-\-to " format
 Select output format.
@@ -545,7 +604,11 @@ stdout is a terminal, and \fB\-\-to ndjson\fR refuses \fB\-\-tab\fR or
 .TP
 .B \-\-seq
 Read and write RFC 7464 JSON text sequences (0x1E\-delimited records).
-Applies to JSON inputs only.
+Applies to JSON input and JSON output only (combining \fB\-\-seq\fR with
+non\-JSON \fB\-\-to\fR formats exits 2, suggesting
+\fB\-\-from json\-seq \-\-to FMT\fR), and requires non\-empty input to start
+with ASCII RS (0x1E) after optional UTF\-8 BOM/whitespace (exits 2 unless
+\fB\-\-skip\-bad\fR or \fB\-\-stream\-errors\fR is set).
 .TP
 .BI \-\-dups " policy"
 Duplicate object/map key handling: \fBdefault\fR, \fBlast\fR, \fBfirst\fR,
@@ -556,8 +619,10 @@ Format boundaries: \fBparquet\fR, \fBarrow\fR, \fBarrow:stream\fR,
 splice\-edited by \fBedit\fR); \fBfmt \-\-to parquet\fR preserves the
 source Parquet schema; Arrow dictionary batches are not supported; XML and
 HTML attributes drop when converting to JSON (both \fBfmt\fR and query
-conversions note dropped attributes on stderr; pass \fB\-\-facts\fR to
-report all dropped facts or project with \fB.&attr\fR/\fB.@attrs\fR); YAML
+mode note dropped attributes on stderr when \fB\-\-with\-attrs\fR is
+omitted; pass \fB\-\-with\-attrs\fR to materialize \fB@attr\fR/\fB#text\fR
+without drop warnings, \fB\-\-facts\fR to report all dropped facts, or
+project with \fB.&attr\fR/\fB.@attrs\fR); YAML
 complex collection keys pass \fBcheck\fR while DOM/query require scalar
 keys and cyclic aliases are refused; and streaming is record\-level rather
 than arbitrary single\-document input streaming.
@@ -601,6 +666,11 @@ Disable SQL quoted file URI table loads (\fBFROM 'file.json'\fR) in direct
 Uniformly reservoir\-sample \fIn\fR records (\fIn\fR >= 1) in original input
 order (skipping unchosen framed records without parsing); \fB\-\-seed\fR sets
 a deterministic PRNG seed for \fB\-\-sample\fR and \fBschema sample\fR.
+Records are validated before reservoir admission so bad records exit 5
+without \fB\-\-skip\-bad\fR, reach \fB\-\-quarantine\fR without poisoning
+the reservoir, and print skipped summaries with exit 5 under
+\fB\-\-skip\-bad\fR.
+Cannot combine with \fB\-\-where\fR or \fB\-\-path\-out\fR.
 .TP
 .B \-\-xpath\fR, \fB\-\-xpath\-ns \fIprefix=uri\fR
 Evaluate a W3C XPath 1.0 query over XML, HTML, or any parsed document.
@@ -621,14 +691,36 @@ May be repeated.
 Prefix each output value with its source provenance (\fIfile:line:col: \fR
 for text formats, \fIfile:byte N: \fR for binary formats, plus the
 normalized path under \fB\-\-jsonpath\fR).
+Supported across all five query modes (\fBjq\fR, \fB\-\-jsonpath\fR,
+\fB\-\-sql\fR, \fB\-\-xpath\fR, \fB\-\-css\fR); computed values fall back to
+record\-level origin (\fIfile:line:col (computed): \fR) with an
+\fB\-\-explain\fR fallback note.
+Refused with \fB\-\-sample\fR, \fB\-\-repl\fR, and non\-JSON \fB\-\-to\fR
+targets.
+.TP
+.BI \-\-path\-out " jq|jsonpath|xpath|css"
+Emit each matched value's origin path in the chosen query dialect,
+standalone or combined with \fB\-\-where\fR, across all five query modes.
+Refused with \fB\-\-sample\fR, \fB\-\-repl\fR, and non\-JSON \fB\-\-to\fR
+targets.
 .TP
 .B \-\-follow
-Live\-tail a single growing record\-framed file (\fBndjson\fR, \fBjson\fR,
-\fB\-\-seq\fR, \fBcsv\fR, \fBtsv\fR, \fBplain\fR, \fB\-R\fR, \fByaml\fR,
-\fBcbor\fR, \fBmsgpack\fR), holding incomplete trailing records until
-completed, handling truncation and log rotation, and flushing output
-before waiting.
-Implies \fB\-\-unbuffered\fR and \fB\-\-skip\-bad\fR.
+Live\-tail one or more growing record\-framed files, directories, or glob
+patterns (\fBndjson\fR, \fBjson\fR, \fB\-\-seq\fR, \fBcsv\fR, \fBtsv\fR,
+\fBplain\fR, \fB\-R\fR, \fByaml\fR, \fBcbor\fR, \fBmsgpack\fR), holding
+incomplete trailing records until completed, dynamically discovering new
+matching files, handling truncation, log rotation/rename\-reopen, and
+deletion draining, printing source\-switch notices on stderr, and flushing
+output before waiting.
+Implies \fB\-\-unbuffered\fR and \fB\-\-skip\-bad\fR, and supports
+\fB\-\-stream\-errors\fR.
+.TP
+.B \-\-repl
+Interactive TTY\-gated pipeline REPL for \fBjq\fR, \fB\-\-jsonpath\fR, and
+\fB\-\-sql\fR filters over piped or file input with an in\-session compile
+cache, supporting \fB:help\fR/\fB:h\fR, \fB:filter\fR, \fB:cache\fR, and
+\fB:quit\fR/\fB:q\fR (or EOF), and emitting the final successful output to
+stdout on clean exit.
 .TP
 .B \-\-each
 Run the query independently on each file and prefix each output line with
@@ -667,6 +759,13 @@ the schema without reading input files.
 Print resolved format, framing, demand analysis, execution route, active
 hint, and routing reasons to stderr, then run normally (queries only).
 .TP
+.B \-\-explain\-analyze
+Implies \fB\-\-explain\fR and appends runtime execution actuals
+(\fBbytes_in\fR, \fBbytes_scanned\fR, \fBnodes_built\fR,
+\fBrecords_scanned\fR, \fBrecords_matched\fR, \fBrows_pruned\fR,
+\fBelapsed_ms\fR, and any fallback reason) to stderr, plus an
+\fB"analyze"\fR section when writing \fB\-\-plan\-out\fR.
+.TP
 .B \-\-explain\-config
 Print the active config path/root and per-file matched rules to stderr
 (\fBcheck\fR and \fBfmt\fR only).
@@ -675,12 +774,22 @@ Print the active config path/root and per-file matched rules to stderr
 In filter runs and \fBcheck\fR, report and skip bad records, continue
 processing, print a summary count to stderr, and exit 5 if any record
 failed.
-Cannot combine with \fB\-\-stream\-errors\fR.
+Cannot combine with \fB\-\-stream \-\-stream\-errors\fR (standalone
+\fB\-\-stream\-errors\fR combines with \fB\-\-skip\-bad\fR).
+.TP
+.B \-\-stream\-errors
+Without \fB\-\-stream\fR, combines with \fB\-\-skip\-bad\fR,
+\fB\-\-follow\fR, \fB\-\-sample\fR, \fB\-\-quarantine\fR, and framed
+NDJSON/\fB\-\-seq\fR inputs to emit in\-band structured
+\fB{record, at, text, problem}\fR envelopes on stdout for bad records.
+With \fB\-\-stream\fR, emits jq\-compatible error events (and conflicts with
+\fB\-\-skip\-bad\fR/\fB\-\-quarantine\fR).
 .TP
 .BI \-\-quarantine " file"
 Implies \fB\-\-skip\-bad\fR.
 Writes each rejected record (parse or schema failure) as a JSONL object to
-\fIfile\fR.
+\fIfile\fR, slicing only the bad record and capping \fB"text"\fR at 64 KiB
+(\fB"truncated": true\fR on oversized records).
 In \fBcheck \-\-schema \-\-quarantine\fR, valid records pass through to
 stdout.
 .TP
@@ -703,7 +812,8 @@ across all \fB\-\-report\fR formats and exits 0 if no new findings remain;
 .TP
 \fB\-\-delimiter\fR \fIc\fR, \fB\-\-comment\fR \fIc\fR, \fB\-\-no\-header\fR, \fB\-\-infer\fR, \fB\-\-ragged\fR, \fB\-\-lazy\-quotes\fR
 Input options for CSV, TSV, and plain DSV (\fB\-\-infer\fR also types
-unescaped scalar text in XML and HTML).
+unescaped scalar text in XML and HTML, and paired with \fB\-\-facts\fR
+labels inferred scalar types).
 .TP
 \fB\-\-out\-delimiter\fR \fIc\fR, \fB\-\-out\-comment\fR \fIc\fR, \fB\-\-out\-no\-header\fR, \fB\-\-crlf\fR, \fB\-\-grow\-header\fR
 Output options for CSV, TSV, and plain DSV (\fB\-\-out\-no\-header\fR also
@@ -716,17 +826,22 @@ legacy octal, \fB0b\fR binary, numeric underscores, timestamps,
 and automatic \fB<<\fR merge keys, skipping sexagesimal). Explicit
 \fB<<\fR merge key expansion is selected with \fB\-\-from yaml:merge\fR.
 .TP
-\fB\-\-xml\-arrays\fR \fIauto|always|schema\fR, \fB\-\-root\fR \fIname\fR, \fB\-\-xinclude\fR, \fB\-\-xinclude\-base\fR \fIdir\fR, \fB\-\-unread\-entities\fR
-XML options: repeated\-element array normalization (\fBschema\fR requires
-\fB\-\-schema\fR), \fB\-\-root\fR \fIname\fR wrapping XML output in
-\fB<\fIname\fB>...</\fIname\fB>\fR, sandboxed W3C XInclude 1.0 expansion
-(\fB\-\-xinclude\fR, anchored to the input directory or \fB\-\-xinclude\-base\fR;
-URI schemes and symlink escapes are forbidden without fallback), and undeclared
-entity handling.
+\fB\-\-xml\-arrays\fR \fIauto|always|schema\fR, \fB\-\-with\-attrs\fR, \fB\-\-root\fR \fIname\fR, \fB\-\-xinclude\fR, \fB\-\-xinclude\-base\fR \fIdir\fR, \fB\-\-unread\-entities\fR
+XML/HTML options: repeated\-element array normalization (\fBschema\fR
+requires \fB\-\-schema\fR), \fB\-\-with\-attrs\fR (query and \fBfmt\fR) to
+materialize XML/HTML attributes as \fB@attr\fR keys (and \fB#text\fR for
+attributed scalar elements) without drop warnings, \fB\-\-root\fR
+\fIname\fR wrapping XML output in \fB<\fIname\fB>...</\fIname\fB>\fR,
+sandboxed W3C XInclude 1.0 expansion (\fB\-\-xinclude\fR, anchored to the
+input directory or \fB\-\-xinclude\-base\fR; URI schemes and symlink
+escapes are forbidden without fallback), and undeclared entity handling.
 .TP
 .B \-\-non\-finite
 Tolerate \fBNaN\fR, \fBInfinity\fR, and \fB\-Infinity\fR tokens in JSON and
-JSONC input.
+JSONC input, and allow emitting non\-finite floats from JSON5/YAML/CBOR/etc.
+to JSON output (without \fB\-\-non\-finite\fR, query mode refuses
+non\-finite JSON output values with exit 5 and RFC 6901 pointer, matching
+\fBfmt\fR).
 .TP
 \fB\-\-compress\fR \fInone|gz|zst|lz4|auto\fR, \fB\-\-compress\-level\fR \fI1..9\fR, \fB\-\-decompress\fR \fIauto|none|gz|zst|zlib|lz4|bz2|xz\fR, \fB\-\-zstd\-dict\fR \fIfile\fR
 Output compression (default \fBnone\fR; refuses writing compressed binary bytes
@@ -766,16 +881,22 @@ on a terminal unless \fB\-\-yes\fR is set).
 In \fBfmt\fR and \fBedit\fR, write nothing to stdout, name files that would
 change on stderr, and exit 1 if any would change.
 .TP
-.B \-\-reflow\fR, \fB\-\-edit\-anchors\fR, \fB\-d\fR, \fB\-\-diff
-In \fBfmt\fR: \fB\-d\fR/\fB\-\-diff\fR prints a POSIX unified diff to
-stdout without modifying files (exits 0 alone, or 1 when combined with
-\fB\-\-check\fR).
+.B \-\-range\fR \fIL:C\-L:C\fR, \fB\-\-reflow\fR, \fB\-\-edit\-anchors\fR, \fB\-\-edit\-docs\fR \fIspec\fR, \fB\-d\fR, \fB\-\-diff\fR
+In \fBfmt\fR: \fB\-\-range\fR \fIL:C\-L:C\fR formats only the minimal
+syntax node(s) covering the 1\-based line:col half\-open range while leaving
+surrounding bytes untouched; \fB\-d\fR/\fB\-\-diff\fR prints a POSIX unified
+diff to stdout without modifying files (exits 0 alone, or 1 when combined
+with \fB\-\-check\fR).
 In \fBedit\fR: \fB\-\-reflow\fR permits container reformatting on layout
 conflicts and unshares YAML anchors/aliases so only the edited path
-changes while other aliases keep the original value; \fB\-\-edit\-anchors\fR
-edits YAML anchor definitions in place so referencing aliases and
-\fB<<\fR merge keys follow the change; \fB\-d\fR/\fB\-\-diff\fR
-previews structural and fact changes without writing the edited document.
+changes while other aliases keep the original value (reporting
+\fBstury: note\fR on stderr and \fB# unshared ...\fR under \fB\-\-diff\fR);
+\fB\-\-edit\-anchors\fR edits YAML anchor definitions in place so
+referencing aliases and \fB<<\fR merge keys follow the change;
+\fB\-\-edit\-docs\fR selects 0\-based multi\-doc targets (\fIN\fR,
+\fIA\-B,C\fR, or \fBall\fR to allow doc\-count changes);
+\fB\-d\fR/\fB\-\-diff\fR previews structural and fact changes without
+writing the edited document.
 Mutually exclusive with \fB\-i\fR/\fB\-\-in\-place\fR and structured CI
 \fB\-\-report\fR formats.
 .TP
@@ -785,12 +906,18 @@ for \fBedit\fR; XML and HTML attributes are compared by default
 and render as \fB.&attr\fR; \fB\-\-facts\fR adds comments, tags, and
 anchors, and also reports dropped facts in \fBfmt\fR).
 .TP
-\fB\-\-schema\fR \fIfile\fR, \fB\-\-old\-schema\fR \fIfile\fR, \fB\-\-new\-schema\fR \fIfile\fR, \fB\-\-schema\-ref\fR \fIdir\fR, \fB\-\-schema\-draft\fR \fId\fR, \fB\-\-format\-assert\fR, \fB\-\-max\-errors\fR \fIn\fR, \fB\-\-report\fR \fIlines|basic|problem|json|sarif|github|gitlab|junit\fR
+\fB\-\-schema\fR \fIfile\fR, \fB\-\-old\-schema\fR \fIfile\fR, \fB\-\-new\-schema\fR \fIfile\fR, \fB\-\-schema\-ref\fR \fIdir\fR, \fB\-\-schema\-draft\fR \fId\fR, \fB\-\-format\-assert\fR, \fB\-\-no\-format\fR \fIname[,...]\fR, \fB\-\-max\-errors\fR \fIn\fR, \fB\-\-report\fR \fIlines|basic|problem|json|sarif|github|gitlab|junit\fR
 JSON Schema, SQL DDL, XML Schema (XSD), and DTD validation, comparison,
 and CI\-native reporting options (\fBjson\fR, SARIF v2.1.0 \fBsarif\fR,
 GitHub Actions \fBgithub\fR, GitLab Code Quality \fBgitlab\fR, and
 JUnit XML \fBjunit\fR across \fBcheck\fR, \fBdiff \-\-compat\fR,
-\fBfmt \-\-check\fR, and \fBedit \-\-check\fR); \fB\-\-report ndjson\fR is diff-only.
+\fBfmt \-\-check\fR, and \fBedit \-\-check\fR); \fB\-\-report ndjson\fR is
+diff\-only.
+\fB\-\-schema\-ref\fR indexes \fB$id\fR/\fB$anchor\fR declarations across
+\fIdir\fR, \fBanyOf\fR/\fBoneOf\fR reports the closest failing branch
+(\fBbest_match\fR), and repeatable \fB\-\-no\-format\fR exempts specific
+JSON Schema formats across \fBcheck\fR, \fBschema\fR, \fBdiff\fR,
+\fBfmt\fR, and \fBserve\fR.
 .TP
 \fB\-\-ranges\fR, \fB\-\-count\fR \fIn\fR, \fB\-\-seed\fR \fIn\fR, \fB\-\-invalid\fR, \fB\-\-comments\fR, \fB\-\-package\fR \fIname\fR
 Options for \fBschema infer\fR / \fBdiff \-\-shape\fR (\fB\-\-ranges\fR),
@@ -945,8 +1072,11 @@ are \fBfalse\fR); computed \fB\-0.0\fR renders as \fB\-0\fR (input
 Binary strings from CBOR, MessagePack, and YAML \fB!!binary\fR have native
 \fBtype == "bytes"\fR and serialize to JSON as base64.
 .IP \(bu 2
-Path steps \fB{"fact": "..."}\fR (shorthand \fB.@comment\fR, \fB.&attr\fR)
-read and edit node metadata facts.
+Path steps \fB{"fact": "..."}\fR (shorthand \fB.@comment\fR/\fB.@head_comment\fR,
+\fB.@inline_comment\fR, \fB.@foot_comment\fR, \fB.&attr\fR) read and edit
+node metadata facts; built\-in variables \fB$DOCINDEX\fR, \fB$FILEINDEX\fR,
+and \fB$FILENAME\fR expose multi\-document/multi\-file context; and
+\fBdate("...")\fR constructs native TOML date/time literals.
 .IP \(bu 2
 \fBlimit\fR and \fBskip\fR validate that their count is numeric eagerly,
 and update bodies destructuring with \fB?//\fR evaluate cleanly.

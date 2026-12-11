@@ -1,6 +1,6 @@
 # C API (`libstury`)
 
-`src/capi/stury.h` exposes a C99/C11/C\+\+11 ABI for the `stury` engine across all supported formats, with caller owned arenas and no mutable global state. It covers validation, document inspection, cross format conversion, lossless overlay editing, JSON Schema checks, jq/JSONPath/SQL/XPath queries, streaming HTML rewriting, and Zstandard compression.
+`src/capi/stury.h` exposes a C99/C11/C\+\+11 ABI for the `stury` engine across all supported formats, with caller owned arenas and no mutable global state. It covers validation, document inspection, cross format conversion, range formatting, lossless overlay editing, JSON Schema checks, jq/JSONPath/SQL/XPath queries, streaming HTML rewriting, and Zstandard compression.
 
 ## Building `libstury`
 
@@ -41,7 +41,7 @@ uint32_t    stury_abi_version(void); /* returns STURY_ABI_VERSION (1) */
 `libstury` holds no global mutable state and never panics across FFI boundaries; every entry point checks `NULL` pointers, format IDs, and length overflow.
 
 - **Caller arena (`stury_arena_t`)**: Created with `stury_arena_new()`, reused with `stury_arena_reset(a)`, and destroyed with `stury_arena_free(a)`.
-  - Output byte buffers returned by `stury_write`, `stury_convert`, `stury_overlay_commit`, `stury_zstd_decompress`, and `stury_zstd_compress` are allocated inside `a` and remain valid until `stury_arena_reset(a)` or `stury_arena_free(a)`. These buffer-producing calls require a non-`NULL` arena.
+  - Output byte buffers returned by `stury_write`, `stury_convert`, `stury_fmt_range`, `stury_overlay_commit`, `stury_zstd_decompress`, and `stury_zstd_compress` are allocated inside `a` and remain valid until `stury_arena_reset(a)` or `stury_arena_free(a)`. These buffer-producing calls require a non-`NULL` arena.
   - Formatted error messages (`stury_err_t.message`) are also copied into `a`. On all calls other than the buffer-producing calls above, passing `a == NULL` is allowed and falls back to static NUL-terminated error strings.
 - **Independent handles (`stury_doc_t`, `stury_overlay_t`, `stury_schema_t`, `stury_jq_t`, `stury_jsonpath_t`, `stury_sql_t`, `stury_xpath_t`, `stury_html_rewriter_t`, `stury_zstd_dict_t`)**: Allocated on the library allocator and freed independently with their matching `*_free` function. Calling `stury_arena_reset(a)` or `stury_arena_free(a)` never invalidates these handles.
 - **Borrowing contracts**:
@@ -171,7 +171,7 @@ Returned by `stury_format_facts(fmt)`, `stury_doc_facts(doc)`, and the optional 
 - **Version**: `stury_version`, `stury_abi_version`
 - **Arena**: `stury_arena_new`, `stury_arena_reset`, `stury_arena_free`
 - **Formats**: `stury_format_by_name`, `stury_format_of_path`, `stury_format_detect`, `stury_format_caps`, `stury_format_facts`
-- **Documents & conversion**: `stury_validate`, `stury_build`, `stury_doc_free`, `stury_doc_facts`, `stury_doc_node_count`, `stury_write`, `stury_convert`
+- **Documents & conversion**: `stury_validate`, `stury_build`, `stury_doc_free`, `stury_doc_facts`, `stury_doc_node_count`, `stury_write`, `stury_convert`, `stury_fmt_range` (formats only the minimal syntax node(s) covering a 1-based half-open line:col range `[start_line:start_col, end_line:end_col)` and splices the result back into `src`, taking an optional `const stury_fmt_opts_t *opts` with `indent`, `compact`, `tab`, `sort_keys`, `ascii`, and `budget`)
 - **JSON Schema (Drafts 4–2020-12, defaulting to 2020-12)**: `stury_schema_compile`, `stury_schema_free`, `stury_schema_check`
 - **Lossless overlay editing (RFC 6901 JSON Pointer paths)**: `stury_overlay_new`, `stury_overlay_free`, `stury_overlay_set_raw`, `stury_overlay_set_string`, `stury_overlay_set_int`, `stury_overlay_del_path` (deleting a missing path is an idempotent no-op and returns `STURY_OK`), `stury_overlay_commit` (pass `STURY_FORMAT_UNKNOWN` as `target` to commit in the base document's own format, or another format ID to convert the edited document)
 - **jq**: `stury_jq_compile`, `stury_jq_free`, `stury_jq_eval`

@@ -2,14 +2,45 @@
 
 ## 0.4.4 (2026-12-11)
 
-### CLI
+### CLI & Interactive Workflows
 
-- YAML merge keys: use `--from yaml:merge` instead of `--merge-keys`. In config, use `format = "yaml:merge"` in a rule instead of `merge_keys` (`yaml_schema = "1.1"` in defaults). `--yaml-schema 1.1` enables merge keys as before.
-- `diff --emit-patch` and `diff --emit-merge-patch` replace `diff --patch` and `diff --merge-patch`. Schema comparison is `stury schema diff` instead of `diff --schema`. `edit --patch FILE` is unchanged.
-- Machine-readable diff output: `--report ndjson` instead of `diff --json`. `--report json` on `diff --compat` and `config --json` are unchanged.
-- `--explain-config` on `check` and `fmt` prints matched config rules. `--explain` on queries still prints the execution route.
-- Stricter diff combinations are now rejected instead of silently ignored: `--shape` with `--emit-patch`/`--set`/`--key`/`--old-schema`, and single-schema drift with `--emit-patch`/`--set`/`--key`/`--facts`. `--report ndjson` is diff-only and cannot combine with `--emit-patch`/`--emit-merge-patch`.
-- `-b`/`--binary`, `--plan-out` and `--plan-file` still work but are no longer listed in `--help` or offered in completions. Subcommand help is grouped like root help, and `stury help <format>` topics were added. `serve` is labelled experimental in help and docs.
+- Added `--repl` interactive TTY-gated pipeline mode for `jq`, `--jsonpath`, and `--sql` filters with an in-session compile cache, `:help`/`:h`, `:filter`, `:cache`, and `:quit`/`:q` commands, emitting the final successful output to stdout on clean exit.
+- Extended `--follow` to tail multiple files, directories, and glob patterns with dynamic file discovery, rotation/rename-reopen, deletion draining, source-switch stderr notices, and `--stream-errors` support.
+- Added `--explain-analyze` (`engine.Exec_Stats` / `engine.explain_analyze_to`) to print runtime actuals (`bytes_in`, `bytes_scanned`, `nodes_built`, `records_scanned`, `records_matched`, `rows_pruned`, `elapsed_ms`, fallback reason) to stderr and write an `"analyze"` section under `--plan-out`.
+- Added bounded 8 KiB content probing (`engine.probe_content_format`) for stdin and extensionless/unknown-extension files to auto-detect binary magic and unambiguous non-JSON formats (XML, HTML, YAML, TOML) while preserving JSON behavior for valid and broken JSON (`--explain` prints `detected <fmt> (probed)`), and labelled `--infer` scalar types when paired with `--facts`.
+- Extended standalone `--stream-errors` (without `--stream`) to combine with `--skip-bad`, `--follow`, `--sample`, `--quarantine`, and framed NDJSON/`--seq` inputs, emitting in-band structured `{record, at, text, problem}` envelopes on stdout (only `--stream --stream-errors` conflicts with `--skip-bad`/`--quarantine`).
+- Added Windows named-pipe transport to `stury serve --socket` (`\\.\pipe\<name>`, auto-normalizing plain names/paths, protected by a current-user DACL and `PIPE_REJECT_REMOTE_CLIENTS`).
+- CLI flag cleanup and simplification:
+  - YAML merge keys use `--from yaml:merge` instead of `--merge-keys` (or `format = "yaml:merge"` in config rules; `--yaml-schema 1.1` still enables merge keys).
+  - `diff --emit-patch` and `diff --emit-merge-patch` replace `diff --patch` and `diff --merge-patch`; schema comparison uses `stury schema diff` instead of `diff --schema`; machine-readable diff uses `--report ndjson` instead of `diff --json`.
+  - `--explain-config` on `check` and `fmt` prints matched config rules (`--explain` remains query execution routing).
+  - Stricter diff flag combinations are rejected with exit 2 instead of silently ignored; `-b`/`--binary`, `--plan-out`, and `--plan-file` are hidden from `--help` and completions; subcommand help is grouped like root help, `stury help <format>` topics were added, and `serve` is labelled experimental.
+
+### Query Languages, Provenance & Streaming Safety
+
+- Extended `--where` across all five query modes (`jq`, `--jsonpath`, `--sql`, `--xpath`, `--css`) with record-level origin fallback for computed values (`file:line:col (computed): `) and an `--explain` fallback note, and added `--path-out jq|jsonpath|xpath|css` (standalone or combined with `--where`).
+- Added built-in jq variables `$DOCINDEX`, `$FILEINDEX`, and `$FILENAME`, plus `date("...")` to construct native TOML date/time literals.
+- Unified XML/HTML attribute handling across query mode and `fmt`: query mode now emits the dropped-attributes note automatically when converting to non-attribute targets, and `--with-attrs` materializes attributes as `@attr` keys (with `#text` for attributed scalar elements) without drop warnings.
+- Centralized the JSON non-finite output guard so query mode refuses `NaN`/`Infinity` values from JSON5/YAML/CBOR/etc. with exit 5 and the offending RFC 6901 JSON Pointer unless `--non-finite` is passed (matching `fmt --to json`).
+- Hardened `--seq` RFC 7464 framing: rejects non-JSON `--to` formats with exit 2 (suggesting `--from json-seq --to FMT`) and requires non-empty input to start with ASCII RS (`0x1E`) after optional UTF-8 BOM/whitespace (exit 2 unless `--skip-bad` or `--stream-errors` is set).
+- Hardened `--sample` and `--quarantine`: `--sample` validates framed and piped NDJSON records before reservoir admission so malformed records exit 5 without `--skip-bad`, reach `--quarantine` without poisoning the reservoir, and report skipped summaries with exit 5 under `--skip-bad`; `--quarantine` slices only the bad record and caps `"text"` at 64 KiB (`"truncated": true`).
+- Unified CSV/TSV/DSV `--dups`, `--ragged`, and `--grow-header` behavior across `fmt`, query, `edit`, and `check`.
+- Added expanded `jq` builtins and a balanced-braces embed scanner for nested cross-language embeds (`~sql`, `~jq`, `~xpath`, `~css`).
+- Hardened SQL unbound parameter handling, partial-scan taint checks, static auxiliary table checking, and DDL `CHECK` constraint sampling/reporting.
+
+### Formatting, Lossless Edits & C API
+
+- Added `stury fmt --range L:C-L:C` (`engine.format_range`, CI diagnostic code `fmt.range`) and C ABI `stury_fmt_range` + `stury_fmt_opts_t` to format only the minimal syntax node(s) covering a 1-based half-open line:col range while leaving surrounding bytes untouched.
+- Added Markdown (`.md`/`.markdown`) YAML (`---`/`...`) and TOML (`+++`) frontmatter lossless editing in `stury edit` (including `--patch` and `--merge-patch`), preserving Markdown body bytes verbatim.
+- Hardened multi-document `edit` safety: enforces a 1-to-1 document invariant by default across multi-doc YAML, concatenated JSON/JSONC/JSON5, and CBOR/MessagePack streams, adds `--edit-docs N|A-B,C|all` to select 0-based targets or explicitly allow document-count changes, and flags document-count changes under `--diff`.
+- Preserved native TOML date/time literals on edit and added `.@comment`/`.@head_comment`/`.@inline_comment`/`.@foot_comment` lossless comment edit parity across YAML, TOML, JSONC, JSON5, dotenv, INI, and HCL.
+- Added YAML `--edit-anchors` mode, surfaced YAML `--reflow` alias unshares with `stury: note` on stderr and `# unshared ...` lines under `--diff`, and fixed in-place `.@style` edit fidelity across YAML, TOML, XML/HTML, and JSON5.
+
+### Schemas
+
+- Added directory-wide `$id` and `$anchor` `$ref` registry resolution across `--schema-ref` with resolution-chain error diagnostics and hardened symlink/path containment.
+- Added `anyOf`/`oneOf` `best_match` closest-branch failure reporting so union validation diagnostics pinpoint the closest mismatched arm.
+- Added repeatable/comma-separated `--no-format NAME[,NAME...]` (and `skip_formats` in `schema.Options`/`check.Options`) to exempt specific JSON Schema `format` assertions across `check`, `schema`, `diff`, `fmt`, and `serve`.
 
 ### Formats
 
@@ -17,18 +48,11 @@
 - Added native `ini` (`.ini`, `.cfg`) format support across `stury:formats/ini`, `stury:engine`, `stury:capi` (`STURY_FORMAT_INI`), `stury:stury`, and CLI (`--from ini|cfg`, `--to ini|cfg`, `fmt`, lossless byte-preserving `edit`, `check`, `diff`, `serve`), with single-pass direct-to-tape `build`, `[section]` merging, `#`/`;` comments, continuations, and fast unquoted/quoted writing.
 - Added native `hcl` (`.hcl`, `.tf`, `.tfvars`) format support across `stury:formats/hcl`, `stury:engine`, `stury:capi` (`STURY_FORMAT_HCL`), `stury:stury`, and CLI (`--from hcl|tf|tfvars|hcl2`, `--to hcl|tf|tfvars`, `fmt`, surgical lossless block/attribute `edit`, `check`, `diff`, `serve`), with labeled block merging, repeated-block array promotion, heredocs, templates, `#`/`//`/`/* */` comments, and register-hoisted fast writing (42×–114× faster than Go `hashicorp/hcl/v2` on 2,000-resource `.tf` fixtures).
 
-### Performance & Engine
+### Performance, Engine & Fixes
 
 - Added 3-wave SIMD coarse spine parallelization for JSON5 (unquoted/single-quoted keys, mixed quotes, U+2028/U+2029 line comments, trailing commas) and unified `eval_record_batch_parallel` onto slice-partitioned worker execution, cutting `json5_logs_id` (8.0 MiB) from 36.8 ms to **4.1 ms** (`8.9×` faster `auto`, `1.8×` faster than `1T`).
-- Improved HTML streaming serialization performance.
-
-### Query Languages, Edits & Fidelity
-
-- Added expanded `jq` builtins and a balanced-braces embed scanner for nested cross-language embeds (`~sql`, `~jq`, `~xpath`, `~css`).
-- Added YAML `--edit-anchors` mode and in-place `.@style` edit fidelity fixes across query, YAML, TOML, XML/HTML, and JSON5.
-- Hardened SQL unbound parameter handling, partial-scan taint checks, static auxiliary table checking, and DDL `CHECK` constraint sampling/reporting.
-- Fixed columnar predicate pushdown purity, empty Arrow IPC refusal, and Parquet date preservation.
-- Polished CLI UX guards, `serve` help, demo files, and Windows path handling in tests.
+- Improved HTML streaming serialization and schema/DSV/engine/render hot paths.
+- Fixed columnar predicate pushdown purity, empty Arrow IPC refusal, Parquet date preservation, shell completions, C API hygiene, and Windows path handling in tests.
 
 ### Benchmarks & Reproducibility
 

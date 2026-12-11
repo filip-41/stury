@@ -296,7 +296,7 @@ project/deploy/worker.yaml:{"image":"worker:2.0","replicas":0}
 
 - Multi-record inputs (NDJSON, CSV, Parquet RowGroups, large arrays) and multi-file runs auto-scale across cores (`--threads N` overrides; output order is deterministic).
 - `.gz`, `.zst` (including `--zstd-dict`), `.zlib`, `.lz4`, `.bz2`, and `.xz` inputs decompress on the fly (`--decompress`), `--compress gz|zst|lz4|auto` compresses output, and `--encoding` transcodes UTF-16/UTF-32/Latin-1/Windows-1252. `--follow` tails growing files, and `stury inspect` summarizes Parquet/Arrow/XLSX/ODS/CSV metadata.
-- Untrusted input can be bounded with `--max-memory`, `--max-depth`, `--max-nodes`, and `--max-steps`. `stury serve --socket PATH` keeps compiled filters and schemas warm over a local Unix socket.
+- Untrusted input can be bounded with `--max-memory`, `--max-depth`, `--max-nodes`, and `--max-steps`. `stury serve --socket PATH` keeps compiled filters and schemas warm over a local Unix socket or Windows named pipe.
 
 </details>
 

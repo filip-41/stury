@@ -101,7 +101,7 @@ main :: proc() {
 | `stury:lang/jq` | jq 1.8.2 compiler, demand analyzer, VM, relational join helpers, and `~<lang>(...)` embedding |
 | `stury:lang/jsonpath` | RFC 9535 JSONPath compiler, demand analyzer, and evaluator |
 | `stury:lang/sql` | Stateless read-only SQL compiler (`SELECT`/`JOIN`/`UNNEST`/`LATERAL`/`GROUP BY`/`ORDER BY`), demand analyzer, frozen shared hash joins, and `~<lang>(...)` embedding |
-| `stury:engine` | Format registry, path/content detection, demand-driven execution routing, and `--explain` plan serialization |
+| `stury:engine` | Format registry, path/content detection (`engine.probe_content_format`), range formatting (`engine.format_range`), demand-driven execution routing, `--explain` plan serialization, and runtime actuals (`engine.Exec_Stats` / `engine.explain_analyze_to`) |
 | `stury:host` | Adaptive worker thread pool (`host.Pool`) implementing `tape.Runner` |
 | `stury:render` | Aligned plain-text table and GFM Markdown pipe-table renderers |
 | `stury:lib/core/tape` | Concrete `Document`, `Node`, `Fact`, `Reader`, `Step`, `Demand`, `Records`, `Options`, `Error` |
@@ -193,7 +193,7 @@ defer stury.destroy(&doc)
 // Inspect which fact kinds are present in the document.
 present := stury.doc_facts(&doc)
 
-// Read all comments in source order (works on JSONC, JSON5, TOML, YAML, XML, HTML).
+// Read all comments in source order (works on JSONC, JSON5, TOML, YAML, XML, HTML, dotenv, INI, HCL).
 cs, _ := stury.comments(&doc)
 defer delete(cs)
 
@@ -262,7 +262,7 @@ if stury.edit_init(&ov, &doc) != nil { return }
 defer stury.edit_destroy(&ov)
 
 path := [?]tape.Step{tape.Name("version")}
-if _, e := stury.set_path(&ov, path[:], stury.val_string("0.4.3")); e != nil { return }
+if _, e := stury.set_path(&ov, path[:], stury.val_string("0.4.4")); e != nil { return }
 
 res, cerr := stury.commit(&ov)
 if cerr != nil { return }
@@ -418,6 +418,8 @@ defer stury.destroy_check_result(&r3)
 ```
 
 For SQL DDL schemas, use `stury.schema_compile_ddl(ddl_bytes)`. For W3C XSD 1.0/1.1 subset and DTD schemas (including XML documents with internal `<!DOCTYPE [...]>` subsets), use `stury.schema_compile_xsd(xsd_bytes_or_doc)` and `stury.schema_compile_dtd(dtd_bytes)` (with optional `stury.Xsd_Meta`).
+
+JSON Schema compilation (`schema.Options`) supports `$id`/`$anchor` external `$ref` resolution (including resolution-chain error diagnostics) and selective format assertion exemptions via `skip_formats: schema.String_Formats`. Validation (`check.Options` from `stury:lib/schema/check`) supports `skip_formats` and `best_match = true` to report the closest failing branch when an `anyOf` or `oneOf` union fails to match.
 
 Streaming `stury.check_schema(xml_bytes, xml.Spec.Xml, sc)` validates XML attributes (including typed attributes), XSD `xs:sequence` and DTD child-element order, XSD scalar types, repeated elements, and prefixed `targetNamespace` elements directly without extra flags, and accepts optional `xml_opts = {infer = true}`. Unsupported XSD constructs (`xs:assert`/`xs:assertion`, `xs:unique`/`xs:key`/`xs:keyref`, `xs:alternative`, `xs:openContent`, `substitutionGroup`, external `xs:include`/`xs:import`) fail closed with `.Unsupported`.
 
