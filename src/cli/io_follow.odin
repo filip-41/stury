@@ -16,7 +16,7 @@ import "stury:stury"
 // polling/truncation/rotation file source, and incremental record streaming across supported formats.
 
 // Poll interval while idle at EOF or waiting on a FIFO/pipe (25 ms balances instant response with near-zero CPU).
-@(private = "file")
+@(private)
 FOLLOW_POLL_MS :: i32(25)
 
 // Process-wide atomic stop flag set only by the OS signal/console-ctrl handler (or tests via `follow_request_stop`).
@@ -45,7 +45,7 @@ Follow_File_Id :: struct {
 	valid: bool,
 }
 
-@(private = "file")
+@(private)
 Follow_Fill_Status :: enum u8 {
 	Got_Bytes,
 	Truncated,
@@ -74,21 +74,32 @@ Follow_Source :: struct {
 	alloc:         runtime.Allocator,
 }
 
-@(private = "file")
+@(private)
 follow_format_supported :: proc "contextless" (fe: engine.Format_Entry) -> bool {
 	return .Concat_Promote in fe.caps || .Tabular_Header in fe.caps
 }
 
-// Validates `--follow` flag combinations, file count, compression, and input format.
+// Returns true when `path` contains glob metacharacters (`*`, `?`, or `[`).
+@(private)
+follow_is_glob_pattern :: proc "contextless" (path: string) -> bool {
+	for b in transmute([]u8)path {
+		if b == '*' || b == '?' || b == '[' {
+			return true
+		}
+	}
+	return false
+}
+
+// Validates `--follow` flag combinations, file/dir/glob targets, compression, and input format.
 @(private)
 validate_follow_options :: proc(o: ^Options) -> string {
 	a := o.allocator
 	if o.command != .Run {
 		cmd_name: string
 		#partial switch o.command {
-		case .Check:  cmd_name = "check"
-		case .Fmt:    cmd_name = "fmt"
-		case .Edit:   cmd_name = "edit"
+		case .Check:       cmd_name = "check"
+		case .Fmt:         cmd_name = "fmt"
+		case .Edit:        cmd_name = "edit"
 		case .Diff:        cmd_name = "diff"
 		case .Schema:      cmd_name = "schema"
 		case .Completions: cmd_name = "completions"
@@ -98,14 +109,13 @@ validate_follow_options :: proc(o: ^Options) -> string {
 		return fmt.aprintf("--follow answers each record of a file as it is appended: it cannot be combined with %s", cmd_name, allocator = a)
 	}
 	other := "--each" if o.each else
+		"--repl" if o.repl else
 		"--slurp" if o.slurp else
 		"--null-input" if o.null_input else
 		"--stream-errors" if o.stream_errors else
 		"--stream" if o.stream else
 		"--grow-header" if o.grow_header else
-		"--glob" if len(o.globs) > 0 else
-		"--files-from" if o.files_from != "" else
-		"--no-ignore" if o.no_ignore else ""
+		"--files-from" if o.files_from != "" else ""
 	if other != "" {
 		return fmt.aprintf("--follow answers each record of a file as it is appended: it cannot be combined with %s", other, allocator = a)
 	}
@@ -117,22 +127,31 @@ validate_follow_options :: proc(o: ^Options) -> string {
 			return fmt.aprintf("--follow answers each record of a file as it is appended: it cannot be combined with --to %s", o.to_name, allocator = a)
 		}
 	}
-	switch {
-	case len(o.files) == 0:
-		return strings.clone("--follow follows one named file, and none was given", a)
-	case len(o.files) > 1:
-		return fmt.aprintf("--follow follows one named file, not %d files", len(o.files), allocator = a)
-	case o.files[0] == "-":
-		return strings.clone("--follow follows one named file, not stdin", a)
+	if len(o.files) == 0 {
+		return strings.clone("--follow follows named files, directories, or globs, and none was given", a)
 	}
-	if _, comp := engine.strip_compression_suffix(o.files[0]); comp != .None {
-		return strings.clone("--follow cannot follow a compressed file", a)
-	}
-	if !o.raw_input {
-		sp, _ := detect_file_spec(o, o.files[0])
-		fe, _ := engine.entry_of_spec(sp)
+	if !o.raw_input && o.has_from {
+		fe, _ := engine.entry_of_spec(o.from_spec)
 		if !follow_format_supported(fe) {
 			return fmt.aprintf("--follow reads records: %s makes one text of a file", fe.name, allocator = a)
+		}
+	}
+	for p in o.files {
+		if p == "-" {
+			return strings.clone("--follow follows named files, directories, or globs, not stdin", a)
+		}
+		if follow_is_glob_pattern(p) || os.is_dir(p) {
+			continue
+		}
+		if _, comp := engine.strip_compression_suffix(p); comp != .None {
+			return strings.clone("--follow cannot follow a compressed file", a)
+		}
+		if !o.raw_input && !o.has_from {
+			sp, _ := detect_file_spec(o, p)
+			fe, _ := engine.entry_of_spec(sp)
+			if !follow_format_supported(fe) {
+				return fmt.aprintf("--follow reads records: %s makes one text of a file", fe.name, allocator = a)
+			}
 		}
 	}
 	return ""
@@ -227,7 +246,7 @@ follow_source_close :: proc(fs: ^Follow_Source) {
 	}
 }
 
-@(private = "file")
+@(private)
 follow_flush_outputs :: proc(worker: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
 	if osink.failed {
 		return report_out_stream_error(osink, stderr_w)
@@ -247,7 +266,7 @@ follow_flush_outputs :: proc(worker: ^Query_Worker, osink: ^Out_Stream, stderr_w
 	return EXIT_OK
 }
 
-@(private = "file")
+@(private)
 follow_try_read_chunk :: proc(fs: ^Follow_Source, buf: ^[dynamic]u8, chunk: []u8) -> (got: bool, eof: bool, status: Follow_Fill_Status) {
 	for {
 		n, err := os.read(fs.file, chunk)
@@ -459,7 +478,7 @@ follow_eval_value :: proc(
 	return follow_eval_outcome(o, sh, worker, osink, ee, disp, raw, sp, stderr_w, alloc)
 }
 
-@(private = "file")
+@(private)
 follow_eval_raw_line :: proc(
 	o: ^Options,
 	sh: ^Shared_Query_State,

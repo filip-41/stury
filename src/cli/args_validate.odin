@@ -268,7 +268,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	}
 	if cmd == .Serve {
 		if !serve_platform_supported() {
-			return strings.clone("serve is only supported on Unix platforms (Unix domain sockets)", a)
+			return strings.clone("serve is only supported on Unix (domain sockets) and Windows (named pipes)", a)
 		}
 		if o.non_serve_flag_seen {
 			return strings.clone("serve only accepts --socket, --max-cache, --max-request-bytes, --idle-timeout, --conn-timeout, --request-timeout, --max-conns, --allow-files, --dups, --max-steps, --max-memory, --max-depth, --max-nodes, --expansion-limit, --schema-ref, --schema-draft, --format-assert, --no-format, -L/--library-path, --config, --no-config, and --help", a)
@@ -289,7 +289,14 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		}
 		max_len := serve_max_socket_path_len()
 		if len(o.serve_socket) > max_len {
-			return fmt.aprintf("--socket path exceeds maximum Unix socket path length (%d bytes)", max_len, allocator = a)
+			return fmt.aprintf("--socket path exceeds maximum socket path length (%d bytes)", max_len, allocator = a)
+		}
+		when ODIN_OS == .Windows {
+			if norm, nok := serve_normalize_pipe_name(o.serve_socket, a); !nok {
+				return fmt.aprintf("invalid Windows named pipe --socket %q (expected \\\\.\\pipe\\<name> or a local name)", o.serve_socket, allocator = a)
+			} else {
+				delete(norm, a)
+			}
 		}
 	}
 	has_cf := o.check_filter != nil
@@ -428,6 +435,15 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.count > 0 && !is_sample, "--count only applies to schema sample"},
 		{o.sample > 0 && cmd != .Run, "--sample only applies to query execution"},
 		{o.sample > 0 && o.follow, "--sample cannot be combined with --follow"},
+		{o.repl && cmd != .Run, "--repl only applies to query execution"},
+		{o.repl && o.follow, "--repl cannot be combined with --follow"},
+		{o.repl && (o.stream || o.stream_errors), "--repl cannot be combined with --stream"},
+		{o.repl && o.each, "--repl cannot be combined with --each"},
+		{o.repl && o.from_file, "--repl cannot be combined with -f/--from-file"},
+		{o.repl && o.sample > 0, "--repl cannot be combined with --sample"},
+		{o.repl && (o.xpath || o.css), "--repl cannot be combined with --xpath or --css"},
+		{o.repl && (o.explain || o.plan_out != "" || o.plan_file != ""), "--repl cannot be combined with --explain, --plan-out, or --plan-file"},
+		{o.repl && (o.where_mode || o.path_out != .None), "--repl cannot be combined with --where or --path-out"},
 		{o.sample > 0 && o.null_input, "--sample cannot be combined with -n/--null-input"},
 		{o.sample > 0 && (o.stream || o.stream_errors), "--sample cannot be combined with --stream"},
 		{o.sample > 0 && o.where_mode, "--sample cannot be combined with --where"},

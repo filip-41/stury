@@ -234,9 +234,8 @@ follow_refuses_invalid_options_and_formats :: proc(t: ^testing.T) {
 		want: string,
 	}
 	cases := []Refusal{
-		{{"--follow", "."}, "--follow follows one named file"},
-		{{"--follow", ".", "-"}, "--follow follows one named file, not stdin"},
-		{{"--follow", ".", jpath, jpath}, "--follow follows one named file, not 2 files"},
+		{{"--follow", "."}, "--follow follows named files, directories, or globs, and none was given"},
+		{{"--follow", ".", "-"}, "not stdin"},
 		{{"--follow", ".", gzpath}, "cannot follow a compressed file"},
 		{{"--follow", "-s", ".", jpath}, "cannot be combined with --slurp"},
 		{{"--follow", "-n", ".", jpath}, "cannot be combined with --null-input"},
@@ -246,9 +245,7 @@ follow_refuses_invalid_options_and_formats :: proc(t: ^testing.T) {
 		{{"--follow", "--to", "table", ".", jpath}, "cannot be combined with --to table"},
 		{{"--follow", "--to", "markdown", ".", jpath}, "cannot be combined with --to markdown"},
 		{{"--follow", "--to", "csv", "--grow-header", ".", jpath}, "cannot be combined with --grow-header"},
-		{{"--follow", "-g", "*.ndjson", ".", jpath}, "cannot be combined with --glob"},
 		{{"--follow", "--files-from", jpath, ".", jpath}, "cannot be combined with --files-from"},
-		{{"--follow", "--no-ignore", ".", jpath}, "cannot be combined with --no-ignore"},
 		{{"check", "--follow", jpath}, "cannot be combined with check"},
 		{{"fmt", "--follow", jpath}, "cannot be combined with fmt"},
 		{{"edit", "--follow", ".a=1", jpath}, "cannot be combined with edit"},
@@ -263,7 +260,6 @@ follow_refuses_invalid_options_and_formats :: proc(t: ^testing.T) {
 		{{"--follow", ".", xmlpath}, "--follow reads records"},
 		{{"--follow", ".", htmlpath}, "--follow reads records"},
 		{{"--follow", ".", missing}, "Could not open"},
-		{{"--follow", ".", dir}, "Is a directory"},
 	}
 
 	for tc in cases {
@@ -800,5 +796,143 @@ follow_sql_stream_limit_and_offset :: proc(t: ^testing.T) {
 			testing.expectf(t, r.code == 2, "expected exit 2 for %q, got %d (stderr=%q)", q, r.code, r.stderr)
 			testing.expect(t, strings.contains(r.stderr, "blocking SQL"), r.stderr)
 		}
+	}
+}
+
+@(test)
+follow_directory_glob_discovery_rotation_and_removal :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 1. Follow a glob pattern (`<dir>/*.ndjson`): initial file tailed, newly created matching file
+	//    discovered and tailed, non-matching file ignored, source switch emitted on stderr while
+	//    stdout stays valid NDJSON/records, deleted file drained & closed cleanly.
+	{
+		sub := join_path(t, dir, "glob_logs"); defer delete(sub)
+		testing.expect(t, os.make_directory(sub) == nil, "mkdir glob_logs")
+		f1 := write_tmp_file(t, sub, "a.ndjson", transmute([]u8)string("{\"src\":\"a\",\"n\":1}\n")); defer delete(f1)
+		f2 := join_path(t, sub, "b.ndjson"); defer delete(f2)
+		ignored := write_tmp_file(t, sub, "ignore.txt", transmute([]u8)string("not json\n")); defer delete(ignored)
+		glob_pat := join_path(t, sub, "*.ndjson"); defer delete(glob_pat)
+
+		code, out, err := run_follow_live(t, {"--follow", "-c", "--from", "ndjson", ".n", glob_pat}, f1, proc(c: ^Follow_Driver_Ctx) {
+			if !sync_buf_wait_contains(c.out, "1\n") { driver_fail(c, "missing initial a=1"); return }
+			// Create a new matching file `b.ndjson`.
+			if !truncate_bytes(c.aux, transmute([]u8)string("{\"src\":\"b\",\"n\":2}\n")) { driver_fail(c, "create b.ndjson failed"); return }
+			if !sync_buf_wait_contains(c.err, "following new file\n") { driver_fail(c, "missing following new file notice"); return }
+			if !sync_buf_wait_contains(c.err, "switched source\n") { driver_fail(c, "missing switched source notice"); return }
+			if !sync_buf_wait_contains(c.out, "1\n2\n") { driver_fail(c, "missing b=2"); return }
+			// Append to `a.ndjson` again, then remove `b.ndjson`.
+			if !append_bytes(c.path, transmute([]u8)string("{\"src\":\"a\",\"n\":3}\n")) { driver_fail(c, "append a=3 failed"); return }
+			if !sync_buf_wait_contains(c.out, "1\n2\n3\n") { driver_fail(c, "missing a=3"); return }
+			if rerr := os.remove(c.aux); rerr != nil { driver_fail(c, "remove b.ndjson failed"); return }
+			if !sync_buf_wait_contains(c.err, "file removed\n") { driver_fail(c, "missing file removed notice"); return }
+			cli.follow_request_stop()
+		}, aux = f2)
+		defer { delete(out); delete(err) }
+		testing.expect_value(t, code, 0)
+		testing.expect_value(t, out, "1\n2\n3\n")
+		testing.expect(t, strings.contains(err, "following new file\n"), err)
+		testing.expect(t, strings.contains(err, "switched source\n"), err)
+		testing.expect(t, strings.contains(err, "file removed\n"), err)
+	}
+
+	// 2. Follow a directory directly (`stury --follow -c . <dir>`): discovers initial and newly added
+	//    files, handles rotation/replacement cleanly, and terminates cleanly.
+	{
+		sub := join_path(t, dir, "dir_logs"); defer delete(sub)
+		testing.expect(t, os.make_directory(sub) == nil, "mkdir dir_logs")
+		f1 := write_tmp_file(t, sub, "first.ndjson", transmute([]u8)string("{\"v\":10}\n")); defer delete(f1)
+		f2 := join_path(t, sub, "second.ndjson"); defer delete(f2)
+
+		code, out, err := run_follow_live(t, {"--follow", "-c", ".v", sub}, f1, proc(c: ^Follow_Driver_Ctx) {
+			if !sync_buf_wait_contains(c.out, "10\n") { driver_fail(c, "missing initial 10"); return }
+			if !truncate_bytes(c.aux, transmute([]u8)string("{\"v\":20}\n")) { driver_fail(c, "create second.ndjson failed"); return }
+			if !sync_buf_wait_contains(c.out, "10\n20\n") { driver_fail(c, "missing second 20"); return }
+			when ODIN_OS != .Windows {
+				// Rotate `first.ndjson` via rename + recreate in watched directory.
+				rot_old := fmt.aprintf("%s.1", c.path); defer delete(rot_old)
+				if !append_bytes(c.path, transmute([]u8)string("{\"v\":30}\n")) { driver_fail(c, "append pre-rot 30 failed"); return }
+				if rerr := os.rename(c.path, rot_old); rerr != nil { driver_fail(c, "rename first failed"); return }
+				if !truncate_bytes(c.path, transmute([]u8)string("{\"v\":40}\n")) { driver_fail(c, "create rotated first failed"); return }
+				if !sync_buf_wait_contains(c.err, "file replaced\n") { driver_fail(c, "missing dir file replaced"); return }
+				if !sync_buf_wait_contains(c.out, "40\n") { driver_fail(c, "missing rotated 40"); return }
+			}
+			cli.follow_request_stop()
+		}, aux = f2)
+		defer { delete(out); delete(err) }
+		testing.expect_value(t, code, 0)
+		testing.expect(t, strings.contains(out, "10\n"), out)
+		testing.expect(t, strings.contains(out, "20\n"), out)
+		when ODIN_OS != .Windows {
+			testing.expect(t, strings.contains(out, "30\n"), out)
+			testing.expect(t, strings.contains(out, "40\n"), out)
+			testing.expect(t, strings.contains(err, "file replaced\n"), err)
+		}
+		testing.expect(t, strings.contains(err, "following new file\n"), err)
+	}
+
+	// 3. Follow multiple explicit file paths (`stury --follow -c .a f1 f2`).
+	{
+		f1 := write_tmp_file(t, dir, "m1.ndjson", transmute([]u8)string("{\"a\":100}\n")); defer delete(f1)
+		f2 := write_tmp_file(t, dir, "m2.ndjson", transmute([]u8)string("{\"a\":200}\n")); defer delete(f2)
+		code, out, err := run_follow_live(t, {"--follow", "-c", ".a", f1, f2}, f1, proc(c: ^Follow_Driver_Ctx) {
+			if !sync_buf_wait_contains(c.out, "100\n200\n") { driver_fail(c, "missing initial 100 and 200"); return }
+			if !append_bytes(c.path, transmute([]u8)string("{\"a\":300}\n")) { driver_fail(c, "append m1 300 failed"); return }
+			if !sync_buf_wait_contains(c.out, "100\n200\n300\n") { driver_fail(c, "missing m1 300"); return }
+			cli.follow_request_stop()
+		}, aux = f2)
+		defer { delete(out); delete(err) }
+		testing.expect_value(t, code, 0)
+		testing.expect_value(t, out, "100\n200\n300\n")
+		testing.expect(t, strings.contains(err, "switched source\n"), err)
+	}
+
+	// 4. Recursive glob (`<dir>/**/*.ndjson`) discovers files in newly created subdirectories,
+	//    and raw input (`-R`) works with glob patterns (`<dir>/*.log`).
+	{
+		rdir := join_path(t, dir, "rec_logs"); defer delete(rdir)
+		testing.expect(t, os.make_directory(rdir) == nil, "mkdir rec_logs")
+		nested := join_path(t, rdir, "sub"); defer delete(nested)
+		testing.expect(t, os.make_directory(nested) == nil, "mkdir rec_logs/sub")
+		f1 := write_tmp_file(t, rdir, "root.ndjson", transmute([]u8)string("{\"k\":\"r\"}\n")); defer delete(f1)
+		f2 := join_path(t, nested, "leaf.ndjson"); defer delete(f2)
+		rec_pat := join_path(t, rdir, "**/*.ndjson"); defer delete(rec_pat)
+
+		code, out, err := run_follow_live(t, {"--follow", "-c", ".k", rec_pat}, f1, proc(c: ^Follow_Driver_Ctx) {
+			if !sync_buf_wait_contains(c.out, "\"r\"\n") { driver_fail(c, "missing root r"); return }
+			if !truncate_bytes(c.aux, transmute([]u8)string("{\"k\":\"l\"}\n")) { driver_fail(c, "create leaf failed"); return }
+			if !sync_buf_wait_contains(c.out, "\"r\"\n\"l\"\n") { driver_fail(c, "missing leaf l"); return }
+			cli.follow_request_stop()
+		}, aux = f2)
+		defer { delete(out); delete(err) }
+		testing.expect_value(t, code, 0)
+		testing.expect_value(t, out, "\"r\"\n\"l\"\n")
+		testing.expect(t, strings.contains(err, "following new file\n"), err)
+	}
+
+	// 5. Raw input (`-R`) with glob pattern and `-g` filter on a directory, plus missing glob base dir rejection.
+	{
+		ldir := join_path(t, dir, "raw_logs"); defer delete(ldir)
+		testing.expect(t, os.make_directory(ldir) == nil, "mkdir raw_logs")
+		l1 := write_tmp_file(t, ldir, "app.log", transmute([]u8)string("alpha\n")); defer delete(l1)
+		l2 := join_path(t, ldir, "worker.log"); defer delete(l2)
+		lpat := join_path(t, ldir, "*.log"); defer delete(lpat)
+
+		code, out, err := run_follow_live(t, {"--follow", "-R", ".", lpat}, l1, proc(c: ^Follow_Driver_Ctx) {
+			if !sync_buf_wait_contains(c.out, "\"alpha\"\n") { driver_fail(c, "missing alpha"); return }
+			if !truncate_bytes(c.aux, transmute([]u8)string("beta\n")) { driver_fail(c, "create worker.log failed"); return }
+			if !sync_buf_wait_contains(c.out, "\"alpha\"\n\"beta\"\n") { driver_fail(c, "missing beta"); return }
+			cli.follow_request_stop()
+		}, aux = l2)
+		defer { delete(out); delete(err) }
+		testing.expect_value(t, code, 0)
+		testing.expect_value(t, out, "\"alpha\"\n\"beta\"\n")
+		testing.expect(t, strings.contains(err, "following new file\n"), err)
+
+		missing_glob := join_path(t, dir, "no_such_dir/*.ndjson"); defer delete(missing_glob)
+		rm := invoke({"--follow", ".", missing_glob}); defer run_out_destroy(&rm)
+		testing.expect_value(t, rm.code, 2)
+		testing.expect(t, strings.contains(rm.stderr, "Could not open directory"), rm.stderr)
 	}
 }

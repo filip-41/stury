@@ -34,7 +34,7 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 			"refuse",
 			"2020-12",
 			"baseline", "update-baseline", "no-baseline", "baseline-root",
-			"jsonpath", "sql", "no-config", "path-out", "jq", "xpath", "css",
+			"jsonpath", "sql", "no-config", "path-out", "jq", "xpath", "css", "repl",
 			"arrow", "arrow:stream", "parquet",
 			"xlsx", "ods", "sheet", "all-sheets",
 			"edit-anchors", "edit-docs",

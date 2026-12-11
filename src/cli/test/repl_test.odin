@@ -1,0 +1,193 @@
+package cli_tests
+
+import "core:strings"
+import "core:testing"
+import "stury:cli"
+import "stury:testkit"
+
+@(private = "file")
+invoke_repl :: proc(args: []string, data_in: Maybe([]u8), repl_cmds: string, alloc := context.allocator) -> Run_Out {
+	out_sb := strings.builder_make(alloc)
+	err_sb := strings.builder_make(alloc)
+	code := cli.run_cli(
+		args,
+		data_in,
+		strings.to_writer(&out_sb),
+		strings.to_writer(&err_sb),
+		stdout_is_tty = false,
+		stdin_is_tty = false,
+		alloc = alloc,
+		stderr_is_tty = false,
+		repl_input_override = transmute([]u8)repl_cmds,
+	)
+	return {code = code, stdout = strings.to_string(out_sb), stderr = strings.to_string(err_sb)}
+}
+
+@(test)
+repl_rejects_non_tty_and_invalid_flag_combinations :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+	jpath := write_tmp_file(t, dir, "data.json", transmute([]u8)string(`{"a":1}`)); defer delete(jpath)
+
+	// 1. `--help` lists `--repl`.
+	{
+		rh := invoke({"--help"}); defer run_out_destroy(&rh)
+		testing.expect_value(t, rh.code, 0)
+		testing.expect(t, strings.contains(rh.stdout, "--repl"), rh.stdout)
+	}
+
+	// 2. Non-TTY invocation (piped data and file input) fails cleanly with exit 2.
+	{
+		r1 := invoke_str({"--repl"}, `{"a":1}`); defer run_out_destroy(&r1)
+		testing.expect_value(t, r1.code, 2)
+		testing.expect_value(t, r1.stdout, "")
+		testing.expect(t, strings.contains(r1.stderr, "--repl requires an interactive terminal"), r1.stderr)
+
+		r2 := invoke({"--repl", jpath}); defer run_out_destroy(&r2)
+		testing.expect_value(t, r2.code, 2)
+		testing.expect_value(t, r2.stdout, "")
+		testing.expect(t, strings.contains(r2.stderr, "--repl requires an interactive terminal"), r2.stderr)
+	}
+
+	// 3. Incompatible flag combinations fail with exit 2.
+	bad_cases := [?][]string{
+		{"--repl", "--follow", jpath},
+		{"--repl", "--stream", jpath},
+		{"--repl", "--stream-errors", jpath},
+		{"--repl", "--each", jpath},
+		{"--repl", "-f", jpath},
+		{"--repl", "--sample", "5", jpath},
+		{"--repl", "--xpath", jpath},
+		{"--repl", "--css", jpath},
+		{"--repl", "--explain", jpath},
+		{"--repl", "--where", jpath},
+		{"--repl", "--path-out", "jq", jpath},
+		{"check", "--repl", jpath},
+		{"fmt", "--repl", jpath},
+		{"edit", "--repl", ".a=1", jpath},
+	}
+	for args in bad_cases {
+		r := invoke(args); defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 2, "args=%v: expected exit 2, got %d (stderr=%q)", args, r.code, r.stderr)
+		testing.expectf(t, r.stderr != "", "args=%v: expected stderr message", args)
+	}
+}
+
+@(test)
+repl_interactive_session_cache_recovery_and_pipeline_stdout :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	sample_data := `{"items":[{"name":"alpha","active":true},{"name":"beta","active":false},{"name":"gamma","active":true}]}`
+
+	// Drive a full interactive session:
+	// - empty line (no-op)
+	// - :help & :filter (before any filter)
+	// - valid filter `.items | length` -> previewed on stderr
+	// - syntax error `[.broken` -> compile error on stderr, recovers cleanly
+	// - runtime error `"x" + 1` -> runtime error on stderr, recovers cleanly
+	// - repeat `.items | length` -> compile cache HIT!
+	// - :cache -> verifies hits >= 1
+	// - :filter -> verifies last successful filter is `.items | length`
+	// - final filter `.items[] | select(.active) | .name`
+	// - :quit -> emits ONLY final filter's results to stdout!
+	cmds := strings.concatenate({
+		"\n",
+		"   \n",
+		":help\n",
+		":filter\n",
+		":unknowncmd\n",
+		".items | length\n",
+		"[.broken\n",
+		"\"x\" + 1\n",
+		".items | length\n",
+		":cache\n",
+		":filter\n",
+		".items[] | select(.active) | .name\n",
+		":quit\n",
+	})
+	defer delete(cmds)
+
+	r := invoke_repl({"--repl", "-c"}, transmute([]u8)sample_data, cmds)
+	defer run_out_destroy(&r)
+
+	testing.expect_value(t, r.code, 0)
+	// Stdout contains ONLY the final successful filter's evaluated values (pipeline-safe!).
+	testing.expect_value(t, r.stdout, "\"alpha\"\n\"gamma\"\n")
+	// Stderr contains prompts, help, error recovery messages, cache hit stats, and previews.
+	testing.expect(t, strings.contains(r.stderr, "stury> "), r.stderr)
+	testing.expect(t, strings.contains(r.stderr, "REPL commands:"), r.stderr)
+	testing.expect(t, strings.contains(r.stderr, "(none)"), r.stderr)
+	testing.expect(t, strings.contains(r.stderr, "unknown command"), r.stderr)
+	testing.expect(t, strings.contains(r.stderr, "compile error"), r.stderr)
+	testing.expect(t, strings.contains(r.stderr, "stury: error:"), r.stderr)
+	testing.expect(t, strings.contains(r.stderr, "cache: hits=1 misses=3 entries=2"), r.stderr)
+	testing.expect(t, strings.contains(r.stderr, ".items | length\n"), r.stderr)
+}
+
+@(test)
+repl_eof_file_modes_languages_and_memory_budget :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 1. EOF (Ctrl-D without :quit) with file input and `-r` raw output emits final result cleanly.
+	{
+		jpath := write_tmp_file(t, dir, "users.json", transmute([]u8)string(`{"user":"ada","role":"eng"}`)); defer delete(jpath)
+		r := invoke_repl({"--repl", "-r", jpath}, nil, ".role\n.user\n")
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "ada\n")
+		testing.expect(t, strings.contains(r.stderr, "eng\n"), r.stderr)
+	}
+
+	// 2. Empty session (`:q` immediately) emits nothing to stdout and exits 0.
+	{
+		r := invoke_repl({"--repl", "-c"}, transmute([]u8)string(`{"a":1}`), ":q\n")
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "")
+	}
+
+	// 3. `-n` null input + `--arg` variable binding works in `--repl`.
+	{
+		r := invoke_repl({"--repl", "-n", "-c", "--arg", "who", "stury"}, nil, "$who\n{greeting: $who}\n:q\n")
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"greeting\":\"stury\"}\n")
+	}
+
+	// 4. `--slurp` NDJSON input and `--to yaml` output.
+	{
+		nd := "{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n"
+		r := invoke_repl({"--repl", "-s", "--to", "yaml"}, transmute([]u8)nd, "map(.n) | {total: add}\n:q\n")
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "total: 6\n")
+	}
+
+	// 5. `--jsonpath` and `--sql` modes work in `--repl` using `serve`'s compile cache.
+	{
+		data := `[{"id":1,"v":10},{"id":2,"v":25}]`
+		rjp := invoke_repl({"--repl", "-c", "--jsonpath"}, transmute([]u8)data, "$[?@.v > 15].id\n$[?@.v > 15].id\n:cache\n:q\n")
+		defer run_out_destroy(&rjp)
+		testing.expect_value(t, rjp.code, 0)
+		testing.expect_value(t, rjp.stdout, "2\n")
+		testing.expect(t, strings.contains(rjp.stderr, "cache: hits=1 misses=1 entries=1"), rjp.stderr)
+
+		rsql := invoke_repl({"--repl", "-c", "--sql"}, transmute([]u8)data, "SELECT id FROM _ WHERE v > 15\n:q\n")
+		defer run_out_destroy(&rsql)
+		testing.expect_value(t, rsql.code, 0)
+		testing.expect_value(t, rsql.stdout, "{\"id\":2}\n")
+	}
+
+	// 6. `--max-memory` is enforced on input loading (exit 5).
+	{
+		pad := strings.repeat("a", 8192); defer delete(pad)
+		big_payload := strings.concatenate({"{\"s\":\"", pad, "\"}"}); defer delete(big_payload)
+		big_f2 := write_tmp_file(t, dir, "big2.json", transmute([]u8)big_payload); defer delete(big_f2)
+
+		rm := invoke_repl({"--repl", "--max-memory", "2048", big_f2}, nil, ".\n:q\n")
+		defer run_out_destroy(&rm)
+		testing.expect_value(t, rm.code, 5)
+		testing.expect(t, strings.contains(rm.stderr, "memory limit"), rm.stderr)
+	}
+}

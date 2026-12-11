@@ -3,6 +3,7 @@
 #+build !freebsd
 #+build !openbsd
 #+build !netbsd
+#+build !windows
 package cli
 
 import "base:runtime"
@@ -21,6 +22,6 @@ serve_max_socket_path_len :: proc "contextless" () -> int {
 
 @(private)
 run_serve :: proc(_: ^Options, _: io.Writer, stderr_w: io.Writer, _: runtime.Allocator) -> int {
-	fmt.wprintln(stderr_w, "stury: error: serve is only supported on Unix platforms (Unix domain sockets)")
+	fmt.wprintln(stderr_w, "stury: error: serve is only supported on Unix (domain sockets) and Windows (named pipes)")
 	return EXIT_USAGE
 }

@@ -31,6 +31,94 @@ serve_is_stopped :: #force_inline proc() -> bool {
 	return sync.atomic_load(&serve_stop_flag) != 0
 }
 
+// Maximum length of a Windows named pipe path (`\\.\pipe\<name>`).
+SERVE_WINDOWS_MAX_PIPE_NAME :: 256
+
+@(private = "file")
+SERVE_WINDOWS_PIPE_PREFIX :: `\\.\pipe\`
+
+@(private = "file")
+is_valid_pipe_suffix_char :: proc "contextless" (b: u8) -> bool {
+	if b < 0x20 || b == 0x7f {
+		return false
+	}
+	switch b {
+	case '\\', '/', ':', '*', '?', '"', '<', '>', '|':
+		return false
+	}
+	return true
+}
+
+// Normalizes a `--socket` value into a local Windows named pipe path (`\\.\pipe\<name>`).
+// Accepts explicit `\\.\pipe\<name>` (or `//./pipe/<name>`) directly; rejects remote UNC pipes
+// (`\\host\pipe\...`) and invalid names; sanitizes plain names or local paths (e.g. `stury.sock`
+// or `/tmp/stury.sock`) into `\\.\pipe\<sanitized-name>`.
+serve_normalize_pipe_name :: proc(raw: string, alloc := context.allocator) -> (pipe_name: string, ok: bool) {
+	if len(raw) == 0 {
+		return "", false
+	}
+	for b in transmute([]u8)raw {
+		if b == 0 {
+			return "", false
+		}
+	}
+
+	// Explicit local pipe prefix (`\\.\pipe\` or `//./pipe/`, case-insensitive on `pipe`).
+	if len(raw) >= len(SERVE_WINDOWS_PIPE_PREFIX) &&
+	   (strings.equal_fold(raw[:len(SERVE_WINDOWS_PIPE_PREFIX)], SERVE_WINDOWS_PIPE_PREFIX) ||
+	    strings.equal_fold(raw[:len(SERVE_WINDOWS_PIPE_PREFIX)], "//./pipe/")) {
+		suffix := raw[len(SERVE_WINDOWS_PIPE_PREFIX):]
+		if len(suffix) == 0 || suffix == "." || suffix == ".." {
+			return "", false
+		}
+		if len(SERVE_WINDOWS_PIPE_PREFIX) + len(suffix) > SERVE_WINDOWS_MAX_PIPE_NAME {
+			return "", false
+		}
+		for b in transmute([]u8)suffix {
+			if !is_valid_pipe_suffix_char(b) {
+				return "", false
+			}
+		}
+		return strings.concatenate({SERVE_WINDOWS_PIPE_PREFIX, suffix}, alloc), true
+	}
+
+	// Reject remote UNC paths (`\\server\...` or `//server/...`) to enforce local-only security.
+	if strings.has_prefix(raw, `\\`) || strings.has_prefix(raw, "//") {
+		return "", false
+	}
+
+	// Sanitize a plain name or file path (e.g. `stury.sock`, `/tmp/stury.sock`, `C:\Temp\stury.sock`).
+	s := raw
+	for strings.has_prefix(s, "./") || strings.has_prefix(s, `.\`) {
+		s = s[2:]
+	}
+	sb := strings.builder_make(0, len(SERVE_WINDOWS_PIPE_PREFIX) + len(s), alloc)
+	strings.write_string(&sb, SERVE_WINDOWS_PIPE_PREFIX)
+	last_sep := true // trim leading underscores produced from leading `/` or `\`
+	wrote_non_sep := false
+	for b in transmute([]u8)s {
+		if is_valid_pipe_suffix_char(b) {
+			strings.write_byte(&sb, b)
+			last_sep = false
+			wrote_non_sep = true
+		} else if !last_sep {
+			strings.write_byte(&sb, '_')
+			last_sep = true
+		}
+	}
+	res := strings.to_string(sb)
+	for len(res) > len(SERVE_WINDOWS_PIPE_PREFIX) && res[len(res) - 1] == '_' {
+		pop(&sb.buf)
+		res = strings.to_string(sb)
+	}
+	suffix := res[len(SERVE_WINDOWS_PIPE_PREFIX):]
+	if !wrote_non_sep || len(suffix) == 0 || suffix == "." || suffix == ".." || len(res) > SERVE_WINDOWS_MAX_PIPE_NAME {
+		strings.builder_destroy(&sb)
+		return "", false
+	}
+	return res, true
+}
+
 // ---- NDJSON response writer
 
 @(private)

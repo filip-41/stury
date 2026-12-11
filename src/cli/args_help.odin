@@ -201,7 +201,7 @@ root_flag_group :: proc "contextless" (f: Comp_Flag) -> Root_Help_Group {
 	case "from-file", "library-path", "arg", "argjson", "rawfile", "slurpfile",
 	     "with", "args", "jsonargs", "jsonpath", "sql", "permissive",
 	     "xpath", "xpath-ns", "css", "exit-status", "stream", "stream-errors",
-	     "follow", "sample", "each", "no-filename", "where", "path-out",
+	     "follow", "repl", "sample", "each", "no-filename", "where", "path-out",
 	     "explain", "no-file-refs", "seed":
 		return .Query
 	case "skip-bad", "quarantine", "threads",
@@ -492,6 +492,7 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 @(private = "file")
 HELP_MAIN_HEAD :: "stury - JSON, JSONC, JSON5, TOML, dotenv, INI, HCL, XML, CSV/TSV, CBOR, YAML, HTML, MessagePack, Arrow, Parquet, XLSX, and ODS processor [version " + VERSION + "]\n" +
 `Usage:  stury [options] <jq filter> [file...]
+        stury --repl [options] [file...]
         stury --sql [options] <sql> [file...]
         stury --jsonpath [options] <jsonpath> [file...]
         stury --xpath [options] <xpath> [file...]
@@ -587,20 +588,22 @@ Print or validate the active project configuration (stury.toml / .stury.toml).
 
 @(private = "file")
 HELP_SERVE_HEAD :: `Usage: stury serve --socket <path> [options]
-Run a persistent line-delimited JSON (NDJSON) server over a local Unix domain socket.
+Run a persistent line-delimited JSON (NDJSON) server over a local Unix domain socket (Unix) or named pipe (Windows).
+On Windows, --socket accepts \\.\pipe\<name> directly or normalizes a plain name/path (e.g. stury.sock) to \\.\pipe\<name>.
 Experimental: the serve protocol and flags may change before 1.0.
 `
 
 @(private = "file")
 HELP_SERVE_FOOT :: `
-Protocol (1 UTF-8 JSON object per line over the Unix socket):
+Protocol (1 UTF-8 JSON object per line over the local socket/pipe):
   Ops: ping, stats, compile, query, check, convert, fmt
   Req: {"id":1,"op":"query","lang":"jq","filter":".a","data":{"a":42}}
   Res: {"id":1,"ok":true,"results":[42],"cached":false}
   Err: {"id":1,"ok":false,"error":{"code":"PARSE_ERROR","message":"..."}}
 
-Note: Binds owner-only (0600) and denies file paths, jq imports, and external
-  $ref loads unless --allow-files is passed. See docs/cli.md for full schema.
+Note: Binds owner-only (0600 on Unix; current-user DACL + PIPE_REJECT_REMOTE_CLIENTS on Windows)
+  and denies file paths, jq imports, and external $ref loads unless --allow-files is passed.
+  See docs/cli.md for full schema.
 `
 
 @(private = "file")

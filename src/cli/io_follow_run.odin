@@ -3,12 +3,13 @@ package cli
 import "base:runtime"
 import "core:fmt"
 import "core:io"
+import "core:os"
 import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:stury"
 
-@(private = "file")
+@(private)
 follow_eval_record_doc :: proc(
 	o: ^Options,
 	sh: ^Shared_Query_State,
@@ -35,7 +36,7 @@ follow_eval_record_doc :: proc(
 	return follow_eval_outcome(o, sh, worker, osink, ee, disp, raw, sp, stderr_w, alloc)
 }
 
-@(private = "file")
+@(private)
 follow_report_bad :: proc(
 	qw: ^Quarantine_Writer,
 	osink: ^Out_Stream,
@@ -93,6 +94,15 @@ run_follow_query :: proc(
 	defer {
 		follow_restore_stop_signals(&sig_state)
 		follow_reset_stop()
+	}
+
+	use_multi := len(o.files) > 1 || len(o.globs) > 0
+	if !use_multi && len(o.files) == 1 {
+		p0 := o.files[0]
+		use_multi = follow_is_glob_pattern(p0) || os.is_dir(p0)
+	}
+	if use_multi {
+		return run_follow_multi(o, cfg, plan, sh, worker, osink, emit, qw, pin, stderr_w, alloc)
 	}
 
 	path := o.files[0]

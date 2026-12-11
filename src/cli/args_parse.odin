@@ -429,7 +429,7 @@ parse_args :: proc(args: []string, allocator := context.allocator) -> (o: Option
 				} else {
 					return o, fmt.aprintf("schema takes infer, sample, odin, check, or diff, not %s", a, allocator = allocator)
 				}
-			case (o.command == .Run || (o.command == .Edit && o.patch_file == "" && o.merge_patch_file == "")) && o.filter == nil:
+			case ((o.command == .Run && !o.repl) || (o.command == .Edit && o.patch_file == "" && o.merge_patch_file == "")) && o.filter == nil:
 				o.filter = a
 			case rest_mode == .Args:
 				append(&o.positional, Pos_Spec{raw = a})
@@ -624,6 +624,12 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		o.edit_docs_mode = mode
 	case "diff":                o.diff_preview = true
 	case "follow":              o.follow = true
+	case "repl":
+		o.repl = true
+		if f, has_f := o.filter.?; has_f {
+			append(&o.files, f)
+			o.filter = nil
+		}
 	case "each":                o.each = true
 	case "no-filename":         o.no_filename = true
 	case "no-ignore":           o.no_ignore = true; o.cli_set += {.No_Ignore}

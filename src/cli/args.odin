@@ -204,6 +204,7 @@ Options :: struct {
 	edit_docs_ranges:  [dynamic]Edit_Doc_Range,
 	diff_preview:      bool,
 	follow:            bool,
+	repl:              bool,
 	each:              bool,
 	no_filename:       bool,
 	no_ignore:         bool,

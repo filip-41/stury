@@ -95,7 +95,7 @@ COMP_SUBCOMMANDS := [?]Comp_Cmd{
 	{"inspect",     "Inspect metadata and schema of Parquet, Arrow, XLSX, ODS, or CSV/TSV files"},
 	{"schema",      "Infer, sample, emit Odin (odin), check, or diff schemas"},
 	{"config",      "Print or validate the active project configuration"},
-	{"serve",       "Run persistent NDJSON server over a Unix domain socket (experimental)"},
+	{"serve",       "Run persistent NDJSON server over a Unix domain socket or Windows named pipe (experimental)"},
 	{"completions", "Generate shell completion scripts"},
 	{"help",        "Show help for stury or a subcommand"},
 }
@@ -140,7 +140,8 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"exit-status",     "e", "Set exit status based on last output", .None, {.Root, .Edit}, false, false},
 	{"stream",          "",  "Parse input in streaming mode", .None, {.Root}, false, false},
 	{"stream-errors",   "",  "Parse input in streaming mode with error events", .None, {.Root}, false, false},
-	{"follow",          "",  "Follow growing record-framed file", .None, {.Root}, false, false},
+	{"follow",          "",  "Follow growing record-framed files, directories, or globs", .None, {.Root}, false, false},
+	{"repl",            "",  "Interactive TTY-gated filter REPL for pipelines", .None, {.Root}, false, false},
 	{"sample",          "",  "Reservoir-sample N records uniformly", .Any, {.Root}, false, false},
 	{"each",            "",  "Run filter per file with filename labels", .None, {.Root}, false, false},
 	{"no-filename",     "",  "Omit filename labels with --each", .None, {.Root}, false, false},
@@ -244,7 +245,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"comments",        "",  "Emit schema descriptions as comments", .None, {.Sample}, false, false},
 	{"package",         "",  "Generated Odin package name", .Any, {.Odin}, false, false},
 	// Persistent socket server (`serve`)
-	{"socket",            "",  "Unix domain socket path to listen on", .File, {.Serve}, false, false},
+	{"socket",            "",  "Unix domain socket path or Windows named pipe (\\\\.\\pipe\\<name>) to listen on", .File, {.Serve}, false, false},
 	{"max-cache",         "",  "Maximum cached compiled filters and schemas (0 disables)", .Any, {.Serve}, false, false},
 	{"max-request-bytes", "",  "Maximum NDJSON request line size in bytes", .Any, {.Serve}, false, false},
 	{"idle-timeout",      "",  "Exit after milliseconds with no active connections (0 disables)", .Any, {.Serve}, false, false},

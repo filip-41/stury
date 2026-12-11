@@ -17,8 +17,9 @@ Stdin_Kind :: enum u8 {
 
 @(private)
 Run_Ctx :: struct {
-	fast_exit:    bool,
-	stdout_wrote: bool,
+	fast_exit:           bool,
+	stdout_wrote:        bool,
+	repl_input_override: Maybe([]u8),
 }
 
 @(private)
@@ -204,7 +205,7 @@ run_with_options :: proc(
 		return run_config(&cfg_eff, stdout_w, stderr_w, alloc, rctx)
 	}
 
-	if opts.command == .Run && opts.filter == nil && !opts.from_file && stdin_kind == .Tty && stdout_is_tty {
+	if opts.command == .Run && opts.filter == nil && !opts.from_file && !opts.repl && stdin_kind == .Tty && stdout_is_tty {
 		_ = write_help(stderr_w, .Run, true)
 		return EXIT_USAGE
 	}
@@ -362,9 +363,13 @@ run_with_options :: proc(
 	case .Serve:
 		code = run_serve(&eff, eff_stdout_w, stderr_w, alloc)
 	case .Run:
-		code = run_query(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, rctx)
-		if eff.walked_dir && len(eff.files) > 0 && !eff.each && !eff.jsonpath && !eff.sql && !eff.xpath && !eff.css && code == EXIT_RUNTIME && stderr_w.procedure != nil {
-			fmt.wprintln(stderr_w, "stury: hint: --each runs each file on its own")
+		if eff.repl {
+			code = run_repl(&eff, stdin_override, eff_stdout_w, stderr_w, stdin_kind, stdout_is_tty, stderr_is_tty, alloc, rctx)
+		} else {
+			code = run_query(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, rctx)
+			if eff.walked_dir && len(eff.files) > 0 && !eff.each && !eff.jsonpath && !eff.sql && !eff.xpath && !eff.css && code == EXIT_RUNTIME && stderr_w.procedure != nil {
+				fmt.wprintln(stderr_w, "stury: hint: --each runs each file on its own")
+			}
 		}
 	}
 	if compress_stdout {
@@ -394,6 +399,7 @@ run_cli :: proc(
 	config_cwd := "",
 	env_config: Maybe(string) = nil,
 	stderr_is_tty := false,
+	repl_input_override: Maybe([]u8) = nil,
 ) -> int {
 	opts, perr := parse_args(args, alloc)
 	defer options_destroy(&opts)
@@ -403,7 +409,13 @@ run_cli :: proc(
 		return EXIT_USAGE
 	}
 	stdin_kind := Stdin_Kind.Tty if stdin_is_tty else (Stdin_Kind.Null if stdin_is_null else Stdin_Kind.Stream)
-	return run_with_options(&opts, stdin_override, stdout_w, stderr_w, stdout_is_tty, stdin_kind, discover_config, alloc, nil, config_cwd, env_config, stderr_is_tty)
+	rctx: Run_Ctx
+	rctx_ptr: ^Run_Ctx = nil
+	if repl_input_override != nil {
+		rctx.repl_input_override = repl_input_override
+		rctx_ptr = &rctx
+	}
+	return run_with_options(&opts, stdin_override, stdout_w, stderr_w, stdout_is_tty, stdin_kind, discover_config, alloc, rctx_ptr, config_cwd, env_config, stderr_is_tty)
 }
 
 // Write-only `io.Writer` over an `*os.File` that does not advertise `.Flush`,
@@ -458,14 +470,14 @@ run_process :: proc() -> int {
 	}
 	is_check_cmd := opts.command == .Check || (opts.command == .Schema && opts.schema_verb == .Check)
 	need_stdin_kind := !opts.show_help && !opts.show_version && !opts.show_build_config && opts.command != .Completions && opts.command != .Config && opts.command != .Serve &&
-		((opts.command == .Run && opts.filter == nil && !opts.from_file) ||
+		((opts.command == .Run && (opts.repl || (opts.filter == nil && !opts.from_file))) ||
 		 (is_check_cmd && opts.check_filter == nil && len(opts.files) == 0 && opts.files_from == "") ||
 		 (opts.command == .Fmt && len(opts.files) == 0 && opts.files_from == "") ||
 		 (opts.command == .Inspect && len(opts.files) == 0 && opts.files_from == ""))
 	need_stdout_tty := opts.show_help || (!opts.show_version && !opts.show_build_config && opts.command != .Completions && opts.command != .Config && opts.command != .Serve &&
 		(need_stdin_kind || opts.has_to || opts.compress != .None || (opts.color_mode == .Auto && !opts.raw)))
 	stdout_tty := os.is_tty(os.stdout) if need_stdout_tty else false
-	need_stderr_tty := opts.command == .Run && !opts.show_help && !opts.show_version && !opts.show_build_config && !opts.jsonpath && !opts.raw && !opts.exit_status
+	need_stderr_tty := opts.command == .Run && !opts.show_help && !opts.show_version && !opts.show_build_config && (opts.repl || (!opts.jsonpath && !opts.raw && !opts.exit_status))
 	stderr_tty := os.is_tty(os.stderr) if need_stderr_tty else false
 	stdin_kind := Stdin_Kind.Stream
 	if need_stdin_kind {
