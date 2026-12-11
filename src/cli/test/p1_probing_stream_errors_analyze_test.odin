@@ -13,33 +13,7 @@ import "stury:testkit"
 
 @(private = "file")
 invoke_pipe_stdin_p1 :: proc(t: ^testing.T, args: []string, input: []u8) -> Run_Out {
-	sync.mutex_guard(&pipe_stdin_lock)
-	r, w, perr := os.pipe()
-	testing.expectf(t, perr == nil && r != nil && w != nil, "os.pipe failed: %v", perr)
-	if perr != nil || r == nil || w == nil {
-		return {}
-	}
-	for left := input; len(left) > 0; {
-		n, werr := os.write(w, left)
-		testing.expectf(t, werr == nil && n > 0, "pipe write failed: %v", werr)
-		if werr != nil || n <= 0 {
-			break
-		}
-		left = left[n:]
-	}
-	_ = os.close(w)
-
-	prev_stdin := os.stdin
-	os.stdin = r
-	defer {
-		os.stdin = prev_stdin
-		_ = os.close(r)
-	}
-
-	ob := strings.builder_make(context.allocator)
-	eb := strings.builder_make(context.allocator)
-	code := cli.run_cli(args, nil, strings.to_writer(&ob), strings.to_writer(&eb), false, false, context.allocator)
-	return {code = code, stdout = strings.to_string(ob), stderr = strings.to_string(eb)}
+	return invoke_pipe_stdin_async(t, args, input)
 }
 
 @(private = "file")

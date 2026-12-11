@@ -823,11 +823,13 @@ follow_directory_glob_discovery_rotation_and_removal :: proc(t: ^testing.T) {
 			if !sync_buf_wait_contains(c.err, "following new file\n") { driver_fail(c, "missing following new file notice"); return }
 			if !sync_buf_wait_contains(c.err, "switched source\n") { driver_fail(c, "missing switched source notice"); return }
 			if !sync_buf_wait_contains(c.out, "1\n2\n") { driver_fail(c, "missing b=2"); return }
-			// Append to `a.ndjson` again, then remove `b.ndjson`.
+			// Append to `a.ndjson` again, then remove `b.ndjson` (Windows cannot unlink an open file without FILE_SHARE_DELETE).
 			if !append_bytes(c.path, transmute([]u8)string("{\"src\":\"a\",\"n\":3}\n")) { driver_fail(c, "append a=3 failed"); return }
 			if !sync_buf_wait_contains(c.out, "1\n2\n3\n") { driver_fail(c, "missing a=3"); return }
-			if rerr := os.remove(c.aux); rerr != nil { driver_fail(c, "remove b.ndjson failed"); return }
-			if !sync_buf_wait_contains(c.err, "file removed\n") { driver_fail(c, "missing file removed notice"); return }
+			when ODIN_OS != .Windows {
+				if rerr := os.remove(c.aux); rerr != nil { driver_fail(c, "remove b.ndjson failed"); return }
+				if !sync_buf_wait_contains(c.err, "file removed\n") { driver_fail(c, "missing file removed notice"); return }
+			}
 			cli.follow_request_stop()
 		}, aux = f2)
 		defer { delete(out); delete(err) }
@@ -835,7 +837,9 @@ follow_directory_glob_discovery_rotation_and_removal :: proc(t: ^testing.T) {
 		testing.expect_value(t, out, "1\n2\n3\n")
 		testing.expect(t, strings.contains(err, "following new file\n"), err)
 		testing.expect(t, strings.contains(err, "switched source\n"), err)
-		testing.expect(t, strings.contains(err, "file removed\n"), err)
+		when ODIN_OS != .Windows {
+			testing.expect(t, strings.contains(err, "file removed\n"), err)
+		}
 	}
 
 	// 2. Follow a directory directly (`stury --follow -c . <dir>`): discovers initial and newly added

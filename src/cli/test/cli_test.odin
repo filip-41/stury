@@ -2732,13 +2732,13 @@ cli_multidoc_vars_and_fmt_range :: proc(t: ^testing.T) {
 		f0 := write_tmp_file(t, dir, "first.yaml", transmute([]u8)string("---\nv: 1\n---\nv: 2\n")); defer delete(f0)
 		f1 := write_tmp_file(t, dir, "second.yaml", transmute([]u8)string("---\nv: 3\n")); defer delete(f1)
 
-		rmf := invoke({"-c", `[$FILEINDEX, $DOCINDEX, ($FILENAME | split("/")[-1]), .v]`, f0, f1})
+		rmf := invoke({"-c", `[$FILEINDEX, $DOCINDEX, ($FILENAME | gsub("\\\\"; "/") | split("/")[-1]), .v]`, f0, f1})
 		defer run_out_destroy(&rmf)
 		testing.expect_value(t, rmf.code, 0)
 		testing.expect_value(t, rmf.stdout, "[0,0,\"first.yaml\",1]\n[0,1,\"first.yaml\",2]\n[1,0,\"second.yaml\",3]\n")
 
 		// `--each` resets `$DOCINDEX` per file while incrementing `$FILEINDEX`.
-		reach := invoke({"--each", "-c", `[$FILEINDEX, $DOCINDEX, ($FILENAME | split("/")[-1]), .v]`, f0, f1})
+		reach := invoke({"--each", "-c", `[$FILEINDEX, $DOCINDEX, ($FILENAME | gsub("\\\\"; "/") | split("/")[-1]), .v]`, f0, f1})
 		defer run_out_destroy(&reach)
 		testing.expect_value(t, reach.code, 0)
 		testing.expect(t, strings.contains(reach.stdout, ":[0,0,\"first.yaml\",1]\n") &&
@@ -2746,7 +2746,7 @@ cli_multidoc_vars_and_fmt_range :: proc(t: ^testing.T) {
 			strings.contains(reach.stdout, ":[1,0,\"second.yaml\",3]\n"), reach.stdout)
 
 		// `-n` with `inputs` updates `$FILEINDEX`, `$DOCINDEX`, `$FILENAME` across files.
-		rin := invoke({"-n", "-c", `[inputs | [$FILEINDEX, $DOCINDEX, ($FILENAME | split("/")[-1]), .v]]`, f0, f1})
+		rin := invoke({"-n", "-c", `[inputs | [$FILEINDEX, $DOCINDEX, ($FILENAME | gsub("\\\\"; "/") | split("/")[-1]), .v]]`, f0, f1})
 		defer run_out_destroy(&rin)
 		testing.expect_value(t, rin.code, 0)
 		testing.expect_value(t, rin.stdout, "[[0,0,\"first.yaml\",1],[0,1,\"first.yaml\",2],[1,0,\"second.yaml\",3]]\n")
