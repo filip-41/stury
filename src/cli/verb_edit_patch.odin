@@ -363,11 +363,12 @@ run_edit_patch :: proc(
 		file_eopts := engine.Edit_Options{budget = file_o.budget, reflow = file_o.reflow, edit_anchors = file_o.edit_anchors, indent = 0 if file_o.compact else u8(max(file_o.indent, 0)), tab = file_o.tab && !file_o.compact}
 		file_yopts := tape.Yaml_Options{dialect = file_o.yaml_schema} if file_o.yaml_schema_set else {}
 		disp := "<stdin>" if p == "-" else p
+		explicit_spec := file_spec_is_explicit(&file_o, p, alloc)
 		sp, fr := detect_file_spec(&file_o, p, alloc)
 		e, _ := engine.entry_of_spec(sp)
 		skip_rel := fast_exit && pidx == len(paths) - 1
 
-		v, rok := read_input_view_ci(ci_ptr, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e), opts = &file_o, spec_hint = sp)
+		v, rok := read_input_view_ci(ci_ptr, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e), opts = &file_o, spec_hint = sp if explicit_spec else nil)
 		if !rok {
 			if v.data_err {
 				if ci_ptr != nil { _ = ci_report_add_target(ci_ptr, p, "<stdin>") }
@@ -379,8 +380,12 @@ run_edit_patch :: proc(
 		}
 		if ci_ptr != nil { _ = ci_report_add_target(ci_ptr, p, "<stdin>") }
 		defer if !skip_rel { input_view_release(&v) }
-		ro := read_opts_of(&file_o, sp, runner, xml_transcoded = v.transcoded)
 		src := v.data
+		if !explicit_spec {
+			sp, fr, _ = resolve_input_spec(&file_o, p, src, alloc)
+			e, _ = engine.entry_of_spec(sp)
+		}
+		ro := read_opts_of(&file_o, sp, runner, xml_transcoded = v.transcoded)
 		if e.family == .Json && fr == .Single && is_empty_after_bom(src) {
 			if ci_ptr != nil {
 				_ = ci_record_empty_json(ci_ptr, disp)
@@ -532,6 +537,7 @@ run_edit_patch :: proc(
 		if ci_ptr == nil && file_dropped != {} {
 			write_dropped_facts_note(stderr_w, disp, file_dropped)
 		}
+		maybe_write_inferred_facts_note(&file_o, ci_ptr, stderr_w, disp, sp)
 		edit_emit_unshare_notes(unshared[:], disp, stderr_w, ci_ptr, alloc)
 
 		if file_o.diff_preview {

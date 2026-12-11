@@ -38,6 +38,7 @@ follow_eval_record_doc :: proc(
 
 @(private)
 follow_report_bad :: proc(
+	o: ^Options,
 	qw: ^Quarantine_Writer,
 	osink: ^Out_Stream,
 	stderr_w: io.Writer,
@@ -56,6 +57,10 @@ follow_report_bad :: proc(
 	_ = print_tape_error(stderr_w, disp, err, src, sp, ignoring = true, place_src = place_src, place_off = place_off, line_offset = i64(win_pos.line), col_offset = i64(win_pos.col))
 	if qw != nil && qw.active {
 		_ = quarantine_write_bad(qw, file_rec_no, disp, err, raw, sp, alloc, place_src = place_src, place_off = place_off, line_offset = i64(win_pos.line), col_offset = i64(win_pos.col))
+	}
+	if inband_stream_errors(o) {
+		_ = stream_error_write_bad(osink, file_rec_no, disp, err, raw, sp, alloc, redact = len(o.redact_paths) > 0, seq = o.seq, place_src = place_src, place_off = place_off, line_offset = i64(win_pos.line), col_offset = i64(win_pos.col))
+		_ = out_stream_flush(osink)
 	}
 }
 
@@ -277,7 +282,7 @@ run_follow_query :: proc(
 					if rinfo.err != nil {
 						bad_cnt += 1
 						adj := adjust_window_err(rinfo.err, win_from)
-						follow_report_bad(qw, osink, stderr_w, path, adj, buf[:], buf[:], 0, raw, sp, file_rec_no, win_pos, alloc)
+						follow_report_bad(o, qw, osink, stderr_w, path, adj, buf[:], buf[:], 0, raw, sp, file_rec_no, win_pos, alloc)
 						continue
 					}
 					rec_line := follow_record_line(win_pos, buf[:], raw_hi)
@@ -296,9 +301,9 @@ run_follow_query :: proc(
 								bad_cnt += 1
 								adj_err, in_row := adjust_dsv_hdr_err(dberr, u64(len(dsv_hdr)))
 								if in_row {
-									follow_report_bad(qw, osink, stderr_w, path, adj_err, raw, buf[:], u64(raw_lo), raw, sp, file_rec_no, win_pos, alloc)
+									follow_report_bad(o, qw, osink, stderr_w, path, adj_err, raw, buf[:], u64(raw_lo), raw, sp, file_rec_no, win_pos, alloc)
 								} else {
-									follow_report_bad(qw, osink, stderr_w, path, adj_err, dsv_hdr[:], dsv_hdr[:], 0, raw, sp, file_rec_no, {}, alloc)
+									follow_report_bad(o, qw, osink, stderr_w, path, adj_err, dsv_hdr[:], dsv_hdr[:], 0, raw, sp, file_rec_no, {}, alloc)
 								}
 								continue
 							}
@@ -331,7 +336,7 @@ run_follow_query :: proc(
 						doc, berr2 := engine.build(raw, sp, ro, alloc)
 						if berr2 != nil {
 							bad_cnt += 1
-							follow_report_bad(qw, osink, stderr_w, path, berr2, raw, buf[:], u64(raw_lo), raw, sp, file_rec_no, win_pos, alloc)
+							follow_report_bad(o, qw, osink, stderr_w, path, berr2, raw, buf[:], u64(raw_lo), raw, sp, file_rec_no, win_pos, alloc)
 							continue
 						}
 						if needs_provenance(o) && !fe.binary {

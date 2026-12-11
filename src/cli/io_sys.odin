@@ -315,6 +315,59 @@ detect_file_spec :: proc(o: ^Options, path: string, alloc := context.allocator) 
 	return sp, fr
 }
 
+// Reports whether `path` has an explicit format via `--from`, `--seq`, a project-config rule,
+// or a recognized file extension.
+file_spec_is_explicit :: proc(o: ^Options, path: string, alloc := context.allocator) -> bool {
+	if o.has_from || o.seq {
+		return true
+	}
+	if path != "-" && path != "" {
+		if o.project_config != nil && o.project_config.loaded {
+			if _, _, rok := config_rule_format_for_path(o.project_config, path, alloc); rok {
+				return true
+			}
+		}
+		if _, _, ok := detect_path_format(path); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// Resolves input `(spec, framing)` with bounded content probing (first `<= 8 KiB` after BOM)
+// when no explicit `--from`, `--seq`, project-config rule, or recognized extension applies.
+resolve_input_spec :: proc(o: ^Options, path: string, data: []u8, alloc := context.allocator) -> (sp: engine.Spec, fr: engine.Framing, probed: bool) {
+	sp, fr = detect_file_spec(o, path, alloc)
+	if !file_spec_is_explicit(o, path, alloc) && len(data) > 0 {
+		if pe, pfr, ok := engine.probe_content_format(data, alloc); ok {
+			sp = promote_yaml_spec(o, pe.spec)
+			fr = pfr
+			probed = true
+		}
+	}
+	return sp, fr, probed
+}
+
+// Reports whether `sp` is a text format whose scalar types are inferred by `--infer`
+// (CSV/TSV/DSV, XML, HTML) rather than guaranteed native format types.
+format_supports_infer :: proc "contextless" (sp: engine.Spec) -> bool {
+	if fe, ok := engine.entry_of_spec(sp); ok {
+		return fe.tabular || fe.family == .Xml || fe.family == .Html
+	}
+	return false
+}
+
+// Emits a `--facts` note when `--infer` is active on a text format so inferred scalar types are
+// clearly labeled as inferred (not guaranteed native format types).
+maybe_write_inferred_facts_note :: proc(o: ^Options, ci_rep: ^CI_Report, stderr_w: io.Writer, disp: string, sp: engine.Spec) {
+	if o == nil || !o.infer || !o.diff_facts || ci_rep != nil || stderr_w.procedure == nil {
+		return
+	}
+	if format_supports_infer(sp) {
+		fmt.wprintf(stderr_w, "stury: note (%s): scalar types are inferred (--infer; not native format types)\n", disp)
+	}
+}
+
 // Attaches format-specific read options only to matching format families.
 read_opts_of :: proc(o: ^Options, sp: engine.Spec, runner: ^tape.Runner, xml_transcoded := false) -> tape.Options {
 	ro := tape.Options{budget = o.budget, dups = o.dups, runner = runner}

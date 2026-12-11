@@ -43,6 +43,9 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 		if serr != nil {
 			return {err = .No_Memory if is_alloc_err(serr) else .Read_Error, read_err = serr}
 		}
+		if opts.stats != nil {
+			stats_add_nodes(opts.stats, u64(len(pdoc.nodes)))
+		}
 		meta := Record_Meta{file_index = opts.file_index, file_path = opts.file_path, lo = 0, hi = u64(len(src)), raw_bytes = src}
 		matched, wrong, perr := eval_predicate_doc(&pdoc, cw, meta, opts, &pred_heap, &pred_heap_ready)
 		tape.destroy(&pdoc)
@@ -53,6 +56,7 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 			if opts.eval == nil {
 				return {err = .Failed}
 			}
+			stats_set_fallback(opts.stats, "partial_scan_tainted" if perr == .Tainted else "predicate_type_mismatch")
 			notify_worker_fallback(opts, opts.file_index, 0)
 			fb := opts^
 			fb.fast_json = .None
@@ -63,7 +67,11 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 		if perr != .None {
 			return {err = perr}
 		}
-		return exec_whole(dec, src, opts) if matched else {}
+		if !matched {
+			stats_add_records(opts.stats, 1, 0, 1)
+			return {}
+		}
+		return exec_whole(dec, src, opts)
 	}
 
 	ro := build_tape_opts(opts, allow_parallel = opts.runner != nil && opts.runner.threads > 0)
@@ -71,15 +79,24 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 	cur_start := start_pos
 	if cur_start == 0 && .Tabular_Header in dec.entry.caps && tf == .Lines && ro.pieces == nil {
 		if cres, tail_pos, handled := exec_dsv_conditional_parallel(dec, src, ro, cw, opts); handled {
+			if opts.stats != nil {
+				matched := min(cres.emitted, cres.records)
+				stats_add_records(opts.stats, cres.records, matched, cres.records - matched)
+			}
 			if tail_pos == 0 {
 				return cres
 			}
+			stats_set_fallback(opts.stats, "dsv_quote_tail_fallback")
 			res = cres
 			cur_start = tail_pos
 		}
 	}
 	if cur_start == 0 && dec.parallel && ro.runner != nil && ro.runner.threads > 0 && ro.pieces == nil && (tf == .Lines || tf == .Seq) {
 		if cres, handled := exec_json_conditional_parallel(plan, dec, src, tf, ro, &dem, cw, opts); handled {
+			if opts.stats != nil {
+				matched := min(cres.emitted, cres.records)
+				stats_add_records(opts.stats, cres.records, matched, cres.records - matched)
+			}
 			return cres
 		}
 	}
@@ -118,6 +135,9 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 			raw := record_slice(src, r_info)
 			meta := make_record_meta(opts, res.records, r_info, raw)
 			res.records += 1
+			if opts.stats != nil {
+				stats_add_nodes(opts.stats, u64(len(docs[i].nodes)))
+			}
 			matched, wrong, perr := eval_predicate_doc(&docs[i], cw, meta, opts, &pred_heap, &pred_heap_ready)
 			is_tainted := perr == .Tainted
 			if wrong || is_tainted {
@@ -130,12 +150,15 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 					res.err = .Failed
 					return res
 				}
+				stats_set_fallback(opts.stats, "partial_scan_tainted" if is_tainted else "predicate_type_mismatch")
 			} else if perr != .None {
 				res.err = perr
 				return res
 			} else if !matched {
+				stats_add_records(opts.stats, 1, 0, 1)
 				continue
 			}
+			stats_add_records(opts.stats, 1, 1, 0)
 
 			sub: Exec_Result
 			ok: bool

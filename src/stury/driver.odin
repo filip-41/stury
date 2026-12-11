@@ -22,11 +22,13 @@ Session_Exec_Options :: struct {
 	coalesce_emit:         bool,
 	spine_collect_compact: bool,
 	skip_bad:              bool,
+	skip_budget_errors:    bool,
 	on_bad_record:         engine.Bad_Record_Proc,
 	bad_ctx:               rawptr,
 	disable_workers:       bool,
 	file_index:            int,
 	file_path:             string,
+	stats:                 ^engine.Exec_Stats,
 	release_input:         proc(ctx: rawptr, upto: u64),
 	release_input_ctx:     rawptr,
 }
@@ -59,6 +61,8 @@ session_make_exec_opts :: proc(
 		rerun_whole_on_taint = true,
 		file_index           = opts.file_index,
 		file_path            = opts.file_path,
+		stats                = opts.stats,
+		skip_budget_errors   = opts.skip_budget_errors,
 		allocator            = exec_alloc,
 	}
 

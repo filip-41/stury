@@ -202,7 +202,7 @@ root_flag_group :: proc "contextless" (f: Comp_Flag) -> Root_Help_Group {
 	     "with", "args", "jsonargs", "jsonpath", "sql", "permissive",
 	     "xpath", "xpath-ns", "css", "exit-status", "stream", "stream-errors",
 	     "follow", "repl", "sample", "each", "no-filename", "where", "path-out",
-	     "explain", "no-file-refs", "seed":
+	     "explain", "explain-analyze", "no-file-refs", "seed":
 		return .Query
 	case "skip-bad", "quarantine", "threads",
 	     "max-depth", "max-memory", "max-steps", "max-nodes", "expansion-limit":

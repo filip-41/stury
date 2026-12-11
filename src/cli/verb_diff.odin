@@ -215,17 +215,27 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	defer file_policy_destroy(&fp_a)
 	defer file_policy_destroy(&fp_b)
 
+	explicit_a := file_spec_is_explicit(&file_oa, o.files[0], alloc)
+	explicit_b := file_spec_is_explicit(&file_ob, o.files[1], alloc)
 	sp_a, fr_a := detect_file_spec(&file_oa, o.files[0], alloc)
 	sp_b, fr_b := detect_file_spec(&file_ob, o.files[1], alloc)
 	ea, _ := engine.entry_of_spec(sp_a)
 	eb, _ := engine.entry_of_spec(sp_b)
-	va, ok_a := read_input_view(o.files[0], stdin_override, stderr_w, alloc, max_memory = file_oa.budget.memory, is_binary = entry_skips_magic_decomp(ea), opts = &file_oa, spec_hint = sp_a)
+	va, ok_a := read_input_view(o.files[0], stdin_override, stderr_w, alloc, max_memory = file_oa.budget.memory, is_binary = entry_skips_magic_decomp(ea), opts = &file_oa, spec_hint = sp_a if explicit_a else nil)
 	if !ok_a { return EXIT_RUNTIME if va.data_err else EXIT_USAGE }
 	defer if !fast_exit { input_view_release(&va) }
-	vb, ok_b := read_input_view(o.files[1], stdin_override, stderr_w, alloc, max_memory = file_ob.budget.memory, is_binary = entry_skips_magic_decomp(eb), opts = &file_ob, spec_hint = sp_b)
+	vb, ok_b := read_input_view(o.files[1], stdin_override, stderr_w, alloc, max_memory = file_ob.budget.memory, is_binary = entry_skips_magic_decomp(eb), opts = &file_ob, spec_hint = sp_b if explicit_b else nil)
 	if !ok_b { return EXIT_RUNTIME if vb.data_err else EXIT_USAGE }
 	defer if !fast_exit { input_view_release(&vb) }
 	src_a, src_b := va.data, vb.data
+	if !explicit_a {
+		sp_a, fr_a, _ = resolve_input_spec(&file_oa, o.files[0], src_a, alloc)
+		ea, _ = engine.entry_of_spec(sp_a)
+	}
+	if !explicit_b {
+		sp_b, fr_b, _ = resolve_input_spec(&file_ob, o.files[1], src_b, alloc)
+		eb, _ = engine.entry_of_spec(sp_b)
+	}
 
 	da, build_a := build_diff_document(&file_oa, src_a, "<stdin>" if o.files[0] == "-" else o.files[0], sp_a, fr_a, read_opts_of(&file_oa, sp_a, runner, xml_transcoded = va.transcoded), stderr_w, alloc)
 	if !build_a { return EXIT_RUNTIME }
@@ -304,7 +314,9 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		fmt.wprintf(stderr_w, "stury: --key %s matched no array element\n", o.diff_keys_raw[idx] if (idx >= 0 && idx < len(o.diff_keys_raw)) else "?")
 		return EXIT_USAGE
 	}
-	if !print_diff_changes(&osink, &da.doc, &db.doc, res.changes, o.report == .Ndjson, "", alloc) || !out_stream_flush(&osink) {
+	inferred_a := file_oa.infer && o.diff_facts && format_supports_infer(sp_a)
+	inferred_b := file_ob.infer && o.diff_facts && format_supports_infer(sp_b)
+	if !print_diff_changes(&osink, &da.doc, &db.doc, res.changes, o.report == .Ndjson, "", alloc, inferred_a = inferred_a, inferred_b = inferred_b) || !out_stream_flush(&osink) {
 		return report_stdout_error(stderr_w, osink.io_err)
 	}
 	return EXIT_FALSY if len(res.changes) > 0 else EXIT_OK
@@ -441,8 +453,15 @@ write_fact_diff_line :: proc(sb: ^strings.Builder, steps: []tape.Step, prefix, n
 	strings.write_byte(sb, '\n')
 }
 
+@(private = "file")
+node_is_inferred_scalar :: proc "contextless" (doc: ^tape.Document, node: tape.Node_Index) -> bool {
+	if doc == nil || node == tape.NO_NODE || int(node) >= len(doc.nodes) { return false }
+	k := doc.nodes[node].kind
+	return k == .Number || k == .True || k == .False || k == .Null
+}
+
 @(private)
-print_diff_changes :: proc(osink: ^Out_Stream, doc_a, doc_b: ^tape.Document, changes: []engine.Diff_Change, as_json: bool, file: string, alloc: runtime.Allocator) -> bool {
+print_diff_changes :: proc(osink: ^Out_Stream, doc_a, doc_b: ^tape.Document, changes: []engine.Diff_Change, as_json: bool, file: string, alloc: runtime.Allocator, inferred_a := false, inferred_b := false) -> bool {
 	sb := strings.builder_make(alloc)
 	defer strings.builder_destroy(&sb)
 	old_attrs, new_attrs: [dynamic]Attr_KV
@@ -468,6 +487,7 @@ print_diff_changes :: proc(osink: ^Out_Stream, doc_a, doc_b: ^tape.Document, cha
 			if nw { delete(nt, alloc) }
 		}
 		if as_json {
+			is_inf := c.op != .Fact && ((inferred_a && c.op != .Added && node_is_inferred_scalar(doc_a, c.old_node)) || (inferred_b && c.op != .Removed && node_is_inferred_scalar(doc_b, c.new_node)))
 			strings.write_string(&sb, `{"path":`)
 			write_steps(&sb, c.path, true)
 			fmt.sbprintf(&sb, ",\"op\":\"%s\"", DIFF_OP_NAMES[c.op])
@@ -482,6 +502,9 @@ print_diff_changes :: proc(osink: ^Out_Stream, doc_a, doc_b: ^tape.Document, cha
 			if c.op != .Removed {
 				strings.write_string(&sb, `,"new":`)
 				if c.op == .Fact { write_json_escaped_string(&sb, nt) } else { strings.write_string(&sb, nt if nt != "" else "null") }
+			}
+			if is_inf {
+				strings.write_string(&sb, `,"inferred":true`)
 			}
 			strings.write_string(&sb, "}\n")
 		} else if c.op == .Fact && c.fact_kind == .Attribute {
@@ -525,12 +548,14 @@ print_diff_changes :: proc(osink: ^Out_Stream, doc_a, doc_b: ^tape.Document, cha
 			step := FACT_STEP_NAMES[c.fact_kind]
 			write_fact_diff_line(&sb, c.path, "", step if step != "" else "@fact", ot, nt, ot != "", nt != "" || ot == "")
 		} else {
+			is_inf := (inferred_a && c.op != .Added && node_is_inferred_scalar(doc_a, c.old_node)) || (inferred_b && c.op != .Removed && node_is_inferred_scalar(doc_b, c.new_node))
+			inf_sfx := " (inferred)" if is_inf else ""
 			fmt.sbprintf(&sb, "%c ", '+' if c.op == .Added else '-' if c.op == .Removed else '~')
 			write_steps(&sb, c.path, false)
 			#partial switch c.op {
-			case .Added:   fmt.sbprintf(&sb, ": %s\n", nt)
-			case .Removed: fmt.sbprintf(&sb, ": %s\n", ot)
-			case .Changed: fmt.sbprintf(&sb, ": %s -> %s\n", ot, nt)
+			case .Added:   fmt.sbprintf(&sb, ": %s%s\n", nt, inf_sfx)
+			case .Removed: fmt.sbprintf(&sb, ": %s%s\n", ot, inf_sfx)
+			case .Changed: fmt.sbprintf(&sb, ": %s -> %s%s\n", ot, nt, inf_sfx)
 			}
 		}
 		if strings.builder_len(sb) > 0 && !out_stream_write(osink, transmute([]u8)strings.to_string(sb)) { return false }

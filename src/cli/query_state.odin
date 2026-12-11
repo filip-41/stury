@@ -39,19 +39,22 @@ Static_Tab_Sink :: struct {
 
 @(private)
 Quarantine_Bad_Ctx :: struct {
-	qw:          ^Quarantine_Writer,
-	osink:       ^Out_Stream,
-	display:     string,
-	src:         []u8,
-	sp:          engine.Spec,
-	fr:          engine.Framing,
-	ignoring:    bool,
-	skip_active: bool,
-	bad_cnt:     i64,
-	scan_off:    u64,
-	rec_seen:    i64,
-	stderr_w:    io.Writer,
-	alloc:       runtime.Allocator,
+	qw:            ^Quarantine_Writer,
+	osink:         ^Out_Stream,
+	display:       string,
+	src:           []u8,
+	sp:            engine.Spec,
+	fr:            engine.Framing,
+	ignoring:      bool,
+	skip_active:   bool,
+	stream_errors: bool,
+	seq:           bool,
+	redact:        bool,
+	bad_cnt:       i64,
+	scan_off:      u64,
+	rec_seen:      i64,
+	stderr_w:      io.Writer,
+	alloc:         runtime.Allocator,
 }
 
 // CLI-specific per-worker state attached to `stury.Query_Worker.user_data`.

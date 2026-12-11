@@ -243,6 +243,16 @@ help_topics_hidden_flags_and_flag_migrations :: proc(t: ^testing.T) {
 		testing.expect_value(t, rex4.code, 2)
 		testing.expect(t, strings.contains(rex4.stderr, "--explain-config cannot be combined"), rex4.stderr)
 
+		rea_chk := invoke_str({"check", "--explain-analyze"}, "{}\n"); defer run_out_destroy(&rea_chk)
+		testing.expect_value(t, rea_chk.code, 2)
+		rea_fmt := invoke_str({"fmt", "--explain-analyze"}, "{}\n"); defer run_out_destroy(&rea_fmt)
+		testing.expect_value(t, rea_fmt.code, 2)
+		for sh in ([3]string{"bash", "zsh", "fish"}) {
+			rc := invoke({"completions", sh}); defer run_out_destroy(&rc)
+			testing.expect_value(t, rc.code, 0)
+			testing.expectf(t, strings.contains(rc.stdout, "explain-analyze"), "completions %s missing explain-analyze", sh)
+		}
+
 		bad_cfg := write_tmp_file(t, dir, "badcfg.toml", transmute([]u8)string("[defaults]\nmerge_keys = true\n")); defer delete(bad_cfg)
 		r_cfg := invoke({"config", "--check", "--config", bad_cfg}); defer run_out_destroy(&r_cfg)
 		testing.expect_value(t, r_cfg.code, 2)

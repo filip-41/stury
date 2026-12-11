@@ -217,6 +217,24 @@ check_stream_stdin :: proc(
 	cur_runner := runner
 	ro := read_opts_of(o, sp, cur_runner, xml_transcoded = bs.transcoded)
 	is_json_pipe := fr == .Single
+	if is_json_pipe && !file_spec_is_explicit(o, "-", alloc) {
+		_, _, was_probed, perr := byte_stream_probe_format(&bs, alloc)
+		if perr != nil {
+			_ = out_stream_flush(osink)
+			if stderr_w.procedure != nil {
+				fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(perr))
+			}
+			return EXIT_OK, true
+		}
+		if was_probed {
+			drained, dok, ddata := byte_stream_take_drained(&bs, disp, o.budget.memory, stderr_w, alloc)
+			if !dok {
+				return EXIT_RUNTIME if ddata else EXIT_OK, !ddata
+			}
+			defer delete(drained, alloc)
+			return check_one_file(o, sc, "-", drained, qw, osink, stderr_w, runner, lazy_pool, has_lazy_pool, bad_cnt, alloc, single_file, false, ci_rep, bl_filter, unrecorded_worst)
+		}
+	}
 	delim := u8(0x1e) if fr == .Seq else '\n'
 
 	st: Check_Rec_State
@@ -361,6 +379,7 @@ check_one_file :: proc(
 	unrecorded_worst: ^int = nil,
 ) -> (code: int, open_err: bool) {
 	if walk_report_unlisted(o, p, stderr_w) { return EXIT_OK, true }
+	explicit_spec := file_spec_is_explicit(o, p, alloc)
 	sp, fr := detect_file_spec(o, p, alloc)
 	e, _ := engine.entry_of_spec(sp)
 	if p == "-" && stdin_override == nil && e.id == .Json {
@@ -371,13 +390,17 @@ check_one_file :: proc(
 	}
 	disp := "<stdin>" if p == "-" else p
 	read_suppressed := false
-	v, rok := read_input_view_ci(ci_rep, p, stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e), bl_filter = bl_filter, suppressed = &read_suppressed, opts = o, spec_hint = sp)
+	v, rok := read_input_view_ci(ci_rep, p, stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e), bl_filter = bl_filter, suppressed = &read_suppressed, opts = o, spec_hint = sp if explicit_spec else nil)
 	if !rok {
 		if read_suppressed { return EXIT_OK, false }
 		return EXIT_RUNTIME if v.data_err else EXIT_OK, !v.data_err
 	}
 	defer if !skip_release { input_view_release(&v) }
 	src := v.data
+	if !explicit_spec {
+		sp, fr, _ = resolve_input_spec(o, p, src, alloc)
+		e, _ = engine.entry_of_spec(sp)
+	}
 
 	include_file := !single_file || o.walked || (o.each && !o.no_filename)
 	unbounded_ci := o.baseline_file != "" || o.update_baseline_file != ""

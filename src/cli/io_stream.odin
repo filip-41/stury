@@ -789,3 +789,72 @@ byte_stream_decompress_if_needed :: proc(
 	}
 	return true, false
 }
+
+// Probes up to `engine.PROBE_MAX_BYTES` of unread bytes from `bs` (after decompression/transcoding)
+// without consuming them. Returns immediately on fast JSON starts so interactive JSON pipes never
+// block waiting for additional reads.
+@(private)
+byte_stream_probe_format :: proc(bs: ^Byte_Stream, alloc: runtime.Allocator) -> (e: engine.Format_Entry, fr: engine.Framing, probed: bool, err: os.Error) {
+	if len(byte_stream_unread(bs)) == 0 && !bs.eof {
+		_ = byte_stream_fill(bs)
+	}
+	if bs.err != nil {
+		return {}, .Single, false, bs.err
+	}
+	// Ensure we have at least one non-whitespace byte past any leading UTF-8 BOM (up to PROBE_MAX_BYTES).
+	for !bs.eof && len(byte_stream_unread(bs)) < engine.PROBE_MAX_BYTES {
+		rem := byte_stream_unread(bs)
+		start := 3 if has_utf8_bom(rem) else 0
+		has_non_ws := false
+		for i := start; i < len(rem); i += 1 {
+			c := rem[i]
+			if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+				has_non_ws = true
+				break
+			}
+		}
+		if has_non_ws {
+			break
+		}
+		if !byte_stream_fill(bs) {
+			break
+		}
+	}
+	if bs.err != nil {
+		return {}, .Single, false, bs.err
+	}
+	rem := byte_stream_unread(bs)
+	if len(rem) == 0 || engine.probe_is_fast_json_start(rem) {
+		return {}, .Single, false, nil
+	}
+	// Non-JSON-looking prefix: fill up to `engine.PROBE_MAX_BYTES` (or EOF) for bounded try-parse.
+	for !bs.eof && len(byte_stream_unread(bs)) < engine.PROBE_MAX_BYTES {
+		if !byte_stream_fill(bs) {
+			break
+		}
+	}
+	if bs.err != nil {
+		return {}, .Single, false, bs.err
+	}
+	pe, pfr, pok := engine.probe_content_format(byte_stream_unread(bs), alloc)
+	return pe, pfr, pok, nil
+}
+
+// Drains all remaining unread bytes from `bs` into a caller-owned `[]u8` slice.
+@(private)
+byte_stream_take_drained :: proc(bs: ^Byte_Stream, disp: string, max_bytes: u64, stderr_w: io.Writer, alloc: runtime.Allocator) -> (data: []u8, ok: bool, data_err: bool) {
+	if dok, derr := byte_stream_drain(bs, disp, max_bytes, stderr_w); !dok {
+		return nil, false, derr
+	}
+	rem := byte_stream_unread(bs)
+	out, aerr := make([]u8, len(rem), alloc)
+	if aerr != nil {
+		if stderr_w.procedure != nil {
+			fmt.wprintf(stderr_w, "stury: error: Could not read %s: out of memory\n", disp)
+		}
+		return nil, false, true
+	}
+	copy(out, rem)
+	byte_stream_consume(bs, len(rem))
+	return out, true, false
+}

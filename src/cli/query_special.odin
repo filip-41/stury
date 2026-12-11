@@ -298,20 +298,11 @@ run_jq_special :: proc(
 		}
 		defer file_policy_destroy(&fp)
 		disp := "<stdin>" if p == "-" else p
+		explicit_spec := file_spec_is_explicit(&file_o, p, alloc)
 		sp, fr := detect_file_spec(&file_o, p, alloc)
 		e, _ := engine.entry_of_spec(sp)
-		if !check_xml_arrays_schema_binding(&file_o, sp, p, stderr_w) {
+		if explicit_spec && !check_xml_arrays_schema_binding(&file_o, sp, p, stderr_w) {
 			return EXIT_USAGE
-		}
-		file_xml_desc: ^engine.Schema_Description
-		if file_o.xml_arrays == .Schema && file_o.schema_file != "" {
-			if !has_cfg_rules && file_o.schema_file == o.schema_file && base_xml_desc != nil {
-				file_xml_desc = base_xml_desc
-			} else if .Xml_Arrays in e.caps && xml_sc_cache != nil {
-				fsc, fsc_ok := schema_cache_get(xml_sc_cache, &file_o, file_o.schema_file, stderr_w, stdin_override, strict_ddl_checks = false)
-				if !fsc_ok { return EXIT_USAGE }
-				file_xml_desc = fsc.description
-			}
 		}
 
 		// True incremental streaming parser for JSON / NDJSON / --seq under --stream / --stream-errors.
@@ -342,13 +333,35 @@ run_jq_special :: proc(
 
 		is_rec_table := e.tabular || .Columnar_Buffered_Write in e.caps
 		single_doc_mode := is_rec_table || promote_single_framing(e, fr) == .Single
-		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, allow_mmap = !single_doc_mode, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(e), opts = &file_o, spec_hint = sp)
+		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, allow_mmap = !single_doc_mode, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(e), opts = &file_o, spec_hint = sp if explicit_spec else nil)
 		if !rok {
 			if v.data_err { return EXIT_RUNTIME }
 			has_open_err = true
 			continue
 		}
 		b := v.data
+		if !explicit_spec {
+			sp, fr, _ = resolve_input_spec(&file_o, p, b, alloc)
+			e, _ = engine.entry_of_spec(sp)
+			if !check_xml_arrays_schema_binding(&file_o, sp, p, stderr_w) {
+				input_view_release(&v)
+				return EXIT_USAGE
+			}
+			is_rec_table = e.tabular || .Columnar_Buffered_Write in e.caps
+		}
+		file_xml_desc: ^engine.Schema_Description
+		if file_o.xml_arrays == .Schema && file_o.schema_file != "" {
+			if !has_cfg_rules && file_o.schema_file == o.schema_file && base_xml_desc != nil {
+				file_xml_desc = base_xml_desc
+			} else if .Xml_Arrays in e.caps && xml_sc_cache != nil {
+				fsc, fsc_ok := schema_cache_get(xml_sc_cache, &file_o, file_o.schema_file, stderr_w, stdin_override, strict_ddl_checks = false)
+				if !fsc_ok {
+					input_view_release(&v)
+					return EXIT_USAGE
+				}
+				file_xml_desc = fsc.description
+			}
+		}
 		ro := read_opts_of(&file_o, sp, nil, xml_transcoded = v.transcoded)
 		last_disp = disp
 		last_nl = count_newlines(b)
@@ -475,6 +488,7 @@ run_jq_special :: proc(
 					_ = out_stream_flush(osink)
 					_ = print_tape_error(stderr_w, disp, rerr, b, sp, ignoring = true)
 					if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_idx, disp, rerr, rec, sp, alloc, b) }
+					if inband_stream_errors(&file_o) { _ = stream_error_write_bad(osink, rec_idx, disp, rerr, rec, sp, alloc, redact = len(file_o.redact_paths) > 0, seq = file_o.seq, place_src = b) }
 					continue
 				}
 				rec_loop_close(&it)

@@ -241,7 +241,7 @@ follow_refuses_invalid_options_and_formats :: proc(t: ^testing.T) {
 		{{"--follow", "-n", ".", jpath}, "cannot be combined with --null-input"},
 		{{"--follow", "--each", ".", jpath}, "cannot be combined with --each"},
 		{{"--follow", "--stream", ".", jpath}, "cannot be combined with --stream"},
-		{{"--follow", "--stream-errors", ".", jpath}, "cannot be combined with --stream-errors"},
+		{{"--follow", "--stream", "--stream-errors", ".", jpath}, "cannot be combined with --stream"},
 		{{"--follow", "--to", "table", ".", jpath}, "cannot be combined with --to table"},
 		{{"--follow", "--to", "markdown", ".", jpath}, "cannot be combined with --to markdown"},
 		{{"--follow", "--to", "csv", "--grow-header", ".", jpath}, "cannot be combined with --grow-header"},
@@ -935,4 +935,40 @@ follow_directory_glob_discovery_rotation_and_removal :: proc(t: ^testing.T) {
 		testing.expect_value(t, rm.code, 2)
 		testing.expect(t, strings.contains(rm.stderr, "Could not open directory"), rm.stderr)
 	}
+}
+
+@(test)
+follow_stream_errors_inband_envelopes :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+	path := write_tmp_file(t, dir, "live.ndjson", transmute([]u8)string("{\"id\":1}\n"))
+	defer delete(path)
+
+	code, out, err := run_follow_live(
+		t,
+		{"--follow", "--stream-errors", "-c", ".", path},
+		path,
+		proc(c: ^Follow_Driver_Ctx) {
+			if !sync_buf_wait_contains(c.out, "{\"id\":1}\n") {
+				driver_fail(c, "missing initial record")
+				return
+			}
+			if !append_bytes(c.path, transmute([]u8)string("{broken\n{\"id\":2}\n")) {
+				driver_fail(c, "append failed")
+				return
+			}
+			if !sync_buf_wait_contains(c.out, "{\"id\":2}\n") {
+				driver_fail(c, "missing record after error")
+				return
+			}
+			cli.follow_request_stop()
+		},
+	)
+	defer { delete(out); delete(err) }
+	testing.expect_value(t, code, 5)
+	testing.expect(t, strings.contains(out, "{\"id\":1}\n"), out)
+	testing.expect(t, strings.contains(out, "\"record\":2"), out)
+	testing.expect(t, strings.contains(out, "\"text\":\"{broken\""), out)
+	testing.expect(t, strings.contains(out, "\"problem\":{"), out)
+	testing.expect(t, strings.contains(out, "{\"id\":2}\n"), out)
 }

@@ -1,6 +1,7 @@
 package engine
 
 import "base:runtime"
+import "core:sync"
 import "stury:formats/json"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
@@ -110,6 +111,7 @@ Exec_Options :: struct {
 	direct_out:              Direct_Output,
 	direct_csv_header:       bool,
 	skip_bad:                bool,
+	skip_budget_errors:      bool,
 	max_bytes:               u64,
 	fast_json:               Fast_Json_Mode,
 	fast_json_each:          Fast_Json_Mode,
@@ -122,7 +124,31 @@ Exec_Options :: struct {
 	need_record_index:       bool,
 	file_index:              int,
 	file_path:               string,
+	stats:                   ^Exec_Stats,
 	allocator:               runtime.Allocator,
+}
+
+@(private)
+stats_add_nodes :: #force_inline proc "contextless" (s: ^Exec_Stats, n: u64) {
+	if s != nil && n > 0 {
+		sync.atomic_add(&s.nodes_built, n)
+	}
+}
+
+@(private)
+stats_add_records :: #force_inline proc "contextless" (s: ^Exec_Stats, scanned, matched, pruned: u64) {
+	if s != nil {
+		if scanned > 0 { sync.atomic_add(&s.records_scanned, scanned) }
+		if matched > 0 { sync.atomic_add(&s.records_matched, matched) }
+		if pruned > 0 { sync.atomic_add(&s.rows_pruned, pruned) }
+	}
+}
+
+@(private)
+stats_set_fallback :: #force_inline proc "contextless" (s: ^Exec_Stats, reason: string) {
+	if s != nil && reason != "" && s.fallback_reason == "" {
+		s.fallback_reason = reason
+	}
 }
 
 Exec_Result :: struct {
@@ -153,18 +179,39 @@ execute :: proc(
 	if decision.kind != .Conditional_Whole && plan != nil && plan.hints.conditional.active {
 		eff.fast_json = .None
 	}
-	switch decision.kind {
-	case .Whole:             return exec_whole(decision, src, &eff)
-	case .Scan:              return exec_scan(plan, decision, src, &eff)
-	case .Records_Serial:    return exec_records(plan, decision, src, &eff, parallel = false)
-	case .Records_Parallel:  return exec_records(plan, decision, src, &eff, parallel = true)
-	case .Spine_Parallel:    return exec_spine_parallel(plan, decision, src, &eff)
-	case .Projection_Direct: return exec_projection_direct(plan, decision, src, &eff)
-	case .Conditional_Whole: return exec_conditional_whole(plan, decision, src, &eff)
-	case .Files_Parallel:    return {err = .Unsupported}
-	case .Unsupported:       return {err = .Unsupported}
+	if eff.stats != nil {
+		eff.stats.bytes_in = u64(len(src))
+		if eff.stats.source == "" && eff.file_path != "" {
+			eff.stats.source = eff.file_path
+		}
 	}
-	return {err = .Unsupported}
+	res: Exec_Result
+	switch decision.kind {
+	case .Whole:             res = exec_whole(decision, src, &eff)
+	case .Scan:              res = exec_scan(plan, decision, src, &eff)
+	case .Records_Serial:    res = exec_records(plan, decision, src, &eff, parallel = false)
+	case .Records_Parallel:  res = exec_records(plan, decision, src, &eff, parallel = true)
+	case .Spine_Parallel:    res = exec_spine_parallel(plan, decision, src, &eff)
+	case .Projection_Direct: res = exec_projection_direct(plan, decision, src, &eff)
+	case .Conditional_Whole: res = exec_conditional_whole(plan, decision, src, &eff)
+	case .Files_Parallel:    res = {err = .Unsupported}
+	case .Unsupported:       res = {err = .Unsupported}
+	}
+	if eff.stats != nil {
+		if eff.stats.bytes_scanned == 0 && len(src) > 0 {
+			eff.stats.bytes_scanned = u64(len(src))
+		}
+		if eff.stats.records_scanned == 0 && res.records > 0 {
+			eff.stats.records_scanned = res.records
+		}
+		if eff.stats.records_matched == 0 && res.emitted > 0 {
+			eff.stats.records_matched = min(res.emitted, eff.stats.records_scanned) if eff.stats.records_scanned > 0 else res.emitted
+		}
+		if res.reran_whole && eff.stats.fallback_reason == "" {
+			eff.stats.fallback_reason = "partial_scan_tainted"
+		}
+	}
+	return res
 }
 
 // Executes a batch of input files using `decide` + `execute`, dispatching across `opts.runner` when eligible.
@@ -407,14 +454,16 @@ is_alloc_err :: proc "contextless" (e: tape.Error) -> bool {
 	return is_a
 }
 
-// Per-record error handling: skips syntax faults (`tape.Fault`) under `skip_bad`, never budget/OOM/option errors.
+// Per-record error handling: skips syntax faults (`tape.Fault`) under `skip_bad`,
+// and record-level budget errors (`tape.Exceeded`) when `skip_budget_errors` is enabled.
 @(private)
 handle_bad_record :: proc(opts: ^Exec_Options, src: []u8, r_info: tape.Record, res: ^Exec_Result) -> bool {
 	raw := record_slice(src, r_info)
 	res.records += 1
 	res.bad_records += 1
 	f, is_fault := r_info.err.(tape.Fault)
-	skippable := is_fault && f.rules != &tape.RECORDS_RULES
+	_, is_ex := r_info.err.(tape.Exceeded)
+	skippable := (is_fault && f.rules != &tape.RECORDS_RULES) || (is_ex && opts.skip_budget_errors)
 	cont := opts.skip_bad && skippable
 	if skippable && opts.on_bad_record != nil {
 		cont = opts.on_bad_record(opts.bad_ctx, tape.Bad_Record{lo = r_info.lo, hi = r_info.hi, err = r_info.err, text = raw})

@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:io"
 import "core:os"
 import "core:sync"
+import "core:time"
 import "stury:engine"
 import "stury:host"
 import "stury:lib/core/tape"
@@ -282,7 +283,12 @@ try_run_files_parallel :: proc(
 	same_spec := len(paths) > 1
 	if same_spec {
 		base_sp, _ := detect_file_spec(o, paths[0])
+		if !file_spec_is_explicit(o, paths[0], alloc) {
+			same_spec = false
+		}
 		for p in paths[1:] {
+			if !same_spec { break }
+			if !file_spec_is_explicit(o, p, alloc) { same_spec = false; break }
 			if psp, _ := detect_file_spec(o, p); psp != base_sp { same_spec = false; break }
 		}
 	}
@@ -334,16 +340,39 @@ try_run_files_parallel :: proc(
 		delete(finputs, alloc)
 	}
 	runner := ensure_lazy_pool(base_runner, lazy_pool, has_lazy_pool, o)
+	fdec: engine.Decision
+	defer_pin_write := o.explain_analyze && pin != nil && pin.out_path != ""
 	if o.explain || o.plan_out != "" || o.plan_file != "" {
 		has_each_cb := sh.sql_prog.doc_plan.hints.split.kind == .Stream if sh.lang == .Sql else (sh.each_prog != nil)
 		has_pred_cb := (plan_ptr.hints.conditional.active && !query.conditional_has_fast_pred(&plan_ptr.hints.conditional)) if sh.lang == .Sql else (sh.pred_prog != nil)
-		fdec, _ := decide_file_route(o, cfg, plan_ptr, finputs[0].spec, finputs[0].framing, len(finputs[0].src), runner, len(finputs), has_each_cb, has_pred_cb, stderr_w, alloc)
-		if pcode := plan_pin_apply(pin, &fdec, stderr_w, alloc); pcode != EXIT_OK { return pcode, true }
+		fdec, _ = decide_file_route(o, cfg, plan_ptr, finputs[0].spec, finputs[0].framing, len(finputs[0].src), runner, len(finputs), has_each_cb, has_pred_cb, stderr_w, alloc)
+		if pcode := plan_pin_apply(pin, &fdec, stderr_w, alloc, defer_write = defer_pin_write); pcode != EXIT_OK { return pcode, true }
 	}
 	ro := read_opts_of(o, finputs[0].spec, runner, xml_transcoded = fviews[0].transcoded)
 	if o.budget.memory > 0 { ro.scratch = sh.budget_alloc }
-	f_sopts := make_session_exec_opts(o, cfg, plan_ptr, sh, emit, ro, runner, nil, nil, false, 0, "")
+	par_t0: time.Tick
+	par_stats: engine.Exec_Stats
+	par_stats_ptr: ^engine.Exec_Stats = nil
+	if o.explain_analyze {
+		par_t0 = time.tick_now()
+		total_b := u64(0)
+		for fi in finputs { total_b += u64(len(fi.src)) }
+		par_stats = {source = "<files>", bytes_in = total_b, bytes_scanned = total_b}
+		par_stats_ptr = &par_stats
+	}
+	f_sopts := make_session_exec_opts(o, cfg, plan_ptr, sh, emit, ro, runner, nil, nil, false, 0, "", stats = par_stats_ptr)
 	res := stury.session_execute_files(&sh.session, worker, plan_ptr, finputs, {runner = runner, where_mode = needs_provenance(o), dups = o.dups, allow_rerun_whole = true, serial_eval_ctx = cfg.one_doc || (o.sql && (o.budget.steps > 0 || o.budget.memory > 0))}, f_sopts)
+	if par_stats_ptr != nil {
+		par_stats_ptr.elapsed_ms = time.duration_milliseconds(time.tick_since(par_t0))
+		if par_stats_ptr.records_scanned == 0 && res.records > 0 { par_stats_ptr.records_scanned = res.records }
+		if par_stats_ptr.records_matched == 0 && res.emitted > 0 {
+			par_stats_ptr.records_matched = min(res.emitted, par_stats_ptr.records_scanned) if par_stats_ptr.records_scanned > 0 else res.emitted
+		}
+		explain_analyze_print(stderr_w, par_stats_ptr, alloc)
+		if defer_pin_write {
+			if pcode := plan_pin_write(pin, &fdec, par_stats_ptr, stderr_w, alloc); pcode != EXIT_OK { return pcode, true }
+		}
+	}
 	if osink.failed || !out_stream_flush(osink) { return report_out_stream_error(osink, stderr_w), true }
 	flush_deferred_errs(sh, osink, stderr_w)
 	err_fi := finputs[0]

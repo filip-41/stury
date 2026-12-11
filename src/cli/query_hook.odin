@@ -471,6 +471,7 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 				}
 				if hc.cur_o.skip_bad { hc.bad_cnt += 1 }
 				if hc.qw != nil && hc.qw.active { _ = quarantine_write_bad(hc.qw, hc.bad_cnt, hc.file_path, rerr, rec, hc.cur_spec, hc.alloc, hc.file_buf) }
+				if inband_stream_errors(&hc.cur_o) { _ = stream_error_write_bad(hc.osink, hc.bad_cnt, hc.file_path, rerr, rec, hc.cur_spec, hc.alloc, redact = len(hc.cur_o.redact_paths) > 0, seq = hc.cur_o.seq, place_src = hc.file_buf) }
 				if ignoring { continue }
 				hook_raise_tape_err(h, rerr, hc.file_buf, hc.cur_spec)
 				hook_ctx_close_file(hc)

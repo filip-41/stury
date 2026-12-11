@@ -16,12 +16,22 @@ exec_whole :: proc(dec: ^Decision, src: []u8, opts: ^Exec_Options) -> Exec_Resul
 	defer tape.destroy(&doc)
 
 	meta := Record_Meta{file_index = opts.file_index, file_path = opts.file_path, lo = 0, hi = u64(len(src)), raw_bytes = src}
+	if opts.stats != nil {
+		stats_add_nodes(opts.stats, u64(len(doc.nodes)))
+	}
 	if opts.eval != nil && can_fast_json_doc(dec, &doc, opts.fast_json, opts) {
 		if fres, ok := emit_fast_json_doc(&doc, opts.fast_json, opts.emit, opts.allocator); ok {
+			if opts.stats != nil {
+				stats_add_records(opts.stats, 1, 1 if fres.emitted > 0 else 0, 0)
+			}
 			return fres
 		}
 	}
-	return eval_or_emit_doc(&doc, meta, opts)
+	r := eval_or_emit_doc(&doc, meta, opts)
+	if opts.stats != nil {
+		stats_add_records(opts.stats, 1, 1 if r.emitted > 0 else 0, 0)
+	}
+	return r
 }
 
 @(private)
@@ -47,17 +57,24 @@ exec_scan :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec_Opti
 		return {err = .Unsupported}
 	}
 	meta := Record_Meta{file_index = opts.file_index, file_path = opts.file_path, lo = 0, hi = u64(len(src)), raw_bytes = src}
+	if opts.stats != nil {
+		stats_add_nodes(opts.stats, u64(len(doc.nodes)))
+	}
 	r := eval_or_emit_doc(&doc, meta, opts)
 	tape.destroy(&doc)
 
 	if r.err == .Tainted {
 		if r.emitted == 0 && (opts.rerun_whole_on_taint || dec.rerun_safe) {
+			stats_set_fallback(opts.stats, "partial_scan_tainted")
 			notify_worker_fallback(opts, opts.file_index, 0)
 			wres := exec_whole(dec, src, opts)
 			wres.reran_whole = true
 			return wres
 		}
 		r.tainted = true
+	}
+	if opts.stats != nil {
+		stats_add_records(opts.stats, 1, 1 if r.emitted > 0 else 0, 0)
 	}
 	return r
 }
@@ -95,6 +112,9 @@ eval_serial_batch :: proc(
 			whole_rec_doc.partial = nil
 			doc_ptr = &whole_rec_doc
 		}
+		if opts.stats != nil {
+			stats_add_nodes(opts.stats, u64(len(doc_ptr.nodes)))
+		}
 		if opts.eval != nil && allow_fast_json && fast_buf != nil && can_fast_json_doc(dec, doc_ptr, opts.fast_json, opts) {
 			clear(fast_buf)
 			if append_fast_json_doc(fast_buf, doc_ptr, opts.fast_json, true) {
@@ -103,6 +123,9 @@ eval_serial_batch :: proc(
 					return false
 				}
 				res.emitted += 1
+				if opts.stats != nil {
+					stats_add_records(opts.stats, 1, 1, 0)
+				}
 				k := doc_ptr.nodes[0].kind
 				res.has_last = true
 				res.last_falsy = k == .Null || k == .False
@@ -111,6 +134,9 @@ eval_serial_batch :: proc(
 		}
 		r := eval_or_emit_doc(doc_ptr, meta, opts)
 		res.emitted += r.emitted
+		if opts.stats != nil {
+			stats_add_records(opts.stats, 1, 1 if r.emitted > 0 else 0, 0)
+		}
 		if r.err == .Tainted {
 			if res.emitted == 0 && (opts.rerun_whole_on_taint || dec.rerun_safe) {
 				if !clear_partial {
@@ -276,6 +302,7 @@ exec_records :: proc(
 		}
 		if !eval_serial_batch(dec, src, out_recs[:n], docs[:n], !use_partial, 0, dsv_header_end, true, &dsv_row_buf, &fast_buf, opts, &res) {
 			if res.err == .Tainted && use_partial && res.emitted == 0 && (opts.rerun_whole_on_taint || dec.rerun_safe) {
+				stats_set_fallback(opts.stats, "partial_scan_tainted")
 				notify_worker_fallback(opts, opts.file_index, 0)
 				wres := exec_records(plan, dec, src, opts, parallel, start_pos, force_whole = true)
 				wres.reran_whole = true
@@ -355,7 +382,13 @@ exec_records_find_whole :: proc(
 			}
 			meta := make_record_meta(opts, res.records, r_info, raw)
 			res.records += 1
+			if opts.stats != nil {
+				stats_add_nodes(opts.stats, u64(len(doc.nodes)))
+			}
 			r := eval_or_emit_doc(&doc, meta, opts)
+			if opts.stats != nil {
+				stats_add_records(opts.stats, 1, 1 if r.emitted > 0 else 0, 0)
+			}
 			tape.destroy(&doc)
 			merge_result(&res, r)
 			if r.err != .None {

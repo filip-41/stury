@@ -48,6 +48,7 @@ Records :: struct {
 	has_dup_cols:       bool,
 	info:               File_Info,
 	col_offs:           []Col_Offsets,
+	batch_lo:           int,
 	batch_idx:          int,
 	batch_end:          int,         // exclusive upper RecordBatch bound (-1 = all batches)
 	row_in_batch:       int,
@@ -150,10 +151,25 @@ records_open_range :: proc(
 	opts := Options{},
 ) -> (r: Records) {
 	r = records_open(src, framing, spec, opts)
+	r.batch_lo = max(b_lo, 0)
 	r.batch_idx = max(b_lo, 0)
 	r.batch_end = b_hi
 	r.filter = filter
 	return r
+}
+
+// Total logical rows across the configured RecordBatch range `[batch_lo, batch_end)`.
+records_total_rows :: proc "contextless" (r: ^Records) -> u64 {
+	if r == nil || !r.inited {
+		return 0
+	}
+	lo := clamp(r.batch_lo, 0, len(r.info.batches))
+	hi := clamp(r.batch_end, lo, len(r.info.batches))
+	total := u64(0)
+	for i in lo ..< hi {
+		total += u64(max(r.info.batches[i].length, 0))
+	}
+	return total
 }
 
 // Returns the number of RecordBatches in `src` after running the same schema UTF-8 and duplicate-column checks as `records_scan`.

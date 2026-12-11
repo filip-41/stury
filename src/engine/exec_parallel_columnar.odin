@@ -1,6 +1,7 @@
 package engine
 
 import "base:runtime"
+import "core:sync"
 import "stury:formats/arrow"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
@@ -768,6 +769,9 @@ exec_columnar_records :: proc(
 					if clear_partial && doc_val.partial != nil {
 						doc_val.partial = nil
 					}
+					if opts.stats != nil {
+						stats_add_nodes(opts.stats, u64(len(doc_val.nodes)))
+					}
 					eval_err := opts.eval(opts.eval_ctx, &doc_val, meta, emit_w)
 					res.emitted = ce.emitted
 					if eval_err == .Tainted {
@@ -794,8 +798,17 @@ exec_columnar_records :: proc(
 				return {err = .No_Memory if is_alloc_err(lr.err) else .Read_Error, read_err = lr.err}, true, false
 			}
 			if stopped, rerun := serial_scan_loop(&lr, pq_serial_scan, scan_dem, clear_partial, dec, opts, &ce, emit_w, out_recs[:], docs[:], &res); stopped {
-				if rerun { return {}, false, true }
+				if rerun {
+					stats_set_fallback(opts.stats, "partial_scan_tainted")
+					return {}, false, true
+				}
 				return res, true, false
+			}
+			if opts.stats != nil {
+				total_rows := parquet.records_total_rows(&lr)
+				pruned := total_rows - res.records if total_rows >= res.records else 0
+				stats_add_records(opts.stats, total_rows if total_rows > 0 else res.records, res.records, pruned)
+				opts.stats.bytes_scanned = u64(len(src)) - min(lr.bytes_pruned, u64(len(src)))
 			}
 			if lr.records.err != nil {
 				res.err = .No_Memory if is_alloc_err(lr.records.err) else .Read_Error
@@ -808,8 +821,16 @@ exec_columnar_records :: proc(
 				return {err = .No_Memory if is_alloc_err(lr.err) else .Read_Error, read_err = lr.err}, true, false
 			}
 			if stopped, rerun := serial_scan_loop(&lr, ar_serial_scan, scan_dem, clear_partial, dec, opts, &ce, emit_w, out_recs[:], docs[:], &res); stopped {
-				if rerun { return {}, false, true }
+				if rerun {
+					stats_set_fallback(opts.stats, "partial_scan_tainted")
+					return {}, false, true
+				}
 				return res, true, false
+			}
+			if opts.stats != nil {
+				total_rows := arrow.records_total_rows(&lr)
+				pruned := total_rows - res.records if total_rows >= res.records else 0
+				stats_add_records(opts.stats, total_rows if total_rows > 0 else res.records, res.records, pruned)
 			}
 			if lr.records.err != nil {
 				res.err = .No_Memory if is_alloc_err(lr.records.err) else .Read_Error
@@ -849,6 +870,8 @@ exec_columnar_records :: proc(
 		unit_count:     int,
 		n_tasks:        int,
 		slots:          []Coarse_Chunk_Slot,
+		stats:          ^Exec_Stats,
+		bytes_pruned:   u64,
 		alloc_wrap:     hook.Locked_Allocator,
 		scratch_wrap:   hook.Locked_Allocator,
 		locked_scratch: runtime.Allocator,
@@ -871,6 +894,7 @@ exec_columnar_records :: proc(
 		unit_count    = unit_count,
 		n_tasks       = n_tasks,
 		slots         = slots,
+		stats         = opts.stats,
 	}
 	hook.locked_allocator_init(&job.alloc_wrap, opts.allocator)
 	job.locked_scratch = locked_scratch_init(&job.alloc_wrap, &job.scratch_wrap, ro.scratch)
@@ -951,6 +975,9 @@ exec_columnar_records :: proc(
 					if j.clear_partial && doc_val.partial != nil {
 						doc_val.partial = nil
 					}
+					if j.stats != nil {
+						stats_add_nodes(j.stats, u64(len(doc_val.nodes)))
+					}
 					r_info := out_recs[i]
 					rec_idx := slot.records
 					slot.records += 1
@@ -972,6 +999,14 @@ exec_columnar_records :: proc(
 						slot.err = eval_err
 						return
 					}
+				}
+			}
+			if j.stats != nil {
+				total_rows := parquet.records_total_rows(&lr)
+				pruned := total_rows - slot.records if total_rows >= slot.records else 0
+				stats_add_records(j.stats, total_rows if total_rows > 0 else slot.records, slot.records, pruned)
+				if lr.bytes_pruned > 0 {
+					sync.atomic_add(&j.bytes_pruned, lr.bytes_pruned)
 				}
 			}
 			if lr.err != nil {
@@ -1001,6 +1036,9 @@ exec_columnar_records :: proc(
 					if j.clear_partial && doc_val.partial != nil {
 						doc_val.partial = nil
 					}
+					if j.stats != nil {
+						stats_add_nodes(j.stats, u64(len(doc_val.nodes)))
+					}
 					r_info := out_recs[i]
 					rec_idx := slot.records
 					slot.records += 1
@@ -1024,6 +1062,11 @@ exec_columnar_records :: proc(
 					}
 				}
 			}
+			if j.stats != nil {
+				total_rows := arrow.records_total_rows(&lr)
+				pruned := total_rows - slot.records if total_rows >= slot.records else 0
+				stats_add_records(j.stats, total_rows if total_rows > 0 else slot.records, slot.records, pruned)
+			}
 			if lr.err != nil {
 				slot.err = .No_Memory if is_alloc_err(lr.err) else .Read_Error
 				slot.read_err = lr.err
@@ -1032,10 +1075,14 @@ exec_columnar_records :: proc(
 	}
 
 	tape.fan_each(ro.runner, n_tasks, run_col_rec_task, &job)
+	if opts.stats != nil && job.bytes_pruned > 0 {
+		opts.stats.bytes_scanned = u64(len(src)) - min(job.bytes_pruned, u64(len(src)))
+	}
 
 	// If any worker tainted on partial demand before any output was emitted, rerun cleanly with whole row docs.
 	for k in 0 ..< n_tasks {
 		if slots[k].tainted && scan_dem != nil && (opts.rerun_whole_on_taint || dec.rerun_safe) {
+			stats_set_fallback(opts.stats, "partial_scan_tainted")
 			notify_worker_fallback(opts, opts.file_index, 0)
 			release_coarse_slot_workers(slots, opts)
 			return {}, false, true

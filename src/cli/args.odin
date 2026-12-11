@@ -193,6 +193,7 @@ Options :: struct {
 	where_mode:        bool,
 	path_out:          Path_Out_Dialect,
 	explain:           bool,
+	explain_analyze:   bool,
 	explain_config:    bool,
 	in_place:          bool,
 	recursive:         bool,

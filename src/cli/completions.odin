@@ -148,6 +148,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"where",           "",  "Annotate output with source locations (record fallback for computed values)", .None, {.Root}, false, false},
 	{"path-out",        "",  "Emit origin paths in dialect (jq, jsonpath, xpath, css); standalone or with --where", .Path_Out, {.Root}, false, false},
 	{"explain",         "",  "Print execution plan to stderr", .None, {.Root}, false, false},
+	{"explain-analyze", "",  "Print execution plan and runtime actuals to stderr", .None, {.Root}, false, false},
 	{"explain-config",  "",  "Print matched project-config rules to stderr", .None, {.Check, .Fmt}, false, false},
 	{"plan-out",        "",  "Write execution plan pin file", .File, {.Root}, false, true},
 	{"plan-file",       "",  "Verify execution against plan pin file", .File, {.Root}, false, true},

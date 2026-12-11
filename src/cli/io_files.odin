@@ -151,7 +151,7 @@ plan_pin_destroy :: proc(ps: ^Plan_Pin_State) {
 	ps^ = {}
 }
 
-plan_pin_apply :: proc(ps: ^Plan_Pin_State, dec: ^engine.Decision, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
+plan_pin_apply :: proc(ps: ^Plan_Pin_State, dec: ^engine.Decision, stderr_w: io.Writer, alloc: runtime.Allocator, defer_write := false, stats: ^engine.Exec_Stats = nil) -> int {
 	if ps == nil || dec == nil { return EXIT_OK }
 	if ps.has_expected {
 		diff_sb := strings.builder_make(alloc)
@@ -163,14 +163,20 @@ plan_pin_apply :: proc(ps: ^Plan_Pin_State, dec: ^engine.Decision, stderr_w: io.
 			return EXIT_FALSY
 		}
 	}
-	if ps.out_path != "" && !ps.written {
-		pin_json := engine.explain_pin_json(dec, alloc)
-		defer delete(pin_json, alloc)
-		if !write_plan_pin_file(ps.out_path, transmute([]u8)pin_json, stderr_w, alloc) {
-			return EXIT_USAGE
-		}
-		ps.written = true
+	if !defer_write && ps.out_path != "" && !ps.written {
+		return plan_pin_write(ps, dec, stats, stderr_w, alloc)
 	}
+	return EXIT_OK
+}
+
+plan_pin_write :: proc(ps: ^Plan_Pin_State, dec: ^engine.Decision, stats: ^engine.Exec_Stats, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
+	if ps == nil || dec == nil || ps.out_path == "" || ps.written { return EXIT_OK }
+	pin_json := engine.explain_pin_json(dec, alloc, stats)
+	defer delete(pin_json, alloc)
+	if !write_plan_pin_file(ps.out_path, transmute([]u8)pin_json, stderr_w, alloc) {
+		return EXIT_USAGE
+	}
+	ps.written = true
 	return EXIT_OK
 }
 

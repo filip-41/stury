@@ -6,6 +6,7 @@ import "core:fmt"
 import "core:io"
 import "core:os"
 import "core:sync"
+import "core:time"
 import "stury:engine"
 import "stury:host"
 import "stury:lang/jq"
@@ -387,15 +388,17 @@ run_query_into :: proc(
 	sql_static_num_cmp := o.sql && stury.sql_has_field_num_cmp(sql_prog)
 
 	if o.sql && (o.null_input || !stury.sql_uses_main_input(sql_prog)) {
+		sql_null_dec: engine.Decision
+		defer_sql_pin := o.explain_analyze && pin.out_path != ""
 		if o.explain || o.plan_out != "" || o.plan_file != "" {
-			dec := engine.decide(&sql_prog.doc_plan, engine.spec_of_id(.Json), .Single, {where_mode = needs_provenance(o)})
+			sql_null_dec = engine.decide(&sql_prog.doc_plan, engine.spec_of_id(.Json), .Single, {where_mode = needs_provenance(o)})
 			if o.explain {
-				exp := engine.explain(&sql_prog.doc_plan, &dec, alloc)
+				exp := engine.explain(&sql_prog.doc_plan, &sql_null_dec, alloc)
 				defer delete(exp, alloc)
 				_, _ = io.write_string(stderr_w, exp)
 			}
 			if o.plan_out != "" || o.plan_file != "" {
-				if pcode := plan_pin_apply(&pin, &dec, stderr_w, alloc); pcode != EXIT_OK {
+				if pcode := plan_pin_apply(&pin, &sql_null_dec, stderr_w, alloc, defer_write = defer_sql_pin); pcode != EXIT_OK {
 					return flush_and_teardown(worker, osink, stderr_w, alloc, pcode, false)
 				}
 			}
@@ -408,6 +411,8 @@ run_query_into :: proc(
 		} else if len(sql_prog.doc_plan.aux) == 1 && sql_prog.doc_plan.aux[0].is_uri {
 			disp = sql_prog.doc_plan.aux[0].name
 		}
+		sql_t0: time.Tick
+		if o.explain_analyze { sql_t0 = time.tick_now() }
 		_ = take_dropped_facts(cfg)
 		cfg.watch_dropped_facts = watch_facts_for(o, cfg, nil, aux_set_source_facts(sh))
 		cw_extra(worker).file_name = disp
@@ -419,6 +424,19 @@ run_query_into :: proc(
 		if ee == .None && sql_prog.exec_mode == .Pipeline {
 			ex := cw_extra(worker)
 			_, ee = stury.session_finish_sql_pipeline(worker, emit, ex.file_name if ex != nil else "")
+		}
+		if o.explain_analyze {
+			sql_stats := engine.Exec_Stats{
+				source          = disp,
+				records_matched = sh.merge.total_emitted,
+				elapsed_ms      = time.duration_milliseconds(time.tick_since(sql_t0)),
+			}
+			explain_analyze_print(stderr_w, &sql_stats, alloc)
+			if defer_sql_pin {
+				if pcode := plan_pin_write(&pin, &sql_null_dec, &sql_stats, stderr_w, alloc); pcode != EXIT_OK {
+					return flush_and_teardown(worker, osink, stderr_w, alloc, pcode, false)
+				}
+			}
 		}
 		if ee != .None && ee != .Stopped {
 			_ = out_stream_flush(osink)
@@ -637,24 +655,13 @@ run_query_into :: proc(
 		defer file_policy_destroy(&fp)
 		disp := "<stdin>" if p == "-" else p
 		last_disp = disp
+		explicit_spec := file_spec_is_explicit(&file_o, p, alloc)
 		sp, fr := detect_file_spec(&file_o, p, alloc)
 		fe, _ := engine.entry_of_spec(sp)
-		if !check_xml_arrays_schema_binding(&file_o, sp, p, stderr_w) {
+		if explicit_spec && !check_xml_arrays_schema_binding(&file_o, sp, p, stderr_w) {
 			return flush_and_teardown(worker, osink, stderr_w, alloc, EXIT_USAGE, false)
 		}
-		sh.xml_schema_desc = nil
-		if file_o.xml_arrays == .Schema && file_o.schema_file != "" {
-			if !has_cfg_rules && file_o.schema_file == o.schema_file && base_xml_sc != nil {
-				sh.xml_schema_desc = base_xml_sc.description
-			} else if .Xml_Arrays in fe.caps {
-				fsc, fsc_ok := schema_cache_get(&xml_sc_cache, &file_o, file_o.schema_file, stderr_w, stdin_override, strict_ddl_checks = false)
-				if !fsc_ok {
-					return flush_and_teardown(worker, osink, stderr_w, alloc, EXIT_USAGE, false)
-				}
-				sh.xml_schema_desc = fsc.description
-			}
-		}
-		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(fe), opts = &file_o, spec_hint = sp)
+		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(fe), opts = &file_o, spec_hint = sp if explicit_spec else nil)
 		if !rok {
 			if v.data_err {
 				has_exec_err = true
@@ -667,6 +674,28 @@ run_query_into :: proc(
 			continue
 		}
 		b := v.data
+		probed := false
+		if !explicit_spec {
+			sp, fr, probed = resolve_input_spec(&file_o, p, b, alloc)
+			fe, _ = engine.entry_of_spec(sp)
+			if !check_xml_arrays_schema_binding(&file_o, sp, p, stderr_w) {
+				input_view_release(&v)
+				return flush_and_teardown(worker, osink, stderr_w, alloc, EXIT_USAGE, false)
+			}
+		}
+		sh.xml_schema_desc = nil
+		if file_o.xml_arrays == .Schema && file_o.schema_file != "" {
+			if !has_cfg_rules && file_o.schema_file == o.schema_file && base_xml_sc != nil {
+				sh.xml_schema_desc = base_xml_sc.description
+			} else if .Xml_Arrays in fe.caps {
+				fsc, fsc_ok := schema_cache_get(&xml_sc_cache, &file_o, file_o.schema_file, stderr_w, stdin_override, strict_ddl_checks = false)
+				if !fsc_ok {
+					input_view_release(&v)
+					return flush_and_teardown(worker, osink, stderr_w, alloc, EXIT_USAGE, false)
+				}
+				sh.xml_schema_desc = fsc.description
+			}
+		}
 		if fr == .Seq && !file_o.skip_bad && !file_o.stream_errors && !seq_has_valid_leading_rs(b) {
 			_ = out_stream_flush(osink)
 			_ = report_seq_missing_rs(stderr_w, disp)
@@ -692,7 +721,7 @@ run_query_into :: proc(
 
 		_ = take_dropped_facts(cfg)
 		releaser := mmap_releaser_init(&v)
-		res, pin_code := exec_query_on_bytes(&file_o, cfg, plan_ptr, sh, worker, osink, emit, &qw, cur_runner, b, disp, sp, fr, fidx, len(paths), &bad_ctx, &pin, stderr_w, alloc, releaser = &releaser, xml_transcoded = v.transcoded)
+		res, pin_code := exec_query_on_bytes(&file_o, cfg, plan_ptr, sh, worker, osink, emit, &qw, cur_runner, b, disp, sp, fr, fidx, len(paths), &bad_ctx, &pin, stderr_w, alloc, releaser = &releaser, xml_transcoded = v.transcoded, probed = probed)
 		if releaser.released > 0 && (want_tty_hint || (res.err != .None && res.err != .Stopped)) {
 			mmap_releaser_restore(&releaser)
 		}
@@ -712,6 +741,7 @@ run_query_into :: proc(
 				maybe_emit_csv_infer_hint(&file_o, sp, true, &csv_hint_emitted, stderr_w)
 			}
 			flush_dropped_facts(&file_o, cfg, stderr_w, disp)
+			maybe_write_inferred_facts_note(&file_o, nil, stderr_w, disp, sp)
 		}
 		if res.bad_records > 0 && file_o.skip_bad { total_bad += res.bad_records }
 		if res.err != .None && res.err != .Stopped {

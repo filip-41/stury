@@ -229,6 +229,14 @@ validate_resolved_input_families :: proc(o: ^Options) -> string {
 validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	a := o.allocator
 	cmd, sv := o.command, o.schema_verb
+	if o.stream_errors && !o.stream && cmd == .Run {
+		is_line_framed := o.has_from && o.from_framing == .Lines
+		if o.skip_bad || o.follow || is_line_framed {
+			o.skip_bad = true
+		} else {
+			o.stream = true
+		}
+	}
 	if o.follow {
 		if fe := validate_follow_options(o); fe != "" { return fe }
 		o.skip_bad = true
@@ -362,12 +370,12 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{(int(o.jsonpath) + int(o.sql) + int(o.xpath) + int(o.css)) > 1, "--jsonpath, --sql, --xpath, and --css are mutually exclusive"},
 		{o.xpath && xc_bad, "--xpath cannot be combined with -n, -R, -s, --seq, --stream, --follow, --sample, --skip-bad, --quarantine, --with, -L, --explain, --plan-out, or --arg variables"},
 		{o.css && xc_bad, "--css cannot be combined with -n, -R, -s, --seq, --stream, --follow, --sample, --skip-bad, --quarantine, --with, -L, --explain, --plan-out, or --arg variables"},
-		{o.sql && (o.stream || o.stream_errors), "--sql cannot be combined with --stream"},
+		{o.sql && o.stream, "--sql cannot be combined with --stream"},
 		{o.sql && o.raw_input, "--sql cannot be combined with --raw-input"},
 		{o.sql && o.each, "--sql cannot be combined with --each"},
 		{o.sql && len(o.lib_dirs) > 0, "-L/--library-path cannot be combined with --sql"},
 		{o.permissive && !o.sql, "--permissive requires --sql"},
-		{cmd == .Run && o.jsonpath && (o.null_input || (o.raw_input && !o.follow) || o.slurp || o.stream || o.stream_errors || o.each), "--jsonpath cannot be combined with -n, -R, -s, --stream, or --each"},
+		{cmd == .Run && o.jsonpath && (o.null_input || (o.raw_input && !o.follow) || o.slurp || o.stream || (o.stream_errors && !o.follow) || o.each), "--jsonpath cannot be combined with -n, -R, -s, --stream, or --each"},
 		{cmd == .Run && o.jsonpath && !o.follow && (o.skip_bad || o.quarantine != ""), "--skip-bad and --quarantine cannot be combined with --jsonpath (except with --follow)"},
 		{cmd == .Run && o.jsonpath && (len(o.vars) > 0 || len(o.lib_dirs) > 0), "--arg/--argjson/--rawfile/--slurpfile and -L cannot be combined with --jsonpath"},
 		{o.xinclude_base != "" && !o.xinclude, "--xinclude-base requires --xinclude"},
@@ -380,7 +388,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{cmd == .Run && (o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.no_formats != {}) && o.xml_arrays != .Schema, "--schema-ref, --schema-draft, --format-assert, and --no-format on query runs require --xml-arrays schema --schema <file>"},
 		{len(o.with_sources) > 0 && cmd != .Run && !(is_check && has_cf), "--with can only be used with query execution or check --filter"},
 		{len(o.with_sources) > 0 && o.jsonpath, "--with cannot be combined with --jsonpath"},
-		{len(o.with_sources) > 0 && (o.stream || o.stream_errors), "--with cannot be combined with --stream"},
+		{len(o.with_sources) > 0 && o.stream, "--with cannot be combined with --stream"},
 	}
 	for r in rules { if r.bad { return strings.clone(r.msg, a) } }
 	for ws in o.with_sources {
@@ -615,8 +623,8 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		}
 	}
 	tail_rules := [?]Rule{
-		{o.quarantine != "" && o.stream_errors, "--stream-errors tells a bad record as an event, so --quarantine cannot go with it"},
-		{o.skip_bad && o.stream_errors, "--stream-errors tells a bad record as an event, so --skip-bad cannot go with it"},
+		{o.quarantine != "" && o.stream && o.stream_errors, "--stream-errors tells a bad record as an event, so --quarantine cannot go with it"},
+		{o.skip_bad && o.stream && o.stream_errors, "--stream-errors with --stream cannot be combined with --skip-bad"},
 		{cmd == .Edit && o.has_to && !has_edit_patch, "edit rewrites each file in its own format, so --to cannot be used"},
 		{cmd == .Edit && (o.raw || o.join || o.raw0 || o.color_mode == .Always || o.null_input || o.stream || o.stream_errors || (has_edit_patch && (o.raw_input || o.slurp))), "invalid option combination with edit"},
 	}

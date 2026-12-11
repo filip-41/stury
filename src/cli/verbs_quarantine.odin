@@ -210,6 +210,92 @@ quarantine_emit_doc :: proc(qw: ^Quarantine_Writer, tt: ^engine.Write_Token_Tape
 	return true
 }
 
+// Reports whether in-band structured error envelopes (`--stream-errors` without jq `--stream`)
+// should be interleaved on stdout for record-level parse/budget errors.
+inband_stream_errors :: #force_inline proc "contextless" (o: ^Options) -> bool {
+	return o != nil && o.stream_errors && !o.stream
+}
+
+// Formats a structured bad-record envelope (`{"record":N,"at":...,"text":...,"problem":...}\n`)
+// into an owned `[]u8` slice, shared by `--quarantine` (sidecar file) and `--stream-errors` (stdout).
+quarantine_format_bad_line :: proc(
+	rec_no: i64,
+	display: string,
+	err: tape.Error,
+	text: []u8,
+	sp: engine.Spec,
+	alloc: runtime.Allocator,
+	redact := false,
+	place_src: []u8 = nil,
+	place_off: u64 = 0,
+	line_offset: i64 = 0,
+	col_offset: i64 = 0,
+) -> (line: []u8, ok: bool) {
+	e, _ := engine.entry_of_spec(sp)
+	psrc := place_src if len(place_src) > 0 else text
+	msg_src := text if place_off > 0 else psrc
+	err_buf: [512]u8
+	ex, is_ex := err.(tape.Exceeded)
+	msg := exceeded_message(ex.kind) if is_ex else tape.error_message(err_buf[:], err, msg_src, e.format)
+	at_str, at_owned := display, false
+	err_at := tape.NO_BYTE
+	if f, is_f := err.(tape.Fault); is_f {
+		err_at = f.at
+	} else if is_ex {
+		err_at = ex.at
+	}
+	if err_at != tape.NO_BYTE && !e.binary {
+		lidx := tape.Line_Index{allocator = alloc}
+		defer tape.destroy_line_index(&lidx)
+		pl := tape.offset_place(psrc, &lidx, min(place_off + err_at, u64(len(psrc))), 0, 1, alloc)
+		col := i64(pl.col) + (col_offset if pl.line == 1 else 0)
+		at_str, at_owned = fmt.aprintf("%s:%d:%d", display, i64(pl.line) + line_offset, col, allocator = alloc), true
+	}
+	defer if at_owned { delete(at_str, alloc) }
+
+	tt: engine.Write_Token_Tape
+	emit_raw := transmute([]u8)string(REDACTED_RECORD_FALLBACK) if redact else text
+	if !quarantine_begin_entry(&tt, rec_no, at_str, emit_raw, alloc) {
+		engine.token_tape_drop(&tt)
+		return nil, false
+	}
+	defer engine.token_tape_drop(&tt)
+	title := "Budget exceeded" if is_ex else "Bad record"
+	code := "budget" if is_ex else "walk"
+	tok_ok := engine.token_tape_take(&tt, .Object, "") == nil &&
+		tt_kv(&tt, "title", .String, title) &&
+		tt_kv(&tt, "status", .Number, "400") &&
+		engine.token_tape_take(&tt, .Key, "errors") == nil &&
+		engine.token_tape_take(&tt, .Array, "") == nil &&
+		engine.token_tape_take(&tt, .Object, "") == nil &&
+		tt_kv(&tt, "pointer", .String, "") &&
+		tt_kv(&tt, "code", .String, code) &&
+		tt_kv(&tt, "message", .String, msg if msg != "" else "parse error") &&
+		engine.token_tape_take(&tt, .Close, "") == nil &&
+		engine.token_tape_take(&tt, .Close, "") == nil &&
+		engine.token_tape_take(&tt, .Close, "") == nil &&
+		engine.token_tape_take(&tt, .Close, "") == nil
+	if !tok_ok {
+		return nil, false
+	}
+	doc, derr := engine.token_tape_document(&tt)
+	if derr != nil {
+		return nil, false
+	}
+	txt, _, werr := engine.write(&doc, engine.spec_of_id(.Json), {}, alloc)
+	if werr != nil {
+		return nil, false
+	}
+	defer delete(txt, alloc)
+	out, aerr := make([]u8, len(txt) + 1, alloc)
+	if aerr != nil {
+		return nil, false
+	}
+	copy(out, txt)
+	out[len(txt)] = '\n'
+	return out, true
+}
+
 quarantine_write_bad :: proc(
 	qw: ^Quarantine_Writer,
 	rec_no: i64,
@@ -224,46 +310,44 @@ quarantine_write_bad :: proc(
 	col_offset: i64 = 0,
 ) -> bool {
 	if qw == nil || !qw.active || qw.write_failed { return false }
-	e, _ := engine.entry_of_spec(sp)
-	psrc := place_src if len(place_src) > 0 else text
-	msg_src := text if place_off > 0 else psrc
-	err_buf: [512]u8
-	msg := tape.error_message(err_buf[:], err, msg_src, e.format)
-	at_str, at_owned := display, false
-	if f, is_f := err.(tape.Fault); is_f && f.at != tape.NO_BYTE && !e.binary {
-		lidx := tape.Line_Index{allocator = alloc}
-		defer tape.destroy_line_index(&lidx)
-		pl := tape.offset_place(psrc, &lidx, min(place_off + f.at, u64(len(psrc))), 0, 1, alloc)
-		col := i64(pl.col) + (col_offset if pl.line == 1 else 0)
-		at_str, at_owned = fmt.aprintf("%s:%d:%d", display, i64(pl.line) + line_offset, col, allocator = alloc), true
-	}
-	defer if at_owned { delete(at_str, alloc) }
-
-	tt: engine.Write_Token_Tape
-	emit_raw := transmute([]u8)string(REDACTED_RECORD_FALLBACK) if qw.redact else text
-	if !quarantine_begin_entry(&tt, rec_no, at_str, emit_raw, alloc) {
-		engine.token_tape_drop(&tt)
-		qw.write_failed = true
-		return false
-	}
-	defer engine.token_tape_drop(&tt)
-	ok := engine.token_tape_take(&tt, .Object, "") == nil &&
-		tt_kv(&tt, "title", .String, "Bad record") &&
-		tt_kv(&tt, "status", .Number, "400") &&
-		engine.token_tape_take(&tt, .Key, "errors") == nil &&
-		engine.token_tape_take(&tt, .Array, "") == nil &&
-		engine.token_tape_take(&tt, .Object, "") == nil &&
-		tt_kv(&tt, "pointer", .String, "") &&
-		tt_kv(&tt, "code", .String, "walk") &&
-		tt_kv(&tt, "message", .String, msg if msg != "" else "parse error") &&
-		engine.token_tape_take(&tt, .Close, "") == nil &&
-		engine.token_tape_take(&tt, .Close, "") == nil &&
-		engine.token_tape_take(&tt, .Close, "") == nil
+	line, ok := quarantine_format_bad_line(rec_no, display, err, text, sp, alloc, redact = qw.redact, place_src = place_src, place_off = place_off, line_offset = line_offset, col_offset = col_offset)
 	if !ok {
 		qw.write_failed = true
 		return false
 	}
-	return quarantine_emit_doc(qw, &tt, alloc)
+	defer delete(line, alloc)
+	if write_all_os_file(qw.file, line) != nil {
+		qw.write_failed = true
+		return false
+	}
+	return true
+}
+
+// Writes the structured bad-record envelope interleaved onto stdout (`osink`) for `--stream-errors`.
+stream_error_write_bad :: proc(
+	osink: ^Out_Stream,
+	rec_no: i64,
+	display: string,
+	err: tape.Error,
+	text: []u8,
+	sp: engine.Spec,
+	alloc: runtime.Allocator,
+	redact := false,
+	seq := false,
+	place_src: []u8 = nil,
+	place_off: u64 = 0,
+	line_offset: i64 = 0,
+	col_offset: i64 = 0,
+) -> bool {
+	if osink == nil { return false }
+	line, ok := quarantine_format_bad_line(rec_no, display, err, text, sp, alloc, redact = redact, place_src = place_src, place_off = place_off, line_offset = line_offset, col_offset = col_offset)
+	if !ok { return false }
+	defer delete(line, alloc)
+	if seq {
+		rs := [1]u8{0x1e}
+		if !out_stream_write(osink, rs[:]) { return false }
+	}
+	return out_stream_bytes(osink, line)
 }
 
 @(private = "file")

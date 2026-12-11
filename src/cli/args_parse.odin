@@ -175,7 +175,7 @@ suggest_long_flag :: proc(name: string, cmd: Command, sv: Schema_Verb) -> string
 	for f in COMP_FLAGS {
 		if f.long == "" { continue }
 		if f.hidden { continue }
-		if f.long == "explain" && scope != .Root { continue }
+		if (f.long == "explain" || f.long == "explain-analyze") && scope != .Root { continue }
 		if f.long == "explain-config" && scope != .Check && scope != .Fmt { continue }
 		// Tombstoned spellings (--patch/--merge-patch/--json) must not be suggested in diff contexts.
 		if (scope == .Diff || scope == .Schema_Diff) && (f.long == "patch" || f.long == "merge-patch" || f.long == "json") { continue }
@@ -595,7 +595,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "from-file":           o.from_file = true
 	case "seq":                 o.seq = true
 	case "stream":              o.stream = true
-	case "stream-errors":       o.stream, o.stream_errors = true, true
+	case "stream-errors":       o.stream_errors = true
 	case "exit-status":         o.exit_status = true
 	case "where":               o.where_mode = true
 	case "path-out":
@@ -608,6 +608,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 			return invalid_choice_err("invalid --path-out", val, "jq, jsonpath, xpath, css", PATH_OUT_CHOICES[:], a)
 		}
 	case "explain":             o.explain = true
+	case "explain-analyze":     o.explain, o.explain_analyze = true, true
 	case "explain-config":      o.explain_config = true
 	case "in-place":            o.in_place = true
 	case "recursive":           o.recursive = true

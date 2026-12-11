@@ -317,6 +317,7 @@ records_scan_flat_fast_impl :: #force_inline proc(
 		}
 		when USE_FILTER {
 			if r.row_in_rg == 0 && len(active_preds) > 0 && !resolved_rg_may_match(rg, &r.tree, active_preds) {
+				r.bytes_pruned += u64(max(rg.total_compressed_size, 0))
 				r.rg_idx += 1
 				continue
 			}
@@ -570,6 +571,7 @@ records_next_flat_rg :: proc(
 			continue
 		}
 		if n_preds > 0 && !resolved_rg_may_match(rg, &r.tree, active_preds) {
+			r.bytes_pruned += u64(max(rg.total_compressed_size, 0))
 			r.rg_idx += 1
 			continue
 		}

@@ -21,6 +21,8 @@ Slot_Buffer :: struct {
 	write_err:   write.Error,
 	tainted:     bool,
 	res:         Exec_Result,
+	nodes_built: u64,
+	matched:     u64,
 }
 
 @(private)

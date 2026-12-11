@@ -21,6 +21,8 @@ Records :: struct {
 	row_in_rg:     int,
 	filter:        ^Stat_Filter, // optional borrowed pushdown filter (caller keeps alive)
 	steps:         u64,
+	rg_lo:         int,
+	bytes_pruned:  u64,
 	// Currently loaded single RowGroup state.
 	schema_tolerated:   bool,
 	loaded_rg:          int,
@@ -123,10 +125,25 @@ records_open_range :: proc(
 	opts := Options{},
 ) -> (r: Records) {
 	r = records_open(src, framing, spec, opts)
+	r.rg_lo = max(rg_lo, 0)
 	r.rg_idx = max(rg_lo, 0)
 	r.rg_end = rg_hi
 	r.filter = filter
 	return r
+}
+
+// Total logical rows across the configured RowGroup range `[rg_lo, rg_end)`.
+records_total_rows :: proc "contextless" (r: ^Records) -> u64 {
+	if r == nil || !r.inited {
+		return 0
+	}
+	lo := clamp(r.rg_lo, 0, len(r.meta.row_groups))
+	hi := clamp(r.rg_end, lo, len(r.meta.row_groups))
+	total := u64(0)
+	for i in lo ..< hi {
+		total += u64(max(r.meta.row_groups[i].num_rows, 0))
+	}
+	return total
 }
 
 // Returns the number of RowGroups in `src` after running the same footer, schema UTF-8,
@@ -451,6 +468,9 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 		always_false: bool
 		n_preds, always_false = resolve_stat_preds(&r.tree, r.filter, r.has_dup_cols, pred_buf[:])
 		if always_false {
+			for i in r.rg_idx ..< r.rg_end {
+				r.bytes_pruned += u64(max(r.meta.row_groups[i].total_compressed_size, 0))
+			}
 			r.rg_idx = r.rg_end
 			r.at = .Done
 			return 0
@@ -501,6 +521,7 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 			continue
 		}
 		if r.row_in_rg == 0 && n_preds > 0 && !resolved_rg_may_match(rg, &r.tree, active_preds) {
+			r.bytes_pruned += u64(max(rg.total_compressed_size, 0))
 			r.rg_idx += 1
 			continue
 		}

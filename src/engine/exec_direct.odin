@@ -93,16 +93,23 @@ exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 			return {err = .No_Memory if is_alloc_err(serr) else .Read_Error, read_err = serr}
 		}
 		defer tape.destroy(&doc)
+		if opts.stats != nil {
+			stats_add_nodes(opts.stats, u64(len(doc.nodes)))
+		}
 
 		ok, wrong, werr := emit_projected_doc(&emit_state, &doc)
 		if !ok {
 			if wrong && opts.eval != nil {
+				stats_set_fallback(opts.stats, "projection_type_mismatch")
 				return exec_whole(dec, src, opts)
 			}
 			finish_projected_error(&res, werr, wrong)
 			return res
 		}
 		res.records = 1
+		if opts.stats != nil {
+			stats_add_records(opts.stats, 1, 1 if res.emitted > 0 else 0, 0)
+		}
 		return res
 	}
 
@@ -162,11 +169,16 @@ exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 			}
 			raw := record_slice(src, r_info)
 			res.records += 1
+			if opts.stats != nil {
+				stats_add_nodes(opts.stats, u64(len(docs[i].nodes)))
+			}
 			ok, wrong, werr := emit_projected_doc(&emit_state, &docs[i])
 			if !ok {
 				if wrong {
+					stats_set_fallback(opts.stats, "projection_type_mismatch")
 					if sub, fb_ok := exec_direct_wrong_kind(dec, src, dsv_header_end, &dsv_reb, r_info, raw, &docs[i], res.records - 1, opts); fb_ok {
 						if sub.err == .Tainted && .Columnar_Buffered_Write in dec.entry.caps && res.emitted == 0 && (opts.rerun_whole_on_taint || dec.rerun_safe) {
+							stats_set_fallback(opts.stats, "partial_scan_tainted")
 							notify_worker_fallback(opts, opts.file_index, 0)
 							wres := exec_records(plan, dec, src, opts, dec.parallel, start_pos, force_whole = true)
 							wres.reran_whole = true
@@ -181,6 +193,9 @@ exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 				}
 				finish_projected_error(&res, werr, wrong)
 				return res
+			}
+			if opts.stats != nil {
+				stats_add_records(opts.stats, 1, 1, 0)
 			}
 		}
 	}

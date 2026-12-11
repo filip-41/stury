@@ -477,6 +477,24 @@ fmt_stream_stdin :: proc(
 	rec_err_w := io.Writer{} if ci_rep != nil else stderr_w
 
 	out_cap, cap_from_mem := fmt_output_cap(o, 0)
+	if is_json_pipe && !file_spec_is_explicit(o, "-", alloc) {
+		_, _, was_probed, perr := byte_stream_probe_format(&bs, alloc)
+		if perr != nil {
+			_ = out_stream_flush(osink)
+			if stderr_w.procedure != nil {
+				fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(perr))
+			}
+			return EXIT_USAGE, false, false
+		}
+		if was_probed {
+			drained, dok, ddata := byte_stream_take_drained(&bs, disp, o.budget.memory, stderr_w, alloc)
+			if !dok {
+				return EXIT_RUNTIME if ddata else EXIT_USAGE, false, false
+			}
+			defer delete(drained, alloc)
+			return fmt_one_file(o, sc, "-", drained, osink, stderr_w, runner, to_one_doc, docs_written, alloc, false, nil, ci_rep, {}, validate_schema)
+		}
+	}
 	cap_w := Fmt_Cap_Writer{dst = out_stream_writer(osink), limit = out_cap}
 	dst_w := fmt_cap_writer(&cap_w)
 	dropped: tape.Facts
@@ -617,6 +635,7 @@ fmt_one_file :: proc(
 ) -> (code: int, open_err: bool, io_fatal: bool) {
 	if walk_report_unlisted(o, p, stderr_w) { return EXIT_OK, true, false }
 	disp := "<stdin>" if p == "-" else p
+	explicit_spec := file_spec_is_explicit(o, p, alloc)
 	sp, fr := detect_file_spec(o, p, alloc)
 	e, _ := engine.entry_of_spec(sp)
 	to_sp := o.to_spec if o.has_to else sp
@@ -639,10 +658,30 @@ fmt_one_file :: proc(
 			return fmt_stream_stdin(o, sc, sp, to_sp, to_e, fr, is_pipe, osink, stderr_w, runner, to_one_doc, docs_written, alloc, ci_rep, validate_schema)
 		}
 	}
-	v, rok := read_input_view_ci(ci_rep, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e), opts = o, spec_hint = sp)
+	v, rok := read_input_view_ci(ci_rep, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e), opts = o, spec_hint = sp if explicit_spec else nil)
 	if !rok { return EXIT_RUNTIME if v.data_err else EXIT_OK, !v.data_err, false }
 	defer if !skip_release { input_view_release(&v) }
 	src := v.data
+	if !explicit_spec {
+		probed: bool
+		sp, fr, probed = resolve_input_spec(o, p, src, alloc)
+		if probed {
+			e, _ = engine.entry_of_spec(sp)
+			if !o.has_to {
+				to_sp = sp
+				to_e = e
+			}
+			preserve_yaml_merge = e.family == .Yaml && to_e.family == .Yaml && o.yaml_schema_set && o.yaml_schema == .Yaml_1_1
+			if preserve_yaml_merge {
+				sp = engine.spec_of_id(.Yaml)
+				e, _ = engine.entry_of_spec(sp)
+				if !o.has_to {
+					to_sp = sp
+					to_e = e
+				}
+			}
+		}
+	}
 	ro := read_opts_of(o, sp, runner, xml_transcoded = v.transcoded)
 	dalloc := diff_alloc if diff_alloc.procedure != nil else alloc
 	want_compact_default := !o.indent_set && (o.to_framing == .Lines || (!o.has_to && fr == .Lines))
@@ -822,6 +861,7 @@ fmt_one_file :: proc(
 				return EXIT_RUNTIME, false, false
 			}
 			maybe_write_dropped_facts(o, ci_rep, stderr_w, disp, wdr)
+			maybe_write_inferred_facts_note(o, ci_rep, stderr_w, disp, sp)
 			return fmt_commit_output(o, p, disp, src, wtxt, to_e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, in_comp = v.compressed, in_enc = v.orig_encoding, in_had_bom = v.orig_had_bom)
 		}
 
@@ -849,6 +889,7 @@ fmt_one_file :: proc(
 			return EXIT_RUNTIME, false, false
 		}
 		maybe_write_dropped_facts(o, ci_rep, stderr_w, disp, dropped)
+		maybe_write_inferred_facts_note(o, ci_rep, stderr_w, disp, sp)
 		if stream_direct { return EXIT_OK, false, false }
 		return fmt_commit_output(o, p, disp, src, bytes.buffer_to_bytes(&fb_buf), to_e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, in_comp = v.compressed, in_enc = v.orig_encoding, in_had_bom = v.orig_had_bom)
 	}
@@ -892,6 +933,7 @@ fmt_one_file :: proc(
 	}
 	if stream_direct && osink.unbuffered && !out_stream_flush(osink) { return EXIT_USAGE, false, true }
 	maybe_write_dropped_facts(o, ci_rep, stderr_w, disp, dropped)
+	maybe_write_inferred_facts_note(o, ci_rep, stderr_w, disp, sp)
 	docs_written^ += 1
 	if stream_direct { return EXIT_OK, false, false }
 	return fmt_commit_output(o, p, disp, src, bytes.buffer_to_bytes(&buf), to_e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, in_comp = v.compressed, in_enc = v.orig_encoding, in_had_bom = v.orig_had_bom)

@@ -692,3 +692,50 @@ spine_parallel_rejects_where_and_serial_and_iterative_explain_embeds :: proc(t: 
 		testing.expect(t, strings.contains(out, "embed [transform lvl_15]"))
 	}
 }
+
+@(test)
+explain_analyze_stats_and_pin_json_roundtrip :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. `explain_analyze_to` formats all required actuals and optional fallback reason.
+	stats := engine.Exec_Stats{
+		source          = "events.ndjson",
+		bytes_in        = 4096,
+		bytes_scanned   = 2048,
+		nodes_built     = 18,
+		records_scanned = 100,
+		records_matched = 7,
+		rows_pruned     = 93,
+		elapsed_ms      = 1.250,
+		fallback_reason = "partial_scan_tainted",
+	}
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	engine.explain_analyze_to(&sb, &stats)
+	line := strings.to_string(sb)
+	testing.expect(t, strings.contains(line, "analyze (events.ndjson):"), line)
+	testing.expect(t, strings.contains(line, "bytes_in=4096"), line)
+	testing.expect(t, strings.contains(line, "bytes_scanned=2048"), line)
+	testing.expect(t, strings.contains(line, "nodes_built=18"), line)
+	testing.expect(t, strings.contains(line, "records_scanned=100"), line)
+	testing.expect(t, strings.contains(line, "records_matched=7"), line)
+	testing.expect(t, strings.contains(line, "rows_pruned=93"), line)
+	testing.expect(t, strings.contains(line, "elapsed_ms=1.250"), line)
+	testing.expect(t, strings.contains(line, "fallback=partial_scan_tainted"), line)
+
+	// 2. `explain_pin_json` with `stats != nil` includes `"analyze"` AND `parse_plan_pin_json` still verifies cleanly.
+	p, pl := plan_for(t, `.a`)
+	defer jq.destroy_program(p)
+	defer jq.destroy_plan(&pl)
+	dec := engine.decide(&pl.contract, json.Spec.Json, .Single, {})
+	pin_json := engine.explain_pin_json(&dec, context.allocator, &stats)
+	defer delete(pin_json)
+	testing.expect(t, strings.contains(pin_json, `"analyze":{`), pin_json)
+	testing.expect(t, strings.contains(pin_json, `"nodes_built":18`), pin_json)
+	testing.expect(t, strings.contains(pin_json, `"fallback_reason":"partial_scan_tainted"`), pin_json)
+
+	parsed, pok := engine.parse_plan_pin_json(pin_json)
+	defer engine.destroy_plan_pin(&parsed)
+	testing.expect(t, pok, "parse_plan_pin_json must accept pin JSON with analyze object")
+	testing.expect(t, engine.compare_plan_pin(parsed, engine.plan_pin_of(&dec)))
+}

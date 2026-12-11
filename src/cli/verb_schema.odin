@@ -156,8 +156,27 @@ infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, path: string, stdin_
 	defer file_policy_destroy(&fp)
 
 	display := "<stdin>" if path == "-" else path
+	explicit_spec := file_spec_is_explicit(&file_o, path, alloc)
 	sp, fr := detect_file_spec(&file_o, path, alloc)
 	se, ok_e := engine.entry_of_spec(sp)
+
+	v: Input_View
+	has_view := false
+	src: []u8
+	if ls, ok_ls := loaded_src.?; ok_ls {
+		src = ls
+	} else {
+		rok: bool
+		v, rok = read_input_view(path, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(se), opts = &file_o, spec_hint = sp if explicit_spec else nil)
+		if !rok { return EXIT_RUNTIME if v.data_err else EXIT_USAGE }
+		has_view = true
+		src = v.data
+	}
+	defer if has_view { input_view_release(&v) }
+	if !explicit_spec {
+		sp, fr, _ = resolve_input_spec(&file_o, path, src, alloc)
+		se, ok_e = engine.entry_of_spec(sp)
+	}
 
 	eff_xml_desc := xml_desc
 	local_xml_sc: ^schema.Compiled
@@ -171,20 +190,6 @@ infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, path: string, stdin_
 		local_xml_sc = sc
 		eff_xml_desc = sc.description
 	}
-
-	v: Input_View
-	has_view := false
-	src: []u8
-	if ls, ok_ls := loaded_src.?; ok_ls {
-		src = ls
-	} else {
-		rok: bool
-		v, rok = read_input_view(path, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(se), opts = &file_o, spec_hint = sp)
-		if !rok { return EXIT_RUNTIME if v.data_err else EXIT_USAGE }
-		has_view = true
-		src = v.data
-	}
-	defer if has_view { input_view_release(&v) }
 	ro := read_opts_of(&file_o, sp, runner, xml_transcoded = v.transcoded if has_view else xml_transcoded)
 	eff_fr := promote_single_framing(se, fr) if ok_e else fr
 	if ok_e && fr == .Single && se.family == .Json {

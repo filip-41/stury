@@ -112,7 +112,6 @@ validate_follow_options :: proc(o: ^Options) -> string {
 		"--repl" if o.repl else
 		"--slurp" if o.slurp else
 		"--null-input" if o.null_input else
-		"--stream-errors" if o.stream_errors else
 		"--stream" if o.stream else
 		"--grow-header" if o.grow_header else
 		"--files-from" if o.files_from != "" else ""

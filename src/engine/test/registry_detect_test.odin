@@ -366,3 +366,115 @@ detect_content_all_formats_and_framings :: proc(t: ^testing.T) {
 	testing.expect_value(t, lc_e.id, engine.Format_Id.Cbor)
 	testing.expect_value(t, lc_fr, engine.Framing.Concatenated)
 }
+
+@(test)
+probe_content_bounded_and_broken_json_safety :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Valid JSON and broken JSON MUST stay JSON (`ok == false` from `probe_content_format`).
+	stay_json := [?]string{
+		`{"a":1}`,
+		`[1, 2, 3]`,
+		`"hello"`,
+		`42`,
+		`-3.14`,
+		`true`,
+		`false`,
+		`null`,
+		"\xef\xbb\xbf{\"bom\":true}",
+		`{broken`,
+		`[1, 2`,
+		`{"a": 1,}`,
+		`"unterminated`,
+		`01`,
+		`plainword`,
+		`<broken`,
+		`<a><b></a>`,
+		`- 1`,
+		`   `,
+		``,
+	}
+	for s in stay_json {
+		e, _, ok := engine.probe_content_format(transmute([]u8)s)
+		testing.expectf(t, !ok, "probe_content_format(%q) unexpectedly probed as %v", s, e.id)
+	}
+
+	// 2. Fast JSON start helper avoids blocking on live JSON pipes while letting non-JSON through.
+	testing.expect(t, engine.probe_is_fast_json_start(transmute([]u8)string(`{"a":1}`)))
+	testing.expect(t, engine.probe_is_fast_json_start(transmute([]u8)string(`[1, 2]`)))
+	testing.expect(t, engine.probe_is_fast_json_start(transmute([]u8)string(`[1, 2`)))
+	testing.expect(t, engine.probe_is_fast_json_start(transmute([]u8)string(`true`)))
+	testing.expect(t, !engine.probe_is_fast_json_start(transmute([]u8)string(`title: hello`)))
+	testing.expect(t, !engine.probe_is_fast_json_start(transmute([]u8)string("name = \"stury\"\n")))
+	testing.expect(t, !engine.probe_is_fast_json_start(transmute([]u8)string("[server]\nhost = \"a\"\n")))
+	testing.expect(t, !engine.probe_is_fast_json_start(transmute([]u8)string("<root/>")))
+	testing.expect(t, !engine.probe_is_fast_json_start(transmute([]u8)string("---\na: 1\n")))
+
+	// 3. Deterministic non-JSON probing: XML, HTML, YAML, TOML (only on successful candidate parse).
+	Probe_Case :: struct {
+		name: string,
+		src:  string,
+		id:   engine.Format_Id,
+	}
+	cases := [?]Probe_Case{
+		{"xml prolog", `<?xml version="1.0"?><root><item>v</item></root>`, .Xml},
+		{"xml generic", `<root id="1"><a>1</a></root>`, .Xml},
+		{"html doctype", "<!DOCTYPE html><html><body><p>hi</p></body></html>", .Html},
+		{"html root", "<html><body><p>hi</p></body></html>", .Html},
+		{"html void tag", "<div><p>hi<br>there</p></div>", .Html},
+		{"yaml marker", "---\nname: stury\nport: 8080\n", .Yaml},
+		{"yaml key", "name: stury\nport: 8080\n", .Yaml},
+		{"yaml comment+key", "# header\nname: stury\n", .Yaml},
+		{"yaml seq", "- alpha\n- beta\n", .Yaml},
+		{"toml section", "[server]\nhost = \"localhost\"\nport = 8080\n", .Toml_1_1},
+		{"toml array table", "[[items]]\nid = 1\n", .Toml_1_1},
+		{"toml kv", "title = \"stury\"\nversion = 1\n", .Toml_1_1},
+		{"toml comment+kv", "# cfg\ntitle = \"stury\"\n", .Toml_1_1},
+		{"toml url value", "url = \"https://example.com:8080/path\"\n", .Toml_1_1},
+	}
+	for tc in cases {
+		e, _, ok := engine.probe_content_format(transmute([]u8)tc.src)
+		testing.expectf(t, ok, "probe(%s) expected ok", tc.name)
+		if ok {
+			testing.expectf(t, e.id == tc.id, "probe(%s) got %v, want %v", tc.name, e.id, tc.id)
+		}
+	}
+
+	// 4. Bounded > 8 KiB probing still detects large XML, YAML, and TOML documents cleanly.
+	{
+		buf := make([dynamic]u8, 0, 12000)
+		defer delete(buf)
+		append(&buf, "<root>\n")
+		for len(buf) < 10000 {
+			append(&buf, "  <item>0123456789abcdef</item>\n")
+		}
+		append(&buf, "</root>\n")
+		e, _, ok := engine.probe_content_format(buf[:])
+		testing.expect(t, ok && e.id == .Xml)
+	}
+	{
+		buf := make([dynamic]u8, 0, 12000)
+		defer delete(buf)
+		append(&buf, "header: ok\nitems:\n")
+		for len(buf) < 10000 {
+			append(&buf, "  - payload_line_0123456789\n")
+		}
+		e, _, ok := engine.probe_content_format(buf[:])
+		testing.expect(t, ok && e.id == .Yaml)
+	}
+	{
+		buf := make([dynamic]u8, 0, 12000)
+		defer delete(buf)
+		append(&buf, "[section]\n")
+		for i := 0; len(buf) < 10000; i += 1 {
+			append(&buf, "k")
+			d0 := u8('0' + (i / 100) % 10)
+			d1 := u8('0' + (i / 10) % 10)
+			d2 := u8('0' + i % 10)
+			append(&buf, d0, d1, d2)
+			append(&buf, " = \"value_0123456789abcdef\"\n")
+		}
+		e, _, ok := engine.probe_content_format(buf[:])
+		testing.expect(t, ok && e.id == .Toml_1_1)
+	}
+}

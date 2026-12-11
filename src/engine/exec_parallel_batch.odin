@@ -156,11 +156,18 @@ eval_record_batch_slice_par :: proc(
 				}
 			}
 			meta := make_record_meta(j.opts, j.base_rec_idx + u64(i), r_info, raw)
+			before_offs := len(sb.offs)
+			if j.opts.stats != nil {
+				sb.nodes_built += u64(len(doc_val.nodes))
+			}
 			ret_err := j.opts.eval(wctx, &doc_val, meta, Emitter{fn = slot_emit_fn, data = sb})
 			if built_doc {
 				tape.destroy(&doc_val)
 			}
 			sb.res.records += 1
+			if j.opts.stats != nil && len(sb.offs) > before_offs {
+				sb.matched += 1
+			}
 			if sb.err == .No_Memory || ret_err == .No_Memory {
 				sb.err = .No_Memory
 				return
@@ -200,6 +207,10 @@ eval_record_batch_slice_par :: proc(
 				return res
 			}
 			res.records += sb.res.records
+			if opts.stats != nil {
+				stats_add_nodes(opts.stats, sb.nodes_built)
+				stats_add_records(opts.stats, sb.res.records, sb.matched, 0)
+			}
 			if merr := merge_slot_worker(sb, k, opts); merr != .None {
 				notify_worker_fallback(opts, opts.file_index, out_recs[lo].lo)
 				res.err = merr
@@ -251,7 +262,13 @@ eval_record_batch_slice_par :: proc(
 					continue
 				}
 				res.records += 1
+				if opts.stats != nil {
+					stats_add_nodes(opts.stats, u64(len(doc_val.nodes)))
+				}
 				sub := eval_or_emit_doc(&doc_val, meta, &replay_opts)
+				if opts.stats != nil {
+					stats_add_records(opts.stats, 1, 1 if sub.emitted > 0 else 0, 0)
+				}
 				tape.destroy(&doc_val)
 				merge_result(&res, sub)
 				if sub.err != .None {
@@ -264,7 +281,13 @@ eval_record_batch_slice_par :: proc(
 			if clear_partial && doc_val.partial != nil {
 				doc_val.partial = nil
 			}
+			if opts.stats != nil {
+				stats_add_nodes(opts.stats, u64(len(doc_val.nodes)))
+			}
 			sub := eval_or_emit_doc(&doc_val, meta, &replay_opts)
+			if opts.stats != nil {
+				stats_add_records(opts.stats, 1, 1 if sub.emitted > 0 else 0, 0)
+			}
 			res.emitted += sub.emitted
 			if sub.err == .Tainted {
 				if allow_taint_rerun && (prior_emitted + res.emitted) == 0 && (opts.rerun_whole_on_taint || dec.rerun_safe) {

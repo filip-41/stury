@@ -168,11 +168,28 @@ run_jq_each_one_file :: proc(
 		}
 		file_o := &wex.each_file_o
 		disp := "<stdin>" if p == "-" else p
+		explicit_spec := file_spec_is_explicit(file_o, p, alloc)
 		sp, fr := detect_file_spec(file_o, p, alloc)
 		fe, _ := engine.entry_of_spec(sp)
-		if !check_xml_arrays_schema_binding(file_o, sp, p, stderr_w) {
+		if explicit_spec && !check_xml_arrays_schema_binding(file_o, sp, p, stderr_w) {
 			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
 			return EXIT_USAGE, true, false, false
+		}
+		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(fe), opts = file_o, spec_hint = sp if explicit_spec else nil)
+		if !rok {
+			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
+			return EXIT_RUNTIME if v.data_err else EXIT_OK, !v.data_err, false, false
+		}
+		b := v.data
+		probed := false
+		if !explicit_spec {
+			sp, fr, probed = resolve_input_spec(file_o, p, b, alloc)
+			fe, _ = engine.entry_of_spec(sp)
+			if !check_xml_arrays_schema_binding(file_o, sp, p, stderr_w) {
+				input_view_release(&v)
+				_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
+				return EXIT_USAGE, true, false, false
+			}
 		}
 		saved_xml_desc := sh.xml_schema_desc
 		defer sh.xml_schema_desc = saved_xml_desc
@@ -183,18 +200,13 @@ run_jq_each_one_file :: proc(
 			} else if .Xml_Arrays in fe.caps && xml_sc_cache != nil {
 				fsc, fsc_ok := schema_cache_get(xml_sc_cache, file_o, file_o.schema_file, stderr_w, stdin_override, strict_ddl_checks = false)
 				if !fsc_ok {
+					input_view_release(&v)
 					_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
 					return EXIT_USAGE, true, false, false
 				}
 				sh.xml_schema_desc = fsc.description
 			}
 		}
-		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(fe), opts = file_o, spec_hint = sp)
-		if !rok {
-			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
-			return EXIT_RUNTIME if v.data_err else EXIT_OK, !v.data_err, false, false
-		}
-		b := v.data
 		if fr == .Seq && !file_o.skip_bad && !file_o.stream_errors && !seq_has_valid_leading_rs(b) {
 			_ = out_stream_flush(osink)
 			_ = report_seq_missing_rs(stderr_w, disp)
@@ -205,7 +217,7 @@ run_jq_each_one_file :: proc(
 		size_hint := i64(len(b)) if single_total_paths else i64(0)
 		cur_runner := ensure_lazy_pool(base_runner, lazy_pool, has_lazy_pool, file_o, size_hint) if (runner == nil && parallel_allowed && lazy_pool != nil && len(b) >= parallel_min_bytes) else runner
 		bad_ctx: Quarantine_Bad_Ctx
-		res, pcode := exec_query_on_bytes(file_o, cfg, plan, sh, worker, osink, emit, qw, cur_runner, b, disp, sp, fr, 0, 1, &bad_ctx, pin, stderr_w, alloc, xml_transcoded = v.transcoded)
+		res, pcode := exec_query_on_bytes(file_o, cfg, plan, sh, worker, osink, emit, qw, cur_runner, b, disp, sp, fr, 0, 1, &bad_ctx, pin, stderr_w, alloc, xml_transcoded = v.transcoded, probed = probed)
 		if pcode != EXIT_OK {
 			input_view_release(&v)
 			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
