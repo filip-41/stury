@@ -36,7 +36,7 @@ ensure_tab_writer :: proc(o: ^Options, cfg: ^Render_Config, w: ^Query_Worker, os
 		free(stage, alloc)
 		return false
 	}
-	if engine.dsv_writer_start(tw, o.to_spec, {framing = .Lines, sort_keys = o.sort_keys, grow_header = o.grow_header, header = hdr, format = dopts}, dyn_bytes_writer(stage), alloc) != nil {
+	if engine.dsv_writer_start(tw, o.to_spec, {framing = .Lines, sort_keys = o.sort_keys, grow_header = o.grow_header || (.Ragged in o.dsv_tolerate), header = hdr, format = dopts}, dyn_bytes_writer(stage), alloc) != nil {
 		free(tw, alloc)
 		delete(stage^)
 		free(stage, alloc)
@@ -287,7 +287,7 @@ try_run_files_parallel :: proc(
 		}
 	}
 	direct_guard := plan_ptr.hints.projection.shape != .None && projection_direct_blocked(o, cfg, plan_ptr, 1)
-	if !(same_spec && parallel_allowed && o.dups != .First && len(plan_ptr.serial_why) == 0 && !cfg.to_tabular && !cfg.to_columnar && !cfg.one_doc && cfg.to_render == .None && !direct_guard && !o.skip_bad && !o.seq && !o.where_mode && o.xml_arrays == .Auto && total_regular_bytes_small(paths, alloc)) {
+	if !(same_spec && parallel_allowed && o.dups != .First && o.dups != .All && len(plan_ptr.serial_why) == 0 && !cfg.to_tabular && !cfg.to_columnar && !cfg.one_doc && cfg.to_render == .None && !direct_guard && !o.skip_bad && !o.seq && !o.where_mode && o.xml_arrays == .Auto && !o.with_attrs && total_regular_bytes_small(paths, alloc)) {
 		return EXIT_OK, false
 	}
 	finputs := make([]engine.File_Input, len(paths), alloc)

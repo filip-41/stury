@@ -682,6 +682,7 @@ build_slot_value :: proc(
 	h: ^query.Heap,
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
+	with_attrs := false,
 ) -> (val: query.Value, ok: bool) {
 	switch slot.kind {
 	case .Empty:
@@ -729,6 +730,13 @@ build_slot_value :: proc(
 		}
 		if slot.xml_arr == .Schema && slot.xml_desc != nil {
 			if aerr := engine.apply_xml_arrays(&doc, .Schema, slot.xml_desc, alloc); aerr != nil {
+				tape.destroy_document(&doc)
+				_ = print_tape_error(stderr_w, slot.disp, aerr, src, slot.sp)
+				return query.ABSENT, false
+			}
+		}
+		if with_attrs && doc.format != nil && .Attribute in doc.format.facts {
+			if aerr := engine.materialize_attrs(&doc, alloc); aerr != nil {
 				tape.destroy_document(&doc)
 				_ = print_tape_error(stderr_w, slot.disp, aerr, src, slot.sp)
 				return query.ABSENT, false
@@ -920,6 +928,19 @@ run_sampled_query :: proc(
 				return EXIT_RUNTIME
 			}
 		}
+		if file_o.with_attrs && doc.format != nil && .Attribute in doc.format.facts {
+			if aerr := engine.materialize_attrs(&doc, alloc); aerr != nil {
+				tape.destroy_document(&doc)
+				_ = print_tape_error(stderr_w, disp, aerr, v.data, sp)
+				input_view_release(&v)
+				return EXIT_RUNTIME
+			}
+		}
+		if wdf := watch_facts_for(&file_o, cfg, sp, aux_set_source_facts(sh)); wdf != {} {
+			if doc_dr := doc.present - cfg.target_facts; (doc_dr & wdf) != {} {
+				maybe_write_dropped_facts(&file_o, nil, stderr_w, disp, doc_dr)
+			}
+		}
 		sok := sample_scan_document(&resv, &doc, fidx, disp, sp, &worker.h)
 		tape.destroy_document(&doc)
 		input_view_release(&v)
@@ -940,7 +961,7 @@ run_sampled_query :: proc(
 			return EXIT_RUNTIME
 		}
 		for i in 0 ..< filled {
-			v, vok := build_slot_value(&resv.slots[i], &worker.h, stderr_w, alloc)
+			v, vok := build_slot_value(&resv.slots[i], &worker.h, stderr_w, alloc, o.with_attrs)
 			if !vok {
 				if o.skip_bad {
 					skipped_bad += 1
@@ -1004,7 +1025,7 @@ run_sampled_query :: proc(
 	has_exec_err := false
 	for i in 0 ..< filled {
 		slot := &resv.slots[i]
-		v, vok := build_slot_value(slot, &worker.h, stderr_w, alloc)
+		v, vok := build_slot_value(slot, &worker.h, stderr_w, alloc, o.with_attrs)
 		if !vok {
 			if o.skip_bad {
 				skipped_bad += 1

@@ -185,9 +185,10 @@ run_query :: proc(
 		to_tabular   = o.has_to && to_ok && to_e.tabular,
 		to_columnar  = o.has_to && to_ok && (.Columnar_Buffered_Write in to_e.caps || is_xml_root),
 		one_doc      = o.has_to && to_ok && .Single_Doc_Write in to_e.caps && !is_xml_root,
-		grow_header  = o.grow_header,
-		write_opts   = make_write_opts(o, o.to_spec, o.indent),
-		dsv_out      = o.dsv_out,
+		grow_header      = o.grow_header,
+		write_opts       = make_write_opts(o, o.to_spec, o.indent),
+		dsv_out          = o.dsv_out,
+		guard_non_finite = .Non_Finite not_in o.json_tolerate,
 	}
 	if spec_env, has_c := os.lookup_env("JQ_COLORS", alloc); has_c {
 		defer delete(spec_env, alloc)

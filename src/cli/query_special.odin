@@ -367,7 +367,7 @@ run_jq_special :: proc(
 			owned := v.backing == .Heap
 			src_taken := false
 			if file_o.stream && ro.dups == .Default { ro.dups = .All }
-			dv, berr, dok := build_doc_val(&w.h, b, sp, ro, alloc, owns_src = owned, xml_arrays = file_o.xml_arrays, xml_desc = file_xml_desc, src_taken = &src_taken)
+			dv, berr, dok := build_doc_val(&w.h, b, sp, ro, alloc, owns_src = owned, xml_arrays = file_o.xml_arrays, xml_desc = file_xml_desc, src_taken = &src_taken, with_attrs = file_o.with_attrs)
 			if berr != nil || !dok {
 				if serr_mode && berr != nil {
 					emit_stream_err(w, berr, disp, b, e.format, emit, cfg, &arr if collect_slurp else nil)
@@ -483,7 +483,7 @@ run_jq_special :: proc(
 				return code
 			}
 			rec_copy := slice.clone(rec, alloc)
-			dv, berr, bok := build_doc_val(&w.h, rec_copy, sp, ro, alloc, owns_src = true, xml_arrays = file_o.xml_arrays, xml_desc = file_xml_desc)
+			dv, berr, bok := build_doc_val(&w.h, rec_copy, sp, ro, alloc, owns_src = true, xml_arrays = file_o.xml_arrays, xml_desc = file_xml_desc, with_attrs = file_o.with_attrs)
 			if berr != nil || !bok {
 				delete(rec_copy, alloc)
 				if serr_mode && berr != nil {

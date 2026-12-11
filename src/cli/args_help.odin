@@ -184,7 +184,7 @@ root_flag_group :: proc "contextless" (f: Comp_Flag) -> Root_Help_Group {
 	case "from", "seq", "dups", "null-input", "raw-input", "slurp",
 	     "decompress", "zstd-dict", "encoding",
 	     "glob", "files-from", "no-ignore",
-	     "xml-arrays", "xinclude", "xinclude-base",
+	     "xml-arrays", "with-attrs", "xinclude", "xinclude-base",
 	     "yaml-schema", "delimiter", "comment", "no-header",
 	     "sheet", "all-sheets", "infer":
 		return .Input
@@ -308,12 +308,12 @@ topic_flag_relevant :: proc "contextless" (topic: Help_Topic, long: string) -> b
 		}
 	case .Xml:
 		switch long {
-		case "xml-arrays", "xinclude", "xinclude-base", "unread-entities", "infer", "root", "encoding-lossy", "compact-output", "indent", "tab", "sort-keys", "ascii-output", "facts":
+		case "xml-arrays", "with-attrs", "xinclude", "xinclude-base", "unread-entities", "infer", "root", "encoding-lossy", "compact-output", "indent", "tab", "sort-keys", "ascii-output", "facts":
 			return true
 		}
 	case .Html:
 		switch long {
-		case "infer", "facts", "encoding-lossy", "compact-output", "indent", "tab", "sort-keys", "ascii-output":
+		case "with-attrs", "infer", "facts", "encoding-lossy", "compact-output", "indent", "tab", "sort-keys", "ascii-output":
 			return true
 		}
 	case .Toml:

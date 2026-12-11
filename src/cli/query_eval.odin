@@ -81,6 +81,7 @@ build_doc_val :: proc(
 	xml_arrays := tape.Xml_Arrays.Auto,
 	xml_desc: ^engine.Schema_Description = nil,
 	src_taken: ^bool = nil,
+	with_attrs := false,
 ) -> (val: query.Value, berr: tape.Error, mem_ok: bool) {
 	if src_taken != nil { src_taken^ = false }
 	doc, err := engine.build(bytes, sp, ro, alloc)
@@ -91,6 +92,12 @@ build_doc_val :: proc(
 				tape.destroy_document(&doc)
 				return query.NULL, nerr, true
 			}
+		}
+	}
+	if with_attrs && doc.format != nil && .Attribute in doc.format.facts {
+		if aerr := engine.materialize_attrs(&doc, alloc); aerr != nil {
+			tape.destroy_document(&doc)
+			return query.NULL, aerr, true
 		}
 	}
 	transferred := false
@@ -481,9 +488,17 @@ cli_value_emit :: proc(
 	if allow_tabular && cfg.watch_dropped_facts != {} {
 		record_dropped_facts(cfg, value_dropped_facts(&w.h, v, cfg.target_facts, sh.o.diff_facts))
 	}
-	st, stopped := render_value_to_emitter(&w.h, v, cfg, prefix, &w.buf, emit, allow_tabular, &w.nul_err, &ex.render_scratch)
-	if stopped { return .Stopped }
+	nf_err := ""
+	st, stopped := render_value_to_emitter(&w.h, v, cfg, prefix, &w.buf, emit, allow_tabular, &w.nul_err, &ex.render_scratch, &nf_err, w.alloc)
+	if stopped {
+		if nf_err != "" { delete(nf_err, w.alloc) }
+		return .Stopped
+	}
 	if st != .Ok {
+		if nf_err != "" {
+			w.err_msg = nf_err
+			return .Write_Error
+		}
 		if w.h.tainted { return .Tainted }
 		if w.nul_err {
 			w.err_msg = strings.clone("Cannot dump a string containing NUL with --raw-output0 option", w.alloc)

@@ -561,5 +561,11 @@ prepare_worker_doc :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.R
 			return cur_w, acquired, .Failed
 		}
 	}
+	if doc != nil && len(doc.nodes) > 0 && s.with_attrs && doc.format != nil && .Attribute in doc.format.facts {
+		if aerr := engine.materialize_attrs(doc, cur_w.alloc); aerr != nil {
+			cur_w.err_msg = strings.clone("attribute materialization failed", cur_w.alloc)
+			return cur_w, acquired, .No_Memory if aerr == runtime.Allocator_Error.Out_Of_Memory else .Failed
+		}
+	}
 	return cur_w, acquired, .None
 }

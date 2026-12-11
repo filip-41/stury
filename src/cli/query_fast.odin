@@ -22,7 +22,7 @@ explain_decision :: proc(w: io.Writer, plan: ^query.Plan, dec: ^engine.Decision,
 @(private)
 can_direct_tabular :: proc "contextless" (o: ^Options, cfg: ^Render_Config, sp: engine.Spec) -> bool {
 	e, ok := engine.entry_of_spec(sp)
-	return ok && cfg.to_tabular && !o.grow_header && !o.sort_keys && !o.ascii && !o.dsv_out.infer && o.dsv_out.comment == 0 && !o.dsv_out.crlf && o.dsv_out.delimiter == 0 && !o.each && (e.id == .Csv || e.id == .Tsv)
+	return ok && cfg.to_tabular && !o.grow_header && .Ragged not_in o.dsv_tolerate && !o.sort_keys && !o.ascii && !o.dsv_out.infer && o.dsv_out.comment == 0 && !o.dsv_out.crlf && o.dsv_out.delimiter == 0 && !o.each && (e.id == .Csv || e.id == .Tsv)
 }
 
 @(private)
@@ -37,7 +37,7 @@ direct_out_of :: proc "contextless" (o: ^Options, sp: engine.Spec) -> engine.Dir
 
 @(private)
 projection_direct_blocked :: proc "contextless" (o: ^Options, cfg: ^Render_Config, plan: ^query.Plan, total_files: int) -> bool {
-	if o.dups == .First || o.json_tolerate != {} || o.diff_facts { return true }
+	if o.dups == .First || o.json_tolerate != {} || o.diff_facts || o.with_attrs { return true }
 	if cfg.to_tabular { return !can_direct_tabular(o, cfg, cfg.to_spec) || total_files > 1 }
 	if o.color_mode == .Always || !is_plain_json_output(o, cfg) {
 		return true
@@ -96,16 +96,19 @@ route_opts_for :: proc "contextless" (
 	}
 	tf := target_facts_of(o, cfg)
 	need_facts_whole := ok && fe.format != nil && o.diff_facts && (fe.format.facts - tf) != {}
+	need_with_attrs := ok && o.with_attrs && fe.format != nil && .Attribute in fe.format.facts
+	watch_attrs := !o.with_attrs && .Attribute in watch_facts_for(o, cfg, sp)
 	return {
 		runner                    = runner,
 		where_mode                = o.where_mode,
-		force_whole               = (o.xml_arrays != .Auto && ok && .Xml_Arrays in fe.caps) || need_facts_whole,
+		facts                     = watch_attrs,
+		force_whole               = (o.xml_arrays != .Auto && ok && .Xml_Arrays in fe.caps) || need_facts_whole || need_with_attrs,
 		dups                      = o.dups,
 		file_count                = file_count,
 		input_bytes               = input_bytes,
 		allow_rerun_whole         = true,
 		serial_eval_ctx           = cfg.one_doc || cfg.to_columnar || to_is_yaml || cfg.to_render != .None || (cfg.to_tabular && !par_tabular_ok && !can_direct_tabular_route(o, cfg, plan, sp, total_files)) || (o.sql && (o.budget.steps > 0 || o.budget.memory > 0)),
-		disable_projection_direct = disable_direct_extra || need_facts_whole || projection_direct_blocked(o, cfg, plan, total_files),
+		disable_projection_direct = disable_direct_extra || need_facts_whole || need_with_attrs || watch_attrs || projection_direct_blocked(o, cfg, plan, total_files),
 		disable_spine_parallel    = !has_each_cb,
 		disable_conditional_whole = plan != nil && !query.conditional_has_fast_pred(&plan.hints.conditional) && !has_pred_cb,
 	}
@@ -392,6 +395,12 @@ exec_query_on_bytes :: proc(
 	if o.budget.memory > 0 { ro.scratch = sh.budget_alloc }
 	cfg.target_facts = target_facts_of(o, cfg)
 	cfg.watch_dropped_facts = watch_facts_for(o, cfg, sp, aux_set_source_facts(sh))
+	cfg.guard_non_finite = .Non_Finite not_in o.json_tolerate
+	if fe_nf, ok_nf := engine.entry_of_spec(sp); ok_nf {
+		cfg.guard_double_nf = cfg.guard_non_finite && fe_nf.id != .Json && fe_nf.id != .Jsonc
+	} else {
+		cfg.guard_double_nf = false
+	}
 	ex := cw_extra(worker)
 	ex.file_name = disp
 	ex.cur_src = b
@@ -451,7 +460,7 @@ exec_query_on_bytes :: proc(
 		}
 	}
 
-	if o.dups == .First {
+	if o.dups == .First || (o.dups == .All && dec.entry.tabular) {
 		if pin_active && !pin_applied {
 			if pcode := plan_pin_apply(pin, &dec, stderr_w, alloc); pcode != EXIT_OK { return {}, pcode }
 		}
@@ -509,6 +518,12 @@ exec_query_on_bytes :: proc(
 	res = stury.session_execute_bytes(&sh.session, worker, eff_plan, &dec, b, sopts)
 	sh.direct_tab_active, sh.direct_tab.suppress_next_hdr = false, false
 	sh.static_tab_active = false
+
+	if use_direct && !cfg.to_tabular && res.err == .Write_Error && res.emitted == 0 {
+		dec_fb, _ := decide_file_route(o, cfg, eff_plan, sp, eff_fr, len(b), runner, 1, has_each_cb, has_pred_cb, io.Writer{}, alloc, total_files = total_files, disable_direct_extra = true, par_tabular_ok = par_tab_ok)
+		sopts_fb := make_session_exec_opts(o, cfg, eff_plan, sh, emit, ro, runner, bad_cb, bad_ctx, skip_active, fidx, disp, allow_direct_tab = false, release_input = mmap_releaser_cb if can_release_input else nil, release_input_ctx = releaser if can_release_input else nil)
+		res = stury.session_execute_bytes(&sh.session, worker, eff_plan, &dec_fb, b, sopts_fb)
+	}
 
 	if res.err == .Read_Error && res.emitted == 0 && can_fallback_concat {
 		if f, is_f := res.read_err.(tape.Fault); is_f && f.kind == .Bad_Char {

@@ -231,6 +231,17 @@ load_shared_aux :: proc(
 		}
 		return EXIT_RUNTIME
 	}
+	if o.with_attrs {
+		for &b in aux_set.bindings {
+			if b.doc.partial == nil && len(b.doc.nodes) > 0 && b.doc.format != nil && .Attribute in b.doc.format.facts {
+				if aerr := engine.materialize_attrs(&b.doc, alloc); aerr != nil {
+					engine.destroy_aux_set(&aux_set)
+					fmt.wprintln(stderr_w, "stury: error: out of memory")
+					return EXIT_RUNTIME
+				}
+			}
+		}
+	}
 	sh.aux_set, sh.has_aux = aux_set, true
 	return EXIT_OK
 }

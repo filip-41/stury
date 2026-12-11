@@ -766,3 +766,10 @@ reconcile_edit_document :: proc(
 	query.reconcile_overlay(h, ov, result) or_return
 	return edit_commit_document(ov, target, opts, allocator, yaml_opts)
 }
+
+// Materializes `.Attribute` facts on XML/HTML elements into regular `"@attr": "val"` object members
+// (and `"#text"` for scalar elements carrying attributes), stripping `.Attribute` from `doc.facts`/`doc.present`.
+@(require_results)
+materialize_attrs :: proc(doc: ^tape.Document, allocator := context.allocator) -> tape.Error {
+	return ops_write.materialize_attrs(doc, allocator)
+}

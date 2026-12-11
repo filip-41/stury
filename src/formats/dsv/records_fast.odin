@@ -118,6 +118,9 @@ records_scan_fast :: #force_no_inline proc(
 	resolved_dups := tape.read_dups(&FORMATS[S], r.opts.dups)
 	width := r.width
 	held := r.held
+	if whole && (resolved_dups == .First || resolved_dups == .Last) && header_has_dups(r.head, S, held[:width]) {
+		return 0, true
+	}
 
 	// For flat-name demand, match each root `Name` edge against header keys once per batch and sort matched columns
 	// into document order. Any duplicate matched header key falls back to `build.records_scan` for exact dup semantics.

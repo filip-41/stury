@@ -452,6 +452,9 @@ watch_facts_for :: proc "contextless" (o: ^Options, cfg: ^Render_Config, sp: eng
 			src_facts += fe.format.facts
 		}
 	}
+	if o.with_attrs {
+		src_facts -= {.Attribute}
+	}
 	if o.diff_facts {
 		return src_facts - tf
 	}
@@ -746,6 +749,13 @@ node_pointer_path :: proc(doc: ^tape.Document, target: tape.Node_Index, alloc: r
 	return strings.to_string(sb), true, depth
 }
 
+NON_FINITE_JSON_MSG :: "non-finite number cannot be spelled in JSON"
+
+@(private)
+format_non_finite_json_error :: proc(ptr: string, alloc: runtime.Allocator) -> string {
+	return fmt.aprintf("%s at %s", NON_FINITE_JSON_MSG, ptr if ptr != "" else "/", allocator = alloc)
+}
+
 @(private = "file")
 refusal_reason_text :: proc(e: engine.Write_Refused, doc: ^tape.Document, to: engine.Spec, root := tape.ROOT, depth := 0) -> string {
 	msgs := [engine.Write_Refusal]string{
@@ -795,7 +805,7 @@ refusal_reason_text :: proc(e: engine.Write_Refused, doc: ^tape.Document, to: en
 	case .Html:
 		if e.node == root && nk != .Object { return "HTML requires a root object" }
 	case .Json:
-		if nk == .Number { return "non-finite number cannot be spelled in JSON" }
+		if nk == .Number { return NON_FINITE_JSON_MSG }
 		if nk == .String { return "invalid UTF-8 string cannot be spelled in JSON" }
 	case .Yaml:
 		if nk == .Number { return "number cannot be spelled in target YAML dialect" }

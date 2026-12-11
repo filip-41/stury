@@ -172,7 +172,7 @@ detach_number_node :: proc "contextless" (d: ^Doc_Block, at: tape.Node_Index, t:
 	case .Float:
 		f := transmute(f64)n.bits
 		if is_bin {
-			if abs(f) >= f64(u64(1) << 53) && f == math.trunc(f) {
+			if math.is_nan(f) || math.is_inf(f) || (abs(f) >= f64(u64(1) << 53) && f == math.trunc(f)) {
 				return {}, false
 			}
 			return double_value(f), true

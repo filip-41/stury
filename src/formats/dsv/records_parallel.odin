@@ -495,6 +495,7 @@ records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out:
 			}
 			sd := Scan_Data{head = {ctx = chunk_context_of(r), pos = r.pos, out = out, read = read, caller = caller}, demand = demand, docs = docs, saved_width = saved_width}
 			if n, done := build.records_scan_chunks(r, &FORMATS[S], demand, docs, '\n', cap, caller, &sd, dsv_cut_window_for(S), dsv_count_chunk_for(S), run_worker); done {
+				dedup_scanned_rows(r, demand, out[:n], docs[:n], S)
 				return n
 			}
 		}
@@ -504,8 +505,106 @@ records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out:
 	if fb {
 		got += build.records_scan(r, demand, out[got:], docs[got:], &FORMATS[S], &RULES, read, caller, nil, node_bound, frame, walk, {}, got > 0)
 	}
+	dedup_scanned_rows(r, demand, out[:got], docs[:got], S)
 	if p := r.opts.pieces; p != nil && r.skip_lo != 0 && r.at != .Done {
 		p.keep = min(p.keep, u64(r.skip_lo - 1))
 	}
 	return got
+}
+
+@(private)
+header_has_dups :: proc "contextless" (head: []u8, $S: Spec, keys: []tape.Token) -> bool {
+	if len(keys) < 2 {
+		return false
+	}
+	f := &FORMATS[S]
+	for k, i in keys {
+		if k.spelling & tape.SPELLING_PLACED != 0 {
+			continue
+		}
+		for o in keys[:i] {
+			if o.spelling & tape.SPELLING_PLACED != 0 {
+				continue
+			}
+			if same_key(f, head, k, o) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file")
+dedup_scanned_rows :: proc "contextless" (r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, $S: Spec) {
+	if len(out) == 0 || r.p.no_header || !build.demand_is_whole(demand) {
+		return
+	}
+	resolved := tape.read_dups(&FORMATS[S], r.opts.dups)
+	if resolved != .First && resolved != .Last {
+		return
+	}
+	if !header_has_dups(r.head, S, r.held[:min(r.width, len(r.held))]) {
+		return
+	}
+	for i in 0 ..< len(out) {
+		if out[i].err == nil {
+			dedup_row_doc(&docs[i], S, resolved)
+		}
+	}
+}
+
+@(private = "file")
+dedup_row_doc :: proc "contextless" (doc: ^tape.Document, $S: Spec, dups: tape.Duplicates) #no_bounds_check {
+	if len(doc.nodes) < 5 {
+		return
+	}
+	root := doc.nodes[0]
+	if root.kind != .Object || root.spelling & tape.CONTAINER_PARTIAL != 0 {
+		return
+	}
+	cells := (len(doc.nodes) - 1) / 2
+	if cells < 2 || 1 + 2 * cells != len(doc.nodes) {
+		return
+	}
+	f := &FORMATS[S]
+	src := doc.src
+	kept := 0
+	for j in 0 ..< cells {
+		k := doc.nodes[1 + 2 * j]
+		dropped := false
+		if k.spelling & tape.SPELLING_PLACED == 0 {
+			lo, hi := 0, j
+			if dups == .Last {
+				lo, hi = j + 1, cells
+			}
+			for o in lo ..< hi {
+				ot := doc.nodes[1 + 2 * o]
+				if ot.spelling & tape.SPELLING_PLACED == 0 && same_key(f, src, k, ot) {
+					dropped = true
+					break
+				}
+			}
+		}
+		if !dropped {
+			if kept != j {
+				doc.nodes[1 + 2 * kept] = k
+				doc.nodes[2 + 2 * kept] = doc.nodes[2 + 2 * j]
+			}
+			kept += 1
+		}
+	}
+	if kept == cells {
+		return
+	}
+	new_len := 1 + 2 * kept
+	doc.nodes[0].n = u32(new_len)
+	doc.nodes[0].spelling = (doc.nodes[0].spelling & ~tape.MAX_CHILDREN) | u16(min(kept, int(tape.MAX_CHILDREN)))
+	if len(doc.counts) > 0 && doc.counts[0].node == 0 {
+		if kept >= int(tape.MAX_CHILDREN) {
+			doc.counts[0].count = u32(kept)
+		} else {
+			doc.counts = nil
+		}
+	}
+	doc.nodes = doc.nodes[:new_len]
 }

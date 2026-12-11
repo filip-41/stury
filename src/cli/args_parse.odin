@@ -674,6 +674,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		}
 	case "json":                o.config_json = true
 	case "facts":               o.diff_facts = true
+	case "with-attrs":          o.with_attrs = true; o.cli_set += {.With_Attrs}
 	case "shape":               o.diff_shape = true
 	case "old-schema":          o.old_schema = val
 	case "new-schema":          o.new_schema = val

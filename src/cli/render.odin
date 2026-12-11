@@ -49,6 +49,8 @@ Render_Config :: struct {
 	dsv_out:             tape.Dsv_Options,
 	docs_emitted:        u64,
 	non_clamping_json:   bool,
+	guard_non_finite:    bool,
+	guard_double_nf:     bool,
 	target_facts:        tape.Facts,
 	watch_dropped_facts: tape.Facts,
 	dropped_facts_bits:  u32,
@@ -60,12 +62,14 @@ Key_Val :: struct { k, v: query.Value }
 
 @(private = "file")
 Render_Frame :: struct {
-	v:      query.Value,
-	c:      query.Cursor,
-	sorted: [dynamic]Key_Val,
-	i:      int,
-	first:  bool,
-	object: bool,
+	v:       query.Value,
+	cur_key: query.Value,
+	c:       query.Cursor,
+	sorted:  [dynamic]Key_Val,
+	i:       int,
+	cur_idx: int,
+	first:   bool,
+	object:  bool,
 }
 
 @(private)
@@ -246,7 +250,59 @@ append_indent_nl :: #force_inline proc(out: ^[dynamic]u8, cfg: ^Render_Config, d
 }
 
 @(private = "file")
-write_json_scalar :: proc(h: ^query.Heap, out: ^[dynamic]u8, v: query.Value, cfg: ^Render_Config) -> query.Status {
+value_is_non_finite_guarded :: proc(h: ^query.Heap, v: query.Value, cfg: ^Render_Config) -> bool {
+	if !cfg.guard_non_finite { return false }
+	if v.kind == .Double {
+		return cfg.guard_double_nf && !cfg.non_clamping_json && (math.is_nan(v.f) || math.is_inf(v.f))
+	}
+	if v.kind == .Node {
+		if db := (^query.Doc_Block)(v.p); db != nil {
+			if n, ok := tape.node_number(&db.doc, tape.Node_Index(v.n)); ok && n.kind == .Float {
+				f := transmute(f64)n.bits
+				return math.is_nan(f) || math.is_inf(f)
+			}
+		}
+		return false
+	}
+	if v.kind == .Overlay {
+		if nv, nst := query.number_of(h, v); nst == .Ok {
+			defer query.release(h, nv)
+			return nv.kind == .Double && (math.is_nan(nv.f) || math.is_inf(nv.f))
+		}
+	}
+	return false
+}
+
+@(private = "file")
+render_stack_pointer :: proc(stack: []Render_Frame, alloc: runtime.Allocator) -> (ptr: string, owned: bool) {
+	if len(stack) == 0 {
+		return "/", false
+	}
+	sb := strings.builder_make(alloc)
+	for f in stack {
+		if f.object {
+			_ = append_pointer_seg(&sb, query.text_of(f.cur_key))
+		} else {
+			fmt.sbprintf(&sb, "/%d", f.cur_idx)
+		}
+	}
+	if strings.builder_len(sb) == 0 {
+		strings.builder_destroy(&sb)
+		return "/", false
+	}
+	return strings.to_string(sb), true
+}
+
+@(private = "file")
+write_json_scalar :: proc(
+	h: ^query.Heap,
+	out: ^[dynamic]u8,
+	v: query.Value,
+	cfg: ^Render_Config,
+	stack: []Render_Frame = nil,
+	nf_err: ^string = nil,
+	err_alloc := runtime.Allocator{},
+) -> query.Status {
 	#partial switch query.type_of(v) {
 	case .Absent, .Null: append_colored(out, cfg, 0, "null")
 	case .False:         append_colored(out, cfg, 1, "false")
@@ -262,6 +318,15 @@ write_json_scalar :: proc(h: ^query.Heap, out: ^[dynamic]u8, v: query.Value, cfg
 		color_wrap(out, cfg, 4, false)
 		return st
 	case .Number:
+		if value_is_non_finite_guarded(h, v, cfg) {
+			if nf_err != nil {
+				ea := err_alloc if err_alloc.procedure != nil else h.allocator
+				ptr, owned := render_stack_pointer(stack, ea)
+				nf_err^ = format_non_finite_json_error(ptr, ea)
+				if owned { delete(ptr, ea) }
+			}
+			return .Error
+		}
 		if v.kind == .Double && (math.is_nan(v.f) || (cfg.non_clamping_json && math.is_inf(v.f))) {
 			append_colored(out, cfg, 0, "null")
 			return .Ok
@@ -285,6 +350,8 @@ render_value_to_emitter :: proc(
 	stream_chunks: bool,
 	nul_err: ^bool,
 	rs: ^Render_Scratch = nil,
+	nf_err: ^string = nil,
+	err_alloc := runtime.Allocator{},
 ) -> (st: query.Status, stopped: bool) {
 	clear(scratch)
 	if len(prefix) > 0 { append(scratch, ..prefix) }
@@ -302,7 +369,7 @@ render_value_to_emitter :: proc(
 	} else {
 		if cfg.seq { append(scratch, 0x1e) }
 		if t := query.type_of(v); t != .Array && t != .Object {
-			if st = write_json_scalar(h, scratch, v, cfg); st != .Ok { return st, false }
+			if st = write_json_scalar(h, scratch, v, cfg, nil, nf_err, err_alloc); st != .Ok { return st, false }
 		} else if v.kind == .Node && v.p != nil && !cfg.no_fast_json && !cfg.sort_keys && !cfg.ascii && !cfg.color && (cfg.compact || (!cfg.tab && cfg.indent == 2)) &&
 		          engine.append_fast_json_node(scratch, &(^query.Doc_Block)(v.p).doc, int(v.n), .Compact if cfg.compact else .Pretty2, false, &(^query.Doc_Block)(v.p).index, h.allocator) {
 			// Rendered directly from strict JSON tape in a single pass.
@@ -354,14 +421,20 @@ render_value_to_emitter :: proc(
 					pop(stack)
 					continue
 				}
-				if !f.first { append_colored(scratch, cfg, cslot, ",") }
+				if !f.first {
+					append_colored(scratch, cfg, cslot, ",")
+					f.cur_idx += 1
+				} else {
+					f.cur_idx = 0
+				}
 				f.first = false
 				append_indent_nl(scratch, cfg, len(stack^))
 				if f.object {
 					color_wrap(scratch, cfg, 7, true)
 					st = query.write_text(h, scratch, query.text_of(k), cfg.ascii)
 					color_wrap(scratch, cfg, 7, false)
-					query.release(h, k)
+					if f.cur_key.kind != .Absent { query.release(h, f.cur_key) }
+					f.cur_key = k
 					if st != .Ok {
 						query.release(h, x)
 						return st, false
@@ -378,7 +451,7 @@ render_value_to_emitter :: proc(
 					if st = open_render_container(h, scratch, stack, x, cfg); st != .Ok { return st, false }
 					continue
 				}
-				st = write_json_scalar(h, scratch, x, cfg)
+				st = write_json_scalar(h, scratch, x, cfg, stack^[:], nf_err, err_alloc)
 				query.release(h, x)
 				if st != .Ok { return st, false }
 			}
@@ -398,6 +471,9 @@ render_value_to_emitter :: proc(
 @(private = "file")
 drop_render_frame :: proc(h: ^query.Heap, f: ^Render_Frame) {
 	query.cursor_close(&f.c)
+	if f.cur_key.kind != .Absent {
+		query.release(h, f.cur_key)
+	}
 	for kv in f.sorted {
 		query.release(h, kv.k)
 		query.release(h, kv.v)

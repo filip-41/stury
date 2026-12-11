@@ -321,14 +321,18 @@ xc_emit_value :: proc(raw: rawptr, v: query.Value) -> bool {
 		prefix = transmute([]u8)strings.to_string(c.label_sb)
 	}
 	if c.watch_facts != {} { c.dropped += value_dropped_facts(c.h, v, c.target_facts, c.o.diff_facts) }
-	st, stopped := render_value_to_emitter(c.h, v, cfg, prefix, &c.buf, c.emit, true, &c.nul_err, &c.render_scratch)
+	nf_err := ""
+	st, stopped := render_value_to_emitter(c.h, v, cfg, prefix, &c.buf, c.emit, true, &c.nul_err, &c.render_scratch, &nf_err, c.alloc)
 	if stopped {
+		if nf_err != "" { delete(nf_err, c.alloc) }
 		c.stopped = true
 		return false
 	}
 	if st != .Ok {
 		c.failed = true
-		if c.nul_err {
+		if nf_err != "" {
+			c.err_msg = nf_err
+		} else if c.nul_err {
 			c.err_msg = strings.clone("Cannot dump a string containing NUL with --raw-output0 option", c.alloc)
 		} else {
 			c.err_msg = strings.clone("output rendering failed", c.alloc)

@@ -179,6 +179,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	// Format-specific options
 	{"non-finite",      "",  "Tolerate NaN and Infinity in JSON/JSONC input", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false, false},
 	{"xml-arrays",      "",  "XML repeated-element array policy (auto, always, schema)", .Xml_Arrays, {.Root, .Check, .Fmt, .Diff}, false, false},
+	{"with-attrs",      "",  "Materialize XML/HTML attributes as @attr object keys", .None, {.Root, .Fmt}, false, false},
 	{"root",            "",  "Wrap XML output in synthetic <NAME> root element", .Any, {.Root, .Fmt, .Edit, .Sample}, false, false},
 	{"xinclude",        "",  "Expand W3C XInclude 1.0 directives in XML input", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false, false},
 	{"xinclude-base",   "",  "Sandbox root directory for --xinclude resolution", .Dir, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false, false},

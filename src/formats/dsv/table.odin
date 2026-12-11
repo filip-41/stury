@@ -256,8 +256,8 @@ fill_slots :: proc(doc: ^tape.Document, keys: []tape.Node, slots: []u32) -> int 
 }
 
 // Whether keys `a` and `b` of `src` read as the same text.
-@(private = "file")
-same_key :: #force_inline proc(f: ^tape.Format, src: []u8, a, b: tape.Node) -> bool {
+@(private)
+same_key :: #force_inline proc "contextless" (f: ^tape.Format, src: []u8, a, b: tape.Node) -> bool {
 	if a.spelling & tape.SPELLING_DECODE == 0 && b.spelling & tape.SPELLING_DECODE == 0 {
 		return string(src[a.lo:][:a.n]) == string(src[b.lo:][:b.n])
 	}

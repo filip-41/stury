@@ -485,7 +485,7 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 			} else {
 				buf_copy = slice.clone(rec, hc.alloc)
 			}
-			v, berr, mem_ok := build_doc_val(h, buf_copy, hc.cur_spec, ro, hc.alloc, owns_src = true, xml_arrays = hc.cur_o.xml_arrays, xml_desc = hc.cur_xml_desc)
+			v, berr, mem_ok := build_doc_val(h, buf_copy, hc.cur_spec, ro, hc.alloc, owns_src = true, xml_arrays = hc.cur_o.xml_arrays, xml_desc = hc.cur_xml_desc, with_attrs = hc.cur_o.with_attrs)
 			if berr != nil || !mem_ok {
 				delete(buf_copy, hc.alloc)
 				if berr != nil && serr_mode {
@@ -533,7 +533,7 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 				hook_ctx_close_file(hc)
 				return query.NULL, true, .Error
 			}
-			v, berr, mem_ok := build_doc_val(h, src_copy, hc.cur_spec, read_opts_of(&hc.cur_o, hc.cur_spec, hc.runner, xml_transcoded = hc.file_view.transcoded), hc.alloc, owns_src = true, xml_arrays = hc.cur_o.xml_arrays, xml_desc = hc.cur_xml_desc)
+			v, berr, mem_ok := build_doc_val(h, src_copy, hc.cur_spec, read_opts_of(&hc.cur_o, hc.cur_spec, hc.runner, xml_transcoded = hc.file_view.transcoded), hc.alloc, owns_src = true, xml_arrays = hc.cur_o.xml_arrays, xml_desc = hc.cur_xml_desc, with_attrs = hc.cur_o.with_attrs)
 			hc.single_done = true
 			if berr != nil || !mem_ok {
 				delete(src_copy, hc.alloc)

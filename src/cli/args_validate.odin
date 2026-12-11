@@ -131,6 +131,56 @@ validate_input_family :: proc(o: ^Options, flag: string, fam: engine.Family, lab
 }
 
 @(private = "file")
+validate_input_markup_family :: proc(o: ^Options, flag: string) -> string {
+	a := o.allocator
+	if o.has_from {
+		if fe, ok := engine.entry_of_spec(o.from_spec); ok && fe.family != .Xml && fe.family != .Html {
+			return fmt.aprintf("%s applies to XML/HTML input, not --from %s", flag, fe.name, allocator = a)
+		}
+		return ""
+	}
+	if o.null_input {
+		return ""
+	}
+	if !o.walked {
+		if o.files_from != "" || len(o.globs) > 0 {
+			return ""
+		}
+		for p in o.files {
+			if p != "-" && os.is_dir(p) {
+				return ""
+			}
+		}
+	}
+	if len(o.files) == 0 {
+		if o.walked {
+			return ""
+		}
+		return fmt.aprintf("%s applies to XML/HTML input; pass --from xml or --from html for stdin", flag, allocator = a)
+	}
+	first_bad_path := ""
+	first_bad_name := ""
+	for p in o.files {
+		if walk_is_unlisted(o, p) {
+			continue
+		}
+		sp, _ := detect_file_spec(o, p)
+		if fe, ok := engine.entry_of_spec(sp); ok {
+			if fe.family == .Xml || fe.family == .Html {
+				return ""
+			}
+			if first_bad_path == "" {
+				first_bad_path, first_bad_name = p, fe.name
+			}
+		}
+	}
+	if first_bad_path != "" {
+		return fmt.aprintf("%s applies to XML/HTML input, not %s (%s)", flag, first_bad_path, first_bad_name, allocator = a)
+	}
+	return ""
+}
+
+@(private = "file")
 to_is_family :: #force_inline proc "contextless" (o: ^Options, fam: engine.Family) -> bool {
 	if !o.has_to || o.to_render != .None { return false }
 	te, tok := engine.entry_of_spec(o.to_spec)
@@ -145,8 +195,14 @@ validate_resolved_input_families :: proc(o: ^Options) -> string {
 	if .Xml_Arrays in o.cli_set {
 		if e := validate_input_family(o, "--xml-arrays", .Xml, "XML", "xml", allow_null = true); e != "" { return e }
 	}
+	if .With_Attrs in o.cli_set {
+		if e := validate_input_markup_family(o, "--with-attrs"); e != "" { return e }
+	}
 	if .Unread_Entities in o.cli_set {
 		if e := validate_input_family(o, "--unread-entities", .Xml, "XML", "xml", allow_null = false); e != "" { return e }
+	}
+	if .With_Attrs in o.cli_set {
+		if e := validate_input_markup_family(o, "--with-attrs"); e != "" { return e }
 	}
 	if .Non_Finite in o.cli_set {
 		if e := validate_input_family(o, "--non-finite", .Json, "JSON", "json", allow_null = true); e != "" { return e }
@@ -286,6 +342,8 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{is_diff && o.compat != .None && !((cmd == .Schema && sv == .Diff) || o.diff_shape || (o.old_schema != "" && o.new_schema != "")), "--compat requires two schemas (--old-schema/--new-schema, --shape, or schema diff)"},
 		{o.config_json && cmd != .Config, "--json only applies to config; use --report json for check and --report ndjson for diff"},
 		{o.diff_facts && cmd != .Diff && cmd != .Fmt && cmd != .Run && !(cmd == .Edit && has_edit_patch), "--facts only applies to queries, diff, fmt, and edit --patch/--merge-patch"},
+		{o.with_attrs && cmd != .Run && cmd != .Fmt, "--with-attrs only applies to queries and fmt"},
+		{o.with_attrs && (o.xpath || o.css), "--with-attrs cannot be combined with --xpath or --css"},
 		{(o.old_schema != "" || o.new_schema != "") && !is_diff, "--old-schema and --new-schema only apply to diff and schema diff"},
 		{o.max_errors > 0 && !is_check && cmd != .Fmt && !(is_diff && (o.old_schema != "" || o.new_schema != "") && len(o.files) == 1), "--max-errors only applies to check, fmt, and single-file diff drift"},
 		{o.jsonpath && cmd != .Run && !(is_check && has_cf), "--jsonpath can only be used with query execution or check --filter"},
@@ -473,6 +531,9 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	if .Unread_Entities in o.cli_set {
 		if e := validate_input_family(o, "--unread-entities", .Xml, "XML", "xml", allow_null = false); e != "" { return e }
 	}
+	if .With_Attrs in o.cli_set {
+		if e := validate_input_markup_family(o, "--with-attrs"); e != "" { return e }
+	}
 	if .Non_Finite in o.cli_set {
 		if e := validate_input_family(o, "--non-finite", .Json, "JSON", "json", allow_null = true); e != "" { return e }
 	}
@@ -579,6 +640,12 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 					return fmt.aprintf("--out-no-header applies to CSV/TSV/DSV/XLSX/ODS/table output, not --to %s", o.to_name, allocator = a)
 				}
 			}
+		}
+	} else if cmd == .Run {
+		bad_dsv := "--out-delimiter" if o.dsv_out.delimiter != 0 else "--out-comment" if o.dsv_out.comment != 0 else "--crlf" if o.dsv_out.crlf else "--grow-header" if o.grow_header else ""
+		if bad_dsv != "" { return fmt.aprintf("%s applies to CSV/TSV/DSV output (pass --to csv/tsv/dsv)", bad_dsv, allocator = a) }
+		if o.dsv_out.no_header {
+			return strings.clone("--out-no-header applies to CSV/TSV/DSV/XLSX/ODS/table output (pass --to csv/tsv/dsv/xlsx/ods/table)", a)
 		}
 	}
 	return ""

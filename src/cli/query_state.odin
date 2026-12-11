@@ -368,6 +368,7 @@ shared_query_init_jsonpath :: proc(o: ^Options, cfg: ^Render_Config, prog: ^stur
 		budget_exceeded   = &sh.budget_guard.exceeded if o.budget.memory > 0 else nil,
 		want_paths        = o.where_mode,
 		track_exit_status = o.exit_status,
+		with_attrs        = o.with_attrs,
 		hooks             = cli_session_hooks(sh),
 	}, alloc)
 	zone_cache_init(&sh.zones, sh.locked_alloc)
@@ -394,6 +395,7 @@ shared_query_init_sql :: proc(o: ^Options, cfg: ^Render_Config, prog: ^stury.Sql
 		budget_exceeded   = &sh.budget_guard.exceeded if o.budget.memory > 0 else nil,
 		track_exit_status = o.exit_status,
 		fast_json         = fast_json,
+		with_attrs        = o.with_attrs,
 		vars              = sh.cli_vars,
 		hooks             = cli_session_hooks(sh),
 	}, alloc)
@@ -482,6 +484,7 @@ shared_query_init_jq :: proc(o: ^Options, cfg: ^Render_Config, prog: ^jq.Program
 		track_exit_status = o.exit_status,
 		needs_overlay     = to_needs_overlay,
 		need_stream_prog  = o.stream,
+		with_attrs        = o.with_attrs,
 		fast_json         = fast_json,
 		build_config      = BUILD_CONFIG,
 		env_entries       = sh.cli_env,
@@ -530,6 +533,7 @@ shared_query_init_jq_borrowed :: proc(
 		track_exit_status = o.exit_status,
 		needs_overlay     = to_needs_overlay,
 		need_stream_prog  = o.stream,
+		with_attrs        = o.with_attrs,
 		fast_json         = fast_json,
 		build_config      = BUILD_CONFIG,
 		env_entries       = sh.cli_env,

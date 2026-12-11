@@ -92,9 +92,11 @@ report_fmt_cap_exceeded :: proc(ci_rep: ^CI_Report, stderr_w: io.Writer, disp: s
 @(private)
 maybe_write_dropped_facts :: proc(o: ^Options, ci_rep: ^CI_Report, stderr_w: io.Writer, disp: string, dropped: tape.Facts) {
 	if ci_rep != nil || dropped == {} { return }
+	eff := dropped - {.Attribute} if o.with_attrs else dropped
+	if eff == {} { return }
 	if o.diff_facts {
-		write_dropped_facts_note(stderr_w, disp, dropped)
-	} else if !o.raw && !o.join && !o.raw0 && .Attribute in dropped {
+		write_dropped_facts_note(stderr_w, disp, eff)
+	} else if !o.raw && !o.join && !o.raw0 && .Attribute in eff {
 		write_dropped_facts_note(stderr_w, disp, {.Attribute})
 	}
 }
@@ -155,6 +157,7 @@ format_single_doc_to :: proc(
 	e, _ := engine.entry_of_spec(sp)
 	to_e, _ := engine.entry_of_spec(to_sp)
 	need_xml_schema := .Xml_Arrays in e.caps && o.xml_arrays == .Schema && sc != nil
+	need_with_attrs := o.with_attrs && e.format != nil && .Attribute in e.format.facts
 	zw := Zero_Indent_Writer{dst = dst_w}
 	eff_w, eff_wopts := dst_w, wopts
 	if o.to_render == .None && !o.compact && o.indent_set && o.indent == 0 && !o.tab && to_e.id == .Json {
@@ -169,13 +172,18 @@ format_single_doc_to :: proc(
 			return {}, ferr
 		}
 	}
-	if o.to_render != .None || need_xml_schema || need_yaml_materialize || need_tabular_records || need_dsv_grow {
+	if o.to_render != .None || need_xml_schema || need_with_attrs || need_yaml_materialize || need_tabular_records || need_dsv_grow {
 		doc, berr := engine.build(src, sp, ro, alloc)
 		if berr != nil { return {}, berr }
 		defer tape.destroy_document(&doc)
 		if need_xml_schema {
 			if nerr := engine.apply_xml_arrays(&doc, .Schema, sc.description, alloc); nerr != nil {
 				return {}, nerr
+			}
+		}
+		if need_with_attrs {
+			if aerr := engine.materialize_attrs(&doc, alloc); aerr != nil {
+				return {}, aerr
 			}
 		}
 		if o.to_render != .None {
