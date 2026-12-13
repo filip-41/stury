@@ -23,9 +23,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
     stury_doc_t *doc = NULL;
     stury_err_t berr = stury_build(a, src, src_len, fmt, &budget, &doc);
-    /* HTML5 build recovers from WHATWG parse errors by spec; validate reports them. */
+    /*
+     * Documented validate-vs-build contract differences:
+     * - HTML5 build recovers from WHATWG parse errors while validate reports them.
+     * - YAML validate accepts empty, multi-document, and complex-key streams while
+     *   single-document build refuses them (No_Document / Extra_Document / Complex_Key).
+     */
     int is_html = (fmt == STURY_FORMAT_HTML || fmt == STURY_FORMAT_HTML_FRAGMENT);
-    if ((verr.code == STURY_OK && berr.code == STURY_ERR_SYNTAX) ||
+    int is_yaml = (fmt == STURY_FORMAT_YAML || fmt == STURY_FORMAT_YAML_MERGE);
+    if ((!is_yaml && verr.code == STURY_OK && berr.code == STURY_ERR_SYNTAX) ||
         (!is_html && verr.code == STURY_ERR_SYNTAX && berr.code == STURY_OK)) {
         abort();
     }
