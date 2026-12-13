@@ -1,9 +1,13 @@
 import { useMemo } from 'react';
 import {
   Activity,
+  ArrowRight,
   ArrowUpRight,
+  Check,
+  Copy,
   Database,
   FileCode2,
+  FolderInput,
   FolderPlus,
   HardDrive,
   Radio,
@@ -17,7 +21,9 @@ import type {
 } from '../../types';
 import { formatBytes } from '../../api';
 import { compileGlob, formatDotColor } from '../../formats';
+import { useCopyFeedback } from '../../hooks/useCopyFeedback';
 import { useActivity } from '../../state/ActivityContext';
+import { useHub } from '../../state/HubContext';
 import { RelativeTime } from '../ui/RelativeTime';
 import {
   ruleSourceKey,
@@ -65,7 +71,17 @@ export function PoolDashboard({
   onJumpMcp,
 }: PoolDashboardProps) {
   const { activity } = useActivity();
+  const { workspace, mcpConfig } = useHub();
+  const { copied: copiedPath, copy: copyPath } = useCopyFeedback(1600);
+  const { copied: copiedMcp, copy: copyMcp } = useCopyFeedback(1600);
   const recentActivity = activity.slice(0, 6);
+
+  const primaryPath =
+    workspace?.root_path ||
+    sources.find((s) => s.is_primary)?.path ||
+    sources[0]?.path ||
+    '';
+  const mcpUrl = `${window.location.origin}${mcpConfig?.endpoint_path ?? workspace?.mcp_endpoint ?? '/mcp'}`;
 
   const totalSize = useMemo(
     () => files.reduce((acc, f) => acc + (f.size || 0), 0),
@@ -108,6 +124,221 @@ export function PoolDashboard({
     }
     return counts;
   }, [rules]);
+
+  if (files.length === 0) {
+    return (
+      <div className="animate-view-in h-full overflow-y-auto bg-surface">
+        <div className="max-w-3xl mx-auto px-4 md:px-8 py-12 md:py-16 space-y-8">
+          {/* Focal action hero */}
+          <div className="space-y-4">
+            <div className="w-10 h-10 rounded-md bg-surface-container border border-outline-variant flex items-center justify-center">
+              <img
+                src="/icon.png"
+                alt="stury"
+                className="w-5 h-5 object-contain"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <h1 className="font-headline text-2xl font-semibold text-on-surface tracking-tight">
+                Start your knowledge pool
+              </h1>
+              <p className="text-sm text-on-surface-variant max-w-xl leading-relaxed">
+                This workspace has no indexed files yet. Mount a local directory,
+                add files to your workspace folder, or connect an AI agent via
+                MCP.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={readOnly}
+                onClick={onOpenConnectModal}
+                title={readOnly ? 'Read-only workspace' : 'Mount local folder'}
+                className="btn-press inline-flex items-center gap-2 px-4 py-2 rounded-sm bg-primary text-on-primary text-xs font-semibold hover:opacity-90 disabled:opacity-40"
+              >
+                <FolderPlus className="w-3.5 h-3.5" />
+                <span>Mount Folder</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onJumpMcp('gateway')}
+                className="btn-press inline-flex items-center gap-2 px-3.5 py-2 rounded-sm bg-surface-container border border-outline-variant text-on-surface hover:border-primary/40 hover:text-primary text-xs font-medium"
+              >
+                <Radio className="w-3.5 h-3.5 text-secondary" />
+                <span>Connect MCP Client</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Active workspace path bar */}
+          {primaryPath && (
+            <div className="rounded-md border border-outline-variant bg-surface-container-low px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="flex items-center gap-2 text-[11px] text-on-surface-variant">
+                  <span>Workspace folder</span>
+                  <span className="text-outline">·</span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        sseConnected && autoSync ? 'bg-success' : 'bg-warning'
+                      }`}
+                    />
+                    <span>
+                      {sseConnected && autoSync
+                        ? 'Watching for new files'
+                        : 'Manual sync'}
+                    </span>
+                  </span>
+                </div>
+                <div
+                  title={primaryPath}
+                  className="font-mono text-xs text-on-surface truncate"
+                >
+                  {primaryPath}
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void copyPath(primaryPath)}
+                  className="btn-press inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-sm bg-surface-container border border-outline-variant hover:border-primary/40 text-[11px] font-medium text-on-surface"
+                >
+                  {copiedPath ? (
+                    <>
+                      <Check className="w-3 h-3 text-success" />
+                      <span className="text-success">Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3 h-3 text-on-surface-variant" />
+                      <span>Copy Path</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={onTriggerSyncAll}
+                  title="Rescan workspace"
+                  className="btn-press inline-flex items-center justify-center w-7 h-7 rounded-sm bg-surface-container border border-outline-variant hover:border-primary/40 text-on-surface-variant hover:text-primary"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${
+                      syncingAll ? 'animate-spin-smooth text-primary' : ''
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Three concrete next-step action cards */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <button
+              type="button"
+              disabled={readOnly}
+              onClick={onOpenConnectModal}
+              className="group text-left rounded-md border border-outline-variant bg-surface-container-low hover:border-primary/45 hover:bg-surface-container/50 p-4 flex flex-col justify-between gap-4 transition-all disabled:opacity-50"
+            >
+              <div className="space-y-2">
+                <div className="w-8 h-8 rounded-sm bg-primary/10 border border-primary/20 flex items-center justify-center text-primary">
+                  <FolderPlus className="w-4 h-4" />
+                </div>
+                <div className="text-xs font-semibold text-on-surface">
+                  Mount a local folder
+                </div>
+                <p className="text-[11.5px] text-on-surface-variant leading-relaxed">
+                  Link an existing directory to index its files and set access
+                  rules per source.
+                </p>
+              </div>
+              <div className="inline-flex items-center gap-1 text-[11px] font-medium text-primary">
+                <span>{readOnly ? 'Read-only mode' : 'Mount folder'}</span>
+                {!readOnly && (
+                  <ArrowRight className="w-3 h-3 transition-transform group-hover:translate-x-0.5" />
+                )}
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => primaryPath && void copyPath(primaryPath)}
+              className="group text-left rounded-md border border-outline-variant bg-surface-container-low hover:border-primary/45 hover:bg-surface-container/50 p-4 flex flex-col justify-between gap-4 transition-all"
+            >
+              <div className="space-y-2">
+                <div className="w-8 h-8 rounded-sm bg-surface-container-high border border-outline-variant flex items-center justify-center text-on-surface">
+                  <FolderInput className="w-4 h-4" />
+                </div>
+                <div className="text-xs font-semibold text-on-surface">
+                  Add files directly
+                </div>
+                <p className="text-[11.5px] text-on-surface-variant leading-relaxed">
+                  Drop or save files into the workspace folder. Changes are
+                  picked up and indexed live.
+                </p>
+              </div>
+              <div className="inline-flex items-center gap-1 text-[11px] font-medium text-on-surface group-hover:text-primary">
+                {copiedPath ? (
+                  <>
+                    <Check className="w-3 h-3 text-success" />
+                    <span className="text-success">Folder path copied</span>
+                  </>
+                ) : (
+                  <>
+                    <span>Copy folder path</span>
+                    <ArrowRight className="w-3 h-3 transition-transform group-hover:translate-x-0.5" />
+                  </>
+                )}
+              </div>
+            </button>
+
+            <div className="rounded-md border border-outline-variant bg-surface-container-low p-4 flex flex-col justify-between gap-4">
+              <div className="space-y-2">
+                <div className="w-8 h-8 rounded-sm bg-secondary/10 border border-secondary/20 flex items-center justify-center text-secondary">
+                  <Radio className="w-4 h-4" />
+                </div>
+                <div className="text-xs font-semibold text-on-surface">
+                  Connect an AI agent
+                </div>
+                <p className="text-[11.5px] text-on-surface-variant leading-relaxed">
+                  Expose this workspace to Claude Code, Cursor, or Codex over
+                  HTTP or stdio MCP.
+                </p>
+              </div>
+              <div className="flex items-center justify-between gap-2 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => void copyMcp(mcpUrl)}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-secondary hover:underline"
+                >
+                  {copiedMcp ? (
+                    <>
+                      <Check className="w-3 h-3 text-success" />
+                      <span className="text-success">URL copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3 h-3" />
+                      <span>Copy MCP URL</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onJumpMcp('gateway')}
+                  className="inline-flex items-center gap-0.5 text-[11px] text-on-surface-variant hover:text-on-surface"
+                >
+                  <span>Gateway</span>
+                  <ArrowUpRight className="w-3 h-3" />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="animate-view-in h-full overflow-y-auto bg-surface">

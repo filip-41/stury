@@ -23,9 +23,8 @@ import type { PoolViewId } from '../components/KnowledgePoolView';
 import type { McpSubView } from '../components/McpView';
 import type { SchemaMode } from '../components/SchemaView';
 import { FileTreeNav } from '../components/Sidebar';
-import { StatusIndicators } from '../components/StatusIndicators';
 import { ConfirmButton } from '../components/ui/ConfirmButton';
-import type { NavSection } from './sections';
+import { SECTIONS, type NavSection } from './sections';
 
 interface ContextualSidebarProps {
   isMobile?: boolean;
@@ -141,12 +140,9 @@ export function ContextualSidebar({
     schemaFiles,
     sources,
     mountedSourceIds,
-    mcpConfig,
     savedQueries,
-    sseConnected,
     readOnly,
     enabledToolsCount,
-    syncAll,
     renameSavedQuery,
     removeSavedQuery,
   } = useHub();
@@ -238,10 +234,50 @@ export function ContextualSidebar({
           </span>
           <ChevronsUpDown className="w-3.5 h-3.5 text-on-surface-variant shrink-0" />
         </button>
+
+        {isMobile && (
+          <nav
+            aria-label="Main sections"
+            className="flex flex-col gap-0.5 pt-2 border-t border-outline-variant"
+          >
+            {SECTIONS.map((item) => {
+              const Icon = item.icon;
+              const active = section === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  aria-current={active ? 'page' : undefined}
+                  onClick={() => {
+                    onNavigateSection(item.id);
+                    onCloseMobile();
+                  }}
+                  className={`relative flex items-center justify-between px-2 py-2 rounded-sm text-xs transition-colors ${
+                    active
+                      ? 'bg-surface-container text-primary font-medium'
+                      : 'text-on-surface-variant hover:bg-surface-container/60 hover:text-on-surface'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {item.id === 'explorer' && editor.stagedCount > 0 && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-warning shrink-0" />
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+        )}
       </div>
 
       {/* Contextual Body per Category */}
-      <div className="flex-1 min-h-0 flex flex-col py-3 overflow-hidden">
+      <div
+        className={`flex-1 min-h-0 flex flex-col py-3 overflow-hidden ${
+          isMobile ? 'mt-2 border-t border-outline-variant' : ''
+        }`}
+      >
         {/* 1. KNOWLEDGE POOL SIDEBAR */}
         {section === 'pool' && (
           <div className="flex flex-col gap-4 overflow-y-auto pr-0.5">
@@ -307,42 +343,44 @@ export function ContextualSidebar({
               })}
             </div>
 
-            <div className="flex flex-col gap-0.5 pt-3 border-t border-outline-variant">
-              <span className="px-2 py-1 font-label text-[11px] font-medium text-on-surface-variant">
-                Mounted Sources
-              </span>
-              {sources.map((src) => {
-                const active =
-                  poolView === 'source_config' && selectedSourceId === src.id;
-                return (
-                  <button
-                    key={src.id}
-                    type="button"
-                    onClick={() => {
-                      onNavigatePool('source_config', src.id);
-                      maybeCloseMobile();
-                    }}
-                    className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-sm text-xs transition-colors ${
-                      active
-                        ? 'bg-surface-container text-primary font-medium'
-                        : 'text-on-surface-variant hover:bg-surface-container/60 hover:text-on-surface'
-                    }`}
-                  >
-                    <span className="flex items-center gap-2 min-w-0">
-                      <span
-                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                          src.paused ? 'bg-warning' : 'bg-success'
-                        }`}
-                      />
-                      <span className="truncate">{src.name}</span>
-                    </span>
-                    <span className="font-mono text-[11px] text-on-surface-variant tabular-nums shrink-0">
-                      {src.file_count}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
+            {(files.length > 0 || sources.length > 1) && (
+              <div className="flex flex-col gap-0.5 pt-3 border-t border-outline-variant">
+                <span className="px-2 py-1 font-label text-[11px] font-medium text-on-surface-variant">
+                  Mounted Sources
+                </span>
+                {sources.map((src) => {
+                  const active =
+                    poolView === 'source_config' && selectedSourceId === src.id;
+                  return (
+                    <button
+                      key={src.id}
+                      type="button"
+                      onClick={() => {
+                        onNavigatePool('source_config', src.id);
+                        maybeCloseMobile();
+                      }}
+                      className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-sm text-xs transition-colors ${
+                        active
+                          ? 'bg-surface-container text-primary font-medium'
+                          : 'text-on-surface-variant hover:bg-surface-container/60 hover:text-on-surface'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                            src.paused ? 'bg-warning' : 'bg-success'
+                          }`}
+                        />
+                        <span className="truncate">{src.name}</span>
+                      </span>
+                      <span className="font-mono text-[11px] text-on-surface-variant tabular-nums shrink-0">
+                        {src.file_count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 
@@ -635,21 +673,6 @@ export function ContextualSidebar({
           />
         )}
       </div>
-
-      {/* Bottom Status Indicator Pills */}
-      <StatusIndicators
-        workspace={workspace}
-        mcpConfig={mcpConfig}
-        sources={sources}
-        fileCount={files.length}
-        sseConnected={sseConnected}
-        onJumpMcp={() => {
-          onNavigateSection('mcp');
-          onSelectMcpSubView('gateway');
-          maybeCloseMobile();
-        }}
-        onSyncAll={syncAll}
-      />
     </div>
   );
 }

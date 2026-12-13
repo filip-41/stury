@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { Menu, PanelLeftOpen, Search } from 'lucide-react';
 import type { SchemaValidationStatus } from '../components/SchemaView';
 import { SECTIONS, type NavSection } from './sections';
@@ -5,15 +6,15 @@ import { SECTIONS, type NavSection } from './sections';
 export function DesktopIconRail({
   section,
   stagedCount,
+  statusNode,
   onGoHome,
   onSelectSection,
-  onOpenQuickCmd,
 }: {
   section: NavSection;
   stagedCount: number;
+  statusNode?: ReactNode;
   onGoHome: () => void;
   onSelectSection: (sec: NavSection) => void;
-  onOpenQuickCmd: () => void;
 }) {
   return (
     <aside
@@ -70,15 +71,9 @@ export function DesktopIconRail({
         </nav>
       </div>
 
-      <button
-        type="button"
-        title="Quick command (⌘K)"
-        aria-label="Quick command"
-        onClick={onOpenQuickCmd}
-        className="w-9 h-9 rounded-sm text-on-surface-variant hover:bg-surface-container hover:text-on-surface flex items-center justify-center transition-colors"
-      >
-        <Search className="w-[18px] h-[18px]" aria-hidden="true" />
-      </button>
+      <div className="flex flex-col items-center">
+        {statusNode}
+      </div>
     </aside>
   );
 }
@@ -89,6 +84,7 @@ export function TopHeaderBar({
   breadcrumbTail,
   sidebarCollapsed,
   schemaStatus,
+  mobileStatusNode,
   onOpenMobileMenu,
   onExpandSidebar,
   onRootCrumbClick,
@@ -99,6 +95,7 @@ export function TopHeaderBar({
   breadcrumbTail: string;
   sidebarCollapsed: boolean;
   schemaStatus: SchemaValidationStatus;
+  mobileStatusNode?: ReactNode;
   onOpenMobileMenu: () => void;
   onExpandSidebar: () => void;
   onRootCrumbClick: () => void;
@@ -156,6 +153,9 @@ export function TopHeaderBar({
       </div>
 
       <div className="flex items-center gap-2 shrink-0">
+        {mobileStatusNode && (
+          <div className="md:hidden flex items-center">{mobileStatusNode}</div>
+        )}
         {section === 'schema' && schemaStatus.state !== 'idle' && (
           <span
             className={`font-mono text-xs px-2 py-0.5 rounded-full border ${
@@ -184,48 +184,5 @@ export function TopHeaderBar({
         </button>
       </div>
     </header>
-  );
-}
-
-export function MobileBottomNav({
-  section,
-  stagedCount,
-  onSelectSection,
-}: {
-  section: NavSection;
-  stagedCount: number;
-  onSelectSection: (sec: NavSection) => void;
-}) {
-  return (
-    <nav
-      aria-label="Mobile bottom navigation"
-      className="md:hidden shrink-0 bg-surface-container-low border-t border-outline-variant px-1 pt-1.5 pb-safe grid grid-cols-5 gap-0.5 z-30"
-    >
-      {SECTIONS.map((item) => {
-        const Icon = item.icon;
-        const active = section === item.id;
-        return (
-          <button
-            key={item.id}
-            type="button"
-            aria-current={active ? 'page' : undefined}
-            onClick={() => onSelectSection(item.id)}
-            className={`relative flex flex-col items-center justify-center gap-0.5 py-1 rounded-sm transition-colors ${
-              active
-                ? 'text-primary bg-surface-container/70'
-                : 'text-on-surface-variant hover:text-on-surface'
-            }`}
-          >
-            <Icon className="w-4 h-4" />
-            <span className="text-[10px] font-medium leading-none">
-              {item.shortLabel}
-            </span>
-            {item.id === 'explorer' && stagedCount > 0 && (
-              <span className="absolute top-1 right-3 w-1.5 h-1.5 rounded-full bg-warning" />
-            )}
-          </button>
-        );
-      })}
-    </nav>
   );
 }

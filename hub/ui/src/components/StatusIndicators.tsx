@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Check,
   Copy,
@@ -12,14 +13,14 @@ import type { McpConfigResponse, SourceInfo, WorkspaceInfo } from '../types';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { RelativeTime } from './ui/RelativeTime';
 
-type IndicatorKey = 'mcp' | 'engine' | 'sync';
-
 interface StatusIndicatorsProps {
   workspace: WorkspaceInfo | null;
   mcpConfig: McpConfigResponse | null;
   sources: SourceInfo[];
   fileCount: number;
   sseConnected: boolean;
+  hasError?: boolean;
+  placement?: 'right' | 'bottom-end';
   onJumpMcp: () => void;
   onSyncAll: () => Promise<void> | void;
 }
@@ -30,29 +31,44 @@ export function StatusIndicators({
   sources,
   fileCount,
   sseConnected,
+  hasError = false,
+  placement = 'right',
   onJumpMcp,
   onSyncAll,
 }: StatusIndicatorsProps) {
-  const [openKey, setOpenKey] = useState<IndicatorKey | null>(null);
+  const [open, setOpen] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [coords, setCoords] = useState<{ left: number; top: number } | null>(null);
   const { copied: copiedUrl, copy } = useCopyFeedback(1400);
   const closeTimerRef = useRef<number | null>(null);
   const syncTimerRef = useRef<number | null>(null);
-  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    const onDocClick = (e: MouseEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
-        setOpenKey(null);
-      }
-    };
-    document.addEventListener('mousedown', onDocClick);
-    return () => {
-      document.removeEventListener('mousedown', onDocClick);
-      if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
-      if (syncTimerRef.current !== null) window.clearTimeout(syncTimerRef.current);
-    };
-  }, []);
+  const POPOVER_W = 276;
+  const POPOVER_EST_H = 310;
+
+  const computeCoords = useCallback(() => {
+    const el = triggerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const pad = 10;
+    if (placement === 'right') {
+      const left = Math.min(rect.right + 10, window.innerWidth - POPOVER_W - pad);
+      const top = Math.max(
+        pad,
+        Math.min(rect.bottom - POPOVER_EST_H, window.innerHeight - POPOVER_EST_H - pad),
+      );
+      setCoords({ left, top });
+    } else {
+      const left = Math.max(
+        pad,
+        Math.min(rect.right - POPOVER_W, window.innerWidth - POPOVER_W - pad),
+      );
+      const top = Math.min(rect.bottom + 8, window.innerHeight - POPOVER_EST_H - pad);
+      setCoords({ left, top });
+    }
+  }, [placement]);
 
   const clearCloseTimer = () => {
     if (closeTimerRef.current !== null) {
@@ -61,15 +77,49 @@ export function StatusIndicators({
     }
   };
 
-  const handleEnter = (key: IndicatorKey) => {
+  const handleOpen = () => {
     clearCloseTimer();
-    setOpenKey(key);
+    computeCoords();
+    setOpen(true);
   };
 
-  const handleLeave = () => {
+  const handleScheduleClose = () => {
     clearCloseTimer();
-    closeTimerRef.current = window.setTimeout(() => setOpenKey(null), 160);
+    closeTimerRef.current = window.setTimeout(() => setOpen(false), 180);
   };
+
+  useEffect(() => {
+    if (!open) return;
+    const onDocDown = (e: MouseEvent) => {
+      const t = e.target as Node;
+      if (
+        triggerRef.current?.contains(t) ||
+        popoverRef.current?.contains(t)
+      ) {
+        return;
+      }
+      setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    const onResize = () => computeCoords();
+    document.addEventListener('mousedown', onDocDown);
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('resize', onResize);
+    return () => {
+      document.removeEventListener('mousedown', onDocDown);
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('resize', onResize);
+    };
+  }, [open, computeCoords]);
+
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
+      if (syncTimerRef.current !== null) window.clearTimeout(syncTimerRef.current);
+    };
+  }, []);
 
   const enabledTools =
     workspace?.mcp_enabled_tools ?? mcpConfig?.enabled_tools.length ?? 0;
@@ -98,44 +148,84 @@ export function StatusIndicators({
     });
   };
 
-  const pillBase =
-    'flex-1 min-w-0 inline-flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-sm border text-[11px] font-medium transition-colors cursor-pointer select-none';
+  // Single overall health dot color
+  const dotColor = hasError
+    ? 'bg-error'
+    : !sseConnected || syncing || pausedSources > 0
+      ? 'bg-warning'
+      : 'bg-success';
+
+  const dotGlow = hasError
+    ? 'shadow-[0_0_8px_rgba(251,113,133,0.6)]'
+    : !sseConnected || syncing || pausedSources > 0
+      ? 'shadow-[0_0_8px_rgba(251,191,36,0.55)]'
+      : 'shadow-[0_0_8px_rgba(52,211,153,0.55)]';
+
+  const statusLabel = hasError
+    ? 'Workspace error'
+    : syncing
+      ? 'Syncing workspace'
+      : !sseConnected
+        ? 'Reconnecting live sync'
+        : pausedSources > 0
+          ? 'Online (source paused)'
+          : 'All systems operational';
 
   return (
-    <div
-      ref={wrapRef}
-      onMouseLeave={handleLeave}
-      className="relative pt-2.5 border-t border-outline-variant shrink-0"
-    >
-      {/* Hover / Click Popover anchored above the indicator row */}
-      {openKey && (
-        <div
-          onMouseEnter={clearCloseTimer}
-          onMouseLeave={handleLeave}
-          className="animate-popover-in absolute bottom-full left-0 right-0 mb-2 z-40 rounded-md border border-outline bg-surface-container shadow-2xl p-3 text-xs"
-        >
-          {openKey === 'mcp' && (
-            <div className="space-y-2.5">
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        aria-label={`Hub status: ${statusLabel}`}
+        title={statusLabel}
+        onMouseEnter={handleOpen}
+        onMouseLeave={handleScheduleClose}
+        onClick={() => {
+          if (open) {
+            setOpen(false);
+          } else {
+            handleOpen();
+          }
+        }}
+        className="relative w-8 h-8 flex items-center justify-center rounded-sm hover:bg-surface-container/60 transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+      >
+        <span className={`relative w-2 h-2 rounded-full ${dotColor} ${dotGlow}`}>
+          {syncing && (
+            <span className="absolute inset-0 rounded-full bg-warning animate-ping opacity-75" />
+          )}
+        </span>
+      </button>
+
+      {open &&
+        coords &&
+        createPortal(
+          <div
+            ref={popoverRef}
+            onMouseEnter={clearCloseTimer}
+            onMouseLeave={handleScheduleClose}
+            style={{ left: coords.left, top: coords.top, width: POPOVER_W }}
+            className="animate-popover-in fixed z-[65] max-h-[calc(100dvh-20px)] overflow-y-auto rounded-md border border-outline bg-surface-container shadow-2xl p-3 text-xs divide-y divide-outline-variant"
+          >
+            {/* MCP */}
+            <div className="pb-2.5 space-y-2">
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 font-semibold text-on-surface">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-on-surface">
                   <Radio className="w-3.5 h-3.5 text-secondary" />
-                  <span>MCP Gateway</span>
-                </div>
-                <span className="inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded-xs bg-success-container text-on-success-container border border-success/30">
-                  <span className="w-1.5 h-1.5 rounded-full bg-success" />
-                  HTTP + stdio
+                  <span>MCP</span>
+                </span>
+                <span className="font-mono text-[10.5px] text-on-surface-variant tabular-nums">
+                  {enabledTools}/{totalTools} tools · HTTP + stdio
                 </span>
               </div>
-
-              <div className="rounded-sm bg-surface-container-low border border-outline-variant px-2 py-1.5 flex items-center justify-between gap-1.5">
-                <code className="font-mono text-[11px] text-primary truncate">
+              <div className="rounded-sm bg-surface-container-low border border-outline-variant px-2 py-1 flex items-center justify-between gap-1.5">
+                <code className="font-mono text-[10.5px] text-primary truncate">
                   {mcpUrl}
                 </code>
                 <button
                   type="button"
                   onClick={() => void copy(mcpUrl)}
                   title="Copy MCP URL"
-                  className="p-1 rounded-xs text-on-surface-variant hover:text-primary hover:bg-surface-container transition-colors shrink-0"
+                  className="p-0.5 rounded-xs text-on-surface-variant hover:text-primary shrink-0"
                 >
                   {copiedUrl ? (
                     <Check className="w-3 h-3 text-success" />
@@ -144,39 +234,28 @@ export function StatusIndicators({
                   )}
                 </button>
               </div>
-
-              <div className="flex items-center justify-between text-[11px] text-on-surface-variant">
-                <span>Enabled tools</span>
-                <span className="font-mono text-on-surface tabular-nums">
-                  {enabledTools} / {totalTools}
-                </span>
-              </div>
-
               <button
                 type="button"
                 onClick={() => {
-                  setOpenKey(null);
+                  setOpen(false);
                   onJumpMcp();
                 }}
-                className="btn-press w-full py-1.5 rounded-sm bg-secondary-container text-on-secondary-container border border-secondary/35 text-[11px] font-medium hover:bg-secondary/25"
+                className="text-[11px] text-secondary hover:underline"
               >
                 Open MCP Gateway →
               </button>
             </div>
-          )}
 
-          {openKey === 'engine' && (
-            <div className="space-y-2">
+            {/* Engine */}
+            <div className="py-2.5 space-y-1.5">
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 font-semibold text-on-surface">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-on-surface">
                   <Cpu className="w-3.5 h-3.5 text-primary" />
-                  <span>Stury Engine</span>
-                </div>
+                  <span>Engine</span>
+                </span>
                 <span
-                  className={`inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded-xs border ${
-                    workspace?.read_only
-                      ? 'bg-warning-container text-on-warning-container border-warning/35'
-                      : 'bg-primary-container text-on-primary-container border-primary/35'
+                  className={`inline-flex items-center gap-1 font-mono text-[10px] ${
+                    workspace?.read_only ? 'text-warning' : 'text-on-primary-container'
                   }`}
                 >
                   {workspace?.read_only ? (
@@ -192,159 +271,63 @@ export function StatusIndicators({
                   )}
                 </span>
               </div>
-
-              <div className="space-y-1 text-[11px]">
-                <div className="flex items-center justify-between">
-                  <span className="text-on-surface-variant">stury-hub</span>
-                  <span className="font-mono text-on-surface">
-                    v{workspace?.hub_version ?? workspace?.stury_version ?? '0.4.4'}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-on-surface-variant">libstury</span>
-                  <span className="font-mono text-primary">
-                    v{workspace?.stury_version ?? '0.4.4'}
-                  </span>
-                </div>
-                <div className="pt-1 border-t border-outline-variant/60">
-                  <div className="text-on-surface-variant text-[10px] mb-0.5">
-                    Workspace Root
-                  </div>
-                  <div
-                    className="font-mono text-[10.5px] text-on-surface break-all bg-surface-container-low rounded-xs px-2 py-1 border border-outline-variant/70"
-                    title={workspace?.root_path ?? workspace?.name}
-                  >
-                    {workspace?.root_path ?? workspace?.name ?? '—'}
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {openKey === 'sync' && (
-            <div className="space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 font-semibold text-on-surface">
-                  <RefreshCw
-                    className={`w-3.5 h-3.5 text-success ${
-                      syncing ? 'animate-spin-smooth' : ''
-                    }`}
-                  />
-                  <span>Index Sync</span>
-                </div>
-                <span
-                  className={`text-[10px] font-mono px-1.5 py-0.5 rounded-xs border ${
-                    sseConnected && autoSync
-                      ? 'bg-success-container text-on-success-container border-success/35'
-                      : 'bg-warning-container text-on-warning-container border-warning/35'
-                  }`}
-                >
-                  {sseConnected && autoSync
-                    ? 'Live SSE'
-                    : !autoSync
-                      ? 'Manual'
-                      : 'Reconnecting'}
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="text-on-surface-variant">libstury</span>
+                <span className="font-mono text-on-surface">
+                  v{workspace?.stury_version ?? '0.4.4'}
                 </span>
               </div>
-
-              <div className="space-y-1 text-[11px]">
-                <div className="flex items-center justify-between">
-                  <span className="text-on-surface-variant">Indexed files</span>
-                  <span className="font-mono text-on-surface tabular-nums">
-                    {fileCount.toLocaleString()}
-                  </span>
+              {workspace?.root_path && (
+                <div
+                  className="font-mono text-[10.5px] text-on-surface-variant truncate"
+                  title={workspace.root_path}
+                >
+                  {workspace.root_path}
                 </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-on-surface-variant">Active sources</span>
-                  <span className="font-mono text-on-surface tabular-nums">
-                    {activeSources} / {sources.length}
-                    {pausedSources > 0 ? ` (${pausedSources} paused)` : ''}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-on-surface-variant">Last synced</span>
-                  <RelativeTime
-                    timestamp={latestSync}
-                    className="font-mono text-on-surface-variant tabular-nums"
-                  />
-                </div>
-              </div>
-
-              <button
-                type="button"
-                disabled={syncing}
-                onClick={handleTriggerSync}
-                className="btn-press w-full inline-flex items-center justify-center gap-1.5 py-1.5 rounded-sm bg-surface-container-high border border-outline-variant text-on-surface hover:text-primary text-[11px] font-medium disabled:opacity-50"
-              >
-                <RefreshCw
-                  className={`w-3 h-3 ${syncing ? 'animate-spin-smooth text-primary' : ''}`}
-                />
-                <span>{syncing ? 'Syncing...' : 'Sync Now'}</span>
-              </button>
+              )}
             </div>
-          )}
-        </div>
-      )}
 
-      {/* Three Compact Status Indicator Pills */}
-      <div className="flex items-center gap-1.5">
-        <button
-          type="button"
-          onMouseEnter={() => handleEnter('mcp')}
-          onClick={() => {
-            if (openKey === 'mcp') {
-              onJumpMcp();
-              setOpenKey(null);
-            } else {
-              setOpenKey('mcp');
-            }
-          }}
-          className={`${pillBase} ${
-            openKey === 'mcp'
-              ? 'bg-surface-container-high border-secondary/50 text-on-surface'
-              : 'bg-surface border-outline-variant/80 text-on-surface-variant hover:text-on-surface hover:border-outline'
-          }`}
-        >
-          <span
-            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-              enabledTools > 0 ? 'bg-secondary' : 'bg-outline'
-            }`}
-          />
-          <span className="truncate">MCP</span>
-        </button>
-
-        <button
-          type="button"
-          onMouseEnter={() => handleEnter('engine')}
-          onClick={() => setOpenKey((k) => (k === 'engine' ? null : 'engine'))}
-          className={`${pillBase} ${
-            openKey === 'engine'
-              ? 'bg-surface-container-high border-primary/50 text-on-surface'
-              : 'bg-surface border-outline-variant/80 text-on-surface-variant hover:text-on-surface hover:border-outline'
-          }`}
-        >
-          <span className="w-1.5 h-1.5 rounded-full bg-primary shrink-0" />
-          <span className="truncate">Engine</span>
-        </button>
-
-        <button
-          type="button"
-          onMouseEnter={() => handleEnter('sync')}
-          onClick={() => setOpenKey((k) => (k === 'sync' ? null : 'sync'))}
-          className={`${pillBase} ${
-            openKey === 'sync'
-              ? 'bg-surface-container-high border-success/50 text-on-surface'
-              : 'bg-surface border-outline-variant/80 text-on-surface-variant hover:text-on-surface hover:border-outline'
-          }`}
-        >
-          <span
-            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-              sseConnected && autoSync ? 'bg-success' : 'bg-warning'
-            }`}
-          />
-          <span className="truncate">Sync</span>
-        </button>
-      </div>
-    </div>
+            {/* Sync */}
+            <div className="pt-2.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-on-surface">
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      sseConnected ? 'bg-success' : 'bg-warning'
+                    }`}
+                  />
+                  <span>Sync</span>
+                </span>
+                <span className="font-mono text-[10.5px] text-on-surface-variant tabular-nums">
+                  {fileCount} files · {activeSources} active
+                  {pausedSources > 0 ? `, ${pausedSources} paused` : ''}
+                </span>
+              </div>
+              <div className="flex items-center justify-between text-[11px] text-on-surface-variant">
+                <span>
+                  {autoSync ? 'Auto-watch on' : 'Manual sync'} ·{' '}
+                  {latestSync ? (
+                    <RelativeTime timestamp={latestSync} />
+                  ) : (
+                    'Ready'
+                  )}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleTriggerSync}
+                  disabled={syncing}
+                  className="inline-flex items-center gap-1 text-primary hover:underline disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`w-3 h-3 ${syncing ? 'animate-spin-smooth' : ''}`}
+                  />
+                  <span>Sync</span>
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
+    </>
   );
 }

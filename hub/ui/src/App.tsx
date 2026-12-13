@@ -11,10 +11,10 @@ import type {
   SchemaValidationStatus,
 } from './components/SchemaView';
 import { invalidateInspectCache } from './components/Sidebar';
+import { StatusIndicators } from './components/StatusIndicators';
 import { ToastContainer } from './components/ToastContainer';
 import {
   DesktopIconRail,
-  MobileBottomNav,
   TopHeaderBar,
 } from './shell/AppNavigation';
 import { ContextualSidebar } from './shell/ContextualSidebar';
@@ -224,11 +224,46 @@ function AppShell() {
     onSetSchemaMode: setSchemaMode,
   };
 
+  const jumpMcpGateway = useCallback(() => {
+    setSection('mcp');
+    setMcpSubView('gateway');
+    setMobileDrawerOpen(false);
+  }, []);
+
+  const desktopStatusDot = (
+    <StatusIndicators
+      workspace={hub.workspace}
+      mcpConfig={hub.mcpConfig}
+      sources={hub.sources}
+      fileCount={hub.files.length}
+      sseConnected={hub.sseConnected}
+      hasError={Boolean(hub.workspaceError)}
+      placement="right"
+      onJumpMcp={jumpMcpGateway}
+      onSyncAll={hub.syncAll}
+    />
+  );
+
+  const mobileStatusDot = (
+    <StatusIndicators
+      workspace={hub.workspace}
+      mcpConfig={hub.mcpConfig}
+      sources={hub.sources}
+      fileCount={hub.files.length}
+      sseConnected={hub.sseConnected}
+      hasError={Boolean(hub.workspaceError)}
+      placement="bottom-end"
+      onJumpMcp={jumpMcpGateway}
+      onSyncAll={hub.syncAll}
+    />
+  );
+
   return (
     <div className="h-[100dvh] w-screen flex flex-col md:flex-row overflow-hidden bg-surface text-on-surface">
       <DesktopIconRail
         section={section}
         stagedCount={editor.stagedCount}
+        statusNode={desktopStatusDot}
         onGoHome={() => {
           setSection('pool');
           navigatePool('dashboard', null);
@@ -237,7 +272,6 @@ function AppShell() {
           setSection(sec);
           if (sidebarCollapsed) setSidebarCollapsed(false);
         }}
-        onOpenQuickCmd={() => setQuickCmdOpen(true)}
       />
 
       {!sidebarCollapsed && (
@@ -273,6 +307,7 @@ function AppShell() {
           breadcrumbTail={breadcrumbTail}
           sidebarCollapsed={sidebarCollapsed}
           schemaStatus={schemaStatus}
+          mobileStatusNode={mobileStatusDot}
           onOpenMobileMenu={() => setMobileDrawerOpen(true)}
           onExpandSidebar={() => setSidebarCollapsed(false)}
           onRootCrumbClick={() => {
@@ -345,15 +380,6 @@ function AppShell() {
             onFileSaved={handleFileSaved}
           />
         </div>
-
-        <MobileBottomNav
-          section={section}
-          stagedCount={editor.stagedCount}
-          onSelectSection={(sec) => {
-            setSection(sec);
-            setMobileDrawerOpen(false);
-          }}
-        />
       </div>
 
       {editor.activeFile && editor.fileData && editor.stagedCount > 0 && (
