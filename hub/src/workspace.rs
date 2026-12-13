@@ -1,0 +1,1820 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
+
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::sync::broadcast;
+
+use crate::config::{
+    AccessLevel, ExposureRule, HubConfig, STATE_DIR_NAME, SavedQuery, SourceConfig, SourceKind,
+    format_iso8601_millis, is_exact_path_pattern, is_known_mcp_tool, is_valid_query_lang,
+    now_iso8601, validate_glob_pattern,
+};
+use crate::ffi;
+use crate::index::{
+    ActivityEntry, IndexStore, LocalIndexStore, WarmFileCache, build_indexed_file, now_millis,
+};
+use crate::sources::{
+    LocalSource, MAX_FILE_BYTES, ObjectStamp, Source, SourceFileMeta, detect_format_for_file,
+    expand_tilde, is_disallowed_mount_dir_name, is_disallowed_segment, normalize_virtual_path,
+    path_segments_allowed, read_bounded_with_stamp, slugify_source_id, stamp_from_metadata,
+    validate_source_id,
+};
+
+pub use crate::sources::{WorkspaceError, compute_etag};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FileEntry {
+    pub path: String,
+    pub source_id: String,
+    pub format: String,
+    pub format_id: u32,
+    pub size: u64,
+    pub mtime: u64,
+    pub editable: bool,
+    pub access: AccessLevel,
+    pub is_binary: bool,
+    pub is_tabular: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub row_count: Option<u64>,
+    pub sheets_count: usize,
+    pub tables_count: usize,
+    pub has_formulas: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SourceInfo {
+    pub id: String,
+    pub name: String,
+    pub kind: SourceKind,
+    pub path: String,
+    pub paused: bool,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    pub is_primary: bool,
+    pub file_count: usize,
+    pub formats: Vec<String>,
+    pub last_synced_at: Option<u64>,
+    pub watching: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchResultItem {
+    pub kind: String,
+    pub path: String,
+    pub source_id: String,
+    pub format: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table: Option<String>,
+    pub access: AccessLevel,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileAccessDecision {
+    pub source_id: String,
+    pub rel_path: String,
+    pub virtual_path: String,
+    pub canonical_virtual_path: String,
+    pub access: AccessLevel,
+    pub schema: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FsEvent {
+    pub kind: String,
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum HubEvent {
+    Fs(FsEvent),
+    Activity(ActivityEntry),
+}
+
+struct WatcherTask {
+    kind: String,
+    source_id: String,
+    virtual_paths: Vec<String>,
+}
+
+struct WatcherShared {
+    watched_roots: RwLock<Vec<(String, PathBuf)>>,
+    auto_sync: AtomicBool,
+}
+
+pub struct Workspace {
+    primary_root: PathBuf,
+    root_name: String,
+    state_dir: PathBuf,
+    read_only: bool,
+    config: RwLock<HubConfig>,
+    sources: Arc<RwLock<Vec<Arc<dyn Source>>>>,
+    source_sync_times: RwLock<HashMap<String, u64>>,
+    index: Arc<dyn IndexStore>,
+    cache: Arc<WarmFileCache>,
+    events_tx: broadcast::Sender<HubEvent>,
+    watcher: Mutex<Option<RecommendedWatcher>>,
+    watcher_shared: Arc<WatcherShared>,
+    _watcher_worker_tx: Option<mpsc::Sender<WatcherTask>>,
+    watcher_active: bool,
+    config_write_lock: Mutex<()>,
+    sync_lock: Arc<Mutex<()>>,
+    inspect_runs: Arc<AtomicU64>,
+    activity_seq: AtomicU64,
+}
+
+impl Workspace {
+    pub fn open(dir: &Path, read_only: bool) -> Result<Self, WorkspaceError> {
+        Self::open_with_state_dir(dir, None, read_only)
+    }
+
+    pub fn open_with_state_dir(
+        dir: &Path,
+        state_dir_override: Option<&Path>,
+        read_only: bool,
+    ) -> Result<Self, WorkspaceError> {
+        let primary_root = fs::canonicalize(dir).map_err(WorkspaceError::Io)?;
+        if !primary_root.is_dir() {
+            return Err(WorkspaceError::NotFound(dir.display().to_string()));
+        }
+        let root_name = primary_root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| primary_root.display().to_string());
+
+        let state_dir = match state_dir_override {
+            Some(p) => p.to_path_buf(),
+            None => primary_root.join(STATE_DIR_NAME),
+        };
+        let persist_state = !read_only || state_dir_override.is_some();
+
+        let cfg = if persist_state {
+            HubConfig::load_or_init(&state_dir, &root_name, read_only)
+        } else {
+            HubConfig::load_read_only(&state_dir, &root_name, read_only)
+        }
+        .map_err(WorkspaceError::Io)?;
+        let index: Arc<dyn IndexStore> = Arc::new(
+            LocalIndexStore::open_with_persistence(&state_dir, persist_state)
+                .map_err(WorkspaceError::Io)?,
+        );
+        let cache = Arc::new(WarmFileCache::new());
+
+        // Mount primary + any configured local sources
+        let primary_name = cfg
+            .sources
+            .iter()
+            .find(|s| s.id == "primary")
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| root_name.clone());
+        let primary_src: Arc<dyn Source> =
+            Arc::new(LocalSource::open("primary".into(), primary_name, &primary_root)?);
+        let mut mounted: Vec<Arc<dyn Source>> = vec![primary_src];
+
+        for sc in &cfg.sources {
+            if sc.id == "primary" || sc.kind != SourceKind::Local {
+                continue;
+            }
+            let target = expand_tilde(&sc.path);
+            match LocalSource::open(sc.id.clone(), sc.name.clone(), &target) {
+                Ok(src) => mounted.push(Arc::new(src)),
+                Err(e) => {
+                    eprintln!(
+                        "stury-hub: warning: skipping configured source '{}' ({}): {e}",
+                        sc.id, sc.path
+                    );
+                }
+            }
+        }
+
+        let (events_tx, _) = broadcast::channel(256);
+        let inspect_runs = Arc::new(AtomicU64::new(0));
+        let sync_lock = Arc::new(Mutex::new(()));
+        let sources = Arc::new(RwLock::new(mounted));
+        let watcher_shared = Arc::new(WatcherShared {
+            watched_roots: RwLock::new(Vec::new()),
+            auto_sync: AtomicBool::new(cfg.auto_sync),
+        });
+
+        let (work_tx, work_rx) = mpsc::channel::<WatcherTask>();
+        let watcher = match create_multi_watcher(Arc::clone(&watcher_shared), work_tx.clone()) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                eprintln!("stury-hub: warning: filesystem watcher unavailable: {e}");
+                None
+            }
+        };
+        let watcher_active = watcher.is_some();
+
+        let ws = Self {
+            primary_root,
+            root_name,
+            state_dir,
+            read_only,
+            config: RwLock::new(cfg),
+            sources: Arc::clone(&sources),
+            source_sync_times: RwLock::new(HashMap::new()),
+            index,
+            cache,
+            events_tx,
+            watcher: Mutex::new(watcher),
+            watcher_shared,
+            _watcher_worker_tx: Some(work_tx),
+            watcher_active,
+            config_write_lock: Mutex::new(()),
+            sync_lock: Arc::clone(&sync_lock),
+            inspect_runs,
+            activity_seq: AtomicU64::new(1),
+        };
+
+        // Prune index entries from removed sources, then incrementally sync active sources
+        ws.prune_orphaned_index_entries();
+        let _ = ws.sync_all_sources();
+        ws.refresh_watched_roots();
+
+        // Spawn lightweight background watcher worker to incrementally re-index changed files
+        if watcher_active {
+            spawn_watcher_worker(
+                work_rx,
+                Arc::clone(&ws.index),
+                Arc::clone(&ws.cache),
+                Arc::clone(&ws.sources),
+                ws.events_tx.clone(),
+                Arc::clone(&ws.inspect_runs),
+                Arc::clone(&ws.sync_lock),
+                Arc::clone(&ws.watcher_shared),
+            );
+        }
+
+        Ok(ws)
+    }
+
+    fn is_source_active(&self, source_id: &str) -> bool {
+        self.sources
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|s| s.id() == source_id)
+    }
+
+    fn mutate_config<R, F>(&self, f: F) -> Result<R, WorkspaceError>
+    where
+        F: FnOnce(&mut HubConfig) -> Result<R, WorkspaceError>,
+    {
+        if self.read_only {
+            return Err(WorkspaceError::ReadOnly);
+        }
+        let _cfg_guard = self
+            .config_write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut next_cfg = self.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let result = f(&mut next_cfg)?;
+        next_cfg.save(&self.state_dir).map_err(WorkspaceError::Io)?;
+        {
+            let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+            *cfg = next_cfg;
+        }
+        Ok(result)
+    }
+
+    fn prune_orphaned_index_entries(&self) {
+        let active_ids: HashSet<String> = {
+            let srcs = self.sources.read().unwrap_or_else(|e| e.into_inner());
+            srcs.iter().map(|s| s.id().to_string()).collect()
+        };
+        let existing = self.index.list_entries();
+        let mut removed = false;
+        for entry in existing {
+            if !active_ids.contains(&entry.source_id) {
+                self.index.remove_entry(&entry.path);
+                removed = true;
+            }
+        }
+        if removed {
+            let _ = self.index.flush();
+        }
+    }
+
+    /// Recomputes and applies watched roots strictly serialized under `self.watcher` lock
+    /// so concurrent add/remove/pause operations can never leave `watched_roots` desynced.
+    fn refresh_watched_roots(&self) {
+        let mut watcher_guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+        let desired: Vec<(String, PathBuf)> = {
+            let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+            let srcs = self.sources.read().unwrap_or_else(|e| e.into_inner());
+            let mut list = Vec::new();
+            for s in srcs.iter() {
+                if !s.caps().watchable {
+                    continue;
+                }
+                let paused = cfg
+                    .sources
+                    .iter()
+                    .find(|c| c.id == s.id())
+                    .is_some_and(|c| c.paused);
+                if !paused
+                    && let Some(root) = s.root_path()
+                {
+                    list.push((s.id().to_string(), root.to_path_buf()));
+                }
+            }
+            list
+        };
+
+        // Read current roots, then release the RwLock BEFORE calling notify's
+        // watch()/unwatch() — on macOS FSEvents, unwatch() waits synchronously
+        // for any in-flight callback, which acquires watched_roots.read().
+        let prev = self
+            .watcher_shared
+            .watched_roots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        {
+            let mut current = self
+                .watcher_shared
+                .watched_roots
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *current = desired.clone();
+        }
+
+        if let Some(ref mut w) = *watcher_guard {
+            for (_, old_root) in &prev {
+                if !desired.iter().any(|(_, r)| r == old_root) {
+                    let _ = w.unwatch(old_root);
+                }
+            }
+            for (_, new_root) in &desired {
+                if !prev.iter().any(|(_, r)| r == new_root) {
+                    if let Err(e) = w.watch(new_root, RecursiveMode::Recursive) {
+                        eprintln!(
+                            "stury-hub: warning: failed to watch {}: {e}",
+                            new_root.display()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn root_name(&self) -> &str {
+        &self.root_name
+    }
+
+    pub fn root_path(&self) -> &Path {
+        &self.primary_root
+    }
+
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn inspect_runs(&self) -> u64 {
+        self.inspect_runs.load(Ordering::Relaxed)
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<HubEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub fn config_snapshot(&self) -> HubConfig {
+        self.config.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn last_synced_at_iso(&self) -> Option<String> {
+        let times = self
+            .source_sync_times
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        times.values().copied().max().map(format_iso8601_millis)
+    }
+
+    pub fn index(&self) -> &Arc<dyn IndexStore> {
+        &self.index
+    }
+
+    // ---- Virtual path routing & exposure evaluation
+
+    fn make_virtual_path(source_id: &str, rel_path: &str) -> String {
+        if source_id == "primary" {
+            rel_path.to_string()
+        } else {
+            format!("{source_id}/{rel_path}")
+        }
+    }
+
+    fn resolve_source_and_rel(
+        &self,
+        virtual_path: &str,
+    ) -> Result<(Arc<dyn Source>, String, String), WorkspaceError> {
+        let norm = normalize_virtual_path(virtual_path)?;
+
+        let srcs = self.sources.read().unwrap_or_else(|e| e.into_inner());
+        if let Some((first, rest)) = norm.split_once('/')
+            && first != "primary"
+            && let Some(src) = srcs.iter().find(|s| s.id() == first)
+        {
+            return Ok((Arc::clone(src), rest.to_string(), norm));
+        }
+        // If path equals a mounted non-primary source id with no file under it
+        if norm != "primary" && srcs.iter().any(|s| s.id() == norm) {
+            return Err(WorkspaceError::NotFound(virtual_path.to_string()));
+        }
+        let primary = srcs
+            .iter()
+            .find(|s| s.id() == "primary")
+            .ok_or_else(|| WorkspaceError::NotFound(virtual_path.to_string()))?;
+        Ok((Arc::clone(primary), norm.clone(), norm))
+    }
+
+    /// Evaluates exposure rules for an existing file (canonicalizing symlinks & case variants).
+    /// Releases `config.read()` BEFORE performing disk syscalls.
+    pub fn evaluate_file_access(
+        &self,
+        virtual_path: &str,
+    ) -> Result<FileAccessDecision, WorkspaceError> {
+        self.evaluate_file_access_inner(virtual_path, false)
+    }
+
+    /// Evaluates exposure rules for a write/save target that may not exist yet:
+    /// canonicalizes the deepest existing ancestor BEFORE evaluating exposure rules on BOTH
+    /// the requested virtual path and the canonicalized ancestor + remaining segments.
+    pub fn evaluate_file_access_for_write(
+        &self,
+        virtual_path: &str,
+    ) -> Result<FileAccessDecision, WorkspaceError> {
+        self.evaluate_file_access_inner(virtual_path, true)
+    }
+
+    fn evaluate_file_access_inner(
+        &self,
+        virtual_path: &str,
+        allow_nonexistent: bool,
+    ) -> Result<FileAccessDecision, WorkspaceError> {
+        let (src, rel, norm_vpath) = self.resolve_source_and_rel(virtual_path)?;
+
+        // Fast-path check under brief config read lock; drop lock BEFORE any disk syscalls.
+        {
+            let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+            let (acc_req, sch_req) =
+                cfg.evaluate_access(&norm_vpath, src.id(), &rel, self.read_only);
+            if acc_req == AccessLevel::Excluded {
+                return Ok(FileAccessDecision {
+                    source_id: src.id().to_string(),
+                    rel_path: rel,
+                    virtual_path: norm_vpath.clone(),
+                    canonical_virtual_path: norm_vpath,
+                    access: AccessLevel::Excluded,
+                    schema: sch_req,
+                });
+            }
+        }
+
+        // Disk canonicalization with NO config lock held.
+        let canon_rel = if allow_nonexistent {
+            src.canonicalize_target(&rel)?
+        } else {
+            src.canonicalize_existing(&rel)?
+        };
+        let canon_vpath = Self::make_virtual_path(src.id(), &canon_rel);
+
+        // Evaluate BOTH requested and canonical virtual paths against a single consistent config snapshot.
+        let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+        let (acc_req, sch_req) =
+            cfg.evaluate_access(&norm_vpath, src.id(), &rel, self.read_only);
+        let (acc_can, sch_can) =
+            cfg.evaluate_access(&canon_vpath, src.id(), &canon_rel, self.read_only);
+        drop(cfg);
+
+        let effective = AccessLevel::stricter(acc_req, acc_can);
+        let schema = if acc_can.strictness_rank() >= acc_req.strictness_rank() {
+            sch_can.or(sch_req)
+        } else {
+            sch_req.or(sch_can)
+        };
+
+        Ok(FileAccessDecision {
+            source_id: src.id().to_string(),
+            rel_path: rel,
+            virtual_path: norm_vpath,
+            canonical_virtual_path: canon_vpath,
+            access: effective,
+            schema,
+        })
+    }
+
+    // ---- Cached zero-copy reading & inspection
+
+    fn read_file_cached_internal(
+        &self,
+        virtual_path: &str,
+    ) -> Result<(PathBuf, Arc<[u8]>, u32, String, String, String, ObjectStamp, u128), WorkspaceError>
+    {
+        let (src, rel, norm_vpath) = self.resolve_source_and_rel(virtual_path)?;
+        let (canon_rel, stat_stamp, stat_mtime_ns) = src.stat_object(&rel)?;
+
+        if let Some((dedup_key, c_bytes, c_fmt, c_etag)) =
+            self.cache.get_if_fresh(&norm_vpath, &stat_stamp)
+        {
+            return Ok((
+                dedup_key,
+                c_bytes,
+                c_fmt,
+                c_etag,
+                src.id().to_string(),
+                canon_rel,
+                stat_stamp,
+                stat_mtime_ns,
+            ));
+        }
+
+        // Atomically open + stat fd + read bounded bytes so stamp always matches bytes.
+        let (read_canon_rel, bytes, stamp, mtime_ns) = src.read_object(&rel)?;
+        let dedup_key = src.canonical_dedup_key(&read_canon_rel);
+        let etag = compute_etag(&bytes);
+        let fmt = detect_format_for_file(&norm_vpath, &bytes);
+        let arc_bytes: Arc<[u8]> = Arc::from(bytes);
+        self.cache.put(
+            norm_vpath,
+            dedup_key.clone(),
+            etag.clone(),
+            fmt,
+            stamp.clone(),
+            Arc::clone(&arc_bytes),
+        );
+        Ok((
+            dedup_key,
+            arc_bytes,
+            fmt,
+            etag,
+            src.id().to_string(),
+            read_canon_rel,
+            stamp,
+            mtime_ns,
+        ))
+    }
+
+    pub fn read_file_with_meta(
+        &self,
+        virtual_path: &str,
+    ) -> Result<(Arc<[u8]>, u32, String), WorkspaceError> {
+        let (_, bytes, fmt, etag, _, _, _, _) = self.read_file_cached_internal(virtual_path)?;
+        Ok((bytes, fmt, etag))
+    }
+
+    /// Reads a workspace file returning `(canonical_dedup_key, zero-copy bytes, format_id)`.
+    pub fn read_file_canonical(
+        &self,
+        virtual_path: &str,
+    ) -> Result<(PathBuf, Arc<[u8]>, u32), WorkspaceError> {
+        let (dedup_key, bytes, fmt, _, _, _, _, _) = self.read_file_cached_internal(virtual_path)?;
+        Ok((dedup_key, bytes, fmt))
+    }
+
+    /// Reads a workspace file for query resolution, refusing any file excluded by exposure rules.
+    pub fn read_file_canonical_checked(
+        &self,
+        virtual_path: &str,
+    ) -> Result<(PathBuf, Arc<[u8]>, u32), WorkspaceError> {
+        let decision = self.evaluate_file_access(virtual_path)?;
+        if decision.access == AccessLevel::Excluded {
+            return Err(WorkspaceError::AccessDenied(format!(
+                "file '{virtual_path}' is excluded by exposure rules"
+            )));
+        }
+        self.read_file_canonical(&decision.virtual_path)
+    }
+
+    /// Returns cached inspect JSON from `IndexStore` when `ObjectStamp` is unchanged;
+    /// otherwise refreshes the file's index entry on demand.
+    pub fn inspect_file_cached(&self, virtual_path: &str) -> Result<Value, WorkspaceError> {
+        let (src, rel, norm_vpath) = self.resolve_source_and_rel(virtual_path)?;
+        let (_, stat_stamp, stat_mtime_ns) = src.stat_object(&rel)?;
+
+        let entry = if let Some(cached) = self.index.get_entry(&norm_vpath)
+            && cached.matches_stamp(&stat_stamp, stat_mtime_ns)
+            && cached.inspect.is_some()
+        {
+            cached
+        } else {
+            let (_, bytes, fmt, etag, source_id, rel_path, stamp, mtime_ns) =
+                self.read_file_cached_internal(&norm_vpath)?;
+            let meta = SourceFileMeta {
+                source_id,
+                rel_path,
+                virtual_path: norm_vpath.clone(),
+                stamp,
+                mtime_ns,
+            };
+            self.inspect_runs.fetch_add(1, Ordering::Relaxed);
+            let built = build_indexed_file(&meta, &bytes, etag, fmt);
+            self.index.upsert_entry(built.clone());
+            let _ = self.index.flush();
+            built
+        };
+
+        let mut info = entry.inspect.unwrap_or_else(|| {
+            json!({
+                "format": entry.format,
+                "size_bytes": entry.size,
+                "facts": [],
+            })
+        });
+        let (access, _) = {
+            let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+            cfg.evaluate_access(&entry.path, &entry.source_id, &entry.rel_path, self.read_only)
+        };
+        if let Some(obj) = info.as_object_mut() {
+            obj.insert("path".into(), json!(entry.path));
+            obj.insert("source_id".into(), json!(entry.source_id));
+            obj.insert("etag".into(), json!(entry.etag));
+            obj.insert("access".into(), json!(access));
+            obj.insert("is_binary".into(), json!(entry.is_binary));
+            obj.insert("is_tabular".into(), json!(entry.is_tabular));
+        }
+        Ok(info)
+    }
+
+    pub fn atomic_write_checked(
+        &self,
+        virtual_path: &str,
+        expected_etag: Option<&str>,
+        new_bytes: &[u8],
+    ) -> Result<String, WorkspaceError> {
+        if self.read_only {
+            return Err(WorkspaceError::ReadOnly);
+        }
+        if new_bytes.len() as u64 > MAX_FILE_BYTES {
+            return Err(WorkspaceError::TooLarge(new_bytes.len() as u64));
+        }
+        let (src, rel, norm_vpath) = self.resolve_source_and_rel(virtual_path)?;
+        if !src.caps().writable {
+            return Err(WorkspaceError::AccessDenied(format!(
+                "source '{}' is read-only",
+                src.id()
+            )));
+        }
+
+        // Write + post-rename stamp are returned atomically under source write_lock.
+        let outcome = src.write_checked(&rel, expected_etag, new_bytes)?;
+        let fmt = detect_format_for_file(&norm_vpath, new_bytes);
+        let dedup_key = src.canonical_dedup_key(&outcome.canonical_rel);
+        let arc_bytes: Arc<[u8]> = Arc::from(new_bytes.to_vec());
+
+        self.cache.put(
+            norm_vpath.clone(),
+            dedup_key,
+            outcome.etag.clone(),
+            fmt,
+            outcome.stamp.clone(),
+            arc_bytes,
+        );
+        let meta = SourceFileMeta {
+            source_id: src.id().to_string(),
+            rel_path: outcome.canonical_rel,
+            virtual_path: norm_vpath.clone(),
+            stamp: outcome.stamp,
+            mtime_ns: outcome.mtime_ns,
+        };
+        self.inspect_runs.fetch_add(1, Ordering::Relaxed);
+        let indexed = build_indexed_file(&meta, new_bytes, outcome.etag.clone(), fmt);
+        self.index.upsert_entry(indexed);
+        let _ = self.index.flush();
+
+        let _ = self.events_tx.send(HubEvent::Fs(FsEvent {
+            kind: "modified".to_string(),
+            paths: vec![norm_vpath],
+        }));
+
+        Ok(outcome.etag)
+    }
+
+    /// Low-level atomic save after exposure + schema-on-write + MutationGate checks have passed.
+    /// Callers should route through `ops::mutate::execute` rather than calling this directly.
+    pub(crate) fn save_file_checked(
+        &self,
+        virtual_path: &str,
+        bytes: &[u8],
+        overwrite: bool,
+    ) -> Result<(String, bool, String, String), WorkspaceError> {
+        if self.read_only {
+            return Err(WorkspaceError::ReadOnly);
+        }
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            return Err(WorkspaceError::TooLarge(bytes.len() as u64));
+        }
+        let (src, rel, norm_vpath) = self.resolve_source_and_rel(virtual_path)?;
+        if !src.caps().writable {
+            return Err(WorkspaceError::AccessDenied(format!(
+                "source '{}' is read-only",
+                src.id()
+            )));
+        }
+
+        // Write + post-rename stamp returned atomically under source write_lock.
+        let outcome = src.save_atomic(&rel, bytes, overwrite)?;
+
+        let fmt = detect_format_for_file(&norm_vpath, bytes);
+        let fmt_str = if fmt == ffi::STURY_FORMAT_JSON && ffi::is_ndjson_path(&norm_vpath) {
+            "ndjson".to_string()
+        } else {
+            ffi::format_name(fmt).to_string()
+        };
+
+        let dedup_key = src.canonical_dedup_key(&outcome.canonical_rel);
+        let arc_bytes: Arc<[u8]> = Arc::from(bytes.to_vec());
+        self.cache.put(
+            norm_vpath.clone(),
+            dedup_key,
+            outcome.etag.clone(),
+            fmt,
+            outcome.stamp.clone(),
+            arc_bytes,
+        );
+        let meta = SourceFileMeta {
+            source_id: src.id().to_string(),
+            rel_path: outcome.canonical_rel,
+            virtual_path: norm_vpath.clone(),
+            stamp: outcome.stamp,
+            mtime_ns: outcome.mtime_ns,
+        };
+        self.inspect_runs.fetch_add(1, Ordering::Relaxed);
+        let indexed = build_indexed_file(&meta, bytes, outcome.etag.clone(), fmt);
+        self.index.upsert_entry(indexed);
+        let _ = self.index.flush();
+
+        let _ = self.events_tx.send(HubEvent::Fs(FsEvent {
+            kind: if outcome.created { "created" } else { "modified" }.to_string(),
+            paths: vec![norm_vpath.clone()],
+        }));
+
+        Ok((norm_vpath, outcome.created, fmt_str, outcome.etag))
+    }
+
+    // ---- Catalog, Search, and Indexing
+
+    pub fn list_files(&self) -> Result<Vec<FileEntry>, WorkspaceError> {
+        let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        self.index.visit_entries(&mut |e| {
+            let (access, _) =
+                cfg.evaluate_access(&e.path, &e.source_id, &e.rel_path, self.read_only);
+            let editable = !self.read_only
+                && access == AccessLevel::ReadWrite
+                && e.format_id != ffi::STURY_FORMAT_UNKNOWN;
+            out.push(FileEntry {
+                path: e.path.clone(),
+                source_id: e.source_id.clone(),
+                format: e.format.clone(),
+                format_id: e.format_id,
+                size: e.size,
+                mtime: e.mtime,
+                editable,
+                access,
+                is_binary: e.is_binary,
+                is_tabular: e.is_tabular,
+                row_count: e.row_count,
+                sheets_count: e.sheets_count,
+                tables_count: e.tables_count,
+                has_formulas: e.has_formulas,
+            });
+        });
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(out)
+    }
+
+    pub fn search(
+        &self,
+        query: &str,
+        limit: usize,
+        include_excluded: bool,
+    ) -> Vec<SearchResultItem> {
+        let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+        let raw = self.index.search(query, limit.saturating_mul(2).max(32));
+        let mut out = Vec::new();
+        for hit in raw {
+            let rel = if hit.source_id == "primary" {
+                hit.path.as_str()
+            } else {
+                hit.path
+                    .strip_prefix(&format!("{}/", hit.source_id))
+                    .unwrap_or(&hit.path)
+            };
+            let (access, _) =
+                cfg.evaluate_access(&hit.path, &hit.source_id, rel, self.read_only);
+            if !include_excluded && access == AccessLevel::Excluded {
+                continue;
+            }
+            out.push(SearchResultItem {
+                kind: hit.kind,
+                path: hit.path,
+                source_id: hit.source_id,
+                format: hit.format,
+                name: hit.name,
+                sheet: hit.sheet,
+                table: hit.table,
+                access,
+            });
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out
+    }
+
+    pub fn sync_source(&self, source_id: &str) -> Result<SourceInfo, WorkspaceError> {
+        let _sync_guard = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let src = {
+            let srcs = self.sources.read().unwrap_or_else(|e| e.into_inner());
+            srcs.iter()
+                .find(|s| s.id() == source_id)
+                .cloned()
+                .ok_or_else(|| {
+                    WorkspaceError::NotFound(format!("source '{source_id}' not found"))
+                })?
+        };
+
+        let walked = src.walk_files()?;
+        let mut live_paths = HashSet::with_capacity(walked.len());
+        let mut to_upsert = Vec::new();
+        let mut to_cache = Vec::new();
+
+        for meta in walked {
+            live_paths.insert(meta.virtual_path.clone());
+            if let Some(existing) = self.index.get_entry(&meta.virtual_path)
+                && existing.matches_stamp(&meta.stamp, meta.mtime_ns)
+                && existing.inspect.is_some()
+            {
+                // Unchanged — skip disk read and re-inspect!
+                continue;
+            }
+
+            let Ok((canon_rel, bytes, stamp, mtime_ns)) = src.read_object(&meta.rel_path) else {
+                continue;
+            };
+            let etag = compute_etag(&bytes);
+            let fmt = detect_format_for_file(&meta.virtual_path, &bytes);
+            let effective_meta = SourceFileMeta {
+                source_id: meta.source_id,
+                rel_path: canon_rel.clone(),
+                virtual_path: meta.virtual_path.clone(),
+                stamp: stamp.clone(),
+                mtime_ns,
+            };
+            self.inspect_runs.fetch_add(1, Ordering::Relaxed);
+            let indexed = build_indexed_file(&effective_meta, &bytes, etag.clone(), fmt);
+            let dedup_key = src.canonical_dedup_key(&canon_rel);
+            to_cache.push((
+                meta.virtual_path,
+                dedup_key,
+                etag,
+                fmt,
+                stamp,
+                Arc::<[u8]>::from(bytes),
+            ));
+            to_upsert.push(indexed);
+        }
+
+        // Guard against resurrection if source was removed concurrently before committing.
+        if !self.is_source_active(source_id) {
+            return Err(WorkspaceError::NotFound(format!(
+                "source '{source_id}' not found"
+            )));
+        }
+
+        for (vpath, dedup_key, etag, fmt, stamp, bytes) in to_cache {
+            self.cache.put(vpath, dedup_key, etag, fmt, stamp, bytes);
+        }
+        for indexed in to_upsert {
+            self.index.upsert_entry(indexed);
+        }
+
+        // Remove deleted files belonging to this source
+        let mut stale_paths = Vec::new();
+        self.index.visit_entries(&mut |entry| {
+            if entry.source_id == source_id && !live_paths.contains(&entry.path) {
+                stale_paths.push(entry.path.clone());
+            }
+        });
+        for p in stale_paths {
+            self.index.remove_entry(&p);
+            self.cache.invalidate(&p);
+        }
+
+        let _ = self.index.flush();
+        let synced_at = now_millis();
+        {
+            let mut times = self
+                .source_sync_times
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            times.insert(source_id.to_string(), synced_at);
+        }
+
+        let _ = self.events_tx.send(HubEvent::Fs(FsEvent {
+            kind: "sync".to_string(),
+            paths: vec![source_id.to_string()],
+        }));
+
+        self.get_source_info(source_id)
+            .ok_or_else(|| WorkspaceError::NotFound(format!("source '{source_id}' not found")))
+    }
+
+    pub fn sync_all_sources(&self) -> Result<Vec<SourceInfo>, WorkspaceError> {
+        let ids: Vec<String> = {
+            let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+            let srcs = self.sources.read().unwrap_or_else(|e| e.into_inner());
+            srcs.iter()
+                .filter(|s| {
+                    !cfg.sources
+                        .iter()
+                        .find(|c| c.id == s.id())
+                        .is_some_and(|c| c.paused)
+                })
+                .map(|s| s.id().to_string())
+                .collect()
+        };
+
+        for id in ids {
+            let _ = self.sync_source(&id)?;
+        }
+        Ok(self.list_sources_info())
+    }
+
+    // ---- Source Management
+
+    fn build_source_info(
+        &self,
+        sc: &SourceConfig,
+        mounted: Option<&Arc<dyn Source>>,
+        auto_sync: bool,
+        file_count: usize,
+        fmt_map: Option<HashMap<String, usize>>,
+        last_synced_at: Option<u64>,
+    ) -> SourceInfo {
+        let mut fmts: Vec<(String, usize)> = fmt_map
+            .map(|m| m.into_iter().collect())
+            .unwrap_or_default();
+        fmts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let top_formats: Vec<String> = fmts.into_iter().take(5).map(|(k, _)| k).collect();
+
+        SourceInfo {
+            id: sc.id.clone(),
+            name: mounted
+                .map(|m| m.name().to_string())
+                .unwrap_or_else(|| sc.name.clone()),
+            kind: mounted.map(|m| m.kind()).unwrap_or(sc.kind),
+            path: mounted
+                .map(|m| m.display_path())
+                .unwrap_or_else(|| sc.path.clone()),
+            paused: sc.paused,
+            status: if sc.paused { "paused" } else { "active" }.to_string(),
+            schema: sc.schema.clone(),
+            is_primary: sc.id == "primary",
+            file_count,
+            formats: top_formats,
+            last_synced_at,
+            watching: self.watcher_active
+                && auto_sync
+                && !sc.paused
+                && mounted.is_some_and(|m| m.caps().watchable),
+        }
+    }
+
+    pub fn get_source_info(&self, id: &str) -> Option<SourceInfo> {
+        let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+        let sc = cfg.sources.iter().find(|s| s.id == id)?.clone();
+        let auto_sync = cfg.auto_sync;
+        drop(cfg);
+
+        let mounted = {
+            let srcs = self.sources.read().unwrap_or_else(|e| e.into_inner());
+            srcs.iter().find(|s| s.id() == id).cloned()
+        };
+        let last_synced_at = {
+            let times = self
+                .source_sync_times
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            times.get(id).copied()
+        };
+
+        let mut count = 0usize;
+        let mut fmt_counts: HashMap<String, usize> = HashMap::new();
+        self.index.visit_entries(&mut |e| {
+            if e.source_id == id {
+                count += 1;
+                let base = e
+                    .format
+                    .split(':')
+                    .next()
+                    .unwrap_or(&e.format)
+                    .to_ascii_uppercase();
+                *fmt_counts.entry(base).or_insert(0) += 1;
+            }
+        });
+
+        Some(self.build_source_info(
+            &sc,
+            mounted.as_ref(),
+            auto_sync,
+            count,
+            Some(fmt_counts),
+            last_synced_at,
+        ))
+    }
+
+    fn list_sources_info_filtered(&self, exclude_excluded: bool) -> Vec<SourceInfo> {
+        let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+        let srcs = self.sources.read().unwrap_or_else(|e| e.into_inner());
+        let times = self
+            .source_sync_times
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        let mut fmt_counts: HashMap<String, HashMap<String, usize>> = HashMap::new();
+        self.index.visit_entries(&mut |e| {
+            if exclude_excluded {
+                let (access, _) =
+                    cfg.evaluate_access(&e.path, &e.source_id, &e.rel_path, self.read_only);
+                if access == AccessLevel::Excluded {
+                    return;
+                }
+            }
+            *counts.entry(e.source_id.clone()).or_insert(0) += 1;
+            let base = e
+                .format
+                .split(':')
+                .next()
+                .unwrap_or(&e.format)
+                .to_ascii_uppercase();
+            *fmt_counts
+                .entry(e.source_id.clone())
+                .or_default()
+                .entry(base)
+                .or_insert(0) += 1;
+        });
+
+        cfg.sources
+            .iter()
+            .map(|sc| {
+                let mounted = srcs.iter().find(|s| s.id() == sc.id);
+                self.build_source_info(
+                    sc,
+                    mounted,
+                    cfg.auto_sync,
+                    counts.get(&sc.id).copied().unwrap_or(0),
+                    fmt_counts.remove(&sc.id),
+                    times.get(&sc.id).copied(),
+                )
+            })
+            .collect()
+    }
+
+    pub fn list_sources_info(&self) -> Vec<SourceInfo> {
+        self.list_sources_info_filtered(false)
+    }
+
+    pub fn list_sources_info_for_mcp(&self) -> Vec<SourceInfo> {
+        self.list_sources_info_filtered(true)
+    }
+
+    fn canonical_state_dir(&self) -> PathBuf {
+        if let Ok(c) = fs::canonicalize(&self.state_dir) {
+            return c;
+        }
+        if let Some(parent) = self.state_dir.parent()
+            && let Some(name) = self.state_dir.file_name()
+            && let Ok(cp) = fs::canonicalize(parent)
+        {
+            return cp.join(name);
+        }
+        self.state_dir.clone()
+    }
+
+    pub fn add_local_source(
+        &self,
+        raw_path: &str,
+        name: Option<String>,
+        requested_id: Option<String>,
+        schema: Option<String>,
+    ) -> Result<SourceInfo, WorkspaceError> {
+        if self.read_only {
+            return Err(WorkspaceError::ReadOnly);
+        }
+        let trimmed_path = raw_path.trim();
+        if trimmed_path.is_empty() {
+            return Err(WorkspaceError::InvalidSource(
+                "directory path cannot be empty".to_string(),
+            ));
+        }
+
+        let expanded = expand_tilde(trimmed_path);
+        let canon = fs::canonicalize(&expanded).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                WorkspaceError::InvalidSource(format!("directory not found: {trimmed_path}"))
+            } else {
+                WorkspaceError::InvalidSource(format!(
+                    "cannot access directory '{trimmed_path}': {e}"
+                ))
+            }
+        })?;
+        if !canon.is_dir() {
+            return Err(WorkspaceError::InvalidSource(format!(
+                "path is not a directory: {trimmed_path}"
+            )));
+        }
+        if is_disallowed_mount_dir_name(&canon) {
+            return Err(WorkspaceError::InvalidSource(format!(
+                "refusing to mount hidden or ignored directory: {}",
+                canon.display()
+            )));
+        }
+
+        let canon_state = self.canonical_state_dir();
+        if canon.starts_with(&canon_state) || canon_state.starts_with(&canon) {
+            return Err(WorkspaceError::InvalidSource(
+                "cannot mount a directory overlapping the workspace state directory".to_string(),
+            ));
+        }
+
+        let dir_basename = canon
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "folder".to_string());
+        let display_name = name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| dir_basename.clone());
+
+        let id = {
+            let _cfg_guard = self
+                .config_write_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+
+            let id = match requested_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(explicit) => {
+                    validate_source_id(explicit)?;
+                    explicit.to_string()
+                }
+                None => {
+                    let base_slug = slugify_source_id(&display_name);
+                    self.pick_unique_slug(&base_slug)
+                }
+            };
+
+            let mut next_cfg = self.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+            if next_cfg.sources.iter().any(|s| s.id == id) {
+                return Err(WorkspaceError::InvalidSource(format!(
+                    "source id '{id}' already exists"
+                )));
+            }
+            {
+                let srcs = self.sources.read().unwrap_or_else(|e| e.into_inner());
+                for s in srcs.iter() {
+                    if let Some(existing_root) = s.root_path()
+                        && (canon.starts_with(existing_root) || existing_root.starts_with(&canon))
+                    {
+                        return Err(WorkspaceError::InvalidSource(format!(
+                            "directory '{}' overlaps already mounted source '{}'",
+                            canon.display(),
+                            s.id()
+                        )));
+                    }
+                }
+            }
+            if self.primary_root.join(&id).exists() {
+                return Err(WorkspaceError::InvalidSource(format!(
+                    "source id '{id}' collides with an existing entry in the primary workspace"
+                )));
+            }
+
+            let local_src: Arc<dyn Source> =
+                Arc::new(LocalSource::open(id.clone(), display_name.clone(), &canon)?);
+            let source_cfg = SourceConfig {
+                id: id.clone(),
+                name: display_name,
+                kind: SourceKind::Local,
+                path: canon.display().to_string(),
+                paused: false,
+                schema: schema
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                options: Value::Null,
+            };
+
+            next_cfg.sources.push(source_cfg);
+            next_cfg.save(&self.state_dir).map_err(WorkspaceError::Io)?;
+
+            {
+                let mut srcs = self.sources.write().unwrap_or_else(|e| e.into_inner());
+                srcs.push(local_src);
+            }
+            {
+                let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+                *cfg = next_cfg;
+            }
+            self.refresh_watched_roots();
+            id
+        };
+
+        self.sync_source(&id)
+    }
+
+    fn pick_unique_slug(&self, base: &str) -> String {
+        let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+        let is_taken = |cand: &str| {
+            cand == "primary"
+                || cfg.sources.iter().any(|s| s.id == cand)
+                || self.primary_root.join(cand).exists()
+        };
+        if !is_taken(base) {
+            return base.to_string();
+        }
+        for i in 2..=999 {
+            let cand = format!("{base}-{i}");
+            if !is_taken(&cand) {
+                return cand;
+            }
+        }
+        format!("{base}-{}", now_millis() % 100_000)
+    }
+
+    pub fn remove_source(&self, id: &str) -> Result<(), WorkspaceError> {
+        if self.read_only {
+            return Err(WorkspaceError::ReadOnly);
+        }
+        if id == "primary" {
+            return Err(WorkspaceError::InvalidSource(
+                "cannot remove the primary workspace source".to_string(),
+            ));
+        }
+
+        {
+            let _cfg_guard = self
+                .config_write_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut next_cfg = self.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let before = next_cfg.sources.len();
+            next_cfg.sources.retain(|s| s.id != id);
+            if next_cfg.sources.len() == before {
+                return Err(WorkspaceError::NotFound(format!("source '{id}' not found")));
+            }
+            next_cfg.save(&self.state_dir).map_err(WorkspaceError::Io)?;
+            {
+                let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+                *cfg = next_cfg;
+            }
+            {
+                let mut srcs = self.sources.write().unwrap_or_else(|e| e.into_inner());
+                srcs.retain(|s| s.id() != id);
+            }
+            {
+                let mut times = self
+                    .source_sync_times
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                times.remove(id);
+            }
+            self.refresh_watched_roots();
+        }
+
+        // Purge index and warm cache under sync_lock so concurrent sync_source / watcher
+        // cannot resurrect entries from a removed source.
+        {
+            let _sync_guard = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.is_source_active(id) {
+                self.index.remove_source_entries(id);
+                let _ = self.index.flush();
+                self.cache.invalidate_prefix(&format!("{id}/"));
+            }
+        }
+
+        let _ = self.events_tx.send(HubEvent::Fs(FsEvent {
+            kind: "source_removed".to_string(),
+            paths: vec![id.to_string()],
+        }));
+        Ok(())
+    }
+
+    pub fn set_source_paused(
+        &self,
+        id: &str,
+        paused: Option<bool>,
+    ) -> Result<SourceInfo, WorkspaceError> {
+        self.mutate_config(|next_cfg| {
+            let Some(src) = next_cfg.sources.iter_mut().find(|s| s.id == id) else {
+                return Err(WorkspaceError::NotFound(format!("source '{id}' not found")));
+            };
+            src.paused = paused.unwrap_or(!src.paused);
+            Ok(())
+        })?;
+        self.refresh_watched_roots();
+        self.get_source_info(id)
+            .ok_or_else(|| WorkspaceError::NotFound(format!("source '{id}' not found")))
+    }
+
+    // ---- Exposure Rules Management
+
+    pub fn list_rules(&self) -> Vec<ExposureRule> {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .rules
+            .clone()
+    }
+
+    pub fn add_rule(
+        &self,
+        pattern: String,
+        source: Option<String>,
+        access: AccessLevel,
+        schema: Option<String>,
+    ) -> Result<ExposureRule, WorkspaceError> {
+        if self.read_only {
+            return Err(WorkspaceError::ReadOnly);
+        }
+        let pat = pattern.trim().to_string();
+        validate_glob_pattern(&pat).map_err(WorkspaceError::InvalidSource)?;
+        let src_scope = source
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "*")
+            .map(ToOwned::to_owned);
+        let rule = ExposureRule {
+            id: format!(
+                "rule-{}-{}",
+                now_millis(),
+                self.activity_seq.fetch_add(1, Ordering::Relaxed)
+            ),
+            pattern: pat.clone(),
+            source_id: src_scope,
+            access,
+            schema: schema
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        };
+
+        self.mutate_config(|next_cfg| {
+            if is_exact_path_pattern(&pat) {
+                next_cfg.rules.insert(0, rule.clone());
+            } else if !(pat == "**/*" && rule.source_id.is_none())
+                && let Some(pos) = next_cfg
+                    .rules
+                    .iter()
+                    .position(|r| r.pattern.trim() == "**/*" && r.effective_source_id().is_none())
+            {
+                next_cfg.rules.insert(pos, rule.clone());
+            } else {
+                next_cfg.rules.push(rule.clone());
+            }
+            Ok(rule)
+        })
+    }
+
+    pub fn update_rule(
+        &self,
+        id: &str,
+        pattern: Option<String>,
+        source: Option<Option<String>>,
+        access: Option<AccessLevel>,
+        schema: Option<Option<String>>,
+    ) -> Result<ExposureRule, WorkspaceError> {
+        self.mutate_config(|next_cfg| {
+            let Some(rule) = next_cfg.rules.iter_mut().find(|r| r.id == id) else {
+                return Err(WorkspaceError::NotFound(format!("rule '{id}' not found")));
+            };
+            if let Some(p) = pattern {
+                let trimmed = p.trim();
+                validate_glob_pattern(trimmed).map_err(WorkspaceError::InvalidSource)?;
+                rule.pattern = trimmed.to_string();
+            }
+            if let Some(opt_src) = source {
+                rule.source_id = opt_src
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "*")
+                    .map(ToOwned::to_owned);
+            }
+            if let Some(a) = access {
+                rule.access = a;
+            }
+            if let Some(sch) = schema {
+                rule.schema = sch.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            }
+            rule.normalize_source_fields();
+            Ok(rule.clone())
+        })
+    }
+
+    pub fn delete_rule(&self, id: &str) -> Result<(), WorkspaceError> {
+        self.mutate_config(|next_cfg| {
+            let before = next_cfg.rules.len();
+            next_cfg.rules.retain(|r| r.id != id);
+            if next_cfg.rules.len() == before {
+                return Err(WorkspaceError::NotFound(format!("rule '{id}' not found")));
+            }
+            Ok(())
+        })
+    }
+
+    // ---- Saved Queries Management
+
+    pub fn list_saved_queries(&self) -> Vec<SavedQuery> {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .saved_queries
+            .clone()
+    }
+
+    pub fn create_saved_query(
+        &self,
+        name: String,
+        lang: String,
+        expr: String,
+        file: Option<String>,
+        description: Option<String>,
+    ) -> Result<SavedQuery, WorkspaceError> {
+        if self.read_only {
+            return Err(WorkspaceError::ReadOnly);
+        }
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() {
+            return Err(WorkspaceError::InvalidSource(
+                "query name cannot be empty".to_string(),
+            ));
+        }
+        let norm_lang = lang.trim().to_ascii_lowercase();
+        if !is_valid_query_lang(&norm_lang) {
+            return Err(WorkspaceError::InvalidSource(format!(
+                "invalid query lang '{lang}' (expected jq, sql, jsonpath, xpath, or css)"
+            )));
+        }
+        if expr.trim().is_empty() {
+            return Err(WorkspaceError::InvalidSource(
+                "query expr cannot be empty".to_string(),
+            ));
+        }
+        let query = SavedQuery {
+            id: format!(
+                "query-{}-{}",
+                now_millis(),
+                self.activity_seq.fetch_add(1, Ordering::Relaxed)
+            ),
+            name: trimmed_name.to_string(),
+            lang: norm_lang,
+            expr,
+            file: file
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            description: description.unwrap_or_default().trim().to_string(),
+            updated_at: now_iso8601(),
+        };
+
+        self.mutate_config(|next_cfg| {
+            next_cfg.saved_queries.push(query.clone());
+            Ok(query)
+        })
+    }
+
+    pub fn update_saved_query(
+        &self,
+        id: &str,
+        name: Option<String>,
+        lang: Option<String>,
+        expr: Option<String>,
+        file: Option<Option<String>>,
+        description: Option<String>,
+    ) -> Result<SavedQuery, WorkspaceError> {
+        self.mutate_config(|next_cfg| {
+            let Some(q) = next_cfg.saved_queries.iter_mut().find(|q| q.id == id) else {
+                return Err(WorkspaceError::NotFound(format!(
+                    "saved query '{id}' not found"
+                )));
+            };
+            if let Some(n) = name {
+                let trimmed = n.trim();
+                if trimmed.is_empty() {
+                    return Err(WorkspaceError::InvalidSource(
+                        "query name cannot be empty".to_string(),
+                    ));
+                }
+                q.name = trimmed.to_string();
+            }
+            if let Some(l) = lang {
+                let norm = l.trim().to_ascii_lowercase();
+                if !is_valid_query_lang(&norm) {
+                    return Err(WorkspaceError::InvalidSource(format!(
+                        "invalid query lang '{l}' (expected jq, sql, jsonpath, xpath, or css)"
+                    )));
+                }
+                q.lang = norm;
+            }
+            if let Some(e) = expr {
+                if e.trim().is_empty() {
+                    return Err(WorkspaceError::InvalidSource(
+                        "query expr cannot be empty".to_string(),
+                    ));
+                }
+                q.expr = e;
+            }
+            if let Some(f) = file {
+                q.file = f.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            }
+            if let Some(d) = description {
+                q.description = d.trim().to_string();
+            }
+            q.updated_at = now_iso8601();
+            Ok(q.clone())
+        })
+    }
+
+    pub fn delete_saved_query(&self, id: &str) -> Result<(), WorkspaceError> {
+        self.mutate_config(|next_cfg| {
+            let before = next_cfg.saved_queries.len();
+            next_cfg.saved_queries.retain(|q| q.id != id);
+            if next_cfg.saved_queries.len() == before {
+                return Err(WorkspaceError::NotFound(format!(
+                    "saved query '{id}' not found"
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    // ---- MCP Config Management
+
+    pub fn update_mcp_config(
+        &self,
+        auto_sync: Option<bool>,
+        enabled_tools: Option<Vec<String>>,
+    ) -> Result<HubConfig, WorkspaceError> {
+        let updated = self.mutate_config(|next_cfg| {
+            if let Some(as_flag) = auto_sync {
+                next_cfg.auto_sync = as_flag;
+            }
+            if let Some(tools) = enabled_tools {
+                let mut valid = Vec::new();
+                for t in tools {
+                    if !is_known_mcp_tool(&t) {
+                        return Err(WorkspaceError::InvalidSource(format!(
+                            "unknown MCP tool: {t}"
+                        )));
+                    }
+                    if !valid.contains(&t) {
+                        valid.push(t);
+                    }
+                }
+                next_cfg.mcp.enabled_tools = valid;
+            }
+            Ok(next_cfg.clone())
+        })?;
+        if let Some(as_flag) = auto_sync {
+            self.watcher_shared
+                .auto_sync
+                .store(as_flag, Ordering::Relaxed);
+        }
+        Ok(updated)
+    }
+
+    // ---- Activity Logging
+
+    pub fn record_activity(
+        &self,
+        actor: impl Into<String>,
+        tool: impl Into<String>,
+        target: Option<String>,
+        summary: impl Into<String>,
+        status: impl Into<String>,
+        elapsed_ms: f64,
+    ) -> ActivityEntry {
+        let ts = now_millis();
+        let seq = self.activity_seq.fetch_add(1, Ordering::Relaxed);
+        let entry = ActivityEntry {
+            id: format!("act-{ts}-{seq}"),
+            timestamp: ts,
+            actor: actor.into(),
+            tool: tool.into(),
+            target,
+            summary: summary.into(),
+            status: status.into(),
+            elapsed_ms: (elapsed_ms * 100.0).round() / 100.0,
+        };
+        self.index.record_activity(entry.clone());
+        let _ = self.events_tx.send(HubEvent::Activity(entry.clone()));
+        entry
+    }
+
+    pub fn list_activity(&self, limit: usize) -> Vec<ActivityEntry> {
+        self.index.list_activity(limit)
+    }
+}
+
+fn create_multi_watcher(
+    shared: Arc<WatcherShared>,
+    work_tx: mpsc::Sender<WatcherTask>,
+) -> notify::Result<RecommendedWatcher> {
+    notify::recommended_watcher(move |res: notify::Result<Event>| {
+        if !shared.auto_sync.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(ev) = res else {
+            return;
+        };
+        let roots = shared
+            .watched_roots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let kind = format!("{:?}", ev.kind).to_ascii_lowercase();
+
+        let mut by_source: HashMap<String, Vec<String>> = HashMap::new();
+        for p in &ev.paths {
+            for (src_id, root) in &roots {
+                if let Ok(rel) = p.strip_prefix(root) {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    if rel_str.is_empty() || rel_str.split('/').any(is_disallowed_segment) {
+                        continue;
+                    }
+                    let vpath = if src_id == "primary" {
+                        rel_str
+                    } else {
+                        format!("{src_id}/{rel_str}")
+                    };
+                    let list = by_source.entry(src_id.clone()).or_default();
+                    if !list.contains(&vpath) {
+                        list.push(vpath);
+                    }
+                    break;
+                }
+            }
+        }
+
+        for (source_id, virtual_paths) in by_source {
+            if !virtual_paths.is_empty() {
+                let _ = work_tx.send(WatcherTask {
+                    kind: kind.clone(),
+                    source_id,
+                    virtual_paths,
+                });
+            }
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_watcher_worker(
+    rx: mpsc::Receiver<WatcherTask>,
+    index: Arc<dyn IndexStore>,
+    cache: Arc<WarmFileCache>,
+    sources: Arc<RwLock<Vec<Arc<dyn Source>>>>,
+    events_tx: broadcast::Sender<HubEvent>,
+    inspect_runs: Arc<AtomicU64>,
+    sync_lock: Arc<Mutex<()>>,
+    shared: Arc<WatcherShared>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("stury-hub-watcher".into())
+        .spawn(move || {
+            while let Ok(task) = rx.recv() {
+                if !shared.auto_sync.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let _sync_guard = sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let is_active = sources
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|s| s.id() == task.source_id);
+                if !is_active {
+                    continue;
+                }
+                let root_opt = {
+                    let roots = shared.watched_roots.read().unwrap_or_else(|e| e.into_inner());
+                    roots
+                        .iter()
+                        .find(|(id, _)| id == &task.source_id)
+                        .map(|(_, p)| p.clone())
+                };
+                let Some(root) = root_opt else {
+                    continue;
+                };
+
+                let mut index_changed = false;
+                for vpath in &task.virtual_paths {
+                    let rel = if task.source_id == "primary" {
+                        vpath.as_str()
+                    } else {
+                        vpath
+                            .strip_prefix(&format!("{}/", task.source_id))
+                            .unwrap_or(vpath.as_str())
+                    };
+                    let abs_candidate = root.join(rel);
+                    if !abs_candidate.exists() {
+                        cache.invalidate(vpath);
+                        let prefix = format!("{vpath}/");
+                        cache.invalidate_prefix(&prefix);
+                        if index.remove_entry(vpath) {
+                            index_changed = true;
+                        }
+                        if index.remove_prefix_entries(&prefix) > 0 {
+                            index_changed = true;
+                        }
+                        continue;
+                    }
+                    let Ok(canon) = fs::canonicalize(&abs_candidate) else {
+                        cache.invalidate(vpath);
+                        continue;
+                    };
+                    let Ok(canon_rel) = canon.strip_prefix(&root) else {
+                        continue;
+                    };
+                    if !path_segments_allowed(canon_rel) || !canon.is_file() {
+                        continue;
+                    }
+                    let canon_rel_str = canon_rel.to_string_lossy().replace('\\', "/");
+                    let canon_vpath = if task.source_id == "primary" {
+                        canon_rel_str.clone()
+                    } else {
+                        format!("{}/{canon_rel_str}", task.source_id)
+                    };
+                    let Ok(fmeta) = fs::metadata(&canon) else {
+                        continue;
+                    };
+                    let (stamp, mtime_ns) = stamp_from_metadata(&fmeta);
+
+                    // Only invalidate warm cache if ObjectStamp actually changed!
+                    cache.invalidate_if_stale(vpath, &stamp);
+                    if canon_vpath != *vpath {
+                        cache.invalidate_if_stale(&canon_vpath, &stamp);
+                    }
+
+                    if let Some(existing) = index.get_entry(&canon_vpath)
+                        && existing.matches_stamp(&stamp, mtime_ns)
+                        && existing.inspect.is_some()
+                    {
+                        continue;
+                    }
+
+                    if let Ok((bytes, read_stamp, read_mtime_ns)) = read_bounded_with_stamp(&canon) {
+                        // Re-check source active before committing
+                        let still_active = sources
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .iter()
+                            .any(|s| s.id() == task.source_id);
+                        if !still_active {
+                            break;
+                        }
+                        let etag = compute_etag(&bytes);
+                        let fmt = detect_format_for_file(&canon_vpath, &bytes);
+                        let meta = SourceFileMeta {
+                            source_id: task.source_id.clone(),
+                            rel_path: canon_rel_str,
+                            virtual_path: canon_vpath,
+                            stamp: read_stamp,
+                            mtime_ns: read_mtime_ns,
+                        };
+                        inspect_runs.fetch_add(1, Ordering::Relaxed);
+                        let built = build_indexed_file(&meta, &bytes, etag, fmt);
+                        index.upsert_entry(built);
+                        index_changed = true;
+                    }
+                }
+
+                if index_changed {
+                    let _ = index.flush();
+                }
+
+                let _ = events_tx.send(HubEvent::Fs(FsEvent {
+                    kind: task.kind,
+                    paths: task.virtual_paths,
+                }));
+            }
+        });
+}

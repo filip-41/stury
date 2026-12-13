@@ -1,0 +1,354 @@
+@import "tailwindcss";
+
+@theme {
+  /* Core Stitch Dark Slate & Cyan Palette */
+  --color-brand-cyan: #04F2F6;
+  --color-primary: #04F2F6;
+  --color-on-primary: #081C20;
+  --color-primary-container: #123842;
+  --color-on-primary-container: #A8F8FA;
+
+  --color-secondary: #818CF8;
+  --color-on-secondary: #0F1224;
+  --color-secondary-container: #262B4D;
+  --color-on-secondary-container: #E0E7FF;
+
+  --color-surface: #141923;
+  --color-surface-container-low: #1B2230;
+  --color-surface-container: #222B3B;
+  --color-surface-container-high: #2B364A;
+  --color-surface-container-highest: #354259;
+
+  --color-on-surface: #F1F5F9;
+  --color-on-surface-variant: #94A3B8;
+  --color-outline: #475569;
+  --color-outline-variant: #283347;
+
+  --color-success: #34D399;
+  --color-on-success: #052E1E;
+  --color-success-container: #12382D;
+  --color-on-success-container: #A7F3D0;
+
+  --color-warning: #FBBF24;
+  --color-on-warning: #2B1D00;
+  --color-warning-container: #3D2E12;
+  --color-on-warning-container: #FDE68A;
+
+  --color-error: #FB7185;
+  --color-on-error: #3B0812;
+  --color-error-container: #471923;
+  --color-on-error-container: #FECDD3;
+
+  /* Typography Families (with clean offline fallbacks) */
+  --font-display: "Inter", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-headline: "Inter", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-title: "Inter", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-body: "Inter", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-label: "Inter", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+
+  /* Stitch Type Scale */
+  --text-headline-lg: 24px;
+  --text-headline-lg--line-height: 30px;
+  --text-headline-lg--letter-spacing: -0.4px;
+
+  --text-headline-md: 16px;
+  --text-headline-md--line-height: 22px;
+  --text-headline-md--letter-spacing: -0.15px;
+
+  --text-title-md: 15px;
+  --text-title-md--line-height: 22px;
+
+  --text-body-md: 14px;
+  --text-body-md--line-height: 20px;
+
+  --text-body-sm: 13px;
+  --text-body-sm--line-height: 18px;
+
+  --text-label-lg: 13px;
+  --text-label-lg--line-height: 18px;
+  --text-label-lg--letter-spacing: 0.05px;
+
+  --text-label-sm: 12px;
+  --text-label-sm--line-height: 16px;
+  --text-label-sm--letter-spacing: 0.15px;
+
+  --text-mono-md: 13px;
+  --text-mono-md--line-height: 18px;
+
+  --text-mono-sm: 12px;
+  --text-mono-sm--line-height: 16px;
+
+  /* Stitch Gutters */
+  --spacing-gutter-xs: 4px;
+  --spacing-gutter-sm: 8px;
+  --spacing-gutter-md: 16px;
+  --spacing-gutter-lg: 24px;
+  --spacing-gutter-xl: 32px;
+
+  /* Border Radii */
+  --radius-xs: 3px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+
+  /* Motion */
+  --ease-state-change: cubic-bezier(0.16, 1, 0.3, 1);
+  --transition-duration-state-change: 160ms;
+}
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  body {
+    font-family: var(--font-body);
+    background-color: var(--color-surface);
+    color: var(--color-on-surface);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    overflow: hidden;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: var(--font-mono);
+  }
+}
+
+/* Dark Slate Scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #2B364A;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #475569;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.pb-safe {
+  padding-bottom: max(0.375rem, env(safe-area-inset-bottom));
+}
+
+/* Linear-grade Micro-Interactions & Keyframes */
+@keyframes sync-ring {
+  0% {
+    transform: scale(1);
+    opacity: 0.75;
+  }
+  70% {
+    transform: scale(2.4);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.4);
+    opacity: 0;
+  }
+}
+
+.animate-sync-ring {
+  animation: sync-ring 2.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+@keyframes row-sweep {
+  0% {
+    background-position: -120% 0;
+  }
+  100% {
+    background-position: 220% 0;
+  }
+}
+
+.is-syncing-row {
+  background-image: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(4, 242, 246, 0.1) 50%,
+    transparent 100%
+  );
+  background-size: 60% 100%;
+  background-repeat: no-repeat;
+  animation: row-sweep 0.85s cubic-bezier(0.16, 1, 0.3, 1) 1;
+}
+
+@keyframes spin-smooth {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.animate-spin-smooth {
+  animation: spin-smooth 0.65s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+@keyframes view-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-view-in {
+  animation: view-in 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-modal-in {
+  animation: modal-in 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-popover-in {
+  animation: popover-in 150ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes drawer-right-in {
+  from {
+    opacity: 0;
+    transform: translateX(16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.animate-drawer-right-in {
+  animation: drawer-right-in 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes drawer-left-in {
+  from {
+    opacity: 0;
+    transform: translateX(-20px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.animate-drawer-left-in {
+  animation: drawer-left-in 210ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-toast-in {
+  animation: toast-in 190ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.animate-shimmer {
+  background: linear-gradient(
+    90deg,
+    rgba(43, 54, 74, 0.35) 25%,
+    rgba(71, 85, 105, 0.45) 50%,
+    rgba(43, 54, 74, 0.35) 75%
+  );
+  background-size: 200% 100%;
+  animation: shimmer 1.3s ease-in-out infinite;
+}
+
+.source-row,
+.connected-source-row {
+  transition:
+    background-color 150ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 150ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.btn-press {
+  transition:
+    background-color 150ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 150ms cubic-bezier(0.16, 1, 0.3, 1),
+    color 150ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 150ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 120ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.btn-press:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-sync-ring,
+  .is-syncing-row,
+  .animate-spin-smooth,
+  .animate-view-in,
+  .animate-modal-in,
+  .animate-popover-in,
+  .animate-drawer-right-in,
+  .animate-drawer-left-in,
+  .animate-toast-in,
+  .animate-shimmer,
+  .source-row,
+  .connected-source-row,
+  .btn-press {
+    animation: none !important;
+    transition: none !important;
+  }
+}

@@ -1,0 +1,427 @@
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
+import type {
+  FileDataResponse,
+  FileEntry,
+  InspectInfo,
+  StagedOp,
+} from '../types';
+import { fetchFileData, inspectFile } from '../api';
+import { invalidateInspectCache } from '../components/Sidebar';
+import { useHub } from './HubContext';
+import { useToast } from './ToastContext';
+
+export type EditorViewMode = 'native' | 'table' | 'preview' | 'convert';
+
+export interface EditorModeIntent {
+  mode: EditorViewMode;
+  nonce: number;
+}
+
+interface EditorContextValue {
+  openTabs: string[];
+  selectedPath: string | null;
+  activeFile: FileEntry | null;
+  canEdit: boolean;
+  inspectInfo: InspectInfo | null;
+  fileData: FileDataResponse | null;
+  fileLoading: boolean;
+  fileError: string | null;
+  activeSheet: string | undefined;
+  activeTable: string | undefined;
+  effectiveSheet: string | undefined;
+  scopeKey: string;
+  offset: number;
+  limit: number;
+  setOffset: (nextOffset: number) => void;
+  stagedOps: StagedOp[];
+  stagedJq: string;
+  stagedBaseEtag: string | null;
+  stagedCount: number;
+  diffOpenNonce: number;
+  editorModeIntent: EditorModeIntent | null;
+  openOrFocusTab: (path: string | null) => boolean;
+  closeTab: (path: string) => void;
+  selectScope: (sheet: string | undefined, table: string | undefined) => boolean;
+  requestEditorMode: (mode: EditorViewMode) => void;
+  consumeEditorModeIntent: () => void;
+  stageOp: (op: StagedOp) => void;
+  unstageOp: (pointer: string) => void;
+  stageJq: (expr: string) => void;
+  clearStaged: () => void;
+  openDiffPreview: () => void;
+  consumeDiffOpenNonce: () => void;
+  handleCommitted: () => void;
+}
+
+const EditorContext = createContext<EditorContextValue | null>(null);
+
+const PAGE_LIMIT = 100;
+
+export function EditorProvider({ children }: { children: ReactNode }) {
+  const { files, reloadNonce, readOnly, loadHubState, bumpReloadNonce } =
+    useHub();
+  const { pushToast } = useToast();
+
+  const [openTabs, setOpenTabs] = useState<string[]>([]);
+  const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [editorModeIntent, setEditorModeIntent] =
+    useState<EditorModeIntent | null>(null);
+  const modeSeqRef = useRef(0);
+  const tabsInitializedRef = useRef(false);
+
+  const [inspectInfo, setInspectInfo] = useState<InspectInfo | null>(null);
+  const [fileData, setFileData] = useState<FileDataResponse | null>(null);
+  const [fileLoading, setFileLoading] = useState(false);
+  const [fileError, setFileError] = useState<string | null>(null);
+  const [activeSheet, setActiveSheet] = useState<string | undefined>(undefined);
+  const [activeTable, setActiveTable] = useState<string | undefined>(undefined);
+  const [offset, setOffset] = useState(0);
+
+  const [stagedOps, setStagedOps] = useState<StagedOp[]>([]);
+  const [stagedJq, setStagedJq] = useState('');
+  const [stagedBaseEtag, setStagedBaseEtag] = useState<string | null>(null);
+  const [diffOpenNonce, setDiffOpenNonce] = useState(0);
+
+  const openTabsRef = useRef(openTabs);
+  openTabsRef.current = openTabs;
+  const selectedPathRef = useRef(selectedPath);
+  selectedPathRef.current = selectedPath;
+  const stagedCount = stagedOps.length + (stagedJq.trim() ? 1 : 0);
+  const stagedCountRef = useRef(stagedCount);
+  stagedCountRef.current = stagedCount;
+
+  const clearStaged = useCallback(() => {
+    setStagedOps([]);
+    setStagedJq('');
+    setStagedBaseEtag(null);
+    setDiffOpenNonce(0);
+  }, []);
+
+  const confirmDiscardIfDirty = useCallback(
+    (actionLabel: string): boolean => {
+      if (stagedCountRef.current === 0) return true;
+      const ok = window.confirm(
+        `You have ${stagedCountRef.current} unsaved staged ${
+          stagedCountRef.current === 1 ? 'edit' : 'edits'
+        }. Discard them and ${actionLabel}?`,
+      );
+      if (ok) clearStaged();
+      return ok;
+    },
+    [clearStaged],
+  );
+
+  // Boot initial tab once and prune deleted files on subsequent refreshes
+  useEffect(() => {
+    if (files.length === 0) {
+      if (tabsInitializedRef.current) {
+        setOpenTabs([]);
+        setSelectedPath(null);
+      }
+      return;
+    }
+    const pathSet = new Set(files.map((f) => f.path));
+    if (!tabsInitializedRef.current) {
+      tabsInitializedRef.current = true;
+      setOpenTabs([files[0].path]);
+      setSelectedPath(files[0].path);
+      return;
+    }
+    setOpenTabs((prev) => {
+      const filtered = prev.filter((p) => pathSet.has(p));
+      return filtered.length === prev.length ? prev : filtered;
+    });
+    if (selectedPathRef.current && !pathSet.has(selectedPathRef.current)) {
+      setSelectedPath(null);
+      clearStaged();
+    }
+  }, [files, clearStaged]);
+
+  // Load inspect metadata whenever selectedPath or reloadNonce changes
+  useEffect(() => {
+    if (!selectedPath) {
+      setInspectInfo(null);
+      return;
+    }
+    const ctrl = new AbortController();
+    inspectFile(selectedPath, ctrl.signal)
+      .then((info) => {
+        if (!ctrl.signal.aborted) setInspectInfo(info);
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted) setInspectInfo(null);
+      });
+    return () => ctrl.abort();
+  }, [selectedPath, reloadNonce]);
+
+  // Load structured/paginated file data for Table/Tree & ETag surgical edits
+  useEffect(() => {
+    if (!selectedPath) {
+      setFileData(null);
+      setFileError(null);
+      setFileLoading(false);
+      return;
+    }
+    const ctrl = new AbortController();
+    setFileLoading(true);
+    setFileError(null);
+    fetchFileData(
+      selectedPath,
+      {
+        sheet: activeTable ? undefined : activeSheet,
+        table: activeTable,
+        offset,
+        limit: PAGE_LIMIT,
+      },
+      ctrl.signal,
+    )
+      .then((res) => {
+        if (!ctrl.signal.aborted) setFileData(res);
+      })
+      .catch((e) => {
+        if (!ctrl.signal.aborted) {
+          setFileError(e instanceof Error ? e.message : String(e));
+        }
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted) setFileLoading(false);
+      });
+    return () => ctrl.abort();
+  }, [selectedPath, activeSheet, activeTable, offset, reloadNonce]);
+
+  const selectScope = useCallback(
+    (sheet: string | undefined, table: string | undefined): boolean => {
+      if (sheet === activeSheet && table === activeTable) return true;
+      if (!confirmDiscardIfDirty('switch sheet/table')) return false;
+      setActiveSheet(sheet);
+      setActiveTable(table);
+      setOffset(0);
+      return true;
+    },
+    [activeSheet, activeTable, confirmDiscardIfDirty],
+  );
+
+  const openOrFocusTab = useCallback(
+    (path: string | null): boolean => {
+      if (!path) {
+        if (!confirmDiscardIfDirty('clear selection')) return false;
+        setSelectedPath(null);
+        return true;
+      }
+      if (path !== selectedPathRef.current) {
+        if (!confirmDiscardIfDirty(`open ${path.split('/').pop() ?? path}`)) {
+          return false;
+        }
+        setSelectedPath(path);
+        setActiveSheet(undefined);
+        setActiveTable(undefined);
+        setOffset(0);
+        setInspectInfo(null);
+        setFileData(null);
+        setFileError(null);
+      }
+      setOpenTabs((prev) => (prev.includes(path) ? prev : [...prev, path]));
+      return true;
+    },
+    [confirmDiscardIfDirty],
+  );
+
+  // Compute next tabs & fallback outside state updater so side effects never run inside updater
+  const closeTab = useCallback(
+    (path: string) => {
+      const currentTabs = openTabsRef.current;
+      const isClosingActive = path === selectedPathRef.current;
+      if (isClosingActive && !confirmDiscardIfDirty('close this tab')) {
+        return;
+      }
+      const idx = currentTabs.indexOf(path);
+      const nextTabs = currentTabs.filter((p) => p !== path);
+      setOpenTabs(nextTabs);
+      if (isClosingActive) {
+        const fallback =
+          nextTabs.length > 0
+            ? nextTabs[Math.min(idx, nextTabs.length - 1)]
+            : null;
+        setSelectedPath(fallback);
+        setActiveSheet(undefined);
+        setActiveTable(undefined);
+        setOffset(0);
+        setInspectInfo(null);
+        setFileData(null);
+        setFileError(null);
+      }
+    },
+    [confirmDiscardIfDirty],
+  );
+
+  const requestEditorMode = useCallback((mode: EditorViewMode) => {
+    modeSeqRef.current += 1;
+    setEditorModeIntent({ mode, nonce: modeSeqRef.current });
+  }, []);
+
+  const consumeEditorModeIntent = useCallback(() => {
+    setEditorModeIntent(null);
+  }, []);
+
+  const stageOp = useCallback(
+    (op: StagedOp) => {
+      if (!stagedBaseEtag && fileData?.etag) setStagedBaseEtag(fileData.etag);
+      setStagedOps((prev) => {
+        const idx = prev.findIndex((p) => p.pointer === op.pointer);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = op;
+          return next;
+        }
+        return [...prev, op];
+      });
+    },
+    [stagedBaseEtag, fileData?.etag],
+  );
+
+  const unstageOp = useCallback(
+    (pointer: string) => {
+      setStagedOps((prev) => {
+        const next = prev.filter((p) => p.pointer !== pointer);
+        if (next.length === 0 && !stagedJq.trim()) setStagedBaseEtag(null);
+        return next;
+      });
+    },
+    [stagedJq],
+  );
+
+  const stageJq = useCallback(
+    (expr: string) => {
+      if (expr.trim() && !stagedBaseEtag && fileData?.etag) {
+        setStagedBaseEtag(fileData.etag);
+      }
+      if (!expr.trim() && stagedOps.length === 0) setStagedBaseEtag(null);
+      setStagedJq(expr);
+    },
+    [stagedBaseEtag, fileData?.etag, stagedOps.length],
+  );
+
+  const openDiffPreview = useCallback(() => {
+    setDiffOpenNonce((n) => n + 1);
+  }, []);
+
+  const consumeDiffOpenNonce = useCallback(() => {
+    setDiffOpenNonce(0);
+  }, []);
+
+  const handleCommitted = useCallback(() => {
+    const path = selectedPathRef.current;
+    clearStaged();
+    if (path) invalidateInspectCache(path);
+    bumpReloadNonce();
+    void loadHubState();
+    pushToast('Changes applied to disk', path ?? undefined);
+  }, [clearStaged, bumpReloadNonce, loadHubState, pushToast]);
+
+  const activeFile = useMemo(
+    () => files.find((f) => f.path === selectedPath) ?? null,
+    [files, selectedPath],
+  );
+
+  const canEdit =
+    !readOnly &&
+    Boolean(activeFile) &&
+    activeFile?.format !== 'plain' &&
+    activeFile?.editable !== false;
+
+  const effectiveSheet = activeTable
+    ? undefined
+    : (activeSheet ?? inspectInfo?.sheets?.[0]?.name);
+
+  const scopeKey = `${selectedPath ?? ''}|${activeSheet ?? ''}|${activeTable ?? ''}`;
+
+  const value = useMemo<EditorContextValue>(
+    () => ({
+      openTabs,
+      selectedPath,
+      activeFile,
+      canEdit,
+      inspectInfo,
+      fileData,
+      fileLoading,
+      fileError,
+      activeSheet,
+      activeTable,
+      effectiveSheet,
+      scopeKey,
+      offset,
+      limit: PAGE_LIMIT,
+      setOffset,
+      stagedOps,
+      stagedJq,
+      stagedBaseEtag,
+      stagedCount,
+      diffOpenNonce,
+      editorModeIntent,
+      openOrFocusTab,
+      closeTab,
+      selectScope,
+      requestEditorMode,
+      consumeEditorModeIntent,
+      stageOp,
+      unstageOp,
+      stageJq,
+      clearStaged,
+      openDiffPreview,
+      consumeDiffOpenNonce,
+      handleCommitted,
+    }),
+    [
+      openTabs,
+      selectedPath,
+      activeFile,
+      canEdit,
+      inspectInfo,
+      fileData,
+      fileLoading,
+      fileError,
+      activeSheet,
+      activeTable,
+      effectiveSheet,
+      scopeKey,
+      offset,
+      stagedOps,
+      stagedJq,
+      stagedBaseEtag,
+      stagedCount,
+      diffOpenNonce,
+      editorModeIntent,
+      openOrFocusTab,
+      closeTab,
+      selectScope,
+      requestEditorMode,
+      consumeEditorModeIntent,
+      stageOp,
+      unstageOp,
+      stageJq,
+      clearStaged,
+      openDiffPreview,
+      consumeDiffOpenNonce,
+      handleCommitted,
+    ],
+  );
+
+  return (
+    <EditorContext.Provider value={value}>{children}</EditorContext.Provider>
+  );
+}
+
+export function useEditor(): EditorContextValue {
+  const ctx = useContext(EditorContext);
+  if (!ctx) throw new Error('useEditor must be used within EditorProvider');
+  return ctx;
+}

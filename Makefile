@@ -18,7 +18,7 @@ TEST_ARGS ?=
 RUNNER_FLAGS := $(if $(J),-j $(J),) $(if $(FORCE),--force,) $(if $(LIST),--list,) $(TEST_ARGS)
 
 .DEFAULT_GOAL := check
-.PHONY: help check lint gen test-runner test-packages test test-one test-wasm test-asan test-tsan test-deep gate bench-ab bench-fixtures bench-peer fuzz-smoke build-cli build-cli-minimal build-cli-wasi build-capi-static playground playground-page test-capi test-gates release-check clean clean-stamps clean-all
+.PHONY: help check lint gen test-runner test-packages test test-one test-wasm test-asan test-tsan test-deep gate bench-ab bench-fixtures bench-peer fuzz-smoke build-cli build-cli-minimal build-cli-wasi build-capi-static build-hub hub test-hub playground playground-page test-capi test-gates release-check clean clean-stamps clean-all
 
 help:
 	@echo "make check [P=pkg]                fast edit loop (layers, due host tests, due cross-checks)"
@@ -39,8 +39,10 @@ help:
 	@echo "make build-cli-minimal            build fast-compile CLI binary at build/stury-minimal (-o:minimal)"
 	@echo "make build-cli-wasi               build the CLI as a WASI Wasm module at build/stury.wasm"
 	@echo "make build-capi-static            build static C ABI archive at build/capi/libstury.a"
+	@echo "make build-hub                    build stury-hub (in-development workspace UI & MCP server) at build/stury-hub"
+	@echo "make hub [HUB_DIR=dir]            build and launch stury-hub on HUB_DIR (default: docs/demo/files)"
+	@echo "make test-hub                     run stury-hub Rust unit and integration tests"
 	@echo "make playground                   build the browser playground site at build/playground (runs build-cli-wasi)"
-	@echo "make build-capi-static            build static C ABI archive at build/capi/libstury.a"
 	@echo "make playground-page              reassemble build/playground around an existing build/stury.wasm"
 	@echo "make test-capi                    build libstury and run C/C++/Python/ASan C-API smoke tests"
 	@echo "make test-gates                   run bounded-RSS, 100k-deep, and oracle invariant gate tests"
@@ -173,6 +175,25 @@ build-capi-static:
 	@mkdir -p build/capi
 	@rm -f build/capi/libstury.a
 	@$(ODIN_BIN) build src/capi -collection:stury=src -build-mode:static -no-entry-point -out:build/capi/libstury.a $(OPT) $(TARGET_FLAGS) -define:STURY_VERSION=$(STURY_VERSION) -strict-style -warnings-as-errors
+
+HUB_DIR ?= docs/demo/files
+HUB_ARGS ?=
+
+build-hub: build-capi-static
+	@test -d hub/ui/node_modules || npm --prefix hub/ui ci
+	@npm --prefix hub/ui run build
+	@STURY_LIB_DIR="$(CURDIR)/build/capi" cargo build --release --manifest-path hub/Cargo.toml
+	@mkdir -p build
+	@cp hub/target/release/stury-hub build/stury-hub
+
+hub: build-hub
+	@./build/stury-hub "$(HUB_DIR)" $(HUB_ARGS)
+
+test-hub:
+	@test -f build/capi/libstury.a || $(MAKE) build-capi-static
+	@test -d hub/ui/node_modules || npm --prefix hub/ui ci
+	@test -f hub/ui/dist/index.html || npm --prefix hub/ui run build
+	@STURY_LIB_DIR="$(CURDIR)/build/capi" cargo test --manifest-path hub/Cargo.toml
 
 test-capi:
 	@python3 tools/test_capi.py

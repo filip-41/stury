@@ -1,0 +1,655 @@
+import { useState } from 'react';
+import {
+  Activity,
+  Bookmark,
+  Check,
+  ChevronsUpDown,
+  Database,
+  FileCode2,
+  LayoutDashboard,
+  Lock,
+  PanelLeftClose,
+  Pencil,
+  Radio,
+  Trash2,
+  X,
+} from 'lucide-react';
+import type { SavedQuery } from '../types';
+import { formatDotColor, formatLabel } from '../formats';
+import { useActivity } from '../state/ActivityContext';
+import { useEditor } from '../state/EditorContext';
+import { useHub } from '../state/HubContext';
+import type { PoolViewId } from '../components/KnowledgePoolView';
+import type { McpSubView } from '../components/McpView';
+import type { SchemaMode } from '../components/SchemaView';
+import { FileTreeNav } from '../components/Sidebar';
+import { StatusIndicators } from '../components/StatusIndicators';
+import { ConfirmButton } from '../components/ui/ConfirmButton';
+import type { NavSection } from './sections';
+
+interface ContextualSidebarProps {
+  isMobile?: boolean;
+  section: NavSection;
+  poolView: PoolViewId;
+  selectedSourceId: string | null;
+  mcpSubView: McpSubView;
+  queryInputPath: string | null;
+  queryPreviewPath: string | null;
+  activeSavedQueryId: string | null;
+  selectedSchemaPath: string;
+  onCollapseDesktop: () => void;
+  onCloseMobile: () => void;
+  onNavigateSection: (sec: NavSection) => void;
+  onNavigatePool: (view: PoolViewId, sourceId?: string | null) => void;
+  onSelectMcpSubView: (sub: McpSubView) => void;
+  onLoadSavedQuery: (sq: SavedQuery) => void;
+  onDeletedSavedQuery: (id: string) => void;
+  onToggleQueryPreview: (path: string) => void;
+  onSelectSchemaFile: (path: string) => void;
+  onSetSchemaMode: (mode: SchemaMode) => void;
+}
+
+/** Isolated leaf so only the MCP sidebar re-renders on high-frequency SSE activity. */
+function McpSidebarLinks({
+  mcpSubView,
+  enabledToolsCount,
+  onSelect,
+}: {
+  mcpSubView: McpSubView;
+  enabledToolsCount: number;
+  onSelect: (sub: McpSubView) => void;
+}) {
+  const { activity } = useActivity();
+  const items = [
+    {
+      id: 'gateway' as McpSubView,
+      label: 'Gateway & Tools',
+      icon: Radio,
+      badge: `${enabledToolsCount} tools`,
+      badgeCls: 'text-success',
+    },
+    {
+      id: 'activity' as McpSubView,
+      label: 'Agent Activity',
+      icon: Activity,
+      badge: String(activity.length),
+      badgeCls:
+        activity.length > 0 ? 'text-secondary' : 'text-on-surface-variant',
+    },
+  ] as const;
+
+  return (
+    <div className="flex flex-col gap-1 overflow-y-auto pr-0.5">
+      {items.map((item) => {
+        const Icon = item.icon;
+        const active = mcpSubView === item.id;
+        return (
+          <button
+            key={item.id}
+            type="button"
+            onClick={() => onSelect(item.id)}
+            className={`flex items-center justify-between px-2 py-1.5 rounded-sm text-xs transition-colors ${
+              active
+                ? 'bg-surface-container text-on-surface font-medium'
+                : 'text-on-surface-variant hover:bg-surface-container/60 hover:text-on-surface'
+            }`}
+          >
+            <span className="flex items-center gap-2 min-w-0">
+              <Icon
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  active ? 'text-primary' : 'opacity-75'
+                }`}
+              />
+              <span className="truncate">{item.label}</span>
+            </span>
+            <span
+              className={`font-mono text-[11px] tabular-nums ${item.badgeCls}`}
+            >
+              {item.badge}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+export function ContextualSidebar({
+  isMobile = false,
+  section,
+  poolView,
+  selectedSourceId,
+  mcpSubView,
+  queryInputPath,
+  queryPreviewPath,
+  activeSavedQueryId,
+  selectedSchemaPath,
+  onCollapseDesktop,
+  onCloseMobile,
+  onNavigateSection,
+  onNavigatePool,
+  onSelectMcpSubView,
+  onLoadSavedQuery,
+  onDeletedSavedQuery,
+  onToggleQueryPreview,
+  onSelectSchemaFile,
+  onSetSchemaMode,
+}: ContextualSidebarProps) {
+  const {
+    workspace,
+    files,
+    schemaFiles,
+    sources,
+    mountedSourceIds,
+    mcpConfig,
+    savedQueries,
+    sseConnected,
+    readOnly,
+    enabledToolsCount,
+    syncAll,
+    renameSavedQuery,
+    removeSavedQuery,
+  } = useHub();
+
+  const editor = useEditor();
+
+  const [renamingQueryId, setRenamingQueryId] = useState<string | null>(null);
+  const [renameQueryDraft, setRenameQueryDraft] = useState('');
+
+  const wsName = workspace?.name ?? 'workspace';
+  const maybeCloseMobile = () => {
+    if (isMobile) onCloseMobile();
+  };
+
+  const commitRename = async (id: string) => {
+    if (readOnly) {
+      setRenamingQueryId(null);
+      return;
+    }
+    const trimmed = renameQueryDraft.trim();
+    if (!trimmed) {
+      setRenamingQueryId(null);
+      return;
+    }
+    const ok = await renameSavedQuery(id, trimmed);
+    if (ok) setRenamingQueryId(null);
+  };
+
+  return (
+    <div className="flex flex-col justify-between h-full min-h-0 p-3 select-none">
+      {/* Top Logo + Workspace Pill */}
+      <div className="flex flex-col gap-2.5 shrink-0">
+        <div className="flex items-center justify-between gap-2 px-1">
+          <button
+            type="button"
+            onClick={() => {
+              onNavigateSection('pool');
+              onNavigatePool('dashboard', null);
+              maybeCloseMobile();
+            }}
+            className="flex items-center hover:opacity-90 transition-opacity"
+          >
+            <img
+              src="/header.png"
+              alt="stury"
+              className="h-4 w-auto object-contain shrink-0"
+            />
+          </button>
+
+          {isMobile ? (
+            <button
+              type="button"
+              aria-label="Close navigation menu"
+              onClick={onCloseMobile}
+              className="min-w-[32px] min-h-[32px] p-1.5 rounded-sm text-on-surface-variant hover:text-on-surface hover:bg-surface-container flex items-center justify-center"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              title="Collapse sidebar"
+              aria-label="Collapse sidebar"
+              onClick={onCollapseDesktop}
+              className="p-1 rounded-sm text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors"
+            >
+              <PanelLeftClose className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            onNavigateSection('pool');
+            onNavigatePool('dashboard', null);
+            maybeCloseMobile();
+          }}
+          className="w-full flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-sm bg-surface-container border border-outline-variant text-on-surface hover:bg-surface-container-high transition-colors"
+        >
+          <span className="flex items-center gap-1.5 min-w-0">
+            <span className="font-mono text-xs truncate">{wsName}</span>
+            {readOnly && (
+              <Lock
+                className="w-3 h-3 text-warning shrink-0"
+                aria-label="Read-only mount"
+              />
+            )}
+          </span>
+          <ChevronsUpDown className="w-3.5 h-3.5 text-on-surface-variant shrink-0" />
+        </button>
+      </div>
+
+      {/* Contextual Body per Category */}
+      <div className="flex-1 min-h-0 flex flex-col py-3 overflow-hidden">
+        {/* 1. KNOWLEDGE POOL SIDEBAR */}
+        {section === 'pool' && (
+          <div className="flex flex-col gap-4 overflow-y-auto pr-0.5">
+            <div className="flex flex-col gap-0.5">
+              {(
+                [
+                  {
+                    id: 'dashboard' as PoolViewId,
+                    label: 'Dashboard',
+                    icon: LayoutDashboard,
+                    badge: null,
+                    badgeCls: '',
+                  },
+                  {
+                    id: 'sources' as PoolViewId,
+                    label: 'Sources',
+                    icon: Database,
+                    badge: String(sources.length),
+                    badgeCls: 'text-primary',
+                  },
+                  {
+                    id: 'files' as PoolViewId,
+                    label: 'Indexed Files',
+                    icon: FileCode2,
+                    badge: String(files.length),
+                    badgeCls: 'text-on-surface-variant',
+                  },
+                ] as const
+              ).map((item) => {
+                const Icon = item.icon;
+                const active = poolView === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      onNavigatePool(item.id, null);
+                      maybeCloseMobile();
+                    }}
+                    className={`flex items-center justify-between px-2 py-1.5 rounded-sm text-xs transition-colors ${
+                      active
+                        ? 'bg-surface-container text-on-surface font-medium'
+                        : 'text-on-surface-variant hover:bg-surface-container/60 hover:text-on-surface'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <Icon
+                        className={`w-3.5 h-3.5 shrink-0 ${
+                          active ? 'text-primary' : 'opacity-75'
+                        }`}
+                      />
+                      <span className="truncate">{item.label}</span>
+                    </span>
+                    {item.badge !== null && (
+                      <span
+                        className={`font-mono text-[11px] tabular-nums ${item.badgeCls}`}
+                      >
+                        {item.badge}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex flex-col gap-0.5 pt-3 border-t border-outline-variant">
+              <span className="px-2 py-1 font-label text-[11px] font-medium text-on-surface-variant">
+                Mounted Sources
+              </span>
+              {sources.map((src) => {
+                const active =
+                  poolView === 'source_config' && selectedSourceId === src.id;
+                return (
+                  <button
+                    key={src.id}
+                    type="button"
+                    onClick={() => {
+                      onNavigatePool('source_config', src.id);
+                      maybeCloseMobile();
+                    }}
+                    className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-sm text-xs transition-colors ${
+                      active
+                        ? 'bg-surface-container text-primary font-medium'
+                        : 'text-on-surface-variant hover:bg-surface-container/60 hover:text-on-surface'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                          src.paused ? 'bg-warning' : 'bg-success'
+                        }`}
+                      />
+                      <span className="truncate">{src.name}</span>
+                    </span>
+                    <span className="font-mono text-[11px] text-on-surface-variant tabular-nums shrink-0">
+                      {src.file_count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* 2. WORKSPACE FILES SIDEBAR */}
+        {section === 'explorer' && (
+          <FileTreeNav
+            files={files}
+            mountedSourceIds={mountedSourceIds}
+            selectedPath={editor.selectedPath}
+            openTabs={editor.openTabs}
+            inspectInfo={editor.inspectInfo}
+            activeSheet={editor.activeSheet}
+            activeTable={editor.activeTable}
+            onSelect={(p) => {
+              if (editor.openOrFocusTab(p)) maybeCloseMobile();
+            }}
+            onSelectSheet={(s) => {
+              if (editor.selectScope(s, undefined)) {
+                editor.requestEditorMode('table');
+                maybeCloseMobile();
+              }
+            }}
+            onSelectTable={(t) => {
+              if (editor.selectScope(editor.activeSheet, t)) {
+                editor.requestEditorMode('table');
+                maybeCloseMobile();
+              }
+            }}
+          />
+        )}
+
+        {/* 3. QUERY WORKBENCH SIDEBAR */}
+        {section === 'query' && (
+          <div className="flex flex-col gap-3 min-h-0 flex-1 overflow-hidden">
+            <div className="flex flex-col gap-1 shrink-0 max-h-52 overflow-y-auto pr-0.5">
+              <div className="px-2 py-1 flex items-center justify-between">
+                <span className="font-label text-[11px] font-medium text-on-surface-variant flex items-center gap-1.5">
+                  <Bookmark className="w-3 h-3 text-secondary" />
+                  <span>Saved Queries</span>
+                </span>
+                <span className="font-mono text-[11px] text-on-surface-variant tabular-nums">
+                  {savedQueries.length}
+                </span>
+              </div>
+
+              {savedQueries.length === 0 ? (
+                <div className="mx-1 px-2.5 py-3 rounded-sm border border-dashed border-outline-variant/80 text-[11px] text-on-surface-variant leading-relaxed">
+                  No saved queries yet. Write a query and click{' '}
+                  <span className="text-on-surface font-medium">Save</span> in the toolbar.
+                </div>
+              ) : (
+                savedQueries.map((sq) => {
+                  const active = activeSavedQueryId === sq.id;
+                  const isRenaming = !readOnly && renamingQueryId === sq.id;
+                  return (
+                    <div
+                      key={sq.id}
+                      className={`group flex items-center justify-between gap-1 px-2 py-1.5 rounded-sm text-xs transition-colors ${
+                        active
+                          ? 'bg-surface-container text-primary font-medium'
+                          : 'text-on-surface-variant hover:bg-surface-container/60 hover:text-on-surface'
+                      }`}
+                    >
+                      {isRenaming ? (
+                        <div className="flex items-center gap-1 flex-1 min-w-0">
+                          <input
+                            type="text"
+                            autoFocus
+                            value={renameQueryDraft}
+                            onChange={(e) => setRenameQueryDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') void commitRename(sq.id);
+                              if (e.key === 'Escape') setRenamingQueryId(null);
+                            }}
+                            className="flex-1 min-w-0 px-1.5 py-0.5 rounded-xs bg-surface border border-primary text-xs text-on-surface focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            aria-label="Confirm rename"
+                            onClick={() => void commitRename(sq.id)}
+                            className="p-1 text-success hover:bg-surface-container-high rounded-xs"
+                          >
+                            <Check className="w-3 h-3" />
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onLoadSavedQuery(sq);
+                              maybeCloseMobile();
+                            }}
+                            title={sq.description || sq.expr}
+                            className="flex-1 min-w-0 text-left truncate"
+                          >
+                            {sq.name}
+                          </button>
+                          <span className="font-mono text-[9.5px] uppercase text-secondary shrink-0">
+                            {sq.lang}
+                          </span>
+                          {!readOnly && (
+                            <div className="flex items-center gap-0.5 opacity-80 md:opacity-0 md:group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
+                              <button
+                                type="button"
+                                title="Rename query"
+                                aria-label={`Rename ${sq.name}`}
+                                onClick={() => {
+                                  setRenamingQueryId(sq.id);
+                                  setRenameQueryDraft(sq.name);
+                                }}
+                                className="min-w-[28px] min-h-[28px] md:min-w-0 md:min-h-0 p-1 md:p-0.5 rounded-xs text-on-surface-variant hover:text-primary flex items-center justify-center"
+                              >
+                                <Pencil className="w-3 h-3" />
+                              </button>
+                              <ConfirmButton
+                                title="Delete saved query"
+                                ariaLabel={`Delete ${sq.name}`}
+                                confirmLabel="Del?"
+                                onConfirm={async () => {
+                                  const ok = await removeSavedQuery(sq.id);
+                                  if (ok) onDeletedSavedQuery(sq.id);
+                                }}
+                                className="min-w-[28px] min-h-[28px] md:min-w-0 md:min-h-0 p-1 md:p-0.5 rounded-xs text-on-surface-variant hover:text-error flex items-center justify-center"
+                                confirmClassName="px-1.5 py-0.5 rounded-xs bg-error text-on-error text-[10px] font-semibold"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </ConfirmButton>
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {/* Workspace Files (clicking opens Preview Drawer — NEVER overwrites query!) */}
+            <div className="flex flex-col gap-0.5 pt-3 border-t border-outline-variant min-h-0 flex-1 overflow-y-auto pr-0.5">
+              <div className="px-2 py-1 flex items-center justify-between">
+                <span className="font-label text-[11px] font-medium text-on-surface-variant">
+                  Workspace Files
+                </span>
+                <span className="font-mono text-[10px] text-on-surface-variant/80">
+                  click to preview
+                </span>
+              </div>
+              {files.map((f) => {
+                const isPreviewing = queryPreviewPath === f.path;
+                const isBound = queryInputPath === f.path;
+                return (
+                  <button
+                    key={f.path}
+                    type="button"
+                    onClick={() => {
+                      onToggleQueryPreview(f.path);
+                      maybeCloseMobile();
+                    }}
+                    title={`Preview ${f.path}`}
+                    className={`w-full flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-sm text-left transition-colors ${
+                      isPreviewing
+                        ? 'bg-surface-container text-primary font-medium'
+                        : 'text-on-surface-variant hover:bg-surface-container/60 hover:text-on-surface'
+                    }`}
+                  >
+                    <span className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className="w-1.5 h-1.5 rounded-full shrink-0"
+                        style={{ backgroundColor: formatDotColor(f.format) }}
+                      />
+                      <span className="font-mono text-mono-sm truncate">
+                        {f.path}
+                      </span>
+                    </span>
+                    <span className="flex items-center gap-1 shrink-0">
+                      {isBound && (
+                        <span className="font-mono text-[9px] px-1 rounded-xs bg-secondary-container text-secondary">
+                          in
+                        </span>
+                      )}
+                      <span className="font-mono text-[9.5px] uppercase text-on-surface-variant/80">
+                        {formatLabel(f.format)}
+                      </span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* 4. SCHEMAS SIDEBAR */}
+        {section === 'schema' && (
+          <div className="flex flex-col gap-3 min-h-0 flex-1 overflow-hidden">
+            <div className="flex flex-col gap-0.5 shrink-0 max-h-48 overflow-y-auto pr-0.5">
+              <div className="px-2 py-1 flex items-center justify-between">
+                <span className="font-label text-[11px] font-medium text-on-surface-variant">
+                  Schemas
+                </span>
+                <span className="font-mono text-[11px] text-on-surface-variant tabular-nums">
+                  {schemaFiles.length}
+                </span>
+              </div>
+              {schemaFiles.length === 0 ? (
+                <div className="mx-1 px-2.5 py-2.5 rounded-sm border border-dashed border-outline-variant/80 text-[11px] text-on-surface-variant">
+                  No <code className="font-mono">*schema*</code> files detected yet. Use Infer to create one.
+                </div>
+              ) : (
+                schemaFiles.map((f) => {
+                  const active = selectedSchemaPath === f.path;
+                  return (
+                    <button
+                      key={f.path}
+                      type="button"
+                      onClick={() => {
+                        onSetSchemaMode('validate');
+                        onSelectSchemaFile(active ? '' : f.path);
+                        maybeCloseMobile();
+                      }}
+                      title={f.path}
+                      className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-sm text-left transition-colors ${
+                        active
+                          ? 'bg-surface-container text-secondary font-medium'
+                          : 'text-on-surface-variant hover:bg-surface-container/60 hover:text-on-surface'
+                      }`}
+                    >
+                      <span className="font-mono text-mono-sm truncate">
+                        {f.path}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="flex flex-col gap-0.5 pt-3 border-t border-outline-variant min-h-0 flex-1 overflow-y-auto pr-0.5">
+              <div className="px-2 py-1 flex items-center justify-between">
+                <span className="font-label text-[11px] font-medium text-on-surface-variant">
+                  Workspace Files
+                </span>
+                <span className="font-mono text-[11px] text-on-surface-variant tabular-nums">
+                  {files.length}
+                </span>
+              </div>
+              {files.map((f) => {
+                const active = f.path === editor.selectedPath;
+                return (
+                  <button
+                    key={f.path}
+                    type="button"
+                    onClick={() => {
+                      if (editor.openOrFocusTab(f.path)) maybeCloseMobile();
+                    }}
+                    title={f.path}
+                    className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-sm text-left transition-colors ${
+                      active
+                        ? 'bg-surface-container text-primary font-medium'
+                        : 'text-on-surface-variant hover:bg-surface-container/60 hover:text-on-surface'
+                    }`}
+                  >
+                    <span className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className="w-1.5 h-1.5 rounded-full shrink-0"
+                        style={{ backgroundColor: formatDotColor(f.format) }}
+                      />
+                      <span className="font-mono text-mono-sm truncate">
+                        {f.path}
+                      </span>
+                    </span>
+                    <span className="font-mono text-[9.5px] uppercase text-on-surface-variant/80 shrink-0">
+                      {formatLabel(f.format)}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* 5. MCP SIDEBAR */}
+        {section === 'mcp' && (
+          <McpSidebarLinks
+            mcpSubView={mcpSubView}
+            enabledToolsCount={enabledToolsCount}
+            onSelect={(sub) => {
+              onSelectMcpSubView(sub);
+              maybeCloseMobile();
+            }}
+          />
+        )}
+      </div>
+
+      {/* Bottom Status Indicator Pills */}
+      <StatusIndicators
+        workspace={workspace}
+        mcpConfig={mcpConfig}
+        sources={sources}
+        fileCount={files.length}
+        sseConnected={sseConnected}
+        onJumpMcp={() => {
+          onNavigateSection('mcp');
+          onSelectMcpSubView('gateway');
+          maybeCloseMobile();
+        }}
+        onSyncAll={syncAll}
+      />
+    </div>
+  );
+}

@@ -437,6 +437,8 @@ Core and format packages build for freestanding `wasm32` with SIMD128 (`make tes
 
 </details>
 
+> **In development — `stury-hub`:** An early-stage local workspace UI and MCP server built on `libstury` lives in [hub/](hub/README.md). Try the demo locally with `make hub` (or build only with `make build-hub`).
+
 ---
 
 ## Documentation
@@ -472,6 +474,7 @@ make lint            # layer rules, multi-target vet, x86 tiers, Wasm
 make test-capi       # build libstury and run C/C++/Python/ASan smoke tests
 make test-gates      # bounded-RSS, deep-stack, and oracle invariant gates
 make playground      # browser playground site at build/playground
+make hub             # build and launch the in-development stury-hub demo
 make bench-ab        # A/B affected probes across HEAD vs worktree
 ```
 
