@@ -32,6 +32,17 @@ class ShardTest(unittest.TestCase):
         loads = [sum(COSTS[j.name] for j in shard_jobs(jobs, i, 2, COSTS)) for i in (1, 2)]
         self.assertEqual(sorted(loads), [32.0, 34.0])
 
+    def test_speed_and_rounds_jobs_balance_across_shards(self) -> None:
+        base_costs = {f"test:pkg{i}(minimal)": 10.0 + i for i in range(6)}
+        jobs = _jobs(
+            [f"test:pkg{i}(minimal,r16)" for i in range(6)]
+            + [f"test:pkg{i}(speed,r16)" for i in range(6)]
+        )
+        s1 = [j.name for j in shard_jobs(jobs, 1, 2, base_costs)]
+        s2 = [j.name for j in shard_jobs(jobs, 2, 2, base_costs)]
+        self.assertEqual(sum(1 for n in s1 if "(speed" in n), 3)
+        self.assertEqual(sum(1 for n in s2 if "(speed" in n), 3)
+
     def test_parse_accepts_k_of_n_only(self) -> None:
         self.assertEqual(_parse_shard("2/3"), (2, 3))
         for bad in ("0/3", "4/3", "1", "a/b", "1/0"):

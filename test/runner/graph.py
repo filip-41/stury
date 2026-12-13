@@ -49,10 +49,26 @@ def committed_costs() -> dict[str, float]:
         return {}
 
 
+_OPT_MOD_RE = re.compile(r"\((minimal|speed|none)(,r(\d+))?(,novet)?\)$")
+
+
 def estimated_seconds(name: str, costs: dict[str, float]) -> float:
     """Gives a job's committed cost, else the estimate of its kind. Independent of local timings, so every shard agrees."""
     if name in costs:
         return costs[name]
+    m = _OPT_MOD_RE.search(name)
+    if m is not None:
+        opt = m.group(1)
+        rounds = int(m.group(3)) if m.group(3) else 1
+        base_min = name[: m.start()] + "(minimal)"
+        base_cost = costs.get(base_min)
+        if base_cost is not None:
+            scale = 4.0 if opt == "speed" else 1.0
+            if rounds > 1:
+                scale *= 1.5
+            return base_cost * scale
+        if opt == "speed":
+            return 160.0
     for prefix, estimate in _COLD_ESTIMATES:
         if name.startswith(prefix):
             return estimate

@@ -424,6 +424,19 @@ follow_id_in_retired :: proc "contextless" (retired: []Follow_Retired_Inode, id:
 	return false
 }
 
+@(private = "file")
+follow_id_in_tracked :: proc "contextless" (tracked: []^Follow_Tracked, id: Follow_File_Id) -> bool {
+	if !id.valid {
+		return false
+	}
+	for ft in tracked {
+		if ft.fs.id.valid && ft.fs.id.dev == id.dev && ft.fs.id.ino == id.ino {
+			return true
+		}
+	}
+	return false
+}
+
 // Multi-source entry point for `stury --follow` when following directories, globs, or multiple files.
 @(private)
 run_follow_multi :: proc(
@@ -746,6 +759,15 @@ run_follow_multi :: proc(
 				break main_loop
 			}
 			follow_emit_notice(osink, stderr_w, "stury: %s: file removed\n", ft.path)
+			if ft.fs.id.valid && !follow_id_in_retired(retired_inodes[:], ft.fs.id) {
+				if _, aerr := append(&retired_inodes, Follow_Retired_Inode{id = ft.fs.id}); aerr != nil {
+					delete_key(&tracked_set, ft.path)
+					follow_tracked_destroy(ft, alloc)
+					ordered_remove(&tracked, i)
+					code = handle_shared_result(o, sh, {err = .No_Memory}, ft.path, nil, engine.spec_of_id(.Json), stderr_w, alloc)
+					break main_loop
+				}
+			}
 			delete_key(&tracked_set, ft.path)
 			follow_tracked_destroy(ft, alloc)
 			ordered_remove(&tracked, i)
@@ -762,7 +784,7 @@ run_follow_multi :: proc(
 				continue
 			}
 			pid := follow_path_identity(p, alloc)
-			if follow_mark_retired_seen(retired_inodes[:], pid) {
+			if follow_id_in_tracked(tracked[:], pid) || follow_mark_retired_seen(retired_inodes[:], pid) {
 				continue
 			}
 			ft, open_stopped, open_oom, open_ok := follow_tracked_open(o, sh, p, buf_alloc, stderr_w, false, alloc)

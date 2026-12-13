@@ -23,8 +23,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
     stury_doc_t *doc = NULL;
     stury_err_t berr = stury_build(a, src, src_len, fmt, &budget, &doc);
+    /* HTML5 build recovers from WHATWG parse errors by spec; validate reports them. */
+    int is_html = (fmt == STURY_FORMAT_HTML || fmt == STURY_FORMAT_HTML_FRAGMENT);
     if ((verr.code == STURY_OK && berr.code == STURY_ERR_SYNTAX) ||
-        (verr.code == STURY_ERR_SYNTAX && berr.code == STURY_OK)) {
+        (!is_html && verr.code == STURY_ERR_SYNTAX && berr.code == STURY_OK)) {
         abort();
     }
 
@@ -36,8 +38,16 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         size_t out_len = 0;
         stury_facts_t dropped = 0;
         if (stury_write(a, doc, fmt, &out, &out_len, &dropped).code == STURY_OK && out != NULL) {
-            if (stury_validate(a, out, out_len, fmt, &budget).code == STURY_ERR_SYNTAX) {
-                abort();
+            if (!is_html || verr.code == STURY_OK) {
+                if (stury_validate(a, out, out_len, fmt, &budget).code == STURY_ERR_SYNTAX) {
+                    abort();
+                }
+            } else {
+                stury_doc_t *rebuilt = NULL;
+                if (stury_build(a, out, out_len, fmt, &budget, &rebuilt).code == STURY_ERR_SYNTAX) {
+                    abort();
+                }
+                if (rebuilt != NULL) stury_doc_free(rebuilt);
             }
         }
         stury_arena_reset(a);

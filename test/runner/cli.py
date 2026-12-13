@@ -485,7 +485,8 @@ def _host_test_jobs(
                 rounds=rounds, seed=seed, threads=threads, names=names, timeout=timeout,
             )
 
-        jobs.append(Job(f"test:{tag}{pkg}({opt}{r_part}{nv_part})", key, _fn, slots=2 if sanitize else 1, stampable=stampable))
+        host_slots = DEEP_SPEED_SLOTS if opt == "speed" else (2 if sanitize else 1)
+        jobs.append(Job(f"test:{tag}{pkg}({opt}{r_part}{nv_part})", key, _fn, slots=host_slots, stampable=stampable))
     return jobs
 
 

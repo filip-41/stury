@@ -6,13 +6,13 @@ import "core:time"
 import "stury:lib/schema/check"
 import "stury:testkit/util"
 
-// The least of three compiles (or five when using a time clock) of `s`, which must succeed, in the thread's
+// The least of three compiles (or nine when using a time clock on virtualized hosts) of `s`, which must succeed, in the thread's
 // retired instructions where the machine counts them, else in thread CPU nanoseconds (unaffected by preemption from
 // sibling test threads), else in wall nanoseconds.
 compile_cost :: proc(t: ^testing.T, s: ^Shape, loc := #caller_location) -> (best: u64, counted: bool) {
 	_, counted = util.thread_instructions()
 	_, has_cpu := util.thread_cpu_ns()
-	runs := 3 if counted else 5
+	runs := 3 if counted else 9
 	for i in 0 ..< runs {
 		start, _ := util.thread_instructions()
 		cpu_start, _ := util.thread_cpu_ns()
