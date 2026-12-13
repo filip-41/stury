@@ -294,4 +294,19 @@ edit_key_utf8_indef_bytes_and_neg_2_64 :: proc(t: ^testing.T) {
 		}
 		testing.expectf(t, string(res.bytes) == string(want), "edited bstr/-2^64 map: got=% x want=% x", res.bytes, want)
 	}
+
+	// Replacing a tag-1 (epoch) integer with an incompatible string must be refused rather than emitting invalid CBOR.
+	for spec in ([2]cbor.Spec{.Cbor, .Deterministic}) {
+		src := []u8{0xC1, 0x00}
+		doc, err := cbor.build(src, spec)
+		defer cbor.destroy(&doc)
+		testing.expect_value(t, err, nil)
+		ov: cbor.Overlay
+		testing.expect_value(t, cbor.edit_init(&ov, &doc), nil)
+		defer cbor.edit_destroy(&ov)
+		_, serr := edit.set_path(&ov, {}, edit.val_string("fuzzed"))
+		testing.expect_value(t, serr, nil)
+		_, cerr := cbor.commit(&ov, spec)
+		testing.expectf(t, cerr != nil, "expected tag-1 string refusal in %v", spec)
+	}
 }

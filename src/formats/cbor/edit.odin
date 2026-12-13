@@ -64,7 +64,14 @@ commit :: proc(
 		validate       = cbor_edit_validate,
 		data           = &ctx,
 	}
-	return binary.commit(ov, &bspec, opts, allocator)
+	res, err = binary.commit(ov, &bspec, opts, allocator)
+	if err == nil && ctx.emitted_tag_on_edit {
+		if verr := validate(res.bytes, resolved, {budget = opts.budget}, allocator); verr != nil {
+			edit.destroy_commit_result(&res)
+			return {}, edit.convert_tape_error(verr)
+		}
+	}
+	return res, err
 }
 
 commit_document :: proc(
@@ -85,9 +92,10 @@ commit_document :: proc(
 
 @(private = "file")
 Cbor_Edit_Ctx :: struct {
-	spec:      Spec,
-	budget:    tape.Budget,
-	allocator: runtime.Allocator,
+	spec:                Spec,
+	budget:              tape.Budget,
+	allocator:           runtime.Allocator,
+	emitted_tag_on_edit: bool,
 }
 
 @(private = "file")
@@ -253,6 +261,10 @@ cbor_emit_tags :: proc(
 	out: ^[dynamic]u8,
 ) -> edit.Error {
 	cc := (^Cbor_Edit_Ctx)(data)
+	before_len := len(out)
+	defer if len(out) > before_len && (n.state == .Replaced || n.has_edits) {
+		cc.emitted_tag_on_edit = true
+	}
 	has_tag_override := false
 	tag_fo: edit.Fact_Override
 	for f in n.facts {

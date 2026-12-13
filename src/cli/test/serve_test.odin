@@ -1289,7 +1289,7 @@ serve_request_timeout_cancels_and_recovers :: proc(t: ^testing.T) {
 
 	code := run_serve_live(
 		t,
-		{"serve", "--socket", sock_path, "--request-timeout", "120"},
+		{"serve", "--socket", sock_path, "--request-timeout", "50", "--max-steps", "10000000000"},
 		sock_path,
 		dir,
 		proc(ctx: ^Serve_Driver_Ctx) {
